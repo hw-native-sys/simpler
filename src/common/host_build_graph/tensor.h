@@ -55,12 +55,9 @@ namespace simpler::hbg {
  * Fast-path flags on cache line 1:
  *   - manual_dep: when true, dependency tracking is creator-only (skip OverlapMap)
  *   - is_contiguous: cached PyTorch-style contiguous flag — i.e.
- *     `strides[i] == prod(shapes[i+1..ndims-1])`. When true AND start_offset==0,
- *     all hot paths can compute extent_elem from `shapes` alone and never read
- *     cache line 2. NOTE: this is strictly tighter than the pre-#808
- *     `shapes[i] == raw_shapes[i]` test, but equivalent on every view the old
- *     (raw_shapes-based) encoding could express; the two only diverge on
- *     post-#808-only views (transpose / permute / slice-with-step results).
+ *     `strides[i] == prod(shapes[i+1..ndims-1])` for dimensions of size > 1.
+ *     Singleton strides do not affect contiguity. A contiguous view's element
+ *     extent can be computed from its shape in the first cache line.
  *
  * Layout: cache line 1 holds hot-path fields (buffer, owner_task_id,
  * start_offset, version, ndims, dtype, flags, shapes); cache line 2 holds
@@ -98,8 +95,7 @@ struct alignas(64) Tensor : TensorData {
 
     // --- Copy / move / destroy ---
     // Trivially copyable: the payload is memcpy'd to the device, so the default
-    // copy must be byte-for-byte. `init_from` is the copy that recomputes the
-    // derived pair from geometry instead of reading it across.
+    // copy must be byte-for-byte. init_from copies the active view geometry.
     Tensor(const Tensor &) = default;
     Tensor &operator=(const Tensor &) = default;
     Tensor(Tensor &&) = default;
@@ -431,13 +427,13 @@ private:
     /// Recompute extent_elem_cache and is_contiguous from current shapes / stride.
     /// Called after any op that mutates view metadata. Single reverse pass:
     ///   extent_elem += (shapes[i] - 1) · strides[i]
-    ///   is_contiguous &&= (strides[i] == prod(shapes[i+1..]))
+    ///   is_contiguous &&= (shapes[i] == 1 || strides[i] == prod(shapes[i+1..]))
     void refresh_derived() {
         uint64_t e = 1;
         uint64_t expected = 1;
         bool contig = true;
         for (int32_t i = static_cast<int32_t>(ndims) - 1; i >= 0; --i) {
-            if (strides[i] != expected) contig = false;
+            if (!tensor_stride_is_contiguous(shapes[i], strides[i], expected)) contig = false;
             if (shapes[i] > 0) {
                 e += static_cast<uint64_t>(shapes[i] - 1) * static_cast<uint64_t>(strides[i]);
             }

@@ -611,6 +611,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
 endif()
 
 platform_case(test_args_dump_retained_runs.cpp PER_ARCH PER_RUNTIME
+    PYUT_EXPORT args_dump_retained_runs
     SOURCES
         ${SIMPLER_COMMON_PLATFORM_DIR}/shared/host/args_dump_collector.cpp
         ${SIMPLER_COMMON_PLATFORM_DIR}/shared/host/args_dump_retained_runs.cpp

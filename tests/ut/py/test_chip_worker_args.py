@@ -182,6 +182,15 @@ def args_for(buffer, *, scalar=True):
     return args
 
 
+def test_h2d_preserves_singleton_stride(chip, backing):
+    worker, handle = chip
+    args = TaskArgs()
+    args.add_tensor(Tensor(backing, shapes=(4, 1), strides=(1, 9), dtype=DataType.FLOAT32), TensorArgType.INOUT)
+    worker.run(handle, args)
+    submitted = worker._impl.runs[0].tensor(0)
+    assert tuple(submitted.strides) == (1, 9)
+
+
 def test_host_view_uses_common_materializer_and_closes_import(chip, backing, monkeypatch):
     worker, handle = chip
     args = args_for(backing)

@@ -18,6 +18,7 @@
 #include "host_build_graph/task_id.h"
 #include "task_interface/buffer_handle.h"
 #include "task_interface/data_type.h"
+#include "task_interface/tensor_geometry.h"
 
 namespace simpler::hbg {
 
@@ -51,7 +52,7 @@ struct TensorData {
     uint8_t ndims;                     // Number of dimensions used; MAX_TENSOR_DIMS bounds it
     DataType dtype;                    // Data type of tensor elements
     bool manual_dep;                   // True when dependency tracking is creator-only (skip OverlapMap lookup/insert)
-    bool is_contiguous;                // Cached: strides[] == row_major_stride(shapes)
+    bool is_contiguous;                // Cached row-major contiguity, ignoring singleton strides
     AddressSpace address_space;        // Physical location after argument binding
     uint32_t shapes[MAX_TENSOR_DIMS];  // Current view shape per dimension (elements)
 
@@ -61,23 +62,10 @@ struct TensorData {
     uint64_t extent_elem_cache;         // Cached extent_elem (see extent_elem()); maintained by ops
     uint32_t strides[MAX_TENSOR_DIMS];  // Element stride per dimension; ALWAYS > 0 (type-enforced)
 
-    /// Deep copy. `strides` / `extent_elem_cache` are derived from the geometry,
-    /// so a canonically contiguous source (is_contiguous && start_offset == 0)
-    /// has them recomputed from `shapes` rather than read across — which leaves the
-    /// second cache line untouched entirely for the common case.
-    ///
-    /// This is also how a tensor crosses between its working and image forms: both are
-    /// TensorData, so neither direction needs a conversion of its own.
+    /// Copy the exact view geometry between the working tensor and its graph image.
     void init_from(const TensorData &other) {
         init_geometry_from(other);
-        if (other.is_contiguous && other.start_offset == 0) {
-            refresh_row_major_derived();
-        } else {
-            extent_elem_cache = other.extent_elem_cache;
-            for (uint32_t i = 0; i < other.ndims; i++) {
-                strides[i] = other.strides[i];
-            }
-        }
+        extent_elem_cache = copy_tensor_view_strides(other, strides);
     }
 
     /// Copy everything except the derived `strides` / `extent_elem_cache`. A view

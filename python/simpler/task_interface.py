@@ -2213,7 +2213,7 @@ class ChipWorker:
                     expected = 1
                     shapes, strides = tensor.shapes, tensor.strides
                     for dim in range(len(shapes) - 1, -1, -1):
-                        if strides[dim] != expected:
+                        if shapes[dim] != 1 and strides[dim] != expected:
                             raise ValueError(f"ChipWorker.run: argument {i} requires contiguous H2D storage")
                         expected *= shapes[dim]
                 registry = ImportRegistry(ImportContext(deployment=DEVICE_AICPU))
