@@ -105,19 +105,37 @@ else()
     target_link_options(test_a5_tmr_urma_completion_kernel PRIVATE -Wl,--gc-sections)
 endif()
 
-# Replace only the clock boundary to drive scalar waits deterministically.
+# These cases supply their own controlled clock.
 if(APPLE)
-    set(_scalar_gc_link_option -Wl,-dead_strip)
+    set(_clock_gc_link_option -Wl,-dead_strip)
 else()
-    set(_scalar_gc_link_option -Wl,--gc-sections)
+    set(_clock_gc_link_option -Wl,--gc-sections)
 endif()
-get_target_property(_scalar_sources a5_tmr_objs SOURCES)
-list(FILTER _scalar_sources EXCLUDE REGEX "device_time_stub.cpp$")
+get_target_property(_clock_sources a5_tmr_objs SOURCES)
+list(FILTER _clock_sources EXCLUDE REGEX "device_time_stub.cpp$")
 a5_tmr_case(test_scalar_access_deps.cpp NO_OBJS
-    SOURCES ${_scalar_sources} ${SIMPLER_SRC}/a5/runtime/tensormap_and_ringbuffer/runtime/runtime_core.cpp
+    SOURCES ${_clock_sources} ${A5_RUNTIME_DIR}/runtime_core.cpp
     LINK a5_ut_support
     COMPILE_OPTIONS -ffunction-sections -fdata-sections
-    LINK_OPTIONS ${_scalar_gc_link_option}
+    LINK_OPTIONS ${_clock_gc_link_option}
+    TIMEOUT 20)
+
+a5_tmr_case(test_scheduler_cycle_accounting.cpp NO_OBJS
+    SOURCES ${_clock_sources}
+        ${A5_RUNTIME_DIR}/shared/runtime.cpp
+        ${A5_RUNTIME_DIR}/scheduler/scheduler_dispatch.cpp
+        ${A5_RUNTIME_DIR}/scheduler/scheduler_completion.cpp
+        ${A5_RUNTIME_DIR}/scheduler/scheduler_cold_path.cpp
+        ${SIMPLER_SRC}/common/tensormap_and_ringbuffer/aicpu/scheduler_failure.cpp
+        ${SIMPLER_COMMON_PLATFORM_DIR}/shared/aicpu/device_phase_aicpu.cpp
+        ${SIMPLER_COMMON_PLATFORM_DIR}/shared/aicpu/aicpu_device_config.cpp
+        ${SIMPLER_COMMON_PLATFORM_DIR}/sim/aicpu/platform_aicpu_affinity.cpp
+        ${SIMPLER_SRC}/a5/platform/shared/aicpu/platform_regs.cpp
+        ${SIMPLER_SRC}/a5/platform/shared/aicpu/pmu_collector_aicpu.cpp
+    DEFINES SIMPLER_DFX=1 SIMPLER_SCHED_PROFILING=0
+    LINK a5_ut_support
+    COMPILE_OPTIONS -ffunction-sections -fdata-sections
+    LINK_OPTIONS ${_clock_gc_link_option}
     TIMEOUT 20)
 
 # Everything not named above is a plain case: one file, this runtime's whole
