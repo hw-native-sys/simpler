@@ -368,6 +368,7 @@ std::vector<uint8_t> encode_call_config(const CallConfig &config) {
     std::vector<uint8_t> out;
     put_i32(out, config.aicpu_thread_num);
     put_i32(out, config.enable_chip_swimlane);
+    put_i32(out, config.enable_l0_swimlane);
     put_i32(out, config.enable_dump_args);
     put_i32(out, config.enable_pmu);
     put_i32(out, config.enable_dep_gen);
@@ -380,6 +381,7 @@ CallConfig decode_call_config(const uint8_t *data, size_t size, size_t &offset) 
     CallConfig config{};
     config.aicpu_thread_num = get_i32(data, size, offset);
     config.enable_chip_swimlane = get_i32(data, size, offset);
+    config.enable_l0_swimlane = get_i32(data, size, offset);
     config.enable_dump_args = get_i32(data, size, offset);
     config.enable_pmu = get_i32(data, size, offset);
     config.enable_dep_gen = get_i32(data, size, offset);
@@ -551,11 +553,13 @@ std::vector<uint8_t> encode_remote_task_args(const RemoteTaskArgsWire &args) {
         "remote_wire: transfer count must match tensor count"
     );
     for (size_t i = 0; i < args.transfers.size(); ++i) {
-        ensure(
-            args.transfers[i] ==
-                legacy_tensor_transfer(static_cast<AddressSpace>(args.tensors[i].buffer.address_space)),
-            "remote_wire: tensor transfer cannot be represented by the remote protocol"
-        );
+        if (args.transfers[i] !=
+            legacy_tensor_transfer(static_cast<AddressSpace>(args.tensors[i].buffer.address_space))) {
+            throw std::runtime_error(
+                "remote_wire: tensor transfer cannot be represented by protocol version " +
+                std::to_string(PROTOCOL_VERSION)
+            );
+        }
     }
     std::vector<uint8_t> out;
     put_u32(out, static_cast<uint32_t>(args.tensors.size()));

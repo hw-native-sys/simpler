@@ -60,6 +60,7 @@ class _FakeCallConfig:
     def __init__(self):
         self.runtime_env = SimpleNamespace(ring_task_window=-1, ring_heap=-1, ring_dep_pool=-1)
         self.enable_chip_swimlane = 0
+        self.enable_l0_swimlane = False
         self.enable_dump_args = 0
         self.enable_pmu = 0
         self.enable_dep_gen = False
@@ -136,18 +137,13 @@ def _fixture_stream(driver, *, n_layers: int):
     assert previous is not None and previous() is None
 
 
-@pytest.mark.parametrize(
-    ("relative_path", "platform", "expected_dep_pool"),
-    [
-        ("examples/a2a3/tensormap_and_ringbuffer/qwen3_14b_decode/main.py", "a2a3", 0),
-        ("examples/a5/tensormap_and_ringbuffer/qwen3_14b_decode/main.py", "a5", 65536),
-    ],
-)
+@pytest.mark.parametrize("platform", ["a2a3", "a5"])
 @pytest.mark.parametrize("runtime", ["host_build_graph", "tensormap_and_ringbuffer"])
-def test_standalone_driver_keeps_one_device_fixture_across_rounds(
-    monkeypatch, relative_path: str, platform: str, expected_dep_pool: int, runtime: str
-):
-    driver = _load_driver(relative_path)
+def test_standalone_driver_keeps_one_device_fixture_across_rounds(monkeypatch, platform: str, runtime: str):
+    wrapper = _load_driver(f"examples/{platform}/{runtime}/qwen3_14b_decode/test_qwen3_14b_decode.py")
+    driver = wrapper._driver()
+    if runtime == "host_build_graph":
+        driver = driver._load_tmr_driver()
     _FakeWorker.instances.clear()
     chip = object()
 
@@ -163,18 +159,6 @@ def test_standalone_driver_keeps_one_device_fixture_across_rounds(
     )
     monkeypatch.setattr(
         driver,
-        "effective_diagnostic_options",
-        lambda *args, **kwargs: SimpleNamespace(
-            chip_swimlane=0,
-            dump_args=0,
-            pmu=0,
-            dep_gen=False,
-            scope_stats=False,
-            swimlane_overhead=False,
-        ),
-    )
-    monkeypatch.setattr(
-        driver,
         "param_tensors",
         lambda *, seed, seq_len, n_layers: _fixture_stream(driver, n_layers=n_layers),
     )
@@ -185,7 +169,12 @@ def test_standalone_driver_keeps_one_device_fixture_across_rounds(
     monkeypatch.setattr(driver, "_decode_generate_inputs", unexpected_golden)
     monkeypatch.setattr(driver, "_decode_golden", unexpected_golden)
 
-    assert driver.run([7], platform, runtime=runtime, rounds=3, skip_golden=True) == 0
+    options = {"--rounds": 3, "--skip-golden": True}
+    request = SimpleNamespace(config=SimpleNamespace(getoption=lambda name, default=None: options.get(name, default)))
+    if runtime == "host_build_graph":
+        wrapper.test_qwen3_14b_decode_host_build_graph(platform, [7], request)
+    else:
+        wrapper.test_qwen3_14b_decode(platform, [7], request)
 
     [worker] = _FakeWorker.instances
     names = [param.name for param in driver.param_specs(driver.N_LAYERS)]
@@ -205,12 +194,20 @@ def test_standalone_driver_keeps_one_device_fixture_across_rounds(
         }[direction]
         for direction in signature
     ]
+    expected_dep_pool = 65536 if (platform, runtime) == ("a5", "tensormap_and_ringbuffer") else 0
     assert worker.runs[0][2].runtime_env.ring_dep_pool == expected_dep_pool
     assert worker.copy_from_count == 0
     assert worker.events.index("autoload") > max(i for i, event in enumerate(worker.events) if event == "copy_to")
     assert worker.events.index("autoload") < worker.events.index("run")
     assert [event for event in worker.events if event.startswith("free:")] == [f"free:{i}" for i in reversed(range(20))]
     assert worker.closed
+
+
+@pytest.mark.parametrize("runtime", ["host_build_graph", "tensormap_and_ringbuffer"])
+def test_a2a3_qwen_refuses_l0_before_building(runtime: str) -> None:
+    driver = _load_driver(f"examples/a2a3/{runtime}/qwen3_14b_decode/main.py")
+    with pytest.raises(ValueError, match="--enable-l0-swimlane.*A5"):
+        driver.main(["-p", "a2a3", "--enable-l0-swimlane"])
 
 
 @pytest.mark.parametrize(
@@ -241,11 +238,6 @@ def test_correctness_reuses_one_materialized_fixture(monkeypatch, relative_path:
         "log_torch_backend_autoload_once",
         lambda: _FakeWorker.instances[-1].events.append("autoload"),
     )
-    monkeypatch.setattr(
-        driver,
-        "effective_diagnostic_options",
-        lambda _rounds, **kwargs: SimpleNamespace(**kwargs),
-    )
     monkeypatch.setattr(driver, "build_output_prefix", lambda _label: Path("diagnostic-output"))
     monkeypatch.setattr(
         driver,
@@ -269,7 +261,11 @@ def test_correctness_reuses_one_materialized_fixture(monkeypatch, relative_path:
         lambda **kwargs: (_ for _ in ()).throw(AssertionError("correctness mode must not generate a second fixture")),
     )
 
-    assert driver.run([7], platform, enable_chip_swimlane=3, enable_swimlane_overhead=True) == 0
+    capture_l0 = platform == "a5"
+    assert (
+        driver.run([7], platform, enable_chip_swimlane=3, enable_swimlane_overhead=True, enable_l0_swimlane=capture_l0)
+        == 0
+    )
 
     [worker] = _FakeWorker.instances
     assert generated == [{"seed": 1234, "seq_len": 3500, "n_layers": driver.N_LAYERS}]
@@ -277,6 +273,7 @@ def test_correctness_reuses_one_materialized_fixture(monkeypatch, relative_path:
     assert len(compared) == 1 and compared[0][0] is worker and compared[0][2] is fixture
     assert [name for _, name in worker.uploads] == [name for name in names if name != "out"]
     assert worker.runs[0][2].enable_chip_swimlane == 3
+    assert worker.runs[0][2].enable_l0_swimlane is capture_l0
     assert worker.runs[0][2].output_prefix == "diagnostic-output"
     assert worker.events.index("autoload") > max(i for i, event in enumerate(worker.events) if event == "copy_to")
     assert worker.events.index("autoload") < worker.events.index("run")

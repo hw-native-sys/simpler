@@ -1169,6 +1169,33 @@ TEST_F(NativeAdmissionTest, SkippedDeviceRunCanFinalizeAndReuseItsSlot) {
     );
 }
 
+TEST_F(NativeAdmissionTest, L0OnEitherRunDeclinesJoinBeforeLaunchingTheSuccessor) {
+    class JoinRunner : public Runner {
+    public:
+        using Runner::note_whole_operator_boundary;
+    };
+    for (const auto &pair : {std::pair{false, true}, std::pair{true, false}, std::pair{true, true}}) {
+        SCOPED_TRACE(::testing::Message() << "predecessor L0=" << pair.first << ", successor L0=" << pair.second);
+        JoinRunner runner;
+        if (!supports_joined_native_launch_ctx(&runner)) GTEST_SKIP() << "runtime has no joined launch";
+        Attempt pred(runner, 0, 10), succ(runner, 1, 20);
+        pred.config.enable_l0_swimlane = pair.first;
+        succ.config.enable_l0_swimlane = pair.second;
+        pred.descriptor.joinable_boundary = 1;
+        ASSERT_EQ(pred.prepare(), 0);
+        ASSERT_EQ(simpler_launch_run(&runner, pred.storage), 0);
+        ASSERT_EQ(succ.prepare(), 0);
+        auto *pred_state = static_cast<NativeRunContext<DeviceRunnerBase> *>(pred.storage);
+        runner.note_whole_operator_boundary(*pred_state->active_execution->prepared);
+        EXPECT_EQ(supports_joined_diagnostic_launch_ctx(&runner, succ.storage, pred.storage), 0);
+        EXPECT_EQ(simpler_launch_run_joined(&runner, succ.storage, pred.storage), PTO_RUNTIME_ERR_UNSUPPORTED);
+        EXPECT_EQ(runner.launch_calls, 1);
+        ASSERT_EQ(simpler_finalize_run(&runner, pred.storage), 0);
+        ASSERT_EQ(simpler_launch_run(&runner, succ.storage), 0);
+        EXPECT_EQ(runner.launch_calls, 2);
+    }
+}
+
 TEST_F(NativeAdmissionTest, SuccessfulExplicitObservationDoesNotReadThePrivateResult) {
     FencedCompletionRunner runner;
     Attempt active(runner, 0, 10);
@@ -5807,8 +5834,8 @@ public:
 TEST_F(NativeAdmissionTest, MixedCaptureDiagnosticsRefuseBeforeAnySharedPoolMutation) {
     const bool args_dump_supported = args_dump_capture_supported_impl() != 0;
     unsigned checked = 0;
-    for (unsigned selection = 1; selection < 16; ++selection) {
-        if ((selection & (selection - 1)) == 0) continue;
+    for (unsigned selection = 1; selection < 32; ++selection) {
+        if ((selection & (selection - 1)) == 0 && (selection & 16) == 0) continue;
         if (!args_dump_supported && (selection & 4) != 0) continue;
         ++checked;
         SCOPED_TRACE(selection);
@@ -5820,6 +5847,7 @@ TEST_F(NativeAdmissionTest, MixedCaptureDiagnosticsRefuseBeforeAnySharedPoolMuta
         attempt.config.enable_pmu = (selection & 2) != 0 ? 2 : 0;
         attempt.config.enable_dump_args = (selection & 4) != 0 ? static_cast<int>(DumpArgsLevel::FULL) : 0;
         attempt.config.enable_chip_swimlane = (selection & 8) != 0 ? 4 : 0;
+        attempt.config.enable_l0_swimlane = (selection & 16) != 0;
         std::strcpy(attempt.config.output_prefix, "unused-mixed-diagnostic-refusal");
         const auto pmu_starts = control().pmu_start_calls;
         EXPECT_EQ(attempt.prepare(), PTO_RUNTIME_ERR_UNSUPPORTED);
@@ -5828,7 +5856,7 @@ TEST_F(NativeAdmissionTest, MixedCaptureDiagnosticsRefuseBeforeAnySharedPoolMuta
         EXPECT_EQ(control().pmu_start_calls, pmu_starts);
     }
     RecordProperty("mixed_selections_checked", checked);
-    EXPECT_EQ(checked, args_dump_supported ? 11u : 4u);
+    EXPECT_EQ(checked, args_dump_supported ? 27u : 12u);
 }
 }  // namespace native_admission_test
 

@@ -245,7 +245,7 @@ int DeviceRunner::prepare_launch_shape(Runtime &runtime, const CallConfig &confi
     }
     if (config.enable_chip_swimlane < 0 ||
         config.enable_chip_swimlane > static_cast<int>(ChipSwimlaneLevel::ORCH_PHASES) || config.enable_dump_args ||
-        config.enable_pmu || config.enable_scope_stats) {
+        config.enable_pmu || config.enable_scope_stats || config.enable_l0_swimlane) {
         LOG_ERROR("WSE supports PE swimlane levels 1-4; the requested diagnostic collector is unsupported");
         return PTO_RUNTIME_ERR_UNSUPPORTED;
     }
