@@ -54,6 +54,7 @@ FRAME_FLAG_GROUP_TARGET = 0x1
 # Every defined flag bit; a frame carrying any other bit is rejected.
 FRAME_FLAGS_KNOWN = FRAME_FLAG_GROUP_TARGET
 HELLO_FEATURE_REMOTE_CHIP = 1 << 0
+FEATURE_TASK_CANCEL = 1 << 1
 MAGIC = b"SLR3"
 
 
@@ -65,6 +66,7 @@ class FrameType(enum.IntEnum):
     COMPLETION = 5
     HEALTH = 6
     SHUTDOWN = 7
+    CANCEL_TASK = 8
     PEER_CANCEL = 11
 
 

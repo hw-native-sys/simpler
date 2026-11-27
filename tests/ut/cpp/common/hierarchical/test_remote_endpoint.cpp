@@ -390,6 +390,8 @@ uint16_t start_split_header_reply_server(
 
 class FakeRemoteTransport : public RemoteL3Transport {
 public:
+    std::vector<remote_l3::FrameHeader> cancellations;
+    void request_task_cancel(const remote_l3::FrameHeader &header) override { cancellations.push_back(header); }
     int32_t next_error_code{0};
     std::string next_error_message;
     std::vector<uint8_t> next_control_result_bytes;
@@ -669,6 +671,51 @@ TEST(RemoteEndpoint, MpiL2StagesHostInputAndValidatesWritebackBeforeCompletion) 
     }
 }
 
+TEST(RemoteEndpoint, CancelAddressesOnlyItsOutstandingTaskAndDoesNotCompleteIt) {
+    Ring ring;
+    ring.init(1ULL << 20);
+    WorkerDispatch dispatch{};
+    dispatch.task_slot = make_slot(ring, scalar_args());
+    ring.slot_state(dispatch.task_slot)->run_id = 40;
+    auto *transport = new FakeRemoteTransport();
+    transport->progress_polls_before_ready = 1;
+    RemoteL3Endpoint endpoint(3, 99, "fake", std::unique_ptr<RemoteL3Transport>(transport));
+    endpoint.submit_progress(&ring, dispatch);
+    auto task = remote_l3::decode_frame(transport->last_frame);
+    endpoint.request_peer_cancel(39);
+    EXPECT_TRUE(transport->cancellations.empty());
+    endpoint.request_peer_cancel(40);
+    endpoint.request_peer_cancel(40);
+    ASSERT_EQ(transport->cancellations.size(), 1u);
+    auto cancel = transport->cancellations.front();
+    EXPECT_EQ(cancel.frame_type, remote_l3::FrameType::CANCEL_TASK);
+    EXPECT_EQ(cancel.sequence, task.header.sequence);
+    EXPECT_EQ(cancel.session_id, 99u);
+    EXPECT_EQ(cancel.worker_id, 3);
+    WorkerEndpointProgress progress;
+    EXPECT_FALSE(endpoint.poll_progress(progress));
+    EXPECT_TRUE(endpoint.poll_progress(progress));
+    endpoint.request_peer_cancel(40);
+    EXPECT_EQ(transport->cancellations.size(), 1u);
+    ring.shutdown();
+}
+
+TEST(RemoteEndpoint, CancelAfterProgressStopIsIgnored) {
+    Ring ring;
+    ring.init(1ULL << 20);
+    WorkerDispatch dispatch{};
+    dispatch.task_slot = make_slot(ring, scalar_args());
+    ring.slot_state(dispatch.task_slot)->run_id = 40;
+    auto *transport = new FakeRemoteTransport();
+    transport->progress_polls_before_ready = 1;
+    RemoteL3Endpoint endpoint(3, 99, "fake", std::unique_ptr<RemoteL3Transport>(transport));
+    endpoint.submit_progress(&ring, dispatch);
+    endpoint.request_progress_stop();
+    endpoint.request_peer_cancel(40);
+    EXPECT_TRUE(transport->cancellations.empty());
+    ring.shutdown();
+}
+
 TEST(RemoteEndpoint, ProgressStopReleasesWaitingControl) {
     Ring ring;
     ring.init(1ULL << 20);
@@ -832,6 +879,49 @@ TEST(RemoteEndpoint, RemoteBufferControlsRejectOutOfRangeSlices) {
     handle.offset = 0;
     handle.nbytes = 0;
     EXPECT_THROW(endpoint.control_remote_copy_to(handle, 0, bytes.data(), 1), std::invalid_argument);
+}
+
+TEST(RemoteSocketTransport, CancelIsSentWhileHeartbeatHeaderIsIncomplete) {
+    uint16_t cmd_port = 0, health_port = 0;
+    int listener = make_loopback_listener(cmd_port);
+    int health_listener = make_loopback_listener(health_port);
+    RemoteL3SocketTransport transport("127.0.0.1", cmd_port, "127.0.0.1", health_port, 3.0, 5.0);
+    ::close(listener);
+    transport.accepts_cancel_ = true;
+    transport.start_health_monitor(99, 3);
+    int peer = ::accept(health_listener, nullptr, nullptr);
+    ::close(health_listener);
+    ASSERT_GE(peer, 0);
+    timeval timeout{2, 0};
+    ASSERT_EQ(::setsockopt(peer, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout)), 0);
+    ASSERT_EQ(::send(peer, "S", 1, 0), 1);
+    transport.request_task_cancel({remote_l3::FrameType::CANCEL_TASK, 99, 3, 17});
+    std::vector<uint8_t> bytes(remote_l3::FRAME_HEADER_BYTES);
+    const auto received = ::recv(peer, bytes.data(), bytes.size(), MSG_WAITALL);
+    ::close(peer);
+    ASSERT_EQ(received, static_cast<ssize_t>(bytes.size()));
+    const auto frame = remote_l3::decode_frame(bytes);
+    EXPECT_EQ(frame.header.frame_type, remote_l3::FrameType::CANCEL_TASK);
+    EXPECT_EQ(frame.header.sequence, 17u);
+    EXPECT_EQ(frame.header.worker_id, 3);
+    EXPECT_EQ(frame.header.session_id, 99u);
+}
+
+TEST(RemoteSocketTransport, CancelAfterStopHealthMonitorDoesNotFailHealth) {
+    uint16_t cmd_port = 0, health_port = 0;
+    int listener = make_loopback_listener(cmd_port);
+    int health_listener = make_loopback_listener(health_port);
+    RemoteL3SocketTransport transport("127.0.0.1", cmd_port, "127.0.0.1", health_port, 3.0, 5.0);
+    ::close(listener);
+    transport.accepts_cancel_ = true;
+    transport.start_health_monitor(99, 3);
+    int peer = ::accept(health_listener, nullptr, nullptr);
+    ::close(health_listener);
+    ASSERT_GE(peer, 0);
+    transport.stop_health_monitor();
+    ::close(peer);
+    transport.request_task_cancel({remote_l3::FrameType::CANCEL_TASK, 99, 3, 17});
+    EXPECT_NO_THROW(transport.check_health());
 }
 
 TEST(RemoteSocketTransport, ClosedPeerWriteDoesNotRaiseSigpipe) {
@@ -1197,6 +1287,10 @@ void respond_with_payloads(std::vector<uint8_t> &mailbox, const std::vector<std:
 
 }  // namespace
 
+static std::vector<uint8_t> task_frame(int32_t worker_id, uint64_t sequence) {
+    return remote_l3::encode_frame({remote_l3::FrameType::TASK, 77, worker_id, sequence}, {0x11});
+}
+
 TEST(MpiGroupMailboxChannel, FullGroupTaskUsesOnePerRankEnvelope) {
     using namespace mpi_group_mailbox;
     auto mailbox = ready_mpi_mailbox(2);
@@ -1204,10 +1298,10 @@ TEST(MpiGroupMailboxChannel, FullGroupTaskUsesOnePerRankEnvelope) {
     std::vector<uint8_t> reply0;
     std::vector<uint8_t> reply1;
     std::thread rank0([&]() {
-        reply0 = channel.exchange_group_task({0x10}, 0, 7, 2);
+        reply0 = channel.exchange_group_task(task_frame(0, 0x10), 0, 7, 2);
     });
     std::thread rank1([&]() {
-        reply1 = channel.exchange_group_task({0x20}, 1, 7, 2);
+        reply1 = channel.exchange_group_task(task_frame(1, 0x20), 1, 7, 2);
     });
 
     while (mailbox_state(mailbox, OFF_REQUEST_STATE) != static_cast<int32_t>(RequestState::REQUEST_READY)) {}
@@ -1217,6 +1311,11 @@ TEST(MpiGroupMailboxChannel, FullGroupTaskUsesOnePerRankEnvelope) {
     std::memcpy(&request_count, mailbox.data() + OFF_REQUEST_COUNT, sizeof(request_count));
     EXPECT_EQ(target, static_cast<uint32_t>(Target::PER_RANK));
     EXPECT_EQ(request_count, 2U);
+    auto *cancel = reinterpret_cast<uint64_t *>(mailbox.data() + OFF_CANCEL_SEQUENCE);
+    channel.request_task_cancel(1, 0x10);
+    EXPECT_EQ(__atomic_load_n(cancel, __ATOMIC_ACQUIRE), 0u);
+    channel.request_task_cancel(1, 0x20);
+    EXPECT_EQ(__atomic_load_n(cancel, __ATOMIC_ACQUIRE), channel.read_u64(OFF_SEQUENCE_ID));
     respond_with_payloads(mailbox, {{0xA0}, {0xA1}});
 
     rank0.join();
@@ -1224,6 +1323,25 @@ TEST(MpiGroupMailboxChannel, FullGroupTaskUsesOnePerRankEnvelope) {
     EXPECT_EQ(reply0, std::vector<uint8_t>({0xA0}));
     EXPECT_EQ(reply1, std::vector<uint8_t>({0xA1}));
     EXPECT_EQ(mailbox_state(mailbox, OFF_REQUEST_STATE), static_cast<int32_t>(RequestState::IDLE));
+}
+
+TEST(MpiGroupMailboxChannel, LauncherExitReadsThePublishedRankDiagnostic) {
+    using namespace mpi_group_mailbox;
+    auto mailbox = ready_mpi_mailbox(2);
+    MpiGroupMailboxChannel channel(mailbox.data(), mailbox.size(), 2, -1, 2.0);
+    std::string origin = "rank 0 original 106";
+    std::memcpy(mailbox.data() + RESPONSE_OFFSET, origin.data(), origin.size());
+    channel.store_i32(OFF_FIRST_ERROR_BYTES, static_cast<int32_t>(origin.size()));
+    channel.store_i32(OFF_REQUEST_STATE, static_cast<int32_t>(RequestState::TASK_ACCEPTED));
+    channel.store_i32(OFF_LAUNCHER_EXIT_STATUS, 7);
+    channel.store_i32(OFF_LAUNCHER_EXITED, 1);
+    EXPECT_EQ(channel.terminal_reason(), origin + "; mpirun exited unexpectedly with status 7");
+
+    std::string gathered = origin + "; rank 1 reply lost";
+    std::memcpy(mailbox.data() + ERROR_OFFSET, gathered.data(), gathered.size());
+    channel.write_u32(OFF_ERROR_BYTES, static_cast<uint32_t>(gathered.size()));
+    channel.store_i32(OFF_REQUEST_STATE, static_cast<int32_t>(RequestState::TASK_FAILED));
+    EXPECT_EQ(channel.terminal_reason(), gathered + "; mpirun exited unexpectedly with status 7");
 }
 
 TEST(MpiGroupMailboxChannel, RejectsNonZeroReservedHeaderBytes) {
@@ -1237,7 +1355,7 @@ TEST(MpiGroupMailboxChannel, TimeoutMakesGroupTerminal) {
     using namespace mpi_group_mailbox;
     auto mailbox = ready_mpi_mailbox(1);
     MpiGroupMailboxChannel channel(mailbox.data(), mailbox.size(), 1, -1, 0.01);
-    EXPECT_THROW(channel.exchange_group_task({0x10}, 0, 9, 1), std::runtime_error);
+    EXPECT_THROW(channel.exchange_group_task(task_frame(0, 0x10), 0, 9, 1), std::runtime_error);
     EXPECT_TRUE(channel.terminal());
     EXPECT_EQ(mailbox_state(mailbox, OFF_GROUP_STATE), static_cast<int32_t>(GroupState::TERMINAL));
 }
@@ -1246,17 +1364,17 @@ TEST(MpiGroupMailboxChannel, GroupArrivalTimeoutFailsTaskWithoutKillingGroup) {
     using namespace mpi_group_mailbox;
     auto mailbox = ready_mpi_mailbox(2);
     MpiGroupMailboxChannel channel(mailbox.data(), mailbox.size(), 2, -1, 0.05);
-    EXPECT_THROW(channel.exchange_group_task({0x10}, 0, 9, 2), std::runtime_error);
+    EXPECT_THROW(channel.exchange_group_task(task_frame(0, 0x10), 0, 9, 2), std::runtime_error);
     EXPECT_FALSE(channel.terminal());
     EXPECT_EQ(mailbox_state(mailbox, OFF_GROUP_STATE), static_cast<int32_t>(GroupState::READY));
     // The withdrawn arrival leaves a clean slate: a later full batch succeeds.
     std::vector<uint8_t> reply0;
     std::vector<uint8_t> reply1;
     std::thread rank0([&]() {
-        reply0 = channel.exchange_group_task({0x11}, 0, 10, 2);
+        reply0 = channel.exchange_group_task(task_frame(0, 0x11), 0, 10, 2);
     });
     std::thread rank1([&]() {
-        reply1 = channel.exchange_group_task({0x21}, 1, 10, 2);
+        reply1 = channel.exchange_group_task(task_frame(1, 0x21), 1, 10, 2);
     });
     respond_with_payloads(mailbox, {{0xB0}, {0xB1}});
     rank0.join();
@@ -1271,7 +1389,7 @@ TEST(MpiGroupMailboxChannel, CompletedReplyWinsAfterTimedWaitReacquiresMutex) {
     auto mailbox = ready_mpi_mailbox(2);
     MpiGroupMailboxChannel channel(mailbox.data(), mailbox.size(), 2, -1, 0.5);
     auto reply = std::async(std::launch::async, [&] {
-        return channel.exchange_group_task({0x10}, 0, 9, 2);
+        return channel.exchange_group_task(task_frame(0, 0x10), 0, 9, 2);
     });
     const auto ready_deadline = std::chrono::steady_clock::now() + 2s;
     while (true) {
@@ -1305,7 +1423,7 @@ TEST(MpiGroupMailboxChannel, RetiredPriorBatchWinsAfterTimedWaitReacquiresMutex)
     channel.group_active_ = true;
     channel.group_task_slot_ = 9;
     auto reply = std::async(std::launch::async, [&] {
-        return channel.exchange_group_task({0x10}, 0, 10, 1);
+        return channel.exchange_group_task(task_frame(0, 0x10), 0, 10, 1);
     });
     ASSERT_EQ(reply.wait_for(5ms), std::future_status::timeout);
     {
@@ -1329,14 +1447,6 @@ TEST(MpiGroupMailboxTransport, GroupProgressSubmitAndPollRoundTrip) {
     MpiGroupMailboxTransport rank0(channel, 0);
     MpiGroupMailboxTransport rank1(channel, 1);
 
-    auto task_frame = [](int32_t worker_id, uint64_t sequence) {
-        remote_l3::FrameHeader header;
-        header.frame_type = remote_l3::FrameType::TASK;
-        header.session_id = 77;
-        header.worker_id = worker_id;
-        header.sequence = sequence;
-        return remote_l3::encode_frame(header, {0x11});
-    };
     auto completion_frame = [](int32_t worker_id, uint64_t sequence, uint8_t marker) {
         remote_l3::FrameHeader header;
         header.frame_type = remote_l3::FrameType::COMPLETION;

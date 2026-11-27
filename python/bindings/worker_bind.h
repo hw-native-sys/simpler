@@ -290,6 +290,7 @@ inline void mailbox_store_u64(uint64_t addr, uint64_t v) {
 }
 
 inline void bind_worker(nb::module_ &m) {
+    nb::exception<ParentCancelCleanupFailed>(m, "_ParentCancelCleanupFailed", PyExc_RuntimeError);
     m.attr("_REMOTE_FRAME_HEADER_BYTES") = remote_l3::FRAME_HEADER_BYTES;
     m.attr("_REMOTE_MAX_FRAME_PAYLOAD_BYTES") = remote_l3::MAX_FRAME_PAYLOAD_BYTES;
     nb::enum_<MpiDirectTag>(m, "_MpiDirectTag")
@@ -524,7 +525,15 @@ inline void bind_worker(nb::module_ &m) {
         .def("_scope_begin", &Orchestrator::scope_begin)
         .def("_scope_end", &Orchestrator::scope_end)
         .def("_begin_run", &Orchestrator::begin_run, nb::call_guard<nb::gil_scoped_release>())
+        .def(
+            "_request_parent_cancel", &Orchestrator::request_parent_cancel, nb::arg("run_id"),
+            nb::call_guard<nb::gil_scoped_release>()
+        )
         .def("_close_run_submission", &Orchestrator::close_run_submission, nb::arg("run_id"))
+        .def(
+            "_abandon_parent_cancel", &Orchestrator::abandon_parent_cancel, nb::arg("run_id"),
+            nb::call_guard<nb::gil_scoped_release>()
+        )
         .def(
             "_fail_run_submission",
             [](Orchestrator &self, RunId run_id, const std::string &message) {
@@ -551,6 +560,7 @@ inline void bind_worker(nb::module_ &m) {
             nb::call_guard<nb::gil_scoped_release>(), "Wait up to timeout_seconds for one run to become terminal."
         )
         .def("_run_done", &Orchestrator::run_done, nb::arg("run_id"))
+        .def("_run_cancel_cleanup_failed", &Orchestrator::run_cancel_cleanup_failed, nb::arg("run_id"))
         .def(
             "_current_run_failed_for_test", &Orchestrator::current_building_run_failed_for_test,
             "Report whether an asynchronous failure has reached the run whose graph is still being built."
@@ -728,6 +738,7 @@ inline void bind_worker(nb::module_ &m) {
         // Python lifecycle admission and init-owner affinity are enforced by Worker.
         // Release the GIL while starting and joining the native Scheduler.
         .def("init", &Worker::init, nb::call_guard<nb::gil_scoped_release>(), "Start the Scheduler thread.")
+        .def("stop_dispatch_for_close", &Worker::stop_dispatch_for_close, nb::call_guard<nb::gil_scoped_release>())
         .def("close", &Worker::close, nb::call_guard<nb::gil_scoped_release>(), "Stop the Scheduler thread.")
 
         .def(
@@ -1284,6 +1295,10 @@ inline void bind_worker(nb::module_ &m) {
             layout["OFF_RESPONSE_COUNT"] = OFF_RESPONSE_COUNT;
             layout["OFF_RESPONSE_BYTES"] = OFF_RESPONSE_BYTES;
             layout["OFF_ERROR_BYTES"] = OFF_ERROR_BYTES;
+            layout["OFF_CANCEL_SEQUENCE"] = OFF_CANCEL_SEQUENCE;
+            layout["OFF_FIRST_ERROR_BYTES"] = OFF_FIRST_ERROR_BYTES;
+            layout["OFF_LAUNCHER_EXIT_STATUS"] = OFF_LAUNCHER_EXIT_STATUS;
+            layout["OFF_LAUNCHER_EXITED"] = OFF_LAUNCHER_EXITED;
             layout["RESERVED_OFFSET"] = RESERVED_OFFSET;
             layout["GROUP_STATE_INITIALIZING"] = static_cast<int32_t>(GroupState::INITIALIZING);
             layout["GROUP_STATE_READY"] = static_cast<int32_t>(GroupState::READY);

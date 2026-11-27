@@ -40,11 +40,12 @@ std::vector<uint8_t> make_frame(remote_l3::FrameType type, uint64_t sequence, st
     return remote_l3::encode_frame(header, payload);
 }
 
-std::vector<uint8_t> make_hello() {
+std::vector<uint8_t> make_hello(uint64_t features = remote_l3::FEATURE_TASK_CANCEL) {
     remote_l3::HelloPayload hello;
     hello.session_id = SESSION_ID;
     hello.worker_id = WORKER_ID;
     hello.protocol_version = remote_l3::PROTOCOL_VERSION;
+    hello.feature_flags = features;
     hello.comm_profile = "sim";
     hello.ready_state = remote_l3::ReadyState::READY;
     return make_frame(remote_l3::FrameType::HELLO, 0, remote_l3::encode_hello(hello));
@@ -75,6 +76,16 @@ TEST(MpiDirectTransportHub, RoutesRawSlr3FramesWithoutEnvelope) {
     hub->deliver(MPI_RANK, MpiDirectTag::COMMAND_REPLY, completion);
     EXPECT_EQ(transport.wait_for_reply(remote_l3::FrameType::COMPLETION, 11), completion);
     EXPECT_EQ(hub->pending_frame_bytes(), 0U);
+}
+
+TEST(MpiDirectTransportHub, RemoteChipHelloDoesNotEnableTaskCancel) {
+    auto hub = std::make_shared<MpiDirectTransportHub>(2 * MAX_FRAME_BYTES);
+    hub->register_route(WORKER_ID, MPI_RANK, SESSION_ID, "sim");
+    hub->deliver(MPI_RANK, MpiDirectTag::LIFECYCLE, make_hello(remote_l3::HELLO_FEATURE_REMOTE_CHIP));
+    MpiDirectTransport transport(hub, WORKER_ID, 1.0, 1.0);
+    transport.expect_hello_ready(true);
+    transport.request_task_cancel({remote_l3::FrameType::CANCEL_TASK, SESSION_ID, WORKER_ID, 11});
+    EXPECT_FALSE(hub->poll_outbound(0.0).has_value());
 }
 
 TEST(MpiDirectTransportHub, RejectsUndersizedBudgetAndDuplicateRoutes) {
@@ -187,6 +198,31 @@ TEST(MpiDirectTransport, ProgressApiIsNonBlocking) {
     hub->deliver(MPI_RANK, MpiDirectTag::COMMAND_REPLY, completion);
     ASSERT_TRUE(transport.poll_progress_reply(remote_l3::FrameType::COMPLETION, 21, reply));
     EXPECT_EQ(reply, completion);
+}
+
+TEST(MpiDirectTransport, CancelRetriesAfterOutboundCreditReturns) {
+    auto hub = std::make_shared<MpiDirectTransportHub>(MAX_FRAME_BYTES);
+    hub->register_route(WORKER_ID, MPI_RANK, SESSION_ID, "sim");
+    MpiDirectTransport transport(hub, WORKER_ID, 1.0, 2.0);
+    hub->deliver(MPI_RANK, MpiDirectTag::LIFECYCLE, make_hello());
+    transport.expect_hello_ready();
+    transport.submit_progress_frame(
+        make_frame(remote_l3::FrameType::TASK, 21, std::vector<uint8_t>(remote_l3::MAX_FRAME_PAYLOAD_BYTES))
+    );
+    auto task = hub->poll_outbound(0.0);
+    ASSERT_TRUE(task.has_value());
+    auto header = remote_l3::decode_frame(make_frame(remote_l3::FrameType::CANCEL_TASK, 21)).header;
+    EXPECT_NO_THROW(transport.request_task_cancel(header));
+    EXPECT_FALSE(hub->poll_outbound(0.0).has_value());
+    hub->complete_outbound(task->ticket);
+    std::vector<uint8_t> reply;
+    EXPECT_FALSE(transport.poll_progress_reply(remote_l3::FrameType::COMPLETION, 21, reply));
+    auto cancel = hub->poll_outbound(0.0);
+    ASSERT_TRUE(cancel.has_value());
+    EXPECT_EQ(cancel->tag, MpiDirectTag::HEALTH);
+    EXPECT_EQ(cancel->frame, remote_l3::encode_frame(header, {}));
+    hub->complete_outbound(cancel->ticket);
+    EXPECT_EQ(hub->pending_frame_bytes(), 0u);
 }
 
 TEST(MpiDirectTransport, ShutdownWakesOnlyItsRouteWaiter) {

@@ -121,6 +121,8 @@ from _task_interface import (
 
 from . import _log as _simpler_log
 from . import buffer_export as _buffer_export
+from ._parent_cancel import RUN_CANCELLATION_ATTEMPTS as _RUN_CANCELLATION_ATTEMPTS
+from ._parent_cancel import MailboxCancellation, bind_parent_run
 from ._shared_memory import SharedMemoryAttachment
 from .buffer import (
     OWNER_INSTANCE_ID_BYTES,
@@ -833,10 +835,6 @@ _CLOSE_CANCEL_UNWIND_TIMEOUT_S = 60.0
 # terminal state and notifying), a parked waiter re-observes that state within
 # this interval instead of blocking forever.
 _RUN_HANDLE_WAIT_RECHECK_S = 1.0
-# Native cancellation may finish fallible fan-in preparation only on a retry.
-# Never turn that contract into an unbounded Python loop: one retry is enough
-# to either settle the fence or declare the worker unusable.
-_RUN_CANCELLATION_ATTEMPTS = 2
 
 
 def _copy_span_base(base: int, offset: int) -> int:
@@ -2835,7 +2833,10 @@ def _run_mailbox_loop(
             + (entry_index + 1) * MAILBOX_RUN_ENTRY_STRIDE
         ]
         try:
-            code, msg = handle_task(frame_buf, entry_buf)
+            if _mailbox_load_i32(entry_addr + _OFF_ENTRY_PEER_CANCEL_REQUESTED):
+                code, msg = 1, "parent dispatch failed before task entry (peer error 108)"
+            else:
+                code, msg = handle_task(frame_buf, entry_buf)
             # The payload is consumed, so the frame is the parent's again — before this run's own
             # result is published, because the two are independent and because the terminal state
             # is this side's last access to the entry the ACK is written through.
@@ -5075,6 +5076,8 @@ def _child_worker_loop(
     state_addr = _buffer_field_addr(buf, _OFF_STATE)
     global_comm_inits: dict[str, GlobalCommInitCommand] = {}
 
+    parent_cancel = MailboxCancellation(_mailbox_load_i32)
+
     def handle_task(task_buf, _entry_buf) -> tuple[int, str]:
         digest = _read_task_digest(task_buf)
         cid = identity_table.get(digest)
@@ -5087,7 +5090,9 @@ def _child_worker_loop(
             # pure forwarding to L2 carries no map cost.
             args = _reexport_args_from_mailbox(task_buf, inner_worker)
             cfg = _read_config_from_mailbox(task_buf, level_worker=inner_worker)
-            inner_worker.run(orch_fn, args, cfg)
+            cancel_addr = _buffer_field_addr(_entry_buf, _OFF_ENTRY_PEER_CANCEL_REQUESTED)
+            with parent_cancel.task(cancel_addr, inner_worker):
+                inner_worker.run(orch_fn, args, cfg)
         except Exception as e:  # noqa: BLE001
             return 1, _format_exc(f"child_worker level={inner_worker.level}", e)
         return 0, ""
@@ -5175,13 +5180,16 @@ def _child_worker_loop(
             return 1, _format_exc(f"child_worker level={inner_worker.level} {op}", e)
         return 0, ""
 
-    _run_mailbox_loop(
-        buf,
-        state_addr,
-        handle_task=handle_task,
-        handle_control=handle_control,
-        on_shutdown=inner_worker.close,
-    )
+    try:
+        _run_mailbox_loop(
+            buf,
+            state_addr,
+            handle_task=handle_task,
+            handle_control=handle_control,
+            on_shutdown=inner_worker.close,
+        )
+    finally:
+        parent_cancel.close()
 
 
 def _journal_child_survivors(  # noqa: PLR0913 -- one (shms, pids) pair per child kind, plus the report sink
@@ -5471,6 +5479,7 @@ class _RunResources:
     # arg during this run. release_buffer() checks this set across every not-yet-settled run before
     # releasing, so a Buffer never goes away while a dispatched task still names it.
     touched_identities: set[CanonicalIdentity] = field(default_factory=set)
+    retained_host_run_id: int | None = None
     # True once the owning run's fence has claimed the domains above. A release
     # that arrives after this has no fence left to run behind and frees inline.
     # Read and written only under `domain_lock`.
@@ -5571,6 +5580,11 @@ class _AbandonedRunKeepaliveCursor:
                 if not self._handles:
                     return
                 handle = self._handles[-1]
+                if handle._release_retained_inputs is not None:
+                    error = handle._release_retained_inputs()
+                    handle._release_retained_inputs = None
+                    if self.first_error is None:
+                        self.first_error = error
                 handle._keepalive = None
                 self._handles.pop()
             except BaseException as exc:  # noqa: BLE001
@@ -5591,6 +5605,8 @@ class RunHandle:
     the native completion fence has fired and run-owned resources are cleaned
     up. Waiting is idempotent; every waiter observes the same terminal result.
     """
+
+    _release_retained_inputs: Callable[[], BaseException | None] | None = None
 
     def __init__(
         self,
@@ -7400,7 +7416,7 @@ class Worker:
         if group.closing or group.mailbox is None:
             return
         with contextlib.suppress(BaseException):
-            group.mailbox.mark_terminal(f"mpirun exited unexpectedly with status {returncode}")
+            group.mailbox.launcher_exited(returncode)
 
     @staticmethod
     def _mark_mpirun_groups_closing(groups: list[_MpiL3GroupRuntime]) -> None:
@@ -15257,14 +15273,23 @@ class Worker:
             return
         mappings = self._l3_host_mappings() if has_map else self._host_group_mappings
         if mappings is not None:
+            if self._building_run_resources is not None:
+                self._building_run_resources.retained_host_run_id = frame.run_id
             mappings.acquire(frame.run_id, args, worker_id)
 
-    def _close_host_group_mappings(self):
+    def _close_host_group_mappings(self, retained_runs=()):
         if self._host_group_mappings is None:
             return
         self._host_group_teardown_thread = threading.get_ident()
         try:
-            self._host_group_mappings.close_all(terminal=True)
+            if retained_runs:
+                if self._worker is not None:
+                    self._worker.stop_dispatch_for_close()
+                # Each child must still prove last use before unregistering. The
+                # parent keeps the abandoned runs' backing until the tree exits.
+                self._host_group_mappings.close_all(terminal=True, retained_runs=retained_runs)
+            else:
+                self._host_group_mappings.close_all(terminal=True)
             self._host_group_mappings.require_closed()
         finally:
             self._host_group_teardown_thread = None
@@ -15715,6 +15740,15 @@ class Worker:
                     pass
         except BaseException:  # noqa: BLE001
             self._publish_abandoned_run(handle, poison)
+
+    def _defer_abandoned_input_release(self, args, release: Callable[[], BaseException | None]) -> bool:
+        """Keep a remote command's inputs until its abandoned run's tree is stopped."""
+        with self._hierarchical_start_cv:
+            for handle in self._abandoned_run_handles:
+                if handle._keepalive is not None and handle._keepalive[1] is args:
+                    handle._release_retained_inputs = release
+                    return True
+        return False
 
     def _drain_abandoned_run_keepalives(self) -> BaseException | None:
         """Drop retained run references after native teardown has succeeded."""
@@ -16350,6 +16384,7 @@ class Worker:
         self._building_run_resources = resources
         try:
             if mappings is not None:
+                resources.retained_host_run_id = run_id
                 mappings.acquire(run_id, host_args)
                 resources.touched_identities.update(
                     host_args.tensor(i).buffer.identity for i in range(host_args.tensor_count())
@@ -16358,6 +16393,7 @@ class Worker:
             scope_open = True
             with _callback_run(run_id, self), contextlib.ExitStack() as domain_uses:
                 domain_uses.callback(self._enroll_domain_uses, resources)
+                bind_parent_run(self, self._orch, run_id)
                 if _host_spans_active():
                     graph_start_ns = time.monotonic_ns()
                     try:
@@ -16521,6 +16557,12 @@ class Worker:
         try:
             resources = handle._resources
             orch = self._orch
+            # Constructing the native diagnostic can itself fail. Its type cannot
+            # establish that this run has retired or that its mappings can be freed.
+            if native_error is not None and orch is not None and orch._run_cancel_cleanup_failed(run_id):
+                handle._cache_finalization_error(native_error)
+                self._publish_abandoned_run(handle, native_error)
+                return native_error
             try:
                 self._stop_run_ccu_domains(resources, native_error)
             except BaseException:
@@ -16544,6 +16586,11 @@ class Worker:
                 if orch is None:
                     raise RuntimeError("RunHandle cleanup lost its native Orchestrator")
                 orch._release_run(run_id)
+
+            def _release_host_mapping_uses() -> None:
+                if self._host_group_mappings is not None:
+                    self._host_group_mappings.release(run_id)
+                resources.retained_host_run_id = None
 
             cursor = _RunFinalizationCursor(
                 steps=(
@@ -16570,12 +16617,7 @@ class Worker:
                     ),
                     ("retire_domains", lambda: self._retire_run_domains(resources)),
                     ("native_run", _release_native_run),
-                    (
-                        "host_mapping_uses",
-                        lambda: self._host_group_mappings.release(run_id)
-                        if self._host_group_mappings is not None
-                        else None,
-                    ),
+                    ("host_mapping_uses", _release_host_mapping_uses),
                 )
             )
             cursor.drain(_after_step)
@@ -17614,7 +17656,22 @@ class Worker:
 
         # Failed distributed deregistration must retain both the parent backing and
         # its child transports; the following journal attempts independent entries.
-        self._cleanup_journal.add_once("native", "Host DDR mappings", self._close_host_group_mappings)
+        retained_host_runs = (
+            {
+                h._resources.retained_host_run_id
+                for h in self._abandoned_run_handles
+                if h._resources.retained_host_run_id is not None
+            }
+            if self.level == 3 and self._host_group_mappings is not None
+            else set()
+        )
+        self._cleanup_journal.add_once(
+            "native",
+            "Host DDR mappings",
+            (lambda: self._close_host_group_mappings(retained_host_runs))
+            if retained_host_runs
+            else self._close_host_group_mappings,
+        )
         host_gate_error = self._cleanup_journal.drive({("native", "Host DDR mappings")})
         if host_gate_error is not None:
             raise host_gate_error
@@ -17637,7 +17694,8 @@ class Worker:
             ("buffer", "chip import registry", self._close_chip_import_registry),
         ):
             self._cleanup_journal.add_once(kind, identity, cleanup)
-            pre_transport_keys.add((kind, identity))
+            if not retained_host_runs or (kind, identity) != ("buffer", "all owner Buffers"):
+                pre_transport_keys.add((kind, identity))
         journal_err = self._cleanup_journal.drive(pre_transport_keys)
         if journal_err is not None:
             errors.append(journal_err)
@@ -17730,8 +17788,19 @@ class Worker:
                 self._next_level_workers.clear()
                 self._next_level_worker_ids.clear()
 
-        if errors and self._has_native_tree():
+        if errors and (self._has_native_tree() or retained_host_runs):
             raise errors[0]
+
+        if retained_host_runs:
+            assert self._host_group_mappings is not None
+            for run_id in retained_host_runs:
+                self._host_group_mappings.release(run_id)
+            for handle in self._abandoned_run_handles:
+                if handle._resources.retained_host_run_id in retained_host_runs:
+                    handle._resources.retained_host_run_id = None
+            buffer_error = self._cleanup_journal.drive({("buffer", "all owner Buffers")})
+            if buffer_error is not None:
+                raise buffer_error
 
         if self._comm_generation is not None:
             generation_key = ("comm-generation", "local handshake generation")

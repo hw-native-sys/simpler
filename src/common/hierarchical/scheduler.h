@@ -148,6 +148,7 @@ public:
     };
 
     void start(const Config &cfg);
+    void stop_dispatch_for_close();
     void request_stop();
     void stop();
 
@@ -183,7 +184,8 @@ private:
     uint64_t wake_generation_{0};
 
     std::thread sched_thread_;
-    std::atomic<bool> stop_requested_{false};
+    enum class DispatchMode { RUNNING, CONTROL_ONLY, STOPPING };
+    std::atomic<DispatchMode> dispatch_mode_{DispatchMode::RUNNING};
     std::atomic<bool> running_{false};
     struct NextLevelGroupDispatchResult {
         std::unordered_set<int32_t> reserved_worker_ids;
