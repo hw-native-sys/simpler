@@ -228,6 +228,7 @@ void access_entry(const ChipTaskArgs &args) {
 struct FakeHostApi {
     int staging_status{0};
     int arena_status{0};
+    int calendar_counter_status{0};
     bool retain_plan{false};
     std::shared_ptr<void> prepare_plan;
 
@@ -765,6 +766,8 @@ const HostApiOps &fake_ops() {
         r.acquire_run_image_staging = fake_acquire_run_image_staging;
         r.acquire_scheduler_notifications = [](void *, uint32_t, SchedulerNotificationPurpose purpose, size_t count,
                                                SchedulerDoneNotifications *out) {
+            if (purpose == SchedulerNotificationPurpose::CALENDAR_COUNTER && g_fake->calendar_counter_status != 0)
+                return g_fake->calendar_counter_status;
             return scheduler_test::acquire_notifications(purpose, count, out);
         };
         r.host_phase_pool_arm = [](void *, uint32_t, int) -> void * {
@@ -2724,6 +2727,27 @@ TEST_F(HbgBindLedgerTest, ManagedStagingStatusReachesThePrepareCallerUnchanged) 
         EXPECT_EQ(fake_.orchestration_count, 0u);
         EXPECT_EQ(fake_.copy_count, 0);
     }
+}
+
+TEST_F(HbgBindLedgerTest, CalendarCounterWaitResumesBuiltPlanAndPublishesOnce) {
+    if (std::strcmp(get_platform(), "a5sim") != 0) GTEST_SKIP() << "A5 calendar";
+    fake_.retain_plan = true;
+    fake_.calendar_counter_status = SIMPLER_RUNTIME_ERR_RESOURCE_WAIT;
+    eps_ = {recording_orch_entry, capture_orch_bind};
+    ChipStorageTaskArgs args;
+    {
+        Runtime attempt;
+        init_runtime(attempt);
+        ASSERT_EQ(bind(attempt, args, nullptr, 0), SIMPLER_RUNTIME_ERR_RESOURCE_WAIT);
+    }
+    ASSERT_NE(fake_.prepare_plan, nullptr);
+    fake_.calendar_counter_status = 0;
+    Runtime resumed;
+    init_runtime(resumed);
+    auto cleanup = cleanup_runtime(resumed);
+    ASSERT_EQ(bind(resumed, args, nullptr, 0), 0);
+    EXPECT_EQ(fake_.orchestration_count, 1u);
+    EXPECT_EQ(publish_run_image_impl(&resumed, &api_), 0);
 }
 
 TEST_F(HbgBindLedgerTest, AResourceWaitRetainsTheGraphAcrossRuntimeDestructionAndPublishesOnce) {

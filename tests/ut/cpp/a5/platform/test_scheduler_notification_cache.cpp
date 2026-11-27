@@ -8,76 +8,48 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
  */
-#include "host/scheduler_notification_cache.h"
+#include "../../support/scheduler_notification_cache_fixture.h"
 #include "host/scheduler_notification_address.h"
 #include <gtest/gtest.h>
 #include <stdexcept>
 
 namespace {
-struct Counters {
-    int created{0};
-    int prepared{0};
-    int released{0};
-    int abandoned{0};
-    bool fail_release{false};
-    size_t allocated{0};
-    size_t capacity_limit{SIZE_MAX};
-};
-class FakePool final : public SchedulerNotificationStorage {
-public:
-    FakePool(void *context, SchedulerNotificationPurpose purpose, Counters &counts) :
-        SchedulerNotificationStorage(context),
-        counts_(counts),
-        purpose_(purpose) {
-        ++counts_.created;
-    }
-    size_t capacity() const override { return capacity_; }
-    SchedulerDoneNotifications prepare(size_t count) override {
-        ++counts_.prepared;
-        if (count > capacity_) {
-            const auto growth = std::min(count - capacity_, counts_.capacity_limit - counts_.allocated);
-            capacity_ += growth;
-            counts_.allocated += growth;
-        }
-        if (count > capacity_ && scheduler_notification_is_required(purpose_))
-            throw SchedulerNotificationQuotaExceeded("CntNotify exhausted");
-        SchedulerDoneNotifications result{std::vector<uint64_t>(count, 0), std::vector<uint64_t>(count, 0), {}};
-        std::fill_n(result.addresses.begin(), std::min(capacity_, count), 32);
-        if (scheduler_notification_uses_counter(purpose_))
-            std::fill_n(result.add_addresses.begin(), std::min(capacity_, count), 40);
-        return result;
-    }
-    int release() override {
-        ++counts_.released;
-        if (counts_.fail_release) return -7;
-        counts_.allocated -= capacity_;
-        capacity_ = 0;
-        return 0;
-    }
-    void abandon() noexcept override { ++counts_.abandoned; }
+using scheduler_notification_test::FakePool;
+using scheduler_notification_test::Fixture;
 
-private:
-    Counters &counts_;
-    const SchedulerNotificationPurpose purpose_;
-    size_t capacity_{0};
-};
-struct Fixture {
-    SchedulerNotificationCache cache;
-    Counters counts;
-    int context{};
-    int acquire(
-        SchedulerDoneNotifications &out, size_t size = 8,
-        SchedulerNotificationPurpose purpose = SchedulerNotificationPurpose::TASK_STATE
-    ) {
-        return cache.acquire(
-            0, purpose, &context, size,
-            [&](void *ctx, SchedulerNotificationPurpose purpose) {
-                return std::make_shared<FakePool>(ctx, purpose, counts);
-            },
-            &out
-        );
-    }
-};
+TEST(SchedulerNotificationCache, CalendarQuotaWaitsForLivePredecessorAndRetriesAcrossSlots) {
+    Fixture f;
+    f.counts.capacity_limit = 4;
+    const auto calendar = SchedulerNotificationPurpose::CALENDAR_COUNTER;
+    SchedulerDoneNotifications predecessor, successor;
+    ASSERT_EQ(f.acquire(predecessor, 3, calendar, 0), 0);
+    EXPECT_EQ(f.acquire(successor, 4, calendar, 1), SIMPLER_RUNTIME_ERR_RESOURCE_WAIT);
+    EXPECT_FALSE(successor.owner);
+    EXPECT_EQ(f.counts.allocated, 3u);
+    // A replay lease has no eager predecessor to retire.
+    EXPECT_THROW(f.acquire(successor, 4, calendar, 1, false), SchedulerNotificationQuotaExceeded);
+    predecessor = {};
+    ASSERT_EQ(f.acquire(successor, 4, calendar, 1), 0);
+    successor = {};
+    EXPECT_THROW(f.acquire(successor, 5, calendar, 1), SchedulerNotificationQuotaExceeded);
+    EXPECT_EQ(f.cache.release(), 0);
+}
+
+TEST(SchedulerNotificationCache, CalendarReclaimsCollectedResultsPoolWhilePredecessorIsActive) {
+    Fixture f;
+    f.counts.capacity_limit = 6;
+    const auto calendar = SchedulerNotificationPurpose::CALENDAR_COUNTER;
+    SchedulerDoneNotifications result, predecessor, successor;
+    ASSERT_EQ(f.acquire(result, 3, calendar, 0), 0);
+    ASSERT_EQ(f.acquire(predecessor, 3, calendar, 0), 0);
+    result = {};
+    ASSERT_EQ(f.acquire(successor, 3, calendar, 1), 0);
+    EXPECT_NE(predecessor.owner, successor.owner);
+    EXPECT_EQ(f.counts.allocated, 6u);
+    EXPECT_EQ(f.counts.released, 1);
+    predecessor = successor = {};
+    EXPECT_EQ(f.cache.release(), 0);
+}
 
 TEST(SchedulerNotificationCache, CapturedLeaseForcesAnotherPoolAndBlocksRelease) {
     Fixture f;

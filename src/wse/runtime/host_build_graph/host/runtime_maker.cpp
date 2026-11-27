@@ -140,7 +140,7 @@ extern "C" int build_kernel_pipeline_contract_impl(const CallConfig *config, Pip
 extern "C" int concurrent_native_prepare_supported_impl(void) {
     // HBG can materialize a complete graph into the lease-selected unpublished
     // arena bank.
-    return 1;
+    return PTO_NATIVE_PREPARE_CONCURRENT;
 }
 
 extern "C" int joined_native_launch_supported_impl(void) {

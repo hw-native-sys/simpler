@@ -605,25 +605,24 @@ configuration overlaps like any other. Host-orchestration phase records are
 held per pipeline slot and published to the resident collector at launch, so a
 level-4 run can overlap without resetting its predecessor's records.
 
-Staging has three inputs and only that one is reachable from a submission. The
-other two — the granted run-resource depth and the runtime's concurrent-prepare
-capability symbol — are not reachable from a submission either: every onboard
-runtime declares no depth limit and returns 1 from the capability impl, and an
-unconfigured Worker is granted the standing default of two, while the sim
-platform hardcodes 0 so overlap never happens under simulation. Because neither is configurable, being unable to stage a
-successor is a **failure** in the scene test rather than a skip — a skip would
-report green for the one state in which the property cannot hold. The platform
-gate runs first, so the sim path never reaches that assert.
+The Worker grants the run-resource depth and the backend reports its
+native preparation mode. Onboard runtimes declare no depth limit, and
+an unconfigured Worker gets the default depth of two. The simulator
+reports `PTO_NATIVE_PREPARE_UNAVAILABLE` (0). Onboard backends reporting
+`PTO_NATIVE_PREPARE_CONCURRENT` (1) require full borrow coverage of the
+predecessor's DEVICE spans for concurrent preparation. A5 HBG reports
+`PTO_NATIVE_PREPARE_DEVICE_ADDRESS_ONLY` (2). Its Host bind uses DEVICE
+addresses and metadata, so it can prepare the successor while a
+predecessor with external DEVICE spans is running.
 
-The two negative arms differ in how long they are meant to last. The serial one
-names no mechanism — one run in flight cannot overlap under any admission policy
-— so it is permanent. The diagnostics one is deliberately perishable:
-`concurrent_native_prepare_supported_impl` keeps collector-bearing configurations
-sequential only *until their state is per-epoch*, and once that lands and
-`diagnostics_any()` leaves `allow_prepared_successor`, this arm fails with the
-very `did not overlap` it now requires. **Delete it then; do not restore the
-serialization** — its value and its lifetime both come from the fallback being
-silent.
+Joined launch requires full DEVICE borrow coverage for both runs and
+a worker clear of live communication resources. The prepared successor
+launches in FIFO order after its predecessor retires when these conditions
+are unmet.
+
+The scene test treats inability to stage a successor on a supported
+platform as a **failure**. Its platform gate excludes simulation before
+this assertion.
 
 ## Why markers, not a return value
 

@@ -24,6 +24,7 @@
 #include <vector>
 
 #include "common/host_api.h"
+#include "runtime_status/error_codes.h"
 #include "common/host_phase_kind.h"
 #include "common/unified_log.h"
 #include "host_log.h"
@@ -183,13 +184,13 @@ inline bool validate_graph_config_structures(
 }
 
 // The caller has validated task shape, kernel IDs and predicate metadata.
-inline bool publish_calendar_state(
+inline int publish_calendar_state(
     Runtime *runtime, const HostApi *api, SharedMemoryHandle &host_sm_handle, int32_t total_tasks,
     const std::vector<SchedulerTaskMetadata> &task_metadata, const std::vector<int64_t> &inline_completed_task_ids,
     const std::map<int32_t, simpler::hbg::GraphCalendarHint> &calendar_hints,
     const sm_layout::SegmentOffsets &device_segments, const void *uploaded_sm
 ) {
-    if (total_tasks < 0) return false;
+    if (total_tasks < 0) return PTO_RUNTIME_ERR_INTERNAL;
     const bool enable_peer_hints = std::strcmp(get_platform(), "a5") == 0;
     const size_t task_count = static_cast<size_t>(total_tasks);
     std::vector<bool> inline_completed(task_count, false);
@@ -207,7 +208,7 @@ inline bool publish_calendar_state(
             "A5 HBG calendar: Graph task id=%" PRId64 ": %s (body task %d)", graph_failed_task, graph_status.reason,
             graph_status.body_index
         );
-        return false;
+        return PTO_RUNTIME_ERR_INTERNAL;
     }
     if (graph_status.status == TemplateStatus::UNSUPPORTED) {
         // Named with its body index, as the MALFORMED case above is: the
@@ -219,7 +220,7 @@ inline bool publish_calendar_state(
             "not run",
             total_tasks, graph_failed_task, graph_status.reason, graph_status.body_index
         );
-        return false;
+        return PTO_RUNTIME_ERR_INTERNAL;
     }
     std::vector<int32_t> edges;
     std::vector<size_t> edge_begin(task_count, 0);
@@ -246,7 +247,7 @@ inline bool publish_calendar_state(
             const TaskPlacement placement = task_placement_from_active_mask(active_mask, &input.core_type_index);
             if (placement == TaskPlacement::UNSUPPORTED) {
                 log_unsupported(total_tasks, "an unsupported role mask", task_id);
-                return false;
+                return PTO_RUNTIME_ERR_INTERNAL;
             }
             input.active_mask = slot.active_mask.raw();
             if (input.active_mask != 0) input.timing_slot = slot.task_attrs.timing_slot();
@@ -273,7 +274,7 @@ inline bool publish_calendar_state(
     std::vector<int64_t> folded;
     if (!percounter_fold_dependency_tasks(inputs, folded_rows, folded)) {
         LOG_ERROR("A5 HBG calendar: invalid dependency-only task fanin");
-        return false;
+        return PTO_RUNTIME_ERR_INTERNAL;
     }
     if (!folded.empty()) LOG_TIMING("A5 HBG calendar: folded %zu dependency-only tasks", folded.size());
 
@@ -296,7 +297,7 @@ inline bool publish_calendar_state(
     if (worker_count < static_cast<int32_t>(PLATFORM_CORES_PER_BLOCKDIM) ||
         worker_count % PLATFORM_CORES_PER_BLOCKDIM != 0 || !plan_calendar_phases(inputs, graph_plan, &phases)) {
         LOG_ERROR("A5 calendar: unsupported task graph or worker topology");
-        return false;
+        return PTO_RUNTIME_ERR_INTERNAL;
     }
     {
         auto cache = std::static_pointer_cast<CalendarCache>(
@@ -304,7 +305,7 @@ inline bool publish_calendar_state(
         );
         if (cache != nullptr && !graph.invocations.empty() &&
             !validate_graph_config_structures(*cache, graph, calendar_hints))
-            return false;
+            return PTO_RUNTIME_ERR_INTERNAL;
         range_inputs.resize(phases.size());
         training.resize(phases.size());
         calendar_events.resize(phases.size());
@@ -408,7 +409,7 @@ inline bool publish_calendar_state(
                 api->pmu_enabled() ? task_metadata.data() : nullptr, enable_peer_hints
             )) {
             LOG_ERROR("A5 calendar: could not plan execution ranges or completion counters");
-            return false;
+            return PTO_RUNTIME_ERR_INTERNAL;
         }
     }
 
@@ -419,7 +420,7 @@ inline bool publish_calendar_state(
             GraphImageView{graph.section, graph.section_bytes}, &dump
         )) {
         LOG_ERROR("A5 HBG calendar: could not plan argument capture");
-        return false;
+        return PTO_RUNTIME_ERR_INTERNAL;
     }
     PercounterLayout layout{};
     if (!plan_layout(
@@ -428,18 +429,18 @@ inline bool publish_calendar_state(
             calendar.has_task_timing ? static_cast<uint32_t>(worker_count) : 0
         )) {
         LOG_ERROR("A5 HBG calendar: state layout overflow");
-        return false;
+        return PTO_RUNTIME_ERR_INTERNAL;
     }
     constexpr uint64_t alignment = 128;
-    if (layout.total_size > SIZE_MAX - alignment - calendar.bytes.size()) return false;
+    if (layout.total_size > SIZE_MAX - alignment - calendar.bytes.size()) return PTO_RUNTIME_ERR_INTERNAL;
     const uint64_t calendar_offset = (layout.total_size + alignment - 1) & ~(alignment - 1);
     const uint64_t calendar_end = calendar_offset + calendar.bytes.size();
     uint64_t allocation_size = calendar_end;
     uint64_t dump_offset = 0;
     if (dump.layout.total_size != 0) {
-        if (calendar_end > SIZE_MAX - alignment) return false;
+        if (calendar_end > SIZE_MAX - alignment) return PTO_RUNTIME_ERR_INTERNAL;
         dump_offset = (calendar_end + alignment - 1) & ~(alignment - 1);
-        if (dump.layout.total_size > SIZE_MAX - dump_offset) return false;
+        if (dump.layout.total_size > SIZE_MAX - dump_offset) return PTO_RUNTIME_ERR_INTERNAL;
         allocation_size = dump_offset + dump.layout.total_size;
     }
     const auto calendar_header = calendar.load<CalendarRangeHeader>(0);
@@ -450,7 +451,7 @@ inline bool publish_calendar_state(
         ) != 0 ||
         device_state == nullptr || host_base == nullptr) {
         LOG_ERROR("A5 HBG calendar: failed to obtain %" PRIu64 " scheduler state bytes", layout.total_size);
-        return false;
+        return PTO_RUNTIME_ERR_INTERNAL;
     }
     const uint64_t device_base = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(device_state));
 
@@ -460,13 +461,14 @@ inline bool publish_calendar_state(
     const size_t requested = static_cast<size_t>(calendar_header.notify_slots_count) + 1;
     const int lease_rc =
         api->acquire_scheduler_notifications(SchedulerNotificationPurpose::CALENDAR_COUNTER, requested, &notifications);
+    if (lease_rc == SIMPLER_RUNTIME_ERR_RESOURCE_WAIT) return lease_rc;
     if (lease_rc != 0 || notifications.addresses.size() != requested || notifications.owner == nullptr ||
         a5_soc_sram_add_address(notifications.addresses.back()) == 0) {
         LOG_ERROR(
             "A5 calendar: complete SoC SRAM lease required (requested=%zu, received=%zu, status=%d)", requested,
             notifications.addresses.size(), lease_rc
         );
-        return false;
+        return PTO_RUNTIME_ERR_INTERNAL;
     }
     const uint64_t lifecycle_notify = notifications.addresses.back();
     notifications.addresses.pop_back();
@@ -478,10 +480,10 @@ inline bool publish_calendar_state(
     external.callable_count = static_cast<uint64_t>(runtime->callable_table_len());
     if (!build_tables(inputs, layout, host_base, external, graph_plan)) {
         LOG_ERROR("A5 calendar: failed to build scheduler metadata");
-        return false;
+        return PTO_RUNTIME_ERR_INTERNAL;
     }
 
-    if (task_count != 0 && uploaded_sm == nullptr) return false;
+    if (task_count != 0 && uploaded_sm == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
     const auto address_space = std::strcmp(get_platform(), "a5sim") == 0 ? SchedulerCallableAddressSpace::HOST :
                                                                            SchedulerCallableAddressSpace::DEVICE;
     const uint64_t host_image = reinterpret_cast<uint64_t>(uploaded_sm);
@@ -502,16 +504,16 @@ inline bool publish_calendar_state(
         const auto &input = inputs[id];
         if (input.graph_invocation >= 0 || input.inline_completed || input.active_mask == 0) continue;
         const auto &payload = task_image::payload(uploaded_sm, device_segments, id);
-        if (payload.tensor_count < 0 || payload.scalar_count < 0) return false;
+        if (payload.tensor_count < 0 || payload.scalar_count < 0) return PTO_RUNTIME_ERR_INTERNAL;
         const uint32_t tensors = static_cast<uint32_t>(payload.tensor_count);
         const uint32_t scalars = static_cast<uint32_t>(payload.scalar_count);
         uint64_t arguments_address = 0;
         const void *arguments =
             reinterpret_cast<const uint8_t *>(uploaded_sm) + device_segments.scalar_pool + id * sizeof(DispatchPayload);
-        if (!image_address(arguments, sizeof(DispatchPayload), arguments_address)) return false;
+        if (!image_address(arguments, sizeof(DispatchPayload), arguments_address)) return PTO_RUNTIME_ERR_INTERNAL;
         if (input.has_predicate &&
             !image_address(&payload.predicate, sizeof(payload.predicate), counters[id].predicate_address))
-            return false;
+            return PTO_RUNTIME_ERR_INTERNAL;
         uint64_t functions[PLATFORM_CORES_PER_BLOCKDIM]{};
         for (uint32_t lane = 0; lane < PLATFORM_CORES_PER_BLOCKDIM; ++lane)
             if (input.active_mask & (1U << lane))
@@ -525,7 +527,7 @@ inline bool publish_calendar_state(
             LOG_ERROR(
                 "A5 HBG calendar: invalid argument metadata task=%zu status=%u", id, static_cast<unsigned>(prepared)
             );
-            return false;
+            return PTO_RUNTIME_ERR_INTERNAL;
         }
     }
 
@@ -534,7 +536,7 @@ inline bool publish_calendar_state(
         uint64_t base = 0;
         if (api->publish_graph_section(graph.section, graph.section_bytes, &source, &base) != 0) {
             LOG_ERROR("A5 HBG calendar: failed to publish %u Graph Definition bytes", graph.section_bytes);
-            return false;
+            return PTO_RUNTIME_ERR_INTERNAL;
         }
         runtime->publish_graph_section(static_cast<GraphSectionSource>(source), base, graph.section_bytes);
     }
@@ -547,7 +549,7 @@ inline bool publish_calendar_state(
             auto *host_dump = region_at<std::byte>(host_base, dump_offset);
             if (!initialize_calendar_args_dump_image(host_dump, dump, api->run_epoch(), dump_level)) {
                 LOG_ERROR("A5 HBG calendar: could not initialize argument capture");
-                return false;
+                return PTO_RUNTIME_ERR_INTERNAL;
             }
             runtime->add_pending_metadata(
                 static_cast<std::byte *>(device_state) + dump_offset, host_dump, dump.layout.total_size,
@@ -556,7 +558,7 @@ inline bool publish_calendar_state(
         }
         if (!bind_range_calendar(calendar, device_base, layout, host_base, notifications.addresses)) {
             LOG_ERROR("A5 calendar: failed to bind leased SoC SRAM counters");
-            return false;
+            return PTO_RUNTIME_ERR_INTERNAL;
         }
         if (notifications.owner != nullptr) runtime->retain_pending_resource(std::move(notifications.owner));
         auto *host_calendar = region_at<std::byte>(host_base, calendar_offset);
@@ -615,7 +617,7 @@ inline bool publish_calendar_state(
     runtime->add_pending_metadata(
         device_state, host_base, static_cast<size_t>(layout.upload_size), HostPhaseKind::Count, {}
     );
-    return true;
+    return 0;
 }
 
 }  // namespace simpler::percounter

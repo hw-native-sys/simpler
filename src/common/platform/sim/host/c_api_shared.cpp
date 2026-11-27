@@ -1627,7 +1627,7 @@ int simpler_run(
 // exists only onboard. So depth-2 pipelining is unreachable here rather than
 // switched off, and every overlap-dependent path in the shared runner base is
 // dead code when built for sim.
-int supports_concurrent_native_prepare_ctx(DeviceContextHandle) { return 0; }
+int supports_concurrent_native_prepare_ctx(DeviceContextHandle) { return PTO_NATIVE_PREPARE_UNAVAILABLE; }
 
 // Same reason, one step further on: with no second launched run reachable here,
 // there is never a predecessor to order anything behind. The entry exists so the

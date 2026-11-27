@@ -184,7 +184,7 @@ void runtime_collect_completion_feedback_impl(const Runtime *runtime, const Host
  */
 int release_run_bindings_impl(Runtime *runtime, const HostApi *api);
 extern "C" int set_run_ccu_workspace_impl(Runtime *, uint64_t) __attribute__((weak));
-__attribute__((weak)) int concurrent_native_prepare_supported_impl(void) { return 0; }
+__attribute__((weak)) int concurrent_native_prepare_supported_impl(void) { return PTO_NATIVE_PREPARE_UNAVAILABLE; }
 /**
  * Whether this runtime publishes a device-teardown report.
  *
@@ -1493,7 +1493,7 @@ static void emit_native_run_runner_wall(OnboardNativeRunContext *state) {
 }
 
 int supports_concurrent_native_prepare_ctx(DeviceContextHandle ctx) {
-    return ctx != nullptr && concurrent_native_prepare_supported_impl() != 0 ? 1 : 0;
+    return ctx != nullptr ? concurrent_native_prepare_supported_impl() : PTO_NATIVE_PREPARE_UNAVAILABLE;
 }
 
 /**
@@ -1953,7 +1953,8 @@ static int prepare_native_run(
             static_cast<unsigned long long>(state->descriptor.generation),
             static_cast<unsigned long long>(state->descriptor.run_epoch)
         );
-        const bool allow_prepared_successor = concurrent_native_prepare_supported_impl() != 0;
+        const bool allow_prepared_successor =
+            supports_concurrent_native_prepare_ctx(ctx) > PTO_NATIVE_PREPARE_UNAVAILABLE;
         if (!runner->try_reserve_native_run(
                 state, state->descriptor.pipeline_slot, state->descriptor.arena_bank, allow_prepared_successor,
                 independent_preparation, state->identity()
@@ -1967,7 +1968,11 @@ static int prepare_native_run(
         // A retry owns the same slot but receives a fresh attempt identity.
         // Adopt before attach/reclaim/provision/bind can fail; exact-epoch
         // cleanup then settles the saved plan even if bind is never reached.
-        runner->adopt_run_plan_attempt(state->descriptor.pipeline_slot, state->descriptor.run_epoch);
+        runner->adopt_run_plan_attempt(
+            state->descriptor.pipeline_slot, state->descriptor.run_epoch,
+            !independent_preparation &&
+                supports_concurrent_native_prepare_ctx(ctx) == PTO_NATIVE_PREPARE_DEVICE_ADDRESS_ONLY
+        );
         // Names the run every workspace request inside this prepare belongs to:
         // the arena commits below and the retained-temp grow record their
         // references against this identity.
