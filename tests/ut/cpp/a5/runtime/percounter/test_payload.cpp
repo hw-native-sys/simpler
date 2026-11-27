@@ -14,7 +14,10 @@
 
 uint64_t get_aicore_report_epoch();
 #include "lane_loop.h"
+#include "async_condition_writer.h"
+#include "fanin_reduction.h"
 #include "graph_template.h"
+#include "partial_join.h"
 #include "terminal_pipeline.h"
 #include "scheduler/argument_metadata.h"
 
@@ -799,11 +802,8 @@ TEST(PercounterAcquire, CntNotifyDoesNotReleaseFaninBeforeTheDeferredSubtask) {
         SchedulerCompletionCounterPlan plan;
         std::string error;
         ASSERT_TRUE(plan_percounter_completion_counters(inputs, &plan, &error)) << error;
-        ExternalAddresses external{};
-        external.completion_plan = &plan;
-        external.completion_notify = &address;
-        external.completion_notify_count = 1;
-        Fixture f(inputs, 2, external);
+        Fixture f(inputs);
+        bind_table_notifications(f.layout, f.control, reinterpret_cast<uint64_t>(f.control), plan, {address});
         const uint32_t expected = 3U * __builtin_popcount(mask);
         ASSERT_EQ(f.counters[0].completion_notify_target, expected);
         ASSERT_EQ(f.cfg[1].fanin_addresses[0] & PERCOUNTER_COMPLETION_NOTIFY, PERCOUNTER_COMPLETION_NOTIFY);
@@ -840,6 +840,234 @@ TEST(PercounterAcquire, CntNotifyDoesNotReleaseFaninBeforeTheDeferredSubtask) {
     }
 }
 
+TEST(PercounterAcquire, TransitiveSingleBlockChainDoesNotRequestNotifications) {
+    const int32_t edges[]{0, 1, 2, 3};
+    std::vector<TaskInput> inputs(5, task(1));
+    for (size_t i = 1; i < inputs.size(); ++i) {
+        inputs[i].fanin_count = i == 1 ? 1 : 2;
+        inputs[i].fanin_ids = edges + (i - inputs[i].fanin_count);
+    }
+    Fixture f(inputs);
+    const auto device = reinterpret_cast<uint64_t>(f.control);
+    EXPECT_EQ(reduce_table_waits(inputs, f.layout, f.control, device), 3U);
+    for (size_t i = 1; i < inputs.size(); ++i)
+        EXPECT_EQ(f.resolve(i).fanin_count, 1);
+    SchedulerCompletionCounterPlan plan;
+    std::string error;
+    ASSERT_TRUE(plan_percounter_completion_counters(inputs, &plan, &error)) << error;
+    ASSERT_TRUE(plan.chains.empty());
+    const auto stats = bind_planned_notifications(inputs, f.layout, f.control, device, plan, [](size_t count) {
+        ADD_FAILURE() << "Unexpected request for " << count << " notification slots";
+        return std::vector<uint64_t>{};
+    });
+    EXPECT_EQ(stats.groups, 0U);
+}
+
+TEST(PercounterAcquire, ExclusiveMultiblockInputsShareOneSlotWithinTheLeaseQuota) {
+    const int32_t edges[]{0, 1};
+    std::vector<TaskInput> inputs{task(2, 2), task(2, 2), task(1)};
+    inputs[2].fanin_ids = edges;
+    inputs[2].fanin_count = 2;
+    for (size_t quota : {3U, 2U, 1U, 0U}) {
+        SCOPED_TRACE(quota);
+        SchedulerCompletionCounterPlan plan;
+        ASSERT_TRUE(plan_percounter_completion_counters(inputs, &plan, nullptr));
+        ASSERT_EQ(plan.chains.size(), 2U);
+        Fixture f(inputs);
+        alignas(32) uint32_t slots[3][8]{};
+        const auto stats = bind_planned_notifications(
+            inputs, f.layout, f.control, reinterpret_cast<uint64_t>(f.control), plan, [&](size_t requested) {
+                EXPECT_EQ(requested, 1U);
+                std::vector<uint64_t> lease;
+                for (size_t i = 0; i < std::min(quota, requested); ++i)
+                    lease.push_back(reinterpret_cast<uint64_t>(slots[i]));
+                return lease;
+            }
+        );
+        EXPECT_EQ(stats.groups, quota ? 1U : 0U);
+        EXPECT_EQ(f.resolve(2).fanin_count, quota ? 1 : 2);
+        const auto slot = quota ? reinterpret_cast<uint64_t>(slots[0]) : 0;
+        EXPECT_EQ(f.counters[0].completion_notify_address, slot);
+        EXPECT_EQ(f.counters[1].completion_notify_address, slot);
+        f.drain();
+        f.expect_completed(2);
+        EXPECT_EQ(slots[0][0], quota ? 4U : 0U);
+    }
+}
+
+TEST(PercounterAcquire, UnusableSlotLeavesSyncAndSurvivingChainAheadOfJoins) {
+    const int32_t edges[]{0, 1};
+    std::vector<TaskInput> inputs{task(2, 2), task(2, 2), task(1), task(2, 3, true)};
+    inputs[2].fanin_ids = edges;
+    inputs[2].fanin_count = 2;
+    SchedulerCompletionCounterPlan plan;
+    ASSERT_TRUE(plan_percounter_completion_counters(inputs, &plan, nullptr));
+    Fixture f(inputs);
+    ASSERT_EQ(f.layout.sync_cohort_count, 1U);
+    alignas(32) uint32_t slots[2][8]{};
+    const auto sync = reinterpret_cast<uint64_t>(slots[0]);
+    const auto chain = reinterpret_cast<uint64_t>(slots[1]);
+    const auto stats = bind_planned_notifications(
+        inputs, f.layout, f.control, reinterpret_cast<uint64_t>(f.control), plan, [&](size_t requested) {
+            EXPECT_EQ(requested, 3U);
+            return std::vector<uint64_t>{sync + sizeof(uint32_t), sync, chain};
+        }
+    );
+    EXPECT_EQ(*region_at<uint64_t>(f.control, f.layout.sync_notify_offset), sync);
+    EXPECT_EQ(f.counters[3].completion_notify_address, chain);
+    EXPECT_EQ(stats.groups, 0U);
+    EXPECT_EQ(f.resolve(2).fanin_count, 2);
+    EXPECT_EQ(f.counters[0].completion_notify_address, 0U);
+    EXPECT_EQ(f.counters[1].completion_notify_address, 0U);
+}
+
+TEST(PercounterAcquire, DeferredMemberPublishesTheLastSharedSlotCredit) {
+    const int32_t edges[]{0, 1};
+    std::vector<TaskInput> inputs{task(2, 2), task(2, 2), task(1)};
+    inputs[2].fanin_ids = edges;
+    inputs[2].fanin_count = 2;
+    SchedulerCompletionCounterPlan plan;
+    ASSERT_TRUE(plan_percounter_completion_counters(inputs, &plan, nullptr));
+    Fixture f(inputs);
+    alignas(32) uint32_t completion = 0;
+    ASSERT_EQ(
+        bind_planned_notifications(
+            inputs, f.layout, f.control, reinterpret_cast<uint64_t>(f.control), plan,
+            [&](size_t) {
+                return std::vector<uint64_t>{reinterpret_cast<uint64_t>(&completion)};
+            }
+        ).groups,
+        1U
+    );
+    auto *image = reinterpret_cast<uint8_t *>(f.control);
+    int32_t release = 0;
+    std::array<unsigned, 3> executions{};
+    execute = [&](int64_t *args) {
+        const auto id = args[0];
+        ++executions[id];
+        if (id == 2) EXPECT_EQ(completion, 4U);
+        if (id != 1 || get_block_idx(args) != 1) return;
+        const auto lane = static_cast<uint32_t>(f.running_lane);
+        const auto offset = f.layout.async_groups_offset + lane * sizeof(pto2::resident::AsyncGroupData);
+        auto *record = percounter_init_async_record(f.control, lane, offset, f.control->async_run_epoch);
+        f.cfg[lane].async_group = record;
+        f.cfg[lane].async_entries = reinterpret_cast<DeferredCompletionEntry *>(image + record->entries_offset);
+        const pto2::resident::AsyncWriter writer{image, f.layout.total_size, f.control->async_run_epoch, offset, lane};
+        const CompletionToken token{
+            reinterpret_cast<uint64_t>(&release), 1, COMPLETION_ENGINE_SDMA, COMPLETION_TYPE_COUNTER, 0
+        };
+        EXPECT_TRUE(pto2::resident::register_completion_condition(writer, token));
+    };
+    f.drain_until(
+        [&] {
+            return completion == 3 && f.control->async_registered == 1;
+        },
+        "three immediate credits and a registered wait"
+    );
+    EXPECT_EQ(executions, (std::array<unsigned, 3>{2, 2, 0}));
+    EXPECT_EQ(f.control->async_settled, 0U);
+    uint32_t cursor = 0;
+    uint64_t pending = 0, target = 0;
+    EXPECT_FALSE(percounter_probe_fanin(f.cfg[0], f.resolve(2), &cursor, &pending, &target));
+    release = 1;
+    f.drain();
+    EXPECT_EQ(completion, 4U);
+    EXPECT_EQ(f.control->async_settled, 1U);
+    EXPECT_EQ(executions, (std::array<unsigned, 3>{2, 2, 1}));
+}
+
+TEST(PercounterAcquire, MovingTheChainHeadLeavesTheRemainingProducerAsResetHead) {
+    const int32_t edges[]{0, 1};
+    std::vector<TaskInput> inputs{task(2, 2), task(2), task(2, 3)};
+    inputs[2].fanin_ids = edges;
+    inputs[2].fanin_count = 2;
+    SchedulerCompletionCounterPlan plan;
+    std::string error;
+    ASSERT_TRUE(plan_percounter_completion_counters(inputs, &plan, &error)) << error;
+    ASSERT_EQ(plan.chains.size(), 1U);
+    ASSERT_EQ(plan.task_chains[0], plan.task_chains[2]);
+    ASSERT_EQ(plan.thresholds[2], 5U);
+    alignas(32) uint32_t words[16]{};
+    const auto original = reinterpret_cast<uint64_t>(&words[0]);
+    const auto merged = reinterpret_cast<uint64_t>(&words[8]);
+    Fixture f(inputs);
+    const auto stats = bind_planned_notifications(
+        inputs, f.layout, f.control, reinterpret_cast<uint64_t>(f.control), plan, [&](size_t requested) {
+            EXPECT_EQ(requested, 2U);
+            return std::vector<uint64_t>{original, merged};
+        }
+    );
+    ASSERT_EQ(stats.groups, 1U);
+    EXPECT_EQ(f.counters[0].completion_notify_address, merged);
+    EXPECT_EQ(f.counters[1].completion_notify_address, merged);
+    EXPECT_EQ(f.counters[2].completion_notify_address, original);
+    EXPECT_EQ(f.counters[2].completion_notify_target, 3U);
+    EXPECT_TRUE(percounter_completion_notify_head(f.counters[2], f.counters[2].value));
+}
+
+TEST(PercounterAcquire, PartialJoinCombinesExclusiveInputsAndPreservesTheSharedProducer) {
+    const int32_t edges[]{0, 2, 1, 0};
+    std::vector<TaskInput> inputs{task(2, 2), task(2), task(2, 3), task(2, 2), task(1)};
+    inputs[3].fanin_count = 4;
+    inputs[3].fanin_ids = edges;
+    inputs[4].fanin_count = 1;
+    inputs[4].fanin_ids = edges + 1;
+    SchedulerCompletionCounterPlan plan;
+    std::string error;
+    ASSERT_TRUE(plan_percounter_completion_counters(inputs, &plan, &error));
+    ASSERT_EQ(plan.chains.size(), 2U);
+    alignas(32) uint32_t words[2][8]{};
+    const auto shared = reinterpret_cast<uint64_t>(words[0]);
+    const auto merged = reinterpret_cast<uint64_t>(words[1]);
+    Fixture f(inputs);
+    const auto stats = bind_planned_notifications(
+        inputs, f.layout, f.control, reinterpret_cast<uint64_t>(f.control), plan, [&](size_t requested) {
+            EXPECT_EQ(requested, 2U);
+            return std::vector<uint64_t>{shared, merged};
+        }
+    );
+    ASSERT_EQ(stats.groups, 1U);
+    EXPECT_EQ(stats.removed_refs, 2U);
+    EXPECT_EQ(stats.single_block_members, 1U);
+    EXPECT_EQ(f.resolve(3).fanin_count, 2);
+    EXPECT_EQ(f.counters[2].completion_notify_address, shared);
+    EXPECT_TRUE(percounter_completion_notify_head(f.counters[0], f.counters[0].value));
+    EXPECT_EQ(f.counters[1].completion_notify_target, 3U);
+    auto issue = [&](int id, uint32_t count) {
+        percounter_issue_completion(percounter_completion_address(f.cfg[0], id), count);
+    };
+    issue(2, 3);
+    issue(0, 2);
+    uint32_t cursor = 0;
+    uint64_t pending = 0, target = 0;
+    EXPECT_TRUE(percounter_probe_fanin(f.cfg[0], f.resolve(4), &cursor, &pending, &target));
+    cursor = 0;
+    EXPECT_FALSE(percounter_probe_fanin(f.cfg[0], f.resolve(3), &cursor, &pending, &target));
+    issue(1, 1);
+    EXPECT_TRUE(percounter_probe_fanin(f.cfg[0], f.resolve(3), &cursor, &pending, &target));
+}
+
+TEST(PercounterAcquire, ATransitiveWaitCanBeRemovedThroughAnOrdinaryProducerOnly) {
+    const int32_t edges[]{0, 1, 2};
+    std::vector<TaskInput> inputs{task(1), task(2), task(2), task(1)};
+    inputs[1].fanin_ids = edges;
+    inputs[1].fanin_count = 1;
+    inputs[3].fanin_ids = edges;
+    inputs[3].fanin_count = 3;
+    for (const bool conditional : {false, true}) {
+        inputs[1].has_predicate = conditional;
+        Fixture f(inputs);
+        const auto removed = reduce_table_waits(inputs, f.layout, f.control, reinterpret_cast<uint64_t>(f.control));
+        EXPECT_EQ(removed, conditional ? 0U : 1U);
+        const auto consumer = f.resolve(3);
+        EXPECT_EQ(consumer.fanin_count, conditional ? 3 : 2);
+        if (!conditional) {
+            EXPECT_EQ(percounter_producer(f.cfg[0], consumer, 0), reinterpret_cast<uint64_t>(&f.counters[1].value));
+            EXPECT_EQ(percounter_producer(f.cfg[0], consumer, 1), reinterpret_cast<uint64_t>(&f.counters[2].value));
+        }
+    }
+}
+
 TEST(PercounterAcquire, SharedCntNotifyRetainsEarlierCompletionAndUnmappedTasksUseGm) {
     alignas(32) uint32_t completion = 0;
     const uint64_t address = reinterpret_cast<uint64_t>(&completion);
@@ -858,11 +1086,8 @@ TEST(PercounterAcquire, SharedCntNotifyRetainsEarlierCompletionAndUnmappedTasksU
     ASSERT_EQ(plan.chains.size(), 2U);
     ASSERT_EQ(plan.task_chains[0], plan.task_chains[1]);
     ASSERT_NE(plan.task_chains[0], plan.task_chains[2]);
-    ExternalAddresses external{};
-    external.completion_plan = &plan;
-    external.completion_notify = &address;
-    external.completion_notify_count = 1;
-    Fixture f(inputs, 2, external);
+    Fixture f(inputs);
+    bind_table_notifications(f.layout, f.control, reinterpret_cast<uint64_t>(f.control), plan, {address});
     EXPECT_EQ(f.counters[0].completion_notify_address, address);
     EXPECT_EQ(f.counters[1].completion_notify_address, address);
     EXPECT_EQ(f.counters[0].completion_notify_target, 2U);
@@ -1144,11 +1369,8 @@ TEST(PercounterPayload, NotifyTableCarriesOnlyTheMappedSetAddress) {
     // address the alias rule rejects is an unmapped cohort and is published as
     // zero; the table never carries the alias itself.
     const uint64_t first = UINT64_C(0x8000'0000);
-    const std::array<uint64_t, 3> sets{first, 0, first + 8};
-    ExternalAddresses external{};
-    external.sync_notify = sets.data();
-    external.sync_notify_count = sets.size();
-    ASSERT_TRUE(build_tables(inputs.data(), inputs.size(), layout, base, address, 2, external));
+    ASSERT_TRUE(build_tables(inputs.data(), inputs.size(), layout, base, address, 2));
+    bind_table_notifications(layout, base, address, {}, {first, 0, first + 8});
     const auto *table = region_at<uint64_t>(base, layout.sync_notify_offset);
     EXPECT_EQ(table[0], first);
     EXPECT_EQ(table[1], 0U);
@@ -2277,6 +2499,38 @@ TEST(PercounterAcquire, FoldedJoinStillWaitsForOffLaneCompletion) {
     f.drain();
     f.expect_completed(3);
     EXPECT_EQ(f.calls.size(), 2U);
+}
+
+TEST(PercounterAcquire, TerminalEntryJoinWaitsForBothPrefixBranches) {
+    const int32_t first = 0, vector_id = 2, last_inputs[]{1, 3};
+    std::vector<TaskInput> inputs{task(1, 2), task(2, 3), task(2, 4), task(7, 2), task(7, 2)};
+    inputs[2].fanin_ids = &first;
+    inputs[2].fanin_count = 1;
+    inputs[3].fanin_ids = &vector_id;
+    inputs[3].fanin_count = 1;
+    inputs[4].fanin_ids = last_inputs;
+    inputs[4].fanin_count = 2;
+    Fixture f(inputs, 2, {}, false, true, synchronous_task);
+    ASSERT_EQ(f.control->terminal.step_count, 3U);
+    ASSERT_EQ(f.control->terminal.prerequisite_count, 2U);
+    alignas(32) uint32_t notification{};
+    SchedulerCompletionCounterPlan plan;
+    const auto stats = bind_planned_notifications(
+        inputs, f.layout, f.control, reinterpret_cast<uint64_t>(f.control), plan, [&](size_t requested) {
+            EXPECT_EQ(requested, 1U);
+            return std::vector<uint64_t>{reinterpret_cast<uint64_t>(&notification)};
+        }
+    );
+    ASSERT_EQ(stats.removed_terminal_refs, 1U);
+    ASSERT_EQ(f.control->terminal.prerequisite_count, 1U);
+    const auto id = f.control->terminal.prerequisites[0];
+    percounter_issue_completion(percounter_completion_address(f.cfg[0], 1), 3);
+    EXPECT_FALSE(f.completed(id));
+    percounter_issue_completion(percounter_completion_address(f.cfg[0], 0), 1);
+    EXPECT_FALSE(f.completed(id));
+    percounter_issue_completion(percounter_completion_address(f.cfg[0], 0), 1);
+    EXPECT_TRUE(f.completed(id));
+    EXPECT_FALSE(f.sinks_complete());
 }
 
 TEST(PercounterAcquire, TerminalPipelineRequiresClosedSuffixAndKeepsIndependentInput) {
