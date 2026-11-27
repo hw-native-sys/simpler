@@ -249,8 +249,13 @@ class TestDirectMPIHostLifetime:
         try:
             if abandon:
                 o._o._fail_run_submission.side_effect = RuntimeError("no cancellation acknowledgement")
+                # A lost acknowledgement alone cannot establish that the native fence is still pending.
+                o._o._run_done.return_value = False
+                o._o._run_cancel_cleanup_failed.return_value = False
                 with pytest.raises(ValueError, match="stop graph"):
                     w._submit_l3_locked(build, None, CallConfig())
+                o._o._wait_run.assert_not_called()
+                o._o._release_run.assert_not_called()
             else:
                 handle = w._submit_l3_locked(build, None, CallConfig())
             with pytest.raises(BufferError, match="live CPU exports"):

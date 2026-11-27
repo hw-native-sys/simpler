@@ -138,8 +138,12 @@ struct NativeRunContext {
 
     int await_peer_cancel_progress() {
         if (peer_cancel_request != nullptr) {
-            const int timeout_ms = runner->peer_cancel_wait_timeout_ms();
             const auto start = std::chrono::steady_clock::now();
+            const int timeout_ms = runner->peer_cancel_wait_timeout_ms();
+            const auto deadline = peer_cancel_observation_deadline.value_or(
+                timeout_ms < 0 ? std::chrono::steady_clock::time_point::max() :
+                                 start + std::chrono::milliseconds(timeout_ms)
+            );
             // Keep short completions fast, but let a healthy long-running kernel
             // execute without occupying a host core for its entire lifetime.
             const auto spin_until = start + std::chrono::microseconds(100);
@@ -147,8 +151,7 @@ struct NativeRunContext {
                 const auto step = poll_peer_cancel_progress();
                 if (step) return *step;
                 const auto now = std::chrono::steady_clock::now();
-                if (timeout_ms >= 0 && now - start >= std::chrono::milliseconds(timeout_ms))
-                    return SIMPLER_NATIVE_RUN_WAIT_INCOMPLETE;
+                if (now >= deadline) return SIMPLER_NATIVE_RUN_WAIT_INCOMPLETE;
                 if (now >= spin_until) std::this_thread::sleep_for(std::chrono::microseconds(50));
             }
         }

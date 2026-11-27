@@ -1251,6 +1251,19 @@ int supports_joined_diagnostic_launch_ctx(DeviceContextHandle ctx, RuntimeHandle
  */
 int simpler_launch_run_joined(DeviceContextHandle ctx, RuntimeHandle runtime, RuntimeHandle predecessor);
 
+/** Whether this context can enqueue work behind a private activation gate. */
+int supports_execution_gate_ctx(DeviceContextHandle ctx);
+
+/** Submit a prepared call without authorizing execution. A non-null predecessor
+ * supplies execution-claim admission only. Unsupported leaves the call prepared.
+ */
+int simpler_enqueue_run_held(DeviceContextHandle ctx, RuntimeHandle runtime, RuntimeHandle predecessor);
+
+/** Publish an immutable GO (1) or CANCEL (2) to this live call. The caller holds
+ * the native operation lease through this call. Submission does not prove retirement.
+ */
+int simpler_release_execution_gate(DeviceContextHandle ctx, RuntimeHandle runtime, uint32_t decision);
+
 /**
  * Nonblocking own-execution completion query after launch. Returns POLL_*.
  * COMPLETE proves owned physical retirement, without reading semantic status

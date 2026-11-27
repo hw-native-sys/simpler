@@ -15,8 +15,12 @@ using aclError = int;
 using aclrtStream = void *;
 using aclrtContext = void *;
 using aclrtEvent = void *;
+using aclrtNotify = void *;
 using aclmdlRI = void *;
 constexpr int ACL_SUCCESS = 0;
+constexpr uint64_t ACL_NOTIFY_DEFAULT = 0;
+constexpr int ACL_MEM_MALLOC_NORMAL_ONLY = 0;
+
 constexpr int ACL_HBM_MEM = 0;
 constexpr int ACL_ERROR_NONE = 0;
 constexpr int ACL_ERROR_RT_MEMORY_ALLOCATION = 207001;
@@ -27,7 +31,7 @@ constexpr uint32_t ACL_EVENT_TIME_LINE = 8;
 constexpr int ACL_RT_DEV_RES_CUBE_CORE = 0;
 constexpr int ACL_RT_DEV_RES_VECTOR_CORE = 1;
 enum aclrtEventRecordedStatus { ACL_EVENT_RECORDED_STATUS_NOT_READY, ACL_EVENT_RECORDED_STATUS_COMPLETE };
-enum aclrtMemcpyKind { ACL_MEMCPY_HOST_TO_DEVICE = 1 };
+enum aclrtMemcpyKind { ACL_MEMCPY_HOST_TO_DEVICE = 1, ACL_MEMCPY_DEVICE_TO_HOST = 2 };
 enum aclmdlRICaptureStatus {
     ACL_MODEL_RI_CAPTURE_STATUS_NONE,
     ACL_MODEL_RI_CAPTURE_STATUS_ACTIVE,
@@ -44,6 +48,16 @@ int aclFinalize();
 int aclrtGetDevice(int32_t *);
 int aclrtGetCurrentContext(aclrtContext *out);
 int aclrtSetCurrentContext(aclrtContext context);
+int aclrtCreateStream(aclrtStream *);
+int aclrtDestroyStream(aclrtStream);
+int aclrtCreateNotify(aclrtNotify *, uint64_t);
+int aclrtDestroyNotify(aclrtNotify);
+int aclrtRecordNotify(aclrtNotify, aclrtStream);
+int aclrtWaitAndResetNotify(aclrtNotify, aclrtStream, uint32_t);
+int aclrtMalloc(void **, size_t, int);
+int aclrtFree(void *);
+int aclrtMallocHost(void **, size_t);
+int aclrtFreeHost(void *);
 int aclrtGetMemInfo(int, size_t *, size_t *);
 int aclrtCreateEventExWithFlag(aclrtEvent *, uint32_t);
 int aclrtDestroyEvent(aclrtEvent);

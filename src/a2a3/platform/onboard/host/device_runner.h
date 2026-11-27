@@ -128,6 +128,14 @@ public:
         return shared.live_owner_count() == 0 || !shared.aicore_replacement_pending();
     }
 
+    bool supports_execution_gate() const override { return !execution_mode_latch().is_kernel(); }
+    int bind_execution_gate(PreparedExecution &prepared) override {
+        prepared.kernel_args.args.execution_gate_address = prepared.execution_gate->device_address();
+        prepared.kernel_args.args.execution_gate_identity = prepared.identity.dispatch_id;
+        prepared.kernel_args.args.execution_gate_generation = prepared.identity.generation;
+        return 0;
+    }
+
     // Boundary markers may have been recorded on any owned pair. All pairs must
     // retire before destroying the markers. `destroy_run_streams()` runs ahead of
     // `finalize_common()` but keeps handles whose destroy failed, so this checks

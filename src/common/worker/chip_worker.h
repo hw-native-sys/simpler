@@ -604,13 +604,7 @@ public:
     CreditEntries credit_entries() const {
         return CreditEntries{device_ctx_, credit_generation_fn_, credit_wait_fn_, credit_cancel_fn_};
     }
-    /**
-     * Whether this worker holds a live communication session or global domain.
-     *
-     * A joined successor must not depend on either: both are released by the
-     * child before its device reset, so a run ordered behind another one cannot
-     * be allowed to still be naming them when that happens.
-     */
+    /// Includes resources that cannot participate in ordered early launch.
     bool holds_live_comm_resources() const;
     /**
      * Declare whether this worker's host side still owns exported device
@@ -821,6 +815,9 @@ private:
     using CallerStreamSubmitFn = decltype(&simpler_submit_run_on_stream);
     CallerStreamSubmitFn submit_run_on_stream_fn_ = nullptr;
     SimplerJoinedLaunchFn launch_run_joined_fn_ = nullptr;
+    decltype(&simpler_enqueue_run_held) enqueue_run_held_fn_ = nullptr;
+    decltype(&simpler_release_execution_gate) release_execution_gate_fn_ = nullptr;
+    decltype(&supports_execution_gate_ctx) supports_execution_gate_fn_ = nullptr;
     SimplerNativeRunFn poll_run_fn_ = nullptr;
     SimplerNativeRunFn query_run_completion_fn_ = nullptr;
     SimplerNativeRunFn observes_shared_streams_fn_ = nullptr;
@@ -937,6 +934,19 @@ private:
     CommDestroyFn comm_defer_destroy_vote_fn_ = nullptr;
     void *device_ctx_ = nullptr;
     std::vector<CommSession> comm_sessions_;
+    // Empty spans retain the identity of an untracked or partially initialized allocation.
+    struct JoinedDomainAllocation {
+        size_t rank_count;
+        uint32_t domain_rank;
+        std::vector<CallerDeviceSpan> spans;
+    };
+    std::map<std::pair<uint64_t, uint64_t>, JoinedDomainAllocation> joined_domain_spans_;
+    uint64_t comm_join_generation_ = 1;
+    bool comm_join_unsupported_ = false;
+    void advance_comm_join_generation();
+    /// Zero rejects early launch. A nonzero generation identifies the complete domain snapshot.
+    uint64_t joined_comm_generation() const;
+    uint64_t append_joined_comm_spans(std::vector<CallerDeviceSpan> &spans) const;
     std::unordered_map<uint64_t, size_t> comm_session_index_;
     std::unordered_set<uint64_t> consumed_comm_handles_;
     std::unordered_set<uint64_t> global_domain_ids_;
@@ -958,6 +968,7 @@ private:
     enum class NativeRunPhase : uint8_t {
         PREPARING,
         PREPARED,
+        ENQUEUED_HELD,
         LAUNCHED,
         REAPED,
         CALLER_SUBMITTED,
@@ -1062,6 +1073,9 @@ private:
     /** Which operation a lease is being taken for; decides blocking and the admitted phases. */
     enum class NativeRunOp : uint8_t {
         Launch,
+        HeldEnqueue,
+        HeldClaimPredecessor,
+        ReleaseGate,
         BindPeerCancel,
         Poll,
         QueryCompletion,
@@ -1088,6 +1102,11 @@ private:
         ChipWorkerNativeRun &waiting_attempt
     );
     void submit_native_run_to_caller(const ChipWorkerNativeRun &run, void *caller_stream);
+    bool supports_execution_gate() const;
+    // The predecessor supplies only the execution claim, never a device event.
+    bool
+    enqueue_native_run_held(const ChipWorkerNativeRun &run, const ChipWorkerNativeRun *predecessor, bool &credit_full);
+    void release_native_run_held(const ChipWorkerNativeRun &run);
     bool progress_native_run_observation(const ChipWorkerNativeRun &run);
     bool poll_native_run_impl(const ChipWorkerNativeRun &run, bool observation_requested);
     void wait_native_run_completion(const ChipWorkerNativeRun &run);

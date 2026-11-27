@@ -1678,6 +1678,28 @@ def test_two_frame_hbg_publishes_failure_instead_of_staged_when_prepare_fails():
         harness.close()
 
 
+@pytest.mark.parametrize("grant", [worker_mod._OFF_ENTRY_PREPARE_ORDERED, worker_mod._OFF_ENTRY_ENQUEUE_BEFORE_SUCCESS])
+def test_staged_preparation_refusal_preserves_the_next_run(grant):
+    harness = _TwoFrameLoopHarness(chip_runtime="host_build_graph")
+    try:
+        harness.cw.prepare_errors[(0, 11)] = worker_mod.RunPreparationRefused("preparation refused")
+        harness.publish(0, 1, state=worker_mod._PREPARE_READY)
+        harness.start()
+        harness.wait_state(0, worker_mod._FRAME_STAGED)
+        _mailbox_store_i32(harness.mailbox_addr + harness._entry_offset(0) + grant, 1)
+        harness.wait_state(0, worker_mod._TASK_FAILED)
+        assert not harness.cw.launched[0].is_set()
+        assert _mailbox_load_i32(harness.accepted_addr(0)) == 0
+        assert not harness.cw.admission_stopped
+
+        harness.cw.completed[1].set()
+        harness.publish(1, 2, run_id=6)
+        harness.wait_state(1, worker_mod._TASK_DONE)
+        assert harness.cw.launched[1].is_set()
+    finally:
+        harness.close()
+
+
 def test_two_frame_hbg_waits_for_first_token_to_launch_before_preparing_second():
     harness = _TwoFrameLoopHarness(
         supports_concurrent_native_prepare=True,
@@ -4170,6 +4192,9 @@ class TestRunHandle:
                 events.append("close")
 
         class NativeOrchestrator:
+            def _cancel_wait_any(self):
+                pass
+
             def __init__(self):
                 self.failures_left = failures
 
@@ -4299,18 +4324,22 @@ class TestRunHandle:
     def test_unsettled_graph_cancellation_abandons_the_handle_before_close(self):
         worker, events = self._submission_failure_worker(failures=2)
         graph_error = ValueError("bad graph")
+        completion = []
 
         def bad_graph(*_args):
             raise graph_error
 
         with pytest.raises(ValueError) as excinfo:
-            worker._submit_l3_locked(bad_graph, None, cast(Any, object()))
+            worker._submit_locked(bad_graph, None, cast(Any, object()), completion_callback=completion.append)
 
         assert excinfo.value is graph_error
+        assert len(completion) == 1
+        assert isinstance(completion[0], worker_mod.RunReclamationUnconfirmed)
         assert events == ["begin", "scope_begin", "scope_end", "fail", "fail"]
         assert not worker._accepted_run_handles
         assert len(worker._abandoned_run_handles) == 1
         assert worker._abandoned_run_handles[0]._keepalive is not None
+        assert completion[0].__cause__ is worker._abandoned_run_handles[0]._error
         assert worker._ordered_cleanup_error is not None
         with pytest.raises(RuntimeError, match="no further work is admitted"):
             worker._require_no_ordered_cleanup_failure("submit")
@@ -4395,6 +4424,25 @@ class TestRunHandle:
         assert events.index("close_all:(1,)") < events.index("close") < events.index("release_host:1")
         assert events.index("release_host:1") < events.index("release_buffers")
 
+    def test_graph_cancellation_lost_ack_can_finalize_if_native_fence_is_terminal(self, monkeypatch):
+        worker, events = self._submission_failure_worker(failures=2)
+        graph_error = ValueError("bad graph")
+        completion = []
+        monkeypatch.setattr(worker._orch, "_run_done", lambda _run_id: True, raising=False)
+
+        def bad_graph(*_args):
+            raise graph_error
+
+        with pytest.raises(ValueError) as excinfo:
+            worker._submit_locked(bad_graph, None, cast(Any, object()), completion_callback=completion.append)
+
+        assert excinfo.value is graph_error
+        assert len(completion) == 1
+        assert not isinstance(completion[0], worker_mod.RunReclamationUnconfirmed)
+        assert events == ["begin", "scope_begin", "scope_end", "fail", "fail", "wait", "release"]
+        assert not worker._abandoned_run_handles
+        worker.close()
+
     def test_unsettled_graph_cancellation_publishes_through_a_cv_enter_interrupt(self):
         publication_interrupt = KeyboardInterrupt("cancellation publication")
         cancellation_error = RuntimeError("injected cancellation failure")
@@ -4427,6 +4475,9 @@ class TestRunHandle:
                 return None
 
         class NativeOrchestrator:
+            def _cancel_wait_any(self):
+                pass
+
             def __init__(self, lifecycle_cv):
                 self.lifecycle_cv = lifecycle_cv
                 self.cancellations = 0
@@ -4700,6 +4751,9 @@ class TestRunHandle:
                 native_closes.append("close")
 
         class NativeOrchestrator:
+            def _cancel_wait_any(self):
+                pass
+
             complete = False
 
             def _wait_run_for(self, run_id, timeout):
@@ -5181,6 +5235,9 @@ class TestRunHandle:
                 released_refs.append("released")
 
         class NativeOrchestrator:
+            def _cancel_wait_any(self):
+                pass
+
             def _wait_run(self, run_id):
                 assert run_id == 1
 
@@ -5239,6 +5296,9 @@ class TestRunHandle:
                 return super().__setattr__(name, value)
 
         class NativeOrchestrator:
+            def _cancel_wait_any(self):
+                pass
+
             def _run_done(self, run_id):
                 assert run_id == 1
                 return False
@@ -5298,6 +5358,9 @@ class TestRunHandle:
                 return super().__setattr__(name, value)
 
         class NativeOrchestrator:
+            def _cancel_wait_any(self):
+                pass
+
             def _wait_run(self, run_id):
                 native_waits.append(run_id)
 
@@ -5348,6 +5411,9 @@ class TestRunHandle:
                 return None
 
         class NativeOrchestrator:
+            def _cancel_wait_any(self):
+                pass
+
             def _wait_run(self, run_id):
                 assert run_id == 1
 
@@ -5392,6 +5458,9 @@ class TestRunHandle:
         released_runs: list[int] = []
 
         class NativeOrchestrator:
+            def _cancel_wait_any(self):
+                pass
+
             def _wait_run_for(self, run_id, timeout):
                 assert run_id == 1
                 native_waits.append(("timed", timeout))
@@ -5451,6 +5520,9 @@ class TestRunHandle:
                 raise cleanup_error
 
         class NativeOrchestrator:
+            def _cancel_wait_any(self):
+                pass
+
             def _wait_run(self, run_id):
                 native_waits.append(run_id)
 
@@ -5586,6 +5658,9 @@ class TestRunHandle:
                     raise interrupt
 
         class NativeOrchestrator:
+            def _cancel_wait_any(self):
+                pass
+
             def _wait_run(self, run_id):
                 assert run_id == 1
 
@@ -5824,6 +5899,9 @@ class TestRunHandle:
                 return _native_control_payload(self.released_regions, worker_id, payload)
 
         class NativeOrchestrator:
+            def _cancel_wait_any(self):
+                pass
+
             def __init__(self):
                 self.released_runs = []
 
@@ -5931,6 +6009,9 @@ class TestRunHandle:
                 return result
 
         class NativeOrchestrator:
+            def _cancel_wait_any(self):
+                pass
+
             def _release_run(self, run_id):
                 raise AssertionError(f"ambiguous run {run_id} must stay owned until tree teardown")
 
@@ -6471,6 +6552,8 @@ class TestRunHandle:
                 if err is not None:
                     raise err
 
+        fences = []
+        worker._orch = cast(Any, SimpleNamespace(_set_comm_execution_fence=lambda *args: fences.append(args)))
         worker._worker = cast(Any, FakeControlWorker())
         handle = worker_mod.CommDomainHandle(
             name="marker-fail",
@@ -6505,6 +6588,7 @@ class TestRunHandle:
         worker_close = Worker(level=3, num_sub_workers=0)
         worker_close._config = {"platform": "a5"}
         worker_close._worker = cast(Any, FakeControlWorker())
+        worker_close._orch = worker._orch
         handle_close = worker_mod.CommDomainHandle(
             name="marker-fail-close",
             workers=(0, 1),
@@ -6524,6 +6608,7 @@ class TestRunHandle:
         assert isinstance(marker_err, worker_mod._DomainReleaseMarkerCleanupError)
         assert worker_close._cleanup_journal.drive_kinds({"domain-marker-cleanup"}) is None
         assert calls == {0: 2, 1: 2}
+        assert fences == [(7, False), (8, False)]
 
     @pytest.mark.parametrize("outcome", ["reclaimed", "markers", "unconfirmed"])
     def test_native_mpi_release_lost_reply_uses_published_outcome_without_replaying(self, outcome):
@@ -7472,6 +7557,22 @@ class TestUnreclaimedDeviceStateIsNeverSilent:
         worker._worker = cast(Any, object())
         return worker
 
+    @staticmethod
+    def _domain_worker():
+        class FenceRecorder:
+            def __init__(self):
+                self.active_fences = set()
+
+            def _set_comm_execution_fence(self, allocation_id, active):
+                if active:
+                    self.active_fences.add(allocation_id)
+                else:
+                    self.active_fences.discard(allocation_id)
+
+        worker = TestUnreclaimedDeviceStateIsNeverSilent._worker()
+        worker._orch = cast(Any, FenceRecorder())
+        return worker
+
     @pytest.mark.parametrize("failed_rank_owns", [False, True])
     @pytest.mark.parametrize("members", [(0, 1, 2), (1, 2), (2, 1)])
     @pytest.mark.parametrize("unknown_reply", [False, True])
@@ -7483,7 +7584,7 @@ class TestUnreclaimedDeviceStateIsNeverSilent:
         A failed rank may retain an unpublished allocation for late import.
         A rank that failed before acquiring ownership has no cleanup debt.
         """
-        worker = self._worker()
+        worker = self._domain_worker()
         worker._config = {"device_ids": [0, 1, 2]}
         resources = worker_mod._RunResources()
         worker._building_run_resources = resources
@@ -7517,6 +7618,9 @@ class TestUnreclaimedDeviceStateIsNeverSilent:
 
         handle = resources.live_domains["d"]
         assert handle.workers == owners
+        orch = worker._orch
+        assert orch is not None
+        assert orch.active_fences == {handle.allocation_id}
         assert handle.contexts == {}, "failed initialization must not publish usable contexts"
         assert worker._live_domains["d"] is handle
         assert resources.requires_ordered_cleanup, "a leaked window did not degrade the successor"
@@ -7538,6 +7642,7 @@ class TestUnreclaimedDeviceStateIsNeverSilent:
         monkeypatch.setattr(worker, "_dispatch_control_domain", capture_release)
         worker._release_domain_claimed(handle)
         assert not worker._comm_domain_alloc_errors
+        assert not orch.active_fences
         assert (worker._comm_domain_error is not None) is (unknown_reply and not failed_rank_owns)
 
         assert release_headers == {
@@ -7662,7 +7767,7 @@ class TestUnreclaimedDeviceStateIsNeverSilent:
 
     @pytest.mark.parametrize("acknowledged", [False, True])
     def test_a_fully_failed_domain_allocation_owes_nothing(self, monkeypatch, acknowledged):
-        worker = self._worker()
+        worker = self._domain_worker()
         worker._config = {"device_ids": [0, 1, 2]}
         resources = worker_mod._RunResources()
         worker._building_run_resources = resources
@@ -7687,6 +7792,9 @@ class TestUnreclaimedDeviceStateIsNeverSilent:
         assert "d" not in worker._live_domains
         assert not resources.requires_ordered_cleanup
         assert bool(worker._comm_domain_alloc_errors) is not acknowledged
+        orch = worker._orch
+        assert orch is not None
+        assert orch.active_fences == (set() if acknowledged else set(attempted))
         with pytest.raises(RuntimeError, match="no rank committed" if acknowledged else "admission stopped"):
             worker._allocate_domain(name="retry", workers=(0, 1, 2), window_size=64, buffers=[])
         assert len(attempted) == (2 if acknowledged else 1)
@@ -10322,3 +10430,17 @@ def test_peer_cancel_before_activation_discards_unstarted_ccu(monkeypatch, peer_
         reclaim.assert_called_once_with()
     else:
         reclaim.assert_not_called()
+
+
+def test_public_run_identity_capacity_is_a_read_only_directory_limit():
+    worker = Worker(level=3, device_ids=[0, 1], num_sub_workers=0, platform="a2a3", runtime="host_build_graph")
+    # Querying directory capacity before init must not initialize devices or
+    # claim that this many execution slots have been granted.
+    assert worker.run_identity_capacity > 2
+    with pytest.raises(AttributeError):
+        worker.run_identity_capacity = 1
+
+
+def test_public_run_identity_capacity_matches_bootstrap_grant_on_sim():
+    worker = Worker(level=3, device_ids=[0, 1], num_sub_workers=0, platform="a2a3sim", runtime="host_build_graph")
+    assert worker.run_identity_capacity == 2

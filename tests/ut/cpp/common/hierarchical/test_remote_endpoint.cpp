@@ -1214,6 +1214,53 @@ TEST(RemoteEndpoint, PerCardCapacityAndLaunchFlowThroughWorker) {
     }
 }
 
+TEST(RemoteEndpoint, CancelHeldRunRetainsStagingCreditUntilRemoteAcknowledgement) {
+    using Type = remote_l3::FrameType;
+    using Ack = remote_l3::StageAck;
+    class Transport final : public FakeRemoteTransport {
+    public:
+        uint32_t task_pipeline_depth() const override { return 2; }
+        std::vector<Type> sent;
+        int32_t ack{0};
+        bool try_submit_staging_frame(const std::vector<uint8_t> &frame) override {
+            sent.push_back(remote_l3::decode_frame(frame).header.frame_type);
+            return true;
+        }
+        int32_t poll_staging_reply(uint64_t token) override {
+            EXPECT_EQ(token, 1U);
+            return std::exchange(ack, 0);
+        }
+    };
+    Ring ring;
+    ring.init(1ULL << 20);
+    auto transport = std::make_unique<Transport>();
+    auto *raw = transport.get();
+    RemoteL3Endpoint endpoint(3, 99, "fake", std::move(transport), WorkerEndpointKind::REMOTE_L2);
+    WorkerDispatch dispatch{};
+    dispatch.task_slot = make_slot(ring, scalar_args());
+    dispatch.dispatch_id = 1;
+    dispatch.prepare_only = true;
+    ring.slot_state(dispatch.task_slot)->run_id = 40;
+    endpoint.submit_progress(&ring, dispatch);
+    WorkerEndpointProgress event;
+    EXPECT_FALSE(endpoint.poll_progress(event));
+    raw->ack = static_cast<int32_t>(Ack::PREPARED);
+    ASSERT_TRUE(endpoint.poll_progress(event));
+    ASSERT_EQ(event.kind, WorkerProgressKind::FRAME_STAGED);
+    endpoint.cancel_staged_progress(40);
+    EXPECT_FALSE(endpoint.poll_progress(event));
+    EXPECT_FALSE(endpoint.activate_progress(40));
+    EXPECT_EQ(endpoint.available_staging_transport(), 0U);
+    EXPECT_EQ(raw->sent, (std::vector<Type>{Type::TASK_STAGE, Type::TASK_CANCEL}));
+    raw->ack = static_cast<int32_t>(Ack::CANCELLED);
+    ASSERT_TRUE(endpoint.poll_progress(event));
+    EXPECT_EQ(event.kind, WorkerProgressKind::COMPLETED);
+    EXPECT_EQ(event.completion.outcome, EndpointOutcome::TASK_FAILURE);
+    EXPECT_FALSE(event.completion.execution_unconfirmed);
+    EXPECT_EQ(endpoint.available_staging_transport(), 1U);
+    ring.shutdown();
+}
+
 TEST(RemoteEndpoint, StagingCreditIsReturnedAfterActivationHandoff) {
     class StagingTransport final : public FakeRemoteTransport {
     public:

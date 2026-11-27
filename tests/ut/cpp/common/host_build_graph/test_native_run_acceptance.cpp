@@ -193,3 +193,54 @@ TEST(NativeRunAcceptanceTest, UndeliveredCancellationAndExpiredWaitDoNotProveRet
         EXPECT_EQ(runner.drains, 1);
     }
 }
+
+TEST(NativeRunAcceptanceTest, ObservationKeepsTheFirstNativeDeadline) {
+    using Context = NativeRunContext<CancelRunner>;
+    CancelRunner runner;
+    runner.timeout_ms = 500;
+    int32_t request = 0;
+    Context context(&runner, CallConfig{}, 0, make_descriptor(nullptr), nullptr);
+    ASSERT_TRUE(context.bind_peer_cancel(&request));
+    context.active_execution = std::make_unique<CancelRunner::ActiveExecution>();
+    runner.poll = [] {
+        return SIMPLER_NATIVE_RUN_POLL_NOT_READY;
+    };
+    ASSERT_FALSE(context.progress_peer_cancel_observation());
+    ASSERT_TRUE(context.peer_cancel_observation_deadline);
+    const auto deadline = *context.peer_cancel_observation_deadline;
+
+    runner.timeout_ms = 100;
+    (void)context.progress_peer_cancel_observation();
+    EXPECT_EQ(context.peer_cancel_observation_deadline, deadline);
+}
+
+TEST(NativeRunAcceptanceTest, CleanupAfterAnExpiredObservationCanStillProveCompletion) {
+    using Context = NativeRunContext<CancelRunner>;
+    CancelRunner runner;
+    runner.timeout_ms = 0;
+    int32_t request = 0;
+    Context context(&runner, CallConfig{}, 0, make_descriptor(nullptr), nullptr);
+    context.active_execution = std::make_unique<CancelRunner::ActiveExecution>();
+    ASSERT_TRUE(context.bind_peer_cancel(&request));
+
+    runner.poll = [] {
+        return SIMPLER_NATIVE_RUN_POLL_NOT_READY;
+    };
+    ASSERT_EQ(context.progress_peer_cancel_observation(), SIMPLER_NATIVE_RUN_WAIT_INCOMPLETE);
+    runner.timeout_ms = -1;
+    const auto timeout = context.drain_with_peer_cancel();
+    EXPECT_EQ(timeout.device_rc, SIMPLER_NATIVE_RUN_WAIT_INCOMPLETE);
+    EXPECT_FALSE(timeout.physical_complete);
+    EXPECT_EQ(runner.drains, 0);
+
+    __atomic_store_n(&request, 1, __ATOMIC_RELEASE);
+    EXPECT_EQ(context.drain_with_peer_cancel().device_rc, SIMPLER_NATIVE_RUN_WAIT_INCOMPLETE);
+    EXPECT_EQ(runner.requested_execution, context.active_execution.get());
+    runner.poll = [] {
+        return SIMPLER_NATIVE_RUN_POLL_COMPLETE;
+    };
+    const auto retired = context.drain_with_peer_cancel();
+    EXPECT_EQ(retired.device_rc, -108);
+    EXPECT_TRUE(retired.physical_complete);
+    EXPECT_EQ(runner.drains, 1);
+}

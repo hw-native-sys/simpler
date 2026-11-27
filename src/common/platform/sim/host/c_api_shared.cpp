@@ -1699,6 +1699,10 @@ int supports_joined_native_launch_ctx(DeviceContextHandle) { return 0; }
 // answers the same refusal its non-diagnostic sibling does.
 int supports_joined_diagnostic_launch_ctx(DeviceContextHandle, RuntimeHandle, RuntimeHandle) { return 0; }
 
+int supports_execution_gate_ctx(DeviceContextHandle) { return 0; }
+int simpler_enqueue_run_held(DeviceContextHandle, RuntimeHandle, RuntimeHandle) { return PTO_RUNTIME_ERR_UNSUPPORTED; }
+int simpler_release_execution_gate(DeviceContextHandle, RuntimeHandle, uint32_t) { return PTO_RUNTIME_ERR_UNSUPPORTED; }
+
 int simpler_launch_run_joined(DeviceContextHandle, RuntimeHandle, RuntimeHandle) { return PTO_RUNTIME_ERR_UNSUPPORTED; }
 
 int simpler_validate_execution_context(DeviceContextHandle ctx) {

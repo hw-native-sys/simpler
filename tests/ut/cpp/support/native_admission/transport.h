@@ -92,6 +92,12 @@ struct Control {
     size_t binary_register_calls{0};
     // The provider owns these opaque tokens through context teardown.
     std::list<uint8_t> registered_binaries;
+    size_t notify_create_calls{0};
+    size_t fail_notify_create{0};
+    size_t live_notifies{0};
+    size_t notify_record_calls{0};
+    std::vector<uint32_t> notify_wait_timeouts;
+    int notify_record_rc{0};
     size_t event_create_calls{0};
     bool trace_stream_events{false};
     std::vector<StreamEvent> stream_events;
@@ -104,6 +110,8 @@ struct Control {
     void *recording_stream{nullptr};
     bool recording_invalidated{false};
     size_t stream_create_calls{0};
+    size_t stream_destroy_calls{0};
+    int stream_destroy_rc{0};
     size_t fail_stream_create{0};
     size_t d2h_calls{0};
     size_t d2h_bytes{0};

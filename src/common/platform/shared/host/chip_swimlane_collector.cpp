@@ -4364,13 +4364,19 @@ bool ChipSwimlaneCollector::close_recorded_window(uint64_t recording_key, int ti
     }
 }
 
-bool ChipSwimlaneCollector::abandon_run(uint64_t recording_key) {
-    // The bank goes back whatever the retained bookkeeping then says. This run
-    // submitted nothing, so no producer can hold its bank, and the credit it
-    // took at arm would otherwise never come back: three such rollbacks and no
-    // later diagnostic run could ever be armed.
-    release_run_terminal_bank(recording_key);
-    if (!retained_ready_.load(std::memory_order_acquire)) return true;
+bool ChipSwimlaneCollector::abandon_run(uint64_t recording_key) { return withdraw_admitted_run(recording_key, false); }
+
+bool ChipSwimlaneCollector::withdraw_never_started_run(uint64_t recording_key, const ProducerNeverStartedProof &proof) {
+    if (recording_key == 0 || proof.recording_key() != recording_key) return false;
+    return withdraw_admitted_run(recording_key, true);
+}
+
+bool ChipSwimlaneCollector::withdraw_admitted_run(uint64_t recording_key, bool require_admission) {
+    // Ordinary NotStarted rollback keeps its existing bank-return contract.
+    // Submitted-but-CANCELLED wrappers require a matching live admission and
+    // retain the bank until the reader acknowledgement below also succeeds.
+    if (!require_admission) release_run_terminal_bank(recording_key);
+    if (!retained_ready_.load(std::memory_order_acquire)) return !require_admission;
     size_t slot = 0;
     {
         std::scoped_lock lk(retained_mu_);
@@ -4378,10 +4384,11 @@ bool ChipSwimlaneCollector::abandon_run(uint64_t recording_key) {
         // No slot under this identity: the admission never happened, so there
         // is nothing of this run's to withdraw and nothing of anyone else's
         // that this may touch.
-        if (found < 0) return true;
+        if (found < 0) return !require_admission;
         slot = static_cast<size_t>(found);
         const RecordingBucket &bucket = retained_runs_[slot];
-        if (bucket.state.load(std::memory_order_acquire) != static_cast<int>(RecordingState::Admitting)) return true;
+        if (bucket.state.load(std::memory_order_acquire) != static_cast<int>(RecordingState::Admitting))
+            return !require_admission;
         // A target makes the run the writer's; only an unclosed one is still
         // this thread's to withdraw.
         if (bucket.target_installed) return false;
@@ -4395,8 +4402,8 @@ bool ChipSwimlaneCollector::abandon_run(uint64_t recording_key) {
     }
     RecordingBucket &bucket = retained_runs_[slot];
     // Withdraw admission, then wait for every shard to drop its reference —
-    // the sequence a seal uses, minus the publication: this run submitted
-    // nothing, so it produced no records to seal and promised no file.
+    // the sequence a seal uses, minus publication: no producer entered, so it produced no records to seal and promised
+    // no file.
     record_run_tombstone(recording_key);
     bucket.state.store(static_cast<int>(RecordingState::Closing), std::memory_order_release);
     bool released = false;
@@ -4446,10 +4453,11 @@ bool ChipSwimlaneCollector::abandon_run(uint64_t recording_key) {
     // No verdict is recorded: a run that submitted nothing owes no file, so
     // reporting one would make a rolled-back launch read as a lost artifact and
     // fail every later flush.
+    if (require_admission) release_run_terminal_bank(recording_key);
     release_run_slot(slot);
     try {
         LOG_WARN(
-            "ChipSwimlane: run %lu was admitted and never launched; its slot is released without an artifact",
+            "ChipSwimlane: run %lu was admitted without a producer; its slot is released without an artifact",
             static_cast<unsigned long>(recording_key)
         );
     } catch (...) {}

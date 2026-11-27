@@ -1136,6 +1136,8 @@ def test_versioned_registration_allocates_ids_without_replacing_legacy_entries(a
 def _run_mode_isolation(arch, runtime, device, mode, *, before_init=None, finalize_fn=None, reset_fn=None):
     _require_assertions_enabled()
     lib = _load(arch, "onboard", runtime)
+    lib.simpler_get_init_error_ctx.argtypes = [ctypes.c_void_p]
+    lib.simpler_get_init_error_ctx.restype = ctypes.c_char_p
     aicpu, aicore, dispatcher = _binaries(arch, runtime)
     env = RuntimeEnv()
     device_acquired = False
@@ -1175,7 +1177,7 @@ def _run_mode_isolation(arch, runtime, device, mode, *, before_init=None, finali
         init, incompatible = (init_kernel, init_program) if mode == "kernel" else (init_program, init_kernel)
         needs_finalize = True
         rc = init()
-        assert rc == 0, f"init({mode}, device={device}) failed with {rc}"
+        assert rc == 0, f"init({mode}, device={device}) failed with {rc}: {lib.simpler_get_init_error_ctx(ctx)!r}"
         committed = lib.committed_device_memory_ctx(ctx)
         assert incompatible() == PTO_RUNTIME_ERR_INVALID_STATE
         assert lib.committed_device_memory_ctx(ctx) == committed
@@ -1189,7 +1191,7 @@ def _run_mode_isolation(arch, runtime, device, mode, *, before_init=None, finali
         if mode == "program":
             needs_finalize = True
             reinit_rc = init_program()
-            assert reinit_rc == 0
+            assert reinit_rc == 0, lib.simpler_get_init_error_ctx(ctx)
             finalize_rc = close_device(ctx)
             if finalize_rc == 0:
                 needs_finalize = False

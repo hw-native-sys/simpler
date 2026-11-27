@@ -61,6 +61,8 @@ public:
     bool framework_transferred() const;
     bool wait_until(Deadline deadline);
     void prepare_front();
+    // Submit behind a device gate without granting execution. Only activation can release it.
+    bool enqueue_held();
     void activate();
     void abandon();
     // Release a caller-owned submission after its last possible execution.

@@ -553,6 +553,16 @@ int DeviceRunner::retire_stream_execution(ActiveExecution &active, bool after_wa
 }
 
 void DeviceRunner::collect_retirement_diagnostics(PreparedExecution &prepared) {
+    if (prepared.execution_gate) {
+        int rc = validate_execution_gate(prepared);
+        const bool cancelled = prepared.execution_gate->cancelled();
+        if (rc == 0 && cancelled) rc = withdraw_gate_cancelled_swimlane(prepared);
+        if (rc != 0 || cancelled) {
+            prepared.retirement_diagnostics_rc = rc;
+            if (rc != 0) mark_device_unusable(rc);
+            return;
+        }
+    }
     const int end_rc = settle_dfx_execution(prepared, true);
     const int diagnostics_rc = prepared.caller_owns_submission ? 0 :
                                                                  teardown_shared_collectors_after_run(
@@ -607,6 +617,8 @@ DrainOutcome DeviceRunner::drain_execution(ActiveExecution &active) {
     rc = retire_run_aicore_stream(prepared, RunStreamPair::CompletionStatus::Complete);
     if (rc != 0) return DrainOutcome::device_error(rc, prepared.physical_complete);
 
+    if (prepared.execution_gate && prepared.execution_gate->cancelled())
+        return DrainOutcome::device_complete(diagnostics_rc);
     // Reads device memory, so it must precede KernelArgs/runtime cleanup. Sized
     // by this run's own core count rather than the runner's, which describes
     // whichever run launched last.
@@ -783,8 +795,8 @@ LaunchTransactionResult DeviceRunner::launch_run(PreparedExecution &prepared, La
     // selects its pair here under the execution claim, preserving earlier
     // generations until their observation owners have released them.
     if (!prepared.streams.ready()) {
-        const bool exclusive =
-            prepared.joinable_boundary && prepared.caller_stream == nullptr && !execution_mode_latch().is_kernel();
+        const bool exclusive = (prepared.joinable_boundary || prepared.execution_gate) &&
+                               prepared.caller_stream == nullptr && !execution_mode_latch().is_kernel();
         if (exclusive) {
             const int rc = run_streams_.acquire_exclusive(prepared.stream_owner, prepared.stream_lifetime);
             if (rc != 0) return LaunchTransactionResult{rc, LaunchProgress::NotStarted, LaunchReceipt{}};
@@ -853,6 +865,8 @@ LaunchTransactionResult DeviceRunner::launch_run(PreparedExecution &prepared, La
                                    SIMPLER_RUNTIME_ERR_DIAGNOSTIC_CAPACITY_FULL :
                                    collect_rc;
                     }
+                    if (prepared.execution_gate && prepared.dfx.chip_swimlane_enabled())
+                        prepared.gate_swimlane_admitted = true;
                     // dep_gen admits last and rolls the others back itself, for the
                     // same reason: an export slot held by a run that never reaches
                     // a boundary is never given back. Through the same undo the
@@ -910,6 +924,12 @@ LaunchTransactionResult DeviceRunner::launch_run(PreparedExecution &prepared, La
                 return rc;
             }
 
+            if (prepared.execution_gate) {
+                const int gate_rc = prepared.execution_gate->enqueue_waits(
+                    streams.aicpu, streams.aicore, sink, prepared.kernel_args.args.dfx_recording_key
+                );
+                if (gate_rc != 0) return gate_rc;
+            }
             if (prepared.join.predecessor_owner != nullptr) {
                 const int join_rc = queue_cross_run_wait(prepared, streams.aicpu, sink);
                 if (join_rc != 0) return join_rc;
@@ -981,6 +1001,9 @@ LaunchTransactionResult DeviceRunner::launch_run(PreparedExecution &prepared, La
             return queue_caller_exit(prepared);
         }
     );
+    if (result.rc != 0 && prepared.execution_gate && result.progress != LaunchProgress::NotStarted) {
+        (void)release_execution_gate(prepared, ExecutionGateDecision::Cancel);
+    }
     return result;
 }
 
@@ -1044,6 +1067,12 @@ int DeviceRunner::reap_run(PreparedExecution &prepared, int *diagnostics_rc) {
         // the SAME DeviceRunner's next run, so attempt recovery / mark-unusable
         // here too, not only on the launch-error path above.
         recover_device_or_mark_unusable(rc);
+        if (prepared.execution_gate && (prepared.execution_gate->pending() || prepared.execution_gate->cancelled())) {
+            // No drain proof means neither producer reconciliation nor withdrawal can release the bank.
+            prepared.retirement_diagnostics_rc = PTO_RUNTIME_ERR_INVALID_STATE;
+            if (diagnostics_rc != nullptr) *diagnostics_rc = PTO_RUNTIME_ERR_INVALID_STATE;
+            return rc;
+        }
         // On an AICPU-detected scheduler hang the device flushed its diagnostic
         // buffers during emergency_shutdown before returning the timeout rc.
         // Export them here too — otherwise the success-only teardown below is
@@ -1070,6 +1099,20 @@ int DeviceRunner::reap_run(PreparedExecution &prepared, int *diagnostics_rc) {
         return rc;
     }
 
+    if (prepared.execution_gate) {
+        const int gate_rc = validate_execution_gate(prepared);
+        if (gate_rc != 0) {
+            mark_device_unusable(gate_rc);
+            return gate_rc;
+        }
+        if (prepared.execution_gate->cancelled()) {
+            const int withdrawal_rc = withdraw_gate_cancelled_swimlane(prepared);
+            if (withdrawal_rc != 0) mark_device_unusable(withdrawal_rc);
+            prepared.retirement_diagnostics_rc = withdrawal_rc;
+            if (diagnostics_rc != nullptr) *diagnostics_rc = withdrawal_rc;
+            return 0;
+        }
+    }
     read_device_wall_ns(pipeline_slot);
 
     // Tear down collectors. stop() joins mgmt then collector in the only safe

@@ -40,7 +40,7 @@ static AICORE uint64_t device_gate_ticks() {
 static AICORE bool wait_device_gate(uint64_t address) {
     if (address == 0) return true;
     auto *gate = reinterpret_cast<__gm__ DeviceGateWord *>(address);
-    gate[0].value = 1;
+    gate[0].value = gate[0].value + 1;
     dcci(&gate[0], cache_line_t::SINGLE_CACHE_LINE, dcci_dst_t::CACHELINE_OUT);
     dsb((mem_dsb_t)0);
 #ifdef PTO_CPUSTUB_HPP
