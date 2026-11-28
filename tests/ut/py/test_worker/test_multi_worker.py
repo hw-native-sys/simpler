@@ -15,10 +15,16 @@ execute correctly and in parallel without interference.
 No NPU device required; SubWorker (fork/shm) is used as the execution backend.
 """
 
+import os
 import struct
+import sys
 from multiprocessing.shared_memory import SharedMemory
+from pathlib import Path
 
+import pytest
 from simpler.worker import Worker
+
+from ._harness import fake_chip_l3
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -92,6 +98,55 @@ class TestTwoWorkersParallel:
             for c in counters:
                 c.close()
                 c.unlink()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="inspects mappings and file descriptors of live workers")
+@pytest.mark.parametrize("nested", [False, True], ids=["chip-and-sub", "next-level-and-sub"])
+def test_other_worker_children_discard_registered_uploads(monkeypatch, nested):
+    torch = pytest.importorskip("torch")
+    with fake_chip_l3(monkeypatch, init=False) as owner:
+        weights = torch.arange(16, dtype=torch.uint8).share_memory_()
+        backing = os.readlink(f"/proc/self/fd/{weights.untyped_storage()._get_shared_fd()}")
+        upload = owner.register_upload_tensor(weights)
+        del weights
+
+        def holds_backing(pid):
+            proc = Path(f"/proc/{pid}")
+            if any(line.endswith(backing) for line in (proc / "maps").read_text().splitlines()):
+                return True
+            for fd in (proc / "fd").iterdir():
+                try:
+                    if os.readlink(fd) == backing:
+                        return True
+                except FileNotFoundError:
+                    continue
+            return False
+
+        chip_worker = Worker(
+            level=3, num_sub_workers=1, device_ids=[0], platform="a2a3sim", runtime="tensormap_and_ringbuffer"
+        )
+        if nested:
+            other = Worker(level=4, num_sub_workers=1)
+            other.add_worker(chip_worker)
+        else:
+            other = chip_worker
+        with other:
+            other.init()
+            child_pids = [*other._chip_pids, *other._sub_pids, *other._next_level_pids]
+            assert len(child_pids) == 2
+            assert all(not holds_backing(pid) for pid in child_pids)
+            assert holds_backing(os.getpid())
+            owner.release_buffer(upload)
+            assert not holds_backing(os.getpid())
+
+
+def test_attaching_worker_with_registered_upload_requires_release(monkeypatch, shared_upload_tensor):
+    with fake_chip_l3(monkeypatch, init=False) as child, Worker(level=4) as parent:
+        upload = child.register_upload_tensor(shared_upload_tensor(8))
+        with pytest.raises(ValueError, match="release them before add_worker"):
+            parent.add_worker(child)
+        child.release_buffer(upload)
+        parent.add_worker(child)
 
 
 # ---------------------------------------------------------------------------

@@ -16,6 +16,7 @@ validator. Buffer descriptors, registries, and backing constructors come from `s
 Tensor uses its canonical public import in `simpler.task_interface`.
 """
 
+import copy
 import ctypes
 import os
 import re
@@ -567,6 +568,82 @@ def test_an_unfrozen_buffer_derives_a_fresh_descriptor_every_time():
     assert buffer.to_descriptor().nbytes == 64
     buffer.nbytes = 128
     assert buffer.to_descriptor().nbytes == 128
+
+
+def test_upload_keeps_the_registered_shared_file_view(shared_upload_tensor):
+    bank = shared_upload_tensor(32)
+    original = bank[5:13]
+    upload = buffer_mod._ForkUploadBuffer(_identity(), original)
+    try:
+        descriptor = upload.to_descriptor()
+        for duplicate in (copy.copy, copy.deepcopy):
+            with pytest.raises(TypeError, match="cannot be copied"):
+                duplicate(upload)
+        upload.nbytes = 16
+        with pytest.raises(ValueError, match="descriptor differs"):
+            upload.copy_source(upload.to_descriptor())
+        assert descriptor.nbytes == 8
+        assert upload.copy_source(descriptor) == original.data_ptr()
+    finally:
+        upload.close()
+
+
+def test_upload_rejects_private_file_mapping(tmp_path):
+    torch = pytest.importorskip("torch")
+    path = tmp_path / "private"
+    path.write_bytes(bytes(32))
+    tensor = torch.from_file(str(path), shared=False, size=32, dtype=torch.uint8)
+    with pytest.raises(ValueError, match="shared CPU mapping"):
+        buffer_mod._ForkUploadBuffer(_identity(), tensor)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="PyTorch 2.3/2.4 file uploads use Linux mapping permissions")
+@pytest.mark.parametrize("shared", [False, True])
+def test_upload_on_older_torch_checks_the_file_mapping_permissions(monkeypatch, tmp_path, shared):
+    torch = pytest.importorskip("torch")
+    path = tmp_path / "weights"
+    path.write_bytes(bytes(32))
+    tensor = torch.from_file(str(path), shared=shared, size=32, dtype=torch.uint8)
+    monkeypatch.setattr(torch, "__version__", "2.4.1")
+    monkeypatch.setattr(torch.UntypedStorage, "filename", property(lambda _storage: str(path)))
+    if shared:
+        buffer_mod._ForkUploadBuffer(_identity(), tensor).close()
+    else:
+        with pytest.raises(ValueError, match="shared CPU mapping"):
+            buffer_mod._ForkUploadBuffer(_identity(), tensor)
+
+
+def test_upload_on_older_torch_refuses_unverifiable_file_mapping(monkeypatch, tmp_path):
+    torch = pytest.importorskip("torch")
+    tensor = torch.from_file(str(tmp_path / "weights"), shared=True, size=8, dtype=torch.uint8)
+    monkeypatch.setattr(torch, "__version__", "2.4.1")
+    with patch("builtins.open", side_effect=PermissionError), pytest.raises(ValueError, match="/proc/self/maps"):
+        buffer_mod._ForkUploadBuffer(_identity(), tensor)
+
+
+def test_upload_rejects_process_refcounted_shared_storage():
+    torch = pytest.importorskip("torch")
+    sharing = torch.multiprocessing
+    original_strategy = sharing.get_sharing_strategy()
+    try:
+        sharing.set_sharing_strategy("file_system")
+        tensor = torch.ones(4, dtype=torch.uint8).share_memory_()
+    finally:
+        sharing.set_sharing_strategy(original_strategy)
+    with pytest.raises(ValueError, match="file_system storage"):
+        buffer_mod._ForkUploadBuffer(_identity(), tensor)
+    # Rejecting the managed allocation preserves its name for an independent opener.
+    storage = tensor.untyped_storage()
+    peer = torch.UntypedStorage._new_shared_filename_cpu(*storage._share_filename_cpu_())
+    assert peer[0] == 1
+
+
+@pytest.mark.parametrize("dtype_name", ["quint4x2", "quint2x4"])
+def test_upload_rejects_sub_byte_quantized_elements(dtype_name):
+    torch = pytest.importorskip("torch")
+    tensor = torch.quantize_per_tensor(torch.arange(16, dtype=torch.float32), 1.0, 0, getattr(torch, dtype_name))
+    with pytest.raises(ValueError, match="byte-addressable"):
+        buffer_mod._ForkUploadBuffer(_identity(), tensor)
 
 
 def test_a_frozen_buffer_answers_from_the_descriptor_it_froze():

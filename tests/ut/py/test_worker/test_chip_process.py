@@ -286,3 +286,18 @@ def test_invalid_direct_a5_device_keeps_l3_fork(monkeypatch):
 
     hierarchical = Worker(level=3, platform="a5", runtime=runtime, device_ids=[0])
     assert not hierarchical._uses_exec_chip()
+
+
+def test_exec_chip_rejects_upload_at_registration_and_rechecks_at_init(monkeypatch, shared_upload_tensor):
+    monkeypatch.setattr("simpler_setup.runtime_builder.RuntimeBuilder", lambda _platform: Mock())
+    monkeypatch.setattr("simpler.worker._a5_l2_initialized", True)
+    with Worker(level=3, platform="a5", runtime="tensormap_and_ringbuffer", device_ids=[0]) as worker:
+        weights = shared_upload_tensor(8)
+        with pytest.raises(ValueError, match="requires forked chip workers"):
+            worker.register_upload_tensor(weights)
+
+        monkeypatch.setattr("simpler.worker._a5_l2_initialized", False)
+        worker.register_upload_tensor(weights)
+        monkeypatch.setattr("simpler.worker._a5_l2_initialized", True)
+        with pytest.raises(ValueError, match="require local forked chip workers"):
+            worker.init()
