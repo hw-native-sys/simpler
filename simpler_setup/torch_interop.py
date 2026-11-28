@@ -30,9 +30,12 @@ Requires torch >= 2.3 (for ``torch.uint16`` / ``torch.uint32``).
 
 from __future__ import annotations
 
+import math
+import tempfile
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    import torch
     from simpler.task_interface import ChipTensor, DataType
 
 _TORCH_DTYPE_MAP = None
@@ -119,14 +122,22 @@ def make_chip_tensor_arg(tensor) -> ChipTensor:
     return ChipTensor.make(tensor.data_ptr(), shapes, dt)
 
 
-def make_tensor_arg(worker, tensor):
-    """A ``Tensor`` task arg over a **pre-fork** host torch tensor.
+def empty_shared_tensor(shape: tuple[int, ...], dtype: torch.dtype) -> torch.Tensor:
+    """Allocate shared CPU Torch storage that a local fork Worker can retain.
 
-    Names ``tensor`` as a memoized ``FORK_SHM`` handle on ``worker`` (``worker.make_tensor_arg``), inferring
-    shapes + dtype from the tensor. Use for standalone L3 examples whose host inputs/outputs are
-    ``share_memory_()`` tensors allocated before ``worker.init()`` (fork-inherited). A contiguous CPU
-    tensor is required (as for ``make_chip_tensor_arg``).
+    With the file_system sharing strategy, use a shared temporary file. Registering
+    this file mapping with a Worker requires PyTorch 2.5+ or readable Linux /proc/self/maps.
     """
+    import torch
+
+    if torch.multiprocessing.get_sharing_strategy() == "file_descriptor":
+        return torch.empty(shape, dtype=dtype, device="cpu").share_memory_()
+    with tempfile.NamedTemporaryFile() as backing:
+        return torch.from_file(backing.name, shared=True, size=math.prod(shape), dtype=dtype, device="cpu").view(shape)
+
+
+def make_tensor_arg(worker, tensor):
+    """Borrow a contiguous CPU tensor for a direct L2 worker, inferring shape and dtype."""
     _ensure_torch_map()
     dt = _TORCH_DTYPE_MAP.get(tensor.dtype)  # pyright: ignore[reportOptionalMemberAccess]
     if dt is None:

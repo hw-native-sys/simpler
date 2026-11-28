@@ -313,6 +313,7 @@ Device list. Applications that support both kinds of Device can use
 | Storage | How to obtain it | Who releases it |
 | ------- | ---------------- | --------------- |
 | Shared Host staging | `host = worker.create_buffer(nbytes)` | The caller uses `worker.release_buffer(host)` after its users finish. |
+| External shared Torch CPU storage | `host = worker.create_buffer(t)` before a local root L3 forks | After its users finish, `worker.release_buffer(host)` waits for the children to drop their managed references and drops the parent's reference. Torch owns the allocation. |
 | Orchestration intermediate | `tmp = orch.alloc(shape, dtype)` inside the orchestration function | The runtime reclaims the HeapRing allocation after the scope and its consumers finish. |
 | Dynamically allocated device buffer | `buf = memory.malloc(nbytes)` | The caller uses `memory.free(buf)` on the selected Device. |
 | Fixed WSE window | `addr = memory.get_base_addr(coreid=2)` or `memory.get_base_addr(memory="global")` | The Worker owns the window until close. Use a byte offset to locate the application object. |
@@ -322,7 +323,7 @@ A Tensor view for a chip task inherits the device buffer or window's identity.
 At L3, submit it to the child that owns the handle. Two WSE children sharing
 physical GM each query their own handle for that GM.
 
-`create_buffer` uses POSIX shared memory. After direct A5 L2 initialization,
+`create_buffer(nbytes)` uses POSIX shared memory. After direct A5 L2 initialization,
 a top-level A5 `tensormap_and_ringbuffer` L3 Worker starts chip children in
 new interpreters and uses explicit shared inputs. Managed intermediates use
 `SHARED_FD_SLICE` for these children, and `FORK_SHM` for forked chip children.
@@ -475,6 +476,7 @@ gates, or keys on it.
 | `POSIX_SHM` | a named shm mapped into the consumer | the shm name: 1–32 bytes of printable ASCII, no `/` | `create_buffer` |
 | `SHARED_FD_SLICE` | an allocation-bounded view of a shared heap mapping | producer PID (u32), inherited fd (u32), slab offset (u64), all LE | `Orchestrator.alloc` / `alloc_shared_tensor` in an L3 Worker with exec chip children |
 | `FORK_SHM` | the same VA, no map | exactly 8 bytes, a non-zero u64 LE base | a pre-fork `MAP_SHARED` host buffer (e.g. `share_memory_()`), writable from the child |
+| `FORK_TORCH` | shared Torch Host storage retained across a local worker fork | empty (lookup by canonical identity) | task views and synchronous Host/device copies |
 | `FORK_COW` | the same VA, no map | exactly 8 bytes, a non-zero u64 LE base | a pre-fork plain host buffer: copy-on-write, so **READ only** |
 | `VMM_WINDOW` | the device VA of the window carved by `allocate_domain`, no map | exactly 8 bytes, a non-zero u64 LE base | communication-domain window / buffer |
 | `DEVICE_MALLOC` | the device pointer, no map (chip-local) | exactly 8 bytes, a non-zero u64 LE base | `memory.malloc` or `orch.alloc_child_tensor` |

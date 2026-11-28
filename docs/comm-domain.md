@@ -975,8 +975,14 @@ are legal:
 
 | Source | How | Why it works |
 | ------ | --- | ------------ |
-| **fork-inherited (fork children only)** | `tensor.share_memory_()` **before `Worker.init()`**, named with `worker.make_tensor_arg(t, shapes, dtype)` (FORK_SHM) | the child inherits the MAP_SHARED page at the fork; it resolves to that same VA |
+| **Torch storage inherited by local fork children** | On a local forked root L3, register a shared CPU tensor with `buf = worker.create_buffer(t)` before `worker.init()` and use `buf.tensor(shapes, dtype)` (FORK_TORCH) | the children inherit the shared storage at fork and acknowledge `worker.release_buffer(buf)` before the parent drops its reference |
 | **worker-allocated shared memory** | `worker.create_buffer(nbytes)` after the children exist, named with `handle.tensor(shapes, dtype)` (POSIX_SHM) | the child maps the shm by identity on first receipt, **zero-copy** |
+
+For the supported Torch storage types and a registration example, see the
+[Python API](user/reference/python-api.md). Release independent references
+to the storage before fork if the Worker must reclaim the last mapping.
+The default A2/A3 TMR Direct MPI transport uses named buffers allocated by
+byte count after initialization.
 
 After direct A5 L2 device initialization has been attempted, a top-level A5/TMR
 L3 Worker starts its chip children in new interpreters. Use `create_buffer` for
@@ -997,8 +1003,8 @@ try:
         use(out)
     del hidden, out                             # drop views before close
 finally:
-    buf_h.close()
-    buf_o.close()
+    worker.release_buffer(buf_h)
+    worker.release_buffer(buf_o)
 ```
 
 **Create once, reuse many runs.** The first ref over a `create_buffer` handle
@@ -1021,8 +1027,8 @@ simpler stays framework-free — torch/numpy appear only on the caller's side.
 - **Fork-inherited anonymous memory is copy-on-write, hence stale.** Even a
   tensor the child legitimately inherited is only useful as a *live* input if it
   is MAP_SHARED: anonymous (non-`share_memory_`) pages are COW, so writes the
-  parent makes *after* fork do not reach the child. A live input must be
-  file-backed (`.share_memory_()` before `init()`) or a `create_buffer` one.
+  parent makes *after* fork do not reach the child. Use the Buffer returned
+  by `create_buffer(t)` before fork or `create_buffer(nbytes)` after initialization.
 
 ---
 

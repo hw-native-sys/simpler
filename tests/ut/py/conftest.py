@@ -14,6 +14,7 @@ this directory itself so test-only helper modules (e.g. ``_cpp_constant_parser``
 are importable by bare name under ``--import-mode=importlib``.
 """
 
+import os
 import sys
 from multiprocessing import resource_tracker
 from multiprocessing.shared_memory import SharedMemory
@@ -32,6 +33,39 @@ for _d in [_ROOT, _ROOT / "python", Path(__file__).resolve().parent]:
 
 _PYTHON_UT = Path(__file__).resolve().parent
 _ONBOARD = {platform for platform, (_, target) in PLATFORM_MAP.items() if target == "onboard"}
+
+
+@pytest.fixture
+def shared_torch_tensor(tmp_path):
+    torch = pytest.importorskip("torch")
+    if torch.__version__ < "2.5" and sys.platform != "linux":
+        pytest.skip("file-backed tensors on PyTorch below 2.5 require Linux mapping permissions")
+
+    def make_tensor(size):
+        return torch.from_file(str(tmp_path / "tensor"), shared=True, size=size, dtype=torch.uint8)
+
+    return make_tensor
+
+
+@pytest.fixture
+def torch_backing_in_process():
+    def identify(tensor):
+        path = os.readlink(f"/proc/self/fd/{tensor.untyped_storage()._get_shared_fd()}")
+
+        def mapping_and_fd(pid):
+            proc = Path(f"/proc/{pid}")
+            mapped = any(line.endswith(path) for line in (proc / "maps").read_text().splitlines())
+            for fd in (proc / "fd").iterdir():
+                try:
+                    if os.readlink(fd) == path:
+                        return mapped, True
+                except FileNotFoundError:
+                    continue
+            return mapped, False
+
+        return mapping_and_fd
+
+    return identify
 
 
 def _case_arches(item, directories):

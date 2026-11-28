@@ -2410,6 +2410,7 @@ NB_MODULE(_task_interface, m) {
 
     nb::enum_<BackendKind>(m, "BackendKind", nb::is_arithmetic())
         .value("FORK_SHM", BackendKind::FORK_SHM)
+        .value("FORK_TORCH", BackendKind::FORK_TORCH)
         .value("POSIX_SHM", BackendKind::POSIX_SHM)
         .value("VMM_WINDOW", BackendKind::VMM_WINDOW)
         .value("REMOTE_SIDECAR", BackendKind::REMOTE_SIDECAR)
@@ -3118,6 +3119,24 @@ NB_MODULE(_task_interface, m) {
                 return out;
             },
             "Every tensor arg's buffer identity, in argument order."
+        )
+
+        .def(
+            "_owned_host_descriptors",
+            [](const TaskArgs &self, nb::bytes owner) {
+                if (owner.size() != OWNER_INSTANCE_ID_BYTES) throw std::invalid_argument("invalid Buffer owner");
+                nb::list out;
+                for (int32_t i = 0; i < self.tensor_count(); ++i) {
+                    const auto &desc = self.tensor(i).buffer;
+                    auto kind = static_cast<BackendKind>(desc.backend_kind);
+                    if (kind == BackendKind::FORK_TORCH ||
+                        (kind == BackendKind::POSIX_SHM &&
+                         std::memcmp(desc.identity.owner_instance_id, owner.c_str(), OWNER_INSTANCE_ID_BYTES) == 0)) {
+                        out.append(nb::cast(BufferDescriptor(desc)));
+                    }
+                }
+                return out;
+            }
         )
 
         .def(

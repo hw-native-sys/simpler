@@ -25,7 +25,6 @@ from simpler.task_interface import CallConfig, DataType, TaskArgs, TensorArgType
 from simpler.worker import Worker
 
 from simpler_setup import SceneTestLevel, scene_level
-from simpler_setup.torch_interop import make_tensor_arg
 
 from .main import N_COLS, N_ROWS, build_chip_callable
 
@@ -370,10 +369,6 @@ def _check_direct_mpi_chip_dispatch(platform, device_id):
     import torch  # noqa: PLC0415 -- the example configures the process before loading torch
 
     shape = (N_ROWS, N_COLS)
-    lhs = torch.full(shape, 2.0).share_memory_()
-    rhs = torch.full(shape, 5.0).share_memory_()
-    out = torch.full(shape, -77.0).share_memory_()
-    oversized = torch.empty(1024 * 1024 // lhs.element_size() + 1)
     worker = Worker(
         level=3,
         platform=platform,
@@ -392,17 +387,18 @@ def _check_direct_mpi_chip_dispatch(platform, device_id):
     verify = worker.register(verify_shared)
 
     def run(handle, left, right, expected, tag=TensorArgType.INPUT):
-        out.fill_(-77)
+        torch.frombuffer(out.host_view(), dtype=torch.float32).fill_(-77)
 
         def graph(orch, _args, config):
             task = TaskArgs()
-            task.add_tensor(make_tensor_arg(worker, left), tag)
-            task.add_tensor(make_tensor_arg(worker, right), tag)
-            task.add_tensor(make_tensor_arg(worker, out))
+            task.add_tensor(left.tensor(shape, DataType.FLOAT32), tag)
+            task.add_tensor(right.tensor(shape, DataType.FLOAT32), tag)
+            task.add_tensor(out.tensor(shape, DataType.FLOAT32))
             orch.submit_next_level(handle, task, config, worker=0)
 
         worker.run(graph)
-        torch.testing.assert_close(out, torch.full_like(out, expected), rtol=0, atol=0)
+        matches = torch.frombuffer(out.host_view(), dtype=torch.float32).eq(expected).all().item()
+        assert matches, f"expected all values in MPI output to equal {expected}"
 
     try:
         worker.init()
@@ -414,6 +410,13 @@ def _check_direct_mpi_chip_dispatch(platform, device_id):
             info = worker.device_memory_info()
             assert 0 <= info.free_bytes <= info.total_bytes and info.total_bytes > 0
             assert tuple(info) == (info.free_bytes, info.total_bytes)
+        nbytes = N_ROWS * N_COLS * 4
+        lhs = worker.create_buffer(nbytes)
+        rhs = worker.create_buffer(nbytes)
+        out = worker.create_buffer(nbytes)
+        torch.frombuffer(lhs.host_view(), dtype=torch.float32).fill_(2)
+        torch.frombuffer(rhs.host_view(), dtype=torch.float32).fill_(5)
+        oversized = worker.create_buffer(1024 * 1024 + 4)
         run(first, lhs, rhs, 7)
         run(first, lhs, lhs, 4, tag=TensorArgType.NO_DEP)
         worker.unregister(first)
@@ -421,23 +424,27 @@ def _check_direct_mpi_chip_dispatch(platform, device_id):
 
         def read_shared(orch, _args, _cfg):
             check = TaskArgs()
-            check.add_tensor(make_tensor_arg(worker, out))
+            check.add_tensor(out.tensor(shape, DataType.FLOAT32))
             orch.submit_sub(verify, check)
             orch.submit_sub_group(verify, [check, check])
 
         worker.run(read_shared)
 
-        def reject_private(orch, _args, _cfg):
-            private = TaskArgs()
-            private.add_tensor(make_tensor_arg(worker, torch.zeros(shape)))
-            orch.submit_sub(verify, private)
+        # A private tensor borrowed by an L2 Worker has no backing an exec SUB can open.
+        with Worker(level=2, platform=platform, device_id=device_id) as local:
+            private = torch.zeros(shape)
+            private_args = TaskArgs()
+            private_args.add_tensor(local.make_tensor_arg(private, shape, DataType.FLOAT32))
 
-        with pytest.raises(ValueError, match="exec SubWorker requires"):
-            worker.run(reject_private)
+            def reject_private(orch, _args, _cfg):
+                orch.submit_sub(verify, private_args)
+
+            with pytest.raises(ValueError, match="exec SubWorker requires"):
+                worker.run(reject_private)
 
         def reject(orch, _args, config):
             task = TaskArgs()
-            task.add_tensor(make_tensor_arg(worker, oversized), TensorArgType.INPUT)
+            task.add_tensor(oversized.tensor((oversized.nbytes // 4,), DataType.FLOAT32), TensorArgType.INPUT)
             orch.submit_next_level(second, task, config, worker=0)
 
         with pytest.raises(ValueError, match="exceeds the inline byte limit"):

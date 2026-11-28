@@ -1063,7 +1063,11 @@ def buffer_adapter_candidates(query: BufferAccessQuery) -> tuple[_AdapterCandida
     the exclusion is structural rather than merely unimplemented it stays here instead, so that an
     injected service cannot override it.
     """
-    if query.backend_kind in (BackendKind.FORK_SHM, BackendKind.FORK_COW) and not query.fork_inherited:
+    if not query.fork_inherited and query.backend_kind in (
+        BackendKind.FORK_SHM,
+        BackendKind.FORK_COW,
+        BackendKind.FORK_TORCH,
+    ):
         return _explicit_transfer_candidates(
             "fork-inherited VA is unavailable in a new interpreter; use a shared Buffer"
         )
@@ -1088,7 +1092,7 @@ def _host_consumer_candidates(backend_kind: BackendKind, same_node: bool) -> tup
     """
     if not same_node:
         return _remote_copy_candidates()
-    if backend_kind in (BackendKind.FORK_SHM, BackendKind.FORK_COW):
+    if backend_kind in (BackendKind.FORK_SHM, BackendKind.FORK_COW, BackendKind.FORK_TORCH):
         return (_AdapterCandidate(AdapterKind.DIRECT_MAP, AdapterProfile.FORK_INHERITED_VA),)
     if backend_kind in (BackendKind.POSIX_SHM, BackendKind.SHARED_FD_SLICE):
         return (_AdapterCandidate(AdapterKind.DIRECT_MAP, AdapterProfile.HOST_SHM_MAP),)
@@ -1133,7 +1137,7 @@ def _device_consumer_candidates(
         )
     if backend_kind is BackendKind.DEVICE_MALLOC:
         return _explicit_transfer_candidates("DEVICE_MALLOC cannot be imported by a peer endpoint")
-    if backend_kind in (BackendKind.FORK_SHM, BackendKind.FORK_COW):
+    if backend_kind in (BackendKind.FORK_SHM, BackendKind.FORK_COW, BackendKind.FORK_TORCH):
         return _explicit_transfer_candidates("fork-inherited VA is unavailable at this endpoint")
     if backend_kind in (BackendKind.POSIX_SHM, BackendKind.SHARED_FD_SLICE):
         return _explicit_transfer_candidates("explicit transfer materializer is not implemented yet")

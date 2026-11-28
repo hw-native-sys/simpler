@@ -46,6 +46,7 @@ from simpler.worker import Worker  # noqa: E402
 from simpler_setup.elf_parser import extract_text_section  # noqa: E402
 from simpler_setup.kernel_compiler import KernelCompiler  # noqa: E402
 from simpler_setup.pto_isa import ensure_pto_isa_root  # noqa: E402
+from simpler_setup.torch_interop import empty_shared_tensor  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 _F32 = DataType.FLOAT32
@@ -122,12 +123,6 @@ def run(device_ids: list[int], platform: str = "a2a3") -> int:
 
     print(f"[allreduce] platform={platform} devices={device_ids} nranks={nranks}")
 
-    host_inputs = [
-        torch.tensor([i + rank * 100 for i in range(ALLREDUCE_COUNT)], dtype=torch.float32).share_memory_()
-        for rank in range(nranks)
-    ]
-    host_outputs = [torch.zeros(ALLREDUCE_COUNT, dtype=torch.float32).share_memory_() for _ in range(nranks)]
-
     print("[allreduce] compiling onephase kernel...")
     chip_callable = build_chip_callable(platform)
 
@@ -142,6 +137,18 @@ def run(device_ids: list[int], platform: str = "a2a3") -> int:
     chip_handle = worker.register(chip_callable)
 
     try:
+        host_inputs = [
+            worker.create_buffer(
+                torch.arange(ALLREDUCE_COUNT, out=empty_shared_tensor((ALLREDUCE_COUNT,), torch.float32)).add_(
+                    rank * 100
+                )
+            )
+            for rank in range(nranks)
+        ]
+        host_outputs = [
+            worker.create_buffer(empty_shared_tensor((ALLREDUCE_COUNT,), torch.float32).zero_()) for _ in range(nranks)
+        ]
+
         print("[allreduce] init worker...")
         worker.init()
 
@@ -156,13 +163,9 @@ def run(device_ids: list[int], platform: str = "a2a3") -> int:
                 for i in range(nranks):
                     domain = handle[i]
                     chip_args = TaskArgs()
+                    chip_args.add_tensor(host_inputs[i].tensor((ALLREDUCE_COUNT,), _F32), TensorArgType.INPUT)
                     chip_args.add_tensor(
-                        worker.make_tensor_arg(host_inputs[i], shapes=(ALLREDUCE_COUNT,), dtype=_F32),
-                        TensorArgType.INPUT,
-                    )
-                    chip_args.add_tensor(
-                        worker.make_tensor_arg(host_outputs[i], shapes=(ALLREDUCE_COUNT,), dtype=_F32),
-                        TensorArgType.OUTPUT_EXISTING,
+                        host_outputs[i].tensor((ALLREDUCE_COUNT,), _F32), TensorArgType.OUTPUT_EXISTING
                     )
                     chip_args.add_tensor(
                         Tensor(domain.buffers["scratch"], shapes=(float_elems,), dtype=_F32), TensorArgType.INOUT
@@ -178,7 +181,9 @@ def run(device_ids: list[int], platform: str = "a2a3") -> int:
         expected = torch.tensor(expected_output(nranks), dtype=torch.float32)
         ok = True
         for i in range(nranks):
-            max_diff = float(torch.max(torch.abs(host_outputs[i] - expected)))
+            max_diff = float(
+                torch.max(torch.abs(torch.frombuffer(host_outputs[i].host_view(), dtype=torch.float32) - expected))
+            )
             print(f"[allreduce] chip {i}: max |out - expected| = {max_diff:.3e}")
             if max_diff > 1e-3:
                 ok = False

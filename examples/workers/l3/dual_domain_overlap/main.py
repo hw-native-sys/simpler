@@ -42,6 +42,7 @@ import sys
 os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
 
 import torch  # noqa: E402
+from simpler.buffer import Buffer  # noqa: E402
 from simpler.task_interface import (  # noqa: E402
     ArgDirection,
     CallConfig,
@@ -59,7 +60,7 @@ from simpler.worker import Worker  # noqa: E402
 from simpler_setup.elf_parser import extract_text_section  # noqa: E402
 from simpler_setup.kernel_compiler import KernelCompiler  # noqa: E402
 from simpler_setup.pto_isa import ensure_pto_isa_root  # noqa: E402
-from simpler_setup.torch_interop import make_tensor_arg  # noqa: E402
+from simpler_setup.torch_interop import empty_shared_tensor  # noqa: E402
 
 _F32 = DataType.FLOAT32
 
@@ -150,9 +151,11 @@ def build_affine_callable(platform: str) -> ChipCallable:
     )
 
 
-def _domain_tensor_map(fill_value: float = 0.0) -> dict[str, dict[int, torch.Tensor]]:
+def _domain_tensor_map(worker: Worker) -> dict[str, dict[int, Buffer]]:
     return {
-        name: {worker_idx: torch.full((COUNT,), fill_value, dtype=torch.float32).share_memory_() for worker_idx in ids}
+        name: {
+            worker_idx: worker.create_buffer(empty_shared_tensor((COUNT,), torch.float32).zero_()) for worker_idx in ids
+        }
         for name, ids in DOMAINS.items()
     }
 
@@ -170,19 +173,39 @@ def _add_domain_scratch(args: TaskArgs, domain: ChipDomainContext) -> None:
     args.add_scalar(domain.device_ctx)
 
 
+def _verify_outputs(host_x, scale, bias, reduce_out, affine_out) -> bool:
+    ok = True
+    for domain_name, worker_indices in DOMAINS.items():
+        expected_reduce = sum(
+            torch.frombuffer(host_x[worker_idx].host_view(), dtype=torch.float32) for worker_idx in worker_indices
+        )
+        for worker_idx in worker_indices:
+            scale_value = torch.frombuffer(scale[worker_idx].host_view(), dtype=torch.float32)
+            bias_value = torch.frombuffer(bias[worker_idx].host_view(), dtype=torch.float32)
+            expected_affine = expected_reduce * scale_value + bias_value
+            actual_reduce = torch.frombuffer(reduce_out[domain_name][worker_idx].host_view(), dtype=torch.float32)
+            actual_affine = torch.frombuffer(affine_out[domain_name][worker_idx].host_view(), dtype=torch.float32)
+            reduce_diff = float(torch.max(torch.abs(actual_reduce - expected_reduce)))
+            affine_diff = float(torch.max(torch.abs(actual_affine - expected_affine)))
+            print(
+                f"[dual_domain_overlap] {domain_name} worker {worker_idx}: "
+                f"reduce_diff={reduce_diff:.3e} affine_diff={affine_diff:.3e}"
+            )
+            if not torch.isfinite(actual_reduce).all():
+                ok = False
+                print(f"  reduce_out sample: {actual_reduce[:4].tolist()}")
+            if not torch.isfinite(actual_affine).all():
+                ok = False
+                print(f"  affine_out sample: {actual_affine[:4].tolist()}")
+            if reduce_diff > 1e-3 or affine_diff > 1e-3:
+                ok = False
+    return ok
+
+
 def run(platform: str, device_ids: list[int]) -> int:
     nranks = len(device_ids)
     assert nranks == 3
     print(f"[dual_domain_overlap] platform={platform} devices={device_ids}")
-
-    host_x = [
-        torch.tensor([rank * 100 + i for i in range(COUNT)], dtype=torch.float32).share_memory_()
-        for rank in range(nranks)
-    ]
-    scale = [torch.full((COUNT,), 0.5 + rank * 0.01, dtype=torch.float32).share_memory_() for rank in range(nranks)]
-    bias = [torch.full((COUNT,), 10.0 + rank, dtype=torch.float32).share_memory_() for rank in range(nranks)]
-    reduce_out = _domain_tensor_map()
-    affine_out = _domain_tensor_map()
 
     print("[dual_domain_overlap] compiling kernels...")
     allreduce_cc = build_allreduce_callable(platform)
@@ -200,6 +223,21 @@ def run(platform: str, device_ids: list[int]) -> int:
     affine_handle = worker.register(affine_cc)
 
     try:
+        host_x = [
+            worker.create_buffer(torch.arange(COUNT, out=empty_shared_tensor((COUNT,), torch.float32)).add_(rank * 100))
+            for rank in range(nranks)
+        ]
+        scale = [
+            worker.create_buffer(empty_shared_tensor((COUNT,), torch.float32).fill_(0.5 + rank * 0.01))
+            for rank in range(nranks)
+        ]
+        bias = [
+            worker.create_buffer(empty_shared_tensor((COUNT,), torch.float32).fill_(10.0 + rank))
+            for rank in range(nranks)
+        ]
+        reduce_out = _domain_tensor_map(worker)
+        affine_out = _domain_tensor_map(worker)
+
         print("[dual_domain_overlap] init worker...")
         worker.init()
 
@@ -221,9 +259,9 @@ def run(platform: str, device_ids: list[int]) -> int:
                             f"scratch=0x{domain.buffers['scratch'].base:x} ctx=0x{domain.device_ctx:x}"
                         )
                         args = TaskArgs()
-                        args.add_tensor(make_tensor_arg(worker, host_x[worker_idx]), TensorArgType.INPUT)
+                        args.add_tensor(host_x[worker_idx].tensor((COUNT,), _F32), TensorArgType.INPUT)
                         args.add_tensor(
-                            make_tensor_arg(worker, reduce_out[domain_name][worker_idx]), TensorArgType.OUTPUT_EXISTING
+                            reduce_out[domain_name][worker_idx].tensor((COUNT,), _F32), TensorArgType.OUTPUT_EXISTING
                         )
                         _add_domain_scratch(args, domain)
                         args_list.append(args)
@@ -236,11 +274,11 @@ def run(platform: str, device_ids: list[int]) -> int:
                 args_list = []
                 for worker_idx in worker_indices:
                     args = TaskArgs()
-                    args.add_tensor(make_tensor_arg(worker, reduce_out[domain_name][worker_idx]), TensorArgType.INPUT)
-                    args.add_tensor(make_tensor_arg(worker, scale[worker_idx]), TensorArgType.INPUT)
-                    args.add_tensor(make_tensor_arg(worker, bias[worker_idx]), TensorArgType.INPUT)
+                    args.add_tensor(reduce_out[domain_name][worker_idx].tensor((COUNT,), _F32), TensorArgType.INPUT)
+                    args.add_tensor(scale[worker_idx].tensor((COUNT,), _F32), TensorArgType.INPUT)
+                    args.add_tensor(bias[worker_idx].tensor((COUNT,), _F32), TensorArgType.INPUT)
                     args.add_tensor(
-                        make_tensor_arg(worker, affine_out[domain_name][worker_idx]), TensorArgType.OUTPUT_EXISTING
+                        affine_out[domain_name][worker_idx].tensor((COUNT,), _F32), TensorArgType.OUTPUT_EXISTING
                     )
                     args_list.append(args)
                 orch.submit_next_level_group(affine_handle, args_list, cfg, workers=worker_indices)
@@ -250,27 +288,7 @@ def run(platform: str, device_ids: list[int]) -> int:
             worker.run(reduce_orch_fn(domain_name), args=None, config=CallConfig())
         worker.run(affine_orch_fn, args=None, config=CallConfig())
 
-        ok = True
-        for domain_name, worker_indices in DOMAINS.items():
-            expected_reduce = sum(host_x[worker_idx] for worker_idx in worker_indices)
-            for worker_idx in worker_indices:
-                expected_affine = expected_reduce * scale[worker_idx] + bias[worker_idx]
-                reduce_diff = float(torch.max(torch.abs(reduce_out[domain_name][worker_idx] - expected_reduce)))
-                affine_diff = float(torch.max(torch.abs(affine_out[domain_name][worker_idx] - expected_affine)))
-                print(
-                    f"[dual_domain_overlap] {domain_name} worker {worker_idx}: "
-                    f"reduce_diff={reduce_diff:.3e} affine_diff={affine_diff:.3e}"
-                )
-                if not torch.isfinite(reduce_out[domain_name][worker_idx]).all():
-                    ok = False
-                    print(f"  reduce_out sample: {reduce_out[domain_name][worker_idx][:4].tolist()}")
-                if not torch.isfinite(affine_out[domain_name][worker_idx]).all():
-                    ok = False
-                    print(f"  affine_out sample: {affine_out[domain_name][worker_idx][:4].tolist()}")
-                if reduce_diff > 1e-3 or affine_diff > 1e-3:
-                    ok = False
-
-        if not ok:
+        if not _verify_outputs(host_x, scale, bias, reduce_out, affine_out):
             print("[dual_domain_overlap] golden check FAILED")
             return 1
         print("[dual_domain_overlap] all golden checks PASSED")

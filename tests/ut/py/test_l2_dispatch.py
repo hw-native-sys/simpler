@@ -505,7 +505,8 @@ def test_selection_does_not_skip_resource_dispatch(monkeypatch, selection, value
     assert [job.nodeid for job in jobs] == ["t.py::test_one_rank"]
 
 
-def test_a_parent_narrowed_to_one_resource_item_still_schedules_its_job(monkeypatch):
+@pytest.mark.parametrize("isolate_group", [False, True])
+def test_a_parent_narrowed_to_one_resource_item_still_schedules_its_job(monkeypatch, isolate_group):
     # The shape a parent and its child share: one selected item, no runtime.
     # Only the flag separates them, so without it this ran the test in-process
     # and the scheduler enforced neither device_count nor isolation.
@@ -513,13 +514,17 @@ def test_a_parent_narrowed_to_one_resource_item_still_schedules_its_job(monkeypa
     jobs = []
     monkeypatch.setattr(cf._ps, "run_jobs", lambda j, *a, **k: jobs.extend(j) or [])
     config = _Config(xdist_active=False, xdist_blocked=False)
-    items = [_Item("t.py::test_two_rank", markers=[_Marker("device_count", 2)])]
+    markers = [_Marker("device_count", 2)]
+    if isolate_group:
+        markers.append(_Marker("isolated_process_group"))
+    items = [_Item("t.py::test_two_rank", markers=markers)]
     session = SimpleNamespace(
         config=config, items=items, testsfailed=0, testscollected=0, shouldfail=False, shouldstop=False
     )
 
     assert cf.pytest_runtestloop(session) is True
     assert [(job.nodeid, job.device_count) for job in jobs] == [("t.py::test_two_rank", 2)]
+    assert jobs[0].isolated_process_group is isolate_group
 
 
 @pytest.mark.parametrize(

@@ -86,7 +86,7 @@ enum class AccessMode : uint8_t {
 
 // Materialization backend of a buffer. The consumer resolves a Tensor to a local address via the
 // import registry keyed by canonical identity; this tag selects how. REMOTE_SIDECAR is reserved for
-// P2 and rejected on decode in P1. Values 0–7 are assigned; 8.. reserved
+// P2 and rejected on decode in P1. Values 0–8 are assigned; 9.. reserved
 // (unknown tag => reject).
 //
 // FORK_SHM and FORK_COW materialize identically — the body is a base VA the child already has,
@@ -107,6 +107,7 @@ enum class BackendKind : uint8_t {
     FORK_COW = 5,
     VMM_SHAREABLE = 6,
     SHARED_FD_SLICE = 7,
+    FORK_TORCH = 8,
 };
 
 /**
@@ -266,7 +267,7 @@ inline void validate_buffer_descriptor(const BufferDescriptor &h) {
     if (h.address_space > static_cast<uint8_t>(AddressSpace::DEVICE))
         reject("invalid BufferDescriptor: address_space out of range");
     if (h.access > static_cast<uint8_t>(AccessMode::READWRITE)) reject("invalid BufferDescriptor: access out of range");
-    if (h.backend_kind > static_cast<uint8_t>(BackendKind::SHARED_FD_SLICE))
+    if (h.backend_kind > static_cast<uint8_t>(BackendKind::FORK_TORCH))
         reject("invalid BufferDescriptor: backend_kind out of range");
     if (h.body_len > DESC_MAX_BYTES) reject("invalid BufferDescriptor: body_len exceeds DESC_MAX_BYTES");
     if (h.identity.generation == 0) reject("invalid BufferDescriptor: generation 0 is reserved (uninitialized)");
@@ -303,6 +304,10 @@ inline void validate_buffer_descriptor(const BufferDescriptor &h) {
         if (base == 0) reject("invalid BufferDescriptor: address-bearing backend body is a null base");
         break;
     }
+    case BackendKind::FORK_TORCH:
+        if (h.body_len != 0 || h.access != static_cast<uint8_t>(AccessMode::READWRITE) || h.nbytes == 0)
+            reject("invalid BufferDescriptor: FORK_TORCH requires a nonempty read-write storage and an empty body");
+        break;
     case BackendKind::POSIX_SHM: {
         // The consumer opens this by name, and the Python side decodes it as UTF-8 before the open.
         // Restricting the name to printable ASCII other than '/' makes that decode total instead of

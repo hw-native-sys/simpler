@@ -25,7 +25,6 @@ from simpler.task_interface import CallConfig, CommBufferSpec, DataType, TaskArg
 from simpler.worker import RemoteCallable, Worker
 
 from simpler_setup import SceneTestLevel, scene_level
-from simpler_setup.torch_interop import make_tensor_arg
 from tests.st.worker.comm_domain.deferred_notify import test_deferred_notify as local_scene
 from tests.st.worker.comm_domain.failed_notify.test_failed_notify import build_callable as build_fault_callable
 
@@ -84,11 +83,13 @@ def _network_worker(platform, device_ids, peer, remote_device_ids):
     )
 
 
+# Hydra may signal the process group of its singleton controller after a producer fault.
 @scene_level(SceneTestLevel.NODE)
 @pytest.mark.platforms(["a2a3sim", "a2a3"])
 @pytest.mark.runtime(_RUNTIME)
 @pytest.mark.device_count(2)
 @pytest.mark.manual(["a2a3"])
+@pytest.mark.isolated_process_group
 def test_deferred_notify_producer_failure(st_platform, st_device_ids, tmp_path, monkeypatch, capfd):
     _require_standalone_mpi()
     worker = Worker(
@@ -107,6 +108,7 @@ def test_deferred_notify_producer_failure(st_platform, st_device_ids, tmp_path, 
 @pytest.mark.device_count(1)
 @pytest.mark.network1_remote_device_count(1)
 @pytest.mark.manual
+@pytest.mark.isolated_process_group
 def test_deferred_notify_remote_producer_failure(
     st_platform,
     st_device_ids,
@@ -129,7 +131,6 @@ def _require_standalone_mpi():
 
 def _run_deferred_notify_failure(worker, platform, tmp_path, monkeypatch, capfd):
     domains = []
-    output = [torch.full((16,), 0x55555555, dtype=torch.int32).share_memory_() for _ in range(2)]
     handle = worker.register(build_fault_callable(platform, tmp_path))
     config = CallConfig()
     config.aicpu_thread_num = 3
@@ -151,7 +152,7 @@ def _run_deferred_notify_failure(worker, platform, tmp_path, monkeypatch, capfd)
         for rank in range(2):
             orch.copy_to_domain(domain, rank, bytes(128), buffer="signals")
             args = TaskArgs()
-            args.add_tensor(make_tensor_arg(worker, output[rank]), TensorArgType.OUTPUT_EXISTING)
+            args.add_tensor(output[rank].tensor((16,), DataType.INT32), TensorArgType.OUTPUT_EXISTING)
             args.add_tensor(domain.member(rank).buffers["signals"].tensor((32,), DataType.UINT32))
             args.add_domain_context(domain, rank)
             args.add_scalar(4)
@@ -177,6 +178,9 @@ def _run_deferred_notify_failure(worker, platform, tmp_path, monkeypatch, capfd)
     reclamation_unknown = False
     try:
         worker.init()
+        output = [worker.create_buffer(16 * 4) for _ in range(2)]
+        for buf in output:
+            torch.frombuffer(buf.host_view(), dtype=torch.int32).fill_(0x55555555)
         worker.run(allocate)
         domain = domains[0]
         started = time.monotonic()
@@ -184,7 +188,7 @@ def _run_deferred_notify_failure(worker, platform, tmp_path, monkeypatch, capfd)
             with domain.request():
                 worker.run(exchange, config=config)
         elapsed = time.monotonic() - started
-        assert all(torch.all(tensor == 0x55555555) for tensor in output)
+        assert all(torch.all(torch.frombuffer(buf.host_view(), dtype=torch.int32) == 0x55555555) for buf in output)
         assert domain.released, "failed run did not retire its communication domain"
         reclamation_unknown = not domain.freed
         if reclamation_unknown:
@@ -234,8 +238,10 @@ def _deferred_notify_request(worker, targets, handle):
     nbytes = elements * local_scene.DTYPE_NBYTES
     buffers = [CommBufferSpec(name, "float32", elements, nbytes) for name in ("partial", "mailbox", "result")]
     buffers.append(CommBufferSpec("notify_counter", "int32", 1, 64))
-    host_partial = expected.partial_0.share_memory_()
-    host_result = torch.full_like(expected.result_1, -77).share_memory_()
+    host_partial = worker.create_buffer(nbytes)
+    scene.make_partial(0, out=torch.frombuffer(host_partial.host_view(), dtype=torch.float32))
+    host_result = worker.create_buffer(nbytes)
+    torch.frombuffer(host_result.host_view(), dtype=torch.float32).fill_(-77)
 
     def allocate(orch, _args, _cfg):
         domains.append(
@@ -255,7 +261,7 @@ def _deferred_notify_request(worker, targets, handle):
             member = domain.member(rank)
             args = TaskArgs()
             if rank == 0:
-                args.add_tensor(make_tensor_arg(worker, host_partial))
+                args.add_tensor(host_partial.tensor((elements,), DataType.FLOAT32))
             else:
                 partial = getattr(expected, f"partial_{rank}").numpy().tobytes()
                 orch.copy_to_domain(domain, rank, partial, buffer="partial")
@@ -267,7 +273,7 @@ def _deferred_notify_request(worker, targets, handle):
                 )
             else:
                 # The CHIP signature drives Host writeback even with the default dependency tag.
-                args.add_tensor(make_tensor_arg(worker, host_result))
+                args.add_tensor(host_result.tensor((elements,), DataType.FLOAT32))
             args.add_tensor(member.buffers["notify_counter"].tensor((1,), DataType.INT32))
             args.add_domain_context(domain, rank)
             tasks.append(args)
@@ -277,7 +283,12 @@ def _deferred_notify_request(worker, targets, handle):
         data = orch.copy_from_domain(domain, 0, nbytes, buffer="result")
         device_result = torch.frombuffer(bytearray(data), dtype=torch.float32)
         torch.testing.assert_close(device_result, expected.result_0, rtol=scene.RTOL, atol=scene.ATOL)
-        torch.testing.assert_close(host_result, expected.result_1, rtol=scene.RTOL, atol=scene.ATOL)
+        torch.testing.assert_close(
+            torch.frombuffer(host_result.host_view(), dtype=torch.float32).clone(),
+            expected.result_1,
+            rtol=scene.RTOL,
+            atol=scene.ATOL,
+        )
 
     domains = []
     worker.run(allocate)
@@ -289,6 +300,8 @@ def _deferred_notify_request(worker, targets, handle):
     finally:
         domain.release()
     assert domain.freed
+    worker.release_buffer(host_result)
+    worker.release_buffer(host_partial)
 
 
 # The nested L3 command loop owns its hook and runs one request at a time.

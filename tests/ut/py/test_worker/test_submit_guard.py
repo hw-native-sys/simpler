@@ -108,22 +108,13 @@ def test_same_offsets_on_different_backings_are_legal():
     _run(orch)  # identity differs, so the byte ranges are unrelated
 
 
-def test_a_plain_tensor_cannot_be_named_as_an_output():
-    """A copy-on-write tensor's writes never reach the parent, so it may not be tagged as written."""
-    import torch  # noqa: PLC0415
-
-    w = Worker(level=3, num_sub_workers=0)
-    plain = torch.zeros(16, dtype=torch.float32)
-    shared = torch.zeros(16, dtype=torch.float32).share_memory_()
-
-    plain_t = w.make_tensor_arg(plain, shapes=(16,), dtype=DataType.FLOAT32)
-    shared_t = w.make_tensor_arg(shared, shapes=(16,), dtype=DataType.FLOAT32)
-
+def test_fork_cow_descriptor_cannot_be_named_as_an_output():
     ta = TaskArgs()
+    cow = _ro_handle().tensor(shapes=(16,), dtype=DataType.FLOAT32)
     with pytest.raises(ValueError, match="not granted by the buffer"):
-        ta.add_tensor(plain_t, TensorArgType.OUTPUT_EXISTING)
-    ta.add_tensor(plain_t, TensorArgType.INPUT)  # reading it is fine
-    ta.add_tensor(shared_t, TensorArgType.OUTPUT_EXISTING)  # share_memory_() earns the write
+        ta.add_tensor(cow, TensorArgType.OUTPUT_EXISTING)
+    ta.add_tensor(cow, TensorArgType.INPUT)
+    ta.add_tensor(_rw_handle().tensor(shapes=(16,), dtype=DataType.FLOAT32), TensorArgType.OUTPUT_EXISTING)
 
 
 def test_fork_cow_handle_cannot_claim_a_write_grant():

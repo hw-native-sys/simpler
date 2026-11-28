@@ -918,41 +918,19 @@ def _rehosted_ref_for(test_args: TaskArgsBuilder, tensor):
     return handle.tensor(shapes=tuple(tensor.shape), dtype=torch_dtype_to_datatype(tensor.dtype).value)
 
 
-def _l3_ref(test_args: TaskArgsBuilder, name: str, worker=None):
-    """A ``TensorArg`` naming the L3 tensor arg ``name``.
-
-    Two ways a scene test's host tensor becomes child-visible: the framework rehosts it into a
-    create_buffer (POSIX shm) — use that handle; or a test pre-allocates a ``share_memory_()`` tensor
-    before ``init()`` (fork-inherited MAP_SHARED) — name it via ``worker.make_tensor_arg`` (FORK_SHM).
-    """
+def _rehosted_ref(test_args: TaskArgsBuilder, name: str):
+    """Name a scene tensor through its worker-owned Host buffer."""
     from simpler_setup.torch_interop import torch_dtype_to_datatype  # noqa: PLC0415
 
-    t = getattr(test_args, name)
-    dtype = torch_dtype_to_datatype(t.dtype).value
     handle = getattr(test_args, "_rehost_handles", {}).get(name)
-    if handle is not None:
-        return handle.tensor(shapes=tuple(t.shape), dtype=dtype)
-    if worker is not None:
-        return worker.make_tensor_arg(t, shapes=tuple(t.shape), dtype=dtype)
-    raise ValueError(
-        f"L3 tensor arg '{name}' has no rehosted handle; rehost the args or pass worker= "
-        f"so it can be named via Worker.make_tensor_arg"
-    )
+    if handle is None:
+        raise ValueError(f"L3 tensor arg '{name}' has no rehosted buffer")
+    tensor = getattr(test_args, name)
+    return handle.tensor(shapes=tuple(tensor.shape), dtype=torch_dtype_to_datatype(tensor.dtype))
 
 
-def _rehosted_ref(test_args: TaskArgsBuilder, name: str):
-    """A ``TensorArg`` over the rehosted tensor ``name`` (framework rehost only). For a hand-written
-    L3 orch naming one rehosted tensor as a task arg (e.g. the chip output as a sub-task INPUT)."""
-    return _l3_ref(test_args, name, worker=None)
-
-
-def _build_l3_task_args(test_args: TaskArgsBuilder, orch_signature: list, worker=None):
-    """Build a tagged `TaskArgs` (Tensors) from a `TaskArgsBuilder` for the L3 path
-    (`orch.submit_next_level`); the tags drive dependency inference.
-
-    Names each tensor as a TensorArg over its framework-rehosted create_buffer handle, or — for a test
-    that pre-allocates ``share_memory_()`` tensors before ``init()`` — via ``worker.make_tensor_arg`` when
-    ``worker`` is passed.
+def _build_l3_task_args(test_args: TaskArgsBuilder, orch_signature: list):
+    """Build tagged TaskArgs over the builder's worker-owned Host buffers for L3 dispatch.
 
     Returns:
         chip_args: TaskArgs (tagged)
@@ -986,7 +964,7 @@ def _build_l3_task_args(test_args: TaskArgsBuilder, orch_signature: list, worker
                 )
             direction = orch_signature[tensor_idx]
             tag = _DIR_TO_TAG.get(direction, TensorArgType.INPUT)
-            chip_args.add_tensor(_l3_ref(test_args, spec.name, worker), tag, transfer=spec.transfer)
+            chip_args.add_tensor(_rehosted_ref(test_args, spec.name), tag, transfer=spec.transfer)
             if direction in (ArgDirection.OUT, ArgDirection.INOUT):
                 output_names.append(spec.name)
             tensor_idx += 1

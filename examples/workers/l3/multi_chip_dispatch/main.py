@@ -14,7 +14,7 @@ input tensors), then runs a Python SubWorker that depends on the chip outputs.
 
 Primitives introduced over L2 (see ../../l2/vector_add/main.py for the L2 version):
 
-  * torch.share_memory_() tensors       — visible to forked chip children, IS the data plane
+  * Worker-owned host Buffers          — shared by chip and sub processes
   * TaskArgs + TensorArgType tags        — INPUT / OUTPUT_EXISTING drive DAG deps
   * Worker.register(python_fn)           — register Python callable runnable as a sub task
   * Worker(level=3, device_ids=[...], num_sub_workers=N) — multi-chip + sub fork-and-serve
@@ -40,6 +40,7 @@ from simpler.task_interface import (
     CallConfig,
     ChipCallable,
     CoreCallable,
+    DataType,
     TaskArgs,
     TensorArgType,
 )
@@ -47,7 +48,6 @@ from simpler.worker import Worker
 
 from simpler_setup.kernel_compiler import KernelCompiler
 from simpler_setup.pto_isa import ensure_pto_isa_root
-from simpler_setup.torch_interop import make_tensor_arg
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 
@@ -111,17 +111,7 @@ def run(platform: str, device_ids: list[int]) -> int:
     """Core logic — callable from both CLI and pytest."""
     print(f"[multi_chip_dispatch] devices={device_ids}")
 
-    # --- 1. Allocate shared-memory tensors (visible to forked chip processes).
-    # ``share_memory_()`` moves the storage into an mmap region, so when the
-    # chip process writes to ``host_out[i]`` the parent's tensor sees the
-    # update immediately — no explicit copy_back needed.
-    torch.manual_seed(42)
-    host_a = [torch.randn(N_ROWS, N_COLS, dtype=torch.float32).share_memory_() for _ in device_ids]
-    host_b = [torch.randn(N_ROWS, N_COLS, dtype=torch.float32).share_memory_() for _ in device_ids]
-    host_out = [torch.zeros(N_ROWS, N_COLS, dtype=torch.float32).share_memory_() for _ in device_ids]
-    expected = [a + b for a, b in zip(host_a, host_b)]
-
-    # --- 2. Worker(level=3, ...) construction. No fork / no ACL yet.
+    # --- 1. Worker(level=3, ...) construction. No fork / no ACL yet.
     worker = Worker(
         level=3,
         platform=platform,
@@ -130,7 +120,7 @@ def run(platform: str, device_ids: list[int]) -> int:
         num_sub_workers=1,
     )
 
-    # --- 3. Register the Python SubWorker callable BEFORE init().
+    # --- 2. Register the Python SubWorker callable BEFORE init().
     # Register before init() so startup can seed child registries and pre-warm
     # chip callables before the first DAG dispatch.
     def subworker(sub_args: TaskArgs) -> None:
@@ -141,19 +131,40 @@ def run(platform: str, device_ids: list[int]) -> int:
 
     sub_handle = worker.register(subworker)
 
-    # --- 4. Compile the ChipCallable once, reused on both chips.
+    # --- 3. Compile the ChipCallable once, reused on both chips.
     print(f"[multi_chip_dispatch] compiling kernels for {platform}...")
     chip_callable = build_chip_callable(platform)
 
     # Register the ChipCallable so submit_next_level takes a handle.
     chip_handle = worker.register(chip_callable)
 
-    # --- 5. init() forks chip + sub child processes, starts C++ scheduler.
+    shape = (N_ROWS, N_COLS)
     print("[multi_chip_dispatch] init worker...")
-    worker.init()
-
     try:
-        # --- 6. Define the orchestration function. It runs in the parent
+        # A2A3 uses Direct MPI and A5 hardware can start chips with exec.
+        # Both consume named storage. The A5 simulator can inherit Torch FDs.
+        if platform != "a5sim" or torch.multiprocessing.get_sharing_strategy() != "file_descriptor":
+            worker.init()
+            nbytes = N_ROWS * N_COLS * 4
+            host_buffers = [[worker.create_buffer(nbytes) for _ in range(3)] for _ in device_ids]
+        else:
+            host_buffers = [
+                [worker.create_buffer(torch.empty(shape, dtype=torch.float32).share_memory_()) for _ in range(3)]
+                for _ in device_ids
+            ]
+            worker.init()
+
+        # Fill the shared input and output storage in place after startup.
+        torch.manual_seed(42)
+        expected = []
+        for a, b, out in host_buffers:
+            a_values = torch.frombuffer(a.host_view(), dtype=torch.float32).normal_()
+            b_values = torch.frombuffer(b.host_view(), dtype=torch.float32).normal_()
+            expected.append(a_values + b_values)
+            del a_values, b_values
+            torch.frombuffer(out.host_view(), dtype=torch.float32).zero_()
+
+        # Define the orchestration function. It runs in the parent
         # process once per worker.run() call. Each ``orch.submit_*`` adds a
         # node to the DAG; the scheduler (running on C++ threads) actually
         # dispatches the nodes to child processes.
@@ -162,36 +173,42 @@ def run(platform: str, device_ids: list[int]) -> int:
             # the i-th ChipWorker. TensorArgType drives dependency tracking:
             #   INPUT           = "must be ready before task starts"
             #   OUTPUT_EXISTING = "task writes to this pre-allocated tensor"
-            for i in range(len(device_ids)):
+            for i, (a, b, out) in enumerate(host_buffers):
                 chip_args = TaskArgs()
-                chip_args.add_tensor(make_tensor_arg(worker, host_a[i]), TensorArgType.INPUT)
-                chip_args.add_tensor(make_tensor_arg(worker, host_b[i]), TensorArgType.INPUT)
-                chip_args.add_tensor(make_tensor_arg(worker, host_out[i]), TensorArgType.OUTPUT_EXISTING)
+                chip_args.add_tensor(a.tensor(shape, DataType.FLOAT32), TensorArgType.INPUT)
+                chip_args.add_tensor(b.tensor(shape, DataType.FLOAT32), TensorArgType.INPUT)
+                chip_args.add_tensor(out.tensor(shape, DataType.FLOAT32), TensorArgType.OUTPUT_EXISTING)
                 orch.submit_next_level(chip_handle, chip_args, cfg, worker=i)
 
             # Sub task that depends on both chip outputs. Tagging the two
-            # host_out[i] tensors INPUT tells the scheduler to wait for
+            # output tensors INPUT tells the scheduler to wait for
             # both chip tasks to finish before running the sub.
             sub_args = TaskArgs()
-            for i in range(len(device_ids)):
-                sub_args.add_tensor(make_tensor_arg(worker, host_out[i]), TensorArgType.INPUT)
+            for _, _, out in host_buffers:
+                sub_args.add_tensor(out.tensor(shape, DataType.FLOAT32), TensorArgType.INPUT)
             orch.submit_sub(sub_handle, sub_args)
 
-        # --- 7. Run the DAG. Worker.run() opens a scope, invokes orch_fn,
+        # Run the DAG. Worker.run() opens a scope, invokes orch_fn,
         # drains the DAG to completion, then closes the scope.
         print("[multi_chip_dispatch] running DAG (2 chip tasks + 1 sub)...")
         worker.run(orch_fn, args=None, config=CallConfig())
 
-        # --- 8. Verify outputs. ``host_out`` was written in-place by the
-        # chip processes via shared memory; no explicit copy needed.
-        for i in range(len(device_ids)):
-            max_diff = float(torch.max(torch.abs(host_out[i] - expected[i])))
+        # Verify the bytes written to each shared output.
+        for i, (_, _, out) in enumerate(host_buffers):
+            actual = torch.frombuffer(out.host_view(), dtype=torch.float32)
+            max_diff = float(torch.max(torch.abs(actual - expected[i])))
+            matches = torch.allclose(actual, expected[i], rtol=1e-5, atol=1e-5)
+            del actual
             print(f"[multi_chip_dispatch] chip {i}: max |out - expected| = {max_diff:.3e}")
-            assert torch.allclose(host_out[i], expected[i], rtol=1e-5, atol=1e-5), f"chip {i} result mismatch"
+            assert matches, f"chip {i} result mismatch"
+
+        for buffers in host_buffers:
+            for buf in buffers:
+                worker.release_buffer(buf)
 
         print("[multi_chip_dispatch] all golden checks PASSED ✅")
     finally:
-        # close() shuts down sub + chip child processes, unlinks shared memory.
+        # close() shuts down the sub and chip child processes.
         worker.close()
     return 0
 

@@ -14,10 +14,9 @@ Per rank, in one orch_fn:
   Stage 1 (AIC matmul):  partial_local = x_shard @ w_shard
   Stage 2 (AIV reduce):  y             = sum_over_ranks(partial_local)
 
-partial_local is a per-rank torch.share_memory_() tensor; it is the OUTPUT of
-stage 1 and the INPUT of stage 2.  Because both submits see the same
-``buffer.addr``, the framework's TensorMap discovers the producer/consumer
-edge automatically — no manual barriers in Python.  Cross-rank exchange in
+Each rank uses one host Buffer for the output of stage 1 and the input of
+stage 2. Both tasks use the same tensor descriptor, so TensorMap records the
+producer/consumer dependency automatically.  Cross-rank exchange in
 stage 2 still goes through a per-chip communication-window ``scratch`` buffer (laid
 out as ``[mailbox: nranks * M*N floats | signal tail: nranks int32 slots]``).
 
@@ -54,7 +53,7 @@ from simpler.worker import Worker  # noqa: E402
 from simpler_setup.elf_parser import extract_text_section  # noqa: E402
 from simpler_setup.kernel_compiler import KernelCompiler  # noqa: E402
 from simpler_setup.pto_isa import ensure_pto_isa_root  # noqa: E402
-from simpler_setup.torch_interop import make_tensor_arg  # noqa: E402
+from simpler_setup.torch_interop import empty_shared_tensor  # noqa: E402
 
 _F32 = DataType.FLOAT32
 
@@ -154,9 +153,31 @@ def build_allreduce_sum_callable(platform: str) -> ChipCallable:
 
 def make_rank_inputs(rank: int) -> tuple[torch.Tensor, torch.Tensor]:
     """Match golden formula from PR #522 (golden.py)."""
-    x = (torch.arange(M * K, dtype=torch.float32).reshape(M, K) + float(rank) * 0.25) / 32.0
-    w = (torch.arange(K * N, dtype=torch.float32).reshape(K, N) + float(rank + 1) * 0.5) / 48.0
+    x = empty_shared_tensor((M, K), torch.float32)
+    torch.arange(M * K, out=x.view(-1)).add_(rank * 0.25).div_(32.0)
+    w = empty_shared_tensor((K, N), torch.float32)
+    torch.arange(K * N, out=w.view(-1)).add_((rank + 1) * 0.5).div_(48.0)
     return x, w
+
+
+def _verify_outputs(host_y, expected) -> bool:
+    # Match scene_test's _compare_outputs: torch.allclose(rtol, atol),
+    # which evaluates |a-e| <= atol + rtol*|e|. #522's golden.py uses
+    # rtol=atol=1e-4.
+    rtol, atol = 1e-4, 1e-4
+    ok = True
+    for i, buf in enumerate(host_y):
+        actual = torch.frombuffer(buf.host_view(), dtype=torch.float32).view(M, N)
+        diff = torch.abs(actual - expected)
+        rel = diff / torch.clamp(torch.abs(expected), min=1e-12)
+        print(f"[ffn_tp_parallel] chip {i}: max|y-exp|={float(diff.max()):.3e} max_rel={float(rel.max()):.3e}")
+        if not torch.allclose(actual, expected, rtol=rtol, atol=atol):
+            ok = False
+            actual_sample = actual.flatten()[:4].tolist()
+            expected_sample = expected.flatten()[:4].tolist()
+            for j, (actual, reference) in enumerate(zip(actual_sample, expected_sample)):
+                print(f"  y[{j}]={actual!r} expected={reference!r}")
+    return ok
 
 
 def run(
@@ -170,13 +191,6 @@ def run(
     window_size = max(scratch_nbytes, 4 * 1024)
 
     print(f"[ffn_tp_parallel] platform={platform} devices={device_ids} nranks={nranks} M={M} K={K} N={N}")
-
-    # Per-rank host tensors via torch.share_memory_(): inputs, partial_local
-    # (stage1 output / stage2 input), and final y (stage2 output).
-    host_x_shards = [make_rank_inputs(r)[0].share_memory_() for r in range(nranks)]
-    host_w_shards = [make_rank_inputs(r)[1].share_memory_() for r in range(nranks)]
-    host_partial = [torch.zeros(M, N, dtype=torch.float32).share_memory_() for _ in range(nranks)]
-    host_y = [torch.zeros(M, N, dtype=torch.float32).share_memory_() for _ in range(nranks)]
 
     print("[ffn_tp_parallel] compiling kernels...")
     ffn_local_cc = build_ffn_local_callable(platform)
@@ -194,8 +208,22 @@ def run(
     allreduce_handle = worker.register(allreduce_cc)
 
     try:
+        shards = [make_rank_inputs(r) for r in range(nranks)]
+        host_x_shards = [worker.create_buffer(x) for x, _ in shards]
+        host_w_shards = [worker.create_buffer(w) for _, w in shards]
+        del shards
+        host_partial = [worker.create_buffer(empty_shared_tensor((M, N), torch.float32).zero_()) for _ in range(nranks)]
+        host_y = [worker.create_buffer(empty_shared_tensor((M, N), torch.float32).zero_()) for _ in range(nranks)]
+
         print("[ffn_tp_parallel] init worker (forks chip children; base comm is lazy)...")
         worker.init()
+
+        # Every rank's output is the sum of the per-rank products.
+        expected = sum(
+            torch.frombuffer(x.host_view(), dtype=torch.float32).view(M, K)
+            @ torch.frombuffer(w.host_view(), dtype=torch.float32).view(K, N)
+            for x, w in zip(host_x_shards, host_w_shards)
+        )
 
         def orch_fn(orch, _args, cfg):
             with orch.allocate_domain(
@@ -215,17 +243,17 @@ def run(
                     # Stage 1: AIC matmul. partial_local is OUTPUT_EXISTING here;
                     # the framework records its ref identity as a producer.
                     a1 = TaskArgs()
-                    a1.add_tensor(make_tensor_arg(worker, host_x_shards[i]), TensorArgType.INPUT)
-                    a1.add_tensor(make_tensor_arg(worker, host_w_shards[i]), TensorArgType.INPUT)
-                    a1.add_tensor(make_tensor_arg(worker, host_partial[i]), TensorArgType.OUTPUT_EXISTING)
+                    a1.add_tensor(host_x_shards[i].tensor((M, K), _F32), TensorArgType.INPUT)
+                    a1.add_tensor(host_w_shards[i].tensor((K, N), _F32), TensorArgType.INPUT)
+                    a1.add_tensor(host_partial[i].tensor((M, N), _F32), TensorArgType.OUTPUT_EXISTING)
                     orch.submit_next_level(ffn_handle, a1, cfg, worker=i)
 
                     # Stage 2: AIV cross-rank sum. Tagging partial_local INPUT resolves to the same
-                    # memoized ref identity as stage 1's output, so TensorMap auto-links this task as a
+                    # Buffer identity as stage 1's output, so TensorMap auto-links this task as a
                     # consumer of stage 1, no explicit barrier needed.
                     a2 = TaskArgs()
-                    a2.add_tensor(make_tensor_arg(worker, host_partial[i]), TensorArgType.INPUT)
-                    a2.add_tensor(make_tensor_arg(worker, host_y[i]), TensorArgType.OUTPUT_EXISTING)
+                    a2.add_tensor(host_partial[i].tensor((M, N), _F32), TensorArgType.INPUT)
+                    a2.add_tensor(host_y[i].tensor((M, N), _F32), TensorArgType.OUTPUT_EXISTING)
                     a2.add_tensor(
                         Tensor(domain.buffers["scratch"], shapes=(scratch_count,), dtype=_F32), TensorArgType.INOUT
                     )
@@ -237,29 +265,7 @@ def run(
         print("[ffn_tp_parallel] running 2-chip 2-stage DAG...")
         worker.run(orch_fn, args=None, config=CallConfig())
 
-        # Golden: every rank's y should equal sum over r of x_shard[r] @ w_shard[r].
-        expected = torch.zeros(M, N, dtype=torch.float32)
-        for r in range(nranks):
-            x, w = make_rank_inputs(r)
-            expected += x @ w
-
-        # Match scene_test's _compare_outputs: torch.allclose(rtol, atol),
-        # which evaluates |a-e| <= atol + rtol*|e|. #522's golden.py uses
-        # rtol=atol=1e-4.
-        rtol, atol = 1e-4, 1e-4
-        ok = True
-        for i in range(nranks):
-            diff = torch.abs(host_y[i] - expected)
-            rel = diff / torch.clamp(torch.abs(expected), min=1e-12)
-            print(f"[ffn_tp_parallel] chip {i}: max|y-exp|={float(diff.max()):.3e} max_rel={float(rel.max()):.3e}")
-            if not torch.allclose(host_y[i], expected, rtol=rtol, atol=atol):
-                ok = False
-                for j in range(min(4, M * N)):
-                    flat_y = host_y[i].flatten()
-                    flat_e = expected.flatten()
-                    print(f"  y[{j}]={float(flat_y[j])!r} expected={float(flat_e[j])!r}")
-
-        if not ok:
+        if not _verify_outputs(host_y, expected):
             print("[ffn_tp_parallel] golden check FAILED")
             return 1
         print("[ffn_tp_parallel] all ranks matched golden ✅")

@@ -122,11 +122,44 @@ Use `buf.tensor(shapes, dtype)` to describe a tensor within a device allocation.
 | ------ | ----- |
 | `copy_to(dst, src, *, dst_offset=0, src_offset=0, nbytes=None)` | H2D; `dst` is a device `Buffer`, `src` a host `Buffer` from `create_buffer` (at L2, also any torch tensor or writable buffer). `nbytes` defaults to the rest of the host side after `src_offset`, so `copy_to(dst, src)` transfers the whole host backing |
 | `copy_from(dst, src, *, dst_offset=0, src_offset=0, nbytes=None)` | D2H; `dst` is the host `Buffer` (at L2, also any writable buffer). Same defaulting, measured from `dst_offset` on the host side |
-| `create_buffer(nbytes) -> Buffer` / `Buffer.close()` | Shared host backing this Worker owns; build a view over `handle.shm.buf`, name it on the wire with `Tensor(handle, shapes=shapes, dtype=dtype)` |
+| `create_buffer(nbytes_or_tensor) -> Buffer` | After initialization, pass a byte count to allocate shared Host storage. Before a local root L3 forks, pass a contiguous shared Torch CPU tensor to retain its existing storage. Use `buf.tensor(shapes, dtype)` for task arguments. |
 | `Buffer.host_view()` | CPU view of the local Host backing. Release the view and its derivatives before closing the backing |
-| `release_buffer(buffer)` | Release Worker-owned storage after accepted uses retire. For a mapped Host Buffer, this also releases its cached registration |
+| `release_buffer(buffer)` | Release an idle Host Buffer. If a run still uses it, release raises and the Buffer remains usable. Wait for the run and retry. |
+| `make_tensor_arg(tensor, shapes, dtype, *, strides=None)` | Direct L2 only. The caller keeps the tensor storage alive until the task completes. |
 | `Buffer.shm.buf` | CPU bytes of shared Host storage. Host-source domain buffers expose the whole rank window; select slices with `domain.buffer_range(name)`. Device-source HBM buffers have `shm=None` |
 | `remote_malloc` / `remote_free` / `remote_copy_to` / `remote_copy_from` / `remote_export` / `remote_import` / `remote_release_import` | L4 only |
+
+Pass a Torch tensor directly to `create_buffer` to keep its shared storage
+alive through fork and release it while the workers keep running. This path
+supports nonempty contiguous CPU tensors backed by PyTorch's `file_descriptor`
+shared memory or `torch.from_file(..., shared=True)`. File-backed tensors on
+PyTorch 2.3 and 2.4 require a readable Linux `/proc/self/maps`. Keep the
+backing at the same size and address until release. Use one Buffer per storage
+and express subviews with Tensor shapes, strides and byte offsets. For a local
+A2/A3 TMR worker, select the mailbox transport to fork the chip children.
+With the default Direct MPI transport, allocate a shared Host buffer by byte
+count after initialization and fill its host view.
+
+```python
+worker = Worker(level=3, platform="a2a3sim", runtime="tensormap_and_ringbuffer",
+                device_ids=[0], l2_transport="mailbox")
+t = torch.zeros(4).share_memory_()
+buf = worker.create_buffer(t)
+del t  # The worker owns the reference its children will inherit.
+worker.init()
+arg = buf.tensor((4,), DataType.FLOAT32)
+args = TaskArgs()
+args.add_tensor(arg, TensorArgType.INPUT)
+run = worker.submit(graph, args)  # graph submits a child task using this argument
+run.wait()
+worker.release_buffer(buf)
+```
+
+After release succeeds, the parent and every local chip and SUB child have
+dropped their managed storage references. If a child fails to confirm,
+retry with the same Buffer. Other Torch tensors, slices and CPU views can
+still keep the backing alive. Drop any independent storage references before
+fork if the Worker must reclaim the last mapping.
 
 A partial update names the **whole allocation plus an offset** — `copy_to(dev, src,
 dst_offset=32, nbytes=16)`. A handle rebuilt at `base + 32` is not an interior view of that

@@ -8,7 +8,7 @@ chip outputs. The smallest correct L3 program.
 
 | Concept | Where it shows up in `main.py` |
 | ------- | ------------------------------ |
-| Shared-memory tensors | `torch.randn(...).share_memory_()` — chip children see the same storage |
+| Shared host buffers | `worker.create_buffer(t)` retains shared Torch storage across fork. `worker.create_buffer(nbytes)` allocates named storage for other launch modes. |
 | `TensorArgType` tags | `INPUT` / `OUTPUT_EXISTING` drive DAG dependency tracking |
 | ChipCallable handle | `chip_handle = worker.register(chip_callable)` **before** `init()` |
 | Python SubWorker | `sub_handle = worker.register(fn)` **before** `init()` |
@@ -53,54 +53,65 @@ familiar.
 ```
 
 Three nodes, two edges. The sub waits until **both** chip tasks finish because
-its `TaskArgs` includes both `host_out[0]` and `host_out[1]` tagged `INPUT`.
+its `TaskArgs` includes both chips' output buffers tagged `INPUT`.
 The scheduler infers this from the tags; you never list dependencies
 explicitly.
 
 ## The lifecycle, step by step
 
-### 1. Pre-init — shared-memory tensors + callable registration
+### 1. Register callables before initialization
 
 ```python
-host_a   = [torch.randn(...).share_memory_() for _ in device_ids]
-host_b   = [torch.randn(...).share_memory_() for _ in device_ids]
-host_out = [torch.zeros(...).share_memory_() for _ in device_ids]
-
 def subworker(sub_args): ...
-chip_handle = worker.register(chip_callable)   # ChipCallable: BEFORE init()
-sub_handle  = worker.register(subworker)        # Python SubWorker: BEFORE init()
-```
 
-`share_memory_()` moves the tensor's storage to a `mmap` region. After
-`fork()`, the chip child process has that region mapped at the same virtual
-address, so when the kernel writes to `host_out[i]`, the parent's tensor sees
-it immediately. No explicit copy back.
+chip_handle = worker.register(chip_callable)
+sub_handle = worker.register(subworker)
+```
 
 This example calls **`register()` before `init()`** for every callable — both
 the `ChipCallable` dispatched to chips and the Python sub functions — so
 startup can seed child registries and pre-warm chip callables before the first
 DAG dispatch.
 
-### 2. `init()` — fork + C++ scheduler
+### 2. Prepare host buffers for the child processes
 
-Worker allocates `MAILBOX_SIZE` shared-memory mailboxes (one per chip, one per
-sub), forks child processes, and starts the C++ scheduler. After this call
-returns, 4 processes are alive: parent, sub, chip 0, chip 1.
+The example allocates two input buffers and one output buffer per chip. With
+local fork and Torch's `file_descriptor` sharing strategy, it registers each
+shared CPU tensor before `init()`. Passing temporary tensors leaves the Worker
+holding the storage references across fork.
+
+```python
+shape = (N_ROWS, N_COLS)
+host_buffers = [
+    [worker.create_buffer(torch.empty(shape, dtype=torch.float32).share_memory_()) for _ in range(3)]
+    for _ in device_ids
+]
+worker.init()
+```
+
+The A5 simulator uses the fork path above with Torch's `file_descriptor`
+sharing strategy. A2A3 uses Direct MPI by default and A5 hardware can start
+chips with exec. For these platforms and for Torch's `file_system` sharing
+strategy, the example initializes the Worker first and allocates named shared
+memory with `worker.create_buffer(N_ROWS * N_COLS * 4)` for each buffer.
+Both paths generate the inputs directly in their shared storage after startup.
+For example, the parent can fill an input with
+`torch.frombuffer(a.host_view(), dtype=torch.float32).normal_()`.
 
 ### 3. Orchestration function — submit nodes
 
 ```python
 def orch_fn(orch, _args, cfg):
-    for i in range(len(device_ids)):
+    for i, (a, b, out) in enumerate(host_buffers):
         chip_args = TaskArgs()
-        chip_args.add_tensor(make_chip_tensor_arg(host_a[i]),   TensorArgType.INPUT)
-        chip_args.add_tensor(make_chip_tensor_arg(host_b[i]),   TensorArgType.INPUT)
-        chip_args.add_tensor(make_chip_tensor_arg(host_out[i]), TensorArgType.OUTPUT_EXISTING)
+        chip_args.add_tensor(a.tensor(shape, DataType.FLOAT32), TensorArgType.INPUT)
+        chip_args.add_tensor(b.tensor(shape, DataType.FLOAT32), TensorArgType.INPUT)
+        chip_args.add_tensor(out.tensor(shape, DataType.FLOAT32), TensorArgType.OUTPUT_EXISTING)
         orch.submit_next_level(chip_handle, chip_args, cfg, worker=i)
 
     sub_args = TaskArgs()
-    for i in range(len(device_ids)):
-        sub_args.add_tensor(make_chip_tensor_arg(host_out[i]), TensorArgType.INPUT)
+    for _, _, out in host_buffers:
+        sub_args.add_tensor(out.tensor(shape, DataType.FLOAT32), TensorArgType.INPUT)
     orch.submit_sub(sub_handle, sub_args)
 ```
 
@@ -116,17 +127,24 @@ the DAG before returning.
 worker.run(orch_fn, args=None, config=CallConfig())
 ```
 
-After this returns, all tags on `host_out` are satisfied: chip tasks have
-written, sub task has run.
+When the call returns, the chip tasks have written the outputs and the sub task has run.
 
 ### 5. Verify + close
 
-Because `host_out` is shared memory, reading it in the parent gives the chip
-output directly. No `copy_from` needed.
+The parent can read the chip outputs directly through Torch views. Drop all
+views before calling `release_buffer`. The example releases the buffers while
+the children are still running, then shuts down the Worker.
 
 ```python
-for i in range(len(device_ids)):
-    assert torch.allclose(host_out[i], expected[i], rtol=1e-5, atol=1e-5)
+for i, (_, _, out) in enumerate(host_buffers):
+    actual = torch.frombuffer(out.host_view(), dtype=torch.float32)
+    matches = torch.allclose(actual, expected[i], rtol=1e-5, atol=1e-5)
+    del actual
+    assert matches
+
+for buffers in host_buffers:
+    for buf in buffers:
+        worker.release_buffer(buf)
 worker.close()
 ```
 
@@ -136,7 +154,7 @@ worker.close()
 python examples/workers/l3/multi_chip_dispatch/main.py -p a2a3sim -d 0-1
 ```
 
-Expected output (sim, macOS / Linux):
+Example output from simulation:
 
 ```text
 [multi_chip_dispatch] devices=[0, 1]
@@ -213,23 +231,18 @@ supervisor the cleanup timeout to collect results and exit. A rank without a
 terminal cleanup report stays `unknown`. Restart the application if a dynamic
 join timeout requests it.
 
-Direct MPI accepts contiguous Host tensors backed by `make_tensor_arg()` or
-`Worker.create_buffer()`. The scheduler stages inputs when a task is ready and writes outputs back
-before marking it complete. The ChipCallable signature determines the
+Direct MPI accepts contiguous Host tensors backed by
+`worker.create_buffer(nbytes)`. The scheduler stages inputs when a task is
+ready and writes outputs back before marking it complete. The ChipCallable signature determines the
 transfer direction. TaskArgs tags control dependency tracking. The combined
 inline payload is limited to 1 MiB per task. Writable views within each task
 must be disjoint. The submission checks these restrictions before scheduling.
-CPU SubWorkers started by Direct MPI can map `Worker.create_buffer()` and
-file-descriptor-backed shared CPU tensors. Use `Worker.create_buffer()` for
-Host storage without a shareable file descriptor. Use `device_memory(worker_id=...)`
-and `committed_device_memory(worker_id)` to manage and query ordinary device
+CPU SubWorkers started by Direct MPI map the same named Host buffers. Use
+`device_memory(worker_id=...)` and `committed_device_memory(worker_id)` to manage and query ordinary device
 allocations on the selected L2.
 
 ## Common pitfalls
 
-- **Not using `share_memory_()`** → chip child sees zeros where it expects
-  inputs. `torch` tensors without `share_memory_()` live in each process's
-  private heap.
 - **Forgetting `OUTPUT_EXISTING` on writable tensors** → runtime treats them
   as new allocations rather than writing into the provided buffer, and the
   sub task reads from a different tensor than the one the host expects.

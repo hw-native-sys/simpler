@@ -134,44 +134,47 @@ def test_mapped_args_from_blob_delivers_tensors_and_scalars():
     assert torch.frombuffer(args[0].buffer, dtype=torch.float32, count=4).tolist() == [1.0, 2.0, 3.0, 4.0]
 
 
-def test_make_tensor_arg_memoizes_handle_per_storage():
-    # Every ref over the same torch storage shares one handle/identity (so deps key on it); a view's
-    # byte_offset places it within that backing. A plain tensor is copy-on-write across the fork, so
-    # the handle is FORK_COW and read-only — only share_memory_() earns a writable grant.
-    w = Worker(level=3, num_sub_workers=0)  # no init needed: make_tensor_arg only reads owner-side state
+def test_l2_make_tensor_arg_memoizes_handle_per_storage():
+    w = Worker(level=2)
     t = torch.zeros(16, dtype=torch.float32)
     r1 = w.make_tensor_arg(t, shapes=(16,), dtype=_F32)
-    r2 = w.make_tensor_arg(t[4:12], shapes=(8,), dtype=_F32)  # slice of same storage
-    assert r1.buffer.backend_kind == BackendKind.FORK_COW
-    assert r1.buffer.identity == r2.buffer.identity  # one memoized handle
+    r2 = w.make_tensor_arg(t[4:12], shapes=(8,), dtype=_F32)
+
+    assert r1.buffer.access == AccessMode.READWRITE
+    assert r1.buffer.identity == r2.buffer.identity
     assert r1.byte_offset == 0
-    assert r2.byte_offset == 16  # t[4:12] starts 4 float32 = 16 B into the storage
-    assert len(w._fork_tensor_handles) == 1
+    assert r2.byte_offset == 4 * t.element_size()
 
 
-def test_make_tensor_arg_share_memory_output_across_fork():
-    # A pre-fork share_memory_() tensor is MAP_SHARED: a forked child's writes land in the same
-    # physical pages the parent reads. make_tensor_arg names it (FORK_SHM), the sub child writes through
-    # the inherited VA, and the parent sees the result — the fork-inherited read-write path.
-    t = torch.zeros(4, dtype=torch.float32).share_memory_()  # allocated + shared BEFORE init/fork
+@pytest.mark.parametrize("level", [3, 4])
+def test_make_tensor_arg_rejects_hierarchical_workers(level):
+    w = Worker(level=level)
+    with pytest.raises(TypeError, match="L2"):
+        w.make_tensor_arg(torch.zeros(4), shapes=(4,), dtype=_F32)
 
+
+def test_sub_writes_to_managed_torch_buffer_across_fork(shared_torch_tensor):
     def sub_fn(args):
         a = torch.frombuffer(args[0].buffer, dtype=torch.float32, count=4)
         a.add_(1.0)
 
     hw = Worker(level=3, num_sub_workers=1)
     handle = hw.register(sub_fn)
-    hw.init()  # forks the sub child, inheriting t's MAP_SHARED mapping at the same VA
+    buf = hw.create_buffer(shared_torch_tensor(16))
+    hw.init()
     try:
-        t.fill_(5.0)
+        with buf.host_view() as view:
+            torch.frombuffer(view, dtype=torch.float32).fill_(5.0)
 
         def orch(o, _args, cfg):
             sa = TaskArgs()
-            sa.add_tensor(hw.make_tensor_arg(t, shapes=(4,), dtype=_F32), TensorArgType.INOUT)
+            sa.add_tensor(buf.tensor(shapes=(4,), dtype=_F32), TensorArgType.INOUT)
             o.submit_sub(handle, sa)
 
         hw.run(orch, args=None, config=CallConfig())
-        assert torch.allclose(t, torch.full((4,), 6.0)), t.tolist()
+        with buf.host_view() as view:
+            assert torch.frombuffer(view, dtype=torch.float32).tolist() == [6.0] * 4
+        hw.release_buffer(buf)
     finally:
         hw.close()
 
@@ -247,23 +250,12 @@ def test_sub_worker_mapped_arg_readwrite():
         hw.close()
 
 
-def test_make_tensor_arg_remints_when_an_address_is_reused_at_a_different_size():
-    """A recycled storage address is a different backing, so it must not inherit the old identity.
+def test_l2_make_tensor_arg_remints_when_an_address_is_reused_at_a_different_size():
+    w = Worker(level=2)
+    backing = bytearray(256)
+    first = w.make_tensor_arg(memoryview(backing)[:32], shapes=(8,), dtype=_F32)
+    second = w.make_tensor_arg(backing, shapes=(64,), dtype=_F32)
 
-    The memo is keyed by address and the allocator reuses addresses. Without a size check, a later
-    tensor landing where an earlier one died would borrow its handle: views sized for the new
-    storage would overrun the recorded nbytes, and two unrelated buffers would key to one node in
-    the dependency graph.
-    """
-    w = Worker(level=3, num_sub_workers=0)
-    t = torch.zeros(64, dtype=torch.float32)
-    base = int(t.untyped_storage().data_ptr())
-
-    # A handle left behind by a smaller, now-dead storage that occupied this same address.
-    w._fork_tensor_handles[base] = wrap_fork_inherited(
-        base, 32, w._owner_instance_id, buffer_id=999, access=AccessMode.READ
-    )
-
-    ref = w.make_tensor_arg(t, shapes=(64,), dtype=_F32)
-    assert ref.buffer.nbytes == 256  # the live storage, not the stale 32
-    assert ref.buffer.identity.buffer_id != 999  # and a fresh identity, not the stale one
+    assert first.buffer.nbytes == 32
+    assert second.buffer.nbytes == 256
+    assert first.buffer.identity != second.buffer.identity

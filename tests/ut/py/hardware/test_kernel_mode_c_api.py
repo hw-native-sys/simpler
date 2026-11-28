@@ -1074,6 +1074,8 @@ def test_versioned_registration_allocates_ids_without_replacing_legacy_entries(a
 
 def _run_mode_isolation(arch, runtime, device, mode):
     lib = _load(arch, "onboard", runtime)
+    lib.simpler_get_init_error_ctx.argtypes = [ctypes.c_void_p]
+    lib.simpler_get_init_error_ctx.restype = ctypes.c_char_p
     aicpu, aicore, dispatcher = _binaries(arch, runtime)
     config = CallConfig()
     if mode == "kernel":
@@ -1091,7 +1093,8 @@ def _run_mode_isolation(arch, runtime, device, mode):
 
     init, incompatible = (init_kernel, init_program) if mode == "kernel" else (init_program, init_kernel)
     try:
-        assert init() == 0
+        rc = init()
+        assert rc == 0, f"{mode} init on device {device} returned {rc}, detail={lib.simpler_get_init_error_ctx(ctx)!r}"
         committed = lib.committed_device_memory_ctx(ctx)
         assert incompatible() == PTO_RUNTIME_ERR_INVALID_STATE
         assert lib.committed_device_memory_ctx(ctx) == committed

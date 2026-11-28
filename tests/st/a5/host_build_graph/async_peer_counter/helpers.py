@@ -27,6 +27,7 @@ from simpler.worker import Worker
 
 from simpler_setup.scene_test import _pto_isa_compile_cache_token, compile_chip_callable_spec
 from simpler_setup.tools.hbg.calendar.scheduler_view import parse_capture
+from simpler_setup.torch_interop import empty_shared_tensor
 
 HERE = Path(__file__).resolve().parent
 MAX_ROWS = 256
@@ -66,8 +67,8 @@ def source_values(rank, value_tag):
     return result.flatten()
 
 
-def empty_payload():
-    result = torch.full((MAX_ROWS, ROW_WORDS), GUARD, dtype=torch.int32)
+def empty_payload(allocate=torch.empty):
+    result = allocate((MAX_ROWS, ROW_WORDS), dtype=torch.int32).fill_(GUARD)
     result[:, :WORDS] = POISON
     return result.flatten()
 
@@ -142,9 +143,9 @@ class PeerCounterRunner:
         assert diagnostics in (0, 2)
         self.iteration = 0
         self.prior_run_epochs = [None, None]
-        self.diag = [torch.zeros((DIAG_ROWS, DIAG_WORDS), dtype=torch.int64).share_memory_() for _ in range(2)]
-        self.output = [empty_payload().share_memory_() for _ in range(2)]
-        self.registration = [torch.full((DIAG_WORDS,), GUARD, dtype=torch.int64).share_memory_() for _ in range(2)]
+        self.diag = [empty_shared_tensor((DIAG_ROWS, DIAG_WORDS), torch.int64).zero_() for _ in range(2)]
+        self.output = [empty_payload(empty_shared_tensor) for _ in range(2)]
+        self.registration = [empty_shared_tensor((DIAG_WORDS,), torch.int64).fill_(GUARD) for _ in range(2)]
         self.worker = Worker(
             level=3,
             platform=platform,
@@ -154,6 +155,17 @@ class PeerCounterRunner:
         )
         try:
             self.callable_handle = self.worker.register(compile_peer_counter(platform))
+            self.host_args = [
+                [
+                    self.worker.create_buffer(tensor).tensor((tensor.numel(),), dtype)
+                    for tensor, dtype in (
+                        (self.diag[role], DataType.INT64),
+                        (self.output[role], DataType.INT32),
+                        (self.registration[role], DataType.INT64),
+                    )
+                ]
+                for role in range(2)
+            ]
             self.worker.init()
             self.staging = [
                 {name: self.worker.create_buffer(count * 4) for name, count in WINDOW_SHAPES.items()} for _ in range(2)
@@ -166,12 +178,8 @@ class PeerCounterRunner:
         args = TaskArgs()
         for name, count in WINDOW_SHAPES.items():
             args.add_tensor(domain[role].buffers[name].tensor((count,), DataType.INT32), TensorArgType.INOUT)
-        for tensor, dtype in (
-            (self.diag[role], DataType.INT64),
-            (self.output[role], DataType.INT32),
-            (self.registration[role], DataType.INT64),
-        ):
-            args.add_tensor(self.worker.make_tensor_arg(tensor, (tensor.numel(),), dtype), TensorArgType.INOUT)
+        for tensor in self.host_args[role]:
+            args.add_tensor(tensor, TensorArgType.INOUT)
         for value in (domain.device_context(role), role, epoch, value_tag, int(self.pressure), MAX_ROWS):
             args.add_scalar(int(value))
         return args

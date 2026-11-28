@@ -43,6 +43,7 @@ def _bare_worker(level: int, *, chip: int = 0, sub: int = 0, next_level: int = 0
     w._owner_instance_id = mint_owner_instance_id()
     w._buffer_identity_allocator = LocalEndpointBufferIdentityAllocator(w._owner_instance_id)
     w._buffers = {}
+    w._retiring_buffer_ids = set()
     w._hierarchical_start_mu = threading.Lock()
     w._hierarchical_start_cv = threading.Condition(w._hierarchical_start_mu)
     w._accepted_run_handles = set()
@@ -85,9 +86,18 @@ def test_any_forked_child_admits_a_buffer(kwargs):
         _drain(w)
 
 
+def test_direct_mpi_l2_consumer_admits_a_buffer():
+    w = _bare_worker(3)
+    w._mpi_direct_worker_ids = [0]
+    try:
+        assert w._create_buffer_locked(64).backend_kind == BackendKind.POSIX_SHM
+    finally:
+        _drain(w)
+
+
 def test_childless_l3_plus_is_refused():
     w = _bare_worker(3)
-    with pytest.raises(RuntimeError, match="at least one forked"):
+    with pytest.raises(RuntimeError, match="at least one"):
         w._create_buffer_locked(64)
     assert not w._buffers
 

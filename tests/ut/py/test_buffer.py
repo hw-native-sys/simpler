@@ -16,6 +16,7 @@ validator. Buffer descriptors, registries, and backing constructors come from `s
 Tensor uses its canonical public import in `simpler.task_interface`.
 """
 
+import copy
 import ctypes
 import os
 import re
@@ -567,6 +568,110 @@ def test_an_unfrozen_buffer_derives_a_fresh_descriptor_every_time():
     assert buffer.to_descriptor().nbytes == 64
     buffer.nbytes = 128
     assert buffer.to_descriptor().nbytes == 128
+
+
+def test_torch_buffer_preserves_shared_view_and_rejects_stale_or_foreign_imports(shared_torch_tensor):
+    bank = shared_torch_tensor(32)
+    view = bank[5:13]
+    buffer = buffer_mod._TorchBuffer(_identity(), view)
+    desc = buffer.to_descriptor()
+    owned = {desc.identity: buffer}
+    imports = ImportRegistry(ImportContext(deployment=HOST_CPU, torch_buffers=owned))
+    assert Tensor(buffer, shapes=(8,), dtype=DataType.UINT8).buffer == desc
+    assert desc.nbytes == 8
+    assert desc.access == AccessMode.READWRITE
+    assert imports.materialize(desc).base == view.data_ptr()
+    for duplicate in (copy.copy, copy.deepcopy):
+        with pytest.raises(TypeError, match="cannot be copied"):
+            duplicate(buffer)
+    buffer.nbytes = 16
+    with pytest.raises(ValueError, match="descriptor differs"):
+        imports.materialize(buffer.to_descriptor())
+    buffer.nbytes = 8
+    with pytest.raises(ValueError, match="unknown or released"):
+        ImportRegistry(ImportContext(deployment=HOST_CPU)).materialize(desc)
+    buffer.drop_storage()
+    with pytest.raises(ValueError, match="closed"):
+        imports.materialize(desc)
+    del owned[desc.identity]
+    with pytest.raises(ValueError, match="unknown or released"):
+        imports.materialize(desc)
+
+
+def test_torch_buffer_keeps_exported_subworker_views_until_final_release(shared_torch_tensor):
+    bank = shared_torch_tensor(32)
+    buffer = buffer_mod._TorchBuffer(_identity(), bank[5:13])
+    context = ImportContext(deployment=HOST_CPU, torch_buffers={buffer.identity: buffer})
+    imported = ImportRegistry(context).materialize(buffer.to_descriptor())
+    mapped = MappedArg(imported, byte_offset=2, shapes=(4,), strides=(1,), dtype=DataType.UINT8)
+    with mapped.buffer as host:
+        derived = host[:4]
+    derived[:] = bytes([41] * 4)
+    assert bank[7:11].tolist() == [41] * 4
+    with pytest.raises(BufferError, match="live CPU exports"):
+        buffer.drop_storage()
+    derived.release()
+    buffer.drop_storage()
+    with pytest.raises(ValueError, match="released buffer"):
+        _ = mapped.buffer
+
+
+def test_torch_buffer_rejects_private_file_mapping(tmp_path):
+    torch = pytest.importorskip("torch")
+    path = tmp_path / "private"
+    path.write_bytes(bytes(32))
+    tensor = torch.from_file(str(path), shared=False, size=32, dtype=torch.uint8)
+    with pytest.raises(ValueError, match="shared CPU mapping"):
+        buffer_mod._TorchBuffer(_identity(), tensor)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="PyTorch 2.3/2.4 file mappings use Linux mapping permissions")
+@pytest.mark.parametrize("shared", [False, True])
+def test_torch_buffer_on_older_torch_checks_the_file_mapping_permissions(monkeypatch, tmp_path, shared):
+    torch = pytest.importorskip("torch")
+    path = tmp_path / "weights"
+    path.write_bytes(bytes(32))
+    tensor = torch.from_file(str(path), shared=shared, size=32, dtype=torch.uint8)
+    monkeypatch.setattr(torch, "__version__", "2.4.1")
+    monkeypatch.setattr(torch.UntypedStorage, "filename", property(lambda _storage: str(path)))
+    if shared:
+        buffer_mod._TorchBuffer(_identity(), tensor).drop_storage()
+    else:
+        with pytest.raises(ValueError, match="shared CPU mapping"):
+            buffer_mod._TorchBuffer(_identity(), tensor)
+
+
+def test_torch_buffer_on_older_torch_refuses_unverifiable_file_mapping(monkeypatch, tmp_path):
+    torch = pytest.importorskip("torch")
+    tensor = torch.from_file(str(tmp_path / "weights"), shared=True, size=8, dtype=torch.uint8)
+    monkeypatch.setattr(torch, "__version__", "2.4.1")
+    with patch("builtins.open", side_effect=PermissionError), pytest.raises(ValueError, match="/proc/self/maps"):
+        buffer_mod._TorchBuffer(_identity(), tensor)
+
+
+def test_torch_buffer_rejects_process_refcounted_shared_storage():
+    torch = pytest.importorskip("torch")
+    sharing = torch.multiprocessing
+    original_strategy = sharing.get_sharing_strategy()
+    try:
+        sharing.set_sharing_strategy("file_system")
+        tensor = torch.ones(4, dtype=torch.uint8).share_memory_()
+    finally:
+        sharing.set_sharing_strategy(original_strategy)
+    with pytest.raises(ValueError, match="file_system storage"):
+        buffer_mod._TorchBuffer(_identity(), tensor)
+    # Rejecting the managed allocation preserves its name for an independent opener.
+    storage = tensor.untyped_storage()
+    peer = torch.UntypedStorage._new_shared_filename_cpu(*storage._share_filename_cpu_())
+    assert peer[0] == 1
+
+
+@pytest.mark.parametrize("dtype_name", ["quint4x2", "quint2x4"])
+def test_torch_buffer_rejects_sub_byte_quantized_elements(dtype_name):
+    torch = pytest.importorskip("torch")
+    tensor = torch.quantize_per_tensor(torch.arange(16, dtype=torch.float32), 1.0, 0, getattr(torch, dtype_name))
+    with pytest.raises(ValueError, match="byte-addressable"):
+        buffer_mod._TorchBuffer(_identity(), tensor)
 
 
 def test_a_frozen_buffer_answers_from_the_descriptor_it_froze():

@@ -660,6 +660,9 @@ def pytest_configure(config):
     config.addinivalue_line("markers", "requires_toolkit: host unit test needs the Ascend SDK without a device")
     config.addinivalue_line("markers", "device_count(n): number of NPU devices needed")
     config.addinivalue_line(
+        "markers", "isolated_process_group: run this standalone resource test in its own process group"
+    )
+    config.addinivalue_line(
         "markers", "manual(platforms=None): test runs only when --manual is include or only on selected platforms"
     )
     config.addinivalue_line(
@@ -965,6 +968,7 @@ class _ResourceJob(typing.NamedTuple):
     # ``--runtime``.
     runtime: str | None
     device_count: int
+    isolated_process_group: bool = False
 
 
 def _collect_st_runtimes(items, level=None):
@@ -1052,6 +1056,7 @@ def _collect_resource_jobs(items, platform, manual_mode="exclude"):
             label=item.name,
             runtime=runtime,
             device_count=dev_count,
+            isolated_process_group=item.get_closest_marker("isolated_process_group") is not None,
         )
     jobs.extend(standalone_by_nodeid.values())
 
@@ -1429,6 +1434,7 @@ def _dispatch_test_phases(session, resource_specs):  # noqa: PLR0912, PLR0915
                     build_cmd=_build,
                     cwd=str(cwd),
                     nodeid=spec.nodeid,
+                    isolated_process_group=spec.isolated_process_group,
                 )
             )
 

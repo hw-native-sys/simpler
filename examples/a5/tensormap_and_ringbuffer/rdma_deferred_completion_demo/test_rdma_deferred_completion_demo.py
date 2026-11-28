@@ -16,6 +16,7 @@ import os
 
 import pytest
 import torch
+from simpler.buffer import Buffer
 from simpler.task_interface import (
     ArgDirection,
     CallConfig,
@@ -31,7 +32,6 @@ from simpler.worker import Worker
 from simpler_setup.elf_parser import extract_text_section
 from simpler_setup.kernel_compiler import KernelCompiler
 from simpler_setup.pto_isa import ensure_pto_isa_root
-from simpler_setup.torch_interop import make_tensor_arg
 
 pytestmark = [
     pytest.mark.coverage_runtime("tensormap_and_ringbuffer"),
@@ -127,34 +127,7 @@ def build_chip_callable(platform: str) -> ChipCallable:
     )
 
 
-def _send_pattern(rank: int, count: int) -> torch.Tensor:
-    return torch.tensor([float(rank * 100000 + i) for i in range(count)], dtype=torch.float32).share_memory_()
-
-
-def _zero_float(count: int) -> torch.Tensor:
-    return torch.zeros(count, dtype=torch.float32).share_memory_()
-
-
-def _zero_i32(count: int) -> torch.Tensor:
-    return torch.zeros(count, dtype=torch.int32).share_memory_()
-
-
-def _status_i32(count: int) -> torch.Tensor:
-    return torch.full((count,), -1, dtype=torch.int32).share_memory_()
-
-
-def _make_case_buffers(elem_count: int, nranks: int):
-    tget_elems = nranks * elem_count
-    tput_elems = (nranks + 1) * elem_count
-    return {
-        "send_host": [_send_pattern(rank, elem_count) for rank in range(nranks)],
-        "tget_zero": [_zero_float(tget_elems) for _ in range(nranks)],
-        "tput_zero": [_zero_float(tput_elems) for _ in range(nranks)],
-        "status": [_status_i32(STATUS_WORDS) for _ in range(nranks)],
-    }
-
-
-def _run_case_on_worker(worker: Worker, chip_handle, elem_count: int, nranks: int, case_buffers) -> bool:
+def _run_case_on_worker(worker: Worker, chip_handle, elem_count: int, nranks: int) -> bool:
     if nranks != 2:
         raise ValueError(f"rdma_deferred_completion_demo needs exactly 2 devices, got {nranks}")
 
@@ -165,24 +138,16 @@ def _run_case_on_worker(worker: Worker, chip_handle, elem_count: int, nranks: in
     tput_nbytes = tput_elems * DTYPE_NBYTES
     window_size = max(RDMA_DATA_OFFSET_NBYTES + send_nbytes + tget_nbytes + tput_nbytes, 4 * 1024 * 1024)
 
-    send_host = case_buffers["send_host"]
-    tget_zero = case_buffers["tget_zero"]
-    tput_zero = case_buffers["tput_zero"]
-    status = case_buffers["status"]
-
-    # In L3 distributed mode, host buffers for copy_to must be Worker Buffer handles
-    # backed by POSIX shared memory (worker.create_buffer).
-    send_buf = [worker.create_buffer(send_nbytes) for _ in range(nranks)]
-    tget_buf = [worker.create_buffer(tget_nbytes) for _ in range(nranks)]
-    tput_buf = [worker.create_buffer(tput_nbytes) for _ in range(nranks)]
-    for r in range(nranks):
-        s_shm, tg_shm, tp_shm = send_buf[r].shm, tget_buf[r].shm, tput_buf[r].shm
-        assert s_shm is not None and s_shm.buf is not None
-        assert tg_shm is not None and tg_shm.buf is not None
-        assert tp_shm is not None and tp_shm.buf is not None
-        torch.frombuffer(s_shm.buf, dtype=torch.float32, count=elem_count).copy_(send_host[r])
-        torch.frombuffer(tg_shm.buf, dtype=torch.float32, count=tget_elems).copy_(tget_zero[r])
-        torch.frombuffer(tp_shm.buf, dtype=torch.float32, count=tput_elems).copy_(tput_zero[r])
+    send = [worker.create_buffer(send_nbytes) for _ in range(nranks)]
+    tget = [worker.create_buffer(tget_nbytes) for _ in range(nranks)]
+    tput = [worker.create_buffer(tput_nbytes) for _ in range(nranks)]
+    status = [worker.create_buffer(STATUS_WORDS * torch.int32.itemsize) for _ in range(nranks)]
+    for rank in range(nranks):
+        start = rank * 100000
+        torch.arange(start, start + elem_count, out=torch.frombuffer(send[rank].host_view(), dtype=torch.float32))
+        torch.frombuffer(tget[rank].host_view(), dtype=torch.float32).zero_()
+        torch.frombuffer(tput[rank].host_view(), dtype=torch.float32).zero_()
+        torch.frombuffer(status[rank].host_view(), dtype=torch.int32).fill_(-1)
 
     def orch_fn(orch, _args, cfg):
         with orch.allocate_domain(
@@ -204,9 +169,9 @@ def _run_case_on_worker(worker: Worker, chip_handle, elem_count: int, nranks: in
         ) as handle:
             for rank in range(nranks):
                 domain = handle[rank]
-                orch.copy_to(domain.buffers["send"], send_buf[rank])
-                orch.copy_to(domain.buffers["tget_recv"], tget_buf[rank])
-                orch.copy_to(domain.buffers["tput_recv"], tput_buf[rank])
+                orch.copy_to(domain.buffers["send"], send[rank])
+                orch.copy_to(domain.buffers["tget_recv"], tget[rank])
+                orch.copy_to(domain.buffers["tput_recv"], tput[rank])
 
             for rank in range(nranks):
                 domain = handle[rank]
@@ -223,7 +188,7 @@ def _run_case_on_worker(worker: Worker, chip_handle, elem_count: int, nranks: in
                     domain.buffers["tput_recv"].tensor((tput_elems,), DataType.FLOAT32),
                     TensorArgType.INOUT,
                 )
-                args.add_tensor(make_tensor_arg(worker, status[rank]), TensorArgType.OUTPUT_EXISTING)
+                args.add_tensor(status[rank].tensor((STATUS_WORDS,), DataType.INT32), TensorArgType.OUTPUT_EXISTING)
                 args.add_scalar(domain.device_ctx)
                 args.add_scalar(elem_count)
                 orch.submit_next_level(chip_handle, args, cfg, worker=rank)
@@ -233,12 +198,6 @@ def _run_case_on_worker(worker: Worker, chip_handle, elem_count: int, nranks: in
     except RuntimeError:
         _print_status(elem_count, status)
         raise
-    finally:
-        for r in range(nranks):
-            worker.release_buffer(send_buf[r])
-            worker.release_buffer(tget_buf[r])
-            worker.release_buffer(tput_buf[r])
-
     return _print_status(elem_count, status)
 
 
@@ -248,7 +207,6 @@ def run_case(platform: str, device_ids: list[int], elem_count: int, *, build: bo
     if len(device_ids) != 2:
         raise ValueError(f"rdma_deferred_completion_demo needs exactly 2 devices, got {device_ids}")
 
-    case_buffers = _make_case_buffers(elem_count, len(device_ids))
     chip_callable = build_chip_callable(platform)
     worker = Worker(
         level=3,
@@ -261,15 +219,15 @@ def run_case(platform: str, device_ids: list[int], elem_count: int, *, build: bo
     chip_handle = worker.register(chip_callable)
     try:
         worker.init()
-        return _run_case_on_worker(worker, chip_handle, elem_count, len(device_ids), case_buffers)
+        return _run_case_on_worker(worker, chip_handle, elem_count, len(device_ids))
     finally:
         worker.close()
 
 
-def _print_status(elem_count: int, status: list[torch.Tensor]) -> bool:
+def _print_status(elem_count: int, status: list[Buffer]) -> bool:
     ok = True
     for rank, rank_status in enumerate(status):
-        words = [int(x) for x in rank_status.tolist()]
+        words = torch.frombuffer(rank_status.host_view(), dtype=torch.int32).tolist()
         print(f"[rdma_deferred_completion_demo] count={elem_count} rank={rank} status={words}")
         ok = ok and words[0] == 0 and words[1] == elem_count
     return ok

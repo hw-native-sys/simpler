@@ -43,7 +43,7 @@ from typing import Any, cast
 
 from _task_interface import _Orchestrator as _COrchestrator  # pyright: ignore[reportMissingImports]
 
-from .buffer import AddressSpace, Buffer
+from .buffer import AddressSpace, BackendKind, Buffer
 from .callable_identity import CallableHandle
 from .task_interface import (
     ArgDirection,
@@ -134,8 +134,8 @@ def _reject_remote_sidecar_args(args: object, *, kind: str) -> None:
         raise TypeError(f"RemoteTensorRef is only supported for RemoteCallable NEXT_LEVEL submits, not {kind}")
 
 
-def _reject_device_args(args: object, *, kind: str) -> None:
-    """Refuse a DEVICE-space tensor bound for a host endpoint.
+def _validate_sub_args(args: object, worker: Any, *, kind: str) -> None:
+    """Require host tensors that the selected sub-worker can map.
 
     A Python sub-worker maps its args into its own process and hands them to torch, so a device
     address there is dereferenced as a host pointer. Rejecting at submit gives the caller an error
@@ -143,8 +143,7 @@ def _reject_device_args(args: object, *, kind: str) -> None:
     """
     if not isinstance(args, TaskArgs):
         return
-    from .buffer import AddressSpace  # noqa: PLC0415
-
+    exec_sub = worker is not None and worker._owned_mpi_launch is not None
     for i in range(args.tensor_count()):
         desc = args.tensor(i).buffer
         if args.transfer(i) == TensorTransfer.MAP:
@@ -154,6 +153,8 @@ def _reject_device_args(args: object, *, kind: str) -> None:
                 f"{kind}: argument {i} is a DEVICE-space tensor ({desc.backend_kind.name}); a Python "
                 f"sub-worker runs on the host and can only take HOST-space tensors"
             )
+        if exec_sub and desc.backend_kind in (BackendKind.FORK_SHM, BackendKind.FORK_COW, BackendKind.FORK_TORCH):
+            raise ValueError(f"{kind}: exec SubWorker requires a remappable Host Buffer for argument {i}")
 
 
 def _remote_data_eligible_worker_ids(
@@ -595,9 +596,8 @@ class Orchestrator:
             expected_namespace="LOCAL_PYTHON",
         )
         _reject_remote_sidecar_args(args, kind="orch.submit_sub")
-        _reject_device_args(args, kind="orch.submit_sub")
+        _validate_sub_args(args, self._worker, kind="orch.submit_sub")
         if self._worker is not None:
-            args = self._worker._bind_exec_subworker_buffers(args)
             self._worker._record_touched_identities(args)
         _admit_task_submission(self._worker)
         self._o.submit_sub(digest, kind, target_namespace, args)
@@ -613,9 +613,7 @@ class Orchestrator:
         )
         for args in args_list:
             _reject_remote_sidecar_args(args, kind="orch.submit_sub_group")
-            _reject_device_args(args, kind="orch.submit_sub_group")
-        if self._worker is not None:
-            args_list = [self._worker._bind_exec_subworker_buffers(args) for args in args_list]
+            _validate_sub_args(args, self._worker, kind="orch.submit_sub_group")
         # Second pass, as in submit_next_level_group: a member rejected above means no member is
         # dispatched, and identities recorded for a group that never went out would refuse a
         # release of buffers no task ever received.

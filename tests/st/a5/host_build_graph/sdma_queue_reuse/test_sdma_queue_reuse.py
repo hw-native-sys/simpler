@@ -21,6 +21,7 @@ from simpler.task_interface import CallConfig, CommBufferSpec, DataType, TaskArg
 from simpler.worker import Worker
 
 from simpler_setup.scene_test import compile_chip_callable_spec
+from simpler_setup.torch_interop import empty_shared_tensor
 
 HERE = Path(__file__).resolve().parent
 MAX_LANES, POSTS_PER_LANE, WORDS = 128, 33, 16
@@ -45,8 +46,8 @@ def source_values(rank, epoch):
     return result
 
 
-def initial_metadata():
-    data = torch.full((MAX_POSTS + 1, WORDS), META_GUARD, dtype=torch.int64)
+def initial_metadata(allocate=torch.empty):
+    data = allocate((MAX_POSTS + 1, WORDS), dtype=torch.int64).fill_(META_GUARD)
     data[:, :8] = 0
     return data
 
@@ -93,13 +94,15 @@ class QueueReuseRunner:
         self.epoch = 0
         self.identity = None
         self.last = [None] * self.ranks
-        self.metadata = [initial_metadata().share_memory_() for _ in devices]
-        self.outputs = [torch.full((ALLOCATED,), POISON, dtype=torch.float32).share_memory_() for _ in devices]
+        self.metadata = [initial_metadata(empty_shared_tensor) for _ in devices]
+        self.outputs = [empty_shared_tensor((ALLOCATED,), torch.float32).fill_(POISON) for _ in devices]
         self.worker = Worker(
             level=3, platform=platform, runtime="host_build_graph", device_ids=devices, num_sub_workers=0
         )
         try:
             self.callable = self.worker.register(compile_reuse(platform))
+            self.output_args = [self.worker.create_buffer(t).tensor(t.shape, DataType.FLOAT32) for t in self.outputs]
+            self.metadata_args = [self.worker.create_buffer(t).tensor(t.shape, DataType.INT64) for t in self.metadata]
             self.worker.init()
             self.staging = [
                 {name: self.worker.create_buffer(ALLOCATED * 4) for name in ("source", "destination")} for _ in devices
@@ -112,8 +115,8 @@ class QueueReuseRunner:
         args = TaskArgs()
         args.add_tensor(domain[rank].buffers["source"].tensor((ALLOCATED,), DataType.FLOAT32), TensorArgType.INPUT)
         args.add_tensor(domain[rank].buffers["destination"].tensor((ALLOCATED,), DataType.FLOAT32), TensorArgType.INOUT)
-        for data, dtype in ((self.outputs[rank], DataType.FLOAT32), (self.metadata[rank], DataType.INT64)):
-            args.add_tensor(self.worker.make_tensor_arg(data, tuple(data.shape), dtype), TensorArgType.INOUT)
+        args.add_tensor(self.output_args[rank], TensorArgType.INOUT)
+        args.add_tensor(self.metadata_args[rank], TensorArgType.INOUT)
         args.add_scalar(domain.device_context(rank, workspace_engines=("sdma",)))
         args.add_scalar((rank + 1) % self.ranks)
         args.add_scalar(posts)

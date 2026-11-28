@@ -21,20 +21,27 @@ own independent check in ``release_buffer``.
 
 from __future__ import annotations
 
+import ctypes
+import os
 import struct
+import sys
 import threading
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, closing
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
 from _task_interface import DataType, TensorArgType
-from simpler.buffer import AccessMode, create_host_shared_buffer, mint_owner_instance_id, wrap_device_malloc
+from simpler.buffer import AccessMode, create_host_shared_buffer, mint_owner_instance_id, re_export, wrap_device_malloc
 from simpler.orchestrator import Orchestrator
 from simpler.remote_l3_protocol import ControlName
-from simpler.task_interface import ArgDirection, CallConfig, TaskArgs
+from simpler.task_interface import ArgDirection, CallConfig, ChipCallable, TaskArgs, Tensor
 from simpler.worker import RunHandle, Worker, _Lifecycle, _RunResources
 
 from ._harness import ObservedCondition, fake_chip_l3
+from ._harness import _FakeChipImpl as ForkedChip
+from .test_host_worker import _FakeNativeRunImpl
 
 _F32 = 0  # DataType.FLOAT32 value
 _OID = mint_owner_instance_id()
@@ -588,3 +595,321 @@ class TestReleaseBufferImportBroadcast:
             buf = w.create_buffer(64)
             w.release_buffer(buf)
         assert "reported errors" not in capsys.readouterr().err
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="checks each fork child's Linux shared-memory mapping")
+def test_release_torch_buffer_while_children_remain_live(monkeypatch, torch_backing_in_process):
+    torch = pytest.importorskip("torch")
+
+    def read_chip_input(_chip, cid, chip_args, config, slot, *args, **kwargs):
+        assert ctypes.string_at(chip_args.tensor(0).data, 8) == bytes([3, 4, 5, 6, 8, 9, 10, 11])
+        lane = _FakeNativeRunImpl()
+        lane.completed[slot].set()
+        return lane._submit_chip_run_materialized(cid, chip_args, config, slot, *args, **kwargs)
+
+    monkeypatch.setattr(ForkedChip, "_submit_chip_run_materialized", read_chip_input, raising=False)
+    with fake_chip_l3(monkeypatch, device_ids=(0, 1), num_sub_workers=1, init=False) as worker:
+        original = torch.arange(24, dtype=torch.uint8).share_memory_()[3:19]
+        mapping_and_fd = torch_backing_in_process(original)
+        source = worker.create_buffer(original)
+        del original
+        other = worker.create_buffer(torch.full((8,), 99, dtype=torch.uint8).share_memory_())
+        stale = re_export(source.to_descriptor())
+        args = TaskArgs()
+        args.add_tensor(Tensor(source, shapes=(8,), dtype=DataType.UINT8, byte_offset=4), TensorArgType.INOUT)
+
+        def increment(mapped_args):
+            torch.frombuffer(mapped_args[0].buffer, dtype=torch.uint8, count=8).add_(1)
+
+        sub = worker.register(increment)
+        chip = worker.register(
+            ChipCallable.build(signature=[ArgDirection.IN], func_name="torch_input", binary=b"x", children=[])
+        )
+
+        def increment_sub(orch, _args, _config):
+            orch.submit_sub(sub, args)
+
+        worker.init()
+        pids = [os.getpid(), *worker._chip_pids, *worker._sub_pids]
+        assert len(pids) == 4
+        assert all(mapping_and_fd(pid) == (True, True) for pid in pids)
+        worker.run(increment_sub)
+
+        def read_on_chip(orch, _args, _config):
+            params = TaskArgs()
+            params.add_tensor(Tensor(source, shapes=(8,), dtype=DataType.UINT8), TensorArgType.INPUT)
+            orch.submit_next_level(chip, params, worker=0)
+
+        worker.run(read_on_chip)
+        memory = worker.device_memory(worker_id=0)
+        resident = memory.malloc(8)
+        worker.copy_to(resident, source, src_offset=4, nbytes=8)
+        worker.release_buffer(source)
+        # Chip 1 inherited the storage without ever importing or copying it.
+        assert all(mapping_and_fd(pid) == (False, False) for pid in pids)
+        worker.release_buffer(source)
+        with pytest.raises(ValueError, match="live Torch Buffer|retiring|released"):
+            worker.copy_to(resident, stale, nbytes=8)
+        # The resident device allocation and a separate Torch-backed D2H destination remain usable.
+        worker.copy_from(other, resident)
+        result = worker.create_buffer(8)
+        worker.copy_to(resident, other)
+        worker.copy_from(result, resident)
+        with result.host_view() as view:
+            assert bytes(view) == bytes(range(8, 16))
+        worker.release_buffer(other)
+        worker.release_buffer(result)
+        memory.free(resident)
+        with pytest.raises((ValueError, RuntimeError), match="released|closed|unknown|in progress"):
+            worker.run(increment_sub)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="inspects the Torch mapping retained by a forked child")
+def test_release_respects_external_torch_alias_inherited_at_fork(monkeypatch, torch_backing_in_process):
+    torch = pytest.importorskip("torch")
+    with fake_chip_l3(monkeypatch, init=False) as worker:
+        tensor = torch.arange(8, dtype=torch.uint8).share_memory_()
+        mapping_and_fd = torch_backing_in_process(tensor)
+        buf = worker.create_buffer(tensor)
+        alias = tensor[2:]
+        del tensor
+        worker.init()
+        del alias
+        worker.release_buffer(buf)
+        assert mapping_and_fd(os.getpid()) == (False, False)
+        assert mapping_and_fd(worker._chip_pids[0]) == (True, True)
+
+
+def test_create_torch_buffer_uses_shared_contiguous_storage_before_init(monkeypatch, shared_torch_tensor):
+    torch = pytest.importorskip("torch")
+    with fake_chip_l3(monkeypatch, init=False) as worker:
+        with pytest.raises(ValueError, match="shared CPU"):
+            worker.create_buffer(torch.zeros(8))
+        bank = shared_torch_tensor(8)
+        with pytest.raises(ValueError, match="nonempty contiguous"):
+            worker.create_buffer(bank[::2])
+        with pytest.raises(ValueError, match="nonempty contiguous"):
+            worker.create_buffer(bank[:0])
+        source = worker.create_buffer(bank)
+        with pytest.raises(ValueError, match="already"):
+            worker.create_buffer(bank[1:])
+        assert Tensor(source, shapes=(1,), dtype=DataType.UINT8).buffer.identity == source.identity
+        worker.release_buffer(source)
+        assert source.closed
+        assert bank.sum().item() == 0
+        reused = worker.create_buffer(bank)
+        assert reused.identity != source.identity
+        worker.release_buffer(reused)
+        worker.init()
+        with pytest.raises(RuntimeError, match=r"before init\(\)"):
+            worker.create_buffer(bank)
+
+
+def test_default_mpi_refuses_preinit_torch_buffer(shared_torch_tensor):
+    with Worker(level=3, device_ids=[0], platform="a2a3sim") as worker:
+        with pytest.raises(ValueError, match="local forked children"):
+            worker.create_buffer(shared_torch_tensor(8))
+
+
+def test_direct_mpi_and_preinit_torch_buffers_are_mutually_exclusive(shared_torch_tensor):
+    tensor = shared_torch_tensor(8)
+    with (
+        Worker(level=3, platform="a2a3sim", device_ids=[0], controller_host="127.0.0.1") as launcher,
+        Worker(level=3, num_sub_workers=1) as worker,
+    ):
+        session = launcher._mpi_direct_session
+        assert session is not None
+        buf = worker.create_buffer(tensor)
+        with pytest.raises(ValueError, match="release Torch-backed Buffers"):
+            worker._configure_mpi_direct(session.topology, 1, MagicMock(), start_progress=lambda: None)
+        worker.release_buffer(buf)
+        worker._configure_mpi_direct(session.topology, 1, MagicMock(), start_progress=lambda: None)
+        with pytest.raises(ValueError, match="local forked children"):
+            worker.create_buffer(tensor)
+
+
+def test_close_retires_torch_buffer_without_starting_workers(shared_torch_tensor):
+    worker = Worker(
+        level=3, device_ids=[0], l2_transport="mailbox", platform="a2a3sim", runtime="tensormap_and_ringbuffer"
+    )
+    source = worker.create_buffer(shared_torch_tensor(8))
+    worker.close()
+    assert source.closed
+
+
+@pytest.mark.parametrize(("missing_kind", "missing_rank", "error_reply"), [("NEXT_LEVEL", 1, False), ("SUB", 0, True)])
+def test_release_torch_buffer_retries_only_unconfirmed_children(
+    monkeypatch, shared_torch_tensor, missing_kind, missing_rank, error_reply
+):
+    with fake_chip_l3(monkeypatch, device_ids=(0, 1), num_sub_workers=1, init=False) as worker:
+        source = worker.create_buffer(shared_torch_tensor(8))
+        stale = re_export(source.to_descriptor())
+        worker.init()
+        memory = worker.device_memory(worker_id=1)
+        resident = memory.malloc(8)
+
+        def partial_release(worker_types, command, *, digest):
+            assert worker._worker is not None
+            results = []
+            for kind in worker_types:
+                for rank in range(2 if kind.name == "NEXT_LEVEL" else 1):
+                    if (kind.name, rank) == (missing_kind, missing_rank):
+                        if error_reply:
+                            results.append(
+                                SimpleNamespace(worker_type=kind.name, worker_id=rank, ok=False, error_message="busy")
+                            )
+                    else:
+                        confirmed = worker._worker.control_digest_only(kind, rank, command, digest, timeout_s=5)
+                        assert confirmed.ok
+                        results.append(confirmed)
+            return results
+
+        monkeypatch.setattr(worker, "_broadcast_py_control_results", partial_release)
+        with pytest.raises(RuntimeError, match=f"unconfirmed.*{missing_kind}.*{missing_rank}"):
+            worker.release_buffer(source)
+        with pytest.raises(ValueError, match="live Torch Buffer|retiring|released"):
+            worker.copy_to(resident, stale, nbytes=8)
+        # The child omitted from the first broadcast is the only one that still owes a reply.
+        with monkeypatch.context() as patch:
+            native = MagicMock(wraps=worker._worker)
+            patch.setattr(worker, "_worker", native)
+            worker.release_buffer(source)
+            worker.release_buffer(source)
+            contacted = [(call.args[0].name, call.args[1]) for call in native.control_digest_only.call_args_list]
+            assert contacted == [(missing_kind, missing_rank)]
+        memory.free(resident)
+
+
+@pytest.mark.parametrize("initialized", [False, True], ids=["before-fork", "after-fork"])
+def test_release_torch_buffer_requires_owner_handle(monkeypatch, shared_torch_tensor, initialized):
+    with fake_chip_l3(monkeypatch, init=False) as worker:
+        source = worker.create_buffer(shared_torch_tensor(8))
+        if initialized:
+            worker.init()
+        with pytest.raises(ValueError, match="owner|registered|original"):
+            worker.release_buffer(re_export(source.to_descriptor()))
+        with pytest.raises(ValueError, match="different worker"):
+            _l3().release_buffer(source)
+        with closing(
+            create_host_shared_buffer(source.nbytes, mint_owner_instance_id(), source.identity.buffer_id)
+        ) as foreign:
+            forwarded = re_export(source.to_descriptor())
+            forwarded.backend_kind = foreign.backend_kind
+            forwarded.body = foreign.body
+            with pytest.raises(ValueError, match="owner|registered|original"):
+                worker.release_buffer(forwarded)
+            if initialized:
+                memory = worker.device_memory(worker_id=0)
+                resident = memory.malloc(source.nbytes)
+                with pytest.raises(ValueError, match="live Torch Buffer|descriptor"):
+                    worker.copy_to(resident, forwarded)
+                worker.copy_to(resident, foreign)
+                worker.copy_to(resident, source)
+                memory.free(resident)
+            worker.release_buffer(foreign)
+        assert not source.closed
+        worker.release_buffer(source)
+        worker.release_buffer(source)
+        assert source.closed
+
+
+def test_torch_buffer_copy_cannot_widen_or_switch_views(monkeypatch, shared_torch_tensor, tmp_path):
+    with fake_chip_l3(monkeypatch, init=False) as worker:
+        torch = pytest.importorskip("torch")
+        source = worker.create_buffer(shared_torch_tensor(16)[:8])
+        other = worker.create_buffer(torch.from_file(str(tmp_path / "other"), shared=True, size=8, dtype=torch.uint8))
+        source.nbytes = 16
+        worker.init()
+        memory = worker.device_memory(worker_id=0)
+        resident = memory.malloc(16)
+        with pytest.raises(ValueError, match="live Torch Buffer|descriptor"):
+            worker.copy_to(resident, source)
+        source.nbytes = 8
+        source.identity = other.identity
+        with pytest.raises(ValueError, match="live Torch Buffer|descriptor"):
+            worker.copy_to(resident, source)
+        worker.release_buffer(source)
+        worker.copy_to(resident, other)
+        worker.release_buffer(other)
+        memory.free(resident)
+
+
+def test_worker_close_drains_torch_buffer_release_acknowledgements(monkeypatch, shared_torch_tensor):
+    with fake_chip_l3(monkeypatch, init=False) as worker:
+        source = worker.create_buffer(shared_torch_tensor(8))
+        worker.init()
+        entered_broadcast = threading.Event()
+        close_draining = threading.Event()
+        broadcast = worker._broadcast_py_control_results
+        monkeypatch.setattr(
+            worker, "_hierarchical_start_cv", ObservedCondition(worker._hierarchical_start_cv, close_draining)
+        )
+
+        def blocking_release(*args, **kwargs):
+            entered_broadcast.set()
+            assert close_draining.wait(timeout=5)
+            return broadcast(*args, **kwargs)
+
+        monkeypatch.setattr(worker, "_broadcast_py_control_results", blocking_release)
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            release = executor.submit(worker.release_buffer, source)
+            assert entered_broadcast.wait(timeout=5)
+            worker.close()
+            release.result(timeout=5)
+        with pytest.raises(RuntimeError, match="READY"):
+            worker.release_buffer(source)
+
+
+@pytest.mark.parametrize("torch_owned", [False, True], ids=["allocated", "torch"])
+def test_rejected_release_keeps_buffer_usable_until_caller_waits(monkeypatch, shared_torch_tensor, torch_owned):
+    with ExitStack() as stack:
+        started_r, started_w = os.pipe()
+        resume_r, resume_w = os.pipe()
+        for fd in (started_r, started_w, resume_r, resume_w):
+            stack.callback(os.close, fd)
+
+        def held_task(args):
+            os.write(started_w, b"1")
+            assert os.read(resume_r, 1) == b"1"
+            # The view must remain writable after the parent tries to release it.
+            view = args[0].buffer.cast("B")
+            view[0] += 1
+
+        worker = stack.enter_context(fake_chip_l3(monkeypatch, num_sub_workers=1, init=False))
+        if torch_owned:
+            buf = worker.create_buffer(shared_torch_tensor(64))
+        entry = worker.register(held_task)
+        worker.init()
+        if not torch_owned:
+            buf = worker.create_buffer(64)
+        args = TaskArgs()
+        args.add_tensor(buf.tensor(shapes=(64,), dtype=DataType.UINT8), TensorArgType.INOUT)
+
+        def schedule(orch, _args, _cfg):
+            orch.submit_sub(entry, args)
+
+        run = worker.submit(schedule)
+        assert os.read(started_r, 1) == b"1"
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            rejected = executor.submit(worker.release_buffer, buf)
+            try:
+                with pytest.raises(RuntimeError, match="in-flight|in use"):
+                    rejected.result(timeout=5)
+                assert not buf.closed
+            finally:
+                os.write(resume_w, b"1")
+        run.wait()
+
+        os.write(resume_w, b"1")
+        worker.run(schedule)
+        with buf.host_view() as view:
+            assert view[0] == 2
+            with pytest.raises(BufferError, match="live CPU exports"):
+                worker.release_buffer(buf)
+            os.write(resume_w, b"1")
+            worker.run(schedule)
+            assert view[0] == 3
+        worker.release_buffer(buf)
+        assert buf.closed
+        with pytest.raises(ValueError, match="released"):
+            worker.submit(schedule)

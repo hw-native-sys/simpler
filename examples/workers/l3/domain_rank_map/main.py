@@ -54,6 +54,7 @@ from simpler.worker import Worker  # noqa: E402
 from simpler_setup.elf_parser import extract_text_section  # noqa: E402
 from simpler_setup.kernel_compiler import KernelCompiler  # noqa: E402
 from simpler_setup.pto_isa import ensure_pto_isa_root  # noqa: E402
+from simpler_setup.torch_interop import empty_shared_tensor  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 _F32 = DataType.FLOAT32
@@ -124,18 +125,6 @@ def _add_domain_scratch(args: TaskArgs, domain: ChipDomainContext) -> None:
 
 def run(platform: str, device_ids: list[int]) -> int:
     print(f"[domain_rank_map] platform={platform} devices={device_ids}")
-    host_inputs = {
-        worker_idx: torch.tensor(
-            [worker_idx * 100 + i for i in range(COUNT)],
-            dtype=torch.float32,
-        ).share_memory_()
-        for worker_idx in range(len(device_ids))
-    }
-    outputs = {
-        name: {worker_idx: torch.zeros(COUNT, dtype=torch.float32).share_memory_() for worker_idx in worker_indices}
-        for name, worker_indices in DOMAINS.items()
-    }
-
     worker = Worker(
         level=3,
         l2_transport="mailbox",
@@ -207,13 +196,9 @@ def run(platform: str, device_ids: list[int]) -> int:
                 for worker_idx in DOMAINS[domain_name]:
                     domain = handle[worker_idx]
                     args = TaskArgs()
+                    args.add_tensor(host_inputs[worker_idx].tensor((COUNT,), _F32), TensorArgType.INPUT)
                     args.add_tensor(
-                        worker.make_tensor_arg(host_inputs[worker_idx], shapes=(COUNT,), dtype=_F32),
-                        TensorArgType.INPUT,
-                    )
-                    args.add_tensor(
-                        worker.make_tensor_arg(outputs[domain_name][worker_idx], shapes=(COUNT,), dtype=_F32),
-                        TensorArgType.OUTPUT_EXISTING,
+                        outputs[domain_name][worker_idx].tensor((COUNT,), _F32), TensorArgType.OUTPUT_EXISTING
                     )
                     _add_domain_scratch(args, domain)
                     args_list.append(args)
@@ -222,6 +207,20 @@ def run(platform: str, device_ids: list[int]) -> int:
         return _orch_fn
 
     try:
+        host_inputs = {
+            worker_idx: worker.create_buffer(
+                torch.arange(COUNT, out=empty_shared_tensor((COUNT,), torch.float32)).add_(worker_idx * 100)
+            )
+            for worker_idx in range(len(device_ids))
+        }
+        outputs = {
+            name: {
+                worker_idx: worker.create_buffer(empty_shared_tensor((COUNT,), torch.float32).zero_())
+                for worker_idx in worker_indices
+            }
+            for name, worker_indices in DOMAINS.items()
+        }
+
         print("[domain_rank_map] init worker...")
         worker.init()
 
@@ -236,10 +235,16 @@ def run(platform: str, device_ids: list[int]) -> int:
 
         ok = state["ok"]
         for domain_name, worker_indices in DOMAINS.items():
-            expected_tensor = sum(host_inputs[worker_idx] for worker_idx in worker_indices)
+            expected_tensor = sum(
+                torch.frombuffer(host_inputs[worker_idx].host_view(), dtype=torch.float32)
+                for worker_idx in worker_indices
+            )
             for worker_idx in worker_indices:
-                got = outputs[domain_name][worker_idx]
-                max_diff = float(torch.max(torch.abs(got - expected_tensor)))
+                diff = (
+                    torch.frombuffer(outputs[domain_name][worker_idx].host_view(), dtype=torch.float32)
+                    - expected_tensor
+                )
+                max_diff = float(diff.abs().max())
                 print(f"[domain_rank_map] {domain_name} worker {worker_idx}: max_diff={max_diff:.3e}")
                 if max_diff > 1e-3:
                     ok = False

@@ -15,10 +15,15 @@ execute correctly and in parallel without interference.
 No NPU device required; SubWorker (fork/shm) is used as the execution backend.
 """
 
+import os
 import struct
+import sys
 from multiprocessing.shared_memory import SharedMemory
 
+import pytest
 from simpler.worker import Worker
+
+from ._harness import fake_chip_l3
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -92,6 +97,48 @@ class TestTwoWorkersParallel:
             for c in counters:
                 c.close()
                 c.unlink()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="inspects mappings and file descriptors of live workers")
+@pytest.mark.parametrize("nested", [False, True], ids=["chip-and-sub", "next-level-and-sub"])
+def test_unrelated_forked_workers_discard_torch_buffers(monkeypatch, nested, torch_backing_in_process):
+    torch = pytest.importorskip("torch")
+    with fake_chip_l3(monkeypatch, init=False) as owner:
+        tensor = torch.arange(16, dtype=torch.uint8).share_memory_()
+        mapping_and_fd = torch_backing_in_process(tensor)
+        buf = owner.create_buffer(tensor)
+        del tensor
+
+        chip_worker = Worker(
+            level=3,
+            num_sub_workers=1,
+            device_ids=[0],
+            l2_transport="mailbox",
+            platform="a2a3sim",
+            runtime="tensormap_and_ringbuffer",
+        )
+        if nested:
+            other = Worker(level=4, num_sub_workers=1)
+            other.add_worker(chip_worker)
+        else:
+            other = chip_worker
+        with other:
+            other.init()
+            child_pids = [*other._chip_pids, *other._sub_pids, *other._next_level_pids]
+            assert len(child_pids) == 2
+            assert all(mapping_and_fd(pid) == (False, False) for pid in child_pids)
+            assert mapping_and_fd(os.getpid()) == (True, True)
+            owner.release_buffer(buf)
+            assert mapping_and_fd(os.getpid()) == (False, False)
+
+
+def test_attaching_worker_with_torch_buffer_requires_release(monkeypatch, shared_torch_tensor):
+    with fake_chip_l3(monkeypatch, init=False) as child, Worker(level=4) as parent:
+        buf = child.create_buffer(shared_torch_tensor(8))
+        with pytest.raises(ValueError, match="release them before add_worker"):
+            parent.add_worker(child)
+        child.release_buffer(buf)
+        parent.add_worker(child)
 
 
 # ---------------------------------------------------------------------------

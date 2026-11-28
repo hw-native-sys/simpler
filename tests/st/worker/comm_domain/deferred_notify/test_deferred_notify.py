@@ -92,12 +92,16 @@ class TestDeferredNotifyDemo(SceneTestCase):
     RTOL = 0.0
     ATOL = 1e-6
 
+    @staticmethod
+    def make_partial(rank, *, out=None):
+        return torch.full((N,), float(rank + 1), dtype=torch.float32, out=out)
+
     def generate_args(self, params):
         specs = []
         for rank in range(NRANKS):
             specs.extend(
                 [
-                    TensorArg(f"partial_{rank}", torch.full((N,), float(rank + 1), dtype=torch.float32)),
+                    TensorArg(f"partial_{rank}", self.make_partial(rank)),
                     TensorArg(f"result_{rank}", torch.zeros(N, dtype=torch.float32)),
                 ]
             )

@@ -17,6 +17,7 @@ from simpler.task_interface import CallConfig, CommBufferSpec, DataType, TaskArg
 from simpler.worker import Worker
 
 from simpler_setup.scene_test import _pto_isa_compile_cache_token, compile_chip_callable_spec, scene_level
+from simpler_setup.torch_interop import empty_shared_tensor
 
 from .test_signal_payload_defer import ELEMENTS, FIELDS
 from .test_signal_payload_defer import TestSignalPayloadTwoRanks as PayloadScene
@@ -46,18 +47,24 @@ def test_close_waits_for_all_peer_payloads(st_platform, st_device_ids, ranks, tm
     assert len(st_device_ids) >= ranks
     params = dict(ranks=ranks, epoch=1, domain_tag=1, dirty=True, consumer_type=2, retained=False)
     scene = PayloadScene()
-    actual = scene.generate_args(params)
+    actual = scene.generate_args(params, allocate_output=empty_shared_tensor)
     expected = scene.generate_args(params)
     scene.compute_golden(expected, params)
-    # These mappings predate Worker.init's fork and remain caller-owned after close.
-    for name in actual.tensor_names():
-        getattr(actual, name).share_memory_()
     worker = Worker(
         level=3, platform=st_platform, runtime="host_build_graph", device_ids=st_device_ids[:ranks], num_sub_workers=0
     )
     callable_handle = worker.register(compile_close_case(st_platform))
     closed = False
     try:
+        # Keep the original Torch outputs for comparison after close drains the run.
+        output_args = []
+        for rank in range(ranks):
+            rank_args = []
+            for name in (*FIELDS, "info"):
+                value = getattr(actual, f"info_{rank}" if name == "info" else f"out_{name}_{rank}")
+                dtype = DataType.INT32 if name in ("routes", "info") else DataType.FLOAT32
+                rank_args.append(worker.create_buffer(value).tensor(value.shape, dtype))
+            output_args.append(rank_args)
         worker.init()
         seeds = {}
         for name in ("signal_seed", *(f"seed_{field}" for field in FIELDS)):
@@ -99,10 +106,8 @@ def test_close_waits_for_all_peer_payloads(st_platform, st_device_ids, ranks, tm
                 for name in FIELDS:
                     dtype = DataType.INT32 if name == "routes" else DataType.FLOAT32
                     args.add_tensor(domain[rank].buffers[name].tensor((ranks, ELEMENTS), dtype), TensorArgType.INOUT)
-                for name in (*FIELDS, "info"):
-                    value = getattr(actual, f"info_{rank}" if name == "info" else f"out_{name}_{rank}")
-                    dtype = DataType.INT32 if name in ("routes", "info") else DataType.FLOAT32
-                    args.add_tensor(worker.make_tensor_arg(value, tuple(value.shape), dtype), TensorArgType.INOUT)
+                for tensor in output_args[rank]:
+                    args.add_tensor(tensor, TensorArgType.INOUT)
                 for value in (domain.device_context(rank), rank, ranks, 1, 1, 2):
                     args.add_scalar(value)
                 orch.submit_next_level(callable_handle, args, config, worker=rank)

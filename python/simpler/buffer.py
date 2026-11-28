@@ -355,6 +355,8 @@ class Buffer:
 
     _host_lock: Any = field(default_factory=threading.RLock, init=False, compare=False, repr=False)
 
+    _release_lock: Any = field(default_factory=threading.Lock, init=False, compare=False, repr=False)
+
     _mapping_registration: tuple[HostMappingRegistry, CanonicalIdentity] | None = field(
         default=None, init=False, compare=False, repr=False
     )
@@ -486,6 +488,132 @@ class Buffer:
                     shm.unlink()
                     self.unlinked = True
             self.shm = None
+
+
+def _is_shared_torch_file(storage, torch_version: str) -> bool:
+    from torch.torch_version import TorchVersion  # noqa: PLC0415
+
+    if storage.filename is None:
+        return False
+    if TorchVersion(torch_version) >= "2.5":
+        return True
+    # PyTorch 2.3 and 2.4 report a filename for MAP_PRIVATE as well as MAP_SHARED.
+    address = storage.data_ptr()
+    try:
+        with open("/proc/self/maps", "rb") as maps:
+            for entry in maps:
+                bounds, permissions, _ = entry.split(maxsplit=2)
+                start, end = (int(part, 16) for part in bounds.split(b"-"))
+                if start <= address < end:
+                    return permissions.endswith(b"s")
+    except OSError as exc:
+        raise ValueError(
+            "create_buffer requires a shared CPU mapping; verifying a file mapping with "
+            "PyTorch below 2.5 requires readable /proc/self/maps"
+        ) from exc
+    return False
+
+
+class _TorchBuffer(Buffer):
+    """One process-local retention of a shared Torch storage across a worker fork."""
+
+    _live: weakref.WeakValueDictionary[int, _TorchBuffer] = weakref.WeakValueDictionary()
+
+    def __init__(self, identity: CanonicalIdentity, tensor) -> None:
+        import torch  # noqa: PLC0415
+
+        if not isinstance(tensor, torch.Tensor):
+            raise TypeError("create_buffer requires a byte count or a Torch tensor")
+        if tensor.dtype in (torch.quint4x2, torch.quint2x4):
+            raise ValueError("create_buffer requires byte-addressable elements, got a packed quantized tensor")
+        if tensor.device.type != "cpu" or not tensor.is_shared():
+            raise ValueError("create_buffer requires a shared CPU tensor")
+        if not tensor.is_contiguous() or tensor.numel() == 0:
+            raise ValueError("create_buffer requires a nonempty contiguous tensor")
+        storage = tensor.untyped_storage()
+        # is_shared() includes private file mappings and torch_shm_manager allocations.
+        # Only shared files and FD-backed allocations can be dropped independently after fork.
+        try:
+            fd = storage._get_shared_fd()
+        except RuntimeError as exc:
+            raise ValueError(
+                "create_buffer requires file_descriptor storage or torch.from_file(shared=True); "
+                "file_system storage uses a process refcount"
+            ) from exc
+        if fd < 0 and not _is_shared_torch_file(storage, torch.__version__):
+            raise ValueError("create_buffer requires a shared CPU mapping; use torch.from_file(shared=True)")
+        self.storage_base = int(storage.data_ptr())
+        self._offset = int(tensor.data_ptr()) - self.storage_base
+        nbytes = int(tensor.numel()) * int(tensor.element_size())
+        if self._offset < 0 or self._offset + nbytes > storage.nbytes():
+            raise ValueError("create_buffer: tensor view exceeds its storage")
+        super().__init__(
+            identity=identity,
+            address_space=AddressSpace.HOST,
+            access=AccessMode.READWRITE,
+            backend_kind=BackendKind.FORK_TORCH,
+            nbytes=nbytes,
+            owner_worker_path_id=intern_worker_path("L3"),
+        )
+        self._registered_descriptor = self.to_descriptor()
+        self._storage = storage
+        self._pending_release: set[tuple[str, int]] | None = None
+        self._exports: weakref.WeakValueDictionary[int, Any] = weakref.WeakValueDictionary()
+        self._live[id(self)] = self
+
+    @classmethod
+    def discard_unowned_after_fork(cls, keep: dict[CanonicalIdentity, _TorchBuffer] | None = None) -> None:
+        # A fork can inherit locks held by vanished threads. Only the child belongs to this callback.
+        for buffer in list(cls._live.values()):
+            buffer._host_lock = threading.RLock()
+            buffer._release_lock = threading.Lock()
+            if keep is None or keep.get(buffer.registered_descriptor.identity) is not buffer:
+                buffer._discard_storage()
+
+    @property
+    def registered_descriptor(self) -> BufferDescriptor:
+        return self._registered_descriptor
+
+    def __copy__(self):
+        raise TypeError("a managed Torch buffer cannot be copied")
+
+    def __deepcopy__(self, memo):
+        raise TypeError("a managed Torch buffer cannot be copied")
+
+    def resolve(self, descriptor: BufferDescriptor) -> int:
+        storage = self._storage
+        if storage is None or self.closed or self.registered_descriptor != descriptor:
+            raise ValueError("managed Torch storage is closed or its descriptor differs")
+        if self._offset + descriptor.nbytes > storage.nbytes() or int(storage.data_ptr()) != self.storage_base:
+            raise ValueError("managed Torch storage changed after create_buffer")
+        return self.storage_base + self._offset
+
+    def host_view(self) -> memoryview:
+        with self._host_lock:
+            descriptor = self.to_descriptor()
+            carrier: Any = (ctypes.c_ubyte * descriptor.nbytes).from_address(self.resolve(descriptor))
+            # Derivative views may keep the underlying carrier without keeping the Python memoryview.
+            carrier._torch_storage = self._storage
+            self._exports[id(carrier)] = carrier
+            return memoryview(carrier).cast("B")
+
+    def close(self) -> None:
+        if not self.closed:
+            raise RuntimeError("use Worker.release_buffer to retire a managed Torch buffer")
+
+    def check_no_exports(self) -> None:
+        if self._exports:
+            raise BufferError("managed Torch buffer has live CPU exports")
+
+    def drop_storage(self) -> None:
+        with self._host_lock:
+            self.check_no_exports()
+            self._discard_storage()
+
+    def _discard_storage(self) -> None:
+        self.closed = True
+        self._storage = None
+        self._live.pop(id(self), None)
 
 
 @contextmanager
@@ -1136,6 +1264,7 @@ class ImportedBuffer:
     capabilities: frozenset[BufferCapability] = frozenset()
     mapping_offset: int = 0
     mapping_key: tuple[bytes, int, int] | None = None
+    torch_buffer: _TorchBuffer | None = None
 
 
 @dataclass
@@ -1159,7 +1288,9 @@ class MappedArg:
         """A memoryview over the mapped backing at this view's origin (``byte_offset``); read-only
         when the descriptor's ``access`` is ``AccessMode.READ``."""
         ib = self.imported
-        if ib.shm is not None:
+        if ib.torch_buffer is not None:
+            base = ib.torch_buffer.host_view()
+        elif ib.shm is not None:
             base = ib.shm.buf
             assert base is not None
             if ib.mapping_key is not None:
@@ -1249,6 +1380,7 @@ class ImportContext:
     fork_inherited: bool = True
     shared_heap_files: tuple[tuple[bytes, int, tuple[int, ...]], ...] = ()
     exec_parent: tuple[bytes, int] | None = None
+    torch_buffers: dict[CanonicalIdentity, _TorchBuffer] | None = None
 
 
 class ImportRegistry:
@@ -1291,6 +1423,12 @@ class ImportRegistry:
         resolver. Materialization requires a local address, so it refuses addressless mechanisms.
         """
         key = desc.identity
+        torch_buffers = self._context.torch_buffers
+        torch_buffer = torch_buffers.get(key) if torch_buffers is not None else None
+        torch_base = torch_buffer.resolve(desc) if torch_buffer is not None else None
+        if desc.backend_kind == BackendKind.FORK_TORCH and torch_base is None:
+            raise ValueError("managed Torch buffer is unknown or released at this endpoint")
+
         cached = self._by_identity.get(key)
         if cached is not None:
             # Field-wise, so wire padding and the unused tail of `body` do not make one backing look
@@ -1317,7 +1455,9 @@ class ImportRegistry:
             )
         mapping_key = None
         mapping_offset = 0
-        if desc.backend_kind is BackendKind.SHARED_FD_SLICE:
+        if torch_base is not None:
+            base, shm = torch_base, None
+        elif desc.backend_kind is BackendKind.SHARED_FD_SLICE:
             mapping_offset = int.from_bytes(bytes(desc.body)[8:16], "little")
             mapping_key = _shared_mapping_key(desc)
             fd = mapping_key[2]
@@ -1356,6 +1496,7 @@ class ImportRegistry:
             capabilities_for_adapter(kind, desc.access),
             mapping_offset,
             mapping_key,
+            torch_buffer,
         )
         self._by_identity[key] = imported
         return imported

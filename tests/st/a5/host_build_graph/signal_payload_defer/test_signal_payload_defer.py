@@ -162,7 +162,7 @@ class _SignalPayloadBase(SceneTestCase):
                 if handle is not None:
                     handle.release()
 
-    def generate_args(self, params):
+    def generate_args(self, params, *, allocate_output=torch.empty):
         ranks = params["ranks"]
         specs = [TensorArg("signal_seed", torch.zeros((ranks, 32), dtype=torch.int32))]
         for name in FIELDS:
@@ -171,10 +171,10 @@ class _SignalPayloadBase(SceneTestCase):
         for rank in range(ranks):
             for name in FIELDS:
                 dtype = torch.int32 if name == "routes" else torch.float32
-                specs.append(
-                    TensorArg(f"out_{name}_{rank}", torch.full((MAX_BLOCKS, ranks, ELEMENTS), POISON, dtype=dtype))
-                )
-            specs.append(TensorArg(f"info_{rank}", torch.zeros((MAX_BLOCKS, 32), dtype=torch.int32)))
+                value = allocate_output((MAX_BLOCKS, ranks, ELEMENTS), dtype=dtype).fill_(POISON)
+                specs.append(TensorArg(f"out_{name}_{rank}", value))
+            info = allocate_output((MAX_BLOCKS, 32), dtype=torch.int32).zero_()
+            specs.append(TensorArg(f"info_{rank}", info))
         return TaskArgsBuilder(
             *specs,
             *(

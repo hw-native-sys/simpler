@@ -1267,9 +1267,9 @@ class TestWorkerNativeChip:
             first.wait(timeout=10)
             second.wait(timeout=10)
 
-    @pytest.mark.parametrize("mapped", [False, True])
+    @pytest.mark.parametrize("storage", ["none", "mapped", "torch"])
     @pytest.mark.parametrize("recovery_required", [False, True], ids=["safe-terminal", "unproven-terminal"])
-    def test_staged_observation_snapshot_never_reads_a_terminal_published_entry(self, mapped, recovery_required):
+    def test_staged_observation_snapshot_never_reads_a_terminal_published_entry(self, storage, recovery_required):
         import ast  # noqa: PLC0415
         import inspect  # noqa: PLC0415
 
@@ -1292,6 +1292,9 @@ class TestWorkerNativeChip:
             node
             for node in ast.walk(tree)
             if isinstance(node, ast.FunctionDef) and node.name == "discard_unlaunched_ccu"
+        )
+        release = next(
+            node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef) and node.name == "release_host_uses"
         )
         observation = next(
             node
@@ -1331,7 +1334,8 @@ class TestWorkerNativeChip:
         a.identity = (0, 0, 0, 0, 1)
         b.identity = (0, 0, 0, 0, 2)
         staged_runs = {0: a, 1: b}
-        host_uses = {b.identity} if mapped else set()
+        host_uses = {b.identity} if storage == "mapped" else set()
+        torch_uses = {b.identity: {123}} if storage == "torch" else {}
 
         def load(address):
             if terminal_b and address >= b.entry_addr:
@@ -1353,7 +1357,7 @@ class TestWorkerNativeChip:
         wrapper = ast.FunctionDef(
             name="exercise",
             args=ast.arguments(posonlyargs=[], args=[], kwonlyargs=[], kw_defaults=[], defaults=[]),
-            body=[ast.parse('shutdown_message = ""').body[0], discard, activation, observation],
+            body=[ast.parse('shutdown_message = ""').body[0], release, discard, activation, observation],
             decorator_list=[],
         )
 
@@ -1365,8 +1369,10 @@ class TestWorkerNativeChip:
         context = {
             "_StagedRun": SimpleNamespace,
             "import_registry": SimpleNamespace(
-                host_mappings=SimpleNamespace(release=release_host_use) if mapped else None
+                host_mappings=SimpleNamespace(release=release_host_use) if storage == "mapped" else None
             ),
+            "tracks_host_uses": storage != "none",
+            "torch_uses": torch_uses,
             "_format_exc": worker_module._format_exc,
             "staged_runs": staged_runs,
             "device_id": 0,
@@ -1391,10 +1397,11 @@ class TestWorkerNativeChip:
         exec(code, context)  # noqa: S102 -- source-connected host-only loop control, no SDK or replacement executor
         context["exercise"]()
         expected = ["abandon-b"]
-        if mapped and not recovery_required:
+        if storage == "mapped" and not recovery_required:
             expected.append("release-host-b")
         assert events == [*expected, "terminal-b", "observe-a"]
-        assert host_uses == ({b.identity} if mapped and recovery_required else set())
+        assert host_uses == ({b.identity} if storage == "mapped" and recovery_required else set())
+        assert (b.identity in torch_uses) == (storage == "torch" and recovery_required)
         assert not staged_runs
 
     def test_l3_failed_child_does_not_freshly_publish_unobserved_successor_success(self, l3_progress_owner):

@@ -87,7 +87,7 @@ from collections.abc import Callable, Iterable, Iterator, Sequence
 from dataclasses import dataclass, field, replace
 from multiprocessing import resource_tracker
 from multiprocessing.shared_memory import SharedMemory
-from typing import Any, NamedTuple, NoReturn, cast
+from typing import TYPE_CHECKING, Any, NamedTuple, NoReturn, cast
 
 import cloudpickle
 from _task_interface import (  # pyright: ignore[reportMissingImports]
@@ -140,6 +140,7 @@ from .buffer import (
     ImportRegistry,
     LocalEndpointBufferIdentityAllocator,
     _DeviceBufferSource,
+    _TorchBuffer,
     _wrap_heap_allocation,
     buffer_reference,
     capabilities_for_adapter,
@@ -367,6 +368,9 @@ from .worker_chip_orch_comm import (
 from .worker_level import WorkerLevel
 from .worker_level import span_prefix as _span_prefix
 from .workspace_config import RdmaConfig
+
+if TYPE_CHECKING:
+    from torch import Tensor as TorchTensor
 
 # Upper bound on how long the parent waits for every chip's bootstrap mailbox
 # to leave IDLE.  Well above a realistic HCCL init (seconds) but short enough
@@ -1040,7 +1044,7 @@ _DFX_FLUSH_REPORT = struct.Struct("<QQQQ")
 
 
 class _NoBufferConsumerError(RuntimeError):
-    """A level >= 3 Worker has no forked child, so a Buffer it owns can reach no consumer.
+    """A level >= 3 Worker has no child able to consume a Host Buffer.
 
     Typed so a caller whose buffers have an in-process consumer instead — the remote L3 runner, whose
     orchestration fn dereferences the backing itself — can tell this refusal apart from every other
@@ -2902,6 +2906,15 @@ def _run_mailbox_loop(
             frame_buf.release()
 
 
+def _release_child_import(
+    registry: ImportRegistry, torch_buffers: dict[CanonicalIdentity, _TorchBuffer] | None, identity: CanonicalIdentity
+) -> None:
+    registry.unregister(identity)
+    if torch_buffers is not None and identity in torch_buffers:
+        torch_buffers[identity].drop_storage()
+        del torch_buffers[identity]
+
+
 def _sub_worker_loop(
     buf,
     registry: dict[int, Any],
@@ -2910,6 +2923,7 @@ def _sub_worker_loop(
     shared_heap_files: tuple[tuple[bytes, int, tuple[int, ...]], ...] = (),
     *,
     exec_parent: tuple[bytes, int] | None = None,
+    torch_buffers: dict[CanonicalIdentity, _TorchBuffer] | None = None,
 ) -> None:
     """Run a CPU SubWorker process and read the unified mailbox layout.
 
@@ -2926,6 +2940,7 @@ def _sub_worker_loop(
             fork_inherited=exec_parent is None,
             shared_heap_files=shared_heap_files,
             exec_parent=exec_parent,
+            torch_buffers=torch_buffers,
         )
     )
 
@@ -2948,7 +2963,7 @@ def _sub_worker_loop(
     def handle_control(sub_cmd: int) -> tuple[int, str]:
         try:
             if sub_cmd == _CTRL_IMPORT_RELEASE:
-                import_registry.unregister(_unpack_identity_wire(_read_control_digest(buf)))
+                _release_child_import(import_registry, torch_buffers, _unpack_identity_wire(_read_control_digest(buf)))
             else:
                 _handle_py_callable_control(
                     buf,
@@ -3604,6 +3619,7 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
     fork_inherited: bool = True,
     expected_parent_pid: int | None = None,
     shared_heap_files: tuple[tuple[bytes, int, tuple[int, ...]], ...] = (),
+    torch_buffers: dict[CanonicalIdentity, _TorchBuffer] | None = None,
 ) -> None:
     """Chip-process handlers for `_run_mailbox_loop`.
 
@@ -3638,6 +3654,7 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
             device_owner_instance_id=owner_instance_id,
             fork_inherited=fork_inherited,
             shared_heap_files=shared_heap_files,
+            torch_buffers=torch_buffers,
         )
     )
     if (
@@ -3654,6 +3671,16 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
             rank_count=chip_count,
             alive=lambda: True,
         )
+    # An unproven native completion keeps the child-side storage reference, even if
+    # the request frame was already handed back to the parent.
+    torch_uses: dict[tuple[int, ...], set[CanonicalIdentity]] = {}
+    tracks_host_uses = import_registry.host_mappings is not None or bool(torch_buffers)
+
+    def release_host_uses(run_identity: tuple[int, ...]) -> None:
+        if import_registry.host_mappings is not None:
+            import_registry.host_mappings.release(run_identity)
+        torch_uses.pop(run_identity, None)
+
     global_domain_store = _L2GlobalDomainStore()
     base_comm_handle = 0
     ccu_terminal_requested = False
@@ -3987,7 +4014,10 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                     cw.flush_diagnostics(min(int(timeout_ms), _MAX_FLUSH_TIMEOUT_MS))
                 _DFX_FLUSH_REPORT.pack_into(buf, _CTRL_OFF_RESULT, 0, 0, 0, 0)
             elif sub_cmd == _CTRL_IMPORT_RELEASE:
-                import_registry.unregister(_unpack_identity_wire(_read_control_digest(buf)))
+                identity = _unpack_identity_wire(_read_control_digest(buf))
+                if any(identity in uses for uses in torch_uses.values()):
+                    raise RuntimeError("Torch Buffer is still referenced by an active or unproven chip run")
+                _release_child_import(import_registry, torch_buffers, identity)
             elif sub_cmd == CTRL_GLOBAL_DOMAIN_PREPARE:
                 _handle_ctrl_global_domain_prepare(cw, buf, global_domain_store)
             elif sub_cmd == CTRL_GLOBAL_DOMAIN_IMPORT:
@@ -4254,11 +4284,14 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
             # Reserve before native admission; uncertain completion retains the use.
             if import_registry.host_mappings is not None:
                 import_registry.host_mappings.acquire(staged.identity, args)
+            if torch_buffers:
+                used = torch_buffers.keys() & args.identities()
+                if used:
+                    torch_uses[staged.identity] = used
             try:
                 chip_args = _materialize_chip_task_args(args, import_registry)
             except BaseException:
-                if import_registry.host_mappings is not None:
-                    import_registry.host_mappings.release(staged.identity)
+                release_host_uses(staged.identity)
                 raise
             try:
                 staged.chip_run = cw._submit_chip_run_materialized(
@@ -4277,8 +4310,7 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                 staged.pending_args = None  # type: ignore[attr-defined]
                 staged.chip_run.bind_peer_cancel(staged.entry_addr + _OFF_ENTRY_PEER_CANCEL_REQUESTED)
             except RunPreparationRefused:
-                if import_registry.host_mappings is not None:
-                    import_registry.host_mappings.release(staged.identity)
+                release_host_uses(staged.identity)
                 raise
             raw_disposition = staged.chip_run.preparation_disposition
             disposition = int(getattr(raw_disposition, "value", raw_disposition))
@@ -4305,8 +4337,8 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
             if _mailbox_load_i32(staged.entry_addr + _OFF_ENTRY_PEER_CANCEL_REQUESTED):
                 staged.chip_run.abandon()
                 discard_unlaunched_ccu(staged)
-                if import_registry.host_mappings is not None and not staged.chip_run._owner_recovery_required:
-                    import_registry.host_mappings.release(staged.identity)
+                if tracks_host_uses and not staged.chip_run._owner_recovery_required:
+                    release_host_uses(staged.identity)
                 staged.cancelled_before_launch = True
                 fail_run(staged, "peer failed in the same run before activation")
                 staged_runs.pop(staged.index, None)
@@ -4326,12 +4358,8 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                 staged.native_activated = True
             except BaseException:
                 # A launched CCU mission keeps its uses until coordinated cleanup.
-                if (
-                    staged.ccu_binding is None
-                    and import_registry.host_mappings is not None
-                    and not staged.chip_run._owner_recovery_required
-                ):
-                    import_registry.host_mappings.release(staged.identity)
+                if staged.ccu_binding is None and tracks_host_uses and not staged.chip_run._owner_recovery_required:
+                    release_host_uses(staged.identity)
                 raise
             return True
 
@@ -4372,10 +4400,10 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                     terminal_staged_runs.append(staged)
                 code = 1
                 msg = _format_exc(f"chip_process dev={device_id}: chip run", e)
-            if import_registry.host_mappings is not None and (
+            if tracks_host_uses and (
                 code == 0 or (not staged.ccu_started and not staged.chip_run._owner_recovery_required)
             ):
-                import_registry.host_mappings.release(staged.identity)
+                release_host_uses(staged.identity)
             if code == 0 and on_task_done_success is not None:
                 try:
                     code, msg = on_task_done_success()
@@ -4424,8 +4452,8 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                         staged.chip_run.abandon()
                         discard_unlaunched_ccu(staged)
                         # TERMINAL abandon can return with unresolved preparation cleanup.
-                        if import_registry.host_mappings is not None and not staged.chip_run._owner_recovery_required:
-                            import_registry.host_mappings.release(staged.identity)
+                        if tracks_host_uses and not staged.chip_run._owner_recovery_required:
+                            release_host_uses(staged.identity)
                     except Exception as e:  # noqa: BLE001
                         stale_message += "; " + _format_exc("chip run abandonment", e)
                         shutdown_message = stale_message
@@ -4779,6 +4807,7 @@ def _chip_process_loop(  # noqa: PLR0913 -- chip-child entry receives binaries, 
     expected_parent_pid: int | None = None,
     shared_heap_files: tuple[tuple[bytes, int, tuple[int, ...]], ...] = (),
     device_group: tuple[str, Sequence[int]] | None = None,
+    torch_buffers: dict[CanonicalIdentity, _TorchBuffer] | None = None,
 ) -> None:
     """Run in the chip child and load host_runtime.so in its own address space.
 
@@ -4917,6 +4946,7 @@ def _chip_process_loop(  # noqa: PLR0913 -- chip-child entry receives binaries, 
             fork_inherited=fork_inherited,
             expected_parent_pid=expected_parent_pid,
             shared_heap_files=shared_heap_files,
+            torch_buffers=torch_buffers,
         )
     finally:
         # After the teardown, whether or not it raised: the C++ side captured
@@ -6162,7 +6192,14 @@ def _exit_after_host_log_flush(status: int) -> NoReturn:
     os._exit(status)
 
 
-def _forked_child_main(buf: memoryview, label: str, setup, serve, make_group_leader: bool = False) -> None:
+def _forked_child_main(
+    buf: memoryview,
+    label: str,
+    setup,
+    serve,
+    make_group_leader: bool = False,
+    torch_buffers: dict[CanonicalIdentity, _TorchBuffer] | None = None,
+) -> None:
     """Run a forked child to completion, always terminating via ``os._exit``.
 
     ``setup()`` runs the child's fallible init and returns an opaque context;
@@ -6207,6 +6244,7 @@ def _forked_child_main(buf: memoryview, label: str, setup, serve, make_group_lea
         prev_term = signal.signal(signal.SIGTERM, _on_cancel)
         try:
             try:
+                _TorchBuffer.discard_unowned_after_fork(torch_buffers)
                 ctx = setup()
                 # setup may recursively fork a complete lower-level subtree.
                 # Starting here keeps every C++ writer behind the final fork.
@@ -6689,6 +6727,7 @@ class Worker:
         self._owner_instance_id: bytes = mint_owner_instance_id()
         self._buffer_identity_allocator = LocalEndpointBufferIdentityAllocator(self._owner_instance_id)
         self._buffers: dict[int, Buffer] = {}
+        self._retiring_buffer_ids: set[CanonicalIdentity] = set()
         self._shared_heap_files: tuple[tuple[bytes, int, tuple[int, ...]], ...] = ()
         self._exec_chip = False
         # Local chip endpoint incarnation facts, frozen once per (chip index, deployment).
@@ -6699,10 +6738,9 @@ class Worker:
         # so each level's orch sees only its own handles. No map here — H' relabels the backing;
         # a compute leaf maps lazily. Lifetime is worker-scoped for now.
         self._reexport_by_source: dict[CanonicalIdentity, Buffer] = {}
-        # make_tensor_arg memo: a pre-fork host tensor's storage base -> its FORK_SHM handle, so every ref
+        # A storage base names one borrowed or managed handle, so every tensor ref
         # over the same storage shares one canonical identity (dependencies key on it). Worker-scoped.
-        self._fork_tensor_handles: dict[int, Buffer] = {}
-        self._exec_sub_host_backings: dict[CanonicalIdentity, tuple[BufferDescriptor, Buffer, Any]] = {}
+        self._tensor_storage_handles: dict[int, Buffer] = {}
         # L2 leaf only: the in-process consumer import cache. An L2 Worker materializes its own tensor
         # args itself (no forked child, no mailbox), resolving each ref's descriptor to a local base
         # map-once — the chip-child path minus the mailbox hop. Lazily created on first L2 run.
@@ -6912,6 +6950,8 @@ class Worker:
             raise RuntimeError("Worker._configure_mpi_direct after init")
         if self.level < 3:
             raise TypeError("direct MPI children require a level >= 3 parent")
+        if self._registered_torch_buffers():
+            raise ValueError("release Torch-backed Buffers before configuring direct MPI")
         specs = topology.children_of(parent_rank)
         if any(spec.level != self.level - 1 for spec in specs):
             raise ValueError("direct MPI child level does not match the parent Worker")
@@ -9989,6 +10029,8 @@ class Worker:
                 raise RuntimeError("Child worker must be NEW (not started/failed/closed) before add_worker()")
             if worker._topology_parent is not None:
                 raise RuntimeError("Child worker is already attached to another parent")
+            if worker._registered_torch_buffers():
+                raise ValueError("Torch-backed Buffers require a root L3; release them before add_worker()")
             worker_id = self._allocate_next_level_worker_id()
             worker._topology_parent = self
             worker._topology_worker_id = worker_id
@@ -10391,6 +10433,13 @@ class Worker:
             and bool(self._config.get("device_ids"))
         )
 
+    def _registered_torch_buffers(self) -> dict[CanonicalIdentity, _TorchBuffer]:
+        return {
+            buffer.registered_descriptor.identity: buffer
+            for buffer in self._buffers.values()
+            if isinstance(buffer, _TorchBuffer) and not buffer.closed
+        }
+
     def _init_hierarchical(self) -> None:
         device_ids = self._config.get("device_ids", [])
         n_sub = self._config.get("num_sub_workers", 0)
@@ -10471,6 +10520,10 @@ class Worker:
             self._next_level_shms.append(shm)
 
         self._exec_chip = self._uses_exec_chip()
+        if (self._exec_chip or self._mpi_direct_session is not None or not self._is_startup_root) and (
+            self._registered_torch_buffers()
+        ):
+            raise ValueError("Torch-backed Buffers require local forked children on a root L3")
         if not self._exec_chip and not (self._owned_mpi_launch is not None and n_sub):
             self._worker = _Worker(self.level) if heap_ring_size is None else _Worker(self.level, int(heap_ring_size))
             return
@@ -10661,6 +10714,7 @@ class Worker:
         self._startup_ready_pids = set()
         self._startup_group_leader_pids = set()
 
+        torch_buffers = self._registered_torch_buffers()
         # An application may already have MPI and Scheduler threads from
         # another Worker. Owned MPI Workers start their CPU children by exec.
         for i in range(n_sub):
@@ -10686,8 +10740,11 @@ class Worker:
                     buf,
                     f"sub worker {i}",
                     _setup,
-                    lambda t, b=buf: _sub_worker_loop(b, *t, shared_heap_files=self._shared_heap_files),
+                    lambda t, b=buf: _sub_worker_loop(
+                        b, *t, shared_heap_files=self._shared_heap_files, torch_buffers=torch_buffers
+                    ),
                     make_group_leader=self._is_startup_root,
+                    torch_buffers=torch_buffers,
                 )
             else:
                 self._sub_pids.append(pid)
@@ -10729,6 +10786,7 @@ class Worker:
                     # mailbox IDLE, so publish INIT_FAILED for a bounded parent
                     # error.
                     try:
+                        _TorchBuffer.discard_unowned_after_fork(torch_buffers)
                         _chip_process_loop(
                             buf,
                             self._l3_bins,
@@ -10757,6 +10815,7 @@ class Worker:
                             collect_across_runs=bool(self._config.get("collect_across_runs", False)),
                             pipeline_depth_request=chip_pipeline_depth_request,
                             automatic_admission=self._automatic_admission_requested,
+                            torch_buffers=torch_buffers,
                         )
                     except BaseException as e:  # noqa: BLE001
                         import traceback as _tb  # noqa: PLC0415
@@ -14565,8 +14624,23 @@ class Worker:
         if resources is None:
             return
         identities = self._identities_in_args(args)
+        owned = args._owned_host_descriptors(self._owner_instance_id)
+        if owned or self._retiring_buffer_ids:
+            with self._registry_lock:
+                self._check_buffer_admission_locked(owned, identities)
         self._use_domains_for_identities(identities, provenance_locked=provenance_locked)
         resources.touched_identities.update(identities)
+
+    def _check_buffer_admission_locked(self, descriptors, identities) -> None:
+        if not self._retiring_buffer_ids.isdisjoint(identities):
+            raise RuntimeError("buffer release is in progress")
+        for desc in descriptors:
+            owner = self._buffers.get(int(desc.identity.buffer_id))
+            if owner is not None and not owner.closed:
+                expected = owner.registered_descriptor if isinstance(owner, _TorchBuffer) else owner.to_descriptor()
+                if expected == desc:
+                    continue
+            raise ValueError("unknown, released or mismatched Host buffer")
 
     def _use_domains_for_identities(
         self, identities: set[CanonicalIdentity], *, provenance_locked: bool = False
@@ -15284,13 +15358,12 @@ class Worker:
     def _require_buffer_host_side(self, host: Buffer | None, api: str) -> Buffer:
         """The host ``Buffer`` a child resolves for an L3+ control-plane copy.
 
-        A forked child reaches host memory only through a backing its ``ImportRegistry`` can
-        materialize, so at L3+ the host end of a copy is a handle, never bare memory.
+        The child resolves the host handle against its shared backing.
         """
         if host is None:
             raise TypeError(
-                f"Worker.{api}: an L{self.level} host side must be a Buffer from create_buffer "
-                "(write the payload into buffer.shm.buf); raw host memory is L2-only"
+                f"Worker.{api}: an L{self.level} host side must be a Buffer from create_buffer; "
+                "raw host memory is L2-only"
             )
         return host
 
@@ -15320,6 +15393,28 @@ class Worker:
                         raise RuntimeError("Direct MPI device copy reply size mismatch")
                     view[span] = result
 
+    @contextlib.contextmanager
+    def _host_copy_lease(self, host: Buffer | None, api: str):
+        if host is None:
+            yield
+            return
+        managed = isinstance(host, _TorchBuffer)
+        # Release cannot drop the backing during a synchronous device copy.
+        with host._host_lock:
+            with self._registry_lock:
+                identity = host.identity
+                if identity in self._retiring_buffer_ids or host.closed:
+                    raise ValueError(f"Worker.{api}: copy requires a live host Buffer (retiring or released)")
+                owner = self._buffers.get(int(identity.buffer_id))
+                if (
+                    managed
+                    or host.backend_kind == BackendKind.FORK_TORCH
+                    or (isinstance(owner, _TorchBuffer) and owner.registered_descriptor.identity == identity)
+                ):
+                    if owner is not host or not managed or host.to_descriptor() != host.registered_descriptor:
+                        raise ValueError(f"Worker.{api}: expected the live Torch Buffer from this Worker")
+            yield
+
     def copy_to(
         self,
         dst: Buffer | FixedMemoryAddress,
@@ -15331,9 +15426,8 @@ class Worker:
     ) -> None:
         """H2D: copy ``nbytes`` from ``src_offset`` in host ``src`` to ``dst_offset`` in device ``dst``.
 
-        ``src`` is a host ``Buffer``; the chip child resolves both handles through its
-        ``ImportRegistry`` and reads the host backing directly. At L2 the chip worker shares this
-        process, so a torch tensor or any writable buffer works too.
+        The chip child reads a shared host ``Buffer``. At L2 the chip worker shares
+        this process, so a torch tensor or any writable buffer works too.
 
         ``nbytes`` defaults to the rest of the host side after ``src_offset``, so a plain
         ``copy_to(dst, src)`` still transfers the whole host backing. An offset names a range of the
@@ -15356,15 +15450,15 @@ class Worker:
         if self.level != 2:
             self._check_chip_worker_id(wid)
             host = self._require_buffer_host_side(host, "copy_to")
-        with self._operation_lease("copy_to", allow_continuation=True), self._device_control_admission("copy_to"):
+        with (
+            self._operation_lease("copy_to", allow_continuation=True),
+            self._device_control_admission("copy_to"),
+            self._host_copy_lease(host, "copy_to"),
+        ):
             # This worker's lock spans authorization and the native call. `free` and a CommDomain
             # release both take it before revoking an allocation on this chip, so neither can retire
             # the identity in between; `_clear_child_prov` does not, and needs not -- close drains
-            # every leased op before teardown reaches it. The device end is the only end authorized:
-            # it names memory behind a chip boundary, so only owner-side state knows whether that
-            # identity still resolves to a live allocation. A host end is either a Buffer the child
-            # materializes for itself (L3+) or memory already mapped in this process (L2), and the
-            # second is reachable by the caller with or without this API.
+            # every leased op before teardown reaches it.
             with self._child_prov_worker_lock(wid):
                 with self._child_prov_lock:
                     registered = self._require_device_capability_locked(
@@ -15428,7 +15522,11 @@ class Worker:
         if self.level != 2:
             self._check_chip_worker_id(wid)
             host = self._require_buffer_host_side(host, "copy_from")
-        with self._operation_lease("copy_from", allow_continuation=True), self._device_control_admission("copy_from"):
+        with (
+            self._operation_lease("copy_from", allow_continuation=True),
+            self._device_control_admission("copy_from"),
+            self._host_copy_lease(host, "copy_from"),
+        ):
             # This worker's lock spans authorization and the native call. `free` and a CommDomain
             # release both take it before revoking an allocation on this chip, so neither can retire
             # the identity in between; `_clear_child_prov` does not, and needs not -- close drains
@@ -15467,15 +15565,44 @@ class Worker:
                     )
 
     # ------------------------------------------------------------------
-    # Post-fork zero-copy host buffers
+    # Shared host buffers
     # ------------------------------------------------------------------
 
-    def create_buffer(self, nbytes: int) -> Buffer:
-        """Allocate ordinary shared Host storage owned by this Worker."""
+    def create_buffer(self, nbytes: int | TorchTensor) -> Buffer:
+        """Allocate shared Host bytes or retain a contiguous shared CPU Torch tensor without copying.
+
+        On a root L3 with local forked children, pass a tensor before init(). For Direct MPI,
+        pass a byte count after init(). Release other tensor/storage aliases before the fork
+        to let release_buffer() reclaim the last mapping in each process.
+        """
+        if callable(getattr(nbytes, "untyped_storage", None)):
+            return self._create_torch_buffer(cast("TorchTensor", nbytes))
         if self.level < 2:
             raise TypeError("create_buffer requires a level >= 2 Worker")
         with self._operation_lease("create_buffer", allow_continuation=True):
             return self._create_buffer_locked(int(nbytes))
+
+    def _create_torch_buffer(self, tensor: TorchTensor) -> Buffer:
+        with self._hierarchical_start_cv:
+            if self._use_default_l3_mpi or self._mpi_direct_session is not None:
+                raise ValueError(
+                    "create_buffer(tensor) requires local forked children; "
+                    "use create_buffer(nbytes) after init() with Direct MPI"
+                )
+            if self.level != 3 or not (self._config.get("device_ids") or self._config.get("num_sub_workers")):
+                raise ValueError("create_buffer(tensor) requires an L3 with local forked children")
+            if self._lifecycle is not _Lifecycle.NEW or self._topology_parent is not None:
+                raise RuntimeError("create_buffer(tensor) requires a root L3 before init()")
+            if self._uses_exec_chip():
+                raise ValueError("create_buffer(tensor) requires forked chip workers; this L3 uses exec")
+            buffer = _TorchBuffer(self._burn_buffer_identity(), tensor)
+            with self._registry_lock:
+                if buffer.storage_base in self._tensor_storage_handles:
+                    buffer.drop_storage()
+                    raise ValueError("Torch storage already has a Buffer on this Worker")
+                self._tensor_storage_handles[buffer.storage_base] = buffer
+                self._buffers[int(buffer.identity.buffer_id)] = buffer
+            return buffer
 
     def _l2_import_registry(self) -> ImportRegistry:
         with self._registry_lock:
@@ -15643,18 +15770,13 @@ class Worker:
         return _wrap_heap_allocation(int(va), descriptor, identity, f"L{self.level}")
 
     def make_tensor_arg(self, tensor, shapes: tuple[int, ...], dtype: int, *, strides: tuple[int, ...] | None = None):
-        """Name a **pre-fork** host tensor as a ``Tensor`` over a memoized ``FORK_SHM`` handle.
+        """Describe caller-owned host storage for a direct L2 task.
 
-        The torch (or buffer-protocol) tensor MUST be allocated before ``init()`` so its VA is
-        fork-inherited by the children (the mainline "fork-inherited" contract). A ``share_memory_()``
-        tensor is MAP_SHARED — read-write across the fork, so usable as an OUTPUT the parent reads back;
-        a plain tensor is COW read-only (input only). The handle is memoized by the tensor's storage
-        base, so every ref over the same storage shares one canonical identity and dependencies key on
-        it; the ``byte_offset`` this computes is what then separates two views that do not intersect.
-        After direct A5 L2 initialization, top-level A5 tensormap_and_ringbuffer L3 chip children
-        use new interpreters and require an explicit shared Buffer. Direct L2 accepts any host tensor.
-        ``dtype`` is the ``DataType`` int value.
+        Keep the storage alive until the task completes. Views of the same Torch
+        storage share a Buffer identity and carry their individual byte offsets.
         """
+        if self.level != 2:
+            raise TypeError("make_tensor_arg requires an L2 Worker; use a Tensor over a Worker Buffer at L3+")
         untyped_storage = getattr(tensor, "untyped_storage", None)
         st = None
         if callable(untyped_storage):
@@ -15664,74 +15786,23 @@ class Worker:
         else:
             base, nbytes = host_ptr_nbytes(tensor)
             byte_offset = 0
-        # Memoized per storage base so every view of one storage shares an identity and their
-        # dependencies key together — a real dependency between two views cannot then hide behind a
-        # differing offset, and the byte ranges tell the intersecting pairs from the disjoint ones
-        # under that one key. The allocator reuses addresses, though, so a hit whose size no
-        # longer matches is a *different* storage that happens to sit where the last one did: it must
-        # get a fresh identity, or the two would fuse into one node in the dependency graph.
-        handle = self._fork_tensor_handles.get(base)
-        if handle is not None and handle.nbytes != nbytes:
-            handle = None
-        if handle is None:
-            # Copy-on-write only bites when a fork stands between the writer and this process. An
-            # L2 leaf consumes its own args in-process, so any host tensor is writable there; at L3+
-            # the consumer is a forked child, and only a MAP_SHARED allocation carries its writes
-            # back. Measuring this rather than assuming it is what stops a plain tensor from being
-            # accepted as an OUTPUT and then silently losing every write in the child.
-            shared = self.level == 2 or bool(getattr(tensor, "is_shared", lambda: False)())
-            # The backend tag records whether a consumer's writes reach this process, which is what
-            # the FORK_COW rejection protects. At L2 the consumer IS this process, so they reach it
-            # trivially and FORK_COW's contract — a write splitting into a private copy the owner
-            # never sees — is the one that would be false; the tag therefore follows `shared`.
-            identity = self._burn_buffer_identity()
-            handle = wrap_fork_inherited(
-                base,
-                nbytes,
-                bytes(identity.owner_instance_id),
-                int(identity.buffer_id),
-                f"L{self.level}",
-                generation=int(identity.generation),
-                access=AccessMode.READWRITE if shared else AccessMode.READ,
-                backend_kind=BackendKind.FORK_SHM if shared else BackendKind.FORK_COW,
-            )
-            self._fork_tensor_handles[base] = handle
-        if (
-            self._config.get("num_sub_workers", 0)
-            and (self._use_default_l3_mpi or self._owned_mpi_launch is not None)
-            and handle.backend_kind == BackendKind.FORK_SHM
-            and handle.identity not in self._exec_sub_host_backings
-        ):
-            get_fd = getattr(st, "_get_shared_fd", None)
-            if nbytes and callable(get_fd):
-                with contextlib.suppress(RuntimeError, OSError):
-                    fd = get_fd()
-                    if isinstance(fd, int) and os.fstat(fd).st_size >= nbytes:
-                        backing = replace(
-                            handle,
-                            backend_kind=BackendKind.SHARED_FD_SLICE,
-                            body=struct.pack("<IIQ", os.getpid(), fd, 0),
-                        )
-                        self._exec_sub_host_backings[handle.identity] = (handle.to_descriptor(), backing, st)
-        return handle.tensor(shapes=tuple(shapes), dtype=dtype, strides=strides, byte_offset=byte_offset)
-
-    def _bind_exec_subworker_buffers(self, args: TaskArgs) -> TaskArgs:
-        if self._owned_mpi_launch is None:
-            return args
-        views = {}
-        for index in range(args.tensor_count()):
-            tensor = args.tensor(index)
-            descriptor = tensor.buffer
-            if descriptor.backend_kind not in (BackendKind.FORK_SHM, BackendKind.FORK_COW):
-                continue
-            entry = self._exec_sub_host_backings.get(descriptor.identity)
-            if entry is None or entry[0] != descriptor:
-                raise ValueError(
-                    "exec SubWorker requires a remappable Host Buffer or a shared CPU tensor "
-                    "with file descriptor backing"
+        with self._registry_lock:
+            handle = self._tensor_storage_handles.get(base)
+            # An allocator can reuse a former storage's address for a different extent.
+            if handle is None or handle.nbytes != nbytes:
+                identity = self._burn_buffer_identity()
+                handle = wrap_fork_inherited(
+                    base,
+                    nbytes,
+                    bytes(identity.owner_instance_id),
+                    int(identity.buffer_id),
+                    f"L{self.level}",
+                    generation=int(identity.generation),
+                    access=AccessMode.READWRITE,
+                    backend_kind=BackendKind.FORK_SHM,
                 )
-            views[index] = entry[1].tensor(tensor.shapes, tensor.dtype, tensor.strides, tensor.byte_offset)
-        return args._with_tensor_views(views) if views else args
+                self._tensor_storage_handles[base] = handle
+        return handle.tensor(shapes=tuple(shapes), dtype=dtype, strides=strides, byte_offset=byte_offset)
 
     def _reexport(self, source: BufferDescriptor) -> Buffer:
         """Re-export a received backing for forwarding (per-backing, memoized, no map).
@@ -15783,75 +15854,120 @@ class Worker:
             self._chip_import_registry.close()
             self._chip_import_registry = None
 
-    def release_buffer(self, buffer: Buffer) -> None:
-        """Close + unlink one owner Buffer, drop its registry entry, and tell every descendant to
-        drop its own cached import for the identity.
-
-        Rejects outright if any currently in-flight L3+ run (not yet past ``_cleanup_published``)
-        sent this identity as a NEXT_LEVEL or SUB Tensor arg, or any in-flight L2 direct-chip run
-        sent it — a Buffer never goes away while a dispatched task still names it. All three
-        dispatch paths retain: a SUB task maps the identity into a sub-worker process just as a
-        NEXT_LEVEL task maps it into a child, so unlinking the backing under either one faults the
-        consumer on a segment that no longer has a name.
-
-        The L3+ check takes ``_submit_mu`` first: a handle is visible in ``_accepted_run_handles``
-        before its orchestration callback (where ``touched_identities`` gets populated) has run, and
-        that callback is what ``_submit_mu`` already serializes graph construction against, so taking
-        it here means the check only ever runs between callbacks, never mid-callback with a
-        not-yet-complete touched set. ``_abandoned_run_handles`` is scanned in the same block and
-        without the ``_cleanup_published`` test: ``_publish_abandoned_run`` sets that flag and drops
-        the handle from the accepted set while the run itself stays retained until native teardown
-        drains it, so an abandoned run is exactly the case where the flag stops describing whether
-        the device is done with the backing. Such a buffer therefore stops being releasable through
-        this API for the Worker's remaining life, which strands nothing: ``close()`` reclaims it via
-        ``_release_all_buffers`` calling ``Buffer.close()`` directly.
-
-        The L2 check is independent (a separate run-id namespace with no callback to serialize
-        against — ``_chip_run_touched_identities`` is published under ``_registry_lock`` when the
-        submission is accepted, before it materializes anything, see ``_prepare_l2_args``), so the
-        two checks run sequentially rather than under one shared lock. Neither is checked once
-        ``buffer`` is already closed, matching ``Buffer.close()``'s own idempotency.
-
-        Owned Host backing has a second fence in ``Buffer.close``: acquisition and close
-        share its owner lock, so a first submission cannot register released storage. Busy
-        close leaves admission open. Live Python exports also prevent close before teardown.
-
-        The entry survives a failed close, so ``_release_all_buffers`` can retry it. Import-cache
-        invalidation happens only after close succeeds. Once exports and native registrations
-        retire, unlink is attempted even if local shm close fails. The surviving owner entry
-        retains that mapping for cleanup retry; an already successful unlink is not repeated.
-
-        The slot is dropped only when it still holds *this* buffer: a buffer_id minted elsewhere can
-        collide with a registry key, and evicting the live entry it names would strand that
-        backing."""
-        _check_domain_initializer_context(self, "Worker.release_buffer")
-        if not buffer.closed:
-            # Exclusive, not shared: `shared()` would already exclude admission and so
-            # satisfy the "never mid-callback" argument above, but this keeps the
-            # ordering identical to the plain lock this used to be, and buffer release
-            # is not on a hot path, so there is nothing to win by weakening it.
-            with self._submit_mu.exclusive(), self._hierarchical_start_cv:
-                for handle in self._accepted_run_handles:
-                    if not handle._cleanup_published and buffer.identity in handle._resources.touched_identities:
-                        raise RuntimeError(f"release_buffer: {buffer.identity} is still referenced by an in-flight run")
-                for handle in self._abandoned_run_handles:
-                    if buffer.identity in handle._resources.touched_identities:
-                        raise RuntimeError(
-                            f"release_buffer: {buffer.identity} is still referenced by an abandoned run "
-                            f"whose native teardown has not completed"
-                        )
-            with self._registry_lock:
-                for touched in self._chip_run_touched_identities.values():
-                    if buffer.identity in touched:
-                        raise RuntimeError(
-                            f"release_buffer: {buffer.identity} is still referenced by an in-flight L2 run"
-                        )
-        buffer.close()
-        self._release_import_recursive(buffer.identity)
+    def _lookup_torch_buffer(self, identity: CanonicalIdentity) -> _TorchBuffer | None:
         with self._registry_lock:
-            buffer_id = int(buffer.identity.buffer_id)
-            if self._buffers.get(buffer_id) is buffer:
-                del self._buffers[buffer_id]
+            owner = self._buffers.get(int(identity.buffer_id))
+            if isinstance(owner, _TorchBuffer) and owner.registered_descriptor.identity == identity:
+                return owner
+        return None
+
+    def _retire_torch_buffer(self, buffer: _TorchBuffer, *, initialized: bool) -> None:
+        identity = buffer.registered_descriptor.identity
+        if initialized:
+            assert self._worker is not None
+            digest = _pack_identity_wire(identity)
+            if buffer._pending_release is None:
+                children = {("NEXT_LEVEL", rank) for rank in range(len(self._chip_shms))}
+                children.update(("SUB", rank) for rank in range(len(self._sub_shms)))
+                buffer._pending_release = children
+                results = self._broadcast_py_control_results(
+                    [WorkerType.NEXT_LEVEL, WorkerType.SUB], _CTRL_IMPORT_RELEASE, digest=digest
+                )
+            else:
+                results = [
+                    self._worker.control_digest_only(
+                        getattr(WorkerType, kind),
+                        rank,
+                        _CTRL_IMPORT_RELEASE,
+                        digest,
+                        timeout_s=self._py_control_timeout_s,
+                    )
+                    for kind, rank in sorted(buffer._pending_release)
+                ]
+            for result in results:
+                if result.ok:
+                    buffer._pending_release.discard((result.worker_type, result.worker_id))
+            if buffer._pending_release:
+                errors = self._control_errors(results)
+                detail = errors[0] if errors else "missing release acknowledgement"
+                raise RuntimeError(
+                    f"release_buffer: release unconfirmed on {sorted(buffer._pending_release)}: {detail}"
+                )
+        buffer.drop_storage()
+        self._reexport_by_source.pop(identity, None)
+        with self._registry_lock:
+            del self._buffers[int(identity.buffer_id)]
+            del self._tensor_storage_handles[buffer.storage_base]
+
+    def _check_buffer_unused_locked(self, identity: CanonicalIdentity) -> None:
+        # The submit lock covers L3 graph construction. L2 publishes its use
+        # under the registry lock before materializing its arguments.
+        for handle in self._abandoned_run_handles:
+            if identity in handle._resources.touched_identities:
+                raise RuntimeError(f"release_buffer: {identity} is still referenced by an abandoned run")
+        for handle in self._accepted_run_handles:
+            if not handle._cleanup_published and identity in handle._resources.touched_identities:
+                raise RuntimeError(f"release_buffer: {identity} is still referenced by an in-flight run")
+        if any(identity in touched for touched in self._chip_run_touched_identities.values()):
+            raise RuntimeError(f"release_buffer: {identity} is still referenced by an in-flight L2 run")
+
+    def release_buffer(self, buffer: Buffer) -> None:
+        """Release an idle Buffer. An in-flight use raises and leaves the Buffer usable.
+
+        Wait for the using runs before retrying. For a managed Torch Buffer,
+        every inheriting child must acknowledge release before the parent drops
+        its storage reference. Retry an unconfirmed release with the same Buffer.
+        """
+        _check_domain_initializer_context(self, "Worker.release_buffer")
+        if _callback_frame_for(self) is not None:
+            raise RuntimeError("release_buffer must run outside an orchestration callback")
+        managed = isinstance(buffer, _TorchBuffer)
+        identity = buffer.registered_descriptor.identity if managed else buffer.identity
+        if managed:
+            if bytes(identity.owner_instance_id) != self._owner_instance_id:
+                raise ValueError("release_buffer: Torch buffer belongs to a different worker")
+        elif buffer.backend_kind == BackendKind.FORK_TORCH or self._lookup_torch_buffer(identity) is not None:
+            raise ValueError("release_buffer requires the original registered Torch buffer")
+
+        with buffer._release_lock:
+            if managed:
+                with self._hierarchical_start_cv:
+                    with self._registry_lock:
+                        owner = self._buffers.get(int(identity.buffer_id))
+                    if owner is not buffer and not (owner is None and buffer.closed):
+                        raise ValueError("release_buffer requires the original registered Torch buffer")
+                    if self._lifecycle is _Lifecycle.NEW:
+                        if not buffer.closed:
+                            self._retire_torch_buffer(buffer, initialized=False)
+                        return
+            lease = (
+                self._operation_lease("release_buffer", allow_continuation=True)
+                if managed
+                else contextlib.nullcontext()
+            )
+            with lease:
+                if managed and buffer.closed:
+                    return
+                with self._submit_mu.exclusive(), self._hierarchical_start_cv, self._registry_lock:
+                    if not buffer.closed:
+                        self._check_buffer_unused_locked(identity)
+                    self._retiring_buffer_ids.add(identity)
+                try:
+                    if managed:
+                        with buffer._host_lock:
+                            buffer.check_no_exports()
+                            self._retire_torch_buffer(buffer, initialized=True)
+                    else:
+                        buffer.close()
+                        self._release_import_recursive(identity)
+                        with self._registry_lock:
+                            buffer_id = int(identity.buffer_id)
+                            if self._buffers.get(buffer_id) is buffer:
+                                del self._buffers[buffer_id]
+                finally:
+                    if not managed or buffer.closed or buffer._pending_release is None:
+                        with self._registry_lock:
+                            self._retiring_buffer_ids.discard(identity)
 
     def teardown_reports(self) -> dict[int, TeardownReport]:
         """What each reaped chip child observed about its own device teardown.
@@ -15889,12 +16005,17 @@ class Worker:
         errors: list[BaseException] = []
         for buffer_id, buffer in entries:
             try:
-                buffer.close()
+                if isinstance(buffer, _TorchBuffer):
+                    buffer.drop_storage()
+                else:
+                    buffer.close()
             except BaseException as exc:  # noqa: BLE001
                 errors.append(exc)
                 continue
             with self._registry_lock:
                 self._buffers.pop(buffer_id, None)
+                if isinstance(buffer, _TorchBuffer) and self._tensor_storage_handles.get(buffer.storage_base) is buffer:
+                    del self._tensor_storage_handles[buffer.storage_base]
         if errors:
             raise errors[0]
 
@@ -16484,6 +16605,7 @@ class Worker:
                 reservation.enter_context(self._child_prov_worker_lock(0))
                 reservation.enter_context(self._child_prov_lock)
             with self._registry_lock:
+                self._check_buffer_admission_locked(args._owned_host_descriptors(self._owner_instance_id), touched)
                 if original_handle is not None:
                     # Slots are reusable; the original live handle, not slot presence,
                     # identifies the callable protected by this reservation.
@@ -17169,6 +17291,7 @@ class Worker:
         return (
             self._has_native_tree()
             or self._comm_generation is not None
+            or bool(self._buffers)
             or bool(self._sub_pids or self._chip_pids or self._next_level_pids)
             or bool(self._sub_shms or self._chip_shms or self._next_level_shms)
             or any(group.process is not None or group.ready_dir is not None for group in self._mpi_l3_groups)
@@ -17199,6 +17322,8 @@ class Worker:
         n_instances = len(self._region_instance_registry._instances)
         if n_instances:
             parts.append(f"{n_instances} region instance(s)")
+        if self._buffers:
+            parts.append(f"{len(self._buffers)} owner buffer(s)")
         if self._live_domains:
             parts.append(f"{len(self._live_domains)} comm domain(s)")
         if self._live_global_domains:
@@ -17601,7 +17726,7 @@ class Worker:
                 self._framework_observation_roots,
                 self._active_remote_slot_refs,
                 self._pending_remote_import_release_states,
-                self._fork_tensor_handles,
+                self._tensor_storage_handles,
                 self._reexport_by_source,
                 self._chip_import_registry is not None,
                 self._worker_host_mapped_cleanup_error is not None,
@@ -18054,8 +18179,7 @@ class Worker:
             ("remote", "active remote slot references", self._release_active_remote_slot_refs),
             ("remote", "pending remote frees", self._flush_pending_remote_frees),
             ("buffer", "all owner Buffers", self._release_all_buffers),
-            ("buffer", "fork-inherited tensor buffers", self._fork_tensor_handles.clear),
-            ("buffer", "exec SubWorker host backings", self._exec_sub_host_backings.clear),
+            ("buffer", "tensor storage handles", self._tensor_storage_handles.clear),
             ("buffer", "re-exported forwarding handles", self._reexport_by_source.clear),
             ("buffer", "chip import registry", self._close_chip_import_registry),
         ):

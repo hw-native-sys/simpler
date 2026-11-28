@@ -503,6 +503,9 @@ def test_actual_child_submit_maps_before_native_admission_and_preserves_proofs(g
     activate = next(
         node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef) and node.name == "activate_run"
     )
+    release_host_uses = next(
+        node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef) and node.name == "release_host_uses"
+    )
     child = group.children[0]
     args = args_for(group.native)
     group.parent.acquire(1, args, 0)
@@ -545,6 +548,9 @@ def test_actual_child_submit_maps_before_native_admission_and_preserves_proofs(g
     namespace.update(
         _StagedRun=SimpleNamespace,
         import_registry=group.imports[0],
+        torch_buffers=None,
+        torch_uses={},
+        tracks_host_uses=True,
         registry={1: SimpleNamespace(sig_count=1, sig=lambda _index: worker_module.ArgDirection.IN)},
         cw=SimpleNamespace(_submit_chip_run_materialized=native),
         _mailbox_load_i32=Mock(return_value=0),
@@ -554,7 +560,8 @@ def test_actual_child_submit_maps_before_native_admission_and_preserves_proofs(g
     )
     if outcome == "materialization-failed":
         namespace["_materialize_chip_task_args"] = Mock(side_effect=ValueError("materialization failed"))
-    exec(compile(ast.Module(body=[helper, activate], type_ignores=[]), "<actual-child-submit>", "exec"), namespace)
+    module = ast.Module(body=[release_host_uses, helper, activate], type_ignores=[])
+    exec(compile(module, "<actual-child-submit>", "exec"), namespace)
     if outcome == "accepted":
         namespace["submit_run"](staged)
     else:

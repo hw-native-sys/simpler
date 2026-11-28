@@ -27,6 +27,7 @@ from simpler.task_interface import CallConfig, CommBufferSpec, DataType, TaskArg
 from simpler.worker import Worker
 
 from simpler_setup.scene_test import _bound_host_logs, _pto_isa_compile_cache_token, compile_chip_callable_spec
+from simpler_setup.torch_interop import empty_shared_tensor
 
 HERE = Path(__file__).resolve().parent
 CONDITION_LIMIT = 64
@@ -229,9 +230,9 @@ class CounterRunner:
         self.capacity_waiters = 256 if case.scenario == Scenario.PROGRESS else case.waiters
         self.slots = case.instances * self.capacity_waiters * case.blocks * 3
         rows = self.slots + case.instances * self.capacity_waiters + 2 * case.instances
-        self.records = torch.zeros((rows, OBSERVATION_WORDS), dtype=torch.int64).share_memory_()
-        self.output = torch.full((self.slots, PAYLOAD_WORDS), POISON, dtype=torch.int32).share_memory_()
-        self.control = torch.zeros((case.instances, CONTROL_CELLS, CONTROL_STRIDE), dtype=torch.int64).share_memory_()
+        self.records = empty_shared_tensor((rows, OBSERVATION_WORDS), torch.int64).zero_()
+        self.output = empty_shared_tensor((self.slots, PAYLOAD_WORDS), torch.int32).fill_(POISON)
+        self.control = empty_shared_tensor((case.instances, CONTROL_CELLS, CONTROL_STRIDE), torch.int64).zero_()
         self.initial_signals = torch.full(
             (self.slots * CONDITIONS_PER_EXECUTION, SIGNAL_STRIDE), POISON, dtype=torch.int32
         ).share_memory_()
@@ -244,6 +245,14 @@ class CounterRunner:
         self.domain = None
         self.callable_handle = self.worker.register(self.compiled)
         try:
+            self.host_args = [
+                self.worker.create_buffer(tensor).tensor(tensor.shape, dtype)
+                for tensor, dtype in (
+                    (self.records, DataType.INT64),
+                    (self.output, DataType.INT32),
+                    (self.control, DataType.INT64),
+                )
+            ]
             self.worker.init()
             self.signal_staging = self.worker.create_buffer(self.initial_signals.nbytes)
             self.payload_staging = self.worker.create_buffer(self.initial_payload.nbytes)
@@ -259,12 +268,8 @@ class CounterRunner:
         args.add_tensor(
             domain.buffers["payload"].tensor(tuple(self.initial_payload.shape), DataType.INT32), TensorArgType.INOUT
         )
-        for tensor, dtype in (
-            (self.records, DataType.INT64),
-            (self.output, DataType.INT32),
-            (self.control, DataType.INT64),
-        ):
-            args.add_tensor(self.worker.make_tensor_arg(tensor, tuple(tensor.shape), dtype), TensorArgType.INOUT)
+        for tensor in self.host_args:
+            args.add_tensor(tensor, TensorArgType.INOUT)
         for value in (
             case.scenario,
             case.conditions,
@@ -420,8 +425,8 @@ def run_sdma(platform: str, devices: list[int], directory: Path, elements: int):
         ((torch.arange(allocated, dtype=torch.float32) % 251) + (rank + 1) * 1000).share_memory_() for rank in range(2)
     ]
     initial = [torch.full((allocated,), -999.0, dtype=torch.float32).share_memory_() for _ in range(2)]
-    results = [torch.full((allocated,), -999.0, dtype=torch.float32).share_memory_() for _ in range(2)]
-    metadata = [torch.zeros(256, dtype=torch.int64).share_memory_() for _ in range(2)]
+    results = [empty_shared_tensor((allocated,), torch.float32).fill_(-999.0) for _ in range(2)]
+    metadata = [empty_shared_tensor((256,), torch.int64).zero_() for _ in range(2)]
     worker = Worker(
         level=3,
         platform=platform,
@@ -430,6 +435,8 @@ def run_sdma(platform: str, devices: list[int], directory: Path, elements: int):
         num_sub_workers=0,
     )
     callable_handle = worker.register(compiled)
+    result_args = [worker.create_buffer(t).tensor(t.shape, DataType.FLOAT32) for t in results]
+    metadata_args = [worker.create_buffer(t).tensor(t.shape, DataType.INT64) for t in metadata]
     worker.init()
     source_staging = [worker.create_buffer(allocated * 4) for _ in range(2)]
     destination_staging = [worker.create_buffer(allocated * 4) for _ in range(2)]
@@ -463,8 +470,8 @@ def run_sdma(platform: str, devices: list[int], directory: Path, elements: int):
             args.add_tensor(
                 domain[rank].buffers["destination"].tensor((allocated,), DataType.FLOAT32), TensorArgType.INOUT
             )
-            args.add_tensor(worker.make_tensor_arg(results[rank], (allocated,), DataType.FLOAT32), TensorArgType.INOUT)
-            args.add_tensor(worker.make_tensor_arg(metadata[rank], (256,), DataType.INT64), TensorArgType.INOUT)
+            args.add_tensor(result_args[rank], TensorArgType.INOUT)
+            args.add_tensor(metadata_args[rank], TensorArgType.INOUT)
             args.add_scalar(domain[rank].device_ctx)
             args.add_scalar(elements)
             rank_config = CallConfig()
