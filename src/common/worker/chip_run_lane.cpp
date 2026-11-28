@@ -1602,10 +1602,12 @@ ChipRun ChipRunLane::submit(
         throw RunPreparationRefused("chip run lane pipeline lease generation is stale");
     }
     for (const auto &candidate : state_->fifo) {
-        if ((run_id != 0 && candidate->run_id == run_id) ||
-            (dispatch_id != 0 && candidate->dispatch_id == dispatch_id)) {
-            throw RunPreparationRefused("chip run lane received a duplicate run or dispatch identity");
-        }
+        // A parent run can dispatch multiple tasks to this endpoint. Its
+        // dispatch ID identifies each task; the run ID groups those tasks.
+        const bool has_dispatch_ids = dispatch_id != 0 && candidate->dispatch_id != 0;
+        const bool duplicate =
+            has_dispatch_ids ? candidate->dispatch_id == dispatch_id : run_id != 0 && candidate->run_id == run_id;
+        if (duplicate) throw RunPreparationRefused("chip run lane received a duplicate run or dispatch identity");
         if (!ChipRunLaneState::external_only(*candidate) && candidate->lease.slot_id == lease.slot_id) {
             throw RunPreparationRefused("chip run lane pipeline slot is already occupied");
         }
