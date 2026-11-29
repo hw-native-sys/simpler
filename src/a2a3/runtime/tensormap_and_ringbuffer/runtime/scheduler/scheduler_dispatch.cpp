@@ -939,11 +939,16 @@ int32_t SchedulerContext::try_early_dispatch(
 // =============================================================================
 
 int32_t SchedulerContext::resolve_and_dispatch(Runtime *runtime, int32_t thread_idx) {
-    if (cpu7::eligible.load(std::memory_order_relaxed)) return resolve_and_dispatch_impl<true>(runtime, thread_idx);
-    return resolve_and_dispatch_impl<false>(runtime, thread_idx);
+    const bool eligible = cpu7::eligible.load(std::memory_order_relaxed);
+    if (cpu7::instrumented(cpu7::mode)) {
+        if (eligible) return resolve_and_dispatch_impl<true, true>(runtime, thread_idx);
+        return resolve_and_dispatch_impl<false, true>(runtime, thread_idx);
+    }
+    if (eligible) return resolve_and_dispatch_impl<true, false>(runtime, thread_idx);
+    return resolve_and_dispatch_impl<false, false>(runtime, thread_idx);
 }
 
-template <bool Observe>
+template <bool Observe, bool Probe>
 int32_t SchedulerContext::resolve_and_dispatch_impl(Runtime *runtime, int32_t thread_idx) {
     always_assert(sched_ != nullptr);
     CoreTracker &tracker = core_trackers_[thread_idx];
@@ -958,6 +963,7 @@ int32_t SchedulerContext::resolve_and_dispatch_impl(Runtime *runtime, int32_t th
     [[maybe_unused]] uint64_t generation = 0;
     [[maybe_unused]] unsigned rounds = 0;
     [[maybe_unused]] bool force_full = false;
+    uint64_t reads = 0, hint_reads = 0, full_scans = 0;
     if constexpr (Observe) {
         generation = cpu7::observer.generation();
         if (tracker.core_num() == cpu7::cores_per_owner) {
@@ -1118,20 +1124,22 @@ int32_t SchedulerContext::resolve_and_dispatch_impl(Runtime *runtime, int32_t th
         int32_t completed_this_turn = 0;
 
         bool try_completed = tracker.has_any_running_cores();
-        uint32_t skip = 0;
+        uint32_t skip = 0, hints = 0;
         if (try_completed) {
             if constexpr (Observe) {
                 if (cpu7::observer.active(generation)) {
-                    const uint32_t hints = cpu7::observer.take(thread_idx);
+                    hints = cpu7::observer.take(thread_idx);
                     const bool full = (++rounds % 4u == 0) || force_full || stall_warning_reported ||
                                       drain_state_.sync_start_pending.load(std::memory_order_acquire) != 0;
                     if (!full) skip = cpu7::watched_mask & ~hints;
+                    else hints = 0;
                 }
                 force_full = false;
             }
-            check_running_cores_for_completion<Observe>(
+            if constexpr (Probe) full_scans += skip == 0 && hints == 0;
+            check_running_cores_for_completion<Observe, Probe>(
                 thread_idx, hank, completed_this_turn, cur_thread_completed, made_progress,
-                deferred_release_slot_states, deferred_release_count, skip
+                deferred_release_slot_states, deferred_release_count, skip, hints, reads, hint_reads
             );
         }
         if (completed_this_turn > 0) {
@@ -1650,5 +1658,12 @@ int32_t SchedulerContext::resolve_and_dispatch_impl(Runtime *runtime, int32_t th
     }
 #endif
 
+    if constexpr (Probe) {
+        if (thread_idx < cpu7::owners) {
+            cpu7::probe.owner_reads[thread_idx] = reads;
+            cpu7::probe.hint_reads[thread_idx] = hint_reads;
+            cpu7::probe.full_scans[thread_idx] = full_scans;
+        }
+    }
     return timeout_rc != 0 ? timeout_rc : cur_thread_completed;
 }

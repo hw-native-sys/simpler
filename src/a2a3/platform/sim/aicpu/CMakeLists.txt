@@ -70,6 +70,11 @@ endif()
 
 # Create shared library (host-compatible for dlopen)
 add_library(aicpu_kernel SHARED ${AICPU_SOURCES})
+# A fixture requesting a synthetic 24-cluster topology must pass this
+# compile definition to the host and AICPU simulator builds together.
+if(SIMPLER_CPU7_TEST_TOPOLOGY)
+    target_compile_definitions(aicpu_kernel PRIVATE SIMPLER_CPU7_TEST_TOPOLOGY)
+endif()
 include("${SIMPLER_CMAKE_DIR}/profiling_config.cmake")
 simpler_configure_profiling(aicpu_kernel)
 

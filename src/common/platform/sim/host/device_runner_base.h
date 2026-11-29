@@ -85,7 +85,11 @@ struct HostApi;  // common/host_api.h — fwd-declared to keep task_interface he
 // CallConfig exposes no block_dim knob, so this is what a sim run takes.
 // Onboard is unaffected — it auto-resolves from the real per-stream core
 // limits.
+#ifdef SIMPLER_CPU7_TEST_TOPOLOGY
+constexpr int SIM_AUTO_BLOCKDIM = 24;
+#else
 constexpr int SIM_AUTO_BLOCKDIM = 8;
+#endif
 
 class SimDeviceRunnerBase {
 public:

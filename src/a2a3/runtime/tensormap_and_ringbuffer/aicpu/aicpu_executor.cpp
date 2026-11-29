@@ -31,6 +31,7 @@
 #include "aicpu/orch_so_file.h"
 #include "aicpu/platform_entry_args.h"
 #include "common/cpu7_device.h"
+#include "aicpu/cache_maintenance.h"
 #include "entry_cache_maintenance.h"
 #include "callable_protocol.h"
 #include "common/kernel_args.h"
@@ -368,10 +369,16 @@ AicpuExecutor::init(Runtime *runtime, EntryArgsPreparation &entry_args_preparati
         aicpu_thread_num_ = nthreads;
         sched_thread_num_ = nthreads - 1;
         serial_orch_sched_ = runtime->dev.serial_orch_sched;
+        cpu7::mode = mode;
         const bool observe = cpu7::requested(mode) && confirmed && nthreads == cpu7::owners + 1 &&
                              runtime->get_worker_count() == cpu7::owners * cpu7::cores_per_owner && !serial_orch_sched_;
         if (observe) cpu7::observer.begin();
         cpu7::eligible.store(observe, std::memory_order_relaxed);
+        if (cpu7::instrumented(mode)) {
+            cpu7::probe = {};
+            cpu7::probe.mode = static_cast<uint64_t>(mode);
+            cpu7::probe.topology = confirmed;
+        }
 
         hs_arrived_.store(0, std::memory_order_relaxed);
 #if SIMPLER_DFX
@@ -1058,8 +1065,21 @@ int32_t AicpuExecutor::run(Runtime *runtime, EntryArgsPreparation entry_args_pre
     // Orchestrator check
     if (thread_idx >= sched_thread_num_) {
         run_rc = run_orchestration(runtime, thread_idx, entry_args_preparation);
+        if (cpu7::instrumented(cpu7::mode)) cpu7::probe.orch_end = get_sys_cnt_aicpu();
         if (run_rc == 0 && cpu7::eligible.load(std::memory_order_relaxed) && !sched_ctx_.is_completed()) {
-            cpu7::observer.observe(cpu7::observer.generation(), reg_load_acquire);
+            const auto generation = cpu7::observer.generation();
+            if (cpu7::instrumented(cpu7::mode)) {
+                auto &p = cpu7::probe;
+                cpu7::observer.observe<true>(
+                    generation, cpu7::mode, reg_load_acquire, get_sys_cnt_aicpu, p.open, p.quiet, p.helper_reads,
+                    p.changes
+                );
+            } else {
+                uint64_t unused{};
+                cpu7::observer.observe<false>(
+                    generation, cpu7::mode, reg_load_acquire, get_sys_cnt_aicpu, unused, unused, unused, unused
+                );
+            }
         }
         if (run_rc != 0) {
             // This thread submitted nothing the scheduler could run, so it has
@@ -1127,6 +1147,25 @@ int32_t AicpuExecutor::run(Runtime *runtime, EntryArgsPreparation entry_args_pre
         // the run's final state can be read. Deciding the record here and
         // committing it after teardown is what keeps a teardown fault from
         // landing behind an already-published success.
+        if (cpu7::instrumented(cpu7::mode)) {
+            auto &p = cpu7::probe;
+            p.epoch = get_platform_run_result_epoch();
+#ifdef SIMPLER_CPU7_TEST_TOPOLOGY
+            std::fprintf(
+                stderr, "cpu7 mode=%llu orch=%llu open=%llu quiet=%llu helper=%llu owners=%llu,%llu,%llu\n",
+                static_cast<unsigned long long>(p.mode), static_cast<unsigned long long>(p.orch_end),
+                static_cast<unsigned long long>(p.open), static_cast<unsigned long long>(p.quiet),
+                static_cast<unsigned long long>(p.helper_reads), static_cast<unsigned long long>(p.owner_reads[0]),
+                static_cast<unsigned long long>(p.owner_reads[1]), static_cast<unsigned long long>(p.owner_reads[2])
+            );
+#else
+            if (auto base = get_platform_phase_base()) {
+                auto *target = reinterpret_cast<cpu7::Probe *>(base + cpu7::probe_offset);
+                std::memcpy(target, &p, sizeof(p));
+                cache_flush_range(target, sizeof(p));
+            }
+#endif
+        }
         snapshot_run_terminal(runtime);
         aicpu_publish_task_timing_tail_usage(aicpu_thread_num_);
         // Destroy the runtime context. sm_handle / rt are recreated every run so we
@@ -1360,5 +1399,12 @@ int32_t aicpu_execute_with_observer(Runtime *runtime, cpu7::Mode mode, bool conf
 }
 
 extern "C" int32_t aicpu_execute(Runtime *runtime) {
+#ifdef SIMPLER_CPU7_TEST_TOPOLOGY
+    const char *arg = std::getenv("SIMPLER_CPU7_TEST_MODE");
+    const int mode = arg ? std::atoi(arg) : 0;
+    if (mode < 0 || mode > 5) return -1;
+    return aicpu_execute_with_observer(runtime, static_cast<cpu7::Mode>(mode), true);
+#else
     return aicpu_execute_with_observer(runtime, cpu7::Mode::Off, false);
+#endif
 }

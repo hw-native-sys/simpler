@@ -12,8 +12,12 @@
 #pragma once
 #include "aicpu/platform_aicpu_affinity.h"
 #include "cpu7_observer.h"
+#include "cpu7_probe.h"
 
 namespace cpu7 {
+[[gnu::visibility("hidden")]] inline Mode mode = Mode::Off;
+[[gnu::visibility("hidden")]] inline Probe probe{};
+
 // Each loaded executor owns its observer and publishes eligibility at startup.
 [[gnu::visibility("hidden")]] inline Observer observer;
 [[gnu::visibility("hidden")]] inline std::atomic<bool> eligible{false};

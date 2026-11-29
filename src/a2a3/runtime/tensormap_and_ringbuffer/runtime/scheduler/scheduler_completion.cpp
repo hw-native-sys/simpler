@@ -333,13 +333,16 @@ void SchedulerContext::clear_running_slot(CoreExecState &core) {
     core.running_reg_task_id = AICPU_TASK_INVALID;
 }
 
-template <bool Observe>
+template <bool Observe, bool Probe>
 void SchedulerContext::check_running_cores_for_completion(
     int32_t thread_idx, Handshake *hank, int32_t &completed_this_turn, int32_t &cur_thread_completed,
     bool &made_progress, ChipTaskSlotState *deferred_release_slot_states[], int32_t &deferred_release_count,
-    uint32_t skip
+    uint32_t skip, uint32_t hints, uint64_t &reads, uint64_t &hint_reads
 ) {
     (void)skip;
+    (void)hints;
+    (void)reads;
+    (void)hint_reads;
 #if SIMPLER_SCHED_PROFILING
     auto &chip_swimlane = sched_chip_swimlane_[thread_idx];
 #endif
@@ -376,6 +379,10 @@ void SchedulerContext::check_running_cores_for_completion(
         // pairs with the AICore's release store of the FIN (without it the sim
         // poll races the FIN publish and can miss it); on hardware it is the
         // same plain volatile load the bare deref used to be.
+        if constexpr (Probe) {
+            ++reads;
+            if constexpr (Observe) hint_reads += ((uint32_t{1} << bit_pos) & hints) != 0;
+        }
         uint64_t reg_val = static_cast<uint64_t>(reg_load_acquire(core.cond_ptr));
         // ARM64 allows Device-nGnRnE -> Normal-cacheable load reorder; the
         // rmb() pins any AICore-published cacheable reads downstream of the
@@ -531,11 +538,21 @@ void SchedulerContext::check_running_cores_for_completion(
 }
 
 // =============================================================================
-template void SchedulerContext::check_running_cores_for_completion<false>(
-    int32_t, Handshake *, int32_t &, int32_t &, bool &, ChipTaskSlotState *[], int32_t &, uint32_t
+template void SchedulerContext::check_running_cores_for_completion<false, false>(
+    int32_t, Handshake *, int32_t &, int32_t &, bool &, ChipTaskSlotState *[], int32_t &, uint32_t, uint32_t,
+    uint64_t &, uint64_t &
 );
-template void SchedulerContext::check_running_cores_for_completion<true>(
-    int32_t, Handshake *, int32_t &, int32_t &, bool &, ChipTaskSlotState *[], int32_t &, uint32_t
+template void SchedulerContext::check_running_cores_for_completion<false, true>(
+    int32_t, Handshake *, int32_t &, int32_t &, bool &, ChipTaskSlotState *[], int32_t &, uint32_t, uint32_t,
+    uint64_t &, uint64_t &
+);
+template void SchedulerContext::check_running_cores_for_completion<true, false>(
+    int32_t, Handshake *, int32_t &, int32_t &, bool &, ChipTaskSlotState *[], int32_t &, uint32_t, uint32_t,
+    uint64_t &, uint64_t &
+);
+template void SchedulerContext::check_running_cores_for_completion<true, true>(
+    int32_t, Handshake *, int32_t &, int32_t &, bool &, ChipTaskSlotState *[], int32_t &, uint32_t, uint32_t,
+    uint64_t &, uint64_t &
 );
 
 // sync_start drain protocol

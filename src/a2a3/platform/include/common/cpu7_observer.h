@@ -24,8 +24,10 @@ constexpr int first_offset = cores_per_owner - watched_per_owner;
 constexpr uint32_t watched_mask = ((uint32_t{1} << watched_per_owner) - 1) << first_offset;
 
 enum class Phase : uint64_t { Off, Active, Stopping, Quiet };
-enum class Mode { Off, On };
-constexpr bool requested(Mode mode) { return mode == Mode::On; }
+enum class Mode { Off, On, ProbeOff, ProbeOn, DropHints, FalseHints };
+
+constexpr bool requested(Mode mode) { return mode != Mode::Off && mode != Mode::ProbeOff; }
+constexpr bool instrumented(Mode mode) { return mode != Mode::Off && mode != Mode::On; }
 
 // This object lives in the AICPU DSO with the existing single-run executor.
 // Only the leader resets it, after the previous launch's terminal teardown.
@@ -83,15 +85,21 @@ public:
         }
     }
 
-    template <typename Read>
-    void observe(uint64_t generation, Read read) {
+    template <bool Probe, typename Read, typename Clock>
+    void observe(
+        uint64_t generation, Mode mode, Read read, Clock clock, uint64_t &open_tick, uint64_t &quiet_tick,
+        uint64_t &reads, uint64_t &changes
+    ) {
         if (!open(generation)) return;
+        (void)clock;
+        if constexpr (Probe) open_tick = clock();
         std::array<std::array<uint32_t, watched_per_owner>, owners> previous{};
         std::array<uint32_t, owners> observed{};
         do {
             for (unsigned owner = 0; owner < owners; ++owner) {
                 for (unsigned offset = 0; offset < watched_per_owner; ++offset) {
                     if (!active(generation)) {
+                        if constexpr (Probe) quiet_tick = clock();
                         lifecycle_.store(generation | value(Phase::Quiet), std::memory_order_release);
                         return;
                     }
@@ -99,9 +107,18 @@ public:
                     const uint32_t raw = read(slot.conds[offset]);
                     const uint32_t seen = uint32_t{1} << offset;
                     const bool changed = !(observed[owner] & seen) || raw != previous[owner][offset];
+                    if constexpr (Probe) {
+                        ++reads;
+                        changes += changed;
+                    }
                     observed[owner] |= seen;
                     previous[owner][offset] = raw;
-                    if (changed) slot.hints.fetch_or(seen << first_offset, std::memory_order_release);
+                    bool publish = changed;
+                    if constexpr (Probe) publish = publish && mode != Mode::DropHints;
+                    if (publish) slot.hints.fetch_or(seen << first_offset, std::memory_order_release);
+                }
+                if constexpr (Probe) {
+                    if (mode == Mode::FalseHints) slots_[owner].hints.fetch_or(watched_mask, std::memory_order_release);
                 }
             }
         } while (true);

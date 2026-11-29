@@ -206,6 +206,12 @@ extern "C" __attribute__((visibility("default"))) int simpler_aicpu_exec(void *a
 extern "C" __attribute__((visibility("default"))) int simpler_aicpu_exec_cpu7(void *arg) {
     return exec_with_observer(arg, cpu7::Mode::On);
 }
+extern "C" __attribute__((visibility("default"))) int simpler_aicpu_exec_probe(void *arg) {
+    return exec_with_observer(arg, cpu7::Mode::ProbeOff);
+}
+extern "C" __attribute__((visibility("default"))) int simpler_aicpu_exec_cpu7_probe(void *arg) {
+    return exec_with_observer(arg, cpu7::Mode::ProbeOn);
+}
 
 /**
  * AICPU per-device init entry point.

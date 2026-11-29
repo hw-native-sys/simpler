@@ -768,7 +768,13 @@ LaunchTransactionResult DeviceRunner::launch_run(PreparedExecution &prepared, La
         return std::strcmp(SIMPLER_RUNTIME_NAME, "tensormap_and_ringbuffer") == 0 && setting != nullptr &&
                std::strcmp(setting, "1") == 0;
     }();
-    const char *entry = use_observer ? "simpler_aicpu_exec_cpu7" : host::KernelNames::RunName;
+    static const bool collect_probe = [] {
+        const char *path = std::getenv("SIMPLER_AICPU_CPU7_PROBE");
+        return std::strcmp(SIMPLER_RUNTIME_NAME, "tensormap_and_ringbuffer") == 0 && path != nullptr && *path != '\0';
+    }();
+    const bool probe = collect_probe && prepared.kernel_args.args.device_wall_data_base != 0;
+    const char *entry = probe ? (use_observer ? "simpler_aicpu_exec_cpu7_probe" : "simpler_aicpu_exec_probe") :
+                                (use_observer ? "simpler_aicpu_exec_cpu7" : host::KernelNames::RunName);
     Runtime &runtime = *prepared.runtime;
     const int num_aicore = prepared.num_aicore;
     const int launch_aicpu_num = prepared.launch_aicpu_num;
