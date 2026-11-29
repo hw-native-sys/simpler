@@ -30,11 +30,10 @@ _GATE = r"""
 #include <chrono>
 #include <condition_variable>
 #include <mutex>
-#include <stdexcept>
 namespace {
 std::mutex mutex;
 std::condition_variable changed;
-bool entered = false, released = false, fail_on_release = false;
+bool entered = false, released = false;
 unsigned mask = 0;
 }
 extern "C" void HOOK(int block){
@@ -43,7 +42,6 @@ extern "C" void HOOK(int block){
     entered=true;
     changed.notify_all();
     changed.wait(lock,[]{return released;});
-    if (fail_on_release) throw std::runtime_error("injected SharedTile producer failure");
  }
  else {mask|=1u<<block;changed.notify_all();}
 }
@@ -52,18 +50,12 @@ extern "C" bool wait_probe(){
  return changed.wait_for(lock,std::chrono::seconds(15),[]{return entered && (mask & MASK)==MASK;});
 }
 extern "C" void release_probe(){std::lock_guard lock(mutex);released=true;changed.notify_all();}
-extern "C" void reset_probe(int fail){
-    std::lock_guard lock(mutex);
-    entered = released = false;
-    mask = 0;
-    fail_on_release = fail;
-}
 """
 
 
-def load_gate(tmp_path, hook, mask, *, source_code=_GATE):
+def load_gate(tmp_path, hook, mask):
     source = tmp_path / "gate.cpp"
-    source.write_text(source_code.replace("HOOK", hook).replace("MASK", str(mask)))
+    source.write_text(_GATE.replace("HOOK", hook).replace("MASK", str(mask)))
     library = tmp_path / "gate.so"
     subprocess.run(
         ["c++", "-std=c++17", "-shared", "-fPIC", "-pthread", str(source), "-o", str(library)], check=True, timeout=60
@@ -74,14 +66,13 @@ def load_gate(tmp_path, hook, mask, *, source_code=_GATE):
 
 
 @lru_cache
-def build_probe(platform, shared=False):
-    stem = "shared_block" if shared else "probe"
+def build_probe(platform):
     return build_callable(
         platform,
         HERE / "kernels",
-        f"{stem}_orch.cpp",
-        [D.IN, D.OUT] if shared else [D.IN, D.OUT, D.OUT, D.IN, D.IN],
-        [(f"{stem}.cpp", [D.IN, D.OUT] if shared else [D.IN, D.OUT, D.OUT, D.IN])],
+        "probe_orch.cpp",
+        [D.IN, D.OUT, D.OUT, D.IN, D.IN],
+        [("probe.cpp", [D.IN, D.OUT, D.OUT, D.IN])],
     )
 
 
@@ -158,63 +149,6 @@ def test_waiting_thread_holds_its_block_but_not_other_cores(tmp_path, st_platfor
         )
         assert next(e["seq"] for e in events if e["kind"] == 16 and e["block"] == 1 and e["pe"] == 0) < first_pe_end
         assert next(e["seq"] for e in events if e["kind"] == 16 and e["block"] == 40 and e["pe"] == 0) > first_pe_end
-        for b in buffers:
-            release_view(worker, b)
-        worker.unregister(handle)
-    finally:
-        gate.release_probe()
-        worker.close()
-
-
-def test_shared_state_between_threads_of_one_block(tmp_path, st_platform):
-    gate = load_gate(tmp_path, "wse_shared_probe", 14)
-    tensors = [torch.tensor([[11.0, 12.0], [13.0, 14.0]]), torch.full((4, 2, 2), -99.0)]
-    # Release a failing producer only after all three consumers report WAIT from SharedTile.read(1).
-    worker = Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=0)
-    try:
-        worker.init()
-        handle = worker.register(build_probe(st_platform, True))
-        args, buffers = prepare(worker, tensors)
-        gate.reset_probe(1)
-        failed = worker.submit(handle, args)
-        try:
-            assert gate.wait_probe(), "consumers did not reach SharedTile.read before the injected failure"
-        finally:
-            gate.release_probe()
-        with pytest.raises(RuntimeError):
-            failed.wait(timeout=15)
-        for b in buffers:
-            release_view(worker, b)
-    finally:
-        gate.release_probe()
-        worker.close()
-
-    # Execution faults terminate the Worker run lane. Open a new Worker for the successful run.
-    gate.reset_probe(0)
-    worker = Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=0)
-    try:
-        worker.init()
-        handle = worker.register(build_probe(st_platform, True))
-        args, buffers = prepare(worker, tensors)
-        config = CallConfig()
-        config.output_prefix = str(tmp_path)
-        run = worker.submit(handle, args, config)
-        assert gate.wait_probe(), "consumers did not acknowledge real waits before producer publication"
-        with pytest.raises(TimeoutError):
-            run.wait(timeout=0.01)
-        with pytest.raises(NotImplementedError):
-            worker.free(buffers[1].address)
-        gate.release_probe()
-        run.wait()
-        copy_from(worker, tensors[1], buffers[1])
-        torch.testing.assert_close(tensors[1][[1, 2, 3]], tensors[0].expand(3, 2, 2), rtol=0, atol=0)
-        assert torch.all(tensors[1][0] == -99)
-        events = [json.loads(line) for line in (tmp_path / "wse_events.jsonl").read_text().splitlines()][1:]
-        publication = next(e["seq"] for e in events if e["kind"] == 12)
-        assert {e["pe"] for e in events if e["kind"] == 13 and e["seq"] < publication} == {1, 2, 3}
-        assert {e["slot"] for e in events if e["kind"] in (12, 13, 14, 15)} == {2}
-        assert {e["pe"] for e in events if e["kind"] == 15} == {1, 2, 3}
-        assert len([e for e in events if e["kind"] == 6]) == 1
         for b in buffers:
             release_view(worker, b)
         worker.unregister(handle)

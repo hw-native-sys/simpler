@@ -35,12 +35,9 @@ uses `simpler_setup.environment.PROJECT_ROOT` to locate them.
 
 WSE kernel callers explicitly pass `core_type=""`; a homogeneous PE has no
 AIC/AIV compiler-role macro. The common compiler forwards this value unchanged.
-The shared CPU target header identifies the current kernel ABI as `wsesim-v2`.
-Recompile prebuilt kernels marked `wsesim` before registering them with this
-runtime. The loader checks the marker before registering hooks because the
-shared Block slot layout changed. PTO operations retain their A5 CPU semantics.
-Kernel caching uses the existing source-include closure and compiler-logic
-identity; unrelated WSE headers do not invalidate a kernel's cache entry.
+The kernel ELF declares `wsesim` as its simulator family and uses A5 CPU
+instruction semantics. The cache key includes the compiler inputs and the
+headers included by each kernel.
 
 ## Device configuration and memory
 
@@ -95,16 +92,12 @@ Tensor access sets from all Blocks participate in dependency construction,
 including native Graph recording, rebinding and replay. Application Tensor
 storage is predeclared; no dynamic `TensorCreateInfo` output allocation is
 needed. The vector example demonstrates a four-task DAG with fixed intermediate
-views. Tests cover predicates, cross-Core access, counter publication, SharedTile
-cooperation, Graph replay and FFN computation.
+views. Tests cover predicates, cross-Core access, counter publication and Graph replay.
 
 ## Operations and diagnostics
 
 The temporary operation backend lives in `platform/sim/operations`, with public
-WSE headers in `platform/include/wse`. It provides an FP32 Tile subset, scoped
-SharedTile cooperation, and monotonic counter operations. SharedTile storage
-belongs to one active Block; each slot owns its mutex and condition variable; completion invalidates its scopes before releasing
-the storage. Other Cores and later Blocks have independent storage.
+WSE headers in `platform/include/wse`. It provides per-PE FP32 Tile operations and monotonic counter operations.
 
 The current PTO-ISA pin and A5 CPU instruction semantics remain in use for the
 compatible PTO kernels. The temporary WSE operations are not a complete native

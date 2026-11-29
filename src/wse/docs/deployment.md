@@ -83,11 +83,6 @@ dependency nodes retires in topological order during Host preparation. Its
 Predicate-false
 tasks retire without executing their kernel body and still satisfy dependents.
 
-SharedTile slots belong to the active Block. The last participating PE
-invalidates the Block scope before its storage is released. An old scope cannot
-read or publish into a later Block, and finishing a Block on one Core does not
-clear another Core's live slots.
-
 ## Validation examples
 
 The WSE scene tests cover:
@@ -99,12 +94,8 @@ The WSE scene tests cover:
 - an `SS → SPMD(4) → SS` Graph on Cores `7 → [6, 2, 6, 1] → 3`, with actual
   dispatch checked against the submitted placements and per-Core calendar on
   each replay, and the final SS consuming all four results;
-- counter and SharedTile collaboration, FFN numerics and capacity refusal before GO;
+- counter publication and capacity refusal before GO;
 - startup failure rollback, timed waits and owner shutdown.
-
-Run the same fixed-SRAM FFN tests after rebuilding the configuration with 1 MiB
-per Core to qualify that device model. Passing with the default 100 MiB model is
-not evidence for the smaller capacity.
 
 Run the two Graph tests to verify calendar scheduling with the ordinary Worker.
 

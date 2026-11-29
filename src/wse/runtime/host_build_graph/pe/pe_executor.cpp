@@ -10,7 +10,6 @@
  */
 #include "launch.h"
 #include "sram_layout.h"
-#include "wse/block_lifecycle.h"
 #include <algorithm>
 #include <array>
 #include <cstring>
@@ -25,7 +24,6 @@
 #include <cstdio>
 #include <time.h>
 #include <condition_variable>
-#include <memory>
 #include <mutex>
 #include <stdexcept>
 #include <vector>
@@ -158,7 +156,6 @@ struct WseRun {
     std::atomic<uint64_t> sequence{0};
     std::vector<std::vector<WseEvent>> events;
     std::vector<uint64_t> used;
-    std::vector<std::unique_ptr<wse::BlockOperationStorage>> block_storage;
     std::vector<WseMemorySection> sections;
 
     template <class Predicate>
@@ -174,14 +171,9 @@ struct WseRun {
             std::lock_guard lock(mutex);
             if (failed) return;
             failed = true;
-            for (auto *core : core_controls)
-                for (auto &calendar : core->calendars)
-                    __atomic_store_n(&calendar.active_row, uint64_t{0}, __ATOMIC_RELEASE);
         }
         changed.notify_all();
         std::fprintf(stderr, "WSE PE %u failed: %s\n", worker, reason);
-        for (auto &storage : block_storage)
-            if (storage) storage->cancel();
     }
 
     wse::CoreControl &local(uint32_t core) const { return *core_controls[core]; }
@@ -270,15 +262,14 @@ struct WseRun {
                                static_cast<PredicateOp>(task.predicate.op)
                            }
                                .pass();
-            if (work.execute) block_storage[work.row] = std::make_unique<wse::BlockOperationStorage>();
             record(worker, WseEventKind::BLOCK_BEGIN, task.ref, work.block, work.thread_num);
             if (!work.execute) record(worker, WseEventKind::BLOCK_SKIPPED, task.ref, work.block, 0, event_time_ns(2));
         }
     }
 
     WseRun(
-        const WseGraphDescriptor *d, uint32_t cores, uint64_t epoch, const wse::SramRegion *storage,
-        uint32_t region_count, const wse::SramAllocation *allocations, uint32_t allocation_count, uint32_t level
+        const WseGraphDescriptor *d, uint32_t cores, const wse::SramRegion *storage, uint32_t region_count,
+        const wse::SramAllocation *allocations, uint32_t allocation_count, uint32_t level
     ) :
         expected_tasks(d->expected_tasks),
         swimlane_level(level),
@@ -315,7 +306,6 @@ struct WseRun {
             }
         }
         if (expected_rows != d->calendar_row_count) throw std::invalid_argument("WSE calendar Block count mismatch");
-        block_storage.resize(d->calendar_row_count);
         ImageBuilder image(storage, region_count);
         const auto owners = task_owners(*d, source_plans, count, cores);
         std::vector<wse::TaskSignal *> signals(count);
@@ -330,7 +320,6 @@ struct WseRun {
                 throw std::invalid_argument("invalid WSE Core calendar range");
             auto *c = image.objects<wse::CoreControl>(core, 1, WseSectionKind::CORE_CONTROL);
             core_controls.push_back(c);
-            c->epoch = epoch;
             c->base = storage[core].base;
             c->blocks = image.objects<wse::Work>(core, end - begin, WseSectionKind::BLOCK_QUEUE);
             if (c->blocks) {
@@ -410,8 +399,7 @@ struct WseRun {
                 // No path to a Block: every predecessor in this component has
                 // already settled in descriptor order. There is no PE dispatch.
                 host_events.push_back(
-                    {sequence++, ref, ++completed, UINT32_MAX, UINT32_MAX, 0, WseEventKind::TASK_DONE, 0, 0,
-                     event_time_ns(2)}
+                    {sequence++, ref, ++completed, UINT32_MAX, UINT32_MAX, 0, WseEventKind::TASK_DONE, event_time_ns(2)}
                 );
                 continue;
             }
@@ -492,10 +480,7 @@ struct WseRun {
                 if (!local_tasks[core]) local_tasks[core] = make_local_task(core);
                 work.task = local_tasks[core];
                 work.block = b;
-                work.row = row;
                 work.thread_num = work.remaining_pes = placement.thread_num;
-                for (uint32_t slot = 0; slot < placement.thread_num; ++slot)
-                    work.abi_slots[placement.thread_pes[slot]] = static_cast<uint8_t>(slot);
                 if (source.sync_start) signals[ref]->remaining_arrivals += placement.thread_num;
                 work.tensor_count = placement.tensor_count;
                 work.scalar_count = placement.scalar_count;
@@ -567,11 +552,11 @@ struct WseRun {
     }
     WseEvent &record(
         uint32_t worker, WseEventKind kind, uint64_t task = UINT64_MAX, uint32_t block = 0, uint64_t value = 0,
-        uint64_t timestamp = 0, uint32_t slot = 0, uint64_t generation = 0
+        uint64_t timestamp = 0
     ) {
         events[worker].push_back(
-            {sequence.fetch_add(1), task, value, worker / WSE_PE_PER_CORE, worker % WSE_PE_PER_CORE, block, kind, slot,
-             generation, timestamp}
+            {sequence.fetch_add(1), task, value, worker / WSE_PE_PER_CORE, worker % WSE_PE_PER_CORE, block, kind,
+             timestamp}
         );
         return events[worker].back();
     }
@@ -581,24 +566,7 @@ struct WseRun {
     }
 };
 
-namespace {
-struct OperationBinding {
-    WseRun *run;
-    uint32_t worker;
-    uint64_t task;
-    uint32_t block;
-};
-void operation_trace(void *opaque, wse::OperationEvent kind, uint32_t slot, uint64_t generation) {
-    auto &binding = *static_cast<OperationBinding *>(opaque);
-    binding.run->record(
-        binding.worker, static_cast<WseEventKind>(kind), binding.task, binding.block, 0, 0, slot, generation
-    );
-}
-static_assert(static_cast<uint32_t>(wse::OperationEvent::PUBLISH) == static_cast<uint32_t>(WseEventKind::OP_PUBLISH));
-static_assert(static_cast<uint32_t>(wse::OperationEvent::CONSUMED) == static_cast<uint32_t>(WseEventKind::OP_CONSUMED));
-}  // namespace
-
-extern "C" WseRun *wse_create_run_v9(
+extern "C" WseRun *wse_create_run(
     const WseGraphDescriptor *d, uint32_t cores, uint64_t epoch, const wse::SramRegion *regions, uint32_t region_count,
     const wse::SramAllocation *allocations, uint32_t allocation_count, uint32_t swimlane_level, char *error,
     size_t error_size
@@ -608,10 +576,8 @@ extern "C" WseRun *wse_create_run_v9(
             throw std::invalid_argument("invalid WSE SRAM run descriptor");
         if (d->descriptor_bytes < sizeof(*d) || d->nodes_address - reinterpret_cast<uintptr_t>(d) < sizeof(*d))
             throw std::invalid_argument("WSE descriptor lacks per-PE calendar header");
-        if (d->pe_calendar_version != wse::PE_CALENDAR_VERSION)
-            throw std::invalid_argument("incompatible WSE PE calendar version");
         if (swimlane_level > 4) throw std::invalid_argument("invalid WSE swimlane level");
-        return new WseRun(d, cores, epoch, regions, region_count, allocations, allocation_count, swimlane_level);
+        return new WseRun(d, cores, regions, region_count, allocations, allocation_count, swimlane_level);
     } catch (const std::exception &e) {
         if (error && error_size) std::snprintf(error, error_size, "%s", e.what());
         return nullptr;
@@ -629,7 +595,7 @@ extern "C" uint64_t wse_control_address(const WseRun *run, uint32_t core) {
 }
 extern "C" void wse_destroy_run(WseRun *run) { delete run; }
 extern "C" uint64_t wse_completed_tasks(const WseRun *run) { return run->completed_tasks(); }
-extern "C" const WseEvent *wse_run_events_v9(const WseRun *run, uint32_t worker, uint64_t *count) {
+extern "C" const WseEvent *wse_run_events(const WseRun *run, uint32_t worker, uint64_t *count) {
     if (!run || !count || (worker != UINT32_MAX && worker >= run->events.size())) return nullptr;
     const auto &stream = worker == UINT32_MAX ? run->host_events : run->events[worker];
     *count = stream.size();
@@ -679,8 +645,6 @@ static void execute_pe(WseRun *run) {
         auto *current = run->wait_for_work(worker, lock);
         if (!current) break;
         auto &work = *current;
-        const uint64_t token = uint64_t{calendar.head} + 1;
-        __atomic_store_n(&calendar.active_row, token, __ATOMIC_RELEASE);
         lock.unlock();
         const auto &plan = *work.task;
         if (work.execute) {
@@ -696,19 +660,10 @@ static void execute_pe(WseRun *run) {
             LocalContext context{};
             context.block_idx = work.block;
             context.block_num = plan.blocks;
-            context.legacy_abi_slot = work.abi_slots[pe];
             context.thread_num = work.thread_num;
-            context.block_scope = {
-                &calendar.active_row,           token, &local.epoch, local.epoch, run->block_storage[work.row].get(),
-                wse::BlockOperationStorage::get
-            };
             GlobalContext global{};
-            global.core_id = core;
-            global.pe_id = pe;
             global.sram_base = run->application_base;
             global.sram_access_offset = reinterpret_cast<uint64_t>(&local.access) - global.sram_base;
-            OperationBinding binding{run, worker, plan.ref, work.block};
-            global.operation_trace = {&binding, operation_trace};
             args[SPMD_LOCAL_CONTEXT_INDEX] = reinterpret_cast<int64_t>(&context);
             args[SPMD_GLOBAL_CONTEXT_INDEX] = reinterpret_cast<int64_t>(&global);
             run->record_phase(worker, WseEventKind::PREPARE_ARGUMENTS, work, prepare_begin);
@@ -720,11 +675,9 @@ static void execute_pe(WseRun *run) {
         lock.lock();
         const uint64_t retire_begin = run->event_time_ns(3);
         if (run->failed) throw RunAborted{};
-        __atomic_store_n(&calendar.active_row, uint64_t{0}, __ATOMIC_RELEASE);
         ++calendar.head;
         calendar.arrived = false;
         if (--work.remaining_pes == 0) {
-            run->block_storage[work.row].reset();
             run->record(worker, WseEventKind::BLOCK_END, plan.ref, work.block);
             if (--work.task->signal->remaining_blocks == 0) run->complete_task(worker, *work.task);
         }

@@ -45,7 +45,6 @@ struct CalendarRow {
     // Unit-cost earliest start. This is an ordering witness, independent of wall time.
     uint32_t tick;
 };
-inline constexpr uint32_t PE_CALENDAR_VERSION = 6;
 }  // namespace wse
 
 struct WseGraphDescriptor {
@@ -58,7 +57,7 @@ struct WseGraphDescriptor {
     uint64_t calendar_indices_offset, calendar_rows_offset;
     // Each (Core, PE) queue holds uint32_t indices into the Core Block rows.
     uint64_t pe_calendar_indices_offset, pe_calendar_rows_offset;
-    uint32_t pe_calendar_row_count, pe_calendar_version;
+    uint32_t pe_calendar_row_count;
 };
 
 enum class WseEventKind : uint32_t {
@@ -74,11 +73,7 @@ enum class WseEventKind : uint32_t {
     RUN_DONE,
     STOP,
     BLOCK_SKIPPED,
-    OP_PUBLISH,
-    OP_WAIT,
-    OP_READ,
-    OP_CONSUMED,
-    THREAD_BEGIN,
+    THREAD_BEGIN = 16,  // Numeric IDs are persisted in wse_events.jsonl.
     THREAD_END,
     INPUTS_READY,
     GROUP_START_READY,
@@ -100,8 +95,6 @@ struct WseEvent {
     uint32_t pe;
     uint32_t block;
     WseEventKind kind;
-    uint32_t slot;
-    uint64_t generation;
     uint64_t monotonic_ns;
 };
 
@@ -151,9 +144,7 @@ struct WseMemorySection {
 
 struct WseRun;
 extern "C" {
-// Version 9 selects the capture level in the PE executor and records measured scheduler phases.
-// A mismatched Host/PE pair must fail at load time.
-WseRun *wse_create_run_v9(
+WseRun *wse_create_run(
     const WseGraphDescriptor *, uint32_t cores, uint64_t epoch, const wse::SramRegion *, uint32_t region_count,
     const wse::SramAllocation *, uint32_t allocation_count, uint32_t swimlane_level, char *error, size_t error_size
 );
@@ -163,6 +154,6 @@ uint64_t wse_control_address(const WseRun *, uint32_t core);
 void wse_destroy_run(WseRun *);
 int wse_execute_pe(WseRun *, uint32_t worker);
 // UINT32_MAX selects logical completions emitted during host preparation.
-const WseEvent *wse_run_events_v9(const WseRun *, uint32_t worker, uint64_t *count);
+const WseEvent *wse_run_events(const WseRun *, uint32_t worker, uint64_t *count);
 uint64_t wse_completed_tasks(const WseRun *);
 }

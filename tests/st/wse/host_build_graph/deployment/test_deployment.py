@@ -97,7 +97,7 @@ def check_probe(worker, path, buffers, tensors, cores, mode, native, token, owne
             ]
     memory = json.loads((path / "wse_sram.json").read_text())
     queues = [section for section in memory["sections"] if section["kind"] == 9]
-    assert sum(section["bytes"] for section in queues) == 2 * blocks * 56
+    assert sum(section["bytes"] for section in queues) == 2 * blocks * 48
     for section in memory["sections"]:
         core = memory["cores"][section["owner"]]
         assert core["runtime_base"] <= section["address"]

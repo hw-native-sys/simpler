@@ -31,8 +31,7 @@ struct TaskRecord {
 };
 struct Work {
     TaskRecord *task;
-    uint32_t block, row, thread_num, remaining_pes;
-    uint8_t abi_slots[PE_PER_CORE];
+    uint32_t block, thread_num, remaining_pes;
     bool started, execute;
     uint32_t tensor_count, scalar_count;
     uint64_t tensors_offset, scalars_offset;
@@ -40,12 +39,11 @@ struct Work {
 struct PeCalendar {
     uint32_t *rows;
     uint32_t head, size;
-    uint64_t active_row;
     bool arrived;
 };
 struct CoreControl {
     uint32_t initialized, ready, quiet, retired;
-    uint64_t epoch, base;
+    uint64_t base;
     Work *blocks;
     PeCalendar calendars[PE_PER_CORE];
     SramAccess access;

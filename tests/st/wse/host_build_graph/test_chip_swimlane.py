@@ -15,7 +15,6 @@ import pytest
 from simpler.task_interface import CallConfig
 from simpler.worker import Worker
 
-from tests.st.wse.host_build_graph.deployment.test_sram_ffn import build_sram_ffn, check_ffn, prepare_ffn
 from tests.st.wse.host_build_graph.direct_launch.test_sync_start import build, check_outputs, task_args
 from tests.st.wse.host_build_graph.scene_helpers import convert_swimlane
 from tests.st.wse.host_build_graph.tile_operations.test_execution import load_gate
@@ -190,10 +189,12 @@ def test_group_predecessor_flows(tmp_path, worker, st_platform, sync):
     args, buffers = task_args(worker, sync, 2, 6, False, producer_count=1)
     config = CallConfig()
     config.output_prefix = str(tmp_path)
-    config.enable_chip_swimlane = 2
+    config.enable_chip_swimlane = 3
     worker.run(handle, args, config)
     check_outputs(worker, buffers)
     events, edges = read_swimlane(tmp_path, config.enable_chip_swimlane)
+    kinds = {event["kind"] for event in events}
+    assert {"READ_ROW", "CHECK_PREDECESSORS", "PREPARE_ARGUMENTS", "RETIRE_ROW"} <= kinds
     (producer,) = [e for e in events if e["task_id"] == 0 and e["kind"] == "TASK_DONE"]
     group = [e for e in events if e["task_id"] == 1]
     destinations = [e for e in group if e["kind"] == ("INPUTS_READY" if sync else "READY")]
@@ -206,31 +207,6 @@ def test_group_predecessor_flows(tmp_path, worker, st_platform, sync):
     assert {e["seq"] for e in events if e["task_id"] in (0, 1) and e["kind"] == "TASK_DONE"} == {
         src for src, dst in edges if dst == tail["seq"]
     }
-
-
-def test_ffn_swimlane(tmp_path, worker, st_platform):
-    # Mode 2 rotates each Block to the next Core and assigns its first matrix row to PE 1.
-    handle = worker.register(build_sram_ffn(st_platform, 1))
-    args, buffers, tensors, goldens = prepare_ffn(worker, seed=0, mode=2)
-    config = CallConfig()
-    config.output_prefix = str(tmp_path)
-    config.enable_chip_swimlane = 3
-    worker.run(handle, args, config)
-    check_ffn(worker, tmp_path, buffers, tensors, goldens, 2)
-
-    events, edges = read_swimlane(tmp_path, config.enable_chip_swimlane)
-    done = {e["task_id"]: e["seq"] for e in events if e["kind"] == "TASK_DONE"}
-    for stage in (1, 2, 3):
-        starts = [e for e in events if e["task_id"] == stage and e["kind"] == "KERNEL_BEGIN"]
-        assert len(starts) == 160
-        actual = {(e["block_idx"], e["core_id"], e["pe_id"]) for e in starts}
-        assert actual == {(b, (b + 1) % 40, pe) for b in range(40) for pe in range(4)}
-        if stage in (2, 3):
-            ready = [e for e in events if e["task_id"] == stage and e["kind"] == "READY"]
-            assert len(ready) == 160 and all((done[stage - 1], r["seq"]) in edges for r in ready)
-    kinds = {e["kind"] for e in events}
-    assert {"READ_ROW", "CHECK_PREDECESSORS", "PREPARE_ARGUMENTS", "RETIRE_ROW"} <= kinds
-    assert not kinds.intersection({"INPUTS_READY", "GROUP_START_READY", "WAIT_GROUP_START"})
 
 
 def test_l1_only_measures_kernel_calls(tmp_path, worker, st_platform):
