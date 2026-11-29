@@ -4200,6 +4200,11 @@ Examples:
     parser.add_argument(
         "--wse-level", type=int, choices=(1, 2, 3, 4), help="render a WSE capture at this level or lower its detail"
     )
+    parser.add_argument(
+        "--wse-memory",
+        choices=("none", "remote", "all"),
+        help="display recorded WSE memory accesses (defaults to the captured mode)",
+    )
     return parser
 
 
@@ -5954,9 +5959,22 @@ def _convert_recorded_window(data, input_path, output_path):
     return 0
 
 
-def _require_wse_capture(args):
-    if args.wse_level is not None:
-        raise ValueError("--wse-level requires a single WSE capture file")
+def _reject_wse_options(args):
+    if args.wse_level is not None or args.wse_memory is not None:
+        raise ValueError("WSE detail options require a single WSE capture file")
+
+
+def _convert_wse(args, input_path, raw):
+    from simpler_setup.tools.wse_memory_events import add_recorded_memory  # noqa: PLC0415
+    from simpler_setup.tools.wse_swimlane import generate_wse_trace  # noqa: PLC0415
+
+    output = _resolve_output_path(args, input_path)
+    _require_separate_output(input_path, output)
+    trace = generate_wse_trace(raw, max_level=args.wse_level)
+    add_recorded_memory(trace, input_path.parent, args.wse_memory, output)
+    _atomic_json(output, trace)
+    print(f"  Output: {output}")
+    return 0
 
 
 def main():
@@ -5968,7 +5986,7 @@ def main():
 
     try:
         if input_path.is_dir():
-            _require_wse_capture(args)
+            _reject_wse_options(args)
             output_path, rank_metadata = _generate_l3_trace(args, input_path)
             print("\n✓ Multi-Rank conversion complete")
             print(f"  Input:  {input_path}")
@@ -5998,14 +6016,8 @@ def main():
             print(f"Reading performance data from: {input_path}")
         raw, placement = _prepare_capture_clock_alignment(input_path, args.host_log)
         if (raw.get("metadata") or {}).get("platform") == "wsesim":
-            from simpler_setup.tools.wse_swimlane import generate_wse_trace  # noqa: PLC0415
-
-            output_path = _resolve_output_path(args, input_path)
-            _require_separate_output(input_path, output_path)
-            _atomic_json(output_path, generate_wse_trace(raw, max_level=args.wse_level))
-            print(f"  Output: {output_path}")
-            return 0
-        _require_wse_capture(args)
+            return _convert_wse(args, input_path, raw)
+        _reject_wse_options(args)
         data = _decode_perf_data(raw, placement=placement)
         if (data.get("timeline_metadata") or {}).get("recorded_window"):
             if args.overhead or args.deps_json:

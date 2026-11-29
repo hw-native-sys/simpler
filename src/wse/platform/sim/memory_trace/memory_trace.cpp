@@ -1,0 +1,408 @@
+/*
+ * Copyright (c) PyPTO Contributors.
+ * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+ * CANN Open Software License Agreement Version 2.0 (the "License").
+ * Please refer to the License for details. You may not use this file except in compliance with the License.
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+ * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+ * See LICENSE in the root of the software repository for the full text of the License.
+ * -----------------------------------------------------------------------------------------------------------
+ */
+#include "dr_api.h"
+#include "drmgr.h"
+#include "drutil.h"
+#include "drwrap.h"
+#include <algorithm>
+#include <cstdint>
+#include <ctime>
+#include <cstring>
+#include <csignal>
+#include <vector>
+#include <limits>
+
+namespace {
+struct Window {
+    uintptr_t owner, base, bytes;
+    int32_t core;
+};
+enum class TileDetail { SEMANTIC, OPERANDS, TILE_ONLY };
+struct Transfer {
+    uintptr_t base, rows, row_bytes, stride;
+    bool write, selected;
+    uint64_t measured, operands;
+};
+struct Lane {
+    uintptr_t owner, core, pe, task, block;
+    Transfer tile{};
+};
+struct Session {
+    void *mutex;
+    file_t output;
+    process_id_t pid;
+    std::vector<Window> windows;
+    bool remote_only;
+    TileDetail detail;
+    uint64_t host_records{0}, pe_records{0}, tile_records{0};
+};
+Session *session;
+reg_id_t tls_register;
+uint tls_offset;
+
+[[noreturn]] void fail(const char *message, app_pc pc = nullptr) {
+    dr_fprintf(STDERR, "WSE memory capture failed: %s (pc=" PFX ")\n", message, pc);
+    if (pc) {
+        auto *module = dr_lookup_module(pc);
+        if (module) {
+            dr_fprintf(STDERR, "  %s + " PFX "\n", module->full_path, pc - module->start);
+            dr_free_module_data(module);
+        }
+        disassemble(dr_get_current_drcontext(), pc, STDERR);
+    }
+    dr_abort_with_code(1);
+    __builtin_unreachable();
+}
+template <class... Args>
+void emit(const char *format, Args... args) {
+    if (dr_fprintf(session->output, format, args...) < 0) fail("cannot write capture record");
+}
+class Lock {
+public:
+    Lock() { dr_mutex_lock(session->mutex); }
+    ~Lock() { dr_mutex_unlock(session->mutex); }
+};
+Lane *&lane() {
+    auto *base = static_cast<char *>(dr_get_dr_segment_base(tls_register));
+    return *reinterpret_cast<Lane **>(base + tls_offset);
+}
+uintptr_t arg(void *wrap, int n) { return reinterpret_cast<uintptr_t>(drwrap_get_arg(wrap, n)); }
+uint64_t now() {
+    timespec t{};
+    if (clock_gettime(CLOCK_MONOTONIC, &t)) fail("CLOCK_MONOTONIC unavailable");
+    return uint64_t(t.tv_sec) * 1000000000 + t.tv_nsec;
+}
+void window(void *wrap, void **) {
+    Lock lock;
+    if (dr_get_process_id() != session->pid) fail("record one Worker process per trace");
+    Window w{arg(wrap, 0), arg(wrap, 2), arg(wrap, 3), static_cast<int32_t>(arg(wrap, 1))};
+    session->windows.push_back(w);
+    emit(
+        "{\"kind\":\"window\",\"owner\":%llu,\"base\":%llu,\"bytes\":%llu,\"core_id\":%d}\n", w.owner, w.base, w.bytes,
+        w.core
+    );
+}
+void close_window(void *wrap, void **) {
+    Lock lock;
+    const auto owner = arg(wrap, 0);
+    auto &ws = session->windows;
+    ws.erase(
+        std::remove_if(
+            ws.begin(), ws.end(),
+            [owner](Window w) {
+                return w.owner == owner;
+            }
+        ),
+        ws.end()
+    );
+    emit("{\"kind\":\"close\",\"owner\":%llu}\n", owner);
+}
+bool intersects(const Window &w, uintptr_t addr, uintptr_t bytes) {
+    return bytes && w.bytes && (addr >= w.base ? addr - w.base < w.bytes : w.base - addr < bytes);
+}
+void copy(void *wrap, void **) {
+    if (session->remote_only) return;
+    Lock lock;
+    auto address = arg(wrap, 1), bytes = arg(wrap, 2);
+    for (const auto &w : session->windows) {
+        if (intersects(w, address, bytes)) {
+            ++session->host_records;
+            emit(
+                "{\"kind\":\"host\",\"owner\":%llu,\"op\":\"%s\",\"addr\":%llu,\"bytes\":%llu,\"monotonic_ns\":%llu}\n",
+                w.owner, static_cast<bool>(static_cast<uint8_t>(arg(wrap, 0))) ? "write" : "read", address, bytes, now()
+            );
+            return;
+        }
+    }
+    fail("copy outside registered Worker windows");
+}
+void scope_event(const Lane &who, const char *name) {
+    Lock lock;
+    constexpr auto format =
+        "{\"kind\":\"%s\",\"owner\":%llu,\"issuer_core_id\":%llu,\"pe_id\":%llu,\"task_id\":%llu,\"block_idx\":%llu,"
+        "\"monotonic_ns\":%llu}\n";
+    const auto stamp = now();
+    emit(format, name, who.owner, who.core, who.pe, who.task, who.block, stamp);
+}
+void enter(void *wrap, void **) {
+    if (lane()) fail("nested PE kernel invocation");
+    auto *module = dr_lookup_module(reinterpret_cast<app_pc>(arg(wrap, 5)));
+    if (!module || !dr_get_proc_address(module->handle, "wse_tile_probe_v1"))
+        fail("kernel ELF lacks WSE Tile capture support: compile it using the capture launcher");
+    dr_free_module_data(module);
+    auto *state = static_cast<Lane *>(dr_thread_alloc(drwrap_get_drcontext(wrap), sizeof(Lane)));
+    *state = {
+        arg(wrap, 0), uint32_t(arg(wrap, 1)), uint32_t(arg(wrap, 2)), uint32_t(arg(wrap, 3)), uint32_t(arg(wrap, 4))
+    };
+    scope_event(*state, "pe_begin");
+    lane() = state;
+}
+void leave(void *wrap, void *) {
+    auto *state = lane();
+    if (!wrap || !state) fail("exceptional or unmatched PE return");
+    if (state->tile.rows) fail("kernel returned with an unfinished Tile transfer");
+    lane() = nullptr;
+    scope_event(*state, "pe_end");
+    dr_thread_free(drwrap_get_drcontext(wrap), state, sizeof(Lane));
+}
+// A dense transfer has one range. A row-strided transfer keeps its gaps.
+void tile_begin(void *wrap, void **) {
+    auto *who = lane();
+    if (!who) return;
+    auto &tile = who->tile;
+    if (tile.rows) fail("nested Tile transfers");
+    const auto address = arg(wrap, 1), rows = arg(wrap, 2), columns = arg(wrap, 3);
+    const auto element = static_cast<unsigned>(arg(wrap, 5));
+    const auto stride = rows == 1 ? columns : arg(wrap, 4);
+    constexpr auto limit = std::numeric_limits<uintptr_t>::max();
+    if (!element) fail("unsupported Tile transfer: expected a row-major 2D ND transfer with unit column stride");
+    if (!address || !rows || !columns || stride < columns || stride > limit / element || columns > limit / element)
+        fail("invalid Tile transfer geometry");
+    const auto row_bytes = columns * element, row_stride = stride * element;
+    if (address > limit - row_bytes || (rows - 1) > (limit - address - row_bytes) / row_stride)
+        fail("Tile transfer address overflow");
+    const auto extent = (rows - 1) * row_stride + row_bytes;
+    tile = {address, rows, row_bytes, row_stride, (arg(wrap, 0) & 0xff) != 0, false, 0, 0};
+    Lock lock;
+    for (const auto &w : session->windows) {
+        if (!intersects(w, address, extent)) continue;
+        if (address < w.base || extent > w.bytes - (address - w.base)) fail("Tile transfer crosses a memory window");
+        if (who->owner != w.owner) fail("Tile transfer uses another Worker's window");
+        tile.selected = !session->remote_only || (w.core >= 0 && static_cast<uintptr_t>(w.core) != who->core);
+        if (!tile.selected) return;
+        emit(
+            "{\"kind\":\"tile_begin\",\"owner\":%llu,\"issuer_core_id\":%llu,\"pe_id\":%llu,"
+            "\"monotonic_ns\":%llu,\"op\":\"%s\",\"addr\":%llu,\"bytes\":%llu",
+            who->owner, who->core, who->pe, now(), tile.write ? "TSTORE" : "TLOAD", address, rows * row_bytes
+        );
+        if (rows > 1 && row_bytes != row_stride) {
+            emit(",\"ranges\":[");
+            for (uintptr_t r = 0; r < rows; ++r)
+                emit("%s{\"addr\":%llu,\"bytes\":%llu}", r ? "," : "", address + r * row_stride, row_bytes);
+            emit("]");
+        }
+        emit("}\n");
+        return;
+    }
+    // A PTO call can use private simulator storage. Only registered windows are traced.
+}
+void tile_end(void *, void **) {
+    auto *who = lane();
+    if (!who) return;
+    auto &tile = who->tile;
+    if (!tile.rows) fail("unmatched Tile end");
+    if (tile.selected) {
+        Lock lock;
+        ++session->tile_records;
+        emit(
+            "{\"kind\":\"tile_end\",\"owner\":%llu,\"issuer_core_id\":%llu,\"pe_id\":%llu,\"monotonic_ns\":%llu,",
+            who->owner, who->core, who->pe, now()
+        );
+        if (session->detail == TileDetail::TILE_ONLY) emit("\"measured_bytes\":null,\"operand_count\":null}\n");
+        else emit("\"measured_bytes\":%llu,\"operand_count\":%llu}\n", tile.measured, tile.operands);
+    }
+    tile = {};
+}
+
+void module_load(void *, const module_data_t *module, bool) {
+    if (dr_get_proc_address(module->handle, "wse_tile_probe_v1")) {
+        auto *begin = reinterpret_cast<app_pc>(dr_get_proc_address(module->handle, "wse_tile_begin"));
+        auto *end = reinterpret_cast<app_pc>(dr_get_proc_address(module->handle, "wse_tile_end"));
+        if (!begin || !end || !drwrap_wrap(begin, tile_begin, nullptr) || !drwrap_wrap(end, tile_end, nullptr))
+            fail("cannot attach WSE Tile probes");
+    }
+    const char *soname = dr_module_preferred_name(module);
+    if (!soname || (std::strcmp(soname, "libhost_runtime.so") && std::strcmp(soname, "libaicore_kernel.so"))) return;
+    const bool has_host = dr_get_proc_address(module->handle, "get_fixed_memory_window_ctx") != nullptr;
+    const bool has_executor = dr_get_proc_address(module->handle, "wse_execute_pe") != nullptr;
+    struct Probe {
+        const char *symbol;
+        void (*pre)(void *, void **);
+        void (*post)(void *, void *);
+    };
+    for (auto probe :
+         {Probe{"wse_memory_window", window, nullptr}, Probe{"wse_memory_close", close_window, nullptr},
+          Probe{"wse_memory_copy", copy, nullptr}, Probe{"wse_invoke_pe_kernel", enter, leave}}) {
+        auto *pc = reinterpret_cast<app_pc>(dr_get_proc_address(module->handle, probe.symbol));
+        const bool required = probe.pre == enter ? has_executor : has_host;
+        if (!pc && required) fail(probe.symbol);
+        if (pc && !drwrap_wrap(pc, probe.pre, probe.post)) fail("cannot attach WSE trace boundary", pc);
+    }
+}
+void record(Lane &who, uintptr_t address, uint bytes, bool write, app_pc pc, bool supported, bool scalar) {
+    Lock lock;
+    for (const auto &w : session->windows) {
+        if (intersects(w, address, bytes)) {
+            if (address < w.base || bytes > w.bytes - (address - w.base)) fail("operand crosses a memory window", pc);
+            if (who.owner != w.owner) fail("PE accessed another Worker's window", pc);
+            if (session->remote_only && (w.core < 0 || static_cast<uintptr_t>(w.core) == who.core)) return;
+            if (!supported) fail("unsupported machine operand intersects traced memory", pc);
+            auto &tile = who.tile;
+            if (tile.rows) {
+                if (!tile.selected || address < tile.base || write != tile.write)
+                    fail("Tile operand differs from its declared transfer", pc);
+                const auto delta = address - tile.base;
+                const auto within = delta % tile.stride;
+                if (delta / tile.stride >= tile.rows || within >= tile.row_bytes ||
+                    (tile.row_bytes != tile.stride && bytes > tile.row_bytes - within) ||
+                    bytes > (tile.rows - 1) * tile.stride + tile.row_bytes - delta)
+                    fail("Tile operand outside its declared ranges", pc);
+                tile.measured += bytes;
+                ++tile.operands;
+                if (session->detail != TileDetail::OPERANDS) return;
+            }
+            ++session->pe_records;
+            emit(
+                "{\"kind\":\"pe\",\"owner\":%llu,\"issuer_core_id\":%llu,\"pe_id\":%llu,"
+                "\"op\":\"%s\",\"addr\":%llu,\"bytes\":%u,\"pc\":%llu,\"monotonic_ns\":%llu,"
+                "\"instruction\":\"%s\"}\n",
+                who.owner, who.core, who.pe, write ? "write" : "read", address, bytes, reinterpret_cast<uintptr_t>(pc),
+                now(), scalar ? "scalar" : "operand"
+            );
+            return;
+        }
+    }
+}
+// These AArch64 load/store encodings access one contiguous, fixed-width memory operand.
+bool fixed_transfer(int opcode) {
+    constexpr int supported[] = {OP_ldr,    OP_ldrb,  OP_ldrh,  OP_ldrsb, OP_ldrsh, OP_ldrsw,  OP_ldp,
+                                 OP_ldpsw,  OP_ldnp,  OP_ldur,  OP_ldurb, OP_ldurh, OP_ldursb, OP_ldursh,
+                                 OP_ldursw, OP_ldar,  OP_ldarb, OP_ldarh, OP_ld1,   OP_ld2,    OP_ld3,
+                                 OP_ld4,    OP_ld1r,  OP_ld2r,  OP_ld3r,  OP_ld4r,  OP_str,    OP_strb,
+                                 OP_strh,   OP_stp,   OP_stnp,  OP_stur,  OP_sturb, OP_sturh,  OP_stlr,
+                                 OP_stlrb,  OP_stlrh, OP_st1,   OP_st2,   OP_st3,   OP_st4};
+    return std::find(std::begin(supported), std::end(supported), opcode) != std::end(supported);
+}
+bool scalar_transfer(instr_t *inst, bool write) {
+    // Classify single-register integer and scalar FP loads/stores. Pairs, NEON
+    // vector operands and other encodings remain visible as machine operands.
+    const int op = instr_get_opcode(inst);
+    constexpr int single[] = {OP_ldr,   OP_ldrb,   OP_ldrh,   OP_ldrsb,  OP_ldrsh, OP_ldrsw, OP_ldur,  OP_ldurb,
+                              OP_ldurh, OP_ldursb, OP_ldursh, OP_ldursw, OP_ldar,  OP_ldarb, OP_ldarh, OP_str,
+                              OP_strb,  OP_strh,   OP_stur,   OP_sturb,  OP_sturh, OP_stlr,  OP_stlrb, OP_stlrh};
+    if (std::find(std::begin(single), std::end(single), op) == std::end(single)) return false;
+    const auto operand = write ? instr_get_src(inst, 0) : instr_get_dst(inst, 0);
+    if (!opnd_is_reg(operand)) return false;
+    const auto reg = opnd_get_reg(operand);
+    return reg_is_gpr(reg) || (reg >= DR_REG_S0 && reg <= DR_REG_S31) || (reg >= DR_REG_D0 && reg <= DR_REG_D31) ||
+           (reg >= DR_REG_H0 && reg <= DR_REG_H31) || (reg >= DR_REG_B0 && reg <= DR_REG_B31);
+}
+void memory_instruction(app_pc pc) {
+    auto *who = lane();
+    if (!who) return;
+    auto *ctx = dr_get_current_drcontext();
+    dr_mcontext_t regs{};
+    regs.size = sizeof(regs);
+    regs.flags = static_cast<dr_mcontext_flags_t>(DR_MC_INTEGER | DR_MC_CONTROL);
+    instr_noalloc_t storage;
+    instr_noalloc_init(ctx, &storage);
+    auto *inst = instr_from_noalloc(&storage);
+    if (!dr_get_mcontext(ctx, &regs) || !decode(ctx, pc, inst)) fail("cannot decode machine operand", pc);
+    const int opcode = instr_get_opcode(inst);
+    if (opcode == OP_dc_zva) {
+        uint64_t dczid;
+        asm volatile("mrs %0, dczid_el0" : "=r"(dczid));
+        if (dczid & (1U << 4)) fail("DC ZVA prohibited by DCZID_EL0", pc);
+        const uint bytes = 4U << (dczid & 15);
+        const auto address = reinterpret_cast<uintptr_t>(opnd_compute_address(instr_get_dst(inst, 0), &regs));
+        record(*who, address & ~(uintptr_t(bytes) - 1), bytes, true, pc, true, false);
+        return;
+    }
+    if (instr_is_gather(inst) || instr_is_scatter(inst)) fail("unsupported scattered memory access", pc);
+    for (int i = 0; i < instr_num_srcs(inst); ++i) {
+        const auto src = instr_get_src(inst, i);
+        if (opnd_is_reg(src) && opnd_is_governing(src)) fail("unsupported masked vector operand", pc);
+    }
+    const bool supported = fixed_transfer(opcode) && !instr_is_predicated(inst);
+    uint pos;
+    app_pc addr;
+    bool write;
+    uint index = 0;
+    for (; instr_compute_address_ex_pos(inst, &regs, index, &addr, &write, &pos); ++index) {
+        const auto operand = write ? instr_get_dst(inst, pos) : instr_get_src(inst, pos);
+        const uint bytes = drutil_opnd_mem_size_in_bytes(operand, inst);
+        if (!bytes || opnd_is_vector_base_disp(operand)) fail("unsupported operand width or addressing", pc);
+        record(*who, reinterpret_cast<uintptr_t>(addr), bytes, write, pc, supported, scalar_transfer(inst, write));
+    }
+    if (!index) fail("no effective address available for memory instruction", pc);
+}
+dr_emit_flags_t instrument(void *ctx, void *, instrlist_t *bb, instr_t *inst, bool, bool, void *) {
+    if (!instr_is_app(inst) || instr_is_prefetch(inst) ||
+        (!instr_reads_memory(inst) && !instr_writes_memory(inst) && instr_get_opcode(inst) != OP_dc_zva))
+        return DR_EMIT_DEFAULT;
+    auto *active = INSTR_CREATE_label(ctx);
+    auto *done = INSTR_CREATE_label(ctx);
+    constexpr reg_id_t scratch = DR_REG_X0;
+    auto add = [&](instr_t *i) {
+        instrlist_meta_preinsert(bb, inst, i);
+    };
+    dr_save_reg(ctx, bb, inst, scratch, SPILL_SLOT_1);
+    dr_insert_read_raw_tls(ctx, bb, inst, tls_register, tls_offset, scratch);
+    add(INSTR_CREATE_cbnz(ctx, opnd_create_instr(active), opnd_create_reg(scratch)));
+    dr_restore_reg(ctx, bb, inst, scratch, SPILL_SLOT_1);
+    add(XINST_CREATE_jump(ctx, opnd_create_instr(done)));
+    add(active);
+    dr_restore_reg(ctx, bb, inst, scratch, SPILL_SLOT_1);
+    dr_insert_clean_call_ex(
+        ctx, bb, inst, reinterpret_cast<void *>(memory_instruction), DR_CLEANCALL_READS_APP_CONTEXT, 1,
+        OPND_CREATE_INTPTR(instr_get_app_pc(inst))
+    );
+    add(done);
+    return DR_EMIT_DEFAULT;
+}
+dr_signal_action_t handle_signal(void *, dr_siginfo_t *info) {
+    if (lane() && (info->sig == SIGSEGV || info->sig == SIGBUS || info->sig == SIGILL || info->sig == SIGFPE))
+        fail("kernel instruction fault during capture", info->mcontext->pc);
+    return DR_SIGNAL_DELIVER;
+}
+void finish() {
+    if (dr_get_process_id() == session->pid) {
+        if (!session->windows.empty()) fail("Worker did not close its windows");
+        emit(
+            "{\"kind\":\"end\",\"host_records\":%llu,\"pe_records\":%llu,\"tile_records\":%llu}\n",
+            session->host_records, session->pe_records, session->tile_records
+        );
+        dr_close_file(session->output);
+    }
+    dr_mutex_destroy(session->mutex);
+    delete session;
+    dr_raw_tls_cfree(tls_offset, 1);
+    drwrap_exit();
+    drutil_exit();
+    drmgr_exit();
+}
+}  // namespace
+DR_EXPORT void dr_client_main(client_id_t, int argc, const char *argv[]) {
+    if (argc != 5) fail("expected output filename, capture mode, capture ID and Tile detail");
+    const char *mode = argv[2], *id = argv[3];
+    const bool remote_only = std::strcmp(mode, "remote") == 0;
+    if (!remote_only && std::strcmp(mode, "all") != 0) fail("invalid memory capture mode");
+    if (std::strlen(id) != 32 || std::strspn(id, "0123456789abcdef") != 32) fail("invalid memory capture ID");
+    TileDetail detail;
+    if (!std::strcmp(argv[4], "semantic")) detail = TileDetail::SEMANTIC;
+    else if (!std::strcmp(argv[4], "operands")) detail = TileDetail::OPERANDS;
+    else if (!std::strcmp(argv[4], "tile_only")) detail = TileDetail::TILE_ONLY;
+    else fail("unknown WSE Tile detail");
+    auto fd = dr_open_file(argv[1], DR_FILE_WRITE_REQUIRE_NEW | DR_FILE_CLOSE_ON_FORK);
+    if (fd == INVALID_FILE) fail("cannot exclusively create raw output");
+    session = new Session{dr_mutex_create(), fd, dr_get_process_id(), {}, remote_only, detail};
+    emit(
+        "{\"kind\":\"capture\",\"version\":2,\"pid\":%d,\"mode\":\"%s\",\"capture_id\":\"%s\",\"tile_detail\":\"%s\"}"
+        "\n",
+        session->pid, mode, id, argv[4]
+    );
+    if (!drmgr_init() || !drwrap_init() || !drutil_init() || !dr_raw_tls_calloc(&tls_register, &tls_offset, 1, 0))
+        fail("DynamoRIO initialization failed");
+    if ((detail != TileDetail::TILE_ONLY && !drmgr_register_bb_instrumentation_event(nullptr, instrument, nullptr)) ||
+        !drmgr_register_module_load_event(module_load) || !drmgr_register_signal_event(handle_signal) ||
+        !drmgr_register_exit_event(finish))
+        fail("cannot install instrumentation");
+}

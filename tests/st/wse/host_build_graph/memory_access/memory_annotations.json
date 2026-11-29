@@ -1,0 +1,11 @@
+{
+  "title": "SS → Group · Core 2 and Core 6",
+  "regions": [
+    {"name": "W", "kind": "weight", "memory": "local", "core_id": 2, "offset": 64, "bytes": 36, "host_origin": true},
+    {"name": "X", "kind": "activation", "memory": "local", "core_id": 2, "offset": 128, "bytes": 36},
+    {"name": "Y2", "kind": "activation", "memory": "local", "core_id": 6, "offset": 256, "bytes": 44},
+    {"name": "Y6", "kind": "activation", "memory": "local", "core_id": 6, "offset": 192, "bytes": 36}
+  ],
+  "expected_remote_read_bytes": 36,
+  "expected_remote_write_bytes": 36
+}

@@ -12,7 +12,6 @@ import json
 import subprocess
 import sys
 
-import torch
 from simpler.task_interface import ChipCallable, CoreCallable
 
 from simpler_setup.kernel_compiler import KernelCompiler
@@ -34,6 +33,8 @@ def build_callable(platform, directory, orchestration, signature, kernels, extra
 
 
 def ffn_inputs(seed, shards):
+    import torch  # noqa: PLC0415 - standalone CPU trace workloads also use build_callable.
+
     width = shards * 32
     row = torch.arange(128).reshape(-1, 1)
     k = torch.arange(32).reshape(1, -1)
