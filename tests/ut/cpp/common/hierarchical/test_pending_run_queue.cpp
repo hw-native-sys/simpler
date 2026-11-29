@@ -27,6 +27,7 @@
 #include <chrono>
 #include <future>
 #include <functional>
+#include <mutex>
 #include <stdexcept>
 #include <utility>
 
@@ -242,6 +243,34 @@ TEST(PendingQueue, TerminalButUnreleasedRunDoesNotHoldAdmissionBudget) {
     h.complete(third_task);
     h.orch.release_run(second.first);
     h.orch.release_run(third);
+}
+
+TEST(PendingQueue, BusyReleaseDoesNotWaitForSchedulerLock) {
+    std::mutex scheduler_loop;
+    PendingQueueHarness h(/*depth=*/2, /*pending_depth=*/2);
+    h.orch.set_scheduler_loop_mutex(&scheduler_loop);
+
+    auto first = h.build_closed_run(0xE311);
+    auto second = h.build_closed_run(0xE312);
+    ASSERT_EQ(h.orch.preparable_run_id(), second.first);
+    h.complete(first.second);
+    ASSERT_TRUE(h.orch.run_done(first.first));
+
+    std::unique_lock<std::mutex> lock(scheduler_loop);
+    auto retired = std::async(std::launch::async, [&] {
+        h.orch.release_run(first.first);
+    });
+    const auto status = retired.wait_for(std::chrono::seconds(2));
+    lock.unlock();
+    retired.get();
+
+    EXPECT_EQ(status, std::future_status::ready);
+    EXPECT_TRUE(h.orch.can_dispatch_run(second.first));
+    EXPECT_GT(h.allocator.next_task_id(), 0);
+    h.complete(second.second);
+    ASSERT_EQ(h.allocator.active_count(), 0);
+    h.orch.release_run(second.first);
+    EXPECT_EQ(h.allocator.next_task_id(), 0);
 }
 
 // A parked admission waiter is released by the FIFO erase in
