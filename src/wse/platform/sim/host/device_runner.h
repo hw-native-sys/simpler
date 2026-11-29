@@ -29,7 +29,7 @@ public:
     int copy_to_device(void *ptr, const void *host, size_t bytes) override;
     int copy_from_device(void *host, const void *ptr, size_t bytes) override;
     ~DeviceRunner() override;
-    const char *cpu_sim_target_family() const override { return "wsesim-v2"; }
+    const char *cpu_sim_target_family() const override { return "wsesim"; }
     int prepare_launch_shape(Runtime &, const CallConfig &) override;
     int prepare_execution(
         Runtime &, const CallConfig &, uint32_t, const NativeRunIdentity &, std::unique_ptr<PreparedExecution> *
@@ -50,10 +50,10 @@ private:
     struct ActiveRun;
     std::unique_ptr<ActiveRun> active_run_;
     simpler::common::sim_host::SimRunCompletion completion_;
-    decltype(&wse_create_run_v9) create_run_{nullptr};
+    decltype(&wse_create_run) create_run_{nullptr};
     decltype(&wse_destroy_run) destroy_run_{nullptr};
     decltype(&wse_execute_pe) execute_pe_{nullptr};
-    decltype(&wse_run_events_v9) run_events_{nullptr};
+    decltype(&wse_run_events) run_events_{nullptr};
     decltype(&wse_completed_tasks) completed_tasks_{nullptr};
     decltype(&wse_runtime_used) runtime_used_{nullptr};
     decltype(&wse_memory_sections) memory_sections_{nullptr};

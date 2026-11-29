@@ -135,7 +135,7 @@ void scope_event(const Lane &who, const char *name) {
 void enter(void *wrap, void **) {
     if (lane()) fail("nested PE kernel invocation");
     auto *module = dr_lookup_module(reinterpret_cast<app_pc>(arg(wrap, 5)));
-    if (!module || !dr_get_proc_address(module->handle, "wse_tile_probe_v1"))
+    if (!module || !dr_get_proc_address(module->handle, "wse_tile_probe"))
         fail("kernel ELF lacks WSE Tile capture support: compile it using the capture launcher");
     dr_free_module_data(module);
     auto *state = static_cast<Lane *>(dr_thread_alloc(drwrap_get_drcontext(wrap), sizeof(Lane)));
@@ -213,7 +213,7 @@ void tile_end(void *, void **) {
 }
 
 void module_load(void *, const module_data_t *module, bool) {
-    if (dr_get_proc_address(module->handle, "wse_tile_probe_v1")) {
+    if (dr_get_proc_address(module->handle, "wse_tile_probe")) {
         auto *begin = reinterpret_cast<app_pc>(dr_get_proc_address(module->handle, "wse_tile_begin"));
         auto *end = reinterpret_cast<app_pc>(dr_get_proc_address(module->handle, "wse_tile_end"));
         if (!begin || !end || !drwrap_wrap(begin, tile_begin, nullptr) || !drwrap_wrap(end, tile_end, nullptr))

@@ -879,7 +879,6 @@ bool create_scheduler_state(
     descriptor->pe_calendar_indices_offset = pe_indices_offset;
     descriptor->pe_calendar_rows_offset = pe_rows_offset;
     descriptor->pe_calendar_row_count = pe_calendar.rows.size();
-    descriptor->pe_calendar_version = wse::PE_CALENDAR_VERSION;
     runtime->publish_scheduler_bootstrap(
         SCHEDULER_RUNTIME_MODE_RESIDENT_PENDING, reinterpret_cast<uint64_t>(device) + descriptor_offset
     );

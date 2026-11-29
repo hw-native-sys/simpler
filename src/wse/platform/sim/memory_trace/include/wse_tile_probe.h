@@ -14,7 +14,7 @@
 // Capture-only kernel ABI. The client checks this symbol on the invoked ELF,
 // including kernels which contain no PTO instructions.
 extern "C" {
-[[gnu::used, gnu::visibility("default")]] inline unsigned char wse_tile_probe_v1 = 1;
+[[gnu::used, gnu::visibility("default")]] inline unsigned char wse_tile_probe = 1;
 
 [[gnu::noipa, gnu::used, gnu::visibility("default")]] inline void wse_tile_begin(
     bool write, const void *address, int64_t rows, int64_t columns, int64_t row_stride, unsigned element_bytes

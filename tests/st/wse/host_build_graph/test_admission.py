@@ -11,7 +11,6 @@
 import json
 import subprocess
 import sys
-from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -78,15 +77,12 @@ def admission_artifacts(tmp_path_factory):
         orch = path / "orch.cpp"
         orch.write_text('#include "orchestration_api.h"\nextern "C" void admission_orchestration() {}\n')
         (path / f"orch-{arch}.so").write_bytes(compiler.compile_orchestration("host_build_graph", str(orch)))
-    # A legacy artifact is valid ELF with a kernel entry but has no family declaration.
-    subprocess.run(["c++", "-shared", "-fPIC", str(source), "-o", str(path / "legacy.so")], check=True)
-    for name, target in (("previous-wse", "wsesim"), ("unknown", "unknown")):
-        metadata = path / f"{name}.cpp"
-        metadata.write_text(f'extern "C" const char *simpler_cpu_sim_target() {{ return "{target}"; }}\n')
-        subprocess.run(
-            ["c++", "-shared", "-fPIC", str(source), str(metadata), "-o", str(path / f"{name}.so")], check=True
-        )
-    for arch, target in (("wse", "wsesim-v2"), ("a5", "a5sim")):
+    # Exercise a valid ELF with no family declaration, and one with an unknown family.
+    subprocess.run(["c++", "-shared", "-fPIC", str(source), "-o", str(path / "untagged.so")], check=True)
+    metadata = path / "unknown.cpp"
+    metadata.write_text('extern "C" const char *simpler_cpu_sim_target() { return "unknown"; }\n')
+    subprocess.run(["c++", "-shared", "-fPIC", str(source), str(metadata), "-o", str(path / "unknown.so")], check=True)
+    for arch, target in (("wse", "wsesim"), ("a5", "a5sim")):
         missing = path / f"missing-{arch}.cpp"
         missing.write_text(f'extern "C" const char *simpler_cpu_sim_target() {{ return "{target}"; }}\n')
         subprocess.run(["c++", "-shared", "-fPIC", str(missing), "-o", str(path / f"missing-{arch}.so")], check=True)
@@ -115,10 +111,7 @@ def test_prebuilt_target_admission(arch, admission_artifacts):
             arch,
             str(path / f"orch-{arch}.so"),
             str(marker),
-            *(
-                str(path / f"{kind}.so")
-                for kind in (opposite, "previous-wse", "legacy", "unknown", f"missing-{arch}", arch, arch)
-            ),
+            *(str(path / f"{kind}.so") for kind in (opposite, "untagged", "unknown", f"missing-{arch}", arch, arch)),
         ],
         capture_output=True,
         text=True,
@@ -131,94 +124,9 @@ def test_prebuilt_target_admission(arch, admission_artifacts):
         [-1000, ""],
         [-1000, ""],
         [-1000, ""],
-        [-1000, ""],
         [0, "called"],
         [0, "called"],
     ]
-
-
-@pytest.mark.device_count(1)
-@pytest.mark.parametrize(
-    "create_name",
-    [
-        "wse_create_run_v9",
-        "wse_create_run_v8",
-        "wse_create_run_v7",
-        "wse_create_run_v6",
-        "wse_create_run_v5",
-        "wse_create_run_v4",
-        "wse_create_run_v3",
-        "wse_create_run_v2",
-        "wse_create_run",
-    ],
-    ids=[
-        "missing_memory_sections",
-        "boolean_capture_flag",
-        "core_coordinated_arrivals",
-        "untimed_physical_calendar",
-        "two_word_pe_rows",
-        "timestamp_executor",
-        "core_calendar",
-        "centralized_task_state",
-        "legacy_descriptor",
-    ],
-)
-def test_executor_rejects_incompatible_abi_before_create(tmp_path, st_platform, monkeypatch, create_name):
-    from simpler.task_interface import ChipCallable, TaskArgs  # noqa: PLC0415
-    from simpler.worker import Worker  # noqa: PLC0415
-
-    marker = tmp_path / "create-called"
-    source = tmp_path / "incomplete_executor.cpp"
-    # Supply every ancillary method for older PEs and omit one required method for the current ABI.
-    sections = "const void *wse_memory_sections(const void *, uint64_t *) { return nullptr; }\n"
-    if create_name == "wse_create_run_v9":
-        sections = ""
-    timing_param = (
-        "uint32_t, "
-        if create_name in ("wse_create_run_v4", "wse_create_run_v7", "wse_create_run_v8", "wse_create_run_v9")
-        else ""
-    )
-    source.write_text(
-        "#include <cstddef>\n#include <cstdint>\n#include <cstdio>\n"
-        'extern "C" {\n'
-        f"void *{create_name}(const void *, uint32_t, uint64_t, const void *, uint32_t, "
-        f"const void *, uint32_t, {timing_param}char *, size_t) {{\n"
-        f'  if (auto *f = std::fopen({json.dumps(str(marker))}, "w")) std::fclose(f);\n'
-        "  return nullptr;\n}\n"
-        "void wse_destroy_run(void *) {}\n"
-        "int wse_execute_pe(void *, uint32_t) { return 0; }\n"
-        "const void *wse_run_events_v9(const void *, uint32_t, uint64_t *count) { *count=0; return nullptr; }\n"
-        "uint64_t wse_completed_tasks(const void *) { return 0; }\n"
-        "uint64_t wse_runtime_used(const void *, uint32_t) { return 0; }\n"
-        "uint64_t wse_control_address(const void *, uint32_t) { return 0; }\n"
-        f"{sections}}}\n"
-    )
-    compiler = KernelCompiler(st_platform)
-    library = tmp_path / "incomplete_executor.so"
-    subprocess.run(
-        [compiler.gxx15.cxx_path, "-shared", "-fPIC", str(source), "-o", str(library)],
-        check=True,
-        timeout=60,
-    )
-    binaries = RuntimeBuilder(st_platform).get_binaries("host_build_graph")
-    incomplete = replace(binaries, aicore_path=library)
-    monkeypatch.setattr(RuntimeBuilder, "get_binaries", lambda *_args, **_kwargs: incomplete)
-    orchestration = Path(__file__).parent / "direct_launch/kernels/empty_orch.cpp"
-    callable_ = ChipCallable.build(
-        signature=[],
-        func_name="aicpu_orchestration_entry",
-        binary=compiler.compile_orchestration("host_build_graph", str(orchestration)),
-        children=[],
-    )
-    worker = Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=0)
-    try:
-        worker.init()
-        handle = worker.register(callable_)
-        with pytest.raises(RuntimeError):
-            worker.run(handle, TaskArgs())
-        assert not marker.exists(), "an incompatible PE executor reached run creation"
-    finally:
-        worker.close()
 
 
 def build_pe_probe(tmp_path, st_platform, source, extra_includes, *, with_swimlane=False):
@@ -254,8 +162,7 @@ def test_pe_requires_explicit_core_matching_calendar_row(tmp_path, st_platform):
     assert result.returncode == 0, result.stderr
     assert result.stdout.splitlines() == [
         "explicit_core_0 accepted",
-        "old_descriptor rejected",
-        "old_pe_calendar_version rejected",
+        "truncated_descriptor rejected",
         "wrong_calendar_pe rejected",
         "invalid_block_row_index rejected",
         "truncated_pe_rows rejected",

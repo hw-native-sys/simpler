@@ -48,7 +48,6 @@ int main() {
     descriptor.pe_calendar_indices_offset = offsetof(Wire, pe_indices);
     descriptor.pe_calendar_rows_offset = offsetof(Wire, pe_rows);
     descriptor.pe_calendar_row_count = 1;
-    descriptor.pe_calendar_version = wse::PE_CALENDAR_VERSION;
     wire.node.entry = reinterpret_cast<uintptr_t>(kernel);
     wire.node.blocks = wire.node.block_plan_count = 1;
     wire.node.block_plans_offset = offsetof(Wire, placements);
@@ -57,7 +56,7 @@ int main() {
 
     const auto admit = [&](const char *name) {
         char error[256]{};
-        auto *run = wse_create_run_v9(&descriptor, 2, 1, regions, 2, nullptr, 0, 0, error, sizeof(error));
+        auto *run = wse_create_run(&descriptor, 2, 1, regions, 2, nullptr, 0, 0, error, sizeof(error));
         std::printf("%s %s\n", name, run ? "accepted" : "rejected");
         if (!run) std::fprintf(stderr, "%s\n", error);
         const auto idle_usage = run ? wse_runtime_used(run, 1) : 0;
@@ -67,11 +66,8 @@ int main() {
     const uint64_t idle_usage = admit("explicit_core_0");
     descriptor.nodes_address =
         reinterpret_cast<uintptr_t>(&wire) + offsetof(WseGraphDescriptor, pe_calendar_indices_offset);
-    admit("old_descriptor");
+    admit("truncated_descriptor");
     descriptor.nodes_address = reinterpret_cast<uintptr_t>(&wire.node);
-    descriptor.pe_calendar_version = 0;  // The v5 producer zero-initializes this header word.
-    admit("old_pe_calendar_version");
-    descriptor.pe_calendar_version = wse::PE_CALENDAR_VERSION;
     wire.pe_indices[1] = 0;  // Put the Block on PE 1 while its placement selects PE 0.
     admit("wrong_calendar_pe");
     wire.pe_indices[1] = 1;

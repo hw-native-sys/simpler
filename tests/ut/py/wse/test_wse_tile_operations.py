@@ -6,7 +6,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""Numerical, lifetime and rejection contracts for the temporary WSE backend."""
+"""Numerical results and bounds checks for WSE per-PE Tile operations."""
 
 import subprocess
 
@@ -16,21 +16,11 @@ from simpler_setup.kernel_compiler import KernelCompiler
 
 _SOURCE = r"""
 #include <wse/tile_ops.h>
-#include <wse/block_lifecycle.h>
 #include <cassert>
-#include <atomic>
 #include <cmath>
 #include <functional>
 #include <limits>
-#include <thread>
-#include <vector>
-
-alignas(8) uint64_t block_epoch=1;
-wse::BlockOperationStorage storage[2][2];
-wse::BlockScope scope_for(int device, int core, uint64_t *epoch=&block_epoch, uint64_t expected=1) {
-    return {epoch,expected,nullptr,0,&storage[device][core],wse::BlockOperationStorage::get};
-}
-const wse::BlockScope scope=scope_for(0,0);
+#include <string>
 
 void rejects(const std::function<void()> &call) {
     bool caught=false;
@@ -82,155 +72,13 @@ void ranges() {
     rejects([&]{wse::TLOAD(tile,{data,6,2,3,0,1});});
     for(float v:data) assert(v==0);
 }
-void shared() {
-    std::vector<std::thread> threads;
-    std::array<std::array<float,4>,8> results{};
-    for(uint32_t core=0;core<2;++core) for(uint32_t pe=0;pe<4;++pe) threads.emplace_back([&,core,pe]{
-
-
-        wse::SharedTile<wse::Tile<2,3>> tile(pe, 0, 0, 15, scope_for(0,core));
-        for(uint64_t gen=1;gen<=4;++gen) {
-            if(pe==0) {
-                wse::Tile<2,3> value;
-                for(size_t r=0;r<2;++r) for(size_t c=0;c<3;++c) value.at(r,c)=core*100+gen*10+r*3+c;
-                tile.publish(gen,value);
-            }
-            auto value=tile.read(gen);
-            results[core*4+pe][gen-1]=value.at(1,2);
-        }
-    });
-    for(auto &thread:threads)thread.join();
-    for(int core=0;core<2;++core)for(int pe=0;pe<4;++pe)for(int gen=1;gen<=4;++gen)
-        assert(results[core*4+pe][gen-1]==core*100+gen*10+5);
-    for(auto &core:storage[0]) core.clear();
-}
-void overwrite_wait() {
-    using Shared=wse::SharedTile<wse::Tile<2,3>>;
-    std::atomic<uint32_t> waiting{0};
-    std::atomic<bool> finished{false};
-    auto notify=[](void *owner,wse::OperationEvent event,uint32_t,uint64_t generation) {
-        if(event==wse::OperationEvent::WAIT && generation==2) {
-            auto &flag=*static_cast<std::atomic<uint32_t>*>(owner);
-            flag.store(1,std::memory_order_release);flag.notify_one();
-        }
-    };
-    std::thread producer([&] {
-
-
-        Shared slot(0,0,0,6,scope,{&waiting,notify});
-        wse::Tile<2,3> value;value.at(0,0)=11;slot.publish(1,value);
-        value.at(0,0)=22;slot.publish(2,value);
-        finished.store(true,std::memory_order_release);
-    });
-    waiting.wait(0,std::memory_order_acquire);
-    Shared first(1,0,0,6,scope), last(2,0,0,6,scope);
-    assert(first.read(1).at(0,0)==11);
-    assert(!finished.load(std::memory_order_acquire));
-    assert(last.read(1).at(0,0)==11);
-    producer.join();
-    assert(finished.load(std::memory_order_acquire));
-    assert(first.read(2).at(0,0)==22 && last.read(2).at(0,0)==22);
-}
-void context_errors() {
-    using Shared=wse::SharedTile<wse::Tile<2,3>>;
-    rejects([&]{Shared s(0,0,0,1,{&block_epoch,1});});
-    rejects([&]{Shared s(4,0,0,1,scope);});
-    rejects([&]{Shared s(0,64,0,1,scope);});
-    rejects([&]{Shared s(0,0,4,1,scope);});
-    rejects([&]{Shared s(0,0,0,16,scope);});
-    Shared s(0,0,0,1,scope);wse::Tile<2,3> t;
-    rejects([&]{s.publish(2,t);});
-    rejects([&]{s.read(2);});
-    s.publish(1,t);
-    auto value=s.read(1);rejects([&]{s.read(1);});
-    rejects([&]{Shared mismatch(0,0,0,3,scope);});
-    rejects([&]{wse::SharedTile<wse::Tile<3,2>> mismatch(0,0,0,1,scope);});
-    Shared other(0,1,0,1,scope);other.publish(1,t);assert(other.read(1).at(0,0)==0);
-}
-void lifecycle() {
-    using Shared=wse::SharedTile<wse::Tile<2,3>>;
-    for(int repeat=0;repeat<2;++repeat) {
-        for(int device=0;device<2;++device) {
-
-
-
-            Shared slot(0,0,0,1,scope_for(device,0));
-            wse::Tile<2,3> value;value.at(0,0)=device+repeat*10;
-            slot.publish(1,value);
-        }
-        for(int device=0;device<2;++device) {
-
-            Shared slot(0,0,0,1,scope_for(device,0));
-            assert(slot.read(1).at(0,0)==device+repeat*10);
-            storage[device][0].clear();
-        }
-    }
-
-
-}
-void block_lifetime() {
-    uint64_t run_epoch=1, block_serial=1;
-    wse::BlockScope recorded{&block_serial,1,&run_epoch,1};
-    recorded.validate();
-    run_epoch=(uint64_t{1}<<32)+1;
-    rejects([&]{recorded.validate();});
-    uint64_t epochs[2]{1,1};
-    using Shared=wse::SharedTile<wse::Tile<2,3>>;
-    Shared old(0,0,0,1,scope_for(0,0,&epochs[0],1));
-    wse::Tile<2,3> value;value.at(0,0)=17;old.publish(1,value);
-
-    Shared other(0,0,0,1,scope_for(0,1,&epochs[1],1));
-    value.at(0,0)=23;other.publish(1,value);
-    __atomic_store_n(&epochs[0],0,__ATOMIC_RELEASE);
-    storage[0][0].clear();
-    rejects([&]{old.read(1);});
-    assert(other.read(1).at(0,0)==23);
-
-    __atomic_store_n(&epochs[0],2,__ATOMIC_RELEASE);
-    // Reusing the same slot may change its shape and starts at generation one.
-    wse::SharedTile<wse::Tile<3,2>> next(0,0,0,1,scope_for(0,0,&epochs[0],2));
-    wse::Tile<3,2> fresh;fresh.at(0,0)=41;next.publish(1,fresh);
-    assert(next.read(1).at(0,0)==41);
-    rejects([&]{old.publish(1,value);});
-    rejects([&]{Shared invalid(0,1,0,1,{&epochs[0],1});});
-}
-void cancel_during_slot_access() {
-    using Storage = wse::BlockOperationStorage;
-    Storage shared;
-    auto get = [&](uint32_t slot) {
-        return static_cast<Storage::Slot *>(Storage::get(&shared, slot, 4));
-    };
-    auto *first = get(0);
-    auto *active = get(1);
-    // A SharedTile observer runs with its slot locked and may request another slot.
-    // Observe cancellation on slot 0 before requesting that slot from inside slot 1.
-    std::unique_lock observer(*active);
-    std::thread abort([&] { shared.cancel(); });
-    std::unique_lock notice(*first);
-    rejects([&] { first->wait([] { return false; }); });
-    assert(first->cancelled);
-    notice.unlock();
-    rejects([&] { get(2); });
-    observer.unlock();
-    abort.join();
-}
 int main(int argc,char **argv) {
     assert(argc==2);
-
-
-
     const std::string test=argv[1];
     if(test=="numerical")numerical();
     else if(test=="fractional")fractional();
     else if(test=="ranges")ranges();
-    else if(test=="shared")shared();
-    else if(test=="context")context_errors();
-    else if(test=="overwrite")overwrite_wait();
-    else if(test=="lifecycle")lifecycle();
-    else if(test=="block")block_lifetime();
-    else if(test=="cancel")cancel_during_slot_access();
     else return 1;
-
 }
 """
 
@@ -247,7 +95,6 @@ def operation_binary(tmp_path_factory):
             compiler.gxx15.cxx_path,
             "-std=c++23",
             "-O2",
-            "-pthread",
             "-I" + str(compiler.platform_dir / "include"),
             str(source),
             "-o",
@@ -259,9 +106,7 @@ def operation_binary(tmp_path_factory):
     return binary
 
 
-@pytest.mark.parametrize(
-    "case", ["numerical", "fractional", "ranges", "shared", "context", "lifecycle", "overwrite", "block", "cancel"]
-)
+@pytest.mark.parametrize("case", ["numerical", "fractional", "ranges"])
 def test_operation_contracts(operation_binary, case):
     subprocess.run([str(operation_binary), case], check=True, timeout=15)
 

@@ -16,6 +16,6 @@
 namespace wse {
 bool write_swimlane_records(
     const std::filesystem::path &output_dir, const WseGraphDescriptor &descriptor, uint64_t epoch, int32_t level,
-    const WseRun *run, decltype(&wse_run_events_v9) run_events
+    const WseRun *run, decltype(&wse_run_events) run_events
 );
 }  // namespace wse

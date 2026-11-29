@@ -85,7 +85,6 @@ int main(int argc, char **argv) {
     d.pe_calendar_indices_offset = offsetof(Wire, pe_indices);
     d.pe_calendar_rows_offset = offsetof(Wire, pe_rows);
     d.pe_calendar_row_count = 5;
-    d.pe_calendar_version = wse::PE_CALENDAR_VERSION;
     for (uint32_t task = 0; task < 2; ++task) {
         auto &node = wire.nodes[task];
         node.entry = reinterpret_cast<uintptr_t>(task ? member : busy);
@@ -106,7 +105,7 @@ int main(int argc, char **argv) {
     for (size_t i = 1; i < std::size(wire.pe_indices); ++i)
         wire.pe_indices[i] += wire.pe_indices[i - 1];
     char error[256]{};
-    execution = wse_create_run_v9(&d, core_count, 1, regions, core_count, nullptr, 0, 3, error, sizeof(error));
+    execution = wse_create_run(&d, core_count, 1, regions, core_count, nullptr, 0, 3, error, sizeof(error));
     if (!execution) {
         std::fprintf(stderr, "%s\n", error);
         return 1;
@@ -171,7 +170,7 @@ int main(int argc, char **argv) {
                                  sync_start ? 4u :
                                               0u) &&
                        release == (sync_start && !fail ? 1u : 0u) && begin == (fail ? 0u : 2u);
-    const bool captured = fail || wse::write_swimlane_records(argv[2], d, 1, 3, execution, wse_run_events_v9);
+    const bool captured = fail || wse::write_swimlane_records(argv[2], d, 1, 3, execution, wse_run_events);
     wse_destroy_run(execution);
     if (!valid) std::fprintf(stderr, "witness=%d, READY=%u, RELEASE=%u, BEGIN=%u\n", witnessed, ready, release, begin);
     return valid && captured ? 0 : 1;
