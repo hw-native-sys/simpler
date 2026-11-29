@@ -31,14 +31,17 @@ the outer task list. Set `task.launch_spec.set_require_sync_start(true)`
 and provide at least two Blocks with distinct Core IDs. The Host places all
 members at the same planned tick. Each participating PE reaches the Group
 row on its own calendar, waits for its task's predecessors, then joins the
-Group barrier. The last arriving PE releases the Group. For ordinary SPMD,
+Group barrier. Each PE increments its Group’s 32-bit word in chip-wide sync SRAM. Each
+participant reads that word until its value reaches the number of selected PEs. For ordinary SPMD,
 the default `require_sync_start=false` lets each PE start as soon as its
 own row is ready. Native Graph recording rejects synchronized SPMD in this
 version.
 
 At swimlane level 2 each participating PE records when its predecessors are
 satisfied. The PE that satisfies the Group start condition records that
-transition once. If Core 2 and Core 6 use only PEs 2 and 3, all four
+transition once. The capture also lists the issuing PE, slot offset, actual value and target in
+`calendar_sync`. Level 3 includes checks that observed a value below target.
+If Core 2 and Core 6 use only PEs 2 and 3, all four
 participate directly. Each PE records when it can proceed. The swimlane
 links the four participants through the actual release location. With
 independent start it shows dependencies directly on the issuing PE.
@@ -55,6 +58,14 @@ each participating PE follows its own ordered rows. Finishing a row lets
 that PE advance while other PEs continue their work. The last participant
 finishes the Block. The task reports completion exactly once, after all its
 Blocks finish. Device initialization and run completion include all Cores and PEs.
+
+`calendar.json` reports the runtime sync words in allocation order. Each
+word has a byte offset relative to chip sync SRAM, a width, an initial value
+and a completion threshold. A single-PE leaf has no successor or join and
+uses zero sync words. Each PE row lists its bound `sync_waits`. Group
+Blocks with several PEs have a local participation count in the same shared
+window when the enclosing task spans multiple Blocks. On a single-Block task
+the final participating PE brings the task completion word to its target.
 
 ## Fixed data ownership
 
@@ -75,7 +86,8 @@ through the Graph boundary; it does not change the fixed device model. Cached
 Graph bindings must remain valid for the selected task layout.
 
 A Graph boundary or dependency-only node connected to a kernel stores its
-state on the Core of the nearest placed kernel in the dependency DAG. The
+calendar record on the Core of the nearest placed kernel in the dependency DAG
+and its completion word in chip-wide sync SRAM. The
 kernel task ID breaks distance ties. A disconnected component containing only
 dependency nodes retires in topological order during Host preparation. Its
 `TASK_DONE` events have `source="host_prepare"` and null `core` and `pe`.

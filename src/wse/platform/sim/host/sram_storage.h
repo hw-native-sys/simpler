@@ -16,12 +16,13 @@
 #include <vector>
 
 namespace wse {
-// Each Core owns a contiguous local interval with a private runtime tail. The global memory window belongs to the chip.
+// Local SRAM belongs to each Core. Global memory and synchronization SRAM each belong to the chip.
 class SramStorage {
 public:
     SramStorage();
     void initialize();
     MemoryWindow window(int32_t core) const;
+    SramRegion sync_region() const;
     uint32_t core_count() const;
     std::vector<uint64_t> configuration() const;
     std::vector<uint64_t> info(uint32_t core) const;
@@ -41,7 +42,7 @@ private:
     mutable std::mutex mutex_;
     using Mapping = std::unique_ptr<std::byte, Unmap>;
     static Mapping map(size_t bytes);
-    Mapping local_{nullptr, Unmap{0}}, global_{nullptr, Unmap{0}};
+    Mapping local_{nullptr, Unmap{0}}, global_{nullptr, Unmap{0}}, sync_{nullptr, Unmap{0}};
     std::vector<uint64_t> capacities_, reserves_, runtime_used_;
     std::vector<uint64_t> starts_;
     uint64_t total_bytes_{0};

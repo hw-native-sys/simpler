@@ -11,6 +11,8 @@
 import json
 from collections import defaultdict
 
+from .sync_events import append_kernel_sync, kernel_sync_evidence
+
 KINDS = {"weight", "kv_cache", "activation", "runtime_sync"}
 
 
@@ -22,8 +24,8 @@ def _integer(row, key, minimum=0):
 
 
 def _window(row):
-    if row["memory"] == "global" and row.get("core_id") is None:
-        return "global"
+    if row["memory"] in ("global", "sync") and row.get("core_id") is None:
+        return row["memory"]
     if row["memory"] == "local":
         return f"core-{_integer(row, 'core_id')}"
     raise ValueError(f"invalid memory window: {row}")
@@ -332,14 +334,20 @@ def correlate_accesses(capture, swimlane, annotations=None):  # noqa: PLR0912
                     "warning", f"Remote {op} traffic measured {totals[op]} B. The source expectation is {count} B."
                 )
             )
+    sync, protocols = kernel_sync_evidence(capture, annotations, accesses, origin, indexed, scopes, _window, complete)
+    issues.extend(_diagnostic(p["status"], p["name"] + ": " + p["message"]) for p in protocols if p["status"] != "ok")
     return {
         "backend": capture.get("backend"),
+        "sync_accesses": sync,
+        "sync_protocols": protocols,
         "tile_detail": detail,
         "scope_count": len(scopes),
         "complete": complete,
         "title": annotations.get("title", "WSE memory access report"),
         "windows": windows,
-        "used": sorted(used, key=lambda key: -1 if key == "global" else int(key[5:])),
+        "used": sorted(
+            used, key=lambda key: int(key[5:]) if key.startswith("core-") else -1 if key == "global" else -2
+        ),
         "regions": regions,
         "accesses": accesses,
         "slices": slices,
@@ -432,6 +440,7 @@ def append_memory_events(trace, capture, selection, annotations=None):
                 "args": args,
             }
         )
+    append_kernel_sync(trace, joined)
     metadata["wse_memory"] = {"captured": captured, "displayed": selection, "remote_bytes": joined["actual"]}
     metadata["wse_memory"]["tile_detail"] = joined["tile_detail"]
 

@@ -421,6 +421,18 @@
           </table>
         </div>
       </section>
+      <section id="sync-section" hidden>
+        <h2>Synchronization SRAM</h2>
+        <div id="sync-checks"></div>
+        <details>
+          <summary id="sync-count"></summary>
+          <div class="scroll">
+            <table><thead><tr><th>Issuer</th><th>Window offset</th><th>Width</th><th>Operation</th>
+              <th>Order</th><th>Observed</th><th>Written</th><th>Result</th></tr></thead><tbody id="sync-rows"></tbody></table>
+          </div>
+          <button id="sync-more" type="button" hidden>Show more</button>
+        </details>
+      </section>
       <noscript>Enable JavaScript to inspect the capture embedded in this report.</noscript>
     </main>
     <script type="application/json" id="report-data">
@@ -452,7 +464,7 @@
         if (a.logical_bytes !== undefined) return a.instruction;
         return (a.instruction === "scalar" ? "Scalar " : "CPU ELF ") + a.op;
       }
-      const windowName = (k) => (k === "global" ? "Global memory" : k === "host" ? "Host" : "Core " + k.slice(5));
+      const windowName = (k) => (k === "global" ? "Global memory" : k === "sync" ? "Chip synchronization SRAM" : k === "host" ? "Host" : "Core " + k.slice(5));
       const issuer = (a) => (a.actor === "host" ? "Host" : "Core " + a.core + " · PE " + a.pe);
       const names = (a) => {
         const parts = a.regions.map((i) => regions[i].name);
@@ -494,6 +506,29 @@
         }
         parent.append(tr);
         return tr;
+      }
+      const sync = data.sync_accesses || [];
+      const protocols = data.sync_protocols || [];
+      if (sync.length || protocols.length) {
+        $("sync-section").hidden = false;
+        $("sync-count").textContent = sync.length + " measured kernel word accesses";
+        for (const p of protocols) {
+          $("sync-checks").append(node("p", p.status, p.name + " · " + p.status + " · " + p.message));
+        }
+        let rendered = 0;
+        const showSync = () => {
+          for (const a of sync.slice(rendered, rendered + 64)) {
+            textRow($("sync-rows"), [
+              "Core " + a.issuer_core_id + " / PE " + a.pe_id, hex(a.offset), a.bytes + " B",
+              a.op, a.order, a.observed ?? "—", a.written ?? "—",
+              a.success === undefined ? "—" : a.success ? "Succeeded" : "Failed",
+            ]);
+            rendered++;
+          }
+          $("sync-more").hidden = rendered >= sync.length;
+        };
+        $("sync-more").onclick = showSync;
+        showSync();
       }
       for (const r of regions)
         textRow($("regions"), [

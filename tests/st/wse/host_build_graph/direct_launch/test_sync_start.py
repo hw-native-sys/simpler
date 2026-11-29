@@ -251,6 +251,13 @@ def test_task_state_follows_explicit_core_placement(tmp_path, st_platform):
         many = run(producer_core=6, producer_count=16)
         swapped = run(producer_core=0, producer_count=16)
 
+        previous = {}
+        for run_report in (one, many, swapped):
+            for word in run_report["sync_memory"]["words"]:
+                offset = word["offset"]
+                assert word["initial"] == previous.get(offset, 0)
+                previous[offset] = word["target"]
+
         def usage(report, core):
             return report["cores"][core]["runtime_used"]
 
@@ -261,16 +268,16 @@ def test_task_state_follows_explicit_core_placement(tmp_path, st_platform):
         assert usage(many, 0) == usage(swapped, 6)
         for report, active in ((many, 6), (swapped, 0)):
             owners = {}
-            signal_bytes = {}
             for section in report["sections"]:
-                owner = section["owner"]
-                owners.setdefault(section["name"], set()).add(owner)
-                if section["name"] == "task_signal":
-                    signal_bytes[owner] = signal_bytes.get(owner, 0) + section["bytes"]
-            # Sixteen SS signals reside on their submitted Core. Only Block 0 owns the Group signal.
-            assert signal_bytes[active] == 16 * signal_bytes[2] and signal_bytes[2] == signal_bytes[3]
+                owners.setdefault(section["name"], set()).add(section["owner"])
+            sync = report["sync_memory"]
+            words = sync["words"]
+            assert len({word["offset"] for word in words}) == len(words)
+            assert all(sync["calendar_offset"] <= word["offset"] <= sync["bytes"] - word["bytes"] for word in words)
+            assert sum(word["role"] == "completion" for word in words) == 17
+            assert "task_signal" not in owners
             assert owners["core_control"] == set(range(len(report["cores"])))
-            assert owners["local_task"] == owners["task_signal"] == owners["block_queue"] == {2, 3, active}
+            assert owners["local_task"] == owners["block_queue"] == {2, 3, active}
             assert owners["dependencies"] == {2, 3, active}
             for core in range(len(report["cores"])):
                 if core not in {2, 3, active}:

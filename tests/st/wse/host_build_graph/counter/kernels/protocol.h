@@ -9,17 +9,15 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 #pragma once
-#include "counter_args.h"
 #include "intrinsic.h"
+#include "sram_args.h"
 #include <chrono>
 #include <dlfcn.h>
 
-inline bool await_counter(wse::CounterView view, size_t index, uint64_t target) {
+inline bool await_counter(const uint64_t *word, uint64_t target) {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
     do {
-        auto r = wse::counter_poll(view, index, target);
-        if (r.status == wse::CounterStatus::READY) return true;
-        if (r.status != wse::CounterStatus::NOT_READY) return false;
+        if (__atomic_load_n(word, __ATOMIC_ACQUIRE) >= target) return true;
     } while (std::chrono::steady_clock::now() < deadline);
     return false;
 }
@@ -37,11 +35,10 @@ inline void counter_protocol(int64_t *args, int role) {
         record[0] = UINT64_MAX - 3;
         return;
     }
-    wse::CounterView counters;
-    if (wse::make_counter_view(*reinterpret_cast<Tensor *>(args[0]), counters) != wse::CounterStatus::OK) {
-        record[0] = UINT64_MAX - 1;
-        return;
-    }
+    // The first three words publish payload, acknowledge consumption, and count arrivals.
+    // The last PE snapshots them after every participant has stopped using this slot.
+    auto *words =
+        reinterpret_cast<uint64_t *>(get_kernel_sync_region(args).at(0, 4 * sizeof(uint64_t), alignof(uint64_t)));
     auto &data = *reinterpret_cast<Tensor *>(args[1]);
     auto *payload = reinterpret_cast<uint64_t *>(data.buffer.addr) + data.start_offset;
     auto hook = args[7] ? reinterpret_cast<void (*)(int)>(dlsym(RTLD_DEFAULT, "wse_counter_probe")) : nullptr;
@@ -50,36 +47,42 @@ inline void counter_protocol(int64_t *args, int role) {
         return;
     }
     if (!producer) {
-        record[2] = wse::counter_poll(counters, 0, base + producers).status == wse::CounterStatus::NOT_READY;
+        record[2] = __atomic_load_n(&words[0], __ATOMIC_ACQUIRE) < static_cast<uint64_t>(producers);
         if (hook) hook(1 + pe);
-        if (wse::counter_signal(counters, 2).status != wse::CounterStatus::OK) return;
+        __atomic_fetch_add(&words[2], uint64_t{1}, __ATOMIC_ACQ_REL);
     } else {
         if (hook) hook(0);
-        if (!await_counter(counters, 2, consumers)) return;
+        if (!await_counter(&words[2], consumers)) return;
     }
     for (int g = 1; g <= rounds; ++g) {
         auto *row = record + (g - 1) * 6;
         row[0] = get_core_id();
         row[1] = pe;
         if (producer) {
-            if (!await_counter(counters, 1, (g - 1) * consumers)) return;
+            if (!await_counter(&words[1], (g - 1) * consumers)) return;
             payload[pe] = base + g * 100 + pe;
-            auto signal = wse::counter_signal(counters, 0);
-            if (signal.status != wse::CounterStatus::OK) return;
-            row[3] = signal.old_value;
-            row[4] = signal.new_value;
+            row[3] = base + __atomic_fetch_add(&words[0], uint64_t{1}, __ATOMIC_ACQ_REL);
+            row[4] = row[3] + 1;
             row[5] = payload[pe];
-            if (!await_counter(counters, 1, g * consumers)) return;
+            if (!await_counter(&words[1], g * consumers)) return;
         } else {
-            if (!await_counter(counters, 0, base + g * producers)) return;
+            if (!await_counter(&words[0], g * producers)) return;
             uint64_t sum = 0;
             for (uint32_t p = 0; p < wse::PE_PER_CORE; ++p)
                 sum += payload[p];
             row[5] = sum;
-            auto signal = wse::counter_signal(counters, 1);
-            if (signal.status != wse::CounterStatus::OK) return;
-            row[3] = signal.old_value;
-            row[4] = signal.new_value;
+            row[3] = __atomic_fetch_add(&words[1], uint64_t{1}, __ATOMIC_ACQ_REL);
+            row[4] = row[3] + 1;
         }
+    }
+    const auto finished = __atomic_add_fetch(words + 3, uint64_t{1}, __ATOMIC_ACQ_REL);
+    if (finished == static_cast<uint64_t>(producers + consumers)) {
+        auto &snapshot = *reinterpret_cast<Tensor *>(args[0]);
+        auto *output = reinterpret_cast<uint64_t *>(snapshot.buffer.addr) + snapshot.start_offset;
+        for (size_t i = 0; i < 3; ++i) {
+            output[i] = __atomic_load_n(words + i, __ATOMIC_RELAXED) + (i == 0 ? base : 0);
+        }
+        for (size_t i = 0; i < 4; ++i)
+            __atomic_store_n(words + i, uint64_t{0}, __ATOMIC_RELEASE);
     }
 }

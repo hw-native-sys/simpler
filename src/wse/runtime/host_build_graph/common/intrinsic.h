@@ -12,6 +12,7 @@
 #pragma once
 
 #include <stdint.h>
+#include "global_context.h"
 
 #include "wse/pe_identity.h"
 
@@ -39,11 +40,9 @@ static constexpr int32_t SPMD_GLOBAL_CONTEXT_INDEX = 49;
 static constexpr int32_t PAYLOAD_LOCAL_CONTEXT_INDEX = SPMD_LOCAL_CONTEXT_INDEX;
 static constexpr int32_t PAYLOAD_GLOBAL_CONTEXT_INDEX = SPMD_GLOBAL_CONTEXT_INDEX;
 
-// SRAM address map for the executing PE.
-struct GlobalContext {
-    uint64_t sram_base;
-    uint64_t sram_access_offset;
-};
+static inline wse::KernelSyncRegion get_kernel_sync_region(const int64_t *args) {
+    return reinterpret_cast<const GlobalContext *>(args[SPMD_GLOBAL_CONTEXT_INDEX])->kernel_sync;
+}
 
 struct AsyncCtx {
     volatile __gm__ uint32_t *completion_count;

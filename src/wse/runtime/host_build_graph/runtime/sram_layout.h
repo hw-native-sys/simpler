@@ -10,28 +10,27 @@
  */
 #pragma once
 #include "sram_access.h"
+#include "global_context.h"
 #include "scheduler/scheduler_graph.h"
 
 namespace wse {
-// The last Block publishes completion here. For a Group, Block 0's explicitly
-// assigned Core owns the join and the optional sync-start arrival count.
-struct TaskSignal {
-    uint32_t remaining_blocks, remaining_arrivals, expected_arrivals, completed;
-};
-struct TaskDependency {
-    const TaskSignal *signal;
+// Immutable calendar operands. Only the pointed-to words carry inter-PE state.
+struct SyncCondition {
+    uint32_t *address;
+    uint32_t target, increments;
 };
 struct TaskRecord {
     uint64_t ref, entry;
-    TaskSignal *signal;
-    TaskDependency *predecessors;
+    SyncCondition completion, arrivals;
+    SyncCondition *predecessors;
     TaskRecord *next_control;
     uint32_t blocks, has_predicate, predecessor_count;
     SchedulerDispatchPredicate predicate;
 };
 struct Work {
     TaskRecord *task;
-    uint32_t block, thread_num, remaining_pes;
+    uint32_t block, thread_num;
+    SyncCondition block_join;
     bool started, execute;
     uint32_t tensor_count, scalar_count;
     uint64_t tensors_offset, scalars_offset;
@@ -47,9 +46,9 @@ struct CoreControl {
     Work *blocks;
     PeCalendar calendars[PE_PER_CORE];
     SramAccess access;
+    GlobalContext global;
     TaskRecord *first_control;
 };
-static_assert(std::is_standard_layout_v<TaskSignal> && std::is_trivially_copyable_v<TaskSignal>);
 static_assert(std::is_standard_layout_v<TaskRecord> && std::is_trivially_copyable_v<TaskRecord>);
 static_assert(std::is_standard_layout_v<CoreControl> && std::is_trivially_copyable_v<CoreControl>);
 }  // namespace wse

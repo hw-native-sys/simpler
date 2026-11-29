@@ -274,6 +274,25 @@ def generate_wse_trace(capture, max_level=None):  # noqa: PLR0912, PLR0915
         if seq not in covered_publications:
             events.append({**event, **endpoint, "args": args})
         events.extend({**flow, **endpoint, "args": {"seq": seq}} for flow in flows.get(seq, ()))
+    if level >= 2:
+        for row in capture.get("calendar_sync", []):
+            core, pe = row["core_id"], row["pe_id"]
+            if not 0 <= core < cores or not 0 <= pe < pes:
+                raise ValueError("invalid calendar synchronization issuer")
+            lv = 3 if row["operation"] == "load" and row["value"] != row["target"] else 2
+            if lv <= level:
+                events.append(
+                    {
+                        "ph": "i",
+                        "s": "t",
+                        "cat": "wse.sync.calendar",
+                        "pid": lv,
+                        "tid": _pe_tid(lv, cores, pes, core, pe),
+                        "ts": (row["monotonic_ns"] - origin) / 1000,
+                        "name": f"{row['role']} · {row['operation']} +{row['offset']:#x}",
+                        "args": {k: v for k, v in row.items() if k != "monotonic_ns"},
+                    }
+                )
     return {
         "traceEvents": events,
         "displayTimeUnit": "ns",

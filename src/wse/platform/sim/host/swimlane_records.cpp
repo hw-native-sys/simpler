@@ -9,6 +9,7 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 #include "swimlane_records.h"
+#include "calendar_sync_records.h"
 #include "host/raii_scope_guard.h"
 #include <atomic>
 #include <cstddef>
@@ -73,7 +74,7 @@ void write_tasks(std::ostream &out, const WseGraphDescriptor &descriptor) {
 
 bool write_swimlane_records(
     const std::filesystem::path &output_dir, const WseGraphDescriptor &descriptor, uint64_t epoch, int32_t level,
-    const WseRun *run, decltype(&wse_run_events) run_events
+    const WseRun *run, decltype(&wse_run_events) run_events, decltype(&wse_sync_records) sync_records
 ) {
     const auto target = output_dir / "chip_swimlane_records.json";
     static std::atomic<uint64_t> next_file{0};
@@ -119,7 +120,33 @@ bool write_swimlane_records(
             out << '}';
         }
     }
-    out << "]}\n";
+    out << ']';
+    if (level >= 2) {
+        out << ",\"calendar_sync\":[";
+        bool first_record = true;
+        for (uint32_t lane = 0; lane < lanes; ++lane) {
+            uint64_t count = 0;
+            const auto *records = sync_records(run, lane, &count);
+            for (uint64_t i = 0; i < count; ++i) {
+                const auto &r = records[i];
+                const char *op = r.operation == WseSyncOperation::LOAD  ? "load" :
+                                 r.operation == WseSyncOperation::STORE ? "store" :
+                                                                          "add";
+                out << (first_record ? "" : ",\n") << "{\"seq\":" << r.sequence
+                    << ",\"monotonic_ns\":" << r.monotonic_ns << ",\"core_id\":" << lane / WSE_PE_PER_CORE
+                    << ",\"pe_id\":" << lane % WSE_PE_PER_CORE << ",\"task_id\":" << r.task;
+                if (r.block != UINT32_MAX) out << ",\"block_idx\":" << r.block;
+                out << ",\"role\":\"" << sync_role_name(r.role) << "\",\"operation\":\"" << op
+                    << "\",\"offset\":" << r.offset << ",\"bytes\":" << sizeof(uint32_t) << ",\"value\":" << r.value
+                    << ",\"target\":" << r.target;
+                if (r.operation == WseSyncOperation::ADD) out << ",\"previous\":" << r.previous;
+                out << '}';
+                first_record = false;
+            }
+        }
+        out << ']';
+    }
+    out << "}\n";
     out.close();
     if (out.fail()) return false;
     std::error_code error;

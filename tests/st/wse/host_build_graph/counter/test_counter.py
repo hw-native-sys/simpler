@@ -43,7 +43,8 @@ def prepare(worker, base, split, gated=False, *, owners=None):
     tensors = prepare_values(base)
     args, buffers = TaskArgs(), []
     for index, tensor in enumerate(tensors):
-        buffer = layout_view(worker, tensor.nbytes, core=owners[index] if owners is not None else len(buffers) % 40)
+        core = owners[index - 1] if index and owners is not None else index
+        buffer = layout_view(worker, tensor.nbytes, core=core)
         copy_to(worker, buffer, tensor)
         buffers.append(buffer)
         view = buffer.tensor(

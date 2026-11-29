@@ -1,8 +1,8 @@
 # Fixed device memory
 
 WSE establishes its memory windows when the Worker initializes. The platform
-provides one local application window per Core and an optional global memory
-window per chip. Addresses and lengths belong to the
+provides one local application window per Core, a shared sync SRAM window on
+each chip, and an optional chip-global memory window. Addresses and lengths belong to the
 device context and stay valid until it closes.
 
 The simulation configures each Core's total SRAM capacity and runtime
@@ -17,6 +17,13 @@ The simulation spec sets the chip-global window capacity with
 `hardware.global_memory_bytes`. A zero capacity disables this window.
 Host copies can populate both local and global windows. Moving data from
 global memory to a Core during execution requires a separate transfer.
+
+The fixed device specification sets two capacities, `hardware.kernel_sync_sram_bytes`
+and `hardware.calendar_sync_sram_bytes`. Each executing Core receives the same
+kernel base and extent in its GlobalContext. The Host planner assigns dependency
+words within the calendar region. The platform initializes the memory when
+creating the Worker. Kernel words persist between submissions until their owners
+reset them at a safe synchronization point.
 
 ## Worker usage
 
@@ -58,7 +65,12 @@ The Worker owns the fixed windows. `malloc` and `free` are unsupported on
 this platform. Window identity and the existing run-borrowing rules protect
 in-flight device work. Closing the Worker invalidates its addresses after
 execution drains. Device contexts have independent windows and ownership
-registries.
+registries. The kernel and calendar sync areas are zero on Worker initialization and
+persist across submissions. Kernels may reuse their offsets after consumers
+finish, or after an explicit acknowledgment. Once the preceding execution
+drains, the Host binds a calendar word to its current value plus the number
+of required publications. Every participating PE compares against that bound
+target, including when the 32-bit count wraps.
 
 ## Runtime reservation
 
@@ -69,10 +81,12 @@ for each distinct task it executes, and that task's `dependencies`. Each Block's
 Tensor and scalar descriptors reside with the Core that executes it. Task
 records contain references to their predecessors' completion signals.
 
-An SS stores its `task_signal` on its submitted Core. For a Group, the Core
-assigned to logical Block 0 holds one signal shared by all members. That signal
-counts unfinished Blocks and, for `sync_start`, participating PEs yet to arrive. The
-last Block to finish publishes task completion, whichever Core executes it.
+Calendar completion, Block joins and Group arrivals use words in the chip-shared
+runtime sync range. Participating PEs independently read or update their
+assigned words. Kernel authors can publish a value in the application sync
+range with a release store, observe it with an acquire load, or use an atomic
+read-modify-write for multiple producers. Use a payload's local or global
+address separately from its synchronization address.
 
 Every Core executing a kernel holds a `region_map` of the fixed SRAM windows
 and the `allocations` admitted for this run's Tensor arguments. A kernel can
@@ -83,7 +97,10 @@ Set `CallConfig.output_prefix` to obtain `wse_sram.json`. In `sections`, each
 entry gives its `name`, numeric `kind`, owning Core, address and byte length.
 In `cores`, compare each `runtime_used` with its `reserve`. The valid runtime
 address interval is `[runtime_base, runtime_base + reserve)`.
-The `global_memory` entry gives the chip-global base and capacity. The simulator reserves
+The `sync_memory` entry gives the chip-wide base and capacity, application
+size, runtime offset and size, and each allocated calendar word's offset,
+width, initial value, target and role. `global_memory` gives the chip-global
+base and capacity. The simulator reserves
 virtual memory at init and the OS backs pages as they are touched. The
 committed-memory count describes modeled capacity, and `application_used`
 includes the whole registered local application window. Tracking written bytes
@@ -91,7 +108,7 @@ requires observing individual transfers and stores.
 
 As an example, place one SS on Core 6, its synchronized Group on Cores 2 and
 6, and a final SS on Core 3. Each of the three participating Cores holds its
-own task records. Core 2 holds the Group signal when Block 0 is assigned there.
+own task records. The Group arrival word belongs to chip-shared sync SRAM.
 Adding SS tasks on Core 6 grows Core 6's task state. Core 0 remains at its fixed
 control-record size. The same rules apply when the caller assigns work to Core 0.
 

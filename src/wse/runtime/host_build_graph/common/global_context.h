@@ -8,15 +8,26 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
  */
-#pragma once
 
-#include "../../sim/operations/counter_ops.h"
+#pragma once
+#include <cstdint>
+#include <stdexcept>
 
 namespace wse {
-using temporary::counter_poll;
-using temporary::counter_signal;
-using temporary::CounterPollResult;
-using temporary::CounterSignalResult;
-using temporary::CounterStatus;
-using temporary::CounterView;
+struct KernelSyncRegion {
+    uint64_t base, bytes;
+    uint64_t at(uint64_t offset, uint64_t size, uint64_t alignment = 1) const {
+        if (!base || !size || offset > bytes || size > bytes - offset || !alignment || (alignment & (alignment - 1)) ||
+            (base + offset) % alignment)
+            throw std::out_of_range("WSE kernel sync SRAM access exceeds its bounds or alignment");
+        return base + offset;
+    }
+};
 }  // namespace wse
+
+// SRAM address map for the executing PE.
+struct GlobalContext {
+    uint64_t sram_base;
+    uint64_t sram_access_offset;
+    wse::KernelSyncRegion kernel_sync;
+};

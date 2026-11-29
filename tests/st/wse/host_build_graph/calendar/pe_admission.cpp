@@ -8,8 +8,10 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
  */
+#include "host_build_graph/host/calendar_sync_layout.h"
 #include <cstdio>
 #include <array>
+#include <string_view>
 #include "launch.h"
 #include "calendar_plan.h"
 
@@ -54,16 +56,27 @@ int main() {
     wire.placements[0].core_id = 0;
     wire.placements[0].thread_num = 1;
 
+    alignas(uint32_t) std::byte sync_storage[128]{};
+    const uint64_t sync_base = reinterpret_cast<uintptr_t>(sync_storage);
+    wse::SramRegion sync_region{sync_base, sizeof(sync_storage), sizeof(sync_storage), sync_base};
     const auto admit = [&](const char *name) {
+        std::vector<WseSyncWord> words;
+        wse::HostCalendarSyncLayout layout{sync_region, words};
+        auto binding = layout.binding();
         char error[256]{};
-        auto *run = wse_create_run(&descriptor, 2, 1, regions, 2, nullptr, 0, 0, error, sizeof(error));
+        auto *run = wse_create_run(&descriptor, 2, 1, regions, 2, nullptr, 0, &binding, 0, error, sizeof(error));
         std::printf("%s %s\n", name, run ? "accepted" : "rejected");
         if (!run) std::fprintf(stderr, "%s\n", error);
         const auto idle_usage = run ? wse_runtime_used(run, 1) : 0;
         wse_destroy_run(run);
         return idle_usage;
     };
+    // A single-PE leaf needs neither a publication nor a join.
+    sync_region.runtime_base = sync_region.base + sync_region.capacity;
+    sync_region.reserve = 0;
     const uint64_t idle_usage = admit("explicit_core_0");
+    sync_region.reserve = sync_region.capacity;
+    sync_region.runtime_base = sync_region.base;
     descriptor.nodes_address =
         reinterpret_cast<uintptr_t>(&wire) + offsetof(WseGraphDescriptor, pe_calendar_indices_offset);
     admit("truncated_descriptor");
@@ -105,6 +118,19 @@ int main() {
     wire.placements[1].thread_num = 1;
     wire.node.sync_start = 1;
     admit("synchronous_pair");
+    // This pair needs two words (completion and arrivals). One word must fail at bind.
+    sync_region.reserve = sizeof(uint32_t);
+    sync_region.runtime_base = sync_region.base + sync_region.capacity - sync_region.reserve;
+    std::vector<WseSyncWord> words;
+    wse::HostCalendarSyncLayout layout{sync_region, words};
+    auto binding = layout.binding();
+    char sync_error[256]{};
+    auto *overflow =
+        wse_create_run(&descriptor, 2, 1, regions, 2, nullptr, 0, &binding, 0, sync_error, sizeof(sync_error));
+    if (overflow || std::string_view(sync_error).find("sync SRAM capacity exhausted") == std::string_view::npos)
+        return 1;
+    sync_region.reserve = sync_region.capacity;
+    sync_region.runtime_base = sync_region.base;
     std::swap(wire.pe_rows[0], wire.pe_rows[1]);
     admit("wrong_block_row");
     std::swap(wire.pe_rows[0], wire.pe_rows[1]);

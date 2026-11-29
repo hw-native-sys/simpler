@@ -9,6 +9,7 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 #include "dr_api.h"
+#include "sync_operand.h"
 #include "drmgr.h"
 #include "drutil.h"
 #include "drwrap.h"
@@ -24,6 +25,7 @@ namespace {
 struct Window {
     uintptr_t owner, base, bytes;
     int32_t core;
+    uintptr_t app_bytes;
 };
 enum class TileDetail { SEMANTIC, OPERANDS, TILE_ONLY };
 struct Transfer {
@@ -34,15 +36,16 @@ struct Transfer {
 struct Lane {
     uintptr_t owner, core, pe, task, block;
     Transfer tile{};
+    WordAccess pending{};
 };
 struct Session {
     void *mutex;
     file_t output;
     process_id_t pid;
     std::vector<Window> windows;
-    bool remote_only;
+    bool remote_only, sync;
     TileDetail detail;
-    uint64_t host_records{0}, pe_records{0}, tile_records{0};
+    uint64_t host_records{0}, pe_records{0}, tile_records{0}, sync_records{0};
 };
 Session *session;
 reg_id_t tls_register;
@@ -74,6 +77,10 @@ Lane *&lane() {
     auto *base = static_cast<char *>(dr_get_dr_segment_base(tls_register));
     return *reinterpret_cast<Lane **>(base + tls_offset);
 }
+WordAccess *&pending() {
+    auto *base = static_cast<char *>(dr_get_dr_segment_base(tls_register));
+    return *reinterpret_cast<WordAccess **>(base + tls_offset + sizeof(void *));
+}
 uintptr_t arg(void *wrap, int n) { return reinterpret_cast<uintptr_t>(drwrap_get_arg(wrap, n)); }
 uint64_t now() {
     timespec t{};
@@ -83,12 +90,16 @@ uint64_t now() {
 void window(void *wrap, void **) {
     Lock lock;
     if (dr_get_process_id() != session->pid) fail("record one Worker process per trace");
-    Window w{arg(wrap, 0), arg(wrap, 2), arg(wrap, 3), static_cast<int32_t>(arg(wrap, 1))};
+    const auto core = static_cast<int32_t>(arg(wrap, 1));
+    Window w{arg(wrap, 0), arg(wrap, 2), arg(wrap, 3), core, core == -2 ? arg(wrap, 4) : arg(wrap, 3)};
+    if (w.app_bytes > w.bytes) fail("invalid application window prefix");
     session->windows.push_back(w);
     emit(
-        "{\"kind\":\"window\",\"owner\":%llu,\"base\":%llu,\"bytes\":%llu,\"core_id\":%d}\n", w.owner, w.base, w.bytes,
+        "{\"kind\":\"window\",\"owner\":%llu,\"base\":%llu,\"bytes\":%llu,\"core_id\":%d", w.owner, w.base, w.bytes,
         w.core
     );
+    if (w.core == -2) emit(",\"app_bytes\":%llu", w.app_bytes);
+    emit("}\n");
 }
 void close_window(void *wrap, void **) {
     Lock lock;
@@ -114,6 +125,7 @@ void copy(void *wrap, void **) {
     auto address = arg(wrap, 1), bytes = arg(wrap, 2);
     for (const auto &w : session->windows) {
         if (intersects(w, address, bytes)) {
+            if (w.core == -2) fail("Host copy intersects chip synchronization SRAM");
             ++session->host_records;
             emit(
                 "{\"kind\":\"host\",\"owner\":%llu,\"op\":\"%s\",\"addr\":%llu,\"bytes\":%llu,\"monotonic_ns\":%llu}\n",
@@ -148,6 +160,7 @@ void enter(void *wrap, void **) {
 void leave(void *wrap, void *) {
     auto *state = lane();
     if (!wrap || !state) fail("exceptional or unmatched PE return");
+    if (pending()) fail("unfinished synchronization instruction at kernel exit");
     if (state->tile.rows) fail("kernel returned with an unfinished Tile transfer");
     lane() = nullptr;
     scope_event(*state, "pe_end");
@@ -176,6 +189,7 @@ void tile_begin(void *wrap, void **) {
         if (!intersects(w, address, extent)) continue;
         if (address < w.base || extent > w.bytes - (address - w.base)) fail("Tile transfer crosses a memory window");
         if (who->owner != w.owner) fail("Tile transfer uses another Worker's window");
+        if (w.core == -2) fail("Tile transfer targets synchronization SRAM");
         tile.selected = !session->remote_only || (w.core >= 0 && static_cast<uintptr_t>(w.core) != who->core);
         if (!tile.selected) return;
         emit(
@@ -237,13 +251,35 @@ void module_load(void *, const module_data_t *module, bool) {
         if (pc && !drwrap_wrap(pc, probe.pre, probe.post)) fail("cannot attach WSE trace boundary", pc);
     }
 }
-void record(Lane &who, uintptr_t address, uint bytes, bool write, app_pc pc, bool supported, bool scalar) {
+void record(
+    Lane &who, uintptr_t address, uint bytes, bool write, app_pc pc, bool supported, bool scalar,
+    WordAccess *word = nullptr
+) {
     Lock lock;
     for (const auto &w : session->windows) {
         if (intersects(w, address, bytes)) {
             if (address < w.base || bytes > w.bytes - (address - w.base)) fail("operand crosses a memory window", pc);
             if (who.owner != w.owner) fail("PE accessed another Worker's window", pc);
-            if (session->remote_only && (w.core < 0 || static_cast<uintptr_t>(w.core) == who.core)) return;
+            const bool sync = w.core == -2;
+            if (sync && (address - w.base > w.app_bytes || bytes > w.app_bytes - (address - w.base)))
+                fail("kernel accessed private calendar synchronization SRAM", pc);
+            if (sync && !session->sync) return;
+            if (!sync && session->detail == TileDetail::TILE_ONLY) return;
+            if (!sync && session->remote_only && (w.core < 0 || static_cast<uintptr_t>(w.core) == who.core)) return;
+            if (sync || (word && word->op != WordOp::LOAD && word->op != WordOp::STORE)) {
+                if (!word || word->op == WordOp::NONE) fail("unsupported synchronization word instruction", pc);
+                if (sync && ((bytes != 1 && bytes != 2 && bytes != 4 && bytes != 8) || address % bytes))
+                    fail("synchronization SRAM needs aligned scalar words", pc);
+                if (pending()) fail("overlapping instrumented memory instructions", pc);
+                who.pending = *word;
+                who.pending.sync = sync;
+                who.pending.address = address;
+                who.pending.width = bytes;
+                who.pending.pc = pc;
+                who.pending.begin = now();
+                pending() = &who.pending;
+                return;
+            }
             if (!supported) fail("unsupported machine operand intersects traced memory", pc);
             auto &tile = who.tile;
             if (tile.rows) {
@@ -295,6 +331,42 @@ bool scalar_transfer(instr_t *inst, bool write) {
     return reg_is_gpr(reg) || (reg >= DR_REG_S0 && reg <= DR_REG_S31) || (reg >= DR_REG_D0 && reg <= DR_REG_D31) ||
            (reg >= DR_REG_H0 && reg <= DR_REG_H31) || (reg >= DR_REG_B0 && reg <= DR_REG_B31);
 }
+void word_complete() {
+    const auto a = *pending();
+    pending() = nullptr;
+    dr_mcontext_t regs{};
+    regs.size = sizeof(regs);
+    regs.flags = DR_MC_INTEGER;
+    if (!dr_get_mcontext(dr_get_current_drcontext(), &regs)) fail("cannot read retired word operand", a.pc);
+    const auto result = returns_value(a.result) ? word_value(a.result, regs, a.width) : 0;
+    const bool load = a.op == WordOp::LOAD || a.op == WordOp::LOAD_EXCLUSIVE;
+    const bool store = a.op == WordOp::STORE || a.op == WordOp::STORE_EXCLUSIVE;
+    const bool conditional = a.op == WordOp::CAS || a.op == WordOp::STORE_EXCLUSIVE;
+    if (conditional && !returns_value(a.result)) fail("conditional write discards its status or observed value", a.pc);
+    const bool success = a.op == WordOp::CAS ? result == a.expected : a.op != WordOp::STORE_EXCLUSIVE || result == 0;
+    auto &who = *lane();
+    if (!a.sync) {
+        if (!store) record(who, a.address, a.width, false, a.pc, true, true);
+        if (!load && success) record(who, a.address, a.width, true, a.pc, true, true);
+        return;
+    }
+    Lock lock;
+    ++session->sync_records;
+    const char *order =
+        a.acquire ? (a.release && success ? "acq_rel" : "acquire") : (a.release && success ? "release" : "relaxed");
+    emit(
+        "{\"kind\":\"sync\",\"owner\":%llu,\"issuer_core_id\":%llu,\"pe_id\":%llu,"
+        "\"op\":\"%s\",\"addr\":%llu,\"bytes\":%u,\"pc\":%llu,\"monotonic_ns\":%llu,\"end_ns\":%llu,"
+        "\"order\":\"%s\"",
+        who.owner, who.core, who.pe, load ? "read" : (store ? "write" : "rmw"), a.address, a.width,
+        reinterpret_cast<uintptr_t>(a.pc), a.begin, now(), order
+    );
+    if (!store && returns_value(a.result)) emit(",\"observed\":%llu", result);
+    if (!load && success && (store || returns_value(a.result) || a.op == WordOp::SWAP))
+        emit(",\"written\":%llu", store ? a.operand : rmw_result(a, result));
+    if (conditional) emit(",\"success\":%s", success ? "true" : "false");
+    emit("}\n");
+}
 void memory_instruction(app_pc pc) {
     auto *who = lane();
     if (!who) return;
@@ -307,6 +379,14 @@ void memory_instruction(app_pc pc) {
     auto *inst = instr_from_noalloc(&storage);
     if (!dr_get_mcontext(ctx, &regs) || !decode(ctx, pc, inst)) fail("cannot decode machine operand", pc);
     const int opcode = instr_get_opcode(inst);
+    uint32_t bits;
+    std::memcpy(&bits, pc, sizeof(bits));
+    const auto op = atomic_operation(inst, bits);
+    if (op != WordOp::NONE) {
+        auto a = atomic_word(op, bits, regs);
+        record(*who, a.address, a.width, false, pc, true, true, &a);
+        return;
+    }
     if (opcode == OP_dc_zva) {
         uint64_t dczid;
         asm volatile("mrs %0, dczid_el0" : "=r"(dczid));
@@ -330,14 +410,27 @@ void memory_instruction(app_pc pc) {
         const auto operand = write ? instr_get_dst(inst, pos) : instr_get_src(inst, pos);
         const uint bytes = drutil_opnd_mem_size_in_bytes(operand, inst);
         if (!bytes || opnd_is_vector_base_disp(operand)) fail("unsupported operand width or addressing", pc);
-        record(*who, reinterpret_cast<uintptr_t>(addr), bytes, write, pc, supported, scalar_transfer(inst, write));
+        const bool scalar = scalar_transfer(inst, write);
+        WordAccess a{};
+        if (session->sync && scalar && bytes <= 8) {
+            const auto data = write ? instr_get_src(inst, 0) : instr_get_dst(inst, 0);
+            const auto reg = opnd_get_reg(data);
+            if (reg_is_gpr(reg) || reg == DR_REG_XZR || reg == DR_REG_WZR) {
+                a.op = write ? WordOp::STORE : WordOp::LOAD;
+                a.acquire = opcode == OP_ldar || opcode == OP_ldarb || opcode == OP_ldarh;
+                a.release = opcode == OP_stlr || opcode == OP_stlrb || opcode == OP_stlrh;
+                if (write) a.operand = word_value(reg, regs, bytes);
+                else a.result = reg;
+            }
+        }
+        record(
+            *who, reinterpret_cast<uintptr_t>(addr), bytes, write, pc, supported, scalar,
+            a.op == WordOp::NONE ? nullptr : &a
+        );
     }
     if (!index) fail("no effective address available for memory instruction", pc);
 }
-dr_emit_flags_t instrument(void *ctx, void *, instrlist_t *bb, instr_t *inst, bool, bool, void *) {
-    if (!instr_is_app(inst) || instr_is_prefetch(inst) ||
-        (!instr_reads_memory(inst) && !instr_writes_memory(inst) && instr_get_opcode(inst) != OP_dc_zva))
-        return DR_EMIT_DEFAULT;
+void guarded_call(void *ctx, instrlist_t *bb, instr_t *inst, uint offset, app_pc pc) {
     auto *active = INSTR_CREATE_label(ctx);
     auto *done = INSTR_CREATE_label(ctx);
     constexpr reg_id_t scratch = DR_REG_X0;
@@ -345,17 +438,37 @@ dr_emit_flags_t instrument(void *ctx, void *, instrlist_t *bb, instr_t *inst, bo
         instrlist_meta_preinsert(bb, inst, i);
     };
     dr_save_reg(ctx, bb, inst, scratch, SPILL_SLOT_1);
-    dr_insert_read_raw_tls(ctx, bb, inst, tls_register, tls_offset, scratch);
+    dr_insert_read_raw_tls(ctx, bb, inst, tls_register, offset, scratch);
     add(INSTR_CREATE_cbnz(ctx, opnd_create_instr(active), opnd_create_reg(scratch)));
     dr_restore_reg(ctx, bb, inst, scratch, SPILL_SLOT_1);
     add(XINST_CREATE_jump(ctx, opnd_create_instr(done)));
     add(active);
     dr_restore_reg(ctx, bb, inst, scratch, SPILL_SLOT_1);
-    dr_insert_clean_call_ex(
-        ctx, bb, inst, reinterpret_cast<void *>(memory_instruction), DR_CLEANCALL_READS_APP_CONTEXT, 1,
-        OPND_CREATE_INTPTR(instr_get_app_pc(inst))
-    );
+    if (pc) {
+        dr_insert_clean_call_ex(
+            ctx, bb, inst, reinterpret_cast<void *>(memory_instruction), DR_CLEANCALL_READS_APP_CONTEXT, 1,
+            OPND_CREATE_INTPTR(pc)
+        );
+    } else {
+        dr_insert_clean_call_ex(
+            ctx, bb, inst, reinterpret_cast<void *>(word_complete), DR_CLEANCALL_READS_APP_CONTEXT, 0
+        );
+    }
     add(done);
+}
+dr_emit_flags_t instrument(void *ctx, void *, instrlist_t *bb, instr_t *inst, bool, bool, void *) {
+    if (!instr_is_app(inst) || instr_is_prefetch(inst) ||
+        (!instr_reads_memory(inst) && !instr_writes_memory(inst) && instr_get_opcode(inst) != OP_dc_zva))
+        return DR_EMIT_DEFAULT;
+    guarded_call(ctx, bb, inst, tls_offset, instr_get_app_pc(inst));
+    if (!session->sync) {
+        uint32_t bits;
+        std::memcpy(&bits, instr_get_app_pc(inst), sizeof(bits));
+        if (atomic_operation(inst, bits) == WordOp::NONE) return DR_EMIT_DEFAULT;
+    }
+    auto *after = INSTR_CREATE_label(ctx);
+    instrlist_meta_postinsert(bb, inst, after);
+    guarded_call(ctx, bb, after, tls_offset + sizeof(void *), nullptr);
     return DR_EMIT_DEFAULT;
 }
 dr_signal_action_t handle_signal(void *, dr_siginfo_t *info) {
@@ -367,21 +480,23 @@ void finish() {
     if (dr_get_process_id() == session->pid) {
         if (!session->windows.empty()) fail("Worker did not close its windows");
         emit(
-            "{\"kind\":\"end\",\"host_records\":%llu,\"pe_records\":%llu,\"tile_records\":%llu}\n",
-            session->host_records, session->pe_records, session->tile_records
+            "{\"kind\":\"end\",\"host_records\":%llu,\"pe_records\":%llu,\"tile_records\":%llu,\"sync_records\":%llu}"
+            "\n",
+            session->host_records, session->pe_records, session->tile_records, session->sync_records
         );
         dr_close_file(session->output);
     }
     dr_mutex_destroy(session->mutex);
     delete session;
-    dr_raw_tls_cfree(tls_offset, 1);
+    dr_raw_tls_cfree(tls_offset, 2);
     drwrap_exit();
     drutil_exit();
     drmgr_exit();
 }
 }  // namespace
 DR_EXPORT void dr_client_main(client_id_t, int argc, const char *argv[]) {
-    if (argc != 5) fail("expected output filename, capture mode, capture ID and Tile detail");
+    if (argc != 5 && (argc != 6 || std::strcmp(argv[5], "sync")))
+        fail("expected output filename, capture mode, capture ID and Tile detail");
     const char *mode = argv[2], *id = argv[3];
     const bool remote_only = std::strcmp(mode, "remote") == 0;
     if (!remote_only && std::strcmp(mode, "all") != 0) fail("invalid memory capture mode");
@@ -393,15 +508,17 @@ DR_EXPORT void dr_client_main(client_id_t, int argc, const char *argv[]) {
     else fail("unknown WSE Tile detail");
     auto fd = dr_open_file(argv[1], DR_FILE_WRITE_REQUIRE_NEW | DR_FILE_CLOSE_ON_FORK);
     if (fd == INVALID_FILE) fail("cannot exclusively create raw output");
-    session = new Session{dr_mutex_create(), fd, dr_get_process_id(), {}, remote_only, detail};
+    session = new Session{dr_mutex_create(), fd, dr_get_process_id(), {}, remote_only, argc == 6, detail};
     emit(
-        "{\"kind\":\"capture\",\"version\":2,\"pid\":%d,\"mode\":\"%s\",\"capture_id\":\"%s\",\"tile_detail\":\"%s\"}"
+        "{\"kind\":\"capture\",\"version\":2,\"pid\":%d,\"mode\":\"%s\",\"capture_id\":\"%s\",\"tile_detail\":\"%s\","
+        "\"sync_capture\":%s}"
         "\n",
-        session->pid, mode, id, argv[4]
+        session->pid, mode, id, argv[4], session->sync ? "true" : "false"
     );
-    if (!drmgr_init() || !drwrap_init() || !drutil_init() || !dr_raw_tls_calloc(&tls_register, &tls_offset, 1, 0))
+    if (!drmgr_init() || !drwrap_init() || !drutil_init() || !dr_raw_tls_calloc(&tls_register, &tls_offset, 2, 0))
         fail("DynamoRIO initialization failed");
-    if ((detail != TileDetail::TILE_ONLY && !drmgr_register_bb_instrumentation_event(nullptr, instrument, nullptr)) ||
+    if (((session->sync || detail != TileDetail::TILE_ONLY) &&
+         !drmgr_register_bb_instrumentation_event(nullptr, instrument, nullptr)) ||
         !drmgr_register_module_load_event(module_load) || !drmgr_register_signal_event(handle_signal) ||
         !drmgr_register_exit_event(finish))
         fail("cannot install instrumentation");
