@@ -17,6 +17,7 @@
 
 #include "device_runner.h"
 
+#include <cstdlib>
 #include "run_retention_probe.h"
 
 #include "common/strace.h"
@@ -762,6 +763,12 @@ LaunchTransactionResult DeviceRunner::launch_execution_impl(PreparedExecution &p
 }
 
 LaunchTransactionResult DeviceRunner::launch_run(PreparedExecution &prepared, LaunchPermit permit) {
+    static const bool use_observer = [] {
+        const char *setting = std::getenv("SIMPLER_AICPU_CPU7_OBSERVER");
+        return std::strcmp(SIMPLER_RUNTIME_NAME, "tensormap_and_ringbuffer") == 0 && setting != nullptr &&
+               std::strcmp(setting, "1") == 0;
+    }();
+    const char *entry = use_observer ? "simpler_aicpu_exec_cpu7" : host::KernelNames::RunName;
     Runtime &runtime = *prepared.runtime;
     const int num_aicore = prepared.num_aicore;
     const int launch_aicpu_num = prepared.launch_aicpu_num;
@@ -922,7 +929,7 @@ LaunchTransactionResult DeviceRunner::launch_run(PreparedExecution &prepared, La
             STRACE_HOST_SPAN_AT("chip.run.runner_run.aicpu_launch", STRACE_NOW_NS(), 0, 2);
             int launch_rc = launch_aicpu_payload(
                 streams.aicpu, prepared.kernel_args.launch_payload(), prepared.kernel_args.launch_payload_bytes(),
-                host::KernelNames::RunName, aicpu_launch_n
+                entry, aicpu_launch_n
             );
             if (launch_rc != 0) {
                 LOG_ERROR("launch_aicpu_payload (main) failed: %d", launch_rc);

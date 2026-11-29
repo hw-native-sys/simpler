@@ -30,6 +30,7 @@
 #include "aicpu/device_run_result_base_aicpu.h"
 #include "aicpu/orch_so_file.h"
 #include "aicpu/platform_entry_args.h"
+#include "common/cpu7_device.h"
 #include "entry_cache_maintenance.h"
 #include "callable_protocol.h"
 #include "common/kernel_args.h"
@@ -187,7 +188,10 @@ struct AicpuExecutor {
     SchedulerContext sched_ctx_;
 
     // ===== Methods =====
-    int32_t init(Runtime *runtime, EntryArgsPreparation &entry_args_preparation);
+    int32_t init(
+        Runtime *runtime, EntryArgsPreparation &entry_args_preparation, cpu7::Mode mode = cpu7::Mode::Off,
+        bool confirmed = false
+    );
     // (Re)load a callable's orchestration SO into orch_so_table_[callable_id].
     // Register-only: the register_callable entry calls this to dlopen and
     // populate the slot. The run path never loads — it consumes an already
@@ -302,7 +306,8 @@ bool adopt_launch_entry_args(Runtime *runtime, int32_t thread_idx) {
 
 }  // namespace
 
-int32_t AicpuExecutor::init(Runtime *runtime, EntryArgsPreparation &entry_args_preparation) {
+int32_t
+AicpuExecutor::init(Runtime *runtime, EntryArgsPreparation &entry_args_preparation, cpu7::Mode mode, bool confirmed) {
     if (runtime == nullptr) {
         LOG_ERROR("runtime is nullptr");
         init_failed_.store(true, std::memory_order_release);
@@ -363,6 +368,10 @@ int32_t AicpuExecutor::init(Runtime *runtime, EntryArgsPreparation &entry_args_p
         aicpu_thread_num_ = nthreads;
         sched_thread_num_ = nthreads - 1;
         serial_orch_sched_ = runtime->dev.serial_orch_sched;
+        const bool observe = cpu7::requested(mode) && confirmed && nthreads == cpu7::owners + 1 &&
+                             runtime->get_worker_count() == cpu7::owners * cpu7::cores_per_owner && !serial_orch_sched_;
+        if (observe) cpu7::observer.begin();
+        cpu7::eligible.store(observe, std::memory_order_relaxed);
 
         hs_arrived_.store(0, std::memory_order_relaxed);
 #if SIMPLER_DFX
@@ -1049,6 +1058,9 @@ int32_t AicpuExecutor::run(Runtime *runtime, EntryArgsPreparation entry_args_pre
     // Orchestrator check
     if (thread_idx >= sched_thread_num_) {
         run_rc = run_orchestration(runtime, thread_idx, entry_args_preparation);
+        if (run_rc == 0 && cpu7::eligible.load(std::memory_order_relaxed) && !sched_ctx_.is_completed()) {
+            cpu7::observer.observe(cpu7::observer.generation(), reg_load_acquire);
+        }
         if (run_rc != 0) {
             // This thread submitted nothing the scheduler could run, so it has
             // no normal path to vouch for; its return carries the failure.
@@ -1093,6 +1105,7 @@ int32_t AicpuExecutor::run(Runtime *runtime, EntryArgsPreparation entry_args_pre
     // would spin until the op-execute timeout.
     // platform_retire_aicore_group claims per core, so a concurrent
     // emergency_shutdown sweep and this call retire each core exactly once.
+    cpu7::close();
     int32_t shutdown_rc = sched_ctx_.shutdown(thread_idx, runtime);
     // Both outcomes reach the terminal record before this thread's arrival, and
     // with the state that produced each: folding shutdown_rc into run_rc first
@@ -1277,7 +1290,7 @@ extern "C" __attribute__((visibility("default"))) int simpler_aicpu_register_cal
  * @param runtime Pointer to Runtime structure
  * @return 0 on success, non-zero on error
  */
-extern "C" int32_t aicpu_execute(Runtime *runtime) {
+int32_t aicpu_execute_with_observer(Runtime *runtime, cpu7::Mode mode, bool confirmed) {
     if (runtime == nullptr) {
         LOG_ERROR("%s", "Invalid argument: null Runtime pointer");
         return -1;
@@ -1295,7 +1308,7 @@ extern "C" int32_t aicpu_execute(Runtime *runtime) {
         // init() barriers every thread internally until init is complete on the
         // leader (or a thread failed), then returns the status — so a non-zero
         // return is authoritative on all threads and no extra spin is needed.
-        if (g_aicpu_executor.init(runtime, entry_args_preparation) != 0) {
+        if (g_aicpu_executor.init(runtime, entry_args_preparation, mode, confirmed) != 0) {
             LOG_ERROR("%s", "aicpu_execute: Initialization failed, aborting execution");
             return -1;
         }
@@ -1344,4 +1357,8 @@ extern "C" int32_t aicpu_execute(Runtime *runtime) {
 
     LOG_INFO("%s", "aicpu_execute: Kernel execution completed successfully");
     return 0;
+}
+
+extern "C" int32_t aicpu_execute(Runtime *runtime) {
+    return aicpu_execute_with_observer(runtime, cpu7::Mode::Off, false);
 }

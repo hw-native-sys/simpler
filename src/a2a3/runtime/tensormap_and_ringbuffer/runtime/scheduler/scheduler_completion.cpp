@@ -333,15 +333,22 @@ void SchedulerContext::clear_running_slot(CoreExecState &core) {
     core.running_reg_task_id = AICPU_TASK_INVALID;
 }
 
+template <bool Observe>
 void SchedulerContext::check_running_cores_for_completion(
     int32_t thread_idx, Handshake *hank, int32_t &completed_this_turn, int32_t &cur_thread_completed,
-    bool &made_progress, ChipTaskSlotState *deferred_release_slot_states[], int32_t &deferred_release_count
+    bool &made_progress, ChipTaskSlotState *deferred_release_slot_states[], int32_t &deferred_release_count,
+    uint32_t skip
 ) {
+    (void)skip;
 #if SIMPLER_SCHED_PROFILING
     auto &chip_swimlane = sched_chip_swimlane_[thread_idx];
 #endif
     CoreTracker &tracker = core_trackers_[thread_idx];
     auto running_core_states = tracker.get_all_running_cores();
+    if constexpr (Observe) {
+        for (; skip != 0; skip &= skip - 1)
+            running_core_states.clear_bit(__builtin_ctz(skip));
+    }
     while (running_core_states.has_value()) {
         int32_t bit_pos = running_core_states.pop_first();
         int32_t core_id = tracker.get_core_id_by_offset(bit_pos);
@@ -524,6 +531,13 @@ void SchedulerContext::check_running_cores_for_completion(
 }
 
 // =============================================================================
+template void SchedulerContext::check_running_cores_for_completion<false>(
+    int32_t, Handshake *, int32_t &, int32_t &, bool &, ChipTaskSlotState *[], int32_t &, uint32_t
+);
+template void SchedulerContext::check_running_cores_for_completion<true>(
+    int32_t, Handshake *, int32_t &, int32_t &, bool &, ChipTaskSlotState *[], int32_t &, uint32_t
+);
+
 // sync_start drain protocol
 // =============================================================================
 

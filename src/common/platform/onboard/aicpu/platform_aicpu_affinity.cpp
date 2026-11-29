@@ -78,10 +78,15 @@ static int32_t s_filter_thread_exec_idx[MAX_GATE_THREADS];
 static int32_t s_filter_logical_counts[MAX_GATE_THREADS];
 static int32_t s_filter_entry_status{0};
 
+static bool s_filter_cpu7_pinned[MAX_GATE_THREADS];
+static bool s_filter_cpu7_confirmed;
+
 static bool filter_gate_impl(
     const int32_t *allowed_cpus, int32_t allowed_count, int32_t total_launched, AicpuEntryInitializer initialize,
-    const AicpuEntryGateInitializer *native, AicpuEntryGateResult *result, int *error_out = nullptr
+    const AicpuEntryGateInitializer *native, AicpuEntryGateResult *result, int *error_out = nullptr,
+    bool *confirmed = nullptr
 ) {
+    if (confirmed) *confirmed = false;
     if (error_out) *error_out = 0;
     // Rejection must not expose a previous execution identity. The binding
     // record is thread-exclusive; the previously bound cell is left untouched.
@@ -109,6 +114,15 @@ static bool filter_gate_impl(
     if (idx < MAX_GATE_THREADS) {
         s_filter_thread_cpu[idx] = cpu;
         s_filter_logical_counts[idx] = valid ? allowed_count : -1;
+#if defined(__linux__)
+        if (confirmed) {
+            cpu_set_t mask;
+            s_filter_cpu7_pinned[idx] = cpu >= 4 && cpu <= 7 && sched_getaffinity(0, sizeof(mask), &mask) == 0 &&
+                                        CPU_COUNT(&mask) == 1 && CPU_ISSET(cpu, &mask);
+        }
+#else
+        if (confirmed) s_filter_cpu7_pinned[idx] = false;
+#endif
     }
 
     // Publish: release-ordered increment ensures the s_filter_thread_cpu[idx]
@@ -187,6 +201,17 @@ static bool filter_gate_impl(
             LOG_INFO("AICPU filter gate:   allowed[%d] = cpu_id %d  role=%s", a, allowed_cpus[a], role);
         }
 
+        if (confirmed) {
+            s_filter_cpu7_confirmed = allowed_count == 4 && filled_count == allowed_count;
+            for (int32_t a = 0; a < allowed_count; ++a) {
+                if (allowed_cpus[a] != a + 4) s_filter_cpu7_confirmed = false;
+            }
+            for (int32_t tid = 0; tid < total_launched; ++tid) {
+                const int32_t owner = s_filter_thread_exec_idx[tid];
+                if (owner >= 0 && (!s_filter_cpu7_pinned[tid] || s_filter_thread_cpu[tid] != owner + 4))
+                    s_filter_cpu7_confirmed = false;
+            }
+        }
         if (initialize != nullptr) initialize();
         if (native != nullptr) {
             const int32_t init_status = native->initialize(native->context);
@@ -196,6 +221,8 @@ static bool filter_gate_impl(
     }
 
     while (s_filter_classify_ready.load(std::memory_order_acquire) == 0) {}
+
+    if (confirmed) *confirmed = s_filter_cpu7_confirmed && s_filter_entry_status == 0;
 
     binding_cohort.record(platform_aicpu_affinity_bind_thread(&s_filter_thread_exec_idx[idx]));
     bool survive = affinity_tls_key().value() >= 0 && (native == nullptr || s_filter_entry_status == 0);
@@ -253,5 +280,16 @@ AicpuEntryGateResult platform_aicpu_entry_gate_filter(
     AicpuEntryGateResult result;
     if (initialize.initialize == nullptr) return result;
     filter_gate_impl(allowed_cpus, allowed_count, total_launched, nullptr, &initialize, &result);
+    return result;
+}
+
+AicpuEntryGateResult platform_aicpu_entry_gate_filter_cpu7(
+    const int32_t *allowed_cpus, int32_t allowed_count, int32_t total_launched, AicpuEntryGateInitializer initialize,
+    bool &confirmed
+) {
+    AicpuEntryGateResult result;
+    confirmed = false;
+    if (initialize.initialize == nullptr) return result;
+    filter_gate_impl(allowed_cpus, allowed_count, total_launched, nullptr, &initialize, &result, nullptr, &confirmed);
     return result;
 }

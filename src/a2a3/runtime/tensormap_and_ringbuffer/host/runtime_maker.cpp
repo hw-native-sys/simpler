@@ -1203,7 +1203,7 @@ extern "C" int copy_back_run_outputs_impl(const Runtime *runtime, const HostApi 
 // device, so it exports simpler_aicpu_register_callable; the common AICPU loader
 // queries this so it carries no runtime-specific symbol knowledge.
 extern "C" const char *const *runtime_extra_aicpu_symbols(size_t *count) {
-    static const char *const kExtra[] = {"simpler_aicpu_register_callable"};
+    static const char *const kExtra[] = {"simpler_aicpu_register_callable", "simpler_aicpu_exec_cpu7"};
     if (count != nullptr) {
         *count = sizeof(kExtra) / sizeof(kExtra[0]);
     }
