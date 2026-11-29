@@ -37,24 +37,38 @@ SramStorage::SramStorage() :
         starts_.push_back(total_bytes_);
         total_bytes_ += capacities_[i];
     }
-    if (DEFAULT_GLOBAL_MEMORY_BYTES > SIZE_MAX - total_bytes_)
-        throw std::invalid_argument("invalid WSE global memory capacity");
+    if (DEFAULT_KERNEL_SYNC_BYTES % alignof(uint64_t) || DEFAULT_CALENDAR_SYNC_BYTES % alignof(uint64_t) ||
+        DEFAULT_KERNEL_SYNC_BYTES > SIZE_MAX - total_bytes_ ||
+        DEFAULT_CALENDAR_SYNC_BYTES > SIZE_MAX - total_bytes_ - DEFAULT_KERNEL_SYNC_BYTES ||
+        DEFAULT_GLOBAL_MEMORY_BYTES > SIZE_MAX - total_bytes_ - DEFAULT_KERNEL_SYNC_BYTES - DEFAULT_CALENDAR_SYNC_BYTES)
+        throw std::invalid_argument("invalid WSE chip memory capacities");
 }
 void SramStorage::initialize() {
     std::scoped_lock lock(mutex_);
     if (local_) return;
     auto local = map(total_bytes_);
     auto global = map(DEFAULT_GLOBAL_MEMORY_BYTES);
+    auto sync = map((DEFAULT_KERNEL_SYNC_BYTES + DEFAULT_CALENDAR_SYNC_BYTES));
+    sync_ = std::move(sync);
     local_ = std::move(local);
     global_ = std::move(global);
 }
 MemoryWindow SramStorage::local_window_locked(uint32_t core) const {
     return {reinterpret_cast<uint64_t>(local_.get()) + starts_[core], capacities_[core] - reserves_[core]};
 }
+SramRegion SramStorage::sync_region() const {
+    std::scoped_lock lock(mutex_);
+    if (!local_) throw std::logic_error("WSE fixed memory is not initialized");
+    const auto base = reinterpret_cast<uint64_t>(sync_.get());
+    return {
+        base, DEFAULT_KERNEL_SYNC_BYTES + DEFAULT_CALENDAR_SYNC_BYTES, DEFAULT_CALENDAR_SYNC_BYTES,
+        base + DEFAULT_KERNEL_SYNC_BYTES
+    };
+}
 MemoryWindow SramStorage::window(int32_t core) const {
     std::scoped_lock lock(mutex_);
     if (!local_) throw std::logic_error("WSE fixed memory is not initialized");
-    if (core == -1) return {reinterpret_cast<uint64_t>(global_.get()), DEFAULT_GLOBAL_MEMORY_BYTES};
+    if (core == GLOBAL_MEMORY) return {reinterpret_cast<uint64_t>(global_.get()), DEFAULT_GLOBAL_MEMORY_BYTES};
     if (core < 0 || static_cast<size_t>(core) >= capacities_.size()) throw std::invalid_argument("invalid SRAM Core");
     return local_window_locked(core);
 }
@@ -134,10 +148,13 @@ void SramStorage::reset_runtime_used() noexcept {
 }
 size_t SramStorage::committed_bytes() const {
     std::scoped_lock lock(mutex_);
-    return local_ ? total_bytes_ + DEFAULT_GLOBAL_MEMORY_BYTES : 0;
+    return local_ ?
+               total_bytes_ + DEFAULT_GLOBAL_MEMORY_BYTES + (DEFAULT_KERNEL_SYNC_BYTES + DEFAULT_CALENDAR_SYNC_BYTES) :
+               0;
 }
 void SramStorage::clear() {
     std::scoped_lock lock(mutex_);
+    sync_.reset();
     global_.reset();
     local_.reset();
     for (auto &used : runtime_used_)

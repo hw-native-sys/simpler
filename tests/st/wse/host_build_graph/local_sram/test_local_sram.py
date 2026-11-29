@@ -95,7 +95,6 @@ def test_sram_counter_replay_and_residency(tmp_path, st_platform):
             "block_queue",
             "pe_calendar",
             "allocations",
-            "task_signal",
         }
         for owner, core in enumerate(record["cores"]):
             sections = sorted((v for v in record["sections"] if v["owner"] == owner), key=lambda v: v["address"])

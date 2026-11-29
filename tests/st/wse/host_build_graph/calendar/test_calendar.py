@@ -200,11 +200,11 @@ def test_pe_calendar_matches_kernel_identity_and_waits(tmp_path, st_platform, st
         handle = worker.register(kernel)
         args = TaskArgs()
         # Separate SRAM windows ensure only the two explicit dependencies are present.
-        outputs = [torch.full((4, 2), -1, dtype=torch.int32) for _ in range(4)]
+        outputs = [torch.full((4, 4), -1, dtype=torch.int64) for _ in range(4)]
         for owner, output in enumerate(outputs):
             address = worker.get_base_addr(coreid=owner)
             worker.copy_to(address, output)
-            args.add_tensor(address.tensor(shapes=(4, 2), dtype=DataType.INT32), TensorArgType.OUTPUT_EXISTING)
+            args.add_tensor(address.tensor(shapes=(4, 4), dtype=DataType.INT64), TensorArgType.OUTPUT_EXISTING)
         config = CallConfig()
         config.output_prefix = str(tmp_path)
         worker.run(handle, args, config)
@@ -214,12 +214,23 @@ def test_pe_calendar_matches_kernel_identity_and_waits(tmp_path, st_platform, st
         worker.close()
 
     unused = [-1, -1]
-    assert [output.tolist() for output in outputs] == [
+    assert [output[:, :2].tolist() for output in outputs] == [
         [[0, 0], unused, unused, unused],
         [[1, 0], unused, unused, unused],
         [unused, unused, [2, 2], [2, 3]],
         [unused, unused, unused, [2, 3]],
     ]
+    memory = json.loads((tmp_path / "wse_sram.json").read_text())
+    observed = {}
+    for output in outputs:
+        for core, pe, context, sync_base in output.tolist():
+            if pe < 0:
+                continue
+            cfg = memory["cores"][core]
+            assert cfg["runtime_base"] <= context < cfg["base"] + cfg["capacity"]
+            assert observed.setdefault(core, context) == context
+            assert sync_base == memory["sync_memory"]["base"]
+    assert len(set(observed.values())) == len(observed) == 3
     calendar = json.loads((tmp_path / "calendar.json").read_text())
     assert calendar["waits"] == [[], [], [0], [1]]
     ticks = {
@@ -232,7 +243,8 @@ def test_pe_calendar_matches_kernel_identity_and_waits(tmp_path, st_platform, st
         for pe, queue in enumerate(queues):
             assert [row["tick"] for row in queue] == sorted(row["tick"] for row in queue)
             for row in queue:
-                assert set(row) == {"core_id", "pe_id", "task", "block", "tick", "waits"}
+                assert set(row) == {"core_id", "pe_id", "task", "block", "tick", "waits", "sync_waits"}
+                assert [w["task_id"] for w in row["sync_waits"]] == row["waits"]
                 assert (row["core_id"], row["pe_id"]) == (core, pe)
                 assert row["tick"] == ticks[core, row["task"], row["block"]]
                 planned.append((row["task"], row["block"], core, pe, row["waits"]))

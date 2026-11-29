@@ -57,5 +57,6 @@ private:
     decltype(&wse_completed_tasks) completed_tasks_{nullptr};
     decltype(&wse_runtime_used) runtime_used_{nullptr};
     decltype(&wse_memory_sections) memory_sections_{nullptr};
+    decltype(&wse_sync_records) sync_records_{nullptr};
     decltype(&wse_control_address) control_address_{nullptr};
 };

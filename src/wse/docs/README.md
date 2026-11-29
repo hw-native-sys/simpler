@@ -47,11 +47,11 @@ The default has 40 Cores, four PEs per Core, and 100 MiB SRAM per Core, includin
 a 256 KiB runtime reservation. Change this build input and rebuild to use another
 fixed device model. Configuration is not changed through Python during execution.
 
-Worker initialization establishes a local SRAM window per Core and an optional
-global memory window per chip. Use `worker.get_base_addr(coreid=...)` for local
-SRAM and `worker.get_base_addr(memory="global")` for chip-global memory. Both support
-byte offsets and ordinary Worker copies. See [device memory layout and ownership](sram.md)
-for the address and lifetime contract.
+Worker initialization maps local SRAM, chip-global memory and the two chip-shared
+synchronization regions. The host gets data addresses with
+`worker.get_base_addr(coreid=...)` or `worker.get_base_addr(memory="global")`.
+A kernel obtains its synchronization region from its execution context with
+`get_kernel_sync_region(args)`. See [device memory layout and ownership](sram.md).
 
 ## Execution
 
@@ -97,7 +97,7 @@ views. Tests cover predicates, cross-Core access, counter publication and Graph 
 ## Operations and diagnostics
 
 The temporary operation backend lives in `platform/sim/operations`, with public
-WSE headers in `platform/include/wse`. It provides per-PE FP32 Tile operations and monotonic counter operations.
+WSE headers in `platform/include/wse`. It provides per-PE FP32 Tile operations. Kernel synchronization uses ordinary loads, stores and atomics on application sync SRAM.
 
 The current PTO-ISA pin and A5 CPU instruction semantics remain in use for the
 compatible PTO kernels. The temporary WSE operations are not a complete native
@@ -119,7 +119,8 @@ capacity exhaustion, before the execution start gate opens. Device PMU, scope
 statistics and argument dumping are unsupported.
 
 See [wsesim memory capture and visualization](sram.md#trace-application-memory-in-wsesim)
-for measured Tile, scalar and Host transfers.
+for measured Tile, scalar and Host transfers. See [sync SRAM capture](sync-capture.md)
+for application synchronization, calendar words and the corresponding PE swimlane.
 
 ### PE swimlane
 

@@ -97,7 +97,8 @@ def check_probe(worker, path, buffers, tensors, cores, mode, native, token, owne
             ]
     memory = json.loads((path / "wse_sram.json").read_text())
     queues = [section for section in memory["sections"] if section["kind"] == 9]
-    assert sum(section["bytes"] for section in queues) == 2 * blocks * 48
+    # Each native Work row includes its chip-sync Block join condition.
+    assert sum(section["bytes"] for section in queues) == 2 * blocks * 64
     for section in memory["sections"]:
         core = memory["cores"][section["owner"]]
         assert core["runtime_base"] <= section["address"]
@@ -240,7 +241,7 @@ def test_deployment_sram_counter(tmp_path, st_platform):
         handle = worker.register(build_deployed_counter(st_platform))
         for iteration, variant in enumerate((0, 1, 0)):
             base = iteration * 17
-            args, buffers, tensors = counter.prepare(worker, base, variant, owners=(3, 2, 0))
+            args, buffers, tensors = counter.prepare(worker, base, variant, owners=(2, 0))
             path = tmp_path / str(iteration)
             worker.run(handle, args, config_for(path))
             placements = [[0, 0], [0, 1], [1, 2], [1, 3]]
@@ -261,7 +262,7 @@ def test_deployment_sram_counter(tmp_path, st_platform):
                 ]
                 assert len(owners) == 1
                 ownership.append(owners[0])
-            assert ownership == [3, 2, 0]
+            assert ownership == [0, 2, 0]
             (path / "counter-deployment.json").write_text(
                 json.dumps(
                     {

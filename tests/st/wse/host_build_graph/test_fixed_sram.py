@@ -60,7 +60,11 @@ def test_standard_worker_fixed_sram_and_empty_run(st_platform):
             out = torch.empty(2, dtype=torch.int32)
             worker.copy_from(out, local)
             assert out.tolist() == [core, core + 1]
-        assert worker._chip_worker.committed_device_memory == sum(capacities) + global_bytes
+        spec = json.loads((PROJECT_ROOT / "src/wse/platform/config/default_simulation.json").read_text())
+        sync_total = spec["hardware"]["kernel_sync_sram_bytes"] + spec["hardware"]["calendar_sync_sram_bytes"]
+        with pytest.raises(ValueError):
+            worker.get_base_addr(memory="sync")
+        assert worker._chip_worker.committed_device_memory == sum(capacities) + global_bytes + sync_total
         compiler = KernelCompiler(st_platform)
         source = Path(__file__).parent / "direct_launch/kernels/empty_orch.cpp"
         callable_ = ChipCallable.build(
@@ -86,10 +90,11 @@ def test_l3_child_fixed_memory_windows(st_platform, st_device_ids):
         host = worker.create_buffer(4)
         local = worker.get_base_addr(coreid=0, worker_id=0)
         global_mem = worker.get_base_addr(memory="global", worker_id=0)
-        for value, target in ((b"abcd", local), (b"wxyz", global_mem)):
+        data = ((b"abcd", local), (b"wxyz", global_mem))
+        for value, target in data:
             host.shm.buf[:4] = value
             worker.copy_to(target + 128, host)
-        for value, source in ((b"abcd", local), (b"wxyz", global_mem)):
+        for value, source in data:
             worker.copy_from(host, source + 128)
             assert bytes(host.shm.buf[:4]) == value
         worker.release_buffer(host)

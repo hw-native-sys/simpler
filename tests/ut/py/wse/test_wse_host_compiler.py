@@ -15,14 +15,13 @@ import subprocess
 from simpler_setup.kernel_compiler import KernelCompiler
 
 _LIBRARY = r"""
-#include <wse/counter_ops.h>
-#include <exception>
+#include <cstdint>
 extern "C" void signal_word(uint64_t *words) {
     words[1]=77;
-    if(wse::counter_signal({words,1},0).status!=wse::CounterStatus::OK) std::terminate();
+    __atomic_store_n(words, uint64_t{1}, __ATOMIC_RELEASE);
 }
 extern "C" bool poll_word(uint64_t *words) {
-    return wse::counter_poll({words,1},0,1).status==wse::CounterStatus::READY;
+    return __atomic_load_n(words, __ATOMIC_ACQUIRE) >= 1;
 }
 """
 

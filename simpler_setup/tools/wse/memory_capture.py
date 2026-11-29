@@ -41,14 +41,21 @@ class _Windows:
         core = row["core_id"]
         if self.closed or self.owner not in (None, owner):
             raise ValueError("capture requires one Worker memory context")
-        if type(core) is not int or core < -1 or core in self.cores or not length:
+        if type(core) is not int or core < -2 or core in self.cores or not length:
             raise ValueError(f"invalid or duplicate window for core {core}")
         at = bisect_right(self.bases, base)
         if (at and self.bases[at - 1] + self.regions[at - 1]["bytes"] > base) or (
             at < len(self.bases) and base + length > self.bases[at]
         ):
             raise ValueError("overlapping Worker memory windows")
-        region = {"memory": "global"} if core == -1 else {"memory": "local", "core_id": core}
+        region: dict[str, str | int] = (
+            {"memory": "global" if core == -1 else "sync"} if core < 0 else {"memory": "local", "core_id": core}
+        )
+        if core == -2:
+            public = _uint(row, "app_bytes")
+            if public > length:
+                raise ValueError("invalid application synchronization SRAM extent")
+            region["app_bytes"] = public
         self.owner = owner
         self.cores.add(core)
         self.bases.insert(at, base)
@@ -63,7 +70,12 @@ class _Windows:
         offset = address - self.bases[index] if index >= 0 else 0
         if index < 0 or not length or offset + length > self.regions[index]["bytes"]:
             raise ValueError(f"access at {address:#x} ({length} bytes) exceeds its memory window")
-        return {**self.regions[index], "offset": offset, "bytes": length}
+        region = self.regions[index]
+        if region["memory"] == "sync":
+            if offset + length > region["app_bytes"]:
+                raise ValueError("access overlaps private calendar synchronization SRAM")
+            return {"memory": "sync", "offset": offset, "bytes": length}
+        return {**region, "offset": offset, "bytes": length}
 
     def resolve(self, row):
         self.check_live(row)
@@ -108,6 +120,7 @@ class _KernelRecords:
         self.tiles = {}
         self.scopes = []
         self.accesses = []
+        self.sync_accesses = []
         self.pe_records = 0
         self.tile_records = 0
 
@@ -159,10 +172,38 @@ class _KernelRecords:
             self.tiles[lane] = event
         elif kind == "tile_end":
             self.finish_tile(lane, row, stamp)
+        elif kind == "sync":
+            self.sync_word(row, scope, stamp)
         elif kind == "pe":
             self.operand(lane, row, scope)
         else:
             raise ValueError(f"unexpected {kind} on {lane}")
+
+    def sync_word(self, row, scope, stamp):
+        event = self.windows.location(_uint(row, "addr"), _uint(row, "bytes"))
+        if event["memory"] != "sync" or event["bytes"] not in (1, 2, 4, 8) or event["offset"] % event["bytes"]:
+            raise ValueError("expected an aligned access to a scalar sync word")
+        end = _uint(row, "end_ns")
+        if (
+            row["op"] not in {"read", "write", "rmw"}
+            or row["order"] not in {"relaxed", "acquire", "release", "acq_rel"}
+            or end < stamp
+        ):
+            raise ValueError("invalid synchronization instruction")
+        event.update({k: scope[k] for k in ("issuer_core_id", "pe_id", "task_id", "block_idx")})
+        event.update(op=row["op"], order=row["order"], pc=_uint(row, "pc"), monotonic_ns=stamp, end_ns=end)
+        for key in ("observed", "written"):
+            if key in row:
+                value = _uint(row, key)
+                if value >= 1 << (8 * event["bytes"]):
+                    raise ValueError("synchronization value exceeds word width")
+                event[key] = value
+        if "success" in row:
+            if type(row["success"]) is not bool or (not row["success"] and "written" in row):
+                raise ValueError("invalid conditional write")
+            event["success"] = row["success"]
+        self.sync_accesses.append(event)
+        scope["last_ns"] = end
 
     def finish_tile(self, lane, row, stamp):
         tile = self.tiles.pop(lane, None)
@@ -247,7 +288,7 @@ def resolve_records(lines):  # noqa: PLR0912
                 header = row
             elif kind == "window":
                 windows.add(row)
-            elif kind in ("pe_begin", "pe_end", "pe", "tile_begin", "tile_end"):
+            elif kind in ("pe_begin", "pe_end", "pe", "tile_begin", "tile_end", "sync"):
                 kernel.accept(row)
             elif kind == "host":
                 kernel.accesses.append(windows.resolve(row))
@@ -259,6 +300,10 @@ def resolve_records(lines):  # noqa: PLR0912
                 windows.closed = True
             elif kind == "end":
                 raw = {"pe": kernel.pe_records, "host": host_records, "tile": kernel.tile_records}
+                if header.get("sync_capture"):
+                    raw["sync"] = len(kernel.sync_accesses)
+                elif kernel.sync_accesses:
+                    raise ValueError("unexpected sync records without sync capture")
                 if any(_uint(row, key + "_records") != value for key, value in raw.items()):
                     raise ValueError("memory record counts differ from the collector footer")
                 counts = {"pe": len(kernel.accesses) - host_records, "host": host_records}
@@ -278,6 +323,13 @@ def resolve_records(lines):  # noqa: PLR0912
         if locality == "remote" and remote_bytes is not None:
             remote_bytes[access["op"]] += access.get("measured_bytes", access["bytes"])
     return {
+        **(
+            {
+                "sync_accesses": sorted(kernel.sync_accesses, key=lambda r: r["monotonic_ns"]),
+            }
+            if header.get("sync_capture")
+            else {}
+        ),
         "tile_detail": kernel.detail,
         "raw_record_counts": raw,
         "remote_bytes": remote_bytes,
@@ -322,6 +374,7 @@ def main():
         choices=("semantic", "operands", "tile_only"),
         help="summarize measured Tile operands (default), retain each operand, or capture logical Tile transfers only",
     )
+    parser.add_argument("--sync", action="store_true", help="capture executed synchronization SRAM word values")
     parser.add_argument("--drrun", default="drrun", help="DynamoRIO launcher")
     parser.add_argument("--client", type=Path, help="compiled WSE memory capture client")
     parser.add_argument("directory", type=Path, help="capture directory")
@@ -339,13 +392,17 @@ def main():
             parser.error("choose a fresh output directory for a new capture")
         capture_id = uuid.uuid4().hex
         options = [str(raw), args.mode or "all", capture_id, args.tile_detail or "semantic"]
+        if args.sync:
+            options.append("sync")
         env = {**os.environ, "SIMPLER_WSE_MEMORY_CAPTURE_ID": capture_id}
+        # Keep generated blocks within DynamoRIO's size bound when both sides of a word instruction are instrumented.
+        dbi = ["-max_bb_instrs", "48", "-disable_traces"] if args.sync else []
         subprocess.run(
-            [args.drrun, "-no_follow_children", "-c", str(args.client.resolve()), *options, "--", *command],
+            [args.drrun, "-no_follow_children", *dbi, "-c", str(args.client.resolve()), *options, "--", *command],
             env=env,
             check=True,
         )
-    elif args.mode or args.tile_detail:
+    elif args.mode or args.tile_detail or args.sync:
         parser.error("capture options apply when launching a workload")
     print(convert(args.directory))
 

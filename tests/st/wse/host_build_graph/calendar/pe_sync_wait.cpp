@@ -8,6 +8,7 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
  */
+#include "host_build_graph/host/calendar_sync_layout.h"
 #include <array>
 #include <chrono>
 #include <thread>
@@ -104,8 +105,14 @@ int main(int argc, char **argv) {
             ++wire.pe_indices[placement.core_id * WSE_PE_PER_CORE + placement.thread_pes[i] + 1];
     for (size_t i = 1; i < std::size(wire.pe_indices); ++i)
         wire.pe_indices[i] += wire.pe_indices[i - 1];
+    alignas(uint32_t) std::byte sync_storage[128]{};
+    const uint64_t sync_base = reinterpret_cast<uintptr_t>(sync_storage);
+    wse::SramRegion sync_region{sync_base, sizeof(sync_storage), sizeof(sync_storage), sync_base};
+    std::vector<WseSyncWord> words;
+    wse::HostCalendarSyncLayout layout{sync_region, words};
+    auto binding = layout.binding();
     char error[256]{};
-    execution = wse_create_run(&d, core_count, 1, regions, core_count, nullptr, 0, 3, error, sizeof(error));
+    execution = wse_create_run(&d, core_count, 1, regions, core_count, nullptr, 0, &binding, 3, error, sizeof(error));
     if (!execution) {
         std::fprintf(stderr, "%s\n", error);
         return 1;
@@ -170,7 +177,8 @@ int main(int argc, char **argv) {
                                  sync_start ? 4u :
                                               0u) &&
                        release == (sync_start && !fail ? 1u : 0u) && begin == (fail ? 0u : 2u);
-    const bool captured = fail || wse::write_swimlane_records(argv[2], d, 1, 3, execution, wse_run_events);
+    const bool captured =
+        fail || wse::write_swimlane_records(argv[2], d, 1, 3, execution, wse_run_events, wse_sync_records);
     wse_destroy_run(execution);
     if (!valid) std::fprintf(stderr, "witness=%d, READY=%u, RELEASE=%u, BEGIN=%u\n", witnessed, ready, release, begin);
     return valid && captured ? 0 : 1;

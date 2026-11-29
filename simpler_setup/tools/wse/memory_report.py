@@ -37,6 +37,11 @@ def write_report(directory, annotations=None, output=None):
     report = build_report(
         json.loads(capture.read_text(encoding="utf-8")), annotations, json.loads(trace.read_text(encoding="utf-8"))
     )
+    # Browser JSON numbers cannot retain every uint64_t synchronization value.
+    for row in report["sync_accesses"]:
+        for key in ("observed", "written"):
+            if key in row:
+                row[key] = str(row[key])
     template = Path(__file__).with_suffix(".html").read_text(encoding="utf-8")
     payload = json.dumps(report, ensure_ascii=False, separators=(",", ":"), allow_nan=False).replace("<", r"\u003c")
     destination.write_text(template.replace("{{REPORT_DATA}}", payload), encoding="utf-8")

@@ -81,6 +81,8 @@ def test_sram_native_contracts(tmp_path, global_bytes):
         "#pragma once\n#include <cstdint>\nnamespace wse {\n"
         f"constexpr unsigned DEFAULT_CORES = {cores};\n"
         "constexpr unsigned DEFAULT_PES = 4;\n"
+        "constexpr uint64_t DEFAULT_KERNEL_SYNC_BYTES = 256;\n"
+        "constexpr uint64_t DEFAULT_CALENDAR_SYNC_BYTES = 256;\n"
         f"constexpr uint64_t DEFAULT_GLOBAL_MEMORY_BYTES = {global_bytes}ULL;\n"
         f"constexpr uint64_t DEFAULT_CAPACITIES[] = {{{capacities}}};\n"
         f"constexpr uint64_t DEFAULT_RESERVES[] = {{{reserves}}};\n}}\n"
@@ -107,13 +109,18 @@ int main() {
     assert(regions[2].base==regions[1].base+2048);
     assert(regions[0].runtime_base==regions[0].base+768);
     assert(regions[1].runtime_base==regions[1].base+1536);
-    assert(storage.committed_bytes()==41*1024+wse::DEFAULT_GLOBAL_MEMORY_BYTES);
+    assert(storage.committed_bytes()==41*1024+wse::DEFAULT_GLOBAL_MEMORY_BYTES+wse::DEFAULT_KERNEL_SYNC_BYTES+wse::DEFAULT_CALENDAR_SYNC_BYTES);
     const auto local=storage.window(0);
     assert(local.base==regions[0].base && local.bytes==768);
     storage.check_application(local.base+local.bytes-1,1);
     rejected([&]{storage.check_application(local.base+local.bytes-1,2);});
     rejected([&]{storage.check_application(regions[0].runtime_base,1);});
-    const auto global=storage.window(-1);
+    const auto chip=storage.sync_region();
+    assert(chip.capacity==512 && chip.runtime_base==chip.base+256 && chip.reserve==256);
+    rejected([&]{storage.window(-2);});
+    rejected([&]{storage.check_application(chip.base,1);});
+    rejected([&]{storage.check_application(chip.runtime_base,1);});
+    const auto global=storage.window(wse::GLOBAL_MEMORY);
     assert(global.bytes==wse::DEFAULT_GLOBAL_MEMORY_BYTES);
     if (global.bytes) {
         assert(global.base);
@@ -182,7 +189,13 @@ def test_sram_default_config_generation(tmp_path):
         "simpler_configure_wse_hardware(probe)\n"
     )
     config = {
-        "hardware": {"core_count": 40, "pe_per_core": 4, "sram_bytes_per_core": [4096, 8192] + [4096] * 38},
+        "hardware": {
+            "core_count": 40,
+            "pe_per_core": 4,
+            "sram_bytes_per_core": [4096, 8192] + [4096] * 38,
+            "kernel_sync_sram_bytes": 96,
+            "calendar_sync_sram_bytes": 32,
+        },
         "runtime": {"sram_reserve_bytes_per_core": 1024},
     }
     path = platform / "config/default_simulation.json"
@@ -195,7 +208,16 @@ def test_sram_default_config_generation(tmp_path):
     config["hardware"]["global_memory_bytes"] = 4096
     path.write_text(json.dumps(config))
     subprocess.run(command, check=True, capture_output=True, text=True, timeout=60)
-    assert "DEFAULT_GLOBAL_MEMORY_BYTES = 4096ULL" in (tmp_path / "build/generated/hardware_defaults.h").read_text()
+    header = (tmp_path / "build/generated/hardware_defaults.h").read_text()
+    assert "DEFAULT_GLOBAL_MEMORY_BYTES = 4096ULL" in header
+    assert "DEFAULT_KERNEL_SYNC_BYTES = 96ULL" in header
+    assert "DEFAULT_CALENDAR_SYNC_BYTES = 32ULL" in header
+    for section, key in (("hardware", "kernel_sync_sram_bytes"), ("hardware", "calendar_sync_sram_bytes")):
+        size = config[section].pop(key)
+        path.write_text(json.dumps(config))
+        rejected = subprocess.run(command, check=False, capture_output=True, text=True, timeout=60)
+        assert rejected.returncode != 0 and f"Missing WSE {section}.{key}" in rejected.stderr
+        config[section][key] = size
     config["hardware"]["unknown"] = 1
     path.write_text(json.dumps(config))
     rejected = subprocess.run(command, check=False, capture_output=True, text=True, timeout=60)

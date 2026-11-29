@@ -80,12 +80,21 @@ def read_swimlane(path, level):
             row["monotonic_ns"],
         )
     assert not any(r["kind"] in {"PE_ARRIVE", "SYNC_RELEASE"} for r in rows)
+    sync_by_seq = {r["seq"]: r for r in records.get("calendar_sync", [])}
     kernels, sources, destinations = [], {}, {}
     for event in trace:
         phase = event["ph"]
         if phase == "M":
             continue
         args = event["args"]
+        if event["cat"] == "wse.sync.calendar":
+            measured = sync_by_seq[args["seq"]]
+            assert origin + round(event["ts"] * 1000) == measured["monotonic_ns"]
+            assert physical[event["pid"], event["tid"]] == (measured["core_id"], measured["pe_id"])
+            assert {key: args[key] for key in ("operation", "value", "target", "offset")} == {
+                key: measured[key] for key in ("operation", "value", "target", "offset")
+            }
+            continue
         row = by_seq[args["seq"]]
         assert origin + round(event["ts"] * 1000) == row["monotonic_ns"]
         lane = event["pid"], event["tid"]
@@ -163,6 +172,24 @@ def test_group_swimlane(tmp_path, worker, st_platform, sync):
     (busy_end,) = [e for e in events if e["task_id"] == 0 and e["kind"] == "KERNEL_END"]
     delayed = (busy_end["core_id"], busy_end["pe_id"])
     assert delayed == (2, 3)
+    capture = json.loads((tmp_path / "chip_swimlane_records.json").read_text())
+    calendar = json.loads((tmp_path / "calendar.json").read_text())
+    sync_words = json.loads((tmp_path / "wse_sram.json").read_text())["sync_memory"]["words"]
+    assert calendar["sync_words"] == sync_words
+    barrier = [w for w in sync_words if w["role"] == "group_arrival"]
+    if sync:
+        (word,) = barrier
+        assert word["target"] == 4
+        ops = [r for r in capture["calendar_sync"] if r["offset"] == word["offset"]]
+        additions = [r for r in ops if r["operation"] == "add"]
+        assert sorted((r["previous"], r["value"]) for r in additions) == [(0, 1), (1, 2), (2, 3), (3, 4)]
+        assert {(r["core_id"], r["pe_id"]) for r in additions} == {(c, p) for c, _, p in participants}
+        assert {(r["core_id"], r["pe_id"]) for r in ops if r["operation"] == "load" and r["value"] == 4} == {
+            (c, p) for c, _, p in participants
+        }
+    else:
+        assert not barrier
+        assert all(r["role"] != "group_arrival" for r in capture["calendar_sync"])
     inputs = [e for e in members if e["kind"] == "INPUTS_READY"]
     releases = [e for e in members if e["kind"] == "GROUP_START_READY"]
     ready = [e for e in members if e["kind"] == "READY"]
