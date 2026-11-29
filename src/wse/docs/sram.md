@@ -122,12 +122,12 @@ cmake -S src/wse/platform/sim/memory_trace -B build/wse-memory-client \
     -DDynamoRIO_DIR="$DYNAMORIO_ROOT/cmake"
 cmake --build build/wse-memory-client
 run_dir=build/ss-group-memory
-python -m simpler_setup.tools.wse_memory_capture --mode all \
+python -m simpler_setup.tools.wse.memory_capture --mode all \
     --drrun "$DYNAMORIO_ROOT/bin64/drrun" \
     --client build/wse-memory-client/libwse_memory_trace.so "$run_dir" -- \
     python -m tests.st.wse.host_build_graph.memory_access.test_memory_access "$run_dir"
 python -m simpler_setup.tools.swimlane_converter "$run_dir/chip_swimlane_records.json"
-python -m simpler_setup.tools.wse_memory_report "$run_dir"
+python -m simpler_setup.tools.wse.memory_report "$run_dir"
 ```
 
 | Output | How to use it |
