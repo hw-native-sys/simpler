@@ -26,6 +26,13 @@ return opaque `TaskHandle` objects. A later `TaskArgs.add_dep(handle)` or
 inference cannot derive.
 `submit_sub` and `submit_sub_group` still return `None`.
 
+Reusable local submissions can copy their descriptor with
+`TaskArgs.snapshot_for_replay()`. This preserves tensor views, tags, and
+scalar arguments. Run-scoped dependencies, mapped transfers, remote arguments
+and CCU bindings return `None`. The caller keeps backing alive and submits
+each copy through the ordinary orchestrator, which checks live ownership and
+associates the arguments with the current run.
+
 The C++ `SubmitResult` name is an alias of the same run-scoped handle:
 
 ```cpp

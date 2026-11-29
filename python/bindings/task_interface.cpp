@@ -3110,6 +3110,23 @@ NB_MODULE(_task_interface, m) {
         )
 
         .def("clear", &TaskArgs::clear)
+        .def(
+            "snapshot_for_replay",
+            [](const TaskArgs &args) -> std::optional<TaskArgs> {
+                if (args.explicit_dep_count() != 0 || !args.ccu_bindings().empty()) return std::nullopt;
+                for (int32_t i = 0; i < args.tensor_count(); ++i) {
+                    if (args.transfer(i) == TensorTransfer::MAP ||
+                        args.tensor(i).buffer.backend_kind == static_cast<uint8_t>(BackendKind::REMOTE_SIDECAR)) {
+                        return std::nullopt;
+                    }
+                }
+                std::vector<TaskArgs> snapshot{args};
+                validate_submit_args(snapshot);
+                return std::move(snapshot.front());
+            },
+            "Copy local task arguments for another run. Return None for run-scoped dependencies, CCU, MAP, "
+            "or remote descriptors. The caller keeps backing alive and submits through the ordinary API."
+        )
 
         .def(
             "__len__",
