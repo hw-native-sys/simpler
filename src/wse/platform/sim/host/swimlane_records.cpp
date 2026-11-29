@@ -27,10 +27,28 @@ const char *record_kind(WseEventKind kind) {
         return "BLOCK_SKIPPED";
     case WseEventKind::TASK_DONE:
         return "TASK_DONE";
-    case WseEventKind::PE_ARRIVE:
-        return "PE_ARRIVE";
-    case WseEventKind::SYNC_RELEASE:
-        return "SYNC_RELEASE";
+    case WseEventKind::INPUTS_READY:
+        return "INPUTS_READY";
+    case WseEventKind::GROUP_START_READY:
+        return "GROUP_START_READY";
+    case WseEventKind::ROW_BEGIN:
+        return "ROW_BEGIN";
+    case WseEventKind::READY:
+        return "READY";
+    case WseEventKind::ROW_RETIRED:
+        return "ROW_RETIRED";
+    case WseEventKind::READ_ROW:
+        return "READ_ROW";
+    case WseEventKind::CHECK_PREDECESSORS:
+        return "CHECK_PREDECESSORS";
+    case WseEventKind::WAIT_PREDECESSORS:
+        return "WAIT_PREDECESSORS";
+    case WseEventKind::WAIT_GROUP_START:
+        return "WAIT_GROUP_START";
+    case WseEventKind::PREPARE_ARGUMENTS:
+        return "PREPARE_ARGUMENTS";
+    case WseEventKind::RETIRE_ROW:
+        return "RETIRE_ROW";
     default:
         return nullptr;
     }
@@ -53,7 +71,7 @@ void write_tasks(std::ostream &out, const WseGraphDescriptor &descriptor) {
 
 bool write_swimlane_records(
     const std::filesystem::path &output_dir, const WseGraphDescriptor &descriptor, uint64_t epoch, int32_t level,
-    const WseRun *run, decltype(&wse_run_events_v8) run_events
+    const WseRun *run, decltype(&wse_run_events_v9) run_events
 ) {
     const auto target = output_dir / "chip_swimlane_records.json";
     static std::atomic<uint64_t> next_file{0};
@@ -67,7 +85,7 @@ bool write_swimlane_records(
     const uint32_t cores = descriptor.calendar_core_count;
     out << "{\"chip_swimlane_level\":" << level << ",\"metadata\":{\"platform\":\"" << SIMPLER_PLATFORM_NAME
         << "\",\"runtime\":\"" << SIMPLER_RUNTIME_NAME
-        << "\",\"scheduler_model\":\"calendar\","
+        << "\",\"scheduler_model\":\"calendar\",\"wse_swimlane_version\":2,"
            "\"device_clock_domain\":\"host_monotonic_ns\",\"run_epoch\":"
         << epoch << ",\"core_count\":" << cores << ",\"pes_per_core\":" << WSE_PE_PER_CORE << "},\n\"tasks\":[";
     write_tasks(out, descriptor);
@@ -81,12 +99,14 @@ bool write_swimlane_records(
         for (uint64_t i = 0; i < count; ++i) {
             const auto &e = events[i];
             const char *kind = record_kind(e.kind);
-            if (!kind) continue;
+            if (!kind || !e.monotonic_ns) continue;
             out << (first ? "" : ",\n") << "{\"kind\":\"" << kind << "\",\"seq\":" << e.sequence
                 << ",\"monotonic_ns\":" << e.monotonic_ns << ",\"task_id\":" << e.task;
             first = false;
             if (lane == lanes) out << ",\"core_id\":null,\"pe_id\":null";
             else out << ",\"core_id\":" << e.core << ",\"pe_id\":" << e.pe;
+            if (e.kind >= WseEventKind::READ_ROW && e.kind <= WseEventKind::RETIRE_ROW)
+                out << ",\"duration_ns\":" << e.value;
             if (e.kind != WseEventKind::TASK_DONE) out << ",\"block_idx\":" << e.block;
             out << '}';
         }

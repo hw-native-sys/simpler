@@ -43,8 +43,8 @@ def build_predicate(platform):
     )
 
 
-@pytest.mark.parametrize("enabled", [False, True])
-def test_predicate_fixed_sram(tmp_path, st_platform, enabled):
+@pytest.mark.parametrize(("enabled", "level"), [(False, 1), (False, 2), (True, 2)])
+def test_predicate_fixed_sram(tmp_path, st_platform, enabled, level):
     worker = Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=0)
     worker.init()
     try:
@@ -61,7 +61,7 @@ def test_predicate_fixed_sram(tmp_path, st_platform, enabled):
             windows.append(window)
         args.add_scalar(2 if enabled else 1)
         config = CallConfig()
-        config.enable_chip_swimlane = 1
+        config.enable_chip_swimlane = level
         config.output_prefix = str(tmp_path)
         worker.run(handle, args, config)
         for value, window in zip(values, windows, strict=True):
@@ -76,13 +76,19 @@ def test_predicate_fixed_sram(tmp_path, st_platform, enabled):
         assert len(done) == rows[0]["expected_tasks"] == 4
         skipped = [e for e in events if e["kind"] == 11]
         assert len(skipped) == (0 if enabled else 1)
-        intervals = [e for e in convert_swimlane(tmp_path)["traceEvents"] if e["ph"] == "X"]
-        skipped_lanes = {(e["task"], e["core"], e["pe"]) for e in skipped}
-        assert len(intervals) == 4
-        for event in intervals:
-            args = event["args"]
-            lane = (args["task"], args["core_id"], args["pe_id"])
-            assert event["cat"] == ("wse.skipped" if lane in skipped_lanes else "wse.kernel")
+        trace = convert_swimlane(tmp_path)["traceEvents"]
+        intervals = [e for e in trace if e.get("cat") == "wse.kernel"]
+        assert len(intervals) == 4 - len(skipped)
+        skipped_blocks = {(e["task"], e["core"], e["pe"]) for e in skipped}
+
+        def placement(e):
+            return e["args"]["task"], e["args"]["core_id"], e["args"]["pe_id"]
+
+        if level == 1:
+            assert all(e["ph"] == "M" or e.get("cat") == "wse.kernel" for e in trace)
+        else:
+            assert skipped_blocks == {placement(e) for e in trace if e["name"] == "Block skipped"}
+        assert skipped_blocks.isdisjoint(placement(e) for e in intervals)
         assert done[0] < done[2] < done[3]
         assert done[1] < done[2]
         for window in windows:

@@ -127,34 +127,50 @@ statistics and argument dumping are unsupported.
 
 ### PE swimlane
 
-Set `CallConfig.enable_chip_swimlane = 1` and give `output_prefix` a directory
-before submission. All enabled levels (1 through 4) capture physical PE execution
-in `chip_swimlane_records.json`. Give each run its own output directory to keep
-several captures. To convert a capture offline, run
+Set `CallConfig.enable_chip_swimlane` to the desired collection level and give
+`output_prefix` a separate directory for each run. The level controls the
+samples taken by the simulator. Use the integer `1` for execution only. The
+Python boolean `True` selects level 4.
+
+| Level | Observation | Question it answers |
+| ----- | ----------- | ------------------- |
+| 1 | Entry and return of each executed PE kernel | Which SS or Group Block ran on this physical PE, and when? |
+| 2 | Level 1 plus first calendar-row read, input readiness for a synchronized Group, Group start condition satisfied, per-PE readiness and row retirement, task completion and predicate skips | What gated this PE, when did its kernel run, and when did it finish its row? |
+| 3 | Level 2 plus measured row reads, predecessor checks, blocked waits, argument preparation and row retirement | Where did the PE spend its scheduling time? |
+| 4 | Same samples as level 3 in wsesim | Use the common four-level configuration. |
+
+Convert the raw file offline and open the resulting `merged_swimlane.json` in Perfetto.
 
 ```bash
 python -m simpler_setup.tools.swimlane_converter path/to/chip_swimlane_records.json
 ```
 
-Open the resulting `merged_swimlane.json` in Perfetto. The records file contains
-the placement, timing and dependencies needed for conversion.
+Perfetto displays each level in its own process group. L1 contains kernel
+execution, L2 shows each calendar row from scheduling through completion,
+and L3 contains the measured scheduler phases. Within each group the tracks are flat, ordered
+from `Core 0 / PE 0` through `Core 0 / PE 3`, then `Core 1 / PE 0`. Select a kernel
+to see its task, Block, `core_id` and `pe_id`. A skipped Block has a marker at level 2. The timeline
+uses the simulator monotonic clock and includes Host scheduling. For captures
+using version 2 of the WSE records, `--wse-level 1` can render the execution
+intervals from an existing higher-level capture.
 
-Tracks follow physical placement: Core 0 contains PE 0 through PE 3, followed
-by Core 1 and its four PEs, in numeric order for every configured Core. Select a
-kernel interval to see its task, Block index, and physical `core_id` and `pe_id`. The time
-axis is the simulator's monotonic clock and includes host thread scheduling.
+On the L2 PE track, `Kernel running` uses the same entry and return timestamps
+as L1. `Completion` measures the elapsed time from kernel return until that PE
+has retired its calendar row, including reacquiring the simulator lock.
+A dependency arrow starts at the actual publication inside the final PE's
+`Completion` interval. A producer with consumers but no enclosing interval
+(for example, a control task) supplies a point for its outgoing arrows.
+Older captures without a row-retirement timestamp omit the completion interval.
 
-For a synchronized Group, each participating PE records `PE_ARRIVE` on its
-own track when it reaches the Group row and its predecessors have completed.
-Producer `TASK_DONE` flows end at those arrivals. The arrivals converge on a
-single `SYNC_RELEASE` on the last arriving PE, with one outgoing flow to each
-participating PE's kernel start. The time from an early arrival to release
-shows how long that PE waited for its peers.
+At level 2 a predecessor completion flows to each participating PE when it
+observes its inputs are ready. With independent start, that PE can proceed
+immediately. With synchronized start, the PE also waits for the Group. The
+last participant satisfies the Group start condition. Each PE then observes
+release and prepares to enter its kernel. The view separates time waiting
+for the last participant from time taken to resume after release. At level 3,
+the additional PE detail track shows individual checks and blocking waits.
 
-With independent start, producer `TASK_DONE` flows lead directly to each
-dependent PE's kernel start. The swimlane displays completion markers only
-for observed dependencies. For startup, shutdown and SharedTile diagnostics,
-use `wse_events.jsonl`. Match a visible event to its raw record by `seq`.
+Startup and shutdown diagnostics remain available in `wse_events.jsonl`.
 
 ## Implementation boundary
 

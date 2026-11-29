@@ -4197,6 +4197,9 @@ Examples:
         help="Add an 'Overhead Analysis' track (8 counter lines: per-engine "
         "idle/ready/overhead + system all_overhead/has_overhead). Needs deps.json.",
     )
+    parser.add_argument(
+        "--wse-level", type=int, choices=(1, 2, 3, 4), help="render a WSE capture at this level or lower its detail"
+    )
     return parser
 
 
@@ -5951,6 +5954,11 @@ def _convert_recorded_window(data, input_path, output_path):
     return 0
 
 
+def _require_wse_capture(args):
+    if args.wse_level is not None:
+        raise ValueError("--wse-level requires a single WSE capture file")
+
+
 def main():
     args = _build_parser().parse_args()
 
@@ -5960,6 +5968,7 @@ def main():
 
     try:
         if input_path.is_dir():
+            _require_wse_capture(args)
             output_path, rank_metadata = _generate_l3_trace(args, input_path)
             print("\n✓ Multi-Rank conversion complete")
             print(f"  Input:  {input_path}")
@@ -5993,9 +6002,10 @@ def main():
 
             output_path = _resolve_output_path(args, input_path)
             _require_separate_output(input_path, output_path)
-            _atomic_json(output_path, generate_wse_trace(raw))
+            _atomic_json(output_path, generate_wse_trace(raw, max_level=args.wse_level))
             print(f"  Output: {output_path}")
             return 0
+        _require_wse_capture(args)
         data = _decode_perf_data(raw, placement=placement)
         if (data.get("timeline_metadata") or {}).get("recorded_window"):
             if args.overhead or args.deps_json:

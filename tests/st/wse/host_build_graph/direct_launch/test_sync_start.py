@@ -25,7 +25,7 @@ from tests.st.wse.host_build_graph.tile_operations.test_execution import load_ga
 pytestmark = [pytest.mark.platforms(["wsesim"]), pytest.mark.runtime("host_build_graph"), pytest.mark.device_count(1)]
 
 BLOCK_BEGIN, BLOCK_END, TASK_DONE = 4, 5, 6
-PE_ARRIVE, SYNC_RELEASE = 18, 19
+INPUTS_READY, GROUP_START_READY = 18, 19
 
 
 @lru_cache
@@ -89,7 +89,7 @@ def audit(path, worker, buffers, *, sync, second_core):
     pe_starts = {(e["block"], e["pe"]): e["seq"] for e in matching(1, 16)}
     if second_core != 2:
         assert busy_end < pe_starts[0, 3]
-    ready, release = matching(1, PE_ARRIVE), matching(1, SYNC_RELEASE)
+    ready, release = matching(1, INPUTS_READY), matching(1, GROUP_START_READY)
     if sync:
         assert sorted((e["block"], e["core"], e["pe"]) for e in ready) == [
             (b, core, pe) for b, core in ((0, 2), (1, second_core)) for pe in (2, 3)
@@ -233,8 +233,8 @@ def test_task_state_follows_explicit_core_placement(tmp_path, st_platform):
                 return sorted((e for e in events if e["task"] == task and e["kind"] == kind), key=lambda e: e["seq"])
 
             (producer_done,) = matching(group - 1, TASK_DONE)
-            ready, begins, ends = (matching(group, kind) for kind in (PE_ARRIVE, BLOCK_BEGIN, BLOCK_END))
-            (release,) = matching(group, SYNC_RELEASE)
+            ready, begins, ends = (matching(group, kind) for kind in (INPUTS_READY, BLOCK_BEGIN, BLOCK_END))
+            (release,) = matching(group, GROUP_START_READY)
             (done,) = matching(group, TASK_DONE)
             (join,) = matching(group + 1, BLOCK_BEGIN)
             assert producer_done["core"] == producer_core and join["core"] == 3

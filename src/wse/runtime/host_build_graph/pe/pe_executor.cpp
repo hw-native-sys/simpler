@@ -147,7 +147,7 @@ struct WseRun {
     // execution state lives in the Core records, queues and signals below.
     std::vector<wse::CoreControl *> core_controls;
     const uint64_t expected_tasks;
-    const bool capture_timestamps;
+    const uint32_t swimlane_level;
     const uint64_t application_base;  // Kernel ABI origin for the whole application Buffer.
     std::atomic<uint64_t> completed{0};
     uint32_t ready_pes = 0, retired_cores = 0;
@@ -194,7 +194,7 @@ struct WseRun {
     void complete_task(uint32_t worker, wse::TaskRecord &task) {
         if (task.signal->completed) throw std::logic_error("WSE duplicate Graph-node completion");
         task.signal->completed = 1;
-        record(worker, WseEventKind::TASK_DONE, task.ref, 0, ++completed);
+        record(worker, WseEventKind::TASK_DONE, task.ref, 0, ++completed, event_time_ns(2));
         changed.notify_all();
     }
     void advance_controls(uint32_t worker) {
@@ -211,24 +211,57 @@ struct WseRun {
             }
         }
     }
-    wse::Work *ready_work(uint32_t worker) {
-        advance_controls(worker);
-        auto &c = local(worker / WSE_PE_PER_CORE);
-        auto &calendar = c.calendars[worker % WSE_PE_PER_CORE];
-        if (calendar.head == calendar.size) return nullptr;
-        auto &work = c.blocks[calendar.rows[calendar.head]];
-        auto &task = *work.task;
-        if (!dependencies_ready(task)) return nullptr;
+    wse::Work *wait_for_work(uint32_t worker, std::unique_lock<std::mutex> &lock) {
+        auto &core = local(worker / WSE_PE_PER_CORE);
+        auto &calendar = core.calendars[worker % WSE_PE_PER_CORE];
+        bool first_check = true;
+        while (!failed) {
+            advance_controls(worker);
+            if (calendar.head == calendar.size) {
+                if (completed_tasks() == expected_tasks) return nullptr;
+                changed.wait(lock);
+                continue;
+            }
+            const uint64_t read_begin = event_time_ns(first_check ? 2 : 3);
+            auto &work = core.blocks[calendar.rows[calendar.head]];
+            auto &task = *work.task;
+            if (swimlane_level >= 3) record_phase(worker, WseEventKind::READ_ROW, work, read_begin);
+            if (first_check && read_begin) record(worker, WseEventKind::ROW_BEGIN, task.ref, work.block, 0, read_begin);
+            first_check = false;
 
-        auto &pending = task.signal->remaining_arrivals;
-        if (pending) {
-            if (calendar.arrived) return nullptr;
-            calendar.arrived = true;
-            record(worker, WseEventKind::PE_ARRIVE, task.ref, work.block);
-            if (--pending) return nullptr;
-            record(worker, WseEventKind::SYNC_RELEASE, task.ref, work.block, task.signal->expected_arrivals);
-            changed.notify_all();
+            bool inputs_ready = true;
+            if (!calendar.arrived && task.predecessor_count) {
+                const uint64_t check_begin = event_time_ns(3);
+                inputs_ready = dependencies_ready(task);
+                record_phase(worker, WseEventKind::CHECK_PREDECESSORS, work, check_begin);
+            }
+            auto &pending = task.signal->remaining_arrivals;
+            if (inputs_ready && pending && !calendar.arrived) {
+                calendar.arrived = true;
+                record(worker, WseEventKind::INPUTS_READY, task.ref, work.block, 0, event_time_ns(2));
+                if (--pending == 0) {
+                    record(
+                        worker, WseEventKind::GROUP_START_READY, task.ref, work.block, task.signal->expected_arrivals,
+                        event_time_ns(2)
+                    );
+                    changed.notify_all();
+                }
+            }
+            if (inputs_ready && !pending) {
+                if (swimlane_level >= 2) record(worker, WseEventKind::READY, task.ref, work.block, 0, event_time_ns(2));
+                start_block(worker, work);
+                return &work;
+            }
+            const auto wait_kind = inputs_ready ? WseEventKind::WAIT_GROUP_START : WseEventKind::WAIT_PREDECESSORS;
+            const uint64_t wait_begin = event_time_ns(3);
+            changed.wait(lock);
+            record_phase(worker, wait_kind, work, wait_begin);
         }
+        throw RunAborted{};
+    }
+
+    void start_block(uint32_t worker, wse::Work &work) {
+        auto &task = *work.task;
         if (!work.started) {
             work.started = true;
             work.execute = !task.has_predicate ||
@@ -239,17 +272,16 @@ struct WseRun {
                                .pass();
             if (work.execute) block_storage[work.row] = std::make_unique<wse::BlockOperationStorage>();
             record(worker, WseEventKind::BLOCK_BEGIN, task.ref, work.block, work.thread_num);
-            if (!work.execute) record(worker, WseEventKind::BLOCK_SKIPPED, task.ref, work.block);
+            if (!work.execute) record(worker, WseEventKind::BLOCK_SKIPPED, task.ref, work.block, 0, event_time_ns(2));
         }
-        return &work;
     }
 
     WseRun(
         const WseGraphDescriptor *d, uint32_t cores, uint64_t epoch, const wse::SramRegion *storage,
-        uint32_t region_count, const wse::SramAllocation *allocations, uint32_t allocation_count, bool timestamp_events
+        uint32_t region_count, const wse::SramAllocation *allocations, uint32_t allocation_count, uint32_t level
     ) :
         expected_tasks(d->expected_tasks),
-        capture_timestamps(timestamp_events),
+        swimlane_level(level),
         application_base(storage->base),
         events(cores * WSE_PE_PER_CORE) {
         const SchedulerGraphAccess graph(d->graph);
@@ -379,7 +411,7 @@ struct WseRun {
                 // already settled in descriptor order. There is no PE dispatch.
                 host_events.push_back(
                     {sequence++, ref, ++completed, UINT32_MAX, UINT32_MAX, 0, WseEventKind::TASK_DONE, 0, 0,
-                     event_time_ns()}
+                     event_time_ns(2)}
                 );
                 continue;
             }
@@ -527,20 +559,25 @@ struct WseRun {
         used = image.usage();
         sections = std::move(image.sections);
     }
-    uint64_t event_time_ns() const {
-        if (!capture_timestamps) return 0;
+    uint64_t event_time_ns(uint32_t level) const {
+        if (swimlane_level < level) return 0;
         timespec t{};
         if (clock_gettime(CLOCK_MONOTONIC, &t) != 0) throw std::runtime_error("WSE monotonic clock unavailable");
         return static_cast<uint64_t>(t.tv_sec) * 1000000000ull + t.tv_nsec;
     }
-    void record(
+    WseEvent &record(
         uint32_t worker, WseEventKind kind, uint64_t task = UINT64_MAX, uint32_t block = 0, uint64_t value = 0,
-        uint32_t slot = 0, uint64_t generation = 0
+        uint64_t timestamp = 0, uint32_t slot = 0, uint64_t generation = 0
     ) {
         events[worker].push_back(
             {sequence.fetch_add(1), task, value, worker / WSE_PE_PER_CORE, worker % WSE_PE_PER_CORE, block, kind, slot,
-             generation, event_time_ns()}
+             generation, timestamp}
         );
+        return events[worker].back();
+    }
+
+    void record_phase(uint32_t worker, WseEventKind kind, const wse::Work &work, uint64_t begin) {
+        if (begin) record(worker, kind, work.task->ref, work.block, event_time_ns(3) - begin, begin);
     }
 };
 
@@ -554,16 +591,16 @@ struct OperationBinding {
 void operation_trace(void *opaque, wse::OperationEvent kind, uint32_t slot, uint64_t generation) {
     auto &binding = *static_cast<OperationBinding *>(opaque);
     binding.run->record(
-        binding.worker, static_cast<WseEventKind>(kind), binding.task, binding.block, 0, slot, generation
+        binding.worker, static_cast<WseEventKind>(kind), binding.task, binding.block, 0, 0, slot, generation
     );
 }
 static_assert(static_cast<uint32_t>(wse::OperationEvent::PUBLISH) == static_cast<uint32_t>(WseEventKind::OP_PUBLISH));
 static_assert(static_cast<uint32_t>(wse::OperationEvent::CONSUMED) == static_cast<uint32_t>(WseEventKind::OP_CONSUMED));
 }  // namespace
 
-extern "C" WseRun *wse_create_run_v8(
+extern "C" WseRun *wse_create_run_v9(
     const WseGraphDescriptor *d, uint32_t cores, uint64_t epoch, const wse::SramRegion *regions, uint32_t region_count,
-    const wse::SramAllocation *allocations, uint32_t allocation_count, uint32_t capture_timestamps, char *error,
+    const wse::SramAllocation *allocations, uint32_t allocation_count, uint32_t swimlane_level, char *error,
     size_t error_size
 ) {
     try {
@@ -573,10 +610,8 @@ extern "C" WseRun *wse_create_run_v8(
             throw std::invalid_argument("WSE descriptor lacks per-PE calendar header");
         if (d->pe_calendar_version != wse::PE_CALENDAR_VERSION)
             throw std::invalid_argument("incompatible WSE PE calendar version");
-        if (capture_timestamps > 1) throw std::invalid_argument("invalid WSE timestamp capture flag");
-        return new WseRun(
-            d, cores, epoch, regions, region_count, allocations, allocation_count, capture_timestamps != 0
-        );
+        if (swimlane_level > 4) throw std::invalid_argument("invalid WSE swimlane level");
+        return new WseRun(d, cores, epoch, regions, region_count, allocations, allocation_count, swimlane_level);
     } catch (const std::exception &e) {
         if (error && error_size) std::snprintf(error, error_size, "%s", e.what());
         return nullptr;
@@ -594,7 +629,7 @@ extern "C" uint64_t wse_control_address(const WseRun *run, uint32_t core) {
 }
 extern "C" void wse_destroy_run(WseRun *run) { delete run; }
 extern "C" uint64_t wse_completed_tasks(const WseRun *run) { return run->completed_tasks(); }
-extern "C" const WseEvent *wse_run_events_v8(const WseRun *run, uint32_t worker, uint64_t *count) {
+extern "C" const WseEvent *wse_run_events_v9(const WseRun *run, uint32_t worker, uint64_t *count) {
     if (!run || !count || (worker != UINT32_MAX && worker >= run->events.size())) return nullptr;
     const auto &stream = worker == UINT32_MAX ? run->host_events : run->events[worker];
     *count = stream.size();
@@ -632,19 +667,15 @@ static void execute_pe(WseRun *run) {
     });
     auto &calendar = local.calendars[pe];
     while (true) {
-        wse::Work *current = nullptr;
-        run->wait(lock, [&] {
-            current = run->ready_work(worker);
-            return current || run->completed_tasks() == run->expected_tasks;
-        });
+        auto *current = run->wait_for_work(worker, lock);
         if (!current) break;
         auto &work = *current;
         const uint64_t token = uint64_t{calendar.head} + 1;
         __atomic_store_n(&calendar.active_row, token, __ATOMIC_RELEASE);
         lock.unlock();
         const auto &plan = *work.task;
-        run->record(worker, WseEventKind::THREAD_BEGIN, plan.ref, work.block, pe);
         if (work.execute) {
+            const uint64_t prepare_begin = run->event_time_ns(3);
             int64_t args[SPMD_GLOBAL_CONTEXT_INDEX + 1]{};
             int index = 0;
             const uint64_t core_base = local.base;
@@ -671,10 +702,14 @@ static void execute_pe(WseRun *run) {
             global.operation_trace = {&binding, operation_trace};
             args[SPMD_LOCAL_CONTEXT_INDEX] = reinterpret_cast<int64_t>(&context);
             args[SPMD_GLOBAL_CONTEXT_INDEX] = reinterpret_cast<int64_t>(&global);
+            run->record_phase(worker, WseEventKind::PREPARE_ARGUMENTS, work, prepare_begin);
+            auto &begin = run->record(worker, WseEventKind::THREAD_BEGIN, plan.ref, work.block, pe);
+            begin.monotonic_ns = run->event_time_ns(1);
             reinterpret_cast<void (*)(int64_t *)>(plan.entry)(args);
+            run->record(worker, WseEventKind::THREAD_END, plan.ref, work.block, pe, run->event_time_ns(1));
         }
-        run->record(worker, WseEventKind::THREAD_END, plan.ref, work.block, pe);
         lock.lock();
+        const uint64_t retire_begin = run->event_time_ns(3);
         if (run->failed) throw RunAborted{};
         __atomic_store_n(&calendar.active_row, uint64_t{0}, __ATOMIC_RELEASE);
         ++calendar.head;
@@ -685,6 +720,9 @@ static void execute_pe(WseRun *run) {
             if (--work.task->signal->remaining_blocks == 0) run->complete_task(worker, *work.task);
         }
         run->changed.notify_all();
+        run->record_phase(worker, WseEventKind::RETIRE_ROW, work, retire_begin);
+        if (run->swimlane_level >= 2)
+            run->record(worker, WseEventKind::ROW_RETIRED, plan.ref, work.block, 0, run->event_time_ns(2));
     }
     if (!run->stop) {
         run->record(worker, WseEventKind::STOP);

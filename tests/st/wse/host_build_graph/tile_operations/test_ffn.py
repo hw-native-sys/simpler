@@ -48,8 +48,17 @@ def audit_ffn(path, *, timed=False):
     assert header["core_count"] == 40 and header["expected_tasks"] == 5
     if timed:
         assert header["clock"] == "CLOCK_MONOTONIC" and header["timestamp_unit"] == "ns"
-        assert all(e["monotonic_ns"] > 0 for e in events)
-        assert (path.parent / "chip_swimlane_records.json").stat().st_size > 0
+        timed_events = [e for e in events if "monotonic_ns" in e]
+        # True retains the public CallConfig shorthand for L4. Every timed event is exported.
+        capture = json.loads((path.parent / "chip_swimlane_records.json").read_text())
+        assert capture["chip_swimlane_level"] == 4
+        assert {(e["seq"], e["monotonic_ns"]) for e in timed_events} == {
+            (r["seq"], r["monotonic_ns"]) for r in capture["pe_records"]
+        }
+        assert {"KERNEL_BEGIN", "KERNEL_END", "READY", "READ_ROW", "CHECK_PREDECESSORS", "RETIRE_ROW"} <= {
+            r["kind"] for r in capture["pe_records"]
+        }
+        assert all(e["monotonic_ns"] > 0 for e in timed_events)
     else:
         assert "clock" not in header and "timestamp_unit" not in header
         assert all("monotonic_ns" not in e for e in events)
