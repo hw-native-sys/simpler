@@ -141,6 +141,7 @@ def test_prebuilt_target_admission(arch, admission_artifacts):
 @pytest.mark.parametrize(
     "create_name",
     [
+        "wse_create_run_v9",
         "wse_create_run_v8",
         "wse_create_run_v7",
         "wse_create_run_v6",
@@ -152,6 +153,7 @@ def test_prebuilt_target_admission(arch, admission_artifacts):
     ],
     ids=[
         "missing_memory_sections",
+        "boolean_capture_flag",
         "core_coordinated_arrivals",
         "untimed_physical_calendar",
         "two_word_pe_rows",
@@ -169,10 +171,12 @@ def test_executor_rejects_incompatible_abi_before_create(tmp_path, st_platform, 
     source = tmp_path / "incomplete_executor.cpp"
     # Supply every ancillary method for older PEs and omit one required method for the current ABI.
     sections = "const void *wse_memory_sections(const void *, uint64_t *) { return nullptr; }\n"
-    if create_name == "wse_create_run_v8":
+    if create_name == "wse_create_run_v9":
         sections = ""
     timing_param = (
-        "uint32_t, " if create_name in ("wse_create_run_v4", "wse_create_run_v7", "wse_create_run_v8") else ""
+        "uint32_t, "
+        if create_name in ("wse_create_run_v4", "wse_create_run_v7", "wse_create_run_v8", "wse_create_run_v9")
+        else ""
     )
     source.write_text(
         "#include <cstddef>\n#include <cstdint>\n#include <cstdio>\n"
@@ -183,7 +187,7 @@ def test_executor_rejects_incompatible_abi_before_create(tmp_path, st_platform, 
         "  return nullptr;\n}\n"
         "void wse_destroy_run(void *) {}\n"
         "int wse_execute_pe(void *, uint32_t) { return 0; }\n"
-        "const void *wse_run_events_v8(const void *, uint32_t, uint64_t *count) { *count=0; return nullptr; }\n"
+        "const void *wse_run_events_v9(const void *, uint32_t, uint64_t *count) { *count=0; return nullptr; }\n"
         "uint64_t wse_completed_tasks(const void *) { return 0; }\n"
         "uint64_t wse_runtime_used(const void *, uint32_t) { return 0; }\n"
         "uint64_t wse_control_address(const void *, uint32_t) { return 0; }\n"
@@ -286,15 +290,38 @@ def test_started_peer_waits_for_busy_core_completion_or_failure(tmp_path, st_pla
         assert (busy["args"]["core_id"], busy["args"]["pe_id"]) == (2, 3)
         starts = [event for event in trace if event["ph"] == "X" and event["name"] == "Group · T1"]
         assert sorted((e["args"]["core_id"], e["args"]["pe_id"]) for e in starts) == [(2, 2), (2, 3), (6, 2), (6, 3)]
+        group_waits = [
+            e for e in trace if e.get("cat") == "wse.scheduler.detail" and e["name"] == "Wait for Group start"
+        ]
         if mode == "sync_start":
+            assert {(e["args"]["core_id"], e["args"]["pe_id"]) for e in group_waits} == {(2, 2), (6, 2), (6, 3)}
+            assert all(e["dur"] > 0 for e in group_waits)
             arrivals = sorted(
-                (e for e in trace if e["ph"] == "i" and e["name"] == "PE_ARRIVE"), key=lambda e: e["args"]["seq"]
+                (e for e in trace if e["ph"] == "i" and e["name"] == "Inputs satisfied" and e["args"]["task"] == 1),
+                key=lambda e: e["args"]["seq"],
             )
             assert len(arrivals) == 4
             assert arrivals[-2]["args"]["seq"] < busy["args"]["end_seq"] < arrivals[-1]["args"]["seq"]
-            (release,) = [e for e in trace if e["ph"] == "i" and e["name"] == "SYNC_RELEASE"]
+            (release,) = [e for e in trace if e["ph"] == "i" and e["name"] == "Group start condition satisfied"]
             assert (release["args"]["core_id"], release["args"]["pe_id"]) == (2, 3)
             assert arrivals[-1]["args"]["seq"] < release["args"]["seq"] < min(e["args"]["seq"] for e in starts)
         else:
+            assert not group_waits
             early = [e for e in starts if e["args"]["end_seq"] < busy["args"]["end_seq"]]
             assert sorted((e["args"]["core_id"], e["args"]["pe_id"]) for e in early) == [(2, 2), (6, 2), (6, 3)]
+
+    output = tmp_path / "predecessor"
+    output.mkdir()
+    subprocess.run([str(probe), "predecessor", str(output)], check=True, timeout=20)
+    records = json.loads((output / "chip_swimlane_records.json").read_text())["pe_records"]
+    (published,) = [r["monotonic_ns"] for r in records if r["kind"] == "TASK_DONE" and r["task_id"] == 0]
+    waits = [r for r in records if r["kind"] == "WAIT_PREDECESSORS"]
+    assert {(r["core_id"], r["pe_id"]) for r in waits} == {(2, 2), (6, 2), (6, 3)}
+    for core, pe in ((2, 2), (6, 2), (6, 3)):
+        assert any(
+            r["core_id"] == core
+            and r["pe_id"] == pe
+            and r["monotonic_ns"] <= published <= r["monotonic_ns"] + r["duration_ns"]
+            for r in waits
+        )
+    assert all(r["monotonic_ns"] >= published for r in records if r["kind"] == "READY" and r["task_id"] == 1)

@@ -80,13 +80,22 @@ enum class WseEventKind : uint32_t {
     OP_CONSUMED,
     THREAD_BEGIN,
     THREAD_END,
-    PE_ARRIVE,
-    SYNC_RELEASE
+    INPUTS_READY,
+    GROUP_START_READY,
+    ROW_BEGIN,
+    READY,
+    READ_ROW,
+    CHECK_PREDECESSORS,
+    WAIT_PREDECESSORS,
+    WAIT_GROUP_START,
+    PREPARE_ARGUMENTS,
+    RETIRE_ROW,
+    ROW_RETIRED
 };
 struct WseEvent {
     uint64_t sequence;
     uint64_t task;
-    uint64_t value;
+    uint64_t value;  // Duration in ns for scheduler phases, event-specific payload otherwise.
     uint32_t core;
     uint32_t pe;
     uint32_t block;
@@ -142,11 +151,11 @@ struct WseMemorySection {
 
 struct WseRun;
 extern "C" {
-// Version 8 records sync-start arrivals from each participating physical PE.
+// Version 9 selects the capture level in the PE executor and records measured scheduler phases.
 // A mismatched Host/PE pair must fail at load time.
-WseRun *wse_create_run_v8(
+WseRun *wse_create_run_v9(
     const WseGraphDescriptor *, uint32_t cores, uint64_t epoch, const wse::SramRegion *, uint32_t region_count,
-    const wse::SramAllocation *, uint32_t allocation_count, uint32_t capture_timestamps, char *error, size_t error_size
+    const wse::SramAllocation *, uint32_t allocation_count, uint32_t swimlane_level, char *error, size_t error_size
 );
 uint64_t wse_runtime_used(const WseRun *, uint32_t core);
 const WseMemorySection *wse_memory_sections(const WseRun *, uint64_t *count);
@@ -154,6 +163,6 @@ uint64_t wse_control_address(const WseRun *, uint32_t core);
 void wse_destroy_run(WseRun *);
 int wse_execute_pe(WseRun *, uint32_t worker);
 // UINT32_MAX selects logical completions emitted during host preparation.
-const WseEvent *wse_run_events_v8(const WseRun *, uint32_t worker, uint64_t *count);
+const WseEvent *wse_run_events_v9(const WseRun *, uint32_t worker, uint64_t *count);
 uint64_t wse_completed_tasks(const WseRun *);
 }

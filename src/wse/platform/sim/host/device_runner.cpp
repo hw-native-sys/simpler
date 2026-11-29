@@ -180,15 +180,15 @@ int DeviceRunner::ensure_binaries_loaded() {
         unload_executor();
         return PTO_RUNTIME_ERR_INTERNAL;
     }
-    create_run_ = reinterpret_cast<decltype(create_run_)>(dlsym(aicore_so_handle_, "wse_create_run_v8"));
+    create_run_ = reinterpret_cast<decltype(create_run_)>(dlsym(aicore_so_handle_, "wse_create_run_v9"));
     if (!create_run_) {
-        LOG_ERROR("WSE PE runtime ABI mismatch: expected wse_create_run_v8");
+        LOG_ERROR("WSE PE runtime ABI mismatch: expected wse_create_run_v9");
         unload_executor();
         return PTO_RUNTIME_ERR_INTERNAL;
     }
     destroy_run_ = reinterpret_cast<decltype(destroy_run_)>(dlsym(aicore_so_handle_, "wse_destroy_run"));
     execute_pe_ = reinterpret_cast<decltype(execute_pe_)>(dlsym(aicore_so_handle_, "wse_execute_pe"));
-    run_events_ = reinterpret_cast<decltype(run_events_)>(dlsym(aicore_so_handle_, "wse_run_events_v8"));
+    run_events_ = reinterpret_cast<decltype(run_events_)>(dlsym(aicore_so_handle_, "wse_run_events_v9"));
     completed_tasks_ = reinterpret_cast<decltype(completed_tasks_)>(dlsym(aicore_so_handle_, "wse_completed_tasks"));
     runtime_used_ = reinterpret_cast<decltype(runtime_used_)>(dlsym(aicore_so_handle_, "wse_runtime_used"));
     memory_sections_ = reinterpret_cast<decltype(memory_sections_)>(dlsym(aicore_so_handle_, "wse_memory_sections"));
@@ -223,7 +223,7 @@ int DeviceRunner::prepare_execution(
     char error[512]{};
     run->state = create_run_(
         descriptor, prepared->num_aicore / WSE_PE_PER_CORE, identity.run_epoch, regions.data(), regions.size(),
-        allocations.data(), allocations.size(), config.enable_chip_swimlane != 0, error, sizeof(error)
+        allocations.data(), allocations.size(), config.enable_chip_swimlane, error, sizeof(error)
     );
     if (!run->state) {
         if (config.output_prefix[0]) {
@@ -330,7 +330,7 @@ DrainOutcome DeviceRunner::drain_execution(ActiveExecution &active) {
                       << (host ? ",\"source\":\"host_prepare\"" : "") << ",\"task\":" << e.task
                       << ",\"block\":" << e.block << ",\"value\":" << e.value << ",\"slot\":" << e.slot
                       << ",\"generation\":" << e.generation;
-                if (config.enable_chip_swimlane) trace << ",\"monotonic_ns\":" << e.monotonic_ns;
+                if (e.monotonic_ns) trace << ",\"monotonic_ns\":" << e.monotonic_ns;
                 trace << "}\n";
             }
         }

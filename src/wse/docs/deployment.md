@@ -36,14 +36,13 @@ the default `require_sync_start=false` lets each PE start as soon as its
 own row is ready. Native Graph recording rejects synchronized SPMD in this
 version.
 
-In `wse_events.jsonl`, each participating PE in a synchronized Group records
-one `PE_ARRIVE` (kind 18). The last arrival records the task-wide
-`SYNC_RELEASE` (kind 19). Every kernel start for that Group follows the
-release. For example, if both Core 2 and Core 6 use only PEs 2 and 3, the
-trace has four arrivals, a release on the last of those four PEs, and four
-kernel starts. Compare event sequence numbers to verify their order across
-Cores. GO is recorded by the PE that completes device readiness. RUN_DONE is
-recorded by the PE that retires the last Core.
+At swimlane level 2 each participating PE records when its predecessors are
+satisfied. The PE that satisfies the Group start condition records that
+transition once. If Core 2 and Core 6 use only PEs 2 and 3, all four
+participate directly. Each PE records when it can proceed. The swimlane
+links the four participants through the actual release location. With
+independent start it shows dependencies directly on the issuing PE.
+See the [PE swimlane](README.md#pe-swimlane) for collection levels.
 
 A placement such as `{6}` runs on PE 0 of Core 6 by default.
 Setting `launch.thread_num` selects the first one to four PEs on each Core.
