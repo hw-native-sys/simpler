@@ -636,6 +636,15 @@ extern "C" const WseEvent *wse_run_events_v9(const WseRun *run, uint32_t worker,
     return stream.data();
 }
 
+// This frame brackets one physical PE's kernel, including calls into linked libraries.
+extern "C" __attribute__((visibility("default"), noinline)) void wse_invoke_pe_kernel(
+    uint64_t owner, uint32_t core, uint32_t pe, uint32_t task, uint32_t block, uint64_t entry, int64_t *args
+) {
+    asm volatile("" : : "r"(owner), "r"(core), "r"(pe), "r"(task), "r"(block) : "memory");
+    reinterpret_cast<void (*)(int64_t *)>(entry)(args);
+    asm volatile("" : : : "memory");
+}
+
 static void execute_pe(WseRun *run) {
     const int32_t physical_worker = wse::current_worker_id();
     if (physical_worker < 0) throw std::runtime_error("WSE PE has no bound physical identity");
@@ -705,7 +714,7 @@ static void execute_pe(WseRun *run) {
             run->record_phase(worker, WseEventKind::PREPARE_ARGUMENTS, work, prepare_begin);
             auto &begin = run->record(worker, WseEventKind::THREAD_BEGIN, plan.ref, work.block, pe);
             begin.monotonic_ns = run->event_time_ns(1);
-            reinterpret_cast<void (*)(int64_t *)>(plan.entry)(args);
+            wse_invoke_pe_kernel(run->application_base, core, pe, plan.ref, work.block, plan.entry, args);
             run->record(worker, WseEventKind::THREAD_END, plan.ref, work.block, pe, run->event_time_ns(1));
         }
         lock.lock();

@@ -125,6 +125,9 @@ to check the actual execution order. Dependency capture also emits `deps.json`.
 capacity exhaustion, before the execution start gate opens. Device PMU, scope
 statistics and argument dumping are unsupported.
 
+See [wsesim memory capture and visualization](sram.md#trace-application-memory-in-wsesim)
+for measured Tile, scalar and Host transfers.
+
 ### PE swimlane
 
 Set `CallConfig.enable_chip_swimlane` to the desired collection level and give

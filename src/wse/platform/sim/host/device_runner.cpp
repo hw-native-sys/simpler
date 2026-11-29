@@ -80,6 +80,19 @@ bool write_calendar(const std::filesystem::path &directory, const WseGraphDescri
 }
 }  // namespace
 
+// Optional binary tracers observe these transitions at the exported function entry.
+extern "C" __attribute__((visibility("default"), noinline)) void
+wse_memory_window(uint64_t owner, int32_t core, uint64_t address, uint64_t bytes) {
+    asm volatile("" : : "r"(owner), "r"(core), "r"(address), "r"(bytes) : "memory");
+}
+extern "C" __attribute__((visibility("default"), noinline)) void wse_memory_close(uint64_t owner) {
+    asm volatile("" : : "r"(owner) : "memory");
+}
+extern "C" __attribute__((visibility("default"), noinline)) void
+wse_memory_copy(bool write, const void *address, uint64_t bytes) {
+    asm volatile("" : : "r"(write), "r"(address), "r"(bytes) : "memory");
+}
+
 struct DeviceRunner::ActiveRun {
     SimThreadStartGate startup;
     WseRun *state{nullptr};
@@ -99,10 +112,12 @@ void *DeviceRunner::allocate_tensor(size_t bytes) { return host_graph_storage_.a
 void DeviceRunner::initialize_fixed_memory() {
     if (sram_.committed_bytes()) return;
     sram_.initialize();
+    const auto owner = sram_.window(0).base;
     try {
         for (int32_t core = -1; core < static_cast<int32_t>(sram_.core_count()); ++core) {
             const auto window = sram_.window(core);
             caller_device_buffers_.record(reinterpret_cast<void *>(window.base), window.bytes);
+            if (window.bytes) wse_memory_window(owner, core, window.base, window.bytes);
         }
     } catch (...) {
         clear_fixed_memory();
@@ -115,6 +130,7 @@ void DeviceRunner::clear_fixed_memory() {
         const auto window = sram_.window(core);
         if (window.base) caller_device_buffers_.forget_if_unborrowed(reinterpret_cast<void *>(window.base));
     }
+    wse_memory_close(sram_.window(0).base);
     sram_.clear();
 }
 
@@ -132,11 +148,15 @@ int DeviceRunner::device_memset(void *ptr, int value, size_t bytes) {
 void DeviceRunner::free_tensor(void *ptr) { host_graph_storage_.free(ptr); }
 int DeviceRunner::copy_to_device(void *ptr, const void *host, size_t bytes) {
     sram_.check_application(reinterpret_cast<uint64_t>(ptr), bytes);
-    return WseHostRunner::copy_to_device(ptr, host, bytes);
+    const int rc = WseHostRunner::copy_to_device(ptr, host, bytes);
+    if (!rc && bytes) wse_memory_copy(true, ptr, bytes);
+    return rc;
 }
 int DeviceRunner::copy_from_device(void *host, const void *ptr, size_t bytes) {
     sram_.check_application(reinterpret_cast<uint64_t>(ptr), bytes);
-    return WseHostRunner::copy_from_device(host, ptr, bytes);
+    const int rc = WseHostRunner::copy_from_device(host, ptr, bytes);
+    if (!rc && bytes) wse_memory_copy(false, ptr, bytes);
+    return rc;
 }
 
 int DeviceRunner::prepare_launch_shape(Runtime &runtime, const CallConfig &config) {

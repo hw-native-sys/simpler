@@ -240,6 +240,12 @@ class KernelCompiler:
             return []
         return [f"-fsanitize={self._sanitizers}", "-fno-omit-frame-pointer", "-O1"]
 
+    def _capture_wse_tiles(self) -> bool:
+        return self.platform == "wsesim" and bool(os.environ.get("SIMPLER_WSE_MEMORY_CAPTURE_ID"))
+
+    def _tile_probe_include(self) -> Path:
+        return self.platform_dir / "sim" / "memory_trace" / "include"
+
     def _sim_incore_compile_flags(self, core_type: str) -> list[str]:
         """Return the complete compiler flags for one CPU-sim kernel."""
         try:
@@ -249,6 +255,7 @@ class KernelCompiler:
         return [
             *self.gxx15.get_compile_flags(core_type=core_type),
             *target_flags,
+            *(["-include", "wse_tile_probe.h"] if self._capture_wse_tiles() else []),
             "-include",
             "pto/cpu/target_config.hpp",
             "-include",
@@ -502,7 +509,17 @@ class KernelCompiler:
                 "identity": _executable_cache_identity(self.ccec.linker_path),
                 "flags": ["-e", "kernel_entry"],
             }
+        probe = {}
+        if self._capture_wse_tiles():
+            include = self._tile_probe_include()
+            probe = {
+                "wse_tile_probe": [
+                    hashlib.sha256((include / name).read_bytes()).hexdigest()
+                    for name in ("wse_tile_probe.h", "pto/common/pto_instr.hpp")
+                ]
+            }
         return {
+            **probe,
             "schema": _COMPILE_CACHE_SCHEMA,
             "logic": _artifact_logic_token(),
             "identity": _executable_cache_identity(incore.cxx_path),
@@ -1003,6 +1020,8 @@ class KernelCompiler:
 
         if pto_isa_root is None:
             pto_isa_root = ensure_pto_isa_root()
+        if self._capture_wse_tiles():
+            cmd.append(f"-I{compiler_visible_path(self._tile_probe_include())}")
         pto_include = os.path.join(pto_isa_root, "include")
         pto_pto_include = os.path.join(pto_isa_root, "include", "pto")
         cmd.extend([f"-I{compiler_visible_path(pto_include)}", f"-I{compiler_visible_path(pto_pto_include)}"])

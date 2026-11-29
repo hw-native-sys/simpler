@@ -1,0 +1,856 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <title>WSE memory access report</title>
+    <style>
+      :root {
+        color-scheme: light;
+        --ink: #192f31;
+        --soft: #475f62;
+        --paper: #f6f7f3;
+        --line: #cdd8d2;
+        --focus: #115d51;
+        --weight: #ad671a;
+        --kv_cache: #8654a1;
+        --activation: #167a79;
+        --runtime_sync: #416caa;
+        --unknown: #677171;
+      }
+      * {
+        box-sizing: border-box;
+      }
+      body {
+        margin: 0;
+        background: var(--paper);
+        color: var(--ink);
+        font:
+          16px/1.5 system-ui,
+          sans-serif;
+      }
+      main {
+        max-width: 1180px;
+        margin: auto;
+        padding: 34px clamp(14px, 4vw, 54px) 64px;
+      }
+      h1,
+      h2,
+      h3,
+      p {
+        margin: 0;
+      }
+      h1 {
+        font-size: clamp(26px, 5vw, 44px);
+        line-height: 1.15;
+      }
+      h2 {
+        font-size: 20px;
+      }
+      h3 {
+        font-size: 15px;
+      }
+      header,
+      section,
+      .bar,
+      .legend,
+      .cards,
+      .controls,
+      .metrics {
+        display: flex;
+        gap: 12px;
+      }
+      header,
+      section {
+        flex-direction: column;
+      }
+      section {
+        margin: 24px 0 0;
+        padding: 20px;
+        background: white;
+        border: 1px solid var(--line);
+        border-radius: 10px;
+      }
+      .metrics,
+      .legend,
+      .controls,
+      .bar {
+        align-items: center;
+        flex-wrap: wrap;
+      }
+      .metrics {
+        margin: 10px 0 0;
+        gap: 28px;
+      }
+      .metrics strong {
+        font:
+          700 27px/1.25 ui-monospace,
+          monospace;
+        display: block;
+      }
+      .metrics small,
+      small,
+      .muted {
+        color: var(--soft);
+      }
+      .legend span,
+      .data-name {
+        display: inline-flex;
+        align-items: center;
+        gap: 5px;
+      }
+      .legend i,
+      .data-name i {
+        display: inline-block;
+        width: 10px;
+        height: 10px;
+        background: var(--tone);
+        border-radius: 2px;
+        flex: none;
+      }
+      .bar {
+        justify-content: space-between;
+      }
+      .legend {
+        font-size: 13px;
+      }
+      .controls {
+        gap: 6px;
+      }
+      .controls output {
+        min-width: 74px;
+        font:
+          13px ui-monospace,
+          monospace;
+      }
+      .controls input {
+        flex: 1;
+        min-width: 75px;
+        accent-color: var(--focus);
+      }
+      button,
+      input,
+      select {
+        font: inherit;
+      }
+      button,
+      select {
+        border: 1px solid #9caaa4;
+        background: white;
+        color: var(--ink);
+        border-radius: 5px;
+        cursor: pointer;
+        padding: 5px 10px;
+      }
+      button:disabled {
+        cursor: default;
+        opacity: 0.44;
+      }
+      button:hover:enabled {
+        border-color: var(--focus);
+      }
+      :focus-visible {
+        outline: 3px solid #1986ba;
+        outline-offset: 2px;
+      }
+      #play {
+        background: var(--focus);
+        color: white;
+        border-color: var(--focus);
+      }
+      #story {
+        background: #eef4ee;
+        border-left: 4px solid var(--focus);
+        padding: 10px 14px;
+      }
+      #route {
+        font-size: clamp(16px, 2.8vw, 22px);
+        font-weight: 680;
+      }
+      code,
+      .mono {
+        font:
+          13px/1.45 ui-monospace,
+          monospace;
+        overflow-wrap: anywhere;
+      }
+      .cards {
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(min(210px, 100%), 1fr));
+        gap: 10px;
+      }
+      .card {
+        padding: 11px;
+        border: 1px solid var(--line);
+        border-radius: 6px;
+        min-width: 0;
+      }
+      .card.active {
+        box-shadow: inset 0 0 0 2px var(--focus);
+      }
+      .card .role {
+        color: var(--focus);
+        font-weight: 650;
+      }
+      .object {
+        padding: 6px 8px;
+        margin-top: 8px;
+        border-left: 3px solid var(--tone);
+        background: #f4f6f4;
+        border-radius: 2px;
+      }
+      .object.current {
+        outline: 2px solid var(--tone);
+        animation: pulse 0.5s ease-out;
+      }
+      .object small {
+        display: block;
+      }
+      .empty {
+        font-size: 13px;
+        color: var(--soft);
+        padding: 8px 0;
+      }
+      .lane {
+        position: relative;
+        height: 12px;
+        margin-top: 6px;
+        background: #dfe6e1;
+        border-radius: 4px;
+      }
+      .lane b {
+        display: block;
+        height: 100%;
+        border-radius: 4px;
+        background: #73a797;
+      }
+      .lane i {
+        position: absolute;
+        top: -4px;
+        height: 20px;
+        width: 3px;
+        background: #253a36;
+      }
+      .scroll {
+        overflow: auto;
+      }
+      table {
+        border-collapse: collapse;
+        min-width: 620px;
+        width: 100%;
+        font-size: 13px;
+      }
+      td,
+      th {
+        text-align: left;
+        padding: 7px;
+        border-bottom: 1px solid var(--line);
+        white-space: nowrap;
+      }
+      th {
+        color: var(--soft);
+      }
+      tr.current {
+        background: #e4f1ea;
+      }
+      td button {
+        padding: 2px 8px;
+      }
+      #issues.warning,
+      #issues.error {
+        padding: 10px 14px;
+        border-left: 4px solid #ad671a;
+        background: #fff5e4;
+      }
+      .legend {
+        row-gap: 2px;
+      }
+      details > summary {
+        cursor: pointer;
+        font-weight: 650;
+      }
+      details ul {
+        padding-left: 24px;
+      }
+      #slice {
+        background: #f3f6f6;
+        padding: 10px 14px;
+        border-radius: 5px;
+      }
+      button,
+      input,
+      select {
+        touch-action: manipulation;
+      }
+      @keyframes pulse {
+        from {
+          box-shadow: 0 0 0 5px #97b6ab77;
+        }
+        to {
+          box-shadow: none;
+        }
+      }
+      @media (prefers-reduced-motion: reduce) {
+        *,
+        *::after {
+          animation: none !important;
+        }
+      }
+      @media (max-width: 600px) {
+        main {
+          padding-top: 18px;
+        }
+        section {
+          padding: 12px;
+        }
+        .metrics {
+          gap: 14px;
+        }
+        .controls input {
+          order: 1;
+          flex-basis: 100%;
+        }
+      }
+      #issues.error {
+        border-color: #b3362d;
+        background: #fff1eb;
+      }
+      #issues li.error {
+        color: #8d2019;
+      }
+      #core-mode[hidden] {
+        display: none;
+      }
+      #cards {
+        position: relative;
+      }
+      .transfer {
+        position: absolute;
+        border-radius: 50%;
+        width: 12px;
+        height: 12px;
+        pointer-events: none;
+        background: var(--tone);
+        outline: 2px solid white;
+        box-shadow: 0 0 0 3px var(--tone);
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <header>
+        <h1 id="title">WSE memory access report</h1>
+        <div class="metrics" id="metrics"></div>
+      </header>
+      <section aria-labelledby="replay">
+        <div class="bar">
+          <h2 id="replay">Memory access replay</h2>
+          <div class="legend" id="legend" aria-label="Application data categories"></div>
+        </div>
+        <div class="controls">
+          <button id="prev">Previous</button><button id="play">Play</button><button id="next">Next</button
+          ><input id="seek" type="range" min="0" step="1" value="0" aria-label="Select an access" /><output
+            id="counter"
+            for="seek"
+          ></output>
+        </div>
+        <div id="story" aria-live="polite">
+          <div id="route"></div>
+          <code id="detail"></code>
+        </div>
+        <label id="core-mode" hidden
+          ><input id="all-cores" type="checkbox" /> Show all participating windows</label
+        >
+        <div class="cards" id="cards"></div>
+        <p class="muted" id="coverage"></p>
+        <div id="slice"></div>
+        <details id="operands" hidden>
+          <summary>Measured CPU operands for this Tile</summary>
+          <pre class="mono scroll" id="operand-rows"></pre>
+        </details>
+      </section>
+      <section aria-labelledby="journal">
+        <div class="bar">
+          <h2 id="journal">Memory operations</h2>
+          <div class="controls">
+            <label
+              >Access path
+              <select id="filter">
+                <option value="all">All</option>
+                <option value="remote">Remote</option>
+                <option value="local">Local</option>
+                <option value="global">Global memory</option>
+                <option value="host">Host transfer</option>
+              </select></label
+            ><button id="older">Previous page</button><button id="newer">Next page</button
+            ><small id="page"></small>
+          </div>
+        </div>
+        <div class="scroll">
+          <table>
+            <thead>
+              <tr>
+                <th>Step</th>
+                <th>Issuer</th>
+                <th>Operation</th>
+                <th>Target window</th>
+                <th>Byte range [start, end)</th>
+                <th>Data</th>
+              </tr>
+            </thead>
+            <tbody id="rows"></tbody>
+          </table>
+        </div>
+      </section>
+      <section aria-labelledby="placement">
+        <h2 id="placement">Placement and checks</h2>
+        <div id="issues"></div>
+        <div class="scroll">
+          <table>
+            <thead>
+              <tr>
+                <th>Annotation</th>
+                <th>Category</th>
+                <th>Window</th>
+                <th>Offset</th>
+                <th>Size</th>
+                <th>Window capacity</th>
+              </tr>
+            </thead>
+            <tbody id="regions"></tbody>
+          </table>
+        </div>
+      </section>
+      <noscript>Enable JavaScript to inspect the capture embedded in this report.</noscript>
+    </main>
+    <script type="application/json" id="report-data">
+      {{REPORT_DATA}}
+    </script>
+    <script>
+      "use strict";
+      const data = JSON.parse(document.getElementById("report-data").textContent);
+      const { accesses, regions, slices } = data;
+      const kinds = {
+        weight: "Weights",
+        kv_cache: "KV cache",
+        activation: "Activations",
+        runtime_sync: "Runtime and synchronization",
+      };
+      const paths = { local: "Local", remote: "Remote", global: "Global memory", host: "Host transfer" };
+      const $ = (id) => document.getElementById(id);
+      const node = (tag, cls, text) => {
+        const n = document.createElement(tag);
+        if (cls) n.className = cls;
+        if (text !== undefined) n.textContent = text;
+        return n;
+      };
+      const hex = (n) => "0x" + n.toString(16),
+        span = (a, b) => "[" + hex(a) + ", " + hex(b) + ") · " + (b - a) + " B";
+      const footprint = (a) => (a.ranges || [[a.start, a.end]]).map(([s, e]) => span(s, e)).join(" + ");
+      function operation(a) {
+        if (a.actor === "host") return a.op === "write" ? "worker.copy_to()" : "worker.copy_from()";
+        if (a.logical_bytes !== undefined) return a.instruction;
+        return (a.instruction === "scalar" ? "Scalar " : "CPU ELF ") + a.op;
+      }
+      const windowName = (k) => (k === "global" ? "Global memory" : k === "host" ? "Host" : "Core " + k.slice(5));
+      const issuer = (a) => (a.actor === "host" ? "Host" : "Core " + a.core + " · PE " + a.pe);
+      const names = (a) => {
+        const parts = a.regions.map((i) => regions[i].name);
+        if (a.unannotated) parts.push("Unannotated " + a.unannotated + " B");
+        return parts.join(" / ");
+      };
+      const paint = (n, kind) => {
+        n.style.setProperty("--tone", "var(--" + kind + ")");
+        return n;
+      };
+      const dot = (label, kind) => {
+        const n = paint(node("span", "data-name"), kind);
+        n.append(node("i"), document.createTextNode(label));
+        return n;
+      };
+      for (const [k, label] of Object.entries(kinds)) $("legend").append(dot(label, k));
+      $("title").textContent = data.title;
+      document.title = data.title;
+      for (const [k, label] of [
+        ["read", "Remote reads"],
+        ["write", "Remote writes"],
+      ]) {
+        const col = node("div");
+        col.append(
+          node("small", "", label + " · measured"),
+          node("strong", "", data.actual ? data.actual[k] + " B" : "Unknown"),
+        );
+        if (data.tile_detail === "tile_only") col.append(node("small", "", "Tile-only collection records logical ranges."));
+        else if (!data.complete) col.append(node("small", "", "Captured " + data.observed[k] + " B. Total unknown."));
+        if (k in data.expected) col.append(node("small", "", "Source expectation: " + data.expected[k] + " B"));
+        $("metrics").append(col);
+      }
+      function textRow(parent, values) {
+        const tr = node("tr");
+        for (const v of values) {
+          const td = node("td");
+          td.append(v instanceof Node ? v : document.createTextNode(String(v)));
+          tr.append(td);
+        }
+        parent.append(tr);
+        return tr;
+      }
+      for (const r of regions)
+        textRow($("regions"), [
+          r.name,
+          dot(kinds[r.kind], r.kind),
+          windowName(r.window),
+          hex(r.start),
+          r.end - r.start + " B",
+          data.windows[r.window] === undefined ? "Unknown" : data.windows[r.window] + " B",
+        ]);
+      const issues = data.issues;
+      if (issues.length) {
+        const details = node("details");
+        const errors = issues.filter((issue) => issue.severity === "error").length;
+        details.open = errors > 0;
+        $("issues").className = errors ? "error" : "warning";
+        details.append(node("summary", "", `Errors: ${errors} · Warnings: ${issues.length - errors}`));
+        const list = node("ul");
+        for (const issue of issues) {
+          const label = issue.severity === "error" ? "Error" : "Warning";
+          list.append(node("li", issue.severity, `${label} · ${issue.message}`));
+        }
+        details.append(list);
+        $("issues").append(details);
+      } else {
+        $("issues").append(
+          node(
+            "small",
+            "",
+            "The captured accesses passed the available placement and execution checks.",
+          ),
+        );
+      }
+      let step = 0,
+        timer = null,
+        page = 0,
+        applied = 0;
+      const written = new Map(),
+        downloads = new Map();
+      function applyAccess(a) {
+        if (a.actor === "host" && a.op === "read") {
+          downloads.set(a.window + ":" + a.start + ":" + a.end, a);
+        }
+        if (a.op !== "write") return;
+        const footprint = a.operands
+          ? a.operands.map((v) => [v.offset, v.offset + v.bytes])
+          : a.ranges || [[a.start, a.end]];
+        for (const [lo, hi] of footprint) markWritten(a.window, lo, hi);
+      }
+      function markWritten(window, low, high) {
+        const segments = written.get(window) || [];
+        const merged = [];
+        for (const [s, e] of segments) {
+          if (e < low || high < s) merged.push([s, e]);
+          else {
+            low = Math.min(low, s);
+            high = Math.max(high, e);
+          }
+        }
+        merged.push([low, high]);
+        merged.sort((a, b) => a[0] - b[0]);
+        written.set(window, merged);
+      }
+      const writeLabel =
+        data.tile_detail === "semantic"
+          ? "Write footprint (Tile ranges + observed writes)"
+          : data.tile_detail === "tile_only"
+            ? "Write footprint (Tile ranges + Host writes)"
+            : "Written";
+      function object(r, count, current) {
+        const n = paint(node("div", "object" + (current ? " current" : "")), r.kind);
+        n.append(
+          dot(r.name, r.kind),
+          node("small", "mono", span(r.start, r.end)),
+          node("small", "", writeLabel + ": " + count + " / " + (r.end - r.start) + " B"),
+        );
+        return n;
+      }
+      const coreKeys = data.used;
+      $("core-mode").hidden = coreKeys.length <= 8;
+      $("all-cores").onchange = () => renderCards(accesses[step - 1]);
+      function animateTransfer(board, from, to, kind) {
+        if (from === to || matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+        const endpoints = [from, to].map((key) =>
+          board.querySelector('[data-window="' + key + '"] h3').getBoundingClientRect(),
+        );
+        const [start, end] = endpoints;
+        const origin = board.getBoundingClientRect();
+        const marker = paint(node("i", "transfer"), kind);
+        marker.setAttribute("aria-hidden", "true");
+        marker.style.left = start.left + start.width / 2 - origin.left - 6 + "px";
+        marker.style.top = start.bottom - origin.top + "px";
+        board.append(marker);
+        const dx = end.left + end.width / 2 - start.left - start.width / 2;
+        const dy = end.bottom - start.bottom;
+        const motion = marker.animate(
+          [{ transform: "translate(0,0)" }, { transform: `translate(${dx}px,${dy}px)` }],
+          { duration: 550, easing: "ease-in-out" },
+        );
+        motion.onfinish = () => marker.remove();
+      }
+      function renderCards(a) {
+        const target = a?.window,
+          source = a ? (a.actor === "host" ? "host" : "core-" + a.core) : null;
+        const list = $("cards");
+        list.replaceChildren();
+        const focus = coreKeys.length > 8 && !$("all-cores").checked;
+        const visible =
+          focus && a
+            ? coreKeys.filter((key) => key === source || key === target)
+            : focus
+              ? coreKeys.slice(0, 8)
+              : coreKeys;
+        for (const key of ["host", ...visible]) {
+          const active = key === target || key === source;
+          const c = node("article", "card" + (active ? " active" : ""));
+          c.dataset.window = key;
+          const h = node("div", "bar");
+          h.append(node("h3", "", windowName(key)));
+          const role =
+            key === source && key === target
+              ? "Issuer and target"
+              : key === source
+                ? "Issuer"
+                : key === target
+                  ? "Target window"
+                  : "";
+          h.append(node("small", "role", role));
+          c.append(h);
+          if (key === "host") {
+            for (const r of regions.filter((r) => r.host)) {
+              const n = paint(
+                node(
+                  "div",
+                  "object" + (a?.actor === "host" && a.regions.some((i) => regions[i] === r) ? " current" : ""),
+                ),
+                r.kind,
+              );
+              n.append(
+                dot(r.name, r.kind),
+                node("small", "mono", "Initial host data · " + (r.end - r.start) + " B"),
+              );
+              c.append(n);
+            }
+            for (const download of downloads.values()) {
+              const n = paint(
+                node("div", "object" + (a === download ? " current" : "")),
+                regions[download.regions[0]]?.kind || "unknown",
+              );
+              n.append(
+                node("strong", "", names(download)),
+                node(
+                  "small",
+                  "mono",
+                  "Copied back from · " + windowName(download.window) + " " + span(download.start, download.end),
+                ),
+              );
+              c.append(n);
+            }
+          } else {
+            const segments = written.get(key) || [];
+            for (const [i, r] of regions.entries()) {
+              if (r.window !== key) continue;
+              const count = segments.reduce(
+                (sum, [s, e]) => sum + Math.max(0, Math.min(e, r.end) - Math.max(s, r.start)),
+                0,
+              );
+              if (count || a?.regions.includes(i)) c.append(object(r, count, Boolean(a?.regions.includes(i))));
+            }
+            if (key === target && a.regions.length === 0)
+              c.append(node("div", "object current", "Unannotated · " + footprint(a)));
+            if (data.windows[key] !== undefined)
+              c.append(node("small", "muted", "Capacity: " + data.windows[key] + " B"));
+          }
+          if (!c.querySelector(".object"))
+            c.append(
+              node(
+                "div",
+                "empty",
+                key === "host" ? "No initial host data annotated" : "No writes to annotated data yet",
+              ),
+            );
+          list.append(c);
+        }
+        if (a) {
+          const direction = a.op === "read" ? [target, source] : [source, target];
+          animateTransfer(list, ...direction, regions[a.regions[0]]?.kind || "unknown");
+        }
+      }
+      function renderSlice(a) {
+        const box = $("slice");
+        box.replaceChildren();
+        if (!a || a.actor === "host") {
+          box.textContent = a
+            ? "The host issued this transfer."
+            : "Select a PE access to inspect its execution interval.";
+          return;
+        }
+        if (a.slice === null) {
+          box.textContent = "No unique PE execution interval matched this access.";
+          return;
+        }
+        const s = slices[a.slice],
+          label = "Core " + s.core + " · PE " + s.pe + " · " + s.label + " · Block " + a.block;
+        box.append(node("strong", "", label));
+        const lane = node("div", "lane"),
+          mark = node("i");
+        lane.append(node("b"));
+        mark.style.left = Math.min(100, (100 * (a.stamp - s.start)) / Math.max(1, s.end - s.start)) + "%";
+        lane.append(mark);
+        box.append(lane);
+        box.append(
+          node(
+            "small",
+            "mono",
+            "Interval [" +
+              s.start +
+              ", " +
+              s.end +
+              "] ns · Access " +
+              a.stamp +
+              " ns · merged_swimlane.json · traceEvents[" +
+              s.event_index +
+              "]",
+          ),
+        );
+      }
+      function renderRows() {
+        const key = $("filter").value,
+          rows = accesses.map((a, i) => [a, i]).filter(([a]) => key === "all" || a.path === key);
+        const limit = 16,
+          pages = Math.max(1, Math.ceil(rows.length / limit));
+        page = Math.min(page, pages - 1);
+        $("older").disabled = page === 0;
+        $("newer").disabled = page === pages - 1;
+        $("page").textContent = page + 1 + " / " + pages;
+        const table = $("rows");
+        table.replaceChildren();
+        for (const [a, i] of rows.slice(page * limit, (page + 1) * limit)) {
+          const b = node("button", "", String(i + 1));
+          b.onclick = () => {
+            stop();
+            go(i + 1, false);
+          };
+          const r = textRow(table, [
+            b,
+            issuer(a),
+            paths[a.path] + " · " + operation(a),
+            windowName(a.window),
+            footprint(a),
+            names(a),
+          ]);
+          if (i + 1 === step) r.className = "current";
+        }
+      }
+      function go(value, follow = true) {
+        step = Math.min(accesses.length, Math.max(0, Number(value)));
+        if (step < applied) {
+          written.clear();
+          downloads.clear();
+          applied = 0;
+        }
+        while (applied < step) applyAccess(accesses[applied++]);
+        const a = accesses[step - 1];
+        $("seek").value = step;
+        $("counter").textContent = step + " / " + accesses.length;
+        $("prev").disabled = !step;
+        $("next").disabled = step === accesses.length;
+        if (!a) {
+          $("route").textContent = "Initial placement";
+          $("detail").textContent =
+            "Declared inputs start on the Host. Select Next to see the first measured access.";
+        } else {
+          const target = windowName(a.window),
+            actor = issuer(a);
+          $("route").textContent =
+            a.op === "write"
+              ? actor + " → " + target + " · Write " + names(a)
+              : target + " → " + actor + " · Read " + names(a);
+          $("detail").textContent = [
+            paths[a.path],
+            footprint(a),
+            a.slice === null ? "" : slices[a.slice].label + " · B" + a.block,
+            operation(a),
+            a.logical_bytes === undefined ? "" : a.logical_bytes + " B logical",
+            a.measured_bytes === undefined ? "" : a.measured_bytes + " B measured",
+            a.operand_count === undefined ? "" : a.operand_count + " machine operands",
+            a.pc ? "PC " + a.pc : "",
+            "Record #" + (a.source_index + 1),
+          ]
+            .filter(Boolean)
+            .join(" · ");
+        }
+        $("operands").hidden = !a?.operands;
+        $("operand-rows").textContent = a?.operands
+          ?.map((v) => `PC ${hex(v.pc)} · ${span(v.offset, v.offset + v.bytes)}`)
+          .join("\n") || "";
+        if (follow && $("filter").value === "all") page = Math.floor(Math.max(0, step - 1) / 16);
+        renderCards(a);
+        renderSlice(a);
+        renderRows();
+      }
+      const peAccesses = accesses.filter((a) => a.actor === "pe");
+      const attributed = peAccesses.filter((a) => a.slice !== null).length;
+      const backend = data.backend ? "Capture backend: " + data.backend + ". " : "";
+      $("coverage").textContent =
+        `${backend}${coreKeys.length} participating windows out of ${Object.keys(data.windows).length}. ` +
+        `Captured ${data.scope_count} / ${slices.length} PE intervals. Matched ${attributed} / ${peAccesses.length} PE accesses to the swimlane. ` +
+        ({
+          semantic: "Tile placement shows logical ranges. Traffic counts measured Tile operand bytes and outside CPU accesses.",
+          operands: "Tile placement uses measured operands. Select a Tile to inspect its individual accesses.",
+          tile_only: "Tile placement shows logical ranges. Outside CPU accesses and total traffic were not collected.",
+        }[data.tile_detail] || "Written bytes count unique addresses. Traffic counts every observed access.");
+      function stop() {
+        clearInterval(timer);
+        timer = null;
+        $("play").textContent = "Play";
+      }
+      $("play").onclick = () => {
+        if (timer) {
+          stop();
+          return;
+        }
+        if (step === accesses.length) go(0);
+        $("play").textContent = "Pause";
+        timer = setInterval(() => {
+          go(step + 1);
+          if (step === accesses.length) stop();
+        }, 760);
+      };
+      $("play").disabled = !accesses.length;
+      $("prev").onclick = () => {
+        stop();
+        go(step - 1);
+      };
+      $("next").onclick = () => {
+        stop();
+        go(step + 1);
+      };
+      $("seek").max = accesses.length;
+      $("seek").oninput = (e) => {
+        stop();
+        go(e.target.value);
+      };
+      $("filter").onchange = () => {
+        page = 0;
+        renderRows();
+      };
+      $("older").onclick = () => {
+        page--;
+        renderRows();
+      };
+      $("newer").onclick = () => {
+        page++;
+        renderRows();
+      };
+      go(0);
+    </script>
+  </body>
+</html>

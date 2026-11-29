@@ -12,6 +12,8 @@
 #include "host/raii_scope_guard.h"
 #include <atomic>
 #include <cstddef>
+#include <cstdlib>
+#include <string_view>
 #include <fstream>
 #include <unistd.h>
 
@@ -87,7 +89,13 @@ bool write_swimlane_records(
         << "\",\"runtime\":\"" << SIMPLER_RUNTIME_NAME
         << "\",\"scheduler_model\":\"calendar\",\"wse_swimlane_version\":2,"
            "\"device_clock_domain\":\"host_monotonic_ns\",\"run_epoch\":"
-        << epoch << ",\"core_count\":" << cores << ",\"pes_per_core\":" << WSE_PE_PER_CORE << "},\n\"tasks\":[";
+        << epoch << ",\"core_count\":" << cores << ",\"pes_per_core\":" << WSE_PE_PER_CORE;
+    if (const char *id = std::getenv("SIMPLER_WSE_MEMORY_CAPTURE_ID")) {
+        const std::string_view capture_id{id};
+        if (capture_id.size() == 32 && capture_id.find_first_not_of("0123456789abcdefABCDEF") == capture_id.npos)
+            out << ",\"memory_capture_id\":\"" << capture_id << '\"';
+    }
+    out << "},\n\"tasks\":[";
     write_tasks(out, descriptor);
     out << "],\n\"pe_records\":[";
     bool first = true;
