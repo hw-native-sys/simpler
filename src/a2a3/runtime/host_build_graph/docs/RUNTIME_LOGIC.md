@@ -519,3 +519,24 @@ layout sizes do not make tagged entries compatible with a scheduler that treats
 every cell as an untagged pointer. The MIX/pure scene test checks numerical
 correctness; it does not assert temporal overlap. Production-scheduler unit
 tests check lane eligibility and placement.
+
+## Graph preparation threads
+
+A run with a Definition section reserves a dedicated materialization thread M,
+in addition to completion resolution P. With five active AICPU threads, three
+S threads own AICore clusters, P resolves completed tasks and external Graph
+gates, and M prepares Graph bodies. See the
+[Qwen Graph and runtime benchmark report](MATERIALIZER_BENCHMARK.md) for the
+measured comparison. Explicit counts of three and four allocate
+one and two S threads respectively. Runs without Graph keep the S+P layout.
+
+Bootstrap localizes and queues every invocation before the execution barrier.
+M owns each tagged queue entry until all slices are materialized and published;
+it does not wait for external fanin and does not join the S drain barrier.
+Published tasks execute only after their ordinary dependencies are satisfied.
+M uses its own launch-package Definition view. Invalid identities, BUSY results
+and zero-progress pending slices terminate through the scheduler error protocol.
+
+Materialization progress contributes to the S/P stall budget. Normal completion
+requires both all submitted tasks and M publication-tail completion. The executor
+retains every participant through its final completion gate before teardown.

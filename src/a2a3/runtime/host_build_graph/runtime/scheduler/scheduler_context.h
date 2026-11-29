@@ -136,14 +136,15 @@ public:
     // Main scheduler thread entry: poll completion + dispatch ready tasks.
     int32_t resolve_and_dispatch(Runtime *runtime, int32_t thread_idx);
 
-    // Dedicated resolution (P) thread entry (3S+1P). Owns no cores: drains the
+    // Dedicated resolution (P) thread entry. Owns no cores: drains the
     // per-S CompletedTaskQueues and runs complete_task for each finished task
     // (task_states publish + wake-list drain), making P
-    // the sole producer of the ready queues. Owns completed_tasks_ / termination.
+    // completion-path producer of ready queues. Owns completed_tasks_ / termination.
     int32_t run_resolution_thread(Runtime *runtime, int32_t thread_idx);
+    int32_t run_materialization_thread(Runtime *runtime, int32_t thread_idx);
+    int32_t m_thread_idx() const { return m_thread_idx_; }
 
-    // Index of the dedicated resolution (P) thread — the last AICPU thread.
-    // host_build_graph always reserves it (aicpu_thread_num >= 2 is required).
+    // P follows the core-owning S threads; Graph runs place M after P.
     int32_t p_thread_idx() const { return p_thread_idx_; }
 
     // Retire the cores this thread owns, on its way out of resolve_and_dispatch.
@@ -255,13 +256,14 @@ private:
     int32_t aicpu_thread_num_{0};
     int32_t cores_total_num_{0};
 
-    // --- 3S+1P dedicated resolution thread ---
-    // The AICPU threads split into (aicpu_thread_num_ - 1) core-owning schedulers
-    // (S) plus one core-less resolution thread (P) at index p_thread_idx_ =
-    // aicpu_thread_num_ - 1. host_build_graph requires aicpu_thread_num_ >= 2 (one
-    // S + one P). Each S thread hands its finished tasks to P through
-    // sp_queues_[its_thread_idx].
+    // S threads own cores and send completed slots to core-less P. Graph
+    // runs additionally reserve the final thread for materialization.
     int32_t p_thread_idx_{-1};
+    int32_t m_thread_idx_{-1};
+    // Bootstrap finishes queue intake before M starts. Done covers publication
+    // callbacks as well as parameter construction.
+    std::atomic<bool> materialization_done_{true};
+    std::atomic<uint64_t> materialization_progress_{0};
     CompletedTaskQueue sp_queues_[MAX_AICPU_THREADS];
 
     // Cluster-ordered worker_id lists, populated by post_handshake_init().

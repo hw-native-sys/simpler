@@ -632,6 +632,7 @@ TEST_F(HbgDispatchFailure, GraphBodyReadyOverflowStopsBeforeDispatchingQueuedTas
     ASSERT_TRUE(queue.push(&waiting.slot));
     // A consumer has claimed the first cell but has not freed it. Dispatch can still take the second.
     queue.dequeue_pos.store(1);
+    EXPECT_EQ(context->run_materialization_thread(runtime.get(), 1), 0);
     EXPECT_EQ(context->resolve_and_dispatch(runtime.get(), 1), 0);
     EXPECT_EQ(header.sched_error_code.load(), SIMPLER_ERROR_READY_QUEUE_OVERFLOW);
     EXPECT_EQ(header.sched_error_thread.load(), 1);
