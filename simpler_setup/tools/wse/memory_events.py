@@ -1,0 +1,451 @@
+# Copyright (c) PyPTO Contributors.
+# This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+# CANN Open Software License Agreement Version 2.0 (the "License").
+# Please refer to the License for details. You may not use this file except in compliance with the License.
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+# INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+# See LICENSE in the root of the software repository for the full text of the License.
+# -----------------------------------------------------------------------------------------------------------
+"""Correlate measured WSE memory operands with physical execution and optional caller annotations."""
+
+import json
+from collections import defaultdict
+
+KINDS = {"weight", "kv_cache", "activation", "runtime_sync"}
+
+
+def _integer(row, key, minimum=0):
+    value = row[key]
+    if type(value) is not int or value < minimum:
+        raise ValueError(f"{key} must be an integer >= {minimum}: {value!r}")
+    return value
+
+
+def _window(row):
+    if row["memory"] == "global" and row.get("core_id") is None:
+        return "global"
+    if row["memory"] == "local":
+        return f"core-{_integer(row, 'core_id')}"
+    raise ValueError(f"invalid memory window: {row}")
+
+
+def _span(row):
+    start = _integer(row, "offset")
+    return start, start + _integer(row, "bytes", minimum=1)
+
+
+def _swimlane_slices(swimlane):
+    metadata = swimlane["metadata"]
+    if (metadata.get("platform"), metadata.get("runtime")) != ("wsesim", "host_build_graph"):
+        raise ValueError("expected a wsesim host_build_graph swimlane")
+    if metadata["device_clock_domain"] != "host_monotonic_ns":
+        raise ValueError("WSE access timestamps require a host_monotonic_ns swimlane")
+    origin = _integer(metadata, "timeline_origin_ns")
+    indexed = defaultdict(list)
+    slices = []
+    for event_index, event in enumerate(swimlane["traceEvents"]):
+        if event.get("ph") != "X" or event.get("cat") != "wse.kernel":
+            continue
+        args = event["args"]
+        key = (args["task"], args["block_idx"], args["core_id"], args["pe_id"])
+        indexed[key].append(len(slices))
+        slices.append(
+            {
+                "label": event["name"],
+                "core": args["core_id"],
+                "pe": args["pe_id"],
+                "start": round(event["ts"] * 1000),
+                "end": round((event["ts"] + event["dur"]) * 1000),
+                "event_index": event_index,
+            }
+        )
+    return origin, indexed, slices
+
+
+def _scope_coverage(capture, origin, indexed, slices, issues):
+    matched = {}
+    for row in capture["kernel_scopes"]:
+        start = _integer(row, "begin_ns") - origin
+        end = _integer(row, "end_ns") - origin
+        if end < start:
+            raise ValueError("kernel capture scope ends before it begins")
+        key = tuple(_integer(row, k) for k in ("task_id", "block_idx", "core_id", "pe_id"))
+        hits = [i for i in indexed[key] if slices[i]["start"] <= start and end <= slices[i]["end"]]
+        if len(hits) != 1 or hits[0] in matched:
+            issues.append(
+                _diagnostic("error", f"Capture scope {key} does not match exactly one PE execution interval.")
+            )
+            continue
+        matched[hits[0]] = start, end
+    missing = len(slices) - len(matched)
+    if missing:
+        issues.append(_diagnostic("error", f"Missing memory capture scopes for {missing} PE execution intervals."))
+    return matched
+
+
+def _diagnostic(severity, message):
+    return {"severity": severity, "message": message}
+
+
+def _unannotated_bytes(start, end, hits):
+    cursor, missing = start, 0
+    for region in sorted(hits, key=lambda r: r["start"]):
+        lo, hi = max(region["start"], start), min(region["end"], end)
+        missing += max(0, lo - cursor)
+        cursor = max(cursor, hi)
+    return missing + end - cursor
+
+
+def _regions(annotations, windows, issues):
+    groups = defaultdict(list)
+    regions = []
+    for row in annotations["regions"]:
+        address = _window(row)
+        start, end = _span(row)
+        name = row["name"]
+        if not isinstance(name, str) or not name or row["kind"] not in KINDS:
+            raise ValueError(f"invalid application annotation: {row}")
+        if address not in windows or end > windows[address]:
+            issues.append(_diagnostic("error", f"The declared range for {name} exceeds the captured window {address}."))
+        for i in groups[address]:
+            other = regions[i]
+            if start < other["end"] and other["start"] < end:
+                issues.append(
+                    _diagnostic("warning", f"{name} overlaps {other['name']} in {address}. Check their lifetimes.")
+                )
+        groups[address].append(len(regions))
+        regions.append(
+            {
+                "name": name,
+                "kind": row["kind"],
+                "window": address,
+                "start": start,
+                "end": end,
+                "host": row.get("host_origin") is True,
+            }
+        )
+    return groups, regions
+
+
+def _footprint(row):
+    if "ranges" not in row:
+        return [_span(row)]
+    parts = row["ranges"]
+    if not isinstance(parts, list) or not parts:
+        raise ValueError("expected nonempty Tile ranges")
+    spans = []
+    for offset, length in parts:
+        if type(offset) is not int or type(length) is not int or offset < 0 or length <= 0:
+            raise ValueError("invalid Tile byte range")
+        if spans and offset < spans[-1][1]:
+            raise ValueError("overlapping or unordered Tile ranges")
+        spans.append((offset, offset + length))
+    if spans[0][0] != _integer(row, "offset") or sum(hi - lo for lo, hi in spans) != _integer(row, "bytes"):
+        raise ValueError("Tile base or logical byte count differs from its footprint")
+    return spans
+
+
+def _operation(row, detail, spans):
+    instruction = row.get("instruction")
+    if instruction not in ("TLOAD", "TSTORE"):
+        if len(spans) != 1:
+            raise ValueError("discontiguous footprint requires a Tile operation")
+        if row["actor"] == "pe":
+            if instruction not in ("scalar", "operand") or detail == "tile_only":
+                raise ValueError("unsupported or unexpected machine operand")
+            return {"instruction": instruction, "measured_bytes": _integer(row, "bytes")}
+        return {}
+
+    if row["actor"] != "pe" or row["op"] != ("read" if instruction == "TLOAD" else "write"):
+        raise ValueError("Tile operation has inconsistent coverage, issuer or direction")
+    end = _integer(row, "end_ns", minimum=row["monotonic_ns"])
+    operation = {
+        "instruction": instruction,
+        "logical_bytes": _integer(row, "bytes"),
+        "duration_ns": end - row["monotonic_ns"],
+    }
+    if len(spans) > 1:
+        operation["ranges"] = spans
+    if detail == "tile_only":
+        if row["measured_bytes"] is not None or row["operand_count"] is not None:
+            raise ValueError("Tile-only capture contains a measured operand count")
+        return operation
+    measured, count = _integer(row, "measured_bytes"), _integer(row, "operand_count")
+    if (not count) != (not measured) or count > measured:
+        raise ValueError("inconsistent Tile operand count and byte count")
+    operation.update(measured_bytes=measured, operand_count=count)
+    if detail == "operands":
+        operands = row["operands"]
+        if len(operands) != count or sum(_integer(o, "bytes", minimum=1) for o in operands) != measured:
+            raise ValueError("detailed Tile operand count or size is inconsistent")
+        for operand in operands:
+            lo, hi = _span(operand)
+            if not any(start <= lo <= hi <= stop for start, stop in spans) or not (
+                row["monotonic_ns"] <= _integer(operand, "monotonic_ns") <= end
+            ):
+                raise ValueError("operand outside Tile footprint or time")
+            _integer(operand, "pc")
+        operation["operands"] = operands
+    return operation
+
+
+def correlate_accesses(capture, swimlane, annotations=None):  # noqa: PLR0912
+    """Join measured byte ranges, caller descriptions, and timestamped physical PE intervals."""
+    detail = capture.get("tile_detail")
+    if not (
+        capture.get("clock") == "CLOCK_MONOTONIC"
+        and _integer(capture, "version") == 2
+        and detail in ("semantic", "operands", "tile_only")
+    ):
+        raise ValueError("expected a version 2 CLOCK_MONOTONIC WSE capture with Tile coverage")
+    if capture.get("complete") is not True:
+        raise ValueError("incomplete capture: measured traffic totals are unavailable")
+    mode = capture.get("mode", "all")
+    if mode not in ("remote", "all"):
+        raise ValueError("unknown WSE memory capture mode")
+    run_id = swimlane["metadata"].get("memory_capture_id")
+    if not run_id or run_id != capture.get("capture_id"):
+        raise ValueError("memory records and swimlane belong to different captures")
+    annotated = annotations is not None
+    if annotations is None:
+        annotations = {"regions": []}
+    windows = {}
+    for window in capture["windows"]:
+        key = _window(window)
+        if key in windows:
+            raise ValueError(f"duplicate memory window: {key}")
+        windows[key] = _integer(window, "bytes")
+    issues = []
+    groups, regions = _regions(annotations, windows, issues)
+    origin, indexed, slices = _swimlane_slices(swimlane)
+    scopes = _scope_coverage(capture, origin, indexed, slices, issues)
+    complete = bool(scopes) and len(slices) == len(scopes) == len(capture["kernel_scopes"])
+    if not slices and not capture["kernel_scopes"]:
+        issues.append(
+            _diagnostic("error", "No PE execution interval establishes coverage. Remote traffic totals are unknown.")
+        )
+    counts = {"host": 0, "pe": 0}
+    accesses = []
+    totals = {"read": 0, "write": 0}
+    used = set(groups)
+    for sequence, row in enumerate(capture["accesses"]):
+        address = _window(row)
+        spans = _footprint(row)
+        start, end = spans[0][0], spans[-1][1]
+        operation = _operation(row, detail, spans)
+        actor, op = row["actor"], row["op"]
+        if actor not in {"host", "pe"} or op not in totals:
+            raise ValueError(f"unknown actor or operation: {row}")
+        path = row["locality"]
+        if (actor == "host" and path != "host") or (actor == "pe" and path not in {"local", "remote", "global"}):
+            raise ValueError(f"unknown access locality for {actor}: {path}")
+        counts[actor] += 1
+        if address not in windows or end > windows[address]:
+            complete = False
+            issues.append(_diagnostic("error", f"Record #{sequence + 1} exceeds window {address} at [{start}, {end})."))
+        used.add(address)
+        stamp = _integer(row, "monotonic_ns") - origin
+        region_ids = [
+            i for i in groups[address] if any(regions[i]["start"] < hi and lo < regions[i]["end"] for lo, hi in spans)
+        ]
+        unannotated = sum(
+            _unannotated_bytes(
+                lo, hi, (regions[i] for i in region_ids if regions[i]["start"] < hi and lo < regions[i]["end"])
+            )
+            for lo, hi in spans
+        )
+        if annotated and unannotated:
+            issues.append(
+                _diagnostic("warning", f"Record #{sequence + 1} has {unannotated} B outside the annotated ranges.")
+            )
+        access = {
+            **operation,
+            "unannotated": unannotated,
+            "op": op,
+            "window": address,
+            "start": start,
+            "end": end,
+            "stamp": stamp,
+            "regions": region_ids,
+            "source_index": sequence,
+            "actor": actor,
+            "path": path,
+            "slice": None,
+        }
+        if actor == "pe":
+            core, pe = _integer(row, "issuer_core_id"), _integer(row, "pe_id")
+            if "pc" in row:
+                access["pc"] = hex(_integer(row, "pc"))
+            access.update(core=core, pe=pe, task=_integer(row, "task_id"), block=_integer(row, "block_idx"))
+            used.add(f"core-{core}")
+            if path == "remote" and detail != "tile_only":
+                totals[op] += operation.get("measured_bytes", end - start)
+            if (
+                "logical_bytes" in operation
+                and "measured_bytes" in operation
+                and operation["logical_bytes"] != operation["measured_bytes"]
+            ):
+                issues.append(
+                    _diagnostic(
+                        "warning",
+                        f"Record #{sequence + 1} {operation['instruction']}: {operation['logical_bytes']} B logical, "
+                        f"{operation['measured_bytes']} measured bytes.",
+                    )
+                )
+            key = (access["task"], access["block"], core, pe)
+            hits = [i for i in indexed[key] if slices[i]["start"] <= stamp <= slices[i]["end"]]
+            finish = stamp + operation.get("duration_ns", 0)
+            if len(hits) == 1 and hits[0] in scopes and scopes[hits[0]][0] <= stamp <= finish <= scopes[hits[0]][1]:
+                access["slice"] = hits[0]
+            else:
+                complete = False
+                issues.append(
+                    _diagnostic(
+                        "warning", f"Record #{sequence + 1} has no unique captured PE interval. Check the swimlane."
+                    )
+                )
+        if mode == "remote" and access["path"] != "remote":
+            raise ValueError("remote-only capture contains a non-remote access")
+        accesses.append(access)
+    if capture["remote_bytes"] != (None if detail == "tile_only" else totals):
+        complete = False
+        issues.append(_diagnostic("error", "Remote traffic does not match the capture summary."))
+    footer = capture.get("record_counts")
+    if footer is None or any(counts[k] != _integer(footer, k) for k in counts):
+        complete = False
+        issues.append(
+            _diagnostic(
+                "error",
+                "Cannot verify host and PE access counts against the capture footer. Remote totals are unknown.",
+            )
+        )
+    accesses.sort(key=lambda a: a["stamp"])
+    expected = {
+        op: _integer(annotations, f"expected_remote_{op}_bytes")
+        for op in totals
+        if f"expected_remote_{op}_bytes" in annotations
+    }
+    for op, count in expected.items():
+        if complete and detail != "tile_only" and count != totals[op]:
+            issues.append(
+                _diagnostic(
+                    "warning", f"Remote {op} traffic measured {totals[op]} B. The source expectation is {count} B."
+                )
+            )
+    return {
+        "backend": capture.get("backend"),
+        "tile_detail": detail,
+        "scope_count": len(scopes),
+        "complete": complete,
+        "title": annotations.get("title", "WSE memory access report"),
+        "windows": windows,
+        "used": sorted(used, key=lambda key: -1 if key == "global" else int(key[5:])),
+        "regions": regions,
+        "accesses": accesses,
+        "slices": slices,
+        "issues": issues,
+        "observed": totals,
+        "actual": totals if complete and detail != "tile_only" else None,
+        "expected": expected,
+    }
+
+
+def _trace_access_arguments(row):
+    args = {
+        "record_index": row["source_index"],
+        "target": row["window"],
+        "offset": row["start"],
+        "bytes": row["end"] - row["start"],
+        "operation": row["op"],
+        "access_path": row["path"],
+    }
+    if "instruction" in row:
+        args.update(
+            {k: row[k] for k in ("instruction", "logical_bytes", "measured_bytes", "operand_count") if k in row}
+        )
+        args["bytes"] = row.get("logical_bytes", row["end"] - row["start"])
+        if "ranges" in row:
+            args["ranges"] = ", ".join(f"[{lo},{hi})" for lo, hi in row["ranges"])
+        if "operands" in row:
+            # Chrome trace importers accept scalar string args consistently.
+            args["operands"] = json.dumps(row["operands"], separators=(",", ":"))
+    return args
+
+
+def append_memory_events(trace, capture, selection, annotations=None):
+    """Display Tile operations and uncovered machine operands on their issuing PE."""
+    captured = capture.get("mode", "all")
+    if selection == "all" and captured == "remote":
+        raise ValueError("all-access rendering requires an all-access capture")
+    joined = correlate_accesses(capture, trace, annotations)
+    if not joined["complete"]:
+        errors = "; ".join(issue["message"] for issue in joined["issues"][:3])
+        raise ValueError(f"cannot establish memory capture coverage: {errors}")
+
+    events = trace["traceEvents"]
+    metadata = trace["metadata"]
+    selected = [row for row in joined["accesses"] if selection == "all" or row["path"] == "remote"]
+    # An upload can predate the first kernel. Shift all tracks to keep its timestamp representable in Perfetto.
+    earliest = min((row["stamp"] for row in selected), default=0)
+    shift = max(0, -earliest)
+    if shift:
+        metadata["timeline_origin_ns"] -= shift
+        for event in events:
+            if "ts" in event:
+                event["ts"] += shift / 1000
+    # Perfetto resolves thread IDs globally, even across the separate L1/L2/L3 processes.
+    host = max((max(e["pid"], e.get("tid", 0)) for e in events), default=0) + 1
+    if any(row["actor"] == "host" for row in selected):
+        events.append({"ph": "M", "name": "process_name", "pid": host, "args": {"name": "WSE Host"}})
+        events.append({"ph": "M", "name": "thread_name", "pid": host, "tid": host, "args": {"name": "Host copies"}})
+    for row in selected:
+        args = _trace_access_arguments(row)
+        names = [joined["regions"][i]["name"] for i in row["regions"]]
+        if names:
+            args["objects"] = ", ".join(names)
+        if row["actor"] == "pe":
+            kernel = events[joined["slices"][row["slice"]]["event_index"]]
+            pid, tid = kernel["pid"], kernel["tid"]
+            args.update(core_id=row["core"], pe_id=row["pe"], task=row["task"], block_idx=row["block"])
+            if "pc" in row:
+                args["pc"] = row["pc"]
+        else:
+            pid = tid = host
+        name = f"{row['path'].title()} {row['op']}"
+        if "instruction" in row:
+            label = row["instruction"]
+            if label in ("scalar", "operand"):
+                label = f"{'Scalar' if label == 'scalar' else 'CPU'} {row['op']}"
+            target = args["target"].replace("core-", "Core ")
+            name = " · ".join([f"{row['path'].title()} {label}", *names, target, f"{args['bytes']} B"])
+        shape = {"ph": "i", "s": "t"}
+        if "duration_ns" in row:
+            shape = {"ph": "X", "dur": row["duration_ns"] / 1000}
+        events.append(
+            {
+                **shape,
+                "cat": "wse.memory",
+                "name": name,
+                "pid": pid,
+                "tid": tid,
+                "ts": (row["stamp"] + shift) / 1000,
+                "args": args,
+            }
+        )
+    metadata["wse_memory"] = {"captured": captured, "displayed": selection, "remote_bytes": joined["actual"]}
+    metadata["wse_memory"]["tile_detail"] = joined["tile_detail"]
+
+
+def add_recorded_memory(trace, directory, selection, output):
+    memory = directory / "memory_accesses.json"
+    annotations = directory / "memory_annotations.json"
+    for path in (memory, annotations, directory / "memory_access_records.jsonl"):
+        if path.exists() and (output.resolve() == path.resolve() or (output.exists() and output.samefile(path))):
+            raise ValueError(f"swimlane output would overwrite {path.name}")
+    if selection != "none" and not memory.exists() and (directory / "memory_access_records.jsonl").exists():
+        raise ValueError("raw memory records exist: run wse_memory_capture on the directory to verify and resolve them")
+    if selection == "none" or (not memory.exists() and selection is None):
+        return
+    capture = json.loads(memory.read_text(encoding="utf-8"))
+    labels = json.loads(annotations.read_text(encoding="utf-8")) if annotations.is_file() else None
+    append_memory_events(trace, capture, selection or capture.get("mode", "all"), labels)

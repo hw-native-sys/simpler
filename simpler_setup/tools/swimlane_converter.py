@@ -5965,13 +5965,11 @@ def _reject_wse_options(args):
 
 
 def _convert_wse(args, input_path, raw):
-    from simpler_setup.tools.wse_memory_events import add_recorded_memory  # noqa: PLC0415
-    from simpler_setup.tools.wse_swimlane import generate_wse_trace  # noqa: PLC0415
+    from simpler_setup.tools.wse.swimlane import convert_recorded_swimlane  # noqa: PLC0415
 
     output = _resolve_output_path(args, input_path)
     _require_separate_output(input_path, output)
-    trace = generate_wse_trace(raw, max_level=args.wse_level)
-    add_recorded_memory(trace, input_path.parent, args.wse_memory, output)
+    trace = convert_recorded_swimlane(raw, input_path.parent, output, max_level=args.wse_level, memory=args.wse_memory)
     _atomic_json(output, trace)
     print(f"  Output: {output}")
     return 0

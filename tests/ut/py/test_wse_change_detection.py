@@ -20,6 +20,10 @@ _ROOT = Path(__file__).resolve().parents[3]
 _WSE_PY_UT = "tests/ut/py/wse/test_wse_tile_operations.py"
 
 
+_WSE_TOOL = "simpler_setup/tools/wse/memory_report.html"
+_SHARED_CONVERTER = "simpler_setup/tools/swimlane_converter.py"
+
+
 def _detect(tmp_path, files=None, *, base_sha=None):
     workflow = yaml.safe_load((_ROOT / ".github/workflows/_detect-changes.yml").read_text())
     script = next(step["run"] for step in workflow["jobs"]["detect"]["steps"] if step.get("id") == "check")
@@ -53,6 +57,8 @@ def _detect(tmp_path, files=None, *, base_sha=None):
         ("tests/support/a5/host_build_graph/spmd/kernels/record_slot_0.cpp", (False, True, False), (True, True)),
         ("src/a2a3/platform/sim/host/device_runner.cpp", (True, False, False), (True, True)),
         ("simpler_setup/kernel_compiler.py", (True, True, True), (True, True)),
+        (_WSE_TOOL, (False, False, True), (True, True)),
+        (f"{_WSE_TOOL}\n{_SHARED_CONVERTER}", (True, True, True), (True, True)),
         ("tools/foo.py", (True, True, True), (False, True)),
         (".github/workflows/_st-sim-wse.yml", (True, True, True), (True, True)),
         ("unclassified/new_file.cpp", (True, True, True), (True, True)),
@@ -122,6 +128,8 @@ def _selected_jobs(flags):
     ("files", "cpu_arches", "hardware", "sdk"),
     [
         ("docs/ci.md", "", "", ""),
+        (_WSE_TOOL, "wse", "", ""),
+        (f"{_WSE_TOOL}\n{_SHARED_CONVERTER}", "a2a3,a5,wse", "a2a3,a5", "a2a3,a5"),
         ("tests/st/a5/host_build_graph/test_scene.py", "", "", ""),
         ("tests/st/a5/test_scene.py\n" + _WSE_PY_UT, "wse", "", ""),
         ("tests/st/wse/test_scene.py\ntests/ut/py/a2a3/test_runtime.py", "a2a3", "", ""),

@@ -198,7 +198,7 @@ jobs:
 
           # Architecture axis: skip a partition only when every changed file is
           # in the sibling partition or non-code.
-          WSE_ONLY='^(src/wse/|examples/wse/|tests/(st|ut/cpp|ut/py)/wse/)'
+          WSE_ONLY='^(src/wse/|examples/wse/|simpler_setup/tools/wse/|tests/(st|ut/cpp|ut/py)/wse/)'
           A5_ONLY='^(src/a5/|examples/a5/|tests/(st|support|ut/cpp|ut/py)/a5/)'
           A2A3_REMAINING=$(echo "$FILES" | grep -vE "$A5_ONLY|$WSE_ONLY" | grep -vE "$NON_CODE" || true)
           if [ -n "$A2A3_REMAINING" ]; then
