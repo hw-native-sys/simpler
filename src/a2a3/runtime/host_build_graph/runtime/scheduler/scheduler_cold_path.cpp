@@ -78,7 +78,8 @@ LoopAction SchedulerContext::check_exit_conditions(
 
     // Runtime initialization publishes the host-built final count before dispatch.
     task_count = total_tasks_;
-    if (completed_tasks_.load(std::memory_order_relaxed) >= task_count) {
+    if (completed_tasks_.load(std::memory_order_relaxed) >= task_count &&
+        materialization_done_.load(std::memory_order_acquire)) {
         completed_.store(true, std::memory_order_release);
         LOG_INFO(
             "Thread %d: completed tasks %d/%d", thread_idx, completed_tasks_.load(std::memory_order_relaxed), task_count
@@ -870,20 +871,17 @@ bool SchedulerContext::assign_cores_to_threads() {
     // Cluster-aligned round-robin assignment: cluster ci -> sched thread ci % active_sched_threads_.
     // Each cluster = 1 AIC + 2 adjacent AIV; the triple is always kept together.
     //
-    // 3S+1P: the last AICPU thread is the core-less resolution thread (P); cores
-    // partition across the remaining (aicpu_thread_num_ - 1) scheduler threads
-    // only, so P never owns a cluster and never polls a COND register. P is
-    // mandatory — like tmr's scheduler + orchestrator split, host_build_graph
-    // needs at least two AICPU threads (one S + one P); one thread cannot own
-    // cores and resolve on a dedicated thread at once.
+    // P and optional M own no clusters and never poll COND registers.
     if (aicpu_thread_num_ < 2) {
         LOG_ERROR(
             "host_build_graph requires aicpu_thread_num >= 2 (1 scheduler + 1 resolution); got %d", aicpu_thread_num_
         );
         return false;
     }
-    p_thread_idx_ = aicpu_thread_num_ - 1;
-    active_sched_threads_ = aicpu_thread_num_ - 1;
+    const int32_t auxiliary_threads = m_thread_idx_ >= 0 ? 2 : 1;
+    if (aicpu_thread_num_ <= auxiliary_threads) return false;
+    active_sched_threads_ = aicpu_thread_num_ - auxiliary_threads;
+    p_thread_idx_ = active_sched_threads_;
     int32_t cluster_count = aic_count_;
 
     // Max clusters any single sched thread can hold: ceil(cluster_count / active_sched_threads_).
@@ -966,6 +964,9 @@ int32_t SchedulerContext::pre_handshake_init(Runtime *runtime, int32_t aicpu_thr
 
     // Wire thread configuration that handshake/assign need to read.
     aicpu_thread_num_ = aicpu_thread_num;
+    m_thread_idx_ = runtime->get_graph_section_bytes() != 0 ? aicpu_thread_num - 1 : -1;
+    materialization_done_.store(m_thread_idx_ < 0, std::memory_order_relaxed);
+    materialization_progress_.store(0, std::memory_order_relaxed);
     regs_ = regs_base;
 
 #if SIMPLER_DFX
@@ -1184,6 +1185,10 @@ void SchedulerContext::deinit() {
     cores_total_num_ = 0;
     aicpu_thread_num_ = 0;
     active_sched_threads_ = 0;
+    p_thread_idx_ = -1;
+    m_thread_idx_ = -1;
+    materialization_done_.store(true, std::memory_order_relaxed);
+    materialization_progress_.store(0, std::memory_order_relaxed);
     for (int32_t t = 0; t < MAX_AICPU_THREADS; t++) {
         core_trackers_[t] = CoreTracker{};
     }
@@ -1257,7 +1262,7 @@ void SchedulerContext::on_graph_attached(RuntimeContext *rt, [[maybe_unused]] in
 
 // Polling initial classify (device boot), partitioned across all AICPU threads.
 // Each thread classifies its contiguous slice of the submitted-task range
-// exactly once. Graph tasks additionally enter the bounded preparation queue;
+// exactly once. Graph tasks additionally enter the materialization queue;
 // their external fanin follows the same ready/wake classification as any other
 // outer task.
 void SchedulerContext::classify_partition(int32_t thread_idx, int32_t nthreads, const GraphImageView &image) {

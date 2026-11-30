@@ -326,3 +326,30 @@ def test_help_lists_both_runtime_metric_shapes(tmp_path: Path) -> None:
     assert "TMR: Host, Device, Effective, Orch, Sched." in result.stdout
     assert "HBG: Host, Device." in result.stdout
     assert not invocations.exists()
+
+
+def test_workload_entry_is_selected_before_auxiliary_tests(tmp_path: Path) -> None:
+    env, invocations = _fake_python_env(tmp_path)
+    find = tmp_path / "bin/find"
+    find.write_text(
+        "#!/usr/bin/env bash\n"
+        'if [[ "$1" == */paged_attention_unroll ]]; then\n'
+        '  echo "$1/test_softmax_prepare.py"\n'
+        "else\n"
+        '  exec /usr/bin/find "$@"\n'
+        "fi\n"
+    )
+    find.chmod(0o755)
+    result = subprocess.run(
+        [str(HARNESS), "-r", "host_build_graph", "-n", "1"],
+        cwd=REPO_ROOT,
+        env=env,
+        text=True,
+        capture_output=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    entries = [shlex.split(line)[0] for line in invocations.read_text().splitlines()]
+    paged = [entry for entry in entries if Path(entry).parent.name == "paged_attention_unroll"]
+    assert len(paged) == 2
+    assert all(Path(entry).name == "test_paged_attention_unroll.py" for entry in paged)

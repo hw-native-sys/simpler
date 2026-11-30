@@ -1155,7 +1155,7 @@ def _probe(arch, runtime, error_origin, device, failure, output):
         assert lib.aclrtMalloc(ctypes.byref(device_tensor), 4, 0) == 0
         assert lib.aclrtMemset(device_tensor, 4, 0, 4) == 0
     config = CallConfig()
-    config.aicpu_thread_num = 2
+    config.aicpu_thread_num = 3 if arch == "a2a3" and runtime == "host_build_graph" else 2
     aicpu, aicore, dispatcher = _binaries(arch, runtime)
     assert (
         lib.simpler_kernel_mode_init(

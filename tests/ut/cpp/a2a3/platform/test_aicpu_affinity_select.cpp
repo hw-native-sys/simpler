@@ -29,6 +29,7 @@
 #include <vector>
 
 #include "aicpu_topology_probe.h"
+#include "host/graph_thread_plan.h"
 
 // Minimal logger stubs so aicpu_affinity_select.cpp links without pulling in
 // HostLogger. It reaches for only unified_log_error and unified_log_warn; the
@@ -150,4 +151,26 @@ TEST(A2a3AffinitySelect, RejectsNonPositiveCount) {
     std::vector<int32_t> allowed;
     EXPECT_FALSE(compute_allowed_cpus(standard_pool(), 0, allowed));
     EXPECT_FALSE(compute_allowed_cpus(standard_pool(), -1, allowed));
+}
+
+TEST(A2a3AffinitySelect, FifthMaterializerPreservesDispatchAndCompletionCluster) {
+    std::vector<int32_t> allowed;
+    ASSERT_TRUE(compute_allowed_cpus(standard_pool(), 5, allowed));
+    EXPECT_EQ(allowed, (std::vector<int32_t>{4, 5, 6, 7, 2}));
+    EXPECT_FALSE(compute_allowed_cpus({cpu(4), cpu(5), cpu(6), cpu(7)}, 5, allowed));
+}
+
+TEST(GraphThreadPlan, AutoRequiresFiveUsableThreads) {
+    EXPECT_EQ(graph_active_thread_count(0, 6), 5);
+    EXPECT_EQ(graph_active_thread_count(0, 5), 5);
+    EXPECT_EQ(graph_active_thread_count(0, 4), -1);
+}
+
+TEST(GraphThreadPlan, ExplicitCountsReserveDispatcherResolutionAndMaterializer) {
+    for (int count : {3, 4, 5}) {
+        EXPECT_EQ(graph_active_thread_count(count, count), count);
+        EXPECT_EQ(graph_active_thread_count(count, count - 1), -1);
+    }
+    for (int count : {-1, 1, 2, 6})
+        EXPECT_EQ(graph_active_thread_count(count, 6), -1);
 }

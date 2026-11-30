@@ -37,4 +37,16 @@ a2a3_hbg_case(test_hbg_submit_poison.cpp ORCH)
 a2a3_hbg_case(test_graph_activation.cpp
     SOURCES ${HBG_SHARED_RUNTIME_SOURCES})
 
+a2a3_hbg_case(test_graph_materializer.cpp NO_OBJS
+    SOURCES
+        ${SIMPLER_SRC}/a2a3/runtime/host_build_graph/runtime/scheduler/scheduler_dispatch.cpp
+        ${SIMPLER_SRC}/a2a3/runtime/host_build_graph/runtime/scheduler/scheduler_cold_path.cpp
+        ${SIMPLER_SRC}/common/host_build_graph/shared/runtime.cpp
+        ${SIMPLER_SRC}/common/platform/shared/aicpu/aicpu_device_config.cpp
+    LINK a2a3_ut_support
+    DEFINES SIMPLER_DFX=0
+    COMPILE_OPTIONS -ffunction-sections -fdata-sections
+    LINK_OPTIONS ${_retirement_gc_link_option}
+    TIMEOUT 20)
+
 simpler_ut_glob_cases(a2a3_hbg_case)

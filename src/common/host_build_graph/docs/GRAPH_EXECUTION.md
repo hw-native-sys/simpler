@@ -726,14 +726,23 @@ inside a run.
 A Graph is placed in two independent control flows, which reach the runtime by
 different routes:
 
-- `graph_prepare_queue`: materialize the saved sub-tasks even while external
-  fanin is still pending. Core-owning Scheduler threads pop at most one item per
-  loop; a prepare call expands at most four sub-tasks and requeues unfinished
-  work, interleaving Graph expansion with normal scheduling.
+- `graph_prepare_queue`: the dedicated, core-less materializer M consumes each
+  tagged Graph continuously, even while external fanin is pending. Each slice
+  expands at most four sub-tasks, publishes its new range and checks stop/error
+  state. M finishes that Graph before taking the next queue item; unfinished
+  Graphs are not requeued. Core-owning S threads remain available for dispatch.
 - external fanin readiness: acted on inline by `push_ready_routed`, on the
   completion path, in the same call that releases an ordinary early-dispatch
   consumer. A shell occupies no core, so its readiness is a release rather than a
   dispatch and needs no queue of its own.
+
+Graph runs default to five active AICPU threads: three core-owning dispatchers
+(S), one completion resolver (P) and one materializer (M). Explicit counts of
+three, four and five reserve one, two and three S threads respectively. The Host
+requires the requested Graph count to fit the actual usable AICPU pool. M reads
+its own launch-package Definition view and never participates in the S drain.
+Normal termination requires both task completion and M's final publication tail;
+actual materialization progress contributes to the scheduling watchdog.
 
 Keeping release off the scheduler loop is load-bearing, not incidental. A
 `sync_start` cohort that cannot fit enters the global drain, and every Scheduler
@@ -937,8 +946,8 @@ are otherwise supported; ordinary ChipTensor dependencies are always preserved.
 With L2 swimlane level 4:
 
 - `Graph Execution` spans an outer Graph execution;
-- `AICPU Scheduler` shows bounded `graph_prepare` slices separately from normal
-  dispatch;
+- the A2/A3 materializer M lane shows `graph_prepare` slices separately from
+  the S threads' normal dispatch;
 - existing Scheduler and Worker lanes show the expanded internal tasks.
 
 The scene coverage under `tests/st/{a2a3,a5}/host_build_graph/graph_execution`

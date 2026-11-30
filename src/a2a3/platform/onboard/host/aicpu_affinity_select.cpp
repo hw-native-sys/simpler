@@ -66,6 +66,25 @@ bool compute_allowed_cpus(
         return true;
     }
 
+    // The first four participants are dispatch/completion; the fifth is the
+    // independent materializer. Their shared-core traffic stays on one cluster.
+    if (active_count == 5) {
+        for (int32_t cluster = max_cluster; cluster >= 0; --cluster) {
+            if (buckets[cluster].size() < 4) continue;
+            std::vector<int32_t> local;
+            std::vector<int32_t> remote;
+            for (const auto &entry : user_cpus) {
+                (entry.cluster_id == cluster ? local : remote).push_back(entry.cpu_id);
+            }
+            std::sort(local.begin(), local.end());
+            std::sort(remote.begin(), remote.end());
+            if (remote.empty()) return false;
+            out_allowed_cpus.assign(local.begin(), local.begin() + 4);
+            out_allowed_cpus.push_back(remote.front());
+            return true;
+        }
+    }
+
     // No single cluster fits the request (for example a pathological 3+3 pool
     // with active_count=4). Keep deterministic behavior rather than doing
     // device-side majority classification again. This crosses a NUMA boundary

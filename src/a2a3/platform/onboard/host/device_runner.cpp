@@ -51,6 +51,7 @@
 #include "utils/elf_build_id.h"
 #include "host/dfx_run_config.h"
 #include "host/host_graph_runs.h"
+#include "host/graph_thread_plan.h"
 #include "host/host_regs.h"  // Register address retrieval
 #include "host/raii_scope_guard.h"
 #include "host/run_boundary.h"
@@ -454,10 +455,20 @@ int DeviceRunner::prepare_execution(
             return PTO_RUNTIME_ERR_INTERNAL;
         }
         const auto &user_cpus = aicpu_topology_;
-        int resolved_aicpu = resolve_aicpu_thread_num(
-            runtime.get_aicpu_thread_num(), static_cast<int>(user_cpus.size()), PLATFORM_DEFAULT_AICPU_THREAD_NUM
-        );
-        if (resolved_aicpu < 0) return PTO_RUNTIME_ERR_INTERNAL;
+        const bool has_graphs = run_has_graphs(runtime, 0);
+        int resolved_aicpu =
+            has_graphs ? graph_active_thread_count(config.aicpu_thread_num, static_cast<int>(user_cpus.size())) :
+                         resolve_aicpu_thread_num(
+                             runtime.get_aicpu_thread_num(), static_cast<int>(user_cpus.size()),
+                             PLATFORM_DEFAULT_AICPU_THREAD_NUM
+                         );
+        if (resolved_aicpu < 0) {
+            LOG_ERROR(
+                "A2A3 cannot fit active threads: requested=%d usable=%zu graph=%d (Graph auto=5, minimum=3)",
+                config.aicpu_thread_num, user_cpus.size(), has_graphs
+            );
+            return PTO_RUNTIME_ERR_INTERNAL;
+        }
         if (!simpler::a2a3::compute_allowed_cpus(user_cpus, resolved_aicpu, allowed)) {
             LOG_ERROR(
                 "A2A3 AICPU topology has %zu user cpus, cannot fit %d active threads", user_cpus.size(), resolved_aicpu
