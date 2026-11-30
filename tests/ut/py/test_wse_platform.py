@@ -15,7 +15,8 @@ import sys
 
 import pytest
 from simpler.callable_identity import build_chip_callable_descriptor
-from simpler.task_interface import ChipCallable
+from simpler.task_interface import ChipCallable, CommBufferSpec
+from simpler.worker import Worker
 
 from simpler_setup import runtime_builder
 from simpler_setup.kernel_compiler import KernelCompiler
@@ -40,6 +41,33 @@ def test_wse_supports_only_sim_hbg():
     with pytest.raises(ValueError, match="not available"):
         builder._validate_runtime("tensormap_and_ringbuffer")
     assert builder._resolve_build_pto_isa_commit() == read_pto_isa_pin()
+
+
+@pytest.mark.ut_arches("wse")
+def test_wse_serial_domain_allocation_and_release():
+    domains = []
+
+    def use_domain(orch, _args, _config):
+        domain = orch.allocate_domain(
+            name="serial_wse",
+            members=[0],
+            window_size=4096,
+            buffers=[CommBufferSpec("payload", "uint8", 4, 64)],
+            retain_after_run=True,
+        )
+        assert domain.buffer_range("payload") == (0, 64)
+        assert domain.local_context(0).buffers["payload"] is not None
+        domains.append(domain)
+
+    worker = Worker(level=3, platform="wsesim", runtime="host_build_graph", device_ids=[0])
+    worker.init()
+    try:
+        worker.run(use_domain)
+        (domain,) = domains
+        domain.release()
+        assert domain.freed
+    finally:
+        worker.close()
 
 
 @pytest.mark.ut_arches("a5", "wse")

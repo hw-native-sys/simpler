@@ -109,6 +109,7 @@ struct DomainPeerWindow {
 
 struct DomainHostPeerWindow {
     void *host = nullptr;
+    void *device = nullptr;
     bool registered = false;
 };
 
@@ -2203,7 +2204,8 @@ static int import_host_peer_window(
         LOG_ERROR("[comm rank %d] Host peer %u device address failed: %d", h->rank, peer, static_cast<int>(status));
         return -1;
     }
-    device_base = reinterpret_cast<uint64_t>(device);
+    window.device = device;
+    device_base = reinterpret_cast<uint64_t>(window.device);
     return 0;
 }
 
@@ -2443,11 +2445,14 @@ extern "C" int comm_query_domain_allocation(
     const auto &owner = *found->second;
     if (owner.device_ctx == nullptr || !owner.initialized || owner.cleanup_failed || h->cleanup_failed) return -1;
     std::vector<CommAllocationSpan> views;
-    views.reserve(owner.peer_windows.size() + 2);
+    views.reserve(owner.peer_windows.size() + owner.host_peer_windows.size() + 2);
     views.push_back({reinterpret_cast<uint64_t>(owner.device_ctx), sizeof(CommContext)});
     views.push_back({reinterpret_cast<uint64_t>(owner.local_buf), owner.mapping_size});
     for (const auto &peer : owner.peer_windows) {
         views.push_back({reinterpret_cast<uint64_t>(peer.address), owner.mapping_size});
+    }
+    for (const auto &peer : owner.host_peer_windows) {
+        views.push_back({reinterpret_cast<uint64_t>(peer.device), owner.mapping_size});
     }
     return simpler::comm::publish_domain_allocation_views(views, spans, capacity, count_out);
 } catch (...) {

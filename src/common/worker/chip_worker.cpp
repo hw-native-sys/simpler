@@ -2839,14 +2839,10 @@ int ChipWorker::destroy_comm_session(CommSession &session) {
             return rc;
         }
     }
-    if (guarded) {
-        const int settled = device_finish_domain_session_release_ctx_fn_(device_ctx_, session_id, rc == 0);
-        if (rc != 0 || settled != 0) {
-            comm_reclamation_unconfirmed_ = true;
-            retain_unconfirmed_comm_cleanup();
-            return COMM_RECLAMATION_UNCONFIRMED;
-        }
-    }
+    // The backend consumed the handle. A barrier error may still need to be
+    // reported to the caller, but it cannot keep that handle live.
+    const bool owner_settlement_failed =
+        guarded && device_finish_domain_session_release_ctx_fn_(device_ctx_, session_id, 1) != 0;
     if (reinterpret_cast<uint64_t>(session.handle) == base_comm_handle_) {
         base_comm_handle_ = 0;
     }
@@ -2864,6 +2860,11 @@ int ChipWorker::destroy_comm_session(CommSession &session) {
         return COMM_RECLAMATION_UNCONFIRMED;
     }
     session.stream = nullptr;
+    if (owner_settlement_failed) {
+        comm_reclamation_unconfirmed_ = true;
+        retain_unconfirmed_comm_cleanup();
+        return COMM_RECLAMATION_UNCONFIRMED;
+    }
     return rc;
 }
 
@@ -3250,8 +3251,9 @@ std::tuple<uint64_t, uint64_t, size_t> ChipWorker::comm_alloc_domain_windows(
     if (comm_alloc_domain_windows_fn_ == nullptr) {
         throw std::runtime_error("comm_alloc_domain_windows is not supported by this runtime");
     }
-    if (device_register_domain_owner_ctx_fn_ == nullptr || comm_query_domain_allocation_fn_ == nullptr) {
-        throw UnsupportedRuntimeOperation("runtime does not support owner-backed communication domains");
+    const bool owner_backed = device_register_domain_owner_ctx_fn_ != nullptr;
+    if (owner_backed && comm_query_domain_allocation_fn_ == nullptr) {
+        throw UnsupportedRuntimeOperation("runtime has incomplete communication domain ownership support");
     }
     if (rank_ids.empty()) {
         throw std::runtime_error("comm_alloc_domain_windows: rank_ids must not be empty");
@@ -3273,6 +3275,8 @@ std::tuple<uint64_t, uint64_t, size_t> ChipWorker::comm_alloc_domain_windows(
         throw std::runtime_error("Host-domain SDMA requires an SDMA-enabled Worker");
     }
     advance_comm_join_generation();
+    // Keep a live serial-only allocation visible to joined admission even
+    // when the backend has no owner-registration API.
     const auto identity = std::make_pair(comm_handle, allocation_id);
     auto [tracked, inserted] = joined_domain_spans_.try_emplace(identity);
     if (!inserted) throw std::runtime_error("communication allocation already tracked");
@@ -3287,15 +3291,15 @@ std::tuple<uint64_t, uint64_t, size_t> ChipWorker::comm_alloc_domain_windows(
                 window_size, workspace_mask, host_shm_name.c_str(), &device_ctx, &local_window_base,
                 &actual_window_size, workspace_config
             );
+    const bool owns_allocation =
+        rc == 0 || rc == COMM_INITIALIZATION_ABORT_REQUIRED || rc == COMM_RECLAMATION_UNCONFIRMED;
     if (ownership_flag != nullptr) {
-        const uint64_t ownership =
-            rc == 0 || rc == COMM_INITIALIZATION_ABORT_REQUIRED || rc == COMM_RECLAMATION_UNCONFIRMED ?
-                COMM_DOMAIN_OWNED :
-                COMM_DOMAIN_REJECTED;
+        const uint64_t ownership = owns_allocation ? COMM_DOMAIN_OWNED : COMM_DOMAIN_REJECTED;
         __atomic_store_n(ownership_flag, ownership, __ATOMIC_RELEASE);
     }
     if (rc == COMM_RECLAMATION_UNCONFIRMED) retain_unconfirmed_comm_cleanup();
     if (rc != 0) {
+        if (!owns_allocation) joined_domain_spans_.erase(tracked);
         const char *reason = "domain allocation failed";
         switch (rc) {
         case COMM_DOMAIN_ADMISSION_STOPPED:
@@ -3331,7 +3335,7 @@ std::tuple<uint64_t, uint64_t, size_t> ChipWorker::comm_alloc_domain_windows(
         throw std::runtime_error("comm_alloc_domain_windows returned null device_ctx / local_window_base");
     }
 
-    {
+    if (owner_backed) {
         // Query the backend's allocation record, never mutable device CommContext contents.
         size_t count = 0;
         const auto handle = reinterpret_cast<CommHandle>(comm_handle);
@@ -3738,8 +3742,8 @@ void ChipWorker::comm_destroy(uint64_t comm_handle) {
         CommSession untracked;
         untracked.handle = reinterpret_cast<void *>(comm_handle);
         const int rc = destroy_comm_session(untracked);
-        if (rc == COMM_RECLAMATION_UNCONFIRMED) {
-            create_comm_session(reinterpret_cast<void *>(comm_handle), untracked.stream, false);
+        if (rc == COMM_RECLAMATION_UNCONFIRMED && untracked.handle != nullptr) {
+            create_comm_session(untracked.handle, untracked.stream, false);
         }
         if (rc != 0) {
             throw std::runtime_error("comm_destroy failed with code " + std::to_string(rc));

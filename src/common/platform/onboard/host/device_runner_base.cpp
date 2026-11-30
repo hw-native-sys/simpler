@@ -462,6 +462,10 @@ int DeviceRunnerBase::prepare_execution_gate(PreparedExecution &prepared) {
     prepared.gate_streams_replaced = true;
     prepared.streams = {gate->aicpu_stream(), gate->aicore_stream()};
     rc = bind_execution_gate(prepared);
+    if (rc != 0) {
+        const int rollback_rc = rollback_unsubmitted_execution_gate(prepared);
+        if (rollback_rc != 0) return rollback_rc;
+    }
     return rc;
 }
 

@@ -1199,6 +1199,8 @@ class TestWorkerAsyncIndependentDomainsHbg(TestWorkerAsyncRetainedDomainPeerFenc
             st_worker.run(initialize)
             assert domains[0].allocation_id != domains[1].allocation_id
             st_worker.run(lambda orch, _a, _c: submit(orch, 1, ungated=True))
+            for rank in (0, 1):
+                st_worker._orch.copy_to_domain(domains[1], rank, bytes(_SIZE * 4), buffer="x")
             runs.append(st_worker.submit(lambda orch, _a, _c: submit(orch, 0)))
             for gate in gates[:2]:
                 gate.wait_entered()

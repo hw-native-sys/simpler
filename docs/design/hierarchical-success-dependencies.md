@@ -15,8 +15,21 @@ its own Worker recursively. A `result()` or `wait()` from the callback that
 depends on this result fails immediately. A callback returning an awaitable
 fails the completion. After a synchronous graph construction failure, the
 callback runs after native cleanup and after the submit lock has been released.
+If cancellation or finalization cannot confirm reclamation, the callback receives
+`RunReclamationUnconfirmed` with the underlying error as its cause. The caller
+retains the run's resources until whole-worker teardown succeeds. The handle's
+`result()` and a synchronous graph failure still report their original outcomes.
 A failed predecessor cancels unactivated staged
 successors; their leases remain live until cancellation is acknowledged.
+An onboard staged run's device notifications wait for an explicit GO or CANCEL.
+Stream synchronization after that decision retains its configured timeout.
+Before any device wait is submitted, a rejected gate binding restores the
+original streams and clears the gate arguments after confirmed reclamation.
+Finalization does not publish CANCEL for an unsubmitted gate whose initial
+upload remains unfenced; its storage stays owned until reclamation is proved.
+An invalid release decision leaves the gate pending for a valid retry. A failed
+collector acknowledgement retains the cancelled run's admission and terminal
+bank; retrying the withdrawal does not make them reusable.
 Waiting for a successor also resolves its predecessor, so reverse wait order
 does not bypass the success condition. An exception stored as the predecessor's
 final result cancels its successor, including a callback-raised

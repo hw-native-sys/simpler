@@ -1486,6 +1486,7 @@ protected:
         worker.comm_alloc_domain_windows_fn_ = [](void *, uint64_t, const uint32_t *, size_t, uint32_t, size_t,
                                                   uint32_t, uint64_t *ctx, uint64_t *base, size_t *size,
                                                   const CommWorkspaceConfig *) {
+            if (g_domain_backend_rc != 0) return g_domain_backend_rc;
             *ctx = 0x8000;
             *base = 0xA000;
             *size = 4096;
@@ -1693,6 +1694,17 @@ TEST_F(ChipWorkerDomainOwnersTest, AnUnattestedAllocationBlocksJoinsBesideAnOwne
     lane.close();
 }
 
+TEST_F(ChipWorkerDomainOwnersTest, RejectedAllocationLeavesTheNextDomainEligibleToJoin) {
+    worker.create_comm_session(reinterpret_cast<void *>(session), nullptr, true);
+    enable_run_borrows();
+    g_domain_backend_rc = COMM_DOMAIN_WORKSPACE_UNSUPPORTED;
+    EXPECT_THROW(worker.comm_alloc_domain_windows(session, 10, {0}, 0, 4096, 0), std::runtime_error);
+    g_domain_backend_rc = 0;
+    allocate();
+    EXPECT_NE(worker.joined_comm_generation(), 0u);
+    EXPECT_NO_THROW(worker.comm_release_domain_windows(session, 11, 1, 0));
+}
+
 TEST_F(ChipWorkerDomainOwnersTest, NewAllocationCannotJoinAnOlderResourceSnapshot) {
     worker.create_comm_session(reinterpret_cast<void *>(session), nullptr, true);
     enable_run_borrows();
@@ -1765,7 +1777,7 @@ TEST_F(ChipWorkerDomainOwnersTest, FailedBackendReleaseCannotBeRetriedOrReminted
 TEST_F(ChipWorkerDomainOwnersTest, FailedBackendCloseQuarantinesViews) {
     grant();
     worker.create_comm_session(reinterpret_cast<void *>(session), nullptr, false);
-    g_domain_backend_rc = -77;
+    g_domain_backend_rc = COMM_RECLAMATION_UNCONFIRMED;
     EXPECT_THROW(worker.comm_destroy(session), std::runtime_error);
     EXPECT_EQ(g_domain_destroy_calls, 1);
     const DeviceBufferOwners::Span span{0xA000, 1};

@@ -3042,7 +3042,8 @@ static int finalize_native_run(
     }
     auto *prepared =
         state->active_execution ? state->active_execution->prepared.get() : state->prepared_execution.get();
-    if (prepared != nullptr && prepared->execution_gate && prepared->execution_gate->pending()) {
+    if (prepared != nullptr && prepared->execution_gate && !prepared->execution_gate->never_submitted() &&
+        prepared->execution_gate->pending()) {
         const int cancel_rc = state->runner->release_execution_gate(prepared->identity, ExecutionGateDecision::Cancel);
         if (cancel_rc != 0) return cancel_rc;
     }

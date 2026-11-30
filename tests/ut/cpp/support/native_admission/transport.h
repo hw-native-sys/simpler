@@ -80,7 +80,7 @@ struct Control {
     size_t fail_notify_create{0};
     size_t live_notifies{0};
     size_t notify_record_calls{0};
-    size_t notify_wait_calls{0};
+    std::vector<uint32_t> notify_wait_timeouts;
     int notify_record_rc{0};
     size_t event_create_calls{0};
     size_t event_destroy_calls{0};

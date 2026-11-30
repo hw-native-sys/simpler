@@ -5485,6 +5485,14 @@ class InitCancelled(RuntimeError):
     ``_StartupCancelled``, which is signal-delivered inside a forked child."""
 
 
+class RunReclamationUnconfirmed(RuntimeError):
+    """Completion callback outcome when run resources still belong to Worker.close()."""
+
+    def __init__(self, cause: BaseException | None):
+        super().__init__("Run resources must be retained until Worker.close() confirms teardown")
+        self.__cause__ = cause
+
+
 @dataclass(eq=False)
 class _RemoteSlotRefClaim:
     """One replayable remote-buffer reference owned by a run cleanup journal."""
@@ -5798,7 +5806,10 @@ class RunHandle:
                 self._completion_callback = None
                 try:
                     self._completion_callback_thread = threading.get_ident()
-                    self._worker._invoke_completion_callback(callback, effective_error)
+                    callback_outcome = (
+                        RunReclamationUnconfirmed(effective_error) if self._finalization_abandoned else effective_error
+                    )
+                    self._worker._invoke_completion_callback(callback, callback_outcome)
                 except BaseException as callback_error:
                     if effective_error is None:
                         effective_error = callback_error
@@ -15343,10 +15354,13 @@ class Worker:
         prepare those resources first. Waiting on the successor also resolves
         its predecessor, including when handles are waited in reverse order.
 
-        The synchronous ``completion_callback(error)`` runs once after native completion and
-        Simpler cleanup, before publishing the final result or authorizing a
-        successor. It runs on the thread resolving the handle (possibly close)
-        and receives the preceding error or None. It must return without waiting
+        The synchronous ``completion_callback(error)`` runs once before publishing
+        the final result or authorizing a successor. It runs on the thread
+        resolving the handle (possibly close) and receives the preceding error
+        or None after cleanup. A ``RunReclamationUnconfirmed`` callback outcome
+        means the caller must keep run resources until whole-worker teardown
+        succeeds. Its cause records the run error, and ``result()`` still
+        reports the underlying run outcome. The callback must return without waiting
         for a run that requires this completion. An exception it raises becomes
         the final error when no earlier error exists. Use it to include outer
         copyback or cleanup in the predecessor-success boundary.
@@ -16169,6 +16183,27 @@ class Worker:
         mappings = self._l3_host_mappings() if has_map or supported else self._host_group_mappings
         return host_args, mappings
 
+    def _cancel_graph_submission(self, run_id: int, failure_text: str) -> BaseException | None:
+        """Return a cancellation error unless the native run can be finalized."""
+        assert self._orch is not None
+        cancellation_error: BaseException | None = None
+        for _ in range(_RUN_CANCELLATION_ATTEMPTS):
+            try:
+                self._orch._fail_run_submission(run_id, failure_text)
+            except BaseException as exc:  # noqa: BLE001
+                cancellation_error = exc
+            else:
+                return None
+
+        # A cancellation call can raise after the native run became terminal.
+        # Only positive fence evidence allows normal finalization in that case.
+        try:
+            if self._orch._run_done(run_id):
+                return None
+        except BaseException:  # noqa: BLE001 - retain ownership and preserve the graph failure
+            pass
+        return cancellation_error
+
     def _submit_l3_locked(
         self,
         callable,
@@ -16236,16 +16271,8 @@ class Worker:
                     scope_open = False
                     self._orch._scope_end()
             finally:
-                cancellation_error: BaseException | None = None
                 failure_text = _format_exc("orchestration", e)
-                for _ in range(_RUN_CANCELLATION_ATTEMPTS):
-                    try:
-                        self._orch._fail_run_submission(run_id, failure_text)
-                    except BaseException as exc:  # noqa: BLE001
-                        cancellation_error = exc
-                    else:
-                        cancellation_error = None
-                        break
+                cancellation_error = self._cancel_graph_submission(run_id, failure_text)
 
                 # Graph-construction failures remain synchronous, but any
                 # tasks already submitted still own their resources until

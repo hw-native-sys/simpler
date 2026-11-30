@@ -1766,6 +1766,13 @@ TEST(NativeRunOperationLeaseTest, ConsumedCommErrorStillReleasesSessionAndStream
     worker.finalize_device_fn_ = stub_finalize_device;
     worker.comm_destroy_fn_ = stub_destroy_comm;
     worker.destroy_comm_stream_fn_ = stub_destroy_comm_stream;
+    worker.device_begin_domain_session_release_ctx_fn_ = [](void *, uint64_t) {
+        return 0;
+    };
+    worker.device_finish_domain_session_release_ctx_fn_ = [](void *, uint64_t, int reclaimed) {
+        EXPECT_EQ(reclaimed, 1);
+        return 0;
+    };
     int comm_placeholder = 0;
     int stream_placeholder = 0;
     const uint64_t comm = reinterpret_cast<uint64_t>(&comm_placeholder);
@@ -2093,16 +2100,38 @@ TEST(NativeRunOperationLeaseTest, CompletedExecutionErrorStaysComplete) {
     }
 }
 
-TEST(NativeRunOperationLeaseTest, MissingDomainOwnershipRefusesBeforeBackendAllocation) {
+TEST(NativeRunOperationLeaseTest, SerialDomainAllocationWorksWithoutOwnerHooks) {
     ChipWorker worker;
     prime(worker);
     worker.comm_alloc_domain_windows_fn_ = stub_alloc_domain;
     uint64_t ownership = 0;
-    worker.device_register_domain_owner_ctx_fn_ = nullptr;
-    EXPECT_THROW(worker.comm_alloc_domain_windows(1, 1, {0}, 0, 4096, 0, &ownership), UnsupportedRuntimeOperation);
-    EXPECT_EQ(g_comm_alloc_calls, 0);
-    EXPECT_EQ(ownership, 0u);
+    const auto allocation_query = worker.comm_query_domain_allocation_fn_;
     worker.comm_query_domain_allocation_fn_ = nullptr;
     EXPECT_THROW(worker.comm_alloc_domain_windows(1, 1, {0}, 0, 4096, 0, &ownership), UnsupportedRuntimeOperation);
     EXPECT_EQ(g_comm_alloc_calls, 0);
+    EXPECT_EQ(ownership, 0u);
+    worker.comm_query_domain_allocation_fn_ = allocation_query;
+    worker.device_register_domain_owner_ctx_fn_ = nullptr;
+    worker.comm_alloc_domain_windows_fn_ = [](void *, uint64_t, const uint32_t *, size_t, uint32_t, size_t bytes,
+                                              uint32_t, uint64_t *ctx, uint64_t *base, size_t *actual,
+                                              const CommWorkspaceConfig *) {
+        *ctx = 0x100;
+        *base = 0x200;
+        *actual = bytes;
+        return g_comm_rc;
+    };
+    worker.comm_release_domain_windows_fn_ = stub_release_domain;
+    int comm_placeholder = 0;
+    const uint64_t comm = reinterpret_cast<uint64_t>(&comm_placeholder);
+    ASSERT_NE(worker.create_comm_session(&comm_placeholder, nullptr, true), nullptr);
+    g_comm_rc = -1;
+    EXPECT_THROW(worker.comm_alloc_domain_windows(comm, 1, {0}, 0, 4096, 0, &ownership), std::runtime_error);
+    EXPECT_EQ(ownership, COMM_DOMAIN_REJECTED);
+    EXPECT_TRUE(worker.joined_domain_spans_.empty());
+    g_comm_rc = 0;
+    EXPECT_NO_THROW(worker.comm_alloc_domain_windows(comm, 2, {0}, 0, 4096, 0, &ownership));
+    EXPECT_EQ(ownership, COMM_DOMAIN_OWNED);
+    EXPECT_EQ(worker.joined_comm_generation(), 0u);
+    EXPECT_NO_THROW(worker.comm_release_domain_windows(comm, 2, 1, 0));
+    EXPECT_TRUE(worker.joined_domain_spans_.empty());
 }

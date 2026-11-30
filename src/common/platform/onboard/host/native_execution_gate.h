@@ -75,8 +75,10 @@ public:
         // transaction must retain this owner even when no entry was launched.
         wait_attempted_ = true;
         sink.mark_submitted();
-        int rc = aclrtWaitAndResetNotify(notifications_[0], aicpu, static_cast<uint32_t>(timeout_ms_));
-        if (rc == 0) rc = aclrtWaitAndResetNotify(notifications_[1], aicore, static_cast<uint32_t>(timeout_ms_));
+        // A pending gate waits for the Host's GO or CANCEL decision. Stream
+        // drain after that decision still uses the configured timeout.
+        int rc = aclrtWaitAndResetNotify(notifications_[0], aicpu, 0);
+        if (rc == 0) rc = aclrtWaitAndResetNotify(notifications_[1], aicore, 0);
         if (rc != 0) return fail(rc);
         return 0;
     }

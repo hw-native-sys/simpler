@@ -4221,18 +4221,22 @@ class TestRunHandle:
     def test_unsettled_graph_cancellation_abandons_the_handle_before_close(self):
         worker, events = self._submission_failure_worker(failures=2)
         graph_error = ValueError("bad graph")
+        completion = []
 
         def bad_graph(*_args):
             raise graph_error
 
         with pytest.raises(ValueError) as excinfo:
-            worker._submit_l3_locked(bad_graph, None, cast(Any, object()))
+            worker._submit_locked(bad_graph, None, cast(Any, object()), completion_callback=completion.append)
 
         assert excinfo.value is graph_error
+        assert len(completion) == 1
+        assert isinstance(completion[0], worker_mod.RunReclamationUnconfirmed)
         assert events == ["begin", "scope_begin", "scope_end", "fail", "fail"]
         assert not worker._accepted_run_handles
         assert len(worker._abandoned_run_handles) == 1
         assert worker._abandoned_run_handles[0]._keepalive is not None
+        assert completion[0].__cause__ is worker._abandoned_run_handles[0]._error
         assert worker._ordered_cleanup_error is not None
         with pytest.raises(RuntimeError, match="no further work is admitted"):
             worker._require_no_ordered_cleanup_failure("submit")
@@ -4240,6 +4244,25 @@ class TestRunHandle:
         worker.close()
         assert events[-1] == "close"
         assert not worker._abandoned_run_handles
+
+    def test_graph_cancellation_lost_ack_can_finalize_if_native_fence_is_terminal(self, monkeypatch):
+        worker, events = self._submission_failure_worker(failures=2)
+        graph_error = ValueError("bad graph")
+        completion = []
+        monkeypatch.setattr(worker._orch, "_run_done", lambda _run_id: True, raising=False)
+
+        def bad_graph(*_args):
+            raise graph_error
+
+        with pytest.raises(ValueError) as excinfo:
+            worker._submit_locked(bad_graph, None, cast(Any, object()), completion_callback=completion.append)
+
+        assert excinfo.value is graph_error
+        assert len(completion) == 1
+        assert not isinstance(completion[0], worker_mod.RunReclamationUnconfirmed)
+        assert events == ["begin", "scope_begin", "scope_end", "fail", "fail", "wait", "release"]
+        assert not worker._abandoned_run_handles
+        worker.close()
 
     def test_unsettled_graph_cancellation_publishes_through_a_cv_enter_interrupt(self):
         publication_interrupt = KeyboardInterrupt("cancellation publication")

@@ -215,12 +215,13 @@ private:
 class GateAdmissionRunner : public Runner {
 public:
     bool fail_rollback_fence{false};
+    int gate_bind_rc{0};
     bool supports_execution_gate() const override { return true; }
     int bind_execution_gate(PreparedExecution &prepared) override {
         prepared.kernel_args.args.execution_gate_address = prepared.execution_gate->device_address();
         prepared.kernel_args.args.execution_gate_identity = prepared.identity.run_epoch;
         prepared.kernel_args.args.execution_gate_generation = prepared.identity.generation;
-        return 0;
+        return gate_bind_rc;
     }
     LaunchTransactionResult launch_execution_impl(PreparedExecution &prepared, LaunchPermit permit) override {
         if (prepared.execution_gate && (launch_refusal_rc == 0 || partial_launch)) {
@@ -482,7 +483,12 @@ TEST_F(NativeAdmissionTest, ExecutionGateCancellationRequiresEntryProofAndDecisi
     EXPECT_NE(gate.aicpu_stream(), gate.aicore_stream());
     LaunchProgressSink sink;
     ASSERT_EQ(gate.enqueue_waits(gate.aicpu_stream(), gate.aicore_stream(), sink), 0);
+    EXPECT_EQ(control().notify_wait_timeouts, (std::vector<uint32_t>{0, 0}));
     EXPECT_TRUE(sink.submitted());
+    EXPECT_EQ(gate.release(ExecutionGateDecision::Pending), PTO_RUNTIME_ERR_INVALID_ARGUMENT);
+    EXPECT_EQ(gate.release(static_cast<ExecutionGateDecision>(UINT32_MAX)), PTO_RUNTIME_ERR_INVALID_ARGUMENT);
+    EXPECT_TRUE(gate.pending());
+    EXPECT_EQ(control().notify_record_calls, 0u);
     ASSERT_EQ(gate.release(ExecutionGateDecision::Cancel), 0);
     EXPECT_EQ(gate.release(ExecutionGateDecision::Cancel), 0);
     EXPECT_EQ(control().notify_record_calls, 2u);
@@ -527,6 +533,40 @@ TEST_F(NativeAdmissionTest, HeldCapacityRefusalRestoresOrdinaryPreparationAndCan
         EXPECT_EQ(control().live_notifies, 0u);
     }
     runner.launch_refusal_rc = 0;
+    EXPECT_EQ(simpler_launch_run(&runner, attempt.storage), 0);
+    EXPECT_EQ(simpler_finalize_run(&runner, attempt.storage), 0);
+}
+
+TEST_F(NativeAdmissionTest, HeldGateBindingRefusalRestoresOrdinaryPreparation) {
+    GateAdmissionRunner runner;
+    Attempt attempt(runner, 0, 10012);
+    ASSERT_EQ(attempt.prepare(), 0);
+    auto *state = static_cast<NativeRunContext<DeviceRunnerBase> *>(attempt.storage);
+    const auto streams = state->prepared_execution->streams;
+    runner.gate_bind_rc = PTO_RUNTIME_ERR_UNSUPPORTED;
+    EXPECT_EQ(simpler_enqueue_run_held(&runner, attempt.storage, nullptr), PTO_RUNTIME_ERR_UNSUPPORTED);
+    EXPECT_EQ(state->prepared_execution->execution_gate, nullptr);
+    EXPECT_EQ(state->prepared_execution->streams.aicpu, streams.aicpu);
+    EXPECT_EQ(state->prepared_execution->streams.aicore, streams.aicore);
+    EXPECT_EQ(state->prepared_execution->kernel_args.args.execution_gate_address, 0u);
+    EXPECT_EQ(control().live_notifies, 0u);
+    runner.gate_bind_rc = 0;
+    EXPECT_EQ(simpler_launch_run(&runner, attempt.storage), 0);
+    EXPECT_EQ(simpler_finalize_run(&runner, attempt.storage), 0);
+}
+
+TEST_F(NativeAdmissionTest, HeldGateInitializationFailureAllowsOrdinaryLaunchAfterCleanup) {
+    GateAdmissionRunner runner;
+    Attempt attempt(runner, 0, 10013);
+    ASSERT_EQ(attempt.prepare(), 0);
+    auto *state = static_cast<NativeRunContext<DeviceRunnerBase> *>(attempt.storage);
+    const auto streams = state->prepared_execution->streams;
+    control().fail_notify_create = control().notify_create_calls + 2;
+    EXPECT_NE(simpler_enqueue_run_held(&runner, attempt.storage, nullptr), 0);
+    EXPECT_EQ(state->prepared_execution->execution_gate, nullptr);
+    EXPECT_EQ(state->prepared_execution->streams.aicpu, streams.aicpu);
+    EXPECT_EQ(state->prepared_execution->streams.aicore, streams.aicore);
+    EXPECT_EQ(control().live_notifies, 0u);
     EXPECT_EQ(simpler_launch_run(&runner, attempt.storage), 0);
     EXPECT_EQ(simpler_finalize_run(&runner, attempt.storage), 0);
 }
@@ -595,6 +635,26 @@ TEST_F(NativeAdmissionTest, CancelledSwimlaneWithdrawsOnlyItsAdmissionAfterNativ
 }
 
 #if defined(__linux__)
+TEST_F(NativeAdmissionTest, FailedGateInitializationDoesNotPublishCancellationDuringFinalize) {
+    ASSERT_EXIT(
+        {
+            GateAdmissionRunner runner;
+            Attempt attempt(runner, 0, 10014);
+            if (attempt.prepare() != 0) std::_Exit(1);
+            control().stream_sync_rc = -991;
+            if (simpler_enqueue_run_held(&runner, attempt.storage, nullptr) == 0) std::_Exit(2);
+            auto *state = static_cast<NativeRunContext<DeviceRunnerBase> *>(attempt.storage);
+            auto gate = state->prepared_execution->execution_gate;
+            if (!gate || !gate->never_submitted()) std::_Exit(3);
+            if (simpler_finalize_run(&runner, attempt.storage) == 0) std::_Exit(4);
+            if (!gate->pending() || gate->cancelled()) std::_Exit(5);
+            if (control().live_host_allocations == 0 || gate->device_address() == 0) std::_Exit(6);
+            std::_Exit(0);
+        },
+        ::testing::ExitedWithCode(0), ""
+    );
+}
+
 TEST_F(NativeAdmissionTest, HeldRefusalWithUnknownRollbackOrPartialSubmissionCannotRetry) {
     for (bool partial : {false, true}) {
         SCOPED_TRACE(partial);
@@ -665,6 +725,10 @@ TEST_F(NativeAdmissionTest, NeverStartedProofRefusesInvalidIncompleteAndUnacknow
                 if (failure == 4) {
                     const auto stats = collector.retained_run_stats_for_test();
                     if (!stats.fatal || !stats.release_deferred || stats.quarantined != 1) std::_Exit(8);
+                    if (runner.withdraw_gate_cancelled_swimlane(prepared) == 0) std::_Exit(10);
+                    if (collector.retained_run_stats_for_test().open_slots != 1 ||
+                        collector.run_terminal_bank_of(epoch) != bank)
+                        std::_Exit(11);
                 }
                 if (runner.retire_execution_gate(prepared, true) == 0) std::_Exit(9);
                 std::_Exit(0);

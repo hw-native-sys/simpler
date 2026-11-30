@@ -206,8 +206,8 @@ int aclrtRecordNotify(aclrtNotify, aclrtStream) {
     ++c.notify_record_calls;
     return c.notify_record_rc;
 }
-int aclrtWaitAndResetNotify(aclrtNotify, aclrtStream, uint32_t) {
-    ++native_admission_transport::control().notify_wait_calls;
+int aclrtWaitAndResetNotify(aclrtNotify, aclrtStream, uint32_t timeout) {
+    native_admission_transport::control().notify_wait_timeouts.push_back(timeout);
     return 0;
 }
 
