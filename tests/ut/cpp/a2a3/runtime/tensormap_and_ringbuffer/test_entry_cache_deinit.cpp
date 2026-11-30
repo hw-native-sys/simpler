@@ -46,7 +46,7 @@ uint64_t read_reg(uint64_t, RegId) {
     ADD_FAILURE() << "cancel selection must not read core registers";
     return 0;
 }
-int32_t platform_retire_aicore_group(const AicoreExitTarget *, size_t, uint64_t, bool *) {
+int32_t platform_retire_aicore_group(const AicoreExitTarget *, size_t, uint64_t, bool *, AicoreExitReadiness) {
     ADD_FAILURE() << "cancel selection must not retire a device core";
     return -1;
 }
