@@ -83,3 +83,43 @@ smaller HBG/percounter value actually displayed in the row.
 
 The model follows the official [OR-Tools scheduling guide](https://developers.google.com/optimization/scheduling/job_shop)
 and [CP-SAT status definitions](https://developers.google.com/optimization/cp/cp_solver).
+
+## Percounter with fixed placement and fixed lane order
+
+Use a numerically validated, single-rank Percounter L2 replay of the same
+bundle. The tool pins each block role to its recorded cluster and lane and
+preserves the kernel order on each lane. It uses the completion DAG, a common
+start for the roles of each MIX block, and a common start for all blocks of
+a task marked `sync_start` in the bundle plan. Deferred completion and a
+lane order that conflicts with these model constraints are unsupported.
+
+The runner saves the exact plan used for the replay as `replay-plan.bin`.
+The tool compares this evidence with the supplied bundle before reading
+START flags. Capture again if the plan evidence is missing. Choose a fresh
+output directory for each analysis.
+
+The tool computes two spans by longest path using raw device ticks from
+kernel entry to kernel return. The publication fence, dispatch, and
+notification are outside the modeled durations.
+
+- `model_ticks` and `model_schedule` describe the exact model with common
+  starts. If the model exceeds the observed span, the status is
+  `MODEL_EXCEEDS_OBSERVED_SPAN`. Even a smaller model span can overestimate
+  the best staggered schedule.
+- `lower_ticks` drops the common-start equalities for both MIX roles and
+  sync-start blocks. It keeps fixed placement, per-lane order, and the
+  completion DAG. This is a lower bound under those remaining constraints
+  and the measured durations. The observed span minus this bound is an
+  upper bound on potential savings under those assumptions.
+
+Printed times are converted to microseconds after solving.
+
+```bash
+export DSV41=tests/fdwic/dsv41_scheduler
+bash "$DSV41/run.sh" "$bundle" "$DSV41_RUNTIME" "$capture" 2 1 10 --runtime=percounter
+PYTHONPATH=.:python python "$DSV41/production/placement_bound.py" \
+  "$bundle" "$capture/rank0" "$RUN_DIR/bounds/fixed-placement"
+```
+
+L2 supplies each Percounter execution's block identity and cluster/lane
+coordinates. The fixed-order calculation needs no optional solver package.

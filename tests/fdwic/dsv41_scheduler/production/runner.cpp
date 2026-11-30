@@ -321,12 +321,20 @@ int run(int argc, char **argv) {
         throw std::runtime_error("Prepare a TMR bundle before selecting AICPU scheduling");
     if ((snapshot && (!sliced || materialize)) || (materialize && !sliced))
         throw std::runtime_error("Invalid snapshot preparation mode");
+    const bool capture_plan = sliced && runtime_name == "percounter" && (level == 2 || all_levels);
     if (sliced) {
         std::ifstream cut(bundle / "slice.txt");
         const auto first = read<std::string>(cut), last = read<std::string>(cut);
         setenv("DSV41_FIRST_TASK", first.c_str(), 1);
         setenv("DSV41_LAST_TASK", last.c_str(), 1);
-        setenv("DSV41_PLAN_PATH", (bundle / ("plan-rank" + std::to_string(rank) + ".bin")).c_str(), 1);
+        auto plan = bundle / ("plan-rank" + std::to_string(rank) + ".bin");
+        if (capture_plan) {
+            fs::create_directories(output);
+            const auto captured = output / "replay-plan.bin";
+            fs::copy_file(plan, captured);
+            plan = captured;
+        }
+        setenv("DSV41_PLAN_PATH", plan.c_str(), 1);
     }
     if (level < 0 || level > 4 || warmup < 0 || rounds < 1) {
         throw std::runtime_error("Invalid profiling level or iteration count");
