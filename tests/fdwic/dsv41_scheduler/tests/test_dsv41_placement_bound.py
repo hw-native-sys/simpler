@@ -140,7 +140,7 @@ def test_cli_uses_raw_kernel_return_ticks_and_preserves_physical_lane(bound, cap
     assert result["observed_kernel_span_ticks"] == 213
     assert result["lower_ticks"] == 39
     assert result["workers"] == {"cluster2/lane2": 0}
-    assert [(unit["owner"], unit["role"], unit["duration"]) for unit in result["schedule"]] == [
+    assert [(unit["owner"], unit["role"], unit["duration"]) for unit in result["model_schedule"]] == [
         ("cluster2/lane2", 1, 13)
     ] * 3
 
@@ -192,7 +192,13 @@ def test_cli_does_not_mix_old_results(bound, capture, tmp_path, monkeypatch):
     assert list(output.iterdir()) == [old]
 
 
-def test_staggered_mix_cannot_report_model_as_lower_bound(bound, capture, tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    ("extra_gap", "observed", "status"),
+    [(False, 110, "MODEL_EXCEEDS_OBSERVED_SPAN"), (True, 131, "EXACT_COMMON_START_MODEL")],
+)
+def test_staggered_mix_cannot_report_model_as_lower_bound(
+    bound, capture, tmp_path, monkeypatch, extra_gap, observed, status
+):
     bundle, run, _ = capture
     nodes = {
         0: {"sync": False, "units": [(0, 0, "cluster1/lane0", 20)]},
@@ -207,11 +213,14 @@ def test_staggered_mix_cannot_report_model_as_lower_bound(bound, capture, tmp_pa
         },
     }
     starts = {(0, 0, 0): 0, (1, 0, 0): 10, (1, 0, 1): 10, (1, 1, 0): 21, (1, 1, 1): 21}
-    monkeypatch.setattr(bound, "read_round", lambda *_: (nodes, [], starts, {}, 1_000_000_000, 110))
+    if extra_gap:
+        nodes[2] = {"sync": False, "units": [(0, 0, "cluster2/lane0", 1)]}
+        starts[2, 0, 0] = 130
+    monkeypatch.setattr(bound, "read_round", lambda *_: (nodes, [], starts, {}, 1_000_000_000, observed))
     output = tmp_path / "output"
     monkeypatch.setattr("sys.argv", ["placement_bound.py", str(bundle), str(run.parent), str(output)])
     bound.main()
     result = json.loads((output / "run0.json").read_text())
-    assert result["status"] == "MODEL_EXCEEDS_OBSERVED_SPAN"
+    assert result["status"] == status
     assert result["model_ticks"] == 120
-    assert result["lower_ticks"] is None
+    assert result["lower_ticks"] == 100

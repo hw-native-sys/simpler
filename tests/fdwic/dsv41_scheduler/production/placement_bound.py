@@ -21,23 +21,30 @@ from sync_bound import plan_sync
 from simpler_setup.tools.percounter.scheduler_view import parse_capture
 
 
-def fixed_order(nodes, edges, positions):
+def fixed_order(nodes, edges, positions, *, common_starts=True):
     """Compress the observed per-lane order without changing any owner."""
+
+    def start_group(task, block, role):
+        if not common_starts:
+            return task, block, role
+        return task, -1 if nodes[task]["sync"] else block, -1
+
     incoming = defaultdict(dict)
     last = defaultdict(dict)
     lanes = defaultdict(list)
     for task, node in nodes.items():
         for block, role, owner, duration in node["units"]:
-            group = (task, -1 if node["sync"] else block)
+            group = start_group(task, block, role)
             incoming[group]
             last[task][group] = max(last[task].get(group, 0), duration)
             lanes[owner].append((positions[task, block, role], group, duration))
         if not node["units"]:
-            incoming[task, -1]
-            last[task][task, -1] = 0
+            group = start_group(task, -1, -1)
+            incoming[group]
+            last[task][group] = 0
     for pred, succ in edges:
-        for _, block in last[succ]:
-            incoming[succ, block].update(last[pred])
+        for group in last[succ]:
+            incoming[group].update(last[pred])
     for items in lanes.values():
         items.sort()
         for (begin, prev, duration), (next_begin, nxt, _) in zip(items, items[1:]):
@@ -53,7 +60,7 @@ def fixed_order(nodes, edges, positions):
     schedule = []
     for task, node in nodes.items():
         for block, role, owner, duration in node["units"]:
-            start = starts[task, -1 if node["sync"] else block]
+            start = starts[start_group(task, block, role)]
             schedule.append(
                 dict(
                     task=task, block=block, role=role, owner=owner, start=start, end=start + duration, duration=duration
@@ -176,15 +183,18 @@ def main():
     for i in range(result["warmup"], result["warmup"] + result["rounds"]):
         nodes, edges, positions, workers, hz, observed_span = read_round(args.capture / f"run{i}", flags, original_ids)
         ticks, schedule = fixed_order(nodes, edges, positions)
+        lower_ticks, _ = fixed_order(nodes, edges, positions, common_starts=False)
+        if lower_ticks > observed_span:
+            raise ValueError("Observed span violates the fixed-order relaxation")
         comparable = ticks <= observed_span
         rounds[i] = {
-            "status": "EXACT_FIXED_ORDER" if comparable else "MODEL_EXCEEDS_OBSERVED_SPAN",
+            "status": "EXACT_COMMON_START_MODEL" if comparable else "MODEL_EXCEEDS_OBSERVED_SPAN",
             "clock_freq_hz": hz,
             "observed_kernel_span_ticks": observed_span,
             "model_ticks": ticks,
-            "lower_ticks": ticks if comparable else None,
+            "lower_ticks": lower_ticks,
             "workers": workers,
-            "schedule": schedule,
+            "model_schedule": schedule,
         }
     args.output.mkdir(parents=True)
     for i, solved in rounds.items():
@@ -192,7 +202,8 @@ def main():
         hz = solved["clock_freq_hz"]
         observed = solved["observed_kernel_span_ticks"] * 1_000_000 / hz
         modeled = solved["model_ticks"] * 1_000_000 / hz
-        print(f"run{i}: {solved['status']}, observed {observed:.3f} us, model {modeled:.3f} us")
+        lower = solved["lower_ticks"] * 1_000_000 / hz
+        print(f"run{i}: {solved['status']}, observed {observed:.3f} us, model {modeled:.3f} us, lower {lower:.3f} us")
 
 
 if __name__ == "__main__":

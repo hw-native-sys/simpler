@@ -98,18 +98,21 @@ The tool compares this evidence with the supplied bundle before reading
 START flags. Capture again if the plan evidence is missing. Choose a fresh
 output directory for each analysis.
 
-The tool computes the earliest possible starts under these constraints by
-longest path. It uses raw device ticks from kernel entry to kernel return.
-The publication fence after return, dispatch and notification are outside
-the modeled durations. The output includes the observed kernel span, the
-lower bound, the clock frequency and the schedule in ticks. Printed times
-are converted to microseconds only after solving. Actual cluster admission
-can allow staggered kernel starts even within the same sync-start MIX task.
-If the modeled span exceeds the observed span, the round reports
-`MODEL_EXCEEDS_OBSERVED_SPAN` with a null `lower_ticks`. Its modeled span
-is available as `model_ticks` for diagnosis. The result is exact for
-this model and depends on the durations measured under the original overlap
-and memory conditions.
+The tool computes two spans by longest path using raw device ticks from
+kernel entry to kernel return. The publication fence, dispatch, and
+notification are outside the modeled durations.
+
+- `model_ticks` and `model_schedule` describe the exact model with common
+  starts. If the model exceeds the observed span, the status is
+  `MODEL_EXCEEDS_OBSERVED_SPAN`. Even a smaller model span can overestimate
+  the best staggered schedule.
+- `lower_ticks` drops the common-start equalities for both MIX roles and
+  sync-start blocks. It keeps fixed placement, per-lane order, and the
+  completion DAG. This is a lower bound under those remaining constraints
+  and the measured durations. The observed span minus this bound is an
+  upper bound on potential savings under those assumptions.
+
+Printed times are converted to microseconds after solving.
 
 ```bash
 export DSV41=tests/fdwic/dsv41_scheduler
