@@ -352,6 +352,97 @@ TEST_F(CalendarDeferTest, PeerWaitSeparatesExitCancellationFromInvalidMetadata) 
     EXPECT_EQ(control.lane_error_task, program.peer.execution.task_id + 1U);
 }
 
+TEST_F(CalendarDeferTest, ExitDuringKernelPreservesItsTimingAndSuppressesDone) {
+    struct Program {
+        CalendarRangeHeader header;
+        CalendarExecutionRow row;
+        CalendarDispatch dispatch;
+        CalendarExecutionExtra extra;
+    } program{};
+    DispatchPayload arguments{};
+    arguments.args[0] = reinterpret_cast<int64_t>(&lifecycle);
+    const PercounterKernelFunc kernel = [](int64_t *args) {
+        *reinterpret_cast<uint32_t *>(args[0]) = AICORE_LIFECYCLE_EXIT_BIT;
+        const auto start = get_sys_cnt_aicore();
+        while (get_sys_cnt_aicore() - start < PERCOUNTER_EXIT_POLL_CYCLES)
+            std::this_thread::yield();
+    };
+    program.row.block_count = 1;
+    program.dispatch.kernel_entry = reinterpret_cast<uint64_t>(kernel);
+    program.dispatch.args_address = reinterpret_cast<uint64_t>(&arguments);
+    program.dispatch.done_add_cmd = percounter_soc_sram_add_address(reinterpret_cast<uint64_t>(&done));
+    program.dispatch.extra_offset = offsetof(Program, extra) - offsetof(Program, dispatch);
+    program.extra.shell_task_id = -1;
+    CalendarRange range{};
+    range.rows_offset = offsetof(Program, row);
+    range.row_count = 1;
+    range.binding_offset = offsetof(Program, dispatch);
+    PercounterSsbufRegion cluster{};
+    producer.ssbuf = &cluster;
+    PercounterProfileBuffer profile{};
+    profile.task_capacity = 1;
+    PercounterTaskTiming record{};
+    uint32_t count = 0;
+    producer.profile_buffer = &profile;
+    producer.profile_task_count = &count;
+    producer.task_records = &record;
+
+    EXPECT_FALSE(percounter_calendar_execute_range(
+        producer, reinterpret_cast<const uint8_t *>(&program), sizeof(program), range, 0, 0, 0, 0
+    ));
+    EXPECT_EQ(lifecycle, AICORE_LIFECYCLE_EXIT_BIT);
+    EXPECT_EQ(control.lane_error, 0U);
+    EXPECT_EQ(done, 0U);
+    percounter_commit_task_timing(producer);
+    ASSERT_EQ(count, 1U);
+    EXPECT_EQ(record.start, producer.work_window.start_cycle);
+    EXPECT_EQ(record.finish, producer.work_window.end_cycle);
+    EXPECT_GT(record.finish, record.start);
+}
+
+TEST_F(CalendarDeferTest, ExitDuringPmuCollectionSuppressesTaskAndShellCredits) {
+    struct Program {
+        CalendarRangeHeader header;
+        CalendarExecutionRow row;
+        CalendarDispatch dispatch;
+        CalendarExecutionExtra extra;
+        CalendarPmuCell pmu;
+    } program{};
+    // The first PMU counter injects EXIT into the simulated lifecycle word during collection.
+    std::array<uint32_t, REG_MMIO_PMU_CNT_TOTAL1_OFFSET / sizeof(uint32_t) + 1> pmu_regs{};
+    pmu_regs[REG_MMIO_PMU_CNT0_OFFSET / sizeof(uint32_t)] = AICORE_LIFECYCLE_EXIT_BIT;
+    producer.pmu_reg_base = reinterpret_cast<uint64_t>(pmu_regs.data());
+    producer.lifecycle_notify = &program.pmu.counters[0];
+    DispatchPayload arguments{};
+    arguments.args[0] = reinterpret_cast<int64_t>(&producer.last_exit_poll);
+    const PercounterKernelFunc kernel = [](int64_t *args) {
+        // A poll is due on kernel return, independently of the host clock speed.
+        *reinterpret_cast<uint64_t *>(args[0]) = 0;
+    };
+    program.row.block_count = 1;
+    program.row.flags = CALENDAR_EXEC_SINK;
+    program.dispatch.kernel_entry = reinterpret_cast<uint64_t>(kernel);
+    program.dispatch.args_address = reinterpret_cast<uint64_t>(&arguments);
+    program.dispatch.done_add_cmd = percounter_soc_sram_add_address(reinterpret_cast<uint64_t>(&done));
+    program.dispatch.extra_offset = offsetof(Program, extra) - offsetof(Program, dispatch);
+    program.extra.shell_add_cmd = extra.shell_add_cmd;
+    CalendarRange range{};
+    range.rows_offset = offsetof(Program, row);
+    range.row_count = 1;
+    range.binding_offset = offsetof(Program, dispatch);
+    range.pmu_offset = offsetof(Program, pmu);
+    PercounterSsbufRegion cluster{};
+    producer.ssbuf = &cluster;
+    EXPECT_FALSE(percounter_calendar_execute_range(
+        producer, reinterpret_cast<const uint8_t *>(&program), sizeof(program), range, 0, 0, 0, 0
+    ));
+    EXPECT_EQ(program.pmu.publication, CalendarPmuPublication::Executed);
+    EXPECT_EQ(*producer.lifecycle_notify, AICORE_LIFECYCLE_EXIT_BIT);
+    EXPECT_EQ(control.lane_error, 0U);
+    EXPECT_EQ(done, 0U);
+    EXPECT_EQ(shell_done, 0U);
+}
+
 TEST_F(CalendarDeferTest, SinglePeerWaitRequiresItsBoundCompletionEvenWithAMatchingOldToken) {
     struct Program {
         CalendarRangeHeader header;

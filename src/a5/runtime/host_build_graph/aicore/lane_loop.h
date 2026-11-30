@@ -178,11 +178,14 @@ percounter_fail(const LaneConfig &cfg, SchedulerGraphResult result, int64_t task
         percounter_gm_store(cfg.control->lane_error_claim, uint64_t{2});
 }
 
-inline __aicore__ bool percounter_exit_signalled(const LaneConfig &cfg) {
-    const uint64_t now = get_sys_cnt_aicore();
+inline __aicore__ bool percounter_exit_signalled(const LaneConfig &cfg, uint64_t now) {
     if (now - cfg.last_exit_poll < PERCOUNTER_EXIT_POLL_CYCLES) return false;
     cfg.last_exit_poll = now;
     return (percounter_soc_sram_read(*cfg.lifecycle_notify) & AICORE_LIFECYCLE_EXIT_BIT) != 0;
+}
+
+inline __aicore__ bool percounter_exit_signalled(const LaneConfig &cfg) {
+    return percounter_exit_signalled(cfg, get_sys_cnt_aicore());
 }
 
 /** True when the lane should stop: EXIT is signalled or some lane has failed. */
@@ -236,9 +239,11 @@ inline __aicore__ CalendarKernelCall percounter_prepare_kernel_call(
     return call;
 }
 
+template <typename OnReturn>
 inline __aicore__ bool percounter_run_task(
     const LaneConfig &cfg, const CalendarKernelCall &call, const __gm__ CalendarExecutionExtra *extra, uint32_t role,
-    uint64_t entry, __gm__ CalendarTiming *calendar_timing, __gm__ CalendarPmuCell *pmu, uint16_t row_flags = 0
+    uint64_t entry, __gm__ CalendarTiming *calendar_timing, __gm__ CalendarPmuCell *pmu, uint16_t row_flags,
+    OnReturn &&on_return
 ) {
     ProfileScope profile_scope(cfg.scalar, ProfilePhase::Run, entry);
     const bool timing_enabled = cfg.profile != nullptr || cfg.profile_buffer != nullptr;
@@ -297,6 +302,7 @@ inline __aicore__ bool percounter_run_task(
     }
     const uint64_t end_time = get_sys_cnt_aicore();
     cfg.work_window.end_cycle = end_time;
+    const bool continue_execution = on_return(end_time);
     if (slot != nullptr && kernel_end > start_time) {
         if (start_time < slot->dispatch_cycle) slot->dispatch_cycle = start_time;
         if (kernel_end > slot->finish_cycle) slot->finish_cycle = kernel_end;
@@ -322,7 +328,7 @@ inline __aicore__ bool percounter_run_task(
         cfg.pending_stream_record = record;
         cfg.pending_task_valid = true;
     }
-    return true;
+    return continue_execution;
 }
 
 inline __aicore__ bool percounter_clear_mix_signal(const LaneConfig &cfg, uint64_t timeout_cycles) {

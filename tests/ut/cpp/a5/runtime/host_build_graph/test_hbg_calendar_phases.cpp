@@ -259,6 +259,68 @@ TEST(CalendarPhases, SpmdNotificationsPreserveIndependentStartAndOrdinaryInputWa
     EXPECT_EQ(waits, sender.target_count);
 }
 
+TEST(CalendarPhases, FullVectorWaveSkipsBroadcastOnlyForItsSoleMixConsumer) {
+    constexpr uint32_t clusters = 4;
+    for (const bool second_consumer : {false, true}) {
+        SCOPED_TRACE(second_consumer);
+        std::vector<std::vector<int32_t>> fanins{{}, {0}};
+        if (second_consumer) fanins.push_back({0});
+        auto tasks = cube_tasks(fanins);
+        tasks[0].active_mask = 2;
+        tasks[0].core_type_index = 1;
+        tasks[0].block_num = 2 * clusters;
+        tasks[1].is_mix = true;
+        tasks[1].active_mask = 7;
+        tasks[1].subtask_count = 3;
+        tasks[1].block_num = clusters;
+        if (second_consumer) tasks[2].block_num = clusters;
+
+        std::vector<CalendarPhase> phases;
+        ASSERT_TRUE(plan_calendar_phases(tasks, {}, &phases));
+        auto plan = std::make_shared<CalendarPlan>();
+        ASSERT_TRUE(build_static_calendar(phases[0].tasks, clusters, {}, plan.get()));
+        RangeCalendarImage image;
+        ASSERT_TRUE(build_range_calendar({{&phases[0], plan, false}}, {}, tasks.size(), clusters, &image));
+        struct Tables {
+            PercounterControl control{};
+            std::array<PercounterCounter, 3> counters{};
+        } tables;
+        PercounterLayout layout{};
+        layout.task_count = tasks.size();
+        layout.counters_offset = offsetof(Tables, counters);
+        const auto header = image.load<CalendarRangeHeader>(0);
+        std::vector<uint64_t> slots(header.notify_slots_count);
+        for (size_t i = 0; i < slots.size(); ++i)
+            slots[i] = 0x1000 + i * 32;
+        ASSERT_TRUE(bind_range_calendar(image, 0, layout, &tables, slots));
+
+        uint32_t producers = 0, leaders = 0;
+        for (uint32_t i = 0; i < header.range_count; ++i) {
+            const auto range = image.load<CalendarRange>(header.range_offset + i * sizeof(CalendarRange));
+            for (uint32_t j = 0; j < range.row_count; ++j) {
+                const auto row = image.load<CalendarExecutionRow>(range.rows_offset + j * sizeof(CalendarExecutionRow));
+                const auto dispatch = image.load<CalendarDispatch>(range.binding_offset + row.dispatch_offset);
+                const auto task =
+                    image.load<CalendarExecutionExtra>(range.binding_offset + dispatch.extra_offset).task_id;
+                if (task == 0) {
+                    EXPECT_EQ((row.flags & CALENDAR_EXEC_SPMD_SEND) != 0, second_consumer);
+                    ++producers;
+                } else if (task == 1 && (row.flags & CALENDAR_EXEC_ROLE_MASK) == 0) {
+                    EXPECT_EQ((row.flags & CALENDAR_EXEC_PACED_WAIT) != 0, !second_consumer);
+                    EXPECT_EQ((row.flags & CALENDAR_EXEC_SPMD_WAIT) != 0, second_consumer);
+                    ASSERT_EQ(row.wait_count, 1U);
+                    const auto wait = image.load<CalendarWait>(range.binding_offset + dispatch.waits_offset);
+                    EXPECT_EQ(wait.read_cmd, tables.counters[0].completion_notify_address | CALENDAR_WAIT_DEFER);
+                    EXPECT_EQ(wait.target & CALENDAR_COUNT_MASK, 2 * clusters);
+                    ++leaders;
+                }
+            }
+        }
+        EXPECT_EQ(producers, 2 * clusters);
+        EXPECT_EQ(leaders, clusters);
+    }
+}
+
 TEST(CalendarPhases, SharedFanoutRebindsAddressesAndHandlesDifferentInitialTokens) {
     RangeCalendarImage image;
     image.bytes.resize(sizeof(CalendarRangeHeader));

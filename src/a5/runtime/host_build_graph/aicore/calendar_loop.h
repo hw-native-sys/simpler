@@ -1119,6 +1119,16 @@ inline __aicore__ bool percounter_calendar_execute_range(
             return false;
         }
         if (percounter_exit_signalled(cfg)) return false;
+        bool credited = false;
+        const auto publish_completion = [&]() __aicore__ {
+            ProfileScope profile_scope(cfg.scalar, ProfilePhase::Complete, entry);
+            percounter_calendar_add(done_add_cmd);
+            const uint64_t issued = percounter_task_event_clock(cfg);
+            if (sink) percounter_calendar_add(extra->shell_add_cmd);
+            percounter_record_task_event(
+                cfg, PercounterTaskEventKind::CompletionIssue, entry, issued, done_add_cmd != 0
+            );
+        };
         if (skip_kernel) {
             if (measurement != nullptr) measurement->publication = CalendarPmuPublication::Skipped;
             percounter_memory_barrier();
@@ -1129,12 +1139,22 @@ inline __aicore__ bool percounter_calendar_execute_range(
             }
         } else {
             if (has_predicate) call = percounter_prepare_kernel_call(cfg, *dispatch, block, blocks, entry);
-            if (!percounter_run_task(cfg, call, extra, role, entry, sample, measurement, flags)) return false;
-            // A long kernel can return after the supervisor signals EXIT.
-            // The rate-limited EXIT poll then suppresses late completion credit.
-            if (percounter_exit_signalled(cfg)) return false;
             auto *touched = &cfg.ssbuf->contexts[cfg.cluster_lane].value.async_touched;
-            if (percounter_ssbuf_load_field(touched) != 0) {
+            bool async_touched = false;
+            const auto on_return = [&](uint64_t end_cycle) __aicore__ {
+                async_touched = percounter_ssbuf_load_field(touched) != 0;
+                if (!async_touched && !capture && measurement == nullptr && !sink) {
+                    if (percounter_exit_signalled(cfg, end_cycle)) return false;
+                    publish_completion();
+                    credited = true;
+                }
+                return true;
+            };
+            if (!percounter_run_task(cfg, call, extra, role, entry, sample, measurement, flags, on_return))
+                return false;
+            // Rows that defer publication keep their EXIT poll after timing and PMU collection.
+            if (!credited && percounter_exit_signalled(cfg)) return false;
+            if (async_touched) {
                 if (!percounter_calendar_seal(cfg, extra, sink, sample, entry, &deferred)) return false;
                 percounter_ssbuf_store_field(touched, uint32_t{0});
             }
@@ -1147,15 +1167,7 @@ inline __aicore__ bool percounter_calendar_execute_range(
             percounter_fail(cfg, SchedulerGraphResult::INVALID_ARGUMENTS, extra->task_id);
             return false;
         }
-        if (!deferred) {
-            ProfileScope profile_scope(cfg.scalar, ProfilePhase::Complete, entry);
-            percounter_calendar_add(done_add_cmd);
-            const uint64_t issued = percounter_task_event_clock(cfg);
-            if (sink) percounter_calendar_add(extra->shell_add_cmd);
-            percounter_record_task_event(
-                cfg, PercounterTaskEventKind::CompletionIssue, entry, issued, done_add_cmd != 0
-            );
-        }
+        if (!credited && !deferred) publish_completion();
 #if !defined(__DAV_CUBE__)
         if (!skip_kernel) {
             bool notified = true;
