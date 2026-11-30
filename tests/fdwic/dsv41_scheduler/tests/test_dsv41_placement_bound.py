@@ -68,10 +68,13 @@ def capture(tmp_path):
     bundle = tmp_path / "bundle"
     bundle.mkdir()
     (bundle / "case.json").write_text(json.dumps({"device_count": 1, "flavor": "pypto_lib_latest", "case": "engram"}))
-    plan = b"\0" * 16 + b"".join(
-        struct.pack("<4IQ8i", 2, 0, 0, 0, source, 0, -1, 0, -1, 0, 0, 0, 0) for source in (71, 72, 73)
+    plan = (
+        struct.pack("<2Q", 0x4453563431523031, 104)
+        + bytes(56)
+        + b"".join(struct.pack("<4IQ8i", 2, 0, 0, 0, source, -1, 0, -1, 1, 0, 0, -1, 0) for source in (71, 72, 73))
     )
     (bundle / "plan-rank0.bin").write_bytes(plan)
+    (run.parent / "replay-plan.bin").write_bytes(plan)
     (run.parent / "result.json").write_text(
         json.dumps(
             {
@@ -101,6 +104,8 @@ def capture(tmp_path):
         "percounter_task_events": {
             "dropped": 0,
             "unmatched_deferred_updates": 0,
+            "folded_task_ids": [],
+            "inline_completed_task_ids": [],
             "records": [
                 {
                     "kind": "kernel_end",
@@ -109,6 +114,9 @@ def capture(tmp_path):
                     "cluster_lane": 2,
                     "task_id": t,
                     "block_index": 0,
+                    "block_count": 1,
+                    "run_epoch": 1,
+                    "dispatch_cycles": 100 * t + 499,
                     "kernel_start_cycles": 100 * t + 500,
                     "cycles": 100 * t + 513,
                     "finish_cycles": 100 * t + 552,
@@ -137,14 +145,73 @@ def test_cli_uses_raw_kernel_return_ticks_and_preserves_physical_lane(bound, cap
     ] * 3
 
 
-@pytest.mark.parametrize(("mutation", "message"), [("deferred", "Deferred completion"), ("worker", "disagree")])
+@pytest.mark.parametrize(
+    ("mutation", "message"),
+    [("deferred", "Deferred completion"), ("worker", "disagree"), ("epoch", "disagree"), ("blocks", "block count")],
+)
 def test_rejects_unsupported_and_inconsistent_trace(bound, capture, mutation, message):
     _, run, path = capture
     trace = json.loads(path.read_text())
     if mutation == "deferred":
-        trace["percounter_task_events"]["records"].append({"kind": "defer_registered"})
+        event = trace["percounter_task_events"]["records"][0]
+        trace["percounter_task_events"]["records"].append({**event, "kind": "defer_registered"})
+    elif mutation == "epoch":
+        trace["aicore_tasks"][0][6] += 1
+    elif mutation == "blocks":
+        trace["percounter_task_events"]["records"][0]["block_count"] += 1
     else:
         trace["aicore_tasks"][0][4] += 1
     path.write_text(json.dumps(trace))
     with pytest.raises(ValueError, match=message):
         bound.read_round(run, {71: False, 72: False, 73: False}, {71, 72, 73})
+
+
+def test_cli_rejects_plan_with_only_start_bit_changed(bound, capture, tmp_path, monkeypatch):
+    bundle, run, _ = capture
+    plan = bundle / "plan-rank0.bin"
+    data = bytearray(plan.read_bytes())
+    sync_offset = struct.calcsize("<2Q") + struct.calcsize("<4IQ8i") + struct.calcsize("<4IQ4i")
+    struct.pack_into("<i", data, sync_offset, 1)
+    plan.write_bytes(data)
+    output = tmp_path / "output"
+    monkeypatch.setattr("sys.argv", ["placement_bound.py", str(bundle), str(run.parent), str(output)])
+    with pytest.raises(ValueError, match="does not match"):
+        bound.main()
+    assert not output.exists()
+
+
+def test_cli_does_not_mix_old_results(bound, capture, tmp_path, monkeypatch):
+    bundle, run, _ = capture
+    output = tmp_path / "output"
+    output.mkdir()
+    old = output / "run9.json"
+    old.write_text("{}")
+    monkeypatch.setattr("sys.argv", ["placement_bound.py", str(bundle), str(run.parent), str(output)])
+    with pytest.raises(ValueError, match="new output directory"):
+        bound.main()
+    assert list(output.iterdir()) == [old]
+
+
+def test_staggered_mix_cannot_report_model_as_lower_bound(bound, capture, tmp_path, monkeypatch):
+    bundle, run, _ = capture
+    nodes = {
+        0: {"sync": False, "units": [(0, 0, "cluster1/lane0", 20)]},
+        1: {
+            "sync": True,
+            "units": [
+                (0, 0, "cluster0/lane0", 100),
+                (0, 1, "cluster0/lane1", 100),
+                (1, 0, "cluster1/lane0", 1),
+                (1, 1, "cluster1/lane1", 1),
+            ],
+        },
+    }
+    starts = {(0, 0, 0): 0, (1, 0, 0): 10, (1, 0, 1): 10, (1, 1, 0): 21, (1, 1, 1): 21}
+    monkeypatch.setattr(bound, "read_round", lambda *_: (nodes, [], starts, {}, 1_000_000_000, 110))
+    output = tmp_path / "output"
+    monkeypatch.setattr("sys.argv", ["placement_bound.py", str(bundle), str(run.parent), str(output)])
+    bound.main()
+    result = json.loads((output / "run0.json").read_text())
+    assert result["status"] == "MODEL_EXCEEDS_OBSERVED_SPAN"
+    assert result["model_ticks"] == 120
+    assert result["lower_ticks"] is None

@@ -93,12 +93,21 @@ start for the roles of each MIX block, and a common start for all blocks of
 a task marked `sync_start` in the bundle plan. Deferred completion and a
 lane order that conflicts with these model constraints are unsupported.
 
+The runner saves the exact plan used for the replay as `replay-plan.bin`.
+The tool compares this evidence with the supplied bundle before reading
+START flags. Capture again if the plan evidence is missing. Choose a fresh
+output directory for each analysis.
+
 The tool computes the earliest possible starts under these constraints by
 longest path. It uses raw device ticks from kernel entry to kernel return.
 The publication fence after return, dispatch and notification are outside
 the modeled durations. The output includes the observed kernel span, the
 lower bound, the clock frequency and the schedule in ticks. Printed times
-are converted to microseconds only after solving. The result is exact for
+are converted to microseconds only after solving. Actual cluster admission
+can allow staggered kernel starts even within the same sync-start MIX task.
+If the modeled span exceeds the observed span, the round reports
+`MODEL_EXCEEDS_OBSERVED_SPAN` with a null `lower_ticks`. Its modeled span
+is available as `model_ticks` for diagnosis. The result is exact for
 this model and depends on the durations measured under the original overlap
 and memory conditions.
 

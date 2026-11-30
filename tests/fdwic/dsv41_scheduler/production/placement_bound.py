@@ -18,6 +18,8 @@ from pathlib import Path
 from ideal_bound import check_observed_completion, complete_flat_dag
 from sync_bound import plan_sync
 
+from simpler_setup.tools.percounter.scheduler_view import parse_capture
+
 
 def fixed_order(nodes, edges, positions):
     """Compress the observed per-lane order without changing any owner."""
@@ -64,14 +66,18 @@ def read_kernel_events(run):
     trace = json.loads((run / "chip_swimlane_records.json").read_text())
     if trace["chip_swimlane_level"] != 2 or trace["metadata"]["runtime"] != "percounter":
         raise ValueError("Expected an unmodified Percounter L2 capture")
-    capture = trace["percounter_task_events"]
+    capture = parse_capture(trace["percounter_task_events"])
     if capture["dropped"] or capture["unmatched_deferred_updates"]:
         raise ValueError("Incomplete or unmatched trace")
     if any(e["kind"] in ("defer_registered", "deferred_completion_issue") for e in capture["records"]):
         raise ValueError("Deferred completion needs a separate model")
     ends = [e for e in capture["records"] if e["kind"] == "kernel_end"]
-    intervals = Counter((e["worker_id"], e["task_id"], e["kernel_start_cycles"], e["cycles"]) for e in ends)
-    if intervals != Counter((worker, task, start, end) for worker, task, _, start, end, *_ in trace["aicore_tasks"]):
+    intervals = Counter(
+        (e["worker_id"], e["task_id"], e["kernel_start_cycles"], e["cycles"], e["run_epoch"]) for e in ends
+    )
+    if intervals != Counter(
+        (worker, task, start, end, epoch) for worker, task, _, start, end, _, epoch in trace["aicore_tasks"]
+    ):
         raise ValueError("Kernel events disagree with the worker-view intervals")
     if not intervals:
         raise ValueError("No kernel executions in the capture")
@@ -99,6 +105,7 @@ def read_round(run, flags, original_ids):
     }
     if any(mapping[task] not in flags for task, task_roles in roles.items() if task_roles):
         raise ValueError("Missing START flags for a captured compute task")
+    block_counts = {int(t["task_id"]): t["block_num"] for t in deps["tasks"]}
     nodes = {task: {"sync": flags.get(mapping[task], False), "units": []} for task in roles}
     workers, owners, positions = {}, {}, {}
     clusters = {}
@@ -106,6 +113,8 @@ def read_round(run, flags, original_ids):
     kinds = trace["metadata"]["core_types"]
     for event in ends:
         task, block, worker = (event[k] for k in ("task_id", "block_index", "worker_id"))
+        if event["block_count"] != block_counts.get(task):
+            raise ValueError("Kernel event block count disagrees with the dependency graph")
         cluster, lane = (event[k] for k in ("cluster_index", "cluster_lane"))
         if not (0 <= worker < len(kinds) and cluster >= 0 and lane in (0, 1, 2)):
             raise ValueError("Invalid physical lane coordinates")
@@ -155,21 +164,35 @@ def main():
     original_ids = {
         int(line.split()[0]) for line in workload.read_text().splitlines() if line and not line.startswith("#")
     }
-    flags = plan_sync(args.bundle)
-    args.output.mkdir(parents=True, exist_ok=True)
+    captured_plan = args.capture / "replay-plan.bin"
+    if not captured_plan.is_file():
+        raise ValueError("Missing replay plan evidence. Capture again with the updated runner.")
+    if captured_plan.read_bytes() != (args.bundle / "plan-rank0.bin").read_bytes():
+        raise ValueError("Bundle plan does not match the captured replay plan")
+    if args.output.exists():
+        raise ValueError("Choose a new output directory")
+    flags = plan_sync(captured_plan)
+    rounds = {}
     for i in range(result["warmup"], result["warmup"] + result["rounds"]):
         nodes, edges, positions, workers, hz, observed_span = read_round(args.capture / f"run{i}", flags, original_ids)
         ticks, schedule = fixed_order(nodes, edges, positions)
-        solved = {
-            "status": "EXACT_FIXED_ORDER",
+        comparable = ticks <= observed_span
+        rounds[i] = {
+            "status": "EXACT_FIXED_ORDER" if comparable else "MODEL_EXCEEDS_OBSERVED_SPAN",
             "clock_freq_hz": hz,
             "observed_kernel_span_ticks": observed_span,
-            "lower_ticks": ticks,
+            "model_ticks": ticks,
+            "lower_ticks": ticks if comparable else None,
             "workers": workers,
             "schedule": schedule,
         }
+    args.output.mkdir(parents=True)
+    for i, solved in rounds.items():
         (args.output / f"run{i}.json").write_text(json.dumps(solved, indent=2) + "\n")
-        print(f"run{i}: observed {observed_span * 1_000_000 / hz:.3f} us, bound {ticks * 1_000_000 / hz:.3f} us")
+        hz = solved["clock_freq_hz"]
+        observed = solved["observed_kernel_span_ticks"] * 1_000_000 / hz
+        modeled = solved["model_ticks"] * 1_000_000 / hz
+        print(f"run{i}: {solved['status']}, observed {observed:.3f} us, model {modeled:.3f} us")
 
 
 if __name__ == "__main__":

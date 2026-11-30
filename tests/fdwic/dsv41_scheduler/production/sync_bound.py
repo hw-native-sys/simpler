@@ -251,8 +251,8 @@ def solve_model(nodes, edges, capacities, seconds=3, previous=None):
     }
 
 
-def plan_sync(bundle):
-    data = (bundle / "plan-rank0.bin").read_bytes()
+def plan_sync(plan):
+    data = plan.read_bytes()
     size = struct.unpack_from("<Q", data, 8)[0]
     p = 16
     result = {}
@@ -274,7 +274,7 @@ def analyze_case(bundle, capture, output, seconds=3):
     spec.loader.exec_module(helper)
     checked = helper.read_case(bundle, capture)  # coverage, DAG, metadata, validation and topology audit
     meta = json.loads((bundle / "case.json").read_text())
-    flags = plan_sync(bundle)
+    flags = plan_sync(bundle / "plan-rank0.bin")
     table = root / "workloads" / meta["flavor"] / meta["case"] / "tasks.tsv"
     original_ids = {
         int(line.split()[0]) for line in table.read_text().splitlines() if line and not line.startswith("#")
