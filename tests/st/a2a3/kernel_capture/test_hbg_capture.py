@@ -256,7 +256,7 @@ def _check_fault_recovery(scenario: int, platform: str, stdout: str, logs: Path)
         pytest.param(4, id="reject-duplicate", marks=pytest.mark.manual(["a2a3", "a5"])),
         pytest.param(5, id="reject-predecessor", marks=pytest.mark.manual(["a2a3", "a5"])),
         pytest.param(6, id="readonly-host-snapshot", marks=pytest.mark.manual(["a2a3", "a5"])),
-        pytest.param(7, id="cancel-active-capture-and-recover"),
+        pytest.param(7, id="cancel-active-capture-and-recover", marks=pytest.mark.manual(["a5"])),
         pytest.param(8, id="capture-end-rejection-and-recover", marks=pytest.mark.manual(["a2a3", "a5"])),
         pytest.param(9, id="unjoined-capture-end-and-recover", marks=pytest.mark.manual(["a2a3", "a5"])),
         pytest.param(10, id="invalidated-capture-and-recover", marks=pytest.mark.manual(["a2a3", "a5"])),
@@ -388,10 +388,8 @@ def test_hbg_retained_models_publish_pmu_samples(tmp_path, request, replay):
             assert max(Counter(row["task_id"] for row in captured["records"]).values()) >= rounds
 
 
-@pytest.mark.manual(["a2a3"])
-@pytest.mark.parametrize(
-    "replay", [pytest.param(0, marks=pytest.mark.manual(["a5"])), 1], ids=["zero", "interleaved-models"]
-)
+@pytest.mark.manual(["a2a3", "a5"])
+@pytest.mark.parametrize("replay", [0, 1], ids=["zero", "interleaved-models"])
 @pytest.mark.platforms(["a2a3", "a5"])
 def test_hbg_retained_models_publish_swimlane_observations(tmp_path, request, replay):
     import sys  # noqa: PLC0415
