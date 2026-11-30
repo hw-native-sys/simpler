@@ -78,8 +78,7 @@ LoopAction SchedulerContext::check_exit_conditions(
 
     // Runtime initialization publishes the host-built final count before dispatch.
     task_count = total_tasks_;
-    if (completed_tasks_.load(std::memory_order_relaxed) >= task_count &&
-        materialization_done_.load(std::memory_order_acquire)) {
+    if (!has_pending_work()) {
         completed_.store(true, std::memory_order_release);
         LOG_INFO(
             "Thread %d: completed tasks %d/%d", thread_idx, completed_tasks_.load(std::memory_order_relaxed), task_count
@@ -173,7 +172,7 @@ void format_core_status(
 }  // namespace
 
 int32_t SchedulerContext::find_core_owner_thread(int32_t core_id) const {
-    for (int32_t t = 0; t < aicpu_thread_num_; t++) {
+    for (int32_t t = 0; t < thread_plan_.active_count; t++) {
         const int32_t *ids = core_trackers_[t].core_ids();
         int32_t n = core_trackers_[t].core_num();
         for (int32_t i = 0; i < n; i++) {
@@ -195,7 +194,7 @@ bool SchedulerContext::self_owns_running_task(int32_t thread_idx) const {
 }
 
 bool SchedulerContext::no_thread_owns_running_task() const {
-    for (int32_t t = 0; t < aicpu_thread_num_; t++) {
+    for (int32_t t = 0; t < thread_plan_.active_count; t++) {
         if (self_owns_running_task(t)) return false;
     }
     return true;
@@ -320,9 +319,9 @@ void SchedulerContext::log_stall_diagnostics(
     }
 
     // CLUSTER lines: one per cluster this thread owns.
-    // cluster_id = local_cluster_idx * active_sched_threads_ + thread_idx, matching the
+    // cluster_id = local_cluster_idx * thread_plan_.scheduler_count() + thread_idx, matching the
     // round-robin assignment in assign_cores_to_threads.
-    int32_t ast = active_sched_threads_ > 0 ? active_sched_threads_ : aicpu_thread_num_;
+    int32_t ast = thread_plan_.scheduler_count() > 0 ? thread_plan_.scheduler_count() : thread_plan_.active_count;
     for (int32_t cli = 0; cli < tracker.get_cluster_count() && cli < STALL_DUMP_CORE_MAX; cli++) {
         int32_t offset = cli * 3;
         int32_t aic_id = tracker.get_aic_core_id(offset);
@@ -389,7 +388,8 @@ void SchedulerContext::log_shutdown_stall_snapshot(
         "dumping all scheduler threads before emergency shutdown",
         trigger_thread_idx, trigger_idle_iterations
     );
-    int32_t thread_count = active_sched_threads_ > 0 ? active_sched_threads_ : aicpu_thread_num_;
+    int32_t thread_count =
+        thread_plan_.scheduler_count() > 0 ? thread_plan_.scheduler_count() : thread_plan_.active_count;
     if (thread_count < 0 || thread_count > MAX_AICPU_THREADS) {
         LOG_ERROR(
             "[SHUTDOWN_SNAPSHOT trigger_thread=%d] invalid thread_count=%d, clamping to [0,%d]", trigger_thread_idx,
@@ -868,24 +868,21 @@ void SchedulerContext::handshake_partition(Runtime *runtime, int32_t tidx, int32
 // Assign discovered cores to scheduler threads (cluster-aligned round-robin).
 // =============================================================================
 bool SchedulerContext::assign_cores_to_threads() {
-    // Cluster-aligned round-robin assignment: cluster ci -> sched thread ci % active_sched_threads_.
+    // Cluster-aligned round-robin assignment: cluster ci -> sched thread ci % thread_plan_.scheduler_count().
     // Each cluster = 1 AIC + 2 adjacent AIV; the triple is always kept together.
     //
     // P and optional M own no clusters and never poll COND registers.
-    if (aicpu_thread_num_ < 2) {
+    if (!thread_plan_.valid()) {
         LOG_ERROR(
-            "host_build_graph requires aicpu_thread_num >= 2 (1 scheduler + 1 resolution); got %d", aicpu_thread_num_
+            "Invalid HBG AICPU thread plan: active=%d graph=%d", thread_plan_.active_count, thread_plan_.has_graphs
         );
         return false;
     }
-    const int32_t auxiliary_threads = m_thread_idx_ >= 0 ? 2 : 1;
-    if (aicpu_thread_num_ <= auxiliary_threads) return false;
-    active_sched_threads_ = aicpu_thread_num_ - auxiliary_threads;
-    p_thread_idx_ = active_sched_threads_;
     int32_t cluster_count = aic_count_;
 
-    // Max clusters any single sched thread can hold: ceil(cluster_count / active_sched_threads_).
-    int32_t max_clusters_per_thread = (cluster_count + active_sched_threads_ - 1) / active_sched_threads_;
+    // Max clusters any single sched thread can hold: ceil(cluster_count / thread_plan_.scheduler_count()).
+    int32_t max_clusters_per_thread =
+        (cluster_count + thread_plan_.scheduler_count() - 1) / thread_plan_.scheduler_count();
     int32_t thread_cores_num = max_clusters_per_thread * 3;
 
     if (thread_cores_num > CoreTracker::MAX_CORE_PER_THREAD) {
@@ -895,7 +892,7 @@ bool SchedulerContext::assign_cores_to_threads() {
 
     LOG_INFO(
         "Assigning cores (round-robin): %d clusters across %d sched threads (%d AIC, %d AIV)", cluster_count,
-        active_sched_threads_, aic_count_, aiv_count_
+        thread_plan_.scheduler_count(), aic_count_, aiv_count_
     );
 
     // running_reg_task_id / pending_reg_task_id for every serviced core are reset
@@ -904,16 +901,16 @@ bool SchedulerContext::assign_cores_to_threads() {
     // Count clusters per thread first (round-robin may distribute unevenly)
     int32_t clusters_per_thread[MAX_AICPU_THREADS] = {};
     for (int32_t ci = 0; ci < cluster_count; ci++) {
-        clusters_per_thread[ci % active_sched_threads_]++;
+        clusters_per_thread[ci % thread_plan_.scheduler_count()]++;
     }
-    for (int32_t i = 0; i < active_sched_threads_; i++) {
+    for (int32_t i = 0; i < thread_plan_.scheduler_count(); i++) {
         core_trackers_[i].init(clusters_per_thread[i]);
     }
 
     int32_t cluster_idx_per_thread[MAX_AICPU_THREADS] = {};
 
     for (int32_t ci = 0; ci < cluster_count; ci++) {
-        int32_t t = ci % active_sched_threads_;
+        int32_t t = ci % thread_plan_.scheduler_count();
 
         int32_t aic_wid = aic_worker_ids_[ci];
         int32_t aiv0_wid = aiv_worker_ids_[2 * ci];
@@ -924,7 +921,7 @@ bool SchedulerContext::assign_cores_to_threads() {
         LOG_DEBUG("Thread %d: cluster %d (AIC=%d, AIV0=%d, AIV1=%d)", t, ci, aic_wid, aiv0_wid, aiv1_wid);
     }
 
-    for (int32_t t = 0; t < aicpu_thread_num_; t++) {
+    for (int32_t t = 0; t < thread_plan_.active_count; t++) {
         LOG_DEBUG(
             "Thread %d: total %d cores (%d clusters)", t, core_trackers_[t].core_num(),
             core_trackers_[t].get_cluster_count()
@@ -932,7 +929,8 @@ bool SchedulerContext::assign_cores_to_threads() {
     }
 
     LOG_INFO(
-        "Config: threads=%d, cores=%d, cores_per_thread=%d", aicpu_thread_num_, cores_total_num_, thread_cores_num
+        "Config: threads=%d, cores=%d, cores_per_thread=%d", thread_plan_.active_count, cores_total_num_,
+        thread_cores_num
     );
     return true;
 }
@@ -963,10 +961,8 @@ int32_t SchedulerContext::pre_handshake_init(Runtime *runtime, int32_t aicpu_thr
     retirement_error_.store(0, std::memory_order_relaxed);
 
     // Wire thread configuration that handshake/assign need to read.
-    aicpu_thread_num_ = aicpu_thread_num;
-    m_thread_idx_ = runtime->get_graph_section_bytes() != 0 ? aicpu_thread_num - 1 : -1;
-    materialization_done_.store(m_thread_idx_ < 0, std::memory_order_relaxed);
-    materialization_progress_.store(0, std::memory_order_relaxed);
+    thread_plan_ = {aicpu_thread_num, runtime->has_graph_definitions()};
+    materializer_.reset(thread_plan_.has_graphs);
     regs_ = regs_base;
 
 #if SIMPLER_DFX
@@ -984,11 +980,11 @@ int32_t SchedulerContext::pre_handshake_init(Runtime *runtime, int32_t aicpu_thr
         if (chip_swimlane_level_ >= ChipSwimlaneLevel::SCHED_PHASES) {
             // Sched-phase pool count must match the dump_args_init thread count
             // below. This block runs before assign_cores_to_threads, so the
-            // active_sched_threads_ member isn't set yet; every AICPU thread is a
-            // scheduler, so the count is aicpu_thread_num_. Without it, init_phase
+            // thread_plan_.scheduler_count() member isn't set yet; every AICPU thread is a
+            // scheduler, so the count is thread_plan_.active_count. Without it, init_phase
             // would prime zero sched pools and all sched_phase emits would silently
             // drop.
-            const int sched_phase_threads = aicpu_thread_num_;
+            const int sched_phase_threads = thread_plan_.active_count;
             // HBG orchestration already completed on the host. Its level-4
             // records use the host callback path, so the device initializes no
             // dead AICPU orchestrator pool.
@@ -1062,7 +1058,7 @@ int32_t SchedulerContext::post_handshake_init(Runtime *runtime) {
     // convention above.
 #if SIMPLER_DFX
     if (is_dump_args_enabled()) {
-        dump_args_init(active_sched_threads_, static_cast<DumpArgsLevel>(runtime->dev.dump_args_level));
+        dump_args_init(thread_plan_.scheduler_count(), static_cast<DumpArgsLevel>(runtime->dev.dump_args_level));
     }
     if (is_pmu_enabled()) {
         pmu_aicpu_init(physical_core_ids_, cores_total_num_, static_cast<PmuEventType>(runtime->dev.pmu_event_type));
@@ -1085,7 +1081,7 @@ int32_t SchedulerContext::post_handshake_init(Runtime *runtime) {
 
     // Initialize per-core GlobalContext (sub_block_id) based on cluster position.
     // This is done once at startup and never modified afterwards.
-    for (int32_t t = 0; t < active_sched_threads_; t++) {
+    for (int32_t t = 0; t < thread_plan_.scheduler_count(); t++) {
         CoreTracker &tracker = core_trackers_[t];
         for (int32_t c = 0; c < tracker.get_cluster_count(); c++) {
             int32_t cluster_offset = c * 3;  // Each cluster = 1 AIC + 2 AIV
@@ -1183,12 +1179,8 @@ void SchedulerContext::deinit() {
     aic_count_ = 0;
     aiv_count_ = 0;
     cores_total_num_ = 0;
-    aicpu_thread_num_ = 0;
-    active_sched_threads_ = 0;
-    p_thread_idx_ = -1;
-    m_thread_idx_ = -1;
-    materialization_done_.store(true, std::memory_order_relaxed);
-    materialization_progress_.store(0, std::memory_order_relaxed);
+    thread_plan_ = {};
+    materializer_.reset(false);
     for (int32_t t = 0; t < MAX_AICPU_THREADS; t++) {
         core_trackers_[t] = CoreTracker{};
     }
@@ -1226,7 +1218,7 @@ void SchedulerContext::on_graph_attached(RuntimeContext *rt, [[maybe_unused]] in
     while (sp_cap < sp_bound) {
         sp_cap <<= 1;
     }
-    for (int32_t t = 0; t < active_sched_threads_; t++) {
+    for (int32_t t = 0; t < thread_plan_.scheduler_count(); t++) {
         sp_queues_[t].destroy();  // free a prior run's buffer before re-alloc
         sp_queues_[t].init(sp_cap);
     }
@@ -1251,7 +1243,7 @@ void SchedulerContext::on_graph_attached(RuntimeContext *rt, [[maybe_unused]] in
     // scheduler threads' final core distribution.
     if (chip_swimlane_level_ >= ChipSwimlaneLevel::SCHED_PHASES) {
         chip_swimlane_aicpu_init_core_assignments(cores_total_num_);
-        for (int32_t t = 0; t < active_sched_threads_; t++) {
+        for (int32_t t = 0; t < thread_plan_.scheduler_count(); t++) {
             chip_swimlane_aicpu_write_core_assignments_for_thread(
                 t, core_trackers_[t].core_ids(), core_trackers_[t].core_num()
             );

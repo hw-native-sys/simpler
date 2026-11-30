@@ -458,7 +458,7 @@ bool SchedulerContext::enter_drain_mode(ChipTaskSlotState *slot_state, int32_t b
 // busy cores' pending slots. The ready drain (include_pending=false) counts idle only.
 int32_t SchedulerContext::count_global_available(ResourceShape shape, LaneMask lanes, bool include_pending) {
     int32_t total = 0;
-    for (int32_t t = 0; t < active_sched_threads_; t++) {
+    for (int32_t t = 0; t < thread_plan_.scheduler_count(); t++) {
         total += core_trackers_[t].count_available_blocks(shape, lanes, include_pending);
     }
     return total;
@@ -634,13 +634,13 @@ void SchedulerContext::handle_drain_mode(int32_t thread_idx, [[maybe_unused]] ui
     } while (block_num < 0);
     if (block_num == 0) return;
 
-    uint32_t all_acked = (1u << active_sched_threads_) - 1;
+    uint32_t all_acked = (1u << thread_plan_.scheduler_count()) - 1;
     uint64_t drain_attempt = drain_state_.drain_attempt.load(std::memory_order_acquire);
     uint64_t subtree_token = sync_start_drain_ack_subtree_token(drain_attempt);
 
     // O(log N) reduction with O(1) fan-out per thread and no shared RMW.
     for (int32_t child : {thread_idx * 2 + 1, thread_idx * 2 + 2}) {
-        if (child >= active_sched_threads_) continue;
+        if (child >= thread_plan_.scheduler_count()) continue;
         while (drain_ack_tokens_[child].load(std::memory_order_acquire) != subtree_token) {
             if (is_completed()) return;
             if (drain_state_.drain_attempt.load(std::memory_order_acquire) != drain_attempt) return;

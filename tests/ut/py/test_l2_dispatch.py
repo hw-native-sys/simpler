@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import importlib.util
+from importlib import import_module
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -519,3 +520,36 @@ def test_a_parent_narrowed_to_one_resource_item_still_schedules_its_job(monkeypa
 
     assert cf.pytest_runtestloop(session) is True
     assert [(job.nodeid, job.device_count) for job in jobs] == [("t.py::test_two_rank", 2)]
+
+
+@pytest.mark.parametrize(
+    ("module_name", "function_name"),
+    [
+        ("test_capture_capacity", "test_finite_workspace_refusal_preserves_graphs"),
+        ("test_capture_capacity", "test_cumulative_workspace_release_readmits_same_request"),
+        ("test_hbg_capture", "test_hbg_model_replays_with_original_run"),
+        ("test_hbg_capture", "test_hbg_retained_models_replay_fixed_heap_after_oversize_refusal"),
+    ],
+)
+def test_native_capture_tests_request_isolated_resource_jobs(module_name, function_name):
+    module = import_module(f"tests.st.a2a3.kernel_capture.{module_name}")
+    function = getattr(module, function_name)
+    markers = [*module.pytestmark, *getattr(function, "pytestmark", [])]
+    item = _Item(f"{module_name}.py::{function_name}", markers=markers)
+    cf = _load_root_conftest()
+    jobs = cf._collect_resource_jobs([item], "a5")
+    assert len(jobs) == 1
+    assert jobs[0].device_count == 1
+    assert cf._collect_unclaimed_items([item], jobs, []) == []
+    command = cf._resource_child_command(
+        jobs[0],
+        [3],
+        "a5",
+        "exclude",
+        _Config(
+            xdist_active=False,
+            xdist_blocked=True,
+        ),
+    )
+    assert command[command.index("--device") + 1] == "3"
+    assert "--resource-child" in command

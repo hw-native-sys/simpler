@@ -76,12 +76,9 @@ public:
     static void bind(SchedulerContext &c, SchedulerState &scheduler) {
         c.sched_ = &scheduler;
         c.rt_ = nullptr;
-        c.active_sched_threads_ = 1;
-        c.p_thread_idx_ = 3;
-        c.m_thread_idx_ = 4;
-        c.aicpu_thread_num_ = 5;
+        c.thread_plan_ = {5, true};
         c.total_tasks_ = 2;
-        c.materialization_done_.store(false);
+        c.materializer_.reset(true);
         c.completed_.store(false);
         c.sp_queues_[0].init(4);
     }
@@ -91,15 +88,15 @@ public:
         return c.check_exit_conditions(0, &h, &r, count);
     }
     static bool roles(SchedulerContext &c, int threads, bool graph) {
-        c.aicpu_thread_num_ = threads;
-        c.m_thread_idx_ = graph ? threads - 1 : -1;
+        c.thread_plan_ = {threads, graph};
         c.aic_count_ = 1;
         c.aic_worker_ids_[0] = 0;
         c.aiv_worker_ids_[0] = 1;
         c.aiv_worker_ids_[1] = 2;
         return c.assign_cores_to_threads();
     }
-    static int schedulers(SchedulerContext &c) { return c.active_sched_threads_; }
+    static auto plan(const SchedulerContext &c) { return c.thread_plan_; }
+    static int schedulers(SchedulerContext &c) { return c.thread_plan_.scheduler_count(); }
     static int cores(SchedulerContext &c, int thread) { return c.core_trackers_[thread].core_num(); }
     static bool dispatch(SchedulerContext &c, ChipTaskSlotState &slot, uint64_t *table) {
         c.func_id_to_addr_ = table;
@@ -112,13 +109,13 @@ public:
             c.publish_subtask_to_core(handles[i], 0, 0);
         return c.core_exec_states_[0].running_slot_state == &slot;
     }
-    static bool done(SchedulerContext &c) { return c.materialization_done_.load(); }
+    static bool done(SchedulerContext &c) { return c.materializer_.done(); }
     static void stop(SchedulerContext &c) { c.completed_.store(true); }
     static void finish_task(SchedulerContext &c, ChipTaskSlotState *s) { c.sp_queues_[0].push(s, c.completed_); }
     static void free(SchedulerContext &c) { c.sp_queues_[0].destroy(); }
 };
 
-class GraphMaterializer : public testing::Test {
+class GraphMaterializerTest : public testing::Test {
 protected:
     std::unique_ptr<SchedulerContext> context = std::make_unique<SchedulerContext>();
     std::unique_ptr<SchedulerState> scheduler = std::make_unique<SchedulerState>();
@@ -189,7 +186,7 @@ protected:
         SchedulerContextTestPeer::free(*context);
     }
 };
-TEST_F(GraphMaterializer, PreparesWithoutOpeningExternalGate) {
+TEST_F(GraphMaterializerTest, PreparesWithoutOpeningExternalGate) {
     start();
     EXPECT_FALSE(SchedulerContextTestPeer::done(*context));
     release();
@@ -199,7 +196,7 @@ TEST_F(GraphMaterializer, PreparesWithoutOpeningExternalGate) {
     EXPECT_FALSE(graph_execution_external_ready(execution));
     EXPECT_TRUE(SchedulerContextTestPeer::done(*context));
 }
-TEST_F(GraphMaterializer, ResolutionProgressesWhileMaterializerIsHeld) {
+TEST_F(GraphMaterializerTest, ResolutionProgressesWhileMaterializerIsHeld) {
     start();
     SchedulerContextTestPeer::finish_task(*context, &ordinary.slot);
     std::thread p([&] {
@@ -215,7 +212,7 @@ TEST_F(GraphMaterializer, ResolutionProgressesWhileMaterializerIsHeld) {
     m.join();
     EXPECT_EQ(slices.load(), 1);
 }
-TEST_F(GraphMaterializer, PeerStopIsObservedAtSliceBoundary) {
+TEST_F(GraphMaterializerTest, PeerStopIsObservedAtSliceBoundary) {
     injected = GraphMaterializeResult::PENDING;
     start();
     SchedulerContextTestPeer::stop(*context);
@@ -225,7 +222,7 @@ TEST_F(GraphMaterializer, PeerStopIsObservedAtSliceBoundary) {
     EXPECT_TRUE(SchedulerContextTestPeer::done(*context));
     EXPECT_EQ(header.sched_error_code.load(), SIMPLER_ERROR_NONE);
 }
-TEST_F(GraphMaterializer, BusyFailsRatherThanRequeueing) {
+TEST_F(GraphMaterializerTest, BusyFailsRatherThanRequeueing) {
     injected = GraphMaterializeResult::BUSY;
     start();
     release();
@@ -234,7 +231,7 @@ TEST_F(GraphMaterializer, BusyFailsRatherThanRequeueing) {
     EXPECT_NE(header.sched_error_code.load(), SIMPLER_ERROR_NONE);
     EXPECT_EQ(slices.load(), 1);
 }
-TEST_F(GraphMaterializer, ZeroProgressFailsRatherThanRetrying) {
+TEST_F(GraphMaterializerTest, ZeroProgressFailsRatherThanRetrying) {
     zero_progress = true;
     injected = GraphMaterializeResult::PENDING;
     start();
@@ -244,7 +241,7 @@ TEST_F(GraphMaterializer, ZeroProgressFailsRatherThanRetrying) {
     EXPECT_NE(header.sched_error_code.load(), SIMPLER_ERROR_NONE);
     EXPECT_EQ(slices.load(), 1);
 }
-TEST_F(GraphMaterializer, InvalidPrepareFails) {
+TEST_F(GraphMaterializerTest, InvalidPrepareFails) {
     injected = GraphMaterializeResult::INVALID;
     start();
     release();
@@ -253,7 +250,7 @@ TEST_F(GraphMaterializer, InvalidPrepareFails) {
     EXPECT_NE(header.sched_error_code.load(), SIMPLER_ERROR_NONE);
 }
 
-TEST_F(GraphMaterializer, CompletedTasksWaitForPublicationTail) {
+TEST_F(GraphMaterializerTest, CompletedTasksWaitForPublicationTail) {
     start();
     SchedulerContextTestPeer::completed_tasks(*context, 2);
     EXPECT_EQ(SchedulerContextTestPeer::check_exit(*context, header, runtime), LoopAction::NONE);
@@ -264,7 +261,7 @@ TEST_F(GraphMaterializer, CompletedTasksWaitForPublicationTail) {
     EXPECT_TRUE(context->is_completed());
 }
 
-TEST_F(GraphMaterializer, StalledMaterializerDoesNotDisableWatchdog) {
+TEST_F(GraphMaterializerTest, StalledMaterializerDoesNotDisableWatchdog) {
     start();
     controlled_clock = true;
     std::thread p([&] {
@@ -283,25 +280,25 @@ TEST_F(GraphMaterializer, StalledMaterializerDoesNotDisableWatchdog) {
     m.join();
 }
 
-TEST_F(GraphMaterializer, GraphThreadRolesReserveBothAuxiliaries) {
+TEST_F(GraphMaterializerTest, GraphThreadRolesReserveBothAuxiliaries) {
     for (int threads : {3, 4, 5}) {
         ASSERT_TRUE(SchedulerContextTestPeer::roles(*context, threads, true));
         EXPECT_EQ(SchedulerContextTestPeer::schedulers(*context), threads - 2);
-        EXPECT_EQ(context->p_thread_idx(), threads - 2);
-        EXPECT_EQ(context->m_thread_idx(), threads - 1);
+        EXPECT_EQ(SchedulerContextTestPeer::plan(*context).resolution_thread(), threads - 2);
+        EXPECT_EQ(SchedulerContextTestPeer::plan(*context).materialization_thread(), threads - 1);
         EXPECT_EQ(SchedulerContextTestPeer::cores(*context, threads - 2), 0);
         EXPECT_EQ(SchedulerContextTestPeer::cores(*context, threads - 1), 0);
     }
 }
 
-TEST_F(GraphMaterializer, NonGraphKeepsThreeSchedulersAndResolution) {
+TEST_F(GraphMaterializerTest, NonGraphKeepsThreeSchedulersAndResolution) {
     ASSERT_TRUE(SchedulerContextTestPeer::roles(*context, 4, false));
     EXPECT_EQ(SchedulerContextTestPeer::schedulers(*context), 3);
-    EXPECT_EQ(context->p_thread_idx(), 3);
-    EXPECT_EQ(context->m_thread_idx(), -1);
+    EXPECT_EQ(SchedulerContextTestPeer::plan(*context).resolution_thread(), 3);
+    EXPECT_EQ(SchedulerContextTestPeer::plan(*context).materialization_thread(), -1);
 }
 
-TEST_F(GraphMaterializer, SchedulerStagesOrdinaryKernelWhileMaterializerIsHeld) {
+TEST_F(GraphMaterializerTest, SchedulerStagesOrdinaryKernelWhileMaterializerIsHeld) {
     start();
     CoreCallable callable{};
     callable.set_resolved_addr(0x1000);

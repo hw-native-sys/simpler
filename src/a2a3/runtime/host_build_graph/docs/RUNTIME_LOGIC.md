@@ -525,10 +525,15 @@ tests check lane eligibility and placement.
 A run with a Definition section reserves a dedicated materialization thread M,
 in addition to completion resolution P. With five active AICPU threads, three
 S threads own AICore clusters, P resolves completed tasks and external Graph
-gates, and M prepares Graph bodies. See the
-[Qwen Graph and runtime benchmark report](MATERIALIZER_BENCHMARK.md) for the
-measured comparison. Explicit counts of three and four allocate
+gates, and M prepares Graph bodies. Explicit counts of three and four allocate
 one and two S threads respectively. Runs without Graph keep the S+P layout.
+
+`HbgThreadPlan` defines the active participant count and derives the S/P/M
+indices for both Host validation and device initialization. The platform maps
+its colocated prefix onto the probed CPUs. `GraphMaterializer` owns preparation
+progress and publication completion; S and P observe that progress through one
+interface while retaining their own stall clocks. All roles share diagnostic
+finalization after their last role-specific record.
 
 Bootstrap localizes and queues every invocation before the execution barrier.
 M owns each tagged queue entry until all slices are materialized and published;

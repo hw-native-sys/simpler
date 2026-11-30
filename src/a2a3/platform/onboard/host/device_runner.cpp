@@ -51,7 +51,7 @@
 #include "utils/elf_build_id.h"
 #include "host/dfx_run_config.h"
 #include "host/host_graph_runs.h"
-#include "host/graph_thread_plan.h"
+#include "common/hbg_thread_plan.h"
 #include "host/host_regs.h"  // Register address retrieval
 #include "host/raii_scope_guard.h"
 #include "host/run_boundary.h"
@@ -455,13 +455,16 @@ int DeviceRunner::prepare_execution(
             return PTO_RUNTIME_ERR_INTERNAL;
         }
         const auto &user_cpus = aicpu_topology_;
-        const bool has_graphs = run_has_graphs(runtime, 0);
-        int resolved_aicpu =
-            has_graphs ? graph_active_thread_count(config.aicpu_thread_num, static_cast<int>(user_cpus.size())) :
-                         resolve_aicpu_thread_num(
-                             runtime.get_aicpu_thread_num(), static_cast<int>(user_cpus.size()),
-                             PLATFORM_DEFAULT_AICPU_THREAD_NUM
-                         );
+        const bool has_graphs = runtime.has_graph_definitions();
+        const int usable = static_cast<int>(user_cpus.size());
+        const auto plan =
+            has_graphs ?
+                simpler::a2a3::HbgThreadPlan::resolve(config.aicpu_thread_num, usable, true) :
+                simpler::a2a3::HbgThreadPlan{
+                    resolve_aicpu_thread_num(runtime.get_aicpu_thread_num(), usable, PLATFORM_DEFAULT_AICPU_THREAD_NUM),
+                    false
+                };
+        const int resolved_aicpu = plan.valid() ? plan.active_count : -1;
         if (resolved_aicpu < 0) {
             LOG_ERROR(
                 "A2A3 cannot fit active threads: requested=%d usable=%zu graph=%d (Graph auto=5, minimum=3)",
@@ -469,7 +472,7 @@ int DeviceRunner::prepare_execution(
             );
             return PTO_RUNTIME_ERR_INTERNAL;
         }
-        if (!simpler::a2a3::compute_allowed_cpus(user_cpus, resolved_aicpu, allowed)) {
+        if (!simpler::a2a3::compute_allowed_cpus(user_cpus, resolved_aicpu, allowed, plan.colocated_count())) {
             LOG_ERROR(
                 "A2A3 AICPU topology has %zu user cpus, cannot fit %d active threads", user_cpus.size(), resolved_aicpu
             );

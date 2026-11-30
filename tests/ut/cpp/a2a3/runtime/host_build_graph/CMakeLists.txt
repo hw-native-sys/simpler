@@ -40,6 +40,7 @@ a2a3_hbg_case(test_graph_activation.cpp
 a2a3_hbg_case(test_graph_materializer.cpp NO_OBJS
     SOURCES
         ${SIMPLER_SRC}/a2a3/runtime/host_build_graph/runtime/scheduler/scheduler_dispatch.cpp
+        ${SIMPLER_SRC}/a2a3/runtime/host_build_graph/runtime/scheduler/graph_materializer.cpp
         ${SIMPLER_SRC}/a2a3/runtime/host_build_graph/runtime/scheduler/scheduler_cold_path.cpp
         ${SIMPLER_SRC}/common/host_build_graph/shared/runtime.cpp
         ${SIMPLER_SRC}/common/platform/shared/aicpu/aicpu_device_config.cpp

@@ -28,10 +28,14 @@ bool resolve_aicpu_cpu_id_base(int64_t phy_die_id, int32_t &out_cpu_id_base) {
 }
 
 bool compute_allowed_cpus(
-    const std::vector<AicpuLogicalCpu> &user_cpus, int32_t active_count, std::vector<int32_t> &out_allowed_cpus
+    const std::vector<AicpuLogicalCpu> &user_cpus, int32_t active_count, std::vector<int32_t> &out_allowed_cpus,
+    int32_t colocated_count
 ) {
     out_allowed_cpus.clear();
     if (active_count <= 0 || static_cast<int32_t>(user_cpus.size()) < active_count) return false;
+
+    if (colocated_count == 0) colocated_count = active_count;
+    if (colocated_count < 1 || colocated_count > active_count) return false;
 
     int32_t max_cluster = -1;
     for (const auto &c : user_cpus)
@@ -66,11 +70,10 @@ bool compute_allowed_cpus(
         return true;
     }
 
-    // The first four participants are dispatch/completion; the fifth is the
-    // independent materializer. Their shared-core traffic stays on one cluster.
-    if (active_count == 5) {
+    // The caller's shared-state participants form the colocated prefix.
+    if (colocated_count < active_count) {
         for (int32_t cluster = max_cluster; cluster >= 0; --cluster) {
-            if (buckets[cluster].size() < 4) continue;
+            if (static_cast<int32_t>(buckets[cluster].size()) < colocated_count) continue;
             std::vector<int32_t> local;
             std::vector<int32_t> remote;
             for (const auto &entry : user_cpus) {
@@ -78,9 +81,11 @@ bool compute_allowed_cpus(
             }
             std::sort(local.begin(), local.end());
             std::sort(remote.begin(), remote.end());
-            if (remote.empty()) return false;
-            out_allowed_cpus.assign(local.begin(), local.begin() + 4);
-            out_allowed_cpus.push_back(remote.front());
+            if (static_cast<int32_t>(remote.size()) < active_count - colocated_count) return false;
+            out_allowed_cpus.assign(local.begin(), local.begin() + colocated_count);
+            out_allowed_cpus.insert(
+                out_allowed_cpus.end(), remote.begin(), remote.begin() + active_count - colocated_count
+            );
             return true;
         }
     }

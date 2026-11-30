@@ -16,6 +16,7 @@ from tests.st.a2a3.kernel_capture._capture_capacity import probe_output, run_pro
 from tests.st.a2a3.kernel_capture.prepare_probes import probe_inputs
 
 pytestmark = [
+    pytest.mark.device_count(1),
     pytest.mark.requires_hardware,
     pytest.mark.platforms(["a2a3", "a5"]),
     pytest.mark.runtime_product("kernel"),

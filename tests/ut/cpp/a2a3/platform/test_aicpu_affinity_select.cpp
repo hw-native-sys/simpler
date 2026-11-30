@@ -29,7 +29,7 @@
 #include <vector>
 
 #include "aicpu_topology_probe.h"
-#include "host/graph_thread_plan.h"
+#include "common/hbg_thread_plan.h"
 
 // Minimal logger stubs so aicpu_affinity_select.cpp links without pulling in
 // HostLogger. It reaches for only unified_log_error and unified_log_warn; the
@@ -155,22 +155,48 @@ TEST(A2a3AffinitySelect, RejectsNonPositiveCount) {
 
 TEST(A2a3AffinitySelect, FifthMaterializerPreservesDispatchAndCompletionCluster) {
     std::vector<int32_t> allowed;
-    ASSERT_TRUE(compute_allowed_cpus(standard_pool(), 5, allowed));
+    ASSERT_TRUE(compute_allowed_cpus(standard_pool(), 5, allowed, 4));
     EXPECT_EQ(allowed, (std::vector<int32_t>{4, 5, 6, 7, 2}));
     EXPECT_FALSE(compute_allowed_cpus({cpu(4), cpu(5), cpu(6), cpu(7)}, 5, allowed));
 }
 
 TEST(GraphThreadPlan, AutoRequiresFiveUsableThreads) {
-    EXPECT_EQ(graph_active_thread_count(0, 6), 5);
-    EXPECT_EQ(graph_active_thread_count(0, 5), 5);
-    EXPECT_EQ(graph_active_thread_count(0, 4), -1);
+    EXPECT_EQ(simpler::a2a3::HbgThreadPlan::resolve(0, 6, true).active_count, 5);
+    EXPECT_EQ(simpler::a2a3::HbgThreadPlan::resolve(0, 5, true).active_count, 5);
+    EXPECT_EQ(simpler::a2a3::HbgThreadPlan::resolve(0, 4, true).valid(), false);
 }
 
 TEST(GraphThreadPlan, ExplicitCountsReserveDispatcherResolutionAndMaterializer) {
     for (int count : {3, 4, 5}) {
-        EXPECT_EQ(graph_active_thread_count(count, count), count);
-        EXPECT_EQ(graph_active_thread_count(count, count - 1), -1);
+        EXPECT_EQ(simpler::a2a3::HbgThreadPlan::resolve(count, count, true).active_count, count);
+        EXPECT_EQ(simpler::a2a3::HbgThreadPlan::resolve(count, count - 1, true).valid(), false);
     }
     for (int count : {-1, 1, 2, 6})
-        EXPECT_EQ(graph_active_thread_count(count, 6), -1);
+        EXPECT_EQ(simpler::a2a3::HbgThreadPlan::resolve(count, 6, true).valid(), false);
+}
+
+TEST(HbgThreadPlan, RolesAndPlacementUseTheResolvedLayout) {
+    for (int count : {3, 4, 5}) {
+        const auto plan = simpler::a2a3::HbgThreadPlan::resolve(count, 6, true);
+        ASSERT_TRUE(plan.valid());
+        EXPECT_EQ(plan.scheduler_count(), count - 2);
+        EXPECT_EQ(plan.resolution_thread(), count - 2);
+        EXPECT_EQ(plan.materialization_thread(), count - 1);
+        EXPECT_EQ(plan.colocated_count(), count - 1);
+    }
+    const auto ordinary = simpler::a2a3::HbgThreadPlan::resolve(0, 6, false);
+    EXPECT_EQ(ordinary.active_count, 4);
+    EXPECT_EQ(ordinary.scheduler_count(), 3);
+    EXPECT_EQ(ordinary.resolution_thread(), 3);
+    EXPECT_EQ(ordinary.materialization_thread(), -1);
+    EXPECT_EQ(simpler::a2a3::HbgThreadPlan::resolve(0, 3, false).active_count, 3);
+    EXPECT_FALSE(simpler::a2a3::HbgThreadPlan::resolve(0, 1, false).valid());
+}
+
+TEST(AicpuAffinitySelect, PlacementConstraintIsExplicit) {
+    std::vector<int32_t> allowed;
+    const auto plan = simpler::a2a3::HbgThreadPlan::resolve(0, 6, true);
+    ASSERT_TRUE(compute_allowed_cpus(standard_pool(), plan.active_count, allowed, plan.colocated_count()));
+    EXPECT_EQ(allowed, (std::vector<int32_t>{4, 5, 6, 7, 2}));
+    EXPECT_FALSE(compute_allowed_cpus(standard_pool(), 4, allowed, 5));
 }

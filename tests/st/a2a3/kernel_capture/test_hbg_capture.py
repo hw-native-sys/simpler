@@ -34,6 +34,7 @@ from tests.st.a2a3.kernel_capture.prepare_probes import probe_inputs
 _ROOT = Path(__file__).resolve().parents[4]
 _NATIVE = Path(__file__).with_name("native")
 pytestmark = [
+    pytest.mark.device_count(1),
     pytest.mark.runtime_product("kernel"),
     pytest.mark.execution_mode("capture_replay"),
     pytest.mark.requires_hardware,

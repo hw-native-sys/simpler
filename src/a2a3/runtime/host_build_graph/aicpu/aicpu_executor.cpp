@@ -386,15 +386,7 @@ int32_t AicpuExecutor::run(Runtime *runtime) {
             // failure.
             normal_path = false;
         } else {
-            // Graph runs reserve separate core-less P and M threads.
-            int32_t completed;
-            if (thread_idx == sched_ctx_.m_thread_idx()) {
-                completed = sched_ctx_.run_materialization_thread(runtime, thread_idx);
-            } else if (thread_idx == sched_ctx_.p_thread_idx()) {
-                completed = sched_ctx_.run_resolution_thread(runtime, thread_idx);
-            } else {
-                completed = sched_ctx_.resolve_and_dispatch(runtime, thread_idx);
-            }
+            const int32_t completed = sched_ctx_.run_thread(runtime, thread_idx);
             if (completed < 0) {
                 LOG_ERROR("Thread %d: Scheduler failed with rc=%d", thread_idx, completed);
                 run_rc = completed;

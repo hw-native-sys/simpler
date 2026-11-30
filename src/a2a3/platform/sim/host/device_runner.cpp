@@ -14,7 +14,7 @@
  * on SimDeviceRunnerBase; see device_runner_base.cpp.
  */
 
-#include "host/graph_thread_plan.h"
+#include "common/hbg_thread_plan.h"
 #include "aicpu/native_invocation_entry.h"
 #include "device_runner.h"
 
@@ -496,15 +496,14 @@ int DeviceRunner::prepare_execution(
     // Sim has no hardware topology to probe, so auto uses the architecture
     // default directly. Publish the effective count so AICPU init and DFX
     // setup match the launch gate.
-    if (run_has_graphs(runtime, 0)) {
-        launch_aicpu_num = graph_active_thread_count(launch_aicpu_num, PLATFORM_MAX_AICPU_THREADS);
-        if (launch_aicpu_num < 0) {
-            LOG_ERROR("Graph execution requires 3..5 active AICPU threads");
-            return PTO_RUNTIME_ERR_INTERNAL;
-        }
-    } else if (launch_aicpu_num == 0) {
-        launch_aicpu_num = PLATFORM_DEFAULT_AICPU_THREAD_NUM;
+    const auto plan = simpler::a2a3::HbgThreadPlan::resolve(
+        launch_aicpu_num, PLATFORM_MAX_AICPU_THREADS, runtime.has_graph_definitions()
+    );
+    if (!plan.valid()) {
+        LOG_ERROR("Invalid active AICPU thread plan");
+        return PTO_RUNTIME_ERR_INTERNAL;
     }
+    launch_aicpu_num = plan.active_count;
     runtime.set_aicpu_thread_num(launch_aicpu_num);
     if (block_dim < 1) {
         LOG_ERROR("prepare_execution computed block_dim < 1 from worker_count=%d", runtime.get_worker_count());
