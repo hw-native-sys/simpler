@@ -15467,6 +15467,13 @@ class Worker:
             while True:
                 with self._submit_mu.exclusive():
                     predecessor = self._cleanup_bearing_predecessor()
+                    if predecessor is not None and threading.get_ident() in self._run_finalization_depth:
+                        # A completion callback defers this run's ordered
+                        # cleanup until it returns, so waiting for that run
+                        # from inside it can never finish.
+                        raise RuntimeError(
+                            "Worker.submit(): cannot wait for run cleanup from within run finalization on this thread"
+                        )
                     if predecessor is None:
                         self._require_no_ordered_cleanup_failure("submit")
                         if success_predecessor is not None or completion_callback is not None:

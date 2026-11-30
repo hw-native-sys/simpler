@@ -430,6 +430,32 @@ def test_completion_callback_cannot_close_its_own_worker():
         worker.close()
 
 
+def test_completion_callback_cannot_submit_behind_its_own_cleanup():
+    worker = Worker(level=3, num_sub_workers=0)
+    worker.init()
+    rejected = []
+
+    def submit_from_callback(_error):
+        try:
+            worker.submit(lambda *_args: None)
+        except RuntimeError as error:
+            rejected.append(error)
+        else:
+            rejected.append(None)
+
+    try:
+        handle = worker.submit(lambda *_args: None, completion_callback=submit_from_callback)
+        # A completion callback defers ordered cleanup until it returns, so a
+        # submit from inside it would wait for the run that is running it.
+        handle._resources.requires_ordered_cleanup = True
+        handle.result()
+        assert len(rejected) == 1
+        assert rejected[0] is not None, "submit must be rejected instead of waiting for its own run"
+        assert "within run finalization" in str(rejected[0])
+    finally:
+        worker.close()
+
+
 def test_completion_observer_can_drain_after_execution_admission_failure():
     worker = Worker(level=3, num_sub_workers=0)
     worker.init()
