@@ -325,6 +325,8 @@ TEST_F(CalendarDeferTest, PeerWaitSeparatesExitCancellationFromInvalidMetadata) 
     program.dispatch.waits_offset = offsetof(Program, waits) - offsetof(Program, dispatch);
     program.waits[0] = wait;
     program.waits[1] = {reinterpret_cast<uint64_t>(&shell_done) | CALENDAR_WAIT_NOTIFY, 1};
+    PercounterSsbufRegion cluster{};
+    producer.ssbuf = &cluster;
     CalendarPeerEndpoint endpoint{};
     endpoint.input_count = 2;
     producer.peer_endpoints = &endpoint;
