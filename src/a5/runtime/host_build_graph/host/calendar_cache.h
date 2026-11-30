@@ -12,6 +12,8 @@
 
 #include <algorithm>
 #include <chrono>
+#include <future>
+#include <system_error>
 #include <cinttypes>
 #include <cstddef>
 #include <cstdint>
@@ -134,6 +136,37 @@ graph_structure_difference(const HostGraphTemplate &expected, const HostGraphTem
     return std::nullopt;
 }
 
+// At most one batch per callable trains in the background. When it is busy,
+// the caller applies backpressure by evaluating its own batch inline.
+class CalendarFeedback {
+public:
+    template <class Work>
+    void submit(Work work) {
+        std::unique_lock<std::mutex> lock(mutex_);
+        if (!pending_.valid() || pending_.wait_for(std::chrono::seconds(0)) == std::future_status::ready) {
+            try {
+                // The by-value argument releases its samples on return even if the future retains its callable.
+                pending_ = std::async(
+                    std::launch::async,
+                    [](Work batch) {
+                        batch();
+                    },
+                    work
+                );
+                return;
+            } catch (const std::system_error &) {
+                // Thread creation is optional; the caller still owns its sample.
+            }
+        }
+        lock.unlock();
+        work();
+    }
+
+private:
+    std::mutex mutex_;
+    std::future<void> pending_;
+};
+
 struct CalendarCache {
     std::mutex mutex;
     std::unordered_map<uint64_t, HostGraphTemplate> graph_structures;
@@ -142,7 +175,14 @@ struct CalendarCache {
     std::unordered_map<CalendarKey, std::shared_ptr<const CalendarPlan>, CalendarKeyHash> plans;
 };
 
-inline std::shared_ptr<void> make_calendar_cache() { return std::make_shared<CalendarCache>(); }
+// The worker holds the plan cache only. Destroying the callable joins the
+// asynchronous future before releasing the callable's cache reference.
+struct CallableCalendar {
+    std::shared_ptr<CalendarCache> plans = std::make_shared<CalendarCache>();
+    CalendarFeedback feedback;
+};
+
+inline std::shared_ptr<void> make_calendar_cache() { return std::make_shared<CallableCalendar>(); }
 
 template <class Scalar, class Tensor>
 inline void
@@ -251,13 +291,15 @@ struct CalendarTraining {
         }
     }
 
-    void finish(const HostApi &api, const void *device_timings) {
+    bool read_sample(const HostApi &api, const void *device_timings, std::vector<CalendarTiming> &records) const {
+        records.resize(baseline->logical_row_by_packed.size());
+        if (api.copy_from_device(records.data(), device_timings, records.size() * sizeof(records[0])) == 0) return true;
+        LOG_WARN("A5 calendar: sample readback failed");
+        return false;
+    }
+
+    void finish(const std::vector<CalendarTiming> &records) {
         const auto &order = baseline->logical_row_by_packed;
-        std::vector<CalendarTiming> records(order.size());
-        if (api.copy_from_device(records.data(), device_timings, records.size() * sizeof(records[0])) != 0) {
-            LOG_WARN("A5 calendar: sample readback failed");
-            return;
-        }
         calendar_detail::CalendarLayout layout;
         std::vector<uint64_t> cohort_entries;
         if (std::any_of(tasks.begin(), tasks.end(), [](const auto &task) {

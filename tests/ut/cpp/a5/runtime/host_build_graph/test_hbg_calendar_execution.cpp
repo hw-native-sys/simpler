@@ -45,6 +45,60 @@ TaskInput task(uint32_t mask, int blocks = 1, bool sync = false) {
     return result;
 }
 
+TEST(GraphCalendarCache, BackgroundFeedbackKeepsSamplesAndDrainsAtCallableDestruction) {
+    const auto caller = std::this_thread::get_id();
+    std::promise<bool> entered;
+    std::promise<void> release;
+    auto gate = release.get_future().share();
+    bool finished = false;
+    auto owner = std::make_unique<CallableCalendar>();
+    std::weak_ptr<CalendarCache> plans = owner->plans;
+    owner->feedback.submit([&, keep = owner->plans, gate] {
+        const bool background = std::this_thread::get_id() != caller;
+        entered.set_value(background);
+        if (background) gate.wait();
+        finished = true;
+    });
+    if (!entered.get_future().get()) {
+        EXPECT_TRUE(finished);
+        GTEST_SKIP() << "No background thread available to test callable destruction";
+    }
+    bool inline_work = false;
+    owner->feedback.submit([&] {
+        inline_work = std::this_thread::get_id() == caller;
+    });
+    EXPECT_TRUE(inline_work);
+    release.set_value();
+    owner.reset();
+    EXPECT_TRUE(finished);
+    EXPECT_TRUE(plans.expired());
+}
+
+TEST(GraphCalendarCache, RejectedBackgroundSampleReleasesKeyWhileCallableIsAlive) {
+    CallableCalendar owner;
+    auto plan = std::make_shared<CalendarPlan>();
+    plan->logical_row_by_packed = {0};
+    const auto key = make_bucket_graph_calendar_key(5, 0, {4, 1});
+    auto sample = std::make_shared<CalendarTraining>();
+    sample->cache = owner.plans;
+    sample->key = key;
+    sample->baseline = plan;
+    sample->owns_training = true;
+    owner.plans->training.emplace(key, plan);
+
+    const auto caller = std::this_thread::get_id();
+    std::promise<void> finished;
+    owner.feedback.submit([sample = std::move(sample), &finished, caller] {
+        sample->finish({CalendarTiming{}});
+        if (std::this_thread::get_id() == caller) finished.set_value();
+        else finished.set_value_at_thread_exit();
+    });
+    finished.get_future().wait();
+    const std::lock_guard<std::mutex> lock(owner.plans->mutex);
+    EXPECT_EQ(owner.plans->plans.count(key), 0U);
+    EXPECT_TRUE(owner.plans->training.emplace(key, plan).second);
+}
+
 TEST(GraphCalendarCache, BucketKeysDistinguishGraphAndSchedulingShape) {
     HostGraphTemplate body{};
     body.tasks = {{1, 1, 1, false, false, false, {11, 0, 0}}, {2, 2, 2, true, true, false, {0, 12, 0}}};

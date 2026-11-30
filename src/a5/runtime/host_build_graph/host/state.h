@@ -285,6 +285,7 @@ inline bool publish_calendar_state(
     std::vector<CalendarPhase> phases;
     std::vector<RangeCalendarInput> range_inputs;
     std::vector<std::shared_ptr<CalendarTraining>> training;
+    std::shared_ptr<CallableCalendar> callable;
     struct CalendarEvent {
         const char *status{nullptr};
         CalendarKeyKind kind{};
@@ -299,9 +300,10 @@ inline bool publish_calendar_state(
         return false;
     }
     {
-        auto cache = std::static_pointer_cast<CalendarCache>(
+        callable = std::static_pointer_cast<CallableCalendar>(
             api->acquire_callable_calendar_cache(runtime->get_active_callable_id(), make_calendar_cache)
         );
+        const auto cache = callable ? callable->plans : nullptr;
         if (cache != nullptr && !graph.invocations.empty() &&
             !validate_graph_config_structures(*cache, graph, calendar_hints))
             return false;
@@ -592,14 +594,37 @@ inline bool publish_calendar_state(
         );
         if (calendar_header.sample_index_offset != 0) {
             runtime->on_pending_execution_complete(
-                [training = std::move(training), offsets = std::move(calendar.sample_offsets),
+                [graph_owner = graph.invocations.empty() ? nullptr : callable, training = std::move(training),
+                 offsets = std::move(calendar.sample_offsets),
                  timings_base = device_base + calendar_offset](const HostApi &run_api) {
+                    using Sample = std::pair<std::shared_ptr<CalendarTraining>, std::vector<CalendarTiming>>;
+                    std::vector<Sample> batch;
                     for (size_t p = 0; p < training.size(); ++p) {
-                        if (training[p] == nullptr) continue;
+                        if (!training[p]) continue;
                         try {
-                            training[p]->finish(run_api, reinterpret_cast<const void *>(timings_base + offsets[p]));
+                            std::vector<CalendarTiming> records;
+                            const auto *source = reinterpret_cast<const void *>(timings_base + offsets[p]);
+                            if (!training[p]->read_sample(run_api, source, records)) continue;
+                            if (graph_owner) batch.emplace_back(training[p], std::move(records));
+                            else training[p]->finish(records);
                         } catch (const std::exception &error) {
                             LOG_WARN("A5 calendar: could not retain schedule: %s", error.what());
+                        }
+                    }
+                    if (!batch.empty()) {
+                        try {
+                            auto samples = std::make_shared<decltype(batch)>(std::move(batch));
+                            graph_owner->feedback.submit([samples] {
+                                for (const auto &[sample, records] : *samples) {
+                                    try {
+                                        sample->finish(records);
+                                    } catch (const std::exception &error) {
+                                        LOG_WARN("A5 calendar: could not retain schedule: %s", error.what());
+                                    }
+                                }
+                            });
+                        } catch (const std::exception &error) {
+                            LOG_WARN("A5 calendar: could not queue feedback: %s", error.what());
                         }
                     }
                 }
