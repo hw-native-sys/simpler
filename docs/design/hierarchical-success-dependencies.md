@@ -27,9 +27,15 @@ Before any device wait is submitted, a rejected gate binding restores the
 original streams and clears the gate arguments after confirmed reclamation.
 Finalization does not publish CANCEL for an unsubmitted gate whose initial
 upload remains unfenced; its storage stays owned until reclamation is proved.
+An unretirable initialization rollback stops device admission and enters the
+program context's confirmed-reset close path. A clean rollback keeps ordinary
+admission available. Only a confirmed reset retires the gate's device handles;
+its Host staging is released separately, without retrying an ambiguous free.
 An invalid release decision leaves the gate pending for a valid retry. A failed
 collector acknowledgement retains the cancelled run's admission and terminal
-bank; retrying the withdrawal does not make them reusable.
+bank; retrying the withdrawal does not make them reusable. It also stops device
+admission. Close joins the collector readers, confirms device reset, and retires
+the gate; a failed reset keeps the owners retained.
 Waiting for a successor also resolves its predecessor, so reverse wait order
 does not bypass the success condition. An exception stored as the predecessor's
 final result cancels its successor, including a callback-raised
@@ -47,6 +53,9 @@ release share a lifetime lock; per-task provenance validation never takes it.
 Failure may revoke a domain immediately, but physical reclamation waits until
 all such native users finish. These lifetime holds do not add execution
 conflicts or authorize activation.
+Domain release and initialization abort validate rank count and domain rank
+against the allocation record before revoking ownership. Invalid arguments can
+be corrected and retried; an ambiguous backend reclamation failure cannot.
 
 A held graph callback cannot issue synchronous device allocation or copy
 controls: those controls require activation and would wait on their own held

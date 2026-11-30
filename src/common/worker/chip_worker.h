@@ -936,7 +936,12 @@ private:
     void *device_ctx_ = nullptr;
     std::vector<CommSession> comm_sessions_;
     // An empty view list owns admission debt, including partial allocation or registration failure.
-    std::map<std::pair<uint64_t, uint64_t>, std::vector<CallerDeviceSpan>> joined_domain_spans_;
+    struct JoinedDomainAllocation {
+        size_t rank_count;
+        uint32_t domain_rank;
+        std::vector<CallerDeviceSpan> spans;
+    };
+    std::map<std::pair<uint64_t, uint64_t>, JoinedDomainAllocation> joined_domain_spans_;
     uint64_t comm_join_generation_ = 1;
     bool comm_join_unsupported_ = false;
     std::unordered_map<uint64_t, size_t> comm_session_index_;

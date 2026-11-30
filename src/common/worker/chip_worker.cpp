@@ -1356,8 +1356,8 @@ uint64_t ChipWorker::joined_comm_generation() const {
     for (const auto &session : comm_sessions_) {
         if (session.handle == nullptr || !session.is_base || session.device_ctx != 0) return 0;
     }
-    for (const auto &[identity, spans] : joined_domain_spans_) {
-        if (spans.empty() || comm_session_index_.find(identity.first) == comm_session_index_.end()) return 0;
+    for (const auto &[identity, allocation] : joined_domain_spans_) {
+        if (allocation.spans.empty() || comm_session_index_.find(identity.first) == comm_session_index_.end()) return 0;
     }
     return comm_join_generation_;
 }
@@ -1368,7 +1368,7 @@ uint64_t ChipWorker::append_joined_comm_spans(std::vector<CallerDeviceSpan> &spa
     // Contexts may arrive as scalar arguments. Each admitted run retains every
     // eligible domain, including contexts absent from its tensor operands.
     for (const auto &item : joined_domain_spans_)
-        spans.insert(spans.end(), item.second.begin(), item.second.end());
+        spans.insert(spans.end(), item.second.spans.begin(), item.second.spans.end());
     return generation;
 }
 
@@ -3278,7 +3278,8 @@ std::tuple<uint64_t, uint64_t, size_t> ChipWorker::comm_alloc_domain_windows(
     // Keep a live serial-only allocation visible to joined admission even
     // when the backend has no owner-registration API.
     const auto identity = std::make_pair(comm_handle, allocation_id);
-    auto [tracked, inserted] = joined_domain_spans_.try_emplace(identity);
+    auto [tracked, inserted] =
+        joined_domain_spans_.try_emplace(identity, JoinedDomainAllocation{rank_ids.size(), domain_rank, {}});
     if (!inserted) throw std::runtime_error("communication allocation already tracked");
     const int rc =
         host_shm_name.empty() ?
@@ -3366,7 +3367,7 @@ std::tuple<uint64_t, uint64_t, size_t> ChipWorker::comm_alloc_domain_windows(
             spans.reserve(count);
             for (const auto &view : views)
                 spans.push_back({view.addr, view.bytes});
-            tracked->second = std::move(spans);
+            tracked->second.spans = std::move(spans);
         }
     }
     return {device_ctx, local_window_base, actual_window_size};
@@ -3629,6 +3630,11 @@ void ChipWorker::release_domain_windows(
     const char *operation = abort_initialization ? "comm_abort_domain_windows" : "comm_release_domain_windows";
     if (release == nullptr) {
         throw std::runtime_error(std::string(operation) + " is not supported by this runtime");
+    }
+    const auto tracked = joined_domain_spans_.find({comm_handle, allocation_id});
+    if (tracked != joined_domain_spans_.end() &&
+        (rank_count != tracked->second.rank_count || domain_rank != tracked->second.domain_rank)) {
+        throw std::invalid_argument(std::string(operation) + ": rank metadata does not match allocation");
     }
     advance_comm_join_generation();
     bool enrolled = false;

@@ -91,6 +91,7 @@ struct Control {
     bool recording_invalidated{false};
     size_t stream_create_calls{0};
     size_t stream_destroy_calls{0};
+    int stream_destroy_rc{0};
     size_t fail_stream_create{0};
     size_t d2h_calls{0};
     size_t d2h_bytes{0};

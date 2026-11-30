@@ -118,6 +118,27 @@ public:
 
 private:
     friend class DeviceRunnerBase;
+    // Only a confirmed reset authorizes forgetting device handles. Host
+    // staging has no remaining DMA reader then, but still owns its allocation.
+    int abandon_after_device_reset() {
+        std::lock_guard<std::mutex> lock(mu_);
+        release_stream_ = nullptr;
+        entry_streams_.fill(nullptr);
+        notifications_.fill(nullptr);
+        device_ = nullptr;
+        if (host_free_failed_) return PTO_RUNTIME_ERR_INVALID_STATE;
+        if (host_ != nullptr) {
+            const int rc = aclrtFreeHost(host_);
+            if (rc != 0) {
+                host_free_failed_ = true;
+                cleanup_failed_ = true;
+                return rc;
+            }
+            host_ = nullptr;
+        }
+        reset_retired_ = true;
+        return 0;
+    }
     std::optional<ProducerNeverStartedProof>
     prove_producer_never_started(const NativeRunIdentity &identity, bool expect_aic, bool expect_aiv) {
         std::lock_guard<std::mutex> lock(mu_);
@@ -158,6 +179,7 @@ public:
 
     int retire(bool complete) {
         std::lock_guard<std::mutex> lock(mu_);
+        if (reset_retired_) return 0;
         if (cleanup_failed_ || (wait_attempted_ && (failure_ != 0 || !(complete && completed_))))
             return PTO_RUNTIME_ERR_INVALID_STATE;
         if ((release_attempted_ || copy_attempted_) && release_stream_ != nullptr) {
@@ -196,6 +218,7 @@ public:
         if (host_ != nullptr) {
             const int rc = aclrtFreeHost(host_);
             if (rc != 0) {
+                host_free_failed_ = true;
                 cleanup_failed_ = true;
                 return fail(rc);
             }
@@ -251,6 +274,8 @@ private:
     bool wait_attempted_{false};
     bool copy_attempted_{false};
     bool cleanup_failed_{false};
+    bool host_free_failed_{false};
+    bool reset_retired_{false};
     bool release_attempted_{false};
     bool completed_{false};
     int failure_{0};

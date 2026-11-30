@@ -454,6 +454,8 @@ int DeviceRunnerBase::prepare_execution_gate(PreparedExecution &prepared) {
             std::lock_guard<std::mutex> lock(execution_gates_mu_);
             execution_gates_.erase(prepared.identity.run_epoch);
             prepared.execution_gate.reset();
+        } else {
+            mark_device_unusable(rc);
         }
         return rc;
     }
@@ -515,8 +517,11 @@ int DeviceRunnerBase::withdraw_gate_cancelled_swimlane(PreparedExecution &prepar
         );
     });
     const auto proof = prepared.execution_gate->prove_producer_never_started(prepared.identity, aic, aiv);
-    if (!proof || !chip_swimlane_collector_.withdraw_never_started_run(prepared.identity.run_epoch, *proof))
+    if (!proof) return PTO_RUNTIME_ERR_INVALID_STATE;
+    if (!chip_swimlane_collector_.withdraw_never_started_run(prepared.identity.run_epoch, *proof)) {
+        mark_device_unusable(PTO_RUNTIME_ERR_INVALID_STATE);
         return PTO_RUNTIME_ERR_INVALID_STATE;
+    }
     prepared.gate_swimlane_withdrawn = true;
     withdrawal_rc = 0;
     return 0;
@@ -558,7 +563,10 @@ int DeviceRunnerBase::retire_execution_gate(PreparedExecution &prepared, bool co
     if (prepared.execution_gate->cancelled() && prepared.gate_swimlane_admitted && !prepared.gate_swimlane_withdrawn)
         return PTO_RUNTIME_ERR_INVALID_STATE;
     const int rc = prepared.execution_gate->retire(complete);
-    if (rc != 0) return rc;
+    if (rc != 0) {
+        mark_device_unusable(rc);
+        return rc;
+    }
     std::lock_guard<std::mutex> lock(execution_gates_mu_);
     execution_gates_.erase(prepared.identity.run_epoch);
     return 0;
@@ -3485,6 +3493,15 @@ int DeviceRunnerBase::finalize_common() { return finalize_common_impl(false); }
 int DeviceRunnerBase::abandon_common_after_device_failure() { return finalize_common_impl(true); }
 
 int DeviceRunnerBase::finalize_common_impl(bool abandon_device_resources) {
+    if (abandon_device_resources) {
+        std::lock_guard<std::mutex> lock(execution_gates_mu_);
+        if (!execution_gates_.empty() && !terminal_reset_confirmed()) return PTO_RUNTIME_ERR_INVALID_STATE;
+        for (auto it = execution_gates_.begin(); it != execution_gates_.end();) {
+            const int rc = it->second->abandon_after_device_reset();
+            if (rc != 0) return rc;
+            it = execution_gates_.erase(it);
+        }
+    }
     if (!abandon_device_resources) {
         std::lock_guard<std::mutex> lock(execution_gates_mu_);
         if (!execution_gates_.empty()) return PTO_RUNTIME_ERR_INVALID_STATE;

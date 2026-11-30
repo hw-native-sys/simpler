@@ -2135,3 +2135,43 @@ TEST(NativeRunOperationLeaseTest, SerialDomainAllocationWorksWithoutOwnerHooks) 
     EXPECT_NO_THROW(worker.comm_release_domain_windows(comm, 2, 1, 0));
     EXPECT_TRUE(worker.joined_domain_spans_.empty());
 }
+
+TEST(NativeRunOperationLeaseTest, DomainRankArgumentErrorsLeaveReleaseAndAbortRetryable) {
+    for (bool abort : {false, true}) {
+        ChipWorker worker;
+        prime(worker);
+        worker.comm_alloc_domain_windows_fn_ = [](void *, uint64_t, const uint32_t *, size_t, uint32_t, size_t bytes,
+                                                  uint32_t, uint64_t *ctx, uint64_t *base, size_t *actual,
+                                                  const CommWorkspaceConfig *) {
+            *ctx = 0x100;
+            *base = 0x200;
+            *actual = bytes;
+            return 0;
+        };
+        worker.device_domain_owner_registered_ctx_fn_ = [](void *, uint64_t, uint64_t) {
+            return 1;
+        };
+        worker.device_begin_domain_release_ctx_fn_ = [](void *, uint64_t, uint64_t) {
+            return 0;
+        };
+        worker.device_finish_domain_release_ctx_fn_ = [](void *, uint64_t, uint64_t, int reclaimed) {
+            return reclaimed ? 0 : -1;
+        };
+        const auto release = [](void *, uint64_t, size_t count, uint32_t rank) {
+            ++g_comm_free_calls;
+            return count == 1 && rank == 0 ? 0 : -1;
+        };
+        worker.comm_release_domain_windows_fn_ = release;
+        worker.comm_abort_domain_windows_fn_ = release;
+        ASSERT_NO_THROW(worker.comm_alloc_domain_windows(1, 7, {0}, 0, 4096, 0));
+        const auto dispose = [&](size_t count, uint32_t rank) {
+            if (abort) worker.comm_abort_domain_windows(1, 7, count, rank);
+            else worker.comm_release_domain_windows(1, 7, count, rank);
+        };
+        EXPECT_THROW(dispose(2, 0), std::invalid_argument);
+        EXPECT_THROW(dispose(1, 1), std::invalid_argument);
+        EXPECT_EQ(g_comm_free_calls, 0);
+        EXPECT_NO_THROW(dispose(1, 0));
+        EXPECT_EQ(g_comm_free_calls, 1);
+    }
+}

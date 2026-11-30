@@ -263,6 +263,23 @@ public:
     }
 };
 
+class GateRecoveryRunner : public GateAdmissionRunner {
+public:
+    GateRecoveryRunner() { EXPECT_EQ(execution_mode_latch().latch(SIMPLER_MODE_PROGRAM), 0); }
+    bool reset_succeeds{false};
+
+protected:
+    int finalize_impl() override {
+        if (can_accept_run()) return finalize_common();
+        stop_shared_collectors_for_device_failure();
+        begin_fatal_close();
+        if (!reset_succeeds) return -992;
+        device_health_.retire_generation();
+        abandon_shared_collectors_after_device_reset();
+        return abandon_common_after_device_failure();
+    }
+};
+
 class TimeoutRunner : public Runner {
 public:
     TimeoutRunner() {
@@ -649,10 +666,46 @@ TEST_F(NativeAdmissionTest, FailedGateInitializationDoesNotPublishCancellationDu
             if (simpler_finalize_run(&runner, attempt.storage) == 0) std::_Exit(4);
             if (!gate->pending() || gate->cancelled()) std::_Exit(5);
             if (control().live_host_allocations == 0 || gate->device_address() == 0) std::_Exit(6);
+            if (runner.can_accept_run()) std::_Exit(7);
             std::_Exit(0);
         },
         ::testing::ExitedWithCode(0), ""
     );
+}
+
+TEST_F(NativeAdmissionTest, FailedGateRollbackClosesOnlyAfterConfirmedReset) {
+    for (bool stream_failure : {false, true}) {
+        SCOPED_TRACE(stream_failure);
+        ASSERT_EXIT(
+            {
+                GateRecoveryRunner runner;
+                Attempt attempt(runner, 0, 10015);
+                if (attempt.prepare() != 0) std::_Exit(1);
+                if (stream_failure) {
+                    control().fail_stream_create = control().stream_create_calls + 3;
+                    control().stream_destroy_rc = -991;
+                } else {
+                    control().stream_sync_rc = -991;
+                }
+                if (simpler_enqueue_run_held(&runner, attempt.storage, nullptr) == 0) std::_Exit(2);
+                auto *state = static_cast<NativeRunContext<DeviceRunnerBase> *>(attempt.storage);
+                auto gate = state->prepared_execution->execution_gate;
+                if (!gate || runner.can_accept_run()) std::_Exit(3);
+                const auto hosts = control().live_host_allocations;
+                if (finalize_device(&runner) != -992 || runner.terminal_reset_confirmed()) std::_Exit(4);
+                if (control().live_host_allocations != hosts || !runner.native_runs_outstanding()) std::_Exit(5);
+                runner.reset_succeeds = true;
+                const auto destroys = control().stream_destroy_calls;
+                if (finalize_device(&runner) != 0) std::_Exit(6);
+                if (!runner.terminal_reset_confirmed() || runner.native_runs_outstanding()) std::_Exit(7);
+                if (gate->device_address() != 0 || gate->retire(false) != 0) std::_Exit(8);
+                if (control().stream_destroy_calls != destroys) std::_Exit(9);
+                if (runner.release_execution_gate(gate->identity(), ExecutionGateDecision::Cancel) == 0) std::_Exit(10);
+                std::_Exit(0);
+            },
+            ::testing::ExitedWithCode(0), ""
+        );
+    }
 }
 
 TEST_F(NativeAdmissionTest, HeldRefusalWithUnknownRollbackOrPartialSubmissionCannotRetry) {
@@ -692,7 +745,7 @@ TEST_F(NativeAdmissionTest, NeverStartedProofRefusesInvalidIncompleteAndUnacknow
         // terminal cleanup boundary; no test-only bypass manufactures proof.
         ASSERT_EXIT(
             {
-                GateAdmissionRunner runner;
+                GateRecoveryRunner runner;
                 runner.start_swimlane();
                 const uint64_t epoch = 10100 + failure;
                 auto &collector = runner.swimlane();
@@ -729,6 +782,15 @@ TEST_F(NativeAdmissionTest, NeverStartedProofRefusesInvalidIncompleteAndUnacknow
                     if (collector.retained_run_stats_for_test().open_slots != 1 ||
                         collector.run_terminal_bank_of(epoch) != bank)
                         std::_Exit(11);
+                    if (runner.can_accept_run()) std::_Exit(12);
+                    if (finalize_device(&runner) != -992) std::_Exit(13);
+                    if (collector.run_terminal_bank_of(epoch) != bank) std::_Exit(14);
+                    runner.reset_succeeds = true;
+                    if (finalize_device(&runner) != 0) std::_Exit(15);
+                    if (runner.native_runs_outstanding()) std::_Exit(16);
+                    if (runner.release_execution_gate(prepared.identity, ExecutionGateDecision::Cancel) == 0)
+                        std::_Exit(17);
+                    std::_Exit(0);
                 }
                 if (runner.retire_execution_gate(prepared, true) == 0) std::_Exit(9);
                 std::_Exit(0);

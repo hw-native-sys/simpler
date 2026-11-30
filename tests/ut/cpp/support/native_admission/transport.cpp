@@ -142,6 +142,8 @@ int rtStreamCreate(rtStream_t *out, int32_t) {
 }
 int rtStreamDestroy(rtStream_t p) {
     ++native_admission_transport::control().stream_destroy_calls;
+    if (native_admission_transport::control().stream_destroy_rc != 0)
+        return native_admission_transport::control().stream_destroy_rc;
     if (native_admission_transport::control().retired) {
         ++native_admission_transport::control().calls_after_retire;
         return -4244;
