@@ -401,7 +401,11 @@ chip swimlane, PMU and args-dump enabled. SDMA and SDMA fault-recovery steps
 also retain their existing coverage.
 
 A sweep's budget follows what it selects, so `manual_mode` is not the only
-input a Daily caller sets. `_st-npu-a5.yml` takes `session_timeout_seconds`
+input a Daily caller sets. The A2/A3 Daily main sweep allows 30 minutes for
+pytest and 40 minutes for its device task. The 90-minute job also includes
+setup, queueing, SDMA and DFX. Per-PR uses 20 minutes for pytest.
+
+`_st-npu-a5.yml` takes `session_timeout_seconds`
 (default 1200, sizing the Per-PR sweep) and derives the `task-submit`
 execution and queue limits from it; the Daily caller raises it, because
 `include` selects a corpus the default never sized. `job_timeout_minutes` has
