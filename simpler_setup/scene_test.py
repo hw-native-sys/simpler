@@ -1683,7 +1683,8 @@ def run_class_cases(  # noqa: PLR0913 -- shared layer-5 entry; kwargs mirror CLI
     """
     cls_name = type(cls_inst).__name__
     callable_spec = getattr(type(cls_inst), "CALLABLE", None)
-    diagnostics_on = (
+    framework_diagnostics = not getattr(cls_inst, "MANAGES_DIAGNOSTICS", False)
+    diagnostics_on = framework_diagnostics and (
         enable_chip_swimlane
         or enable_dump_args
         or enable_pmu
@@ -1722,15 +1723,16 @@ def run_class_cases(  # noqa: PLR0913 -- shared layer-5 entry; kwargs mirror CLI
                     worker.flush_diagnostics()
                 except RuntimeError as error:
                     logger.warning("[%s] diagnostic flush failed: %s", case_label, error)
-            finalize_diagnostic_outputs(
-                case_label,
-                prefix,
-                callable_spec=callable_spec,
-                chip_swimlane=enable_chip_swimlane,
-                dep_gen=enable_dep_gen,
-                scope_stats=enable_scope_stats,
-                swimlane_overhead=enable_swimlane_overhead,
-            )
+            if framework_diagnostics:
+                finalize_diagnostic_outputs(
+                    case_label,
+                    prefix,
+                    callable_spec=callable_spec,
+                    chip_swimlane=enable_chip_swimlane,
+                    dep_gen=enable_dep_gen,
+                    scope_stats=enable_scope_stats,
+                    swimlane_overhead=enable_swimlane_overhead,
+                )
 
 
 def _describe_mismatch(actual, expected, rtol, atol) -> str:
@@ -2058,6 +2060,8 @@ class SceneTestCase:
     # self-describing enough to still be checked.
     SKIP_GOLDEN: bool = False
     RUNTIME_ENV: dict = {}
+    # A custom execution hook may capture separate passes and convert them off-card.
+    MANAGES_DIAGNOSTICS: bool = False
 
     def generate_args(self, params) -> TaskArgsBuilder:
         """Return TaskArgsBuilder with ordered TensorArg/Scalar specs."""
@@ -2089,15 +2093,19 @@ class SceneTestCase:
         return compile_chip_callable_spec(cls.CALLABLE, platform, cls._st_runtime, cache_key)
 
     @classmethod
+    def _compile_l3_chip_callable(cls, platform, entry):
+        """Load or compile one L3 chip callable before Worker initialization."""
+        cache_key = l3_compile_cache_key(cls.__module__, cls.__qualname__, entry["name"], platform, cls._st_runtime)
+        return compile_chip_callable_spec(entry, platform, cls._st_runtime, cache_key)
+
+    @classmethod
     def _compile_l3_callables(cls, platform):
         """Compile all ChipCallable entries in CALLABLE['callables'] (L3)."""
         compiled = {}
         for entry in cls.CALLABLE["callables"]:
             if "orchestration" in entry:
                 name = entry["name"]
-                cache_key = l3_compile_cache_key(cls.__module__, cls.__qualname__, name, platform, cls._st_runtime)
-                chip = compile_chip_callable_spec(entry, platform, cls._st_runtime, cache_key)
-                compiled[name] = chip
+                compiled[name] = cls._compile_l3_chip_callable(platform, entry)
                 compiled[f"{name}_sig"] = entry["orchestration"].get("signature", [])
         return compiled
 
@@ -3136,8 +3144,7 @@ def _create_standalone_worker(group, level, args, selected_by_cls):
                 cls_sub_handles[entry["name"]] = handle
             elif "orchestration" in entry:
                 name = entry["name"]
-                cache_key = l3_compile_cache_key(cls.__module__, cls.__qualname__, name, args.platform, cls._st_runtime)
-                chip = compile_chip_callable_spec(entry, args.platform, cls._st_runtime, cache_key)
+                chip = cls._compile_l3_chip_callable(args.platform, entry)
                 handle = worker.register(chip)
                 cls_chip_handles[name] = handle
                 cls_chip_handles[f"{name}_sig"] = entry["orchestration"].get("signature", [])

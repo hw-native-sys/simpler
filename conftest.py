@@ -29,7 +29,7 @@ import sys
 import tempfile
 import time
 import typing
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 # Make simpler's TIMING and NUL levels acceptable to pytest's `--log-level` validator.
@@ -2012,10 +2012,10 @@ def st_platform(request):
 @pytest.fixture(scope="session")
 def st_network1_peer():
     """Network1 endpoint and remote device pool from the network1 runner environment."""
-    endpoint = os.environ.get("NETWORK1_REMOTE_ENDPOINT")
+    endpoint = os.environ.get("NETWORK1_REMOTE_ENDPOINT", "")
     if not endpoint:
         pytest.skip("NETWORK1_REMOTE_ENDPOINT is required for network1 tests")
-    remote_devices = os.environ.get("NETWORK1_REMOTE_DEVICES")
+    remote_devices = os.environ.get("NETWORK1_REMOTE_DEVICES", "")
     if not remote_devices:
         pytest.skip("NETWORK1_REMOTE_DEVICES is required for network1 tests")
     try:
@@ -2051,7 +2051,7 @@ def st_network1_logs(request, monkeypatch):
     """Per-test parent log directory for network1 scene tests."""
     if _item_scene_level(request.node) != SceneTestLevel.NETWORK1:
         pytest.fail("st_network1_logs requires SceneTestLevel.NETWORK1")
-    run_dir = os.environ.get("RUN_DIR")
+    run_dir = os.environ.get("RUN_DIR", "")
     if not run_dir:
         if not os.environ.get("NETWORK1_REMOTE_ENDPOINT") or not os.environ.get("NETWORK1_REMOTE_DEVICES"):
             pytest.skip("network1 runner environment is required for network1 tests")
@@ -2305,51 +2305,45 @@ def st_worker(request, st_platform, device_pool, _l2_worker_pool, _l2_poisoned):
             pytest.fail(
                 f"need {max_devices} devices but --device pool has {len(device_pool._available)}; widen --device range"
             )
-
         from simpler.worker import Worker  # noqa: PLC0415
 
         # Cross-run retention is opt-in per class, because it changes when a
         # diagnostic file exists: with it on, `run()` returning no longer
         # implies the artifact is written and `flush_diagnostics()` is the
         # barrier. Default False leaves every existing case unchanged.
-        w = Worker(
-            level=3,
-            device_ids=ids,
-            num_sub_workers=max_subs,
-            platform=st_platform,
-            runtime=runtime,
-            enable_sdma=wants_sdma,
-            collect_across_runs=getattr(cls, "_st_collect_across_runs", False),
-            **admission_kwargs,
-        )
-        w._st_device_id = ids[0]  # expose primary device to test_run for profiling snapshots
+        with ExitStack() as cleanup:
+            cleanup.callback(device_pool.release, ids)
+            w = Worker(
+                level=3,
+                device_ids=ids,
+                num_sub_workers=max_subs,
+                platform=st_platform,
+                runtime=runtime,
+                enable_sdma=wants_sdma,
+                collect_across_runs=getattr(cls, "_st_collect_across_runs", False),
+                **admission_kwargs,
+            )
+            cleanup.callback(w.close)
+            w._st_device_id = ids[0]  # expose primary device to test_run for profiling snapshots
 
-        # Register SubCallable entries from cls.CALLABLE
-        sub_handles = {}
-        chip_handles = {}
-        for entry in cls.CALLABLE.get("callables", []):
-            if "callable" in entry:
-                handle = w.register(entry["callable"])
-                sub_handles[entry["name"]] = handle
-            elif "orchestration" in entry:
-                from simpler_setup.scene_test import (  # noqa: PLC0415
-                    compile_chip_callable_spec,
-                    l3_compile_cache_key,
-                )
+            # Register SubCallable entries from cls.CALLABLE
+            sub_handles = {}
+            chip_handles = {}
+            for entry in cls.CALLABLE.get("callables", []):
+                if "callable" in entry:
+                    handle = w.register(entry["callable"])
+                    sub_handles[entry["name"]] = handle
+                elif "orchestration" in entry:
+                    name = entry["name"]
+                    chip = cls._compile_l3_chip_callable(st_platform, entry)
+                    handle = w.register(chip)
+                    chip_handles[name] = handle
+                    chip_handles[f"{name}_sig"] = entry["orchestration"].get("signature", [])
+            cls._st_sub_handles = sub_handles
+            cls._st_chip_handles = chip_handles
 
-                name = entry["name"]
-                cache_key = l3_compile_cache_key(cls.__module__, cls.__qualname__, name, st_platform, runtime)
-                chip = compile_chip_callable_spec(entry, st_platform, runtime, cache_key)
-                handle = w.register(chip)
-                chip_handles[name] = handle
-                chip_handles[f"{name}_sig"] = entry["orchestration"].get("signature", [])
-        cls._st_sub_handles = sub_handles
-        cls._st_chip_handles = chip_handles
-
-        w.init()
-        yield w
-        w.close()
-        device_pool.release(ids)
+            w.init()
+            yield w
 
 
 @pytest.fixture()

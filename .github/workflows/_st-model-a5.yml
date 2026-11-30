@@ -1,0 +1,101 @@
+name: NPU Model Tests (a5)
+
+permissions:
+  contents: read
+
+on:
+  workflow_call:
+    inputs:
+      runs_on:
+        required: true
+        type: string
+
+jobs:
+  run:
+    name: st-model-onboard-a5
+    runs-on: ${{ fromJSON(inputs.runs_on) }}
+    timeout-minutes: 120
+    env:
+      DSV41_CASE_DIR: tests/st/a5/host_build_graph/deepseek_v41_full_model
+      DSV41_READY_DIR: ${{ github.workspace }}/.dsv41/ready
+      DSV41_REPORT_DIR: ${{ github.workspace }}/outputs/a5-model
+      CMAKE_BUILD_PARALLEL_LEVEL: "64"
+      SIMPLER_BUILD_RUNTIMES: host_build_graph
+    steps:
+      - name: Checkout target
+        uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+
+      - name: Set up environment
+        uses: ./.github/actions/setup-venv
+        with:
+          build-packages: "scikit-build-core nanobind<3 cmake>=3.20"
+          packages: "--no-build-isolation --config-settings=build.targets=build_package_a5 . pytest>=6.0"
+          install-torch: "false"
+          source-cann: "true"
+
+      - name: Set up model environment
+        id: model
+        run: |
+          mkdir -p .dsv41
+          cat > .dsv41/activate.sh <<'SH'
+          source /usr/local/Ascend/cann/set_env.sh
+          source .venv/bin/activate
+          export PYTHONPATH="$PWD${PYTHONPATH:+:$PYTHONPATH}"
+          SH
+          source .dsv41/activate.sh
+
+          python - <<'PY' >> "$GITHUB_OUTPUT"
+          from simpler_setup.scene_test_cache import KERNEL_CACHE_DIR
+
+          print(f"cache_dir={KERNEL_CACHE_DIR}")
+          PY
+          fingerprint="$(
+            printf '%s\n' "$(realpath "$ASCEND_HOME_PATH")" "$(g++ -dumpfullversion)" | sha256sum | cut -d ' ' -f 1
+          )"
+          echo "fingerprint=$fingerprint" >> "$GITHUB_OUTPUT"
+
+      - name: Restore compiled callables
+        uses: actions/cache@v4
+        with:
+          path: ${{ steps.model.outputs.cache_dir }}
+          key: >-
+            dsv41-a5-hbg-native-${{ runner.arch }}-${{ steps.model.outputs.fingerprint }}-${{
+            hashFiles('tests/st/a5/host_build_graph/deepseek_v41_full_model/**', 'pto_isa.pin',
+            'simpler_setup/kernel_compiler.py', 'simpler_setup/scene_test_cache.py',
+            'src/a5/runtime/host_build_graph/**', 'src/common/task_interface/**') }}
+
+      - name: Compile and verify DeepSeek kernels (a5)
+        run: |
+          source .dsv41/activate.sh
+          python "$DSV41_CASE_DIR/main.py" prepare
+          python "$DSV41_CASE_DIR/main.py" verify
+
+      - name: Run DeepSeek V4.1 K5 (a5)
+        run: |
+          mkdir -p "$DSV41_REPORT_DIR"
+          # TaskQueue reads the submitted command from a single line.
+          cat > .dsv41/run.sh <<'SH'
+          set -e
+          source .dsv41/activate.sh
+          bash .claude/skills/onboard-arch-precheck/check.sh a5
+          python -m pytest "$DSV41_CASE_DIR" --platform a5 --runtime host_build_graph \
+            --manual only --device "${1:?TaskQueue device allocation is required}" --max-parallel 1 \
+            --require-pto-isa --pto-session-timeout 1500 --environment-receipts -p no:xdist \
+            --junitxml "$DSV41_REPORT_DIR/pytest.xml" -v
+          SH
+          task-submit --device auto --device-num "${DEVICE_NUM:-4}" --timeout 3300 --max-time 1800 \
+            --env DSV41_CASE_DIR --env DSV41_READY_DIR --env DSV41_REPORT_DIR \
+            --run 'bash .dsv41/run.sh "$TASK_DEVICE"'
+
+          test -s "$DSV41_REPORT_DIR/k5/run.json"
+
+      - name: Upload model reports
+        if: ${{ !cancelled() && hashFiles('outputs/a5-model/**') != '' }}
+        continue-on-error: true
+        uses: ./.github/actions/upload-diagnostics
+        with:
+          name: a5-model-${{ github.run_id }}-${{ github.run_attempt }}
+          path: outputs/a5-model
+          retention-days: 7

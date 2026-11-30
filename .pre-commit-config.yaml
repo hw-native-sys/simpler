@@ -96,11 +96,15 @@ repos:
     - repo: https://github.com/pre-commit/pre-commit-hooks
       rev: v4.6.0
       hooks:
-        # 750 kB so the harvested whole-network chip orchestration — one
-        # generated translation unit whose size is inherent to the 43-layer
-        # program — fits under the cap.
+        # Vendored kernel sources can contain a whole-network translation unit.
+        # Keep the standard limit for all other files, including binary artifacts.
         - id: check-added-large-files
           args: [--maxkb=750]
+          exclude: &vendored_kernel_sources '^(examples|tests/st)/(.*/)?kernels/vendor/.*\.(cpp|cc|cxx|h|hh|hpp|hxx|inc|ll)$'
+        - id: check-added-large-files
+          name: Check size of vendored kernel sources
+          files: *vendored_kernel_sources
+          args: [--maxkb=1024]
         - id: check-yaml
         - id: end-of-file-fixer
           exclude: ^3rdparty/|vendor/

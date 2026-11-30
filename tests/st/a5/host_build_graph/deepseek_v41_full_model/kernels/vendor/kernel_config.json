@@ -1,0 +1,5052 @@
+{
+  "orchestration": {
+    "function_name": "aicpu_orchestration_entry",
+    "source": "kernels/vendor/orchestration/l2_decode_fwd_dspark.cpp",
+    "signature": [
+      "IN",
+      "IN",
+      "INOUT",
+      "INOUT",
+      "OUT",
+      "IN",
+      "IN",
+      "IN",
+      "IN",
+      "OUT",
+      "OUT",
+      "OUT",
+      "OUT",
+      "OUT",
+      "OUT",
+      "OUT",
+      "OUT",
+      "OUT",
+      "IN",
+      "IN",
+      "IN",
+      "IN",
+      "IN",
+      "IN",
+      "IN",
+      "IN",
+      "IN",
+      "IN",
+      "OUT",
+      "IN",
+      "IN",
+      "IN",
+      "IN",
+      "IN",
+      "IN",
+      "IN",
+      "IN",
+      "IN",
+      "IN",
+      "IN",
+      "IN",
+      "IN",
+      "IN",
+      "IN",
+      "IN",
+      "IN",
+      "IN",
+      "IN",
+      "INOUT",
+      "INOUT",
+      "INOUT",
+      "INOUT",
+      "IN",
+      "IN",
+      "IN",
+      "IN",
+      "IN",
+      "IN",
+      "INOUT",
+      "IN",
+      "IN",
+      "IN",
+      "IN",
+      "IN",
+      "IN",
+      "IN",
+      "IN",
+      "IN",
+      "IN",
+      "IN",
+      "IN",
+      "IN",
+      "IN",
+      "IN",
+      "IN",
+      "IN",
+      "IN",
+      "IN",
+      "IN",
+      "IN",
+      "IN",
+      "IN",
+      "IN",
+      "IN",
+      "IN",
+      "IN",
+      "IN",
+      "IN",
+      "IN",
+      "IN",
+      "IN",
+      "IN",
+      "OUT",
+      "OUT",
+      "OUT",
+      "OUT",
+      "OUT",
+      "OUT",
+      "OUT",
+      "IN",
+      "IN",
+      "IN",
+      "OUT",
+      "OUT",
+      "OUT",
+      "OUT",
+      "OUT",
+      "IN",
+      "IN",
+      "IN",
+      "IN",
+      "IN",
+      "IN",
+      "IN",
+      "IN",
+      "IN",
+      "IN",
+      "IN",
+      "IN",
+      "IN",
+      "IN",
+      "IN",
+      "IN",
+      "IN",
+      "IN",
+      "IN",
+      "IN",
+      "IN",
+      "INOUT",
+      "IN",
+      "IN",
+      "IN",
+      "IN",
+      "IN",
+      "IN",
+      "IN",
+      "IN",
+      "IN",
+      "IN",
+      "IN",
+      "IN",
+      "IN",
+      "IN",
+      "IN",
+      "IN",
+      "IN",
+      "IN",
+      "OUT",
+      "IN",
+      "IN",
+      "IN",
+      "IN",
+      "IN",
+      "OUT",
+      "OUT",
+      "OUT",
+      "INOUT",
+      "INOUT",
+      "IN",
+      "IN",
+      "IN",
+      "IN",
+      "IN",
+      "IN",
+      "IN",
+      "IN"
+    ]
+  },
+  "incores": [
+    {
+      "func_id": 0,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/dspark_metadata.cpp",
+      "signature": [
+        "OUT",
+        "OUT",
+        "OUT",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "OUT",
+        "OUT",
+        "IN",
+        "OUT",
+        "OUT",
+        "OUT",
+        "IN",
+        "IN",
+        "OUT"
+      ],
+      "vpto_sources": [
+        "kernels/vendor/vpto/dspark_metadata/__pypto_vf_dspark_metadata_0.ll"
+      ]
+    },
+    {
+      "func_id": 1,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/pack_x_hc.cpp",
+      "signature": [
+        "OUT",
+        "IN",
+        "IN"
+      ]
+    },
+    {
+      "func_id": 2,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/initialize_balanced_routes.cpp",
+      "signature": [
+        "OUT"
+      ]
+    },
+    {
+      "func_id": 3,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/hc_collapse_norm.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "IN",
+        "INOUT"
+      ],
+      "vpto_sources": [
+        "kernels/vendor/vpto/hc_collapse_norm/__pypto_vf_hc_collapse_norm_0.ll",
+        "kernels/vendor/vpto/hc_collapse_norm/__pypto_vf_hc_collapse_norm_1.ll",
+        "kernels/vendor/vpto/hc_collapse_norm/__pypto_vf_hc_collapse_norm_2.ll",
+        "kernels/vendor/vpto/hc_collapse_norm/__pypto_vf_hc_collapse_norm_3.ll",
+        "kernels/vendor/vpto/hc_collapse_norm/__pypto_vf_hc_collapse_norm_4.ll",
+        "kernels/vendor/vpto/hc_collapse_norm/__pypto_vf_hc_collapse_norm_5.ll"
+      ]
+    },
+    {
+      "func_id": 4,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/hc_rms.cpp",
+      "signature": [
+        "INOUT",
+        "IN"
+      ]
+    },
+    {
+      "func_id": 5,
+      "core_type": "aic",
+      "source": "kernels/vendor/aic/hc_linear.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "INOUT"
+      ]
+    },
+    {
+      "func_id": 6,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/mhc_sinkhorn.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "INOUT",
+        "INOUT",
+        "INOUT"
+      ],
+      "vpto_sources": [
+        "kernels/vendor/vpto/mhc_sinkhorn/__pypto_vf_mhc_sinkhorn_0.ll"
+      ]
+    },
+    {
+      "func_id": 7,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/qkv_quant.cpp",
+      "signature": [
+        "IN",
+        "INOUT",
+        "INOUT"
+      ],
+      "vpto_sources": [
+        "kernels/vendor/vpto/qkv_quant/__pypto_vf_qkv_quant_0.ll"
+      ]
+    },
+    {
+      "func_id": 8,
+      "core_type": "aic",
+      "source": "kernels/vendor/aic/proj_q_a.cpp",
+      "signature": [
+        "IN",
+        "INOUT",
+        "IN",
+        "IN",
+        "IN"
+      ]
+    },
+    {
+      "func_id": 9,
+      "core_type": "aic",
+      "source": "kernels/vendor/aic/proj_q_a_0.cpp",
+      "signature": [
+        "IN",
+        "INOUT",
+        "IN",
+        "IN",
+        "IN"
+      ]
+    },
+    {
+      "func_id": 10,
+      "core_type": "aic",
+      "source": "kernels/vendor/aic/proj_q_a_1.cpp",
+      "signature": [
+        "IN",
+        "INOUT",
+        "IN",
+        "IN",
+        "IN"
+      ]
+    },
+    {
+      "func_id": 11,
+      "core_type": "aic",
+      "source": "kernels/vendor/aic/proj_q_a_2.cpp",
+      "signature": [
+        "IN",
+        "INOUT",
+        "IN",
+        "IN",
+        "IN"
+      ]
+    },
+    {
+      "func_id": 12,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/q_norm_quant.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "INOUT",
+        "INOUT",
+        "INOUT"
+      ],
+      "vpto_sources": [
+        "kernels/vendor/vpto/q_norm_quant/__pypto_vf_q_norm_quant_0.ll",
+        "kernels/vendor/vpto/q_norm_quant/__pypto_vf_q_norm_quant_1.ll",
+        "kernels/vendor/vpto/q_norm_quant/__pypto_vf_q_norm_quant_2.ll",
+        "kernels/vendor/vpto/q_norm_quant/__pypto_vf_q_norm_quant_3.ll",
+        "kernels/vendor/vpto/q_norm_quant/__pypto_vf_q_norm_quant_4.ll",
+        "kernels/vendor/vpto/q_norm_quant/__pypto_vf_q_norm_quant_5.ll",
+        "kernels/vendor/vpto/q_norm_quant/__pypto_vf_q_norm_quant_6.ll",
+        "kernels/vendor/vpto/q_norm_quant/__pypto_vf_q_norm_quant_7.ll",
+        "kernels/vendor/vpto/q_norm_quant/__pypto_vf_q_norm_quant_8.ll",
+        "kernels/vendor/vpto/q_norm_quant/__pypto_vf_q_norm_quant_9.ll",
+        "kernels/vendor/vpto/q_norm_quant/__pypto_vf_q_norm_quant_10.ll",
+        "kernels/vendor/vpto/q_norm_quant/__pypto_vf_q_norm_quant_11.ll",
+        "kernels/vendor/vpto/q_norm_quant/__pypto_vf_q_norm_quant_12.ll",
+        "kernels/vendor/vpto/q_norm_quant/__pypto_vf_q_norm_quant_13.ll",
+        "kernels/vendor/vpto/q_norm_quant/__pypto_vf_q_norm_quant_14.ll",
+        "kernels/vendor/vpto/q_norm_quant/__pypto_vf_q_norm_quant_15.ll",
+        "kernels/vendor/vpto/q_norm_quant/__pypto_vf_q_norm_quant_16.ll",
+        "kernels/vendor/vpto/q_norm_quant/__pypto_vf_q_norm_quant_17.ll",
+        "kernels/vendor/vpto/q_norm_quant/__pypto_vf_q_norm_quant_18.ll",
+        "kernels/vendor/vpto/q_norm_quant/__pypto_vf_q_norm_quant_19.ll",
+        "kernels/vendor/vpto/q_norm_quant/__pypto_vf_q_norm_quant_20.ll",
+        "kernels/vendor/vpto/q_norm_quant/__pypto_vf_q_norm_quant_21.ll"
+      ]
+    },
+    {
+      "func_id": 13,
+      "core_type": "aic",
+      "source": "kernels/vendor/aic/proj_q_b_aic.cpp",
+      "signature": [
+        "INOUT",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN"
+      ]
+    },
+    {
+      "func_id": 14,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/proj_q_b_aiv.cpp",
+      "signature": [
+        "INOUT",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN"
+      ],
+      "vpto_sources": [
+        "kernels/vendor/vpto/proj_q_b/__pypto_vf_proj_q_b_aiv_0.ll",
+        "kernels/vendor/vpto/proj_q_b/__pypto_vf_proj_q_b_aiv_1.ll",
+        "kernels/vendor/vpto/proj_q_b/__pypto_vf_proj_q_b_aiv_2.ll",
+        "kernels/vendor/vpto/proj_q_b/__pypto_vf_proj_q_b_aiv_3.ll",
+        "kernels/vendor/vpto/proj_q_b/__pypto_vf_proj_q_b_aiv_4.ll"
+      ]
+    },
+    {
+      "func_id": 15,
+      "core_type": "aic",
+      "source": "kernels/vendor/aic/proj_q_b_0_aic.cpp",
+      "signature": [
+        "INOUT",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN"
+      ]
+    },
+    {
+      "func_id": 16,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/proj_q_b_0_aiv.cpp",
+      "signature": [
+        "INOUT",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN"
+      ],
+      "vpto_sources": [
+        "kernels/vendor/vpto/proj_q_b_0/__pypto_vf_proj_q_b_0_aiv_0.ll",
+        "kernels/vendor/vpto/proj_q_b_0/__pypto_vf_proj_q_b_0_aiv_1.ll",
+        "kernels/vendor/vpto/proj_q_b_0/__pypto_vf_proj_q_b_0_aiv_2.ll",
+        "kernels/vendor/vpto/proj_q_b_0/__pypto_vf_proj_q_b_0_aiv_3.ll",
+        "kernels/vendor/vpto/proj_q_b_0/__pypto_vf_proj_q_b_0_aiv_4.ll"
+      ]
+    },
+    {
+      "func_id": 17,
+      "core_type": "aic",
+      "source": "kernels/vendor/aic/proj_q_b_1_aic.cpp",
+      "signature": [
+        "INOUT",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN"
+      ]
+    },
+    {
+      "func_id": 18,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/proj_q_b_1_aiv.cpp",
+      "signature": [
+        "INOUT",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN"
+      ],
+      "vpto_sources": [
+        "kernels/vendor/vpto/proj_q_b_1/__pypto_vf_proj_q_b_1_aiv_0.ll",
+        "kernels/vendor/vpto/proj_q_b_1/__pypto_vf_proj_q_b_1_aiv_1.ll",
+        "kernels/vendor/vpto/proj_q_b_1/__pypto_vf_proj_q_b_1_aiv_2.ll",
+        "kernels/vendor/vpto/proj_q_b_1/__pypto_vf_proj_q_b_1_aiv_3.ll",
+        "kernels/vendor/vpto/proj_q_b_1/__pypto_vf_proj_q_b_1_aiv_4.ll"
+      ]
+    },
+    {
+      "func_id": 19,
+      "core_type": "aic",
+      "source": "kernels/vendor/aic/proj_kv.cpp",
+      "signature": [
+        "INOUT",
+        "IN",
+        "IN",
+        "IN",
+        "IN"
+      ]
+    },
+    {
+      "func_id": 20,
+      "core_type": "aic",
+      "source": "kernels/vendor/aic/proj_kv_0.cpp",
+      "signature": [
+        "INOUT",
+        "IN",
+        "IN",
+        "IN",
+        "IN"
+      ]
+    },
+    {
+      "func_id": 21,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/norm_rope_publish.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "INOUT"
+      ],
+      "vpto_sources": [
+        "kernels/vendor/vpto/norm_rope_publish/__pypto_vf_norm_rope_publish_0.ll",
+        "kernels/vendor/vpto/norm_rope_publish/__pypto_vf_norm_rope_publish_1.ll",
+        "kernels/vendor/vpto/norm_rope_publish/__pypto_vf_norm_rope_publish_2.ll",
+        "kernels/vendor/vpto/norm_rope_publish/__pypto_vf_norm_rope_publish_3.ll",
+        "kernels/vendor/vpto/norm_rope_publish/__pypto_vf_norm_rope_publish_4.ll",
+        "kernels/vendor/vpto/norm_rope_publish/__pypto_vf_norm_rope_publish_5.ll",
+        "kernels/vendor/vpto/norm_rope_publish/__pypto_vf_norm_rope_publish_6.ll",
+        "kernels/vendor/vpto/norm_rope_publish/__pypto_vf_norm_rope_publish_7.ll",
+        "kernels/vendor/vpto/norm_rope_publish/__pypto_vf_norm_rope_publish_8.ll",
+        "kernels/vendor/vpto/norm_rope_publish/__pypto_vf_norm_rope_publish_9.ll",
+        "kernels/vendor/vpto/norm_rope_publish/__pypto_vf_norm_rope_publish_10.ll",
+        "kernels/vendor/vpto/norm_rope_publish/__pypto_vf_norm_rope_publish_11.ll",
+        "kernels/vendor/vpto/norm_rope_publish/__pypto_vf_norm_rope_publish_12.ll",
+        "kernels/vendor/vpto/norm_rope_publish/__pypto_vf_norm_rope_publish_13.ll",
+        "kernels/vendor/vpto/norm_rope_publish/__pypto_vf_norm_rope_publish_14.ll",
+        "kernels/vendor/vpto/norm_rope_publish/__pypto_vf_norm_rope_publish_15.ll",
+        "kernels/vendor/vpto/norm_rope_publish/__pypto_vf_norm_rope_publish_16.ll",
+        "kernels/vendor/vpto/norm_rope_publish/__pypto_vf_norm_rope_publish_17.ll",
+        "kernels/vendor/vpto/norm_rope_publish/__pypto_vf_norm_rope_publish_18.ll",
+        "kernels/vendor/vpto/norm_rope_publish/__pypto_vf_norm_rope_publish_19.ll",
+        "kernels/vendor/vpto/norm_rope_publish/__pypto_vf_norm_rope_publish_20.ll",
+        "kernels/vendor/vpto/norm_rope_publish/__pypto_vf_norm_rope_publish_21.ll",
+        "kernels/vendor/vpto/norm_rope_publish/__pypto_vf_norm_rope_publish_22.ll",
+        "kernels/vendor/vpto/norm_rope_publish/__pypto_vf_norm_rope_publish_23.ll",
+        "kernels/vendor/vpto/norm_rope_publish/__pypto_vf_norm_rope_publish_24.ll",
+        "kernels/vendor/vpto/norm_rope_publish/__pypto_vf_norm_rope_publish_25.ll",
+        "kernels/vendor/vpto/norm_rope_publish/__pypto_vf_norm_rope_publish_26.ll",
+        "kernels/vendor/vpto/norm_rope_publish/__pypto_vf_norm_rope_publish_27.ll",
+        "kernels/vendor/vpto/norm_rope_publish/__pypto_vf_norm_rope_publish_28.ll",
+        "kernels/vendor/vpto/norm_rope_publish/__pypto_vf_norm_rope_publish_29.ll",
+        "kernels/vendor/vpto/norm_rope_publish/__pypto_vf_norm_rope_publish_30.ll",
+        "kernels/vendor/vpto/norm_rope_publish/__pypto_vf_norm_rope_publish_31.ll",
+        "kernels/vendor/vpto/norm_rope_publish/__pypto_vf_norm_rope_publish_32.ll",
+        "kernels/vendor/vpto/norm_rope_publish/__pypto_vf_norm_rope_publish_33.ll",
+        "kernels/vendor/vpto/norm_rope_publish/__pypto_vf_norm_rope_publish_34.ll",
+        "kernels/vendor/vpto/norm_rope_publish/__pypto_vf_norm_rope_publish_35.ll",
+        "kernels/vendor/vpto/norm_rope_publish/__pypto_vf_norm_rope_publish_36.ll",
+        "kernels/vendor/vpto/norm_rope_publish/__pypto_vf_norm_rope_publish_37.ll",
+        "kernels/vendor/vpto/norm_rope_publish/__pypto_vf_norm_rope_publish_38.ll",
+        "kernels/vendor/vpto/norm_rope_publish/__pypto_vf_norm_rope_publish_39.ll"
+      ]
+    },
+    {
+      "func_id": 22,
+      "core_type": "aic",
+      "source": "kernels/vendor/aic/dspark_cube.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "INOUT"
+      ]
+    },
+    {
+      "func_id": 23,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/dspark_vector.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "INOUT"
+      ],
+      "vpto_sources": [
+        "kernels/vendor/vpto/dspark_group/__pypto_vf_dspark_vector_0.ll",
+        "kernels/vendor/vpto/dspark_group/__pypto_vf_dspark_vector_1.ll",
+        "kernels/vendor/vpto/dspark_group/__pypto_vf_dspark_vector_2.ll",
+        "kernels/vendor/vpto/dspark_group/__pypto_vf_dspark_vector_3.ll",
+        "kernels/vendor/vpto/dspark_group/__pypto_vf_dspark_vector_4.ll",
+        "kernels/vendor/vpto/dspark_group/__pypto_vf_dspark_vector_5.ll",
+        "kernels/vendor/vpto/dspark_group/__pypto_vf_dspark_vector_6.ll",
+        "kernels/vendor/vpto/dspark_group/__pypto_vf_dspark_vector_7.ll",
+        "kernels/vendor/vpto/dspark_group/__pypto_vf_dspark_vector_8.ll"
+      ]
+    },
+    {
+      "func_id": 24,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/quant_o_vf_pypto.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "INOUT",
+        "INOUT"
+      ],
+      "vpto_sources": [
+        "kernels/vendor/vpto/quant_o_vf_pypto/__pypto_vf_quant_o_vf_pypto_0.ll",
+        "kernels/vendor/vpto/quant_o_vf_pypto/__pypto_vf_quant_o_vf_pypto_1.ll",
+        "kernels/vendor/vpto/quant_o_vf_pypto/__pypto_vf_quant_o_vf_pypto_2.ll"
+      ]
+    },
+    {
+      "func_id": 25,
+      "core_type": "aic",
+      "source": "kernels/vendor/aic/proj_o_a_quant_aic.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "INOUT",
+        "INOUT"
+      ]
+    },
+    {
+      "func_id": 26,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/proj_o_a_quant_aiv.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "INOUT",
+        "INOUT"
+      ],
+      "vpto_sources": [
+        "kernels/vendor/vpto/proj_o_a_quant/__pypto_vf_proj_o_a_quant_aiv_0.ll"
+      ]
+    },
+    {
+      "func_id": 27,
+      "core_type": "aic",
+      "source": "kernels/vendor/aic/proj_o_b_hc_post_aic.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "INOUT"
+      ]
+    },
+    {
+      "func_id": 28,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/proj_o_b_hc_post_aiv.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "INOUT"
+      ],
+      "vpto_sources": [
+        "kernels/vendor/vpto/proj_o_b_hc_post/__pypto_vf_proj_o_b_hc_post_aiv_0.ll",
+        "kernels/vendor/vpto/proj_o_b_hc_post/__pypto_vf_proj_o_b_hc_post_aiv_1.ll",
+        "kernels/vendor/vpto/proj_o_b_hc_post/__pypto_vf_proj_o_b_hc_post_aiv_2.ll",
+        "kernels/vendor/vpto/proj_o_b_hc_post/__pypto_vf_proj_o_b_hc_post_aiv_3.ll",
+        "kernels/vendor/vpto/proj_o_b_hc_post/__pypto_vf_proj_o_b_hc_post_aiv_4.ll",
+        "kernels/vendor/vpto/proj_o_b_hc_post/__pypto_vf_proj_o_b_hc_post_aiv_5.ll"
+      ]
+    },
+    {
+      "func_id": 29,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/hc_collapse_norm_0.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "IN",
+        "INOUT",
+        "INOUT",
+        "INOUT"
+      ],
+      "vpto_sources": [
+        "kernels/vendor/vpto/hc_collapse_norm_0/__pypto_vf_hc_collapse_norm_0_0.ll",
+        "kernels/vendor/vpto/hc_collapse_norm_0/__pypto_vf_hc_collapse_norm_0_1.ll",
+        "kernels/vendor/vpto/hc_collapse_norm_0/__pypto_vf_hc_collapse_norm_0_2.ll",
+        "kernels/vendor/vpto/hc_collapse_norm_0/__pypto_vf_hc_collapse_norm_0_3.ll",
+        "kernels/vendor/vpto/hc_collapse_norm_0/__pypto_vf_hc_collapse_norm_0_4.ll",
+        "kernels/vendor/vpto/hc_collapse_norm_0/__pypto_vf_hc_collapse_norm_0_5.ll"
+      ]
+    },
+    {
+      "func_id": 30,
+      "core_type": "aic",
+      "source": "kernels/vendor/aic/hc_linear_0.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "INOUT"
+      ]
+    },
+    {
+      "func_id": 31,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/mhc_sinkhorn_0.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "INOUT",
+        "INOUT",
+        "INOUT"
+      ],
+      "vpto_sources": [
+        "kernels/vendor/vpto/mhc_sinkhorn_0/__pypto_vf_mhc_sinkhorn_0_0.ll"
+      ]
+    },
+    {
+      "func_id": 32,
+      "core_type": "aic",
+      "source": "kernels/vendor/aic/gate_project.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "INOUT"
+      ]
+    },
+    {
+      "func_id": 33,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/_gate_select_routes_block.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "INOUT",
+        "INOUT"
+      ],
+      "vpto_sources": [
+        "kernels/vendor/vpto/_gate_select_routes_block/__pypto_vf__gate_select_routes_block_0.ll",
+        "kernels/vendor/vpto/_gate_select_routes_block/__pypto_vf__gate_select_routes_block_1.ll"
+      ]
+    },
+    {
+      "func_id": 34,
+      "core_type": "aiv",
+      "external": true,
+      "source": "kernels/vendor/moe_fused/draft_publish.cpp",
+      "signature": [
+        "IN",
+        "INOUT",
+        "INOUT"
+      ],
+      "extra_include_dirs": [
+        "kernels/vendor/external",
+        "$PTO_ISA",
+        "$CANN_ARCH/asc",
+        "$CANN_ARCH/asc/include",
+        "$CANN_ARCH/include"
+      ]
+    },
+    {
+      "func_id": 35,
+      "core_type": "aic",
+      "external": true,
+      "source": "kernels/vendor/moe_fused/draft_decode.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "INOUT",
+        "INOUT",
+        "IN",
+        "IN",
+        "IN",
+        "INOUT"
+      ],
+      "extra_include_dirs": [
+        "kernels/vendor/external",
+        "$PTO_ISA",
+        "$CANN_ARCH/asc",
+        "$CANN_ARCH/asc/include",
+        "$CANN_ARCH/include"
+      ]
+    },
+    {
+      "func_id": 36,
+      "core_type": "aiv",
+      "external": true,
+      "source": "kernels/vendor/moe_fused/draft_decode.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "INOUT",
+        "INOUT",
+        "IN",
+        "IN",
+        "IN",
+        "INOUT"
+      ],
+      "extra_include_dirs": [
+        "kernels/vendor/external",
+        "$PTO_ISA",
+        "$CANN_ARCH/asc",
+        "$CANN_ARCH/asc/include",
+        "$CANN_ARCH/include"
+      ]
+    },
+    {
+      "func_id": 37,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/hc_collapse_norm_1.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "IN",
+        "OUT",
+        "OUT"
+      ],
+      "vpto_sources": [
+        "kernels/vendor/vpto/hc_collapse_norm_1/__pypto_vf_hc_collapse_norm_1_0.ll",
+        "kernels/vendor/vpto/hc_collapse_norm_1/__pypto_vf_hc_collapse_norm_1_1.ll",
+        "kernels/vendor/vpto/hc_collapse_norm_1/__pypto_vf_hc_collapse_norm_1_2.ll",
+        "kernels/vendor/vpto/hc_collapse_norm_1/__pypto_vf_hc_collapse_norm_1_3.ll",
+        "kernels/vendor/vpto/hc_collapse_norm_1/__pypto_vf_hc_collapse_norm_1_4.ll",
+        "kernels/vendor/vpto/hc_collapse_norm_1/__pypto_vf_hc_collapse_norm_1_5.ll"
+      ]
+    },
+    {
+      "func_id": 38,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/lm_head_select_rows.cpp",
+      "signature": [
+        "OUT",
+        "IN",
+        "IN"
+      ]
+    },
+    {
+      "func_id": 39,
+      "core_type": "aic",
+      "source": "kernels/vendor/aic/lm_head_matmul_aic.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "OUT"
+      ]
+    },
+    {
+      "func_id": 40,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/lm_head_matmul_aiv.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "OUT"
+      ]
+    },
+    {
+      "func_id": 41,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/markov_sampling_mode.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "OUT",
+        "OUT",
+        "OUT"
+      ]
+    },
+    {
+      "func_id": 42,
+      "core_type": "aic",
+      "source": "kernels/vendor/aic/_markov_proposal_cube.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "OUT",
+        "OUT",
+        "IN",
+        "OUT",
+        "OUT",
+        "OUT",
+        "OUT",
+        "OUT",
+        "OUT",
+        "OUT",
+        "OUT",
+        "OUT",
+        "OUT",
+        "OUT",
+        "INOUT",
+        "IN",
+        "IN"
+      ]
+    },
+    {
+      "func_id": 43,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/_markov_proposal_vector.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "OUT",
+        "OUT",
+        "IN",
+        "OUT",
+        "OUT",
+        "OUT",
+        "OUT",
+        "OUT",
+        "OUT",
+        "OUT",
+        "OUT",
+        "OUT",
+        "OUT",
+        "OUT",
+        "INOUT",
+        "IN",
+        "IN"
+      ],
+      "vpto_sources": [
+        "kernels/vendor/vpto/_markov_proposal_group/__pypto_vf__markov_proposal_vector_0.ll",
+        "kernels/vendor/vpto/_markov_proposal_group/__pypto_vf__markov_proposal_vector_1.ll",
+        "kernels/vendor/vpto/_markov_proposal_group/__pypto_vf__markov_proposal_vector_2.ll",
+        "kernels/vendor/vpto/_markov_proposal_group/__pypto_vf__markov_proposal_vector_3.ll",
+        "kernels/vendor/vpto/_markov_proposal_group/__pypto_vf__markov_proposal_vector_4.ll",
+        "kernels/vendor/vpto/_markov_proposal_group/__pypto_vf__markov_proposal_vector_5.ll",
+        "kernels/vendor/vpto/_markov_proposal_group/__pypto_vf__markov_proposal_vector_6.ll",
+        "kernels/vendor/vpto/_markov_proposal_group/__pypto_vf__markov_proposal_vector_7.ll",
+        "kernels/vendor/vpto/_markov_proposal_group/__pypto_vf__markov_proposal_vector_8.ll"
+      ]
+    },
+    {
+      "func_id": 44,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/decode_prepare.cpp",
+      "signature": [
+        "IN",
+        "OUT",
+        "OUT",
+        "OUT",
+        "IN",
+        "INOUT",
+        "IN",
+        "IN",
+        "INOUT",
+        "OUT",
+        "OUT",
+        "OUT",
+        "OUT",
+        "OUT",
+        "OUT",
+        "IN",
+        "IN",
+        "IN",
+        "OUT",
+        "OUT",
+        "OUT",
+        "OUT"
+      ]
+    },
+    {
+      "func_id": 45,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/dspark_engram_hash.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "OUT"
+      ]
+    },
+    {
+      "func_id": 46,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/v41_rope_rows.cpp",
+      "signature": [
+        "OUT",
+        "OUT",
+        "IN",
+        "IN",
+        "IN"
+      ]
+    },
+    {
+      "func_id": 47,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/v41_rope_rows_1.cpp",
+      "signature": [
+        "OUT",
+        "OUT",
+        "IN",
+        "IN",
+        "IN"
+      ]
+    },
+    {
+      "func_id": 48,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/prepare_compressed_lens.cpp",
+      "signature": [
+        "IN",
+        "OUT"
+      ]
+    },
+    {
+      "func_id": 49,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/initialize_balanced_routes_0.cpp",
+      "signature": [
+        "OUT"
+      ]
+    },
+    {
+      "func_id": 50,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/engram_lookup.cpp",
+      "signature": [
+        "IN",
+        "INOUT",
+        "IN",
+        "IN"
+      ]
+    },
+    {
+      "func_id": 51,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/engram_quant.cpp",
+      "signature": [
+        "IN",
+        "INOUT",
+        "INOUT"
+      ],
+      "vpto_sources": [
+        "kernels/vendor/vpto/engram_quant/__pypto_vf_engram_quant_0.ll"
+      ]
+    },
+    {
+      "func_id": 52,
+      "core_type": "aic",
+      "source": "kernels/vendor/aic/engram_proj.cpp",
+      "signature": [
+        "INOUT",
+        "IN",
+        "IN",
+        "IN",
+        "IN"
+      ]
+    },
+    {
+      "func_id": 53,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/engram_gate.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "IN",
+        "INOUT"
+      ],
+      "vpto_sources": [
+        "kernels/vendor/vpto/engram_gate/__pypto_vf_engram_gate_0.ll"
+      ]
+    },
+    {
+      "func_id": 54,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/hc_collapse_norm_2.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "IN",
+        "INOUT"
+      ],
+      "vpto_sources": [
+        "kernels/vendor/vpto/hc_collapse_norm_2/__pypto_vf_hc_collapse_norm_2_0.ll",
+        "kernels/vendor/vpto/hc_collapse_norm_2/__pypto_vf_hc_collapse_norm_2_1.ll",
+        "kernels/vendor/vpto/hc_collapse_norm_2/__pypto_vf_hc_collapse_norm_2_2.ll",
+        "kernels/vendor/vpto/hc_collapse_norm_2/__pypto_vf_hc_collapse_norm_2_3.ll",
+        "kernels/vendor/vpto/hc_collapse_norm_2/__pypto_vf_hc_collapse_norm_2_4.ll",
+        "kernels/vendor/vpto/hc_collapse_norm_2/__pypto_vf_hc_collapse_norm_2_5.ll"
+      ]
+    },
+    {
+      "func_id": 55,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/mhc_sinkhorn_1.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "INOUT",
+        "INOUT",
+        "INOUT"
+      ],
+      "vpto_sources": [
+        "kernels/vendor/vpto/mhc_sinkhorn_1/__pypto_vf_mhc_sinkhorn_1_0.ll"
+      ]
+    },
+    {
+      "func_id": 56,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/qkv_quant_0.cpp",
+      "signature": [
+        "IN",
+        "INOUT",
+        "INOUT"
+      ],
+      "vpto_sources": [
+        "kernels/vendor/vpto/qkv_quant_0/__pypto_vf_qkv_quant_0_0.ll"
+      ]
+    },
+    {
+      "func_id": 57,
+      "core_type": "aic",
+      "source": "kernels/vendor/aic/proj_q_a_3.cpp",
+      "signature": [
+        "IN",
+        "INOUT",
+        "IN",
+        "IN",
+        "IN"
+      ]
+    },
+    {
+      "func_id": 58,
+      "core_type": "aic",
+      "source": "kernels/vendor/aic/proj_q_a_4.cpp",
+      "signature": [
+        "IN",
+        "INOUT",
+        "IN",
+        "IN",
+        "IN"
+      ]
+    },
+    {
+      "func_id": 59,
+      "core_type": "aic",
+      "source": "kernels/vendor/aic/proj_q_a_5.cpp",
+      "signature": [
+        "IN",
+        "INOUT",
+        "IN",
+        "IN",
+        "IN"
+      ]
+    },
+    {
+      "func_id": 60,
+      "core_type": "aic",
+      "source": "kernels/vendor/aic/proj_q_a_6.cpp",
+      "signature": [
+        "IN",
+        "INOUT",
+        "IN",
+        "IN",
+        "IN"
+      ]
+    },
+    {
+      "func_id": 61,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/q_norm_quant_0.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "INOUT",
+        "INOUT",
+        "INOUT"
+      ],
+      "vpto_sources": [
+        "kernels/vendor/vpto/q_norm_quant_0/__pypto_vf_q_norm_quant_0_0.ll",
+        "kernels/vendor/vpto/q_norm_quant_0/__pypto_vf_q_norm_quant_0_1.ll",
+        "kernels/vendor/vpto/q_norm_quant_0/__pypto_vf_q_norm_quant_0_2.ll",
+        "kernels/vendor/vpto/q_norm_quant_0/__pypto_vf_q_norm_quant_0_3.ll",
+        "kernels/vendor/vpto/q_norm_quant_0/__pypto_vf_q_norm_quant_0_4.ll",
+        "kernels/vendor/vpto/q_norm_quant_0/__pypto_vf_q_norm_quant_0_5.ll",
+        "kernels/vendor/vpto/q_norm_quant_0/__pypto_vf_q_norm_quant_0_6.ll",
+        "kernels/vendor/vpto/q_norm_quant_0/__pypto_vf_q_norm_quant_0_7.ll",
+        "kernels/vendor/vpto/q_norm_quant_0/__pypto_vf_q_norm_quant_0_8.ll",
+        "kernels/vendor/vpto/q_norm_quant_0/__pypto_vf_q_norm_quant_0_9.ll",
+        "kernels/vendor/vpto/q_norm_quant_0/__pypto_vf_q_norm_quant_0_10.ll",
+        "kernels/vendor/vpto/q_norm_quant_0/__pypto_vf_q_norm_quant_0_11.ll",
+        "kernels/vendor/vpto/q_norm_quant_0/__pypto_vf_q_norm_quant_0_12.ll",
+        "kernels/vendor/vpto/q_norm_quant_0/__pypto_vf_q_norm_quant_0_13.ll",
+        "kernels/vendor/vpto/q_norm_quant_0/__pypto_vf_q_norm_quant_0_14.ll",
+        "kernels/vendor/vpto/q_norm_quant_0/__pypto_vf_q_norm_quant_0_15.ll",
+        "kernels/vendor/vpto/q_norm_quant_0/__pypto_vf_q_norm_quant_0_16.ll",
+        "kernels/vendor/vpto/q_norm_quant_0/__pypto_vf_q_norm_quant_0_17.ll",
+        "kernels/vendor/vpto/q_norm_quant_0/__pypto_vf_q_norm_quant_0_18.ll",
+        "kernels/vendor/vpto/q_norm_quant_0/__pypto_vf_q_norm_quant_0_19.ll",
+        "kernels/vendor/vpto/q_norm_quant_0/__pypto_vf_q_norm_quant_0_20.ll",
+        "kernels/vendor/vpto/q_norm_quant_0/__pypto_vf_q_norm_quant_0_21.ll"
+      ]
+    },
+    {
+      "func_id": 62,
+      "core_type": "aic",
+      "source": "kernels/vendor/aic/proj_q_b_2_aic.cpp",
+      "signature": [
+        "INOUT",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN"
+      ]
+    },
+    {
+      "func_id": 63,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/proj_q_b_2_aiv.cpp",
+      "signature": [
+        "INOUT",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN"
+      ],
+      "vpto_sources": [
+        "kernels/vendor/vpto/proj_q_b_2/__pypto_vf_proj_q_b_2_aiv_0.ll",
+        "kernels/vendor/vpto/proj_q_b_2/__pypto_vf_proj_q_b_2_aiv_1.ll",
+        "kernels/vendor/vpto/proj_q_b_2/__pypto_vf_proj_q_b_2_aiv_2.ll",
+        "kernels/vendor/vpto/proj_q_b_2/__pypto_vf_proj_q_b_2_aiv_3.ll",
+        "kernels/vendor/vpto/proj_q_b_2/__pypto_vf_proj_q_b_2_aiv_4.ll"
+      ]
+    },
+    {
+      "func_id": 64,
+      "core_type": "aic",
+      "source": "kernels/vendor/aic/proj_q_b_3_aic.cpp",
+      "signature": [
+        "INOUT",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN"
+      ]
+    },
+    {
+      "func_id": 65,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/proj_q_b_3_aiv.cpp",
+      "signature": [
+        "INOUT",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN"
+      ],
+      "vpto_sources": [
+        "kernels/vendor/vpto/proj_q_b_3/__pypto_vf_proj_q_b_3_aiv_0.ll",
+        "kernels/vendor/vpto/proj_q_b_3/__pypto_vf_proj_q_b_3_aiv_1.ll",
+        "kernels/vendor/vpto/proj_q_b_3/__pypto_vf_proj_q_b_3_aiv_2.ll",
+        "kernels/vendor/vpto/proj_q_b_3/__pypto_vf_proj_q_b_3_aiv_3.ll",
+        "kernels/vendor/vpto/proj_q_b_3/__pypto_vf_proj_q_b_3_aiv_4.ll"
+      ]
+    },
+    {
+      "func_id": 66,
+      "core_type": "aic",
+      "source": "kernels/vendor/aic/proj_q_b_4_aic.cpp",
+      "signature": [
+        "INOUT",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN"
+      ]
+    },
+    {
+      "func_id": 67,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/proj_q_b_4_aiv.cpp",
+      "signature": [
+        "INOUT",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN"
+      ],
+      "vpto_sources": [
+        "kernels/vendor/vpto/proj_q_b_4/__pypto_vf_proj_q_b_4_aiv_0.ll",
+        "kernels/vendor/vpto/proj_q_b_4/__pypto_vf_proj_q_b_4_aiv_1.ll",
+        "kernels/vendor/vpto/proj_q_b_4/__pypto_vf_proj_q_b_4_aiv_2.ll",
+        "kernels/vendor/vpto/proj_q_b_4/__pypto_vf_proj_q_b_4_aiv_3.ll",
+        "kernels/vendor/vpto/proj_q_b_4/__pypto_vf_proj_q_b_4_aiv_4.ll"
+      ]
+    },
+    {
+      "func_id": 68,
+      "core_type": "aic",
+      "source": "kernels/vendor/aic/proj_kv_1.cpp",
+      "signature": [
+        "INOUT",
+        "IN",
+        "IN",
+        "IN",
+        "IN"
+      ]
+    },
+    {
+      "func_id": 69,
+      "core_type": "aic",
+      "source": "kernels/vendor/aic/proj_kv_2.cpp",
+      "signature": [
+        "INOUT",
+        "IN",
+        "IN",
+        "IN",
+        "IN"
+      ]
+    },
+    {
+      "func_id": 70,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/norm_rope_publish__2.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "INOUT"
+      ],
+      "vpto_sources": [
+        "kernels/vendor/vpto/norm_rope_publish__2/__pypto_vf_norm_rope_publish__2_0.ll",
+        "kernels/vendor/vpto/norm_rope_publish__2/__pypto_vf_norm_rope_publish__2_1.ll",
+        "kernels/vendor/vpto/norm_rope_publish__2/__pypto_vf_norm_rope_publish__2_2.ll",
+        "kernels/vendor/vpto/norm_rope_publish__2/__pypto_vf_norm_rope_publish__2_3.ll",
+        "kernels/vendor/vpto/norm_rope_publish__2/__pypto_vf_norm_rope_publish__2_4.ll",
+        "kernels/vendor/vpto/norm_rope_publish__2/__pypto_vf_norm_rope_publish__2_5.ll",
+        "kernels/vendor/vpto/norm_rope_publish__2/__pypto_vf_norm_rope_publish__2_6.ll",
+        "kernels/vendor/vpto/norm_rope_publish__2/__pypto_vf_norm_rope_publish__2_7.ll",
+        "kernels/vendor/vpto/norm_rope_publish__2/__pypto_vf_norm_rope_publish__2_8.ll",
+        "kernels/vendor/vpto/norm_rope_publish__2/__pypto_vf_norm_rope_publish__2_9.ll",
+        "kernels/vendor/vpto/norm_rope_publish__2/__pypto_vf_norm_rope_publish__2_10.ll",
+        "kernels/vendor/vpto/norm_rope_publish__2/__pypto_vf_norm_rope_publish__2_11.ll",
+        "kernels/vendor/vpto/norm_rope_publish__2/__pypto_vf_norm_rope_publish__2_12.ll",
+        "kernels/vendor/vpto/norm_rope_publish__2/__pypto_vf_norm_rope_publish__2_13.ll",
+        "kernels/vendor/vpto/norm_rope_publish__2/__pypto_vf_norm_rope_publish__2_14.ll",
+        "kernels/vendor/vpto/norm_rope_publish__2/__pypto_vf_norm_rope_publish__2_15.ll",
+        "kernels/vendor/vpto/norm_rope_publish__2/__pypto_vf_norm_rope_publish__2_16.ll",
+        "kernels/vendor/vpto/norm_rope_publish__2/__pypto_vf_norm_rope_publish__2_17.ll",
+        "kernels/vendor/vpto/norm_rope_publish__2/__pypto_vf_norm_rope_publish__2_18.ll",
+        "kernels/vendor/vpto/norm_rope_publish__2/__pypto_vf_norm_rope_publish__2_19.ll",
+        "kernels/vendor/vpto/norm_rope_publish__2/__pypto_vf_norm_rope_publish__2_20.ll",
+        "kernels/vendor/vpto/norm_rope_publish__2/__pypto_vf_norm_rope_publish__2_21.ll",
+        "kernels/vendor/vpto/norm_rope_publish__2/__pypto_vf_norm_rope_publish__2_22.ll",
+        "kernels/vendor/vpto/norm_rope_publish__2/__pypto_vf_norm_rope_publish__2_23.ll",
+        "kernels/vendor/vpto/norm_rope_publish__2/__pypto_vf_norm_rope_publish__2_24.ll",
+        "kernels/vendor/vpto/norm_rope_publish__2/__pypto_vf_norm_rope_publish__2_25.ll",
+        "kernels/vendor/vpto/norm_rope_publish__2/__pypto_vf_norm_rope_publish__2_26.ll",
+        "kernels/vendor/vpto/norm_rope_publish__2/__pypto_vf_norm_rope_publish__2_27.ll",
+        "kernels/vendor/vpto/norm_rope_publish__2/__pypto_vf_norm_rope_publish__2_28.ll",
+        "kernels/vendor/vpto/norm_rope_publish__2/__pypto_vf_norm_rope_publish__2_29.ll",
+        "kernels/vendor/vpto/norm_rope_publish__2/__pypto_vf_norm_rope_publish__2_30.ll",
+        "kernels/vendor/vpto/norm_rope_publish__2/__pypto_vf_norm_rope_publish__2_31.ll",
+        "kernels/vendor/vpto/norm_rope_publish__2/__pypto_vf_norm_rope_publish__2_32.ll",
+        "kernels/vendor/vpto/norm_rope_publish__2/__pypto_vf_norm_rope_publish__2_33.ll",
+        "kernels/vendor/vpto/norm_rope_publish__2/__pypto_vf_norm_rope_publish__2_34.ll",
+        "kernels/vendor/vpto/norm_rope_publish__2/__pypto_vf_norm_rope_publish__2_35.ll",
+        "kernels/vendor/vpto/norm_rope_publish__2/__pypto_vf_norm_rope_publish__2_36.ll",
+        "kernels/vendor/vpto/norm_rope_publish__2/__pypto_vf_norm_rope_publish__2_37.ll",
+        "kernels/vendor/vpto/norm_rope_publish__2/__pypto_vf_norm_rope_publish__2_38.ll",
+        "kernels/vendor/vpto/norm_rope_publish__2/__pypto_vf_norm_rope_publish__2_39.ll"
+      ]
+    },
+    {
+      "func_id": 71,
+      "core_type": "aic",
+      "source": "kernels/vendor/aic/_sparse_swa_cube.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "INOUT"
+      ]
+    },
+    {
+      "func_id": 72,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/_sparse_swa_vector.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "INOUT"
+      ],
+      "vpto_sources": [
+        "kernels/vendor/vpto/_sparse_swa_group/__pypto_vf__sparse_swa_vector_0.ll",
+        "kernels/vendor/vpto/_sparse_swa_group/__pypto_vf__sparse_swa_vector_1.ll",
+        "kernels/vendor/vpto/_sparse_swa_group/__pypto_vf__sparse_swa_vector_2.ll",
+        "kernels/vendor/vpto/_sparse_swa_group/__pypto_vf__sparse_swa_vector_3.ll",
+        "kernels/vendor/vpto/_sparse_swa_group/__pypto_vf__sparse_swa_vector_4.ll",
+        "kernels/vendor/vpto/_sparse_swa_group/__pypto_vf__sparse_swa_vector_5.ll",
+        "kernels/vendor/vpto/_sparse_swa_group/__pypto_vf__sparse_swa_vector_6.ll",
+        "kernels/vendor/vpto/_sparse_swa_group/__pypto_vf__sparse_swa_vector_7.ll",
+        "kernels/vendor/vpto/_sparse_swa_group/__pypto_vf__sparse_swa_vector_8.ll",
+        "kernels/vendor/vpto/_sparse_swa_group/__pypto_vf__sparse_swa_vector_9.ll"
+      ]
+    },
+    {
+      "func_id": 73,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/quant_o_vf_pypto_0.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "INOUT",
+        "INOUT"
+      ],
+      "vpto_sources": [
+        "kernels/vendor/vpto/quant_o_vf_pypto_0/__pypto_vf_quant_o_vf_pypto_0_0.ll",
+        "kernels/vendor/vpto/quant_o_vf_pypto_0/__pypto_vf_quant_o_vf_pypto_0_1.ll",
+        "kernels/vendor/vpto/quant_o_vf_pypto_0/__pypto_vf_quant_o_vf_pypto_0_2.ll"
+      ]
+    },
+    {
+      "func_id": 74,
+      "core_type": "aic",
+      "source": "kernels/vendor/aic/proj_o_a_quant_0_aic.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "INOUT",
+        "INOUT"
+      ]
+    },
+    {
+      "func_id": 75,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/proj_o_a_quant_0_aiv.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "INOUT",
+        "INOUT"
+      ],
+      "vpto_sources": [
+        "kernels/vendor/vpto/proj_o_a_quant_0/__pypto_vf_proj_o_a_quant_0_aiv_0.ll"
+      ]
+    },
+    {
+      "func_id": 76,
+      "core_type": "aic",
+      "source": "kernels/vendor/aic/proj_o_b_hc_post_0_aic.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "INOUT"
+      ]
+    },
+    {
+      "func_id": 77,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/proj_o_b_hc_post_0_aiv.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "INOUT"
+      ],
+      "vpto_sources": [
+        "kernels/vendor/vpto/proj_o_b_hc_post_0/__pypto_vf_proj_o_b_hc_post_0_aiv_0.ll",
+        "kernels/vendor/vpto/proj_o_b_hc_post_0/__pypto_vf_proj_o_b_hc_post_0_aiv_1.ll",
+        "kernels/vendor/vpto/proj_o_b_hc_post_0/__pypto_vf_proj_o_b_hc_post_0_aiv_2.ll",
+        "kernels/vendor/vpto/proj_o_b_hc_post_0/__pypto_vf_proj_o_b_hc_post_0_aiv_3.ll",
+        "kernels/vendor/vpto/proj_o_b_hc_post_0/__pypto_vf_proj_o_b_hc_post_0_aiv_4.ll",
+        "kernels/vendor/vpto/proj_o_b_hc_post_0/__pypto_vf_proj_o_b_hc_post_0_aiv_5.ll"
+      ]
+    },
+    {
+      "func_id": 78,
+      "core_type": "aiv",
+      "external": true,
+      "source": "kernels/vendor/external/lightning_indexer.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "INOUT"
+      ],
+      "extra_include_dirs": [
+        "$PTO_ISA",
+        "$CANN_ARCH/asc",
+        "$CANN_ARCH/asc/include",
+        "$CANN_ARCH/asc/include/basic_api",
+        "$CANN_ARCH/include"
+      ]
+    },
+    {
+      "func_id": 79,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/hc_collapse_norm_3.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "IN",
+        "INOUT"
+      ],
+      "vpto_sources": [
+        "kernels/vendor/vpto/hc_collapse_norm_3/__pypto_vf_hc_collapse_norm_3_0.ll",
+        "kernels/vendor/vpto/hc_collapse_norm_3/__pypto_vf_hc_collapse_norm_3_1.ll",
+        "kernels/vendor/vpto/hc_collapse_norm_3/__pypto_vf_hc_collapse_norm_3_2.ll",
+        "kernels/vendor/vpto/hc_collapse_norm_3/__pypto_vf_hc_collapse_norm_3_3.ll",
+        "kernels/vendor/vpto/hc_collapse_norm_3/__pypto_vf_hc_collapse_norm_3_4.ll",
+        "kernels/vendor/vpto/hc_collapse_norm_3/__pypto_vf_hc_collapse_norm_3_5.ll"
+      ]
+    },
+    {
+      "func_id": 80,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/mhc_sinkhorn_2.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "INOUT",
+        "INOUT",
+        "INOUT"
+      ],
+      "vpto_sources": [
+        "kernels/vendor/vpto/mhc_sinkhorn_2/__pypto_vf_mhc_sinkhorn_2_0.ll"
+      ]
+    },
+    {
+      "func_id": 81,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/qkv_quant_1.cpp",
+      "signature": [
+        "IN",
+        "INOUT",
+        "INOUT"
+      ],
+      "vpto_sources": [
+        "kernels/vendor/vpto/qkv_quant_1/__pypto_vf_qkv_quant_1_0.ll"
+      ]
+    },
+    {
+      "func_id": 82,
+      "core_type": "aic",
+      "source": "kernels/vendor/aic/proj_q_a_7.cpp",
+      "signature": [
+        "IN",
+        "INOUT",
+        "IN",
+        "IN",
+        "IN"
+      ]
+    },
+    {
+      "func_id": 83,
+      "core_type": "aic",
+      "source": "kernels/vendor/aic/proj_q_a_8.cpp",
+      "signature": [
+        "IN",
+        "INOUT",
+        "IN",
+        "IN",
+        "IN"
+      ]
+    },
+    {
+      "func_id": 84,
+      "core_type": "aic",
+      "source": "kernels/vendor/aic/proj_q_a_9.cpp",
+      "signature": [
+        "IN",
+        "INOUT",
+        "IN",
+        "IN",
+        "IN"
+      ]
+    },
+    {
+      "func_id": 85,
+      "core_type": "aic",
+      "source": "kernels/vendor/aic/proj_q_a_10.cpp",
+      "signature": [
+        "IN",
+        "INOUT",
+        "IN",
+        "IN",
+        "IN"
+      ]
+    },
+    {
+      "func_id": 86,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/q_norm_quant_1.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "INOUT",
+        "INOUT",
+        "INOUT"
+      ],
+      "vpto_sources": [
+        "kernels/vendor/vpto/q_norm_quant_1/__pypto_vf_q_norm_quant_1_0.ll",
+        "kernels/vendor/vpto/q_norm_quant_1/__pypto_vf_q_norm_quant_1_1.ll",
+        "kernels/vendor/vpto/q_norm_quant_1/__pypto_vf_q_norm_quant_1_2.ll",
+        "kernels/vendor/vpto/q_norm_quant_1/__pypto_vf_q_norm_quant_1_3.ll",
+        "kernels/vendor/vpto/q_norm_quant_1/__pypto_vf_q_norm_quant_1_4.ll",
+        "kernels/vendor/vpto/q_norm_quant_1/__pypto_vf_q_norm_quant_1_5.ll",
+        "kernels/vendor/vpto/q_norm_quant_1/__pypto_vf_q_norm_quant_1_6.ll",
+        "kernels/vendor/vpto/q_norm_quant_1/__pypto_vf_q_norm_quant_1_7.ll",
+        "kernels/vendor/vpto/q_norm_quant_1/__pypto_vf_q_norm_quant_1_8.ll",
+        "kernels/vendor/vpto/q_norm_quant_1/__pypto_vf_q_norm_quant_1_9.ll",
+        "kernels/vendor/vpto/q_norm_quant_1/__pypto_vf_q_norm_quant_1_10.ll",
+        "kernels/vendor/vpto/q_norm_quant_1/__pypto_vf_q_norm_quant_1_11.ll",
+        "kernels/vendor/vpto/q_norm_quant_1/__pypto_vf_q_norm_quant_1_12.ll",
+        "kernels/vendor/vpto/q_norm_quant_1/__pypto_vf_q_norm_quant_1_13.ll",
+        "kernels/vendor/vpto/q_norm_quant_1/__pypto_vf_q_norm_quant_1_14.ll",
+        "kernels/vendor/vpto/q_norm_quant_1/__pypto_vf_q_norm_quant_1_15.ll",
+        "kernels/vendor/vpto/q_norm_quant_1/__pypto_vf_q_norm_quant_1_16.ll",
+        "kernels/vendor/vpto/q_norm_quant_1/__pypto_vf_q_norm_quant_1_17.ll",
+        "kernels/vendor/vpto/q_norm_quant_1/__pypto_vf_q_norm_quant_1_18.ll",
+        "kernels/vendor/vpto/q_norm_quant_1/__pypto_vf_q_norm_quant_1_19.ll",
+        "kernels/vendor/vpto/q_norm_quant_1/__pypto_vf_q_norm_quant_1_20.ll",
+        "kernels/vendor/vpto/q_norm_quant_1/__pypto_vf_q_norm_quant_1_21.ll"
+      ]
+    },
+    {
+      "func_id": 87,
+      "core_type": "aic",
+      "source": "kernels/vendor/aic/proj_q_b_5_aic.cpp",
+      "signature": [
+        "INOUT",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN"
+      ]
+    },
+    {
+      "func_id": 88,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/proj_q_b_5_aiv.cpp",
+      "signature": [
+        "INOUT",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN"
+      ],
+      "vpto_sources": [
+        "kernels/vendor/vpto/proj_q_b_5/__pypto_vf_proj_q_b_5_aiv_0.ll",
+        "kernels/vendor/vpto/proj_q_b_5/__pypto_vf_proj_q_b_5_aiv_1.ll",
+        "kernels/vendor/vpto/proj_q_b_5/__pypto_vf_proj_q_b_5_aiv_2.ll",
+        "kernels/vendor/vpto/proj_q_b_5/__pypto_vf_proj_q_b_5_aiv_3.ll",
+        "kernels/vendor/vpto/proj_q_b_5/__pypto_vf_proj_q_b_5_aiv_4.ll"
+      ]
+    },
+    {
+      "func_id": 89,
+      "core_type": "aic",
+      "source": "kernels/vendor/aic/proj_q_b_6_aic.cpp",
+      "signature": [
+        "INOUT",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN"
+      ]
+    },
+    {
+      "func_id": 90,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/proj_q_b_6_aiv.cpp",
+      "signature": [
+        "INOUT",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN"
+      ],
+      "vpto_sources": [
+        "kernels/vendor/vpto/proj_q_b_6/__pypto_vf_proj_q_b_6_aiv_0.ll",
+        "kernels/vendor/vpto/proj_q_b_6/__pypto_vf_proj_q_b_6_aiv_1.ll",
+        "kernels/vendor/vpto/proj_q_b_6/__pypto_vf_proj_q_b_6_aiv_2.ll",
+        "kernels/vendor/vpto/proj_q_b_6/__pypto_vf_proj_q_b_6_aiv_3.ll",
+        "kernels/vendor/vpto/proj_q_b_6/__pypto_vf_proj_q_b_6_aiv_4.ll"
+      ]
+    },
+    {
+      "func_id": 91,
+      "core_type": "aic",
+      "source": "kernels/vendor/aic/proj_q_b_7_aic.cpp",
+      "signature": [
+        "INOUT",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN"
+      ]
+    },
+    {
+      "func_id": 92,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/proj_q_b_7_aiv.cpp",
+      "signature": [
+        "INOUT",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN"
+      ],
+      "vpto_sources": [
+        "kernels/vendor/vpto/proj_q_b_7/__pypto_vf_proj_q_b_7_aiv_0.ll",
+        "kernels/vendor/vpto/proj_q_b_7/__pypto_vf_proj_q_b_7_aiv_1.ll",
+        "kernels/vendor/vpto/proj_q_b_7/__pypto_vf_proj_q_b_7_aiv_2.ll",
+        "kernels/vendor/vpto/proj_q_b_7/__pypto_vf_proj_q_b_7_aiv_3.ll",
+        "kernels/vendor/vpto/proj_q_b_7/__pypto_vf_proj_q_b_7_aiv_4.ll"
+      ]
+    },
+    {
+      "func_id": 93,
+      "core_type": "aic",
+      "source": "kernels/vendor/aic/proj_kv_3.cpp",
+      "signature": [
+        "INOUT",
+        "IN",
+        "IN",
+        "IN",
+        "IN"
+      ]
+    },
+    {
+      "func_id": 94,
+      "core_type": "aic",
+      "source": "kernels/vendor/aic/proj_kv_4.cpp",
+      "signature": [
+        "INOUT",
+        "IN",
+        "IN",
+        "IN",
+        "IN"
+      ]
+    },
+    {
+      "func_id": 95,
+      "core_type": "aic",
+      "source": "kernels/vendor/aic/proj_cmp.cpp",
+      "signature": [
+        "INOUT",
+        "INOUT",
+        "IN",
+        "IN",
+        "IN"
+      ]
+    },
+    {
+      "func_id": 96,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/c2a_four_slot_requests.cpp",
+      "signature": [
+        "INOUT",
+        "INOUT",
+        "INOUT",
+        "IN",
+        "IN",
+        "IN",
+        "IN"
+      ]
+    },
+    {
+      "func_id": 97,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/_c2a_compress__2.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "INOUT",
+        "IN",
+        "IN",
+        "INOUT",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "INOUT"
+      ],
+      "vpto_sources": [
+        "kernels/vendor/vpto/_c2a_compress__2/__pypto_vf__c2a_compress__2_0.ll",
+        "kernels/vendor/vpto/_c2a_compress__2/__pypto_vf__c2a_compress__2_1.ll",
+        "kernels/vendor/vpto/_c2a_compress__2/__pypto_vf__c2a_compress__2_2.ll",
+        "kernels/vendor/vpto/_c2a_compress__2/__pypto_vf__c2a_compress__2_3.ll"
+      ]
+    },
+    {
+      "func_id": 98,
+      "core_type": "aic",
+      "source": "kernels/vendor/aic/proj_idx_k.cpp",
+      "signature": [
+        "INOUT",
+        "IN",
+        "IN"
+      ]
+    },
+    {
+      "func_id": 99,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/idx_k_norm_rope_publish.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "INOUT",
+        "INOUT"
+      ],
+      "vpto_sources": [
+        "kernels/vendor/vpto/idx_k_norm_rope_publish/__pypto_vf_idx_k_norm_rope_publish_0.ll"
+      ]
+    },
+    {
+      "func_id": 100,
+      "core_type": "aic",
+      "source": "kernels/vendor/aic/idx_q_fused_reg_aic.cpp",
+      "signature": [
+        "INOUT",
+        "INOUT",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN"
+      ]
+    },
+    {
+      "func_id": 101,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/idx_q_fused_reg_aiv.cpp",
+      "signature": [
+        "INOUT",
+        "INOUT",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN"
+      ],
+      "vpto_sources": [
+        "kernels/vendor/vpto/idx_q_fused_reg/__pypto_vf_idx_q_fused_reg_aiv_0.ll"
+      ]
+    },
+    {
+      "func_id": 102,
+      "core_type": "aic",
+      "source": "kernels/vendor/aic/idx_q_fused_reg_0_aic.cpp",
+      "signature": [
+        "INOUT",
+        "INOUT",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN"
+      ]
+    },
+    {
+      "func_id": 103,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/idx_q_fused_reg_0_aiv.cpp",
+      "signature": [
+        "INOUT",
+        "INOUT",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN"
+      ],
+      "vpto_sources": [
+        "kernels/vendor/vpto/idx_q_fused_reg_0/__pypto_vf_idx_q_fused_reg_0_aiv_0.ll"
+      ]
+    },
+    {
+      "func_id": 104,
+      "core_type": "aic",
+      "source": "kernels/vendor/aic/proj_idx_w.cpp",
+      "signature": [
+        "INOUT",
+        "IN",
+        "IN"
+      ]
+    },
+    {
+      "func_id": 105,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/reduce_idx_w.cpp",
+      "signature": [
+        "INOUT",
+        "IN"
+      ]
+    },
+    {
+      "func_id": 106,
+      "core_type": "aic",
+      "external": true,
+      "source": "kernels/vendor/external/lightning_indexer.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "INOUT"
+      ],
+      "extra_include_dirs": [
+        "$PTO_ISA",
+        "$CANN_ARCH/asc",
+        "$CANN_ARCH/asc/include",
+        "$CANN_ARCH/asc/include/basic_api",
+        "$CANN_ARCH/include"
+      ]
+    },
+    {
+      "func_id": 107,
+      "core_type": "aiv",
+      "external": true,
+      "source": "kernels/vendor/external/lightning_indexer.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "INOUT"
+      ],
+      "extra_include_dirs": [
+        "$PTO_ISA",
+        "$CANN_ARCH/asc",
+        "$CANN_ARCH/asc/include",
+        "$CANN_ARCH/asc/include/basic_api",
+        "$CANN_ARCH/include"
+      ]
+    },
+    {
+      "func_id": 108,
+      "core_type": "aiv",
+      "external": true,
+      "source": "kernels/vendor/external/lightning_indexer.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "INOUT",
+        "IN",
+        "IN"
+      ],
+      "extra_include_dirs": [
+        "$PTO_ISA",
+        "$CANN_ARCH/asc",
+        "$CANN_ARCH/asc/include",
+        "$CANN_ARCH/asc/include/basic_api",
+        "$CANN_ARCH/include"
+      ]
+    },
+    {
+      "func_id": 109,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/sparse_gather_reset.cpp",
+      "signature": [
+        "INOUT"
+      ]
+    },
+    {
+      "func_id": 110,
+      "core_type": "aic",
+      "external": true,
+      "source": "kernels/vendor/external/sparse_gather_vf.cpp",
+      "signature": [
+        "INOUT",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "INOUT"
+      ],
+      "extra_include_dirs": [
+        "$PTO_ISA"
+      ]
+    },
+    {
+      "func_id": 111,
+      "core_type": "aiv",
+      "external": true,
+      "source": "kernels/vendor/external/sparse_gather_vf.cpp",
+      "signature": [
+        "INOUT",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "INOUT"
+      ],
+      "extra_include_dirs": [
+        "$PTO_ISA"
+      ]
+    },
+    {
+      "func_id": 112,
+      "core_type": "aic",
+      "external": true,
+      "source": "kernels/vendor/external/sparse_gather_compact_vf.cpp",
+      "signature": [
+        "INOUT",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "INOUT"
+      ],
+      "extra_include_dirs": [
+        "$PTO_ISA"
+      ]
+    },
+    {
+      "func_id": 113,
+      "core_type": "aiv",
+      "external": true,
+      "source": "kernels/vendor/external/sparse_gather_compact_vf.cpp",
+      "signature": [
+        "INOUT",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "INOUT"
+      ],
+      "extra_include_dirs": [
+        "$PTO_ISA"
+      ]
+    },
+    {
+      "func_id": 114,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/quant_o_vf_pypto_1.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "INOUT",
+        "INOUT"
+      ],
+      "vpto_sources": [
+        "kernels/vendor/vpto/quant_o_vf_pypto_1/__pypto_vf_quant_o_vf_pypto_1_0.ll",
+        "kernels/vendor/vpto/quant_o_vf_pypto_1/__pypto_vf_quant_o_vf_pypto_1_1.ll",
+        "kernels/vendor/vpto/quant_o_vf_pypto_1/__pypto_vf_quant_o_vf_pypto_1_2.ll"
+      ]
+    },
+    {
+      "func_id": 115,
+      "core_type": "aic",
+      "source": "kernels/vendor/aic/proj_o_a_quant_1_aic.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "INOUT",
+        "INOUT"
+      ]
+    },
+    {
+      "func_id": 116,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/proj_o_a_quant_1_aiv.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "INOUT",
+        "INOUT"
+      ],
+      "vpto_sources": [
+        "kernels/vendor/vpto/proj_o_a_quant_1/__pypto_vf_proj_o_a_quant_1_aiv_0.ll"
+      ]
+    },
+    {
+      "func_id": 117,
+      "core_type": "aic",
+      "source": "kernels/vendor/aic/proj_o_b_hc_post_1_aic.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "INOUT"
+      ]
+    },
+    {
+      "func_id": 118,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/proj_o_b_hc_post_1_aiv.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "INOUT"
+      ],
+      "vpto_sources": [
+        "kernels/vendor/vpto/proj_o_b_hc_post_1/__pypto_vf_proj_o_b_hc_post_1_aiv_0.ll",
+        "kernels/vendor/vpto/proj_o_b_hc_post_1/__pypto_vf_proj_o_b_hc_post_1_aiv_1.ll",
+        "kernels/vendor/vpto/proj_o_b_hc_post_1/__pypto_vf_proj_o_b_hc_post_1_aiv_2.ll",
+        "kernels/vendor/vpto/proj_o_b_hc_post_1/__pypto_vf_proj_o_b_hc_post_1_aiv_3.ll",
+        "kernels/vendor/vpto/proj_o_b_hc_post_1/__pypto_vf_proj_o_b_hc_post_1_aiv_4.ll",
+        "kernels/vendor/vpto/proj_o_b_hc_post_1/__pypto_vf_proj_o_b_hc_post_1_aiv_5.ll"
+      ]
+    },
+    {
+      "func_id": 119,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/hc_collapse_norm_4.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "IN",
+        "INOUT"
+      ],
+      "vpto_sources": [
+        "kernels/vendor/vpto/hc_collapse_norm_4/__pypto_vf_hc_collapse_norm_4_0.ll",
+        "kernels/vendor/vpto/hc_collapse_norm_4/__pypto_vf_hc_collapse_norm_4_1.ll",
+        "kernels/vendor/vpto/hc_collapse_norm_4/__pypto_vf_hc_collapse_norm_4_2.ll",
+        "kernels/vendor/vpto/hc_collapse_norm_4/__pypto_vf_hc_collapse_norm_4_3.ll",
+        "kernels/vendor/vpto/hc_collapse_norm_4/__pypto_vf_hc_collapse_norm_4_4.ll",
+        "kernels/vendor/vpto/hc_collapse_norm_4/__pypto_vf_hc_collapse_norm_4_5.ll"
+      ]
+    },
+    {
+      "func_id": 120,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/mhc_sinkhorn_3.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "INOUT",
+        "INOUT",
+        "INOUT"
+      ],
+      "vpto_sources": [
+        "kernels/vendor/vpto/mhc_sinkhorn_3/__pypto_vf_mhc_sinkhorn_3_0.ll"
+      ]
+    },
+    {
+      "func_id": 121,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/qkv_quant_2.cpp",
+      "signature": [
+        "IN",
+        "INOUT",
+        "INOUT"
+      ],
+      "vpto_sources": [
+        "kernels/vendor/vpto/qkv_quant_2/__pypto_vf_qkv_quant_2_0.ll"
+      ]
+    },
+    {
+      "func_id": 122,
+      "core_type": "aic",
+      "source": "kernels/vendor/aic/proj_q_a_11.cpp",
+      "signature": [
+        "IN",
+        "INOUT",
+        "IN",
+        "IN",
+        "IN"
+      ]
+    },
+    {
+      "func_id": 123,
+      "core_type": "aic",
+      "source": "kernels/vendor/aic/proj_q_a_12.cpp",
+      "signature": [
+        "IN",
+        "INOUT",
+        "IN",
+        "IN",
+        "IN"
+      ]
+    },
+    {
+      "func_id": 124,
+      "core_type": "aic",
+      "source": "kernels/vendor/aic/proj_q_a_13.cpp",
+      "signature": [
+        "IN",
+        "INOUT",
+        "IN",
+        "IN",
+        "IN"
+      ]
+    },
+    {
+      "func_id": 125,
+      "core_type": "aic",
+      "source": "kernels/vendor/aic/proj_q_a_14.cpp",
+      "signature": [
+        "IN",
+        "INOUT",
+        "IN",
+        "IN",
+        "IN"
+      ]
+    },
+    {
+      "func_id": 126,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/q_norm_quant_2.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "INOUT",
+        "INOUT",
+        "INOUT"
+      ],
+      "vpto_sources": [
+        "kernels/vendor/vpto/q_norm_quant_2/__pypto_vf_q_norm_quant_2_0.ll",
+        "kernels/vendor/vpto/q_norm_quant_2/__pypto_vf_q_norm_quant_2_1.ll",
+        "kernels/vendor/vpto/q_norm_quant_2/__pypto_vf_q_norm_quant_2_2.ll",
+        "kernels/vendor/vpto/q_norm_quant_2/__pypto_vf_q_norm_quant_2_3.ll",
+        "kernels/vendor/vpto/q_norm_quant_2/__pypto_vf_q_norm_quant_2_4.ll",
+        "kernels/vendor/vpto/q_norm_quant_2/__pypto_vf_q_norm_quant_2_5.ll",
+        "kernels/vendor/vpto/q_norm_quant_2/__pypto_vf_q_norm_quant_2_6.ll",
+        "kernels/vendor/vpto/q_norm_quant_2/__pypto_vf_q_norm_quant_2_7.ll",
+        "kernels/vendor/vpto/q_norm_quant_2/__pypto_vf_q_norm_quant_2_8.ll",
+        "kernels/vendor/vpto/q_norm_quant_2/__pypto_vf_q_norm_quant_2_9.ll",
+        "kernels/vendor/vpto/q_norm_quant_2/__pypto_vf_q_norm_quant_2_10.ll",
+        "kernels/vendor/vpto/q_norm_quant_2/__pypto_vf_q_norm_quant_2_11.ll",
+        "kernels/vendor/vpto/q_norm_quant_2/__pypto_vf_q_norm_quant_2_12.ll",
+        "kernels/vendor/vpto/q_norm_quant_2/__pypto_vf_q_norm_quant_2_13.ll",
+        "kernels/vendor/vpto/q_norm_quant_2/__pypto_vf_q_norm_quant_2_14.ll",
+        "kernels/vendor/vpto/q_norm_quant_2/__pypto_vf_q_norm_quant_2_15.ll",
+        "kernels/vendor/vpto/q_norm_quant_2/__pypto_vf_q_norm_quant_2_16.ll",
+        "kernels/vendor/vpto/q_norm_quant_2/__pypto_vf_q_norm_quant_2_17.ll",
+        "kernels/vendor/vpto/q_norm_quant_2/__pypto_vf_q_norm_quant_2_18.ll",
+        "kernels/vendor/vpto/q_norm_quant_2/__pypto_vf_q_norm_quant_2_19.ll",
+        "kernels/vendor/vpto/q_norm_quant_2/__pypto_vf_q_norm_quant_2_20.ll",
+        "kernels/vendor/vpto/q_norm_quant_2/__pypto_vf_q_norm_quant_2_21.ll"
+      ]
+    },
+    {
+      "func_id": 127,
+      "core_type": "aic",
+      "source": "kernels/vendor/aic/proj_q_b_8_aic.cpp",
+      "signature": [
+        "INOUT",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN"
+      ]
+    },
+    {
+      "func_id": 128,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/proj_q_b_8_aiv.cpp",
+      "signature": [
+        "INOUT",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN"
+      ],
+      "vpto_sources": [
+        "kernels/vendor/vpto/proj_q_b_8/__pypto_vf_proj_q_b_8_aiv_0.ll",
+        "kernels/vendor/vpto/proj_q_b_8/__pypto_vf_proj_q_b_8_aiv_1.ll",
+        "kernels/vendor/vpto/proj_q_b_8/__pypto_vf_proj_q_b_8_aiv_2.ll",
+        "kernels/vendor/vpto/proj_q_b_8/__pypto_vf_proj_q_b_8_aiv_3.ll",
+        "kernels/vendor/vpto/proj_q_b_8/__pypto_vf_proj_q_b_8_aiv_4.ll"
+      ]
+    },
+    {
+      "func_id": 129,
+      "core_type": "aic",
+      "source": "kernels/vendor/aic/proj_q_b_9_aic.cpp",
+      "signature": [
+        "INOUT",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN"
+      ]
+    },
+    {
+      "func_id": 130,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/proj_q_b_9_aiv.cpp",
+      "signature": [
+        "INOUT",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN"
+      ],
+      "vpto_sources": [
+        "kernels/vendor/vpto/proj_q_b_9/__pypto_vf_proj_q_b_9_aiv_0.ll",
+        "kernels/vendor/vpto/proj_q_b_9/__pypto_vf_proj_q_b_9_aiv_1.ll",
+        "kernels/vendor/vpto/proj_q_b_9/__pypto_vf_proj_q_b_9_aiv_2.ll",
+        "kernels/vendor/vpto/proj_q_b_9/__pypto_vf_proj_q_b_9_aiv_3.ll",
+        "kernels/vendor/vpto/proj_q_b_9/__pypto_vf_proj_q_b_9_aiv_4.ll"
+      ]
+    },
+    {
+      "func_id": 131,
+      "core_type": "aic",
+      "source": "kernels/vendor/aic/proj_q_b_10_aic.cpp",
+      "signature": [
+        "INOUT",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN"
+      ]
+    },
+    {
+      "func_id": 132,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/proj_q_b_10_aiv.cpp",
+      "signature": [
+        "INOUT",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN"
+      ],
+      "vpto_sources": [
+        "kernels/vendor/vpto/proj_q_b_10/__pypto_vf_proj_q_b_10_aiv_0.ll",
+        "kernels/vendor/vpto/proj_q_b_10/__pypto_vf_proj_q_b_10_aiv_1.ll",
+        "kernels/vendor/vpto/proj_q_b_10/__pypto_vf_proj_q_b_10_aiv_2.ll",
+        "kernels/vendor/vpto/proj_q_b_10/__pypto_vf_proj_q_b_10_aiv_3.ll",
+        "kernels/vendor/vpto/proj_q_b_10/__pypto_vf_proj_q_b_10_aiv_4.ll"
+      ]
+    },
+    {
+      "func_id": 133,
+      "core_type": "aic",
+      "source": "kernels/vendor/aic/proj_kv_5.cpp",
+      "signature": [
+        "INOUT",
+        "IN",
+        "IN",
+        "IN",
+        "IN"
+      ]
+    },
+    {
+      "func_id": 134,
+      "core_type": "aic",
+      "source": "kernels/vendor/aic/proj_kv_6.cpp",
+      "signature": [
+        "INOUT",
+        "IN",
+        "IN",
+        "IN",
+        "IN"
+      ]
+    },
+    {
+      "func_id": 135,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/quant_o_vf_pypto_2.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "INOUT",
+        "INOUT"
+      ],
+      "vpto_sources": [
+        "kernels/vendor/vpto/quant_o_vf_pypto_2/__pypto_vf_quant_o_vf_pypto_2_0.ll",
+        "kernels/vendor/vpto/quant_o_vf_pypto_2/__pypto_vf_quant_o_vf_pypto_2_1.ll",
+        "kernels/vendor/vpto/quant_o_vf_pypto_2/__pypto_vf_quant_o_vf_pypto_2_2.ll"
+      ]
+    },
+    {
+      "func_id": 136,
+      "core_type": "aic",
+      "source": "kernels/vendor/aic/proj_o_a_quant_2_aic.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "INOUT",
+        "INOUT"
+      ]
+    },
+    {
+      "func_id": 137,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/proj_o_a_quant_2_aiv.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "INOUT",
+        "INOUT"
+      ],
+      "vpto_sources": [
+        "kernels/vendor/vpto/proj_o_a_quant_2/__pypto_vf_proj_o_a_quant_2_aiv_0.ll"
+      ]
+    },
+    {
+      "func_id": 138,
+      "core_type": "aic",
+      "source": "kernels/vendor/aic/proj_o_b_hc_post_2_aic.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "INOUT"
+      ]
+    },
+    {
+      "func_id": 139,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/proj_o_b_hc_post_2_aiv.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "INOUT"
+      ],
+      "vpto_sources": [
+        "kernels/vendor/vpto/proj_o_b_hc_post_2/__pypto_vf_proj_o_b_hc_post_2_aiv_0.ll",
+        "kernels/vendor/vpto/proj_o_b_hc_post_2/__pypto_vf_proj_o_b_hc_post_2_aiv_1.ll",
+        "kernels/vendor/vpto/proj_o_b_hc_post_2/__pypto_vf_proj_o_b_hc_post_2_aiv_2.ll",
+        "kernels/vendor/vpto/proj_o_b_hc_post_2/__pypto_vf_proj_o_b_hc_post_2_aiv_3.ll",
+        "kernels/vendor/vpto/proj_o_b_hc_post_2/__pypto_vf_proj_o_b_hc_post_2_aiv_4.ll",
+        "kernels/vendor/vpto/proj_o_b_hc_post_2/__pypto_vf_proj_o_b_hc_post_2_aiv_5.ll"
+      ]
+    },
+    {
+      "func_id": 140,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/hc_collapse_norm_5.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "IN",
+        "INOUT",
+        "INOUT",
+        "INOUT"
+      ],
+      "vpto_sources": [
+        "kernels/vendor/vpto/hc_collapse_norm_5/__pypto_vf_hc_collapse_norm_5_0.ll",
+        "kernels/vendor/vpto/hc_collapse_norm_5/__pypto_vf_hc_collapse_norm_5_1.ll",
+        "kernels/vendor/vpto/hc_collapse_norm_5/__pypto_vf_hc_collapse_norm_5_2.ll",
+        "kernels/vendor/vpto/hc_collapse_norm_5/__pypto_vf_hc_collapse_norm_5_3.ll",
+        "kernels/vendor/vpto/hc_collapse_norm_5/__pypto_vf_hc_collapse_norm_5_4.ll",
+        "kernels/vendor/vpto/hc_collapse_norm_5/__pypto_vf_hc_collapse_norm_5_5.ll"
+      ]
+    },
+    {
+      "func_id": 141,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/mhc_sinkhorn_4.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "INOUT",
+        "INOUT",
+        "INOUT"
+      ],
+      "vpto_sources": [
+        "kernels/vendor/vpto/mhc_sinkhorn_4/__pypto_vf_mhc_sinkhorn_4_0.ll"
+      ]
+    },
+    {
+      "func_id": 142,
+      "core_type": "aic",
+      "source": "kernels/vendor/aic/gate_project_0.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "INOUT"
+      ]
+    },
+    {
+      "func_id": 143,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/_gate_select_routes_block__2.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "INOUT",
+        "INOUT"
+      ],
+      "vpto_sources": [
+        "kernels/vendor/vpto/_gate_select_routes_block__2/__pypto_vf__gate_select_routes_block__2_0.ll",
+        "kernels/vendor/vpto/_gate_select_routes_block__2/__pypto_vf__gate_select_routes_block__2_1.ll"
+      ]
+    },
+    {
+      "func_id": 144,
+      "core_type": "aiv",
+      "external": true,
+      "source": "kernels/vendor/moe_fused/target_publish.cpp",
+      "signature": [
+        "IN",
+        "INOUT",
+        "INOUT"
+      ],
+      "extra_include_dirs": [
+        "kernels/vendor/external",
+        "$PTO_ISA",
+        "$CANN_ARCH/asc",
+        "$CANN_ARCH/asc/include",
+        "$CANN_ARCH/include"
+      ]
+    },
+    {
+      "func_id": 145,
+      "core_type": "aic",
+      "external": true,
+      "source": "kernels/vendor/moe_fused/target_decode.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "INOUT",
+        "INOUT",
+        "IN",
+        "IN",
+        "IN",
+        "INOUT"
+      ],
+      "extra_include_dirs": [
+        "kernels/vendor/external",
+        "$PTO_ISA",
+        "$CANN_ARCH/asc",
+        "$CANN_ARCH/asc/include",
+        "$CANN_ARCH/include"
+      ]
+    },
+    {
+      "func_id": 146,
+      "core_type": "aiv",
+      "external": true,
+      "source": "kernels/vendor/moe_fused/target_decode.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "INOUT",
+        "INOUT",
+        "IN",
+        "IN",
+        "IN",
+        "INOUT"
+      ],
+      "extra_include_dirs": [
+        "kernels/vendor/external",
+        "$PTO_ISA",
+        "$CANN_ARCH/asc",
+        "$CANN_ARCH/asc/include",
+        "$CANN_ARCH/include"
+      ]
+    },
+    {
+      "func_id": 147,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/prepare_compressed_lens_0.cpp",
+      "signature": [
+        "IN",
+        "OUT"
+      ]
+    },
+    {
+      "func_id": 148,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/hc_collapse_norm_6.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "IN",
+        "INOUT"
+      ],
+      "vpto_sources": [
+        "kernels/vendor/vpto/hc_collapse_norm_6/__pypto_vf_hc_collapse_norm_6_0.ll",
+        "kernels/vendor/vpto/hc_collapse_norm_6/__pypto_vf_hc_collapse_norm_6_1.ll",
+        "kernels/vendor/vpto/hc_collapse_norm_6/__pypto_vf_hc_collapse_norm_6_2.ll",
+        "kernels/vendor/vpto/hc_collapse_norm_6/__pypto_vf_hc_collapse_norm_6_3.ll",
+        "kernels/vendor/vpto/hc_collapse_norm_6/__pypto_vf_hc_collapse_norm_6_4.ll",
+        "kernels/vendor/vpto/hc_collapse_norm_6/__pypto_vf_hc_collapse_norm_6_5.ll"
+      ]
+    },
+    {
+      "func_id": 149,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/mhc_sinkhorn_5.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "INOUT",
+        "INOUT",
+        "INOUT"
+      ],
+      "vpto_sources": [
+        "kernels/vendor/vpto/mhc_sinkhorn_5/__pypto_vf_mhc_sinkhorn_5_0.ll"
+      ]
+    },
+    {
+      "func_id": 150,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/qkv_quant_3.cpp",
+      "signature": [
+        "IN",
+        "INOUT",
+        "INOUT"
+      ],
+      "vpto_sources": [
+        "kernels/vendor/vpto/qkv_quant_3/__pypto_vf_qkv_quant_3_0.ll"
+      ]
+    },
+    {
+      "func_id": 151,
+      "core_type": "aic",
+      "source": "kernels/vendor/aic/proj_q_a_15.cpp",
+      "signature": [
+        "IN",
+        "INOUT",
+        "IN",
+        "IN",
+        "IN"
+      ]
+    },
+    {
+      "func_id": 152,
+      "core_type": "aic",
+      "source": "kernels/vendor/aic/proj_q_a_16.cpp",
+      "signature": [
+        "IN",
+        "INOUT",
+        "IN",
+        "IN",
+        "IN"
+      ]
+    },
+    {
+      "func_id": 153,
+      "core_type": "aic",
+      "source": "kernels/vendor/aic/proj_q_a_17.cpp",
+      "signature": [
+        "IN",
+        "INOUT",
+        "IN",
+        "IN",
+        "IN"
+      ]
+    },
+    {
+      "func_id": 154,
+      "core_type": "aic",
+      "source": "kernels/vendor/aic/proj_q_a_18.cpp",
+      "signature": [
+        "IN",
+        "INOUT",
+        "IN",
+        "IN",
+        "IN"
+      ]
+    },
+    {
+      "func_id": 155,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/q_norm_quant_3.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "INOUT",
+        "INOUT",
+        "INOUT"
+      ],
+      "vpto_sources": [
+        "kernels/vendor/vpto/q_norm_quant_3/__pypto_vf_q_norm_quant_3_0.ll",
+        "kernels/vendor/vpto/q_norm_quant_3/__pypto_vf_q_norm_quant_3_1.ll",
+        "kernels/vendor/vpto/q_norm_quant_3/__pypto_vf_q_norm_quant_3_2.ll",
+        "kernels/vendor/vpto/q_norm_quant_3/__pypto_vf_q_norm_quant_3_3.ll",
+        "kernels/vendor/vpto/q_norm_quant_3/__pypto_vf_q_norm_quant_3_4.ll",
+        "kernels/vendor/vpto/q_norm_quant_3/__pypto_vf_q_norm_quant_3_5.ll",
+        "kernels/vendor/vpto/q_norm_quant_3/__pypto_vf_q_norm_quant_3_6.ll",
+        "kernels/vendor/vpto/q_norm_quant_3/__pypto_vf_q_norm_quant_3_7.ll",
+        "kernels/vendor/vpto/q_norm_quant_3/__pypto_vf_q_norm_quant_3_8.ll",
+        "kernels/vendor/vpto/q_norm_quant_3/__pypto_vf_q_norm_quant_3_9.ll",
+        "kernels/vendor/vpto/q_norm_quant_3/__pypto_vf_q_norm_quant_3_10.ll",
+        "kernels/vendor/vpto/q_norm_quant_3/__pypto_vf_q_norm_quant_3_11.ll",
+        "kernels/vendor/vpto/q_norm_quant_3/__pypto_vf_q_norm_quant_3_12.ll",
+        "kernels/vendor/vpto/q_norm_quant_3/__pypto_vf_q_norm_quant_3_13.ll",
+        "kernels/vendor/vpto/q_norm_quant_3/__pypto_vf_q_norm_quant_3_14.ll",
+        "kernels/vendor/vpto/q_norm_quant_3/__pypto_vf_q_norm_quant_3_15.ll",
+        "kernels/vendor/vpto/q_norm_quant_3/__pypto_vf_q_norm_quant_3_16.ll",
+        "kernels/vendor/vpto/q_norm_quant_3/__pypto_vf_q_norm_quant_3_17.ll",
+        "kernels/vendor/vpto/q_norm_quant_3/__pypto_vf_q_norm_quant_3_18.ll",
+        "kernels/vendor/vpto/q_norm_quant_3/__pypto_vf_q_norm_quant_3_19.ll",
+        "kernels/vendor/vpto/q_norm_quant_3/__pypto_vf_q_norm_quant_3_20.ll",
+        "kernels/vendor/vpto/q_norm_quant_3/__pypto_vf_q_norm_quant_3_21.ll"
+      ]
+    },
+    {
+      "func_id": 156,
+      "core_type": "aic",
+      "source": "kernels/vendor/aic/proj_q_b_11_aic.cpp",
+      "signature": [
+        "INOUT",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN"
+      ]
+    },
+    {
+      "func_id": 157,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/proj_q_b_11_aiv.cpp",
+      "signature": [
+        "INOUT",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN"
+      ],
+      "vpto_sources": [
+        "kernels/vendor/vpto/proj_q_b_11/__pypto_vf_proj_q_b_11_aiv_0.ll",
+        "kernels/vendor/vpto/proj_q_b_11/__pypto_vf_proj_q_b_11_aiv_1.ll",
+        "kernels/vendor/vpto/proj_q_b_11/__pypto_vf_proj_q_b_11_aiv_2.ll",
+        "kernels/vendor/vpto/proj_q_b_11/__pypto_vf_proj_q_b_11_aiv_3.ll",
+        "kernels/vendor/vpto/proj_q_b_11/__pypto_vf_proj_q_b_11_aiv_4.ll"
+      ]
+    },
+    {
+      "func_id": 158,
+      "core_type": "aic",
+      "source": "kernels/vendor/aic/proj_q_b_12_aic.cpp",
+      "signature": [
+        "INOUT",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN"
+      ]
+    },
+    {
+      "func_id": 159,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/proj_q_b_12_aiv.cpp",
+      "signature": [
+        "INOUT",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN"
+      ],
+      "vpto_sources": [
+        "kernels/vendor/vpto/proj_q_b_12/__pypto_vf_proj_q_b_12_aiv_0.ll",
+        "kernels/vendor/vpto/proj_q_b_12/__pypto_vf_proj_q_b_12_aiv_1.ll",
+        "kernels/vendor/vpto/proj_q_b_12/__pypto_vf_proj_q_b_12_aiv_2.ll",
+        "kernels/vendor/vpto/proj_q_b_12/__pypto_vf_proj_q_b_12_aiv_3.ll",
+        "kernels/vendor/vpto/proj_q_b_12/__pypto_vf_proj_q_b_12_aiv_4.ll"
+      ]
+    },
+    {
+      "func_id": 160,
+      "core_type": "aic",
+      "source": "kernels/vendor/aic/proj_q_b_13_aic.cpp",
+      "signature": [
+        "INOUT",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN"
+      ]
+    },
+    {
+      "func_id": 161,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/proj_q_b_13_aiv.cpp",
+      "signature": [
+        "INOUT",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN"
+      ],
+      "vpto_sources": [
+        "kernels/vendor/vpto/proj_q_b_13/__pypto_vf_proj_q_b_13_aiv_0.ll",
+        "kernels/vendor/vpto/proj_q_b_13/__pypto_vf_proj_q_b_13_aiv_1.ll",
+        "kernels/vendor/vpto/proj_q_b_13/__pypto_vf_proj_q_b_13_aiv_2.ll",
+        "kernels/vendor/vpto/proj_q_b_13/__pypto_vf_proj_q_b_13_aiv_3.ll",
+        "kernels/vendor/vpto/proj_q_b_13/__pypto_vf_proj_q_b_13_aiv_4.ll"
+      ]
+    },
+    {
+      "func_id": 162,
+      "core_type": "aic",
+      "source": "kernels/vendor/aic/proj_kv_7.cpp",
+      "signature": [
+        "INOUT",
+        "IN",
+        "IN",
+        "IN",
+        "IN"
+      ]
+    },
+    {
+      "func_id": 163,
+      "core_type": "aic",
+      "source": "kernels/vendor/aic/proj_kv_8.cpp",
+      "signature": [
+        "INOUT",
+        "IN",
+        "IN",
+        "IN",
+        "IN"
+      ]
+    },
+    {
+      "func_id": 164,
+      "core_type": "aic",
+      "source": "kernels/vendor/aic/l2_decode_fwd_dspark_incore_125.cpp",
+      "signature": [
+        "INOUT",
+        "IN",
+        "IN"
+      ]
+    },
+    {
+      "func_id": 165,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/_c1a_compress_python.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "INOUT",
+        "INOUT",
+        "IN",
+        "IN",
+        "IN",
+        "INOUT"
+      ],
+      "vpto_sources": [
+        "kernels/vendor/vpto/_c1a_compress_python/__pypto_vf__c1a_compress_python_0.ll",
+        "kernels/vendor/vpto/_c1a_compress_python/__pypto_vf__c1a_compress_python_1.ll",
+        "kernels/vendor/vpto/_c1a_compress_python/__pypto_vf__c1a_compress_python_2.ll",
+        "kernels/vendor/vpto/_c1a_compress_python/__pypto_vf__c1a_compress_python_3.ll",
+        "kernels/vendor/vpto/_c1a_compress_python/__pypto_vf__c1a_compress_python_4.ll",
+        "kernels/vendor/vpto/_c1a_compress_python/__pypto_vf__c1a_compress_python_5.ll"
+      ]
+    },
+    {
+      "func_id": 166,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/idx_k_norm_rope_publish_0.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "INOUT",
+        "INOUT"
+      ],
+      "vpto_sources": [
+        "kernels/vendor/vpto/idx_k_norm_rope_publish_0/__pypto_vf_idx_k_norm_rope_publish_0_0.ll"
+      ]
+    },
+    {
+      "func_id": 167,
+      "core_type": "aic",
+      "source": "kernels/vendor/aic/idx_q_fused_reg_1_aic.cpp",
+      "signature": [
+        "INOUT",
+        "INOUT",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN"
+      ]
+    },
+    {
+      "func_id": 168,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/idx_q_fused_reg_1_aiv.cpp",
+      "signature": [
+        "INOUT",
+        "INOUT",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN"
+      ],
+      "vpto_sources": [
+        "kernels/vendor/vpto/idx_q_fused_reg_1/__pypto_vf_idx_q_fused_reg_1_aiv_0.ll"
+      ]
+    },
+    {
+      "func_id": 169,
+      "core_type": "aic",
+      "source": "kernels/vendor/aic/idx_q_fused_reg_2_aic.cpp",
+      "signature": [
+        "INOUT",
+        "INOUT",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN"
+      ]
+    },
+    {
+      "func_id": 170,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/idx_q_fused_reg_2_aiv.cpp",
+      "signature": [
+        "INOUT",
+        "INOUT",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN"
+      ],
+      "vpto_sources": [
+        "kernels/vendor/vpto/idx_q_fused_reg_2/__pypto_vf_idx_q_fused_reg_2_aiv_0.ll"
+      ]
+    },
+    {
+      "func_id": 171,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/idx_publish_pool_rows.cpp",
+      "signature": [
+        "IN",
+        "INOUT",
+        "IN",
+        "INOUT"
+      ]
+    },
+    {
+      "func_id": 172,
+      "core_type": "aic",
+      "external": true,
+      "source": "kernels/vendor/external/lightning_indexer.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "INOUT"
+      ],
+      "extra_include_dirs": [
+        "$PTO_ISA",
+        "$CANN_ARCH/asc",
+        "$CANN_ARCH/asc/include",
+        "$CANN_ARCH/asc/include/basic_api",
+        "$CANN_ARCH/include"
+      ]
+    },
+    {
+      "func_id": 173,
+      "core_type": "aiv",
+      "external": true,
+      "source": "kernels/vendor/external/lightning_indexer.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "INOUT"
+      ],
+      "extra_include_dirs": [
+        "$PTO_ISA",
+        "$CANN_ARCH/asc",
+        "$CANN_ARCH/asc/include",
+        "$CANN_ARCH/asc/include/basic_api",
+        "$CANN_ARCH/include"
+      ]
+    },
+    {
+      "func_id": 174,
+      "core_type": "aic",
+      "external": true,
+      "source": "kernels/vendor/external/lightning_indexer.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "INOUT",
+        "INOUT"
+      ],
+      "extra_include_dirs": [
+        "$PTO_ISA",
+        "$CANN_ARCH/asc",
+        "$CANN_ARCH/asc/include",
+        "$CANN_ARCH/asc/include/basic_api",
+        "$CANN_ARCH/include"
+      ]
+    },
+    {
+      "func_id": 175,
+      "core_type": "aiv",
+      "external": true,
+      "source": "kernels/vendor/external/lightning_indexer.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "INOUT",
+        "INOUT"
+      ],
+      "extra_include_dirs": [
+        "$PTO_ISA",
+        "$CANN_ARCH/asc",
+        "$CANN_ARCH/asc/include",
+        "$CANN_ARCH/asc/include/basic_api",
+        "$CANN_ARCH/include"
+      ]
+    },
+    {
+      "func_id": 176,
+      "core_type": "aiv",
+      "external": true,
+      "source": "kernels/vendor/external/lightning_indexer.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "INOUT"
+      ],
+      "extra_include_dirs": [
+        "$PTO_ISA",
+        "$CANN_ARCH/asc",
+        "$CANN_ARCH/asc/include",
+        "$CANN_ARCH/asc/include/basic_api",
+        "$CANN_ARCH/include"
+      ]
+    },
+    {
+      "func_id": 177,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/idx_publish_pool_rows_0.cpp",
+      "signature": [
+        "IN",
+        "INOUT",
+        "IN",
+        "INOUT"
+      ]
+    },
+    {
+      "func_id": 178,
+      "core_type": "aic",
+      "external": true,
+      "source": "kernels/vendor/external/sparse_gather_vf.cpp",
+      "signature": [
+        "INOUT",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "INOUT"
+      ],
+      "extra_include_dirs": [
+        "$PTO_ISA"
+      ]
+    },
+    {
+      "func_id": 179,
+      "core_type": "aiv",
+      "external": true,
+      "source": "kernels/vendor/external/sparse_gather_vf.cpp",
+      "signature": [
+        "INOUT",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "INOUT"
+      ],
+      "extra_include_dirs": [
+        "$PTO_ISA"
+      ]
+    },
+    {
+      "func_id": 180,
+      "core_type": "aic",
+      "external": true,
+      "source": "kernels/vendor/external/sparse_gather_compact_vf.cpp",
+      "signature": [
+        "INOUT",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "INOUT"
+      ],
+      "extra_include_dirs": [
+        "$PTO_ISA"
+      ]
+    },
+    {
+      "func_id": 181,
+      "core_type": "aiv",
+      "external": true,
+      "source": "kernels/vendor/external/sparse_gather_compact_vf.cpp",
+      "signature": [
+        "INOUT",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "INOUT"
+      ],
+      "extra_include_dirs": [
+        "$PTO_ISA"
+      ]
+    },
+    {
+      "func_id": 182,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/quant_o_vf_pypto_3.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "INOUT",
+        "INOUT"
+      ],
+      "vpto_sources": [
+        "kernels/vendor/vpto/quant_o_vf_pypto_3/__pypto_vf_quant_o_vf_pypto_3_0.ll",
+        "kernels/vendor/vpto/quant_o_vf_pypto_3/__pypto_vf_quant_o_vf_pypto_3_1.ll",
+        "kernels/vendor/vpto/quant_o_vf_pypto_3/__pypto_vf_quant_o_vf_pypto_3_2.ll"
+      ]
+    },
+    {
+      "func_id": 183,
+      "core_type": "aic",
+      "source": "kernels/vendor/aic/proj_o_a_quant_3_aic.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "INOUT",
+        "INOUT"
+      ]
+    },
+    {
+      "func_id": 184,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/proj_o_a_quant_3_aiv.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "INOUT",
+        "INOUT"
+      ],
+      "vpto_sources": [
+        "kernels/vendor/vpto/proj_o_a_quant_3/__pypto_vf_proj_o_a_quant_3_aiv_0.ll"
+      ]
+    },
+    {
+      "func_id": 185,
+      "core_type": "aic",
+      "source": "kernels/vendor/aic/proj_o_b_hc_post_3_aic.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "INOUT"
+      ]
+    },
+    {
+      "func_id": 186,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/proj_o_b_hc_post_3_aiv.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "INOUT"
+      ],
+      "vpto_sources": [
+        "kernels/vendor/vpto/proj_o_b_hc_post_3/__pypto_vf_proj_o_b_hc_post_3_aiv_0.ll",
+        "kernels/vendor/vpto/proj_o_b_hc_post_3/__pypto_vf_proj_o_b_hc_post_3_aiv_1.ll",
+        "kernels/vendor/vpto/proj_o_b_hc_post_3/__pypto_vf_proj_o_b_hc_post_3_aiv_2.ll",
+        "kernels/vendor/vpto/proj_o_b_hc_post_3/__pypto_vf_proj_o_b_hc_post_3_aiv_3.ll",
+        "kernels/vendor/vpto/proj_o_b_hc_post_3/__pypto_vf_proj_o_b_hc_post_3_aiv_4.ll",
+        "kernels/vendor/vpto/proj_o_b_hc_post_3/__pypto_vf_proj_o_b_hc_post_3_aiv_5.ll"
+      ]
+    },
+    {
+      "func_id": 187,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/hc_collapse_norm_7.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "IN",
+        "INOUT"
+      ],
+      "vpto_sources": [
+        "kernels/vendor/vpto/hc_collapse_norm_7/__pypto_vf_hc_collapse_norm_7_0.ll",
+        "kernels/vendor/vpto/hc_collapse_norm_7/__pypto_vf_hc_collapse_norm_7_1.ll",
+        "kernels/vendor/vpto/hc_collapse_norm_7/__pypto_vf_hc_collapse_norm_7_2.ll",
+        "kernels/vendor/vpto/hc_collapse_norm_7/__pypto_vf_hc_collapse_norm_7_3.ll",
+        "kernels/vendor/vpto/hc_collapse_norm_7/__pypto_vf_hc_collapse_norm_7_4.ll",
+        "kernels/vendor/vpto/hc_collapse_norm_7/__pypto_vf_hc_collapse_norm_7_5.ll"
+      ]
+    },
+    {
+      "func_id": 188,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/mhc_sinkhorn_6.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "INOUT",
+        "INOUT",
+        "INOUT"
+      ],
+      "vpto_sources": [
+        "kernels/vendor/vpto/mhc_sinkhorn_6/__pypto_vf_mhc_sinkhorn_6_0.ll"
+      ]
+    },
+    {
+      "func_id": 189,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/qkv_quant_4.cpp",
+      "signature": [
+        "IN",
+        "INOUT",
+        "INOUT"
+      ],
+      "vpto_sources": [
+        "kernels/vendor/vpto/qkv_quant_4/__pypto_vf_qkv_quant_4_0.ll"
+      ]
+    },
+    {
+      "func_id": 190,
+      "core_type": "aic",
+      "source": "kernels/vendor/aic/proj_q_a_19.cpp",
+      "signature": [
+        "IN",
+        "INOUT",
+        "IN",
+        "IN",
+        "IN"
+      ]
+    },
+    {
+      "func_id": 191,
+      "core_type": "aic",
+      "source": "kernels/vendor/aic/proj_q_a_20.cpp",
+      "signature": [
+        "IN",
+        "INOUT",
+        "IN",
+        "IN",
+        "IN"
+      ]
+    },
+    {
+      "func_id": 192,
+      "core_type": "aic",
+      "source": "kernels/vendor/aic/proj_q_a_21.cpp",
+      "signature": [
+        "IN",
+        "INOUT",
+        "IN",
+        "IN",
+        "IN"
+      ]
+    },
+    {
+      "func_id": 193,
+      "core_type": "aic",
+      "source": "kernels/vendor/aic/proj_q_a_22.cpp",
+      "signature": [
+        "IN",
+        "INOUT",
+        "IN",
+        "IN",
+        "IN"
+      ]
+    },
+    {
+      "func_id": 194,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/q_norm_quant_4.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "INOUT",
+        "INOUT",
+        "INOUT"
+      ],
+      "vpto_sources": [
+        "kernels/vendor/vpto/q_norm_quant_4/__pypto_vf_q_norm_quant_4_0.ll",
+        "kernels/vendor/vpto/q_norm_quant_4/__pypto_vf_q_norm_quant_4_1.ll",
+        "kernels/vendor/vpto/q_norm_quant_4/__pypto_vf_q_norm_quant_4_2.ll",
+        "kernels/vendor/vpto/q_norm_quant_4/__pypto_vf_q_norm_quant_4_3.ll",
+        "kernels/vendor/vpto/q_norm_quant_4/__pypto_vf_q_norm_quant_4_4.ll",
+        "kernels/vendor/vpto/q_norm_quant_4/__pypto_vf_q_norm_quant_4_5.ll",
+        "kernels/vendor/vpto/q_norm_quant_4/__pypto_vf_q_norm_quant_4_6.ll",
+        "kernels/vendor/vpto/q_norm_quant_4/__pypto_vf_q_norm_quant_4_7.ll",
+        "kernels/vendor/vpto/q_norm_quant_4/__pypto_vf_q_norm_quant_4_8.ll",
+        "kernels/vendor/vpto/q_norm_quant_4/__pypto_vf_q_norm_quant_4_9.ll",
+        "kernels/vendor/vpto/q_norm_quant_4/__pypto_vf_q_norm_quant_4_10.ll",
+        "kernels/vendor/vpto/q_norm_quant_4/__pypto_vf_q_norm_quant_4_11.ll",
+        "kernels/vendor/vpto/q_norm_quant_4/__pypto_vf_q_norm_quant_4_12.ll",
+        "kernels/vendor/vpto/q_norm_quant_4/__pypto_vf_q_norm_quant_4_13.ll",
+        "kernels/vendor/vpto/q_norm_quant_4/__pypto_vf_q_norm_quant_4_14.ll",
+        "kernels/vendor/vpto/q_norm_quant_4/__pypto_vf_q_norm_quant_4_15.ll",
+        "kernels/vendor/vpto/q_norm_quant_4/__pypto_vf_q_norm_quant_4_16.ll",
+        "kernels/vendor/vpto/q_norm_quant_4/__pypto_vf_q_norm_quant_4_17.ll",
+        "kernels/vendor/vpto/q_norm_quant_4/__pypto_vf_q_norm_quant_4_18.ll",
+        "kernels/vendor/vpto/q_norm_quant_4/__pypto_vf_q_norm_quant_4_19.ll",
+        "kernels/vendor/vpto/q_norm_quant_4/__pypto_vf_q_norm_quant_4_20.ll",
+        "kernels/vendor/vpto/q_norm_quant_4/__pypto_vf_q_norm_quant_4_21.ll"
+      ]
+    },
+    {
+      "func_id": 195,
+      "core_type": "aic",
+      "source": "kernels/vendor/aic/proj_q_b_14_aic.cpp",
+      "signature": [
+        "INOUT",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN"
+      ]
+    },
+    {
+      "func_id": 196,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/proj_q_b_14_aiv.cpp",
+      "signature": [
+        "INOUT",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN"
+      ],
+      "vpto_sources": [
+        "kernels/vendor/vpto/proj_q_b_14/__pypto_vf_proj_q_b_14_aiv_0.ll",
+        "kernels/vendor/vpto/proj_q_b_14/__pypto_vf_proj_q_b_14_aiv_1.ll",
+        "kernels/vendor/vpto/proj_q_b_14/__pypto_vf_proj_q_b_14_aiv_2.ll",
+        "kernels/vendor/vpto/proj_q_b_14/__pypto_vf_proj_q_b_14_aiv_3.ll",
+        "kernels/vendor/vpto/proj_q_b_14/__pypto_vf_proj_q_b_14_aiv_4.ll"
+      ]
+    },
+    {
+      "func_id": 197,
+      "core_type": "aic",
+      "source": "kernels/vendor/aic/proj_q_b_15_aic.cpp",
+      "signature": [
+        "INOUT",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN"
+      ]
+    },
+    {
+      "func_id": 198,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/proj_q_b_15_aiv.cpp",
+      "signature": [
+        "INOUT",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN"
+      ],
+      "vpto_sources": [
+        "kernels/vendor/vpto/proj_q_b_15/__pypto_vf_proj_q_b_15_aiv_0.ll",
+        "kernels/vendor/vpto/proj_q_b_15/__pypto_vf_proj_q_b_15_aiv_1.ll",
+        "kernels/vendor/vpto/proj_q_b_15/__pypto_vf_proj_q_b_15_aiv_2.ll",
+        "kernels/vendor/vpto/proj_q_b_15/__pypto_vf_proj_q_b_15_aiv_3.ll",
+        "kernels/vendor/vpto/proj_q_b_15/__pypto_vf_proj_q_b_15_aiv_4.ll"
+      ]
+    },
+    {
+      "func_id": 199,
+      "core_type": "aic",
+      "source": "kernels/vendor/aic/proj_q_b_16_aic.cpp",
+      "signature": [
+        "INOUT",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN"
+      ]
+    },
+    {
+      "func_id": 200,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/proj_q_b_16_aiv.cpp",
+      "signature": [
+        "INOUT",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN"
+      ],
+      "vpto_sources": [
+        "kernels/vendor/vpto/proj_q_b_16/__pypto_vf_proj_q_b_16_aiv_0.ll",
+        "kernels/vendor/vpto/proj_q_b_16/__pypto_vf_proj_q_b_16_aiv_1.ll",
+        "kernels/vendor/vpto/proj_q_b_16/__pypto_vf_proj_q_b_16_aiv_2.ll",
+        "kernels/vendor/vpto/proj_q_b_16/__pypto_vf_proj_q_b_16_aiv_3.ll",
+        "kernels/vendor/vpto/proj_q_b_16/__pypto_vf_proj_q_b_16_aiv_4.ll"
+      ]
+    },
+    {
+      "func_id": 201,
+      "core_type": "aic",
+      "source": "kernels/vendor/aic/proj_kv_9.cpp",
+      "signature": [
+        "INOUT",
+        "IN",
+        "IN",
+        "IN",
+        "IN"
+      ]
+    },
+    {
+      "func_id": 202,
+      "core_type": "aic",
+      "source": "kernels/vendor/aic/proj_kv_10.cpp",
+      "signature": [
+        "INOUT",
+        "IN",
+        "IN",
+        "IN",
+        "IN"
+      ]
+    },
+    {
+      "func_id": 203,
+      "core_type": "aic",
+      "source": "kernels/vendor/aic/idx_q_fused_reg_3_aic.cpp",
+      "signature": [
+        "INOUT",
+        "INOUT",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN"
+      ]
+    },
+    {
+      "func_id": 204,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/idx_q_fused_reg_3_aiv.cpp",
+      "signature": [
+        "INOUT",
+        "INOUT",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN"
+      ],
+      "vpto_sources": [
+        "kernels/vendor/vpto/idx_q_fused_reg_3/__pypto_vf_idx_q_fused_reg_3_aiv_0.ll"
+      ]
+    },
+    {
+      "func_id": 205,
+      "core_type": "aic",
+      "source": "kernels/vendor/aic/idx_q_fused_reg_4_aic.cpp",
+      "signature": [
+        "INOUT",
+        "INOUT",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN"
+      ]
+    },
+    {
+      "func_id": 206,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/idx_q_fused_reg_4_aiv.cpp",
+      "signature": [
+        "INOUT",
+        "INOUT",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN"
+      ],
+      "vpto_sources": [
+        "kernels/vendor/vpto/idx_q_fused_reg_4/__pypto_vf_idx_q_fused_reg_4_aiv_0.ll"
+      ]
+    },
+    {
+      "func_id": 207,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/_copy_matrix_rows.cpp",
+      "signature": [
+        "IN",
+        "INOUT"
+      ]
+    },
+    {
+      "func_id": 208,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/_prepare_wide_reindex.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "INOUT",
+        "INOUT",
+        "INOUT"
+      ]
+    },
+    {
+      "func_id": 209,
+      "core_type": "aic",
+      "source": "kernels/vendor/aic/_score_prefix_cube.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "INOUT",
+        "IN"
+      ]
+    },
+    {
+      "func_id": 210,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/_score_prefix_vector.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "INOUT",
+        "IN"
+      ],
+      "vpto_sources": [
+        "kernels/vendor/vpto/_score_prefix_group/__pypto_vf__score_prefix_vector_0.ll",
+        "kernels/vendor/vpto/_score_prefix_group/__pypto_vf__score_prefix_vector_1.ll",
+        "kernels/vendor/vpto/_score_prefix_group/__pypto_vf__score_prefix_vector_2.ll",
+        "kernels/vendor/vpto/_score_prefix_group/__pypto_vf__score_prefix_vector_3.ll",
+        "kernels/vendor/vpto/_score_prefix_group/__pypto_vf__score_prefix_vector_4.ll",
+        "kernels/vendor/vpto/_score_prefix_group/__pypto_vf__score_prefix_vector_5.ll"
+      ]
+    },
+    {
+      "func_id": 211,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/_gather_wide_reindex_scores.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "INOUT",
+        "INOUT"
+      ]
+    },
+    {
+      "func_id": 212,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/idx_score_plan_runs.cpp",
+      "signature": [
+        "IN",
+        "INOUT",
+        "IN"
+      ]
+    },
+    {
+      "func_id": 213,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/idx_topk_shards_reg.cpp",
+      "signature": [
+        "IN",
+        "INOUT",
+        "INOUT",
+        "IN",
+        "IN"
+      ],
+      "vpto_sources": [
+        "kernels/vendor/vpto/idx_topk_shards_reg/__pypto_vf_idx_topk_shards_reg_0.ll",
+        "kernels/vendor/vpto/idx_topk_shards_reg/__pypto_vf_idx_topk_shards_reg_1.ll",
+        "kernels/vendor/vpto/idx_topk_shards_reg/__pypto_vf_idx_topk_shards_reg_2.ll",
+        "kernels/vendor/vpto/idx_topk_shards_reg/__pypto_vf_idx_topk_shards_reg_3.ll"
+      ]
+    },
+    {
+      "func_id": 214,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/idx_topk_merge_reg.cpp",
+      "signature": [
+        "IN",
+        "INOUT",
+        "IN",
+        "IN"
+      ],
+      "vpto_sources": [
+        "kernels/vendor/vpto/idx_topk_merge_reg/__pypto_vf_idx_topk_merge_reg_0.ll",
+        "kernels/vendor/vpto/idx_topk_merge_reg/__pypto_vf_idx_topk_merge_reg_1.ll",
+        "kernels/vendor/vpto/idx_topk_merge_reg/__pypto_vf_idx_topk_merge_reg_2.ll",
+        "kernels/vendor/vpto/idx_topk_merge_reg/__pypto_vf_idx_topk_merge_reg_3.ll",
+        "kernels/vendor/vpto/idx_topk_merge_reg/__pypto_vf_idx_topk_merge_reg_4.ll",
+        "kernels/vendor/vpto/idx_topk_merge_reg/__pypto_vf_idx_topk_merge_reg_5.ll"
+      ]
+    },
+    {
+      "func_id": 215,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/_detect_reindex_short_rows.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "INOUT"
+      ],
+      "vpto_sources": [
+        "kernels/vendor/vpto/_detect_reindex_short_rows/__pypto_vf__detect_reindex_short_rows_0.ll"
+      ]
+    },
+    {
+      "func_id": 216,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/_detect_reindex_rows.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "INOUT"
+      ]
+    },
+    {
+      "func_id": 217,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/_reduce_reindex_route.cpp",
+      "signature": [
+        "IN",
+        "INOUT"
+      ]
+    },
+    {
+      "func_id": 218,
+      "core_type": "aic",
+      "source": "kernels/vendor/aic/_score_short_cube.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "INOUT",
+        "IN",
+        "INOUT"
+      ]
+    },
+    {
+      "func_id": 219,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/_score_dense_vector.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "INOUT",
+        "IN",
+        "INOUT"
+      ],
+      "vpto_sources": [
+        "kernels/vendor/vpto/_score_dense_group/__pypto_vf__score_dense_vector_0.ll",
+        "kernels/vendor/vpto/_score_dense_group/__pypto_vf__score_dense_vector_1.ll",
+        "kernels/vendor/vpto/_score_dense_group/__pypto_vf__score_dense_vector_2.ll",
+        "kernels/vendor/vpto/_score_dense_group/__pypto_vf__score_dense_vector_3.ll",
+        "kernels/vendor/vpto/_score_dense_group/__pypto_vf__score_dense_vector_4.ll",
+        "kernels/vendor/vpto/_score_dense_group/__pypto_vf__score_dense_vector_5.ll",
+        "kernels/vendor/vpto/_score_dense_group/__pypto_vf__score_dense_vector_6.ll",
+        "kernels/vendor/vpto/_score_dense_group/__pypto_vf__score_dense_vector_7.ll",
+        "kernels/vendor/vpto/_score_dense_group/__pypto_vf__score_dense_vector_8.ll"
+      ]
+    },
+    {
+      "func_id": 220,
+      "core_type": "aic",
+      "source": "kernels/vendor/aic/_score_short_cube__2.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "INOUT",
+        "IN"
+      ]
+    },
+    {
+      "func_id": 221,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/_score_short_vector.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "INOUT",
+        "IN"
+      ],
+      "vpto_sources": [
+        "kernels/vendor/vpto/_score_short_group/__pypto_vf__score_short_vector_0.ll",
+        "kernels/vendor/vpto/_score_short_group/__pypto_vf__score_short_vector_1.ll"
+      ]
+    },
+    {
+      "func_id": 222,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/_select_short_history.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "INOUT",
+        "IN",
+        "IN"
+      ],
+      "vpto_sources": [
+        "kernels/vendor/vpto/_select_short_history/__pypto_vf__select_short_history_0.ll",
+        "kernels/vendor/vpto/_select_short_history/__pypto_vf__select_short_history_1.ll",
+        "kernels/vendor/vpto/_select_short_history/__pypto_vf__select_short_history_2.ll",
+        "kernels/vendor/vpto/_select_short_history/__pypto_vf__select_short_history_3.ll",
+        "kernels/vendor/vpto/_select_short_history/__pypto_vf__select_short_history_4.ll",
+        "kernels/vendor/vpto/_select_short_history/__pypto_vf__select_short_history_5.ll",
+        "kernels/vendor/vpto/_select_short_history/__pypto_vf__select_short_history_6.ll",
+        "kernels/vendor/vpto/_select_short_history/__pypto_vf__select_short_history_7.ll",
+        "kernels/vendor/vpto/_select_short_history/__pypto_vf__select_short_history_8.ll",
+        "kernels/vendor/vpto/_select_short_history/__pypto_vf__select_short_history_9.ll",
+        "kernels/vendor/vpto/_select_short_history/__pypto_vf__select_short_history_10.ll",
+        "kernels/vendor/vpto/_select_short_history/__pypto_vf__select_short_history_11.ll",
+        "kernels/vendor/vpto/_select_short_history/__pypto_vf__select_short_history_12.ll",
+        "kernels/vendor/vpto/_select_short_history/__pypto_vf__select_short_history_13.ll",
+        "kernels/vendor/vpto/_select_short_history/__pypto_vf__select_short_history_14.ll",
+        "kernels/vendor/vpto/_select_short_history/__pypto_vf__select_short_history_15.ll",
+        "kernels/vendor/vpto/_select_short_history/__pypto_vf__select_short_history_16.ll",
+        "kernels/vendor/vpto/_select_short_history/__pypto_vf__select_short_history_17.ll",
+        "kernels/vendor/vpto/_select_short_history/__pypto_vf__select_short_history_18.ll",
+        "kernels/vendor/vpto/_select_short_history/__pypto_vf__select_short_history_19.ll",
+        "kernels/vendor/vpto/_select_short_history/__pypto_vf__select_short_history_20.ll",
+        "kernels/vendor/vpto/_select_short_history/__pypto_vf__select_short_history_21.ll",
+        "kernels/vendor/vpto/_select_short_history/__pypto_vf__select_short_history_22.ll",
+        "kernels/vendor/vpto/_select_short_history/__pypto_vf__select_short_history_23.ll",
+        "kernels/vendor/vpto/_select_short_history/__pypto_vf__select_short_history_24.ll",
+        "kernels/vendor/vpto/_select_short_history/__pypto_vf__select_short_history_25.ll",
+        "kernels/vendor/vpto/_select_short_history/__pypto_vf__select_short_history_26.ll"
+      ]
+    },
+    {
+      "func_id": 223,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/_prepare_virtual.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "INOUT",
+        "INOUT",
+        "IN"
+      ],
+      "vpto_sources": [
+        "kernels/vendor/vpto/_prepare_virtual/__pypto_vf__prepare_virtual_0.ll"
+      ]
+    },
+    {
+      "func_id": 224,
+      "core_type": "aic",
+      "source": "kernels/vendor/aic/_score_prefix_cube__2.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "INOUT",
+        "IN"
+      ]
+    },
+    {
+      "func_id": 225,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/_score_prefix_vector__2.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "INOUT",
+        "IN"
+      ],
+      "vpto_sources": [
+        "kernels/vendor/vpto/_score_prefix_group__2/__pypto_vf__score_prefix_vector__2_0.ll",
+        "kernels/vendor/vpto/_score_prefix_group__2/__pypto_vf__score_prefix_vector__2_1.ll",
+        "kernels/vendor/vpto/_score_prefix_group__2/__pypto_vf__score_prefix_vector__2_2.ll",
+        "kernels/vendor/vpto/_score_prefix_group__2/__pypto_vf__score_prefix_vector__2_3.ll",
+        "kernels/vendor/vpto/_score_prefix_group__2/__pypto_vf__score_prefix_vector__2_4.ll",
+        "kernels/vendor/vpto/_score_prefix_group__2/__pypto_vf__score_prefix_vector__2_5.ll"
+      ]
+    },
+    {
+      "func_id": 226,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/_select_compact_prefix.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "INOUT",
+        "IN"
+      ],
+      "vpto_sources": [
+        "kernels/vendor/vpto/_select_compact_prefix/__pypto_vf__select_compact_prefix_0.ll",
+        "kernels/vendor/vpto/_select_compact_prefix/__pypto_vf__select_compact_prefix_1.ll",
+        "kernels/vendor/vpto/_select_compact_prefix/__pypto_vf__select_compact_prefix_2.ll",
+        "kernels/vendor/vpto/_select_compact_prefix/__pypto_vf__select_compact_prefix_3.ll",
+        "kernels/vendor/vpto/_select_compact_prefix/__pypto_vf__select_compact_prefix_4.ll"
+      ]
+    },
+    {
+      "func_id": 227,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/_plan_gather_addresses.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "INOUT",
+        "IN"
+      ],
+      "vpto_sources": [
+        "kernels/vendor/vpto/_plan_gather_addresses/__pypto_vf__plan_gather_addresses_0.ll",
+        "kernels/vendor/vpto/_plan_gather_addresses/__pypto_vf__plan_gather_addresses_1.ll"
+      ]
+    },
+    {
+      "func_id": 228,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/_plan_panels.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "INOUT",
+        "IN"
+      ]
+    },
+    {
+      "func_id": 229,
+      "core_type": "aic",
+      "source": "kernels/vendor/aic/_matrix.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "INOUT",
+        "IN",
+        "INOUT",
+        "INOUT",
+        "IN",
+        "IN",
+        "INOUT"
+      ]
+    },
+    {
+      "func_id": 230,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/_preplanned_vector.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "INOUT",
+        "IN",
+        "INOUT",
+        "INOUT",
+        "IN",
+        "IN",
+        "INOUT"
+      ],
+      "vpto_sources": [
+        "kernels/vendor/vpto/_preplanned_score_group/__pypto_vf__preplanned_vector_0.ll",
+        "kernels/vendor/vpto/_preplanned_score_group/__pypto_vf__preplanned_vector_1.ll",
+        "kernels/vendor/vpto/_preplanned_score_group/__pypto_vf__preplanned_vector_2.ll",
+        "kernels/vendor/vpto/_preplanned_score_group/__pypto_vf__preplanned_vector_3.ll",
+        "kernels/vendor/vpto/_preplanned_score_group/__pypto_vf__preplanned_vector_4.ll",
+        "kernels/vendor/vpto/_preplanned_score_group/__pypto_vf__preplanned_vector_5.ll",
+        "kernels/vendor/vpto/_preplanned_score_group/__pypto_vf__preplanned_vector_6.ll",
+        "kernels/vendor/vpto/_preplanned_score_group/__pypto_vf__preplanned_vector_7.ll",
+        "kernels/vendor/vpto/_preplanned_score_group/__pypto_vf__preplanned_vector_8.ll"
+      ]
+    },
+    {
+      "func_id": 231,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/_plan_generic_gather_addresses.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "INOUT"
+      ]
+    },
+    {
+      "func_id": 232,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/_plan_panels__2.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "INOUT",
+        "IN"
+      ]
+    },
+    {
+      "func_id": 233,
+      "core_type": "aic",
+      "source": "kernels/vendor/aic/_matrix__2.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "INOUT",
+        "IN",
+        "INOUT",
+        "INOUT",
+        "IN",
+        "IN",
+        "INOUT"
+      ]
+    },
+    {
+      "func_id": 234,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/_preplanned_vector__2.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "INOUT",
+        "IN",
+        "INOUT",
+        "INOUT",
+        "IN",
+        "IN",
+        "INOUT"
+      ],
+      "vpto_sources": [
+        "kernels/vendor/vpto/_preplanned_score_group__2/__pypto_vf__preplanned_vector__2_0.ll",
+        "kernels/vendor/vpto/_preplanned_score_group__2/__pypto_vf__preplanned_vector__2_1.ll",
+        "kernels/vendor/vpto/_preplanned_score_group__2/__pypto_vf__preplanned_vector__2_2.ll",
+        "kernels/vendor/vpto/_preplanned_score_group__2/__pypto_vf__preplanned_vector__2_3.ll",
+        "kernels/vendor/vpto/_preplanned_score_group__2/__pypto_vf__preplanned_vector__2_4.ll",
+        "kernels/vendor/vpto/_preplanned_score_group__2/__pypto_vf__preplanned_vector__2_5.ll",
+        "kernels/vendor/vpto/_preplanned_score_group__2/__pypto_vf__preplanned_vector__2_6.ll",
+        "kernels/vendor/vpto/_preplanned_score_group__2/__pypto_vf__preplanned_vector__2_7.ll",
+        "kernels/vendor/vpto/_preplanned_score_group__2/__pypto_vf__preplanned_vector__2_8.ll"
+      ]
+    },
+    {
+      "func_id": 235,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/empty_reindex_topk.cpp",
+      "signature": [
+        "IN",
+        "INOUT"
+      ]
+    },
+    {
+      "func_id": 236,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/quant_o_vf_pypto_4.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "INOUT",
+        "INOUT"
+      ],
+      "vpto_sources": [
+        "kernels/vendor/vpto/quant_o_vf_pypto_4/__pypto_vf_quant_o_vf_pypto_4_0.ll",
+        "kernels/vendor/vpto/quant_o_vf_pypto_4/__pypto_vf_quant_o_vf_pypto_4_1.ll",
+        "kernels/vendor/vpto/quant_o_vf_pypto_4/__pypto_vf_quant_o_vf_pypto_4_2.ll"
+      ]
+    },
+    {
+      "func_id": 237,
+      "core_type": "aic",
+      "source": "kernels/vendor/aic/proj_o_a_quant_4_aic.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "INOUT",
+        "INOUT"
+      ]
+    },
+    {
+      "func_id": 238,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/proj_o_a_quant_4_aiv.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "INOUT",
+        "INOUT"
+      ],
+      "vpto_sources": [
+        "kernels/vendor/vpto/proj_o_a_quant_4/__pypto_vf_proj_o_a_quant_4_aiv_0.ll"
+      ]
+    },
+    {
+      "func_id": 239,
+      "core_type": "aic",
+      "source": "kernels/vendor/aic/proj_o_b_hc_post_4_aic.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "INOUT"
+      ]
+    },
+    {
+      "func_id": 240,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/proj_o_b_hc_post_4_aiv.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "INOUT"
+      ],
+      "vpto_sources": [
+        "kernels/vendor/vpto/proj_o_b_hc_post_4/__pypto_vf_proj_o_b_hc_post_4_aiv_0.ll",
+        "kernels/vendor/vpto/proj_o_b_hc_post_4/__pypto_vf_proj_o_b_hc_post_4_aiv_1.ll",
+        "kernels/vendor/vpto/proj_o_b_hc_post_4/__pypto_vf_proj_o_b_hc_post_4_aiv_2.ll",
+        "kernels/vendor/vpto/proj_o_b_hc_post_4/__pypto_vf_proj_o_b_hc_post_4_aiv_3.ll",
+        "kernels/vendor/vpto/proj_o_b_hc_post_4/__pypto_vf_proj_o_b_hc_post_4_aiv_4.ll",
+        "kernels/vendor/vpto/proj_o_b_hc_post_4/__pypto_vf_proj_o_b_hc_post_4_aiv_5.ll"
+      ]
+    },
+    {
+      "func_id": 241,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/hc_collapse_norm_8.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "IN",
+        "INOUT"
+      ],
+      "vpto_sources": [
+        "kernels/vendor/vpto/hc_collapse_norm_8/__pypto_vf_hc_collapse_norm_8_0.ll",
+        "kernels/vendor/vpto/hc_collapse_norm_8/__pypto_vf_hc_collapse_norm_8_1.ll",
+        "kernels/vendor/vpto/hc_collapse_norm_8/__pypto_vf_hc_collapse_norm_8_2.ll",
+        "kernels/vendor/vpto/hc_collapse_norm_8/__pypto_vf_hc_collapse_norm_8_3.ll",
+        "kernels/vendor/vpto/hc_collapse_norm_8/__pypto_vf_hc_collapse_norm_8_4.ll",
+        "kernels/vendor/vpto/hc_collapse_norm_8/__pypto_vf_hc_collapse_norm_8_5.ll"
+      ]
+    },
+    {
+      "func_id": 242,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/mhc_sinkhorn_7.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "INOUT",
+        "INOUT",
+        "INOUT"
+      ],
+      "vpto_sources": [
+        "kernels/vendor/vpto/mhc_sinkhorn_7/__pypto_vf_mhc_sinkhorn_7_0.ll"
+      ]
+    },
+    {
+      "func_id": 243,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/qkv_quant_5.cpp",
+      "signature": [
+        "IN",
+        "INOUT",
+        "INOUT"
+      ],
+      "vpto_sources": [
+        "kernels/vendor/vpto/qkv_quant_5/__pypto_vf_qkv_quant_5_0.ll"
+      ]
+    },
+    {
+      "func_id": 244,
+      "core_type": "aic",
+      "source": "kernels/vendor/aic/proj_q_a_23.cpp",
+      "signature": [
+        "IN",
+        "INOUT",
+        "IN",
+        "IN",
+        "IN"
+      ]
+    },
+    {
+      "func_id": 245,
+      "core_type": "aic",
+      "source": "kernels/vendor/aic/proj_q_a_24.cpp",
+      "signature": [
+        "IN",
+        "INOUT",
+        "IN",
+        "IN",
+        "IN"
+      ]
+    },
+    {
+      "func_id": 246,
+      "core_type": "aic",
+      "source": "kernels/vendor/aic/proj_q_a_25.cpp",
+      "signature": [
+        "IN",
+        "INOUT",
+        "IN",
+        "IN",
+        "IN"
+      ]
+    },
+    {
+      "func_id": 247,
+      "core_type": "aic",
+      "source": "kernels/vendor/aic/proj_q_a_26.cpp",
+      "signature": [
+        "IN",
+        "INOUT",
+        "IN",
+        "IN",
+        "IN"
+      ]
+    },
+    {
+      "func_id": 248,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/q_norm_quant_5.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "INOUT",
+        "INOUT",
+        "INOUT"
+      ],
+      "vpto_sources": [
+        "kernels/vendor/vpto/q_norm_quant_5/__pypto_vf_q_norm_quant_5_0.ll",
+        "kernels/vendor/vpto/q_norm_quant_5/__pypto_vf_q_norm_quant_5_1.ll",
+        "kernels/vendor/vpto/q_norm_quant_5/__pypto_vf_q_norm_quant_5_2.ll",
+        "kernels/vendor/vpto/q_norm_quant_5/__pypto_vf_q_norm_quant_5_3.ll",
+        "kernels/vendor/vpto/q_norm_quant_5/__pypto_vf_q_norm_quant_5_4.ll",
+        "kernels/vendor/vpto/q_norm_quant_5/__pypto_vf_q_norm_quant_5_5.ll",
+        "kernels/vendor/vpto/q_norm_quant_5/__pypto_vf_q_norm_quant_5_6.ll",
+        "kernels/vendor/vpto/q_norm_quant_5/__pypto_vf_q_norm_quant_5_7.ll",
+        "kernels/vendor/vpto/q_norm_quant_5/__pypto_vf_q_norm_quant_5_8.ll",
+        "kernels/vendor/vpto/q_norm_quant_5/__pypto_vf_q_norm_quant_5_9.ll",
+        "kernels/vendor/vpto/q_norm_quant_5/__pypto_vf_q_norm_quant_5_10.ll",
+        "kernels/vendor/vpto/q_norm_quant_5/__pypto_vf_q_norm_quant_5_11.ll",
+        "kernels/vendor/vpto/q_norm_quant_5/__pypto_vf_q_norm_quant_5_12.ll",
+        "kernels/vendor/vpto/q_norm_quant_5/__pypto_vf_q_norm_quant_5_13.ll",
+        "kernels/vendor/vpto/q_norm_quant_5/__pypto_vf_q_norm_quant_5_14.ll",
+        "kernels/vendor/vpto/q_norm_quant_5/__pypto_vf_q_norm_quant_5_15.ll",
+        "kernels/vendor/vpto/q_norm_quant_5/__pypto_vf_q_norm_quant_5_16.ll",
+        "kernels/vendor/vpto/q_norm_quant_5/__pypto_vf_q_norm_quant_5_17.ll",
+        "kernels/vendor/vpto/q_norm_quant_5/__pypto_vf_q_norm_quant_5_18.ll",
+        "kernels/vendor/vpto/q_norm_quant_5/__pypto_vf_q_norm_quant_5_19.ll",
+        "kernels/vendor/vpto/q_norm_quant_5/__pypto_vf_q_norm_quant_5_20.ll",
+        "kernels/vendor/vpto/q_norm_quant_5/__pypto_vf_q_norm_quant_5_21.ll"
+      ]
+    },
+    {
+      "func_id": 249,
+      "core_type": "aic",
+      "source": "kernels/vendor/aic/proj_q_b_17_aic.cpp",
+      "signature": [
+        "INOUT",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN"
+      ]
+    },
+    {
+      "func_id": 250,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/proj_q_b_17_aiv.cpp",
+      "signature": [
+        "INOUT",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN"
+      ],
+      "vpto_sources": [
+        "kernels/vendor/vpto/proj_q_b_17/__pypto_vf_proj_q_b_17_aiv_0.ll",
+        "kernels/vendor/vpto/proj_q_b_17/__pypto_vf_proj_q_b_17_aiv_1.ll",
+        "kernels/vendor/vpto/proj_q_b_17/__pypto_vf_proj_q_b_17_aiv_2.ll",
+        "kernels/vendor/vpto/proj_q_b_17/__pypto_vf_proj_q_b_17_aiv_3.ll",
+        "kernels/vendor/vpto/proj_q_b_17/__pypto_vf_proj_q_b_17_aiv_4.ll"
+      ]
+    },
+    {
+      "func_id": 251,
+      "core_type": "aic",
+      "source": "kernels/vendor/aic/proj_q_b_18_aic.cpp",
+      "signature": [
+        "INOUT",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN"
+      ]
+    },
+    {
+      "func_id": 252,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/proj_q_b_18_aiv.cpp",
+      "signature": [
+        "INOUT",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN"
+      ],
+      "vpto_sources": [
+        "kernels/vendor/vpto/proj_q_b_18/__pypto_vf_proj_q_b_18_aiv_0.ll",
+        "kernels/vendor/vpto/proj_q_b_18/__pypto_vf_proj_q_b_18_aiv_1.ll",
+        "kernels/vendor/vpto/proj_q_b_18/__pypto_vf_proj_q_b_18_aiv_2.ll",
+        "kernels/vendor/vpto/proj_q_b_18/__pypto_vf_proj_q_b_18_aiv_3.ll",
+        "kernels/vendor/vpto/proj_q_b_18/__pypto_vf_proj_q_b_18_aiv_4.ll"
+      ]
+    },
+    {
+      "func_id": 253,
+      "core_type": "aic",
+      "source": "kernels/vendor/aic/proj_q_b_19_aic.cpp",
+      "signature": [
+        "INOUT",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN"
+      ]
+    },
+    {
+      "func_id": 254,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/proj_q_b_19_aiv.cpp",
+      "signature": [
+        "INOUT",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN"
+      ],
+      "vpto_sources": [
+        "kernels/vendor/vpto/proj_q_b_19/__pypto_vf_proj_q_b_19_aiv_0.ll",
+        "kernels/vendor/vpto/proj_q_b_19/__pypto_vf_proj_q_b_19_aiv_1.ll",
+        "kernels/vendor/vpto/proj_q_b_19/__pypto_vf_proj_q_b_19_aiv_2.ll",
+        "kernels/vendor/vpto/proj_q_b_19/__pypto_vf_proj_q_b_19_aiv_3.ll",
+        "kernels/vendor/vpto/proj_q_b_19/__pypto_vf_proj_q_b_19_aiv_4.ll"
+      ]
+    },
+    {
+      "func_id": 255,
+      "core_type": "aic",
+      "source": "kernels/vendor/aic/proj_kv_11.cpp",
+      "signature": [
+        "INOUT",
+        "IN",
+        "IN",
+        "IN",
+        "IN"
+      ]
+    },
+    {
+      "func_id": 256,
+      "core_type": "aic",
+      "source": "kernels/vendor/aic/proj_kv_12.cpp",
+      "signature": [
+        "INOUT",
+        "IN",
+        "IN",
+        "IN",
+        "IN"
+      ]
+    },
+    {
+      "func_id": 257,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/quant_o_vf_pypto_5.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "INOUT",
+        "INOUT"
+      ],
+      "vpto_sources": [
+        "kernels/vendor/vpto/quant_o_vf_pypto_5/__pypto_vf_quant_o_vf_pypto_5_0.ll",
+        "kernels/vendor/vpto/quant_o_vf_pypto_5/__pypto_vf_quant_o_vf_pypto_5_1.ll",
+        "kernels/vendor/vpto/quant_o_vf_pypto_5/__pypto_vf_quant_o_vf_pypto_5_2.ll"
+      ]
+    },
+    {
+      "func_id": 258,
+      "core_type": "aic",
+      "source": "kernels/vendor/aic/proj_o_a_quant_5_aic.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "INOUT",
+        "INOUT"
+      ]
+    },
+    {
+      "func_id": 259,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/proj_o_a_quant_5_aiv.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "INOUT",
+        "INOUT"
+      ],
+      "vpto_sources": [
+        "kernels/vendor/vpto/proj_o_a_quant_5/__pypto_vf_proj_o_a_quant_5_aiv_0.ll"
+      ]
+    },
+    {
+      "func_id": 260,
+      "core_type": "aic",
+      "source": "kernels/vendor/aic/proj_o_b_hc_post_5_aic.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "INOUT"
+      ]
+    },
+    {
+      "func_id": 261,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/proj_o_b_hc_post_5_aiv.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "INOUT"
+      ],
+      "vpto_sources": [
+        "kernels/vendor/vpto/proj_o_b_hc_post_5/__pypto_vf_proj_o_b_hc_post_5_aiv_0.ll",
+        "kernels/vendor/vpto/proj_o_b_hc_post_5/__pypto_vf_proj_o_b_hc_post_5_aiv_1.ll",
+        "kernels/vendor/vpto/proj_o_b_hc_post_5/__pypto_vf_proj_o_b_hc_post_5_aiv_2.ll",
+        "kernels/vendor/vpto/proj_o_b_hc_post_5/__pypto_vf_proj_o_b_hc_post_5_aiv_3.ll",
+        "kernels/vendor/vpto/proj_o_b_hc_post_5/__pypto_vf_proj_o_b_hc_post_5_aiv_4.ll",
+        "kernels/vendor/vpto/proj_o_b_hc_post_5/__pypto_vf_proj_o_b_hc_post_5_aiv_5.ll"
+      ]
+    },
+    {
+      "func_id": 262,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/hc_collapse_norm_9.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "IN",
+        "INOUT",
+        "INOUT",
+        "INOUT"
+      ],
+      "vpto_sources": [
+        "kernels/vendor/vpto/hc_collapse_norm_9/__pypto_vf_hc_collapse_norm_9_0.ll",
+        "kernels/vendor/vpto/hc_collapse_norm_9/__pypto_vf_hc_collapse_norm_9_1.ll",
+        "kernels/vendor/vpto/hc_collapse_norm_9/__pypto_vf_hc_collapse_norm_9_2.ll",
+        "kernels/vendor/vpto/hc_collapse_norm_9/__pypto_vf_hc_collapse_norm_9_3.ll",
+        "kernels/vendor/vpto/hc_collapse_norm_9/__pypto_vf_hc_collapse_norm_9_4.ll",
+        "kernels/vendor/vpto/hc_collapse_norm_9/__pypto_vf_hc_collapse_norm_9_5.ll"
+      ]
+    },
+    {
+      "func_id": 263,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/mhc_sinkhorn_8.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "INOUT",
+        "INOUT",
+        "INOUT"
+      ],
+      "vpto_sources": [
+        "kernels/vendor/vpto/mhc_sinkhorn_8/__pypto_vf_mhc_sinkhorn_8_0.ll"
+      ]
+    },
+    {
+      "func_id": 264,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/capture_dspark_target_hidden.cpp",
+      "signature": [
+        "INOUT",
+        "INOUT"
+      ]
+    },
+    {
+      "func_id": 265,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/decode_publish.cpp",
+      "signature": [
+        "IN",
+        "OUT",
+        "IN",
+        "OUT",
+        "IN",
+        "OUT",
+        "IN",
+        "OUT",
+        "IN",
+        "OUT",
+        "IN",
+        "OUT",
+        "IN",
+        "OUT",
+        "IN",
+        "OUT",
+        "IN",
+        "OUT",
+        "IN",
+        "OUT"
+      ]
+    },
+    {
+      "func_id": 266,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/hc_collapse_norm_10.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "IN",
+        "OUT"
+      ],
+      "vpto_sources": [
+        "kernels/vendor/vpto/hc_collapse_norm_10/__pypto_vf_hc_collapse_norm_10_0.ll",
+        "kernels/vendor/vpto/hc_collapse_norm_10/__pypto_vf_hc_collapse_norm_10_1.ll",
+        "kernels/vendor/vpto/hc_collapse_norm_10/__pypto_vf_hc_collapse_norm_10_2.ll",
+        "kernels/vendor/vpto/hc_collapse_norm_10/__pypto_vf_hc_collapse_norm_10_3.ll",
+        "kernels/vendor/vpto/hc_collapse_norm_10/__pypto_vf_hc_collapse_norm_10_4.ll",
+        "kernels/vendor/vpto/hc_collapse_norm_10/__pypto_vf_hc_collapse_norm_10_5.ll"
+      ]
+    },
+    {
+      "func_id": 267,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/lm_head_select_rows_0.cpp",
+      "signature": [
+        "OUT",
+        "IN",
+        "IN"
+      ]
+    },
+    {
+      "func_id": 268,
+      "core_type": "aic",
+      "source": "kernels/vendor/aic/lm_head_matmul_0_aic.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "OUT"
+      ]
+    },
+    {
+      "func_id": 269,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/lm_head_matmul_0_aiv.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "OUT"
+      ]
+    },
+    {
+      "func_id": 270,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/dspark_rejection_sample.cpp",
+      "signature": [
+        "INOUT",
+        "INOUT",
+        "INOUT",
+        "OUT",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN"
+      ],
+      "vpto_sources": [
+        "kernels/vendor/vpto/dspark_rejection_sample/__pypto_vf_dspark_rejection_sample_0.ll"
+      ]
+    },
+    {
+      "func_id": 271,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/decode_accept.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "IN",
+        "INOUT",
+        "IN",
+        "INOUT",
+        "OUT",
+        "OUT",
+        "OUT",
+        "INOUT",
+        "INOUT",
+        "OUT",
+        "OUT",
+        "IN",
+        "IN",
+        "OUT",
+        "OUT",
+        "OUT",
+        "IN",
+        "OUT"
+      ]
+    },
+    {
+      "func_id": 272,
+      "core_type": "aic",
+      "source": "kernels/vendor/aic/l2_decode_fwd_dspark_incore_194_aic.cpp",
+      "signature": [
+        "INOUT",
+        "INOUT",
+        "IN",
+        "OUT",
+        "IN",
+        "IN"
+      ]
+    },
+    {
+      "func_id": 273,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/l2_decode_fwd_dspark_incore_194_aiv.cpp",
+      "signature": [
+        "INOUT",
+        "INOUT",
+        "IN",
+        "OUT",
+        "IN",
+        "IN"
+      ]
+    },
+    {
+      "func_id": 274,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/rms_norm.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "OUT"
+      ],
+      "vpto_sources": [
+        "kernels/vendor/vpto/rms_norm/__pypto_vf_rms_norm_0.ll"
+      ]
+    },
+    {
+      "func_id": 275,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/qkv_quant_6.cpp",
+      "signature": [
+        "IN",
+        "OUT",
+        "OUT"
+      ],
+      "vpto_sources": [
+        "kernels/vendor/vpto/qkv_quant_6/__pypto_vf_qkv_quant_6_0.ll"
+      ]
+    },
+    {
+      "func_id": 276,
+      "core_type": "aic",
+      "source": "kernels/vendor/aic/proj_kv_14.cpp",
+      "signature": [
+        "INOUT",
+        "IN",
+        "IN",
+        "IN",
+        "IN"
+      ]
+    },
+    {
+      "func_id": 277,
+      "core_type": "aiv",
+      "source": "kernels/vendor/aiv/norm_rope_publish__3.cpp",
+      "signature": [
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "IN",
+        "INOUT"
+      ],
+      "vpto_sources": [
+        "kernels/vendor/vpto/norm_rope_publish__3/__pypto_vf_norm_rope_publish__3_0.ll",
+        "kernels/vendor/vpto/norm_rope_publish__3/__pypto_vf_norm_rope_publish__3_1.ll",
+        "kernels/vendor/vpto/norm_rope_publish__3/__pypto_vf_norm_rope_publish__3_2.ll",
+        "kernels/vendor/vpto/norm_rope_publish__3/__pypto_vf_norm_rope_publish__3_3.ll",
+        "kernels/vendor/vpto/norm_rope_publish__3/__pypto_vf_norm_rope_publish__3_4.ll",
+        "kernels/vendor/vpto/norm_rope_publish__3/__pypto_vf_norm_rope_publish__3_5.ll",
+        "kernels/vendor/vpto/norm_rope_publish__3/__pypto_vf_norm_rope_publish__3_6.ll",
+        "kernels/vendor/vpto/norm_rope_publish__3/__pypto_vf_norm_rope_publish__3_7.ll",
+        "kernels/vendor/vpto/norm_rope_publish__3/__pypto_vf_norm_rope_publish__3_8.ll",
+        "kernels/vendor/vpto/norm_rope_publish__3/__pypto_vf_norm_rope_publish__3_9.ll",
+        "kernels/vendor/vpto/norm_rope_publish__3/__pypto_vf_norm_rope_publish__3_10.ll",
+        "kernels/vendor/vpto/norm_rope_publish__3/__pypto_vf_norm_rope_publish__3_11.ll",
+        "kernels/vendor/vpto/norm_rope_publish__3/__pypto_vf_norm_rope_publish__3_12.ll",
+        "kernels/vendor/vpto/norm_rope_publish__3/__pypto_vf_norm_rope_publish__3_13.ll",
+        "kernels/vendor/vpto/norm_rope_publish__3/__pypto_vf_norm_rope_publish__3_14.ll",
+        "kernels/vendor/vpto/norm_rope_publish__3/__pypto_vf_norm_rope_publish__3_15.ll",
+        "kernels/vendor/vpto/norm_rope_publish__3/__pypto_vf_norm_rope_publish__3_16.ll",
+        "kernels/vendor/vpto/norm_rope_publish__3/__pypto_vf_norm_rope_publish__3_17.ll",
+        "kernels/vendor/vpto/norm_rope_publish__3/__pypto_vf_norm_rope_publish__3_18.ll",
+        "kernels/vendor/vpto/norm_rope_publish__3/__pypto_vf_norm_rope_publish__3_19.ll",
+        "kernels/vendor/vpto/norm_rope_publish__3/__pypto_vf_norm_rope_publish__3_20.ll",
+        "kernels/vendor/vpto/norm_rope_publish__3/__pypto_vf_norm_rope_publish__3_21.ll",
+        "kernels/vendor/vpto/norm_rope_publish__3/__pypto_vf_norm_rope_publish__3_22.ll",
+        "kernels/vendor/vpto/norm_rope_publish__3/__pypto_vf_norm_rope_publish__3_23.ll",
+        "kernels/vendor/vpto/norm_rope_publish__3/__pypto_vf_norm_rope_publish__3_24.ll",
+        "kernels/vendor/vpto/norm_rope_publish__3/__pypto_vf_norm_rope_publish__3_25.ll",
+        "kernels/vendor/vpto/norm_rope_publish__3/__pypto_vf_norm_rope_publish__3_26.ll",
+        "kernels/vendor/vpto/norm_rope_publish__3/__pypto_vf_norm_rope_publish__3_27.ll",
+        "kernels/vendor/vpto/norm_rope_publish__3/__pypto_vf_norm_rope_publish__3_28.ll",
+        "kernels/vendor/vpto/norm_rope_publish__3/__pypto_vf_norm_rope_publish__3_29.ll",
+        "kernels/vendor/vpto/norm_rope_publish__3/__pypto_vf_norm_rope_publish__3_30.ll",
+        "kernels/vendor/vpto/norm_rope_publish__3/__pypto_vf_norm_rope_publish__3_31.ll",
+        "kernels/vendor/vpto/norm_rope_publish__3/__pypto_vf_norm_rope_publish__3_32.ll",
+        "kernels/vendor/vpto/norm_rope_publish__3/__pypto_vf_norm_rope_publish__3_33.ll",
+        "kernels/vendor/vpto/norm_rope_publish__3/__pypto_vf_norm_rope_publish__3_34.ll",
+        "kernels/vendor/vpto/norm_rope_publish__3/__pypto_vf_norm_rope_publish__3_35.ll",
+        "kernels/vendor/vpto/norm_rope_publish__3/__pypto_vf_norm_rope_publish__3_36.ll",
+        "kernels/vendor/vpto/norm_rope_publish__3/__pypto_vf_norm_rope_publish__3_37.ll",
+        "kernels/vendor/vpto/norm_rope_publish__3/__pypto_vf_norm_rope_publish__3_38.ll",
+        "kernels/vendor/vpto/norm_rope_publish__3/__pypto_vf_norm_rope_publish__3_39.ll"
+      ]
+    }
+  ],
+  "host_tensor_indices": [
+    83,
+    84
+  ]
+}
