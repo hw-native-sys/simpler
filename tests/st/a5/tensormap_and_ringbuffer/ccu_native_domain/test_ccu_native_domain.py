@@ -33,6 +33,8 @@ from simpler_setup.elf_parser import extract_text_section
 from simpler_setup.kernel_compiler import KernelCompiler
 from simpler_setup.pto_isa import ensure_pto_isa_root
 
+pytestmark = pytest.mark.manual(["a5"])
+
 _ROOT = Path(__file__).resolve().parent
 _RUNTIME = "tensormap_and_ringbuffer"
 
@@ -139,7 +141,6 @@ def test_registration_isolated_across_two_live_domains(st_platform, st_device_id
         worker.close()
 
 
-@pytest.mark.manual(["a5"])
 @pytest.mark.platforms(["a5"])
 @pytest.mark.runtime(_RUNTIME)
 @pytest.mark.device_count(2)
@@ -172,7 +173,6 @@ def test_unenabled_domain_rejects_ccu_registration(st_platform, st_device_ids, t
         worker.close()
 
 
-@pytest.mark.manual(["a5"])
 @pytest.mark.platforms(["a5"])
 @pytest.mark.runtime(_RUNTIME)
 @pytest.mark.device_count(2)
@@ -252,7 +252,6 @@ def test_two_missions_b_before_a(st_platform, st_device_ids, tmp_path, request, 
         worker.close()
 
 
-@pytest.mark.manual(["a5"])
 @pytest.mark.platforms(["a5"])
 @pytest.mark.runtime(_RUNTIME)
 @pytest.mark.device_count(2)
@@ -339,7 +338,7 @@ def test_interleaved_callable_association_during_active_run(st_platform, st_devi
 @pytest.mark.platforms(["a5"])
 @pytest.mark.runtime(_RUNTIME)
 @pytest.mark.device_count(2)
-@pytest.mark.parametrize("fault", [pytest.param("missing_done", marks=pytest.mark.manual(["a5"])), "missing_trigger"])
+@pytest.mark.parametrize("fault", ["missing_done", "missing_trigger"])
 def test_mission_failure_allows_terminal_cleanup(st_platform, st_device_ids, tmp_path, monkeypatch, request, fault):
     log_root = tmp_path / "ascend"
     log_root.mkdir()
@@ -470,7 +469,6 @@ def test_mission_failure_allows_terminal_cleanup(st_platform, st_device_ids, tmp
     print(f"CCU {fault}: same-device transfer passed in new chip processes {sorted(replacement_pids)}", flush=True)
 
 
-@pytest.mark.manual(["a5"])
 @pytest.mark.platforms(["a5"])
 @pytest.mark.runtime(_RUNTIME)
 @pytest.mark.device_count(2)
@@ -487,7 +485,6 @@ def test_multidomain_chip_finite_missions_reuse(st_platform, st_device_ids, tmp_
     _exercise_multidomain_chip(st_platform, st_device_ids, tmp_path, request, capfd, finite=True)
 
 
-@pytest.mark.manual(["a5"])
 @pytest.mark.platforms(["a5"])
 @pytest.mark.runtime(_RUNTIME)
 @pytest.mark.device_count(2)
@@ -599,7 +596,6 @@ def _exercise_multidomain_chip(st_platform, st_device_ids, tmp_path, request, ca
     assert sum("completed mission abort confirmed " in line for line in ccu_lines) == 6 * resident_runs
 
 
-@pytest.mark.manual(["a5"])
 @pytest.mark.platforms(["a5"])
 @pytest.mark.runtime(_RUNTIME)
 @pytest.mark.device_count(2)

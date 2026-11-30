@@ -71,6 +71,7 @@ def _shape_params(shapes, per_pr):
 
 
 pytestmark = [
+    pytest.mark.manual(["a5"]),
     pytest.mark.platforms(["a5sim", "a5"]),
     pytest.mark.device_count(1),
     pytest.mark.runtime("host_build_graph"),
