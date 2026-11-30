@@ -19,8 +19,6 @@ import struct
 from collections import Counter, defaultdict, deque
 from pathlib import Path
 
-from ortools.sat.python import cp_model
-
 QUANTUM_NS = 100
 
 
@@ -147,6 +145,9 @@ def _add_dependencies(model, nodes, edges, starts, ends, lower_duration):
 
 def solve_model(nodes, edges, capacities, seconds=3, previous=None):
     """Return a proven lower bound and a separately validated feasible schedule."""
+    # The binary plan reader is also usable without the optional solver.
+    from ortools.sat.python import cp_model  # noqa: PLC0415
+
     if seconds <= 0 or not capacities or any(value <= 0 for value in capacities.values()):
         raise ValueError("Positive solver time and capacities are required")
     if not nodes:
