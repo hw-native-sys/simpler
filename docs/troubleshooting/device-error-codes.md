@@ -128,7 +128,7 @@ for the API and supported exit contract.
 
 Code 104 can be reported before or after device execution starts:
 
-- **Host bind:** one ready queue has more than 32768 reachable tasks. This is
+- **Host bind:** one ready queue has more than 131072 reachable tasks. This is
   the supported single-queue population ceiling; larger graphs are rejected
   during bind and never reach the device. Split the graph or reduce the number
   of tasks routed to that queue.
