@@ -50,6 +50,9 @@ TEST(CalendarPhases, PeerDiamondPreservesBothOriginalJoinWaits) {
     const std::vector<RangeCalendarInput> inputs{{&phases[0], plan, false}};
     RangeCalendarImage image;
     ASSERT_TRUE(build_range_calendar(inputs, {}, tasks.size(), clusters, &image));
+    // The diamond uses AIC0/1 and the first two Vector workers.
+    EXPECT_EQ(image.range_worker_end[0], 2U);
+    EXPECT_EQ(image.range_worker_end[1], clusters + 2U);
     ASSERT_EQ(image.peer_single_waits, 0U);
     ASSERT_EQ(image.peer_double_waits, 1U);
     ASSERT_NE(image.peer_endpoints_offset, 0U);

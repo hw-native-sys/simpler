@@ -658,7 +658,12 @@ inline __aicore__ bool percounter_calendar_enter(
     }
 
     ProfileScope mix_scope(cfg.scalar, ProfilePhase::MixRendezvous, entry);
+#if defined(__DAV_CUBE__)
+    // The admitted cube worker is physical lane zero in every A5 cluster.
+    constexpr uint32_t lane = 0;
+#else
     const uint32_t lane = static_cast<uint32_t>(cfg.cluster_lane);
+#endif
     auto *signal = &cfg.ssbuf->mix;
     // Tokens are per-lane ordinals across phases. A newer token also
     // satisfies an observer still polling an older arrival or release.

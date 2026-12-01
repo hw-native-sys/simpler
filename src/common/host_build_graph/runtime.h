@@ -225,7 +225,7 @@ inline __aicore__ void aicore_stage_native_report(
  */
 struct alignas(64) SchedulerBootstrapInputs {
     volatile uint32_t runtime_mode;         // SCHEDULER_RUNTIME_MODE_*; 0 before publication
-    volatile uint32_t reserved_;            // keeps worker_context_base 8-byte aligned
+    uint32_t calendar_worker_limits;        // Exclusive A5 worker bounds: low 16 bits AIC, high 16 bits AIV.
     volatile uint64_t worker_context_base;  // A5 calendar control or WSE worker contexts
     uint64_t lifecycle_notify_address;      // A5 calendar SoC SRAM START/EXIT broadcast
     uint64_t rejected_exit_address;         // Launch-cleared per-worker slots for rejected discovery
@@ -548,6 +548,7 @@ public:
         uint64_t rejected_exit_address = 0
     ) {
         dev.scheduler_bootstrap.runtime_mode = mode;
+        dev.scheduler_bootstrap.calendar_worker_limits = 0;
         dev.scheduler_bootstrap.worker_context_base = worker_context_base;
         dev.scheduler_bootstrap.lifecycle_notify_address = lifecycle_notify_address;
         dev.scheduler_bootstrap.rejected_exit_address = rejected_exit_address;
