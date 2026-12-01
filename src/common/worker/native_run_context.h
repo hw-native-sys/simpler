@@ -80,6 +80,7 @@ struct NativeRunContext {
     int completion_rc{-1};
     bool result_observed{false};
     bool physical_complete{false};
+    uint64_t arena_image_revision{0};
     bool execution_retired{false};
     // This call's finished host-phase export requirement, retained across slot reuse.
     bool clock_alignment_log_required{false};

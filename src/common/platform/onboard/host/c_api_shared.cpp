@@ -1997,6 +1997,7 @@ int simpler_prepare_run(
             LOG_ERROR("simpler_prepare_run: publishing this run's image failed: %d (%s)", rc, state->trace_attrs);
             return cleanup_failed_prepare(state, rc);
         }
+        state->arena_image_revision = state->descriptor.arena_bank == 0 ? runner->arena_image_revision() : 0;
         emit_host_dep_gen_graph(runner, state->config, state->descriptor.run_epoch, state->trace_attrs);
         // This run's own input bytes, into the buffers its bind just named.
         {
@@ -2852,6 +2853,10 @@ static int finalize_native_run(DeviceContextHandle ctx, RuntimeHandle runtime, b
     if (state->retired_host_staging != nullptr && state->runner->accepts_new_run()) {
         state->runner->free_tensor(state->retired_host_staging);
         state->retired_host_staging = nullptr;
+    }
+    if (launched && state->physical_complete && execution_rc == 0 && validation_rc == 0 && resources_rc == 0 &&
+        reclaim_rc == 0) {
+        state->runner->note_completed_arena_image(state->arena_image_revision);
     }
     state->runner->release_native_run_observation(state);
     destroy_native_run_context(state);

@@ -661,3 +661,98 @@ TEST_F(KernelArgsPublication, AppendedResetPreservesEarlierMetadataAndOwnsItsSna
     EXPECT_EQ(rts.queued[1].target, &reset_target);
     EXPECT_EQ(rts.queued[2].target, slot.runtime_args);
 }
+
+TEST(CaptureInit, FailedCopyRetainsSnapshotAndSuccessfulCopyNeedsCommit) {
+    int image = 47, target = -1, tail = 9, tail_target = 0;
+    RuntimeLaunchMetadata m;
+    HostMetadataRegion region{&target, &image, sizeof(image)};
+    ASSERT_EQ(m.prepare(&region, 1), 0);
+    ASSERT_EQ(m.append({&tail_target, &tail, sizeof(tail)}), 0);
+    image = 100;
+    tail = 100;
+    bool copied = true;
+    EXPECT_EQ(
+        m.copy_region(
+            &target, sizeof(target),
+            [](void *, const void *, size_t) {
+                return -42;
+            },
+            &copied
+        ),
+        -42
+    );
+    EXPECT_FALSE(copied);
+    EXPECT_EQ(m.size(), 2 * sizeof(int));
+    EXPECT_EQ(
+        m.copy_region(
+            &target, sizeof(target),
+            [](void *d, const void *s, size_t n) {
+                std::memcpy(d, s, n);
+                return 0;
+            },
+            &copied
+        ),
+        0
+    );
+    EXPECT_TRUE(copied);
+    EXPECT_EQ(target, 47);
+    EXPECT_EQ(m.size(), 2 * sizeof(int));
+    m.discard_region(&target, sizeof(target));
+    EXPECT_EQ(m.size(), sizeof(int));
+    int source = 0;
+    ASSERT_EQ(
+        m.publish(
+            &source, sizeof(source),
+            [](void *d, const void *s, size_t n) {
+                std::memcpy(d, s, n);
+                return 0;
+            }
+        ),
+        0
+    );
+    EXPECT_EQ(tail_target, 9);
+}
+TEST(CaptureInit, MissingOrWrongLengthCannotSuppressMetadata) {
+    int target = 0, image = 47;
+    RuntimeLaunchMetadata m;
+    HostMetadataRegion region{&target, &image, sizeof(image)};
+    ASSERT_EQ(m.prepare(&region, 1), 0);
+    bool copied = true;
+    EXPECT_EQ(
+        m.copy_region(
+            &target, 1,
+            [](void *, const void *, size_t) {
+                ADD_FAILURE();
+                return 0;
+            },
+            &copied
+        ),
+        0
+    );
+    EXPECT_FALSE(copied);
+    m.discard_region(&target, 1);
+    EXPECT_EQ(m.size(), sizeof(int));
+}
+TEST(CaptureInit, SharedSourceLivesThroughUncommittedInitialization) {
+    auto source = std::make_shared<int>(47);
+    int target = 0;
+    RuntimeLaunchMetadata m;
+    ASSERT_EQ(m.prepare_pinned(&target, sizeof(int), source), 0);
+    auto retained = m.pinned_sources();
+    bool copied = false;
+    ASSERT_EQ(
+        m.copy_region(
+            &target, sizeof(int),
+            [](void *d, const void *s, size_t n) {
+                std::memcpy(d, s, n);
+                return 0;
+            },
+            &copied
+        ),
+        0
+    );
+    EXPECT_EQ(source.use_count(), 3);
+    m.discard_region(&target, sizeof(int));
+    EXPECT_EQ(source.use_count(), 2);
+    EXPECT_EQ(target, 47);
+}

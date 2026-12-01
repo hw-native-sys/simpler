@@ -212,6 +212,7 @@ inline ArenaTransactionResult run_arena_replacement_transaction(
 class PrebuiltRuntimeArenaCache {
 public:
     void invalidate() {
+        ++revision_;
         valid_ = false;
         hash_ = 0;
         key_.clear();
@@ -223,6 +224,16 @@ public:
     }
 
     bool is_valid() const { return valid_; }
+    uint64_t revision() const { return revision_; }
+    bool image_region(void **target, size_t *bytes) const {
+        if (!valid_ || image_.empty()) return false;
+        *target = runtime_arena_base_;
+        *bytes = image_.size();
+        return true;
+    }
+    bool owns_image(const void *target, const void *source, size_t bytes) const {
+        return valid_ && target == runtime_arena_base_ && source == image_.data() && bytes == image_.size();
+    }
 
     bool lookup(
         uint64_t hash, const void *key_data, size_t key_size, void **gm_heap_base, void **sm_base,
@@ -247,6 +258,7 @@ public:
         uint64_t hash, const void *key_data, size_t key_size, void *gm_heap_base, void *sm_base,
         void *runtime_arena_base, size_t runtime_off, const void *image_data, size_t image_size
     ) {
+        ++revision_;
         valid_ = false;
         hash_ = hash;
         key_.assign(static_cast<const uint8_t *>(key_data), static_cast<const uint8_t *>(key_data) + key_size);
@@ -259,6 +271,7 @@ public:
     }
 
 private:
+    uint64_t revision_{0};
     bool valid_{false};
     uint64_t hash_{0};
     std::vector<uint8_t> key_;

@@ -1300,7 +1300,33 @@ int DeviceRunnerBase::acquire_graph_staging(
 
 int DeviceRunnerBase::stage_launch_metadata(uint32_t pipeline_slot, const HostMetadataRegion *regions, size_t count) {
     if (pipeline_slot >= submission_storage_.size()) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
-    return submission_storage_[pipeline_slot]->args.staged_launch_metadata.prepare(regions, count);
+    auto &metadata = submission_storage_[pipeline_slot]->args.staged_launch_metadata;
+    // Consumed by any publication attempt; a cancelled or failed run cannot
+    // manufacture a new completion proof.
+    const uint64_t resident = resident_arena_revision_.exchange(0, std::memory_order_acq_rel);
+    if (count == 1 && regions != nullptr &&
+        prebuilt_runtime_arena_cache_.owns_image(regions[0].device_target, regions[0].host_source, regions[0].bytes)) {
+        const auto &region = regions[0];
+        const uint64_t revision = prebuilt_runtime_arena_cache_.revision();
+        if (resident == revision && !native_run_active()) {
+            return metadata.prepare(nullptr, 0);
+        }
+        if (!pinned_arena_image_ || pinned_arena_revision_ != revision) {
+            void *source = nullptr;
+            const int rc = rtMallocHost(&source, region.bytes, 0);
+            if (rc != 0) return rc;
+            if (source == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
+            std::shared_ptr<const void> image(source, [](const void *ptr) {
+                // A failed Host free leaves the allocation live, never reused.
+                (void)rtFreeHost(const_cast<void *>(ptr));
+            });
+            std::memcpy(source, region.host_source, region.bytes);
+            pinned_arena_image_ = std::move(image);
+            pinned_arena_revision_ = revision;
+        }
+        return metadata.prepare_pinned(region.device_target, region.bytes, pinned_arena_image_);
+    }
+    return metadata.prepare(regions, count);
 }
 
 int DeviceRunnerBase::publish_graph_section(
@@ -3315,6 +3341,8 @@ int DeviceRunnerBase::finalize_common_impl(bool abandon_device_resources) {
         }
     }
     prebuilt_runtime_arena_cache_.invalidate();
+    pinned_arena_image_.reset();
+    pinned_arena_revision_ = 0;
 
     if (abandon_device_resources) {
         abandon_scheduler_state_storage();
@@ -4024,11 +4052,8 @@ int DeviceRunnerBase::retain_external_run_resources(
     // External -> native -> storage is the diagnostic admission lock order.
     // Duplicate retention must be refused before pool allocation or replacement
     // of an earlier successful artifact, including after that reference ended.
-    std::unique_lock<std::mutex> native_lock;
-    if (prepared.dfx.diagnostics_any()) {
-        native_lock = std::unique_lock<std::mutex>(native_run_mu_);
-        if (active_native_run_count_ != 0) return PTO_RUNTIME_ERR_INVALID_STATE;
-    }
+    std::unique_lock<std::mutex> native_lock(native_run_mu_);
+    if (prepared.dfx.diagnostics_any() && active_native_run_count_ != 0) return PTO_RUNTIME_ERR_INVALID_STATE;
     {
         std::lock_guard<std::mutex> storage_lock(prepared_storage_mutex_);
         const auto use = std::find_if(prepared_uses_.begin(), prepared_uses_.end(), [&](const auto &entry) {
@@ -4038,6 +4063,18 @@ int DeviceRunnerBase::retain_external_run_resources(
     }
     rc = prepare_submission_resources(prepared);
     if (rc != 0) return rc;
+    void *initialized_arena = nullptr;
+    size_t initialized_bytes = 0;
+    bool initialized = false;
+    if (execution_mode_latch().is_kernel() && !prepared.dfx.diagnostics_any() && active_native_run_count_ == 0 &&
+        prebuilt_runtime_arena_cache_.image_region(&initialized_arena, &initialized_bytes)) {
+        // The caller stream is not capturing, the bank is retained by this
+        // preparation, and the native claim lock excludes an eager reader.
+        // Other-stream global capture can still prohibit this synchronous API;
+        // that verdict leaves the snapshot available to the recorded path.
+        rc = prepared.kernel_args.initialize_metadata_region(initialized_arena, initialized_bytes, &initialized);
+        if (rc != 0 && rc != ACL_ERROR_RT_CAPTURE_MODE_NOT_SUPPORT) return rc;
+    }
     auto reference = std::make_unique<ExternalRunReference>();
     reference->identity = prepared.identity;
     reference->resources = resources;
@@ -4123,6 +4160,7 @@ int DeviceRunnerBase::retain_external_run_resources(
     // A cached TMR image names this bank. Its next bind must take the normal
     // arena acquisition path so retention can replace the backing before writes.
     prebuilt_runtime_arena_cache_.invalidate();
+    if (initialized) prepared.kernel_args.commit_metadata_initialization(initialized_arena, initialized_bytes);
     prepared.caller_stream = caller_stream;
     *out_reference = key;
     published = true;

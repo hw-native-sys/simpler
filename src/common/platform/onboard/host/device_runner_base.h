@@ -486,6 +486,14 @@ public:
     void free_tensor(void *dev_ptr);
     int copy_to_device(void *dev_ptr, const void *host_ptr, std::size_t bytes);
     int stage_launch_metadata(uint32_t pipeline_slot, const HostMetadataRegion *regions, size_t count);
+    uint64_t arena_image_revision() const {
+        return prebuilt_runtime_arena_cache_.is_valid() ? prebuilt_runtime_arena_cache_.revision() : 0;
+    }
+    void note_completed_arena_image(uint64_t revision) {
+        if (revision != 0 && revision == arena_image_revision()) {
+            resident_arena_revision_.store(revision, std::memory_order_release);
+        }
+    }
     int copy_from_device(void *host_ptr, const void *dev_ptr, std::size_t bytes);
 
     /**
@@ -3309,6 +3317,9 @@ protected:
     // publication that moved a base leaves it invalid and a transaction that
     // changed nothing leaves it answerable.
     PrebuiltRuntimeArenaCache prebuilt_runtime_arena_cache_;
+    std::atomic<uint64_t> resident_arena_revision_{0};
+    uint64_t pinned_arena_revision_{0};
+    std::shared_ptr<const void> pinned_arena_image_;
 
     // Persistent AICPU / AICore streams created in
     // `initialize_program_device()` and torn down in the subclass's

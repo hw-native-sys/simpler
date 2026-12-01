@@ -169,6 +169,8 @@ struct SlotPersistentArgs {
 
     // Bind hands owned metadata values to prepare; launch consumes them once.
     RuntimeLaunchMetadata staged_launch_metadata;
+    // These sources share the slot's proven-completion or abandonment lifetime.
+    std::vector<std::shared_ptr<const void>> retained_metadata_sources;
 
     Runtime *runtime_args{nullptr};  // device block holding the Runtime descriptor
     uint64_t runtime_bytes{0};       // committed length: the full device extent, not a published prefix
@@ -299,6 +301,10 @@ struct KernelArgsHelper {
     int prepare_runtime_args(const Runtime &host_runtime, MemoryAllocator &allocator, SlotPersistentArgs &slot);
 
     int prepare_kernel_invocation(const simpler::tmr::KernelCallableIdentity &identity);
+
+    // The caller excludes arena readers and capture before the synchronous copy.
+    int initialize_metadata_region(void *target, size_t bytes, bool *initialized);
+    void commit_metadata_initialization(void *target, size_t bytes) { launch_metadata_.discard_region(target, bytes); }
 
     /**
      * Consume the snapshot by enqueueing metadata H2D on `stream`, having recorded

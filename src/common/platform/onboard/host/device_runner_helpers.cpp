@@ -169,12 +169,14 @@ int KernelArgsHelper::prepare_runtime_args(
         // here rather than inherited.
         slot.published_prefix_bytes = 0;
     }
-    const uint64_t metadata_bytes = slot.staged_launch_metadata.size();
+    const uint64_t metadata_bytes = slot.staged_launch_metadata.staging_size();
     if (metadata_bytes > UINT64_MAX - runtime_extent) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
     const uint64_t upload_bytes = runtime_extent + metadata_bytes;
     // Reservation excludes every previous DMA reader before this storage grows.
     // A failed free retains ownership; a failed allocation leaves a retryable slot.
-    if (slot.runtime_upload_source != nullptr && slot.runtime_upload_bytes < upload_bytes) {
+    const bool uses_pinned_template = metadata_bytes < slot.staged_launch_metadata.size();
+    if (slot.runtime_upload_source != nullptr && (slot.runtime_upload_bytes < upload_bytes ||
+                                                  (uses_pinned_template && slot.runtime_upload_bytes > upload_bytes))) {
         const int free_rc = rtFreeHost(slot.runtime_upload_source);
         if (free_rc != 0) return free_rc;
         slot.runtime_upload_source = nullptr;
@@ -214,9 +216,22 @@ int KernelArgsHelper::prepare_runtime_args(
     // Definition section, which the publication compares against what the bind
     // staged on the slot.
     graph_section_bytes_ = runtime_graph_section_bytes(host_runtime);
+    slot.retained_metadata_sources = slot.staged_launch_metadata.pinned_sources();
     launch_metadata_ = std::move(slot.staged_launch_metadata);
     runtime_args_state_ = RuntimeArgsState::Prepared;
     return 0;
+}
+
+int KernelArgsHelper::initialize_metadata_region(void *target, size_t bytes, bool *initialized) {
+    *initialized = false;
+    if (runtime_args_state_ != RuntimeArgsState::Prepared) return PTO_RUNTIME_ERR_INVALID_STATE;
+    return launch_metadata_.copy_region(
+        target, bytes,
+        [](void *dst, const void *src, size_t n) {
+            return rtMemcpy(dst, n, src, n, RT_MEMCPY_HOST_TO_DEVICE);
+        },
+        initialized
+    );
 }
 
 bool KernelArgsHelper::build_launch_package() {
@@ -538,4 +553,10 @@ int release_slot_persistent_args(SlotPersistentArgs &slot, MemoryAllocator &allo
 // queued DMA may still read the pinned source as well as name the device block.
 // Freeing that source before a reader stops is a host-memory use-after-free;
 // abandonment leaves it allocated for the rest of this process.
-void abandon_slot_persistent_args(SlotPersistentArgs &slot) { slot = SlotPersistentArgs{}; }
+void abandon_slot_persistent_args(SlotPersistentArgs &slot) {
+    if (!slot.retained_metadata_sources.empty()) {
+        // Completion is unproven; keep the DMA owners alive until process exit.
+        (void)new std::vector<std::shared_ptr<const void>>(std::move(slot.retained_metadata_sources));
+    }
+    slot = SlotPersistentArgs{};
+}
