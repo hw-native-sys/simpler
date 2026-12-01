@@ -1351,7 +1351,39 @@ int DeviceRunnerBase::stage_launch_metadata(
     uint32_t pipeline_slot, const HostMetadataRegion *regions, size_t count, std::vector<HbgImageReference> *owner
 ) {
     if (pipeline_slot >= submission_storage_.size()) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
-    return submission_storage_[pipeline_slot]->args.staged_launch_metadata.prepare(regions, count, true, owner);
+    auto &slot = submission_storage_[pipeline_slot]->args;
+    if (slot.arena_initialization_enabled && count == 1 && regions != nullptr && !regions[0].execution_image &&
+        regions[0].device_target != nullptr && regions[0].host_source != nullptr && regions[0].bytes != 0) {
+        std::lock_guard<std::mutex> lock(native_run_mu_);
+        if (active_native_run_count_ == 0) {
+            const auto &image = regions[0];
+            const bool cached =
+                prebuilt_runtime_arena_cache_.owns_image(image.device_target, image.host_source, image.bytes);
+            if (cached && prebuilt_runtime_arena_cache_.initialized())
+                return slot.staged_launch_metadata.prepare(nullptr, 0);
+            invalidate_arena_initialization();
+            const int rc =
+                rtMemcpy(image.device_target, image.bytes, image.host_source, image.bytes, RT_MEMCPY_HOST_TO_DEVICE);
+            if (rc == 0) {
+                // This proof records a completed initialization, independent of user-kernel execution.
+                if (cached) prebuilt_runtime_arena_cache_.mark_initialized();
+                else initialized_arena_image_ = image;
+                return slot.staged_launch_metadata.prepare(nullptr, 0);
+            }
+            if (rc != ACL_ERROR_RT_CAPTURE_MODE_NOT_SUPPORT) return rc;
+        }
+    }
+    // An ordered publication may be partial or may never execute. It does not
+    // establish a new synchronous-initialization proof.
+    invalidate_arena_initialization();
+    return slot.staged_launch_metadata.prepare(regions, count, true, owner);
+}
+
+void DeviceRunnerBase::configure_arena_initialization(uint32_t slot, bool enabled) {
+    submission_storage_[slot]->args.arena_initialization_enabled = enabled;
+    if (!enabled) invalidate_arena_initialization();
+    // Only a successful synchronous copy in this bind may certify its store.
+    initialized_arena_image_ = {};
 }
 
 int DeviceRunnerBase::publish_graph_section(
@@ -1580,6 +1612,11 @@ void DeviceRunnerBase::mark_prebuilt_runtime_arena_cached(
     prebuilt_runtime_arena_cache_.store(
         hash, key_data, key_size, gm_heap_base, sm_base, runtime_arena_base, runtime_off, image_data, image_size
     );
+    if (initialized_arena_image_.device_target == runtime_arena_base &&
+        initialized_arena_image_.host_source == image_data && initialized_arena_image_.bytes == image_size) {
+        prebuilt_runtime_arena_cache_.mark_initialized();
+    }
+    initialized_arena_image_ = {};
 }
 
 int DeviceRunnerBase::setup_static_arena(

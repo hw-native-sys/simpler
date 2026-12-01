@@ -5628,4 +5628,187 @@ TEST_F(NativeAdmissionTest, SeparateCallerRunsKeepIndependentDiagnosticWindows) 
     EXPECT_TRUE(std::filesystem::exists(std::filesystem::path(args_prefix) / "args_dump/args_dump.json"));
     cleanup.dismiss();
 }
+
+namespace {
+HostMetadataRegion cached_arena_region(Runner &runner) {
+    const uint8_t key = 7;
+    void *heap = nullptr, *sm = nullptr, *target = nullptr;
+    size_t offset = 0, bytes = 0;
+    const void *source = nullptr;
+    EXPECT_TRUE(
+        runner.lookup_prebuilt_runtime_arena_cache(0, 7, &key, 1, &heap, &sm, &target, &offset, &source, &bytes)
+    );
+    return {target, source, bytes};
+}
+void cache_arena_region(Runner &runner, void *target, const void *source, size_t bytes) {
+    const uint8_t key = 7;
+    runner.mark_prebuilt_runtime_arena_cached(0, 7, &key, 1, target, target, target, 0, source, bytes);
+}
+}  // namespace
+
+TEST_F(NativeAdmissionTest, ProgramPreparationInitializesArenaWithoutManualOptIn) {
+    Runner runner;
+    ASSERT_EQ(runner.execution_mode_latch().latch(SIMPLER_MODE_PROGRAM), 0);
+    std::array<uint8_t, 64> source{}, target{};
+    source.fill(19);
+    for (uint64_t epoch = 1; epoch <= 2; ++epoch) {
+        Attempt attempt(runner, 0, epoch);
+        ASSERT_EQ(attempt.prepare(), 0);
+        cache_arena_region(runner, target.data(), source.data(), source.size());
+        const auto image = cached_arena_region(runner);
+        ASSERT_EQ(runner.stage_launch_metadata(0, &image, 1, nullptr), 0);
+        EXPECT_EQ(target, source);
+        EXPECT_EQ(runner.result_storage().args.staged_launch_metadata.size(), 0u);
+        ASSERT_EQ(simpler_finalize_run(&runner, attempt.storage), 0);
+        target.fill(0);
+    }
+}
+
+TEST_F(NativeAdmissionTest, ArenaInitializationIsReusableBeforeAnyUserExecution) {
+    Runner runner;
+    std::array<uint8_t, 64> source{}, target{};
+    source.fill(19);
+    HostMetadataRegion image{target.data(), source.data(), source.size()};
+    runner.configure_arena_initialization(0, true);
+    const auto uploads = control().uploads.size();
+    ASSERT_EQ(runner.stage_launch_metadata(0, &image, 1, nullptr), 0);
+    EXPECT_EQ(target, source);
+    cache_arena_region(runner, target.data(), source.data(), source.size());
+    image = cached_arena_region(runner);
+    target.fill(31);
+    for (int i = 0; i < 3; ++i) {
+        runner.configure_arena_initialization(0, true);
+        ASSERT_EQ(runner.stage_launch_metadata(0, &image, 1, nullptr), 0);
+    }
+    EXPECT_EQ(control().uploads.size(), uploads + 1);
+    EXPECT_EQ(target.front(), 31);
+}
+
+TEST_F(NativeAdmissionTest, FailedArenaInitializationRetriesWithoutPublishingReady) {
+    Runner runner;
+    std::array<uint8_t, 64> source{}, target{};
+    source.fill(19);
+    cache_arena_region(runner, target.data(), source.data(), source.size());
+    const auto image = cached_arena_region(runner);
+    runner.configure_arena_initialization(0, true);
+    control().copy_rc = -42;
+    EXPECT_EQ(runner.stage_launch_metadata(0, &image, 1, nullptr), -42);
+    EXPECT_EQ(target.front(), 0);
+    control().copy_rc = 0;
+    const auto uploads = control().uploads.size();
+    ASSERT_EQ(runner.stage_launch_metadata(0, &image, 1, nullptr), 0);
+    EXPECT_EQ(control().uploads.size(), uploads + 1);
+    EXPECT_EQ(target, source);
+}
+
+TEST_F(NativeAdmissionTest, CaptureRefusalKeepsAnOwnedArenaSnapshotForOrderedPublication) {
+    Runner runner;
+    std::array<uint8_t, 64> source{}, target{}, pinned{};
+    source.fill(19);
+    HostMetadataRegion image{target.data(), source.data(), source.size()};
+    runner.configure_arena_initialization(0, true);
+    control().copy_rc = ACL_ERROR_RT_CAPTURE_MODE_NOT_SUPPORT;
+    ASSERT_EQ(runner.stage_launch_metadata(0, &image, 1, nullptr), 0);
+    control().copy_rc = 0;
+    source.fill(31);
+    int calls = 0;
+    EXPECT_EQ(
+        runner.result_storage().args.staged_launch_metadata.publish(
+            pinned.data(), pinned.size(),
+            [&](void *dst, const void *src, size_t bytes) {
+                ++calls;
+                std::memcpy(dst, src, bytes);
+                return 0;
+            }
+        ),
+        0
+    );
+    EXPECT_EQ(calls, 1);
+    EXPECT_EQ(target.front(), 19);
+}
+
+TEST_F(NativeAdmissionTest, RevokedOrIneligibleArenaInitializationRequiresAnotherCopy) {
+    Runner runner;
+    std::array<uint8_t, 64> source{}, target{};
+    cache_arena_region(runner, target.data(), source.data(), source.size());
+    const auto image = cached_arena_region(runner);
+    runner.configure_arena_initialization(0, true);
+    ASSERT_EQ(runner.stage_launch_metadata(0, &image, 1, nullptr), 0);
+    const auto uploads = control().uploads.size();
+    auto observer = std::async(std::launch::async, [&] {
+        runner.invalidate_arena_initialization();
+    });
+    observer.get();
+    ASSERT_EQ(runner.stage_launch_metadata(0, &image, 1, nullptr), 0);
+    EXPECT_EQ(control().uploads.size(), uploads + 1);
+    runner.configure_arena_initialization(0, false);
+    runner.configure_arena_initialization(0, true);
+    ASSERT_EQ(runner.stage_launch_metadata(0, &image, 1, nullptr), 0);
+    EXPECT_EQ(control().uploads.size(), uploads + 2);
+}
+
+TEST_F(NativeAdmissionTest, InvalidArenaMetadataDoesNotReachSynchronousCopy) {
+    Runner runner;
+    std::array<uint8_t, 64> source{};
+    HostMetadataRegion image{nullptr, source.data(), source.size()};
+    runner.configure_arena_initialization(0, true);
+    const auto uploads = control().uploads.size();
+    EXPECT_NE(runner.stage_launch_metadata(0, &image, 1, nullptr), 0);
+    EXPECT_EQ(control().uploads.size(), uploads);
+}
+
+TEST_F(NativeAdmissionTest, ActiveNativeOwnerKeepsArenaPublicationOrdered) {
+    Runner runner;
+    std::array<uint8_t, 64> source{}, target{};
+    source.fill(19);
+    HostMetadataRegion image{target.data(), source.data(), source.size()};
+    runner.configure_arena_initialization(0, true);
+    int owner = 0;
+    LaunchPermit permit;
+    NativeRunIdentity identity{90, 90, 90, 0};
+    ASSERT_TRUE(runner.try_reserve_native_run(&owner, 0, 0, true));
+    ASSERT_TRUE(runner.try_acquire_native_run(&owner, identity, &permit));
+    const auto uploads = control().uploads.size();
+    EXPECT_EQ(runner.stage_launch_metadata(0, &image, 1, nullptr), 0);
+    EXPECT_EQ(control().uploads.size(), uploads);
+    EXPECT_EQ(runner.result_storage().args.staged_launch_metadata.size(), source.size());
+    EXPECT_EQ(target.front(), 0);
+    runner.release_native_run(&owner);
+    runner.release_native_run_reservation(&owner);
+}
+
+TEST_F(NativeAdmissionTest, LaunchFailureRevokesArenaInitializationBeforeTheNextPreparation) {
+    FencedCompletionRunner runner;
+    Attempt attempt(runner, 0, 91);
+    ASSERT_EQ(attempt.prepare(), 0);
+    std::array<uint8_t, 64> source{}, target{};
+    cache_arena_region(runner, target.data(), source.data(), source.size());
+    const auto image = cached_arena_region(runner);
+    runner.configure_arena_initialization(0, true);
+    ASSERT_EQ(runner.stage_launch_metadata(0, &image, 1, nullptr), 0);
+    runner.aicpu_submission_error = -735;
+    EXPECT_EQ(simpler_launch_run(&runner, attempt.storage), -735);
+    EXPECT_EQ(simpler_finalize_run(&runner, attempt.storage), -735);
+    const auto uploads = control().uploads.size();
+    runner.configure_arena_initialization(0, true);
+    ASSERT_EQ(runner.stage_launch_metadata(0, &image, 1, nullptr), 0);
+    EXPECT_EQ(control().uploads.size(), uploads + 1);
+}
+
+TEST_F(NativeAdmissionTest, CancelledPreparationKeepsCompletedArenaInitialization) {
+    Runner runner;
+    Attempt attempt(runner, 0, 92);
+    ASSERT_EQ(attempt.prepare(), 0);
+    std::array<uint8_t, 64> source{}, target{};
+    cache_arena_region(runner, target.data(), source.data(), source.size());
+    const auto image = cached_arena_region(runner);
+    runner.configure_arena_initialization(0, true);
+    ASSERT_EQ(runner.stage_launch_metadata(0, &image, 1, nullptr), 0);
+    ASSERT_EQ(simpler_finalize_run(&runner, attempt.storage), 0);
+    const auto uploads = control().uploads.size();
+    runner.configure_arena_initialization(0, true);
+    ASSERT_EQ(runner.stage_launch_metadata(0, &image, 1, nullptr), 0);
+    EXPECT_EQ(control().uploads.size(), uploads);
+}
+
 }  // namespace native_admission_test
