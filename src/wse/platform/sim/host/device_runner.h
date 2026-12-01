@@ -13,6 +13,7 @@
 #include "sim_run_completion.h"
 #include "launch.h"
 #include "sram_storage.h"
+#include "dma_engine.h"
 
 class DeviceRunner : public WseHostRunner {
 public:
@@ -46,6 +47,7 @@ private:
     void clear_fixed_memory();
     void unload_executor();
     wse::SramStorage sram_;
+    std::vector<std::unique_ptr<wse::DmaEngine>> dma_engines_;
     MemoryAllocator host_graph_storage_;
     struct ActiveRun;
     std::unique_ptr<ActiveRun> active_run_;

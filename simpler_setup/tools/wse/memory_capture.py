@@ -90,6 +90,43 @@ class _Windows:
             "monotonic_ns": _uint(row, "monotonic_ns"),
         }
 
+    def dma(self, row, mode):
+        """Decode completed DMA payload using its two physical windows and row geometry."""
+        self.check_live(row)
+        rows, width, core = (_uint(row, k) for k in ("rows", "row_bytes", "issuer_core_id"))
+        if not rows or not width:
+            raise ValueError("empty DMA transfer")
+        for side, op in (("src", "read"), ("dst", "write")):
+            address, stride = _uint(row, side), _uint(row, side + "_stride_bytes")
+            extent = (rows - 1) * stride + width
+            location = self.location(address, extent)
+            if location["memory"] != "local" or (location["core_id"] == core) != (op == "write"):
+                raise ValueError("DMA transfer must read remote and write local application SRAM")
+            if mode == "remote" and op == "write":
+                continue
+            offset = location["offset"]
+            ranges = (
+                [[offset, extent]]
+                if stride <= width or rows == 1
+                else [[offset + i * stride, width] for i in range(rows)]
+            )
+            yield {
+                **location,
+                "actor": "dma",
+                "instruction": "DMA",
+                "op": op,
+                "issuer_core_id": core,
+                "pe_id": _uint(row, "pe_id"),
+                "request_id": _uint(row, "request_id"),
+                "monotonic_ns": _uint(row, "monotonic_ns"),
+                "rows": rows,
+                "row_bytes": width,
+                "stride_bytes": stride,
+                "ranges": ranges,
+                "bytes": sum(length for _, length in ranges),
+                "measured_bytes": rows * width,
+            }
+
     def footprint(self, row):
         """Resolve disjoint byte ranges in one registered data window."""
         base, total = _uint(row, "addr"), _uint(row, "bytes")
@@ -333,7 +370,7 @@ def resolve_records(lines):  # noqa: PLR0912
     windows = _Windows()
     header = None
     counts = None
-    host_records = 0
+    host_records = dma_records = dma_accesses = 0
     for number, line in enumerate(lines, 1):
         try:
             row = json.loads(line)
@@ -360,6 +397,11 @@ def resolve_records(lines):  # noqa: PLR0912
             elif kind == "host":
                 kernel.accesses.append(windows.resolve(row))
                 host_records += 1
+            elif kind == "dma":
+                operations = list(windows.dma(row, header["mode"]))
+                kernel.accesses.extend(operations)
+                dma_records += 1
+                dma_accesses += len(operations)
             elif kind == "close":
                 windows.check_live(row)
                 if kernel.active:
@@ -367,13 +409,17 @@ def resolve_records(lines):  # noqa: PLR0912
                 windows.closed = True
             elif kind == "end":
                 raw = {"pe": kernel.pe_records, "host": host_records, "tile": kernel.tile_records}
+                if dma_records or "dma_records" in row:
+                    raw["dma"] = dma_records
                 if header.get("sync_capture"):
                     raw["sync"] = len(kernel.sync_accesses)
                 elif kernel.sync_accesses:
                     raise ValueError("unexpected sync records without sync capture")
                 if any(_uint(row, key + "_records") != value for key, value in raw.items()):
                     raise ValueError("memory record counts differ from the collector footer")
-                counts = {"pe": len(kernel.accesses) - host_records, "host": host_records}
+                counts = {"pe": len(kernel.accesses) - host_records - dma_accesses, "host": host_records}
+                if dma_accesses:
+                    counts["dma"] = dma_accesses
             else:
                 raise ValueError(f"unexpected record {row!r}")
         except (ValueError, KeyError, TypeError) as exc:

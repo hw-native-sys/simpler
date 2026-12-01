@@ -1,0 +1,49 @@
+/*
+ * Copyright (c) PyPTO Contributors.
+ * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+ * CANN Open Software License Agreement Version 2.0 (the "License").
+ * Please refer to the License for details. You may not use this file except in compliance with the License.
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+ * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+ * See LICENSE in the root of the software repository for the full text of the License.
+ * -----------------------------------------------------------------------------------------------------------
+ */
+#pragma once
+
+#include "common/hardware_spec.h"
+
+namespace wse {
+inline constexpr uint32_t DmaSlotsPerPe = 2;
+inline constexpr uint32_t DmaSlotsPerCore = PE_PER_CORE * DmaSlotsPerPe;
+
+// Strides measure bytes between the starts of successive rows.
+struct DmaTransfer {
+    uint64_t dst, src, rows, row_bytes, src_stride_bytes, dst_stride_bytes;
+    uint64_t notify_address = 0;
+    uint32_t notify_value = 0;
+};
+
+struct DmaEvent {
+    uint32_t slot;
+    uint64_t id;
+    uintptr_t engine;
+};
+
+// Per-PE submission slots live in the owning Core's runtime reserve. A separate
+// completion word per slot lives in chip sync SRAM and contains a completed request ID.
+struct DmaDescriptor {
+    DmaTransfer transfer;
+    uint64_t id, row, byte_in_row;
+    uint32_t src_core;
+};
+using DmaCompletionWord = uint64_t;
+
+struct DmaPort {
+    void *engine;
+    DmaEvent (*submit)(void *, uint32_t, const DmaTransfer &);
+    bool (*test)(void *, DmaEvent);
+    void (*wait)(void *, DmaEvent);
+    void (*release)(void *, DmaEvent);
+};
+static_assert(std::is_trivially_copyable_v<DmaDescriptor> && std::is_trivially_copyable_v<DmaPort>);
+}  // namespace wse

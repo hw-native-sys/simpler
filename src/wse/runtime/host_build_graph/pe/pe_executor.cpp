@@ -314,7 +314,7 @@ struct WseRun {
     WseRun(
         const WseGraphDescriptor *d, uint32_t cores, const wse::SramRegion *storage, uint32_t region_count,
         const wse::SramAllocation *allocations, uint32_t allocation_count, const WseCalendarBinding &binding,
-        uint32_t level
+        uint32_t level, const wse::DmaPort *dma_ports
     ) :
         expected_tasks(d->expected_tasks),
         swimlane_level(level),
@@ -389,8 +389,11 @@ struct WseRun {
             c->global = {
                 application_base,
                 reinterpret_cast<uint64_t>(&c->access) - application_base,
-                {binding.memory.base, calendar_offset}
+                {binding.memory.base, calendar_offset},
+                dma_ports ? dma_ports[core] : wse::DmaPort{}
             };
+            if (dma_ports)
+                image.objects<wse::DmaDescriptor>(core, wse::DmaSlotsPerCore, WseSectionKind::DMA_DESCRIPTORS);
             c->blocks = image.objects<wse::Work>(core, end - begin, WseSectionKind::BLOCK_QUEUE);
             if (c->blocks) {
                 c->access.region_count = region_count;
@@ -651,7 +654,7 @@ struct WseRun {
 extern "C" WseRun *wse_create_run(
     const WseGraphDescriptor *d, uint32_t cores, uint64_t epoch, const wse::SramRegion *regions, uint32_t region_count,
     const wse::SramAllocation *allocations, uint32_t allocation_count, const WseCalendarBinding *binding,
-    uint32_t swimlane_level, char *error, size_t error_size
+    uint32_t swimlane_level, char *error, size_t error_size, const wse::DmaPort *dma_ports
 ) {
     try {
         if (!d || !cores || cores > region_count || region_count > wse::MAX_CORE_COUNT || !epoch || !regions)
@@ -664,7 +667,9 @@ extern "C" WseRun *wse_create_run(
         if ((sync.capacity && !sync.base) || sync.reserve > sync.capacity || sync.base > UINT64_MAX - sync.capacity ||
             sync.runtime_base != sync.base + sync.capacity - sync.reserve || sync.runtime_base % alignof(uint32_t))
             throw std::invalid_argument("invalid WSE chip sync SRAM descriptor");
-        return new WseRun(d, cores, regions, region_count, allocations, allocation_count, *binding, swimlane_level);
+        return new WseRun(
+            d, cores, regions, region_count, allocations, allocation_count, *binding, swimlane_level, dma_ports
+        );
     } catch (const std::exception &e) {
         if (error && error_size) std::snprintf(error, error_size, "%s", e.what());
         return nullptr;

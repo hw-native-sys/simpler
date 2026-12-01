@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <cstddef>
 #include "calendar_sync.h"
+#include "wse/dma_types.h"
 #include "common/hardware_spec.h"
 #include "scheduler/scheduler_graph.h"
 
@@ -109,6 +110,7 @@ enum class WseSectionKind : uint32_t {
     BLOCK_QUEUE = 9,
     ALLOCATIONS = 10,
     PE_CALENDAR = 12,
+    DMA_DESCRIPTORS,
 };
 inline const char *wse_section_name(WseSectionKind kind) {
     switch (kind) {
@@ -128,6 +130,8 @@ inline const char *wse_section_name(WseSectionKind kind) {
         return "block_queue";
     case WseSectionKind::ALLOCATIONS:
         return "allocations";
+    case WseSectionKind::DMA_DESCRIPTORS:
+        return "dma_descriptors";
     case WseSectionKind::PE_CALENDAR:
         return "pe_calendar";
     }
@@ -145,7 +149,7 @@ extern "C" {
 WseRun *wse_create_run(
     const WseGraphDescriptor *, uint32_t cores, uint64_t epoch, const wse::SramRegion *, uint32_t region_count,
     const wse::SramAllocation *, uint32_t allocation_count, const WseCalendarBinding *sync, uint32_t swimlane_level,
-    char *error, size_t error_size
+    char *error, size_t error_size, const wse::DmaPort *dma_ports = nullptr
 );
 uint64_t wse_runtime_used(const WseRun *, uint32_t core);
 const WseMemorySection *wse_memory_sections(const WseRun *, uint64_t *count);

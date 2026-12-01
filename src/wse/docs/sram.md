@@ -21,7 +21,8 @@ global memory to a Core during execution requires a separate transfer.
 The fixed device specification sets two capacities, `hardware.kernel_sync_sram_bytes`
 and `hardware.calendar_sync_sram_bytes`. Each executing Core receives the same
 kernel base and extent in its GlobalContext. The Host planner assigns dependency
-words within the calendar region. The platform initializes the memory when
+words from the start of the calendar region. Its tail holds one DMA completion
+word per submission slot, separately from application notification words. The platform initializes the memory when
 creating the Worker. Kernel words persist between submissions until their owners
 reset them at a safe synchronization point.
 
@@ -58,6 +59,47 @@ window, including when the adjacent address belongs to another Core.
 Application copies cannot write the runtime reservation. Layouts that need
 object-level overlap checks must also track the offset and length of each
 object placed within a window.
+
+## Asynchronous remote reads
+
+At Worker initialization wsesim starts one DMA thread per configured Core.
+All four PEs submit to their Core's engine. Each PE owns two descriptor slots
+in the Core's runtime reserve. The SRAM report lists each pool as
+`dma_descriptors` and gives the offset and size of the completion slots
+in `sync_memory`. Engines sleep while idle and are joined before the Worker
+releases its memory.
+
+A kernel includes `wse/dma.h` and supplies pointers into one remote Core's
+application SRAM and its own local application SRAM. For example, this reads
+three 64-byte rows starting 256 bytes apart into three adjacent local rows.
+
+```cpp
+wse::DmaTransfer copy{dst, src, 3, 64, 256, 64};
+auto event = wse::dma_submit(args, copy);
+// The issuing PE can compute on other data here.
+wse::dma_wait(args, event);
+wse::dma_release(args, event);
+```
+
+Use one row for a contiguous transfer. All strides are in bytes between row
+starts. Destination rows must be disjoint. The runtime checks both windows
+before accepting a request. Each event identifies one transfer, and later
+requests can finish first. Retain the event until every user is done with it.
+Trying to submit with both of the issuing PE's slots occupied reports an error.
+
+The producer must publish source readiness before submission and keep the source
+stable until completion. For consumption by another PE, set `notify_address`
+to an aligned application sync word and `notify_value` to its expected value.
+The engine publishes it with release ordering after all destination rows are
+visible. The consumer can acquire that word and load its local Tile. Reuse the
+destination only after its consumers have finished. The completion notification
+and destination lifetime are separate.
+
+The [DMA exchange scene](../../../tests/st/wse/host_build_graph/dma/test_dma_exchange.py)
+exercises two PEs on Core 6 reading Core 2. Chip swimlane capture shows the
+submitting PE and the executing DMA. Memory capture records the transferred
+rows and the subsequent local Tile reads separately. These CPU timestamps
+describe the observed run; chip bandwidth and latency require a timing model.
 
 ## Lifetime
 
@@ -142,16 +184,24 @@ run_dir=build/ss-group-memory
 python -m simpler_setup.tools.wse.memory_capture --mode all \
     --drrun "$DYNAMORIO_ROOT/bin64/drrun" \
     --client build/wse-memory-client/libwse_memory_trace.so "$run_dir" -- \
-    python -m tests.st.wse.host_build_graph.memory_access.test_memory_access "$run_dir"
+    "$VIRTUAL_ENV/bin/python" -m tests.st.wse.host_build_graph.memory_access.test_memory_access "$run_dir"
 python -m simpler_setup.tools.swimlane_converter "$run_dir/chip_swimlane_records.json"
 python -m simpler_setup.tools.wse.memory_report "$run_dir"
 ```
 
 | Output | How to use it |
 | ------ | ------------- |
-| `memory_access_records.jsonl` and `memory_accesses.json` | Raw records and decoded Tile/scalar accesses with physical issuer, destination window, offset and bytes. The decoded data can be consumed independently. |
-| `merged_swimlane.json` | Open in Perfetto. Inspect the access on the issuing Core / PE in its kernel interval. Swimlane and access records use the same capture ID and monotonic clock. |
+| `memory_access_records.jsonl` and `memory_accesses.json` | Raw records and decoded Tile, scalar and DMA accesses give the physical issuer, target window, byte ranges and traffic. The decoded data can be consumed independently. |
+| `merged_swimlane.json` | Open in Perfetto. Inspect PE instructions on the issuing kernel lane and DMA requests on the Core’s DMA lane. Swimlane and access records use the same capture ID and monotonic clock. |
 | `wse_memory_report.html` | Open locally. Step through Host copies, local computation and cross-Core transfers, inspect touched byte ranges and compare measured remote traffic with declared expectations. |
+
+For DMA, the collector observes a completed engine request. Its source read and destination write
+share a request ID and completion timestamp. Row ranges exclude stride gaps, and transferred bytes
+include every row. The remote payload is counted once as a read; the destination write is local.
+For an example with two issuers and a strided request, run
+`tests.st.wse.host_build_graph.dma.test_dma_exchange` under the same launcher with `--sync`.
+The swimlane can link a DMA notification to a PE's measured acquire when the PE observed a
+value transition and the word has a unique publisher in the capture.
 
 The example submits an SS on Core 2 and a synchronized Group on Cores 2 and 6.
 Core 6 / PE 3 reads X on Core 2 with a 32-byte TLOAD and a 4-byte scalar

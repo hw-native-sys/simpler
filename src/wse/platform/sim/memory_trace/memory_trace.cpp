@@ -28,7 +28,7 @@ namespace {
 struct Window {
     uintptr_t owner, base, bytes;
     int32_t core;
-    uintptr_t app_bytes;
+    uintptr_t app_bytes, dma_bytes;
 };
 enum class TileDetail { SEMANTIC, OPERANDS, TILE_ONLY };
 // Each map entry stores [begin, end); byte counts retain repeated accesses.
@@ -76,7 +76,7 @@ struct Session {
     std::vector<Window> windows;
     bool remote_only, sync;
     TileDetail detail;
-    uint64_t host_records{0}, pe_records{0}, tile_records{0}, sync_records{0};
+    uint64_t host_records{0}, pe_records{0}, tile_records{0}, sync_records{0}, dma_records{0};
 };
 Session *session;
 reg_id_t tls_register;
@@ -126,9 +126,16 @@ void window(void *wrap, void **) {
     Lock lock;
     if (dr_get_process_id() != session->pid) fail("record one Worker process per trace");
     const auto core = static_cast<int32_t>(arg(wrap, 1));
-    Window w{arg(wrap, 0), arg(wrap, 2), arg(wrap, 3), core, core == -2 ? arg(wrap, 4) : arg(wrap, 3)};
+    Window w{
+        arg(wrap, 0),
+        arg(wrap, 2),
+        arg(wrap, 3),
+        core,
+        core == -2 ? arg(wrap, 4) : arg(wrap, 3),
+        core == -2 ? arg(wrap, 5) : 0
+    };
     if (w.bytes > std::numeric_limits<uintptr_t>::max() - w.base) fail("memory window address overflow");
-    if (w.app_bytes > w.bytes) fail("invalid application window prefix");
+    if (w.app_bytes > w.bytes || w.dma_bytes > w.bytes - w.app_bytes) fail("invalid application window prefix");
     session->windows.push_back(w);
     emit(
         "{\"kind\":\"window\",\"owner\":%llu,\"base\":%llu,\"bytes\":%llu,\"core_id\":%d", w.owner, w.base, w.bytes,
@@ -315,6 +322,19 @@ void tile_end(void *, void **) {
     tile.declared = false;
 }
 
+void dma_complete(void *wrap, void **) {
+    Lock lock;
+    if (session->windows.empty() || lane()) fail("DMA completion outside an engine thread with live SRAM");
+    ++session->dma_records;
+    emit(
+        "{\"kind\":\"dma\",\"owner\":%llu,\"issuer_core_id\":%llu,\"pe_id\":%llu,\"request_id\":%llu,"
+        "\"dst\":%llu,\"src\":%llu,\"rows\":%llu,\"row_bytes\":%llu,\"src_stride_bytes\":%llu,"
+        "\"dst_stride_bytes\":%llu,\"monotonic_ns\":%llu}\n",
+        session->windows.front().owner, arg(wrap, 0), arg(wrap, 1), arg(wrap, 2), arg(wrap, 3), arg(wrap, 4),
+        arg(wrap, 5), arg(wrap, 6), arg(wrap, 7), arg(wrap, 8), arg(wrap, 9)
+    );
+}
+
 void module_load(void *, const module_data_t *module, bool) {
     if (dr_get_proc_address(module->handle, "wse_pto_memory_probe")) {
         auto *begin = reinterpret_cast<app_pc>(dr_get_proc_address(module->handle, "wse_pto_begin"));
@@ -333,7 +353,8 @@ void module_load(void *, const module_data_t *module, bool) {
     };
     for (auto probe :
          {Probe{"wse_memory_window", window, nullptr}, Probe{"wse_memory_close", close_window, nullptr},
-          Probe{"wse_memory_copy", copy, nullptr}, Probe{"wse_invoke_pe_kernel", enter, leave}}) {
+          Probe{"wse_memory_copy", copy, nullptr}, Probe{"wse_memory_dma", dma_complete, nullptr},
+          Probe{"wse_invoke_pe_kernel", enter, leave}}) {
         auto *pc = reinterpret_cast<app_pc>(dr_get_proc_address(module->handle, probe.symbol));
         const bool required = probe.pre == enter ? has_executor : has_host;
         if (!pc && required) fail(probe.symbol);
@@ -350,8 +371,17 @@ void record(
             if (address < w.base || bytes > w.bytes - (address - w.base)) fail("operand crosses a memory window", pc);
             if (who.owner != w.owner) fail("PE accessed another Worker's window", pc);
             const bool sync = w.core == -2;
-            if (sync && (address - w.base > w.app_bytes || bytes > w.app_bytes - (address - w.base)))
-                fail("kernel accessed private calendar synchronization SRAM", pc);
+            if (sync && (address - w.base > w.app_bytes || bytes > w.app_bytes - (address - w.base))) {
+                // A kernel calling the DMA port also executes the platform's slot bookkeeping
+                // on its own thread. Direct kernel accesses to private words remain invalid.
+                if (address - w.base < w.bytes - w.dma_bytes)
+                    fail("kernel accessed private calendar synchronization SRAM", pc);
+                auto *module = dr_lookup_module(pc);
+                const bool platform = module && dr_get_proc_address(module->handle, "wse_memory_dma");
+                if (module) dr_free_module_data(module);
+                if (platform) return;
+                fail("kernel accessed private synchronization SRAM", pc);
+            }
             if (sync && !session->sync) return;
             if (!sync && session->detail == TileDetail::TILE_ONLY && (!who.tile.opcode || who.tile.declared)) return;
             if (!sync && session->remote_only && (w.core < 0 || static_cast<uintptr_t>(w.core) == who.core)) return;
@@ -627,9 +657,11 @@ void finish() {
     if (dr_get_process_id() == session->pid) {
         if (!session->windows.empty()) fail("Worker did not close its windows");
         emit(
-            "{\"kind\":\"end\",\"host_records\":%llu,\"pe_records\":%llu,\"tile_records\":%llu,\"sync_records\":%llu}"
+            "{\"kind\":\"end\",\"host_records\":%llu,\"pe_records\":%llu,\"tile_records\":%llu,\"sync_records\":%llu,"
+            "\"dma_records\":%llu}"
             "\n",
-            session->host_records, session->pe_records, session->tile_records, session->sync_records
+            session->host_records, session->pe_records, session->tile_records, session->sync_records,
+            session->dma_records
         );
         dr_close_file(session->output);
     }
