@@ -611,6 +611,16 @@ inline bool publish_calendar_state(
         SCHEDULER_RUNTIME_MODE_CALENDAR, device_base + layout.control_offset, lifecycle_notify,
         device_base + layout.control_offset + offsetof(PercounterControl, rejected_exit)
     );
+    const bool has_idle_tail = calendar.range_worker_end[0] < cluster_count ||
+                               calendar.range_worker_end[1] < static_cast<uint32_t>(worker_count);
+    if (has_idle_tail && layout.profiling_level == 0 && dump_offset == 0 && !api->pmu_enabled() &&
+        !calendar.has_task_timing && std::none_of(range_inputs.begin(), range_inputs.end(), [](const auto &input) {
+            return input.sample;
+        })) {
+        // An all-empty calendar encodes zero and uses the full worker path.
+        runtime->dev.scheduler_bootstrap.calendar_worker_limits =
+            calendar.range_worker_end[0] | (calendar.range_worker_end[1] << 16);
+    }
     if (api != nullptr) api->record_scheduler_runtime_mode(SCHEDULER_RUNTIME_MODE_CALENDAR);
     runtime->add_pending_metadata(
         device_state, host_base, static_cast<size_t>(layout.upload_size), HostPhaseKind::Count, {}

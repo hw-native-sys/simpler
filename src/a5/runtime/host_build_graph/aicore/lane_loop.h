@@ -394,6 +394,7 @@ inline __aicore__ void percounter_clear_mix_signal() {
 #include "calendar_args_dump.h"
 #include "calendar_loop.h"
 
+template <bool Empty = false>
 inline __aicore__ AicoreWorkWindow run_percounter_lane(
     __gm__ PercounterControl *control, int block_idx, CoreType core_type, __gm__ volatile uint32_t *lifecycle_notify,
     const PercounterLaneBinding &binding
@@ -414,6 +415,8 @@ inline __aicore__ AicoreWorkWindow run_percounter_lane(
         );
         return {};
     }
+
+    if constexpr (Empty) return {};
 
     LaneConfig cfg{};
     cfg.lifecycle_notify = lifecycle_notify;
@@ -547,8 +550,8 @@ inline __aicore__ PercounterAdmission percounter_wait_for_admission(
     // A worker that first samples the already-published EXIT has no later
     // transition to wait for. The launch-cleared slot disambiguates a retained EXIT.
     if (request != nullptr && percounter_ack_rejected_exit(*request, previous)) return PercounterAdmission::Rejected;
-    uint64_t timeout_cycles = 0;
-    if (control != nullptr) timeout_cycles = percounter_gm_read(control->scheduler_timeout_cycles);
+    // The timeout is bypass-loaded. START acquires the remaining launch image.
+    const uint64_t timeout_cycles = control != nullptr ? percounter_gm_read(control->scheduler_timeout_cycles) : 0;
     const uint64_t ready_wait_start = get_sys_cnt_aicore();
     const uint64_t poll_cycles = 512U + 16U * static_cast<uint32_t>(block_idx);
     bool timed_out = false;
@@ -580,6 +583,7 @@ inline __aicore__ PercounterAdmission percounter_wait_for_admission(
  * The lane samples the lifecycle generation before reporting, waits for START,
  * executes its ranges and acknowledges the AICPU's EXIT.
  */
+template <bool Empty = false>
 inline __aicore__ void percounter_aicore_execute(__gm__ Runtime *runtime, int block_idx, CoreType core_type) {
     __gm__ Handshake *handshake =
         (__gm__ Handshake *)(&reinterpret_cast<__gm__ RuntimeSharedState *>(runtime->dev.shared_state_addr)
@@ -643,7 +647,7 @@ inline __aicore__ void percounter_aicore_execute(__gm__ Runtime *runtime, int bl
     if (admission == PercounterAdmission::Start) {
         percounter_observe_data_cache(reinterpret_cast<__gm__ void *>(control));
         write_reg(RegId::COND, AICORE_IDLE_VALUE);
-        const auto work_window = run_percounter_lane(control, block_idx, core_type, lifecycle, binding);
+        const auto work_window = run_percounter_lane<Empty>(control, block_idx, core_type, lifecycle, binding);
         handshake->work_start_cycle = work_window.start_cycle;
         handshake->work_end_cycle = work_window.end_cycle;
         dcci(handshake, SINGLE_CACHE_LINE, CACHELINE_OUT);

@@ -93,6 +93,7 @@ struct RangeCalendarImage {
     uint32_t fanin_slot_count{0};
     bool uses_cluster_input_share{false};
     bool has_task_timing{false};
+    std::array<uint32_t, 2> range_worker_end{};
 
     template <class T>
     uint32_t allocate(size_t count) {
@@ -825,6 +826,7 @@ inline bool build_range_calendar(
     uint32_t index = 0;
     for (uint32_t worker = 0; worker < workers; ++worker) {
         image.store(worker_offset + worker * sizeof(uint32_t), index);
+        if (!ranges[worker].empty()) image.range_worker_end[worker < clusters ? 0 : 1] = worker + 1;
         for (const auto &record : ranges[worker]) {
             const auto offset = static_cast<uint32_t>(ranges_offset + index * sizeof(CalendarRange));
             image.store(offset, record.range);
