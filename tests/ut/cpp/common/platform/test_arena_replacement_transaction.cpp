@@ -689,3 +689,36 @@ TEST(ArenaReplacementTransaction, ClaimEndingBoundariesAreReportedToTheAllocatio
 }
 
 }  // namespace
+
+TEST(ArenaBankSetupSeam, InitializationSurvivesWarmReuseButNotBackingGrowth) {
+    BankFixture bank;
+    ASSERT_NO_FATAL_FAILURE(commit_initial_bank(bank));
+    PrebuiltRuntimeArenaCache cache;
+    ASSERT_NO_FATAL_FAILURE(store_entry_for(bank, cache));
+    EXPECT_FALSE(cache.initialized());
+    cache.mark_initialized();
+    EXPECT_TRUE(cache.initialized());
+    EXPECT_EQ(setup_bank(bank, kHeap, kSm, kRuntime, 0, &cache).rc, 0);
+    EXPECT_TRUE(cache.initialized());
+    EXPECT_EQ(setup_bank(bank, kHeap * 2, kSm, kRuntime, 0, &cache).rc, 0);
+    EXPECT_FALSE(cache.initialized());
+}
+
+TEST(ArenaBankSetupSeam, ReplacingTemplateRequiresInitializationAndExactSourceIdentity) {
+    BankFixture bank;
+    ASSERT_NO_FATAL_FAILURE(commit_initial_bank(bank));
+    PrebuiltRuntimeArenaCache cache;
+    ASSERT_NO_FATAL_FAILURE(store_entry_for(bank, cache));
+    CacheProbe probe;
+    ASSERT_TRUE(probe.lookup(cache));
+    EXPECT_TRUE(cache.owns_image(probe.runtime_arena_base, probe.image_data, probe.image_size));
+    EXPECT_FALSE(cache.owns_image(probe.runtime_arena_base, kCacheImage, probe.image_size));
+    cache.mark_initialized();
+    ASSERT_NO_FATAL_FAILURE(store_entry_for(bank, cache));
+    EXPECT_FALSE(cache.initialized());
+    cache.mark_initialized();
+    cache.invalidate();
+    EXPECT_FALSE(cache.initialized());
+    cache.mark_initialized();
+    EXPECT_FALSE(cache.initialized());
+}

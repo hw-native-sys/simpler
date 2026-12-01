@@ -59,3 +59,5 @@ int rtRegisterAllKernel(const rtDevBinary_t *binary, void **handle);
 int rtUnregisterAllKernel(void *handle);
 int rtKernelLaunchWithHandleV2(void *, uint64_t, uint32_t, rtArgsEx_t *, void *, rtStream_t, rtTaskCfgInfo_t *);
 }
+
+inline constexpr int ACL_ERROR_RT_CAPTURE_MODE_NOT_SUPPORT = 107030;

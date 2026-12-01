@@ -2088,6 +2088,11 @@ static int prepare_native_run(
         // is still active and apply_call_config was skipped.
         runner->begin_host_phase_run(state->descriptor.pipeline_slot, DfxRunConfig::from(*config));
 
+        runner->configure_arena_initialization(
+            state->descriptor.pipeline_slot, runner->execution_mode_latch().is_latched() &&
+                                                 !DfxRunConfig::from(state->config).diagnostics_any() &&
+                                                 state->banks.image == 0
+        );
         {
             STRACE("chip.run.bind");
             rc = runner->bind_callable_to_runtime(
@@ -2515,6 +2520,7 @@ static int launch_prepared_run(OnboardNativeRunContext *state, const NativeRunJo
         return rc;
     }
     if (rc != 0) {
+        state->runner->invalidate_arena_initialization();
         state->completion_rc = rc;
         if (state->active_execution != nullptr) {
             state->phase.store(NativeRunPhase::Running, std::memory_order_release);
@@ -2699,6 +2705,7 @@ int simpler_wait_run(DeviceContextHandle ctx, RuntimeHandle runtime) {
         return SIMPLER_NATIVE_RUN_WAIT_INCOMPLETE;
     if (!drain.physical_complete) quarantine_undrained_run(*state->runner, drain.device_rc);
     if (state->completion_rc == 0) state->completion_rc = drain.combined();
+    if (state->completion_rc != 0) state->runner->invalidate_arena_initialization();
     state->result_observed = true;
     state->physical_complete = state->physical_complete || drain.physical_complete;
     if (state->physical_complete) {
@@ -2804,6 +2811,7 @@ int simpler_probe_run_retention(
             // drain, so it is what decides.
             successor->physical_complete = successor_drain.physical_complete;
             successor->completion_rc = report->successor_drain_rc;
+            if (successor->completion_rc != 0) successor->runner->invalidate_arena_initialization();
             successor->phase.store(NativeRunPhase::Complete, std::memory_order_release);
             emit_native_run_runner_wall(successor);
         }
@@ -2899,6 +2907,7 @@ static int finalize_native_run(
         if (execution_rc == SIMPLER_NATIVE_RUN_WAIT_INCOMPLETE && !state->physical_complete) return execution_rc;
     }
     state->completion_rc = execution_rc;
+    if ((launched || caller_submitted) && execution_rc != 0) state->runner->invalidate_arena_initialization();
     if (launched && !state->physical_complete) {
         // A cached error is not permission to release a live or unknown reader.
         // Keep the carrier, IO, actual streams and all unresolved cleanup debt.

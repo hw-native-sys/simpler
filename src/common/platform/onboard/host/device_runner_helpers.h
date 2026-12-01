@@ -169,6 +169,7 @@ struct SlotPersistentArgs {
 
     // Bind hands owned metadata values to prepare; launch consumes them once.
     RuntimeLaunchMetadata staged_launch_metadata;
+    bool arena_initialization_enabled{false};
 
     RuntimeSharedState *shared_state{nullptr};
     Runtime *runtime_args{nullptr};  // Program descriptor; Kernel descriptors belong to RTS
