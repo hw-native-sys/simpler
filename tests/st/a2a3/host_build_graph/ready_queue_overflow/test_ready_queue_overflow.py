@@ -39,9 +39,9 @@ def test_bind_overflow_precedes_launch(st_platform, st_device_ids, capfd, drain_
         handle = worker.register(callable_obj)
         worker.init()
         drain_host_log(capfd)
-        # 257 replays at 128 ready tasks each cross the 32768 limit.
+        # 1025 replays at 128 ready tasks each cross the 131072 limit.
         args = TaskArgs()
-        args.add_scalar(257)
+        args.add_scalar(1025)
         with pytest.raises(RuntimeError, match=r"failed with code -104\b"):
             worker.run(handle, args)
         log = drain_host_log(capfd)
