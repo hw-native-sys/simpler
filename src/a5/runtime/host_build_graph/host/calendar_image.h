@@ -338,6 +338,9 @@ struct VectorMixHandoff {
     uint32_t consumer{UINT32_MAX};
     uint32_t last_worker{UINT32_MAX};
     uint32_t follower_count{0};
+    bool narrow_source{false};
+    uint32_t covered_receivers{0};
+    uint32_t last_receiver{UINT32_MAX};
 };
 
 inline void plan_spmd_notifications(
@@ -352,6 +355,7 @@ inline void plan_spmd_notifications(
     const uint32_t clusters = tmpl.header.worker_count / PLATFORM_CORES_PER_BLOCKDIM;
     std::vector<int32_t> producer_for(tasks, -1);
     std::vector<VectorMixHandoff> handoffs;
+    bool has_narrow_handoff = false;
     const auto available = [&](size_t task) {
         const auto &shape = phase.tasks[task];
         return shape.active_mask != 0 && !shape.has_predicate && peers[task].input_count == 0 &&
@@ -368,11 +372,17 @@ inline void plan_spmd_notifications(
         const auto &to = phase.tasks[task];
         if (from.block_num == 1 && from.subtask_count == 1 && to.block_num == 1 && to.subtask_count == 1) continue;
         producer_for[task] = source;
-        if (enable_peer_hints && to.active_mask == 7U && static_cast<uint32_t>(to.block_num) == clusters &&
-            !from.is_mix && from.core_type_index == 1 &&
-            static_cast<uint32_t>(from.block_num) == tmpl.header.worker_count - clusters) {
-            if (handoffs.empty()) handoffs.resize(tasks);
-            handoffs[source].consumer = task;
+        if (enable_peer_hints && to.active_mask == 7U && static_cast<uint32_t>(to.block_num) == clusters) {
+            const bool all_vectors = !from.is_mix && from.core_type_index == 1 &&
+                                     static_cast<uint32_t>(from.block_num) == tmpl.header.worker_count - clusters;
+            const bool narrow_mix = from.is_mix && from.block_num == 1 &&
+                                    (from.active_mask == 3U || from.active_mask == 5U) && clusters > 2;
+            if (all_vectors || narrow_mix) {
+                if (handoffs.empty()) handoffs.resize(tasks);
+                handoffs[source].consumer = task;
+                handoffs[source].narrow_source = narrow_mix;
+                has_narrow_handoff |= narrow_mix;
+            }
         }
     }
     if (!handoffs.empty()) {
@@ -396,9 +406,38 @@ inline void plan_spmd_notifications(
                     ++handoff.follower_count;
             }
         }
+        // Only redirect a complete remote fanout. Reserved point-to-point endpoints and
+        // placements with repeated blocks remain on their existing protocol.
+        for (uint32_t worker = 0; has_narrow_handoff && worker < clusters; ++worker) {
+            if (endpoints[worker].input_count != 0) continue;
+            const uint32_t first = tmpl.indexes[worker];
+            for (uint32_t i = first; i < tmpl.indexes[worker + 1]; ++i) {
+                const auto &original = tmpl.rows[i];
+                const size_t consumer = percounter_order_task_id(original.entry);
+                const int32_t source = producer_for[consumer];
+                if (source < 0) continue;
+                auto &handoff = handoffs[source];
+                if (!handoff.narrow_source || handoff.consumer != consumer || original.local_join == CALENDAR_NO_JOIN ||
+                    tmpl.joins[original.local_join].leader_lane != 0 || handoff.last_receiver == worker ||
+                    (i > first && percounter_order_task_id(tmpl.rows[i - 1].entry) == source))
+                    continue;
+                const auto row = image.load<CalendarExecutionRow>(tmpl.rows_offset + i * sizeof(CalendarExecutionRow));
+                if (row.wait_count != 1 || (row.flags & (CALENDAR_EXEC_FANIN | CALENDAR_EXEC_INPUT_OWNER |
+                                                         CALENDAR_EXEC_INPUT_FOLLOWER | CALENDAR_EXEC_PEER)))
+                    continue;
+                ++handoff.covered_receivers;
+                handoff.last_receiver = worker;
+            }
+        }
         for (const auto &handoff : handoffs) {
-            if (handoff.consumer != UINT32_MAX && handoff.follower_count == tmpl.header.worker_count - clusters)
+            if (handoff.consumer == UINT32_MAX) continue;
+            if (handoff.narrow_source) {
+                if (handoff.follower_count == 1 && handoff.covered_receivers == clusters - 1) {
+                    producer_for[handoff.consumer] = paced_only;
+                }
+            } else if (handoff.follower_count == tmpl.header.worker_count - clusters) {
                 producer_for[handoff.consumer] = paced_only;
+            }
         }
     }
 
@@ -416,7 +455,11 @@ inline void plan_spmd_notifications(
             if (row.wait_count != 1 ||
                 (row.flags & (CALENDAR_EXEC_FANIN | CALENDAR_EXEC_INPUT_OWNER | CALENDAR_EXEC_INPUT_FOLLOWER)))
                 continue;
-            if (!enable_peer_hints || source == paced_only) {
+            // A worker returning directly from this producer already advances into its consumer.
+            // It can observe the original whole-task counter without subscribing to a broadcast.
+            const bool returns_from_producer =
+                i > tmpl.indexes[worker] && percounter_order_task_id(tmpl.rows[i - 1].entry) == source;
+            if (!enable_peer_hints || source == paced_only || returns_from_producer) {
                 row.flags |= CALENDAR_EXEC_PACED_WAIT;
                 image.store(offset, row);
                 continue;

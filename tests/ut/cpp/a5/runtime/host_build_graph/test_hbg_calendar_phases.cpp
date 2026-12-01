@@ -262,6 +262,42 @@ TEST(CalendarPhases, SpmdNotificationsPreserveIndependentStartAndOrdinaryInputWa
     EXPECT_EQ(waits, sender.target_count);
 }
 
+TEST(CalendarPhases, NarrowMixUsesTheDirectCounterOnlyForItsSoleFullMixSuccessor) {
+    constexpr uint32_t clusters = 4;
+    for (const uint32_t source_mask : {3U, 5U}) {
+        for (const bool second_consumer : {false, true}) {
+            SCOPED_TRACE(source_mask);
+            SCOPED_TRACE(second_consumer);
+            std::vector<std::vector<int32_t>> fanins{{}, {0}};
+            if (second_consumer) fanins.push_back({0});
+            auto tasks = cube_tasks(fanins);
+            tasks[0].is_mix = true;
+            tasks[0].active_mask = source_mask;
+            tasks[0].subtask_count = 2;
+            tasks[0].block_num = 1;
+            tasks[1].is_mix = true;
+            tasks[1].active_mask = 7;
+            tasks[1].subtask_count = 3;
+            tasks[1].block_num = clusters;
+            if (second_consumer) tasks[2].block_num = clusters;
+
+            std::vector<CalendarPhase> phases;
+            ASSERT_TRUE(plan_calendar_phases(tasks, {}, &phases));
+            auto plan = std::make_shared<CalendarPlan>();
+            ASSERT_TRUE(build_static_calendar(phases[0].tasks, clusters, {}, plan.get()));
+            RangeCalendarImage image;
+            ASSERT_TRUE(build_range_calendar({{&phases[0], plan, false}}, {}, tasks.size(), clusters, &image));
+            if (second_consumer) {
+                EXPECT_GT(image.peer_spmd_edges, 0U);
+                EXPECT_GE(image.peer_spmd_wait_rows, clusters - 1);
+            } else {
+                EXPECT_EQ(image.peer_spmd_edges, 0U);
+                EXPECT_EQ(image.peer_spmd_wait_rows, 0U);
+            }
+        }
+    }
+}
+
 TEST(CalendarPhases, FullVectorWaveSkipsBroadcastOnlyForItsSoleMixConsumer) {
     constexpr uint32_t clusters = 4;
     for (const bool second_consumer : {false, true}) {
