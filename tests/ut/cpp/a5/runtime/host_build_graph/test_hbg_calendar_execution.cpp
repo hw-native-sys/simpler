@@ -598,6 +598,27 @@ TEST_F(CalendarDeferTest, PeerReturnHintDoesNotReplaceDeferredCompletion) {
     EXPECT_EQ(control.async_settled, 1U);
 }
 
+TEST_F(CalendarDeferTest, PrunedSingleTargetHintsKeepOrdinaryReturnsBehindDone) {
+    uint32_t dmb = 0;
+    CalendarPeerEndpoint endpoint{reinterpret_cast<uint64_t>(&dmb), 0, CALENDAR_PEER_SPMD_ENDPOINT};
+    producer.cluster_count = 1;
+    producer.peer_endpoints = &endpoint;
+    CalendarSpmdPeerExtra peer{};
+    peer.target_count = 1;
+    peer.token_begin = 1;
+    peer.completion = {wait.read_cmd, 8};
+    for (done = 1; done <= 8; ++done) {
+        ASSERT_TRUE(percounter_send_spmd_return_hint(producer, nullptr, 0, peer, done - 1, 1, 0, false));
+        EXPECT_EQ(dmb, done < 8 ? 0U : 23U);
+    }
+    done = 1;
+    ASSERT_TRUE(percounter_send_spmd_return_hint(producer, nullptr, 0, peer, 0, 1, 0, true));
+    EXPECT_EQ(dmb, 2U);
+    peer.completion = {};
+    ASSERT_TRUE(percounter_send_spmd_return_hint(producer, nullptr, 0, peer, 1, 1, 0, false));
+    EXPECT_EQ(dmb, 5U);
+}
+
 TEST_F(CalendarDeferTest, SpmdCompletionWaitKeepsLocalGateAndDmbFallback) {
     CalendarPeerEndpoint endpoint{0, 2, CALENDAR_PEER_SPMD_ENDPOINT};
     producer.peer_endpoints = &endpoint;
