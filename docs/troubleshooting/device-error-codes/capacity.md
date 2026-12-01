@@ -50,10 +50,11 @@ that trips the code.
 | TRB | heap | 2 | raise `runtime_env.ring_heap`, shrink allocations, or diagnose stalled reclaim |
 | TRB | dependency pool | 4 | raise `runtime_env.ring_dep_pool`, cut fanin, or diagnose stalled reclaim |
 
-HBG's graph heap is absent from the table because it has no knob and cannot latch
-code 2: orchestration allocates it out of a virtual window, and the device region
-is committed afterwards at the measured size. A graph too large for the device
-fails at that commit, on the host, naming the byte count it asked for.
+On A2/A3 and A5, the host checks the aligned graph heap requirement against
+the configured capacity at bind time. For `HBG heap capacity exceeded`, use
+the reported `required` byte count to size `runtime_env.ring_heap` for the
+largest graph in the Worker. The default is 256 MiB. A capacity change
+requires a fresh context. WSE commits the measured heap size after orchestration.
 
 ## SUBMIT_CAPACITY_EXCEEDED (12) sources
 

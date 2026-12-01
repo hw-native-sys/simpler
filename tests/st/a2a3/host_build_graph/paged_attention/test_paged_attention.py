@@ -13,6 +13,7 @@ Tests host_build_graph runtime with AIC+AIV mixed execution and INOUT tensors.
 Templated kernels support variable tile sizes via runtime dispatch.
 """
 
+import pytest
 import torch
 from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import TensorTransfer
@@ -20,6 +21,14 @@ from simpler.task_interface import TensorTransfer
 from simpler_setup import Scalar, SceneTestCase, TaskArgsBuilder, TensorArg, scene_test
 from simpler_setup.goldens.paged_attention import compute_golden as _pa_compute_golden  # noqa: PLC0415
 from simpler_setup.goldens.paged_attention import generate_inputs as _pa_generate_inputs  # noqa: PLC0415
+
+# The largest graph (Case2) needs 488,767,488 bytes. All cases on a worker share its fixed heap.
+_HEAP_BYTES = 512 << 20
+
+
+@pytest.fixture(scope="class")
+def st_worker(_isolated_l2_worker):
+    return _isolated_l2_worker
 
 
 @scene_test(level=2, runtime="host_build_graph")
@@ -73,14 +82,14 @@ class TestPagedAttentionHostBuildGraph(SceneTestCase):
             # ~64K tasks, and host-orchestration populates the whole task graph
             # before the device schedules — nothing is reclaimed mid-orchestration,
             # so the table must hold the entire graph at once. That exceeds the
-            # default. The GM heap needs no sizing, since it is committed to
-            # the size orchestration measured.
+            # default task window.
             "name": "Case1",
             "platforms": ["a2a3"],
             "manual": True,
             "config": {
                 "runtime_env": {
                     "ring_task_window": 131072,
+                    "ring_heap": _HEAP_BYTES,
                 }
             },
             "params": {
@@ -101,6 +110,7 @@ class TestPagedAttentionHostBuildGraph(SceneTestCase):
             "config": {
                 "runtime_env": {
                     "ring_task_window": 65536,
+                    "ring_heap": _HEAP_BYTES,
                 }
             },
             "params": {
@@ -116,6 +126,7 @@ class TestPagedAttentionHostBuildGraph(SceneTestCase):
         },
         {
             "name": "small1",
+            "config": {"runtime_env": {"ring_heap": _HEAP_BYTES}},
             "manual": ["a2a3"],
             "platforms": ["a2a3sim", "a2a3"],
             "params": {
@@ -132,6 +143,7 @@ class TestPagedAttentionHostBuildGraph(SceneTestCase):
         {
             # Device operands use child memory; host controls remain explicit HOST arguments.
             "name": "small1_child_memory",
+            "config": {"runtime_env": {"ring_heap": _HEAP_BYTES}},
             "manual": ["a2a3"],
             "platforms": ["a2a3sim", "a2a3"],
             "params": {
@@ -148,6 +160,7 @@ class TestPagedAttentionHostBuildGraph(SceneTestCase):
         },
         {
             "name": "small2",
+            "config": {"runtime_env": {"ring_heap": _HEAP_BYTES}},
             "platforms": ["a2a3sim", "a2a3"],
             "manual": True,
             "params": {

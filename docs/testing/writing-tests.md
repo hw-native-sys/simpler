@@ -95,9 +95,12 @@ Key fields:
 - The framework owns the `config` namespace. Its keys are
   `aicpu_thread_num`, `runtime_env`, `device_count`, and `num_sub_workers`;
   `runtime_env` accepts `ring_task_window`, `ring_heap`, and `ring_dep_pool`.
-  Which of those the runtime under test reads differs: `host_build_graph` reads
-  only `ring_task_window` and warns when `ring_heap` is set, since it commits its
-  graph heap to the size orchestration measured.
+  On A2/A3 and A5, `host_build_graph` reads slot 0 of `ring_task_window` and
+  `ring_heap`. The graph heap defaults to 256 MiB. When a graph exceeds that
+  capacity, use the required byte count in the bind diagnostic to size the
+  heap for the largest graph sharing the Worker. Keep the capacity fixed
+  across those cases. Use a fresh Worker for a different capacity.
+  WSE sizes its graph heap from the measured graph and ignores `ring_heap`.
   Unknown keys fail when the `@scene_test` class is imported instead of being
   silently ignored. Case-level extension keys outside `config` remain allowed.
 

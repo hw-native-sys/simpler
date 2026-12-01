@@ -361,12 +361,6 @@ static uint64_t read_ring_override(const uint64_t *base, int idx) {
 // ring_task_window points at the first slot of a per-ring array in the RuntimeEnv
 // wire struct (0 = unset); hbg keeps one task table and reads slot 0. A per-task
 // entry wins over the compile-time default, and there is nothing between them.
-//
-// The heap takes no configuration: its device region is committed after
-// orchestration, sized to what the graph turned out to need, so there is nothing
-// to resolve up front. RuntimeEnv::ring_heap stays the reclaiming runtime's knob;
-// this function does not resolve it, and the caller reads it only to warn that it
-// reaches nothing here.
 static bool resolve_graph_task_capacity(const uint64_t *ring_task_window, uint64_t *task_capacity) {
     *task_capacity = CHIP_DEFAULT_GRAPH_TASKS;
 
