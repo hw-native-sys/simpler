@@ -346,10 +346,11 @@ The whole graph must fit at once; nothing is reclaimed mid-run.
 This is host-orchestration logging. The allocator records the corresponding
 runtime error and unwinds; it does not terminate the process directly.
 
-The graph heap is not one of those capacities. Orchestration allocates it out of
-a virtual window, and its device region is committed afterwards at the size the
-graph turned out to need, so a graph too large for the device fails at that
-commit — which names the byte count it asked for — rather than in the allocator.
+Orchestration measures heap use in a virtual window. At bind time the host
+compares the aligned requirement with `runtime_env.ring_heap` (slot 0,
+default 256 MiB). An oversized graph fails with the required and configured
+byte counts. On success the device reserves the configured capacity, which
+stays fixed for the lifetime of the context.
 
 ## 5. Submission and Dependencies
 
@@ -519,3 +520,29 @@ layout sizes do not make tagged entries compatible with a scheduler that treats
 every cell as an untagged pointer. The MIX/pure scene test checks numerical
 correctness; it does not assert temporal overlap. Production-scheduler unit
 tests check lane eligibility and placement.
+
+## Graph preparation threads
+
+A run with a Definition section reserves a dedicated materialization thread M,
+in addition to completion resolution P. With five active AICPU threads, three
+S threads own AICore clusters, P resolves completed tasks and external Graph
+gates, and M prepares Graph bodies. Explicit counts of three and four allocate
+one and two S threads respectively. Runs without Graph keep the S+P layout.
+
+`HbgThreadPlan` defines the active participant count and derives the S/P/M
+indices for both Host validation and device initialization. The platform maps
+its colocated prefix onto the probed CPUs. `GraphMaterializer` owns preparation
+progress and publication completion; S and P observe that progress through one
+interface while retaining their own stall clocks. All roles share diagnostic
+finalization after their last role-specific record.
+
+Bootstrap localizes and queues every invocation before the execution barrier.
+M owns each tagged queue entry until all slices are materialized and published;
+it does not wait for external fanin and does not join the S drain barrier.
+Published tasks execute only after their ordinary dependencies are satisfied.
+M uses its own launch-package Definition view. Invalid identities, BUSY results
+and zero-progress pending slices terminate through the scheduler error protocol.
+
+Materialization progress contributes to the S/P stall budget. Normal completion
+requires both all submitted tasks and M publication-tail completion. The executor
+retains every participant through its final completion gate before teardown.

@@ -629,6 +629,8 @@ def update_direct_cache(session) -> None:
     plugin = session.config.pluginmanager.get_plugin("lfplugin")
     if plugin is None:
         return
+    # pytest 9.2 uses the collected item's structured ID as the in-memory cache key.
+    cache_keys = {item.nodeid: getattr(item, "id", item.nodeid) for item in session.items}
     for path, members in results:
         outcomes = {}
         try:
@@ -645,9 +647,9 @@ def update_direct_cache(session) -> None:
         for nodeid in members:
             # An incomplete shard cannot establish that an assigned case passed.
             if outcomes.get(nodeid, True):
-                plugin.lastfailed[nodeid] = True
+                plugin.lastfailed[cache_keys[nodeid]] = True
             else:
-                plugin.lastfailed.pop(nodeid, None)
+                plugin.lastfailed.pop(cache_keys[nodeid], None)
 
 
 def finish_session(session) -> None:

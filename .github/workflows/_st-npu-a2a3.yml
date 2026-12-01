@@ -24,12 +24,20 @@ on:
         required: false
         default: exclude
         type: string
+      session_timeout_seconds:
+        description: Pytest timeout for the main scene sweep.
+        default: 1200
+        type: number
+      job_timeout_minutes:
+        description: Room for runner setup, device queueing, the main sweep and follow-up steps.
+        default: 60
+        type: number
 
 jobs:
   run:
     name: st-onboard-a2a3
     runs-on: ${{ fromJSON(inputs.runs_on) }}
-    timeout-minutes: 60
+    timeout-minutes: ${{ inputs.job_timeout_minutes }}
     env:
       MANUAL_MODE: ${{ inputs.manual_mode }}
       SIMPLER_SCHEDULER_TIMEOUT_MS: "2000"
@@ -103,10 +111,12 @@ jobs:
       # Each names `examples tests/st`, so a case cannot fall between them by
       # living under a path one of them does not walk.
       - name: Run pytest scene tests (a2a3)
+        env:
+          SESSION_TIMEOUT_S: ${{ inputs.session_timeout_seconds }}
         run: |
           source /usr/local/Ascend/cann/set_env.sh
-          task-submit --timeout 1800 --max-time 1800 --device auto --device-num "$DEVICE_NUM" \
-            --run ".venv/bin/python -m pytest examples tests/st -m 'not sdma and not sdma_fault' --platform a2a3 --exclude-level 4 --device \$TASK_DEVICE -v --require-pto-isa --pto-session-timeout 1200 --manual '$MANUAL_MODE' --environment-receipts --verify-feature-coverage --coverage-partition main --junitxml outputs/default-ci/main.xml"
+          task-submit --timeout 1800 --max-time "$((SESSION_TIMEOUT_S + 600))" --device auto --device-num "$DEVICE_NUM" \
+            --run ".venv/bin/python -m pytest examples tests/st -m 'not sdma and not sdma_fault' --platform a2a3 --exclude-level 4 --device \$TASK_DEVICE -v --require-pto-isa --pto-session-timeout $SESSION_TIMEOUT_S --manual '$MANUAL_MODE' --environment-receipts --verify-feature-coverage --coverage-partition main --junitxml outputs/default-ci/main.xml"
 
       - name: Run SDMA tests (a2a3)
         if: inputs.manual_mode != 'only'

@@ -17,6 +17,8 @@ import uuid
 from bisect import bisect_right
 from pathlib import Path
 
+from . import PTO_MEMORY_INSTRUCTIONS
+
 RAW = "memory_access_records.jsonl"
 RESOLVED = "memory_accesses.json"
 
@@ -88,34 +90,30 @@ class _Windows:
             "monotonic_ns": _uint(row, "monotonic_ns"),
         }
 
-    def tile(self, row):
-        instruction = row["op"]
-        if instruction not in ("TLOAD", "TSTORE"):
-            raise ValueError(f"unknown Tile instruction {instruction!r}")
+    def footprint(self, row):
+        """Resolve disjoint byte ranges in one registered data window."""
         base, total = _uint(row, "addr"), _uint(row, "bytes")
         parts = [self.location(_uint(p, "addr"), _uint(p, "bytes")) for p in row.get("ranges", [row])]
         if not parts or sum(p["bytes"] for p in parts) != total or row.get("ranges", [row])[0]["addr"] != base:
             raise ValueError("Tile logical size or base disagrees with its ranges")
         for prev, cur in zip(parts, parts[1:]):
-            if prev.get("core_id") != cur.get("core_id") or prev["offset"] + prev["bytes"] > cur["offset"]:
+            if (prev["memory"], prev.get("core_id")) != (cur["memory"], cur.get("core_id")) or prev["offset"] + prev[
+                "bytes"
+            ] > cur["offset"]:
                 raise ValueError("Tile ranges overlap, are out of order, or cross a memory window")
-        event = {
-            **parts[0],
-            "actor": "pe",
-            "op": "read" if instruction == "TLOAD" else "write",
-            "instruction": instruction,
-            "monotonic_ns": _uint(row, "monotonic_ns"),
-            "bytes": total,
-        }
+        if parts[0]["memory"] == "sync":
+            raise ValueError("synchronization traffic must be a sync record")
+        event = {**parts[0], "bytes": total}
         if len(parts) > 1:
             event["ranges"] = [[p["offset"], p["bytes"]] for p in parts]
         return event
 
 
 class _KernelRecords:
-    def __init__(self, windows, detail):
+    def __init__(self, windows, detail, mode):
         self.windows = windows
         self.detail = detail
+        self.mode = mode
         self.active = {}
         self.tiles = {}
         self.scopes = []
@@ -123,6 +121,7 @@ class _KernelRecords:
         self.sync_accesses = []
         self.pe_records = 0
         self.tile_records = 0
+        self.empty_calls = []
 
     def accept(self, row):
         self.windows.check_live(row)
@@ -162,14 +161,10 @@ class _KernelRecords:
                     "end_ns": stamp,
                 }
             )
-        elif kind == "tile_begin":
-            if lane in self.tiles:
-                raise ValueError(f"nested Tile operation on {lane}")
-            event = self.windows.tile(row)
-            event.update({k: scope[k] for k in ("issuer_core_id", "pe_id", "task_id", "block_idx")})
-            if self.detail == "operands":
-                event["operands"] = []
-            self.tiles[lane] = event
+        elif kind in ("tile_begin", "pto_begin"):
+            self.begin_tile(lane, row, scope, stamp)
+        elif kind == "pto_end":
+            self.finish_pto(lane, row, stamp)
         elif kind == "tile_end":
             self.finish_tile(lane, row, stamp)
         elif kind == "sync":
@@ -178,6 +173,23 @@ class _KernelRecords:
             self.operand(lane, row, scope)
         else:
             raise ValueError(f"unexpected {kind} on {lane}")
+
+    def begin_tile(self, lane, row, scope, stamp):
+        instruction = row["op"]
+        if lane in self.tiles or instruction not in PTO_MEMORY_INSTRUCTIONS:
+            raise ValueError(f"invalid {instruction!r} instruction entry on {lane}")
+        event = {k: scope[k] for k in ("issuer_core_id", "pe_id", "task_id", "block_idx")}
+        event.update(actor="pe", instruction=instruction, monotonic_ns=stamp)
+        if row["kind"] == "pto_begin":
+            if "addr" in row:
+                event["declared"] = self.windows.footprint(row)
+        else:
+            if instruction not in {"TLOAD", "TSTORE"}:
+                raise ValueError(f"invalid legacy Tile entry {instruction!r}")
+            event.update(self.windows.footprint(row), op="read" if instruction == "TLOAD" else "write")
+        if self.detail == "operands":
+            event["operands"] = []
+        self.tiles[lane] = event
 
     def sync_word(self, row, scope, stamp):
         event = self.windows.location(_uint(row, "addr"), _uint(row, "bytes"))
@@ -205,10 +217,51 @@ class _KernelRecords:
         self.sync_accesses.append(event)
         scope["last_ns"] = end
 
+    def finish_pto(self, lane, row, stamp):
+        call = self.tiles.pop(lane, None)
+        if call is None or "op" in call:
+            raise ValueError("unmatched PTO exit")
+        call.update(pto_call=self.tile_records, end_ns=stamp)
+        self.tile_records += 1
+        declared = call.pop("declared", None)
+        by_window = {}
+        for operand in call.pop("operands", []):
+            key = operand["memory"], operand.get("core_id"), operand["op"]
+            by_window.setdefault(key, []).append({k: operand[k] for k in ("offset", "bytes", "monotonic_ns", "pc")})
+        if self.mode == "all" and not row["groups"]:
+            self.empty_calls.append(call)
+        seen = set()
+        for group in row["groups"]:
+            part = self.windows.footprint(group)
+            key = part["memory"], part.get("core_id"), group["op"]
+            if key in seen or key[2] not in {"read", "write"}:
+                raise ValueError("duplicate or invalid PTO window/direction group")
+            seen.add(key)
+            source = group["footprint_source"]
+            if source != "observed" and not (self.detail == "tile_only" and source == "declared"):
+                raise ValueError("invalid PTO footprint source")
+            part.update(call, op=key[2], footprint_source=source)
+            if declared is not None and key == (
+                declared["memory"],
+                declared.get("core_id"),
+                "read" if call["instruction"] == "TLOAD" else "write",
+            ):
+                part["logical_bytes"] = declared["bytes"]
+            self.finish_counts(part, group, by_window.pop(key, []), stamp)
+            self.accesses.append(part)
+        if by_window:
+            raise ValueError("PTO operands without a matching window/direction summary")
+
     def finish_tile(self, lane, row, stamp):
         tile = self.tiles.pop(lane, None)
-        if tile is None or stamp < tile["monotonic_ns"]:
+        if tile is None or "op" not in tile or stamp < tile["monotonic_ns"]:
             raise ValueError("unmatched Tile end")
+        self.finish_counts(tile, row, tile.get("operands", []), stamp)
+        tile["end_ns"] = stamp
+        self.accesses.append(tile)
+        self.tile_records += 1
+
+    def finish_counts(self, tile, row, details, stamp):
         if self.detail == "tile_only":
             if row["measured_bytes"] is not None or row["operand_count"] is not None:
                 raise ValueError("Tile-only capture cannot report measured operands")
@@ -217,14 +270,25 @@ class _KernelRecords:
             if (not count) != (not measured) or count > measured:
                 raise ValueError("inconsistent Tile byte and operand counts")
             if self.detail == "operands":
-                details = tile["operands"]
+                tile["operands"] = details
                 if sum(p["bytes"] for p in details) != measured or len(details) != count:
                     raise ValueError("Tile operands differ from its measured summary")
                 if any(p["monotonic_ns"] > stamp for p in details):
                     raise ValueError("operand after Tile exit")
-        tile.update(end_ns=stamp, measured_bytes=row["measured_bytes"], operand_count=row["operand_count"])
-        self.accesses.append(tile)
-        self.tile_records += 1
+                if "pto_call" in tile:
+                    # The union can be smaller than traffic when an address is visited repeatedly.
+                    spans = []
+                    for part in sorted(details, key=lambda item: item["offset"]):
+                        lo, hi = part["offset"], part["offset"] + part["bytes"]
+                        if spans and lo <= spans[-1][1]:
+                            spans[-1][1] = max(hi, spans[-1][1])
+                        else:
+                            spans.append([lo, hi])
+                    if [[lo, hi - lo] for lo, hi in spans] != tile.get("ranges", [[tile["offset"], tile["bytes"]]]):
+                        raise ValueError("PTO operand coverage differs from its summary")
+            if "pto_call" in tile and measured < tile["bytes"]:
+                raise ValueError("measured PTO bytes below distinct address coverage")
+        tile.update(measured_bytes=row["measured_bytes"], operand_count=row["operand_count"])
 
     def operand(self, lane, row, scope):
         if self.detail == "tile_only":
@@ -243,6 +307,9 @@ class _KernelRecords:
         tile = self.tiles[lane]
         if self.detail != "operands":
             raise ValueError("unexpected machine operand in summarized Tile")
+        if "op" not in tile:
+            tile["operands"].append(event)
+            return
         if event["op"] != tile["op"] or event.get("core_id") != tile.get("core_id"):
             raise ValueError("Tile operand has inconsistent direction or window")
         offset, size = event["offset"], event["bytes"]
@@ -284,11 +351,11 @@ def resolve_records(lines):  # noqa: PLR0912
                 detail = row["tile_detail"]
                 if detail not in ("semantic", "operands", "tile_only"):
                     raise ValueError("unknown Tile capture detail")
-                kernel = _KernelRecords(windows, detail)
+                kernel = _KernelRecords(windows, detail, row["mode"])
                 header = row
             elif kind == "window":
                 windows.add(row)
-            elif kind in ("pe_begin", "pe_end", "pe", "tile_begin", "tile_end", "sync"):
+            elif kind in ("pe_begin", "pe_end", "pe", "tile_begin", "tile_end", "pto_begin", "pto_end", "sync"):
                 kernel.accept(row)
             elif kind == "host":
                 kernel.accesses.append(windows.resolve(row))
@@ -330,6 +397,7 @@ def resolve_records(lines):  # noqa: PLR0912
             if header.get("sync_capture")
             else {}
         ),
+        **({"empty_pto_calls": kernel.empty_calls} if kernel.empty_calls and header["mode"] == "all" else {}),
         "tile_detail": kernel.detail,
         "raw_record_counts": raw,
         "remote_bytes": remote_bytes,
@@ -372,7 +440,7 @@ def main():
     parser.add_argument(
         "--tile-detail",
         choices=("semantic", "operands", "tile_only"),
-        help="summarize measured Tile operands (default), retain each operand, or capture logical Tile transfers only",
+        help="summarize measured PTO operands (default), retain individual operands, or collect only PTO footprints",
     )
     parser.add_argument("--sync", action="store_true", help="capture executed synchronization SRAM word values")
     parser.add_argument("--drrun", default="drrun", help="DynamoRIO launcher")

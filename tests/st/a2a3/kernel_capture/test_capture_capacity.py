@@ -12,9 +12,11 @@ import re
 
 import pytest
 
-from tests.st.a2a3.kernel_capture._capture_capacity import build_probe, probe_output, run_probe, write_input_identities
+from tests.st.a2a3.kernel_capture._capture_capacity import probe_output, run_probe, write_input_identities
+from tests.st.a2a3.kernel_capture.prepare_probes import probe_inputs
 
 pytestmark = [
+    pytest.mark.device_count(1),
     pytest.mark.requires_hardware,
     pytest.mark.platforms(["a2a3", "a5"]),
     pytest.mark.runtime_product("kernel"),
@@ -28,13 +30,13 @@ pytestmark = [
         pytest.param("host_build_graph", marks=pytest.mark.runtime("host_build_graph")),
         pytest.param(
             "tensormap_and_ringbuffer",
-            marks=[pytest.mark.runtime("tensormap_and_ringbuffer"), pytest.mark.manual(["a2a3"])],
+            marks=[pytest.mark.runtime("tensormap_and_ringbuffer"), pytest.mark.manual(["a2a3", "a5"])],
         ),
     ],
 )
 def test_finite_workspace_refusal_preserves_graphs(tmp_path, request, runtime):
-    command, identity = build_probe(
-        tmp_path / "build", request.config.getoption("--platform"), runtime, "capture_capacity"
+    command, identity = probe_inputs(
+        tmp_path / "build", request.config.getoption("--platform"), "capture_capacity", runtime
     )
     device = str(request.config.getoption("--device")).split("-")[0].split(",")[0]
     output = probe_output(f"capacity-{runtime}-device-{device}-")
@@ -64,13 +66,13 @@ def test_finite_workspace_refusal_preserves_graphs(tmp_path, request, runtime):
         pytest.param("host_build_graph", marks=pytest.mark.runtime("host_build_graph")),
         pytest.param(
             "tensormap_and_ringbuffer",
-            marks=[pytest.mark.runtime("tensormap_and_ringbuffer"), pytest.mark.manual(["a2a3"])],
+            marks=[pytest.mark.runtime("tensormap_and_ringbuffer"), pytest.mark.manual(["a2a3", "a5"])],
         ),
     ],
 )
 def test_cumulative_workspace_release_readmits_same_request(tmp_path, request, runtime):
-    command, identity = build_probe(
-        tmp_path / "build", request.config.getoption("--platform"), runtime, "capture_capacity_pressure"
+    command, identity = probe_inputs(
+        tmp_path / "build", request.config.getoption("--platform"), "capture_capacity_pressure", runtime
     )
     device = str(request.config.getoption("--device")).split("-")[0].split(",")[0]
     output = probe_output(f"cumulative-{runtime}-device-{device}-")

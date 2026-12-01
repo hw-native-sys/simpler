@@ -369,6 +369,11 @@
           <pre class="mono scroll" id="operand-rows"></pre>
         </details>
       </section>
+      <details id="traffic-breakdown" hidden>
+        <summary>Measured PE bytes by instruction and memory path</summary>
+        <table><thead><tr><th>Instruction</th><th>Path</th><th>Read / B</th><th>Write / B</th></tr></thead>
+          <tbody id="traffic-rows"></tbody></table>
+      </details>
       <section aria-labelledby="journal">
         <div class="bar">
           <h2 id="journal">Memory operations</h2>
@@ -461,7 +466,7 @@
       const footprint = (a) => (a.ranges || [[a.start, a.end]]).map(([s, e]) => span(s, e)).join(" + ");
       function operation(a) {
         if (a.actor === "host") return a.op === "write" ? "worker.copy_to()" : "worker.copy_from()";
-        if (a.logical_bytes !== undefined) return a.instruction;
+        if (a.footprint_bytes !== undefined) return a.instruction;
         return (a.instruction === "scalar" ? "Scalar " : "CPU ELF ") + a.op;
       }
       const windowName = (k) => (k === "global" ? "Global memory" : k === "sync" ? "Chip synchronization SRAM" : k === "host" ? "Host" : "Core " + k.slice(5));
@@ -492,7 +497,7 @@
           node("small", "", label + " · measured"),
           node("strong", "", data.actual ? data.actual[k] + " B" : "Unknown"),
         );
-        if (data.tile_detail === "tile_only") col.append(node("small", "", "Tile-only collection records logical ranges."));
+        if (data.tile_detail === "tile_only") col.append(node("small", "", "PTO footprint collection omits measured traffic totals."));
         else if (!data.complete) col.append(node("small", "", "Captured " + data.observed[k] + " B. Total unknown."));
         if (k in data.expected) col.append(node("small", "", "Source expectation: " + data.expected[k] + " B"));
         $("metrics").append(col);
@@ -506,6 +511,14 @@
         }
         parent.append(tr);
         return tr;
+      }
+      if (data.measured_by_instruction) {
+        $("traffic-breakdown").hidden = false;
+        for (const [name, traffic] of Object.entries(data.measured_by_instruction)) {
+          for (const [path, counts] of Object.entries(traffic)) {
+            textRow($("traffic-rows"), [name, paths[path], counts.read, counts.write]);
+          }
+        }
       }
       const sync = data.sync_accesses || [];
       const protocols = data.sync_protocols || [];
@@ -813,6 +826,8 @@
             footprint(a),
             a.slice === null ? "" : slices[a.slice].label + " · B" + a.block,
             operation(a),
+            a.pto_call === undefined ? "" : "PTO call #" + a.pto_call,
+            a.footprint_source ? a.footprint_bytes + " B unique (" + a.footprint_source + ")" : "",
             a.logical_bytes === undefined ? "" : a.logical_bytes + " B logical",
             a.measured_bytes === undefined ? "" : a.measured_bytes + " B measured",
             a.operand_count === undefined ? "" : a.operand_count + " machine operands",
@@ -838,9 +853,9 @@
         `${backend}${coreKeys.length} participating windows out of ${Object.keys(data.windows).length}. ` +
         `Captured ${data.scope_count} / ${slices.length} PE intervals. Matched ${attributed} / ${peAccesses.length} PE accesses to the swimlane. ` +
         ({
-          semantic: "Tile placement shows logical ranges. Traffic counts measured Tile operand bytes and outside CPU accesses.",
+          semantic: "PTO steps show one window and direction per call. Measured traffic counts repeated accesses as well as C++ accesses outside PTO scopes.",
           operands: "Tile placement uses measured operands. Select a Tile to inspect its individual accesses.",
-          tile_only: "Tile placement shows logical ranges. Outside CPU accesses and total traffic were not collected.",
+          tile_only: "PTO steps show declared or observed address ranges. Outside CPU accesses and total traffic were not collected.",
         }[data.tile_detail] || "Written bytes count unique addresses. Traffic counts every observed access.");
       function stop() {
         clearInterval(timer);

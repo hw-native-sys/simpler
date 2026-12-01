@@ -9,60 +9,64 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 #pragma once
+#include <pto/cpu/tile_offsets.hpp>
 #include <pto/cpu/trace.hpp>
 #include "wse_tile_probe.h"
 
-// The pinned CPU instruction dispatcher creates a typed PtoInstrTraceScope
-// immediately around each implementation, after resolving its wait arguments.
 namespace pto::cpu_sim {
-class WseTileTraceScope : public PtoInstrTraceScope {
+class WsePtoTraceScope : public PtoInstrTraceScope {
 public:
     template <class Role, class... Args>
-    WseTileTraceScope(std::string_view opcode, Role role, Args &&...args) :
-        PtoInstrTraceScope(opcode, role, std::forward<Args>(args)...) {
+    WsePtoTraceScope(const char *entry_name, std::string_view implementation, Role role, Args &&...args) :
+        PtoInstrTraceScope(implementation, role, std::forward<Args>(args)...) {
+        const std::string_view entry(entry_name);
         if constexpr (sizeof...(Args) >= 2) {
-            if (opcode == "TLOAD" || opcode == "TSTORE") {
+            if (entry == "TLOAD" || entry == "TSTORE" || entry == "TSTORE_FP" || entry == "MGATHER" ||
+                entry == "MSCATTER") {
                 active_ = true;
-                begin(opcode == "TSTORE", args...);
+                begin(entry_name, args...);
             }
         }
     }
 
-    ~WseTileTraceScope() {
-        if (active_) wse_tile_end();
+    ~WsePtoTraceScope() {
+        if (active_) wse_pto_end();
     }
 
 private:
     template <class First, class Second, class... Rest>
-    static void begin(bool write, First &first, Second &second, Rest &...) {
+    static void begin(const char *entry, First &first, Second &second, Rest &...) {
         if constexpr (is_global_data_v<First> && is_tile_data_v<Second>) {
-            if (write) return rectangle(write, first, second);
+            if (std::string_view(entry) != "MSCATTER") return rectangle(entry, first, second);
         } else if constexpr (is_tile_data_v<First> && is_global_data_v<Second>) {
-            if (!write) return rectangle(write, second, first);
+            if (std::string_view(entry) != "MGATHER") return rectangle(entry, second, first);
         }
-        wse_tile_begin(write, nullptr, 0, 0, 0, 0);
+        wse_pto_begin(entry, nullptr, 0, 0, 0, 0);
     }
 
+    // Supply a logical footprint when the external tensor is a two-dimensional ND view.
+    // Indexed, packed and other layouts still have a scope for their actual machine accesses.
     template <class Global, class Tile>
-    static void rectangle(bool write, Global &global, Tile &tile) {
-        if constexpr (Global::layout == Layout::ND && Tile::isRowMajor && !IsTwinType<typename Global::DType>()) {
+    static void rectangle(const char *entry, Global &global, Tile &tile) {
+        if constexpr (Global::layout == Layout::ND && !IsTwinType<typename Global::DType>() &&
+                      !IsVecTransferLayoutSwapped<Global, Tile>()) {
             const auto rows = tile.GetValidRow(), columns = tile.GetValidCol();
             if (global.GetShape(0) == 1 && global.GetShape(1) == 1 && global.GetShape(2) == 1 && rows > 0 &&
                 columns > 0 && rows <= global.GetShape(3) && columns <= global.GetShape(4) &&
                 global.GetStride(4) == 1 && (rows == 1 || global.GetStride(3) >= columns)) {
-                wse_tile_begin(
-                    write, global.data(), rows, columns, global.GetStride(3), sizeof(typename Global::DType)
-                );
+                wse_pto_begin(entry, global.data(), rows, columns, global.GetStride(3), sizeof(typename Global::DType));
                 return;
             }
         }
-        wse_tile_begin(write, nullptr, 0, 0, 0, 0);
+        wse_pto_begin(entry, nullptr, 0, 0, 0, 0);
     }
     bool active_{false};
 };
 }  // namespace pto::cpu_sim
 
-// Limit the adapter to the CPU dispatcher's scope declarations.
-#define PtoInstrTraceScope WseTileTraceScope
+// The dispatcher names the implementation; __func__ identifies the public API, including TSTORE_FP.
+#define _pto_instr_trace_scope(...) _pto_instr_trace_scope(__func__, __VA_ARGS__)
+#define PtoInstrTraceScope WsePtoTraceScope
 #include_next <pto/common/pto_instr.hpp>
 #undef PtoInstrTraceScope
+#undef _pto_instr_trace_scope

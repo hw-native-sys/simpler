@@ -77,7 +77,7 @@ def _protocol_check(spec, capture, synced, accesses, origin, window_key):  # noq
             continue
         if not any(lo < end and start < hi for lo, hi in r.get("ranges", [(r["start"], r["end"])])):
             continue
-        if "logical_bytes" in r:
+        if "footprint_bytes" in r:
             if "operands" not in r:
                 return "warning", "Use --tile-detail operands to establish exact protected Tile accesses.", None
             for operand in r["operands"]:

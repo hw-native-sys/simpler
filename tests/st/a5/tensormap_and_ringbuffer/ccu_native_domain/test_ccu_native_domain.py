@@ -33,6 +33,8 @@ from simpler_setup.elf_parser import extract_text_section
 from simpler_setup.kernel_compiler import KernelCompiler
 from simpler_setup.pto_isa import ensure_pto_isa_root
 
+pytestmark = pytest.mark.manual(["a5"])
+
 _ROOT = Path(__file__).resolve().parent
 _RUNTIME = "tensormap_and_ringbuffer"
 

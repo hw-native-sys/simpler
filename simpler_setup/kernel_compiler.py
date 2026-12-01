@@ -252,8 +252,13 @@ class KernelCompiler:
             target_flags = _CPU_SIM_TARGET_FLAGS[self.platform]
         except KeyError as error:
             raise ValueError(f"Unsupported CPU simulator platform: {self.platform}") from error
+        # ChipWorker loads the cancellation hook from the process-wide sim context.
+        link_flags = (
+            ["-Wl,-U,_pto_cpu_sim_cancel_requested"] if self.platform == "a2a3sim" and sys.platform == "darwin" else []
+        )
         return [
             *self.gxx15.get_compile_flags(core_type=core_type),
+            *link_flags,
             *target_flags,
             *(["-include", "wse_tile_probe.h"] if self._capture_wse_tiles() else []),
             "-include",
