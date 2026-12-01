@@ -92,6 +92,31 @@ TEST(GraphCalendarCache, InterruptedTrainingReleasesItsOwnKeyForRetry) {
     EXPECT_TRUE(cache->training.emplace(key, plan).second);
 }
 
+TEST(CalendarBinding, NearbyTensorHintPreservesTheCallableArgumentAddress) {
+    PercounterSsbufRegion cluster{};
+    LaneConfig cfg{};
+    cfg.bind_ssbuf(&cluster);
+    CalendarExecutionExtra extra{};
+    CalendarKernelCall call{};
+    constexpr uint64_t args = 0x100000;
+    for (uint64_t distance : {UINT64_C(128), UINT64_C(1536), UINT64_C(2176), UINT64_C(4096)}) {
+        const uint64_t encoded = calendar_encode_tensor_hint(args, args - distance);
+        ASSERT_TRUE(encoded & 1);
+        const uint64_t units = ((encoded & CALENDAR_TENSOR_HINT_MASK) >> 1) + 1;
+        EXPECT_EQ(args - units * CALENDAR_TENSOR_HINT_UNIT, args - distance);
+        CalendarDispatch dispatch{8, encoded, 0, 0, 0};
+        ASSERT_TRUE(percounter_prepare_kernel_call(cfg, dispatch, extra, 0, 1, 0, 0, call));
+        EXPECT_EQ(reinterpret_cast<uint64_t>(call.arguments), args);
+    }
+    EXPECT_EQ(calendar_encode_tensor_hint(args, 0), args);
+    EXPECT_EQ(calendar_encode_tensor_hint(args, args - 64), args);
+    EXPECT_EQ(calendar_encode_tensor_hint(args, args - 4096 - 128), args);
+    // AICPU Graph argument pools require uint64_t alignment, not 64-byte alignment.
+    CalendarDispatch graph{8, args + 8, 0, 0, 0};
+    ASSERT_TRUE(percounter_prepare_kernel_call(cfg, graph, extra, 0, 1, 0, 0, call));
+    EXPECT_EQ(reinterpret_cast<uint64_t>(call.arguments), args + 8);
+}
+
 TEST(CalendarSdma, SharesOneFreshGuardPerChannelGroupAcrossLanes) {
     using namespace pto2::resident;
     constexpr uint32_t cluster_count = 2;

@@ -527,6 +527,11 @@ inline bool publish_calendar_state(
             );
             return false;
         }
+        if (tensors != 0) {
+            uint64_t descriptor = 0;
+            if (image_address(payload.tensor_data(), sizeof(*payload.tensor_data()), descriptor))
+                counters[id].arguments_address = calendar_encode_tensor_hint(arguments_address, descriptor);
+        }
     }
 
     if (graph.section_bytes != 0) {
