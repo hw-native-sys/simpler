@@ -52,7 +52,7 @@ The caller can declare which word publishes which data interval. For the example
 }
 ```
 
-The check covers one producer invocation and one consumer invocation, with one lifetime for the protected interval. It requires the all-access mode and measured data operands. If any protected access uses TLOAD or TSTORE, add `--tile-detail operands`. The checker takes the union of the actual operand byte intervals, including holes and repeated addresses. A logical Tile footprint and an aggregate byte count leave coverage unresolved. A protocol link identifies the unique release that can explain a successful acquire of the declared value in this run.
+The check covers one producer invocation and one consumer invocation, with one lifetime for the protected interval. It requires the all-access mode and measured data operands. If any protected access is grouped as a PTO memory instruction, add `--tile-detail operands`. The checker takes the union of the actual operand byte intervals, including holes and repeated addresses. A logical Tile footprint and an aggregate byte count leave coverage unresolved. A protocol link identifies the unique release that can explain a successful acquire of the declared value in this run.
 
 | Verdict | Evidence |
 | ------- | -------- |
