@@ -19,7 +19,10 @@
 #include <cstring>
 #include <csignal>
 #include <vector>
+#include <iterator>
 #include <limits>
+#include <map>
+#include <new>
 
 namespace {
 struct Window {
@@ -28,10 +31,38 @@ struct Window {
     uintptr_t app_bytes;
 };
 enum class TileDetail { SEMANTIC, OPERANDS, TILE_ONLY };
+// Each map entry stores [begin, end); byte counts retain repeated accesses.
+struct Coverage {
+    int32_t core;
+    bool write;
+    std::map<uintptr_t, uintptr_t> ranges;
+    uint64_t measured{}, operands{};
+
+    void include(uintptr_t address, uintptr_t bytes) {
+        auto end = address + bytes;
+        auto it = ranges.upper_bound(address);
+        if (it != ranges.begin() && std::prev(it)->second >= address) --it;
+        while (it != ranges.end() && it->first <= end) {
+            if (it->first <= address && it->second >= end) return;
+            address = std::min(address, it->first);
+            end = std::max(end, it->second);
+            it = ranges.erase(it);
+        }
+        ranges.emplace_hint(it, address, end);
+    }
+};
 struct Transfer {
-    uintptr_t base, rows, row_bytes, stride;
-    bool write, selected;
-    uint64_t measured, operands;
+    const char *opcode{};
+    uint64_t begin{};
+    bool emitted{}, declared{};
+    std::vector<Coverage> coverage;
+
+    Coverage &group(int32_t core, bool write) {
+        for (auto &g : coverage) {
+            if (g.core == core && g.write == write) return g;
+        }
+        return coverage.emplace_back(Coverage{core, write, {}});
+    }
 };
 struct Lane {
     uintptr_t owner, core, pe, task, block;
@@ -77,6 +108,10 @@ Lane *&lane() {
     auto *base = static_cast<char *>(dr_get_dr_segment_base(tls_register));
     return *reinterpret_cast<Lane **>(base + tls_offset);
 }
+Lane *&dynamic_tile() {
+    auto *base = static_cast<char *>(dr_get_dr_segment_base(tls_register));
+    return *reinterpret_cast<Lane **>(base + tls_offset + 2 * sizeof(void *));
+}
 WordAccess *&pending() {
     auto *base = static_cast<char *>(dr_get_dr_segment_base(tls_register));
     return *reinterpret_cast<WordAccess **>(base + tls_offset + sizeof(void *));
@@ -92,6 +127,7 @@ void window(void *wrap, void **) {
     if (dr_get_process_id() != session->pid) fail("record one Worker process per trace");
     const auto core = static_cast<int32_t>(arg(wrap, 1));
     Window w{arg(wrap, 0), arg(wrap, 2), arg(wrap, 3), core, core == -2 ? arg(wrap, 4) : arg(wrap, 3)};
+    if (w.bytes > std::numeric_limits<uintptr_t>::max() - w.base) fail("memory window address overflow");
     if (w.app_bytes > w.bytes) fail("invalid application window prefix");
     session->windows.push_back(w);
     emit(
@@ -147,11 +183,10 @@ void scope_event(const Lane &who, const char *name) {
 void enter(void *wrap, void **) {
     if (lane()) fail("nested PE kernel invocation");
     auto *module = dr_lookup_module(reinterpret_cast<app_pc>(arg(wrap, 5)));
-    if (!module || !dr_get_proc_address(module->handle, "wse_tile_probe"))
+    if (!module || !dr_get_proc_address(module->handle, "wse_pto_memory_probe"))
         fail("kernel ELF lacks WSE Tile capture support: compile it using the capture launcher");
     dr_free_module_data(module);
-    auto *state = static_cast<Lane *>(dr_thread_alloc(drwrap_get_drcontext(wrap), sizeof(Lane)));
-    *state = {
+    auto *state = new (dr_thread_alloc(drwrap_get_drcontext(wrap), sizeof(Lane))) Lane{
         arg(wrap, 0), uint32_t(arg(wrap, 1)), uint32_t(arg(wrap, 2)), uint32_t(arg(wrap, 3)), uint32_t(arg(wrap, 4))
     };
     scope_event(*state, "pe_begin");
@@ -161,75 +196,129 @@ void leave(void *wrap, void *) {
     auto *state = lane();
     if (!wrap || !state) fail("exceptional or unmatched PE return");
     if (pending()) fail("unfinished synchronization instruction at kernel exit");
-    if (state->tile.rows) fail("kernel returned with an unfinished Tile transfer");
+    if (state->tile.opcode) fail("kernel returned with an unfinished Tile transfer");
     lane() = nullptr;
     scope_event(*state, "pe_end");
+    state->~Lane();
     dr_thread_free(drwrap_get_drcontext(wrap), state, sizeof(Lane));
 }
-// A dense transfer has one range. A row-strided transfer keeps its gaps.
+bool selected(const Window &w, const Lane &who) {
+    return w.core != -2 && (!session->remote_only || (w.core >= 0 && static_cast<uintptr_t>(w.core) != who.core));
+}
+void emit_ranges(const std::map<uintptr_t, uintptr_t> &ranges) {
+    bool first = true;
+    emit("[");
+    for (const auto &[begin, end] : ranges) {
+        emit("%s{\"addr\":%llu,\"bytes\":%llu}", first ? "" : ",", begin, end - begin);
+        first = false;
+    }
+    emit("]");
+}
+void emit_pto_begin(Lane &who) {
+    who.tile.emitted = true;
+    emit(
+        "{\"kind\":\"pto_begin\",\"owner\":%llu,\"issuer_core_id\":%llu,\"pe_id\":%llu,"
+        "\"monotonic_ns\":%llu,\"op\":\"%s\"",
+        who.owner, who.core, who.pe, who.tile.begin, who.tile.opcode
+    );
+}
 void tile_begin(void *wrap, void **) {
     auto *who = lane();
     if (!who) return;
     auto &tile = who->tile;
-    if (tile.rows) fail("nested Tile transfers");
+    if (tile.opcode) fail("nested PTO memory operations");
+    const auto *opcode = reinterpret_cast<const char *>(arg(wrap, 0));
+    if (std::strcmp(opcode, "TLOAD") && std::strcmp(opcode, "TSTORE") && std::strcmp(opcode, "TSTORE_FP") &&
+        std::strcmp(opcode, "MGATHER") && std::strcmp(opcode, "MSCATTER"))
+        fail("unknown PTO memory operation");
+    tile.opcode = opcode;
+    tile.begin = now();
     const auto address = arg(wrap, 1), rows = arg(wrap, 2), columns = arg(wrap, 3);
     const auto element = static_cast<unsigned>(arg(wrap, 5));
     const auto stride = rows == 1 ? columns : arg(wrap, 4);
-    constexpr auto limit = std::numeric_limits<uintptr_t>::max();
-    if (!element) fail("unsupported Tile transfer: expected a row-major 2D ND transfer with unit column stride");
-    if (!address || !rows || !columns || stride < columns || stride > limit / element || columns > limit / element)
-        fail("invalid Tile transfer geometry");
-    const auto row_bytes = columns * element, row_stride = stride * element;
-    if (address > limit - row_bytes || (rows - 1) > (limit - address - row_bytes) / row_stride)
-        fail("Tile transfer address overflow");
-    const auto extent = (rows - 1) * row_stride + row_bytes;
-    tile = {address, rows, row_bytes, row_stride, (arg(wrap, 0) & 0xff) != 0, false, 0, 0};
     Lock lock;
-    for (const auto &w : session->windows) {
-        if (!intersects(w, address, extent)) continue;
-        if (address < w.base || extent > w.bytes - (address - w.base)) fail("Tile transfer crosses a memory window");
-        if (who->owner != w.owner) fail("Tile transfer uses another Worker's window");
-        if (w.core == -2) fail("Tile transfer targets synchronization SRAM");
-        tile.selected = !session->remote_only || (w.core >= 0 && static_cast<uintptr_t>(w.core) != who->core);
-        if (!tile.selected) return;
-        emit(
-            "{\"kind\":\"tile_begin\",\"owner\":%llu,\"issuer_core_id\":%llu,\"pe_id\":%llu,"
-            "\"monotonic_ns\":%llu,\"op\":\"%s\",\"addr\":%llu,\"bytes\":%llu",
-            who->owner, who->core, who->pe, now(), tile.write ? "TSTORE" : "TLOAD", address, rows * row_bytes
-        );
-        if (rows > 1 && row_bytes != row_stride) {
-            emit(",\"ranges\":[");
-            for (uintptr_t r = 0; r < rows; ++r)
-                emit("%s{\"addr\":%llu,\"bytes\":%llu}", r ? "," : "", address + r * row_stride, row_bytes);
-            emit("]");
+    if (element) {
+        constexpr auto limit = std::numeric_limits<uintptr_t>::max();
+        if (!address || !rows || !columns || stride < columns || stride > limit / element || columns > limit / element)
+            fail("invalid PTO transfer geometry");
+        const auto row_bytes = columns * element, row_stride = stride * element;
+        if (address > limit - row_bytes || (rows - 1) > (limit - address - row_bytes) / row_stride)
+            fail("PTO transfer address overflow");
+        const auto extent = (rows - 1) * row_stride + row_bytes;
+        for (const auto &w : session->windows) {
+            if (!selected(w, *who) || address < w.base || address - w.base >= w.bytes ||
+                extent > w.bytes - (address - w.base) || who->owner != w.owner)
+                continue;
+            emit_pto_begin(*who);
+            // Stores can read their destination (atomic modes) in addition to writing it.
+            tile.declared = session->detail == TileDetail::TILE_ONLY && !std::strcmp(opcode, "TLOAD");
+            emit(",\"addr\":%llu,\"bytes\":%llu", address, rows * row_bytes);
+            if (rows > 1 && row_stride != row_bytes) {
+                emit(",\"ranges\":[");
+                for (uintptr_t r = 0; r < rows; ++r)
+                    emit("%s{\"addr\":%llu,\"bytes\":%llu}", r ? "," : "", address + r * row_stride, row_bytes);
+                emit("]");
+            }
+            if (tile.declared) {
+                auto &g = tile.group(w.core, false);
+                if (row_stride == row_bytes) g.include(address, rows * row_bytes);
+                else
+                    for (uintptr_t r = 0; r < rows; ++r)
+                        g.include(address + r * row_stride, row_bytes);
+            }
+            break;
         }
-        emit("}\n");
-        return;
     }
-    // A PTO call can use private simulator storage. Only registered windows are traced.
+    if (!tile.emitted && (!session->remote_only || session->sync)) emit_pto_begin(*who);
+    if (tile.emitted) emit("}\n");
+    if (session->detail == TileDetail::TILE_ONLY && !tile.declared) dynamic_tile() = who;
 }
 void tile_end(void *, void **) {
     auto *who = lane();
     if (!who) return;
     auto &tile = who->tile;
-    if (!tile.rows) fail("unmatched Tile end");
-    if (tile.selected) {
-        Lock lock;
-        ++session->tile_records;
-        emit(
-            "{\"kind\":\"tile_end\",\"owner\":%llu,\"issuer_core_id\":%llu,\"pe_id\":%llu,\"monotonic_ns\":%llu,",
-            who->owner, who->core, who->pe, now()
-        );
-        if (session->detail == TileDetail::TILE_ONLY) emit("\"measured_bytes\":null,\"operand_count\":null}\n");
-        else emit("\"measured_bytes\":%llu,\"operand_count\":%llu}\n", tile.measured, tile.operands);
+    if (!tile.opcode) fail("unmatched PTO end");
+    dynamic_tile() = nullptr;
+    if (!tile.emitted) {
+        tile.opcode = nullptr;
+        return;
     }
-    tile = {};
+    Lock lock;
+    ++session->tile_records;
+    emit(
+        "{\"kind\":\"pto_end\",\"owner\":%llu,\"issuer_core_id\":%llu,\"pe_id\":%llu,"
+        "\"monotonic_ns\":%llu,\"groups\":[",
+        who->owner, who->core, who->pe, now()
+    );
+    bool first = true;
+    for (const auto &g : tile.coverage) {
+        uint64_t unique = 0;
+        for (const auto &[lo, hi] : g.ranges)
+            unique += hi - lo;
+        emit(
+            "%s{\"op\":\"%s\",\"addr\":%llu,\"bytes\":%llu,\"ranges\":", first ? "" : ",", g.write ? "write" : "read",
+            g.ranges.begin()->first, unique
+        );
+        emit_ranges(g.ranges);
+        emit(
+            ",\"footprint_source\":\"%s\"",
+            tile.declared && session->detail == TileDetail::TILE_ONLY ? "declared" : "observed"
+        );
+        if (session->detail == TileDetail::TILE_ONLY) emit(",\"measured_bytes\":null,\"operand_count\":null}");
+        else emit(",\"measured_bytes\":%llu,\"operand_count\":%llu}", g.measured, g.operands);
+        first = false;
+    }
+    emit("]}\n");
+    tile.coverage.clear();
+    tile.opcode = nullptr;
+    tile.emitted = false;
+    tile.declared = false;
 }
 
 void module_load(void *, const module_data_t *module, bool) {
-    if (dr_get_proc_address(module->handle, "wse_tile_probe")) {
-        auto *begin = reinterpret_cast<app_pc>(dr_get_proc_address(module->handle, "wse_tile_begin"));
-        auto *end = reinterpret_cast<app_pc>(dr_get_proc_address(module->handle, "wse_tile_end"));
+    if (dr_get_proc_address(module->handle, "wse_pto_memory_probe")) {
+        auto *begin = reinterpret_cast<app_pc>(dr_get_proc_address(module->handle, "wse_pto_begin"));
+        auto *end = reinterpret_cast<app_pc>(dr_get_proc_address(module->handle, "wse_pto_end"));
         if (!begin || !end || !drwrap_wrap(begin, tile_begin, nullptr) || !drwrap_wrap(end, tile_end, nullptr))
             fail("cannot attach WSE Tile probes");
     }
@@ -264,7 +353,7 @@ void record(
             if (sync && (address - w.base > w.app_bytes || bytes > w.app_bytes - (address - w.base)))
                 fail("kernel accessed private calendar synchronization SRAM", pc);
             if (sync && !session->sync) return;
-            if (!sync && session->detail == TileDetail::TILE_ONLY) return;
+            if (!sync && session->detail == TileDetail::TILE_ONLY && (!who.tile.opcode || who.tile.declared)) return;
             if (!sync && session->remote_only && (w.core < 0 || static_cast<uintptr_t>(w.core) == who.core)) return;
             if (sync || (word && word->op != WordOp::LOAD && word->op != WordOp::STORE)) {
                 if (!word || word->op == WordOp::NONE) fail("unsupported synchronization word instruction", pc);
@@ -282,17 +371,15 @@ void record(
             }
             if (!supported) fail("unsupported machine operand intersects traced memory", pc);
             auto &tile = who.tile;
-            if (tile.rows) {
-                if (!tile.selected || address < tile.base || write != tile.write)
-                    fail("Tile operand differs from its declared transfer", pc);
-                const auto delta = address - tile.base;
-                const auto within = delta % tile.stride;
-                if (delta / tile.stride >= tile.rows || within >= tile.row_bytes ||
-                    (tile.row_bytes != tile.stride && bytes > tile.row_bytes - within) ||
-                    bytes > (tile.rows - 1) * tile.stride + tile.row_bytes - delta)
-                    fail("Tile operand outside its declared ranges", pc);
-                tile.measured += bytes;
-                ++tile.operands;
+            if (tile.opcode) {
+                if (!tile.emitted) {
+                    emit_pto_begin(who);
+                    emit("}\n");
+                }
+                auto &g = tile.group(w.core, write);
+                g.include(address, bytes);
+                g.measured += bytes;
+                ++g.operands;
                 if (session->detail != TileDetail::OPERANDS) return;
             }
             ++session->pe_records;
@@ -367,6 +454,59 @@ void word_complete() {
     if (conditional) emit(",\"success\":%s", success ? "true" : "false");
     emit("}\n");
 }
+bool sve_replicates_one_element(int opcode) {
+    return opcode == OP_ld1rb || opcode == OP_ld1rh || opcode == OP_ld1rw || opcode == OP_ld1rd ||
+           opcode == OP_ld1rsb || opcode == OP_ld1rsh || opcode == OP_ld1rsw;
+}
+// DynamoRIO enumerates active indexed SVE lanes. For scalar-base addressing
+// it returns the base only; the predicate and data register shape supply the lanes.
+void sve_accesses(Lane &who, instr_t *inst, dr_mcontext_t &regs, app_pc pc) {
+    const int opcode = instr_get_opcode(inst);
+    constexpr int lane_transfers[] = {OP_ld1b,   OP_ld1h,    OP_ld1w,    OP_ld1d,   OP_st1b,   OP_st1h,   OP_st1w,
+                                      OP_st1d,   OP_ld2b,    OP_ld2h,    OP_ld2w,   OP_ld2d,   OP_st2b,   OP_st2h,
+                                      OP_st2w,   OP_st2d,    OP_ld3b,    OP_ld3h,   OP_ld3w,   OP_ld3d,   OP_st3b,
+                                      OP_st3h,   OP_st3w,    OP_st3d,    OP_ld4b,   OP_ld4h,   OP_ld4w,   OP_ld4d,
+                                      OP_st4b,   OP_st4h,    OP_st4w,    OP_st4d,   OP_ldnt1b, OP_ldnt1h, OP_ldnt1w,
+                                      OP_ldnt1d, OP_stnt1b,  OP_stnt1h,  OP_stnt1w, OP_stnt1d, OP_ld1sb,  OP_ld1sh,
+                                      OP_ld1sw,  OP_ldnt1sb, OP_ldnt1sh, OP_ldnt1sw};
+    if (!sve_replicates_one_element(opcode) &&
+        std::find(std::begin(lane_transfers), std::end(lane_transfers), opcode) == std::end(lane_transfers))
+        fail("unsupported SVE transfer geometry or fault policy", pc);
+    const bool write = instr_is_scatter(inst);
+    const auto mem = write ? instr_get_dst(inst, 0) : instr_get_src(inst, 0);
+    const auto bytes = drutil_opnd_mem_size_in_bytes(mem, inst);
+    if (!bytes) fail("unknown SVE element width", pc);
+    if (opnd_is_vector_base_disp(mem)) {
+        app_pc addr;
+        bool store;
+        for (uint i = 0; instr_compute_address_ex(inst, &regs, i, &addr, &store); ++i)
+            record(who, reinterpret_cast<uintptr_t>(addr), bytes, store, pc, true, false);
+        return;
+    }
+    reg_id_t predicate = DR_REG_NULL;
+    for (int i = 0; i < instr_num_srcs(inst); ++i) {
+        const auto o = instr_get_src(inst, i);
+        if (opnd_is_reg(o) && opnd_is_governing(o)) predicate = opnd_get_reg(o);
+    }
+    const auto data = write ? instr_get_src(inst, 0) : instr_get_dst(inst, 0);
+    const auto lane_bytes = opnd_size_in_bytes(opnd_get_vector_element_size(data));
+    const uint fields = write ? instr_num_srcs(inst) - 1 : instr_num_dsts(inst);
+    const uint vl = proc_get_vector_length_bytes();
+    if (predicate < DR_REG_START_P || predicate > DR_REG_STOP_P || !lane_bytes || fields < 1 || fields > 4 ||
+        vl > 8 * sizeof(regs.svep[0].u64[0]) || !opnd_is_base_disp(mem))
+        fail("unsupported SVE lane geometry", pc);
+    const auto mask = regs.svep[predicate - DR_REG_START_P].u64[0];
+    const auto base = reinterpret_cast<uintptr_t>(opnd_compute_address(mem, &regs));
+    const auto width = fields * bytes;
+    for (uint i = 0; i < vl; i += lane_bytes) {
+        if (!(mask & (uint64_t{1} << i))) continue;
+        if (sve_replicates_one_element(opcode)) {
+            record(who, base, bytes, false, pc, true, false);
+            return;
+        }
+        record(who, base + (i / lane_bytes) * width, width, write, pc, true, false);
+    }
+}
 void memory_instruction(app_pc pc) {
     auto *who = lane();
     if (!who) return;
@@ -396,7 +536,12 @@ void memory_instruction(app_pc pc) {
         record(*who, address & ~(uintptr_t(bytes) - 1), bytes, true, pc, true, false);
         return;
     }
-    if (instr_is_gather(inst) || instr_is_scatter(inst)) fail("unsupported scattered memory access", pc);
+    if (instr_is_gather(inst) || instr_is_scatter(inst) || sve_replicates_one_element(opcode)) {
+        regs.flags = DR_MC_ALL;
+        if (!dr_get_mcontext(ctx, &regs)) fail("cannot read SVE register context", pc);
+        sve_accesses(*who, inst, regs, pc);
+        return;
+    }
     for (int i = 0; i < instr_num_srcs(inst); ++i) {
         const auto src = instr_get_src(inst, i);
         if (opnd_is_reg(src) && opnd_is_governing(src)) fail("unsupported masked vector operand", pc);
@@ -460,7 +605,9 @@ dr_emit_flags_t instrument(void *ctx, void *, instrlist_t *bb, instr_t *inst, bo
     if (!instr_is_app(inst) || instr_is_prefetch(inst) ||
         (!instr_reads_memory(inst) && !instr_writes_memory(inst) && instr_get_opcode(inst) != OP_dc_zva))
         return DR_EMIT_DEFAULT;
-    guarded_call(ctx, bb, inst, tls_offset, instr_get_app_pc(inst));
+    // Known logical shapes need no machine instrumentation in footprint-only mode.
+    const auto observed = session->detail == TileDetail::TILE_ONLY && !session->sync ? 2 * sizeof(void *) : 0;
+    guarded_call(ctx, bb, inst, tls_offset + observed, instr_get_app_pc(inst));
     if (!session->sync) {
         uint32_t bits;
         std::memcpy(&bits, instr_get_app_pc(inst), sizeof(bits));
@@ -488,7 +635,7 @@ void finish() {
     }
     dr_mutex_destroy(session->mutex);
     delete session;
-    dr_raw_tls_cfree(tls_offset, 2);
+    dr_raw_tls_cfree(tls_offset, 3);
     drwrap_exit();
     drutil_exit();
     drmgr_exit();
@@ -515,10 +662,9 @@ DR_EXPORT void dr_client_main(client_id_t, int argc, const char *argv[]) {
         "\n",
         session->pid, mode, id, argv[4], session->sync ? "true" : "false"
     );
-    if (!drmgr_init() || !drwrap_init() || !drutil_init() || !dr_raw_tls_calloc(&tls_register, &tls_offset, 2, 0))
+    if (!drmgr_init() || !drwrap_init() || !drutil_init() || !dr_raw_tls_calloc(&tls_register, &tls_offset, 3, 0))
         fail("DynamoRIO initialization failed");
-    if (((session->sync || detail != TileDetail::TILE_ONLY) &&
-         !drmgr_register_bb_instrumentation_event(nullptr, instrument, nullptr)) ||
+    if (!drmgr_register_bb_instrumentation_event(nullptr, instrument, nullptr) ||
         !drmgr_register_module_load_event(module_load) || !drmgr_register_signal_event(handle_signal) ||
         !drmgr_register_exit_event(finish))
         fail("cannot install instrumentation");

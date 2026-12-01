@@ -11,6 +11,7 @@
 import json
 from collections import defaultdict
 
+from . import PTO_MEMORY_INSTRUCTIONS
 from .sync_events import append_kernel_sync, kernel_sync_evidence
 
 KINDS = {"weight", "kv_cache", "activation", "runtime_sync"}
@@ -149,7 +150,7 @@ def _footprint(row):
 
 def _operation(row, detail, spans):
     instruction = row.get("instruction")
-    if instruction not in ("TLOAD", "TSTORE"):
+    if instruction not in PTO_MEMORY_INSTRUCTIONS:
         if len(spans) != 1:
             raise ValueError("discontiguous footprint requires a Tile operation")
         if row["actor"] == "pe":
@@ -158,20 +159,32 @@ def _operation(row, detail, spans):
             return {"instruction": instruction, "measured_bytes": _integer(row, "bytes")}
         return {}
 
-    if row["actor"] != "pe" or row["op"] != ("read" if instruction == "TLOAD" else "write"):
-        raise ValueError("Tile operation has inconsistent coverage, issuer or direction")
+    if row["actor"] != "pe" or row["op"] not in {"read", "write"}:
+        raise ValueError("PTO operation has inconsistent issuer or direction")
     end = _integer(row, "end_ns", minimum=row["monotonic_ns"])
     operation = {
         "instruction": instruction,
-        "logical_bytes": _integer(row, "bytes"),
+        "footprint_bytes": _integer(row, "bytes"),
         "duration_ns": end - row["monotonic_ns"],
     }
+    if "pto_call" in row:
+        operation["pto_call"] = _integer(row, "pto_call")
+        operation["footprint_source"] = row["footprint_source"]
+        if "logical_bytes" in row:
+            operation["logical_bytes"] = _integer(row, "logical_bytes")
+    else:
+        operation["logical_bytes"] = operation["footprint_bytes"]
     if len(spans) > 1:
         operation["ranges"] = spans
+    _set_operand_detail(row, operation, detail, spans, end)
+    return operation
+
+
+def _set_operand_detail(row, operation, detail, spans, end):
     if detail == "tile_only":
         if row["measured_bytes"] is not None or row["operand_count"] is not None:
             raise ValueError("Tile-only capture contains a measured operand count")
-        return operation
+        return
     measured, count = _integer(row, "measured_bytes"), _integer(row, "operand_count")
     if (not count) != (not measured) or count > measured:
         raise ValueError("inconsistent Tile operand count and byte count")
@@ -188,7 +201,6 @@ def _operation(row, detail, spans):
                 raise ValueError("operand outside Tile footprint or time")
             _integer(operand, "pc")
         operation["operands"] = operands
-    return operation
 
 
 def correlate_accesses(capture, swimlane, annotations=None):  # noqa: PLR0912
@@ -229,6 +241,7 @@ def correlate_accesses(capture, swimlane, annotations=None):  # noqa: PLR0912
     counts = {"host": 0, "pe": 0}
     accesses = []
     totals = {"read": 0, "write": 0}
+    traffic = defaultdict(lambda: defaultdict(lambda: {"read": 0, "write": 0}))
     used = set(groups)
     for sequence, row in enumerate(capture["accesses"]):
         address = _window(row)
@@ -280,8 +293,12 @@ def correlate_accesses(capture, swimlane, annotations=None):  # noqa: PLR0912
                 access["pc"] = hex(_integer(row, "pc"))
             access.update(core=core, pe=pe, task=_integer(row, "task_id"), block=_integer(row, "block_idx"))
             used.add(f"core-{core}")
-            if path == "remote" and detail != "tile_only":
-                totals[op] += operation.get("measured_bytes", end - start)
+            if detail != "tile_only":
+                source = row["instruction"] if row["instruction"] in PTO_MEMORY_INSTRUCTIONS else "C++"
+                measured = operation["measured_bytes"]
+                traffic[source][path][op] += measured
+                if path == "remote":
+                    totals[op] += measured
             if (
                 "logical_bytes" in operation
                 and "measured_bytes" in operation
@@ -309,6 +326,16 @@ def correlate_accesses(capture, swimlane, annotations=None):  # noqa: PLR0912
         if mode == "remote" and access["path"] != "remote":
             raise ValueError("remote-only capture contains a non-remote access")
         accesses.append(access)
+    empty_calls = []
+    for call in capture.get("empty_pto_calls", []):
+        key = tuple(_integer(call, k) for k in ("task_id", "block_idx", "issuer_core_id", "pe_id"))
+        begin, end = _integer(call, "monotonic_ns") - origin, _integer(call, "end_ns") - origin
+        matched = [i for i in indexed[key] if i in scopes and scopes[i][0] <= begin <= end <= scopes[i][1]]
+        if len(matched) != 1 or call["instruction"] not in PTO_MEMORY_INSTRUCTIONS:
+            complete = False
+            issues.append(_diagnostic("error", "Unmatched PTO invocation with no window access."))
+        else:
+            empty_calls.append({**call, "stamp": begin, "duration_ns": end - begin, "slice": matched[0]})
     if capture["remote_bytes"] != (None if detail == "tile_only" else totals):
         complete = False
         issues.append(_diagnostic("error", "Remote traffic does not match the capture summary."))
@@ -342,6 +369,8 @@ def correlate_accesses(capture, swimlane, annotations=None):  # noqa: PLR0912
         "sync_protocols": protocols,
         "tile_detail": detail,
         "scope_count": len(scopes),
+        "measured_by_instruction": dict(traffic) if complete and detail != "tile_only" else None,
+        "empty_pto_calls": empty_calls,
         "complete": complete,
         "title": annotations.get("title", "WSE memory access report"),
         "windows": windows,
@@ -369,15 +398,124 @@ def _trace_access_arguments(row):
     }
     if "instruction" in row:
         args.update(
-            {k: row[k] for k in ("instruction", "logical_bytes", "measured_bytes", "operand_count") if k in row}
+            {
+                k: row[k]
+                for k in (
+                    "instruction",
+                    "pto_call",
+                    "logical_bytes",
+                    "footprint_bytes",
+                    "footprint_source",
+                    "measured_bytes",
+                    "operand_count",
+                )
+                if k in row
+            }
         )
-        args["bytes"] = row.get("logical_bytes", row["end"] - row["start"])
+        args["bytes"] = row.get("footprint_bytes", row["end"] - row["start"])
         if "ranges" in row:
             args["ranges"] = ", ".join(f"[{lo},{hi})" for lo, hi in row["ranges"])
         if "operands" in row:
             # Chrome trace importers accept scalar string args consistently.
             args["operands"] = json.dumps(row["operands"], separators=(",", ":"))
     return args
+
+
+def _trace_call_arguments(parts):
+    """Describe a single invocation that accesses multiple directions or windows."""
+    first = parts[0]
+    groups = [_trace_access_arguments(part) for part in parts]
+    identity = ("instruction", "slice", "stamp", "duration_ns")
+    if any(any(part[k] != first[k] for k in identity) for part in parts):
+        raise ValueError("PTO call ID belongs to different invocations")
+    args = {
+        "instruction": first["instruction"],
+        "pto_call": first["pto_call"],
+        "target": ", ".join(dict.fromkeys(part["window"] for part in parts)),
+        "operation": " + ".join(dict.fromkeys(part["op"] for part in parts)),
+        "access_path": " + ".join(dict.fromkeys(part["path"] for part in parts)),
+        "bytes": sum(part["footprint_bytes"] for part in parts),
+        "groups": json.dumps(groups, separators=(",", ":")),
+    }
+    if "measured_bytes" in first:
+        for op in ("read", "write"):
+            args[op + "_bytes"] = sum(part["measured_bytes"] for part in parts if part["op"] == op)
+        args["measured_bytes"] = args["read_bytes"] + args["write_bytes"]
+        args["operand_count"] = sum(part["operand_count"] for part in parts)
+    return args
+
+
+def _append_access_slices(events, selected, joined, host, shift):
+    grouped = {}
+    for row in selected:
+        # Detailed ranges remain per physical window and direction in the replay.
+        key = ("call", row["pto_call"]) if "pto_call" in row else ("access", row["source_index"])
+        grouped.setdefault(key, []).append(row)
+    for parts in grouped.values():
+        row = parts[0]
+        args = _trace_access_arguments(row)
+        if len(parts) > 1:
+            args = _trace_call_arguments(parts)
+        names = list(dict.fromkeys(joined["regions"][i]["name"] for part in parts for i in part["regions"]))
+        if names:
+            args["objects"] = ", ".join(names)
+        if row["actor"] == "pe":
+            kernel = events[joined["slices"][row["slice"]]["event_index"]]
+            pid, tid = kernel["pid"], kernel["tid"]
+            args.update(core_id=row["core"], pe_id=row["pe"], task=row["task"], block_idx=row["block"])
+            if "pc" in row:
+                args["pc"] = row["pc"]
+        else:
+            pid = tid = host
+        name = f"{row['path'].title()} {row['op']}"
+        if "instruction" in row:
+            label = row["instruction"]
+            if label in ("scalar", "operand"):
+                label = f"{'Scalar' if label == 'scalar' else 'CPU'} {row['op']}"
+            target = args["target"].replace("core-", "Core ")
+            coverage = args.get("measured_bytes", args["bytes"])
+            name = " · ".join([f"{args['access_path'].title()} {label}", *names, target, f"{coverage} B"])
+        shape = {"ph": "i", "s": "t"}
+        if "duration_ns" in row:
+            shape = {"ph": "X", "dur": row["duration_ns"] / 1000}
+        events.append(
+            {
+                **shape,
+                "cat": "wse.memory",
+                "name": name,
+                "pid": pid,
+                "tid": tid,
+                "ts": (row["stamp"] + shift) / 1000,
+                "args": args,
+            }
+        )
+
+
+def _append_empty_calls(events, joined, shift):
+    for call in joined["empty_pto_calls"]:
+        kernel = events[joined["slices"][call["slice"]]["event_index"]]
+        args = {
+            "instruction": call["instruction"],
+            "pto_call": call["pto_call"],
+            "core_id": call["issuer_core_id"],
+            "pe_id": call["pe_id"],
+            "task": call["task_id"],
+            "block_idx": call["block_idx"],
+        }
+        if joined["tile_detail"] != "tile_only":
+            args["measured_bytes"] = 0
+        events.append(
+            {
+                "ph": "X",
+                "cat": "wse.memory",
+                "name": call["instruction"] + " · no data window access",
+                "pid": kernel["pid"],
+                "tid": kernel["tid"],
+                "ts": (call["stamp"] + shift) / 1000,
+                "dur": call["duration_ns"] / 1000,
+                "args": args,
+            }
+        )
 
 
 def append_memory_events(trace, capture, selection, annotations=None):
@@ -406,40 +544,9 @@ def append_memory_events(trace, capture, selection, annotations=None):
     if any(row["actor"] == "host" for row in selected):
         events.append({"ph": "M", "name": "process_name", "pid": host, "args": {"name": "WSE Host"}})
         events.append({"ph": "M", "name": "thread_name", "pid": host, "tid": host, "args": {"name": "Host copies"}})
-    for row in selected:
-        args = _trace_access_arguments(row)
-        names = [joined["regions"][i]["name"] for i in row["regions"]]
-        if names:
-            args["objects"] = ", ".join(names)
-        if row["actor"] == "pe":
-            kernel = events[joined["slices"][row["slice"]]["event_index"]]
-            pid, tid = kernel["pid"], kernel["tid"]
-            args.update(core_id=row["core"], pe_id=row["pe"], task=row["task"], block_idx=row["block"])
-            if "pc" in row:
-                args["pc"] = row["pc"]
-        else:
-            pid = tid = host
-        name = f"{row['path'].title()} {row['op']}"
-        if "instruction" in row:
-            label = row["instruction"]
-            if label in ("scalar", "operand"):
-                label = f"{'Scalar' if label == 'scalar' else 'CPU'} {row['op']}"
-            target = args["target"].replace("core-", "Core ")
-            name = " · ".join([f"{row['path'].title()} {label}", *names, target, f"{args['bytes']} B"])
-        shape = {"ph": "i", "s": "t"}
-        if "duration_ns" in row:
-            shape = {"ph": "X", "dur": row["duration_ns"] / 1000}
-        events.append(
-            {
-                **shape,
-                "cat": "wse.memory",
-                "name": name,
-                "pid": pid,
-                "tid": tid,
-                "ts": (row["stamp"] + shift) / 1000,
-                "args": args,
-            }
-        )
+    _append_access_slices(events, selected, joined, host, shift)
+    if selection == "all":
+        _append_empty_calls(events, joined, shift)
     append_kernel_sync(trace, joined)
     metadata["wse_memory"] = {"captured": captured, "displayed": selection, "remote_bytes": joined["actual"]}
     metadata["wse_memory"]["tile_detail"] = joined["tile_detail"]

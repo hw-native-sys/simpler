@@ -7,3 +7,5 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 """WSE capture, swimlane conversion and memory reports."""
+
+PTO_MEMORY_INSTRUCTIONS = frozenset({"TLOAD", "TSTORE", "TSTORE_FP", "MGATHER", "MSCATTER"})
