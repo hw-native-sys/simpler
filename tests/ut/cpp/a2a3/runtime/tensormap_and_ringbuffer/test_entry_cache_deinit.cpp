@@ -21,6 +21,8 @@
 // production test hook or an alternative teardown implementation.
 // NOLINTNEXTLINE(bugprone-suspicious-include)
 #include "aicpu/aicpu_executor.cpp"
+#include "platform_comm/async/backends/sdma/completion.h"
+#include "platform_comm/async/io.h"
 
 namespace {
 std::vector<std::pair<const void *, size_t>> invalidations;
@@ -227,7 +229,11 @@ TEST(EntryCacheDeinit, AsyncSubmissionFailureDrainsPendingRecordsAndReturnsOrigi
                                    COMPLETION_TYPE_SDMA_EVENT_RECORD,   0};
                 slab.count = 1;
                 ASSERT_EQ(slab.count, 1u);
-                ASSERT_EQ(poll_sdma_post_done_record(slab.entries[0].addr, 7).state, CompletionPollState::PENDING);
+                simpler::comm::async::HostAtomicIo io;
+                const auto pending = simpler::comm::async::sdma::poll(
+                    simpler::comm::async::sdma::post_done_token(slab.entries[0].addr, 7), io
+                );
+                ASSERT_EQ(pending.state, CompletionPollState::PENDING);
                 // The post boundary has accepted A; B fails while A is provably pending.
                 if (failed_with_records) {
                     slab.entries[1] = slab.entries[0];

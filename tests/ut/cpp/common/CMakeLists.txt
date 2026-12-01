@@ -26,3 +26,4 @@ add_subdirectory(task_interface)
 add_subdirectory(hierarchical)
 
 add_subdirectory(aicpu_loader)
+add_subdirectory(platform_comm)

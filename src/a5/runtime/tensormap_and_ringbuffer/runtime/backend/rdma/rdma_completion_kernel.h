@@ -27,6 +27,7 @@
 #include "aicore_completion_mailbox_types.h"
 #include "intrinsic.h"
 #include "completion_token.h"
+#include "platform_comm/async/backends/rdma/submit.h"
 #include "runtime_status.h"
 
 #ifndef __aicore__
@@ -191,13 +192,8 @@ inline __aicore__ RdmaEventRegistrationResult register_rdma_async_event_status(
         return RdmaEventRegistrationResult::INVALID_EVENT;
     }
 
-    CompletionToken token{
-        event.handle,
-        0,
-        COMPLETION_ENGINE_ROCE,
-        COMPLETION_TYPE_RDMA_EVENT_HANDLE,
-        reinterpret_cast<uint64_t>(workspace),
-    };
+    const CompletionToken token =
+        simpler::comm::async::rdma::event_token(event.handle, reinterpret_cast<uint64_t>(workspace));
     if (!register_completion_condition(ctx, token)) {
         defer_error(ctx, SIMPLER_ERROR_ASYNC_REGISTRATION_FAILED);
         (void)event.Wait(session);
@@ -215,9 +211,81 @@ inline __aicore__ bool register_rdma_async_event(
 
 }  // namespace pto2::detail
 
+#if defined(PTO_RDMA_SUPPORTED) && !defined(__CPU_SIM)
+namespace pto2::detail {
+
+// Deferred RDMA registration. reserve does not record an error; the common
+// submit turns a failed reserve into REGISTRATION_FAILED, and fail overwrites
+// the slab code the way defer_error does.
+struct RdmaDeferredWriter {
+    AsyncCtx &ctx;
+    int32_t local_error{SIMPLER_ERROR_NONE};
+    uint32_t written{0};
+
+    __aicore__ int32_t error_code() const {
+        if (local_error != SIMPLER_ERROR_NONE) return local_error;
+        if (ctx.completion_error_code != nullptr && *ctx.completion_error_code != SIMPLER_ERROR_NONE) {
+            return *ctx.completion_error_code;
+        }
+        return SIMPLER_ERROR_NONE;
+    }
+
+    __aicore__ void fail(int32_t error) {
+        local_error = error;
+        defer_error(ctx, error);
+    }
+
+    __aicore__ bool reserve(uint32_t upper_bound, simpler::comm::async::CompletionReservation &reservation) {
+        reservation = {};
+        written = 0;
+        if (!ctx.task_token.is_valid() || ctx.completion_count == nullptr || ctx.completion_entries == nullptr ||
+            upper_bound == 0) {
+            return false;
+        }
+        const uint32_t count = *ctx.completion_count;
+        if (count > ctx.completion_capacity || upper_bound > ctx.completion_capacity - count) return false;
+        reservation.capacity = upper_bound;
+        reservation.valid = true;
+        return true;
+    }
+
+    __aicore__ bool commit(simpler::comm::async::CompletionReservation &reservation, const CompletionToken &token) {
+        if (!reservation.valid || written >= reservation.capacity) return false;
+        if (!register_completion_condition(ctx, token)) return false;
+        ++written;
+        return true;
+    }
+
+    __aicore__ bool finish(simpler::comm::async::CompletionReservation &reservation, uint32_t actual_count) {
+        if (!reservation.valid || actual_count != written) return false;
+        reservation.valid = false;
+        return true;
+    }
+
+    __aicore__ void publish() { defer_flush(ctx); }
+};
+
+}  // namespace pto2::detail
+#endif
+
 template <typename DstTensor, typename SrcTensor, typename ScratchTileT>
 inline __aicore__ bool
 send_request_entry(AsyncCtx &ctx, RdmaRequestDescriptor<DstTensor, SrcTensor, ScratchTileT> desc) {
+#if defined(PTO_RDMA_SUPPORTED) && !defined(__CPU_SIM)
+    if (ctx.task_token.is_valid() && ctx.completion_count != nullptr && ctx.completion_entries != nullptr) {
+        pto2::detail::RdmaDeferredWriter writer{ctx};
+        const auto request =
+            desc.op == RdmaOp::TPUT ?
+                simpler::comm::async::rdma::tput(
+                    desc.dst, desc.src, desc.scratch, desc.workspace, desc.peer_rank, desc.local_rank, desc.sync_id
+                ) :
+                simpler::comm::async::rdma::tget(
+                    desc.dst, desc.src, desc.scratch, desc.workspace, desc.peer_rank, desc.local_rank, desc.sync_id
+                );
+        const auto result = simpler::comm::async::submit_request(writer, request);
+        return !result.failed();
+    }
+#endif
     return pto2::rdma_backend::submit_rdma_request(ctx, desc);
 }
 
