@@ -150,6 +150,19 @@ def _footprint(row):
 
 def _operation(row, detail, spans):
     instruction = row.get("instruction")
+    if row["actor"] == "dma":
+        if instruction != "DMA" or row["op"] not in ("read", "write"):
+            raise ValueError("invalid DMA transfer operand")
+        return {
+            "instruction": "DMA",
+            "request_id": _integer(row, "request_id"),
+            "ranges": spans,
+            "footprint_bytes": _integer(row, "bytes"),
+            "measured_bytes": _integer(row, "measured_bytes"),
+            "rows": _integer(row, "rows", 1),
+            "row_bytes": _integer(row, "row_bytes", 1),
+            "stride_bytes": _integer(row, "stride_bytes"),
+        }
     if instruction not in PTO_MEMORY_INSTRUCTIONS:
         if len(spans) != 1:
             raise ValueError("discontiguous footprint requires a Tile operation")
@@ -203,6 +216,82 @@ def _set_operand_detail(row, operation, detail, spans, end):
         operation["operands"] = operands
 
 
+def _join_dma_completion(row, access, dma_ends, swimlane):
+    core, pe = _integer(row, "issuer_core_id"), _integer(row, "pe_id")
+    event_index = dma_ends.get((core, access["request_id"]))
+    if event_index is None:
+        raise ValueError("DMA access missing its completion event in the captured swimlane")
+    event = swimlane["traceEvents"][event_index]
+    args = event["args"]
+    side = "src" if access["op"] == "read" else "dst"
+    if (
+        round(event["ts"] * 1000) != access["stamp"]
+        or args["pe_id"] != pe
+        or access["window"] != f"core-{args['src_core'] if access['op'] == 'read' else core}"
+        or (access["start"], access["rows"], access["row_bytes"], access["stride_bytes"], access["measured_bytes"])
+        != (
+            args[side + "_offset"],
+            args["rows"],
+            args["row_bytes"],
+            args[side + "_stride_bytes"],
+            args["bytes"],
+        )
+    ):
+        raise ValueError("DMA memory record differs from its measured engine completion")
+    access.update(core=core, pe=pe, src_core=args["src_core"], dma_event_index=event_index)
+
+
+def _verify_dma_coverage(accesses, completions, mode):
+    directions = ("read", "write") if mode == "all" else ("read",)
+    expected = {(core, req, op) for core, req in completions for op in directions}
+    for row in accesses:
+        if row["actor"] == "dma":
+            key = row["core"], row["request_id"], row["op"]
+            if key not in expected:
+                raise ValueError("DMA capture repeats a completed transfer operand")
+            expected.remove(key)
+    if expected:
+        raise ValueError("DMA access capture is missing a completed transfer operand")
+
+
+def _annotate_footprint(regions, window_regions, spans):
+    region_ids = [
+        i for i in window_regions if any(regions[i]["start"] < hi and lo < regions[i]["end"] for lo, hi in spans)
+    ]
+    unannotated = sum(
+        _unannotated_bytes(
+            lo, hi, (regions[i] for i in region_ids if regions[i]["start"] < hi and lo < regions[i]["end"])
+        )
+        for lo, hi in spans
+    )
+    return region_ids, unannotated
+
+
+def _empty_calls(capture, origin, indexed, scopes, issues):
+    complete = True
+    empty_calls = []
+    for call in capture.get("empty_pto_calls", []):
+        key = tuple(_integer(call, k) for k in ("task_id", "block_idx", "issuer_core_id", "pe_id"))
+        begin, end = _integer(call, "monotonic_ns") - origin, _integer(call, "end_ns") - origin
+        matched = [i for i in indexed[key] if i in scopes and scopes[i][0] <= begin <= end <= scopes[i][1]]
+        if len(matched) != 1 or call["instruction"] not in PTO_MEMORY_INSTRUCTIONS:
+            complete = False
+            issues.append(_diagnostic("error", "Unmatched PTO invocation with no window access."))
+        else:
+            empty_calls.append({**call, "stamp": begin, "duration_ns": end - begin, "slice": matched[0]})
+    return empty_calls, complete
+
+
+def _window_sizes(records):
+    windows = {}
+    for window in records:
+        key = _window(window)
+        if key in windows:
+            raise ValueError(f"duplicate memory window: {key}")
+        windows[key] = _integer(window, "bytes")
+    return windows
+
+
 def correlate_accesses(capture, swimlane, annotations=None):  # noqa: PLR0912
     """Join measured byte ranges, caller descriptions, and timestamped physical PE intervals."""
     detail = capture.get("tile_detail")
@@ -223,12 +312,7 @@ def correlate_accesses(capture, swimlane, annotations=None):  # noqa: PLR0912
     annotated = annotations is not None
     if annotations is None:
         annotations = {"regions": []}
-    windows = {}
-    for window in capture["windows"]:
-        key = _window(window)
-        if key in windows:
-            raise ValueError(f"duplicate memory window: {key}")
-        windows[key] = _integer(window, "bytes")
+    windows = _window_sizes(capture["windows"])
     issues = []
     groups, regions = _regions(annotations, windows, issues)
     origin, indexed, slices = _swimlane_slices(swimlane)
@@ -239,6 +323,13 @@ def correlate_accesses(capture, swimlane, annotations=None):  # noqa: PLR0912
             _diagnostic("error", "No PE execution interval establishes coverage. Remote traffic totals are unknown.")
         )
     counts = {"host": 0, "pe": 0}
+    dma_ends = {
+        (e["args"]["core_id"], e["args"]["request_id"]): i
+        for i, e in enumerate(swimlane["traceEvents"])
+        if e.get("cat") == "wse.dma" and e.get("args", {}).get("phase") == "complete"
+    }
+    if dma_ends or "dma" in (capture.get("record_counts") or {}):
+        counts["dma"] = 0
     accesses = []
     totals = {"read": 0, "write": 0}
     traffic = defaultdict(lambda: defaultdict(lambda: {"read": 0, "write": 0}))
@@ -249,10 +340,12 @@ def correlate_accesses(capture, swimlane, annotations=None):  # noqa: PLR0912
         start, end = spans[0][0], spans[-1][1]
         operation = _operation(row, detail, spans)
         actor, op = row["actor"], row["op"]
-        if actor not in {"host", "pe"} or op not in totals:
+        if actor not in counts or op not in totals:
             raise ValueError(f"unknown actor or operation: {row}")
         path = row["locality"]
-        if (actor == "host" and path != "host") or (actor == "pe" and path not in {"local", "remote", "global"}):
+        if (actor == "host" and path != "host") or (
+            actor in ("pe", "dma") and path not in {"local", "remote", "global"}
+        ):
             raise ValueError(f"unknown access locality for {actor}: {path}")
         counts[actor] += 1
         if address not in windows or end > windows[address]:
@@ -260,15 +353,7 @@ def correlate_accesses(capture, swimlane, annotations=None):  # noqa: PLR0912
             issues.append(_diagnostic("error", f"Record #{sequence + 1} exceeds window {address} at [{start}, {end})."))
         used.add(address)
         stamp = _integer(row, "monotonic_ns") - origin
-        region_ids = [
-            i for i in groups[address] if any(regions[i]["start"] < hi and lo < regions[i]["end"] for lo, hi in spans)
-        ]
-        unannotated = sum(
-            _unannotated_bytes(
-                lo, hi, (regions[i] for i in region_ids if regions[i]["start"] < hi and lo < regions[i]["end"])
-            )
-            for lo, hi in spans
-        )
+        region_ids, unannotated = _annotate_footprint(regions, groups[address], spans)
         if annotated and unannotated:
             issues.append(
                 _diagnostic("warning", f"Record #{sequence + 1} has {unannotated} B outside the annotated ranges.")
@@ -323,19 +408,18 @@ def correlate_accesses(capture, swimlane, annotations=None):  # noqa: PLR0912
                         "warning", f"Record #{sequence + 1} has no unique captured PE interval. Check the swimlane."
                     )
                 )
+        elif actor == "dma":
+            _join_dma_completion(row, access, dma_ends, swimlane)
+            used.add(f"core-{access['core']}")
+            traffic["DMA"][path][op] += access["measured_bytes"]
+            if path == "remote":
+                totals[op] += access["measured_bytes"]
         if mode == "remote" and access["path"] != "remote":
             raise ValueError("remote-only capture contains a non-remote access")
         accesses.append(access)
-    empty_calls = []
-    for call in capture.get("empty_pto_calls", []):
-        key = tuple(_integer(call, k) for k in ("task_id", "block_idx", "issuer_core_id", "pe_id"))
-        begin, end = _integer(call, "monotonic_ns") - origin, _integer(call, "end_ns") - origin
-        matched = [i for i in indexed[key] if i in scopes and scopes[i][0] <= begin <= end <= scopes[i][1]]
-        if len(matched) != 1 or call["instruction"] not in PTO_MEMORY_INSTRUCTIONS:
-            complete = False
-            issues.append(_diagnostic("error", "Unmatched PTO invocation with no window access."))
-        else:
-            empty_calls.append({**call, "stamp": begin, "duration_ns": end - begin, "slice": matched[0]})
+    _verify_dma_coverage(accesses, dma_ends, mode)
+    empty_calls, calls_complete = _empty_calls(capture, origin, indexed, scopes, issues)
+    complete = complete and calls_complete
     if capture["remote_bytes"] != (None if detail == "tile_only" else totals):
         complete = False
         issues.append(_diagnostic("error", "Remote traffic does not match the capture summary."))
@@ -345,7 +429,7 @@ def correlate_accesses(capture, swimlane, annotations=None):  # noqa: PLR0912
         issues.append(
             _diagnostic(
                 "error",
-                "Cannot verify host and PE access counts against the capture footer. Remote totals are unknown.",
+                "Cannot verify memory access counts against the capture footer. Remote totals are unknown.",
             )
         )
     accesses.sort(key=lambda a: a["stamp"])
@@ -448,6 +532,11 @@ def _trace_call_arguments(parts):
 def _append_access_slices(events, selected, joined, host, shift):
     grouped = {}
     for row in selected:
+        if row["actor"] == "dma":
+            # Both operands describe the transfer already shown on the engine lane.
+            endpoint = "source" if row["op"] == "read" else "destination"
+            events[row["dma_event_index"]]["args"][endpoint + "_ranges"] = _trace_access_arguments(row)["ranges"]
+            continue
         # Detailed ranges remain per physical window and direction in the replay.
         key = ("call", row["pto_call"]) if "pto_call" in row else ("access", row["source_index"])
         grouped.setdefault(key, []).append(row)

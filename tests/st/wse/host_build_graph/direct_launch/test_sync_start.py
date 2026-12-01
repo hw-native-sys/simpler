@@ -276,11 +276,16 @@ def test_task_state_follows_explicit_core_placement(tmp_path, st_platform):
             assert all(sync["calendar_offset"] <= word["offset"] <= sync["bytes"] - word["bytes"] for word in words)
             assert sum(word["role"] == "completion" for word in words) == 17
             assert "task_signal" not in owners
-            assert owners["core_control"] == set(range(len(report["cores"])))
+            assert owners["core_control"] == owners["dma_descriptors"] == set(range(len(report["cores"])))
+            assert sync["calendar_offset"] + sync["calendar_bytes"] == sync["dma_offset"]
+            assert sync["dma_offset"] + len(report["cores"]) * sync["dma_bytes_per_core"] == sync["bytes"]
             assert owners["local_task"] == owners["block_queue"] == {2, 3, active}
             assert owners["dependencies"] == {2, 3, active}
             for core in range(len(report["cores"])):
                 if core not in {2, 3, active}:
-                    assert {s["name"] for s in report["sections"] if s["owner"] == core} == {"core_control"}
+                    assert {s["name"] for s in report["sections"] if s["owner"] == core} == {
+                        "core_control",
+                        "dma_descriptors",
+                    }
     finally:
         worker.close()

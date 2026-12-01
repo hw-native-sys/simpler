@@ -14,8 +14,10 @@
 #include <filesystem>
 
 namespace wse {
+class DmaTrace;
 bool write_swimlane_records(
     const std::filesystem::path &output_dir, const WseGraphDescriptor &descriptor, uint64_t epoch, int32_t level,
-    const WseRun *run, decltype(&wse_run_events) run_events, decltype(&wse_sync_records) sync_records
+    const WseRun *run, decltype(&wse_run_events) run_events, decltype(&wse_sync_records) sync_records,
+    const DmaTrace *dma = nullptr
 );
 }  // namespace wse

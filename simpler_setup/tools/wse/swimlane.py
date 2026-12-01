@@ -22,17 +22,24 @@ def _pe_tid(level, cores, pes, core, pe):
     return _HOST_TID + 1 + ((level - 1) * cores + core) * pes + pe
 
 
-def _physical_tracks(levels, cores, pes):
+def _physical_tracks(levels, cores, pes, dma_lanes):
     events = []
     for level in sorted(levels):
         process = {"ph": "M", "cat": "__metadata", "pid": level}
         events.append({**process, "name": "process_name", "args": {"name": _PROCESSES[level]}})
         events.append({**process, "name": "process_sort_index", "args": {"sort_index": level}})
+        order = 0
         for core in range(cores):
             for pe in range(pes):
                 lane = {**process, "tid": _pe_tid(level, cores, pes, core, pe)}
                 events.append({**lane, "name": "thread_name", "args": {"name": f"Core {core} / PE {pe}"}})
-                events.append({**lane, "name": "thread_sort_index", "args": {"sort_index": core * pes + pe}})
+                events.append({**lane, "name": "thread_sort_index", "args": {"sort_index": order}})
+                order += 1
+            if level == 1 and core in dma_lanes:
+                lane = {**process, "tid": dma_lanes[core]}
+                events.append({**lane, "name": "thread_name", "args": {"name": f"Core {core} / DMA"}})
+                events.append({**lane, "name": "thread_sort_index", "args": {"sort_index": order}})
+                order += 1
     return events
 
 
@@ -186,6 +193,51 @@ def _scheduler_spans(records, tasks):
     return spans
 
 
+def _dma_tracks(events, records, origin, cores, pes, dma_lanes):
+    """Keep each engine on one physical lane even when requests complete out of order."""
+    pending = {}
+    flow_id = max((e["id"] for e in events if isinstance(e.get("id"), int)), default=0)
+    for r in sorted(records, key=lambda row: row["monotonic_ns"]):
+        core, pe = r["core_id"], r["pe_id"]
+        if not 0 <= core < cores or not 0 <= pe < pes:
+            raise ValueError("invalid DMA issuer")
+        key, phase = (core, r["request_id"]), r["phase"]
+        if phase == "submit":
+            if key in pending:
+                raise ValueError("duplicate DMA submission")
+            flow_id += 1
+            args = {k: v for k, v in r.items() if k not in ("phase", "monotonic_ns")}
+            args["bytes"] = r["rows"] * r["row_bytes"]
+            pending[key] = [phase, flow_id, args]
+        elif key not in pending or (pending[key][0], phase) not in {("submit", "begin"), ("begin", "complete")}:
+            raise ValueError("unmatched DMA execution boundary")
+        _, link, args = pending[key]
+        if args["pe_id"] != pe:
+            raise ValueError("DMA request changed issuer")
+        tid = _pe_tid(1, cores, pes, core, pe) if phase == "submit" else dma_lanes[core]
+        where = {"pid": 1, "tid": tid, "ts": (r["monotonic_ns"] - origin) / 1000}
+        events.append(
+            {
+                **where,
+                "ph": "i",
+                "s": "t",
+                "cat": "wse.dma",
+                "name": f"DMA {phase} · #{r['request_id']} · {args['bytes']} B",
+                "args": {**args, "phase": phase},
+            }
+        )
+        flow = {**where, "id": link, "cat": "flow", "name": "DMA submit"}
+        if phase == "submit":
+            events.append({**flow, "ph": "s"})
+        elif phase == "begin":
+            events.append({**flow, "ph": "f", "bp": "e"})
+            pending[key][0] = phase
+        else:
+            del pending[key]
+    if pending:
+        raise ValueError("unfinished DMA requests in successful WSE capture")
+
+
 def load_task_names(path):
     name_map = json.loads(path.read_text())
     if not isinstance(name_map, dict):
@@ -213,7 +265,9 @@ def generate_wse_trace(capture, max_level=None, *, task_names=None):  # noqa: PL
     spans = _scheduler_spans(records, tasks) if version == 2 and level >= 2 else {}
 
     levels = {_event_level(row["kind"]) for row in records} | {1}
-    events = _physical_tracks(levels, cores, pes)
+    dma_records = capture.get("dma_records", [])
+    dma_lanes = {r["core_id"]: _HOST_TID + 1 + len(_PROCESSES) * cores * pes + r["core_id"] for r in dma_records}
+    events = _physical_tracks(levels, cores, pes, dma_lanes)
     publications = {r["task_id"]: r for r in records if r["kind"] == "TASK_DONE"}
     covered_publications = set()
     host_track = False
@@ -308,6 +362,7 @@ def generate_wse_trace(capture, max_level=None, *, task_names=None):  # noqa: PL
                         "args": {k: v for k, v in row.items() if k != "monotonic_ns"},
                     }
                 )
+    _dma_tracks(events, dma_records, origin, cores, pes, dma_lanes)
     return {
         "traceEvents": events,
         "displayTimeUnit": "ns",

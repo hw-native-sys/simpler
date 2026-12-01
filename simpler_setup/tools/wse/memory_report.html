@@ -465,12 +465,17 @@
         span = (a, b) => "[" + hex(a) + ", " + hex(b) + ") · " + (b - a) + " B";
       const footprint = (a) => (a.ranges || [[a.start, a.end]]).map(([s, e]) => span(s, e)).join(" + ");
       function operation(a) {
+        if (a.actor === "dma") {
+          const endpoint = a.op === "read" ? "source read" : "destination write";
+          return `DMA #${a.request_id} · Core ${a.src_core} → Core ${a.core} · ${endpoint}`;
+        }
         if (a.actor === "host") return a.op === "write" ? "worker.copy_to()" : "worker.copy_from()";
         if (a.footprint_bytes !== undefined) return a.instruction;
         return (a.instruction === "scalar" ? "Scalar " : "CPU ELF ") + a.op;
       }
       const windowName = (k) => (k === "global" ? "Global memory" : k === "sync" ? "Chip synchronization SRAM" : k === "host" ? "Host" : "Core " + k.slice(5));
-      const issuer = (a) => (a.actor === "host" ? "Host" : "Core " + a.core + " · PE " + a.pe);
+      const issuer = (a) =>
+        a.actor === "host" ? "Host" : "Core " + a.core + (a.actor === "dma" ? " · DMA (PE " + a.pe + ")" : " · PE " + a.pe);
       const names = (a) => {
         const parts = a.regions.map((i) => regions[i].name);
         if (a.unannotated) parts.push("Unannotated " + a.unannotated + " B");
@@ -740,6 +745,10 @@
             : "Select a PE access to inspect its execution interval.";
           return;
         }
+        if (a.actor === "dma") {
+          box.textContent = `Core ${a.core} / DMA · PE ${a.pe} submitted request #${a.request_id}. All ${a.rows} rows completed at ${a.stamp} ns · merged_swimlane.json · traceEvents[${a.dma_event_index}]`;
+          return;
+        }
         if (a.slice === null) {
           box.textContent = "No unique PE execution interval matched this access.";
           return;
@@ -789,7 +798,7 @@
           const r = textRow(table, [
             b,
             issuer(a),
-            paths[a.path] + " · " + operation(a),
+            a.actor === "dma" ? operation(a) : paths[a.path] + " · " + operation(a),
             windowName(a.window),
             footprint(a),
             names(a),

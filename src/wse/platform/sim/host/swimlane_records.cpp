@@ -9,6 +9,7 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 #include "swimlane_records.h"
+#include "dma_trace.h"
 #include "calendar_sync_records.h"
 #include "host/raii_scope_guard.h"
 #include <atomic>
@@ -72,9 +73,64 @@ void write_tasks(std::ostream &out, const WseGraphDescriptor &descriptor) {
 }
 }  // namespace
 
+// DynamoRIO wraps this completed transfer on the engine thread. That thread has no PE
+// instruction scope, so the underlying CPU copy is never counted as kernel traffic.
+extern "C" __attribute__((visibility("default"), noinline)) void wse_memory_dma(
+    uint32_t core, uint32_t pe, uint64_t id, uint64_t dst, uint64_t src, uint64_t rows, uint64_t row_bytes,
+    uint64_t src_stride, uint64_t dst_stride, uint64_t timestamp_ns
+) {
+    asm volatile(""
+                 :
+                 : "r"(core), "r"(pe), "r"(id), "r"(dst), "r"(src), "r"(rows), "r"(row_bytes), "r"(src_stride),
+                   "r"(dst_stride), "r"(timestamp_ns)
+                 : "memory");
+}
+
+void DmaTrace::observe(const DmaTraceEntry &e) noexcept {
+    const auto &t = e.transfer;
+    if (e.phase == DmaPhase::Complete)
+        wse_memory_dma(
+            e.core, e.pe, e.event.id, t.dst, t.src, t.rows, t.row_bytes, t.src_stride_bytes, t.dst_stride_bytes,
+            e.timestamp_ns
+        );
+    if (!swimlane) return;
+    std::lock_guard<std::mutex> lock(mutex_);
+    try {
+        records_.push_back(e);
+    } catch (const std::bad_alloc &) {
+        failed_ = true;
+    }
+}
+
+bool DmaTrace::write(std::ostream &out) const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (failed_) return false;
+    if (records_.empty()) return true;
+    out << ",\"dma_records\":[";
+    bool first = true;
+    for (const auto &e : records_) {
+        const char *phase = e.phase == DmaPhase::Submit ? "submit" : e.phase == DmaPhase::Begin ? "begin" : "complete";
+        out << (first ? "" : ",") << "{\"phase\":\"" << phase << "\",\"request_id\":" << e.event.id
+            << ",\"core_id\":" << e.core << ",\"pe_id\":" << e.pe << ",\"monotonic_ns\":" << e.timestamp_ns;
+        if (e.phase == DmaPhase::Submit) {
+            const auto &t = e.transfer;
+            out << ",\"slot\":" << e.event.slot << ",\"src_core\":" << e.src_core << ",\"src_offset\":" << e.src_offset
+                << ",\"dst_offset\":" << e.dst_offset << ",\"rows\":" << t.rows << ",\"row_bytes\":" << t.row_bytes
+                << ",\"src_stride_bytes\":" << t.src_stride_bytes << ",\"dst_stride_bytes\":" << t.dst_stride_bytes;
+            if (t.notify_address)
+                out << ",\"notify_offset\":" << t.notify_address - sync_base << ",\"notify_value\":" << t.notify_value;
+        }
+        out << '}';
+        first = false;
+    }
+    out << ']';
+    return static_cast<bool>(out);
+}
+
 bool write_swimlane_records(
     const std::filesystem::path &output_dir, const WseGraphDescriptor &descriptor, uint64_t epoch, int32_t level,
-    const WseRun *run, decltype(&wse_run_events) run_events, decltype(&wse_sync_records) sync_records
+    const WseRun *run, decltype(&wse_run_events) run_events, decltype(&wse_sync_records) sync_records,
+    const DmaTrace *dma
 ) {
     const auto target = output_dir / "chip_swimlane_records.json";
     static std::atomic<uint64_t> next_file{0};
@@ -146,6 +202,7 @@ bool write_swimlane_records(
         }
         out << ']';
     }
+    if (dma && !dma->write(out)) return false;
     out << "}\n";
     out.close();
     if (out.fail()) return false;
