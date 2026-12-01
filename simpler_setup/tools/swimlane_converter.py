@@ -4151,7 +4151,7 @@ Examples:
     parser.add_argument(
         "--func-names",
         help=(
-            "Path to name_map*.json for func_id to function name mapping. "
+            "Path to name_map*.json for callable names or WSE task names. "
             "Defaults to a unique sibling name_map*.json next to the input."
         ),
     )
@@ -4298,16 +4298,19 @@ def _find_sibling_name_map(input_path, companion_dir=None):
     return None
 
 
+def _resolve_name_map_path(args, input_path):
+    if args.func_names:
+        return Path(args.func_names)
+    return None if args.kernel_config else _find_sibling_name_map(input_path)
+
+
 def _load_func_names(args, input_path):
     """Load func_id→name mapping from an explicit or sibling source.
 
     Returns:
         tuple: (func_id_to_name dict, orchestrator_name str or None)
     """
-    func_names_path = Path(args.func_names) if args.func_names else None
-    if func_names_path is None and not args.kernel_config:
-        func_names_path = _find_sibling_name_map(input_path)
-
+    func_names_path = _resolve_name_map_path(args, input_path)
     if func_names_path is not None:
         if args.verbose:
             source = "Auto-discovered" if not args.func_names else "Loading"
@@ -5965,11 +5968,15 @@ def _reject_wse_options(args):
 
 
 def _convert_wse(args, input_path, raw):
-    from simpler_setup.tools.wse.swimlane import convert_recorded_swimlane  # noqa: PLC0415
+    from simpler_setup.tools.wse.swimlane import convert_recorded_swimlane, load_task_names  # noqa: PLC0415
 
     output = _resolve_output_path(args, input_path)
     _require_separate_output(input_path, output)
-    trace = convert_recorded_swimlane(raw, input_path.parent, output, max_level=args.wse_level, memory=args.wse_memory)
+    name_map_path = _resolve_name_map_path(args, input_path)
+    task_names = load_task_names(name_map_path) if name_map_path is not None else None
+    trace = convert_recorded_swimlane(
+        raw, input_path.parent, output, max_level=args.wse_level, memory=args.wse_memory, task_names=task_names
+    )
     _atomic_json(output, trace)
     print(f"  Output: {output}")
     return 0

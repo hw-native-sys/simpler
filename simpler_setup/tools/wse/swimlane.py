@@ -8,6 +8,7 @@
 # -----------------------------------------------------------------------------------------------------------
 """Convert physical WSE PE records on the simulator monotonic clock to Chrome trace events."""
 
+import json
 from collections import defaultdict
 
 from .memory_events import add_recorded_memory
@@ -185,12 +186,25 @@ def _scheduler_spans(records, tasks):
     return spans
 
 
-def generate_wse_trace(capture, max_level=None):  # noqa: PLR0912, PLR0915
+def load_task_names(path):
+    name_map = json.loads(path.read_text())
+    if not isinstance(name_map, dict):
+        raise ValueError(f"{path}: expected a name map object")
+    task_names = name_map.get("task_id_to_name", {})
+    if not isinstance(task_names, dict) or any(
+        not isinstance(name, str) or not name.strip() for name in task_names.values()
+    ):
+        raise ValueError(f"{path}: task_id_to_name must map task IDs to non-empty names")
+    return task_names
+
+
+def generate_wse_trace(capture, max_level=None, *, task_names=None):  # noqa: PLR0912, PLR0915
     metadata = capture["metadata"]
     if metadata["device_clock_domain"] != "host_monotonic_ns":
         raise ValueError("WSE PE records require host monotonic timestamps")
     cores, pes = metadata["core_count"], metadata["pes_per_core"]
     tasks = {task["task_id"]: task for task in capture["tasks"]}
+    task_names = task_names or {}
     records, level, version = _select_records(capture, max_level)
     origin = min((row["monotonic_ns"] for row in capture["pe_records"]), default=0)
     ends = _execution_ends(records)
@@ -234,7 +248,8 @@ def generate_wse_trace(capture, max_level=None):  # noqa: PLR0912, PLR0915
         elif kind == "KERNEL_BEGIN":
             end = ends[seq]
             args["end_seq"] = end["seq"]
-            label = "Group" if tasks[task_id]["block_num"] > 1 else "SS"
+            default_label = "Group" if tasks[task_id]["block_num"] > 1 else "SS"
+            label = task_names.get(str(task_id), default_label)
             category = "wse.skipped" if version == 1 and (task_id, row["block_idx"]) in skipped else "wse.kernel"
             event = {
                 "ph": "X",
@@ -300,7 +315,7 @@ def generate_wse_trace(capture, max_level=None):  # noqa: PLR0912, PLR0915
     }
 
 
-def convert_recorded_swimlane(raw, directory, output, *, max_level, memory):
-    trace = generate_wse_trace(raw, max_level=max_level)
+def convert_recorded_swimlane(raw, directory, output, *, max_level, memory, task_names=None):
+    trace = generate_wse_trace(raw, max_level=max_level, task_names=task_names)
     add_recorded_memory(trace, directory, memory, output)
     return trace
