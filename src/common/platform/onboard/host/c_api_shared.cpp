@@ -2536,6 +2536,10 @@ static int launch_prepared_run(OnboardNativeRunContext *state, const NativeRunJo
     LaunchProgress progress = LaunchProgress::NotStarted;
     try {
         rc = state->runner->enter_run_thread();
+        // Independent caller submissions retain their own prepared backing;
+        // their cache entry may already have been replaced by another node.
+        if (rc == 0 && !state->caller_prepared)
+            rc = state->runner->revalidate_reused_arena(state->descriptor.pipeline_slot);
         if (rc == 0) {
             state->launch_not_started_proven = false;
             DeviceRunnerBase::LaunchOutcome launch =

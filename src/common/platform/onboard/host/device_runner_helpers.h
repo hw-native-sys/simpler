@@ -86,6 +86,11 @@ struct SlotPersistentArgs {
     // Bind hands owned metadata values to prepare; launch consumes them once.
     RuntimeLaunchMetadata staged_launch_metadata;
     bool arena_initialization_enabled{false};
+    // Non-owning cache identity when an idle bind reused the initialized arena.
+    struct ReusedArenaImage {
+        HostMetadataRegion region{};
+        uint64_t generation{0};
+    } reused_arena_image{};
 
     RuntimeSharedState *shared_state{nullptr};
     // Initialization precedes use and never overwrites a live core report.

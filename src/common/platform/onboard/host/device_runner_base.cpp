@@ -1365,7 +1365,9 @@ int DeviceRunnerBase::stage_launch_metadata(
         if (cached && prebuilt_runtime_arena_cache_.initialized() &&
             (active_native_run_count_ == 0 || ordered_tmr_reuse)) {
             // Ordered A3 TMR entry checks the device arena's recovery state after
-            // the predecessor boundary; a host observation may still be pending.
+            // the predecessor boundary, so it needs no exclusive Host refresh.
+            if (active_native_run_count_ == 0)
+                slot.reused_arena_image = {image, prebuilt_runtime_arena_cache_.generation()};
             return slot.staged_launch_metadata.prepare(nullptr, 0);
         }
         if (active_native_run_count_ == 0) {
@@ -1400,10 +1402,35 @@ int DeviceRunnerBase::stage_launch_metadata(
 }
 
 void DeviceRunnerBase::configure_arena_initialization(uint32_t slot, bool enabled) {
-    submission_storage_[slot]->args.arena_initialization_enabled = enabled;
+    auto &args = submission_storage_[slot]->args;
+    args.arena_initialization_enabled = enabled;
+    args.reused_arena_image = {};
     if (!enabled) invalidate_arena_initialization();
     // Only a successful synchronous copy in this bind may certify its store.
     initialized_arena_image_ = {};
+}
+
+int DeviceRunnerBase::revalidate_reused_arena(uint32_t slot) {
+    const auto &reuse = submission_storage_[slot]->args.reused_arena_image;
+    const auto &image = reuse.region;
+    if (image.device_target == nullptr) return 0;
+
+    // Ordinary prepare owns its reservation through launch. The cache's
+    // identity must still name that image, while a late result observer may
+    // have revoked initialization after physical retirement of a predecessor.
+    std::lock_guard<std::mutex> lock(native_run_mu_);
+    if (active_native_run_count_ != 1 || active_native_runs_[0].identity.pipeline_slot != slot ||
+        reuse.generation != prebuilt_runtime_arena_cache_.generation() ||
+        !prebuilt_runtime_arena_cache_.owns_image(image.device_target, image.host_source, image.bytes))
+        return PTO_RUNTIME_ERR_INVALID_STATE;
+    if (prebuilt_runtime_arena_cache_.initialized()) return 0;
+    if (!accepts_new_run()) return PTO_RUNTIME_ERR_INTERNAL;
+
+    const int rc = rtMemcpy(image.device_target, image.bytes, image.host_source, image.bytes, RT_MEMCPY_HOST_TO_DEVICE);
+    if (rc != 0) return rc;
+    if (!accepts_new_run()) return PTO_RUNTIME_ERR_INTERNAL;
+    prebuilt_runtime_arena_cache_.mark_initialized();
+    return 0;
 }
 
 int DeviceRunnerBase::publish_graph_section(
