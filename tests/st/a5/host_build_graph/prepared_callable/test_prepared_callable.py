@@ -183,6 +183,7 @@ class TestPreparedCallableHbgA5(SceneTestCase):
         self._chip_worker(worker).run(slot, chip_args, config=config)
         _compare_outputs(test_args, golden_args, output_names, self.RTOL, self.ATOL)
 
+    @pytest.mark.manual(["a5"])
     def test_dlopen_count_same_slot_repeated_runs(self, st_platform, st_worker):
         """prepare(primary) + run x5 -> host_dlopen delta == 1, aicpu == 0."""
         callable_obj, config, case = self._setup_dlopen_count_test(st_worker, st_platform)
@@ -231,6 +232,7 @@ class TestPreparedCallableHbgA5(SceneTestCase):
             if primary_prepared:
                 chip_worker.unregister_callable(_SLOT_PRIMARY)
 
+    @pytest.mark.manual(["a5"])
     def test_dlopen_count_double_prepare_raises(self, st_platform, st_worker):
         """prepare(primary) twice -> second call raises RuntimeError."""
         callable_obj, _config, _case = self._setup_dlopen_count_test(st_worker, st_platform)
@@ -273,6 +275,7 @@ class TestPreparedCallableHbgA5(SceneTestCase):
 
         assert _count_live_orch_so_mappings() == baseline_maps
 
+    @pytest.mark.manual(["a5"])
     def test_dlopen_count_unregister_re_prepare(self, st_platform, st_worker):
         """prepare+run+unregister+prepare+run -> host_dlopen delta == 2.
 

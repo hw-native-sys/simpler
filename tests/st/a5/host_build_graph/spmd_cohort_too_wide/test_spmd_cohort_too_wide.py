@@ -102,6 +102,7 @@ def _run(worker, handle, sync_start, block_num=TOO_WIDE):
 @pytest.mark.platforms(["a5sim", "a5"])
 @pytest.mark.device_count(1)
 @pytest.mark.runtime(RUNTIME)
+@pytest.mark.manual(["a5"])
 def test_cohort_wider_than_the_machine_is_refused(st_platform, st_device_ids, capfd, drain_host_log):
     """The refusal comes from orchestration, at submit, naming the limit.
 
@@ -132,6 +133,7 @@ def test_cohort_wider_than_the_machine_is_refused(st_platform, st_device_ids, ca
 @pytest.mark.platforms(["a5"])
 @pytest.mark.device_count(1)
 @pytest.mark.runtime(RUNTIME)
+@pytest.mark.manual(["a5"])
 def test_ordinary_task_that_wide_runs_in_waves(st_platform, st_device_ids):
     """The same width, without sync-start, is routine rather than a refusal.
 

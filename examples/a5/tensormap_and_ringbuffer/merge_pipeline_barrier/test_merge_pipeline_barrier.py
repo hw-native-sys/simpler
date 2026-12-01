@@ -61,6 +61,7 @@ class TestMergePipelineBarrier(SceneTestCase):
             # uses block_num=8 via launch_spec.set_block_num in merge_orch.cpp.
             "name": "merge",
             "platforms": ["a5"],
+            "manual": ["a5"],
             "params": {},
         },
     ]

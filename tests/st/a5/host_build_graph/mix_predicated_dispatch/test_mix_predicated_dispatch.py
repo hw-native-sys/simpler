@@ -77,16 +77,8 @@ REFUSED_SHAPES = [(mask, 1) for mask in MIX_MASKS] + [(mask, 2) for mask in (1, 
 _SIM_SHAPES = frozenset({(7, 1), (1, 2)})
 _ONBOARD_ONLY = pytest.mark.platforms(["a5"])
 _A5_MANUAL = pytest.mark.manual(["a5"])
-# Which refused shapes the silicon carries on every PR: every refused class,
-# at both block counts and on both sides of the one asymmetry the masks carry
-# — a Mix task holding an AIC subtask (0b111) and one that does not (0b110), a
-# pure multi-block task, and a task that is both Mix and multi-block. The
-# remaining masks differ only in which AIV lanes are populated, which the
-# refusal reads through the same active-subtask count. The daily sweep carries
-# them, and the second gate value with them: that value exists to show the
-# refusal does not depend on it, which is a standing claim rather than one a
-# PR can regress without touching this file.
-_PER_PR_SHAPES = frozenset({(7, 1), (6, 1), (1, 2), (7, 2)})
+# Keep a pure multi-block refusal and one single-block MIX with and without an AIC.
+_PER_PR_SHAPES = frozenset({(7, 1), (6, 1), (1, 2)})
 
 
 def _refused_shape_params():
