@@ -29,7 +29,6 @@ inline __aicore__ AsyncCtx get_async_ctx(__gm__ int64_t *args) {
     ctx.completion_error_code = lc->async_ctx.completion_error_code;
     ctx.completion_entries = lc->async_ctx.completion_entries;
     ctx.completion_capacity = lc->async_ctx.completion_capacity;
-    ctx.urma_sender_id = lc->async_ctx.urma_sender_id;
     TaskId::assign(ctx.task_token, lc->async_ctx.task_token);
     return ctx;
 }
@@ -88,8 +87,6 @@ public:
     explicit __aicore__ TmrRequestAdapter(AsyncCtx &ctx) :
         ctx_(ctx) {}
 
-    inline __aicore__ uint32_t sender_id() const { return ctx_.urma_sender_id; }
-
     inline __aicore__ bool capacity_available(uint64_t required) const {
         return ctx_.task_token.is_valid() && ctx_.completion_count != nullptr && ctx_.completion_entries != nullptr &&
                ctx_.completion_error_code != nullptr && *ctx_.completion_error_code == SIMPLER_ERROR_NONE &&
@@ -139,9 +136,8 @@ inline __aicore__ bool send_request_entry(AsyncCtx &ctx, UrmaRequestDescriptor<D
 
 #if defined(PTO_URMA_SUPPORTED)
 template <typename DstTensor, typename SrcTensor>
-inline __aicore__ bool send_request_entry(
-    AsyncCtx &ctx, UrmaRequestDescriptor<DstTensor, SrcTensor> desc, simpler::urma::UrmaSession &session
-) {
+inline __aicore__ bool
+send_request_entry(AsyncCtx &ctx, UrmaRequestDescriptor<DstTensor, SrcTensor> desc, pto::comm::AsyncSession &session) {
     simpler::urma::TmrRequestAdapter runtime(ctx);
     const bool submitted = simpler::urma::submit_chunked_urma_request(runtime, desc, &session);
     runtime.publish();
@@ -150,7 +146,7 @@ inline __aicore__ bool send_request_entry(
 
 template <typename Remote, typename Local>
 inline __aicore__ bool
-send_request_entry(AsyncCtx &ctx, UrmaSegmentedRequest<Remote, Local> desc, simpler::urma::UrmaSession &session) {
+send_request_entry(AsyncCtx &ctx, UrmaSegmentedRequest<Remote, Local> desc, pto::comm::AsyncSession &session) {
     simpler::urma::TmrRequestAdapter runtime(ctx);
     const bool submitted = simpler::urma::submit_segmented_request(runtime, desc, session);
     runtime.publish();
@@ -159,8 +155,12 @@ send_request_entry(AsyncCtx &ctx, UrmaSegmentedRequest<Remote, Local> desc, simp
 
 template <typename Request>
 inline __aicore__ bool send_request_entry(AsyncCtx &ctx, Request desc, const __gm__ CommWorkspace &workspace) {
-    simpler::urma::UrmaSession session;
-    if (simpler::urma::build_urma_session(ctx, workspace, session)) return send_request_entry(ctx, desc, session);
+    pto::comm::AsyncSession session;
+    auto *root = reinterpret_cast<__gm__ uint8_t *>(workspace.addr);
+    if (simpler::urma::valid_domain_workspace(workspace) &&
+        pto::comm::BuildAsyncSession<pto::comm::DmaEngine::URMA>(root, session)) {
+        return send_request_entry(ctx, desc, session);
+    }
     simpler::urma::TmrRequestAdapter runtime(ctx);
     runtime.set_error(simpler::urma::RequestError::INVALID);
     runtime.publish();

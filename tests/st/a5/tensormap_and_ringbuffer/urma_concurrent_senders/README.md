@@ -1,4 +1,4 @@
-# URMA concurrent sender validation
+# URMA concurrent AIV validation
 
 These A5 `tensormap_and_ringbuffer` tests use one communication domain and the
 public deferred URMA request adapter. Rank 0 sends into disjoint remote slots,
@@ -8,10 +8,9 @@ remote offsets are identical.
 
 The host provisions the default `PER_PEER` workspace: one jetty for each
 resident AIV and remote peer, with the provider's default queue depth. A
-completion's queue row must be `peer * rowsPerPeer + stable_sender_id`.
+completion's queue row must be `peer * rowsPerPeer + session.qpIdxBase`.
 Different AIVs use different rows for the same peer, and one AIV uses different
-rows for different peers. These cases do not exercise shared queues or multiple
-jetties per sender.
+rows for different peers.
 
 Each case has its own scene-test class and Worker. Two-rank cases use a complete
 two-rank communicator; `two_peers` uses a complete three-rank communicator.
@@ -22,21 +21,26 @@ reallocating a released URMA domain or creating overlapping subcommunicators.
 | ---- | -------- |
 | `same_peer` | Two SPMD AIV blocks submit to different slots on one peer |
 | `concurrent_tasks` | Two independent AIV tasks submit to one peer |
-| `mix_siblings` | Both AIV lanes of one MIX block submit through distinct queue groups |
+| `mix_siblings` | Four AIVs across two MIX blocks transfer through distinct SQ buffers and Gather/Scatter staging slices |
 | `two_peers` | One AIV uses distinct per-peer queues to reach two peers with distinct data |
 | `queue_wrap` | Independent tasks reuse queues; actual SQ and CQ progress must exceed their observed depths |
 | `reuse_observation` | Independent submission groups can reuse queues before earlier tasks retire; reports entry counters |
 
 ## Evidence and limits
 
-Device records report stable AIV identity, raw CCE block/subblock, runtime lane, queue row,
-SQ/CQ depths, submitted counters, completed counters, and producer timestamps.
-The tests check every registered URMA completion belongs to the executing AIV
-and the request's peer, and carries the domain workspace cookie. The two-peer
-case checks both queues advance and each remote address uses its peer MR base
-plus the requested offset. It does not require MR virtual addresses in separate
-processes to differ. MIX requires runtime lanes 0 and 1 to have distinct stable
-senders and queues; raw CCE values are observations and may alias.
+Device records report the native session's `qpIdxBase`, physical CCE block,
+subblock and subblock dimension, runtime lane, queue row, SQ/CQ depths,
+submitted and completed counters, and producer timestamps. Each registered
+completion must carry the domain workspace and the queue row for the submitting
+AIV and peer. The two-peer case checks that both queues advance and each remote
+address equals its peer MR base plus the requested offset.
+
+In the MIX case both lanes in each block perform real PUTs, followed by a GET
+and the downstream consumer. The test checks `qpIdxBase` against the observed
+physical topology and checks the actual SQ buffer, Gather runtime and queue
+stage addresses for uniqueness across all four AIVs. The two native staging
+lookups must select the same queue stages on each AIV and retain the domain
+workspace base.
 The first producer group uses a bounded rendezvous, and overlapping
 hardware timestamp intervals establish concurrent execution.
 
@@ -59,11 +63,14 @@ CPU regressions cover arithmetic rollover and injected errors separately.
 zero is valid and does not constitute evidence of an outstanding request.
 The suite does not claim that a delayed completion implies DMA is still active.
 
-The 32-word device record keeps peer 1's SQ/CQ progress in words 10–13, 16–17
+The 40-word device record keeps peer 1's SQ/CQ progress in words 10–13, 16–17
 and 19. Words 14 and 22 hold peer 2's submitted counts after and before the
 requests; 18 holds the runtime lane; 23 is `rowsPerPeer`; 24–25 are the actual
 completion rows for peers 1–2; 26–27 are their remote addresses; 28 is the remote
 offset; 29–30 are their MR bases; and 31 is the completion error code.
+Word 21 holds the physical subblock dimension. MIX records also report the SQ
+buffer, Gather header, queue stages, domain workspace, Gather base and stride
+in words 32–37.
 
 ## Run
 
