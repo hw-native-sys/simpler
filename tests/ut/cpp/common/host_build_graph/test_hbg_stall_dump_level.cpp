@@ -90,8 +90,7 @@ public:
 
     static void emit(SchedulerContext &context, SchedulerState &state, StallDumpReport report, int task_count = 0) {
         context.sched_ = &state;
-        context.aicpu_thread_num_ = 1;
-        context.active_sched_threads_ = 1;
+        context.thread_plan_ = {2, false};
         context.completed_tasks_.store(0, std::memory_order_relaxed);
         context.log_stall_diagnostics(
             /*thread_idx=*/0, task_count, /*idle_iterations=*/480000, /*last_progress_count=*/0, report

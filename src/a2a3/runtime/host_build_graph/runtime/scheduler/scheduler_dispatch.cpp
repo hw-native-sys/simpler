@@ -8,7 +8,6 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
  */
-#include "device/graph_image_source.h"
 #include "scheduler_context.h"
 
 #include <algorithm>
@@ -99,7 +98,7 @@ bool SchedulerContext::has_idle_in_other_threads(int32_t self_thread_idx, Resour
     // Drain-mode cross-thread writes are serialized by handle_drain_mode's ack
     // barrier (all peers spin out of the dispatch path before any tracker
     // mutation), so this routine is never racing the drain worker.
-    for (int32_t t = 0; t < active_sched_threads_; t++) {
+    for (int32_t t = 0; t < thread_plan_.scheduler_count(); t++) {
         if (t == self_thread_idx) continue;
         if (core_trackers_[t].get_idle_core_offset_states(shape).has_value()) {
             return true;
@@ -1015,7 +1014,9 @@ int32_t SchedulerContext::run_resolution_thread(Runtime *runtime, int32_t thread
         LOG_ERROR("resolution: header is null");
         return -1;
     }
-    LOG_INFO("Thread %d: resolution (P) thread starting, serving %d schedulers", thread_idx, active_sched_threads_);
+    LOG_INFO(
+        "Thread %d: resolution (P) thread starting, serving %d schedulers", thread_idx, thread_plan_.scheduler_count()
+    );
 
 #if SIMPLER_DFX
     auto &chip_swimlane = sched_chip_swimlane_[thread_idx];
@@ -1049,7 +1050,7 @@ int32_t SchedulerContext::run_resolution_thread(Runtime *runtime, int32_t thread
 #endif
 
     uint64_t last_progress_ts = get_sys_cnt_aicpu();
-    uint64_t observed_materialization = materialization_progress_.load(std::memory_order_acquire);
+    uint64_t observed_materialization = materializer_.progress();
     uint64_t scheduler_timeout_cycles = SCHEDULER_TIMEOUT_CYCLES;
     const int32_t scheduler_timeout_ms_override = get_scheduler_timeout_ms();
     if (scheduler_timeout_ms_override > 0) {
@@ -1058,11 +1059,7 @@ int32_t SchedulerContext::run_resolution_thread(Runtime *runtime, int32_t thread
     }
 
     while (true) {
-        const uint64_t prepared = materialization_progress_.load(std::memory_order_acquire);
-        if (prepared != observed_materialization) {
-            observed_materialization = prepared;
-            last_progress_ts = get_sys_cnt_aicpu();
-        }
+        materializer_.observe_progress(observed_materialization, last_progress_ts);
         if (completed_.load(std::memory_order_acquire)) break;
 
 #if SIMPLER_DFX
@@ -1079,7 +1076,7 @@ int32_t SchedulerContext::run_resolution_thread(Runtime *runtime, int32_t thread
         int16_t resolve_shared_at_start[CHIP_SWIMLANE_NUM_QUEUE_SHAPES] = {0};
         uint32_t resolve_count = 0;
 #endif
-        for (int32_t s = 0; s < active_sched_threads_ && !completed_.load(std::memory_order_acquire); s++) {
+        for (int32_t s = 0; s < thread_plan_.scheduler_count() && !completed_.load(std::memory_order_acquire); s++) {
             ChipTaskSlotState *slot;
             while ((slot = sp_queues_[s].pop()) != nullptr) {
 #if SIMPLER_DFX
@@ -1217,8 +1214,7 @@ int32_t SchedulerContext::run_resolution_thread(Runtime *runtime, int32_t thread
         uint64_t now = get_sys_cnt_aicpu();
         if (now - last_progress_ts > scheduler_timeout_cycles) {
             const int32_t total = total_tasks_;
-            bool outstanding = !materialization_done_.load(std::memory_order_acquire) ||
-                               (total > 0 && completed_tasks_.load(std::memory_order_relaxed) < total);
+            bool outstanding = has_pending_work();
             if (outstanding && no_thread_owns_running_task()) {
                 LOG_ERROR(
                     "Thread %d: P resolution stall (%d/%d resolved)", thread_idx,
@@ -1234,31 +1230,8 @@ int32_t SchedulerContext::run_resolution_thread(Runtime *runtime, int32_t thread
 
 #if SIMPLER_DFX
     flush_async_poll(get_sys_cnt_aicpu());
-    // P owns no cores, so the AICore-keyed flushes below iterate an empty core
-    // list; the sched-phase-buffer flush is the one that matters — it drains any
-    // per-thread records P wrote (e.g. under SCHED_PROFILING) so they are not lost.
-    if (chip_swimlane.chip_swimlane_enabled) {
-        chip_swimlane_aicpu_flush(
-            thread_idx, core_trackers_[thread_idx].core_ids(), core_trackers_[thread_idx].core_num()
-        );
-        if (chip_swimlane_level_ >= ChipSwimlaneLevel::SCHED_PHASES) {
-            chip_swimlane_aicpu_flush_sched_phase_buffer(thread_idx);
-        }
-    }
-    if (is_dump_args_enabled()) {
-        dump_args_flush(thread_idx);
-        // After this lane's last flush, so the settled counts include every
-        // record it will ever publish. One producer per dump thread, and this
-        // is the thread that owns this one; a thread reaches exactly one of
-        // these exits, so no lane is settled twice.
-        dump_args_close_run(thread_idx);
-    }
-    if (is_pmu_enabled()) {
-        pmu_aicpu_flush_buffers(
-            thread_idx, core_trackers_[thread_idx].core_ids(), core_trackers_[thread_idx].core_num()
-        );
-    }
 #endif
+    flush_thread_diagnostics(thread_idx);
 
     return completed_tasks_.load(std::memory_order_relaxed);
 }
@@ -1266,79 +1239,6 @@ int32_t SchedulerContext::run_resolution_thread(Runtime *runtime, int32_t thread
 // =============================================================================
 // Main scheduler dispatch loop
 // =============================================================================
-
-int32_t SchedulerContext::run_materialization_thread(Runtime *runtime, int32_t thread_idx) {
-    always_assert(sched_ != nullptr);
-    SharedMemoryHeader *header = sched_->sm_header;
-    if (header == nullptr) return -1;
-    const GraphImageView image = graph_image_view_for_reader(*runtime);
-    int32_t prepared_total = 0;
-    int32_t result_code = 0;
-#if SIMPLER_DFX
-    auto &chip_swimlane = sched_chip_swimlane_[thread_idx];
-    chip_swimlane.reset();
-    chip_swimlane.chip_swimlane_enabled = chip_swimlane_level_ != ChipSwimlaneLevel::DISABLED;
-#endif
-    // All tagged entries are localized and queued before runtime_init_ready_.
-    // M alone owns each popped Graph until its final publication returns.
-    while (check_latched_sched_error(thread_idx, header, runtime) != LoopAction::BREAK_LOOP) {
-        TaskId identity = TaskId::invalid();
-        ChipTaskSlotState *slot = sched_->graph_prepare_queue.pop_tagged(&identity);
-        if (slot == nullptr) break;
-        if (slot->task_kind != TaskKind::GRAPH || slot->to_descriptor().task_id != identity) {
-            fail_scheduler(runtime, thread_idx, SIMPLER_ERROR_INVALID_ARGS);
-            result_code = -1;
-            break;
-        }
-        while (check_latched_sched_error(thread_idx, header, runtime) != LoopAction::BREAK_LOOP) {
-#if SIMPLER_DFX
-            uint64_t start = chip_swimlane_level_ >= ChipSwimlaneLevel::SCHED_PHASES ? get_sys_cnt_aicpu() : 0;
-            ++chip_swimlane.sched_loop_count;
-#endif
-            int32_t made = 0;
-            const GraphMaterializeResult state =
-                sched_->prepare_graph_task(*slot, image, thread_idx, GRAPH_MATERIALIZE_SLICE_TASKS, &made);
-            if (check_latched_sched_error(thread_idx, header, runtime) == LoopAction::BREAK_LOOP) break;
-            if ((state != GraphMaterializeResult::PENDING && state != GraphMaterializeResult::MATERIALIZED) ||
-                (state == GraphMaterializeResult::PENDING && made <= 0)) {
-                fail_scheduler(runtime, thread_idx, SIMPLER_ERROR_INVALID_ARGS);
-                result_code = -1;
-                break;
-            }
-            if (made > 0) {
-                prepared_total += made;
-                materialization_progress_.fetch_add(static_cast<uint64_t>(made), std::memory_order_release);
-            }
-#if SIMPLER_DFX
-            if (start != 0) {
-                chip_swimlane_aicpu_record_task_phase(
-                    thread_idx, SchedPhaseKind::GraphPrepare, start, get_sys_cnt_aicpu(),
-                    chip_swimlane.sched_loop_count, identity, static_cast<uint32_t>(made)
-                );
-            }
-#endif
-            if (state == GraphMaterializeResult::MATERIALIZED) break;
-        }
-        if (result_code < 0) break;
-    }
-    materialization_done_.store(true, std::memory_order_release);
-#if SIMPLER_DFX
-    if (chip_swimlane.chip_swimlane_enabled) {
-        chip_swimlane_aicpu_flush(thread_idx, core_trackers_[thread_idx].core_ids(), 0);
-        if (chip_swimlane_level_ >= ChipSwimlaneLevel::SCHED_PHASES) {
-            chip_swimlane_aicpu_flush_sched_phase_buffer(thread_idx);
-        }
-    }
-    if (is_dump_args_enabled()) {
-        dump_args_flush(thread_idx);
-        dump_args_close_run(thread_idx);
-    }
-    if (is_pmu_enabled()) {
-        pmu_aicpu_flush_buffers(thread_idx, core_trackers_[thread_idx].core_ids(), 0);
-    }
-#endif
-    return result_code < 0 ? result_code : prepared_total;
-}
 
 int32_t SchedulerContext::resolve_and_dispatch(Runtime *runtime, int32_t thread_idx) {
     always_assert(sched_ != nullptr);
@@ -1437,7 +1337,7 @@ int32_t SchedulerContext::resolve_and_dispatch(Runtime *runtime, int32_t thread_
     // "now" so the first budget cycle starts when this thread does, not at
     // an undefined value.
     uint64_t last_progress_ts = get_sys_cnt_aicpu();
-    uint64_t observed_materialization = materialization_progress_.load(std::memory_order_acquire);
+    uint64_t observed_materialization = materializer_.progress();
     // Per-device override latched once at worker init by simpler_aicpu_init
     // (InitArgs.scheduler_timeout_ms -> resident-SO global). 0 means no
     // override; fall back to the compile-time SCHEDULER_TIMEOUT_CYCLES.
@@ -1448,11 +1348,7 @@ int32_t SchedulerContext::resolve_and_dispatch(Runtime *runtime, int32_t thread_
             static_cast<uint64_t>(scheduler_timeout_ms_override) * PLATFORM_PROF_SYS_CNT_FREQ / 1000;
     }
     while (true) {
-        const uint64_t prepared = materialization_progress_.load(std::memory_order_acquire);
-        if (prepared != observed_materialization) {
-            observed_materialization = prepared;
-            last_progress_ts = get_sys_cnt_aicpu();
-        }
+        materializer_.observe_progress(observed_materialization, last_progress_ts);
         if (completed_.load(std::memory_order_acquire)) {
             break;
         }
@@ -1704,11 +1600,7 @@ int32_t SchedulerContext::resolve_and_dispatch(Runtime *runtime, int32_t thread_
             // observability is preserved.
             if (get_sys_cnt_aicpu() - last_progress_ts > scheduler_timeout_cycles) {
                 bool self_owns = self_owns_running_task(thread_idx);
-                bool global_stuck =
-                    !self_owns &&
-                    (!materialization_done_.load(std::memory_order_acquire) ||
-                     (total_tasks_ > 0 && completed_tasks_.load(std::memory_order_relaxed) < total_tasks_)) &&
-                    no_thread_owns_running_task();
+                bool global_stuck = !self_owns && has_pending_work() && no_thread_owns_running_task();
                 if (self_owns || global_stuck) {
                     // Latch the error + emergency_shutdown, then break to the
                     // shared end-of-loop cleanup so the diagnostic buffers get
@@ -1771,7 +1663,14 @@ int32_t SchedulerContext::resolve_and_dispatch(Runtime *runtime, int32_t thread_
     log_chip_swimlane_summary(thread_idx, cur_thread_completed);
 #endif
 
+    flush_thread_diagnostics(thread_idx);
+
+    return timeout_rc != 0 ? timeout_rc : cur_thread_completed;
+}
+
+void SchedulerContext::flush_thread_diagnostics([[maybe_unused]] int32_t thread_idx) {
 #if SIMPLER_DFX
+    auto &chip_swimlane = sched_chip_swimlane_[thread_idx];
     if (chip_swimlane.chip_swimlane_enabled) {
         chip_swimlane_aicpu_flush(
             thread_idx, core_trackers_[thread_idx].core_ids(), core_trackers_[thread_idx].core_num()
@@ -1780,24 +1679,14 @@ int32_t SchedulerContext::resolve_and_dispatch(Runtime *runtime, int32_t thread_
             chip_swimlane_aicpu_flush_sched_phase_buffer(thread_idx);
         }
     }
-#endif
-#if SIMPLER_DFX
     if (is_dump_args_enabled()) {
         dump_args_flush(thread_idx);
-        // After this lane's last flush, so the settled counts include every
-        // record it will ever publish. One producer per dump thread, and this
-        // is the thread that owns this one; a thread reaches exactly one of
-        // these exits, so no lane is settled twice.
         dump_args_close_run(thread_idx);
     }
-#endif
-#if SIMPLER_DFX
     if (is_pmu_enabled()) {
         pmu_aicpu_flush_buffers(
             thread_idx, core_trackers_[thread_idx].core_ids(), core_trackers_[thread_idx].core_num()
         );
     }
 #endif
-
-    return timeout_rc != 0 ? timeout_rc : cur_thread_completed;
 }
