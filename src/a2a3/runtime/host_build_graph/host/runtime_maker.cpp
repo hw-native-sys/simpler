@@ -361,12 +361,6 @@ static uint64_t read_ring_override(const uint64_t *base, int idx) {
 // ring_task_window points at the first slot of a per-ring array in the RuntimeEnv
 // wire struct (0 = unset); hbg keeps one task table and reads slot 0. A per-task
 // entry wins over the compile-time default, and there is nothing between them.
-//
-// The heap takes no configuration: its device region is committed after
-// orchestration, sized to what the graph turned out to need, so there is nothing
-// to resolve up front. RuntimeEnv::ring_heap stays the reclaiming runtime's knob;
-// this function does not resolve it, and the caller reads it only to warn that it
-// reaches nothing here.
 static bool resolve_graph_task_capacity(const uint64_t *ring_task_window, uint64_t *task_capacity) {
     *task_capacity = CHIP_DEFAULT_GRAPH_TASKS;
 
@@ -1026,18 +1020,7 @@ int32_t run_host_orchestration(
 
     ReadyQueueCapacities ready_queue_capacities{};
     const int32_t ready_queue_status = derive_ready_queue_capacities(ready_queue_populations, &ready_queue_capacities);
-    if (ready_queue_status != 0) {
-        LOG_ERROR(
-            "host-orch: ready queue reachable population exceeds %" PRIu64 " (ready=%" PRIu64 "/%" PRIu64 "/%" PRIu64
-            ", sync=%" PRIu64 "/%" PRIu64 "/%" PRIu64 ", dummy=%" PRIu64 ", graph_prepare=%" PRIu64 ")",
-            READY_QUEUE_CAPACITY_LIMIT, ready_queue_populations.ready[0], ready_queue_populations.ready[1],
-            ready_queue_populations.ready[2], ready_queue_populations.ready_sync[0],
-            ready_queue_populations.ready_sync[1], ready_queue_populations.ready_sync[2], ready_queue_populations.dummy,
-            ready_queue_populations.graph_prepare
-        );
-        LOG_RUNTIME_FAILURE(SIMPLER_ERROR_NONE, SIMPLER_ERROR_READY_QUEUE_OVERFLOW, ready_queue_status);
-        return ready_queue_status;
-    }
+    if (ready_queue_status != 0) return ready_queue_status;
     plan.layout.sched.capacities = ready_queue_capacities;
     host_phase_trace_note_submitted(static_cast<uint64_t>(total_tasks));
 
@@ -1762,6 +1745,13 @@ extern "C" int copy_back_run_outputs_impl(const Runtime *runtime, const HostApi 
     // Only the legacy fallback reads the shared header of a launched run.
     if (execution_rc != 0 && launched != 0) {
         runtime_status = read_runtime_status(runtime, api, &host_header);
+        size_t bytes = 0;
+        const void *payload = api->run_result(&bytes);
+        if (payload != nullptr && bytes == sizeof(int32_t)) {
+            int32_t retirement_rc = 0;
+            memcpy(&retirement_rc, payload, sizeof(retirement_rc));
+            LOG_ERROR("AICore retirement failed: retirement_rc=%d", retirement_rc);
+        }
     }
     if (runtime_status != 0) {
         if (api->observed_run_status().has_value()) {

@@ -178,11 +178,14 @@ percounter_fail(const LaneConfig &cfg, SchedulerGraphResult result, int64_t task
         percounter_gm_store(cfg.control->lane_error_claim, uint64_t{2});
 }
 
-inline __aicore__ bool percounter_exit_signalled(const LaneConfig &cfg) {
-    const uint64_t now = get_sys_cnt_aicore();
+inline __aicore__ bool percounter_exit_signalled(const LaneConfig &cfg, uint64_t now) {
     if (now - cfg.last_exit_poll < PERCOUNTER_EXIT_POLL_CYCLES) return false;
     cfg.last_exit_poll = now;
     return (percounter_soc_sram_read(*cfg.lifecycle_notify) & AICORE_LIFECYCLE_EXIT_BIT) != 0;
+}
+
+inline __aicore__ bool percounter_exit_signalled(const LaneConfig &cfg) {
+    return percounter_exit_signalled(cfg, get_sys_cnt_aicore());
 }
 
 /** True when the lane should stop: EXIT is signalled or some lane has failed. */
@@ -219,28 +222,40 @@ inline __aicore__ __gm__ pto2::resident::AsyncGroupData *percounter_init_async_r
     return record;
 }
 
+struct CalendarKernelCall {
+    uint64_t function;
+    __gm__ DispatchPayload *arguments;
+};
+
+inline __aicore__ CalendarKernelCall percounter_prepare_kernel_call(
+    const LaneConfig &cfg, const __gm__ CalendarDispatch &dispatch, uint32_t block, uint32_t blocks, uint64_t entry
+) {
+    ProfileScope scope(cfg.scalar, ProfilePhase::BindContext, entry);
+    const __gm__ volatile CalendarDispatch &binding = dispatch;
+    CalendarKernelCall call{binding.kernel_entry, reinterpret_cast<__gm__ DispatchPayload *>(binding.args_address)};
+    auto *context = &cfg.ssbuf->contexts[cfg.cluster_lane].value;
+    percounter_ssbuf_store_field(&context->local.block_idx, static_cast<int32_t>(block));
+    percounter_ssbuf_store_field(&context->local.block_num, static_cast<int32_t>(blocks));
+    return call;
+}
+
+template <typename OnReturn>
 inline __aicore__ bool percounter_run_task(
-    const LaneConfig &cfg, const __gm__ CalendarDispatch &dispatch, const __gm__ CalendarExecutionExtra *extra,
-    uint32_t block, uint32_t blocks, uint32_t role, uint64_t entry, __gm__ CalendarTiming *calendar_timing,
-    __gm__ CalendarPmuCell *pmu, uint16_t row_flags = 0
+    const LaneConfig &cfg, const CalendarKernelCall &call, const __gm__ CalendarExecutionExtra *extra, uint32_t role,
+    uint64_t entry, __gm__ CalendarTiming *calendar_timing, __gm__ CalendarPmuCell *pmu, uint16_t row_flags,
+    OnReturn &&on_return
 ) {
     ProfileScope profile_scope(cfg.scalar, ProfilePhase::Run, entry);
     const bool timing_enabled = cfg.profile != nullptr || cfg.profile_buffer != nullptr;
     const uint64_t receive_time = timing_enabled ? get_sys_cnt_aicore() : 0;
-    const uint64_t function = dispatch.kernel_entry;
-    auto *arguments = reinterpret_cast<__gm__ DispatchPayload *>(dispatch.args_address);
+    const uint64_t function = call.function;
+    auto *arguments = call.arguments;
     if (function == 0 || arguments == nullptr) {
         percounter_fail(
             cfg, SchedulerGraphResult::INVALID_CALLABLE, extra == nullptr ? -1 : static_cast<int64_t>(extra->task_id),
             role
         );
         return false;
-    }
-    {
-        ProfileScope context_scope(cfg.scalar, ProfilePhase::BindContext, entry);
-        auto *context = &cfg.ssbuf->contexts[cfg.cluster_lane].value;
-        percounter_ssbuf_store_field(&context->local.block_idx, static_cast<int32_t>(block));
-        percounter_ssbuf_store_field(&context->local.block_num, static_cast<int32_t>(blocks));
     }
     // Acquire business inputs on the consuming core after its dependencies settle.
     // Once a run has deferred, even later ordinary rows may reuse the same GM lines.
@@ -287,6 +302,7 @@ inline __aicore__ bool percounter_run_task(
     }
     const uint64_t end_time = get_sys_cnt_aicore();
     cfg.work_window.end_cycle = end_time;
+    const bool continue_execution = on_return(end_time);
     if (slot != nullptr && kernel_end > start_time) {
         if (start_time < slot->dispatch_cycle) slot->dispatch_cycle = start_time;
         if (kernel_end > slot->finish_cycle) slot->finish_cycle = kernel_end;
@@ -312,7 +328,7 @@ inline __aicore__ bool percounter_run_task(
         cfg.pending_stream_record = record;
         cfg.pending_task_valid = true;
     }
-    return true;
+    return continue_execution;
 }
 
 inline __aicore__ bool percounter_clear_mix_signal(const LaneConfig &cfg, uint64_t timeout_cycles) {

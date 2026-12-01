@@ -41,7 +41,7 @@ static void check_program_packet(
     auto ctx = create_device_context();
     require(ctx != nullptr, "program-context");
     CallConfig config{};
-    config.aicpu_thread_num = 2;
+    config.aicpu_thread_num = 0;
     check(
         simpler_init(
             ctx, device, cpu.data(), cpu.size(), core.data(), core.size(), dispatcher.data(), dispatcher.size(),
@@ -122,7 +122,7 @@ int main(int argc, char **argv) {
     auto ctx = create_device_context();
     require(ctx != nullptr, "context");
     CallConfig config{};
-    config.aicpu_thread_num = 2;
+    config.aicpu_thread_num = 0;
     check(
         simpler_kernel_mode_init(
             ctx, device, cpu.data(), cpu.size(), core.data(), core.size(), dispatcher.data(), dispatcher.size(),

@@ -129,7 +129,7 @@ an access to another Core's SRAM is remote, and the chip's global window has
 its own category. Host copies are recorded after a successful transfer.
 
 Build the client with the DynamoRIO SDK. Start a workload with the capture
-launcher so it compiles the PE kernels with WSE Tile probes. An existing kernel
+launcher so it compiles the PE kernels with WSE instruction probes. An existing kernel
 ELF needs to be rebuilt to expose those probes. The workload uses the ordinary
 PTO calls and sets `enable_chip_swimlane` to its desired level for the same
 submission. Use a fresh output directory.
@@ -167,12 +167,31 @@ python -m tests.st.wse.host_build_graph.memory_access.test_memory_access --verif
 
 Use `--mode remote` for inter-Core reads and writes alone. Use `--mode all` to
 include local, global and Host traffic and see how storage was populated.
-`--tile-detail semantic` (default) aggregates observed operand traffic within
-each PTO operation and leaves ordinary accesses separate. `operands` also
-retains the individual machine operands within a Tile, while `tile_only`
-provides logical Tile footprints and leaves measured totals unavailable.
-Repeated accesses count each time. Byte totals and timestamps describe the
-instrumented CPU ELF run. Instrumentation can change timing and code generation.
+The collector groups five public PTO calls: `TLOAD`, `TSTORE`, `TSTORE_FP`,
+`MGATHER` and `MSCATTER`. All CPU-supported overloads use the same boundary.
+`TSTORE_FP` keeps its public name even though it dispatches the `TSTORE`
+implementation. Other PTO APIs currently have no dedicated instruction
+group. Their executed window accesses, like accesses from ordinary C++,
+appear under **C++** unless a supported inner call owns them. An API that
+only returns an event can produce zero data traffic.
+
+`--tile-detail semantic` (default) reports one Perfetto slice per selected
+call. Each window and direction has an independent measured byte count and
+a union of the byte ranges touched. An indexed read that visits one address
+three times counts all three reads. An atomic scatter can have read and
+write groups in the same slice. The JSON's `pto_call` joins those groups.
+`operands` also keeps individual machine accesses with PC and timestamp.
+`tile_only` reports footprints without measured totals or ordinary PE accesses.
+For a simple ND transfer it can use the declared footprint; for indexed or
+other unrepresented layouts it derives the footprint from executed addresses.
+The encoded footprint source distinguishes these cases. Times and byte totals
+refer to the instrumented CPU ELF execution.
+
+For a workload that exercises all five operations, replace the example
+module in the capture command with
+`tests.st.wse.host_build_graph.memory_access.test_mixed_access`.
+Run its `--verify-capture` option against the output directory to check
+local, remote and global attribution, repeated indices and ordinary traffic.
 
 The caller can supply `memory_annotations.json` beside the capture. Each
 region specifies `name`, `kind` (weight, activation, kv_cache or runtime_sync),
@@ -182,9 +201,8 @@ Optional `expected_remote_read_bytes` and `expected_remote_write_bytes` specify
 application expectations. Without annotations, access classification and
 measurement use the recorded windows directly.
 
-The collector supports fixed-width contiguous scalar and NEON operands, and
-row-major ND Tile rectangles with unit column stride in one registered window.
-Unsupported accesses that might affect a measured window, a fault in a PE kernel
-or incomplete raw records invalidate the capture. Private runtime SRAM, PE
-temporaries and Host RAM outside the application windows are outside its
-coverage. The observed order alone does not establish data readiness.
+The native collector handles scalar and NEON operands, atomic operations and
+supported predicated SVE loads and stores. Unknown operand semantics, faults in
+a PE kernel and incomplete raw records invalidate the capture. Private runtime
+SRAM, PE temporaries and Host RAM outside the application windows are outside
+its coverage. The observed order alone does not establish data readiness.

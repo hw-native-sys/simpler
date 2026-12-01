@@ -333,6 +333,12 @@ inline bool prepare_peer_fanouts(RangeCalendarImage &image, std::vector<PeerTask
     return true;
 }
 
+struct VectorMixHandoff {
+    uint32_t consumer{UINT32_MAX};
+    uint32_t last_worker{UINT32_MAX};
+    uint32_t follower_count{0};
+};
+
 inline void plan_spmd_notifications(
     const CalendarPhase &phase, const CalendarWaitPlan &waits, const Template &tmpl,
     std::vector<CalendarPeerEndpoint> &endpoints, std::vector<PeerTask> &peers, RangeCalendarImage &image,
@@ -341,7 +347,10 @@ inline void plan_spmd_notifications(
     // A wait must already carry a whole-task completion proof. Keep the original
     // counter and the MIX/sync_start rendezvous; only its polling mechanism changes.
     const size_t tasks = peers.size();
+    constexpr int32_t paced_only = -2;
+    const uint32_t clusters = tmpl.header.worker_count / PLATFORM_CORES_PER_BLOCKDIM;
     std::vector<int32_t> producer_for(tasks, -1);
+    std::vector<VectorMixHandoff> handoffs;
     const auto available = [&](size_t task) {
         const auto &shape = phase.tasks[task];
         return shape.active_mask != 0 && !shape.has_predicate && peers[task].input_count == 0 &&
@@ -358,6 +367,38 @@ inline void plan_spmd_notifications(
         const auto &to = phase.tasks[task];
         if (from.block_num == 1 && from.subtask_count == 1 && to.block_num == 1 && to.subtask_count == 1) continue;
         producer_for[task] = source;
+        if (enable_peer_hints && to.active_mask == 7U && static_cast<uint32_t>(to.block_num) == clusters &&
+            !from.is_mix && from.core_type_index == 1 &&
+            static_cast<uint32_t>(from.block_num) == tmpl.header.worker_count - clusters) {
+            if (handoffs.empty()) handoffs.resize(tasks);
+            handoffs[source].consumer = task;
+        }
+    }
+    if (!handoffs.empty()) {
+        // A second direct consumer still needs the producer's broadcast.
+        for (uint32_t task = 0; task < tasks; ++task) {
+            for (int32_t source : phase.fanins[task]) {
+                if (handoffs[source].consumer != task) handoffs[source].consumer = UINT32_MAX;
+            }
+        }
+        // Count distinct vector workers whose next row is the corresponding MIX follower.
+        for (uint32_t worker = clusters; worker < tmpl.header.worker_count; ++worker) {
+            const uint32_t end = tmpl.indexes[worker + 1];
+            for (uint32_t i = tmpl.indexes[worker]; i < end; ++i) {
+                auto &handoff = handoffs[percounter_order_task_id(tmpl.rows[i].entry)];
+                if (handoff.consumer == UINT32_MAX || handoff.last_worker == worker) continue;
+                handoff.last_worker = worker;
+                if (i + 1 == end) continue;
+                const auto &next = tmpl.rows[i + 1];
+                if (percounter_order_task_id(next.entry) == handoff.consumer && next.local_join != CALENDAR_NO_JOIN &&
+                    tmpl.joins[next.local_join].leader_lane == 0)
+                    ++handoff.follower_count;
+            }
+        }
+        for (const auto &handoff : handoffs) {
+            if (handoff.consumer != UINT32_MAX && handoff.follower_count == tmpl.header.worker_count - clusters)
+                producer_for[handoff.consumer] = paced_only;
+        }
     }
 
     uint64_t next_token = 1;
@@ -368,13 +409,13 @@ inline void plan_spmd_notifications(
         for (uint32_t i = tmpl.indexes[worker]; i < tmpl.indexes[worker + 1]; ++i) {
             const auto task = static_cast<size_t>(percounter_order_task_id(tmpl.rows[i].entry));
             const int32_t source = producer_for[task];
-            if (source < 0) continue;
+            if (source == -1) continue;
             const uint32_t offset = tmpl.rows_offset + i * sizeof(CalendarExecutionRow);
             auto row = image.load<CalendarExecutionRow>(offset);
             if (row.wait_count != 1 ||
                 (row.flags & (CALENDAR_EXEC_FANIN | CALENDAR_EXEC_INPUT_OWNER | CALENDAR_EXEC_INPUT_FOLLOWER)))
                 continue;
-            if (!enable_peer_hints) {
+            if (!enable_peer_hints || source == paced_only) {
                 row.flags |= CALENDAR_EXEC_PACED_WAIT;
                 image.store(offset, row);
                 continue;
