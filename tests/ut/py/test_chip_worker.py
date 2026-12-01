@@ -1016,6 +1016,63 @@ class TestChipWorkerKernelSymbols:
 
 
 class TestWorkerNativeChip:
+    def test_ready_frame_is_consumed_before_blocking_observation(self, l3_progress_owner):
+        import simpler.worker as worker_module  # noqa: PLC0415
+        from simpler.task_interface import (  # noqa: PLC0415
+            MAILBOX_RUN_ENTRY_STRIDE,
+            MAILBOX_RUN_ENTRY_TABLE_OFFSET,
+            mailbox_run_entry_count,
+        )
+
+        worker, control, handle = l3_progress_owner
+        shared = worker._chip_shms[0].buf
+        assert shared is not None
+        base = ctypes.addressof(ctypes.c_char.from_buffer(shared))
+        request_words = [
+            base
+            + MAILBOX_RUN_ENTRY_TABLE_OFFSET
+            + index * MAILBOX_RUN_ENTRY_STRIDE
+            + worker_module._OFF_ENTRY_OBSERVATION_REQUESTED
+            for index in range(mailbox_run_entry_count(2))
+        ]
+        frame_states = [
+            base + (index + 1) * worker_module.MAILBOX_FRAME_SIZE + worker_module._OFF_STATE
+            for index in range(worker_module.MAILBOX_REQUEST_FRAMES)
+        ]
+
+        def wait_for_word(addresses, expected):
+            deadline = time.monotonic() + 3
+            while not any(worker_module._mailbox_load_i32(word) == expected for word in addresses):
+                assert time.monotonic() < deadline, "parent did not publish the expected mailbox state"
+                time.sleep(0.001)
+
+        # Hold the child's execution poll after the frame scan and before result observation.
+        control.test_progress_set(29, 1)
+        control.test_progress_set(9, 1)
+        first = _submit_progress_call(worker, handle)
+        second = None
+        observer = threading.Thread(target=first.wait, kwargs={"timeout": 10})
+        try:
+            assert control.test_progress_wait(30, 1, 3000)
+            control.test_progress_set(9, 0)
+            observer.start()
+            wait_for_word(request_words, 1)
+            second = _submit_progress_call(worker, handle)
+            wait_for_word(frame_states, worker_module._PREPARE_READY)
+            control.test_progress_set(31, 1)
+
+            assert control.test_progress_wait(0, 2, 2000), "B must prepare while A's result is still pending"
+            assert observer.is_alive()
+        finally:
+            for release in (31, 28, 16, 3):
+                control.test_progress_set(release, 1)
+            if observer.ident is not None:
+                observer.join(10)
+                assert not observer.is_alive()
+            first.wait(timeout=10)
+            if second is not None:
+                second.wait(timeout=10)
+
     def test_l3_newly_staged_successor_activates_before_requested_predecessor_observation(self, l3_progress_owner):
         from simpler import worker as worker_module  # noqa: PLC0415
         from simpler.task_interface import (  # noqa: PLC0415
