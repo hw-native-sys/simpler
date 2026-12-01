@@ -254,6 +254,10 @@ bool export_profile(const ProfileOwner &owner) {
                 !deferred_entries.emplace(event.detail, std::pair{event.entry, worker}).second)
                 throw std::runtime_error("duplicate percounter deferred group");
             emit_task_event(worker, event);
+            if (event.kind == PercounterTaskEventKind::RowBegin && event.detail != 0) {
+                if (event.detail < event.cycles) throw std::runtime_error("invalid percounter ready timestamp");
+                emit_task_event(worker, {event.detail, event.entry, 0, PercounterTaskEventKind::Ready, 0});
+            }
         }
         if (!capture_scalar) continue;
         if (header.scalar_records_offset != scalar_offset ||

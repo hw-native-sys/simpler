@@ -194,7 +194,7 @@ struct alignas(128) PercounterControl {
     uint64_t graph_invocation_count;
     uint64_t graph_invocations_offset;
     uint64_t graph_prepare_offset;
-    uint64_t mix_signal_ready_offset;
+    uint64_t requires_mix_init;
     uint64_t counters_offset;
     uint64_t cluster_count;
     uint64_t aiv_per_cluster;

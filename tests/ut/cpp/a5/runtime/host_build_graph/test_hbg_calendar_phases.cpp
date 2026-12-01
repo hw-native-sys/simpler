@@ -672,7 +672,7 @@ TEST(CalendarPhases, SharesAivInputsWithAClusterSibling) {
     }
     PercounterLayout layout;
     ASSERT_TRUE(plan_layout(4, 8, &layout, 1, 0, {}, 0, 0, image.uses_cluster_input_share));
-    EXPECT_NE(layout.mix_signal_ready_offset, 0U);
+    EXPECT_TRUE(layout.requires_mix_init);
     EXPECT_EQ(layout.mix_task_count, 0U);
 }
 

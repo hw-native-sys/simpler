@@ -21,6 +21,10 @@ description: Benchmark DeepSeek V4.1 Flash decode on Ascend A5 and export HBG ca
 
 When a request covers both Lib operators and DSpark, present one row per case in a combined report. Include the topology, effective median, device-wall median when collected, and run status. Link the underlying samples for each group.
 
-Keep `effective_us` and `device_wall_us` as distinct metrics. For a zero-scheduler-overhead critical path, use a separate trace-derived model with actual dependency edges and kernel durations. Include communication and asynchronous completion dependencies where observable, document any resource constraints used by the model, and leave the estimate unavailable when the trace cannot establish the needed events.
+Keep `effective_us` and `device_wall_us` as distinct metrics. For the calendar lower limit and 1 µs gap, replay all legal calendars generated in each Host scheduling iteration against the same row samples for that iteration. Allow core placement and per-core order to vary. Take the minimum independently for zero gap and 1 µs gap and report the winning candidates and iterations. The 1 µs replay charges a group with a predecessor once, after its inputs and cores are available.
+
+Collect `IDEAL_TRIAL` and `IDEAL_BEST` from a separate cold-PGO diagnostic run with the Simpler Host logger at DEBUG. The records identify the process, calendar key, iteration, candidate and score in device-counter cycles. Associate each process with its device and rank. Include communication and asynchronous completion dependencies where observable. A whole-graph estimate needs the cross-rank edges and joint replay of the rank calendars. Label locally replayed values with their rank and leave whole-graph estimates unavailable when the required edges are missing.
+
+PyPTO's timed benchmark sets the Host logger to TIMING when it creates the workers. Configure the diagnostic harness to retain DEBUG for that replay and check that each `IDEAL_BEST` has the reported number of `IDEAL_TRIAL` records.
 
 Report the rank selected for performance separately from the source of the Perfetto trace. To provide the fastest observed trace, select the shortest physical Worker View across the available captures at the requested profiling level. Report its rank, dispatch, duration and absolute path on the experiment host.
