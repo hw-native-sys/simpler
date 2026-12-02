@@ -13,7 +13,11 @@
 #include "aicore/aicore.h"
 #include "aicore/aicore_profiling_state.h"
 #include "runtime.h"
+#include "scheduler/calendar_wire.h"
 #include "scheduler/gm.h"
+
+template <CoreType Architecture>
+__aicore__ void percounter_execute_direct_paced(__gm__ Runtime *runtime, int block_idx);
 
 template <CoreType Architecture>
 __aicore__ void percounter_execute_unprofiled(__gm__ Runtime *runtime, int block_idx);
@@ -38,6 +42,11 @@ __aicore__ __attribute__((weak)) void aicore_execute(__gm__ Runtime *runtime, in
         else percounter_execute_task_profiled<CoreType::AIV>(runtime, block_idx);
     } else {
         const uint32_t limits = bootstrap->calendar_worker_limits;
+        if (limits == simpler::percounter::CALENDAR_DIRECT_PACED_FULL_WAVE) {
+            if (core_type == CoreType::AIC) percounter_execute_direct_paced<CoreType::AIC>(runtime, block_idx);
+            else percounter_execute_direct_paced<CoreType::AIV>(runtime, block_idx);
+            return;
+        }
         if (limits != 0 && static_cast<uint32_t>(block_idx) >=
                 (core_type == CoreType::AIC ? static_cast<uint16_t>(limits) : limits >> 16)) {
             if (core_type == CoreType::AIC) percounter_execute_empty<CoreType::AIC>(runtime, block_idx);

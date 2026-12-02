@@ -505,8 +505,15 @@ struct CalendarNoLocalWait {
     __aicore__ bool operator()() const { return true; }
 };
 
+#if defined(SIMPLER_A5_DIRECT_PACED_TRANSLATION_UNIT)
+inline constexpr bool direct_paced_executor = true;
+#else
+inline constexpr bool direct_paced_executor = false;
+#endif
+
 template <
-    uint32_t Inputs, bool ReadDmb, bool Spmd = false, bool CountFirst = false, typename WaitLocal = CalendarNoLocalWait>
+    uint32_t Inputs, bool ReadDmb, bool Spmd = false, bool CountFirst = false, bool Direct = direct_paced_executor,
+    typename WaitLocal = CalendarNoLocalWait>
 inline __aicore__ bool percounter_wait_paced_inputs(
     const LaneConfig &cfg, const __gm__ CalendarWait *waits, uint32_t token_base, uint64_t entry,
     WaitLocal wait_local = {}
@@ -524,6 +531,22 @@ inline __aicore__ bool percounter_wait_paced_inputs(
     }
     if (!wait_local()) return false;
 
+    if constexpr (Direct && Inputs == 1 && !ReadDmb && !profile_compiled) {
+        // With no DMB hint, only a real counter probe can make progress. Keep the
+        // initial probe immediate, then return to the device counter at the existing cadence.
+        uint64_t cursor = 0;
+        uint32_t polls = 0;
+        for (;;) {
+            const auto state = percounter_calendar_poll_completion(cfg, commands[0], targets[0], &cursor);
+            if (state == CompletionPollState::FAILED) return false;
+            // A pending-to-ready transition still checks EXIT before granting execution.
+            if (state == CompletionPollState::READY) return polls == 0 || !percounter_exit_signalled(cfg);
+            if ((polls & 3U) == 0 && percounter_should_stop(cfg, polls != 0)) return false;
+            ++polls;
+            const uint64_t sampled = get_sys_cnt_aicore();
+            while (get_sys_cnt_aicore() - sampled < CALENDAR_COMPLETION_RECHECK_CYCLES) SPIN_WAIT_HINT();
+        }
+    }
     const uint64_t begin = percounter_task_event_clock(cfg);
     uint64_t cursor = 0;
     if constexpr (CountFirst) {

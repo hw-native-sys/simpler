@@ -74,14 +74,20 @@ separate_arguments(AICORE_FLAGS)
 # Step 1: Compile each source file to individual .o files for AIC and AIV
 set(ALL_AIC_OBJECTS "")
 set(ALL_AIV_OBJECTS "")
+set(A5_AUXILIARY_OBJECTS "")
 
 foreach(SRC_FILE ${ALL_SOURCES})
     get_filename_component(SRC_NAME ${SRC_FILE} NAME_WE)
     set(OBJ_AIC "${CMAKE_CURRENT_BINARY_DIR}/${SRC_NAME}_aic.o")
     set(OBJ_AIV "${CMAKE_CURRENT_BINARY_DIR}/${SRC_NAME}_aiv.o")
 
-    list(APPEND ALL_AIC_OBJECTS ${OBJ_AIC})
-    list(APPEND ALL_AIV_OBJECTS ${OBJ_AIV})
+    if(SRC_FILE MATCHES "/host_build_graph/aicore/direct_paced[.]cpp$")
+        # Append alternate leaves after the ordinary cube/vector pair at final link.
+        list(APPEND A5_AUXILIARY_OBJECTS "${OBJ_AIC}" "${OBJ_AIV}")
+    else()
+        list(APPEND ALL_AIC_OBJECTS "${OBJ_AIC}")
+        list(APPEND ALL_AIV_OBJECTS "${OBJ_AIV}")
+    endif()
 
     # HBG's Cube calendar dispatch requires direct control flow.
     set(AIC_SOURCE_FLAGS "")
@@ -135,10 +141,10 @@ add_custom_command(
 
 # Step 3: Final link
 add_custom_target(aicore_kernel ALL
-    DEPENDS ${COMBINED_AIC_OBJ} ${COMBINED_AIV_OBJ}
+    DEPENDS ${COMBINED_AIC_OBJ} ${COMBINED_AIV_OBJ} ${A5_AUXILIARY_OBJECTS}
 
     COMMAND ${BISHENG_LD} -m aicorelinux -Ttext=0 -static -n
-    -o ${AICORE_KERNEL_OBJ} ${COMBINED_AIC_OBJ} ${COMBINED_AIV_OBJ}
+    -o ${AICORE_KERNEL_OBJ} ${COMBINED_AIC_OBJ} ${COMBINED_AIV_OBJ} ${A5_AUXILIARY_OBJECTS}
 
     BYPRODUCTS ${AICORE_KERNEL_OBJ}
     COMMENT "Linking AICore kernel binary"

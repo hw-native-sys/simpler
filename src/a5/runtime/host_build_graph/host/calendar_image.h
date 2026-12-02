@@ -87,6 +87,7 @@ struct RangeCalendarImage {
     uint32_t peer_double_waits{0};
     uint32_t peer_spmd_edges{0};
     uint32_t peer_spmd_wait_rows{0};
+    bool has_full_wave_direct_wait{false};
     CalendarCompletionPlan completion;
     std::array<uint64_t, 3> sync_widths{};
     uint32_t phase_slot_count{0};
@@ -434,6 +435,8 @@ inline void plan_spmd_notifications(
             if (handoff.narrow_source) {
                 if (handoff.follower_count == 1 && handoff.covered_receivers == clusters - 1) {
                     producer_for[handoff.consumer] = paced_only;
+                    // Reuse the planner's proof of direct, whole-task waits on the remote leaders.
+                    image.has_full_wave_direct_wait = true;
                 }
             } else if (handoff.follower_count == tmpl.header.worker_count - clusters) {
                 producer_for[handoff.consumer] = paced_only;

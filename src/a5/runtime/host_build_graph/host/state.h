@@ -614,11 +614,16 @@ inline bool publish_calendar_state(
     const bool has_idle_tail =
         calendar.range_worker_end[0] < cluster_count ||
         calendar.range_worker_end[1] < static_cast<uint32_t>(worker_count);
-    if (has_idle_tail && layout.profiling_level == 0 && dump_offset == 0 && !api->pmu_enabled() &&
-        !calendar.has_task_timing &&
+    if ((has_idle_tail || calendar.has_full_wave_direct_wait) && layout.profiling_level == 0 && dump_offset == 0 &&
+        !api->pmu_enabled() && !calendar.has_task_timing &&
         std::none_of(range_inputs.begin(), range_inputs.end(), [](const auto &input) { return input.sample; })) {
-        runtime->dev.scheduler_bootstrap.calendar_worker_limits =
-            calendar.range_worker_end[0] | (calendar.range_worker_end[1] << 16);
+        if (has_idle_tail) {
+            runtime->dev.scheduler_bootstrap.calendar_worker_limits =
+                calendar.range_worker_end[0] | (calendar.range_worker_end[1] << 16);
+        } else if (range_inputs.size() == 1 && graph_plan.invocation_count == 0 &&
+                   calendar_events[0].status && std::strcmp(calendar_events[0].status, "HIT") == 0) {
+            runtime->dev.scheduler_bootstrap.calendar_worker_limits = CALENDAR_DIRECT_PACED_FULL_WAVE;
+        }
     }
     if (api != nullptr) api->record_scheduler_runtime_mode(SCHEDULER_RUNTIME_MODE_CALENDAR);
     runtime->add_pending_metadata(

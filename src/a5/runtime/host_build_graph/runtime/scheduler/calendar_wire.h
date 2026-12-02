@@ -33,6 +33,9 @@
 
 namespace simpler::percounter {
 
+// Empty-worker bounds are unnecessary when a verified full MIX wave uses every worker.
+// Neither 16-bit half of a real A5 worker bound can equal 65535.
+inline constexpr uint32_t CALENDAR_DIRECT_PACED_FULL_WAVE = UINT32_MAX;
 inline constexpr uint32_t CALENDAR_NO_JOIN = UINT32_MAX;
 inline constexpr uint32_t CALENDAR_NO_INPUT_OWNER = UINT32_MAX;
 inline constexpr uint32_t CALENDAR_COUNT_MASK = 0x00ff'ffff;

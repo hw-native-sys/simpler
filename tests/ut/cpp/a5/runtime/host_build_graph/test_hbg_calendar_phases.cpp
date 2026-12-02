@@ -50,6 +50,7 @@ TEST(CalendarPhases, PeerDiamondPreservesBothOriginalJoinWaits) {
     const std::vector<RangeCalendarInput> inputs{{&phases[0], plan, false}};
     RangeCalendarImage image;
     ASSERT_TRUE(build_range_calendar(inputs, {}, tasks.size(), clusters, &image));
+    EXPECT_FALSE(image.has_full_wave_direct_wait);
     // The diamond uses AIC0/1 and the first two Vector workers.
     EXPECT_EQ(image.range_worker_end[0], 2U);
     EXPECT_EQ(image.range_worker_end[1], clusters + 2U);
@@ -287,6 +288,7 @@ TEST(CalendarPhases, NarrowMixUsesTheDirectCounterOnlyForItsSoleFullMixSuccessor
             ASSERT_TRUE(build_static_calendar(phases[0].tasks, clusters, {}, plan.get()));
             RangeCalendarImage image;
             ASSERT_TRUE(build_range_calendar({{&phases[0], plan, false}}, {}, tasks.size(), clusters, &image));
+            EXPECT_EQ(image.has_full_wave_direct_wait, !second_consumer);
             if (second_consumer) {
                 EXPECT_GT(image.peer_spmd_edges, 0U);
                 EXPECT_GE(image.peer_spmd_wait_rows, clusters - 1);

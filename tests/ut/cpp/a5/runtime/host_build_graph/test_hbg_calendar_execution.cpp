@@ -582,6 +582,49 @@ TEST_F(CalendarDeferTest, SinglePeerWaitRequiresItsBoundCompletionEvenWithAMatch
     EXPECT_EQ(control.lane_error, static_cast<uint64_t>(SchedulerGraphResult::INVALID_ARGUMENTS));
 }
 
+TEST_F(CalendarDeferTest, DirectSingleInputWaitPreservesDeferredCompletionAndExit) {
+    static_assert(!profile_compiled);
+    seal(sample);
+    write_reg(RegId::DATA_MAIN_BASE, 2);
+    lifecycle = AICORE_LIFECYCLE_EXIT_BIT;
+    EXPECT_FALSE((percounter_wait_paced_inputs<1, false, false, false, true>(producer, &wait, 0, 0)));
+    EXPECT_EQ(done, defer_bit);
+    EXPECT_EQ(control.lane_error, 0U);
+
+    lifecycle = 0;
+    signal = 1;
+    ASSERT_TRUE((percounter_wait_paced_inputs<1, false, false, false, true>(producer, &wait, 0, 0)));
+    EXPECT_EQ(done, defer_bit | 1U);
+    EXPECT_EQ(control.async_settled, 1U);
+}
+
+TEST_F(CalendarDeferTest, SustainedDirectSingleInputWaitObservesAnotherLaneError) {
+    static_assert(!profile_compiled);
+    const CalendarWait pending{reinterpret_cast<uint64_t>(&done) | CALENDAR_WAIT_NOTIFY, 1};
+    const auto failure = static_cast<uint64_t>(SchedulerGraphResult::INVALID_ARGUMENTS);
+    std::thread other([&] {
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        __atomic_store_n(&control.lane_error, failure, __ATOMIC_RELEASE);
+    });
+    EXPECT_FALSE((percounter_wait_paced_inputs<1, false, false, false, true>(producer, &pending, 0, 0)));
+    other.join();
+    EXPECT_EQ(done, 0U);
+    EXPECT_EQ(control.lane_error, failure);
+}
+
+TEST_F(CalendarDeferTest, DirectWaitChecksDueExitWhenDeferredInputBecomesReady) {
+    static_assert(!profile_compiled);
+    seal(sample);
+    // Its first probe settles the registered group and returns PENDING. The second
+    // probe sees the real credit, before a fourth-retry check could observe EXIT.
+    signal = 1;
+    lifecycle = AICORE_LIFECYCLE_EXIT_BIT;
+    producer.last_exit_poll = get_sys_cnt_aicore() - PERCOUNTER_EXIT_POLL_CYCLES;
+    EXPECT_FALSE((percounter_wait_paced_inputs<1, false, false, false, true>(producer, &wait, 0, 0)));
+    EXPECT_EQ(done, defer_bit | 1U);
+    EXPECT_EQ(control.async_settled, 1U);
+}
+
 TEST_F(CalendarDeferTest, PeerReturnHintDoesNotReplaceDeferredCompletion) {
     seal(sample);
     write_reg(RegId::DATA_MAIN_BASE, 2);
