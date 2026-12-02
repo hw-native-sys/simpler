@@ -30,7 +30,7 @@ pytestmark = [
         pytest.param("host_build_graph", marks=pytest.mark.runtime("host_build_graph")),
         pytest.param(
             "tensormap_and_ringbuffer",
-            marks=[pytest.mark.runtime("tensormap_and_ringbuffer"), pytest.mark.manual(["a2a3", "a5"])],
+            marks=[pytest.mark.runtime("tensormap_and_ringbuffer"), pytest.mark.manual(["a2a3"])],
         ),
     ],
 )

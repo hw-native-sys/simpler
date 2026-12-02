@@ -58,6 +58,7 @@ public:
     volatile int32_t accepted = 0;
     uint64_t epoch = 0;
     bool tmr;
+    int device;
     void *input = nullptr;
     aclrtContext owner = nullptr;
 
@@ -78,7 +79,7 @@ public:
             // The finite-budget fixture reserves one fixed heap below its total budget.
             config.runtime_env.ring_heap[0] = 64ULL << 20;
         }
-        const int device = std::atoi(argv[1]);
+        device = std::atoi(argv[1]);
         check(aclInit(nullptr), "acl-init");
         check(aclrtSetDevice(device), "set-device");
         check(aclrtCreateContext(&owner, device), "caller-context");
@@ -224,6 +225,7 @@ public:
         check(aclrtFree(input), "free-input");
         check(aclrtDestroyStream(caller), "destroy-stream");
         check(aclrtDestroyContext(owner), "destroy-context");
+        check(aclrtResetDevice(device), "reset-device");
         check(aclFinalize(), "acl-finalize");
     }
 };

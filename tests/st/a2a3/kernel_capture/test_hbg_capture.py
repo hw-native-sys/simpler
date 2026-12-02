@@ -29,7 +29,10 @@ from simpler_setup.elf_parser import extract_text_section
 from simpler_setup.kernel_compiler import KernelCompiler
 from simpler_setup.pto_isa import ensure_pto_isa_root
 from simpler_setup.runtime_builder import RuntimeBuilder
-from tests.st.a2a3.kernel_capture.prepare_probes import probe_inputs
+
+if __name__ != "__main__":
+    # Pytest uses prepared inputs. The standalone CLI calls build_probe directly.
+    from tests.st.a2a3.kernel_capture.prepare_probes import probe_inputs
 
 _ROOT = Path(__file__).resolve().parents[4]
 _NATIVE = Path(__file__).with_name("native")
@@ -389,8 +392,10 @@ def test_hbg_retained_models_publish_pmu_samples(tmp_path, request, replay):
             assert max(Counter(row["task_id"] for row in captured["records"]).values()) >= rounds
 
 
-@pytest.mark.manual(["a2a3", "a5"])
-@pytest.mark.parametrize("replay", [0, 1], ids=["zero", "interleaved-models"])
+@pytest.mark.manual(["a2a3"])
+@pytest.mark.parametrize(
+    "replay", [pytest.param(0, marks=pytest.mark.manual(["a5"])), 1], ids=["zero", "interleaved-models"]
+)
 @pytest.mark.platforms(["a2a3", "a5"])
 def test_hbg_retained_models_publish_swimlane_observations(tmp_path, request, replay):
     import sys  # noqa: PLC0415
