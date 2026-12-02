@@ -19,7 +19,8 @@ four AIV blocks start as one resident cohort. Each block handles two distinct
 output rows, using URMA reads from the same peer. Two blocks fetch
 the repeated row index into separate destinations. A dependent consumer checks
 all eight URMA results, so early task completion or missing block output fails
-verification. Each resident AIV block keeps its URMA sender binding.
+verification. For each read, PTO-ISA selects the queue group of the executing
+AIV from the domain workspace.
 
 Pytest checks the Host–Device connection of both selected devices. It skips
 the four Host-source URMA cases when either device connects to the Host over
