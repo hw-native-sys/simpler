@@ -87,6 +87,7 @@ struct HostBodyTask {
     bool has_predicate;
     std::array<int32_t, PLATFORM_CORES_PER_BLOCKDIM> kernel_ids{};
     int32_t timing_slot{TASK_TIMING_SLOT_NONE};
+    CalendarArgumentPrefetch prefetch{};
 };
 
 struct HostGraphTemplate {

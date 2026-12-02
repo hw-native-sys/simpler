@@ -748,9 +748,13 @@ inline bool build_range_calendar(
                      physical_task(producer, phase, body_base), 0}
                 );
             }
-            const uint32_t extra_offset = emit_execution_extra(
-                image, {global, phase.task_ids[task], shell, 0, 0}, peer_tasks.empty() ? nullptr : &peer_tasks[task]
-            );
+            const CalendarExecutionExtra extra{
+                global, phase.task_ids[task],
+                shell,  0,
+                0,      graph == nullptr ? CalendarArgumentPrefetch{} : graph->tasks[phase.task_ids[task]].prefetch
+            };
+            const uint32_t extra_offset =
+                emit_execution_extra(image, extra, peer_tasks.empty() ? nullptr : &peer_tasks[task]);
             if (extra_offset == 0) return false;
             image.extras.push_back({extra_offset, global, shell});
             CalendarDispatchPatch patch{};
@@ -1031,7 +1035,10 @@ inline bool bind_range_calendar(
     for (const auto &patch : image.extras) {
         auto extra = image.load<CalendarExecutionExtra>(patch.offset);
         if (patch.shell >= 0) extra.shell_add_cmd = range_add_command(counters[patch.shell]);
-        else extra.predicate_address = counters[patch.global_task].predicate_address;
+        else {
+            extra.predicate_address = counters[patch.global_task].predicate_address;
+            extra.prefetch = counters[patch.global_task].prefetch;
+        }
         image.store(patch.offset, extra);
     }
     for (const auto &tail : image.tails) {
