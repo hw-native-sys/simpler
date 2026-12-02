@@ -1714,7 +1714,37 @@ inline __aicore__ bool percounter_terminal_poll(const LaneConfig &cfg, Percounte
     return percounter_async_tick(cfg, state, &settled);
 }
 
-inline __aicore__ bool percounter_terminal_wait(const LaneConfig &cfg, PercounterLaneState *state, uint32_t task) {
+struct TerminalLookahead {
+    uint32_t attempted{UINT32_MAX};
+    uint32_t prepared{UINT32_MAX};
+    PercounterTaskMetadata metadata{};
+    PercounterTask task{};
+};
+
+inline __aicore__ void
+percounter_terminal_prepare_next(const LaneConfig &cfg, uint32_t phase, TerminalLookahead *cache) {
+    const uint32_t next = phase + 1;
+    if (cache->attempted == next || next >= cfg.control->terminal.step_count || cfg.has_predicates) return;
+    cache->attempted = next;
+    const uint32_t id = cfg.control->terminal.steps[next];
+    if (id >= cfg.table_task_count) return;
+    const auto metadata = percounter_metadata(cfg, id);
+    if (metadata.sync_index != PERCOUNTER_NO_SYNC) return;
+    const bool full_mix = metadata.active_mask == 7 && metadata.block_num == cfg.cluster_count;
+    const bool singleton_aiv =
+        metadata.active_mask == 2 && metadata.block_num == 1 && cfg.cluster_lane == 1 && cfg.cluster_index == 0;
+    if (!full_mix && !singleton_aiv) return;
+    const uint32_t role = metadata.active_mask == 7 ? cfg.cluster_lane : 1;
+    if (!percounter_resolve(cfg, id, &cache->task)) return;
+    cache->task.function_address = percounter_gm_read(cfg.counters[id].function_addresses[role]);
+    if (cache->task.function_address == 0) return;
+    cache->metadata = metadata;
+    cache->prepared = next;
+}
+
+inline __aicore__ bool percounter_terminal_wait(
+    const LaneConfig &cfg, PercounterLaneState *state, uint32_t task, uint32_t phase, TerminalLookahead *cache
+) {
     auto &counter = cfg.counters[task];
     const uint64_t address = percounter_completion_address(cfg, task);
     const uint64_t threshold = counter.completion_notify_target;
@@ -1723,15 +1753,18 @@ inline __aicore__ bool percounter_terminal_wait(const LaneConfig &cfg, Percounte
         uint64_t target = threshold;
         if (percounter_probe_completion(0, &pending, &target)) return true;
         if (!percounter_terminal_poll(cfg, state, iteration)) return false;
+        if (iteration == 0) percounter_terminal_prepare_next(cfg, phase, cache);
     }
 }
 
 inline __aicore__ bool percounter_run_terminal(const LaneConfig &cfg, PercounterLaneState *state) {
     const auto *plan = &cfg.control->terminal;
+    TerminalLookahead ahead;
     for (uint32_t phase = 0; phase < plan->step_count; ++phase) {
         if (percounter_should_stop(cfg)) return false;
         const uint32_t id = plan->steps[phase];
-        const auto metadata = percounter_metadata(cfg, id);
+        const bool cached = ahead.prepared == phase;
+        const auto metadata = cached ? ahead.metadata : percounter_metadata(cfg, id);
         const bool mix = metadata.active_mask == 7;
         const uint32_t blocks = metadata.block_num;
         const bool singleton = !mix && blocks == 1;
@@ -1751,7 +1784,13 @@ inline __aicore__ bool percounter_run_terminal(const LaneConfig &cfg, Percounter
         if (!mix || cfg.cluster_lane == 1)
             percounter_record_task_event(cfg, PercounterTaskEventKind::Claim, entry, claim_time, claim_time);
         PercounterTask task;
-        if (!percounter_resolve_dispatch(cfg, id, 1U << role, &task) || task.function_address == 0) {
+        if (cached) {
+            task = ahead.task;
+#if defined(__CCE_AICORE__)
+            percounter_prefetch_arguments(task.arguments_address, cfg.counters[id]);
+#endif
+        }
+        if ((!cached && !percounter_resolve_dispatch(cfg, id, 1U << role, &task)) || task.function_address == 0) {
             percounter_fail(cfg, SchedulerGraphResult::INVALID_CALLABLE, id, role);
             return false;
         }
@@ -1779,8 +1818,8 @@ inline __aicore__ bool percounter_run_terminal(const LaneConfig &cfg, Percounter
             }
             if (phase == 0) {
                 for (uint32_t i = 0; i < plan->prerequisite_count; ++i)
-                    if (!percounter_terminal_wait(cfg, state, plan->prerequisites[i])) return false;
-            } else if (!percounter_terminal_wait(cfg, state, plan->steps[phase - 1])) {
+                    if (!percounter_terminal_wait(cfg, state, plan->prerequisites[i], phase, &ahead)) return false;
+            } else if (!percounter_terminal_wait(cfg, state, plan->steps[phase - 1], phase, &ahead)) {
                 return false;
             }
             if (sync) {
@@ -1790,8 +1829,10 @@ inline __aicore__ bool percounter_run_terminal(const LaneConfig &cfg, Percounter
             }
             percounter_ssbuf_store_release(&grant, uint32_t{1});
         } else {
-            for (uint32_t iteration = 0; percounter_ssbuf_load_field(&grant) == 0; ++iteration)
+            for (uint32_t iteration = 0; percounter_ssbuf_load_field(&grant) == 0; ++iteration) {
                 if (!percounter_terminal_poll(cfg, state, iteration)) return false;
+                if (iteration == 0) percounter_terminal_prepare_next(cfg, phase, &ahead);
+            }
             percounter_memory_barrier();
         }
         percounter_record_task_event(cfg, PercounterTaskEventKind::Ready, entry, percounter_task_event_clock(cfg));
