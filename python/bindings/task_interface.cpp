@@ -617,17 +617,28 @@ public:
         if (!worker_chip_orch_comm::valid_wait_cmp(cmp)) {
             throw std::invalid_argument("region counter wait comparison is invalid");
         }
-        auto deadline = std::chrono::steady_clock::now() + std::chrono::nanoseconds(timeout_ns);
+        auto start = std::chrono::steady_clock::now();
+        auto deadline = start + std::chrono::nanoseconds(timeout_ns);
+        const char *fast_env = std::getenv("SIMPLER_SPSC_FAST_PATH");
+        const bool fast_poll = fast_env != nullptr && fast_env[0] == '1';
+        auto spin_until = start + std::chrono::milliseconds(5);
         while (true) {
             int32_t observed = load_counter(offset);
             bool matched = worker_chip_orch_comm::compare_counter(observed, operand, cmp);
             if (matched) {
                 return std::make_tuple(kWaitStatusOk, kWaitErrorNone, observed, true, std::string{});
             }
-            if (std::chrono::steady_clock::now() >= deadline) {
+            auto now = std::chrono::steady_clock::now();
+            if (now >= deadline) {
                 return std::make_tuple(
                     kWaitStatusTimeout, kWaitErrorSignalTimeout, observed, false, std::string{"SIGNAL_WAIT timed out"}
                 );
+            }
+            if (fast_poll && now < spin_until) {
+                if (profile == RegionMappingProfile::SimPosixShm) {
+                    std::this_thread::yield();
+                }
+                continue;
             }
             std::this_thread::sleep_for(std::chrono::nanoseconds(kWaitPollIntervalNs));
         }

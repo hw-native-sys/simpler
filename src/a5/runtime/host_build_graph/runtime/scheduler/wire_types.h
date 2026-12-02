@@ -43,9 +43,13 @@ struct PercounterMixSignal {
     volatile uint32_t release[PLATFORM_CORES_PER_BLOCKDIM];
 };
 
+inline constexpr size_t kPercounterSsbufMixStateBytes =
+    sizeof(PercounterMixSignal) + sizeof(uint32_t) * PLATFORM_CORES_PER_BLOCKDIM;
+
 struct alignas(64) PercounterSsbufRegion {
     PercounterMixSignal mix;
-    uint8_t reserved[PERCOUNTER_CONTEXT_SSBUF_OFFSET - PERCOUNTER_SSBUF_REGION_OFFSET - sizeof(PercounterMixSignal)];
+    volatile uint32_t resident_mix_done[PLATFORM_CORES_PER_BLOCKDIM];
+    uint8_t reserved[PERCOUNTER_CONTEXT_SSBUF_OFFSET - PERCOUNTER_SSBUF_REGION_OFFSET - kPercounterSsbufMixStateBytes];
     PercounterInvocationContextSlot contexts[PLATFORM_CORES_PER_BLOCKDIM];
 };
 static_assert(sizeof(PercounterSsbufRegion) <= PERCOUNTER_SSBUF_REGION_SIZE);
@@ -182,6 +186,36 @@ inline __aicore__ int32_t percounter_order_block_num(uint64_t entry) {
     return static_cast<int32_t>((entry >> PERCOUNTER_ORDER_BLOCK_NUM_SHIFT) & PERCOUNTER_ORDER_BLOCK_MASK);
 }
 
+inline constexpr size_t kResidentMqBindingScalarCount = 10;
+inline constexpr uint64_t kResidentStepPatchMagic = 0x50434D5150415443ULL;  // "PCMQPATC"
+
+// Optional input payload header sent from L3 to L2 over the SPSC MQ in resident percounter mode.
+// If an input DATA message starts with `magic == kResidentStepPatchMagic`, AICPU optionally patches
+// `copy_bytes` following this header into `dst_gm_addr` before waking resident AICores, and after
+// execution optionally copies `d2h_bytes` from `src_d2h_addr` into the output message after ResidentStepAck.
+struct alignas(64) ResidentStepPatchHeader {
+    uint64_t magic;
+    uint64_t step_id;
+    uint64_t dst_gm_addr;
+    uint64_t copy_bytes;
+    uint64_t src_d2h_addr;
+    uint64_t d2h_bytes;
+    uint64_t reserved[2];
+};
+static_assert(sizeof(ResidentStepPatchHeader) == 64);
+
+// Output payload header published from L2 to L3 over the SPSC MQ after each resident iteration.
+struct alignas(64) ResidentStepAck {
+    uint64_t step_id;
+    int64_t status;
+    uint64_t aicpu_reset_cycles;
+    uint64_t aicore_exec_cycles;
+    uint64_t total_step_cycles;
+    uint64_t iteration;
+    uint64_t reserved[2];
+};
+static_assert(sizeof(ResidentStepAck) == 64);
+
 struct alignas(128) PercounterControl {
     uint64_t task_count;
     // Top-level sinks: the tasks no task in the table consumes. Every task
@@ -231,6 +265,12 @@ struct alignas(128) PercounterControl {
     uint64_t task_timing_offset;  // Optional task-timing tail with one private row per lane.
     // The host upload clears these before either processor starts, including on replay.
     alignas(64) uint32_t rejected_exit[PLATFORM_MAX_CORES];
+    // Optional persistent L3-L2 SPSC message queue mode.
+    // resident_mq_enabled == 0 preserves single-shot percounter behavior unchanged.
+    alignas(128) uint64_t resident_mq_enabled;
+    uint64_t resident_mq_scalars[kResidentMqBindingScalarCount];
+    // Incremented by every AICore lane upon finishing one resident step and parking at the gate.
+    alignas(128) uint64_t resident_step_done;
 };
 static_assert(
     offsetof(PercounterControl, async_registered) % 128 == 0,

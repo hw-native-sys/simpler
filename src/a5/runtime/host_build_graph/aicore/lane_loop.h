@@ -391,6 +391,30 @@ inline __aicore__ void percounter_clear_mix_signal() {
     percounter_memory_barrier();
 }
 
+inline __aicore__ void percounter_init_resident_mix_done() {
+    auto *ssbuf = percounter_ssbuf_region(platform_ssbuf_hardware_base_address());
+    for (uint32_t lane = 0; lane < PLATFORM_CORES_PER_BLOCKDIM; ++lane) {
+        percounter_ssbuf_store_field(&ssbuf->resident_mix_done[lane], uint32_t{0});
+    }
+    percounter_memory_barrier();
+}
+
+inline __aicore__ void percounter_reset_resident_mix(int32_t lane, uint32_t epoch, __gm__ volatile uint32_t &gate) {
+    auto *ssbuf = percounter_ssbuf_region(platform_ssbuf_hardware_base_address());
+    if (lane != 1) {
+        percounter_ssbuf_store_release(&ssbuf->resident_mix_done[lane], epoch);
+        return;
+    }
+    for (uint32_t peer = 0; peer < PLATFORM_CORES_PER_BLOCKDIM; ++peer) {
+        if (peer == 1) continue;
+        while (percounter_ssbuf_load_acquire(&ssbuf->resident_mix_done[peer]) < epoch) {
+            if ((percounter_soc_sram_read(gate) & AICORE_LIFECYCLE_EXIT_BIT) != 0) return;
+            SPIN_WAIT_HINT();
+        }
+    }
+    percounter_clear_mix_signal();
+}
+
 #include "calendar_args_dump.h"
 #include "calendar_loop.h"
 
@@ -542,7 +566,7 @@ enum class PercounterAdmission { Start, Retire, Rejected };
 
 inline __aicore__ PercounterAdmission percounter_wait_for_admission(
     __gm__ PercounterControl *control, int block_idx, __gm__ uint32_t *request, __gm__ volatile uint32_t &lifecycle,
-    uint32_t previous
+    uint32_t previous, bool resident_mode = false, uint32_t *out_signal = nullptr
 ) {
     // A worker that first samples the already-published EXIT has no later
     // transition to wait for. The launch-cleared slot disambiguates a retained EXIT.
@@ -559,9 +583,12 @@ inline __aicore__ PercounterAdmission percounter_wait_for_admission(
                 return request != nullptr && percounter_ack_rejected_exit(*request, signal) ?
                            PercounterAdmission::Rejected :
                            PercounterAdmission::Retire;
-            if (control != nullptr && !timed_out) return PercounterAdmission::Start;
+            if (control != nullptr && !timed_out) {
+                if (out_signal != nullptr) *out_signal = signal;
+                return PercounterAdmission::Start;
+            }
         }
-        if (control != nullptr && !timed_out &&
+        if (!resident_mode && control != nullptr && !timed_out &&
             scheduler_watchdog_expired(ready_wait_start, get_sys_cnt_aicore(), timeout_cycles)) {
             percounter_gm_compare_exchange(
                 control->lane_error, uint64_t{0}, static_cast<uint64_t>(SchedulerGraphResult::TIMEOUT)
@@ -578,7 +605,9 @@ inline __aicore__ PercounterAdmission percounter_wait_for_admission(
  * A percounter AICore, from its report to the COND nonce acknowledgement.
  *
  * The lane samples the lifecycle generation before reporting, waits for START,
- * executes its ranges and acknowledges the AICPU's EXIT.
+ * executes its ranges and acknowledges the AICPU's EXIT. In resident L3-L2 MQ
+ * mode, each completed step signals resident_step_done and loops back to wait
+ * for the next generation START or EXIT.
  */
 inline __aicore__ void percounter_aicore_execute(__gm__ Runtime *runtime, int block_idx, CoreType core_type) {
     __gm__ Handshake *handshake =
@@ -603,16 +632,32 @@ inline __aicore__ void percounter_aicore_execute(__gm__ Runtime *runtime, int bl
     set_atomic_none();
 #endif
     PercounterLaneBinding binding{};
+    int32_t clusters = 0;
+    bool resident_mode = false;
+    bool requires_mix_init = false;
+    int32_t resident_cluster_lane = -1;
     if (valid_control) {
-        const int32_t clusters = runtime->dev.worker_count / PLATFORM_CORES_PER_BLOCKDIM;
+        clusters = runtime->dev.worker_count / PLATFORM_CORES_PER_BLOCKDIM;
         percounter_observe_data_cache(reinterpret_cast<__gm__ void *>(control));
         binding = percounter_prepare_lane_binding(control, block_idx, static_cast<uint32_t>(clusters));
+        requires_mix_init = percounter_gm_read(control->requires_mix_init) != 0;
+        resident_mode = percounter_gm_read(control->resident_mq_enabled) != 0;
         const int32_t vector_rank = block_idx - clusters;
         // START follows discovery of every lane. The V0 report includes the
         // completion of this cluster's SSBUF initialization.
         if (core_type == CoreType::AIV && vector_rank >= 0 && vector_rank % PLATFORM_AIV_CORES_PER_BLOCKDIM == 0 &&
-            percounter_gm_read(control->requires_mix_init) != 0)
+            requires_mix_init) {
             percounter_clear_mix_signal();
+            if (resident_mode) percounter_init_resident_mix_done();
+        }
+        if (resident_mode && requires_mix_init) {
+            SchedulerClusterCoordinate coord{-1, -1};
+            if (scheduler_cluster_coordinate_from_worker(
+                    block_idx, core_type == CoreType::AIC, clusters, PLATFORM_AIV_CORES_PER_BLOCKDIM, &coord
+                )) {
+                resident_cluster_lane = coord.cluster_lane;
+            }
+        }
     }
 
     const uint64_t report_epoch = get_aicore_report_epoch();
@@ -635,26 +680,56 @@ inline __aicore__ void percounter_aicore_execute(__gm__ Runtime *runtime, int bl
 
     // The rejection slots are available even when the calendar control is malformed.
     auto *requests = reinterpret_cast<__gm__ uint32_t *>(runtime->dev.scheduler_bootstrap.rejected_exit_address);
-    const auto admission = percounter_wait_for_admission(
-        valid_control ? control : nullptr, block_idx, requests == nullptr ? nullptr : requests + block_idx, *lifecycle,
-        previous
-    );
-    if (admission == PercounterAdmission::Rejected) return;
-    if (admission == PercounterAdmission::Start) {
+    uint32_t observed_gen = previous;
+    uint32_t resident_step_epoch = 0;
+    for (;;) {
+        uint32_t started_signal = observed_gen;
+        const auto admission = percounter_wait_for_admission(
+            valid_control ? control : nullptr, block_idx, requests == nullptr ? nullptr : requests + block_idx,
+            *lifecycle, observed_gen, resident_mode, &started_signal
+        );
+        if (admission == PercounterAdmission::Rejected) return;
+        if (admission == PercounterAdmission::Retire) break;
+        // admission == PercounterAdmission::Start
         percounter_observe_data_cache(reinterpret_cast<__gm__ void *>(control));
+        if (resident_mode && resident_step_epoch > 0) {
+#if defined(__CCE_AICORE__)
+            set_atomic_none();
+#endif
+            const uint64_t run_epoch = percounter_gm_read(control->async_run_epoch);
+            if (run_epoch != binding.run_epoch) {
+                binding.group = percounter_init_async_record(
+                    control, block_idx, binding.group_offset, binding.entries_offset, run_epoch,
+                    static_cast<uint32_t>(clusters)
+                );
+                binding.run_epoch = run_epoch;
+            }
+        }
         write_reg(RegId::COND, AICORE_IDLE_VALUE);
         const auto work_window = run_percounter_lane(control, block_idx, core_type, lifecycle, binding);
         handshake->work_start_cycle = work_window.start_cycle;
         handshake->work_end_cycle = work_window.end_cycle;
         dcci(handshake, SINGLE_CACHE_LINE, CACHELINE_OUT);
         dsb((mem_dsb_t)0);
-        // A finished lane can be idle for most of the run. Space its SRAM reads
-        // so retired lanes do not consume the active workers' notification bandwidth.
-        while ((percounter_soc_sram_read(*lifecycle) & AICORE_LIFECYCLE_EXIT_BIT) == 0) {
-            const uint64_t poll_start = get_sys_cnt_aicore();
-            while (get_sys_cnt_aicore() - poll_start < PERCOUNTER_EXIT_POLL_CYCLES)
-                SPIN_WAIT_HINT();
+        if (!resident_mode) {
+            // A finished lane can be idle for most of the run. Space its SRAM reads
+            // so retired lanes do not consume the active workers' notification bandwidth.
+            while ((percounter_soc_sram_read(*lifecycle) & AICORE_LIFECYCLE_EXIT_BIT) == 0) {
+                const uint64_t poll_start = get_sys_cnt_aicore();
+                while (get_sys_cnt_aicore() - poll_start < PERCOUNTER_EXIT_POLL_CYCLES)
+                    SPIN_WAIT_HINT();
+            }
+            break;
         }
+        ++resident_step_epoch;
+        if (requires_mix_init && resident_cluster_lane >= 0) {
+            percounter_reset_resident_mix(resident_cluster_lane, resident_step_epoch, *lifecycle);
+        }
+        // Resident MQ mode: signal AICPU that this lane finished the step cleanly and
+        // is returning to the admission gate for the next generation START or EXIT.
+        percounter_gm_fetch_add(control->resident_step_done, uint64_t{1});
+        percounter_memory_barrier();
+        observed_gen = started_signal;
     }
     OUT_OF_ORDER_STORE_BARRIER();
     acknowledge_aicore_cond_nonce_and_wait(

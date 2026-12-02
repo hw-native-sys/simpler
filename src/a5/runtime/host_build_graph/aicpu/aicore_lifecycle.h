@@ -28,6 +28,11 @@ public:
     int32_t validate_discovery();
     int32_t initialize_pmu(Runtime *runtime);
     void publish_lifecycle_start() const;
+    void advance_lifecycle_start() {
+        if (lifecycle_notify_ != nullptr) {
+            lifecycle_start_ = (lifecycle_start_ + 2U) & AICORE_LIFECYCLE_GENERATION_MASK;
+        }
+    }
     int32_t release_partition(Runtime *runtime, int32_t thread_idx, bool start_execution);
     void signal_shutdown_partition(int32_t thread_idx);
     int32_t finish_shutdown_partition(int32_t thread_idx, Runtime *runtime);

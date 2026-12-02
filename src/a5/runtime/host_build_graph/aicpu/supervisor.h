@@ -22,14 +22,24 @@
 #include <atomic>
 #include <cinttypes>
 #include <cstdint>
+#include <cstring>
 
 #include "aicore_lifecycle.h"
 #include "aicore_scheduler_error.h"
 #include "aicpu/cache_maintenance.h"
 #include "aicpu/device_time.h"
 #include "aicpu/platform_regs.h"
+#include "aicpu/region_instance_view.h"
 #include "common/memory_barrier.h"
 #include "common/platform_config.h"
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wformat-truncation"
+#endif
+#include "common/region_template.h"
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
 #include "common/unified_log.h"
 #include "host_build_graph/runtime_status.h"
 #include "host_build_graph/shared_memory.h"
@@ -55,6 +65,13 @@ inline PercounterControl *percounter_control(Runtime *runtime) {
     const uint64_t address = runtime->dev.scheduler_bootstrap.worker_context_base;
     if (address == 0 || address % alignof(PercounterControl) != 0) return nullptr;
     return reinterpret_cast<PercounterControl *>(address);
+}
+
+inline bool percounter_resident_mq_enabled(Runtime *runtime) {
+    PercounterControl *control = percounter_control(runtime);
+    if (control == nullptr) return false;
+    cache_invalidate_range(&control->resident_mq_enabled, sizeof(control->resident_mq_enabled));
+    return control->resident_mq_enabled != 0;
 }
 
 inline const uint64_t *percounter_calendar_slots(const CalendarRangeHeader &calendar) {
@@ -380,5 +397,242 @@ inline int32_t percounter_supervise(
     const int32_t rc = runtime_status_from_error_code(header->sched_error_code.load(std::memory_order_acquire));
     return rc != 0 ? rc : -1;
 }
+
+inline uint64_t percounter_resident_mq_now_ns() {
+    return sys_cnt_ticks_to_ns(device_time_now_ticks(), device_time_frequency_hz());
+}
+
+inline bool percounter_reset_for_resident_iteration(
+    PercounterControl *control, AicoreLifecycle &lifecycle, uint64_t previous_async_registered
+) {
+    if (control == nullptr) return false;
+    control->resident_step_done = 0;
+    control->async_registered = 0;
+    control->async_settled = 0;
+    control->async_run_epoch += 1;
+    control->lane_error = 0;
+    control->lane_error_claim = 0;
+    control->lane_error_task = 0;
+    control->lane_error_detail = 0;
+
+    if (previous_async_registered != 0 && control->counters_offset != 0 && control->table_task_count != 0) {
+        auto *counters = scheduler_state_at<PercounterCounter>(control, control->counters_offset);
+        for (uint64_t i = 0; i < control->table_task_count; ++i) {
+            counters[i].calendar_defer_head = 0;
+        }
+        cache_flush_range(counters, static_cast<size_t>(control->table_task_count) * sizeof(*counters));
+    }
+
+    const uint64_t cal_offset = control->calendar_offset;
+    if (cal_offset < sizeof(*control) || cal_offset > control->image_bytes) return false;
+    auto *calendar = scheduler_state_at<CalendarRangeHeader>(control, cal_offset);
+    percounter_reset_calendar_notifications(*calendar);
+    if (calendar->peer_endpoints_offset != 0) {
+        const uint64_t cal_bytes = control->image_bytes - cal_offset;
+        const int32_t clusters = static_cast<int32_t>(control->cluster_count);
+        if (!percounter_bind_peer_endpoints(*calendar, cal_bytes, clusters, lifecycle)) {
+            LOG_ERROR("A5 percounter resident MQ: failed to re-bind peer DMB endpoints");
+            return false;
+        }
+    }
+    cache_flush_range(control, sizeof(*control));
+    wmb();
+    return true;
+}
+
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wformat-truncation"
+#endif
+template <typename ServiceArgsDump>
+inline int32_t percounter_run_resident_mq_loop(
+    Runtime *runtime, AicoreLifecycle &lifecycle, uint64_t timeout_cycles, int32_t aicpu_thread_count,
+    int32_t thread_idx, ServiceArgsDump service_args_dump
+) {
+    PercounterControl *control = percounter_control(runtime);
+    if (control == nullptr || runtime->get_gm_sm_ptr() == nullptr) {
+        LOG_ERROR("A5 percounter resident MQ: missing control block");
+        return -1;
+    }
+    cache_invalidate_range(control, sizeof(*control));
+    spsc_queue::SpscQueueEndpointBinding binding{};
+    if (!spsc_queue::decode_endpoint_binding(control->resident_mq_scalars, kResidentMqBindingScalarCount, &binding)) {
+        LOG_ERROR("A5 percounter resident MQ: invalid SPSC queue binding");
+        return -SIMPLER_ERROR_INVALID_ARGS;
+    }
+
+    RegionInstanceView view(
+        RegionPartLocalSpan{binding.payload_base, binding.payload_bytes},
+        RegionPartLocalSpan{binding.counter_base, binding.counter_bytes}
+    );
+    spsc_queue::MonotonicClock clock{&percounter_resident_mq_now_ns};
+    spsc_queue::SpscQueueEndpoint<RegionInstanceView, 1> queue(binding, view, clock);
+    if (!queue.live()) {
+        LOG_ERROR("A5 percounter resident MQ: queue init failed: %s", queue.error().message);
+        return -SIMPLER_ERROR_INVALID_ARGS;
+    }
+
+    const uint64_t expected_cores = static_cast<uint64_t>(runtime->get_worker_count());
+    const uint64_t idle_slice_ns = 1000000000ULL;  // 1s slice so peer abort / watchdog stays responsive
+    const uint64_t max_idle_ns =
+        timeout_cycles > 0 ? sys_cnt_ticks_to_ns(timeout_cycles, PLATFORM_PROF_SYS_CNT_FREQ) : 20000000000ULL;
+    const uint64_t output_reserve_timeout_ns = 5000000000ULL;
+
+    uint64_t iteration = 0;
+    uint64_t previous_async_registered = 0;
+    LOG_INFO(
+        "A5 percounter resident MQ: loop ready (workers=%" PRIu64 ", depth=%" PRIu64 ")", expected_cores, binding.depth
+    );
+
+    while (true) {
+        spsc_queue::SpscQueueInputHandle input{};
+        const uint64_t idle_begin_ns = percounter_resident_mq_now_ns();
+        bool got_input = false;
+        while (!got_input) {
+            if (queue.input().peek(idle_slice_ns, input)) {
+                got_input = true;
+                break;
+            }
+            const auto err_kind = queue.error().kind;
+            if (err_kind == spsc_queue::SpscQueueErrorKind::NONE && queue.live()) {
+                if (percounter_resident_mq_now_ns() - idle_begin_ns < max_idle_ns) {
+                    continue;
+                }
+            }
+            LOG_ERROR(
+                "A5 percounter resident MQ: input peek failed kind=%u msg=%s", static_cast<unsigned>(err_kind),
+                queue.error().message
+            );
+            return -SIMPLER_ERROR_SCHEDULER_TIMEOUT;
+        }
+
+        if (input.opcode == spsc_queue::SpscQueueOpcode::STOP) {
+            if (!queue.input().release(input)) {
+                LOG_ERROR("A5 percounter resident MQ: failed to release STOP handle: %s", queue.error().message);
+                return -1;
+            }
+            LOG_INFO("A5 percounter resident MQ: received STOP after %" PRIu64 " iteration(s)", iteration);
+            return 0;
+        }
+        if (input.opcode != spsc_queue::SpscQueueOpcode::DATA) {
+            LOG_ERROR("A5 percounter resident MQ: unexpected opcode %" PRIu64, static_cast<uint64_t>(input.opcode));
+            return -SIMPLER_ERROR_INVALID_ARGS;
+        }
+
+        const uint64_t t_step_begin = get_sys_cnt_aicpu();
+        ++iteration;
+
+        uint64_t step_id = iteration;
+        uint64_t src_d2h_addr = 0;
+        uint64_t d2h_bytes = 0;
+        if (input.payload_nbytes >= sizeof(ResidentStepPatchHeader)) {
+            ResidentStepPatchHeader patch{};
+            const auto *payload_ptr =
+                reinterpret_cast<const uint8_t *>(static_cast<uintptr_t>(input.payload.local_addr));
+            std::memcpy(&patch, payload_ptr, sizeof(patch));
+            if (patch.magic == kResidentStepPatchMagic) {
+                step_id = patch.step_id;
+                src_d2h_addr = patch.src_d2h_addr;
+                d2h_bytes = patch.d2h_bytes;
+                if (patch.copy_bytes > input.payload_nbytes - sizeof(ResidentStepPatchHeader)) {
+                    LOG_ERROR(
+                        "A5 percounter resident MQ: patch copy_bytes=%" PRIu64 " exceeds payload=%" PRIu64,
+                        patch.copy_bytes, input.payload_nbytes
+                    );
+                    (void)queue.input().release(input);
+                    return -SIMPLER_ERROR_INVALID_ARGS;
+                }
+                if (patch.dst_gm_addr != 0 && patch.copy_bytes > 0) {
+                    const auto copy_size = static_cast<size_t>(patch.copy_bytes);
+                    auto *dst = reinterpret_cast<void *>(static_cast<uintptr_t>(patch.dst_gm_addr));
+                    std::memcpy(dst, payload_ptr + sizeof(ResidentStepPatchHeader), copy_size);
+                    cache_flush_range(dst, copy_size);
+                }
+            }
+        }
+
+        const uint64_t t_reset_begin = get_sys_cnt_aicpu();
+        if (iteration == 1) {
+            control->resident_step_done = 0;
+            cache_flush_range(&control->resident_step_done, sizeof(control->resident_step_done));
+            wmb();
+        } else {
+            if (!percounter_reset_for_resident_iteration(control, lifecycle, previous_async_registered)) {
+                (void)queue.input().release(input);
+                return -1;
+            }
+            lifecycle.advance_lifecycle_start();
+        }
+
+        const uint64_t t_exec_begin = get_sys_cnt_aicpu();
+        lifecycle.publish_lifecycle_start();
+
+        int32_t step_rc =
+            percounter_supervise(runtime, timeout_cycles, aicpu_thread_count, thread_idx, service_args_dump);
+        cache_invalidate_range(&control->async_registered, sizeof(control->async_registered));
+        previous_async_registered = control->async_registered;
+
+        // Wait until every AICore lane has exited run_percounter_lane and parked at the next gate.
+        const uint64_t barrier_start = get_sys_cnt_aicpu();
+        while (true) {
+            cache_invalidate_range(&control->resident_step_done, sizeof(control->resident_step_done));
+            if (__atomic_load_n(&control->resident_step_done, __ATOMIC_ACQUIRE) >= expected_cores) {
+                break;
+            }
+            if (scheduler_watchdog_expired(barrier_start, get_sys_cnt_aicpu(), timeout_cycles)) {
+                LOG_ERROR(
+                    "A5 percounter resident MQ: inter-step barrier timeout iter=%" PRIu64 " done=%" PRIu64 "/%" PRIu64,
+                    iteration, control->resident_step_done, expected_cores
+                );
+                if (step_rc == 0) step_rc = -SIMPLER_ERROR_SCHEDULER_TIMEOUT;
+                break;
+            }
+            SPIN_WAIT_HINT();
+        }
+        const uint64_t t_exec_end = get_sys_cnt_aicpu();
+
+        const uint64_t out_nbytes = sizeof(ResidentStepAck) + (step_rc == 0 ? d2h_bytes : 0);
+        spsc_queue::SpscQueueOutputReservation out_res{};
+        if (!queue.output().reserve(out_nbytes, output_reserve_timeout_ns, out_res)) {
+            LOG_ERROR("A5 percounter resident MQ: output reserve failed: %s", queue.error().message);
+            (void)queue.input().release(input);
+            return step_rc != 0 ? step_rc : -1;
+        }
+        auto *out_ptr = reinterpret_cast<uint8_t *>(static_cast<uintptr_t>(out_res.payload.local_addr));
+        ResidentStepAck ack{};
+        ack.step_id = step_id;
+        ack.status = static_cast<int64_t>(step_rc);
+        ack.aicpu_reset_cycles = t_exec_begin - t_reset_begin;
+        ack.aicore_exec_cycles = t_exec_end - t_exec_begin;
+        ack.total_step_cycles = t_exec_end - t_step_begin;
+        ack.iteration = iteration;
+        std::memcpy(out_ptr, &ack, sizeof(ack));
+        if (step_rc == 0 && src_d2h_addr != 0 && d2h_bytes > 0) {
+            const auto *src = reinterpret_cast<const void *>(static_cast<uintptr_t>(src_d2h_addr));
+            cache_invalidate_range(src, static_cast<size_t>(d2h_bytes));
+            rmb();
+            std::memcpy(out_ptr + sizeof(ResidentStepAck), src, static_cast<size_t>(d2h_bytes));
+        }
+        cache_flush_range(out_ptr, static_cast<size_t>(out_nbytes));
+        wmb();
+
+        const auto out_opcode = step_rc == 0 ? spsc_queue::SpscQueueOpcode::DATA : spsc_queue::SpscQueueOpcode::ERROR;
+        if (!queue.output().publish(out_res, out_opcode)) {
+            LOG_ERROR("A5 percounter resident MQ: output publish failed: %s", queue.error().message);
+            (void)queue.input().release(input);
+            return step_rc != 0 ? step_rc : -1;
+        }
+        if (!queue.input().release(input)) {
+            LOG_ERROR("A5 percounter resident MQ: input release failed: %s", queue.error().message);
+            return step_rc != 0 ? step_rc : -1;
+        }
+        if (step_rc != 0) {
+            return step_rc;
+        }
+    }
+}
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC diagnostic pop
+#endif
 
 }  // namespace simpler::percounter

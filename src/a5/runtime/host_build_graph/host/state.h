@@ -182,12 +182,18 @@ inline bool validate_graph_config_structures(
     return true;
 }
 
+struct ResidentMqConfig {
+    bool enabled{false};
+    uint64_t scalars[kResidentMqBindingScalarCount]{};
+};
+
 // The caller has validated task shape, kernel IDs and predicate metadata.
 inline bool publish_calendar_state(
     Runtime *runtime, const HostApi *api, SharedMemoryHandle &host_sm_handle, int32_t total_tasks,
     const std::vector<SchedulerTaskMetadata> &task_metadata, const std::vector<int64_t> &inline_completed_task_ids,
     const std::map<int32_t, simpler::hbg::GraphCalendarHint> &calendar_hints,
-    const sm_layout::SegmentOffsets &device_segments, const void *uploaded_sm
+    const sm_layout::SegmentOffsets &device_segments, const void *uploaded_sm,
+    const ResidentMqConfig *resident_mq = nullptr
 ) {
     if (total_tasks < 0) return false;
     const bool enable_peer_hints = std::strcmp(get_platform(), "a5") == 0;
@@ -542,6 +548,11 @@ inline bool publish_calendar_state(
         auto *control = region_at<PercounterControl>(host_base, layout.control_offset);
         control->calendar_offset = calendar_offset - layout.control_offset;
         control->image_bytes = allocation_size;
+        if (resident_mq != nullptr && resident_mq->enabled) {
+            control->resident_mq_enabled = 1;
+            std::memcpy(control->resident_mq_scalars, resident_mq->scalars, sizeof(control->resident_mq_scalars));
+            control->resident_step_done = 0;
+        }
         if (dump_offset != 0) {
             control->args_dump_offset = dump_offset - layout.control_offset;
             auto *host_dump = region_at<std::byte>(host_base, dump_offset);

@@ -34,6 +34,7 @@
  *     outlives the run and is freed once at Worker finalization.
  */
 
+#include "common/region_template.h"
 #include "host/scheduler_notification_address.h"
 #include "host/scheduler_notifications.h"
 
@@ -706,7 +707,8 @@ void release_scheduler_state(Runtime *runtime) {
 bool create_scheduler_state(
     Runtime *runtime, const HostApi *api, SharedMemoryHandle &host_sm_handle, int32_t total_tasks,
     uint64_t task_window_size, const GraphCalendarHints &calendar_hints,
-    const sm_layout::SegmentOffsets &device_segments, void *uploaded_sm
+    const sm_layout::SegmentOffsets &device_segments, void *uploaded_sm,
+    const simpler::percounter::ResidentMqConfig *resident_mq
 ) {
     release_scheduler_state(runtime);
     if (total_tasks < 0 || task_window_size == 0 || static_cast<uint64_t>(total_tasks) > task_window_size) {
@@ -832,12 +834,13 @@ bool create_scheduler_state(
     if (classified + inline_completed_task_refs.size() != static_cast<uint64_t>(total_tasks)) return false;
     return simpler::percounter::publish_calendar_state(
         runtime, api, host_sm_handle, total_tasks, task_metadata, inline_completed_task_refs, calendar_hints,
-        device_segments, uploaded_sm
+        device_segments, uploaded_sm, resident_mq
     );
 }
 
 struct HostPreparePlan : RetainedHostPrepareState {
     GraphCalendarHints calendar_hints;
+    simpler::percounter::ResidentMqConfig resident_mq;
 };
 
 int32_t commit_host_plan(Runtime *runtime, const HostApi *api, HostPreparePlan &plan) {
@@ -926,7 +929,8 @@ int32_t commit_host_plan(Runtime *runtime, const HostApi *api, HostPreparePlan &
     );
     always_assert(compacted == image_bytes);
     if (!create_scheduler_state(
-            runtime, api, host_sm_handle, total_tasks, task_capacity, plan.calendar_hints, device_segments, upload_base
+            runtime, api, host_sm_handle, total_tasks, task_capacity, plan.calendar_hints, device_segments, upload_base,
+            &plan.resident_mq
         ))
         return PTO_RUNTIME_ERR_INTERNAL;
 
@@ -1573,7 +1577,33 @@ extern "C" int bind_callable_to_runtime_impl(
         always_assert(t.buffer.addr < HEAP_VIRTUAL_BASE && "an argument slice reaches into the virtual heap window");
         device_args.add_tensor(t);
     }
-    for (int i = 0; i < scalar_count; i++) {
+    simpler::percounter::ResidentMqConfig resident_mq{};
+    int effective_scalar_count = scalar_count;
+    constexpr size_t kMqScalars = spsc_queue::kSpscQueueEndpointBindingScalarCount;
+    if (scalar_count >= static_cast<int>(kMqScalars)) {
+        uint64_t tail_scalars[kMqScalars]{};
+        const int base_idx = scalar_count - static_cast<int>(kMqScalars);
+        for (size_t i = 0; i < kMqScalars; ++i) {
+            tail_scalars[i] = orch_args->scalar(base_idx + static_cast<int>(i));
+        }
+        spsc_queue::SpscQueueEndpointBinding decoded{};
+        if (spsc_queue::decode_endpoint_binding(tail_scalars, kMqScalars, &decoded)) {
+            spsc_queue::SpscQueueLayout mq_layout{};
+            const auto &d = decoded;
+            if (spsc_queue::SpscQueueLayout::create(d.depth, d.input_arena_bytes, d.output_arena_bytes, &mq_layout) &&
+                d.payload_bytes == mq_layout.payload_bytes && d.counter_bytes == mq_layout.counter_bytes) {
+                resident_mq.enabled = true;
+                std::memcpy(resident_mq.scalars, tail_scalars, sizeof(resident_mq.scalars));
+                effective_scalar_count = base_idx;
+                LOG_INFO(
+                    "A5 percounter: enabled resident L3-L2 MQ mode (depth=%" PRIu64 " in_arena=%" PRIu64
+                    " out_arena=%" PRIu64 " tx=%" PRIu64 ")",
+                    d.depth, d.input_arena_bytes, d.output_arena_bytes, d.transaction_id
+                );
+            }
+        }
+    }
+    for (int i = 0; i < effective_scalar_count; i++) {
         device_args.add_scalar(orch_args->scalar(i));
     }
     {
@@ -1584,6 +1614,7 @@ extern "C" int bind_callable_to_runtime_impl(
 
     const uint64_t sm_size = SharedMemoryHandle::calculate_size(task_capacity);
     auto plan = std::make_shared<HostPreparePlan>();
+    plan->resident_mq = resident_mq;
     plan->staging_bytes = required_temp_bytes == 0 ? 0 : required_temp_bytes + RetainedTempBump::kAlignment - 1;
     size_t staging_capacity = 0;
     api->get_retained_temp_buffer(&plan->staging_backing, &staging_capacity);
