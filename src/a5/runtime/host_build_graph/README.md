@@ -1,7 +1,7 @@
 # A5 Host Build Graph calendar scheduler
 
 The Host places each kernel block and role on an AICore and uploads a calendar
-for each physical lane. A lane executes its rows in order. Ordinary tasks and
+for each physical lane. A lane normally executes its rows in order. Ordinary tasks and
 Graph invocations can appear in the same submission. The Host partitions the
 outer DAG by dependency and uses a separate range for each Graph body.
 
@@ -155,13 +155,30 @@ and advancing the SQ tail, CQ tail and CQ doorbell. A later target may retire
 first. When the earlier observer finds its target already reached, it leaves
 the queue counters in place and publishes its own completion credit.
 
+A deferred GET may depend on a notifier assigned to the same AIV as its blocked consumer.
+If that lane has work behind a row with predecessors, the Host keeps all DAG inputs in
+the phase. The lane first checks the earliest unfinished row. While an async completion
+remains outstanding, it can run a later row once its inputs are ready. Each lane tracks
+which rows have retired. A Graph body publishes all its bindings before the scan starts.
+
+A collective can publish the notification. Each scanning lane reports once when its
+inputs for that collective are ready. Once all members have reported, the calendar
+checks the participating lanes under one lock. If every member slot is free, it
+reserves them all, releases the lock, then grants each lane its row. After
+preparing its arguments, each member records arrival in its own slot. The first
+member checks all arrivals and releases each lane to start its kernel. A ready
+notifier can therefore run before a consumer waiting for its signal. MIX groups
+the active roles of each block. With
+sync-start, the group spans the whole launch. The phase exit waits for its sinks.
+
 For an independent multi-block consumer with multiple predecessors, the Host
 can assign the dependency checks to distinct consumer lanes. Each assigned lane
 must be able to reach the consumer's wait without relying on other consumer rows
 to execute. A lane with multiple assignments visits its pending predecessors
 in turn. Each completed predecessor contributes once to a shared SoC SRAM
 counter. The rest of the consumer lanes only wait for that counter. MIX and
-synchronized SPMD retain their per-block entry protocol and dependency checks.
+sync-start use group reservations on scanning lanes and the existing rendezvous
+on fixed-order lanes.
 
 The Host can omit a wait when the calendar proves that the lane has already
 observed the required completion, including through a retained dependency.

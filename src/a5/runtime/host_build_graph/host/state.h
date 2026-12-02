@@ -405,7 +405,7 @@ inline bool publish_calendar_state(
         }
         if (!build_range_calendar(
                 range_inputs, graph_plan, static_cast<uint32_t>(task_count), cluster_count, &calendar,
-                api->pmu_enabled() ? task_metadata.data() : nullptr, enable_peer_hints
+                api->pmu_enabled() ? task_metadata.data() : nullptr, enable_peer_hints, !api->urma.domains.empty()
             )) {
             LOG_ERROR("A5 calendar: could not plan execution ranges or completion counters");
             return false;

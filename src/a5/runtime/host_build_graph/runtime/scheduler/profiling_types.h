@@ -191,12 +191,13 @@ enum class PercounterTaskEventKind : uint32_t {
     PeerDmbMovChanged,
     PeerPeriodicReady,
     PeerInitialCountProof,
+    ReadyRowScan,
 };
 
 struct PercounterTaskEvent {
     uint64_t cycles;
     uint64_t entry;
-    uint64_t detail;  // For RowBegin, the Ready timestamp or zero if the row never became ready.
+    uint64_t detail;  // RowBegin holds the Ready timestamp (zero until ready); ReadyRowScan holds its start cycle.
     PercounterTaskEventKind kind;
     uint32_t previous_poll_delta;  // MOV samples only; UINT32_MAX when no previous poll is available.
 };

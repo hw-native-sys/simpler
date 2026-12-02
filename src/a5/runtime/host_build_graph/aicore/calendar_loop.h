@@ -1033,7 +1033,209 @@ __attribute__((noinline, cold)) __aicore__ CalendarDispatchDecision percounter_d
     return skip_kernel ? CalendarDispatchDecision::Skip : CalendarDispatchDecision::Run;
 }
 
-inline __aicore__ bool percounter_calendar_execute_range(
+// The reservation validates the immutable member table before changing any lane's choice.
+inline __aicore__ void percounter_calendar_publish_choices(
+    const __gm__ uint8_t *image, const __gm__ CalendarCollectiveMember *members, uint32_t count,
+    CalendarChoiceStage stage
+) {
+    for (uint32_t i = 0; i < count; ++i) {
+        auto *choice = reinterpret_cast<__gm__ volatile uint64_t *>(
+            const_cast<__gm__ uint8_t *>(image) + members[i].choice_offset
+        );
+        percounter_gm_store(*choice, calendar_collective_choice(members[i].row, stage));
+    }
+}
+
+inline __aicore__ bool percounter_calendar_offer_collective(
+    const __gm__ uint8_t *image, uint64_t bytes, __gm__ volatile uint64_t &lock, __gm__ CalendarCollective &collective
+) {
+    if (percounter_gm_fetch_add(collective.inputs_remaining, uint64_t{0}) != 0 ||
+        percounter_gm_fetch_add(collective.stage, uint64_t{0}) != CALENDAR_COLLECTIVE_OPEN)
+        return true;
+    const uint32_t count = collective.member_count;
+    const auto *members =
+        percounter_calendar_table<CalendarCollectiveMember>(image, bytes, collective.members_offset, count);
+    if (members == nullptr || count == 0 || count > SCHEDULER_WORKER_CAPACITY) return false;
+    if (percounter_gm_compare_exchange(lock, uint64_t{0}, uint64_t{1}) != 0) return true;
+    percounter_memory_barrier();
+
+    // Only this lock can claim a free lane. Each member keeps its slot occupied until local retirement.
+    bool available = percounter_gm_fetch_add(collective.stage, uint64_t{0}) == CALENDAR_COLLECTIVE_OPEN;
+    bool valid = true;
+    for (uint32_t i = 0; available && i < count; ++i) {
+        auto *choice = const_cast<__gm__ uint64_t *>(
+            percounter_calendar_table<uint64_t>(image, bytes, members[i].choice_offset, 1)
+        );
+        if (choice == nullptr || members[i].row == 0) {
+            valid = false;
+            break;
+        }
+        if (percounter_gm_fetch_add(*choice, uint64_t{0}) != 0) {
+            available = false;
+            break;
+        }
+    }
+    if (valid && available) {
+        percounter_gm_store(collective.stage, CALENDAR_COLLECTIVE_RESERVED);
+        percounter_calendar_publish_choices(image, members, count, CalendarChoiceStage::Reserved);
+        percounter_memory_barrier();
+    }
+    percounter_gm_store(lock, uint64_t{0});
+    if (valid && available) {
+        // Other groups see occupied lanes. Members can start preparing after this lock is released.
+        percounter_memory_barrier();
+        percounter_calendar_publish_choices(image, members, count, CalendarChoiceStage::Granted);
+        percounter_memory_barrier();
+    }
+    return valid;
+}
+
+inline __aicore__ bool percounter_calendar_next_ready_row(
+    const LaneConfig &cfg, const __gm__ CalendarExecutionRow *rows, const __gm__ uint8_t *binding,
+    const __gm__ uint8_t *image, uint64_t bytes, __gm__ volatile CalendarRowProgress *progress, uint32_t first,
+    uint32_t count, uint32_t &next, uint32_t &selected, __gm__ uint64_t *choice = nullptr,
+    __gm__ uint64_t *collective_lock = nullptr
+) {
+    bool failed = false;
+    const auto invalid = [&]() __aicore__ {
+        percounter_fail(cfg, SchedulerGraphResult::INVALID_ARGUMENTS);
+        failed = true;
+        return true;
+    };
+    const bool found = percounter_calendar_wait(cfg, [&]() __aicore__ {
+        if (choice != nullptr) {
+            const uint64_t reserved = percounter_gm_fetch_add(*choice, uint64_t{0});
+            if (reserved != 0) {
+                const uint32_t row = static_cast<uint32_t>(reserved);
+                if (row <= first || row > count) return invalid();
+                if (reserved == calendar_collective_choice(row, CalendarChoiceStage::Reserved)) return false;
+                if (reserved != calendar_collective_choice(row, CalendarChoiceStage::Granted) ||
+                    progress[row - 1].state != CalendarRowState::InputsReady ||
+                    progress[row - 1].collective_offset == 0)
+                    return invalid();
+                selected = row - 1;
+                return true;
+            }
+        }
+        for (uint32_t probe = 0; probe < count - first; ++probe) {
+            if (probe != 0 && probe % PERCOUNTER_SPIN_CHECK_INTERVAL == 0 && percounter_should_stop(cfg)) {
+                failed = true;
+                return true;
+            }
+            uint32_t i = first;
+            if (probe != 0) {
+                // Continue after the last candidate instead of revisiting the same retired prefix.
+                if (next <= first || next >= count) next = first + 1;
+                i = next++;
+            }
+            auto &state = progress[i];
+            if (state.state == CalendarRowState::Retired) continue;
+            const auto &row = rows[i];
+            const auto *dispatch = reinterpret_cast<const __gm__ CalendarDispatch *>(binding + row.dispatch_offset);
+            const auto *inputs = reinterpret_cast<const __gm__ CalendarWait *>(binding + dispatch->waits_offset);
+            while (state.next_input < row.wait_count) {
+                const auto &input = inputs[state.next_input];
+                uint64_t cursor = state.defer_cursor;
+                const auto status = percounter_calendar_poll_completion(cfg, input.read_cmd, input.target, &cursor);
+                if (status == CompletionPollState::FAILED) {
+                    failed = true;
+                    return true;
+                }
+                if (status == CompletionPollState::PENDING) {
+                    state.defer_cursor = cursor;
+                    break;
+                }
+                state.defer_cursor = 0;
+                state.next_input = state.next_input + 1;
+            }
+            bool ready = state.next_input == row.wait_count;
+            if (ready && state.collective_offset != 0) {
+                auto *collective = const_cast<__gm__ CalendarCollective *>(
+                    percounter_calendar_table<CalendarCollective>(image, bytes, state.collective_offset, 1)
+                );
+                if (collective == nullptr || choice == nullptr || collective_lock == nullptr) return invalid();
+                if (state.state == CalendarRowState::Waiting) {
+                    state.state = CalendarRowState::InputsReady;
+                    percounter_gm_fetch_add(collective->inputs_remaining, UINT64_MAX);
+                }
+                if (!percounter_calendar_offer_collective(image, bytes, *collective_lock, *collective))
+                    return invalid();
+                if (percounter_gm_fetch_add(*choice, uint64_t{0}) != 0) return false;
+                ready = false;
+            }
+            if (ready) {
+                if (choice != nullptr && percounter_gm_fetch_add(*choice, uint64_t{0}) != 0) return false;
+                selected = i;
+                return true;
+            }
+            // Preserve the assigned order unless a returned kernel still has an outstanding completion.
+            if (i == first &&
+                percounter_gm_read(cfg.control->async_registered) == percounter_gm_read(cfg.control->async_settled))
+                return false;
+        }
+        return false;
+    });
+    return found && !failed;
+}
+
+inline __aicore__ bool percounter_calendar_wait_collective(
+    const LaneConfig &cfg, const __gm__ uint8_t *image, uint64_t bytes, uint32_t offset, __gm__ uint64_t &choice,
+    uint32_t row
+) {
+    auto *collective =
+        const_cast<__gm__ CalendarCollective *>(percounter_calendar_table<CalendarCollective>(image, bytes, offset, 1));
+    const auto invalid = [&]() __aicore__ {
+        percounter_fail(cfg, SchedulerGraphResult::INVALID_ARGUMENTS);
+        return false;
+    };
+    if (collective == nullptr || row == 0) return invalid();
+    const uint32_t count = collective->member_count;
+    const auto *members =
+        percounter_calendar_table<CalendarCollectiveMember>(image, bytes, collective->members_offset, count);
+    if (members == nullptr || count == 0 || count > SCHEDULER_WORKER_CAPACITY) return invalid();
+    const auto *leader = percounter_calendar_table<uint64_t>(image, bytes, members[0].choice_offset, 1);
+    if (leader == nullptr) return invalid();
+    const uint32_t retry = percounter_calendar_retry_cycles(cfg, count, true);
+    // Each member publishes its own arrival after prepare. A waiter polls only its lane's word.
+    percounter_memory_barrier();
+    percounter_gm_store(choice, calendar_collective_choice(row, CalendarChoiceStage::Arrived));
+    if (leader == &choice) {
+        for (uint32_t i = 0; i < count; ++i) {
+            auto *peer = const_cast<__gm__ uint64_t *>(
+                percounter_calendar_table<uint64_t>(image, bytes, members[i].choice_offset, 1)
+            );
+            if (peer == nullptr || members[i].row == 0) return invalid();
+            const uint64_t arrived = calendar_collective_choice(members[i].row, CalendarChoiceStage::Arrived);
+            if (!percounter_calendar_wait(
+                    cfg,
+                    [&]() __aicore__ {
+                        return percounter_gm_fetch_add(*peer, uint64_t{0}) == arrived;
+                    },
+                    retry
+                ))
+                return false;
+        }
+        percounter_memory_barrier();
+        percounter_gm_store(collective->stage, CALENDAR_COLLECTIVE_RELEASED);
+        percounter_memory_barrier();
+        percounter_calendar_publish_choices(image, members, count, CalendarChoiceStage::Released);
+    } else {
+        const uint64_t released = calendar_collective_choice(row, CalendarChoiceStage::Released);
+        if (!percounter_calendar_wait(
+                cfg,
+                [&]() __aicore__ {
+                    return percounter_gm_fetch_add(choice, uint64_t{0}) == released;
+                },
+                retry
+            ))
+            return false;
+    }
+    percounter_memory_barrier();
+    return true;
+}
+
+template <bool ScanRows>
+inline __aicore__ bool percounter_calendar_execute_range_impl(
     const LaneConfig &cfg, const __gm__ uint8_t *image, uint64_t bytes, const __gm__ CalendarRange &range,
     uint32_t sample_offset, uint32_t worker_row_begin, uint32_t range_index, uint32_t worker
 ) {
@@ -1057,6 +1259,30 @@ inline __aicore__ bool percounter_calendar_execute_range(
         }
     }
     const __gm__ uint8_t *binding = image + binding_offset;
+    __gm__ volatile CalendarRowProgress *progress = nullptr;
+    __gm__ uint64_t *collective_choice = nullptr;
+    __gm__ uint64_t *collective_lock = nullptr;
+    if constexpr (ScanRows) {
+        progress = const_cast<__gm__ CalendarRowProgress *>(
+            percounter_calendar_table<CalendarRowProgress>(image, bytes, range.progress_offset, row_count)
+        );
+        if (progress == nullptr) {
+            percounter_fail(cfg, SchedulerGraphResult::INVALID_ARGUMENTS);
+            return false;
+        }
+        if (range.collective_choice_offset != 0 || range.collective_lock_offset != 0) {
+            collective_choice = const_cast<__gm__ uint64_t *>(
+                percounter_calendar_table<uint64_t>(image, bytes, range.collective_choice_offset, 1)
+            );
+            collective_lock = const_cast<__gm__ uint64_t *>(
+                percounter_calendar_table<uint64_t>(image, bytes, range.collective_lock_offset, 1)
+            );
+            if (collective_choice == nullptr || collective_lock == nullptr) {
+                percounter_fail(cfg, SchedulerGraphResult::INVALID_ARGUMENTS);
+                return false;
+            }
+        }
+    }
     __gm__ CalendarTiming *samples = nullptr;
     if (sample_offset != 0) {
         samples = const_cast<__gm__ CalendarTiming *>(
@@ -1089,7 +1315,24 @@ inline __aicore__ bool percounter_calendar_execute_range(
         );
 
     const bool profile_tasks = cfg.profile != nullptr || cfg.profile_buffer != nullptr;
-    for (uint32_t i = 0; i < row_count; ++i) {
+    uint32_t next_candidate = 0;
+    if constexpr (ScanRows) {
+        // A ready-row search may claim a collective before selecting its first row.
+        if (row_count != 0 && worker_row_begin == 0 && percounter_exit_signalled(cfg)) return false;
+    }
+    for (uint32_t first = 0; first < row_count;) {
+        uint32_t i = first;
+        if constexpr (ScanRows) {
+            const uint64_t scan_begin = percounter_task_event_clock(cfg);
+            if (!percounter_calendar_next_ready_row(
+                    cfg, rows, binding, image, bytes, progress, first, row_count, next_candidate, i, collective_choice,
+                    collective_lock
+                ))
+                return false;
+            percounter_record_task_event(
+                cfg, PercounterTaskEventKind::ReadyRowScan, range_key, percounter_task_event_clock(cfg), scan_begin
+            );
+        }
         const uint32_t worker_row = worker_row_begin + i;
         // Dependency waits and the supervisor can detect errors during lane startup.
         if ((worker_row % PERCOUNTER_SPIN_CHECK_INTERVAL) == 0 &&
@@ -1107,17 +1350,19 @@ inline __aicore__ bool percounter_calendar_execute_range(
                                ) :
                                nullptr;
         uint32_t lead = 0;
-        if (join != nullptr) {
-            lead = join->leader_lane;
-            const uint32_t lane = static_cast<uint32_t>(cfg.cluster_lane);
-            if (lead != lane) {
-                // Under Scalar tracing this publication is a child of ResolveRow.
-                if constexpr (profile_compiled) {
-                    if (cfg.scalar != nullptr) ++cfg.scalar->depth;
-                }
-                percounter_ssbuf_store_release(&cfg.ssbuf->mix.arrive[lane], sequence_base + join->arrive[lane]);
-                if constexpr (profile_compiled) {
-                    if (cfg.scalar != nullptr) --cfg.scalar->depth;
+        if constexpr (!ScanRows) {
+            if (join != nullptr) {
+                lead = join->leader_lane;
+                const uint32_t lane = static_cast<uint32_t>(cfg.cluster_lane);
+                if (lead != lane) {
+                    // Under Scalar tracing this publication is a child of ResolveRow.
+                    if constexpr (profile_compiled) {
+                        if (cfg.scalar != nullptr) ++cfg.scalar->depth;
+                    }
+                    percounter_ssbuf_store_release(&cfg.ssbuf->mix.arrive[lane], sequence_base + join->arrive[lane]);
+                    if constexpr (profile_compiled) {
+                        if (cfg.scalar != nullptr) --cfg.scalar->depth;
+                    }
                 }
             }
         }
@@ -1157,7 +1402,23 @@ inline __aicore__ bool percounter_calendar_execute_range(
             // Predicated rows bind only once their data-dependent predicate selects the kernel.
             return control_row || has_predicate || bind_call();
         };
-        if (peer != nullptr && peer->input_count != 0) {
+        const uint32_t collective_offset = ScanRows ? progress[i].collective_offset : 0;
+        if (collective_offset != 0) {
+            ProfileScope mix_scope(join != nullptr ? cfg.scalar : nullptr, ProfilePhase::MixRendezvous, entry);
+            if (!prepare()) return false;
+            // The reservation binds the barrier to this exact cohort. Static MIX ordinals are only monotonic
+            // in the fixed-order path.
+            if (!percounter_calendar_wait_collective(cfg, image, bytes, collective_offset, *collective_choice, i + 1))
+                return false;
+            inputs_ordered = true;  // Each member fences after observing its cohort's release.
+            percounter_record_task_event(
+                cfg,
+                join != nullptr && join->leader_lane != static_cast<uint32_t>(cfg.cluster_lane) ?
+                    PercounterTaskEventKind::MixReleaseObserved :
+                    PercounterTaskEventKind::InputsReady,
+                entry, percounter_task_event_clock(cfg)
+            );
+        } else if (peer != nullptr && peer->input_count != 0) {
             if (!prepare()) return false;
             if (!percounter_wait_peer_inputs(cfg, *peer, waits, row->wait_count, worker, entry)) return false;
             percounter_record_task_event(
@@ -1183,8 +1444,8 @@ inline __aicore__ bool percounter_calendar_execute_range(
                 cfg, PercounterTaskEventKind::InputsReady, entry, percounter_task_event_clock(cfg)
             );
         } else if (!percounter_calendar_enter(
-                       cfg, join, waits, row->wait_count, sequence_base, lead, blocks, sync, entry, flags, worker,
-                       prepare, inputs_ordered
+                       cfg, ScanRows ? nullptr : join, waits, ScanRows ? 0 : row->wait_count, sequence_base, lead,
+                       blocks, sync, entry, flags, worker, prepare, inputs_ordered
                    )) {
             return false;
         }
@@ -1274,6 +1535,18 @@ inline __aicore__ bool percounter_calendar_execute_range(
             cfg, PercounterTaskEventKind::LocalRetired, entry, percounter_task_event_clock(cfg)
         );
         percounter_commit_task_timing(cfg);
+        if constexpr (ScanRows) {
+            if (i != first) {
+                progress[i].state = CalendarRowState::Retired;
+            } else {
+                ++first;
+                while (first < row_count && progress[first].state == CalendarRowState::Retired)
+                    ++first;
+            }
+            if (collective_offset != 0) percounter_gm_store(*collective_choice, uint64_t{0});
+        } else {
+            ++first;
+        }
     }
 
     {
@@ -1283,6 +1556,23 @@ inline __aicore__ bool percounter_calendar_execute_range(
         percounter_calendar_add(range.tail_add_cmd);
     }
     return true;
+}
+
+inline __aicore__ bool percounter_calendar_execute_range(
+    const LaneConfig &cfg, const __gm__ uint8_t *image, uint64_t bytes, const __gm__ CalendarRange &range,
+    uint32_t sample_offset, uint32_t worker_row_begin, uint32_t range_index, uint32_t worker
+) {
+    if (range.progress_offset != 0)
+        return percounter_calendar_execute_range_impl<true>(
+            cfg, image, bytes, range, sample_offset, worker_row_begin, range_index, worker
+        );
+    if (range.collective_choice_offset != 0 || range.collective_lock_offset != 0) {
+        percounter_fail(cfg, SchedulerGraphResult::INVALID_ARGUMENTS);
+        return false;
+    }
+    return percounter_calendar_execute_range_impl<false>(
+        cfg, image, bytes, range, sample_offset, worker_row_begin, range_index, worker
+    );
 }
 
 inline __aicore__ void percounter_calendar_loop(const LaneConfig &cfg, uint64_t offset, uint64_t image_bytes) {
