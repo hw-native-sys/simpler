@@ -2,7 +2,7 @@
 
 WSE establishes its memory windows when the Worker initializes. The platform
 provides one local application window per Core, a shared sync SRAM window on
-each chip, and an optional chip-global memory window. Addresses and lengths belong to the
+each Device, and an optional global memory (GM) window. Addresses and lengths belong to the
 device context and stay valid until it closes.
 
 The simulation configures each Core's total SRAM capacity and runtime
@@ -13,8 +13,12 @@ A Core's block starts after the **full capacities** of preceding Cores.
 Applications query each window so their layouts also work on platforms that
 map the windows at different device addresses.
 
-The simulation spec sets the chip-global window capacity with
-`hardware.global_memory_bytes`. A zero capacity disables this window.
+Four consecutive Device IDs share one GM domain in a local L3 Worker.
+Devices 0–3 address domain 0, Devices 4–7 address domain 1, and so on.
+The grouping uses physical simulation Device IDs even when only a subset
+participates. The spec sets the capacity of **one domain** with
+`hardware.global_memory_bytes`. Zero disables its window. Each standalone L2
+Worker and each new L3 Worker initializes its own storage.
 Host copies can populate both local and global windows. Moving data from
 global memory to a Core during execution requires a separate transfer.
 
@@ -49,9 +53,22 @@ finally:
 ```
 
 `get_base_addr(coreid=0)` also selects local SRAM. The explicit form is
-`get_base_addr(memory="local", coreid=0)`. Global memory has chip scope and
-takes no Core ID. When global memory is disabled, querying it reports that
+`get_base_addr(memory="local", coreid=0)`. Global memory takes no Core ID. When global memory is disabled, querying it reports that
 the window is unavailable.
+
+At L3, query GM through each participating child. For a Worker configured
+with `device_ids=[0, 1]`, these addresses refer to the same bytes:
+
+```python
+kv_offset = 4096
+producer_kv = worker.get_base_addr(memory="global", worker_id=0) + kv_offset
+consumer_kv = worker.get_base_addr(memory="global", worker_id=1) + kv_offset
+```
+
+Build the producer's Tensor argument from `producer_kv` and the consumer's
+from `consumer_kv`. Each handle belongs to its child process. Order the
+consumer submission after producer completion when it needs the updated KV.
+For `device_ids=[3, 4]`, the same queries address independent domains.
 
 Address arithmetic and copy offsets are in bytes. A derived address retains
 its original window identity and available length. Copies must fit in that
@@ -141,8 +158,8 @@ In `cores`, compare each `runtime_used` with its `reserve`. The valid runtime
 address interval is `[runtime_base, runtime_base + reserve)`.
 The `sync_memory` entry gives the chip-wide base and capacity, application
 size, runtime offset and size, and each allocated calendar word's offset,
-width, initial value, target and role. `global_memory` gives the chip-global
-base and capacity. The simulator reserves
+width, initial value, target and role. `global_memory` gives the Device's mapped GM
+base and domain capacity. The simulator reserves
 virtual memory at init and the OS backs pages as they are touched. The
 committed-memory count describes modeled capacity, and `application_used`
 includes the whole registered local application window. Tracking written bytes
@@ -164,10 +181,10 @@ task placement changes.
 
 ## Trace application memory in wsesim
 
-The optional Linux AArch64 collector measures application memory in a run with
-one Worker and one submission. It resolves each executed CPU ELF operand against
+The optional Linux AArch64 collector measures application memory for a standalone
+Worker or the local Device children of one L3 Worker. It resolves each executed CPU ELF operand against
 the Worker's configured windows. An access to the issuing Core's SRAM is local,
-an access to another Core's SRAM is remote, and the chip's global window has
+an access to another Core's SRAM is remote, and the Device's GM window has
 its own category. Host copies are recorded after a successful transfer.
 
 Build the client with the DynamoRIO SDK. Start a workload with the capture
@@ -215,6 +232,27 @@ acceptance commands.
 python -m tests.st.wse.host_build_graph.memory_access.test_memory_access --verify-capture "$run_dir"
 python -m tests.st.wse.host_build_graph.memory_access.test_memory_access --verify-operations "$run_dir"
 ```
+
+For shared GM, capture both Devices in the same L3 run. This workload
+writes a KV page through Device 0 and reads it through Device 1:
+
+```bash
+run_dir=build/shared-gm-kv
+case_module=tests.st.wse.host_build_graph.shared_gm.test_shared_gm
+python -m simpler_setup.tools.wse.memory_capture --mode all \
+    --drrun "$DYNAMORIO_ROOT/bin64/drrun" \
+    --client build/wse-memory-client/libwse_memory_trace.so "$run_dir" -- \
+    "$VIRTUAL_ENV/bin/python" -m "$case_module" "$run_dir" --devices 0 1
+python -m simpler_setup.tools.wse.memory_report "$run_dir"
+python -m "$case_module" "$run_dir" --devices 0 1 --verify-report
+```
+
+Open `wse_memory_report.html` for each domain's capacity, declared objects
+and measured reads and writes per Device, Core and PE.
+`wse_gm_layout.json` contains the same figures. Declare the KV once with its
+`gm_domain_id`, offset and length. Capacity and occupied ranges are counted
+once per domain, while traffic includes each executed read or write.
+Repeat with `--devices 3 4` in a fresh directory to exercise independent domains.
 
 Use `--mode remote` for inter-Core reads and writes alone. Use `--mode all` to
 include local, global and Host traffic and see how storage was populated.

@@ -11,15 +11,21 @@
 #include "sram_storage.h"
 #include "hardware_defaults.h"
 #include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <limits>
+#include <system_error>
 #include <algorithm>
 #include <stdexcept>
 
 namespace wse {
 void SramStorage::Unmap::operator()(std::byte *p) const noexcept { munmap(p, bytes); }
 
-SramStorage::Mapping SramStorage::map(size_t bytes) {
+SramStorage::Mapping SramStorage::map(size_t bytes, int shared_fd) {
     if (!bytes) return {nullptr, Unmap{0}};
-    void *base = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    void *base = mmap(
+        nullptr, bytes, PROT_READ | PROT_WRITE, shared_fd < 0 ? MAP_PRIVATE | MAP_ANONYMOUS : MAP_SHARED, shared_fd, 0
+    );
     if (base == MAP_FAILED) throw std::bad_alloc();
     return {static_cast<std::byte *>(base), Unmap{bytes}};
 }
@@ -43,15 +49,38 @@ SramStorage::SramStorage() :
         DEFAULT_GLOBAL_MEMORY_BYTES > SIZE_MAX - total_bytes_ - DEFAULT_KERNEL_SYNC_BYTES - DEFAULT_CALENDAR_SYNC_BYTES)
         throw std::invalid_argument("invalid WSE chip memory capacities");
 }
+std::optional<std::pair<uint64_t, uint64_t>> SramStorage::global_memory_backing_id() const {
+    std::scoped_lock lock(mutex_);
+    return global_backing_id_;
+}
+
+void SramStorage::bind_global_memory(int fd, bool charge_capacity) {
+    std::scoped_lock lock(mutex_);
+    if (local_ || global_backing_id_) throw std::logic_error("WSE memory already initialized");
+    const uint64_t bytes = DEFAULT_GLOBAL_MEMORY_BYTES;
+    if (bytes > static_cast<uint64_t>(std::numeric_limits<off_t>::max()))
+        throw std::length_error("global memory exceeds file capacity");
+    struct stat info{};
+    if (fstat(fd, &info) != 0) throw std::system_error(errno, std::generic_category(), "stat global memory");
+    if (!S_ISREG(info.st_mode) || (info.st_size != 0 && static_cast<uint64_t>(info.st_size) != bytes))
+        throw std::invalid_argument("incompatible global memory backing");
+    // All participants load the same platform spec. Concurrent first attachments
+    // can extend the empty file to that same size without discarding peer data.
+    if (info.st_size == 0 && ftruncate(fd, static_cast<off_t>(bytes)) != 0)
+        throw std::system_error(errno, std::generic_category(), "size global memory");
+    global_ = map(bytes, fd);
+    global_backing_id_ = {info.st_dev, info.st_ino};
+    charge_global_capacity_ = charge_capacity;
+}
+
 void SramStorage::initialize() {
     std::scoped_lock lock(mutex_);
     if (local_) return;
     auto local = map(total_bytes_);
-    auto global = map(DEFAULT_GLOBAL_MEMORY_BYTES);
     auto sync = map((DEFAULT_KERNEL_SYNC_BYTES + DEFAULT_CALENDAR_SYNC_BYTES));
+    if (!global_) global_ = map(DEFAULT_GLOBAL_MEMORY_BYTES);
     sync_ = std::move(sync);
     local_ = std::move(local);
-    global_ = std::move(global);
 }
 MemoryWindow SramStorage::local_window_locked(uint32_t core) const {
     return {reinterpret_cast<uint64_t>(local_.get()) + starts_[core], capacities_[core] - reserves_[core]};
@@ -148,14 +177,16 @@ void SramStorage::reset_runtime_used() noexcept {
 }
 size_t SramStorage::committed_bytes() const {
     std::scoped_lock lock(mutex_);
-    return local_ ?
-               total_bytes_ + DEFAULT_GLOBAL_MEMORY_BYTES + (DEFAULT_KERNEL_SYNC_BYTES + DEFAULT_CALENDAR_SYNC_BYTES) :
-               0;
+    return local_ ? total_bytes_ + (charge_global_capacity_ ? DEFAULT_GLOBAL_MEMORY_BYTES : 0) +
+                        DEFAULT_KERNEL_SYNC_BYTES + DEFAULT_CALENDAR_SYNC_BYTES :
+                    0;
 }
 void SramStorage::clear() {
     std::scoped_lock lock(mutex_);
     sync_.reset();
     global_.reset();
+    global_backing_id_.reset();
+    charge_global_capacity_ = true;
     local_.reset();
     for (auto &used : runtime_used_)
         used = 0;

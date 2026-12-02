@@ -13,13 +13,17 @@
 #include <cstddef>
 #include <memory>
 #include <mutex>
+#include <optional>
+#include <utility>
 #include <vector>
 
 namespace wse {
-// Local SRAM belongs to each Core. Global memory and synchronization SRAM each belong to the chip.
+// Local SRAM belongs to each Core, sync SRAM to the device and global memory to its sharing domain.
 class SramStorage {
 public:
     SramStorage();
+    std::optional<std::pair<uint64_t, uint64_t>> global_memory_backing_id() const;
+    void bind_global_memory(int fd, bool charge_capacity);
     void initialize();
     MemoryWindow window(int32_t core) const;
     SramRegion sync_region() const;
@@ -41,7 +45,9 @@ private:
     };
     mutable std::mutex mutex_;
     using Mapping = std::unique_ptr<std::byte, Unmap>;
-    static Mapping map(size_t bytes);
+    static Mapping map(size_t bytes, int shared_fd = -1);
+    std::optional<std::pair<uint64_t, uint64_t>> global_backing_id_;
+    bool charge_global_capacity_{true};
     Mapping local_{nullptr, Unmap{0}}, global_{nullptr, Unmap{0}}, sync_{nullptr, Unmap{0}};
     std::vector<uint64_t> capacities_, reserves_, runtime_used_;
     std::vector<uint64_t> starts_;

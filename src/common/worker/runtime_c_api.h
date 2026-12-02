@@ -622,6 +622,10 @@ int device_memory_info_ctx(DeviceContextHandle ctx, DeviceMemoryInfo *info);
  */
 int get_fixed_memory_window_ctx(DeviceContextHandle ctx, int32_t core_id, uint64_t *base, uint64_t *bytes);
 
+/* Optional for a simulator with shared global windows. Borrow fd during this
+ * pre-init call and charge its capacity to one participant in the domain. */
+int bind_global_memory_ctx(DeviceContextHandle ctx, int fd, int charge_capacity);
+
 /**
  * Let the swimlane collector hold a run past its own boundary. Latched once at
  * device init.
