@@ -740,6 +740,8 @@ static bool build_runtime_image(
     }
     runtime_wire_arena_pointers(*host_arena, layout, rt);
     rt->prebuilt_layout = layout;
+    auto *bootstrap = runtime_arena_bootstrap(host_arena->base(), layout.offsets.off_runtime);
+    ::new (bootstrap) RuntimeArenaBootstrap{layout, reinterpret_cast<uint64_t>(ptrs.gm_heap), 1};
 
     *out_layout = layout;
     return true;

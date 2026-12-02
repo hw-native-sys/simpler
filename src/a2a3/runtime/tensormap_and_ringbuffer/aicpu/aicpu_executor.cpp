@@ -769,7 +769,20 @@ AicpuExecutor::run_orchestration(Runtime *runtime, int32_t thread_idx, EntryArgs
                 return -1;
             }
             runtime_arena_.attach(prebuilt_arena, DeviceArena::kDefaultBaseAlign);
-            rt = reinterpret_cast<RuntimeContext *>(static_cast<char *>(prebuilt_arena) + off_runtime);
+            auto *bootstrap = runtime_arena_bootstrap(prebuilt_arena, off_runtime);
+            cache_invalidate_range(bootstrap, sizeof(*bootstrap));
+            // The previous operator's fence excludes all arena users. Clear
+            // readiness before mutating the scratch and restore it only after
+            // successful teardown. An interrupted run retains the recipe.
+            const bool ready = bootstrap->begin();
+            cache_flush_range(&bootstrap->ready, sizeof(bootstrap->ready));
+            rt = ready ? reinterpret_cast<RuntimeContext *>(static_cast<char *>(prebuilt_arena) + off_runtime) :
+                         runtime_rebuild_prebuilt_arena(runtime_arena_, *bootstrap, sm_ptr);
+            if (rt == nullptr) {
+                LOG_ERROR("Thread %d: prebuilt arena recovery failed", thread_idx);
+                runtime_init_ready_.store(true, std::memory_order_release);
+                return -1;
+            }
 
             // Wire every arena-internal pointer field (host wrote host-mirror
             // addresses; we overwrite them with device addresses).
@@ -1131,6 +1144,12 @@ int32_t AicpuExecutor::run(Runtime *runtime, EntryArgsPreparation entry_args_pre
                 }
             }
             runtime_destroy(rt, runtime_arena_);
+            if (terminal_publisher_.snapshot_is_ok()) {
+                auto *bootstrap =
+                    runtime_arena_bootstrap(runtime->get_prebuilt_arena_base(), runtime->get_prebuilt_runtime_offset());
+                bootstrap->complete(true);
+                cache_invalidate_range(&bootstrap->ready, sizeof(bootstrap->ready));
+            }
             rt = nullptr;
         }
     });

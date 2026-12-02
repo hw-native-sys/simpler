@@ -26,16 +26,13 @@
 #include <atomic>
 #include <cstdint>
 #include <functional>
-#include <iostream>
-#include <map>
 #include <string>
-#include <unordered_map>
 
 #include "aicpu_topology_probe.h"
 #include "callable.h"
 #include "prepare_callable_common.h"
 #include "runtime_c_api.h"
-#include "host/run_stream_pair.h"
+#include "host/run_stream_pair_pool.h"
 #include "common/kernel_args.h"
 #include "common/memory_barrier.h"
 #include "common/chip_swimlane_profiling.h"
@@ -122,18 +119,18 @@ public:
     // hand back. launch_run() readies the pair under the execution claim.
     void mark_run_streams_stale() override { run_streams_.mark_stale(); }
 
-    // A joining run shares the pair with the run it is ordered behind, which is
-    // possible only while the pair needs no AICore replacement: the predecessor
-    // is executing on the stream a code publication marked stale, so readying it
-    // for the successor would have to destroy a stream with live work on it.
-    // Answering no here leaves that successor on the ordinary path instead of
-    // turning a fallback into a launch failure.
-    bool ready_to_join_launch() const override { return !run_streams_.aicore_replacement_pending(); }
+    // A Program successor takes its own pair. A shared/caller successor must
+    // still wait for a stale shared Core stream to be replaceable.
+    bool ready_to_join_launch() const override {
+        const auto &shared = run_streams_.shared_pair();
+        return (!execution_mode_latch().is_kernel() && shared.live_owner_count() == 0) ||
+               !shared.aicore_replacement_pending();
+    }
 
-    // The boundary markers are recorded on this pair's two streams, so the pair's own retirement
-    // is the condition for destroying them. `destroy_run_streams()` runs ahead of
-    // `finalize_common()` but keeps a handle whose destroy failed, and such a stream may still
-    // hold a queued record — so this answers from the handles rather than from that call's rc.
+    // Boundary markers may have been recorded on any owned pair. All pairs must
+    // retire before destroying the markers. `destroy_run_streams()` runs ahead of
+    // `finalize_common()` but keeps handles whose destroy failed, so this checks
+    // the handles rather than that call's rc.
     bool marker_recording_streams_retired() const override { return run_streams_.retired(); }
 
     // Map/unmap a device buffer into host address space via
@@ -269,12 +266,9 @@ private:
     // executor may poison the runner after a failed launch.
     std::atomic<bool> device_unusable_{false};
 
-    // One pair carries every run: the execution claim is exclusive, so runs
-    // reach the device one at a time and the stream orders them. Pipeline slots
-    // index resources that preparation mutates, and preparing a run writes
-    // nothing to a stream. Stream lifetimes live in RunStreamPair so
-    // publication and failed-destroy states are testable without a device.
-    RunStreamPair run_streams_{
+    // Early Program enqueue has an exclusive stream lease through semantic
+    // observation; the device event edge still orders each whole operator.
+    RunStreamPairPool run_streams_{
         [this](void **out) {
             return create_run_stream(out);
         },
@@ -291,7 +285,7 @@ protected:
         return staged;
     }
     void commit_arch_run_resources(ArchRunResourceStaging &&staged) noexcept override {
-        run_streams_.commit(std::move(staged.run_streams));
+        run_streams_.shared_pair().commit(std::move(staged.run_streams));
     }
     bool arch_run_resources_are_replaceable() const override { return run_streams_.grant_is_replaceable(); }
 
@@ -303,7 +297,7 @@ private:
     // unproven destroy fails, so finalize can reclaim it. A caller that never
     // submitted retires nothing: a prepared successor overlaps its
     // predecessor's execution and must not destroy the live pair.
-    int retire_run_aicore_stream(const void *owner, RunStreamPair::CompletionStatus completion_status);
+    int retire_run_aicore_stream(const PreparedExecution &owner, RunStreamPair::CompletionStatus completion_status);
     int destroy_run_streams();
 
     // Commit one of this device's AICore register-address tables on first use.

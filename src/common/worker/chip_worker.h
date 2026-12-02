@@ -11,7 +11,6 @@
 
 #pragma once
 
-#include <array>
 #include <atomic>
 #include <condition_variable>
 #include <cstddef>
@@ -796,6 +795,7 @@ private:
     decltype(&simpler_bind_peer_cancel) peer_cancel_fn_ = nullptr;
     SimplerNativeRunFn wait_run_fn_ = nullptr;
     SimplerNativeRunFn wait_run_completion_fn_ = nullptr;
+    decltype(&simpler_progress_run_observation) progress_run_observation_fn_ = nullptr;
     SimplerFinalizeRunFn finalize_run_fn_ = nullptr;
     SimplerNativeRunFn transfer_completed_run_fn_ = nullptr;
     ObserveFrameworkSubmissionsFn observe_framework_submissions_fn_ = nullptr;
@@ -1032,6 +1032,8 @@ private:
         bool pipeline_leased, NativeRunProvenance provenance, SimplerPrepareRunFn prepare
     );
     void submit_native_run_to_caller(const ChipWorkerNativeRun &run, void *caller_stream);
+    bool progress_native_run_observation(const ChipWorkerNativeRun &run);
+    bool poll_native_run_impl(const ChipWorkerNativeRun &run, bool observation_requested);
     void wait_native_run_completion(const ChipWorkerNativeRun &run);
     void cleanup_native_runs_noexcept() noexcept;
     std::exception_ptr stop_and_cleanup_native_runs();

@@ -33,12 +33,14 @@
 
 #include <array>
 #include <cstdint>
+#include <memory>
 #include <utility>
 #include <vector>
 
 #include "common/kernel_args.h"  // arch-specific KernelArgs layout
 #include "common/launch_entry_args.h"
 #include "host/memory_allocator.h"
+#include "host/runtime_image_storage.h"
 #include "host/runtime_launch_image.h"
 #include "host/runtime_launch_metadata.h"
 #include "runtime_c_api.h"
@@ -273,6 +275,7 @@ struct KernelArgsHelper {
         runtime_launch_bytes_(std::exchange(other.runtime_launch_bytes_, 0)),
         runtime_launch_image_(std::move(other.runtime_launch_image_)),
         execution_image_package_(std::move(other.execution_image_package_)),
+        execution_image_owner_(std::move(other.execution_image_owner_)),
         launch_payload_(nullptr),
         launch_payload_bytes_(std::exchange(other.launch_payload_bytes_, 0)) {
         // The payload points either into the slot's staging or at this object's
@@ -382,6 +385,7 @@ struct KernelArgsHelper {
         runtime_image_.clear();
         launch_metadata_.clear();
         std::vector<std::byte>().swap(execution_image_package_);
+        execution_image_owner_.reset();
         runtime_args_state_ = RuntimeArgsState::Empty;
         args.runtime_args = nullptr;
         args.runtime_descriptor_bytes = 0;
@@ -446,6 +450,7 @@ private:
     // The combined package is temporary Host storage of the original run.
     // The retained submission slot is also used by models after that run ends.
     std::vector<std::byte> execution_image_package_;
+    std::shared_ptr<const RuntimeImageStorage> execution_image_owner_;
 
     void *launch_payload_{nullptr};
     size_t launch_payload_bytes_{0};

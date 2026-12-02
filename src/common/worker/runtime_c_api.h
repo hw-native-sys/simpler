@@ -1214,6 +1214,16 @@ int simpler_bind_peer_cancel(DeviceContextHandle ctx, RuntimeHandle runtime, con
 int simpler_wait_run_completion(DeviceContextHandle ctx, RuntimeHandle runtime);
 
 /**
+ * Cooperatively advance a requested physical completion wait. Zero with
+ * *complete == 0 keeps the run live; zero with *complete == 1 proves owned
+ * retirement. Nonzero preserves the actual wait error without proving stop.
+ * The runtime owns the same per-synchronization budgets as its blocking wait.
+ * Healthy pending work does not block the progress owner; expiry may perform
+ * the SDK's bounded final check. The semantic observer is still separate.
+ */
+int simpler_progress_run_observation(DeviceContextHandle ctx, RuntimeHandle runtime, int *complete);
+
+/**
  * Observe the actual run streams once; may include later queued work.
  * For a valid launched run, SIMPLER_NATIVE_RUN_WAIT_INCOMPLETE means the
  * operation failed before observation; retain the run for retry. Every other

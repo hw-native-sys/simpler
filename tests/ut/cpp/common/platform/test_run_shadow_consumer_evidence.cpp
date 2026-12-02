@@ -497,3 +497,41 @@ TEST(ShadowConsumerEvidence, AnUnobservedRunIsPendingRatherThanDecided) {
 
     EXPECT_EQ(outcome.state, RunExecutionState::Pending);
 }
+
+// Cooperative observation must go through the same evidence owner as a
+// blocking wait. Pending is not a successful physical-retirement proof,
+// and an SDK error survives unchanged.
+TEST(RunBoundaryCapture, CooperativeProgressRetainsPendingAndActualWaitError) {
+    ScriptedEvents events;
+    RunCompletionFence fence(events.ops());
+    RunBoundaryLedger ledger(kSlots);
+    const NativeRunIdentity run = run_at(0, 101);
+    fence_the_run(fence, run);
+    using namespace std::chrono_literals;
+    const EventObservationBudget::TimePoint start{};
+    const auto pending = wait_and_retain_run_boundaries(fence, ledger, run, 100, start);
+    EXPECT_EQ(pending.completion, Completion::Pending);
+    EXPECT_EQ(pending.rc, 0);
+    EXPECT_EQ(ledger.observed(run), Completion::Pending);
+    EXPECT_EQ(events.waits(), 0u);
+    events.wait_fails_with(kWaitFailure);
+    const auto error = wait_and_retain_run_boundaries(fence, ledger, run, 100, start + 100ms);
+    EXPECT_EQ(error.completion, Completion::Error);
+    EXPECT_EQ(error.rc, kWaitFailure);
+    EXPECT_EQ(ledger.observed(run), Completion::Error);
+    EXPECT_EQ(events.waits(), 1u);
+}
+
+TEST(RunBoundaryCapture, CooperativeUnfencedRefusalDoesNotInvokeFallback) {
+    ScriptedEvents events;
+    RunCompletionFence fence(events.ops());
+    RunBoundaryLedger ledger(kSlots);
+    const NativeRunIdentity run = run_at(0, 102);
+    arm_without_boundaries(fence, run);
+    const auto result = wait_and_retain_run_boundaries(fence, ledger, run, 100, EventObservationBudget::TimePoint{});
+    EXPECT_EQ(result.completion, Completion::Unfenced);
+    EXPECT_EQ(result.rc, PTO_RUNTIME_ERR_INTERNAL);
+    EXPECT_EQ(ledger.observed(run), Completion::Unfenced);
+    EXPECT_EQ(events.waits(), 0u);
+    EXPECT_EQ(events.queries(), 0u);
+}

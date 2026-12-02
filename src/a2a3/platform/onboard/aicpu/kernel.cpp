@@ -48,6 +48,12 @@
 // exported directly by the TMARB runtime (host_build_graph does not export it).
 extern "C" int aicpu_execute(Runtime *arg);
 
+static ParallelHbgExecutionImage execution_image;
+// Small source ranges cost less to maintain serially than the cohort rendezvous.
+// This conservative A3 cutoff keeps the parallel path for large launch images.
+static constexpr size_t kParallelImageMinPacketBytes = 256 * 1024;
+static bool parallel_execution_image{false};
+
 /**
  * AICPU kernel main execution entry point.
  *
@@ -161,6 +167,8 @@ extern "C" __attribute__((visibility("default"))) int simpler_aicpu_exec(void *a
         aicpu_finish_native_invocation,
         runtime_view.execution_image(),
         [](const void *image, size_t bytes) {
+            parallel_execution_image = bytes >= kParallelImageMinPacketBytes;
+            if (parallel_execution_image) return execution_image.prepare(image, bytes, cache_invalidate_range);
             return restore_hbg_execution_image(image, bytes, cache_invalidate_range, cache_flush_range);
         },
         runtime_view.execution_image_bytes()
@@ -171,7 +179,19 @@ extern "C" __attribute__((visibility("default"))) int simpler_aicpu_exec(void *a
     );
     return invocation.complete(
         entry,
-        [arg, runtime] {
+        [arg, runtime, args, has_image = runtime_view.execution_image() != nullptr] {
+            if (has_image && parallel_execution_image) {
+                const int32_t index = platform_aicpu_affinity_thread_idx();
+                const int32_t count = runtime->get_aicpu_allowed_cpu_count();
+                const int32_t image_rc =
+                    execution_image.restore(index, count, cache_invalidate_range, cache_flush_range);
+                if (image_rc != 0) {
+                    // Admission succeeded, so an effective participant owns
+                    // cancellation. Its finish contribution follows retirement.
+                    if (index == count - 1) (void)abort_aicore_startup(runtime, args->regs, args->run_result_epoch);
+                    return image_rc;
+                }
+            }
             return execute_platform_task(arg, runtime);
         },
         [runtime, args] {

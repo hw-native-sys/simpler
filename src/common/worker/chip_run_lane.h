@@ -41,6 +41,9 @@ public:
     ChipRun() = default;
 
     bool done();
+    // Local mailbox owner: poll the executing prefix under a sticky completion
+    // budget, without entering an unbounded wait while the device is healthy.
+    bool progress_observation();
     bool retire_framework(bool wait_for_own_completion, Deadline deadline = Deadline::max());
     bool framework_transferred() const;
     bool wait_until(Deadline deadline);

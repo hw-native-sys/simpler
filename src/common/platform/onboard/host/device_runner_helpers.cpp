@@ -27,6 +27,7 @@
 #include "common/launch_entry_args.h"
 #include "common/unified_log.h"
 #include "host/acl_error_log.h"
+#include "host/runtime_image_storage.h"
 
 namespace {
 
@@ -411,60 +412,62 @@ int KernelArgsHelper::publish_runtime_args(
     }
 
     if (launch_owned_runtime_) {
-        const size_t alignment = alignof(DeviceRuntimeLaunchDesc);
-        if (launch_payload_bytes_ > UINT32_MAX - alignment || runtime_launch_bytes_ > UINT32_MAX)
+        const HostMetadataRegion image = launch_metadata_.execution_image();
+        if (kernel_route && image.bytes != 0) return PTO_RUNTIME_ERR_INVALID_STATE;
+        RuntimeImagePacketLayout layout{};
+        if (!RuntimeImagePacketLayout::make(
+                launch_payload_bytes_, runtime_launch_bytes_, alignof(DeviceRuntimeLaunchDesc), image.bytes,
+                image.reference_count, layout
+            ))
             return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
-        const size_t descriptor_offset = (launch_payload_bytes_ + alignment - 1) / alignment * alignment;
-        if (runtime_launch_bytes_ > UINT32_MAX - descriptor_offset) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
         runtime_launch_image_.resize(runtime_launch_bytes_);
         if (!runtime_image_.read(0, runtime_launch_image_.data(), runtime_launch_image_.size()))
             return PTO_RUNTIME_ERR_INTERNAL;
-        const size_t descriptor_end = descriptor_offset + runtime_launch_bytes_;
-        size_t package_bytes = descriptor_end;
-        size_t image_section_bytes = 0;
-        size_t image_offset = 0;
-        const HostMetadataRegion image = launch_metadata_.execution_image();
-        if (kernel_route && image.bytes != 0) return PTO_RUNTIME_ERR_INVALID_STATE;
-        if (image.bytes != 0) {
-            const uint64_t offset = hbg_execution_image_offset(descriptor_end);
-            if (offset > UINT32_MAX - sizeof(HbgExecutionImage)) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
-            image_offset = static_cast<size_t>(offset);
-            const size_t data_offset = image_offset + sizeof(HbgExecutionImage);
-            if (image.bytes > UINT32_MAX - data_offset) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
-            package_bytes = data_offset + image.bytes;
-            if (image.reference_count > (UINT32_MAX - package_bytes) / sizeof(HbgImageReference))
-                return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
-            package_bytes += image.reference_count * sizeof(HbgImageReference);
-            image_section_bytes = package_bytes - image_offset;
-            if (image.reference_count != 0)
-                package_bytes = std::max<size_t>(package_bytes, HBG_DIRECT_IMAGE_MIN_PACKET_BYTES);
+        const size_t descriptor_end = layout.descriptor_offset + runtime_launch_bytes_;
+        const auto image_owner = launch_metadata_.execution_image_owner();
+        const bool in_place =
+            image.bytes != 0 && image_owner && image_owner->holds_packet(layout, image.host_source, image.bytes);
+        std::byte *packet = nullptr;
+        if (in_place) {
+            execution_image_owner_ = image_owner;
+            packet = image_owner->packet_base;
+            std::memcpy(packet, launch_payload_, launch_payload_bytes_);
+        } else {
+            slot_->launch_package.resize(layout.packet_bytes);
+            packet = slot_->launch_package.data();
         }
-        slot_->launch_package.resize(package_bytes);
-        std::memset(slot_->launch_package.data() + launch_payload_bytes_, 0, descriptor_offset - launch_payload_bytes_);
-        std::memcpy(
-            slot_->launch_package.data() + descriptor_offset, runtime_launch_image_.data(), runtime_launch_bytes_
-        );
-        launch_payload_ = slot_->launch_package.data();
-        launch_payload_bytes_ = slot_->launch_package.size();
-        args.runtime_section = {static_cast<uint32_t>(descriptor_offset), static_cast<uint32_t>(package_bytes)};
-        args.image_section = {static_cast<uint32_t>(image_offset), static_cast<uint32_t>(image_section_bytes)};
+        std::memset(packet + launch_payload_bytes_, 0, layout.descriptor_offset - launch_payload_bytes_);
+        std::memcpy(packet + layout.descriptor_offset, runtime_launch_image_.data(), runtime_launch_bytes_);
+        launch_payload_ = packet;
+        launch_payload_bytes_ = layout.packet_bytes;
+        args.runtime_section = {
+            static_cast<uint32_t>(layout.descriptor_offset), static_cast<uint32_t>(layout.packet_bytes)
+        };
+        args.image_section = {
+            static_cast<uint32_t>(layout.image_offset), static_cast<uint32_t>(layout.image_section_bytes)
+        };
         if (image.bytes != 0) {
             const HbgExecutionImage binding{
                 reinterpret_cast<uint64_t>(image.device_target), image.bytes, image.mutable_prefix_bytes,
                 image.reference_count
             };
-            auto *section = slot_->launch_package.data() + image_offset;
+            auto *section = packet + layout.image_offset;
             std::memcpy(section, &binding, sizeof(binding));
-            std::memcpy(section + sizeof(binding), image.host_source, image.bytes);
+            if (!in_place) std::memcpy(section + sizeof(binding), image.host_source, image.bytes);
             if (image.reference_count != 0)
                 std::memcpy(
                     section + sizeof(binding) + image.bytes, image.image_references,
                     image.reference_count * sizeof(HbgImageReference)
                 );
-            std::memset(slot_->launch_package.data() + descriptor_end, 0, image_offset - descriptor_end);
-            std::memset(section + image_section_bytes, 0, package_bytes - image_offset - image_section_bytes);
-            execution_image_package_ = std::move(slot_->launch_package);
-            launch_payload_ = execution_image_package_.data();
+            std::memset(packet + descriptor_end, 0, layout.image_offset - descriptor_end);
+            std::memset(
+                section + layout.image_section_bytes, 0,
+                layout.packet_bytes - layout.image_offset - layout.image_section_bytes
+            );
+            if (!in_place) {
+                execution_image_package_ = std::move(slot_->launch_package);
+                launch_payload_ = execution_image_package_.data();
+            }
         }
         args.entry_cache_maintenance = static_cast<uint32_t>(EntryCacheMaintenance::Full);
         runtime_args_state_ = RuntimeArgsState::Empty;

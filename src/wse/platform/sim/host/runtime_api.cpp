@@ -311,8 +311,10 @@ acquire_sm_mirror(void *runner_ctx, uint32_t pipeline_slot, size_t bytes, size_t
     );
 }
 
-static int
-acquire_run_image_staging(void *runner_ctx, uint32_t pipeline_slot, size_t bytes, size_t alignment, void **addr_out) {
+static int acquire_run_image_staging(
+    void *runner_ctx, uint32_t pipeline_slot, size_t bytes, size_t alignment, void **addr_out,
+    [[maybe_unused]] size_t image_reference_count
+) {
     if (addr_out != nullptr) *addr_out = nullptr;
     if (runner_ctx == nullptr) return -1;
     return guarded_runner_call<&WseHostRunner::acquire_run_image_staging>(
@@ -1146,23 +1148,36 @@ int simpler_launch_run(DeviceContextHandle ctx, RuntimeHandle runtime) {
 }
 
 int simpler_poll_run(DeviceContextHandle ctx, RuntimeHandle runtime) {
+    int complete = 0;
+    const int rc = simpler_progress_run_observation(ctx, runtime, &complete);
+    if (rc != 0) return SIMPLER_NATIVE_RUN_POLL_ERROR;
+    return complete ? SIMPLER_NATIVE_RUN_POLL_COMPLETE : SIMPLER_NATIVE_RUN_POLL_NOT_READY;
+}
+
+int simpler_progress_run_observation(DeviceContextHandle ctx, RuntimeHandle runtime, int *complete) {
+    if (complete == nullptr) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+    *complete = 0;
     try {
-        SimNativeRunContext *state = native_run_context(ctx, runtime, "simpler_poll_run");
-        if (state == nullptr) return SIMPLER_NATIVE_RUN_POLL_ERROR;
-        NativeRunPhase phase = state->phase.load(std::memory_order_acquire);
-        if (phase == NativeRunPhase::Prepared) return SIMPLER_NATIVE_RUN_POLL_ERROR;
+        SimNativeRunContext *state = native_run_context(ctx, runtime, "simpler_progress_run_observation");
+        if (state == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
+        const NativeRunPhase phase = state->phase.load(std::memory_order_acquire);
+        if (phase == NativeRunPhase::Prepared) return PTO_RUNTIME_ERR_INVALID_STATE;
         if (state->execution_retired || (phase == NativeRunPhase::Complete && state->active_execution == nullptr)) {
-            return SIMPLER_NATIVE_RUN_POLL_COMPLETE;
+            *complete = 1;
+            return 0;
         }
-        if (state->active_execution == nullptr) return SIMPLER_NATIVE_RUN_POLL_ERROR;
+        if (state->active_execution == nullptr) return PTO_RUNTIME_ERR_INVALID_STATE;
         if (!state->physical_complete) {
             const int rc = state->runner->poll_execution(*state->active_execution);
+            if (rc == SIMPLER_NATIVE_RUN_POLL_NOT_READY) return 0;
             if (rc != SIMPLER_NATIVE_RUN_POLL_COMPLETE) return rc;
         }
-        return simpler_wait_run_completion(ctx, runtime) == 0 ? SIMPLER_NATIVE_RUN_POLL_COMPLETE :
-                                                                SIMPLER_NATIVE_RUN_POLL_ERROR;
+        const int rc = simpler_wait_run_completion(ctx, runtime);
+        if (rc != 0) return rc;
+        *complete = 1;
+        return 0;
     } catch (...) {
-        return SIMPLER_NATIVE_RUN_POLL_ERROR;
+        return PTO_RUNTIME_ERR_INTERNAL;
     }
 }
 

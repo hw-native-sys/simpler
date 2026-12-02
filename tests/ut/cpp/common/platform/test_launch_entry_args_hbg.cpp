@@ -10,12 +10,18 @@
  */
 #include <gtest/gtest.h>
 #include <array>
+#include <atomic>
+#include <future>
+#include <mutex>
+#include <thread>
+#include <vector>
 #include <cstddef>
 #include <cstring>
 #include "aicpu/hbg_execution_image.h"
 #include "aicpu/runtime_launch_view.h"
 #include "common/aicore_runtime_packet.h"
 #include "launch_entry_args_fixture.h"
+#include "host/prepared_run_resources.h"
 
 using namespace launch_entry_args_test;
 TEST_F(LaunchEntryArgs, DescriptorLayoutKeepsSharedStateAsAnExternalAddress) {
@@ -330,4 +336,291 @@ TEST_F(LaunchEntryArgs, EveryCaptureAnswerRoutesThroughTheProductionPublishStep)
         EXPECT_EQ(helper.launch_payload_bytes(), sizeof(KernelArgs));
         EXPECT_EQ(helper.args.entry_args_source, static_cast<uint32_t>(EntryArgsSource::Descriptor));
     }
+}
+
+TEST_F(LaunchEntryArgs, OwnedImageSnapshotSurvivesDetachMoveAndClear) {
+    auto owner = std::make_shared<RuntimeImageStorage>();
+    void *source = nullptr;
+    ASSERT_EQ(PreparedRunResources::acquire_image(owner, 128, 64, &source), 0);
+    std::memset(source, 0x39, 128);
+    unsigned char target[128]{};
+    const HostMetadataRegion image{target, source, 128, true};
+    RuntimeLaunchMetadata metadata;
+    ASSERT_EQ(metadata.prepare(&image, 1, true, nullptr, owner), 0);
+    EXPECT_EQ(metadata.execution_image().host_source, source);
+    std::weak_ptr<const RuntimeImageStorage> retained = owner;
+    void *next = nullptr;
+    ASSERT_EQ(PreparedRunResources::acquire_image(owner, 128, 64, &next), 0);
+    EXPECT_NE(next, source);
+    std::memset(next, 0x76, 128);
+    RuntimeLaunchMetadata moved(std::move(metadata));
+    EXPECT_FALSE(metadata.has_execution_image());
+    ASSERT_TRUE(moved.has_execution_image());
+    EXPECT_FALSE(retained.expired());
+    const auto view = moved.execution_image();
+    EXPECT_EQ(view.bytes, 128u);
+    for (size_t i = 0; i < view.bytes; ++i)
+        EXPECT_EQ(static_cast<const unsigned char *>(view.host_source)[i], 0x39);
+    moved.clear();
+    EXPECT_TRUE(retained.expired());
+}
+
+TEST_F(LaunchEntryArgs, InvalidImageOwnerPreservesThePreviousSnapshot) {
+    auto owner = std::make_shared<RuntimeImageStorage>();
+    void *source = nullptr;
+    ASSERT_EQ(owner->acquire(128, 64, &source), 0);
+    unsigned char target[128]{};
+    const HostMetadataRegion valid{target, source, 128, true};
+    RuntimeLaunchMetadata metadata;
+    ASSERT_EQ(metadata.prepare(&valid, 1, true, nullptr, owner), 0);
+    auto other = std::make_shared<RuntimeImageStorage>();
+    void *other_source = nullptr;
+    ASSERT_EQ(other->acquire(128, 64, &other_source), 0);
+    EXPECT_EQ(metadata.prepare(&valid, 1, true, nullptr, other), PTO_RUNTIME_ERR_INVALID_ARGUMENT);
+    HostMetadataRegion invalid = valid;
+    invalid.bytes = owner->capacity + 1;
+    EXPECT_EQ(metadata.prepare(&invalid, 1, true, nullptr, owner), PTO_RUNTIME_ERR_INVALID_ARGUMENT);
+    EXPECT_EQ(metadata.execution_image().host_source, source);
+    EXPECT_EQ(metadata.execution_image().bytes, 128u);
+}
+
+TEST_F(LaunchEntryArgs, PacketOwnsImageBytesAfterStagingOwnerIsReleased) {
+    auto owner = std::make_shared<RuntimeImageStorage>();
+    void *source = nullptr;
+    ASSERT_EQ(owner->acquire(128, 64, &source), 0);
+    std::memset(source, 0x49, 128);
+    unsigned char target[128]{};
+    const HostMetadataRegion image{target, source, 128, true};
+    ASSERT_EQ(slot.staged_launch_metadata.prepare(&image, 1, true, nullptr, owner), 0);
+    std::weak_ptr<const RuntimeImageStorage> retained = owner;
+    owner.reset();
+    EXPECT_FALSE(retained.expired());
+    ASSERT_EQ(run_once(true), 0);
+    EXPECT_TRUE(retained.expired());
+    auto packet = copy_launch();
+    RuntimeLaunchView view;
+    ASSERT_NE(view.bind(*static_cast<const KernelArgs *>(packet.data())), nullptr);
+    const auto *bytes = static_cast<const unsigned char *>(view.execution_image()) + sizeof(HbgExecutionImage);
+    for (size_t i = 0; i < 128; ++i)
+        EXPECT_EQ(bytes[i], 0x49);
+}
+
+TEST_F(LaunchEntryArgs, OwnedImageKeepsOrdinaryMetadataCopiedAndSurvivesPublishCapacityFailure) {
+    auto owner = std::make_shared<RuntimeImageStorage>();
+    void *source = nullptr;
+    ASSERT_EQ(owner->acquire(128, 64, &source), 0);
+    unsigned char image_target[128]{};
+    uint32_t value = 42, target = 0, pinned = 0;
+    const HostMetadataRegion regions[] = {{image_target, source, 128, true}, {&target, &value, sizeof(value), false}};
+    RuntimeLaunchMetadata metadata;
+    ASSERT_EQ(metadata.prepare(regions, 2, true, nullptr, owner), 0);
+    value = 99;
+    RuntimeLaunchMetadata moved;
+    moved = std::move(metadata);
+    EXPECT_FALSE(metadata.has_execution_image());
+    std::weak_ptr<const RuntimeImageStorage> retained = owner;
+    owner.reset();
+    const auto copy = [](void *dst, const void *src, size_t bytes) {
+        std::memcpy(dst, src, bytes);
+        return 0;
+    };
+    EXPECT_EQ(moved.publish(nullptr, 0, copy), PTO_RUNTIME_ERR_INVALID_STATE);
+    EXPECT_TRUE(moved.has_execution_image());
+    EXPECT_FALSE(retained.expired());
+    ASSERT_EQ(moved.publish(&pinned, sizeof(pinned), copy), 0);
+    EXPECT_EQ(target, 42u);
+    EXPECT_FALSE(moved.has_execution_image());
+    EXPECT_TRUE(retained.expired());
+}
+
+TEST_F(LaunchEntryArgs, FinalPacketRetainsTheCompactedImageWithoutRelocation) {
+    for (size_t graph_bytes : {0U, 32U}) {
+        for (bool mismatch : {false, true}) {
+            SCOPED_TRACE(graph_bytes);
+            alignas(64) std::array<unsigned char, 64> working{};
+            RuntimeImagePacketLayout layout{};
+            ASSERT_TRUE(
+                RuntimeImagePacketLayout::make(
+                    graph_bytes == 0 ? sizeof(KernelArgs) : LAUNCH_ENVELOPE_HEADER_BYTES + graph_bytes,
+                    RUNTIME_LAUNCH_DESCRIPTOR_BYTES, alignof(DeviceRuntimeLaunchDesc), 64, 1, layout
+                )
+            );
+            auto owner = std::make_shared<RuntimeImageStorage>();
+            void *base = nullptr;
+            ASSERT_EQ(owner->acquire(layout.packet_bytes, HBG_IMAGE_ALIGNMENT, &base), 0);
+            owner->packet_base = static_cast<std::byte *>(base);
+            owner->packet_layout = layout;
+            if (mismatch) ++owner->packet_layout.packet_bytes;
+            owner->image_bytes = 64;
+            auto *source = owner->packet_base + layout.data_offset;
+            std::memset(source, 0x7e, 64);
+            HbgImageReference ref{reinterpret_cast<uint64_t>(working.data() + 8), 32};
+            const HostMetadataRegion region{working.data(), source, 64, true, 16, &ref, 1};
+            ASSERT_EQ(slot.staged_launch_metadata.prepare(&region, 1, true, nullptr, owner), 0);
+            std::array<unsigned char, 32> definition{};
+            if (graph_bytes != 0) {
+                runtime.publish_graph_section(GraphSectionSource::LaunchEnvelope, 0, graph_bytes);
+                ASSERT_EQ(stage_graph_section(slot, definition.data(), graph_bytes), 0);
+            } else runtime.publish_graph_section(GraphSectionSource::None, 0, 0);
+            ASSERT_EQ(run_once(true), 0);
+            if (mismatch) EXPECT_NE(helper.launch_payload(), base);
+            else EXPECT_EQ(helper.launch_payload(), base);
+            EXPECT_EQ(helper.launch_payload_bytes(), layout.packet_bytes);
+            const auto package = copy_launch();
+            RuntimeLaunchView view;
+            ASSERT_NE(view.bind(*static_cast<const KernelArgs *>(package.data())), nullptr);
+            EXPECT_EQ(
+                std::memcmp(
+                    static_cast<const std::byte *>(view.execution_image()) + sizeof(HbgExecutionImage), source, 64
+                ),
+                0
+            );
+            std::weak_ptr<const RuntimeImageStorage> retained = owner;
+            if (!mismatch) {
+                void *next_base = nullptr;
+                ASSERT_EQ(
+                    PreparedRunResources::acquire_image(owner, layout.packet_bytes, HBG_IMAGE_ALIGNMENT, &next_base), 0
+                );
+                EXPECT_NE(next_base, base);
+                std::memset(next_base, 0xcc, layout.packet_bytes);
+                EXPECT_EQ(static_cast<unsigned char>(source[0]), 0x7e);
+                KernelArgsHelper moved(std::move(helper));
+                EXPECT_EQ(moved.launch_payload(), base);
+                EXPECT_FALSE(retained.expired());
+                moved.release_run_view();
+            }
+            owner.reset();
+            helper.release_run_view();
+            EXPECT_TRUE(retained.expired());
+        }
+    }
+}
+
+TEST_F(LaunchEntryArgs, PacketLayoutRejectsOverflowWithoutReplacingThePreviousLayout) {
+    RuntimeImagePacketLayout layout{};
+    layout.packet_bytes = 7;
+    EXPECT_FALSE(RuntimeImagePacketLayout::make(UINT32_MAX, 64, 64, 64, 1, layout));
+    EXPECT_FALSE(RuntimeImagePacketLayout::make(64, UINT32_MAX, 64, 64, 1, layout));
+    EXPECT_FALSE(RuntimeImagePacketLayout::make(64, 64, 64, UINT32_MAX, 1, layout));
+    EXPECT_FALSE(RuntimeImagePacketLayout::make(64, 64, 64, 64, UINT32_MAX, layout));
+    EXPECT_FALSE(RuntimeImagePacketLayout::make(64, 64, 64, 0, 1, layout));
+    EXPECT_EQ(layout.packet_bytes, 7U);
+}
+
+struct ImageFixture {
+    alignas(64) std::array<unsigned char, 512> packet{};
+    alignas(64) std::array<unsigned char, 192> working{};
+    uint64_t field = 0;
+    void *header() { return packet.data() + 32; }
+    unsigned char *source() { return packet.data() + 64; }
+    static constexpr size_t bytes = 129;
+    static constexpr size_t packet_bytes = sizeof(HbgExecutionImage) + bytes + sizeof(HbgImageReference);
+    void reset(unsigned char tag, bool invalid = false) {
+        working.fill(0xa5);
+        field = 0;
+        std::memset(source(), tag, bytes);
+        HbgExecutionImage h{reinterpret_cast<uint64_t>(working.data()), bytes, 16, 1};
+        std::memcpy(header(), &h, sizeof(h));
+        HbgImageReference ref{reinterpret_cast<uint64_t>(&field), invalid ? bytes : 64};
+        std::memcpy(source() + bytes, &ref, sizeof(ref));
+    }
+};
+TEST(ParallelImage, CoversWholeRangeExactlyOnceAndReusesInvocationState) {
+    ImageFixture f;
+    ParallelHbgExecutionImage image;
+    const auto noop = [](const void *, size_t) {};
+    for (int count : {1, 2, 4, 8})
+        for (int replay = 0; replay < 20; ++replay) {
+            f.reset(static_cast<unsigned char>(replay + 1));
+            auto original = f.packet;
+            ASSERT_EQ(image.prepare(f.header(), f.packet_bytes, noop), 0);
+            std::array<int, 3> visits{};
+            std::mutex lock;
+            auto invalidate = [&](const void *addr, size_t bytes) {
+                auto p = reinterpret_cast<uintptr_t>(addr), lo = reinterpret_cast<uintptr_t>(f.source());
+                if (p >= lo && p < lo + 192) {
+                    EXPECT_EQ(p % 64, 0u);
+                    EXPECT_EQ(bytes % 64, 0u);
+                    EXPECT_LE(p + bytes, lo + 192);
+                    std::lock_guard<std::mutex> guard(lock);
+                    for (size_t off = p - lo; off < p - lo + bytes; off += 64)
+                        ++visits[off / 64];
+                }
+            };
+            auto flush = [&](const void *, size_t) {
+                std::lock_guard<std::mutex> guard(lock);
+                EXPECT_EQ(visits, (std::array<int, 3>{1, 1, 1}));
+            };
+            std::vector<std::thread> threads;
+            for (int i = 0; i < count; ++i)
+                threads.emplace_back([&, i] {
+                    EXPECT_EQ(image.restore(i, count, invalidate, flush), 0);
+                    EXPECT_EQ(f.field, reinterpret_cast<uint64_t>(f.source() + 64));
+                    for (int k = 0; k < 16; ++k)
+                        EXPECT_EQ(f.working[k], replay + 1);
+                });
+            for (auto &t : threads)
+                t.join();
+            EXPECT_EQ(visits, (std::array<int, 3>{1, 1, 1}));
+            for (size_t k = 16; k < f.working.size(); ++k)
+                EXPECT_EQ(f.working[k], 0xa5);
+            EXPECT_EQ(original, f.packet);
+        }
+}
+TEST(ParallelImage, HoldsAllConsumersUntilSlowPartitionCompletes) {
+    ImageFixture f;
+    f.reset(0x42);
+    ParallelHbgExecutionImage image;
+    auto noop = [](const void *, size_t) {};
+    ASSERT_EQ(image.prepare(f.header(), f.packet_bytes, noop), 0);
+    std::promise<void> entered, release;
+    auto released = release.get_future().share();
+    std::atomic<int> arrived{0}, maintained{0};
+    auto invalidate = [&](const void *, size_t) {
+        if (arrived.fetch_add(1) == 2) entered.set_value();
+        released.wait();
+        maintained.fetch_add(1, std::memory_order_release);
+    };
+    auto flush = [&](const void *, size_t) {
+        EXPECT_EQ(maintained.load(std::memory_order_acquire), 3);
+    };
+    std::vector<std::future<int>> workers;
+    for (int i = 0; i < 3; ++i)
+        workers.push_back(std::async(std::launch::async, [&, i] {
+            auto rc = image.restore(
+                i, 3,
+                [&](const void *addr, size_t bytes) {
+                    const auto p = reinterpret_cast<uintptr_t>(addr);
+                    const auto lo = reinterpret_cast<uintptr_t>(f.source());
+                    if (p >= lo && p < lo + 192) invalidate(addr, bytes);
+                },
+                flush
+            );
+            EXPECT_EQ(maintained.load(std::memory_order_acquire), 3);
+            EXPECT_EQ(f.field, reinterpret_cast<uint64_t>(f.source() + 64));
+            return rc;
+        }));
+    entered.get_future().wait();
+    release.set_value();
+    for (auto &w : workers)
+        EXPECT_EQ(w.get(), 0);
+}
+TEST(ParallelImage, ReportsRepairFailureToEverySurvivorAndRecovers) {
+    ImageFixture f;
+    ParallelHbgExecutionImage image;
+    auto noop = [](const void *, size_t) {};
+    for (bool invalid : {true, false, true, false}) {
+        f.reset(0x52, invalid);
+        ASSERT_EQ(image.prepare(f.header(), f.packet_bytes, noop), 0);
+        std::vector<std::future<int>> workers;
+        for (int i = 0; i < 4; ++i)
+            workers.push_back(std::async(std::launch::async, [&, i] {
+                return image.restore(i, 4, noop, noop);
+            }));
+        for (auto &w : workers)
+            EXPECT_EQ(w.get(), invalid ? -1 : 0);
+    }
+    EXPECT_NE(image.prepare(f.header(), f.packet_bytes - 1, noop), 0);
+    EXPECT_EQ(image.prepare(nullptr, 0, noop), 0);
+    EXPECT_EQ(image.restore(0, 1, noop, noop), 0);
 }

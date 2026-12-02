@@ -464,13 +464,15 @@ acquire_sm_mirror(void *runner_ctx, uint32_t pipeline_slot, size_t bytes, size_t
     }
 }
 
-static int
-acquire_run_image_staging(void *runner_ctx, uint32_t pipeline_slot, size_t bytes, size_t alignment, void **addr_out) {
+static int acquire_run_image_staging(
+    void *runner_ctx, uint32_t pipeline_slot, size_t bytes, size_t alignment, void **addr_out,
+    size_t image_reference_count
+) {
     if (addr_out != nullptr) *addr_out = nullptr;
     if (runner_ctx == nullptr) return -1;
     try {
         return static_cast<DeviceRunnerBase *>(runner_ctx)
-            ->acquire_run_image_staging(pipeline_slot, bytes, alignment, addr_out);
+            ->acquire_run_image_staging(pipeline_slot, bytes, alignment, addr_out, image_reference_count);
     } catch (...) {
         return -1;
     }
@@ -2656,23 +2658,51 @@ int simpler_poll_run(DeviceContextHandle ctx, RuntimeHandle runtime) {
     }
 }
 
-int simpler_wait_run_completion(DeviceContextHandle ctx, RuntimeHandle runtime) {
+static int advance_native_run_observation(
+    DeviceContextHandle ctx, RuntimeHandle runtime, int *complete, bool cooperative, const char *api
+) {
+    if (complete == nullptr) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+    *complete = 0;
     try {
-        OnboardNativeRunContext *state = native_run_context(ctx, runtime, "simpler_wait_run_completion");
+        auto *state = native_run_context(ctx, runtime, api);
         if (state == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
         if (state->caller_owns_submission) return PTO_RUNTIME_ERR_UNSUPPORTED;
-        if (state->execution_retired) return 0;
-        const int context_rc = state->runner->enter_run_thread();
-        if (context_rc != 0) return context_rc;
+        if (state->execution_retired) {
+            *complete = 1;
+            return 0;
+        }
+        const int attach_rc = state->runner->enter_run_thread();
+        if (attach_rc != 0) return attach_rc;
         if (state->active_execution == nullptr) return PTO_RUNTIME_ERR_INVALID_STATE;
-        const int progress_rc = state->await_peer_cancel_progress();
-        if (progress_rc != 0) return progress_rc;
-        const int rc = state->runner->wait_execution_completion(*state->active_execution);
-        if (rc != 0) return rc;
-        return retire_completed_native_run(state) == SIMPLER_NATIVE_RUN_POLL_COMPLETE ? 0 : PTO_RUNTIME_ERR_INTERNAL;
+        const std::optional<int> cancel_rc = cooperative ? state->progress_peer_cancel_observation() :
+                                                           std::optional<int>(state->await_peer_cancel_progress());
+        if (!cancel_rc) return 0;
+        if (*cancel_rc != 0) return *cancel_rc;
+        const std::optional<int> progress =
+            cooperative ? state->runner->progress_execution_proofs(*state->active_execution) :
+                          std::optional<int>(state->runner->wait_execution_proofs(*state->active_execution));
+        if (!progress) return 0;
+        if (*progress != 0) return *progress;
+        const int retire_rc = retire_completed_native_run(state);
+        // Physical proof is sticky, but stream-pair retirement can still be
+        // temporarily unavailable. Keep the carrier live for the next progress
+        // call; only the blocking API requires retirement before it returns.
+        if (retire_rc == SIMPLER_NATIVE_RUN_POLL_NOT_READY) return cooperative ? 0 : PTO_RUNTIME_ERR_INTERNAL;
+        if (retire_rc != SIMPLER_NATIVE_RUN_POLL_COMPLETE) return retire_rc;
+        *complete = 1;
+        return 0;
     } catch (...) {
         return PTO_RUNTIME_ERR_INTERNAL;
     }
+}
+
+int simpler_progress_run_observation(DeviceContextHandle ctx, RuntimeHandle runtime, int *complete) {
+    return advance_native_run_observation(ctx, runtime, complete, true, "simpler_progress_run_observation");
+}
+
+int simpler_wait_run_completion(DeviceContextHandle ctx, RuntimeHandle runtime) {
+    int complete = 0;
+    return advance_native_run_observation(ctx, runtime, &complete, false, "simpler_wait_run_completion");
 }
 
 int simpler_wait_run(DeviceContextHandle ctx, RuntimeHandle runtime) {

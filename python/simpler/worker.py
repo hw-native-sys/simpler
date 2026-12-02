@@ -4086,6 +4086,7 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
             chip_run: Any = None
             launched_published: bool = False
             ended_published: bool = False
+            observation_requested: bool = False
             published_disposition: int = _DISPOSITION_NONE
             uses_ccu: bool = False
             ccu_binding: Any = None
@@ -4546,7 +4547,10 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                             _mailbox_store_i32(staged.entry_addr + _OFF_ENTRY_STATE, _TASK_LAUNCHED)
                             staged.launched_published = True
                             continue
-                        run_complete = bool(staged.chip_run.done())
+                        if staged.observation_requested:
+                            run_complete = bool(staged.chip_run._progress_observation())
+                        else:
+                            run_complete = bool(staged.chip_run.done())
                         if not run_complete and staged.chip_run.launched and not staged.launched_published:
                             _mailbox_store_i32(staged.entry_addr + _OFF_ENTRY_STATE, _TASK_LAUNCHED)
                             staged.launched_published = True
@@ -4598,11 +4602,16 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                     if staged_runs.get(staged.index) is not staged:
                         continue
                     requested = bool(_mailbox_load_i32(staged.entry_addr + _OFF_ENTRY_OBSERVATION_REQUESTED))
-                    if requested:
-                        # Parent publishes eligible installed activations before
-                        # the first request word. Acquire that word, then consume
-                        # those authorizations even if staging happened after the
-                        # activation scan at the start of this iteration.
+                    newly_requested = requested and not staged.observation_requested
+                    if newly_requested:
+                        if _read_run_entry_identity(staged.entry_buf) != staged.identity:
+                            shutdown_message = f"chip_process dev={device_id}: stale observation request identity"
+                            stop_progress = True
+                            break
+                        staged.observation_requested = True
+                    if newly_requested or (requested and staged.ended_published):
+                        # Acquire new requests and consume any installed
+                        # activations before entering a strong observer.
                         if not activate_pending_runs():
                             stop_progress = True
                             break
@@ -4613,17 +4622,23 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                     idle_delivery = not live_execution and not pending_activation
                     if not requested and not (staged.ended_published and (idle_delivery or pressure)):
                         continue
+                    # A running observation stays pending. Continue servicing
+                    # future frames; native progress owns its completion timeout.
+                    # Only physical END enters the strong observer here.
+                    if not staged.ended_published:
+                        continue
+                    # Native preparation or launch above can take longer than a
+                    # parent publication. Service any frame that arrived since
+                    # the scan before entering the stream-wide observer, which
+                    # would otherwise prevent this thread from staging it.
+                    if any(
+                        _mailbox_load_i32(address + _OFF_STATE) in (_TASK_READY, _PREPARE_READY, _ACTIVATE)
+                        for address in frame_addrs
+                    ):
+                        break
                     try:
                         if _read_run_entry_identity(staged.entry_buf) != staged.identity:
                             raise RuntimeError("stale observation request identity")
-                        if not staged.ended_published:
-                            # An explicit wait must reach the native bounded wait even
-                            # when a hung launch never reports physical END on its own.
-                            # A prepare frame may arrive after this loop's frame scan. Consume it
-                            # before a blocking wait takes the only thread serving this mailbox.
-                            if any(_mailbox_load_i32(addr + _OFF_STATE) == _PREPARE_READY for addr in frame_addrs):
-                                break
-                            staged.chip_run.wait()
                         code, msg = publish_completed_run(staged)
                         if code != 0 and (staged.chip_run.lane_poisoned or staged.ccu_started):
                             shutdown_message = msg
