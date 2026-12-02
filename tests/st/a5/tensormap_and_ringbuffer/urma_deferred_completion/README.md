@@ -24,10 +24,9 @@ consumers, receive windows, and independent release and recreation in both
 directions. It does not exercise simultaneous transfers across domains.
 
 The native-wait and multi-peer cases build a `pto::comm::AsyncSession` on
-each AIV. Each verifies that the native Gather runtime resolves to the slice
-for the session's queue group and that deferred entries carry the same
-workspace and peer queue row. Two consecutive CQ sequence numbers on one jetty
-establish that the native wait on the second request also covers the first.
+each AIV. They check that each deferred entry identifies the domain workspace
+and the queue row for its peer. Two consecutive CQ sequence numbers on one
+jetty establish that the native wait on the second request also covers the first.
 
 The repeated cases check the number of registered completion entries against
 the first request and the requested repeat count. Identical final tensor values

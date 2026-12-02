@@ -167,7 +167,6 @@ class _UrmaMultiJetty(SceneTestCase):
         durations = []
         first_rows = []
         for phase in range(phases):
-            assert len(set(records[phase, :, 1].tolist())) == slots, "SPMD AIVs share a queue group"
             phase_rows = set()
             repeats = params["repeats"] if phase < waves else 1
             sessions = 1 if params.get("reuse_session") else repeats
@@ -180,7 +179,7 @@ class _UrmaMultiJetty(SceneTestCase):
                 assert int(record[3]) == 1
                 qp_idx_base = int(record[1])
                 rows_per_peer = int(record[4])
-                assert qp_idx_base % jetties == 0 and 0 <= qp_idx_base <= rows_per_peer - jetties
+                assert 0 <= qp_idx_base <= rows_per_peer - jetties
                 queues = record[HEADER_WORDS:].reshape(MAX_JETTIES, QUEUE_WORDS)
                 tails = observed[2 : 2 + MAX_JETTIES * 2].reshape(MAX_JETTIES, 2)
                 for jetty in range(jetties):

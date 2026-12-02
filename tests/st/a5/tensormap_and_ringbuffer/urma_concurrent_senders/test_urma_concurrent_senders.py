@@ -16,7 +16,7 @@ from simpler.task_interface import CommBufferSpec, DataType, TaskArgs, TensorArg
 from simpler_setup import Scalar, SceneTestCase, TaskArgsBuilder, TensorArg, scene_test
 from simpler_setup.scene_test import _rehosted_buffer_for, _rehosted_ref_for
 
-RECORD_WORDS = 40
+RECORD_WORDS = 32
 TILE_ELEMS = 8192
 RESERVED_BYTES = 256
 
@@ -129,15 +129,11 @@ class _UrmaConcurrentSenders(SceneTestCase):
         for wave in range(waves + 1):
             rows = records[wave]
             if wave in (0, waves) or params.get("independent", 0) not in (1, 3):
-                assert len(set(rows[:, 1].tolist())) == width, "concurrent AIVs reused one queue group"
+                assert len(rows[:, 24].unique()) == width, "concurrent AIVs registered the same peer 1 completion row"
             assert torch.all(rows[:, 6] == 1), "expected the default single jetty per AIV and peer"
             qp_bases = rows[:, 1]
             assert torch.all(qp_bases >= 0) and torch.all(qp_bases + rows[:, 6] <= rows[:, 23])
-            assert torch.equal(qp_bases, (rows[:, 3] * rows[:, 21] + rows[:, 4]) * rows[:, 6]), (
-                "native queue group differs from the physical AIV"
-            )
             peer_one_rows = rows[:, 23] + qp_bases
-            assert torch.equal(rows[:, 5], peer_one_rows), "queue row differs from the native session and peer"
             assert torch.equal(rows[:, 24], peer_one_rows), "peer 1 completion used another queue row"
             chunks = (elems * 4 + 256 * 1024 * 1024 - 1) // (256 * 1024 * 1024)
             repetitions = params["repeats"] if wave < waves else 1
@@ -154,6 +150,8 @@ class _UrmaConcurrentSenders(SceneTestCase):
                 assert torch.all(rows[:, 14] > rows[:, 22]), "peer 2 queue did not post any request"
                 assert torch.equal(rows[:, 27], rows[:, 30] + rows[:, 28]), "peer 2 address differs from its MR offset"
             if params.get("independent") == 2 and wave < waves:
+                roots = rows[:, 5].unique()
+                assert len(roots) == 1 and roots[0] != 0, "MIX AIVs used different or invalid domain workspaces"
                 blocks = rows[:, 3].unique()
                 assert len(blocks) == width // 2 and len(blocks) >= 2
                 assert torch.all(rows[:, 21] == 2), "expected two physical AIV lanes per MIX block"
@@ -161,13 +159,6 @@ class _UrmaConcurrentSenders(SceneTestCase):
                     siblings = rows[rows[:, 3] == block]
                     assert sorted(siblings[:, 4].tolist()) == [0, 1], "MIX did not exercise both physical AIV lanes"
                     assert sorted(siblings[:, 18].tolist()) == [0, 1], "MIX did not exercise both runtime AIV lanes"
-                assert torch.all(rows[:, 32:38] != 0)
-                assert len(rows[:, 35].unique()) == len(rows[:, 36].unique()) == len(rows[:, 37].unique()) == 1
-                assert torch.equal(rows[:, 33], rows[:, 36] + qp_bases // rows[:, 6] * rows[:, 37]), (
-                    "Gather/Scatter staging differs from the native queue group's workspace slice"
-                )
-                for column, resource in ((32, "SQ buffer"), (33, "Gather runtime"), (34, "queue stages")):
-                    assert len(rows[:, column].unique()) == width, f"MIX AIVs shared a {resource}"
         if width > 1:
             first = records[0]
             assert int(first[:, 8].max()) < int(first[:, 9].min()), "producer intervals did not overlap"

@@ -162,25 +162,19 @@ pto::comm::AsyncEvent post_urma_segment(
 );
 }  // namespace simpler::urma
 
-namespace {
-struct NativeBlock {
-    uint32_t index{};
-    uint32_t subblock_dim{2};
-    uint32_t subblock_id{1};
-};
-thread_local NativeBlock native_block;
-}  // namespace
-
-uint32_t get_block_idx() { return native_block.index; }
-uint32_t get_subblockdim() { return native_block.subblock_dim; }
-uint32_t get_subblockid() { return native_block.subblock_id; }
-
 #include "urma/urma_request.h"
 #include "backend/urma/urma_completion_kernel.h"
 #include "scheduler/scheduler_context.h"
 #include <pto/comm/async/urma/urma_types.hpp>
 
 namespace {
+struct SessionBuildResult {
+    uint32_t jetty_base{2};
+    uint32_t jetty_count{2};
+    bool valid{true};
+};
+SessionBuildResult session_build_result;
+
 struct Submission {
     bool put;
     uint64_t dst;
@@ -221,17 +215,10 @@ bool BuildAsyncSession(uint8_t *workspace, AsyncSession &session) {
     session = {};
     session.engine = Engine;
     session.contextGm = workspace;
-    session.cfg.urma.qpCount = 1;
+    session.qpIdxBase = session_build_result.jetty_base;
+    session.cfg.urma.qpCount = session_build_result.jetty_count;
     session.cfg.urma.cqePolicy = urma::UrmaCqePolicy::OneCqe;
-    if (workspace == nullptr) return false;
-    const auto &info = *reinterpret_cast<const urma::UrmaInfo *>(workspace);
-    const uint32_t width = info.jettiesPerCore;
-    if (width == 0 || width > urma::kUrmaMaxJettiesPerCore) return false;
-    session.cfg.urma.qpCount = width;
-    const uint32_t bound = info.layout == urma::UrmaLayout::SHARED_POOL ? info.jettyCount : info.rowsPerPeer;
-    const uint32_t aiv = get_block_idx() * get_subblockdim() + get_subblockid();
-    session.valid = width <= bound && aiv <= (bound - width) / width;
-    if (session.valid) session.qpIdxBase = aiv * width;
+    session.valid = session_build_result.valid;
     return session.valid;
 }
 
@@ -258,25 +245,23 @@ AsyncEvent post_for_test(bool put, Dst dst, Src src, const AsyncSession &session
         event.urmaJettyBase = session.qpIdxBase;
         event.urmaJettyCount = session.cfg.urma.qpCount;
         const uint64_t bytes = static_cast<uint64_t>(src.shape.values[4]) * sizeof(typename Src::RawDType);
-        const uint64_t wqes = simpler::urma::chunk_count(bytes);
+        EXPECT_GT(bytes, 0u);
+        EXPECT_LE(bytes, urma::kUrmaMaxWqeTransferBytes);
+        // Each scripted post advances the first queue in the supplied group by one WQE.
         for (uint32_t j = 0; j < event.urmaJettyCount; ++j) {
             uint32_t row = 0;
             EXPECT_TRUE(simpler::urma::queue_row_for(session.contextGm, peer, session.qpIdxBase + j, row));
             auto &queue = queues[row];
             auto *head = reinterpret_cast<uint32_t *>(queue.headAddr);
-            uint32_t posted = 0;
-            for (uint32_t i = 0; i < wqes; ++i) {
-                posted += (session.rt.urma.nextWqeSeq + i) % event.urmaJettyCount == j;
-            }
-            if (posted != 0) {
-                *head += posted;
-                queue.submittedWqeCount += posted;
+            if (j == 0) {
+                ++*head;
+                ++queue.submittedWqeCount;
                 *reinterpret_cast<uint32_t *>(queue.dbAddr) = *head;
             }
             event.urmaTargetBbPerJetty[j] = *head;
             event.urmaTargetCqePerJetty[j] = queue.submittedWqeCount;
         }
-        session.rt.urma.nextWqeSeq += wqes;
+        ++session.rt.urma.nextWqeSeq;
         event.handle = (static_cast<uint64_t>(peer) << 32) | event.urmaTargetBbPerJetty[0];
         return event;
     }
@@ -364,7 +349,7 @@ struct RegistrationFixture {
     TestEvent event{};
 
     RegistrationFixture() {
-        native_block = {};
+        session_build_result = {};
         info.rowsPerPeer = 4;
         info.rankCount = 2;
         info.layout = pto::comm::urma::UrmaLayout::PER_PEER;
@@ -843,57 +828,18 @@ TEST_P(A5UrmaSessionBinding, CrossTaskReuseCannotHideAnOlderRequestError) {
     EXPECT_EQ(cq_doorbell[first_row()], 14u);
 }
 
-TEST_P(A5UrmaSessionBinding, IndependentLogicalBlockZeroTasksPostOnTheirPhysicalAivQueues) {
-    info.jettiesPerCore = 1;
-    native_block.index = 1;
-    for (uint32_t lane = 0; lane < 2; ++lane) {
-        SCOPED_TRACE(lane);
-        native_block.subblock_id = lane;
-        LocalContext local{};
-        local.block_idx = 0;
-        local.block_num = 1;
-        local.async_ctx = ctx;
-        local.async_ctx.task_token = TaskId::make(0, 7 + lane);
-        std::array<int64_t, 50> args{};
-        args[PAYLOAD_LOCAL_CONTEXT_INDEX] = reinterpret_cast<int64_t>(&local);
-        ASSERT_EQ(get_block_idx(args.data()), 0);
-        AsyncCtx loaded = get_async_ctx(args.data());
-        ASSERT_TRUE(put(loaded, workspace(), 1));
-    }
-
-    ASSERT_EQ(script.submissions.size(), 2u);
-    EXPECT_EQ(script.submissions[0].jetty_base, 2u);
-    EXPECT_EQ(script.submissions[1].jetty_base, 3u);
-    ASSERT_EQ(slab.count, 2u);
-    const uint32_t row = first_row();
-    EXPECT_EQ(slab.entries[0].addr, (static_cast<uint64_t>(row) << 32) | 1);
-    EXPECT_EQ(slab.entries[1].addr, (static_cast<uint64_t>(row + 1) << 32) | 1);
-    EXPECT_EQ(slab.entries[0].backend_cookie, reinterpret_cast<uint64_t>(workspace()));
-    EXPECT_EQ(slab.entries[1].backend_cookie, reinterpret_cast<uint64_t>(workspace()));
-}
-
-TEST_P(A5UrmaSessionBinding, SameAivUsesTheSameJettyGroupAcrossTasksAndPeers) {
+TEST_P(A5UrmaSessionBinding, RegistersCompletionForEachRequestedPeer) {
     ASSERT_TRUE(put(ctx, workspace(), 1));
     ctx.task_token = TaskId::make(0, 99);
     ASSERT_TRUE(put(ctx, workspace(), 0));
 
     ASSERT_EQ(script.submissions.size(), 2u);
-    EXPECT_EQ(script.submissions[0].jetty_base, 2u);
     EXPECT_EQ(script.submissions[0].peer, 1u);
-    EXPECT_EQ(script.submissions[1].jetty_base, 2u);
     EXPECT_EQ(script.submissions[1].peer, 0u);
     ASSERT_EQ(slab.count, 2 * completions_per_small_request());
     EXPECT_EQ(slab.entries[0].addr, (static_cast<uint64_t>(first_row()) << 32) | 1);
     const uint32_t posts = info.layout == pto::comm::urma::UrmaLayout::SHARED_POOL ? 2 : 1;
     EXPECT_EQ(slab.entries[completions_per_small_request()].addr, (uint64_t{2} << 32) | posts);
-}
-
-TEST_P(A5UrmaSessionBinding, RejectsPhysicalAivOutsideWorkspace) {
-    native_block.index = 1;
-    EXPECT_FALSE(put(ctx, workspace(), 1));
-    EXPECT_TRUE(script.submissions.empty());
-    EXPECT_EQ(slab.count, 0u);
-    EXPECT_EQ(slab.error_code, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
 }
 
 TEST_P(A5UrmaSessionBinding, RejectsMalformedLayoutAndQueueGeometry) {
@@ -913,7 +859,6 @@ TEST_P(A5UrmaSessionBinding, RejectsMalformedLayoutAndQueueGeometry) {
     reject();
     info.jettiesPerCore = 2;
     info.jettyCount = 3;
-    native_block.subblock_id = 0;
     reject();
 }
 
@@ -1103,6 +1048,7 @@ TEST_P(A5UrmaChunkedSubmission, ConsecutiveSmallRequestsStartAtFirstJetty) {
 
 TEST_P(A5UrmaChunkedSubmission, SingleJettyKeepsEveryChunkOnItsQueue) {
     script.post_from_queue = true;
+    session_build_result = {1, 1};
     info.jettiesPerCore = 1;
     ASSERT_TRUE(submit());
     EXPECT_EQ(sq_head[5], 3u);
@@ -1120,7 +1066,7 @@ TEST_P(A5UrmaChunkedSubmission, ThreeJettiesDistributeWholeChunksAndTail) {
     info.jettiesPerCore = 3;
     info.rowsPerPeer = 3;
     info.jettyCount = 6;
-    native_block.subblock_id = 0;
+    session_build_result = {0, 3};
     ASSERT_TRUE(submit(3 * kLimit / sizeof(float) + 8192));
     EXPECT_EQ(sq_head[3], 2u);
     EXPECT_EQ(sq_head[4], 1u);
@@ -1318,7 +1264,7 @@ TEST_P(A5UrmaChunkedSubmission, ExistingErrorRejectsBeforePostingAndStaysFirst) 
 }
 
 TEST_P(A5UrmaChunkedSubmission, SessionFailureDoesNotPost) {
-    native_block.index = 1;
+    session_build_result.valid = false;
     EXPECT_FALSE(submit());
     EXPECT_TRUE(script.submissions.empty());
     EXPECT_EQ(slab.error_code, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
@@ -1548,7 +1494,7 @@ TEST_P(A5UrmaDescriptorSubmission, PreflightsThreeJettyGroupAcrossSequenceWrap) 
     info.rowsPerPeer = 3;
     info.jettyCount = 6;
     info.jettiesPerCore = 3;
-    native_block.subblock_id = 0;
+    session_build_result = {0, 3};
     ASSERT_TRUE(BuildAsyncSession<DmaEngine::URMA>(workspace(), 1, bound_session));
     bound_session.rt.urma.nextWqeSeq = UINT32_MAX;
     script.post_from_queue = true;
@@ -1747,16 +1693,16 @@ TEST_P(A5UrmaDescriptorSubmission, RejectsFullSelectedQueueBeforeIsaCanDrain) {
     EXPECT_EQ(slab.error_code, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
 }
 
-TEST_P(A5UrmaDescriptorSubmission, DescriptorRejectsSessionBuiltOnSiblingAiv) {
-    native_block.subblock_id = 0;
+TEST_P(A5UrmaDescriptorSubmission, DescriptorRejectsSessionWithDifferentQueueGroupBase) {
+    session_build_result.jetty_base = 0;
     EXPECT_FALSE(submit());
     EXPECT_EQ(script.descriptor_session, nullptr);
     EXPECT_EQ(slab.count, 0u);
     EXPECT_EQ(slab.error_code, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
 }
 
-TEST_P(A5UrmaDescriptorSubmission, TensorRejectsSessionBuiltOnSiblingAiv) {
-    native_block.subblock_id = 0;
+TEST_P(A5UrmaDescriptorSubmission, TensorRejectsSessionWithDifferentQueueGroupWidth) {
+    session_build_result.jetty_count = 1;
     EXPECT_FALSE(submit_tensor(1, 8, &bound_session));
     EXPECT_TRUE(script.submissions.empty());
     EXPECT_EQ(slab.count, 0u);

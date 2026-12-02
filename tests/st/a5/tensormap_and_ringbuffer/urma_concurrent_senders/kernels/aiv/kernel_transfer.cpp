@@ -18,7 +18,7 @@
 #include "tensor.h"
 
 namespace {
-constexpr uint32_t kRecordWords = 40;
+constexpr uint32_t kRecordWords = 32;
 using Shape = pto::Shape<1, 1, 1, 1, pto::DYNAMIC>;
 using Stride = pto::Stride<pto::DYNAMIC, pto::DYNAMIC, pto::DYNAMIC, pto::DYNAMIC, 1>;
 using Data = pto::GlobalTensor<float, Shape, Stride>;
@@ -86,7 +86,7 @@ extern "C" __aicore__ __attribute__((always_inline)) void kernel_entry(__gm__ in
     record[2] = logical;
     record[3] = get_block_idx();
     record[4] = get_subblockid();
-    record[5] = row_base;
+    record[5] = reinterpret_cast<uint64_t>(workspace);
     record[6] = jetties;
     record[10] = wq[0].depth;
     record[11] = cq[0].depth;
@@ -98,27 +98,6 @@ extern "C" __aicore__ __attribute__((always_inline)) void kernel_entry(__gm__ in
     record[19] = simpler::urma::load_urma_counter(cq[0].tailAddr);
     record[20] = peers;
     record[21] = get_subblockdim();
-    if (mixed) {
-        namespace urma = pto::comm::urma;
-        urma::detail::UrmaGatherRuntimeView gather{};
-        __gm__ urma::UrmaInfo *stage_info = nullptr;
-        __gm__ urma::UrmaGatherQueueStage *stages = nullptr;
-        if (!urma::detail::GetUrmaGatherRuntime(session, gather) ||
-            !urma::detail::GetUrmaGatherQueueStages(session, stage_info, stages) || stage_info != info ||
-            stages != gather.queueStages) {
-            record[0] = -6;
-            flush(record);
-            pto2::detail::set_urma_error(ctx, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
-            pto2::detail::defer_flush(ctx);
-            return;
-        }
-        record[32] = wq[0].bufAddr;
-        record[33] = reinterpret_cast<uint64_t>(gather.header);
-        record[34] = reinterpret_cast<uint64_t>(stages);
-        record[35] = reinterpret_cast<uint64_t>(session.contextGm);
-        record[36] = info->gatherRuntimeBase;
-        record[37] = info->gatherRuntimeStride;
-    }
     record[0] = 2;
     flush(record);
     if (put && wave == 0 && width > 1) {

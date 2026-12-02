@@ -15,7 +15,7 @@
 #include "orchestration_api.h"
 
 namespace {
-constexpr uint32_t kRecordWords = 40;
+constexpr uint32_t kRecordWords = 32;
 
 simpler::tmr::Tensor view(const simpler::tmr::Tensor &tensor, uint32_t count, uint32_t offset) {
     uint32_t shape[] = {count};

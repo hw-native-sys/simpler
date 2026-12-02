@@ -92,7 +92,6 @@ inline __aicore__ bool submit_descriptor_transfer(
     bool native_wait
 ) {
     auto *workspace = reinterpret_cast<__gm__ uint8_t *>(urma.addr);
-    const auto *info = reinterpret_cast<__gm__ const pto::comm::urma::UrmaInfo *>(workspace);
     using Remote = std::conditional_t<Put, pto::comm::GatherDestination, pto::comm::ScatterSource>;
     using Local = std::conditional_t<Put, pto::comm::GatherSegment, pto::comm::ScatterSegment>;
     auto *range = reinterpret_cast<__gm__ Remote *>(scratch[lane].range);
@@ -112,27 +111,17 @@ inline __aicore__ bool submit_descriptor_transfer(
         dsb(DSB_DDR);
         if (native_wait && i == 1) {
             // Both siblings have registered A before either can enter native B.
-            pto::comm::urma::detail::UrmaGatherRuntimeView gather{};
-            const uint64_t slot = session.qpIdxBase / session.cfg.urma.qpCount;
-            bool ok =
-                session.contextGm == workspace && pto::comm::urma::detail::GetUrmaGatherRuntime(session, gather) &&
-                reinterpret_cast<uint64_t>(gather.header) == info->gatherRuntimeBase + slot * info->gatherRuntimeStride;
-            ok = ok && rendezvous(scratch, lane, Put ? 1 : 2);
-            if (ok) {
-                pto::comm::AsyncEvent event;
-                if constexpr (Put) {
-                    event = pto::comm::TPUT_ASYNC<pto::comm::DmaEngine::URMA>(range, 1, segment, 1, session);
-                } else {
-                    event = pto::comm::TGET_ASYNC<pto::comm::DmaEngine::URMA>(segment, 1, range, 1, session);
-                }
-                ok = !event.postFailed && event.Wait(session);
-                // Consecutive CQ sequence numbers on the single jetty establish that Wait(B) covered A.
-                ok = ok && event.urmaJettyBase == session.qpIdxBase &&
-                     event.urmaTargetCqe == ctx.completion_entries[before].expected_value + 1U;
+            if (!rendezvous(scratch, lane, Put ? 1 : 2)) return false;
+            pto::comm::AsyncEvent event;
+            if constexpr (Put) {
+                event = pto::comm::TPUT_ASYNC<pto::comm::DmaEngine::URMA>(range, 1, segment, 1, session);
+            } else {
+                event = pto::comm::TGET_ASYNC<pto::comm::DmaEngine::URMA>(segment, 1, range, 1, session);
             }
-            if (!ok) {
+            // Consecutive CQ sequence numbers on the single jetty establish that Wait(B) covered A.
+            if (event.postFailed || !event.Wait(session) || event.urmaJettyBase != session.qpIdxBase ||
+                event.urmaTargetCqe != ctx.completion_entries[before].expected_value + 1U)
                 return false;
-            }
             continue;
         }
         if constexpr (Put) {

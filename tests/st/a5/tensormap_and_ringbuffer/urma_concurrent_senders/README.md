@@ -21,7 +21,7 @@ reallocating a released URMA domain or creating overlapping subcommunicators.
 | ---- | -------- |
 | `same_peer` | Two SPMD AIV blocks submit to different slots on one peer |
 | `concurrent_tasks` | Two independent AIV tasks submit to one peer |
-| `mix_siblings` | Four AIVs across two MIX blocks transfer through distinct SQ buffers and Gather/Scatter staging slices |
+| `mix_siblings` | Four AIVs across two MIX blocks share one domain workspace, register distinct completion rows, and transfer data to the same peer |
 | `two_peers` | One AIV uses distinct per-peer queues to reach two peers with distinct data |
 | `queue_wrap` | Independent tasks reuse queues; actual SQ and CQ progress must exceed their observed depths |
 | `reuse_observation` | Independent submission groups can reuse queues before earlier tasks retire; reports entry counters |
@@ -35,14 +35,11 @@ completion must carry the domain workspace and the queue row for the submitting
 AIV and peer. The two-peer case checks that both queues advance and each remote
 address equals its peer MR base plus the requested offset.
 
-In the MIX case both lanes in each block perform real PUTs, followed by a GET
-and the downstream consumer. The test checks `qpIdxBase` against the observed
-physical topology and checks the actual SQ buffer, Gather runtime and queue
-stage addresses for uniqueness across all four AIVs. The two native staging
-lookups must select the same queue stages on each AIV and retain the domain
-workspace base.
-The first producer group uses a bounded rendezvous, and overlapping
-hardware timestamp intervals establish concurrent execution.
+In the MIX case the physical and runtime lane IDs confirm that both AIVs in
+each block perform PUTs. All four AIVs share one domain workspace and register
+distinct completion rows for the same peer. A bounded rendezvous and overlapping
+hardware timestamps establish concurrent execution for the first group. The
+dependent GET reads back each lane's payload before the add-one consumer runs.
 
 Completion counts are checked against the adapter's chunk size:
 `ceil(bytes / (256 MiB))` per request with the default single jetty. Every
@@ -63,14 +60,13 @@ CPU regressions cover arithmetic rollover and injected errors separately.
 zero is valid and does not constitute evidence of an outstanding request.
 The suite does not claim that a delayed completion implies DMA is still active.
 
-The 40-word device record keeps peer 1's SQ/CQ progress in words 10–13, 16–17
-and 19. Words 14 and 22 hold peer 2's submitted counts after and before the
-requests; 18 holds the runtime lane; 23 is `rowsPerPeer`; 24–25 are the actual
+The 32-word device record stores the domain workspace address in word 5 and
+peer 1's SQ/CQ progress in words 10–13, 16–17 and 19. Words 14 and 22 hold
+peer 2's submitted counts after and before the requests. Word 18 holds the
+runtime lane; 23 is `rowsPerPeer`; 24–25 are the actual
 completion rows for peers 1–2; 26–27 are their remote addresses; 28 is the remote
 offset; 29–30 are their MR bases; and 31 is the completion error code.
-Word 21 holds the physical subblock dimension. MIX records also report the SQ
-buffer, Gather header, queue stages, domain workspace, Gather base and stride
-in words 32–37.
+Word 21 holds the physical subblock dimension.
 
 ## Run
 
