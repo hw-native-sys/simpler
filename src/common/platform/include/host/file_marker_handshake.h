@@ -298,9 +298,10 @@ inline Result retire_allocation(
         if (!result.ok()) return result;
     }
     // Every release-barrier reader has departed; no rank reads consumed markers after publishing its own.
-    constexpr std::array<const char *, 11> phases{"fabric_announce", "fabric_ready", "ipc_announce",    "ipc_p2p_ready",
-                                                  "p2p_ready",       "host_ready",   "host_failed",     "host_window",
-                                                  "host_mapped",     "release",      "release_consumed"};
+    constexpr std::array<const char *, 12> phases{"fabric_announce", "fabric_ready",     "ipc_announce",
+                                                  "ipc_p2p_ready",   "p2p_ready",        "host_ready",
+                                                  "host_failed",     "host_window",      "host_mapped",
+                                                  "release",         "release_consumed", "rdma_failed"};
     Result result;
     for (const auto *phase : phases) {
         for (int peer = 0; peer < nranks; ++peer) {
@@ -310,6 +311,33 @@ inline Result retire_allocation(
             record_cleanup_error(result, path, ec);
         }
     }
+    // RDMA all-gather rounds vary by allocation (including port negotiation).
+    // Only exact numeric-round names for this allocation, run and member are owned here.
+    const auto rdma_prefix = "barrier_" + handshake_prefix(rootinfo_path) + "_" + prefix + "rdma_";
+    const auto dir = handshake_dir(rootinfo_path);
+    std::error_code ec;
+    std::filesystem::directory_iterator entry(dir, ec), end;
+    while (!ec && entry != end) {
+        const auto name = entry->path().filename().string();
+        if (name.rfind(rdma_prefix, 0) == 0) {
+            for (int peer = 0; peer < nranks; ++peer) {
+                const auto suffix = "_" + run_token_hex(run_token) + "_" + std::to_string(peer) + ".ready";
+                if (name.size() <= rdma_prefix.size() + suffix.size() ||
+                    name.compare(name.size() - suffix.size(), suffix.size(), suffix) != 0)
+                    continue;
+                const auto round = name.substr(rdma_prefix.size(), name.size() - rdma_prefix.size() - suffix.size());
+                if (round.find_first_not_of("0123456789") != std::string::npos) continue;
+                std::error_code entry_ec;
+                if (!std::filesystem::is_regular_file(entry->symlink_status(entry_ec)) && !entry_ec)
+                    entry_ec = std::make_error_code(std::errc::invalid_argument);
+                if (!entry_ec) std::filesystem::remove(entry->path(), entry_ec);
+                record_cleanup_error(result, entry->path().string(), entry_ec);
+                break;
+            }
+        }
+        entry.increment(ec);
+    }
+    record_cleanup_error(result, dir, ec);
     return result;
 }
 
