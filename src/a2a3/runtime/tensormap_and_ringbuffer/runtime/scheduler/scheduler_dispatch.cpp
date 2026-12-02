@@ -9,6 +9,7 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 #include "scheduler_context.h"
+#include "common/cpu7_device.h"
 
 #include <algorithm>
 #include <cinttypes>
@@ -938,6 +939,17 @@ int32_t SchedulerContext::try_early_dispatch(
 // =============================================================================
 
 int32_t SchedulerContext::resolve_and_dispatch(Runtime *runtime, int32_t thread_idx) {
+    const bool eligible = cpu7::eligible.load(std::memory_order_relaxed);
+    if (cpu7::instrumented(cpu7::mode)) {
+        if (eligible) return resolve_and_dispatch_impl<true, true>(runtime, thread_idx);
+        return resolve_and_dispatch_impl<false, true>(runtime, thread_idx);
+    }
+    if (eligible) return resolve_and_dispatch_impl<true, false>(runtime, thread_idx);
+    return resolve_and_dispatch_impl<false, false>(runtime, thread_idx);
+}
+
+template <bool Observe, bool Probe>
+int32_t SchedulerContext::resolve_and_dispatch_impl(Runtime *runtime, int32_t thread_idx) {
     always_assert(sched_ != nullptr);
     CoreTracker &tracker = core_trackers_[thread_idx];
 
@@ -948,6 +960,21 @@ int32_t SchedulerContext::resolve_and_dispatch(Runtime *runtime, int32_t thread_
     }
 
     Handshake *hank = static_cast<Handshake *>(runtime->get_workers());
+    [[maybe_unused]] uint64_t generation = 0;
+    [[maybe_unused]] unsigned rounds = 0;
+    [[maybe_unused]] bool force_full = false;
+    uint64_t reads = 0, hint_reads = 0, full_scans = 0;
+    if constexpr (Observe) {
+        generation = cpu7::observer.generation();
+        if (tracker.core_num() == cpu7::cores_per_owner) {
+            cpu7::Observer::Conds table{};
+            for (unsigned i = 0; i < table.size(); ++i) {
+                const int32_t core_id = tracker.get_core_id_by_offset(cpu7::first_offset + i);
+                table[i] = core_exec_states_[core_id].cond_ptr;
+            }
+            cpu7::observer.publish(thread_idx, table);
+        }
+    }
 
     LOG_INFO("Thread %d: dispatch starting with %d cores", thread_idx, core_trackers_[thread_idx].core_num());
     int32_t cur_thread_completed = 0;
@@ -1097,10 +1124,22 @@ int32_t SchedulerContext::resolve_and_dispatch(Runtime *runtime, int32_t thread_
         int32_t completed_this_turn = 0;
 
         bool try_completed = tracker.has_any_running_cores();
+        uint32_t skip = 0, hints = 0;
         if (try_completed) {
-            check_running_cores_for_completion(
+            if constexpr (Observe) {
+                if (cpu7::observer.active(generation)) {
+                    hints = cpu7::observer.take(thread_idx);
+                    const bool full = (++rounds % 4u == 0) || force_full || stall_warning_reported ||
+                                      drain_state_.sync_start_pending.load(std::memory_order_acquire) != 0;
+                    if (!full) skip = cpu7::watched_mask & ~hints;
+                    else hints = 0;
+                }
+                force_full = false;
+            }
+            if constexpr (Probe) full_scans += skip == 0 && hints == 0;
+            check_running_cores_for_completion<Observe, Probe>(
                 thread_idx, hank, completed_this_turn, cur_thread_completed, made_progress,
-                deferred_release_slot_states, deferred_release_count
+                deferred_release_slot_states, deferred_release_count, skip, hints, reads, hint_reads
             );
         }
         if (completed_this_turn > 0) {
@@ -1217,6 +1256,12 @@ int32_t SchedulerContext::resolve_and_dispatch(Runtime *runtime, int32_t thread_
 
         // Phase 2 drain check
         if (drain_state_.sync_start_pending.load(std::memory_order_acquire) != 0) {
+            if constexpr (Observe) {
+                if (skip != 0) {
+                    force_full = true;
+                    continue;
+                }
+            }
 #if SIMPLER_DFX
             // The drain is otherwise a swimlane blind spot: the `continue` below skips
             // every phase record, and handle_drain_mode is uninstrumented. Time it here so
@@ -1480,6 +1525,12 @@ int32_t SchedulerContext::resolve_and_dispatch(Runtime *runtime, int32_t thread_
                 idle_iterations++;
 
                 uint64_t idle_elapsed = get_sys_cnt_aicpu() - last_progress_ts;
+                if constexpr (Observe) {
+                    if (skip != 0 && idle_elapsed >= scheduler_timeout_cycles / 2) {
+                        force_full = true;
+                        continue;
+                    }
+                }
                 if (!stall_warning_reported && idle_elapsed >= scheduler_timeout_cycles / 2) {
                     stall_warning_reported = true;
                     log_stall_diagnostics(thread_idx, idle_iterations, StallDumpReport::Periodic);
@@ -1607,5 +1658,12 @@ int32_t SchedulerContext::resolve_and_dispatch(Runtime *runtime, int32_t thread_
     }
 #endif
 
+    if constexpr (Probe) {
+        if (thread_idx < cpu7::owners) {
+            cpu7::probe.owner_reads[thread_idx] = reads;
+            cpu7::probe.hint_reads[thread_idx] = hint_reads;
+            cpu7::probe.full_scans[thread_idx] = full_scans;
+        }
+    }
     return timeout_rc != 0 ? timeout_rc : cur_thread_completed;
 }

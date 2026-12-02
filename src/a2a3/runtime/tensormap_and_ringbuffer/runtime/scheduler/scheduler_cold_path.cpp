@@ -10,6 +10,7 @@
  */
 #include "kernel_error.h"
 #include "scheduler_context.h"
+#include "common/cpu7_device.h"
 
 #include "utils/fatal_shutdown_latch.h"
 
@@ -777,6 +778,9 @@ void SchedulerContext::publish_retirement_group(Runtime *runtime, int32_t owner_
 }
 
 int32_t SchedulerContext::retire_claimed_cores(Runtime *runtime, const int32_t *core_ids, int32_t core_num) {
+    // Handshake publication may service a retirement request too. All writes
+    // to COND windows on this path must follow the helper's quiescence.
+    if (core_num != 0) cpu7::close();
     AicoreExitTarget targets[PLATFORM_MAX_CORES];
     int32_t claimed_ids[PLATFORM_MAX_CORES];
     size_t count = 0;
@@ -1395,6 +1399,7 @@ bool SchedulerContext::assign_cores_to_threads() {
 // runs on every thread regardless of whether a fatal shutdown has begun.
 // =============================================================================
 bool SchedulerContext::begin_emergency_shutdown() {
+    cpu7::close();
     return publish_fatal_shutdown(fatal_shutdown_started_, completed_);
 }
 

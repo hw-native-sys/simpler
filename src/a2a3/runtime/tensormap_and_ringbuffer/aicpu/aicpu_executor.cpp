@@ -30,6 +30,8 @@
 #include "aicpu/device_run_result_base_aicpu.h"
 #include "aicpu/orch_so_file.h"
 #include "aicpu/platform_entry_args.h"
+#include "common/cpu7_device.h"
+#include "aicpu/cache_maintenance.h"
 #include "entry_cache_maintenance.h"
 #include "callable_protocol.h"
 #include "common/kernel_args.h"
@@ -187,7 +189,10 @@ struct AicpuExecutor {
     SchedulerContext sched_ctx_;
 
     // ===== Methods =====
-    int32_t init(Runtime *runtime, EntryArgsPreparation &entry_args_preparation);
+    int32_t init(
+        Runtime *runtime, EntryArgsPreparation &entry_args_preparation, cpu7::Mode mode = cpu7::Mode::Off,
+        bool confirmed = false
+    );
     // (Re)load a callable's orchestration SO into orch_so_table_[callable_id].
     // Register-only: the register_callable entry calls this to dlopen and
     // populate the slot. The run path never loads — it consumes an already
@@ -302,7 +307,8 @@ bool adopt_launch_entry_args(Runtime *runtime, int32_t thread_idx) {
 
 }  // namespace
 
-int32_t AicpuExecutor::init(Runtime *runtime, EntryArgsPreparation &entry_args_preparation) {
+int32_t
+AicpuExecutor::init(Runtime *runtime, EntryArgsPreparation &entry_args_preparation, cpu7::Mode mode, bool confirmed) {
     if (runtime == nullptr) {
         LOG_ERROR("runtime is nullptr");
         init_failed_.store(true, std::memory_order_release);
@@ -363,6 +369,16 @@ int32_t AicpuExecutor::init(Runtime *runtime, EntryArgsPreparation &entry_args_p
         aicpu_thread_num_ = nthreads;
         sched_thread_num_ = nthreads - 1;
         serial_orch_sched_ = runtime->dev.serial_orch_sched;
+        cpu7::mode = mode;
+        const bool observe = cpu7::requested(mode) && confirmed && nthreads == cpu7::owners + 1 &&
+                             runtime->get_worker_count() == cpu7::owners * cpu7::cores_per_owner && !serial_orch_sched_;
+        if (observe) cpu7::observer.begin();
+        cpu7::eligible.store(observe, std::memory_order_relaxed);
+        if (cpu7::instrumented(mode)) {
+            cpu7::probe = {};
+            cpu7::probe.mode = static_cast<uint64_t>(mode);
+            cpu7::probe.topology = confirmed;
+        }
 
         hs_arrived_.store(0, std::memory_order_relaxed);
 #if SIMPLER_DFX
@@ -1049,6 +1065,22 @@ int32_t AicpuExecutor::run(Runtime *runtime, EntryArgsPreparation entry_args_pre
     // Orchestrator check
     if (thread_idx >= sched_thread_num_) {
         run_rc = run_orchestration(runtime, thread_idx, entry_args_preparation);
+        if (cpu7::instrumented(cpu7::mode)) cpu7::probe.orch_end = get_sys_cnt_aicpu();
+        if (run_rc == 0 && cpu7::eligible.load(std::memory_order_relaxed) && !sched_ctx_.is_completed()) {
+            const auto generation = cpu7::observer.generation();
+            if (cpu7::instrumented(cpu7::mode)) {
+                auto &p = cpu7::probe;
+                cpu7::observer.observe<true>(
+                    generation, cpu7::mode, reg_load_acquire, get_sys_cnt_aicpu, p.open, p.quiet, p.helper_reads,
+                    p.changes
+                );
+            } else {
+                uint64_t unused{};
+                cpu7::observer.observe<false>(
+                    generation, cpu7::mode, reg_load_acquire, get_sys_cnt_aicpu, unused, unused, unused, unused
+                );
+            }
+        }
         if (run_rc != 0) {
             // This thread submitted nothing the scheduler could run, so it has
             // no normal path to vouch for; its return carries the failure.
@@ -1093,6 +1125,7 @@ int32_t AicpuExecutor::run(Runtime *runtime, EntryArgsPreparation entry_args_pre
     // would spin until the op-execute timeout.
     // platform_retire_aicore_group claims per core, so a concurrent
     // emergency_shutdown sweep and this call retire each core exactly once.
+    cpu7::close();
     int32_t shutdown_rc = sched_ctx_.shutdown(thread_idx, runtime);
     // Both outcomes reach the terminal record before this thread's arrival, and
     // with the state that produced each: folding shutdown_rc into run_rc first
@@ -1114,6 +1147,25 @@ int32_t AicpuExecutor::run(Runtime *runtime, EntryArgsPreparation entry_args_pre
         // the run's final state can be read. Deciding the record here and
         // committing it after teardown is what keeps a teardown fault from
         // landing behind an already-published success.
+        if (cpu7::instrumented(cpu7::mode)) {
+            auto &p = cpu7::probe;
+            p.epoch = get_platform_run_result_epoch();
+#ifdef SIMPLER_CPU7_TEST_TOPOLOGY
+            std::fprintf(
+                stderr, "cpu7 mode=%llu orch=%llu open=%llu quiet=%llu helper=%llu owners=%llu,%llu,%llu\n",
+                static_cast<unsigned long long>(p.mode), static_cast<unsigned long long>(p.orch_end),
+                static_cast<unsigned long long>(p.open), static_cast<unsigned long long>(p.quiet),
+                static_cast<unsigned long long>(p.helper_reads), static_cast<unsigned long long>(p.owner_reads[0]),
+                static_cast<unsigned long long>(p.owner_reads[1]), static_cast<unsigned long long>(p.owner_reads[2])
+            );
+#else
+            if (auto base = get_platform_phase_base()) {
+                auto *target = reinterpret_cast<cpu7::Probe *>(base + cpu7::probe_offset);
+                std::memcpy(target, &p, sizeof(p));
+                cache_flush_range(target, sizeof(p));
+            }
+#endif
+        }
         snapshot_run_terminal(runtime);
         aicpu_publish_task_timing_tail_usage(aicpu_thread_num_);
         // Destroy the runtime context. sm_handle / rt are recreated every run so we
@@ -1277,7 +1329,7 @@ extern "C" __attribute__((visibility("default"))) int simpler_aicpu_register_cal
  * @param runtime Pointer to Runtime structure
  * @return 0 on success, non-zero on error
  */
-extern "C" int32_t aicpu_execute(Runtime *runtime) {
+int32_t aicpu_execute_with_observer(Runtime *runtime, cpu7::Mode mode, bool confirmed) {
     if (runtime == nullptr) {
         LOG_ERROR("%s", "Invalid argument: null Runtime pointer");
         return -1;
@@ -1295,7 +1347,7 @@ extern "C" int32_t aicpu_execute(Runtime *runtime) {
         // init() barriers every thread internally until init is complete on the
         // leader (or a thread failed), then returns the status — so a non-zero
         // return is authoritative on all threads and no extra spin is needed.
-        if (g_aicpu_executor.init(runtime, entry_args_preparation) != 0) {
+        if (g_aicpu_executor.init(runtime, entry_args_preparation, mode, confirmed) != 0) {
             LOG_ERROR("%s", "aicpu_execute: Initialization failed, aborting execution");
             return -1;
         }
@@ -1344,4 +1396,15 @@ extern "C" int32_t aicpu_execute(Runtime *runtime) {
 
     LOG_INFO("%s", "aicpu_execute: Kernel execution completed successfully");
     return 0;
+}
+
+extern "C" int32_t aicpu_execute(Runtime *runtime) {
+#ifdef SIMPLER_CPU7_TEST_TOPOLOGY
+    const char *arg = std::getenv("SIMPLER_CPU7_TEST_MODE");
+    const int mode = arg ? std::atoi(arg) : 0;
+    if (mode < 0 || mode > 5) return -1;
+    return aicpu_execute_with_observer(runtime, static_cast<cpu7::Mode>(mode), true);
+#else
+    return aicpu_execute_with_observer(runtime, cpu7::Mode::Off, false);
+#endif
 }

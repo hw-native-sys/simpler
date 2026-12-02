@@ -470,9 +470,25 @@ private:
     static void promote_pending_to_running(CoreExecState &core);
     static void clear_running_slot(CoreExecState &core);
 
+    // Use a single uninstrumented full poll when no observer state is supplied.
     void check_running_cores_for_completion(
         int32_t thread_idx, Handshake *hank, int32_t &completed_this_turn, int32_t &cur_thread_completed,
         bool &made_progress, ChipTaskSlotState *deferred_release_slot_states[], int32_t &deferred_release_count
+    ) {
+        uint64_t unused = 0;
+        check_running_cores_for_completion<false, false>(
+            thread_idx, hank, completed_this_turn, cur_thread_completed, made_progress, deferred_release_slot_states,
+            deferred_release_count, 0, 0, unused, unused
+        );
+    }
+
+    template <bool Observe, bool Probe>
+    int32_t resolve_and_dispatch_impl(Runtime *runtime, int32_t thread_idx);
+    template <bool Observe, bool Probe>
+    void check_running_cores_for_completion(
+        int32_t thread_idx, Handshake *hank, int32_t &completed_this_turn, int32_t &cur_thread_completed,
+        bool &made_progress, ChipTaskSlotState *deferred_release_slot_states[], int32_t &deferred_release_count,
+        uint32_t skip, uint32_t hints, uint64_t &reads, uint64_t &hint_reads
     );
 
     bool enter_drain_mode(ChipTaskSlotState *slot_state, int32_t block_num);

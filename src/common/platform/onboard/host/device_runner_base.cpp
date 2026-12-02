@@ -49,6 +49,11 @@
 #include "chip_callable_layout.h"
 #include "common/core_type.h"
 #include "common/aicore_runtime_packet.h"
+#if __has_include("common/cpu7_probe.h")
+#include "common/cpu7_probe.h"
+#include <fcntl.h>
+#define SIMPLER_HAS_CPU7_PROBE 1
+#endif
 #include "common/host_api.h"
 #include "common/platform_config.h"
 #include "common/sdma_warmup_layout.h"
@@ -4145,7 +4150,17 @@ int DeviceRunnerBase::ensure_device_wall_buffer(uint32_t pipeline_slot, KernelAr
     using BufferImage = DevicePhaseBufferStorage<kThreads>;
     static_assert(sizeof(BufferImage) == device_phase_buffer_bytes(kThreads), "device-phase buffer layout drift");
     void *&slot_ptr = submission_storage_[pipeline_slot]->device_wall;
+#ifdef SIMPLER_HAS_CPU7_PROBE
+    static const bool probe = [] {
+        const char *path = std::getenv("SIMPLER_AICPU_CPU7_PROBE");
+        return std::strcmp(SIMPLER_RUNTIME_NAME, "tensormap_and_ringbuffer") == 0 && path != nullptr && *path != '\0';
+    }();
+    if (slot_ptr == nullptr) {
+        slot_ptr = allocate_tensor(probe ? cpu7::probe_offset + sizeof(cpu7::Probe) : sizeof(BufferImage));
+    }
+#else
     if (slot_ptr == nullptr) slot_ptr = allocate_tensor(sizeof(BufferImage));
+#endif
     if (slot_ptr == nullptr) return 0;
     static const BufferImage init = [] {
         BufferImage image{};
@@ -4157,6 +4172,15 @@ int DeviceRunnerBase::ensure_device_wall_buffer(uint32_t pipeline_slot, KernelAr
     const int rc =
         submission_storage_[pipeline_slot]->args.staged_launch_metadata.append({slot_ptr, &init, sizeof(init)});
     if (rc != 0) return rc;
+#ifdef SIMPLER_HAS_CPU7_PROBE
+    if (probe) {
+        static const cpu7::Probe empty{};
+        void *tail = static_cast<char *>(slot_ptr) + cpu7::probe_offset;
+        const int reset =
+            submission_storage_[pipeline_slot]->args.staged_launch_metadata.append({tail, &empty, sizeof(empty)});
+        if (reset != 0) return reset;
+    }
+#endif
     kernel_args.args.device_wall_data_base = reinterpret_cast<uint64_t>(slot_ptr);
     return 0;
 }
@@ -5359,6 +5383,34 @@ void DeviceRunnerBase::read_device_wall_ns(uint32_t pipeline_slot) {
         LOG_WARN("rtMemcpy(device_phase) D2H failed: %d", wall_rc);
         return;
     }
+
+#ifdef SIMPLER_HAS_CPU7_PROBE
+    static const char *metrics = std::getenv("SIMPLER_AICPU_CPU7_PROBE");
+    if (metrics && *metrics && std::strcmp(SIMPLER_RUNTIME_NAME, "tensormap_and_ringbuffer") == 0) {
+        cpu7::Probe probe{};
+        const void *tail = static_cast<char *>(slot_ptr) + cpu7::probe_offset;
+        if (rtMemcpy(&probe, sizeof(probe), tail, sizeof(probe), RT_MEMCPY_DEVICE_TO_HOST) == 0 && probe.orch_end) {
+            const int fd = ::open(metrics, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0600);
+            if (fd >= 0) {
+                char row[768];
+                const uint64_t values[] = {probe.epoch,          probe.mode,           probe.topology,
+                                           probe.orch_end,       probe.open,           probe.quiet,
+                                           probe.helper_reads,   probe.changes,        probe.owner_reads[0],
+                                           probe.owner_reads[1], probe.owner_reads[2], probe.hint_reads[0],
+                                           probe.hint_reads[1],  probe.hint_reads[2],  probe.full_scans[0],
+                                           probe.full_scans[1],  probe.full_scans[2]};
+                int used = std::snprintf(row, sizeof(row), "%d", device_id_);
+                for (uint64_t value : values) {
+                    used +=
+                        std::snprintf(row + used, sizeof(row) - used, " %llu", static_cast<unsigned long long>(value));
+                }
+                row[used++] = '\n';
+                (void)::write(fd, row, used);
+                ::close(fd);
+            }
+        }
+    }
+#endif
 
     // Reduce across threads: per phase, min(start) + span = max(end) - min(start)
     // in cycles. RunWall (slot 0) is published as wall_ns for backward

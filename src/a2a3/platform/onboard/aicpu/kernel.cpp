@@ -36,6 +36,7 @@
 #include "aicpu/scope_stats_collector_aicpu.h"
 #include "aicpu/args_dump_aicpu.h"
 #include "runtime.h"
+#include "common/cpu7_device.h"
 
 // Device timing capture: KernelArgs.device_wall_data_base addresses a fixed
 // header followed by per-thread phase records and an optional task-timing tail.
@@ -47,6 +48,15 @@
 // simpler_aicpu_register_callable is NOT declared/forwarded here: it is
 // exported directly by the TMARB runtime (host_build_graph does not export it).
 extern "C" int aicpu_execute(Runtime *arg);
+
+// The TMR hook resolves within this executor image. Other runtimes use the
+// ordinary executor even when they share this platform entry implementation.
+__attribute__((weak, visibility("hidden"))) int
+aicpu_execute_with_observer(Runtime *runtime, cpu7::Mode mode, bool confirmed);
+// CPU fixtures can exercise the native entry against the simulator's gate.
+__attribute__((
+    weak, visibility("hidden")
+)) decltype(platform_aicpu_entry_gate_filter_cpu7) platform_aicpu_entry_gate_filter_cpu7;
 
 /**
  * AICPU kernel main execution entry point.
@@ -85,7 +95,7 @@ static void bind_platform_task(KernelArgs *k_args) {
     set_platform_scope_stats_run_terminal(k_args->scope_stats_run_terminal_bank);
 }
 
-static int execute_platform_task(void *arg, Runtime *runtime) {
+static int execute_platform_task(void *arg, Runtime *runtime, cpu7::Mode mode, bool confirmed) {
     // Log severity was snapshot once by simpler_aicpu_init at worker init; the
     // resident SO keeps it across launches, so exec does not re-snapshot.
     if (arg == nullptr) {
@@ -134,7 +144,9 @@ static int execute_platform_task(void *arg, Runtime *runtime) {
     );
     AicpuPhaseScope run_wall(AicpuPhase::RunWall);
 
-    int rc = aicpu_execute(runtime);
+    int rc = mode != cpu7::Mode::Off && aicpu_execute_with_observer != nullptr ?
+                 aicpu_execute_with_observer(runtime, mode, confirmed) :
+                 aicpu_execute(runtime);
     if (rc != 0) {
         LOG_ERROR("simpler_aicpu_exec: aicpu_execute failed with rc=%d", rc);
         return rc;
@@ -145,7 +157,7 @@ static int execute_platform_task(void *arg, Runtime *runtime) {
     return rc;
 }
 
-extern "C" __attribute__((visibility("default"))) int simpler_aicpu_exec(void *arg) {
+static int exec_with_observer(void *arg, cpu7::Mode mode) {
     if (arg == nullptr) return -1;
     auto *args = static_cast<KernelArgs *>(arg);
     RuntimeLaunchView runtime_view;
@@ -165,14 +177,18 @@ extern "C" __attribute__((visibility("default"))) int simpler_aicpu_exec(void *a
         },
         runtime_view.execution_image_bytes()
     };
-    const auto entry = platform_aicpu_entry_gate_filter(
-        runtime->get_aicpu_allowed_cpus(), runtime->get_aicpu_allowed_cpu_count(), invocation.callbacks,
-        invocation.initializer()
-    );
+    bool confirmed = false;
+    const auto *allowed = runtime->get_aicpu_allowed_cpus();
+    const int32_t count = runtime->get_aicpu_allowed_cpu_count();
+    const auto init = invocation.initializer();
+    const auto entry =
+        cpu7::requested(mode) && platform_aicpu_entry_gate_filter_cpu7 != nullptr ?
+            platform_aicpu_entry_gate_filter_cpu7(allowed, count, invocation.callbacks, init, confirmed) :
+            platform_aicpu_entry_gate_filter(allowed, count, invocation.callbacks, init);
     return invocation.complete(
         entry,
-        [arg, runtime] {
-            return execute_platform_task(arg, runtime);
+        [arg, runtime, mode, confirmed] {
+            return execute_platform_task(arg, runtime, mode, confirmed);
         },
         [runtime, args] {
             (void)abort_aicore_startup(runtime, args->regs, args->run_result_epoch);
@@ -181,6 +197,20 @@ extern "C" __attribute__((visibility("default"))) int simpler_aicpu_exec(void *a
             return platform_aicpu_affinity_bind_thread(nullptr);
         }
     );
+}
+
+extern "C" __attribute__((visibility("default"))) int simpler_aicpu_exec(void *arg) {
+    return exec_with_observer(arg, cpu7::Mode::Off);
+}
+
+extern "C" __attribute__((visibility("default"))) int simpler_aicpu_exec_cpu7(void *arg) {
+    return exec_with_observer(arg, cpu7::Mode::On);
+}
+extern "C" __attribute__((visibility("default"))) int simpler_aicpu_exec_probe(void *arg) {
+    return exec_with_observer(arg, cpu7::Mode::ProbeOff);
+}
+extern "C" __attribute__((visibility("default"))) int simpler_aicpu_exec_cpu7_probe(void *arg) {
+    return exec_with_observer(arg, cpu7::Mode::ProbeOn);
 }
 
 /**
