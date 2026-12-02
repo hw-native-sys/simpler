@@ -11506,8 +11506,12 @@ class Worker:
                 if config.workspace_engines not in (("urma",), ("ccu",)):
                     raise ValueError("a5-hccl-v1 Global CommDomain requires workspace_engines=('urma',) or ('ccu',)")
                 if config.workspace_engines == ("urma",):
-                    if any(node.runtime != "tensormap_and_ringbuffer" for node in involved_nodes):
-                        raise ValueError("URMA Global CommDomain requires the A5 tensormap_and_ringbuffer runtime")
+                    if any(
+                        node.runtime not in ("tensormap_and_ringbuffer", "host_build_graph") for node in involved_nodes
+                    ):
+                        raise ValueError(
+                            "URMA Global CommDomain requires A5 tensormap_and_ringbuffer or host_build_graph"
+                        )
                 elif config.workspace_engines == ("ccu",):
                     if len(config.members) < 2:
                         raise ValueError("CCU Global CommDomain requires at least two members")

@@ -2119,44 +2119,45 @@ def test_l4_a5_hccl_domain_config_workspace_validation():
     from simpler.global_comm_domain import GLOBAL_DOMAIN_PROFILE_A5_HCCL  # noqa: PLC0415
     from simpler.worker import RemoteWorkerSpec, Worker  # noqa: PLC0415
 
-    parent = Worker(level=4, num_sub_workers=0)
-    n0 = parent.add_remote_worker(
-        RemoteWorkerSpec(
-            endpoint="127.0.0.1:19101",
-            platform="a5",
-            runtime="tensormap_and_ringbuffer",
-            device_ids=(0, 1),
-            comm_profile=GLOBAL_DOMAIN_PROFILE_A5_HCCL,
-            global_device_ranks=(0, 1),
+    for runtime in ("host_build_graph", "tensormap_and_ringbuffer"):
+        parent = Worker(level=4, num_sub_workers=0)
+        n0 = parent.add_remote_worker(
+            RemoteWorkerSpec(
+                endpoint="127.0.0.1:19101",
+                platform="a5",
+                runtime=runtime,
+                device_ids=(0, 1),
+                comm_profile=GLOBAL_DOMAIN_PROFILE_A5_HCCL,
+                global_device_ranks=(0, 1),
+            )
         )
-    )
-    n1 = parent.add_remote_worker(
-        RemoteWorkerSpec(
-            endpoint="127.0.0.1:19102",
-            platform="a5",
-            runtime="tensormap_and_ringbuffer",
-            device_ids=(0, 1),
-            comm_profile=GLOBAL_DOMAIN_PROFILE_A5_HCCL,
-            global_device_ranks=(2, 3),
+        n1 = parent.add_remote_worker(
+            RemoteWorkerSpec(
+                endpoint="127.0.0.1:19102",
+                platform="a5",
+                runtime=runtime,
+                device_ids=(0, 1),
+                comm_profile=GLOBAL_DOMAIN_PROFILE_A5_HCCL,
+                global_device_ranks=(2, 3),
+            )
         )
-    )
-    try:
-        cfg_urma = parent._domain_config(((n0, 0), (n1, 0)), 4096, (), False, workspace_engines=("urma",))
-        assert cfg_urma.workspace_engines == ("urma",)
-        assert cfg_urma.workspace_mask() == (1 << 1)
+        try:
+            cfg_urma = parent._domain_config(((n0, 0), (n1, 0)), 4096, (), False, workspace_engines=("urma",))
+            assert cfg_urma.workspace_engines == ("urma",)
+            assert cfg_urma.workspace_mask() == (1 << 1)
 
-        cfg_ccu = parent._domain_config(((n0, 0), (n1, 0)), 4096, (), False, workspace_engines=("ccu",))
-        assert cfg_ccu.workspace_engines == ("ccu",)
-        assert cfg_ccu.workspace_mask() == (1 << 3)
+            cfg_ccu = parent._domain_config(((n0, 0), (n1, 0)), 4096, (), False, workspace_engines=("ccu",))
+            assert cfg_ccu.workspace_engines == ("ccu",)
+            assert cfg_ccu.workspace_mask() == (1 << 3)
 
-        with pytest.raises(ValueError, match="requires workspace_engines"):
-            parent._domain_config(((n0, 0), (n1, 0)), 4096, (), False)
-        with pytest.raises(ValueError, match="URMA requires a dedicated domain"):
-            parent._domain_config(((n0, 0), (n1, 0)), 4096, (), False, workspace_engines=("urma", "ccu"))
-        with pytest.raises(ValueError, match="at least two members"):
-            parent._domain_config(((n0, 0),), 4096, (), False, workspace_engines=("ccu",))
-    finally:
-        parent.close()
+            with pytest.raises(ValueError, match="requires workspace_engines"):
+                parent._domain_config(((n0, 0), (n1, 0)), 4096, (), False)
+            with pytest.raises(ValueError, match="URMA requires a dedicated domain"):
+                parent._domain_config(((n0, 0), (n1, 0)), 4096, (), False, workspace_engines=("urma", "ccu"))
+            with pytest.raises(ValueError, match="at least two members"):
+                parent._domain_config(((n0, 0),), 4096, (), False, workspace_engines=("ccu",))
+        finally:
+            parent.close()
 
 
 def test_a5_hccl_concurrent_import_and_release_fanout_rendezvous(monkeypatch):

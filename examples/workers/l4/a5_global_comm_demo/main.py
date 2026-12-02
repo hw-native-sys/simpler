@@ -173,9 +173,12 @@ def _build_urma_callable(runtime: str) -> ChipCallable:
     compiler = KernelCompiler(platform="a5")
     include_dirs = list(compiler.get_orchestration_include_dirs(runtime))
     include_dirs.append(str(compiler.project_root / "src" / "common"))
+    producer_source = (
+        "kernel_global_urma_hbg_tget.cpp" if runtime == "host_build_graph" else "kernel_global_urma_tget.cpp"
+    )
     producer_bin = extract_text_section(
         compiler.compile_incore(
-            source_path=str(kernels / "aiv" / "kernel_global_urma_tget.cpp"),
+            source_path=str(kernels / "aiv" / producer_source),
             core_type="aiv",
             pto_isa_root=ensure_pto_isa_root(),
             extra_include_dirs=include_dirs,
@@ -644,8 +647,8 @@ def main() -> int:
     parser.add_argument("--remote-devices", default="0")
     parser.add_argument(
         "--runtime",
-        choices=("tensormap_and_ringbuffer", "host_build_graph"),
-        default="tensormap_and_ringbuffer",
+        choices=("host_build_graph", "tensormap_and_ringbuffer"),
+        default="host_build_graph",
     )
     parser.add_argument("--rounds", type=int, default=2)
     parser.add_argument("--reallocate", action="store_true")
@@ -658,9 +661,10 @@ def main() -> int:
     cache_dir = Path(args.cache_dir)
     if args.precompile_only:
         for mode, runtime in (
+            ("urma", "host_build_graph"),
+            ("ccu", "host_build_graph"),
             ("urma", "tensormap_and_ringbuffer"),
             ("ccu", "tensormap_and_ringbuffer"),
-            ("ccu", "host_build_graph"),
         ):
             t0 = time.perf_counter()
             obj = _load_or_build_callable(mode, runtime, cache_dir)

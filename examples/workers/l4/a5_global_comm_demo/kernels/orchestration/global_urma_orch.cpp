@@ -32,9 +32,9 @@ __attribute__((visibility("default"))) void global_urma_orchestration(const Chip
         return;
     }
 
-    const simpler::tmr::Tensor &input = orch_args.tensor(0).ref();
-    const simpler::tmr::Tensor &out = orch_args.tensor(1).ref();
-    const simpler::tmr::Tensor &result = orch_args.tensor(2).ref();
+    const auto &input = orch_args.tensor(0).ref();
+    const auto &out = orch_args.tensor(1).ref();
+    const auto &result = orch_args.tensor(2).ref();
     auto *comm_ctx = reinterpret_cast<CommContext *>(orch_args.scalar<uintptr_t>(0));
 
     CoreTaskArgs producer_args;
