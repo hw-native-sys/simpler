@@ -14,6 +14,7 @@ import argparse
 import hashlib
 import json
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -29,10 +30,13 @@ from reference_worker_submit import (
     metrics,
     validate_kv,
 )
+from simpler.mpi_direct_supervisor import run_supervisor
+from simpler.mpi_direct_topology import MpiDirectTopology
 from simpler.task_interface import CallConfig, TensorArgType
 from simpler.worker import Worker
 from standalone_adapter import StandaloneDecodeAdapter
 
+from simpler_setup.tools.mpi_chip_evidence import local_chip_pids
 from simpler_setup.tools.strace_timing import parse_spans
 
 _HOST_INPUTS = ("seq_lens", "slot_mapping", "block_table", "sampled_ids_in")
@@ -266,6 +270,11 @@ def _await_joined_evidence(log_directory, child_pids, run_pairs, timeout=10.0, *
 
 def main() -> int:  # noqa: PLR0912, PLR0915 -- one Worker owns the two request lifetimes
     args = _parse_args()
+    if not Worker._in_mpi_application():
+        topology = MpiDirectTopology.local("a2a3", "host_build_graph", device_ids=[args.device], launch_depth=2)
+        return run_supervisor(
+            topology, str(Path(__file__).resolve()), controller_entry="app", app_args=tuple(sys.argv[1:])
+        )
     args.output.mkdir(parents=True, exist_ok=False)
     host_log_directory = args.output / "host"
     host_log_directory.mkdir()
@@ -299,21 +308,13 @@ def main() -> int:  # noqa: PLR0912, PLR0915 -- one Worker owns the two request 
             )
             for p in specs
         }
-        worker = Worker(
-            level=3,
-            platform="a2a3",
-            runtime="host_build_graph",
-            device_ids=[args.device],
-            num_sub_workers=0,
-            launch_depth=2,
-        )
+        worker = Worker.current()
         chip_handle = worker.register(chip)
-        worker.init()
         from _task_interface import _host_log_directory  # noqa: PLC0415
         from simpler.task_interface import _bind_host_log_session_directory  # noqa: PLC0415
 
         log_directory = Path(_host_log_directory() or _bind_host_log_session_directory())
-        child_pids = list(worker._chip_pids)
+        child_pids = local_chip_pids(worker)
         devices = [{}, {}]
         hosts = [{}, {}]
         layer_cache = {}

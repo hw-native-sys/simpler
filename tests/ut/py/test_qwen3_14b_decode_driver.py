@@ -70,6 +70,10 @@ class _FakeCallConfig:
 class _FakeWorker:
     instances = []
 
+    @staticmethod
+    def _in_mpi_application():
+        return True
+
     def __init__(self, **kwargs):
         self.kwargs = kwargs
         self.events = []

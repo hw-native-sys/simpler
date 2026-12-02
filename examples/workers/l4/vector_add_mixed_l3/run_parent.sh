@@ -10,31 +10,12 @@
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../.." && pwd)"
-
-: "${SIMPLER_VECTOR_ADD_MIXED_L3_REMOTE:?set remote L3 daemon as HOST:PORT}"
-: "${SIMPLER_VECTOR_ADD_MIXED_L3_LOCAL_DEVICES:=0,1}"
-: "${SIMPLER_VECTOR_ADD_MIXED_L3_REMOTE_DEVICES:=0,1}"
-: "${SIMPLER_VECTOR_ADD_MIXED_L3_PLATFORM:=a2a3}"
-: "${SIMPLER_VECTOR_ADD_MIXED_L3_RUNTIME:=tensormap_and_ringbuffer}"
-: "${SIMPLER_VECTOR_ADD_MIXED_L3_SESSION_LISTEN_HOST:=0.0.0.0}"
-: "${SIMPLER_VECTOR_ADD_MIXED_L3_SESSION_TIMEOUT:=120}"
-
 cd "${ROOT_DIR}"
-# The network1 job builds the venv in an earlier step, so a staging failure reaches
-# this script before it reaches python — name it here rather than let `set -e`
-# abort on a bare "No such file or directory".
-if [[ ! -f .venv/bin/activate ]]; then
-  echo "error: ${ROOT_DIR}/.venv/bin/activate not found; create the virtual environment first" >&2
-  exit 1
-fi
-# shellcheck source=/dev/null
 source .venv/bin/activate
-
 exec python -m examples.workers.l4.vector_add_mixed_l3.main \
-  --remote "${SIMPLER_VECTOR_ADD_MIXED_L3_REMOTE}" \
-  --local-devices "${SIMPLER_VECTOR_ADD_MIXED_L3_LOCAL_DEVICES}" \
-  --remote-devices "${SIMPLER_VECTOR_ADD_MIXED_L3_REMOTE_DEVICES}" \
-  --platform "${SIMPLER_VECTOR_ADD_MIXED_L3_PLATFORM}" \
-  --runtime "${SIMPLER_VECTOR_ADD_MIXED_L3_RUNTIME}" \
-  --session-listen-host "${SIMPLER_VECTOR_ADD_MIXED_L3_SESSION_LISTEN_HOST}" \
-  --session-timeout "${SIMPLER_VECTOR_ADD_MIXED_L3_SESSION_TIMEOUT}"
+  --local-host "${SIMPLER_VECTOR_ADD_MIXED_L3_LOCAL_HOST:?set the controller host}" \
+  --remote-host "${SIMPLER_VECTOR_ADD_MIXED_L3_REMOTE_HOST:?set the peer host}" \
+  --python "${SIMPLER_VECTOR_ADD_MIXED_L3_MPI_PYTHON:?set the rank launcher path}" \
+  --local-devices "${SIMPLER_VECTOR_ADD_MIXED_L3_LOCAL_DEVICES:-0,1}" \
+  --remote-devices "${SIMPLER_VECTOR_ADD_MIXED_L3_REMOTE_DEVICES:-0,1}" \
+  "$@"

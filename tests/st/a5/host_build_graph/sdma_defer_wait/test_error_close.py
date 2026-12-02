@@ -8,6 +8,7 @@
 # -----------------------------------------------------------------------------------------------------------
 """Keep communication backing isolated after an accepted SDMA request fails registration."""
 
+import os
 import sys
 from pathlib import Path
 
@@ -61,19 +62,13 @@ def compile_error_case(platform):
     [pytest.param(2, marks=pytest.mark.device_count(2)), pytest.param(4, marks=pytest.mark.device_count(4))],
 )
 @scene_level(3)
-def test_sdma_error_keeps_domain_unreclaimed(st_platform, st_device_ids, ranks, tmp_path, capfd, monkeypatch):
+def test_sdma_error_keeps_domain_unreclaimed(st_platform, st_device_ids, ranks, tmp_path, capfd):
     assert len(st_device_ids) >= ranks
-    device_logs = tmp_path / "ascend"
-    device_logs.mkdir()
-    monkeypatch.setenv("ASCEND_PROCESS_LOG_PATH", str(device_logs))
-    monkeypatch.setenv("ASCEND_GLOBAL_LOG_LEVEL", "3")
-    worker = Worker(
-        level=3, platform=st_platform, runtime="host_build_graph", device_ids=st_device_ids[:ranks], num_sub_workers=0
-    )
+    device_logs = Path(os.environ["ASCEND_PROCESS_LOG_PATH"])
+    worker = Worker.current()
     handle = worker.register(compile_error_case(st_platform))
     closed = False
     try:
-        worker.init()
         source = torch.arange(ELEMENTS, dtype=torch.float32) % 251
         sources = [worker.create_buffer(source.nbytes) for _ in range(ranks)]
         for rank, staging in enumerate(sources):
@@ -123,6 +118,11 @@ def test_sdma_error_keeps_domain_unreclaimed(st_platform, st_device_ids, ranks, 
                 read_host_tensor(readback, source), source + ((rank + 1) % ranks) * 1000, rtol=0, atol=0
             )
         capfd.readouterr()
+        file_offsets = {
+            path: path.stat().st_size
+            for device in st_device_ids[:ranks]
+            for path in (device_logs / "debug" / f"device-{device}").glob("*.log")
+        }
         cursor = error_log_cursor()
         with pytest.raises(RuntimeError) as error:
             submit(True).wait(timeout=45)
@@ -135,7 +135,14 @@ def test_sdma_error_keeps_domain_unreclaimed(st_platform, st_device_ids, ranks, 
         for device in st_device_ids[:ranks]:
             logs = list((device_logs / "debug" / f"device-{device}").glob("*.log"))
             assert logs, f"missing device diagnostics for {device}"
-            native = "\n".join(path.read_text(errors="replace") for path in logs)
+            chunks = []
+            for path in logs:
+                with path.open("rb") as stream:
+                    size = path.stat().st_size
+                    old = file_offsets.get(path, 0)
+                    stream.seek(old if size >= old else 0)
+                    chunks.append(stream.read().decode(errors="replace"))
+            native = "\n".join(chunks)
             assert "error=ASYNC_WAIT_OVERFLOW" in native, native
             assert "runtime failed with rc=-102" in native, native
             assert "resolved=0 expected=1" in native, native

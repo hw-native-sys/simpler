@@ -11,26 +11,13 @@
 
 #include <gtest/gtest.h>
 
-#include <arpa/inet.h>
-#include <netinet/in.h>
-#include <poll.h>
-#include <sys/socket.h>
-#include <unistd.h>
-
 #include <array>
-#include <atomic>
-#include <cerrno>
-#include <csignal>
 #include <chrono>
-#include <condition_variable>
 #include <cstring>
-#include <exception>
 #include <future>
 #include <memory>
-#include <mutex>
 #include <stdexcept>
 #include <string>
-#include <thread>
 #include <utility>
 #include <vector>
 
@@ -42,72 +29,6 @@
 #undef private
 
 namespace {
-
-volatile sig_atomic_t g_sigpipe_count = 0;
-
-void count_sigpipe(int) { ++g_sigpipe_count; }
-
-// Owns a helper server thread and the stop flag it polls, for the whole
-// lifetime of a test body.
-//
-// The stop flag lives here rather than on the test's stack because
-// start_stalling_server() captures it by reference: an unwind that destroyed
-// the flag while the thread still polled it would be a use-after-free. Joining
-// from the destructor covers the other unwind hazard — every socket test
-// constructs a RemoteL3SocketTransport after starting the server, and that
-// constructor throws on a connect or HELLO timeout, which a plain
-// `std::thread` local would meet while still joinable (std::terminate).
-//
-// Declare before the transport so the transport is destroyed first.
-class ScopedServerThread {
-public:
-    explicit ScopedServerThread(std::atomic<bool> *join_observed = nullptr) :
-        join_observed_(join_observed) {}
-    ~ScopedServerThread() { stop_and_join(); }
-
-    ScopedServerThread(const ScopedServerThread &) = delete;
-    ScopedServerThread &operator=(const ScopedServerThread &) = delete;
-
-    std::thread &thread() { return thread_; }
-    std::atomic<bool> &stop_flag() { return stop_; }
-
-    // Idempotent: tests that need the server reaped mid-body call this, and the
-    // destructor then finds nothing joinable.
-    void stop_and_join() {
-        stop_.store(true, std::memory_order_release);
-        if (thread_.joinable()) {
-            thread_.join();
-            if (join_observed_ != nullptr) join_observed_->store(true, std::memory_order_release);
-        }
-    }
-
-private:
-    std::thread thread_;
-    std::atomic<bool> stop_{false};
-    std::atomic<bool> *join_observed_{nullptr};
-};
-
-class ScopedSigpipeCounter {
-public:
-    ScopedSigpipeCounter() {
-        struct sigaction action{};
-        action.sa_handler = count_sigpipe;
-        sigemptyset(&action.sa_mask);
-        action.sa_flags = 0;
-        if (sigaction(SIGPIPE, &action, &old_action_) != 0) {
-            throw std::runtime_error(std::string("sigaction failed: ") + std::strerror(errno));
-        }
-        g_sigpipe_count = 0;
-    }
-
-    ~ScopedSigpipeCounter() { (void)sigaction(SIGPIPE, &old_action_, nullptr); }
-
-    ScopedSigpipeCounter(const ScopedSigpipeCounter &) = delete;
-    ScopedSigpipeCounter &operator=(const ScopedSigpipeCounter &) = delete;
-
-private:
-    struct sigaction old_action_{};
-};
 
 void append_i32(std::vector<uint8_t> &out, int32_t v) {
     uint32_t raw = static_cast<uint32_t>(v);
@@ -148,245 +69,6 @@ constexpr int SERVER_POLL_SLICE_MS = 20;
 constexpr int SERVER_MAX_SLICES = 500;
 constexpr auto SERVER_ACCEPT_TIMEOUT = std::chrono::milliseconds(SERVER_POLL_SLICE_MS * SERVER_MAX_SLICES);
 
-int accept_until_stop(int listener, std::atomic<bool> &stop) {
-    for (int i = 0; i < SERVER_MAX_SLICES; ++i) {
-        struct pollfd pfd{};
-        pfd.fd = listener;
-        pfd.events = POLLIN;
-        int ready = ::poll(&pfd, 1, SERVER_POLL_SLICE_MS);
-        if (ready > 0) return ::accept(listener, nullptr, nullptr);
-        if (ready < 0 && errno != EINTR) return -1;
-        if (stop.load(std::memory_order_acquire)) return -1;
-    }
-    return -1;
-}
-
-// Accept one connection and keep it open until `close_now` requests an RST or
-// `stop` requests graceful teardown. `accepted` is the caller's barrier that
-// the server owns the connected socket.
-uint16_t start_closing_server(
-    std::thread &server_thread, std::atomic<bool> &stop, std::atomic<bool> &accepted, std::atomic<bool> &close_now
-) {
-    int listener = ::socket(AF_INET, SOCK_STREAM, 0);
-    if (listener < 0) throw std::runtime_error(std::string("socket failed: ") + std::strerror(errno));
-    int one = 1;
-    (void)::setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-
-    sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    addr.sin_port = 0;
-    if (::bind(listener, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) != 0) {
-        int err = errno;
-        ::close(listener);
-        throw std::runtime_error(std::string("bind failed: ") + std::strerror(err));
-    }
-    if (::listen(listener, 1) != 0) {
-        int err = errno;
-        ::close(listener);
-        throw std::runtime_error(std::string("listen failed: ") + std::strerror(err));
-    }
-    socklen_t len = sizeof(addr);
-    if (::getsockname(listener, reinterpret_cast<sockaddr *>(&addr), &len) != 0) {
-        int err = errno;
-        ::close(listener);
-        throw std::runtime_error(std::string("getsockname failed: ") + std::strerror(err));
-    }
-    server_thread = std::thread([listener, &stop, &accepted, &close_now]() {
-        int fd = accept_until_stop(listener, stop);
-        if (fd >= 0) {
-            accepted.store(true, std::memory_order_release);
-            // The caller releases this gate only after its transport constructor
-            // returns. An earlier RST can become the nonblocking connect's
-            // SO_ERROR and bypass the error-path assertions that need a live
-            // transport.
-            while (!close_now.load(std::memory_order_acquire) && !stop.load(std::memory_order_acquire)) {
-                std::this_thread::yield();
-            }
-            if (close_now.load(std::memory_order_acquire)) {
-                struct linger rst{};
-                rst.l_onoff = 1;
-                rst.l_linger = 0;
-                (void)::setsockopt(fd, SOL_SOCKET, SO_LINGER, &rst, sizeof(rst));
-            }
-            ::close(fd);
-        }
-        ::close(listener);
-    });
-    return ntohs(addr.sin_port);
-}
-
-bool wait_until_server_accepted(std::atomic<bool> &accepted) {
-    auto deadline = std::chrono::steady_clock::now() + SERVER_ACCEPT_TIMEOUT;
-    while (!accepted.load(std::memory_order_acquire) && std::chrono::steady_clock::now() < deadline) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    }
-    return accepted.load(std::memory_order_acquire);
-}
-
-int make_loopback_listener(uint16_t &port_out) {
-    int listener = ::socket(AF_INET, SOCK_STREAM, 0);
-    if (listener < 0) throw std::runtime_error(std::string("socket failed: ") + std::strerror(errno));
-    int one = 1;
-    (void)::setsockopt(listener, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
-    sockaddr_in addr{};
-    addr.sin_family = AF_INET;
-    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    addr.sin_port = 0;
-    if (::bind(listener, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) != 0) {
-        int err = errno;
-        ::close(listener);
-        throw std::runtime_error(std::string("bind failed: ") + std::strerror(err));
-    }
-    if (::listen(listener, 1) != 0) {
-        int err = errno;
-        ::close(listener);
-        throw std::runtime_error(std::string("listen failed: ") + std::strerror(err));
-    }
-    socklen_t len = sizeof(addr);
-    if (::getsockname(listener, reinterpret_cast<sockaddr *>(&addr), &len) != 0) {
-        int err = errno;
-        ::close(listener);
-        throw std::runtime_error(std::string("getsockname failed: ") + std::strerror(err));
-    }
-    port_out = ntohs(addr.sin_port);
-    return listener;
-}
-
-// Accept one connection and hold it open (sending nothing) until `stop` is set,
-// so a client blocked in read_frame can only end by timing out on its own
-// deadline — never on EOF. Holding well past any client timeout is what lets a
-// test tell an attach-bounded read from a runtime-bounded one; a hard safety cap
-// keeps a failing test from hanging the suite.
-uint16_t start_stalling_server(std::thread &server_thread, std::atomic<bool> &stop) {
-    uint16_t port = 0;
-    int listener = make_loopback_listener(port);
-    server_thread = std::thread([listener, &stop]() {
-        int fd = accept_until_stop(listener, stop);
-        for (int i = 0; i < 500 && !stop.load(std::memory_order_acquire); ++i) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(20));
-        }
-        if (fd >= 0) ::close(fd);
-        ::close(listener);
-    });
-    return port;
-}
-
-// Accept one connection, wait delay_ms, then send a single COMPLETION frame with
-// the given sequence so a client's wait_for_reply(COMPLETION, seq) succeeds.
-uint16_t
-start_delayed_reply_server(std::thread &server_thread, std::atomic<bool> &stop, int delay_ms, uint64_t sequence) {
-    uint16_t port = 0;
-    int listener = make_loopback_listener(port);
-    server_thread = std::thread([listener, &stop, delay_ms, sequence]() {
-        int fd = accept_until_stop(listener, stop);
-        if (fd >= 0) {
-            std::this_thread::sleep_for(std::chrono::milliseconds(delay_ms));
-            remote_l3::FrameHeader header;
-            header.frame_type = remote_l3::FrameType::COMPLETION;
-            header.session_id = 1;
-            header.worker_id = 0;
-            header.sequence = sequence;
-            std::vector<uint8_t> frame = remote_l3::encode_frame(header, {});
-            size_t off = 0;
-            while (off < frame.size()) {
-                ssize_t n = ::send(fd, frame.data() + off, frame.size() - off, MSG_NOSIGNAL);
-                if (n <= 0) break;
-                off += static_cast<size_t>(n);
-            }
-            std::this_thread::sleep_for(std::chrono::milliseconds(50));
-            ::close(fd);
-        }
-        ::close(listener);
-    });
-    return port;
-}
-
-uint16_t start_gated_reply_server(
-    std::thread &server_thread, std::atomic<bool> &stop, std::atomic<bool> &request_received,
-    std::atomic<bool> &send_reply, uint64_t sequence
-) {
-    uint16_t port = 0;
-    int listener = make_loopback_listener(port);
-    server_thread = std::thread([listener, &stop, &request_received, &send_reply, sequence]() {
-        int fd = accept_until_stop(listener, stop);
-        if (fd >= 0) {
-            std::array<uint8_t, remote_l3::FRAME_HEADER_BYTES> request{};
-            size_t offset = 0;
-            while (offset < request.size()) {
-                ssize_t n = ::recv(fd, request.data() + offset, request.size() - offset, 0);
-                if (n <= 0) break;
-                offset += static_cast<size_t>(n);
-            }
-            if (offset == request.size()) {
-                request_received.store(true, std::memory_order_release);
-                while (!send_reply.load(std::memory_order_acquire) && !stop.load(std::memory_order_acquire)) {
-                    std::this_thread::yield();
-                }
-                if (!stop.load(std::memory_order_acquire)) {
-                    remote_l3::FrameHeader header;
-                    header.frame_type = remote_l3::FrameType::COMPLETION;
-                    header.session_id = 1;
-                    header.worker_id = 0;
-                    header.sequence = sequence;
-                    std::vector<uint8_t> frame = remote_l3::encode_frame(header, {});
-                    offset = 0;
-                    while (offset < frame.size()) {
-                        ssize_t n = ::send(fd, frame.data() + offset, frame.size() - offset, MSG_NOSIGNAL);
-                        if (n <= 0) break;
-                        offset += static_cast<size_t>(n);
-                    }
-                }
-            }
-            ::close(fd);
-        }
-        ::close(listener);
-    });
-    return port;
-}
-
-uint16_t start_split_header_reply_server(
-    std::thread &server_thread, std::atomic<bool> &stop, std::atomic<bool> &prefix_sent, std::atomic<bool> &send_suffix,
-    uint64_t sequence
-) {
-    uint16_t port = 0;
-    int listener = make_loopback_listener(port);
-    server_thread = std::thread([listener, &stop, &prefix_sent, &send_suffix, sequence]() {
-        int fd = accept_until_stop(listener, stop);
-        if (fd >= 0) {
-            remote_l3::FrameHeader header;
-            header.frame_type = remote_l3::FrameType::COMPLETION;
-            header.session_id = 1;
-            header.worker_id = 0;
-            header.sequence = sequence;
-            std::vector<uint8_t> frame = remote_l3::encode_frame(header, {});
-            const size_t prefix_size = remote_l3::FRAME_HEADER_BYTES / 2;
-            size_t offset = 0;
-            while (offset < prefix_size) {
-                ssize_t n = ::send(fd, frame.data() + offset, prefix_size - offset, MSG_NOSIGNAL);
-                if (n <= 0) break;
-                offset += static_cast<size_t>(n);
-            }
-            if (offset == prefix_size) {
-                prefix_sent.store(true, std::memory_order_release);
-                while (!send_suffix.load(std::memory_order_acquire) && !stop.load(std::memory_order_acquire)) {
-                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
-                }
-                if (!stop.load(std::memory_order_acquire)) {
-                    while (offset < frame.size()) {
-                        ssize_t n = ::send(fd, frame.data() + offset, frame.size() - offset, MSG_NOSIGNAL);
-                        if (n <= 0) break;
-                        offset += static_cast<size_t>(n);
-                    }
-                }
-            }
-            ::close(fd);
-        }
-        ::close(listener);
-    });
-    return port;
-}
-
 class FakeRemoteTransport : public RemoteL3Transport {
 public:
     int32_t next_error_code{0};
@@ -399,7 +81,7 @@ public:
     CallableKind last_callable_kind{CallableKind::PYTHON_IMPORT};
     int shutdown_calls{0};
 
-    void submit_frame(const std::vector<uint8_t> &frame) override {
+    void submit_frame(const std::vector<uint8_t> &frame, std::optional<double> = std::nullopt) override {
         if (shutdown_calls != 0) throw std::runtime_error("FakeRemoteTransport: submit after shutdown");
         last_frame = frame;
     }
@@ -415,14 +97,16 @@ public:
         return true;
     }
 
-    std::vector<uint8_t> wait_for_reply(remote_l3::FrameType frame_type, uint64_t sequence) override {
+    std::vector<uint8_t>
+    wait_for_reply(remote_l3::FrameType frame_type, uint64_t sequence, std::optional<double> = std::nullopt) override {
         auto submitted = remote_l3::decode_frame(last_frame);
         EXPECT_EQ(submitted.header.sequence, sequence);
         if (submitted.header.frame_type == remote_l3::FrameType::CONTROL) {
             EXPECT_EQ(frame_type, remote_l3::FrameType::CONTROL_REPLY);
             auto control = remote_l3::decode_control(submitted.payload.data(), submitted.payload.size());
             last_control_name = control.control_name;
-            if (control.control_name == remote_l3::ControlName::PREPARE_REGISTER_CALLABLE) {
+            if (control.control_name == remote_l3::ControlName::PREPARE_REGISTER_CALLABLE ||
+                control.control_name == remote_l3::ControlName::PREPARE_CALLABLE) {
                 if (control.command_bytes.size() < 8u) {
                     ADD_FAILURE() << "PREPARE_REGISTER_CALLABLE command is truncated";
                     return {};
@@ -521,6 +205,204 @@ TaskArgs sidecar_free_placeholder_args() {
 
 }  // namespace
 
+namespace {
+
+class ScriptedChipTransport final : public RemoteL3Transport {
+public:
+    std::deque<remote_l3::FrameHeader> sent;
+    std::deque<std::vector<uint8_t>> replies;
+    void submit_frame(const std::vector<uint8_t> &frame, std::optional<double> = {}) override {
+        sent.push_back(remote_l3::decode_frame(frame).header);
+    }
+    void submit_progress_frame(const std::vector<uint8_t> &frame) override { submit_frame(frame); }
+    bool poll_progress_reply(remote_l3::FrameType, uint64_t, std::vector<uint8_t> &reply) override {
+        if (replies.empty()) return false;
+        reply = std::move(replies.front());
+        replies.pop_front();
+        return true;
+    }
+    std::vector<uint8_t> wait_for_reply(remote_l3::FrameType, uint64_t, std::optional<double> = {}) override {
+        throw std::logic_error("Unexpected synchronous command");
+    }
+    void shutdown() override {}
+};
+
+struct MpiChipFixture {
+    Ring ring;
+    ScriptedChipTransport *wire = new ScriptedChipTransport();
+    RemoteL3Endpoint endpoint;
+    explicit MpiChipFixture(unsigned grant) :
+        endpoint(0, 8, "test", std::unique_ptr<RemoteL3Transport>(wire), WorkerEndpointKind::REMOTE_L2, grant) {
+        ring.init(65536);
+    }
+    ~MpiChipFixture() { ring.shutdown(); }
+    uint64_t submit(RunId run, bool staged = false) {
+        auto slot = make_slot(ring, scalar_args());
+        ring.slot_state(slot)->run_id = run;
+        WorkerDispatch dispatch{};
+        dispatch.task_slot = slot;
+        dispatch.dispatch_id = static_cast<uint64_t>(run);
+        dispatch.prepare_only = staged;
+        endpoint.submit_progress(&ring, dispatch);
+        return wire->sent.back().sequence;
+    }
+    WorkerEndpointProgress reply(remote_l3::FrameType type, uint64_t seq, std::vector<uint8_t> payload) {
+        wire->replies.push_back(remote_l3::encode_frame({type, 8, 0, seq}, payload));
+        WorkerEndpointProgress result{};
+        EXPECT_TRUE(endpoint.poll_progress(result));
+        return result;
+    }
+    WorkerEndpointProgress
+    progress(uint64_t seq, WorkerProgressKind kind, uint8_t disposition = 0, uint8_t capacity = 0) {
+        std::vector<uint8_t> receipt(26);
+        receipt[0] = static_cast<uint8_t>(kind);
+        receipt[1] = disposition;
+        receipt[2] = capacity;
+        receipt[10] = receipt[18] = static_cast<uint8_t>(seq);
+        return reply(remote_l3::FrameType::TASK_PROGRESS, seq, receipt);
+    }
+    WorkerEndpointProgress complete(uint64_t seq, const std::string &error = {}) {
+        return reply(
+            remote_l3::FrameType::COMPLETION, seq,
+            remote_l3::encode_completion({seq, static_cast<int>(!error.empty()), error})
+        );
+    }
+};
+
+}  // namespace
+
+TEST(MpiChipProgress, AStagedSuccessorUpgradesItsPreparationAndActivatesOnce) {
+    MpiChipFixture chip(2);
+    const auto seq = chip.submit(91, true);
+    EXPECT_EQ(chip.wire->sent.back().frame_type, remote_l3::FrameType::TASK_STAGE);
+    EXPECT_EQ(
+        chip.progress(seq, WorkerProgressKind::FRAME_STAGED, 1).preparation_disposition,
+        WorkerPreparationDisposition::VALIDATED_ONLY
+    );
+    EXPECT_EQ(
+        chip.progress(seq, WorkerProgressKind::FRAME_STAGED, 2).preparation_disposition,
+        WorkerPreparationDisposition::NATIVE_PREPARED
+    );
+    ASSERT_TRUE(chip.endpoint.activate_progress(91));
+    ASSERT_TRUE(chip.endpoint.activate_progress(91));
+    EXPECT_EQ(chip.wire->sent.size(), 2u);
+    EXPECT_EQ(chip.wire->sent.back().sequence, seq);
+    EXPECT_EQ(chip.wire->sent.back().frame_type, remote_l3::FrameType::TASK_ACTIVATE);
+    EXPECT_EQ(chip.progress(seq, WorkerProgressKind::ACCEPTED).kind, WorkerProgressKind::ACCEPTED);
+    const auto ended = chip.progress(seq, WorkerProgressKind::ENDED, 0, 2);
+    EXPECT_EQ(ended.kind, WorkerProgressKind::ENDED);
+    EXPECT_EQ(ended.completion.admissible_run_resource_sets, 2u);
+    EXPECT_EQ(chip.complete(seq).completion.outcome, EndpointOutcome::SUCCESS);
+    EXPECT_FALSE(chip.endpoint.activate_progress(91));
+}
+
+TEST(MpiChipProgress, PhysicalEndReusesExecutionCreditAndStrongDeliveryKeepsRunIdentity) {
+    MpiChipFixture chip(2);
+    const auto first = chip.submit(40);
+    const auto second = chip.submit(41);
+    EXPECT_THROW(chip.submit(42), std::runtime_error);
+    EXPECT_EQ(chip.progress(second, WorkerProgressKind::ACCEPTED).kind, WorkerProgressKind::ACCEPTED);
+    EXPECT_EQ(chip.progress(second, WorkerProgressKind::ENDED, 0, 1).kind, WorkerProgressKind::ENDED);
+    const auto third = chip.submit(42);
+    auto finished = chip.complete(second);
+    EXPECT_EQ(finished.dispatch.dispatch_id, 41u);
+    std::string first_error(4096, 'a'), third_error(4096, 'c');
+    EXPECT_EQ(chip.complete(third, third_error).completion.error_message, third_error);
+    EXPECT_EQ(chip.complete(first, first_error).completion.error_message, first_error);
+}
+
+TEST(MpiChipProgress, CancellationAddressesOnlyTheLiveSequenceAtEveryGrant) {
+    for (unsigned grant : {1u, 3u}) {
+        MpiChipFixture chip(grant);
+        const auto seq = chip.submit(73);
+        chip.endpoint.request_peer_cancel(74);
+        EXPECT_EQ(chip.wire->sent.size(), 1u);
+        chip.endpoint.request_peer_cancel(73);
+        EXPECT_EQ(chip.wire->sent.back().frame_type, remote_l3::FrameType::TASK_CANCEL);
+        EXPECT_EQ(chip.wire->sent.back().sequence, seq);
+        auto result = chip.complete(seq, "cancelled on device");
+        EXPECT_EQ(result.completion.outcome, EndpointOutcome::TASK_FAILURE);
+        EXPECT_EQ(result.dispatch.dispatch_id, 73u);
+        chip.endpoint.request_peer_cancel(73);
+        EXPECT_EQ(chip.wire->sent.size(), 2u);
+    }
+}
+
+TEST(MpiChipProgress, SingleGrantObservesTheLiveRunOnlyOnce) {
+    MpiChipFixture chip(1);
+    auto seq = chip.submit(51);
+    chip.endpoint.request_observation(50);
+    EXPECT_EQ(chip.wire->sent.size(), 1u);
+    chip.endpoint.request_observation(51);
+    ASSERT_EQ(chip.wire->sent.size(), 2u);
+    EXPECT_EQ(chip.wire->sent.back().frame_type, remote_l3::FrameType::TASK_OBSERVE);
+    EXPECT_EQ(chip.wire->sent.back().sequence, seq);
+    chip.endpoint.request_observation(51);
+    chip.complete(seq);
+    chip.endpoint.request_observation(51);
+    EXPECT_EQ(chip.wire->sent.size(), 2u);
+}
+
+TEST(MpiChipProgress, ObservationDemandSurvivesPublicationAndDefersForAuthorizedSuccessors) {
+    MpiChipFixture chip(2);
+    chip.endpoint.set_observation_demand([](RunId run) {
+        return run == 91;
+    });
+    chip.endpoint.set_activation_permission([](RunId run) {
+        return run == 92;
+    });
+    chip.endpoint.request_observation(91);
+    const auto first = chip.submit(91);
+    const auto second = chip.submit(92, true);
+    chip.endpoint.progress_observations();
+    ASSERT_EQ(chip.wire->sent.size(), 2u);
+    chip.progress(second, WorkerProgressKind::FRAME_STAGED, 2);
+    ASSERT_TRUE(chip.endpoint.activate_progress(92));
+    chip.endpoint.progress_observations();
+    ASSERT_EQ(chip.wire->sent.back().frame_type, remote_l3::FrameType::TASK_OBSERVE);
+    ASSERT_EQ(chip.wire->sent.back().sequence, first);
+    auto sent = chip.wire->sent.size();
+    chip.endpoint.progress_observations();
+    chip.endpoint.request_observation(91);
+    EXPECT_EQ(chip.wire->sent.size(), sent);
+    chip.complete(first);
+    chip.endpoint.request_observation(91);
+    EXPECT_EQ(chip.wire->sent.size(), sent);
+}
+
+TEST(MpiChipProgress, PolicyInspectionRechecksInstallationsAndRetiredSuccessors) {
+    MpiChipFixture chip(3);
+    const auto target = chip.submit(110);
+    const auto old_successor = chip.submit(111, true);
+    bool install = true;
+    chip.endpoint.set_activation_permission([&](RunId run) {
+        if (install) {
+            install = false;
+            chip.submit(112, true);
+        }
+        return run == 111;
+    });
+    chip.endpoint.request_observation(110);
+    EXPECT_EQ(chip.wire->sent.size(), 3u);
+    chip.complete(old_successor);
+    chip.endpoint.request_observation(110);
+    EXPECT_EQ(chip.wire->sent.back().frame_type, remote_l3::FrameType::TASK_OBSERVE);
+    EXPECT_EQ(chip.wire->sent.back().sequence, target);
+}
+
+TEST(MpiChipProgress, AnUnexpectedReceiptFailsEveryUnresolvedDispatch) {
+    MpiChipFixture chip(3);
+    const auto first = chip.submit(82);
+    const auto second = chip.submit(83);
+    chip.submit(84);
+    EXPECT_EQ(chip.complete(first).completion.outcome, EndpointOutcome::SUCCESS);
+    EXPECT_EQ(chip.progress(second, WorkerProgressKind::ENDED).completion.outcome, EndpointOutcome::ENDPOINT_FAILURE);
+    WorkerEndpointProgress remaining{};
+    EXPECT_TRUE(chip.endpoint.poll_progress(remaining));
+    EXPECT_EQ(remaining.completion.outcome, EndpointOutcome::ENDPOINT_FAILURE);
+    EXPECT_FALSE(chip.endpoint.poll_progress(remaining));
+}
+
 TEST(RemoteEndpoint, TaskDispatchUsesProgressSubmissionAndPolling) {
     Ring ring;
     ring.init(1ULL << 20);
@@ -603,14 +485,25 @@ TEST(RemoteEndpoint, RemoteTaskErrorMapsToTaskFailure) {
 }
 
 TEST(RemoteEndpoint, ControlPrepareUsesTypedPrepareCallableFrame) {
-    auto *transport = new FakeRemoteTransport();
-    RemoteL3Endpoint endpoint(3, 99, "fake", std::unique_ptr<RemoteL3Transport>(transport));
-    std::array<uint8_t, CALLABLE_HASH_DIGEST_SIZE> digest{};
-    digest.fill(0x7B);
+    for (const auto kind : {WorkerEndpointKind::REMOTE_L3, WorkerEndpointKind::REMOTE_L2}) {
+        auto *transport = new FakeRemoteTransport();
+        RemoteL3Endpoint endpoint(3, 99, "fake", std::unique_ptr<RemoteL3Transport>(transport), kind);
+        std::array<uint8_t, CALLABLE_HASH_DIGEST_SIZE> digest{};
+        digest.fill(0x7B);
 
-    endpoint.control_prepare(digest.data());
+        endpoint.control_prepare(digest.data());
 
-    EXPECT_EQ(transport->last_control_name, remote_l3::ControlName::PREPARE_CALLABLE);
+        EXPECT_EQ(transport->last_control_name, remote_l3::ControlName::PREPARE_CALLABLE);
+        EXPECT_EQ(
+            transport->last_target_registry, kind == WorkerEndpointKind::REMOTE_L2 ?
+                                                 remote_l3::RemoteRegistryTarget::REMOTE_CHIP_WORKER :
+                                                 remote_l3::RemoteRegistryTarget::REMOTE_TASK_DISPATCHER
+        );
+        EXPECT_EQ(
+            transport->last_callable_kind,
+            kind == WorkerEndpointKind::REMOTE_L2 ? CallableKind::CHIP_CALLABLE : CallableKind::PYTHON_IMPORT
+        );
+    }
 }
 
 TEST(RemoteEndpoint, RemoteRegisterPrepareCarriesRequestedRegistryTarget) {
@@ -630,10 +523,46 @@ TEST(RemoteEndpoint, RemoteRegisterPrepareCarriesRequestedRegistryTarget) {
     EXPECT_EQ(transport->last_callable_kind, CallableKind::CHIP_CALLABLE);
 }
 
+TEST(RemoteEndpoint, ChipMemoryQueriesPreserveCountsAndRejectTruncatedReplies) {
+    auto transport = std::make_unique<FakeRemoteTransport>();
+    auto *peer = transport.get();
+    RemoteL3Endpoint endpoint(3, 99, "fake", std::move(transport), WorkerEndpointKind::REMOTE_L2);
+    append_u64(peer->next_control_result_bytes, 1ULL << 35);
+    EXPECT_EQ(endpoint.control_committed_device_memory(), 1ULL << 35);
+    EXPECT_EQ(peer->last_control_name, remote_l3::ControlName::COMMITTED_DEVICE_MEMORY);
+    append_u64(peer->next_control_result_bytes, 1ULL << 36);
+    auto info = endpoint.control_device_memory_info();
+    EXPECT_EQ(info.free_bytes, 1ULL << 35);
+    EXPECT_EQ(info.total_bytes, 1ULL << 36);
+    EXPECT_EQ(peer->last_control_name, remote_l3::ControlName::DEVICE_MEMORY_INFO);
+    peer->next_control_result_bytes.pop_back();
+    EXPECT_THROW(endpoint.control_device_memory_info(), std::runtime_error);
+}
+
+TEST(RemoteEndpoint, DfxFlushHonorsLeafScopeBudgetAndReport) {
+    auto *peer = new FakeRemoteTransport();
+    RemoteL3Endpoint endpoint(3, 99, "fake", std::unique_ptr<RemoteL3Transport>(peer), WorkerEndpointKind::REMOTE_L2);
+    auto empty_frame = peer->last_frame;
+    EXPECT_THROW(endpoint.control_dfx_flush(0), std::runtime_error);
+    EXPECT_EQ(peer->last_frame, empty_frame);
+    for (uint64_t field : {1, 2, 3, 4})
+        append_u64(peer->next_control_result_bytes, field);
+    auto report = endpoint.control_dfx_flush(1);
+    EXPECT_EQ(peer->last_control_name, remote_l3::ControlName::DFX_FLUSH);
+    EXPECT_EQ(report.session_id, 1u);
+    EXPECT_EQ(report.watermark_epoch, 2u);
+    EXPECT_EQ(report.published, 3u);
+    EXPECT_EQ(report.failed, 4u);
+    peer->next_control_result_bytes.pop_back();
+    EXPECT_THROW(endpoint.control_dfx_flush(1), std::runtime_error);
+    RemoteL3Endpoint l3(0, 77, "fake", std::make_unique<FakeRemoteTransport>());
+    EXPECT_THROW(l3.control_dfx_flush(1), std::runtime_error);
+}
+
 TEST(RemoteEndpoint, RemoteMallocAcceptsValidOwnerHandle) {
     auto *transport = new FakeRemoteTransport();
     transport->next_control_result_bytes =
-        malloc_result(3, 9, 2, static_cast<int32_t>(RemoteAddressSpace::REMOTE_DEVICE), 64);
+        malloc_result(3, 9, 2, static_cast<int32_t>(RemoteAddressSpace::REMOTE_HOST), 64);
     RemoteL3Endpoint endpoint(3, 99, "fake", std::unique_ptr<RemoteL3Transport>(transport));
 
     RemoteBufferHandle handle = endpoint.control_remote_malloc(64);
@@ -643,7 +572,7 @@ TEST(RemoteEndpoint, RemoteMallocAcceptsValidOwnerHandle) {
     EXPECT_EQ(handle.buffer_id, 9u);
     EXPECT_EQ(handle.generation, 2u);
     EXPECT_EQ(handle.import_id, 0u);
-    EXPECT_EQ(handle.address_space, RemoteAddressSpace::REMOTE_DEVICE);
+    EXPECT_EQ(handle.address_space, RemoteAddressSpace::REMOTE_HOST);
     EXPECT_EQ(handle.nbytes, 64u);
 }
 
@@ -663,11 +592,35 @@ TEST(RemoteEndpoint, RemoteMallocRejectsInvalidOwnerHandle) {
         },
         std::invalid_argument
     );
-    expect_reject(malloc_result(3, 0, 2, static_cast<int32_t>(RemoteAddressSpace::REMOTE_DEVICE), 64), 64);
-    expect_reject(malloc_result(3, 9, 0, static_cast<int32_t>(RemoteAddressSpace::REMOTE_DEVICE), 64), 64);
+    expect_reject(malloc_result(3, 9, 2, static_cast<int32_t>(RemoteAddressSpace::REMOTE_DEVICE), 64), 64);
+    expect_reject(malloc_result(3, 0, 2, static_cast<int32_t>(RemoteAddressSpace::REMOTE_HOST), 64), 64);
+    expect_reject(malloc_result(3, 9, 0, static_cast<int32_t>(RemoteAddressSpace::REMOTE_HOST), 64), 64);
     expect_reject(malloc_result(3, 9, 2, static_cast<int32_t>(RemoteAddressSpace::HOST_INLINE), 64), 64);
     expect_reject(malloc_result(3, 9, 2, 99, 64), 64);
-    expect_reject(malloc_result(3, 9, 2, static_cast<int32_t>(RemoteAddressSpace::REMOTE_DEVICE), 32), 64);
+    expect_reject(malloc_result(3, 9, 2, static_cast<int32_t>(RemoteAddressSpace::REMOTE_HOST), 32), 64);
+}
+
+TEST(RemoteEndpoint, UploadAndDownloadUseTheOwnerRangeWithoutOverflow) {
+    auto *transport = new FakeRemoteTransport();
+    RemoteL3Endpoint endpoint(3, 19, "test", std::unique_ptr<RemoteL3Transport>(transport));
+    RemoteBufferHandle handle;
+    handle.worker_id = 3;
+    handle.buffer_id = 4;
+    handle.generation = 1;
+    handle.nbytes = 64;
+    std::array<uint8_t, 65> bytes{};
+    for (const auto [offset, size] : {std::pair<size_t, size_t>{0, 64}, {48, 16}, {64, 0}}) {
+        EXPECT_NO_THROW(endpoint.control_remote_copy_to(handle, offset, bytes.data(), size));
+        transport->next_control_result_bytes.assign(size, 97);
+        EXPECT_NO_THROW(endpoint.control_remote_copy_from(bytes.data(), handle, offset, size));
+        if (size) EXPECT_EQ(bytes[size - 1], 97);
+    }
+    for (const auto [offset, size] : {std::pair<size_t, size_t>{0, 65}, {48, 17}, {65, 0}, {UINT64_MAX, 2}}) {
+        EXPECT_THROW(endpoint.control_remote_copy_to(handle, offset, bytes.data(), size), std::out_of_range);
+        EXPECT_THROW(endpoint.control_remote_copy_from(bytes.data(), handle, offset, size), std::out_of_range);
+    }
+    transport->next_control_result_bytes.assign(12, 42);
+    EXPECT_THROW(endpoint.control_remote_copy_from(bytes.data(), handle, 0, 11), std::runtime_error);
 }
 
 TEST(RemoteEndpoint, RemoteBufferControlsRejectOutOfRangeSlices) {
@@ -697,268 +650,6 @@ TEST(RemoteEndpoint, RemoteBufferControlsRejectOutOfRangeSlices) {
     handle.offset = 0;
     handle.nbytes = 0;
     EXPECT_THROW(endpoint.control_remote_copy_to(handle, 0, bytes.data(), 1), std::invalid_argument);
-}
-
-TEST(RemoteSocketTransport, ClosedPeerWriteDoesNotRaiseSigpipe) {
-    std::atomic<bool> accepted{false};
-    std::atomic<bool> close_now{false};
-    ScopedServerThread server;
-    uint16_t port = start_closing_server(server.thread(), server.stop_flag(), accepted, close_now);
-    RemoteL3SocketTransport transport("127.0.0.1", port, "127.0.0.1", 1, 1.0, 1.0);
-    ASSERT_TRUE(wait_until_server_accepted(accepted));
-    close_now.store(true, std::memory_order_release);
-    server.stop_and_join();
-
-    // Linux loopback delivers the SO_LINGER RST from close() synchronously, so
-    // joining the server puts the peer error on the client socket before this
-    // write.
-    ScopedSigpipeCounter sigpipe_counter;
-    std::vector<uint8_t> frame(4096, 0x5A);
-    bool saw_error = false;
-    for (int i = 0; i < 3; ++i) {
-        try {
-            transport.submit_frame(frame);
-        } catch (const std::runtime_error &) {
-            saw_error = true;
-            break;
-        }
-    }
-
-    EXPECT_TRUE(saw_error) << "peer RST did not land before the write";
-    EXPECT_EQ(g_sigpipe_count, 0);
-    transport.shutdown();
-}
-
-TEST(RemoteEndpoint, IdleSocketProgressStopPreservesLifecycleShutdown) {
-    uint16_t port = 0;
-    int listener = make_loopback_listener(port);
-    ScopedServerThread server;
-    std::vector<uint8_t> received(remote_l3::FRAME_HEADER_BYTES);
-    size_t received_bytes = 0;
-    server.thread() = std::thread([&] {
-        int fd = accept_until_stop(listener, server.stop_flag());
-        if (fd >= 0) {
-            timeval timeout{2, 0};
-            (void)::setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
-            while (received_bytes < received.size()) {
-                ssize_t n = ::recv(fd, received.data() + received_bytes, received.size() - received_bytes, 0);
-                if (n <= 0) break;
-                received_bytes += static_cast<size_t>(n);
-            }
-            ::close(fd);
-        }
-        ::close(listener);
-    });
-    auto transport = std::make_unique<RemoteL3SocketTransport>("127.0.0.1", port, "127.0.0.1", 1, 1.0, 1.0);
-    RemoteL3Endpoint endpoint(0, 1, "socket", std::move(transport));
-    endpoint.request_progress_stop();
-    endpoint.shutdown_child();
-    server.stop_and_join();
-    ASSERT_EQ(received_bytes, remote_l3::FRAME_HEADER_BYTES);
-    auto frame = remote_l3::decode_frame(received);
-    EXPECT_EQ(frame.header.frame_type, remote_l3::FrameType::SHUTDOWN);
-    EXPECT_EQ(frame.header.worker_id, 0);
-    EXPECT_EQ(frame.header.session_id, 1U);
-}
-
-// Every socket test below starts a server thread and then constructs a
-// RemoteL3SocketTransport, whose constructor throws on a connect or HELLO
-// timeout — routine on a loaded box. With a bare `std::thread` local the unwind
-// destroyed it while still joinable, and std::terminate aborted the whole
-// binary mid-suite. Reaching the end of this test at all is the assertion: a
-// regression turns it into an abort, not a failure.
-//
-// The server here never sees a client, so it also pins that a thread parked in
-// accept() is still reapable — the join must not hang.
-TEST(RemoteSocketTransport, ServerThreadIsJoinedWhenTestBodyUnwinds) {
-    bool caught = false;
-    std::atomic<bool> join_observed{false};
-    try {
-        ScopedServerThread server(&join_observed);
-        (void)start_stalling_server(server.thread(), server.stop_flag());
-        throw std::runtime_error("stands in for a transport constructor timeout");
-    } catch (const std::runtime_error &) {
-        caught = true;
-    }
-    EXPECT_TRUE(caught);
-    EXPECT_TRUE(join_observed.load(std::memory_order_acquire));
-}
-
-TEST(RemoteSocketTransport, CtorRejectsNonPositiveTimeouts) {
-    // Validation runs before connect_socket(), so no server is needed.
-    EXPECT_THROW(RemoteL3SocketTransport("127.0.0.1", 1, "127.0.0.1", 1, 0.0, 5.0), std::invalid_argument);
-    EXPECT_THROW(RemoteL3SocketTransport("127.0.0.1", 1, "127.0.0.1", 1, -1.0, 5.0), std::invalid_argument);
-    EXPECT_THROW(RemoteL3SocketTransport("127.0.0.1", 1, "127.0.0.1", 1, 5.0, 0.0), std::invalid_argument);
-    EXPECT_THROW(RemoteL3SocketTransport("127.0.0.1", 1, "127.0.0.1", 1, 5.0, -1.0), std::invalid_argument);
-}
-
-TEST(RemoteSocketTransport, HelloReadBoundedByAttachTimeout) {
-    // Server accepts the command connection but never sends HELLO, so the read
-    // can only end by timing out. A small attach budget (0.2s) and a large
-    // runtime budget (5.0s) tell the two apart: bounding the HELLO read by the
-    // runtime timeout would take ~5s.
-    ScopedServerThread server;
-    uint16_t port = start_stalling_server(server.thread(), server.stop_flag());
-    RemoteL3SocketTransport transport("127.0.0.1", port, "127.0.0.1", 1, /*attach*/ 0.2, /*runtime*/ 5.0);
-
-    EXPECT_THROW(transport.expect_hello_ready(1, 0, "sim"), std::runtime_error);
-    EXPECT_TRUE(transport.last_read_used_attach_deadline_for_test());
-
-    transport.shutdown();
-    server.stop_and_join();
-}
-
-TEST(RemoteSocketTransport, RuntimeReadSurvivesElapsedAttachDeadline) {
-    // The reply arrives after the attach deadline (0.3s) has elapsed. A runtime
-    // read that (wrongly) reused the attach deadline would throw immediately; a
-    // fresh runtime budget (2.0s) receives it. This proves the value split, not
-    // just the path.
-    ScopedServerThread server;
-    uint16_t port = start_delayed_reply_server(server.thread(), server.stop_flag(), /*delay_ms=*/500, /*sequence=*/1);
-    RemoteL3SocketTransport transport("127.0.0.1", port, "127.0.0.1", 1, /*attach*/ 0.3, /*runtime*/ 2.0);
-
-    std::vector<uint8_t> probe(16, 0x11);
-    transport.submit_frame(probe);
-    EXPECT_NO_THROW({
-        auto reply = transport.wait_for_reply(remote_l3::FrameType::COMPLETION, 1);
-        EXPECT_FALSE(reply.empty());
-    });
-
-    transport.shutdown();
-    server.stop_and_join();
-}
-
-TEST(RemoteSocketTransport, ProgressPollDoesNotWaitForDelayedReply) {
-    std::atomic<bool> request_received{false};
-    std::atomic<bool> send_reply{false};
-    ScopedServerThread server;
-    uint16_t port =
-        start_gated_reply_server(server.thread(), server.stop_flag(), request_received, send_reply, /*sequence=*/1);
-    RemoteL3SocketTransport transport("127.0.0.1", port, "127.0.0.1", 1, /*attach*/ 1.0, /*runtime*/ 2.0);
-
-    remote_l3::FrameHeader header;
-    header.frame_type = remote_l3::FrameType::TASK;
-    header.session_id = 1;
-    header.worker_id = 0;
-    header.sequence = 1;
-    transport.submit_progress_frame(remote_l3::encode_frame(header, {}));
-
-    std::vector<uint8_t> reply;
-    EXPECT_FALSE(transport.poll_progress_reply(remote_l3::FrameType::COMPLETION, 1, reply));
-    for (int i = 0; i < 30000 && !request_received.load(std::memory_order_acquire); ++i) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    }
-    ASSERT_TRUE(request_received.load(std::memory_order_acquire));
-    // The server has consumed the request and is held behind send_reply, so
-    // no response exists yet. This is an event/state assertion, independent
-    // of how quickly either thread was scheduled.
-    EXPECT_FALSE(transport.poll_progress_reply(remote_l3::FrameType::COMPLETION, 1, reply));
-
-    send_reply.store(true, std::memory_order_release);
-    bool complete = false;
-    for (int i = 0; i < 30000 && !complete; ++i) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        complete = transport.poll_progress_reply(remote_l3::FrameType::COMPLETION, 1, reply);
-    }
-    EXPECT_TRUE(complete);
-    EXPECT_FALSE(reply.empty());
-    transport.shutdown();
-    server.stop_and_join();
-}
-
-TEST(RemoteSocketTransport, ProgressPollResumesAfterPartialHeader) {
-    std::atomic<bool> prefix_sent{false};
-    std::atomic<bool> send_suffix{false};
-    ScopedServerThread server;
-    uint16_t port =
-        start_split_header_reply_server(server.thread(), server.stop_flag(), prefix_sent, send_suffix, /*sequence=*/1);
-    RemoteL3SocketTransport transport("127.0.0.1", port, "127.0.0.1", 1, /*attach*/ 1.0, /*runtime*/ 2.0);
-
-    remote_l3::FrameHeader header;
-    header.frame_type = remote_l3::FrameType::TASK;
-    header.session_id = 1;
-    header.worker_id = 0;
-    header.sequence = 1;
-    transport.submit_progress_frame(remote_l3::encode_frame(header, {}));
-
-    for (int i = 0; i < 100 && !prefix_sent.load(std::memory_order_acquire); ++i) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(1));
-    }
-    ASSERT_TRUE(prefix_sent.load(std::memory_order_acquire));
-    std::vector<uint8_t> reply;
-    EXPECT_FALSE(transport.poll_progress_reply(remote_l3::FrameType::COMPLETION, 1, reply));
-
-    send_suffix.store(true, std::memory_order_release);
-    bool complete = false;
-    for (int i = 0; i < 100 && !complete; ++i) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(10));
-        complete = transport.poll_progress_reply(remote_l3::FrameType::COMPLETION, 1, reply);
-    }
-    EXPECT_TRUE(complete);
-    EXPECT_EQ(reply.size(), remote_l3::FRAME_HEADER_BYTES);
-    transport.shutdown();
-    server.stop_and_join();
-}
-
-TEST(RemoteSocketTransport, ProgressErrorClearsActiveCommand) {
-    std::atomic<bool> accepted{false};
-    std::atomic<bool> close_now{false};
-    ScopedServerThread server;
-    uint16_t port = start_closing_server(server.thread(), server.stop_flag(), accepted, close_now);
-    RemoteL3SocketTransport transport("127.0.0.1", port, "127.0.0.1", 1, /*attach*/ 1.0, /*runtime*/ 1.0);
-    ASSERT_TRUE(wait_until_server_accepted(accepted));
-    close_now.store(true, std::memory_order_release);
-    server.stop_and_join();
-
-    remote_l3::FrameHeader header;
-    header.frame_type = remote_l3::FrameType::TASK;
-    header.session_id = 1;
-    header.worker_id = 0;
-    header.sequence = 1;
-    std::vector<uint8_t> frame = remote_l3::encode_frame(header, {});
-    transport.submit_progress_frame(frame);
-
-    std::vector<uint8_t> reply;
-    bool saw_error = false;
-    std::string error_message;
-    for (int i = 0; i < 2000 && !saw_error; ++i) {
-        try {
-            if (transport.poll_progress_reply(remote_l3::FrameType::COMPLETION, 1, reply)) break;
-            std::this_thread::sleep_for(std::chrono::milliseconds(1));
-        } catch (const std::runtime_error &error) {
-            saw_error = true;
-            error_message = error.what();
-        }
-    }
-    ASSERT_TRUE(saw_error) << "peer RST did not produce a progress I/O error";
-    EXPECT_EQ(error_message.find("timed out"), std::string::npos);
-    EXPECT_NO_THROW(transport.submit_progress_frame(frame));
-    transport.shutdown();
-}
-
-TEST(RemoteSocketTransport, RuntimeWriteToStalledReaderTimesOut) {
-    // The peer accepts but never reads; a large frame overruns the socket buffers
-    // so a single blocking send() would hang past the runtime deadline. The fd is
-    // persistently O_NONBLOCK, so the write re-polls under the deadline and throws.
-    ScopedServerThread server;
-    uint16_t port = start_stalling_server(server.thread(), server.stop_flag());
-    RemoteL3SocketTransport transport("127.0.0.1", port, "127.0.0.1", 1, /*attach*/ 1.0, /*runtime*/ 0.5);
-
-    std::vector<uint8_t> big(16 * 1024 * 1024, 0x7E);
-    EXPECT_THROW(
-        {
-            try {
-                transport.submit_frame(big);
-            } catch (const std::runtime_error &error) {
-                EXPECT_NE(std::string(error.what()).find("timed out writing frame"), std::string::npos);
-                throw;
-            }
-        },
-        std::runtime_error
-    );
-
-    transport.shutdown();
-    server.stop_and_join();
 }
 
 TEST(RemoteEndpoint, BareHostPointerWithoutSidecarIsRejectedAtSubmission) {
@@ -1008,224 +699,7 @@ TEST(RemoteEndpoint, SidecarFreePlaceholderIsRejectedAtSubmission) {
     ring.shutdown();
 }
 
-namespace {
-
-std::vector<uint8_t> ready_mpi_mailbox(int32_t world_size) {
-    using namespace mpi_group_mailbox;
-    std::vector<uint8_t> mailbox(MAILBOX_BYTES, 0);
-    std::memcpy(mailbox.data() + OFF_MAGIC, MAGIC, sizeof(MAGIC));
-    const uint32_t header_bytes = HEADER_BYTES;
-    const uint64_t mailbox_bytes = MAILBOX_BYTES;
-    const uint32_t size = static_cast<uint32_t>(world_size);
-    const int32_t ready = static_cast<int32_t>(GroupState::READY);
-    const int32_t idle = static_cast<int32_t>(RequestState::IDLE);
-    std::memcpy(mailbox.data() + OFF_HEADER_BYTES, &header_bytes, sizeof(header_bytes));
-    std::memcpy(mailbox.data() + OFF_MAILBOX_BYTES, &mailbox_bytes, sizeof(mailbox_bytes));
-    std::memcpy(mailbox.data() + OFF_WORLD_SIZE, &size, sizeof(size));
-    std::memcpy(mailbox.data() + OFF_GROUP_STATE, &ready, sizeof(ready));
-    std::memcpy(mailbox.data() + OFF_REQUEST_STATE, &idle, sizeof(idle));
-    return mailbox;
-}
-
-int32_t mailbox_state(const std::vector<uint8_t> &mailbox, size_t offset) {
-    int32_t value = 0;
-    __atomic_load(reinterpret_cast<const int32_t *>(mailbox.data() + offset), &value, __ATOMIC_ACQUIRE);
-    return value;
-}
-
-void set_mailbox_state(std::vector<uint8_t> &mailbox, size_t offset, int32_t value) {
-    __atomic_store(reinterpret_cast<int32_t *>(mailbox.data() + offset), &value, __ATOMIC_RELEASE);
-}
-
-void respond_with_payloads(std::vector<uint8_t> &mailbox, const std::vector<std::vector<uint8_t>> &payloads) {
-    using namespace mpi_group_mailbox;
-    while (mailbox_state(mailbox, OFF_REQUEST_STATE) != static_cast<int32_t>(RequestState::REQUEST_READY)) {}
-    const uint32_t count = static_cast<uint32_t>(payloads.size());
-    std::memcpy(mailbox.data() + RESPONSE_OFFSET, &count, sizeof(count));
-    size_t offset = RESPONSE_OFFSET + 4;
-    size_t response_bytes = 4 + 4 * payloads.size();
-    for (const auto &payload : payloads) {
-        const uint32_t size = static_cast<uint32_t>(payload.size());
-        std::memcpy(mailbox.data() + offset, &size, sizeof(size));
-        offset += 4;
-        response_bytes += payload.size();
-    }
-    for (const auto &payload : payloads) {
-        if (!payload.empty()) std::memcpy(mailbox.data() + offset, payload.data(), payload.size());
-        offset += payload.size();
-    }
-    std::memcpy(mailbox.data() + OFF_RESPONSE_COUNT, &count, sizeof(count));
-    const uint32_t encoded_bytes = static_cast<uint32_t>(response_bytes);
-    std::memcpy(mailbox.data() + OFF_RESPONSE_BYTES, &encoded_bytes, sizeof(encoded_bytes));
-    set_mailbox_state(mailbox, OFF_REQUEST_STATE, static_cast<int32_t>(mpi_group_mailbox::RequestState::TASK_DONE));
-}
-
-}  // namespace
-
-TEST(MpiGroupMailboxChannel, FullGroupTaskUsesOnePerRankEnvelope) {
-    using namespace mpi_group_mailbox;
-    auto mailbox = ready_mpi_mailbox(2);
-    MpiGroupMailboxChannel channel(mailbox.data(), mailbox.size(), 2, -1, 2.0);
-    std::vector<uint8_t> reply0;
-    std::vector<uint8_t> reply1;
-    std::thread rank0([&]() {
-        reply0 = channel.exchange_group_task({0x10}, 0, 7, 2);
-    });
-    std::thread rank1([&]() {
-        reply1 = channel.exchange_group_task({0x20}, 1, 7, 2);
-    });
-
-    while (mailbox_state(mailbox, OFF_REQUEST_STATE) != static_cast<int32_t>(RequestState::REQUEST_READY)) {}
-    uint32_t target = 0;
-    uint32_t request_count = 0;
-    std::memcpy(&target, mailbox.data() + OFF_TARGET, sizeof(target));
-    std::memcpy(&request_count, mailbox.data() + OFF_REQUEST_COUNT, sizeof(request_count));
-    EXPECT_EQ(target, static_cast<uint32_t>(Target::PER_RANK));
-    EXPECT_EQ(request_count, 2U);
-    respond_with_payloads(mailbox, {{0xA0}, {0xA1}});
-
-    rank0.join();
-    rank1.join();
-    EXPECT_EQ(reply0, std::vector<uint8_t>({0xA0}));
-    EXPECT_EQ(reply1, std::vector<uint8_t>({0xA1}));
-    EXPECT_EQ(mailbox_state(mailbox, OFF_REQUEST_STATE), static_cast<int32_t>(RequestState::IDLE));
-}
-
-TEST(MpiGroupMailboxChannel, RejectsNonZeroReservedHeaderBytes) {
-    using namespace mpi_group_mailbox;
-    auto mailbox = ready_mpi_mailbox(1);
-    mailbox[RESERVED_OFFSET + 8] = 1;
-    EXPECT_THROW(MpiGroupMailboxChannel(mailbox.data(), mailbox.size(), 1, -1, 1.0), std::invalid_argument);
-}
-
-TEST(MpiGroupMailboxChannel, TimeoutMakesGroupTerminal) {
-    using namespace mpi_group_mailbox;
-    auto mailbox = ready_mpi_mailbox(1);
-    MpiGroupMailboxChannel channel(mailbox.data(), mailbox.size(), 1, -1, 0.01);
-    EXPECT_THROW(channel.exchange_group_task({0x10}, 0, 9, 1), std::runtime_error);
-    EXPECT_TRUE(channel.terminal());
-    EXPECT_EQ(mailbox_state(mailbox, OFF_GROUP_STATE), static_cast<int32_t>(GroupState::TERMINAL));
-}
-
-TEST(MpiGroupMailboxChannel, GroupArrivalTimeoutFailsTaskWithoutKillingGroup) {
-    using namespace mpi_group_mailbox;
-    auto mailbox = ready_mpi_mailbox(2);
-    MpiGroupMailboxChannel channel(mailbox.data(), mailbox.size(), 2, -1, 0.05);
-    EXPECT_THROW(channel.exchange_group_task({0x10}, 0, 9, 2), std::runtime_error);
-    EXPECT_FALSE(channel.terminal());
-    EXPECT_EQ(mailbox_state(mailbox, OFF_GROUP_STATE), static_cast<int32_t>(GroupState::READY));
-    // The withdrawn arrival leaves a clean slate: a later full batch succeeds.
-    std::vector<uint8_t> reply0;
-    std::vector<uint8_t> reply1;
-    std::thread rank0([&]() {
-        reply0 = channel.exchange_group_task({0x11}, 0, 10, 2);
-    });
-    std::thread rank1([&]() {
-        reply1 = channel.exchange_group_task({0x21}, 1, 10, 2);
-    });
-    respond_with_payloads(mailbox, {{0xB0}, {0xB1}});
-    rank0.join();
-    rank1.join();
-    EXPECT_EQ(reply0, std::vector<uint8_t>({0xB0}));
-    EXPECT_EQ(reply1, std::vector<uint8_t>({0xB1}));
-}
-
-TEST(MpiGroupMailboxChannel, CompletedReplyWinsAfterTimedWaitReacquiresMutex) {
-    using namespace mpi_group_mailbox;
-    using namespace std::chrono_literals;
-    auto mailbox = ready_mpi_mailbox(2);
-    MpiGroupMailboxChannel channel(mailbox.data(), mailbox.size(), 2, -1, 0.5);
-    auto reply = std::async(std::launch::async, [&] {
-        return channel.exchange_group_task({0x10}, 0, 9, 2);
-    });
-    const auto ready_deadline = std::chrono::steady_clock::now() + 2s;
-    while (true) {
-        std::lock_guard<std::mutex> lock(channel.group_mu_);
-        if (channel.group_arrived_ == 1) break;
-        ASSERT_LT(std::chrono::steady_clock::now(), ready_deadline);
-    }
-    ASSERT_EQ(reply.wait_for(5ms), std::future_status::timeout);
-    {
-        std::lock_guard<std::mutex> lock(channel.group_mu_);
-        // A completed leader has moved the frames and departed before its peer reacquires this mutex.
-        auto dispatched_frames = std::move(channel.group_frames_);
-        EXPECT_EQ(dispatched_frames.size(), 2u);
-        channel.group_frames_.clear();
-        channel.group_replies_ = {{0xB0}, {0xB1}};
-        channel.group_done_ = true;
-        channel.group_leader_running_ = false;
-        channel.group_departed_ = 1;
-        std::this_thread::sleep_for(600ms);
-    }
-    EXPECT_EQ(reply.get(), std::vector<uint8_t>({0xB0}));
-    EXPECT_FALSE(channel.group_active_);
-    EXPECT_FALSE(channel.terminal());
-}
-
-TEST(MpiGroupMailboxChannel, RetiredPriorBatchWinsAfterTimedWaitReacquiresMutex) {
-    using namespace mpi_group_mailbox;
-    using namespace std::chrono_literals;
-    auto mailbox = ready_mpi_mailbox(1);
-    MpiGroupMailboxChannel channel(mailbox.data(), mailbox.size(), 1, -1, 0.5);
-    channel.group_active_ = true;
-    channel.group_task_slot_ = 9;
-    auto reply = std::async(std::launch::async, [&] {
-        return channel.exchange_group_task({0x10}, 0, 10, 1);
-    });
-    ASSERT_EQ(reply.wait_for(5ms), std::future_status::timeout);
-    {
-        std::lock_guard<std::mutex> lock(channel.group_mu_);
-        channel.group_active_ = false;
-        std::this_thread::sleep_for(600ms);
-    }
-    const auto request_deadline = std::chrono::steady_clock::now() + 2s;
-    while (mailbox_state(mailbox, OFF_REQUEST_STATE) != static_cast<int32_t>(RequestState::REQUEST_READY) &&
-           reply.wait_for(0ms) != std::future_status::ready && std::chrono::steady_clock::now() < request_deadline) {}
-    if (mailbox_state(mailbox, OFF_REQUEST_STATE) == static_cast<int32_t>(RequestState::REQUEST_READY))
-        respond_with_payloads(mailbox, {{0xB0}});
-    EXPECT_EQ(reply.get(), std::vector<uint8_t>({0xB0}));
-    EXPECT_FALSE(channel.terminal());
-}
-
-TEST(MpiGroupMailboxTransport, GroupProgressSubmitAndPollRoundTrip) {
-    using namespace mpi_group_mailbox;
-    auto mailbox = ready_mpi_mailbox(2);
-    auto channel = std::make_shared<MpiGroupMailboxChannel>(mailbox.data(), mailbox.size(), 2, -1, 2.0);
-    MpiGroupMailboxTransport rank0(channel, 0);
-    MpiGroupMailboxTransport rank1(channel, 1);
-
-    auto task_frame = [](int32_t worker_id, uint64_t sequence) {
-        remote_l3::FrameHeader header;
-        header.frame_type = remote_l3::FrameType::TASK;
-        header.session_id = 77;
-        header.worker_id = worker_id;
-        header.sequence = sequence;
-        return remote_l3::encode_frame(header, {0x11});
-    };
-    auto completion_frame = [](int32_t worker_id, uint64_t sequence, uint8_t marker) {
-        remote_l3::FrameHeader header;
-        header.frame_type = remote_l3::FrameType::COMPLETION;
-        header.session_id = 77;
-        header.worker_id = worker_id;
-        header.sequence = sequence;
-        return remote_l3::encode_frame(header, {marker});
-    };
-
-    rank0.submit_group_progress_frame(task_frame(10, 21), 7, 0, 2);
-    std::vector<uint8_t> reply;
-    EXPECT_FALSE(rank0.poll_progress_reply(remote_l3::FrameType::COMPLETION, 21, reply));
-    rank1.submit_group_progress_frame(task_frame(11, 22), 7, 1, 2);
-
-    respond_with_payloads(mailbox, {completion_frame(10, 21, 0xA0), completion_frame(11, 22, 0xA1)});
-
-    while (!rank0.poll_progress_reply(remote_l3::FrameType::COMPLETION, 21, reply)) {}
-    EXPECT_EQ(remote_l3::decode_frame(reply).payload, std::vector<uint8_t>({0xA0}));
-    while (!rank1.poll_progress_reply(remote_l3::FrameType::COMPLETION, 22, reply)) {}
-    EXPECT_EQ(remote_l3::decode_frame(reply).payload, std::vector<uint8_t>({0xA1}));
-    EXPECT_EQ(mailbox_state(mailbox, OFF_REQUEST_STATE), static_cast<int32_t>(RequestState::IDLE));
-}
-
-TEST(RemoteEndpoint, TransferRequestReachesTheV4GateBeforeAnyFrameIsSent) {
+TEST(RemoteEndpoint, TransferRequestReachesTheEncoderBeforeAnyFrameIsSent) {
     for (TensorTransfer transfer : {TensorTransfer::NONE, TensorTransfer::H2D}) {
         SCOPED_TRACE(static_cast<int>(transfer));
         Ring ring;
@@ -1247,20 +721,13 @@ TEST(RemoteEndpoint, TransferRequestReachesTheV4GateBeforeAnyFrameIsSent) {
         RemoteL3Endpoint endpoint(3, 99, "fake", std::unique_ptr<RemoteL3Transport>(transport));
         WorkerDispatch dispatch;
         dispatch.task_slot = slot;
-        if (transfer == TensorTransfer::NONE) {
-            try {
-                endpoint.submit_progress(&ring, dispatch);
-                ADD_FAILURE() << "v4 must not erase an explicit HOST/NONE request";
-            } catch (const std::runtime_error &error) {
-                EXPECT_NE(std::string(error.what()).find("protocol version 4"), std::string::npos);
-            }
-            EXPECT_TRUE(transport->last_frame.empty());
-        } else {
-            EXPECT_NO_THROW(endpoint.submit_progress(&ring, dispatch));
-            EXPECT_FALSE(transport->last_frame.empty());
-            WorkerEndpointProgress progress;
-            EXPECT_TRUE(endpoint.poll_progress(progress));
-        }
+        ASSERT_NO_THROW(endpoint.submit_progress(&ring, dispatch));
+        const auto frame = remote_l3::decode_frame(transport->last_frame);
+        const auto task = remote_l3::decode_task_payload(frame.payload.data(), frame.payload.size());
+        ASSERT_EQ(task.args.transfers.size(), 1u);
+        EXPECT_EQ(task.args.transfers[0], transfer);
+        WorkerEndpointProgress progress;
+        EXPECT_TRUE(endpoint.poll_progress(progress));
         ring.shutdown();
     }
 }

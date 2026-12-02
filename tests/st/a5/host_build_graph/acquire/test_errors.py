@@ -17,7 +17,7 @@ from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import CallConfig, DataType, TaskArgs, TensorArgType
 from simpler.worker import Worker
 
-from simpler_setup.scene_test import compile_chip_callable_spec
+from simpler_setup.scene_test import compile_chip_callable_spec, scene_level
 
 pytestmark = [
     pytest.mark.platforms(["a5", "a5sim"]),
@@ -46,6 +46,7 @@ def build_callable(platform):
     return compile_chip_callable_spec(spec, platform, "host_build_graph", (__file__, platform, "host_build_graph"))
 
 
+@scene_level(2)
 def test_overwide_cohort_rejection_leaves_ordinary_run_usable(st_platform, st_device_ids, capfd, drain_host_log):
     worker = Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=int(st_device_ids[0]))
     buffer = None

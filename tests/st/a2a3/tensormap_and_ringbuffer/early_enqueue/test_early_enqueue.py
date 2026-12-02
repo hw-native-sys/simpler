@@ -97,7 +97,6 @@ passed.
 """
 
 import contextlib
-import ctypes
 import re
 import tempfile
 import threading
@@ -106,29 +105,21 @@ from pathlib import Path
 
 import pytest
 import torch
+from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import (
-    MAILBOX_RUN_ENTRY_STRIDE,
-    MAILBOX_RUN_ENTRY_TABLE_OFFSET,
     DataType,
     TaskArgs,
     TensorArgType,
-    mailbox_run_entry_count,
-)
-from simpler.task_interface import ArgDirection as D
-from simpler.worker import (
-    _OFF_ENTRY_ACCEPTED,
-    _OFF_ENTRY_GENERATION,
-    _OFF_ENTRY_STATE,
-    _TASK_ACCEPTED,
-    _TASK_LAUNCHED,
-    _mailbox_load_i32,
-    _mailbox_load_u64,
-    _read_run_entry_identity,
 )
 
 from simpler_setup import SceneTestCase, scene_test
 from simpler_setup.scene_test import build_output_prefix
+from simpler_setup.tools.mpi_chip_evidence import ChipEvidence, TaskPhase, local_chip_pids
 from simpler_setup.tools.strace_timing import parse_spans
+
+_TASK_LAUNCHED = TaskPhase.LAUNCHED
+_TASK_ACCEPTED = True
+
 
 #: The point-in-time host span one joined launch publishes, carrying both run identities and
 #: carrying `observed` separately from `unfired` so a failed query reads as a failed query.
@@ -246,69 +237,12 @@ def _negotiated_frame_counts(worker):
 
 @contextlib.contextmanager
 def _frame_views(worker, chip_index=0):
-    """One endpoint's negotiated task frames as ``(address, buffer)``, all released before exit.
-
-    A view sliced out of the chip mailbox's shared memory is an *export* of it, and an export is
-    exactly what makes ``SharedMemory.close()`` raise ``BufferError``. A failing assertion keeps
-    the frame locals of everything on the stack alive into the fixture's ``Worker.close()``, so a
-    view this module does not release itself becomes a teardown error that replaces the case's own
-    finding. Releasing them here is what keeps a failure readable.
-
-    ``_CaseRuns`` and ``_RunTrace`` deliberately keep none of these: the first stores an integer
-    floor and identity tuples, the second file offsets, so a view's lifetime is this scope's alone.
-    """
-    shm_buf = worker._chip_shms[chip_index].buf  # noqa: SLF001 -- white-box mailbox observation
-    assert shm_buf is not None
-    # Left unnamed on purpose: a ctypes object built from a buffer holds an export for as long as
-    # it lives, so binding it would reintroduce exactly the leak this function exists to close.
-    mailbox_addr = ctypes.addressof(ctypes.c_char.from_buffer(shm_buf))
-    # One view per run-state entry, which is where a run's whole life is
-    # published: the 64 KiB request frames carry only the payload and go back to
-    # the parent as soon as the child has copied it out.
-    entry_count = mailbox_run_entry_count(_negotiated_frame_counts(worker)[chip_index])
-    views = [
-        shm_buf[
-            MAILBOX_RUN_ENTRY_TABLE_OFFSET + index * MAILBOX_RUN_ENTRY_STRIDE : MAILBOX_RUN_ENTRY_TABLE_OFFSET
-            + (index + 1) * MAILBOX_RUN_ENTRY_STRIDE
-        ]
-        for index in range(entry_count)
-    ]
-    try:
-        yield [
-            (mailbox_addr + MAILBOX_RUN_ENTRY_TABLE_OFFSET + index * MAILBOX_RUN_ENTRY_STRIDE, view)
-            for index, view in enumerate(views)
-        ]
-    finally:
-        for view in views:
-            view.release()
+    yield ChipEvidence(worker, chip_index)
 
 
 def _coherent_snapshot(entries):
-    """Every entry's ``(identity, state, accepted)`` at one instant, or None.
-
-    Two passes over the **states**, not only over the identities. A single pass is not an
-    instant: it can read entry A launched, and then — after A has retired and its successor E
-    has launched — read E launched too, and report both as launched when neither overlapped the
-    other. Re-reading every state and requiring each to be unchanged is what makes the returned
-    set a claim about one point in time rather than about a window.
-
-    The identities are re-read for the same reason they always were: an entry whose identity
-    moved between the passes was reused mid-read, so nothing sampled from it names a run.
-    """
-    before_identity = [_read_run_entry_identity(buf) for _, buf in entries]
-
-    def _states():
-        return [
-            (_mailbox_load_i32(addr + _OFF_ENTRY_STATE), _mailbox_load_i32(addr + _OFF_ENTRY_ACCEPTED))
-            for addr, _ in entries
-        ]
-
-    before_state = _states()
-    after_state = _states()
-    after_identity = [_read_run_entry_identity(buf) for _, buf in entries]
-    if before_identity != after_identity or before_state != after_state:
-        return None
-    return [(identity, state, accepted) for identity, (state, accepted) in zip(after_identity, after_state)]
+    """Return one locked snapshot of the MPI receiver's per-dispatch progress."""
+    return [(identity, phase, accepted) for identity, phase, accepted, _, _ in entries.rows()]
 
 
 def _run_key(identity):
@@ -485,7 +419,7 @@ class _RunTrace:
 
     def __init__(self, worker):
         directory = Path(_child_log_directory())
-        self._pids = list(worker._chip_pids)  # noqa: SLF001 -- white-box child attribution
+        self._pids = local_chip_pids(worker)  # noqa: SLF001 -- white-box child attribution
         # Worker forks and appends chip PIDs in its explicit configured device order.
         # A failed observation need not emit a device-boundary timing row.
         config = getattr(worker, "_config", {})
@@ -953,10 +887,9 @@ class _A2a3TmrEarlyEnqueueBase(SceneTestCase):
     def _endpoint_pid(worker, chip_index=0):
         """The chip child whose records are this endpoint's.
 
-        ``_chip_pids`` and ``_chip_shms`` are appended together in device order, so one chip index
-        names the same child in the mailbox views, in the negotiated counts and in the log cursor.
+        The MPI endpoint HELLO identifies the process that owns the chip and writes its native log.
         """
-        return worker._chip_pids[chip_index]  # noqa: SLF001 -- white-box child attribution
+        return local_chip_pids(worker)[chip_index]  # noqa: SLF001 -- white-box child attribution
 
     @staticmethod
     def _tensor_from_host_buffer(worker, value):
@@ -1879,13 +1812,8 @@ _OBSERVER_READY_BUDGET_S = 10.0
 class _EntrySampler:
     """Background sampling of one endpoint's run-state entries, with a proved ownership boundary.
 
-    The sampler reads integer addresses into the chip mailbox's shared memory, so it must be
-    *proved* stopped before that mapping can go. A timed `join` whose result is not checked proves
-    nothing, and raising after a timeout still unwinds into the release — so this holds its own
-    export of the shared buffer for the thread's whole life. An export is what makes
-    ``SharedMemory.close()`` raise ``BufferError`` rather than unmap, so a sampler that will not
-    stop leaves the segment mapped and its close reports the live reader, instead of this case
-    reading freed memory. The export is released only after the thread is observed dead.
+    Each sample acquires the Worker's operation lease while copying the endpoint's current
+    MPI receipts. Shutdown joins the observer before the case starts tearing down its Worker.
 
     `__enter__` returns once the sampler has completed a sample, so "sampling spans the body" is
     established rather than assumed from `Thread.start`. A sampler that raises carries its
@@ -1902,9 +1830,6 @@ class _EntrySampler:
         self._stop = threading.Event()
         self._ready = threading.Event()
         self._error: BaseException | None = None
-        shm_buf = worker._chip_shms[chip_index].buf  # noqa: SLF001 -- white-box mailbox observation
-        assert shm_buf is not None
-        self._mapping_hold = shm_buf[0:1]
         self._thread = threading.Thread(target=self._run, daemon=True)
         self.samples = 0
         self.incoherent = 0
@@ -1946,12 +1871,7 @@ class _EntrySampler:
         self._stop.set()
         self._thread.join(timeout=_OBSERVER_JOIN_BUDGET_S)
         if self._thread.is_alive():
-            raise AssertionError(
-                f"the entry sampler did not exit within {_OBSERVER_JOIN_BUDGET_S}s of being stopped; its export "
-                f"of the chip mailbox is deliberately still held, so this endpoint's shared memory stays mapped "
-                f"and its close will report the live reader rather than this case reading freed memory"
-            )
-        self._mapping_hold.release()
+            raise AssertionError(f"the entry sampler did not exit within {_OBSERVER_JOIN_BUDGET_S}s of being stopped")
 
     def __exit__(self, exc_type, _exc, _tb):
         self._shutdown()
@@ -2225,29 +2145,8 @@ _WORKED_SUBMISSIONS = 64
 
 
 def _held_run_sets(entries):
-    """Which resource sets hold a run at one coherent instant, or None.
-
-    An entry's generation is odd while it is occupied and even once released, so the odd ones are
-    the runs in flight — staged, activated and launched alike — and the sets they name are the
-    capacity actually in use. That is a different number from how many are *launched*: a run
-    holding its set while it waits behind the launch budget is precisely what the sets beyond that
-    budget buy, and it is the only observation that separates the two bounds.
-
-    Two passes, for the reason :func:`_coherent_snapshot` takes two: one pass over a table being
-    refilled can read a set after it was released and another before it was taken, and so report an
-    instant that never existed.
-    """
-
-    def _read():
-        return [
-            (_mailbox_load_u64(addr + _OFF_ENTRY_GENERATION), _read_run_entry_identity(buf)[2]) for addr, buf in entries
-        ]
-
-    before = _read()
-    after = _read()
-    if before != after:
-        return None
-    return {slot for generation, slot in after if generation % 2 == 1}
+    """Physical lease slots with staged or accepted device work at one receipt boundary."""
+    return entries.held_slots()
 
 
 def _observe_launch_prefix(entries, want, timeout, case_runs):

@@ -180,4 +180,8 @@ def main() -> None:
 
 
 if __name__ == "__main__":
+    if "--child" in sys.argv[1:]:
+        from simpler.mpi_direct_supervisor import run_local_l2_script
+
+        raise SystemExit(run_local_l2_script(__file__, default_platform="a5"))
     main()

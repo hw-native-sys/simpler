@@ -21,6 +21,7 @@ import torch
 from simpler.task_interface import CallConfig, DataType, TaskArgs, TensorArgType
 from simpler.worker import Worker
 
+from simpler_setup.scene_test import scene_level
 from simpler_setup.tools._runtime_dispatch import CALENDAR_MODEL
 from simpler_setup.tools.swimlane_converter import read_perf_data
 
@@ -100,6 +101,7 @@ def _check_normalized_capture(path, mask):
 
 
 @pytest.mark.parametrize("mask", _mask_params())
+@scene_level(2)
 def test_single_block_sync_request_preserves_execution(st_platform, st_device_ids, mask, sync_probe):
     worker = Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=int(st_device_ids[0]))
     buffers = []
@@ -138,6 +140,7 @@ def test_single_block_sync_request_preserves_execution(st_platform, st_device_id
 
 
 @pytest.mark.parametrize("mask", _mask_params())
+@scene_level(2)
 def test_sync_start_excess_capacity_is_refused(st_platform, st_device_ids, mask, sync_probe, capfd, drain_host_log):
     # The oversized shapes exceed every supported A5 topology, including 36 C / 72 V.
     blocks = 73 if mask in (2, 4) else 37

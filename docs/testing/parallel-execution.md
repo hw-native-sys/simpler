@@ -196,6 +196,12 @@ When a subprocess completes, its devices return to the free set and the queue is
 
 ### L2 phase xdist fanout per device
 
+Each local xdist worker executes pytest in a singleton MPI rank bound to its
+allocated device. Its Worker pool can reuse a chip across classes and retire
+it before a class that needs a different configuration. The serial L2 phase
+and the standalone scene runner use the same application entry and device
+ownership. Each rank reports its cleanup when pytest or the scene exits.
+
 After the Resource phase drains, one subprocess is spawned per runtime:
 
 ```text

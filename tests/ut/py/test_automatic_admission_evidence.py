@@ -10,24 +10,22 @@
 """Reject stale mailbox capacity and join native epochs to exact sampled leases."""
 
 import contextlib
-import ctypes
-import struct
 import threading
 from types import SimpleNamespace
 
 import pytest
 import torch
-from simpler import worker as worker_mod
 from simpler.buffer import create_host_shared_buffer, mint_owner_instance_id
 
 from tests.st import automatic_admission_support as support
 from tests.st.a2a3.tensormap_and_ringbuffer.early_enqueue import test_early_enqueue as stream_evidence
+from tests.ut.py.mpi_worker_topology import receipt_worker
 
 
-@pytest.mark.parametrize("state,generation", [(support._TASK_DONE, 3), (support._IDLE, 4)])
-def test_completion_capacity_survives_parent_entry_release(state, generation):
+@pytest.mark.parametrize("generation", [3, 4])
+def test_completion_capacity_survives_parent_receipt_retirement(generation):
     identity = (1, 7, 0, 9, 11, 0, 0, 1)
-    row = (identity, state, support._TASK_ACCEPTED, generation, 2)
+    row = (identity, support._TASK_DONE, support._TASK_ACCEPTED, generation, 2)
     assert support.completed_capacity(row, 7)
     assert not support.completed_capacity(row, 8)
 
@@ -35,9 +33,9 @@ def test_completion_capacity_survives_parent_entry_release(state, generation):
 @pytest.mark.parametrize(
     "state,accepted,generation,capacity",
     [
-        (support._IDLE, support._TASK_ACCEPTED, 5, 2),
-        (support._IDLE, 0, 6, 2),
-        (support._IDLE, support._TASK_ACCEPTED, 0, 2),
+        (support.TaskPhase.PENDING, support._TASK_ACCEPTED, 5, 2),
+        (support._TASK_DONE, False, 6, 2),
+        (support.TaskPhase.FAILED, support._TASK_ACCEPTED, 0, 2),
         (support._TASK_LAUNCHED, support._TASK_ACCEPTED, 5, 2),
         (support._TASK_DONE, support._TASK_ACCEPTED, 5, 1),
     ],
@@ -49,7 +47,7 @@ def test_completion_capacity_rejects_unproven_or_reused_entries(state, accepted,
 
 def test_native_trace_preserves_retry_epochs_and_distinct_slot_generations(monkeypatch, tmp_path):
     monkeypatch.setattr(support.evidence, "_child_log_directory", lambda: str(tmp_path))
-    trace = support.NativeRunTrace(SimpleNamespace(_chip_pids=[]))
+    trace = support.NativeRunTrace(receipt_worker([]))
     for dispatch, generation, epoch in [(11, 9, 101), (11, 9, 102), (12, 10, 103)]:
         span = SimpleNamespace(
             inv=epoch,
@@ -171,7 +169,7 @@ def _controlled_admission_fault(monkeypatch, tmp_path, fault="propagated"):
     monkeypatch.setattr(stream_evidence, "_EVIDENCE_BUDGET_S", 0.0)
     monkeypatch.setattr(support, "until", lambda predicate, label: original_until(predicate, label, timeout=0.1))
     monkeypatch.setattr(case, "submit", submit)
-    worker = SimpleNamespace(_chip_pids=[pid], _config={"device_ids": [device]}, create_buffer=Buffer)
+    worker = receipt_worker([pid], _config={"device_ids": [device]}, create_buffer=Buffer)
     return SimpleNamespace(
         invoke=lambda: case.error_and_close(worker), handles=handles, waits=waits, case=case, worker=worker
     )
@@ -271,7 +269,7 @@ def test_refill_failure_keeps_original_error_and_owned_child_window(monkeypatch,
     log.write_text("before this case\n")
     (tmp_path / "host.9999.log").write_text("foreign child\n")
     monkeypatch.setattr(support.evidence, "_child_log_directory", lambda: str(tmp_path))
-    trace = support.NativeRunTrace(SimpleNamespace(_chip_pids=[pid]))
+    trace = support.NativeRunTrace(receipt_worker([pid]))
     log.write_text(log.read_text() + "owned launch/capacity before failure\n")
     trace.take()  # Reading records must not consume the diagnostic window's origin.
     rows, handles, waits = [], [], []
@@ -329,21 +327,14 @@ def test_refill_failure_keeps_original_error_and_owned_child_window(monkeypatch,
 
 
 @pytest.mark.parametrize(
-    "completion", ["complete", "released", "withheld", "stale", "stale_entry", "foreign", "odd_idle", "failed"]
+    "completion", ["complete", "released", "withheld", "stale", "stale_entry", "foreign", "still_pending", "failed"]
 )
-def test_refill_waits_for_its_actual_mailbox_window(monkeypatch, tmp_path, completion):
-    """Real sampler and mailbox words; no SDK error or fake completion query."""
+def test_refill_waits_for_its_received_mpi_window(monkeypatch, tmp_path, completion):
+    """Run the real sampler with controlled rank lifecycle receipts."""
     case = object.__new__(support.AutomaticAdmissionScene)
     case._st_runtime = "tensormap_and_ringbuffer"
-    count = support.mailbox_run_entry_count(support._ROUNDS)
-    storage = bytearray(support.MAILBOX_RUN_ENTRY_TABLE_OFFSET + count * support.MAILBOX_RUN_ENTRY_STRIDE)
-    mapping = memoryview(storage)
-    address = ctypes.addressof(ctypes.c_char.from_buffer(mapping))
-    worker = SimpleNamespace(
-        _chip_pids=[],
-        _chip_run_resource_set_counts=[support._ROUNDS],
-        _chip_shms=[SimpleNamespace(buf=mapping)],
-    )
+    receipts = {}
+    worker = receipt_worker([4242], lambda: tuple(receipts.values()))
     monkeypatch.setattr(support.evidence, "_child_log_directory", lambda: str(tmp_path))
     handles, tensors, waits = [], [], []
     first_poll = threading.Event()
@@ -354,31 +345,21 @@ def test_refill_waits_for_its_actual_mailbox_window(monkeypatch, tmp_path, compl
     original_error = RuntimeError("controlled original failed call")
     label = "this refill window physically completed before stream observation"
 
-    def entry(index):
-        return address + support.MAILBOX_RUN_ENTRY_TABLE_OFFSET + index * support.MAILBOX_RUN_ENTRY_STRIDE
-
-    def publish(index, state, *, run_id=None, lease_generation=1, entry_generation=1, accepted=support._TASK_ACCEPTED):
-        offset = support.MAILBOX_RUN_ENTRY_TABLE_OFFSET + index * support.MAILBOX_RUN_ENTRY_STRIDE
+    def publish(index, state, *, run_id=None, lease_generation=1, entry_generation=1, accepted=True):
         run = index + 1 if run_id is None else run_id
-        values = (1, run, index, lease_generation, run, index, 0, 1)
-        for field, value in zip(
-            (
-                "PROTOCOL",
-                "RUN_ID",
-                "SLOT_ID",
-                "LEASE_GENERATION",
-                "DISPATCH_ID",
-                "TASK_SLOT",
-                "GROUP_INDEX",
-                "GROUP_SIZE",
-            ),
-            values,
-        ):
-            struct.pack_into("=Q", storage, offset + getattr(worker_mod, "_OFF_ENTRY_" + field), value)
-        worker_mod._mailbox_store_u64(entry(index) + worker_mod._OFF_ENTRY_GENERATION, entry_generation)
-        worker_mod._mailbox_store_i32(entry(index) + worker_mod._OFF_ENTRY_ACCEPTED, accepted)
-        worker_mod._mailbox_store_i32(entry(index) + worker_mod._OFF_ENTRY_ADMISSIBLE_SETS, 2)
-        worker_mod._mailbox_store_i32(entry(index) + worker_mod._OFF_ENTRY_STATE, state)
+        receipts[index] = SimpleNamespace(
+            sequence=index + entry_generation,
+            parent_run=run,
+            phase=state,
+            slot=index,
+            generation=lease_generation,
+            leaf_dispatch=run,
+            task_slot=index,
+            group_index=0,
+            group_size=1,
+            accepted=accepted,
+            capacity=2,
+        )
 
     class Handle:
         def __init__(self, index):
@@ -389,13 +370,13 @@ def test_refill_waits_for_its_actual_mailbox_window(monkeypatch, tmp_path, compl
             waits.append((self._run_id, phase["barrier_failed"]))
             if not phase["barrier_failed"]:
                 expected = (
-                    worker_mod._TASK_FAILED
+                    support._TASK_FAILED
                     if completion == "failed"
-                    else support._IDLE
+                    else support._TASK_DONE
                     if completion == "released"
-                    else worker_mod._TASK_ENDED
+                    else support._TASK_ENDED
                 )
-                assert worker_mod._mailbox_load_i32(entry(support._ROUNDS - 1)) == expected, (
+                assert receipts[support._ROUNDS - 1].phase == expected, (
                     "strong observation started while its queued suffix was still pending"
                 )
             if completion == "failed" and self._run_id == support._ROUNDS:
@@ -435,24 +416,24 @@ def test_refill_waits_for_its_actual_mailbox_window(monkeypatch, tmp_path, compl
             assert all(torch.all(row[0] == -999) and torch.all(row[1] == -999) for row in tensors)
             for index in range(support._ROUNDS - 1):
                 tensors[index][2].fill_(case.expected(index))
-                publish(index, worker_mod._TASK_ENDED)
+                publish(index, support._TASK_ENDED)
             last = support._ROUNDS - 1
             if completion in ("complete", "released"):
                 tensors[last][2].fill_(case.expected(last))
                 if completion == "released":
-                    publish(last, support._IDLE, entry_generation=2)
+                    publish(last, support._TASK_DONE)
                 else:
-                    publish(last, worker_mod._TASK_ENDED)
+                    publish(last, support._TASK_ENDED)
             elif completion == "stale":
-                publish(last, worker_mod._TASK_ENDED, lease_generation=0)
+                publish(last, support._TASK_ENDED, lease_generation=0)
             elif completion == "stale_entry":
-                publish(last, worker_mod._TASK_ENDED, entry_generation=3)
+                publish(last, support._TASK_ENDED, entry_generation=3)
             elif completion == "foreign":
-                publish(last + 1, worker_mod._TASK_ENDED, run_id=999)
-            elif completion == "odd_idle":
-                publish(last, support._IDLE)
+                publish(last + 1, support._TASK_ENDED, run_id=999)
+            elif completion == "still_pending":
+                publish(last, support.TaskPhase.PENDING)
             elif completion == "failed":
-                publish(last, worker_mod._TASK_FAILED, accepted=0)
+                publish(last, support._TASK_FAILED, accepted=False)
         except BaseException as error:  # noqa: BLE001 -- returned after checked shutdown
             producer_errors.append(error)
 
@@ -482,5 +463,4 @@ def test_refill_waits_for_its_actual_mailbox_window(monkeypatch, tmp_path, compl
         stop.set()
         producer.join(2)
         assert not producer.is_alive()
-        mapping.release()
     assert not producer_errors

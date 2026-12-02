@@ -15,8 +15,8 @@ backing L4 owns.
 No NPU device — L3 uses a SubWorker.
 """
 
-import pytest
-import torch
+import struct
+
 from simpler.buffer import (
     AccessMode,
     AddressSpace,
@@ -25,100 +25,69 @@ from simpler.buffer import (
     CanonicalIdentity,
     TensorTransfer,
 )
-from simpler.task_interface import CallConfig, TaskArgs, TensorArgType
+from simpler.mpi_direct_topology import MpiDirectTopology
+from simpler.remote_l3_session import get_inner_handle
+from simpler.task_interface import DataType, TaskArgs, TensorArgType
 from simpler.worker import Worker
+
+from ._mpi_app import inner_sub_callable, run_mpi_app
 
 _F32 = 0  # DataType.FLOAT32 value
 
 
-def test_l4_l3_reexport_to_sub():
-    def l3_sub(args):
-        a = torch.frombuffer(args[0].buffer, dtype=torch.float32, count=4)
-        a.add_(1.0)  # compute leaf writes through the mapped, re-exported backing
+def _write(args):
+    assert args.scalar_count() == 2
+    struct.pack_into("<ff", args[0].buffer, 0, float(args.scalar(0)), float(args.scalar(1)))
 
-    l3 = Worker(level=3, num_sub_workers=1)
-    l3_sub_handle = l3.register(l3_sub)
 
-    def l3_orch(orch, args, config):
-        # A TaskArgs whose tensors are re-exported onto L3 (each level sees only its own handles).
-        sa = TaskArgs()
-        sa.add_tensor(args.tensor(0), TensorArgType.INOUT)
-        orch.submit_sub(l3_sub_handle, sa)
-
-    w4 = Worker(level=4, num_sub_workers=1)
-    w4.register(lambda args: None)  # a sub child so create_buffer has a forked child to satisfy
-    l3_orch_handle = w4.register(l3_orch)
-    w4.add_worker(l3)
-    w4.init()
-
-    t = None
+def reexport_application():
+    root = Worker.current()
+    backing = root.create_buffer(24)
     try:
-        buf_h = w4.create_buffer(16)  # L4-owned POSIX shm, allocated post-init
-        shm = buf_h.shm
-        assert shm is not None
-        t = torch.frombuffer(shm.buf, dtype=torch.float32, count=4)
-        t.fill_(5.0)
+        with inner_sub_callable(root, _write) as digest:
+            identity = (backing.identity.owner_instance_id, backing.identity.buffer_id, backing.identity.generation)
+            for transfer in (TensorTransfer.NONE, TensorTransfer.H2D):
 
-        def l4_orch(orch, args, config):
-            ta = TaskArgs()
-            ta.add_tensor(buf_h.tensor(shapes=(4,), dtype=_F32), TensorArgType.INOUT)
-            orch.submit_next_level(l3_orch_handle, ta, CallConfig(), worker=0)
+                def forward(orch, args, _cfg):
+                    tensor = args.tensor(0)
+                    owner = tensor.buffer.identity
+                    assert (owner.owner_instance_id, owner.buffer_id, owner.generation) == identity
+                    assert tensor.byte_offset == 4 and args.transfer(0) == transfer
+                    values = TaskArgs()
+                    values.add_tensor(tensor, TensorArgType.INOUT, transfer=args.transfer(0))
+                    for i in range(args.scalar_count()):
+                        values.add_scalar(args.scalar(i))
+                    orch.submit_sub(get_inner_handle(digest.hex()), values)
 
-        w4.run(l4_orch)
-        assert torch.allclose(t, torch.full((4,), 6.0)), t.tolist()
+                fn = root.register(forward)
+                try:
+                    with backing.host_view() as view:
+                        view[:] = struct.pack("<6f", *([-5.0] * 6))
+                    args = TaskArgs()
+                    args.add_tensor(
+                        backing.tensor((4,), DataType.FLOAT32, byte_offset=4), TensorArgType.INOUT, transfer=transfer
+                    )
+                    args.add_scalar(7)
+                    args.add_scalar(11)
+                    root.run(lambda orch, _args, cfg: orch.submit_next_level(fn, args, cfg, worker=0))
+                    with backing.host_view() as view:
+                        assert struct.unpack("<6f", view) == (-5, 7, 11, -5, -5, -5)
+                finally:
+                    root.unregister(fn)
     finally:
-        t = None
-        w4.close()
+        root.release_buffer(backing)
 
 
-@pytest.mark.parametrize("transfer", [TensorTransfer.NONE, TensorTransfer.H2D])
-def test_l4_l3_reexport_carries_scalars(transfer):
-    # Re-export replaces each tensor's backing handle and nothing else: the container a nested
-    # next-level child's orch fn receives is the TaskArgs the submitter built, scalars included.
-    def l3_sub(args):
-        a = torch.frombuffer(args[0].buffer, dtype=torch.float32, count=4)
-        a[0] = float(args.scalar(0))
-        a[1] = float(args.scalar(1))
-
-    l3 = Worker(level=3, num_sub_workers=1)
-    l3_sub_handle = l3.register(l3_sub)
-
-    def l3_orch(orch, args, config):
-        if args.scalar_count() != 2:
-            raise AssertionError(f"nested child lost scalars: scalar_count={args.scalar_count()}")
-        sa = TaskArgs()
-        assert args.transfer(0) == transfer
-        sa.add_tensor(args.tensor(0), TensorArgType.INOUT, transfer=args.transfer(0))
-        for i in range(args.scalar_count()):
-            sa.add_scalar(args.scalar(i))
-        orch.submit_sub(l3_sub_handle, sa)
-
-    w4 = Worker(level=4, num_sub_workers=1)
-    w4.register(lambda args: None)
-    l3_orch_handle = w4.register(l3_orch)
-    w4.add_worker(l3)
-    w4.init()
-
-    t = None
-    try:
-        buf_h = w4.create_buffer(16)
-        shm = buf_h.shm
-        assert shm is not None
-        t = torch.frombuffer(shm.buf, dtype=torch.float32, count=4)
-        t.fill_(0.0)
-
-        def l4_orch(orch, args, config):
-            ta = TaskArgs()
-            ta.add_tensor(buf_h.tensor(shapes=(4,), dtype=_F32), TensorArgType.INOUT, transfer=transfer)
-            ta.add_scalar(7)
-            ta.add_scalar(11)
-            orch.submit_next_level(l3_orch_handle, ta, CallConfig(), worker=0)
-
-        w4.run(l4_orch)
-        assert t.tolist() == [7.0, 11.0, 0.0, 0.0], t.tolist()
-    finally:
-        t = None
-        w4.close()
+def test_mpi_reexport_preserves_identity_transfer_scalars_and_shared_pages(monkeypatch):
+    topology = MpiDirectTopology.from_dict(
+        {
+            "controller_host": "localhost",
+            "executor_ranks": [
+                {"rank": 1, "worker_id": 0, "host": "localhost", "platform": "a2a3sim", "num_sub_workers": 1},
+            ],
+        }
+    )
+    run_mpi_app(monkeypatch, topology, "test_worker.test_l4_reexport:reexport_application")
 
 
 def test_reexport_preserves_canonical_identity():
@@ -131,9 +100,9 @@ def test_reexport_preserves_canonical_identity():
         identity=src_identity,
         address_space=AddressSpace.HOST,
         access=AccessMode.READWRITE,
-        backend_kind=BackendKind.FORK_SHM,
+        backend_kind=BackendKind.POSIX_SHM,
         nbytes=1024,
-        body=(0xDEAD0000).to_bytes(8, "little"),
+        body=b"shared-test-allocation",
     )
     w = Worker(level=3, num_sub_workers=0)
     h_prime = w._reexport(source)

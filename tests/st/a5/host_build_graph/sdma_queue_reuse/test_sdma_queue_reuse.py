@@ -20,6 +20,7 @@ from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import CallConfig, CommBufferSpec, DataType, TaskArgs, TensorArgType
 from simpler.worker import Worker
 
+from examples.workers.mpi_chip_application import TorchHostBuffers
 from simpler_setup.scene_test import compile_chip_callable_spec
 
 HERE = Path(__file__).resolve().parent
@@ -95,12 +96,10 @@ class QueueReuseRunner:
         self.last = [None] * self.ranks
         self.metadata = [initial_metadata().share_memory_() for _ in devices]
         self.outputs = [torch.full((ALLOCATED,), POISON, dtype=torch.float32).share_memory_() for _ in devices]
-        self.worker = Worker(
-            level=3, platform=platform, runtime="host_build_graph", device_ids=devices, num_sub_workers=0
-        )
+        self.worker = Worker.current()
+        self.host_args = TorchHostBuffers(self.worker)
         try:
             self.callable = self.worker.register(compile_reuse(platform))
-            self.worker.init()
             self.staging = [
                 {name: self.worker.create_buffer(ALLOCATED * 4) for name in ("source", "destination")} for _ in devices
             ]
@@ -113,7 +112,7 @@ class QueueReuseRunner:
         args.add_tensor(domain[rank].buffers["source"].tensor((ALLOCATED,), DataType.FLOAT32), TensorArgType.INPUT)
         args.add_tensor(domain[rank].buffers["destination"].tensor((ALLOCATED,), DataType.FLOAT32), TensorArgType.INOUT)
         for data, dtype in ((self.outputs[rank], DataType.FLOAT32), (self.metadata[rank], DataType.INT64)):
-            args.add_tensor(self.worker.make_tensor_arg(data, tuple(data.shape), dtype), TensorArgType.INOUT)
+            args.add_tensor(self.host_args.argument(data), TensorArgType.INOUT)
         args.add_scalar(domain.device_context(rank, workspace_engines=("sdma",)))
         args.add_scalar((rank + 1) % self.ranks)
         args.add_scalar(posts)
@@ -162,6 +161,7 @@ class QueueReuseRunner:
                 orch.submit_next_level(self.callable, self._args(domain, rank, posts), rank_config, worker=rank)
 
         self.worker.submit(orchestrate, config=config).wait(timeout=120)
+        self.host_args.copy_back([*self.metadata, *self.outputs])
         domain = self.worker.live_domains["sdma_queue_reuse"]
         report = []
         for rank in range(self.ranks):

@@ -68,10 +68,12 @@ from __future__ import annotations
 import argparse
 import os
 import sys
+from pathlib import Path
 
 os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
 
 import torch  # noqa: E402
+from simpler.mpi_direct_topology import MpiDirectTopology
 from simpler.task_interface import (  # noqa: E402
     ArgDirection,
     CallConfig,
@@ -85,10 +87,10 @@ from simpler.task_interface import (  # noqa: E402
 )
 from simpler.worker import Worker  # noqa: E402
 
+from examples.workers.mpi_chip_application import TorchHostBuffers, run_chip_application
 from simpler_setup.elf_parser import extract_text_section  # noqa: E402
 from simpler_setup.kernel_compiler import KernelCompiler  # noqa: E402
 from simpler_setup.pto_isa import ensure_pto_isa_root  # noqa: E402
-from simpler_setup.torch_interop import make_tensor_arg  # noqa: E402
 
 _F32 = DataType.FLOAT32
 
@@ -462,17 +464,14 @@ def _verify_routed_y(
     return ok
 
 
-def run(
-    device_ids: list[int],
-    platform: str = "a2a3",
-) -> int:
-    """Core logic — callable from CLI and pytest."""
-    nranks = len(device_ids)
+def application() -> int:
+    chip_image, platform, count = sys.argv[1:]
+    nranks = int(count)
     assert nranks == N_RANKS
 
     window_size = max(SCRATCH_NBYTES, 128 * 1024)
 
-    print(f"[ep_dispatch] platform={platform} devices={device_ids} nranks={nranks}")
+    print(f"[ep_dispatch] platform={platform} nranks={nranks}")
 
     # x_norm[r, t, d] = r*100 + t*10 + d. At this scale (D=4096) values exceed
     # BF16's exact-integer range, but recv_x is a pure copy so the host compares
@@ -482,7 +481,7 @@ def run(
         torch.tensor(
             [[r * 100 + t * 10 + d for d in range(D)] for t in range(T)],
             dtype=torch.bfloat16,
-        ).share_memory_()
+        )
         for r in range(nranks)
     ]
     weights = torch.tensor(
@@ -493,48 +492,39 @@ def run(
     indices = generate_routing_indices(seed=20260510)
     print(f"[ep_dispatch] indices shape={tuple(indices.shape)} (rank,t,k -> global expert id)")
 
-    indices_per_rank = [indices[r].clone().contiguous().share_memory_() for r in range(nranks)]
-    w_padded_list = [pack_weights_padded(weights[r]).share_memory_() for r in range(nranks)]
+    indices_per_rank = [indices[r].clone().contiguous() for r in range(nranks)]
+    w_padded_list = [pack_weights_padded(weights[r]) for r in range(nranks)]
     # idx_padded is rank-independent (r = t*TOPK + k is intrinsic), but each
     # rank gets its own shared-memory copy so the framework can plumb it as a
     # per-rank input tensor.
-    idx_padded_list = [pack_idx_padded().share_memory_() for _ in range(nranks)]
+    idx_padded_list = [pack_idx_padded() for _ in range(nranks)]
 
     # Outputs — recv_x_out is BF16 (matches kernel TPUT/TSTORE element type);
     # recv_w_out / recv_idx_out are compacted to [L, R] inside the kernel.
     # recv_count_out is [L, 1] INT32 — dispatch's prefix_sum phase fills it
     # from pub_counts so local_expert can iterate `recv_count[e]` rows per expert.
-    recv_x_outs = [torch.zeros(L, R, D, dtype=torch.bfloat16).share_memory_() for _ in range(nranks)]
-    recv_w_outs = [torch.zeros(L, R, dtype=torch.float32).share_memory_() for _ in range(nranks)]
-    recv_idx_outs = [torch.zeros(L, R, dtype=torch.int32).share_memory_() for _ in range(nranks)]
-    recv_count_outs = [torch.zeros(L, 1, dtype=torch.int32).share_memory_() for _ in range(nranks)]
+    recv_x_outs = [torch.zeros(L, R, D, dtype=torch.bfloat16) for _ in range(nranks)]
+    recv_w_outs = [torch.zeros(L, R, dtype=torch.float32) for _ in range(nranks)]
+    recv_idx_outs = [torch.zeros(L, R, dtype=torch.int32) for _ in range(nranks)]
+    recv_count_outs = [torch.zeros(L, 1, dtype=torch.int32) for _ in range(nranks)]
     # Cross-kernel host-backed tensors:
     #   recv_y    [L, R, D]  BF16 — local_expert output; feeds combine as its
     #                                OUTPUT_EXISTING input.
     #   routed_y  [T, D]     FP32 — combine output: the TOPK reduce sum, written
     #                                straight from the FP32 accumulator.
-    recv_y_outs = [torch.zeros(L, R, D, dtype=torch.bfloat16).share_memory_() for _ in range(nranks)]
-    routed_y_outs = [torch.zeros(T, D, dtype=torch.float32).share_memory_() for _ in range(nranks)]
+    recv_y_outs = [torch.zeros(L, R, D, dtype=torch.bfloat16) for _ in range(nranks)]
+    routed_y_outs = [torch.zeros(T, D, dtype=torch.float32) for _ in range(nranks)]
 
     print("[ep_dispatch] computing host golden...")
     expected_recv_x, expected_recv_w, expected_recv_idx, expected_count = compute_golden(x_norms, indices, weights)
 
-    print("[ep_dispatch] compiling kernels...")
+    chip_callable = ChipCallable.from_bytes(Path(chip_image).read_bytes())
 
-    chip_callable = build_chip_callable(platform)
-
-    worker = Worker(
-        level=3,
-        platform=platform,
-        runtime="tensormap_and_ringbuffer",
-        device_ids=device_ids,
-        num_sub_workers=0,
-    )
+    worker = Worker.current()
+    host_buffers = TorchHostBuffers(worker)
     chip_handle = worker.register(chip_callable)
 
     try:
-        print("[ep_dispatch] init worker (forks chip children; base comm is lazy)...")
-        worker.init()
 
         def orch_fn(orch, _args, cfg):
             with orch.allocate_domain(
@@ -555,20 +545,20 @@ def run(
                     domain = handle[i]
                     print(
                         f"[ep_dispatch] chip {i}: rank={domain.domain_rank}/{domain.domain_size} "
-                        f"window=[0x{domain.local_window_base:x} +{domain.actual_window_size}B] "
-                        f"scratch=0x{domain.buffers['scratch'].base:x}"
+                        f"window={domain.actual_window_size}B "
+                        f"scratch={domain.buffers['scratch'].nbytes}B"
                     )
                     chip_args = TaskArgs()
-                    chip_args.add_tensor(make_tensor_arg(worker, indices_per_rank[i]), TensorArgType.INPUT)
-                    chip_args.add_tensor(make_tensor_arg(worker, x_norms[i]), TensorArgType.INPUT)
-                    chip_args.add_tensor(make_tensor_arg(worker, w_padded_list[i]), TensorArgType.INPUT)
-                    chip_args.add_tensor(make_tensor_arg(worker, idx_padded_list[i]), TensorArgType.INPUT)
-                    chip_args.add_tensor(make_tensor_arg(worker, recv_x_outs[i]), TensorArgType.OUTPUT_EXISTING)
-                    chip_args.add_tensor(make_tensor_arg(worker, recv_w_outs[i]), TensorArgType.OUTPUT_EXISTING)
-                    chip_args.add_tensor(make_tensor_arg(worker, recv_idx_outs[i]), TensorArgType.OUTPUT_EXISTING)
-                    chip_args.add_tensor(make_tensor_arg(worker, recv_count_outs[i]), TensorArgType.OUTPUT_EXISTING)
-                    chip_args.add_tensor(make_tensor_arg(worker, recv_y_outs[i]), TensorArgType.OUTPUT_EXISTING)
-                    chip_args.add_tensor(make_tensor_arg(worker, routed_y_outs[i]), TensorArgType.OUTPUT_EXISTING)
+                    chip_args.add_tensor(host_buffers.argument(indices_per_rank[i]), TensorArgType.INPUT)
+                    chip_args.add_tensor(host_buffers.argument(x_norms[i]), TensorArgType.INPUT)
+                    chip_args.add_tensor(host_buffers.argument(w_padded_list[i]), TensorArgType.INPUT)
+                    chip_args.add_tensor(host_buffers.argument(idx_padded_list[i]), TensorArgType.INPUT)
+                    chip_args.add_tensor(host_buffers.argument(recv_x_outs[i]), TensorArgType.OUTPUT_EXISTING)
+                    chip_args.add_tensor(host_buffers.argument(recv_w_outs[i]), TensorArgType.OUTPUT_EXISTING)
+                    chip_args.add_tensor(host_buffers.argument(recv_idx_outs[i]), TensorArgType.OUTPUT_EXISTING)
+                    chip_args.add_tensor(host_buffers.argument(recv_count_outs[i]), TensorArgType.OUTPUT_EXISTING)
+                    chip_args.add_tensor(host_buffers.argument(recv_y_outs[i]), TensorArgType.OUTPUT_EXISTING)
+                    chip_args.add_tensor(host_buffers.argument(routed_y_outs[i]), TensorArgType.OUTPUT_EXISTING)
                     chip_args.add_tensor(
                         Tensor(domain.buffers["scratch"], shapes=(SCRATCH_NBYTES // 4,), dtype=_F32),
                         TensorArgType.INOUT,
@@ -580,6 +570,9 @@ def run(
 
         print("[ep_dispatch] running 2-chip dispatch DAG...")
         worker.run(orch_fn, args=None, config=CallConfig())
+        host_buffers.copy_back(
+            (*recv_x_outs, *recv_w_outs, *recv_idx_outs, *recv_count_outs, *recv_y_outs, *routed_y_outs)
+        )
 
         if platform.endswith("sim"):
             # Sim keeps intermediate child outputs (recv_y) device-local when they
@@ -605,7 +598,20 @@ def run(
         print("[ep_dispatch] all ranks matched golden ✅")
         return 0
     finally:
-        worker.close()
+        host_buffers.close()
+
+
+def run(
+    device_ids: list[int],
+    platform: str = "a2a3",
+) -> int:
+    topology = MpiDirectTopology.local(platform, device_ids=device_ids)
+    return run_chip_application(
+        topology,
+        "examples.workers.l3.ep_dispatch_combine.main:application",
+        build_chip_callable(platform),
+        app_args=(platform, str(len(device_ids))),
+    )
 
 
 def main() -> int:

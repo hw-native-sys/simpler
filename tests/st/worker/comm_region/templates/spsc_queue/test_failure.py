@@ -11,10 +11,18 @@
 
 from __future__ import annotations
 
+import re
 import struct
+import xml.etree.ElementTree as ET
 
 import pytest
+from simpler.mpi_direct_supervisor import run_supervisor
+from simpler.mpi_direct_topology import MpiDirectTopology
 from simpler.task_interface import TaskArgs
+from simpler.worker import Worker
+
+from simpler_setup.scene_test import scene_level
+from simpler_setup.tools.mpi_chip_evidence import local_chip_pids
 
 from ._helpers import (
     _SMALL_ECHO,
@@ -41,9 +49,60 @@ def _exception_text(exc: BaseException) -> str:
     return "\n".join(parts)
 
 
+_CHIP_QUEUE_FATAL = re.compile(
+    r"finalize_native_run failed with code -9 "
+    r"\(run_id=[1-9]\d* slot=\d+ generation=[1-9]\d* dispatch_id=[1-9]\d* run_epoch=[1-9]\d*\)"
+)
+
+
+def _assert_poisoned_job(request, platform, devices):
+    topology = MpiDirectTopology.local(platform, "tensormap_and_ringbuffer", device_ids=devices)
+    xml = request.getfixturevalue("tmp_path") / "rank-pytest.xml"
+    reports = {}
+    status = run_supervisor(
+        topology,
+        "pytest:console_main",
+        controller_entry="app",
+        app_args=(*request.config.invocation_params.args, f"--junitxml={xml}"),
+        cleanup_reports=reports,
+    )
+    (case,) = ET.parse(xml).findall(".//testcase")
+    assert case.get("name") == request.node.name
+    assert all(case.find(tag) is None for tag in ("skipped", "error", "failure"))
+    properties = {p.get("name"): p.get("value") for p in case.findall("properties/property")}
+    failure = properties["spsc_chip_failure"]
+    assert _CHIP_QUEUE_FATAL.fullmatch(failure), failure
+    assert set(reports) == {0, 1}
+    controller, leaf = reports[0], reports[1]
+    assert (controller.role, controller.sequence, controller.command, controller.cleanup) == (
+        "L3",
+        2,
+        "not_observed",
+        "succeeded",
+    ), controller
+    assert not controller.failures, controller
+    assert (leaf.role, leaf.worker_id, leaf.sequence, leaf.command) == ("L2", 0, 2, "observed"), leaf
+    if leaf.cleanup == "succeeded":
+        assert status == 0 and not leaf.failures, (status, leaf)
+        assert leaf.chip_teardown is not None and leaf.chip_teardown[0] == int(properties["spsc_chip_pid"]), leaf
+    else:
+        assert status == 1 and leaf.cleanup == "failed", (status, leaf)
+        assert leaf.failures == (f"L2 Worker.close: RuntimeError: chip run lane is poisoned: {failure}",), leaf
+
+
+def _record_chip_failure(request, worker, error):
+    text = _exception_text(error)
+    observed = _CHIP_QUEUE_FATAL.search(text)
+    assert observed is not None, text
+    (pid,) = local_chip_pids(worker)
+    request.node.user_properties.extend([("spsc_chip_failure", observed.group()), ("spsc_chip_pid", str(pid))])
+    return text
+
+
 @pytest.mark.platforms(FAULT_PLATFORMS)
 @pytest.mark.device_count(1)
 @pytest.mark.runtime("tensormap_and_ringbuffer")
+@scene_level(3)
 def test_timeout_is_nonterminal(st_platform, st_device_ids):
     worker, _chip_handle = make_l3_worker(st_platform, int(st_device_ids[0]))
     primary = None
@@ -67,7 +126,12 @@ def test_timeout_is_nonterminal(st_platform, st_device_ids):
 @pytest.mark.platforms(FAULT_PLATFORMS)
 @pytest.mark.device_count(1)
 @pytest.mark.runtime("tensormap_and_ringbuffer")
-def test_peer_rejects_zero_transaction(st_platform, st_device_ids):
+@pytest.mark.mpi_owns_launcher
+@scene_level(3)
+def test_peer_rejects_zero_transaction(st_platform, st_device_ids, request):
+    if not Worker._in_mpi_application():
+        return _assert_poisoned_job(request, st_platform, st_device_ids)
+
     worker, chip_handle = make_l3_worker(st_platform, int(st_device_ids[0]))
     primary = None
     try:
@@ -81,9 +145,9 @@ def test_peer_rejects_zero_transaction(st_platform, st_device_ids):
                 task_args.add_scalar(int(value))
             orch_handle.submit_next_level(chip_handle, task_args, cfg, worker=0)
 
-        with pytest.raises(BaseException) as excinfo:  # noqa: PT011
+        with pytest.raises(RuntimeError) as excinfo:
             worker.run(orch, args=None, config=stream_config())
-        text = _exception_text(excinfo.value)
+        text = _record_chip_failure(request, worker, excinfo.value)
         assert "transaction=" not in text
     except BaseException as exc:
         primary = exc
@@ -95,7 +159,12 @@ def test_peer_rejects_zero_transaction(st_platform, st_device_ids):
 @pytest.mark.platforms(FAULT_PLATFORMS)
 @pytest.mark.device_count(1)
 @pytest.mark.runtime("tensormap_and_ringbuffer")
-def test_peer_rejects_wrong_magic(st_platform, st_device_ids):
+@pytest.mark.mpi_owns_launcher
+@scene_level(3)
+def test_peer_rejects_wrong_magic(st_platform, st_device_ids, request):
+    if not Worker._in_mpi_application():
+        return _assert_poisoned_job(request, st_platform, st_device_ids)
+
     worker, chip_handle = make_l3_worker(st_platform, int(st_device_ids[0]))
     primary = None
     try:
@@ -109,9 +178,9 @@ def test_peer_rejects_wrong_magic(st_platform, st_device_ids):
                 task_args.add_scalar(int(value))
             orch_handle.submit_next_level(chip_handle, task_args, cfg, worker=0)
 
-        with pytest.raises(BaseException) as excinfo:  # noqa: PT011
+        with pytest.raises(RuntimeError) as excinfo:
             worker.run(orch, args=None, config=stream_config())
-        text = _exception_text(excinfo.value)
+        text = _record_chip_failure(request, worker, excinfo.value)
         assert "transaction=" not in text
     except BaseException as exc:
         primary = exc
@@ -123,6 +192,7 @@ def test_peer_rejects_wrong_magic(st_platform, st_device_ids):
 @pytest.mark.platforms(FAULT_PLATFORMS)
 @pytest.mark.device_count(1)
 @pytest.mark.runtime("tensormap_and_ringbuffer")
+@scene_level(3)
 def test_malformed_descriptor_poisons_with_identity(st_platform, st_device_ids):
     worker, chip_handle = make_l3_worker(st_platform, int(st_device_ids[0]))
     primary = None
@@ -151,7 +221,12 @@ def test_malformed_descriptor_poisons_with_identity(st_platform, st_device_ids):
 @pytest.mark.platforms(FAULT_PLATFORMS)
 @pytest.mark.device_count(1)
 @pytest.mark.runtime("tensormap_and_ringbuffer")
-def test_stale_release_poisons_locally(st_platform, st_device_ids):
+@pytest.mark.mpi_owns_launcher
+@scene_level(3)
+def test_stale_release_poisons_locally(st_platform, st_device_ids, request):
+    if not Worker._in_mpi_application():
+        return _assert_poisoned_job(request, st_platform, st_device_ids)
+
     worker, chip_handle = make_l3_worker(st_platform, int(st_device_ids[0]))
     primary = None
     saw_local_poison = False
@@ -168,12 +243,10 @@ def test_stale_release_poisons_locally(st_platform, st_device_ids):
                 queue.output.release(message)
             saw_local_poison = True
 
-        try:
+        with pytest.raises(RuntimeError) as excinfo:
             worker.run(orch, args=None, config=stream_config())
-        except BaseException:
-            if not saw_local_poison:
-                raise
         assert saw_local_poison
+        _record_chip_failure(request, worker, excinfo.value)
     except BaseException as exc:
         primary = exc
         raise

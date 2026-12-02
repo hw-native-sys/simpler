@@ -10,7 +10,6 @@
 """Onboard validation for the generation-safe two-frame local endpoint."""
 
 import atexit
-import ctypes
 import tempfile
 import time
 import uuid
@@ -19,22 +18,15 @@ from pathlib import Path
 
 import pytest
 import torch
+from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import (
-    MAILBOX_RUN_ENTRY_STRIDE,
-    MAILBOX_RUN_ENTRY_TABLE_OFFSET,
     DataType,
     TaskArgs,
     TensorArgType,
 )
-from simpler.task_interface import ArgDirection as D
-from simpler.worker import (
-    _FRAME_STAGED,
-    _OFF_ENTRY_ACCEPTED,
-    _OFF_ENTRY_STATE,
-    _mailbox_load_i32,
-)
 
 from simpler_setup import SceneTestCase, scene_test
+from simpler_setup.tools.mpi_chip_evidence import ChipEvidence, TaskPhase
 
 _VECTOR_KERNELS = "../vector_example/kernels/aiv"
 _SIZE = 128 * 128
@@ -213,27 +205,17 @@ class TestWorkerAsyncEndpoint(SceneTestCase):
 
             second = st_worker.submit(second_graph)
 
-            shm_buf = st_worker._chip_shms[0].buf
-            assert shm_buf is not None
-            mailbox_addr = ctypes.addressof(ctypes.c_char.from_buffer(shm_buf))
-            # The successor's run-state entry, not a request frame: a run's state and the
-            # acceptance word the device writes live there, and the frame that delivered its
-            # payload has already gone back to the parent. Entries are allocated in submission
-            # order, so the successor holds the second one.
-            successor_entry_addr = mailbox_addr + MAILBOX_RUN_ENTRY_TABLE_OFFSET + MAILBOX_RUN_ENTRY_STRIDE
-            successor_state_addr = successor_entry_addr + _OFF_ENTRY_STATE
-            successor_accepted_addr = successor_entry_addr + _OFF_ENTRY_ACCEPTED
-
+            evidence = ChipEvidence(st_worker)
             saw_staged = False
             deadline = time.monotonic() + 10.0
             while time.monotonic() < deadline:
-                state = _mailbox_load_i32(successor_state_addr)
-                accepted = _mailbox_load_i32(successor_accepted_addr)
-                if state == _FRAME_STAGED:
-                    assert accepted == 0, "the successor crossed its launch fence before activation"
+                _, receipts = evidence.read()
+                own = [receipt for receipt in receipts if receipt.parent_run == second._run_id]
+                if any(row.accepted for row in own):
+                    raise AssertionError("successor crossed the launch fence before FIFO activation")
+                if any(row.phase == TaskPhase.PENDING and row.preparation and not row.activation_sent for row in own):
                     saw_staged = True
                     break
-                assert accepted == 0, "the successor crossed FIFO activation while its predecessor run remained open"
                 time.sleep(0.001)
 
             assert saw_staged, "the successor did not reach FRAME_STAGED while its predecessor run remained open"

@@ -35,7 +35,7 @@ def test_fatal_command_error_is_independent_of_release_result(monkeypatch, buffe
 
     monkeypatch.setitem(sys.modules, "simpler.remote_l3_session", SimpleNamespace(_run_command_loop=loop))
     channel = Mock(shutdown_observed=False)
-    monkeypatch.setattr(runtime_mod, "_ExecutorFrameSocket", lambda *_args: channel)
+    monkeypatch.setattr(runtime_mod, "_ExecutorFrameChannel", lambda *_args, **_kwargs: channel)
     worker = Mock(close=Mock(side_effect=RuntimeError("worker release failed") if worker_fails else None))
     records = []
     reporter = _RankCleanupReporter("127.0.0.1", 1, "token", MpiDirectCleanupReport("job", 1, 1, 0, "L3"))

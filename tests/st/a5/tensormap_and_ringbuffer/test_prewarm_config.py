@@ -13,6 +13,8 @@ import pytest
 from simpler.task_interface import CallConfig
 from simpler.worker import Worker
 
+from simpler_setup.scene_test import scene_level
+
 _RUNTIME = "tensormap_and_ringbuffer"
 
 
@@ -20,6 +22,7 @@ _RUNTIME = "tensormap_and_ringbuffer"
 @pytest.mark.platforms(["a5sim", "a5"])
 @pytest.mark.device_count(1)
 @pytest.mark.runtime(_RUNTIME)
+@scene_level(2)
 def test_l2_init_with_prewarm_config(st_platform, st_device_ids):
     config = CallConfig()
     config.runtime_env.ring_task_window = 64

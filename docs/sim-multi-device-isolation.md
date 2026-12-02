@@ -8,27 +8,29 @@ When 2+ ChipWorkers run concurrently on the sim platform, `host_runtime.so` glob
 2. **Affinity gate counter collision**: `platform_aicpu_affinity_gate()` uses process-global atomic counters shared across all instances.
 3. **`clear_cpu_sim_shared_storage()`** destroys the process-global `pthread_key`, breaking other running instances.
 
-## Solution: Fork+SHM Process Isolation
+## Rank isolation
 
-Each ChipWorker runs in its own forked Python child process. The OS provides full address-space isolation — all global state in `host_runtime.so` is automatically separate per process.
+Each simulated chip has its own L2 MPI rank. Each rank loads its own instance of
+`host_runtime.so`, so task cookies, affinity counters and thread-local storage
+remain private to that process. The L3 scheduler can drive both chips concurrently.
 
 ```text
-Main process (Scheduler)
-  ├── WorkerThread[0] → shm mailbox → Child process 0 (ChipWorker[0])
-  └── WorkerThread[1] → shm mailbox → Child process 1 (ChipWorker[1])
-                                            └── dlopen(host_runtime.so)
-                                                ← isolated globals
+L3 scheduler
+  ├── Direct MPI → L2 rank 1 → ChipWorker for simulated device 0
+  └── Direct MPI → L2 rank 2 → ChipWorker for simulated device 1
 ```
 
-Communication uses a fixed-size (`MAILBOX_SIZE`-byte) shared-memory mailbox per chip — the same layout used for SUB-type workers. The parent copies `ChipStorageTaskArgs` into the mailbox; the child copies it to heap before calling `run_runtime` (sim runtime requires heap-backed args, not mmap-backed).
+The receiving rank decodes the task frame and materializes its chip arguments
+before invoking the simulator. Same-host buffers use an explicit shared backing
+when multiple ranks need to access the same bytes.
 
 ## Why Not Fix the Globals
 
 The global state in `host_runtime.so` spans multiple files (`cpu_sim_context.cpp`, `platform_aicpu_affinity.cpp`, `chip_swimlane_collector_aicpu.cpp`, `device_log.cpp`) and is deeply embedded in the AICPU/AICore thread model. Fixing each one individually is fragile. Process isolation solves all of them at once with zero platform code changes.
 
-## Files
+## Implementation
 
-| File | Role |
-| ---- | ---- |
-| `src/common/hierarchical/worker_manager.{h,cpp}` | C++ `WorkerThread`: mailbox-IPC dispatcher for the forked chip child |
-| `python/simpler/worker.py` (`_chip_process_loop`) | Python child: init ChipWorker, poll mailbox, run tasks |
+The [Worker manager](worker-manager.md) schedules dispatch. The [MPI
+runtime](../python/simpler/mpi_direct_runtime.py) starts rank services and
+drives the transport. The [executor command loop](../python/simpler/remote_l3_session.py)
+resolves requests in the receiving process.

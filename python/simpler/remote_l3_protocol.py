@@ -11,9 +11,9 @@
 from __future__ import annotations
 
 import enum
-import socket
+import os
 import struct
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from .buffer import (
     OWNER_INSTANCE_ID_BYTES,
@@ -23,14 +23,13 @@ from .buffer import (
     BufferDescriptor,
     CanonicalIdentity,
     Tensor,
+    TensorTransfer,
 )
 from .remote_l3_limits import FRAME_HEADER_BYTES, MAX_FRAME_PAYLOAD_BYTES
 from .task_interface import MAX_TENSOR_DIMS, CallConfig, DataType
 
-# 4: ``BufferDescriptor.nbytes`` is the whole backing extent and a ``Tensor`` may carry a
-# non-zero ``byte_offset``. Version 3 interprets those fields differently even though the wire
-# layout is identical, so the frame header rejects a peer that would decode the wrong semantics.
-PROTOCOL_VERSION = 4
+# Each tensor carries its requested transfer independently of physical storage.
+PROTOCOL_VERSION = 14
 MAX_STRING_BYTES = 1024
 MAX_ERROR_BYTES = 4096
 MAX_TENSORS = 4096
@@ -41,19 +40,17 @@ MAX_INLINE_PAYLOAD_BYTES = 1024 * 1024
 MAX_BUFFER_DESCRIPTOR_BODY_BYTES = 32
 MAX_TRANSPORT_PROFILE_BYTES = 128
 MAX_TRANSPORT_DESCRIPTOR_BYTES = 4096
-HOST_TCP_TRANSPORT_PROFILE = "host_tcp"
+POSIX_SHM_TRANSPORT_PROFILE = "posix_shm"
 MAX_CHIP_CALLABLE_DESCRIPTOR_BYTES = 4096
 MAX_STAGED_BLOB_TOKEN_BYTES = 1024
 REMOTE_BUFFER_ACCESS_READ = 1 << 0
 REMOTE_BUFFER_ACCESS_WRITE = 1 << 1
 REMOTE_BUFFER_ACCESS_READ_WRITE = REMOTE_BUFFER_ACCESS_READ | REMOTE_BUFFER_ACCESS_WRITE
 CALLABLE_HASH_DIGEST_BYTES = 32
-# FrameHeader.flags bit: the caller addresses every member of the target's
-# worker group, not just the worker named in the header. Only group-capable
-# transports (the MPI mailbox) act on it; point-to-point transports ignore it.
-FRAME_FLAG_GROUP_TARGET = 0x1
-# Every defined flag bit; a frame carrying any other bit is rejected.
-FRAME_FLAGS_KNOWN = FRAME_FLAG_GROUP_TARGET
+FRAME_FLAGS_KNOWN = 0
+HELLO_FEATURE_REMOTE_CHIP = 1 << 0
+HELLO_FEATURE_FIXED_WINDOWS = 1 << 1
+HELLO_FEATURE_REMOTE_SUB = 1 << 2
 MAGIC = b"SLR3"
 
 
@@ -65,6 +62,11 @@ class FrameType(enum.IntEnum):
     COMPLETION = 5
     HEALTH = 6
     SHUTDOWN = 7
+    TASK_STAGE = 8
+    TASK_ACTIVATE = 9
+    TASK_PROGRESS = 10
+    TASK_CANCEL = 11
+    TASK_OBSERVE = 12
 
 
 class ControlName(enum.IntEnum):
@@ -85,11 +87,42 @@ class ControlName(enum.IntEnum):
     RELEASE_DOMAIN = 15
     COPY_TO_DOMAIN = 16
     COPY_FROM_DOMAIN = 17
+    ALLOC_CHIP_BUFFER = 18
+    INIT_CHIP_COMM = 19
+    ALLOC_CHIP_DOMAIN = 20
+    RELEASE_CHIP_DOMAIN = 21
+    HOST_MAP_CONTROL = 24
+    CHIP_CCU_CONTROL = 28
+    DELEGATED_REGION = 29
+    REGISTER_SUB_CALLABLE = 30
+    UNREGISTER_SUB_CALLABLE = 31
+    VMM_CHIP_LEASE = 25
+    CHIP_FIXED_WINDOW = 26
+    DFX_FLUSH = 27
+    COMMITTED_DEVICE_MEMORY = 22
+    DEVICE_MEMORY_INFO = 23
+
+
+_CHIP_DOMAIN_OUTCOME = struct.Struct("<QQI")
+
+
+def encode_chip_domain_outcome(ownership: int, size: int, error: str, references: bytes) -> bytes:
+    message = error.encode("utf-8", errors="replace")[:MAX_ERROR_BYTES]
+    return _CHIP_DOMAIN_OUTCOME.pack(ownership, size, len(message)) + message + references
+
+
+def decode_chip_domain_outcome(payload: bytes) -> tuple[int, int, str, bytes]:
+    ownership, size, length = _CHIP_DOMAIN_OUTCOME.unpack_from(payload)
+    start = _CHIP_DOMAIN_OUTCOME.size
+    if ownership not in (0, 1, 2) or length > MAX_ERROR_BYTES or start + length > len(payload):
+        raise ValueError("invalid chip domain allocation outcome")
+    return ownership, size, payload[start : start + length].decode("utf-8", errors="replace"), payload[start + length :]
 
 
 class RemoteRegistryTarget(enum.IntEnum):
     REMOTE_TASK_DISPATCHER = 1
     INNER_L3_WORKER = 2
+    REMOTE_CHIP_WORKER = 3
 
 
 class CallableKind(enum.IntEnum):
@@ -113,6 +146,7 @@ class RemoteAddressSpace(enum.IntEnum):
     REMOTE_DEVICE = 2
     REMOTE_WINDOW = 3
     UB_LDST = 4
+    REMOTE_HOST = 5
 
 
 @dataclass(frozen=True)
@@ -139,6 +173,9 @@ class HelloPayload:
     comm_profile: str
     feature_flags: int
     ready_state: ReadyState
+    pipeline_depth: int = 1
+    resource_sets: int = 1
+    process_id: int = field(default_factory=os.getpid)
 
 
 @dataclass(frozen=True)
@@ -168,10 +205,23 @@ class RemoteTaskArgsWire:
     remote_desc: tuple[RemoteTensorSidecar, ...]
     scalars: tuple[int, ...]
     inline_payload: bytes
+    domain_contexts: tuple[tuple[int, int, int, int, int], ...] = ()
+    transfers: tuple[TensorTransfer, ...] = ()
+    ccu_bindings: tuple[tuple[int, int, int], ...] = ()
+
+
+@dataclass(frozen=True)
+class TaskDispatchIdentity:
+    run_id: int
+    dispatch_id: int
+    task_slot: int
+    group_index: int
+    group_size: int
 
 
 @dataclass(frozen=True)
 class TaskPayloadWire:
+    dispatch: TaskDispatchIdentity
     callable_digest: bytes
     config: CallConfig
     args: RemoteTaskArgsWire
@@ -382,7 +432,8 @@ def encode_frame(header: FrameHeader, payload: bytes) -> bytes:
     )
 
 
-def decode_frame(data: bytes) -> Frame:
+def decode_frame_header(data: bytes) -> FrameHeader:
+    """Validate a complete frame without copying its payload."""
     if len(data) < FRAME_HEADER_BYTES:
         raise ValueError("remote_wire: truncated frame header")
     if data[:4] != MAGIC:
@@ -400,39 +451,29 @@ def decode_frame(data: bytes) -> Frame:
         raise ValueError("remote_wire: frame payload exceeds maximum")
     if len(data) - FRAME_HEADER_BYTES != payload_bytes:
         raise ValueError("remote_wire: frame payload length mismatch")
-    return Frame(
-        FrameHeader(frame_type, int(session_id), int(worker_id), int(sequence), int(payload_bytes), int(flags)),
-        data[FRAME_HEADER_BYTES:],
-    )
+    return FrameHeader(frame_type, int(session_id), int(worker_id), int(sequence), int(payload_bytes), int(flags))
 
 
-def read_exact(sock: socket.socket, n: int) -> bytes:
-    chunks = bytearray()
-    while len(chunks) < n:
-        data = sock.recv(n - len(chunks))
-        if not data:
-            raise EOFError("remote socket closed")
-        chunks.extend(data)
-    return bytes(chunks)
-
-
-def read_frame(sock: socket.socket) -> Frame:
-    header = read_exact(sock, FRAME_HEADER_BYTES)
-    payload_bytes = struct.unpack_from("<I", header, 32)[0]
-    if payload_bytes > MAX_FRAME_PAYLOAD_BYTES:
-        raise ValueError("remote_wire: frame payload exceeds maximum")
-    return decode_frame(header + read_exact(sock, payload_bytes))
-
-
-def send_frame(sock: socket.socket, header: FrameHeader, payload: bytes = b"") -> None:
-    sock.sendall(encode_frame(header, payload))
+def decode_frame(data: bytes) -> Frame:
+    return Frame(decode_frame_header(data), data[FRAME_HEADER_BYTES:])
 
 
 def encode_hello(payload: HelloPayload) -> bytes:
     out = bytearray()
     out.extend(struct.pack("<QiI", int(payload.session_id), int(payload.worker_id), int(payload.protocol_version)))
     _put_string(out, payload.comm_profile, MAX_STRING_BYTES, "HELLO.comm_profile")
-    out.extend(struct.pack("<QI", int(payload.feature_flags), int(payload.ready_state)))
+    if not 0 < payload.resource_sets <= payload.pipeline_depth:
+        raise ValueError("invalid HELLO chip resource grant")
+    out.extend(
+        struct.pack(
+            "<QIIII",
+            payload.feature_flags,
+            int(payload.ready_state),
+            payload.pipeline_depth,
+            payload.resource_sets,
+            payload.process_id,
+        )
+    )
     return bytes(out)
 
 
@@ -444,8 +485,12 @@ def decode_call_config(reader: _Reader) -> CallConfig:
     cfg.enable_pmu = reader.i32()
     cfg.enable_dep_gen = bool(reader.i32())
     cfg.enable_scope_stats = bool(reader.i32())
+    ring_count = len(cfg.runtime_env.ring_task_window)
+    for name in ("ring_task_window", "ring_heap", "ring_dep_pool"):
+        setattr(cfg.runtime_env, name, [reader.u64() for _ in range(ring_count)])
     prefix = reader.string(MAX_STRING_BYTES, "CallConfig.output_prefix")
     cfg.output_prefix = prefix
+    cfg.validate()
     return cfg
 
 
@@ -462,10 +507,12 @@ def decode_tensor(reader: _Reader) -> Tensor:
     address_space = reader.u8()
     access = reader.u8()
     backend_kind = reader.u8()
-    # An arg bound for a remote worker has no local backing: the authoritative descriptor of its
-    # backing is the per-argument RemoteTensorDesc sidecar.
-    if backend_kind != int(BackendKind.REMOTE_SIDECAR):
-        raise ValueError("remote_wire: a remote TASK tensor must carry no local backing")
+    named_shm = address_space == int(AddressSpace.HOST) and backend_kind in (
+        int(BackendKind.POSIX_SHM),
+        int(BackendKind.NAMED_SHM_SLICE),
+    )
+    if backend_kind != int(BackendKind.REMOTE_SIDECAR) and not named_shm:
+        raise ValueError("remote_wire: a remote TASK tensor must carry no process-local backing")
     nbytes = reader.u64()
     owner_worker_path_id = reader.u32()
     body = reader.blob(MAX_BUFFER_DESCRIPTOR_BODY_BYTES, "BufferDescriptor.body")
@@ -531,6 +578,16 @@ def _validate_desc(desc: RemoteTensorDesc, inline_payload_len: int) -> None:
             raise ValueError("remote_wire: remote descriptor buffer_id and generation must be non-zero")
 
 
+def _decode_ccu_bindings(reader: _Reader):
+    binding_count = reader.u32()
+    if binding_count > MAX_SCALARS:
+        raise ValueError("remote_wire: too many CCU bindings")
+    bindings = tuple((reader.u64(), reader.u64(), reader.u32()) for _ in range(binding_count))
+    if any(not allocation or not registration for allocation, registration, _ in bindings):
+        raise ValueError("remote_wire: invalid CCU binding")
+    return bindings
+
+
 def decode_remote_task_args(data: bytes) -> RemoteTaskArgsWire:
     reader = _Reader(data)
     tensor_count = reader.u32()
@@ -540,6 +597,14 @@ def decode_remote_task_args(data: bytes) -> RemoteTaskArgsWire:
     if scalar_count > MAX_SCALARS:
         raise ValueError("remote_wire: scalar count exceeds maximum")
     tensors = tuple(decode_tensor(reader) for _ in range(tensor_count))
+    transfers = tuple(TensorTransfer(reader.u8()) for _ in tensors)
+    for tensor, transfer in zip(tensors, transfers, strict=True):
+        if transfer == TensorTransfer.NONE:
+            continue
+        if tensor.buffer.address_space != AddressSpace.HOST or transfer not in (TensorTransfer.H2D, TensorTransfer.MAP):
+            raise ValueError("remote_wire: invalid tensor transfer for backing")
+        if transfer == TensorTransfer.MAP and tensor.buffer.backend_kind != BackendKind.POSIX_SHM:
+            raise ValueError("remote_wire: MAP requires ordinary named HOST backing")
     sidecars: list[RemoteTensorSidecar] = []
     for _ in range(tensor_count):
         present = reader.u8()
@@ -551,6 +616,16 @@ def decode_remote_task_args(data: bytes) -> RemoteTaskArgsWire:
             else RemoteTensorSidecar(True, decode_remote_tensor_desc(reader))
         )
     scalars = tuple(reader.u64() for _ in range(scalar_count))
+    count = reader.u32()
+    if count > scalar_count:
+        raise ValueError("remote_wire: invalid domain context count")
+    contexts = tuple((reader.u32(), reader.u64(), reader.u64(), reader.u64(), reader.u32()) for _ in range(count))
+    previous = -1
+    for index, owner, domain, generation, _rank in contexts:
+        if not previous < index < scalar_count or scalars[index] or not owner or not domain or not generation:
+            raise ValueError("remote_wire: invalid domain context scalar reference")
+        previous = index
+    bindings = _decode_ccu_bindings(reader)
     inline_len = reader.u32()
     if inline_len > MAX_INLINE_PAYLOAD_BYTES:
         raise ValueError("remote_wire: inline payload exceeds maximum")
@@ -560,22 +635,31 @@ def decode_remote_task_args(data: bytes) -> RemoteTaskArgsWire:
         if sidecar.present:
             assert sidecar.desc is not None
             _validate_desc(sidecar.desc, len(inline_payload))
-    return RemoteTaskArgsWire(tensors, tuple(sidecars), scalars, inline_payload)
+    return RemoteTaskArgsWire(tensors, tuple(sidecars), scalars, inline_payload, contexts, transfers, bindings)
 
 
 def decode_task_payload(data: bytes) -> TaskPayloadWire:
     reader = _Reader(data)
     digest = reader.raw(CALLABLE_HASH_DIGEST_BYTES, "callable digest")
+    dispatch = TaskDispatchIdentity(reader.u64(), reader.u64(), reader.u32(), reader.u32(), reader.u32())
+    if dispatch.group_index >= dispatch.group_size:
+        raise ValueError("invalid TASK group bounds")
     cfg = decode_call_config(reader)
     args = decode_remote_task_args(data[reader.offset :])
-    return TaskPayloadWire(digest, cfg, args)
+    return TaskPayloadWire(dispatch, digest, cfg, args)
 
 
-def encode_completion(sequence: int, error_code: int, error_message: str) -> bytes:
+def encode_completion(
+    sequence: int, error_code: int, error_message: str, admissible_run_resource_sets: int = 0
+) -> bytes:
     data = error_message.encode("utf-8")
     if len(data) > MAX_ERROR_BYTES:
         raise ValueError("remote_wire: completion error message too long")
-    return struct.pack("<QiI", int(sequence), int(error_code), len(data)) + data
+    return (
+        struct.pack("<QiI", int(sequence), int(error_code), len(data))
+        + data
+        + struct.pack("<I", admissible_run_resource_sets)
+    )
 
 
 def decode_control(data: bytes) -> ControlPayload:

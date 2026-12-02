@@ -6,41 +6,32 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""Admission fencing for register / unregister, and the one-way shutdown word.
+"""Registry transactions hold the public lease through publication and MPI reply.
 
-``Worker.close()`` publishes CLOSED and then drains ``_active_ops`` before it
-touches the tree, so every API that mutates the registry or drives a child must
-hold an ``_operation_lease`` for its WHOLE transaction — publication included.
-A registry mutation made outside the lease is invisible to that drain, which is
-how a registration lands on a worker whose teardown is already running.
-
-Termination has the mirror-image problem on the wire: the mailbox state word has
-three writers, and the ``CONTROL_DONE`` a child publishes for an in-flight
-control command overwrites a concurrent ``SHUTDOWN`` store, leaving the child
-polling a mailbox whose request has been erased. The sticky ``_OFF_SHUTDOWN``
-word is written only by a terminating parent and never cleared, so it survives
-that overwrite.
-
-Every test here is device-free. Live-tree races use an L3 worker with one SUB
-child; lifecycle crossover cases use inert L2/L3/L4 workers. A module-wide hard
-timeout turns any reintroduced unbounded wait into a prompt failure.
+A concurrent close must drain the transaction. An executor that accepts shutdown
+during a control call must still return the original reply and then settle shutdown.
 """
 
 from __future__ import annotations
 
 import contextlib
-import os
+import queue
 import signal
+import struct
 import threading
-import time
-from multiprocessing.shared_memory import SharedMemory
+from dataclasses import replace
+from types import SimpleNamespace
+from typing import cast
+from unittest.mock import Mock
 
 import pytest
 import simpler.worker as worker_mod
 from _task_interface import ChipCallable  # pyright: ignore[reportMissingImports]
-from simpler.worker import RemoteCallable, RemoteWorkerSpec, Worker
+from simpler.worker import RemoteCallable, Worker
 
-from ._harness import SIM_PLATFORM, SIM_RUNTIME, TEST_WALL_BUDGET_S, ObservedCondition, install_fake_chip
+from tests.ut.py.mpi_worker_topology import bind_region_ranks, configure_mpi_children
+
+from ._harness import SIM_PLATFORM, SIM_RUNTIME, TEST_WALL_BUDGET_S, ObservedCondition
 
 # Comfortably above every wait these tests actually take, well under any hang.
 _TEST_WALL_BUDGET_S = TEST_WALL_BUDGET_S
@@ -75,22 +66,16 @@ def _chip_callable(func_name: str = "admission_fence") -> ChipCallable:
 
 @pytest.fixture
 def ready_worker(monkeypatch):
-    """A READY L3 worker with one SUB child and a fake chip — no NPU required."""
-    install_fake_chip(monkeypatch)
-    w = Worker(
-        level=3,
-        device_ids=[0],
-        platform=SIM_PLATFORM,
-        runtime=SIM_RUNTIME,
-        num_sub_workers=1,
-        startup_timeout_s=_DEADLINE_AFTER_WATCHDOG_S,
-    )
-    w.init()
+    """Exercise the parent lifecycle against an acknowledged Direct MPI chip route."""
+    w = Worker(level=3, platform=SIM_PLATFORM, runtime=SIM_RUNTIME, num_sub_workers=0)
+    bind_region_ranks(w, [0])
+    native = Mock()
+    w._worker = native
+    w._lifecycle = worker_mod._Lifecycle.READY
     try:
         yield w
     finally:
-        with contextlib.suppress(BaseException):  # a test may have closed it already
-            w.close()
+        w.close()
 
 
 class _ParkedTransaction:
@@ -279,7 +264,7 @@ class TestUnregisterAdmissionFence:
                 return type("RemoteResult", (), {"ok": True, "worker_id": worker_id})()
 
         worker = Worker(level=4, num_sub_workers=0)
-        worker_id = worker.add_remote_worker(RemoteWorkerSpec(endpoint="127.0.0.1:19073", platform="a2a3sim"))
+        worker_id = configure_mpi_children(worker)[0]
         handle = worker.register(RemoteCallable("builtins:len"), workers=[worker_id])
         worker._lifecycle = worker_mod._Lifecycle.READY
         worker._worker = RemoteWorker()  # type: ignore[assignment]
@@ -294,7 +279,7 @@ class TestUnregisterAdmissionFence:
 
     def test_remote_pre_start_unregister_stays_registry_only(self):
         worker = Worker(level=4, num_sub_workers=0)
-        worker_id = worker.add_remote_worker(RemoteWorkerSpec(endpoint="127.0.0.1:19073", platform="a2a3sim"))
+        worker_id = configure_mpi_children(worker)[0]
         try:
             handle = worker.register(RemoteCallable("builtins:len"), workers=[worker_id])
             worker.unregister(handle)
@@ -305,98 +290,57 @@ class TestUnregisterAdmissionFence:
 
 
 # ---------------------------------------------------------------------------
-# One-way shutdown word
+# Shutdown ordered behind an in-flight MPI control.
 # ---------------------------------------------------------------------------
 
-_GATE_CHILD_IN_CONTROL = 0
-_GATE_PARENT_RELEASED = 1
 
+def test_shutdown_survives_an_in_flight_control_command(monkeypatch):
+    from simpler import mpi_direct_runtime as runtime  # noqa: PLC0415
+    from simpler import remote_l3_protocol as wire  # noqa: PLC0415
+    from simpler.mpi_sub_executor import MpiSubExecutor  # noqa: PLC0415
 
-def _serve_until_shutdown(mailbox: SharedMemory, gate: SharedMemory) -> None:
-    """Child half of the shutdown race: a serve loop whose control handler is
-    held open long enough for the parent to request shutdown underneath it."""
-    mailbox_buf = mailbox.buf
-    gate_buf = gate.buf
-    assert mailbox_buf is not None
-    assert gate_buf is not None
-    state_addr = worker_mod._buffer_field_addr(mailbox_buf, worker_mod._OFF_STATE)
-
-    def handle_task(_task_buf):
-        return 0, ""
-
-    def handle_control(_sub_cmd):
-        gate_buf[_GATE_CHILD_IN_CONTROL] = 1
-        deadline = time.monotonic() + _TEST_WALL_BUDGET_S
-        while not gate_buf[_GATE_PARENT_RELEASED] and time.monotonic() < deadline:
-            pass
-        return 0, ""
-
-    worker_mod._run_mailbox_loop(
-        mailbox_buf,
-        state_addr,
-        handle_task=handle_task,
-        handle_control=handle_control,
+    requests = queue.Queue()
+    replies = []
+    progress = SimpleNamespace(
+        parent_requests=requests, reply_to_parent=lambda tag, data, _: replies.append((tag, data))
     )
+    spec = replace(runtime.MpiDirectTopology.local("a2a3sim", device_ids=(0,)).executors[0], worker_id=7)
+    channel = runtime._ExecutorFrameChannel(
+        None, None, spec, 11, 1, progress=cast(runtime._ControllerProgress, progress)
+    )
+    rank = MpiSubExecutor()
+    entered, resume = threading.Event(), threading.Event()
 
+    def control(name, payload):
+        assert name == wire.ControlName.UNREGISTER_SUB_CALLABLE and payload == bytes(32)
+        entered.set()
+        assert resume.wait(_TEST_WALL_BUDGET_S)
 
-def _wait_for_exit(pid: int, budget_s: float) -> int | None:
-    deadline = time.monotonic() + budget_s
-    while time.monotonic() < deadline:
-        reaped, status = os.waitpid(pid, os.WNOHANG)
-        if reaped == pid:
-            return status
-        time.sleep(0.01)
-    return None
+    monkeypatch.setattr(rank, "_control", control)
 
+    def enqueue(kind, seq, body, tag):
+        data = wire.encode_frame(wire.FrameHeader(kind, 11, 7, seq), body)
+        requests.put((SimpleNamespace(Get_tag=lambda: tag), data))
 
-class TestOneWayShutdown:
-    def test_shutdown_survives_an_in_flight_control_command(self):
-        """A shutdown requested while a control command is in flight must still
-        end the child, even though the CONTROL_DONE it publishes overwrites the
-        SHUTDOWN state word."""
-        mailbox = SharedMemory(create=True, size=worker_mod.mailbox_size(worker_mod._DEFAULT_PIPELINE_DEPTH_REQUEST))
-        gate = SharedMemory(create=True, size=8)
-        mailbox_buf = mailbox.buf
-        gate_buf = gate.buf
-        assert mailbox_buf is not None
-        assert gate_buf is not None
-        pid = None
-        try:
-            pid = os.fork()
-            if pid == 0:  # pragma: no cover -- child process
-                try:
-                    _serve_until_shutdown(mailbox, gate)
-                finally:
-                    os._exit(0)
-
-            state_addr = worker_mod._buffer_field_addr(mailbox_buf, worker_mod._OFF_STATE)
-            worker_mod._mailbox_store_i32(state_addr, worker_mod._CONTROL_REQUEST)
-
-            deadline = time.monotonic() + _TEST_WALL_BUDGET_S
-            while not gate_buf[_GATE_CHILD_IN_CONTROL] and time.monotonic() < deadline:
-                time.sleep(0.01)
-            assert gate_buf[_GATE_CHILD_IN_CONTROL], "child never entered its control handler"
-
-            # The request lands while the control command is still in flight, so
-            # the child's CONTROL_DONE store comes after it.
-            worker_mod._request_child_shutdown(mailbox_buf)
-            gate_buf[_GATE_PARENT_RELEASED] = 1
-
-            status = _wait_for_exit(pid, _TEST_WALL_BUDGET_S)
-            assert status is not None, "child did not exit after SHUTDOWN raced an in-flight control command"
-            assert os.WIFEXITED(status) and os.WEXITSTATUS(status) == 0
-            pid = None
-            assert worker_mod._mailbox_load_i32(state_addr) == worker_mod._CONTROL_DONE, (
-                "expected the child's CONTROL_DONE to have overwritten the SHUTDOWN state word"
-            )
-        finally:
-            if pid is not None:
-                with contextlib.suppress(ProcessLookupError, ChildProcessError):
-                    os.kill(pid, signal.SIGKILL)
-                    os.waitpid(pid, 0)
-            mailbox_buf.release()
-            gate_buf.release()
-            mailbox.close()
-            mailbox.unlink()
-            gate.close()
-            gate.unlink()
+    thread, box = _run_in_thread(lambda: rank.serve(channel, {"session_id": 11, "worker_id": 7, "comm_profile": "sim"}))
+    try:
+        enqueue(
+            wire.FrameType.CONTROL,
+            1,
+            struct.pack("<III", wire.ControlName.UNREGISTER_SUB_CALLABLE, 1, 32) + bytes(32),
+            runtime.COMMAND_REQUEST_TAG,
+        )
+        assert entered.wait(_TEST_WALL_BUDGET_S)
+        enqueue(wire.FrameType.SHUTDOWN, 2, b"", runtime.LIFECYCLE_TAG)
+    finally:
+        resume.set()
+        thread.join(_TEST_WALL_BUDGET_S)
+        channel.close()
+    assert not thread.is_alive() and "error" not in box
+    ordered = [wire.decode_frame(data) for tag, data in replies if tag != runtime.HEALTH_TAG]
+    assert [(item.header.frame_type, item.header.sequence) for item in ordered] == [
+        (wire.FrameType.HELLO, 0),
+        (wire.FrameType.CONTROL_REPLY, 1),
+        (wire.FrameType.SHUTDOWN, 2),
+    ]
+    assert ordered[1].payload == wire.encode_control_reply(1, wire.ControlName.UNREGISTER_SUB_CALLABLE, 1, 0, "", b"")

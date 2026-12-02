@@ -36,30 +36,34 @@ def test_stateful_subprocess_preserves_imports_and_arguments(
     dependency = "stateful_dependency_context"
     (parent / f"{dependency}.py").write_text('origin = "parent"\n')
     (child / f"{dependency}.py").write_text('origin = "shadow"\n')
-    monkeypatch.syspath_prepend(str(parent))
     if pythonpath == "unset":
         monkeypatch.delenv("PYTHONPATH", raising=False)
     else:
         monkeypatch.setenv("PYTHONPATH", str(child))
 
     result_path = tmp_path / "result.json"
-    entry = child / "entry.py"
+    entry = child / "stateful_rank_probe.py"
     entry.write_text(
         "import json, sys\n"
         "from pathlib import Path\n"
+        "from mpi4py import MPI\n"
         f"from {dependency} import origin\n"
-        f"Path({str(result_path)!r}).write_text(json.dumps(dict(origin=origin, argv=sys.argv, name=__name__)))\n"
+        "def main():\n"
+        f"    Path({str(result_path)!r}).write_text(json.dumps(dict(origin=origin, argv=sys.argv, "
+        "rank=MPI.COMM_WORLD.Get_rank(), size=MPI.COMM_WORLD.Get_size())))\n"
     )
+    monkeypatch.syspath_prepend(str(child))
+    monkeypatch.syspath_prepend(str(parent))
     check = runpy.run_path(str(_CASE))["_check"]
-    # The real launcher runs a child that reports its dependency and argument context.
-    monkeypatch.setitem(check.__globals__, "__file__", str(entry))
+    target = "stateful_rank_probe:main"
+    monkeypatch.setitem(check.__globals__, "_RANK_APP", target)
     check(platform, [3], runtime, borrowed, host_controls, budget)
 
     result = json.loads(result_path.read_text())
     assert result["origin"] == "parent"
-    assert result["name"] == "__main__"
+    assert (result["rank"], result["size"]) == (0, 1)
     assert result["argv"] == [
-        str(entry),
+        target,
         platform,
         runtime,
         "3",

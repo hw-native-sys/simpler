@@ -22,6 +22,7 @@ from enum import Enum
 from typing import Any
 
 import pytest
+from mpi_worker_topology import bind_region_ranks
 from simpler.comm_endpoints import (
     DEVICE_AICPU,
     HOST_CPU,
@@ -83,6 +84,7 @@ from simpler.comm_region_template import (
     session_instance_id_from_bits,
     session_instance_id_to_bits,
 )
+from simpler.remote_l3_protocol import ControlName
 from simpler.worker import Worker, _Lifecycle
 
 # Golden vectors shared with tests/ut/cpp/common/test_region_template.cpp.
@@ -1017,7 +1019,7 @@ class _FakeNativeWorker:
             token.encode("ascii"),
         )
 
-    def control_payload(self, _worker_type, worker_id, sub_cmd, payload, _timeout):
+    def remote_resource_control(self, worker_id, sub_cmd, payload):
         from simpler.comm_provider import (
             ProviderReleaseResult,
             ProviderReleaseStatus,
@@ -1036,9 +1038,8 @@ class _FakeNativeWorker:
             parse_request,
             publish_reply,
         )
-        from simpler.worker import _CTRL_DELEGATED_REGION
 
-        assert int(sub_cmd) == _CTRL_DELEGATED_REGION
+        assert int(sub_cmd) == ControlName.DELEGATED_REGION
         staged = bytearray(payload)
         envelope = parse_request(staged)
         if envelope.operation is DelegatedRegionOperation.DELEGATED_ALLOCATE:
@@ -1095,8 +1096,8 @@ def region_worker(monkeypatch):
         worker._config = {**worker._config, "platform": "a2a3sim", "device_ids": list(device_ids)}
         calls: list[tuple] = []
         leases: list[_FakeLease] = []
-        worker._ensure_local_device_endpoint_identities()
-        owner_nonce = bytes(worker._device_endpoint_identities[(1, DEVICE_AICPU)][0])
+        topology = bind_region_ranks(worker, device_ids)
+        owner_nonce = topology.endpoint_owners[2][0]
         worker._worker = _FakeNativeWorker(calls, owner_nonce, fail_release=fail_release)
         monkeypatch.setattr(worker, "_consume_worker_host_mapped_cleanup_error", lambda _api: None)
 

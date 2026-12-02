@@ -10,9 +10,15 @@
 """Retained A5 Host-source communication windows with peer URMA reads."""
 
 import argparse
+import json
 import sys
 from functools import partial
 from pathlib import Path
+
+from simpler.mpi_direct_topology import MpiDirectTopology
+from simpler.task_interface import ChipCallable
+
+from examples.workers.mpi_chip_application import run_chip_application
 
 if __name__ == "__main__" and not __package__:
     # The scene precompiler imports simpler_setup from this checkout and caches kernels under its build directory.
@@ -78,6 +84,11 @@ def _read_device(worker, buffer, scratch, *, slot=0):
         return np.frombuffer(memory, dtype=np.float32).reshape(len(INDICES), WIDTH).copy()
 
 
+def mpi_app():
+    options = json.loads(sys.argv[2])
+    return run(compiled=ChipCallable.from_bytes(Path(sys.argv[1]).read_bytes()), **options)
+
+
 def run(devices=(0, 1), *, staged=False, aiv_blocks=1, compiled=None):
     if len(devices) != 2 or len(set(devices)) != 2:
         raise ValueError("this example requires two distinct A5 devices")
@@ -86,21 +97,32 @@ def run(devices=(0, 1), *, staged=False, aiv_blocks=1, compiled=None):
     depth = 2 if staged else 1
     if compiled is None:
         compiled = build_callable()
-    worker = Worker(
-        level=3,
-        platform="a5",
-        runtime=RUNTIME,
-        device_ids=list(devices),
-        num_sub_workers=0,
-        pipeline_depth=2 if staged else 1,
-        pending_run_depth=2 if staged else 1,
-        launch_depth=1,
-    )
+    if not Worker._in_mpi_application():
+        depth = 2 if staged else 1
+        topology = MpiDirectTopology.local(
+            "a5",
+            RUNTIME,
+            device_ids=devices,
+            num_sub_workers=0,
+            pipeline_depth=depth,
+            pending_run_depth=depth,
+            launch_depth=1,
+        )
+        status = run_chip_application(
+            topology,
+            "examples.a5.tensormap_and_ringbuffer.host_comm_domain.run:mpi_app",
+            compiled,
+            app_args=(json.dumps(dict(devices=devices, staged=staged, aiv_blocks=aiv_blocks)),),
+        )
+        if status:
+            raise RuntimeError(f"MPI application exited with status {status}")
+        return
+
+    worker = Worker.current()
     entry = worker.register(compiled)
     domains = {}
     initialized = []
     try:
-        worker.init()
         scratch = worker.create_buffer(OUTPUT_BYTES)
 
         def initialize_host(domain):

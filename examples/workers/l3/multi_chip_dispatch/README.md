@@ -4,16 +4,10 @@ Dispatches the same `vector_add` `ChipCallable` to two chips (each with its own
 input tensors), then fires a Python `SubWorker` callable that depends on both
 chip outputs. The smallest correct L3 program.
 
-## What's new vs. L2 `vector_add`
-
-| Concept | Where it shows up in `main.py` |
-| ------- | ------------------------------ |
-| Shared-memory tensors | `torch.randn(...).share_memory_()` — chip children see the same storage |
-| `TensorArgType` tags | `INPUT` / `OUTPUT_EXISTING` drive DAG dependency tracking |
-| ChipCallable handle | `chip_handle = worker.register(chip_callable)` **before** `init()` |
-| Python SubWorker | `sub_handle = worker.register(fn)` **before** `init()` |
-| `Worker(level=3)` config | `device_ids=[0, 1]`, `num_sub_workers=1` |
-| Orchestration | `orch.submit_next_level(chip_handle, ...)` per chip + `orch.submit_sub(sub_handle, args)` |
+The application compiles its chip callable before launching MPI. The local
+topology places an L3 root and one L2 rank per device. A Python SubWorker
+runs on the root host. Inside the application, `Worker.current()` returns
+the ready L3 root.
 
 ## Layout
 
@@ -57,120 +51,82 @@ its `TaskArgs` includes both `host_out[0]` and `host_out[1]` tagged `INPUT`.
 The scheduler infers this from the tags; you never list dependencies
 explicitly.
 
-## The lifecycle, step by step
+## Callable registration and shared buffers
 
-### 1. Pre-init — shared-memory tensors + callable registration
-
-```python
-host_a   = [torch.randn(...).share_memory_() for _ in device_ids]
-host_b   = [torch.randn(...).share_memory_() for _ in device_ids]
-host_out = [torch.zeros(...).share_memory_() for _ in device_ids]
-
-def subworker(sub_args): ...
-chip_handle = worker.register(chip_callable)   # ChipCallable: BEFORE init()
-sub_handle  = worker.register(subworker)        # Python SubWorker: BEFORE init()
-```
-
-`share_memory_()` moves the tensor's storage to a `mmap` region. After
-`fork()`, the chip child process has that region mapped at the same virtual
-address, so when the kernel writes to `host_out[i]`, the parent's tensor sees
-it immediately. No explicit copy back.
-
-This example calls **`register()` before `init()`** for every callable — both
-the `ChipCallable` dispatched to chips and the Python sub functions — so
-startup can seed child registries and pre-warm chip callables before the first
-DAG dispatch.
-
-### 2. `init()` — fork + C++ scheduler
-
-Worker allocates `MAILBOX_SIZE` shared-memory mailboxes (one per chip, one per
-sub), forks child processes, and starts the C++ scheduler. After this call
-returns, 4 processes are alive: parent, sub, chip 0, chip 1.
-
-### 3. Orchestration function — submit nodes
-
-```python
-def orch_fn(orch, _args, cfg):
-    for i in range(len(device_ids)):
-        chip_args = TaskArgs()
-        chip_args.add_tensor(make_chip_tensor_arg(host_a[i]),   TensorArgType.INPUT)
-        chip_args.add_tensor(make_chip_tensor_arg(host_b[i]),   TensorArgType.INPUT)
-        chip_args.add_tensor(make_chip_tensor_arg(host_out[i]), TensorArgType.OUTPUT_EXISTING)
-        orch.submit_next_level(chip_handle, chip_args, cfg, worker=i)
-
-    sub_args = TaskArgs()
-    for i in range(len(device_ids)):
-        sub_args.add_tensor(make_chip_tensor_arg(host_out[i]), TensorArgType.INPUT)
-    orch.submit_sub(sub_handle, sub_args)
-```
-
-The orch function runs **in the parent process**. Each `orch.submit_*` adds a
-node to the DAG; the scheduler (running on C++ threads) actually picks up the
-nodes and dispatches them to the chip child processes. The orch function
-returns immediately after submitting all nodes — `Worker.run` will then drain
-the DAG before returning.
-
-### 4. `Worker.run(orch_fn, ...)` — blocks until DAG drains
-
-```python
-worker.run(orch_fn, args=None, config=CallConfig())
-```
-
-After this returns, all tags on `host_out` are satisfied: chip tasks have
-written, sub task has run.
-
-### 5. Verify + close
-
-Because `host_out` is shared memory, reading it in the parent gives the chip
-output directly. No `copy_from` needed.
-
-```python
-for i in range(len(device_ids)):
-    assert torch.allclose(host_out[i], expected[i], rtol=1e-5, atol=1e-5)
-worker.close()
-```
+The application registers the chip callable and the Python verification function
+on its initialized root. It fills buffers from `worker.create_buffer()` through
+their `host_view()`. Each colocated chip rank imports the named POSIX backing
+when its task runs. The output tensor retains the same identity and view when
+the CPU verification task receives it. The application releases the buffers
+after `Worker.run()` completes. The launcher closes the worker tree.
 
 ## Run
 
 ```bash
-python examples/workers/l3/multi_chip_dispatch/main.py -p a2a3sim -d 0-1
+python -m examples.workers.l3.multi_chip_dispatch.main -p a2a3sim -d 0-1
 ```
 
-Expected output (sim, macOS / Linux):
+The SubWorker compares all 16,384 elements of each output with its expected
+sum. Successful runs print `both chip outputs passed the host SubWorker golden
+check` and a cleanup report for each rank.
 
-```text
-[multi_chip_dispatch] devices=[0, 1]
-[multi_chip_dispatch] compiling kernels for a2a3sim...
-[multi_chip_dispatch] init worker...
-[multi_chip_dispatch] running DAG (2 chip tasks + 1 sub)...
-[chip_process pid=... dev=0] ready
-[chip_process pid=... dev=1] ready
-[multi_chip_dispatch] subworker fired (received 2 tensor refs) ✅
-[multi_chip_dispatch] chip 0: max |out - expected| = 0.000e+00
-[multi_chip_dispatch] chip 1: max |out - expected| = 0.000e+00
-[multi_chip_dispatch] all golden checks PASSED ✅
+### Remote chips with Direct MPI
+
+The MPI topology describes an L3 controller and one L2 rank per allocated
+device. An L2 declares `level: 2`, its device in `device_ids`, and the
+rank of its owning L3 in `parent_rank`. Devices on the same host still
+have independent ranks. The program uses one submit and readback path for
+every child Worker ID.
+
+Prepare the callable on the CPU before reserving devices:
+
+```bash
+python -m examples.workers.l3.multi_chip_dispatch.mpi_direct \
+  --prepare-chip-image vector-add.chip --platform a2a3
 ```
 
-On real hardware (`-p a2a3 -d 0-1`) device memory is a separate address space
-from host memory, but the runtime handles DMA transparently based on the
-`TensorArgType` tags — the user-side code is identical to sim.
+With the devices reserved on each MPI host and a compatible MPI launcher
+and Python on those hosts, execute the prepared callable:
 
-## Common pitfalls
+```bash
+python -m examples.workers.l3.multi_chip_dispatch.mpi_direct \
+  --topology topology.json --chip-image vector-add.chip --tiles 16 --rounds 20
+```
 
-- **Not using `share_memory_()`** → chip child sees zeros where it expects
-  inputs. `torch` tensors without `share_memory_()` live in each process's
-  private heap.
-- **Forgetting `OUTPUT_EXISTING` on writable tensors** → runtime treats them
-  as new allocations rather than writing into the provided buffer, and the
-  sub task reads from a different tensor than the one the host expects.
-- **Skipping `worker.close()`** → leaks chip child processes and shared
-  memory segments. See
-  [issue #604](https://github.com/hw-native-sys/simpler/issues/604) for the
-  kind of downstream CI breakage this causes.
+Each CHIP submission computes `--tiles` separate 16,384-element vector adds.
+Each run checks every output element following the native task fence; the
+supervisor also checks cleanup reports. For a standalone L3 the reported
+`Worker.run` time includes dispatch and completion and excludes explicit
+staging and readback. For an L4 tree the reported L4 round includes each L3's
+input staging and golden check. The JSON output records raw nanoseconds and
+the number of CHIP calls per run. Compare identical topologies and timing
+scopes, vary the number of tiles to study request granularity, and retain
+the callable image when comparing versions.
 
-## Next step
+For a nested L4 deployment using communication-domain windows, see
+[vector_add_mpi_direct_l3](../../l4/vector_add_mpi_direct_l3/README.md).
 
-For multi-host (L4+) composition, where L3 workers themselves become children
-of a higher-level `Worker`, see the unit tests under
-`tests/ut/py/test_worker/test_l4_recursive.py` until a dedicated L4 example
-lands.
+## Same-host scheduling measurements
+
+On one reserved A3, the parent submitted one CHIP call at a time. Each tile
+ran a 16,384-element float32 vector add. Inputs changed each round, the output
+was filled with NaNs, and every element was checked. The main-branch baseline
+was `bc7b0be095`. The MPI candidate included the rank-tree changes based on
+`835ce8e5d`. Both variants used the same compiled CHIP image.
+
+For a **fixed 64 tiles**, the table gives median cumulative time inside
+`L3.run` across ten batches per variant. CPU time is cumulative process time
+for the controller and includes its progress threads.
+
+| CHIP submissions × tiles per call | Local mailbox wall (ms) | MPI wall (ms) | Local mailbox CPU (ms) | MPI CPU (ms) |
+| --------------------------------- | ----------------------: | ------------: | ---------------------: | -----------: |
+| 64 × 1 | 392.95 | 386.91 | 399.11 | 696.59 |
+| 4 × 16 | 51.58 | 42.29 | 51.90 | 81.66 |
+| 1 × 64 | 13.34 | 13.45 | 13.51 | 25.11 |
+
+Each variant ran twice in mailbox/MPI/MPI/mailbox order on the same card,
+with four warm-ups per launch. Timers exclude initial startup, explicit input
+staging, readback and golden checks. The mailbox route used mapped host buffers
+and the MPI route used leaf allocations with explicit copies. Neither total
+application throughput nor cross-host fabric latency can be derived from these
+dispatch windows. The shared-machine results are observations for this workload.

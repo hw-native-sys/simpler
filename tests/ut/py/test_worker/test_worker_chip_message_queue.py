@@ -13,11 +13,12 @@ import inspect
 import math
 import struct
 from dataclasses import dataclass
-from multiprocessing.shared_memory import SharedMemory
 from typing import Optional
 
 import pytest
 import simpler.worker_chip_message_queue as queue_mod
+from _task_interface import _MpiDirectTransportHub
+from mpi_worker_topology import bind_region_ranks
 from simpler import comm_region
 from simpler import worker as worker_module
 from simpler.buffer import (
@@ -26,8 +27,8 @@ from simpler.buffer import (
     BackendKind,
     BufferDescriptor,
     CanonicalIdentity,
+    wrap_process_local_host,
 )
-from simpler.comm_endpoints import DEVICE_AICPU
 from simpler.comm_provider import (
     ProviderReleaseResult,
     ProviderReleaseStatus,
@@ -47,14 +48,10 @@ from simpler.comm_provider_control import (
     publish_reply,
 )
 from simpler.orchestrator import Orchestrator
+from simpler.remote_l3_protocol import ControlName
 from simpler.task_interface import DataType, get_element_size
 from simpler.worker import (
-    _CTRL_DELEGATED_REGION,
-    _IDLE,
-    _OFF_STATE,
     Worker,
-    _buffer_field_addr,
-    _mailbox_store_i32,
 )
 from simpler.worker_chip_message_queue import (
     WORKER_CHIP_QUEUE_CHIP_ABORT_FLAG_OFFSET,
@@ -93,8 +90,8 @@ class _FakeCWorker:
         self._last_resource_id = 1
         self.owner_nonce = owner_nonce
 
-    def control_payload(self, _worker_type, worker_id, sub_cmd, payload, _timeout):
-        assert int(sub_cmd) == _CTRL_DELEGATED_REGION
+    def remote_resource_control(self, worker_id, sub_cmd, payload):
+        assert int(sub_cmd) == ControlName.DELEGATED_REGION
         staged = bytearray(payload)
         envelope = parse_request(staged)
         if envelope.operation is DelegatedRegionOperation.DELEGATED_ALLOCATE:
@@ -174,14 +171,9 @@ class _FakeCOrch:
         storage = (ctypes.c_uint8 * nbytes)()
         self._buffers.append(storage)
         address = ctypes.addressof(storage)
-        descriptor = BufferDescriptor(
-            identity,
-            AddressSpace.HOST,
-            AccessMode.READWRITE,
-            BackendKind.FORK_SHM,
-            nbytes,
-            address.to_bytes(8, "little"),
-        )
+        descriptor = wrap_process_local_host(
+            address, nbytes, bytes(identity.owner_instance_id), identity.buffer_id, generation=identity.generation
+        ).to_descriptor()
         return address, descriptor
 
 
@@ -302,11 +294,8 @@ def _test_compare_counter(observed: int, operand: int, cmp: int) -> bool:
     return False
 
 
-def _make_orchestrator() -> tuple[Orchestrator, Worker, SharedMemory, _FakeClient]:
+def _make_orchestrator() -> tuple[Orchestrator, Worker, _MpiDirectTransportHub, _FakeClient]:
     worker = Worker(level=3, device_ids=[0], platform="a2a3sim", runtime="tensormap_and_ringbuffer")
-    shm = SharedMemory(create=True, size=4096)
-    assert shm.buf is not None
-    _mailbox_store_i32(_buffer_field_addr(shm.buf, _OFF_STATE), _IDLE)
     fake_client = _FakeClient()
     fake_client.original_helpers = [
         (worker_module, "_worker_host_mapped_region_import_sim", worker_module._worker_host_mapped_region_import_sim),
@@ -322,10 +311,8 @@ def _make_orchestrator() -> tuple[Orchestrator, Worker, SharedMemory, _FakeClien
     worker._lifecycle = worker_module._Lifecycle.READY
     fake_c_worker = _FakeCWorker()
     worker._worker = fake_c_worker
-    worker._next_level_worker_ids = [0]
-    worker._chip_shms = [shm]
-    worker._ensure_local_device_endpoint_identities()
-    fake_c_worker.owner_nonce = worker._device_endpoint_identities[(0, DEVICE_AICPU)][0]
+    topology = bind_region_ranks(worker, worker._config["device_ids"])
+    fake_c_worker.owner_nonce = topology.endpoint_owners[1][0]
     worker._worker_chip_test_fake_client = fake_client
     reservation = worker._control_reservation("test_worker_chip_queue")
     reservation.__enter__()
@@ -347,10 +334,11 @@ def _make_orchestrator() -> tuple[Orchestrator, Worker, SharedMemory, _FakeClien
     comm_region._region_counter_notify = fake_client.counter_notify
     comm_region._region_counter_test = fake_client.counter_test
     comm_region._region_counter_wait = fake_client.counter_wait
-    return Orchestrator(_FakeCOrch(), worker), worker, shm, fake_client
+    assert worker._mpi_direct_session is not None
+    return Orchestrator(_FakeCOrch(), worker), worker, worker._mpi_direct_session.hub, fake_client
 
 
-def _close(worker: Worker, shm: SharedMemory) -> None:
+def _close(worker: Worker, hub: _MpiDirectTransportHub) -> None:
     reservation = getattr(worker, "_worker_chip_test_reservation", None)
     if reservation is not None:
         reservation.__exit__(None, None, None)
@@ -360,8 +348,7 @@ def _close(worker: Worker, shm: SharedMemory) -> None:
     if fake_client is not None:
         for module, name, helper in fake_client.original_helpers:
             setattr(module, name, helper)
-    shm.close()
-    shm.unlink()
+    hub.close()
 
 
 def _publish_output(
@@ -468,7 +455,7 @@ def test_layout_lockstep_cases_match_cpp_helper_expectations(depth, input_arena_
 
 
 def test_create_worker_chip_queue_allocates_region_and_exposes_l2_task_scalars():
-    orch, worker, shm, fake_client = _make_orchestrator()
+    orch, worker, hub, fake_client = _make_orchestrator()
     try:
         queue = orch.create_worker_chip_queue(worker_id=0, depth=4, input_arena_bytes=128, output_arena_bytes=192)
 
@@ -496,11 +483,11 @@ def test_create_worker_chip_queue_allocates_region_and_exposes_l2_task_scalars()
         assert queue.region._instance is queue._bound._instance
         assert all(req.cmd != "counter_notify" for req, _timeout in fake_client.requests)
     finally:
-        _close(worker, shm)
+        _close(worker, hub)
 
 
 def test_create_worker_chip_queue_projector_failure_rolls_back(monkeypatch):
-    orch, worker, shm, _fake_client = _make_orchestrator()
+    orch, worker, hub, _fake_client = _make_orchestrator()
 
     def fail_desc(*_args, **_kwargs):
         raise RuntimeError("injected projector failure")
@@ -511,11 +498,11 @@ def test_create_worker_chip_queue_projector_failure_rolls_back(monkeypatch):
             orch.create_worker_chip_queue(worker_id=0, depth=4, input_arena_bytes=128, output_arena_bytes=128)
         assert worker._region_instance_registry._instances == {}
     finally:
-        _close(worker, shm)
+        _close(worker, hub)
 
 
 def test_zero_byte_enqueue_skips_message_payload_write_and_publishes_descriptor():
-    orch, worker, shm, fake_client = _make_orchestrator()
+    orch, worker, hub, fake_client = _make_orchestrator()
     try:
         queue = orch.create_worker_chip_queue(worker_id=0, depth=4, input_arena_bytes=128, output_arena_bytes=128)
         fake_client.requests.clear()
@@ -532,11 +519,11 @@ def test_zero_byte_enqueue_skips_message_payload_write_and_publishes_descriptor(
         assert notify_req.counter_addr == queue.region.descriptor.counter_base + queue.layout.input_desc_tail_offset
         assert notify_req.counter_operand == 1
     finally:
-        _close(worker, shm)
+        _close(worker, hub)
 
 
 def test_enqueue_registered_tensor_uses_direct_payload_write_without_extra_alloc():
-    orch, worker, shm, fake_client = _make_orchestrator()
+    orch, worker, hub, fake_client = _make_orchestrator()
     try:
         queue = orch.create_worker_chip_queue(worker_id=0, depth=4, input_arena_bytes=128, output_arena_bytes=128)
         host = orch.alloc([16], DataType.UINT8)
@@ -552,11 +539,11 @@ def test_enqueue_registered_tensor_uses_direct_payload_write_without_extra_alloc
         assert all(req.cmd != "alloc_region" for req, _timeout in fake_client.requests)
         assert len(orch._o._buffers) == alloc_count
     finally:
-        _close(worker, shm)
+        _close(worker, hub)
 
 
 def test_enqueue_replays_released_descriptors_before_reusing_input_arena():
-    orch, worker, shm, fake_client = _make_orchestrator()
+    orch, worker, hub, fake_client = _make_orchestrator()
     try:
         queue = orch.create_worker_chip_queue(worker_id=0, depth=4, input_arena_bytes=128, output_arena_bytes=128)
         first = orch.alloc([80], DataType.UINT8)
@@ -569,11 +556,11 @@ def test_enqueue_replays_released_descriptors_before_reusing_input_arena():
         payload_offsets = [offset for offset, data in fake_client.payload_writes if len(data) == 80]
         assert payload_offsets == [queue.layout.input_arena_offset, queue.layout.input_arena_offset]
     finally:
-        _close(worker, shm)
+        _close(worker, hub)
 
 
 def test_enqueue_accepts_ordinary_host_bytes_with_direct_payload_write():
-    orch, worker, shm, fake_client = _make_orchestrator()
+    orch, worker, hub, fake_client = _make_orchestrator()
     try:
         queue = orch.create_worker_chip_queue(worker_id=0, depth=4, input_arena_bytes=128, output_arena_bytes=128)
         alloc_count = len(orch._o._buffers)
@@ -589,11 +576,11 @@ def test_enqueue_accepts_ordinary_host_bytes_with_direct_payload_write():
         assert len(orch._o._buffers) == alloc_count
         assert queue.region.descriptor_scalars()[1] == 1
     finally:
-        _close(worker, shm)
+        _close(worker, hub)
 
 
 def test_create_worker_chip_queue_does_not_call_create_worker_chip_region(monkeypatch):
-    orch, worker, shm, _fake_client = _make_orchestrator()
+    orch, worker, hub, _fake_client = _make_orchestrator()
     calls: list[str] = []
 
     def boom(*_args, **_kwargs):
@@ -608,11 +595,11 @@ def test_create_worker_chip_queue_does_not_call_create_worker_chip_region(monkey
         assert queue.region._instance is queue._bound._instance
         assert len(queue.chip_task_arg_scalars()) == 10
     finally:
-        _close(worker, shm)
+        _close(worker, hub)
 
 
 def test_direct_mapped_ordinary_host_bytearray_does_not_allocate_queue_buffer():
-    orch, worker, shm, fake_client = _make_orchestrator()
+    orch, worker, hub, fake_client = _make_orchestrator()
     try:
         queue = orch.create_worker_chip_queue(worker_id=0, depth=4, input_arena_bytes=128, output_arena_bytes=128)
         orch._o.fail_next_alloc = True
@@ -628,11 +615,11 @@ def test_direct_mapped_ordinary_host_bytearray_does_not_allocate_queue_buffer():
         assert queue.region.descriptor_scalars()[1] == 1
     finally:
         orch._o.fail_next_alloc = False
-        _close(worker, shm)
+        _close(worker, hub)
 
 
 def test_output_read_into_registered_tensor_uses_fast_path_and_release_notifies_head():
-    orch, worker, shm, fake_client = _make_orchestrator()
+    orch, worker, hub, fake_client = _make_orchestrator()
     try:
         queue = orch.create_worker_chip_queue(worker_id=0, depth=4, input_arena_bytes=128, output_arena_bytes=128)
         _publish_output(fake_client, queue, payload=b"abcdefghijklmnop")
@@ -645,11 +632,11 @@ def test_output_read_into_registered_tensor_uses_fast_path_and_release_notifies_
         assert ctypes.string_at(int(output.base), 16) == b"abcdefghijklmnop"
         assert fake_client.counters[queue.layout.output_desc_head_offset] == 1
     finally:
-        _close(worker, shm)
+        _close(worker, hub)
 
 
 def test_dequeue_into_reads_and_releases_output():
-    orch, worker, shm, fake_client = _make_orchestrator()
+    orch, worker, hub, fake_client = _make_orchestrator()
     try:
         queue = orch.create_worker_chip_queue(worker_id=0, depth=4, input_arena_bytes=128, output_arena_bytes=128)
         _publish_output(fake_client, queue, payload=b"abcdefghijklmnop")
@@ -662,11 +649,11 @@ def test_dequeue_into_reads_and_releases_output():
         assert ctypes.string_at(int(output.base), 16) == b"abcdefghijklmnop"
         assert fake_client.counters[queue.layout.output_desc_head_offset] == 1
     finally:
-        _close(worker, shm)
+        _close(worker, hub)
 
 
 def test_output_error_opcode_is_delivered_without_poison():
-    orch, worker, shm, fake_client = _make_orchestrator()
+    orch, worker, hub, fake_client = _make_orchestrator()
     try:
         queue = orch.create_worker_chip_queue(worker_id=0, depth=4, input_arena_bytes=128, output_arena_bytes=128)
         _publish_output(fake_client, queue, payload=b"error-detail", opcode=int(WorkerChipQueueOpcode.ERROR))
@@ -679,11 +666,11 @@ def test_output_error_opcode_is_delivered_without_poison():
         assert fake_client.counters[queue.layout.output_desc_head_offset] == 1
         assert fake_client.counters.get(WORKER_CHIP_QUEUE_WORKER_ABORT_FLAG_OFFSET, 0) == 0
     finally:
-        _close(worker, shm)
+        _close(worker, hub)
 
 
 def test_try_dequeue_into_empty_returns_none_without_abort():
-    orch, worker, shm, fake_client = _make_orchestrator()
+    orch, worker, hub, fake_client = _make_orchestrator()
     try:
         queue = orch.create_worker_chip_queue(worker_id=0, depth=4, input_arena_bytes=128, output_arena_bytes=128)
         output = orch.alloc([16], DataType.UINT8)
@@ -701,11 +688,11 @@ def test_try_dequeue_into_empty_returns_none_without_abort():
             for req, _timeout in fake_client.requests
         )
     finally:
-        _close(worker, shm)
+        _close(worker, hub)
 
 
 def test_output_read_into_ordinary_buffer_uses_direct_payload_read():
-    orch, worker, shm, fake_client = _make_orchestrator()
+    orch, worker, hub, fake_client = _make_orchestrator()
     try:
         queue = orch.create_worker_chip_queue(worker_id=0, depth=4, input_arena_bytes=128, output_arena_bytes=128)
         _publish_output(fake_client, queue, payload=b"abcdefghijklmnop")
@@ -721,11 +708,11 @@ def test_output_read_into_ordinary_buffer_uses_direct_payload_read():
         assert fake_client.counters[queue.layout.output_desc_head_offset] == 1
         assert fake_client.counters.get(WORKER_CHIP_QUEUE_WORKER_ABORT_FLAG_OFFSET, 0) == 0
     finally:
-        _close(worker, shm)
+        _close(worker, hub)
 
 
 def test_output_read_rejects_readonly_ordinary_buffer_before_release():
-    orch, worker, shm, fake_client = _make_orchestrator()
+    orch, worker, hub, fake_client = _make_orchestrator()
     try:
         queue = orch.create_worker_chip_queue(worker_id=0, depth=4, input_arena_bytes=128, output_arena_bytes=128)
         _publish_output(fake_client, queue, payload=b"abcdefghijklmnop")
@@ -739,11 +726,11 @@ def test_output_read_rejects_readonly_ordinary_buffer_before_release():
         assert fake_client.counters.get(queue.layout.output_desc_head_offset, 0) == 0
         assert fake_client.counters.get(WORKER_CHIP_QUEUE_WORKER_ABORT_FLAG_OFFSET, 0) == 0
     finally:
-        _close(worker, shm)
+        _close(worker, hub)
 
 
 def test_output_release_inactive_handle_poisons_and_sets_worker_abort_flag():
-    orch, worker, shm, fake_client = _make_orchestrator()
+    orch, worker, hub, fake_client = _make_orchestrator()
     try:
         queue = orch.create_worker_chip_queue(worker_id=0, depth=4, input_arena_bytes=128, output_arena_bytes=128)
         _publish_output(fake_client, queue, payload=b"abcdefghijklmnop")
@@ -758,11 +745,11 @@ def test_output_release_inactive_handle_poisons_and_sets_worker_abort_flag():
         with pytest.raises(RuntimeError, match="not active"):
             queue.output.try_peek()
     finally:
-        _close(worker, shm)
+        _close(worker, hub)
 
 
 def test_output_stop_descriptor_poisons_and_sets_worker_abort_flag():
-    orch, worker, shm, fake_client = _make_orchestrator()
+    orch, worker, hub, fake_client = _make_orchestrator()
     try:
         queue = orch.create_worker_chip_queue(worker_id=0, depth=4, input_arena_bytes=128, output_arena_bytes=128)
         _publish_output(fake_client, queue, opcode=int(WorkerChipQueueOpcode.STOP))
@@ -772,11 +759,11 @@ def test_output_stop_descriptor_poisons_and_sets_worker_abort_flag():
 
         assert fake_client.counters[WORKER_CHIP_QUEUE_WORKER_ABORT_FLAG_OFFSET] == 1
     finally:
-        _close(worker, shm)
+        _close(worker, hub)
 
 
 def test_zero_byte_output_descriptor_with_nonzero_offset_poisons_and_sets_worker_abort_flag():
-    orch, worker, shm, fake_client = _make_orchestrator()
+    orch, worker, hub, fake_client = _make_orchestrator()
     try:
         queue = orch.create_worker_chip_queue(worker_id=0, depth=4, input_arena_bytes=128, output_arena_bytes=128)
         _publish_output(fake_client, queue, payload_offset=queue.layout.output_arena_offset)
@@ -786,11 +773,11 @@ def test_zero_byte_output_descriptor_with_nonzero_offset_poisons_and_sets_worker
 
         assert fake_client.counters[WORKER_CHIP_QUEUE_WORKER_ABORT_FLAG_OFFSET] == 1
     finally:
-        _close(worker, shm)
+        _close(worker, hub)
 
 
 def test_zero_byte_output_read_accepts_none_and_skips_payload_read():
-    orch, worker, shm, fake_client = _make_orchestrator()
+    orch, worker, hub, fake_client = _make_orchestrator()
     try:
         queue = orch.create_worker_chip_queue(worker_id=0, depth=4, input_arena_bytes=128, output_arena_bytes=128)
         _publish_output(fake_client, queue, payload=b"")
@@ -803,11 +790,11 @@ def test_zero_byte_output_read_accepts_none_and_skips_payload_read():
         assert all(req.cmd != "payload_read" for req, _timeout in fake_client.requests)
         assert fake_client.counters[queue.layout.output_desc_head_offset] == 1
     finally:
-        _close(worker, shm)
+        _close(worker, hub)
 
 
 def test_try_enqueue_full_queue_returns_false_without_poison_or_publish():
-    orch, worker, shm, fake_client = _make_orchestrator()
+    orch, worker, hub, fake_client = _make_orchestrator()
     try:
         queue = orch.create_worker_chip_queue(worker_id=0, depth=2, input_arena_bytes=128, output_arena_bytes=128)
         queue.input.enqueue(None, nbytes=0, timeout=0.001)
@@ -821,11 +808,11 @@ def test_try_enqueue_full_queue_returns_false_without_poison_or_publish():
         assert fake_client.counters[queue.layout.input_desc_tail_offset] == 2
         assert fake_client.counters.get(WORKER_CHIP_QUEUE_WORKER_ABORT_FLAG_OFFSET, 0) == 0
     finally:
-        _close(worker, shm)
+        _close(worker, hub)
 
 
 def test_try_enqueue_full_queue_ordinary_buffer_does_not_stage():
-    orch, worker, shm, fake_client = _make_orchestrator()
+    orch, worker, hub, fake_client = _make_orchestrator()
     try:
         queue = orch.create_worker_chip_queue(worker_id=0, depth=2, input_arena_bytes=128, output_arena_bytes=128)
         queue.input.enqueue(None, nbytes=0, timeout=0.001)
@@ -841,11 +828,11 @@ def test_try_enqueue_full_queue_ordinary_buffer_does_not_stage():
         assert fake_client.counters[queue.layout.input_desc_tail_offset] == 2
         assert fake_client.counters.get(WORKER_CHIP_QUEUE_WORKER_ABORT_FLAG_OFFSET, 0) == 0
     finally:
-        _close(worker, shm)
+        _close(worker, hub)
 
 
 def test_enqueue_after_stop_rejects_locally_without_polling_or_abort():
-    orch, worker, shm, fake_client = _make_orchestrator()
+    orch, worker, hub, fake_client = _make_orchestrator()
     try:
         queue = orch.create_worker_chip_queue(worker_id=0, depth=4, input_arena_bytes=128, output_arena_bytes=128)
         queue.request_stop(timeout=0.001)
@@ -858,11 +845,11 @@ def test_enqueue_after_stop_rejects_locally_without_polling_or_abort():
         assert fake_client.requests == []
         assert fake_client.counters.get(WORKER_CHIP_QUEUE_WORKER_ABORT_FLAG_OFFSET, 0) == 0
     finally:
-        _close(worker, shm)
+        _close(worker, hub)
 
 
 def test_try_enqueue_payload_larger_than_arena_returns_false_without_poison_or_publish():
-    orch, worker, shm, fake_client = _make_orchestrator()
+    orch, worker, hub, fake_client = _make_orchestrator()
     try:
         queue = orch.create_worker_chip_queue(worker_id=0, depth=4, input_arena_bytes=128, output_arena_bytes=128)
         host = orch.alloc([256], DataType.UINT8)
@@ -875,11 +862,11 @@ def test_try_enqueue_payload_larger_than_arena_returns_false_without_poison_or_p
         assert fake_client.counters.get(queue.layout.input_desc_tail_offset, 0) == 0
         assert fake_client.counters.get(WORKER_CHIP_QUEUE_WORKER_ABORT_FLAG_OFFSET, 0) == 0
     finally:
-        _close(worker, shm)
+        _close(worker, hub)
 
 
 def test_try_enqueue_wraparound_arena_full_ordinary_buffer_does_not_stage_or_advance_tail():
-    orch, worker, shm, fake_client = _make_orchestrator()
+    orch, worker, hub, fake_client = _make_orchestrator()
     try:
         queue = orch.create_worker_chip_queue(worker_id=0, depth=4, input_arena_bytes=128, output_arena_bytes=128)
         first = orch.alloc([112], DataType.UINT8)
@@ -897,11 +884,11 @@ def test_try_enqueue_wraparound_arena_full_ordinary_buffer_does_not_stage_or_adv
         assert fake_client.counters[queue.layout.input_desc_tail_offset] == 1
         assert fake_client.counters.get(WORKER_CHIP_QUEUE_WORKER_ABORT_FLAG_OFFSET, 0) == 0
     finally:
-        _close(worker, shm)
+        _close(worker, hub)
 
 
 def test_output_payload_offset_mismatch_poisons_before_payload_read():
-    orch, worker, shm, fake_client = _make_orchestrator()
+    orch, worker, hub, fake_client = _make_orchestrator()
     try:
         queue = orch.create_worker_chip_queue(worker_id=0, depth=4, input_arena_bytes=128, output_arena_bytes=128)
         _publish_output(
@@ -921,11 +908,11 @@ def test_output_payload_offset_mismatch_poisons_before_payload_read():
             for req, _timeout in fake_client.requests
         )
     finally:
-        _close(worker, shm)
+        _close(worker, hub)
 
 
 def test_enqueue_payload_write_failure_sets_worker_abort_flag():
-    orch, worker, shm, fake_client = _make_orchestrator()
+    orch, worker, hub, fake_client = _make_orchestrator()
     try:
         queue = orch.create_worker_chip_queue(worker_id=0, depth=4, input_arena_bytes=128, output_arena_bytes=128)
         host = orch.alloc([16], DataType.UINT8)
@@ -938,11 +925,11 @@ def test_enqueue_payload_write_failure_sets_worker_abort_flag():
         with pytest.raises(RuntimeError, match="injected failure"):
             queue.input.try_enqueue(None, nbytes=0)
     finally:
-        _close(worker, shm)
+        _close(worker, hub)
 
 
 def test_timeout_without_peer_abort_flag_returns_timeout_and_keeps_queue_live():
-    orch, worker, shm, fake_client = _make_orchestrator()
+    orch, worker, hub, fake_client = _make_orchestrator()
     try:
         queue = orch.create_worker_chip_queue(worker_id=0, depth=4, input_arena_bytes=128, output_arena_bytes=128)
         fake_client.requests.clear()
@@ -960,11 +947,11 @@ def test_timeout_without_peer_abort_flag_returns_timeout_and_keeps_queue_live():
             for req, _timeout in fake_client.requests
         )
     finally:
-        _close(worker, shm)
+        _close(worker, hub)
 
 
 def test_timeout_with_peer_abort_flag_reports_remote_aborted_without_setting_own_flag():
-    orch, worker, shm, fake_client = _make_orchestrator()
+    orch, worker, hub, fake_client = _make_orchestrator()
     try:
         queue = orch.create_worker_chip_queue(worker_id=0, depth=4, input_arena_bytes=128, output_arena_bytes=128)
         fake_client.peer_abort = True
@@ -984,11 +971,11 @@ def test_timeout_with_peer_abort_flag_reports_remote_aborted_without_setting_own
             for req, _timeout in fake_client.requests
         )
     finally:
-        _close(worker, shm)
+        _close(worker, hub)
 
 
 def test_expired_queue_rejects_later_operations_without_abort_flag():
-    orch, worker, shm, fake_client = _make_orchestrator()
+    orch, worker, hub, fake_client = _make_orchestrator()
     try:
         queue = orch.create_worker_chip_queue(worker_id=0, depth=4, input_arena_bytes=128, output_arena_bytes=128)
         queue.region._instance._state = comm_region.RegionInstanceState.CLOSED
@@ -1002,11 +989,11 @@ def test_expired_queue_rejects_later_operations_without_abort_flag():
         assert fake_client.requests == []
         assert fake_client.counters.get(WORKER_CHIP_QUEUE_WORKER_ABORT_FLAG_OFFSET, 0) == 0
     finally:
-        _close(worker, shm)
+        _close(worker, hub)
 
 
 def test_create_worker_chip_queue_free_is_logical_only():
-    orch, worker, shm, fake_client = _make_orchestrator()
+    orch, worker, hub, fake_client = _make_orchestrator()
     try:
         queue = orch.create_worker_chip_queue(worker_id=0, depth=4, input_arena_bytes=128, output_arena_bytes=128)
         instance = queue.region._instance
@@ -1023,11 +1010,11 @@ def test_create_worker_chip_queue_free_is_logical_only():
             queue.region.descriptor_scalars()
         assert all(req.cmd != "counter_notify" for req, _timeout in fake_client.requests)
     finally:
-        _close(worker, shm)
+        _close(worker, hub)
 
 
 def test_create_worker_chip_queue_publish_survives_later_caller_failure():
-    orch, worker, shm, _fake_client = _make_orchestrator()
+    orch, worker, hub, _fake_client = _make_orchestrator()
     try:
         queue = orch.create_worker_chip_queue(worker_id=0, depth=4, input_arena_bytes=128, output_arena_bytes=128)
         instance = queue.region._instance
@@ -1040,7 +1027,7 @@ def test_create_worker_chip_queue_publish_survives_later_caller_failure():
         queue.input.enqueue(None, nbytes=0, timeout=0.001)
         assert instance._close_attempted is False
     finally:
-        _close(worker, shm)
+        _close(worker, hub)
 
 
 class _IntOnly:
@@ -1090,7 +1077,7 @@ def test_layout_and_factory_reject_non_exact_ints_before_materialization(monkeyp
         with pytest.raises(TypeError):
             make_worker_chip_queue_layout(4, 128, value)
 
-    orch, worker, shm, fake_client = _make_orchestrator()
+    orch, worker, hub, fake_client = _make_orchestrator()
     materializations: list[object] = []
     import simpler.comm_region_template as template_mod
 
@@ -1126,7 +1113,7 @@ def test_layout_and_factory_reject_non_exact_ints_before_materialization(monkeyp
         assert materializations == [True]
         assert fake_client.requests[0][0].cmd == "alloc_region"
     finally:
-        _close(worker, shm)
+        _close(worker, hub)
 
 
 def test_unbound_orchestrator_rejects_before_admission():
@@ -1136,7 +1123,7 @@ def test_unbound_orchestrator_rejects_before_admission():
 
 
 def test_payload_admission_accepts_registered_buffer_and_bytes_like():
-    orch, worker, shm, fake_client = _make_orchestrator()
+    orch, worker, hub, fake_client = _make_orchestrator()
     try:
         queue = orch.create_worker_chip_queue(worker_id=0, depth=4, input_arena_bytes=128, output_arena_bytes=128)
         host = orch.alloc([16], DataType.UINT8)
@@ -1159,11 +1146,11 @@ def test_payload_admission_accepts_registered_buffer_and_bytes_like():
         queue.output.release(handle)
         assert bytes(dest) == b"abcdefghijklmnop"
     finally:
-        _close(worker, shm)
+        _close(worker, hub)
 
 
 def test_payload_admission_rejects_invalid_objects_without_shared_access():
-    orch, worker, shm, fake_client = _make_orchestrator()
+    orch, worker, hub, fake_client = _make_orchestrator()
     try:
         queue = orch.create_worker_chip_queue(worker_id=0, depth=4, input_arena_bytes=128, output_arena_bytes=128)
         host = orch.alloc([16], DataType.UINT8)
@@ -1212,11 +1199,11 @@ def test_payload_admission_rejects_invalid_objects_without_shared_access():
         assert bytes(retry) == b"abcdefghijklmnop"
         assert queue._bound._output_active is None
     finally:
-        _close(worker, shm)
+        _close(worker, hub)
 
 
 def test_payload_admission_preserves_terminal_and_ownership_errors():
-    orch, worker, shm, fake_client = _make_orchestrator()
+    orch, worker, hub, fake_client = _make_orchestrator()
     try:
         queue = orch.create_worker_chip_queue(worker_id=0, depth=4, input_arena_bytes=128, output_arena_bytes=128)
         fake_client.fail_next_cmd = "payload_write"
@@ -1241,7 +1228,7 @@ def test_payload_admission_preserves_terminal_and_ownership_errors():
         finally:
             _close(worker2, shm2)
     finally:
-        _close(worker, shm)
+        _close(worker, hub)
 
 
 def test_facade_source_has_no_queue_algorithm():

@@ -37,6 +37,8 @@ import argparse
 import ctypes
 import sys
 
+from simpler.mpi_direct_supervisor import run_supervisor
+from simpler.mpi_direct_topology import MpiDirectTopology
 from simpler.worker import Worker
 
 # Mix of sizes — a small one to exercise the small-bin path of the allocator,
@@ -92,46 +94,39 @@ def _round_trip(worker: Worker, nbytes: int, seed: int) -> None:
     print(f"[worker_malloc]   {nbytes:>6} bytes round-trip OK (ptr=0x{dev_h.base:x})")
 
 
+def application() -> None:
+    worker = Worker.current()
+    # 1. Each size, on its own — proves the basic primitive works.
+    print("[worker_malloc] single-buffer round trips:")
+    for i, n in enumerate(SIZES):
+        _round_trip(worker, n, seed=i)
+
+    # 2. Hold several allocations live concurrently — exercises the
+    # allocator's free-list bookkeeping (no buffer aliasing).
+    print("[worker_malloc] concurrent live allocations:")
+    handles = [worker.malloc(n) for n in SIZES]
+    assert all(h.base != 0 for h in handles), "concurrent malloc returned NULL"
+    bases = [h.base for h in handles]
+    assert len(set(bases)) == len(bases), f"allocator handed out duplicate pointers: {[hex(b) for b in bases]}"
+    for h in handles:
+        worker.free(h)
+    print(f"[worker_malloc]   {len(handles)} concurrent buffers, all distinct, freed cleanly")
+
+    # 3. Repeat the cycle — confirms free actually returns the slab so
+    # we don't OOM after a handful of iterations.
+    print("[worker_malloc] alloc/free churn:")
+    for _ in range(8):
+        h = worker.malloc(SIZES[0])
+        worker.free(h)
+    print(f"[worker_malloc]   8x alloc/free of {SIZES[0]} bytes OK")
+
+
 def run(platform: str, device_id: int) -> int:
-    """Core logic — callable from both CLI and pytest."""
-    worker = Worker(
-        level=2,
-        platform=platform,
-        runtime="tensormap_and_ringbuffer",
-        device_id=device_id,
+    return run_supervisor(
+        MpiDirectTopology.local(platform, device_id=device_id),
+        "examples.workers.l2.worker_malloc.main:application",
+        controller_entry="app",
     )
-
-    print(f"[worker_malloc] init on {platform} device={device_id} ...")
-    worker.init()
-    try:
-        # 1. Each size, on its own — proves the basic primitive works.
-        print("[worker_malloc] single-buffer round trips:")
-        for i, n in enumerate(SIZES):
-            _round_trip(worker, n, seed=i)
-
-        # 2. Hold several allocations live concurrently — exercises the
-        # allocator's free-list bookkeeping (no buffer aliasing).
-        print("[worker_malloc] concurrent live allocations:")
-        handles = [worker.malloc(n) for n in SIZES]
-        assert all(h.base != 0 for h in handles), "concurrent malloc returned NULL"
-        bases = [h.base for h in handles]
-        assert len(set(bases)) == len(bases), f"allocator handed out duplicate pointers: {[hex(b) for b in bases]}"
-        for h in handles:
-            worker.free(h)
-        print(f"[worker_malloc]   {len(handles)} concurrent buffers, all distinct, freed cleanly")
-
-        # 3. Repeat the cycle — confirms free actually returns the slab so
-        # we don't OOM after a handful of iterations.
-        print("[worker_malloc] alloc/free churn:")
-        for _ in range(8):
-            h = worker.malloc(SIZES[0])
-            worker.free(h)
-        print(f"[worker_malloc]   8x alloc/free of {SIZES[0]} bytes OK")
-    finally:
-        worker.close()
-        print("[worker_malloc] close OK.")
-
-    return 0
 
 
 def main() -> int:

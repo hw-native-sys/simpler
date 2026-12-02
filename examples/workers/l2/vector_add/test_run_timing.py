@@ -31,6 +31,7 @@ from simpler.task_interface import CallConfig, DataType, TaskArgs, Tensor, Tenso
 from simpler.worker import Worker
 
 from simpler_setup.log_config import configure_logging
+from simpler_setup.scene_test import scene_level
 
 from .main import N_COLS, N_ELEMS, N_ROWS, NBYTES, build_chip_callable
 
@@ -103,6 +104,7 @@ def _drive_one_run(platform: str, device_id: int, *, enable_chip_swimlane: bool 
 @pytest.mark.runtime("tensormap_and_ringbuffer")
 @pytest.mark.device_count(1)
 @pytest.mark.manual(["a2a3sim", "a2a3"])
+@scene_level(2)
 def test_simpler_run_emits_strace_markers(st_platform, st_device_ids, capfd, drain_host_log):
     _drive_one_run(st_platform, int(st_device_ids[0]))
     err = drain_host_log(capfd)
@@ -129,6 +131,7 @@ def test_simpler_run_emits_strace_markers(st_platform, st_device_ids, capfd, dra
 @pytest.mark.runtime("tensormap_and_ringbuffer")
 @pytest.mark.device_count(1)
 @pytest.mark.manual(["a2a3sim", "a5sim"])
+@scene_level(2)
 def test_sim_forwards_info_level_to_aicpu(st_platform, st_device_ids, capfd, drain_host_log):
     previous_level = get_current_config()
     configure_logging("info")

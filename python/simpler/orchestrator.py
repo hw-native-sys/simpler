@@ -42,8 +42,9 @@ from typing import Any, cast
 
 from _task_interface import _Orchestrator as _COrchestrator  # pyright: ignore[reportMissingImports]
 
-from .buffer import AddressSpace, Buffer, _wrap_heap_allocation
+from .buffer import AddressSpace, BackendKind, Buffer, _wrap_heap_allocation
 from .callable_identity import CallableHandle
+from .global_comm_domain import GlobalDomainCopyCommand
 from .task_interface import (
     CallConfig,
     ChipCallable,
@@ -112,8 +113,17 @@ def _require_next_level_worker_id(value: Any, *, argument: str) -> int:
     return worker_id
 
 
+def _require_rank_visible_host_args(args: TaskArgs) -> None:
+    for index in range(args.tensor_count()):
+        if args.tensor(index).buffer.backend_kind == BackendKind.PROCESS_LOCAL_HOST:
+            raise ValueError(
+                f"argument {index} is a process-local host address; another MPI rank requires named storage"
+            )
+
+
 def _split_next_level_args(args: TaskArgs) -> tuple[TaskArgs, _RemoteTaskArgsSidecar | None]:
     if isinstance(args, TaskArgs):
+        _require_rank_visible_host_args(args)
         return args, _remote_sidecar_for(args)
     raise TypeError("NEXT_LEVEL submit expects TaskArgs")
 
@@ -132,6 +142,7 @@ def _reject_device_args(args: object, *, kind: str) -> None:
     """
     if not isinstance(args, TaskArgs):
         return
+    _require_rank_visible_host_args(args)
     from .buffer import AddressSpace  # noqa: PLC0415
 
     for i in range(args.tensor_count()):
@@ -315,10 +326,8 @@ class Orchestrator:
     def _expected_next_level_namespace(self) -> str | None:
         if self._worker is None:
             return None
-        if getattr(self._worker, "_next_level_workers", []):
-            return "LOCAL_PYTHON"
-        if getattr(self._worker, "_chip_shms", []):
-            return "LOCAL_CHIP"
+        if self._worker._mpi_direct_worker_specs:
+            return "LOCAL_CHIP" if self._worker.level == 3 else "LOCAL_PYTHON"
         return None
 
     # ------------------------------------------------------------------
@@ -341,6 +350,7 @@ class Orchestrator:
         _check_domain_initializer_context(self._worker, "Orchestrator.submit_next_level")
         cfg = config if config is not None else CallConfig()
         cpp_worker_id = _require_next_level_worker_id(worker, argument="worker")
+        remote_chip = self._worker is not None and self._worker._is_remote_chip(cpp_worker_id)
         expected_namespace = (
             None
             if isinstance(callable_handle, CallableHandle)
@@ -353,12 +363,17 @@ class Orchestrator:
             worker=self._worker,
             expected_namespace=expected_namespace,
         )
+        if self._worker is not None and target_namespace == "LOCAL_PYTHON" and self._worker.level >= 4:
+            target_namespace = "REMOTE_TASK_DISPATCHER"
+            eligible_worker_ids = tuple(self._worker._mpi_direct_worker_ids)
         if ccu_bindings is not None and target_namespace != "LOCAL_CHIP":
-            raise ValueError("ccu_bindings require a local CHIP submission")
+            raise ValueError("ccu_bindings require a CHIP submission from its owning L3")
         if target_namespace != "REMOTE_TASK_DISPATCHER" and self._worker is not None:
             self._worker._require_local_next_level_target(cpp_worker_id, api="submit_next_level")
         c_args, explicit_remote_sidecar = _split_next_level_args(args)
-        if target_namespace == "REMOTE_TASK_DISPATCHER":
+        if target_namespace == "REMOTE_TASK_DISPATCHER" or remote_chip:
+            if remote_chip:
+                eligible_worker_ids = (cpp_worker_id,)
             remote_sidecar = (
                 explicit_remote_sidecar if explicit_remote_sidecar is not None else _empty_remote_sidecar_for(c_args)
             )
@@ -373,6 +388,10 @@ class Orchestrator:
                 callable_handle, [cpp_worker_id], [c_args], ccu_bindings=ccu_bindings
             )[0]
         if worker is not None:
+            if remote_chip:
+                worker._prepare_mpi_diagnostics(cfg)
+            if remote_sidecar is not None:
+                worker._validate_remote_host_args(c_args, cpp_worker_id)
             worker._acquire_child_host_args(c_args, cpp_worker_id, device_target=target_namespace == "LOCAL_CHIP")
         # Provenance validation precedes run ownership publication. Once a remote
         # ref is published, only the run fence may release it because the native
@@ -407,10 +426,8 @@ class Orchestrator:
 
         ``workers`` contains the exact stable NEXT_LEVEL worker id for each
         member. For L3 chip dispatch, these are the existing chip worker ids.
-        When ``workers`` is the complete worker-id set of one MPI L3 group,
-        ``args_list`` becomes one per-rank mailbox request: MPI rank
-        ``workers[i]`` executes only ``args_list[i]``. A single worker id remains
-        directed and is never silently widened to the whole group.
+        Each selected child executes its corresponding entry in ``args_list``.
+        The scheduler completes the group after all selected children finish.
         ``ccu_bindings`` is either a common sequence of domain registration handles or
         a mapping from every submitted worker id to its own sequence (possibly empty).
         Only listed missions launch; algorithm participation is the caller's responsibility.
@@ -423,21 +440,6 @@ class Orchestrator:
             raise ValueError("workers length must match args_list length")
         if len(set(worker_ids)) != len(worker_ids):
             raise ValueError("workers must not contain duplicate NEXT_LEVEL worker ids")
-        if self._worker is not None:
-            # The mailbox transport batches a dispatch whose size equals its MPI
-            # world size, so a same-sized selection that is not exactly the
-            # group would strand the group members in the batch rendezvous.
-            for mpi_group in getattr(self._worker, "_mpi_l3_groups", ()):
-                group_workers = {rank.worker_id for rank in mpi_group.ranks}
-                if (
-                    group_workers.intersection(worker_ids)
-                    and len(worker_ids) == len(group_workers)
-                    and set(worker_ids) != group_workers
-                ):
-                    raise ValueError(
-                        "submit_next_level_group: workers mixes MPI group members with other workers at the "
-                        "group's world size; target exactly the full MPI group or a smaller directed subset"
-                    )
         expected_namespace = (
             None
             if isinstance(callable_handle, CallableHandle)
@@ -450,11 +452,15 @@ class Orchestrator:
             worker=self._worker,
             expected_namespace=expected_namespace,
         )
+        if self._worker is not None and target_namespace == "LOCAL_PYTHON" and self._worker.level >= 4:
+            target_namespace = "REMOTE_TASK_DISPATCHER"
+            eligible_worker_ids = tuple(self._worker._mpi_direct_worker_ids)
         if ccu_bindings is not None and target_namespace != "LOCAL_CHIP":
-            raise ValueError("ccu_bindings require a local CHIP submission")
+            raise ValueError("ccu_bindings require a CHIP submission from its owning L3")
         if target_namespace != "REMOTE_TASK_DISPATCHER" and self._worker is not None:
             for worker_id in worker_ids:
                 self._worker._require_local_next_level_target(worker_id, api="submit_next_level_group")
+        remote_chips = [self._worker is not None and self._worker._is_remote_chip(w) for w in worker_ids]
         c_args_list = []
         explicit_remote_sidecars = []
         has_explicit_remote_sidecar = False
@@ -463,22 +469,31 @@ class Orchestrator:
             c_args_list.append(c_args)
             explicit_remote_sidecars.append(sidecar)
             has_explicit_remote_sidecar = has_explicit_remote_sidecar or sidecar is not None
-        if target_namespace == "REMOTE_TASK_DISPATCHER":
+        if target_namespace == "REMOTE_TASK_DISPATCHER" or any(remote_chips):
             remote_sidecars = [
-                sidecar if sidecar is not None else _empty_remote_sidecar_for(c_args)
-                for c_args, sidecar in zip(c_args_list, explicit_remote_sidecars)
+                (sidecar if sidecar is not None else _empty_remote_sidecar_for(c_args))
+                if target_namespace == "REMOTE_TASK_DISPATCHER" or remote_chip
+                else _RemoteTaskArgsSidecar()
+                for c_args, sidecar, remote_chip in zip(c_args_list, explicit_remote_sidecars, remote_chips)
             ]
+            for sidecar, remote_chip in zip(explicit_remote_sidecars, remote_chips):
+                if sidecar is not None and target_namespace != "REMOTE_TASK_DISPATCHER" and not remote_chip:
+                    raise TypeError("RemoteTensorRef requires a remote target")
         else:
             if has_explicit_remote_sidecar:
                 raise TypeError("RemoteTensorRef is only supported for RemoteCallable NEXT_LEVEL submits")
             remote_sidecars = None
         if remote_sidecars is not None:
             for c_args, remote_sidecar in zip(c_args_list, remote_sidecars):
-                _validate_remote_sidecar_access(c_args, remote_sidecar)
+                if remote_sidecar.tensors or remote_sidecar.inline_payload:
+                    _validate_remote_sidecar_access(c_args, remote_sidecar)
         worker_id_sets = (
             [
-                _remote_data_eligible_worker_ids(remote_sidecar, eligible_worker_ids)
-                for remote_sidecar in remote_sidecars
+                _remote_data_eligible_worker_ids(
+                    remote_sidecar,
+                    eligible_worker_ids if target_namespace == "REMOTE_TASK_DISPATCHER" else (worker_id,),
+                )
+                for remote_sidecar, worker_id in zip(remote_sidecars, worker_ids)
             ]
             if remote_sidecars is not None
             else [list(eligible_worker_ids) for _ in args_list]
@@ -495,7 +510,11 @@ class Orchestrator:
             )
         member_checks: list[tuple[int, TaskArgs]] = []
         if worker is not None:
+            if any(remote_chips):
+                worker._prepare_mpi_diagnostics(cfg)
             for g, c_args in enumerate(c_args_list):
+                if target_namespace == "REMOTE_TASK_DISPATCHER" or remote_chips[g]:
+                    worker._validate_remote_host_args(c_args, worker_ids[g])
                 worker._acquire_child_host_args(c_args, worker_ids[g], device_target=target_namespace == "LOCAL_CHIP")
                 if worker._names_device_allocation(c_args):
                     member_checks.append((g, c_args))
@@ -511,7 +530,10 @@ class Orchestrator:
                 )
                 if remote_sidecars is not None:
                     remote_sidecars[index] = prepared
-                    worker_id_sets[index] = _remote_data_eligible_worker_ids(prepared, eligible_worker_ids)
+                    worker_id_sets[index] = _remote_data_eligible_worker_ids(
+                        prepared,
+                        eligible_worker_ids if target_namespace == "REMOTE_TASK_DISPATCHER" else (worker_ids[index],),
+                    )
             if worker is not None and remote_sidecars is not None:
                 worker._adopt_remote_sidecar_refs(remote_sidecars)
             if worker is not None:
@@ -808,6 +830,12 @@ class Orchestrator:
                 position += spec.nbytes
             if end > position:
                 raise ValueError("L3 domain copy must lie within declared buffer slices")
+            if handle.borrowed and self._worker._mpi_direct_session is not None:
+                command = GlobalDomainCopyCommand(
+                    handle.domain_id, handle.generation, rank, absolute, size, data if writing else b""
+                )
+                result = self._worker._copy_global_domain_node(command, copy_to_device=writing)
+                return None if writing else result
             host = self._worker.create_buffer(size)
             try:
                 if writing:
@@ -925,7 +953,7 @@ class Orchestrator:
         `timeout_s` follows the native protocol unchanged — a negative value
         means no deadline, and a zero budget on a caller that had one is
         refused rather than turned into an unbounded wait
-        (`LocalMailboxEndpoint::control_dfx_flush`). Returns that call's
+        through the Direct MPI chip endpoint. Returns that call's
         `(session_id, watermark_epoch, published, failed)`.
 
         Travels the same chip control channel as every other command here, so

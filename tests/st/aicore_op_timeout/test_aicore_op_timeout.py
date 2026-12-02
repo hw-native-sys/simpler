@@ -28,6 +28,7 @@ from simpler_setup.elf_parser import extract_text_section
 from simpler_setup.kernel_compiler import KernelCompiler
 from simpler_setup.log_config import configure_logging
 from simpler_setup.pto_isa import ensure_pto_isa_root
+from simpler_setup.scene_test import scene_level
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 RUNTIME = "tensormap_and_ringbuffer"
@@ -157,6 +158,7 @@ def _exercise_aicore_timeout(st_platform, st_device_ids, monkeypatch, tmp_path, 
 # backstop for a genuine hang.
 @pytest.mark.timeout(180)
 @pytest.mark.manual(["a2a3"])
+@scene_level(2)
 def test_aicore_op_timeout_surfaces_as_runtime_error(st_platform, st_device_ids, monkeypatch, tmp_path):
     _exercise_aicore_timeout(st_platform, st_device_ids, monkeypatch, tmp_path, enable_sdma=False)
 
@@ -167,6 +169,7 @@ def test_aicore_op_timeout_surfaces_as_runtime_error(st_platform, st_device_ids,
 @pytest.mark.device_count(1)
 @pytest.mark.runtime(RUNTIME)
 @pytest.mark.timeout(90)
+@scene_level(2)
 def test_sdma_worker_aicore_fault_teardown_is_bounded(st_platform, st_device_ids, monkeypatch, tmp_path):
     """Real SDMA provisioning must not turn one AICore fault into a five-minute close."""
     _exercise_aicore_timeout(st_platform, st_device_ids, monkeypatch, tmp_path, enable_sdma=True)

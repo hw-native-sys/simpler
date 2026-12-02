@@ -13,8 +13,7 @@ import struct
 from pathlib import Path
 
 import pytest
-from simpler.task_interface import CommBufferSpec, DataType, TaskArgs, TensorArgType
-from simpler.worker import Worker
+from simpler.task_interface import ChipCallable, CommBufferSpec, DataType, TaskArgs, TensorArgType
 
 from tests.st.a5.tensormap_and_ringbuffer.ccu_native_domain.test_ccu_native_domain import _build_callable
 
@@ -65,21 +64,34 @@ def _exercise_window_transfer(
     member_sets = member_sets or (members,)
     rounds = max(2 * len(member_sets), len(masks), rounds)
     target = _build_callable(tmp_path, source_root=Path(__file__).resolve().parent, runtime=runtime)
-    worker = Worker(
-        level=3,
-        platform=st_platform,
-        runtime=runtime,
-        device_ids=[int(d) for d in devices],
-        num_sub_workers=0,
+    from tests.st.a5.tensormap_and_ringbuffer.ccu_native_domain.mpi_scene import image, launch  # noqa: PLC0415
+
+    return launch(
+        "tests.st.a5.tensormap_and_ringbuffer.ccu_window_transfer.test_ccu_window_transfer:transfer_controller",
+        st_platform,
+        devices,
+        runtime,
+        tmp_path,
+        {"chip": image(target), "rounds": rounds, "member_sets": list(member_sets), "masks": masks},
     )
+
+
+def transfer_controller(context):
+    params = context.startup_parameters
+    worker = context.create_worker()
+    target = ChipCallable.from_bytes(params["chip"])
+    rounds = params["rounds"]
+    member_sets = tuple(tuple(members) for members in params["member_sets"])
+    masks = tuple(params["masks"])
     retained = {}
     allocations = []
     registrations = {}
     try:
         chip = worker.register(target)
-        worker.init()
-        child_pids = set(worker._chip_pids)
-        outputs = [[worker.create_buffer(64), worker.create_buffer(64), worker.create_buffer(32768)] for _ in members]
+        outputs = [
+            [worker.create_buffer(64), worker.create_buffer(64), worker.create_buffer(32768)]
+            for _ in range(max(map(len, member_sets)))
+        ]
         for generation in range(1, rounds + 1):
             selection = (generation - 1) % len(member_sets)
             members = member_sets[selection]
@@ -166,4 +178,3 @@ def _exercise_window_transfer(
         print("CCU W retained reuse, release and reallocation passed; domain-owned native registrations", flush=True)
     finally:
         worker.close()
-    return child_pids

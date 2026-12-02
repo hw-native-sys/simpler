@@ -26,8 +26,8 @@
  *      mutex and cv. Slot → ring mapping is driven by scope depth:
  *         ring_idx = min(scope_depth, MAX_RING_DEPTH - 1)
  *      so tasks inside nested scopes reclaim independently of the outer
- *      scope's long-lived allocations. A mapping taken before any fork is
- *      inherited by every child process at the same virtual address.
+ *      scope's long-lived allocations. A colocated rank can map a named
+ *      slab and address its slices by offset.
  *   3. The per-task scheduling state (`TaskSlotState`). Stored in a
  *      `std::deque<std::unique_ptr<...>>` so push_back never invalidates
  *      pointers, and destruction happens only at `reset_to_empty()` /
@@ -59,6 +59,7 @@
 #include <deque>
 #include <memory>
 #include <mutex>
+#include <string>
 #include <vector>
 
 #include "types.h"
@@ -104,10 +105,12 @@ public:
     //   MAX_RING_DEPTH * heap_bytes.
     // `heap_bytes == 0` disables all heaps — `alloc(0, …)` still hands out
     // slots but any `alloc(bytes>0, …)` throws. `timeout_ms == 0` selects the
-    // default. Must be called before any fork if the heaps are to be
-    // inherited by children.
+    // default. init_shared accepts file descriptors for externally backed heaps.
     void init(uint64_t heap_bytes = DEFAULT_HEAP_RING_SIZE, uint32_t timeout_ms = ALLOC_TIMEOUT_MS);
-    void init_shared(uint64_t heap_bytes, const std::vector<int> &fds, uint32_t timeout_ms = ALLOC_TIMEOUT_MS);
+    void init_shared(
+        uint64_t heap_bytes, const std::vector<int> &fds, uint32_t timeout_ms = ALLOC_TIMEOUT_MS,
+        const std::vector<std::string> &names = {}
+    );
     std::vector<int> shared_fds() const;
 
     // Allocate a slot and, if `bytes > 0`, a heap slab from the ring chosen
@@ -154,6 +157,7 @@ private:
     // side; the slot deque and `next_task_id_` remain global (parent-heap
     // bookkeeping — see docs/orchestrator.md §5).
     struct HeapRing {
+        std::string name;
         // mmap region
         void *base{nullptr};
         uint64_t size{0};

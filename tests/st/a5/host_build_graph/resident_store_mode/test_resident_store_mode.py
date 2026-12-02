@@ -28,6 +28,7 @@ from simpler.worker import Worker
 from simpler_setup.elf_parser import extract_text_section
 from simpler_setup.kernel_compiler import KernelCompiler
 from simpler_setup.pto_isa import ensure_pto_isa_root
+from simpler_setup.scene_test import scene_level
 
 HERE = Path(__file__).parent
 MAX_WORKERS = 320
@@ -73,6 +74,7 @@ def _task_args(buffers, mode):
 @pytest.mark.platforms(["a5"])
 @pytest.mark.device_count(1)
 @pytest.mark.runtime("host_build_graph")
+@scene_level(2)
 def test_resident_entry_resets_prior_store_mode(st_platform, st_device_ids, tmp_path):
     worker = Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=int(st_device_ids[0]))
     buffers = []

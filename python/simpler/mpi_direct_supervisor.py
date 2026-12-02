@@ -6,7 +6,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""External process owner for a direct-MPI L4 job."""
+"""Launch and supervise a tree of MPI Worker ranks."""
 
 from __future__ import annotations
 
@@ -24,6 +24,7 @@ import tempfile
 import time
 from collections.abc import Mapping
 from itertools import groupby
+from pathlib import Path
 from typing import Any
 
 from .mpi_direct_bootstrap import encode_startup, send_startup
@@ -171,12 +172,7 @@ def _build_command(  # noqa: PLR0913 -- launcher construction mirrors the comple
     python_executable: str | None = None,
     startup_port: int,
 ) -> list[str]:
-    return [
-        mpirun_path,
-        *_family_launcher_args(topology, launcher_family, hostfile_path),
-        *topology.launcher_args,
-        "-np",
-        str(topology.world_size),
+    program = [
         python_executable or sys.executable,
         "-m",
         "simpler.mpi_direct_runtime",
@@ -189,6 +185,29 @@ def _build_command(  # noqa: PLR0913 -- launcher construction mirrors the comple
         "--startup-port",
         str(startup_port),
     ]
+    groups = _host_slots(topology)
+    if len({host for host, _ in groups}) != len(groups):
+        # Appended host SUB ranks can revisit an earlier physical host. Place
+        # each consecutive rank range explicitly so OPEN MPI / Hydra preserve
+        # the assigned parent and route irrespective of hostfile slot packing.
+        family_args = _family_launcher_args(topology, launcher_family, hostfile_path)
+        family_args = family_args[2:]
+        command = [mpirun_path, *topology.launcher_args]
+        for index, (host, slots) in enumerate(groups):
+            if index:
+                command.append(":")
+            command.extend(
+                [*family_args, "-host" if launcher_family == "mpich" else "--host", host, "-np", str(slots), *program]
+            )
+        return command
+    return [
+        mpirun_path,
+        *_family_launcher_args(topology, launcher_family, hostfile_path),
+        *topology.launcher_args,
+        "-np",
+        str(topology.world_size),
+        *program,
+    ]
 
 
 def _drain_failed_startup(
@@ -197,7 +216,7 @@ def _drain_failed_startup(
     listener: socket.socket,
     proc: subprocess.Popen[Any],
     peers: dict[int, socket.socket],
-    failure: _StartupGateRankFailure,
+    failure: Exception,
 ) -> None:
     deadline = time.monotonic() + topology.session_timeout_s
 
@@ -261,7 +280,12 @@ def _startup_gate(  # noqa: PLR0912 -- one owner validates bootstrap, readiness 
                 raise RuntimeError(f"MPI job exited before startup gate completed (status {proc.returncode})")
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise TimeoutError("MPI startup gate timed out waiting for all ranks")
+                missing = sorted(set(range(topology.world_size)).difference(peers))
+                failure = TimeoutError(
+                    f"MPI startup gate timed out waiting for all ranks: "
+                    f"ready={sorted(peers)}, missing={missing}, bootstrapped={sorted(bootstrapped)}"
+                )
+                break
             listener.settimeout(min(0.25, remaining))
             try:
                 peer, _address = listener.accept()
@@ -347,7 +371,8 @@ def _job_termination_handlers():
 
     try:
         for signum in (signal.SIGTERM, signal.SIGHUP):
-            previous[signum] = signal.signal(signum, terminate)
+            if signal.getsignal(signum) is not None:
+                previous[signum] = signal.signal(signum, terminate)
         yield
     finally:
         for signum, handler in previous.items():
@@ -355,7 +380,7 @@ def _job_termination_handlers():
 
 
 def run_supervisor(
-    topology_path: str,
+    topology_path: str | MpiDirectTopology,
     controller: str,
     *,
     mpirun_path: str = "mpirun",
@@ -363,6 +388,8 @@ def run_supervisor(
     python_executable: str | None = None,
     cleanup_reports: dict[int, MpiDirectCleanupReport] | None = None,
     startup_by_rank: Mapping[int, dict] | None = None,
+    controller_entry: str = "context",
+    app_args: tuple[str, ...] = (),
 ) -> int:
     """Own a static MPI job and optionally bootstrap each rank before MPI init.
 
@@ -371,7 +398,11 @@ def run_supervisor(
     manifest, and controller parameters. Each encoded record is limited to
     256 MiB and travels over the authenticated startup socket, never argv.
     """
-    topology = MpiDirectTopology.load(topology_path)
+    if controller_entry not in ("context", "app"):
+        raise ValueError("controller_entry must be app or context")
+    if app_args and controller_entry != "app":
+        raise ValueError("application arguments require an app entry")
+    topology = topology_path if isinstance(topology_path, MpiDirectTopology) else MpiDirectTopology.load(topology_path)
     startup_payloads = None
     if startup_by_rank is not None:
         if any(type(rank) is not int or not 0 <= rank < topology.world_size for rank in startup_by_rank):
@@ -393,7 +424,19 @@ def run_supervisor(
     try:
         with _job_termination_handlers(), _CleanupReceiver(topology.controller_host, gate_token, ledger) as receiver:
             manifest = topology.runtime_manifest(session_id)
+            manifest["controller_entry"] = controller_entry
+            manifest["app_args"] = app_args
             manifest["bootstrap"] = startup_payloads is not None
+            # Preserve a log directory the submitting process has already bound
+            # only for ranks whose declared host is this launcher.
+            native = sys.modules.get("_task_interface")
+            bound = native._host_log_directory() if native is not None else ""
+            if bound:
+                local_hosts = {"localhost", "127.0.0.1", "::1", socket.gethostname(), socket.getfqdn()}
+                deployed = {topology.deployment_host(rank) for rank in range(topology.world_size)}
+                manifest["host_log_directories"] = {
+                    host: str(Path(bound).absolute()) for host in deployed & local_hosts
+                }
             manifest["cleanup_report"] = {"job_id": job_id, "port": receiver.port}
             manifest_json = base64.urlsafe_b64encode(
                 json.dumps(manifest, separators=(",", ":")).encode("utf-8")
@@ -433,17 +476,78 @@ def run_supervisor(
         _print_cleanup_reports(ledger)
 
 
+def run_local_l2_script(
+    path: str, *, default_platform: str = "a2a3", default_runtime: str = "tensormap_and_ringbuffer"
+) -> int:
+    """Launch a script with the standard --platform, --runtime and --device arguments."""
+    parser = argparse.ArgumentParser(add_help=False, allow_abbrev=False)
+    parser.add_argument("-p", "--platform", default=default_platform)
+    parser.add_argument("--runtime", default=default_runtime)
+    parser.add_argument("-d", "--device", type=int, default=0)
+    placement, _ = parser.parse_known_args()
+    topology = MpiDirectTopology.local(placement.platform, placement.runtime, device_id=placement.device)
+    return run_supervisor(topology, str(Path(path).resolve()), controller_entry="app", app_args=tuple(sys.argv[1:]))
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--topology", required=True)
-    parser.add_argument("--controller", required=True, help="Python file with main(context), or module:callable")
+    placement = parser.add_mutually_exclusive_group(required=True)
+    placement.add_argument("--topology", help="Deployment topology JSON")
+    placement.add_argument("--local-device", type=int, help="Run a standalone L2 application on this device")
+    placement.add_argument(
+        "--local-devices", nargs="*", type=int, help="Run a local L3 with an L2 rank for each listed device"
+    )
+    parser.add_argument("--platform", help="Runtime platform for local placement")
+    parser.add_argument("--runtime", help="Chip runtime for local placement")
+    parser.add_argument("--collect-across-runs", action="store_true", help="Retain diagnostics across local chip runs")
+    parser.add_argument("--enable-sdma", action="store_true", help="Enable the chip SDMA workspace")
+    parser.add_argument("--launch-depth", type=int, help="L3 concurrent launch request")
+    parser.add_argument("--pipeline-depth", type=int, help="L3 chip pipeline capacity request")
+    parser.add_argument("--sub-workers", type=int, help="Number of host subworkers at a local L3 root")
+    entry = parser.add_mutually_exclusive_group(required=True)
+    entry.add_argument("--app", help="Ordinary file or module:callable entry on the root rank")
+    entry.add_argument("--controller", help="Python file with main(context), or module:callable")
     parser.add_argument("--mpirun", default="mpirun")
     parser.add_argument("--launcher-family", choices=("auto", "openmpi", "mpich"), default="auto")
     parser.add_argument("--python", dest="python_executable", help="Python executable available on every MPI host")
-    ns = parser.parse_args(argv)
+    args = list(sys.argv[1:] if argv is None else argv)
+    separator = args.index("--") if "--" in args else len(args)
+    ns = parser.parse_args(args[:separator])
+    app_args = tuple(args[separator + 1 :])
+    if app_args and not ns.app:
+        parser.error("arguments after -- require --app")
+    topology = ns.topology
+    l3_policy = {key: getattr(ns, key) for key in ("launch_depth", "pipeline_depth") if getattr(ns, key) is not None}
+    if topology:
+        if (
+            ns.platform
+            or ns.runtime
+            or ns.sub_workers is not None
+            or ns.collect_across_runs
+            or ns.enable_sdma
+            or l3_policy
+        ):
+            parser.error("set the platform and runtime in the topology file")
+    else:
+        if not ns.platform:
+            parser.error("local placement requires --platform")
+        if (ns.sub_workers is not None or l3_policy) and ns.local_device is not None:
+            parser.error("sub-workers and admission settings require a local L3 root")
+        topology = MpiDirectTopology.local(
+            ns.platform,
+            ns.runtime or "tensormap_and_ringbuffer",
+            device_id=ns.local_device,
+            device_ids=ns.local_devices,
+            num_sub_workers=ns.sub_workers or 0,
+            collect_across_runs=ns.collect_across_runs,
+            enable_sdma=ns.enable_sdma,
+            **l3_policy,
+        )
     return run_supervisor(
-        ns.topology,
-        ns.controller,
+        topology,
+        ns.app or ns.controller,
+        controller_entry="app" if ns.app else "context",
+        app_args=app_args,
         mpirun_path=ns.mpirun,
         launcher_family=ns.launcher_family,
         python_executable=ns.python_executable,

@@ -12,49 +12,13 @@ for data-flow end to end.
 
 ## Minimum Worker lifecycle
 
-L3 adds two steps before `init()`:
-
-```python
-from simpler.worker import Worker
-
-worker = Worker(
-    level=3,
-    platform="a2a3sim",
-    runtime="tensormap_and_ringbuffer",
-    device_ids=[0, 1],        # two chips
-    num_sub_workers=1,        # one Python post-processing callable
-)
-
-# 1. Register sub-worker callables BEFORE init (level >= 3 only).
-#    Returns an opaque handle you pass to orchestrator.submit_sub(...) later.
-postprocess_handle = worker.register(
-    lambda args: print("post-process received", args)
-)
-
-worker.init()                 # forks chip child processes + sub children,
-                              # then starts the C++ scheduler
-
-def my_orch(orch, args, cfg):
-    # orch is the Orchestrator. Submit one task per chip + any sub work.
-    # orch.submit_next_level(..., worker=chip_id) targets one chip.
-    # orch.submit_sub(postprocess_handle, sub_args) schedules a Python callable.
-    ...
-
-try:
-    worker.run(my_orch, my_args, my_config)
-finally:
-    worker.close()            # shuts down child processes and releases shm
-```
-
-Two things to know before reading the example:
-
-1. **This example registers callables before `init()`**. That keeps startup
-   simple and lets chip children pre-warm their callable state before the
-   first DAG dispatch.
-2. **The orchestration function is a *plain Python function*, not a C++
-   kernel.** It runs in the host process and calls `orch.submit_*(...)` to
-   hand work to chip children. The children get the submitted `ChipCallable`
-   through shared-memory mailboxes.
+The launcher creates one MPI rank for each chip and optional Python subworker.
+The application runs on the L3 rank and obtains its ready Worker through
+`Worker.current()`. It registers callables, builds a DAG with the orchestrator,
+and waits for completion through `worker.run()`. The launcher closes the job
+and gathers rank teardown reports. The two-chip
+[multi-chip dispatch example](multi_chip_dispatch/) includes host input,
+directed chip submissions, a Python postprocessor and the numerical check.
 
 ## What each example demonstrates
 
@@ -67,7 +31,7 @@ has its own README with the run commands and what the golden check proves.
 | --------- | ----------- |
 | [`multi_chip_dispatch/`](multi_chip_dispatch/) | Two chips + one SubWorker. An orchestration fn dispatches a `ChipCallable` to each chip, then submits a Python callable to collect/verify results. The smallest correct L3 program. |
 | [`child_memory/`](child_memory/) | `orch.malloc` + `ChipTensor(child_memory=True)` to load a weight once and reuse it across multiple kernel invocations on the same chip. |
-| [`device_copy_offset/`](device_copy_offset/) | `copy_to` / `copy_from` with `dst_offset` / `src_offset`: a sub-range is named by the allocation plus an offset, and the forked chip child applies that offset to the base it resolved itself. |
+| [`device_copy_offset/`](device_copy_offset/) | `copy_to` / `copy_from` with `dst_offset` / `src_offset`: a sub-range is named by the allocation plus an offset, and the L2 MPI rank applies that offset to the base it resolved itself. |
 | [`per_task_runtime_env/`](per_task_runtime_env/) | One L3 launch where each L2 task binds its own ring sizes through `CallConfig.runtime_env`. |
 
 ### Communication domains and collectives
@@ -96,6 +60,4 @@ a serving loop rather than a batch DAG. Each needs `aicpu_thread_num = 2`.
 
 Same as L2 (see [`../l2/README.md`](../l2/README.md)): venv + `pip install .`.
 
-Additionally, L3 runs real child processes via `fork()`. On macOS you *can*
-run the L3 sim path, but fork + Python state can surface issues that don't
-appear on Linux. When in doubt, run L3 examples on a Linux host.
+L3 examples also require an MPI launcher and a matching mpi4py installation.

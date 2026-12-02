@@ -33,6 +33,7 @@ from _task_interface import (  # pyright: ignore[reportMissingImports]
     TaskHandle,
     TaskState,
     TensorArgType,
+    TensorTransfer,
     arg_direction_name,
     get_dtype_name,
     get_element_size,
@@ -46,7 +47,7 @@ from simpler.buffer import (
     mint_owner_instance_id,
     remote_sidecar_tensor,
     wrap_device_malloc,
-    wrap_fork_inherited,
+    wrap_process_local_host,
 )
 from simpler.task_interface import (
     PROV_DESCRIPTOR_MISMATCH,
@@ -77,18 +78,17 @@ def _dev_ref(addr, shapes, dtype, tag=None):
 
 
 def _fork_ref(addr, shapes, dtype):
-    """A host-backed (FORK_SHM) ``Tensor``: names memory the owner allocation table does not hold."""
+    """A host-backed (PROCESS_LOCAL_HOST) ``Tensor``: names memory the owner allocation table does not hold."""
     nbytes = get_element_size(dtype)
     for s in shapes:
         nbytes *= int(s)
-    return wrap_fork_inherited(
+    return wrap_process_local_host(
         addr,
         nbytes,
         mint_owner_instance_id(),
         next(_REF_BID),
         "L2",
         access=AccessMode.READWRITE,
-        backend_kind=BackendKind.FORK_SHM,
     ).tensor(tuple(shapes), int(dtype.value))
 
 
@@ -1027,6 +1027,63 @@ class TestRemoteTaskArgsSidecar:
         assert not hasattr(task_interface_module, "RemoteTaskArgs")
         assert "RemoteTaskArgs" not in task_interface_module.__all__
 
+    @pytest.mark.parametrize(
+        ("space", "physical", "transfer", "expected"),
+        [
+            (RemoteAddressSpace.REMOTE_HOST, AddressSpace.HOST, None, TensorTransfer.H2D),
+            (RemoteAddressSpace.REMOTE_HOST, AddressSpace.HOST, TensorTransfer.NONE, TensorTransfer.NONE),
+            (RemoteAddressSpace.REMOTE_HOST, AddressSpace.HOST, TensorTransfer.H2D, TensorTransfer.H2D),
+            (RemoteAddressSpace.REMOTE_DEVICE, AddressSpace.DEVICE, None, TensorTransfer.NONE),
+        ],
+    )
+    def test_owner_buffer_transfer_survives_materialization(self, space, physical, transfer, expected):
+        from dataclasses import replace
+
+        from simpler.remote_l3_protocol import RemoteTaskArgsWire, RemoteTensorDesc, RemoteTensorSidecar
+        from simpler.remote_l3_session import _materialize_task_args, _RemoteBufferEntry
+
+        owner = mint_owner_instance_id()
+        backing = (
+            create_host_shared_buffer(8, owner, buffer_id=9)
+            if physical == AddressSpace.HOST
+            else wrap_device_malloc(0x1000, 8, owner, 9, "L2")
+        )
+        try:
+            handle = RemoteBufferHandle._from_remote_allocation(
+                worker_id=2,
+                buffer_id=9,
+                generation=1,
+                address_space=space,
+                nbytes=8,
+                remote_addr=backing.base,
+                rkey_or_token=0,
+            )
+            args = TaskArgs()
+            args.add_tensor(
+                RemoteTensorRef(handle=handle, offset=2, shape=(4,), dtype=DataType.UINT8), transfer=transfer
+            )
+            assert args.tensor(0).buffer.address_space == physical
+            assert args.transfer(0) == expected
+            sidecar = _remote_sidecar_for(args)
+            assert sidecar is not None and sidecar.tensors[0] is not None
+            tensor_slot = sidecar.tensors[0]
+            descriptor = RemoteTensorDesc(**vars(tensor_slot.desc))
+            slot = RemoteTensorSidecar(tensor_slot.present, descriptor)
+            wire = RemoteTaskArgsWire((args.tensor(0),), (slot,), (), b"", transfers=(args.transfer(0),))
+            buffers = {(9, 1): _RemoteBufferEntry(backing, 8, 1, space)}
+            received, _backings = _materialize_task_args(wire, buffers, 2, mint_inline_buffer=_session_buffer_minter())
+            assert received.tensor(0).buffer.identity == backing.identity
+            assert received.tensor(0).byte_offset == 2
+            assert received.transfer(0) == expected
+            wrong = (
+                RemoteAddressSpace.REMOTE_HOST if physical == AddressSpace.DEVICE else RemoteAddressSpace.REMOTE_DEVICE
+            )
+            forged = replace(wire, remote_desc=(replace(slot, desc=replace(descriptor, address_space=wrong)),))
+            with pytest.raises(ValueError, match="address space disagrees"):
+                _materialize_task_args(forged, buffers, 2, mint_inline_buffer=_session_buffer_minter())
+        finally:
+            backing.close()
+
     def test_remote_buffer_ref_uses_whole_backing_and_sidecar_view(self):
         handle = RemoteBufferHandle._from_remote_allocation(
             worker_id=3,
@@ -1228,6 +1285,25 @@ class TestRemoteTaskArgsSidecar:
 
 
 class TestRemoteL3SessionTaskArgsMaterialization:
+    def test_named_host_buffer_keeps_its_view_and_requires_colocation(self):
+        from simpler.remote_l3_protocol import RemoteTaskArgsWire, RemoteTensorSidecar
+        from simpler.remote_l3_session import _materialize_task_args
+
+        mint = _session_buffer_minter()
+        backing = mint(32)
+        try:
+            tensor = backing.tensor((2, 2), DataType.UINT8, strides=(4, 1), byte_offset=3)
+            wire = RemoteTaskArgsWire((tensor,), (RemoteTensorSidecar(False),), (), b"")
+            args, inline = _materialize_task_args(wire, {}, 0, mint_inline_buffer=mint, parent_shares_host=True)
+            restored = args.tensor(0)
+            assert restored.buffer == backing.to_descriptor()
+            assert restored.byte_offset == 3 and tuple(restored.strides) == (4, 1)
+            assert not inline
+            with pytest.raises(ValueError, match="colocated MPI chip"):
+                _materialize_task_args(wire, {}, 0, mint_inline_buffer=mint)
+        finally:
+            backing.close()
+
     def test_tensor_extent_rejects_mismatched_shape_and_stride_counts(self):
         from simpler.remote_l3_session import _tensor_extent_bytes
 
@@ -1240,15 +1316,19 @@ class TestRemoteL3SessionTaskArgsMaterialization:
         from simpler.remote_l3_protocol import decode_task_payload
 
         prefix = b"/tmp/remote-scope"
-        config = struct.pack("<iiiiii", 5, 0, 0, 0, 0, 1) + struct.pack("<I", len(prefix)) + prefix
-        args = struct.pack("<III", 0, 0, 0)
-        wire = (b"\xab" * 32) + config + args
+        config = struct.pack("<6i12Q", 5, 0, 0, 0, 0, 1, 8, 16, 32, 64, 1024, 2048, 4096, 8192, 4, 5, 6, 7)
+        config += struct.pack("<I", len(prefix)) + prefix
+        args = struct.pack("<5I", 0, 0, 0, 0, 0)
+        wire = (b"\xab" * 32) + struct.pack("<QQIII", 1, 7, 0, 0, 1) + config + args
 
         payload = decode_task_payload(wire)
 
         assert payload.config.aicpu_thread_num == 5
         assert payload.config.enable_scope_stats is True
         assert payload.config.output_prefix == prefix.decode()
+        assert payload.config.runtime_env.ring_task_window == [8, 16, 32, 64]
+        assert payload.config.runtime_env.ring_heap == [1024, 2048, 4096, 8192]
+        assert payload.config.runtime_env.ring_dep_pool == [4, 5, 6, 7]
 
     def test_host_inline_descriptor_materializes_local_tensor_data(self):
         from simpler.remote_l3_protocol import (
@@ -1345,10 +1425,10 @@ class TestRemoteL3SessionTaskArgsMaterialization:
         backing = create_host_shared_buffer(8, mint_owner_instance_id(), buffer_id=9)
         try:
             ctypes.memmove(backing.base, b"01234567", 8)
-            entry = _RemoteBufferEntry(backing, 8, 1, WireRemoteAddressSpace.REMOTE_DEVICE)
+            entry = _RemoteBufferEntry(backing, 8, 1, WireRemoteAddressSpace.REMOTE_HOST)
             tensor = _remote_arg_tensor((4,), nbytes=8, byte_offset=2)
             desc = RemoteTensorDesc(
-                address_space=WireRemoteAddressSpace.REMOTE_DEVICE,
+                address_space=WireRemoteAddressSpace.REMOTE_HOST,
                 owner_worker_id=2,
                 buffer_id=9,
                 offset=2,
@@ -1390,11 +1470,11 @@ class TestRemoteL3SessionTaskArgsMaterialization:
 
         backing = create_host_shared_buffer(8, mint_owner_instance_id(), buffer_id=9)
         try:
-            entry = _RemoteBufferEntry(backing, 8, 1, WireRemoteAddressSpace.REMOTE_DEVICE)
+            entry = _RemoteBufferEntry(backing, 8, 1, WireRemoteAddressSpace.REMOTE_HOST)
 
             def sub_range(offset):
                 return RemoteTensorDesc(
-                    address_space=WireRemoteAddressSpace.REMOTE_DEVICE,
+                    address_space=WireRemoteAddressSpace.REMOTE_HOST,
                     owner_worker_id=2,
                     buffer_id=9,
                     offset=offset,
@@ -1438,10 +1518,10 @@ class TestRemoteL3SessionTaskArgsMaterialization:
 
         backing = create_host_shared_buffer(8, mint_owner_instance_id(), buffer_id=9)
         try:
-            entry = _RemoteBufferEntry(backing, 8, 1, WireRemoteAddressSpace.REMOTE_DEVICE)
+            entry = _RemoteBufferEntry(backing, 8, 1, WireRemoteAddressSpace.REMOTE_HOST)
             tensor = _remote_arg_tensor((4,), nbytes=8, byte_offset=0)
             desc = RemoteTensorDesc(
-                address_space=WireRemoteAddressSpace.REMOTE_DEVICE,
+                address_space=WireRemoteAddressSpace.REMOTE_HOST,
                 owner_worker_id=2,
                 buffer_id=9,
                 offset=2,
@@ -1474,9 +1554,9 @@ class TestRemoteL3SessionTaskArgsMaterialization:
 
         backing = create_host_shared_buffer(8, mint_owner_instance_id(), buffer_id=9)
         try:
-            entry = _RemoteBufferEntry(backing, 8, 1, WireRemoteAddressSpace.REMOTE_DEVICE)
+            entry = _RemoteBufferEntry(backing, 8, 1, WireRemoteAddressSpace.REMOTE_HOST)
             desc = RemoteTensorDesc(
-                address_space=WireRemoteAddressSpace.REMOTE_DEVICE,
+                address_space=WireRemoteAddressSpace.REMOTE_HOST,
                 owner_worker_id=2,
                 buffer_id=9,
                 offset=0,
@@ -1843,7 +1923,7 @@ class TestAddRefAccessSubset:
     # §3 access: add_tensor rejects an arg whose TensorArgType needs access the handle does not grant.
     def test_add_tensor_rejects_write_arg_on_read_only_backing(self):
         oid = mint_owner_instance_id()
-        h = wrap_fork_inherited(0x1000, 64, owner_instance_id=oid, buffer_id=1, access=AccessMode.READ)
+        h = wrap_process_local_host(0x1000, 64, owner_instance_id=oid, buffer_id=1, access=AccessMode.READ)
         ref = h.tensor((16,), DataType.FLOAT32)  # READ-only backing
         args = TaskArgs()
         with pytest.raises(ValueError, match="access"):

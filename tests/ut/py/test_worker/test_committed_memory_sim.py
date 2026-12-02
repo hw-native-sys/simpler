@@ -18,6 +18,10 @@ device malloc and fall after the matching free.
 from __future__ import annotations
 
 import pytest
+from simpler.mpi_direct_topology import MpiDirectTopology
+from simpler.worker import Worker
+
+from ._mpi_app import run_mpi_app
 
 
 def _sim_binaries(platform):
@@ -31,72 +35,45 @@ def _sim_binaries(platform):
     return bins
 
 
-def _make_l2_worker(platform="a2a3sim"):
-    from simpler.worker import Worker
-
-    _sim_binaries(platform)  # trigger the skip on absence
-    return Worker(
-        level=2,
-        device_id=0,
-        platform=platform,
-        runtime="tensormap_and_ringbuffer",
+@pytest.mark.parametrize("platform", ["a2a3sim", "a5sim"])
+def test_chip_memory_accounting(monkeypatch, platform):
+    _sim_binaries(platform)
+    run_mpi_app(
+        monkeypatch, MpiDirectTopology.local(platform, device_id=0), "test_worker.test_committed_memory_sim:chip_memory"
     )
 
 
-class TestCommittedDeviceMemory:
-    def test_simulator_refuses_vmm_storage_before_any_acl_access(self):
-        worker = _make_l2_worker()
-        try:
-            worker.init()
-            with pytest.raises(ValueError, match="onboard ChipWorker"):
-                worker.malloc(256, exportable=True)
-            ordinary = worker.malloc(256)
-            worker.free(ordinary)
-        finally:
-            worker.close()
+def chip_memory():
+    worker = Worker.current()
+    with pytest.raises(ValueError, match="onboard ChipWorker|supported on A2/A3 only"):
+        worker.malloc(256, exportable=True)
+    baseline = worker.committed_device_memory()
+    assert isinstance(baseline, int) and baseline >= 0
+    with pytest.raises(NotImplementedError):
+        worker.get_base_addr(coreid=0)
+    with pytest.raises(NotImplementedError):
+        worker.get_base_addr(memory="global")
+    size = 1 << 20
+    handle = worker.malloc(size)
+    assert handle.base != 0
+    worker.copy_to(handle, bytearray(b"data"), dst_offset=4)
+    out = bytearray(4)
+    worker.copy_from(out, handle, src_offset=4)
+    assert out == b"data"
+    allocated = worker.committed_device_memory()
+    assert allocated >= baseline + size
+    worker.free(handle)
+    assert worker.committed_device_memory() <= allocated - size
 
-    @pytest.mark.parametrize("platform", ["a2a3sim", "a5sim"])
-    def test_rises_on_malloc_and_falls_on_free(self, platform):
-        worker = _make_l2_worker(platform)
-        worker.init()
-        try:
-            baseline = worker.committed_device_memory()
-            assert isinstance(baseline, int)
-            assert baseline >= 0  # arenas lazily committed on sim (>=0); device path verified in serving (43.44 GB)
 
-            with pytest.raises(NotImplementedError):
-                worker.get_base_addr(coreid=0)
-            with pytest.raises(NotImplementedError):
-                worker.get_base_addr(memory="global")
+def test_childless_l3_memory_info(monkeypatch):
+    run_mpi_app(
+        monkeypatch,
+        MpiDirectTopology.local("a2a3sim", device_ids=[]),
+        "test_worker.test_committed_memory_sim:childless_memory",
+    )
 
-            size = 1 << 20  # 1 MiB
-            handle = worker.malloc(size)
-            assert handle.base != 0
-            worker.copy_to(handle, bytearray(b"data"), dst_offset=4)
-            out = bytearray(4)
-            worker.copy_from(out, handle, src_offset=4)
-            assert out == b"data"
-            after_alloc = worker.committed_device_memory()
-            # The allocator tracks the requested size, so the total must have
-            # grown by at least the malloc'd bytes on top of the init baseline.
-            assert after_alloc >= baseline + size, (baseline, after_alloc, size)
 
-            worker.free(handle)
-            after_free = worker.committed_device_memory()
-            assert after_free <= after_alloc - size, (after_alloc, after_free, size)
-        finally:
-            worker.close()
-
-    def test_l3_raises_not_implemented(self):
-        from simpler.worker import Worker
-
-        # Level-3 aggregation is deferred: the facade must refuse rather than
-        # silently return a wrong (parent-side, HBM-less) number. Uses the
-        # pure parent worker (num_sub_workers=0) — no sim binaries needed.
-        worker = Worker(level=3, num_sub_workers=0)
-        worker.init()
-        try:
-            with pytest.raises(NotImplementedError, match="requires at least one forked chip worker"):
-                worker.committed_device_memory()
-        finally:
-            worker.close()
+def childless_memory():
+    with pytest.raises(NotImplementedError, match="requires at least one chip worker"):
+        Worker.current().committed_device_memory()

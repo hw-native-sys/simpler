@@ -6,151 +6,66 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""Multi-worker parallel tests — validates thread isolation introduced in PR 2-3.
 
-DeviceRunner is now thread_local so each ChipWorker thread gets its own instance.
-These tests verify that multiple concurrent _Worker / Worker instances
-execute correctly and in parallel without interference.
+"""Independent MPI worker registries and repeated SUB dispatch."""
 
-No NPU device required; SubWorker (fork/shm) is used as the execution backend.
-"""
+from concurrent.futures import ProcessPoolExecutor
+from multiprocessing import get_context
 
-import struct
-from multiprocessing.shared_memory import SharedMemory
-
+from simpler.mpi_direct_topology import MpiDirectTopology
+from simpler.task_interface import DataType, TaskArgs, TensorArgType
 from simpler.worker import Worker
 
-# ---------------------------------------------------------------------------
-# Helpers
-# ---------------------------------------------------------------------------
+from ._mpi_app import mpi_test_launcher, run_mpi_app
 
 
-def _alloc_counter() -> SharedMemory:
-    shm = SharedMemory(create=True, size=4)
-    assert shm.buf is not None
-    struct.pack_into("i", shm.buf, 0, 0)
-    return shm
+def many_sub_tasks():
+    root = Worker.current()
+    count = 20
+    counter = root.create_buffer(1)
+    outputs = root.create_buffer(count)
+
+    def increment(args):
+        args[0].buffer[0] += args.scalar(0)
+
+    handle = root.register(increment)
+
+    def args_for(buffer, offset, amount):
+        args = TaskArgs()
+        args.add_tensor(buffer.tensor((1,), DataType.UINT8, byte_offset=offset), TensorArgType.INOUT)
+        args.add_scalar(amount)
+        return args
+
+    try:
+
+        def graph(o, _args, _cfg):
+            for index in range(count):
+                o.submit_sub(handle, args_for(counter, 0, 1))
+                o.submit_sub(handle, args_for(outputs, index, index + 1))
+
+        root.run(graph)
+        with counter.host_view() as view:
+            assert view[0] == count
+        with outputs.host_view() as view:
+            assert bytes(view) == bytes(range(1, count + 1))
+    finally:
+        root.release_buffer(outputs)
+        root.release_buffer(counter)
+        root.unregister(handle)
 
 
-def _read(shm: SharedMemory) -> int:
-    assert shm.buf is not None
-    return struct.unpack_from("i", shm.buf, 0)[0]
-
-
-def _inc(buf) -> None:
-    v = struct.unpack_from("i", buf, 0)[0]
-    struct.pack_into("i", buf, 0, v + 1)
-
-
-# ---------------------------------------------------------------------------
-# Two independent Workers run concurrently
-# ---------------------------------------------------------------------------
-
-
-class TestTwoWorkersParallel:
-    """Simulates the multi-device scenario where each Worker manages one device.
-
-    Without thread_local DeviceRunner, two ChipWorker threads sharing a single
-    DeviceRunner instance would interfere.  With thread_local, each thread owns
-    its own instance and executes independently.
-    """
-
-    def test_two_workers_correct_results(self):
-        """Each Worker's tasks execute exactly once and in the right worker."""
-        counters = [_alloc_counter() for _ in range(2)]
-        workers = []
-
-        try:
-            for i in range(2):
-                buf = counters[i].buf
-                assert buf is not None
-                hw = Worker(level=3, num_sub_workers=1)
-                handle = hw.register(lambda args, b=buf, _i=i: _inc(b))
-                hw.init()
-                workers.append((hw, handle))
-
-            # Submit and execute on both workers (sequential execute, but independent)
-            for hw, handle in workers:
-
-                def make_orch(h):
-                    def orch(o, args, cfg):
-                        o.submit_sub(h)
-
-                    return orch
-
-                hw.run(make_orch(handle))
-
-            # Each counter must be incremented exactly once
-            assert _read(counters[0]) == 1
-            assert _read(counters[1]) == 1
-            # No cross-contamination
-            assert _read(counters[0]) != _read(counters[1]) + 1
-
-        finally:
-            for hw, _ in workers:
-                hw.close()
-            for c in counters:
-                c.close()
-                c.unlink()
-
-
-# ---------------------------------------------------------------------------
-# Many tasks across two workers — no resource leak
-# ---------------------------------------------------------------------------
-
-
-class TestManyTasksNoLeak:
-    def test_many_tasks_complete(self):
-        """20 sequential tasks through 1 SubWorker — tests ring slot wrap-around."""
-        n_tasks = 20
-        counter = _alloc_counter()
-
-        try:
-            # Single SubWorker: tasks run sequentially, no counter race
-            hw = Worker(level=3, num_sub_workers=1)
-            buf = counter.buf
-            assert buf is not None
-            handle = hw.register(lambda args: _inc(buf))
-            hw.init()
-
-            def orch(o, args, cfg):
-                for _ in range(n_tasks):
-                    o.submit_sub(handle)
-
-            hw.run(orch)
-            hw.close()
-
-            assert _read(counter) == n_tasks
-
-        finally:
-            counter.close()
-            counter.unlink()
-
-    def test_many_tasks_two_workers_all_complete(self):
-        """20 tasks across 2 SubWorkers — each task has a dedicated counter (no shared-counter race)."""
-        n_tasks = 20
-        counters = [_alloc_counter() for _ in range(n_tasks)]
-
-        try:
-            hw = Worker(level=3, num_sub_workers=2)
-            handles = []
-            for i in range(n_tasks):
-                buf = counters[i].buf
-                handles.append(hw.register(lambda args, b=buf, _i=i: _inc(b)))
-            hw.init()
-
-            def orch(o, args, cfg):
-                for i in range(n_tasks):
-                    o.submit_sub(handles[i])
-
-            hw.run(orch)
-            hw.close()
-
-            # Every task's dedicated counter must be exactly 1
-            for i, c in enumerate(counters):
-                assert _read(c) == 1, f"task {i} counter is {_read(c)}, expected 1"
-
-        finally:
-            for c in counters:
-                c.close()
-                c.unlink()
+def test_independent_mpi_jobs_wrap_task_slots_and_keep_all_results(monkeypatch):
+    launcher = mpi_test_launcher(monkeypatch)
+    with ProcessPoolExecutor(max_workers=2, mp_context=get_context("spawn")) as pool:
+        jobs = [
+            pool.submit(
+                run_mpi_app,
+                None,
+                MpiDirectTopology.local("a2a3sim", device_ids=[], num_sub_workers=subs),
+                "test_worker.test_multi_worker:many_sub_tasks",
+                launcher=launcher,
+            )
+            for subs in (1, 2)
+        ]
+        for job in jobs:
+            job.result()

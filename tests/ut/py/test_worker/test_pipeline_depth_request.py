@@ -25,17 +25,19 @@ Worker's root-or-not role is decided by its own `init()`.
 import time
 
 import pytest
+from _task_interface import _MpiDirectTransportHub
+from simpler.mpi_direct_supervisor import run_supervisor
+from simpler.mpi_direct_topology import MpiDirectTopology
 from simpler.worker import (
     _AUTOMATIC_IDENTITY_DIRECTORY_SETS,
     _DEFAULT_PIPELINE_DEPTH_REQUEST,
     _UINT32_MAX,
-    RemoteWorkerSpec,
     Worker,
     _local_run_resource_set_count,
     _validated_pipeline_depth,
 )
 
-from ._harness import fake_chip_l3
+from tests.ut.py.mpi_worker_topology import configure_mpi_children
 
 # Above the default and above the three sets the old layout was built for, so a case that passes
 # here is not passing on a width that happens to exist.
@@ -58,7 +60,7 @@ def test_any_positive_request_is_carried_verbatim(depth):
     worker = Worker(level=3, pipeline_depth=depth)
     assert worker._pipeline_depth_request == depth
     assert worker._pipeline_depth_requested_explicitly is True
-    assert worker._mailbox_granted_sets == depth
+    assert worker._requested_run_sets == depth
 
 
 @pytest.mark.parametrize("bad", [0, -1])
@@ -165,7 +167,7 @@ def test_an_invalid_published_depth_is_refused_whatever_was_requested():
     # Above what this Worker asked for: a grant can never exceed a request, so a child that
     # published one is reporting something this side cannot have mailbox frames for.
     with pytest.raises(RuntimeError, match="published invalid pipeline depths"):
-        worker._granted_chip_pipeline_depth([worker._mailbox_granted_sets + 1])
+        worker._granted_chip_pipeline_depth([worker._requested_run_sets + 1])
     with pytest.raises(RuntimeError, match="published invalid pipeline depths"):
         worker._granted_chip_pipeline_depth([0])
 
@@ -182,18 +184,24 @@ def test_a_level_two_worker_grants_the_standing_default_however_high_the_runtime
     published contract: every runtime now declares no limit of its own, and a route that asks for
     nothing must still be granted two.
     """
-    worker = Worker(level=2, platform="a2a3sim", runtime="host_build_graph", device_id=0)
-    worker.init()
-    try:
-        chip_worker = worker._chip_worker
-        assert chip_worker is not None
-        granted = int(chip_worker.pipeline_depth)
-    finally:
-        worker.close()
-    assert granted == _DEFAULT_PIPELINE_DEPTH_REQUEST, (
-        f"a level-2 Worker was granted {granted} resource sets; it asks for nothing, so it must keep "
-        f"the standing default of {_DEFAULT_PIPELINE_DEPTH_REQUEST}"
+    topology = MpiDirectTopology.local("a2a3sim", device_id=0, runtime="host_build_graph")
+    reports = {}
+    assert (
+        run_supervisor(
+            topology,
+            "tests.ut.py.test_worker.test_pipeline_depth_request:_standalone_grant",
+            controller_entry="app",
+            cleanup_reports=reports,
+        )
+        == 0
     )
+    assert reports[0].cleanup == "succeeded"
+
+
+def _standalone_grant(*_args):
+    chip = Worker.current()._chip_worker
+    assert chip is not None
+    assert chip.pipeline_depth == _DEFAULT_PIPELINE_DEPTH_REQUEST
 
 
 @pytest.mark.parametrize(
@@ -211,10 +219,8 @@ def test_an_explicit_request_outside_the_supported_shape_is_refused_before_anyth
 
 def test_a_parent_holding_a_remote_endpoint_is_already_out_of_scope():
     # The parent of a remote endpoint is at level 4 or above, which the level test refuses.
-    parent = Worker(
-        level=4, platform="a2a3", runtime="host_build_graph", device_ids=[0], pipeline_depth=_LARGER_REQUEST
-    )
-    parent.add_remote_worker(RemoteWorkerSpec(endpoint="127.0.0.1:19077", platform="a2a3sim"))
+    parent = Worker(level=4, platform="a2a3", runtime="host_build_graph", pipeline_depth=_LARGER_REQUEST)
+    configure_mpi_children(parent, devices=((0,),), platform="a2a3")
     with pytest.raises(RuntimeError, match=f"pipeline_depth={_LARGER_REQUEST} is not supported by this configuration"):
         parent._requested_chip_pipeline_depth()
 
@@ -224,25 +230,31 @@ def test_a_parent_holding_a_nested_worker_is_already_out_of_scope():
     # child has no local chip endpoint of its own — and is out of scope on the level test either
     # way.
     parent = Worker(level=4, platform="a2a3", runtime="host_build_graph", pipeline_depth=_LARGER_REQUEST)
-    parent.add_worker(Worker(level=3, platform="a2a3", runtime="host_build_graph", device_ids=[1]))
+    configure_mpi_children(parent, devices=((1,),), platform="a2a3")
     with pytest.raises(RuntimeError, match=f"pipeline_depth={_LARGER_REQUEST} is not supported by this configuration"):
         parent._requested_chip_pipeline_depth()
 
 
-def test_a_level_three_child_of_a_level_four_parent_is_refused():
-    """The level test constrains the *parent* of a nested child, never the child itself.
-
-    A level-3 Worker in the supported shape is a legal child: `add_worker` refuses a parent below
-    level 4 and a parent that has `device_ids` of its own, and this construction satisfies both.
-    The child then passes every configuration test — level, platform, runtime, one endpoint, no
-    sub-workers — so being attached is what has to refuse it.
-    """
+def _nested_worker(**kwargs):
     parent = Worker(level=4, platform="a2a3", runtime="host_build_graph")
-    child = _scoped_worker(device_ids=[1])
-    parent.add_worker(child)
+    configure_mpi_children(parent, devices=((1,),), platform="a2a3")
+    assert parent._mpi_direct_session is not None
+    topology = parent._mpi_direct_session.topology
+    child = Worker(level=3, platform="a2a3", runtime="host_build_graph", **kwargs)
+    child._configure_mpi_direct(
+        topology,
+        1,
+        _MpiDirectTransportHub(topology.max_pending_frame_bytes),
+        parent_rank=1,
+        start_progress=lambda: None,
+    )
+    return child
 
+
+def test_a_level_three_child_of_a_level_four_parent_is_refused():
+    child = _nested_worker(pipeline_depth=_LARGER_REQUEST)
     assert child._pipeline_depth_scope_refusal() == (
-        "this Worker is attached to a parent Worker, so it is not the root of its tree"
+        "this Worker is initialized by another startup, so it is not the root of its tree"
     )
     with pytest.raises(RuntimeError, match=f"pipeline_depth={_LARGER_REQUEST} is not supported by this configuration"):
         child._requested_chip_pipeline_depth()
@@ -251,13 +263,12 @@ def test_a_level_three_child_of_a_level_four_parent_is_refused():
 def test_a_worker_another_startup_initializes_is_refused():
     """A remote or MPI session's inner Worker holds no parent object, only a startup deadline.
 
-    `remote_l3_session.py` and `mpi_l3_session.py` each call `inner_worker.init(...)` with the
+    `mpi_direct_runtime.py` calls `inner_worker.init(...)` with the
     session's deadline, and `init()` records that as not being this Worker's own startup. The
     inner Worker is otherwise in the supported shape, so that record is the only thing between it
     and a third resource set nothing in that route negotiated.
     """
     worker = _scoped_worker()
-    assert worker._topology_parent is None
     assert worker._pipeline_depth_scope_refusal() is None
 
     worker._is_startup_root = False
@@ -275,10 +286,14 @@ def test_a_startup_with_a_deadline_is_not_its_own_root(monkeypatch):
     This is the call both session routes make, and the only difference from an ordinary `init()`
     is the deadline argument.
     """
-    with fake_chip_l3(monkeypatch, init=False) as worker:
-        assert worker._is_startup_root is True
-        worker.init(_startup_deadline=time.monotonic() + 20.0)
+    worker = _nested_worker()
+    monkeypatch.setattr(worker, "_init_hierarchical", lambda: None)
+    monkeypatch.setattr(worker, "_start_hierarchical", lambda: setattr(worker._mpi_direct_session, "active", True))
+    worker.init(_startup_deadline=time.monotonic() + 20.0)
+    try:
         assert worker._is_startup_root is False
+    finally:
+        worker.close()
 
 
 @pytest.mark.parametrize(
@@ -315,15 +330,19 @@ def test_an_unset_key_on_a_measuring_route_asks_for_the_identity_directory(overr
     """
     config = {"level": 3, "platform": "a2a3", "runtime": "host_build_graph", "device_ids": [0]}
     config.update(overrides)
+    topology = MpiDirectTopology.local(
+        config["platform"], device_ids=config.pop("device_ids"), num_sub_workers=config.get("num_sub_workers", 0)
+    )
     worker = Worker(**config)
+    worker._configure_mpi_direct(
+        topology, 1, _MpiDirectTransportHub(topology.max_pending_frame_bytes), start_progress=lambda: None
+    )
     assert worker._automatic_admission_requested is True
     assert worker._requested_chip_pipeline_depth() == _AUTOMATIC_IDENTITY_DIRECTORY_SETS
 
 
 def test_an_attached_child_asks_for_the_default_when_nothing_was_requested():
-    parent = Worker(level=4, platform="a2a3", runtime="host_build_graph")
-    child = Worker(level=3, platform="a2a3", runtime="host_build_graph", device_ids=[1])
-    parent.add_worker(child)
+    child = _nested_worker()
     assert child._requested_chip_pipeline_depth() == _DEFAULT_PIPELINE_DEPTH_REQUEST
 
 

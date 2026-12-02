@@ -21,19 +21,13 @@ real teardown needs hardware, which these do not use.
 
 from __future__ import annotations
 
-import os
 import struct
 import subprocess
 from pathlib import Path
-from typing import Any, cast
 
 import pytest
-import simpler.worker as worker_module
+from simpler.mpi_direct_cleanup import MpiDirectCleanupReport, _decode_cleanup_report
 from simpler.task_interface import (
-    MAILBOX_ARGS_CAPACITY,
-    MAILBOX_OFF_TEARDOWN_REPORT,
-    MAILBOX_TASK_PROTOCOL_VERSION,
-    SIMPLER_TEARDOWN_REPORT_BYTES,
     TEARDOWN_REPORT_SCHEMA,
 )
 from simpler.teardown_report import (
@@ -228,16 +222,10 @@ def test_short_record_reads_as_unknown():
     assert not decode_teardown_report(_normal_reset_ok()[:-1], expected_pid=_PID).committed
 
 
-def test_payload_is_written_with_the_schema_word_cleared_and_the_pid_stamped():
-    payload = encode_teardown_report_payload(_record(schema=TEARDOWN_REPORT_SCHEMA, child_pid=0), child_pid=_PID)
-
-    assert len(payload) == SIMPLER_TEARDOWN_REPORT_BYTES
-    assert payload[:4] == b"\x00\x00\x00\x00"
-    assert struct.unpack_from("=i", payload, 4)[0] == _PID
-    # Only committing the schema afterwards makes it readable.
+def test_rank_stamps_its_pid_and_publishes_a_complete_record():
+    payload = encode_teardown_report_payload(_normal_reset_ok(), child_pid=_PID + 1)
+    assert decode_teardown_report(payload, expected_pid=_PID + 1).committed
     assert not decode_teardown_report(payload, expected_pid=_PID).committed
-    committed = struct.pack("=I", TEARDOWN_REPORT_SCHEMA) + payload[4:]
-    assert decode_teardown_report(committed, expected_pid=_PID).committed
 
 
 def test_encode_rejects_a_wrongly_sized_record():
@@ -335,238 +323,23 @@ def test_a_record_breaking_an_identity_reads_as_unknown(name, raw):
 # --------------------------------------------------------------------------
 
 
-def test_python_and_cpp_agree_on_the_record_placement():
-    assert worker_module._OFF_TEARDOWN_REPORT == MAILBOX_OFF_TEARDOWN_REPORT
-    assert worker_module._MAILBOX_ARGS_CAPACITY == MAILBOX_ARGS_CAPACITY
-    assert worker_module._TASK_PROTOCOL_VERSION == MAILBOX_TASK_PROTOCOL_VERSION
+def test_rank_cleanup_receipt_roundtrips_native_reset_observation():
+    record = encode_teardown_report_payload(_normal_reset_ok(), child_pid=_PID)
+    receipt = MpiDirectCleanupReport(
+        "job", 123, 2, 0, "L2", 2, "observed", "succeeded", chip_teardown=(_PID, record.hex())
+    )
+    report = _decode_cleanup_report(receipt.to_dict()).device_teardown
+    assert report is not None
+    assert report.committed and report.child_pid == _PID and report.last_reset_api_rc == 0
+    assert not report.probe_confirmed
+    assert (
+        _decode_cleanup_report({**receipt.to_dict(), "chip_teardown": [_PID, ""]}).device_teardown == TeardownReport()
+    )
+    assert _decode_cleanup_report({**receipt.to_dict(), "chip_teardown": None}).device_teardown is None
+    with pytest.raises(ValueError, match="chip teardown"):
+        _decode_cleanup_report({**receipt.to_dict(), "role": "SUB"})
 
 
-def test_the_record_is_reserved_below_the_shutdown_word_and_above_the_args_blob():
-    off = worker_module._OFF_TEARDOWN_REPORT
-    # Reserved on every frame, like the shutdown word, so a task-args blob can
-    # never reach it.
-    assert worker_module._OFF_TASK_ARGS_BLOB + worker_module._MAILBOX_ARGS_CAPACITY == off
-    assert off + SIMPLER_TEARDOWN_REPORT_BYTES <= worker_module._OFF_CCU_PEERS_STOPPED
-    assert worker_module._OFF_CCU_PEERS_STOPPED + 4 <= worker_module._OFF_SHUTDOWN
-    assert off % 8 == 0
-
-
-def test_the_record_costs_the_args_blob_forty_eight_bytes():
-    # The user-visible cost of the trailer: an args blob within this much of
-    # the old limit is now rejected by the existing capacity check.
-    assert worker_module._OFF_SHUTDOWN - worker_module._OFF_TEARDOWN_REPORT == 48
-
-
-# --------------------------------------------------------------------------
-# Publication never masks the teardown outcome
-# --------------------------------------------------------------------------
-
-
-class _RaisingWorker:
-    def teardown_report_bytes(self):
-        raise RuntimeError("module has no usable report")
-
-
-class _EmptyWorker:
-    def teardown_report_bytes(self):
-        return None
-
-
-class _ShortWorker:
-    def teardown_report_bytes(self):
-        return b"\x00" * 8
-
-
-@pytest.mark.parametrize("fake", [_RaisingWorker(), _EmptyWorker(), _ShortWorker()])
-def test_publication_swallows_its_own_failures(fake):
-    # The record must never displace the teardown outcome the parent is about
-    # to be told about, so a capture or a write that fails leaves the mailbox
-    # untouched and raises nothing.
-    buf = memoryview(bytearray(worker_module.MAILBOX_FRAME_SIZE))
-    worker_module._publish_teardown_report(buf, fake)
-
-    off = worker_module._OFF_TEARDOWN_REPORT
-    assert bytes(buf[off : off + SIMPLER_TEARDOWN_REPORT_BYTES]) == b"\x00" * SIMPLER_TEARDOWN_REPORT_BYTES
-
-
-# --------------------------------------------------------------------------
-# Production exit paths: one finalize, publication in a finally
-# --------------------------------------------------------------------------
-
-
-class _RecordingWorker:
-    """A chip worker whose teardown either returns or raises, counted."""
-
-    def __init__(self, raises: BaseException | None = None):
-        self.finalize_calls = 0
-        self._raises = raises
-
-    def finalize(self):
-        self.finalize_calls += 1
-        if self._raises is not None:
-            raise self._raises
-
-    def teardown_report_bytes(self):
-        return _record(child_pid=0)
-
-
-def test_child_exit_publishes_after_exactly_one_finalize():
-    buf = memoryview(bytearray(worker_module.MAILBOX_FRAME_SIZE))
-    cw = _RecordingWorker()
-
-    worker_module._finalize_chip_worker_and_publish(buf, cast(Any, cw))
-
-    # Both child exits that own a teardown share this helper, so the count is
-    # what keeps the startup-failure path from gaining a second reset.
-    assert cw.finalize_calls == 1
-    off = worker_module._OFF_TEARDOWN_REPORT
-    raw = bytes(buf[off : off + SIMPLER_TEARDOWN_REPORT_BYTES])
-    assert decode_teardown_report(raw, expected_pid=os.getpid()).committed
-
-
-def test_a_raising_teardown_still_publishes_and_still_raises():
-    buf = memoryview(bytearray(worker_module.MAILBOX_FRAME_SIZE))
-    boom = RuntimeError("device teardown failed")
-    cw = _RecordingWorker(raises=boom)
-
-    with pytest.raises(RuntimeError) as caught:
-        worker_module._finalize_chip_worker_and_publish(buf, cast(Any, cw))
-
-    # The teardown's own error reaches the caller unchanged, and the record it
-    # captured before throwing is still published.
-    assert caught.value is boom
-    assert cw.finalize_calls == 1
-    off = worker_module._OFF_TEARDOWN_REPORT
-    raw = bytes(buf[off : off + SIMPLER_TEARDOWN_REPORT_BYTES])
-    assert decode_teardown_report(raw, expected_pid=os.getpid()).committed
-
-
-# --------------------------------------------------------------------------
-# Late reap through the cleanup journal
-# --------------------------------------------------------------------------
-
-
-class _FakeShm:
-    """Enough of SharedMemory for the journal's reap-then-release sequence."""
-
-    def __init__(self, payload: bytes | None):
-        self._store = bytearray(worker_module.MAILBOX_FRAME_SIZE)
-        if payload is not None:
-            off = worker_module._OFF_TEARDOWN_REPORT
-            self._store[off : off + SIMPLER_TEARDOWN_REPORT_BYTES] = payload
-        self._view = memoryview(self._store)
-        self.closed = False
-        self.unlinked = False
-
-    @property
-    def buf(self):
-        return None if self.closed else self._view
-
-    def close(self):
-        self.closed = True
-
-    def unlink(self):
-        self.unlinked = True
-
-
-def _journal_one_chip_child(shm, pid, reports):
-    journal = worker_module.CleanupJournal()
-    worker_module._journal_child_survivors(journal, [], [], [shm], [pid], [], [], set(), reports)
-    return journal
-
-
-def test_a_child_reaped_by_the_journal_still_yields_its_report(monkeypatch):
-    # The child outlived the close deadline, so the first reap pass never read
-    # its mailbox. The journal retry owns that read.
-    pid = 31337
-    shm = _FakeShm(_record(child_pid=pid, stage=int(TeardownResetStage.NOT_ATTEMPTED)))
-    reports: dict[int, TeardownReport] = {}
-    monkeypatch.setattr(worker_module.os, "waitpid", lambda _pid, _flags: (pid, 0))
-
-    assert _journal_one_chip_child(shm, pid, reports).drive() is None
-
-    assert reports[pid].committed
-    assert reports[pid].child_pid == pid
-    # Read before release, which is the only order in which the record exists.
-    assert shm.closed
-    assert shm.unlinked
-
-
-def test_a_journal_reaped_child_that_published_nothing_is_unknown_not_absent(monkeypatch):
-    pid = 31338
-    shm = _FakeShm(None)
-    reports: dict[int, TeardownReport] = {}
-    monkeypatch.setattr(worker_module.os, "waitpid", lambda _pid, _flags: (pid, 0))
-
-    assert _journal_one_chip_child(shm, pid, reports).drive() is None
-
-    # Present and uncommitted: it was reaped, so "never reaped" would be wrong.
-    assert pid in reports
-    assert not reports[pid].committed
-
-
-def test_a_still_live_child_leaves_no_entry_and_keeps_its_shm(monkeypatch):
-    pid = 31339
-    shm = _FakeShm(_record(child_pid=pid))
-    reports: dict[int, TeardownReport] = {}
-    monkeypatch.setattr(worker_module.os, "waitpid", lambda _pid, _flags: (0, 0))
-
-    assert _journal_one_chip_child(shm, pid, reports).drive() is not None
-
-    # Absent means never reaped, and the mailbox is untouched for the retry.
-    assert pid not in reports
-    assert not shm.closed
-    assert not shm.unlinked
-
-
-def test_a_journal_retry_after_a_close_failure_keeps_the_first_read(monkeypatch):
-    pid = 31340
-    shm = _FakeShm(_record(child_pid=pid, device_id=5))
-    reports: dict[int, TeardownReport] = {}
-    monkeypatch.setattr(worker_module.os, "waitpid", lambda _pid, _flags: (pid, 0))
-
-    close_failure = OSError("shm close failed")
-    original_close = shm.close
-    calls = {"n": 0}
-
-    def _flaky_close():
-        calls["n"] += 1
-        if calls["n"] == 1:
-            raise close_failure
-        original_close()
-
-    shm.close = _flaky_close
-    journal = _journal_one_chip_child(shm, pid, reports)
-
-    assert journal.drive() is close_failure
-    first = reports[pid]
-    assert first.committed
-    assert first.device_id == 5
-
-    # The retry must not replace what the first read established, and the close
-    # error still surfaces exactly as it did before this record existed.
-    off = worker_module._OFF_TEARDOWN_REPORT
-    shm._store[off : off + 4] = b"\x00\x00\x00\x00"
-    assert journal.drive() is None
-    assert reports[pid] is first
-
-
-def test_non_chip_survivors_get_no_report_entry(monkeypatch):
-    pid = 31341
-    shm = _FakeShm(_record(child_pid=pid))
-    reports: dict[int, TeardownReport] = {}
-    monkeypatch.setattr(worker_module.os, "waitpid", lambda _pid, _flags: (pid, 0))
-
-    journal = worker_module.CleanupJournal()
-    # A sub worker runs no device teardown, so its mailbox is never read for one.
-    worker_module._journal_child_survivors(journal, [shm], [pid], [], [], [], [], set(), reports)
-    assert journal.drive() is None
-
-    assert reports == {}
-    assert shm.closed
-
-
-# --------------------------------------------------------------------------
 # Which runtime publishes a report
 # --------------------------------------------------------------------------
 

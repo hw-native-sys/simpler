@@ -6,199 +6,235 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""Public retirement through real mailbox transport and native VMM release stages.
+"""Retirement fences on a real Direct MPI L2 route with a deterministic CPU VMM driver."""
 
-The existing chip harness supplies device-free storage. The endpoint, child command
-loop, provenance and native VMM release ledger are the production implementations.
-"""
-
-import multiprocessing
+import json
 import os
-from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+import shutil
+import sys
 from dataclasses import replace
-from time import monotonic
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-import simpler.worker as worker_module
 from simpler import buffer_export
-from simpler.buffer_export import BufferExportError
+from simpler import remote_l3_protocol as wire
+from simpler import remote_l3_session as executor
+from simpler import worker as worker_module
+from simpler.mpi_direct_supervisor import run_supervisor
+from simpler.mpi_direct_topology import MpiDirectTopology
 from simpler.task_interface import DataType
 
-from ._harness import _FakeChipImpl, fake_chip_l3, install_fake_chip
+from ._harness import _FakeChipImpl
 
 
-def _shareable_storage(monkeypatch):
-    def allocate(chip, size):
-        base = chip.malloc(size)
-        return SimpleNamespace(device_addr=base, mapping_bytes=4096, shareable_handle=base + 1)
-
-    monkeypatch.setattr(_FakeChipImpl, "device_id", 0, raising=False)
-    monkeypatch.setattr(_FakeChipImpl, "_malloc_shareable", allocate, raising=False)
-    monkeypatch.setattr(_FakeChipImpl, "_vmm_borrow", lambda *args: None, raising=False)
+def _record(event):
+    root = Path(os.environ["SIMPLER_TEST_VMM_DIRECTORY"])
+    with (root / "driver.log").open("a", encoding="utf-8") as stream:
+        stream.write(event + "\n")
 
 
-@contextmanager
-def _owner(monkeypatch, level):
-    _shareable_storage(monkeypatch)
-    if level == 3:
-        with fake_chip_l3(monkeypatch) as owner:
-            yield owner
+def install_vmm_driver():
+    case = json.loads(os.environ["SIMPLER_TEST_VMM_CASE"])
+    operation = case.get("operation")
+    injected = False
+
+    class Driver(_FakeChipImpl):
+        def __init__(self):
+            super().__init__()
+            self.tokens = set()
+            self.device_id = 0
+
+        def init(self, *args, **kwargs):
+            super().init(*args, **kwargs)
+            self.device_id = args[4]
+
+        def _malloc_shareable(self, size):
+            if case["kind"] == "owner-exit":
+                _record("exit")
+                os._exit(19)
+            ptr = self.malloc(size)
+            _record("allocate")
+            return SimpleNamespace(device_addr=ptr, mapping_bytes=4096, shareable_handle=ptr + 1)
+
+        def _vmm_borrow(self, base, size, token, retain):
+            nonlocal injected
+            action = "retain" if retain else "release"
+            fault = operation == action and not injected
+            if fault:
+                injected = True
+                if not case["after"]:
+                    raise RuntimeError("injected owner failure before applying VMM lease")
+            if retain and token not in self.tokens:
+                self.tokens.add(token)
+                _record("retained")
+            if not retain and token in self.tokens:
+                self.tokens.remove(token)
+                _record("released")
+            if fault:
+                raise RuntimeError("injected owner failure after applying VMM lease")
+
+        def free(self, pointer):
+            nonlocal injected
+            if case["kind"] == "free" and not injected:
+                injected = True
+                _record("free-refused")
+                raise RuntimeError("injected storage release failure")
+            assert not self.tokens
+            super().free(pointer)
+            _record("freed" if self.device_id == 0 else "independent-freed")
+
+    worker_module._ChipWorker = Driver
+    if case["kind"] == "allocation":
+        encode = executor.encode_control_reply
+
+        def substitute_reply(sequence, name, version, code, message, result=b""):
+            if name == wire.ControlName.ALLOC_CHIP_BUFFER and not code:
+                return encode(sequence, name, version, 1, "allocation response unavailable", b"")
+            return encode(sequence, name, version, code, message, result)
+
+        executor.encode_control_reply = substitute_reply
+
+
+def run_vmm_case(
+    tmp_path, monkeypatch, *, controller="tests.ut.py.test_worker.test_buffer_retirement:vmm_controller", **case
+):
+    pytest.importorskip("mpi4py")
+    launcher = shutil.which("mpirun") or shutil.which("mpiexec")
+    if not launcher:
+        return pytest.skip("requires MPI launcher")
+    script = "from tests.ut.py.test_worker.test_buffer_retirement import install_vmm_driver\ninstall_vmm_driver()\n"
+    (tmp_path / "sitecustomize.py").write_text(script, encoding="utf-8")
+    monkeypatch.setenv("SIMPLER_TEST_VMM_CASE", json.dumps(case))
+    monkeypatch.setenv("SIMPLER_TEST_VMM_DIRECTORY", str(tmp_path))
+    monkeypatch.setenv(
+        "PYTHONPATH", os.pathsep.join([str(tmp_path), str(Path.cwd()), os.environ.get("PYTHONPATH", "")])
+    )
+    devices = range(2 if case["kind"] == "lease" else 1)
+    topology = MpiDirectTopology.from_dict(
+        dict(
+            controller_level=3,
+            controller_host="localhost",
+            controller_platform="a2a3sim",
+            executor_ranks=[
+                dict(
+                    rank=i + 1,
+                    level=2,
+                    parent_rank=0,
+                    worker_id=i,
+                    host="localhost",
+                    device_ids=[i],
+                    global_device_ranks=[i],
+                    platform="a2a3sim",
+                    comm_profile="sim",
+                )
+                for i in devices
+            ],
+        )
+    )
+    reports = {}
+    rc = run_supervisor(
+        topology,
+        controller,
+        cleanup_reports=reports,
+        python_executable=sys.executable,
+        mpirun_path=launcher,
+    )
+    if case["kind"] == "owner-exit":
+        assert rc != 0
     else:
-        install_fake_chip(monkeypatch)
-        owner = worker_module.Worker(level=2, device_id=0, platform="a2a3sim", runtime="tensormap_and_ringbuffer")
-        try:
-            owner.init()
-            yield owner
-        finally:
-            owner.close()
+        assert rc == 0 and set(reports) == set(range(topology.world_size))
+    return (tmp_path / "driver.log").read_text().splitlines()
+
+
+def _check_free_retry(owner, buffer):
+    with pytest.raises(RuntimeError, match="storage release failure"):
+        owner.free(buffer)
+    with pytest.raises(ValueError):
+        owner.export_buffer(buffer)
+    with pytest.raises(ValueError):
+        owner.copy_to(buffer, bytearray(512))
+    with pytest.raises(ValueError):
+        owner.free(replace(buffer, nbytes=256))
+    owner.free(replace(buffer, base=buffer.base + 4096, owner_worker_id=7))
+    with pytest.raises(ValueError):
+        owner.free(buffer)
+
+
+def vmm_controller(context):
+    case = json.loads(os.environ["SIMPLER_TEST_VMM_CASE"])
+    owner = context.create_worker()
+    if case["kind"] in ("allocation", "owner-exit"):
+        with pytest.raises(RuntimeError):
+            owner.alloc_child_tensor(0, (512,), DataType.UINT8, exportable=True)
+        assert not owner._vmm_buffers
+        return
+    buffer = owner.alloc_child_tensor(0, (512,), DataType.UINT8, exportable=True)
+    if case["kind"] == "free":
+        _check_free_retry(owner, buffer)
+        return
+    if case["operation"] == "retain":
+        with pytest.raises(buffer_export.BufferExportError) as error:
+            owner.export_buffer(buffer)
+        exported = error.value.exported
+    else:
+        exported = owner.export_buffer(buffer)
+        with pytest.raises(RuntimeError):
+            owner.release_export(exported)
+    with pytest.raises(RuntimeError, match="external"):
+        owner.free(buffer)
+    with pytest.raises(RuntimeError, match="external"):
+        owner.close()
+    # The other route can still allocate and complete an independent copy.
+    independent = owner.alloc_child_tensor(1, (4,), DataType.UINT8)
+    host = owner.create_buffer(4)
+    try:
+        host.shm.buf[:4] = b"chip"
+        owner.copy_to(independent, host)
+        host.shm.buf[:4] = bytes(4)
+        owner.copy_from(host, independent)
+        assert bytes(host.shm.buf[:4]) == b"chip"
+    finally:
+        owner.release_buffer(host)
+        owner.free(independent)
+    owner.release_export(exported)
+    owner.free(buffer)
 
 
 @pytest.mark.parametrize("level", [2, 3])
-def test_public_free_retries_cleanup_without_restoring_use(monkeypatch, level):
-    attempts = multiprocessing.get_context("fork").Value("i", 0)
-    free = _FakeChipImpl.free
-
-    def fail_once(chip, ptr):
-        with attempts.get_lock():
-            attempts.value += 1
-            if attempts.value == 1:
-                raise RuntimeError("injected storage release failure")
-        free(chip, ptr)
-
-    monkeypatch.setattr(_FakeChipImpl, "free", fail_once)
-    with _owner(monkeypatch, level) as owner:
-        root = (
-            owner.malloc(512, exportable=True)
-            if level == 2
-            else owner.alloc_child_tensor(0, (512,), DataType.UINT8, exportable=True)
-        )
-        with pytest.raises(RuntimeError, match="storage release failure"):
-            owner.free(root)
-        with pytest.raises(ValueError, match="live"):
-            owner.export_buffer(root)
-        with pytest.raises(ValueError):
-            owner.copy_to(root, bytearray(512))
-        with pytest.raises(ValueError, match="retired"):
-            owner.free(replace(root, nbytes=256))
-        # Neither mutable field can redirect the cleanup to another pointer/owner.
-        owner.free(replace(root, base=root.base + 4096, owner_worker_id=7))
-        assert attempts.value == 2
-        with pytest.raises(ValueError, match="live"):
-            owner.free(root)
+def test_public_free_retries_cleanup_without_restoring_use(tmp_path, monkeypatch, level):
+    if level == 3:
+        events = run_vmm_case(tmp_path, monkeypatch, kind="free")
+    else:
+        monkeypatch.setenv("SIMPLER_TEST_VMM_CASE", json.dumps({"kind": "free"}))
+        monkeypatch.setenv("SIMPLER_TEST_VMM_DIRECTORY", str(tmp_path))
+        with monkeypatch.context() as local:
+            local.setattr(worker_module, "_ChipWorker", worker_module._ChipWorker)
+            install_vmm_driver()
+            owner = worker_module.Worker(
+                level=2, _mpi_job_rank=True, device_id=0, platform="a2a3sim", runtime="tensormap_and_ringbuffer"
+            )
+            owner.init()
+            try:
+                _check_free_retry(owner, owner.malloc(512, exportable=True))
+            finally:
+                owner.close()
+        events = (tmp_path / "driver.log").read_text().splitlines()
+    assert events == ["allocate", "free-refused", "freed"]
 
 
-@pytest.mark.parametrize("operation", [buffer_export._ControlOp.RETAIN, buffer_export._ControlOp.RELEASE])
+@pytest.mark.parametrize("operation", ["retain", "release"])
 @pytest.mark.parametrize("after_execution", [False, True])
-def test_late_mailbox_reply_retires_the_original_lease(monkeypatch, operation, after_execution):
-    context = multiprocessing.get_context("fork")
-    entered, resume, acknowledged = (context.Event() for _ in range(3))
-    calls = context.Array("i", 3)
-    armed = context.Value("b", False)
-    handler = buffer_export._handle_command
-
-    def controlled(chip, payload):
-        op = buffer_export._CONTROL_FRAME.unpack(payload)[0]
-        if op == operation and armed.value:
-            armed.value = False
-            result = handler(chip, payload) if after_execution else None
-            if after_execution:
-                calls[op] += 1
-            entered.set()
-            assert resume.wait(20), "test did not release the child control handler"
-            if not after_execution:
-                result = handler(chip, payload)
-                calls[op] += 1
-            acknowledged.set()
-            return result
-        result = handler(chip, payload)
-        calls[op] += 1
-        return result
-
-    _shareable_storage(monkeypatch)
-    monkeypatch.setattr(buffer_export, "_handle_command", controlled)
-    with fake_chip_l3(monkeypatch, device_ids=(0, 1)) as owner:
-        root = owner.alloc_child_tensor(0, (512,), DataType.UINT8, exportable=True)
-        exported = owner.export_buffer(root) if operation == buffer_export._ControlOp.RELEASE else None
-        owner._py_control_timeout_s = 1.0
-        armed.value = True
-        try:
-            with ThreadPoolExecutor(max_workers=1) as executor:
-                call = (
-                    executor.submit(owner.release_export, exported)
-                    if exported
-                    else executor.submit(owner.export_buffer, root)
-                )
-                assert entered.wait(5)
-                assert not call.done(), "child did not reach the requested fault stage before timeout"
-                with pytest.raises(RuntimeError if exported else BufferExportError) as error:
-                    call.result(timeout=5)
-            if exported is None:
-                exported = error.value.exported
-            with pytest.raises(RuntimeError, match="external"):
-                owner.free(root)
-            with pytest.raises(RuntimeError, match="external"):
-                owner.close()
-            # An unrelated command must be rejected before overwriting the pending frame.
-            pending_view = owner._chip_shms[0].buf
-            assert pending_view is not None
-            frame = bytes(pending_view[: worker_module.MAILBOX_FRAME_SIZE])
-            with pytest.raises(RuntimeError, match="timed-out|reconcile"):
-                owner.alloc_child_tensor(0, (64,), DataType.UINT8)
-            assert bytes(pending_view[: worker_module.MAILBOX_FRAME_SIZE]) == frame
-            other = owner.alloc_child_tensor(1, (64,), DataType.UINT8)
-            owner.free(other)
-        finally:
-            resume.set()
-        assert acknowledged.wait(5)
-        owner._py_control_timeout_s = 5
-        owner.release_export(exported)
-        assert calls[1:] == [1, 1], "reconciliation replayed an already-applied RETAIN or RELEASE"
-        owner.free(root)
-        # The poisoned computation endpoint is never reopened for ordinary controls.
-        with pytest.raises(RuntimeError, match="timed-out"):
-            owner.alloc_child_tensor(0, (64,), DataType.UINT8)
+def test_mpi_unconfirmed_lease_reconciles_against_the_same_owner(tmp_path, monkeypatch, operation, after_execution):
+    events = run_vmm_case(tmp_path, monkeypatch, kind="lease", operation=operation, after=after_execution)
+    assert events.count("independent-freed") == 1
+    assert events.index("independent-freed") < events.index("freed")
+    assert [ev for ev in events if ev != "independent-freed"] == ["allocate", "retained", "released", "freed"]
 
 
-def test_unreturned_allocation_keeps_payload_until_close_can_reconcile(monkeypatch):
-    context = multiprocessing.get_context("fork")
-    entered, resume = context.Event(), context.Event()
-    handler = buffer_export._handle_command
-
-    def controlled(chip, payload):
-        result = handler(chip, payload)
-        entered.set()
-        assert resume.wait(20)
-        return result
-
-    _shareable_storage(monkeypatch)
-    monkeypatch.setattr(buffer_export, "_handle_command", controlled)
-    with fake_chip_l3(monkeypatch) as owner:
-        owner._py_control_timeout_s = 1.0
-        try:
-            with ThreadPoolExecutor(max_workers=1) as executor:
-                call = executor.submit(owner.alloc_child_tensor, 0, (512,), DataType.UINT8, exportable=True)
-                assert entered.wait(5)
-                with pytest.raises(RuntimeError, match="timed out"):
-                    call.result(timeout=5)
-            with pytest.raises(RuntimeError, match="unresolved"):
-                owner.close()
-        finally:
-            resume.set()
-        deadline = monotonic() + 5
-        view = owner._chip_shms[0].buf
-        state = worker_module._buffer_field_addr(view, worker_module._OFF_STATE)
-        while worker_module._mailbox_load_i32(state) != worker_module._CONTROL_DONE:
-            assert monotonic() < deadline, "child did not publish its original completion"
-        owner.close()
+def test_unreturned_allocation_is_reclaimed_by_rank_teardown(tmp_path, monkeypatch):
+    assert run_vmm_case(tmp_path, monkeypatch, kind="allocation") == ["allocate", "freed"]
 
 
-def test_owner_exit_does_not_fabricate_a_successful_allocation(monkeypatch):
-    _shareable_storage(monkeypatch)
-    monkeypatch.setattr(buffer_export, "_handle_command", lambda *args: os._exit(0))
-    with fake_chip_l3(monkeypatch) as owner:
-        owner._py_control_timeout_s = 1.0
-        with pytest.raises(RuntimeError, match="child|timed out"):
-            owner.alloc_child_tensor(0, (512,), DataType.UINT8, exportable=True)
-        owner.close()
+def test_owner_exit_does_not_fabricate_a_successful_allocation(tmp_path, monkeypatch):
+    assert run_vmm_case(tmp_path, monkeypatch, kind="owner-exit") == ["exit"]

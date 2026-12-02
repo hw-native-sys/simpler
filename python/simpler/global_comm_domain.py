@@ -371,7 +371,7 @@ def _assert_every_plannable_profile_is_numbered() -> None:
     """Fail import if region planning can name an ``AdapterProfile`` this wire cannot encode.
 
     ``AdapterProfile`` is deliberately wider than this table: the Buffer access judgment is shared
-    with the per-Tensor path, which reaches mechanisms (``FORK_INHERITED_VA``, ``DEVICE_LOCAL``,
+    with the per-Tensor path, which reaches mechanisms (``PROCESS_LOCAL_HOST``, ``DEVICE_LOCAL``,
     ``OWNER_DEVICE_COPY``) that no region plan can produce and that therefore never travel in a
     ``GlobalDomainCommand``. That is a fact about ``buffer_adapter_candidates`` and
     ``_backend_kind_for_provider``, not a property either declaration states, so nothing but this

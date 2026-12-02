@@ -123,6 +123,11 @@ bool valid_frame_type(uint32_t v) {
     case FrameType::CONTROL_REPLY:
     case FrameType::COMPLETION:
     case FrameType::HEALTH:
+    case FrameType::TASK_STAGE:
+    case FrameType::TASK_ACTIVATE:
+    case FrameType::TASK_PROGRESS:
+    case FrameType::TASK_CANCEL:
+    case FrameType::TASK_OBSERVE:
     case FrameType::SHUTDOWN:
         return true;
     }
@@ -148,6 +153,20 @@ bool valid_control_name(uint32_t v) {
     case ControlName::RELEASE_DOMAIN:
     case ControlName::COPY_TO_DOMAIN:
     case ControlName::COPY_FROM_DOMAIN:
+    case ControlName::ALLOC_CHIP_BUFFER:
+    case ControlName::INIT_CHIP_COMM:
+    case ControlName::ALLOC_CHIP_DOMAIN:
+    case ControlName::CHIP_CCU_CONTROL:
+    case ControlName::REGISTER_SUB_CALLABLE:
+    case ControlName::UNREGISTER_SUB_CALLABLE:
+    case ControlName::DELEGATED_REGION:
+    case ControlName::HOST_MAP_CONTROL:
+    case ControlName::VMM_CHIP_LEASE:
+    case ControlName::DFX_FLUSH:
+    case ControlName::CHIP_FIXED_WINDOW:
+    case ControlName::COMMITTED_DEVICE_MEMORY:
+    case ControlName::DEVICE_MEMORY_INFO:
+    case ControlName::RELEASE_CHIP_DOMAIN:
         return true;
     }
     return false;
@@ -166,6 +185,7 @@ bool valid_remote_registry_target(uint32_t v) {
     switch (static_cast<RemoteRegistryTarget>(v)) {
     case RemoteRegistryTarget::REMOTE_TASK_DISPATCHER:
     case RemoteRegistryTarget::INNER_L3_WORKER:
+    case RemoteRegistryTarget::REMOTE_CHIP_WORKER:
         return true;
     }
     return false;
@@ -184,6 +204,7 @@ bool valid_callable_kind(uint32_t v) {
 bool valid_address_space(uint32_t v) {
     switch (static_cast<RemoteAddressSpace>(v)) {
     case RemoteAddressSpace::HOST_INLINE:
+    case RemoteAddressSpace::REMOTE_HOST:
     case RemoteAddressSpace::REMOTE_DEVICE:
     case RemoteAddressSpace::REMOTE_WINDOW:
     case RemoteAddressSpace::UB_LDST:
@@ -286,6 +307,14 @@ std::vector<uint8_t> encode_hello(const HelloPayload &payload) {
     put_string(out, payload.comm_profile, MAX_STRING_BYTES, "HELLO.comm_profile");
     put_u64(out, payload.feature_flags);
     put_u32(out, static_cast<uint32_t>(payload.ready_state));
+    ensure(
+        payload.resource_sets > 0 && payload.resource_sets <= payload.pipeline_depth,
+        "remote_wire: invalid HELLO chip resource grant"
+    );
+    put_u32(out, payload.pipeline_depth);
+    put_u32(out, payload.resource_sets);
+    ensure(payload.process_id > 0, "remote_wire: missing rank process id");
+    put_u32(out, payload.process_id);
     return out;
 }
 
@@ -303,6 +332,14 @@ HelloPayload decode_hello(const uint8_t *data, size_t size) {
     uint32_t ready = get_u32(data, size, offset);
     ensure(valid_ready_state(ready), "remote_wire: unknown HELLO ready_state");
     payload.ready_state = static_cast<ReadyState>(ready);
+    payload.pipeline_depth = get_u32(data, size, offset);
+    payload.resource_sets = get_u32(data, size, offset);
+    payload.process_id = get_u32(data, size, offset);
+    ensure(payload.process_id > 0, "remote_wire: missing rank process id");
+    ensure(
+        payload.resource_sets > 0 && payload.resource_sets <= payload.pipeline_depth,
+        "remote_wire: invalid HELLO chip resource grant"
+    );
     ensure(offset == size, "remote_wire: trailing bytes after HELLO");
     return payload;
 }
@@ -315,6 +352,11 @@ std::vector<uint8_t> encode_call_config(const CallConfig &config) {
     put_i32(out, config.enable_pmu);
     put_i32(out, config.enable_dep_gen);
     put_i32(out, config.enable_scope_stats);
+    for (const auto *field :
+         {config.runtime_env.ring_task_window, config.runtime_env.ring_heap, config.runtime_env.ring_dep_pool}) {
+        for (int i = 0; i < RUNTIME_ENV_RING_COUNT; ++i)
+            put_u64(out, field[i]);
+    }
     put_string(out, call_config_prefix(config), MAX_STRING_BYTES, "CallConfig.output_prefix");
     return out;
 }
@@ -327,6 +369,11 @@ CallConfig decode_call_config(const uint8_t *data, size_t size, size_t &offset) 
     config.enable_pmu = get_i32(data, size, offset);
     config.enable_dep_gen = get_i32(data, size, offset);
     config.enable_scope_stats = get_i32(data, size, offset);
+    for (auto *field :
+         {config.runtime_env.ring_task_window, config.runtime_env.ring_heap, config.runtime_env.ring_dep_pool}) {
+        for (int i = 0; i < RUNTIME_ENV_RING_COUNT; ++i)
+            field[i] = get_u64(data, size, offset);
+    }
     std::string prefix = get_string(data, size, offset, MAX_STRING_BYTES, "CallConfig.output_prefix");
     ensure(prefix.size() < sizeof(config.output_prefix), "remote_wire: CallConfig.output_prefix is too long");
     std::memset(config.output_prefix, 0, sizeof(config.output_prefix));
@@ -345,11 +392,33 @@ CallConfig decode_call_config(const uint8_t *data, size_t size, size_t &offset) 
 // REMOTE_SIDECAR, in both directions. The Tensor record still follows the ordinary local ABI:
 // descriptor.nbytes is the whole backing and byte_offset is the view origin. The sidecar carries
 // the transport locator for the same view and is checked against the decoded Tensor by the session.
+bool is_named_host_backing(const BufferDescriptor &desc) {
+    return desc.address_space == static_cast<uint8_t>(AddressSpace::HOST) &&
+           (desc.backend_kind == static_cast<uint8_t>(BackendKind::POSIX_SHM) ||
+            desc.backend_kind == static_cast<uint8_t>(BackendKind::NAMED_SHM_SLICE));
+}
+
+void validate_remote_transfer(const BufferDescriptor &desc, TensorTransfer transfer) {
+    if (const char *error = tensor_transfer_error(static_cast<AddressSpace>(desc.address_space), transfer))
+        throw std::runtime_error(std::string("remote_wire: invalid tensor transfer: ") + error);
+    ensure(
+        transfer != TensorTransfer::MAP || desc.backend_kind == static_cast<uint8_t>(BackendKind::POSIX_SHM),
+        "remote_wire: MAP requires ordinary named HOST backing"
+    );
+}
+
 std::vector<uint8_t> encode_tensor(const Tensor &tensor) {
     const BufferDescriptor &desc = tensor.buffer;
+    if (is_named_host_backing(desc)) {
+        try {
+            validate_tensor(tensor);
+        } catch (const std::invalid_argument &error) {
+            throw std::runtime_error(std::string("remote_wire: invalid named HOST buffer: ") + error.what());
+        }
+    }
     ensure(
-        desc.backend_kind == static_cast<uint8_t>(BackendKind::REMOTE_SIDECAR),
-        "remote_wire: a remote TASK tensor must carry no local backing"
+        desc.backend_kind == static_cast<uint8_t>(BackendKind::REMOTE_SIDECAR) || is_named_host_backing(desc),
+        "remote_wire: a remote TASK tensor must carry no process-local backing"
     );
     ensure(
         tensor.ndims > 0 && tensor.ndims <= static_cast<uint32_t>(MAX_TENSOR_DIMS),
@@ -390,8 +459,8 @@ Tensor decode_tensor(const uint8_t *data, size_t size, size_t &offset) {
     desc.access = get_u8(data, size, offset);
     desc.backend_kind = get_u8(data, size, offset);
     ensure(
-        desc.backend_kind == static_cast<uint8_t>(BackendKind::REMOTE_SIDECAR),
-        "remote_wire: a remote TASK tensor must carry no local backing"
+        desc.backend_kind == static_cast<uint8_t>(BackendKind::REMOTE_SIDECAR) || is_named_host_backing(desc),
+        "remote_wire: a remote TASK tensor must carry no process-local backing"
     );
     desc.nbytes = get_u64(data, size, offset);
     desc.owner_worker_path_id = get_u32(data, size, offset);
@@ -458,7 +527,22 @@ RemoteTensorDesc decode_remote_tensor_desc(const uint8_t *data, size_t size, siz
     return desc;
 }
 
+static void validate_domain_contexts(const RemoteTaskArgsWire &args) {
+    uint32_t previous = 0;
+    bool first = true;
+    for (const auto &ref : args.domain_contexts) {
+        ensure(
+            ref.scalar_index < args.scalars.size() && (first || ref.scalar_index > previous) &&
+                args.scalars[ref.scalar_index] == 0 && ref.owner && ref.domain_id && ref.generation,
+            "remote_wire: invalid domain context scalar reference"
+        );
+        previous = ref.scalar_index;
+        first = false;
+    }
+}
+
 std::vector<uint8_t> encode_remote_task_args(const RemoteTaskArgsWire &args) {
+    validate_domain_contexts(args);
     ensure(args.tensors.size() <= MAX_TENSORS, "remote_wire: tensor count exceeds maximum");
     ensure(args.scalars.size() <= MAX_SCALARS, "remote_wire: scalar count exceeds maximum");
     ensure(args.inline_payload.size() <= MAX_INLINE_PAYLOAD_BYTES, "remote_wire: inline payload exceeds maximum");
@@ -470,19 +554,20 @@ std::vector<uint8_t> encode_remote_task_args(const RemoteTaskArgsWire &args) {
         args.transfers.empty() || args.transfers.size() == args.tensors.size(),
         "remote_wire: transfer count must match tensor count"
     );
-    for (size_t i = 0; i < args.transfers.size(); ++i) {
-        ensure(
-            args.transfers[i] ==
-                legacy_tensor_transfer(static_cast<AddressSpace>(args.tensors[i].buffer.address_space)),
-            "remote_wire: tensor transfer cannot be represented by protocol version 4"
-        );
-    }
     std::vector<uint8_t> out;
     put_u32(out, static_cast<uint32_t>(args.tensors.size()));
     put_u32(out, static_cast<uint32_t>(args.scalars.size()));
     for (const auto &tensor : args.tensors) {
         auto encoded = encode_tensor(tensor);
         put_bytes(out, encoded.data(), encoded.size());
+    }
+    for (size_t i = 0; i < args.tensors.size(); ++i) {
+        const auto &desc = args.tensors[i].buffer;
+        const auto transfer = args.transfers.empty() ?
+                                  legacy_tensor_transfer(static_cast<AddressSpace>(desc.address_space)) :
+                                  args.transfers[i];
+        validate_remote_transfer(desc, transfer);
+        put_u8(out, static_cast<uint8_t>(transfer));
     }
     for (size_t i = 0; i < args.tensors.size(); ++i) {
         RemoteTensorSidecar sidecar{};
@@ -496,6 +581,24 @@ std::vector<uint8_t> encode_remote_task_args(const RemoteTaskArgsWire &args) {
     }
     for (uint64_t scalar : args.scalars)
         put_u64(out, scalar);
+    put_u32(out, static_cast<uint32_t>(args.domain_contexts.size()));
+    for (const auto &ref : args.domain_contexts) {
+        put_u32(out, ref.scalar_index);
+        put_u64(out, ref.owner);
+        put_u64(out, ref.domain_id);
+        put_u64(out, ref.generation);
+        put_u32(out, ref.domain_rank);
+    }
+    ensure(args.ccu_bindings.size() <= MAX_SCALARS, "remote_wire: too many CCU bindings");
+    put_u32(out, static_cast<uint32_t>(args.ccu_bindings.size()));
+    for (const auto &binding : args.ccu_bindings) {
+        ensure(
+            binding.allocation_id && binding.registration_id && !binding.reserved, "remote_wire: invalid CCU binding"
+        );
+        put_u64(out, binding.allocation_id);
+        put_u64(out, binding.registration_id);
+        put_u32(out, binding.ccu_id);
+    }
     put_u32(out, static_cast<uint32_t>(args.inline_payload.size()));
     put_bytes(out, args.inline_payload.data(), args.inline_payload.size());
     return out;
@@ -513,6 +616,13 @@ RemoteTaskArgsWire decode_remote_task_args(const uint8_t *data, size_t size) {
     for (uint32_t i = 0; i < tensor_count; ++i)
         args.tensors.push_back(decode_tensor(data, size, offset));
 
+    args.transfers.reserve(tensor_count);
+    for (const auto &tensor : args.tensors) {
+        const auto transfer = static_cast<TensorTransfer>(get_u8(data, size, offset));
+        validate_remote_transfer(tensor.buffer, transfer);
+        args.transfers.push_back(transfer);
+    }
+
     args.remote_desc.reserve(tensor_count);
     for (uint32_t i = 0; i < tensor_count; ++i) {
         uint8_t present = get_u8(data, size, offset);
@@ -527,6 +637,24 @@ RemoteTaskArgsWire decode_remote_task_args(const uint8_t *data, size_t size) {
     for (uint32_t i = 0; i < scalar_count; ++i)
         args.scalars.push_back(get_u64(data, size, offset));
 
+    uint32_t count = get_u32(data, size, offset);
+    ensure(count <= scalar_count, "remote_wire: invalid domain context count");
+    for (uint32_t i = 0; i < count; ++i) {
+        args.domain_contexts.push_back(
+            {get_u32(data, size, offset), get_u64(data, size, offset), get_u64(data, size, offset),
+             get_u64(data, size, offset), get_u32(data, size, offset)}
+        );
+    }
+    validate_domain_contexts(args);
+    uint32_t bindings = get_u32(data, size, offset);
+    ensure(bindings <= MAX_SCALARS, "remote_wire: too many CCU bindings");
+    for (uint32_t i = 0; i < bindings; ++i) {
+        CcuTaskBinding binding{
+            get_u64(data, size, offset), get_u64(data, size, offset), get_u32(data, size, offset), 0
+        };
+        ensure(binding.allocation_id && binding.registration_id, "remote_wire: invalid CCU binding");
+        args.ccu_bindings.push_back(binding);
+    }
     uint32_t inline_len = get_u32(data, size, offset);
     ensure(inline_len <= MAX_INLINE_PAYLOAD_BYTES, "remote_wire: inline payload exceeds maximum");
     ensure_available(size, offset, inline_len, "inline payload");
@@ -543,6 +671,13 @@ RemoteTaskArgsWire decode_remote_task_args(const uint8_t *data, size_t size) {
 std::vector<uint8_t> encode_task_payload(const TaskPayloadWire &payload) {
     std::vector<uint8_t> out;
     put_bytes(out, payload.callable_digest.data(), payload.callable_digest.size());
+    const auto &id = payload.dispatch;
+    ensure(id.group_index < id.group_size, "remote_wire: invalid TASK group bounds");
+    put_u64(out, id.run_id);
+    put_u64(out, id.dispatch_id);
+    put_u32(out, id.task_slot);
+    put_u32(out, id.group_index);
+    put_u32(out, id.group_size);
     auto config = encode_call_config(payload.config);
     put_bytes(out, config.data(), config.size());
     auto args = encode_remote_task_args(payload.args);
@@ -556,6 +691,11 @@ TaskPayloadWire decode_task_payload(const uint8_t *data, size_t size) {
     TaskPayloadWire payload;
     std::memcpy(payload.callable_digest.data(), data + offset, CALLABLE_HASH_DIGEST_SIZE);
     offset += CALLABLE_HASH_DIGEST_SIZE;
+    payload.dispatch = {
+        get_u64(data, size, offset), get_u64(data, size, offset), get_u32(data, size, offset),
+        get_u32(data, size, offset), get_u32(data, size, offset)
+    };
+    ensure(payload.dispatch.group_index < payload.dispatch.group_size, "remote_wire: invalid TASK group bounds");
     payload.config = decode_call_config(data, size, offset);
     payload.args = decode_remote_task_args(data + offset, size - offset);
     return payload;
@@ -567,6 +707,7 @@ std::vector<uint8_t> encode_completion(const CompletionPayload &payload) {
     put_u64(out, payload.sequence);
     put_i32(out, payload.error_code);
     put_string(out, payload.error_message, MAX_ERROR_BYTES, "completion.error_message");
+    put_u32(out, payload.admissible_run_resource_sets);
     return out;
 }
 
@@ -577,6 +718,7 @@ CompletionPayload decode_completion(const uint8_t *data, size_t size, uint64_t e
     ensure(payload.sequence == expected_sequence, "remote_wire: completion sequence mismatch");
     payload.error_code = get_i32(data, size, offset);
     payload.error_message = get_string(data, size, offset, MAX_ERROR_BYTES, "completion.error_message");
+    payload.admissible_run_resource_sets = get_u32(data, size, offset);
     ensure(offset == size, "remote_wire: trailing bytes after completion");
     return payload;
 }

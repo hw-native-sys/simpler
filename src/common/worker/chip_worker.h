@@ -312,7 +312,8 @@ public:
     ChipRun submit_chip_run(
         int32_t callable_id, const ChipStorageTaskArgs &args, const CallConfig &config,
         volatile int32_t *accepted_state = nullptr, int32_t accepted_value = 0, void *caller_stream = nullptr,
-        ChipRun *prepared_out = nullptr, bool framework_owned = false
+        ChipRun *prepared_out = nullptr, bool framework_owned = false, bool activated = true, uint64_t run_id = 0,
+        uint64_t dispatch_id = 0, NativeRunProvenance provenance = {}
     );
     // Keep out and the stream through the last execution, including when
     // submission fails after preparation. Then call out.finalize_after_last_use().

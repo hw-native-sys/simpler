@@ -32,12 +32,22 @@ void Ring::release_heaps() {
             close(r.fd);
             r.fd = -1;
         }
+        r.name.clear();
     }
 }
 
 void Ring::init(uint64_t heap_bytes, uint32_t timeout_ms) { init_shared(heap_bytes, {}, timeout_ms); }
 
-void Ring::init_shared(uint64_t heap_bytes, const std::vector<int> &fds, uint32_t timeout_ms) {
+void Ring::init_shared(
+    uint64_t heap_bytes, const std::vector<int> &fds, uint32_t timeout_ms, const std::vector<std::string> &names
+) {
+    if (!names.empty() && names.size() != fds.size()) {
+        throw std::invalid_argument("Ring: one shared memory name is required per named heap fd");
+    }
+    for (const auto &name : names) {
+        if (name.empty() || name.size() > DESC_MAX_BYTES - sizeof(uint64_t))
+            throw std::invalid_argument("Ring: invalid named heap backing");
+    }
     if (!fds.empty() && fds.size() != MAX_RING_DEPTH) {
         throw std::invalid_argument("Ring: one backing fd is required per heap ring");
     }
@@ -69,6 +79,7 @@ void Ring::init_shared(uint64_t heap_bytes, const std::vector<int> &fds, uint32_
             if (fds.empty()) {
                 base = mmap(nullptr, heap_bytes, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
             } else {
+                if (!names.empty()) r.name = names[fd_index];
                 r.fd = fcntl(fds[fd_index], F_DUPFD_CLOEXEC, 3);
                 struct stat info{};
                 if (r.fd < 0 || fstat(r.fd, &info) != 0 || info.st_size < 0 ||
@@ -113,10 +124,12 @@ BufferDescriptor Ring::shared_descriptor(uint64_t address, uint64_t nbytes, cons
         descriptor.access = static_cast<uint8_t>(AccessMode::READWRITE);
         descriptor.identity = identity;
         descriptor.nbytes = nbytes;
-        if (ring.fd < 0) {
-            descriptor.backend_kind = static_cast<uint8_t>(BackendKind::FORK_SHM);
-            descriptor.body_len = sizeof(address);
-            std::memcpy(descriptor.body, &address, sizeof(address));
+        if (ring.fd < 0) throw std::invalid_argument("a process-private heap cannot be shared with another rank");
+        if (!ring.name.empty()) {
+            descriptor.backend_kind = static_cast<uint8_t>(BackendKind::NAMED_SHM_SLICE);
+            descriptor.body_len = static_cast<uint16_t>(sizeof(offset) + ring.name.size());
+            std::memcpy(descriptor.body, &offset, sizeof(offset));
+            std::memcpy(descriptor.body + sizeof(offset), ring.name.data(), ring.name.size());
             validate_buffer_descriptor(descriptor);
             return descriptor;
         }

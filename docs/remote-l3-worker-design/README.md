@@ -13,14 +13,14 @@ specific layer or delivery stage.
 | [Remote L3 Protocol](protocol.md) | Versioned wire frames, payloads, ordering, controls, and bounds validation |
 | [Remote L3 Buffers and Transports](buffers-and-transports.md) | Remote buffer ownership and lifetime, tensor sidecars, transport profiles, and simulation behavior |
 
-## Delivery status
+## Historical delivery records
 
 | Document | What it covers |
 | -------- | -------------- |
-| [Remote L3 Implementation Plan](implementation-plan.md) | Incremental delivery sequence, required tests, hardware-gated work, and open decisions |
-| [Remote L3 Implementation Record](implementation-record.md) | Feature-by-feature implementation status and verification evidence |
+| [Remote L3 Implementation Plan](implementation-plan.md) | Original delivery sequence, hardware-gated tests and decisions |
+| [Remote L3 Implementation Record](implementation-record.md) | Implementation and verification evidence recorded for the original delivery |
 
-## PR split and audit
+## Historical PR split and audit
 
 | Document | What it covers |
 | -------- | -------------- |

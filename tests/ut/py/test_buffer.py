@@ -53,7 +53,7 @@ from simpler.buffer import (
     re_export,
     select_adapter,
     wrap_device_malloc,
-    wrap_fork_inherited,
+    wrap_process_local_host,
     wrap_vmm_window,
 )
 from simpler.comm_endpoints import (
@@ -94,7 +94,7 @@ def test_task_args_takes_the_wire_tensor():
 
 @pytest.mark.parametrize("device", [False, True])
 def test_tensor_constructor_views_buffer_without_touching_storage(device):
-    wrap = wrap_device_malloc if device else wrap_fork_inherited
+    wrap = wrap_device_malloc if device else wrap_process_local_host
     backing = wrap(1, 64, mint_owner_instance_id(), 1)
     view = Tensor(backing, shapes=(2, 3), dtype=DataType.FLOAT32, strides=(4, 1), byte_offset=4)
     assert view.buffer == backing.to_descriptor()
@@ -200,6 +200,8 @@ def _vmm_shareable_body(device_id=0, shareable_handle=0x1111, mapping_bytes=64):
 
 def _legal_body(backend: BackendKind) -> bytes:
     """A body that satisfies ``backend``'s schema, so a rejection is attributable to something else."""
+    if backend == BackendKind.PROCESS_LOCAL_HOST:
+        return (0x1000).to_bytes(8, "little") + bytes(range(16))
     if backend == BackendKind.POSIX_SHM:
         return b"psm_legal"
     if backend == BackendKind.REMOTE_SIDECAR:
@@ -294,18 +296,17 @@ def test_materialize_records_host_mechanism_and_capabilities():
         buffer.close()
 
 
-def test_materialize_records_fork_and_device_mechanisms():
+def test_materialize_records_process_local_host_and_device_mechanisms():
     data = ctypes.create_string_buffer(64)
-    forked = wrap_fork_inherited(
+    local_host = wrap_process_local_host(
         ctypes.addressof(data),
         len(data),
         mint_owner_instance_id(),
         buffer_id=1,
-        backend_kind=BackendKind.FORK_SHM,
         access=AccessMode.READWRITE,
     )
     host_reg = ImportRegistry(ImportContext(deployment=HOST_CPU))
-    assert host_reg.materialize(forked.to_descriptor()).profile is AdapterProfile.FORK_INHERITED_VA
+    assert host_reg.materialize(local_host.to_descriptor()).profile is AdapterProfile.PROCESS_LOCAL_HOST
 
     owner = mint_owner_instance_id()
     device = wrap_device_malloc(0xDEAD0000, 64, owner, buffer_id=2)
@@ -338,21 +339,18 @@ def test_access_mode_narrows_what_the_mechanism_affords():
     assert capabilities_for_adapter(AdapterKind.DIRECT_MAP, AccessMode.READWRITE) == direct
 
 
-def test_a_read_only_fork_backing_grants_no_write_right():
-    # FORK_COW is dereferenceable in the child, but a store there splits into a private copy the
-    # owner never sees -- which is exactly what its READ access mode records.
+def test_a_read_only_host_backing_grants_no_write_right():
     data = ctypes.create_string_buffer(64)
-    cow = wrap_fork_inherited(
+    local_host = wrap_process_local_host(
         ctypes.addressof(data),
         len(data),
         mint_owner_instance_id(),
         buffer_id=1,
-        backend_kind=BackendKind.FORK_COW,
         access=AccessMode.READ,
     )
     reg = ImportRegistry(ImportContext(deployment=HOST_CPU))
-    imported = reg.materialize(cow.to_descriptor())
-    assert imported.profile is AdapterProfile.FORK_INHERITED_VA
+    imported = reg.materialize(local_host.to_descriptor())
+    assert imported.profile is AdapterProfile.PROCESS_LOCAL_HOST
     assert BufferCapability.DIRECT_LOAD in imported.capabilities
     assert BufferCapability.DIRECT_STORE not in imported.capabilities
     assert BufferCapability.COPY_TO not in imported.capabilities
@@ -879,7 +877,7 @@ def test_owner_instance_ids_are_distinct():
         (AddressSpace.HOST, BackendKind.VMM_WINDOW),
         (AddressSpace.HOST, BackendKind.DEVICE_MALLOC),
         (AddressSpace.HOST, BackendKind.VMM_SHAREABLE),
-        (AddressSpace.DEVICE, BackendKind.FORK_SHM),
+        (AddressSpace.DEVICE, BackendKind.PROCESS_LOCAL_HOST),
         (AddressSpace.DEVICE, BackendKind.POSIX_SHM),
     ],
 )
@@ -900,7 +898,7 @@ def test_descriptor_rejects_bad_capability_combo(space, backend):
 
 def test_descriptor_accepts_legal_combos():
     for space, backend in [
-        (AddressSpace.HOST, BackendKind.FORK_SHM),
+        (AddressSpace.HOST, BackendKind.PROCESS_LOCAL_HOST),
         (AddressSpace.HOST, BackendKind.POSIX_SHM),
         (AddressSpace.DEVICE, BackendKind.VMM_WINDOW),
         (AddressSpace.DEVICE, BackendKind.DEVICE_MALLOC),
@@ -995,39 +993,21 @@ def test_construction_rejects_an_extent_that_overflows():
         h.close()
 
 
-def test_fork_backend_is_stated_not_inferred_from_access():
-    # FORK_SHM and FORK_COW are opposite kernel write semantics, so the caller states which mmap it
-    # holds; deriving it from `access` makes a read-only MAP_SHARED backing inexpressible.
-    oid = mint_owner_instance_id()
-    shared_ro = wrap_fork_inherited(
-        0x1000, 64, oid, buffer_id=1, access=AccessMode.READ, backend_kind=BackendKind.FORK_SHM
-    )
-    assert shared_ro.backend_kind == BackendKind.FORK_SHM
-    assert shared_ro.to_descriptor().access == AccessMode.READ
-
-    cow = wrap_fork_inherited(0x1000, 64, oid, buffer_id=2)  # the safe default pair
-    assert cow.backend_kind == BackendKind.FORK_COW
-    assert cow.base == 0x1000
-
-    # A write grant over copy-on-write would be silently unobservable by the owner, so the
-    # descriptor's validator refuses it rather than letting the pair exist.
-    bad = wrap_fork_inherited(
-        0x1000, 64, oid, buffer_id=3, access=AccessMode.READWRITE, backend_kind=BackendKind.FORK_COW
-    )
-    with pytest.raises(ValueError, match="FORK_COW"):
-        bad.to_descriptor()
+def test_local_host_defaults_to_readwrite_with_process_identity():
+    buf = wrap_process_local_host(0x1000, 64, mint_owner_instance_id(), buffer_id=1)
+    assert buf.access == AccessMode.READWRITE
+    assert len(buf.to_descriptor().body) == 24
+    assert int.from_bytes(buf.to_descriptor().body[:8], "little") == 0x1000
 
 
 def test_mapped_arg_buffer_is_read_only_for_a_read_access_descriptor():
-    # FORK_COW's whole contract is that a write is invisible to the owner (copy-on-write splits the
-    # page privately), so `MappedArg.buffer` must not hand back a writable view for it. `.cast("B")`
-    # is what makes the write attempt itself meaningful: the raw `<c` format memoryview this property
-    # returns for a ctypes-backed mapping does not support slice assignment at all (readonly or not),
-    # so asserting through the native format would prove nothing about the readonly flag specifically.
+    # A read-only grant must reach the memoryview returned to the caller.
+    # Cast to byte format before attempting a write because ctypes character views also
+    # refuse slice assignment when writable.
     data = bytearray(16)
     addr = ctypes.addressof((ctypes.c_char * 16).from_buffer(data))
     oid = mint_owner_instance_id()
-    buf = wrap_fork_inherited(addr, 16, oid, buffer_id=1)  # default: access=READ, backend=FORK_COW
+    buf = wrap_process_local_host(addr, 16, oid, buffer_id=1, access=AccessMode.READ)
     reg = ImportRegistry(ImportContext(deployment=HOST_CPU))
     imported = reg.materialize(buf.to_descriptor())
     arg = MappedArg(imported, byte_offset=0, shapes=(16,), strides=(1,), dtype=DataType.UINT8)
@@ -1039,12 +1019,11 @@ def test_mapped_arg_buffer_is_read_only_for_a_read_access_descriptor():
 
 
 def test_backend_kind_vmm_shareable_is_six_and_existing_values_stay_frozen():
-    assert int(BackendKind.FORK_SHM) == 0
+    assert int(BackendKind.PROCESS_LOCAL_HOST) == 0
     assert int(BackendKind.POSIX_SHM) == 1
     assert int(BackendKind.VMM_WINDOW) == 2
     assert int(BackendKind.REMOTE_SIDECAR) == 3
     assert int(BackendKind.DEVICE_MALLOC) == 4
-    assert int(BackendKind.FORK_COW) == 5
     assert int(BackendKind.VMM_SHAREABLE) == 6
 
 
@@ -1404,18 +1383,22 @@ def test_map_materialization_rejects_missing_or_unprepared_binding(bindings, err
         materialize_task_args(args, bindings)
 
 
-def _slice_descriptor(backing, offset, nbytes, buffer_id, *, producer=None):
+def _slice_descriptor(backing, offset, nbytes, buffer_id, *, producer=None, named=False):
     assert backing.shm is not None
     return BufferDescriptor(
         identity=CanonicalIdentity(bytes(backing.identity.owner_instance_id), buffer_id, 1),
         owner_worker_path_id=backing.owner_worker_path_id,
         address_space=AddressSpace.HOST,
         access=AccessMode.READWRITE,
-        backend_kind=BackendKind.SHARED_FD_SLICE,
+        backend_kind=BackendKind.NAMED_SHM_SLICE if named else BackendKind.SHARED_FD_SLICE,
         nbytes=nbytes,
-        body=(os.getpid() if producer is None else producer).to_bytes(4, "little")
-        + backing.shm._fd.to_bytes(4, "little")
-        + offset.to_bytes(8, "little"),
+        body=(
+            offset.to_bytes(8, "little") + backing.shm.name.encode("ascii")
+            if named
+            else (os.getpid() if producer is None else producer).to_bytes(4, "little")
+            + backing.shm._fd.to_bytes(4, "little")
+            + offset.to_bytes(8, "little")
+        ),
     )
 
 
@@ -1442,19 +1425,22 @@ def test_foreign_heap_slice_requires_matching_inherited_fd_registration():
         backing.close()
 
 
-def test_shm_slices_share_one_mapping_and_bound_sub_views():
+@pytest.mark.parametrize("named", [False, True], ids=["inherited-fd", "named-heap"])
+def test_shm_slices_share_one_mapping_and_bound_sub_views(named):
     backing = create_host_shared_buffer(4096, mint_owner_instance_id(), 1)
     assert backing.shm is not None and backing.shm.buf is not None
     registry = ImportRegistry(
         ImportContext(
             deployment=HOST_CPU,
-            shared_heap_files=((bytes(backing.identity.owner_instance_id), os.getpid(), (backing.shm._fd,)),),
+            shared_heap_files=()
+            if named
+            else ((bytes(backing.identity.owner_instance_id), os.getpid(), (backing.shm._fd,)),),
         )
     )
     try:
         backing.shm.buf[:4096] = b"!" * 4096
-        first = registry.materialize(_slice_descriptor(backing, 128, 16, 2))
-        second = registry.materialize(_slice_descriptor(backing, 1024, 16, 3))
+        first = registry.materialize(_slice_descriptor(backing, 128, 16, 2, named=named))
+        second = registry.materialize(_slice_descriptor(backing, 1024, 16, 3, named=named))
         assert first.shm is second.shm
         assert second.base - first.base == 896
         argument = MappedArg(second, 4, (3,), (1,), DataType.INT32.value)
@@ -1474,13 +1460,16 @@ def test_shm_slices_share_one_mapping_and_bound_sub_views():
         backing.close()
 
 
-def test_shm_slice_checks_actual_backing_span():
+@pytest.mark.parametrize("named", [False, True], ids=["inherited-fd", "named-heap"])
+def test_shm_slice_checks_actual_backing_span(named):
     backing = create_host_shared_buffer(64, mint_owner_instance_id(), 1)
     assert backing.shm is not None and backing.shm.buf is not None
     registry = ImportRegistry(
         ImportContext(
             deployment=HOST_CPU,
-            shared_heap_files=((bytes(backing.identity.owner_instance_id), os.getpid(), (backing.shm._fd,)),),
+            shared_heap_files=()
+            if named
+            else ((bytes(backing.identity.owner_instance_id), os.getpid(), (backing.shm._fd,)),),
         )
     )
     try:
@@ -1494,26 +1483,33 @@ def test_shm_slice_checks_actual_backing_span():
         backing.close()
 
 
-@pytest.mark.parametrize(
-    "backend,access",
-    [
-        (BackendKind.FORK_COW, AccessMode.READ),
-        (BackendKind.FORK_SHM, AccessMode.READWRITE),
-    ],
-)
-def test_new_interpreter_context_refuses_unimported_fork_address(backend, access):
+def test_same_host_independent_process_cannot_materialize_owner_address():
     storage = ctypes.create_string_buffer(16)
-    backing = wrap_fork_inherited(
-        ctypes.addressof(storage),
-        16,
-        mint_owner_instance_id(),
-        1,
-        backend_kind=backend,
-        access=access,
+    buffer = wrap_process_local_host(ctypes.addressof(storage), 16, mint_owner_instance_id(), 1)
+    descriptor = buffer.to_descriptor()
+    local = ImportRegistry(ImportContext(deployment=HOST_CPU))
+    assert local.materialize(descriptor).base == ctypes.addressof(storage)
+    script = """
+import sys
+from simpler.buffer import (
+    AccessMode, AddressSpace, BackendKind, BufferDescriptor, CanonicalIdentity, ImportContext, ImportRegistry,
+)
+from simpler.comm_endpoints import HOST_CPU
+descriptor = BufferDescriptor(
+    CanonicalIdentity(bytes.fromhex(sys.argv[1]), 1, 1), AddressSpace.HOST, AccessMode.READWRITE,
+    BackendKind.PROCESS_LOCAL_HOST, 16, bytes.fromhex(sys.argv[2]),
+)
+try:
+    ImportRegistry(ImportContext(deployment=HOST_CPU)).materialize(descriptor)
+except ValueError as error:
+    assert "belongs to another process" in str(error)
+else:
+    raise AssertionError("independently launched process accepted an owner's address")
+"""
+    subprocess.run(
+        [sys.executable, "-c", script, bytes(descriptor.identity.owner_instance_id).hex(), descriptor.body.hex()],
+        check=True,
     )
-    registry = ImportRegistry(ImportContext(deployment=HOST_CPU, fork_inherited=False))
-    with pytest.raises(ValueError, match="fork-inherited VA"):
-        registry.materialize(backing.to_descriptor())
 
 
 def test_shared_fd_close_failure_retains_mapping_for_retry():

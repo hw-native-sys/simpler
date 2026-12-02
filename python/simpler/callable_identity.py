@@ -267,6 +267,7 @@ class _CallableIdentityState:
     payload_digest: bytes
     slot_id: int
     target: Any
+    python_payload: bytes | None = None
     ref_count: int = 0
     state: str = "INSTALLED"
     eligible_worker_ids: tuple[int, ...] = field(default_factory=tuple)

@@ -27,10 +27,23 @@ from test_mpi_direct import _topology_dict
 @pytest.fixture
 def session():
     worker = worker_mod.Worker(level=4)
-    topology = MpiDirectTopology.from_dict(_topology_dict())
+    data = _topology_dict()
+    ranks = data["executor_ranks"]
+    for parent in list(ranks):
+        ranks.append(
+            {
+                **parent,
+                "rank": len(ranks) + 1,
+                "parent_rank": parent["rank"],
+                "level": 2,
+                "worker_id": 0,
+                "device_ids": [parent["worker_id"]],
+            }
+        )
+    topology = MpiDirectTopology.from_dict(data)
     hub = _MpiDirectTransportHub(topology.max_pending_frame_bytes)
     session_id = (1 << 64) - 1
-    for spec in topology.executors:
+    for spec in topology.children_of(0):
         hub.register_route(spec.worker_id, spec.rank, session_id, spec.comm_profile)
     worker._configure_mpi_direct(topology, session_id, hub)
     worker._worker = cast(Any, Mock())

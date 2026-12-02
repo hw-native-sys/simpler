@@ -19,7 +19,7 @@ from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import CallConfig, DataType, TaskArgs, TensorArgType
 from simpler.worker import Worker
 
-from simpler_setup.scene_test import compile_chip_callable_spec
+from simpler_setup.scene_test import compile_chip_callable_spec, scene_level
 from simpler_setup.tools._runtime_dispatch import CALENDAR_MODEL, HBG_RUNTIME
 from simpler_setup.tools.hbg import display
 from simpler_setup.tools.swimlane_converter import generate_chrome_trace_json, read_perf_data
@@ -58,6 +58,7 @@ def build_callable(platform):
     return compile_chip_callable_spec(spec, platform, HBG_RUNTIME, (str(__file__), platform, HBG_RUNTIME))
 
 
+@scene_level(2)
 def test_l1_rotates_and_reuses_buffers(st_platform, st_device_ids, tmp_path):
     worker = Worker(level=2, platform=st_platform, runtime=HBG_RUNTIME, device_id=int(st_device_ids[0]))
     try:
@@ -141,6 +142,7 @@ def _check_task_milestones(milestones, blocks):
         pytest.param((1, 3, 1, 4, 2, 0, 3), id="mixed"),
     ],
 )
+@scene_level(2)
 def test_profile_levels(st_platform, st_device_ids, tmp_path, levels):
     blocks = 17
     worker = Worker(level=2, platform=st_platform, runtime=HBG_RUNTIME, device_id=int(st_device_ids[0]))

@@ -15,6 +15,8 @@ the argument; the materialization check behind it covers any future submit path 
 
 import ctypes
 import re
+import shutil
+import sys
 
 import pytest
 from simpler.buffer import (
@@ -36,11 +38,10 @@ def _device_handle():
     return wrap_device_malloc(0xDEAD0000, 4096, mint_owner_instance_id(), buffer_id=1, access=AccessMode.READWRITE)
 
 
-def test_submit_sub_rejects_device_tensor():
+def mpi_sub_rejects_device_tensor():
     ran = []
-    w = Worker(level=3, num_sub_workers=1)
+    w = Worker.current()
     sub = w.register(lambda args: None)
-    w.init()
     try:
         dev = _device_handle()
 
@@ -57,15 +58,14 @@ def test_submit_sub_rejects_device_tensor():
         w.close()
 
 
-def test_submit_sub_accepts_host_tensor():
+def mpi_sub_accepts_host_tensor():
     # The same call shape with a host backing goes through, so the guard is not blanket-rejecting.
-    # The sub runs in a forked process, so the shared backing itself is the observable.
+    # The SUB runs in a distinct MPI rank, so the shared backing itself is the observable.
     def touch(args):
         args[0].buffer[:4] = b"\x2a\x00\x00\x00"
 
-    w = Worker(level=3, num_sub_workers=1)
+    w = Worker.current()
     sub = w.register(touch)
-    w.init()
     try:
         buf = w.create_buffer(64)
         shm = buf.shm
@@ -83,6 +83,31 @@ def test_submit_sub_accepts_host_tensor():
             assert bytes(shm_buf[:4]) == b"\x2a\x00\x00\x00"
     finally:
         w.close()
+
+
+@pytest.mark.parametrize("entry", ["mpi_sub_rejects_device_tensor", "mpi_sub_accepts_host_tensor"])
+def test_mpi_sub_checks_physical_access_before_dispatch(entry):
+    from simpler.mpi_direct_supervisor import run_supervisor  # noqa: PLC0415
+    from simpler.mpi_direct_topology import MpiDirectTopology  # noqa: PLC0415
+
+    pytest.importorskip("mpi4py")
+    launcher = shutil.which("mpirun") or shutil.which("mpiexec")
+    if not launcher:
+        return pytest.skip("requires MPI launcher")
+    topology = MpiDirectTopology.local("a2a3sim", device_ids=[], num_sub_workers=1)
+    reports = {}
+    assert (
+        run_supervisor(
+            topology,
+            f"tests.ut.py.test_worker.test_endpoint_capability:{entry}",
+            controller_entry="app",
+            mpirun_path=launcher,
+            python_executable=sys.executable,
+            cleanup_reports=reports,
+        )
+        == 0
+    )
+    assert set(reports) == {0, 1}
 
 
 def test_sub_worker_materialization_refuses_a_device_tensor():

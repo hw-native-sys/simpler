@@ -7,6 +7,8 @@
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
 # ruff: noqa: PLC0415 -- bootstrap tests import optional native dependencies at point of use
+import dataclasses
+import json
 import socket
 import struct
 import sys
@@ -22,6 +24,7 @@ import pytest
 from simpler import mpi_direct_runtime as runtime
 from simpler import mpi_direct_supervisor as supervisor
 from simpler.mpi_direct_topology import MpiDirectTopology
+from simpler.startup_preparation import NodeStartupHook
 
 
 def topology():
@@ -192,7 +195,7 @@ def test_executor_forwards_bootstrap_registry_and_completion(monkeypatch):
         captured["kwargs"] = kwargs
 
     monkeypatch.setitem(sys.modules, "simpler.remote_l3_session", SimpleNamespace(_run_command_loop=loop))
-    monkeypatch.setattr(runtime, "_ExecutorFrameSocket", lambda *args: SimpleNamespace(close=Mock()))
+    monkeypatch.setattr(runtime, "_ExecutorFrameChannel", lambda *args, **kwargs: SimpleNamespace(close=Mock()))
     inner, dispatch = {"inner": 1}, {"dispatch": 1}
     assert (
         runtime._run_executor(
@@ -210,6 +213,7 @@ def test_controller_worker_installs_initial_registry(monkeypatch):
     from simpler import worker as worker_mod
 
     context = object.__new__(runtime.MpiDirectControllerContext)
+    context.topology = SimpleNamespace(controller_level=4, endpoint_owners=())
     context._startup_record = {"parameters": {"x": 1}, "inner_l3_worker": []}
     context.startup_registry = {}
     context.attach = Mock()
@@ -312,6 +316,130 @@ def test_rank_failure_waits_for_peer_cleanup(mode):
     assert len(errors) == 1 and "hook failure" in str(errors[0])
 
 
+def test_startup_deadline_drains_ready_and_late_ranks_without_reopening_admission(monkeypatch):
+    topo = replace(topology(), startup_timeout_s=60, session_timeout_s=5)
+    now = [10.0]
+    token = "gate-token"
+    bootstrap = Mock(inbox=[{"token": token, "rank": 1, "state": "bootstrap"}])
+    ready = Mock(inbox=[{"token": token, "rank": 0, "state": "ready"}])
+    late = Mock(inbox=[{"token": token, "rank": 1, "state": "ready"}])
+    admitted = []
+    received_acks = []
+    accepted = iter([bootstrap, ready, None, late])
+
+    def accept():
+        peer = next(accepted)
+        if peer is None:
+            now[0] += topo.startup_timeout_s
+            raise socket.timeout()
+        return peer, None
+
+    def send(peer, msg):
+        if msg["state"] == "bootstrap":
+            assert peer is bootstrap
+            return
+        admitted.append(msg["state"])
+        assert msg["cleanup_timeout_s"] == topo.session_timeout_s
+        peer.inbox.append({"token": token, "state": "cleaned"})
+
+    def receive(peer, _deadline):
+        message = peer.inbox.pop(0)
+        if message["state"] == "cleaned":
+            received_acks.append(peer)
+        return message
+
+    monkeypatch.setattr(supervisor, "time", SimpleNamespace(monotonic=lambda: now[0]))
+    monkeypatch.setattr(supervisor, "_gate_send", send)
+    monkeypatch.setattr(supervisor, "_gate_recv", receive)
+    monkeypatch.setattr(supervisor, "send_startup", Mock())
+    with pytest.raises(TimeoutError, match=r"ready=\[0\], missing=\[1\], bootstrapped=\[1\]"):
+        supervisor._startup_gate(topo, token, Mock(accept=accept), Mock(poll=lambda: None), {})
+    assert admitted == ["failed", "failed"]
+    assert received_acks == [ready, late]
+    ready.close.assert_called_once()
+    late.close.assert_called_once()
+
+
+def _hold_startup_window(context):
+    from multiprocessing.shared_memory import SharedMemory  # noqa: PLC0415
+
+    window = SharedMemory(create=True, size=32)
+    with socket.create_connection(("127.0.0.1", context.parameters["port"]), timeout=30) as peer:
+        peer.sendall(window.name.encode() + b"\n")
+        assert peer.recv(1) == b"R"
+
+    def close():
+        window.close()
+        window.unlink()
+
+    return SimpleNamespace(close=close)
+
+
+def test_real_mpi_deadline_preserves_cleanup_of_ready_and_bootstrapped_ranks(monkeypatch):
+    import os  # noqa: PLC0415
+    import select  # noqa: PLC0415
+    import shutil  # noqa: PLC0415
+    from multiprocessing.shared_memory import SharedMemory  # noqa: PLC0415
+
+    launcher = shutil.which("mpirun") or shutil.which("mpiexec")
+    if launcher is None:
+        return pytest.skip("MPI launcher unavailable")
+    pytest.importorskip("mpi4py")
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join(sys.path))
+    spec = replace(topology(), startup_timeout_s=60, session_timeout_s=10)
+    reports = {}
+    ready = set()
+    allocated = []
+    receive, send = supervisor._gate_recv, supervisor._gate_send
+    with socket.socket() as hook:
+        hook.bind(("127.0.0.1", 0))
+        hook.listen(1)
+
+        def receive_ready(peer, deadline):
+            msg = receive(peer, deadline)
+            if msg.get("state") == "ready":
+                ready.add(msg["rank"])
+            return msg
+
+        # Advance only when rank 0 is waiting and rank 1's hook owns an actual POSIX window.
+        expired = False
+
+        def monotonic():
+            nonlocal expired
+            if not expired and 0 in ready and select.select([hook], [], [], 0)[0]:
+                expired = True
+            return time.monotonic() + (spec.startup_timeout_s if expired else 0)
+
+        def reject_and_release(peer, message):
+            send(peer, message)
+            if message["state"] == "failed" and not allocated:
+                with hook.accept()[0] as client:
+                    client.settimeout(10)
+                    name = client.makefile("rb").readline().strip().decode()
+                    assert name
+                    allocated.append(name)
+                    client.sendall(b"R")
+
+        monkeypatch.setattr(supervisor, "time", SimpleNamespace(monotonic=monotonic))
+        monkeypatch.setattr(supervisor, "_gate_recv", receive_ready)
+        monkeypatch.setattr(supervisor, "_gate_send", reject_and_release)
+        hook_record = {
+            "startup_hook": {
+                "import_path": "tests.ut.py.test_mpi_direct_bootstrap:_hold_startup_window",
+                "parameters": {"port": hook.getsockname()[1]},
+            }
+        }
+        with pytest.raises(TimeoutError, match=r"ready=\[0\], missing=\[1\], bootstrapped=\[0, 1\]"):
+            supervisor.run_supervisor(
+                spec, "unused:main", mpirun_path=launcher, startup_by_rank={1: hook_record}, cleanup_reports=reports
+            )
+    assert expired and ready == {0, 1} and len(allocated) == 1
+    assert set(reports) == {0, 1}
+    assert all(r.sequence == 2 and r.cleanup == "succeeded" and r.command == "not_observed" for r in reports.values())
+    with pytest.raises(FileNotFoundError):
+        SharedMemory(name=allocated[0])
+
+
 def test_executor_failstops_when_hook_storage_is_still_live(monkeypatch):
     import sys
 
@@ -320,7 +448,7 @@ def test_executor_failstops_when_hook_storage_is_still_live(monkeypatch):
     monkeypatch.setitem(
         sys.modules, "simpler.remote_l3_session", SimpleNamespace(_run_command_loop=lambda *a, **k: None)
     )
-    monkeypatch.setattr(runtime, "_ExecutorFrameSocket", lambda *args: SimpleNamespace(close=Mock()))
+    monkeypatch.setattr(runtime, "_ExecutorFrameChannel", lambda *args, **kwargs: SimpleNamespace(close=Mock()))
 
     def exit_rank(code):
         raise SystemExit(code)
@@ -339,8 +467,8 @@ def test_startup_codec_supports_local_launcher_file():
     assert decode_startup(encode_startup(record)) == record
 
 
-@pytest.mark.parametrize("fail_startup", [False, True])
-def test_real_mpi_bootstraps_packaged_controller_and_prefork_hooks(tmp_path, fail_startup):
+@pytest.mark.parametrize(("controller_entry", "fail_startup"), [("context", False), ("context", True), ("app", False)])
+def test_real_mpi_bootstraps_packaged_controller_and_prefork_hooks(tmp_path, controller_entry, fail_startup):
     import gzip
     import hashlib
     import io
@@ -352,7 +480,7 @@ def test_real_mpi_bootstraps_packaged_controller_and_prefork_hooks(tmp_path, fai
 
     mpirun = shutil.which("mpiexec") or shutil.which("mpirun")
     if not mpirun:
-        pytest.skip("MPI launcher unavailable")
+        return pytest.skip("MPI launcher unavailable")
     assert mpirun is not None
     pytest.importorskip("mpi4py")
     prefix = "direct_bootstrap_artifact"
@@ -361,7 +489,7 @@ def test_real_mpi_bootstraps_packaged_controller_and_prefork_hooks(tmp_path, fai
         import pathlib
         import time
         from simpler.task_interface import TaskArgs
-        from simpler.worker import RemoteCallable
+        from simpler.worker import RemoteCallable, Worker
         class State:
             def __init__(self, context):
                 self.context = context
@@ -390,11 +518,18 @@ def test_real_mpi_bootstraps_packaged_controller_and_prefork_hooks(tmp_path, fai
             handle = worker.register(RemoteCallable('direct_bootstrap_artifact.entry:orch'),
                                      workers=[spec.worker_id for spec in context.topology.executors])
             worker.init()
+            dispatch(worker, handle, [spec.worker_id for spec in context.topology.executors])
+        def app():
+            worker = Worker.current()
+            assert worker is Worker.current()
+            handle = worker.register(RemoteCallable('direct_bootstrap_artifact.entry:orch'), workers=[0, 1])
+            dispatch(worker, handle, [0, 1])
+        def dispatch(worker, handle, worker_ids):
             def parent(orch, _args, config):
-                for spec in context.topology.executors:
+                for worker_id in worker_ids:
                     args = TaskArgs()
                     args.add_scalar(42)
-                    orch.submit_next_level(handle, args, config, worker=spec.worker_id)
+                    orch.submit_next_level(handle, args, config, worker=worker_id)
             worker.run(parent)
     """).encode()
         + b"\n# "
@@ -439,7 +574,8 @@ def test_real_mpi_bootstraps_packaged_controller_and_prefork_hooks(tmp_path, fai
     def run():
         return supervisor.run_supervisor(
             str(topology_path),
-            prefix + ".entry:main",
+            prefix + (".entry:app" if controller_entry == "app" else ".entry:main"),
+            controller_entry=controller_entry,
             mpirun_path=mpirun,
             startup_by_rank=records,
             cleanup_reports=reports,
@@ -448,10 +584,11 @@ def test_real_mpi_bootstraps_packaged_controller_and_prefork_hooks(tmp_path, fai
     if fail_startup:
         with pytest.raises(RuntimeError, match="rank 1.*task_completed must be callable"):
             run()
+        assert all(report.command == "not_observed" for report in reports.values())
     else:
         assert run() == 0
-        assert set(reports) == {0, 1, 2}
-        assert all(report.sequence == 2 and report.cleanup == "succeeded" for report in reports.values())
+    assert set(reports) == {0, 1, 2}
+    assert all(report.sequence == 2 and report.cleanup == "succeeded" for report in reports.values())
     assert all((tmp_path / str(rank)).read_text() == "closed" for rank in (1, 2))
 
 
@@ -481,6 +618,7 @@ def test_controller_registry_uses_requested_worker_descriptor_context(monkeypatc
     from simpler import worker as worker_mod
 
     context = object.__new__(runtime.MpiDirectControllerContext)
+    context.topology = SimpleNamespace(controller_level=4, endpoint_owners=())
     context._startup_record = {"inner_l3_worker": [], **stale_context}
     context.attach = Mock()
     worker = object()
@@ -493,3 +631,44 @@ def test_controller_registry_uses_requested_worker_descriptor_context(monkeypatc
     assert captured[0]["platform"] == "a2a3sim"
     assert captured[0]["runtime"] == "host_build_graph"
     assert context._startup_record == {"inner_l3_worker": [], **stale_context}
+
+
+def test_hook_is_frozen_and_snapshots_nested_json():
+    parameters = {"nested": {"devices": [1, 2]}, "optional": None}
+    hook = NodeStartupHook("user_module:Factory.prepare", parameters)
+    parameters["nested"]["devices"].append(3)
+    expected = {
+        "import_path": "user_module:Factory.prepare",
+        "parameters": {"nested": {"devices": [1, 2]}, "optional": None},
+    }
+    assert json.loads(json.dumps(hook.to_manifest())) == expected
+    exported = hook.to_manifest()
+    exported["parameters"]["nested"]["devices"].clear()
+    assert hook.to_manifest() == expected
+    with pytest.raises(dataclasses.FrozenInstanceError):
+        hook.import_path = "other:prepare"
+
+
+@pytest.mark.parametrize(
+    "target", ["", "module", "module:", ":prepare", "a/b:prepare", "a:1bad", "a:<locals>.f", "a::f"]
+)
+def test_hook_rejects_non_import_paths(target):
+    with pytest.raises(ValueError, match="import"):
+        NodeStartupHook(target)
+
+
+@pytest.mark.parametrize(
+    "parameters",
+    [
+        None,
+        [],
+        {1: "bad"},
+        {"value": float("nan")},
+        {"value": float("inf")},
+        {"nested": {"bad": object()}},
+        {"tuple": (1, 2)},
+    ],
+)
+def test_hook_rejects_non_json_object_or_nonfinite_parameters(parameters):
+    with pytest.raises((TypeError, ValueError), match="JSON|json|parameter|finite"):
+        NodeStartupHook("user_module:prepare", parameters)

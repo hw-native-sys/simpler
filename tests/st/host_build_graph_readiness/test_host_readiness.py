@@ -21,7 +21,7 @@ from simpler.task_interface import CallConfig, ChipWorker, DataType, TaskArgs, T
 from simpler.worker import Worker
 
 from simpler_setup.runtime_builder import RuntimeBuilder
-from simpler_setup.scene_test import compile_chip_callable_spec, l3_compile_cache_key
+from simpler_setup.scene_test import compile_chip_callable_spec, l3_compile_cache_key, scene_level
 
 _HERE = Path(__file__).resolve().parent
 _SIZE = 128 * 128
@@ -73,6 +73,7 @@ def _args(worker, source, control, output, host_control, mode, offset=0.0):
         pytest.param(True, "source", id="get-set-source"),
     ],
 )
+@scene_level(2)
 def test_completed_producer_supplies_native_host_access(st_platform, st_device_ids, storage, write_control):
     with ExitStack() as cleanup:
         worker = Worker(level=2, platform=st_platform, runtime=_RUNTIME, device_id=int(st_device_ids[0]))

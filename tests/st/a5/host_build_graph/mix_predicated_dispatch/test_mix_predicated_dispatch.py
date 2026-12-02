@@ -50,6 +50,7 @@ from simpler.worker import Worker
 from simpler_setup.elf_parser import extract_text_section
 from simpler_setup.kernel_compiler import KernelCompiler
 from simpler_setup.pto_isa import ensure_pto_isa_root
+from simpler_setup.scene_test import scene_level
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 RUNTIME = "host_build_graph"
@@ -139,6 +140,7 @@ def _build_callable(platform: str) -> ChipCallable:
 @pytest.mark.runtime(RUNTIME)
 @pytest.mark.parametrize("mask,blocks", _refused_shape_params())
 @pytest.mark.parametrize("gate", (pytest.param(0), pytest.param(1, marks=[_ONBOARD_ONLY, _A5_MANUAL])))
+@scene_level(2)
 def test_predicated_cooperative_task_is_refused(st_platform, st_device_ids, mask, blocks, gate, capfd, drain_host_log):
     """Mix and pure multi-block shapes are refused for either gate value.
 

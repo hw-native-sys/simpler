@@ -26,10 +26,12 @@ from __future__ import annotations
 import argparse
 import os
 import sys
+from pathlib import Path
 
 os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
 
 import torch  # noqa: E402
+from simpler.mpi_direct_topology import MpiDirectTopology
 from simpler.task_interface import (  # noqa: E402
     ArgDirection,
     CallConfig,
@@ -43,6 +45,7 @@ from simpler.task_interface import (  # noqa: E402
 )
 from simpler.worker import Worker  # noqa: E402
 
+from examples.workers.mpi_chip_application import TorchHostBuffers, run_chip_application
 from simpler_setup.elf_parser import extract_text_section  # noqa: E402
 from simpler_setup.kernel_compiler import KernelCompiler  # noqa: E402
 from simpler_setup.pto_isa import ensure_pto_isa_root  # noqa: E402
@@ -109,9 +112,9 @@ def expected_output(nranks: int) -> list[float]:
     return [float(nranks * i + 100 * nranks * (nranks - 1) // 2) for i in range(ALLREDUCE_COUNT)]
 
 
-def run(device_ids: list[int], platform: str = "a2a3") -> int:
-    """Core logic — callable from both CLI and pytest."""
-    nranks = len(device_ids)
+def application() -> int:
+    chip_image, platform, count = sys.argv[1:]
+    nranks = int(count)
     if not (2 <= nranks <= K_MAX_SUPPORTED_RANKS):
         raise ValueError(f"allreduce needs between 2 and {K_MAX_SUPPORTED_RANKS} devices, got {nranks}")
 
@@ -120,29 +123,20 @@ def run(device_ids: list[int], platform: str = "a2a3") -> int:
     scratch_nbytes = float_elems * DTYPE_NBYTES + signal_tail_nbytes
     window_size = max(scratch_nbytes, 4 * 1024)
 
-    print(f"[allreduce] platform={platform} devices={device_ids} nranks={nranks}")
+    print(f"[allreduce] platform={platform} nranks={nranks}")
 
     host_inputs = [
-        torch.tensor([i + rank * 100 for i in range(ALLREDUCE_COUNT)], dtype=torch.float32).share_memory_()
-        for rank in range(nranks)
+        torch.tensor([i + rank * 100 for i in range(ALLREDUCE_COUNT)], dtype=torch.float32) for rank in range(nranks)
     ]
-    host_outputs = [torch.zeros(ALLREDUCE_COUNT, dtype=torch.float32).share_memory_() for _ in range(nranks)]
+    host_outputs = [torch.zeros(ALLREDUCE_COUNT, dtype=torch.float32) for _ in range(nranks)]
 
-    print("[allreduce] compiling onephase kernel...")
-    chip_callable = build_chip_callable(platform)
+    chip_callable = ChipCallable.from_bytes(Path(chip_image).read_bytes())
 
-    worker = Worker(
-        level=3,
-        platform=platform,
-        runtime="tensormap_and_ringbuffer",
-        device_ids=device_ids,
-        num_sub_workers=0,
-    )
+    worker = Worker.current()
+    host_buffers = TorchHostBuffers(worker)
     chip_handle = worker.register(chip_callable)
 
     try:
-        print("[allreduce] init worker...")
-        worker.init()
 
         def orch_fn(orch, _args, cfg):
             with orch.allocate_domain(
@@ -156,11 +150,11 @@ def run(device_ids: list[int], platform: str = "a2a3") -> int:
                     domain = handle[i]
                     chip_args = TaskArgs()
                     chip_args.add_tensor(
-                        worker.make_tensor_arg(host_inputs[i], shapes=(ALLREDUCE_COUNT,), dtype=_F32),
+                        host_buffers.argument(host_inputs[i]),
                         TensorArgType.INPUT,
                     )
                     chip_args.add_tensor(
-                        worker.make_tensor_arg(host_outputs[i], shapes=(ALLREDUCE_COUNT,), dtype=_F32),
+                        host_buffers.argument(host_outputs[i]),
                         TensorArgType.OUTPUT_EXISTING,
                     )
                     chip_args.add_tensor(
@@ -173,6 +167,7 @@ def run(device_ids: list[int], platform: str = "a2a3") -> int:
 
         print(f"[allreduce] running {nranks}-chip allreduce DAG...")
         worker.run(orch_fn, args=None, config=CallConfig())
+        host_buffers.copy_back(host_outputs)
 
         expected = torch.tensor(expected_output(nranks), dtype=torch.float32)
         ok = True
@@ -188,7 +183,17 @@ def run(device_ids: list[int], platform: str = "a2a3") -> int:
         print("[allreduce] all ranks matched golden ✅")
         return 0
     finally:
-        worker.close()
+        host_buffers.close()
+
+
+def run(device_ids: list[int], platform: str = "a2a3") -> int:
+    topology = MpiDirectTopology.local(platform, device_ids=device_ids)
+    return run_chip_application(
+        topology,
+        "examples.workers.l3.allreduce.main:application",
+        build_chip_callable(platform),
+        app_args=(platform, str(len(device_ids))),
+    )
 
 
 def main() -> int:

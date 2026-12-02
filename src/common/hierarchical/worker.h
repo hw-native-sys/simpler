@@ -14,17 +14,8 @@
  *
  * Worker is the implementation of one level in the hierarchy (L3, L4, …).
  * It contains the full scheduling engine (TensorMap, Allocator, Scope,
- * Orchestrator, Scheduler) and a set of sub-workers (each a forked Python
- * child reachable via a shared-memory mailbox) it dispatches to.
- *
- * Public surface:
- *   - add_worker(type, mailbox)    — register a sub-worker (before init).
- *                                    `mailbox` is a MAP_SHARED region whose
- *                                    byte extent the caller passes with it;
- *                                    the real worker
- *                                    (a `ChipWorker` for NEXT_LEVEL, a
- *                                    Python callable for SUB) lives in
- *                                    the forked child.
+ * Orchestrator, Scheduler) and dispatches to child MPI ranks.
+ * Register NEXT_LEVEL and SUB routes before initialization.
  *   - init() / close()             — lifecycle
  *   - get_orchestrator()           — accessor used by the Python facade
  *                                    (scope_begin / drain / scope_end live
@@ -33,10 +24,8 @@
  * Worker holds no submit / scope / drain / active-task bookkeeping — those
  * concepts belong to Orchestrator.
  *
- * Construction is separated from `init()` so Python callers can mmap the
- * HeapRing in the parent process *before* forking children (children see the
- * MAP_SHARED region at the same virtual address). Start the scheduler and
- * WorkerThreads with `init()` only after forks have happened.
+ * Construction maps the heap rings. Register the endpoints for this rank
+ * before `init()` starts the scheduler and WorkerThreads.
  */
 
 #pragma once
@@ -57,61 +46,36 @@
 
 class Worker {
 public:
-    // Construct a Worker for hierarchy `level`. `heap_ring_size` is the
-    // MAP_SHARED|MAP_ANONYMOUS region handed out by the Orchestrator for
-    // auto-allocated OUTPUT tensors and `orch.alloc()` buffers.
-    //
-    // The heap is mmap'd here (before any fork) so forked child workers
-    // inherit the same mapping. Thread-hostile hygiene (setenv of
-    // OMP/MKL/BLIS/OPENBLAS thread-count knobs and the pthread_atfork
-    // installation) also runs in the ctor, still in the parent, before
-    // child forks.
+    // Map the intermediate storage used by auto-allocated outputs and orch.alloc().
+    // Named heap fds let colocated ranks import slices with the same canonical identity.
     explicit Worker(int32_t level, uint64_t heap_ring_size = DEFAULT_HEAP_RING_SIZE);
-    Worker(int32_t level, uint64_t heap_ring_size, const std::vector<int> &heap_fds);
+    Worker(
+        int32_t level, uint64_t heap_ring_size, const std::vector<int> &heap_fds,
+        const std::vector<std::string> &heap_names = {}
+    );
     std::vector<int> shared_heap_fds() const { return allocator_.shared_fds(); }
     ~Worker();
-
-    // The native mapping remains valid through endpoint and scheduler teardown,
-    // independently of the caller's descriptor and Python mapping lifetime.
-    void *map_mailbox(int fd, size_t bytes);
 
     Worker(const Worker &) = delete;
     Worker &operator=(const Worker &) = delete;
 
-    // Register a sub-worker before calling init(). `mailbox` is a MAP_SHARED
-    // region of `mailbox_bytes` bytes, which must hold the
-    // `mailbox_size(granted_sets)` the grant implies — an undersized
-    // registration is refused here rather than when the endpoint writes its
-    // entry table. The real worker (a `ChipWorker` for NEXT_LEVEL, a Python
-    // callable for SUB) lives in the forked child and consumes the mailbox via
-    // the Python child loop.
-    // `child_pid` is the forked child servicing `mailbox`, or -1 when the
-    // caller owns no waitable child.
-    void
-    add_worker(WorkerType type, void *mailbox, size_t mailbox_bytes, int child_pid = -1, uint32_t granted_sets = 1);
-    void add_next_level_worker(
-        int32_t worker_id, void *mailbox, size_t mailbox_bytes, int child_pid = -1, uint32_t granted_sets = 1
-    );
-
     // Register a REMOTE_L3 endpoint only after its session runner completed
     // prestart and reported HELLO READY on the command lane.
-    void add_remote_l3_socket(
-        int32_t worker_id, uint64_t session_id, const std::string &transport_name, const std::string &host,
-        uint16_t port, const std::string &health_host, uint16_t health_port, double attach_timeout_s,
-        double runtime_timeout_s
-    );
-    void add_mpi_group_mailbox(
-        const std::vector<int32_t> &worker_ids, const std::vector<uint64_t> &session_ids, void *mailbox,
-        size_t mailbox_bytes, int mpirun_pid, double runtime_timeout_s
-    );
-    void add_remote_l3_mpi(
+    remote_l3::HelloPayload add_remote_l3_mpi(
         int32_t worker_id, uint64_t session_id, const std::string &transport_name,
-        const std::shared_ptr<class MpiDirectTransportHub> &hub, double attach_timeout_s, double runtime_timeout_s
+        const std::shared_ptr<class MpiDirectTransportHub> &hub, double attach_timeout_s, double runtime_timeout_s,
+        int32_t remote_worker_level = 3
     );
 
-    // Start the scheduler thread. Must be called AFTER the parent has forked
-    // any child workers — init() spins up threads in the parent that would
-    // otherwise be accidentally inherited across fork.
+    void add_mpi_sub_worker(
+        int32_t worker_id, uint64_t session_id, const std::shared_ptr<MpiDirectTransportHub> &hub,
+        double startup_timeout_s, double runtime_timeout_s
+    );
+    void control_sub(int32_t worker_id, remote_l3::ControlName control, const std::vector<uint8_t> &payload) {
+        manager_.control_sub(worker_id, control, payload);
+    }
+
+    // Start the scheduler after the MPI endpoints have completed their handshake.
     void init();
 
     void configure_pipeline_depth(
@@ -132,31 +96,6 @@ public:
     // used by the Python facade at end of _start_hierarchical).
     void control_prepare(int worker_id, const uint8_t *digest) { manager_.control_prepare(worker_id, digest); }
 
-    // Drive a single chip child through one CommDomain alloc / release.  The
-    // Python orch facade is expected to call this on every participating chip
-    // in parallel (one thread per chip) so the child-side `file_barrier` can
-    // converge.  Blocks per-chip until CONTROL_DONE; raises on child error.
-    void control_alloc_domain(int worker_id, const std::string &request_shm_name, const std::string &reply_shm_name) {
-        manager_.control_alloc_domain(worker_id, request_shm_name.c_str(), reply_shm_name.c_str());
-    }
-    void control_release_domain(int worker_id, const std::string &request_shm_name) {
-        manager_.control_release_domain(worker_id, request_shm_name.c_str());
-    }
-    void control_comm_init(int worker_id, const std::string &request_shm_name) {
-        manager_.control_comm_init(worker_id, request_shm_name.c_str());
-    }
-
-    ControlResult
-    control_digest_only(WorkerType type, int worker_id, uint64_t sub_cmd, const uint8_t *digest, double timeout_s) {
-        return manager_.control_digest_only(type, worker_id, sub_cmd, digest, timeout_s);
-    }
-    std::vector<uint8_t> control_payload(
-        WorkerType type, int worker_id, uint64_t sub_cmd, const void *payload, size_t payload_size, double timeout_s,
-        bool retiring = false
-    ) {
-        return manager_.control_payload(type, worker_id, sub_cmd, payload, payload_size, timeout_s, retiring);
-    }
-    void check_control_payloads_retired() { manager_.check_control_payloads_retired(); }
     ControlResult remote_prepare_register(
         int worker_id, remote_l3::RemoteRegistryTarget target_registry, CallableKind callable_kind, const void *payload,
         size_t payload_size, const uint8_t *digest
@@ -204,68 +143,21 @@ public:
         return manager_.control_remote_import(importer_worker_id, export_desc, requested_access_flags);
     }
     void remote_release_import(const RemoteBufferHandle &handle) { manager_.control_remote_release_import(handle); }
-    std::vector<uint8_t> remote_domain_control(
-        int worker_id, remote_l3::ControlName control_name, const std::vector<uint8_t> &command_bytes,
-        bool group_target = false
+    std::vector<uint8_t> remote_resource_control(
+        int worker_id, remote_l3::ControlName control_name, const std::vector<uint8_t> &command_bytes
     ) {
-        return manager_.control_remote_domain(worker_id, control_name, command_bytes, group_target);
+        return manager_.control_remote_resource(worker_id, control_name, command_bytes);
     }
 
-    // Device memory on a next-level worker. The Worker is the sole owner of buffer lifecycle; the
-    // Python Orchestrator's malloc/free/copy are thin wrappers that route back here. Each resolves
-    // the target worker thread and forwards to its control-plane op (CTRL_MALLOC / FREE / COPY).
-    uint64_t malloc(int worker_id, size_t size) {
-        auto *wt = manager_.get_worker_by_id(WorkerType::NEXT_LEVEL, worker_id);
-        if (!wt) throw std::runtime_error("Worker::malloc: invalid worker_id");
-        return wt->control_malloc(size);
-    }
-    void free(int worker_id, uint64_t ptr) {
-        auto *wt = manager_.get_worker_by_id(WorkerType::NEXT_LEVEL, worker_id);
-        if (!wt) throw std::runtime_error("Worker::free: invalid worker_id");
-        wt->control_free(ptr);
-    }
-    // Both ends of a copy are handles: the child resolves each descriptor through its
-    // ImportRegistry, so neither side is described by an address the parent minted. `span` says
-    // which byte range of each backing the copy covers, so a partial update names the whole
-    // allocation and an offset into it rather than an address part-way in.
-    void copy_to(int worker_id, const BufferDescriptor &dst, const BufferDescriptor &src, const CopySpan &span) {
-        auto *wt = manager_.get_worker_by_id(WorkerType::NEXT_LEVEL, worker_id);
-        if (!wt) throw std::runtime_error("Worker::copy_to: invalid worker_id");
-        wt->control_copy_to(dst, src, span);
-    }
-    void copy_from(int worker_id, const BufferDescriptor &dst, const BufferDescriptor &src, const CopySpan &span) {
-        auto *wt = manager_.get_worker_by_id(WorkerType::NEXT_LEVEL, worker_id);
-        if (!wt) throw std::runtime_error("Worker::copy_from: invalid worker_id");
-        wt->control_copy_from(dst, src, span);
-    }
-
-    // Broadcast CTRL_REGISTER / CTRL_UNREGISTER for a ChipCallable digest to
-    // every NEXT_LEVEL child in parallel. `blob_ptr`/`blob_size` describe
-    // the contiguous ChipCallable bytes (see PyChipCallable::buffer_ptr /
-    // buffer_size). Register returns per-child status so the facade can
-    // reverse only confirmed installs; unregister remains best-effort.
-    std::vector<ControlResult> broadcast_register_all(uint64_t blob_ptr, uint64_t blob_size, const uint8_t *digest) {
-        return manager_.broadcast_register_all(
-            reinterpret_cast<const void *>(blob_ptr), static_cast<size_t>(blob_size), digest
-        );
-    }
-    std::vector<std::string> broadcast_unregister_all(const uint8_t *digest) {
-        return manager_.broadcast_unregister_all(digest);
-    }
-    std::vector<ControlResult> broadcast_control_all(
-        WorkerType type, uint64_t sub_cmd, const void *payload, size_t payload_size, const uint8_t *digest,
-        double timeout_s
-    ) {
-        return manager_.broadcast_control_all(type, sub_cmd, payload, payload_size, digest, timeout_s);
+    MpiChipSnapshot chip_snapshot(int32_t worker_id) {
+        auto *worker = manager_.get_worker_by_id(WorkerType::NEXT_LEVEL, worker_id);
+        if (!worker) throw std::out_of_range("unknown chip endpoint");
+        return worker->chip_snapshot();
     }
 
 private:
     int32_t level_;
     bool initialized_{false};
-
-    struct MailboxMapping;
-    // Destroyed after every component that can access a mailbox.
-    std::vector<std::unique_ptr<MailboxMapping>> mailbox_mappings_;
 
     // --- Scheduling engine components ---
     // Per-task slot state lives inside `allocator_` (Ring) — Orchestrator

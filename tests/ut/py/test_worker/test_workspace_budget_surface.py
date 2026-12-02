@@ -94,16 +94,18 @@ def test_a_worker_owning_chip_children_refuses_the_budget_before_any_resource():
     """A chip child owns its own ChipWorker, and this process cannot ask that
     child whether its workspace still has a drainable consumer before it
     broadcasts shutdown and reaps it. Without that question the guard does not
-    exist on this route, so the request fails instead of running unprotected —
-    and it fails before a mailbox, a pre-fork worker or a fork exists."""
+    exist on this route, so the request fails instead of running unprotected and the parent refuses it before
+    allocating startup resources."""
     from simpler.worker import Worker
 
     worker = Worker(3, device_ids=[0], num_sub_workers=0, **_COMMON, workspace_budget_bytes=1 << 20)
-    with pytest.raises(ValueError, match="only supported on a same-process level-2 Worker"):
+    from tests.ut.py.mpi_worker_topology import bind_region_ranks
+
+    bind_region_ranks(worker, [0])
+    with pytest.raises(ValueError, match="requires a same-process level-2 Worker"):
         worker._init_hierarchical()
     # Refused before it could allocate any startup resource.
-    assert worker._chip_shms == []
-    assert worker._sub_shms == []
+    assert not worker._named_heap_backings
     assert worker._worker is None
 
 
@@ -147,24 +149,24 @@ def test_a_context_that_published_no_block_is_exempt_on_that_fact_alone():
     worker._check_workspace_live()
 
 
-def test_the_guard_is_driven_alone_before_the_buffer_cleanup_batch():
-    """`CleanupJournal.drive` attempts every matching entry even after one
-    fails, so the guard cannot share a batch with the owner-Buffer release: it
-    is registered and checked on its own, and its failure returns before that
-    batch exists."""
-    import inspect
+@pytest.mark.parametrize("startup_abort", (False, True))
+def test_workspace_refusal_keeps_owner_buffers_until_teardown_retry(monkeypatch, startup_abort):
+    from unittest.mock import Mock
 
-    from simpler.worker import Worker
+    worker = _l2(workspace_budget_bytes=1 << 20)
+    chip = Mock()
+    chip.workspace_report.return_value = _available(live_blocked=1)
+    worker._chip_worker = chip
+    release = Mock(wraps=worker._release_all_buffers)
+    monkeypatch.setattr(worker, "_release_all_buffers", release)
 
-    source = inspect.getsource(Worker._teardown_worker_tree)
-    gate = source.index("workspace live-consumer gate")
-    batch = source.index("pre_transport_keys: set[")
-    assert gate < batch, "the workspace guard must be driven before the pre-transport batch is built"
-    # Its own single-entry drive, and a raise on both paths: the startup-abort
-    # exemption is a fact about ownership, not about which path is running.
-    gate_drive = source.index('drive({("native", "workspace live-consumer gate")})')
-    assert gate_drive < batch
-    assert "raise gate_err" in source[gate_drive:batch]
+    with pytest.raises(RuntimeError, match="still hold workspace"):
+        worker._teardown_worker_tree(startup_abort=startup_abort)
+    release.assert_not_called()
+
+    chip.workspace_report.return_value = _available(live_blocked=0)
+    worker._teardown_worker_tree(startup_abort=startup_abort)
+    release.assert_called_once_with()
 
 
 def _l2_with_recording_chip(monkeypatch, **extra):
@@ -201,7 +203,7 @@ def _l2_with_recording_chip(monkeypatch, **extra):
         worker_mod, "_initialize_chip_runtime", lambda chip, device, bins, **options: chip.init(device, bins, **options)
     )
     monkeypatch.setattr(rb_mod, "RuntimeBuilder", _FakeBuilder)
-    worker = worker_mod.Worker(2, device_id=0, **_COMMON, **extra)
+    worker = worker_mod.Worker(2, _mpi_job_rank=True, device_id=0, **_COMMON, **extra)
     worker._init_level2()
     return seen
 

@@ -44,6 +44,7 @@ from simpler.worker import Worker
 from simpler_setup.elf_parser import extract_text_section
 from simpler_setup.kernel_compiler import KernelCompiler
 from simpler_setup.pto_isa import ensure_pto_isa_root
+from simpler_setup.scene_test import scene_level
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 RUNTIME = "host_build_graph"
@@ -102,6 +103,7 @@ def _run(worker, handle, sync_start, block_num=TOO_WIDE):
 @pytest.mark.platforms(["a5sim", "a5"])
 @pytest.mark.device_count(1)
 @pytest.mark.runtime(RUNTIME)
+@scene_level(2)
 def test_cohort_wider_than_the_machine_is_refused(st_platform, st_device_ids, capfd, drain_host_log):
     """The refusal comes from orchestration, at submit, naming the limit.
 
@@ -132,6 +134,7 @@ def test_cohort_wider_than_the_machine_is_refused(st_platform, st_device_ids, ca
 @pytest.mark.platforms(["a5"])
 @pytest.mark.device_count(1)
 @pytest.mark.runtime(RUNTIME)
+@scene_level(2)
 def test_ordinary_task_that_wide_runs_in_waves(st_platform, st_device_ids):
     """The same width, without sync-start, is routine rather than a refusal.
 
@@ -156,6 +159,7 @@ def test_ordinary_task_that_wide_runs_in_waves(st_platform, st_device_ids):
 @pytest.mark.device_count(1)
 @pytest.mark.runtime(RUNTIME)
 @pytest.mark.manual(["a5"])
+@scene_level(2)
 def test_sync_start_on_a_single_block_is_dropped_not_refused(st_platform, st_device_ids):
     """One block asking for sync-start is an ordinary task, not an error.
 

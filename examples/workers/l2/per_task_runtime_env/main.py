@@ -33,6 +33,7 @@ Run:
 """
 
 import argparse
+import ctypes
 import os
 import sys
 from typing import Optional
@@ -40,6 +41,8 @@ from typing import Optional
 os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
 
 import torch  # noqa: E402
+from simpler.mpi_direct_supervisor import run_supervisor
+from simpler.mpi_direct_topology import MpiDirectTopology
 from simpler.task_interface import (
     ArgDirection,
     CallConfig,
@@ -182,28 +185,21 @@ def _run_one(worker: Worker, chip_handle, label: str, ring: Optional[dict]) -> N
     print(f"[per_task_runtime_env] '{label}' golden check PASSED")
 
 
+def controller(context) -> None:
+    worker = context.create_worker()
+    handle = worker.register(ChipCallable.from_bytes(context.startup_parameters["chip_image"]))
+    for label, ring in RING_CONFIGS:
+        _run_one(worker, handle, label, ring)
+
+
 def run(platform: str, device_id: int) -> int:
-    """Core logic — callable from both CLI and pytest."""
-    worker = Worker(
-        level=2,
-        platform=platform,
-        runtime="tensormap_and_ringbuffer",
-        device_id=device_id,
+    chip = build_chip_callable(platform)
+    image = ctypes.string_at(chip.buffer_ptr(), chip.buffer_size())
+    return run_supervisor(
+        MpiDirectTopology.local(platform, device_id=device_id),
+        "examples.workers.l2.per_task_runtime_env.main:controller",
+        startup_by_rank={0: {"parameters": {"chip_image": image}}},
     )
-
-    print(f"[per_task_runtime_env] compiling kernels for {platform}...")
-    chip_callable = build_chip_callable(platform)
-    chip_handle = worker.register(chip_callable)
-
-    print(f"[per_task_runtime_env] init worker (device={device_id})...")
-    worker.init()
-    try:
-        for label, ring in RING_CONFIGS:
-            _run_one(worker, chip_handle, label, ring)
-    finally:
-        worker.close()
-    print("[per_task_runtime_env] all ring configurations PASSED ✅")
-    return 0
 
 
 def main() -> int:

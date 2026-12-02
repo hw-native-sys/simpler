@@ -136,7 +136,7 @@ Maintainer/admin PR comment /run a3-network1
 | `ut-a5` | a5 self-hosted | SDK-only pytest and CTest run on the host. Device UT and CANN example smokes use the device queue. |
 | `st-onboard-a5` | a5 self-hosted | Default SDMA+URMA / RDMA=OFF build and `pytest examples tests/st --platform a5 --exclude-level 4 --device ...`, including SDMA and the active URMA regressions, then adaptive-parallel DFX feature smokes |
 | `st-framework-a5` | a5 self-hosted | `pytest examples tests/st --platform a5 --test-environment torch_npu --manual exclude --require-pto-isa --device ... --max-parallel 4 -p no:xdist` in one exclusive four-device task, then verify plan/JUnit |
-| `st-network1-onboard-a2a3` (Daily or `/run a3-network1`) | a pair of `a2a3pod` machines | `pytest examples tests/st --level 4 --platform a2a3 --device ... --max-parallel 1`, one L3 daemon on the peer |
+| `st-network1-onboard-a2a3` (Daily or `/run a3-network1`) | a pair of `a2a3pod` machines | `pytest examples tests/st --level 4 --platform a2a3 --device ... --max-parallel 1`, one static MPI world and reserved devices on both hosts |
 | `st-model-onboard-a5` | a5 self-hosted | Run the two-card EP2 DSpark K5 HBG smoke in Per-PR and the golden comparison in Daily. |
 | `st-model-onboard-a2a3` | a2a3 self-hosted | Qwen3-14B golden checks and DeepSeek V4 Flash smokes for both runtimes, selected with `--manual only` and scheduled across four devices, in parallel with `st-onboard-a2a3` in Per-PR |
 
@@ -282,7 +282,7 @@ Its body splits by what is per-run and what is per-pytest session:
 | Action | Called | What it does |
 | ------ | ------ | ------------ |
 | `network1-stage` | once | rsync this run's tree onto the peer and build it there |
-| `network1-run-pytest` | once | submit the peer daemon and local pytest through `task-submit`, then collect logs |
+| `network1-run-pytest` | once | reserve peer devices and run local pytest through `task-submit`, then collect logs |
 | `network1-teardown` | once, `if: always()` | remove the peer tree after both tasks end and logs are copied |
 
 Staging and the peer-side build are the job's whole cost, and every network1 test
@@ -294,17 +294,14 @@ declaration; `network1` is the runner topology, not a pytest selection marker.
 
 Network1 logs go to `output/network1-ci-<run>-<attempt>/pytest/` while the job is running.
 Parent-side `ASCEND_PROCESS_LOG_PATH` is split per pytest nodeid by
-`st_network1_logs`; peer-side daemon/device logs are grouped for the pytest session.
+`st_network1_logs`; peer-side MPI rank/device logs are grouped for the pytest session.
 The directory is uploaded only when the job did not pass, and on a best-effort
 basis: artifact-service failures are ignored so they cannot override the
 `network1` test result. Preserve relevant diagnostics in the inline job log as
 well when investigating a failure.
 
 Both hosts require `task-submit`; configured device lists alone do not reserve cards.
-The peer daemon starts in its own device task. Once its port opens, the local
-pytest starts in another device task. The daemon keeps its allocation while
-the local task queues and runs. A port already open before submission is treated
-as a stale listener and fails the job.
+Before requesting devices, the controller host compiles the vector, grouped vector, local-add and peer-TLOAD CHIP images for the selected platform and runtime. Each rank-0 workload reads its prepared images from the run directory. The peer reservation publishes a run-specific device environment atomically. Once it is visible, local pytest starts inside its own device task. The peer reservation remains active while the local task queues and runs. The runner checks both task IDs and collects logs before releasing the pair.
 
 The first workflow step records this job's start. Queue waiting can use the
 remaining 60-minute job, except for 90 seconds reserved for task cleanup and

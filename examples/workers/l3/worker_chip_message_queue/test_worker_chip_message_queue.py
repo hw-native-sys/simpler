@@ -16,13 +16,17 @@ from __future__ import annotations
 
 import os
 import struct
+import sys
+from pathlib import Path
 
 import pytest
+from simpler.mpi_direct_topology import MpiDirectTopology
 from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import CallConfig, ChipCallable, CoreCallable, TaskArgs
 from simpler.worker import Worker
 from simpler.worker_chip_message_queue import WorkerChipQueueOpcode
 
+from examples.workers.mpi_chip_application import run_chip_application
 from simpler_setup.elf_parser import extract_text_section
 from simpler_setup.kernel_compiler import KernelCompiler
 from simpler_setup.pto_isa import ensure_pto_isa_root
@@ -150,52 +154,51 @@ def _read_message_payload(queue, message) -> bytes:
     return bytes(output)
 
 
+def application() -> None:
+    worker = Worker.current()
+    handle = worker.register(ChipCallable.from_bytes(Path(sys.argv[1]).read_bytes()))
+    config = CallConfig()
+    config.aicpu_thread_num = 2
+
+    def orch(orch_handle, _args, cfg):
+        queue = orch_handle.create_worker_chip_queue(
+            worker_id=0,
+            depth=_QUEUE_DEPTH,
+            input_arena_bytes=_INPUT_ARENA_BYTES,
+            output_arena_bytes=_OUTPUT_ARENA_BYTES,
+        )
+
+        task_args = TaskArgs()
+        # Binding occupies TaskArgs scalars [0, 10).
+        for scalar in queue.chip_task_arg_scalars():
+            task_args.add_scalar(int(scalar))
+        orch_handle.submit_next_level(handle, task_args, cfg, worker=0)
+
+        payloads = _input_payloads()
+        expected_outputs = _expected_outputs()
+
+        for payload in payloads[:2]:
+            queue.input.enqueue(payload, nbytes=len(payload), timeout=_TIMEOUT_S)
+        _read_expected_outputs(queue, expected_outputs[:3])
+
+        for payload in payloads[2:]:
+            queue.input.enqueue(payload, nbytes=len(payload), timeout=_TIMEOUT_S)
+        queue.request_stop(timeout=_TIMEOUT_S)
+        _read_expected_outputs(queue, expected_outputs[3:])
+
+        queue.free()
+
+    worker.run(orch, args=None, config=config)
+
+
 def run_worker_chip_message_queue_example(platform: str, device_id: int) -> None:
-    chip_callable = _build_chip_callable(platform)
-    worker = Worker(
-        level=3,
-        device_ids=[int(device_id)],
-        num_sub_workers=0,
-        platform=platform,
-        runtime=_RUNTIME,
+    topology = MpiDirectTopology.local(platform, _RUNTIME, device_ids=[device_id])
+    rc = run_chip_application(
+        topology,
+        "examples.workers.l3.worker_chip_message_queue.test_worker_chip_message_queue:application",
+        _build_chip_callable(platform),
     )
-    handle = worker.register(chip_callable)
-    worker.init()
-    try:
-        config = CallConfig()
-        config.aicpu_thread_num = 2
-
-        def orch(orch_handle, _args, cfg):
-            queue = orch_handle.create_worker_chip_queue(
-                worker_id=0,
-                depth=_QUEUE_DEPTH,
-                input_arena_bytes=_INPUT_ARENA_BYTES,
-                output_arena_bytes=_OUTPUT_ARENA_BYTES,
-            )
-
-            task_args = TaskArgs()
-            # Binding occupies TaskArgs scalars [0, 10).
-            for scalar in queue.chip_task_arg_scalars():
-                task_args.add_scalar(int(scalar))
-            orch_handle.submit_next_level(handle, task_args, cfg, worker=0)
-
-            payloads = _input_payloads()
-            expected_outputs = _expected_outputs()
-
-            for payload in payloads[:2]:
-                queue.input.enqueue(payload, nbytes=len(payload), timeout=_TIMEOUT_S)
-            _read_expected_outputs(queue, expected_outputs[:3])
-
-            for payload in payloads[2:]:
-                queue.input.enqueue(payload, nbytes=len(payload), timeout=_TIMEOUT_S)
-            queue.request_stop(timeout=_TIMEOUT_S)
-            _read_expected_outputs(queue, expected_outputs[3:])
-
-            queue.free()
-
-        worker.run(orch, args=None, config=config)
-    finally:
-        worker.close()
+    assert rc == 0, f"MPI application exited with status {rc}"
 
 
 @pytest.mark.manual(["a5"])

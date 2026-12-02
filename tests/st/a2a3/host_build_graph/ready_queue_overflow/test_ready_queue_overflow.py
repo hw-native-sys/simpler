@@ -17,6 +17,7 @@ from simpler.worker import Worker
 
 from simpler_setup.kernel_compiler import KernelCompiler
 from simpler_setup.log_config import configure_logging
+from simpler_setup.scene_test import scene_level
 from simpler_setup.tools.strace_timing import parse_spans
 
 RUNTIME = "host_build_graph"
@@ -26,6 +27,7 @@ ORCHESTRATION = Path(__file__).parent / "kernels/orchestration/ready_queue_overf
 @pytest.mark.platforms(["a2a3sim", "a2a3"])
 @pytest.mark.device_count(1)
 @pytest.mark.runtime(RUNTIME)
+@scene_level(2)
 def test_bind_overflow_precedes_launch(st_platform, st_device_ids, capfd, drain_host_log):
     configure_logging("timing")
     binary = KernelCompiler(platform=st_platform).compile_orchestration(

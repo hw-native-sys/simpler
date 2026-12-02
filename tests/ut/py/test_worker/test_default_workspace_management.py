@@ -30,9 +30,9 @@ _COMMON = {"platform": "a2a3", "runtime": "host_build_graph"}
 def test_the_chip_child_entry_carries_no_management_request():
     """The internal per-topology flag is gone: a forked child's four regions are
     owned because the init entry owns them, not because the parent said so."""
-    from simpler.worker import _chip_process_loop
+    from simpler.worker import Worker
 
-    assert "manage_workspace" not in inspect.signature(_chip_process_loop).parameters
+    assert "manage_workspace" not in inspect.signature(Worker._init_level2).parameters
 
 
 def test_no_worker_route_computes_a_management_predicate():
@@ -90,7 +90,7 @@ def test_the_level_two_route_no_longer_names_the_retired_keyword(monkeypatch):
         worker_mod, "_initialize_chip_runtime", lambda chip, device, bins, **options: chip.init(device, bins, **options)
     )
     monkeypatch.setattr(rb_mod, "RuntimeBuilder", _FakeBuilder)
-    worker = worker_mod.Worker(2, device_id=0, **_COMMON)
+    worker = worker_mod.Worker(2, _mpi_job_rank=True, device_id=0, **_COMMON)
     worker._init_level2()
 
     assert len(seen) == 1

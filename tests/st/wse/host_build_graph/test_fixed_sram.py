@@ -9,15 +9,19 @@
 """Fixed device SRAM through the ordinary Worker and binding surface."""
 
 import json
+import sys
 from pathlib import Path
 
 import _task_interface
+import numpy as np
 import pytest
 import torch
+from simpler.mpi_direct_topology import MpiDirectTopology
 from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import CallConfig, ChipCallable, CoreCallable, DataType, TaskArgs, TensorArgType
 from simpler.worker import Worker
 
+from examples.workers.mpi_chip_application import run_chip_application
 from simpler_setup.environment import PROJECT_ROOT
 from simpler_setup.kernel_compiler import KernelCompiler
 from simpler_setup.runtime_builder import RuntimeBuilder
@@ -80,26 +84,58 @@ def test_standard_worker_fixed_sram_and_empty_run(st_platform):
 
 
 def test_l3_child_fixed_memory_windows(st_platform, st_device_ids):
-    worker = Worker(
-        level=3, num_sub_workers=0, platform=st_platform, runtime="host_build_graph", device_ids=st_device_ids[:1]
+    from tests.st.wse.host_build_graph.vector_example.test_vector_example import build_vector  # noqa: PLC0415
+
+    topology = MpiDirectTopology.local(st_platform, runtime="host_build_graph", device_ids=st_device_ids[:1])
+    assert (
+        run_chip_application(
+            topology,
+            "tests.st.wse.host_build_graph.test_fixed_sram:fixed_window_application",
+            build_vector(st_platform),
+        )
+        == 0
     )
-    try:
-        worker.init()
-        with pytest.raises(NotImplementedError):
-            worker.alloc_child_tensor(0, (1,), DataType.FLOAT32)
-        host = worker.create_buffer(4)
-        local = worker.get_base_addr(coreid=0, worker_id=0)
-        global_mem = worker.get_base_addr(memory="global", worker_id=0)
-        data = ((b"abcd", local), (b"wxyz", global_mem))
-        for value, target in data:
-            host.shm.buf[:4] = value
-            worker.copy_to(target + 128, host)
-        for value, source in data:
-            worker.copy_from(host, source + 128)
-            assert bytes(host.shm.buf[:4]) == value
-        worker.release_buffer(host)
-    finally:
-        worker.close()
+
+
+def fixed_window_application() -> None:
+    worker = Worker.current()
+    handle = worker.register(ChipCallable.from_bytes(Path(sys.argv[1]).read_bytes()))
+    with pytest.raises(NotImplementedError):
+        worker.alloc_child_tensor(0, (1,), DataType.FLOAT32)
+    host = worker.create_buffer(4)
+    local = worker.get_base_addr(coreid=0, worker_id=0)
+    global_mem = worker.get_base_addr(memory="global", worker_id=0)
+    data = ((b"abcd", local), (b"wxyz", global_mem))
+    for value, target in data:
+        host.shm.buf[:4] = value
+        worker.copy_to(target + 128, host)
+    for value, source in data:
+        worker.copy_from(host, source + 128)
+        assert bytes(host.shm.buf[:4]) == value
+    worker.release_buffer(host)
+
+    count = 128 * 128
+    a = np.arange(count, dtype=np.float32) % 13 - 5
+    b = np.full(count, 3, dtype=np.float32)
+    expected = (a + b + 1) * (a + b + 2)
+    stage = worker.create_buffer(a.nbytes)
+    windows = [worker.get_base_addr(coreid=i) + 128 for i in range(6)]
+    args = TaskArgs()
+    for i, address in enumerate(windows):
+        stage.shm.buf[:] = memoryview(a if i == 0 else b if i == 1 else np.full_like(a, -1000)).cast("B")
+        worker.copy_to(address, stage)
+        args.add_tensor(
+            address.tensor((count,), DataType.FLOAT32), TensorArgType.INPUT if i < 2 else TensorArgType.OUTPUT_EXISTING
+        )
+
+    def submit(orch, _args, cfg):
+        orch.submit_next_level(handle, args, cfg, worker=0)
+
+    worker.run(submit, args=None, config=CallConfig())
+    worker.copy_from(stage, windows[2])
+    np.testing.assert_array_equal(np.frombuffer(stage.shm.buf, dtype=np.float32), expected)
+    worker.release_buffer(stage)
+    worker.unregister(handle)
 
 
 @pytest.mark.parametrize("blocks", [8, 40, 96])

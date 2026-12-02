@@ -120,12 +120,10 @@ def make_chip_tensor_arg(tensor) -> ChipTensor:
 
 
 def make_tensor_arg(worker, tensor):
-    """A ``Tensor`` task arg over a **pre-fork** host torch tensor.
+    """Name a contiguous CPU tensor using the Worker's buffer identity.
 
-    Names ``tensor`` as a memoized ``FORK_SHM`` handle on ``worker`` (``worker.make_tensor_arg``), inferring
-    shapes + dtype from the tensor. Use for standalone L3 examples whose host inputs/outputs are
-    ``share_memory_()`` tensors allocated before ``worker.init()`` (fork-inherited). A contiguous CPU
-    tensor is required (as for ``make_chip_tensor_arg``).
+    A standalone L2 may borrow its caller's host storage. A hierarchical application
+    uses a tensor view backed by a Worker-owned named host buffer.
     """
     _ensure_torch_map()
     dt = _TORCH_DTYPE_MAP.get(tensor.dtype)  # pyright: ignore[reportOptionalMemberAccess]

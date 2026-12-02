@@ -14,6 +14,7 @@ import threading
 import traceback
 import weakref
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from types import SimpleNamespace
 
 import numpy as np
@@ -25,40 +26,149 @@ from simpler.task_interface import ChipCallable, CommBufferSpec, DataType, TaskA
 from simpler.worker import Worker
 
 
+@contextmanager
+def _host_domain_chip_routes(worker, native_host_memory, owners, allocations):
+    """Publish HELLO and execute chip-domain controls using the native Direct MPI hub."""
+    from _task_interface import _MpiDirectTransportHub  # noqa: PLC0415
+    from simpler import mpi_direct_runtime as runtime  # noqa: PLC0415
+    from simpler import remote_l3_protocol as wire  # noqa: PLC0415
+    from simpler.buffer import buffer_reference, wrap_vmm_window  # noqa: PLC0415
+    from simpler.global_comm_domain import encode_domain_buffer_refs  # noqa: PLC0415
+    from simpler.mpi_direct_topology import MpiDirectTopology, load_runtime_manifest_data  # noqa: PLC0415
+
+    platform = worker._config["platform"]
+    topology = MpiDirectTopology.from_dict(
+        dict(
+            controller_level=3,
+            controller_host="localhost",
+            controller_platform=platform,
+            executor_ranks=[
+                dict(
+                    rank=i + 1,
+                    worker_id=i,
+                    parent_rank=0,
+                    level=2,
+                    host="localhost",
+                    platform=platform,
+                    runtime=worker._config["runtime"],
+                    device_ids=[i],
+                    global_device_ranks=[i],
+                )
+                for i in range(2)
+            ],
+        )
+    )
+    topology, session = load_runtime_manifest_data(topology.runtime_manifest(1))
+    hub = _MpiDirectTransportHub(topology.max_pending_frame_bytes)
+    for spec in topology.executors:
+        hub.register_route(spec.route_id, spec.rank, session, spec.comm_profile)
+    errors = []
+    expected_shutdown = {spec.rank for spec in topology.executors}
+    shutdown = set()
+
+    def execute(rank, ctrl):
+        chip = rank - 1
+        assert ctrl.command_bytes[:8] == worker._owner_instance_id
+        request = ctrl.command_bytes[8:]
+        allocation, count, domain_rank, size, nbuf = worker_mod._DOMAIN_REQ_HEADER.unpack_from(request)
+        assert (domain_rank, count) == (chip, 2)
+        if ctrl.control_name == wire.ControlName.RELEASE_CHIP_DOMAIN:
+            memory = owners.pop((allocation, chip))
+            memory.close()
+            memory.unlink()
+            return b""
+        assert ctrl.control_name == wire.ControlName.ALLOC_CHIP_DOMAIN
+        if allocation not in allocations:
+            allocations.append(allocation)
+        sizes = struct.unpack_from(f"<{nbuf}Q", request, worker_mod._DOMAIN_REQ_HEADER.size)
+        offset = worker_mod._DOMAIN_REQ_HEADER.size + nbuf * 8 + count * 4
+        name = worker_mod._read_shm_name(request, offset)
+        owners[allocation, chip] = native_host_memory(name=name, size=size)
+        refs = []
+        for i, nbytes in enumerate(sizes):
+            ref_id = allocation * 10 + i + 1
+            storage = wrap_vmm_window(0x1000 * ref_id, nbytes, topology.endpoint_owners[rank][0], ref_id)
+            refs.append((buffer_reference(storage).to_descriptor(), ref_id, 1))
+        return wire.encode_chip_domain_outcome(1, size, "", encode_domain_buffer_refs(refs))
+
+    def serve():
+        try:
+            for spec in topology.executors:
+                hello = wire.HelloPayload(
+                    1,
+                    spec.worker_id,
+                    wire.PROTOCOL_VERSION,
+                    spec.comm_profile,
+                    wire.HELLO_FEATURE_REMOTE_CHIP,
+                    wire.ReadyState.READY,
+                    2,
+                    2,
+                )
+                hub.deliver(
+                    spec.rank,
+                    runtime.LIFECYCLE_TAG,
+                    wire.encode_frame(
+                        wire.FrameHeader(wire.FrameType.HELLO, 1, spec.worker_id, 0), wire.encode_hello(hello)
+                    ),
+                )
+            while shutdown != expected_shutdown:
+                packet = hub.poll_outbound(1.0)
+                if packet is None:
+                    continue
+                ticket, rank, tag, data = packet
+                request = wire.decode_frame(bytes(data))
+                header = request.header
+                if header.frame_type == wire.FrameType.SHUTDOWN:
+                    assert tag.value == runtime.LIFECYCLE_TAG and rank in expected_shutdown and rank not in shutdown
+                    shutdown.add(rank)
+                    hub.complete_outbound(ticket)
+                    continue
+                assert header.frame_type == wire.FrameType.CONTROL
+                hub.complete_outbound(ticket)
+                control = wire.decode_control(request.payload)
+                result = execute(rank, control)
+                reply = wire.encode_control_reply(
+                    header.sequence, control.control_name, control.control_version, 0, "", result
+                )
+                hub.deliver(
+                    rank,
+                    runtime.COMMAND_REPLY_TAG,
+                    wire.encode_frame(
+                        wire.FrameHeader(wire.FrameType.CONTROL_REPLY, 1, header.worker_id, header.sequence), reply
+                    ),
+                )
+        except BaseException as error:
+            errors.append(error)
+            hub.fail(str(error))
+
+    thread = threading.Thread(target=serve)
+    worker._configure_mpi_direct(topology, session, hub, start_progress=thread.start)
+    try:
+        worker.init()
+        yield
+    finally:
+        try:
+            worker.close()
+        finally:
+            # Worker.close() enqueues shutdown. Keep draining until both ranks receive it.
+            thread.join(5)
+            try:
+                if errors:
+                    raise errors[0]
+                assert not thread.is_alive(), f"Missing SHUTDOWN on MPI ranks {expected_shutdown - shutdown}"
+                assert shutdown == expected_shutdown
+            finally:
+                hub.close()
+                thread.join(5)
+
+
 @pytest.fixture(params=["a5", "a2a3"])
 def host_domain_worker(request, monkeypatch, native_host_memory):
     platform = request.param
-    worker = Worker(
-        level=3, platform="a2a3sim", runtime="tensormap_and_ringbuffer", device_ids=[0, 1], num_sub_workers=0
-    )
-    try:
-        worker.init()
-        monkeypatch.setitem(worker._config, "platform", platform)
+    worker = Worker(level=3, platform=platform, runtime="tensormap_and_ringbuffer", pipeline_depth=2, num_sub_workers=0)
+    owners, allocations = {}, []
+    with _host_domain_chip_routes(worker, native_host_memory, owners, allocations):
         monkeypatch.setattr(worker, "_ensure_comm_base", lambda: None)
-        owners = {}
-        allocations = []
-
-        def dispatch(*, workers, request_shms, reply_shms, op, allocation_id):
-            if op == "release":
-                for chip in workers:
-                    owner = owners.pop((allocation_id, chip))
-                    owner.close()
-                    owner.unlink()
-                return
-            allocations.append(allocation_id)
-            for chip in workers:
-                request = request_shms[chip].buf
-                identity, count, rank, size, buffer_count = worker_mod._DOMAIN_REQ_HEADER.unpack_from(request)
-                assert identity == allocation_id and rank == chip and count == 2
-                tail = worker_mod._DOMAIN_REQ_HEADER.size + buffer_count * 8 + count * 4
-                name = worker_mod._read_shm_name(request, tail)
-                owners[allocation_id, chip] = native_host_memory(name=name, size=size)
-                base = 0x100000 * (chip + 1)
-                response = reply_shms[chip].buf
-                worker_mod._DOMAIN_REPLY_HEADER.pack_into(response, 0, 1, base + size, base, size, buffer_count)
-                struct.pack_into("<2Q", response, worker_mod._DOMAIN_REPLY_HEADER.size, base, base + 64)
-
-        monkeypatch.setattr(worker, "_dispatch_control_domain", dispatch)
         config = dict(
             name="engram",
             members=[0, 1],
@@ -68,8 +178,6 @@ def host_domain_worker(request, monkeypatch, native_host_memory):
             retain_after_run=True,
         )
         yield SimpleNamespace(worker=worker, request=config, owners=owners, allocations=allocations)
-    finally:
-        worker.close()
 
 
 def _fill(domain):
@@ -125,8 +233,8 @@ def test_host_window_rejects_device_copy(host_domain_worker, monkeypatch, writin
         staging = env.worker.create_buffer(64)
         with monkeypatch.context() as patch:
             native_type = type(env.worker._worker)
-            patch.setattr(native_type, "copy_to", unexpected_copy)
-            patch.setattr(native_type, "copy_from", unexpected_copy)
+            patch.setattr(native_type, "remote_copy_to", unexpected_copy)
+            patch.setattr(native_type, "remote_copy_from", unexpected_copy)
             patch.setattr(window, "shm", None)
             if writing:
                 with pytest.raises(ValueError, match=r"Buffer\.shm\.buf"):

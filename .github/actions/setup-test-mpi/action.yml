@@ -1,0 +1,26 @@
+name: Set up MPI for hosted tests
+description: Install a matching MPI launcher and Python binding in the test interpreter.
+
+inputs:
+  python:
+    description: Python interpreter used by the tests.
+    required: false
+    default: .venv/bin/python
+
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        TEST_PYTHON: ${{ inputs.python }}
+      run: |
+        # Ubuntu 24.04's system MPICH cannot form a Hydra world (pmodels/mpich#7064).
+        "$TEST_PYTHON" -m pip install --only-binary=:all: 'mpi4py==4.1.2' 'mpich==4.3.2'
+        scripts=$("$TEST_PYTHON" -c 'import sysconfig; print(sysconfig.get_path("scripts"))')
+        export PATH="$scripts:$PATH"
+        echo "$scripts" >> "$GITHUB_PATH"
+        mpirun -n 3 "$TEST_PYTHON" -c '
+        from mpi4py import MPI
+        assert "mpich" in MPI.get_vendor()[0].lower(), MPI.get_vendor()
+        assert MPI.COMM_WORLD.Get_size() == 3
+        assert MPI.COMM_WORLD.allreduce(1) == 3'

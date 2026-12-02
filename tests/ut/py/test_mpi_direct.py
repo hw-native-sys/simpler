@@ -59,7 +59,7 @@ def _topology_dict(*, second_host: str = "host-a") -> dict:
                 "worker_id": 0,
                 "host": "host-a",
                 "platform": "a2a3sim",
-                "device_ids": [0],
+                "device_ids": [],
                 "comm_profile": "sim",
             },
             {
@@ -67,7 +67,7 @@ def _topology_dict(*, second_host: str = "host-a") -> dict:
                 "worker_id": 1,
                 "host": second_host,
                 "platform": "a2a3sim",
-                "device_ids": [1],
+                "device_ids": [],
                 "comm_profile": "sim",
             },
         ],
@@ -113,6 +113,97 @@ def test_topology_requires_dense_rank_and_worker_mapping():
         MpiDirectTopology.from_dict(data)
 
 
+def test_topology_resolves_l2_owners_independently_of_host_and_rank_order():
+    data = _topology_dict(second_host="host-b")
+    east, west = data["executor_ranks"]
+    west["rank"] = 4
+    data["executor_ranks"] = [
+        east,
+        {**east, "rank": 2, "worker_id": 0, "level": 2, "parent_rank": 1, "device_ids": [0]},
+        {**east, "rank": 3, "worker_id": 0, "level": 2, "parent_rank": 4, "device_ids": [1]},
+        west,
+        {**west, "rank": 5, "worker_id": 1, "level": 2, "parent_rank": 1, "device_ids": [0]},
+        {**west, "rank": 6, "worker_id": 1, "level": 2, "parent_rank": 4, "device_ids": [1]},
+    ]
+    topology = MpiDirectTopology.from_dict(data)
+    assert [spec.rank for spec in topology.children_of(0)] == [1, 4]
+    assert [spec.rank for spec in topology.children_of(1)] == [2, 5]
+    assert [spec.rank for spec in topology.children_of(4)] == [3, 6]
+    assert load_runtime_manifest_data(topology.runtime_manifest(27)) == (topology, 27)
+
+    data["executor_ranks"][2]["device_ids"] = [0]
+    with pytest.raises(ValueError, match="multiple L2 owners"):
+        MpiDirectTopology.from_dict(data)
+
+
+def test_executor_manifest_uses_logical_parent_and_chip_order(monkeypatch):
+    data = _topology_dict()
+    first, second = data["executor_ranks"]
+    second["rank"] = 3
+    data["executor_ranks"] = [
+        first,
+        {**first, "level": 2, "rank": 2, "parent_rank": 3, "worker_id": 1, "device_ids": [5]},
+        second,
+        {**first, "level": 2, "rank": 4, "parent_rank": 3, "worker_id": 0, "device_ids": [6]},
+    ]
+    topology = MpiDirectTopology.from_dict(data)
+    loop = Mock()
+    monkeypatch.setattr(runtime_mod, "_ExecutorFrameChannel", lambda *_args, **_kwargs: Mock())
+    monkeypatch.setattr(remote_l3_session, "_run_command_loop", loop)
+    for rank in (3, 2):
+        runtime_mod._run_executor(None, None, topology, 1, topology.executor_for_rank(rank), Mock())
+    l3, l2 = (call.args[1] for call in loop.call_args_list)
+    assert (l3["node_rank"], l3["node_count"]) == (1, 2)
+    assert (l3["device_ids"], l3["global_device_ranks"]) == ((6, 5), (1, 0))
+    assert l2["parent_worker_id"] == 1
+    assert (l2["device_ids"], l2["global_device_ranks"]) == ([5], [0])
+
+
+def test_standalone_l2_controller_owns_one_device():
+    data = {"controller_level": 2, "controller_device_id": 3, "controller_platform": "a2a3sim"}
+    topology = MpiDirectTopology.from_dict(data)
+    assert topology.world_size == 1 and topology.children_of(0) == ()
+    assert topology == load_runtime_manifest_data(topology.runtime_manifest(1))[0]
+    assert runtime_mod._create_rank_worker(topology, None)._config["device_id"] == 3
+    with pytest.raises(ValueError, match="one controller_device_id"):
+        MpiDirectTopology.from_dict({**data, "controller_device_id": None})
+    with pytest.raises(ValueError, match="no executor ranks"):
+        MpiDirectTopology.from_dict({**_topology_dict(), **data})
+
+
+@pytest.mark.parametrize("options", [{}, {"pipeline_depth": 4, "launch_depth": 2, "pending_run_depth": 6}])
+def test_local_chip_admission_reaches_controller_and_executor(options):
+    topology = MpiDirectTopology.local("a2a3", device_ids=[5], enable_sdma=True, **options)
+    root = runtime_mod._create_rank_worker(topology, None)
+    chip = runtime_mod._create_rank_worker(topology, topology.executor_for_rank(1))
+    for key in ("pipeline_depth", "launch_depth", "pending_run_depth"):
+        assert (key in root._config) == (key in options)
+    assert {name: root._config[name] for name in options} == options
+    assert chip._config["_mpi_parent_admission"].worker_options() == options
+    assert root._config["enable_sdma"] is chip._config["enable_sdma"] is True
+
+
+@pytest.mark.parametrize("options", [{"launch_depth": 0}, {"pipeline_depth": True}, {"pending_run_depth": -1}])
+def test_local_chip_admission_rejects_invalid_values(options):
+    with pytest.raises(ValueError):
+        MpiDirectTopology.local("a2a3", device_ids=[0], **options)
+
+
+def test_l3_cannot_spawn_an_implicit_chip_child():
+    data = _topology_dict()
+    data["executor_ranks"][0]["device_ids"] = [0]
+    with pytest.raises(ValueError, match="L2 executor"):
+        MpiDirectTopology.from_dict(data)
+
+
+def _chip_topology_dict():
+    data = _topology_dict()
+    data.update(controller_level=3, controller_platform="a2a3sim")
+    for index, spec in enumerate(data["executor_ranks"]):
+        spec.update(level=2, device_ids=[index])
+    return data
+
+
 @pytest.mark.parametrize("controller_host", ["localhost", "127.0.0.1", "::1"])
 def test_topology_rejects_loopback_controller_on_multiple_hosts(controller_host):
     data = _topology_dict(second_host="host-b")
@@ -154,8 +245,8 @@ def test_runtime_manifest_round_trip_binds_one_session(health_timeout):
     assert loaded.effective_health_timeout_s == (5.0 if health_timeout is None else health_timeout)
     assert session_id == 91
     assert loaded.executor_for_rank(2).worker_id == 1
-    assert loaded.executor_for_rank(1).global_device_ranks == (0,)
-    assert loaded.executor_for_rank(2).global_device_ranks == (1,)
+    assert loaded.executor_for_rank(1).global_device_ranks == ()
+    assert loaded.executor_for_rank(2).global_device_ranks == ()
 
 
 def test_runtime_manifest_can_be_consumed_without_a_shared_file():
@@ -166,7 +257,7 @@ def test_runtime_manifest_can_be_consumed_without_a_shared_file():
 
 
 def test_topology_rejects_duplicate_explicit_global_device_ranks():
-    data = _topology_dict()
+    data = _chip_topology_dict()
     data["executor_ranks"][0]["global_device_ranks"] = [7]
     data["executor_ranks"][1]["global_device_ranks"] = [7]
     with pytest.raises(ValueError, match="global_device_ranks must be unique"):
@@ -174,12 +265,11 @@ def test_topology_rejects_duplicate_explicit_global_device_ranks():
 
 
 def test_topology_automatic_ranks_skip_explicit_ranks_on_later_executors():
-    data = _topology_dict()
-    data["executor_ranks"][0]["device_ids"] = [0, 1, 2]
-    data["executor_ranks"][1].update(device_ids=[3, 4], global_device_ranks=[0, 2])
+    data = _chip_topology_dict()
+    data["executor_ranks"][1]["global_device_ranks"] = [0]
     topology = MpiDirectTopology.from_dict(data)
-    assert topology.executors[0].global_device_ranks == (1, 3, 4)
-    assert topology.executors[1].global_device_ranks == (0, 2)
+    assert topology.executors[0].global_device_ranks == (1,)
+    assert topology.executors[1].global_device_ranks == (0,)
 
 
 @pytest.mark.parametrize("count", [runtime_mod.FRAME_HEADER_BYTES - 1, runtime_mod.MAX_FRAME_BYTES + 1])
@@ -519,38 +609,27 @@ def test_startup_gate_rejects_authenticated_protocol_errors(monkeypatch, message
     assert all(peer.close.called for peer in peers)
 
 
-@pytest.mark.parametrize("children", ["sub", "chip", "worker"])
-def test_controller_attach_rejects_local_children(children):
-    config = {"num_sub_workers": 1} if children == "sub" else {"device_ids": [0]} if children == "chip" else {}
-    worker = Worker(level=4, **config)
-    if children == "worker":
-        worker.add_worker(Worker(level=3, num_sub_workers=0))
-    context = runtime_mod.MpiDirectControllerContext.__new__(runtime_mod.MpiDirectControllerContext)
-    context.topology = MpiDirectTopology.from_dict(_topology_dict())
-    context.session_id, context.cluster_id = 1, "test"
-    context._hub, context._workers, context._closed = Mock(), [], False
-    with pytest.raises(ValueError, match="local child workers"):
-        context.attach(worker)
-    assert not context._workers
+def test_mpi_topology_owns_sub_and_chip_rank_namespaces():
+    topology = MpiDirectTopology.local("a2a3sim", device_ids=[2], num_sub_workers=2)
+    assert [(spec.rank, spec.worker_id, spec.role) for spec in topology.routes_of(0)] == [
+        (1, 0, "NEXT_LEVEL"),
+        (2, 0, "SUB"),
+        (3, 1, "SUB"),
+    ]
+    assert len({spec.route_id for spec in topology.routes_of(0)}) == 3
+    assert topology.chip_inventory(0) == ((2,), (0,))
+    assert topology.from_dict(topology.runtime_manifest(42)).executors == topology.executors
 
 
-def test_mpi_controller_rejects_local_worker_added_after_attach():
-    worker = Worker(level=4)
-    worker._configure_mpi_direct(MpiDirectTopology.from_dict(_topology_dict()), 1, Mock())
-    with pytest.raises(ValueError, match="local child workers"):
-        worker.add_worker(Worker(level=3))
-
-
-def test_controller_rechecks_local_children_before_starting_hierarchy(monkeypatch):
-    worker = Worker(level=4)
-    worker._configure_mpi_direct(MpiDirectTopology.from_dict(_topology_dict()), 1, Mock())
-    worker._config["num_sub_workers"] = 1
-    fork = Mock(side_effect=AssertionError("unsafe fork reached"))
-    monkeypatch.setattr(os, "fork", fork)
-    worker._startup_deadline = time.monotonic() + 5
-    with pytest.raises(ValueError, match="local child workers"):
-        worker._start_hierarchical()
-    fork.assert_not_called()
+def test_nested_mpi_subworkers_belong_to_their_l3_and_share_its_host():
+    plan = _topology_dict(second_host="host-b")
+    for node in plan["executor_ranks"]:
+        node["num_sub_workers"] = 1
+    topology = MpiDirectTopology.from_dict(plan)
+    for node in topology.children_of(0):
+        (sub,) = topology.subworkers_of(node.rank)
+        assert sub.host == node.host and sub.worker_id == 0 and sub.parent_rank == node.rank
+    assert not topology.subworkers_of(0)
 
 
 def test_progress_failure_aborts_from_progress_owner_thread(monkeypatch):
@@ -583,7 +662,7 @@ def test_executor_cleanup_closes_worker_when_channel_close_fails(monkeypatch):
     topology = MpiDirectTopology.from_dict(_topology_dict())
     channel = Mock(close=Mock(side_effect=RuntimeError("heartbeat failed")))
     worker = Mock()
-    monkeypatch.setattr(runtime_mod, "_ExecutorFrameSocket", lambda *_args: channel)
+    monkeypatch.setattr(runtime_mod, "_ExecutorFrameChannel", lambda *_args, **_kwargs: channel)
     monkeypatch.setattr(remote_l3_session, "_run_command_loop", lambda *_args, **_kwargs: None)
 
     with pytest.raises(RuntimeError, match="heartbeat failed"):
@@ -599,7 +678,7 @@ def test_executor_reports_release_failures_before_returning_nonzero(monkeypatch,
     channel = Mock(shutdown_observed=True)
     reporter = Mock()
     worker = Mock(close=Mock(side_effect=RuntimeError("worker release failed")))
-    monkeypatch.setattr(runtime_mod, "_ExecutorFrameSocket", lambda *_args: channel)
+    monkeypatch.setattr(runtime_mod, "_ExecutorFrameChannel", lambda *_args, **_kwargs: channel)
 
     def loop(*_args, cleanup_errors):
         if loop_release_fails:
@@ -618,7 +697,7 @@ def test_executor_preserves_fatal_loop_error_and_still_reports_close_result(monk
     channel = Mock(shutdown_observed=False)
     reporter = Mock()
     worker = Mock(close=Mock(side_effect=RuntimeError("release failed")))
-    monkeypatch.setattr(runtime_mod, "_ExecutorFrameSocket", lambda *_args: channel)
+    monkeypatch.setattr(runtime_mod, "_ExecutorFrameChannel", lambda *_args, **_kwargs: channel)
     monkeypatch.setattr(remote_l3_session, "_run_command_loop", Mock(side_effect=ValueError("bad frame")))
     with pytest.raises(ValueError, match="bad frame"):
         runtime_mod._run_executor(None, None, topology, 1, topology.executors[0], worker, reporter)
@@ -626,23 +705,46 @@ def test_executor_preserves_fatal_loop_error_and_still_reports_close_result(monk
     assert "release failed" in reporter.finish.call_args.args[0][0]
 
 
+@pytest.mark.parametrize("truncated", [False, True])
+def test_executor_rejects_one_malformed_mpi_message_without_consuming_the_next(monkeypatch, truncated):
+    from simpler.remote_l3_protocol import FrameHeader, FrameType, decode_frame, encode_frame  # noqa: PLC0415
+
+    topology = MpiDirectTopology.from_dict(_topology_dict())
+    channel = runtime_mod._ExecutorFrameChannel(None, None, topology.executors[0], 1, 1.0)
+    command = encode_frame(FrameHeader(FrameType.CONTROL, 1, 0, 1), b"payload")
+    bad = command[:-1] if truncated else command + b"extra"
+    shutdown = encode_frame(FrameHeader(FrameType.SHUTDOWN, 1, 0, 2), b"")
+    frames = iter(((runtime_mod.COMMAND_REQUEST_TAG, bad), (runtime_mod.LIFECYCLE_TAG, shutdown)))
+
+    def take(*_args):
+        tag, data = next(frames)
+        return SimpleNamespace(Get_tag=lambda: tag), data
+
+    monkeypatch.setattr(runtime_mod, "_receive_frame", take)
+    with pytest.raises(ValueError, match="payload length mismatch"):
+        channel.receive_frame()
+    assert not channel.shutdown_observed
+    assert channel.receive_frame() == decode_frame(shutdown)
+    assert channel.shutdown_observed
+
+
 @pytest.mark.parametrize("bad_identity", [False, True])
 def test_executor_acknowledges_shutdown_only_after_frame_identity_validation(monkeypatch, bad_identity):
-    from simpler.remote_l3_protocol import FrameHeader, FrameType, encode_frame  # noqa: PLC0415
+    from simpler.remote_l3_protocol import FrameHeader, FrameType, decode_frame, encode_frame  # noqa: PLC0415
 
     topology = MpiDirectTopology.from_dict(_topology_dict())
     reporter = Mock()
-    channel = runtime_mod._ExecutorFrameSocket(None, None, topology.executors[0], 1, 1.0, reporter)
+    channel = runtime_mod._ExecutorFrameChannel(None, None, topology.executors[0], 1, 1.0, reporter)
     frame = encode_frame(FrameHeader(FrameType.SHUTDOWN, 2 if bad_identity else 1, 0, 0), b"")
     status = SimpleNamespace(Get_tag=lambda: runtime_mod.LIFECYCLE_TAG)
     monkeypatch.setattr(runtime_mod, "_receive_frame", lambda *_args: (status, frame))
     if bad_identity:
         with pytest.raises(RuntimeError, match="identity mismatch"):
-            channel._receive_message()
+            channel.receive_frame()
         reporter.begin.assert_not_called()
         assert not channel.shutdown_observed
     else:
-        assert channel._receive_message() == frame
+        assert channel.receive_frame() == decode_frame(frame)
         reporter.begin.assert_called_once_with(command="observed")
         assert channel.shutdown_observed
 
@@ -679,11 +781,11 @@ def test_executor_receive_does_not_sleep_on_dispatch_path(monkeypatch):
         def improbe(self, **_kwargs):
             channel._health_error = RuntimeError("stop probe")
 
-    channel = runtime_mod._ExecutorFrameSocket(mpi, EmptyWorld(), topology.executors[0], 1, 1.0)
+    channel = runtime_mod._ExecutorFrameChannel(mpi, EmptyWorld(), topology.executors[0], 1, 1.0)
     sleep = Mock()
     monkeypatch.setattr(runtime_mod.time, "sleep", sleep)
     with pytest.raises(RuntimeError, match="executor heartbeat failed"):
-        channel._receive_message()
+        channel.receive_frame()
 
     sleep.assert_not_called()
 
@@ -708,6 +810,46 @@ def test_controller_progress_does_not_sleep_on_dispatch_path(monkeypatch):
     progress._run()
 
     sleep.assert_not_called()
+
+
+@pytest.mark.parametrize("nested", [False, True])
+def test_idle_wait_wakes_for_dispatch_and_tracks_final_reply(monkeypatch, nested):
+    from simpler.remote_l3_protocol import FrameHeader, FrameType, encode_frame  # noqa: PLC0415
+
+    def frame(frame_type):
+        return encode_frame(FrameHeader(frame_type, 91, 0, 12), b"")
+
+    timeouts = []
+    step = 0
+    mpi = SimpleNamespace(ANY_SOURCE=-1, BYTE=object())
+    world = Mock(Isend=Mock(return_value=Mock(Test=Mock(return_value=True))))
+    hub = Mock(pending_frame_bytes=0)
+
+    def poll(timeout):
+        nonlocal step
+        timeouts.append(timeout)
+        step += 1
+        if step == 2:
+            return 1, 1, SimpleNamespace(value=runtime_mod.COMMAND_REQUEST_TAG), frame(FrameType.TASK_STAGE)
+        return None
+
+    def receive(*_args):
+        if step in (3, 5):
+            status = SimpleNamespace(Get_source=lambda: 1, Get_tag=lambda: runtime_mod.COMMAND_REPLY_TAG)
+            return status, frame(FrameType.TASK_PROGRESS if step == 3 else FrameType.COMPLETION)
+        if step == 7:
+            progress._stop.set()
+        return None
+
+    hub.poll_outbound.side_effect = poll
+    monkeypatch.setattr(runtime_mod, "_receive_frame", receive)
+    progress = runtime_mod._ControllerProgress(mpi, world, hub, parent_rank=0 if nested else None)
+    if not nested:
+        progress.enable_root_idle_wait(MpiDirectTopology.from_dict(_topology_dict()))
+    progress._run()
+    assert [timeout > 0 for timeout in timeouts] == [False, not nested, False, False, False, False, not nested]
+    hub.complete_outbound.assert_called_once_with(1)
+    assert hub.deliver.call_count == 2
 
 
 def test_controller_drains_last_heartbeat_before_shutdown_echo(monkeypatch):
@@ -797,14 +939,14 @@ def test_controller_drains_all_rank_echoes_and_pending_sends(monkeypatch, pendin
 
 @pytest.mark.parametrize("heartbeat", ["healthy", "stuck", "failed"])
 def test_executor_shutdown_echo_follows_received_frame_and_heartbeat_join(monkeypatch, heartbeat):
-    from simpler.remote_l3_protocol import FrameHeader, FrameType, encode_frame  # noqa: PLC0415
+    from simpler.remote_l3_protocol import FrameHeader, FrameType, decode_frame, encode_frame  # noqa: PLC0415
 
     topology = MpiDirectTopology.from_dict(_topology_dict())
-    channel = runtime_mod._ExecutorFrameSocket(None, None, topology.executors[0], 1, 1.0)
+    channel = runtime_mod._ExecutorFrameChannel(None, None, topology.executors[0], 1, 1.0)
     frame = encode_frame(FrameHeader(FrameType.SHUTDOWN, 1, 0, 0), b"")
     status = SimpleNamespace(Get_tag=lambda: runtime_mod.LIFECYCLE_TAG)
     monkeypatch.setattr(runtime_mod, "_receive_frame", lambda *_args: (status, frame))
-    assert channel._receive_message() == frame
+    assert channel.receive_frame() == decode_frame(frame)
     events = []
     channel._health_thread = Mock(
         is_alive=Mock(return_value=heartbeat == "stuck"), join=lambda _timeout: events.append("joined")
@@ -842,9 +984,50 @@ def test_direct_mpi_wire_constants_match_native(monkeypatch):
     from simpler.mpi_direct_protocol import _assert_native_wire_constants  # noqa: PLC0415
 
     _assert_native_wire_constants()
+    with monkeypatch.context() as stale:
+        stale.setattr(native, "_REMOTE_PROTOCOL_VERSION", native._REMOTE_PROTOCOL_VERSION - 1)
+        with pytest.raises(RuntimeError, match="wire version mismatch"):
+            _assert_native_wire_constants()
     monkeypatch.setattr(native, "_REMOTE_FRAME_HEADER_BYTES", 1)
     with pytest.raises(RuntimeError, match="frame limits mismatch"):
         _assert_native_wire_constants()
+
+
+def test_application_root_lifetime_and_duplicate_binding(monkeypatch):
+    from simpler.worker import _Lifecycle  # noqa: PLC0415
+
+    worker = Worker(level=3)
+    with pytest.raises(RuntimeError, match="active MPI application"):
+        Worker.current()
+    with pytest.raises(RuntimeError, match="ready before binding"), worker._as_application_root():
+        pytest.fail("uninitialized root admitted")
+    worker._lifecycle = _Lifecycle.READY
+    context = Mock()
+    monkeypatch.setattr(runtime_mod, "MpiDirectControllerContext", lambda *_args, **_kwargs: context)
+
+    def app():
+        assert Worker.current() is worker
+        with pytest.raises(RuntimeError, match="already bound"), worker._as_application_root():
+            pytest.fail("duplicate root admitted")
+        worker.close()
+        with pytest.raises(RuntimeError, match="no longer ready"):
+            Worker.current()
+        raise ValueError("application failure")
+
+    monkeypatch.setattr(runtime_mod, "_load_controller", lambda _target: app)
+    with pytest.raises(ValueError, match="application failure"):
+        runtime_mod._run_controller(
+            None,
+            None,
+            MpiDirectTopology.from_dict(_chip_topology_dict()),
+            1,
+            "app",
+            prepared_worker=worker,
+            controller_entry="app",
+        )
+    context.close.assert_called_once()
+    with pytest.raises(RuntimeError, match="active MPI application"):
+        Worker.current()
 
 
 def test_controller_preserves_original_error_when_teardown_also_fails(monkeypatch):
@@ -855,7 +1038,7 @@ def test_controller_preserves_original_error_when_teardown_also_fails(monkeypatc
     def controller(_context):
         raise ValueError("original controller failure")
 
-    monkeypatch.setattr(runtime_mod, "MpiDirectControllerContext", lambda *_args: Context())
+    monkeypatch.setattr(runtime_mod, "MpiDirectControllerContext", lambda *_args, **_kwargs: Context())
     monkeypatch.setattr(runtime_mod, "_load_controller", lambda _target: controller)
     with pytest.raises(ValueError, match="original controller failure"):
         runtime_mod._run_controller(None, None, MpiDirectTopology.from_dict(_topology_dict()), 1, "controller")
@@ -898,32 +1081,11 @@ def test_health_timeout_is_independent_of_native_command_timeout(
         worker._activate_mpi_direct_workers(time.monotonic() + 5)
         progress.assert_called_once_with(mpi, world, context._hub, health_timeout)
         assert native.add_remote_l3_mpi.call_count == len(topology.executors)
-        assert all(call.args[-1] == command_timeout for call in native.add_remote_l3_mpi.call_args_list)
+        assert all(call.args[-2:] == (command_timeout, 3) for call in native.add_remote_l3_mpi.call_args_list)
     finally:
         worker._worker = None
         worker.close()
         context._hub.close()
-
-
-def test_fork_fd_snapshot_does_not_close_a_reused_descriptor(tmp_path):
-    from simpler.worker import _close_fork_child_fds  # noqa: PLC0415
-
-    first = os.open(tmp_path / "launcher", os.O_CREAT | os.O_RDWR, 0o600)
-    replacement = os.open(tmp_path / "worker", os.O_CREAT | os.O_RDWR, 0o600)
-    try:
-        snapshot = dict(runtime_mod._open_fds())
-        os.dup2(replacement, first)
-        _close_fork_child_fds(((first, snapshot[first]),))
-        assert os.fstat(first).st_ino == os.fstat(replacement).st_ino
-        _close_fork_child_fds(((replacement, snapshot[replacement]),))
-        with pytest.raises(OSError):
-            os.fstat(replacement)
-    finally:
-        for fd in (first, replacement):
-            try:
-                os.close(fd)
-            except OSError:
-                pass
 
 
 def mpi_direct_cpu_orch(_orch, args, _config):
@@ -942,10 +1104,10 @@ def mpi_direct_cpu_controller(context, *, task_delay=0):
     worker = context.create_worker(num_sub_workers=0)
     handle = worker.register(
         RemoteCallable("test_mpi_direct:mpi_direct_cpu_orch"),
-        workers=[spec.worker_id for spec in context.topology.executors],
+        workers=[spec.worker_id for spec in context.topology.children_of(0)],
     )
     worker.init()
-    for spec in context.topology.executors:
+    for spec in context.topology.children_of(0):
         buffer = worker.remote_malloc(worker=spec.worker_id, nbytes=8)
         try:
             source = ctypes.c_uint64(42)
@@ -957,7 +1119,7 @@ def mpi_direct_cpu_controller(context, *, task_delay=0):
             worker.remote_free(buffer)
 
     def parent(orch, _args, config):
-        for spec in context.topology.executors:
+        for spec in context.topology.children_of(0):
             args = TaskArgs()
             args.add_scalar(42)
             args.add_scalar(task_delay)
@@ -966,7 +1128,7 @@ def mpi_direct_cpu_controller(context, *, task_delay=0):
     worker.run(parent)
 
 
-def _interrupt_idle_mpi_job(proc, mode, controller_path, supervisor_ready):
+def _interrupt_idle_mpi_job(proc, mode, controller_path, supervisor_ready, world_size):
     deadline = time.monotonic() + 30
     while not supervisor_ready.exists() and proc.poll() is None and time.monotonic() < deadline:
         time.sleep(0.01)
@@ -980,7 +1142,7 @@ def _interrupt_idle_mpi_job(proc, mode, controller_path, supervisor_ready):
                 ranks.append((int(pid), int(ppid)))
         all_pids = {pid for pid, _ppid in ranks}
         executors = [pid for pid, ppid in ranks if ppid not in all_pids and pid != int(supervisor_ready.read_text())]
-        assert len(executors) == 2, processes
+        assert len(executors) == world_size - 1, processes
         os.kill(executors[0], signal.SIGSTOP)
     else:
         signum = signal.SIGTERM if mode in ("supervisor-term", "executor-close-stall") else signal.SIGHUP
@@ -1001,7 +1163,7 @@ def _interrupt_idle_mpi_job(proc, mode, controller_path, supervisor_ready):
     ],
 )
 def test_two_host_example_checks_each_rank_cleanup_identity_and_outcome(changes):
-    from examples.workers.l4.vector_add_mpi_direct_l3.main import _check_cleanup_reports  # noqa: PLC0415
+    from examples.workers.l4.mpi_tree import _check_cleanup_reports  # noqa: PLC0415
 
     topology = MpiDirectTopology.from_dict(_topology_dict(second_host="host-b"))
     reports = {
@@ -1030,7 +1192,7 @@ def test_two_host_example_requires_received_reports_after_successful_launcher(mo
             )
         return 0
 
-    monkeypatch.setattr(example_mod, "run_supervisor", supervise)
+    monkeypatch.setattr("examples.workers.l4.mpi_tree.run_supervisor", supervise)
 
     def run():
         return example_mod.run(
@@ -1049,14 +1211,18 @@ def test_two_host_example_requires_received_reports_after_successful_launcher(mo
 
 
 def _check_rank_cleanup_output(output, mode, topology):
-    from examples.workers.l4.vector_add_mpi_direct_l3.main import _check_cleanup_reports  # noqa: PLC0415
+    from examples.workers.l4.mpi_tree import _check_cleanup_reports  # noqa: PLC0415
 
     reports = [
         json.loads(line)["mpi_direct_cleanup"]
         for line in output.splitlines()
         if line.startswith('{"mpi_direct_cleanup":')
     ]
-    assert {report["rank"] for report in reports} == {0, 1, 2}, output
+    expected = MpiDirectTopology.from_dict(topology)
+    assert {report["rank"] for report in reports} == set(range(expected.world_size)), output
+    assert {report["rank"] for report in reports if report["role"] == "SUB"} == {
+        spec.rank for spec in expected.executors if spec.role == "SUB"
+    }
     assert all("process_exit" not in report for report in reports)
     decoded = {
         report["rank"]: MpiDirectCleanupReport(**{key: value for key, value in report.items() if key != "schema"})
@@ -1178,7 +1344,7 @@ def _inject_rank_cleanup_fault(tmp_path, mode, supervisor_ready, env):
 def test_real_mpi_cpu_world_and_launcher_cleanup(tmp_path, mode):
     launcher = shutil.which("mpirun") or shutil.which("mpiexec")
     if launcher is None:
-        pytest.skip("mpirun or mpiexec is not on PATH")
+        return pytest.skip("mpirun or mpiexec is not on PATH")
     pytest.importorskip("mpi4py")
     topology = _topology_dict()
     topology["controller_host"] = "127.0.0.1"
@@ -1242,7 +1408,9 @@ def test_real_mpi_cpu_world_and_launcher_cleanup(tmp_path, mode):
     )
     try:
         if mode.startswith("supervisor-") or mode in ("idle-executor-stop", "executor-close-stall"):
-            _interrupt_idle_mpi_job(proc, mode, controller_path, supervisor_ready)
+            _interrupt_idle_mpi_job(
+                proc, mode, controller_path, supervisor_ready, MpiDirectTopology.from_dict(topology).world_size
+            )
         output, _ = proc.communicate(timeout=8 if mode == "idle-executor-stop" else 45)
         output += "".join(
             "\n" + rank_log.read_text(encoding="utf-8") for rank_log in sorted(tmp_path.glob("rank-*.stderr"))
@@ -1273,3 +1441,91 @@ def test_real_mpi_cpu_world_and_launcher_cleanup(tmp_path, mode):
                     os.kill(int(line.split(None, 1)[0]), signal.SIGKILL)
                 except ProcessLookupError:
                     pass
+
+
+@pytest.mark.parametrize(
+    "args,level,devices,sub_count",
+    [
+        (["--local-device", "4"], 2, (4,), 0),
+        (["--local-devices", "4", "2", "--sub-workers", "1"], 3, (4, 2), 1),
+        (["--local-devices"], 3, (), 0),
+        (["--local-devices", "--sub-workers", "2"], 3, (), 2),
+    ],
+)
+def test_local_app_cli_preserves_device_order_and_app_arguments(monkeypatch, args, level, devices, sub_count):
+    def capture(topology, target, **options):
+        assert target == "package:main"
+        assert options["controller_entry"] == "app"
+        assert options["app_args"] == ("--size", "16")
+        assert topology.controller_level == level
+        if level == 2:
+            assert topology.controller_device_id == devices[0]
+            assert topology.world_size == 1
+        else:
+            assert topology.controller_num_sub_workers == sub_count
+            assert tuple(child.device_ids[0] for child in topology.children_of(0)) == devices
+        return 19
+
+    monkeypatch.setattr(supervisor_mod, "run_supervisor", capture)
+    assert supervisor_mod.main([*args, "--platform", "a2a3sim", "--app", "package:main", "--", "--size", "16"]) == 19
+
+
+def test_app_callback_sees_argv_and_returns_status_after_cleanup(monkeypatch):
+    previous_argv = sys.argv
+    worker = Mock()
+    worker._as_application_root.return_value = nullcontext()
+    context = Mock()
+    monkeypatch.setattr(runtime_mod, "MpiDirectControllerContext", lambda *_args, **_kwargs: context)
+
+    def app():
+        assert sys.argv == ["example:main", "a", "--value=7"]
+        return 23
+
+    monkeypatch.setattr(runtime_mod, "_load_controller", lambda target: app)
+    result = runtime_mod._run_controller(
+        None,
+        None,
+        MpiDirectTopology.from_dict(_topology_dict()),
+        1,
+        "example:main",
+        prepared_worker=worker,
+        controller_entry="app",
+        app_args=("a", "--value=7"),
+    )
+    assert result == 23
+    assert sys.argv is previous_argv
+    context.close.assert_called_once()
+
+
+def test_standalone_app_owns_explicit_l2_workers(monkeypatch):
+    from simpler.worker import _Lifecycle  # noqa: PLC0415
+
+    topology = MpiDirectTopology.local("a2a3sim", device_id=1)
+    default = runtime_mod._create_rank_worker(topology, None)
+    context = Mock()
+    context._workers = [default]
+    monkeypatch.setattr(runtime_mod, "MpiDirectControllerContext", lambda *_args, **_kwargs: context)
+    explicit = runtime_mod._create_rank_worker(topology, None)
+
+    def application():
+        assert default._lifecycle is _Lifecycle.NEW
+        explicit.init()
+        assert explicit in context._workers
+        explicit.close()
+        assert explicit not in context._workers
+        assert default._lifecycle is _Lifecycle.NEW
+        assert Worker.current() is default
+        assert default._initialized
+
+    monkeypatch.setattr(runtime_mod, "_load_controller", lambda _target: application)
+    try:
+        assert (
+            runtime_mod._run_controller(
+                None, None, topology, 1, "example:application", prepared_worker=default, controller_entry="app"
+            )
+            == 0
+        )
+        context.close.assert_called_once()
+    finally:
+        explicit.close()
+        default.close()

@@ -10,7 +10,6 @@
 
 import ctypes
 import json
-import logging
 import os
 import re
 import shutil
@@ -37,6 +36,8 @@ from simpler.task_interface import (
     TensorArgType,
 )
 from simpler.worker import Worker, _Lifecycle
+
+from tests.ut.py.test_worker._mpi_chip_harness import ChipRankCase, mpi_chip_case
 
 # ============================================================================
 # CallConfig tests
@@ -413,11 +414,12 @@ def kernel_symbol_runtime(tmp_path_factory):
                     f"    return {init_result};\n"
                     "}\n"
                     "int simpler_validate_execution_context(DeviceContextHandle) { return validation; }\n"
-                    "static int registrations = 0, unregistrations = 0;\n"
+                    "static int registrations = 0, unregistrations = 0, register_rc = 0;\n"
+                    'extern "C" void test_set_register_rc(int rc) { register_rc = rc; }\n'
                     'extern "C" int test_registrations() { return registrations; }\n'
                     'extern "C" int test_unregistrations() { return unregistrations; }\n'
                     "int simpler_register_callable(DeviceContextHandle, int32_t, const void *) {\n"
-                    "    ++registrations; return validation;\n"
+                    "    if (register_rc) return register_rc; ++registrations; return validation;\n"
                     "}\n"
                     "int simpler_unregister_callable(DeviceContextHandle, int32_t) {\n"
                     "    ++unregistrations; return validation;\n"
@@ -495,19 +497,24 @@ def kernel_symbol_runtime(tmp_path_factory):
                 output.write(
                     textwrap.dedent(r"""
                     #include <sys/mman.h>
+                    #include <fcntl.h>
                     #include <unistd.h>
                     #include <new>
                     #include <thread>
-                    // Shared lock-free words survive the real Worker's fork on both
-                    // supported host OSes, without a process-shared pthread extension.
                     struct SharedProgress { int values[40]; };
                     static_assert(__atomic_always_lock_free(sizeof(int), nullptr));
                     static SharedProgress *progress;
                     extern "C" int test_progress_init() {
+                        const char *path = getenv("SIMPLER_TEST_CHIP_CONTROL");
+                        if (progress != nullptr && path != nullptr) return 0;
+                        if (progress != nullptr) munmap(progress, sizeof(SharedProgress));
+                        const int fd = path ? open(path, O_RDWR) : -1;
+                        if (path && fd == -1) return -1;
                         void *memory = mmap(nullptr, sizeof(SharedProgress), PROT_READ | PROT_WRITE,
-                            MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+                            path ? MAP_SHARED : MAP_SHARED | MAP_ANONYMOUS, fd, 0);
+                        if (fd >= 0) close(fd);
                         if (memory == MAP_FAILED) return -1;
-                        progress = new (memory) SharedProgress{};
+                        progress = static_cast<SharedProgress *>(memory);
                         return 0;
                     }
                     extern "C" void test_progress_set(int index, int value) {
@@ -714,100 +721,61 @@ def kernel_symbol_runtime(tmp_path_factory):
 
 
 @pytest.fixture(params=[1, 2], ids=["serial-grant1", "staged-grant2"])
-def semantic_terminal_owner(monkeypatch, kernel_symbol_runtime, request):
-    """Real forked child and native lane; only the runtime transport is a CPU DSO."""
-    import simpler.worker as worker_module  # noqa: PLC0415
-
-    from simpler_setup.runtime_builder import RuntimeBuilder  # noqa: PLC0415
-
-    monkeypatch.setattr(logging.getLogger("simpler"), "level", logging.WARNING)
+def semantic_terminal_owner(tmp_path, monkeypatch, kernel_symbol_runtime, request):
     runtime = kernel_symbol_runtime(borrowed=True, memory=True, progress=True)
-    control = ctypes.CDLL(str(runtime))
-    control.test_progress_init.argtypes = []
-    control.test_progress_init.restype = ctypes.c_int
-    control.test_progress_set.argtypes = [ctypes.c_int, ctypes.c_int]
-    control.test_progress_set.restype = None
-    control.test_progress_wait.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int]
-    control.test_progress_wait.restype = ctypes.c_int
-    control.test_progress_get.argtypes = [ctypes.c_int]
-    control.test_progress_get.restype = ctypes.c_int
-    assert control.test_progress_init() == 0
-    bins = SimpleNamespace(host_path=runtime, aicpu_path=os.devnull, aicore_path=os.devnull)
-    monkeypatch.setattr(RuntimeBuilder, "get_binaries", lambda *_: bins)
-    depth = request.param
-    worker = Worker(
-        level=3,
-        device_ids=[0],
-        num_sub_workers=0,
-        platform="a2a3sim",
-        runtime="tensormap_and_ringbuffer",
-        pipeline_depth=depth,
-        launch_depth=depth,
-    )
-    target = ChipCallable.build(signature=[], func_name="semantic_terminal_bridge", binary=b"\0", children=[])
-    handle = worker.register(target)
-    worker.init()
-
-    def entry_state(run_id):
-        mapping = worker._chip_shms[0].buf
-        assert mapping is not None
-        offset = worker_module.MAILBOX_RUN_ENTRY_TABLE_OFFSET
-        stride = worker_module.MAILBOX_RUN_ENTRY_STRIDE
-        for start in range(offset, len(mapping), stride):
-            entry = mapping[start : start + stride]
-            try:
-                if worker_module._read_run_entry_identity(entry)[1] == run_id:
-                    address = worker_module._buffer_field_addr(entry, 0)
-                    generation = worker_module._mailbox_load_u64(address + worker_module._OFF_ENTRY_GENERATION)
-                    assert generation % 2 == 1, "the parent already reclaimed a supposedly pending entry"
-                    return worker_module._mailbox_load_i32(address + worker_module._OFF_ENTRY_STATE)
-            finally:
-                entry.release()
-        pytest.fail("this real child has no entry for the accepted run")
-
-    try:
-        assert worker._chip_run_resource_set_counts == [depth]
-        yield worker, control, handle, entry_state
-    finally:
-        control.test_progress_set(16, 1)
-        control.test_progress_set(3, 1)
-        worker.close()
+    return ChipRankCase(tmp_path, runtime, monkeypatch, request.param, request.param, True)
 
 
 @pytest.fixture
-def l3_progress_owner(monkeypatch, kernel_symbol_runtime, request):
-    """Real local parent/child with only the runtime transport replaced by CPU leaves."""
-    from simpler_setup.runtime_builder import RuntimeBuilder  # noqa: PLC0415
-
-    monkeypatch.setattr(logging.getLogger("simpler"), "level", logging.WARNING)
+def l3_progress_owner(tmp_path, monkeypatch, kernel_symbol_runtime, request):
     runtime = kernel_symbol_runtime(borrowed=True, memory=True, progress=True)
-    control = ctypes.CDLL(str(runtime))
-    control.test_progress_set.argtypes = [ctypes.c_int, ctypes.c_int]
-    control.test_progress_set.restype = None
-    control.test_progress_wait.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int]
-    control.test_progress_get.argtypes = [ctypes.c_int]
-    assert control.test_progress_init() == 0
-    bins = SimpleNamespace(host_path=runtime, aicpu_path=os.devnull, aicore_path=os.devnull)
-    monkeypatch.setattr(RuntimeBuilder, "get_binaries", lambda *_: bins)
     depths = getattr(request, "param", 2)
     pipeline_depth, launch_depth = depths if isinstance(depths, tuple) else (2, depths)
-    worker = Worker(
-        level=3,
-        device_ids=[0],
-        num_sub_workers=0,
-        platform="a2a3sim",
-        runtime="tensormap_and_ringbuffer",
-        pipeline_depth=pipeline_depth,
-        launch_depth=launch_depth,
-    )
+    return ChipRankCase(tmp_path, runtime, monkeypatch, pipeline_depth, launch_depth, False)
+
+
+def mpi_chip_driver_case(context):
+    from simpler_setup.tools.mpi_chip_evidence import ChipEvidence  # noqa: PLC0415
+    from tests.ut.py.test_worker._mpi_chip_harness import install_driver  # noqa: PLC0415
+
+    name, parameters, semantic = json.loads(os.environ["SIMPLER_TEST_CHIP_CASE"])
+    owner = context.create_worker()
+    driver = install_driver()
     target = ChipCallable.build(signature=[], func_name="physical_delivery", binary=b"\0", children=[])
-    handle = worker.register(target)
-    worker.init()
+    handle = owner.register(target)
+    evidence = ChipEvidence(owner, 0)
+
+    def phase(run_id):
+        rows = [r for r in evidence.read()[1] if r.parent_run == run_id]
+        return rows[-1].phase.name if rows else None
+
+    sent = []
+    if name == "test_l3_newly_staged_successor_activates_before_requested_predecessor_observation":
+        from simpler.remote_l3_protocol import decode_frame_header  # noqa: PLC0415
+
+        hub = context._progress._hub
+
+        class RecordingHub:
+            def __getattr__(self, attribute):
+                return getattr(hub, attribute)
+
+            def poll_outbound(self, timeout):
+                item = hub.poll_outbound(timeout)
+                if item is not None:
+                    sent.append(decode_frame_header(bytes(item[3])))
+                return item
+
+        context._progress._hub = RecordingHub()
+    fixture = (owner, driver, handle, phase) if semantic else (owner, driver, handle)
+    if name == "test_l3_newly_staged_successor_activates_before_requested_predecessor_observation":
+        fixture = (*fixture, sent)
     try:
-        yield worker, control, handle
+        method = getattr(TestWorkerNativeChip, name).__wrapped__
+        method(TestWorkerNativeChip(), fixture, **parameters)
     finally:
-        control.test_progress_set(3, 1)
-        worker.close()
+        for gate in (16, 28, 31, 3):
+            driver.test_progress_set(gate, 1)
+        owner.close()
 
 
 def _submit_progress_call(worker, handle):
@@ -1016,72 +984,11 @@ class TestChipWorkerKernelSymbols:
 
 
 class TestWorkerNativeChip:
-    def test_ready_frame_is_consumed_before_blocking_observation(self, l3_progress_owner):
-        import simpler.worker as worker_module  # noqa: PLC0415
-        from simpler.task_interface import (  # noqa: PLC0415
-            MAILBOX_RUN_ENTRY_STRIDE,
-            MAILBOX_RUN_ENTRY_TABLE_OFFSET,
-            mailbox_run_entry_count,
-        )
-
-        worker, control, handle = l3_progress_owner
-        shared = worker._chip_shms[0].buf
-        assert shared is not None
-        base = ctypes.addressof(ctypes.c_char.from_buffer(shared))
-        request_words = [
-            base
-            + MAILBOX_RUN_ENTRY_TABLE_OFFSET
-            + index * MAILBOX_RUN_ENTRY_STRIDE
-            + worker_module._OFF_ENTRY_OBSERVATION_REQUESTED
-            for index in range(mailbox_run_entry_count(2))
-        ]
-        frame_states = [
-            base + (index + 1) * worker_module.MAILBOX_FRAME_SIZE + worker_module._OFF_STATE
-            for index in range(worker_module.MAILBOX_REQUEST_FRAMES)
-        ]
-
-        def wait_for_word(addresses, expected):
-            deadline = time.monotonic() + 3
-            while not any(worker_module._mailbox_load_i32(word) == expected for word in addresses):
-                assert time.monotonic() < deadline, "parent did not publish the expected mailbox state"
-                time.sleep(0.001)
-
-        # Hold the child's execution poll after the frame scan and before result observation.
-        control.test_progress_set(29, 1)
-        control.test_progress_set(9, 1)
-        first = _submit_progress_call(worker, handle)
-        second = None
-        observer = threading.Thread(target=first.wait, kwargs={"timeout": 10})
-        try:
-            assert control.test_progress_wait(30, 1, 3000)
-            control.test_progress_set(9, 0)
-            observer.start()
-            wait_for_word(request_words, 1)
-            second = _submit_progress_call(worker, handle)
-            wait_for_word(frame_states, worker_module._PREPARE_READY)
-            control.test_progress_set(31, 1)
-
-            assert control.test_progress_wait(0, 2, 2000), "B must prepare while A's result is still pending"
-            assert observer.is_alive()
-        finally:
-            for release in (31, 28, 16, 3):
-                control.test_progress_set(release, 1)
-            if observer.ident is not None:
-                observer.join(10)
-                assert not observer.is_alive()
-            first.wait(timeout=10)
-            if second is not None:
-                second.wait(timeout=10)
-
+    @mpi_chip_case
     def test_l3_newly_staged_successor_activates_before_requested_predecessor_observation(self, l3_progress_owner):
-        from simpler import worker as worker_module  # noqa: PLC0415
-        from simpler.task_interface import (  # noqa: PLC0415
-            MAILBOX_RUN_ENTRY_STRIDE,
-            MAILBOX_RUN_ENTRY_TABLE_OFFSET,
-            mailbox_run_entry_count,
-        )
+        from simpler.remote_l3_protocol import FrameType  # noqa: PLC0415
 
-        worker, control, handle = l3_progress_owner
+        worker, control, handle, sent = l3_progress_owner
         control.test_progress_set(26, 1)
         control.test_progress_set(29, 1)
         first = _submit_progress_call(worker, handle)
@@ -1092,33 +999,15 @@ class TestWorkerNativeChip:
         wait_called = threading.Event()
 
         def entry_snapshot(dispatch_id):
-            shared = worker._chip_shms[0].buf  # noqa: SLF001 -- identity-checked observation of actual parent publication
-            assert shared is not None
-            count = mailbox_run_entry_count(2)
-            base = ctypes.addressof(ctypes.c_char.from_buffer(shared))
-            for index in range(count):
-                offset = MAILBOX_RUN_ENTRY_TABLE_OFFSET + index * MAILBOX_RUN_ENTRY_STRIDE
-                address = base + offset
-                generation = worker_module._mailbox_load_u64(address + worker_module._OFF_ENTRY_GENERATION)
-                if generation % 2 == 0:
-                    continue
-                view = shared[offset : offset + MAILBOX_RUN_ENTRY_STRIDE]
-                try:
-                    identity = worker_module._read_run_entry_identity(view)
-                finally:
-                    view.release()
-                state = worker_module._mailbox_load_i32(address + worker_module._OFF_ENTRY_STATE)
-                requested = worker_module._mailbox_load_i32(address + worker_module._OFF_ENTRY_OBSERVATION_REQUESTED)
-                if worker_module._mailbox_load_u64(address + worker_module._OFF_ENTRY_GENERATION) != generation:
-                    continue
-                if identity[4] == dispatch_id:
-                    return {
-                        "identity": identity,
-                        "entry_generation": generation,
-                        "state": state,
-                        "requested": requested,
-                    }
-            return None
+            row = next((r for r in worker._worker._chip_snapshot(0)[1] if r.parent_run == dispatch_id), None)
+            if row is None:
+                return None
+            return dict(
+                sequence=row.sequence,
+                activated=row.activation_sent,
+                phase=row.phase.name,
+                requested=any(f.frame_type == FrameType.TASK_OBSERVE and f.sequence == row.sequence for f in sent),
+            )
 
         def wait_entry(dispatch_id, condition):
             deadline = time.monotonic() + 5.0
@@ -1150,19 +1039,15 @@ class TestWorkerNativeChip:
             assert control.test_progress_wait(30, 1, 5000), "A poll follows B staging, before this iteration's observer"
             # The actual parent, not the test, authorizes B while the child is
             # held after staging. A's first request must follow that publication.
-            before_release = wait_entry(2, lambda row: row["state"] == worker_module._ACTIVATE)
-            first_requested = wait_entry(1, lambda row: row["requested"] == 1)
+            before_release = wait_entry(2, lambda row: row["activated"])
+            first_requested = wait_entry(1, lambda row: row["requested"])
+            signals = [(f.frame_type, f.sequence) for f in sent]
+            assert signals.index((FrameType.TASK_ACTIVATE, before_release["sequence"])) < signals.index(
+                (FrameType.TASK_OBSERVE, first_requested["sequence"])
+            )
             control.test_progress_set(31, 1)
             assert control.test_progress_wait(2, 1, 5000), "A strong observer must reach its controlled native leaf"
-            second_activated = wait_entry(
-                2,
-                lambda row: row["state"]
-                in (
-                    worker_module._ACTIVATE,
-                    worker_module._TASK_LAUNCHED,
-                    worker_module._TASK_ENDED,
-                ),
-            )
+            second_activated = wait_entry(2, lambda row: row["activated"])
             launched = control.test_progress_get(1)
             print(
                 "STAGED_OBSERVER_ORDER "
@@ -1181,7 +1066,7 @@ class TestWorkerNativeChip:
                 ),
                 flush=True,
             )
-            assert control.test_progress_get(5) != os.getpid(), "this must exercise the real forked child"
+            assert control.test_progress_get(5) != os.getpid(), "this must exercise the L2 MPI rank"
             assert not result, "A observer must still be held by the existing transport leaf"
             assert launched == 2, "A's requested observer blocked the already parent-authorized successor B"
         finally:
@@ -1197,130 +1082,43 @@ class TestWorkerNativeChip:
     @pytest.mark.parametrize("mapped", [False, True])
     @pytest.mark.parametrize("recovery_required", [False, True], ids=["safe-terminal", "unproven-terminal"])
     def test_staged_observation_snapshot_never_reads_a_terminal_published_entry(self, mapped, recovery_required):
-        import ast  # noqa: PLC0415
-        import inspect  # noqa: PLC0415
+        from unittest.mock import Mock  # noqa: PLC0415
 
-        from simpler import worker as worker_module  # noqa: PLC0415
+        from simpler.mpi_chip_progress import MpiChipProgress  # noqa: PLC0415
+        from simpler.remote_l3_protocol import Frame  # noqa: PLC0415
 
-        # Execute the actual helper and observer loop, without native/runtime
-        # setup. The leaf makes every access after B's final publication fail.
-        tree = ast.parse(inspect.getsource(worker_module._run_chip_main_loop))
-        frame_loop = next(
-            node
-            for node in ast.walk(tree)
-            if isinstance(node, ast.FunctionDef) and node.name == "run_staged_frame_loop"
+        worker, first, successor = Mock(), Mock(), Mock()
+        first.launched = True
+        first.done.side_effect = RuntimeError("native observation failed")
+        successor.launched = False
+        successor.preparation_disposition.value = 1
+        successor.lease_identity = (1, 3, 2)
+        successor._owner_recovery_required = recovery_required
+        successor.done.side_effect = AssertionError("looked at an already retired successor")
+        run_a, run_b = Mock(), Mock()
+        worker._stage_mpi_chip_task.side_effect = [(run_a, first), (run_b, successor)]
+        worker._chip_worker.admissible_run_resource_sets = 2
+        sent = []
+        queue = MpiChipProgress(
+            worker,
+            SimpleNamespace(send_frame=lambda h, p: sent.append(Frame(h, p))),
+            {"session_id": 1, "worker_id": 0},
+            2,
         )
-        activation = next(
-            node
-            for node in frame_loop.body
-            if isinstance(node, ast.FunctionDef) and node.name == "activate_pending_runs"
-        )
-        discard = next(
-            node
-            for node in ast.walk(tree)
-            if isinstance(node, ast.FunctionDef) and node.name == "discard_unlaunched_ccu"
-        )
-        observation = next(
-            node
-            for node in ast.walk(frame_loop)
-            if isinstance(node, ast.For)
-            and any(isinstance(child, ast.Name) and child.id == "requested" for child in ast.walk(node))
-        )
-        events = []
-        terminal_b = False
-        a_run = SimpleNamespace(launched=True, lane_poisoned=False)
-        # A terminal native run returns from abandon without changing its cleanup proof.
-        b_run = SimpleNamespace(abandon=lambda: events.append("abandon-b"), _owner_recovery_required=recovery_required)
-        a = SimpleNamespace(
-            index=0,
-            identity=(1,),
-            entry_addr=100,
-            entry_buf=b"a",
-            activated=True,
-            native_activated=True,
-            chip_run=a_run,
-            ended_published=True,
-        )
-        b = SimpleNamespace(
-            index=1,
-            identity=(2,),
-            entry_addr=200,
-            entry_buf=b"b",
-            activated=False,
-            native_activated=False,
-            ccu_binding=None,
-            chip_run=b_run,
-            ended_published=False,
-        )
-        # The production sort uses dispatch_id at identity index4.
-        a.identity = (0, 0, 0, 0, 1)
-        b.identity = (0, 0, 0, 0, 2)
-        staged_runs = {0: a, 1: b}
-        host_uses = {b.identity} if mapped else set()
-
-        def load(address):
-            if terminal_b and address >= b.entry_addr:
-                raise AssertionError("read B after its final terminal publication")
-            return worker_module._ACTIVATE if address == b.entry_addr + worker_module._OFF_ENTRY_STATE else 1
-
-        def fail(staged, message):
-            nonlocal terminal_b
-            assert staged is b and "stale activation" in message
-            events.append("terminal-b")
-            terminal_b = True
-
-        def publish(staged):
-            assert staged is a
-            events.append("observe-a")
-            staged_runs.pop(staged.index)
-            return 0, ""
-
-        wrapper = ast.FunctionDef(
-            name="exercise",
-            args=ast.arguments(posonlyargs=[], args=[], kwonlyargs=[], kw_defaults=[], defaults=[]),
-            body=[ast.parse('shutdown_message = ""').body[0], discard, activation, observation],
-            decorator_list=[],
-        )
-
-        def release_host_use(identity):
-            assert identity == b.identity
-            host_uses.remove(identity)
-            events.append("release-host-b")
-
-        context = {
-            "_StagedRun": SimpleNamespace,
-            "import_registry": SimpleNamespace(
-                host_mappings=SimpleNamespace(release=release_host_use) if mapped else None
-            ),
-            "_format_exc": worker_module._format_exc,
-            "staged_runs": staged_runs,
-            "device_id": 0,
-            "live_execution": False,
-            "pending_activation": True,
-            "pressure": False,
-            "_mailbox_load_i32": load,
-            "_read_run_entry_identity": lambda buf: a.identity if buf == b"a" else (),
-            "fail_run": fail,
-            "publish_completed_run": publish,
-            **{
-                name: getattr(worker_module, name)
-                for name in ("_ACTIVATE", "_OFF_ENTRY_STATE", "_OFF_ENTRY_OBSERVATION_REQUESTED")
-            },
-        }
-        code = compile(
-            ast.fix_missing_locations(ast.Module(body=[wrapper], type_ignores=[])),
-            str(Path(worker_module.__file__)),
-            "exec",
-        )
-        exec(code, context)  # noqa: S102 -- source-connected host-only loop control, no SDK or replacement executor
-        context["exercise"]()
-        expected = ["abandon-b"]
+        queue.stage(1, False, None, None, None, [], [], dispatch=None)
+        queue.stage(2, True, None, None, None, [], ["mapping"] if mapped else [], dispatch=None)
+        queue.poll()
+        successor.abandon.assert_called_once()
+        run_b.wait.assert_called_once()
+        successor.done.assert_not_called()
         if mapped and not recovery_required:
-            expected.append("release-host-b")
-        assert events == [*expected, "terminal-b", "observe-a"]
-        assert host_uses == ({b.identity} if mapped and recovery_required else set())
-        assert not staged_runs
+            worker.release_buffer.assert_called_once_with("mapping")
+        else:
+            worker.release_buffer.assert_not_called()
+        assert [f.header.sequence for f in sent if f.header.frame_type.name == "COMPLETION"] == [1, 2]
+        assert not queue.tasks
 
+    @mpi_chip_case
     def test_l3_failed_child_does_not_freshly_publish_unobserved_successor_success(self, l3_progress_owner):
         worker, control, handle = l3_progress_owner
         control.test_progress_set(12, 1)  # One native observer reports an error; the later observer returns zero.
@@ -1328,7 +1126,7 @@ class TestWorkerNativeChip:
         first = _submit_progress_call(worker, handle)
         second = _submit_progress_call(worker, handle)
         assert control.test_progress_wait(1, 2, 5000)
-        assert control.test_progress_get(5) != os.getpid(), "the native leaves must execute in the forked child"
+        assert control.test_progress_get(5) != os.getpid(), "the native leaves must execute in the L2 MPI rank"
         outcomes = {}
         try:
             control.test_progress_set(9, 1)
@@ -1376,6 +1174,7 @@ class TestWorkerNativeChip:
             control.test_progress_set(3, 1)
 
     @pytest.mark.parametrize("l3_progress_owner", [(1, 1), (2, 2)], indirect=True)
+    @mpi_chip_case
     def test_l3_explicit_wait_reaches_a_launched_call_before_physical_end(self, l3_progress_owner):
         worker, control, handle = l3_progress_owner
         run = _submit_progress_call(worker, handle)
@@ -1404,6 +1203,7 @@ class TestWorkerNativeChip:
         assert control.test_progress_get(4) == 1
 
     @pytest.mark.parametrize("semantic_terminal_owner", [2], indirect=True, ids=["staged-grant2"])
+    @mpi_chip_case
     def test_refill_launches_before_a_predecessor_strong_observer(self, semantic_terminal_owner):
         worker, control, handle, _entry_state = semantic_terminal_owner
 
@@ -1413,7 +1213,7 @@ class TestWorkerNativeChip:
         first = submit()
         second = submit()
         assert control.test_progress_wait(1, 2, 5000), "A and B were not both actually launched"
-        assert control.test_progress_get(5) == worker._chip_pids[0] != os.getpid()
+        assert control.test_progress_get(5) == worker._worker._chip_snapshot(0)[0] != os.getpid()
         assert control.test_progress_get(9) == control.test_progress_get(10) == 0
         third, errors = [], []
         submit_finished = threading.Event()
@@ -1465,21 +1265,20 @@ class TestWorkerNativeChip:
             run.wait(timeout=5)
 
     @pytest.mark.parametrize("observed_rc", [0, -735], ids=["success", "observed-error"])
+    @mpi_chip_case
     def test_chip_child_waits_for_observation_before_terminal(self, semantic_terminal_owner, observed_rc):
-        import simpler.worker as worker_module  # noqa: PLC0415
-
         worker, control, handle, entry_state = semantic_terminal_owner
         control.test_progress_set(18, observed_rc)
         control.test_progress_set(9, 1)
         run = worker.submit(lambda orch, args, cfg: orch.submit_next_level(handle, TaskArgs(), worker=0))
         assert control.test_progress_wait(1, 1, 5000), "the real child did not launch"
-        assert control.test_progress_get(5) == worker._chip_pids[0] != os.getpid()
+        assert control.test_progress_get(5) == worker._worker._chip_snapshot(0)[0] != os.getpid()
         control.test_progress_set(9, 1)
         try:
             assert control.test_progress_wait(2, 1, 5000), "physical completion never reached strong observation"
             assert control.test_progress_get(37) >= 1, "the actual physical-completion CAPI never returned complete"
             state_before = entry_state(run._run_id)
-            assert state_before not in (worker_module._TASK_DONE, worker_module._TASK_FAILED)
+            assert state_before is not None and state_before not in ("COMPLETED", "FAILED")
             assert not run.done, "physical completion alone published a semantic terminal result"
             assert control.test_progress_get(4) == 0, "finalization escaped the blocked observer"
             assert control.test_progress_get(21) == 0, "Program output escaped the blocked observer"
@@ -1515,6 +1314,7 @@ class TestWorkerNativeChip:
             flush=True,
         )
 
+    @mpi_chip_case
     def test_chip_child_close_waits_for_observation(self, semantic_terminal_owner):
         worker, control, handle, _entry_state = semantic_terminal_owner
         control.test_progress_set(9, 1)
@@ -1575,7 +1375,9 @@ class TestWorkerNativeChip:
         assert control.test_progress_init() == 0
         bins = SimpleNamespace(host_path=runtime, aicpu_path=os.devnull, aicore_path=os.devnull)
         monkeypatch.setattr(RuntimeBuilder, "get_binaries", lambda *_: bins)
-        worker = Worker(level=2, device_id=0, platform="a2a3sim", runtime="tensormap_and_ringbuffer")
+        worker = Worker(
+            level=2, _mpi_job_rank=True, device_id=0, platform="a2a3sim", runtime="tensormap_and_ringbuffer"
+        )
         target = worker.register(
             ChipCallable.build(signature=[ArgDirection.IN], func_name="early_error", binary=b"\0", children=[])
         )
@@ -1675,7 +1477,7 @@ class TestWorkerNativeChip:
         assert control.test_progress_init() == 0
         bins = SimpleNamespace(host_path=runtime, aicpu_path=os.devnull, aicore_path=os.devnull)
         monkeypatch.setattr(RuntimeBuilder, "get_binaries", lambda *_: bins)
-        worker = Worker(level=2, device_id=0, platform="a2a3sim", runtime="host_build_graph")
+        worker = Worker(level=2, _mpi_job_rank=True, device_id=0, platform="a2a3sim", runtime="host_build_graph")
         target = worker.register(
             ChipCallable.build(signature=[ArgDirection.IN], func_name="returned_error", binary=b"\0", children=[])
         )
@@ -1763,73 +1565,42 @@ class TestWorkerNativeChip:
     def test_chip_child_owns_native_runtime_and_finalizes_once(
         self, monkeypatch, kernel_symbol_runtime, reject_prepare
     ):
-        import simpler.worker as worker_module  # noqa: PLC0415
+        from simpler_setup.runtime_builder import RuntimeBuilder  # noqa: PLC0415
 
         runtime = kernel_symbol_runtime(borrowed=True, memory=True)
         observer = ctypes.CDLL(str(runtime))
         registered, closed = observer.test_registrations(), observer.test_closes()
-        target = ChipCallable.build(signature=[], func_name="child_native", binary=b"\0", children=[])
         bins = SimpleNamespace(host_path=runtime, aicpu_path=os.devnull, aicore_path=os.devnull)
-        captured = []
-        flushed = []
-
-        def refuse_wrapper():
-            pytest.fail("chip child must not construct the public ChipWorker wrapper")
-
-        def serve(native, *_args, prepared, **_kwargs):
-            assert isinstance(native, _ChipWorker)
-            assert native.initialized
-            assert native._execution_environment is not None
-            assert native._execution_environment[4] is False
-            assert prepared == {7}
-            backing = native.malloc(16)
-            payload = ctypes.create_string_buffer(b"0123456789abcdef")
-            result = ctypes.create_string_buffer(16)
-            native.copy_to(backing, ctypes.addressof(payload), 16)
-            native.copy_from(ctypes.addressof(result), backing, 16)
-            assert result.raw == payload.raw[:16]
-            native.free(backing)
-            captured.append(native)
-
-        # `worker.py` reaches task_interface only through `from … import`, so a
-        # reintroduced wrapper construction resolves against this module's globals
-        # and nowhere else. The name is absent from them today, hence raising=False.
-        monkeypatch.setattr(worker_module, "ChipWorker", refuse_wrapper, raising=False)
-        monkeypatch.setattr(worker_module, "_run_chip_main_loop", serve)
-        monkeypatch.setattr(worker_module, "_flush_host_log_or_warn", lambda context: flushed.append(context) or True)
-        mailbox = memoryview(bytearray(worker_module.mailbox_size(2)))
-        if reject_prepare:
-
-            def fail_preparation(*_args, **_kwargs):
-                raise RuntimeError("injected prepare failure")
-
-            monkeypatch.setattr(worker_module, "_ensure_prepared", fail_preparation)
-        worker_module._chip_process_loop(
-            mailbox,
-            bins,
-            0,
-            {7: target},
-            {},
-            {},
-            worker_module.mint_owner_instance_id(),
-            worker_module.mint_owner_instance_id(),
-            worker_module.mint_owner_instance_id(),
-            platform="a2a3sim",
-            runtime="tensormap_and_ringbuffer",
-        )
-        assert observer.test_registrations() == registered + (not reject_prepare)
+        monkeypatch.setattr(RuntimeBuilder, "get_binaries", lambda *_: bins)
+        owner = Worker(level=2, _mpi_job_rank=True, device_id=0, platform="a2a3sim", runtime="tensormap_and_ringbuffer")
+        owner.register(ChipCallable.build(signature=[], func_name="child_native", binary=b"\0", children=[]))
+        native = None
+        try:
+            observer.test_set_register_rc(-97 if reject_prepare else 0)
+            if reject_prepare:
+                with pytest.raises(RuntimeError, match="-97"):
+                    owner.init()
+            else:
+                owner.init()
+                native = owner._chip_worker
+                assert native is not None and isinstance(native, _ChipWorker)
+                assert native.initialized
+                assert native._execution_environment[4] is False
+                backing = native.malloc(16)
+                payload = ctypes.create_string_buffer(b"0123456789abcdef")
+                result = ctypes.create_string_buffer(16)
+                native.copy_to(backing, ctypes.addressof(payload), 16)
+                native.copy_from(ctypes.addressof(result), backing, 16)
+                assert result.raw == payload.raw[:16]
+                native.free(backing)
+        finally:
+            owner.close()
+            observer.test_set_register_rc(0)
+        assert observer.test_registrations() == registered + int(not reject_prepare)
         assert observer.test_closes() == closed + 1
-        assert len(flushed) == 1
-        if reject_prepare:
-            assert captured == []
-            assert (
-                worker_module._mailbox_load_i32(worker_module._buffer_field_addr(mailbox, worker_module._OFF_STATE))
-                == worker_module._INIT_FAILED
-            )
-        else:
-            assert len(captured) == 1
-            assert not captured[0].initialized
-            assert captured[0]._execution_environment is None
+        assert owner._chip_worker is None
+        if native is not None:
+            assert not native.initialized and native._execution_environment is None
 
     def test_direct_worker_owns_native_chip_without_public_wrapper(self, monkeypatch, kernel_symbol_runtime):
         import simpler.worker as worker_module  # noqa: PLC0415
@@ -1850,7 +1621,7 @@ class TestWorkerNativeChip:
             pytest.fail("direct L2 must not construct the public ChipWorker wrapper")
 
         monkeypatch.setattr(worker_module, "ChipWorker", refuse_wrapper, raising=False)
-        owner = Worker(level=2, device_id=0, platform="a2a3sim", runtime="tensormap_and_ringbuffer")
+        owner = Worker(level=2, _mpi_job_rank=True, device_id=0, platform="a2a3sim", runtime="tensormap_and_ringbuffer")
         target = ChipCallable.build(signature=[], func_name="native_owner", binary=b"\0", children=[])
         handle = owner.register(target)
         try:
@@ -1952,6 +1723,7 @@ class TestPublicWorkerBorrowed:
         monkeypatch.setattr(runtime_builder, "RuntimeBuilder", lambda *_: SimpleNamespace(get_binaries=lambda _: bins))
         worker = Worker(
             level=2,
+            _mpi_job_rank=True,
             device_id=0,
             platform="a2a3",
             runtime="tensormap_and_ringbuffer",
@@ -2043,10 +1815,10 @@ class TestPublicWorkerBorrowed:
             source.close()
 
     def test_h2d_request_is_refused_before_import(self, owner):
-        from simpler.buffer import wrap_fork_inherited  # noqa: PLC0415
+        from simpler.buffer import wrap_process_local_host  # noqa: PLC0415
 
         worker, handle, _ = owner
-        host = wrap_fork_inherited(0x1000, 64, worker._owner_instance_id, 55)
+        host = wrap_process_local_host(0x1000, 64, worker._owner_instance_id, 55)
         args = TaskArgs()
         args.add_tensor(Tensor(host, shapes=(4,), dtype=DataType.FLOAT32))
         with pytest.raises(ValueError, match="does not copy HOST"):
@@ -3329,48 +3101,17 @@ class TestChipWorkerPython:
 # ============================================================================
 
 
-class TestMailboxConfigRoundtrip:
+class TestMpiConfigRoundtrip:
     def test_config_roundtrip(self):
-        # Guards the worker mailbox ABI: pack a CallConfig with _CFG_FMT, then
-        # decode it with _read_config_from_mailbox and assert every field
-        # survives. Catches field-order / offset drift in the packed layout
-        # before it surfaces as a forked-worker failure.
-        from simpler.worker import (  # noqa: PLC0415  # pyright: ignore[reportAttributeAccessIssue]
-            _CFG_FMT,
-            _OFF_CONFIG,
-            Worker,
-            _read_config_from_mailbox,
-        )
+        import struct  # noqa: PLC0415
 
-        cfg = CallConfig()
-        cfg.aicpu_thread_num = 2
-        cfg.enable_chip_swimlane = 3
-        cfg.enable_dump_args = 2
-        cfg.enable_pmu = 5
-        cfg.enable_dep_gen = True
-        cfg.enable_scope_stats = True
-        cfg.runtime_env.ring_task_window = [16, 32, 128, 256]
-        cfg.runtime_env.ring_heap = [1024, 2048, 4096, 8192]
-        cfg.runtime_env.ring_dep_pool = [64, 128, 256, 512]
-        cfg.output_prefix = "/tmp/out"
+        from simpler.remote_l3_protocol import decode_task_payload  # noqa: PLC0415
 
-        buf = bytearray(_OFF_CONFIG + _CFG_FMT.size)
-        _CFG_FMT.pack_into(
-            buf,
-            _OFF_CONFIG,
-            cfg.aicpu_thread_num,
-            cfg.enable_chip_swimlane,
-            int(cfg.enable_dump_args),
-            cfg.enable_pmu,
-            int(cfg.enable_dep_gen),
-            int(cfg.enable_scope_stats),
-            *cfg.runtime_env.ring_task_window,
-            *cfg.runtime_env.ring_heap,
-            *cfg.runtime_env.ring_dep_pool,
-            cfg.output_prefix.encode(),
-        )
-
-        decoded = _read_config_from_mailbox(memoryview(buf))
+        prefix = b"case-root"
+        cfg = struct.pack("<6i12Q", 2, 3, 2, 5, 1, 1, 16, 32, 128, 256, 1024, 2048, 4096, 8192, 64, 128, 256, 512)
+        frame = bytes(32) + struct.pack("<QQIII", 17, 41, 5, 2, 4) + cfg
+        frame += struct.pack("<I", len(prefix)) + prefix + struct.pack("<5I", 0, 0, 0, 0, 0)
+        decoded = decode_task_payload(frame).config
         assert decoded.aicpu_thread_num == 2
         assert decoded.enable_chip_swimlane == 3
         assert decoded.enable_dump_args == 2
@@ -3380,85 +3121,39 @@ class TestMailboxConfigRoundtrip:
         assert decoded.runtime_env.ring_task_window == [16, 32, 128, 256]
         assert decoded.runtime_env.ring_heap == [1024, 2048, 4096, 8192]
         assert decoded.runtime_env.ring_dep_pool == [64, 128, 256, 512]
-        assert decoded.output_prefix == "/tmp/out"
-        ranked = _read_config_from_mailbox(memoryview(buf), chip_rank=2, capture_index=7)
-        assert ranked.output_prefix == "/tmp/out/rank2/d7"
-
-        level_worker = Worker(level=3, num_sub_workers=0)
-        level_worker._topology_worker_id = 5
-        nested = _read_config_from_mailbox(
-            memoryview(buf),
-            chip_rank=2,
-            capture_index=7,
-            level_worker=level_worker,
-        )
-        assert nested.output_prefix == "/tmp/out/node5/rank2/d7"
+        assert decoded.output_prefix == prefix.decode()
 
     def test_level_directory_needs_both_a_prefix_and_parent_identity(self):
-        from simpler.worker import Worker, _level_capture_prefix  # noqa: PLC0415
+        from simpler.worker import _level_capture_prefix  # noqa: PLC0415
 
-        unattached = Worker(level=3, num_sub_workers=0)
-        attached = Worker(level=3, num_sub_workers=0)
-        attached._topology_worker_id = 4
-
-        assert _level_capture_prefix("/tmp/out", unattached) == "/tmp/out"
-        assert _level_capture_prefix("", attached) == ""
-        assert _level_capture_prefix("/tmp/out", attached) == "/tmp/out/node4"
-
-    def test_rank_directory_covers_every_diagnostic(self):
-        # rankN/dN separates one ChipWorker child's artifacts from its siblings',
-        # which every diagnostic needs.
-        from simpler.worker import (  # noqa: PLC0415  # pyright: ignore[reportAttributeAccessIssue]
-            _CFG_FMT,
-            _OFF_CONFIG,
-            _read_config_from_mailbox,
+        owner = Worker(level=3)
+        assert _level_capture_prefix("case-root", owner) == "case-root"
+        owner._mpi_direct_session = SimpleNamespace(
+            parent_rank=1, topology=SimpleNamespace(executor_for_rank=lambda rank: SimpleNamespace(worker_id=4))
         )
+        assert _level_capture_prefix("", owner) == ""
+        assert _level_capture_prefix("case-root", owner) == "case-root/node4"
 
-        def decode(**flags):
-            cfg = CallConfig()
-            cfg.output_prefix = "/tmp/out"
-            for name, value in flags.items():
-                setattr(cfg, name, value)
-            buf = bytearray(_OFF_CONFIG + _CFG_FMT.size)
-            _CFG_FMT.pack_into(
-                buf,
-                _OFF_CONFIG,
-                cfg.aicpu_thread_num,
-                cfg.enable_chip_swimlane,
-                int(cfg.enable_dump_args),
-                cfg.enable_pmu,
-                int(cfg.enable_dep_gen),
-                int(cfg.enable_scope_stats),
-                *cfg.runtime_env.ring_task_window,
-                *cfg.runtime_env.ring_heap,
-                *cfg.runtime_env.ring_dep_pool,
-                cfg.output_prefix.encode(),
-            )
-            return _read_config_from_mailbox(memoryview(buf), chip_rank=1, capture_index=0)
+    @pytest.mark.parametrize("flag", [None, "enable_dep_gen", "enable_chip_swimlane", "enable_dump_args", "enable_pmu"])
+    def test_rank_directory_covers_every_diagnostic(self, flag):
+        from simpler.remote_l3_session import _mpi_diagnostic_prefix  # noqa: PLC0415
 
-        dep_gen_only = decode(enable_dep_gen=True)
-        assert dep_gen_only.output_prefix == "/tmp/out/rank1/d0"
-        swimlane = decode(enable_chip_swimlane=4)
-        assert swimlane.output_prefix == "/tmp/out/rank1/d0"
-
-        # No diagnostic at all: nothing is written below output_prefix, so the
-        # child leaves the case root alone.
-        assert decode().output_prefix == "/tmp/out"
+        config = CallConfig()
+        config.output_prefix = "case-root"
+        if flag:
+            setattr(config, flag, True if flag == "enable_dep_gen" else 1)
+        worker = Worker(level=2)
+        prefix = _mpi_diagnostic_prefix(worker, {"worker_id": 1}, config, 7)
+        assert prefix == ("case-root/rank1/d7" if flag else "case-root")
 
     def test_dispatch_identity_sidecar_uses_parent_dag_slot(self, tmp_path):
-        from simpler.worker import (  # noqa: PLC0415  # pyright: ignore[reportAttributeAccessIssue]
-            _TASK_PROTOCOL_VERSION,
-            _write_dispatch_identity_sidecar,
-        )
+        from simpler.mpi_chip_progress import ChipDispatch  # noqa: PLC0415
+        from simpler.remote_l3_protocol import TaskDispatchIdentity  # noqa: PLC0415
 
-        _write_dispatch_identity_sidecar(
-            str(tmp_path),
-            frame_identity=(_TASK_PROTOCOL_VERSION, 17, 1, 23, 41, 5, 2, 4),
-            chip_rank=2,
-            capture_index=7,
-            callable_digest=b"\xab" * 32,
-            owner_instance_id=b"\x0f\x1e\x2d\x3c\x4b\x5a\x69\x78",
+        dispatch = ChipDispatch(
+            TaskDispatchIdentity(17, 41, 5, 2, 4), bytes.fromhex("0f1e2d3c4b5a6978"), 2, 7, str(tmp_path), b"\xab" * 32
         )
+        dispatch.record(SimpleNamespace(lease_identity=(1, 23, 41)))
 
         identity = json.loads((tmp_path / "dispatch_identity.json").read_text())
         assert identity == {

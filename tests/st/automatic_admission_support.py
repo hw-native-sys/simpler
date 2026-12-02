@@ -15,7 +15,6 @@ native admission waiters and recorded joined-launch boundaries establish orderin
 
 import contextlib
 import copy
-import ctypes
 import importlib
 import sys
 import threading
@@ -26,29 +25,15 @@ from pathlib import Path
 import pytest
 import torch
 from simpler.task_interface import (
-    MAILBOX_RUN_ENTRY_STRIDE,
-    MAILBOX_RUN_ENTRY_TABLE_OFFSET,
     DataType,
     TaskArgs,
     TensorArgType,
     TensorTransfer,
-    mailbox_run_entry_count,
-)
-from simpler.worker import (
-    _IDLE,
-    _OFF_ENTRY_ADMISSIBLE_SETS,
-    _OFF_ENTRY_GENERATION,
-    _TASK_ACCEPTED,
-    _TASK_DONE,
-    _TASK_ENDED,
-    _TASK_FAILED,
-    _TASK_LAUNCHED,
-    _mailbox_load_i32,
-    _mailbox_load_u64,
 )
 
 from simpler_setup import SceneTestCase
 from simpler_setup.scene_test import build_output_prefix
+from simpler_setup.tools.mpi_chip_evidence import ChipEvidence, TaskPhase, local_chip_pids
 from tests.st.a2a3.host_build_graph.early_enqueue import test_early_enqueue as evidence
 from tests.st.a2a3.host_build_graph.worker_async_fifo.test_worker_async_fifo import (
     _SUB_ENTERED,
@@ -56,6 +41,13 @@ from tests.st.a2a3.host_build_graph.worker_async_fifo.test_worker_async_fifo imp
     _wait_for_release,
 )
 from tests.st.a2a3.tensormap_and_ringbuffer.early_enqueue import test_early_enqueue as stream_evidence
+
+_TASK_ACCEPTED = True
+_TASK_LAUNCHED = TaskPhase.LAUNCHED
+_TASK_ENDED = TaskPhase.ENDED
+_TASK_DONE = TaskPhase.COMPLETED
+_TASK_FAILED = TaskPhase.FAILED
+
 
 _SIZE = 128 * 128
 _TIMEOUT = 60.0
@@ -98,43 +90,16 @@ def until(predicate, label, timeout=_TIMEOUT):
 
 @contextlib.contextmanager
 def entries(worker, endpoint=0):
-    grant = int(worker._chip_run_resource_set_counts[endpoint])
-    mapping = worker._chip_shms[endpoint].buf
-    assert mapping is not None
-    address = ctypes.addressof(ctypes.c_char.from_buffer(mapping))
-    views = []
-    try:
-        for index in range(mailbox_run_entry_count(grant)):
-            offset = MAILBOX_RUN_ENTRY_TABLE_OFFSET + index * MAILBOX_RUN_ENTRY_STRIDE
-            views.append((address + offset, mapping[offset : offset + MAILBOX_RUN_ENTRY_STRIDE]))
-        yield views
-    finally:
-        for _, view in views:
-            view.release()
+    yield ChipEvidence(worker, endpoint)
 
 
 def snapshot(views):
-    before = [_mailbox_load_u64(a + _OFF_ENTRY_GENERATION) for a, _ in views]
-    states = evidence._coherent_snapshot(views)
-    capacities = [_mailbox_load_i32(a + _OFF_ENTRY_ADMISSIBLE_SETS) for a, _ in views]
-    stable_states = states == evidence._coherent_snapshot(views)
-    stable_capacities = capacities == [_mailbox_load_i32(a + _OFF_ENTRY_ADMISSIBLE_SETS) for a, _ in views]
-    after = [_mailbox_load_u64(a + _OFF_ENTRY_GENERATION) for a, _ in views]
-    if states is None or before != after or not stable_states or not stable_capacities:
-        return []
-    return [
-        (identity, state, accepted, generation, capacity)
-        for (identity, state, accepted), generation, capacity in zip(states, after, capacities)
-    ]
+    return views.rows()
 
 
 def completed_capacity(row, run_id):
-    identity, state, accepted, generation, capacity = row
-    # The parent consumes DONE and releases the entry before the whole run
-    # retires. Its even generation preserves this dispatch's terminal report;
-    # an odd IDLE entry is newly allocated and may still carry an old capacity.
-    terminal = state == _TASK_DONE or (state == _IDLE and generation > 0 and generation % 2 == 0)
-    return identity[1] == run_id and accepted == _TASK_ACCEPTED and terminal and capacity > 1
+    identity, state, accepted, _, capacity = row
+    return identity[1] == run_id and accepted and state == _TASK_DONE and capacity > 1
 
 
 class NativeRunTrace(evidence._RunTrace):
@@ -171,7 +136,6 @@ class Observe:
         self.accepted = set()
         self.completed_identities = set()
         self.failed_identities = set()
-        self.mapping_hold = views[0][1][0:1]
         self.thread = threading.Thread(target=self.sample, daemon=True)
 
     def sample(self):
@@ -189,25 +153,16 @@ class Observe:
                     key = evidence._run_key(identity)
                     if key is None or key not in self.case_runs:
                         continue
-                    # Releasing a terminal entry advances its odd ownership
-                    # generation once. It still names that exact accepted lease.
-                    entry_identity = (tuple(identity), generation if generation % 2 else generation - 1)
+                    # MPI sequence and chip lease stay fixed through terminal delivery.
+                    entry_identity = (tuple(identity), generation)
                     if state == _TASK_FAILED and generation > 0:
                         # Failure is not physical proof. It ends only the test's
                         # barrier so the original strong wait can report it.
                         self.failed_identities.add(entry_identity)
-                    elif (
-                        accepted == _TASK_ACCEPTED
-                        and generation > 0
-                        and (
-                            (state == _TASK_ENDED and generation % 2 == 1)
-                            or state == _TASK_DONE
-                            or (state == _IDLE and generation > 0 and generation % 2 == 0)
-                        )
-                    ):
+                    elif accepted == _TASK_ACCEPTED and generation > 0 and state in (_TASK_ENDED, _TASK_DONE):
                         self.completed_identities.add(entry_identity)
                     if state == _TASK_LAUNCHED and accepted == _TASK_ACCEPTED:
-                        assert generation % 2 == 1 and identity[3] > 0
+                        assert generation > 0 and identity[3] > 0
                         full = (*key, identity[3])
                         launched.append(full)
                         self.accepted.add(full)
@@ -233,7 +188,6 @@ class Observe:
         self.stop.set()
         self.thread.join(_TIMEOUT)
         assert not self.thread.is_alive(), "mailbox reader did not stop; its mapping export is retained"
-        self.mapping_hold.release()
         if self.error:
             raise self.error
 
@@ -424,7 +378,7 @@ class AutomaticAdmissionScene(SceneTestCase):
                         "owned HOST inputs after native acceptance",
                     )
                     generation = accepted[3]
-                    submitted.add((tuple(accepted[0]), generation if generation % 2 else generation - 1))
+                    submitted.add((tuple(accepted[0]), generation))
                     # submit returns after Python graph construction. Accepted LAUNCHED
                     # proves native materialization and input copy have completed.
                     tensors[0].fill_(-999)
@@ -556,7 +510,7 @@ class AutomaticAdmissionScene(SceneTestCase):
                     # this pair's owned observation can anchor propagated failure.
                     stream_evidence._assert_stream_observations(
                         trace,
-                        worker._chip_pids[0],
+                        local_chip_pids(worker)[0],
                         case_runs,
                         [
                             (tensors[2], torch.full_like(tensors[2], self.expected(19.0)), good_error),
@@ -650,7 +604,7 @@ class AutomaticOutstandingCloseScene(AutomaticAdmissionScene):
 class AutomaticTwoEndpointScene(AutomaticAdmissionScene):
     def test_run(self, st_platform, st_worker):
         self.assert_mode(st_worker, st_platform)
-        assert len(st_worker._chip_shms) == 2
+        assert len(st_worker._mpi_chip_grants) == 2
         self.prefix = str(build_output_prefix("automatic_two_endpoint_fold"))
         groups = [self.group(st_worker, value) for value in (2.0, 7.0)]
         config = self._build_config({}, output_prefix=self.prefix)

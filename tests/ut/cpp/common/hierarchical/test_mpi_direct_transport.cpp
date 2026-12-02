@@ -42,6 +42,7 @@ std::vector<uint8_t> make_frame(remote_l3::FrameType type, uint64_t sequence, st
 
 std::vector<uint8_t> make_hello() {
     remote_l3::HelloPayload hello;
+    hello.process_id = 1234;
     hello.session_id = SESSION_ID;
     hello.worker_id = WORKER_ID;
     hello.protocol_version = remote_l3::PROTOCOL_VERSION;
@@ -75,6 +76,37 @@ TEST(MpiDirectTransportHub, RoutesRawSlr3FramesWithoutEnvelope) {
     hub->deliver(MPI_RANK, MpiDirectTag::COMMAND_REPLY, completion);
     EXPECT_EQ(transport.wait_for_reply(remote_l3::FrameType::COMPLETION, 11), completion);
     EXPECT_EQ(hub->pending_frame_bytes(), 0U);
+}
+
+TEST(MpiDirectTransportHub, NextLevelAndSubWithLogicalIdZeroHaveDistinctRoutes) {
+    auto hub = std::make_shared<MpiDirectTransportHub>(2 * MAX_FRAME_BYTES);
+    for (int rank : {1, 2}) {
+        const bool sub = rank == 2;
+        const int route = sub ? remote_l3::SUB_ROUTE_BIT : 0;
+        hub->register_route(route, rank, SESSION_ID, "sim");
+        remote_l3::HelloPayload hello;
+        hello.process_id = 1234;
+        hello.session_id = SESSION_ID;
+        hello.worker_id = route;
+        hello.protocol_version = remote_l3::PROTOCOL_VERSION;
+        hello.comm_profile = "sim";
+        hello.ready_state = remote_l3::ReadyState::READY;
+        hello.feature_flags = sub ? remote_l3::HELLO_FEATURE_REMOTE_SUB : 0;
+        remote_l3::FrameHeader header;
+        header.frame_type = remote_l3::FrameType::HELLO;
+        header.session_id = SESSION_ID;
+        header.worker_id = route;
+        hub->deliver(rank, MpiDirectTag::LIFECYCLE, remote_l3::encode_frame(header, remote_l3::encode_hello(hello)));
+        MpiDirectTransport transport(hub, route, 1.0, 1.0);
+        ASSERT_EQ(transport.expect_hello_ready(false, sub).worker_id, route);
+        header.frame_type = remote_l3::FrameType::TASK;
+        header.sequence = 1;
+        transport.submit_frame(remote_l3::encode_frame(header, {}));
+        auto outbound = hub->poll_outbound(0.0);
+        ASSERT_TRUE(outbound);
+        EXPECT_EQ(outbound->target_rank, rank);
+        hub->complete_outbound(outbound->ticket);
+    }
 }
 
 TEST(MpiDirectTransportHub, RejectsUndersizedBudgetAndDuplicateRoutes) {
@@ -146,6 +178,7 @@ TEST(MpiDirectTransport, RejectsHelloProfileAndSessionMismatch) {
         auto hub = std::make_shared<MpiDirectTransportHub>(MAX_FRAME_BYTES);
         hub->register_route(WORKER_ID, MPI_RANK, SESSION_ID, "sim");
         remote_l3::HelloPayload hello;
+        hello.process_id = 1234;
         hello.session_id = mismatch_profile ? SESSION_ID : SESSION_ID + 1;
         hello.worker_id = WORKER_ID;
         hello.protocol_version = remote_l3::PROTOCOL_VERSION;
@@ -187,6 +220,25 @@ TEST(MpiDirectTransport, ProgressApiIsNonBlocking) {
     hub->deliver(MPI_RANK, MpiDirectTag::COMMAND_REPLY, completion);
     ASSERT_TRUE(transport.poll_progress_reply(remote_l3::FrameType::COMPLETION, 21, reply));
     EXPECT_EQ(reply, completion);
+}
+
+TEST(MpiDirectTransport, ExpiredCallerReplyBudgetRetiresOnlyTheAddressedRoute) {
+    auto hub = ready_hub();
+    hub->register_route(WORKER_ID + 1, MPI_RANK + 1, SESSION_ID + 1, "sim");
+    MpiDirectTransport first(hub, WORKER_ID, 1.0, 5.0);
+    MpiDirectTransport other(hub, WORKER_ID + 1, 1.0, 5.0);
+    EXPECT_THROW(first.wait_for_reply(remote_l3::FrameType::CONTROL_REPLY, 17, 0.0), std::runtime_error);
+    auto late = make_frame(remote_l3::FrameType::CONTROL_REPLY, 17);
+    EXPECT_NO_THROW(hub->deliver(MPI_RANK, MpiDirectTag::COMMAND_REPLY, late));
+    EXPECT_THROW(first.wait_for_reply(remote_l3::FrameType::CONTROL_REPLY, 17, 0.0), std::runtime_error);
+    remote_l3::FrameHeader header;
+    header.session_id = SESSION_ID + 1;
+    header.worker_id = WORKER_ID + 1;
+    header.frame_type = remote_l3::FrameType::CONTROL_REPLY;
+    header.sequence = 18;
+    auto reply = remote_l3::encode_frame(header, {});
+    hub->deliver(MPI_RANK + 1, MpiDirectTag::COMMAND_REPLY, reply);
+    EXPECT_EQ(other.wait_for_reply(remote_l3::FrameType::CONTROL_REPLY, 18, 0.0), reply);
 }
 
 TEST(MpiDirectTransport, ShutdownWakesOnlyItsRouteWaiter) {

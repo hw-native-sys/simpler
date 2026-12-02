@@ -3,7 +3,7 @@
 This document defines callable identity for local hierarchical workers.
 `hashid` is the stable identity across the parent process and its local child
 worker processes. Integer execution slots are target-worker internals and are
-not exposed through public APIs, task slots, or mailbox task frames.
+not exposed through public APIs, task slots, or MPI task frames.
 
 Related background:
 
@@ -45,14 +45,7 @@ dispatch. For chip targets, the local implementation also prewarms executable
 state before first use when startup or dynamic register control reaches the
 child before dispatch.
 
-The chip child loop requires a prewarmed callable slot at dispatch:
-`TASK_READY` and `PREPARE_READY` consume only a slot staged via `_CTRL_PREPARE`
-(dynamic register) or via the startup snapshot (initial callables, prepared
-before `INIT_READY`). Reaching either task state for an unprepared callable slot
-is a control-flow error and fails loudly rather than lazily materializing the
-callable in the dispatch path. This registration prewarm is distinct from
-two-frame endpoint `FRAME_STAGED` and from runtime-native run preparation. The
-child never fetches missing callable bytes from the parent.
+The MPI L2 rank receives startup records or dynamic registration controls before its task. It resolves the registered chip callable locally. Callable preparation, task staging, and actual native launch have distinct acknowledgements.
 
 ### Chip Executable Prewarm
 
@@ -142,11 +135,7 @@ Worker topology:
 Submit APIs validate that the selected execution path can resolve the handle's
 namespace. For example, `submit_next_level` on an L3 Worker with chip children
 requires `LOCAL_CHIP`, while `submit_next_level` on an L4 Worker child path
-requires a Python dispatch handle. The receiving child mailbox derives its
-resolver namespace from the selected child path: chip child loops resolve
-against `LOCAL_CHIP`, and SUB children plus next-level Worker-child Python loops
-resolve against `LOCAL_PYTHON`. Local task frames carry only the raw `sha256`
-digest because each current child path has exactly one resolver domain.
+requires a Python dispatch handle. An L2 rank resolves the chip digest in its chip registry. An L3 or SUB rank resolves Python digests in its dispatcher registry.
 
 Each target namespace owns a private mapping:
 
@@ -163,7 +152,7 @@ Rules:
 - `hashid` is valid across the parent and local child workers.
 - `local_slot` is valid only inside the target namespace that allocated it.
 - Public APIs and task records carry `CallableHandle`, not local slots.
-- Local mailbox task frames carry the raw 32-byte digest, not `hashid` strings
+- MPI task frames carry the raw 32-byte digest, not `hashid` strings
   or slots.
 - A parent, scheduler, `Orchestrator`, or user orchestration function must not
   know a child worker's `hashid -> local_slot` mapping.
@@ -346,9 +335,7 @@ worker subset is not part of this contract.
 `orch.submit_next_level(..., worker=...)` and
 `orch.submit_next_level_group(..., workers=...)` require exact submit-time
 placement; they do not define registration scope. NEXT_LEVEL placement uses
-stable worker ids. Local Python Worker children and remote L3 workers use ids
-returned by `add_worker(...)` / `add_remote_worker(...)`; L3 chip worker ids
-are the existing chip worker ids.
+stable Worker IDs in the submitting parent's child table. For an MPI tree, each child's `worker_id` is declared alongside its `parent_rank` in the static topology. Identical child IDs under different parents denote different workers.
 
 `CallableHandle` is the public callable token returned by registration:
 
@@ -394,7 +381,7 @@ This contract covers the `Worker`, `Orchestrator`, and public `ChipWorker`
 wrapper APIs. Manual `callable_id` slots are private implementation details
 inside the worker and the underscore `_ChipWorker` binding ABI. They are not
 valid `CallableHandle` values, orchestration submit arguments, task slots, or
-mailbox task callable references.
+MPI task callable references.
 
 Top-level `Worker.run` keeps the current behavior:
 
@@ -407,8 +394,7 @@ new top-level registration requirement for `Worker.run`.
 
 ### Registry Contract
 
-Each target namespace records local identity state. In the current local
-mailbox implementation this state is intentionally compact:
+Each target namespace owns local identity state.
 
 ```text
 identity_table:
@@ -438,27 +424,7 @@ Repeated public registrations of the same descriptor increment the target-local
 refcount; the target removes local resolution and frees executable state only
 when the refcount reaches zero.
 
-Current local slot reuse rule:
-
-- A child resolves `hashid -> local_slot` immediately before execution.
-- A two-frame chip child may retain two resolved task snapshots while one
-  native run is active: the FIFO-head task and one staged successor. Both remain
-  users of the callable registration until their runs retire.
-- The base control frame is separate from the two task frames. Control commands
-  serialize with other control commands. Device-registry mutation waits until
-  the current native run is finalized, and final unregister also waits until no
-  published task frame still references that digest. Other controls may be
-  serviced while a task frame is active or staged.
-- Callers must not unregister a handle while any run may submit or use it. This
-  run-lifetime rule ensures final unregister cannot release a private slot still
-  retained by an active or staged frame.
-- A single-frame compatibility endpoint reuses the base frame for both task and
-  control traffic and therefore serializes those operations.
-
-This rule prevents stale slot reuse without exposing any extra public field.
-A future multi-flight control channel must add explicit
-`INSTALLED` / `TOMBSTONED` / `FAILED` target states, sequence numbers, and
-in-flight user draining before it can reuse private slots safely.
+A chip rank retains its resolved callable while a task is staged or running. It defers registry mutation until existing chip tasks retire. The caller drains every run that may submit or use a handle before unregistering it. The executable slot can then be reused locally.
 
 ### Registration Failure Contract
 
@@ -469,7 +435,7 @@ Registration remains synchronous and whole-scope. For a given
 1. Parent builds the canonical descriptor and computes the `hashid`.
 2. Parent allocates an unpublished parent-side registration entry and handle
    id, but does not expose it to user code yet.
-3. Parent sends `REGISTER_CALLABLE` to every target in the scope.
+3. The parent prepares and commits registrations on the selected L2/L3 targets. A SUB rank receives its own registration control.
 4. Target validates descriptor bytes, payload digest, feature gates, and
    namespace.
 5. Target installs `hashid -> local_slot`, or increments `ref_count` when the
@@ -485,16 +451,7 @@ If any target fails or times out:
 - If cleanup cannot be confirmed, that target/hashid pair is marked uncertain
   and must not be used again by the current Worker. The current implementation
   has no recovery path other than Worker restart.
-  The local broadcast path returns per-target status; parent-side cleanup sends
-  the reverse unregister only to targets that confirmed install or refcount
-  increment. A cleanup failure on one of those targets marks the hashid
-  uncertain conservatively.
-
-This is failure cleanup with conservative uncertainty handling. The current
-implementation treats `_uncertain_hashids` as an intentional unrecoverable
-terminal state for the Worker lifetime: a marked digest is blocked until the
-Worker restarts. Recovery by successful retry, timeout expiry, or fail-loud
-Worker teardown is deferred to a later design.
+  The parent aborts prepared registrations and unregisters confirmed installs. Loss of a control outcome leaves the affected identity uncertain.
 
 ### Dispatch Contract
 
@@ -509,27 +466,9 @@ unregistering it.
 Parent-side `TaskSlotState` stores the submitted callable's stable identity:
 the 32-byte `sha256` digest plus parent-side scheduling metadata such as
 callable kind and target namespace. It never stores a child-local slot, `cid`,
-local handle id, or any other integer callable identity. Local mailbox task
-frames carry the fixed `sha256` digest.
+local handle id, or any other integer callable identity. Each MPI task frame carries the SHA-256 digest and parent dispatch identity. The receiving peer tracks task progress by the ordered session sequence.
 
-On a two-frame endpoint, the parent also binds the payload to a
-generation-safe dispatch identity:
-
-```text
-WorkerDispatch: task_slot, group_index, dispatch_id, prepare_only
-task-frame trailer: protocol, run_id, pipeline_slot, generation, dispatch_id
-```
-
-`WorkerThread` assigns `dispatch_id` under its lane lock before endpoint submission.
-The callable digest remains part of the immutable payload, while the trailer
-lets both sides reject a stale activation, acceptance, or completion from an
-older use of the same pipeline frame. `FRAME_STAGED` confirms that this exact
-payload has been validated and retained; it does not resolve to a different
-callable identity and does not by itself prove that a native run is prepared.
-An eligible HBG successor normally prepares before this publication when its
-predecessor is already active. A successor staged before any active claim
-publishes validation-only and may later gain a native token without another
-mailbox state transition.
+An L2 rank with multiple native run resources sends preparation, launch and execution-end receipts in `TASK_PROGRESS` messages. Each receipt includes the native lease identity. A validated-only slot may acquire a native preparation token later. Only actual native launch issues the launch receipt. A terminal `COMPLETION` follows strong observation. A single-resource endpoint uses the terminal completion path.
 
 The target child loop owns the final execution resolve:
 
@@ -560,80 +499,13 @@ UNREGISTER_TOMBSTONE_ACTIVE
 ```
 
 Error messages should include worker id, namespace, `hashid`, and operation.
-Two-frame task traffic carries `dispatch_id`, but the base control protocol has
-no separate sequence field and remains single-flight under its control mutex. A
-future multi-flight control channel must add an explicit sequence. Messages
-must not include user-specific local absolute paths.
+MPI frames identify the session, logical worker and sequence. A control reply matches its request and contains an operation-specific result. Error messages omit user-specific absolute paths.
 
-### Local Control Contract
+### MPI control and task reference
 
-Register-family controls carry identity and materialization data, not slots.
-The current local IPC encoding is compact because targets can reconstruct the
-canonical descriptor from the staged materialization payload and their local
-execution context:
+The parent sends the selected registry, callable kind, SHA-256 digest and materialization payload to L2/L3 in a prepare request. It commits or aborts the prepared digest. A SUB rank accepts its register and unregister controls through its own resolver. The owner validates the request before installing local executable state and returns control status.
 
-```text
-callable_hash_digest: uint8[32]
-payload:
-  staged POSIX shm reference for register
-  absent for unregister
-```
-
-Rules:
-
-- Register requests never carry a requested slot.
-- Register replies never expose target-local slots.
-- `target_namespace` and `callable_kind` are determined by the selected worker
-  pool and control sub-command, not by a user-provided slot.
-- Targets reconstruct or parse the staged payload and recompute the canonical
-  descriptor digest locally before install. If a future callable kind cannot
-  reconstruct its canonical descriptor from the staged payload and local
-  context, its control request must carry descriptor bytes explicitly.
-- `REGISTER_CALLABLE` for an already-installed matching hashid increments the
-  target-local `ref_count`.
-- `REGISTER_CALLABLE` for an already-installed hashid with different
-  descriptor or payload digest fails with `HASHID_DESCRIPTOR_MISMATCH`.
-- `UNREGISTER_CALLABLE` identifies entries by `target_namespace` and `hashid`
-  and decrements the target-local `ref_count`.
-- A reply that returns a different `hashid` than requested is invalid.
-
-Local mailbox task callable reference (offsets are relative to the selected
-task frame):
-
-```text
-MAILBOX_OFF_CALLABLE:
-  reserved uint64 = 0
-
-MAILBOX_OFF_ARGS:
-  callable_hash_digest: uint8[32]
-  task_args_blob: bytes
-
-task-frame trailer:
-  protocol, run_id, pipeline_slot, generation, dispatch_id
-```
-
-The local mailbox task frame is fixed to `sha256` and carries only the raw
-32-byte digest. It does not carry `target_namespace`; the receiving child
-mailbox determines the target namespace and resolves the digest in its own
-`identity_table`. On a two-frame endpoint the shared region has a separate base
-control frame followed by task frames for pipeline lease slots 0 and 1. The
-frame index and the serialized lease slot must agree. Only the real native
-launch writes the task frame's sticky acceptance word; successful callable
-resolution and `FRAME_STAGED` do not satisfy the launch fence.
-
-Single-frame endpoints retain the blocking compatibility layout: task and
-control operations alternate on the base frame and the two reserved task-frame
-regions are unused. The current facade enables the two-frame task protocol only
-for direct A2/A3 onboard chip children with a published pipeline depth of at
-least two; this contract does not imply support on A5, simulation, SUB, nested
-Worker, or remote endpoints.
-
-This task frame layout is a clean-break wire-format change from the prior
-integer callable-id layout where `MAILBOX_OFF_CALLABLE` carried the callable
-id. Parent and child processes must use the same mailbox layout version. There
-is no compatibility migration path in the current local fork model. The
-task-args capacity is computed after the digest prefix, so `task_args_blob`
-capacity is reduced by 32 bytes relative to a layout without the prefix.
+A task carries the 32-byte digest, parent run and dispatch identity, configuration, tensor descriptors and scalars. The endpoint tracks the session sequence and native lease through activation, cancellation and completion. See the [wire contract](remote-l3-worker-design/protocol.md).
 
 Unregister uses `hashid` as the target-local primary key:
 
@@ -653,9 +525,7 @@ Target unregister sequence:
 6. Release the private slot for reuse.
 
 The public rule still forbids unregister racing a run that may newly submit the
-handle. The local two-frame endpoint additionally protects already-published
-active and staged frames, so a concurrent final unregister cannot invalidate
-their resolved callable before launch or completion.
+handle. Pending MPI chip tasks retain their local resolution through retirement.
 
 If failed-register cleanup cannot be confirmed, the parent must not dispatch
 that hashid to the uncertain target again during the current Worker lifetime.
@@ -695,21 +565,7 @@ Submit and task records carry identities, not slots:
 - `TaskSlotState` stores the 32-byte digest plus scheduling metadata
   instead of integer callable ids.
 
-Local mailbox task frames are hashid-based:
-
-- The local mailbox task payload is prefixed with the 32-byte `sha256` digest.
-- The existing `TaskArgs` blob follows the digest prefix.
-- Chip and sub child loops resolve `hashid -> local_slot` immediately before
-  execution.
-- A two-frame chip loop retains the resolved slot and immutable payload at
-  `FRAME_STAGED`; an eligible non-diagnostic HBG successor prepares a native
-  token in the lease-selected inactive bank once its predecessor owns the
-  active claim. A successor staged before that claim may gain the token without
-  another state transition. HBG tasks adjacent to diagnostics and all TMR
-  tasks wait for activation and native-run availability.
-- Protocol/run/lease-generation/dispatch identity guards task-frame reuse, and
-  a separate sticky word records only real native launch acceptance.
-- `ChipWorker.run(local_slot)` remains private to the child process.
+A task carries the 32-byte SHA-256 digest. The target resolves it to a private slot. L2 stages the callable and arguments with its native run resources. Its session sequence and native lease identify progress and completion.
 
 Register failure cleanup is conservative:
 
@@ -729,9 +585,9 @@ Required tests:
 | No public slot | Public APIs never return child-local slots. |
 | L3 run unchanged | `Worker.run(raw_orch_fn, ...)` still works at L3+. |
 | Submit handle only | Submit rejects bare strings and raw callables. |
-| Task frame digest | Local mailbox task frames carry the raw 32-byte digest. |
-| Staged-frame digest | A staged successor retains the digest resolution and cannot be activated under a reused frame identity. |
-| Real launch ACK | `FRAME_STAGED` never sets the sticky native-launch marker. |
+| Task frame digest | MPI task frames carry the raw 32-byte digest. |
+| Staged-frame digest | A staged successor retains the resolved callable under its session sequence and native lease. |
+| Real launch ACK | A preparation receipt precedes a separate receipt for actual native launch. |
 | Private slot resolve | Child loop resolves hashid to private slot. |
 | Slot independence | Same hashid runs with different private slots. |
 | Duplicate register | Repeated register returns independent handles. |

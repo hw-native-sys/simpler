@@ -50,6 +50,7 @@ from simpler_setup import Scalar, SceneTestCase, TaskArgsBuilder, TensorArg, sce
 from simpler_setup.elf_parser import extract_text_section
 from simpler_setup.kernel_compiler import KernelCompiler
 from simpler_setup.pto_isa import ensure_pto_isa_root
+from simpler_setup.scene_test import scene_level
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 RUNTIME = "host_build_graph"
@@ -176,6 +177,7 @@ def _find_swimlane_records(output_prefix: Path) -> Path:
 @pytest.mark.platforms(["a5sim", "a5"])
 @pytest.mark.device_count(1)
 @pytest.mark.runtime(RUNTIME)
+@scene_level(2)
 def test_cohort_blocks_land_on_distinct_clusters(st_platform, st_device_ids, tmp_path, assert_cohorts_were_coresident):
     """No cluster runs two blocks of one cohort.
 

@@ -18,15 +18,22 @@ import pytest
 import simpler.worker as worker_mod
 from simpler.ccu import ChipCcuBinding
 from simpler.comm_domain import DomainConfig
+from simpler.mpi_direct_topology import MpiDirectTopology
 from simpler.orchestrator import _callback_run
 from simpler.task_interface import CommDomainHandle
 from simpler.worker import Worker
 
 
+class _CcuTestWorker(SimpleNamespace):
+    _mpi_direct_session = SimpleNamespace(parent_rank=0, topology=MpiDirectTopology.local("a5", device_ids=[3, 4, 5]))
+    _ccu_chip_control = Worker._ccu_chip_control
+    _l3_chip_inventory = Worker._l3_chip_inventory
+
+
 def test_registration_collective_carries_full_context_without_a_domain():
     observed = []
 
-    def control(_kind, chip, _command, payload, _timeout):
+    def control(chip, _command, payload):
         allocation, generation, operation, digest, result = worker_mod._CCU_DOMAIN_REQUEST.unpack_from(payload)
         assert (allocation, generation, operation, digest, result) == (8, 0, 5, b"c" * 32, 0)
         tail = worker_mod._CCU_DOMAIN_REQUEST.size
@@ -37,8 +44,8 @@ def test_registration_collective_carries_full_context_without_a_domain():
         worker_mod.struct.pack_into("<i", reply, tail - 4, 17)
         return reply
 
-    native = type("Native", (), {"control_payload": staticmethod(control)})()
-    worker: Any = SimpleNamespace(
+    native = type("Native", (), {"remote_resource_control": staticmethod(control)})()
+    worker: Any = _CcuTestWorker(
         _worker=native,
         _py_control_timeout_s=1,
         _alloc_id_lock=threading.Lock(),
@@ -56,7 +63,7 @@ def test_registration_collective_identity_survives_different_rank_histories():
     requests = []
     local_caches = {rank: {} for rank in range(3)}
 
-    def control(_kind, chip, _command, payload, _timeout):
+    def control(chip, _command, payload):
         tail = worker_mod._CCU_DOMAIN_REQUEST.size
         collective, count, domain_rank = worker_mod.struct.unpack_from("<QII", payload, tail)
         members = worker_mod.struct.unpack_from(f"<{count}I", payload, tail + 16)
@@ -68,8 +75,8 @@ def test_registration_collective_identity_survives_different_rank_histories():
         worker_mod.struct.pack_into("<i", reply, tail - 4, registration)
         return reply
 
-    native = type("Native", (), {"control_payload": staticmethod(control)})()
-    worker: Any = SimpleNamespace(
+    native = type("Native", (), {"remote_resource_control": staticmethod(control)})()
+    worker: Any = _CcuTestWorker(
         _worker=native,
         _py_control_timeout_s=1,
         _alloc_id_lock=threading.Lock(),
@@ -97,12 +104,12 @@ def _domain(allocation_id=9):
 def test_ccu_collective_drains_all_ranks_after_start_interruption(monkeypatch):
     seen = []
 
-    def control(_kind, rank, _command, payload, _timeout):
+    def control(rank, _command, payload):
         seen.append(rank)
         return payload
 
-    native = type("Native", (), {"control_payload": staticmethod(control)})()
-    worker: Any = SimpleNamespace(
+    native = type("Native", (), {"remote_resource_control": staticmethod(control)})()
+    worker: Any = _CcuTestWorker(
         _worker=native,
         _py_control_timeout_s=1,
     )
@@ -124,7 +131,7 @@ def test_ccu_collective_drains_all_ranks_after_start_interruption(monkeypatch):
 
 
 def test_use_domain_only_records_keepalive_without_launch():
-    worker: Any = SimpleNamespace(level=3, _building_run_resources=worker_mod._RunResources())
+    worker: Any = _CcuTestWorker(level=3, _building_run_resources=worker_mod._RunResources())
     worker._release_domain_handle = lambda *_: None
     domain = _domain()
     with _callback_run(1, worker):
@@ -137,10 +144,10 @@ def test_use_domain_only_records_keepalive_without_launch():
 
 @pytest.mark.parametrize("failed_phase", [11, 12])
 def test_ccu_terminal_cleanup_joins_all_peers_and_retries_only_unfinished_phases(failed_phase):
-    completed = {phase: set() for phase in (11, 12)}
+    completed = {phase: set() for phase in (11, 12, 13)}
     failures = [True]
 
-    def control(_kind, chip, _command, payload, _timeout):
+    def control(chip, _command, payload):
         _, _, phase, _, _ = worker_mod._CCU_DOMAIN_REQUEST.unpack(payload)
         if phase > 11:
             assert completed[phase - 1] == {0, 1, 2}
@@ -151,10 +158,10 @@ def test_ccu_terminal_cleanup_joins_all_peers_and_retries_only_unfinished_phases
         return payload
 
     worker = Worker.__new__(Worker)
-    mailboxes = [bytearray(worker_mod.MAILBOX_FRAME_SIZE) for _ in range(3)]
-    worker._chip_shms = [SimpleNamespace(buf=mailbox) for mailbox in mailboxes]
-    worker._worker = SimpleNamespace(control_payload=control)
-    worker._config = {"device_ids": [0, 1, 2]}
+    worker._mpi_direct_session = SimpleNamespace(
+        parent_rank=0, topology=MpiDirectTopology.local("a5", device_ids=[0, 1, 2])
+    )
+    worker._worker = SimpleNamespace(remote_resource_control=control)
     worker._py_control_timeout_s = 1
     worker._ccu_terminal_error = None
     worker._ccu_terminal_lock = threading.Lock()
@@ -168,30 +175,32 @@ def test_ccu_terminal_cleanup_joins_all_peers_and_retries_only_unfinished_phases
     assert worker._ccu_terminal_error is original
     assert completed[failed_phase] == {0, 2}
     assert all(not completed[phase] for phase in range(failed_phase + 1, 13))
-    assert all(mailbox[worker_mod._OFF_CCU_PEERS_STOPPED] == 0 for mailbox in mailboxes)
+    assert completed[13] == set()
     worker._finish_ccu_terminal_cleanup()
-    assert all(mailbox[worker_mod._OFF_CCU_PEERS_STOPPED] == 1 for mailbox in mailboxes)
+    assert completed[13] == {0, 1, 2}
     assert worker._cleanup_journal.empty
     assert worker._ccu_terminal_error is original
-    assert completed == {11: {0, 1, 2}, 12: {0, 1, 2}}
+    assert all(peers == {0, 1, 2} for peers in completed.values())
 
 
 def test_close_resumes_ccu_barrier_after_failed_run_and_failed_first_close():
     parent = Worker(level=3, num_sub_workers=0)
-    parent._config["device_ids"] = [0, 1]
+    topology = MpiDirectTopology.local("a5", device_ids=[3, 9])
+    parent._configure_mpi_direct(
+        topology, 1, Mock(session_snapshot=lambda: (False, "", ())), start_progress=lambda: None
+    )
     native = Mock()
     parent._worker = native
-    parent._chip_shms = [Mock(buf=bytearray(worker_mod.MAILBOX_FRAME_SIZE)) for _ in range(2)]
     calls = {0: [], 1: []}
 
-    def control(_kind, chip, _command, payload, _timeout):
+    def control(chip, _command, payload):
         phase = worker_mod._CCU_DOMAIN_REQUEST.unpack(payload)[2]
         calls[chip].append(phase)
         if chip == 1 and phase == 12 and calls[1].count(12) < 3:
             raise RuntimeError("awaiting stream completion")
         return payload
 
-    native.control_payload.side_effect = control
+    native.remote_resource_control.side_effect = control
     domain = _domain()
     resources = worker_mod._RunResources(ccu_domains={domain.allocation_id: domain})
     original = RuntimeError("execution failed")
@@ -203,7 +212,7 @@ def test_close_resumes_ccu_barrier_after_failed_run_and_failed_first_close():
     assert not parent._cleanup_journal.empty
     assert calls == {0: [11, 12], 1: [11, 12, 12]}
     parent.close()
-    assert calls == {0: [11, 12], 1: [11, 12, 12, 12]}
+    assert calls == {0: [11, 12, 13], 1: [11, 12, 12, 12, 13]}
     assert parent._ccu_terminal_error is original
     assert parent._cleanup_journal.empty
     native.close.assert_called_once()
@@ -258,3 +267,44 @@ def test_l2_failure_aborts_and_keeps_binding_active(failed_operation):
         run.finish()
     assert operations[-1] == 4
     assert binding.active
+
+
+@pytest.mark.parametrize("failed_phase", [11, 12, 13])
+def test_mpi_terminal_barrier_retries_only_unconfirmed_chip_before_reclaim(failed_phase):
+    expected = {0, 1, 2}
+    confirmed = {op: set() for op in (11, 12, 13)}
+    tries = []
+    failure = True
+
+    def control(chip, command, payload):
+        nonlocal failure
+        assert command == int(worker_mod.ControlName.CHIP_CCU_CONTROL)
+        op = worker_mod._CCU_DOMAIN_REQUEST.unpack(payload)[2]
+        if op > 11:
+            assert confirmed[op - 1] == expected
+        tries.append((op, chip))
+        if op == failed_phase and chip == 1 and failure:
+            failure = False
+            raise RuntimeError("unconfirmed chip receipt")
+        confirmed[op].add(chip)
+        return payload
+
+    worker = Worker.__new__(Worker)
+    worker._mpi_direct_session = SimpleNamespace(
+        parent_rank=0, topology=SimpleNamespace(chip_inventory=lambda _: ((4, 9, 2), (1, 0, 2)))
+    )
+    worker._worker = SimpleNamespace(remote_resource_control=control)
+    worker._ccu_terminal_error = None
+    worker._ccu_terminal_lock = threading.Lock()
+    worker._cleanup_journal = worker_mod.CleanupJournal()
+    resources = worker_mod._RunResources(ccu_domains={7: _domain()})
+    with pytest.raises(RuntimeError, match="unconfirmed chip receipt"):
+        worker._stop_run_ccu_domains(resources, RuntimeError("producer failed"))
+    assert confirmed[failed_phase] == {0, 2}
+    assert all(not confirmed[op] for op in range(failed_phase + 1, 14))
+    worker._finish_ccu_terminal_cleanup()
+    assert all(confirmed[op] == expected for op in (11, 12, 13))
+    assert tries.count((failed_phase, 1)) == 2
+    assert all(
+        tries.count((op, chip)) == 1 for op in (11, 12, 13) for chip in expected if (op, chip) != (failed_phase, 1)
+    )

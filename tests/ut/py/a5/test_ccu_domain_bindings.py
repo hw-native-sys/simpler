@@ -17,7 +17,10 @@ from typing import cast
 
 import pytest
 import simpler.worker as worker_module
+from simpler import remote_l3_protocol as wire
 from simpler.ccu import CcuRegistrationHandle, ChipCcuRunSet
+from simpler.mpi_chip_progress import MpiChipProgress
+from simpler.mpi_direct_topology import MpiDirectTopology
 from simpler.task_interface import CommDomainHandle, TaskArgs
 from simpler.worker import CallableHandle, Worker, _RunResources
 
@@ -36,6 +39,7 @@ def worker():
         _control_admission=lambda api: nullcontext(),
         _operation_lease=lambda *a, **k: nullcontext(),
     )
+    owner._ccu_chip_control = lambda chip, payload: Worker._ccu_chip_control(cast(Worker, owner), chip, payload)
     return owner
 
 
@@ -189,7 +193,7 @@ def test_concurrent_registration_publishes_one_complete_handle():
 
 
 def attach_native_registration(owner, control):
-    owner._worker = SimpleNamespace(control_payload=control)
+    owner._worker = SimpleNamespace(remote_resource_control=control)
     owner._ensure_comm_base = lambda: None
     owner._alloc_id_lock = threading.Lock()
     owner._next_alloc_id = 100
@@ -202,7 +206,7 @@ def test_registration_contacts_only_target_and_preserves_full_domain_topology():
     dom = domain()
     observed = []
 
-    def control(_kind, rank, _command, payload, _timeout):
+    def control(rank, _command, payload):
         tail = worker_module._CCU_DOMAIN_REQUEST.size
         context_id, count, logical_rank, ccu_id = worker_module.struct.unpack_from("<QIII", payload, tail)
         members = worker_module.struct.unpack_from(f"<{count}I", payload, tail + 20)
@@ -222,7 +226,7 @@ def test_unknown_registration_result_revokes_domain_reuse():
     dom = domain()
     recipients = []
 
-    def control(_kind, rank, _command, _payload, _timeout):
+    def control(rank, _command, _payload):
         recipients.append(rank)
         raise RuntimeError("registration outcome unknown")
 
@@ -282,7 +286,7 @@ def test_clean_registration_failure_can_retry_without_contacting_other_ranks():
     recipients = []
     reject = True
 
-    def control(_kind, rank, _command, payload, _timeout):
+    def control(rank, _command, payload):
         recipients.append(rank)
         reply = bytearray(payload)
         result = -1 if reject else 10 + rank
@@ -330,26 +334,26 @@ def test_callable_only_needs_to_be_available_on_registration_target():
 def test_registration_holds_worker_until_reply_and_cache_publication(monkeypatch):
     owner = Worker(level=3, num_sub_workers=0)
     owner._config["platform"] = "a5"
-    owner._lifecycle = worker_module._Lifecycle.READY
     dom = domain()
     target = cast(CallableHandle, SimpleNamespace(digest=b"a" * 32))
     entered, release, closed = threading.Event(), threading.Event(), threading.Event()
 
     class Transport:
-        def control_payload(self, *_args):
+        def remote_resource_control(self, rank, op, _request):
+            assert rank == 2 and op == int(worker_module.ControlName.CHIP_CCU_CONTROL)
             entered.set()
             assert release.wait(5)
             assert not closed.is_set()
             return worker_module._CCU_DOMAIN_REQUEST.pack(dom.allocation_id, dom.generation, 9, target.digest, 12)
 
-        def check_control_payloads_retired(self):
-            assert dom._ccu_registrations, "control payloads checked before registration publication"
-            assert not closed.is_set()
-
         def close(self):
             assert dom._ccu_registrations, "transport closed before registration publication"
             closed.set()
 
+    topology = MpiDirectTopology.local("a5", device_ids=[2, 4, 6])
+    hub = SimpleNamespace(session_snapshot=lambda: (False, "", ()))
+    owner._configure_mpi_direct(topology, 1, hub, start_progress=lambda: None)
+    owner._lifecycle = worker_module._Lifecycle.READY
     owner._worker = Transport()
     monkeypatch.setattr(owner, "_ensure_comm_base", lambda: None)
     monkeypatch.setattr(
@@ -376,3 +380,131 @@ def test_registration_holds_worker_until_reply_and_cache_publication(monkeypatch
     assert binding.registration_id == 12
     with pytest.raises(RuntimeError, match="READY"):
         owner._get_or_register_domain_ccu(dom, target, ccu_id=0, worker=2)
+
+
+def test_mpi_chip_owns_ccu_registration_validates_topology_and_retires_binding(monkeypatch):
+    import struct  # noqa: PLC0415
+    import threading  # noqa: PLC0415
+    from unittest.mock import Mock  # noqa: PLC0415
+
+    from simpler import ccu  # noqa: PLC0415
+    from simpler.worker import _CCU_DOMAIN_REQUEST, _DOMAIN_REQ_HEADER, _MpiChipDomain  # noqa: PLC0415
+
+    leaf = Worker.__new__(Worker)
+    leaf.level, leaf._config = 2, {"platform": "a5"}
+    chip_worker = Mock()
+    leaf._chip_worker = chip_worker
+    chip_worker.register_ccu_callable.return_value = 41
+    leaf._mpi_chip_comm_handle, leaf._mpi_chip_comm_config = 73, (1, 2, "rootinfo")
+    digest, owner = bytes(range(32)), b"owner000"
+    leaf._identity_registry, leaf._registry_lock = {digest: SimpleNamespace(slot_id=8)}, threading.Lock()
+    leaf._mpi_chip_domains = {5: _MpiChipDomain(owner, 5, 0, 2, (1, 0), 8, device_ctx=91)}
+    leaf._mpi_ccu_bindings, leaf._mpi_ccu_terminal = {}, False
+    leaf._drop_domain_allocs = Mock()
+    monkeypatch.setattr(ccu, "runtime_build_identity", lambda: (b"s" * 32, b"i" * 32))
+    prefix = _CCU_DOMAIN_REQUEST.pack(5, 1, 9, digest, 0)
+    cmd = prefix + struct.pack("<QIII2I", 30, 2, 0, 3, 1, 0)
+    response = leaf._control_mpi_ccu(cmd, worker_id=1)
+    assert _CCU_DOMAIN_REQUEST.unpack_from(response)[-1] == 41
+    assert leaf._mpi_ccu_bindings == {41: (5, 3)}
+    chip_worker.register_ccu_callable.assert_called_once_with(73, 30, 8, [1, 0], 0, b"s" * 32, b"i" * 32, 8, 5, 3)
+    with pytest.raises(ValueError, match="live domain"):
+        leaf._control_mpi_ccu(prefix + struct.pack("<QIII2I", 30, 2, 0, 3, 1, 2), 1)
+    leaf._release_mpi_chip_domain(owner, _DOMAIN_REQ_HEADER.pack(5, 2, 0, 0, 0))
+    chip_worker.comm_release_domain_windows.assert_called_once_with(73, 5, 2, 0)
+    assert not leaf._mpi_ccu_bindings
+    with pytest.raises(ValueError, match="expired"):
+        leaf._stage_mpi_ccu_task(None, None, None, [(5, 41, 3)], 702)
+
+
+def test_mpi_ccu_execution_fences_chip_then_mission_and_preserves_failed_ownership():
+    from unittest.mock import Mock  # noqa: PLC0415
+
+    from simpler.worker import _CCU_DOMAIN_REQUEST  # noqa: PLC0415
+
+    leaf = Worker.__new__(Worker)
+    leaf.level, leaf._config = 2, {"platform": "a5"}
+    leaf._mpi_ccu_terminal, leaf._mpi_ccu_reclaimed = False, False
+    leaf._mpi_chip_comm_handle, leaf._mpi_ccu_bindings = 73, {8: (5, 2)}
+    leaf._mpi_chip_domains = {5: SimpleNamespace(device_ctx=3)}
+    sequence = []
+    chip = chip_worker = Mock()
+    leaf._chip_worker = chip_worker
+    chip.prepare_ccu_run_set.side_effect = lambda *args: sequence.append(("prepare", args)) or 88
+    chip.control_ccu_run_set.side_effect = lambda _comm, _set, op: sequence.append(("mission", op)) or 0
+    chip.admissible_run_resource_sets = 2
+    frames = []
+    conn = SimpleNamespace(send_frame=lambda header, payload: frames.append(wire.Frame(header, payload)))
+    progress = MpiChipProgress(leaf, conn, {"session_id": 1, "worker_id": 0}, 2)
+    runs = {}
+
+    def stage(_handle, _args, _config, dispatch):
+        seq = dispatch.identity.dispatch_id
+        run, native = Mock(), Mock()
+        native.launched = native._execution_ended = False
+        native.done.return_value = False
+        native.lease_identity = (0, seq, seq)
+        native.preparation_disposition.value = 2
+        run.wait.side_effect = lambda: sequence.append(("chip complete", seq))
+
+        def activate():
+            native.launched = True
+            sequence.append(("activate chip", seq))
+
+        native.activate.side_effect = activate
+        runs[seq] = (run, native)
+        sequence.append(("stage chip", seq))
+        return run, native
+
+    def submit(seq, bindings=()):
+        dispatch = SimpleNamespace(identity=SimpleNamespace(dispatch_id=seq))
+        progress.stage(seq, True, None, None, None, [], [], dispatch, bindings)
+        progress.activate(seq)
+        return runs[seq]
+
+    def end(seq):
+        _run, native = runs[seq]
+        native.done.return_value = True
+        native._execution_ended = True
+
+    leaf._stage_mpi_chip_task = stage
+    run, native = submit(55, [(5, 8, 2)])
+    progress.poll()
+    assert native.launched and not run.wait.called
+    progress.cancel(55)
+    native.enable_peer_cancel.assert_called_once_with()
+    native.request_peer_cancel.assert_called_once_with()
+    _next, successor = submit(56)
+    assert not successor.launched
+    end(55)
+    progress.poll()
+    progress.poll()
+    assert successor.launched
+    assert sequence == [
+        ("prepare", (73, [8], 55, 55)),
+        ("stage chip", 55),
+        ("mission", 1),
+        ("activate chip", 55),
+        ("stage chip", 56),
+        ("chip complete", 55),
+        ("mission", 3),
+        ("mission", 7),
+        ("activate chip", 56),
+    ]
+    end(56)
+    progress.poll()
+    run, _native = submit(57, [(5, 8, 2)])
+    run.wait.side_effect = RuntimeError("chip execution failed")
+    end(57)
+    progress.poll()
+    assert frames[-1].payload == wire.encode_completion(57, 1, "chip execution failed", 2)
+    with pytest.raises(RuntimeError, match="await confirmation"):
+        leaf._finalize_chip_resources()
+    with pytest.raises(RuntimeError, match="admission is closed"):
+        leaf._stage_mpi_ccu_task(None, None, None, [(5, 8, 2)], 57)
+    for op in (11, 12, 13):
+        cmd = _CCU_DOMAIN_REQUEST.pack(0, 0, op, bytes(32), 0)
+        assert leaf._control_mpi_ccu(cmd, 1) == cmd
+    assert [c.args for c in chip.control_ccu_terminal.call_args_list] == [(11,), (12,)]
+    chip.reclaim_stopped_ccu_owners.assert_called_once_with()
+    assert leaf._mpi_ccu_reclaimed

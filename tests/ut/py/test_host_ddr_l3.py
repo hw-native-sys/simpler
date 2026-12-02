@@ -9,15 +9,20 @@
 """Shared Host MAP preparation, reuse and uncertain cleanup without a device."""
 
 import contextlib
+import struct
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
+from typing import cast
 from unittest.mock import Mock
 
 import pytest
+from simpler import remote_l3_session as session
 from simpler.buffer import ImportContext, ImportRegistry, create_host_shared_buffer, mint_owner_instance_id
 from simpler.comm_endpoints import DEVICE_AICPU
 from simpler.host_ddr_l3 import ChildHostMappings, ParentHostMappings, _Action, _decode, _encode
+from simpler.mpi_direct_runtime import _ExecutorFrameChannel
 from simpler.task_interface import AddressSpace, DataType, TaskArgs, TensorTransfer, _materialize_chip_task_args
+from simpler.worker import Worker
 
 
 def args_for(tensor, transfer=TensorTransfer.MAP):
@@ -471,93 +476,196 @@ def test_failed_import_retains_cleanup_record_without_native_unmap(group, monkey
         ("activation-unproven", "delayed"),
     ],
 )
-def test_actual_child_submit_maps_before_native_admission_and_preserves_proofs(group, outcome, activation):
-    import ast  # noqa: PLC0415
-    import inspect  # noqa: PLC0415
+def test_actual_child_submit_maps_before_native_admission_and_preserves_proofs(group, outcome, activation, monkeypatch):
+    from simpler.mpi_chip_progress import MpiChipProgress  # noqa: PLC0415
+    from simpler.remote_l3_protocol import Frame, FrameType  # noqa: PLC0415
+    from simpler.task_interface import ArgDirection, CallConfig, ChipCallable, RunPreparationRefused  # noqa: PLC0415
+    from simpler.worker import Worker, _Lifecycle  # noqa: PLC0415
 
-    from simpler import worker as worker_module  # noqa: PLC0415
-
-    tree = ast.parse(inspect.getsource(worker_module._run_chip_main_loop))
-    helper = next(node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef) and node.name == "submit_run")
-    activate = next(
-        node for node in ast.walk(tree) if isinstance(node, ast.FunctionDef) and node.name == "activate_run"
-    )
     child = group.children[0]
     args = args_for(group.native)
     group.parent.acquire(1, args, 0)
-    key = (3, 1, 0, 1, 1, 0, 0, 1)
-    staged = SimpleNamespace(
-        identity=key,
-        pending_args=args,
-        cid=1,
-        config=SimpleNamespace(output_prefix=""),
-        provenance=SimpleNamespace(_asdict=lambda: {}),
-        entry_addr=0,
-        entry_buf=None,
-        activated=activation == "immediate",
-        ccu_binding=None,
-        native_activated=False,
+    worker = Worker(level=2, platform="a2a3", device_id=0, runtime="tensormap_and_ringbuffer")
+    handle = worker.register(
+        ChipCallable.build(signature=[ArgDirection.IN], func_name="host_map", binary=b"x", children=[])
     )
+    worker._chip_worker = chip = group.chips[0]
+    worker._chip_import_registry = group.imports[0]
+    worker._lifecycle = _Lifecycle.READY
+    chip._execution_environment = None
+    chip.admissible_run_resource_sets = 2
+    dispatch = Mock()
+    dispatch.native_options.return_value = {}
+    run = Mock()
+    run.lease_identity = (0, 1, 1)
+    run.launched = False
+    run._execution_ended = False
+    run.lane_poisoned = outcome == "activation-unproven"
+    run._owner_recovery_required = outcome == "activation-unproven"
+    run.preparation_disposition.value = 1
+    run.wait.return_value = True
+    run.done.return_value = True
+    if activation:
+        run.activate.side_effect = MemoryError("device borrow failed")
+        run.wait.side_effect = RuntimeError("activation failed")
 
-    def submit(_cid, chip_args, *_args, **_kwargs):
+    def submit(_cid, chip_args, _config, *, activated):
+        assert not activated
         assert group.chips[0]._map_host_ddr.call_count == 1
-        assert group.table.identity in child._uses[key]
+        assert group.table.identity in child._uses[1]
         assert chip_args.tensor(0).data == 0x400010
         if outcome == "refused":
-            raise worker_module.RunPreparationRefused("refused safely")
+            raise RunPreparationRefused("refused safely")
         if outcome == "unknown":
             raise RuntimeError("native admission unknown")
-        if activation is not None:
-            return SimpleNamespace(
-                preparation_disposition=worker_module._VALIDATED_ONLY,
-                bind_peer_cancel=Mock(),
-                activate=Mock(side_effect=MemoryError("device borrow failed")),
-                _owner_recovery_required=outcome == "activation-unproven",
-            )
-        return SimpleNamespace(preparation_disposition=worker_module._NATIVE_PREPARED, bind_peer_cancel=Mock())
+        return run
 
-    native = Mock(side_effect=submit)
-    namespace = dict(vars(worker_module))
-    namespace.update(
-        _StagedRun=SimpleNamespace,
-        import_registry=group.imports[0],
-        registry={1: SimpleNamespace(sig_count=1, sig=lambda _index: worker_module.ArgDirection.IN)},
-        cw=SimpleNamespace(_submit_chip_run_materialized=native),
-        _mailbox_load_i32=Mock(return_value=0),
-        _mailbox_store_i32=Mock(),
-        _write_entry_error=Mock(),
-        staged_runs={},
+    chip._submit_chip_run_direct = Mock(side_effect=submit)
+    if outcome == "materialization-failed":
+        monkeypatch.setattr(worker, "_materialize_l2_args", Mock(side_effect=ValueError("materialization failed")))
+    frames = []
+    queue = MpiChipProgress(
+        worker,
+        SimpleNamespace(send_frame=lambda h, p: frames.append(Frame(h, p))),
+        {"session_id": 1, "worker_id": 0},
+        2,
     )
-    if outcome == "materialization-failed":
-        namespace["_materialize_chip_task_args"] = Mock(side_effect=ValueError("materialization failed"))
-    exec(compile(ast.Module(body=[helper, activate], type_ignores=[]), "<actual-child-submit>", "exec"), namespace)
-    if outcome == "accepted":
-        namespace["submit_run"](staged)
-    else:
-        with pytest.raises((RuntimeError, ValueError, MemoryError)):
-            namespace["submit_run"](staged)
-            if activation == "delayed":
-                namespace["activate_run"](staged)
-    assert (key in child._uses) == (outcome in ("accepted", "unknown", "activation-unproven"))
-    assert child.holds_resources
-    if outcome == "materialization-failed":
-        native.assert_not_called()
-    else:
-        native.assert_called_once()
-    if outcome == "unknown":
-        # The caller has no ChipRun to observe, but terminal cleanup reaches
-        # the native owner and preserves backing until it proves last use.
-        group.chips[0]._quiesce_host_uses = Mock(return_value=True)
-        group.parent.release(1)
-        group.parent.close_all(terminal=True)
-        group.chips[0]._quiesce_host_uses.assert_called_once()
-        assert not child._uses
-    if activation is not None:
-        group.parent.release(1)
-        if outcome == "activation-safe":
-            group.table.close()
-            assert group.table.closed
+    try:
+
+        def stage():
+            queue.stage(31, activation != "immediate", handle, args, CallConfig(), [group.native], [], dispatch)
+
+        if outcome in ("refused", "unknown", "materialization-failed"):
+            with pytest.raises((RuntimeError, ValueError)):
+                stage()
         else:
+            stage()
+            if activation == "delayed":
+                assert 1 in child._uses and 31 in queue.tasks
+                queue.activate(31)
+        assert (1 in child._uses) == (outcome in ("accepted", "unknown", "activation-unproven"))
+        assert child.holds_resources
+        if outcome == "materialization-failed":
+            chip._submit_chip_run_direct.assert_not_called()
+        else:
+            chip._submit_chip_run_direct.assert_called_once()
+        if outcome == "accepted":
+            queue.activate(31)
+            queue.observe(31)
+            queue.poll()
+            assert not child._uses
+        if outcome == "accepted" or activation:
+            terminal = [f for f in frames if f.header.frame_type == FrameType.COMPLETION]
+            assert len(terminal) == 1 and terminal[0].header.sequence == 31
+            assert struct.unpack_from("<Qi", terminal[0].payload) == (31, int(outcome != "accepted"))
+            assert not queue.tasks
+        group.parent.release(1)
+        if outcome in ("unknown", "activation-unproven"):
             with pytest.raises(RuntimeError, match="failed on children") as error:
                 group.table.close()
             assert "in-flight or unproven uses" in str(error.value.__cause__)
+            chip._quiesce_host_uses.return_value = True
+            group.parent.close_all(terminal=True)
+            chip._quiesce_host_uses.assert_called()
+            assert not child._uses
+        else:
+            group.table.close()
+            assert group.table.closed
+    finally:
+        worker._chip_worker = None
+        worker._chip_import_registry = None
+        worker._lifecycle = _Lifecycle.CLOSED
+
+
+@pytest.mark.parametrize("platform", ["a2a3", "a5"])
+def test_mpi_host_map_uses_leaf_registration_until_parent_releases(group, platform):
+    from simpler.remote_l3_protocol import RemoteTaskArgsWire, RemoteTensorSidecar  # noqa: PLC0415
+    from simpler.remote_l3_session import _materialize_task_args, _mpi_host_mappings  # noqa: PLC0415
+
+    registry = group.imports[0]
+    registry.host_mappings = None
+    worker = SimpleNamespace(level=2, _chip_worker=group.chips[0], _l2_import_registry=lambda: registry)
+    manifest = {
+        "worker_id": 0,
+        "node_count": 2,
+        "platform": platform,
+        "runtime": "tensormap_and_ringbuffer",
+        "parent_shares_host": True,
+    }
+    owner = group.table.identity.owner_instance_id
+    borrowed = _mpi_host_mappings(worker, manifest, owner)
+    wire = RemoteTaskArgsWire(
+        (group.native,), (RemoteTensorSidecar(False, None),), (), b"", transfers=(TensorTransfer.MAP,)
+    )
+    args, temporary = _materialize_task_args(
+        wire, {}, 0, mint_inline_buffer=lambda _: pytest.fail(), parent_shares_host=True
+    )
+    assert not temporary and args.transfer(0) == TensorTransfer.MAP
+    for run_id in (1, 2):
+        borrowed.acquire(run_id, args)
+        resolved = _materialize_chip_task_args(args, registry)
+        assert resolved.tensor(0).data == 0x400010
+        borrowed.release(run_id)
+        assert borrowed.retains_import(group.table.identity)
+    group.chips[0]._map_host_ddr.assert_called_once()
+    for action in (_Action.QUIESCE, _Action.RELEASE):
+        command = _encode(action, 0, 2, group.table.to_descriptor())
+        assert _mpi_host_mappings(worker, manifest, owner).handle(command) == command
+    group.chips[0]._unmap_host_ddr.assert_called_once()
+    assert not borrowed.retains_import(group.table.identity)
+
+
+@pytest.mark.parametrize(
+    ("platform", "colocated"), [("a2a3", False), ("a5", False), ("a2a3sim", True), ("a5sim", True)]
+)
+def test_remote_or_simulated_chip_cannot_admit_host_map(platform, colocated):
+    from simpler.remote_l3_session import _mpi_host_mappings  # noqa: PLC0415
+
+    worker = SimpleNamespace(
+        level=2, _l2_import_registry=lambda: pytest.fail("unreachable chip allocated mapping state")
+    )
+    manifest = {"platform": platform, "runtime": "tensormap_and_ringbuffer", "parent_shares_host": colocated}
+    with pytest.raises(ValueError, match="colocated onboard"):
+        _mpi_host_mappings(worker, manifest, bytes(8))
+
+
+def test_mpi_executor_replies_to_host_quiesce_and_release_with_exact_ack(group, monkeypatch):
+    import struct  # noqa: PLC0415
+
+    from simpler import remote_l3_protocol as wire  # noqa: PLC0415
+
+    registry = group.imports[0]
+    worker = SimpleNamespace(level=2, _chip_worker=group.chips[0], _l2_import_registry=lambda: registry)
+    worker._has_fixed_memory_windows = lambda _: False
+    worker._chip_worker.pipeline_depth = 1
+    manifest = {
+        "session_id": 10,
+        "worker_id": 0,
+        "node_count": 2,
+        "platform": "a2a3",
+        "runtime": "tensormap_and_ringbuffer",
+        "parent_shares_host": True,
+    }
+    requests = [_encode(action, 0, 2, group.table.to_descriptor()) for action in (_Action.QUIESCE, _Action.RELEASE)]
+    group.children[0].acquire(19, args_for(group.native))
+    group.children[0].release(19)
+    frames = [
+        SimpleNamespace(
+            header=wire.FrameHeader(wire.FrameType.CONTROL, 10, 0, i),
+            payload=struct.pack("<III", int(wire.ControlName.HOST_MAP_CONTROL), 1, len(req)) + req,
+        )
+        for i, req in enumerate(requests, 1)
+    ]
+    frames.append(SimpleNamespace(header=wire.FrameHeader(wire.FrameType.SHUTDOWN, 10, 0, 3)))
+    incoming = iter(frames)
+    sent = []
+    channel = SimpleNamespace(receive_frame=lambda: next(incoming), send_frame=lambda h, p: sent.append((h, p)))
+    session._run_command_loop(cast(_ExecutorFrameChannel, channel), manifest, cast(Worker, worker))
+    assert [header.frame_type for header, _ in sent] == [
+        wire.FrameType.HELLO,
+        wire.FrameType.CONTROL_REPLY,
+        wire.FrameType.CONTROL_REPLY,
+    ]
+    for sequence, ((_header, result), request) in enumerate(zip(sent[1:], requests, strict=True), 1):
+        assert result == wire.encode_control_reply(sequence, wire.ControlName.HOST_MAP_CONTROL, 1, 0, "", request)
+    group.chips[0]._unmap_host_ddr.assert_called_once()

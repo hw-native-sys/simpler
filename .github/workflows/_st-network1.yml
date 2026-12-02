@@ -98,12 +98,9 @@ jobs:
           set_default NETWORK1_LOCAL_IP ""
           set_default NETWORK1_REMOTE_USER ""
           set_default NETWORK1_REMOTE_SSH_PORT 22
-          set_default NETWORK1_L3_DAEMON_PORT 19073
           set_default NETWORK1_L3_SESSION_TIMEOUT_S 180
-          set_default NETWORK1_L3_SESSION_LISTEN_HOST 0.0.0.0
           set_default NETWORK1_REMOTE_STAGING_ROOT /data/workspace/ci-runner/network1-ci
           set_default NETWORK1_REMOTE_STAGING_TTL_DAYS 2
-          set_default NETWORK1_DAEMON_WAIT_S 120
           set_default NETWORK1_CANN_ENV /usr/local/Ascend/cann/set_env.sh
           set_default NETWORK1_REMOTE_CANN_ENV "$NETWORK1_CANN_ENV"
           set_default NETWORK1_HTTP_PROXY ""
@@ -145,7 +142,7 @@ jobs:
           done
 
           MISSING=0
-          for key in NETWORK1_MACHINE NETWORK1_LOCAL_DEVICES NETWORK1_REMOTE_MACHINE NETWORK1_REMOTE_HOST NETWORK1_REMOTE_DEVICES; do
+          for key in NETWORK1_MACHINE NETWORK1_LOCAL_IP NETWORK1_LOCAL_DEVICES NETWORK1_REMOTE_MACHINE NETWORK1_REMOTE_HOST NETWORK1_REMOTE_DEVICES; do
             if [ -z "${!key-}" ]; then
               echo "::error::$key is missing from $ENV_FILE"
               MISSING=1
@@ -164,9 +161,8 @@ jobs:
           for key in NETWORK1_MACHINE NETWORK1_LOCAL_IP NETWORK1_LOCAL_DEVICES \
                      NETWORK1_REMOTE_MACHINE NETWORK1_REMOTE_HOST NETWORK1_REMOTE_DEVICES \
                      NETWORK1_REMOTE_USER NETWORK1_REMOTE_SSH_PORT \
-                     NETWORK1_L3_DAEMON_PORT NETWORK1_L3_SESSION_TIMEOUT_S NETWORK1_L3_SESSION_LISTEN_HOST \
+                     NETWORK1_L3_SESSION_TIMEOUT_S \
                      NETWORK1_REMOTE_STAGING_ROOT NETWORK1_REMOTE_STAGING_TTL_DAYS \
-                     NETWORK1_DAEMON_WAIT_S \
                      NETWORK1_CANN_ENV NETWORK1_REMOTE_CANN_ENV \
                      NETWORK1_HTTP_PROXY NETWORK1_HTTPS_PROXY NETWORK1_NO_PROXY \
                      NETWORK1_REMOTE_HTTP_PROXY NETWORK1_REMOTE_HTTPS_PROXY NETWORK1_REMOTE_NO_PROXY; do

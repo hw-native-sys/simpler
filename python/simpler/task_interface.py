@@ -36,7 +36,7 @@ import tempfile
 import threading
 import uuid
 import weakref
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import IntEnum
 from math import prod
 from pathlib import Path
@@ -52,20 +52,6 @@ if TYPE_CHECKING:
 
 import _task_interface as _ti_module  # pyright: ignore[reportMissingImports]
 from _task_interface import (  # pyright: ignore[reportMissingImports]
-    MAILBOX_ARGS_CAPACITY,
-    MAILBOX_ERROR_MSG_SIZE,
-    MAILBOX_FRAME_SIZE,
-    MAILBOX_OFF_ERROR_MSG,
-    MAILBOX_OFF_TEARDOWN_REPORT,
-    MAILBOX_PREPARATION_DISPOSITION_VALUES,
-    MAILBOX_REQUEST_FRAME_OFFSETS,
-    MAILBOX_REQUEST_FRAMES,
-    MAILBOX_RUN_ENTRY_OFFSETS,
-    MAILBOX_RUN_ENTRY_STRIDE,
-    MAILBOX_RUN_ENTRY_TABLE_OFFSET,
-    MAILBOX_SIZE,
-    MAILBOX_STATE_VALUES,
-    MAILBOX_TASK_PROTOCOL_VERSION,
     MAX_REGISTERED_CALLABLE_IDS,
     MAX_TENSOR_DIMS,
     PROV_DESCRIPTOR_MISMATCH,
@@ -94,8 +80,6 @@ from _task_interface import (  # pyright: ignore[reportMissingImports]
     arg_direction_name,
     get_dtype_name,
     get_element_size,
-    mailbox_run_entry_count,
-    mailbox_size,
     read_args_from_blob,
 )
 from _task_interface import (
@@ -118,9 +102,6 @@ from _task_interface import (
 )
 from _task_interface import (
     _set_host_log_directory as _native_set_host_log_directory,
-)
-from _task_interface import (
-    _start_host_log_writer as _native_start_host_log_writer,
 )
 from _task_interface import (
     scalar_to_uint64 as _native_scalar_to_uint64,
@@ -267,22 +248,6 @@ __all__ = [
     "PROV_NOT_LIVE",
     "PROV_DESCRIPTOR_MISMATCH",
     "_Worker",
-    "MAILBOX_SIZE",
-    "MAILBOX_REQUEST_FRAMES",
-    "MAILBOX_REQUEST_FRAME_OFFSETS",
-    "MAILBOX_RUN_ENTRY_OFFSETS",
-    "MAILBOX_RUN_ENTRY_STRIDE",
-    "MAILBOX_RUN_ENTRY_TABLE_OFFSET",
-    "mailbox_size",
-    "mailbox_run_entry_count",
-    "MAILBOX_FRAME_SIZE",
-    "MAILBOX_OFF_ERROR_MSG",
-    "MAILBOX_ERROR_MSG_SIZE",
-    "MAILBOX_STATE_VALUES",
-    "MAILBOX_PREPARATION_DISPOSITION_VALUES",
-    "MAILBOX_ARGS_CAPACITY",
-    "MAILBOX_OFF_TEARDOWN_REPORT",
-    "MAILBOX_TASK_PROTOCOL_VERSION",
     "SIMPLER_TEARDOWN_REPORT_BYTES",
     "TEARDOWN_REPORT_SCHEMA",
     "read_args_from_blob",
@@ -302,15 +267,16 @@ COMM_MAX_RANK_NUM = 64
 class RemoteAddressSpace(IntEnum):
     """How a remote buffer's bytes are reached.
 
-    ``HOST_INLINE`` carries the payload in the message itself rather than
-    naming remote memory. ``REMOTE_WINDOW`` and ``UB_LDST`` are protocol
-    placeholders: the shipped host_tcp transport uses host-side session buffers.
+    ``REMOTE_HOST`` names shared host memory allocated by an executor.
+    ``REMOTE_DEVICE`` names its chip allocation. ``HOST_INLINE`` carries the bytes
+    inside the request. Window handles address an imported range.
     """
 
     HOST_INLINE = 1
     REMOTE_DEVICE = 2
     REMOTE_WINDOW = 3
     UB_LDST = 4
+    REMOTE_HOST = 5
 
 
 _REMOTE_BUFFER_ACCESS_READ = 1 << 0
@@ -411,8 +377,9 @@ class RemoteBufferHandle:
             raise ValueError("RemoteBufferHandle.offset must be non-negative")
         if self._address_space != RemoteAddressSpace.HOST_INLINE and self._buffer_id == 0:
             raise ValueError("RemoteBufferHandle.buffer_id must be non-zero for remote buffers")
-        if self._address_space == RemoteAddressSpace.REMOTE_DEVICE and self._worker_id != self._owner_worker_id:
-            raise ValueError("REMOTE_DEVICE handles must be consumed on their owner worker")
+        if self._address_space in (RemoteAddressSpace.REMOTE_DEVICE, RemoteAddressSpace.REMOTE_HOST):
+            if self._worker_id != self._owner_worker_id:
+                raise ValueError(f"{self._address_space.name} handles must be consumed on their owner worker")
         if (
             self._address_space in (RemoteAddressSpace.REMOTE_WINDOW, RemoteAddressSpace.UB_LDST)
             and self._import_id == 0
@@ -780,6 +747,17 @@ class _RemoteTensorSidecar:
 class _RemoteTaskArgsSidecar:
     tensors: tuple[_RemoteTensorSidecar | None, ...] = ()
     inline_payload: bytes = b""
+    domain_contexts: tuple[tuple[int, int, int, int, int], ...] = ()
+
+
+@dataclass(frozen=True)
+class _RemoteDomainContext:
+    """Identifies the live context on one chip. Only its owning executor resolves the pointer."""
+
+    owner: int
+    domain_id: int
+    generation: int
+    domain_rank: int
 
 
 @dataclass(frozen=True)
@@ -849,8 +827,10 @@ class RemoteTensorRef:
 class _RemoteTaskArgsStorage:
     sidecars: list[_RemoteTensorSidecar | None]
     inline_payload: bytearray
+    domain_contexts: list[tuple[int, int, int, int, int]] = field(default_factory=list)
 
 
+_TASK_ARGS_ADD_SCALAR = TaskArgs.add_scalar
 _TASK_ARGS_ADD_TENSOR = TaskArgs.add_tensor
 _TASK_ARGS_CLEAR = TaskArgs.clear
 _REMOTE_TASK_ARGS_STORAGE: weakref.WeakKeyDictionary[TaskArgs, _RemoteTaskArgsStorage] = weakref.WeakKeyDictionary()
@@ -943,6 +923,17 @@ def _task_args_clear(self: TaskArgs) -> None:
         _REMOTE_TASK_ARGS_STORAGE.pop(self, None)
 
 
+def _task_args_add_scalar(self: TaskArgs, value) -> None:
+    if isinstance(value, _RemoteDomainContext):
+        storage = _storage_for_remote_task_args(self)
+        index = self.scalar_count()
+        _TASK_ARGS_ADD_SCALAR(self, 0)
+        storage.domain_contexts.append((index, value.owner, value.domain_id, value.generation, value.domain_rank))
+        return
+    _TASK_ARGS_ADD_SCALAR(self, value)
+
+
+TaskArgs.add_scalar = _task_args_add_scalar
 TaskArgs.add_tensor = _task_args_add_tensor
 TaskArgs.clear = _task_args_clear
 
@@ -968,7 +959,14 @@ def _remote_sidecar_for(args: TaskArgs) -> _RemoteTaskArgsSidecar | None:
             _REMOTE_TASK_ARGS_STORAGE.pop(args, None)
             return None
         tensors = tuple(storage.sidecars) + (None,) * missing
-        return _RemoteTaskArgsSidecar(tensors, bytes(storage.inline_payload))
+        return _RemoteTaskArgsSidecar(tensors, bytes(storage.inline_payload), tuple(storage.domain_contexts))
+
+
+def _snapshot_local_task_args(args: TaskArgs) -> TaskArgs:
+    sidecar = _remote_sidecar_for(args)
+    if sidecar is not None and sidecar.domain_contexts:
+        raise ValueError("a remote domain context must be resolved by the owning chip executor")
+    return _ti_module._snapshot_local_task_args(args)
 
 
 def _remote_access_label(flags: int) -> str:
@@ -1115,8 +1113,8 @@ class ChipDomainContext:
     name: str
     domain_rank: int
     domain_size: int
-    device_ctx: int
-    local_window_base: int
+    device_ctx: int | _RemoteDomainContext
+    local_window_base: int | None
     actual_window_size: int
     # Each named window slice as a device ``VMM_WINDOW`` Buffer owned by this chip. Name a task
     # arg with ``buffers[name].tensor(shapes, dtype)`` and dispatch it only to this chip (``domain_rank``).
@@ -1260,7 +1258,7 @@ class CommDomainHandle:
         self._require_live()
         return self.contexts[chip_idx]
 
-    def device_context(self, worker: int, *, workspace_engines=()) -> int:
+    def device_context(self, worker: int, *, workspace_engines=()) -> int | _RemoteDomainContext:
         """Return a live context requiring the named communication engines.
 
         Engine selection is immutable for the domain's lifetime. A2/A3 SDMA
@@ -1469,6 +1467,27 @@ def _bind_host_log_session_directory() -> str:
     return str(bound)
 
 
+def _bind_mpi_host_log_directory(bound: str | None, job_id: str, leader: int, rank: int) -> None:
+    """Bind colocated ranks to a common spool before Worker startup and MPI progress."""
+    global _HOST_LOG_SESSION_DIRECTORY, _HOST_LOG_SESSION_OWNER_PID
+    if bound:
+        # The launcher retains an explicitly bound spool across job exit.
+        directory = Path(bound)
+    else:
+        if len(job_id) != 32 or any(c not in "0123456789abcdef" for c in job_id):
+            raise ValueError("invalid MPI host log job id")
+        directory = Path(tempfile.gettempdir()) / f"simpler-mpi-logs-{job_id}-{leader}"
+        directory.mkdir(mode=0o700, exist_ok=True)
+        stat = directory.lstat()
+        if not directory.is_dir() or directory.is_symlink() or stat.st_uid != os.getuid() or stat.st_mode & 0o077:
+            raise PermissionError("MPI rank log spool must be private to its owner")
+        _HOST_LOG_SESSION_DIRECTORY = directory
+        _HOST_LOG_SESSION_OWNER_PID = os.getpid() if rank == leader else None
+    _native_set_host_log_directory(str(directory))
+    if _native_host_log_directory() != str(directory):
+        raise RuntimeError(f"MPI rank could not bind its deployment's log directory {directory}")
+
+
 def _cleanup_host_log_session_directory() -> None:
     """Remove the transient spool at normal owner-process exit."""
     if os.getpid() != _HOST_LOG_SESSION_OWNER_PID:
@@ -1482,8 +1501,8 @@ def _cleanup_host_log_session_directory() -> None:
 atexit.register(_cleanup_host_log_session_directory)
 
 
-def _initialize_host_log(log_level: int | None = None, *, defer_writer: bool = False) -> None:
-    """Seed host-log state, optionally leaving its writer stopped for local forks.
+def _initialize_host_log(log_level: int | None = None) -> None:
+    """Start the rank-owned host log writer at the requested threshold.
 
     Also points the Python `simpler` logger at that same host logger, so the two
     stop being separate logging systems that agree only on a threshold. This is
@@ -1497,15 +1516,9 @@ def _initialize_host_log(log_level: int | None = None, *, defer_writer: bool = F
         log_level = _log.get_current_config()
     if int(log_level) not in (10, 20, 25, 30, 40, 60):
         raise ValueError(f"unsupported simpler log threshold: {log_level}")
-    if not _native_initialize_host_log(int(log_level), bool(defer_writer)):
+    if not _native_initialize_host_log(int(log_level)):
         raise RuntimeError(f"cannot initialize simpler host logging at threshold {log_level}")
     _log.attach_unified_log_handler(_native_emit_host_log, _native_host_log_directory)
-
-
-def _start_host_log_writer() -> None:
-    """Start the process-owned writer after the process's final local fork."""
-    if not _native_start_host_log_writer():
-        raise RuntimeError("cannot start simpler host-log writer")
 
 
 def _flush_host_log(timeout_ms: int = 1000) -> bool:
@@ -1981,7 +1994,7 @@ class ChipWorker:
                 raise RuntimeError("ChipWorker.run: retained argument mappings require successful finalize()")
             config = self._run_config(config, kwargs)
             if isinstance(args, TaskArgs):
-                args = _ti_module._snapshot_local_task_args(args)
+                args = _snapshot_local_task_args(args)
                 _validate_host_control_access(state.target, args)
                 for i in range(args.tensor_count()):
                     if args.tensor(i).buffer.address_space == AddressSpace.DEVICE:

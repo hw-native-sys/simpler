@@ -15,6 +15,7 @@ import pytest
 from simpler.task_interface import CommBufferSpec, DataType, TaskArgs, TensorArgType
 from simpler.worker import Worker
 
+from simpler_setup.scene_test import scene_level
 from tests.st.a5.tensormap_and_ringbuffer.urma_deferred_completion.test_urma_deferred_completion import (
     SMALL_ELEMS,
     URMA_DATA_OFFSET_NBYTES,
@@ -35,15 +36,10 @@ def _payload(value):
 @pytest.mark.runtime(_RUNTIME)
 @pytest.mark.device_count(_DEVICE_COUNT)
 @pytest.mark.parametrize("bc_members", [(1, 2), (2, 1)], ids=["subset", "reordered"])
+@scene_level(3)
 def test_retained_urma_domain_release_preserves_other_domain(st_platform, st_device_ids, bc_members):
     compiled = _UrmaRegression._compile_l3_callables(st_platform)
-    worker = Worker(
-        level=3,
-        platform=st_platform,
-        runtime=_RUNTIME,
-        device_ids=[int(device) for device in st_device_ids[:_DEVICE_COUNT]],
-        num_sub_workers=0,
-    )
+    worker = Worker.current()
     chip = worker.register(compiled["urma_deferred_completion"])
     members = {"ab": (0, 1), "bc": bc_members}
     domains = {}
@@ -114,7 +110,6 @@ def test_retained_urma_domain_release_preserves_other_domain(st_platform, st_dev
         worker.run(check_windows)
 
     try:
-        worker.init()
         outputs = [worker.create_buffer(_NBYTES) for _ in range(_DEVICE_COUNT)]
         results = [worker.create_buffer(_NBYTES) for _ in range(_DEVICE_COUNT)]
         create("ab")

@@ -23,7 +23,7 @@ scope-depth rings independently.
 
 The key line is inside ``orch_fn``: each ``submit_next_level`` gets its OWN
 ``CallConfig`` whose ``runtime_env`` is set per task. That per-task config
-travels through the mailbox to the chip child, so each L2 binds its ring
+travels in the MPI task frame to the chip executor, so each L2 binds its ring
 buffers from its own values.
 
 Both L2s run the same vector_add kernel (reused from ../../l2/vector_add), so
@@ -36,23 +36,25 @@ Run:
 import argparse
 import os
 import sys
+from contextlib import ExitStack
+from pathlib import Path
 
-os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
-
-import torch  # noqa: E402
+import numpy as np
+from simpler.mpi_direct_topology import MpiDirectTopology
 from simpler.task_interface import (
     ArgDirection,
     CallConfig,
     ChipCallable,
     CoreCallable,
+    DataType,
     TaskArgs,
     TensorArgType,
 )
 from simpler.worker import Worker
 
+from examples.workers.mpi_chip_application import run_chip_application
 from simpler_setup.kernel_compiler import KernelCompiler
 from simpler_setup.pto_isa import ensure_pto_isa_root
-from simpler_setup.torch_interop import make_tensor_arg
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 # Reuse the L2 vector_add kernel verbatim — this example only varies ring sizing.
@@ -166,58 +168,44 @@ def _l2_config(base: CallConfig, spec: dict) -> CallConfig:
     return cfg
 
 
-def run(platform: str, device_id: int) -> int:
-    """Core logic — callable from both CLI and pytest."""
-    print(f"[per_task_runtime_env] device={device_id}, {len(L2_TASKS)} L2 tasks")
+def application() -> int:
+    worker = Worker.current()
+    chip_handle = worker.register(ChipCallable.from_bytes(Path(sys.argv[1]).read_bytes()))
+    shape = (N_ROWS, N_COLS)
+    nbytes = N_ROWS * N_COLS * np.dtype(np.float32).itemsize
+    with ExitStack() as allocations:
+        task_buffers = []
+        for spec in L2_TASKS:
+            row = []
+            for fill in (spec["a"], spec["b"], np.nan):
+                backing = worker.create_buffer(nbytes)
+                allocations.callback(worker.release_buffer, backing)
+                with backing.host_view() as view:
+                    np.frombuffer(view, dtype=np.float32).fill(fill)
+                row.append(backing)
+            task_buffers.append(row)
 
-    # Shared-memory tensors so the forked chip child writes results the parent
-    # sees in place (no explicit copy_back). One (a, b, out) triple per L2.
-    host_a = [torch.full((N_ROWS, N_COLS), t["a"], dtype=torch.float32).share_memory_() for t in L2_TASKS]
-    host_b = [torch.full((N_ROWS, N_COLS), t["b"], dtype=torch.float32).share_memory_() for t in L2_TASKS]
-    host_out = [torch.zeros(N_ROWS, N_COLS, dtype=torch.float32).share_memory_() for _ in L2_TASKS]
-    expected = [a + b for a, b in zip(host_a, host_b)]
+        def orch_fn(orch, _args, config):
+            for spec, (lhs, rhs, out) in zip(L2_TASKS, task_buffers):
+                args = TaskArgs()
+                args.add_tensor(lhs.tensor(shape, DataType.FLOAT32), TensorArgType.INPUT)
+                args.add_tensor(rhs.tensor(shape, DataType.FLOAT32), TensorArgType.INPUT)
+                args.add_tensor(out.tensor(shape, DataType.FLOAT32), TensorArgType.OUTPUT_EXISTING)
+                orch.submit_next_level(chip_handle, args, _l2_config(config, spec), worker=0)
 
-    worker = Worker(
-        level=3,
-        platform=platform,
-        runtime="tensormap_and_ringbuffer",
-        device_ids=[device_id],
-        num_sub_workers=0,
-    )
-
-    print(f"[per_task_runtime_env] compiling kernels for {platform}...")
-    chip_callable = build_chip_callable(platform)
-    chip_handle = worker.register(chip_callable)
-
-    print("[per_task_runtime_env] init worker...")
-    worker.init()
-    try:
-
-        def orch_fn(orch, _args, _cfg):
-            # One chip task per L2 spec, each with its OWN runtime_env. This is
-            # the per-task ring sizing #1025 enables: heterogeneous L2s in one
-            # launch, each binding its own rings.
-            for i, spec in enumerate(L2_TASKS):
-                chip_args = TaskArgs()
-                chip_args.add_tensor(make_tensor_arg(worker, host_a[i]), TensorArgType.INPUT)
-                chip_args.add_tensor(make_tensor_arg(worker, host_b[i]), TensorArgType.INPUT)
-                chip_args.add_tensor(make_tensor_arg(worker, host_out[i]), TensorArgType.OUTPUT_EXISTING)
-                cfg = _l2_config(_cfg, spec)
-                print(f"[per_task_runtime_env] submit '{spec['label']}': runtime_env={cfg.runtime_env!r}")
-                orch.submit_next_level(chip_handle, chip_args, cfg, worker=0)
-
-        print(f"[per_task_runtime_env] running DAG ({len(L2_TASKS)} L2 tasks, distinct rings)...")
-        worker.run(orch_fn, args=None, config=CallConfig())
-
-        for i, spec in enumerate(L2_TASKS):
-            max_diff = float(torch.max(torch.abs(host_out[i] - expected[i])))
-            print(f"[per_task_runtime_env] {spec['label']}: max |out - expected| = {max_diff:.3e}")
-            assert torch.allclose(host_out[i], expected[i], rtol=1e-5, atol=1e-5), f"{spec['label']} mismatch"
-
-        print("[per_task_runtime_env] all golden checks PASSED ✅")
-    finally:
-        worker.close()
+        worker.run(orch_fn, config=CallConfig())
+        for spec, row in zip(L2_TASKS, task_buffers):
+            with row[2].host_view() as view:
+                np.testing.assert_array_equal(np.frombuffer(view, dtype=np.float32), spec["a"] + spec["b"])
+            print(f"[per_task_runtime_env] {spec['label']}: golden passed")
     return 0
+
+
+def run(platform: str, device_id: int) -> int:
+    topology = MpiDirectTopology.local(platform, device_ids=[device_id])
+    return run_chip_application(
+        topology, "examples.workers.l3.per_task_runtime_env.main:application", build_chip_callable(platform)
+    )
 
 
 def main() -> int:

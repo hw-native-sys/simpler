@@ -6,301 +6,209 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""Legacy communicator controls use child-local state, not runtime attributes."""
+"""Exercise the L2 rank's communicator ownership through encoded MPI controls."""
 
 import ctypes
 import struct
-import threading
-import time
-from contextlib import ExitStack
-from multiprocessing.shared_memory import SharedMemory
-from unittest.mock import MagicMock, call
+from types import SimpleNamespace
+from typing import cast
+from unittest.mock import Mock, call
 
 import pytest
-import simpler.worker as worker_mod
-from simpler.buffer import LocalEndpointBufferIdentityAllocator
-from simpler.comm_provider import (
-    DeviceAllocationTarget,
-    ProviderRegionStore,
-    RegionAllocationContext,
-    RegionEnvironmentKind,
-)
+from simpler import remote_l3_protocol as wire
+from simpler import remote_l3_session
+from simpler import worker as wm
+from simpler.global_comm_domain import decode_domain_buffer_refs
+from simpler.mpi_direct_runtime import _ExecutorFrameChannel
 
-pytestmark = pytest.mark.timeout(20)
-
-
-@pytest.fixture(autouse=True, params=[1, 16384], ids=["exact-size", "page-rounded"])
-def shared_memory_granularity(monkeypatch, request):
-    shared_memory = SharedMemory
-
-    def allocate(*, create, size):
-        granularity = request.param
-        rounded_size = ((size + granularity - 1) // granularity) * granularity
-        return shared_memory(create=create, size=rounded_size)
-
-    monkeypatch.setattr(f"{__name__}.SharedMemory", allocate)
+INIT = wire.ControlName.INIT_CHIP_COMM
+ALLOC = wire.ControlName.ALLOC_CHIP_DOMAIN
+RELEASE = wire.ControlName.RELEASE_CHIP_DOMAIN
+OWNER = b"owner-l3"
+BOOTSTRAP = wm._COMM_INIT_HEADER.pack(0, 1) + b"rootinfo\0"
 
 
-def _run_controls(
-    _monkeypatch,
-    init_results,
-    commands,
-    *,
-    workspace_mask=0,
-    urma_jetties=1,
-    urma_sq_depth=0,
-    ccu_mode=1,
-    host_shm_name="",
-    abort_initialization=False,
-):
-    cw = MagicMock(
-        spec_set=(
-            "comm_init",
-            "comm_alloc_domain_windows",
-            "comm_release_domain_windows",
-            "comm_abort_domain_windows",
-            "set_exported_device_regions_live",
-            "_stop_chip_run_lane_admission",
-            "_close_chip_run_lane",
-        )
+def _alloc(*, members=(0,), rank=0, mask=0, ccu=1, name=b"", sizes=()):
+    request = bytearray(wm._DOMAIN_REQ_HEADER.pack(7, len(members), rank, 64, len(sizes)))
+    struct.pack_into("<I", request, wm._DOMAIN_WORKSPACE_MASK_OFFSET, mask)
+    wm._DOMAIN_WORKSPACE_CONFIG.pack_into(request, wm._DOMAIN_WORKSPACE_CONFIG_OFFSET, 2, 512, ccu)
+    request.extend(struct.pack(f"<{len(sizes)}Q", *sizes))
+    request.extend(struct.pack(f"<{len(members)}I", *members))
+    if name:
+        request.extend(name.ljust(wm._CTRL_SHM_NAME_BYTES, b"\0"))
+    return OWNER + request
+
+
+def _release(*, abort=False, owner=OWNER):
+    return owner + wm._DOMAIN_REQ_HEADER.pack(7, 1, 0, int(abort), 0)
+
+
+@pytest.fixture
+def chip():
+    return Mock(
+        pipeline_depth=1,
+        has_fixed_memory_windows=False,
+        comm_init=Mock(return_value=0x1234),
+        comm_alloc_domain_windows=Mock(return_value=(0xC7, 0xB000, 4096)),
     )
-    cw.comm_init.side_effect = init_results
-    cw.comm_alloc_domain_windows.return_value = (0xC7, 0xB000, 4096)
+
+
+def _run(chip, *commands):
+    frames = []
+    for seq, (op, data) in enumerate(commands, 1):
+        body = struct.pack("<III", op, 1, len(data)) + data
+        frames.append(wire.encode_frame(wire.FrameHeader(wire.FrameType.CONTROL, 1, 0, seq), body))
+    frames.append(wire.encode_frame(wire.FrameHeader(wire.FrameType.SHUTDOWN, 1, 0, len(commands) + 1), b""))
+    requests = iter(frames)
     responses = []
-    owner = worker_mod.mint_owner_instance_id()
-    store = ProviderRegionStore(
-        RegionAllocationContext(environment_kind=RegionEnvironmentKind.SIM, target=DeviceAllocationTarget(0)),
-        identity_allocator=LocalEndpointBufferIdentityAllocator(owner),
+    conn = SimpleNamespace(
+        receive_frame=lambda: wire.decode_frame(next(requests)),
+        send_frame=lambda h, p: responses.append(wire.decode_frame(wire.encode_frame(h, p))),
     )
-    with ExitStack() as stack:
-
-        def allocate(size):
-            shm = SharedMemory(create=True, size=size)
-            stack.callback(shm.unlink)
-            stack.callback(shm.close)
-            return shm
-
-        rootinfo_path = b"/shared/rootinfo\0"
-        init_request = allocate(worker_mod._COMM_INIT_HEADER.size + len(rootinfo_path))
-        init_buf = init_request.buf
-        assert init_buf is not None
-        worker_mod._COMM_INIT_HEADER.pack_into(init_buf, 0, 0, 1)
-        path_offset = worker_mod._COMM_INIT_HEADER.size
-        init_buf[path_offset : path_offset + len(rootinfo_path)] = rootinfo_path
-        domain_request = allocate(worker_mod._DOMAIN_REQ_HEADER.size + 4 + (32 if host_shm_name else 0))
-        domain_buf = domain_request.buf
-        assert domain_buf is not None
-        worker_mod._DOMAIN_REQ_HEADER.pack_into(domain_buf, 0, 7, 1, 0, 64, 0)
-        struct.pack_into("<I", domain_buf, worker_mod._DOMAIN_WORKSPACE_MASK_OFFSET, workspace_mask)
-        worker_mod._DOMAIN_WORKSPACE_CONFIG.pack_into(
-            domain_buf, worker_mod._DOMAIN_WORKSPACE_CONFIG_OFFSET, urma_jetties, urma_sq_depth, ccu_mode
-        )
-        struct.pack_into("<I", domain_buf, worker_mod._DOMAIN_REQ_HEADER.size, 0)
-        if host_shm_name:
-            struct.pack_into("32s", domain_buf, worker_mod._DOMAIN_REQ_HEADER.size + 4, host_shm_name.encode("ascii"))
-        release_request = allocate(worker_mod._DOMAIN_REQ_HEADER.size)
-        release_buf = release_request.buf
-        assert release_buf is not None
-        worker_mod._DOMAIN_REQ_HEADER.pack_into(release_buf, 0, 7, 1, 0, int(abort_initialization), 0)
-        reply = allocate(worker_mod._DOMAIN_REPLY_HEADER.size)
-        with memoryview(bytearray(worker_mod.mailbox_size(1))) as mailbox:
-            address = ctypes.addressof(ctypes.c_char.from_buffer(mailbox))
-
-            errors = []
-            stopped = threading.Event()
-            state_addr = address + worker_mod._OFF_STATE
-
-            def submit_controls():
-                try:
-                    for command in commands:
-                        requests = {
-                            worker_mod._CTRL_COMM_INIT: init_request,
-                            worker_mod._CTRL_ALLOC_DOMAIN: domain_request,
-                            worker_mod._CTRL_RELEASE_DOMAIN: release_request,
-                        }
-                        request = requests[command]
-                        for offset, name in (
-                            (worker_mod._OFF_ARGS, request.name),
-                            (worker_mod._OFF_ARGS + worker_mod._CTRL_SHM_NAME_BYTES, reply.name),
-                        ):
-                            mailbox[offset : offset + worker_mod._CTRL_SHM_NAME_BYTES] = name.encode().ljust(
-                                worker_mod._CTRL_SHM_NAME_BYTES, b"\0"
-                            )
-                        struct.pack_into("Q", mailbox, worker_mod._OFF_CALLABLE, command)
-                        worker_mod._mailbox_store_i32(state_addr, worker_mod._CONTROL_REQUEST)
-                        deadline = time.monotonic() + 5.0
-                        while worker_mod._mailbox_load_i32(state_addr) != worker_mod._CONTROL_DONE:
-                            assert time.monotonic() < deadline, "communicator control was not acknowledged"
-                            assert worker_mod._mailbox_load_i32(state_addr) != worker_mod._SHUTDOWN
-                            assert not stopped.wait(0.001), "communicator control loop stopped before acknowledgment"
-                        code = struct.unpack_from("i", mailbox, worker_mod._OFF_ERROR)[0]
-                        responses.append((code, worker_mod._read_error_msg(mailbox)))
-                        worker_mod._mailbox_store_i32(state_addr, worker_mod._IDLE)
-                except BaseException as error:
-                    errors.append(error)
-                finally:
-                    worker_mod._request_child_shutdown(mailbox)
-
-            producer = threading.Thread(target=submit_controls)
-            producer.start()
-            try:
-                worker_mod._run_chip_main_loop(
-                    cw,
-                    mailbox,
-                    address,
-                    state_addr,
-                    0,
-                    {},
-                    {},
-                    {},
-                    owner,
-                    chip_platform="a2a3sim",
-                    provider_region_store=store,
-                )
-            finally:
-                worker_mod._request_child_shutdown(mailbox)
-                stopped.set()
-                producer.join(timeout=6.0)
-                assert not producer.is_alive(), "communicator control producer outlived its mailbox"
-            if errors:
-                raise errors[0]
-            assert len(responses) == len(commands)
-            cw._stop_chip_run_lane_admission.assert_called_once_with()
-            cw._close_chip_run_lane.assert_called_once_with()
-            cw.assert_has_calls([call._stop_chip_run_lane_admission(), call._close_chip_run_lane()])
-        reply_buf = reply.buf
-        assert reply_buf is not None
-        published = worker_mod._DOMAIN_REPLY_HEADER.unpack_from(reply_buf, 0)
-    return cw, responses, published
-
-
-def test_unpublished_domain_abort_reaches_the_creating_chip(monkeypatch):
-    cw, responses, _ = _run_controls(
-        monkeypatch,
-        [0x1234],
-        [worker_mod._CTRL_COMM_INIT, worker_mod._CTRL_RELEASE_DOMAIN],
-        abort_initialization=True,
+    worker = wm.Worker(level=2, platform="a2a3sim", runtime="tensormap_and_ringbuffer", _mpi_job_rank=True)
+    worker._chip_worker = chip
+    remote_l3_session._run_command_loop(
+        cast(_ExecutorFrameChannel, conn), {"session_id": 1, "worker_id": 0, "platform": "a2a3sim"}, worker
     )
-    assert responses == [(0, "")] * 2
-    cw.comm_abort_domain_windows.assert_called_once_with(0x1234, 7, 1, 0)
-    cw.comm_release_domain_windows.assert_not_called()
+    assert responses[0].header.frame_type == wire.FrameType.HELLO
+    replies = []
+    for seq, (frame, (op, _)) in enumerate(zip(responses[1:], commands, strict=True), 1):
+        assert frame.header == wire.FrameHeader(wire.FrameType.CONTROL_REPLY, 1, 0, seq, len(frame.payload))
+        sequence, name, version, status, length = struct.unpack_from("<QIIiI", frame.payload)
+        assert (sequence, name, version) == (seq, op, 1)
+        message = frame.payload[24 : 24 + length].decode()
+        size = struct.unpack_from("<I", frame.payload, 24 + length)[0]
+        result = frame.payload[28 + length :]
+        assert len(result) == size
+        replies.append((status, message, result))
+    return replies
 
 
-def test_bootstrap_handle_is_forwarded_without_mutating_runtime(monkeypatch):
-    cw, responses, published = _run_controls(
-        monkeypatch,
-        [0x1234, 0x1234],
-        [
-            worker_mod._CTRL_COMM_INIT,
-            worker_mod._CTRL_COMM_INIT,
-            worker_mod._CTRL_ALLOC_DOMAIN,
-            worker_mod._CTRL_RELEASE_DOMAIN,
-        ],
+@pytest.mark.parametrize("mask", [0, 1, 2, 3, 4])
+@pytest.mark.parametrize("ccu", [0, 1])
+@pytest.mark.parametrize("name", [b"", b"host_config_window"])
+def test_live_base_and_native_workspace_parameters(chip, mask, ccu, name):
+    replies = _run(
+        chip,
+        (INIT, BOOTSTRAP),
+        (INIT, BOOTSTRAP),
+        (ALLOC, _alloc(mask=mask, ccu=ccu, name=name)),
+        (RELEASE, _release()),
+        (RELEASE, _release()),
     )
-    assert responses == [(0, "")] * 4
-    assert cw.comm_init.call_args_list == [call(0, 1, "/shared/rootinfo")] * 2
-    allocated = cw.comm_alloc_domain_windows.call_args.args
-    assert allocated[:5] == (0x1234, 7, [0], 0, 64)
-    assert allocated[5] != 0
-    assert cw.comm_alloc_domain_windows.call_args.kwargs == {
-        "workspace_mask": 0,
-        "urma_jetties_per_aiv": 1,
-        "urma_sq_depth": 0,
-        "ccu_mode": 1,
-    }
-    cw.comm_release_domain_windows.assert_called_once_with(0x1234, 7, 1, 0)
-    assert published == (1, 0xC7, 0xB000, 4096, 0)
-
-    cold, refused, _ = _run_controls(monkeypatch, [], [worker_mod._CTRL_ALLOC_DOMAIN, worker_mod._CTRL_RELEASE_DOMAIN])
-    assert all(code == 1 and "CTRL_COMM_INIT must succeed first" in message for code, message in refused)
-    cold.comm_init.assert_not_called()
-    cold.comm_alloc_domain_windows.assert_not_called()
-    cold.comm_release_domain_windows.assert_not_called()
-
-
-@pytest.mark.parametrize("workspace_mask", [1, 2, 3, 4])
-def test_async_workspace_mask_reaches_native_unmodified(monkeypatch, workspace_mask):
-    cw, responses, _ = _run_controls(
-        monkeypatch,
-        [0x1234],
-        [worker_mod._CTRL_COMM_INIT, worker_mod._CTRL_ALLOC_DOMAIN],
-        workspace_mask=workspace_mask,
-    )
-    assert responses == [(0, "")] * 2
-    assert cw.comm_alloc_domain_windows.call_args.kwargs == {
-        "workspace_mask": workspace_mask,
-        "urma_jetties_per_aiv": 1,
-        "urma_sq_depth": 0,
-        "ccu_mode": 1,
-    }
-
-
-@pytest.mark.parametrize("failed_init", [0, RuntimeError("init failed")])
-def test_failed_bootstrap_rejects_domain_controls_until_retry(monkeypatch, failed_init):
-    cw, responses, _ = _run_controls(
-        monkeypatch,
-        [failed_init, 0x2345],
-        [
-            worker_mod._CTRL_ALLOC_DOMAIN,
-            worker_mod._CTRL_RELEASE_DOMAIN,
-            worker_mod._CTRL_COMM_INIT,
-            worker_mod._CTRL_ALLOC_DOMAIN,
-            worker_mod._CTRL_RELEASE_DOMAIN,
-            worker_mod._CTRL_COMM_INIT,
-            worker_mod._CTRL_ALLOC_DOMAIN,
-            worker_mod._CTRL_RELEASE_DOMAIN,
-        ],
-    )
-    assert all(
-        code == 1 and "CTRL_COMM_INIT must succeed first" in message
-        for code, message in [responses[i] for i in (0, 1, 3, 4)]
-    )
-    assert responses[2][0] == 1
-    assert ("returned 0 handle" if failed_init == 0 else "init failed") in responses[2][1]
-    assert responses[5:] == [(0, "")] * 3
-    assert cw.comm_alloc_domain_windows.call_count == 1
-    cw.comm_release_domain_windows.assert_called_once_with(0x2345, 7, 1, 0)
-    assert cw.comm_alloc_domain_windows.call_args.args[0] == 0x2345
-
-
-@pytest.mark.parametrize("failed_init", [0, RuntimeError("retry failed")])
-def test_failed_reinitialization_preserves_the_established_handle(monkeypatch, failed_init):
-    cw, responses, _ = _run_controls(
-        monkeypatch,
-        [0x3456, failed_init],
-        [
-            worker_mod._CTRL_COMM_INIT,
-            worker_mod._CTRL_COMM_INIT,
-            worker_mod._CTRL_ALLOC_DOMAIN,
-            worker_mod._CTRL_RELEASE_DOMAIN,
-        ],
-    )
-    assert responses[0] == (0, "")
-    assert responses[1][0] == 1
-    assert ("returned 0 handle" if failed_init == 0 else "retry failed") in responses[1][1]
-    assert responses[2:] == [(0, "")] * 2
-    assert cw.comm_alloc_domain_windows.call_args.args[0] == 0x3456
-    cw.comm_release_domain_windows.assert_called_once_with(0x3456, 7, 1, 0)
-
-
-@pytest.mark.parametrize("ccu_mode", [0, 1])
-@pytest.mark.parametrize("host_shm_name", ["", "host_config_window"])
-def test_workspace_configuration_survives_child_control(monkeypatch, host_shm_name, ccu_mode):
-    cw, responses, _ = _run_controls(
-        monkeypatch,
-        [0x1234],
-        [worker_mod._CTRL_COMM_INIT, worker_mod._CTRL_ALLOC_DOMAIN],
-        workspace_mask=2,
-        urma_jetties=2,
-        urma_sq_depth=512,
-        ccu_mode=ccu_mode,
-        host_shm_name=host_shm_name,
-    )
-    assert responses == [(0, "")] * 2
-    assert cw.comm_alloc_domain_windows.call_args.kwargs == {
-        **({"host_shm_name": host_shm_name} if host_shm_name else {}),
-        "workspace_mask": 2,
+    assert all(r[:2] == (0, "") for r in replies)
+    assert wire.decode_chip_domain_outcome(replies[2][2]) == (1, 4096, "", b"")
+    chip.comm_init.assert_called_once_with(0, 1, "rootinfo")
+    handle, allocation, members, rank, size, receipt = chip.comm_alloc_domain_windows.call_args.args
+    assert (handle, allocation, members, rank, size) == (0x1234, 7, [0], 0, 64) and receipt > 0
+    assert chip.comm_alloc_domain_windows.call_args.kwargs == {
+        "workspace_mask": mask,
         "urma_jetties_per_aiv": 2,
         "urma_sq_depth": 512,
-        "ccu_mode": ccu_mode,
+        "ccu_mode": ccu,
+        **({"host_shm_name": name.decode()} if name else {}),
     }
+    chip.comm_release_domain_windows.assert_called_once_with(0x1234, 7, 1, 0)
+
+
+@pytest.mark.parametrize("failure", [0, RuntimeError("bootstrap failed")])
+def test_failed_bootstrap_can_retry_without_publishing_a_base(chip, failure):
+    chip.comm_init.side_effect = [failure, 0x42]
+    cold, failed, refused, unknown, retried, allocated, released = _run(
+        chip,
+        (ALLOC, _alloc()),
+        (INIT, BOOTSTRAP),
+        (ALLOC, _alloc()),
+        (RELEASE, _release()),
+        (INIT, BOOTSTRAP),
+        (ALLOC, _alloc()),
+        (RELEASE, _release()),
+    )
+    assert cold[0] and failed[0] and refused[0]
+    expected = "bootstrap failed" if failure else "no base communicator"
+    assert expected in failed[1]
+    assert all(r[:2] == (0, "") for r in [unknown, retried, allocated, released])
+    assert chip.comm_init.call_args_list == [call(0, 1, "rootinfo")] * 2
+    assert chip.comm_alloc_domain_windows.call_count == 1 and chip.comm_alloc_domain_windows.call_args.args[0] == 0x42
+    chip.comm_release_domain_windows.assert_called_once_with(0x42, 7, 1, 0)
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        wm._COMM_INIT_HEADER.pack(0, 2) + b"rootinfo\0",
+        wm._COMM_INIT_HEADER.pack(0, 1) + b"other\0",
+        wm._COMM_INIT_HEADER.pack(1, 2) + b"rootinfo\0",
+        BOOTSTRAP + b"trailing",
+        BOOTSTRAP + b"\0",
+    ],
+)
+def test_invalid_bootstrap_preserves_live_configuration(chip, bad):
+    ready, conflict, same, allocated, released = _run(
+        chip, (INIT, BOOTSTRAP), (INIT, bad), (INIT, BOOTSTRAP), (ALLOC, _alloc()), (RELEASE, _release())
+    )
+    assert conflict[0]
+    assert all(r[:2] == (0, "") for r in [ready, same, allocated, released])
+    chip.comm_init.assert_called_once()
+    chip.comm_release_domain_windows.assert_called_once_with(0x1234, 7, 1, 0)
+
+
+@pytest.mark.parametrize("bad", [_alloc() + b"X", _alloc(members=(0, 0)), _alloc(members=(1,)), _alloc(rank=1)])
+def test_invalid_domain_table_leaves_allocation_id_available(chip, bad):
+    ready, denied, valid, duplicate, foreign, released = _run(
+        chip,
+        (INIT, BOOTSTRAP),
+        (ALLOC, bad),
+        (ALLOC, _alloc()),
+        (ALLOC, _alloc()),
+        (RELEASE, _release(owner=b"alien-l3")),
+        (RELEASE, _release()),
+    )
+    assert denied[0] and duplicate[0] and foreign[0]
+    assert all(r[:2] == (0, "") for r in [ready, valid, released])
+    chip.comm_alloc_domain_windows.assert_called_once()
+    chip.comm_release_domain_windows.assert_called_once_with(0x1234, 7, 1, 0)
+
+
+@pytest.mark.parametrize("ownership", [0, 1, 2])
+def test_physical_abort_follows_ownership_receipt_and_retries_failed_cleanup(chip, ownership):
+    def create(_handle, _allocation, _members, _rank, _size, receipt, **_kwargs):
+        ctypes.c_uint64.from_address(receipt).value = ownership
+        raise RuntimeError("physical allocation interrupted")
+
+    chip.comm_alloc_domain_windows.side_effect = create
+    chip.comm_abort_domain_windows.side_effect = [RuntimeError("abort interrupted"), None]
+    _, allocation, first, retry, replay = _run(
+        chip,
+        (INIT, BOOTSTRAP),
+        (ALLOC, _alloc()),
+        (RELEASE, _release(abort=True)),
+        (RELEASE, _release(abort=True)),
+        (RELEASE, _release(abort=True)),
+    )
+    assert allocation[:2] == (0, "")
+    assert wire.decode_chip_domain_outcome(allocation[2]) == (ownership, 0, "physical allocation interrupted", b"")
+    assert retry[:2] == replay[:2] == (0, "")
+    if ownership == wm._DOMAIN_REPLY_REJECTED:
+        assert first[:2] == (0, "")
+        chip.comm_abort_domain_windows.assert_not_called()
+    else:
+        assert first[0] and "abort interrupted" in first[1]
+        assert chip.comm_abort_domain_windows.call_args_list == [call(0x1234, 7, 1, 0)] * 2
+    chip.comm_release_domain_windows.assert_not_called()
+
+
+def test_domain_buffer_references_bind_only_committed_allocation_and_change_after_release(chip):
+    requests = [(ALLOC, _alloc(sizes=(8, 24))), (RELEASE, _release())] * 2
+    ready, first, closed, second, closed_again = _run(chip, (INIT, BOOTSTRAP), *requests)
+    assert all(r[:2] == (0, "") for r in (ready, first, closed, second, closed_again))
+    refs = []
+    for result in [first[2], second[2]]:
+        owned, size, error, data = wire.decode_chip_domain_outcome(result)
+        assert (owned, size, error) == (1, 4096, "")
+        entries = decode_domain_buffer_refs(data)
+        assert len(entries) == 2
+        refs.extend(reference_id for _, reference_id, _ in entries)
+        assert all(generation == 1 for _, _, generation in entries)
+    assert len(set(refs)) == 4
+    assert chip.comm_release_domain_windows.call_args_list == [call(0x1234, 7, 1, 0)] * 2

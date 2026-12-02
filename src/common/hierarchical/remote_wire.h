@@ -23,10 +23,8 @@
 
 namespace remote_l3 {
 
-// 4: `BufferDescriptor.nbytes` is the whole backing extent and a `Tensor` may carry a non-zero
-// `byte_offset`. Version 3 interprets those fields differently even though the wire layout is
-// identical, so the frame header rejects a peer that would decode the wrong semantics.
-static constexpr uint32_t PROTOCOL_VERSION = 4;
+// Version 5 carries address-free domain-context scalar references alongside literal words.
+static constexpr uint32_t PROTOCOL_VERSION = 14;
 inline constexpr size_t FRAME_HEADER_BYTES = 40;
 static constexpr uint32_t MAX_FRAME_PAYLOAD_BYTES = 16U * 1024U * 1024U;
 static constexpr uint32_t MAX_STRING_BYTES = 1024U;
@@ -48,6 +46,11 @@ enum class FrameType : uint32_t {
     COMPLETION = 5,
     HEALTH = 6,
     SHUTDOWN = 7,
+    TASK_STAGE = 8,
+    TASK_ACTIVATE = 9,
+    TASK_PROGRESS = 10,
+    TASK_CANCEL = 11,
+    TASK_OBSERVE = 12,
 };
 
 enum class ControlName : uint32_t {
@@ -68,6 +71,20 @@ enum class ControlName : uint32_t {
     RELEASE_DOMAIN = 15,
     COPY_TO_DOMAIN = 16,
     COPY_FROM_DOMAIN = 17,
+    ALLOC_CHIP_BUFFER = 18,
+    INIT_CHIP_COMM = 19,
+    ALLOC_CHIP_DOMAIN = 20,
+    RELEASE_CHIP_DOMAIN = 21,
+    COMMITTED_DEVICE_MEMORY = 22,
+    DEVICE_MEMORY_INFO = 23,
+    HOST_MAP_CONTROL = 24,
+    CHIP_CCU_CONTROL = 28,
+    DELEGATED_REGION = 29,
+    REGISTER_SUB_CALLABLE = 30,
+    UNREGISTER_SUB_CALLABLE = 31,
+    VMM_CHIP_LEASE = 25,
+    CHIP_FIXED_WINDOW = 26,
+    DFX_FLUSH = 27,
 };
 
 enum class ReadyState : uint32_t {
@@ -78,14 +95,14 @@ enum class ReadyState : uint32_t {
 enum class RemoteRegistryTarget : uint32_t {
     REMOTE_TASK_DISPATCHER = 1,
     INNER_L3_WORKER = 2,
+    REMOTE_CHIP_WORKER = 3,
 };
 
-// FrameHeader::flags bit: the caller addresses every member of the target's
-// worker group, not just the worker named in the header. Only group-capable
-// transports (the MPI mailbox) act on it; point-to-point transports ignore it.
-inline constexpr uint32_t FRAME_FLAG_GROUP_TARGET = 0x1;
-// Every defined flag bit; a frame carrying any other bit is rejected.
-inline constexpr uint32_t FRAME_FLAGS_KNOWN = FRAME_FLAG_GROUP_TARGET;
+inline constexpr uint32_t FRAME_FLAGS_KNOWN = 0;
+inline constexpr uint64_t HELLO_FEATURE_REMOTE_CHIP = 1ULL << 0;
+inline constexpr uint64_t HELLO_FEATURE_REMOTE_SUB = 1ULL << 2;
+inline constexpr int32_t SUB_ROUTE_BIT = 1 << 30;
+inline constexpr uint64_t HELLO_FEATURE_FIXED_WINDOWS = 1ULL << 1;
 
 struct FrameHeader {
     FrameType frame_type{FrameType::HELLO};
@@ -108,19 +125,32 @@ struct HelloPayload {
     std::string comm_profile;
     uint64_t feature_flags{0};
     ReadyState ready_state{ReadyState::NOT_READY};
+    uint32_t pipeline_depth{1};
+    uint32_t resource_sets{1};
+    uint32_t process_id{0};
 };
 
 struct RemoteTaskArgsWire {
     std::vector<Tensor> tensors;
-    // Host-side requests are checked before v4 encoding. Empty means legacy location defaults;
-    // this vector adds no bytes to the protocol, which cannot represent other requests.
+    // A wire request is encoded for every tensor. Builders can rely on the address-space default.
     std::vector<TensorTransfer> transfers;
     std::vector<RemoteTensorSidecar> remote_desc;
     std::vector<uint64_t> scalars;
     std::vector<uint8_t> inline_payload;
+    std::vector<RemoteDomainContextRef> domain_contexts;
+    std::vector<CcuTaskBinding> ccu_bindings;
+};
+
+struct TaskDispatchIdentity {
+    uint64_t run_id{0};
+    uint64_t dispatch_id{0};
+    uint32_t task_slot{0};
+    uint32_t group_index{0};
+    uint32_t group_size{1};
 };
 
 struct TaskPayloadWire {
+    TaskDispatchIdentity dispatch{};
     std::array<uint8_t, CALLABLE_HASH_DIGEST_SIZE> callable_digest{};
     CallConfig config{};
     RemoteTaskArgsWire args;
@@ -130,6 +160,7 @@ struct CompletionPayload {
     uint64_t sequence{0};
     int32_t error_code{0};
     std::string error_message;
+    uint32_t admissible_run_resource_sets{0};
 };
 
 struct ControlPayload {
@@ -228,6 +259,7 @@ ControlReplyPayload decode_control_reply(
 
 class OrderedCommandLane {
 public:
+    uint64_t reserve_sequence() { return next_sequence_++; }
     uint64_t begin_command();
     void finish_reply(uint64_t sequence);
     bool in_flight() const { return in_flight_; }

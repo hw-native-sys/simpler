@@ -17,7 +17,9 @@ from simpler import comm_endpoints as ce
 from simpler.buffer import _RESOLVERS
 from simpler.buffer import BackendKind as BufferBackendKind
 from simpler.mpi_direct_topology import MpiDirectTopology
-from simpler.worker import RemoteWorkerSpec, Worker, _Lifecycle
+from simpler.worker import Worker, _Lifecycle
+
+from tests.ut.py.mpi_worker_topology import bind_region_ranks
 
 FROZEN_ADAPTER_KIND_U32 = {
     None: 0,
@@ -52,40 +54,38 @@ def _l3(device_ids=(), *, num_sub_workers: int = 0) -> Worker:
 
 
 def _l4_with_local_l3(device_ids=()) -> Worker:
-    l3 = Worker(level=3, device_ids=list(device_ids), num_sub_workers=0)
-    w4 = Worker(level=4, num_sub_workers=0)
-    w4.add_worker(l3)
-    return _ready(w4)
-
-
-def _l4_with_remote(*specs: RemoteWorkerSpec) -> Worker:
-    worker = Worker(level=4, num_sub_workers=0)
-    for spec in specs:
-        worker.add_remote_worker(spec)
+    worker = Worker(level=4)
+    bind_region_ranks(worker, device_ids)
     return _ready(worker)
 
 
-def _l4_with_mpi_direct(*, hosts: tuple[str, ...], device_ids_by_rank: tuple[tuple[int, ...], ...]) -> Worker:
+def _l4_with_mpi_direct(
+    *, hosts: tuple[str, ...], device_ids_by_rank: tuple[tuple[int, ...], ...], active: bool = True
+) -> Worker:
     worker = Worker(level=4, num_sub_workers=0)
-    topology = MpiDirectTopology.from_dict(
-        {
-            "controller_host": "192.0.2.1",
-            "executor_ranks": [
+    ranks = []
+    for worker_id, (host, devices) in enumerate(zip(hosts, device_ids_by_rank)):
+        parent_rank = len(ranks) + 1
+        ranks.append({"rank": parent_rank, "worker_id": worker_id, "host": host, "platform": "a2a3sim"})
+        for child_id, device in enumerate(devices):
+            ranks.append(
                 {
-                    "rank": worker_id + 1,
-                    "worker_id": worker_id,
+                    "rank": len(ranks) + 1,
+                    "parent_rank": parent_rank,
+                    "worker_id": child_id,
+                    "level": 2,
+                    "device_ids": [device],
                     "host": host,
                     "platform": "a2a3sim",
-                    "device_ids": device_ids,
                 }
-                for worker_id, (host, device_ids) in enumerate(zip(hosts, device_ids_by_rank))
-            ],
-        }
-    )
+            )
+    topology = MpiDirectTopology.from_dict({"controller_host": "192.0.2.1", "executor_ranks": ranks})
     hub = _MpiDirectTransportHub(topology.max_pending_frame_bytes)
-    for spec in topology.executors:
+    for spec in topology.children_of(0):
         hub.register_route(spec.worker_id, spec.rank, 1, spec.comm_profile)
     worker._configure_mpi_direct(topology, 1, hub)
+    assert worker._mpi_direct_session is not None
+    worker._mpi_direct_session.active = active
     return _ready(worker)
 
 
@@ -135,22 +135,22 @@ def _attachments_by_member(part: ce.RegionPartPlan) -> dict[ce.EndpointIdentity,
     ),
     [
         (
-            ce.BackendKind.FORK_SHM,
+            ce.BackendKind.PROCESS_LOCAL_HOST,
             ce.HOST_CPU,
             True,
-            False,
+            True,
             ce.AdapterKind.DIRECT_MAP,
-            ce.AdapterProfile.FORK_INHERITED_VA,
+            ce.AdapterProfile.PROCESS_LOCAL_HOST,
             True,
         ),
         (
-            ce.BackendKind.FORK_COW,
+            ce.BackendKind.PROCESS_LOCAL_HOST,
             ce.HOST_CPU,
             True,
             False,
-            ce.AdapterKind.DIRECT_MAP,
-            ce.AdapterProfile.FORK_INHERITED_VA,
-            True,
+            ce.AdapterKind.EXPLICIT_TRANSFER,
+            ce.AdapterProfile.REMOTE_COPY,
+            False,
         ),
         (
             ce.BackendKind.POSIX_SHM,
@@ -241,20 +241,20 @@ def _attachments_by_member(part: ce.RegionPartPlan) -> dict[ce.EndpointIdentity,
         # service refuses both. The refusal must come from the service, never from an empty
         # enumeration.
         (
-            ce.BackendKind.FORK_SHM,
+            ce.BackendKind.PROCESS_LOCAL_HOST,
             ce.HOST_CPU,
             False,
             False,
-            ce.AdapterKind.OWNER_DELEGATED_COPY,
+            ce.AdapterKind.EXPLICIT_TRANSFER,
             ce.AdapterProfile.REMOTE_COPY,
             False,
         ),
         (
-            ce.BackendKind.FORK_COW,
+            ce.BackendKind.PROCESS_LOCAL_HOST,
             ce.HOST_CPU,
             False,
             False,
-            ce.AdapterKind.OWNER_DELEGATED_COPY,
+            ce.AdapterKind.EXPLICIT_TRANSFER,
             ce.AdapterProfile.REMOTE_COPY,
             False,
         ),
@@ -464,26 +464,25 @@ def test_owner_nonce_resolves_to_the_endpoint_that_mints_under_it():
     """A `BufferDescriptor` names its owner only by an opaque nonce, so resolving that back to a
     deployment is a registry judgement — this is the binding that supplies it."""
     worker = _l4_with_local_l3(device_ids=[4])
-    child = worker._next_level_workers[0]
+    assert worker._mpi_direct_session is not None
+    child_nonce, _ = worker._mpi_direct_session.topology.endpoint_owners[1]
     registry = worker._get_endpoint_registry()
 
     assert registry.owner_endpoint(worker._owner_instance_id) == _record(worker, "L4", ce.HOST_CPU)
     # The child mints its own nonce, and resolves to its own endpoint rather than the root's.
-    assert child._owner_instance_id != worker._owner_instance_id
-    assert registry.owner_endpoint(child._owner_instance_id) == _record(worker, "L4/L3[0]", ce.HOST_CPU)
+    assert child_nonce != worker._owner_instance_id
+    assert registry.owner_endpoint(child_nonce) == _record(worker, "L4/L3[0]", ce.HOST_CPU)
 
-    child._ensure_local_device_endpoint_identities()
-    aicpu_nonce = child._device_endpoint_identities[(0, ce.DEVICE_AICPU)][0]
-    aicore_nonce = child._device_endpoint_identities[(0, ce.DEVICE_AICORE)][0]
+    aicpu_nonce, aicore_nonce = worker._mpi_direct_session.topology.endpoint_owners[2]
     assert registry.owner_endpoint(aicpu_nonce) == _record(worker, "L4/L3[0]/L2[0]", ce.DEVICE_AICPU)
     assert registry.owner_endpoint(aicore_nonce) == _record(worker, "L4/L3[0]/L2[0]", ce.DEVICE_AICORE)
-    assert aicpu_nonce not in (worker._owner_instance_id, child._owner_instance_id)
+    assert aicpu_nonce not in (worker._owner_instance_id, child_nonce)
 
 
 def test_unknown_owner_nonce_is_a_typed_refusal_not_a_guess():
     """A remote Worker mints in its own process; its binding has to arrive over a session channel
     rather than be inferred, so an unresolvable nonce fails loudly."""
-    worker = _l4_with_remote(RemoteWorkerSpec(endpoint="10.0.0.7:1234", platform="a2a3", device_ids=(6,)))
+    worker = _l4_with_mpi_direct(hosts=("10.0.0.7",), device_ids_by_rank=((6,),))
     registry = worker._get_endpoint_registry()
     with pytest.raises(ce.EndpointResolveError) as excinfo:
         registry.owner_endpoint(b"\x00" * 8)
@@ -550,11 +549,8 @@ def test_l4_local_registry_registers_child_l3_devices_on_same_node():
 
 
 def test_remote_registry_normalizes_node_identity_by_host_not_remote_status():
-    worker = _l4_with_remote(
-        RemoteWorkerSpec(endpoint="127.0.0.1:1234", platform="a2a3", device_ids=(6,)),
-        RemoteWorkerSpec(endpoint="10.0.0.7:1234", platform="a2a3", device_ids=(7,)),
-        RemoteWorkerSpec(endpoint="10.0.0.7:2345", platform="a2a3", device_ids=(8,)),
-        RemoteWorkerSpec(endpoint="10.0.0.8:1234", platform="a2a3", device_ids=(9,)),
+    worker = _l4_with_mpi_direct(
+        hosts=("127.0.0.1", "10.0.0.7", "10.0.0.7", "10.0.0.8"), device_ids_by_rank=((6,), (7,), (8,), (9,))
     )
     registry = worker._get_endpoint_registry()
     root = _record(worker, "L4", ce.HOST_CPU)
@@ -572,6 +568,7 @@ def test_mpi_direct_registry_registers_rank_hosts_and_devices():
     worker = _l4_with_mpi_direct(
         hosts=("localhost", "10.0.0.7", "10.0.0.7"),
         device_ids_by_rank=((12, 13), (14,), (15,)),
+        active=False,
     )
     registry = worker._get_endpoint_registry()
     view = registry.mpi_session_for_endpoint(registry.resolve_members([ce.at("L4/L3[0]", ce.HOST_CPU)])[0])
@@ -849,7 +846,7 @@ def test_host_shm_plan_and_host_provider_device_member_attempts():
 
 
 def test_cross_node_resolves_then_reports_adapter_attempts_without_hard_reject():
-    worker = _l4_with_remote(RemoteWorkerSpec(endpoint="10.0.0.7:1234", platform="a2a3", device_ids=(6,)))
+    worker = _l4_with_mpi_direct(hosts=("10.0.0.7",), device_ids_by_rank=((6,),))
     resolved = worker._resolve_region_spec(
         [ce.at("L4", ce.HOST_CPU), ce.at("L4/L3[0]/L2[0]", ce.DEVICE_AICORE)],
         ce.SingleOwner(provider=ce.at("L4/L3[0]/L2[0]", ce.DEVICE_AICORE)),
@@ -879,10 +876,7 @@ def test_cross_node_resolves_then_reports_adapter_attempts_without_hard_reject()
 
 
 def test_cross_node_device_member_attempt_order_includes_fabric_before_remote_copy():
-    worker = _l4_with_remote(
-        RemoteWorkerSpec(endpoint="10.0.0.7:1234", platform="a2a3", device_ids=(6,)),
-        RemoteWorkerSpec(endpoint="10.0.0.8:1234", platform="a2a3", device_ids=(7,)),
-    )
+    worker = _l4_with_mpi_direct(hosts=("10.0.0.7", "10.0.0.8"), device_ids_by_rank=((6,), (7,)))
     plan = _plan(
         worker,
         [ce.at("L4/L3[0]/L2[0]", ce.DEVICE_AICORE), ce.at("L4/L3[1]/L2[0]", ce.DEVICE_AICORE)],
@@ -904,7 +898,7 @@ def test_cross_node_host_member_over_shm_keeps_both_copy_attempts():
     of the backend, so this must not narrow to the explicit-transfer candidate alone just because
     ``POSIX_SHM`` maps directly on the same node.
     """
-    worker = _l4_with_remote(RemoteWorkerSpec(endpoint="10.0.0.7:1234", platform="a2a3", device_ids=(6,)))
+    worker = _l4_with_mpi_direct(hosts=("10.0.0.7",), device_ids_by_rank=((6,),))
     plan = _plan(
         worker,
         [ce.at("L4", ce.HOST_CPU), ce.at("L4/L3[0]", ce.HOST_CPU)],

@@ -28,7 +28,7 @@ from simpler.task_interface import ArgDirection, CallConfig, DataType, TaskArgs,
 from simpler.worker import Worker
 
 from simpler_setup.kernel_compiler import KernelCompiler
-from simpler_setup.scene_test import _pto_isa_compile_cache_token, compile_chip_callable_spec
+from simpler_setup.scene_test import _pto_isa_compile_cache_token, compile_chip_callable_spec, scene_level
 from simpler_setup.tools.hbg.calendar.scheduler_view import parse_capture
 
 _ROOT = Path(__file__).resolve().parents[5]
@@ -208,11 +208,13 @@ def _check_failed_capture(raw, root_id, blocks, mask, lane, *, nonreturning=Fals
 @pytest.mark.timeout(300)
 @pytest.mark.parametrize("mask,lane", _shape_params(_SHAPES, {(7, 1)}))
 @pytest.mark.parametrize("blocks", (1, 2))
+@scene_level(2)
 def test_bounded_kernel_timeout_keeps_failed_run_contained(st_platform, st_device_ids, mask, lane, blocks, monkeypatch):
     _exercise_failure(st_platform, st_device_ids, mask, lane, blocks, monkeypatch, _STALL_MS)
 
 
 @pytest.mark.parametrize("mask,lane", [(2, 1), (7, 2)])
+@scene_level(2)
 def test_native_graph_failure_does_not_release_exit(st_platform, st_device_ids, mask, lane, monkeypatch):
     timeout_ms = _SIM_TIMEOUT_MS if st_platform.endswith("sim") else _TIMEOUT_MS
     stall_ms = _STALL_MS * timeout_ms // _TIMEOUT_MS
@@ -262,6 +264,7 @@ def test_native_graph_failure_does_not_release_exit(st_platform, st_device_ids, 
 @pytest.mark.platforms(["a5"])
 @pytest.mark.timeout(180)
 @pytest.mark.parametrize("mask,lane", _onboard_shape_params(_SHAPES))
+@scene_level(2)
 def test_nonreturning_kernel_timeout_keeps_failed_run_contained(st_platform, st_device_ids, mask, lane, monkeypatch):
     # The simulator has no STARS watchdog; a non-returning kernel would wedge it.
     assert st_platform == "a5"
@@ -271,6 +274,7 @@ def test_nonreturning_kernel_timeout_keeps_failed_run_contained(st_platform, st_
 
 
 @pytest.mark.parametrize("mask,lane", _shape_params(_TICKET_SHAPES, {(7, 1)}))
+@scene_level(2)
 def test_large_ticket_claim_timeout_keeps_failed_run_contained(st_platform, st_device_ids, mask, lane, monkeypatch):
     # 257 exceeds twice every supported single-chip claimant population.
     _exercise_failure(st_platform, st_device_ids, mask, lane, 257, monkeypatch, _STALL_MS)
@@ -311,6 +315,7 @@ def _check_two_wave_topology(raw, blocks, mask, required):
 
 
 @pytest.mark.parametrize("mask,lane", _shape_params(_TICKET_SHAPES, {(4, 2), (7, 1)}))
+@scene_level(2)
 def test_two_wave_ticket_claim_timeout_keeps_failed_run_contained(st_platform, st_device_ids, mask, lane, monkeypatch):
     _exercise_failure(
         st_platform,

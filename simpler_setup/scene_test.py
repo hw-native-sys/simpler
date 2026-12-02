@@ -28,6 +28,7 @@ import json
 import logging
 import os
 import platform as host_platform
+import runpy
 import sys
 from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
@@ -914,7 +915,7 @@ def _l3_ref(test_args: TaskArgsBuilder, name: str, worker=None):
 
     Two ways a scene test's host tensor becomes child-visible: the framework rehosts it into a
     create_buffer (POSIX shm) — use that handle; or a test pre-allocates a ``share_memory_()`` tensor
-    before ``init()`` (fork-inherited MAP_SHARED) — name it via ``worker.make_tensor_arg`` (FORK_SHM).
+    in the owning process and named through worker.make_tensor_arg.
     """
     from simpler_setup.torch_interop import torch_dtype_to_datatype  # noqa: PLC0415
 
@@ -2804,15 +2805,55 @@ class SceneTestCase:
                 ok = _dispatch_test_phases_standalone(module_name, selected_by_cls, args)
                 sys.exit(0 if ok else 1)
 
-        # ----- Inline execution (single group or child mode) -----
-        by_rt_level = _standalone_worker_groups(selected_by_cls)
+        from simpler.mpi_direct_supervisor import run_supervisor  # noqa: PLC0415
+        from simpler.mpi_direct_topology import MpiDirectTopology  # noqa: PLC0415
+        from simpler.worker import Worker  # noqa: PLC0415
 
+        by_rt_level = _standalone_worker_groups(selected_by_cls)
         ok = True
         for (runtime, level, capacity, retention, _automatic), group in by_rt_level.items():
+            if not Worker._in_mpi_application():  # noqa: SLF001 -- querying placement must not initialize a chip
+                topology = (
+                    MpiDirectTopology.local(args.platform, runtime, device_id=args.device)
+                    if level == 2
+                    else MpiDirectTopology.local(
+                        args.platform, runtime, **_standalone_l3_config(group, args, selected_by_cls)
+                    )
+                )
+                case_flags = [
+                    flag
+                    for cls in group
+                    for case in selected_by_cls[cls]
+                    for flag in ("--case", f"{cls.__name__}::{case['name']}")
+                ]
+                rc = run_supervisor(
+                    topology,
+                    "simpler_setup.scene_test:_run_standalone_scene_application",
+                    controller_entry="app",
+                    app_args=(
+                        str(Path(inspect.getfile(module)).resolve()),
+                        *_standalone_cli_args(args),
+                        "-d",
+                        ",".join(str(device) for device in args.device_ids),
+                        "--runtime",
+                        runtime,
+                        "--level",
+                        str(int(level)),
+                        "--resource-child",
+                        *case_flags,
+                    ),
+                )
+                if rc:
+                    ok = False
+                    if args.exitfirst:
+                        raise SystemExit(rc)
+                continue
             retained = "  Cross-run retention: on" if retention else ""
             print(f"\n=== Runtime: {runtime}  Level: {level}  Pipeline depth: {capacity or 'default'}{retained} ===")
-            worker, per_class_sub_handles, per_class_chip_handles = _create_standalone_worker(
-                group, level, args, selected_by_cls
+            worker, per_class_sub_handles, per_class_chip_handles = (
+                (group[0]._create_worker(args.platform, args.device), {}, {})
+                if level == 2
+                else _bind_l3_scene_group(group, args.platform)
             )
             try:
                 for cls in group:
@@ -2859,21 +2900,14 @@ class SceneTestCase:
         sys.exit(0 if ok else 1)
 
 
-def _dispatch_test_phases_standalone(module_name, selected_by_cls, args):  # noqa: PLR0912 -- L3 + L2 phases + chunking + fail-fast
-    """Parent-mode test dispatcher for run_module.
+def _run_standalone_scene_application():
+    script, *script_args = sys.argv[1:]
+    sys.argv[:] = [script, *script_args]
+    sys.path.insert(0, str(Path(script).parent))
+    runpy.run_path(script, run_name="__main__")
 
-    L3 phase: one subprocess per class, scheduled by device count.
-    L2 phase: per-runtime fanout — up to max_parallel concurrent subprocesses,
-    each owning one device and running its round-robin chunk of classes.
 
-    Returns True on full success, False if any child failed.
-    """
-    from .parallel_scheduler import Job, format_device_range, run_jobs  # noqa: PLC0415
-
-    module = sys.modules[module_name]
-    # Path to the user's test script — sys.argv[0] is the script they invoked.
-    script = os.path.abspath(getattr(module, "__file__", sys.argv[0]))
-
+def _standalone_cli_args(args):
     common = ["-p", args.platform, "--manual", args.manual, "--log-level", args.log_level]
     if args.sanitizer != "none":
         common += ["--sanitizer", args.sanitizer]
@@ -2893,6 +2927,27 @@ def _dispatch_test_phases_standalone(module_name, selected_by_cls, args):  # noq
         common.append("--enable-scope-stats")
     if args.enable_swimlane_overhead:
         common.append("--enable-swimlane-overhead")
+    if args.exitfirst:
+        common.append("--exitfirst")
+    return common
+
+
+def _dispatch_test_phases_standalone(module_name, selected_by_cls, args):  # noqa: PLR0912 -- L3 + L2 phases + chunking + fail-fast
+    """Parent-mode test dispatcher for run_module.
+
+    L3 phase: one subprocess per class, scheduled by device count.
+    L2 phase: per-runtime fanout — up to max_parallel concurrent subprocesses,
+    each owning one device and running its round-robin chunk of classes.
+
+    Returns True on full success, False if any child failed.
+    """
+    from .parallel_scheduler import Job, format_device_range, run_jobs  # noqa: PLC0415
+
+    module = sys.modules[module_name]
+    # Path to the user's test script — sys.argv[0] is the script they invoked.
+    script = os.path.abspath(getattr(module, "__file__", sys.argv[0]))
+
+    common = _standalone_cli_args(args)
 
     # ----- L3 phase: one subprocess per class (not per case).
     # The child's _create_standalone_worker allocates max(cls.CASES.device_count)
@@ -2909,15 +2964,14 @@ def _dispatch_test_phases_standalone(module_name, selected_by_cls, args):  # noq
         class_dev_count = max(int(c.get("config", {}).get("device_count", 1)) for c in cases)
         label = f"L3 {cls.__name__} (rt={cls._st_runtime}, dev={class_dev_count})"
 
-        def _build(ids, _cls=cls.__name__, _rt=cls._st_runtime):
+        def _build(ids, _cases=tuple(f"{cls.__name__}::{case['name']}" for case in cases), _rt=cls._st_runtime):
             return [
                 sys.executable,
                 script,
                 *common,
                 "-d",
                 format_device_range(ids),
-                "--case",
-                f"{_cls}::",
+                *(flag for case in _cases for flag in ("--case", case)),
                 "--runtime",
                 _rt,
                 "--level",
@@ -3056,29 +3110,8 @@ def _dispatch_test_phases_standalone(module_name, selected_by_cls, args):  # noq
     return not (l3_failed or l2_failed)
 
 
-def _create_standalone_worker(group, level, args, selected_by_cls):
-    """Create a Worker for a (runtime, level) group in run_module.
-
-    ``level`` is passed explicitly by the caller; do not read it from
-    ``group[0]._st_level`` because groups are now keyed on (runtime, level)
-    and mixed-level files are allowed.
-
-    ``selected_by_cls`` is the dict of the cases that will actually run (after
-    ``--case`` / ``--manual`` / platform filtering). L3 ``max_devices`` /
-    ``max_sub_workers`` must be computed from these, not from ``cls.CASES``:
-    otherwise a manual case with a larger ``device_count`` inflates the
-    allocation even when it isn't scheduled.
-
-    Returns ``(worker, per_class_sub_handles, per_class_chip_handles)`` for both
-    L2 and L3 so the caller can unpack uniformly. L2 has neither sub
-    callables nor pre-registered chip callables, so both dicts are empty.
-    """
-    first_cls = group[0]
-    if level == 2:
-        return first_cls._create_worker(args.platform, args.device), {}, {}
-
-    from simpler.worker import Worker  # noqa: PLC0415
-
+def _standalone_l3_config(group, args, selected_by_cls) -> dict[str, Any]:
+    """Select the chip ranks and admission policy for this group of cases."""
     max_devices = max(
         (c.get("config", {}).get("device_count", 1) for cls in group for c in selected_by_cls.get(cls, [])),
         default=1,
@@ -3120,20 +3153,23 @@ def _create_standalone_worker(group, level, args, selected_by_cls):
         device_ids = allocated[:max_devices]
     else:
         device_ids = list(range(args.device, args.device + max_devices))
-    worker = Worker(
-        level=3,
+    return dict(
         device_ids=device_ids,
         num_sub_workers=max_subs,
-        platform=args.platform,
-        runtime=first_cls._st_runtime,
-        enable_sdma=any(_class_wants_sdma(c) for c in group),
+        enable_sdma=any(_class_wants_sdma(cls) for cls in group),
         collect_across_runs=collect_across_runs,
         **admission_kwargs,
     )
+
+
+def _bind_l3_scene_group(group, platform):
+    """Bind the group's compiled chip and host callables to its MPI root."""
+    from simpler.worker import Worker  # noqa: PLC0415
+
+    worker = Worker.current()
     # Prepare sub callables per-class to avoid name collisions.
     per_class_sub_handles: dict[type, dict] = {}
-    # Also prepare ChipCallables here (before init) so the chip children
-    # pre-warm them via _CTRL_PREPARE.
+    # Registration prepares the compiled image on each chip rank.
     per_class_chip_handles: dict[type, dict] = {}
     for cls in group:
         cls_sub_handles = {}
@@ -3144,11 +3180,10 @@ def _create_standalone_worker(group, level, args, selected_by_cls):
                 cls_sub_handles[entry["name"]] = handle
             elif "orchestration" in entry:
                 name = entry["name"]
-                chip = cls._compile_l3_chip_callable(args.platform, entry)
+                chip = cls._compile_l3_chip_callable(platform, entry)
                 handle = worker.register(chip)
                 cls_chip_handles[name] = handle
                 cls_chip_handles[f"{name}_sig"] = entry["orchestration"].get("signature", [])
         per_class_sub_handles[cls] = cls_sub_handles
         per_class_chip_handles[cls] = cls_chip_handles
-    worker.init()
     return worker, per_class_sub_handles, per_class_chip_handles

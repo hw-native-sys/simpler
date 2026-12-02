@@ -27,9 +27,11 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <future>
 #include <map>
 #include <new>
 #include <string>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -245,14 +247,56 @@ TEST(ChipRunLaneJoinedLaunchTest, PendingCancelRetiresSuccessorBeforeJoinedSubmi
     ChipRunLane lane(worker);
     auto first = submit(lane, 30, 0, true, host_args());
     auto second = submit(lane, 31, 1, false, host_args());
-    int32_t cancel = 1;
-    second.bind_peer_cancel(&cancel);
+    second.enable_peer_cancel();
+    second.request_peer_cancel();
     second.activate();
     EXPECT_THROW(second.wait_until(ChipRun::Deadline::max()), std::runtime_error);
     EXPECT_FALSE(second.launched());
     EXPECT_EQ(g_events, (Events{"prepare0", "launch0", "prepare1", "finalize1"}));
     first.wait_until(ChipRun::Deadline::max());
     lane.close();
+}
+
+TEST(ChipRunLaneJoinedLaunchTest, PeerCancelReachesTheCarrierDuringOwnerDeviceWait) {
+    struct Driver {
+        const int32_t *cancel = nullptr;
+        std::thread::id owner = std::this_thread::get_id();
+        std::promise<void> entered;
+        std::promise<void> notified;
+    } driver;
+    ChipWorker worker;
+    prime_worker(worker);
+    worker.device_ctx_ = &driver;
+    worker.peer_cancel_fn_ = [](void *ctx, void *, const int32_t *request) {
+        static_cast<Driver *>(ctx)->cancel = request;
+        return 0;
+    };
+    worker.wait_run_completion_fn_ = [](void *ctx, void *runtime) {
+        auto &state = *static_cast<Driver *>(ctx);
+        if (std::this_thread::get_id() != state.owner || !state.cancel) return -1;
+        state.entered.set_value();
+        if (state.notified.get_future().wait_for(std::chrono::seconds(5)) != std::future_status::ready) return -1;
+        if (__atomic_load_n(state.cancel, __ATOMIC_ACQUIRE) != 1) return -1;
+        g_complete[slot_of(runtime)] = true;
+        return 0;
+    };
+    ChipRunLane lane(worker);
+    auto run = submit(lane, 52, 0, false, host_args());
+    run.enable_peer_cancel();
+    run.activate();
+    ASSERT_TRUE(run.launched());
+    ASSERT_FALSE(run.done());
+    auto cancel = std::async(std::launch::async, [&] {
+        if (driver.entered.get_future().wait_for(std::chrono::seconds(5)) != std::future_status::ready) return false;
+        run.request_peer_cancel();
+        driver.notified.set_value();
+        return true;
+    });
+    EXPECT_TRUE(run.wait_until(ChipRun::Deadline::max()));
+    EXPECT_TRUE(cancel.get());
+    EXPECT_TRUE(worker.native_runs_.empty());
+    lane.close();
+    worker.device_ctx_ = nullptr;
 }
 
 TEST(ChipRunLaneJoinedLaunchTest, DeferredBindFailureRetiresThePreparedCarrier) {
@@ -263,8 +307,7 @@ TEST(ChipRunLaneJoinedLaunchTest, DeferredBindFailureRetiresThePreparedCarrier) 
     };
     ChipRunLane lane(worker);
     auto run = submit(lane, 32, 0, false, host_args());
-    int32_t cancel = 0;
-    run.bind_peer_cancel(&cancel);
+    run.enable_peer_cancel();
     run.activate();
     EXPECT_THROW(run.wait_until(ChipRun::Deadline::max()), std::runtime_error);
     EXPECT_EQ(g_events, (Events{"prepare0", "finalize0"}));

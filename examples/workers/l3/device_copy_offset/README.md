@@ -1,6 +1,6 @@
 # L3 partial copy — `copy_to` / `copy_from` with offsets
 
-Drives the offset form of the two control-plane copies across the fork boundary and checks the
+Drives the offset form of the two control-plane copies across the L3–L2 MPI connection and checks the
 bytes landed where they were addressed. No kernels, no `worker.run()`.
 
 ```bash
@@ -29,10 +29,9 @@ legal-looking length past the end.
 ## Why this is an L3 example
 
 [`../../l2/worker_malloc`](../../l2/worker_malloc) already covers the whole-buffer form, but its
-chip runs in the calling process. At L3 the chip is a **forked child**, so neither end of a copy
-travels as an address: the parent sends two `BufferDescriptor`s plus the span, and the child
-resolves each descriptor through its own `ImportRegistry` and adds the offset to *the base it
-resolved itself*.
+chip runs in the application's own MPI rank. At L3 the chip is a separate MPI rank.
+The parent identifies the child's allocation and the requested span. The owning
+L2 rank validates the allocation, resolves its local base and applies the offset.
 
 That last step is what this example exists for. A parent-side unit test can only prove the
 descriptor still names the allocation's own base and that the span went out intact — applying an

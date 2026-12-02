@@ -20,7 +20,7 @@ from dataclasses import asdict, dataclass, replace
 from .mpi_direct_protocol import _gate_recv, _gate_send
 from .mpi_direct_topology import MpiDirectTopology
 
-CLEANUP_SCHEMA = 1
+CLEANUP_SCHEMA = 2
 MAX_REPORT_BYTES = 32 * 1024
 MAX_FAILURES = 8
 MAX_FAILURE_BYTES = 512
@@ -44,8 +44,42 @@ class MpiDirectCleanupReport:
     cleanup: str = "unknown"
     failures: tuple[str, ...] = ()
 
+    chip_teardown: tuple[int, str] | None = None
+
+    @property
+    def device_teardown(self):
+        """Return the chip's reset/probe observation when its final report arrived."""
+        from .teardown_report import decode_teardown_report  # noqa: PLC0415
+
+        if self.chip_teardown is None:
+            return None
+        pid, record = self.chip_teardown
+        return decode_teardown_report(bytes.fromhex(record), expected_pid=pid)
+
     def to_dict(self) -> dict:
         return {"schema": CLEANUP_SCHEMA, **asdict(self)}
+
+
+def _decode_chip_teardown(payload: dict) -> tuple[int, str] | None:
+    chip = payload["chip_teardown"]
+    if chip is None:
+        return None
+    if (
+        not isinstance(chip, (tuple, list))
+        or len(chip) != 2
+        or type(chip[0]) is not int
+        or chip[0] <= 0
+        or not isinstance(chip[1], str)
+        or payload["sequence"] != 2
+        or payload["role"] != "L2"
+    ):
+        raise ValueError("invalid MPI chip teardown observation")
+    from .task_interface import SIMPLER_TEARDOWN_REPORT_BYTES  # noqa: PLC0415
+
+    pid, record = chip
+    if len(record) not in (0, 2 * SIMPLER_TEARDOWN_REPORT_BYTES) or bytes.fromhex(record).hex() != record:
+        raise ValueError("invalid MPI chip teardown payload")
+    return pid, record
 
 
 def _decode_cleanup_report(payload: object) -> MpiDirectCleanupReport:
@@ -67,7 +101,9 @@ def _decode_cleanup_report(payload: object) -> MpiDirectCleanupReport:
     if any(not isinstance(item, str) or len(item.encode("utf-8")) > MAX_FAILURE_BYTES for item in failures):
         raise ValueError("invalid MPI cleanup failure detail")
     report = MpiDirectCleanupReport(
-        **{name: payload[name] for name in fields - {"schema", "failures"}}, failures=tuple(failures)
+        **{name: payload[name] for name in fields - {"schema", "failures", "chip_teardown"}},
+        failures=tuple(failures),
+        chip_teardown=_decode_chip_teardown(payload),
     )
     if report.command not in ("observed", "not_observed"):
         raise ValueError("invalid MPI shutdown command observation")
@@ -86,9 +122,9 @@ class MpiDirectCleanupLedger:
     """Missing ranks and incomplete closes retain UNKNOWN; exit is never self-reported."""
 
     def __init__(self, topology: MpiDirectTopology, job_id: str, session_id: int) -> None:
-        self._reports = {0: MpiDirectCleanupReport(job_id, session_id, 0, None, "L4")}
+        self._reports = {0: MpiDirectCleanupReport(job_id, session_id, 0, None, f"L{topology.controller_level}")}
         self._reports.update(
-            (spec.rank, MpiDirectCleanupReport(job_id, session_id, spec.rank, spec.worker_id, "L3"))
+            (spec.rank, MpiDirectCleanupReport(job_id, session_id, spec.rank, spec.worker_id, spec.report_role))
             for spec in topology.executors
         )
         self._lock = threading.Lock()
@@ -191,11 +227,12 @@ class _RankCleanupReporter:
         self._command = command
         self._send(replace(self._identity, sequence=1, command=command))
 
-    def finish(self, failures: list[str]) -> None:
+    def finish(self, failures: list[str], *, chip_teardown=None) -> None:
         self._send(
             replace(
                 self._identity,
                 sequence=2,
+                chip_teardown=chip_teardown,
                 command=self._command,
                 cleanup="failed" if failures else "succeeded",
                 failures=tuple(failures[:MAX_FAILURES]),

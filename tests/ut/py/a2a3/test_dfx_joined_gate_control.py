@@ -12,7 +12,6 @@ import ast
 import contextlib
 import json
 import socket
-import struct
 import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
@@ -20,8 +19,11 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from simpler.remote_l3_protocol import PROTOCOL_VERSION
 
+from simpler_setup.tools.mpi_chip_evidence import TaskPhase
 from tests.st.a2a3.tensormap_and_ringbuffer.dfx_joined_launch import control
+from tests.ut.py.mpi_worker_topology import receipt_worker
 
 
 @pytest.mark.parametrize("backend_allows_join", [False, True])
@@ -129,10 +131,10 @@ def _activation(index, *, launched=True):
     )
     return {
         "pid": identity["host_pid"],
-        "identity": [control._TASK_PROTOCOL_VERSION, *(identity[key] for key in keys)],
+        "identity": [PROTOCOL_VERSION, *(identity[key] for key in keys)],
         "activated": 1,
         "launched": int(launched),
-        "disposition": control._NATIVE_PREPARED,
+        "disposition": 2,
     }
 
 
@@ -339,11 +341,8 @@ def test_unrelated_receipt_never_permits_release(tmp_path):
     assert model.events[-1:] == [("released", 0)]
 
 
-def _mixed_mailbox(tmp_path, *, join_on_activation=False):
-    from simpler import worker as mailbox  # noqa: PLC0415
-
-    storage = memoryview(bytearray(control.MAILBOX_RUN_ENTRY_TABLE_OFFSET + 4 * control.MAILBOX_RUN_ENTRY_STRIDE))
-    prefixes, handles, events = [], [], []
+def _mixed_receipts(tmp_path, *, join_on_activation=False):
+    prefixes, handles, events, tasks = [], [], [], []
     for index in range(2):
         identity = _identity(index)
         prefix = tmp_path / f"run{index}"
@@ -351,43 +350,39 @@ def _mixed_mailbox(tmp_path, *, join_on_activation=False):
         (prefix / "dispatch_identity.json").write_text(json.dumps(identity))
         prefixes.append(prefix)
         handles.append(SimpleNamespace(_run_id=identity["run_id"]))
-        start = control.MAILBOX_RUN_ENTRY_TABLE_OFFSET + index * control.MAILBOX_RUN_ENTRY_STRIDE
-        values = {
-            "GENERATION": 2 * index + 1,
-            "PROTOCOL": mailbox._TASK_PROTOCOL_VERSION,
-            "RUN_ID": identity["run_id"],
-            "SLOT_ID": identity["pipeline_slot"],
-            "LEASE_GENERATION": identity["pipeline_generation"],
-            "DISPATCH_ID": identity["endpoint_dispatch_id"],
-            "TASK_SLOT": identity["task_slot"],
-            "GROUP_INDEX": identity["group_index"],
-            "GROUP_SIZE": identity["group_size"],
-        }
-        for name, value in values.items():
-            struct.pack_into("Q", storage, start + getattr(mailbox, f"_OFF_ENTRY_{name}"), value)
-        struct.pack_into(
-            "i", storage, start + mailbox._OFF_ENTRY_STATE, mailbox._TASK_LAUNCHED if index == 0 else mailbox._ACTIVATE
+        tasks.append(
+            SimpleNamespace(
+                parent_run=identity["run_id"],
+                slot=identity["pipeline_slot"],
+                generation=identity["pipeline_generation"],
+                leaf_dispatch=identity["endpoint_dispatch_id"],
+                task_slot=identity["task_slot"],
+                group_index=identity["group_index"],
+                group_size=identity["group_size"],
+                sequence=index + 1,
+                accepted=index == 0,
+                phase=TaskPhase.LAUNCHED if index == 0 else TaskPhase.PENDING,
+                activation_sent=True,
+                preparation=2,
+            )
         )
-        struct.pack_into("i", storage, start + mailbox._OFF_ENTRY_ACCEPTED, 1 if index == 0 else 0)
-        struct.pack_into("i", storage, start + mailbox._OFF_ENTRY_PREPARATION_DISPOSITION, mailbox._NATIVE_PREPARED)
 
-    def write_successor(name, value, fmt="i"):
-        start = control.MAILBOX_RUN_ENTRY_TABLE_OFFSET + control.MAILBOX_RUN_ENTRY_STRIDE
-        struct.pack_into(fmt, storage, start + getattr(mailbox, f"_OFF_ENTRY_{name}"), value)
+    def write_successor(name, value):
+        setattr(tasks[1], name, value)
 
     def activated(run_id, _timeout):
         assert run_id == _identity(1)["run_id"]
         events.append("activation-processed")
         if join_on_activation:
-            write_successor("ACCEPTED", 1)
-            write_successor("STATE", mailbox._TASK_LAUNCHED)
+            write_successor("accepted", True)
+            write_successor("phase", TaskPhase.LAUNCHED)
         return _activation(1, launched=join_on_activation)
 
     def verify(identity):
         assert "activation-processed" in events and identity == _identity(0)
         events.append("predecessor-still-held")
 
-    worker = SimpleNamespace(_chip_pids=[4242], _chip_shms=[SimpleNamespace(buf=storage)])
+    worker = receipt_worker([4242], lambda: tasks)
     gate = SimpleNamespace(verify=verify)
     trace = SimpleNamespace(_paths={4242: None}, spans=lambda: [], await_activation=activated)
     return SimpleNamespace(
@@ -398,20 +393,19 @@ def _mixed_mailbox(tmp_path, *, join_on_activation=False):
         handles=handles,
         events=events,
         write_successor=write_successor,
-        storage=storage,
     )
 
 
 def test_mixed_fallback_requires_completed_activation_checkpoint(tmp_path):
-    model = _mixed_mailbox(tmp_path)
+    model = _mixed_receipts(tmp_path)
     witness = control.wait_serial_fallback(model.worker, model.gate, model.trace, model.prefixes, model.handles, 1)
     assert model.events == ["activation-processed", "predecessor-still-held"]
-    assert witness["mailbox"][1]["state"] == control._ACTIVATE
-    assert witness["mailbox"][1]["accepted"] == 0
+    assert witness["receipts"][1]["state"] == "PENDING"
+    assert witness["receipts"][1]["accepted"] == 0
 
 
 def test_mixed_control_catches_allowed_join_even_before_log_arrives(tmp_path):
-    model = _mixed_mailbox(tmp_path, join_on_activation=True)
+    model = _mixed_receipts(tmp_path, join_on_activation=True)
     with pytest.raises(AssertionError, match="incompatible successor launched"):
         control.wait_serial_fallback(model.worker, model.gate, model.trace, model.prefixes, model.handles, 1)
     assert "activation-processed" in model.events
@@ -419,18 +413,18 @@ def test_mixed_control_catches_allowed_join_even_before_log_arrives(tmp_path):
 
 
 @pytest.mark.parametrize(
-    "field,value,fmt",
+    "field,value",
     [
-        ("STATE", 8, "i"),  # FRAME_STAGED: activation is not authorized.
-        ("PREPARATION_DISPOSITION", 1, "i"),  # VALIDATED_ONLY: backend preparation has not happened.
-        ("DISPATCH_ID", 999, "Q"),
-        ("LEASE_GENERATION", 99, "Q"),
-        ("GENERATION", 2, "Q"),  # Reclaimed entry.
+        ("activation_sent", False),
+        ("preparation", 1),
+        ("leaf_dispatch", 999),
+        ("generation", 99),
+        ("phase", TaskPhase.COMPLETED),
     ],
 )
-def test_missing_or_stale_fallback_state_is_not_negative_join_proof(tmp_path, field, value, fmt):
-    model = _mixed_mailbox(tmp_path)
-    model.write_successor(field, value, fmt)
+def test_missing_or_stale_fallback_state_is_not_negative_join_proof(tmp_path, field, value):
+    model = _mixed_receipts(tmp_path)
+    model.write_successor(field, value)
     with pytest.raises(AssertionError):
         control.wait_serial_fallback(model.worker, model.gate, model.trace, model.prefixes, model.handles, 1)
     assert "activation-processed" in model.events

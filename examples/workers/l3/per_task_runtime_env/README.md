@@ -23,7 +23,7 @@ def orch_fn(orch, _args, _cfg):
         orch.submit_next_level(chip_handle, chip_args, cfg, worker=0)  # per-task config
 ```
 
-The per-task config travels through the mailbox to the chip child, so each L2
+The per-task config travels in the MPI task frame to the chip executor, so each L2
 binds its rings from its own values. The demo dispatches three L2 tasks:
 `l2_scalar_small` (16 / 1 MiB / 64) and `l2_scalar_large` (128 / 8 MiB / 256)
 use the scalar form, and `l2_per_ring` sizes the four scope-depth rings

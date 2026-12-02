@@ -14,6 +14,7 @@ from __future__ import annotations
 import ast
 import dataclasses
 import logging
+import subprocess
 import sys
 import threading
 from multiprocessing.shared_memory import SharedMemory
@@ -248,6 +249,25 @@ def test_export_descriptor_holds_two_buffer_descriptors():
     assert result.provider_resource_id == 1
     with pytest.raises(ValueError):
         RegionAllocationResult(provider_resource_id=0, export_descriptor=descriptor)
+
+
+def test_inspecting_region_size_in_another_process_preserves_owner_backing():
+    from contextlib import suppress
+
+    owner = SharedMemory(create=True, size=512)
+    try:
+        check = (
+            "from simpler.comm_provider import _posix_object_size; import sys; print(_posix_object_size(sys.argv[1]))"
+        )
+        probe = subprocess.run([sys.executable, "-c", check, owner.name], capture_output=True, text=True, check=True)
+        assert probe.stdout.strip() == "512"
+        reopened = SharedMemory(name=owner.name)
+        reopened.close()
+        assert "resource_tracker:" not in probe.stderr
+    finally:
+        owner.close()
+        with suppress(FileNotFoundError):
+            owner.unlink()
 
 
 @pytest.mark.parametrize("shm_name", ["", "a" * (POSIX_SHM_TOKEN_MAX_BYTES + 1), "npu\u4e00", "name\x00x"])

@@ -17,13 +17,17 @@ from __future__ import annotations
 import ctypes
 import os
 import struct
+import sys
+from pathlib import Path
 
 import pytest
+from simpler.mpi_direct_topology import MpiDirectTopology
 from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import CallConfig, ChipCallable, CoreCallable, DataType, TaskArgs
 from simpler.worker import Worker
 from simpler.worker_chip_orch_comm import NotifyOp, WaitCmp
 
+from examples.workers.mpi_chip_application import run_chip_application
 from simpler_setup.elf_parser import extract_text_section
 from simpler_setup.kernel_compiler import KernelCompiler
 from simpler_setup.pto_isa import ensure_pto_isa_root
@@ -106,66 +110,65 @@ def _assert_output_matches(output_tensor, expected: list[float]) -> None:
         assert abs(got - want) <= 1e-5, f"output[{i}] expected {want}, got {got}"
 
 
-def run_closed_loop_stream(platform: str, device_id: int) -> None:
-    chip_callable = _build_chip_callable(platform)
-    worker = Worker(
-        level=3,
-        device_ids=[int(device_id)],
-        num_sub_workers=0,
-        platform=platform,
-        runtime=_RUNTIME,
-    )
-    handle = worker.register(chip_callable)
-    worker.init()
-    try:
-        config = CallConfig()
-        config.aicpu_thread_num = 2
+def application() -> None:
+    worker = Worker.current()
+    handle = worker.register(ChipCallable.from_bytes(Path(sys.argv[1]).read_bytes()))
+    config = CallConfig()
+    config.aicpu_thread_num = 2
 
-        def orch(orch_handle, _args, cfg):
-            region = orch_handle.create_worker_chip_region(
-                worker_id=0, payload_bytes=_PAYLOAD_BYTES, counter_bytes=_COUNTER_BYTES
-            )
-            data_ready = region.counter(_DATA_READY_COUNTER)
-            completion = region.counter(_COMPLETION_COUNTER)
-            header = orch_handle.alloc([_HEADER_BYTES], DataType.UINT8)
-            host_input = orch_handle.alloc([_NUMEL], DataType.FLOAT32)
-            host_output = orch_handle.alloc([_NUMEL], DataType.FLOAT32)
+    def orch(orch_handle, _args, cfg):
+        region = orch_handle.create_worker_chip_region(
+            worker_id=0, payload_bytes=_PAYLOAD_BYTES, counter_bytes=_COUNTER_BYTES
+        )
+        data_ready = region.counter(_DATA_READY_COUNTER)
+        completion = region.counter(_COMPLETION_COUNTER)
+        header = orch_handle.alloc([_HEADER_BYTES], DataType.UINT8)
+        host_input = orch_handle.alloc([_NUMEL], DataType.FLOAT32)
+        host_output = orch_handle.alloc([_NUMEL], DataType.FLOAT32)
 
-            task_args = TaskArgs()
-            for scalar in region.descriptor_scalars():
-                task_args.add_scalar(int(scalar))
-            task_args.add_scalar(_INPUT_OFFSET)
-            task_args.add_scalar(_OUTPUT_OFFSET)
-            task_args.add_scalar(_NUMEL)
-            task_args.add_scalar(DataType.FLOAT32.value)
-            task_args.add_scalar(_NBYTES)
-            task_args.add_scalar(_SCALAR)
-            task_args.add_scalar(_DATA_READY_COUNTER)
-            task_args.add_scalar(_COMPLETION_COUNTER)
-            orch_handle.submit_next_level(handle, task_args, cfg, worker=0)
+        task_args = TaskArgs()
+        for scalar in region.descriptor_scalars():
+            task_args.add_scalar(int(scalar))
+        task_args.add_scalar(_INPUT_OFFSET)
+        task_args.add_scalar(_OUTPUT_OFFSET)
+        task_args.add_scalar(_NUMEL)
+        task_args.add_scalar(DataType.FLOAT32.value)
+        task_args.add_scalar(_NBYTES)
+        task_args.add_scalar(_SCALAR)
+        task_args.add_scalar(_DATA_READY_COUNTER)
+        task_args.add_scalar(_COMPLETION_COUNTER)
+        orch_handle.submit_next_level(handle, task_args, cfg, worker=0)
 
-            for seq in range(1, _ROUNDS + 1):
-                expected = _fill_input(host_input, seq)
-                region.payload_write(_INPUT_OFFSET, host_input, nbytes=_NBYTES)
-                _write_header(header, seq, 1)
-                region.payload_write(0, header, nbytes=_HEADER.size)
-                data_ready.notify(seq, NotifyOp.Set)
-                snapshot = completion.test(seq, WaitCmp.GE)
-                if not snapshot.matched:
-                    assert snapshot.observed < seq
-                    completion.wait(seq, WaitCmp.GE, timeout=5.0)
-                region.payload_read(_OUTPUT_OFFSET, host_output, nbytes=_NBYTES)
-                _assert_output_matches(host_output, expected)
-
-            stop_seq = _ROUNDS + 1
-            _write_header(header, stop_seq, 2)
+        for seq in range(1, _ROUNDS + 1):
+            expected = _fill_input(host_input, seq)
+            region.payload_write(_INPUT_OFFSET, host_input, nbytes=_NBYTES)
+            _write_header(header, seq, 1)
             region.payload_write(0, header, nbytes=_HEADER.size)
-            data_ready.notify(stop_seq, NotifyOp.Set)
-            region.free()
+            data_ready.notify(seq, NotifyOp.Set)
+            snapshot = completion.test(seq, WaitCmp.GE)
+            if not snapshot.matched:
+                assert snapshot.observed < seq
+                completion.wait(seq, WaitCmp.GE, timeout=5.0)
+            region.payload_read(_OUTPUT_OFFSET, host_output, nbytes=_NBYTES)
+            _assert_output_matches(host_output, expected)
 
-        worker.run(orch, args=None, config=config)
-    finally:
-        worker.close()
+        stop_seq = _ROUNDS + 1
+        _write_header(header, stop_seq, 2)
+        region.payload_write(0, header, nbytes=_HEADER.size)
+        data_ready.notify(stop_seq, NotifyOp.Set)
+        region.free()
+
+    worker.run(orch, args=None, config=config)
+
+
+def run_closed_loop_stream(platform: str, device_id: int) -> None:
+    topology = MpiDirectTopology.local(platform, _RUNTIME, device_ids=[device_id])
+    rc = run_chip_application(
+        topology,
+        "examples.workers.l3.worker_chip_orch_comm_stream.test_worker_chip_orch_comm_stream:application",
+        _build_chip_callable(platform),
+    )
+    assert rc == 0, f"MPI application exited with status {rc}"
 
 
 @pytest.mark.manual(["a5"])

@@ -11,13 +11,11 @@
 
 from __future__ import annotations
 
-import argparse
-import contextlib
 import struct
+from functools import partial
 from pathlib import Path
 
 from simpler.callable_identity import CallableHandle
-from simpler.remote_l3_protocol import HOST_TCP_TRANSPORT_PROFILE
 from simpler.task_interface import (
     ArgDirection,
     CallConfig,
@@ -25,13 +23,14 @@ from simpler.task_interface import (
     CommBufferSpec,
     CoreCallable,
     DataType,
-    GlobalCommDomainHandle,
     TaskArgs,
     Tensor,
     TensorArgType,
 )
-from simpler.worker import RemoteCallable, RemoteWorkerSpec, Worker
+from simpler.worker import RemoteCallable
 
+from examples.workers.l4.mpi_tree import parse_tree_args, run_tree
+from examples.workers.l4.prepare_images import controller_chip
 from simpler_setup.elf_parser import extract_text_section
 from simpler_setup.kernel_compiler import KernelCompiler
 from simpler_setup.pto_isa import ensure_pto_isa_root
@@ -40,9 +39,6 @@ REMOTE_ORCH_TARGET = "examples.workers.l4.global_tload_mixed_l3.main:remote_rank
 COUNT = 256
 FLOAT_NBYTES = 4
 WINDOW_SIZE = 4096
-RANK_LABELS = ("local", "remote")
-_LOCAL_CHIP_HANDLE: CallableHandle | None = None
-_LOCAL_KEEPALIVE: list[TaskArgs] = []
 _REMOTE_KEEPALIVE: list[TaskArgs] = []
 
 
@@ -70,17 +66,8 @@ def _submit_tload_task(orch, chip_handle: CallableHandle, args: TaskArgs, cfg: C
     return chip_args
 
 
-def local_rank_orch(orch, args: TaskArgs, cfg: CallConfig) -> None:
-    """Submit the peer-TLOAD chip task from the forked local L3 worker."""
-    if _LOCAL_CHIP_HANDLE is None:
-        raise RuntimeError("local L3 chip handle was not installed before fork")
-    if args.scalar_count() != 2:
-        raise ValueError("local TLOAD task expects domain_id and local_worker_id")
-    _LOCAL_KEEPALIVE[:] = [_submit_tload_task(orch, _LOCAL_CHIP_HANDLE, args, cfg)]
-
-
 def remote_rank_orch(orch, args: TaskArgs, cfg: CallConfig) -> None:
-    """Submit the peer-TLOAD chip task from the daemon-started remote L3 worker."""
+    """Submit the peer-TLOAD chip task from the L3 rank."""
     from simpler.remote_l3_session import get_inner_handle  # noqa: PLC0415
 
     if args.scalar_count() != 6:
@@ -123,13 +110,6 @@ def _add_digest_scalars(task_args: TaskArgs, digest: bytes) -> None:
         task_args.add_scalar(int.from_bytes(digest[offset : offset + 8], "little"))
 
 
-def _parse_first_device(value: str, *, label: str) -> int:
-    device_ids = tuple(int(part.strip()) for part in value.split(",") if part.strip())
-    if not device_ids or device_ids[0] < 0:
-        raise ValueError(f"{label} device list must start with a non-negative device id")
-    return device_ids[0]
-
-
 def _input_values(rank: int) -> tuple[float, ...]:
     return tuple(float(rank * 100 + index) for index in range(COUNT))
 
@@ -139,165 +119,72 @@ def _expected_values(rank_count: int) -> tuple[float, ...]:
     return tuple(float(rank_count * index + rank_bias) for index in range(COUNT))
 
 
-def _parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--remote", required=True, help="remote L3 daemon endpoint, HOST:PORT")
-    parser.add_argument("--local-devices", default="0", help="device list whose first id the forked local L3 owns")
-    parser.add_argument("--remote-devices", default="0", help="device list whose first id the daemon L3 owns")
-    parser.add_argument("--platform", default="a2a3")
-    parser.add_argument("--runtime", default="tensormap_and_ringbuffer")
-    parser.add_argument("--comm-profile", default="a3-fabric-v1")
-    parser.add_argument("--session-timeout", type=float, default=120.0)
-    parser.add_argument("--session-listen-host", default="0.0.0.0")
-    return parser.parse_args()
+def controller(context):
+    nodes = context.topology.children_of(0)
+    ids = [node.worker_id for node in nodes]
+    chips = [[child.worker_id for child in context.topology.children_of(node.rank)] for node in nodes]
+    members = [(node, chip) for node, local_chips in zip(ids, chips) for chip in local_chips]
+    count = len(members)
+    worker = context.create_worker()
+    chip = worker.register(controller_chip(context, "peer_tload"))
+    rank_task = worker.register(RemoteCallable(REMOTE_ORCH_TARGET), workers=ids)
+    worker.init()
 
+    def task_args(domain, local_id):
+        args = TaskArgs()
+        args.add_scalar(domain.domain_id)
+        args.add_scalar(local_id)
+        _add_digest_scalars(args, chip.digest)
+        return args
 
-def run(
-    *,
-    remote: str,
-    local_devices: str,
-    remote_devices: str,
-    platform: str = "a2a3",
-    runtime: str = "tensormap_and_ringbuffer",
-    comm_profile: str = "a3-fabric-v1",
-    session_timeout: float = 120.0,
-    session_listen_host: str = "0.0.0.0",  # noqa: S104 - Remote peer callbacks need a reachable listener.
-) -> int:
-    # The local L3 is a fork of this process, so its orchestration function
-    # reaches the handle only through module state; a local would not survive
-    # into the child.
-    global _LOCAL_CHIP_HANDLE  # noqa: PLW0603
-
-    local_device = _parse_first_device(local_devices, label="local")
-    remote_device = _parse_first_device(remote_devices, label="remote")
-
-    local_l3: Worker | None = None
-    local_l3_attached = False
-    worker: Worker | None = None
-    domain_handle: GlobalCommDomainHandle | None = None
-    parent_keepalive: list[TaskArgs] = []
-    try:
-        chip_callable = _build_tload_callable(platform, runtime)
-        local_l3 = Worker(
-            level=3,
-            device_ids=[local_device],
-            num_sub_workers=0,
-            platform=platform,
-            runtime=runtime,
-            comm_profile=comm_profile,
-            global_device_ranks=(0,),
+    def execute(orch, _args, cfg, *, grouped):
+        domain = orch.get_or_allocate_domain(
+            name="global-tload",
+            members=members,
+            window_size=WINDOW_SIZE,
+            buffers=(
+                CommBufferSpec("input", "float32", COUNT, COUNT * FLOAT_NBYTES),
+                CommBufferSpec("result", "float32", COUNT, COUNT * FLOAT_NBYTES),
+            ),
+            retain_after_run=True,
         )
-        _LOCAL_CHIP_HANDLE = local_l3.register(chip_callable)
-
-        worker = Worker(level=4, num_sub_workers=0, remote_session_timeout_s=session_timeout)
-        local_node = worker.add_worker(local_l3)
-        local_l3_attached = True
-        remote_node = worker.add_remote_worker(
-            RemoteWorkerSpec(
-                endpoint=remote,
-                platform=platform,
-                runtime=runtime,
-                device_ids=(remote_device,),
-                transport=HOST_TCP_TRANSPORT_PROFILE,
-                comm_profile=comm_profile,
-                global_device_ranks=(1,),
-                session_listen_host=session_listen_host,
-                allow_wildcard_session_bind=True,
+        for rank in range(count):
+            values = [v + int(grouped) for v in _input_values(rank)]
+            orch.copy_to_global_domain(domain, rank, struct.pack(f"<{COUNT}f", *values), buffer="input")
+            orch.copy_to_global_domain(
+                domain, rank, struct.pack(f"<{COUNT}f", *([float("nan")] * COUNT)), buffer="result"
             )
-        )
-        chip_handle = worker.register(chip_callable)
-        local_handle = worker.register(local_rank_orch)
-        remote_handle = worker.register(RemoteCallable(REMOTE_ORCH_TARGET), workers=[remote_node])
-        worker.init()
+        if grouped:
+            # Batch every pair of sibling L3s; asymmetric groups address the remaining L2s individually.
+            for offset in range(max(map(len, chips))):
+                selected = [
+                    (node, local_chips[offset]) for node, local_chips in zip(ids, chips) if offset < len(local_chips)
+                ]
+                tasks = [task_args(domain, leaf) for _, leaf in selected]
+                orch.submit_next_level_group(rank_task, tasks, cfg, workers=[node for node, _ in selected])
+        else:
+            for node, leaf in members:
+                orch.submit_next_level(rank_task, task_args(domain, leaf), cfg, worker=node)
 
-        def build_and_run(orch, _args, cfg):
-            nonlocal domain_handle
-            domain = orch.allocate_global_domain(
-                name="global-tload-mixed-l3",
-                members=((local_node, 0), (remote_node, 0)),
-                window_size=WINDOW_SIZE,
-                buffers=(
-                    CommBufferSpec("input", "float32", COUNT, COUNT * FLOAT_NBYTES),
-                    CommBufferSpec("result", "float32", COUNT, COUNT * FLOAT_NBYTES),
-                ),
-                retain_after_run=True,
-            )
-            for rank in range(len(RANK_LABELS)):
-                orch.copy_to_global_domain(
-                    domain,
-                    rank,
-                    struct.pack(f"<{COUNT}f", *_input_values(rank)),
-                    buffer="input",
-                )
-            local_args = TaskArgs()
-            local_args.add_scalar(domain.domain_id)
-            local_args.add_scalar(0)
-            remote_args = TaskArgs()
-            remote_args.add_scalar(domain.domain_id)
-            remote_args.add_scalar(0)
-            _add_digest_scalars(remote_args, chip_handle.digest)
-            parent_keepalive[:] = [local_args, remote_args]
-            orch.submit_next_level(local_handle, local_args, cfg, worker=local_node)
-            orch.submit_next_level(remote_handle, remote_args, cfg, worker=remote_node)
-            domain_handle = domain
+    def verify(orch, _args, _cfg, *, grouped):
+        domain = orch.get_domain("global-tload")
+        expected = tuple(v + int(grouped) * count for v in _expected_values(count))
+        for rank in range(count):
+            raw = orch.copy_from_global_domain(domain, rank, COUNT * FLOAT_NBYTES, buffer="result")
+            if struct.unpack(f"<{COUNT}f", raw) != expected:
+                raise AssertionError(f"peer TLOAD golden mismatch on domain rank {rank}, grouped={grouped}")
+        if grouped:
+            domain.release()
 
-        worker.run(build_and_run, args=None, config=CallConfig())
-        if domain_handle is None:
-            raise RuntimeError("the Global CommDomain was not allocated")
-        observed: list[tuple[float, ...]] = []
-
-        def read_and_release(orch, _args, _cfg):
-            domain = orch.get_domain("global-tload-mixed-l3")
-            try:
-                for rank in range(len(RANK_LABELS)):
-                    raw = orch.copy_from_global_domain(domain, rank, COUNT * FLOAT_NBYTES, buffer="result")
-                    observed.append(tuple(float(value) for value in struct.unpack(f"<{COUNT}f", raw)))
-            finally:
-                domain.release()
-
-        worker.run(read_and_release, args=None, config=CallConfig())
-
-        expected = _expected_values(len(RANK_LABELS))
-        failed_ranks: list[int] = []
-        for rank, result in enumerate(observed):
-            max_diff = max(abs(actual - wanted) for actual, wanted in zip(result, expected))
-            print(f"[global-tload-mixed-l3] {RANK_LABELS[rank]} rank={rank} max_diff={max_diff:.3e}")
-            if max_diff > 1e-3:
-                failed_ranks.append(rank)
-        if failed_ranks:
-            raise AssertionError(f"peer TLOAD golden mismatch on rank(s) {failed_ranks}")
-
-        print("global_tload_mixed_l3 passed")
-        return 0
-    finally:
-        parent_keepalive.clear()
-        _LOCAL_KEEPALIVE.clear()
-        _REMOTE_KEEPALIVE.clear()
-        if domain_handle is not None and not domain_handle.freed:
-            with contextlib.suppress(Exception):
-                domain_handle.release()
-        try:
-            if worker is not None:
-                worker.close()
-        finally:
-            if local_l3 is not None and not local_l3_attached:
-                with contextlib.suppress(Exception):
-                    local_l3.close()
+    for grouped in (False, True):
+        worker.run(partial(execute, grouped=grouped))
+        worker.run(partial(verify, grouped=grouped))
+    print("global TLOAD directed and grouped goldens passed")
 
 
-def main() -> int:
-    args = _parse_args()
-    return run(
-        remote=args.remote,
-        local_devices=args.local_devices,
-        remote_devices=args.remote_devices,
-        platform=args.platform,
-        runtime=args.runtime,
-        comm_profile=args.comm_profile,
-        session_timeout=args.session_timeout,
-        session_listen_host=args.session_listen_host,
-    )
+def run(**kwargs):
+    return run_tree("examples.workers.l4.global_tload_mixed_l3.main:controller", **kwargs)
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(run(**vars(parse_tree_args(__doc__, default_devices="0"))))

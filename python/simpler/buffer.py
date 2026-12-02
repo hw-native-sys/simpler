@@ -93,7 +93,7 @@ __all__ = [
     "remote_sidecar_tensor",
     "worker_path_for_id",
     "wrap_device_malloc",
-    "wrap_fork_inherited",
+    "wrap_process_local_host",
     "wrap_vmm_window",
 ]
 
@@ -343,6 +343,7 @@ class Buffer:
     # attempts the unlink again.
     unlinked: bool = False
     _remote_ref: tuple[int, int] | None = field(default=None, compare=False, repr=False)
+    _owns_remote_allocation: bool = field(default=False, compare=False, repr=False)
     # Set only on a Buffer whose descriptor fields are final for the rest of its life — the private
     # snapshot `Worker._record_device_alloc` registers. `init=False` keeps `replace()` from carrying
     # it onto a copy, so a handle a caller still holds derives a fresh descriptor on every call and
@@ -377,6 +378,27 @@ class Buffer:
                 raise ValueError("host_view requires live local Host storage")
             view = memory[: self.nbytes]
             return view.toreadonly() if self.access == AccessMode.READ else view
+
+    @contextmanager
+    def _pin_host_copy(self):
+        """Keep the local bytes behind a synchronous chip copy alive."""
+        with self._host_lock:
+            if self.closed or self.address_space != AddressSpace.HOST:
+                raise ValueError("copy requires live local Host storage")
+            if self.backend_kind == BackendKind.PROCESS_LOCAL_HOST:
+                if self.body[8:] != _process_host_token:
+                    raise ValueError("host copy address belongs to another process")
+                yield int.from_bytes(self.body[:8], "little")
+                return
+            if self.shm is None:
+                raise ValueError("host copy requires a locally mapped Buffer")
+            view = self.shm.buf
+            if view is None:
+                raise ValueError("host copy requires a live mapping")
+            with memoryview(view) as pinned:
+                if self.nbytes > pinned.nbytes:
+                    raise ValueError("host copy exceeds its mapping")
+                yield ctypes.addressof(ctypes.c_ubyte.from_buffer(pinned))
 
     @classmethod
     def wrap(
@@ -548,7 +570,10 @@ class FixedMemoryAddress:
     @property
     def base(self) -> int:
         """The address on the owning device."""
-        return self._window.base + self._relative_offset(0)
+        offset = self._relative_offset(0)
+        if self._window._remote_ref is not None:
+            raise ValueError("the fixed memory window address is private to its chip worker")
+        return self._window.base + offset
 
     @property
     def nbytes(self) -> int:
@@ -607,7 +632,7 @@ def _wrap_heap_allocation(
     address: int, descriptor: BufferDescriptor | None, identity: CanonicalIdentity, owner_worker_path: str
 ) -> Buffer:
     if descriptor is None:
-        return wrap_fork_inherited(
+        return wrap_process_local_host(
             0,
             0,
             bytes(identity.owner_instance_id),
@@ -615,7 +640,6 @@ def _wrap_heap_allocation(
             owner_worker_path,
             generation=int(identity.generation),
             access=AccessMode.READWRITE,
-            backend_kind=BackendKind.FORK_SHM,
         )
     handle = re_export(descriptor)
     handle.base = address
@@ -691,41 +715,36 @@ def remote_sidecar_tensor(
     return descriptor.tensor(shapes, int(dtype), None, byte_offset)
 
 
-def wrap_fork_inherited(
+_process_host_token = os.urandom(16)
+
+
+def _reset_process_host_token() -> None:
+    global _process_host_token  # noqa: PLW0603 -- every forked child needs a fresh, immutable address-space token
+    _process_host_token = os.urandom(16)
+
+
+os.register_at_fork(after_in_child=_reset_process_host_token)
+
+
+def wrap_process_local_host(
     data_ptr: int,
     nbytes: int,
     owner_instance_id: bytes,
     buffer_id: int,
     owner_worker_path: str = "",
     generation: int = 1,
-    access: AccessMode = AccessMode.READ,
-    backend_kind: BackendKind = BackendKind.FORK_COW,
+    access: AccessMode = AccessMode.READWRITE,
 ) -> Buffer:
-    """Wrap a pre-fork, fork-inherited host allocation as a zero-copy ``Buffer``.
-
-    Memory allocated before the children were forked is present in every child at the *same* virtual
-    address; the backend body is that base VA (u64 LE) and the consumer materializes to the same VA
-    with no mapping and no copy. ``backend_kind`` states which mmap the caller actually holds, and is
-    a classification the caller must make rather than something inferred from ``access``:
-
-    * ``FORK_SHM`` — ``MAP_SHARED`` (e.g. a ``torch.Tensor.share_memory_()``): a child's writes land
-      in the pages the parent reads, so it can serve as an OUTPUT. Any ``access`` is legal.
-    * ``FORK_COW`` — plain ``MAP_PRIVATE``: copy-on-write, so a child's first write splits the page
-      into a private copy the parent never sees. ``access`` must be ``READ``; the descriptor's
-      validator rejects anything else.
-
-    The two are not interchangeable and neither implies an ``access``: a ``MAP_SHARED`` backing
-    granted READ only is a legal, expressible combination.
-    """
+    """Borrow a process-local host address. Its caller owns the storage lifetime."""
     identity = CanonicalIdentity(owner_instance_id, buffer_id, generation)
     return Buffer(
         identity=identity,
         owner_worker_path_id=intern_worker_path(owner_worker_path),
         address_space=AddressSpace.HOST,
         access=access,
-        backend_kind=backend_kind,
+        backend_kind=BackendKind.PROCESS_LOCAL_HOST,
         nbytes=nbytes,
-        body=int(data_ptr).to_bytes(8, "little"),
+        body=int(data_ptr).to_bytes(8, "little") + _process_host_token,
         shm=None,
         base=int(data_ptr),
     )
@@ -874,9 +893,7 @@ class BufferCapability(str, Enum):
     names the mechanism used to attach, while this type records the resulting access rights.  One
     adapter can afford several rights and the same right can be afforded by several mechanisms.
 
-    Load and store are separate rights because a backing can afford one without the other: a
-    ``FORK_COW`` backing is dereferenceable in the child, yet a store there splits into a private
-    copy the owner never sees, which is why its descriptor carries ``AccessMode.READ``.
+    Load and store grants are checked independently for each backing.
     """
 
     DIRECT_LOAD = "DIRECT_LOAD"
@@ -994,15 +1011,19 @@ def select_adapter(
         backend_kind=desc.backend_kind,
         # HOST buffers are mapped by this process's host-side materializer even when it is
         # preparing args for a device endpoint. DEVICE buffers use the endpoint deployment from
-        # the fork-time context. This preserves the distinction between materializing a local shm
+        # the rank context. This preserves the distinction between materializing a local shm
         # name here and planning a POSIX_SHM attachment for an AICPU/AICore endpoint.
         consumer_deployment=context.deployment if desc.address_space == AddressSpace.DEVICE else HOST_CPU,
         same_node=True,
         # A device descriptor reaching a device materializer has already passed the owner-side
         # exact-worker check. Region planning sets this false for consumer attachments, which is
         # what distinguishes DEVICE_LOCAL from a same-node DEVICE_PEER over the same backend.
-        same_endpoint=desc.address_space == AddressSpace.DEVICE and context.deployment in (DEVICE_AICORE, DEVICE_AICPU),
-        fork_inherited=context.fork_inherited,
+        same_endpoint=(
+            desc.backend_kind == BackendKind.PROCESS_LOCAL_HOST
+            and desc.body[8:] == _process_host_token
+            or desc.address_space == AddressSpace.DEVICE
+            and context.deployment in (DEVICE_AICORE, DEVICE_AICPU)
+        ),
         host_file_attached=_host_file_attached(desc, context),
     )
     last_decision = None
@@ -1036,13 +1057,10 @@ def _refuse(where: str, code: RegionAccessReasonCode, message: str) -> ValueErro
 def _resolve_body_as_va(desc: BufferDescriptor) -> tuple[int, SharedMemory | None]:
     """The body is the base pointer (u64 LE), already valid in this process — no mapping.
 
-    FORK_SHM / FORK_COW: a host VA inherited across the fork, so the child already holds the same
-    address (they differ in write semantics, not in how they resolve). DEVICE_MALLOC / VMM_WINDOW:
-    a device pointer valid on the chip that allocated / carved it (the tensor must only reach that
-    chip — a topology invariant). ``select_adapter`` enforces the owning-Worker half of that; the
-    exact-chip half for a Worker with several chips is submit-time's job, not this cache's.
+    Device addresses belong to the owning chip. A raw host address belongs to the
+    process identified by its token, already checked by select_adapter.
     """
-    return int.from_bytes(desc.body, "little"), None
+    return int.from_bytes(desc.body[:8], "little"), None
 
 
 def _host_file_attached(desc: BufferDescriptor, context: ImportContext) -> bool:
@@ -1068,11 +1086,11 @@ def _shared_mapping_key(desc: BufferDescriptor) -> tuple[bytes, int, int]:
     )
 
 
-def _resolve_host_shm_map(desc: BufferDescriptor) -> tuple[int, SharedMemory | None]:
+def _resolve_host_shm_map(desc: BufferDescriptor) -> tuple[int, SharedMemoryAttachment]:
     """Map the named POSIX shm object into this process."""
     name = desc.body.decode("utf-8")
     try:
-        shm = SharedMemory(name=name)
+        shm = SharedMemoryAttachment.from_name(name)
     except FileNotFoundError as exc:
         # The owner unlinks on release, so a missing name is the expected shape of "this identity
         # was released", not a corrupt descriptor. Naming both the identity and that reading
@@ -1090,14 +1108,14 @@ def _resolve_host_shm_map(desc: BufferDescriptor) -> tuple[int, SharedMemory | N
         raise ValueError(
             f"ImportRegistry: shm object {name!r} is {shm.size} bytes, short of the {desc.nbytes} its descriptor claims"
         )
-    return _shm_base_addr(shm), shm
+    return shm.address, shm
 
 
 # One resolver per mechanism, so a mechanism shared by several backends is carried out once.
 _RESOLVERS: dict[
     AdapterProfile, Callable[[BufferDescriptor], tuple[int, SharedMemory | SharedMemoryAttachment | None]]
 ] = {
-    AdapterProfile.FORK_INHERITED_VA: _resolve_body_as_va,
+    AdapterProfile.PROCESS_LOCAL_HOST: _resolve_body_as_va,
     AdapterProfile.DEVICE_LOCAL: _resolve_body_as_va,
     AdapterProfile.HOST_SHM_MAP: _resolve_host_shm_map,
 }
@@ -1127,7 +1145,7 @@ class ImportedBuffer:
     profile: AdapterProfile | None = None
     capabilities: frozenset[BufferCapability] = frozenset()
     mapping_offset: int = 0
-    mapping_key: tuple[bytes, int, int] | None = None
+    mapping_key: tuple[bytes, int, int] | tuple[bytes, str] | None = None
 
 
 @dataclass
@@ -1135,9 +1153,7 @@ class MappedArg:
     """A Python compute (sub-worker) task arg: a ``Tensor`` materialized into this process, exposing a
     ``buffer`` at the view origin plus the view geometry. The callable computes with e.g.
     ``torch.frombuffer(arg.buffer, dtype=<from arg.dtype>, count=prod(arg.shapes))`` — reads/writes
-    land in the shared backing the owner sees, except when the descriptor's ``access`` is
-    ``AccessMode.READ``, where ``buffer`` is a read-only view (a ``FORK_COW`` backing's writes are
-    invisible to the owner and are the reason ``access`` is forced to ``READ`` for it).
+    land in the owning backing. A read-only grant yields a read-only memoryview.
     """
 
     imported: ImportedBuffer
@@ -1157,8 +1173,7 @@ class MappedArg:
             if ib.mapping_key is not None:
                 base = base[ib.mapping_offset : ib.mapping_offset + ib.nbytes]
         else:
-            # FORK_SHM / FORK_COW: no shm object — the base is a host VA inherited across the
-            # fork, so wrap that range directly.
+            # The process-token check proved this local host address is valid here.
             base = memoryview((ctypes.c_char * ib.nbytes).from_address(ib.base))
         view = base[self.byte_offset :]
         if ib.descriptor is not None and ib.descriptor.access == AccessMode.READ:
@@ -1228,7 +1243,7 @@ class ImportContext:
     (``comm_endpoints.py``) — the same reason code the domain-scoped
     ``EndpointRegistry``/``RegionAccessService`` engine reports for the same question at
     region-planning time. The two mechanisms share only that vocabulary, not a live registry
-    object: this context is built inside forked child processes (and at L2's same-process
+    object: this context is built inside MPI child ranks (and at L2's same-process
     lazy-materialize point), both of which run before ``EndpointRegistry.from_snapshot()``'s
     ``_require_ready_for_region_planning()`` precondition can be assumed to hold. That registry's
     topology snapshot also carries no per-chip Buffer ownership field, so it could not close the
@@ -1238,7 +1253,6 @@ class ImportContext:
 
     deployment: EndpointDeployment
     device_owner_instance_id: bytes | None = None
-    fork_inherited: bool = True
     shared_heap_files: tuple[tuple[bytes, int, tuple[int, ...]], ...] = ()
 
 
@@ -1260,8 +1274,8 @@ class ImportRegistry:
         self._by_identity: dict[CanonicalIdentity, ImportedBuffer] = {}
         self._context = context
         self.host_mappings: HostMappingRegistry | None = None
-        self._shared_backings: dict[tuple[bytes, int, int], SharedMemoryAttachment] = {}
-        self._mapping_uses: dict[tuple[bytes, int, int], int] = {}
+        self._shared_backings: dict[tuple[bytes, int, int] | tuple[bytes, str], SharedMemoryAttachment] = {}
+        self._mapping_uses: dict[tuple[bytes, int, int] | tuple[bytes, str], int] = {}
 
     def materialize(self, desc: BufferDescriptor) -> ImportedBuffer:
         """Map ``desc``'s backing into this process on first sight of its identity; reuse the
@@ -1281,6 +1295,8 @@ class ImportRegistry:
         mapping of the whole backing and adds its offset. Other descriptors use the selected
         resolver. Materialization requires a local address, so it refuses addressless mechanisms.
         """
+        if desc.backend_kind == BackendKind.PROCESS_LOCAL_HOST and desc.body[8:] != _process_host_token:
+            raise ValueError("process-local host address belongs to another process")
         key = desc.identity
         cached = self._by_identity.get(key)
         if cached is not None:
@@ -1308,19 +1324,31 @@ class ImportRegistry:
             )
         mapping_key = None
         mapping_offset = 0
-        if desc.backend_kind is BackendKind.SHARED_FD_SLICE:
-            mapping_offset = int.from_bytes(bytes(desc.body)[8:16], "little")
-            mapping_key = _shared_mapping_key(desc)
-            fd = mapping_key[2]
-            shm = self._shared_backings.get(mapping_key)
-            created = shm is None
-            if shm is None:
-                shm = SharedMemoryAttachment(fd)
+        if desc.backend_kind in (BackendKind.SHARED_FD_SLICE, BackendKind.NAMED_SHM_SLICE):
+            body = bytes(desc.body)
+            if desc.backend_kind is BackendKind.NAMED_SHM_SLICE:
+                mapping_offset = int.from_bytes(body[:8], "little")
+                name = body[8:].decode("ascii")
+                mapping_key = (bytes(desc.identity.owner_instance_id), name)
+                shm = self._shared_backings.get(mapping_key)
+                created = shm is None
+                if shm is None:
+                    shm = SharedMemoryAttachment.from_name(name)
+                label = f"named heap {name}"
+            else:
+                mapping_offset = int.from_bytes(body[8:16], "little")
+                mapping_key = _shared_mapping_key(desc)
+                fd = mapping_key[2]
+                shm = self._shared_backings.get(mapping_key)
+                created = shm is None
+                if shm is None:
+                    shm = SharedMemoryAttachment(fd)
+                label = f"heap fd {fd}"
             if mapping_offset > shm.size or desc.nbytes > shm.size - mapping_offset:
                 if created:
                     shm.close()
                 raise ValueError(
-                    f"ImportRegistry: heap fd {fd} is {shm.size} bytes, short of the descriptor span "
+                    f"ImportRegistry: {label} is {shm.size} bytes, short of the descriptor span "
                     f"offset={mapping_offset}, nbytes={desc.nbytes}"
                 )
             base = shm.address + mapping_offset

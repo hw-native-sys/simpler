@@ -96,7 +96,7 @@ args.add_tensor(dev_a.tensor(shapes=shape, dtype=DataType.FLOAT32),   TensorArgT
 args.add_tensor(dev_b.tensor(shapes=shape, dtype=DataType.FLOAT32),   TensorArgType.INPUT)
 args.add_tensor(dev_out.tensor(shapes=shape, dtype=DataType.FLOAT32), TensorArgType.OUTPUT_EXISTING)
 
-worker.run(chip_handle, args, CallConfig())  # chip_handle = worker.register(chip_callable) before init()
+worker.run(chip_handle, args, CallConfig())  # chip_handle = worker.register(chip_callable) on the initialized L2 rank
 ```
 
 Each `Tensor` is a view over its handle. The argument order must match

@@ -25,6 +25,13 @@ from multiprocessing.shared_memory import SharedMemory
 from pathlib import Path
 
 import cloudpickle
+from simpler.mpi_direct_supervisor import run_supervisor
+from simpler.mpi_direct_topology import MpiDirectTopology
+from simpler.task_interface import ChipCallable
+
+from simpler_setup.tools.mpi_chip_evidence import local_chip_pids
+
+from .notify import NativeNotifications, build_notify_helper
 
 _MODULE = "tests.st.a2a3.tensormap_and_ringbuffer.dfx_joined_launch.process"
 _scope_token = None
@@ -164,78 +171,80 @@ def run_isolated(function, args, directory, *, timeout=60.0, environment=None):
                 marker.unlink(missing_ok=True)
 
 
-@contextlib.contextmanager
-def device_worker(payload, device_id, root):
-    """A local L3 worker whose owner is the enclosing isolated scenario."""
-    from _task_interface import _set_host_log_directory  # noqa: PLC0415
-    from simpler import Worker  # noqa: PLC0415
-    from simpler.task_interface import ChipCallable  # noqa: PLC0415
-
-    assert _scope_token is not None, "device_worker must run inside run_isolated"
-    host = Path(root) / "host"
-    host.mkdir(parents=True, exist_ok=True)
-    _set_host_log_directory(str(host))
-    worker = Worker(
-        level=3,
-        device_ids=[device_id],
-        num_sub_workers=0,
-        platform="a2a3",
-        runtime="tensormap_and_ringbuffer",
-        launch_depth=2,
-        collect_across_runs=True,
-    )
-    retain_until_owner_exit(worker)
-    # Pass an enclosing owner's deadline: the existing nested-startup protocol
-    # then keeps every chip child in this scenario's process group.
-    worker._shm_token = _scope_token  # noqa: SLF001 -- private test-owned startup namespace
-    worker._shm_tree_tokens = {_scope_token}  # noqa: SLF001
-    handle = worker.register(ChipCallable.from_bytes(payload))
-    worker.init(_startup_deadline=time.monotonic() + 30.0)  # noqa: SLF001
-    assert all(os.getpgid(pid) == os.getpgrp() for pid in worker._chip_pids)  # noqa: SLF001
-    try:
-        yield worker, handle
-    except BaseException:
-        # Preserve the primary failure and every potentially live mapping.
-        # The supervisor stops all device users before reclaiming this owner.
-        raise
-    else:
-        worker.close()
-
-
 def run_native_scene(prepared_worker, handle, directory):
-    """Transfer compiled code, never a live Worker/context, into the scenario owner."""
+    """Run the preloaded interposer in a fresh, independently supervised MPI job."""
+
     directory = Path(directory).resolve()
-    target = prepared_worker._resolve_handle(handle, expected_namespace="LOCAL_CHIP").target  # noqa: SLF001
-    payload = ctypes.string_at(int(target.buffer_ptr()), int(target.buffer_size()))
-    device_id = prepared_worker._config["device_ids"][0]  # noqa: SLF001 -- actual allocated physical device
-    from .notify import build_notify_helper  # noqa: PLC0415
-
-    library = build_notify_helper()
+    directory.mkdir(parents=True, exist_ok=True)
+    target = prepared_worker._resolve_handle(handle, expected_namespace="LOCAL_CHIP").target
+    image = directory / "vector.chip"
+    image.write_bytes(ctypes.string_at(int(target.buffer_ptr()), int(target.buffer_size())))
+    devices = prepared_worker._mpi_direct_worker_specs[0].device_ids
+    assert len(devices) == 1
     prepared_worker.close()
-    environment = dict(os.environ)
-    prior = environment.get("LD_PRELOAD", "")
-    environment["LD_PRELOAD"] = str(library) + (":" + prior if prior else "")
-    run_isolated(_native_scene, (payload, device_id, str(directory), str(library)), directory, environment=environment)
+    library = build_notify_helper()
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("PMI_", "PMIX_", "OMPI_COMM_WORLD_"))}
+    env["LD_PRELOAD"] = os.pathsep.join(filter(None, (str(library), env.get("LD_PRELOAD"))))
+    proc = subprocess.Popen(
+        [sys.executable, "-m", _MODULE, "--mpi", str(devices[0]), str(directory), str(library)], env=env
+    )
+    try:
+        status = proc.wait(timeout=90)
+    except BaseException:
+        proc.terminate()
+        proc.wait(timeout=15)
+        raise
+    if status:
+        raise RuntimeError(f"isolated DFX MPI job exited with status {status}")
 
 
-def _native_scene(payload, device_id, root, library):
-    from .notify import NativeNotifications  # noqa: PLC0415
+def launch_dfx(device, directory, library):
+    root = Path(directory)
+    prefixes = [str(root / name) for name in ("agreeing/run0", "agreeing/run1", "mixed/run0")]
+    common = dict(socket=f"dfx-mpi-{uuid.uuid4().hex}", prefixes=prefixes, library=str(library))
+    topology = MpiDirectTopology.local(
+        "a2a3", "tensormap_and_ringbuffer", device_ids=[int(device)], launch_depth=2, collect_across_runs=True
+    )
+    reports = {}
+    rc = run_supervisor(
+        topology,
+        f"{_MODULE}:mpi_dfx_controller",
+        cleanup_reports=reports,
+        startup_by_rank={
+            0: {"parameters": {**common, "root": str(root), "chip": (root / "vector.chip").read_bytes()}},
+            1: {
+                "startup_hook": {
+                    "import_path": (
+                        "tests.st.a2a3.tensormap_and_ringbuffer.dfx_joined_launch.notify:install_leaf_notifications"
+                    ),
+                    "parameters": common,
+                }
+            },
+        },
+    )
+    if rc == 0 and (set(reports) != {0, 1} or any(r.cleanup != "succeeded" for r in reports.values())):
+        raise RuntimeError(f"incomplete MPI rank teardown: {reports}")
+    return rc
 
+
+def mpi_dfx_controller(context):
+    params = context.startup_parameters
+    root = Path(params["root"])
+    worker = context.create_worker()
+    handle = worker.register(ChipCallable.from_bytes(params["chip"]))
+    controller = NativeNotifications(params["prefixes"], params["socket"])
+    controller.pids = set(local_chip_pids(worker))
+    worker._dfx_notify = controller
     module = importlib.import_module("tests.st.a2a3.tensormap_and_ringbuffer.test_dfx_joined_launch_attribution")
-    root = Path(root)
-    controller = NativeNotifications([root / "agreeing/run0", root / "agreeing/run1", root / "mixed/run0"], library)
-    with controller.observe(), device_worker(payload, device_id, root) as (worker, handle):
-        worker._dfx_notify = controller  # noqa: SLF001 -- owned by this test scene only
-        controller.pids = set(worker._chip_pids)  # noqa: SLF001
-        cls = module.TestDfxJoinedLaunchAttribution
-        cls._st_chip_handles = {
-            "vector": handle,
-            "vector_sig": cls.CALLABLE["callables"][0]["orchestration"]["signature"],
-        }
-        case = cls()
-        case._notify = controller  # noqa: SLF001
-        case._run_scenarios("a2a3", worker, root)  # noqa: SLF001
-        controller.close()
+    cls = module.TestDfxJoinedLaunchAttribution
+    cls._st_chip_handles = {
+        "vector": handle,
+        "vector_sig": cls.CALLABLE["callables"][0]["orchestration"]["signature"],
+    }
+    case = cls()
+    case._notify = controller
+    case._run_scenarios("a2a3", worker, root)
+    controller.close()
 
 
 def _entry(payload, result, write_fd, token):
@@ -276,6 +285,8 @@ def _entry(payload, result, write_fd, token):
 
 
 if __name__ == "__main__":
+    if sys.argv[1] == "--mpi":
+        raise SystemExit(launch_dfx(*sys.argv[2:]))
     sys.modules[_MODULE] = sys.modules[__name__]
     try:
         _entry(sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4])

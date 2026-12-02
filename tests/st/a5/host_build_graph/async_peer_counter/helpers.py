@@ -142,23 +142,32 @@ class PeerCounterRunner:
         assert diagnostics in (0, 2)
         self.iteration = 0
         self.prior_run_epochs = [None, None]
-        self.diag = [torch.zeros((DIAG_ROWS, DIAG_WORDS), dtype=torch.int64).share_memory_() for _ in range(2)]
-        self.output = [empty_payload().share_memory_() for _ in range(2)]
-        self.registration = [torch.full((DIAG_WORDS,), GUARD, dtype=torch.int64).share_memory_() for _ in range(2)]
-        self.worker = Worker(
-            level=3,
-            platform=platform,
-            runtime="host_build_graph",
-            device_ids=list(map(int, devices[:2])),
-            num_sub_workers=0,
-        )
+        self.worker = Worker.current()
+        self.host_buffers = {}
+        self.diag = []
+        self.output = []
+        self.registration = []
         try:
+            for rank in range(2):
+                for name, value in (
+                    ("diag", torch.zeros((DIAG_ROWS, DIAG_WORDS), dtype=torch.int64)),
+                    ("output", empty_payload()),
+                    ("registration", torch.full((DIAG_WORDS,), GUARD, dtype=torch.int64)),
+                ):
+                    backing = self.worker.create_buffer(value.nbytes)
+                    self.host_buffers[rank, name] = backing
+                    view = torch.frombuffer(backing.shm.buf, dtype=value.dtype).view(value.shape)
+                    try:
+                        view.copy_(value)
+                        getattr(self, name).append(view)
+                    finally:
+                        del view
             self.callable_handle = self.worker.register(compile_peer_counter(platform))
-            self.worker.init()
             self.staging = [
                 {name: self.worker.create_buffer(count * 4) for name, count in WINDOW_SHAPES.items()} for _ in range(2)
             ]
         except BaseException:
+            self._detach_host_views()
             close_after_failure(self.worker)
             raise
 
@@ -166,14 +175,12 @@ class PeerCounterRunner:
         args = TaskArgs()
         for name, count in WINDOW_SHAPES.items():
             args.add_tensor(domain[role].buffers[name].tensor((count,), DataType.INT32), TensorArgType.INOUT)
-        for tensor, dtype in (
-            (self.diag[role], DataType.INT64),
-            (self.output[role], DataType.INT32),
-            (self.registration[role], DataType.INT64),
-        ):
-            args.add_tensor(self.worker.make_tensor_arg(tensor, (tensor.numel(),), dtype), TensorArgType.INOUT)
-        for value in (domain.device_context(role), role, epoch, value_tag, int(self.pressure), MAX_ROWS):
-            args.add_scalar(int(value))
+        for name, dtype in (("diag", DataType.INT64), ("output", DataType.INT32), ("registration", DataType.INT64)):
+            value = getattr(self, name)[role]
+            args.add_tensor(self.host_buffers[role, name].tensor((value.numel(),), dtype), TensorArgType.INOUT)
+        args.add_scalar(domain.device_context(role))
+        for value in (role, epoch, value_tag, int(self.pressure), MAX_ROWS):
+            args.add_scalar(value)
         return args
 
     def _save_diagnostics(self, capture, epoch, value_tag, reset, error=None):
@@ -371,10 +378,16 @@ class PeerCounterRunner:
         except (AssertionError, KeyError, TypeError, ValueError) as error:
             raise AssertionError(f"A5 calendar diagnostic qualification failed: {error}") from error
 
+    def _detach_host_views(self):
+        for name in ("diag", "output", "registration"):
+            values = getattr(self, name)
+            values[:] = [tensor.clone() for tensor in values]
+
     def __enter__(self):
         return self
 
     def __exit__(self, exc_type, _exc, _tb):
+        self._detach_host_views()
         if exc_type is None:
             self.worker.close()
         else:

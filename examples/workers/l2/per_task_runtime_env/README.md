@@ -58,6 +58,9 @@ per_task_runtime_env/
 The kernel is reused verbatim from the sibling `../vector_add/kernels` — this
 example only varies the per-run ring configuration.
 
+The launcher builds the CHIP image before starting the L2 rank. The application
+registers that image once and reuses it with each ring configuration.
+
 ## Run
 
 ```bash

@@ -9,16 +9,22 @@
 """Hardware ST for two-card DSpark K5 on A5 HBG."""
 
 import json
-import logging
 import os
+import sys
 from pathlib import Path
 
 import pytest
-from simpler.task_interface import ArgDirection
+from simpler.mpi_direct_supervisor import run_supervisor
+from simpler.mpi_direct_topology import MpiDirectTopology
+from simpler.task_interface import ArgDirection, _bind_host_log_session_directory
 
 from simpler_setup import SceneTestCase, scene_test
-from simpler_setup.log_config import TIMING
-from simpler_setup.scene_test import build_output_prefix, effective_diagnostic_options, standalone_pytest_options
+from simpler_setup.scene_test import (
+    _bind_l3_scene_group,
+    build_output_prefix,
+    effective_diagnostic_options,
+    standalone_pytest_options,
+)
 
 from .main import capture_stderr, identity, ready_path, run, write_json
 from .native import CASE_DIR, KERNEL_CONFIG, PROGRAM, RUNTIME, compile_program
@@ -27,6 +33,8 @@ CASE = json.loads((CASE_DIR / "case.json").read_text())
 MODEL = json.loads(KERNEL_CONFIG.read_text())
 
 
+@pytest.mark.mpi_owns_launcher
+@pytest.mark.device_count(CASE["device_count"])
 @scene_test(level=3, runtime=RUNTIME, automatic_admission=True)
 class TestDeepSeekV41K5(SceneTestCase):
     MANAGES_DIAGNOSTICS = True
@@ -58,15 +66,12 @@ class TestDeepSeekV41K5(SceneTestCase):
         chip, _ = compile_program(cache_only=True)
         return chip
 
-    def build_callable(self, platform):
-        return getattr(type(self), "_st_chip_handles", {}) or super().build_callable(platform)
-
-    @pytest.fixture(autouse=True)
-    def _capture_worker_log(self, request, monkeypatch, capfd):
-        # The rank processes inherit stderr and strace settings from Worker.init().
+    def test_run(self, st_platform, st_device_ids, request, monkeypatch, capfd):
+        if not self._matching_cases(st_platform, request):
+            pytest.skip(f"No K5 case matched the selection on {st_platform}")
         options = standalone_pytest_options(request)
         rounds = options["rounds"]
-        self._diagnostics = effective_diagnostic_options(
+        diagnostics = effective_diagnostic_options(
             rounds,
             chip_swimlane=options["enable_chip_swimlane"],
             dump_args=options["dump_args"],
@@ -74,42 +79,57 @@ class TestDeepSeekV41K5(SceneTestCase):
             dep_gen=options["enable_dep_gen"],
             scope_stats=options["enable_scope_stats"],
             swimlane_overhead=options["enable_swimlane_overhead"],
-            warn=False,
         )
-        collect_timing = rounds > 1 or bool(self._diagnostics.chip_swimlane)
+        collect_timing = rounds > 1 or bool(diagnostics.chip_swimlane)
         if collect_timing:
             monkeypatch.setenv("SIMPLER_DEVICE_STRACE_ENABLE", "1")
         else:
             monkeypatch.delenv("SIMPLER_DEVICE_STRACE_ENABLE", raising=False)
         report_dir = os.environ.get("DSV41_REPORT_DIR")
         report = Path(report_dir).resolve() if report_dir else build_output_prefix("dsv41-k5")
-        self._output = report / PROGRAM
-        self._output.mkdir(parents=True, exist_ok=True)
-        (self._output / "run.json").unlink(missing_ok=True)
-        log = self._output / ("strace.log" if collect_timing else "runtime.log")
-        with capfd.disabled(), capture_stderr(log):
+        output = report / PROGRAM
+        output.mkdir(parents=True, exist_ok=True)
+        (output / "run.json").unlink(missing_ok=True)
+        log = output / ("strace.log" if collect_timing else "runtime.log")
+        topology = MpiDirectTopology.local(st_platform, RUNTIME, device_ids=st_device_ids)
+        # Bind the launcher's spool before MPI starts so every colocated rank
+        # writes to it and the report survives the rank processes exiting.
+        spool = Path(_bind_host_log_session_directory())
+        with capfd.disabled(), capture_stderr(log, spool):
             print(f"K5 reports: {report}", flush=True)
-            logger = logging.getLogger("simpler")
-            previous_level = logger.level
-            if collect_timing:
-                logger.setLevel(TIMING)
-            try:
-                yield
-            finally:
-                logger.setLevel(previous_level)
+            status = run_supervisor(
+                topology,
+                "tests.st.a5.host_build_graph.deepseek_v41_full_model.test_deepseek_v41_full_model:_replay",
+                controller_entry="app",
+                app_args=(
+                    str(output),
+                    json.dumps(
+                        {"rounds": rounds, "full_accuracy": not options["skip_golden"], **diagnostics._asdict()}
+                    ),
+                ),
+            )
+        assert status == 0, f"K5 MPI job exited with {status}. See {log}"
 
-    def _run_and_validate_l3(self, worker, compiled_callables, sub_handles, case, **kwargs):
-        devices = list(worker._config["device_ids"])
-        allocation = {int(value) for value in os.environ["TASK_DEVICE"].split(",")}
-        if len(devices) != CASE["device_count"] or len(set(devices)) != len(devices) or not set(devices) <= allocation:
-            raise ValueError("K5 requires two distinct A5 devices from the TaskQueue allocation")
-        result = run(
-            worker,
-            compiled_callables[PROGRAM],
-            tuple(MODEL["host_tensor_indices"]),
-            self._output,
-            rounds=kwargs["rounds"],
-            diagnostics=self._diagnostics,
-            full_accuracy=not kwargs["skip_golden"],
-        )
-        write_json(self._output / "run.json", {"devices": devices, "provenance": identity(CASE), **result})
+
+def _replay():
+    """Run the prepared K5 program on the actual MPI chip inventory."""
+    output = Path(sys.argv[1])
+    options = json.loads(sys.argv[2])
+    rounds = options.pop("rounds")
+    full_accuracy = options.pop("full_accuracy")
+    diagnostics = effective_diagnostic_options(rounds, **options)
+    worker, _, handles = _bind_l3_scene_group([TestDeepSeekV41K5], "a5")
+    devices, _ = worker._l3_chip_inventory()
+    allocation = {int(value) for value in os.environ["TASK_DEVICE"].split(",")}
+    if len(devices) != CASE["device_count"] or len(set(devices)) != len(devices) or not set(devices) <= allocation:
+        raise ValueError("K5 requires two distinct A5 devices from the TaskQueue allocation")
+    result = run(
+        worker,
+        handles[TestDeepSeekV41K5][PROGRAM],
+        tuple(MODEL["host_tensor_indices"]),
+        output,
+        rounds=rounds,
+        diagnostics=diagnostics,
+        full_accuracy=full_accuracy,
+    )
+    write_json(output / "run.json", {"devices": devices, "provenance": identity(CASE), **result})

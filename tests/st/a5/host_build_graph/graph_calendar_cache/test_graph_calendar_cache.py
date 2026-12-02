@@ -26,7 +26,7 @@ from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import DataType, TaskArgs, TensorArgType, _flush_host_log
 from simpler.worker import Worker
 
-from simpler_setup.scene_test import compile_chip_callable_spec
+from simpler_setup.scene_test import compile_chip_callable_spec, scene_level
 
 pytestmark = [
     pytest.mark.platforms(["a5", "a5sim"]),
@@ -137,6 +137,7 @@ def calendar_worker(st_platform, st_device_ids, caplog):
         yield resources
 
 
+@scene_level(2)
 def test_graph_calendar_reuses_plan_across_runs(calendar_worker, st_platform, capfd, drain_host_log):
     worker, (out_a, out_b, prefix_out) = calendar_worker
     target = _build_callable(st_platform)
@@ -177,6 +178,7 @@ def test_graph_calendar_reuses_plan_across_runs(calendar_worker, st_platform, ca
     assert _expect_events(drain_host_log(capfd), "graph_bucket", "MISS", "STORE") == (stored, stored)
 
 
+@scene_level(2)
 def test_graph_calendar_keeps_exact_argument_lookup(calendar_worker, st_platform, capfd, drain_host_log):
     worker, (out_a, out_b, prefix_out) = calendar_worker
     handle = worker.register(_build_callable(st_platform))
@@ -196,6 +198,7 @@ def test_graph_calendar_keeps_exact_argument_lookup(calendar_worker, st_platform
     assert _expect_events(drain_host_log(capfd), "graph_args", "HIT") == (stored,)
 
 
+@scene_level(2)
 def test_graph_calendar_rejects_structure_change_for_equal_config(calendar_worker, st_platform, capfd, drain_host_log):
     worker, (out_a, out_b, prefix_out) = calendar_worker
     handle = worker.register(_build_callable(st_platform))
@@ -227,6 +230,7 @@ def test_graph_calendar_rejects_structure_change_for_equal_config(calendar_worke
     assert _expect_events(drain_host_log(capfd), "graph_bucket", "HIT") == (four,)
 
 
+@scene_level(2)
 def test_graph_calendar_samples_one_invocation_per_bucket(calendar_worker, st_platform, capfd, drain_host_log):
     worker, (out_a, out_b, prefix_out) = calendar_worker
     handle = worker.register(_build_callable(st_platform))
@@ -288,5 +292,13 @@ def test_graph_calendar_retries_after_failed_bind(st_device_ids, tmp_path):
     assert _expect_events(retried, "graph_bucket", "MISS", "STORE", "HIT") == (miss, miss, miss)
 
 
-if __name__ == "__main__":
+def main():
     _exercise_retry_after_publish_failure(sys.argv[1], int(sys.argv[2]))
+
+
+if __name__ == "__main__":
+    from simpler.mpi_direct_supervisor import run_supervisor
+    from simpler.mpi_direct_topology import MpiDirectTopology
+
+    topology = MpiDirectTopology.local("a5sim", "host_build_graph", device_id=int(sys.argv[2]))
+    raise SystemExit(run_supervisor(topology, __file__, controller_entry="app", app_args=tuple(sys.argv[1:])))

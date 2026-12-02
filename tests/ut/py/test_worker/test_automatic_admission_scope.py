@@ -22,32 +22,34 @@ entry and no device memory.
 """
 
 import pytest
+from _task_interface import _MpiDirectTransportHub
+from simpler.mpi_direct_topology import MpiDirectTopology
 from simpler.worker import (
     _AUTOMATIC_IDENTITY_DIRECTORY_SETS,
     _DEFAULT_PIPELINE_DEPTH_REQUEST,
-    MAILBOX_REQUEST_FRAMES,
-    MAILBOX_RUN_ENTRY_STRIDE,
-    RemoteWorkerSpec,
     Worker,
-    mailbox_size,
 )
+
+from tests.ut.py.mpi_worker_topology import configure_mpi_children
 
 
 def _default_worker(**overrides):
     config = {"level": 3, "platform": "a2a3", "runtime": "host_build_graph", "device_ids": [0]}
     config.update(overrides)
-    return Worker(**config)
+    devices = config.pop("device_ids")
+    worker = Worker(**config)
+    topology = MpiDirectTopology.local(config["platform"], device_ids=devices)
+    worker._configure_mpi_direct(
+        topology, 1, _MpiDirectTransportHub(topology.max_pending_frame_bytes), start_progress=lambda: None
+    )
+    return worker
 
 
-def test_the_directory_is_a_64_kib_entry_table_not_a_device_budget():
-    # Derived from the entry stride rather than written down, so it moves with the wire struct
-    # instead of silently disagreeing with it. The table is the cost: ~384 B per identity.
-    expected = (64 * 1024) // MAILBOX_RUN_ENTRY_STRIDE - MAILBOX_REQUEST_FRAMES
-    assert _AUTOMATIC_IDENTITY_DIRECTORY_SETS == expected
-    assert _AUTOMATIC_IDENTITY_DIRECTORY_SETS > _DEFAULT_PIPELINE_DEPTH_REQUEST
-    # The whole directory's table stays inside the budget it was derived from.
-    table_bytes = MAILBOX_RUN_ENTRY_STRIDE * (_AUTOMATIC_IDENTITY_DIRECTORY_SETS + MAILBOX_REQUEST_FRAMES)
-    assert table_bytes <= 64 * 1024
+def test_automatic_capacity_has_a_finite_run_identity_budget():
+    worker = _default_worker()
+    assert (
+        _DEFAULT_PIPELINE_DEPTH_REQUEST < worker._requested_chip_pipeline_depth() == _AUTOMATIC_IDENTITY_DIRECTORY_SETS
+    )
 
 
 def test_an_unconfigured_local_l3_worker_sizes_itself():
@@ -97,7 +99,7 @@ def test_a_simulated_platform_is_excluded_here_and_not_inside_the_endpoint(platf
     assert worker._requested_chip_pipeline_depth() == _DEFAULT_PIPELINE_DEPTH_REQUEST
 
 
-def test_an_explicit_depth_still_sizes_the_mailbox_to_that_depth():
+def test_an_explicit_depth_sets_the_chip_request():
     worker = _default_worker(pipeline_depth=3)
     assert worker._requested_chip_pipeline_depth() == 3
     assert worker._pipeline_depth_request == 3
@@ -105,8 +107,17 @@ def test_an_explicit_depth_still_sizes_the_mailbox_to_that_depth():
 
 def test_a_nested_worker_does_not_own_the_admission_it_would_report_to():
     parent = Worker(level=4, platform="a2a3", runtime="host_build_graph")
-    child = _default_worker(device_ids=[1])
-    parent.add_worker(child)
+    configure_mpi_children(parent, devices=((1,),), platform="a2a3")
+    assert parent._mpi_direct_session is not None
+    topology = parent._mpi_direct_session.topology
+    child = Worker(level=3, platform="a2a3", runtime="host_build_graph")
+    child._configure_mpi_direct(
+        topology,
+        1,
+        _MpiDirectTransportHub(topology.max_pending_frame_bytes),
+        parent_rank=1,
+        start_progress=lambda: None,
+    )
     assert child._automatic_admission_requested is False
     assert child._requested_chip_pipeline_depth() == _DEFAULT_PIPELINE_DEPTH_REQUEST
 
@@ -122,8 +133,8 @@ def test_a_worker_another_startup_initializes_does_not_size_itself():
 
 
 def test_a_parent_holding_a_remote_endpoint_does_not_size_itself():
-    parent = Worker(level=4, platform="a2a3", runtime="host_build_graph", device_ids=[0])
-    parent.add_remote_worker(RemoteWorkerSpec(endpoint="127.0.0.1:19077", platform="a2a3sim"))
+    parent = Worker(level=4, platform="a2a3", runtime="host_build_graph")
+    configure_mpi_children(parent, devices=((0,),), platform="a2a3")
     assert parent._automatic_admission_requested is False
 
 
@@ -131,13 +142,3 @@ def test_a_parent_holding_a_remote_endpoint_does_not_size_itself():
 def test_only_level_three_has_chip_endpoints_of_its_own_to_measure(level):
     worker = Worker(level=level, platform="a2a3", runtime="host_build_graph")
     assert worker._automatic_admission_requested is False
-
-
-def test_the_directory_sized_mailbox_is_a_table_not_more_frames():
-    # The whole point of the two numbers being allowed to differ: going from the old default to
-    # the directory adds entry-table bytes only, and stays within one frame's worth of them.
-    small = mailbox_size(_DEFAULT_PIPELINE_DEPTH_REQUEST)
-    directory = mailbox_size(_AUTOMATIC_IDENTITY_DIRECTORY_SETS)
-    added = directory - small
-    assert added == MAILBOX_RUN_ENTRY_STRIDE * (_AUTOMATIC_IDENTITY_DIRECTORY_SETS - _DEFAULT_PIPELINE_DEPTH_REQUEST)
-    assert added <= 64 * 1024

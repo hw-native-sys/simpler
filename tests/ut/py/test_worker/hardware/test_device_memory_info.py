@@ -11,9 +11,7 @@
 from __future__ import annotations
 
 import ctypes
-import multiprocessing as mp
 import os
-import traceback
 
 import pytest
 
@@ -52,24 +50,49 @@ def _acl_memory_info() -> tuple[int, int]:
     return int(free_bytes.value), int(total_bytes.value)
 
 
-def _onboard_query_entry(level: int, platform: str, runtime: str, device_id: int, result_queue) -> None:
-    """Keep ACL init/reset out of pytest's process so later L3 cases may fork safely."""
-    worker = None
-    result: dict[str, object] = {}
-    try:
-        worker = _make_worker(level=level, platform=platform, runtime=runtime, device_id=device_id)
-        worker.init()
-        info = worker.device_memory_info()
-        result["info"] = (int(info.free_bytes), int(info.total_bytes))
-        result["unpacked"] = tuple(info)
-        if level == 2:
-            result["acl"] = _acl_memory_info()
-    except BaseException:  # noqa: BLE001 -- marshal child failures back to pytest
-        result["error"] = traceback.format_exc()
-    finally:
-        if worker is not None:
-            worker.close()
-    result_queue.put(result)
+def _verify_query():
+    from simpler.worker import Worker
+
+    worker = Worker.current()
+    if worker._config["platform"].endswith("sim"):
+        with pytest.raises(NotImplementedError, match="device_memory_info"):
+            worker.device_memory_info()
+        if worker.level == 2:
+            assert worker._chip_worker is not None
+            with pytest.raises(NotImplementedError, match="device_memory_info"):
+                worker._chip_worker.device_memory_info()
+        return
+    info = worker.device_memory_info()
+    free, total = tuple(info)
+    assert (free, total) == (info.free_bytes, info.total_bytes)
+    assert isinstance(free, int) and isinstance(total, int)
+    assert total > 0 and 0 <= free <= total
+    if worker.level == 2:
+        acl_free, acl_total = _acl_memory_info()
+        assert total == acl_total and 0 <= acl_free <= acl_total
+
+
+def _run_query(level, platform, runtime, device):
+    from simpler.mpi_direct_supervisor import run_supervisor
+    from simpler.mpi_direct_topology import MpiDirectTopology
+
+    _require_runtime(platform, runtime)
+    if level == 2:
+        topology = MpiDirectTopology.local(platform, runtime, device_id=device)
+    else:
+        topology = MpiDirectTopology.local(platform, runtime, device_ids=[device])
+    reports = {}
+    assert (
+        run_supervisor(
+            topology,
+            "tests.ut.py.test_worker.hardware.test_device_memory_info:_verify_query",
+            controller_entry="app",
+            cleanup_reports=reports,
+        )
+        == 0
+    )
+    assert len(reports) == topology.world_size
+    assert all(report.cleanup == "succeeded" for report in reports.values())
 
 
 def test_device_memory_info_propagates_worker_lifecycle_errors():
@@ -82,18 +105,7 @@ def test_device_memory_info_propagates_worker_lifecycle_errors():
 @pytest.mark.parametrize("runtime", _RUNTIMES)
 @pytest.mark.parametrize("level", (2, 3))
 def test_simulator_reports_device_memory_info_as_unsupported(platform, runtime, level):
-    _require_runtime(platform, runtime)
-    worker = _make_worker(level=level, platform=platform, runtime=runtime, device_id=0)
-    worker.init()
-    try:
-        with pytest.raises(NotImplementedError, match="device_memory_info"):
-            worker.device_memory_info()
-        if level == 2:
-            assert worker._chip_worker is not None
-            with pytest.raises(NotImplementedError, match="device_memory_info"):
-                worker._chip_worker.device_memory_info()
-    finally:
-        worker.close()
+    _run_query(level, platform, runtime, 0)
 
 
 def test_device_memory_info_forwards_exact_bytes(monkeypatch):
@@ -130,7 +142,12 @@ def test_device_memory_info_forwards_exact_bytes(monkeypatch):
             yield self.total_bytes
 
     worker = _make_worker(level=2, platform="a2a3sim", runtime="host_build_graph", device_id=0)
-    worker.init()
+    from types import SimpleNamespace
+
+    from simpler.worker import _Lifecycle
+
+    worker._lifecycle = _Lifecycle.READY
+    worker._chip_worker = SimpleNamespace(device_memory_info=None, _validate_execution_context=lambda: None)
     try:
         assert worker._chip_worker is not None  # noqa: SLF001 -- the native query is the seam
         original_platform = worker._config["platform"]  # noqa: SLF001
@@ -144,9 +161,9 @@ def test_device_memory_info_forwards_exact_bytes(monkeypatch):
             for free_bytes, total_bytes in cases:
                 info = _MemoryInfoDouble(free_bytes, total_bytes)
                 monkeypatch.setattr(
-                    type(worker._chip_worker),  # noqa: SLF001
+                    worker._chip_worker,  # noqa: SLF001
                     "device_memory_info",
-                    lambda _self, _i=info: _i,
+                    lambda _i=info: _i,
                 )
                 # The simulator refusal is decided from the platform string, so it is lifted for
                 # the call the stub answers and nothing else.
@@ -159,6 +176,7 @@ def test_device_memory_info_forwards_exact_bytes(monkeypatch):
             # actually built for rather than the one borrowed for the call above.
             worker._config["platform"] = original_platform  # noqa: SLF001
     finally:
+        worker._chip_worker = None
         worker.close()
 
 
@@ -168,41 +186,4 @@ def test_device_memory_info_forwards_exact_bytes(monkeypatch):
 @pytest.mark.parametrize("runtime", _RUNTIMES)
 @pytest.mark.parametrize("level", (2, 3))
 def test_onboard_device_memory_info_matches_acl(st_platform, st_device_ids, runtime, level):
-    device_id = int(st_device_ids[0])
-    _require_runtime(st_platform, runtime)
-    ctx = mp.get_context("fork")
-    result_queue = ctx.Queue()
-    process = ctx.Process(target=_onboard_query_entry, args=(level, st_platform, runtime, device_id, result_queue))
-    process.start()
-    process.join(timeout=300)
-    if process.is_alive():
-        process.terminate()
-        process.join(timeout=10)
-        pytest.fail("device_memory_info child did not finish")
-    assert process.exitcode == 0, f"device_memory_info child exited with {process.exitcode}"
-    result = result_queue.get(timeout=5)
-    assert "error" not in result, result.get("error")
-
-    free_bytes, total_bytes = result["info"]
-    assert isinstance(free_bytes, int)
-    assert isinstance(total_bytes, int)
-    assert 0 <= free_bytes <= total_bytes
-    assert total_bytes > 0
-    assert result["unpacked"] == result["info"]
-    if level == 2:
-        acl_free, acl_total = result["acl"]
-        # The capacity, exactly. This does not prove the two calls reached the same physical device
-        # or the same memory pool — two identical cards report the same total, so a wrong device of
-        # the same model would pass. What it does establish is that both readings describe a device
-        # of one size and that the pair is not swapped: a handle naming a differently sized pool, or
-        # free and total exchanged, fails here.
-        assert total_bytes == acl_total, (
-            f"the worker reports a {total_bytes} B device and ACL reports {acl_total} B, so at least one of "
-            f"them is not reporting the HBM capacity of the device under test"
-        )
-        # The free byte is a live snapshot — device-wide, shared with every other process on the
-        # card — so these are two instants and the contract offers no equality between them. Each is
-        # required to be well formed against that capacity instead. Exact forwarding of this field
-        # is pinned by `test_device_memory_info_forwards_exact_bytes`, which covers the Worker path
-        # rather than the native call.
-        assert 0 <= acl_free <= acl_total
+    _run_query(level, st_platform, runtime, int(st_device_ids[0]))

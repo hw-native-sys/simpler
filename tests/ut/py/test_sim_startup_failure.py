@@ -9,8 +9,8 @@
 """Exercise partial startup through the installed, real simulation runtimes."""
 
 import errno
+import importlib
 import os
-import signal
 import subprocess
 import sys
 from pathlib import Path
@@ -52,39 +52,73 @@ def startup_faults(tmp_path_factory):
     return libraries
 
 
-def _run_scene(arch, runtime, library):
-    base = "tests/st" if runtime == "host_build_graph" else "examples"
-    scene = _ROOT / base / arch / runtime / "vector_example/test_vector_example.py"
+def main():
+    """Collect native diagnostics from the exact L2 rank that ran the numerical scene."""
+    from _task_interface import _host_log_directory  # noqa: PLC0415
+    from simpler.task_interface import _flush_host_log  # noqa: PLC0415
+
+    try:
+        _run_rank_scene(*sys.argv[1:])
+    finally:
+        assert _flush_host_log(), "the native rank log did not drain"
+        spool = Path(_host_log_directory()) / f"host.{os.getpid()}.log"
+        print(spool.read_text(), flush=True)
+
+
+def _run_rank_scene(arch, runtime, scene_name):
+    from simpler import Worker  # noqa: PLC0415
+
+    from simpler_setup.log_config import configure_logging  # noqa: PLC0415
+
+    configure_logging("info")
+    base = "tests.st" if runtime == "host_build_graph" else "examples"
+    module = importlib.import_module(f"{base}.{arch}.{runtime}.{scene_name}.test_{scene_name}")
+    suffix = "A5" if arch == "a5" else ""
+    if scene_name == "graph_execution":
+        cls = getattr(module, "TestGraphExecutionHostBuildGraph" + suffix)
+    elif runtime == "host_build_graph":
+        cls = getattr(module, "TestVectorExampleHostBuildGraph" + suffix)
+    else:
+        cls = module.TestVectorExample
+    scene = cls()
+    compiled = scene.build_callable(arch + "sim")
+    worker = Worker.current()
+    if scene_name == "graph_execution":
+        case = scene.CASES[1]
+        try:
+            scene._run_and_validate_l2(worker, compiled, case)
+        except RuntimeError as error:
+            print("EXPECTED_LOAD_FAILURE", str(error), flush=True)
+        else:
+            raise AssertionError("injected key creation failure did not reject the run")
+        scene._run_and_validate_l2(worker, compiled, case)
+        print("SAME_WORKER_RETRY_PASSED", flush=True)
+    else:
+        scene._run_and_validate_l2(worker, compiled, scene.CASES[0])
+        print("SIM_GOLDEN_PASSED", flush=True)
+
+
+def _run_scene(arch, runtime, library, scene_name="vector_example"):
     env = dict(os.environ)
-    pytest_entry = ["-m", "pytest"]
+    env["PYTHONPATH"] = os.pathsep.join(sys.path)
     if library is not None:
-        preload = "DYLD_INSERT_LIBRARIES" if sys.platform == "darwin" else "LD_PRELOAD"
-        env[preload] = os.pathsep.join(filter(None, (env.get(preload), str(library))))
-        if sys.platform == "darwin":
-            # dyld already injected this process. Its compiler children can have a different Mach-O subtype.
-            pytest_entry = [
-                "-c",
-                "import os, runpy, sys; os.environ['DYLD_INSERT_LIBRARIES'] = sys.argv.pop(1); "
-                "runpy.run_module('pytest', run_name='__main__', alter_sys=True)",
-                os.environ.get(preload, ""),
-            ]
+        env["LD_PRELOAD"] = os.pathsep.join(filter(None, (str(library), env.get("LD_PRELOAD"))))
     command = [
         sys.executable,
-        *pytest_entry,
-        str(scene),
+        "-m",
+        "simpler.mpi_direct_supervisor",
+        "--local-device",
+        "0",
         "--platform",
         arch + "sim",
-        "--log-level",
-        "info",
-        "--manual",
-        "include",
-        "--resource-child",
-        "-p",
-        "no:xdist",
-        "-q",
-        "-s",
-        "--pto-session-timeout",
-        "60",
+        "--runtime",
+        runtime,
+        "--app",
+        __file__,
+        "--",
+        arch,
+        runtime,
+        scene_name,
     ]
     with subprocess.Popen(
         command,
@@ -98,12 +132,13 @@ def _run_scene(arch, runtime, library):
         try:
             output, _ = child.communicate(timeout=90)
         except subprocess.TimeoutExpired:
-            # A missing startup gate can strand native threads and child workers.
+            # The supervisor owns the MPI launcher group and drains it on SIGTERM.
+            child.terminate()
             try:
-                os.killpg(child.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            output, _ = child.communicate()
+                output, _ = child.communicate(timeout=15)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                output, _ = child.communicate()
             pytest.fail("Simulation startup failed to terminate:\n" + output[-12000:])
         return child.returncode, output
 
@@ -113,7 +148,7 @@ def _run_scene(arch, runtime, library):
 def test_sim_startup_without_injection(arch, runtime):
     code, output = _run_scene(arch, runtime, None)
     assert code == 0, output
-    assert "1 passed" in output, output
+    assert "SIM_GOLDEN_PASSED" in output, output
 
 
 @pytest.mark.parametrize("arch", ["a2a3", "a5"])
@@ -204,43 +239,8 @@ def test_sim_key_creation_failure_allows_same_worker_retry(arch, tmp_path):
         capture_output=True,
         timeout=60,
     )
-    script = r"""
-import importlib
-import sys
-from simpler import Worker
-arch = sys.argv[1]
-module = importlib.import_module(f"tests.st.{arch}.host_build_graph.graph_execution.test_graph_execution")
-cls = getattr(module, "TestGraphExecutionHostBuildGraph" + ("A5" if arch == "a5" else ""))
-scene = cls()
-compiled = scene.build_callable(arch + "sim")
-worker = Worker(level=2, device_id=0, platform=arch + "sim", runtime="host_build_graph")
-try:
-    worker.init()
-    try:
-        scene._run_and_validate_l2(worker, compiled, scene.CASES[1])
-    except RuntimeError as error:
-        print("EXPECTED_LOAD_FAILURE", str(error), flush=True)
-    else:
-        raise AssertionError("injected key creation failure did not reject the run")
-    scene._run_and_validate_l2(worker, compiled, scene.CASES[1])
-    print("SAME_WORKER_RETRY_PASSED", flush=True)
-finally:
-    cls._st_l2_handle = None
-    worker.close()
-"""
-    env = dict(os.environ)
-    env["LD_PRELOAD"] = str(library) + (":" + env["LD_PRELOAD"] if env.get("LD_PRELOAD") else "")
-    result = subprocess.run(
-        [sys.executable, "-c", script, arch],
-        check=False,
-        cwd=_ROOT,
-        env=env,
-        capture_output=True,
-        text=True,
-        timeout=180,
-    )
-    output = result.stdout + result.stderr
-    assert result.returncode == 0, output
+    code, output = _run_scene(arch, "host_build_graph", library, scene_name="graph_execution")
+    assert code == 0, output
     assert output.count("SIM_CORE_KEY_CREATE_EAGAIN") == 1, output
     assert f"AICore SO failed to create TLS keys: {errno.EAGAIN}" in output, output
     assert "EXPECTED_LOAD_FAILURE" in output, output

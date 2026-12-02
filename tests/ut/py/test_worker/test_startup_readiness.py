@@ -6,55 +6,31 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""Recursive worker-startup readiness protocol.
+"""Worker startup and teardown at a static MPI rank.
 
-A hierarchical Worker's startup is a strong READY boundary: every child
-process (sub, chip, and next-level) must either publish INIT_READY after its
-own init succeeds, or publish INIT_FAILED with a bounded error. The parent
-waits for each child with a deadline and a ``waitpid(WNOHANG)`` liveness
-check, so a child that crashes, exits, or hangs during init surfaces as a
-prompt ``RuntimeError`` instead of an unbounded parent spin (the #1003 / #980
-hang). On failure the parent rolls the whole startup epoch back: children that
-reached their serve loop are closed gracefully so they unlink their own nested
-shms, the rest are SIGKILLed, and every child is reaped.
-
-Most tests inject failures at the L4 -> L3 (next-level) edge, which needs no
-NPU device: the child runs ``inner_worker.init()`` before entering its serve
-loop. The chip (L2) edge shares the same parent-side barrier; its device-free
-failure path is covered by ``TestChipStartupFailure`` with a faked
-``ChipWorker`` on the ``a2a3sim`` platform (no silicon).
-
-Every failure test is wrapped in a hard SIGALRM timeout so a protocol
-regression that reintroduces an unbounded spin fails the suite promptly
-instead of hanging CI.
+The supervisor startup gate and MPI cleanup suites exercise child loss,
+silent peers, the all-rank readiness barrier and graceful sibling shutdown.
+This suite exercises public Worker lifecycle races at one participating rank
+and the callable admission rules of the immutable topology.
 """
 
-import math
-import os
-import struct
 import threading
-import time
-from functools import partial
-from multiprocessing import Event
-from multiprocessing.shared_memory import SharedMemory
 from types import SimpleNamespace
-from typing import Protocol
 
 import pytest
 import simpler.worker as worker_mod
-from simpler.task_interface import CallConfig, TaskArgs
-from simpler.worker import RemoteCallable, RemoteWorkerSpec, RunHandle, Worker
+from simpler.mpi_direct_topology import MpiDirectTopology
+from simpler.worker import RemoteCallable, RunHandle, Worker
+
+from tests.ut.py.mpi_worker_topology import configure_mpi_children
 
 from ._harness import (
-    CHIP_INIT_FAILURE,
     TEST_WALL_BUDGET_S,
     FakeWorkspaceAccounting,
     TickingClock,
     chip_callable,
-    fake_chip_l3,
     hard_timeout,
     install_fake_chip,
-    requires_sim_binaries,
 )
 
 _TEST_WALL_BUDGET_S = TEST_WALL_BUDGET_S
@@ -62,55 +38,12 @@ _DEADLINE_AFTER_WATCHDOG_S = 2 * _TEST_WALL_BUDGET_S
 _hard_timeout = hard_timeout
 
 
-class _EventLike(Protocol):
-    def set(self) -> None: ...
-
-    def wait(self, timeout: float = ...) -> bool: ...
-
-
-class _ManualClock:
-    def __init__(self) -> None:
-        self.now = 0.0
-
-    def monotonic(self) -> float:
-        return self.now
-
-    def sleep(self, seconds: float) -> None:
-        self.now += seconds
-        # Logical time controls deadlines; this zero-duration real sleep only
-        # yields execution to other processes.
-        time.sleep(0)
-
-
-def _install_manual_worker_clock(monkeypatch) -> _ManualClock:
-    clock = _ManualClock()
-    monkeypatch.setattr(worker_mod, "_monotonic", clock.monotonic)
-    monkeypatch.setattr(worker_mod, "_sleep", clock.sleep)
-    return clock
-
-
-class _ReleaseOnFirstReady(set):
-    def __init__(self, release: _EventLike) -> None:
-        super().__init__()
-        self._release = release
-
-    def add(self, pid: int) -> None:
-        super().add(pid)
-        self._release.set()
-
-
-def _release_failure_after_first_ready(monkeypatch, release: _EventLike) -> _ReleaseOnFirstReady:
-    ready_pids = _ReleaseOnFirstReady(release)
-    await_children_ready = Worker._await_children_ready
-
-    def observed(self, shms, pids, kind, deadline):
-        if kind == "next_level":
-            ready_pids.update(self._startup_ready_pids)
-            self._startup_ready_pids = ready_pids
-        return await_children_ready(self, shms, pids, kind, deadline)
-
-    monkeypatch.setattr(Worker, "_await_children_ready", observed)
-    return ready_pids
+def _local_tree(*, device_ids=(), num_sub_workers=0, **config):
+    topology = MpiDirectTopology.local("a2a3sim", device_ids=device_ids, num_sub_workers=num_sub_workers)
+    worker = Worker(level=3, platform="a2a3sim", **config)
+    hub = worker_mod._MpiDirectTransportHub(topology.max_pending_frame_bytes)
+    worker._configure_mpi_direct(topology, 1, hub, start_progress=lambda: None)
+    return worker
 
 
 def _observe_init_waiters(monkeypatch, expected: int = 1) -> threading.Event:
@@ -149,354 +82,6 @@ def _run_catch(fn):
         return e
 
 
-def _make_shared_counter():
-    shm = SharedMemory(create=True, size=4)
-    buf = shm.buf
-    assert buf is not None
-    struct.pack_into("i", buf, 0, 0)
-    return shm, buf
-
-
-def _read_counter(buf) -> int:
-    return struct.unpack_from("i", buf, 0)[0]
-
-
-def _increment_counter(buf) -> None:
-    v = struct.unpack_from("i", buf, 0)[0]
-    struct.pack_into("i", buf, 0, v + 1)
-
-
-# Injected inner-worker init failures. Defined at module scope so the forked
-# next-level child inherits them (copy-on-write) and calls the replacement in
-# place of the real Worker.init.
-
-
-def _init_raises(*_a, **_k):
-    raise RuntimeError("injected inner init failure")
-
-
-def _init_after_release_raises(release: _EventLike, message: str, *_a, **_k):
-    if not release.wait(_TEST_WALL_BUDGET_S):
-        raise TimeoutError("test release was not signalled after a sibling became ready")
-    raise RuntimeError(message)
-
-
-def _init_hard_exits(*_a, **_k):
-    os._exit(42)
-
-
-def _init_hangs(*_a, **_k):
-    time.sleep(3600)
-
-
-def _l3_child(sub_fn=None, num_sub_workers=1):
-    l3 = Worker(level=3, num_sub_workers=num_sub_workers)
-    l3.register(sub_fn if sub_fn is not None else (lambda args: None))
-    return l3
-
-
-def _trivial_orch(orch, args, config):
-    return None
-
-
-class TestNextLevelStartupFailure:
-    @pytest.mark.parametrize("already_reaped", [False, True])
-    @pytest.mark.parametrize("publish_failure", [False, True])
-    def test_init_failure_published_between_state_read_and_reap(self, monkeypatch, already_reaped, publish_failure):
-        """A failed child's final mailbox state is authoritative after exit."""
-        pid = 12345
-        parent = Worker(level=4, num_sub_workers=0)
-        buf = memoryview(bytearray(worker_mod.MAILBOX_FRAME_SIZE))
-        state_addr = worker_mod._buffer_field_addr(buf, worker_mod._OFF_STATE)
-
-        def exit_after_state_read(child_pid, options):
-            assert child_pid == pid
-            assert options == os.WNOHANG
-            assert worker_mod._mailbox_load_i32(state_addr) == worker_mod._IDLE
-            if publish_failure:
-                worker_mod._write_error(buf, 1, "injected sibling init failure")
-                worker_mod._mailbox_store_i32(state_addr, worker_mod._INIT_FAILED)
-            if already_reaped:
-                raise ChildProcessError
-            return pid, 256
-
-        monkeypatch.setattr(worker_mod.os, "waitpid", exit_after_state_read)
-        expected = "injected sibling init failure" if publish_failure else "exited during init before signalling ready"
-        try:
-            with pytest.raises(RuntimeError, match=expected):
-                Worker._await_children_ready(parent, [SimpleNamespace(buf=buf)], [pid], "next_level", float("inf"))
-            assert parent._startup_reaped_pids == {pid}
-        finally:
-            buf.release()
-
-    def test_sigterm_during_setup_unwinds_before_child_exit(self, monkeypatch):
-        """Cooperative cancellation lets setup release its resources before exit."""
-        import simpler.worker as worker_mod  # noqa: PLC0415
-
-        class ExitCalled(BaseException):
-            def __init__(self, code):
-                self.code = code
-
-        handlers = {worker_mod.signal.SIGTERM: worker_mod.signal.SIG_DFL}
-
-        def install_handler(signum, handler):
-            previous = handlers.get(signum, worker_mod.signal.SIG_DFL)
-            handlers[signum] = handler
-            return previous
-
-        setup_events = []
-
-        def cancel_during_setup():
-            try:
-                handlers[worker_mod.signal.SIGTERM](worker_mod.signal.SIGTERM, None)
-            finally:
-                setup_events.append("unwound")
-
-        def record_exit(code):
-            raise ExitCalled(code)
-
-        monkeypatch.setattr(worker_mod.signal, "signal", install_handler)
-        monkeypatch.setattr(worker_mod.os, "_exit", record_exit)
-
-        buf = memoryview(bytearray(worker_mod.MAILBOX_FRAME_SIZE))
-        try:
-            with pytest.raises(ExitCalled) as exit_info:
-                worker_mod._forked_child_main(
-                    buf,
-                    "next_level worker 1",
-                    cancel_during_setup,
-                    lambda _ctx: setup_events.append("served"),
-                )
-            assert exit_info.value.code == 1
-            assert setup_events == ["unwound"]
-            assert handlers[worker_mod.signal.SIGTERM] == worker_mod.signal.SIG_IGN
-        finally:
-            buf.release()
-
-    def test_sigterm_during_init_failed_publication_cannot_escape_child_main(self, monkeypatch):
-        """The fork boundary remains terminal when cancellation interrupts failure publication."""
-        import simpler.worker as worker_mod  # noqa: PLC0415
-
-        class ExitCalled(BaseException):
-            def __init__(self, code):
-                self.code = code
-
-        handlers = {worker_mod.signal.SIGTERM: worker_mod.signal.SIG_DFL}
-
-        def install_handler(signum, handler):
-            previous = handlers.get(signum, worker_mod.signal.SIG_DFL)
-            handlers[signum] = handler
-            return previous
-
-        def interrupt_failed_publication(_addr, value):
-            if value == worker_mod._INIT_FAILED:
-                handlers[worker_mod.signal.SIGTERM](worker_mod.signal.SIGTERM, None)
-
-        def record_exit(code):
-            raise ExitCalled(code)
-
-        monkeypatch.setattr(worker_mod.signal, "signal", install_handler)
-        monkeypatch.setattr(worker_mod, "_mailbox_store_i32", interrupt_failed_publication)
-        monkeypatch.setattr(worker_mod.os, "_exit", record_exit)
-
-        buf = memoryview(bytearray(worker_mod.MAILBOX_FRAME_SIZE))
-        try:
-            with pytest.raises(ExitCalled) as exit_info:
-                worker_mod._forked_child_main(
-                    buf,
-                    "next_level worker 1",
-                    _init_raises,
-                    lambda _ctx: None,
-                )
-            assert exit_info.value.code == 1
-            assert "injected inner init failure" in worker_mod._read_error_msg(buf)
-            assert handlers[worker_mod.signal.SIGTERM] == worker_mod.signal.SIG_IGN
-        finally:
-            buf.release()
-
-    def test_inner_init_failure_raises_bounded_error(self):
-        """A next-level child whose init raises surfaces its error at startup."""
-        l3 = _l3_child()
-        l3.init = _init_raises  # noqa: SLF001 -- test injection inherited across fork
-
-        w4 = Worker(level=4, num_sub_workers=0, startup_timeout_s=_DEADLINE_AFTER_WATCHDOG_S)
-        w4.register(_trivial_orch)
-        w4.add_worker(l3)
-        try:
-            with _hard_timeout(_TEST_WALL_BUDGET_S):
-                with pytest.raises(RuntimeError, match="injected inner init failure"):
-                    w4.init()
-            assert w4._next_level_pids == []
-            assert w4._next_level_shms == []
-        finally:
-            w4.close()
-
-    def test_inner_exit_before_ready_raises(self):
-        """A child that exits during init (before READY) is detected via waitpid."""
-        l3 = _l3_child()
-        l3.init = _init_hard_exits  # noqa: SLF001
-
-        w4 = Worker(level=4, num_sub_workers=0, startup_timeout_s=_DEADLINE_AFTER_WATCHDOG_S)
-        w4.register(_trivial_orch)
-        w4.add_worker(l3)
-        try:
-            with _hard_timeout(_TEST_WALL_BUDGET_S):
-                with pytest.raises(RuntimeError, match="exited during init"):
-                    w4.init()
-        finally:
-            w4.close()
-
-    @_hard_timeout(_TEST_WALL_BUDGET_S)
-    def test_startup_deadline_fires_on_hung_child(self):
-        """A child that hangs in init trips the startup deadline, not an infinite spin."""
-        l3 = _l3_child()
-        l3.init = _init_hangs  # noqa: SLF001
-
-        w4 = Worker(level=4, num_sub_workers=0, startup_timeout_s=1.5)
-        w4.register(_trivial_orch)
-        w4.add_worker(l3)
-        try:
-            started = time.monotonic()
-            with pytest.raises(RuntimeError, match="deadline"):
-                w4.init()
-            assert time.monotonic() - started >= 1.5
-            assert w4._next_level_pids == []
-        finally:
-            w4.close()
-
-    def test_failed_startup_reaps_children_no_leak(self, monkeypatch):
-        """After a startup failure the forked children are killed and reaped."""
-        # Real forked children need real elapsed time to exit and become reapable.
-        # Startup failure tests use the real clock for both the startup deadline
-        # and the bounded process cleanup.
-        l3 = _l3_child()
-        l3.init = _init_hangs  # noqa: SLF001
-
-        captured: dict[str, list[int]] = {}
-        orig_abort = Worker._abort_hierarchical
-
-        def spy_abort(self, deadline=None):
-            captured["pids"] = list(self._chip_pids) + list(self._sub_pids) + list(self._next_level_pids)
-            return orig_abort(self, deadline=deadline)
-
-        monkeypatch.setattr(Worker, "_abort_hierarchical", spy_abort)
-
-        w4 = Worker(level=4, num_sub_workers=0, startup_timeout_s=1.0)
-        w4.register(_trivial_orch)
-        w4.add_worker(l3)
-        try:
-            with _hard_timeout(_TEST_WALL_BUDGET_S):
-                with pytest.raises(RuntimeError):
-                    w4.init()
-
-            assert "pids" in captured and captured["pids"], "rollback did not run"
-            for pid in captured["pids"]:
-                with pytest.raises(ChildProcessError):
-                    os.waitpid(pid, os.WNOHANG)
-
-            # Rollback clears the process/mailbox bookkeeping so a later close()
-            # is a clean no-op.
-            assert w4._next_level_pids == []
-            assert w4._next_level_shms == []
-            assert w4._worker is None
-        finally:
-            w4.close()
-
-    def test_ready_sibling_closed_gracefully_on_sibling_failure(self, monkeypatch):
-        """A child that reached READY is closed gracefully (not SIGKILLed) when a sibling fails.
-
-        The healthy L3 owns a nested sub-worker mailbox shm only it can unlink;
-        graceful SHUTDOWN lets it clean up. The failing L3 is delayed so the
-        healthy one is reliably READY first.
-        """
-        allow_failure = Event()
-        good = _l3_child(num_sub_workers=1)
-        bad = _l3_child(num_sub_workers=1)
-        bad.init = partial(  # noqa: SLF001
-            _init_after_release_raises,
-            allow_failure,
-            "injected sibling init failure",
-        )
-
-        w4 = Worker(level=4, num_sub_workers=0, startup_timeout_s=_DEADLINE_AFTER_WATCHDOG_S)
-        ready_pids = _release_failure_after_first_ready(monkeypatch, allow_failure)
-        w4.register(_trivial_orch)
-        w4.add_worker(good)
-        w4.add_worker(bad)
-        try:
-            with _hard_timeout(_TEST_WALL_BUDGET_S):
-                with pytest.raises(RuntimeError, match="sibling init failure"):
-                    w4.init()
-
-            report = w4._last_rollback
-            assert report is not None
-            # The healthy sibling reached its serve loop and was closed
-            # gracefully (SHUTDOWN + reaped), not SIGKILLed.
-            assert len(report["graceful"]) >= 1
-            assert set(report["graceful"]).isdisjoint(report["killed"])
-            assert set(report["graceful"]) == ready_pids
-            assert w4._next_level_pids == []
-        finally:
-            allow_failure.set()
-            w4.close()
-
-    def test_second_child_failure_reaps_first(self, monkeypatch):
-        """When one of several next-level children fails, all are torn down."""
-        allow_failure = Event()
-        good = _l3_child()
-        bad = _l3_child()
-        bad.init = partial(  # noqa: SLF001
-            _init_after_release_raises,
-            allow_failure,
-            "injected inner init failure",
-        )
-
-        w4 = Worker(level=4, num_sub_workers=0, startup_timeout_s=_DEADLINE_AFTER_WATCHDOG_S)
-        ready_pids = _release_failure_after_first_ready(monkeypatch, allow_failure)
-        w4.register(_trivial_orch)
-        w4.add_worker(good)
-        w4.add_worker(bad)
-        try:
-            with _hard_timeout(_TEST_WALL_BUDGET_S):
-                with pytest.raises(RuntimeError, match="injected inner init failure"):
-                    w4.init()
-            report = w4._last_rollback
-            assert report is not None
-            assert set(report["graceful"]) == ready_pids
-            assert set(report["graceful"]).isdisjoint(report["killed"])
-            assert w4._next_level_pids == []
-            assert w4._next_level_shms == []
-        finally:
-            allow_failure.set()
-            w4.close()
-
-
-class TestSubStartupFailure:
-    def test_sub_child_exit_before_ready_raises(self, monkeypatch):
-        """A sub child that dies before entering its loop aborts startup.
-
-        Injects a failure into the child's identity-table build (the sub's only
-        fallible pre-loop step) so the sub exits before publishing READY; the
-        parent's sub readiness barrier must catch it rather than silently
-        succeeding and hanging a later submit_sub.
-        """
-        import simpler.worker as worker_mod  # noqa: PLC0415
-
-        def _boom(*_a, **_k):
-            os._exit(7)
-
-        monkeypatch.setattr(worker_mod, "_make_local_identity_tables", _boom)
-
-        w3 = Worker(level=3, num_sub_workers=1, startup_timeout_s=_DEADLINE_AFTER_WATCHDOG_S)
-        w3.register(lambda args: None)
-        try:
-            with _hard_timeout(_TEST_WALL_BUDGET_S):
-                with pytest.raises(RuntimeError, match="sub worker .* exited during init"):
-                    w3.init()
-        finally:
-            w3.close()
-
-
 class TestStartupConfigValidation:
     def test_nonpositive_timeout_rejected(self):
         with pytest.raises(ValueError, match="startup_timeout_s"):
@@ -509,259 +94,22 @@ class TestStartupConfigValidation:
             Worker(level=4, num_sub_workers=0, startup_timeout_s=float("nan"))
 
 
-class TestReadyBarrierHappyPath:
-    """The barrier passes a healthy tree through and dispatch still works.
-
-    These verify the next-level readiness barrier does not break a healthy
-    startup and that tasks dispatch afterwards. init() is eager and recursive, so
-    a next-level child's INIT_READY means its whole subtree (its own sub / chip
-    children) came up during the parent's init(), not on first run.
-    """
-
-    @_hard_timeout(_TEST_WALL_BUDGET_S)
-    def test_l4_l3_tree_comes_up_and_runs(self):
-        counter_shm, counter_buf = _make_shared_counter()
-        w4 = None
-        try:
-            l3 = Worker(level=3, num_sub_workers=1)
-            l3_sub = l3.register(lambda args: _increment_counter(counter_buf))
-
-            def l3_orch(orch, args, config):
-                orch.submit_sub(l3_sub)
-
-            w4 = Worker(level=4, num_sub_workers=0, startup_timeout_s=_DEADLINE_AFTER_WATCHDOG_S)
-            l3_handle = w4.register(l3_orch)
-            l3_worker_id = w4.add_worker(l3)
-            w4.init()
-
-            def l4_orch(orch, args, config):
-                orch.submit_next_level(l3_handle, TaskArgs(), CallConfig(), worker=l3_worker_id)
-
-            w4.run(l4_orch)
-            assert _read_counter(counter_buf) == 1
-        finally:
-            if w4 is not None:
-                w4.close()
-            counter_shm.close()
-            counter_shm.unlink()
-
-    @_hard_timeout(_TEST_WALL_BUDGET_S)
-    def test_multiple_l3_children_all_ready(self):
-        """Two next-level children both pass the barrier and dispatch.
-
-        Each child increments its OWN counter (the counter is a non-atomic RMW
-        that would race if the two children shared one).
-        """
-        a_shm, a_buf = _make_shared_counter()
-        b_shm, b_buf = _make_shared_counter()
-        w4 = None
-        try:
-            l3a = Worker(level=3, num_sub_workers=1)
-            a_sub = l3a.register(lambda args: _increment_counter(a_buf))
-
-            def l3a_orch(orch, args, config):
-                orch.submit_sub(a_sub)
-
-            l3b = Worker(level=3, num_sub_workers=1)
-            b_sub = l3b.register(lambda args: _increment_counter(b_buf))
-
-            def l3b_orch(orch, args, config):
-                orch.submit_sub(b_sub)
-
-            w4 = Worker(level=4, num_sub_workers=0, startup_timeout_s=_DEADLINE_AFTER_WATCHDOG_S)
-            ha = w4.register(l3a_orch)
-            hb = w4.register(l3b_orch)
-            l3a_worker_id = w4.add_worker(l3a)
-            l3b_worker_id = w4.add_worker(l3b)
-            w4.init()
-
-            def l4_orch(orch, args, config):
-                orch.submit_next_level(ha, TaskArgs(), CallConfig(), worker=l3a_worker_id)
-                orch.submit_next_level(hb, TaskArgs(), CallConfig(), worker=l3b_worker_id)
-
-            w4.run(l4_orch)
-            assert _read_counter(a_buf) == 1
-            assert _read_counter(b_buf) == 1
-        finally:
-            if w4 is not None:
-                w4.close()
-            a_shm.close()
-            a_shm.unlink()
-            b_shm.close()
-            b_shm.unlink()
-
-
-class TestEagerInitContract:
-    """init() is the single, eager startup point for level >= 3.
-
-    Children come up during init(); run() / the other former lazy triggers no
-    longer start the hierarchy, and init() without any run() closes cleanly.
-    """
-
-    def test_l3_sub_children_ready_after_init_no_run(self):
-        hw = Worker(level=3, num_sub_workers=2)
-        hw.register(lambda args: None)
-        hw.init()
-        try:
-            assert hw._hierarchical_started is True
-            assert len(hw._sub_pids) == 2
-            # Every sub child is forked and alive (READY) before any run().
-            for pid in hw._sub_pids:
-                assert os.waitpid(pid, os.WNOHANG) == (0, 0)
-        finally:
-            hw.close()
-
-    def test_init_then_close_without_run(self):
-        hw = Worker(level=3, num_sub_workers=1)
-        hw.register(lambda args: None)
-        hw.init()
-        hw.close()
-        assert hw._sub_pids == []
-        assert hw._worker is None
-
-    @_hard_timeout(_TEST_WALL_BUDGET_S)
-    def test_repeated_start_preserves_ready_children_and_dispatch(self):
-        counter_shm, counter_buf = _make_shared_counter()
-        hw = Worker(level=3, num_sub_workers=1)
-        sub = hw.register(lambda args: _increment_counter(counter_buf))
-        try:
-            hw.init()
-            child_pids = tuple(hw._sub_pids)
-
-            def orch(o, a, c):
-                o.submit_sub(sub)
-
-            for expected_count in (1, 2):
-                hw._start_hierarchical()
-                assert tuple(hw._sub_pids) == child_pids
-                assert hw._hierarchical_started is True
-                hw.run(orch)
-                assert _read_counter(counter_buf) == expected_count
-        finally:
-            hw.close()
-            counter_shm.close()
-            counter_shm.unlink()
-
-    @_hard_timeout(_TEST_WALL_BUDGET_S)
-    def test_l4_l3_sub_subtree_ready_after_init_no_run(self):
-        l3 = _l3_child(num_sub_workers=1)
-        w4 = Worker(level=4, num_sub_workers=0, startup_timeout_s=_DEADLINE_AFTER_WATCHDOG_S)
-        w4.register(_trivial_orch)
-        w4.add_worker(l3)
-        w4.init()
-        try:
-            # The L4's direct L3 child is READY, which — because init() is
-            # recursive — means the L3 already forked and readied its own sub
-            # grandchild before publishing INIT_READY.
-            assert w4._hierarchical_started is True
-            assert len(w4._next_level_pids) == 1
-            assert os.waitpid(w4._next_level_pids[0], os.WNOHANG) == (0, 0)
-        finally:
-            w4.close()
-
-    def test_run_does_not_start_hierarchy(self, monkeypatch):
-        counter_shm, counter_buf = _make_shared_counter()
-        hw = Worker(level=3, num_sub_workers=1)
-        sub = hw.register(lambda args: _increment_counter(counter_buf))
-        hw.init()
-
-        orig = Worker._start_hierarchical
-        calls = {"n": 0}
-
-        def spy(self):
-            calls["n"] += 1
-            return orig(self)
-
-        monkeypatch.setattr(Worker, "_start_hierarchical", spy)
-        try:
-
-            def orch(o, a, c):
-                o.submit_sub(sub)
-
-            hw.run(orch)
-            assert calls["n"] == 0
-            assert _read_counter(counter_buf) == 1
-        finally:
-            hw.close()
-            counter_shm.close()
-            counter_shm.unlink()
-
-
-class TestSubtreeCancellation:
-    """§4.6 cancellation domain: a mid-init subtree is deterministically reaped.
-
-    A next-level child is a process-group leader whose forked descendants
-    inherit the group, so the startup root's rollback reaps the whole subtree
-    (the child plus its grandchildren) with killpg rather than leaking orphans
-    to the multiprocessing resource_tracker.
-    """
-
-    def test_stuck_midinit_subtree_killpg_reaps_grandchild(self, monkeypatch):
-        import simpler.worker as worker_mod  # noqa: PLC0415
-
-        # Shrink the cooperative-cleanup grace so the stuck survivor hits the
-        # killpg backstop quickly.
-        monkeypatch.setattr(worker_mod, "_ROLLBACK_GRACEFUL_TIMEOUT_S", 1.0)
-
-        gshm = SharedMemory(create=True, size=8)
-        gbuf = gshm.buf
-        assert gbuf is not None
-        struct.pack_into("q", gbuf, 0, 0)
-
-        def _fork_grandchild_then_ignore_cancel(*_a, _gbuf=gbuf, **_k):
-            pid = os.fork()
-            if pid == 0:
-                # Grandchild: inherits the L3 child's process group (no setpgid).
-                while True:
-                    try:
-                        time.sleep(3600)
-                    except BaseException:  # noqa: BLE001, PERF203
-                        pass
-            struct.pack_into("q", _gbuf, 0, pid)
-            # Swallow the cooperative cancel so this subtree becomes a stuck
-            # survivor only killpg can reap.
-            while True:
-                try:
-                    time.sleep(3600)
-                except BaseException:  # noqa: BLE001, PERF203
-                    pass
-
-        l3 = _l3_child()
-        l3.init = _fork_grandchild_then_ignore_cancel  # noqa: SLF001
-
-        w4 = Worker(level=4, num_sub_workers=0, startup_timeout_s=1.0)
-        w4.register(_trivial_orch)
-        w4.add_worker(l3)
-        try:
-            with _hard_timeout(_TEST_WALL_BUDGET_S):
-                with pytest.raises(RuntimeError, match="deadline"):
-                    w4.init()
-
-            gpid = struct.unpack_from("q", gbuf, 0)[0]
-            assert gpid > 0, "grandchild was never forked"
-            # killpg reaped the whole process group: the grandchild is gone.
-            deadline = time.monotonic() + 5.0
-            alive = True
-            while time.monotonic() < deadline:
-                try:
-                    os.kill(gpid, 0)
-                except ProcessLookupError:
-                    alive = False
-                    break
-                time.sleep(0.05)
-            assert not alive, "grandchild survived — killpg backstop did not reap the subtree"
-        finally:
-            w4.close()
-            gshm.close()
-            gshm.unlink()
-
-
 class TestApiLinearizationDuringInit:
     """§4.4/§5.2: init() is one atomic epoch; concurrent API calls linearize.
 
     Each test pauses init() inside _start_hierarchical (state == "starting") and
     drives a second API call to observe the INITIALIZING behavior.
     """
+
+    @pytest.fixture(autouse=True)
+    def live_ranks(self, monkeypatch):
+        # Worker state transitions are real. The peers acknowledge the activation
+        # and callable publication locally so the test controls the exact epoch.
+        def activate(worker, deadline):
+            worker._mpi_direct_session.active = True
+
+        monkeypatch.setattr(Worker, "_activate_mpi_direct_workers", activate)
+        monkeypatch.setattr(Worker, "_register_python_ranks", lambda self, *args: None)
 
     @staticmethod
     def _pause_start(entered, release):
@@ -781,7 +129,7 @@ class TestApiLinearizationDuringInit:
         register_waiting = _observe_init_waiters(monkeypatch)
         monkeypatch.setattr(Worker, "_start_hierarchical", self._pause_start(entered, release))
 
-        w = Worker(level=3, num_sub_workers=1, startup_timeout_s=_DEADLINE_AFTER_WATCHDOG_S)
+        w = _local_tree(num_sub_workers=1, startup_timeout_s=_DEADLINE_AFTER_WATCHDOG_S)
         w.register(lambda args: None)
         init_err: list = []
         proceed = threading.Event()
@@ -827,7 +175,7 @@ class TestApiLinearizationDuringInit:
 
         monkeypatch.setattr(Worker, "_start_hierarchical", boom)
 
-        w = Worker(level=3, num_sub_workers=1, startup_timeout_s=_DEADLINE_AFTER_WATCHDOG_S)
+        w = _local_tree(num_sub_workers=1, startup_timeout_s=_DEADLINE_AFTER_WATCHDOG_S)
         w.register(lambda args: None)
         init_err: list = []
         it = threading.Thread(target=lambda: init_err.append(_run_catch(w.init)))
@@ -853,34 +201,6 @@ class TestApiLinearizationDuringInit:
             it.join(5.0)
             w.close()
 
-    def test_add_worker_rejected_during_initializing(self, monkeypatch):
-        entered = threading.Event()
-        release = threading.Event()
-        monkeypatch.setattr(Worker, "_start_hierarchical", self._pause_start(entered, release))
-
-        w4 = Worker(level=4, num_sub_workers=0, startup_timeout_s=_DEADLINE_AFTER_WATCHDOG_S)
-        w4.register(_trivial_orch)
-        w4.add_worker(_l3_child())
-        proceed = threading.Event()
-
-        def owner_body():
-            _run_catch(w4.init)
-            proceed.wait(10.0)
-            _run_catch(w4.close)  # owner thread closes the READY tree
-
-        it = threading.Thread(target=owner_body)
-        it.start()
-        try:
-            with _hard_timeout(_TEST_WALL_BUDGET_S):
-                assert entered.wait(3.0)
-                with pytest.raises(RuntimeError, match="before init"):
-                    w4.add_worker(_l3_child())
-                release.set()
-        finally:
-            release.set()
-            proceed.set()
-            it.join(10.0)
-
     def test_close_during_initializing_cancels_init(self, monkeypatch):
         # close() on a non-owner thread during INITIALIZING cooperatively
         # cancels the in-progress init and reaches CLOSED. Run close() in
@@ -892,7 +212,7 @@ class TestApiLinearizationDuringInit:
         cancel_latched = threading.Event()
         monkeypatch.setattr(Worker, "_start_hierarchical", self._pause_start(entered, release))
 
-        w = Worker(level=3, num_sub_workers=1, startup_timeout_s=_DEADLINE_AFTER_WATCHDOG_S)
+        w = _local_tree(num_sub_workers=1, startup_timeout_s=_DEADLINE_AFTER_WATCHDOG_S)
         w.register(lambda args: None)
         real_monotonic = worker_mod._monotonic
 
@@ -971,7 +291,7 @@ class TestLevel2Lifecycle:
         # binaries required) — the regression is purely the lifecycle state.
         install_fake_chip(monkeypatch)
         monkeypatch.setattr(rb_mod, "RuntimeBuilder", _FakeBuilder)
-        return Worker(level=2, device_id=0, platform="a2a3sim", runtime="tensormap_and_ringbuffer")
+        return Worker(level=2, _mpi_job_rank=True, device_id=0, platform="a2a3sim", runtime="tensormap_and_ringbuffer")
 
     def test_l2_init_then_close_does_not_hang(self, monkeypatch):
         w = self._make_l2(monkeypatch)
@@ -1146,7 +466,7 @@ class TestLevel2Lifecycle:
         # registries — not keep the callable refs forever.
         import simpler.worker as worker_mod  # noqa: PLC0415
 
-        w = Worker(level=3, num_sub_workers=1)
+        w = _local_tree()
         w.register(lambda args: None)
         assert w._identity_registry and w._callable_registry and w._live_handles
         with _hard_timeout(_TEST_WALL_BUDGET_S):
@@ -1163,7 +483,7 @@ class TestLevel2Lifecycle:
         # done attempt instead of waiting on itself.
         import simpler.worker as worker_mod  # noqa: PLC0415
 
-        w = Worker(level=3, num_sub_workers=1)
+        w = _local_tree()
         _REENTRY_STATE["worker"] = w
         _REENTRY_STATE["count"] = 0
         try:
@@ -1215,7 +535,7 @@ class TestLevel2Lifecycle:
             assert w._close_completion is not None and w._close_completion.done  # not stranded
             assert isinstance(w._close_completion.error, KeyboardInterrupt)  # folded → one result
             assert w._lifecycle is worker_mod._Lifecycle.CLOSED
-            # No fork: a later close() replays the SAME terminal error, not success.
+            # A later close must replay the same terminal error.
             w._registry_lock = threading.Lock()
             assert isinstance(_catch(w.close), KeyboardInterrupt)
 
@@ -1383,92 +703,6 @@ class TestLevel2Lifecycle:
             owner_thread.join(5.0)
             if joiner_thread.ident is not None:
                 joiner_thread.join(5.0)
-
-    def test_reap_deadline_starts_after_shutdown_broadcast(self, monkeypatch):
-        # The child-reap grace must be measured from when SHUTDOWN is broadcast,
-        # not from teardown entry: a slow pre-child cleanup step must not consume
-        # it and reduce the reap to a single poll.
-        import types  # noqa: PLC0415
-
-        import simpler.worker as worker_mod  # noqa: PLC0415
-
-        monkeypatch.setattr(worker_mod, "_CLOSE_CHILD_REAP_TIMEOUT_S", 1.0)
-        clock = _ManualClock()
-        monkeypatch.setattr(worker_mod, "_monotonic", clock.monotonic)
-        w = Worker(level=3, num_sub_workers=0)
-        w._worker = types.SimpleNamespace(
-            close=lambda: None, check_control_payloads_retired=lambda: None
-        )  # look "started" for the L3 branch
-
-        def consume_pre_child_budget(_self):
-            clock.now += 0.6
-
-        monkeypatch.setattr(Worker, "_release_all_buffers", consume_pre_child_budget)
-        captured: dict = {}
-
-        def capture_reap(groups, deadline, report_pids=None, reports=None):
-            captured["remaining"] = deadline - clock.monotonic()
-
-        monkeypatch.setattr(Worker, "_reap_child_groups", staticmethod(capture_reap))
-        with _hard_timeout(_TEST_WALL_BUDGET_S):
-            w._teardown_ready_tree()
-        assert captured["remaining"] == pytest.approx(1.0)
-
-    def test_reap_child_groups_stuck_child_no_starvation(self, monkeypatch):
-        # A stuck child in one group must not starve the reap of healthy children
-        # in another. With every group SHUTDOWN up front, the interleaved reap
-        # polls all groups each round, so healthy children that take a few polls
-        # to exit are still reaped while one group's child is wedged; only the
-        # wedged child remains a (reported) survivor.
-        import simpler.worker as worker_mod  # noqa: PLC0415
-
-        class _FakeShm:
-            def __init__(self):
-                self.closed = False
-
-            def close(self):
-                self.closed = True
-
-            def unlink(self):
-                pass
-
-        stuck_pid = 90001
-        polls: dict[int, int] = {}
-
-        def fake_waitpid(pid, _flags):
-            polls[pid] = polls.get(pid, 0) + 1
-            if pid == stuck_pid:
-                return (0, 0)  # never exits
-            if polls[pid] < 3:
-                return (0, 0)  # healthy: needs a few polls to exit after SHUTDOWN
-            return (pid, 0)  # reaped, clean exit
-
-        monkeypatch.setattr(worker_mod.os, "waitpid", fake_waitpid)
-        clock = _install_manual_worker_clock(monkeypatch)
-        # Rollback reaping starts from an already-advanced startup clock.
-        clock.now = 2.0
-        reap_budget_s = 1.0
-        max_polls = math.ceil(reap_budget_s / worker_mod._STARTUP_POLL_INTERVAL_S) * 2 + 10
-        advance_clock = clock.sleep
-
-        def bounded_sleep(seconds):
-            if polls.get(stuck_pid, 0) > max_polls:
-                raise AssertionError("reap polling did not stop at its logical deadline")
-            advance_clock(seconds)
-
-        monkeypatch.setattr(worker_mod, "_sleep", bounded_sleep)
-        sub_shms, sub_pids = [_FakeShm()], [stuck_pid]
-        chip_shms, chip_pids = [_FakeShm()], [90002]
-        next_shms, next_pids = [_FakeShm()], [90003]
-        groups = [(sub_shms, sub_pids), (chip_shms, chip_pids), (next_shms, next_pids)]
-        deadline = clock.monotonic() + reap_budget_s
-        with _hard_timeout(_TEST_WALL_BUDGET_S):
-            err = _run_catch(lambda: Worker._reap_child_groups(groups, deadline))  # type: ignore[arg-type]
-        # The wedged child is a reported survivor, kept in its group...
-        assert isinstance(err, TimeoutError) and str(stuck_pid) in str(err)
-        assert sub_pids == [stuck_pid] and len(sub_shms) == 1
-        # ...but the healthy children were reaped, freed, and removed.
-        assert chip_pids == [] and chip_shms == [] and next_pids == [] and next_shms == []
 
     def test_non_owner_close_of_ready_raises(self, monkeypatch):
         # A READY worker holds same-thread-only native objects, so a close() from
@@ -1713,7 +947,7 @@ class TestLevel2Lifecycle:
             lambda chip, device, bins, **options: chip.init(device, bins, **options),
         )
         monkeypatch.setattr(rb_mod, "RuntimeBuilder", _FakeBuilder)
-        return Worker(level=2, device_id=0, platform="a2a3sim", runtime="tensormap_and_ringbuffer")
+        return Worker(level=2, _mpi_job_rank=True, device_id=0, platform="a2a3sim", runtime="tensormap_and_ringbuffer")
 
     def test_two_concurrent_l2_init_serialize_on_epoch(self, monkeypatch):
         # Two concurrent init() calls must serialize on the lifecycle epoch: the
@@ -1851,140 +1085,60 @@ class TestLevel2Lifecycle:
             t1.join(5.0)
 
 
-@requires_sim_binaries
-class TestChipStartupFailure:
-    """Chip (L2) startup failure — device-free via a faked ChipWorker on a2a3sim.
-
-    Constructing an L3 with ``device_ids`` only reads the prebuilt runtime
-    binaries; the forked chip child instantiates ``worker.ChipWorker``, which
-    the test replaces so no silicon is required. The failure trips before
-    ``dw.init()``, so the sim runtime is never actually driven. Exercises the
-    same parent-side readiness barrier as the next-level edge (the #1003 spin at
-    the former ``while ... != INIT_DONE`` was on this chip path).
-    """
-
-    def test_chip_init_failure_raises_bounded(self, monkeypatch):
-        # chip-only L3; the chip forks from device_ids
-        with fake_chip_l3(
-            monkeypatch,
-            script="raises",
-            init=False,
-            startup_timeout_s=_DEADLINE_AFTER_WATCHDOG_S,
-        ) as l3:
-            with pytest.raises(RuntimeError, match=CHIP_INIT_FAILURE):
-                l3.init()
-
-    def test_chip_init_hang_trips_deadline(self, monkeypatch):
-        with fake_chip_l3(monkeypatch, script="hangs", init=False, startup_timeout_s=1.5) as l3:
-            started = time.monotonic()
-            with pytest.raises(RuntimeError, match="deadline"):
-                l3.init()
-            assert time.monotonic() - started >= 1.5
-
-
 class TestEligibleTargetPrecheck:
     """A childless L3 that accepted a callable must fail at init() — before any
     startup resource — rather than come up READY yet inert (a callable with no
     process to run on)."""
 
     def test_childless_l3_with_callable_rejected_at_init(self):
-        w = Worker(level=3, num_sub_workers=0)
+        w = _local_tree()
         w.register(lambda args: None)
         try:
             with _hard_timeout(_TEST_WALL_BUDGET_S):
                 with pytest.raises(RuntimeError, match="no eligible dispatch target"):
                     w.init()
-                # The rejection is pre-resource: nothing was forked, and the
-                # epoch never left NEW, so the worker is still constructible-away.
-                assert w._sub_pids == []
+                # Rejection precedes the first native resource acquisition.
+                assert w._lifecycle is worker_mod._Lifecycle.NEW
         finally:
             w.close()
 
     def test_childless_l3_without_callable_inits(self):
         # No pre-registered callable: a childless L3 is a valid (if inert) host,
         # e.g. targets are registered later once children exist. It must init.
-        w = Worker(level=3, num_sub_workers=0)
+        w = _local_tree()
         with _hard_timeout(_TEST_WALL_BUDGET_S):
             w.init()
             assert w._initialized is True
             w.close()
 
-    def test_sub_backed_l3_with_callable_inits(self):
-        w = Worker(level=3, num_sub_workers=1)
-        w.register(lambda args: None)
-        with _hard_timeout(_TEST_WALL_BUDGET_S):
-            w.init()
-            assert w._initialized is True
-            w.close()
-
-    def test_registered_python_on_chip_only_l3_rejected(self):
-        # A registered LOCAL_PYTHON callable is resolved only by a SUB/next-level
-        # child, never a chip — so a chip-only L3 (device_ids, no sub/next) has no
-        # eligible target for it. Rejected at init before any chip is forked
-        # (device-free: the check runs before _start_hierarchical).
-        w = Worker(level=3, device_ids=[0])
-        w.register(lambda args: None)
+    @pytest.mark.parametrize(
+        ("device_ids", "subworkers", "python_eligible", "chip_eligible"),
+        [((), 0, False, False), ((), 1, True, False), ((0,), 0, False, True), ((0,), 1, True, True)],
+    )
+    def test_callable_resolvers_match_the_rank_roles(self, device_ids, subworkers, python_eligible, chip_eligible):
+        worker = _local_tree(device_ids=device_ids, num_sub_workers=subworkers)
         try:
-            with _hard_timeout(_TEST_WALL_BUDGET_S):
-                with pytest.raises(RuntimeError, match="LOCAL_PYTHON callable .* has no eligible"):
-                    w.init()
+            assert (worker._eligible_target_need("LOCAL_PYTHON", ()) is None) is python_eligible
+            assert (worker._eligible_target_need("LOCAL_CHIP", ()) is None) is chip_eligible
         finally:
-            w.close()
-
-    def test_sub_backed_l3_python_callable_inits(self):
-        # A LOCAL_PYTHON callable with a SUB resolver is eligible.
-        w = Worker(level=3, num_sub_workers=1)
-        w.register(lambda args: None)
-        with _hard_timeout(_TEST_WALL_BUDGET_S):
-            w.init()
-            assert w._initialized is True
-            w.close()
-
-    @requires_sim_binaries
-    def test_chip_backed_l3_with_chip_callable_inits(self, monkeypatch):
-        # LOCAL_CHIP positive: the chip child resolves the ChipCallable and
-        # prepares it before publishing INIT_READY, so the tree comes up READY.
-        with fake_chip_l3(monkeypatch, init=False) as w:
-            w.register(chip_callable())
-            w.init()
-            assert w._initialized is True
-
-    def test_chipless_l3_with_chip_callable_rejected_at_init(self):
-        # LOCAL_CHIP negative: a ChipCallable is installed only into chip child
-        # loops, so a sub-backed but chipless L3 has no resolver for it.
-        w = Worker(level=3, num_sub_workers=1)
-        w.register(chip_callable())
-        try:
-            with _hard_timeout(_TEST_WALL_BUDGET_S):
-                with pytest.raises(
-                    RuntimeError, match=r"LOCAL_CHIP callable .* \(needs a chip device \(device_ids\)\)"
-                ):
-                    w.init()
-                assert w._chip_pids == []
-        finally:
-            w.close()
+            worker.close()
 
     def test_post_init_chip_callable_on_chipless_l3_rejected(self):
-        # The same LOCAL_CHIP rule, one epoch later: an L3 that came up without
-        # a chip child cannot resolve a ChipCallable handed to it post-init
-        # either, so register() must reject it instead of returning an inert
-        # handle.
-        w = Worker(level=3, num_sub_workers=1)
+        worker = _local_tree()
         try:
-            with _hard_timeout(_TEST_WALL_BUDGET_S):
-                w.init()
-                with pytest.raises(ValueError, match=r"\(needs a chip device \(device_ids\)\)"):
-                    w.register(chip_callable())
+            worker.init()
+            with pytest.raises(ValueError, match="needs a chip device"):
+                worker.register(chip_callable())
         finally:
-            w.close()
+            worker.close()
 
     def test_remote_callable_naming_its_own_remote_passes_init_gate(self):
         # REMOTE_TASK_DISPATCHER positive: the callable names a worker id that
-        # add_remote_worker returned, so the gate init() runs over the startup
+        # the MPI topology assigned, so the gate init() runs over the startup
         # snapshot accepts it. Driven directly rather than through init(), which
         # would additionally attach a live remote L3 session.
         w = Worker(level=4, num_sub_workers=0)
-        worker_id = w.add_remote_worker(RemoteWorkerSpec(endpoint="127.0.0.1:19073", platform="a2a3sim"))
+        worker_id = configure_mpi_children(w)[0]
         handle = w.register(RemoteCallable("pkg.remote:orch"), workers=[worker_id])
         try:
             assert w._resolve_handle(handle).target_namespace == "REMOTE_TASK_DISPATCHER"
@@ -1993,11 +1147,11 @@ class TestEligibleTargetPrecheck:
             w.close()
 
     def test_remote_callable_naming_unknown_worker_is_rejected(self):
-        # REMOTE_TASK_DISPATCHER negative: naming an id that add_remote_worker
+        # REMOTE_TASK_DISPATCHER negative: naming an id that the MPI topology
         # never returned is refused at register, i.e. before the registration
         # can reach the startup snapshot that _validate_eligible_targets scans.
         w = Worker(level=4, num_sub_workers=0)
-        worker_id = w.add_remote_worker(RemoteWorkerSpec(endpoint="127.0.0.1:19073", platform="a2a3sim"))
+        worker_id = configure_mpi_children(w)[0]
         try:
             with pytest.raises(ValueError, match="workers must name remote worker ids"):
                 w.register(RemoteCallable("pkg.remote:orch"), workers=[worker_id + 1])
@@ -2010,10 +1164,10 @@ class TestEligibleTargetPrecheck:
         # remote worker. Driven directly because register() refuses to build the
         # ineligible registration in the first place.
         w = Worker(level=4, num_sub_workers=0)
-        worker_id = w.add_remote_worker(RemoteWorkerSpec(endpoint="127.0.0.1:19073", platform="a2a3sim"))
+        worker_id = configure_mpi_children(w)[0]
         try:
             assert w._eligible_target_need("REMOTE_TASK_DISPATCHER", (worker_id,)) is None
-            assert "add_remote_worker" in w._eligible_target_need("REMOTE_TASK_DISPATCHER", (worker_id + 1,))
+            assert "MPI session" in w._eligible_target_need("REMOTE_TASK_DISPATCHER", (worker_id + 1,))
         finally:
             w.close()
 
@@ -2022,7 +1176,7 @@ class TestTerminalStateContract:
     """CLOSED is terminal: no later API reopens the epoch."""
 
     def test_init_after_close_is_rejected(self):
-        w = Worker(level=3, num_sub_workers=1)
+        w = _local_tree()
         with _hard_timeout(_TEST_WALL_BUDGET_S):
             w.init()
             w.close()
@@ -2033,7 +1187,7 @@ class TestTerminalStateContract:
                 w.init()
 
     def test_register_after_close_is_rejected(self):
-        w = Worker(level=3, num_sub_workers=1)
+        w = _local_tree()
         with _hard_timeout(_TEST_WALL_BUDGET_S):
             w.init()
             w.close()
@@ -2041,7 +1195,7 @@ class TestTerminalStateContract:
                 w.register(lambda args: None)
 
     def test_double_close_is_idempotent(self):
-        w = Worker(level=3, num_sub_workers=1)
+        w = _local_tree()
         with _hard_timeout(_TEST_WALL_BUDGET_S):
             w.init()
             w.close()
@@ -2051,57 +1205,12 @@ class TestTerminalStateContract:
         # close() publishes CLOSED atomically at claim (before teardown finishes);
         # a concurrent init() observing CLOSED must be rejected, never reviving
         # the epoch mid-teardown.
-        w = Worker(level=3, num_sub_workers=1)
+        w = _local_tree()
         with _hard_timeout(_TEST_WALL_BUDGET_S):
             w.init()
             w.close()  # -> CLOSED
             with pytest.raises(RuntimeError, match="closed"):
                 w.init()
-
-    def test_add_worker_rejects_non_new_child(self):
-        # add_worker requires a pristine NEW child (init happens in the forked
-        # child process); an already-started/closed child is rejected.
-        child = Worker(level=3, num_sub_workers=0)
-        with _hard_timeout(_TEST_WALL_BUDGET_S):
-            child.init()  # childless L3 comes up READY device-free
-            try:
-                parent = Worker(level=4, num_sub_workers=0)
-                with pytest.raises(RuntimeError, match="must be NEW"):
-                    parent.add_worker(child)
-            finally:
-                child.close()
-
-    def test_add_worker_freezes_child_before_topology_publication(self):
-        parent = Worker(level=4, num_sub_workers=0)
-        child = Worker(level=3, num_sub_workers=0)
-        worker_id = parent.add_worker(child)
-
-        with child._hierarchical_start_cv:
-            assert child._topology_parent is parent
-            assert child._topology_worker_id == worker_id == 0
-        with pytest.raises(RuntimeError, match="attached as a child"):
-            child.init()
-
-    def test_add_worker_rejects_self_attachment(self):
-        worker = Worker(level=4, num_sub_workers=0)
-        with pytest.raises(ValueError, match="cannot add a Worker to itself"):
-            worker.add_worker(worker)
-
-    def test_add_worker_rejects_already_attached_child(self):
-        first_parent = Worker(level=4, num_sub_workers=0)
-        second_parent = Worker(level=4, num_sub_workers=0)
-        child = Worker(level=3, num_sub_workers=0)
-        first_parent.add_worker(child)
-        with pytest.raises(RuntimeError, match="already attached to another parent"):
-            second_parent.add_worker(child)
-
-    def test_add_worker_rejects_attached_parent(self):
-        root = Worker(level=5, num_sub_workers=0)
-        middle = Worker(level=4, num_sub_workers=0)
-        leaf = Worker(level=3, num_sub_workers=0)
-        root.add_worker(middle)
-        with pytest.raises(RuntimeError, match="already attached as a child"):
-            middle.add_worker(leaf)
 
 
 class TestFailureSurfacing:
@@ -2124,7 +1233,7 @@ class TestFailureSurfacing:
         waiters_parked = _observe_init_waiters(monkeypatch, expected=3)
         monkeypatch.setattr(Worker, "_start_hierarchical", self._fail_start(entered, release, original))
 
-        w = Worker(level=3, num_sub_workers=1, startup_timeout_s=_DEADLINE_AFTER_WATCHDOG_S)
+        w = _local_tree(num_sub_workers=1, startup_timeout_s=_DEADLINE_AFTER_WATCHDOG_S)
         init_err: list = []
         it = threading.Thread(target=lambda: init_err.append(_run_catch(w.init)))
         it.start()
@@ -2162,7 +1271,7 @@ class TestFailureSurfacing:
             raise KeyboardInterrupt()
 
         monkeypatch.setattr(Worker, "_start_hierarchical", boom)
-        w = Worker(level=3, num_sub_workers=1)
+        w = _local_tree()
         import simpler.worker as worker_mod  # noqa: PLC0415
 
         with _hard_timeout(_TEST_WALL_BUDGET_S):
@@ -2170,25 +1279,5 @@ class TestFailureSurfacing:
                 w.init()
             # BaseException funnels into the same rollback: FAILED, no residual.
             assert w._lifecycle is worker_mod._Lifecycle.FAILED
-            assert w._sub_pids == []
+            assert not w._has_live_resources()
             w.close()
-
-    def test_failed_hierarchical_start_restores_process_log_writer(self, monkeypatch):
-        import simpler.worker as worker_mod  # noqa: PLC0415
-
-        events: list[str] = []
-        original = RuntimeError("injected failure after logger quiesce")
-
-        monkeypatch.setattr(Worker, "_init_hierarchical", lambda self: None)
-        monkeypatch.setattr(Worker, "_start_hierarchical", _raiser(original))
-        monkeypatch.setattr(Worker, "_cleanup_partial_init", lambda self: events.append("cleanup"))
-        monkeypatch.setattr(worker_mod, "_start_host_log_writer", lambda: events.append("writer"))
-
-        w = Worker(level=3, num_sub_workers=1)
-        with pytest.raises(RuntimeError) as raised:
-            w.init()
-
-        assert raised.value is original
-        assert events == ["cleanup", "writer"]
-        assert w._lifecycle is worker_mod._Lifecycle.FAILED
-        w.close()

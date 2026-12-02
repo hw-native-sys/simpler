@@ -37,23 +37,35 @@ def _oversized_multibyte_error_message():
 
 def test_task_payload_decode_preserves_scope_stats_config():
     prefix = b"/tmp/remote-scope"
-    config = struct.pack("<iiiiii", 5, 0, 0, 0, 0, 1) + struct.pack("<I", len(prefix)) + prefix
-    args = struct.pack("<III", 0, 0, 0)
-    wire = (b"\xab" * 32) + config + args
+    config = struct.pack("<6i12Q", 5, 0, 0, 0, 0, 1, 8, 16, 32, 64, 1024, 2048, 4096, 8192, 4, 5, 6, 7)
+    config += struct.pack("<I", len(prefix)) + prefix
+    args = struct.pack("<5I", 0, 0, 0, 0, 0)
+    wire = (b"\xab" * 32) + struct.pack("<QQIII", 4, 7, 3, 1, 2) + config + args
 
     payload = decode_task_payload(wire)
 
+    assert (payload.dispatch.run_id, payload.dispatch.dispatch_id, payload.dispatch.group_index) == (4, 7, 1)
     assert payload.config.aicpu_thread_num == 5
     assert payload.config.enable_scope_stats is True
     assert payload.config.output_prefix == prefix.decode()
+    assert payload.config.runtime_env.ring_task_window == [8, 16, 32, 64]
+    assert payload.config.runtime_env.ring_heap == [1024, 2048, 4096, 8192]
+    assert payload.config.runtime_env.ring_dep_pool == [4, 5, 6, 7]
 
 
-def test_register_callable_command_round_trips_python_import_target():
+@pytest.mark.parametrize(
+    "registry, kind",
+    [
+        (RemoteRegistryTarget.REMOTE_TASK_DISPATCHER, CallableKind.PYTHON_IMPORT),
+        (RemoteRegistryTarget.REMOTE_CHIP_WORKER, CallableKind.CHIP_CALLABLE),
+    ],
+)
+def test_register_callable_command_round_trips_target(registry, kind):
     digest = b"\x12" * 32
     target = b"pkg.mod:remote_entry"
     encoded = encode_register_callable_command(
-        RemoteRegistryTarget.REMOTE_TASK_DISPATCHER,
-        CallableKind.PYTHON_IMPORT,
+        registry,
+        kind,
         digest,
         1,
         target,
@@ -61,8 +73,8 @@ def test_register_callable_command_round_trips_python_import_target():
 
     decoded = decode_register_callable_command(encoded)
 
-    assert decoded.target_registry == RemoteRegistryTarget.REMOTE_TASK_DISPATCHER
-    assert decoded.callable_kind == CallableKind.PYTHON_IMPORT
+    assert decoded.target_registry == registry
+    assert decoded.callable_kind == kind
     assert decoded.digest == digest
     assert decoded.payload_version == 1
     assert decoded.payload == target

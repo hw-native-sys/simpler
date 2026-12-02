@@ -132,17 +132,11 @@ class TeardownReport:
 
 
 def encode_teardown_report_payload(report_bytes: bytes, *, child_pid: int) -> bytes:
-    """The record with this child's pid stamped in and its schema word cleared.
-
-    The producer writes this first and releases the schema word last, so a
-    reader either sees the whole record or none of it. The pid is stamped here
-    rather than recorded by the runner because it is the transport's
-    generation key, not something a device teardown observes.
-    """
+    """Stamp a native record for publication as one immutable MPI cleanup field."""
     if len(report_bytes) != SIMPLER_TEARDOWN_REPORT_BYTES:
         raise ValueError(f"teardown report must be {SIMPLER_TEARDOWN_REPORT_BYTES} bytes, got {len(report_bytes)}")
     stamped = bytearray(report_bytes)
-    stamped[0:_SCHEMA_BYTES] = b"\x00" * _SCHEMA_BYTES
+    struct.pack_into("=I", stamped, 0, TEARDOWN_REPORT_SCHEMA)
     struct.pack_into("=i", stamped, _SCHEMA_BYTES, child_pid)
     return bytes(stamped)
 

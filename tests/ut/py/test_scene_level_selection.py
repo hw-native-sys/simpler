@@ -269,7 +269,9 @@ def test_resource_child_inherits_the_parents_diagnostic_selection():
     # The resource child's argv is built from scratch rather than inherited, so
     # a diagnostic the parent asked for reaches it only if it is forwarded here.
     # Without this, an L3 chip-swimlane run passes and writes nothing at all.
-    spec = SimpleNamespace(nodeid="tests/st/x.py::TestL3", runtime="tensormap_and_ringbuffer", kind="l3")
+    spec = SimpleNamespace(
+        nodeid="tests/st/x.py::TestL3", runtime="tensormap_and_ringbuffer", kind="l3", worker_flags=()
+    )
     config = _FakeConfig(
         **{
             "--enable-chip-swimlane": 4,
@@ -293,7 +295,9 @@ def test_resource_child_inherits_the_parents_diagnostic_selection():
 
 
 def test_resource_child_stays_bare_when_no_diagnostic_is_requested():
-    spec = SimpleNamespace(nodeid="tests/st/x.py::TestL3", runtime="tensormap_and_ringbuffer", kind="l3")
+    spec = SimpleNamespace(
+        nodeid="tests/st/x.py::TestL3", runtime="tensormap_and_ringbuffer", kind="l3", worker_flags=()
+    )
 
     command = root_conftest._resource_child_command(spec, [0], "a2a3", "exclude", _FakeConfig())
 
@@ -305,7 +309,9 @@ def test_resource_child_inherits_the_parents_case_selection():
     # A nodeid names a whole SceneTestCase class, and --case filters inside its
     # single test_run item at run time. A child that does not receive the
     # selector therefore runs every case of the class, not the one asked for.
-    spec = SimpleNamespace(nodeid="tests/st/x.py::TestL3", runtime="tensormap_and_ringbuffer", kind="l3")
+    spec = SimpleNamespace(
+        nodeid="tests/st/x.py::TestL3", runtime="tensormap_and_ringbuffer", kind="l3", worker_flags=()
+    )
     config = _FakeConfig(**{"--case": ["TestL3::Case1", "Case2"]})
 
     command = root_conftest._resource_child_command(spec, [0, 1], "a2a3", "only", config)

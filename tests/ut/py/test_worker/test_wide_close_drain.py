@@ -20,7 +20,10 @@ many runs outstanding as it submitted — the prefix is built by construction ra
 """
 
 import pytest
+from simpler.mpi_direct_topology import MpiDirectTopology
 from simpler.worker import Worker
+
+from ._mpi_app import run_mpi_app
 
 # Above the three every per-set owner used to be laid out for, so a close that drained a narrow
 # prefix and left the rest behind fails rather than passing.
@@ -33,10 +36,9 @@ class SentinelError(RuntimeError):
 
 def _wide_worker(failing_index=None):
     """A Worker granted `_WIDE_RUNS` run-resource sets, with one callable per behaviour."""
-    worker = Worker(level=3, num_sub_workers=1, pipeline_depth=_WIDE_RUNS)
+    worker = Worker.current()
     ok_handle = worker.register(lambda args: None)
     fail_handle = worker.register(_raise_sentinel) if failing_index is not None else None
-    worker.init()
     return worker, ok_handle, fail_handle
 
 
@@ -63,7 +65,7 @@ def _outstanding(worker):
         return [handle for handle in worker._accepted_run_handles if not handle._cleanup_published]  # noqa: SLF001
 
 
-def test_close_drains_a_wide_unwaited_prefix_and_leaves_no_run_registered():
+def wide_close_success():
     """Five runs, no wait, one close — and nothing of theirs is left on the Worker."""
     worker, ok_handle, _ = _wide_worker()
     handles = _submit_prefix(worker, ok_handle, None, failing_index=None)
@@ -97,7 +99,7 @@ def test_close_drains_a_wide_unwaited_prefix_and_leaves_no_run_registered():
         handle.wait()
 
 
-def test_a_failure_in_a_wide_closed_prefix_stays_the_run_s_own():
+def wide_close_failure():
     """One run of the prefix fails; close still drains the rest, and each outcome stays its own.
 
     The failing run is submitted last, so every other run of the prefix was admitted before any
@@ -128,3 +130,9 @@ def test_a_failure_in_a_wide_closed_prefix_stays_the_run_s_own():
             assert first.value is second.value, "a failed run returned a different error object on a later read"
             continue
         assert handle.result() is None, f"run {index} took another run's failure as its own outcome"
+
+
+@pytest.mark.parametrize("entry", ["wide_close_success", "wide_close_failure"])
+def test_wide_close_drain(monkeypatch, entry):
+    topology = MpiDirectTopology.local("a2a3sim", device_ids=[], num_sub_workers=1, pipeline_depth=_WIDE_RUNS)
+    run_mpi_app(monkeypatch, topology, f"test_worker.test_wide_close_drain:{entry}")

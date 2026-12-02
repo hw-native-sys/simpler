@@ -6,332 +6,124 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""Full-hierarchy Remote L3 failure cleanup acceptance.
+"""Observe real executor PIDs, subworkers and owned mappings through failed MPI jobs."""
 
-Each case starts a real L4 with a READY local SUB child, then fails remote
-activation at a different boundary.  The assertions retain the exact PIDs and
-SHM names observed for that epoch, prove they disappear, and reuse the daemon
-for a subsequent healthy session.
-"""
-
-from __future__ import annotations
-
-import contextlib
+import json
 import os
-import socket
-import threading
-import time
-from dataclasses import dataclass, field
+import shutil
+from multiprocessing.shared_memory import SharedMemory
 from pathlib import Path
-from typing import Any
 
 import pytest
-import simpler.worker as worker_mod
-from simpler.worker import RemoteCallable, RemoteWorkerSpec, Worker
-
-from tests.ut.py.test_callable_identity import _free_tcp_port, _RemoteL3Daemon  # noqa: PLC2701
-from tests.ut.py.test_worker._harness import TEST_WALL_BUDGET_S, hard_timeout
-
-_SHM_ROOT = Path("/dev/shm")
-_TEST_WALL_BUDGET_S = TEST_WALL_BUDGET_S
-_DEADLINE_AFTER_WATCHDOG_S = 2 * _TEST_WALL_BUDGET_S
-_CLEANUP_OBSERVE_S = 8.0
-
-pytestmark = pytest.mark.skipif(
-    not _SHM_ROOT.is_dir() or not Path("/proc").is_dir(),
-    reason="exact PID/process-group/POSIX-SHM probes require Linux /proc and /dev/shm",
-)
+from simpler.mpi_direct_supervisor import run_supervisor
+from simpler.task_interface import TaskArgs
+from simpler.worker import RemoteCallable
 
 
-def _direct_child_pids(pid: int) -> set[int]:
-    children = Path(f"/proc/{pid}/task/{pid}/children")
-    try:
-        return {int(value) for value in children.read_text().split()}
-    except (FileNotFoundError, ProcessLookupError):
-        return set()
+class _EpochResources:
+    def __init__(self, context):
+        self.worker = context.inner_worker
+        self.marker = Path(context.parameters["marker"])
+        marker = self.marker.with_suffix(".sub")
+
+        def record_pid(_args):
+            marker.write_text(str(os.getpid()))
+
+        self.worker._test_sub_handle = self.worker.register(record_pid)
+        self.shm = SharedMemory(create=True, size=8)
+        self.marker.write_text(json.dumps({"pid": os.getpid(), "shm": self.shm.name}))
+        if context.parameters["reject"]:
+            # MPI bootstrap rejects a non-callable completion hook after ownership was taken.
+            self.task_completed = 1
+
+    def task_completed(self):
+        snapshot = json.loads(self.marker.read_text())
+        snapshot["subworkers"] = [int(self.marker.with_suffix(".sub").read_text())]
+        snapshot["runtime_shm"] = [shm.name for shm in self.worker._named_heap_backings]
+        self.marker.write_text(json.dumps(snapshot))
+
+    def close(self):
+        assert not self.worker._has_live_resources()
+        self.shm.unlink()
+        self.shm.close()
 
 
-def _process_shm_names(pid: int) -> set[str]:
-    try:
-        lines = Path(f"/proc/{pid}/maps").read_text().splitlines()
-    except (FileNotFoundError, ProcessLookupError):
-        return set()
-    names = set()
-    for line in lines:
-        marker = "/dev/shm/"
-        marker_at = line.find(marker)
-        if marker_at < 0:
-            continue
-        name = line[marker_at + len(marker) :].split(maxsplit=1)[0]
-        if name.startswith(("sp-", "psm_")):
-            names.add(name)
-    return names
+def acquire_epoch(context):
+    return _EpochResources(context)
 
 
-def _pid_exists(pid: int) -> bool:
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    return True
+def visit_executor(orch, _args, _cfg):
+    orch.submit_sub(orch._worker._test_sub_handle, TaskArgs())
 
 
-def _process_group_exists(pgid: int) -> bool:
-    try:
-        os.killpg(pgid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    return True
+def fail_controller(context):
+    worker = context.create_worker(num_sub_workers=0)
+    handle = worker.register(RemoteCallable(__name__ + ":visit_executor"), workers=[0, 1])
+    worker.init()
+
+    def run(orch, _args, cfg):
+        for worker_id in (0, 1):
+            orch.submit_next_level(handle, TaskArgs(), cfg, worker=worker_id)
+
+    worker.run(run)
+    raise ValueError("injected controller failure after both tasks completed")
 
 
-def _wait_until(predicate, message: str, timeout_s: float = _CLEANUP_OBSERVE_S) -> None:
-    deadline = time.monotonic() + timeout_s
-    while time.monotonic() < deadline:
-        if predicate():
-            return
-        time.sleep(0.01)
-    raise AssertionError(message)
-
-
-@dataclass
-class _ObservedEpoch:
-    local_pids: set[int] = field(default_factory=set)
-    remote_pgids: set[int] = field(default_factory=set)
-    shm_names: set[str] = field(default_factory=set)
-
-    def capture_local_tree(self, worker: Worker) -> None:
-        self.local_pids.update(worker._sub_pids)
-        self.local_pids.update(worker._chip_pids)
-        self.local_pids.update(worker._next_level_pids)
-        for shm in (*worker._sub_shms, *worker._chip_shms, *worker._next_level_shms):
-            self.shm_names.add(shm.name)
-
-    def capture_remote_session(self, session: worker_mod._RemoteSession) -> set[str]:
-        remote_pids = {session.pid, *_direct_child_pids(session.pid)}
-        shm_names = set().union(*(_process_shm_names(pid) for pid in remote_pids))
-        if session.pid > 0:
-            self.remote_pgids.add(session.pid)
-        self.shm_names.update(shm_names)
-        return shm_names
-
-    def assert_reclaimed(self, worker: Worker) -> None:
-        _wait_until(
-            lambda: all(not _pid_exists(pid) for pid in self.local_pids),
-            f"local child PID(s) survived rollback: {sorted(pid for pid in self.local_pids if _pid_exists(pid))}",
+@pytest.mark.parametrize("during_startup", [True, False], ids=["partial-startup", "after-ready"])
+def test_failed_mpi_epoch_reclaims_rank_processes_subworkers_and_named_mappings(tmp_path, monkeypatch, during_startup):
+    if not (launcher := shutil.which("mpiexec") or shutil.which("mpirun")):
+        return pytest.skip("MPI launcher unavailable")
+    pytest.importorskip("mpi4py")
+    repo = Path(__file__).resolve().parents[4]
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join((str(repo), os.environ.get("PYTHONPATH", ""))))
+    topology = tmp_path / "topology.json"
+    topology.write_text(
+        json.dumps(
+            {
+                "controller_host": "localhost",
+                "startup_timeout_s": 30,
+                "executor_ranks": [
+                    {
+                        "rank": rank,
+                        "worker_id": rank - 1,
+                        "host": "localhost",
+                        "num_sub_workers": 1,
+                        "platform": "a2a3sim",
+                    }
+                    for rank in (1, 2)
+                ],
+            }
         )
-        _wait_until(
-            lambda: all(not _process_group_exists(pgid) for pgid in self.remote_pgids),
-            "remote runner process group(s) survived rollback: "
-            f"{sorted(pgid for pgid in self.remote_pgids if _process_group_exists(pgid))}",
-        )
-        _wait_until(
-            lambda: all(not (_SHM_ROOT / name).exists() for name in self.shm_names),
-            "SHM segment(s) survived rollback: "
-            f"{sorted(name for name in self.shm_names if (_SHM_ROOT / name).exists())}",
-        )
-        assert worker._sub_pids == []
-        assert worker._chip_pids == []
-        assert worker._next_level_pids == []
-        assert worker._sub_shms == []
-        assert worker._chip_shms == []
-        assert worker._next_level_shms == []
-        assert worker._remote_sessions == []
-        assert worker._worker is None
-        assert not worker._has_live_resources()
-
-
-@contextlib.contextmanager
-def _unlistening_port():
-    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    sock.bind(("127.0.0.1", 0))
-    try:
-        yield int(sock.getsockname()[1])
-    finally:
-        sock.close()
-
-
-def _remote_spec(port: int, *, num_sub_workers: int = 0) -> RemoteWorkerSpec:
-    return RemoteWorkerSpec(
-        endpoint=f"127.0.0.1:{port}",
-        platform="a2a3sim",
-        transport="host_tcp",
-        num_sub_workers=num_sub_workers,
     )
-
-
-def _start_delayed_daemon(monkeypatch, port: int, import_delay_s: float) -> _RemoteL3Daemon:
-    monkeypatch.setenv("SIMPLER_TEST_REMOTE_IMPORT_DELAY_S", str(import_delay_s))
-    try:
-        # Construction starts the daemon process, which inherits the delay
-        # before this test-only environment value is removed from the parent.
-        return _RemoteL3Daemon(port)
-    finally:
-        monkeypatch.delenv("SIMPLER_TEST_REMOTE_IMPORT_DELAY_S")
-
-
-@hard_timeout(_TEST_WALL_BUDGET_S)
-def _assert_daemon_accepts_next_session(port: int) -> None:
-    worker = Worker(
-        level=4,
-        num_sub_workers=0,
-        startup_timeout_s=_DEADLINE_AFTER_WATCHDOG_S,
-        remote_session_timeout_s=_DEADLINE_AFTER_WATCHDOG_S,
-    )
-    try:
-        worker.add_remote_worker(_remote_spec(port))
-        worker.init()
-    finally:
-        worker.close()
-
-
-def _start_runner_observer(
-    daemon: _RemoteL3Daemon, observed: _ObservedEpoch
-) -> tuple[threading.Event, threading.Thread]:
-    stop = threading.Event()
-
-    def observe() -> None:
-        while not stop.is_set():
-            runner_pids = _direct_child_pids(daemon._proc.pid)
-            observed.remote_pgids.update(runner_pids)
-            for pid in runner_pids:
-                observed.shm_names.update(_process_shm_names(pid))
-            stop.wait(0.005)
-
-    thread = threading.Thread(target=observe, name="remote-runner-observer", daemon=True)
-    thread.start()
-    return stop, thread
-
-
-def test_remote_open_timeout_reclaims_full_local_tree_and_runner(monkeypatch):
-    port = _free_tcp_port()
-    daemon = _start_delayed_daemon(monkeypatch, port, import_delay_s=3.0)
-    observed = _ObservedEpoch()
-    real_open = Worker._open_remote_session
-
-    def observed_open(self: Worker, **kwargs: Any):
-        if kwargs["spec"].num_sub_workers == 0:
-            return real_open(self, **kwargs)
-        observed.capture_local_tree(self)
-        stop, thread = _start_runner_observer(daemon, observed)
-        try:
-            return real_open(self, **kwargs)
-        finally:
-            stop.set()
-            thread.join(timeout=1.0)
-            assert not thread.is_alive(), "remote runner observer did not stop"
-
-    monkeypatch.setattr(Worker, "_open_remote_session", observed_open)
-    worker = Worker(level=4, num_sub_workers=1, startup_timeout_s=1.0, remote_session_timeout_s=5.0)
-    try:
-        daemon.await_ready()
-        worker_id = worker.add_remote_worker(_remote_spec(port, num_sub_workers=1))
-        worker.register(
-            RemoteCallable("tests.ut.py.test_worker._remote_zero_residual_target:noop"),
-            workers=[worker_id],
+    mod = "tests.ut.py.test_worker.test_remote_zero_residual"
+    records = {
+        rank: {
+            "startup_hook": {
+                "import_path": mod + ":acquire_epoch",
+                "parameters": {"marker": str(tmp_path / f"rank-{rank}"), "reject": during_startup and rank == 2},
+            }
+        }
+        for rank in (1, 2)
+    }
+    if during_startup:
+        with pytest.raises(RuntimeError, match="task_completed must be callable"):
+            run_supervisor(str(topology), mod + ":fail_controller", mpirun_path=launcher, startup_by_rank=records)
+    else:
+        assert (
+            run_supervisor(str(topology), mod + ":fail_controller", mpirun_path=launcher, startup_by_rank=records) != 0
         )
-        with hard_timeout(_TEST_WALL_BUDGET_S), pytest.raises(TimeoutError) as failure:
-            worker.init()
-        assert f"worker {worker_id}" in str(failure.value)
-        assert observed.local_pids
-        assert observed.remote_pgids
-        assert observed.shm_names
-        observed.assert_reclaimed(worker)
-        _assert_daemon_accepts_next_session(port)
-    finally:
-        worker.close()
-        daemon.stop()
-
-
-def test_later_remote_failure_reclaims_ready_session_and_full_local_tree(monkeypatch):
-    port = _free_tcp_port()
-    daemon = _RemoteL3Daemon(port)
-    observed = _ObservedEpoch()
-    real_open = Worker._open_remote_session
-
-    def observed_open(self: Worker, **kwargs: Any):
-        observed.capture_local_tree(self)
-        session = real_open(self, **kwargs)
-        if kwargs["spec"].num_sub_workers > 0:
-            assert observed.capture_remote_session(session)
-        return session
-
-    monkeypatch.setattr(Worker, "_open_remote_session", observed_open)
-    with _unlistening_port() as failing_port:
-        worker = Worker(
-            level=4,
-            num_sub_workers=1,
-            startup_timeout_s=_DEADLINE_AFTER_WATCHDOG_S,
-            remote_session_timeout_s=_DEADLINE_AFTER_WATCHDOG_S,
-        )
-        try:
-            daemon.await_ready()
-            first_worker_id = worker.add_remote_worker(_remote_spec(port, num_sub_workers=1))
-            failing_worker_id = worker.add_remote_worker(_remote_spec(failing_port))
-            with hard_timeout(_TEST_WALL_BUDGET_S), pytest.raises(RuntimeError) as failure:
-                worker.init()
-            assert first_worker_id != failing_worker_id
-            assert f"worker {failing_worker_id}" in str(failure.value)
-            assert observed.local_pids
-            assert observed.remote_pgids
-            observed.assert_reclaimed(worker)
-            _assert_daemon_accepts_next_session(port)
-        finally:
-            worker.close()
-            daemon.stop()
-
-
-def test_attach_failure_reclaims_open_session_and_full_local_tree(monkeypatch):
-    port = _free_tcp_port()
-    daemon = _RemoteL3Daemon(port)
-    observed = _ObservedEpoch()
-    real_worker_ctor = worker_mod._Worker
-    real_open = Worker._open_remote_session
-
-    class AttachFailingWorker:
-        def __init__(self, *args: Any):
-            self._inner = real_worker_ctor(*args)
-
-        def __getattr__(self, name: str):
-            return getattr(self._inner, name)
-
-        def add_remote_l3_socket(self, worker_id: int, *_args: Any) -> None:
-            raise RuntimeError(f"injected remote attach failure for worker {worker_id}")
-
-    def observed_open(self: Worker, **kwargs: Any):
-        observed.capture_local_tree(self)
-        session = real_open(self, **kwargs)
-        if kwargs["spec"].num_sub_workers > 0:
-            assert observed.capture_remote_session(session)
-        return session
-
-    worker: Worker | None = None
-    try:
-        daemon.await_ready()
-        with monkeypatch.context() as patch:
-            patch.setattr(worker_mod, "_Worker", AttachFailingWorker)
-            patch.setattr(Worker, "_open_remote_session", observed_open)
-            worker = Worker(
-                level=4,
-                num_sub_workers=1,
-                startup_timeout_s=_DEADLINE_AFTER_WATCHDOG_S,
-                remote_session_timeout_s=_DEADLINE_AFTER_WATCHDOG_S,
-            )
-            worker_id = worker.add_remote_worker(_remote_spec(port, num_sub_workers=1))
-            with (
-                hard_timeout(_TEST_WALL_BUDGET_S),
-                pytest.raises(RuntimeError, match=rf"endpoint attach failed for worker {worker_id}"),
-            ):
-                worker.init()
-            assert observed.local_pids
-            assert observed.remote_pgids
-            observed.assert_reclaimed(worker)
-            worker.close()
-        _assert_daemon_accepts_next_session(port)
-    finally:
-        if worker is not None:
-            worker.close()
-        daemon.stop()
+    for rank in (1, 2):
+        snapshot = json.loads((tmp_path / f"rank-{rank}").read_text())
+        pids = [snapshot["pid"]]
+        names = [snapshot["shm"]]
+        if not during_startup:
+            assert len(snapshot["subworkers"]) == 1
+            assert snapshot["runtime_shm"]
+            pids.extend(snapshot["subworkers"])
+            names.extend(snapshot["runtime_shm"])
+        for pid in pids:
+            with pytest.raises(ProcessLookupError):
+                os.kill(pid, 0)
+        for name in names:
+            with pytest.raises(FileNotFoundError):
+                SharedMemory(name=name)

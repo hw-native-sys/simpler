@@ -15,7 +15,7 @@ from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
-from simpler.buffer import AccessMode, Buffer, mint_owner_instance_id, wrap_device_malloc, wrap_fork_inherited
+from simpler.buffer import AccessMode, Buffer, mint_owner_instance_id, wrap_device_malloc, wrap_process_local_host
 from simpler.task_interface import (
     CallConfig,
     DataType,
@@ -92,7 +92,7 @@ def test_invalid_device_identity_is_rejected_before_mapping_or_launch(l2, monkey
 
 def test_mutated_output_tag_is_rechecked_before_any_mapping(l2, monkeypatch):
     worker, calls, _ = l2
-    args = arguments(wrap_fork_inherited(1, 64, worker._owner_instance_id, 99, access=AccessMode.READ))
+    args = arguments(wrap_process_local_host(1, 64, worker._owner_instance_id, 99, access=AccessMode.READ))
     read_only = register_buffer(worker, access=AccessMode.READ)
     args.add_tensor(read_only.tensor((4,), DataType.FLOAT32))
     args.set_tag(1, TensorArgType.OUTPUT_EXISTING)
@@ -186,7 +186,7 @@ def test_accepted_device_buffer_stays_live_through_finalization(l2):
 
 def test_mixed_host_and_device_args_keep_their_address_spaces_at_the_native_boundary(l2):
     worker, calls, _ = l2
-    host = wrap_fork_inherited(0x1000, 64, worker._owner_instance_id, 99, access=AccessMode.READ)
+    host = wrap_process_local_host(0x1000, 64, worker._owner_instance_id, 99, access=AccessMode.READ)
     device = register_buffer(worker)
     args = TaskArgs()
     args.add_tensor(Tensor(host, shapes=(4,), dtype=DataType.FLOAT32))
@@ -390,7 +390,7 @@ def test_source_cannot_alias_owned_allocation_and_failed_attach_unwinds(l2):
 def test_source_grant_failure_precedes_reading_host_bytes(l2):
     worker, calls, _ = l2
     source = Buffer.wrap(address=0x8000, nbytes=64, location=worker.device_location, access=AccessMode.READ)
-    args = arguments(wrap_fork_inherited(1, 64, worker._owner_instance_id, 99, access=AccessMode.READ))
+    args = arguments(wrap_process_local_host(1, 64, worker._owner_instance_id, 99, access=AccessMode.READ))
     args.add_tensor(Tensor(source, shapes=(4,), dtype=DataType.FLOAT32))
     args.set_tag(1, TensorArgType.OUTPUT_EXISTING)
     with pytest.raises(ValueError, match="does not grant"):

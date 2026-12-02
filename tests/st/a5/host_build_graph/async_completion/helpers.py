@@ -26,6 +26,7 @@ from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import CallConfig, CommBufferSpec, DataType, TaskArgs, TensorArgType
 from simpler.worker import Worker
 
+from examples.workers.mpi_chip_application import TorchHostBuffers
 from simpler_setup.scene_test import _bound_host_logs, _pto_isa_compile_cache_token, compile_chip_callable_spec
 
 HERE = Path(__file__).resolve().parent
@@ -236,15 +237,20 @@ class CounterRunner:
             (self.slots * CONDITIONS_PER_EXECUTION, SIGNAL_STRIDE), POISON, dtype=torch.int32
         ).share_memory_()
         self.initial_payload = torch.full((self.slots, PAYLOAD_WORDS), POISON, dtype=torch.int32).share_memory_()
-        self.worker = Worker(
-            level=3, platform=platform, runtime=runtime, device_ids=[int(devices[0])], num_sub_workers=0
-        )
+        self.worker = Worker.current()
+        self.host_backings = {}
+        for name in ("records", "output", "control"):
+            initial = getattr(self, name)
+            backing = self.worker.create_buffer(initial.nbytes)
+            self.host_backings[name] = backing
+            live = torch.frombuffer(backing.shm.buf, dtype=initial.dtype).reshape(initial.shape)
+            live.copy_(initial)
+            setattr(self, name, live)
         self.iteration = 0
         self.closed = False
         self.domain = None
         self.callable_handle = self.worker.register(self.compiled)
         try:
-            self.worker.init()
             self.signal_staging = self.worker.create_buffer(self.initial_signals.nbytes)
             self.payload_staging = self.worker.create_buffer(self.initial_payload.nbytes)
         except BaseException:
@@ -259,12 +265,10 @@ class CounterRunner:
         args.add_tensor(
             domain.buffers["payload"].tensor(tuple(self.initial_payload.shape), DataType.INT32), TensorArgType.INOUT
         )
-        for tensor, dtype in (
-            (self.records, DataType.INT64),
-            (self.output, DataType.INT32),
-            (self.control, DataType.INT64),
-        ):
-            args.add_tensor(self.worker.make_tensor_arg(tensor, tuple(tensor.shape), dtype), TensorArgType.INOUT)
+        for name, dtype in (("records", DataType.INT64), ("output", DataType.INT32), ("control", DataType.INT64)):
+            args.add_tensor(
+                self.host_backings[name].tensor(tuple(getattr(self, name).shape), dtype), TensorArgType.INOUT
+            )
         for value in (
             case.scenario,
             case.conditions,
@@ -354,13 +358,19 @@ class CounterRunner:
         probe = replace(self.case, scenario=Scenario.BASIC, conditions=1, delay_ms=0, tail_ms=0, skip=False)
         self.run(probe)
 
+    def _detach_host_views(self):
+        for name in self.host_backings:
+            setattr(self, name, getattr(self, name).clone())
+
     def close(self):
         if not self.closed:
+            self._detach_host_views()
             self.worker.close()
             self.closed = True
 
     def close_after_expected_error(self):
         """Verify terminal isolation without treating an unconfirmed free as success."""
+        self._detach_host_views()
         domain = self.domain
         assert domain is not None, "the successful support probe must allocate the domain"
         try:
@@ -422,15 +432,10 @@ def run_sdma(platform: str, devices: list[int], directory: Path, elements: int):
     initial = [torch.full((allocated,), -999.0, dtype=torch.float32).share_memory_() for _ in range(2)]
     results = [torch.full((allocated,), -999.0, dtype=torch.float32).share_memory_() for _ in range(2)]
     metadata = [torch.zeros(256, dtype=torch.int64).share_memory_() for _ in range(2)]
-    worker = Worker(
-        level=3,
-        platform=platform,
-        runtime="host_build_graph",
-        device_ids=list(map(int, devices[:2])),
-        num_sub_workers=0,
-    )
+    worker = Worker.current()
+
+    host_args = TorchHostBuffers(worker)
     callable_handle = worker.register(compiled)
-    worker.init()
     source_staging = [worker.create_buffer(allocated * 4) for _ in range(2)]
     destination_staging = [worker.create_buffer(allocated * 4) for _ in range(2)]
     capture = directory / "sdma"
@@ -463,8 +468,8 @@ def run_sdma(platform: str, devices: list[int], directory: Path, elements: int):
             args.add_tensor(
                 domain[rank].buffers["destination"].tensor((allocated,), DataType.FLOAT32), TensorArgType.INOUT
             )
-            args.add_tensor(worker.make_tensor_arg(results[rank], (allocated,), DataType.FLOAT32), TensorArgType.INOUT)
-            args.add_tensor(worker.make_tensor_arg(metadata[rank], (256,), DataType.INT64), TensorArgType.INOUT)
+            args.add_tensor(host_args.argument(results[rank]), TensorArgType.INOUT)
+            args.add_tensor(host_args.argument(metadata[rank]), TensorArgType.INOUT)
             args.add_scalar(domain[rank].device_ctx)
             args.add_scalar(elements)
             rank_config = CallConfig()
@@ -475,6 +480,7 @@ def run_sdma(platform: str, devices: list[int], directory: Path, elements: int):
 
     try:
         worker.submit(orchestrate, config=config).wait(timeout=30)
+        host_args.copy_back([*results, *metadata])
         for rank in range(2):
             meta = metadata[rank]
             assert int(meta[16]) == 0, "calendar deferred context unavailable; no SDMA support was exercised"

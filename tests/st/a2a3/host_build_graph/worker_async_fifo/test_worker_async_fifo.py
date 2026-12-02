@@ -17,7 +17,6 @@ graph callback while both slots are admitted.
 
 import atexit
 import copy
-import ctypes
 import tempfile
 import threading
 import time
@@ -27,31 +26,21 @@ from pathlib import Path
 
 import pytest
 import torch
+from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import (
-    MAILBOX_RUN_ENTRY_STRIDE,
-    MAILBOX_RUN_ENTRY_TABLE_OFFSET,
     DataType,
     TaskArgs,
     TensorArgType,
     TensorTransfer,
 )
-from simpler.task_interface import ArgDirection as D
-from simpler.worker import (
-    _FRAME_STAGED,
-    _NATIVE_PREPARED,
-    _OFF_ENTRY_ACCEPTED,
-    _OFF_ENTRY_GENERATION,
-    _OFF_ENTRY_PREPARATION_DISPOSITION,
-    _OFF_ENTRY_RUN_ID,
-    _OFF_ENTRY_STATE,
-    _TASK_LAUNCHED,
-    _VALIDATED_ONLY,
-    _mailbox_load_i32,
-    _mailbox_load_u64,
-)
 
 from simpler_setup import SceneTestCase, scene_test
+from simpler_setup.tools.mpi_chip_evidence import ChipEvidence, TaskPhase
 from tests.st.a2a3.host_build_graph.worker_async_fifo.device_gate import DeviceGate, device_gate_environment
+
+_NATIVE_PREPARED = 2
+_VALIDATED_ONLY = 1
+
 
 _PIPELINED_VECTOR_ORCH = "kernels/orchestration/pipelined_vector_orch.cpp"
 _TMR_KERNELS = "../../tensormap_and_ringbuffer/worker_async_fifo/kernels"
@@ -152,33 +141,22 @@ _wait_for_release = _subtask_fence(_SUB_ENTERED, _SUB_RELEASE)
 def _wait_for_backend_prepared_successor(
     worker, predecessor, successor, timeout=10.0, worker_indices=(0,), *, disposition=_NATIVE_PREPARED
 ):
-    entries = []
-    for rank in worker_indices:
-        mapping = worker._chip_shms[rank].buf  # noqa: SLF001 -- identified mailbox evidence
-        assert mapping is not None
-        base = ctypes.addressof(ctypes.c_char.from_buffer(mapping))
-        entries.append([base + MAILBOX_RUN_ENTRY_TABLE_OFFSET + i * MAILBOX_RUN_ENTRY_STRIDE for i in range(2)])
+    endpoints = [ChipEvidence(worker, rank) for rank in worker_indices]
 
-    def read(address):
-        generation = _mailbox_load_u64(address + _OFF_ENTRY_GENERATION)
-        row = (
-            _mailbox_load_u64(address + _OFF_ENTRY_RUN_ID),
-            _mailbox_load_i32(address + _OFF_ENTRY_STATE),
-            _mailbox_load_i32(address + _OFF_ENTRY_PREPARATION_DISPOSITION),
-            _mailbox_load_i32(address + _OFF_ENTRY_ACCEPTED),
-        )
-        return row if generation % 2 == 1 and generation == _mailbox_load_u64(address + _OFF_ENTRY_GENERATION) else None
+    def rows(endpoint):
+        _, tasks = endpoint.read()
+        return [(r.parent_run, r.phase, r.preparation, r.activation_sent, r.accepted) for r in tasks]
 
     snapshots = []
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
-        snapshots = [[read(address) for address in rank_entries] for rank_entries in entries]
-        if snapshots != [[read(address) for address in rank_entries] for rank_entries in entries]:
+        snapshots = [rows(endpoint) for endpoint in endpoints]
+        if snapshots != [rows(endpoint) for endpoint in endpoints]:
             continue
         if all(
-            any(row is not None and row[0] == predecessor and row[1] == _TASK_LAUNCHED for row in rows)
-            and (successor, _FRAME_STAGED, disposition, 0) in rows
-            for rows in snapshots
+            any(row[0] == predecessor and row[1] == TaskPhase.LAUNCHED for row in states)
+            and (successor, TaskPhase.PENDING, disposition, False, False) in states
+            for states in snapshots
         ):
             return
         time.sleep(0.001)

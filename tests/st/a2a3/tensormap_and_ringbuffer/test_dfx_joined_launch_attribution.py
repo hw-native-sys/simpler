@@ -100,6 +100,7 @@ from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import DataType, TaskArgs, TensorArgType
 
 from simpler_setup import SceneTestCase, scene_test
+from simpler_setup.tools.mpi_chip_evidence import local_chip_pids
 from simpler_setup.tools.strace_timing import parse_spans
 from tests.st.a2a3.tensormap_and_ringbuffer.dfx_joined_launch.control import (
     UnsettledSubmission,
@@ -408,7 +409,7 @@ class _ChildTrace:
     def __init__(self, worker):
         directory = Path(_child_log_directory())
         self._notifications = getattr(worker, "_dfx_notify", None)
-        self._paths = {pid: directory / f"host.{pid}.log" for pid in worker._chip_pids}  # noqa: SLF001
+        self._paths = {pid: directory / f"host.{pid}.log" for pid in local_chip_pids(worker)}  # noqa: SLF001
         self._offsets = {pid: self._size(path) for pid, path in self._paths.items()}
 
     @staticmethod

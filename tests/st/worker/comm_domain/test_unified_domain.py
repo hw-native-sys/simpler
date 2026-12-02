@@ -10,13 +10,19 @@
 
 from __future__ import annotations
 
+import os
 import struct
+from pathlib import Path
 
 import pytest
+from simpler.mpi_direct_supervisor import run_supervisor
+from simpler.mpi_direct_topology import MpiDirectTopology
+from simpler.remote_l3_session import get_inner_handle
 from simpler.task_interface import CommBufferSpec, DataType, TaskArgs, TensorArgType
-from simpler.worker import Worker
+from simpler.worker import RemoteCallable, Worker
 
 from examples.workers.l3.multi_chip_dispatch.main import N_COLS, N_ROWS, build_chip_callable
+from simpler_setup.scene_test import scene_level
 
 _RUNTIME = "tensormap_and_ringbuffer"
 _NUMEL = N_ROWS * N_COLS
@@ -27,10 +33,9 @@ _NBYTES = _NUMEL * 4
 @pytest.mark.runtime(_RUNTIME)
 @pytest.mark.device_count(1)
 @pytest.mark.parametrize("cached", [pytest.param(False, marks=pytest.mark.manual(["a2a3", "a5"])), True])
+@scene_level(3)
 def test_retained_domain_reaches_chip_in_second_run(st_platform, st_device_ids, cached):
-    worker = Worker(
-        level=3, platform=st_platform, runtime=_RUNTIME, device_ids=[int(st_device_ids[0])], num_sub_workers=0
-    )
+    worker = Worker.current()
     chip = worker.register(build_chip_callable(st_platform))
     request = dict(
         name="tp",
@@ -41,7 +46,6 @@ def test_retained_domain_reaches_chip_in_second_run(st_platform, st_device_ids, 
     )
     saved, cached_args = [], []
     try:
-        worker.init()
         output = worker.create_buffer(_NBYTES)
 
         def first(orch, _args, _cfg):
@@ -87,34 +91,41 @@ def test_retained_domain_reaches_chip_in_second_run(st_platform, st_device_ids, 
         worker.close()
 
 
+def forward(orch, args, cfg):
+    chip = get_inner_handle(b"".join(int(args.scalar(i)).to_bytes(8, "little") for i in range(1, 5)).hex())
+    payload = orch.get_global_domain(int(args.scalar(0)))[0].buffers["payload"]
+    chip_args = TaskArgs()
+    chip_args.add_tensor(payload.tensor([_NUMEL], DataType.FLOAT32), TensorArgType.INPUT)
+    chip_args.add_tensor(payload.tensor([_NUMEL], DataType.FLOAT32), TensorArgType.INPUT)
+    chip_args.add_tensor(args.tensor(0), TensorArgType.OUTPUT_EXISTING)
+    orch.submit_next_level(chip, chip_args, cfg, worker=0)
+
+
 @pytest.mark.platforms(["a2a3sim", "a5sim"])
 @pytest.mark.runtime(_RUNTIME)
 @pytest.mark.device_count(1)
-def test_l4_reuse_keeps_domain_until_child_kernel_completes(st_platform, st_device_ids):
-    worker = Worker(level=4, num_sub_workers=0)
-    try:
-        child = Worker(
-            level=3,
-            platform=st_platform,
-            runtime=_RUNTIME,
-            device_ids=[int(st_device_ids[0])],
-            num_sub_workers=0,
-            comm_profile="sim",
+def test_l4_reuse_keeps_domain_until_child_kernel_completes(st_platform, st_device_ids, monkeypatch):
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join([str(Path(__file__).parent), os.environ.get("PYTHONPATH", "")]))
+    common = dict(host="localhost", platform=st_platform, runtime=_RUNTIME, worker_id=0)
+    topology = MpiDirectTopology.from_dict(
+        dict(
+            controller_platform=st_platform,
+            executor_ranks=[
+                dict(rank=1, level=3, parent_rank=0, **common),
+                dict(rank=2, level=2, parent_rank=1, device_ids=[int(st_device_ids[0])], **common),
+            ],
         )
-        callable_obj = build_chip_callable(st_platform)
-        chip = child.register(callable_obj)
-        node = worker.add_worker(child)
-        worker.register(callable_obj)
+    )
+    assert run_supervisor(topology, "test_unified_domain:retained_controller") == 0
 
-        def forward(orch, args, cfg):
-            payload = orch.get_global_domain(int(args.scalar(0)))[0].buffers["payload"]
-            chip_args = TaskArgs()
-            chip_args.add_tensor(payload.tensor([_NUMEL], DataType.FLOAT32), TensorArgType.INPUT)
-            chip_args.add_tensor(payload.tensor([_NUMEL], DataType.FLOAT32), TensorArgType.INPUT)
-            chip_args.add_tensor(args.tensor(0), TensorArgType.OUTPUT_EXISTING)
-            orch.submit_next_level(chip, chip_args, cfg, worker=0)
 
-        forward_handle = worker.register(forward)
+def retained_controller(context):
+    st_platform = context.topology.controller_platform
+    worker = context.create_worker(platform=st_platform, runtime=_RUNTIME)
+    try:
+        chip = worker.register(build_chip_callable(st_platform))
+        node = context.topology.children_of(0)[0].worker_id
+        forward_handle = worker.register(RemoteCallable("test_unified_domain:forward"), workers=[node])
         request = dict(
             name="tp",
             members=[(node, 0)],
@@ -141,6 +152,8 @@ def test_l4_reuse_keeps_domain_until_child_kernel_completes(st_platform, st_devi
             args = TaskArgs()
             args.add_tensor(output.tensor([_NUMEL], DataType.FLOAT32), TensorArgType.OUTPUT_EXISTING)
             args.add_scalar(domain.domain_id)
+            for start in range(0, 32, 8):
+                args.add_scalar(int.from_bytes(chip.digest[start : start + 8], "little"))
             orch.submit_next_level(forward_handle, args, cfg, worker=node)
             domain.release()
             assert domain.released and not domain.freed

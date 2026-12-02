@@ -6,112 +6,112 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""No forked worker child outlives the Worker that forked it.
 
-A parent killed without `Worker.close()` — a `timeout`, an OOM kill, a
-cancelled CI job — cannot tell its children to shut down, so the children have
-to notice on their own. Before they did, every survivor sat in its mailbox poll
-holding a core for the lifetime of the machine (#1493).
-
-The parent is a subprocess rather than the pytest process itself, because the
-test has to SIGKILL it: a parent that exits cleanly reaps its own children and
-would prove nothing.
-
-The subprocess writes to a file rather than a pipe, and is never waited on with
-`communicate()`. Orphans inherit the parent's stdout, so on regression they hold
-a pipe's write end open indefinitely — reading one would hang this test for as
-long as the bug survives, instead of failing it.
-"""
+"""A failed MPI controller leaves no live execution rank."""
 
 import os
+import select
 import signal
+import socket
+import struct
 import subprocess
 import sys
-import textwrap
 import time
 
-PARENT_EXIT_TIMEOUT_S = 60.0
-REAP_TIMEOUT_S = 20.0
-NUM_SUB_WORKERS = 3
+from simpler.task_interface import DataType, TaskArgs, TensorArgType
+from simpler.worker import Worker
 
-# Prints the pids it forked, then dies by SIGKILL — no close(), no SHUTDOWN.
-#
-# The pids come from the Worker's own bookkeeping, never from `pgrep -P`:
-# enumerating children externally also catches the transient shell that runs
-# pgrep, and inside a container's shallow pid namespace it picks up unrelated
-# low pids — which the test would then wait on and, worse, SIGKILL.
-#
-# The pids go to a dedicated file named on the command line, not to stdout:
-# the parent's stdout and stderr carry log lines and warnings, and scraping
-# integers out of that stream picks up any bare number they happen to contain.
-_PARENT_SRC = textwrap.dedent(
-    """
-    import os, sys
-    from simpler.worker import Worker
-
-    worker = Worker(level=3, num_sub_workers=%d)
-    worker.register(lambda args: None)
-    worker.init()
-    with open(sys.argv[1], "w") as f:
-        f.write(" ".join(str(p) for p in sorted(worker._sub_pids)))
-        f.flush()
-        os.fsync(f.fileno())
-    os.kill(os.getpid(), 9)
-    """
-)
+from ._mpi_app import mpi_test_launcher
 
 
-def _alive(pid: int) -> bool:
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    return True
+def _report_pid(args):
+    args[0].buffer[:] = struct.pack("<I", os.getpid())
 
 
-def test_children_exit_when_parent_is_killed(tmp_path):
-    pid_path = tmp_path / "child_pids.txt"
-    log_path = tmp_path / "parent_output.txt"
-    reported: list[int] = []
-    try:
-        with log_path.open("w") as log:
-            parent = subprocess.Popen(
-                [sys.executable, "-c", _PARENT_SRC % NUM_SUB_WORKERS, str(pid_path)], stdout=log, stderr=log
-            )
-        returncode = parent.wait(timeout=PARENT_EXIT_TIMEOUT_S)
+def abrupt_controller_exit():
+    worker = Worker.current()
+    record = [worker.create_buffer(4) for _ in range(3)]
+    handle = worker.register(_report_pid)
+    values = []
+    for buffer in record:
+        args = TaskArgs()
+        args.add_tensor(buffer.tensor((4,), DataType.UINT8), TensorArgType.OUTPUT_EXISTING)
+        values.append(args)
+    worker.run(lambda orch, _args, _cfg: orch.submit_sub_group(handle, values))
+    pids = [os.getpid()]
+    for buffer in record:
+        with buffer.host_view() as view:
+            pids.append(struct.unpack("<I", view)[0])
+        worker.release_buffer(buffer)
+    assert len(set(pids)) == 4
+    with socket.socket(socket.AF_UNIX) as conn:
+        conn.settimeout(20)
+        conn.connect(sys.argv[1])
+        conn.sendall(struct.pack("<4I", *pids))
+        assert conn.recv(1) == b"K"
+    os.kill(os.getpid(), signal.SIGKILL)
 
-        # The parent is supposed to die from its own SIGKILL. Any other exit
-        # means it failed before forking, and its own output says why —
-        # without this the symptom surfaces as an unexplained "expected 3 pids,
-        # got []" that reads like a defect in the code under test.
-        assert returncode == -signal.SIGKILL, (
-            f"parent exited {returncode}, expected -{int(signal.SIGKILL)} (its own SIGKILL): "
-            f"it failed before it could fork\nparent output:\n{log_path.read_text()}"
+
+def test_all_mpi_executor_ranks_exit_when_their_controller_is_killed(tmp_path, monkeypatch):
+    launcher = mpi_test_launcher(monkeypatch)
+    address = str(tmp_path / "rank-list.sock")
+    pidfds = []
+    with socket.socket(socket.AF_UNIX) as listener, (tmp_path / "launcher.log").open("w") as output:
+        listener.bind(address)
+        listener.listen(1)
+        listener.settimeout(60)
+        supervisor = subprocess.Popen(
+            [
+                sys.executable,
+                "-m",
+                "simpler.mpi_direct_supervisor",
+                "--platform",
+                "a2a3sim",
+                "--local-devices",
+                "--sub-workers",
+                "3",
+                "--mpirun",
+                launcher,
+                "--app",
+                "test_worker.test_orphan_child_reaping:abrupt_controller_exit",
+                "--",
+                address,
+            ],
+            stdout=output,
+            stderr=subprocess.STDOUT,
         )
-
-        reported = [int(tok) for tok in pid_path.read_text().split()]
-        assert len(reported) == NUM_SUB_WORKERS, (
-            f"expected exactly {NUM_SUB_WORKERS} forked sub-worker pids, parent reported {reported}\n"
-            f"parent output:\n{log_path.read_text()}"
-        )
-
-        deadline = time.monotonic() + REAP_TIMEOUT_S
-        survivors = reported
-        while survivors and time.monotonic() < deadline:
-            time.sleep(0.1)
-            survivors = [p for p in survivors if _alive(p)]
-
-        assert not survivors, (
-            f"{len(survivors)} of {len(reported)} children outlived their SIGKILLed parent by "
-            f"{REAP_TIMEOUT_S:.0f}s: {survivors} — a child is not noticing that its parent is gone"
-        )
-    finally:
-        # A regression leaves spinning processes behind; never hand them on to
-        # the next test, whether the assertion passed, failed, or never ran.
-        for pid in reported:
-            try:
-                os.kill(pid, 9)
-            except OSError:
-                pass
+        poller = select.poll()
+        try:
+            connection, _address = listener.accept()
+            with connection, connection.makefile("rb") as stream:
+                connection.settimeout(20)
+                pids = struct.unpack("<4I", stream.read(16))
+                assert len(set(pids)) == 4
+                for pid in pids:
+                    fd = os.pidfd_open(pid)
+                    pidfds.append(fd)
+                    poller.register(fd, select.POLLIN)
+                connection.sendall(b"K")
+            assert supervisor.wait(timeout=60) != 0
+            deadline = time.monotonic() + 20
+            pending = set(pidfds)
+            while pending:
+                remaining = max(0, int((deadline - time.monotonic()) * 1000))
+                events = poller.poll(remaining)
+                assert events, f"live MPI ranks after failed launcher exit: {len(pending)}"
+                for fd, flags in events:
+                    assert flags & (select.POLLIN | select.POLLHUP)
+                    pending.remove(fd)
+                    poller.unregister(fd)
+        finally:
+            # An open pidfd pins the identity of the test's own process.
+            for fd in pidfds:
+                try:
+                    signal.pidfd_send_signal(fd, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                finally:
+                    os.close(fd)
+            if supervisor.poll() is None:
+                supervisor.terminate()
+                supervisor.wait(timeout=10)

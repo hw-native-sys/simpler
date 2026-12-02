@@ -66,15 +66,14 @@ class FakeWorker:
         host.copy_(self.data[buf.identity])
 
     def make_tensor_arg(self, host, *, shapes, dtype):
-        from simpler.buffer import AccessMode, BackendKind, wrap_fork_inherited
+        from simpler.buffer import AccessMode, wrap_process_local_host
 
-        return wrap_fork_inherited(
+        return wrap_process_local_host(
             host.data_ptr(),
             host.numel() * host.element_size(),
             self.owner,
             100 + host.data_ptr(),
             access=AccessMode.READWRITE,
-            backend_kind=BackendKind.FORK_SHM,
         ).tensor(shapes, dtype)
 
 

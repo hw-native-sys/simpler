@@ -226,7 +226,7 @@ Ordinary Buffer release does not initiate terminal owner recovery.
 Unconfirmed CCU stop can refuse this recovery and leave `Worker.close()` with
 an error. Host backing, cleanup records and child transports remain owned for
 retry; this outcome does not promise that chip children have exited. Native
-Workers own independent mappings of their local and MPI mailboxes through
+Workers own independent mappings of their local mailboxes through
 scheduler and endpoint destruction, including Python interpreter shutdown.
 Closing a Python mailbox view does not invalidate the native endpoint's mapping
 or establish that any Device access to Host backing has stopped.

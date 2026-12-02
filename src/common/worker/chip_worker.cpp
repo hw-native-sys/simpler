@@ -1501,12 +1501,14 @@ ChipRun ChipWorker::submit_chip_run(
 
 ChipRun ChipWorker::submit_chip_run(
     int32_t callable_id, const ChipStorageTaskArgs &args, const CallConfig &config, volatile int32_t *accepted_state,
-    int32_t accepted_value, void *caller_stream, ChipRun *prepared_out, bool framework_owned
+    int32_t accepted_value, void *caller_stream, ChipRun *prepared_out, bool framework_owned, bool activated,
+    uint64_t run_id, uint64_t dispatch_id, NativeRunProvenance provenance
 ) {
     if (run_lane_ == nullptr) throw std::runtime_error("ChipWorker run lane is not initialized");
     return run_lane_->submit(
         callable_id, args, config, accepted_state, accepted_value, caller_stream, prepared_out,
-        framework_owned ? ChipRunOwner::FrameworkObserver : ChipRunOwner::Lane
+        framework_owned ? ChipRunOwner::FrameworkObserver : ChipRunOwner::Lane, activated, run_id, dispatch_id,
+        provenance
     );
 }
 

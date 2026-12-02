@@ -36,15 +36,13 @@ into `**config` and validated later. The recognized keys:
 | `platform` | all | `a2a3`, `a2a3sim`, `a5`, `a5sim` |
 | `runtime` | all | `tensormap_and_ringbuffer` or `host_build_graph` |
 | `device_id` | L2 | the single chip this worker drives |
-| `device_ids` | L3+ | one chip child process per entry |
-| `num_sub_workers` | L3+ | host-side Python callables to fork |
 | `enable_sdma` | a2a3 | provisions the SDMA workspace; defaults to `False` |
 | `workspace_budget_bytes` | onboard L2 | Optional positive byte limit on internal retained temporary storage and three pooled arenas; both owned and borrowed contexts manage these regions by default |
 | `heap_ring_size` | all | heap ring sizing |
 | `remote_heap_ring_size`, `remote_session_timeout_s` | L4 | remote-session sizing and timeout |
 
 `level` selects the topology: `2` is one chip, `>= 3` is hierarchical. Anything
-else raises. Remote-worker and remote-memory calls require `level >= 4`.
+else raises. In a static MPI job, an L3 controller targets L2 children and an L4 controller targets L3 children. Remote-memory operations name an immediate child of the calling worker.
 
 ### Lifecycle
 
@@ -52,9 +50,9 @@ else raises. Remote-worker and remote-memory calls require `level >= 4`.
 | ------ | ----- |
 | `register(target, *, workers=None) -> CallableHandle` | Accepts a `ChipCallable` or, at L3+, a Python callable. Pre-init registrations enter the startup snapshot; post-init registration installs the callable on eligible live targets before returning |
 | `unregister(handle_or_slot)` | Releases a registration; the last L2 use must be [safely retired](#native-framework-queue-submission) |
-| `add_worker(worker) -> int` | Attaches a child worker; returns its id |
-| `add_remote_worker(spec: RemoteWorkerSpec) -> int` | L4; see the remote-L3 design doc |
-| `init(prewarm_config=None, *, borrowed_context_generation=None)` | Resolves binaries; owns or borrows the direct L2 device context, or starts children |
+| `Worker.current() -> Worker` | Gets the application root under the Direct MPI launcher. The topology declares every parent and child before startup |
+| `context.create_worker(**options) -> Worker` | From an MPI controller callback, construct the root with its static child routes. Declare each child in the [MPI topology](../../../examples/workers/l4/vector_add_mpi_direct_l3/README.md) |
+| `init(prewarm_config=None, *, borrowed_context_generation=None)` | Resolves binaries; owns or borrows the direct L2 device context, or attaches the declared MPI children |
 | `close()` | Retires runtime resources and children; resets only an owned device. Put it in a `finally` |
 
 ### Borrowed device context and caller ordering
@@ -240,7 +238,7 @@ every level. The L2 leaf resolves those views into the internal
 `ChipStorageTaskArgs` / `ChipTensor` representation; callers do not pass that
 internal representation to `Worker.run()`.
 
-Direct L2 `Worker` and forked chip children each own a native chip binding.
+A standalone MPI L2 Worker and an L2 child rank each own a native chip binding.
 They share runtime initialization; the parent Worker owns public callable handles,
 and each child resolves them to its local native slots.
 The lower-level public `ChipWorker` remains a separate compatibility entry;

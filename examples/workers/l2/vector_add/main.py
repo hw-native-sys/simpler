@@ -32,6 +32,7 @@ Run:
 """
 
 import argparse
+import ctypes
 import os
 import sys
 
@@ -39,6 +40,8 @@ os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
 
 import torch  # noqa: E402
 from simpler.callable_identity import CallableHandle
+from simpler.mpi_direct_supervisor import run_supervisor
+from simpler.mpi_direct_topology import MpiDirectTopology
 from simpler.task_interface import (
     ArgDirection,
     CallConfig,
@@ -173,28 +176,20 @@ def _run(worker: Worker, chip_handle: CallableHandle):
     print("[vector_add] golden check PASSED")
 
 
+def controller(context) -> None:
+    worker = context.create_worker()
+    handle = worker.register(ChipCallable.from_bytes(context.startup_parameters["chip_image"]))
+    _run(worker, handle)
+
+
 def run(platform: str, device_id: int) -> int:
-    """Core logic — callable from both CLI and pytest."""
-    worker = Worker(
-        level=2,
-        platform=platform,
-        runtime="tensormap_and_ringbuffer",
-        device_id=device_id,
+    chip = build_chip_callable(platform)
+    image = ctypes.string_at(chip.buffer_ptr(), chip.buffer_size())
+    return run_supervisor(
+        MpiDirectTopology.local(platform, device_id=device_id),
+        "examples.workers.l2.vector_add.main:controller",
+        startup_by_rank={0: {"parameters": {"chip_image": image}}},
     )
-
-    print(f"[vector_add] compiling kernels for {platform}...")
-    chip_callable = build_chip_callable(platform)
-    print(f"[vector_add] compiled. binary_size={chip_callable.binary_size} bytes")
-
-    chip_handle = worker.register(chip_callable)
-
-    print(f"[vector_add] init worker (device={device_id})...")
-    worker.init()
-    try:
-        _run(worker, chip_handle)
-    finally:
-        worker.close()
-    return 0
 
 
 def main() -> int:

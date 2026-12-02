@@ -14,6 +14,8 @@ from __future__ import annotations
 import pytest
 from simpler.worker_chip_message_queue import WorkerChipQueueOpcode
 
+from simpler_setup.scene_test import scene_level
+
 from ._helpers import (
     _POST_STOP_MARKER,
     _QUEUE_DEPTH,
@@ -40,6 +42,7 @@ from ._helpers import (
 @pytest.mark.device_count(1)
 @pytest.mark.runtime("tensormap_and_ringbuffer")
 @pytest.mark.manual(["a2a3"])
+@scene_level(3)
 def test_l3_single_hop(st_platform, st_device_ids):
     worker, chip_handle = make_l3_worker(st_platform, int(st_device_ids[0]))
     primary = None

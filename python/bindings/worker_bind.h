@@ -15,12 +15,7 @@
  * Compiled into the same _task_interface extension module as task_interface.cpp.
  * Call bind_worker(m) from the NB_MODULE definition in task_interface.cpp.
  *
- * Python callers register sub-workers via `add_next_level_worker(mailbox_ptr, mailbox_bytes)`
- * / `add_sub_worker(mailbox_ptr, mailbox_bytes)`. Each registration carries the byte extent of
- * the MAP_SHARED region it names, which is checked against the grant's
- * `mailbox_size(granted_sets)`; the real worker (a `ChipWorker` for NEXT_LEVEL, a Python
- * callable for SUB) lives in a forked Python child consuming the mailbox via
- * `_chip_process_loop` / `_sub_worker_loop`.
+ * Python registers the MPI routes for child workers before initialization.
  */
 
 #pragma once
@@ -40,7 +35,6 @@
 
 #include "ring.h"
 #include "mpi_direct_transport.h"
-#include "mpi_group_mailbox.h"
 #include "orchestrator.h"
 #include "types.h"
 #include "worker.h"
@@ -111,6 +105,7 @@ inline TargetNamespace parse_target_namespace(const std::string &target_namespac
 inline remote_l3::RemoteRegistryTarget parse_remote_registry_target(const std::string &target_registry) {
     if (target_registry == "REMOTE_TASK_DISPATCHER") return remote_l3::RemoteRegistryTarget::REMOTE_TASK_DISPATCHER;
     if (target_registry == "INNER_L3_WORKER") return remote_l3::RemoteRegistryTarget::INNER_L3_WORKER;
+    if (target_registry == "REMOTE_CHIP_WORKER") return remote_l3::RemoteRegistryTarget::REMOTE_CHIP_WORKER;
     throw std::invalid_argument("unsupported remote registry target: " + target_registry);
 }
 
@@ -150,6 +145,8 @@ inline RemoteAddressSpace parse_remote_address_space(nb::handle value) {
     switch (v) {
     case static_cast<int>(RemoteAddressSpace::HOST_INLINE):
         return RemoteAddressSpace::HOST_INLINE;
+    case static_cast<int>(RemoteAddressSpace::REMOTE_HOST):
+        return RemoteAddressSpace::REMOTE_HOST;
     case static_cast<int>(RemoteAddressSpace::REMOTE_DEVICE):
         return RemoteAddressSpace::REMOTE_DEVICE;
     case static_cast<int>(RemoteAddressSpace::REMOTE_WINDOW):
@@ -187,6 +184,14 @@ inline RemoteTaskArgsSidecar parse_remote_task_args_sidecar(nb::handle obj) {
     RemoteTaskArgsSidecar sidecar{};
     if (obj.is_none()) return sidecar;
 
+    for (nb::handle item : nb::borrow<nb::iterable>(obj.attr("domain_contexts"))) {
+        nb::tuple ref = nb::cast<nb::tuple>(item);
+        if (ref.size() != 5) throw std::invalid_argument("invalid remote domain context reference");
+        sidecar.domain_contexts.push_back(
+            {nb::cast<uint32_t>(ref[0]), nb::cast<uint64_t>(ref[1]), nb::cast<uint64_t>(ref[2]),
+             nb::cast<uint64_t>(ref[3]), nb::cast<uint32_t>(ref[4])}
+        );
+    }
     nb::object tensors_obj = obj.attr("tensors");
     for (nb::handle item : nb::borrow<nb::iterable>(tensors_obj)) {
         sidecar.tensors.push_back(parse_remote_tensor_sidecar(item));
@@ -205,72 +210,8 @@ inline std::vector<RemoteTaskArgsSidecar> parse_remote_task_args_sidecars(nb::ha
 }
 
 // ---------------------------------------------------------------------------
-// Mailbox acquire/release helpers (exposed to Python as _mailbox_load_i32 /
-// _mailbox_store_i32, consumed by simpler.worker and
-// simpler.mpi_group_mailbox). Mirror WorkerThread::read_mailbox_state /
-// write_mailbox_state in worker_manager.cpp so the Python side of the mailbox
-// handshake uses the same memory order as the C++ side. Without these, a
-// plain struct.pack_into("i", ...) on the Python child followed by the parent
-// C++ acquire-load on aarch64 can observe the state flip before the
-// preceding error-field writes are visible.
-inline int32_t mailbox_load_i32(uint64_t addr) {
-    volatile int32_t *ptr = reinterpret_cast<volatile int32_t *>(addr);
-    int32_t v;
-#if defined(__aarch64__)
-    __asm__ volatile("ldar %w0, [%1]" : "=r"(v) : "r"(ptr) : "memory");
-#elif defined(__x86_64__)
-    v = *ptr;
-    __asm__ volatile("" ::: "memory");
-#else
-    __atomic_load(ptr, &v, __ATOMIC_ACQUIRE);
-#endif
-    return v;
-}
-
-inline void mailbox_store_i32(uint64_t addr, int32_t v) {
-    volatile int32_t *ptr = reinterpret_cast<volatile int32_t *>(addr);
-#if defined(__aarch64__)
-    __asm__ volatile("stlr %w0, [%1]" : : "r"(v), "r"(ptr) : "memory");
-#elif defined(__x86_64__)
-    __asm__ volatile("" ::: "memory");
-    *ptr = v;
-#else
-    __atomic_store(ptr, &v, __ATOMIC_RELEASE);
-#endif
-}
-
-// The 64-bit pair, for the generation words the two sides exchange: an entry's
-// own generation and the request-frame generation the child echoes back. Same
-// memory order as the 32-bit pair above, for the same reason — the echo is what
-// releases the frame, and the parent's acquire-load of it must not be reordered
-// ahead of the copy it reports.
-inline uint64_t mailbox_load_u64(uint64_t addr) {
-    volatile uint64_t *ptr = reinterpret_cast<volatile uint64_t *>(addr);
-    uint64_t v;
-#if defined(__aarch64__)
-    __asm__ volatile("ldar %0, [%1]" : "=r"(v) : "r"(ptr) : "memory");
-#elif defined(__x86_64__)
-    v = *ptr;
-    __asm__ volatile("" ::: "memory");
-#else
-    __atomic_load(ptr, &v, __ATOMIC_ACQUIRE);
-#endif
-    return v;
-}
-
-inline void mailbox_store_u64(uint64_t addr, uint64_t v) {
-    volatile uint64_t *ptr = reinterpret_cast<volatile uint64_t *>(addr);
-#if defined(__aarch64__)
-    __asm__ volatile("stlr %0, [%1]" : : "r"(v), "r"(ptr) : "memory");
-#elif defined(__x86_64__)
-    __asm__ volatile("" ::: "memory");
-    *ptr = v;
-#else
-    __atomic_store(ptr, &v, __ATOMIC_RELEASE);
-#endif
-}
-
 inline void bind_worker(nb::module_ &m) {
+    m.attr("_REMOTE_PROTOCOL_VERSION") = remote_l3::PROTOCOL_VERSION;
     m.attr("_REMOTE_FRAME_HEADER_BYTES") = remote_l3::FRAME_HEADER_BYTES;
     m.attr("_REMOTE_MAX_FRAME_PAYLOAD_BYTES") = remote_l3::MAX_FRAME_PAYLOAD_BYTES;
     nb::enum_<MpiDirectTag>(m, "_MpiDirectTag")
@@ -447,7 +388,7 @@ inline void bind_worker(nb::module_ &m) {
             [](Orchestrator &self, int worker_id, double timeout_s) {
                 // The GIL is released around the native wait only, not around
                 // the whole lambda: this blocks on a child's control ack, so
-                // holding it would stop the forked children's progress
+                // holding it would stop the Python transport from advancing
                 // threads, but `nb::make_tuple` builds Python objects and
                 // needs the GIL held. A whole-lambda `call_guard` gives the
                 // tuple no GIL at all.
@@ -468,9 +409,9 @@ inline void bind_worker(nb::module_ &m) {
                 return self.alloc(shape, dtype, identity);
             },
             nb::arg("shape"), nb::arg("dtype"), nb::arg("identity"),
-            "Managed HeapRing intermediate (MAP_SHARED, visible to forked children) registered under the "
-            "identity's canonical hash; returns its heap VA. The caller wraps the VA as a FORK_SHM "
-            "Buffer carrying `identity` so a ref dependency-wires to this slot (the alloc->Tensor "
+            "Managed HeapRing intermediate (named shared storage for same-host ranks) registered under the "
+            "identity's canonical hash; returns its heap VA. A named ring slice carries the "
+            "allocation identity for dependency tracking (the alloc->Tensor "
             "bridge)."
         )
         .def(
@@ -534,19 +475,52 @@ inline void bind_worker(nb::module_ &m) {
     // --- Worker ---
     // Bound as `_Worker` because the Python user-facing `Worker` factory
     // (simpler.worker.Worker) wraps this C++ class.
+    nb::enum_<MpiTaskPhase>(m, "_MpiTaskPhase")
+        .value("PENDING", MpiTaskPhase::Pending)
+        .value("LAUNCHED", MpiTaskPhase::Launched)
+        .value("ENDED", MpiTaskPhase::Ended)
+        .value("COMPLETED", MpiTaskPhase::Completed)
+        .value("FAILED", MpiTaskPhase::Failed);
+    nb::class_<MpiTaskReceipt>(m, "_MpiTaskReceipt")
+        .def_ro("sequence", &MpiTaskReceipt::sequence)
+        .def_ro("parent_run", &MpiTaskReceipt::parent_run)
+        .def_ro("slot", &MpiTaskReceipt::slot)
+        .def_ro("generation", &MpiTaskReceipt::generation)
+        .def_ro("leaf_dispatch", &MpiTaskReceipt::leaf_dispatch)
+        .def_ro("phase", &MpiTaskReceipt::phase)
+        .def_ro("activation_sent", &MpiTaskReceipt::activation_sent)
+        .def_ro("group_size", &MpiTaskReceipt::group_size)
+        .def_prop_ro(
+            "preparation",
+            [](const MpiTaskReceipt &r) {
+                return static_cast<int32_t>(r.preparation);
+            }
+        )
+        .def_ro("accepted", &MpiTaskReceipt::accepted)
+        .def_ro("capacity", &MpiTaskReceipt::capacity)
+        .def_prop_ro(
+            "task_slot",
+            [](const MpiTaskReceipt &r) {
+                return r.dispatch.task_slot;
+            }
+        )
+        .def_prop_ro("group_index", [](const MpiTaskReceipt &r) {
+            return r.dispatch.group_index;
+        });
+
     nb::class_<Worker>(m, "_Worker")
         .def(
-            nb::init<int32_t, uint64_t, const std::vector<int> &>(), nb::arg("level"), nb::arg("heap_ring_size"),
-            nb::arg("heap_fds")
+            "_chip_snapshot",
+            [](Worker &worker, int32_t worker_id) {
+                auto snapshot = worker.chip_snapshot(worker_id);
+                return nb::make_tuple(snapshot.process_id, snapshot.tasks);
+            }
+        )
+        .def(
+            nb::init<int32_t, uint64_t, const std::vector<int> &, const std::vector<std::string> &>(), nb::arg("level"),
+            nb::arg("heap_ring_size"), nb::arg("heap_fds"), nb::arg("heap_names") = std::vector<std::string>{}
         )
         .def("_shared_heap_fds", &Worker::shared_heap_fds)
-        .def(
-            "_map_mailbox",
-            [](Worker &self, int fd, size_t bytes) {
-                return reinterpret_cast<uint64_t>(self.map_mailbox(fd, bytes));
-            },
-            nb::arg("fd"), nb::arg("bytes"), "Own a shared mailbox mapping until native Worker destruction."
-        )
         .def(
             nb::init<int32_t, uint64_t>(), nb::arg("level"), nb::arg("heap_ring_size") = DEFAULT_HEAP_RING_SIZE,
             "Create a Worker for the given hierarchy level (3=L3, 4=L4, …). "
@@ -554,33 +528,6 @@ inline void bind_worker(nb::module_ &m) {
             "(default 1 GiB; total VA = 4 × heap_ring_size)."
         )
 
-        .def(
-            "add_next_level_worker",
-            [](Worker &self, uint64_t mailbox_ptr, uint64_t mailbox_bytes, int child_pid, uint32_t granted_sets) {
-                self.add_worker(
-                    WorkerType::NEXT_LEVEL, reinterpret_cast<void *>(mailbox_ptr), static_cast<size_t>(mailbox_bytes),
-                    child_pid, granted_sets
-                );
-            },
-            nb::arg("mailbox_ptr"), nb::arg("mailbox_bytes"), nb::arg("child_pid") = -1, nb::arg("granted_sets") = 1,
-            "Add a NEXT_LEVEL sub-worker. `mailbox_ptr` is the address of a MAP_SHARED region and "
-            "`mailbox_bytes` is how much of it the caller mapped, which must cover "
-            "`mailbox_size(granted_sets)`; the child process loop is "
-            "Python-managed (child bootstrap + _chip_process_loop). `child_pid` is that "
-            "forked child, used to detect an exit before mailbox completion."
-        )
-        .def(
-            "add_next_level_worker_at",
-            [](Worker &self, int32_t worker_id, uint64_t mailbox_ptr, uint64_t mailbox_bytes, int child_pid,
-               uint32_t granted_sets) {
-                self.add_next_level_worker(
-                    worker_id, reinterpret_cast<void *>(mailbox_ptr), static_cast<size_t>(mailbox_bytes), child_pid,
-                    granted_sets
-                );
-            },
-            nb::arg("worker_id"), nb::arg("mailbox_ptr"), nb::arg("mailbox_bytes"), nb::arg("child_pid") = -1,
-            nb::arg("granted_sets") = 1, "Add a NEXT_LEVEL sub-worker with an explicit worker id."
-        )
         .def(
             "configure_pipeline_depth", &Worker::configure_pipeline_depth, nb::arg("depth"),
             nb::arg("pending_depth") = 0, nb::arg("launch_depth") = 1, nb::arg("initial_admission_depth") = 0,
@@ -590,98 +537,50 @@ inline void bind_worker(nb::module_ &m) {
             "successor's work off the device until its predecessor is terminal."
         )
         .def(
-            "add_sub_worker",
-            [](Worker &self, uint64_t mailbox_ptr, uint64_t mailbox_bytes, int child_pid) {
-                self.add_worker(
-                    WorkerType::SUB, reinterpret_cast<void *>(mailbox_ptr), static_cast<size_t>(mailbox_bytes),
-                    child_pid
-                );
-            },
-            nb::arg("mailbox_ptr"), nb::arg("mailbox_bytes"), nb::arg("child_pid") = -1,
-            "Add a SUB sub-worker. `mailbox_ptr` is the address of a MAP_SHARED region and "
-            "`mailbox_bytes` is how much of it the caller mapped, which must cover `mailbox_size(1)`; "
-            "the child process loop is "
-            "Python-managed (fork + _sub_worker_loop). `child_pid` is that "
-            "forked child, used to detect an exit before mailbox completion."
+            "add_mpi_sub_worker", &Worker::add_mpi_sub_worker, nb::arg("worker_id"), nb::arg("session_id"),
+            nb::arg("hub"), nb::arg("startup_timeout_s"), nb::arg("runtime_timeout_s"),
+            nb::call_guard<nb::gil_scoped_release>()
         )
         .def(
-            "malloc",
-            [](Worker &self, int worker_id, size_t size) {
-                return self.malloc(worker_id, size);
-            },
-            nb::arg("worker_id"), nb::arg("size"), nb::call_guard<nb::gil_scoped_release>(),
-            "Allocate device memory on next-level worker."
-        )
-        .def(
-            "free",
-            [](Worker &self, int worker_id, uint64_t ptr) {
-                self.free(worker_id, ptr);
-            },
-            nb::arg("worker_id"), nb::arg("ptr"), nb::call_guard<nb::gil_scoped_release>(),
-            "Free device memory on next-level worker."
-        )
-        .def(
-            "copy_to",
-            [](Worker &self, int worker_id, const BufferDescriptor &dst, const BufferDescriptor &src, uint64_t nbytes,
-               uint64_t dst_offset, uint64_t src_offset) {
-                self.copy_to(worker_id, dst, src, CopySpan{nbytes, dst_offset, src_offset});
-            },
-            nb::arg("worker_id"), nb::arg("dst"), nb::arg("src"), nb::arg("nbytes"), nb::arg("dst_offset") = 0,
-            nb::arg("src_offset") = 0, nb::call_guard<nb::gil_scoped_release>(),
-            "H2D copy: `nbytes` from `src_offset` in host `src` into `dst_offset` in device `dst`, both "
-            "named by descriptor. The child resolves each through its ImportRegistry and applies the "
-            "offset itself, so neither end is an address minted in this process."
-        )
-        .def(
-            "copy_from",
-            [](Worker &self, int worker_id, const BufferDescriptor &dst, const BufferDescriptor &src, uint64_t nbytes,
-               uint64_t dst_offset, uint64_t src_offset) {
-                self.copy_from(worker_id, dst, src, CopySpan{nbytes, dst_offset, src_offset});
-            },
-            nb::arg("worker_id"), nb::arg("dst"), nb::arg("src"), nb::arg("nbytes"), nb::arg("dst_offset") = 0,
-            nb::arg("src_offset") = 0, nb::call_guard<nb::gil_scoped_release>(),
-            "D2H copy: `nbytes` from `src_offset` in device `src` into `dst_offset` in host `dst`, both "
-            "named by descriptor."
-        )
-        .def(
-            "add_remote_l3_socket",
-            [](Worker &self, int32_t worker_id, uint64_t session_id, const std::string &transport_name,
-               const std::string &host, uint16_t port, const std::string &health_host, uint16_t health_port,
-               double attach_timeout_s, double runtime_timeout_s) {
+            "remote_register_sub",
+            [](Worker &self, int32_t worker_id, nb::object digest, nb::bytes blob) {
+                const std::string identity = bytes_from_digest_arg(digest);
+                std::vector<uint8_t> payload(identity.begin(), identity.end());
+                const auto *data = reinterpret_cast<const uint8_t *>(blob.c_str());
+                payload.insert(payload.end(), data, data + blob.size());
                 nb::gil_scoped_release release;
-                self.add_remote_l3_socket(
-                    worker_id, session_id, transport_name, host, port, health_host, health_port, attach_timeout_s,
-                    runtime_timeout_s
-                );
+                self.control_sub(worker_id, remote_l3::ControlName::REGISTER_SUB_CALLABLE, payload);
             },
-            nb::arg("worker_id"), nb::arg("session_id"), nb::arg("transport_name"), nb::arg("host"), nb::arg("port"),
-            nb::arg("health_host"), nb::arg("health_port"), nb::arg("attach_timeout_s") = 30.0,
-            nb::arg("runtime_timeout_s") = 30.0, "Register a REMOTE_L3 endpoint after the session reports HELLO READY."
+            nb::arg("worker_id"), nb::arg("digest"), nb::arg("blob")
         )
         .def(
-            "add_mpi_group_mailbox",
-            [](Worker &self, const std::vector<int32_t> &worker_ids, const std::vector<uint64_t> &session_ids,
-               uint64_t mailbox_ptr, size_t mailbox_bytes, int mpirun_pid, double runtime_timeout_s) {
+            "remote_unregister_sub",
+            [](Worker &self, int32_t worker_id, nb::object digest) {
+                const std::string identity = bytes_from_digest_arg(digest);
+                std::vector<uint8_t> payload(identity.begin(), identity.end());
                 nb::gil_scoped_release release;
-                self.add_mpi_group_mailbox(
-                    worker_ids, session_ids, reinterpret_cast<void *>(mailbox_ptr), mailbox_bytes, mpirun_pid,
-                    runtime_timeout_s
-                );
+                self.control_sub(worker_id, remote_l3::ControlName::UNREGISTER_SUB_CALLABLE, payload);
             },
-            nb::arg("worker_ids"), nb::arg("session_ids"), nb::arg("mailbox_ptr"), nb::arg("mailbox_bytes"),
-            nb::arg("mpirun_pid"), nb::arg("runtime_timeout_s") = 30.0,
-            "Register one shared-memory MPI group endpoint for each worker id."
+            nb::arg("worker_id"), nb::arg("digest")
         )
         .def(
             "add_remote_l3_mpi",
             [](Worker &self, int32_t worker_id, uint64_t session_id, const std::string &transport_name,
-               const std::shared_ptr<MpiDirectTransportHub> &hub, double attach_timeout_s, double runtime_timeout_s) {
-                nb::gil_scoped_release release;
-                self.add_remote_l3_mpi(worker_id, session_id, transport_name, hub, attach_timeout_s, runtime_timeout_s);
+               const std::shared_ptr<MpiDirectTransportHub> &hub, double attach_timeout_s, double runtime_timeout_s,
+               int32_t remote_worker_level) {
+                remote_l3::HelloPayload hello;
+                {
+                    nb::gil_scoped_release release;
+                    hello = self.add_remote_l3_mpi(
+                        worker_id, session_id, transport_name, hub, attach_timeout_s, runtime_timeout_s,
+                        remote_worker_level
+                    );
+                }
+                return nb::make_tuple(hello.feature_flags, hello.pipeline_depth, hello.resource_sets);
             },
             nb::arg("worker_id"), nb::arg("session_id"), nb::arg("transport_name"), nb::arg("hub"),
-            nb::arg("attach_timeout_s") = 30.0, nb::arg("runtime_timeout_s") = 30.0,
-            "Register a directed MPI-backed REMOTE_L3 endpoint after HELLO READY."
+            nb::arg("attach_timeout_s") = 30.0, nb::arg("runtime_timeout_s") = 30.0, nb::arg("remote_worker_level") = 3,
+            "Register a directed MPI-backed L2 or L3 endpoint after HELLO READY."
         )
 
         // Python lifecycle admission and init-owner affinity are enforced by
@@ -695,11 +594,7 @@ inline void bind_worker(nb::module_ &m) {
             "Return the Orchestrator handle (lifetime tied to this Worker)."
         )
 
-        // --- Mailbox control plane (parent side) ---
-        // These hold the per-WorkerThread mailbox_mu_ inside C++, so they
-        // serialize against task-frame publication without any Python-side lock.
-        // Release the GIL during the spin-poll wait so other Python threads
-        // (e.g. a concurrent Worker.run) can keep running.
+        // Directed MPI controls wait for rank acknowledgements without holding the GIL.
         .def(
             "control_prepare",
             [](Worker &self, int worker_id, nb::object digest) {
@@ -708,35 +603,6 @@ inline void bind_worker(nb::module_ &m) {
                 self.control_prepare(worker_id, reinterpret_cast<const uint8_t *>(digest_bytes.data()));
             },
             nb::arg("worker_id"), nb::arg("digest"), "Prewarm a NEXT_LEVEL child by callable digest."
-        )
-        .def(
-            "broadcast_register_all",
-            [](Worker &self, uint64_t blob_ptr, uint64_t blob_size, nb::object digest) {
-                std::string digest_bytes = bytes_from_digest_arg(digest);
-                nb::gil_scoped_release release;
-                return self.broadcast_register_all(
-                    blob_ptr, blob_size, reinterpret_cast<const uint8_t *>(digest_bytes.data())
-                );
-            },
-            nb::arg("blob_ptr"), nb::arg("blob_size"), nb::arg("digest"),
-            "Stage `blob_size` bytes from `blob_ptr` into a POSIX shm and broadcast "
-            "CTRL_REGISTER to every NEXT_LEVEL child in parallel. Returns per-child status."
-        )
-        .def(
-            "control_digest_only",
-            [](Worker &self, WorkerType worker_type, int worker_id, uint64_t sub_cmd, nb::object digest,
-               nb::object timeout_s) {
-                std::string digest_bytes = bytes_from_digest_arg(digest);
-                double timeout_val = timeout_s.is_none() ? -1.0 : nb::cast<double>(timeout_s);
-                nb::gil_scoped_release release;
-                return self.control_digest_only(
-                    worker_type, worker_id, sub_cmd, reinterpret_cast<const uint8_t *>(digest_bytes.data()), timeout_val
-                );
-            },
-            nb::arg("worker_type"), nb::arg("worker_id"), nb::arg("sub_cmd"), nb::arg("digest"),
-            nb::arg("timeout_s") = nb::none(),
-            "Drive one selected worker through a digest-only CONTROL_REQUEST. "
-            "Used by registration cleanup after partial broadcast failures."
         )
         .def(
             "remote_prepare_register",
@@ -939,8 +805,8 @@ inline void bind_worker(nb::module_ &m) {
             nb::arg("import_id"), "Release an imported remote buffer mapping."
         )
         .def(
-            "remote_domain_control",
-            [](Worker &self, int worker_id, uint32_t control_name, nb::bytes command, bool group_target) {
+            "remote_resource_control",
+            [](Worker &self, int worker_id, uint32_t control_name, nb::bytes command) {
                 std::vector<uint8_t> command_bytes(
                     reinterpret_cast<const uint8_t *>(command.c_str()),
                     reinterpret_cast<const uint8_t *>(command.c_str()) + command.size()
@@ -948,337 +814,19 @@ inline void bind_worker(nb::module_ &m) {
                 std::vector<uint8_t> result;
                 {
                     nb::gil_scoped_release release;
-                    result = self.remote_domain_control(
-                        worker_id, static_cast<remote_l3::ControlName>(control_name), command_bytes, group_target
+                    result = self.remote_resource_control(
+                        worker_id, static_cast<remote_l3::ControlName>(control_name), command_bytes
                     );
                 }
                 return nb::bytes(reinterpret_cast<const char *>(result.data()), result.size());
             },
-            nb::arg("worker_id"), nb::arg("control_name"), nb::arg("command"), nb::arg("group_target") = false,
-            "Send one Global CommDomain control to a remote L3 endpoint. With group_target, a "
-            "group-capable transport delivers the control to every rank of the worker's group."
-        )
-        .def(
-            "broadcast_unregister_all",
-            [](Worker &self, nb::object digest) {
-                std::string digest_bytes = bytes_from_digest_arg(digest);
-                nb::gil_scoped_release release;
-                return self.broadcast_unregister_all(reinterpret_cast<const uint8_t *>(digest_bytes.data()));
-            },
-            nb::arg("digest"),
-            "Best-effort broadcast of CTRL_UNREGISTER to every NEXT_LEVEL child in parallel. "
-            "Returns a list of per-child error strings (empty on full success)."
-        )
-        .def(
-            "broadcast_control_all",
-            [](Worker &self, WorkerType worker_type, uint64_t sub_cmd, nb::object payload, nb::object digest,
-               nb::object timeout_s) {
-                std::string payload_bytes;
-                const void *payload_ptr = nullptr;
-                size_t payload_size = 0;
-                if (!payload.is_none()) {
-                    payload_bytes = buffer_to_string(payload, "payload");
-                    payload_ptr = payload_bytes.data();
-                    payload_size = payload_bytes.size();
-                }
-                std::string digest_bytes;
-                const uint8_t *digest_ptr = nullptr;
-                if (!digest.is_none()) {
-                    digest_bytes = bytes_from_digest_arg(digest);
-                    digest_ptr = reinterpret_cast<const uint8_t *>(digest_bytes.data());
-                }
-                double timeout_val = timeout_s.is_none() ? -1.0 : nb::cast<double>(timeout_s);
-                nb::gil_scoped_release release;
-                return self.broadcast_control_all(
-                    worker_type, sub_cmd, payload_ptr, payload_size, digest_ptr, timeout_val
-                );
-            },
-            nb::arg("worker_type"), nb::arg("sub_cmd"), nb::arg("payload") = nb::none(), nb::arg("digest") = nb::none(),
-            nb::arg("timeout_s") = nb::none(),
-            "Broadcast an arbitrary CONTROL_REQUEST to the selected worker pool. "
-            "If payload is a Python buffer, C++ stages it in POSIX shm and writes the shm name "
-            "into the mailbox. Returns per-child ControlResult entries."
-        )
-        .def(
-            "check_control_payloads_retired", &Worker::check_control_payloads_retired,
-            nb::call_guard<nb::gil_scoped_release>()
-        )
-        .def(
-            "control_payload",
-            [](Worker &self, WorkerType worker_type, int worker_id, uint64_t sub_cmd, nb::object payload,
-               nb::object timeout_s, bool retiring) {
-                std::string payload_bytes = buffer_to_string(payload, "payload");
-                double timeout_val = timeout_s.is_none() ? -1.0 : nb::cast<double>(timeout_s);
-                std::vector<uint8_t> result;
-                {
-                    nb::gil_scoped_release release;
-                    result = self.control_payload(
-                        worker_type, worker_id, sub_cmd, payload_bytes.data(), payload_bytes.size(), timeout_val,
-                        retiring
-                    );
-                }
-                return nb::bytes(reinterpret_cast<const char *>(result.data()), result.size());
-            },
-            nb::arg("worker_type"), nb::arg("worker_id"), nb::arg("sub_cmd"), nb::arg("payload"),
-            nb::arg("timeout_s") = nb::none(), nb::arg("retiring") = false,
-            "Drive one local worker control with a mutable staged payload and return its final bytes."
-        )
-        .def(
-            "control_alloc_domain", &Worker::control_alloc_domain, nb::arg("worker_id"), nb::arg("request_shm_name"),
-            nb::arg("reply_shm_name"), nb::call_guard<nb::gil_scoped_release>(),
-            "Drive one NEXT_LEVEL chip child through CTRL_ALLOC_DOMAIN.  Holds mailbox_mu_ "
-            "so it serialises with task dispatch on the same mailbox.  Caller fans out to all "
-            "participating chips in parallel (one Python thread per chip)."
-        )
-        .def(
-            "control_release_domain", &Worker::control_release_domain, nb::arg("worker_id"),
-            nb::arg("request_shm_name"), nb::call_guard<nb::gil_scoped_release>(),
-            "Drive one NEXT_LEVEL chip child through CTRL_RELEASE_DOMAIN.  Same serialisation "
-            "semantics as control_alloc_domain."
-        )
-        .def(
-            "control_comm_init", &Worker::control_comm_init, nb::arg("worker_id"), nb::arg("request_shm_name"),
-            nb::call_guard<nb::gil_scoped_release>(),
-            "Drive one NEXT_LEVEL chip child through CTRL_COMM_INIT (lazy base comm init)."
+            nb::arg("worker_id"), nb::arg("control_name"), nb::arg("command"),
+            "Send one Global CommDomain control to a remote L3 endpoint. The worker id selects the executor."
         );
 
     m.attr("DEFAULT_HEAP_RING_SIZE") = static_cast<uint64_t>(DEFAULT_HEAP_RING_SIZE);
-    m.attr("MAILBOX_SIZE") = static_cast<uint64_t>(MAILBOX_SIZE);
-    m.attr("MAILBOX_REQUEST_FRAMES") = static_cast<uint64_t>(MAILBOX_REQUEST_FRAMES);
-    // Every run-state entry field's real offset, taken with offsetof rather than
-    // recomputed. The Python child reads and writes these words in the parent's
-    // address space, so a field it places differently is a silently misdirected
-    // store in a live process — not something any compiler can catch.
-    nb::dict entry_offsets;
-    entry_offsets["state"] = static_cast<uint64_t>(offsetof(MailboxRunEntry, state));
-    entry_offsets["error"] = static_cast<uint64_t>(offsetof(MailboxRunEntry, error));
-    entry_offsets["accepted"] = static_cast<uint64_t>(offsetof(MailboxRunEntry, accepted));
-    entry_offsets["preparation_disposition"] =
-        static_cast<uint64_t>(offsetof(MailboxRunEntry, preparation_disposition));
-    entry_offsets["entry_generation"] = static_cast<uint64_t>(offsetof(MailboxRunEntry, entry_generation));
-    entry_offsets["frame_consumed_generation"] =
-        static_cast<uint64_t>(offsetof(MailboxRunEntry, frame_consumed_generation));
-    entry_offsets["run_epoch"] = static_cast<uint64_t>(offsetof(MailboxRunEntry, run_epoch));
-    entry_offsets["protocol"] = static_cast<uint64_t>(offsetof(MailboxRunEntry, protocol));
-    entry_offsets["run_id"] = static_cast<uint64_t>(offsetof(MailboxRunEntry, run_id));
-    entry_offsets["slot_id"] = static_cast<uint64_t>(offsetof(MailboxRunEntry, slot_id));
-    entry_offsets["generation"] = static_cast<uint64_t>(offsetof(MailboxRunEntry, generation));
-    entry_offsets["dispatch_id"] = static_cast<uint64_t>(offsetof(MailboxRunEntry, dispatch_id));
-    entry_offsets["task_slot"] = static_cast<uint64_t>(offsetof(MailboxRunEntry, task_slot));
-    entry_offsets["group_index"] = static_cast<uint64_t>(offsetof(MailboxRunEntry, group_index));
-    entry_offsets["group_size"] = static_cast<uint64_t>(offsetof(MailboxRunEntry, group_size));
-    entry_offsets["error_text"] = static_cast<uint64_t>(offsetof(MailboxRunEntry, error_text));
-    entry_offsets["admissible_run_resource_sets"] =
-        static_cast<uint64_t>(offsetof(MailboxRunEntry, admissible_run_resource_sets));
-    entry_offsets["observation_requested"] = static_cast<uint64_t>(offsetof(MailboxRunEntry, observation_requested));
-    entry_offsets["peer_cancel_requested"] = static_cast<uint64_t>(offsetof(MailboxRunEntry, peer_cancel_requested));
-    m.attr("MAILBOX_RUN_ENTRY_OFFSETS") = entry_offsets;
-    nb::dict frame_offsets;
-    frame_offsets["entry_index"] = static_cast<int64_t>(MAILBOX_OFF_FRAME_ENTRY_INDEX);
-    frame_offsets["entry_generation"] = static_cast<int64_t>(MAILBOX_OFF_FRAME_ENTRY_GENERATION);
-    frame_offsets["frame_generation"] = static_cast<int64_t>(MAILBOX_OFF_FRAME_GENERATION);
-    m.attr("MAILBOX_REQUEST_FRAME_OFFSETS") = frame_offsets;
-    m.attr("MAILBOX_RUN_ENTRY_STRIDE") = static_cast<uint64_t>(MAILBOX_RUN_ENTRY_STRIDE);
-    m.attr("MAILBOX_RUN_ENTRY_TABLE_OFFSET") = static_cast<uint64_t>(MAILBOX_RUN_ENTRY_TABLE_OFFSET);
-    m.def(
-        "mailbox_run_entry_count",
-        [](uint64_t granted_sets) {
-            return static_cast<uint64_t>(mailbox_run_entry_count(granted_sets));
-        },
-        nb::arg("granted_sets"),
-        "Run-state entries one endpoint holds for this grant: one per run it may hold, plus the "
-        "hand-offs in flight."
-    );
-    m.def(
-        "mailbox_size",
-        [](uint64_t granted_sets) {
-            // `size_t` throughout, and bounded here by the same cap the
-            // registration applies, read from the same place — so the facade
-            // cannot size a region for a grant the registration will refuse.
-            const uint64_t bytes = static_cast<uint64_t>(mailbox_size_for_grant(granted_sets));
-            if (bytes == 0) {
-                throw std::invalid_argument(
-                    "mailbox_size: a run-resource grant of " + std::to_string(granted_sets) +
-                    " is outside the admitted range [1, " + std::to_string(MAILBOX_MAX_GRANTED_SETS) + "]"
-                );
-            }
-            return bytes;
-        },
-        nb::arg("granted_sets"),
-        "Bytes one endpoint's mailbox occupies for this grant: one control frame, the request "
-        "frames, and one run-state entry per run it may hold plus the hand-offs in flight. The "
-        "facade that creates the shared-memory region sizes it through this, so both ends derive "
-        "the size from the same place. A grant outside the admitted range is refused rather than "
-        "sized."
-    );
-    m.attr("MAILBOX_FRAME_SIZE") = static_cast<int>(MAILBOX_FRAME_SIZE);
-    m.attr("MAILBOX_OFF_ERROR_MSG") = static_cast<int>(MAILBOX_OFF_ERROR_MSG);
-    m.attr("MAILBOX_ERROR_MSG_SIZE") = static_cast<int>(MAILBOX_ERROR_MSG_SIZE);
-    // The MailboxState values as the C++ side defines them, keyed by
-    // enumerator name. They are a cross-process wire contract: the word at
-    // MAILBOX_OFF_STATE is written by a parent and read by its forked child,
-    // so a Python constant that disagrees with this table is a protocol
-    // mismatch between two live processes, not a compile error. simpler.worker
-    // declares its own constants for use in hot paths and checks them against
-    // this table at import.
-    nb::dict mailbox_states;
-    mailbox_states["IDLE"] = static_cast<int32_t>(MailboxState::IDLE);
-    mailbox_states["TASK_READY"] = static_cast<int32_t>(MailboxState::TASK_READY);
-    mailbox_states["TASK_DONE"] = static_cast<int32_t>(MailboxState::TASK_DONE);
-    mailbox_states["SHUTDOWN"] = static_cast<int32_t>(MailboxState::SHUTDOWN);
-    mailbox_states["CONTROL_REQUEST"] = static_cast<int32_t>(MailboxState::CONTROL_REQUEST);
-    mailbox_states["CONTROL_DONE"] = static_cast<int32_t>(MailboxState::CONTROL_DONE);
-    mailbox_states["INIT_READY"] = static_cast<int32_t>(MailboxState::INIT_READY);
-    mailbox_states["INIT_FAILED"] = static_cast<int32_t>(MailboxState::INIT_FAILED);
-    mailbox_states["FRAME_STAGED"] = static_cast<int32_t>(MailboxState::FRAME_STAGED);
-    mailbox_states["TASK_LAUNCHED"] = static_cast<int32_t>(MailboxState::TASK_LAUNCHED);
-    mailbox_states["TASK_ENDED"] = static_cast<int32_t>(MailboxState::TASK_ENDED);
-    mailbox_states["TASK_FAILED"] = static_cast<int32_t>(MailboxState::TASK_FAILED);
-    mailbox_states["ACTIVATE"] = static_cast<int32_t>(MailboxState::ACTIVATE);
-    mailbox_states["PREPARE_READY"] = static_cast<int32_t>(MailboxState::PREPARE_READY);
-    m.attr("MAILBOX_STATE_VALUES") = mailbox_states;
-    nb::dict mailbox_dispositions;
-    mailbox_dispositions["NONE"] = static_cast<int32_t>(MailboxPreparationDisposition::NONE);
-    mailbox_dispositions["VALIDATED_ONLY"] = static_cast<int32_t>(MailboxPreparationDisposition::VALIDATED_ONLY);
-    mailbox_dispositions["NATIVE_PREPARED"] = static_cast<int32_t>(MailboxPreparationDisposition::NATIVE_PREPARED);
-    m.attr("MAILBOX_PREPARATION_DISPOSITION_VALUES") = mailbox_dispositions;
-    // The teardown record's placement and size, so the Python producer and
-    // consumer cannot drift from the C++ trailer layout.
-    m.attr("MAILBOX_OFF_TEARDOWN_REPORT") = static_cast<int>(MAILBOX_OFF_TEARDOWN_REPORT);
     m.attr("SIMPLER_TEARDOWN_REPORT_BYTES") = static_cast<int>(SIMPLER_TEARDOWN_REPORT_BYTES);
     m.attr("TEARDOWN_REPORT_SCHEMA") = static_cast<int>(TEARDOWN_REPORT_SCHEMA);
-    m.attr("MAILBOX_ARGS_CAPACITY") = static_cast<int>(MAILBOX_ARGS_CAPACITY);
-    m.attr("MAILBOX_TASK_PROTOCOL_VERSION") = static_cast<uint32_t>(MAILBOX_TASK_PROTOCOL_VERSION);
     m.attr("MAX_RING_DEPTH") = static_cast<int32_t>(MAX_RING_DEPTH);
     m.attr("MAX_SCOPE_DEPTH") = static_cast<int32_t>(MAX_SCOPE_DEPTH);
-
-    // Private mailbox acquire/release helpers — only for simpler.worker. The
-    // underscore prefix keeps them out of the public surface; they do not
-    // appear in task_interface.__all__.
-    m.def(
-        "_mailbox_load_i32",
-        [](uint64_t addr) -> int32_t {
-            return mailbox_load_i32(addr);
-        },
-        nb::arg("addr"), "Acquire-load a 32-bit mailbox word at `addr`."
-    );
-    m.def(
-        "_mailbox_store_i32",
-        [](uint64_t addr, int32_t value) {
-            mailbox_store_i32(addr, value);
-        },
-        nb::arg("addr"), nb::arg("value"), "Release-store a 32-bit mailbox word at `addr`."
-    );
-    m.def(
-        "_mailbox_load_u64",
-        [](uint64_t addr) -> uint64_t {
-            return mailbox_load_u64(addr);
-        },
-        nb::arg("addr"), "Acquire-load a 64-bit mailbox word at `addr`."
-    );
-    m.def(
-        "_mailbox_store_u64",
-        [](uint64_t addr, uint64_t value) {
-            mailbox_store_u64(addr, value);
-        },
-        nb::arg("addr"), nb::arg("value"), "Release-store a 64-bit mailbox word at `addr`."
-    );
-    m.def(
-        "_mailbox_wait_i32",
-        [](uint64_t addr, int32_t expected, double timeout_s) {
-            nb::gil_scoped_release release;
-            mpi_group_mailbox::wait_word(reinterpret_cast<int32_t *>(addr), expected, timeout_s);
-        },
-        nb::arg("addr"), nb::arg("expected"), nb::arg("timeout_s"),
-        "Block (GIL released) until the mailbox word at `addr` differs from `expected`, a peer "
-        "wakes the word, or `timeout_s` elapses. May return spuriously; callers re-check the word."
-    );
-    m.def(
-        "_mailbox_wait_i32_result_for_test",
-        [](uint64_t addr, int32_t expected, double timeout_s) {
-            nb::gil_scoped_release release;
-            switch (mpi_group_mailbox::wait_word(reinterpret_cast<int32_t *>(addr), expected, timeout_s)) {
-            case mpi_group_mailbox::WaitWordResult::NO_WAIT:
-                return std::string("no_wait");
-            case mpi_group_mailbox::WaitWordResult::VALUE_MISMATCH:
-                return std::string("value_mismatch");
-            case mpi_group_mailbox::WaitWordResult::WOKEN:
-                return std::string("woken");
-            case mpi_group_mailbox::WaitWordResult::TIMED_OUT:
-                return std::string("timed_out");
-            case mpi_group_mailbox::WaitWordResult::INTERRUPTED:
-                return std::string("interrupted");
-            case mpi_group_mailbox::WaitWordResult::ERROR:
-                return std::string("error");
-            }
-            return std::string("error");
-        },
-        nb::arg("addr"), nb::arg("expected"), nb::arg("timeout_s"),
-        "Return why a mailbox-word wait ended, for deterministic timeout tests."
-    );
-    m.def(
-        "_mpi_mailbox_layout",
-        []() {
-            using namespace mpi_group_mailbox;
-            nb::dict layout;
-            layout["MAGIC"] = nb::bytes(reinterpret_cast<const char *>(MAGIC), sizeof(MAGIC));
-            layout["HEADER_BYTES"] = HEADER_BYTES;
-            layout["PAYLOAD_BYTES"] = PAYLOAD_BYTES;
-            layout["ERROR_BYTES"] = ERROR_BYTES;
-            layout["REQUEST_OFFSET"] = REQUEST_OFFSET;
-            layout["RESPONSE_OFFSET"] = RESPONSE_OFFSET;
-            layout["ERROR_OFFSET"] = ERROR_OFFSET;
-            layout["MAILBOX_BYTES"] = MAILBOX_BYTES;
-            layout["OFF_MAGIC"] = OFF_MAGIC;
-            layout["OFF_HEADER_BYTES"] = OFF_HEADER_BYTES;
-            layout["OFF_MAILBOX_BYTES"] = OFF_MAILBOX_BYTES;
-            layout["OFF_WORLD_SIZE"] = OFF_WORLD_SIZE;
-            layout["OFF_GROUP_STATE"] = OFF_GROUP_STATE;
-            layout["OFF_REQUEST_STATE"] = OFF_REQUEST_STATE;
-            layout["OFF_SEQUENCE_ID"] = OFF_SEQUENCE_ID;
-            layout["OFF_OPCODE"] = OFF_OPCODE;
-            layout["OFF_TARGET"] = OFF_TARGET;
-            layout["OFF_TARGET_RANK"] = OFF_TARGET_RANK;
-            layout["OFF_REQUEST_COUNT"] = OFF_REQUEST_COUNT;
-            layout["OFF_REQUEST_BYTES"] = OFF_REQUEST_BYTES;
-            layout["OFF_RESPONSE_COUNT"] = OFF_RESPONSE_COUNT;
-            layout["OFF_RESPONSE_BYTES"] = OFF_RESPONSE_BYTES;
-            layout["OFF_ERROR_BYTES"] = OFF_ERROR_BYTES;
-            layout["RESERVED_OFFSET"] = RESERVED_OFFSET;
-            layout["GROUP_STATE_INITIALIZING"] = static_cast<int32_t>(GroupState::INITIALIZING);
-            layout["GROUP_STATE_READY"] = static_cast<int32_t>(GroupState::READY);
-            layout["GROUP_STATE_TERMINAL"] = static_cast<int32_t>(GroupState::TERMINAL);
-            layout["GROUP_STATE_CLOSED"] = static_cast<int32_t>(GroupState::CLOSED);
-            layout["REQUEST_STATE_IDLE"] = static_cast<int32_t>(RequestState::IDLE);
-            layout["REQUEST_STATE_REQUEST_READY"] = static_cast<int32_t>(RequestState::REQUEST_READY);
-            layout["REQUEST_STATE_TASK_ACCEPTED"] = static_cast<int32_t>(RequestState::TASK_ACCEPTED);
-            layout["REQUEST_STATE_TASK_DONE"] = static_cast<int32_t>(RequestState::TASK_DONE);
-            layout["REQUEST_STATE_TASK_FAILED"] = static_cast<int32_t>(RequestState::TASK_FAILED);
-            layout["REQUEST_STATE_SHUTDOWN_READY"] = static_cast<int32_t>(RequestState::SHUTDOWN_READY);
-            layout["REQUEST_STATE_SHUTDOWN_DONE"] = static_cast<int32_t>(RequestState::SHUTDOWN_DONE);
-            layout["OPCODE_TASK"] = static_cast<uint32_t>(Opcode::TASK);
-            layout["OPCODE_CONTROL"] = static_cast<uint32_t>(Opcode::CONTROL);
-            layout["OPCODE_PING"] = static_cast<uint32_t>(Opcode::PING);
-            layout["OPCODE_SHUTDOWN"] = static_cast<uint32_t>(Opcode::SHUTDOWN);
-            layout["TARGET_GROUP"] = static_cast<uint32_t>(Target::GROUP);
-            layout["TARGET_RANK"] = static_cast<uint32_t>(Target::RANK);
-            layout["TARGET_PER_RANK"] = static_cast<uint32_t>(Target::PER_RANK);
-            return layout;
-        },
-        "The MPI group mailbox wire layout as declared by mpi_group_mailbox.h, keyed by constant "
-        "name. Backs the Python/C++ layout-agreement test."
-    );
-    m.def(
-        "_read_control_copy_request",
-        [](uint64_t frame_addr) {
-            ControlCopyRequest request = read_control_copy_request(reinterpret_cast<const char *>(frame_addr));
-            return nb::make_tuple(
-                request.dst, request.src, request.span.nbytes, request.span.dst_offset, request.span.src_offset
-            );
-        },
-        nb::arg("frame_addr"),
-        "Decode the CTRL_COPY_TO / CTRL_COPY_FROM payload on the control frame at `frame_addr` into "
-        "`(dst_descriptor, src_descriptor, nbytes, dst_offset, src_offset)`. Both descriptors are "
-        "validated on the way out, and each offset+length is bounded against the backing it arrived with."
-    );
 }
