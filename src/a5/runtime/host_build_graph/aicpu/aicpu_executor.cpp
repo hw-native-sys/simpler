@@ -407,14 +407,11 @@ int32_t AicpuExecutor::run(Runtime *runtime) {
         // the run owed. A partition that could not retire its cores returns
         // that failure and still arrives here.
         const bool cores_retired = aicore_lifecycle_.cores_retired();
+        const int32_t header_status = snapshot_run_terminal(runtime, cores_retired);
         (void)aicore_lifecycle_.settle_run_diagnostics(
-            runtime, run_status_.load(std::memory_order_acquire) == 0 && args_dump_services_stopped()
+            runtime,
+            header_status == 0 && run_status_.load(std::memory_order_acquire) == 0 && args_dump_services_stopped()
         );
-        // The record is published either way — a run the host cannot read a
-        // verdict for is worse than one that reports a failure — but a run
-        // whose cores did not prove retirement did not finish the audited path,
-        // so it cannot be published as Ok.
-        snapshot_run_terminal(runtime, cores_retired);
         if (cores_retired) {
             AicoreWorkWindow work_window{};
             if (aicore_lifecycle_.retired_work_window(work_window, true)) {
@@ -436,18 +433,13 @@ int32_t AicpuExecutor::run(Runtime *runtime) {
     return run_rc;
 }
 
-void AicpuExecutor::snapshot_run_terminal(Runtime *runtime, bool cores_retired) {
+int32_t AicpuExecutor::snapshot_run_terminal(Runtime *runtime, bool cores_retired) {
     // The shared header outranks a participant's own return: the supervisor
     // latches the AICore scheduler's error there, and a peer thread that only
     // waited on the shutdown barrier returns zero for the same run.
     //
-    // The header is settled here rather than read as the supervisor left it.
-    // The supervisor's last look at `scheduler_error` precedes the AICore's
-    // exit wait, whose own watchdog can claim that error and then acknowledge
-    // exit normally — leaving the shutdown successful, every participant's rc
-    // zero, and the error carried by nothing. This is the boundary where every
-    // participant has finished its shutdown partition, so one settle covers
-    // every core.
+    // A lane can report an error after publishing its final completion.
+    // After the shutdown partitions arrive, one settle covers every lane.
     const int32_t header_status = settle_run_error(runtime);
     // The header is one cache line a core may still be writing when retirement
     // was not proved, so what it returns cannot make such a run Ok. It can
@@ -456,6 +448,7 @@ void AicpuExecutor::snapshot_run_terminal(Runtime *runtime, bool cores_retired) 
     // read stays and only the verdict is withheld.
     const bool normal_path = cores_retired && normal_path_claims_.load(std::memory_order_acquire) == aicpu_thread_num_;
     terminal_publisher_.take(run_terminal_select(normal_path, header_status, terminal_), nullptr, 0);
+    return header_status;
 }
 
 void AicpuExecutor::handoff_run_terminal() {

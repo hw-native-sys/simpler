@@ -100,9 +100,10 @@ calendar_args_dump_boundary(const LaneConfig &cfg, uint32_t task_ref, ArgsDumpSt
 
     const uint64_t timeout = cfg.control->scheduler_timeout_cycles;
     uint64_t progress_cycles = get_sys_cnt_aicore();
+    uint64_t last_exit_poll = 0;
     uint64_t last_arg = 0;
     uint64_t last_bytes = 0;
-    while (!percounter_should_stop(cfg)) {
+    while (!percounter_exit_signalled(cfg, last_exit_poll)) {
         if (before && scheduler_args_dump_can_execute(task)) return true;
         const uint64_t id = scheduler_args_dump_load(publisher_word);
         if (id != 0 && id <= image->worker_count) {

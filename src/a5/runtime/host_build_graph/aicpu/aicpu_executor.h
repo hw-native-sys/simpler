@@ -83,7 +83,7 @@ struct AicpuExecutor {
     // Decide this run's terminal record while the state it reads is still
     // valid. Runs inside the completion gate's finalizer, on the last
     // participant out.
-    void snapshot_run_terminal(Runtime *runtime, bool cores_retired);
+    int32_t snapshot_run_terminal(Runtime *runtime, bool cores_retired);
     // Commit the decided record. Runs on the thread that claims cleanup, after
     // teardown and before it returns from the kernel.
     void handoff_run_terminal();

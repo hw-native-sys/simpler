@@ -23,30 +23,33 @@ percounter_calendar_table(const __gm__ uint8_t *image, uint64_t bytes, uint32_t 
 template <typename Ready>
 inline __aicore__ bool percounter_calendar_wait(const LaneConfig &cfg, Ready ready, const uint32_t &retry_cycles = 0) {
     uint32_t pending = 0;
-    for (; !ready(); ++pending) {
-        // Check errors on the first miss. Sample the shared EXIT word only
-        // on a sustained wait; the row loop also checks it during ready work.
-        if (pending % PERCOUNTER_SPIN_CHECK_INTERVAL == 0 && percounter_should_stop(cfg, pending != 0)) {
+#if !defined(__CCE_AICORE__)
+    uint64_t last_exit_poll = 0;
+#endif
+    while (!ready()) {
+        ++pending;
+#if !defined(__CCE_AICORE__)
+        // Simulated cores are host threads, so EXIT must wake a blocked thread
+        // cooperatively. On-device execution has an operator watchdog.
+        if (percounter_exit_signalled(cfg, last_exit_poll)) {
             if constexpr (profile_compiled) {
-                if (cfg.scalar != nullptr) cfg.scalar->poll_loops += static_cast<uint64_t>(pending) + 1;
+                if (cfg.scalar != nullptr) cfg.scalar->poll_loops += pending;
             }
             return false;
         }
-#if defined(__CCE_AICORE__)
-        if (retry_cycles != 0 && pending >= 2) {
+#else
+        if (retry_cycles != 0 && pending > 2) {
             const uint64_t retry_start = get_sys_cnt_aicore();
             while (get_sys_cnt_aicore() - retry_start < retry_cycles) {}
         }
-#else
-        (void)retry_cycles;
 #endif
         SPIN_WAIT_HINT();
     }
+    (void)retry_cycles;
     if constexpr (profile_compiled) {
         if (cfg.scalar != nullptr) cfg.scalar->poll_loops += pending;
     }
-    // A wait can observe readiness before its next periodic EXIT check.
-    return pending == 0 || !percounter_exit_signalled(cfg);
+    return true;
 }
 
 inline __aicore__ uint32_t
@@ -370,22 +373,18 @@ inline __aicore__ bool percounter_calendar_wait_fused_fanin(
 
     if (count == 0) return percounter_calendar_wait_threshold(cfg, address, target, retry_cycles);
 
-    uint32_t task = 0;
-    uint32_t bit = 0;
-    if (count != 0) {
-        // Each original helper observes its own producer and defer descriptor.
-        const auto *member = waits + 1 + begin;
-        const uint64_t member_command = member->read_cmd;
-        const uint64_t member_target = member->target;
-        task = static_cast<uint32_t>(member_target >> 32);
-        const uint32_t bit_index = 24 + begin;
-        if (member_command != (address | CALENDAR_WAIT_DEFER) || task >= cfg.task_count ||
-            static_cast<uint32_t>(member_target) != ((bit_index << 24) | target)) {
-            percounter_fail(cfg, SchedulerGraphResult::INVALID_ARGUMENTS, task);
-            return false;
-        }
-        bit = uint32_t{1} << bit_index;
+    // Each original helper observes its own producer and defer descriptor.
+    const auto *member = waits + 1 + begin;
+    const uint64_t member_command = member->read_cmd;
+    const uint64_t member_target = member->target;
+    const uint32_t task = static_cast<uint32_t>(member_target >> 32);
+    const uint32_t bit_index = 24 + begin;
+    if (member_command != (address | CALENDAR_WAIT_DEFER) || task >= cfg.task_count ||
+        static_cast<uint32_t>(member_target) != ((bit_index << 24) | target)) {
+        percounter_fail(cfg, SchedulerGraphResult::INVALID_ARGUMENTS, task);
+        return false;
     }
+    const uint32_t bit = uint32_t{1} << bit_index;
 
     uint64_t cursor = 0;
     bool failed = false;
@@ -1028,13 +1027,12 @@ __attribute__((noinline, cold)) __aicore__ CalendarDispatchDecision percounter_d
         percounter_fail(cfg, SchedulerGraphResult::INVALID_ARGUMENTS, extra.task_id);
         return CalendarDispatchDecision::Stop;
     }
-    if (percounter_exit_signalled(cfg)) return CalendarDispatchDecision::Stop;
     return skip_kernel ? CalendarDispatchDecision::Skip : CalendarDispatchDecision::Run;
 }
 
 inline __aicore__ bool percounter_calendar_execute_range(
     const LaneConfig &cfg, const __gm__ uint8_t *image, uint64_t bytes, const __gm__ CalendarRange &range,
-    uint32_t sample_offset, uint32_t worker_row_begin, uint32_t range_index, uint32_t worker
+    uint32_t sample_offset, uint32_t range_index, uint32_t worker
 ) {
     const uint32_t row_count = range.row_count;
     const uint32_t binding_offset = range.binding_offset;
@@ -1089,11 +1087,6 @@ inline __aicore__ bool percounter_calendar_execute_range(
 
     const bool profile_tasks = cfg.profile != nullptr || cfg.profile_buffer != nullptr;
     for (uint32_t i = 0; i < row_count; ++i) {
-        const uint32_t worker_row = worker_row_begin + i;
-        // Dependency waits and the supervisor can detect errors during lane startup.
-        if ((worker_row % PERCOUNTER_SPIN_CHECK_INTERVAL) == 0 &&
-            (worker_row == 0 ? percounter_exit_signalled(cfg) : percounter_should_stop(cfg)))
-            return false;
         const uint64_t row_begin = percounter_task_event_clock(cfg);
         const auto *row = rows + i;
         const uint16_t flags = row->flags;
@@ -1226,7 +1219,6 @@ inline __aicore__ bool percounter_calendar_execute_range(
             const auto on_return = [&]() __aicore__ {
                 async_touched = percounter_ssbuf_load_field(touched) != 0;
                 if (!async_touched && !capture && measurement == nullptr && !sink) {
-                    // Ordinary completions leave EXIT sampling to calendar checkpoints.
                     publish_completion();
                     credited = true;
                 }
@@ -1235,8 +1227,6 @@ inline __aicore__ bool percounter_calendar_execute_range(
                     cfg, call, extra, entry, sample, measurement, profile_tasks, inputs_ordered, on_return
                 ))
                 return false;
-            // Rows that defer publication keep their EXIT poll after timing and PMU collection.
-            if (!credited && percounter_exit_signalled(cfg)) return false;
             if (async_touched) {
                 if (!percounter_calendar_seal(cfg, extra, sink, sample, entry, &deferred)) return false;
                 percounter_ssbuf_store_field(touched, uint32_t{0});
@@ -1324,14 +1314,11 @@ inline __aicore__ void percounter_calendar_loop(const LaneConfig &cfg, uint64_t 
         percounter_fail(cfg, SchedulerGraphResult::INVALID_ARGUMENTS);
         return;
     }
-    uint32_t worker_row_begin = 0;
     for (uint32_t i = begin; i < end; ++i) {
         if (!percounter_calendar_execute_range(
-                cfg, image, bytes, ranges[i], sample_indices != nullptr ? sample_indices[i] : 0, worker_row_begin, i,
-                worker
+                cfg, image, bytes, ranges[i], sample_indices != nullptr ? sample_indices[i] : 0, i, worker
             ))
             return;
-        worker_row_begin += ranges[i].row_count;
     }
     if (sample_indices == nullptr && cfg.pmu_reg_base == 0) return;
     // Diagnostic writes must reach GM before retirement, off the phase gates.
