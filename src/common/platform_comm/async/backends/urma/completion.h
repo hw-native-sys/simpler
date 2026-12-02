@@ -11,15 +11,14 @@
 
 #pragma once
 
+#include "platform_comm/async/backends/urma/cq_row.h"
 #include "platform_comm/async/completion_token.h"
 
 namespace simpler::comm::async::urma {
 
-inline constexpr uint32_t kCqeBytes = 64;
 inline constexpr uint32_t kMaxJettiesPerCore = 8;
 inline constexpr uint32_t kLayoutPerPeer = 0;
 inline constexpr uint32_t kLayoutSharedPool = 1;
-inline constexpr uint32_t kDoorbellMask = 0xFFFFFFu;
 inline constexpr uint32_t kInfoRows = 0;
 inline constexpr uint32_t kInfoRankCount = 4;
 inline constexpr uint32_t kInfoSq = 8;
@@ -36,12 +35,6 @@ inline constexpr uint32_t kCqDepth = 40;
 inline constexpr uint32_t kWqBytes = 64;
 inline constexpr uint32_t kWqTail = 16;
 inline constexpr uint32_t kWqDepth = 40;
-
-inline __aicore__ bool has_reached(uint32_t current, uint32_t target) {
-    return static_cast<int32_t>(current - target) >= 0;
-}
-
-inline __aicore__ bool is_power_of_two(uint32_t value) { return value != 0 && (value & (value - 1u)) == 0; }
 
 inline __aicore__ CompletionToken
 event_token(uint32_t queue_row, uint32_t target_bb, uint32_t target_cqe, uint64_t workspace) {
@@ -82,31 +75,10 @@ inline __aicore__ CompletionPollResult poll(const CompletionToken &token, Io &io
     const uint32_t cq_depth = io.load_u32(cq + kCqDepth);
     const uint64_t wq_tail_addr = io.load_u64(wq + kWqTail);
     const uint32_t wq_depth = io.load_u32(wq + kWqDepth);
-    if (cq_buf == 0 || cq_tail_addr == 0 || cq_db == 0 || wq_tail_addr == 0 || cqe_shift != 6 ||
-        !is_power_of_two(cq_depth) || !is_power_of_two(wq_depth) || cq_depth >= (1u << 31) || wq_depth >= (1u << 31)) {
-        return poll_failed(SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
-    }
-
-    const uint32_t completed_cqe = io.load_u32(cq_tail_addr);
-    const uint32_t completed_bb = io.load_u32(wq_tail_addr);
-    if (has_reached(completed_cqe, target_cqe)) {
-        return has_reached(completed_bb, target_bb) ? poll_ready() : poll_pending();
-    }
-    if (target_cqe - completed_cqe > cq_depth || target_bb - completed_bb > wq_depth) {
-        return poll_failed(SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
-    }
-
-    for (uint32_t sequence = completed_cqe; sequence != target_cqe; ++sequence) {
-        const uint64_t cqe = cq_buf + kCqeBytes * static_cast<uint64_t>(sequence & (cq_depth - 1u));
-        const uint32_t dw0 = io.load_u32(cqe);
-        const bool owner = ((dw0 >> 2) & 1u) != 0;
-        if (owner == (((sequence / cq_depth) & 1u) != 0)) return poll_pending();
-        if ((dw0 >> 16) != 0) return poll_failed(SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
-    }
-    io.store_u32(cq_tail_addr, target_cqe);
-    io.store_u32(cq_db, target_cqe & kDoorbellMask);
-    io.store_u32(wq_tail_addr, target_bb);
-    return poll_ready();
+    const auto state = poll_row<CompletionPollState>(
+        io, cq_buf, cq_tail_addr, cq_db, cqe_shift, cq_depth, wq_tail_addr, wq_depth, target_bb, target_cqe
+    );
+    return {state, state == CompletionPollState::FAILED ? SIMPLER_ERROR_ASYNC_COMPLETION_INVALID : SIMPLER_ERROR_NONE};
 }
 
 }  // namespace simpler::comm::async::urma

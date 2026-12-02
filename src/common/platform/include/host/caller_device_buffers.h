@@ -488,6 +488,16 @@ public:
         return true;
     }
 
+    /** A backend refusal before release drops the reservation and keeps all views revoked. */
+    bool defer_domain_release(uint64_t session, uint64_t allocation) {
+        std::scoped_lock lk(mu_);
+        if (domain_session_releases_.find(session) != domain_session_releases_.end()) return false;
+        const auto found = domain_owners_.find(std::make_pair(session, allocation));
+        if (found == domain_owners_.end() || found->second.state != DomainReleaseState::RELEASING) return false;
+        found->second.state = DomainReleaseState::REVOKED;
+        return true;
+    }
+
     /** Forget only an owner whose reserved platform release was confirmed successful. */
     bool finish_domain_release(uint64_t session, uint64_t allocation) {
         std::scoped_lock lk(mu_);
@@ -550,6 +560,21 @@ public:
             if (key.first == session) owner.state = DomainReleaseState::RELEASING;
         }
         domain_session_releases_.at(session) = DomainReleaseState::RELEASING;
+        return true;
+    }
+
+    /** A backend refusal before close drops the session reservation and keeps every view revoked. */
+    bool defer_domain_session_release(uint64_t session) {
+        std::scoped_lock lk(mu_);
+        const auto pending = domain_session_releases_.find(session);
+        if (pending == domain_session_releases_.end() || pending->second != DomainReleaseState::RELEASING) return false;
+        for (const auto &[key, owner] : domain_owners_) {
+            if (key.first == session && owner.state != DomainReleaseState::RELEASING) return false;
+        }
+        for (auto &[key, owner] : domain_owners_) {
+            if (key.first == session) owner.state = DomainReleaseState::REVOKED;
+        }
+        pending->second = DomainReleaseState::REVOKED;
         return true;
     }
 

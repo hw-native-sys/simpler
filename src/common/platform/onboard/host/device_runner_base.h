@@ -77,6 +77,7 @@
 #include "host/diagnostic_credit_signal.h"
 #include "host/device_fault_monitor.h"
 #include "host/device_health_state.h"
+#include "platform_comm/urma_run_lease.h"
 #include "host/dfx_run_config.h"
 #include "host/caller_device_buffers.h"
 #include "host/child_memory_host_view.h"
@@ -547,17 +548,24 @@ public:
         return caller_device_buffers_.begin_domain_session_release(session);
     }
 
-    bool finish_domain_session_release(uint64_t session, bool confirmed) {
-        return caller_device_buffers_.finish_domain_session_release(session, confirmed);
+    bool finish_domain_session_release(uint64_t session, int outcome) {
+        if (outcome == SIMPLER_DOMAIN_RELEASE_DEFERRED)
+            return caller_device_buffers_.defer_domain_session_release(session);
+        return caller_device_buffers_.finish_domain_session_release(
+            session, outcome == SIMPLER_DOMAIN_RELEASE_CONFIRMED
+        );
     }
 
     bool begin_domain_buffer_release(uint64_t session, uint64_t allocation) {
         return caller_device_buffers_.begin_domain_release(session, allocation);
     }
 
-    bool finish_domain_buffer_release(uint64_t session, uint64_t allocation, bool confirmed) {
-        return confirmed ? caller_device_buffers_.finish_domain_release(session, allocation) :
-                           caller_device_buffers_.mark_domain_release_unconfirmed(session, allocation);
+    bool finish_domain_buffer_release(uint64_t session, uint64_t allocation, int outcome) {
+        if (outcome == SIMPLER_DOMAIN_RELEASE_DEFERRED)
+            return caller_device_buffers_.defer_domain_release(session, allocation);
+        return outcome == SIMPLER_DOMAIN_RELEASE_CONFIRMED ?
+                   caller_device_buffers_.finish_domain_release(session, allocation) :
+                   caller_device_buffers_.mark_domain_release_unconfirmed(session, allocation);
     }
 
     /** Detach only the exact currently reserved capture carrier from its retained references. */
@@ -1302,7 +1310,8 @@ public:
      */
     RunRecordRead device_run_result_read_status(uint32_t pipeline_slot, uint64_t run_epoch) const;
     int request_peer_cancel(uint32_t pipeline_slot, uint64_t run_epoch);
-    int peer_cancel_wait_timeout_ms() const { return timeout_config_.stream_sync_timeout_ms; }
+    int stream_sync_timeout_ms() const { return timeout_config_.stream_sync_timeout_ms; }
+    int peer_cancel_wait_timeout_ms() const { return stream_sync_timeout_ms(); }
 
     /**
      * The boundary completion this run's own drain or poll observed, or
@@ -1590,6 +1599,11 @@ public:
      * enqueue fail-fast guard.
      */
     virtual bool can_accept_run() const = 0;
+
+    const std::shared_ptr<UrmaCommContext> &urma_comm_context() const { return urma_comm_; }
+
+    UrmaLaunchPermission
+    acquire_urma_launch_permission(uint64_t generation, const std::shared_ptr<UrmaScanThread> &scan);
 
     /**
      * Whether the shared c_api may admit a new run on this runner.
@@ -2245,6 +2259,14 @@ protected:
     // base pointer safely.
     DeviceRunnerBase();
 
+    // Publish quarantine after fencing every in-progress enqueue. Admission takes the same lock.
+    template <typename MarkUnusable>
+    void revoke_urma_launches_and_mark(MarkUnusable mark) {
+        std::lock_guard lock(urma_scans_mutex_);
+        if (urma_launch_gate_) urma_launch_gate_->revoke();
+        mark();
+    }
+    void stop_urma_scans();
     virtual int finalize_impl() = 0;
     // A failed device bind can still leave a process-level SDK reference.
     virtual int finalize_unbound() { return 0; }
@@ -3027,6 +3049,10 @@ protected:
         NativeRunPreparationState preparation_state{NativeRunPreparationState::Preparing};
         NativeRunIdentity identity{};
     };
+    int finalize_after_urma_scans();
+    const std::shared_ptr<UrmaCommContext> urma_comm_ = std::make_shared<UrmaCommContext>();
+    std::mutex urma_scans_mutex_;
+    std::shared_ptr<UrmaLaunchGate> urma_launch_gate_;
     mutable std::mutex native_run_mu_;
     RunResourceSlots<NativeRunReservation> native_run_reservations_;
     struct NativeRunObservation {

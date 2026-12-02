@@ -118,7 +118,7 @@ inline __aicore__ bool percounter_calendar_seal(
         const CompletionToken token{
             source.addr, source.expected_value, source.engine, source.completion_type, source.backend_cookie
         };
-        if (source._pad != 0 || !percounter_completion_token_valid(token)) {
+        if (source._pad != 0 || !percounter_completion_token_valid(token, cfg.control, cfg.urma_sender_plus_one)) {
             percounter_fail(cfg, SchedulerGraphResult::ASYNC_COMPLETION_INVALID, task);
             return false;
         }
@@ -147,6 +147,7 @@ inline __aicore__ bool percounter_calendar_seal(
     group->completion_add_cmd = percounter_soc_sram_add_address(address);
     group->calendar_sample = reinterpret_cast<uint64_t>(sample);
     group->calendar_shell_add_cmd = sink ? extra->shell_add_cmd : 0;
+    group->urma_sender_plus_one = cfg.urma_sender_plus_one;
     for (uint32_t i = 0; i < count; ++i) {
         const auto &source = cfg.async_entries[i];
         auto &target = group->entries[i];
@@ -236,7 +237,7 @@ inline __aicore__ bool percounter_calendar_service_defer(const LaneConfig &cfg, 
         const CompletionToken token{
             entry.addr, entry.expected_value, entry.engine, entry.completion_type, entry.backend_cookie
         };
-        const CompletionPollResult result = percounter_poll_valid_completion(token);
+        const CompletionPollResult result = percounter_poll_valid_completion(token, cfg.control, group);
         if (result.state == CompletionPollState::FAILED) {
             percounter_fail(cfg, SchedulerGraphResult::ASYNC_COMPLETION_INVALID, task);
             return false;

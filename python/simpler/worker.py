@@ -326,6 +326,7 @@ from .task_interface import (
     ExecutionContextRefused,
     GlobalCommDomainHandle,
     GlobalCommDomainView,
+    NativeRunWaitIncomplete,
     ProvenanceTable,
     RemoteAddressSpace,
     RemoteBufferExport,
@@ -5776,7 +5777,15 @@ class RunHandle:
             return self._recover_and_publish_terminal(error)
 
     def wait(self, timeout: float | None = None) -> None:  # noqa: PLR0912 -- one owner spans fence through publication
-        """Wait for completion, raising ``TimeoutError`` or the run's error."""
+        """Wait for completion, raising ``TimeoutError`` or the run's error.
+
+        For a direct L2 run, ``NativeRunWaitIncomplete`` is a ``TimeoutError``
+        that can occur when device execution has stopped and URMA completion
+        is still pending. The handle stays usable, and the run keeps its
+        argument references, Buffer uses, and communication domain. Call
+        ``wait()`` again on the same handle. A terminal execution error is
+        raised as the run's error.
+        """
         # One owner spans the native fence through finalization. An interruption
         # before finalization clears that election; one after finalization starts
         # never re-enters cleanup and conservatively abandons any unpublished
@@ -5814,9 +5823,8 @@ class RunHandle:
             remaining = None if deadline is None else max(0.0, deadline - _monotonic())
             try:
                 completed = self._worker._wait_run_handle(run_id, remaining)
-            except ExecutionContextRefused:
-                # No native completion verdict exists; the elected waiter
-                # unwinds without retiring the run or its argument references.
+            except (ExecutionContextRefused, NativeRunWaitIncomplete):
+                # The next waiter can use the same run and its argument references.
                 raise
             except Exception as exc:  # native run failures are terminal
                 completed = True
@@ -11558,8 +11566,6 @@ class Worker:
                 raise ValueError("A5 Host-source MTE requires tensormap_and_ringbuffer or host_build_graph")
             if any(engine != "urma" for engine in config.workspace_engines):
                 raise ValueError("Host-source domains support only the URMA workspace")
-            if config.workspace_engines and runtime != "tensormap_and_ringbuffer":
-                raise ValueError("Host-source URMA requires the A5 tensormap_and_ringbuffer runtime")
         if config.workspace_engines:
             if self.level != 3:
                 raise ValueError("workspace_engines selection is supported only on L3 domains")
@@ -11578,8 +11584,11 @@ class Worker:
                 if platform == "a5" and (rdma.qp_num != 1 or rdma.base_port is not None or rdma.roce_ips):
                     raise ValueError("non-default RdmaConfig is supported only by A3 IN_DIE domains")
             if "urma" in config.workspace_engines:
-                if self._config.get("runtime") != "tensormap_and_ringbuffer":
-                    raise ValueError("URMA domain workspaces require the A5 tensormap_and_ringbuffer runtime")
+                runtime = self._config.get("runtime")
+                if runtime not in ("tensormap_and_ringbuffer", "host_build_graph"):
+                    raise ValueError(
+                        "URMA domain workspaces require the A5 tensormap_and_ringbuffer or host_build_graph runtime"
+                    )
                 if config.memory_source == AddressSpace.HOST and config.members != tuple(range(len(config.members))):
                     raise ValueError("Host-source URMA requires ranks in dense prefix order")
         return config

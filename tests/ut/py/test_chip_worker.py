@@ -503,14 +503,18 @@ def kernel_symbol_runtime(tmp_path_factory):
                     #include <thread>
                     // Shared lock-free words survive the real Worker's fork on both
                     // supported host OSes, without a process-shared pthread extension.
-                    struct SharedProgress { int values[46]; };
+                    constexpr int LATE_GET_VALUE = 46;
+                    constexpr int URMA_DRAIN_PROBES = 47;
+                    struct SharedProgress { int values[48]; };
                     static_assert(__atomic_always_lock_free(sizeof(int), nullptr));
                     static SharedProgress *progress;
+                    static uint32_t *late_get_output;
                     extern "C" int test_progress_init() {
                         void *memory = mmap(nullptr, sizeof(SharedProgress), PROT_READ | PROT_WRITE,
                             MAP_SHARED | MAP_ANONYMOUS, -1, 0);
                         if (memory == MAP_FAILED) return -1;
                         progress = new (memory) SharedProgress{};
+                        late_get_output = nullptr;
                         return 0;
                     }
                     extern "C" void test_progress_set(int index, int value) {
@@ -526,6 +530,10 @@ def kernel_symbol_runtime(tmp_path_factory):
                     }
                     extern "C" int test_progress_get(int index) {
                         return __atomic_load_n(&progress->values[index], __ATOMIC_ACQUIRE);
+                    }
+                    extern "C" void test_delay_get(int peer_value) {
+                        test_progress_set(LATE_GET_VALUE, peer_value);
+                        test_progress_set(32, SIMPLER_NATIVE_RUN_URMA_DRAIN_PENDING);
                     }
                     extern "C" int test_progress_wait(int index, int target, int milliseconds) {
                         const auto deadline = std::chrono::steady_clock::now()
@@ -574,8 +582,16 @@ def kernel_symbol_runtime(tmp_path_factory):
                             test_progress_set(30, 1);
                             if (!test_progress_wait(31, 1, 10000)) return -92;
                         }
-                        const bool complete = test_progress_get(3) || test_progress_get(8 + run->ordinal);
-                        if (complete) increment(37);
+                        const int completion = test_progress_get(8 + run->ordinal);
+                        if (completion < 0) return SIMPLER_NATIVE_RUN_POLL_ERROR;
+                        const bool complete = test_progress_get(3) || completion;
+                        if (complete) {
+                            if (late_get_output) {
+                                *late_get_output = static_cast<uint32_t>(test_progress_get(LATE_GET_VALUE));
+                                late_get_output = nullptr;
+                            }
+                            increment(37);
+                        }
                         return complete ? SIMPLER_NATIVE_RUN_POLL_COMPLETE : SIMPLER_NATIVE_RUN_POLL_NOT_READY;
                     }
                     int simpler_progress_run_observation(
@@ -587,12 +603,19 @@ def kernel_symbol_runtime(tmp_path_factory):
                             run->observation_started = true;
                             increment(38);
                         }
+                        const bool drain_pending = test_progress_get(32) == SIMPLER_NATIVE_RUN_URMA_DRAIN_PENDING;
+                        const int completion = test_progress_get(8 + run->ordinal);
+                        if (drain_pending && completion < 0) return completion;
                         const int rc = simpler_poll_run(ctx, storage);
                         if (rc == SIMPLER_NATIVE_RUN_POLL_COMPLETE) {
                             *complete = 1;
                             return 0;
                         }
                         if (rc != SIMPLER_NATIVE_RUN_POLL_NOT_READY) return rc;
+                        if (drain_pending) {
+                            increment(URMA_DRAIN_PROBES);
+                            return 0;
+                        }
                         return run->ordinal == 1 ? test_progress_get(39) : 0;
                     }
                     int simpler_wait_run_completion(DeviceContextHandle, RuntimeHandle storage) {
@@ -641,9 +664,13 @@ def kernel_symbol_runtime(tmp_path_factory):
                     int simpler_finalize_run(DeviceContextHandle ctx, RuntimeHandle storage) {
                         return simpler_finalize_run_with_delivery(ctx, storage, 1);
                     }
-                    int device_borrow_caller_buffers_ctx(DeviceContextHandle, const CallerBufferSpan *,
+                    int device_borrow_caller_buffers_ctx(DeviceContextHandle, const CallerBufferSpan *spans,
                                                         uint32_t count, uint64_t) {
-                        if (count != 0 && !test_progress_get(32) && !test_progress_get(18) && !test_progress_get(3))
+                        if (count && test_progress_get(32) == SIMPLER_NATIVE_RUN_URMA_DRAIN_PENDING) {
+                            if (count != 1 || spans[0].bytes != sizeof(uint32_t)) std::abort();
+                            late_get_output = reinterpret_cast<uint32_t *>(spans[0].addr);
+                        }
+                        if (count && !test_progress_get(32) && !test_progress_get(18) && !test_progress_get(3))
                             std::abort();
                         test_progress_set(36, static_cast<int>(count));
                         return 0;
@@ -806,6 +833,9 @@ def semantic_terminal_owner(monkeypatch, kernel_symbol_runtime, request):
         worker.close()
 
 
+_URMA_DRAIN_PROBES = 47
+
+
 @pytest.fixture
 def l3_progress_owner(monkeypatch, kernel_symbol_runtime, request):
     """Real local parent/child with only the runtime transport replaced by CPU leaves."""
@@ -821,8 +851,9 @@ def l3_progress_owner(monkeypatch, kernel_symbol_runtime, request):
     assert control.test_progress_init() == 0
     bins = SimpleNamespace(host_path=runtime, aicpu_path=os.devnull, aicore_path=os.devnull)
     monkeypatch.setattr(RuntimeBuilder, "get_binaries", lambda *_: bins)
-    depths = getattr(request, "param", 2)
-    pipeline_depth, launch_depth = depths if isinstance(depths, tuple) else (2, depths)
+    case = getattr(request, "param", 2)
+    has_operand = case == "operand"
+    pipeline_depth, launch_depth = case if isinstance(case, tuple) else (2, 1 if has_operand else case)
     worker = Worker(
         level=3,
         device_ids=[0],
@@ -832,7 +863,9 @@ def l3_progress_owner(monkeypatch, kernel_symbol_runtime, request):
         pipeline_depth=pipeline_depth,
         launch_depth=launch_depth,
     )
-    target = ChipCallable.build(signature=[], func_name="physical_delivery", binary=b"\0", children=[])
+    target = ChipCallable.build(
+        signature=[ArgDirection.IN] if has_operand else [], func_name="physical_delivery", binary=b"\0", children=[]
+    )
     handle = worker.register(target)
     worker.init()
     try:
@@ -997,6 +1030,8 @@ class TestChipWorkerKernelSymbols:
             "simpler_kernel_mode_supported",
             "simpler_execution_environment_releasable_ctx",
             "simpler_get_init_error_ctx",
+            "simpler_run",
+            "simpler_prepare_run",
             "simpler_finalize_run_with_delivery",
         ),
     )
@@ -1105,8 +1140,11 @@ class TestWorkerNativeChip:
             if second is not None:
                 second.wait(timeout=10)
 
-    def test_l3_late_successor_stages_while_predecessor_observation_is_pending(self, l3_progress_owner):
+    @pytest.mark.parametrize("urma_drain", [False, True], ids=["running", "urma-drain-pending"])
+    def test_l3_late_successor_stages_while_predecessor_observation_is_pending(self, l3_progress_owner, urma_drain):
         worker, control, handle = l3_progress_owner
+        if urma_drain:
+            control.test_delay_get(0)
         first = _submit_progress_call(worker, handle)
         assert control.test_progress_wait(1, 1, 5000)
         results = []
@@ -1126,6 +1164,8 @@ class TestWorkerNativeChip:
             while not (control.test_progress_get(38) or control.test_progress_get(6)):
                 assert time.monotonic() < deadline, "A never entered native observation"
                 threading.Event().wait(0.001)
+            if urma_drain:
+                assert control.test_progress_wait(_URMA_DRAIN_PROBES, 1, 1000)
             # This frame does not exist until AFTER the request has entered
             # native observation. The old pre-wait mailbox rescan cannot see it.
             second = _submit_progress_call(worker, handle)
@@ -1577,6 +1617,138 @@ class TestWorkerNativeChip:
             control.test_progress_set(3, 1)
             waiter.join(10)
             assert not waiter.is_alive()
+
+    @pytest.mark.parametrize("l3_progress_owner", ["operand"], indirect=True)
+    def test_l3_ordinary_native_wait_timeout_reaches_parent(self, l3_progress_owner):
+        worker, control, handle = l3_progress_owner
+        operand = worker.alloc_child_tensor(0, (1,), DataType.INT32)
+        args = TaskArgs()
+        args.add_tensor(operand.tensor((1,), DataType.INT32), TensorArgType.INPUT)
+        control.test_progress_set(32, -1008)  # Any cleanup wait still lacks a last-use proof.
+        run = worker.submit(lambda orch, _args, cfg: orch.submit_next_level(handle, args, cfg, worker=0))
+        assert control.test_progress_wait(1, 1, 5000)
+        assert control.test_progress_get(5) != os.getpid()
+        assert control.test_progress_get(36) == 1
+
+        ended = threading.Event()
+        result = []
+
+        def wait():
+            try:
+                run.wait()
+            except BaseException as error:
+                result.append(error)
+            finally:
+                ended.set()
+
+        waiter = threading.Thread(target=wait, daemon=True)
+        waiter.start()
+        try:
+            assert control.test_progress_wait(38, 1, 5000)
+            control.test_progress_set(41, 1)  # Strong cleanup cannot prove completion either.
+            control.test_progress_set(16, 1)
+            control.test_progress_set(39, -1008)
+            assert ended.wait(3), "parent wait did not return after the native chip timeout"
+            assert len(result) == 1 and isinstance(result[0], RuntimeError), result
+            assert "progress_run_observation failed with code -1008" in str(result[0])
+            assert control.test_progress_get(6) == 0
+            assert control.test_progress_get(37) == 0, "no physical completion receipt"
+            assert control.test_progress_get(45) == 0, "native carrier still holds the live execution"
+            assert control.test_progress_get(35) == 1, "device operand must be retained"
+            assert control.test_progress_get(43) >= 1, "native borrows must be retained without proof of last use"
+        finally:
+            control.test_progress_set(3, 1)
+            waiter.join(5)
+        assert not waiter.is_alive()
+
+    @pytest.mark.parametrize("bad_cqe", [False, True], ids=["late-cqe", "error-cqe"])
+    def test_l3_observation_retries_pending_urma_on_lane_front(self, l3_progress_owner, bad_cqe):
+        worker, control, handle = l3_progress_owner
+        control.test_delay_get(0)
+        first = _submit_progress_call(worker, handle)
+        second = _submit_progress_call(worker, handle)
+        assert control.test_progress_wait(1, 2, 5000)
+
+        # Waiting on B drives the native FIFO's front, A. The parent's request
+        # for each handle remains published after its own short timeout.
+        with pytest.raises(TimeoutError):
+            second.wait(timeout=0.1)
+        assert control.test_progress_wait(_URMA_DRAIN_PROBES, 1, 5000)
+        assert control.test_progress_get(38) == 1
+        with pytest.raises(TimeoutError):
+            first.wait(timeout=0.1)
+
+        pending_probes = control.test_progress_get(_URMA_DRAIN_PROBES)
+        assert control.test_progress_wait(_URMA_DRAIN_PROBES, pending_probes + 5, 5000)
+        assert control.test_progress_get(2) == control.test_progress_get(6) == control.test_progress_get(37) == 0
+        assert not first.done and not second.done
+        assert control.test_progress_get(4) == 0
+
+        control.test_progress_set(16, 1)  # Allow semantic observation of A.
+        control.test_progress_set(9, 1)  # Deliver A's delayed completion.
+        assert control.test_progress_wait(38, 2, 5000), "B must start its own cooperative observation once A retires"
+        first.wait(timeout=5)
+        assert control.test_progress_get(21) == 1001
+        if bad_cqe:
+            control.test_progress_set(18, -735)  # Native execution status observed for the error CQE.
+            control.test_progress_set(10, -735)
+            with pytest.raises(RuntimeError, match="-735"):
+                second.wait(timeout=5)
+            assert control.test_progress_get(22) == 0
+        else:
+            control.test_progress_set(10, 1)
+            second.wait(timeout=5)
+            assert control.test_progress_get(22) == 1002
+            assert control.test_progress_get(6) == 0
+            assert control.test_progress_get(4) == 2
+
+    def test_l2_retryable_native_wait_keeps_get_output(self, monkeypatch, kernel_symbol_runtime):
+        from simpler_setup.runtime_builder import RuntimeBuilder  # noqa: PLC0415
+
+        runtime = kernel_symbol_runtime(borrowed=True, memory=True, progress=True)
+        control = ctypes.CDLL(str(runtime))
+        assert control.test_progress_init() == 0
+        bins = SimpleNamespace(host_path=runtime, aicpu_path=os.devnull, aicore_path=os.devnull)
+        monkeypatch.setattr(RuntimeBuilder, "get_binaries", lambda *_: bins)
+        worker = Worker(level=2, device_id=0, platform="a2a3sim", runtime="tensormap_and_ringbuffer")
+        target = worker.register(
+            ChipCallable.build(signature=[ArgDirection.OUT], func_name="get", binary=b"\0", children=[])
+        )
+        worker.init()
+        words = (ctypes.c_uint32 * 3)(11, 0, 22)
+        output = Buffer.wrap(address=ctypes.addressof(words) + 4, nbytes=4, location=worker.device_location)
+        args = TaskArgs()
+        args.add_tensor(Tensor(output, shapes=(1,), dtype=DataType.INT32), TensorArgType.OUTPUT)
+        try:
+            control.test_delay_get(701)
+            run = worker.submit(target, args)
+            with pytest.raises(TimeoutError) as raised:
+                run.wait()  # No Python deadline: the timeout comes from the native C ABI.
+            from simpler.task_interface import NativeRunWaitIncomplete  # noqa: PLC0415
+
+            assert type(raised.value) is NativeRunWaitIncomplete
+            assert not run.done and control.test_progress_get(4) == 0
+            with pytest.raises(RuntimeError, match="in-flight"):
+                output.close()
+            assert list(words) == [11, 0, 22]
+            control.test_progress_set(16, 1)
+            control.test_progress_set(9, 1)
+            run.wait()
+            assert run.done and list(words) == [11, 701, 22]
+
+            control.test_delay_get(834)
+            next_run = worker.submit(target, args)
+            control.test_progress_set(10, 1)
+            next_run.wait()
+            assert list(words) == [11, 834, 22]
+            assert control.test_progress_get(4) == 2
+            output.close()
+            assert output.closed
+        finally:
+            control.test_progress_set(32, 0)
+            control.test_progress_set(3, 1)
+            worker.close()
+            output.close()
 
     @pytest.mark.parametrize("semantic_terminal_owner", [2], indirect=True, ids=["staged-grant2"])
     def test_refill_launches_before_a_predecessor_strong_observer(self, semantic_terminal_owner):

@@ -1684,14 +1684,8 @@ TEST_F(NativeAdmissionTest, CooperativeObservationReportsSdkExpiryWithoutClaimin
 }
 
 TEST_F(NativeAdmissionTest, FinalizeTimeoutLeavesTheOutcomeAndOutputForRetry) {
-    class DelayedRunner : public FencedCompletionRunner {
-    public:
-        DelayedRunner() { timeout_config_.stream_sync_timeout_ms = 0; }
-        bool ready{false};
-        int poll_execution(const ActiveExecution &active) override {
-            return ready ? FencedCompletionRunner::poll_execution(active) : SIMPLER_NATIVE_RUN_POLL_NOT_READY;
-        }
-    } runner;
+    FencedCompletionRunner runner;
+    runner.set_stream_wait_budget(0);
     runner.use_inout_argument();
     Attempt call(runner, 0, 10);
     ASSERT_EQ(call.prepare(), 0);
@@ -1709,14 +1703,67 @@ TEST_F(NativeAdmissionTest, FinalizeTimeoutLeavesTheOutcomeAndOutputForRetry) {
     void *const backing = upload->first;
     ASSERT_EQ(simpler_launch_run(&runner, call.storage), 0);
     std::memset(backing, 0x42, call.bytes.size());
+    control().events_complete = false;
+    EXPECT_EQ(simpler_wait_run_completion(&runner, call.storage), SIMPLER_NATIVE_RUN_WAIT_INCOMPLETE);
     EXPECT_EQ(simpler_finalize_run(&runner, call.storage), SIMPLER_NATIVE_RUN_WAIT_INCOMPLETE);
     EXPECT_FALSE(call.empty());
     EXPECT_EQ(call.bytes, std::vector<uint8_t>(call.bytes.size(), 0x71));
-    runner.ready = true;
+    EXPECT_EQ(simpler_poll_run(&runner, call.storage), SIMPLER_NATIVE_RUN_POLL_NOT_READY);
+    control().events_complete = true;
     EXPECT_EQ(simpler_wait_run(&runner, call.storage), 0);
     EXPECT_EQ(simpler_finalize_run(&runner, call.storage), 0);
     EXPECT_EQ(call.bytes, std::vector<uint8_t>(call.bytes.size(), 0x42));
     EXPECT_TRUE(call.empty());
+}
+
+TEST_F(NativeAdmissionTest, BoundUrmaRunReportsTheStageThatIsPending) {
+    GatedRetirementRunner runner;
+    runner.set_stream_wait_budget(1);
+    runner.use_inout_argument();
+    Attempt call(runner, 0, 10);
+    ASSERT_EQ(call.prepare(), 0);
+    int32_t cancel = 0;
+    const int bound = simpler_bind_peer_cancel(&runner, call.storage, &cancel);
+    ASSERT_TRUE(bound == 0 || bound == PTO_RUNTIME_ERR_UNSUPPORTED);
+    auto *state = static_cast<NativeRunContext<DeviceRunnerBase> *>(call.storage);
+    auto queue = std::make_shared<UrmaScanState>(UrmaScanState::PENDING);
+    state->host_api.urma.domains.push_back(
+        {{}, queue, queue, [](void *value, UrmaQueueDrainProgress &, UrmaWait, const UrmaLaunchPermission &) {
+             return *static_cast<UrmaScanState *>(value);
+         }}
+    );
+    ASSERT_EQ(simpler_launch_run(&runner, call.storage), 0);
+    if (bound == 0) {
+        control().events_complete = false;
+        EXPECT_EQ(simpler_wait_run_completion(&runner, call.storage), SIMPLER_NATIVE_RUN_WAIT_INCOMPLETE);
+        EXPECT_FALSE(state->active_execution->prepared->physical_complete);
+        control().events_complete = true;
+    }
+    int complete = 1;
+    ASSERT_EQ(simpler_progress_run_observation(&runner, call.storage, &complete), 0);
+    EXPECT_EQ(complete, 0);
+    EXPECT_TRUE(state->active_execution->prepared->physical_complete);
+    EXPECT_FALSE(state->execution_retired);
+    EXPECT_FALSE(state->urma_drained_after_chip_stop);
+    EXPECT_EQ(runner.pending_retirements, 0);
+    EXPECT_EQ(simpler_wait_run_completion(&runner, call.storage), SIMPLER_NATIVE_RUN_URMA_DRAIN_PENDING);
+
+    *queue = UrmaScanState::READY;
+    ASSERT_EQ(simpler_progress_run_observation(&runner, call.storage, &complete), 0);
+    EXPECT_EQ(complete, 0);
+    EXPECT_TRUE(state->urma_drained_after_chip_stop);
+    EXPECT_TRUE(state->host_api.urma.domains.front().queue_claim);
+    EXPECT_EQ(runner.pending_retirements, 1);
+    EXPECT_FALSE(state->execution_retired);
+    EXPECT_EQ(simpler_wait_run_completion(&runner, call.storage), PTO_RUNTIME_ERR_INTERNAL);
+
+    runner.release_retirement = true;
+    ASSERT_EQ(simpler_progress_run_observation(&runner, call.storage, &complete), 0);
+    EXPECT_EQ(complete, 1);
+    EXPECT_EQ(runner.retire_execution_calls, 1);
+    EXPECT_TRUE(state->execution_retired);
+    EXPECT_FALSE(state->host_api.urma.domains.front().queue_claim);
+    EXPECT_EQ(simpler_finalize_run(&runner, call.storage), 0);
 }
 
 TEST_F(NativeAdmissionTest, RetiredProgramCallKeepsItsOutputAndIdentityAcrossBindRefusal) {
@@ -2134,6 +2181,77 @@ TEST_F(NativeAdmissionTest, BorrowedDeviceDoesNotConfigureTheGlobalOperatorTimeo
     EXPECT_EQ(runner.adopt_borrowed_device(0), 0);
     EXPECT_EQ(control().op_timeout_calls, 0u);
     EXPECT_EQ(runner.timeouts().actual_op_execute_timeout_us, 0u);
+}
+
+static void assert_fatal_reset_joins_urma_scan(bool immediate_close_error) {
+    using namespace std::chrono_literals;
+    class ResetRunner : public Runner {
+    public:
+        using DeviceRunnerBase::recover_failed_close;
+        std::atomic<bool> reset_entered{false};
+        void mark_device_unusable(int rc) override {
+            revoke_urma_launches_and_mark([&] {
+                Runner::mark_device_unusable(rc);
+            });
+        }
+        int finalize_impl() override {
+            begin_fatal_close();
+            reset_entered = true;
+            return retire_device_generation_after_confirmed_reset();
+        }
+    } runner;
+    ASSERT_EQ(runner.execution_mode_latch().latch(SIMPLER_MODE_PROGRAM), 0);
+    int owner = 0;
+    ASSERT_TRUE(runner.try_reserve_native_run(&owner, 1, arena_bank(1), true));
+    const auto generation = runner.device_health().generation();
+    auto scan = std::make_shared<UrmaScanThread>();
+    auto permission = runner.acquire_urma_launch_permission(generation, scan);
+    ASSERT_FALSE(permission.expired());
+
+    // Simulate one SDK read that is still inside the old context after poll returns.
+    std::promise<void> entered, release;
+    auto may_finish = release.get_future();
+    scan->worker = std::thread([&] {
+        entered.set_value();
+        may_finish.wait();
+    });
+    entered.get_future().wait();
+    constexpr int device_error = 507018;
+    if (!immediate_close_error) {
+        runner.mark_device_unusable(device_error);
+        EXPECT_FALSE(permission.lock()->open());
+    }
+    auto closing = std::async(std::launch::async, [&] {
+        return immediate_close_error ? runner.recover_failed_close(device_error) : finalize_device(&runner);
+    });
+    {
+        std::unique_lock lock(scan->mutex);
+        EXPECT_TRUE(scan->changed.wait_for(lock, 2s, [&] {
+            return scan->stopping;
+        }));
+    }
+    EXPECT_FALSE(runner.reset_entered);
+    EXPECT_EQ(closing.wait_for(10ms), std::future_status::timeout);
+    release.set_value();
+    EXPECT_EQ(closing.get(), immediate_close_error ? device_error : 0);
+    // Join in the test, too, so a regression which skipped the fence can report its failures.
+    EXPECT_FALSE(scan->worker.joinable());
+    scan->stop_and_join();
+    EXPECT_TRUE(runner.reset_entered);
+    if (immediate_close_error) runner.abandon_native_run_owners_after_reset();
+    EXPECT_FALSE(runner.native_runs_outstanding());
+    EXPECT_TRUE(permission.expired());
+    runner.admission_poisoned = false;
+    EXPECT_TRUE(runner.acquire_urma_launch_permission(generation, scan).expired());
+    EXPECT_FALSE(runner.acquire_urma_launch_permission(runner.device_health().generation(), {}).expired());
+}
+
+TEST_F(NativeAdmissionTest, FatalProgramResetJoinsTheUrmaScanBeforeAbandoningTheRun) {
+    assert_fatal_reset_joins_urma_scan(false);
+}
+
+TEST_F(NativeAdmissionTest, ImmediateCloseRecoveryJoinsTheUrmaScanBeforeReset) {
+    assert_fatal_reset_joins_urma_scan(true);
 }
 
 TEST_F(NativeAdmissionTest, RegistrationRefusesWhileANativeRunIsOutstanding) {
@@ -3870,6 +3988,41 @@ TEST_F(NativeAdmissionTest, EagerScopeCollectionPreservesItsOrdinaryRetentionPol
         EXPECT_EQ(text.find("\"recorded_window\": true"), std::string::npos) << text;
         EXPECT_EQ(runner.ordinary_retention(), retain);
     }
+}
+
+TEST_F(NativeAdmissionTest, CallerFinalizeRetriesUrmaWithoutSynchronizingSubsequentWork) {
+    Runner runner;
+    ASSERT_EQ(initialize_capture_runner(runner), 0);
+    runner.set_stream_wait_budget(3);
+    Attempt attempt(runner, 0, 9599);
+    use_caller_preparation(attempt);
+    ASSERT_EQ(attempt.prepare(), 0);
+    int caller;
+    ASSERT_EQ(simpler_submit_run_on_stream(&runner, attempt.storage, &caller), 0);
+    auto *state = static_cast<NativeRunContext<DeviceRunnerBase> *>(attempt.storage);
+    auto queue = std::make_shared<UrmaScanState>(UrmaScanState::PENDING);
+    state->host_api.urma.domains.push_back(
+        {{}, queue, queue, [](void *value, UrmaQueueDrainProgress &, UrmaWait, const UrmaLaunchPermission &) {
+             return *static_cast<UrmaScanState *>(value);
+         }}
+    );
+    control().observed_streams.clear();
+    EXPECT_EQ(simpler_finalize_run(&runner, attempt.storage), SIMPLER_NATIVE_RUN_WAIT_INCOMPLETE);
+    EXPECT_FALSE(attempt.empty());
+    EXPECT_EQ(std::count(control().observed_streams.begin(), control().observed_streams.end(), &caller), 1);
+    // Any second synchronization would now observe a different call's failure.
+    control().stream_sync_hook = [&caller] {
+        control().stream_sync_rc = control().observed_streams.back() == &caller ? -996 : 0;
+    };
+    *queue = UrmaScanState::LAUNCH_BLOCKED;
+    EXPECT_EQ(simpler_finalize_run(&runner, attempt.storage), SIMPLER_NATIVE_RUN_WAIT_INCOMPLETE);
+    EXPECT_FALSE(attempt.empty());
+    *queue = UrmaScanState::READY;
+    EXPECT_EQ(simpler_finalize_run(&runner, attempt.storage), 0);
+    control().stream_sync_hook = {};
+    control().stream_sync_rc = 0;
+    EXPECT_TRUE(attempt.empty());
+    EXPECT_EQ(std::count(control().observed_streams.begin(), control().observed_streams.end(), &caller), 1);
 }
 
 TEST_F(NativeAdmissionTest, CallerScopeWindowSurvivesFailedFinalizeWithoutEnablingOrdinaryRetention) {

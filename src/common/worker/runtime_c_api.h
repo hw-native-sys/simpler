@@ -610,14 +610,20 @@ int device_domain_owner_registered_ctx(DeviceContextHandle ctx, uint64_t session
 /** Reserve all enrolled session owners atomically before an implicit backend close. */
 int device_begin_domain_session_release_ctx(DeviceContextHandle ctx, uint64_t session);
 
-/** Confirm the backend close, or quarantine all its enrolled owners. */
-int device_finish_domain_session_release_ctx(DeviceContextHandle ctx, uint64_t session, int confirmed);
+enum {
+    SIMPLER_DOMAIN_RELEASE_UNCONFIRMED = 0,
+    SIMPLER_DOMAIN_RELEASE_CONFIRMED = 1,
+    SIMPLER_DOMAIN_RELEASE_DEFERRED = 2,  // Backend proved it did not start release. Keep revoked views for retry.
+};
+
+/** Settle a reserved backend close using a SIMPLER_DOMAIN_RELEASE_* result. */
+int device_finish_domain_session_release_ctx(DeviceContextHandle ctx, uint64_t session, int outcome);
 
 /** Revoke new loans and reserve one platform release; refuses while any consumer remains. */
 int device_begin_domain_release_ctx(DeviceContextHandle ctx, uint64_t session, uint64_t allocation);
 
-/** Confirm a successful release, or quarantine an ambiguous result without authorizing a retry. */
-int device_finish_domain_release_ctx(DeviceContextHandle ctx, uint64_t session, uint64_t allocation, int confirmed);
+/** Settle a reserved allocation release using a SIMPLER_DOMAIN_RELEASE_* result. */
+int device_finish_domain_release_ctx(DeviceContextHandle ctx, uint64_t session, uint64_t allocation, int outcome);
 
 /**
  * Drop `borrow_id`'s reference, or keep it for the process's remaining life.
@@ -1233,7 +1239,10 @@ int simpler_bind_peer_cancel(DeviceContextHandle ctx, RuntimeHandle runtime, con
  * Internal blocking physical progress under the runtime's existing timeout.
  * Zero proves own boundaries and queued-wait consumption, and retires execution
  * resources. Never synchronizes whole streams or reads the private result.
- * An error retains unresolved debt and does not prove device stop.
+ * SIMPLER_NATIVE_RUN_WAIT_INCOMPLETE reports an execution wait that has yet to
+ * prove completion. SIMPLER_NATIVE_RUN_URMA_DRAIN_PENDING means this run's
+ * chip execution has ended and its URMA queues still need to drain.
+ * Outstanding resources stay owned until their last use is proved.
  */
 int simpler_wait_run_completion(DeviceContextHandle ctx, RuntimeHandle runtime);
 
@@ -1250,7 +1259,8 @@ int simpler_progress_run_observation(DeviceContextHandle ctx, RuntimeHandle runt
 /**
  * Observe the actual run streams once; may include later queued work.
  * For a valid launched run, SIMPLER_NATIVE_RUN_WAIT_INCOMPLETE means the
- * operation failed before observation; retain the run for retry. Every other
+ * stream observation or outstanding engine completion is still pending; retain
+ * the run for retry. Retrying preserves an already observed stream result. Every other
  * return records the observer result, not proof of physical completion; use
  * poll or wait_run_completion to establish that separate fact.
  * The reserved incomplete code is never a terminal run result. Host consumers
@@ -1267,6 +1277,9 @@ int simpler_wait_run(DeviceContextHandle ctx, RuntimeHandle runtime);
  * ActiveExecution alone does not. The original launch error remains observable.
  * Onboard binding-cleanup failure keeps the carrier live for a finalize retry;
  * returned copyback is not repeated and the carrier cannot be launched again.
+ * Caller-owned finalization can return WAIT_INCOMPLETE after its stream has
+ * stopped while a transfer is pending. A retry checks outstanding transfers
+ * without synchronizing subsequent work on the caller's stream.
  */
 int simpler_finalize_run(DeviceContextHandle ctx, RuntimeHandle runtime);
 

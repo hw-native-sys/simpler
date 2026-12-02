@@ -21,6 +21,7 @@
 
 #include "device_runner.h"
 #include "runtime_c_api.h"
+#include "urma_comm_context.h"
 
 extern "C" {
 
@@ -63,6 +64,11 @@ int destroy_comm_stream_ctx(DeviceContextHandle ctx, void *stream) {
     } catch (...) {
         return PTO_RUNTIME_ERR_INTERNAL;
     }
+}
+
+void bind_urma_comm_ctx(DeviceContextHandle ctx, void *comm) {
+    if (ctx && comm)
+        bind_hbg_urma_comm(static_cast<CommHandle>(comm), static_cast<DeviceRunner *>(ctx)->urma_comm_context());
 }
 
 }  // extern "C"

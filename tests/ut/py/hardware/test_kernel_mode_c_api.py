@@ -1074,6 +1074,8 @@ def test_versioned_registration_allocates_ids_without_replacing_legacy_entries(a
 
 def _run_mode_isolation(arch, runtime, device, mode):
     lib = _load(arch, "onboard", runtime)
+    lib.simpler_get_init_error_ctx.argtypes = [ctypes.c_void_p]
+    lib.simpler_get_init_error_ctx.restype = ctypes.c_char_p
     aicpu, aicore, dispatcher = _binaries(arch, runtime)
     config = CallConfig()
     if mode == "kernel":
@@ -1091,7 +1093,10 @@ def _run_mode_isolation(arch, runtime, device, mode):
 
     init, incompatible = (init_kernel, init_program) if mode == "kernel" else (init_program, init_kernel)
     try:
-        assert init() == 0
+        init_rc = init()
+        assert init_rc == 0, (
+            f"{runtime} {mode} init on device {device}, rc={init_rc}, detail={lib.simpler_get_init_error_ctx(ctx)!r}"
+        )
         committed = lib.committed_device_memory_ctx(ctx)
         assert incompatible() == PTO_RUNTIME_ERR_INVALID_STATE
         assert lib.committed_device_memory_ctx(ctx) == committed
@@ -1534,6 +1539,7 @@ class NativeRunDescriptor(ctypes.Structure):
 
 
 def test_native_run_descriptor_matches_c_header(tmp_path):
+    assert ctypes.sizeof(NativeRunDescriptor) == 96
     fields = [name for name, _ in NativeRunDescriptor._fields_]
     source = '#include <cstdio>\n#include "runtime_c_api.h"\nint main() {\n'
     source += 'std::printf("%zu", sizeof(NativeRunDescriptor));\n'

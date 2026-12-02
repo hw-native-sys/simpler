@@ -61,7 +61,7 @@ inline __aicore__ void submit_repeated(
     }
     if (entries_per_request == 0 || ctx.completion_count == nullptr ||
         static_cast<uint64_t>(*ctx.completion_count - before) != static_cast<uint64_t>(entries_per_request) * repeats) {
-        pto2::detail::set_urma_error(ctx, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
+        pto2::detail::defer_error(ctx, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
         pto2::detail::defer_flush(ctx);
     }
 }
@@ -110,6 +110,13 @@ inline __aicore__ bool submit_descriptor_transfer(
         pto::comm::urma::DcciCachelines(scratch[lane].range, 64 + sizeof(Local));
         dsb(DSB_DDR);
         if (native_wait && i == 1) {
+            const auto *info = reinterpret_cast<const __gm__ pto::comm::urma::UrmaInfo *>(workspace);
+            const uint32_t sender = session.qpIdxBase / session.cfg.urma.qpCount;
+            const uint64_t expected = info->gatherRuntimeBase + uint64_t{sender} * info->gatherRuntimeStride;
+            pto::comm::urma::detail::UrmaGatherRuntimeView runtime{};
+            if (!pto::comm::urma::detail::GetUrmaGatherRuntime(session, runtime) ||
+                reinterpret_cast<uint64_t>(runtime.header) != expected)
+                return false;
             // Both siblings have registered A before either can enter native B.
             if (!rendezvous(scratch, lane, Put ? 1 : 2)) return false;
             pto::comm::AsyncEvent event;
@@ -216,7 +223,8 @@ extern "C" __aicore__ __attribute__((always_inline)) void kernel_entry(__gm__ in
             );
         }
         if (!ok) {
-            pto2::detail::set_urma_error(ctx, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
+            if (ctx.completion_error_code && *ctx.completion_error_code == SIMPLER_ERROR_NONE)
+                pto2::detail::defer_error(ctx, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
             pto2::detail::defer_flush(ctx);
         }
 #else

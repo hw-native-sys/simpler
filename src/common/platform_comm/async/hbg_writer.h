@@ -15,11 +15,18 @@
 
 namespace simpler::comm::async {
 
+struct HbgTokenCheck {
+    __aicore__ bool operator()(const CompletionToken &token) const {
+        return pto2::resident::detail::token_valid(token);
+    }
+};
+
 // Wraps the resident group's existing reserve, commit, and finish calls.
 // The executor flushes and seals the group.
-template <typename Ctx>
+template <typename Ctx, typename TokenCheck = HbgTokenCheck>
 struct HbgCompletionWriter {
     Ctx &ctx;
+    TokenCheck token_check{};
     uint32_t written{0};
     int32_t local_error{SIMPLER_ERROR_NONE};
     pto2::resident::AsyncReservation reservation{};
@@ -31,8 +38,17 @@ struct HbgCompletionWriter {
     }
 
     __aicore__ void fail(int32_t error) {
-        local_error = error;
+        if (local_error == SIMPLER_ERROR_NONE) local_error = error;
         pto2::detail::defer_error(ctx, error);
+    }
+
+    __aicore__ bool check_completion_capacity(uint64_t required) {
+        if (required == 0 || !pto2::resident::detail::valid(ctx.resident)) return false;
+        const auto *data = pto2::resident::detail::group(ctx.resident);
+        if (data->reservation_limit != 0) return false;
+        if (required <= data->capacity - data->count) return true;
+        fail(SIMPLER_ERROR_ASYNC_WAIT_OVERFLOW);
+        return false;
     }
 
     __aicore__ bool reserve(uint32_t upper_bound, CompletionReservation &out) {
@@ -55,7 +71,7 @@ struct HbgCompletionWriter {
             fail(SIMPLER_ERROR_ASYNC_REGISTRATION_FAILED);
             return false;
         }
-        if (!pto2::resident::commit_condition(ctx.resident, reservation, token)) {
+        if (!pto2::resident::detail::commit_validated_condition(ctx.resident, reservation, token, token_check(token))) {
             if (local_error == SIMPLER_ERROR_NONE) local_error = SIMPLER_ERROR_ASYNC_REGISTRATION_FAILED;
             return false;
         }
