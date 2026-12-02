@@ -33,7 +33,7 @@
 #include "common/kernel_args.h"
 #include "dispatch_payload.h"
 #include "runtime.h"
-#include "tensormap_and_ringbuffer/kernel_launch_admission.h"
+#include "tensormap_and_ringbuffer/launch_entry_admission.h"
 #include "spin_hint.h"
 
 // Runtime headers (full struct definition for create/destroy + SIMPLER_SCOPE)
@@ -120,7 +120,7 @@ static RuntimeContext *rt{nullptr};
 // see src/common/task_interface/callable_protocol.h.
 
 struct OrchSoEntry {
-    simpler::tmr::KernelCallableIdentity kernel_identity{};
+    simpler::tmr::EntryCallableIdentity entry_identity{};
     bool in_use{false};
     void *handle{nullptr};
     char path[256]{};
@@ -175,7 +175,7 @@ struct AicpuExecutor {
     // Entry-arg ChipTaskArgs built (via create_from_entry_storage) from get_orch_args()
     // before scheduler init; consumed by the (*p_func)(orch_args_cached_) below.
     ChipTaskArgs orch_args_cached_;
-    simpler::tmr::EntryArgsStorage kernel_args_storage_{};
+    simpler::tmr::EntryArgsStorage launch_entry_storage_{};
 
     // Per-callable_id table. Single orch thread today, so first-write/read
     // race is not possible; if multiple orch threads are ever introduced,
@@ -256,48 +256,6 @@ static_assert(
 );
 
 // ===== AicpuExecutor Method Implementations =====
-
-namespace {
-
-// Whether this launch's entry-argument header names values the descriptor
-// agrees with, adopting them when it does. A descriptor-route run consumes
-// nothing: its values are already in place, and the header only has to say so.
-bool adopt_launch_entry_args(Runtime *runtime, int32_t thread_idx) {
-    // This thread's own slot: `thread_idx` is the gate survivor index the
-    // platform entry published under, on this same thread, so the block the
-    // view names is the one that thread still owns.
-    const PlatformEntryArgs view = get_platform_entry_args(thread_idx);
-    const uint32_t source = view.source;
-    const uint32_t offset = view.offset;
-    const uint32_t tensors = view.tensor_count;
-    const uint32_t scalars = view.scalar_count;
-    // Decided before any address is formed from these values; the verdict says
-    // which check refused, and Adopt is the only one that licenses the read.
-    const LaunchEntryArgsVerdict verdict = classify_launch_entry_args(*runtime, source, offset, tensors, scalars);
-    if (verdict == LaunchEntryArgsVerdict::Descriptor) return true;
-    if (verdict != LaunchEntryArgsVerdict::Adopt) {
-        LOG_ERROR(
-            "Thread %d: launch entry-args rejected (verdict=%d, source=%u/%u, offset=%u, counts=%u/%u vs %u/%u)",
-            thread_idx, static_cast<int32_t>(verdict), source, static_cast<uint32_t>(runtime->get_entry_args_source()),
-            offset, tensors, scalars, runtime->get_entry_tensor_count(), runtime->get_entry_scalar_count()
-        );
-        return false;
-    }
-
-    const void *base = view.args_base;
-    if (base == nullptr) {
-        LOG_ERROR("Thread %d: launch entry-args base is null", thread_idx);
-        return false;
-    }
-    const void *payload = static_cast<const unsigned char *>(base) + LAUNCH_ENVELOPE_HEADER_BYTES;
-    if (!runtime->adopt_entry_args_from_launch(payload, tensors, scalars)) {
-        LOG_ERROR("Thread %d: launch entry-args %u/%u were rejected by the storage", thread_idx, tensors, scalars);
-        return false;
-    }
-    return true;
-}
-
-}  // namespace
 
 int32_t AicpuExecutor::init(Runtime *runtime) {
     if (runtime == nullptr) {
@@ -671,22 +629,19 @@ int32_t AicpuExecutor::run_orchestration(Runtime *runtime, int32_t thread_idx) {
             p_bind = &entry.bind;
             DeviceOrchestrationConfigFunc *p_config_func = &entry.config_func;
 
-            // Entry values arrive either in the descriptor already or as raw
-            // bytes appended to this launch's arguments. Adopt the launch form
-            // before anything reads the storage, and only after the offset, the
-            // counts and the source agree with the descriptor's own — a payload
-            // address formed from unchecked values is what this ordering
-            // prevents. Runs before create_from_entry_storage below, and only on
-            // the orchestrator thread: the scheduler threads are still waiting
-            // on runtime_init_ready_, and nothing else reads these values.
+            // Onboard entry values are decoded from this thread's RTS packet.
+            // Simulation uses the resident descriptor. Admission precedes
+            // construction of the argument references and uses the existing
+            // error path while scheduler threads wait for runtime_init_ready_.
             const auto entry_view = get_platform_entry_args(thread_idx);
-            const bool kernel_invocation =
-                entry_view.source == static_cast<uint32_t>(EntryArgsSource::KernelInvocation);
-            const bool args_admitted = kernel_invocation ? simpler::tmr::admit_kernel_launch_entry(
-                                                               *runtime, entry_view, entry.kernel_identity,
-                                                               get_platform_run_result_epoch(), &kernel_args_storage_
-                                                           ) :
-                                                           adopt_launch_entry_args(runtime, thread_idx);
+            const bool launch_entry = entry_view.source == static_cast<uint32_t>(EntryArgsSource::RuntimeLaunch);
+            const bool args_admitted = launch_entry ?
+                                           simpler::tmr::admit_launch_entry(
+                                               *runtime, entry_view, entry.entry_identity,
+                                               get_platform_run_result_epoch(), &launch_entry_storage_
+                                           ) :
+                                           entry_view.source == static_cast<uint32_t>(EntryArgsSource::Descriptor) &&
+                                               runtime->get_entry_args_source() == EntryArgsSource::Descriptor;
             if (!args_admitted) {
                 // Pre-runtime failure, reported by the thread's own return: rt
                 // and the SM header do not exist yet, so there is no shared
@@ -716,7 +671,7 @@ int32_t AicpuExecutor::run_orchestration(Runtime *runtime, int32_t thread_idx) {
 
             // Build the entry-arg once per run; both the config call below and
             // the orchestration entry (consumed at orch_args_cached_) use it.
-            const auto &invocation_args = kernel_invocation ? kernel_args_storage_ : runtime->get_orch_args();
+            const auto &invocation_args = launch_entry ? launch_entry_storage_ : runtime->get_orch_args();
             orch_args_cached_.create_from_entry_storage(invocation_args);
 
             // Validate arg count on every run against the registered SO.
@@ -1183,7 +1138,7 @@ void AicpuExecutor::deinit(Runtime * /*runtime*/) {
     sched_ctx_.deinit();
 
     orch_args_cached_.reset();
-    kernel_args_storage_.clear();
+    launch_entry_storage_.clear();
     // orch_so_table_ entries are intentionally preserved across deinit: they
     // are loaded once by register_callable and consumed by every subsequent
     // run. The destructor releases them at process teardown.
@@ -1224,7 +1179,7 @@ extern "C" __attribute__((visibility("default"))) int simpler_aicpu_register_cal
         return rc;
     }
     LOG_INFO("simpler_aicpu_register_callable: completed for callable_id=%d", args->active_callable_id);
-    g_aicpu_executor.orch_so_table_[args->active_callable_id].kernel_identity = {
+    g_aicpu_executor.orch_so_table_[args->active_callable_id].entry_identity = {
         args->active_callable_id, args->residency_generation, args->tensor_count, args->scalar_count
     };
     return 0;

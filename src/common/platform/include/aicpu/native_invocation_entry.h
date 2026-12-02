@@ -26,13 +26,16 @@ struct NativeInvocationEntry {
     const void *execution_image{nullptr};
     int32_t (*restore_execution_image)(const void *, size_t){nullptr};
     size_t execution_image_bytes{0};
+    int32_t preflight_status{0};
 
     static int32_t initialize(void *opaque) {
         auto &entry = *static_cast<NativeInvocationEntry *>(opaque);
         if (entry.begin == nullptr || entry.reset == nullptr || entry.finish == nullptr) return -1;
         const int32_t rc = entry.begin(entry.callbacks, entry.result_base, entry.result_epoch);
         entry.reset();
-        if (rc == 0 && entry.execution_image != nullptr) {
+        if (rc != 0) return rc;
+        if (entry.preflight_status != 0) return entry.preflight_status;
+        if (entry.execution_image != nullptr) {
             if (entry.restore_execution_image == nullptr) return -1;
             return entry.restore_execution_image(entry.execution_image, entry.execution_image_bytes);
         }

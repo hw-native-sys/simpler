@@ -21,6 +21,7 @@
 #include "aicore/aicore_profiling_state.h"
 #include "aicpu/abort_aicore_startup.h"
 #include "aicpu/native_invocation_entry.h"
+#include "aicpu/runtime_launch_view.h"
 #include "aicpu/device_run_result_base_aicpu.h"
 #include "common/native_invocation_evidence.h"
 #include "aicore/aicore_profiling_state.h"
@@ -45,9 +46,15 @@ int32_t finish(int32_t index, int32_t rc) {
     if (finishes.fetch_add(1) == 2 && !retired.load()) std::_Exit(20);
     return aicpu_finish_native_invocation(index, rc);
 }
+template <typename Descriptor>
+void set_empty_launch_tail(Descriptor &desc) {
+    if constexpr (sizeof(Descriptor) != RUNTIME_LAUNCH_DESCRIPTOR_BYTES)
+        desc.entry_args_source_ = static_cast<uint32_t>(EntryArgsSource::RuntimeLaunch);
+}
+
 // The subprocess bounds a broken startup/retirement wait without leaving live
 // core threads behind. This runs the actual executor and register protocol.
-void rejected_launch(uint32_t mode, bool valid_base = true) {
+void rejected_launch(uint32_t mode, bool valid_base = true, bool reject_payload = false) {
     auto runtime = std::make_unique<Runtime>();
     runtime->dev.worker_count = 1;
 #ifdef TEST_CALENDAR_STARTUP
@@ -64,11 +71,26 @@ void rejected_launch(uint32_t mode, bool valid_base = true) {
     std::array<uint64_t, PLATFORM_MAX_CORES> regs{};
     regs[0] = reinterpret_cast<uint64_t>(registers.data());
     NativeInvocationResultStorage result;
+    constexpr size_t payload_offset = runtime_launch_payload_offset(RUNTIME_LAUNCH_DESCRIPTOR_BYTES);
+    alignas(64) std::array<unsigned char, payload_offset + 1> packet{};
+    auto &header = *reinterpret_cast<KernelArgs *>(packet.data());
+    header.runtime_descriptor_bytes = RUNTIME_LAUNCH_DESCRIPTOR_BYTES;
+    header.runtime_section = {LAUNCH_ENVELOPE_HEADER_BYTES, static_cast<uint32_t>(packet.size())};
+    header.run_result_data_base = reinterpret_cast<uint64_t>(&result);
+    header.run_result_epoch = report_epoch;
+    header.regs = reinterpret_cast<uint64_t>(regs.data());
+    runtime->set_aicpu_launch_count(3);
+    runtime->set_aicpu_allowed_cpu_count(1);
+    runtime->get_aicpu_allowed_cpus()[0] = sched_getcpu();
+    set_empty_launch_tail(runtime->dev);
+    // The fixture's control names a real local shared state and register target.
+    // An extra tail byte makes the argument section inconsistent with its counts.
+    std::memcpy(packet.data() + LAUNCH_ENVELOPE_HEADER_BYTES, &runtime->dev, RUNTIME_LAUNCH_DESCRIPTOR_BYTES);
     for (int round = 0; round < 2; ++round) {
         registers.fill(0);
         finishes = 0;
         retired = false;
-        reject_binding = true;
+        reject_binding = !reject_payload;
         std::atomic<bool> core_returned{false};
         std::thread core([&] {
             aicore_execute(runtime.get(), 0, CoreType::AIC);
@@ -78,9 +100,20 @@ void rejected_launch(uint32_t mode, bool valid_base = true) {
         std::array<std::thread, 3> callbacks;
         for (auto &callback : callbacks)
             callback = std::thread([&] {
+                RuntimeLaunchView view;
+                Runtime *control = runtime.get();
+                if (reject_payload) {
+                    control = view.bind(header);
+                    if (control != nullptr) std::_Exit(28);
+                    control = view.control_for_rejection();
+                    if (control == nullptr || view.execution_image() != nullptr ||
+                        view.entry_args().args_base != nullptr)
+                        std::_Exit(28);
+                }
                 NativeInvocationEntry invocation{
                     3, reinterpret_cast<uint64_t>(&result), report_epoch, aicpu_begin_native_invocation, [] {}, finish
                 };
+                invocation.preflight_status = reject_payload ? -1 : 0;
                 const auto gate = platform_aicpu_entry_gate_filter(allowed, 1, 3, invocation.initializer());
                 if (gate.status == 0 || gate.execute) std::_Exit(21);
                 invocation.complete(
@@ -90,9 +123,7 @@ void rejected_launch(uint32_t mode, bool valid_base = true) {
                         return 0;
                     },
                     [&] {
-                        if (abort_aicore_startup(
-                                runtime.get(), reinterpret_cast<uint64_t>(regs.data()), report_epoch
-                            ) != 0)
+                        if (abort_aicore_startup(control, reinterpret_cast<uint64_t>(regs.data()), report_epoch) != 0)
                             std::_Exit(22);
                         retired = true;
                     }
@@ -134,6 +165,57 @@ TEST(AbortAicoreStartupDeathTest, BindingFailureRetiresRealCoreBeforeLastCallbac
         EXPECT_EXIT(rejected_launch(SCHEDULER_RUNTIME_MODE_CALENDAR, false), testing::ExitedWithCode(0), "");
 #endif
     }
+}
+
+TEST(AbortAicoreStartupDeathTest, RejectedPayloadRetiresRealCoreBeforeLastCallback) {
+    EXPECT_EXIT(rejected_launch(0, true, true), testing::ExitedWithCode(0), "");
+#ifdef TEST_CALENDAR_STARTUP
+    EXPECT_EXIT(rejected_launch(SCHEDULER_RUNTIME_MODE_CALENDAR, true, true), testing::ExitedWithCode(0), "");
+#endif
+}
+
+TEST(AbortAicoreStartup, RejectionControlNeedsValidFramingAndStartupBinding) {
+    auto runtime = std::make_unique<Runtime>();
+    runtime->set_worker_count(1);
+    runtime->set_aicpu_launch_count(3);
+    runtime->set_aicpu_allowed_cpu_count(1);
+    set_empty_launch_tail(runtime->dev);
+    constexpr auto payload_offset = runtime_launch_payload_offset(RUNTIME_LAUNCH_DESCRIPTOR_BYTES);
+    alignas(64) std::array<unsigned char, payload_offset + 1> packet{};
+    auto &header = *reinterpret_cast<KernelArgs *>(packet.data());
+    header.runtime_descriptor_bytes = RUNTIME_LAUNCH_DESCRIPTOR_BYTES;
+    header.runtime_section = {LAUNCH_ENVELOPE_HEADER_BYTES, static_cast<uint32_t>(packet.size())};
+    header.run_result_epoch = report_epoch;
+    std::array<uint64_t, PLATFORM_MAX_CORES> regs{};
+    header.regs = reinterpret_cast<uint64_t>(regs.data());
+    auto refresh = [&] {
+        std::memcpy(packet.data() + LAUNCH_ENVELOPE_HEADER_BYTES, &runtime->dev, RUNTIME_LAUNCH_DESCRIPTOR_BYTES);
+    };
+    refresh();
+    RuntimeLaunchView view;
+    EXPECT_EQ(view.bind(header), nullptr);
+    ASSERT_NE(view.control_for_rejection(), nullptr);
+    EXPECT_EQ(view.control_for_rejection()->get_workers(), runtime->get_workers());
+    EXPECT_EQ(view.entry_args().args_base, nullptr);
+    EXPECT_EQ(view.execution_image(), nullptr);
+    // A subsequent valid packet must not retain a rejection view.
+    --header.runtime_section.packet_bytes;
+    EXPECT_NE(view.bind(header), nullptr);
+    EXPECT_EQ(view.control_for_rejection(), nullptr);
+    --header.runtime_section.packet_bytes;
+    EXPECT_EQ(view.bind(header), nullptr);
+    EXPECT_EQ(view.control_for_rejection(), nullptr);
+    header.runtime_section.packet_bytes = static_cast<uint32_t>(packet.size());
+    const auto state = runtime->dev.shared_state_addr;
+    runtime->dev.shared_state_addr = 0;
+    refresh();
+    EXPECT_EQ(view.bind(header), nullptr);
+    EXPECT_EQ(view.control_for_rejection(), nullptr);
+    runtime->dev.shared_state_addr = state;
+    runtime->set_aicpu_launch_count(PLATFORM_MAX_AICPU_THREADS_JUST_FOR_LAUNCH + 1);
+    refresh();
+    EXPECT_EQ(view.bind(header), nullptr);
+    EXPECT_EQ(view.control_for_rejection(), nullptr);
 }
 
 // Shorten only negative-path deadlines; successful protocol tests retain the

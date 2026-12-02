@@ -823,7 +823,7 @@ registration ownership and stream-stop confirmation.
 All runtime libraries, bindings, communication-context producers and compiled
 kernels must come from the same simpler build and be updated together. This
 follows the same-build contract used by `BufferDescriptor` and
-`SimplerKernelInvocationHeader`. There is no per-context ABI version check,
+`DeviceRuntimeLaunchDesc`. There is no per-context ABI version check,
 layout negotiation or support for mixing old and new runtime artifacts, including
 on global-domain paths. Rebuild/reinstall the complete artifact set after a
 layout or C API change. The global-domain descriptor wire version is a separate

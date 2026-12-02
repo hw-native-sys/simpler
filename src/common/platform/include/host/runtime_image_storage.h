@@ -25,16 +25,15 @@ struct RuntimeImagePacketLayout {
     size_t packet_bytes{0};
 
     static bool make(
-        size_t prefix_bytes, size_t descriptor_bytes, size_t alignment, size_t image_bytes, size_t references,
+        size_t descriptor_bytes, size_t payload_bytes, size_t image_bytes, size_t references,
         RuntimeImagePacketLayout &out
     ) {
-        if (alignment == 0 || alignment > UINT32_MAX || prefix_bytes > UINT32_MAX - alignment ||
-            descriptor_bytes > UINT32_MAX)
-            return false;
+        if (descriptor_bytes > UINT32_MAX) return false;
         RuntimeImagePacketLayout next{};
-        next.descriptor_offset = (prefix_bytes + alignment - 1) / alignment * alignment;
-        if (descriptor_bytes > UINT32_MAX - next.descriptor_offset) return false;
-        next.packet_bytes = next.descriptor_offset + descriptor_bytes;
+        next.descriptor_offset = LAUNCH_ENVELOPE_HEADER_BYTES;
+        const size_t payload_offset = runtime_launch_payload_offset(descriptor_bytes);
+        if (payload_offset > UINT32_MAX || payload_bytes > UINT32_MAX - payload_offset) return false;
+        next.packet_bytes = payload_offset + payload_bytes;
         if (image_bytes != 0) {
             const uint64_t offset = hbg_execution_image_offset(next.packet_bytes);
             if (offset > UINT32_MAX - sizeof(HbgExecutionImage)) return false;

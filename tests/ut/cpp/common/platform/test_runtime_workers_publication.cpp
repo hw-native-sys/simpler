@@ -53,22 +53,18 @@ protected:
     // reset in finalize() is what reclaims it.
     size_t expected_leaked_allocations = 0;
 
-    uint64_t steady_bytes() const { return runtime_device_copy_size(runtime); }
-
-    // One prepare+publish against the slot, returning the publish rc.
-    int publish_once() {
-        const int prepare_rc = helper.prepare_runtime_args(runtime, allocator, slot);
-        if (prepare_rc != 0) return prepare_rc;
-        return helper.publish_runtime_args(/*launch_route_permitted=*/false, this, rts.sink);
-    }
-
     int prepare_replayable() {
         runtime.set_active_callable_id(3);
         helper.args.run_result_epoch = 19;
-        const int rc = helper.prepare_runtime_args(runtime, allocator, slot, true);
+        const int rc = helper.prepare_runtime_args(runtime, allocator, slot);
         if (rc != 0) return rc;
         const auto plan = runtime_launch_entry_args_plan(runtime);
-        return plan.supported ? helper.prepare_kernel_invocation({3, 7, plan.tensor_count, plan.scalar_count}) : 0;
+        return plan.supported ? helper.prepare_entry_args({3, 7, plan.tensor_count, plan.scalar_count}) : 0;
+    }
+
+    int publish_once() {
+        const int rc = prepare_replayable();
+        return rc != 0 ? rc : helper.publish_runtime_args(this, rts.sink);
     }
 
     // The block's handshake region, as the device would see it.
@@ -133,123 +129,34 @@ rtMemcpyAsync(void *dst, uint64_t capacity, const void *src, uint64_t bytes, rtM
 }
 extern "C" rtError_t rtStreamQuery(rtStream_t) { return 0; }
 extern "C" const char *aclGetRecentErrMsg() { return nullptr; }
-// These cases drive the publication step with the launch route refused, so the
-// permit never consults a live stream; the query only has to link.
+// The production publication path no longer consults capture status.
 extern "C" aclError aclmdlRICaptureGetInfo(aclrtStream, aclmdlRICaptureStatus *status, aclmdlRI *) {
     if (status != nullptr) *status = ACL_MODEL_RI_CAPTURE_STATUS_ACTIVE;
     return ACL_SUCCESS;
 }
 
-TEST_F(WorkersPublication, PreparationInitializesSharedWorkersBeforeDescriptorPublication) {
+TEST_F(WorkersPublication, FirstAndLaterPacketsKeepOneSharedStateWithoutReinitializingReports) {
     ASSERT_EQ(publish_once(), 0);
-
-    EXPECT_EQ(rts.copies, 1);
-    EXPECT_EQ(rts.initializations, 1);
-    EXPECT_EQ(rts.last_copy_bytes, steady_bytes());
-    EXPECT_TRUE(slot.workers_initialized);
-    EXPECT_TRUE(device_workers_all(0u)) << "the block's handshake region still holds allocator bytes";
-}
-
-TEST_F(WorkersPublication, ReusedSharedWorkersAreNotReinitialized) {
-    ASSERT_EQ(publish_once(), 0);
-    helper.release_run_view();
-
-    // Stand in for what the device wrote during the first run. A second
-    // publication that carried this region would erase it.
-    std::memset(const_cast<unsigned char *>(device_workers()), 0x5a, sizeof(RuntimeSharedState::workers));
-
-    ASSERT_EQ(publish_once(), 0);
-    EXPECT_EQ(rts.copies, 2) << "still one H2D per publication";
-    EXPECT_EQ(rts.last_copy_bytes, steady_bytes());
-    EXPECT_EQ(rts.initializations, 1);
-    EXPECT_TRUE(device_workers_all(0x5a)) << "a steady-state run overwrote the device's own handshake words";
-}
-
-TEST_F(WorkersPublication, FailedDescriptorPublicationPreservesInitializedSharedWorkers) {
-    rts.copy_rc = -91;
-    EXPECT_EQ(publish_once(), -91);
     EXPECT_TRUE(slot.workers_initialized);
     EXPECT_TRUE(device_workers_all(0u));
-    EXPECT_NE(slot.runtime_args, nullptr);
-    EXPECT_EQ(rts.frees, 0);
-    rts.copy_rc = 0;
-    ASSERT_EQ(publish_once(), 0);
-    EXPECT_EQ(rts.initializations, 1);
-    EXPECT_EQ(rts.last_copy_bytes, steady_bytes());
-}
-
-TEST_F(WorkersPublication, ANewAllocationDoesNotInheritInitialization) {
-    ASSERT_EQ(publish_once(), 0);
-    ASSERT_TRUE(slot.workers_initialized);
-
-    ASSERT_EQ(release_slot_persistent_args(slot, allocator), 0);
-    EXPECT_EQ(slot.runtime_args, nullptr);
-    EXPECT_FALSE(slot.workers_initialized) << "the verdict belonged to the freed block";
-
-    ASSERT_EQ(publish_once(), 0);
-    EXPECT_EQ(rts.allocations, 4);
-    EXPECT_EQ(rts.initializations, 2);
-}
-
-TEST_F(WorkersPublication, AnAbandonedSlotDoesNotInheritInitialization) {
-    ASSERT_EQ(publish_once(), 0);
-    ASSERT_TRUE(slot.workers_initialized);
-
-    // The quarantine path drops ownership without freeing: the card is poisoned
-    // and per-resource frees are unsafe.
-    void *abandoned_source = slot.runtime_upload_source;
-    abandon_slot_persistent_args(slot);
-    std::free(abandoned_source);
-    expected_leaked_allocations = 2;
-    EXPECT_EQ(slot.runtime_args, nullptr);
-    EXPECT_EQ(slot.runtime_bytes, 0U);
-    EXPECT_FALSE(slot.workers_initialized);
-    EXPECT_EQ(rts.frees, 0);
-
-    helper.release_run_view();
-    ASSERT_EQ(publish_once(), 0);
-    EXPECT_EQ(rts.last_copy_bytes, steady_bytes());
-}
-
-TEST_F(WorkersPublication, PreparationInitializesSharedStateWithoutPublishingDescriptor) {
-    ASSERT_EQ(helper.prepare_runtime_args(runtime, allocator, slot), 0);
-    EXPECT_TRUE(slot.workers_initialized);
-    EXPECT_EQ(rts.copies, 0);
-    EXPECT_EQ(rts.initializations, 1);
-    EXPECT_FALSE(helper.runtime_args_published());
-    helper.release_run_view();
-    ASSERT_EQ(publish_once(), 0);
-    EXPECT_EQ(rts.initializations, 1);
-    EXPECT_EQ(rts.last_copy_bytes, steady_bytes());
-}
-
-TEST_F(WorkersPublication, ReplayablePublicationCannotOverwriteDeviceReports) {
-    ASSERT_EQ(prepare_replayable(), 0);
-    EXPECT_TRUE(slot.workers_initialized);
     EXPECT_EQ(rts.initializations, 1);
     EXPECT_EQ(rts.copies, 0);
-    EXPECT_TRUE(device_workers_all(0u));
-    EXPECT_EQ(slot.runtime_args, nullptr);
-    EXPECT_EQ(slot.runtime_upload_source, nullptr);
-    ASSERT_EQ(helper.publish_runtime_args(true, this, rts.sink, true), 0);
-    EXPECT_EQ(rts.copies, 0);
+    auto *shared = slot.shared_state;
     std::memset(const_cast<unsigned char *>(device_workers()), 0x5a, sizeof(RuntimeSharedState::workers));
-    std::vector<unsigned char> recorded(helper.launch_payload_bytes());
-    std::memcpy(recorded.data(), helper.launch_payload(), recorded.size());
     helper.release_run_view();
-    ASSERT_EQ(prepare_replayable(), 0);
-    ASSERT_EQ(helper.publish_runtime_args(true, this, rts.sink, true), 0);
-    EXPECT_EQ(rts.initializations, 1);
-    EXPECT_EQ(rts.copies, 0);
+    ASSERT_EQ(publish_once(), 0);
     EXPECT_TRUE(device_workers_all(0x5a));
+    EXPECT_EQ(slot.shared_state, shared);
+    EXPECT_EQ(rts.allocations, 1);
+    EXPECT_EQ(rts.initializations, 1);
+    EXPECT_EQ(rts.copies, 0);
 }
 
-TEST_F(WorkersPublication, FailedReplayInitializationIsRetriedOnTheRetainedAllocation) {
+TEST_F(WorkersPublication, FailedInitializationRetainsAllocationForRetry) {
     rts.initialization_rc = -82;
     EXPECT_EQ(prepare_replayable(), -82);
     EXPECT_FALSE(slot.workers_initialized);
-    EXPECT_EQ(rts.copies, 0);
-    EXPECT_EQ(rts.initializations, 1);
+    EXPECT_FALSE(helper.launchable());
     auto *allocation = slot.shared_state;
     ASSERT_NE(allocation, nullptr);
     rts.initialization_rc = 0;
@@ -260,35 +167,60 @@ TEST_F(WorkersPublication, FailedReplayInitializationIsRetriedOnTheRetainedAlloc
     EXPECT_TRUE(device_workers_all(0u));
 }
 
-TEST_F(WorkersPublication, FailedDeviceFreeRetainsTrimHistoryUntilAllocationEnds) {
+TEST_F(WorkersPublication, FailedMetadataPublicationDoesNotReinitializeReports) {
+    uint64_t value = 7, target = 0;
+    HostMetadataRegion region{&target, &value, sizeof(value)};
+    ASSERT_EQ(slot.staged_launch_metadata.prepare(&region, 1), 0);
+    rts.copy_rc = -91;
+    EXPECT_EQ(publish_once(), -91);
+    EXPECT_TRUE(slot.workers_initialized);
+    EXPECT_FALSE(helper.launchable());
+    EXPECT_EQ(target, 0u);
+    ASSERT_EQ(slot.staged_launch_metadata.prepare(&region, 1), 0);
+    rts.copy_rc = 0;
     ASSERT_EQ(publish_once(), 0);
-    slot.entry_cache_qualification.published(1);
-    slot.entry_cache_qualification.observe_success(1);
-    slot.entry_cmo_may_have_trimmed = true;
-    auto *allocation = slot.runtime_args;
-    rts.free_rc = -71;
-    EXPECT_EQ(release_slot_persistent_args(slot, allocator), -71);
-    EXPECT_EQ(slot.runtime_args, allocation);
-    EXPECT_FALSE(slot.entry_cache_qualification.eligible());
-    EXPECT_TRUE(slot.entry_cmo_may_have_trimmed);
-    rts.free_rc = 0;
-    EXPECT_EQ(release_slot_persistent_args(slot, allocator), 0);
-    EXPECT_FALSE(slot.entry_cmo_may_have_trimmed);
+    EXPECT_EQ(target, value);
+    EXPECT_EQ(rts.initializations, 1);
+    EXPECT_EQ(rts.copies, 2);
 }
 
-TEST_F(WorkersPublication, DeviceFreeClearsHistoryEvenWhenPinnedFreeFails) {
+TEST_F(WorkersPublication, ReleasedOrAbandonedStateDoesNotInheritInitialization) {
+    ASSERT_EQ(publish_once(), 0);
+    ASSERT_EQ(release_slot_persistent_args(slot, allocator), 0);
+    EXPECT_FALSE(slot.workers_initialized);
+    helper.release_run_view();
+    ASSERT_EQ(publish_once(), 0);
+    EXPECT_EQ(rts.allocations, 2);
+    EXPECT_EQ(rts.initializations, 2);
+    auto *abandoned = slot.shared_state;
+    abandon_slot_persistent_args(slot);
+    EXPECT_FALSE(slot.workers_initialized);
+    EXPECT_EQ(slot.shared_state, nullptr);
+    EXPECT_EQ(allocator.free(abandoned), 0);
+    helper.release_run_view();
+    ASSERT_EQ(publish_once(), 0);
+    EXPECT_EQ(rts.initializations, 3);
+}
+
+TEST_F(WorkersPublication, FailedDeviceAndPinnedFreeRetainOnlyUnreleasedBacking) {
+    uint64_t value = 7, target = 0;
+    HostMetadataRegion region{&target, &value, sizeof(value)};
+    ASSERT_EQ(slot.staged_launch_metadata.prepare(&region, 1), 0);
     ASSERT_EQ(publish_once(), 0);
     helper.release_run_view();
-    slot.entry_cache_qualification.published(1);
-    slot.entry_cache_qualification.observe_success(1);
-    slot.entry_cmo_may_have_trimmed = true;
+    auto *allocation = slot.shared_state;
+    auto *source = slot.runtime_upload_source;
+    rts.free_rc = -71;
     rts.free_host_rc = -72;
+    EXPECT_EQ(release_slot_persistent_args(slot, allocator), -71);
+    EXPECT_EQ(slot.shared_state, allocation);
+    EXPECT_EQ(slot.runtime_upload_source, source);
+    rts.free_rc = 0;
     EXPECT_EQ(release_slot_persistent_args(slot, allocator), -72);
-    EXPECT_EQ(slot.runtime_args, nullptr);
-    EXPECT_FALSE(slot.entry_cache_qualification.eligible());
-    EXPECT_FALSE(slot.entry_cmo_may_have_trimmed);
+    EXPECT_EQ(slot.shared_state, nullptr);
+    EXPECT_EQ(slot.runtime_upload_source, source);
     rts.free_host_rc = 0;
-    ASSERT_EQ(publish_once(), 0);
-    EXPECT_FALSE(slot.entry_cache_qualification.eligible());
-    EXPECT_FALSE(slot.entry_cmo_may_have_trimmed);
+    ASSERT_EQ(release_slot_persistent_args(slot, allocator), 0);
+    EXPECT_FALSE(slot.workers_initialized);
+    EXPECT_EQ(slot.runtime_upload_source, nullptr);
 }

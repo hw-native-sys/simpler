@@ -165,43 +165,38 @@ TEST(EntryCacheDeinit, RacingPeerAndLocalFailureKeepTheWinningSchedulerCode) {
     EXPECT_EQ(overwritten, 0);
 }
 
-TEST(EntryCacheDeinit, FailedSnapshotFallsBackToFullThroughExecutor) {
+TEST(EntryCacheDeinit, OnboardControlIsLocalAndSimResidentDescriptorIsMaintained) {
     Runtime runtime;
-    runtime.dev.entry_args_source_ = static_cast<uint32_t>(EntryArgsSource::LaunchEnvelope);
-    runtime.dev.entry_tensor_count_ = 4;
-    PlatformEntryArgs view{
-        &runtime, LAUNCH_ENVELOPE_HEADER_BYTES, 4, 0, static_cast<uint32_t>(EntryArgsSource::LaunchEnvelope)
-    };
-    view.cache_maintenance = static_cast<uint32_t>(EntryCacheMaintenance::Live);
-    // Direct executor tests provide the affinity cell normally bound by the wrapper.
     int32_t affinity_index = 0;
     ASSERT_EQ(platform_aicpu_affinity_bind_thread(&affinity_index), 0);
     auto unbind = RAIIScopeGuard([] {
         platform_aicpu_affinity_bind_thread(nullptr);
     });
-    set_platform_entry_args(0, view);
     AicpuExecutor executor;
-    for (auto verdict : {DeviceRunVerdict::Ok, DeviceRunVerdict::Error, DeviceRunVerdict::None, DeviceRunVerdict::Ok}) {
-        const bool success = verdict == DeviceRunVerdict::Ok;
-        executor.terminal_publisher_.take(
-            RunTerminalSelection{
-                verdict, success ? 0 : -7, success ? DeviceRunCodeSource::None : DeviceRunCodeSource::ThreadRc
-            },
-            nullptr, 0
-        );
-        invalidations.clear();
-        executor.deinit(&runtime);
-        if (success) {
-            ASSERT_EQ(invalidations.size(), 2u);
-            EXPECT_EQ(invalidations[0].first, &runtime);
-            EXPECT_EQ(invalidations[0].second, simpler::tmr::entry_tensor_offset + 4 * sizeof(Tensor));
-            EXPECT_EQ(invalidations[1].first, runtime.get_workers());
-        } else {
-            ASSERT_EQ(invalidations.size(), 2u);
-            EXPECT_EQ(invalidations[0].first, &runtime);
-            EXPECT_EQ(invalidations[0].second, sizeof(runtime.dev));
+    for (bool onboard : {false, true}) {
+        PlatformEntryArgs view{};
+        view.source = static_cast<uint32_t>(onboard ? EntryArgsSource::RuntimeLaunch : EntryArgsSource::Descriptor);
+        if (onboard) view.runtime_descriptor_bytes = RUNTIME_LAUNCH_DESCRIPTOR_BYTES;
+        set_platform_entry_args(0, view);
+        for (auto verdict : {DeviceRunVerdict::Ok, DeviceRunVerdict::Error, DeviceRunVerdict::None}) {
+            const bool success = verdict == DeviceRunVerdict::Ok;
+            executor.terminal_publisher_.take(
+                RunTerminalSelection{
+                    verdict, success ? 0 : -7, success ? DeviceRunCodeSource::None : DeviceRunCodeSource::ThreadRc
+                },
+                nullptr, 0
+            );
+            invalidations.clear();
+            executor.deinit(&runtime);
+            ASSERT_EQ(invalidations.size(), onboard ? 1u : 2u);
+            if (!onboard) {
+                EXPECT_EQ(invalidations.front().first, &runtime);
+                EXPECT_EQ(invalidations.front().second, sizeof(runtime.dev));
+            }
+            EXPECT_EQ(invalidations.back().first, runtime.get_workers());
+            EXPECT_EQ(invalidations.back().second, sizeof(RuntimeSharedState));
+            EXPECT_EQ(executor.terminal_publisher_.snapshot_is_ok(), success);
         }
-        EXPECT_EQ(executor.terminal_publisher_.snapshot_is_ok(), success);
     }
     set_platform_entry_args(0, {});
 }
