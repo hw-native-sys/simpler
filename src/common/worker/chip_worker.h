@@ -100,6 +100,7 @@ public:
     };
 
     ChipWorker() = default;
+    static std::shared_ptr<ChipWorker> for_device_group(std::string directory, std::vector<int32_t> device_ids);
     ~ChipWorker();
 
     ChipWorker(const ChipWorker &) = delete;
@@ -153,8 +154,7 @@ public:
         const std::string &dispatcher_path, int device_id, const CallConfig *prewarm_config = nullptr,
         bool enable_sdma = false, const std::string &sim_context_path = "", const std::string &sdma_warmup_path = "",
         bool collect_across_runs = false, uint64_t workspace_budget_bytes = 0, bool manage_workspace = false,
-        uint32_t requested_pipeline_depth = 0, std::optional<uint64_t> borrowed_context_generation = std::nullopt,
-        std::optional<std::pair<int, bool>> global_memory_backing = std::nullopt
+        uint32_t requested_pipeline_depth = 0, std::optional<uint64_t> borrowed_context_generation = std::nullopt
     );
 
     /**
@@ -652,7 +652,11 @@ public:
     std::pair<uint64_t, uint64_t> get_fixed_memory_window(int32_t core_id) const;
 
 private:
-    using CreateDeviceContextFn = void *(*)();
+    struct DeviceGroup {
+        std::string directory;
+        std::vector<int32_t> device_ids;
+    };
+    std::optional<DeviceGroup> device_group_;
     using DestroyDeviceContextFn = void (*)(void *);
     using DeviceMallocCtxFn = void *(*)(void *, size_t);
     using DeviceFreeCtxFn = void (*)(void *, void *);
@@ -761,7 +765,6 @@ private:
     void require_comm_reclamation_safe() const;
 
     std::shared_ptr<RuntimeModule> runtime_module_;
-    CreateDeviceContextFn create_device_context_fn_ = nullptr;
     DestroyDeviceContextFn destroy_device_context_fn_ = nullptr;
     DeviceMallocCtxFn device_malloc_ctx_fn_ = nullptr;
     DeviceFreeCtxFn device_free_ctx_fn_ = nullptr;

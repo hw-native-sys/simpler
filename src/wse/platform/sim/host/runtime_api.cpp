@@ -591,9 +591,8 @@ int finalize_device(DeviceContextHandle ctx) {
     }
 }
 
-const char *simpler_get_init_error_ctx(DeviceContextHandle) {
-    // Sim does not retain a context-specific initialization diagnostic.
-    return nullptr;
+const char *simpler_get_init_error_ctx(DeviceContextHandle ctx) {
+    return ctx ? static_cast<WseHostRunner *>(ctx)->initialization_error() : nullptr;
 }
 
 int simpler_init(
@@ -616,6 +615,8 @@ int simpler_init(
 
     WseHostRunner *runner = static_cast<WseHostRunner *>(ctx);
 
+    runner->set_initialization_error("");
+
     // Latching the identity is the first thing this entry does, so a context
     // that already belongs to kernel mode is refused before any process- or
     // runner-state mutation below. Latching PROGRAM is idempotent, which is
@@ -625,6 +626,13 @@ int simpler_init(
     if (latch_rc != 0) {
         LOG_ERROR("simpler_init: refused — this context already belongs to kernel mode");
         return latch_rc;
+    }
+
+    try {
+        runner->bind_group_memory(device_id);
+    } catch (const std::exception &error) {
+        runner->set_initialization_error(error.what());
+        return PTO_RUNTIME_ERR_INTERNAL;
     }
 
     runner->set_program_initialized(false);
@@ -683,6 +691,7 @@ int simpler_init(
     try {
         runner->initialize_fixed_memory();
     } catch (const std::exception &error) {
+        runner->set_initialization_error(error.what());
         LOG_ERROR("WSE fixed memory initialization failed: %s", error.what());
         return PTO_RUNTIME_ERR_INTERNAL;
     }

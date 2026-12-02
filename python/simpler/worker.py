@@ -4732,7 +4732,7 @@ def _chip_process_loop(  # noqa: PLR0913 -- chip-child entry receives binaries, 
     fork_inherited: bool = True,
     expected_parent_pid: int | None = None,
     shared_heap_files: tuple[tuple[bytes, int, tuple[int, ...]], ...] = (),
-    global_memory_backing: tuple[int, bool] | None = None,
+    device_group: tuple[str, Sequence[int]] | None = None,
 ) -> None:
     """Run in the chip child and load host_runtime.so in its own address space.
 
@@ -4751,7 +4751,7 @@ def _chip_process_loop(  # noqa: PLR0913 -- chip-child entry receives binaries, 
 
     reports_admissible_sets = False
     try:
-        cw = _ChipWorker()
+        cw = _ChipWorker() if device_group is None else _ChipWorker._for_device_group(*device_group)
         # Before init: the backend's own capability is only known once init binds the runtime, and
         # `ChipWorker.launch_depth` is where the request and that capability meet.
         if launch_depth > 1:
@@ -4768,7 +4768,6 @@ def _chip_process_loop(  # noqa: PLR0913 -- chip-child entry receives binaries, 
             # be decided while nothing has been built against the old one. The parent reads back
             # what was granted after INIT_READY and cannot change it.
             requested_pipeline_depth=pipeline_depth_request,
-            global_memory_backing=global_memory_backing,
         )
         if automatic_admission:
             # After init, which is what binds the runtime and installs the
@@ -4787,9 +4786,6 @@ def _chip_process_loop(  # noqa: PLR0913 -- chip-child entry receives binaries, 
         _write_error(buf, 1, _format_exc(f"chip_process dev={device_id} init", e))
         _mailbox_store_i32(_buffer_field_addr(buf, _OFF_STATE), _INIT_FAILED)
         return
-    finally:
-        if global_memory_backing is not None:
-            os.close(global_memory_backing[0])
 
     # Prepare every ChipCallable in the startup snapshot before publishing
     # INIT_READY, so the H2D upload + device-orch load is charged inside the
@@ -6161,24 +6157,6 @@ def _forked_child_main(buf: memoryview, label: str, setup, serve, make_group_lea
                 exit_code = 0
     finally:
         _exit_after_host_log_flush(exit_code)
-
-
-def _wse_global_memory_files(device_ids, files: contextlib.ExitStack) -> dict[int, tuple[int, bool]]:
-    """Create one anonymous backing per group of four physical devices."""
-    domains: dict[int, int] = {}
-    backings = {}
-    for index, device in sorted(enumerate(device_ids), key=operator.itemgetter(1)):
-        domain = device // 4
-        owner = domain not in domains
-        if owner:
-            if hasattr(os, "memfd_create"):
-                fd = os.memfd_create("simpler-global-memory", os.MFD_CLOEXEC)
-                files.callback(os.close, fd)
-            else:
-                fd = files.enter_context(tempfile.TemporaryFile()).fileno()
-            domains[domain] = fd
-        backings[index] = (domains[domain], owner)
-    return backings
 
 
 def _close_fork_child_fds(fds) -> None:
@@ -9881,16 +9859,24 @@ class Worker:
                 )
             self._hierarchical_start_cv.notify_all()
 
+        group_directory = None
         try:
             if self.level == 2:
                 self._init_level2(**init_options)
             elif self.level >= 3:
                 self._init_hierarchical()
-                if self._config.get("platform") == "wsesim":
-                    with contextlib.ExitStack() as files:
-                        self._start_hierarchical(files)
-                else:
+                if self._config.get("device_ids"):
+                    from simpler_setup.platform_info import DEVICE_GROUP_PLATFORMS  # noqa: PLC0415
+
+                    if self._config["platform"] in DEVICE_GROUP_PLATFORMS:
+                        group_directory = tempfile.TemporaryDirectory(prefix="simpler-device-group-")
+                if group_directory is None:
                     self._start_hierarchical()
+                else:
+                    self._start_hierarchical(group_directory.name)
+                    # All chip children have mapped their group resources by INIT_READY.
+                    group_directory.cleanup()
+                    group_directory = None
             else:
                 raise ValueError(f"Worker: level {self.level} not supported")
             # Atomic READY commit inside the exception boundary: publish the
@@ -9947,6 +9933,10 @@ class Worker:
                         self._lifecycle = _Lifecycle.FAILED
                     self._hierarchical_start_cv.notify_all()
             raise
+        finally:
+            if group_directory is not None:
+                # On partial startup the children are reaped before removing their directory.
+                group_directory.cleanup()
 
     def _validated_workspace_budget(self, platform: str) -> int:
         """Resolve this Worker's workspace budget, or refuse the request.
@@ -10265,7 +10255,7 @@ class Worker:
             )
         return os.fork()
 
-    def _start_hierarchical(self, gm_files: contextlib.ExitStack | None = None) -> None:  # noqa: PLR0912, PLR0915 -- local fork loops and remote activation share one startup deadline
+    def _start_hierarchical(self, group_directory: str | None = None) -> None:  # noqa: PLR0912, PLR0915 -- local fork loops and remote activation share one startup deadline
         """Start every local child, await the subtree, register endpoints, start the scheduler.
 
         Called by init(), which owns the lifecycle state. Repeated calls after
@@ -10278,7 +10268,7 @@ class Worker:
             return
         if self._mpi_direct_session is not None:
             self._check_mpi_controller_children()
-        device_ids = self._config.get("device_ids", [])
+        device_ids = tuple(self._config.get("device_ids", ()))
         n_sub = self._config.get("num_sub_workers", 0)
         deadline = self._startup_deadline
         # The default request, not the ceiling: a route with no local chip child never reaches a
@@ -10370,8 +10360,8 @@ class Worker:
         # task-loop variant; the base communicator is established lazily on first
         # ``orch.allocate_domain`` via CTRL_COMM_INIT.
         if device_ids:
-            backings = _wse_global_memory_files(device_ids, gm_files) if gm_files is not None else {}
             self._ensure_local_device_endpoint_identities()
+            device_group = (group_directory, device_ids) if group_directory is not None else None
             for idx, dev_id in enumerate(device_ids):
                 pid = self._launch_chip_process(
                     idx,
@@ -10388,9 +10378,6 @@ class Worker:
                         with contextlib.suppress(OSError):
                             os.setpgid(0, 0)
                     _close_fork_child_fds(self._config.get("fork_child_close_fds", ()))
-                    backing = backings.get(idx)
-                    if backing is not None:
-                        _close_fork_child_fds({fd for fd, _charge in backings.values() if fd != backing[0]})
                     # _chip_process_loop publishes INIT_READY/INIT_FAILED itself
                     # (around cw.init + ChipCallable prepare). This guard only
                     # ensures the child exits rather than unwinding into the
@@ -10416,7 +10403,7 @@ class Worker:
                             runtime=str(self._config["runtime"]),
                             prewarm_config=self._prewarm_config,
                             enable_sdma=bool(self._config.get("enable_sdma", False)),
-                            global_memory_backing=backing,
+                            device_group=device_group,
                             chip_rank=idx,
                             chip_count=len(device_ids),
                             launch_depth=(

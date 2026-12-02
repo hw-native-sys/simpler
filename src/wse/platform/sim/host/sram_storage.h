@@ -14,17 +14,29 @@
 #include <memory>
 #include <mutex>
 #include <optional>
-#include <utility>
+#include <string>
 #include <vector>
 
 namespace wse {
 // Local SRAM belongs to each Core, sync SRAM to the device and global memory to its sharing domain.
 class SramStorage {
 public:
+    struct GlobalMemoryBacking {
+        uint32_t domain_id;
+        uint64_t file_device;
+        uint64_t file_inode;
+        bool charge_capacity;
+    };
+    struct DeviceGroup {
+        std::string directory;
+        std::vector<int32_t> devices;
+        int32_t device_id;
+    };
     SramStorage();
-    std::optional<std::pair<uint64_t, uint64_t>> global_memory_backing_id() const;
-    void bind_global_memory(int fd, bool charge_capacity);
-    void initialize();
+    explicit SramStorage(DeviceGroup group);
+    void bind_group_memory(int32_t device_id);
+    GlobalMemoryBacking global_memory_backing() const;
+    void initialize(uint32_t device_id);
     MemoryWindow window(int32_t core) const;
     SramRegion sync_region() const;
     uint32_t core_count() const;
@@ -46,8 +58,8 @@ private:
     mutable std::mutex mutex_;
     using Mapping = std::unique_ptr<std::byte, Unmap>;
     static Mapping map(size_t bytes, int shared_fd = -1);
-    std::optional<std::pair<uint64_t, uint64_t>> global_backing_id_;
-    bool charge_global_capacity_{true};
+    std::optional<DeviceGroup> group_;
+    std::optional<GlobalMemoryBacking> global_backing_;
     Mapping local_{nullptr, Unmap{0}}, global_{nullptr, Unmap{0}}, sync_{nullptr, Unmap{0}};
     std::vector<uint64_t> capacities_, reserves_, runtime_used_;
     std::vector<uint64_t> starts_;

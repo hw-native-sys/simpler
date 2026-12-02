@@ -153,11 +153,13 @@ struct DeviceRunner::ActiveRun {
 };
 
 DeviceRunner::DeviceRunner() = default;
+DeviceRunner::DeviceRunner(wse::SramStorage::DeviceGroup group) :
+    sram_(std::move(group)) {}
 DeviceRunner::~DeviceRunner() { finalize(); }
 void *DeviceRunner::allocate_tensor(size_t bytes) { return host_graph_storage_.alloc(bytes); }
 void DeviceRunner::initialize_fixed_memory() {
     if (sram_.committed_bytes()) return;
-    sram_.initialize();
+    sram_.initialize(device_id_);
     const auto owner = sram_.window(0).base;
     try {
         const auto cores = sram_.core_count();
@@ -170,11 +172,8 @@ void DeviceRunner::initialize_fixed_memory() {
             windows.push_back(sram_.window(core));
         for (uint32_t core = 0; core < cores; ++core)
             dma_engines_.push_back(std::make_unique<wse::DmaEngine>(core, windows));
-        const auto backing = sram_.global_memory_backing_id();
-        wse_memory_open(
-            device_id_, wse::global_memory_domain(device_id_), backing ? backing->first : 0,
-            backing ? backing->second : 0
-        );
+        const auto backing = sram_.global_memory_backing();
+        wse_memory_open(device_id_, backing.domain_id, backing.file_device, backing.file_inode);
         for (int32_t core = wse::GLOBAL_MEMORY; core < static_cast<int32_t>(sram_.core_count()); ++core) {
             const auto window = sram_.window(core);
             if (window.bytes) caller_device_buffers_.record(reinterpret_cast<void *>(window.base), window.bytes);
@@ -474,7 +473,7 @@ DrainOutcome DeviceRunner::drain_execution(ActiveExecution &active) {
         const auto sync = sram_.sync_region();
         const auto calendar = calendar_region(sync, sram_.core_count());
         memory << "],\"global_memory\":{\"base\":" << global.base << ",\"bytes\":" << global.bytes
-               << ",\"gm_domain_id\":" << wse::global_memory_domain(device_id_)
+               << ",\"gm_domain_id\":" << sram_.global_memory_backing().domain_id
                << "},\"sync_memory\":{\"base\":" << sync.base << ",\"bytes\":" << sync.capacity
                << ",\"kernel_bytes\":" << sync.capacity - sync.reserve
                << ",\"calendar_offset\":" << sync.runtime_base - sync.base << ",\"calendar_bytes\":" << calendar.reserve

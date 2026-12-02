@@ -269,6 +269,12 @@ void ChipWorker::RuntimeStorage::abandon() noexcept {
     size_ = 0;
 }
 
+std::shared_ptr<ChipWorker> ChipWorker::for_device_group(std::string directory, std::vector<int32_t> device_ids) {
+    auto worker = std::make_shared<ChipWorker>();
+    worker->device_group_ = DeviceGroup{std::move(directory), std::move(device_ids)};
+    return worker;
+}
+
 ChipWorker::~ChipWorker() {
     try {
         finalize();
@@ -286,7 +292,7 @@ void ChipWorker::init(
     const std::string &dispatcher_path, int device_id, const CallConfig *prewarm_config, bool enable_sdma,
     const std::string &sim_context_path, const std::string &sdma_warmup_path, bool collect_across_runs,
     uint64_t workspace_budget_bytes, bool manage_workspace, uint32_t requested_pipeline_depth,
-    std::optional<uint64_t> borrowed_context_generation, std::optional<std::pair<int, bool>> global_memory_backing
+    std::optional<uint64_t> borrowed_context_generation
 ) {
     if (finalized_) {
         throw std::runtime_error("ChipWorker already finalized; cannot reinitialize");
@@ -328,8 +334,14 @@ void ChipWorker::init(
     KernelPrepareCallableFn kernel_prepare_callable_fn = nullptr;
     KernelLaunchFn kernel_launch_fn = nullptr;
     decltype(&simpler_get_init_error_ctx) get_init_error = nullptr;
+    decltype(&create_device_context) create_context = nullptr;
+    decltype(&create_device_context_for_group) create_group_context = nullptr;
     try {
-        create_device_context_fn_ = module->required<CreateDeviceContextFn>("create_device_context");
+        if (device_group_) {
+            create_group_context = module->required<decltype(create_group_context)>("create_device_context_for_group");
+        } else {
+            create_context = module->required<decltype(create_context)>("create_device_context");
+        }
         destroy_device_context_fn_ = module->required<DestroyDeviceContextFn>("destroy_device_context");
         device_malloc_ctx_fn_ = module->required<DeviceMallocCtxFn>("device_malloc_ctx");
         device_free_ctx_fn_ = module->required<DeviceFreeCtxFn>("device_free_ctx");
@@ -536,9 +548,15 @@ void ChipWorker::init(
         device_owner_reserved_ = true;
     }
     execution_environment_ = environment;
-    device_ctx_ = create_device_context_fn_();
-    if (device_ctx_ == nullptr) {
-        throw std::runtime_error("create_device_context returned null");
+    if (device_group_) {
+        device_ctx_ = create_group_context(
+            device_group_->directory.c_str(), device_group_->device_ids.data(), device_group_->device_ids.size(),
+            device_id
+        );
+        if (!device_ctx_) throw std::runtime_error("create_device_context_for_group returned null");
+    } else {
+        device_ctx_ = create_context();
+        if (!device_ctx_) throw std::runtime_error("create_device_context returned null");
     }
 
     try {
@@ -603,12 +621,6 @@ void ChipWorker::init(
     int init_rc = 0;
     std::string init_error_detail;
     try {
-        if (global_memory_backing) {
-            auto bind = module->required<decltype(&bind_global_memory_ctx)>("bind_global_memory_ctx");
-            const auto [fd, charge_capacity] = *global_memory_backing;
-            if (bind(device_ctx_, fd, charge_capacity) != 0)
-                throw std::runtime_error("failed to attach shared global memory to device");
-        }
         std::vector<uint8_t> aicpu_bytes;
         if (requires_aicpu) {
             aicpu_bytes = read_binary_file(aicpu_path);
@@ -967,7 +979,6 @@ void ChipWorker::finalize() {
 
 void ChipWorker::clear_runtime_binding(bool release_device_reservation) {
     quiesce_host_uses_fn_ = nullptr;
-    create_device_context_fn_ = nullptr;
     simpler_init_fn_ = nullptr;
     destroy_device_context_fn_ = nullptr;
     device_malloc_ctx_fn_ = nullptr;

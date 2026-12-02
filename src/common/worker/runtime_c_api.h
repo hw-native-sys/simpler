@@ -519,6 +519,14 @@ const PipelineContract *get_pipeline_contract(void);
 DeviceContextHandle create_device_context(void);
 
 /**
+ * Construct one participating device's context. The sibling IDs are physical device IDs in
+ * launch order. The parent owns the private group directory through initialization of every
+ * member. All arguments are borrowed for this call. Returns NULL on failure.
+ */
+DeviceContextHandle
+create_device_context_for_group(const char *directory, const int32_t *device_ids, size_t count, int32_t device_id);
+
+/**
  * Destroy a device context created by create_device_context().
  * The caller must finalize every prepared native run and call
  * finalize_device() first. Two conditions make this operation log an error and
@@ -621,10 +629,6 @@ int device_memory_info_ctx(DeviceContextHandle ctx, DeviceMemoryInfo *info);
  * selected memory kind returns PTO_RUNTIME_ERR_UNSUPPORTED.
  */
 int get_fixed_memory_window_ctx(DeviceContextHandle ctx, int32_t core_id, uint64_t *base, uint64_t *bytes);
-
-/* Optional for a simulator with shared global windows. Borrow fd during this
- * pre-init call and charge its capacity to one participant in the domain. */
-int bind_global_memory_ctx(DeviceContextHandle ctx, int fd, int charge_capacity);
 
 /**
  * Let the swimlane collector hold a run past its own boundary. Latched once at
