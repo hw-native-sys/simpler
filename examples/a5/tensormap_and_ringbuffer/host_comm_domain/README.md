@@ -22,9 +22,10 @@ all eight URMA results, so early task completion or missing block output fails
 verification. For each read, PTO-ISA selects the queue group of the executing
 AIV from the domain workspace.
 
-Pytest checks the Host–Device connection of both selected devices. It skips
-the four Host-source URMA cases when either device connects to the Host over
-PCIe. On that topology, cross-rank URMA reads of Host memory have reported
+Per-PR registers Host windows on two devices, checks each rank's mapped
+window and URMA context, and releases the domain. Daily also runs the four
+peer gather variants. Pytest skips those transfers when either device connects
+to the Host over PCIe. On that topology, cross-rank URMA reads of Host memory have reported
 an ACK timeout after successful memory registration. The cases run on both UB
 and HCCS. All four passed on UB hardware. HCCS has only been checked with a
 simulated link query.

@@ -160,7 +160,7 @@ def _case(name, mode=0, repeats=1, elems=SMALL_ELEMS, *, manual=True):
 
 @scene_test(level=3, runtime="tensormap_and_ringbuffer")
 class TestUrmaGet(_UrmaRegression):
-    CASES = _case("peer_fetch")
+    CASES = _case("peer_fetch", manual=False)
 
 
 @scene_test(level=3, runtime="tensormap_and_ringbuffer")
@@ -170,7 +170,7 @@ class TestUrmaPut(_UrmaRegression):
 
 @scene_test(level=3, runtime="tensormap_and_ringbuffer")
 class TestUrmaGatherScatter(_UrmaRegression):
-    CASES = _case("gather_put_scatter_get", mode=GATHER_SCATTER_MODE, repeats=2, manual=False)
+    CASES = _case("gather_put_scatter_get", mode=GATHER_SCATTER_MODE, repeats=2)
 
 
 @scene_test(level=3, runtime="tensormap_and_ringbuffer")

@@ -61,13 +61,11 @@ def multi_jetty_orch(orch, callables, task_args, config):
         orch.submit_next_level(callables.multi_jetty, args, config, worker=0)
 
 
-def _case(
-    name, *, manual=False, jetties=2, elems=CHUNK_ELEMS + TILE_ELEMS, put=0, waves=2, repeats=1, slots=1, **extra
-):
+def _case(name, *, jetties=2, elems=CHUNK_ELEMS + TILE_ELEMS, put=0, waves=2, repeats=1, slots=1, **extra):
     case = {
         "name": name,
         "platforms": ["a5"],
-        "manual": manual,
+        "manual": True,
         "config": {"device_count": 2, "num_sub_workers": 0},
         "params": {
             "jetties": jetties,
@@ -278,7 +276,6 @@ class TestUrmaMultiJettyBoundaries(_UrmaMultiJetty):
             jetties=jetties,
             elems=elems,
             put=put,
-            manual=(put, jetties, boundary) != (0, 2, "above"),
         )
         for put in (0, 1)
         for jetties in (1, 2)
@@ -294,20 +291,20 @@ class TestUrmaMultiJettyBoundaries(_UrmaMultiJetty):
 @scene_test(level=3, runtime="tensormap_and_ringbuffer")
 class TestUrmaMultiJettySmallRequests(_UrmaMultiJetty):
     CASES = [
-        _case("small_get", elems=TILE_ELEMS, repeats=16, waves=4, manual=True),
-        _case("small_put", elems=TILE_ELEMS, put=1, repeats=16, waves=4, manual=True),
-        _case("reused_small", elems=TILE_ELEMS, put=1, repeats=5, waves=1, reuse_session=True, manual=True),
+        _case("small_get", elems=TILE_ELEMS, repeats=16, waves=4),
+        _case("small_put", elems=TILE_ELEMS, put=1, repeats=16, waves=4),
+        _case("reused_small", elems=TILE_ELEMS, put=1, repeats=5, waves=1, reuse_session=True),
     ]
 
 
 @scene_test(level=3, runtime="tensormap_and_ringbuffer")
 class TestUrmaMultiJettySenders(_UrmaMultiJetty):
-    CASES = [_case("two_senders", slots=2, put=1, repeats=4, waves=3, manual=True)]
+    CASES = [_case("two_senders", slots=2, put=1, repeats=4, waves=3)]
 
 
 @scene_test(level=3, runtime="tensormap_and_ringbuffer")
 class TestUrmaMultiJettyDepth(_UrmaMultiJetty):
-    CASES = [_case("explicit_sq_depth", elems=TILE_ELEMS, put=1, repeats=16, waves=4, sq_depth=1024, manual=True)]
+    CASES = [_case("explicit_sq_depth", elems=TILE_ELEMS, put=1, repeats=16, waves=4, sq_depth=1024)]
 
 
 @scene_test(level=3, runtime="tensormap_and_ringbuffer")
@@ -318,18 +315,15 @@ class TestUrmaMultiJettyQueueWrap(_UrmaMultiJetty):
 @scene_test(level=3, runtime="tensormap_and_ringbuffer")
 class TestUrmaMultiJettyTiming(_UrmaMultiJetty):
     CASES = [
-        {
-            **_case(
-                f"timing_{'put' if put else 'get'}_{budget}_j{jetties}",
-                jetties=jetties,
-                elems=2 * CHUNK_ELEMS + TILE_ELEMS,
-                put=put,
-                waves=21,
-                sq_depth=0 if budget == "default_depth" else 2048 // jetties,
-                equal_sq_capacity=budget == "equal_sq_capacity",
-            ),
-            "manual": True,
-        }
+        _case(
+            f"timing_{'put' if put else 'get'}_{budget}_j{jetties}",
+            jetties=jetties,
+            elems=2 * CHUNK_ELEMS + TILE_ELEMS,
+            put=put,
+            waves=21,
+            sq_depth=0 if budget == "default_depth" else 2048 // jetties,
+            equal_sq_capacity=budget == "equal_sq_capacity",
+        )
         for put in (0, 1)
         for budget in ("default_depth", "equal_sq_capacity")
         for jetties in (1, 2)
