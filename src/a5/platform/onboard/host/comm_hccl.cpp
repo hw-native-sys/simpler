@@ -54,6 +54,7 @@
 #include <fstream>
 #include <memory>
 #include <map>
+#include <mutex>
 #include <set>
 #include <optional>
 #include <sstream>
@@ -66,6 +67,7 @@
 #include <unistd.h>
 
 #include "acl/acl.h"
+#include "hccl/hccl.h"
 #include "hccl/hccl_comm.h"
 #include "hccl/hccl_types.h"
 #include "pto/comm/async/sdma/sdma_workspace_manager.hpp"
@@ -149,6 +151,9 @@ struct DomainAllocation {
     std::map<uint64_t, CcuCallableRegistration *> registrations;
     uint64_t active_ccu_run = 0;
     std::vector<uint32_t> rank_ids;
+    HcclComm global_hccl_comm = nullptr;
+    uint32_t global_workspace_mask = 0;
+    size_t global_requested_window_size = 0;
     HcclComm urma_comm = nullptr;
     pto::comm::Workspace urma_workspace{};
     void *urma_workspace_addr = nullptr;
@@ -955,6 +960,110 @@ static bool validate_urma_ranks(CommHandle h, const uint32_t *rank_ids, size_t r
     return true;
 }
 
+#if PTO_COMM_WORKSPACE_URMA_SUPPORTED
+static bool has_all_layer0_ub_links(HcclComm comm, uint32_t domain_rank, uint32_t rank_count) {
+    for (uint32_t peer = 0; peer < rank_count; ++peer) {
+        if (peer == domain_rank) continue;
+        uint32_t link_num = 0;
+        CommLink *link_list = nullptr;
+        if (HcclRankGraphGetLinks(comm, 0, domain_rank, peer, &link_list, &link_num) != HCCL_SUCCESS) {
+            return false;
+        }
+        bool found = false;
+        for (uint32_t i = 0; i < link_num; ++i) {
+            const CommProtocol proto = link_list[i].linkAttr.linkProtocol;
+            if (proto == pto::comm::urma::detail::kCommProtocolUbcCtp ||
+                proto == pto::comm::urma::detail::kCommProtocolUbcTp) {
+                found = true;
+                break;
+            }
+        }
+        if (!found) return false;
+    }
+    return true;
+}
+
+struct ScopedUrmaPeerRouteGuard {
+    bool set_temp = false;
+    ScopedUrmaPeerRouteGuard(HcclComm comm, uint32_t domain_rank, uint32_t rank_count, bool allow_uplink) {
+        if (!allow_uplink) return;
+        const char *existing = std::getenv("PTO_URMA_PEER_ROUTE");
+        if (existing != nullptr && existing[0] != '\0') return;
+        if (!has_all_layer0_ub_links(comm, domain_rank, rank_count)) {
+            if (setenv("PTO_URMA_PEER_ROUTE", "uplink", 0) == 0) {
+                set_temp = true;
+            }
+        }
+    }
+    ~ScopedUrmaPeerRouteGuard() {
+        if (set_temp) {
+            unsetenv("PTO_URMA_PEER_ROUTE");
+        }
+    }
+};
+#endif
+
+static int init_urma_workspace_on_comm(
+    HcclComm comm, int log_rank, uint32_t rank_count, uint32_t domain_rank, DomainAllocation &alloc,
+    bool auto_uplink_route = false
+) try {
+    if (comm == nullptr || alloc.local_buf == nullptr || alloc.mapping_size == 0 || rank_count == 0 ||
+        domain_rank >= rank_count) {
+        return COMM_DOMAIN_URMA_CONFIG_INVALID;
+    }
+    uint64_t workspace_size = 0;
+    pto::comm::WorkspaceRequest req{};
+    req.hcclComm = reinterpret_cast<void *>(comm);
+    req.rankId = domain_rank;
+    req.rankNum = rank_count;
+    req.symmetricAddr = alloc.local_buf;
+    req.symmetricBytes = alloc.mapping_size;
+#if PTO_COMM_WORKSPACE_URMA_SUPPORTED
+    ScopedUrmaPeerRouteGuard route_guard(comm, domain_rank, rank_count, auto_uplink_route);
+    pto::comm::UrmaTransportConfig urma_config{};
+    urma_config.layout = pto::comm::urma::UrmaLayout::PER_PEER;
+    urma_config.aivCount = alloc.urma_aiv_count;
+    urma_config.jettiesPerCore = alloc.workspace_config.urma_jetties_per_aiv;
+    urma_config.sqDepth = alloc.workspace_config.urma_sq_depth;
+    req.urma = &urma_config;
+#else
+    (void)auto_uplink_route;
+#endif
+
+    const aclError size_status = pto::comm::PtoCommGetWorkspaceSize(pto::comm::DmaEngine::URMA, req, &workspace_size);
+    if (size_status != ACL_SUCCESS || workspace_size == 0) {
+        LOG_ERROR("[comm rank %d] URMA GetWorkspaceSize rejected configuration", log_rank);
+        return COMM_DOMAIN_URMA_INIT_FAILED;
+    }
+    if (aclrtMalloc(&alloc.urma_workspace_addr, workspace_size, ACL_MEM_MALLOC_HUGE_FIRST) != ACL_SUCCESS) {
+        return COMM_DOMAIN_URMA_INIT_FAILED;
+    }
+    pto::comm::Workspace workspace{};
+    const aclError status = pto::comm::CreateWorkspace(
+        pto::comm::DmaEngine::URMA, req, alloc.urma_workspace_addr, workspace_size, &workspace,
+        pto::comm::WorkspaceFailurePolicy::Retain
+    );
+    if (status != ACL_SUCCESS) {
+        LOG_ERROR("[comm rank %d] URMA workspace initialization failed", log_rank);
+        if (workspace.impl != nullptr) {
+            alloc.urma_workspace = workspace;
+        }
+        return COMM_DOMAIN_URMA_INIT_FAILED;
+    }
+    alloc.urma_workspace = workspace;
+    if (workspace.addr != alloc.urma_workspace_addr || workspace.bytes == 0 || workspace.bytes > workspace_size) {
+        LOG_ERROR("[comm rank %d] URMA manager returned an invalid workspace descriptor", log_rank);
+        return COMM_DOMAIN_URMA_WORKSPACE_INVALID;
+    }
+    return 0;
+} catch (const std::exception &e) {
+    LOG_ERROR("[comm] URMA workspace initialization threw: %s", e.what());
+    return COMM_DOMAIN_URMA_INIT_FAILED;
+} catch (...) {
+    LOG_ERROR("[comm] URMA workspace initialization threw an unknown exception");
+    return COMM_DOMAIN_URMA_INIT_FAILED;
+}
+
 static int init_urma_workspace(
     CommHandle h, uint64_t allocation_id, const uint32_t *rank_ids, uint32_t rank_count, uint32_t domain_rank,
     DomainAllocation &alloc
@@ -976,51 +1085,7 @@ static int init_urma_workspace(
         LOG_ERROR("[comm rank %d] URMA domain communicator init failed: %d", h->rank, static_cast<int>(result));
         return COMM_DOMAIN_URMA_INIT_FAILED;
     }
-    uint64_t workspace_size = 0;
-    pto::comm::WorkspaceRequest req{};
-    req.hcclComm = reinterpret_cast<void *>(alloc.urma_comm);
-    req.rankId = domain_rank;
-    req.rankNum = rank_count;
-    req.symmetricAddr = alloc.local_buf;
-    req.symmetricBytes = alloc.mapping_size;
-#if PTO_COMM_WORKSPACE_URMA_SUPPORTED
-    pto::comm::UrmaTransportConfig urma_config{};
-    urma_config.layout = pto::comm::urma::UrmaLayout::PER_PEER;
-    urma_config.aivCount = alloc.urma_aiv_count;
-    urma_config.jettiesPerCore = alloc.workspace_config.urma_jetties_per_aiv;
-    urma_config.sqDepth = alloc.workspace_config.urma_sq_depth;
-    req.urma = &urma_config;
-#endif
-
-    const aclError size_status = pto::comm::PtoCommGetWorkspaceSize(pto::comm::DmaEngine::URMA, req, &workspace_size);
-    if (size_status != ACL_SUCCESS || workspace_size == 0) {
-        LOG_ERROR("[comm rank %d] URMA GetWorkspaceSize rejected configuration", h->rank);
-        return COMM_DOMAIN_URMA_INIT_FAILED;
-    }
-    if (aclrtMalloc(&alloc.urma_workspace_addr, workspace_size, ACL_MEM_MALLOC_HUGE_FIRST) != ACL_SUCCESS) {
-        return COMM_DOMAIN_URMA_INIT_FAILED;
-    }
-    pto::comm::Workspace workspace{};
-    const aclError status = pto::comm::CreateWorkspace(
-        pto::comm::DmaEngine::URMA, req, alloc.urma_workspace_addr, workspace_size, &workspace,
-        pto::comm::WorkspaceFailurePolicy::Retain
-    );
-    if (status != ACL_SUCCESS) {
-        LOG_ERROR("[comm rank %d] URMA workspace initialization failed", h->rank);
-        if (workspace.impl != nullptr) {
-            // Keep the partially initialized manager with the domain allocation.
-            alloc.urma_workspace = workspace;
-        }
-        // Leave alloc.urma_workspace_addr owned by the domain; the abort path
-        // performs the only aclrtFree and reports unconfirmed reclamation.
-        return COMM_DOMAIN_URMA_INIT_FAILED;
-    }
-    alloc.urma_workspace = workspace;
-    if (workspace.addr != alloc.urma_workspace_addr || workspace.bytes == 0 || workspace.bytes > workspace_size) {
-        LOG_ERROR("[comm rank %d] URMA manager returned an invalid workspace descriptor", h->rank);
-        return COMM_DOMAIN_URMA_WORKSPACE_INVALID;
-    }
-    return 0;
+    return init_urma_workspace_on_comm(alloc.urma_comm, h->rank, rank_count, domain_rank, alloc);
 } catch (const std::exception &e) {
     LOG_ERROR("[comm] URMA workspace initialization threw: %s", e.what());
     return COMM_DOMAIN_URMA_INIT_FAILED;
@@ -1092,6 +1157,10 @@ static bool close_domain_resources(DomainAllocation &alloc) {
     if (alloc.urma_workspace_addr != nullptr) {
         if (aclrtFree(alloc.urma_workspace_addr) != ACL_SUCCESS) return false;
         alloc.urma_workspace_addr = nullptr;
+    }
+    if (alloc.global_hccl_comm != nullptr) {
+        if (hccl_comm_destroy(alloc.global_hccl_comm) != HCCL_SUCCESS) return false;
+        alloc.global_hccl_comm = nullptr;
     }
 #ifdef SIMPLER_ENABLE_PTO_RDMA_WORKSPACE
     pto::comm::DestroyWorkspace(&alloc.rdma_workspace);
@@ -2563,8 +2632,9 @@ extern "C" int comm_register_domain_ccu(
         auto &registration = *h->ccu_registrations.emplace(id, std::move(slot)).first->second;
         pending = id;
         allocation.registrations.emplace(id, &registration);
+        HcclComm base_comm = allocation.global_hccl_comm != nullptr ? allocation.global_hccl_comm : h->hccl_comm;
         registration.controls = simpler::ccu::prepare_hcomm_ccu_callable(
-            h->hccl_comm, collective_id, allocation.rank_ids, allocation.rank, identity, modules,
+            base_comm, collective_id, allocation.rank_ids, allocation.rank, identity, modules,
             "simpler_domain_" + std::to_string(id), registration.owner, registration.session, allocation.ccu_channels,
             ccu_id, h->ccu_stream_pool
         );
@@ -3020,20 +3090,484 @@ comm_abort_domain_windows(CommHandle h, uint64_t allocation_id, size_t rank_coun
     return release_domain_windows(h, allocation_id, rank_count, domain_rank, false);
 }
 
-extern "C" int
-comm_global_domain_prepare(uint64_t, uint32_t, uint32_t, size_t, uint32_t, CommGlobalDomainDescriptor *, uint64_t *) {
-    LOG_ERROR("[comm] Global CommDomain is not supported by the a5 backend");
+namespace {
+
+std::mutex g_global_domain_mutex;
+
+CommHandle_ *global_domain_handle() {
+    static CommHandle_ instance{};
+    static std::once_flag init_flag;
+    std::call_once(init_flag, []() { instance.next_ccu_registration = 0x10000000ULL; });
+    return &instance;
+}
+
+static_assert(
+    sizeof(HcclRootInfo) == COMM_GLOBAL_DOMAIN_MAX_ROOT_INFO_BYTES,
+    "HcclRootInfo size differs from COMM_GLOBAL_DOMAIN_MAX_ROOT_INFO_BYTES"
+);
+static_assert(
+    sizeof(CommCcuWindow) <= COMM_GLOBAL_DOMAIN_HANDLE_BYTES,
+    "CommCcuWindow exceeds COMM_GLOBAL_DOMAIN_HANDLE_BYTES"
+);
+
+static int exchange_global_ccu_windows(
+    HcclComm comm, uint32_t domain_rank, uint32_t rank_count, const CommCcuWindow &local_window,
+    size_t requested_window_size, void *&ccu_windows_dev_out
+) {
+    const size_t entry_bytes = sizeof(CommCcuWindow);
+    const size_t total_bytes = entry_bytes * static_cast<size_t>(rank_count);
+    void *send_dev = nullptr;
+    void *recv_dev = nullptr;
+    aclrtStream stream = nullptr;
+    auto cleanup = [&]() {
+        if (stream != nullptr) (void)aclrtDestroyStream(stream);
+        if (send_dev != nullptr) (void)aclrtFree(send_dev);
+        if (recv_dev != nullptr) (void)aclrtFree(recv_dev);
+    };
+    if (aclrtMalloc(&send_dev, entry_bytes, ACL_MEM_MALLOC_HUGE_FIRST) != ACL_SUCCESS ||
+        aclrtMalloc(&recv_dev, total_bytes, ACL_MEM_MALLOC_HUGE_FIRST) != ACL_SUCCESS ||
+        aclrtCreateStream(&stream) != ACL_SUCCESS) {
+        cleanup();
+        return -1;
+    }
+    if (aclrtMemcpy(send_dev, entry_bytes, &local_window, entry_bytes, ACL_MEMCPY_HOST_TO_DEVICE) != ACL_SUCCESS) {
+        cleanup();
+        return -1;
+    }
+    aclrtContext caller_context = nullptr;
+    if (aclrtGetCurrentContext(&caller_context) != ACL_SUCCESS) {
+        cleanup();
+        return -1;
+    }
+    const HcclResult hret =
+        HcclAllGather(send_dev, recv_dev, entry_bytes, HCCL_DATA_TYPE_UINT8, comm, stream);
+    const aclError restore_rc = aclrtSetCurrentContext(caller_context);
+    if (restore_rc != ACL_SUCCESS) {
+        LOG_ERROR("[global domain rank %u] restore context after HcclAllGather failed: %d", domain_rank,
+                  static_cast<int>(restore_rc));
+        cleanup();
+        return -1;
+    }
+    if (hret != HCCL_SUCCESS) {
+        LOG_ERROR("[global domain rank %u] HcclAllGather(CCU windows) failed: %d", domain_rank, static_cast<int>(hret));
+        cleanup();
+        return -1;
+    }
+    if (aclrtSynchronizeStream(stream) != ACL_SUCCESS) {
+        LOG_ERROR("[global domain rank %u] synchronize HcclAllGather(CCU windows) failed", domain_rank);
+        cleanup();
+        return -1;
+    }
+    std::vector<CommCcuWindow> gathered(rank_count);
+    if (aclrtMemcpy(gathered.data(), total_bytes, recv_dev, total_bytes, ACL_MEMCPY_DEVICE_TO_HOST) != ACL_SUCCESS) {
+        cleanup();
+        return -1;
+    }
+    (void)aclrtDestroyStream(stream);
+    stream = nullptr;
+    (void)aclrtFree(send_dev);
+    send_dev = nullptr;
+    for (uint32_t r = 0; r < rank_count; ++r) {
+        const auto &w = gathered[r];
+        if (w.address == 0 || w.size != requested_window_size || w.l2_rank != r || w.reserved != 0) {
+            LOG_ERROR(
+                "[global domain rank %u] invalid CCU window from peer %u (addr=0x%llx size=%llu l2_rank=%u)",
+                domain_rank, r, static_cast<unsigned long long>(w.address), static_cast<unsigned long long>(w.size),
+                w.l2_rank
+            );
+            (void)aclrtFree(recv_dev);
+            return -1;
+        }
+    }
+    ccu_windows_dev_out = recv_dev;
+    return 0;
+}
+
+}  // namespace
+
+extern "C" CommHandle comm_global_domain_comm_handle(void) { return global_domain_handle(); }
+
+extern "C" int comm_global_domain_prepare_ex(
+    uint64_t domain_id, uint32_t domain_rank, uint32_t rank_count, size_t window_size, uint32_t profile,
+    uint32_t workspace_mask, const CommWorkspaceConfig *workspace_config, CommGlobalDomainDescriptor *descriptor_out,
+    uint64_t *local_window_base_out, uint8_t *root_info_out, size_t *root_info_size_inout
+) try {
+    if (domain_id == 0 || rank_count == 0 || rank_count > COMM_MAX_RANK_NUM || domain_rank >= rank_count ||
+        window_size == 0 || profile != COMM_GLOBAL_DOMAIN_PROFILE_A5_HCCL || descriptor_out == nullptr ||
+        local_window_base_out == nullptr) {
+        LOG_ERROR(
+            "[global domain] prepare_ex invalid arguments (domain_id=%llu rank=%u/%u size=%zu profile=%u)",
+            static_cast<unsigned long long>(domain_id), domain_rank, rank_count, window_size, profile
+        );
+        return -1;
+    }
+    const uint32_t urma_bit = comm_workspace_bit(CommWorkspaceKind::URMA);
+    const uint32_t ccu_bit = comm_workspace_bit(CommWorkspaceKind::CCU);
+    const bool urma_requested = (workspace_mask & urma_bit) != 0;
+    const bool ccu_requested = (workspace_mask & ccu_bit) != 0;
+    if ((workspace_mask & ~compiled_comm_workspaces()) != 0 ||
+        (workspace_mask != urma_bit && workspace_mask != ccu_bit)) {
+        LOG_ERROR(
+            "[global domain rank %u] a5-hccl-v1 requires workspace_engines=('urma',) or ('ccu',), got mask 0x%x",
+            domain_rank, workspace_mask
+        );
+        return COMM_DOMAIN_WORKSPACE_UNSUPPORTED;
+    }
+    if (ccu_requested && rank_count < 2) {
+        LOG_ERROR("[global domain rank %u] CCU Global CommDomain requires at least 2 ranks", domain_rank);
+        return -1;
+    }
+    const CommWorkspaceConfig config =
+        workspace_config ? *workspace_config : CommWorkspaceConfig{1, 0, COMM_CCU_MODE_SCHED};
+    if (config.ccu_mode > COMM_CCU_MODE_SCHED) {
+        LOG_ERROR("[global domain rank %u] invalid CCU mode %u", domain_rank, config.ccu_mode);
+        return -1;
+    }
+    const uint32_t jetties = config.urma_jetties_per_aiv;
+    const uint32_t depth = config.urma_sq_depth;
+    if (jetties == 0 || jetties > pto::comm::urma::kUrmaMaxJettiesPerCore ||
+        (depth != 0 && ((depth & (depth - 1)) != 0 || depth >= (1u << 31))) ||
+        (!urma_requested && (jetties != 1 || depth != 0))) {
+        return COMM_DOMAIN_URMA_CONFIG_INVALID;
+    }
+    uint32_t aiv_count = pto::comm::urma::kUrmaAutoAivCount;
+    if (urma_requested) {
+        aiv_count = pto::comm::urma::UrmaWorkspaceManager::QueryDeviceAivCount();
+        if (aiv_count == 0 || aiv_count > pto::comm::urma::kUrmaMaxRowsPerPeer / jetties) {
+            LOG_ERROR(
+                "[global domain rank %u] URMA queue budget exceeds per-peer limit: AIVs=%u jetties=%u", domain_rank,
+                aiv_count, jetties
+            );
+            return COMM_DOMAIN_URMA_CONFIG_INVALID;
+        }
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(g_global_domain_mutex);
+        auto *gh = global_domain_handle();
+        if (gh->cleanup_failed) return COMM_RECLAMATION_UNCONFIRMED;
+        if (gh->domain_allocations.count(domain_id) != 0) {
+            LOG_ERROR("[global domain rank %u] duplicate domain_id=%llu", domain_rank,
+                      static_cast<unsigned long long>(domain_id));
+            return -1;
+        }
+    }
+
+    int32_t myDevice = -1;
+    if (aclrtGetDevice(&myDevice) != ACL_SUCCESS) {
+        LOG_ERROR("[global domain rank %u] aclrtGetDevice failed", domain_rank);
+        return -1;
+    }
+
+    auto alloc = std::make_unique<DomainAllocation>();
+    alloc->rank = static_cast<int>(domain_rank);
+    alloc->nranks = static_cast<int>(rank_count);
+    alloc->workspace_config = config;
+    alloc->urma_aiv_count = aiv_count;
+    alloc->global_workspace_mask = workspace_mask;
+    alloc->global_requested_window_size = window_size;
+    alloc->rank_ids.resize(rank_count);
+    for (uint32_t i = 0; i < rank_count; ++i) alloc->rank_ids[i] = i;
+
+    aclrtPhysicalMemProp prop{};
+    prop.handleType = ACL_MEM_HANDLE_TYPE_NONE;
+    prop.allocationType = ACL_MEM_ALLOCATION_TYPE_PINNED;
+    prop.memAttr = ACL_HBM_MEM_NORMAL;
+    prop.location.id = static_cast<uint32_t>(myDevice);
+    prop.location.type = ACL_MEM_LOCATION_TYPE_DEVICE;
+    size_t granularity = 0;
+    aclError aret = aclrtMemGetAllocationGranularity(&prop, ACL_RT_MEM_ALLOC_GRANULARITY_MINIMUM, &granularity);
+    if (aret != ACL_SUCCESS) {
+        LOG_ERROR("[global domain rank %u] GetAllocationGranularity -> %d", domain_rank, static_cast<int>(aret));
+        return -1;
+    }
+    const size_t aligned_size =
+        granularity == 0 ? window_size : ((window_size + granularity - 1) / granularity) * granularity;
+    alloc->mapping_size = aligned_size;
+    aret = aclrtMallocPhysical(&alloc->own_handle, aligned_size, &prop, 0);
+    if (aret != ACL_SUCCESS) {
+        LOG_ERROR("[global domain rank %u] MallocPhysical -> %d", domain_rank, static_cast<int>(aret));
+        return -1;
+    }
+    aret = aclrtReserveMemAddress(&alloc->local_buf, aligned_size, 0, nullptr, 0);
+    if (aret != ACL_SUCCESS) {
+        LOG_ERROR("[global domain rank %u] ReserveMemAddress -> %d", domain_rank, static_cast<int>(aret));
+        close_domain_resources(*alloc);
+        return -1;
+    }
+    aret = aclrtMapMem(alloc->local_buf, aligned_size, 0, alloc->own_handle, 0);
+    if (aret != ACL_SUCCESS) {
+        LOG_ERROR("[global domain rank %u] MapMem -> %d", domain_rank, static_cast<int>(aret));
+        close_domain_resources(*alloc);
+        return -1;
+    }
+    alloc->local_mapped = true;
+    aret = aclrtMemset(alloc->local_buf, aligned_size, 0, aligned_size);
+    if (aret != ACL_SUCCESS) {
+        LOG_ERROR("[global domain rank %u] aclrtMemset -> %d", domain_rank, static_cast<int>(aret));
+        close_domain_resources(*alloc);
+        return -1;
+    }
+
+    if (domain_rank == 0) {
+        if (root_info_out == nullptr || root_info_size_inout == nullptr ||
+            *root_info_size_inout < sizeof(HcclRootInfo)) {
+            LOG_ERROR("[global domain rank 0] root_info output buffer is too small");
+            close_domain_resources(*alloc);
+            return -1;
+        }
+        HcclRootInfo ri{};
+        aclrtContext caller_context = nullptr;
+        if (aclrtGetCurrentContext(&caller_context) != ACL_SUCCESS) {
+            close_domain_resources(*alloc);
+            return -1;
+        }
+        const HcclResult hret = hccl_get_root_info(&ri);
+        (void)aclrtSetCurrentContext(caller_context);
+        if (hret != HCCL_SUCCESS) {
+            LOG_ERROR("[global domain rank 0] HcclGetRootInfo failed: %d", static_cast<int>(hret));
+            close_domain_resources(*alloc);
+            return -1;
+        }
+        std::memcpy(root_info_out, &ri, sizeof(ri));
+        *root_info_size_inout = sizeof(ri);
+    } else if (root_info_size_inout != nullptr) {
+        *root_info_size_inout = 0;
+    }
+
+    CommGlobalDomainDescriptor descriptor{};
+    descriptor.version = COMM_GLOBAL_DOMAIN_VERSION;
+    descriptor.profile = COMM_GLOBAL_DOMAIN_PROFILE_A5_HCCL;
+    descriptor.domain_rank = domain_rank;
+    descriptor.rank_count = rank_count;
+    descriptor.mapping_size = aligned_size;
+    const uint64_t local_addr = reinterpret_cast<uint64_t>(alloc->local_buf);
+    descriptor.handle_size = sizeof(local_addr);
+    std::memcpy(descriptor.handle, &local_addr, sizeof(local_addr));
+
+    {
+        std::lock_guard<std::mutex> lock(g_global_domain_mutex);
+        auto *gh = global_domain_handle();
+        if (gh->domain_allocations.count(domain_id) != 0) {
+            close_domain_resources(*alloc);
+            return -1;
+        }
+        gh->domain_allocations.emplace(domain_id, std::move(alloc));
+    }
+
+    *descriptor_out = descriptor;
+    *local_window_base_out = local_addr;
+    return 0;
+} catch (const std::exception &e) {
+    LOG_ERROR("[global domain] prepare_ex exception: %s", e.what());
+    return -1;
+} catch (...) {
+    LOG_ERROR("[global domain] prepare_ex unknown exception");
     return -1;
 }
 
-extern "C" int comm_global_domain_import(uint64_t, const CommGlobalDomainDescriptor *, size_t, uint64_t *) {
-    LOG_ERROR("[comm] Global CommDomain is not supported by the a5 backend");
+extern "C" int comm_global_domain_import_ex(
+    uint64_t domain_id, const CommGlobalDomainDescriptor *descriptors, size_t descriptor_count,
+    const uint8_t *root_info, size_t root_info_size, uint64_t *device_ctx_out
+) try {
+    if (domain_id == 0 || descriptors == nullptr || device_ctx_out == nullptr || root_info == nullptr ||
+        root_info_size != sizeof(HcclRootInfo)) {
+        return -1;
+    }
+
+    DomainAllocation *alloc = nullptr;
+    {
+        std::lock_guard<std::mutex> lock(g_global_domain_mutex);
+        auto *gh = global_domain_handle();
+        if (gh->cleanup_failed || !gh->ccu_abort_pending_registrations.empty()) return COMM_RECLAMATION_UNCONFIRMED;
+        auto it = gh->domain_allocations.find(domain_id);
+        if (it == gh->domain_allocations.end() || it->second->initialized || it->second->device_ctx != nullptr) {
+            return -1;
+        }
+        alloc = it->second.get();
+    }
+
+    if (descriptor_count != static_cast<size_t>(alloc->nranks)) {
+        return -1;
+    }
+    std::vector<const CommGlobalDomainDescriptor *> rank_order(descriptor_count, nullptr);
+    for (size_t i = 0; i < descriptor_count; ++i) {
+        const auto &d = descriptors[i];
+        if (d.version != COMM_GLOBAL_DOMAIN_VERSION || d.profile != COMM_GLOBAL_DOMAIN_PROFILE_A5_HCCL ||
+            d.rank_count != static_cast<uint32_t>(alloc->nranks) ||
+            d.domain_rank >= static_cast<uint32_t>(alloc->nranks) || d.mapping_size != alloc->mapping_size ||
+            d.handle_size == 0 || d.handle_size > COMM_GLOBAL_DOMAIN_HANDLE_BYTES ||
+            rank_order[d.domain_rank] != nullptr) {
+            return -1;
+        }
+        rank_order[d.domain_rank] = &d;
+    }
+
+    HcclRootInfo ri{};
+    std::memcpy(&ri, root_info, sizeof(ri));
+    aclrtContext caller_context = nullptr;
+    if (aclrtGetCurrentContext(&caller_context) != ACL_SUCCESS) {
+        return -1;
+    }
+    const HcclResult hret = hccl_comm_init_root_info(
+        static_cast<uint32_t>(alloc->nranks), &ri, static_cast<uint32_t>(alloc->rank), &alloc->global_hccl_comm
+    );
+    if (aclrtSetCurrentContext(caller_context) != ACL_SUCCESS) {
+        LOG_ERROR("[global domain rank %d] restore context after HcclCommInitRootInfo failed", alloc->rank);
+        return -1;
+    }
+    if (hret != HCCL_SUCCESS || alloc->global_hccl_comm == nullptr) {
+        LOG_ERROR(
+            "[global domain rank %d] HcclCommInitRootInfo failed: %d (nranks=%d)", alloc->rank, static_cast<int>(hret),
+            alloc->nranks
+        );
+        return -1;
+    }
+
+    CommContext ctx{};
+    ctx.rankId = static_cast<uint32_t>(alloc->rank);
+    ctx.rankNum = static_cast<uint32_t>(alloc->nranks);
+    ctx.winSize = alloc->mapping_size;
+    ctx.windowsIn[alloc->rank] = reinterpret_cast<uint64_t>(alloc->local_buf);
+
+    const bool urma_requested = (alloc->global_workspace_mask & comm_workspace_bit(CommWorkspaceKind::URMA)) != 0;
+    const bool ccu_requested = (alloc->global_workspace_mask & comm_workspace_bit(CommWorkspaceKind::CCU)) != 0;
+
+    if (urma_requested) {
+        const int urma_rc = init_urma_workspace_on_comm(
+            alloc->global_hccl_comm, alloc->rank, static_cast<uint32_t>(alloc->nranks),
+            static_cast<uint32_t>(alloc->rank), *alloc, true
+        );
+        if (urma_rc != 0) {
+            LOG_ERROR("[global domain rank %d] URMA workspace init failed: %d", alloc->rank, urma_rc);
+            return urma_rc;
+        }
+        set_comm_workspace(
+            ctx, CommWorkspaceKind::URMA, reinterpret_cast<uint64_t>(alloc->urma_workspace.addr),
+            alloc->urma_workspace.bytes
+        );
+    }
+
+    if (ccu_requested) {
+        simpler::ccu::create_hcomm_domain_channels(
+            alloc->global_hccl_comm, domain_id, alloc->rank_ids, static_cast<uint32_t>(alloc->rank),
+            alloc->ccu_channels, static_cast<CommCcuMode>(alloc->workspace_config.ccu_mode)
+        );
+        CommCcuWindow local_window{
+            reinterpret_cast<uint64_t>(alloc->local_buf), alloc->global_requested_window_size, 0,
+            static_cast<uint32_t>(alloc->rank), 0
+        };
+        if (!simpler::ccu::query_window_token(local_window.address, local_window.size, local_window.token)) {
+            LOG_ERROR("[global domain rank %d] HcommCcuGetMemToken failed", alloc->rank);
+            return -1;
+        }
+        if (exchange_global_ccu_windows(
+                alloc->global_hccl_comm, static_cast<uint32_t>(alloc->rank), static_cast<uint32_t>(alloc->nranks),
+                local_window, alloc->global_requested_window_size, alloc->ccu_windows
+            ) != 0) {
+            return -1;
+        }
+        auto &workspace = alloc->ccu_workspace;
+        workspace = {};
+        workspace.struct_size = sizeof(workspace);
+        workspace.windows_addr = reinterpret_cast<uint64_t>(alloc->ccu_windows);
+        workspace.window_count = static_cast<uint32_t>(alloc->nranks);
+        workspace.window_size = sizeof(CommCcuWindow);
+        if (aclrtMalloc(&alloc->ccu_workspace_addr, sizeof(workspace), ACL_MEM_MALLOC_HUGE_FIRST) != ACL_SUCCESS ||
+            aclrtMemcpy(
+                alloc->ccu_workspace_addr, sizeof(workspace), &workspace, sizeof(workspace), ACL_MEMCPY_HOST_TO_DEVICE
+            ) != ACL_SUCCESS) {
+            LOG_ERROR("[global domain rank %d] publish CCU workspace failed", alloc->rank);
+            return -1;
+        }
+        set_comm_workspace(
+            ctx, CommWorkspaceKind::CCU, reinterpret_cast<uint64_t>(alloc->ccu_workspace_addr), sizeof(workspace)
+        );
+    }
+
+    if (comm_domain_onboard::upload_context(ctx, alloc->device_ctx, alloc->rank, "global domain") != ACL_SUCCESS) {
+        return -1;
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(g_global_domain_mutex);
+        alloc->initialized = true;
+    }
+    *device_ctx_out = reinterpret_cast<uint64_t>(alloc->device_ctx);
+    return 0;
+} catch (const std::exception &e) {
+    LOG_ERROR("[global domain] import_ex exception: %s", e.what());
+    return -1;
+} catch (...) {
+    LOG_ERROR("[global domain] import_ex unknown exception");
     return -1;
 }
 
-extern "C" int comm_global_domain_release(uint64_t) {
-    LOG_ERROR("[comm] Global CommDomain is not supported by the a5 backend");
-    return -1;
+extern "C" int comm_global_domain_prepare(
+    uint64_t domain_id, uint32_t domain_rank, uint32_t rank_count, size_t window_size, uint32_t profile,
+    CommGlobalDomainDescriptor *descriptor_out, uint64_t *local_window_base_out
+) {
+    size_t root_info_size = 0;
+    return comm_global_domain_prepare_ex(
+        domain_id, domain_rank, rank_count, window_size, profile, 0, nullptr, descriptor_out, local_window_base_out,
+        nullptr, &root_info_size
+    );
+}
+
+extern "C" int comm_global_domain_import(
+    uint64_t domain_id, const CommGlobalDomainDescriptor *descriptors, size_t descriptor_count, uint64_t *device_ctx_out
+) {
+    return comm_global_domain_import_ex(domain_id, descriptors, descriptor_count, nullptr, 0, device_ctx_out);
+}
+
+extern "C" int comm_global_domain_release(uint64_t domain_id) try {
+    std::unique_ptr<DomainAllocation> alloc;
+    {
+        std::lock_guard<std::mutex> lock(g_global_domain_mutex);
+        auto *gh = global_domain_handle();
+        if (gh->cleanup_failed || !gh->ccu_abort_pending_registrations.empty()) return COMM_RECLAMATION_UNCONFIRMED;
+        auto it = gh->domain_allocations.find(domain_id);
+        if (it == gh->domain_allocations.end()) {
+            return 0;
+        }
+        if (!domain_drained(*it->second)) {
+            LOG_ERROR(
+                "[global domain] domain %llu is not drained at release", static_cast<unsigned long long>(domain_id)
+            );
+            return COMM_RECLAMATION_UNCONFIRMED;
+        }
+        alloc = std::move(it->second);
+        gh->domain_allocations.erase(it);
+    }
+    if (!close_domain_resources(*alloc)) {
+        std::lock_guard<std::mutex> lock(g_global_domain_mutex);
+        auto *gh = global_domain_handle();
+        gh->cleanup_failed = true;
+        gh->domain_allocations.emplace(domain_id, std::move(alloc));
+        return COMM_RECLAMATION_UNCONFIRMED;
+    }
+    {
+        std::lock_guard<std::mutex> lock(g_global_domain_mutex);
+        auto *gh = global_domain_handle();
+        for (auto reg = gh->ccu_registrations.begin(); reg != gh->ccu_registrations.end();) {
+            if (reg->second->allocation_id == domain_id) {
+                reg = gh->ccu_registrations.erase(reg);
+            } else {
+                ++reg;
+            }
+        }
+    }
+    return 0;
+} catch (const std::exception &e) {
+    LOG_ERROR("[global domain] release exception: %s", e.what());
+    std::lock_guard<std::mutex> lock(g_global_domain_mutex);
+    global_domain_handle()->cleanup_failed = true;
+    return COMM_RECLAMATION_UNCONFIRMED;
+} catch (...) {
+    LOG_ERROR("[global domain] release unknown exception");
+    std::lock_guard<std::mutex> lock(g_global_domain_mutex);
+    global_domain_handle()->cleanup_failed = true;
+    return COMM_RECLAMATION_UNCONFIRMED;
 }
 
 extern "C" int comm_destroy(CommHandle h) try {

@@ -82,10 +82,12 @@ enum { COMM_DOMAIN_OWNED = 1, COMM_DOMAIN_REJECTED = 2 };
 #define COMM_GLOBAL_DOMAIN_VERSION 2U
 #define COMM_GLOBAL_DOMAIN_HANDLE_BYTES 256U
 #define COMM_GLOBAL_DOMAIN_DESCRIPTOR_BYTES 288U
+#define COMM_GLOBAL_DOMAIN_MAX_ROOT_INFO_BYTES 4108U
 
 typedef enum CommGlobalDomainProfile {
     COMM_GLOBAL_DOMAIN_PROFILE_SIM_SHM = 1,
     COMM_GLOBAL_DOMAIN_PROFILE_A3_FABRIC = 2,
+    COMM_GLOBAL_DOMAIN_PROFILE_A5_HCCL = 3,
 } CommGlobalDomainProfile;
 
 typedef struct CommGlobalDomainDescriptor {
@@ -442,6 +444,28 @@ int comm_global_domain_import(
  * draining all rank tasks before fanout.
  */
 int comm_global_domain_release(uint64_t domain_id);
+
+/**
+ * Extended Global CommDomain prepare/import for backends (e.g. A5 HCCL/URMA/CCU)
+ * that carry workspace engine selections and a rank-0 HCCL root info bootstrap
+ * blob. Optional backend symbols; legacy backends implement the base entrypoints.
+ */
+int comm_global_domain_prepare_ex(
+    uint64_t domain_id, uint32_t domain_rank, uint32_t rank_count, size_t window_size, uint32_t profile,
+    uint32_t workspace_mask, const CommWorkspaceConfig *workspace_config, CommGlobalDomainDescriptor *descriptor_out,
+    uint64_t *local_window_base_out, uint8_t *root_info_out, size_t *root_info_size_inout
+);
+
+int comm_global_domain_import_ex(
+    uint64_t domain_id, const CommGlobalDomainDescriptor *descriptors, size_t descriptor_count,
+    const uint8_t *root_info, size_t root_info_size, uint64_t *device_ctx_out
+);
+
+/**
+ * Return the backend-owned communicator handle for Global CommDomain CCU
+ * registration and run-set lifecycle operations. Optional backend symbol.
+ */
+CommHandle comm_global_domain_comm_handle(void);
 
 /**
  * Synchronize all ranks.

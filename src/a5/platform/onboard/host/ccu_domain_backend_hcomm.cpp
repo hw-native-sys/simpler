@@ -79,15 +79,143 @@ std::string sibling_trigger_binary() {
     return (slash == std::string::npos ? std::string(".") : path.substr(0, slash)) + "/ccu_event_trigger.o";
 }
 
+bool same_physical_port(const EndpointDesc &a, const EndpointDesc &b) {
+    return a.commAddr.type == b.commAddr.type &&
+           std::memcmp(a.commAddr.raws, b.commAddr.raws, sizeof(a.commAddr.raws)) == 0 &&
+           a.loc.locType == b.loc.locType && std::memcmp(a.loc.raws, b.loc.raws, sizeof(a.loc.raws)) == 0;
+}
+
+bool endpoint_port_less(const EndpointDesc &a, const EndpointDesc &b) {
+    if (a.commAddr.type != b.commAddr.type) return a.commAddr.type < b.commAddr.type;
+    const int addr_cmp = std::memcmp(a.commAddr.raws, b.commAddr.raws, sizeof(a.commAddr.raws));
+    if (addr_cmp != 0) return addr_cmp < 0;
+    if (a.loc.locType != b.loc.locType) return a.loc.locType < b.loc.locType;
+    return std::memcmp(a.loc.raws, b.loc.raws, sizeof(a.loc.raws)) < 0;
+}
+
+bool canonical_link_less(const CommLink &a, const CommLink &b) {
+    const bool a_swap = endpoint_port_less(a.dstEndpointDesc, a.srcEndpointDesc);
+    const bool b_swap = endpoint_port_less(b.dstEndpointDesc, b.srcEndpointDesc);
+    const EndpointDesc &a_lo = a_swap ? a.dstEndpointDesc : a.srcEndpointDesc;
+    const EndpointDesc &a_hi = a_swap ? a.srcEndpointDesc : a.dstEndpointDesc;
+    const EndpointDesc &b_lo = b_swap ? b.dstEndpointDesc : b.srcEndpointDesc;
+    const EndpointDesc &b_hi = b_swap ? b.srcEndpointDesc : b.dstEndpointDesc;
+    if (endpoint_port_less(a_lo, b_lo)) return true;
+    if (endpoint_port_less(b_lo, a_lo)) return false;
+    return endpoint_port_less(a_hi, b_hi);
+}
+
+std::vector<CommLink> collect_ctp_links(HcclComm communicator, uint32_t layer, uint32_t src, uint32_t dst) {
+    std::vector<CommLink> out;
+    CommLink *links = nullptr;
+    uint32_t link_count = 0;
+    if (HcclRankGraphGetLinks(communicator, layer, src, dst, &links, &link_count) != HCCL_SUCCESS) return out;
+    for (uint32_t i = 0; i < link_count; ++i) {
+        if (links[i].linkAttr.linkProtocol == COMM_PROTOCOL_UBC_CTP) out.push_back(links[i]);
+    }
+    std::stable_sort(out.begin(), out.end(), canonical_link_less);
+    return out;
+}
+
+bool pick_paired_ctp_link(
+    const std::vector<std::vector<CommLink>> &pair_links, uint32_t rank_count, uint32_t src, uint32_t dst,
+    const EndpointDesc &src_port, CommLink &out
+) {
+    const auto &fwd_list = pair_links[static_cast<size_t>(src) * rank_count + dst];
+    const auto &rev_list = pair_links[static_cast<size_t>(dst) * rank_count + src];
+    for (const auto &fwd : fwd_list) {
+        if (!same_physical_port(fwd.srcEndpointDesc, src_port)) continue;
+        for (const auto &rev : rev_list) {
+            if (same_physical_port(fwd.dstEndpointDesc, rev.srcEndpointDesc) &&
+                same_physical_port(fwd.srcEndpointDesc, rev.dstEndpointDesc)) {
+                out = fwd;
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+bool select_complete_uplink_rail(
+    HcclComm communicator, uint32_t layer, uint32_t rank, uint32_t rank_count,
+    std::vector<HcclChannelDesc> &descriptors, std::vector<uint32_t> &peers
+) {
+    std::vector<std::vector<CommLink>> pair_links(static_cast<size_t>(rank_count) * rank_count);
+    for (uint32_t src = 0; src < rank_count; ++src) {
+        for (uint32_t dst = 0; dst < rank_count; ++dst) {
+            if (src == dst) continue;
+            pair_links[static_cast<size_t>(src) * rank_count + dst] = collect_ctp_links(communicator, layer, src, dst);
+            if (pair_links[static_cast<size_t>(src) * rank_count + dst].empty()) return false;
+        }
+    }
+    std::vector<EndpointDesc> rank0_ports;
+    for (const auto &link : pair_links[1]) {
+        bool seen = false;
+        for (const auto &p : rank0_ports) {
+            if (same_physical_port(p, link.srcEndpointDesc)) {
+                seen = true;
+                break;
+            }
+        }
+        if (!seen) rank0_ports.push_back(link.srcEndpointDesc);
+    }
+    std::stable_sort(rank0_ports.begin(), rank0_ports.end(), endpoint_port_less);
+    for (const auto &r0_port : rank0_ports) {
+        std::vector<EndpointDesc> rail_ports(rank_count);
+        rail_ports[0] = r0_port;
+        bool valid = true;
+        for (uint32_t r = 1; r < rank_count; ++r) {
+            CommLink link{};
+            if (!pick_paired_ctp_link(pair_links, rank_count, 0, r, r0_port, link)) {
+                valid = false;
+                break;
+            }
+            rail_ports[r] = link.dstEndpointDesc;
+        }
+        if (!valid) continue;
+        for (uint32_t a = 0; a < rank_count && valid; ++a) {
+            for (uint32_t b = 0; b < rank_count && valid; ++b) {
+                if (a == b) continue;
+                CommLink link{};
+                if (!pick_paired_ctp_link(pair_links, rank_count, a, b, rail_ports[a], link) ||
+                    !same_physical_port(link.dstEndpointDesc, rail_ports[b])) {
+                    valid = false;
+                }
+            }
+        }
+        if (!valid) continue;
+        descriptors.clear();
+        peers.clear();
+        for (uint32_t peer = 0; peer < rank_count; ++peer) {
+            if (peer == rank) continue;
+            CommLink link{};
+            if (!pick_paired_ctp_link(pair_links, rank_count, rank, peer, rail_ports[rank], link)) return false;
+            HcclChannelDesc descriptor{};
+            check(HcclChannelDescInit(&descriptor, 1), "HcclChannelDescInit");
+            descriptor.remoteRank = peer;
+            descriptor.notifyNum = 4;
+            descriptor.channelProtocol = COMM_PROTOCOL_UBC_CTP;
+            descriptor.localEndpoint = link.srcEndpointDesc;
+            descriptor.remoteEndpoint = link.dstEndpointDesc;
+            descriptors.push_back(descriptor);
+            peers.push_back(peer);
+        }
+        return true;
+    }
+    return false;
+}
+
 std::array<uint64_t, SIMPLER_CCU_MAX_RANKS>
 acquire_peer_channels(HcclComm communicator, uint32_t rank, uint32_t rank_count) {
     std::vector<HcclChannelDesc> descriptors;
     std::vector<uint32_t> peers;
+    bool all_layer0 = true;
     for (uint32_t peer = 0; peer < rank_count; ++peer) {
         if (peer == rank) continue;
         CommLink *links = nullptr;
         uint32_t link_count = 0;
         check(HcclRankGraphGetLinks(communicator, 0, rank, peer, &links, &link_count), "HcclRankGraphGetLinks");
+        bool found = false;
         for (uint32_t i = 0; i < link_count; ++i) {
             if (links[i].linkAttr.linkProtocol != COMM_PROTOCOL_UBC_CTP) continue;
             HcclChannelDesc descriptor{};
@@ -99,9 +227,61 @@ acquire_peer_channels(HcclComm communicator, uint32_t rank, uint32_t rank_count)
             descriptor.remoteEndpoint = links[i].dstEndpointDesc;
             descriptors.push_back(descriptor);
             peers.push_back(peer);
+            found = true;
             break;
         }
-        if (peers.empty() || peers.back() != peer) throw std::runtime_error("CCU peer has no UBC_CTP link");
+        if (!found) {
+            all_layer0 = false;
+            break;
+        }
+    }
+    if (!all_layer0) {
+        descriptors.clear();
+        peers.clear();
+        uint32_t *layers = nullptr;
+        uint32_t layer_count = 0;
+        bool rail_selected = false;
+        if (HcclRankGraphGetLayers(communicator, &layers, &layer_count) == HCCL_SUCCESS && layers != nullptr) {
+            for (uint32_t li = 0; li < layer_count; ++li) {
+                if (layers[li] == 0) continue;
+                if (select_complete_uplink_rail(communicator, layers[li], rank, rank_count, descriptors, peers)) {
+                    rail_selected = true;
+                    break;
+                }
+            }
+            if (!rail_selected) {
+                for (uint32_t peer = 0; peer < rank_count; ++peer) {
+                    if (peer == rank) continue;
+                    std::vector<CommLink> matched;
+                    for (uint32_t li = 0; li < layer_count; ++li) {
+                        if (layers[li] == 0) continue;
+                        const auto fwd_list = collect_ctp_links(communicator, layers[li], rank, peer);
+                        const auto rev_list = collect_ctp_links(communicator, layers[li], peer, rank);
+                        for (const auto &fwd : fwd_list) {
+                            for (const auto &rev : rev_list) {
+                                if (same_physical_port(fwd.dstEndpointDesc, rev.srcEndpointDesc) &&
+                                    same_physical_port(fwd.srcEndpointDesc, rev.dstEndpointDesc)) {
+                                    matched.push_back(fwd);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if (matched.empty()) throw std::runtime_error("CCU peer has no UBC_CTP link");
+                    std::stable_sort(matched.begin(), matched.end(), canonical_link_less);
+                    HcclChannelDesc descriptor{};
+                    check(HcclChannelDescInit(&descriptor, 1), "HcclChannelDescInit");
+                    descriptor.remoteRank = peer;
+                    descriptor.notifyNum = 4;
+                    descriptor.channelProtocol = COMM_PROTOCOL_UBC_CTP;
+                    descriptor.localEndpoint = matched.front().srcEndpointDesc;
+                    descriptor.remoteEndpoint = matched.front().dstEndpointDesc;
+                    descriptors.push_back(descriptor);
+                    peers.push_back(peer);
+                }
+            }
+        }
+        if (peers.size() + 1 != rank_count) throw std::runtime_error("CCU peer has no UBC_CTP link");
     }
     std::vector<ChannelHandle> handles(peers.size());
     check(

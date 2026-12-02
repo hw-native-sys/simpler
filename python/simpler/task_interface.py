@@ -1410,6 +1410,10 @@ class GlobalCommDomainView:
     """L3-local imported view and its receiving-node attachment row."""
 
     __slots__ = (
+        "_ccu_register_fn",
+        "_ccu_registration_failed",
+        "_ccu_registration_lock",
+        "_ccu_registrations",
         "_committed",
         "attachments",
         "contexts",
@@ -1418,6 +1422,7 @@ class GlobalCommDomainView:
         "mapping_size",
         "members",
         "name",
+        "workspace_mask",
     )
 
     def __init__(
@@ -1430,6 +1435,8 @@ class GlobalCommDomainView:
         generation: int,
         mapping_size: int,
         attachments: tuple[GlobalDomainAttachment, ...] = (),
+        workspace_mask: int = 0,
+        _ccu_register_fn: Any = None,
     ) -> None:
         self.name = str(name)
         self.members = tuple(members)
@@ -1438,11 +1445,30 @@ class GlobalCommDomainView:
         self.domain_id = int(domain_id)
         self.generation = int(generation)
         self.mapping_size = int(mapping_size)
+        self.workspace_mask = int(workspace_mask)
         self._committed = False
+        self._ccu_register_fn = _ccu_register_fn
+        self._ccu_registrations: dict[tuple[int, bytes, int], Any] = {}
+        self._ccu_registration_lock = threading.RLock()
+        self._ccu_registration_failed = False
 
-    def __getitem__(self, local_worker_id: int) -> ChipDomainContext:
+    def _require_ready(self) -> None:
         if not self._committed:
             raise RuntimeError(f"GlobalCommDomainView({self.name!r}) is not committed")
+
+    @property
+    def allocation_id(self) -> int:
+        return self.domain_id
+
+    def get_or_register_ccu(self, callable_handle: CallableHandle, *, ccu_id: int, worker: int):
+        """Register a CCU kernel on one local chip member of this Global CommDomain."""
+        self._require_ready()
+        if self._ccu_register_fn is None:
+            raise RuntimeError("CCU registration is not available on this GlobalCommDomainView")
+        return self._ccu_register_fn(self, callable_handle, ccu_id=ccu_id, worker=worker)
+
+    def __getitem__(self, local_worker_id: int) -> ChipDomainContext:
+        self._require_ready()
         return self.contexts[int(local_worker_id)]
 
     @property

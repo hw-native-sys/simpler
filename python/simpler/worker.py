@@ -245,8 +245,10 @@ from .global_comm_domain import (
     GLOBAL_DOMAIN_DESCRIPTOR_BYTES,
     GLOBAL_DOMAIN_MAX_COPY_BYTES,
     GLOBAL_DOMAIN_MAX_RANKS,
+    GLOBAL_DOMAIN_MAX_ROOT_INFO_BYTES,
     GLOBAL_DOMAIN_MAX_STRING_BYTES,
     GLOBAL_DOMAIN_PROFILE_A3_FABRIC,
+    GLOBAL_DOMAIN_PROFILE_A5_HCCL,
     GLOBAL_DOMAIN_PROFILE_IDS,
     GLOBAL_DOMAIN_VERSION,
     LOCAL_COPY_REPLY,
@@ -273,6 +275,7 @@ from .global_comm_domain import (
     decode_descriptor_table,
     decode_domain_buffer_refs,
     decode_domain_command,
+    decode_prepare_reply,
     decode_release_command,
     encode_comm_init,
     encode_comm_init_result,
@@ -281,6 +284,7 @@ from .global_comm_domain import (
     encode_descriptor_table,
     encode_domain_buffer_refs,
     encode_domain_command,
+    encode_prepare_reply,
     encode_release_command,
     resolve_global_comm_capability,
     validate_descriptor_table,
@@ -365,6 +369,7 @@ from .worker_level import span_prefix as _span_prefix
 _BOOTSTRAP_WAIT_TIMEOUT_S = 120.0
 _BOOTSTRAP_POLL_INTERVAL_S = 0.001
 _PY_CONTROL_TIMEOUT_S = 30.0
+_GLOBAL_DOMAIN_COLLECTIVE_TIMEOUT_S = 180.0
 # L2 endpoint metadata currently reaches the parent through the canonical fatal
 # text emitted by the orchestration wrapper; keep this pattern in sync with the
 # wrapper's ``L3-L2 endpoint error ... region=<id>`` format.
@@ -938,6 +943,8 @@ _CTRL_CCU_DOMAIN = 28
 _CCU_DOMAIN_REQUEST = struct.Struct("<QQI32si")
 _CCU_CONFIRM_PRODUCERS_STOPPED = 11
 _CCU_STOP_MISSIONS = 12
+_CCU_REGISTER_GLOBAL_DOMAIN = 13
+_CCU_WORKSPACE_BIT = 1 << 3
 _CTRL_BUFFER_EXPORT = 30
 _CTRL_FIXED_MEMORY_WINDOW = 31
 _CTRL_OP_NAMES[_CTRL_FIXED_MEMORY_WINDOW] = "fixed_memory_window"
@@ -1093,6 +1100,8 @@ def _validate_global_comm_capability(label: str, platform: str, comm_profile: st
             raise ValueError(f"{label}.comm_profile {GLOBAL_DOMAIN_PROFILE_A3_FABRIC!r} requires an a2a3 platform")
         if platform.endswith("sim"):
             raise ValueError(f"{label}.comm_profile {GLOBAL_DOMAIN_PROFILE_A3_FABRIC!r} requires real A3 devices")
+    if comm_profile == GLOBAL_DOMAIN_PROFILE_A5_HCCL and platform != "a5":
+        raise ValueError(f"{label}.comm_profile {GLOBAL_DOMAIN_PROFILE_A5_HCCL!r} requires real A5 devices")
 
 
 def _validate_global_device_ranks(label: str, global_device_ranks: tuple[int, ...], device_count: int) -> None:
@@ -1352,6 +1361,7 @@ class _GlobalNodeDomainState:
     command: GlobalDomainCommand
     prepared_domain_ranks: set[int] = field(default_factory=set)
     descriptors: dict[int, GlobalDomainDescriptor] = field(default_factory=dict)
+    root_info: bytes = b""
     local_window_bases: dict[int, int] = field(default_factory=dict)
     mapping_sizes: dict[int, int] = field(default_factory=dict)
     contexts: dict[int, ChipDomainContext] = field(default_factory=dict)
@@ -1371,6 +1381,7 @@ class _GlobalNodeRuntime:
     node_count: int
     cluster_id: str
     is_remote: bool
+    runtime: str = "tensormap_and_ringbuffer"
 
 
 _IdentitySnapshotEntry = tuple[bytes, Any, int, str, str]
@@ -3076,6 +3087,11 @@ class _L2GlobalDomain:
     local_window_base: int
     mapping_size: int
     requested_window_size: int
+    workspace_mask: int = 0
+    urma_jetties_per_aiv: int = 1
+    urma_sq_depth: int = 0
+    ccu_mode: int = 1
+    root_info: bytes = b""
     device_ctx: int = 0
     descriptor_table: bytes = b""
 
@@ -3220,10 +3236,24 @@ def _validate_local_global_header(
 def _handle_ctrl_global_domain_prepare(cw: _ChipWorker, buf: memoryview, store: _L2GlobalDomainStore) -> None:
     staged, payload, payload_size = _open_global_domain_payload(buf)
     try:
-        if payload_size < max(LOCAL_PREPARE_REQUEST.size, LOCAL_PREPARE_REPLY.size + GLOBAL_DOMAIN_DESCRIPTOR_BYTES):
+        min_reply = LOCAL_PREPARE_REPLY.size + GLOBAL_DOMAIN_DESCRIPTOR_BYTES
+        if payload_size < max(LOCAL_PREPARE_REQUEST.size, min_reply):
             raise RuntimeError("Global CommDomain prepare payload is too small")
         fields = LOCAL_PREPARE_REQUEST.unpack_from(payload, 0)
-        magic, version, domain_id, generation, domain_rank, rank_count, profile_id, window_size = fields
+        (
+            magic,
+            version,
+            domain_id,
+            generation,
+            domain_rank,
+            rank_count,
+            profile_id,
+            window_size,
+            workspace_mask,
+            urma_jetties_per_aiv,
+            urma_sq_depth,
+            ccu_mode,
+        ) = fields
         _validate_local_global_header(magic, version, domain_id, generation, operation="prepare")
         if rank_count <= 0 or rank_count > GLOBAL_DOMAIN_MAX_RANKS or domain_rank >= rank_count:
             raise RuntimeError("Global CommDomain prepare rank identity is invalid")
@@ -3237,19 +3267,39 @@ def _handle_ctrl_global_domain_prepare(cw: _ChipWorker, buf: memoryview, store: 
                 or prior.rank_count != rank_count
                 or prior.descriptor.profile_id != profile_id
                 or prior.requested_window_size != window_size
+                or prior.workspace_mask != workspace_mask
+                or prior.urma_jetties_per_aiv != urma_jetties_per_aiv
+                or prior.urma_sq_depth != urma_sq_depth
+                or prior.ccu_mode != ccu_mode
             ):
                 raise RuntimeError("Global CommDomain prepare conflicts with a live domain")
             descriptor = prior.descriptor
             local_base = prior.local_window_base
             mapping_size = prior.mapping_size
+            root_info = prior.root_info
         else:
-            descriptor_bytes, local_base, mapping_size = cw.comm_global_domain_prepare(
-                int(domain_id),
-                int(domain_rank),
-                int(rank_count),
-                int(window_size),
-                int(profile_id),
-            )
+            if profile_id == GLOBAL_DOMAIN_PROFILE_IDS[GLOBAL_DOMAIN_PROFILE_A5_HCCL]:
+                descriptor_bytes, local_base, mapping_size, root_info_bytes = cw.comm_global_domain_prepare_ex(
+                    int(domain_id),
+                    int(domain_rank),
+                    int(rank_count),
+                    int(window_size),
+                    int(profile_id),
+                    int(workspace_mask),
+                    int(urma_jetties_per_aiv),
+                    int(urma_sq_depth),
+                    int(ccu_mode),
+                )
+                root_info = bytes(root_info_bytes)
+            else:
+                descriptor_bytes, local_base, mapping_size = cw.comm_global_domain_prepare(
+                    int(domain_id),
+                    int(domain_rank),
+                    int(rank_count),
+                    int(window_size),
+                    int(profile_id),
+                )
+                root_info = b""
             descriptor = GlobalDomainDescriptor.decode(bytes(descriptor_bytes))
             if (
                 descriptor.domain_rank != domain_rank
@@ -3257,6 +3307,7 @@ def _handle_ctrl_global_domain_prepare(cw: _ChipWorker, buf: memoryview, store: 
                 or descriptor.profile_id != profile_id
                 or descriptor.mapping_size != mapping_size
                 or descriptor.mapping_size < window_size
+                or len(root_info) > GLOBAL_DOMAIN_MAX_ROOT_INFO_BYTES
             ):
                 cw.comm_global_domain_release(int(domain_id))
                 raise RuntimeError("Global CommDomain backend returned an inconsistent descriptor")
@@ -3269,7 +3320,14 @@ def _handle_ctrl_global_domain_prepare(cw: _ChipWorker, buf: memoryview, store: 
                 local_window_base=int(local_base),
                 mapping_size=int(mapping_size),
                 requested_window_size=int(window_size),
+                workspace_mask=int(workspace_mask),
+                urma_jetties_per_aiv=int(urma_jetties_per_aiv),
+                urma_sq_depth=int(urma_sq_depth),
+                ccu_mode=int(ccu_mode),
+                root_info=root_info,
             )
+        if min_reply + len(root_info) > payload_size:
+            raise RuntimeError("Global CommDomain prepare reply capacity is too small")
         LOCAL_PREPARE_REPLY.pack_into(
             payload,
             0,
@@ -3279,9 +3337,13 @@ def _handle_ctrl_global_domain_prepare(cw: _ChipWorker, buf: memoryview, store: 
             int(generation),
             int(local_base),
             int(mapping_size),
+            len(root_info),
         )
         start = LOCAL_PREPARE_REPLY.size
         payload[start : start + GLOBAL_DOMAIN_DESCRIPTOR_BYTES] = descriptor.encode()
+        if root_info:
+            root_start = start + GLOBAL_DOMAIN_DESCRIPTOR_BYTES
+            payload[root_start : root_start + len(root_info)] = root_info
     finally:
         payload.release()
         staged.close()
@@ -3292,15 +3354,24 @@ def _handle_ctrl_global_domain_import(cw: _ChipWorker, buf: memoryview, store: _
     try:
         if payload_size < LOCAL_IMPORT_REQUEST.size:
             raise RuntimeError("Global CommDomain import payload is truncated")
-        magic, version, domain_id, generation, descriptor_count = LOCAL_IMPORT_REQUEST.unpack_from(payload, 0)
+        magic, version, domain_id, generation, descriptor_count, root_info_size = LOCAL_IMPORT_REQUEST.unpack_from(
+            payload, 0
+        )
         _validate_local_global_header(magic, version, domain_id, generation, operation="import")
-        expected_size = LOCAL_IMPORT_REQUEST.size + int(descriptor_count) * GLOBAL_DOMAIN_DESCRIPTOR_BYTES
-        if descriptor_count <= 0 or descriptor_count > GLOBAL_DOMAIN_MAX_RANKS or expected_size > payload_size:
+        desc_end = LOCAL_IMPORT_REQUEST.size + int(descriptor_count) * GLOBAL_DOMAIN_DESCRIPTOR_BYTES
+        expected_size = desc_end + int(root_info_size)
+        if (
+            descriptor_count <= 0
+            or descriptor_count > GLOBAL_DOMAIN_MAX_RANKS
+            or root_info_size > GLOBAL_DOMAIN_MAX_ROOT_INFO_BYTES
+            or expected_size > payload_size
+        ):
             raise RuntimeError("Global CommDomain import descriptor table size is invalid")
         entry = store.domains.get(int(domain_id))
         if entry is None or entry.generation != generation:
             raise RuntimeError("Global CommDomain import requires a matching prepared domain")
-        descriptor_bytes = bytes(payload[LOCAL_IMPORT_REQUEST.size : expected_size])
+        descriptor_bytes = bytes(payload[LOCAL_IMPORT_REQUEST.size : desc_end])
+        root_info = bytes(payload[desc_end:expected_size])
         descriptors = tuple(
             GlobalDomainDescriptor.decode(descriptor_bytes[offset : offset + GLOBAL_DOMAIN_DESCRIPTOR_BYTES])
             for offset in range(0, len(descriptor_bytes), GLOBAL_DOMAIN_DESCRIPTOR_BYTES)
@@ -3309,15 +3380,27 @@ def _handle_ctrl_global_domain_import(cw: _ChipWorker, buf: memoryview, store: _
             name for name, profile_id in GLOBAL_DOMAIN_PROFILE_IDS.items() if profile_id == entry.descriptor.profile_id
         )
         validate_descriptor_table(descriptors, rank_count=entry.rank_count, profile=profile)
+        if profile == GLOBAL_DOMAIN_PROFILE_A5_HCCL:
+            if len(root_info) != GLOBAL_DOMAIN_MAX_ROOT_INFO_BYTES:
+                raise RuntimeError("a5-hccl-v1 Global CommDomain import requires a 4108-byte root_info")
+        elif root_info:
+            raise RuntimeError("Global CommDomain import root_info is only supported by a5-hccl-v1")
         if descriptors[entry.domain_rank] != entry.descriptor:
             raise RuntimeError("Global CommDomain import table does not contain the local exported descriptor")
-        if entry.descriptor_table and entry.descriptor_table != descriptor_bytes:
+        if entry.descriptor_table and (
+            entry.descriptor_table != descriptor_bytes or (root_info and entry.root_info != root_info)
+        ):
             raise RuntimeError("Global CommDomain repeated import carries a different descriptor table")
         if entry.device_ctx == 0:
-            entry.device_ctx = int(cw.comm_global_domain_import(int(domain_id), descriptor_bytes))
+            if root_info:
+                entry.device_ctx = int(cw.comm_global_domain_import(int(domain_id), descriptor_bytes, root_info))
+            else:
+                entry.device_ctx = int(cw.comm_global_domain_import(int(domain_id), descriptor_bytes))
             if entry.device_ctx == 0:
                 raise RuntimeError("Global CommDomain backend returned a zero device context")
             entry.descriptor_table = descriptor_bytes
+            if root_info:
+                entry.root_info = root_info
         if payload_size < LOCAL_IMPORT_REPLY.size:
             raise RuntimeError("Global CommDomain import reply capacity is too small")
         LOCAL_IMPORT_REPLY.pack_into(
@@ -3336,7 +3419,7 @@ def _handle_ctrl_global_domain_import(cw: _ChipWorker, buf: memoryview, store: _
         staged.close()
 
 
-def _handle_ctrl_global_domain_release(cw: _ChipWorker, buf: memoryview, store: _L2GlobalDomainStore) -> None:
+def _handle_ctrl_global_domain_release(cw: _ChipWorker, buf: memoryview, store: _L2GlobalDomainStore) -> int:
     staged, payload, payload_size = _open_global_domain_payload(buf)
     try:
         if payload_size < LOCAL_RELEASE_REQUEST.size:
@@ -3349,6 +3432,7 @@ def _handle_ctrl_global_domain_release(cw: _ChipWorker, buf: memoryview, store: 
         if entry is not None:
             cw.comm_global_domain_release(int(domain_id))
             store.domains.pop(int(domain_id), None)
+        return int(domain_id)
     finally:
         payload.release()
         staged.close()
@@ -3636,6 +3720,7 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
     diagnostic_capture_index = 0
     ccu_bindings = {}
     ccu_binding_acquisitions = {}
+    ccu_binding_comms = {}
     ccu_callables = {}
     ccu_contexts = {}
 
@@ -3835,14 +3920,26 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                     ):
                         raise RuntimeError("CCU admission is closed; only cleanup controls are accepted")
                     terminal_operation = operation in (_CCU_CONFIRM_PRODUCERS_STOPPED, _CCU_STOP_MISSIONS)
-                    comm = base_comm_handle if terminal_operation else _require_base_communicator(base_comm_handle)
+                    if terminal_operation:
+                        comm = base_comm_handle
+                    elif operation == _CCU_REGISTER_GLOBAL_DOMAIN:
+                        entry = global_domain_store.domains.get(int(allocation))
+                        if entry is None or entry.generation != generation or entry.device_ctx == 0:
+                            raise RuntimeError("global domain CCU registration requires an imported live domain")
+                        comm = int(cw.comm_global_domain_comm_handle())
+                        if comm == 0:
+                            raise RuntimeError("global domain CCU handle is unavailable on this backend")
+                    elif operation == 10:
+                        comm = ccu_binding_comms.get(allocation) or _require_base_communicator(base_comm_handle)
+                    else:
+                        comm = _require_base_communicator(base_comm_handle)
                     result = 0
                     if terminal_operation:
                         if size != _CCU_DOMAIN_REQUEST.size:
                             raise ValueError("CCU terminal control payload size mismatch")
                         ccu_terminal_requested = True
                         cw.control_ccu_terminal(operation)
-                    elif operation == 9:
+                    elif operation in (9, _CCU_REGISTER_GLOBAL_DOMAIN):
                         try:
                             tail = _CCU_DOMAIN_REQUEST.size
                             collective_id, rank_count, domain_rank, ccu_id = struct.unpack_from("<QIII", payload, tail)
@@ -3873,6 +3970,7 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                             result = -1
                         else:
                             ccu_bindings[result] = (allocation, ccu_id)
+                            ccu_binding_comms[result] = comm
                             ccu_binding_acquisitions[result] = ccu_binding_acquisitions.get(result, 0) + 1
                     elif operation == 10:
                         cw.release_ccu_registration(comm, allocation)
@@ -3882,6 +3980,7 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                         else:
                             ccu_binding_acquisitions.pop(allocation, None)
                             ccu_bindings.pop(allocation, None)
+                            ccu_binding_comms.pop(allocation, None)
                     elif operation == 5:
                         tail = _CCU_DOMAIN_REQUEST.size
                         collective_id, rank_count, domain_rank = struct.unpack_from("<QII", payload, tail)
@@ -3917,9 +4016,14 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
             elif sub_cmd == _CTRL_RELEASE_DOMAIN:
                 released = _handle_ctrl_release_domain(cw, buf, base_comm_handle=base_comm_handle)
                 for registration, binding in tuple(ccu_bindings.items()):
-                    if isinstance(binding, tuple) and binding[0] == released:
+                    if (
+                        isinstance(binding, tuple)
+                        and binding[0] == released
+                        and ccu_binding_comms.get(registration, base_comm_handle) == base_comm_handle
+                    ):
                         del ccu_bindings[registration]
                         ccu_binding_acquisitions.pop(registration, None)
+                        ccu_binding_comms.pop(registration, None)
                 for key, (_, allocation) in tuple(ccu_contexts.items()):
                     if allocation == released:
                         del ccu_contexts[key]
@@ -3969,7 +4073,19 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
             elif sub_cmd == CTRL_GLOBAL_DOMAIN_IMPORT:
                 _handle_ctrl_global_domain_import(cw, buf, global_domain_store)
             elif sub_cmd == CTRL_GLOBAL_DOMAIN_RELEASE:
-                _handle_ctrl_global_domain_release(cw, buf, global_domain_store)
+                released_global = _handle_ctrl_global_domain_release(cw, buf, global_domain_store)
+                if ccu_bindings:
+                    global_comm = int(cw.comm_global_domain_comm_handle())
+                    if global_comm != 0:
+                        for registration, binding in tuple(ccu_bindings.items()):
+                            if (
+                                isinstance(binding, tuple)
+                                and binding[0] == released_global
+                                and ccu_binding_comms.get(registration) == global_comm
+                            ):
+                                del ccu_bindings[registration]
+                                ccu_binding_acquisitions.pop(registration, None)
+                                ccu_binding_comms.pop(registration, None)
             elif sub_cmd == CTRL_GLOBAL_DOMAIN_COPY_TO:
                 _handle_ctrl_global_domain_copy(
                     cw,
@@ -4214,12 +4330,18 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                 from .ccu import ChipCcuRunSet  # noqa: PLC0415
 
                 registrations = []
+                comm_handles = set()
                 for allocation, registration, ccu_id in plan:
                     if ccu_bindings.get(registration) != (allocation, ccu_id):
                         raise ValueError("invalid or expired domain CCU binding")
                     if registration not in registrations:
                         registrations.append(registration)
-                staged.ccu_binding = ChipCcuRunSet(cw, base_comm_handle, registrations, dispatch_id, dispatch_id)
+                    comm_handles.add(ccu_binding_comms.get(registration, base_comm_handle))
+                if len(comm_handles) != 1:
+                    raise ValueError("CCU bindings in one task must belong to a single communicator")
+                staged.ccu_binding = ChipCcuRunSet(
+                    cw, next(iter(comm_handles)), registrations, dispatch_id, dispatch_id
+                )
             _validate_host_control_access(registry.get(staged.cid), args)
             Worker._validate_map_aliases(registry.get(staged.cid), args)
             if staged.config.output_prefix:
@@ -4990,7 +5112,8 @@ def _run_local_global_domain_control(  # noqa: PLR0912 -- one ordered dispatcher
         if command.phase is GlobalDomainPhase.PREPARE_EXPORT:
             if command.descriptors:
                 raise ValueError("PREPARE_EXPORT must not carry descriptors")
-            return encode_descriptor_table(inner_worker._prepare_global_domain_node(command, runtime.worker_id))
+            descriptors, root_info = inner_worker._prepare_global_domain_node(command, runtime.worker_id)
+            return encode_prepare_reply(descriptors, root_info)
         if command.phase is GlobalDomainPhase.IMPORT:
             inner_worker._import_global_domain_node(command, runtime.worker_id)
             return b""
@@ -6980,7 +7103,7 @@ class Worker:
         _validate_global_device_ranks(f"{label}.global_device_ranks", global_device_ranks, len(device_ids))
 
     def _resolved_global_nodes(self) -> dict[int, _GlobalNodeRuntime]:
-        configs: list[tuple[int, tuple[int, ...], str, str, tuple[int, ...], bool]] = []
+        configs: list[tuple[int, tuple[int, ...], str, str, tuple[int, ...], bool, str]] = []
         for worker_id, spec in zip(self._remote_worker_ids, self._remote_worker_specs):
             configs.append(
                 (
@@ -6990,6 +7113,7 @@ class Worker:
                     spec.comm_profile,
                     tuple(spec.global_device_ranks),
                     True,
+                    spec.runtime,
                 )
             )
         for worker_id in self._mpi_worker_ids:
@@ -7002,6 +7126,7 @@ class Worker:
                     rank.spec.comm_profile,
                     tuple(rank.spec.global_device_ranks),
                     True,
+                    rank.spec.runtime,
                 )
             )
         for spec in self._mpi_direct_worker_specs:
@@ -7013,6 +7138,7 @@ class Worker:
                     spec.comm_profile,
                     tuple(spec.global_device_ranks),
                     True,
+                    spec.runtime,
                 )
             )
         for worker_id, child in zip(self._next_level_worker_ids, self._next_level_workers):
@@ -7022,6 +7148,7 @@ class Worker:
             platform = str(child._config.get("platform", ""))
             comm_profile = str(child._config.get("comm_profile", "sim"))
             global_device_ranks = tuple(int(rank) for rank in child._config.get("global_device_ranks", ()))
+            runtime_name = str(child._config.get("runtime", "tensormap_and_ringbuffer"))
             self._validate_global_node_config(
                 label=f"local L3 worker {worker_id}",
                 platform=platform,
@@ -7037,12 +7164,13 @@ class Worker:
                     comm_profile,
                     global_device_ranks,
                     False,
+                    runtime_name,
                 )
             )
         configs.sort(key=lambda item: item[0])
 
         explicit_ranks: set[int] = set()
-        for worker_id, _device_ids, _platform, _profile, ranks, _is_remote in configs:
+        for worker_id, _device_ids, _platform, _profile, ranks, _is_remote, _runtime_name in configs:
             overlap = explicit_ranks.intersection(ranks)
             if overlap:
                 raise ValueError(
@@ -7054,7 +7182,7 @@ class Worker:
         next_rank = 0
         resolved: dict[int, _GlobalNodeRuntime] = {}
         node_count = len(configs)
-        for node_rank, (worker_id, device_ids, platform, profile, ranks, is_remote) in enumerate(configs):
+        for node_rank, (worker_id, device_ids, platform, profile, ranks, is_remote, runtime_name) in enumerate(configs):
             self._validate_global_node_config(
                 label=f"{'remote' if is_remote else 'local'} L3 worker {worker_id}",
                 platform=platform,
@@ -7081,6 +7209,7 @@ class Worker:
                 node_count=node_count,
                 cluster_id=self._global_cluster_id,
                 is_remote=is_remote,
+                runtime=runtime_name,
             )
         return resolved
 
@@ -11366,9 +11495,33 @@ class Worker:
                 raise ValueError("Host-source domains support only the URMA workspace")
             if config.workspace_engines and runtime != "tensormap_and_ringbuffer":
                 raise ValueError("Host-source URMA requires the A5 tensormap_and_ringbuffer runtime")
+        if self.level >= 4:
+            involved_nodes = [nodes[node_id] for node_id in dict.fromkeys(node_id for node_id, _chip in config.members)]
+            profiles = {node.comm_profile for node in involved_nodes}
+            if profiles == {GLOBAL_DOMAIN_PROFILE_A5_HCCL}:
+                if any(node.platform != "a5" for node in involved_nodes):
+                    raise ValueError("a5-hccl-v1 Global CommDomain requires real A5 nodes")
+                if config.workspace_engines not in (("urma",), ("ccu",)):
+                    raise ValueError(
+                        "a5-hccl-v1 Global CommDomain requires workspace_engines=('urma',) or ('ccu',)"
+                    )
+                if config.workspace_engines == ("urma",):
+                    if any(node.runtime != "tensormap_and_ringbuffer" for node in involved_nodes):
+                        raise ValueError("URMA Global CommDomain requires the A5 tensormap_and_ringbuffer runtime")
+                elif config.workspace_engines == ("ccu",):
+                    if len(config.members) < 2:
+                        raise ValueError("CCU Global CommDomain requires at least two members")
+                    if any(
+                        node.runtime not in ("tensormap_and_ringbuffer", "host_build_graph")
+                        for node in involved_nodes
+                    ):
+                        raise ValueError(
+                            "CCU Global CommDomain requires A5 tensormap_and_ringbuffer or host_build_graph"
+                        )
+            elif config.workspace_engines:
+                raise ValueError("workspace_engines selection on L4 requires a5-hccl-v1 nodes")
+            return config
         if config.workspace_engines:
-            if self.level != 3:
-                raise ValueError("workspace_engines selection is supported only on L3 domains")
             if self._config.get("platform") != "a5":
                 raise ValueError("domain workspace selection requires A5; A2/A3 SDMA uses enable_sdma")
             if "urma" in config.workspace_engines:
@@ -11485,6 +11638,10 @@ class Worker:
                         window_size=config.window_size,
                         buffers=config.specs(),
                         retain_after_run=config.retain_after_run,
+                        workspace_mask=config.workspace_mask(),
+                        urma_jetties_per_aiv=config.urma_config().jetties_per_aiv,
+                        urma_sq_depth=config.urma_config().sq_depth,
+                        ccu_mode=("ms", "sched").index(config.ccu_config().mode),
                     )
                 handle._ccu_register_fn = self._get_or_register_domain_ccu
                 handle._use_fn = self._use_domain
@@ -11618,6 +11775,81 @@ class Worker:
             raise RuntimeError(f"CCU registration rejected on worker {worker}; cleanup confirmed")
         return result
 
+    def _get_or_register_global_domain_ccu(
+        self, view: GlobalCommDomainView, callable_handle, *, ccu_id: int, worker: int
+    ):
+        from .ccu import CcuRegistrationHandle  # noqa: PLC0415
+
+        with self._operation_lease("get_or_register_ccu", allow_continuation=True):
+            if isinstance(ccu_id, bool) or not isinstance(ccu_id, int) or not 0 <= ccu_id < 2**32 - 1:
+                raise ValueError("ccu_id must be a uint32 definition id below UINT32_MAX")
+            state = self._resolve_handle(callable_handle, expected_namespace="LOCAL_CHIP")
+            if self.level != 3 or self._config.get("platform") != "a5":
+                raise ValueError("CCU registration requires an L3 A5 Worker")
+            if not getattr(state.target, "ccu_module_count", 0):
+                raise ValueError("callable has no native CCU kernels")
+            view._require_ready()
+            if not (view.workspace_mask & _CCU_WORKSPACE_BIT):
+                raise ValueError("Global CommDomain must declare workspace_engines=('ccu',)")
+            if isinstance(worker, bool) or not isinstance(worker, int) or worker not in view.contexts:
+                raise ValueError("CCU registration worker must be a local chip member of this Global CommDomain")
+            if state.eligible_worker_ids and worker not in state.eligible_worker_ids:
+                raise ValueError("CCU callable must be available on the target worker")
+            key = (worker, callable_handle.digest, ccu_id)
+            with view._ccu_registration_lock:
+                if key in view._ccu_registrations:
+                    binding = view._ccu_registrations[key]
+                    binding.require_live(self)
+                    return binding
+            with self._control_admission("get_or_register_ccu"), view._ccu_registration_lock:
+                view._require_ready()
+                if view._ccu_registration_failed:
+                    raise RuntimeError("CCU registration cleanup is unconfirmed; domain cannot be reused")
+                if key not in view._ccu_registrations:
+                    registration = self._register_global_domain_ccu(view, callable_handle.digest, ccu_id, worker)
+                    view._ccu_registrations[key] = CcuRegistrationHandle(
+                        view,
+                        self,
+                        callable_handle,
+                        ccu_id,
+                        worker,
+                        registration,
+                        view.domain_id,
+                        view.generation,
+                    )
+                return view._ccu_registrations[key]
+
+    def _register_global_domain_ccu(self, view: GlobalCommDomainView, digest: bytes, ccu_id: int, worker: int) -> int:
+        native = self._worker
+        if native is None:
+            raise RuntimeError("CCU registration requires an initialized Worker")
+        context = view[worker]
+        rank_count = len(view.members)
+        with self._alloc_id_lock:
+            seq = self._next_alloc_id
+            self._next_alloc_id += 1
+        # Keep the 1-rank local subcommunicator id disjoint from the domain's
+        # channel subcommunicator id (which uses low-bit view.domain_id).
+        registration_context_id = (1 << 32) | int(seq)
+        payload = _CCU_DOMAIN_REQUEST.pack(
+            view.domain_id, view.generation, _CCU_REGISTER_GLOBAL_DOMAIN, digest, 0
+        )
+        payload += struct.pack("<QIII", registration_context_id, rank_count, context.domain_rank, ccu_id)
+        payload += struct.pack(f"<{rank_count}I", *range(rank_count))
+        try:
+            reply = native.control_payload(
+                WorkerType.NEXT_LEVEL, worker, _CTRL_CCU_DOMAIN, payload, self._py_control_timeout_s
+            )
+            result = _CCU_DOMAIN_REQUEST.unpack_from(reply)[-1]
+            if result != -1 and result <= 0:
+                raise RuntimeError("CCU registration returned an invalid handle")
+        except BaseException:
+            view._ccu_registration_failed = True
+            raise
+        if result == -1:
+            raise RuntimeError(f"CCU registration rejected on worker {worker}; cleanup confirmed")
+        return result
+
     def _prepare_ccu_submission(self, callable_handle, worker_ids, args_list, *, ccu_bindings=None):
         from .ccu import CcuRegistrationHandle  # noqa: PLC0415
 
@@ -11648,17 +11880,22 @@ class Worker:
                 binding.require_live(self)
                 if chip != binding.worker:
                     raise ValueError("CCU binding used on a different worker from its registration")
-                key = (binding.allocation_id, binding.ccu_id)
+                is_global = isinstance(binding.domain, GlobalCommDomainView)
+                key = (is_global, binding.allocation_id, binding.ccu_id)
                 value = (binding.allocation_id, binding.registration_id, binding.ccu_id)
                 if key in encoded and encoded[key] != value:
                     raise ValueError("conflicting CCU definitions for one domain and ccu_id")
                 encoded[key] = value
-                used_domains[binding.allocation_id] = binding.domain
+                domain_key = (
+                    self._global_domain_provenance_id(binding.allocation_id) if is_global else binding.allocation_id
+                )
+                used_domains[domain_key] = binding.domain
             encoded_plans.append(list(encoded.values()))
         result = [args.with_ccu_bindings(plan) for args, plan in zip(args_list, encoded_plans)]
-        for domain in used_domains.values():
-            self._use_domain(domain)
-            resources.ccu_domains[domain.allocation_id] = domain
+        for domain_key, domain in used_domains.items():
+            if not isinstance(domain, GlobalCommDomainView):
+                self._use_domain(domain)
+            resources.ccu_domains[domain_key] = domain
         for args in args_list:
             self._record_touched_identities(args)
         self._enroll_domain_uses(resources)
@@ -11820,6 +12057,11 @@ class Worker:
                             retain_after_run=command.retain_after_run,
                             ref=name,
                             _release_fn=None,
+                        )
+                        state.borrowed_handle._ccu_register_fn = (
+                            lambda _dom, ch, *, ccu_id, worker, view=state.view: view.get_or_register_ccu(
+                                ch, ccu_id=ccu_id, worker=worker
+                            )
                         )
                     return state.borrowed_handle
             self._use_domain(handle)
@@ -12401,6 +12643,10 @@ class Worker:
             command.attachments,
             command.owner_instance_id,
             command.retain_after_run,
+            command.workspace_mask,
+            command.urma_jetties_per_aiv,
+            command.urma_sq_depth,
+            command.ccu_mode,
         )
 
     def _global_domain_attachment_matrix(
@@ -12493,9 +12739,18 @@ class Worker:
                 )
         return members
 
+    def _global_domain_timeout_s(self, *, collective: bool = False) -> float:
+        if not collective or "py_control_timeout_s" in self._config:
+            return self._py_control_timeout_s
+        return max(
+            self._py_control_timeout_s,
+            float(self._config.get("remote_session_timeout_s", 0.0) or 0.0),
+            _GLOBAL_DOMAIN_COLLECTIVE_TIMEOUT_S,
+        )
+
     def _prepare_global_domain_node(
         self, command: GlobalDomainCommand, node_worker_id: int
-    ) -> tuple[GlobalDomainDescriptor, ...]:
+    ) -> tuple[tuple[GlobalDomainDescriptor, ...], bytes]:
         if self.level != 3 or self._worker is None:
             raise RuntimeError("Global CommDomain node prepare requires a ready L3 Worker")
         # PREPARE_EXPORT is where the row is stored for IMPORT and COMMIT to reuse, so a table this
@@ -12505,12 +12760,18 @@ class Worker:
         if prior is not None:
             if self._global_domain_command_identity(prior.command) != self._global_domain_command_identity(command):
                 raise RuntimeError("Global CommDomain prepare conflicts with a live domain")
-            return tuple(prior.descriptors[rank] for rank in sorted(prior.descriptors))
+            return tuple(prior.descriptors[rank] for rank in sorted(prior.descriptors)), prior.root_info
 
         state = _GlobalNodeDomainState(command=command)
         self._global_node_domains[command.domain_id] = state
         local_members = self._global_local_members(command, node_worker_id)
-        capacity = max(LOCAL_PREPARE_REQUEST.size, LOCAL_PREPARE_REPLY.size + GLOBAL_DOMAIN_DESCRIPTOR_BYTES)
+        root_info_budget = (
+            GLOBAL_DOMAIN_MAX_ROOT_INFO_BYTES if command.profile == GLOBAL_DOMAIN_PROFILE_A5_HCCL else 0
+        )
+        capacity = max(
+            LOCAL_PREPARE_REQUEST.size,
+            LOCAL_PREPARE_REPLY.size + GLOBAL_DOMAIN_DESCRIPTOR_BYTES + root_info_budget,
+        )
         try:
             for member in local_members:
                 payload = bytearray(capacity)
@@ -12525,6 +12786,10 @@ class Worker:
                     len(command.members),
                     GLOBAL_DOMAIN_PROFILE_IDS[command.profile],
                     command.window_size,
+                    command.workspace_mask,
+                    command.urma_jetties_per_aiv,
+                    command.urma_sq_depth,
+                    command.ccu_mode,
                 )
                 state.prepared_domain_ranks.add(member.domain_rank)
                 reply = bytes(
@@ -12537,18 +12802,25 @@ class Worker:
                     )
                 )
                 fields = LOCAL_PREPARE_REPLY.unpack_from(reply, 0)
-                magic, version, domain_id, generation, local_base, mapping_size = fields
+                magic, version, domain_id, generation, local_base, mapping_size, root_info_size = fields
                 _validate_local_global_header(magic, version, domain_id, generation, operation="prepare reply")
                 if domain_id != command.domain_id or generation != command.generation:
                     raise RuntimeError("Global CommDomain prepare reply identity mismatch")
+                if root_info_size > root_info_budget:
+                    raise RuntimeError("Global CommDomain prepare reply root_info size exceeds budget")
                 start = LOCAL_PREPARE_REPLY.size
                 descriptor = GlobalDomainDescriptor.decode(reply[start : start + GLOBAL_DOMAIN_DESCRIPTOR_BYTES])
                 if descriptor.domain_rank != member.domain_rank:
                     raise RuntimeError("Global CommDomain prepare reply rank mismatch")
+                if root_info_size:
+                    if member.domain_rank != 0 or state.root_info:
+                        raise RuntimeError("Global CommDomain prepare returned unexpected root_info")
+                    root_start = start + GLOBAL_DOMAIN_DESCRIPTOR_BYTES
+                    state.root_info = bytes(reply[root_start : root_start + root_info_size])
                 state.descriptors[member.domain_rank] = descriptor
                 state.local_window_bases[member.local_worker_id] = int(local_base)
                 state.mapping_sizes[member.local_worker_id] = int(mapping_size)
-            return tuple(state.descriptors[rank] for rank in sorted(state.descriptors))
+            return tuple(state.descriptors[rank] for rank in sorted(state.descriptors)), state.root_info
         except BaseException:
             self._release_global_domain_node(
                 GlobalDomainReleaseCommand(command.domain_id, command.generation),
@@ -12579,15 +12851,25 @@ class Worker:
             profile=command.profile,
         )
         if state.phase in (GlobalDomainPhase.IMPORT, GlobalDomainPhase.COMMIT):
-            if state.command.descriptors != command.descriptors:
+            if state.command.descriptors != command.descriptors or state.command.root_info != command.root_info:
                 raise RuntimeError("Global CommDomain repeated import changes its descriptor table")
             return
         local_members = self._global_local_members(command, node_worker_id)
         descriptor_bytes = b"".join(descriptor.encode() for descriptor in command.descriptors)
-        request_size = LOCAL_IMPORT_REQUEST.size + len(descriptor_bytes)
+        root_info = bytes(command.root_info)
+        desc_end = LOCAL_IMPORT_REQUEST.size + len(descriptor_bytes)
+        request_size = desc_end + len(root_info)
         capacity = max(request_size, LOCAL_IMPORT_REPLY.size)
-        try:
-            for member in local_members:
+        native = self._worker
+        results: list[tuple[int, int, int] | None] = [None] * len(local_members)
+        errors: list[BaseException | None] = [None] * len(local_members)
+
+        import_timeout_s = self._global_domain_timeout_s(
+            collective=(command.profile == GLOBAL_DOMAIN_PROFILE_A5_HCCL)
+        )
+
+        def import_one(index: int, member: GlobalDomainMember) -> None:
+            try:
                 payload = bytearray(capacity)
                 LOCAL_IMPORT_REQUEST.pack_into(
                     payload,
@@ -12597,15 +12879,18 @@ class Worker:
                     command.domain_id,
                     command.generation,
                     len(command.descriptors),
+                    len(root_info),
                 )
-                payload[LOCAL_IMPORT_REQUEST.size : request_size] = descriptor_bytes
+                payload[LOCAL_IMPORT_REQUEST.size : desc_end] = descriptor_bytes
+                if root_info:
+                    payload[desc_end:request_size] = root_info
                 reply = bytes(
-                    self._worker.control_payload(
+                    native.control_payload(
                         WorkerType.NEXT_LEVEL,
                         member.local_worker_id,
                         CTRL_GLOBAL_DOMAIN_IMPORT,
                         payload,
-                        self._py_control_timeout_s,
+                        import_timeout_s,
                     )
                 )
                 fields = LOCAL_IMPORT_REPLY.unpack_from(reply, 0)
@@ -12615,12 +12900,29 @@ class Worker:
                     raise RuntimeError("Global CommDomain import reply identity mismatch")
                 if mapping_size != command.descriptors[member.domain_rank].mapping_size:
                     raise RuntimeError("Global CommDomain import reply mapping size mismatch")
+                results[index] = (int(device_ctx), int(local_base), int(mapping_size))
+            except BaseException as exc:  # noqa: BLE001
+                errors[index] = exc
+
+        try:
+            # Fan out concurrently so collective backend imports (a5-hccl-v1
+            # HcclCommInitRootInfo + URMA/CCU workspace setup) rendezvous across
+            # all local chips without deadlocking.
+            _start_and_join_threads(
+                enumerate(local_members),
+                lambda item: import_one(*item),
+                name_prefix="global-domain-import-chip-",
+            )
+            for error in errors:
+                if error is not None:
+                    raise error
+            for member, imported in zip(local_members, results):
+                assert imported is not None
+                device_ctx, local_base, mapping_size = imported
                 offset = 0
-                buffer_bases: dict[str, int] = {}
                 domain_buffers: dict[str, Buffer] = {}
                 for buffer in command.buffers:
                     base = int(local_base) + offset
-                    buffer_bases[buffer.name] = base
                     identity = self._burn_buffer_identity()
                     domain_buffers[buffer.name] = wrap_vmm_window(
                         base,
@@ -12655,6 +12957,8 @@ class Worker:
                 generation=command.generation,
                 mapping_size=command.descriptors[0].mapping_size,
                 attachments=node_attachments,
+                workspace_mask=command.workspace_mask,
+                _ccu_register_fn=self._get_or_register_global_domain_ccu,
             )
         except BaseException:
             # A node may have imported one local rank before a later local rank
@@ -12680,6 +12984,7 @@ class Worker:
         if (
             self._global_domain_command_identity(state.command) != self._global_domain_command_identity(command)
             or state.command.descriptors != command.descriptors
+            or state.command.root_info != command.root_info
         ):
             raise RuntimeError("Global CommDomain commit command conflicts with IMPORT")
         backings = []
@@ -12721,11 +13026,17 @@ class Worker:
         self._drop_domain_allocs(self._global_domain_provenance_id(command.domain_id))
         if self._worker is None:
             return
-        errors: list[BaseException] = []
         local_members = tuple(
             member for member in state.command.members if member.domain_rank in state.prepared_domain_ranks
         )
-        for member in local_members:
+        native = self._worker
+        errors_by_index: list[BaseException | None] = [None] * len(local_members)
+
+        release_timeout_s = self._global_domain_timeout_s(
+            collective=(state.command.profile == GLOBAL_DOMAIN_PROFILE_A5_HCCL)
+        )
+
+        def release_one(index: int, member: GlobalDomainMember) -> None:
             payload = bytearray(LOCAL_RELEASE_REQUEST.size)
             LOCAL_RELEASE_REQUEST.pack_into(
                 payload,
@@ -12736,15 +13047,23 @@ class Worker:
                 command.generation,
             )
             try:
-                self._worker.control_payload(
+                native.control_payload(
                     WorkerType.NEXT_LEVEL,
                     member.local_worker_id,
                     CTRL_GLOBAL_DOMAIN_RELEASE,
                     payload,
-                    self._py_control_timeout_s,
+                    release_timeout_s,
                 )
             except BaseException as exc:  # noqa: BLE001
-                errors.append(exc)
+                errors_by_index[index] = exc
+
+        if local_members:
+            _start_and_join_threads(
+                enumerate(local_members),
+                lambda item: release_one(*item),
+                name_prefix="global-domain-release-chip-",
+            )
+        errors = [exc for exc in errors_by_index if exc is not None]
         if not errors:
             if state.borrowed_handle is not None:
                 state.borrowed_handle._freed = True
@@ -12831,7 +13150,12 @@ class Worker:
         if control is ControlName.ALLOC_DOMAIN:
             command = decode_domain_command(payload)
             if command.phase is GlobalDomainPhase.PREPARE_EXPORT:
-                return 4 + GLOBAL_DOMAIN_MAX_RANKS * GLOBAL_DOMAIN_DESCRIPTOR_BYTES
+                return (
+                    4
+                    + GLOBAL_DOMAIN_MAX_RANKS * GLOBAL_DOMAIN_DESCRIPTOR_BYTES
+                    + 8
+                    + GLOBAL_DOMAIN_MAX_ROOT_INFO_BYTES
+                )
             if command.phase is GlobalDomainPhase.COMMIT:
                 return len(command.members) * len(command.buffers) * GLOBAL_DOMAIN_BUFFER_REF_BYTES
             return 0
@@ -12851,13 +13175,17 @@ class Worker:
         _LOCAL_GLOBAL_CONTROL_HEADER.pack_into(staged, 0, int(control_name), len(payload), 0)
         start = _LOCAL_GLOBAL_CONTROL_HEADER.size
         staged[start : start + len(payload)] = payload
+        from .remote_l3_protocol import ControlName  # noqa: PLC0415
+
+        control_enum = ControlName(control_name)
+        collective = control_enum in (ControlName.ALLOC_DOMAIN, ControlName.RELEASE_DOMAIN)
         reply = bytes(
             self._worker.control_payload(
                 WorkerType.NEXT_LEVEL,
                 int(worker_id),
                 _CTRL_GLOBAL_DOMAIN_NODE,
                 staged,
-                self._py_control_timeout_s,
+                self._global_domain_timeout_s(collective=collective),
             )
         )
         reply_control, reply_request_size, response_size = _LOCAL_GLOBAL_CONTROL_HEADER.unpack_from(reply, 0)
@@ -12949,6 +13277,10 @@ class Worker:
         window_size: int,
         buffers: list[CommBufferSpec],
         retain_after_run: bool,
+        workspace_mask: int = 0,
+        urma_jetties_per_aiv: int = 1,
+        urma_sq_depth: int = 0,
+        ccu_mode: int = 1,
     ) -> GlobalCommDomainHandle:
         from .remote_l3_protocol import ControlName  # noqa: PLC0415
 
@@ -13055,6 +13387,10 @@ class Worker:
             attachments=attachment_matrix,
             owner_instance_id=self._owner_instance_id,
             retain_after_run=bool(retain_after_run),
+            workspace_mask=int(workspace_mask),
+            urma_jetties_per_aiv=int(urma_jetties_per_aiv),
+            urma_sq_depth=int(urma_sq_depth),
+            ccu_mode=int(ccu_mode),
         )
 
         prepared_nodes: list[int] = []
@@ -13083,6 +13419,7 @@ class Worker:
                     raise RuntimeError(f"Global CommDomain COMM_INIT capability mismatch on node {node_worker_id}")
 
             mpi_group = self._mpi_group_for_involved_nodes(involved_nodes)
+            root_info = b""
             if mpi_group is not None:
                 # A full MPI group exchanges descriptors rank-side (the session
                 # runner's collective), so one ALLOC_DOMAIN fanout both prepares
@@ -13093,7 +13430,7 @@ class Worker:
                     ControlName.ALLOC_DOMAIN,
                     encode_domain_command(base_command),
                 )
-                descriptors = decode_descriptor_table(reply)
+                descriptors, root_info = decode_prepare_reply(reply)
             else:
                 descriptor_by_rank: dict[int, GlobalDomainDescriptor] = {}
                 for node_worker_id in involved_nodes:
@@ -13103,7 +13440,12 @@ class Worker:
                         ControlName.ALLOC_DOMAIN,
                         encode_domain_command(base_command),
                     )
-                    for descriptor in decode_descriptor_table(reply):
+                    part_descriptors, part_root_info = decode_prepare_reply(reply)
+                    if part_root_info:
+                        if root_info:
+                            raise RuntimeError("Global CommDomain prepare returned multiple root_info blobs")
+                        root_info = part_root_info
+                    for descriptor in part_descriptors:
                         if descriptor.domain_rank in descriptor_by_rank:
                             raise RuntimeError("Global CommDomain prepare returned a duplicate rank")
                         descriptor_by_rank[descriptor.domain_rank] = descriptor
@@ -13111,6 +13453,11 @@ class Worker:
             validate_descriptor_table(descriptors, rank_count=len(domain_members_tuple), profile=profile)
             if descriptors[0].mapping_size < window_size:
                 raise RuntimeError("Global CommDomain backend mapped less than the requested window size")
+            if profile == GLOBAL_DOMAIN_PROFILE_A5_HCCL:
+                if len(root_info) != GLOBAL_DOMAIN_MAX_ROOT_INFO_BYTES:
+                    raise RuntimeError("a5-hccl-v1 Global CommDomain prepare did not produce a valid root_info")
+            elif root_info:
+                raise RuntimeError("Global CommDomain prepare returned unexpected root_info")
 
             commit_command = GlobalDomainCommand(
                 phase=GlobalDomainPhase.COMMIT,
@@ -13124,6 +13471,11 @@ class Worker:
                 descriptors=descriptors,
                 owner_instance_id=base_command.owner_instance_id,
                 retain_after_run=base_command.retain_after_run,
+                workspace_mask=base_command.workspace_mask,
+                urma_jetties_per_aiv=base_command.urma_jetties_per_aiv,
+                urma_sq_depth=base_command.urma_sq_depth,
+                ccu_mode=base_command.ccu_mode,
+                root_info=root_info,
             )
             if mpi_group is None:
                 import_command = GlobalDomainCommand(
@@ -13138,13 +13490,32 @@ class Worker:
                     descriptors=descriptors,
                     owner_instance_id=base_command.owner_instance_id,
                     retain_after_run=base_command.retain_after_run,
+                    workspace_mask=base_command.workspace_mask,
+                    urma_jetties_per_aiv=base_command.urma_jetties_per_aiv,
+                    urma_sq_depth=base_command.urma_sq_depth,
+                    ccu_mode=base_command.ccu_mode,
+                    root_info=root_info,
                 )
-                for node_worker_id in involved_nodes:
-                    self._global_domain_control(
-                        node_worker_id,
-                        ControlName.ALLOC_DOMAIN,
-                        encode_domain_command(import_command),
-                    )
+                import_wire = encode_domain_command(import_command)
+                import_errors: list[BaseException | None] = [None] * len(involved_nodes)
+
+                def import_node(index: int, target_node_id: int) -> None:
+                    try:
+                        self._global_domain_control(target_node_id, ControlName.ALLOC_DOMAIN, import_wire)
+                    except BaseException as exc:  # noqa: BLE001
+                        import_errors[index] = exc
+
+                # Fan out IMPORT concurrently across all involved nodes so
+                # collective backends (a5-hccl-v1 HcclCommInitRootInfo + URMA/CCU)
+                # rendezvous across nodes without deadlocking.
+                _start_and_join_threads(
+                    enumerate(involved_nodes),
+                    lambda item: import_node(*item),
+                    name_prefix="global-domain-import-node-",
+                )
+                for import_error in import_errors:
+                    if import_error is not None:
+                        raise import_error
             member_buffers = self._commit_global_domain_buffers(commit_command, involved_nodes)
             handle = CommDomainHandle(
                 name=name,
@@ -13185,6 +13556,10 @@ class Worker:
                 buffers=global_buffers,
                 owner_instance_id=base_command.owner_instance_id,
                 retain_after_run=base_command.retain_after_run,
+                workspace_mask=base_command.workspace_mask,
+                urma_jetties_per_aiv=base_command.urma_jetties_per_aiv,
+                urma_sq_depth=base_command.urma_sq_depth,
+                ccu_mode=base_command.ccu_mode,
             )
             if mpi_group is not None and prepared_nodes:
                 try:
@@ -13204,15 +13579,23 @@ class Worker:
                         f"{mpi_group.group_id!r}; backend windows may remain mapped",
                         abort_error,
                     )
-            else:
-                for node_worker_id in prepared_nodes:
+            elif prepared_nodes:
+                abort_wire = encode_domain_command(abort_command)
+                abort_errors: list[BaseException | None] = [None] * len(prepared_nodes)
+
+                def abort_node(index: int, target_node_id: int) -> None:
                     try:
-                        self._global_domain_control(
-                            node_worker_id,
-                            ControlName.ALLOC_DOMAIN,
-                            encode_domain_command(abort_command),
-                        )
+                        self._global_domain_control(target_node_id, ControlName.ALLOC_DOMAIN, abort_wire)
                     except BaseException as abort_error:  # noqa: BLE001
+                        abort_errors[index] = abort_error
+
+                _start_and_join_threads(
+                    enumerate(prepared_nodes),
+                    lambda item: abort_node(*item),
+                    name_prefix="global-domain-abort-node-",
+                )
+                for target_node_id, abort_error in zip(prepared_nodes, abort_errors):
+                    if abort_error is not None:
                         # The domain is not registered on this path, so no run fence
                         # and no close() sweep can reach whatever the failed ABORT
                         # leaves mapped. Refusing further work is the only boundary
@@ -13220,7 +13603,7 @@ class Worker:
                         # teardown had succeeded.
                         self._record_unreclaimable(
                             f"Global CommDomain {name!r} ABORT cleanup failed for node worker "
-                            f"{node_worker_id}; backend windows may remain mapped",
+                            f"{target_node_id}; backend windows may remain mapped",
                             abort_error,
                         )
             raise
@@ -13297,11 +13680,20 @@ class Worker:
             except BaseException as exc:  # noqa: BLE001
                 errors.append(exc)
         else:
-            for node_worker_id in involved_nodes:
+            release_errors: list[BaseException | None] = [None] * len(involved_nodes)
+
+            def release_node(index: int, node_worker_id: int) -> None:
                 try:
                     self._global_domain_control(node_worker_id, ControlName.RELEASE_DOMAIN, command)
                 except BaseException as exc:  # noqa: BLE001
-                    errors.append(exc)
+                    release_errors[index] = exc
+
+            _start_and_join_threads(
+                enumerate(involved_nodes),
+                lambda item: release_node(*item),
+                name_prefix="global-domain-release-node-",
+            )
+            errors.extend(exc for exc in release_errors if exc is not None)
         if errors:
             raise RuntimeError(f"Global CommDomain release failed: {errors[0]}") from errors[0]
         if self._live_global_domains.get(handle.name) is handle:

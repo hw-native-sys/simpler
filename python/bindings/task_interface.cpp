@@ -4517,20 +4517,58 @@ NB_MODULE(_task_interface, m) {
             nb::arg("profile"), "Create a Global CommDomain local window and return its transport descriptor."
         )
         .def(
+            "comm_global_domain_prepare_ex",
+            [](ChipWorker &self, uint64_t domain_id, uint32_t domain_rank, uint32_t rank_count, size_t window_size,
+               uint32_t profile, uint32_t workspace_mask, uint32_t urma_jetties_per_aiv, uint32_t urma_sq_depth,
+               uint32_t ccu_mode) {
+                CommWorkspaceConfig cfg{urma_jetties_per_aiv, urma_sq_depth, ccu_mode};
+                std::tuple<std::vector<uint8_t>, uint64_t, size_t, std::vector<uint8_t>> result;
+                {
+                    nb::gil_scoped_release release;
+                    result = self.comm_global_domain_prepare_ex(
+                        domain_id, domain_rank, rank_count, window_size, profile, workspace_mask, &cfg
+                    );
+                }
+                auto &[descriptor, local_window_base, actual_window_size, root_info] = result;
+                return nb::make_tuple(
+                    nb::bytes(reinterpret_cast<const char *>(descriptor.data()), descriptor.size()), local_window_base,
+                    actual_window_size, nb::bytes(reinterpret_cast<const char *>(root_info.data()), root_info.size())
+                );
+            },
+            nb::arg("domain_id"), nb::arg("domain_rank"), nb::arg("rank_count"), nb::arg("window_size"),
+            nb::arg("profile"), nb::arg("workspace_mask") = uint32_t{0}, nb::arg("urma_jetties_per_aiv") = uint32_t{1},
+            nb::arg("urma_sq_depth") = uint32_t{0},
+            nb::arg("ccu_mode") = static_cast<uint32_t>(COMM_CCU_MODE_SCHED),
+            "Create a Global CommDomain local window with optional workspace engines and root_info."
+        )
+        .def(
             "comm_global_domain_import",
-            [](ChipWorker &self, uint64_t domain_id, nb::bytes descriptors) {
+            [](ChipWorker &self, uint64_t domain_id, nb::bytes descriptors, nb::bytes root_info) {
                 std::vector<uint8_t> descriptor_bytes(
                     reinterpret_cast<const uint8_t *>(descriptors.c_str()),
                     reinterpret_cast<const uint8_t *>(descriptors.c_str()) + descriptors.size()
                 );
-                return self.comm_global_domain_import(domain_id, descriptor_bytes);
+                std::vector<uint8_t> root_info_bytes(
+                    reinterpret_cast<const uint8_t *>(root_info.c_str()),
+                    reinterpret_cast<const uint8_t *>(root_info.c_str()) + root_info.size()
+                );
+                uint64_t device_ctx = 0;
+                {
+                    nb::gil_scoped_release release;
+                    device_ctx = self.comm_global_domain_import(domain_id, descriptor_bytes, root_info_bytes);
+                }
+                return device_ctx;
             },
-            nb::arg("domain_id"), nb::arg("descriptors"),
+            nb::arg("domain_id"), nb::arg("descriptors"), nb::arg("root_info") = nb::bytes("", 0),
             "Import a rank-ordered Global CommDomain descriptor table and return the device context."
         )
         .def(
             "comm_global_domain_release", &ChipWorker::comm_global_domain_release, nb::arg("domain_id"),
-            "Release a prepared or imported Global CommDomain."
+            nb::call_guard<nb::gil_scoped_release>(), "Release a prepared or imported Global CommDomain."
+        )
+        .def(
+            "comm_global_domain_comm_handle", &ChipWorker::comm_global_domain_comm_handle,
+            "Return the backend communicator handle for Global CommDomain CCU operations."
         )
         .def("comm_barrier", &ChipWorker::comm_barrier, nb::arg("comm_handle"), "Synchronize all ranks.")
         .def(

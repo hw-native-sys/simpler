@@ -24,11 +24,13 @@ from dataclasses import dataclass
 from typing import Any
 
 from .global_comm_domain import (
+    GLOBAL_DOMAIN_MAX_ROOT_INFO_BYTES,
+    GLOBAL_DOMAIN_PROFILE_A5_HCCL,
     GlobalDomainCommand,
     GlobalDomainPhase,
     GlobalDomainReleaseCommand,
-    decode_descriptor_table,
-    encode_descriptor_table,
+    decode_prepare_reply,
+    encode_prepare_reply,
     validate_descriptor_table,
 )
 from .mpi_group_mailbox import (
@@ -132,8 +134,10 @@ class MpiGlobalDomainExchange:
             )
 
         try:
-            descriptors = inner_worker._prepare_global_domain_node(command, int(worker_id))  # noqa: SLF001
-            local_payload = encode_descriptor_table(descriptors)
+            descriptors, local_root_info = inner_worker._prepare_global_domain_node(  # noqa: SLF001
+                command, int(worker_id)
+            )
+            local_payload = encode_prepare_reply(descriptors, local_root_info)
         except BaseException as exc:  # noqa: BLE001
             release_local()
             ok = False
@@ -160,13 +164,21 @@ class MpiGlobalDomainExchange:
 
         try:
             descriptor_by_rank = {}
+            root_info = b""
             for _rank, _ok, _message, payload in sorted(gathered, key=lambda item: int(item[0])):
-                for descriptor in decode_descriptor_table(bytes(payload)):
+                part_descriptors, part_root_info = decode_prepare_reply(bytes(payload))
+                if part_root_info:
+                    if root_info:
+                        raise RuntimeError("MPI Global CommDomain exchange returned multiple root_info blobs")
+                    root_info = part_root_info
+                for descriptor in part_descriptors:
                     if descriptor.domain_rank in descriptor_by_rank:
                         raise RuntimeError("MPI Global CommDomain exchange returned a duplicate domain rank")
                     descriptor_by_rank[descriptor.domain_rank] = descriptor
             descriptors = tuple(descriptor_by_rank[rank] for rank in range(len(command.members)))
             validate_descriptor_table(descriptors, rank_count=len(command.members), profile=command.profile)
+            if command.profile == GLOBAL_DOMAIN_PROFILE_A5_HCCL and len(root_info) != GLOBAL_DOMAIN_MAX_ROOT_INFO_BYTES:
+                raise RuntimeError("MPI Global CommDomain exchange did not produce a valid a5-hccl-v1 root_info")
         except BaseException:
             release_local()
             raise
@@ -183,6 +195,11 @@ class MpiGlobalDomainExchange:
             descriptors=descriptors,
             owner_instance_id=command.owner_instance_id,
             retain_after_run=command.retain_after_run,
+            workspace_mask=command.workspace_mask,
+            urma_jetties_per_aiv=command.urma_jetties_per_aiv,
+            urma_sq_depth=command.urma_sq_depth,
+            ccu_mode=command.ccu_mode,
+            root_info=root_info,
         )
         import_ok = True
         import_error = ""
@@ -210,7 +227,7 @@ class MpiGlobalDomainExchange:
             release_local()
             rank, message = import_errors[0]
             raise RuntimeError(f"MPI Global CommDomain import failed on rank {rank}: {message}")
-        return encode_descriptor_table(descriptors)
+        return encode_prepare_reply(descriptors, root_info)
 
 
 @dataclass
