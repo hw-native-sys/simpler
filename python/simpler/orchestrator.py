@@ -707,12 +707,18 @@ class Orchestrator:
         window_size: int,
         buffers: Sequence[CommBufferSpec] = (),
         retain_after_run: bool = False,
+        workspace_engines: WorkspaceEngines = (),
     ) -> CommDomainHandle:
         """Compatibility spelling of ``allocate_domain(members=...)`` for L4."""
         if self._worker is None or self._worker.level < 4:
             raise RuntimeError("allocate_global_domain requires an L4+ Worker")
         return self.allocate_domain(
-            name=name, members=members, window_size=window_size, buffers=buffers, retain_after_run=retain_after_run
+            name=name,
+            members=members,
+            window_size=window_size,
+            buffers=buffers,
+            retain_after_run=retain_after_run,
+            workspace_engines=workspace_engines,
         )
 
     release_global_domain = release_domain

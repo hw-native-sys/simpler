@@ -64,8 +64,8 @@ from .global_comm_domain import (
     decode_release_command,
     encode_comm_init_result,
     encode_copy_result,
-    encode_descriptor_table,
     encode_domain_buffer_refs,
+    encode_prepare_reply,
     resolve_global_comm_capability,
 )
 from .remote_l3_protocol import (
@@ -1150,8 +1150,10 @@ def _run_command_loop(  # noqa: PLR0912, PLR0915
                                 else None
                             )
                             if result is None:
-                                descriptors = inner_worker._prepare_global_domain_node(command, worker_id)  # noqa: SLF001
-                                result = encode_descriptor_table(descriptors)
+                                descriptors, root_info = inner_worker._prepare_global_domain_node(  # noqa: SLF001
+                                    command, worker_id
+                                )
+                                result = encode_prepare_reply(descriptors, root_info)
                             _control_result_reply(
                                 conn,
                                 manifest,

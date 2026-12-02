@@ -63,18 +63,23 @@ GLOBAL_DOMAIN_MAX_BUFFERS = 64
 GLOBAL_DOMAIN_MAX_ATTACHMENT_ROWS = GLOBAL_DOMAIN_MAX_RANKS
 GLOBAL_DOMAIN_MAX_ATTACHMENTS = GLOBAL_DOMAIN_MAX_RANKS * GLOBAL_DOMAIN_MAX_ATTACHMENT_ROWS
 GLOBAL_DOMAIN_HANDLE_BYTES = 256
+GLOBAL_DOMAIN_MAX_ROOT_INFO_BYTES = 4108
 GLOBAL_DOMAIN_DESCRIPTOR = struct.Struct("<IIIIQII256s")
 GLOBAL_DOMAIN_DESCRIPTOR_BYTES = GLOBAL_DOMAIN_DESCRIPTOR.size
 GLOBAL_DOMAIN_PROFILE_SIM = "sim"
 GLOBAL_DOMAIN_PROFILE_A3_FABRIC = "a3-fabric-v1"
+GLOBAL_DOMAIN_PROFILE_A5_HCCL = "a5-hccl-v1"
 GLOBAL_DOMAIN_PROFILE_IDS = {
     GLOBAL_DOMAIN_PROFILE_SIM: 1,
     GLOBAL_DOMAIN_PROFILE_A3_FABRIC: 2,
+    GLOBAL_DOMAIN_PROFILE_A5_HCCL: 3,
 }
 GLOBAL_DOMAIN_MAX_STRING_BYTES = 1024
 GLOBAL_DOMAIN_MAX_COPY_BYTES = 8 * 1024 * 1024
 GLOBAL_DOMAIN_BUFFER_REF_BYTES = 104
 _DOMAIN_COMMAND_MAGIC = b"SDC1"
+_DOMAIN_EXT_MAGIC = b"SDX1"
+_PREPARE_ROOT_INFO_MAGIC = b"RINF"
 
 CTRL_GLOBAL_DOMAIN_PREPARE = 19
 CTRL_GLOBAL_DOMAIN_IMPORT = 20
@@ -83,9 +88,9 @@ CTRL_GLOBAL_DOMAIN_COPY_TO = 22
 CTRL_GLOBAL_DOMAIN_COPY_FROM = 23
 
 LOCAL_DOMAIN_MAGIC = b"SGD1"
-LOCAL_PREPARE_REQUEST = struct.Struct("<4sIQQIIIQ")
-LOCAL_PREPARE_REPLY = struct.Struct("<4sIQQQQ")
-LOCAL_IMPORT_REQUEST = struct.Struct("<4sIQQI")
+LOCAL_PREPARE_REQUEST = struct.Struct("<4sIQQIIIQIIII")
+LOCAL_PREPARE_REPLY = struct.Struct("<4sIQQQQI")
+LOCAL_IMPORT_REQUEST = struct.Struct("<4sIQQII")
 LOCAL_IMPORT_REPLY = struct.Struct("<4sIQQQQQ")
 LOCAL_RELEASE_REQUEST = struct.Struct("<4sIQQ")
 LOCAL_COPY_REQUEST = struct.Struct("<4sIQQQQ")
@@ -203,8 +208,10 @@ def resolve_global_comm_capability(*, platform: str, profile: str, local_device_
     """Return the capability implemented by the selected platform backend."""
     platform = str(platform)
     profile = str(profile)
-    supported = (platform.endswith("sim") and profile == GLOBAL_DOMAIN_PROFILE_SIM) or (
-        platform.startswith("a2a3") and not platform.endswith("sim") and profile == GLOBAL_DOMAIN_PROFILE_A3_FABRIC
+    supported = (
+        (platform.endswith("sim") and profile == GLOBAL_DOMAIN_PROFILE_SIM)
+        or (platform.startswith("a2a3") and not platform.endswith("sim") and profile == GLOBAL_DOMAIN_PROFILE_A3_FABRIC)
+        or (platform == "a5" and profile == GLOBAL_DOMAIN_PROFILE_A5_HCCL)
     )
     if not supported:
         raise ValueError(f"Global CommDomain is not supported by platform {platform!r} with comm_profile {profile!r}")
@@ -232,6 +239,11 @@ class GlobalDomainCommand:
     attachments: tuple[GlobalDomainAttachment, ...] = ()
     owner_instance_id: bytes = b""
     retain_after_run: bool = False
+    workspace_mask: int = 0
+    urma_jetties_per_aiv: int = 1
+    urma_sq_depth: int = 0
+    ccu_mode: int = 1
+    root_info: bytes = b""
 
     def attachments_for_node(self, node_worker_id: int) -> tuple[GlobalDomainAttachment, ...]:
         """Return the row addressed to one receiving L3 node.
@@ -304,6 +316,9 @@ class _Reader:
 
     def fixed(self, size: int, field: str) -> bytes:
         return self._take(size, field)
+
+    def remaining(self) -> int:
+        return len(self._data) - self._offset
 
     def done(self, field: str) -> None:
         if self._offset != len(self._data):
@@ -696,6 +711,27 @@ def encode_domain_command(command: GlobalDomainCommand) -> bytes:  # noqa: PLR09
         )
     ):
         raise ValueError("global domain extended layout requires a creator identity")
+    if not 0 <= int(command.workspace_mask) < (1 << 32):
+        raise ValueError("global domain workspace_mask must fit in uint32")
+    if not 1 <= int(command.urma_jetties_per_aiv) < (1 << 32):
+        raise ValueError("global domain urma_jetties_per_aiv must be positive uint32")
+    if not 0 <= int(command.urma_sq_depth) < (1 << 32):
+        raise ValueError("global domain urma_sq_depth must fit in uint32")
+    if int(command.ccu_mode) not in (0, 1):
+        raise ValueError("global domain ccu_mode must be 0 (ms) or 1 (sched)")
+    root_info = bytes(command.root_info)
+    if len(root_info) > GLOBAL_DOMAIN_MAX_ROOT_INFO_BYTES:
+        raise ValueError("global domain root_info exceeds maximum")
+    if command.profile == GLOBAL_DOMAIN_PROFILE_A5_HCCL:
+        if command.phase is not GlobalDomainPhase.ABORT and int(command.workspace_mask) == 0:
+            raise ValueError("a5-hccl-v1 global domain requires a non-zero workspace_mask")
+        if command.phase in (GlobalDomainPhase.IMPORT, GlobalDomainPhase.COMMIT):
+            if len(root_info) != GLOBAL_DOMAIN_MAX_ROOT_INFO_BYTES:
+                raise ValueError("a5-hccl-v1 IMPORT/COMMIT requires a 4108-byte root_info")
+        elif root_info:
+            raise ValueError("global domain PREPARE/ABORT must not carry root_info")
+    elif root_info:
+        raise ValueError("global domain root_info is only supported by a5-hccl-v1")
 
     out = bytearray(_DOMAIN_COMMAND_MAGIC)
     out.extend(
@@ -725,6 +761,26 @@ def encode_domain_command(command: GlobalDomainCommand) -> bytes:  # noqa: PLR09
     out.extend(struct.pack("<I", len(command.descriptors)))
     for descriptor in command.descriptors:
         out.extend(descriptor.encode())
+    has_ext = (
+        command.profile == GLOBAL_DOMAIN_PROFILE_A5_HCCL
+        or int(command.workspace_mask) != 0
+        or int(command.urma_jetties_per_aiv) != 1
+        or int(command.urma_sq_depth) != 0
+        or int(command.ccu_mode) != 1
+        or bool(root_info)
+    )
+    if has_ext:
+        out.extend(_DOMAIN_EXT_MAGIC)
+        out.extend(
+            struct.pack(
+                "<IIII",
+                int(command.workspace_mask),
+                int(command.urma_jetties_per_aiv),
+                int(command.urma_sq_depth),
+                int(command.ccu_mode),
+            )
+        )
+        _put_blob(out, root_info, GLOBAL_DOMAIN_MAX_ROOT_INFO_BYTES, "root_info")
     return bytes(out)
 
 
@@ -774,6 +830,21 @@ def decode_domain_command(data: bytes) -> GlobalDomainCommand:
         GlobalDomainDescriptor.decode(reader.fixed(GLOBAL_DOMAIN_DESCRIPTOR_BYTES, "descriptor"))
         for _ in range(descriptor_count)
     )
+    workspace_mask = 0
+    urma_jetties_per_aiv = 1
+    urma_sq_depth = 0
+    ccu_mode = 1
+    root_info = b""
+    if reader.remaining() > 0:
+        if reader.remaining() < 4:
+            reader.done("ALLOC_DOMAIN")
+        ext_magic = reader.fixed(4, "domain extension magic")
+        if ext_magic != _DOMAIN_EXT_MAGIC:
+            raise ValueError("global domain wire trailing bytes after ALLOC_DOMAIN")
+        workspace_mask, urma_jetties_per_aiv, urma_sq_depth, ccu_mode = struct.unpack(
+            "<IIII", reader.fixed(16, "workspace config")
+        )
+        root_info = reader.blob(GLOBAL_DOMAIN_MAX_ROOT_INFO_BYTES, "root_info")
     reader.done("ALLOC_DOMAIN")
     command = GlobalDomainCommand(
         phase=phase,
@@ -788,6 +859,11 @@ def decode_domain_command(data: bytes) -> GlobalDomainCommand:
         attachments=attachments,
         owner_instance_id=owner_instance_id,
         retain_after_run=retention == b"\x01",
+        workspace_mask=int(workspace_mask),
+        urma_jetties_per_aiv=int(urma_jetties_per_aiv),
+        urma_sq_depth=int(urma_sq_depth),
+        ccu_mode=int(ccu_mode),
+        root_info=root_info,
     )
     encode_domain_command(command)
     return command
@@ -809,6 +885,39 @@ def decode_descriptor_table(data: bytes) -> tuple[GlobalDomainDescriptor, ...]:
     )
     reader.done("descriptor table")
     return descriptors
+
+
+def encode_prepare_reply(descriptors: tuple[GlobalDomainDescriptor, ...], root_info: bytes = b"") -> bytes:
+    out = bytearray(encode_descriptor_table(descriptors))
+    encoded_root = bytes(root_info)
+    if encoded_root:
+        if len(encoded_root) > GLOBAL_DOMAIN_MAX_ROOT_INFO_BYTES:
+            raise ValueError("global domain prepare reply root_info exceeds maximum")
+        out.extend(_PREPARE_ROOT_INFO_MAGIC)
+        _put_blob(out, encoded_root, GLOBAL_DOMAIN_MAX_ROOT_INFO_BYTES, "root_info")
+    return bytes(out)
+
+
+def decode_prepare_reply(data: bytes) -> tuple[tuple[GlobalDomainDescriptor, ...], bytes]:
+    reader = _Reader(data)
+    count = reader.u32()
+    if count > GLOBAL_DOMAIN_MAX_RANKS:
+        raise ValueError("global domain descriptor table exceeds maximum")
+    descriptors = tuple(
+        GlobalDomainDescriptor.decode(reader.fixed(GLOBAL_DOMAIN_DESCRIPTOR_BYTES, "descriptor")) for _ in range(count)
+    )
+    root_info = b""
+    if reader.remaining() > 0:
+        if reader.remaining() < 4:
+            reader.done("prepare reply")
+        magic = reader.fixed(4, "prepare root_info magic")
+        if magic != _PREPARE_ROOT_INFO_MAGIC:
+            raise ValueError("global domain wire trailing bytes after descriptor table")
+        root_info = reader.blob(GLOBAL_DOMAIN_MAX_ROOT_INFO_BYTES, "root_info")
+        if not root_info:
+            raise ValueError("global domain prepare reply root_info must be non-empty when present")
+    reader.done("prepare reply")
+    return descriptors, root_info
 
 
 def encode_domain_buffer_refs(references: Sequence[tuple[BufferDescriptor, int, int]]) -> bytes:

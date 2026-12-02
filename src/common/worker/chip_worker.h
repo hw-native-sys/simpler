@@ -518,8 +518,15 @@ public:
     std::tuple<std::vector<uint8_t>, uint64_t, size_t> comm_global_domain_prepare(
         uint64_t domain_id, uint32_t domain_rank, uint32_t rank_count, size_t window_size, uint32_t profile
     );
-    uint64_t comm_global_domain_import(uint64_t domain_id, const std::vector<uint8_t> &descriptors);
+    std::tuple<std::vector<uint8_t>, uint64_t, size_t, std::vector<uint8_t>> comm_global_domain_prepare_ex(
+        uint64_t domain_id, uint32_t domain_rank, uint32_t rank_count, size_t window_size, uint32_t profile,
+        uint32_t workspace_mask = 0, const CommWorkspaceConfig *workspace_config = nullptr
+    );
+    uint64_t comm_global_domain_import(
+        uint64_t domain_id, const std::vector<uint8_t> &descriptors, const std::vector<uint8_t> &root_info = {}
+    );
     void comm_global_domain_release(uint64_t domain_id);
+    uint64_t comm_global_domain_comm_handle();
     void comm_barrier(uint64_t comm_handle);
     void comm_destroy(uint64_t comm_handle);
     void comm_destroy_all();
@@ -723,8 +730,15 @@ private:
     using CommPrepareCcuRunFn = int (*)(void *, uint64_t, uint64_t, uint64_t, uint64_t *);
     using CommGlobalDomainPrepareFn =
         int (*)(uint64_t, uint32_t, uint32_t, size_t, uint32_t, CommGlobalDomainDescriptor *, uint64_t *);
+    using CommGlobalDomainPrepareExFn = int (*)(
+        uint64_t, uint32_t, uint32_t, size_t, uint32_t, uint32_t, const CommWorkspaceConfig *,
+        CommGlobalDomainDescriptor *, uint64_t *, uint8_t *, size_t *
+    );
     using CommGlobalDomainImportFn = int (*)(uint64_t, const CommGlobalDomainDescriptor *, size_t, uint64_t *);
+    using CommGlobalDomainImportExFn =
+        int (*)(uint64_t, const CommGlobalDomainDescriptor *, size_t, const uint8_t *, size_t, uint64_t *);
     using CommGlobalDomainReleaseFn = int (*)(uint64_t);
+    using CommGlobalDomainCommHandleFn = void *(*)();
     using CommBarrierFn = int (*)(void *);
     using CommDestroyFn = int (*)(void *);
     using KernelSupportedFn = decltype(&simpler_kernel_mode_supported);
@@ -895,8 +909,11 @@ private:
     using CommControlCcuRunFn = int (*)(void *, uint64_t, uint32_t, uint64_t);
     CommControlCcuRunFn comm_control_ccu_run_fn_ = nullptr;
     CommGlobalDomainPrepareFn comm_global_domain_prepare_fn_ = nullptr;
+    CommGlobalDomainPrepareExFn comm_global_domain_prepare_ex_fn_ = nullptr;
     CommGlobalDomainImportFn comm_global_domain_import_fn_ = nullptr;
+    CommGlobalDomainImportExFn comm_global_domain_import_ex_fn_ = nullptr;
     CommGlobalDomainReleaseFn comm_global_domain_release_fn_ = nullptr;
+    CommGlobalDomainCommHandleFn comm_global_domain_comm_handle_fn_ = nullptr;
     CommBarrierFn comm_barrier_fn_ = nullptr;
     CommDestroyFn comm_destroy_fn_ = nullptr;
     KernelSupportedFn kernel_supported_fn_ = nullptr;

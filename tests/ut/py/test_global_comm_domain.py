@@ -20,7 +20,7 @@ import time
 from collections import Counter
 from dataclasses import replace
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
 import pytest
 from simpler.buffer import AddressSpace, buffer_reference, wrap_vmm_window
@@ -904,6 +904,10 @@ def test_mixed_local_remote_import_failure_rolls_back_local_node(monkeypatch):
                     rank_count,
                     profile_id,
                     window_size,
+                    _workspace_mask,
+                    _urma_jetties,
+                    _urma_sq_depth,
+                    _ccu_mode,
                 ) = LOCAL_PREPARE_REQUEST.unpack_from(payload, 0)
                 descriptor = GlobalDomainDescriptor(
                     version=GLOBAL_DOMAIN_VERSION,
@@ -921,11 +925,19 @@ def test_mixed_local_remote_import_failure_rolls_back_local_node(monkeypatch):
                         generation,
                         0x1000,
                         window_size,
+                        0,
                     )
                     + descriptor.encode()
                 )
             if control == CTRL_GLOBAL_DOMAIN_IMPORT:
-                _magic, _version, domain_id, generation, _rank_count = LOCAL_IMPORT_REQUEST.unpack_from(payload, 0)
+                (
+                    _magic,
+                    _version,
+                    domain_id,
+                    generation,
+                    _rank_count,
+                    _root_info_size,
+                ) = LOCAL_IMPORT_REQUEST.unpack_from(payload, 0)
                 return LOCAL_IMPORT_REPLY.pack(
                     LOCAL_DOMAIN_MAGIC,
                     GLOBAL_DOMAIN_VERSION,
@@ -1935,3 +1947,472 @@ def test_mpirun_group_cleanup_continues_after_one_process_wait_fails():
     finally:
         worker._mpi_l3_groups.clear()
         _close_failure_injection_worker(worker, resources)
+
+
+def test_a5_hccl_profile_capability_and_manifest_validation():
+    from simpler.global_comm_domain import (  # noqa: PLC0415
+        GLOBAL_DOMAIN_MAX_RANKS,
+        GLOBAL_DOMAIN_PROFILE_A5_HCCL,
+    )
+    from simpler.remote_l3_worker import _validate_manifest  # noqa: PLC0415
+    from simpler.worker import RemoteWorkerSpec  # noqa: PLC0415
+
+    cap = resolve_global_comm_capability(platform="a5", profile=GLOBAL_DOMAIN_PROFILE_A5_HCCL, local_device_count=8)
+    assert cap.profile == GLOBAL_DOMAIN_PROFILE_A5_HCCL
+    assert cap.max_ranks == GLOBAL_DOMAIN_MAX_RANKS
+    assert cap.local_device_count == 8
+
+    for bad_platform in ("a5sim", "a2a3", "a2a3sim"):
+        with pytest.raises(ValueError, match="not supported"):
+            resolve_global_comm_capability(
+                platform=bad_platform, profile=GLOBAL_DOMAIN_PROFILE_A5_HCCL, local_device_count=1
+            )
+        with pytest.raises(ValueError, match="requires real A5 devices"):
+            RemoteWorkerSpec(
+                endpoint="127.0.0.1:19100",
+                platform=bad_platform,
+                device_ids=(0,),
+                comm_profile=GLOBAL_DOMAIN_PROFILE_A5_HCCL,
+            )
+
+    spec = RemoteWorkerSpec(
+        endpoint="127.0.0.1:19100",
+        platform="a5",
+        device_ids=(0, 1),
+        comm_profile=GLOBAL_DOMAIN_PROFILE_A5_HCCL,
+    )
+    assert spec.comm_profile == GLOBAL_DOMAIN_PROFILE_A5_HCCL
+
+    manifest = {
+        "session_id": 1,
+        "worker_id": 0,
+        "parent_worker_level": 4,
+        "remote_worker_level": 3,
+        "platform": "a5",
+        "runtime": "tensormap_and_ringbuffer",
+        "device_ids": [0],
+        "num_sub_workers": 0,
+        "transport": "host_tcp",
+        "comm_profile": GLOBAL_DOMAIN_PROFILE_A5_HCCL,
+        "cluster_id": "cluster-a5",
+        "node_rank": 0,
+        "node_count": 2,
+        "global_device_ranks": [0],
+    }
+    _validate_manifest(manifest)
+    manifest_sim = dict(manifest, platform="a5sim")
+    with pytest.raises(ValueError, match="requires real A5 devices"):
+        _validate_manifest(manifest_sim)
+
+
+def test_a5_hccl_wire_command_and_prepare_reply_codecs():
+    from simpler.global_comm_domain import (  # noqa: PLC0415
+        GLOBAL_DOMAIN_MAX_ROOT_INFO_BYTES,
+        GLOBAL_DOMAIN_PROFILE_A5_HCCL,
+        decode_prepare_reply,
+        encode_prepare_reply,
+    )
+
+    members = (GlobalDomainMember(0, 0, 0, 0), GlobalDomainMember(1, 0, 1, 1))
+    buffers = (GlobalDomainBuffer("payload", 4096),)
+    descriptors = tuple(
+        GlobalDomainDescriptor(
+            version=GLOBAL_DOMAIN_VERSION,
+            profile_id=GLOBAL_DOMAIN_PROFILE_IDS[GLOBAL_DOMAIN_PROFILE_A5_HCCL],
+            domain_rank=rank,
+            rank_count=2,
+            mapping_size=2 * 1024 * 1024,
+            handle=(0x10000 + rank * 0x1000).to_bytes(8, "little"),
+        )
+        for rank in range(2)
+    )
+    root_info = bytes(i % 251 for i in range(GLOBAL_DOMAIN_MAX_ROOT_INFO_BYTES))
+
+    prep = GlobalDomainCommand(
+        phase=GlobalDomainPhase.PREPARE_EXPORT,
+        domain_id=7,
+        generation=1,
+        name="a5-urma",
+        profile=GLOBAL_DOMAIN_PROFILE_A5_HCCL,
+        window_size=4096,
+        members=members,
+        buffers=buffers,
+        workspace_mask=1 << 1,
+        urma_jetties_per_aiv=2,
+        urma_sq_depth=64,
+        ccu_mode=1,
+    )
+    decoded_prep = decode_domain_command(encode_domain_command(prep))
+    assert decoded_prep == prep
+
+    imp = GlobalDomainCommand(
+        phase=GlobalDomainPhase.IMPORT,
+        domain_id=7,
+        generation=1,
+        name="a5-urma",
+        profile=GLOBAL_DOMAIN_PROFILE_A5_HCCL,
+        window_size=4096,
+        members=members,
+        buffers=buffers,
+        descriptors=descriptors,
+        workspace_mask=1 << 1,
+        urma_jetties_per_aiv=2,
+        urma_sq_depth=64,
+        ccu_mode=1,
+        root_info=root_info,
+    )
+    decoded_imp = decode_domain_command(encode_domain_command(imp))
+    assert decoded_imp == imp
+
+    with pytest.raises(ValueError, match="non-zero workspace_mask"):
+        encode_domain_command(
+            GlobalDomainCommand(
+                phase=GlobalDomainPhase.PREPARE_EXPORT,
+                domain_id=7,
+                generation=1,
+                name="a5-missing-ws",
+                profile=GLOBAL_DOMAIN_PROFILE_A5_HCCL,
+                window_size=4096,
+                members=members,
+                buffers=buffers,
+            )
+        )
+    with pytest.raises(ValueError, match="4108-byte root_info"):
+        encode_domain_command(
+            GlobalDomainCommand(
+                phase=GlobalDomainPhase.IMPORT,
+                domain_id=7,
+                generation=1,
+                name="a5-bad-root",
+                profile=GLOBAL_DOMAIN_PROFILE_A5_HCCL,
+                window_size=4096,
+                members=members,
+                buffers=buffers,
+                descriptors=descriptors,
+                workspace_mask=1 << 1,
+                root_info=b"short",
+            )
+        )
+    with pytest.raises(ValueError, match="PREPARE/ABORT must not carry root_info"):
+        encode_domain_command(
+            GlobalDomainCommand(
+                phase=GlobalDomainPhase.PREPARE_EXPORT,
+                domain_id=7,
+                generation=1,
+                name="a5-prep-root",
+                profile=GLOBAL_DOMAIN_PROFILE_A5_HCCL,
+                window_size=4096,
+                members=members,
+                buffers=buffers,
+                workspace_mask=1 << 1,
+                root_info=root_info,
+            )
+        )
+
+    assert encode_prepare_reply(descriptors) == encode_descriptor_table(descriptors)
+    assert decode_prepare_reply(encode_descriptor_table(descriptors)) == (descriptors, b"")
+    wire_reply = encode_prepare_reply(descriptors, root_info)
+    assert decode_prepare_reply(wire_reply) == (descriptors, root_info)
+
+
+def test_l4_a5_hccl_domain_config_workspace_validation():
+    from simpler.global_comm_domain import GLOBAL_DOMAIN_PROFILE_A5_HCCL  # noqa: PLC0415
+    from simpler.worker import RemoteWorkerSpec, Worker  # noqa: PLC0415
+
+    for runtime in ("host_build_graph", "tensormap_and_ringbuffer"):
+        parent = Worker(level=4, num_sub_workers=0)
+        n0 = parent.add_remote_worker(
+            RemoteWorkerSpec(
+                endpoint="127.0.0.1:19101",
+                platform="a5",
+                runtime=runtime,
+                device_ids=(0, 1),
+                comm_profile=GLOBAL_DOMAIN_PROFILE_A5_HCCL,
+                global_device_ranks=(0, 1),
+            )
+        )
+        n1 = parent.add_remote_worker(
+            RemoteWorkerSpec(
+                endpoint="127.0.0.1:19102",
+                platform="a5",
+                runtime=runtime,
+                device_ids=(0, 1),
+                comm_profile=GLOBAL_DOMAIN_PROFILE_A5_HCCL,
+                global_device_ranks=(2, 3),
+            )
+        )
+        try:
+            cfg_urma = parent._domain_config(((n0, 0), (n1, 0)), 4096, (), False, workspace_engines=("urma",))
+            assert cfg_urma.workspace_engines == ("urma",)
+            assert cfg_urma.workspace_mask() == (1 << 1)
+
+            cfg_ccu = parent._domain_config(((n0, 0), (n1, 0)), 4096, (), False, workspace_engines=("ccu",))
+            assert cfg_ccu.workspace_engines == ("ccu",)
+            assert cfg_ccu.workspace_mask() == (1 << 3)
+
+            with pytest.raises(ValueError, match="requires workspace_engines"):
+                parent._domain_config(((n0, 0), (n1, 0)), 4096, (), False)
+            with pytest.raises(ValueError, match="URMA requires a dedicated domain"):
+                parent._domain_config(((n0, 0), (n1, 0)), 4096, (), False, workspace_engines=("urma", "ccu"))
+            with pytest.raises(ValueError, match="at least two members"):
+                parent._domain_config(((n0, 0),), 4096, (), False, workspace_engines=("ccu",))
+        finally:
+            parent.close()
+
+
+def test_a5_hccl_concurrent_import_and_release_fanout_rendezvous(monkeypatch):
+    from simpler.global_comm_domain import (  # noqa: PLC0415
+        GLOBAL_DOMAIN_MAX_ROOT_INFO_BYTES,
+        GLOBAL_DOMAIN_PROFILE_A5_HCCL,
+    )
+    from simpler.task_interface import CommBufferSpec  # noqa: PLC0415
+    from simpler.worker import (  # noqa: PLC0415
+        CTRL_GLOBAL_DOMAIN_IMPORT,
+        CTRL_GLOBAL_DOMAIN_PREPARE,
+        CTRL_GLOBAL_DOMAIN_RELEASE,
+        LOCAL_DOMAIN_MAGIC,
+        LOCAL_IMPORT_REPLY,
+        LOCAL_IMPORT_REQUEST,
+        LOCAL_PREPARE_REPLY,
+        LOCAL_PREPARE_REQUEST,
+        Worker,
+        _run_local_global_domain_control,
+        _RunResources,
+    )
+
+    root_info_blob = bytes((i * 17 + 3) % 256 for i in range(GLOBAL_DOMAIN_MAX_ROOT_INFO_BYTES))
+    # 2 nodes x 2 chips = 4 ranks: a sequential IMPORT or RELEASE loop would deadlock here.
+    import_barrier = threading.Barrier(4, timeout=5.0)
+    release_barrier = threading.Barrier(4, timeout=5.0)
+    imported_root_infos: dict[tuple[int, int], bytes] = {}
+    imported_lock = threading.Lock()
+
+    def make_fake_chip_worker(node_idx: int):
+        class FakeA5ChipNativeWorker:
+            def control_payload(self, _kind, worker_id, control, payload, _timeout):
+                if control == CTRL_GLOBAL_DOMAIN_PREPARE:
+                    (
+                        _magic,
+                        _version,
+                        domain_id,
+                        generation,
+                        domain_rank,
+                        rank_count,
+                        profile_id,
+                        window_size,
+                        workspace_mask,
+                        _urma_jetties,
+                        _urma_sq_depth,
+                        _ccu_mode,
+                    ) = LOCAL_PREPARE_REQUEST.unpack_from(payload, 0)
+                    assert profile_id == GLOBAL_DOMAIN_PROFILE_IDS[GLOBAL_DOMAIN_PROFILE_A5_HCCL]
+                    assert workspace_mask == (1 << 1)
+                    descriptor = GlobalDomainDescriptor(
+                        version=GLOBAL_DOMAIN_VERSION,
+                        profile_id=profile_id,
+                        domain_rank=domain_rank,
+                        rank_count=rank_count,
+                        mapping_size=window_size,
+                        handle=(0x40000 + domain_rank * 0x1000).to_bytes(8, "little"),
+                    )
+                    rank_root = root_info_blob if domain_rank == 0 else b""
+                    return (
+                        LOCAL_PREPARE_REPLY.pack(
+                            LOCAL_DOMAIN_MAGIC,
+                            GLOBAL_DOMAIN_VERSION,
+                            domain_id,
+                            generation,
+                            0x40000 + domain_rank * 0x1000,
+                            window_size,
+                            len(rank_root),
+                        )
+                        + descriptor.encode()
+                        + rank_root
+                    )
+                if control == CTRL_GLOBAL_DOMAIN_IMPORT:
+                    (
+                        _magic,
+                        _version,
+                        domain_id,
+                        generation,
+                        descriptor_count,
+                        root_info_size,
+                    ) = LOCAL_IMPORT_REQUEST.unpack_from(payload, 0)
+                    desc_end = LOCAL_IMPORT_REQUEST.size + descriptor_count * GLOBAL_DOMAIN_DESCRIPTOR_BYTES
+                    got_root = bytes(payload[desc_end : desc_end + root_info_size])
+                    with imported_lock:
+                        imported_root_infos[(node_idx, worker_id)] = got_root
+                    import_barrier.wait()
+                    return LOCAL_IMPORT_REPLY.pack(
+                        LOCAL_DOMAIN_MAGIC,
+                        GLOBAL_DOMAIN_VERSION,
+                        domain_id,
+                        generation,
+                        0x90000 + node_idx * 0x100 + worker_id,
+                        0x40000 + (node_idx * 2 + worker_id) * 0x1000,
+                        4096,
+                    )
+                assert control == CTRL_GLOBAL_DOMAIN_RELEASE
+                release_barrier.wait()
+                return b""
+
+        return FakeA5ChipNativeWorker()
+
+    parent = Worker(level=4, num_sub_workers=0)
+    node0 = Worker(
+        level=3,
+        device_ids=(0, 1),
+        num_sub_workers=0,
+        platform="a5",
+        runtime="tensormap_and_ringbuffer",
+        comm_profile=GLOBAL_DOMAIN_PROFILE_A5_HCCL,
+        global_device_ranks=(0, 1),
+    )
+    node1 = Worker(
+        level=3,
+        device_ids=(0, 1),
+        num_sub_workers=0,
+        platform="a5",
+        runtime="tensormap_and_ringbuffer",
+        comm_profile=GLOBAL_DOMAIN_PROFILE_A5_HCCL,
+        global_device_ranks=(2, 3),
+    )
+    n0 = parent.add_worker(node0)
+    n1 = parent.add_worker(node1)
+    resources = _RunResources()
+    parent._worker = cast(Any, object())
+    parent._building_run_resources = resources
+    node0._worker = cast(Any, make_fake_chip_worker(0))
+    node1._worker = cast(Any, make_fake_chip_worker(1))
+    runtimes = parent._resolved_global_nodes()
+    comm_inits = {n0: {}, n1: {}}
+    node_workers = {n0: node0, n1: node1}
+
+    def control(worker_id, control_name, payload, *, group=False):
+        assert not group
+        return _run_local_global_domain_control(
+            node_workers[worker_id],
+            runtimes[worker_id],
+            comm_inits[worker_id],
+            control_name,
+            payload,
+        )
+
+    monkeypatch.setattr(parent, "_global_domain_control", control)
+    try:
+        handle = parent._allocate_global_domain(
+            name="a5-4rank-rendezvous",
+            members=((n0, 0), (n0, 1), (n1, 0), (n1, 1)),
+            window_size=4096,
+            buffers=[CommBufferSpec("buf", "float32", 64, 256)],
+            retain_after_run=False,
+            workspace_mask=1 << 1,
+        )
+        assert len(imported_root_infos) == 4
+        assert all(got == root_info_blob for got in imported_root_infos.values())
+        assert node0._get_global_domain(handle.domain_id).committed
+        assert node1._get_global_domain(handle.domain_id).committed
+
+        parent._release_global_domain_claimed(handle)
+        assert node0._global_node_domains == {}
+        assert node1._global_node_domains == {}
+    finally:
+        parent._building_run_resources = None
+        parent._worker = None
+        node0._global_node_domains.clear()
+        node1._global_node_domains.clear()
+        node0._worker = None
+        node1._worker = None
+        parent.close()
+
+
+def test_global_domain_view_ccu_registration_and_submission(monkeypatch):
+    import contextlib as contextlib_mod  # noqa: PLC0415
+    import struct as struct_mod  # noqa: PLC0415
+
+    from simpler.task_interface import ChipDomainContext, GlobalCommDomainView, TaskArgs  # noqa: PLC0415
+    from simpler.worker import (  # noqa: PLC0415
+        _CCU_DOMAIN_REQUEST,
+        _CCU_REGISTER_GLOBAL_DOMAIN,
+        _CCU_WORKSPACE_BIT,
+        _CTRL_CCU_DOMAIN,
+        Worker,
+        _RunResources,
+    )
+
+    captured_payloads = []
+
+    class FakeNative:
+        def control_payload(self, _kind, worker_id, control, payload, _timeout):
+            assert control == _CTRL_CCU_DOMAIN
+            captured_payloads.append((worker_id, bytes(payload)))
+            allocation, generation, op, digest, _ = _CCU_DOMAIN_REQUEST.unpack_from(payload, 0)
+            assert op == _CCU_REGISTER_GLOBAL_DOMAIN
+            return _CCU_DOMAIN_REQUEST.pack(allocation, generation, op, digest, 0x10000001)
+
+    class FakeTarget:
+        ccu_module_count = 1
+
+    class FakeState:
+        target = FakeTarget()
+        eligible_worker_ids = ()
+
+    class FakeHandle:
+        digest = b"\xab" * 32
+
+    l3 = Worker(
+        level=3,
+        device_ids=(0,),
+        num_sub_workers=0,
+        platform="a5",
+        runtime="tensormap_and_ringbuffer",
+    )
+    resources = _RunResources()
+    l3._worker = cast(Any, FakeNative())
+    l3._building_run_resources = resources
+    monkeypatch.setattr(l3, "_operation_lease", lambda *_args, **_kwargs: contextlib_mod.nullcontext())
+    monkeypatch.setattr(l3, "_control_admission", lambda *_args, **_kwargs: contextlib_mod.nullcontext())
+    monkeypatch.setattr(l3, "_resolve_handle", lambda _handle, expected_namespace="LOCAL_CHIP": FakeState())
+    try:
+        members = (GlobalDomainMember(0, 0, 0, 0), GlobalDomainMember(1, 0, 1, 1))
+        ctx = ChipDomainContext(
+            name="a5-ccu",
+            domain_rank=1,
+            domain_size=2,
+            device_ctx=0x5000,
+            local_window_base=0x6000,
+            actual_window_size=4096,
+            buffers={},
+        )
+        view = GlobalCommDomainView(
+            name="a5-ccu",
+            members=members,
+            contexts={0: ctx},
+            domain_id=5,
+            generation=1,
+            mapping_size=4096,
+            workspace_mask=_CCU_WORKSPACE_BIT,
+            _ccu_register_fn=l3._get_or_register_global_domain_ccu,
+        )
+        view._committed = True
+        handle: Any = FakeHandle()
+        binding1 = view.get_or_register_ccu(handle, ccu_id=0, worker=0)
+        binding2 = view.get_or_register_ccu(handle, ccu_id=0, worker=0)
+        assert binding1 is binding2
+        assert binding1.registration_id == 0x10000001
+        assert len(captured_payloads) == 1
+        _worker_id, raw = captured_payloads[0]
+        collective_id, rank_count, domain_rank, ccu_id = struct_mod.unpack_from("<QIII", raw, _CCU_DOMAIN_REQUEST.size)
+        assert collective_id >= (1 << 32)
+        assert (rank_count, domain_rank, ccu_id) == (2, 1, 0)
+
+        args = TaskArgs()
+        bound_args = l3._prepare_ccu_submission(handle, [0], [args], ccu_bindings=[binding1])
+        assert bound_args[0].ccu_bindings() == [(5, 0x10000001, 0)]
+        # GlobalCommDomainView must NOT be enrolled as an L3-owned live domain.
+        assert resources.live_domains == {}
+        assert l3._global_domain_provenance_id(5) in resources.ccu_domains
+    finally:
+        l3._building_run_resources = None
+        l3._worker = None
+        l3.close()
