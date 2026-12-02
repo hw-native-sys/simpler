@@ -9,11 +9,23 @@
 """Shared L3 Host MXFP8 rows gathered by local MTE into a Device MX consumer."""
 
 import argparse
+import json
+import sys
+from pathlib import Path
 
 import numpy as np
-from run import ROOT, RUNTIME, close_preserving_error, device_array, diagnostics, make_worker, read_device
+from simpler.mpi_direct_topology import MpiDirectTopology
+from simpler.task_interface import ChipCallable
+
+from examples.workers.mpi_chip_application import run_chip_application
+
+if __package__:
+    from .run import ROOT, RUNTIME, close_preserving_error, device_array, diagnostics, make_worker, read_device
+else:
+    from run import ROOT, RUNTIME, close_preserving_error, device_array, diagnostics, make_worker, read_device
 from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import DataType, TaskArgs, TensorArgType, TensorTransfer
+from simpler.worker import Worker
 
 from simpler_setup.scene_test import compile_chip_callable_spec
 
@@ -47,12 +59,38 @@ def build_callable():
     return compile_chip_callable_spec(spec, "a5", RUNTIME, ("host_ddr_l3_mx", "a5", RUNTIME))
 
 
-def run(devices=(0, 1), *, staged=False, output_prefix=""):
-    compiled = build_callable()
+def mpi_app():
+    options = json.loads(sys.argv[2])
+    return run(compiled=ChipCallable.from_bytes(Path(sys.argv[1]).read_bytes()), **options)
+
+
+def run(devices=(0, 1), *, staged=False, output_prefix="", compiled=None):
+    if compiled is None:
+        compiled = build_callable()
+    if not Worker._in_mpi_application():
+        depth = 2 if staged else 1
+        topology = MpiDirectTopology.local(
+            "a5",
+            RUNTIME,
+            device_ids=devices,
+            num_sub_workers=0,
+            pipeline_depth=depth,
+            pending_run_depth=depth,
+            launch_depth=1,
+        )
+        status = run_chip_application(
+            topology,
+            "examples.a5.tensormap_and_ringbuffer.host_ddr_map.run_mx:mpi_app",
+            compiled,
+            app_args=(json.dumps(dict(devices=devices, staged=staged, output_prefix=output_prefix)),),
+        )
+        if status:
+            raise RuntimeError(f"MPI application exited with status {status}")
+        return
+
     worker = make_worker(devices, staged)
     entry = worker.register(compiled)
     try:
-        worker.init()
         table = worker.create_buffer(4097 * 64)
         native = table.tensor((4096, 64), DataType.FP8E4M3FN, byte_offset=64)
         outer = TaskArgs()

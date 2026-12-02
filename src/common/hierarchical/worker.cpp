@@ -28,19 +28,7 @@
 #include "mpi_direct_transport.h"
 
 // ---------------------------------------------------------------------------
-// Fork hygiene
-// ---------------------------------------------------------------------------
-//
-// Thread-pool libraries linked transitively into the Python process (OpenMP,
-// OpenBLAS, MKL, BLIS, KMP) spin up worker threads on first use, and those
-// threads do not survive `fork()` cleanly. Pin each library to a single
-// thread before Worker children are forked, and let KMP tolerate duplicate
-// libomp loads on macOS where multiple shared libraries link against their
-// own copy.
-
 namespace {
-
-std::once_flag g_fork_hygiene_once;
 
 // Appends into a NUL-terminated buffer, truncating rather than overflowing.
 // snprintf reports the length it wanted, not the length it wrote, so a
@@ -66,7 +54,7 @@ void report_reservation_stall(void *, const Scheduler::ReservationStallDiagnosti
     // Formatted into automatic storage and emitted with one write(2): the sink
     // is noexcept and runs on the scheduler dispatch path, so it allocates
     // nothing (a throwing allocation here would terminate the process), takes
-    // no stdio lock a forked Worker child could inherit held, and leaves
+    // avoids a stdio lock on the scheduler thread and leaves
     // nothing running for process exit to race. A message longer than the
     // buffer loses its tail, which for a diagnostic beats any of those.
     char message[512];
@@ -94,129 +82,61 @@ void report_reservation_stall(void *, const Scheduler::ReservationStallDiagnosti
     (void)written;
 }
 
-void apply_env_defaults_once() {
-    // setenv with overwrite=0 leaves user-supplied values intact.
-    setenv("OMP_NUM_THREADS", "1", 0);
-    setenv("OPENBLAS_NUM_THREADS", "1", 0);
-    setenv("MKL_NUM_THREADS", "1", 0);
-    setenv("BLIS_NUM_THREADS", "1", 0);
-#if defined(__APPLE__)
-    setenv("KMP_DUPLICATE_LIB_OK", "TRUE", 0);
-#endif
-}
-
-void fork_hygiene_once() { std::call_once(g_fork_hygiene_once, apply_env_defaults_once); }
-
 }  // namespace
 
 // ---------------------------------------------------------------------------
 // Worker
 // ---------------------------------------------------------------------------
 
-struct Worker::MailboxMapping {
-    void *address;
-    size_t bytes;
-
-    MailboxMapping(int fd, size_t extent) :
-        address(MAP_FAILED),
-        bytes(extent) {
-        struct stat backing{};
-        if (fstat(fd, &backing) != 0) throw std::system_error(errno, std::generic_category(), "Worker mailbox fstat");
-        if (bytes == 0 || backing.st_size < 0 || bytes > static_cast<uint64_t>(backing.st_size))
-            throw std::invalid_argument("Worker mailbox extent exceeds its shared backing or is empty");
-        address = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
-        if (address == MAP_FAILED) throw std::system_error(errno, std::generic_category(), "Worker mailbox mmap");
-    }
-
-    ~MailboxMapping() { munmap(address, bytes); }
-    MailboxMapping(const MailboxMapping &) = delete;
-    MailboxMapping &operator=(const MailboxMapping &) = delete;
-};
-
 Worker::Worker(int32_t level, uint64_t heap_ring_size) :
     Worker(level, heap_ring_size, {}) {}
 
-Worker::Worker(int32_t level, uint64_t heap_ring_size, const std::vector<int> &heap_fds) :
+Worker::Worker(
+    int32_t level, uint64_t heap_ring_size, const std::vector<int> &heap_fds, const std::vector<std::string> &heap_names
+) :
     level_(level) {
-    // Fork hygiene runs before the HeapRing mmap so the env-var defaults
-    // apply to any thread-pool library that observes them at library init.
-    fork_hygiene_once();
-
-    // mmap the HeapRing region here, in the ctor, so Python callers can
-    // construct the Worker before fork()-ing children. The children
-    // inherit the MAP_SHARED region at the same virtual address.
-    allocator_.init_shared(heap_ring_size, heap_fds, ALLOC_TIMEOUT_MS);
-}
-
-void *Worker::map_mailbox(int fd, size_t bytes) {
-    if (initialized_) throw std::runtime_error("Worker: map_mailbox after init");
-    auto mapping = std::make_unique<MailboxMapping>(fd, bytes);
-    void *address = mapping->address;
-    mailbox_mappings_.push_back(std::move(mapping));
-    return address;
+    allocator_.init_shared(heap_ring_size, heap_fds, ALLOC_TIMEOUT_MS, heap_names);
 }
 
 Worker::~Worker() {
     if (initialized_) close();
 }
 
-void Worker::add_worker(WorkerType type, void *mailbox, size_t mailbox_bytes, int child_pid, uint32_t granted_sets) {
-    if (initialized_) throw std::runtime_error("Worker: add_worker after init");
-    if (type == WorkerType::NEXT_LEVEL) {
-        manager_.add_next_level(mailbox, mailbox_bytes, child_pid, granted_sets);
-    } else manager_.add_sub(mailbox, mailbox_bytes, child_pid);
-}
-
-void Worker::add_next_level_worker(
-    int32_t worker_id, void *mailbox, size_t mailbox_bytes, int child_pid, uint32_t granted_sets
-) {
-    if (initialized_) throw std::runtime_error("Worker: add_next_level_worker after init");
-    manager_.add_next_level_at(worker_id, mailbox, mailbox_bytes, child_pid, granted_sets);
-}
-
-void Worker::add_remote_l3_socket(
-    int32_t worker_id, uint64_t session_id, const std::string &transport_name, const std::string &host, uint16_t port,
-    const std::string &health_host, uint16_t health_port, double attach_timeout_s, double runtime_timeout_s
-) {
-    if (initialized_) throw std::runtime_error("Worker: add_remote_l3_socket after init");
-    auto transport = std::make_unique<RemoteL3SocketTransport>(
-        host, port, health_host, health_port, attach_timeout_s, runtime_timeout_s
-    );
-    transport->expect_hello_ready(session_id, worker_id, transport_name);
-    manager_.add_next_level_endpoint(
-        std::make_unique<RemoteL3Endpoint>(worker_id, session_id, transport_name, std::move(transport))
-    );
-}
-
-void Worker::add_mpi_group_mailbox(
-    const std::vector<int32_t> &worker_ids, const std::vector<uint64_t> &session_ids, void *mailbox,
-    size_t mailbox_bytes, int mpirun_pid, double runtime_timeout_s
-) {
-    if (initialized_) throw std::runtime_error("Worker: add_mpi_group_mailbox after init");
-    if (worker_ids.empty() || worker_ids.size() != session_ids.size()) {
-        throw std::invalid_argument("Worker: MPI group worker_ids and session_ids must have the same non-zero size");
-    }
-    auto channel = std::make_shared<MpiGroupMailboxChannel>(
-        mailbox, mailbox_bytes, static_cast<int32_t>(worker_ids.size()), mpirun_pid, runtime_timeout_s
-    );
-    for (size_t rank = 0; rank < worker_ids.size(); ++rank) {
-        manager_.add_next_level_endpoint(
-            std::make_unique<MpiGroupMailboxEndpoint>(
-                worker_ids[rank], session_ids[rank], static_cast<int32_t>(rank), channel
-            )
-        );
-    }
-}
-
-void Worker::add_remote_l3_mpi(
+remote_l3::HelloPayload Worker::add_remote_l3_mpi(
     int32_t worker_id, uint64_t session_id, const std::string &transport_name,
-    const std::shared_ptr<MpiDirectTransportHub> &hub, double attach_timeout_s, double runtime_timeout_s
+    const std::shared_ptr<MpiDirectTransportHub> &hub, double attach_timeout_s, double runtime_timeout_s,
+    int32_t remote_worker_level
 ) {
     if (initialized_) throw std::runtime_error("Worker: add_remote_l3_mpi after init");
+    if (remote_worker_level != 2 && remote_worker_level != 3) {
+        throw std::invalid_argument("MPI executor must be an L2 or L3 worker");
+    }
+    const auto kind = remote_worker_level == 2 ? WorkerEndpointKind::REMOTE_L2 : WorkerEndpointKind::REMOTE_L3;
     auto transport = std::make_unique<MpiDirectTransport>(hub, worker_id, attach_timeout_s, runtime_timeout_s);
-    transport->expect_hello_ready();
+    auto hello = transport->expect_hello_ready(remote_worker_level == 2);
     manager_.add_next_level_endpoint(
-        std::make_unique<RemoteL3Endpoint>(worker_id, session_id, transport_name, std::move(transport))
+        std::make_unique<RemoteL3Endpoint>(
+            worker_id, session_id, transport_name, std::move(transport), kind, hello.resource_sets, hello.process_id
+        )
+    );
+    return hello;
+}
+
+void Worker::add_mpi_sub_worker(
+    int32_t worker_id, uint64_t session_id, const std::shared_ptr<MpiDirectTransportHub> &hub, double startup_timeout_s,
+    double runtime_timeout_s
+) {
+    if (initialized_) throw std::runtime_error("Worker: add_mpi_sub_worker after init");
+    if (worker_id < 0 || worker_id >= remote_l3::SUB_ROUTE_BIT)
+        throw std::invalid_argument("SUB worker id outside its namespace");
+    auto transport = std::make_unique<MpiDirectTransport>(
+        hub, remote_l3::SUB_ROUTE_BIT | worker_id, startup_timeout_s, runtime_timeout_s
+    );
+    transport->expect_hello_ready(false, true);
+    manager_.add_sub_endpoint(
+        std::make_unique<RemoteL3Endpoint>(
+            worker_id, session_id, "mpi", std::move(transport), WorkerEndpointKind::REMOTE_SUB
+        )
     );
 }
 

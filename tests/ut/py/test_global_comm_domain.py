@@ -10,14 +10,12 @@
 from __future__ import annotations
 
 import os
+import queue
 import re
-import socket
 import struct
-import subprocess
-import sys
 import threading
 import time
-from collections import Counter
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 from typing import cast
@@ -82,7 +80,9 @@ from simpler.global_comm_domain import (
 from simpler.global_comm_domain import (
     _adapter_profile_id as _domain_adapter_profile_id,
 )
+from simpler.mpi_direct_runtime import _ExecutorFrameChannel
 
+from tests.ut.py.mpi_worker_topology import bind_region_ranks, configure_mpi_children
 from tests.ut.py.test_worker.test_comm_endpoints import (
     FROZEN_ADAPTER_KIND_LE_U32,
     FROZEN_ADAPTER_KIND_U32,
@@ -194,45 +194,111 @@ def test_global_comm_capability_rejects_unimplemented_backends(platform, profile
         resolve_global_comm_capability(platform=platform, profile=profile, local_device_count=2)
 
 
+@contextmanager
+def _l3_rank_controls(worker, manifest):
+    """Run the production L3 command loop and correlate framed control replies by sequence."""
+    from simpler import remote_l3_protocol as wire  # noqa: PLC0415
+    from simpler.remote_l3_session import _run_command_loop  # noqa: PLC0415
+
+    session = 1
+    route = manifest["worker_id"]
+    sequence = 0
+    errors = []
+    with _domain_frame_pair() as (parent, child):
+
+        def serve():
+            try:
+                _run_command_loop(cast(_ExecutorFrameChannel, child), {**manifest, "session_id": session}, worker)
+            except BaseException as error:
+                errors.append(error)
+            finally:
+                child.close()
+
+        thread = threading.Thread(target=serve)
+        thread.start()
+        try:
+            hello = parent.receive_frame()
+            assert hello.header.frame_type == wire.FrameType.HELLO
+
+            def request(op, payload):
+                nonlocal sequence
+                sequence += 1
+                message = struct.pack("<III", int(op), 1, len(payload)) + payload
+                parent.send_frame(wire.FrameHeader(wire.FrameType.CONTROL, session, route, sequence), message)
+                reply = parent.receive_frame()
+                assert reply.header.frame_type == wire.FrameType.CONTROL_REPLY and reply.header.sequence == sequence
+                seq, actual_op, version, err, size = struct.unpack_from("<QIIiI", reply.payload)
+                assert (seq, actual_op, version) == (sequence, op, 1)
+                msg = reply.payload[24 : 24 + size].decode()
+                if err:
+                    raise RuntimeError(msg)
+                (data_len,) = struct.unpack_from("<I", reply.payload, 24 + size)
+                data = reply.payload[28 + size :]
+                assert len(data) == data_len
+                return data
+
+            yield request
+        finally:
+            parent.send_frame(wire.FrameHeader(wire.FrameType.SHUTDOWN, session, route, sequence + 1), b"")
+            thread.join(5)
+            assert not thread.is_alive()
+            if errors:
+                raise errors[0]
+
+
+@contextmanager
+def _domain_frame_pair():
+    from simpler import remote_l3_protocol as wire  # noqa: PLC0415
+
+    requests, replies = queue.Queue(), queue.Queue()
+
+    class Peer:
+        def __init__(self, incoming, outgoing):
+            self.incoming, self.outgoing = incoming, outgoing
+
+        def receive_frame(self):
+            data = self.incoming.get(timeout=5)
+            if data is None:
+                raise EOFError("test frame channel closed")
+            return wire.decode_frame(data)
+
+        def send_frame(self, header, payload):
+            self.outgoing.put(wire.encode_frame(header, payload))
+
+        def close(self):
+            self.outgoing.put(None)
+
+    yield Peer(replies, requests), Peer(requests, replies)
+
+
 def test_local_l3_comm_init_rejects_unsupported_capability_without_caching_topology():
     from simpler.remote_l3_protocol import ControlName  # noqa: PLC0415
-    from simpler.worker import Worker, _GlobalNodeRuntime, _run_local_global_domain_control  # noqa: PLC0415
+    from simpler.worker import Worker  # noqa: PLC0415
 
-    inner_worker = Worker(level=3, num_sub_workers=0)
-    runtime = _GlobalNodeRuntime(
-        worker_id=0,
-        device_ids=(0,),
-        platform="a5",
-        comm_profile="sim",
-        global_device_ranks=(0,),
-        node_rank=0,
-        node_count=1,
-        cluster_id="cluster",
-        is_remote=False,
-    )
-    comm_inits = {}
-    command = GlobalCommInitCommand(
-        cluster_id="cluster",
-        topology_hash="topology",
-        profile="sim",
-        node_rank=0,
-        node_count=1,
-        members=(GlobalDomainMember(0, 0, 0, 0),),
-    )
-
-    try:
-        with pytest.raises(ValueError, match="Global CommDomain is not supported"):
-            _run_local_global_domain_control(
-                inner_worker,
-                runtime,
-                comm_inits,
-                ControlName.COMM_INIT,
-                encode_comm_init(command),
+    member = GlobalDomainMember(0, 0, 0, 0)
+    init = GlobalCommInitCommand("cluster", "topology", "sim", 0, 1, (member,))
+    prepare, _ = _local_node_domain_commands()
+    with (
+        Worker(level=3, num_sub_workers=0) as worker,
+        _l3_rank_controls(
+            worker,
+            dict(
+                worker_id=0,
+                platform="a5",
+                comm_profile="sim",
+                cluster_id="cluster",
+                global_device_ranks=[0],
+                node_rank=0,
+                node_count=1,
+            ),
+        ) as exchange,
+    ):
+        with pytest.raises(RuntimeError, match="Global CommDomain is not supported"):
+            exchange(ControlName.COMM_INIT, encode_comm_init(init))
+        with pytest.raises(RuntimeError, match="matching COMM_INIT"):
+            exchange(
+                ControlName.ALLOC_DOMAIN, encode_domain_command(replace(prepare, members=(member,), attachments=()))
             )
-
-        assert comm_inits == {}
-    finally:
-        inner_worker.close()
 
 
 def test_global_domain_wire_round_trips_topology_and_descriptor_table():
@@ -439,23 +505,16 @@ def _failure_injection_worker(*, platform: str = "a2a3sim", profile: str = "sim"
     (they exercise phase rollback, not topology). Endpoint capability is decided per node identity,
     so a test that cares whether two nodes are on the *same* machine passes distinct hosts.
     """
-    from simpler.worker import RemoteWorkerSpec, Worker, _Lifecycle, _RunResources  # noqa: PLC0415
+    from simpler.worker import Worker, _Lifecycle, _RunResources  # noqa: PLC0415
 
     hosts = ("127.0.0.1", "127.0.0.1") if hosts is None else tuple(hosts)
     worker = Worker(level=4, num_sub_workers=0)
-    node_ids = tuple(
-        worker.add_remote_worker(
-            RemoteWorkerSpec(
-                endpoint=f"{host}:{19073 + index}",
-                platform=platform,
-                device_ids=(0,),
-                comm_profile=profile,
-                global_device_ranks=(index,),
-            )
-        )
-        for index, host in enumerate(hosts)
+    node_ids = configure_mpi_children(
+        worker, hosts=hosts, devices=[(i,) for i in range(len(hosts))], platform=platform, profile=profile
     )
     resources = _RunResources()
+    assert worker._mpi_direct_session is not None
+    worker._mpi_direct_session.active = True
     worker._worker = object()
     worker._lifecycle = _Lifecycle.READY
     worker._building_run_resources = resources
@@ -537,39 +596,48 @@ def _close_failure_injection_worker(worker, resources):
     worker.close()
 
 
-def _mpi_static_worker():
-    from simpler.worker import MpiL3GroupSpec, Worker, _RunResources  # noqa: PLC0415
+def test_direct_global_domain_members_follow_l2_worker_ids_with_repeated_physical_device_numbers():
+    from simpler.mpi_direct_topology import MpiDirectTopology  # noqa: PLC0415
+    from simpler.worker import Worker  # noqa: PLC0415
 
-    worker = Worker(level=4, num_sub_workers=0)
-    node_ids = worker.add_mpirun_worker_group(
-        MpiL3GroupSpec(
-            hosts=("127.0.0.1", "127.0.0.1"),
+    def rank(rank_id, level, worker_id, host, parent_rank, devices, global_ranks):
+        return dict(
+            rank=rank_id,
+            level=level,
+            worker_id=worker_id,
+            host=host,
+            parent_rank=parent_rank,
             platform="a2a3sim",
-            device_ids_by_rank=((0,), (0,)),
-            comm_profile="sim",
-            global_device_ranks_by_rank=((0,), (1,)),
+            device_ids=devices,
+            global_device_ranks=global_ranks,
         )
+
+    topology = MpiDirectTopology.from_dict(
+        {
+            "controller_host": "machine-a",
+            "executor_ranks": [
+                rank(1, 3, 1, "machine-a", 0, [], []),
+                rank(2, 2, 1, "machine-a", 1, [0], [7]),
+                rank(3, 3, 0, "machine-b", 0, [], []),
+                rank(4, 2, 0, "machine-b", 1, [0], [4]),
+                rank(5, 2, 0, "machine-b", 3, [2], [9]),
+            ],
+        }
     )
-    resources = _RunResources()
-    worker._worker = object()
-    worker._building_run_resources = resources
-    return worker, resources, node_ids
-
-
-def test_mpi_group_spec_rejects_a_global_device_rank_reused_across_mpi_ranks():
-    from simpler.worker import MpiL3GroupSpec  # noqa: PLC0415
-
-    # A global device rank names one device in the cluster, so two mpirun ranks
-    # claiming rank 3 is the same defect as one rank listing it twice.
-    with pytest.raises(ValueError, match="unique across the whole group"):
-        MpiL3GroupSpec(
-            hosts=("127.0.0.1", "127.0.0.1"),
-            platform="a2a3sim",
-            command_port_base=21073,
-            health_port_base=22073,
-            device_ids_by_rank=((0,), (0,)),
-            comm_profile="sim",
-            global_device_ranks_by_rank=((3,), (3,)),
+    with Worker(level=4, num_sub_workers=0) as worker:
+        worker._configure_mpi_direct(topology, 97, object())
+        nodes = worker._resolved_global_nodes()
+        assert (nodes[0].node_rank, nodes[0].node_count, nodes[0].device_ids, nodes[0].global_device_ranks) == (
+            0,
+            2,
+            (2,),
+            (9,),
+        )
+        assert (nodes[1].node_rank, nodes[1].node_count, nodes[1].device_ids, nodes[1].global_device_ranks) == (
+            1,
+            2,
+            (0, 0),
+            (4, 7),
         )
 
 
@@ -875,95 +943,60 @@ def test_global_domain_abort_failure_preserves_primary_error_and_poisons_admissi
 def test_mixed_local_remote_import_failure_rolls_back_local_node(monkeypatch):
     from simpler.remote_l3_protocol import ControlName  # noqa: PLC0415
     from simpler.task_interface import CommBufferSpec  # noqa: PLC0415
-    from simpler.worker import (  # noqa: PLC0415
-        CTRL_GLOBAL_DOMAIN_IMPORT,
-        CTRL_GLOBAL_DOMAIN_PREPARE,
-        CTRL_GLOBAL_DOMAIN_RELEASE,
-        LOCAL_DOMAIN_MAGIC,
-        LOCAL_IMPORT_REPLY,
-        LOCAL_IMPORT_REQUEST,
-        LOCAL_PREPARE_REPLY,
-        LOCAL_PREPARE_REQUEST,
-        RemoteWorkerSpec,
-        Worker,
-        _run_local_global_domain_control,
-        _RunResources,
-    )
+    from simpler.worker import Worker, _RunResources  # noqa: PLC0415
 
     released_local_workers = []
 
-    class FakeLocalNativeWorker:
-        def control_payload(self, _kind, worker_id, control, payload, _timeout):
-            if control == CTRL_GLOBAL_DOMAIN_PREPARE:
-                (
-                    _magic,
-                    _version,
-                    domain_id,
-                    generation,
-                    domain_rank,
-                    rank_count,
-                    profile_id,
-                    window_size,
-                ) = LOCAL_PREPARE_REQUEST.unpack_from(payload, 0)
-                descriptor = GlobalDomainDescriptor(
-                    version=GLOBAL_DOMAIN_VERSION,
-                    profile_id=profile_id,
-                    domain_rank=domain_rank,
-                    rank_count=rank_count,
-                    mapping_size=window_size,
-                    handle=b"/mixed-local",
+    class FakeLocalChip:
+        def remote_resource_control(self, worker_id, control, payload):
+            if control == ControlName.COMM_INIT:
+                command = decode_comm_init(payload)
+                return encode_comm_init_result(
+                    resolve_global_comm_capability(platform="a2a3sim", profile=command.profile, local_device_count=1)
                 )
-                return (
-                    LOCAL_PREPARE_REPLY.pack(
-                        LOCAL_DOMAIN_MAGIC,
-                        GLOBAL_DOMAIN_VERSION,
-                        domain_id,
-                        generation,
-                        0x1000,
-                        window_size,
+            if control == ControlName.RELEASE_DOMAIN:
+                released_local_workers.append(worker_id)
+                return b""
+            command = decode_domain_command(payload)
+            if command.phase == GlobalDomainPhase.PREPARE_EXPORT:
+                return encode_descriptor_table(
+                    (
+                        GlobalDomainDescriptor(
+                            version=GLOBAL_DOMAIN_VERSION,
+                            profile_id=GLOBAL_DOMAIN_PROFILE_IDS[command.profile],
+                            domain_rank=0,
+                            rank_count=2,
+                            mapping_size=4096,
+                            handle=b"/mixed-local",
+                        ),
                     )
-                    + descriptor.encode()
                 )
-            if control == CTRL_GLOBAL_DOMAIN_IMPORT:
-                _magic, _version, domain_id, generation, _rank_count = LOCAL_IMPORT_REQUEST.unpack_from(payload, 0)
-                return LOCAL_IMPORT_REPLY.pack(
-                    LOCAL_DOMAIN_MAGIC,
-                    GLOBAL_DOMAIN_VERSION,
-                    domain_id,
-                    generation,
-                    0x2000,
-                    0x1000,
-                    4096,
-                )
-            assert control == CTRL_GLOBAL_DOMAIN_RELEASE
-            released_local_workers.append(worker_id)
+            assert command.phase == GlobalDomainPhase.IMPORT
             return b""
 
     parent = Worker(level=4, num_sub_workers=0)
-    local = Worker(
-        level=3,
-        device_ids=(0,),
-        num_sub_workers=0,
-        platform="a2a3sim",
-        comm_profile="sim",
-        global_device_ranks=(0,),
-    )
-    local_node_id = parent.add_worker(local)
-    remote_node_id = parent.add_remote_worker(
-        RemoteWorkerSpec(
-            endpoint="127.0.0.1:19073",
-            platform="a2a3sim",
-            device_ids=(0,),
-            comm_profile="sim",
-            global_device_ranks=(1,),
-        )
-    )
+    local = Worker(level=3, num_sub_workers=0, platform="a2a3sim")
+    bind_region_ranks(local, [0])
+    local_node_id, remote_node_id = configure_mpi_children(parent, hosts=("localhost", "peer"), devices=((0,), (0,)))
+    assert parent._mpi_direct_session is not None
+    parent._mpi_direct_session.active = True
     resources = _RunResources()
     parent._worker = object()
     parent._building_run_resources = resources
-    local._worker = FakeLocalNativeWorker()
+    local._worker = FakeLocalChip()
     local_runtime = parent._resolved_global_nodes()[local_node_id]
-    local_comm_inits = {}
+    local_rank = _l3_rank_controls(
+        local,
+        dict(
+            worker_id=local_node_id,
+            node_rank=local_runtime.node_rank,
+            node_count=local_runtime.node_count,
+            global_device_ranks=local_runtime.global_device_ranks,
+            cluster_id=local_runtime.cluster_id,
+            platform=local_runtime.platform,
+            comm_profile=local_runtime.comm_profile,
+        ),
+    )
     calls = []
 
     def control(worker_id, control_name, payload):
@@ -971,13 +1004,7 @@ def test_mixed_local_remote_import_failure_rolls_back_local_node(monkeypatch):
         if worker_id == local_node_id:
             event = decode_domain_command(payload).phase if control_name is ControlName.ALLOC_DOMAIN else control_name
             calls.append(("local", event))
-            return _run_local_global_domain_control(
-                local,
-                local_runtime,
-                local_comm_inits,
-                control_name,
-                payload,
-            )
+            return local_exchange(control_name, payload)
 
         assert worker_id == remote_node_id
         if control_name is ControlName.COMM_INIT:
@@ -1007,29 +1034,30 @@ def test_mixed_local_remote_import_failure_rolls_back_local_node(monkeypatch):
             raise RuntimeError("remote import failed")
         return b""
 
-    monkeypatch.setattr(parent, "_global_domain_control", control)
-    try:
-        with pytest.raises(RuntimeError, match="remote import failed"):
-            parent._allocate_global_domain(
-                name="mixed-rollback",
-                members=((local_node_id, 0), (remote_node_id, 0)),
-                window_size=4096,
-                buffers=[CommBufferSpec("payload", "uint8", 64, 64)],
-                retain_after_run=False,
-            )
+    with local_rank as local_exchange:
+        monkeypatch.setattr(parent, "_global_domain_control", control)
+        try:
+            with pytest.raises(RuntimeError, match="remote import failed"):
+                parent._allocate_global_domain(
+                    name="mixed-rollback",
+                    members=((local_node_id, 0), (remote_node_id, 0)),
+                    window_size=4096,
+                    buffers=[CommBufferSpec("payload", "uint8", 64, 64)],
+                    retain_after_run=False,
+                )
 
-        assert released_local_workers == [0]
-        assert local._global_node_domains == {}
-        assert ("local", GlobalDomainPhase.ABORT) in calls
-        assert ("remote", GlobalDomainPhase.ABORT) in calls
-        assert parent._live_global_domains == {}
-        assert resources.live_global_domains == {}
-    finally:
-        parent._building_run_resources = None
-        parent._worker = None
-        local._global_node_domains.clear()
-        local._worker = None
-        parent.close()
+            assert released_local_workers == [0]
+            assert local._global_node_domains == {}
+            assert ("local", GlobalDomainPhase.ABORT) in calls
+            assert ("remote", GlobalDomainPhase.ABORT) in calls
+            assert parent._live_global_domains == {}
+            assert resources.live_global_domains == {}
+        finally:
+            parent._building_run_resources = None
+            parent._worker = None
+            local._global_node_domains.clear()
+            local._worker = None
+            parent.close()
 
 
 def test_allocate_global_domain_rejects_unsupported_capability_before_control(monkeypatch):
@@ -1257,12 +1285,67 @@ def _local_node_domain_commands():
     return prepare, imported
 
 
+def test_local_chip_submission_rejects_an_unresolved_remote_domain_context():
+    from simpler.task_interface import TaskArgs, _RemoteDomainContext, _snapshot_local_task_args  # noqa: PLC0415
+
+    args = TaskArgs()
+    args.add_scalar(_RemoteDomainContext(7, 29, 3, 1))
+    with pytest.raises(ValueError, match="owning chip executor"):
+        _snapshot_local_task_args(args)
+    args.clear()
+    args.add_scalar(0)
+    assert _snapshot_local_task_args(args).scalar(0) == 0
+
+
+def test_domain_scalar_wire_resolves_only_the_committed_owning_chip():
+    from simpler.remote_l3_protocol import decode_remote_task_args  # noqa: PLC0415
+    from simpler.remote_l3_session import _materialize_task_args  # noqa: PLC0415
+    from simpler.task_interface import ChipDomainContext  # noqa: PLC0415
+    from simpler.worker import Worker, _GlobalNodeDomainState  # noqa: PLC0415
+
+    owner = 7
+    _, imported = _local_node_domain_commands()
+    command = replace(imported, owner_instance_id=owner.to_bytes(8, "little"))
+    context = ChipDomainContext("local-node", 1, 2, 0x1234, 0x2000, 4096, {})
+    with Worker(level=2, device_id=0) as worker:
+        worker._global_chip_member = (0, 1, 1)
+        state = _GlobalNodeDomainState(command=command, contexts={1: context}, phase=GlobalDomainPhase.COMMIT)
+        worker._global_node_domains[command.domain_id] = state
+        try:
+
+            def wire(owner_id, generation, rank):
+                # The task carries a literal and a zero slot followed by a typed reference.
+                return struct.pack(
+                    "<IIQQIIQQQIII", 0, 2, 99, 0, 1, 1, owner_id, command.domain_id, generation, rank, 0, 0
+                )
+
+            def decode(payload):
+                args = decode_remote_task_args(payload)
+                result, _buffers = _materialize_task_args(
+                    args,
+                    {},
+                    1,
+                    mint_inline_buffer=lambda n: pytest.fail("unexpected inline buffer"),
+                    resolve_context=worker._resolve_global_domain_scalar,
+                )
+                return tuple(result.scalar(i) for i in range(result.scalar_count()))
+
+            assert decode(wire(owner, command.generation, 1)) == (99, context.device_ctx)
+            with pytest.raises(ValueError, match="another chip"):
+                decode(wire(owner, command.generation, 0))
+            with pytest.raises(ValueError, match="committed domain"):
+                decode(wire(owner, command.generation + 1, 1))
+            with pytest.raises(ValueError, match="committed domain"):
+                decode(wire(owner + 1, command.generation, 1))
+            state.phase = GlobalDomainPhase.ABORT
+            with pytest.raises(ValueError, match="committed domain"):
+                decode(wire(owner, command.generation, 1))
+        finally:
+            worker._global_node_domains.clear()
+
+
 def test_node_import_failure_rolls_back_partial_local_ranks_and_uses_configured_timeout():
     from simpler.worker import (  # noqa: PLC0415
-        CTRL_GLOBAL_DOMAIN_IMPORT,
-        CTRL_GLOBAL_DOMAIN_RELEASE,
-        LOCAL_DOMAIN_MAGIC,
-        LOCAL_IMPORT_REPLY,
         Worker,
         _GlobalNodeDomainState,
     )
@@ -1271,27 +1354,27 @@ def test_node_import_failure_rolls_back_partial_local_ranks_and_uses_configured_
     release_workers = []
     timeouts = []
 
+    from simpler.remote_l3_protocol import ControlName  # noqa: PLC0415
+
     class FakeNativeWorker:
-        def control_payload(self, _kind, worker_id, control, _payload, timeout):
-            timeouts.append(timeout)
-            if control == CTRL_GLOBAL_DOMAIN_IMPORT:
+        def add_remote_l3_mpi(self, worker_id, session, profile, hub, startup, timeout, level):
+            timeouts.append((worker_id, timeout))
+            return 0, 1, 1
+
+        def remote_resource_control(self, worker_id, control, payload):
+            if control == ControlName.ALLOC_DOMAIN:
+                assert decode_domain_command(payload).phase is GlobalDomainPhase.IMPORT
                 if worker_id == 1:
                     raise RuntimeError("second local import failed")
-                return LOCAL_IMPORT_REPLY.pack(
-                    LOCAL_DOMAIN_MAGIC,
-                    GLOBAL_DOMAIN_VERSION,
-                    imported.domain_id,
-                    imported.generation,
-                    0x1000,
-                    0x2000,
-                    4096,
-                )
-            assert control == CTRL_GLOBAL_DOMAIN_RELEASE
+                return b""
+            assert control == ControlName.RELEASE_DOMAIN
             release_workers.append(worker_id)
             return b""
 
-    worker = Worker(level=3, device_ids=(0, 1), py_control_timeout_s=7.25)
+    worker = Worker(level=3, remote_session_timeout_s=7.25)
+    bind_region_ranks(worker, [0, 1])
     worker._worker = FakeNativeWorker()
+    worker._activate_mpi_direct_workers(time.monotonic() + 30)
     state = _GlobalNodeDomainState(command=prepare)
     state.prepared_domain_ranks.update((0, 1))
     worker._global_node_domains[prepare.domain_id] = state
@@ -1301,7 +1384,7 @@ def test_node_import_failure_rolls_back_partial_local_ranks_and_uses_configured_
 
         assert release_workers == [0, 1]
         assert worker._global_node_domains == {}
-        assert timeouts == [7.25, 7.25, 7.25, 7.25]
+        assert timeouts == [(0, 7.25), (1, 7.25)]
     finally:
         worker._global_node_domains.clear()
         worker._worker = None
@@ -1309,7 +1392,8 @@ def test_node_import_failure_rolls_back_partial_local_ranks_and_uses_configured_
 
 
 @pytest.mark.parametrize("corruption", [None, "missing", "wrong_chip", "descriptor"])
-def test_node_import_reuses_prepared_attachment_row_for_view(corruption):
+@pytest.mark.parametrize("chip", [0, 1])
+def test_node_import_reuses_prepared_attachment_row_for_view(corruption, chip, monkeypatch):
     from simpler.worker import (  # noqa: PLC0415
         CTRL_GLOBAL_DOMAIN_IMPORT,
         CTRL_GLOBAL_DOMAIN_RELEASE,
@@ -1322,24 +1406,24 @@ def test_node_import_reuses_prepared_attachment_row_for_view(corruption):
     prepare, imported = _local_node_domain_commands()
     imports = []
 
-    class FakeNativeWorker:
-        def control_payload(self, _kind, _worker_id, control, _payload, _timeout):
-            if control == CTRL_GLOBAL_DOMAIN_IMPORT:
-                imports.append(_worker_id)
-                return LOCAL_IMPORT_REPLY.pack(
-                    LOCAL_DOMAIN_MAGIC,
-                    GLOBAL_DOMAIN_VERSION,
-                    imported.domain_id,
-                    imported.generation,
-                    0x1000,
-                    0x2000,
-                    4096,
-                )
-            assert control == CTRL_GLOBAL_DOMAIN_RELEASE
-            return b""
+    def leaf_control(worker_id, operation, payload):
+        if operation == CTRL_GLOBAL_DOMAIN_IMPORT:
+            imports.append(worker_id)
+            return LOCAL_IMPORT_REPLY.pack(
+                LOCAL_DOMAIN_MAGIC,
+                GLOBAL_DOMAIN_VERSION,
+                imported.domain_id,
+                imported.generation,
+                0x1000,
+                0x2000,
+                4096,
+            )
+        assert operation == CTRL_GLOBAL_DOMAIN_RELEASE
+        return b""
 
-    worker = Worker(level=3, device_ids=(0, 1))
-    worker._worker = FakeNativeWorker()
+    worker = Worker(level=2, device_id=chip, _mpi_job_rank=True)
+    worker._global_chip_member = (0, chip, chip)
+    monkeypatch.setattr(worker, "_chip_domain_control", leaf_control)
     worker._global_node_domains[prepare.domain_id] = _GlobalNodeDomainState(command=prepare)
     commit = GlobalDomainCommand(
         phase=GlobalDomainPhase.COMMIT,
@@ -1359,17 +1443,11 @@ def test_node_import_reuses_prepared_attachment_row_for_view(corruption):
         assert state.view is not None
         assert state.view.attachments == prepare.attachments_for_node(0)
 
-        identities = tuple(
-            state.contexts[member.local_worker_id].buffers["payload"].identity for member in commit.members
-        )
-        worker._import_global_domain_node(imported, 0)
-        assert imports == [0, 1]
-        assert tuple(context.buffers["payload"].identity for context in state.contexts.values()) == identities
-        state.contexts = dict(reversed(tuple(state.contexts.items())))
-        first = state.contexts[0].buffers["payload"]
-        snapshot = worker._child_alloc.get(first.identity)
-        assert snapshot is not None
+        identities = (state.contexts[chip].buffers["payload"].identity,)
         if corruption:
+            first = state.contexts[chip].buffers["payload"]
+            snapshot = worker._child_alloc.get(first.identity)
+            assert snapshot is not None
             if corruption == "missing":
                 worker._child_alloc.revoke(first.identity)
             else:
@@ -1383,7 +1461,7 @@ def test_node_import_reuses_prepared_attachment_row_for_view(corruption):
         assert state.view.committed
         worker._import_global_domain_node(imported, 0)
         assert worker._commit_global_domain_node(commit) == backings
-        assert tuple(backing.identity for backing in backings) == identities and imports == [0, 1]
+        assert tuple(backing.identity for backing in backings) == identities and imports == [chip]
         assert all(backing is worker._child_alloc.get(backing.identity) for backing in backings)
         with pytest.raises(RuntimeError, match="descriptor table"):
             worker._import_global_domain_node(
@@ -1406,7 +1484,6 @@ def test_node_release_invalidates_committed_view_before_partial_fanout_failure()
         GlobalCommDomainView,
     )
     from simpler.worker import (  # noqa: PLC0415
-        CTRL_GLOBAL_DOMAIN_RELEASE,
         Worker,
         _GlobalNodeDomainState,
         _Lifecycle,
@@ -1419,16 +1496,24 @@ def test_node_release_invalidates_committed_view_before_partial_fanout_failure()
     class FakeNativeWorker:
         fail_second = True
 
-        def control_payload(self, _kind, worker_id, control, _payload, timeout):
-            assert control == CTRL_GLOBAL_DOMAIN_RELEASE
-            timeouts.append(timeout)
+        def add_remote_l3_mpi(self, worker_id, session, profile, hub, startup, timeout, level):
+            timeouts.append((worker_id, timeout))
+            return 0, 1, 1
+
+        def remote_resource_control(self, worker_id, control, payload):
+            from simpler.remote_l3_protocol import ControlName  # noqa: PLC0415
+
+            assert control == ControlName.RELEASE_DOMAIN
+            assert decode_release_command(payload).domain_id == prepare.domain_id
             if self.fail_second and worker_id == 1:
                 raise RuntimeError("partial release failed")
             return b""
 
     native = FakeNativeWorker()
-    worker = Worker(level=3, device_ids=(0, 1), py_control_timeout_s=6.5)
+    worker = Worker(level=3, remote_session_timeout_s=6.5)
+    bind_region_ranks(worker, [0, 1])
     worker._worker = native
+    worker._activate_mpi_direct_workers(time.monotonic() + 30)
     worker._lifecycle = _Lifecycle.READY
     view = GlobalCommDomainView(
         name=imported.name,
@@ -1482,78 +1567,25 @@ def test_node_release_invalidates_committed_view_before_partial_fanout_failure()
         worker._release_global_domain_node(GlobalDomainReleaseCommand(imported.domain_id, imported.generation))
         assert worker._global_node_domains == {}
         assert borrowed.freed
-        assert timeouts == [6.5, 6.5, 6.5, 6.5]
+        assert timeouts == [(0, 6.5), (1, 6.5)]
     finally:
         worker._global_node_domains.clear()
         worker._worker = None
         worker.close()
 
 
-def _free_tcp_port() -> int:
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
-
-
-def _wait_for_tcp_ports(ports: tuple[int, ...], timeout_s: float = 5.0) -> None:
-    pending = set(ports)
-    deadline = time.monotonic() + timeout_s
-    while pending:
-        for port in tuple(pending):
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                raise TimeoutError(f"remote L3 daemons did not become ready on ports {sorted(pending)}")
-            try:
-                with socket.create_connection(("127.0.0.1", port), timeout=min(0.1, remaining)):
-                    pending.remove(port)
-            except OSError:
-                pass
-        if pending:
-            time.sleep(0.01)
-
-
-@pytest.mark.skipif(os.name == "nt", reason="hierarchical workers require fork")
-def test_two_remote_daemons_build_and_copy_global_domain_without_mpirun():
+def mpi_domain_copy_controller(context):
     from simpler.task_interface import CommBufferSpec  # noqa: PLC0415
-    from simpler.worker import RemoteWorkerSpec, Worker  # noqa: PLC0415
 
-    ports = (_free_tcp_port(), _free_tcp_port())
-    daemons = [
-        subprocess.Popen(
-            [
-                sys.executable,
-                "-m",
-                "simpler.remote_l3_worker",
-                "--host",
-                "127.0.0.1",
-                "--port",
-                str(port),
-            ],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        for port in ports
-    ]
-    worker = Worker(level=4, num_sub_workers=0, remote_session_timeout_s=20)
-    captured: dict[str, object] = {}
+    worker = context.create_worker(num_sub_workers=0)
+    captured = {}
+    node_ids = tuple(spec.worker_id for spec in context.topology.children_of(0))
     try:
-        _wait_for_tcp_ports(ports)
-        node_ids = tuple(
-            worker.add_remote_worker(
-                RemoteWorkerSpec(
-                    endpoint=f"127.0.0.1:{port}",
-                    platform="a2a3sim",
-                    device_ids=(0,),
-                    comm_profile="sim",
-                )
-            )
-            for port in ports
-        )
         worker.init()
 
         def parent_orch(orch, _args, _cfg):
             domain = orch.allocate_global_domain(
-                name="tcp-global",
+                name="mpi-global",
                 members=((node_ids[0], 0), (node_ids[1], 0)),
                 window_size=4096,
                 buffers=(CommBufferSpec("payload", "uint8", 64, 64),),
@@ -1568,7 +1600,7 @@ def test_two_remote_daemons_build_and_copy_global_domain_without_mpirun():
         assert not captured["handle"].freed
 
         def read_orch(orch, _args, _cfg):
-            domain = orch.get_domain("tcp-global")
+            domain = orch.get_domain("mpi-global")
             try:
                 captured["rank0"] = orch.copy_from_global_domain(domain, 0, len(b"node-zero"), buffer="payload")
                 captured["rank1"] = orch.copy_from_global_domain(domain, 1, len(b"node-one"), buffer="payload")
@@ -1582,356 +1614,62 @@ def test_two_remote_daemons_build_and_copy_global_domain_without_mpirun():
         assert captured["handle"].freed
     finally:
         worker.close()
-        for daemon in daemons:
-            daemon.terminate()
-            try:
-                daemon.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                daemon.kill()
-                daemon.wait(timeout=5)
 
 
-@pytest.mark.skipif(os.name == "nt", reason="hierarchical workers require fork")
-def test_local_and_remote_l3_build_and_copy_global_domain_without_mpirun():
-    from simpler.task_interface import CommBufferSpec  # noqa: PLC0415
-    from simpler.worker import RemoteWorkerSpec, Worker  # noqa: PLC0415
+def test_mpi_chip_ranks_retain_copy_and_release_global_domain(tmp_path, monkeypatch):
+    import json  # noqa: PLC0415
+    import shutil  # noqa: PLC0415
 
-    port = _free_tcp_port()
-    daemon = subprocess.Popen(
-        [
-            sys.executable,
-            "-m",
-            "simpler.remote_l3_worker",
-            "--host",
-            "127.0.0.1",
-            "--port",
-            str(port),
-        ],
-        stdout=subprocess.DEVNULL,
-        stderr=subprocess.DEVNULL,
+    from simpler.mpi_direct_supervisor import run_supervisor  # noqa: PLC0415
+
+    if not (launcher := shutil.which("mpiexec") or shutil.which("mpirun")):
+        return pytest.skip("MPI launcher unavailable")
+    pytest.importorskip("mpi4py")
+    repo = Path(__file__).resolve().parents[3]
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join((str(repo), os.environ.get("PYTHONPATH", ""))))
+    ranks = []
+    for worker_id in range(2):
+        parent_rank = len(ranks) + 1
+        ranks.append({"rank": parent_rank, "worker_id": worker_id, "host": "localhost", "platform": "a2a3sim"})
+        ranks.append(
+            {
+                "rank": parent_rank + 1,
+                "parent_rank": parent_rank,
+                "level": 2,
+                "worker_id": 0,
+                "host": "localhost",
+                "platform": "a2a3sim",
+                "device_ids": [worker_id],
+            }
+        )
+    topology = tmp_path / "topology.json"
+    topology.write_text(json.dumps({"controller_host": "localhost", "executor_ranks": ranks}))
+    reports = {}
+    assert (
+        run_supervisor(
+            topology,
+            "tests.ut.py.test_global_comm_domain:mpi_domain_copy_controller",
+            mpirun_path=launcher,
+            cleanup_reports=reports,
+        )
+        == 0
     )
-    worker = Worker(level=4, num_sub_workers=0, remote_session_timeout_s=20)
-    captured: dict[str, object] = {}
-    try:
-        _wait_for_tcp_ports((port,))
-        local_node_id = worker.add_worker(
-            Worker(
-                level=3,
-                device_ids=[0],
-                num_sub_workers=0,
-                platform="a2a3sim",
-                runtime="tensormap_and_ringbuffer",
-                comm_profile="sim",
-                global_device_ranks=(0,),
-            )
-        )
-        remote_node_id = worker.add_remote_worker(
-            RemoteWorkerSpec(
-                endpoint=f"127.0.0.1:{port}",
-                platform="a2a3sim",
-                device_ids=(0,),
-                comm_profile="sim",
-                global_device_ranks=(1,),
-            )
-        )
-        worker.init()
-
-        def build_orch(orch, _args, _cfg):
-            domain = orch.allocate_global_domain(
-                name="mixed-global",
-                members=((local_node_id, 0), (remote_node_id, 0)),
-                window_size=4096,
-                buffers=(CommBufferSpec("payload", "uint8", 64, 64),),
-                retain_after_run=True,
-            )
-            orch.copy_to_global_domain(domain, 0, b"local-l3", buffer="payload")
-            orch.copy_to_global_domain(domain, 1, b"remote-l3", buffer="payload")
-            captured["ranks"] = tuple(member.global_device_rank for member in domain.members)
-            captured["domain"] = domain
-
-        worker.run(build_orch)
-        domain = captured["domain"]
-        assert not domain.freed
-
-        def read_orch(orch, _args, _cfg):
-            domain = orch.get_domain("mixed-global")
-            try:
-                captured["local"] = orch.copy_from_global_domain(
-                    domain,
-                    0,
-                    len(b"local-l3"),
-                    buffer="payload",
-                )
-                captured["remote"] = orch.copy_from_global_domain(
-                    domain,
-                    1,
-                    len(b"remote-l3"),
-                    buffer="payload",
-                )
-            finally:
-                domain.release()
-
-        worker.run(read_orch)
-        assert captured["local"] == b"local-l3"
-        assert captured["remote"] == b"remote-l3"
-        assert captured["ranks"] == (0, 1)
-        assert domain.freed
-    finally:
-        worker.close()
-        daemon.terminate()
-        try:
-            daemon.wait(timeout=5)
-        except subprocess.TimeoutExpired:
-            daemon.kill()
-            daemon.wait(timeout=5)
+    assert set(reports) == {0, 1, 2, 3, 4}
+    assert all(report.cleanup == "succeeded" for report in reports.values())
 
 
 def test_global_domain_control_ids_do_not_overlap_worker_controls():
-    from simpler.worker import _CTRL_COMMITTED_DEVICE_MEMORY, _CTRL_GLOBAL_DOMAIN_NODE  # noqa: PLC0415
+    from simpler.remote_l3_protocol import ControlName  # noqa: PLC0415
 
-    control_ids = (
-        _CTRL_COMMITTED_DEVICE_MEMORY,
+    # Leaf C ABI operation codes and framed MPI controls are distinct namespaces.
+    leaves = (
         CTRL_GLOBAL_DOMAIN_PREPARE,
         CTRL_GLOBAL_DOMAIN_IMPORT,
         CTRL_GLOBAL_DOMAIN_RELEASE,
         CTRL_GLOBAL_DOMAIN_COPY_TO,
         CTRL_GLOBAL_DOMAIN_COPY_FROM,
-        _CTRL_GLOBAL_DOMAIN_NODE,
     )
-
-    assert len(control_ids) == len(set(control_ids))
-
-
-def test_mpirun_group_global_domain_uses_mpi_prepare_commit_without_l4_import(monkeypatch):
-    from simpler.remote_l3_protocol import ControlName  # noqa: PLC0415
-    from simpler.task_interface import CommBufferSpec  # noqa: PLC0415
-
-    worker, resources, node_ids = _mpi_static_worker()
-    calls = []
-    commands = []
-
-    def control(worker_id, control_name, payload, *, group=False):
-        control_name = ControlName(control_name)
-        if control_name is ControlName.COMM_INIT:
-            init = decode_comm_init(payload)
-            calls.append(("COMM_INIT", worker_id))
-            return encode_comm_init_result(
-                resolve_global_comm_capability(
-                    platform="a2a3sim",
-                    profile=init.profile,
-                    local_device_count=1,
-                )
-            )
-        assert control_name is ControlName.ALLOC_DOMAIN
-        command = decode_domain_command(payload)
-        commands.append(command)
-        calls.append((command.phase, worker_id))
-        if command.phase is GlobalDomainPhase.PREPARE_EXPORT:
-            assert group
-            descriptors = tuple(
-                GlobalDomainDescriptor(
-                    version=GLOBAL_DOMAIN_VERSION,
-                    profile_id=GLOBAL_DOMAIN_PROFILE_IDS[command.profile],
-                    domain_rank=member.domain_rank,
-                    rank_count=len(command.members),
-                    mapping_size=4096,
-                    handle=f"/mpi-prepared-{member.domain_rank}".encode(),
-                )
-                for member in command.members
-            )
-            return encode_descriptor_table(descriptors)
-        if command.phase is GlobalDomainPhase.IMPORT:
-            raise RuntimeError("L4 broker IMPORT should not run for a full mpirun group")
-        if command.phase is GlobalDomainPhase.COMMIT:
-            assert not group
-            return _committed_buffer_refs(command, worker_id)
-        return b""
-
-    monkeypatch.setattr(worker, "_global_domain_control", control)
-    try:
-        handle = worker._allocate_global_domain(
-            name="mpi-static",
-            members=((node_ids[0], 0), (node_ids[1], 0)),
-            window_size=4096,
-            buffers=[CommBufferSpec("payload", "uint8", 4096, 4096)],
-            retain_after_run=False,
-        )
-
-        assert handle.mapping_size == 4096
-        assert handle.members[0].global_device_rank == 0
-        assert handle.members[1].global_device_rank == 1
-        counts = Counter(phase for phase, _worker_id in calls)
-        assert counts["COMM_INIT"] == 2
-        assert counts[GlobalDomainPhase.PREPARE_EXPORT] == 1
-        assert counts[GlobalDomainPhase.COMMIT] == 2
-        assert counts[GlobalDomainPhase.IMPORT] == 0
-        assert len(commands) == 3
-        prepare_command = next(command for command in commands if command.phase is GlobalDomainPhase.PREPARE_EXPORT)
-        commit_command = next(command for command in commands if command.phase is GlobalDomainPhase.COMMIT)
-        assert prepare_command.attachments
-        assert not commit_command.attachments
-        assert len(prepare_command.attachments_for_node(node_ids[0])) == len(prepare_command.members)
-        assert len(prepare_command.attachments_for_node(node_ids[1])) == len(prepare_command.members)
-        group_phases = [
-            worker_id
-            for phase, worker_id in calls
-            if phase in (GlobalDomainPhase.PREPARE_EXPORT, GlobalDomainPhase.COMMIT)
-        ]
-        assert group_phases == [node_ids[0], node_ids[0], node_ids[1]]
-        assert worker._live_global_domains["mpi-static"] is handle
-        assert resources.live_global_domains["mpi-static"] is handle
-    finally:
-        _close_failure_injection_worker(worker, resources)
-
-
-def test_mpi_global_domain_collective_timeout_releases_local_state():
-    from simpler.mpi_l3_session import MpiGlobalDomainExchange  # noqa: PLC0415
-
-    stuck = threading.Event()
-
-    class _Comm:
-        aborted = False
-
-        @staticmethod
-        def Get_rank():
-            return 0
-
-        @staticmethod
-        def allgather(_payload):
-            # A peer rank never entering the collective looks like this to
-            # the pickle-based blocking allgather.
-            stuck.wait(30.0)
-
-        def Abort(self, _error_code):
-            self.aborted = True
-            raise RuntimeError("fake MPI abort")
-
-    comm = _Comm()
-    exchange = MpiGlobalDomainExchange(comm, group_worker_ids=(7,), timeout_s=0.05)
-    releases = []
-
-    try:
-        with pytest.raises(TimeoutError, match="prepare timed out"):
-            exchange._allgather(b"payload", operation="prepare", on_timeout=lambda: releases.append(True))
-    finally:
-        stuck.set()
-
-    assert releases == [True]
-    assert comm.aborted
-
-
-def test_mpi_global_domain_collective_uses_pickle_allgather():
-    from simpler.mpi_l3_session import MpiGlobalDomainExchange  # noqa: PLC0415
-
-    class _Comm:
-        payloads = []
-
-        @staticmethod
-        def Get_rank():
-            return 0
-
-        def allgather(self, payload):
-            self.payloads.append(payload)
-            return [payload, b"peer"]
-
-    comm = _Comm()
-    exchange = MpiGlobalDomainExchange(comm, group_worker_ids=(7,), timeout_s=1.0)
-
-    gathered = exchange._allgather(
-        b"payload",
-        operation="prepare",
-        on_timeout=lambda: pytest.fail("pickle-based allgather completed without timing out"),
-    )
-
-    assert gathered == [b"payload", b"peer"]
-    assert comm.payloads == [b"payload"]
-
-
-def test_mpi_global_domain_prepare_failure_releases_before_collective():
-    from simpler.mpi_l3_session import MpiGlobalDomainExchange  # noqa: PLC0415
-    from simpler.worker import Worker  # noqa: PLC0415
-
-    class _Comm:
-        @staticmethod
-        def Get_rank():
-            return 0
-
-        @staticmethod
-        def allgather(payload):
-            return [payload]
-
-    class _InnerWorker:
-        released = False
-
-        @staticmethod
-        def _prepare_global_domain_node(_command, _worker_id):
-            raise RuntimeError("injected prepare failure")
-
-        def _release_global_domain_node(self, _command, *, suppress_errors):
-            assert suppress_errors
-            self.released = True
-
-    command = GlobalDomainCommand(
-        phase=GlobalDomainPhase.PREPARE_EXPORT,
-        domain_id=20,
-        generation=1,
-        name="mpi-failure",
-        profile="sim",
-        window_size=4096,
-        members=(GlobalDomainMember(7, 0, 0, 0),),
-        buffers=(),
-    )
-    inner_worker = _InnerWorker()
-    exchange = MpiGlobalDomainExchange(_Comm(), group_worker_ids=(7,), timeout_s=1.0)
-
-    with pytest.raises(RuntimeError, match="prepare failed on rank 0"):
-        exchange.prepare_import(command, cast(Worker, inner_worker), 7)
-
-    assert inner_worker.released
-
-
-def test_mpirun_group_cleanup_continues_after_one_process_wait_fails():
-    class _Process:
-        def __init__(self, *, fail_wait):
-            self.fail_wait = fail_wait
-            self.waited = False
-
-        @staticmethod
-        def poll():
-            return 0
-
-        def wait(self, *, timeout):
-            assert timeout == 0.1
-            self.waited = True
-            if self.fail_wait:
-                raise RuntimeError("injected wait failure")
-            return 0
-
-    worker, resources, _node_ids = _mpi_static_worker()
-    group = worker._mpi_l3_groups[0]
-    first_process = _Process(fail_wait=True)
-    second_process = _Process(fail_wait=False)
-    first = type(group)(
-        group_id="first",
-        spec=group.spec,
-        ranks=group.ranks,
-        process=cast(subprocess.Popen, first_process),
-    )
-    second = type(group)(
-        group_id="second",
-        spec=group.spec,
-        ranks=group.ranks,
-        process=cast(subprocess.Popen, second_process),
-    )
-    worker._mpi_l3_groups[:] = [first, second]
-    try:
-        with pytest.raises(RuntimeError, match="first cleanup wait after terminate"):
-            worker._close_mpirun_groups(timeout_s=0.1)
-
-        assert first_process.waited
-        assert second_process.waited
-        assert first.process is None
-        assert second.process is None
-    finally:
-        worker._mpi_l3_groups.clear()
-        _close_failure_injection_worker(worker, resources)
+    assert len(set(leaves)) == len(leaves)
+    members = ControlName.__members__
+    assert len(set(members.values())) == len(members)
+    assert ControlName.ALLOC_DOMAIN != ControlName.COMMITTED_DEVICE_MEMORY

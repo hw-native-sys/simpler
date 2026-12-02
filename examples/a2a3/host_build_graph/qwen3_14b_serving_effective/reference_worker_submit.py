@@ -15,6 +15,7 @@ import hashlib
 import json
 import math
 import subprocess
+import sys
 from pathlib import Path
 
 import torch
@@ -33,6 +34,8 @@ from real_worker_submit import (
 )
 from reference_fixture import ReferenceFixture
 from safetensors.torch import load_file, save_file
+from simpler.mpi_direct_supervisor import run_supervisor
+from simpler.mpi_direct_topology import MpiDirectTopology
 from simpler.task_interface import CallConfig, TensorArgType
 from simpler.worker import Worker
 from standalone_adapter import StandaloneDecodeAdapter
@@ -182,6 +185,11 @@ def main():  # noqa: PLR0912, PLR0915 -- execution and finalization share one re
         help="record a requested depth=2 probe and run the safe serial depth=1 fallback",
     )
     args = parser.parse_args()
+    if not Worker._in_mpi_application():
+        topology = MpiDirectTopology.local("a2a3", "host_build_graph", device_ids=[args.device], launch_depth=1)
+        return run_supervisor(
+            topology, str(Path(__file__).resolve()), controller_entry="app", app_args=tuple(sys.argv[1:])
+        )
     args.output.mkdir(parents=True, exist_ok=False)
     _LAST_OUTPUT["path"] = args.output
     repo_root = Path(__file__).resolve().parents[4]
@@ -241,19 +249,12 @@ def main():  # noqa: PLR0912, PLR0915 -- execution and finalization share one re
     kv_reference = None
     if args.kv_reference is not None:
         kv_reference = load_kv_reference(args.kv_reference, report["reference_sums_sha256"])
-    worker = Worker(
-        level=3,
-        platform="a2a3",
-        runtime="host_build_graph",
-        device_ids=[args.device],
-        num_sub_workers=0,
-        launch_depth=1,
-    )
+    worker = None
     devices, hosts = {}, {}
     failure = None
     try:
+        worker = Worker.current()
         chip_handle = worker.register(chip)
-        worker.init()
         allocate_resident(worker, devices, hosts, fixture, args.model)
         config = CallConfig()
         config.enable_dep_gen = False
@@ -325,7 +326,8 @@ def main():  # noqa: PLR0912, PLR0915 -- execution and finalization share one re
         report["error"] = f"{type(error).__name__}: {error}"
     finally:
         try:
-            worker.close()
+            if worker is not None:
+                worker.close()
         except BaseException as error:
             report["cleanup_error"] = f"{type(error).__name__}: {error}"
             if failure is None:

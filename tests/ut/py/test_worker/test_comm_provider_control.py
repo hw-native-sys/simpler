@@ -69,6 +69,7 @@ from simpler.comm_provider_control import (
     parse_request,
     publish_reply,
 )
+from simpler.remote_l3_protocol import ControlName
 
 from tests.ut.py.test_worker.test_comm_provider import FakeShellFactory, _open_store
 
@@ -78,29 +79,6 @@ _PROVIDER_PATH = b"L3/L2[0]"
 _OLD_PRCT_MAGIC = 0x5052435400010000
 _MODULE_PATH = Path(__file__).resolve().parents[4] / "python" / "simpler" / "comm_provider_control.py"
 _WORKER_PY = Path(__file__).resolve().parents[4] / "python" / "simpler" / "worker.py"
-_RETIRED_CONTROL_COMMANDS = (16, 17)
-_OCCUPIED_WORKER_CONTROL_COMMANDS = frozenset(
-    {
-        0,  # _CTRL_MALLOC
-        1,  # _CTRL_FREE
-        2,  # _CTRL_COPY_TO
-        3,  # _CTRL_COPY_FROM
-        4,  # _CTRL_PREPARE
-        5,  # _CTRL_REGISTER
-        6,  # _CTRL_UNREGISTER
-        7,  # _CTRL_ALLOC_DOMAIN
-        8,  # _CTRL_RELEASE_DOMAIN
-        9,  # _CTRL_COMM_INIT
-        10,  # _CTRL_PY_REGISTER
-        11,  # _CTRL_PY_UNREGISTER
-        12,  # _CTRL_PY_IMPORT_REGISTER
-        13,  # _CTRL_IMPORT_RELEASE
-        18,  # _CTRL_COMMITTED_DEVICE_MEMORY
-        24,  # _CTRL_GLOBAL_DOMAIN_NODE
-        25,  # _CTRL_DEVICE_MEMORY_INFO
-        26,  # _CTRL_DELEGATED_REGION
-    }
-)
 _ALLOCATE_INACTIVE_TAIL_HEX = "00" * (ALLOCATE_OUTCOME_BYTES - 24)
 _ALLOCATE_REQUEST_ERROR_OUTCOMES = {
     "BAD_MAGIC_VERSION": bytes.fromhex(
@@ -1394,7 +1372,7 @@ def test_frozen_outcome_sizes_match_trailing_bytes():
     assert _UNKNOWN_TRANSACTION_OUTCOME == bytes(RELEASE_OUTCOME_BYTES)
 
 
-def test_control_command_26_is_delegated_region_and_16_17_remain_retired():
+def test_mpi_region_control_is_29_and_mailbox_ids_remain_retired():
     source = ast.parse(_WORKER_PY.read_text(encoding="utf-8"))
     assigned: dict[str, int] = {}
     for node in source.body:
@@ -1406,36 +1384,11 @@ def test_control_command_26_is_delegated_region_and_16_17_remain_retired():
         if isinstance(node.value, ast.Constant) and isinstance(node.value.value, int):
             assigned[target.id] = node.value.value
 
-    assert assigned["_CTRL_DELEGATED_REGION"] == 26
+    assert ControlName.DELEGATED_REGION == 29
+    assert "_CTRL_DELEGATED_REGION" not in assigned
     assert "_CTRL_REGION_ALLOCATE" not in assigned
     assert "_CTRL_REGION_RELEASE" not in assigned
-    command_ids = {
-        name: value
-        for name, value in assigned.items()
-        if name
-        in {
-            "_CTRL_MALLOC",
-            "_CTRL_FREE",
-            "_CTRL_COPY_TO",
-            "_CTRL_COPY_FROM",
-            "_CTRL_PREPARE",
-            "_CTRL_REGISTER",
-            "_CTRL_UNREGISTER",
-            "_CTRL_ALLOC_DOMAIN",
-            "_CTRL_RELEASE_DOMAIN",
-            "_CTRL_COMM_INIT",
-            "_CTRL_PY_REGISTER",
-            "_CTRL_PY_UNREGISTER",
-            "_CTRL_PY_IMPORT_REGISTER",
-            "_CTRL_IMPORT_RELEASE",
-            "_CTRL_COMMITTED_DEVICE_MEMORY",
-            "_CTRL_GLOBAL_DOMAIN_NODE",
-            "_CTRL_DEVICE_MEMORY_INFO",
-            "_CTRL_DELEGATED_REGION",
-        }
-    }
-    assert set(command_ids.values()) == _OCCUPIED_WORKER_CONTROL_COMMANDS
-    assert set(command_ids.values()).isdisjoint(_RETIRED_CONTROL_COMMANDS)
+    assert set(assigned) <= {"_CTRL_SHM_NAME_BYTES"}
 
 
 def test_l3_compatibility_cases_declare_required_platforms():

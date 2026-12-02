@@ -26,8 +26,8 @@ import pytest
 
 from simpler_setup.scene_test import (
     _class_pipeline_depth,
-    _create_standalone_worker,
     _scene_admission_kwargs,
+    _standalone_l3_config,
     _standalone_worker_groups,
     scene_test,
 )
@@ -164,7 +164,7 @@ def test_building_a_worker_for_a_mixed_group_is_refused_before_any_device_is_tou
     selected = {deep: [_case("a", pipeline_depth=3)], shallow: [_case("b")]}
 
     with pytest.raises(SystemExit, match="one Worker cannot serve pipeline_depth values \\[0, 3\\]"):
-        _create_standalone_worker([deep, shallow], 3, None, selected)
+        _standalone_l3_config([deep, shallow], None, selected)
 
 
 def test_building_a_worker_for_a_retention_mixed_group_is_refused_the_same_way():
@@ -173,7 +173,7 @@ def test_building_a_worker_for_a_retention_mixed_group_is_refused_the_same_way()
     selected = {retaining: [_case("a")], plain: [_case("b")]}
 
     with pytest.raises(SystemExit, match="one Worker cannot serve both cross-run retention settings"):
-        _create_standalone_worker([retaining, plain], 3, None, selected)
+        _standalone_l3_config([retaining, plain], None, selected)
 
 
 @pytest.mark.parametrize("control", ["pipeline_depth", "launch_depth", "pending_run_depth", "workspace_budget_bytes"])
@@ -199,52 +199,28 @@ def test_automatic_and_explicit_classes_never_share_a_standalone_worker():
     selected = {automatic: [_case("a")], explicit: [_case("b")]}
     assert list(_standalone_worker_groups(selected).values()) == [[automatic], [explicit]]
     with pytest.raises(SystemExit, match="both automatic and explicit"):
-        _create_standalone_worker([automatic, explicit], 3, None, selected)
+        _standalone_l3_config([automatic, explicit], None, selected)
 
 
 @pytest.mark.parametrize("automatic", [False, True])
 @pytest.mark.parametrize("factory", ["pytest", "standalone"])
-def test_both_worker_factories_preserve_exact_admission_kwargs(monkeypatch, automatic, factory):
-    import simpler.worker as worker_mod  # noqa: PLC0415
-
+def test_both_worker_factories_preserve_exact_admission_kwargs(automatic, factory):
     cls = _cls("FactoryScene")
     cls._st_automatic_admission = automatic
-    cls.CALLABLE = {}
-    cls.CASES = [_case("a")]
-    captured = []
-
-    class FakeWorker:
-        def __init__(self, **kwargs):
-            captured.append(kwargs)
-
-        def init(self):
-            pass
-
-        def close(self):
-            pass
-
-    monkeypatch.setattr(worker_mod, "Worker", FakeWorker)
+    cases = [_case("a")]
     if factory == "standalone":
-        _create_standalone_worker(
-            [cls], 3, SimpleNamespace(platform="a2a3", device=0, device_ids=[0]), {cls: cls.CASES}
-        )
+        config = _standalone_l3_config([cls], SimpleNamespace(device=0, device_ids=[0]), {cls: cases})
+        controls = {"pipeline_depth", "launch_depth", "pending_run_depth", "workspace_budget_bytes"}
+        actual = {key: value for key, value in config.items() if key in controls}
+        assert actual == ({} if automatic else {"launch_depth": 1})
     else:
         path = Path(__file__).resolve().parents[3] / "conftest.py"
         spec = importlib.util.spec_from_file_location("_automatic_scene_conftest", path)
         assert spec is not None and spec.loader is not None
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
-        pool = SimpleNamespace(allocate=lambda count: [0], release=lambda ids: None)
-        fixture = module.st_worker.__wrapped__(
-            SimpleNamespace(node=SimpleNamespace(cls=cls)), "a2a3", pool, module._L2WorkerPool(), set()
-        )
-        next(fixture)
-        with pytest.raises(StopIteration):
-            next(fixture)
-    controls = {"pipeline_depth", "launch_depth", "pending_run_depth", "workspace_budget_bytes"}
-    assert len(captured) == 1
-    actual = {key: value for key, value in captured[0].items() if key in controls}
-    assert actual == ({} if automatic else {"launch_depth": 1})
+        flags = module._l3_worker_flags(cls, cases)
+        assert flags == (("--sub-workers", "0") if automatic else ("--sub-workers", "0", "--launch-depth", "1"))
 
 
 def test_shared_policy_preserves_explicit_capacity_and_depth():

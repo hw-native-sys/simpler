@@ -9,6 +9,8 @@
 """Close must drain accepted cross-rank publications before releasing domains."""
 
 import copy
+from contextlib import ExitStack
+from multiprocessing.shared_memory import SharedMemory
 from pathlib import Path
 
 import pytest
@@ -42,6 +44,7 @@ def compile_close_case(platform):
     [pytest.param(2, marks=pytest.mark.device_count(2)), pytest.param(4, marks=pytest.mark.device_count(4))],
 )
 @scene_level(3)
+@scene_level(3)
 def test_close_waits_for_all_peer_payloads(st_platform, st_device_ids, ranks, tmp_path):
     assert len(st_device_ids) >= ranks
     params = dict(ranks=ranks, epoch=1, domain_tag=1, dirty=True, consumer_type=2, retained=False)
@@ -49,16 +52,14 @@ def test_close_waits_for_all_peer_payloads(st_platform, st_device_ids, ranks, tm
     actual = scene.generate_args(params)
     expected = scene.generate_args(params)
     scene.compute_golden(expected, params)
-    # These mappings predate Worker.init's fork and remain caller-owned after close.
-    for name in actual.tensor_names():
-        getattr(actual, name).share_memory_()
-    worker = Worker(
-        level=3, platform=st_platform, runtime="host_build_graph", device_ids=st_device_ids[:ranks], num_sub_workers=0
-    )
+    worker = Worker.current()
     callable_handle = worker.register(compile_close_case(st_platform))
+
+    # An independent CPU mapping stays readable after close retires the owner's handle.
+    observers = ExitStack()
+    outputs = {}
     closed = False
     try:
-        worker.init()
         seeds = {}
         for name in ("signal_seed", *(f"seed_{field}" for field in FIELDS)):
             value = getattr(actual, name)
@@ -102,7 +103,13 @@ def test_close_waits_for_all_peer_payloads(st_platform, st_device_ids, ranks, tm
                 for name in (*FIELDS, "info"):
                     value = getattr(actual, f"info_{rank}" if name == "info" else f"out_{name}_{rank}")
                     dtype = DataType.INT32 if name in ("routes", "info") else DataType.FLOAT32
-                    args.add_tensor(worker.make_tensor_arg(value, tuple(value.shape), dtype), TensorArgType.INOUT)
+                    backing = worker.create_buffer(value.nbytes)
+                    observer = SharedMemory(name=backing.shm.name)
+                    observers.callback(observer.close)
+                    cpu = torch.frombuffer(observer.buf, dtype=value.dtype, count=value.numel()).view_as(value)
+                    cpu.copy_(value)
+                    outputs[id(value)] = (value, cpu)
+                    args.add_tensor(backing.tensor(tuple(value.shape), dtype), TensorArgType.INOUT)
                 for value in (domain.device_context(rank), rank, ranks, 1, 1, 2):
                     args.add_scalar(value)
                 orch.submit_next_level(callable_handle, args, config, worker=rank)
@@ -115,8 +122,13 @@ def test_close_waits_for_all_peer_payloads(st_platform, st_device_ids, ranks, tm
         assert handle.done, "close returned before the accepted run finished"
         handle.result()
         assert len(domains) == 1 and domains[0].released and domains[0].freed
+        for value, cpu in outputs.values():
+            value.copy_(cpu)
+        del cpu
         scene.compare_outputs(actual, expected, actual.tensor_names(), params)
         (tmp_path / "pending_peer_close.txt").write_text(f"{ranks} ranks: all payloads consumed and domain freed\n")
     finally:
+        outputs.clear()
+        observers.close()
         if not closed:
             worker.close()

@@ -23,7 +23,8 @@ from simpler.task_interface import AddressSpace, ArgDirection, CommBufferSpec, D
 from simpler.worker import Worker
 
 from examples.workers.l4.global_tload_mixed_l3.main import COUNT, _build_tload_callable
-from simpler_setup.scene_test import compile_chip_callable_spec
+from simpler_setup.scene_test import compile_chip_callable_spec, scene_level
+from simpler_setup.tools.mpi_chip_evidence import local_chip_pids
 
 _RUNTIME = "tensormap_and_ringbuffer"
 _SDMA_DIAGNOSTIC = re.compile(
@@ -74,7 +75,7 @@ def _print_sdma_diagnostics(log_dir):
 def _assert_host_sdma_rejected(worker, request, device_ids, capabilities):
     directory = _host_log_directory()
     assert directory
-    paths = [Path(directory) / f"host.{pid}.log" for pid in worker._chip_pids]
+    paths = [Path(directory) / f"host.{pid}.log" for pid in local_chip_pids(worker)]
     offsets = [path.stat().st_size if path.exists() else 0 for path in paths]
 
     def prepare(orch, _args, _cfg):
@@ -128,11 +129,27 @@ def _build_sdma_callable(platform):
 @pytest.mark.parametrize(
     ("sdma", "depth"),
     [
-        pytest.param(False, 1, id="local-mte"),
-        pytest.param(True, 1, id="sdma-serial", marks=pytest.mark.sdma),
-        pytest.param(True, 2, id="sdma-depth2", marks=pytest.mark.sdma),
+        pytest.param(
+            False,
+            1,
+            id="local-mte",
+            marks=pytest.mark.mpi_worker(pipeline_depth=1, pending_run_depth=1, launch_depth=1),
+        ),
+        pytest.param(
+            True,
+            1,
+            id="sdma-serial",
+            marks=[pytest.mark.sdma, pytest.mark.mpi_worker(pipeline_depth=1, pending_run_depth=1, launch_depth=1)],
+        ),
+        pytest.param(
+            True,
+            2,
+            id="sdma-depth2",
+            marks=[pytest.mark.sdma, pytest.mark.mpi_worker(pipeline_depth=2, pending_run_depth=2, launch_depth=1)],
+        ),
     ],
 )
+@scene_level(3)
 def test_a3_host_source_domain(  # noqa: PLR0912 -- covers supported and rejected domain lifecycles
     st_platform, st_device_ids, sdma, depth, tmp_path, monkeypatch, drain_host_log, capsys
 ):
@@ -155,17 +172,7 @@ def test_a3_host_source_domain(  # noqa: PLR0912 -- covers supported and rejecte
     nbytes = count * 4
     prefix = 64
     engines = ("sdma",) if sdma else ()
-    worker = Worker(
-        level=3,
-        platform=st_platform,
-        runtime=_RUNTIME,
-        device_ids=list(st_device_ids[:2]),
-        num_sub_workers=0,
-        enable_sdma=sdma,
-        pipeline_depth=depth,
-        pending_run_depth=depth,
-        launch_depth=1,
-    )
+    worker = Worker.current()
     chip = worker.register(_build_sdma_callable(st_platform) if sdma else _build_tload_callable(st_platform, _RUNTIME))
     request = dict(
         name="host",
@@ -183,7 +190,6 @@ def test_a3_host_source_domain(  # noqa: PLR0912 -- covers supported and rejecte
     state = {}
     initializer_calls = 0
     try:
-        worker.init()
         if sdma and 0 in capabilities:
             _assert_host_sdma_rejected(worker, request, st_device_ids[:2], capabilities)
             with capsys.disabled():

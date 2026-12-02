@@ -44,7 +44,8 @@ struct ChipRunState {
     // because a queued run prepares at the front, long after its submit.
     NativeRunProvenance provenance{};
     volatile int32_t *accepted_state{nullptr};
-    const int32_t *peer_cancel_request{nullptr};
+    int32_t peer_cancel_request{0};
+    bool peer_cancel_enabled{false};
     int32_t accepted_value{0};
     ChipWorkerNativeRun native_run{};
     void *caller_stream{nullptr};
@@ -375,7 +376,7 @@ struct ChipRunLaneState {
         );
         run->phase = ChipRunState::Phase::PREPARED;
         run->disposition = ChipRunPreparationDisposition::NATIVE_PREPARED;
-        if (run->peer_cancel_request != nullptr) worker->bind_peer_cancel(run->native_run, run->peer_cancel_request);
+        if (run->peer_cancel_enabled) worker->bind_peer_cancel(run->native_run, &run->peer_cancel_request);
     }
 
     void poison_with(const std::shared_ptr<ChipRunState> &run, std::exception_ptr error) {
@@ -619,7 +620,7 @@ struct ChipRunLaneState {
     }
 
     bool cancel_before_launch(const std::shared_ptr<ChipRunState> &run) noexcept {
-        if (run->peer_cancel_request == nullptr || __atomic_load_n(run->peer_cancel_request, __ATOMIC_ACQUIRE) == 0)
+        if (!run->peer_cancel_enabled || __atomic_load_n(&run->peer_cancel_request, __ATOMIC_ACQUIRE) == 0)
             return false;
         try {
             throw std::runtime_error("peer failed in the same run before launch");
@@ -1459,17 +1460,23 @@ void ChipRun::activate() {
     lane_->prepare_queued_successors();
 }
 
-void ChipRun::bind_peer_cancel(const int32_t *request) {
-    if (lane_ == nullptr || run_ == nullptr || request == nullptr)
-        throw std::runtime_error("invalid peer cancel binding");
+void ChipRun::enable_peer_cancel() {
+    if (!lane_ || !run_) throw std::runtime_error("empty ChipRun handle");
     lane_->validate_process();
     std::lock_guard<std::mutex> lk(lane_->mu);
     if (run_->phase != ChipRunState::Phase::QUEUED && run_->phase != ChipRunState::Phase::PREPARED)
         throw std::runtime_error("peer cancellation must bind before launch");
-    if (run_->peer_cancel_request != nullptr && run_->peer_cancel_request != request)
-        throw std::runtime_error("peer cancellation already bound");
-    if (run_->phase == ChipRunState::Phase::PREPARED) lane_->worker->bind_peer_cancel(run_->native_run, request);
-    run_->peer_cancel_request = request;
+    if (run_->peer_cancel_enabled) return;
+    if (run_->phase == ChipRunState::Phase::PREPARED)
+        lane_->worker->bind_peer_cancel(run_->native_run, &run_->peer_cancel_request);
+    run_->peer_cancel_enabled = true;
+}
+
+void ChipRun::request_peer_cancel() {
+    if (!lane_ || !run_) throw std::runtime_error("empty ChipRun handle");
+    lane_->validate_process();
+    // The owner may be in the driver with the lane mutex held. The request lives with the native carrier.
+    __atomic_store_n(&run_->peer_cancel_request, 1, __ATOMIC_RELEASE);
 }
 
 void ChipRun::abandon() {
@@ -1562,6 +1569,13 @@ bool ChipRun::carrier_retired_for_submission() const {
     lane_->validate_process();
     std::lock_guard<std::mutex> lock(lane_->mu);
     return run_->native_context_destroyed;
+}
+
+std::array<uint64_t, 3> ChipRun::lease_identity() const {
+    if (lane_ == nullptr || run_ == nullptr) throw std::runtime_error("empty ChipRun handle");
+    lane_->validate_process();
+    std::lock_guard<std::mutex> lock(lane_->mu);
+    return {run_->lease.slot_id, run_->lease.generation, run_->dispatch_id};
 }
 
 ChipRunPreparationDisposition ChipRun::preparation_disposition() const {
@@ -1676,7 +1690,8 @@ ChipRun ChipRunLane::submit(
 
 ChipRun ChipRunLane::submit(
     int32_t callable_id, const ChipStorageTaskArgs &args, const CallConfig &config, volatile int32_t *accepted_state,
-    int32_t accepted_value, void *caller_stream, ChipRun *prepared_out, ChipRunOwner owner
+    int32_t accepted_value, void *caller_stream, ChipRun *prepared_out, ChipRunOwner owner, bool activated,
+    uint64_t run_id, uint64_t dispatch_id, NativeRunProvenance provenance
 ) {
     state_->validate_process();
     std::unique_lock<std::mutex> lk(state_->mu);
@@ -1684,6 +1699,7 @@ ChipRun ChipRunLane::submit(
     if (caller_stream != nullptr) state_->worker->validate_caller_stream(caller_stream);
     if (state_->generations.empty()) throw std::runtime_error("chip run lane has no runtime slots");
 
+    if (!activated && caller_stream) throw std::invalid_argument("staged admission requires a lane-owned stream");
     const bool caller_owned = owner == ChipRunOwner::Caller;
     if (caller_owned && (!caller_stream || !prepared_out || state_->execution_size() != 0))
         throw RunPreparationRefused("caller-owned submission requires an available lane and a caller stream");
@@ -1738,12 +1754,15 @@ ChipRun ChipRunLane::submit(
     run->args = args;
     run->config = config;
     run->lease = PipelineSlotLease{slot_id, 0, state_->direct_generation};
+    run->run_id = run_id;
+    run->dispatch_id = dispatch_id;
+    run->provenance = provenance;
     run->accepted_state = accepted_state;
     run->accepted_value = accepted_value;
     run->caller_stream = caller_stream;
     run->owner = owner;
     run->pipeline_leased = false;
-    run->activated = true;
+    run->activated = activated;
     state_->fifo.push_back(run);
     if (prepared_out != nullptr) *prepared_out = ChipRun(state_, run);
     try {

@@ -1,5 +1,7 @@
 # Remote L3 Implementation Plan
 
+This document records the historical PR #866 design and review. Today L2 and L3 use Direct MPI on one or multiple hosts, and SUB uses MPI on its parent’s host. See the [current worker design](../remote-l3-worker-design.md), [wire contract](protocol.md) and [buffer model](buffers-and-transports.md).
+
 Deliver remote L3 support in small PRs. Each step should keep existing local
 fork/shm behavior working.
 

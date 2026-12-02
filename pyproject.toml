@@ -20,11 +20,9 @@ build-backend = "scikit_build_core.build"
 name = "simpler"
 version = "0.1.0"
 requires-python = ">=3.9"
-dependencies = ["cloudpickle>=2.2"]
+dependencies = ["cloudpickle>=2.2", "mpi4py>=3.1"]
 
 [project.scripts]
-simpler-remote-worker = "simpler.remote_l3_worker:main"
-simpler-remote-l3-session = "simpler.remote_l3_session:main"
 simpler-mpi-direct = "simpler.mpi_direct_supervisor:main"
 
 [project.optional-dependencies]
@@ -41,7 +39,6 @@ test = [
     "safetensors>=0.4",
     "numpy>=1.24",
 ]
-mpi = ["mpi4py>=3.1"]
 
 [tool.ruff]
 line-length = 120

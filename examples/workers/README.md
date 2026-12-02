@@ -33,12 +33,12 @@ workers/
   l3/                       # Multi-chip examples (host-level DAG)
     multi_chip_dispatch/    # Worker(level=3) + orchestration + SubWorker
     child_memory/           # orch.malloc + child_memory=True, weight reuse across tasks
-    device_copy_offset/     # copy_to/copy_from with offsets across the fork, no kernels
-  l4/                       # Multi-machine examples (one L3 here, one over TCP or mpirun)
-    vector_add_mixed_l3/    # Worker(level=4) + add_remote_worker, golden checked on both sides
+    device_copy_offset/     # copy_to/copy_from with offsets across the MPI connection, no kernels
+  l4/                       # Multi-machine examples (static MPI ranks for L4, L3 and L2)
+    vector_add_mixed_l3/    # grouped CHIP dispatch, independent golden for each device
     global_tload_mixed_l3/  # Global CommDomain build + cross-machine peer TLOAD on both ranks
     compute_then_tload_mixed_l3/  # compute round on both L2s, then peer TLOAD through the same domain
-    global_tload_mpirun_l3/ # one mpirun launches an L3 rank per machine; MPI descriptor exchange
+    global_tload_mpirun_l3/ # directed and batched peer TLOAD across all device windows
     vector_add_mpi_direct_l3/ # L4 joins MPI rank 0 and controls both real L3 ranks through direct P2P
 ```
 
@@ -49,72 +49,14 @@ covered by scene tests under `tests/st/`, not here.
 
 ## L4: examples that span two machines
 
-An L4 example is the only kind here that needs **two hosts**. The parent runs
-on one, holding a forked local L3, and attaches a second L3 running on the
-other over TCP:
+The MPI supervisor places L4 on the controller host, one L3 on each host and one L2 per assigned device. Each parent directs tasks to its children by Worker ID. Local and remote children run the same command and resolve their own registered buffers.
 
 ```text
-L4 parent on machine B ─┬─ local  L3 on machine B  → its own NPUs
-                        └─ remote L3 on machine A  → machine A's NPUs
+host A: L4 (rank 0) → L3 → one L2 per local NPU
+            └──────→ L3 → one L2 per peer NPU :host B
 ```
 
-Two processes, then, not one: a **daemon** on the peer and a **parent** here.
-The daemon is `python -m simpler.remote_l3_worker --host H --port P` — generic,
-identical for every example, nothing to write. All an example ships is the
-parent side.
-
-`global_tload_mpirun_l3` is the one exception to the daemon shape: there the
-parent owns a single `mpirun` that launches an L3 rank on each machine
-(`add_mpirun_worker_group`), so no daemon runs on the peer — see that
-example's README for its extra prerequisites (`mpirun` + `mpi4py` on both
-machines).
-
-`vector_add_mpi_direct_l3` is the direct-MPI alternative: one supervisor
-launches L4 as MPI rank 0 and the two real L3 workers as ranks 1 and 2. It also
-needs `mpirun` and `mpi4py` on both machines, but task/control traffic is P2P
-between L4 and each L3 rather than passing through the PR2 group mailbox.
-
-### What a new L4 example needs
-
-```text
-l4/<your_example>/
-  README.md
-  kernels/aiv/*.cpp
-  kernels/orchestration/*.cpp
-  main.py                   # entry point: argparse + main() delegating to run()
-  test_<your_example>.py    # @scene_level(SceneTestLevel.NETWORK1) wrapper collected by network1 CI
-  run_parent.sh             # maps environment variables onto main.py's flags
-```
-
-Copy [`vector_add_mixed_l3/`](l4/vector_add_mixed_l3/) and work outwards from
-it. Three things are load-bearing:
-
-- **`main.py` must not be named `test_*.py`.** `pyproject.toml` sets
-  `testpaths = ["tests", "examples"]`, so pytest imports anything matching that
-  name. A file with no test functions collects as zero tests and looks
-  harmless — until someone adds one, and the single-machine scene-test job
-  starts trying to run a two-machine example.
-- **The remote imports your module by path.** `REMOTE_ORCH_TARGET` is a
-  `"package.module:function"` string the *peer* resolves, so renaming or moving
-  the file means updating that string in the same commit — nothing on the local
-  side will fail if you forget.
-- **Exit non-zero when the golden check fails.** CI reads the exit code and
-  nothing else.
-
-### The environment-variable contract
-
-`run_parent.sh` exists to turn environment variables into `main.py`'s flags for
-manual two-machine runs. Pick a prefix and read these five:
-
-| Variable | Meaning |
-| -------- | ------- |
-| `<PREFIX>_REMOTE` | The peer's daemon, as `host:port` |
-| `<PREFIX>_LOCAL_DEVICES` | Device ids the local L3 owns |
-| `<PREFIX>_REMOTE_DEVICES` | Device ids the peer's L3 owns |
-| `<PREFIX>_SESSION_TIMEOUT` | Seconds to wait on the remote session |
-| `<PREFIX>_SESSION_LISTEN_HOST` | Interface the parent's session runner binds |
-
-Anything else — platform, runtime — defaults inside `run_parent.sh`.
+Each example supplies a controller function and an importable L3 orchestration. Its `run(...)` accepts `local_host`, `remote_host`, device assignments and the common rank launcher path. The network1 wrapper binds those inputs to its pytest device grants. Exit status covers the workload golden and every rank's final cleanup record. See the [two-host launcher setup](l4/vector_add_mpi_direct_l3/README.md).
 
 ### Running it in CI
 
@@ -164,7 +106,7 @@ Simulator (`a2a3sim`) works on any Linux host with gcc; hardware platforms
 require an Ascend NPU box with `ASCEND_HOME_PATH` set.
 
 L2 and L3 examples follow that uniform CLI. **L4 examples do not** — they need
-a peer's address and a device split on each side, so they take `--remote`,
+a peer's address and a device split on each side, so they take `--local-host`, `--remote-host`, `--python`,
 `--local-devices` and `--remote-devices` instead of `-p`/`-d`. Each L4 example
 now also ships a `test_*.py` wrapper for pytest collection; CI uses that wrapper
 and `run_parent.sh` remains the manual entry point. See each L4 example's README

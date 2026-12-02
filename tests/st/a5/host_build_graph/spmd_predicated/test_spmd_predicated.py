@@ -46,6 +46,7 @@ from simpler.worker import Worker
 from simpler_setup.elf_parser import extract_text_section
 from simpler_setup.kernel_compiler import KernelCompiler
 from simpler_setup.pto_isa import ensure_pto_isa_root
+from simpler_setup.scene_test import scene_level
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 RUNTIME = "host_build_graph"
@@ -117,6 +118,7 @@ def _run(worker, handle, block_num, gate_value):
 @pytest.mark.device_count(1)
 @pytest.mark.runtime(RUNTIME)
 @pytest.mark.parametrize("gate_value", [pytest.param(1, marks=pytest.mark.manual(["a5sim", "a5"])), 0])
+@scene_level(2)
 def test_predicate_on_a_multi_block_task_is_refused(st_platform, st_device_ids, gate_value, capfd, drain_host_log):
     worker = Worker(level=2, platform=st_platform, runtime=RUNTIME, device_id=int(st_device_ids[0]))
     try:
@@ -136,6 +138,7 @@ def test_predicate_on_a_multi_block_task_is_refused(st_platform, st_device_ids, 
 @pytest.mark.device_count(1)
 @pytest.mark.runtime(RUNTIME)
 @pytest.mark.parametrize(("gate_value", "expected"), [(1, 0.0), (0, UNWRITTEN)])
+@scene_level(2)
 def test_the_same_predicate_on_one_block_runs(st_platform, st_device_ids, gate_value, expected):
     """The other half: the predicate itself is fine, the block count is not.
 

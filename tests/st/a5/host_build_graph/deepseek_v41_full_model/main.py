@@ -11,6 +11,7 @@
 import argparse
 import json
 import os
+import shutil
 import statistics
 import subprocess
 import sys
@@ -54,7 +55,9 @@ def ready_path():
 
 
 @contextmanager
-def capture_stderr(path):
+def capture_stderr(path, spool):
+    """Capture launcher stderr and all native rank logs written during this job."""
+    offsets = {source: source.stat().st_size for source in spool.glob("host.*.log")}
     sys.stderr.flush()
     saved = os.dup(2)
     try:
@@ -65,6 +68,12 @@ def capture_stderr(path):
         sys.stderr.flush()
         os.dup2(saved, 2)
         os.close(saved)
+        # run_supervisor waits for all ranks to exit and flush their log writers.
+        with path.open("ab") as output:
+            for source in sorted(spool.glob("host.*.log")):
+                with source.open("rb") as stream:
+                    stream.seek(offsets.get(source, 0))
+                    shutil.copyfileobj(stream, output)
 
 
 def _capture_file(root, rank, filename):

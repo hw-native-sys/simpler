@@ -1,5 +1,5 @@
 name: Run network1 pytest across the pair
-description: Submit the peer daemon and local pytest through task-submit, then collect logs.
+description: Reserve devices on both MPI hosts through task-submit and collect their logs.
 
 inputs:
   pytest-args:
@@ -22,12 +22,6 @@ runs:
         remaining=$(( deadline - $(date +%s) ))
         (( remaining > 0 )) || { echo 'network1 job time expired before task submission' >&2; exit 1; }
         quote() { printf '%q' "$1"; }
-        port_open() { timeout 1 bash -c 'exec 3<>/dev/tcp/$1/$2' _ "$REMOTE_DAEMON_HOST" "$NETWORK1_L3_DAEMON_PORT" 2>/dev/null; }
-        if port_open; then
-          echo 'network1 remote daemon port is already in use' >&2
-          exit 1
-        fi
-
         remote_logs="$REMOTE_WORKDIR/output/network1-ci/pytest/remote-task"
         remote_marker="$REMOTE_WORKDIR/output/network1-ci/remote-task.env"
         remote_body=$(cat <<TASK
@@ -40,12 +34,13 @@ runs:
         export SIMPLER_SCHEDULER_TIMEOUT_MS=$(quote "$SIMPLER_SCHEDULER_TIMEOUT_MS")
         export SIMPLER_OP_EXECUTE_TIMEOUT_US=$(quote "$SIMPLER_OP_EXECUTE_TIMEOUT_US")
         export SIMPLER_STREAM_SYNC_TIMEOUT_MS=$(quote "$SIMPLER_STREAM_SYNC_TIMEOUT_MS")
-        export ASCEND_PROCESS_LOG_PATH=$(quote "$REMOTE_WORKDIR/output/network1-ci/pytest/daemon-${NETWORK1_REMOTE_MACHINE}")
+        export ASCEND_PROCESS_LOG_PATH=$(quote "$REMOTE_WORKDIR/output/network1-ci/pytest/ranks-${NETWORK1_REMOTE_MACHINE}")
         mkdir -p $(quote "$remote_logs") "\$ASCEND_PROCESS_LOG_PATH"
         [ "\$(date +%s)" -lt $deadline ] || exit 124
-        printf 'export TASKQUEUE_TASK_ID=%q\nexport TASKQUEUE_INSIDE=%q\nexport TASK_DEVICE=%q\nexport NPU_LOCKED_DEVICE=%q\n' "\$TASKQUEUE_TASK_ID" "\${TASKQUEUE_INSIDE:-}" "\$TASK_DEVICE" "\${NPU_LOCKED_DEVICE:-}" > $(quote "$remote_marker")
+        printf 'export TASKQUEUE_TASK_ID=%q\nexport TASKQUEUE_INSIDE=%q\nexport TASK_DEVICE=%q\nexport NPU_LOCKED_DEVICE=%q\n' "\$TASKQUEUE_TASK_ID" "\${TASKQUEUE_INSIDE:-}" "\$TASK_DEVICE" "\${NPU_LOCKED_DEVICE:-}" > $(quote "$remote_marker.pending")
+        mv $(quote "$remote_marker.pending") $(quote "$remote_marker")
         npu-smi info > $(quote "$remote_logs/before.log") 2>&1 || true
-        exec python -m simpler.remote_l3_worker --host $(quote "$REMOTE_DAEMON_HOST") --port $(quote "$NETWORK1_L3_DAEMON_PORT") > $(quote "$remote_logs/work.log") 2>&1
+        exec sleep infinity
         TASK
         )
         printf -v remote_command 'bash -lc %q' "$remote_body"
@@ -65,16 +60,12 @@ runs:
           (( $(date +%s) < deadline )) || { echo 'remote device queue exceeded job time' >&2; exit 1; }
           sleep 2
         done
-        ready_by=$(( $(date +%s) + NETWORK1_DAEMON_WAIT_S ))
-        while ! port_open; do
+        while ! network1_ssh "test -s $(quote "$remote_marker")"; do
           status=$(network1_ssh "task-submit --status $remote_id")
-          [[ "$status" == running ]] || { echo "remote daemon exited before readiness: $status" >&2; exit 1; }
-          (( $(date +%s) < ready_by && $(date +%s) < deadline )) || { echo 'remote daemon did not become ready' >&2; exit 1; }
+          [[ "$status" == running ]] || { echo "peer reservation ended before publication: $status" >&2; exit 1; }
+          (( $(date +%s) < deadline )) || { echo 'peer reservation was not published' >&2; exit 1; }
           sleep 2
         done
-        status=$(network1_ssh "task-submit --status $remote_id")
-        [[ "$status" == running ]] || { echo "remote daemon exited before pytest: $status" >&2; exit 1; }
-
         remaining=$(( deadline - $(date +%s) ))
         (( remaining > 0 )) || { echo 'no time remains for local pytest' >&2; exit 1; }
         local_body=$(cat <<TASK
@@ -87,7 +78,22 @@ runs:
         export SIMPLER_SCHEDULER_TIMEOUT_MS=$(quote "$SIMPLER_SCHEDULER_TIMEOUT_MS")
         export SIMPLER_OP_EXECUTE_TIMEOUT_US=$(quote "$SIMPLER_OP_EXECUTE_TIMEOUT_US")
         export SIMPLER_STREAM_SYNC_TIMEOUT_MS=$(quote "$SIMPLER_STREAM_SYNC_TIMEOUT_MS")
-        export NETWORK1_REMOTE_ENDPOINT=$(quote "$REMOTE_DAEMON_HOST:$NETWORK1_L3_DAEMON_PORT")
+        export RUN_DIR=$(quote "$RUN_DIR")
+        export NETWORK1_MACHINE=$(quote "$NETWORK1_MACHINE")
+        export NETWORK1_LOCAL_IP=$(quote "$NETWORK1_LOCAL_IP")
+        export NETWORK1_REMOTE_HOST=$(quote "$NETWORK1_REMOTE_HOST")
+        export NETWORK1_REMOTE_USER=$(quote "$NETWORK1_REMOTE_USER")
+        export NETWORK1_REMOTE_SSH_PORT=$(quote "$NETWORK1_REMOTE_SSH_PORT")
+        export HYDRA_LAUNCHER=ssh
+        export HYDRA_LAUNCHER_EXEC=$(quote "$GITHUB_ACTION_PATH/ssh")
+        export OMPI_MCA_plm_rsh_agent=$(quote "$GITHUB_ACTION_PATH/ssh")
+        # ORTE shortens DNS names by default, which loses the runner's exact SSH peer.
+        export OMPI_MCA_orte_keep_fqdn_hostnames=1
+        export PRTE_MCA_plm_ssh_agent=$(quote "$GITHUB_ACTION_PATH/ssh")
+        export NETWORK1_REMOTE_DEVICES=$(quote "$NETWORK1_REMOTE_DEVICES")
+        export NETWORK1_L3_SESSION_TIMEOUT_S=$(quote "$NETWORK1_L3_SESSION_TIMEOUT_S")
+        export NETWORK1_MPI_PYTHON=$(quote "$NETWORK1_MPI_PYTHON")
+        export NETWORK1_IMAGE_DIRECTORY=$(quote "$NETWORK1_IMAGE_DIRECTORY")
         left=\$(( $deadline - \$(date +%s) ))
         (( left > 0 )) || exit 124
         printf 'export TASKQUEUE_TASK_ID=%q\nexport TASKQUEUE_INSIDE=%q\nexport TASK_DEVICE=%q\nexport NPU_LOCKED_DEVICE=%q\n' "\$TASKQUEUE_TASK_ID" "\${TASKQUEUE_INSIDE:-}" "\$TASK_DEVICE" "\${NPU_LOCKED_DEVICE:-}" > $(quote "$RUN_DIR/local-task.env")
@@ -118,7 +124,7 @@ runs:
           fi
           [[ "$status" == pending || "$status" == running ]] || { echo "local task: $status" >&2; exit 1; }
           peer_status=$(network1_ssh "task-submit --status $remote_id")
-          [[ "$peer_status" == running ]] || { echo "remote daemon exited during pytest: $peer_status" >&2; exit 1; }
+          [[ "$peer_status" == running ]] || { echo "remote reservation ended during pytest: $peer_status" >&2; exit 1; }
           (( $(date +%s) < deadline )) || { echo 'network1 job time expired' >&2; exit 1; }
           sleep 2
         done

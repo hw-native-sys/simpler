@@ -9,7 +9,7 @@
 """A scalar or HOST control selects empty/active calls over one persistent DEVICE view."""
 
 import ctypes
-import json
+import os
 import struct
 import subprocess
 import sys
@@ -18,6 +18,7 @@ from pathlib import Path
 import pytest
 
 _ROOT = Path(__file__).resolve().parents[4]
+_RANK_APP = "tests.st.common.kernel_eager_state.test_stateful_calls:main"
 
 
 def _compile(platform, runtime, host_controls):
@@ -262,13 +263,17 @@ def _check(st_platform, st_device_ids, runtime, borrowed, host_controls, workspa
     result = subprocess.run(
         [
             sys.executable,
-            "-c",
-            "import json, runpy, sys; "
-            "sys.path[:] = json.loads(sys.argv[1]); "
-            "sys.argv = sys.argv[2:]; "
-            "runpy.run_path(sys.argv[0], run_name='__main__')",
-            json.dumps(sys.path),
-            str(Path(__file__).resolve()),
+            "-m",
+            "simpler.mpi_direct_supervisor",
+            "--local-device",
+            str(st_device_ids[0]),
+            "--platform",
+            st_platform,
+            "--runtime",
+            runtime,
+            "--app",
+            _RANK_APP,
+            "--",
             st_platform,
             runtime,
             str(st_device_ids[0]),
@@ -277,6 +282,7 @@ def _check(st_platform, st_device_ids, runtime, borrowed, host_controls, workspa
             str(workspace_budget) if workspace_budget is not None else "none",
         ],
         cwd=_ROOT,
+        env={**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)},
         capture_output=True,
         text=True,
         timeout=180,
@@ -336,7 +342,7 @@ def test_borrowed_workspace_budget_preserves_caller_resources(st_platform, st_de
     _check(st_platform, st_device_ids, runtime, True, False, budget)
 
 
-if __name__ == "__main__":
+def main():
     _run(
         sys.argv[1],
         sys.argv[2],
@@ -345,3 +351,11 @@ if __name__ == "__main__":
         bool(int(sys.argv[5])),
         None if sys.argv[6] == "none" else int(sys.argv[6]),
     )
+
+
+if __name__ == "__main__":
+    from simpler.mpi_direct_supervisor import run_supervisor
+    from simpler.mpi_direct_topology import MpiDirectTopology
+
+    topology = MpiDirectTopology.local(sys.argv[1], sys.argv[2], device_id=int(sys.argv[3]))
+    raise SystemExit(run_supervisor(topology, __file__, controller_entry="app", app_args=tuple(sys.argv[1:])))

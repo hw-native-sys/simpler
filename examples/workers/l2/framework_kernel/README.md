@@ -1,5 +1,10 @@
 # Framework Kernel submission and graph recording
 
+Each device scenario runs in a singleton MPI rank. The scenario owns the
+Worker constructor, borrowed framework context and explicit close/recreate
+sequence on the selected device. `main.py --compile-only` and `warm_kernels.py`
+prepare host artifacts before the device run.
+
 These bounded reference consumers select A3 (`a2a3`) or A5 (`a5`) and put Simpler submissions in torch_npu's actual
 host emission queue. Torch operations produce two DEVICE inputs; the ordinary
 public Worker launches one add kernel; a Torch tensor addition consumes its

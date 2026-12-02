@@ -116,12 +116,11 @@ TEST(BufferAbi, EnumValuesAreFrozen) {
     EXPECT_EQ(static_cast<uint8_t>(AccessMode::READ), 0);
     EXPECT_EQ(static_cast<uint8_t>(AccessMode::WRITE), 1);
     EXPECT_EQ(static_cast<uint8_t>(AccessMode::READWRITE), 2);
-    EXPECT_EQ(static_cast<uint8_t>(BackendKind::FORK_SHM), 0);
+    EXPECT_EQ(static_cast<uint8_t>(BackendKind::PROCESS_LOCAL_HOST), 0);
     EXPECT_EQ(static_cast<uint8_t>(BackendKind::POSIX_SHM), 1);
     EXPECT_EQ(static_cast<uint8_t>(BackendKind::VMM_WINDOW), 2);
     EXPECT_EQ(static_cast<uint8_t>(BackendKind::REMOTE_SIDECAR), 3);
     EXPECT_EQ(static_cast<uint8_t>(BackendKind::DEVICE_MALLOC), 4);
-    EXPECT_EQ(static_cast<uint8_t>(BackendKind::FORK_COW), 5);
     EXPECT_EQ(static_cast<uint8_t>(BackendKind::VMM_SHAREABLE), 6);
 }
 
@@ -206,24 +205,24 @@ TEST(BufferAbi, IdentityHashMatchesEquality) {
 
 // --- validate_tensor: the shared receive-side gate ------------------------------------------
 
-TEST(BufferAbi, ForkCowGrantsReadOnly) {
-    Tensor r = make_tensor();
-    r.buffer.backend_kind = static_cast<uint8_t>(BackendKind::FORK_COW);
-    r.buffer.access = static_cast<uint8_t>(AccessMode::READ);
-    set_address_body(r, 0x7F0000000000ULL);  // a fork-inherited host VA, not a shm name
-    EXPECT_NO_THROW(validate_tensor(r));
-
-    // A write grant over copy-on-write would land in a private copy the owner never sees, so it is
-    // refused rather than silently dropped.
-    for (auto bad : {AccessMode::WRITE, AccessMode::READWRITE}) {
-        r.buffer.access = static_cast<uint8_t>(bad);
-        EXPECT_THROW(validate_tensor(r), std::invalid_argument);
+TEST(BufferAbi, ProcessLocalHostRequiresAddressAndProcessIdentity) {
+    Tensor tensor = make_tensor();
+    auto &desc = tensor.buffer;
+    desc.backend_kind = static_cast<uint8_t>(BackendKind::PROCESS_LOCAL_HOST);
+    desc.address_space = static_cast<uint8_t>(AddressSpace::HOST);
+    desc.body_len = 8;
+    EXPECT_THROW(validate_tensor(tensor), std::invalid_argument);
+    desc.body_len = 24;
+    std::memset(desc.body, 0, sizeof(desc.body));
+    desc.body[0] = 1;
+    EXPECT_THROW(validate_tensor(tensor), std::invalid_argument);
+    desc.body[8] = 1;
+    for (auto grant : {AccessMode::READ, AccessMode::WRITE, AccessMode::READWRITE}) {
+        desc.access = static_cast<uint8_t>(grant);
+        EXPECT_NO_THROW(validate_tensor(tensor));
     }
-
-    // The same grants stay legal over MAP_SHARED, where a child's write does reach the owner.
-    r.buffer.backend_kind = static_cast<uint8_t>(BackendKind::FORK_SHM);
-    r.buffer.access = static_cast<uint8_t>(AccessMode::READWRITE);
-    EXPECT_NO_THROW(validate_tensor(r));
+    desc.backend_kind = 5;
+    EXPECT_THROW(validate_tensor(tensor), std::invalid_argument);
 }
 
 // --- Malformed wire bytes: what only a decoder can produce ------------------------------------
@@ -370,7 +369,7 @@ TEST(BufferAbi, VmmShareableRejectsMalformedBody) {
     EXPECT_THROW(validate_buffer_descriptor(negative_device), std::invalid_argument);
 
     BufferDescriptor out_of_range = make_vmm_shareable_descriptor();
-    out_of_range.backend_kind = 8;
+    out_of_range.backend_kind = UINT8_MAX;
     EXPECT_THROW(validate_buffer_descriptor(out_of_range), std::invalid_argument);
 }
 

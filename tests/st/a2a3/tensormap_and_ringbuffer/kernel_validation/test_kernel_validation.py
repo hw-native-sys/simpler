@@ -23,7 +23,7 @@ from simpler_setup.elf_parser import extract_text_section
 from simpler_setup.kernel_compiler import KernelCompiler
 from simpler_setup.log_config import configure_logging
 from simpler_setup.pto_isa import ensure_pto_isa_root
-from simpler_setup.scene_test import _build_l2_ref_args
+from simpler_setup.scene_test import _build_l2_ref_args, scene_level
 
 HERE = Path(__file__).parent
 RUNTIME = "tensormap_and_ringbuffer"
@@ -45,6 +45,7 @@ pytestmark = [
         pytest.param(107, marks=pytest.mark.manual(["a2a3"])),
     ],
 )
+@scene_level(2)
 def test_kernel_validation(st_platform, st_device_ids, tmp_path, capfd, core_type, code):
     configure_logging("error")
     compiler = KernelCompiler(st_platform)

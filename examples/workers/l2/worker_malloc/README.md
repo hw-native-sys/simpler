@@ -19,6 +19,9 @@ any kernel ever runs. Every example that does `init() -> run() -> ...`
 accidentally masks that bug because the run path re-binds the device on the
 same thread just before allocations happen. This example doesn't.
 
+The launcher starts one MPI rank and initializes the L2 Worker on the selected device.
+The application obtains it with `Worker.current()`.
+
 ## Run
 
 ```bash

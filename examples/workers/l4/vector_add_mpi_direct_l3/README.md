@@ -1,16 +1,15 @@
 # L4 direct MPI L3 vector add
 
 This example launches one static MPI world across two machines: rank 0 owns
-L4, rank 1 owns a real L3 on the L4 machine, and rank 2 owns a real L3 on the
-peer. L4 sends SLR3 task and control frames directly to both L3 ranks, and
-each L3 dispatches to its local L2 workers.
+L4, an L3 rank on each host owns its L2 child ranks. L4 sends SLR3 task and control frames directly to both L3 ranks, and
+each L3 dispatches by child Worker ID to one L2 rank per allocated device.
 
 ```text
 machine A                                      machine B
 
-MPI rank 0 / L4 -------- direct MPI --------> MPI rank 2 / real L3
+MPI rank 0 / L4 -------- direct MPI --------> peer L3 rank
        |
-       +------------- direct MPI -----------> MPI rank 1 / real L3
+       +------------- direct MPI -----------> local L3 rank
 ```
 
 The example validates direct MPI startup and teardown, remote memory copy,
@@ -59,7 +58,7 @@ vector_add_mpi_direct_l3 cleanup reports passed
 ```
 
 Any failed vector validation exits non-zero.
-After the launcher succeeds, the example checks every expected L4/L3 rank's
+After the launcher succeeds, the example checks every expected L4/L3/L2 rank's
 job/session and worker/role identity, final sequence, shutdown observation,
 and successful local release result. A missing remote report fails the example
 even when its workload and launcher exit succeeded.
@@ -68,9 +67,7 @@ even when its workload and launcher exit succeeded.
 
 The network1 job's `network1-stage` action writes the per-machine launcher on both
 machines at one shared path and exports it as `NETWORK1_MPI_PYTHON`; the
-`test_vector_add_mpi_direct_l3.py` wrapper reads it together with `NETWORK1_LOCAL_IP`
-and the standard network1 fixtures, and skips when `mpirun`, `mpi4py`, or either
-variable is absent.
+network1 fixture reads it together with `NETWORK1_LOCAL_IP` and the device grants. CI compiles the CHIP images before acquiring either host's devices. To use the same setup manually, run `python -m examples.workers.l4.prepare_images --platform a2a3 --directory IMAGE_DIR` on the controller host and add `--image-directory IMAGE_DIR` to the example invocation.
 
 ## Transport and failure handling
 
@@ -78,11 +75,9 @@ The MPI path carries the current SLR3 wire protocol through the existing
 `RemoteL3Transport` interface. MPI tags separate requests, replies, health,
 and lifecycle frames. Python checks tags and frame limits against the native
 extension before ranks enter MPI. The supervisor passes one inline manifest
-to every rank and releases the startup gate after all L3 workers have forked;
+to every rank and releases the gate when executors report ready;
 launch through the example CLI above or `simpler.mpi_direct_supervisor`.
-The L4 controller must have no local SubWorker, chip, or Worker children;
-configure those children on the L3 executor ranks, which fork before MPI
-initialization. Attachment and startup reject local controller children.
+Each L2 executor owns its device and records its directly owning L3 in the topology.
 
 MPI calls use `MPI_THREAD_SERIALIZED`. Controller progress and executor
 receive loops poll without sleeping on the task path; an idle rank can

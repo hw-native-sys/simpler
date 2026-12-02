@@ -28,7 +28,7 @@ forget it on.
 
 | Type | What it is | Where it lives |
 | ---- | ---------- | -------------- |
-| **`Buffer`** | An owned backing (POSIX shm / fork-COW / device malloc) with a canonical identity + lifecycle. Stays with the Worker that created it. | owner side (L3+) |
+| **`Buffer`** | An owned backing (named host shared memory, process-local storage or device memory) with a canonical identity + lifecycle. Stays with the Worker that created it. | owner side (L3+) |
 | **`Tensor`** | A **self-describing task argument**: the full buffer descriptor embedded + a strided view `(byte_offset, shapes, strides, dtype)`. The wire element of `TaskArgs`. Carries no materialized address. | `simpler.task_interface` (public import) |
 | **`ChipTensor`** | A task argument as it arrives at the chip runtime: a resolved address plus a strided view, and nothing else. Exists **only** at the L2 device-runtime boundary. | L2 leaf |
 | **`simpler::{hbg,tmr}::Tensor`** | One runtime's working form — a `ChipTensor`'s geometry plus what that runtime decided about it (producing task, overlap version, dependency treatment, derived caches). `Runtime::set_orch_args` adopts each argument into it, on the host. | inside one runtime |
@@ -196,8 +196,7 @@ changes `view`. Omitted transfer in `TaskArgs.add_tensor` or the transitional L2
 `child_memory` remains a compatibility spelling and cannot be combined with
 `address_space`. Both spellings use the same add-time defaults.
 
-Mailbox slots preserve each request in byte 141, formerly reserved view padding;
-standalone Tensor values do not carry it. Re-export preserves the request alongside
+Each MPI task carries its tensor transfer requests alongside its views. Standalone Tensor values do not carry them. Re-export preserves the request alongside
 the view. L2 materialization lowers MAP to DEVICE/NONE and preserves native requests.
 Chip binders accept HOST/H2D and DEVICE/NONE.
 HBG also accepts HOST/NONE with a declared IN/OUT/INOUT direction; TMR device
@@ -230,9 +229,17 @@ so a host-only write changes only the host backing; it does not update the separ
 device argument. To read a prior device result on the host, wait and explicitly
 copy it before submitting the next call. The caller retains host backing through
 completion; argument registration does not transfer its ownership.
- Remote protocol v4
-represents only legacy location defaults: its encoder rejects other per-call
-requests before emitting a payload instead of silently dropping them.
+
+The MPI worker protocol carries the transfer request for each Tensor and the ring
+sizes for each task. The receiving chip resolves a domain-context scalar against
+its live domain owner, generation and rank. On A5 it also resolves each CCU binding
+against the local registration and domain, and waits for both the chip producer
+and CCU mission to finish before acknowledging the task. A colocated L2 rank can import named
+HOST storage. For MAP, the L3 must own an ordinary POSIX shared-memory Buffer
+and the onboard chip must support host-page registration. The chip retains its
+registration until the parent coordinates release. A named heap slice supports
+H2D and NONE. Cross-host submissions use session-owned or explicitly imported
+resources.
 Tensor/ChipTensor sizes remain 144/72 bytes; the internal ChipTensor carrier uses
 byte 70 for the request. Local endpoints must use the same build, as for every
 existing layout change. ChipTensor remains a transitional materialized ABI carrier,
@@ -272,7 +279,7 @@ task.
 ### Rejected: keep the wire type transport-only, use `ChipTensor` in the L3 orch
 
 This keeps one user-visible type but pays a conversion at every hop: the orch
-builds a `ChipTensor`, the mailbox needs the self-describing form, and the
+builds a `ChipTensor`, transport needs the self-describing form, and the
 consumer needs a `ChipTensor` again. Each conversion has to **rewrite the
 address** — and the sender cannot know the receiver's, so the receiver ends up
 guessing. That is the pre-P1-B mechanism: `_rewrite_blob_host_addrs` rewrote
@@ -313,11 +320,17 @@ def orch_fn(orch, args, config):
 ```
 
 `create_buffer` returns a `Buffer` backed by a POSIX shm the consumer maps
-lazily on first receipt of a tensor over it (map-once, by identity);
+lazily on first receipt of a tensor over it (map-once, by identity).
+On an MPI Worker tree, `orch.alloc` and `alloc_shared_tensor` keep the scope-owned
+heap allocation. The descriptor carries the named POSIX ring, the allocation's
+physical byte offset inside that ring and its logical length. A colocated L2 rank
+maps the ring, checks that the allocation fits, then applies the tensor's view
+offset within the allocation. A host SUB worker uses the same slice. Consumers
+retain their dependency on the allocation identity until they finish.
 `alloc_shared_tensor` returns a runtime-managed intermediate. After direct A5 L2 initialization, a top-level A5 `tensormap_and_ringbuffer` L3 Worker starts
 its chip children in new interpreters. These children require explicit shared inputs from
 `create_buffer`. Managed intermediates use `SHARED_FD_SLICE` to locate the backing and offset
-independently of the consumer address. Forked chip children retain `FORK_SHM` for managed intermediates.
+independently of the consumer address. The L2 rank imports the named ring and applies the allocation offset.
 `alloc_child_tensor` allocates device memory on a specific next-level worker
 and wraps the pointer; its `.base` is the device pointer (the `orch.copy_to`
 destination), and a tensor over it must be dispatched only to that worker.
@@ -467,11 +480,11 @@ gates, or keys on it.
 | ------- | --------------- | -------------- | -------- |
 | `POSIX_SHM` | a named shm mapped into the consumer | the shm name: 1–32 bytes of printable ASCII, no `/` | `create_buffer` |
 | `SHARED_FD_SLICE` | an allocation-bounded view of a shared heap mapping | producer PID (u32), inherited fd (u32), slab offset (u64), all LE | `Orchestrator.alloc` / `alloc_shared_tensor` in an L3 Worker with exec chip children |
-| `FORK_SHM` | the same VA, no map | exactly 8 bytes, a non-zero u64 LE base | a pre-fork `MAP_SHARED` host buffer (e.g. `share_memory_()`), writable from the child |
-| `FORK_COW` | the same VA, no map | exactly 8 bytes, a non-zero u64 LE base | a pre-fork plain host buffer: copy-on-write, so **READ only** |
+| `NAMED_SHM_SLICE` | a scope-owned allocation within a named POSIX heap ring | allocation offset (u64 LE), then the shm name | orchestrator heap allocations on an MPI parent |
+| `PROCESS_LOCAL_HOST` | borrow the address inside its owning process | 8-byte LE base followed by a 16-byte process-incarnation token | a same-process L2 tensor, including ordinary writable host memory |
 | `VMM_WINDOW` | the device VA of the window carved by `allocate_domain`, no map | exactly 8 bytes, a non-zero u64 LE base | communication-domain window / buffer |
 | `DEVICE_MALLOC` | the device pointer, no map (chip-local) | exactly 8 bytes, a non-zero u64 LE base | `alloc_child_tensor` |
-| `REMOTE_SIDECAR` | (P2) resolved via the remote transport | empty | an arg to a remote L3; the descriptor rides in the sidecar |
+| `REMOTE_SIDECAR` | resolved by the owning rank against the session and allocation generation | empty | an arg to a remote L3; the descriptor rides in the sidecar |
 
 **The body rule is enforced, not advisory.** `backend_kind` is what selects how a
 consumer reads `body`, so a body that does not fit that reading is not a smaller
@@ -521,16 +534,15 @@ consumer, and the submit-time checks above run on every submit. A device backing
 resolved by `materialize` yields a pointer meaningful only on its owner chip.
 The submit path enforces this endpoint and `address_space` check.
 
-**There is no second blob format.** A `Tensor` travels in the TaskArgs mailbox
-blob that `write_blob` / `read_blob` implement in
-[`task_args_wire.h`](../src/common/task_interface/task_args_wire.h); that blob's
-element is the `Tensor`, and `TaskArgsView::tensors` validates each one as it decodes
-it. `ChipTensor` survives only in `ChipStorageTaskArgs`, the POD `ChipWorker`
-consumes — an L2 worker materializes into it inside `run` before calling down.
+The MPI task codec carries address-free tensor references and, for colocated named
+host storage, the backing descriptor and offset. The receiver checks access and
+lifetime before resolving a process-local address. The native chip binding consumes
+`ChipStorageTaskArgs` after the owning L2 materializes the arguments.
+[Native MPI task codec](../src/common/hierarchical/remote_wire.cpp)
 
-Single-machine (host + device) L3→L2 and L4→L3→L2 dispatch is implemented and
-verified in `a2a3sim` and onboard `a2a3`. The remote **receive** side is a later
-phase (P2).
+L3→L2 and L4→L3→L2 use the same MPI tree on one or several hosts. Remote host
+buffers use an allocation reference and explicit copies. A named POSIX host backing
+requires co-location, and a device peer window requires a supported physical fabric.
 
 Buffer lifecycle robustness is partly in place, and which guarantee applies
 depends on the API that releases the storage. `Worker.free` is atomic with a

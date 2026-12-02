@@ -60,14 +60,17 @@ See README.md for provenance pins and the regeneration recipe.
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 from pathlib import Path
 
 import torch
 from simpler.buffer import Buffer
+from simpler.mpi_direct_topology import MpiDirectTopology
 from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import (
     CallConfig,
+    ChipCallable,
     CommBufferSpec,
     DataType,
     TaskArgs,
@@ -76,6 +79,7 @@ from simpler.task_interface import (
 )
 from simpler.worker import Worker
 
+from examples.workers.mpi_chip_application import run_chip_application
 from simpler_setup.compile_pool import compile_worker_budget
 from simpler_setup.goldens.deepseek_v4_flash_decode import (
     N_RANKS,
@@ -830,6 +834,53 @@ def run(  # noqa: PLR0913 -- one knob per CLI flag
     if compile_only:
         print("[dsv4] compile-only: done", flush=True)
         return 0
+    options = dict(
+        device_ids=device_ids,
+        platform=platform,
+        runtime=runtime,
+        rounds=rounds,
+        skip_golden=skip_golden,
+        seed=seed,
+        dump_args=dump_args,
+        enable_pmu=enable_pmu,
+        enable_dep_gen=enable_dep_gen,
+        enable_scope_stats=enable_scope_stats,
+        orchestration_source=orchestration_source,
+    )
+    if "orchestration_source" in options and options["orchestration_source"] is not None:
+        options["orchestration_source"] = str(options["orchestration_source"])
+    if Worker._in_mpi_application():
+        return run_prepared(chip, **options)
+    topology = MpiDirectTopology.local(platform, runtime, device_ids=device_ids)
+    return run_chip_application(
+        topology,
+        "examples.a2a3.tensormap_and_ringbuffer.deepseek_v4_flash_decode.main:mpi_app",
+        chip,
+        app_args=(json.dumps(options),),
+    )
+
+
+def mpi_app():
+    chip = ChipCallable.from_bytes(Path(sys.argv[1]).read_bytes())
+    return run_prepared(chip, **json.loads(sys.argv[2]))
+
+
+def run_prepared(  # noqa: PLR0913 -- mirrors the named options passed to the MPI application
+    chip,
+    *,
+    device_ids,
+    platform,
+    runtime,
+    rounds,
+    skip_golden,
+    seed,
+    dump_args,
+    enable_pmu,
+    enable_dep_gen,
+    enable_scope_stats,
+    orchestration_source,
+):
+    spec = _chip_spec(runtime, orchestration_source)
 
     # Multi-round diagnostics collide on the fixed artifact filenames under one
     # output prefix, so the scene-test rule holds here too: rounds > 1 keeps the
@@ -849,15 +900,8 @@ def run(  # noqa: PLR0913 -- one knob per CLI flag
     print(f"[dsv4] devices={device_ids} rounds={rounds} skip_golden={skip_golden}", flush=True)
     if runtime == "host_build_graph":
         print(f"[dsv4] HBG heap capacity per context={_RUNTIME_ENV[runtime]['ring_heap']} bytes", flush=True)
-    worker = Worker(
-        level=3,
-        device_ids=device_ids,
-        num_sub_workers=0,
-        platform=platform,
-        runtime=runtime,
-    )
+    worker = Worker.current()
     chip_handle = worker.register(chip)
-    worker.init()
     try:
         params = _allocate_params(worker, N_RANKS)
         whole = _allocate_whole(worker, N_RANKS)

@@ -30,59 +30,44 @@ from __future__ import annotations
 import pytest
 
 
-def _make_sim_worker(*, enable_sdma: bool):
+def run_workspace_case(*args):
+    import sys
+
     from simpler.worker import Worker
+
+    for mode in sys.argv[1:]:
+        worker = Worker(
+            level=2, device_id=0, platform="a2a3sim", runtime="tensormap_and_ringbuffer", enable_sdma=mode == "sdma"
+        )
+        try:
+            worker.init()
+        finally:
+            worker.close()
+
+
+@pytest.mark.parametrize(
+    "modes", [("sdma",), ("default",), ("sdma", "sdma")], ids=["sdma", "no-sdma", "reopen-same-device"]
+)
+def test_sdma_workspace_lifecycle_in_standalone_chip_rank(modes):
+    from simpler.mpi_direct_supervisor import run_supervisor
+    from simpler.mpi_direct_topology import MpiDirectTopology
 
     from simpler_setup.runtime_builder import RuntimeBuilder
 
     try:
         RuntimeBuilder(platform="a2a3sim").get_binaries("tensormap_and_ringbuffer")
-    except FileNotFoundError as e:
-        pytest.skip(f"a2a3sim runtime binaries unavailable: {e}")
-    return Worker(
-        level=2,
-        device_id=0,
-        platform="a2a3sim",
-        runtime="tensormap_and_ringbuffer",
-        enable_sdma=enable_sdma,
+    except FileNotFoundError as error:
+        pytest.skip(f"a2a3sim runtime binaries unavailable: {error}")
+    topology = MpiDirectTopology.local("a2a3sim", device_id=0)
+    reports = {}
+    assert (
+        run_supervisor(
+            topology,
+            "tests.ut.py.a2a3.test_dma_workspace_sim:run_workspace_case",
+            controller_entry="app",
+            app_args=modes,
+            cleanup_reports=reports,
+        )
+        == 0
     )
-
-
-class TestSimProvisionsSdmaWorkspace:
-    def test_enable_sdma_init_succeeds(self):
-        # An SDMA-enabled Worker comes up on sim. It used to be rejected here
-        # with PTO_RUNTIME_ERR_UNSUPPORTED (-1001), which kept every kernel that
-        # merely hints a prefetch off the simulator.
-        worker = _make_sim_worker(enable_sdma=True)
-        try:
-            worker.init()
-        finally:
-            worker.close()
-
-    def test_without_sdma_init_succeeds(self):
-        # Control: coming up is not itself evidence the request was honoured, so
-        # pair it with the Worker that asks for nothing. The workspace address
-        # each one hands a kernel is covered end-to-end by the a2a3
-        # prefetch_async_demo scene test, which reads it on-device.
-        worker = _make_sim_worker(enable_sdma=False)
-        try:
-            worker.init()
-        finally:
-            worker.close()
-
-    def test_two_sdma_workers_share_a_device_in_sequence(self):
-        # Each Worker owns its own runner, so the workspace is per-runner state:
-        # the second provisions a block of its own after the first released at
-        # close(). A process-level cache or a shared handle in
-        # dma_workspace_provision() would break that, and is what this pins.
-        worker1 = _make_sim_worker(enable_sdma=True)
-        try:
-            worker1.init()
-        finally:
-            worker1.close()
-
-        worker2 = _make_sim_worker(enable_sdma=True)
-        try:
-            worker2.init()
-        finally:
-            worker2.close()
+    assert reports[0].cleanup == "succeeded"

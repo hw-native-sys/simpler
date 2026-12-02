@@ -39,6 +39,7 @@ class _AllocationInfo:
     mapping_bytes: int
     device_id: int
     cleanup: Buffer | None = None
+    remote_ref: tuple[int, int] | None = None
 
 
 @dataclass(frozen=True)

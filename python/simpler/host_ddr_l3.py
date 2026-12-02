@@ -261,8 +261,9 @@ class _ChildRecord:
 class ChildHostMappings:
     """Only coordinated parent cleanup may unregister a borrowed Host backing."""
 
-    def __init__(self, chip, import_registry, *, owner_instance_id, rank, rank_count, alive):
+    def __init__(self, chip, import_registry, *, owner_instance_id, rank, rank_count, alive, finalize=None):
         self._chip, self._imports = chip, import_registry
+        self._finalize = finalize if finalize is not None else chip.finalize
         self._owner, self._rank, self._rank_count = bytes(owner_instance_id), rank, rank_count
         self._alive, self._pid = alive, os.getpid()
         self._lock = threading.RLock()
@@ -304,7 +305,7 @@ class ChildHostMappings:
             if not self._terminal or self._records or self._uses:
                 raise RuntimeError("Host recovery finalization requires all registrations and uses released")
             if self._recovered and not self.native_finalized:
-                self._chip.finalize()
+                self._finalize()
                 self.native_finalized = True
 
     def handle(self, payload):
@@ -343,6 +344,10 @@ class ChildHostMappings:
                     raise
                 self._retired.add(identity)
             return payload
+
+    def retains_import(self, identity):
+        with self._lock:
+            return identity in self._records
 
     def _prepare(self, descriptor):
         identity = descriptor.identity
@@ -432,6 +437,13 @@ class ChildHostMappings:
                 raise RuntimeError("Host import has in-flight or unproven uses")
             if identity in self._records:
                 raise RuntimeError("Host import is registered or retains cleanup debt")
+
+    def close_idle(self):
+        # A chip rank borrows the parent's backing until coordinated release is acknowledged.
+        self.require_closed()
+
+    def release_after_context_close(self):
+        self.require_closed()
 
     def require_closed(self):
         with self._lock:

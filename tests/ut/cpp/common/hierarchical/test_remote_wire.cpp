@@ -84,10 +84,6 @@ TEST(RemoteWire, FrameRejectsBadVersionFlagsAndUnknownType) {
     auto bad_flags = encoded;
     bad_flags[36] = static_cast<uint8_t>(remote_l3::FRAME_FLAGS_KNOWN + 1);
     EXPECT_THROW((void)remote_l3::decode_frame(bad_flags), std::runtime_error);
-
-    auto group_flag = encoded;
-    group_flag[36] = remote_l3::FRAME_FLAG_GROUP_TARGET;
-    EXPECT_EQ(remote_l3::decode_frame(group_flag).header.flags, remote_l3::FRAME_FLAG_GROUP_TARGET);
 }
 
 TEST(RemoteWire, TaskPayloadRoundTripsTheArgTensorVerbatim) {
@@ -167,6 +163,9 @@ TEST(RemoteWire, TaskPayloadPreservesScopeStatsCallConfig) {
     payload.callable_digest.fill(0xAB);
     payload.config.aicpu_thread_num = 5;
     payload.config.enable_scope_stats = 1;
+    payload.config.runtime_env.ring_task_window[1] = 64;
+    payload.config.runtime_env.ring_heap[2] = 4096;
+    payload.config.runtime_env.ring_dep_pool[3] = 7;
     const char *prefix = "/tmp/remote-scope";
     std::memcpy(payload.config.output_prefix, prefix, std::strlen(prefix));
     payload.args.tensors.push_back(remote_arg_tensor());
@@ -176,12 +175,37 @@ TEST(RemoteWire, TaskPayloadPreservesScopeStatsCallConfig) {
 
     EXPECT_EQ(decoded.config.aicpu_thread_num, 5);
     EXPECT_EQ(decoded.config.enable_scope_stats, 1);
+    EXPECT_EQ(decoded.config.runtime_env.ring_task_window[1], 64U);
+    EXPECT_EQ(decoded.config.runtime_env.ring_heap[2], 4096U);
+    EXPECT_EQ(decoded.config.runtime_env.ring_dep_pool[3], 7U);
     EXPECT_STREQ(decoded.config.output_prefix, prefix);
 }
 
 TEST(RemoteWire, TruncatedControlPayloadIsRejected) {
     std::vector<uint8_t> truncated{1, 0, 0};
     EXPECT_THROW((void)remote_l3::decode_control(truncated.data(), truncated.size()), std::runtime_error);
+}
+
+TEST(RemoteWire, DomainContextScalarNamesAnOwnerAndLeavesTheLiteralZero) {
+    remote_l3::RemoteTaskArgsWire args;
+    args.scalars = {123, 0};
+    args.domain_contexts.push_back({1, 9, 31, 4, 7});
+    auto encoded = remote_l3::encode_remote_task_args(args);
+    auto decoded = remote_l3::decode_remote_task_args(encoded.data(), encoded.size());
+    ASSERT_EQ(decoded.domain_contexts.size(), 1U);
+    EXPECT_EQ(decoded.scalars, args.scalars);
+    const auto &ref = decoded.domain_contexts.front();
+    EXPECT_EQ(ref.scalar_index, 1U);
+    EXPECT_EQ(ref.owner, 9U);
+    EXPECT_EQ(ref.domain_id, 31U);
+    EXPECT_EQ(ref.generation, 4U);
+    EXPECT_EQ(ref.domain_rank, 7U);
+
+    args.scalars[1] = 1;
+    EXPECT_THROW((void)remote_l3::encode_remote_task_args(args), std::runtime_error);
+    args.scalars[1] = 0;
+    args.domain_contexts.push_back(args.domain_contexts.front());
+    EXPECT_THROW((void)remote_l3::encode_remote_task_args(args), std::runtime_error);
 }
 
 TEST(RemoteWire, HostInlineDescriptorBoundsAreChecked) {
@@ -388,7 +412,7 @@ TEST(RemoteWire, OrderedCommandLaneIsSingleFlight) {
     EXPECT_EQ(lane.begin_command(), first + 1);
 }
 
-TEST(RemoteWire, RejectsTransferThatTheProtocolWouldLose) {
+TEST(RemoteWire, TransferModeRoundTripsAndMustMatchBacking) {
     for (AddressSpace space : {AddressSpace::HOST, AddressSpace::DEVICE}) {
         remote_l3::RemoteTaskArgsWire args;
         Tensor arg = remote_arg_tensor();
@@ -399,15 +423,43 @@ TEST(RemoteWire, RejectsTransferThatTheProtocolWouldLose) {
         const auto decoded = remote_l3::decode_remote_task_args(encoded.data(), encoded.size());
         ASSERT_EQ(decoded.tensors.size(), 1u);
         EXPECT_EQ(decoded.tensors[0].buffer.address_space, static_cast<uint8_t>(space));
-        args.transfers[0] = space == AddressSpace::HOST ? TensorTransfer::NONE : TensorTransfer::H2D;
-        EXPECT_THROW((void)remote_l3::encode_remote_task_args(args), std::runtime_error);
+        ASSERT_EQ(decoded.transfers, args.transfers);
+        if (space == AddressSpace::HOST) {
+            args.transfers[0] = TensorTransfer::NONE;
+            const auto none = remote_l3::encode_remote_task_args(args);
+            EXPECT_EQ(remote_l3::decode_remote_task_args(none.data(), none.size()).transfers, args.transfers);
+        } else {
+            args.transfers[0] = TensorTransfer::H2D;
+            EXPECT_THROW((void)remote_l3::encode_remote_task_args(args), std::runtime_error);
+        }
     }
 }
 
-TEST(RemoteWire, MapRequestCannotBeSilentlyDroppedByRemoteEncoding) {
+TEST(RemoteWire, MapRoundTripsOnOrdinaryNamedHostAndRejectsRemotePlaceholders) {
     remote_l3::RemoteTaskArgsWire args;
     args.tensors.push_back(remote_arg_tensor());
-    args.tensors[0].buffer.address_space = static_cast<uint8_t>(AddressSpace::HOST);
+    auto &desc = args.tensors[0].buffer;
+    desc.address_space = static_cast<uint8_t>(AddressSpace::HOST);
     args.transfers.push_back(TensorTransfer::MAP);
     EXPECT_THROW((void)remote_l3::encode_remote_task_args(args), std::runtime_error);
+    desc.backend_kind = static_cast<uint8_t>(BackendKind::POSIX_SHM);
+    desc.body_len = 4;
+    std::memcpy(desc.body, "test", 4);
+    const auto wire = remote_l3::encode_remote_task_args(args);
+    EXPECT_EQ(remote_l3::decode_remote_task_args(wire.data(), wire.size()).transfers, args.transfers);
+}
+
+TEST(RemoteWire, CcuBindingsKeepDomainDefinitionRegistrationAndDispatch) {
+    remote_l3::RemoteTaskArgsWire input;
+    input.ccu_bindings = {{19, 22, 0, 0}, {19, 23, 1, 0}, {24, 26, 0, 0}};
+    const auto encoded = remote_l3::encode_remote_task_args(input);
+    const auto decoded = remote_l3::decode_remote_task_args(encoded.data(), encoded.size());
+    ASSERT_EQ(decoded.ccu_bindings.size(), input.ccu_bindings.size());
+    for (size_t i = 0; i < input.ccu_bindings.size(); ++i) {
+        EXPECT_EQ(decoded.ccu_bindings[i].allocation_id, input.ccu_bindings[i].allocation_id);
+        EXPECT_EQ(decoded.ccu_bindings[i].registration_id, input.ccu_bindings[i].registration_id);
+        EXPECT_EQ(decoded.ccu_bindings[i].ccu_id, input.ccu_bindings[i].ccu_id);
+    }
+    input.ccu_bindings[0].registration_id = 0;
+    EXPECT_THROW((void)remote_l3::encode_remote_task_args(input), std::runtime_error);
 }

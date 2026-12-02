@@ -12,17 +12,9 @@
 from __future__ import annotations
 
 import pytest
-from simpler.worker import Worker
 
-from ._helpers import (
-    _RUNTIME,
-    SUCCESS_PLATFORMS,
-    build_chip_callable,
-    close_owned_workers,
-    install_lifecycle_recorder,
-    make_l3_submit,
-    run_two_lifecycles,
-)
+from ._helpers import _RUNTIME, SUCCESS_PLATFORMS
+from .mpi_scene import launch_scene
 
 
 @pytest.mark.manual(["a5"])
@@ -30,33 +22,5 @@ from ._helpers import (
 @pytest.mark.device_count(1)
 @pytest.mark.runtime(_RUNTIME)
 @pytest.mark.manual(["a2a3"])
-def test_l3_single_hop_two_lifecycles(st_platform, st_device_ids):
-    chip_callable = build_chip_callable(st_platform)
-    worker = Worker(
-        level=3,
-        device_ids=[int(st_device_ids[0])],
-        num_sub_workers=0,
-        platform=st_platform,
-        runtime=_RUNTIME,
-    )
-    recorder = None
-    primary = None
-    try:
-        recorder = install_lifecycle_recorder(worker)
-        chip_handle = worker.register(chip_callable)
-        worker.init()
-        run_two_lifecycles(
-            worker,
-            provider_path="L3/L2[0]",
-            submit_chip=make_l3_submit(chip_handle),
-            recorder=recorder,
-        )
-    except BaseException as exc:
-        primary = exc
-        raise
-    finally:
-        try:
-            close_owned_workers(primary, worker)
-        finally:
-            if recorder is not None and recorder.restore is not None:
-                recorder.restore()
+def test_l3_single_hop_two_lifecycles(st_platform, st_device_ids, tmp_path, monkeypatch):
+    launch_scene(3, st_platform, int(st_device_ids[0]), tmp_path, monkeypatch)

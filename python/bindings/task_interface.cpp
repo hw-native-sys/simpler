@@ -2277,22 +2277,13 @@ NB_MODULE(_task_interface, m) {
     );
     m.def(
         "_initialize_host_log",
-        [](int level, bool defer_writer) {
+        [](int level) {
             if (!simpler::log::is_valid_level(level)) return false;
             HostLogger &logger = HostLogger::get_instance();
-            if (defer_writer && !logger.prepare_to_fork()) return false;
             logger.set_level(static_cast<simpler::log::LogLevel>(level), /*defer_writer=*/true);
-            return defer_writer || logger.start_writer();
+            return logger.start_writer();
         },
-        nb::arg("level"), nb::arg("defer_writer") = false,
-        "Seed the process-owned host-log state. A hierarchical worker defers its writer until after its last fork."
-    );
-    m.def(
-        "_start_host_log_writer",
-        [] {
-            return HostLogger::get_instance().start_writer();
-        },
-        "Start this process's bounded host-log writer after its final local fork."
+        nb::arg("level"), "Initialize the process-owned host-log threshold and writer."
     );
     m.def(
         "_flush_host_log",
@@ -2403,14 +2394,14 @@ NB_MODULE(_task_interface, m) {
         .value("READWRITE", AccessMode::READWRITE);
 
     nb::enum_<BackendKind>(m, "BackendKind", nb::is_arithmetic())
-        .value("FORK_SHM", BackendKind::FORK_SHM)
+        .value("PROCESS_LOCAL_HOST", BackendKind::PROCESS_LOCAL_HOST)
         .value("POSIX_SHM", BackendKind::POSIX_SHM)
         .value("VMM_WINDOW", BackendKind::VMM_WINDOW)
         .value("REMOTE_SIDECAR", BackendKind::REMOTE_SIDECAR)
         .value("DEVICE_MALLOC", BackendKind::DEVICE_MALLOC)
-        .value("FORK_COW", BackendKind::FORK_COW)
         .value("VMM_SHAREABLE", BackendKind::VMM_SHAREABLE)
-        .value("SHARED_FD_SLICE", BackendKind::SHARED_FD_SLICE);
+        .value("SHARED_FD_SLICE", BackendKind::SHARED_FD_SLICE)
+        .value("NAMED_SHM_SLICE", BackendKind::NAMED_SHM_SLICE);
 
     // --- CanonicalIdentity ---
     // Equality and hashing fold exactly the three meaningful fields, so a decode with dirty wire
@@ -2586,7 +2577,7 @@ NB_MODULE(_task_interface, m) {
     // that does not fit its backing cannot be built in the first place.
     //
     // No bytes cross this binding in either direction. Python builds a Tensor from its fields and
-    // receives one already decoded; turning mailbox bytes into a Tensor is task_args_wire.h's job,
+    // receives one already decoded; turning serialized task arguments into a Tensor is task_args_wire.h's job,
     // and keeping that the only decode path is what makes validate_tensor a gate rather than a habit.
     nb::class_<Tensor>(m, "Tensor")
         .def(
@@ -3785,17 +3776,20 @@ NB_MODULE(_task_interface, m) {
     nb::class_<ChipRun>(m, "_ChipRun")
         .def("done", &ChipRun::done)
         .def("activate", &ChipRun::activate)
-        .def(
-            "bind_peer_cancel",
-            [](ChipRun &self, uint64_t address) {
-                self.bind_peer_cancel(reinterpret_cast<const int32_t *>(address));
-            }
-        )
+        .def("enable_peer_cancel", &ChipRun::enable_peer_cancel)
+        .def("request_peer_cancel", &ChipRun::request_peer_cancel)
         .def("abandon", &ChipRun::abandon, nb::call_guard<nb::gil_scoped_release>())
         .def_prop_ro("launched", &ChipRun::launched)
         .def_prop_ro("_execution_ended", &ChipRun::execution_ended)
         .def_prop_ro("lane_poisoned", &ChipRun::lane_poisoned)
         .def_prop_ro("_owner_recovery_required", &ChipRun::owner_recovery_required)
+        .def_prop_ro(
+            "lease_identity",
+            [](const ChipRun &run) {
+                auto lease = run.lease_identity();
+                return nb::make_tuple(lease[0], lease[1], lease[2]);
+            }
+        )
         .def_prop_ro("preparation_disposition", &ChipRun::preparation_disposition)
         .def(
             "wait",
@@ -3866,7 +3860,7 @@ NB_MODULE(_task_interface, m) {
             // thread (enforced by Worker.close()).
             nb::call_guard<nb::gil_scoped_release>(),
             "Bind the runtime library and attach to device_id. When prewarm_config is "
-            "given, its ring sizing is built + cached inside init (fork-constant, no "
+            "given, its ring sizing is built + cached inside init (no "
             "cross-process control command). A no-op for runtimes without a prebuilt arena. "
             "When enable_sdma is True, provisions the async-DMA (SDMA) workspace at init so "
             "kernels can use get_dma_workspace; init raises if the platform lacks support for the requested workspace. "
@@ -3926,11 +3920,9 @@ NB_MODULE(_task_interface, m) {
             },
             nb::arg("callable_id"), nb::arg("blob_ptr"), nb::call_guard<nb::gil_scoped_release>(),
             "Stage a ChipCallable from a raw contiguous-buffer pointer (used by "
-            "post-fork dynamic register handlers that receive the ChipCallable "
-            "bytes via shared memory; see docs/callable-identity-registration.md). "
+            "callers with a packed, process-local callable). "
             "Equivalent to register_callable(callable_id, ChipCallable) but accepts the "
-            "ChipCallable layout pointer directly so chip-child loops can prepare "
-            "from shm without rebuilding a PyChipCallable wrapper."
+            "ChipCallable layout pointer directly."
         )
         .def(
             "run",
@@ -4017,13 +4009,22 @@ NB_MODULE(_task_interface, m) {
         .def(
             "_submit_chip_run_direct",
             [](ChipWorker &self, int32_t callable_id, const ChipStorageTaskArgs &args, const CallConfig &config,
-               uintptr_t caller_stream) {
+               uintptr_t caller_stream, bool activated, uint64_t run_id, uint64_t dispatch_id,
+               nb::bytes owner_instance_id, uint32_t chip_rank, uint32_t capture_index, uint32_t task_slot,
+               uint32_t group_index, uint32_t group_size) {
+                const auto provenance = make_run_provenance(
+                    owner_instance_id, chip_rank, capture_index, task_slot, group_index, group_size
+                );
+                nb::gil_scoped_release release;
                 return self.submit_chip_run(
-                    callable_id, args, config, nullptr, 0, reinterpret_cast<void *>(caller_stream)
+                    callable_id, args, config, nullptr, 0, reinterpret_cast<void *>(caller_stream), nullptr, false,
+                    activated, run_id, dispatch_id, provenance
                 );
             },
             nb::arg("callable_id"), nb::arg("args"), nb::arg("config"), nb::kw_only(), nb::arg("caller_stream") = 0,
-            nb::call_guard<nb::gil_scoped_release>(),
+            nb::arg("activated") = true, nb::arg("run_id") = 0, nb::arg("dispatch_id") = 0,
+            nb::arg("owner_instance_id") = nb::bytes("", 0), nb::arg("chip_rank") = 0, nb::arg("capture_index") = 0,
+            nb::arg("task_slot") = 0, nb::arg("group_index") = 0, nb::arg("group_size") = 0,
             "Submit materialized task args to the chip native-run lane without a pipeline lease and return the live "
             "run. The lane follows the runtime PipelineContract: compatible runs admit one active plus one prepared "
             "successor; otherwise this call drains its predecessor before admitting. With caller_stream, "
@@ -4159,7 +4160,7 @@ NB_MODULE(_task_interface, m) {
             nb::arg("run_id") = 0, nb::arg("dispatch_id") = 0, nb::arg("owner_instance_id") = nb::bytes(""),
             nb::arg("chip_rank") = 0, nb::arg("capture_index") = 0, nb::arg("task_slot") = 0,
             nb::arg("group_index") = 0, nb::arg("group_size") = 0,
-            "Launch a callable_id from the runtime.so-ABI POD a chip-child mailbox loop built with "
+            "Launch a callable_id from the runtime.so-ABI POD the chip rank built with "
             "materialize_task_args, so no Python code re-implements the tensor/scalar layout. The identity and "
             "provenance arguments name the submission a diagnostic artifact belongs to; an empty "
             "owner_instance_id states none."
@@ -4568,8 +4569,7 @@ NB_MODULE(_task_interface, m) {
         },
         nb::arg("args"), nb::arg("resolved"),
         "Materialize a TaskArgs held in this process into the runtime.so-ABI ChipStorageTaskArgs "
-        "POD — the sole path to that POD, whether the args are an L2 leaf's own or a chip child's "
-        "read back from its mailbox with read_args_from_blob. Each tensor "
+        "POD — the sole path to that POD, whether the args are an L2 leaf's own or decoded by a chip rank. Each tensor "
         "is bound through the corresponding resolved list entry (base, address_space, execution_transfer). "
         "MAP entries require DEVICE/NONE; native requests preserve placement and transfer. "
         "The caller retains the validated registration and backing through execution. "
@@ -4595,8 +4595,8 @@ NB_MODULE(_task_interface, m) {
         },
         nb::arg("blob_ptr"), nb::arg("capacity"),
         "Reconstruct a TaskArgs from the length-prefixed blob at blob_ptr. `capacity` bounds how far "
-        "the reader may walk and belongs to the caller's mapping — the mailbox frame's args region, "
-        "or the length of a buffer the caller owns. Every element is gated by validate_tensor on the "
+        "the reader may walk and must fit within the caller's mapped input. Every element is gated by validate_tensor "
+        "on the "
         "way out. Tags are not preserved (the wire format strips them)."
     );
 

@@ -1,5 +1,7 @@
 # Remote L3 PR Split and Audit Artifacts
 
+This document records the historical PR #866 design and review. Today L2 and L3 use Direct MPI on one or multiple hosts, and SUB uses MPI on its parent’s host. See the [current worker design](../remote-l3-worker-design.md), [wire contract](protocol.md) and [buffer model](buffers-and-transports.md).
+
 This file records the pre-split audit artifacts for the remote L3 worker stack.
 It follows `pr-split-and-audit-plan.md` and stops before child branch creation.
 

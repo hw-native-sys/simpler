@@ -1,7 +1,7 @@
 # Hierarchical Level Runtime — Level Model and Component Composition
 
 Callable identity update: public hierarchical registration returns
-`CallableHandle`; local IPC task frames carry the handle hash digest and each
+`CallableHandle`; Direct MPI task frames carry the handle hash digest and each
 target resolves it to a private local slot. See
 [callable-identity-registration.md](callable-identity-registration.md).
 
@@ -16,7 +16,7 @@ For details of each component's internals, see:
 
 - [orchestrator.md](orchestrator.md) — submit flow, TensorMap, Scope, Ring, task state machine
 - [scheduler.md](scheduler.md) — dispatch loop, queues, completion handling
-- [worker-manager.md](worker-manager.md) — WorkerThread pool, fork + mailbox
+- [worker-manager.md](worker-manager.md) — WorkerManager pools and MPI endpoint progress
 - [task-flow.md](task-flow.md) — Callable / TaskArgs / CallConfig data flow, execution leaves
 - [remote-l3-worker-design.md](remote-l3-worker-design.md) — design proposal
   for scheduling remote L3 workers as NEXT_LEVEL children
@@ -59,20 +59,12 @@ processor" and "which level".
   Memory. Managed by the chip-level runtime (see
   [chip-level-arch.md](chip-level-arch.md)). Communication via shared GM with
   atomics and barriers.
-- **L3–L6** (host/cluster): each level runs the same scheduling engine
-  composed of Orchestrator + Scheduler + Worker pool. Communication via IPC
-  (fork + shm for today's L3 and for local recursive L4+ composition).
-  Cross-host L4/L5/L6 composition, where a parent schedules a remote L3
-  endpoint over RoCE/HCCS/UB/sockets, now has the local endpoint/eligibility
-  boundary and socket-backed simulation session runner implemented; HCOMM
-  hardware profiles are still pending.
+- **L3 and L4** use the host scheduling engine and Direct MPI parent/child endpoints. L3 schedules chip executors and CPU SUB workers. L4 schedules L3 executors. L5 and L6 are architectural levels beyond the current Direct MPI launcher.
 
-| Level | Workers it contains | Status |
-| ----- | ------------------- | ------ |
-| L3 (`node`) | `ChipWorker` ×N + `SubWorker` ×M | Implemented |
-| L4 (`network1`) | `Worker(level=3)` ×N + `SubWorker` ×M | Local implemented; remote sim implemented; HCOMM profiles pending |
-| L5 (`network2`) | `Worker(level=4)` ×N | Local L4 code path, untested; remote proposed |
-| L6 (`network3`) | `Worker(level=5)` ×N | Local L4 code path, untested; remote proposed |
+| Parent | NEXT_LEVEL child | Placement |
+| ------ | ---------------- | --------- |
+| L3 | L2 chip executor | One rank per device, on its assigned host |
+| L4 | L3 orchestrator | Each L3 rank owns the routes to its declared children |
 
 **This table is the one place the level words are mapped to physical entities.**
 Every word names a **topology position**, never a processor and never a
@@ -143,206 +135,14 @@ and consults TaskSlotState metadata.
 
 See [scheduler.md](scheduler.md) for the dispatch loop and coordination.
 
-### Worker / WorkerManager / WorkerThread
+### WorkerManager and child ranks
 
-The **execution layer**. `WorkerManager` holds two pools of `WorkerThread`
-endpoint-lane objects (next-level pool and sub pool). The Scheduler thread owns
-progress across those lanes; each local lane owns one shared-memory mailbox
-region and returns explicit progress/completion events. Compatibility endpoints
-encode one task in the base frame and wait for `TASK_DONE`. Direct A2/A3 onboard
-chip endpoints instead multiplex two task frames: the same Scheduler progress
-owner can poll the active native run while validating a staged successor, then
-activate that successor only after the predecessor's native finalization fence.
+The manager resolves a directed NEXT_LEVEL submission by its worker ID and picks an available CPU worker for SUB submissions. Each scheduler lane drives preparation, activation, acceptance and completion of work on one endpoint. Each parent shares one MPI progress owner across its routes. See [Worker Manager](worker-manager.md).
 
-- Next-level (chip) children run `_chip_process_loop`, which constructs a
-  `ChipWorker` and dispatches each kernel through it.
-- SUB children run `_sub_worker_loop`, which decodes the args blob into a
-  `TaskArgs` and calls the registered Python callable as `fn(args)`. There
-  is no C++ `SubWorker` class — SUB workers exist only as a worker-type
-  enum value plus a Python child loop.
+## Recursive execution
 
-See [worker-manager.md](worker-manager.md) for the dispatch state machine,
-fork ordering, and mailbox layout. See [task-flow.md](task-flow.md) for
-what flows through `ChipWorker::run`.
+For an L4 controlling two L3 workers with four L2 workers per L3, the world has eleven ranks before adding any SUB workers. The parent owns two outgoing routes. Each L3 owns another four. Worker IDs are scoped to the immediate parent and pool. The MPI rank uniquely identifies the process inside the job.
 
----
+An application gets its root via `Worker.current()` under the MPI launcher. Topology selects each child's level, parent and deployment. Moving an L3 or L2 to another host preserves callable registration, targeted submission and completion. Buffer placement still matters. Use explicit remote handles or an appropriate import when the consumer cannot map the owner's backing.
 
-## 3. Component Coordination
-
-```text
-                   Orch thread                    Scheduler thread             Endpoint lanes
-                   ───────────                    ────────────────             ──────────────
-  User code ──► Orchestrator                      Scheduler
-                 │                                 │
-                 │ submit(callable, args, config)  │
-                 │   1. ring.alloc()               │
-                 │   2. TensorMap lookup/insert    │
-                 │   3. attach fanout + fanin      │
-                 │   4. if READY, enqueue directed/shared ready queue
-                 │   5. notify Scheduler ─────────►│ wake Scheduler
-                 │                                 │ drain completion_queue
-                 │                                 │   release/poison fanout
-                 │                                 │ pop directed/shared queue
-                 │                                 │ resolve target (NL) or idle SUB
-                 │                                 │ wt.dispatch(slot_id) ──────► WorkerThread
-                 │                                 │                              publish mailbox frame → drive progress
-                 │                                 │                              (compat: wait TASK_DONE;
-                 │                                 │                               A2/A3 chip: active + staged lanes)
-                 │                                 │◄── completion_queue ────── on_complete_(completion)
-                 │                                 │ on_task_complete:
-                 │                                 │   success → COMPLETED
-                 │                                 │   failure → FAILED + poison downstream
-                 │                                 │   try_consume → ring release
-                 │ wait_run(id) ◄── run becomes terminal
-```
-
-Communication channels:
-
-| Path | Mechanism | Payload |
-| ---- | --------- | ------- |
-| Orchestrator/Scheduler → ready queues | direct `enqueue_ready` queue push | slot id |
-| Orchestrator/Scheduler → Scheduler loop | condition-variable notification | ready wake-up |
-| Scheduler → WorkerThread | direct endpoint-lane submission | slot id |
-| WorkerThread → Scheduler | completion_queue (mutex + CV) | slot id + group index + outcome |
-| WorkerThread ↔ child | shm mailbox (state + error + task data) | encoded blob |
-| Python ↔ C++ | nanobind bindings | TaskArgs / CallConfig / callable handle |
-| Tensor data | `torch.share_memory_()` or host malloc | zero-copy shared address |
-
----
-
-## 4. Recursive Composition
-
-A higher-level `Worker` can register a lower-level `Worker` as a
-NEXT_LEVEL child through the same mailbox protocol L3 uses for chip
-children. The Python `Worker.add_worker(child)` stores an un-init'd child
-Worker; `init()` then eagerly forks a child process that recursively inits the
-inner Worker (bringing up its whole subtree before publishing `INIT_READY`)
-and enters a mailbox-polling loop (`_child_worker_loop`).
-
-```python
-# L3 child: sub-only (or with chips via device_ids)
-l3 = Worker(level=3, num_sub_workers=1)
-l3_sub_handle = l3.register(lambda: verify_result())
-
-def my_l3_orch(orch, args, config):
-    orch.submit_sub(l3_sub_handle)
-
-# L4 parent
-w4 = Worker(level=4, num_sub_workers=0)
-l3_handle = w4.register(my_l3_orch)
-l3_worker_id = w4.add_worker(l3)
-w4.init()
-
-def my_l4_orch(orch, args, config):
-    orch.submit_next_level(l3_handle, TaskArgs(), CallConfig(), worker=l3_worker_id)
-
-w4.run(my_l4_orch)
-w4.close()
-```
-
-`l3_worker_id` is the local child worker id returned by `add_worker(...)`.
-It is a public worker id, not necessarily the child's C++ worker-thread
-vector index.
-
-When L4's `WorkerThread` writes a task frame to the L3 child's mailbox, the
-frame carries the callable hash digest plus `config` and `args_blob`. The child
-loop reads the digest, resolves it through its local identity table to a private
-orch-function slot, and calls `inner_worker.run(orch_fn, args, cfg)`. The inner
-Worker opens its own run and scope, executes the orch function with its own
-`Orchestrator`, closes submission, and waits for that run. Each level's orch fn
-receives its own Orchestrator — recursion is symmetric.
-
-**Nested fork ordering**: L3's own children (sub/chip) are forked **inside**
-the L4 child process, in L3's eager `init()` (which the L4 child runs before it
-publishes `INIT_READY`). This keeps the process tree clean: L4 parent → L3 child
-→ L3's sub/chip grandchildren.
-
-**Mode per level is independent**: L3 can use PROCESS (chip children), while
-L4 also uses PROCESS (L3 Worker children). Each `Worker` picks its children's
-mode independently. Nested forks are safe because L3 init happens inside the
-already-forked L3 child process.
-
-See [task-flow.md](task-flow.md) §9 for the full recursive data-flow
-walk-through.
-
----
-
-## 5. Python/C++ Division
-
-| Concern | Python layer | C++ layer |
-| ------- | ------------ | --------- |
-| Process lifecycle | fork() timing, `SharedMemory` alloc/unlink, waitpid | — |
-| Callable registration | owns handle/hashid registries and child-local Python dispatch mappings | — |
-| Orchestration DAG | user's orch fn, `submit_*` calls | `Orchestrator::submit_*` engine |
-| Scheduling | — | `Scheduler` thread, queues, `WorkerThread` pool |
-| Dispatch | — | `WorkerThread::dispatch` → `WorkerEndpoint::run`, mailbox IPC for local endpoints |
-| Runtime execution | — | `ChipWorker` via dlsym'd runtime `.so` |
-
-Python handles **when** things happen (fork ordering, lifecycle). C++ handles
-**how fast** (threading, atomics, zero-copy dispatch).
-
----
-
-## 6. Process Model
-
-```text
-┌──────────────────────────────────────────────────────────────┐
-│  Parent (main) process                                       │
-│                                                              │
-│  Python main thread (Orch)                                   │
-│    │                                                         │
-│    ├── C++ Scheduler thread                                  │
-│    ├── C++ WorkerThread[0] ── shm mailbox ──► chip child 0   │
-│    ├── C++ WorkerThread[1] ── shm mailbox ──► chip child 1   │
-│    ├── C++ WorkerThread[2] ── shm mailbox ──► sub  child 0   │
-│    └── C++ WorkerThread[3] ── shm mailbox ──► sub  child 1   │
-│                                                              │
-└─────────────────────────────┬────────────────────────────────┘
-                              │ fork() (before any C++ thread starts)
-            ┌─────────────────┼─────────────────┐
-            ▼                                   ▼
-   ┌─────────────────┐                 ┌─────────────────┐
-   │ Chip child 0    │                 │ Chip child 1    │
-   │ poll mailbox    │       …         │ poll mailbox    │
-   │ ChipWorker.run  │                 │ ChipWorker.run  │
-   └─────────────────┘                 └─────────────────┘
-```
-
-**Fork ordering invariant**: Python forks every child process FIRST, before
-any C++ `Scheduler` / `WorkerThread` is started. This avoids the classical
-fork-in-a-multi-threaded-process hazard.
-
----
-
-## 7. Runtime Isolation (Onboard Hardware)
-
-A single device can only run **one runtime** per CANN process context. CANN's
-AICPU framework (`libaicpu_extend_kernels.so`) caches the user AICPU `.so` on
-first load and skips reloading on subsequent launches. If a different
-runtime's AICPU `.so` is launched on the same device, the cached (stale)
-function pointers are used, causing hangs.
-
-**Do not reuse a device across different runtimes within a single process.**
-Use separate processes (one per runtime), or partition devices so each
-runtime gets exclusive devices. See
-[test runtime isolation](testing/parallel-execution.md#runtime-isolation-constraint-onboard) for the pytest
-device allocation algorithm.
-
----
-
-## 8. Source layout
-
-| Path | Role |
-| ---- | ---- |
-| `src/common/hierarchical/orchestrator.{h,cpp}` | `Orchestrator`: submit, TensorMap, Scope |
-| `src/common/hierarchical/scheduler.{h,cpp}` | `Scheduler`: dispatch loop + queues |
-| `src/common/hierarchical/worker_manager.{h,cpp}` | `WorkerManager` + `WorkerThread`: pool, mailbox-IPC dispatch |
-| `src/common/hierarchical/remote_endpoint.{h,cpp}` | `RemoteL3Endpoint` transport-neutral TASK/COMPLETION boundary |
-| `src/common/hierarchical/remote_wire.{h,cpp}` | Versioned remote L3 frame codec |
-| `src/common/hierarchical/worker.{h,cpp}` | `Worker` (L3+): composes the above |
-| `src/common/hierarchical/ring.{h,cpp}` | slot allocator |
-| `src/common/hierarchical/tensormap.{h,cpp}` | base_ptr → producer slot |
-| `src/common/hierarchical/scope.{h,cpp}` | scope lifetime management |
-| `src/common/worker/chip_worker.{h,cpp}` | L2 `ChipWorker` (kernel-running leaf, runs in the forked chip child) |
-| `python/bindings/` | nanobind exposure of C++ engine to Python |
-| `python/simpler/worker.py` | Python `Worker` factory + lifecycle wrapper |
+See [application launch](install.md), the [hierarchical example](../examples/workers/l4/vector_add_mpi_direct_l3/README.md) and [chip runtime](chip-level-arch.md).

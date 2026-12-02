@@ -16,6 +16,7 @@ from types import SimpleNamespace
 from typing import Any, Optional, Union
 
 import pytest
+from mpi_worker_topology import bind_region_ranks
 from simpler import comm_endpoints as ce
 from simpler.buffer import AccessMode, AddressSpace, BackendKind, BufferDescriptor, CanonicalIdentity
 from simpler.comm_provider import (
@@ -50,6 +51,7 @@ from simpler.comm_region import (
     validate_single_owner_region_shape,
 )
 from simpler.orchestrator import _callback_frame_for, _callback_run
+from simpler.remote_l3_protocol import ControlName
 from simpler.worker import Worker, _Lifecycle, _RunResources
 
 
@@ -60,15 +62,15 @@ def _ready(worker: Worker) -> Worker:
 
 def _l3(device_ids=(0,)) -> Worker:
     worker = _ready(Worker(level=3, device_ids=list(device_ids)))
+    bind_region_ranks(worker, device_ids)
     worker._worker = object()
     worker._next_level_worker_ids = list(range(len(device_ids)))
     return worker
 
 
 def _l4_with_local_l3(device_ids=(0,)) -> Worker:
-    child = Worker(level=3, device_ids=list(device_ids), num_sub_workers=0)
     worker = Worker(level=4, num_sub_workers=0)
-    worker.add_worker(child)
+    bind_region_ranks(worker, device_ids)
     return _ready(worker)
 
 
@@ -113,8 +115,9 @@ def _owner_nonce_for(registry, provider: ce.EndpointRecord) -> bytes:
 
 
 def _aicpu_owner_nonce(worker: Worker, worker_id: int) -> bytes:
-    worker._ensure_local_device_endpoint_identities()
-    return bytes(worker._device_endpoint_identities[(int(worker_id), ce.DEVICE_AICPU)][0])
+    spec = worker._mpi_direct_worker_specs[worker_id]
+    assert worker._mpi_direct_session is not None
+    return worker._mpi_direct_session.topology.endpoint_owners[spec.rank][0]
 
 
 def _attachments(part: ce.RegionPartPlan) -> dict[ce.EndpointIdentity, ce.MemberAttachmentPlan]:
@@ -193,6 +196,9 @@ def _manual_two_member_context(
         session_instance_id=worker._owner_instance_id,
         registry_epoch=worker._endpoint_registry_epoch,
         records=(consumer, provider),
+        mpi_sessions={provider.endpoint_id: ce.MpiSessionView("L3", 1, 1, 1, 0, True)}
+        if provider.path == "L3/L2[0]"
+        else {},
     )
     provider_attachment = ce.MemberAttachmentPlan(
         member=provider.identity,
@@ -544,7 +550,7 @@ class _FakeNativeWorker:
         self._mutate_success = mutate_success
         self._last_resource_id = 42
 
-    def control_payload(self, _worker_type, worker_id, sub_cmd, payload, _timeout):
+    def remote_resource_control(self, worker_id, sub_cmd, payload):
         from simpler.comm_provider import ProviderReleaseResult, ProviderReleaseStatus, RegionAllocationError
         from simpler.comm_provider_control import (
             DelegatedAllocateReply,
@@ -556,9 +562,8 @@ class _FakeNativeWorker:
             parse_request,
             publish_reply,
         )
-        from simpler.worker import _CTRL_DELEGATED_REGION
 
-        assert int(sub_cmd) == _CTRL_DELEGATED_REGION
+        assert int(sub_cmd) == ControlName.DELEGATED_REGION
         staged = bytearray(payload)
         envelope = parse_request(staged)
         if envelope.operation is DelegatedRegionOperation.DELEGATED_ALLOCATE:
@@ -665,7 +670,7 @@ def region_worker(monkeypatch):
         device_ids=(8, 9),
     ):
         worker = _l3(device_ids=device_ids)
-        worker._config = {**worker._config, "platform": "a2a3sim", "device_ids": list(device_ids)}
+        worker._config = {**worker._config, "platform": "a2a3sim", "device_ids": []}
         calls: list[tuple] = []
         leases: list[_FakeLease] = []
         worker._worker = _FakeNativeWorker(
@@ -977,13 +982,13 @@ def test_materialize_tracks_before_allocate(region_worker, monkeypatch):
     worker, calls, _leases = region_worker()
     seen: list[int] = []
     native = worker._worker
-    original = native.control_payload
+    original = native.remote_resource_control
 
     def observe(*args, **kwargs):
         seen.append(len(worker._region_instance_registry._instances))
         return original(*args, **kwargs)
 
-    native.control_payload = observe
+    native.remote_resource_control = observe
     instance = _materialize_default_region(worker)
     assert seen == [1]
     assert instance.state is RegionInstanceState.LIVE
@@ -1969,7 +1974,7 @@ def test_compatibility_create_does_not_allocate_when_admission_refuses(monkeypat
         raise AssertionError("unadmitted plans must not reach delegated dispatch")
 
     monkeypatch.setattr("simpler.comm_region.validate_single_owner_region_shape", refuse)
-    worker._worker = type("Native", (), {"control_payload": staticmethod(payload)})()
+    worker._worker = type("Native", (), {"remote_resource_control": staticmethod(payload)})()
 
     with pytest.raises(MaterializationRefusal) as excinfo:
         worker._create_worker_chip_region(1, 64, 128)
@@ -1980,7 +1985,7 @@ def test_compatibility_create_does_not_allocate_when_admission_refuses(monkeypat
 
 def test_compatibility_create_uses_projection_result_not_a_fabricated_spec(monkeypatch):
     worker = _l3(device_ids=[8, 9])
-    worker._config = {**worker._config, "platform": "a2a3sim", "device_ids": [8, 9]}
+    worker._config = {**worker._config, "platform": "a2a3sim", "device_ids": []}
     monkeypatch.setattr(worker, "_consume_worker_host_mapped_cleanup_error", lambda _api: None)
     monkeypatch.setattr(
         worker,
@@ -1994,7 +1999,7 @@ def test_compatibility_create_uses_projection_result_not_a_fabricated_spec(monke
     )
     captured: dict[str, Any] = {}
 
-    def payload(_worker_type, worker_id, sub_cmd, staged, _timeout):
+    def payload(worker_id, sub_cmd, staged):
         from simpler.comm_provider_control import (
             DelegatedAllocateReply,
             DelegatedAllocateReplyTag,
@@ -2003,9 +2008,8 @@ def test_compatibility_create_uses_projection_result_not_a_fabricated_spec(monke
             parse_request,
             publish_reply,
         )
-        from simpler.worker import _CTRL_DELEGATED_REGION
 
-        assert int(sub_cmd) == _CTRL_DELEGATED_REGION
+        assert int(sub_cmd) == ControlName.DELEGATED_REGION
         buf = bytearray(staged)
         envelope = parse_request(buf)
         request = envelope.decode_terminal()
@@ -2029,7 +2033,7 @@ def test_compatibility_create_uses_projection_result_not_a_fabricated_spec(monke
             publish_reply(memoryview(buf), committed)
         return bytes(buf)
 
-    worker._worker = type("Native", (), {"control_payload": staticmethod(payload)})()
+    worker._worker = type("Native", (), {"remote_resource_control": staticmethod(payload)})()
     region = worker._create_worker_chip_region(1, 64, 128)
     request = captured["request"]
     assert int(captured["worker_id"]) == 1
@@ -2067,17 +2071,16 @@ class _StoreControlMailbox:
         self._fail_after_allocate = fail_after_allocate
         self._reply_mode = reply_mode
 
-    def control_payload(self, _worker_type, worker_id, sub_cmd, payload, _timeout):
+    def remote_resource_control(self, worker_id, sub_cmd, payload):
         from simpler.comm_provider_control import (
             DelegatedRegionOperation,
             handle_terminal_delegated_region,
             parse_reply,
             parse_request,
         )
-        from simpler.worker import _CTRL_DELEGATED_REGION
 
         del worker_id
-        assert int(sub_cmd) == _CTRL_DELEGATED_REGION
+        assert int(sub_cmd) == ControlName.DELEGATED_REGION
         staged = bytearray(payload)
         envelope = parse_request(staged)
         if envelope.operation is DelegatedRegionOperation.DELEGATED_ALLOCATE:
@@ -2117,7 +2120,7 @@ def _provider_store(worker: Worker, factory, *, worker_id: int = 1):
 
 def _live_control_worker(mailbox, monkeypatch, device_ids=(8, 9), worker=None):
     worker = worker or _l3(device_ids=device_ids)
-    worker._config = {**worker._config, "platform": "a2a3sim", "device_ids": list(device_ids)}
+    worker._config = {**worker._config, "platform": "a2a3sim", "device_ids": []}
     worker._worker = mailbox
     monkeypatch.setattr(worker, "_consume_worker_host_mapped_cleanup_error", lambda _api: None)
     return worker

@@ -23,6 +23,8 @@ from typing import Any, Optional, cast
 from unittest.mock import MagicMock
 
 import pytest
+from _task_interface import _MpiDirectTransportHub
+from mpi_worker_topology import bind_region_ranks
 from simpler import comm_endpoints as ce
 from simpler import comm_region, worker_chip_orch_comm
 from simpler import worker as worker_module
@@ -33,7 +35,7 @@ from simpler.buffer import (
     BufferDescriptor,
     CanonicalIdentity,
     mint_owner_instance_id,
-    wrap_fork_inherited,
+    wrap_process_local_host,
 )
 from simpler.comm_provider import (
     ProviderReleaseResult,
@@ -45,13 +47,10 @@ from simpler.comm_provider import (
     RegionPartLocalView,
 )
 from simpler.orchestrator import Orchestrator
+from simpler.remote_l3_protocol import ControlName
 from simpler.task_interface import DataType
 from simpler.worker import (
-    _IDLE,
-    _OFF_STATE,
     Worker,
-    _buffer_field_addr,
-    _mailbox_store_i32,
 )
 from simpler.worker_chip_orch_comm import (
     NotifyOp,
@@ -217,7 +216,7 @@ class _FakeDirectCWorker:
     def close(self) -> None:
         return None
 
-    def control_payload(self, _worker_type, worker_id, sub_cmd, payload, _timeout):
+    def remote_resource_control(self, worker_id, sub_cmd, payload):
         from simpler.comm_provider_control import (
             DelegatedAllocateReply,
             DelegatedAllocateReplyTag,
@@ -228,9 +227,8 @@ class _FakeDirectCWorker:
             parse_request,
             publish_reply,
         )
-        from simpler.worker import _CTRL_DELEGATED_REGION
 
-        assert int(sub_cmd) == _CTRL_DELEGATED_REGION
+        assert int(sub_cmd) == ControlName.DELEGATED_REGION
         staged = bytearray(payload)
         envelope = parse_request(staged)
         if envelope.operation is DelegatedRegionOperation.DELEGATED_ALLOCATE:
@@ -358,41 +356,33 @@ class _EndpointFailingOrch:
         assert run_id == 1
 
 
-def _make_started_sim_worker() -> tuple[Worker, SharedMemory, _FakeDirectCWorker]:
+def _make_started_sim_worker() -> tuple[Worker, _MpiDirectTransportHub, _FakeDirectCWorker]:
     worker = Worker(level=3, device_ids=[0], platform="a2a3sim", runtime="tensormap_and_ringbuffer")
-    shm = SharedMemory(create=True, size=worker_module.mailbox_size(worker_module._DEFAULT_PIPELINE_DEPTH_REQUEST))
-    assert shm.buf is not None
-    _mailbox_store_i32(_buffer_field_addr(shm.buf, _OFF_STATE), _IDLE)
     fake_c_worker = _FakeDirectCWorker()
     worker._lifecycle = worker_module._Lifecycle.READY
     worker._worker = fake_c_worker
-    worker._next_level_worker_ids = [0]
-    worker._chip_shms = [shm]
-    worker._ensure_local_device_endpoint_identities()
-    fake_c_worker.owner_nonce = worker._device_endpoint_identities[(0, ce.DEVICE_AICPU)][0]
-    return worker, shm, fake_c_worker
+    topology = bind_region_ranks(worker, worker._config["device_ids"])
+    fake_c_worker.owner_nonce = topology.endpoint_owners[1][0]
+    assert worker._mpi_direct_session is not None
+    return worker, worker._mpi_direct_session.hub, fake_c_worker
 
 
-def _make_started_onboard_worker(platform: str = "a2a3") -> tuple[Worker, SharedMemory, _FakeDirectCWorker]:
+def _make_started_onboard_worker(platform: str = "a2a3") -> tuple[Worker, _MpiDirectTransportHub, _FakeDirectCWorker]:
     worker = Worker(level=3, device_ids=[2], platform=platform, runtime="tensormap_and_ringbuffer")
-    shm = SharedMemory(create=True, size=worker_module.mailbox_size(worker_module._DEFAULT_PIPELINE_DEPTH_REQUEST))
-    assert shm.buf is not None
-    _mailbox_store_i32(_buffer_field_addr(shm.buf, _OFF_STATE), _IDLE)
     fake_c_worker = _FakeDirectCWorker(
         access_profile=_ACCESS_ONBOARD_VMM,
         device_id=2,
     )
     worker._lifecycle = worker_module._Lifecycle.READY
     worker._worker = fake_c_worker
-    worker._next_level_worker_ids = [0]
-    worker._chip_shms = [shm]
-    worker._ensure_local_device_endpoint_identities()
-    fake_c_worker.owner_nonce = worker._device_endpoint_identities[(0, ce.DEVICE_AICPU)][0]
-    return worker, shm, fake_c_worker
+    topology = bind_region_ranks(worker, worker._config["device_ids"])
+    fake_c_worker.owner_nonce = topology.endpoint_owners[1][0]
+    assert worker._mpi_direct_session is not None
+    return worker, worker._mpi_direct_session.hub, fake_c_worker
 
 
 def test_sim_direct_region_uses_lifecycle_control_and_worker_host_metadata(monkeypatch):
-    worker, shm, fake_c_worker = _make_started_sim_worker()
+    worker, hub, fake_c_worker = _make_started_sim_worker()
     calls: list[tuple] = []
     try:
         monkeypatch.setattr(
@@ -422,7 +412,7 @@ def test_sim_direct_region_uses_lifecycle_control_and_worker_host_metadata(monke
         )
 
         region = worker._create_worker_chip_region(0, 64, 128)
-        payload = wrap_fork_inherited(0x1234_0000, 16, mint_owner_instance_id(), 1, "L3")
+        payload = wrap_process_local_host(0x1234_0000, 16, mint_owner_instance_id(), 1, "L3")
         with worker._control_reservation("test_sim_direct_region"):
             region.payload_write(0, payload, nbytes=8)
             region.payload_read(8, payload, nbytes=8)
@@ -446,12 +436,11 @@ def test_sim_direct_region_uses_lifecycle_control_and_worker_host_metadata(monke
         assert result == SignalTestResult(matched=True, observed=7)
     finally:
         worker._close_worker_chip_orch_comm()
-        shm.close()
-        shm.unlink()
+        hub.close()
 
 
 def test_onboard_direct_region_imports_vmm_shareable_handle_and_uses_worker_host_metadata(monkeypatch):
-    worker, shm, fake_c_worker = _make_started_onboard_worker()
+    worker, hub, fake_c_worker = _make_started_onboard_worker()
     calls: list[tuple] = []
     try:
         monkeypatch.setattr(
@@ -482,12 +471,11 @@ def test_onboard_direct_region_imports_vmm_shareable_handle_and_uses_worker_host
         assert calls[2] == ("notify", 123, 64, 9, int(NotifyOp.Set))
     finally:
         worker._close_worker_chip_orch_comm()
-        shm.close()
-        shm.unlink()
+        hub.close()
 
 
 def test_sim_direct_create_sends_projected_vmm_window_spec(monkeypatch):
-    worker, shm, fake_c_worker = _make_started_sim_worker()
+    worker, hub, fake_c_worker = _make_started_sim_worker()
     try:
         monkeypatch.setattr(
             worker_module,
@@ -506,12 +494,11 @@ def test_sim_direct_create_sends_projected_vmm_window_spec(monkeypatch):
         assert region.region_id == 1
     finally:
         worker._close_worker_chip_orch_comm()
-        shm.close()
-        shm.unlink()
+        hub.close()
 
 
 def test_sim_direct_create_import_failure_rolls_back_l2_host_region(monkeypatch):
-    worker, shm, fake_c_worker = _make_started_sim_worker()
+    worker, hub, fake_c_worker = _make_started_sim_worker()
     try:
         monkeypatch.setattr(
             worker_module,
@@ -528,12 +515,11 @@ def test_sim_direct_create_import_failure_rolls_back_l2_host_region(monkeypatch)
         assert worker._delegated_session_fatal is None
     finally:
         worker._close_worker_chip_orch_comm()
-        shm.close()
-        shm.unlink()
+        hub.close()
 
 
 def test_direct_create_decode_failure_rolls_back_l2_host_region():
-    worker, shm, fake_c_worker = _make_started_sim_worker()
+    worker, hub, fake_c_worker = _make_started_sim_worker()
     fake_c_worker.access_profile = _ACCESS_ONBOARD_VMM
     try:
         with pytest.raises(RuntimeError, match="committed actual backend is not the legal lowering"):
@@ -544,8 +530,7 @@ def test_direct_create_decode_failure_rolls_back_l2_host_region():
         assert worker._delegated_session_fatal is not None
     finally:
         worker._close_worker_chip_orch_comm()
-        shm.close()
-        shm.unlink()
+        hub.close()
 
 
 @pytest.mark.parametrize(
@@ -568,7 +553,7 @@ def test_direct_create_decode_failure_rolls_back_l2_host_region():
     ],
 )
 def test_direct_create_validation_failure_rolls_back_l2_host_region(reply_updates, exc_type, match, released_id):
-    worker, shm, fake_c_worker = _make_started_sim_worker()
+    worker, hub, fake_c_worker = _make_started_sim_worker()
     for name, value in reply_updates.items():
         setattr(fake_c_worker, name, value)
     try:
@@ -580,12 +565,11 @@ def test_direct_create_validation_failure_rolls_back_l2_host_region(reply_update
         assert worker._delegated_session_fatal is not None
     finally:
         worker._close_worker_chip_orch_comm()
-        shm.close()
-        shm.unlink()
+        hub.close()
 
 
 def test_onboard_direct_mapping_bytes_cover_each_independent_part(monkeypatch):
-    worker, shm, fake_c_worker = _make_started_onboard_worker()
+    worker, hub, fake_c_worker = _make_started_onboard_worker()
     fake_c_worker.mapping_bytes = 191
     calls: list[tuple] = []
     try:
@@ -606,12 +590,11 @@ def test_onboard_direct_mapping_bytes_cover_each_independent_part(monkeypatch):
         assert int(region._instance._counter_attachment.native_lease) == 123
     finally:
         worker._close_worker_chip_orch_comm()
-        shm.close()
-        shm.unlink()
+        hub.close()
 
 
 def test_onboard_direct_mapping_allows_granularity_aligned_mapping(monkeypatch):
-    worker, shm, fake_c_worker = _make_started_onboard_worker()
+    worker, hub, fake_c_worker = _make_started_onboard_worker()
     fake_c_worker.mapping_bytes = 65536
     calls: list[tuple] = []
     try:
@@ -632,12 +615,11 @@ def test_onboard_direct_mapping_allows_granularity_aligned_mapping(monkeypatch):
         assert int(region._instance._counter_attachment.native_lease) == 123
     finally:
         worker._close_worker_chip_orch_comm()
-        shm.close()
-        shm.unlink()
+        hub.close()
 
 
 def test_direct_region_create_rolls_back_when_compat_wrapper_fails(monkeypatch):
-    worker, shm, fake_c_worker = _make_started_sim_worker()
+    worker, hub, fake_c_worker = _make_started_sim_worker()
     resources = worker_module._RunResources()
     worker._building_run_resources = resources
     close_calls: list[int] = []
@@ -664,12 +646,11 @@ def test_direct_region_create_rolls_back_when_compat_wrapper_fails(monkeypatch):
     finally:
         worker._building_run_resources = None
         worker._close_worker_chip_orch_comm()
-        shm.close()
-        shm.unlink()
+        hub.close()
 
 
 def test_direct_region_create_mapping_rollback_failure_poisons_worker(monkeypatch):
-    worker, shm, fake_c_worker = _make_started_sim_worker()
+    worker, hub, fake_c_worker = _make_started_sim_worker()
     monkeypatch.setattr(worker_module, "_worker_host_mapped_region_import_sim", lambda _token, _size, _owner_token: 55)
     monkeypatch.setattr(
         comm_region,
@@ -693,12 +674,11 @@ def test_direct_region_create_mapping_rollback_failure_poisons_worker(monkeypatc
             worker._require_no_ordered_cleanup_failure("submit")
     finally:
         worker._close_worker_chip_orch_comm()
-        shm.close()
-        shm.unlink()
+        hub.close()
 
 
 def test_unadopted_native_mapping_cleanup_failure_poisons_worker(monkeypatch):
-    worker, shm, fake_c_worker = _make_started_sim_worker()
+    worker, hub, fake_c_worker = _make_started_sim_worker()
     cleanup_errors = iter(("", "native owner cleanup failed"))
     consumed_owner_tokens: list[str] = []
     acknowledgements: list[tuple[str, str]] = []
@@ -732,12 +712,11 @@ def test_unadopted_native_mapping_cleanup_failure_poisons_worker(monkeypatch):
             worker._require_no_ordered_cleanup_failure("submit")
     finally:
         worker._close_worker_chip_orch_comm()
-        shm.close()
-        shm.unlink()
+        hub.close()
 
 
 def test_interrupted_cleanup_ack_happens_after_region_rollback(monkeypatch):
-    worker, shm, fake_c_worker = _make_started_sim_worker()
+    worker, hub, fake_c_worker = _make_started_sim_worker()
     cleanup_errors = iter(("", "native owner cleanup failed"))
     ack_interrupt = KeyboardInterrupt("interrupted cleanup acknowledgement")
 
@@ -768,8 +747,7 @@ def test_interrupted_cleanup_ack_happens_after_region_rollback(monkeypatch):
         assert worker._worker_host_mapped_cleanup_error is not None
     finally:
         worker._close_worker_chip_orch_comm()
-        shm.close()
-        shm.unlink()
+        hub.close()
 
 
 def test_deferred_native_cleanup_error_only_poisons_owning_worker_on_admission(monkeypatch):
@@ -1002,7 +980,7 @@ def test_late_cleanup_error_after_successful_close_replays_stably(monkeypatch):
 
 
 def test_close_replay_does_not_double_release_worker_chip_region_after_mapping_close_failure(monkeypatch):
-    worker, shm, fake_c_worker = _make_started_sim_worker()
+    worker, hub, fake_c_worker = _make_started_sim_worker()
     worker._init_owner_thread = threading.current_thread()
     handles = iter((77, 78))
     monkeypatch.setattr(
@@ -1038,8 +1016,7 @@ def test_close_replay_does_not_double_release_worker_chip_region_after_mapping_c
         assert fake_c_worker.release_calls == [(0, 1)]
     finally:
         with contextlib.suppress(FileNotFoundError):
-            shm.close()
-            shm.unlink()
+            hub.close()
 
 
 def test_concurrent_close_publishes_joiner_cleanup_error_to_every_caller(monkeypatch):
@@ -1665,7 +1642,7 @@ def test_worker_host_mapped_concurrent_closes_wait_for_in_flight_counter_wait():
 
 
 def test_sim_direct_transfer_failure_poisons_only_region(monkeypatch):
-    worker, shm, _fake_c_worker = _make_started_sim_worker()
+    worker, hub, _fake_c_worker = _make_started_sim_worker()
     try:
         monkeypatch.setattr(
             worker_module, "_worker_host_mapped_region_import_sim", lambda _token, _size, _owner_token: 55
@@ -1677,7 +1654,7 @@ def test_sim_direct_transfer_failure_poisons_only_region(monkeypatch):
         )
 
         region = worker._create_worker_chip_region(0, 64, 128)
-        payload = wrap_fork_inherited(0x1234_0000, 16, mint_owner_instance_id(), 1, "L3")
+        payload = wrap_process_local_host(0x1234_0000, 16, mint_owner_instance_id(), 1, "L3")
         with worker._control_reservation("test_sim_direct_transfer_failure"):
             with pytest.raises(RuntimeError, match="copy failed"):
                 region.payload_write(0, payload, nbytes=8)
@@ -1685,12 +1662,11 @@ def test_sim_direct_transfer_failure_poisons_only_region(monkeypatch):
             region.descriptor_scalars()
     finally:
         worker._close_worker_chip_orch_comm()
-        shm.close()
-        shm.unlink()
+        hub.close()
 
 
 def test_sim_direct_counter_failure_poisons_only_region(monkeypatch):
-    worker, shm, _fake_c_worker = _make_started_sim_worker()
+    worker, hub, _fake_c_worker = _make_started_sim_worker()
     try:
         monkeypatch.setattr(
             worker_module, "_worker_host_mapped_region_import_sim", lambda _token, _size, _owner_token: 55
@@ -1709,25 +1685,24 @@ def test_sim_direct_counter_failure_poisons_only_region(monkeypatch):
             region.descriptor_scalars()
     finally:
         worker._close_worker_chip_orch_comm()
-        shm.close()
-        shm.unlink()
+        hub.close()
 
 
 def test_sim_direct_cleanup_closes_worker_host_mapping_before_l2_host_release(monkeypatch):
-    worker, shm, fake_c_worker = _make_started_sim_worker()
+    worker, hub, fake_c_worker = _make_started_sim_worker()
     events: list[tuple[str, int]] = []
-    original_payload = fake_c_worker.control_payload
+    original_payload = fake_c_worker.remote_resource_control
 
-    def payload(worker_type, worker_id, sub_cmd, request, timeout):
+    def payload(worker_id, sub_cmd, request):
         from simpler.comm_provider_control import DelegatedRegionOperation, parse_request
 
         envelope = parse_request(request)
         if envelope.operation is DelegatedRegionOperation.DELEGATED_RELEASE:
             events.append(("release", int(getattr(fake_c_worker, "_last_resource_id", 1))))
-        return original_payload(worker_type, worker_id, sub_cmd, request, timeout)
+        return original_payload(worker_id, sub_cmd, request)
 
     try:
-        fake_c_worker.control_payload = payload
+        fake_c_worker.remote_resource_control = payload
         monkeypatch.setattr(
             worker_module, "_worker_host_mapped_region_import_sim", lambda _token, _size, _owner_token: 77
         )
@@ -1747,12 +1722,11 @@ def test_sim_direct_cleanup_closes_worker_host_mapping_before_l2_host_release(mo
         assert region._instance._close_attempted
     finally:
         worker._close_worker_chip_orch_comm()
-        shm.close()
-        shm.unlink()
+        hub.close()
 
 
 def test_compat_wrapper_expires_after_run_cleanup(monkeypatch):
-    worker, shm, fake_c_worker = _make_started_sim_worker()
+    worker, hub, fake_c_worker = _make_started_sim_worker()
     resources = worker_module._RunResources()
     worker._building_run_resources = resources
     try:
@@ -1771,12 +1745,11 @@ def test_compat_wrapper_expires_after_run_cleanup(monkeypatch):
     finally:
         worker._building_run_resources = None
         worker._close_worker_chip_orch_comm()
-        shm.close()
-        shm.unlink()
+        hub.close()
 
 
 def test_compat_free_is_logical_and_keeps_region_instance_live(monkeypatch):
-    worker, shm, fake_c_worker = _make_started_sim_worker()
+    worker, hub, fake_c_worker = _make_started_sim_worker()
     try:
         monkeypatch.setattr(
             worker_module, "_worker_host_mapped_region_import_sim", lambda _token, _size, _owner_token: 55
@@ -1793,12 +1766,11 @@ def test_compat_free_is_logical_and_keeps_region_instance_live(monkeypatch):
         assert worker._region_instance_registry._instances[id(instance)] is instance
     finally:
         worker._close_worker_chip_orch_comm()
-        shm.close()
-        shm.unlink()
+        hub.close()
 
 
 def test_compat_descriptor_uses_independent_local_views_and_bumped_magic(monkeypatch):
-    worker, shm, fake_c_worker = _make_started_sim_worker()
+    worker, hub, fake_c_worker = _make_started_sim_worker()
     fake_c_worker.payload_base = 0x1000
     fake_c_worker.counter_base = 0x9000
     try:
@@ -1820,12 +1792,11 @@ def test_compat_descriptor_uses_independent_local_views_and_bumped_magic(monkeyp
         assert region._instance._payload_part is not region._instance._counter_part
     finally:
         worker._close_worker_chip_orch_comm()
-        shm.close()
-        shm.unlink()
+        hub.close()
 
 
 def test_public_create_worker_chip_region_uses_admitted_w2_plan_and_two_imports(monkeypatch):
-    worker, shm, fake_c_worker = _make_started_sim_worker()
+    worker, hub, fake_c_worker = _make_started_sim_worker()
     imports: list[tuple[str, int]] = []
     monkeypatch.setattr(
         worker_module,
@@ -1862,25 +1833,31 @@ def test_public_create_worker_chip_region_uses_admitted_w2_plan_and_two_imports(
         assert worker._region_instance_registry._instances == {}
     finally:
         worker._close_worker_chip_orch_comm()
-        shm.close()
-        shm.unlink()
+        hub.close()
 
 
 @pytest.mark.parametrize("platform", ["a2a3sim", "a5sim"])
-def test_sim_worker_region_payload_roundtrip(platform):
+def test_sim_worker_region_payload_roundtrip(platform, request):
     try:
         RuntimeBuilder(platform=platform).get_binaries("tensormap_and_ringbuffer")
     except FileNotFoundError as e:
         pytest.skip(f"{platform} runtime binaries unavailable: {e}")
 
-    worker = Worker(
-        level=3,
-        device_ids=[0],
-        platform=platform,
-        runtime="tensormap_and_ringbuffer",
-        num_sub_workers=0,
-    )
-    worker.init()
+    if not Worker._in_mpi_application():
+        from simpler.mpi_direct_supervisor import run_supervisor
+        from simpler.mpi_direct_topology import MpiDirectTopology
+
+        assert (
+            run_supervisor(
+                MpiDirectTopology.local(platform, device_ids=[0]),
+                "pytest:console_main",
+                controller_entry="app",
+                app_args=("-q", request.node.nodeid, "--resource-child"),
+            )
+            == 0
+        )
+        return
+    worker = Worker.current()
     try:
 
         def orch(orch_handle, _args, _cfg):
@@ -1902,20 +1879,27 @@ def test_sim_worker_region_payload_roundtrip(platform):
 
 
 @pytest.mark.parametrize("platform", ["a2a3sim", "a5sim"])
-def test_sim_worker_counter_wait_timeout_does_not_poison_region_and_free_is_idempotent(platform):
+def test_sim_worker_counter_wait_timeout_does_not_poison_region_and_free_is_idempotent(platform, request):
     try:
         RuntimeBuilder(platform=platform).get_binaries("tensormap_and_ringbuffer")
     except FileNotFoundError as e:
         pytest.skip(f"{platform} runtime binaries unavailable: {e}")
 
-    worker = Worker(
-        level=3,
-        device_ids=[0],
-        platform=platform,
-        runtime="tensormap_and_ringbuffer",
-        num_sub_workers=0,
-    )
-    worker.init()
+    if not Worker._in_mpi_application():
+        from simpler.mpi_direct_supervisor import run_supervisor
+        from simpler.mpi_direct_topology import MpiDirectTopology
+
+        assert (
+            run_supervisor(
+                MpiDirectTopology.local(platform, device_ids=[0]),
+                "pytest:console_main",
+                controller_entry="app",
+                app_args=("-q", request.node.nodeid, "--resource-child"),
+            )
+            == 0
+        )
+        return
+    worker = Worker.current()
     try:
 
         def orch(orch_handle, _args, _cfg):
@@ -1938,7 +1922,7 @@ def _assert_posix_import_covers_logical(pair, *, payload_bytes: int, counter_byt
 
 @pytest.mark.filterwarnings("error::pytest.PytestUnraisableExceptionWarning")
 @pytest.mark.parametrize("platform", ["a2a3sim", "a5sim"])
-def test_sim_public_api_two_shm_objects_and_two_consecutive_lifecycles(platform, monkeypatch):
+def test_sim_public_api_two_shm_objects_and_two_consecutive_lifecycles(platform, monkeypatch, request):
     try:
         RuntimeBuilder(platform=platform).get_binaries("tensormap_and_ringbuffer")
     except FileNotFoundError as e:
@@ -1953,14 +1937,21 @@ def test_sim_public_api_two_shm_objects_and_two_consecutive_lifecycles(platform,
 
     monkeypatch.setattr(worker_module, "_worker_host_mapped_region_import_sim", spy_import)
 
-    worker = Worker(
-        level=3,
-        device_ids=[0],
-        platform=platform,
-        runtime="tensormap_and_ringbuffer",
-        num_sub_workers=0,
-    )
-    worker.init()
+    if not Worker._in_mpi_application():
+        from simpler.mpi_direct_supervisor import run_supervisor
+        from simpler.mpi_direct_topology import MpiDirectTopology
+
+        assert (
+            run_supervisor(
+                MpiDirectTopology.local(platform, device_ids=[0]),
+                "pytest:console_main",
+                controller_entry="app",
+                app_args=("-q", request.node.nodeid, "--resource-child"),
+            )
+            == 0
+        )
+        return
+    worker = Worker.current()
     leftover_names: list[str] = []
     try:
 

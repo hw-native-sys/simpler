@@ -17,11 +17,13 @@ import signal
 import struct
 import subprocess
 import sys
+import tempfile
 import threading
-import time
 import uuid
+import xml.etree.ElementTree as ET
 from contextlib import contextmanager, nullcontext
 from dataclasses import replace
+from functools import wraps
 from multiprocessing import shared_memory
 from pathlib import Path
 from types import SimpleNamespace
@@ -111,79 +113,43 @@ def test_rejected_collective_keeps_sim_invalid_args_contract(rejected_collective
         rejected_collective_scene._assert_rejected_domain_error("run failed with code 507018", "a2a3sim", {})
 
 
-@pytest.mark.timeout(10)
-def test_rejected_collective_reads_the_inherited_native_process_sink(
-    rejected_collective_scene, drain_host_log, tmp_path
-):
-    from _task_interface import _host_log_directory  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
-    from simpler.task_interface import _native_emit_host_log  # noqa: PLC0415
+def _emit_rank_log():
+    from _task_interface import _host_log_directory  # noqa: PLC0415
+    from simpler.task_interface import _flush_host_log_or_warn, _native_emit_host_log  # noqa: PLC0415
 
-    directory = Path(_host_log_directory())
-    read_fd, write_fd = os.pipe()
-    worker_mod._initialize_host_log(defer_writer=True)
-    try:
-        pid = os.fork()
-    except BaseException:
-        os.close(read_fd)
-        os.close(write_fd)
-        worker_mod._start_host_log_writer()
-        raise
-    if pid == 0:
-        os.close(write_fd)
-        try:
-            assert os.read(read_fd, 1) == b"1"
-            assert Path(_host_log_directory()) == directory
-            worker_mod._start_host_log_writer()
-            assert _native_emit_host_log(40, "collective_sink_control", "owned child host-log record")
-            worker_mod._exit_after_host_log_flush(0)
-        except BaseException:
-            os._exit(1)
-    os.close(read_fd)
-    source = directory / f"host.{pid}.log"
-    offset = source.stat().st_size if source.exists() else 0
-    reaped = False
-    poll = threading.Event()
-    try:
-        os.write(write_fd, b"1")
-        deadline = time.monotonic() + 5.0
-        while time.monotonic() < deadline:
-            found, status = os.waitpid(pid, os.WNOHANG)
-            if found == pid:
-                reaped = True
-                assert os.waitstatus_to_exitcode(status) == 0
-                break
-            poll.wait(0.001)
-        assert reaped, "native host-log child did not exit"
-    finally:
-        os.close(write_fd)
-        if not reaped:
-            os.kill(pid, signal.SIGKILL)
-            os.waitpid(pid, 0)
-        worker_mod._start_host_log_writer()
-    captured = rejected_collective_scene._copy_rejected_rank_logs({3: (pid, source, offset)}, tmp_path / "owned")
+    Worker.current()
+    source = Path(_host_log_directory()) / f"host.{os.getpid()}.log"
+    offset = source.stat().st_size if source.is_file() else 0
+    assert _native_emit_host_log(40, "collective_sink_control", "owned child host-log record")
+    _flush_host_log_or_warn("collective test")
+    Path(sys.argv[1]).write_text(f"{os.getpid()}\n{source}\n{offset}")
+
+
+def test_rejected_collective_reads_the_rank_native_process_sink(rejected_collective_scene, tmp_path, drain_host_log):
+    from simpler.mpi_direct_supervisor import run_supervisor  # noqa: PLC0415
+    from simpler.mpi_direct_topology import MpiDirectTopology  # noqa: PLC0415
+
+    marker = tmp_path / "rank-marker"
+    topology = MpiDirectTopology.local("a2a3sim", device_ids=[])
+    assert (
+        run_supervisor(
+            topology, "tests.ut.py.test_comm_domain:_emit_rank_log", controller_entry="app", app_args=(str(marker),)
+        )
+        == 0
+    )
+    pid, source, offset = marker.read_text().splitlines()
+    captured = rejected_collective_scene._copy_rejected_rank_logs(
+        {3: (int(pid), Path(source), int(offset))}, tmp_path / "owned"
+    )
     assert "[ERROR] collective_sink_control: owned child host-log record" in captured[3]["text"]
 
 
 @contextmanager
 def _domain_worker(level):
-    child = Worker(
-        level=3,
-        platform="a2a3sim",
-        runtime="tensormap_and_ringbuffer",
-        device_ids=[0, 1],
-        num_sub_workers=0,
-        comm_profile="sim",
-        global_device_ranks=[10, 20],
-    )
-    worker = child
-    members = [1, 0]
+    worker = Worker.current()
+    assert worker.level == (3 if level == "external-l3" else level)
+    members = [(0, 1), (0, 0)] if level == 4 else [1, 0]
     try:
-        if level == 4:
-            worker = Worker(level=4, num_sub_workers=0)
-            node = worker.add_worker(child)
-            members = [(node, 1), (node, 0)]
-        deadline = time.monotonic() + 10 if level == "external-l3" else None
-        worker.init(_startup_deadline=deadline)
         yield worker, members
     finally:
         if getattr(worker, "_expected_domain_debt", False):
@@ -192,10 +158,75 @@ def _domain_worker(level):
             worker.close()
 
 
+def _domain_job(level, nodeid):
+    from simpler.mpi_direct_supervisor import run_supervisor  # noqa: PLC0415
+    from simpler.mpi_direct_topology import MpiDirectTopology  # noqa: PLC0415
+
+    level = 3 if level == "external-l3" else level
+    parent = int(level == 4)
+    ranks: list[dict[str, Any]] = (
+        [dict(rank=1, level=3, worker_id=0, host="localhost", platform="a2a3sim")] if parent else []
+    )
+    for i, global_rank in enumerate((10, 20)):
+        ranks.append(
+            dict(
+                rank=len(ranks) + 1,
+                parent_rank=parent,
+                level=2,
+                worker_id=i,
+                host="localhost",
+                platform="a2a3sim",
+                device_ids=[i],
+                global_device_ranks=[global_rank],
+            )
+        )
+    topology = MpiDirectTopology.from_dict(
+        dict(controller_level=level, controller_host="localhost", controller_platform="a2a3sim", executor_ranks=ranks)
+    )
+    reports = {}
+    with tempfile.TemporaryDirectory() as directory:
+        xml = Path(directory) / "case.xml"
+        status = run_supervisor(
+            topology,
+            "pytest:console_main",
+            controller_entry="app",
+            app_args=("-q", "--tb=short", f"--junitxml={xml}", nodeid),
+            cleanup_reports=reports,
+        )
+        (case,) = ET.parse(xml).findall(".//testcase")
+        assert case.find("error") is None and case.find("failure") is None
+        if (skipped := case.find("skipped")) is not None:
+            pytest.skip(skipped.get("message", ""))
+        if status:
+            assert reports[0].cleanup == "failed" and any("unconfirmed" in e for e in reports[0].failures)
+            assert any(key.get("name") == "expected_domain_debt" for key in case.findall(".//property"))
+        else:
+            assert all(report.cleanup == "succeeded" for report in reports.values())
+        assert len(reports) == topology.world_size
+
+
+def domain_rank_test(test):
+    """Run the selected pytest case, including its monkeypatches, on the actual MPI controller."""
+
+    @wraps(test)
+    def run(**kwargs):
+        state = kwargs["domain_worker"]
+        if isinstance(state, pytest.FixtureRequest):
+            return _domain_job(state.param, state.node.nodeid)
+        return test(**kwargs)
+
+    return run
+
+
 @pytest.fixture(params=[3, 4])
 def domain_worker(request):
+    if not Worker._in_mpi_application():
+        yield request
+        return
     with _domain_worker(request.param) as state:
         yield state
+        if getattr(state[0], "_expected_domain_debt", False):
+            request.node.user_properties.append(("expected_domain_debt", "true"))
 
 
 def _request(members, **changes) -> dict[str, Any]:
@@ -215,8 +246,7 @@ def _close_with_domain_debt(worker):
     with pytest.raises(RuntimeError, match="unconfirmed"):
         worker.close()
     assert not worker._cleanup_journal.empty and worker._worker is None
-    assert not worker._chip_pids and not worker._next_level_pids
-    assert not worker._chip_shms and not worker._next_level_shms
+    assert not worker._named_heap_backings
 
 
 def _retained(worker, members):
@@ -225,6 +255,7 @@ def _retained(worker, members):
     return saved[0]
 
 
+@domain_rank_test
 def test_explicit_empty_workspace_selection_round_trips_to_chip(domain_worker):
     worker, members = domain_worker
     saved = []
@@ -244,8 +275,10 @@ def _tensor_args(domain):
 
 
 def _authorize(worker, args, target):
-    worker._prepare_buffer_references(args, None, target)
+    from simpler.task_interface import _empty_remote_sidecar_for  # noqa: PLC0415
+
     worker._child_prov_check_dispatch_locked(args, target, api="test")
+    return worker._prepare_buffer_references(args, _empty_remote_sidecar_for(args), target)
 
 
 @contextmanager
@@ -274,6 +307,7 @@ def _race(first, second, entered, resume):
 
 
 @pytest.mark.parametrize("sizes", [(4,), (64, 16), (80, 64), (4096, 4096, 16, 16, 16)])
+@domain_rank_test
 def test_unaligned_buffer_sizes_are_rejected_before_allocation(domain_worker, monkeypatch, sizes):
     worker, members = domain_worker
     specs = [CommBufferSpec(f"buffer_{i}", "uint8", size, size) for i, size in enumerate(sizes)]
@@ -294,6 +328,7 @@ def test_unaligned_buffer_sizes_are_rejected_before_allocation(domain_worker, mo
     worker.run(build)
 
 
+@domain_rank_test
 def test_unaligned_window_size_is_rejected_before_allocation(domain_worker, monkeypatch):
     worker, members = domain_worker
 
@@ -312,6 +347,7 @@ def test_unaligned_window_size_is_rejected_before_allocation(domain_worker, monk
     worker.run(build)
 
 
+@domain_rank_test
 def test_caller_padded_buffers_keep_exact_offsets_and_logical_sizes(domain_worker):
     worker, members = domain_worker
     specs = [
@@ -330,8 +366,8 @@ def test_caller_padded_buffers_keep_exact_offsets_and_logical_sizes(domain_worke
                 if worker.level == 3:
                     for rank in range(len(members)):
                         context = domain.local_context(rank)
-                        assert context.buffers[name].base == context.local_window_base + offset
-                        assert context.buffers[name].base % 64 == 0
+                        assert context.local_window_base is None
+                        assert context.buffers[name].nbytes == nbytes
                         assert context.actual_window_size == 256
             orch.copy_to_domain(domain, 0, b"x" * 80, buffer="payload")
             assert orch.copy_from_domain(domain, 0, 80, buffer="payload") == b"x" * 80
@@ -341,6 +377,7 @@ def test_caller_padded_buffers_keep_exact_offsets_and_logical_sizes(domain_worke
     worker.run(build)
 
 
+@domain_rank_test
 def test_reuse_snapshot_data_and_second_run_release(domain_worker):
     worker, members = domain_worker
     request = _request(members)
@@ -390,6 +427,7 @@ def test_reuse_snapshot_data_and_second_run_release(domain_worker):
     handle.release()
 
 
+@domain_rank_test
 def test_configuration_conflicts_have_no_device_effect(domain_worker, monkeypatch):
     worker, members = domain_worker
     request = _request(members)
@@ -414,9 +452,13 @@ def test_configuration_conflicts_have_no_device_effect(domain_worker, monkeypatc
         for mutation in mutations:
             with pytest.raises(ValueError, match="configuration differs"):
                 orch.get_or_allocate_domain(**dict(request, **mutation))
-        child = worker if worker.level == 3 else worker._next_level_workers[0]
+        session = worker._mpi_direct_session
+        changed = tuple(
+            replace(spec, global_device_ranks=(spec.global_device_ranks[0] + 20,)) if spec.level == 2 else spec
+            for spec in session.topology.executors
+        )
         with monkeypatch.context() as patch:
-            patch.setitem(child._config, "global_device_ranks", [30, 40])
+            patch.setattr(session, "topology", replace(session.topology, executors=changed))
             with pytest.raises(ValueError, match="topology"):
                 orch.get_or_allocate_domain(**request)
         assert worker._next_alloc_id == allocated
@@ -426,6 +468,7 @@ def test_configuration_conflicts_have_no_device_effect(domain_worker, monkeypatc
     worker.run(build)
 
 
+@domain_rank_test
 def test_release_rebuild_does_not_remove_replacement(domain_worker):
     worker, members = domain_worker
     saved = []
@@ -455,6 +498,7 @@ def test_release_rebuild_does_not_remove_replacement(domain_worker):
     assert new.freed
 
 
+@domain_rank_test
 def test_context_exit_and_worker_close(domain_worker):
     worker, members = domain_worker
     saved = []
@@ -475,6 +519,7 @@ def test_context_exit_and_worker_close(domain_worker):
     assert saved[1].released and saved[1].freed
 
 
+@domain_rank_test
 def test_missing_lookup(domain_worker):
     worker, members = domain_worker
 
@@ -486,10 +531,11 @@ def test_missing_lookup(domain_worker):
     worker.run(build)
 
 
-def test_post_allocation_failure_does_not_publish_an_incomplete_handle(monkeypatch):
-    worker = Worker(level=3, platform="a2a3sim", runtime="tensormap_and_ringbuffer", device_ids=[0], num_sub_workers=0)
+@pytest.mark.parametrize("domain_worker", [3], indirect=True)
+@domain_rank_test
+def test_post_allocation_failure_does_not_publish_an_incomplete_handle(monkeypatch, domain_worker):
+    worker, _members = domain_worker
     try:
-        worker.init()
 
         def fail_metadata(*_args):
             raise RuntimeError("metadata assembly failed")
@@ -509,47 +555,67 @@ def test_post_allocation_failure_does_not_publish_an_incomplete_handle(monkeypat
         worker.close()
 
 
+def _chip_domain_request(worker, chip, payload):
+    assert payload[:8] == worker._owner_instance_id
+    raw = payload[8:]
+    allocation, count, rank, size, nbuf = worker_mod._DOMAIN_REQ_HEADER.unpack_from(raw)
+    header = worker_mod._DOMAIN_REQ_HEADER.size
+    sizes = struct.unpack_from(f"<{nbuf}Q", raw, header)
+    if not nbuf:
+        assert len(raw) == header  # Release uses the original dense rank and no slice table.
+        return allocation, rank, size, sizes, None
+    members_at = header + 8 * nbuf
+    members = struct.unpack_from(f"<{count}I", raw, members_at)
+    assert 0 <= rank < count and members[rank] == chip
+    name_at = members_at + 4 * count
+    name = worker_mod._read_shm_name(raw, name_at) if len(raw) > name_at else None
+    return allocation, rank, size, sizes, name
+
+
+def _chip_domain_owned(worker, chip, allocation, size, sizes):
+    from simpler.global_comm_domain import encode_domain_buffer_refs  # noqa: PLC0415
+    from simpler.remote_l3_protocol import encode_chip_domain_outcome  # noqa: PLC0415
+
+    target = next(spec for spec in worker._mpi_direct_worker_specs if spec.worker_id == chip)
+    owner = worker._mpi_direct_session.topology.endpoint_owners[target.rank][0]
+    records = []
+    for index, nbytes in enumerate(sizes):
+        ref_id = (allocation << 16) + index + 1
+        leaf_buffer = wrap_vmm_window(0x100000 + index * 4096, nbytes, owner, ref_id)
+        records.append((buffer_reference(leaf_buffer).to_descriptor(), ref_id, 1))
+    return encode_chip_domain_outcome(1, size, "", encode_domain_buffer_refs(records))
+
+
 def test_failed_creation_stays_cleanup_owned_without_becoming_public(monkeypatch):
-    worker = Worker(level=3, device_ids=[0], num_sub_workers=0)
+    from tests.ut.py.mpi_worker_topology import bind_region_ranks  # noqa: PLC0415
+
+    worker = Worker(level=3, num_sub_workers=0)
+    bind_region_ranks(worker, [0])
     worker._worker = SimpleNamespace()
     worker._lifecycle = worker_mod._Lifecycle.READY
     resources = worker_mod._RunResources()
     worker._building_run_resources = resources
-    released = []
-    failed = []
-    first = True
+    released, failed = [], []
 
-    def in_memory_shms(_count, action, **kwargs):
-        owner = SimpleNamespace(create=lambda size: SimpleNamespace(buf=bytearray(size)))
-        result = action(owner)
-        if kwargs.get("after_success"):
-            kwargs["after_success"]()
-        return result
-
-    def dispatch(**kwargs):
-        nonlocal first
-        if kwargs["op"] == "release":
-            released.append(kwargs["allocation_id"])
-            return
-        request = kwargs["request_shms"][0].buf
-        count = worker_mod._DOMAIN_REQ_HEADER.unpack_from(request)[4]
-        reply = kwargs["reply_shms"][0].buf
-        worker_mod._DOMAIN_REPLY_HEADER.pack_into(reply, 0, 1, 0xC0, 0x1000, 8192, count + 1 if first else count)
-        if first:
-            first = False
+    def reply(chip, control, payload):
+        allocation, _, _, sizes, _ = _chip_domain_request(worker, chip, payload)
+        if control == worker_mod.ControlName.RELEASE_CHIP_DOMAIN:
+            released.append(allocation)
+            return b""
+        assert control == worker_mod.ControlName.ALLOC_CHIP_DOMAIN
+        if not failed:
             failed.append(worker._live_domains["tp"])
-        else:
-            struct.pack_into("<Q", reply, worker_mod._DOMAIN_REPLY_HEADER.size, 0x1000)
+            sizes = ()  # Resource committed but the slice reference is missing.
+        return _chip_domain_owned(worker, chip, allocation, 8192, sizes)
 
-    monkeypatch.setattr(worker_mod, "_run_with_owned_shared_memory", in_memory_shms)
     monkeypatch.setattr(worker, "_ensure_comm_base", lambda: None)
-    monkeypatch.setattr(worker, "_dispatch_control_domain", dispatch)
+    monkeypatch.setattr(worker, "_global_domain_control", reply)
     request = dict(
         name="tp", members=[0], window_size=4096, buffers=[CommBufferSpec("x", "uint8", 4, 64)], retain_after_run=True
     )
     try:
         with _callback_run(1, worker):
-            with pytest.raises(RuntimeError, match="reply buffer_count"):
+            with pytest.raises(RuntimeError, match="incomplete or duplicate slice references"):
                 worker._comm_domain(**request, reuse=False)
             old = failed[0]
             assert worker.live_domains == {}
@@ -568,12 +634,16 @@ def test_failed_creation_stays_cleanup_owned_without_becoming_public(monkeypatch
             assert worker._get_domain("tp") is new
     finally:
         # Fake native objects contain no device allocations or operating-system mappings.
+        assert worker._mpi_direct_session is not None
+        worker._mpi_direct_session.hub.close()
+        worker._mpi_direct_session = None
         worker._worker = None
         worker._building_run_resources = None
         worker._live_domains.clear()
         worker.close()
 
 
+@domain_rank_test
 def test_nonretained_and_failed_retained_runs_are_closed(domain_worker):
     worker, members = domain_worker
     saved = []
@@ -592,6 +662,7 @@ def test_nonretained_and_failed_retained_runs_are_closed(domain_worker):
     assert worker.live_domains == {}
 
 
+@domain_rank_test
 def test_legacy_entrypoints_share_reuse_and_release(domain_worker):
     worker, members = domain_worker
 
@@ -624,6 +695,7 @@ def test_legacy_entrypoints_share_reuse_and_release(domain_worker):
 
 
 @pytest.mark.parametrize("release_api", ["handle", "orchestrator"])
+@domain_rank_test
 def test_retained_domain_release_after_run(domain_worker, release_api, monkeypatch):
     worker, members = domain_worker
     saved = []
@@ -649,6 +721,7 @@ def test_retained_domain_release_after_run(domain_worker, release_api, monkeypat
     assert release_calls == [domain]
 
 
+@domain_rank_test
 def test_retained_domain_serial_access_and_run_registration(domain_worker):
     worker, members = domain_worker
     saved = []
@@ -683,6 +756,7 @@ def test_retained_domain_serial_access_and_run_registration(domain_worker):
     assert domain.freed
 
 
+@domain_rank_test
 def test_accepted_callback_can_release_while_close_drains(domain_worker):
     worker, members = domain_worker
     saved = []
@@ -750,6 +824,7 @@ def test_accepted_callback_can_release_while_close_drains(domain_worker):
     assert saved[0].freed
 
 
+@domain_rank_test
 def test_reuse_after_submission_has_no_device_control(domain_worker):
     from simpler.orchestrator import _admit_task_submission  # noqa: PLC0415
 
@@ -771,21 +846,26 @@ def test_reuse_after_submission_has_no_device_control(domain_worker):
 
 
 @pytest.mark.parametrize("use", ["cached", "release_inside", "failed", "copy_to", "copy_from"])
+@domain_rank_test
 def test_cached_domain_use_enrolls_current_run(domain_worker, use):
     worker, members = domain_worker
-    if use.startswith("copy") and worker.level != 3:
-        pytest.skip("ordinary copy is an L3 API")
     domain = _retained(worker, members)
     args = _tensor_args(domain)
-    host = worker.create_buffer(8) if use.startswith("copy") else None
+    host = worker.create_buffer(8) if worker.level == 3 and use.startswith("copy") else None
 
     def consume(orch, _args, _cfg):
-        if host is None:
-            worker._record_touched_identities(args)
-        elif use == "copy_to":
-            orch.copy_to(domain.member(0).buffers["payload"], host, nbytes=8)
+        if use == "copy_to":
+            if worker.level == 3:
+                orch.copy_to(domain.member(0).buffers["payload"], host, nbytes=8)
+            else:
+                orch.copy_to_domain(domain, 0, b"abcdefgh", buffer="payload")
+        elif use == "copy_from":
+            if worker.level == 3:
+                orch.copy_from(host, domain.member(0).buffers["payload"], nbytes=8)
+            else:
+                assert len(orch.copy_from_domain(domain, 0, 8, buffer="payload")) == 8
         else:
-            orch.copy_from(host, domain.member(0).buffers["payload"], nbytes=8)
+            worker._record_touched_identities(args)
         if use in ("failed", "copy_to", "copy_from"):
             raise LookupError("consumer failed")
         if use == "release_inside":
@@ -816,6 +896,7 @@ def test_cached_domain_use_enrolls_current_run(domain_worker, use):
         assert domain.freed
 
 
+@domain_rank_test
 def test_release_admission_and_worker_ownership(domain_worker):
     from simpler.orchestrator import Orchestrator  # noqa: PLC0415
 
@@ -840,6 +921,7 @@ def test_release_admission_and_worker_ownership(domain_worker):
 
 
 @pytest.mark.parametrize("retained", [False, True])
+@domain_rank_test
 def test_interrupted_pending_publication_preserves_owner(domain_worker, retained):
     worker, members = domain_worker
     saved = [_retained(worker, members)] if retained else []
@@ -867,12 +949,13 @@ def test_interrupted_pending_publication_preserves_owner(domain_worker, retained
 
 @pytest.mark.parametrize("path", ["explicit", "automatic", "external", "failed_consumer", "close"])
 @pytest.mark.parametrize("outcome", ["unknown", "completed"])
+@domain_rank_test
 def test_failed_release_keeps_debt_without_blocking_tree_teardown(domain_worker, monkeypatch, path, outcome):
     worker, members = domain_worker
     saved, calls, cached = [], [], []
     backend = "_release_domain_claimed" if worker.level == 3 else "_release_global_domain_claimed"
     original = getattr(worker, backend)
-    mailboxes = tuple(shm.name for shm in (*worker._chip_shms, *worker._next_level_shms))
+    heap_names = tuple(shm.name for shm in worker._named_heap_backings)
 
     def build(orch, _args, _cfg):
         saved.append(orch.allocate_domain(**_request(members, retain_after_run=path != "automatic")))
@@ -907,7 +990,7 @@ def test_failed_release_keeps_debt_without_blocking_tree_teardown(domain_worker,
                 else:
                     worker.run(build)
             if path == "close":
-                assert worker._worker is None and not worker._chip_pids and not worker._next_level_pids
+                assert worker._worker is None and not worker._named_heap_backings
         domain = saved[0]
         assert domain.released and not domain.freed
         target = members[0] if worker.level == 3 else members[0][0]
@@ -917,8 +1000,8 @@ def test_failed_release_keeps_debt_without_blocking_tree_teardown(domain_worker,
             with pytest.raises(RuntimeError, match="unconfirmed"):
                 worker.close()
             assert not domain.freed and not worker._cleanup_journal.empty
-            assert worker._worker is None and not worker._chip_pids and not worker._next_level_pids
-            for name in mailboxes:
+            assert worker._worker is None and not worker._named_heap_backings
+            for name in heap_names:
                 with pytest.raises(FileNotFoundError):
                     worker_mod.SharedMemory(name=name)
         assert calls == [domain]
@@ -928,6 +1011,7 @@ def test_failed_release_keeps_debt_without_blocking_tree_teardown(domain_worker,
 
 
 @pytest.mark.parametrize("pending", [False, True])
+@domain_rank_test
 def test_interrupted_free_entry_remains_close_owned(domain_worker, monkeypatch, pending):
     worker, members = domain_worker
     saved = []
@@ -960,6 +1044,7 @@ def test_interrupted_free_entry_remains_close_owned(domain_worker, monkeypatch, 
 
 
 @pytest.mark.parametrize("domain_worker", [4], indirect=True)
+@domain_rank_test
 def test_confirmed_global_free_retires_interrupted_publication(domain_worker, monkeypatch):
     worker, members = domain_worker
     domain = _retained(worker, members)
@@ -982,8 +1067,32 @@ def test_confirmed_global_free_retires_interrupted_publication(domain_worker, mo
     assert worker._cleanup_journal.empty
 
 
+@contextmanager
+def _domain_serializer_race(worker, monkeypatch, holder, contender, entered, resume):
+    condition = worker._submit_mu._cv
+    wait = condition.wait
+    waiting = threading.Event()
+    contender_id = None
+
+    def contend():
+        nonlocal contender_id
+        contender_id = threading.get_ident()
+        contender()
+
+    def observe_wait(*args, **kwargs):
+        if threading.get_ident() == contender_id:
+            waiting.set()
+        return wait(*args, **kwargs)
+
+    monkeypatch.setattr(condition, "wait", observe_wait)
+    with _race(holder, contend, entered, resume):
+        assert waiting.wait(5), "contender did not reach the submit serializer's wait"
+        yield
+
+
 @pytest.mark.parametrize("conflict", [False, True])
-def test_concurrent_creation_is_serialized(domain_worker, conflict):
+@domain_rank_test
+def test_concurrent_creation_is_serialized(domain_worker, monkeypatch, conflict):
     worker, members = domain_worker
     entered, resume, second_entered = threading.Event(), threading.Event(), threading.Event()
     saved = []
@@ -998,14 +1107,17 @@ def test_concurrent_creation_is_serialized(domain_worker, conflict):
         with pytest.raises(ValueError, match="window_size") if conflict else nullcontext():
             saved.append(orch.get_or_allocate_domain(**_request(members, window_size=8192 if conflict else 4096)))
 
-    with _race(lambda: worker.run(first), lambda: worker.run(second), entered, resume):
-        assert not second_entered.wait(0.05)
-    assert worker._next_alloc_id == 1
+    with _domain_serializer_race(
+        worker, monkeypatch, lambda: worker.run(first), lambda: worker.run(second), entered, resume
+    ):
+        assert not second_entered.is_set()
+    assert worker._next_alloc_id == saved[0].allocation_id + 1
     assert len(saved) == (1 if conflict else 2)
     assert all(domain is saved[0] for domain in saved)
 
 
 @pytest.mark.parametrize("operation", ["cached", "staging"])
+@domain_rank_test
 def test_release_waits_for_use_publication_and_staging(domain_worker, monkeypatch, operation):
     worker, members = domain_worker
     domain = _retained(worker, members)
@@ -1040,11 +1152,13 @@ def test_release_waits_for_use_publication_and_staging(domain_worker, monkeypatc
         else:
             worker._orch.copy_to_domain(domain, 0, b"safe")
 
-    with _race(action, release, entered, resume):
-        assert not released.wait(0.05)
+    with _domain_serializer_race(worker, monkeypatch, action, release, entered, resume):
+        assert not released.is_set()
+        assert not domain.released and not domain.freed
     assert released.is_set() and domain.freed
 
 
+@domain_rank_test
 def test_domain_lookup_lease_drains_before_close(domain_worker, monkeypatch):
     worker, members = domain_worker
     domain = _retained(worker, members)
@@ -1074,8 +1188,8 @@ def test_domain_lookup_lease_drains_before_close(domain_worker, monkeypatch):
     assert found == [domain] and domain.freed
 
 
-@pytest.mark.parametrize("level", [3, 4])
-def test_close_only_scans_owned_comm_directories(monkeypatch, tmp_path, level):
+@domain_rank_test
+def test_close_only_scans_owned_comm_directories(monkeypatch, tmp_path, domain_worker):
     comm_root = tmp_path / "comm"
     comm_root.mkdir()
     scanned = tmp_path / "shared-directory-scan"
@@ -1104,8 +1218,9 @@ def test_close_only_scans_owned_comm_directories(monkeypatch, tmp_path, level):
         patch.setattr(worker_mod, "_COMM_ROOTINFO_DIR", str(comm_root))
         patch.setattr(os, "listdir", scoped_listdir)
         patch.setattr(os, "scandir", scoped_scandir)
-        with _domain_worker(level) as (worker, members):
-            domain = _retained(worker, members)
+        worker, members = domain_worker
+        domain = _retained(worker, members)
+        worker.close()
 
     assert not scanned.exists(), "a parent or child scanned the shared communication directory"
     assert domain.freed
@@ -1116,6 +1231,7 @@ def test_close_only_scans_owned_comm_directories(monkeypatch, tmp_path, level):
 @pytest.mark.parametrize("action", ["release", "lookup"])
 @pytest.mark.parametrize("waiter", [False, True])
 @pytest.mark.timeout(10)
+@domain_rank_test
 def test_predecessor_destructor_can_access_domain(domain_worker, monkeypatch, action, waiter):
     worker, members = domain_worker
     saved, results = [], []
@@ -1267,12 +1383,12 @@ def test_logical_buffer_registration_and_automatic_sidecar(mutation):
 @pytest.mark.parametrize("separate", [False, True])
 @pytest.mark.parametrize("host_nbytes", [16, 32])
 def test_domain_and_host_descriptors_cannot_alias_identity(reverse, separate, host_nbytes):
-    from simpler.buffer import ImportContext, ImportRegistry, wrap_fork_inherited  # noqa: PLC0415
+    from simpler.buffer import ImportContext, ImportRegistry, wrap_process_local_host  # noqa: PLC0415
     from simpler.comm_endpoints import DEVICE_AICPU  # noqa: PLC0415
     from simpler.task_interface import _materialize_chip_task_args  # noqa: PLC0415
 
     domain = wrap_vmm_window(4096, 32, b"creator1", 1)
-    host = wrap_fork_inherited(8192, host_nbytes, b"creator1", 1)
+    host = wrap_process_local_host(8192, host_nbytes, b"creator1", 1)
     ordered = (host, domain) if reverse else (domain, host)
     registry = ImportRegistry(ImportContext(deployment=DEVICE_AICPU, device_owner_instance_id=b"creator1"))
 
@@ -1293,6 +1409,7 @@ def test_domain_and_host_descriptors_cannot_alias_identity(reverse, separate, ho
 
 
 @pytest.mark.parametrize("domain_worker", [3], indirect=True)
+@domain_rank_test
 def test_registered_views_resolve_and_revalidate_after_revocation(domain_worker):
     from simpler.buffer import ImportContext, ImportRegistry  # noqa: PLC0415
     from simpler.comm_endpoints import DEVICE_AICPU  # noqa: PLC0415
@@ -1310,14 +1427,30 @@ def test_registered_views_resolve_and_revalidate_after_revocation(domain_worker)
         args = TaskArgs()
         for offset in (4, 12):
             args.add_tensor(backing.tensor([2], DataType.FLOAT32, byte_offset=offset))
-        native = _materialize_chip_task_args(args, registry)
-        assert (native.tensor(0).data, native.tensor(1).data) == (actual.base + 4, actual.base + 12)
+        with pytest.raises(ValueError, match="unrelated|REMOTE_SIDECAR"):
+            _materialize_chip_task_args(args, registry)
+        for offset, value in ((4, b"abcd"), (12, b"efgh")):
+            worker.run(lambda orch, *_: orch.copy_to_domain(domain, 0, value, buffer="payload", offset=offset))
+            observed = []
+            worker.run(
+                lambda orch, *_: observed.append(
+                    orch.copy_from_domain(domain, 0, len(value), buffer="payload", offset=offset)
+                )
+            )
+            assert observed == [value]
         assert args.tensor(0).buffer.identity == args.tensor(1).buffer.identity == actual.identity
-        with worker._child_prov_lock, pytest.raises(ValueError, match="wrong worker|stale"):
-            worker._child_prov_check_dispatch_locked(args, 0, api="test")
+        owner, other = members
+        assert backing.owner_worker_id == owner
+        with worker._child_prov_lock:
+            prepared = _authorize(worker, args, owner)
+            assert [ref.desc.offset for ref in prepared.tensors] == [4, 12]
+            with pytest.raises(ValueError, match="targets another worker"):
+                _authorize(worker, args, other)
         with pytest.raises(ValueError, match="registered backing"):
             worker._reexport(replace(logical, nbytes=logical.nbytes + 1).to_descriptor())
         domain.release()
+        with worker._child_prov_lock, pytest.raises(ValueError, match="stale"):
+            _authorize(worker, args, owner)
         with pytest.raises(ValueError, match="stale"):
             worker._reexport(logical.to_descriptor())
     finally:
@@ -1325,6 +1458,7 @@ def test_registered_views_resolve_and_revalidate_after_revocation(domain_worker)
 
 
 @pytest.mark.parametrize("engines", [(), ("sdma",), ("rdma",)])
+@domain_rank_test
 def test_checked_device_context_rejects_missing_urma(domain_worker, engines):
     worker, members = domain_worker
 
@@ -1341,6 +1475,7 @@ def test_checked_device_context_rejects_missing_urma(domain_worker, engines):
     worker.run(build)
 
 
+@domain_rank_test
 def test_checked_device_context_validates_live_domain_and_scalar_use(domain_worker):
     worker, members = domain_worker
     if worker.level != 3:
@@ -1377,6 +1512,7 @@ def test_checked_device_context_validates_live_domain_and_scalar_use(domain_work
     ("domain_worker", "platform"), [(3, "a5"), (3, "a2a3"), ("external-l3", "a2a3")], indirect=["domain_worker"]
 )
 @pytest.mark.parametrize("fail_second_import", [False, True])
+@domain_rank_test
 def test_host_domain_wire_cpu_import_retention_and_rollback(
     domain_worker, monkeypatch, fail_second_import, native_host_memory, platform
 ):
@@ -1388,25 +1524,19 @@ def test_host_domain_wire_cpu_import_retention_and_rollback(
     captured = []
     imports = []
 
-    def dispatch(*, workers, request_shms, reply_shms, op, allocation_id):
-        if op == "release":
-            for owner in owners.values():
-                owner.close()
-                owner.unlink()
-            owners.clear()
-            return
-        captured.append(worker._live_domains["host"])
-        for chip in workers:
-            request = request_shms[chip].buf
-            identity, count, rank, size, buffer_count = worker_mod._DOMAIN_REQ_HEADER.unpack_from(request)
-            assert identity == allocation_id and rank == chip and count == 2
-            tail = worker_mod._DOMAIN_REQ_HEADER.size + buffer_count * 8 + count * 4
-            name = worker_mod._read_shm_name(request, tail)
-            owners[chip] = native_host_memory(name=name, size=size)
-            base = 0x100000 * (chip + 1)
-            response = reply_shms[chip].buf
-            worker_mod._DOMAIN_REPLY_HEADER.pack_into(response, 0, 1, base + size, base, size, buffer_count)
-            struct.pack_into("<2Q", response, worker_mod._DOMAIN_REPLY_HEADER.size, base, base + 64)
+    def reply(chip, control, payload):
+        allocation, rank, size, sizes, name = _chip_domain_request(worker, chip, payload)
+        if control == worker_mod.ControlName.RELEASE_CHIP_DOMAIN:
+            owner = owners.pop(chip)
+            owner.close()
+            owner.unlink()
+            return b""
+        assert control == worker_mod.ControlName.ALLOC_CHIP_DOMAIN
+        assert rank == chip and name and sizes == (64, 64)
+        if chip == 0:
+            captured.append(worker._live_domains["host"])
+        owners[chip] = native_host_memory(name=name, size=size)
+        return _chip_domain_owned(worker, chip, allocation, size, sizes)
 
     def import_mapping(name, size):
         if fail_second_import and imports:
@@ -1415,7 +1545,7 @@ def test_host_domain_wire_cpu_import_retention_and_rollback(
         imports.append(mapping)
         return mapping
 
-    monkeypatch.setattr(worker, "_dispatch_control_domain", dispatch)
+    monkeypatch.setattr(worker, "_global_domain_control", reply)
     monkeypatch.setattr(worker_mod, "HostBufferMapping", import_mapping)
     request = _request(
         [0, 1],
@@ -1467,6 +1597,7 @@ def test_host_domain_wire_cpu_import_retention_and_rollback(
 @pytest.mark.parametrize("domain_worker", [3], indirect=True)
 @pytest.mark.parametrize("phase", ["before_truncate", "before_reply", "after_reply"])
 @pytest.mark.parametrize("platform", ["a5", "a2a3"])
+@domain_rank_test
 def test_host_domain_creator_death_is_reclaimed_by_worker_close(
     domain_worker, monkeypatch, native_host_memory, phase, platform
 ):
@@ -1482,46 +1613,41 @@ def test_host_domain_creator_death_is_reclaimed_by_worker_close(
     creators = []
     saved = []
 
-    def dispatch(*, workers, request_shms, reply_shms, op, allocation_id):
-        if op == "release":
+    def reply(chip, control, payload):
+        allocation, rank, size, sizes, name = _chip_domain_request(worker, chip, payload)
+        if control == worker_mod.ControlName.RELEASE_CHIP_DOMAIN:
             raise RuntimeError("Host window creator exited")
-        for chip in workers:
-            request = request_shms[chip].buf
-            _identity, count, _rank, size, buffer_count = worker_mod._DOMAIN_REQ_HEADER.unpack_from(request)
-            tail = worker_mod._DOMAIN_REQ_HEADER.size + buffer_count * 8 + count * 4
-            name = worker_mod._read_shm_name(request, tail)
-            names.append(name)
-            # Direct POSIX creation has no Python resource tracker, matching the native allocator.
-            creator = subprocess.Popen(
-                [
-                    sys.executable,
-                    "-c",
-                    "import os, sys, signal, _posixshmem; "
-                    "fd = _posixshmem.shm_open('/' + sys.argv[1], os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600); "
-                    "os.ftruncate(fd, int(sys.argv[2])); os.close(fd); "
-                    "print('ready', flush=True); signal.pause()",
-                    name,
-                    str(0 if phase == "before_truncate" else size),
-                ],
-                stdout=subprocess.PIPE,
-                text=True,
-            )
-            creators.append(creator)
-            assert creator.stdout is not None
-            assert select.select([creator.stdout], [], [], 10)[0]
-            assert creator.stdout.readline().strip() == "ready"
-            if not before_reply:
-                base = 0x100000 * (chip + 1)
-                response = reply_shms[chip].buf
-                worker_mod._DOMAIN_REPLY_HEADER.pack_into(response, 0, 1, base + size, base, size, buffer_count)
-                struct.pack_into("<Q", response, worker_mod._DOMAIN_REPLY_HEADER.size, base)
+        assert control == worker_mod.ControlName.ALLOC_CHIP_DOMAIN
+        assert rank == chip and name
+        names.append(name)
+        # This owner uses POSIX directly, so its name survives process death.
+        creator = subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                "import os, sys, signal, _posixshmem; "
+                "fd = _posixshmem.shm_open('/' + sys.argv[1], os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600); "
+                "size = int(sys.argv[2]);\n"
+                "if size: os.ftruncate(fd, size)\n"
+                "os.close(fd); "
+                "print('ready', flush=True); signal.pause()",
+                name,
+                str(0 if phase == "before_truncate" else size),
+            ],
+            stdout=subprocess.PIPE,
+            text=True,
+        )
+        creators.append(creator)
+        assert creator.stdout is not None
+        assert select.select([creator.stdout], [], [], 10)[0]
+        assert creator.stdout.readline().strip() == "ready"
         if before_reply:
-            for creator in creators:
-                creator.kill()
-                assert creator.wait(timeout=5) == -signal.SIGKILL
+            creator.kill()
+            assert creator.wait(timeout=5) == -signal.SIGKILL
             raise RuntimeError("Host window creator exited before reply")
+        return _chip_domain_owned(worker, chip, allocation, size, sizes)
 
-    monkeypatch.setattr(worker, "_dispatch_control_domain", dispatch)
+    monkeypatch.setattr(worker, "_global_domain_control", reply)
 
     def allocate(orch, _args, _cfg):
         saved.append(orch.allocate_domain(**_request([0, 1], memory_source=AddressSpace.HOST)))
@@ -1540,10 +1666,8 @@ def test_host_domain_creator_death_is_reclaimed_by_worker_close(
         assert len(names) == 2 and len(set(names)) == 2
         assert all(len(name) <= 30 for name in names)
         assert all(Path("/dev/shm", name).exists() for name in names)
-        if before_reply:
-            worker.close()
-        else:
-            _close_with_domain_debt(worker)
+        _close_with_domain_debt(worker)
+        if not before_reply:
             assert borrowed.buf is None
         assert all(not Path("/dev/shm", name).exists() for name in names)
         assert Path("/dev/shm", foreign.name).exists()
@@ -1563,6 +1687,7 @@ def test_host_domain_creator_death_is_reclaimed_by_worker_close(
 
 @pytest.mark.parametrize("domain_worker", [3], indirect=True)
 @pytest.mark.parametrize("release_path", ["explicit", "automatic", "worker_close"])
+@domain_rank_test
 def test_host_exports_fence_worker_domain_cleanup(domain_worker, native_host_memory, release_path):
     worker, members = domain_worker
     saved, views = [], []
@@ -1589,7 +1714,7 @@ def test_host_exports_fence_worker_domain_cleanup(domain_worker, native_host_mem
         assert not domain.released and not domain.freed
         assert worker._live_domains[domain.name] is domain
         assert domain.allocation_id not in worker._domain_free_results
-        assert worker._worker is not None and worker._chip_pids
+        assert worker._worker is not None and worker._mpi_direct_session.active
         assert worker._lifecycle is worker_mod._Lifecycle.READY
         with domain._host_mappings[0].buf as view:
             view[0] = 19
@@ -1606,6 +1731,7 @@ def test_host_exports_fence_worker_domain_cleanup(domain_worker, native_host_mem
 
 
 @pytest.mark.parametrize("domain_worker", [3], indirect=True)
+@domain_rank_test
 def test_worker_close_checks_exports_before_releasing_any_domain(domain_worker, native_host_memory):
     worker, members = domain_worker
     domains = []
@@ -1630,6 +1756,7 @@ def test_worker_close_checks_exports_before_releasing_any_domain(domain_worker, 
 
 
 @pytest.mark.parametrize("domain_worker", [3], indirect=True)
+@domain_rank_test
 def test_worker_close_rechecks_exports_created_by_admitted_run(domain_worker, native_host_memory):
     worker, members = domain_worker
     entered, resume = threading.Event(), threading.Event()
@@ -1688,6 +1815,7 @@ def test_worker_close_rechecks_exports_created_by_admitted_run(domain_worker, na
 
 
 @pytest.mark.parametrize("domain_worker", [3], indirect=True)
+@domain_rank_test
 def test_a3_host_domain_sdma_requires_native_worker_opt_in(domain_worker, monkeypatch):
     worker, members = domain_worker
     monkeypatch.setitem(worker._config, "platform", "a2a3")
@@ -1702,6 +1830,7 @@ def test_a3_host_domain_sdma_requires_native_worker_opt_in(domain_worker, monkey
 
 @pytest.mark.parametrize("domain_worker", [3], indirect=True)
 @pytest.mark.parametrize("abort_fails", [False, True])
+@domain_rank_test
 def test_a3_host_domain_reclaims_backing_after_lost_reply(domain_worker, monkeypatch, native_host_memory, abort_fails):
     if abort_fails and not os.path.isdir("/dev/shm"):
         pytest.skip("namespace scanning requires Linux /dev/shm")
@@ -1721,34 +1850,33 @@ def test_a3_host_domain_reclaims_backing_after_lost_reply(domain_worker, monkeyp
         os.close(fd)
         return True
 
-    def dispatch(*, workers, request_shms, reply_shms, op, allocation_id):
-        if op == "release":
-            released.extend(workers)
+    def reply(chip, control, payload):
+        from simpler.remote_l3_protocol import encode_chip_domain_outcome  # noqa: PLC0415
+
+        allocation, rank, size, sizes, name = _chip_domain_request(worker, chip, payload)
+        if control == worker_mod.ControlName.RELEASE_CHIP_DOMAIN:
+            released.append(chip)
             if abort_fails:
                 raise RuntimeError("injected Host abort failure")
-            for chip in workers:
-                owner = owners.pop(chip)
-                owner.close()
-                owner.unlink()
-            return
-        for chip in workers:
-            request = request_shms[chip].buf
-            _, rank_count, _, _, count = worker_mod._DOMAIN_REQ_HEADER.unpack_from(request)
-            mask = struct.unpack_from("<I", request, worker_mod._DOMAIN_WORKSPACE_MASK_OFFSET)[0]
-            assert mask == 1
-            tail = worker_mod._DOMAIN_REQ_HEADER.size + count * 8 + rank_count * 4
-            assert len(request) >= tail + worker_mod._CTRL_SHM_NAME_BYTES
-            name = worker_mod._read_shm_name(request, tail)
-            names.append(name)
-            assert not backing_exists(name)
-            if chip == workers[0] or abort_fails:
-                owners[chip] = native_host_memory(name=name)
-        struct.pack_into("<Q", reply_shms[workers[0]].buf, 0, 1)
+            owner = owners.pop(chip)
+            owner.close()
+            owner.unlink()
+            return b""
+        assert control == worker_mod.ControlName.ALLOC_CHIP_DOMAIN
+        mask = struct.unpack_from("<I", payload, 8 + worker_mod._DOMAIN_WORKSPACE_MASK_OFFSET)[0]
+        assert mask == 1 and name and not backing_exists(name)
+        names.append(name)
+        if rank == 0 or abort_fails:
+            owners[chip] = native_host_memory(name=name, size=size)
+        if rank == 0:
+            return _chip_domain_owned(worker, chip, allocation, size, sizes)
         if abort_fails:
-            os.kill(worker._chip_pids[workers[1]], signal.SIGKILL)
-        raise RuntimeError("injected Host registration failure")
+            raise RuntimeError("injected Host registration failure: lost reply")
+        return encode_chip_domain_outcome(
+            worker_mod._DOMAIN_REPLY_REJECTED, 0, "injected Host registration failure", b""
+        )
 
-    monkeypatch.setattr(worker, "_dispatch_control_domain", dispatch)
+    monkeypatch.setattr(worker, "_global_domain_control", reply)
     with pytest.raises(RuntimeError, match="injected Host registration failure"):
         worker.run(
             lambda orch, _args, _cfg: orch.get_or_allocate_domain(
@@ -1756,11 +1884,93 @@ def test_a3_host_domain_reclaims_backing_after_lost_reply(domain_worker, monkeyp
             )
         )
     assert len(set(names)) == len(members)
-    assert released == members[:1]
+    assert sorted(released) == sorted(members if abort_fails else members[:1])
     assert worker.live_domains == {}
     if abort_fails:
         assert all(backing_exists(name) for name in names)
-        worker._expected_domain_debt = True
-        with pytest.raises(RuntimeError, match="killed by signal"):
-            worker.close()
+        _close_with_domain_debt(worker)
     assert all(not backing_exists(name) for name in names)
+
+
+def mpi_l3_domain_controller(context):
+    worker = context.create_worker()
+    retained = []
+    before = b"prefix sentinel"
+    values = (b"first member", b"second member")
+    ordered = (1, 0)
+
+    def allocate(orch, _args, _config):
+        domain = orch.allocate_domain(
+            name="reordered",
+            members=ordered,
+            window_size=512,
+            buffers=(CommBufferSpec("prefix", "uint8", 64, 64), CommBufferSpec("payload", "uint8", 64, 64)),
+            retain_after_run=True,
+        )
+        for rank, worker_id in enumerate(ordered):
+            ctx = domain[worker_id]
+            assert ctx.domain_rank == rank
+            assert ctx.local_window_base is None
+            assert ctx.buffers["payload"].base == 0
+            orch.copy_to_domain(domain, rank, before, buffer="prefix")
+            orch.copy_to_domain(domain, rank, values[rank], buffer="payload", offset=5)
+        retained.append(domain)
+
+    def verify(orch, _args, _config):
+        domain = orch.get_domain("reordered")
+        assert domain is retained[0]
+        for rank, payload in enumerate(values):
+            assert orch.copy_from_domain(domain, rank, len(before), buffer="prefix") == before
+            assert orch.copy_from_domain(domain, rank, len(payload), buffer="payload", offset=5) == payload
+        domain.release()
+
+    worker.run(allocate)
+    worker.run(verify)
+    assert retained[0].freed
+
+
+def test_direct_mpi_l3_domain_reordered_members_keep_and_retire_window(tmp_path, monkeypatch):
+    import json  # noqa: PLC0415
+    import shutil  # noqa: PLC0415
+
+    from simpler.mpi_direct_supervisor import run_supervisor  # noqa: PLC0415
+
+    if not (launcher := shutil.which("mpiexec") or shutil.which("mpirun")):
+        return pytest.skip("MPI launcher unavailable")
+    pytest.importorskip("mpi4py")
+    root = Path(__file__).resolve().parents[3]
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join((str(root), os.environ.get("PYTHONPATH", ""))))
+    ranks = [
+        {
+            "rank": worker + 1,
+            "worker_id": worker,
+            "level": 2,
+            "host": "localhost",
+            "platform": "a2a3sim",
+            "device_ids": [worker],
+        }
+        for worker in range(2)
+    ]
+    topology = tmp_path / "topology.json"
+    topology.write_text(
+        json.dumps(
+            {
+                "controller_host": "localhost",
+                "controller_level": 3,
+                "controller_platform": "a2a3sim",
+                "executor_ranks": ranks,
+            }
+        )
+    )
+    reports = {}
+    assert (
+        run_supervisor(
+            topology,
+            "tests.ut.py.test_comm_domain:mpi_l3_domain_controller",
+            mpirun_path=launcher,
+            cleanup_reports=reports,
+        )
+        == 0
+    )
+    assert set(reports) == {0, 1, 2}
+    assert all(report.cleanup == "succeeded" for report in reports.values())

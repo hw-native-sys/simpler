@@ -911,45 +911,26 @@ def _resolve_delegated_provider_route(worker: Any, provider_path: str) -> tuple[
             "first hop must include a child index",
         )
     first_hop_child_id = int(hop.index)
-    if first_hop_child_id in tuple(int(worker_id) for worker_id in getattr(worker, "_remote_worker_ids", ())):
-        raise MaterializationRefusal(
-            RefusalReason.UNSUPPORTED_MEMBER_SHAPE,
-            "remote child is not supported",
+    if parsed.segments[-1].level != 2:
+        raise MaterializationRefusal(RefusalReason.NEEDS_DELEGATION, "provider must terminate at an L2 endpoint")
+    session = getattr(worker, "_mpi_direct_session", None)
+    if session is None:
+        raise MaterializationRefusal(RefusalReason.NEEDS_DELEGATION, "provider route requires an MPI session")
+    rank = session.parent_rank
+    for segment in parsed.segments[1:]:
+        child = next(
+            (s for s in session.topology.children_of(rank) if (s.level, s.worker_id) == (segment.level, segment.index)),
+            None,
         )
-    if root_level == 3:
-        if len(parsed.segments) != 2 or hop.level != 2:
-            raise MaterializationRefusal(RefusalReason.NEEDS_DELEGATION, "provider is not a local L3/L2 endpoint")
-        device_ids = list(worker._config.get("device_ids", []))
-        if first_hop_child_id < 0 or first_hop_child_id >= len(device_ids):
+        if child is None or session.topology.deployment_host(child.rank) != session.topology.deployment_host(rank):
             raise MaterializationRefusal(
-                RefusalReason.UNSUPPORTED_MEMBER_SHAPE,
-                f"provider worker_id {first_hop_child_id} is outside the current L3 device list",
+                RefusalReason.UNSUPPORTED_MEMBER_SHAPE, "provider route requires colocated children"
             )
-        return first_hop_child_id, int(device_ids[first_hop_child_id])
-    children = {
-        int(worker_id): child
-        for worker_id, child in zip(
-            getattr(worker, "_next_level_worker_ids", ()),
-            getattr(worker, "_next_level_workers", ()),
-        )
-    }
-    child = children.get(first_hop_child_id)
-    if child is None:
-        raise MaterializationRefusal(
-            RefusalReason.UNSUPPORTED_MEMBER_SHAPE,
-            f"first-hop child {first_hop_child_id} is not in the current Worker tree",
-        )
-    child_root = f"L{int(child.level)}"
-    remainder = [child_root]
-    for segment in parsed.segments[2:]:
-        if segment.index is None:
-            raise MaterializationRefusal(
-                RefusalReason.UNSUPPORTED_MEMBER_SHAPE,
-                "child provider path segments must include an index",
-            )
-        remainder.append(f"L{int(segment.level)}[{int(segment.index)}]")
-    _ignored_child_hop, provider_device_id = _resolve_delegated_provider_route(child, "/".join(remainder))
-    return first_hop_child_id, provider_device_id
+        rank = child.rank
+    provider = session.topology.executor_for_rank(rank)
+    if provider.level != 2 or len(provider.device_ids) != 1:
+        raise MaterializationRefusal(RefusalReason.UNSUPPORTED_MEMBER_SHAPE, "provider must be an L2 rank")
+    return first_hop_child_id, int(provider.device_ids[0])
 
 
 def _deployment_kind(record: EndpointRecord) -> EndpointDeploymentKind:

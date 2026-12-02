@@ -26,6 +26,8 @@ Run:
 import argparse
 import sys
 
+from simpler.mpi_direct_supervisor import run_supervisor
+from simpler.mpi_direct_topology import MpiDirectTopology
 from simpler.worker import Worker
 
 
@@ -49,45 +51,22 @@ def parse_args() -> argparse.Namespace:
     return parser.parse_args()
 
 
-def run(platform: str, device_id: int) -> int:
-    """Core logic — callable from both CLI and pytest."""
-
-    # Worker(level=2, ...) wraps a single C++ ChipWorker. Construction does NOT
-    # load any binaries or touch the device — it just stashes config. The heavy
-    # work happens in init().
-    worker = Worker(
-        level=2,
-        platform=platform,
-        runtime="tensormap_and_ringbuffer",
-        device_id=device_id,
-    )
-
-    # init() resolves ``build/lib/<platform>/tensormap_and_ringbuffer/*`` via
-    # RuntimeBuilder, dlopens host_runtime.so, loads aicpu.so + aicore.o, and
-    # calls aclrtSetDevice(device_id). If any of those fails this raises.
-    print(f"[hello_worker] init on {platform} device={device_id} ...")
-    worker.init()
-
+def application() -> None:
+    worker = Worker.current()
+    buf = worker.malloc(4096)
     try:
-        # Nothing useful to do here — this example only proves the lifecycle.
-        # A real L2 program would now malloc device buffers, build a
-        # ChipCallable from compiled kernels, and call worker.run(...).
-        #
-        # We at least exercise the memory-control path: one malloc/free round
-        # trip confirms the host<->device mailbox works.
-        buf = worker.malloc(4096)
-        assert buf.base != 0, "malloc returned NULL — device memory is exhausted or not mapped"
-        worker.free(buf)
-        print(f"[hello_worker] malloc/free round-trip OK (ptr=0x{buf.base:x})")
+        assert buf.base != 0, "device allocation failed"
+        print("[hello_worker] malloc/free round-trip OK")
     finally:
-        # close() releases the ACL device, unloads the runtime libraries, and
-        # frees all per-worker C++ state. ALWAYS call it in a finally — a
-        # leaked ChipWorker on a self-hosted runner poisons the next CI job
-        # (see https://github.com/hw-native-sys/simpler/issues/604).
-        worker.close()
-        print("[hello_worker] close OK — lifecycle complete.")
+        worker.free(buf)
 
-    return 0
+
+def run(platform: str, device_id: int) -> int:
+    return run_supervisor(
+        MpiDirectTopology.local(platform, device_id=device_id),
+        "examples.workers.l2.hello_worker.main:application",
+        controller_entry="app",
+    )
 
 
 def main() -> int:

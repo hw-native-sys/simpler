@@ -23,15 +23,14 @@ therefore compute the same result, so a dispatch that ran the wrong one produces
 that test asserts. Here the two results differ everywhere, and a wrong-callable dispatch is
 reported as such rather than as an ordinary numeric mismatch.
 
-Each case registers every callable and allocates every argument buffer before ``init()``,
-which is the supported ordering: ``share_memory_()`` regions created in the parent after
-the fork are not mapped in the chip child. Every dispatch gets its own input values, so a
-stale-buffer read cannot pass as a correct result.
+Each dispatch has its own named HOST buffers and input values. Every fresh-worker
+parameter launches its own MPI L3/L2 pair and exercises the single-callable baseline.
 """
 
 from __future__ import annotations
 
 import os
+from contextlib import ExitStack
 
 import pytest
 import torch
@@ -41,7 +40,7 @@ from simpler.worker import Worker
 
 from simpler_setup import TaskArgsBuilder, TensorArg
 from simpler_setup.kernel_compiler import KernelCompiler
-from simpler_setup.scene_test import _build_l3_task_args
+from simpler_setup.scene_test import _build_l3_task_args, _RehostedTaskArgs, scene_level
 
 _RUNTIME = "tensormap_and_ringbuffer"
 _KERNELS = os.path.join(
@@ -134,9 +133,9 @@ def _check(got: torch.Tensor, kind: str, a: float, b: float, slot: str) -> None:
 
 def _make_args(a: float, b: float) -> TaskArgsBuilder:
     return TaskArgsBuilder(
-        TensorArg("a", torch.full((_SIZE,), a, dtype=torch.float32).share_memory_()),
-        TensorArg("b", torch.full((_SIZE,), b, dtype=torch.float32).share_memory_()),
-        TensorArg("f", torch.zeros(_SIZE, dtype=torch.float32).share_memory_()),
+        TensorArg("a", torch.full((_SIZE,), a, dtype=torch.float32)),
+        TensorArg("b", torch.full((_SIZE,), b, dtype=torch.float32)),
+        TensorArg("f", torch.zeros(_SIZE, dtype=torch.float32)),
     )
 
 
@@ -177,16 +176,11 @@ def test_the_two_callables_are_distinguishable():
         pytest.param(["X", "Y", "X", "Y", "X", "Y"], id="alternating"),
     ],
 )
-def test_dispatch_runs_the_named_callable(st_platform, st_device_ids, isolation_callables, sequence):
+@scene_level(3)
+def test_dispatch_runs_the_named_callable(isolation_callables, sequence):
     """One worker serves several callables, including a callable dispatched again later."""
-    device = int(st_device_ids[0])
-    worker = Worker(level=3, device_ids=[device], num_sub_workers=0, platform=st_platform, runtime=_RUNTIME)
-    # Guard from construction, not from init(): a register() or init() that raises
-    # still owes teardown. init() "raises after a bounded rollback that reaps the
-    # children it forked best-effort" and leaves the worker FAILED ("close this
-    # Worker and create a new one"); the debt is re-driven only by a later close().
-    # Skipping it would keep the device held and fail every later case on that card.
-    try:
+    worker = Worker.current()
+    with ExitStack() as stack:
         handles = {kind: worker.register(isolation_callables[kind]) for kind in sorted(set(sequence))}
         if len(handles) > 1:
             hashids = {kind: h.hashid for kind, h in handles.items()}
@@ -195,9 +189,10 @@ def test_dispatch_runs_the_named_callable(st_platform, st_device_ids, isolation_
             )
 
         argsets = [_make_args(*_INPUTS[i % len(_INPUTS)]) for i in range(len(sequence))]
+        for args in argsets:
+            stack.callback(_RehostedTaskArgs(worker, args).release)
         chip_args = [_build_l3_task_args(a, _ORCH_SIG, worker)[0] for a in argsets]
 
-        worker.init()
         for i, kind in enumerate(sequence):
             handle, args = handles[kind], chip_args[i]
 
@@ -207,36 +202,26 @@ def test_dispatch_runs_the_named_callable(st_platform, st_device_ids, isolation_
             worker.run(orch)
             a, b = _INPUTS[i % len(_INPUTS)]
             _check(argsets[i].f, kind, a, b, slot=f"{i}:{kind}")
-    finally:
-        worker.close()
 
 
 @pytest.mark.platforms(["a2a3sim", "a2a3"])
 @pytest.mark.device_count(1)
 @pytest.mark.runtime(_RUNTIME)
 @pytest.mark.manual(["a2a3"])
-def test_dispatch_runs_the_named_callable_fresh_worker_each(st_platform, st_device_ids, isolation_callables):
-    """A fresh single-callable worker per dispatch produces each callable's own result.
+@scene_level(3)
+@pytest.mark.parametrize("index,kind", [(0, "X"), (1, "Y"), (2, "X")])
+def test_dispatch_runs_the_named_callable_fresh_worker_each(isolation_callables, index, kind):
+    """Each scheduler item receives a fresh MPI job and registers one callable."""
+    worker = Worker.current()
+    a, b = _INPUTS[index]
+    argset = _make_args(a, b)
+    with ExitStack() as stack:
+        stack.callback(_RehostedTaskArgs(worker, argset).release)
+        handle = worker.register(isolation_callables[kind])
+        args, _ = _build_l3_task_args(argset, _ORCH_SIG, worker)
 
-    Baseline for the shared-worker cases above: it exercises the same three dispatches with
-    no callable reuse, so a failure here is environmental rather than a reuse defect.
-    """
-    sequence = ["X", "Y", "X"]
-    for i, kind in enumerate(sequence):
-        worker = Worker(
-            level=3, device_ids=[int(st_device_ids[0])], num_sub_workers=0, platform=st_platform, runtime=_RUNTIME
-        )
-        a, b = _INPUTS[i % len(_INPUTS)]
-        argset = _make_args(a, b)
-        try:
-            handle = worker.register(isolation_callables[kind])
-            args, _ = _build_l3_task_args(argset, _ORCH_SIG, worker)
-            worker.init()
+        def dispatch(orch, _args, config):
+            orch.submit_next_level(handle, args, config, worker=0)
 
-            def orch(o, _args, _cfg, _handle=handle, _args_i=args):
-                o.submit_next_level(_handle, _args_i, CallConfig(), worker=0)
-
-            worker.run(orch)
-        finally:
-            worker.close()
-        _check(argset.f, kind, a, b, slot=f"{i}:{kind}")
+        worker.run(dispatch)
+        _check(argset.f, kind, a, b, slot=f"{index}:{kind}")

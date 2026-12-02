@@ -57,6 +57,11 @@ jobs:
             --config-settings=cmake.define.SIMPLER_SANITIZER=${{ matrix.sanitizer }} \
             --config-settings=build.targets=build_package_${{ matrix.platform }} '.[test]'
 
+      - name: Set up MPI for hosted tests
+        uses: ./.github/actions/setup-test-mpi
+        with:
+          python: python
+
       - name: Run sanitized scene tests (${{ matrix.sanitizer }}, ${{ matrix.platform }})
         run: |
           # Sim unifies host compilation on g++-15, so preload g++-15's runtime.

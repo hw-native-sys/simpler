@@ -9,17 +9,22 @@
 """Hardware ST for examples/workers/l3/multi_chip_dispatch."""
 
 import ctypes
-import os
+import json
 import struct
-import subprocess
 import sys
+from contextlib import ExitStack
 from pathlib import Path
 
 import pytest
-from simpler.task_interface import CallConfig, DataType, TaskArgs, TensorArgType, _bind_host_log_session_directory
+from simpler.buffer import BackendKind
+from simpler.mpi_direct_supervisor import run_supervisor
+from simpler.mpi_direct_topology import MpiDirectTopology
+from simpler.task_interface import CallConfig, ChipCallable, DataType, TaskArgs, TensorArgType
 from simpler.worker import Worker
 
-from .main import N_COLS, N_ROWS, build_chip_callable
+from examples.workers.mpi_chip_application import run_chip_application
+
+from .main import N_COLS, N_ROWS, build_chip_callable, run
 
 
 @pytest.mark.platforms(["a2a3sim", "a2a3", "a5sim", "a5"])
@@ -27,40 +32,56 @@ from .main import N_COLS, N_ROWS, build_chip_callable
 @pytest.mark.runtime("tensormap_and_ringbuffer")
 @pytest.mark.device_count(2)
 def test_multi_chip_dispatch(st_platform, st_device_ids):
-    # This example exercises fork-inherited tensors, so it needs a fresh process.
-    script = (
-        "import runpy, sys\n"
-        "run = runpy.run_path(sys.argv[1])['run']\n"
-        "sys.exit(run(sys.argv[2], [int(device) for device in sys.argv[3:]]))"
-    )
-    subprocess.run(
-        [sys.executable, "-c", script, str(Path(__file__).with_name("main.py")), st_platform, *map(str, st_device_ids)],
-        check=True,
-    )
+    assert run(st_platform, st_device_ids) == 0
 
 
 @pytest.mark.manual(["a5"])
 @pytest.mark.platforms(["a2a3sim", "a5sim", "a5"])
 @pytest.mark.runtime("tensormap_and_ringbuffer")
 @pytest.mark.device_count(2)
-def test_exec_chips_compute_from_heap_slices(monkeypatch, st_platform, st_device_ids):
-    if st_platform != "a5":
-        monkeypatch.setattr(Worker, "_uses_exec_chip", lambda _worker: True)
-        _check_exec_heap_slices(st_platform, st_device_ids)
-        return
+def test_mpi_chips_compute_from_heap_slices(st_platform, st_device_ids, tmp_path):
+    from multiprocessing.shared_memory import SharedMemory  # noqa: PLC0415
 
-    for _ in range(3):
-        direct = Worker(
-            level=2, platform=st_platform, runtime="tensormap_and_ringbuffer", device_id=int(st_device_ids[0])
+    topology = MpiDirectTopology.local(st_platform, device_ids=st_device_ids, num_sub_workers=1)
+    chip = build_chip_callable(st_platform)
+    names_path = tmp_path / "heap-names"
+    module = "examples.workers.l3.multi_chip_dispatch.test_multi_chip_dispatch"
+    for _ in range(3 if st_platform == "a5" else 1):
+        if st_platform == "a5":
+            assert (
+                run_supervisor(
+                    MpiDirectTopology.local(st_platform, device_id=st_device_ids[0]),
+                    f"{module}:_initialize_single_chip",
+                    controller_entry="app",
+                )
+                == 0
+            )
+        reports = {}
+        assert (
+            run_chip_application(
+                topology,
+                f"{module}:_check_mpi_heap_slices",
+                chip,
+                app_args=(str(names_path),),
+                cleanup_reports=reports,
+            )
+            == 0
         )
-        try:
-            direct.init()
-        finally:
-            direct.close()
-        _check_exec_heap_slices(st_platform, st_device_ids)
+        assert set(reports) == {0, 1, 2, 3}
+        assert reports[3].role == "SUB" and reports[3].worker_id == 0
+        assert all(report.sequence == 2 and report.cleanup == "succeeded" for report in reports.values())
+        names = names_path.read_text().splitlines()
+        assert names
+        for name in names:
+            with pytest.raises(FileNotFoundError):
+                SharedMemory(name=name)
 
 
-def _check_exec_heap_slices(st_platform, st_device_ids):
+def _initialize_single_chip():
+    Worker.current()
+
+
+def _check_mpi_heap_slices():
     count = N_ROWS * N_COLS
     inputs = [struct.pack(f"{count}f", *(float(i + offset) for i in range(count))) for offset in (0, 3, 7)]
     expected = [struct.pack(f"{count}f", *(float(2 * i + offset) for i in range(count))) for offset in (3, 7)]
@@ -72,22 +93,13 @@ def _check_exec_heap_slices(st_platform, st_device_ids):
         assert bytes(args[2].buffer) == bytes(args[3].buffer) == guard
         struct.pack_into("i", args[4].buffer, 0, 1)
 
-    worker = Worker(
-        level=3,
-        platform=st_platform,
-        runtime="tensormap_and_ringbuffer",
-        device_ids=[int(device) for device in st_device_ids],
-        num_sub_workers=1,
-        heap_ring_size=512 * 1024,
-    )
-    chip_handle = worker.register(build_chip_callable(st_platform))
+    worker = Worker.current()
+    chip_handle = worker.register(ChipCallable.from_bytes(Path(sys.argv[1]).read_bytes()))
     verify_handle = worker.register(verify)
-    pids = []
+    names = set()
+    result = worker.create_buffer(4)
+    assert result.shm is not None and result.shm.buf is not None
     try:
-        worker.init()
-        pids = list(worker._chip_pids) + list(worker._sub_pids)
-        result = worker.create_buffer(4)
-        assert result.shm is not None and result.shm.buf is not None
 
         def graph(orch, _args, config):
             before = orch.alloc((16,), DataType.FLOAT32)
@@ -98,7 +110,9 @@ def _check_exec_heap_slices(st_platform, st_device_ids):
             for slab, payload in zip((a, b0, b1), inputs):
                 ctypes.memmove(slab.base, payload, len(payload))
             for index, (b, output) in enumerate(zip((b0, b1), (out0, out1))):
-                assert int.from_bytes(output.body[8:16], "little") > 0
+                assert output.backend_kind == BackendKind.NAMED_SHM_SLICE
+                assert int.from_bytes(output.body[:8], "little") > 0
+                names.add(output.body[8:].decode("ascii"))
                 ctypes.memset(output.base, 0, output.nbytes)
                 args = TaskArgs()
                 args.add_tensor(a.tensor((N_ROWS, N_COLS), DataType.FLOAT32), TensorArgType.INPUT)
@@ -115,12 +129,67 @@ def _check_exec_heap_slices(st_platform, st_device_ids):
             result.shm.buf[:4] = b"\0" * 4
             worker.run(graph, config=CallConfig())
             assert struct.unpack_from("i", result.shm.buf)[0] == 1
+        Path(sys.argv[2]).write_text("\n".join(sorted(names)))
     finally:
-        worker.close()
-    assert len(pids) == 3
-    directory = Path(_bind_host_log_session_directory())
-    for pid in pids[:2]:
-        assert "name=chip.run " in (directory / f"host.{pid}.log").read_text()
-    for pid in pids:
-        with pytest.raises(ChildProcessError):
-            os.waitpid(pid, os.WNOHANG)
+        worker.release_buffer(result)
+
+
+@pytest.mark.platforms(["a2a3sim", "a5sim", "a2a3", "a5"])
+@pytest.mark.manual(["a2a3", "a5"])
+@pytest.mark.runtime("tensormap_and_ringbuffer")
+@pytest.mark.device_count(2)
+def test_mpi_flush_publishes_both_chips_and_runs(st_platform, st_device_ids, tmp_path):
+    topology = MpiDirectTopology.local(st_platform, device_ids=st_device_ids, collect_across_runs=True)
+    reports = {}
+    assert (
+        run_chip_application(
+            topology,
+            "examples.workers.l3.multi_chip_dispatch.test_multi_chip_dispatch:_capture_two_runs",
+            build_chip_callable(st_platform),
+            app_args=(str(tmp_path),),
+            cleanup_reports=reports,
+        )
+        == 0
+    )
+    assert set(reports) == {0, 1, 2}
+    assert all(report.cleanup == "succeeded" for report in reports.values())
+    assert not list(tmp_path.glob(".simpler-dfx-*"))
+
+
+def _capture_two_runs():
+    worker = Worker.current()
+    chip = worker.register(ChipCallable.from_bytes(Path(sys.argv[1]).read_bytes()))
+    capture_root = Path(sys.argv[2])
+    config = CallConfig()
+    config.enable_dep_gen = True
+    config.output_prefix = str(capture_root)
+    shape = (N_ROWS, N_COLS)
+    size = N_ROWS * N_COLS * 4
+    with ExitStack() as allocations:
+        rows = []
+        for chip_id in range(2):
+            args = TaskArgs()
+            for value, direction in (
+                (chip_id + 1, TensorArgType.INPUT),
+                (2, TensorArgType.INPUT),
+                (0, TensorArgType.OUTPUT_EXISTING),
+            ):
+                backing = worker.create_buffer(size)
+                allocations.callback(worker.release_buffer, backing)
+                ctypes.memmove(backing.base, struct.pack("f", value) * (N_ROWS * N_COLS), size)
+                args.add_tensor(backing.tensor(shape, DataType.FLOAT32), direction)
+            rows.append((args, backing))
+
+        def graph(orch, _args, cfg):
+            for chip_id, (args, _) in enumerate(rows):
+                orch.submit_next_level(chip, args, cfg, worker=chip_id)
+
+        for _ in range(2):
+            worker.run(graph, config=config)
+        worker.flush_diagnostics(timeout=30)
+        for chip_id, (_, out) in enumerate(rows):
+            assert ctypes.string_at(out.base, size) == struct.pack("f", chip_id + 3) * (N_ROWS * N_COLS)
+            for capture in range(2):
+                directory = capture_root / f"rank{chip_id}" / f"d{capture}"
+                assert json.loads((directory / "deps.json").read_text())["tasks"]
+                assert not (directory / "deps.json.tmp").exists()

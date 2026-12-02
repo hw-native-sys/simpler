@@ -45,7 +45,7 @@ def chip(monkeypatch, request):
             get_binaries=lambda *_: SimpleNamespace(host_path="unused", aicpu_path="unused", aicore_path="unused")
         ),
     )
-    worker = Worker(level=2, device_id=0, platform="a2a3sim", runtime=request.param)
+    worker = Worker(level=2, _mpi_job_rank=True, device_id=0, platform="a2a3sim", runtime=request.param)
     callable = worker.register(ChipCallable.build(signature=[], func_name="close_probe", binary=b"\x00", children=[]))
     worker.init()
     impl = worker._chip_worker

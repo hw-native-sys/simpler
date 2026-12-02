@@ -20,6 +20,8 @@ from __future__ import annotations
 
 import pytest
 
+from tests.ut.py.mpi_worker_topology import bind_region_ranks
+
 
 def _session_worker():
     from simpler.worker import Worker
@@ -118,7 +120,7 @@ def test_close_flush_shares_one_budget_across_chips(monkeypatch):
     orch = _RecordingOrch()
     worker._orch = orch
     # Only counted, never mapped: this phase reads the child count.
-    worker._chip_shms = [object(), object(), object(), object()]
+    bind_region_ranks(worker, range(4))
     worker._config["collect_across_runs"] = True
 
     assert worker._close_flush_diagnostics() is None
@@ -145,7 +147,7 @@ def test_close_flush_aggregates_every_chips_failure():
     worker = _make_worker(3)
     orch = _FailingOrch()
     worker._orch = orch
-    worker._chip_shms = [object(), object()]
+    bind_region_ranks(worker, range(2))
     worker._config["collect_across_runs"] = True
 
     error = worker._close_flush_diagnostics()
@@ -153,3 +155,28 @@ def test_close_flush_aggregates_every_chips_failure():
     assert isinstance(error, RuntimeError)
     assert "chip 0 refused" in str(error)
     assert "chip 1 refused" in str(error)
+
+
+def test_retained_mpi_capture_requires_the_parents_directory(tmp_path):
+    from types import SimpleNamespace
+
+    from simpler.remote_l3_session import _mpi_diagnostic_prefix
+    from simpler.task_interface import CallConfig
+
+    worker = _make_worker(2)
+    worker._config["collect_across_runs"] = True
+    parent = _make_worker(3)
+    parent._config["collect_across_runs"] = True
+    parent._mpi_direct_session = SimpleNamespace(session_id=17, parent_rank=1)
+    config = CallConfig()
+    config.output_prefix = str(tmp_path)
+    config.enable_dep_gen = True
+    manifest = {"session_id": 17, "parent_rank": 1, "worker_id": 3}
+    with pytest.raises(RuntimeError, match="cannot access the parent's output"):
+        _mpi_diagnostic_prefix(worker, manifest, config, 4)
+    parent._prepare_mpi_diagnostics(config)
+    try:
+        assert _mpi_diagnostic_prefix(worker, manifest, config, 4) == str(tmp_path / "rank3" / "d4")
+    finally:
+        parent._release_mpi_diagnostics_witnesses()
+    assert list(tmp_path.iterdir()) == []

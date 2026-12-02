@@ -8,9 +8,14 @@
 # -----------------------------------------------------------------------------------------------------------
 """Blocking notifications for the joined-launch test's isolated hardware owner."""
 
+import ctypes
 import json
 import select
+import sys
 import time
+from pathlib import Path
+
+from simpler.remote_l3_protocol import PROTOCOL_VERSION
 
 
 class NotificationInbox:
@@ -80,7 +85,7 @@ def build_notify_helper():
 
 def check_identity(event, identity):
     """The notification names the exact mailbox dispatch, not only a reused slot."""
-    from simpler.worker import _TASK_PROTOCOL_VERSION  # noqa: PLC0415
+    from simpler.remote_l3_protocol import PROTOCOL_VERSION  # noqa: PLC0415
 
     fields = (
         "run_id",
@@ -91,7 +96,7 @@ def check_identity(event, identity):
         "group_index",
         "group_size",
     )
-    expected = [_TASK_PROTOCOL_VERSION, *(identity[key] for key in fields)]
+    expected = [PROTOCOL_VERSION, *(identity[key] for key in fields)]
     assert event["pid"] == identity["host_pid"] and event["identity"] == expected, (
         f"notification belongs to a different dispatch: {event}; expected {identity}"
     )
@@ -128,11 +133,8 @@ class NotifyGate:
 class NativeNotifications:
     """Test-scoped activation observer and blocking socket transport; no polling or timing oracle."""
 
-    def __init__(self, prefixes, library):
-        import ctypes  # noqa: PLC0415
-        import os  # noqa: PLC0415
+    def __init__(self, prefixes, socket_name):
         import socket  # noqa: PLC0415
-        import uuid  # noqa: PLC0415
         from pathlib import Path  # noqa: PLC0415
 
         from .process import retain_until_owner_exit  # noqa: PLC0415
@@ -140,23 +142,12 @@ class NativeNotifications:
         self.gates = {Path(prefix).resolve(): NotifyGate(self, index + 1) for index, prefix in enumerate(prefixes)}
         self.listener = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
         self.listener.settimeout(10)
-        name = f"dfx-notify-{os.getpid()}-{uuid.uuid4().hex[:12]}"
-        self.listener.bind("\0" + name)
+        self.listener.bind("\0" + socket_name)
         self.listener.listen(1)
         self.inbox = None
         self.pids = set()
         self.activations = {}
         self.launches = {}
-        self.library = ctypes.CDLL(str(library))
-        self.library.joined_notify_configure.argtypes = [ctypes.c_char_p]
-        self.library.joined_notify_configure.restype = None
-        self.library.joined_notify_configure(name.encode())
-        self.library.joined_notify_begin.argtypes = [ctypes.c_uint64, ctypes.POINTER(ctypes.c_uint64)]
-        self.library.joined_notify_begin.restype = None
-        self.library.joined_notify_end.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int]
-        self.library.joined_notify_end.restype = None
-        self.library.joined_notify_launched.argtypes = [ctypes.POINTER(ctypes.c_uint64)]
-        self.library.joined_notify_launched.restype = None
         retain_until_owner_exit(self)
 
     def gate(self, prefix):
@@ -195,67 +186,6 @@ class NativeNotifications:
             self.launches[run_id] = self.wait("launch", timeout, run_id=run_id)
         return self.launches[run_id]
 
-    def observe(self):
-        """Observe real activation/progress transitions; flush native receipts before notifying."""
-        import contextlib  # noqa: PLC0415
-        import ctypes  # noqa: PLC0415
-        import sys  # noqa: PLC0415
-        from pathlib import Path  # noqa: PLC0415
-
-        from _task_interface import _flush_host_log  # noqa: PLC0415
-
-        @contextlib.contextmanager
-        def installed():
-            previous = sys.getprofile()
-            launched = set()
-
-            def profile(frame, event, result):
-                if previous is not None:
-                    previous(frame, event, result)
-                name = frame.f_code.co_name
-                if frame.f_globals.get("__name__") != "simpler.worker" or name not in (
-                    "activate_run",
-                    "republish_native_preparation",
-                ):
-                    return
-                staged = frame.f_locals["staged"]
-                if name == "activate_run" and event == "call":
-                    prefix = Path(staged.config.output_prefix).resolve()
-                    matching = [gate for path, gate in self.gates.items() if prefix == path or path in prefix.parents]
-                    assert len(matching) <= 1, "ambiguous gate prefix"
-                    token = matching[0].token if matching else 0
-                    self.library.joined_notify_begin(token, (ctypes.c_uint64 * 8)(*staged.identity))
-                elif name == "activate_run" and event == "return":
-                    if result is True:
-                        disposition = staged.chip_run.preparation_disposition
-                        assert _flush_host_log(1000), "activation receipt log flush failed"
-                        self.library.joined_notify_end(
-                            staged.native_activated,
-                            staged.chip_run.launched,
-                            int(getattr(disposition, "value", disposition)),
-                        )
-                    else:
-                        self.library.joined_notify_end(0, 0, 0)
-                # This real progress checkpoint is also reached after done()
-                # retries a deferred launch. Reading launched never drives it.
-                if (
-                    event == "return"
-                    and staged.native_activated
-                    and staged.identity not in launched
-                    and staged.chip_run.launched
-                ):
-                    assert _flush_host_log(1000), "launch receipt log flush failed"
-                    self.library.joined_notify_launched((ctypes.c_uint64 * 8)(*staged.identity))
-                    launched.add(staged.identity)
-
-            sys.setprofile(profile)
-            try:
-                yield
-            finally:
-                sys.setprofile(previous)
-
-        return installed()
-
     def close(self):
         for gate in self.gates.values():
             gate.close()
@@ -263,3 +193,85 @@ class NativeNotifications:
             self.command("close", "closed", 10)
             self.inbox.channel.close()
         self.listener.close()
+
+
+class LeafNotifications:
+    """Observe the physical MPI chip's real activation and accepted receipts."""
+
+    def __init__(self, socket_name, prefixes, library):
+        from _task_interface import _flush_host_log  # noqa: PLC0415 -- loaded only in the selected rank entry point
+
+        self.library = ctypes.CDLL(str(library))
+        self.library.joined_notify_configure.argtypes = [ctypes.c_char_p]
+        self.library.joined_notify_configure.restype = None
+        self.library.joined_notify_configure(socket_name.encode())
+        self.library.joined_notify_begin.argtypes = [ctypes.c_uint64, ctypes.POINTER(ctypes.c_uint64)]
+        self.library.joined_notify_begin.restype = None
+        self.library.joined_notify_end.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int]
+        self.library.joined_notify_end.restype = None
+        self.library.joined_notify_launched.argtypes = [ctypes.POINTER(ctypes.c_uint64)]
+        self.library.joined_notify_launched.restype = None
+
+        self.previous = sys.getprofile()
+        stages = {}
+        gates = {Path(path).resolve(): i + 1 for i, path in enumerate(prefixes)}
+
+        def profile(frame, event, result):
+            if self.previous is not None:
+                self.previous(frame, event, result)
+            if frame.f_globals.get("__name__") != "simpler.mpi_chip_progress":
+                return
+            name = frame.f_code.co_name
+            values = frame.f_locals
+            if name == "stage" and event == "call":
+                stages[values["sequence"]] = values["dispatch"]
+                return
+            if name == "_retire" and event == "return":
+                stages.pop(values["seq"], None)
+                return
+            if name == "activate":
+                seq = values["sequence"]
+            elif name == "_progress" and values["kind"] == 1 and event == "call":
+                seq = values["seq"]
+            else:
+                return
+            driver = values["self"]
+            task = driver.tasks.get(seq)
+            if task is None or task.native is None or seq not in stages:
+                return
+            capture = stages[seq]
+            parent = capture.identity
+            slot, generation, dispatch_id = task.native.lease_identity
+            identity = (ctypes.c_uint64 * 8)(
+                PROTOCOL_VERSION,
+                parent.run_id,
+                slot,
+                generation,
+                dispatch_id,
+                parent.task_slot,
+                parent.group_index,
+                parent.group_size,
+            )
+            if name == "activate" and event == "call":
+                prefix = Path(capture.capture_prefix).resolve()
+                matching = [token for path, token in gates.items() if prefix == path or path in prefix.parents]
+                assert len(matching) <= 1
+                self.library.joined_notify_begin(matching[0] if matching else 0, identity)
+            elif name == "activate" and event == "return":
+                assert _flush_host_log(1000), "chip activation log flush failed"
+                self.library.joined_notify_end(
+                    task.activated, task.native.launched, int(task.native.preparation_disposition.value)
+                )
+            elif name == "_progress":
+                assert _flush_host_log(1000), "chip launch log flush failed"
+                self.library.joined_notify_launched(identity)
+
+        sys.setprofile(profile)
+
+    def close(self):
+        sys.setprofile(self.previous)
+
+
+def install_leaf_notifications(context):
+    p = context.parameters
+    return LeafNotifications(p["socket"], p["prefixes"], p["library"])

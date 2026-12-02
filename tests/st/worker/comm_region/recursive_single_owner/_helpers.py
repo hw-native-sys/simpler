@@ -12,11 +12,12 @@ from __future__ import annotations
 
 import contextvars
 import ctypes
-import multiprocessing
+import fcntl
 import os
 import struct
 from collections.abc import Callable
 from enum import IntEnum
+from pathlib import Path
 from typing import Any
 
 from _task_interface import _worker_host_mapped_region_close  # pyright: ignore[reportMissingImports]
@@ -259,23 +260,6 @@ def make_l3_submit(chip_handle) -> Callable[[Any, Any, CallConfig], None]:
     return _submit
 
 
-def make_l3_forward(chip_handle):
-    def l3_forward(orch, args, cfg):
-        chip_args = TaskArgs()
-        for index in range(args.scalar_count()):
-            chip_args.add_scalar(int(args.scalar(index)))
-        orch.submit_next_level(chip_handle, chip_args, cfg, worker=0)
-
-    return l3_forward
-
-
-def make_l4_submit(l3_handle, l3_worker_id: int) -> Callable[[Any, Any, CallConfig], None]:
-    def _submit(orch_handle, region, cfg):
-        orch_handle.submit_next_level(l3_handle, _chip_task_args(region), cfg, worker=int(l3_worker_id))
-
-    return _submit
-
-
 class _LifecycleEventKind(IntEnum):
     IMPORT_PAYLOAD = 1
     IMPORT_COUNTER = 2
@@ -288,8 +272,7 @@ class _LifecycleEventKind(IntEnum):
 
 
 _RECORDER_EVENT_LIMIT = 16
-_RECORDER_RECORD_FIELDS = 3
-_RECORDER_SLOT_COUNT = 1 + _RECORDER_EVENT_LIMIT * _RECORDER_RECORD_FIELDS
+_EVENT_RECORD = struct.Struct("<QQQ")
 _RELEASE_RESOURCE_ID: contextvars.ContextVar[int] = contextvars.ContextVar(
     "recursive_single_owner_release_resource_id", default=0
 )
@@ -306,29 +289,19 @@ _LIFECYCLE_KIND_ORDER = (
 
 
 class _LifecycleRecorder:
-    def __init__(self) -> None:
-        self._storage = multiprocessing.Array(ctypes.c_uint64, _RECORDER_SLOT_COUNT, lock=True)
+    def __init__(self, journal: Path) -> None:
+        self.journal = journal
         self.restore: Callable[[], None] | None = None
 
     def append(self, kind: int, provider_resource_id: int, part_kind: int) -> None:
-        with self._storage.get_lock():
-            count = int(self._storage[0])
-            if count >= _RECORDER_EVENT_LIMIT:
+        with self.journal.open("ab", buffering=0) as stream:
+            fcntl.flock(stream, fcntl.LOCK_EX)
+            if stream.tell() >= _RECORDER_EVENT_LIMIT * _EVENT_RECORD.size:
                 raise AssertionError("lifecycle recorder overflow")
-            base = 1 + count * _RECORDER_RECORD_FIELDS
-            self._storage[base] = int(kind)
-            self._storage[base + 1] = int(provider_resource_id)
-            self._storage[base + 2] = int(part_kind)
-            self._storage[0] = count + 1
+            stream.write(_EVENT_RECORD.pack(kind, provider_resource_id, part_kind))
 
     def events(self) -> list[tuple[int, int, int]]:
-        with self._storage.get_lock():
-            count = int(self._storage[0])
-            records = []
-            for index in range(count):
-                base = 1 + index * _RECORDER_RECORD_FIELDS
-                records.append((int(self._storage[base]), int(self._storage[base + 1]), int(self._storage[base + 2])))
-            return records
+        return list(_EVENT_RECORD.iter_unpack(self.journal.read_bytes()))
 
 
 class _LeaseProxy:
@@ -435,8 +408,8 @@ def _lookup_release_resource_id(worker: Worker, session_instance_id: bytes, tran
     raise AssertionError("delegated release has no matching instance resource id")
 
 
-def install_lifecycle_recorder(worker: Worker) -> _LifecycleRecorder:
-    recorder = _LifecycleRecorder()
+def install_lifecycle_recorder(worker: Worker, journal: Path) -> _LifecycleRecorder:
+    recorder = _LifecycleRecorder(journal)
     original_import = worker._import_region_part_lease
     original_release = worker._dispatch_delegated_release
     original_store_release = ProviderRegionStore.release

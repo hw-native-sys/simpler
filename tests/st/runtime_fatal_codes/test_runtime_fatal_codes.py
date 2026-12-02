@@ -44,6 +44,7 @@ from simpler_setup.elf_parser import extract_text_section
 from simpler_setup.kernel_compiler import KernelCompiler
 from simpler_setup.log_config import configure_logging
 from simpler_setup.pto_isa import ensure_pto_isa_root
+from simpler_setup.scene_test import scene_level
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 RUNTIME = "tensormap_and_ringbuffer"
@@ -305,6 +306,7 @@ def _make_worker(platform: str, device_id: int, case_name: str, monkeypatch):
 @pytest.mark.device_count(1)
 @pytest.mark.runtime(RUNTIME)
 @pytest.mark.parametrize("case_name", _SIM_CASE_PARAMS)
+@scene_level(2)
 def test_fatal_code_surfaces_on_sim(st_platform, st_device_ids, case_name, monkeypatch, capfd, drain_host_log):
     """sim: the runtime status (``code -N``) reaches the host directly."""
     configure_logging("error")
@@ -332,6 +334,7 @@ def test_fatal_code_surfaces_on_sim(st_platform, st_device_ids, case_name, monke
     "case_name",
     [pytest.param(name, marks=[] if name == "explicit_fatal" else pytest.mark.manual(["a2a3"])) for name in CASES],
 )
+@scene_level(2)
 def test_device_error_class_reaches_host_log(st_platform, st_device_ids, case_name, monkeypatch, capfd, drain_host_log):
     """onboard: the watchdog may mask the code as 507xxx, but the device class still reaches the host log."""
     # warning, not error: the run-result fallback asserted below is a LOG_WARN.
@@ -371,6 +374,7 @@ _DFX_ON_FAILURE_CASE = "scope_deadlock"
 @pytest.mark.device_count(1)
 @pytest.mark.runtime(RUNTIME)
 @pytest.mark.manual(["a2a3"])
+@scene_level(2)
 def test_failed_run_exports_its_diagnostics(st_platform, st_device_ids, monkeypatch, tmp_path):
     """A run that fails still exports the collectors it armed."""
     configure_logging("error")

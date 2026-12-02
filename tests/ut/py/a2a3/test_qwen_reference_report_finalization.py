@@ -56,7 +56,9 @@ def consumer(monkeypatch, tmp_path):
             "CallConfig": SimpleNamespace,
             "TensorArgType": SimpleNamespace(INPUT=0, OUTPUT_EXISTING=1),
         },
-        "simpler.worker": {"Worker": Mock(return_value=worker)},
+        "simpler.worker": {
+            "Worker": Mock(current=Mock(return_value=worker), _in_mpi_application=Mock(return_value=True))
+        },
         "standalone_adapter": {"StandaloneDecodeAdapter": Mock(return_value=adapter)},
         "weights": {"iter_kernel_weights": Mock(), "rope_tables": Mock()},
         "simpler_setup.torch_interop": {"torch_dtype_to_datatype": Mock()},
@@ -139,7 +141,9 @@ def test_reference_report_finalizes_after_cleanup(consumer, monkeypatch, failure
         execution_error.__context__ = underlying_error
     close_error = RuntimeError("cleanup failed") if close_fails else None
     write_errors = []
-    if failure_stage:
+    if failure_stage == "init":
+        consumer.module.Worker.current.side_effect = execution_error
+    elif failure_stage:
         target = consumer.handle if failure_stage == "result" else consumer.worker
         getattr(target, failure_stage).side_effect = execution_error
     consumer.worker.close.side_effect = close_error
@@ -148,7 +152,7 @@ def test_reference_report_finalizes_after_cleanup(consumer, monkeypatch, failure
 
     def write_report(path, text, *args, **kwargs):
         if path.name == "result.json":
-            consumer.worker.close.assert_called_once_with()
+            assert consumer.worker.close.call_count == (0 if failure_stage == "init" else 1)
             reports.append(json.loads(text))
             if write_fails:
                 error = OSError("report storage failed")
@@ -169,7 +173,7 @@ def test_reference_report_finalizes_after_cleanup(consumer, monkeypatch, failure
         assert all(error in chain for error in write_errors)
     else:
         assert consumer.module.cli() == 0
-    consumer.worker.close.assert_called_once_with()
+    assert consumer.worker.close.call_count == (0 if failure_stage == "init" else 1)
     if write_fails:
         assert not (consumer.output / "result.json").exists()
     else:
@@ -202,7 +206,7 @@ def test_reference_setup_failure_keeps_original_error_when_reporting_fails(consu
         consumer.module.cli()
     assert caught.value is error
     assert _contexts(error) == [error, *write_errors]
-    consumer.module.Worker.assert_not_called()
+    consumer.module.Worker.current.assert_not_called()
 
 
 def test_reference_successful_system_exit_does_not_write_failure(consumer, monkeypatch):

@@ -11,14 +11,14 @@
 import contextlib
 import os
 import threading
-import time
 import uuid
 from pathlib import Path
-from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import simpler.worker as worker_mod
-from simpler.worker import CleanupJournal, Worker, _journal_child_survivors, _Lifecycle, _shm_name
+from simpler.mpi_direct_topology import MpiDirectTopology
+from simpler.worker import CleanupJournal, Worker, _Lifecycle, _shm_name
 
 from ._harness import TEST_WALL_BUDGET_S, TickingClock, hard_timeout
 
@@ -35,36 +35,19 @@ def _run_catch(fn):
         return e
 
 
-def _init_hangs(*_a, **_k):
-    time.sleep(3600)
+def _startup_root():
+    topology = MpiDirectTopology.local("a2a3sim", device_ids=[], num_sub_workers=1)
+    worker = Worker(level=3, num_sub_workers=1, startup_timeout_s=_DEADLINE_AFTER_WATCHDOG_S)
+    hub = Mock(session_snapshot=Mock(return_value=(False, "", ())))
+    worker._configure_mpi_direct(topology, 1, hub, start_progress=lambda: None)
+    return worker
 
 
-def _init_raises(*_a, **_k):
-    raise RuntimeError("injected inner init failure")
-
-
-def _l3_child(sub_fn=None, num_sub_workers=1):
-    l3 = Worker(level=3, num_sub_workers=num_sub_workers)
-    l3.register(sub_fn if sub_fn is not None else (lambda args: None))
-    return l3
-
-
-def _comm_marker_owner(monkeypatch, tmp_path, nested):
-    l3 = Worker(level=3, num_sub_workers=0)
-    owner = Worker(level=4, num_sub_workers=0) if nested else l3
-    if nested:
-        owner.add_worker(l3)
-    owner._assign_shm_namespace()
+def _comm_marker_owner(monkeypatch, tmp_path):
+    worker = Worker(level=3, num_sub_workers=0)
+    worker._assign_shm_namespace()
     monkeypatch.setattr(worker_mod, "_COMM_ROOTINFO_DIR", str(tmp_path))
-    group = os.getpgrp() + int(nested)
-    with monkeypatch.context() as patch:
-        patch.setattr(os, "getpgrp", lambda: group)
-        rootinfo = Path(l3._comm_plan_rootinfo_path())
-    return owner, rootinfo, group
-
-
-def _trivial_orch(orch, args, config):
-    return None
+    return worker, Path(worker._comm_plan_rootinfo_path())
 
 
 class TestCleanupJournal:
@@ -139,16 +122,14 @@ class TestCloseDuringInitializing:
         entered = threading.Event()
         release = threading.Event()
         cancel_latched = threading.Event()
-        orig = Worker._start_hierarchical
 
         def paused_start(self):
             entered.set()
             assert release.wait(10.0)
-            return orig(self)
+            self._mpi_direct_session.active = True
 
         monkeypatch.setattr(Worker, "_start_hierarchical", paused_start)
-        w = Worker(level=3, num_sub_workers=1, startup_timeout_s=_DEADLINE_AFTER_WATCHDOG_S)
-        w.register(lambda args: None)
+        w = _startup_root()
         real_monotonic = worker_mod._monotonic
 
         def observe_cancel():
@@ -184,19 +165,17 @@ class TestCloseDuringInitializing:
         its unwind deadline instead of blocking forever."""
         entered = threading.Event()
         release = threading.Event()
-        orig = Worker._start_hierarchical
 
         def paused_start(self):
             entered.set()
             assert release.wait(30.0)
-            return orig(self)
+            self._mpi_direct_session.active = True
 
         monkeypatch.setattr(Worker, "_start_hierarchical", paused_start)
         monkeypatch.setattr(worker_mod, "_CLOSE_CANCEL_UNWIND_TIMEOUT_S", 0.5)
         clock = TickingClock()
         monkeypatch.setattr(worker_mod, "_monotonic", clock.monotonic)
-        w = Worker(level=3, num_sub_workers=1, startup_timeout_s=_DEADLINE_AFTER_WATCHDOG_S)
-        w.register(lambda args: None)
+        w = _startup_root()
 
         def owner_body():
             _run_catch(w.init)
@@ -217,7 +196,6 @@ class TestCloseDuringInitializing:
     def test_same_thread_close_during_init_rejected(self, monkeypatch):
         entered = threading.Event()
         release = threading.Event()
-        orig = Worker._start_hierarchical
 
         def paused_start(self):
             entered.set()
@@ -225,11 +203,10 @@ class TestCloseDuringInitializing:
             assert isinstance(err, RuntimeError)
             assert "init-owner" in str(err)
             assert release.wait(10.0)
-            return orig(self)
+            self._mpi_direct_session.active = True
 
         monkeypatch.setattr(Worker, "_start_hierarchical", paused_start)
-        w = Worker(level=3, num_sub_workers=1, startup_timeout_s=_DEADLINE_AFTER_WATCHDOG_S)
-        w.register(lambda args: None)
+        w = _startup_root()
         try:
             with _hard_timeout(_TEST_WALL_BUDGET_S):
                 release.set()
@@ -254,94 +231,8 @@ class TestClosedAbsorption:
         w.close()
 
 
-class TestJournalInAbortHierarchical:
-    class _FakeShm:
-        def __init__(self):
-            self.buf = bytearray(worker_mod.mailbox_size(worker_mod._DEFAULT_PIPELINE_DEPTH_REQUEST))
-            self.close_count = 0
-            self.unlink_count = 0
-
-        def close(self):
-            self.close_count += 1
-
-        def unlink(self):
-            self.unlink_count += 1
-
-    def test_unreaped_sigkill_survivor_is_journaled_with_live_shm(self, monkeypatch):
-        """Signal delivery is not reap: abort must retain the pid/shm pair."""
-        w = Worker(level=3, num_sub_workers=0)
-        shm = self._FakeShm()
-        w._chip_pids = [12345]
-        w._chip_shms = [shm]
-        monkeypatch.setattr(os, "kill", lambda *_args: None)
-        monkeypatch.setattr(os, "killpg", lambda *_args: None)
-        monkeypatch.setattr(os, "waitpid", lambda *_args: (0, 0))
-
-        w._abort_hierarchical(deadline=time.monotonic() - 1.0)
-
-        assert not w._cleanup_journal.empty
-        assert shm.close_count == 0
-        assert shm.unlink_count == 0
-
-    def test_journal_reclaims_child_already_reaped_elsewhere(self, monkeypatch):
-        """ECHILD proves the pid is gone and permits release of its mailbox."""
-        journal = CleanupJournal()
-        shm = self._FakeShm()
-        monkeypatch.setattr(os, "waitpid", lambda *_args: (_ for _ in ()).throw(ChildProcessError()))
-        _journal_child_survivors(journal, [], [], [shm], [12345], [], [], set())
-
-        assert journal.drive() is None
-        assert journal.empty
-        assert shm.close_count == 1
-        assert shm.unlink_count == 1
-
-    def test_journal_persists_after_close_failure(self):
-        """A journal entry added before close() persists through a failed
-        close() and is retried by a second close()."""
-        w = Worker(level=3, num_sub_workers=1)
-        w.register(lambda args: None)
-        attempts = []
-
-        def fail_then_ok():
-            attempts.append(1)
-            if len(attempts) == 1:
-                raise RuntimeError("transient journal failure")
-
-        w._cleanup_journal.add("child", "test", fail_then_ok)
-        # First close: journal drive fails, entry stays.
-        err1 = _run_catch(w.close)
-        assert err1 is not None
-        assert "transient journal failure" in str(err1)
-        assert not w._cleanup_journal.empty
-        assert w._lifecycle is worker_mod._Lifecycle.CLOSED
-        # The attempt is incomplete — journal still has entries.
-        assert w._close_completion is not None
-        assert w._close_completion.incomplete
-        assert w._close_completion.done
-        # Second close: retries the journal, succeeds.
-        err2 = _run_catch(w.close)
-        assert err2 is None
-        assert w._cleanup_journal.empty
-        assert attempts == [1, 1]
-
-    def test_fully_reaped_abort_leaves_empty_journal(self, monkeypatch):
-        l3 = _l3_child()
-        l3.init = _init_raises
-        w4 = Worker(level=4, num_sub_workers=0, startup_timeout_s=_DEADLINE_AFTER_WATCHDOG_S)
-        w4.register(_trivial_orch)
-        w4.add_worker(l3)
-        try:
-            with _hard_timeout(_TEST_WALL_BUDGET_S):
-                with pytest.raises(RuntimeError, match="injected inner init failure"):
-                    w4.init()
-            assert w4._cleanup_journal.empty
-            assert w4._next_level_pids == []
-        finally:
-            w4.close()
-
-
 class TestJournalRetryOnClose:
-    def test_domain_retirement_error_survives_failed_child_exit(self, monkeypatch):
+    def test_domain_retirement_error_survives_failed_rank_resource_cleanup(self, monkeypatch):
         worker = Worker(level=3, num_sub_workers=0)
         domain = worker_mod.CommDomainHandle(
             name="rejected", workers=(), contexts={}, allocation_id=7, _release_fn=lambda _handle: None
@@ -349,69 +240,50 @@ class TestJournalRetryOnClose:
         domain._released = True
         worker._domain_free_results[7] = RuntimeError("backend reclamation failed")
         worker._defer_domain_retirement(domain)
-        child_error = RuntimeError("child teardown: pid 123 exited with code 1")
-
-        def reap(_deadline):
-            raise child_error
-
-        monkeypatch.setattr(worker, "_reclaim_child_groups", reap)
-        try:
+        cleanup_error = RuntimeError("rank heap cleanup failed")
+        with monkeypatch.context() as patch:
+            patch.setattr(worker, "_release_named_heap_backings", Mock(side_effect=[cleanup_error, None]))
             with pytest.raises(RuntimeError, match="window reclamation is unconfirmed") as failure:
                 worker._teardown_ready_tree()
-            assert failure.value.__cause__ is child_error
-            assert "child teardown: pid 123 exited with code 1" in str(failure.value)
+            assert failure.value.__cause__ is cleanup_error
             assert not domain.freed
-            assert [(kind, identity) for kind, identity, _ in worker._cleanup_journal._entries] == [
-                ("domain-retirement", "True:7")
-            ]
-            monkeypatch.setattr(worker, "_reclaim_child_groups", lambda _deadline: None)
-            with pytest.raises(RuntimeError, match="window reclamation is unconfirmed"):
-                worker._teardown_ready_tree()
-            assert not domain.freed
-        finally:
-            monkeypatch.setattr(worker, "_reclaim_child_groups", lambda _deadline: None)
-            worker._domain_free_results[7] = None
-            worker.close()
+        with pytest.raises(RuntimeError, match="window reclamation is unconfirmed"):
+            worker._teardown_ready_tree()
+        assert not domain.freed
+        worker._domain_free_results[7] = None
+        worker.close()
+        assert domain.freed
 
-    def test_child_journal_driven_after_shutdown_phase(self, monkeypatch):
-        """A retained child cannot fence the SHUTDOWN that lets it converge."""
-        w = Worker(level=3, num_sub_workers=1)
-        w.register(lambda args: None)
+    def test_rank_heap_journal_runs_after_native_shutdown(self, monkeypatch):
+        worker = Worker(level=3, num_sub_workers=0)
         events = []
-        w._cleanup_journal.add("child", "test", lambda: events.append("journal"))
-        monkeypatch.setattr(w, "_broadcast_child_shutdown", lambda _shms: events.append("shutdown"))
-        w.close()
-        assert events[-1] == "journal"
-        assert "shutdown" in events[:-1]
-        assert w._cleanup_journal.empty
+        worker._worker = Mock(close=Mock(side_effect=lambda: events.append("shutdown")))
+        monkeypatch.setattr(worker, "_release_named_heap_backings", lambda: events.append("unlink"))
+        worker._teardown_ready_tree()
+        assert events == ["shutdown", "unlink"]
+        assert worker._cleanup_journal.empty
 
-    def test_comm_marker_cleanup_retries_after_child_exit(self, monkeypatch, tmp_path):
-        w = Worker(level=3, num_sub_workers=1)
-        w.register(lambda args: None)
-        monkeypatch.setattr(worker_mod, "_COMM_ROOTINFO_DIR", str(tmp_path))
-        w._assign_shm_namespace()
-        namespace = Path(w._comm_plan_rootinfo_path()).parent.parent
-        attempts = []
+    def test_transient_marker_cleanup_retries_after_close(self, monkeypatch, tmp_path):
+        worker, rootinfo = _comm_marker_owner(monkeypatch, tmp_path)
+        rootinfo.touch()
+        unlink_markers = worker._unlink_comm_markers
+        failed = False
 
-        def fail_then_ok():
-            attempts.append(1)
-            if len(attempts) == 1:
-                raise RuntimeError("transient failure")
+        def transient_failure():
+            nonlocal failed
+            if not failed:
+                failed = True
+                raise PermissionError("transient marker unlink")
+            unlink_markers()
 
-        w._cleanup_journal.add("child", "test", fail_then_ok)
-        # First close: journal drive fails, entry stays, error surfaces.
-        err1 = _run_catch(w.close)
-        assert err1 is not None
-        assert "transient failure" in str(err1)
-        assert not w._cleanup_journal.empty
-        assert w._lifecycle is worker_mod._Lifecycle.CLOSED
-        assert namespace.is_dir()
-        # Second close: retries the journal entry, succeeds.
-        err2 = _run_catch(w.close)
-        assert err2 is None
-        assert w._cleanup_journal.empty
-        assert attempts == [1, 1]
-        assert not list(tmp_path.iterdir())
+        monkeypatch.setattr(worker, "_unlink_comm_markers", transient_failure)
+        worker._cleanup_journal.add("shm", "comm markers", transient_failure)
+        with pytest.raises(PermissionError, match="transient marker unlink"):
+            worker.close()
+        assert not worker._cleanup_journal.empty and rootinfo.is_file()
+        assert worker._lifecycle is _Lifecycle.CLOSED
+        worker.close()
+        assert worker._cleanup_journal.empty and not rootinfo.exists()
 
     @pytest.mark.parametrize("startup_abort", [False, True])
     @pytest.mark.parametrize(
@@ -449,136 +321,38 @@ class TestShmNames:
     def test_shm_name_without_token(self):
         assert _shm_name("", "sub-0") is None
 
-    def test_root_assigns_unique_tokens_to_the_whole_nested_tree(self):
-        l3a = Worker(level=3, num_sub_workers=0)
-        l3b = Worker(level=3, num_sub_workers=0)
-        l4 = Worker(level=4, num_sub_workers=0)
-        l4.add_worker(l3a)
-        l4.add_worker(l3b)
-        l5 = Worker(level=5, num_sub_workers=0)
-        l5.add_worker(l4)
-
-        l5._assign_shm_namespace()
-
-        tokens = {l5._shm_token, l4._shm_token, l3a._shm_token, l3b._shm_token}
-        assert len(tokens) == 4
-        assert l5._shm_tree_tokens == tokens
-        assert l4._shm_tree_tokens == {l4._shm_token, l3a._shm_token, l3b._shm_token}
-
-    def test_root_namespace_scan_reclaims_nested_only(self):
-        if not os.path.isdir("/dev/shm"):
-            pytest.skip("namespace scanning requires Linux /dev/shm")
-        nested = Worker(level=3, num_sub_workers=0)
-        root = Worker(level=4, num_sub_workers=0)
-        root.add_worker(nested)
-        root._assign_shm_namespace()
-        nested_name = _shm_name(nested._shm_token, "sub-99")
-        foreign_name = _shm_name(uuid.uuid4().hex, "sub-99")
-        nested_shm = worker_mod.SharedMemory(create=True, size=8, name=nested_name)
-        foreign_shm = worker_mod.SharedMemory(create=True, size=8, name=foreign_name)
-        nested_shm.close()
-        foreign_shm.close()
+    def test_rank_owned_heap_unlink_retries_without_releasing_other_rank_backings(self, monkeypatch):
+        owner, other = Worker(level=3), Worker(level=3)
+        owner._assign_shm_namespace()
+        other._assign_shm_namespace()
+        assert owner._shm_token != other._shm_token
+        backings = []
         try:
-            root._unlink_shm_namespace(set())
+            for worker in (owner, other):
+                name = _shm_name(worker._shm_token, "heap-0")
+                shm = worker_mod.SharedMemory(name=name, create=True, size=8)
+                worker._named_heap_backings.append(shm)
+                backings.append(shm)
+            with monkeypatch.context() as patch:
+                patch.setattr(backings[0], "unlink", Mock(side_effect=PermissionError("owner unlink failed")))
+                with pytest.raises(PermissionError, match="owner unlink failed"):
+                    owner._teardown_ready_tree()
+                assert len(owner._cleanup_journal) == 1
+            owner._teardown_ready_tree()
+            assert owner._cleanup_journal.empty
             with pytest.raises(FileNotFoundError):
-                worker_mod.SharedMemory(name=nested_name)
-            reopened = worker_mod.SharedMemory(name=foreign_name)
-            reopened.close()
+                worker_mod.SharedMemory(name=backings[0].name)
+            foreign = worker_mod.SharedMemory(name=backings[1].name)
+            foreign.close()
         finally:
-            with contextlib.suppress(FileNotFoundError):
-                nested_shm.unlink()
-            with contextlib.suppress(FileNotFoundError):
-                foreign_shm.unlink()
+            for shm in backings:
+                shm.close()
+                with contextlib.suppress(FileNotFoundError):
+                    shm.unlink()
 
-    @pytest.mark.parametrize("kind", ["a3", "h"])
-    def test_host_backing_sweep_waits_for_the_creator_group(self, monkeypatch, kind):
-        posixshmem = pytest.importorskip("_posixshmem")
-        nested = Worker(level=3, num_sub_workers=0)
-        root = Worker(level=4, num_sub_workers=0)
-        root.add_worker(nested)
-        root._assign_shm_namespace()
-        own_group = os.getpgrp()
-        child_group = own_group + 1
-        backing = _shm_name(nested._shm_token, f"{kind}-{child_group:x}-backing")
-        local = _shm_name(root._shm_token, f"{kind}-{own_group:x}-local")
-        foreign = _shm_name(uuid.uuid4().hex, f"{kind}-{child_group:x}-foreign")
-        invalid = _shm_name(nested._shm_token, f"{kind}-0-invalid")
-        names = [backing, local, foreign, invalid]
-        unlinked = []
-        probe_error = None
-
-        def probe(group, sig):
-            assert (group, sig) == (child_group, 0)
-            if probe_error is not None:
-                raise probe_error
-
-        scandir = os.scandir
-        with monkeypatch.context() as patch:
-            patch.setattr(os.path, "isdir", lambda path: path == "/dev/shm")
-            patch.setattr(
-                os,
-                "scandir",
-                lambda path: [SimpleNamespace(name=name) for name in names] if path == "/dev/shm" else scandir(path),
-            )
-            patch.setattr(os, "killpg", probe)
-            patch.setattr(posixshmem, "shm_unlink", unlinked.append)
-            with pytest.raises(RuntimeError, match="still alive"):
-                root._reclaim_child_groups(time.monotonic())
-            assert unlinked == [] and not root._cleanup_journal.empty
-
-            probe_error = PermissionError("group visibility denied")
-            assert root._cleanup_journal.drive_kinds({"shm"}) is probe_error
-            assert unlinked == [] and not root._cleanup_journal.empty
-
-            probe_error = ProcessLookupError()
-            assert root._cleanup_journal.drive_kinds({"shm"}) is None
-            assert root._cleanup_journal.empty
-            assert unlinked == [f"/{backing}"]
-
-    @pytest.mark.parametrize("kind", ["a3", "h"])
-    def test_local_host_backing_sweep_waits_for_l2_and_retries_unlink(self, monkeypatch, kind):
-        posixshmem = pytest.importorskip("_posixshmem")
-        worker = Worker(level=3, num_sub_workers=0)
-        worker._assign_shm_namespace()
-        backing = _shm_name(worker._shm_token, f"{kind}-{os.getpgrp():x}-backing")
-        calls = []
-        child_alive = True
-        unlink_fails = True
-
-        def reap_l2():
-            if child_alive:
-                raise RuntimeError("L2 still alive")
-
-        def unlink(name):
-            calls.append(name)
-            if unlink_fails:
-                raise PermissionError("injected Host unlink failure")
-
-        monkeypatch.setattr(os.path, "isdir", lambda _path: True)
-        scandir = os.scandir
-        monkeypatch.setattr(
-            os, "scandir", lambda path: [SimpleNamespace(name=backing)] if path == "/dev/shm" else scandir(path)
-        )
-        monkeypatch.setattr(posixshmem, "shm_unlink", unlink)
-        worker._cleanup_journal.add("child", "chip survivor", reap_l2)
-        with pytest.raises(RuntimeError, match="unconfirmed L2 child exit"):
-            worker._reclaim_child_groups(time.monotonic())
-        assert calls == []
-
-        child_alive = False
-        assert worker._cleanup_journal.drive_kinds({"child"}) is None
-        error = worker._cleanup_journal.drive_kinds({"shm"})
-        assert isinstance(error, PermissionError)
-        assert not worker._cleanup_journal.empty
-
-        unlink_fails = False
-        assert worker._cleanup_journal.drive_kinds({"shm"}) is None
-        assert worker._cleanup_journal.empty
-        assert calls == [f"/{backing}"] * 2
-
-    @pytest.mark.parametrize("nested", [False, True], ids=["local", "nested"])
-    def test_comm_marker_sweep_waits_for_l2_and_retries_unlink(self, monkeypatch, tmp_path, nested):
-        owner, rootinfo_path, group = _comm_marker_owner(monkeypatch, tmp_path, nested)
+    def test_comm_marker_sweep_retries_unlink(self, monkeypatch, tmp_path):
+        owner, rootinfo_path = _comm_marker_owner(monkeypatch, tmp_path)
+        group = os.getpgrp()
         directory, rootinfo = rootinfo_path.parent, rootinfo_path.name
         marker = directory / f"{rootinfo}.destroy_failed.1"
         other_rootinfo = f"pto_multi_comm_{uuid.uuid4().hex}_{group:x}.bin"
@@ -598,32 +372,6 @@ class TestShmNames:
         for path in (*owned, unrelated, unrelated_ready, unrelated_pending):
             path.touch()
 
-        child_alive = True
-
-        def reap_l2():
-            if child_alive:
-                raise RuntimeError("L2 still alive")
-
-        def probe_group(pgid, sig):
-            assert (pgid, sig) == (group, 0)
-            if not child_alive:
-                raise ProcessLookupError
-
-        if nested:
-            # The L3 leader is already reaped. Its L2 descendants still own the group.
-            monkeypatch.setattr(os, "killpg", probe_group)
-        else:
-            owner._cleanup_journal.add("child", "chip survivor", reap_l2)
-        if nested:
-            with pytest.raises(RuntimeError, match="still alive"):
-                owner._reclaim_child_groups(time.monotonic())
-        else:
-            owner._reclaim_child_groups(time.monotonic())
-            assert isinstance(owner._cleanup_journal.drive_kinds({"shm"}), RuntimeError)
-        assert all(path.exists() for path in owned)
-
-        child_alive = False
-        assert owner._cleanup_journal.drive_kinds({"child"}) is None
         unlink = os.unlink
 
         def fail_unlink(path, *args, **kwargs):
@@ -633,7 +381,8 @@ class TestShmNames:
 
         with monkeypatch.context() as patch:
             patch.setattr(os, "unlink", fail_unlink)
-            assert isinstance(owner._cleanup_journal.drive_kinds({"shm"}), PermissionError)
+            with pytest.raises(PermissionError, match="injected marker unlink failure"):
+                owner._teardown_ready_tree()
             assert failed.exists()
 
         assert owner._cleanup_journal.drive_kinds({"shm"}) is None
@@ -641,9 +390,8 @@ class TestShmNames:
         assert all(not path.exists() for path in owned)
         assert unrelated.exists() and unrelated_ready.exists() and unrelated_pending.exists() and blocked.is_dir()
 
-    @pytest.mark.parametrize("nested", [False, True], ids=["local", "nested"])
-    def test_failed_comm_init_reclaims_owned_files(self, monkeypatch, tmp_path, nested):
-        owner, rootinfo, group = _comm_marker_owner(monkeypatch, tmp_path, nested)
+    def test_failed_comm_init_reclaims_owned_files(self, monkeypatch, tmp_path):
+        owner, rootinfo = _comm_marker_owner(monkeypatch, tmp_path)
         names = (
             rootinfo.name,
             f"{rootinfo.name}.tmp.123",
@@ -666,15 +414,7 @@ class TestShmNames:
         sibling_rootinfo.touch()
         sibling_marker = sibling_rootinfo.with_name(f"barrier_{sibling_rootinfo.name}_rootinfo_ready_1_0.ready")
         sibling_marker.touch()
-        if nested:
-
-            def owner_exited(pgid, sig):
-                assert (pgid, sig) == (group, 0)
-                raise ProcessLookupError
-
-            monkeypatch.setattr(os, "killpg", owner_exited)
-
-        owner._reclaim_child_groups(time.monotonic())
+        owner._teardown_worker_tree(startup_abort=True)
 
         assert owner._cleanup_journal.empty
         assert not rootinfo.parent.exists() and not rootinfo.parent.parent.exists()
@@ -684,28 +424,15 @@ class TestShmNames:
         worker = Worker(level=3, num_sub_workers=0)
         worker._assign_shm_namespace()
         monkeypatch.setattr(worker_mod, "_COMM_ROOTINFO_DIR", str(tmp_path))
-        worker._cleanup_journal.add("child", "unreaped startup child", lambda: None)
 
         worker._unlink_comm_markers()
 
         assert not list(tmp_path.iterdir())
 
-    def test_empty_comm_marker_directory_waits_for_owner_and_retries_removal(self, monkeypatch, tmp_path):
-        owner, rootinfo, group = _comm_marker_owner(monkeypatch, tmp_path, nested=True)
+    def test_empty_comm_marker_directory_retries_removal(self, monkeypatch, tmp_path):
+        owner, rootinfo = _comm_marker_owner(monkeypatch, tmp_path)
         directory = rootinfo.parent
-        child_alive = True
-
-        def probe_group(pgid, sig):
-            assert (pgid, sig) == (group, 0)
-            if not child_alive:
-                raise ProcessLookupError
-
-        monkeypatch.setattr(os, "killpg", probe_group)
-        with pytest.raises(RuntimeError, match="still alive"):
-            owner._reclaim_child_groups(time.monotonic())
         assert directory.is_dir() and not list(directory.iterdir())
-
-        child_alive = False
         rmdir = os.rmdir
 
         def fail_namespace_removal(path, *args, **kwargs):
@@ -715,7 +442,8 @@ class TestShmNames:
 
         with monkeypatch.context() as patch:
             patch.setattr(os, "rmdir", fail_namespace_removal)
-            assert isinstance(owner._cleanup_journal.drive_kinds({"shm"}), PermissionError)
+            with pytest.raises(PermissionError, match="injected namespace removal failure"):
+                owner._teardown_ready_tree()
         assert directory.parent.is_dir() and not directory.exists()
 
         assert owner._cleanup_journal.drive_kinds({"shm"}) is None

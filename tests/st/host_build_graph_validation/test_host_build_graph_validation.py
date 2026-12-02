@@ -28,6 +28,7 @@ from simpler.worker import Worker
 
 from simpler_setup.kernel_compiler import KernelCompiler
 from simpler_setup.pto_isa import ensure_pto_isa_root
+from simpler_setup.scene_test import scene_level
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 RUNTIME = "host_build_graph"
@@ -102,6 +103,7 @@ def _build_callable(platform: str) -> ChipCallable:
         for name in CASES
     ],
 )
+@scene_level(2)
 def test_invalid_input_reports_code_five(st_platform, st_device_ids, case_name, capfd, drain_host_log):
     worker = Worker(level=2, platform=st_platform, runtime=RUNTIME, device_id=int(st_device_ids[0]))
     buffer = None

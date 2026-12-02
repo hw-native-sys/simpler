@@ -15,24 +15,10 @@ from simpler_setup import SceneTestLevel, scene_level
 from .main import run
 
 
-def _device_spec(device_ids) -> str:
-    return ",".join(str(device_id) for device_id in device_ids)
-
-
 @scene_level(SceneTestLevel.NETWORK1)
 @pytest.mark.platforms(["a2a3"])
 @pytest.mark.runtime("tensormap_and_ringbuffer")
 @pytest.mark.device_count(1)
 @pytest.mark.network1_remote_device_count(1)
-def test_compute_then_tload_mixed_l3(
-    st_platform, st_device_ids, st_network1_peer, st_network1_remote_device_ids, st_network1_logs
-):
-    rc = run(
-        remote=st_network1_peer.endpoint,
-        local_devices=_device_spec(st_device_ids),
-        remote_devices=_device_spec(st_network1_remote_device_ids),
-        platform=st_platform,
-        session_timeout=st_network1_peer.session_timeout_s,
-        session_listen_host=st_network1_peer.session_listen_host,
-    )
-    assert rc == 0
+def test_compute_then_tload_mixed_l3(st_network1_mpi, st_network1_logs):
+    assert run(**st_network1_mpi) == 0

@@ -15,10 +15,12 @@ import struct
 import subprocess
 import sys
 import time
-import traceback
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
+from simpler.mpi_direct_supervisor import run_supervisor
+from simpler.mpi_direct_topology import MpiDirectTopology
 from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import (
     CallConfig,
@@ -35,9 +37,11 @@ from simpler_setup.elf_parser import extract_text_section
 from simpler_setup.kernel_compiler import KernelCompiler
 from simpler_setup.log_config import configure_logging
 from simpler_setup.pto_isa import ensure_pto_isa_root
+from simpler_setup.scene_test import scene_level
 
 HERE = Path(__file__).parent
 RUNTIME = "tensormap_and_ringbuffer"
+FAULT_RUN_LIMIT_S = 160
 pytestmark = [
     pytest.mark.platforms(["a2a3", "a2a3sim"]),
     pytest.mark.device_count(2),
@@ -82,6 +86,7 @@ def build_callable(platform, directory):
         pytest.param(3, id="peer_cancel", marks=pytest.mark.manual(["a2a3"])),
     ],
 )
+@scene_level(3)
 def test_local_failure_with_peer_counter(st_platform, st_device_ids, tmp_path, mode):
     logs = tmp_path / "ascend"
     logs.mkdir()
@@ -151,22 +156,15 @@ def discard_probe_session(session_id):
         time.sleep(0.05)
 
 
-def run_case(st_platform, st_device_ids, tmp_path, mode):
+def run_case(st_platform, tmp_path, mode):
     configure_logging("error")
-    worker = Worker(
-        level=3,
-        platform=st_platform,
-        runtime=RUNTIME,
-        device_ids=[int(d) for d in st_device_ids[:2]],
-        num_sub_workers=0,
-    )
+    worker = Worker.current()
     domains = []
     outputs = []
     try:
         print("PEER_COUNTER_STAGE compile", time.monotonic(), flush=True)
         handle = worker.register(build_callable(st_platform, tmp_path))
         print("PEER_COUNTER_STAGE init", time.monotonic(), flush=True)
-        worker.init()
         outputs = [worker.create_buffer(64) for _ in range(2)]
         for output in outputs:
             output.shm.buf[: output.nbytes] = bytes([0x55]) * output.nbytes
@@ -213,7 +211,7 @@ def run_case(st_platform, st_device_ids, tmp_path, mode):
         # Failed native runs remain quarantined. A rank that already completed
         # can still wait 120 s in domain release (comm_sim/comm_hccl), separate
         # from cancellation of an active rank and the local drain deadline.
-        run_limit = 160 if mode else 60
+        run_limit = FAULT_RUN_LIMIT_S if mode else 60
         assert time.monotonic() - started < run_limit
     finally:
         print("PEER_COUNTER_STAGE close", time.monotonic(), flush=True)
@@ -261,15 +259,13 @@ def assert_failure_evidence(st_platform, mode, evidence):
         print("PEER_COUNTER_RETIREMENT", mode, records, flush=True)
 
 
+def main():
+    run_case(sys.argv[1], Path(sys.argv[3]), int(sys.argv[2]))
+
+
 if __name__ == "__main__":
-    exit_code = 0
-    try:
-        run_case(sys.argv[1], sys.argv[2].split(","), Path(sys.argv[4]), int(sys.argv[3]))
-    except BaseException:
-        traceback.print_exc()
-        exit_code = 1
-    # Do not retry an unconfirmed Worker.close from a destructor during interpreter
-    # shutdown. The pytest parent discards this probe's entire session.
-    sys.stdout.flush()
-    sys.stderr.flush()
-    os._exit(exit_code)
+    platform, device_ids, mode, directory = sys.argv[1:]
+    topology = MpiDirectTopology.local(platform, RUNTIME, device_ids=[int(d) for d in device_ids.split(",")])
+    # A failed producer can leave the peer in the native 120 s domain-release wait.
+    topology = replace(topology, session_timeout_s=FAULT_RUN_LIMIT_S)
+    sys.exit(run_supervisor(topology, __file__, controller_entry="app", app_args=(platform, mode, directory)))

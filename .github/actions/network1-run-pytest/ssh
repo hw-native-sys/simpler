@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+# Copyright (c) PyPTO Contributors.
+# This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+# CANN Open Software License Agreement Version 2.0 (the "License").
+# Please refer to the License for details. You may not use this file except in compliance with the License.
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+# INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+# See LICENSE in the root of the software repository for the full text of the License.
+# -----------------------------------------------------------------------------------------------------------
+set -euo pipefail
+
+# MPI launchers may put SSH flags before the destination and pass arbitrary remote
+# command arguments after it. Let OpenSSH parse the target without loading config
+# or opening a connection. The actual connection retains the runner's SSH config.
+host=$(ssh -G -F /dev/null "$@" | awk '$1 == "hostname" { print $2 }')
+options=()
+if [[ "${host,,}" == "${NETWORK1_REMOTE_HOST,,}" ]]; then
+    options=(-p "$NETWORK1_REMOTE_SSH_PORT" -o BatchMode=yes -o StrictHostKeyChecking=yes)
+    if [[ -n "$NETWORK1_REMOTE_USER" ]]; then
+        options+=(-l "$NETWORK1_REMOTE_USER")
+    fi
+fi
+exec ssh "${options[@]}" "$@"

@@ -65,12 +65,11 @@ inline constexpr uint16_t BUFFER_DESCRIPTOR_MAGIC = 0x5342;  // 'BS' little-endi
 // process and second.
 inline constexpr uint32_t OWNER_INSTANCE_ID_BYTES = 8;
 
-// Backend body upper bound. POSIX_SHM uses a shm name; VMM_SHAREABLE uses a fixed 24-byte overlay;
-// every address-bearing backend stores a single u64 address.
+// Backend bodies may hold a shm name, device address, or fixed-width backing descriptor.
 inline constexpr uint32_t DESC_MAX_BYTES = 32;
 
-// Body width of every address-bearing backend: one u64 little-endian base. Exact, not a maximum —
-// a shorter body reads as a truncated pointer indistinguishable from a real one.
+// Device malloc and window descriptors carry exactly one little-endian u64 base.
+// A process-local host descriptor also carries the interpreter nonce.
 inline constexpr uint32_t BACKEND_ADDRESS_BODY_BYTES = 8;
 
 // VMM_SHAREABLE body: int32 device_id, uint32 reserved 0, uint64 shareable_handle, uint64 mapping_bytes.
@@ -84,29 +83,20 @@ enum class AccessMode : uint8_t {
     READWRITE = 2,
 };
 
-// Materialization backend of a buffer. The consumer resolves a Tensor to a local address via the
-// import registry keyed by canonical identity; this tag selects how. REMOTE_SIDECAR is reserved for
-// P2 and rejected on decode in P1. Values 0–7 are assigned; 8.. reserved
-// (unknown tag => reject).
-//
-// FORK_SHM and FORK_COW materialize identically — the body is a base VA the child already has,
-// inherited across the fork — but the kernel's write semantics are opposite, so they are separate
-// tags rather than one tag plus a hint. A child's write to a MAP_SHARED page lands in the physical
-// page the parent reads; a write to a copy-on-write page splits it into a private copy the parent
-// never sees, silently. FORK_COW therefore grants READ only, and that is enforced on decode.
-//
+// Materialization backend. A PROCESS_LOCAL_HOST body identifies a raw address and the
+// process incarnation that owns it. Independently launched ranks use named shared storage.
 // VMM_WINDOW and VMM_SHAREABLE are distinct tags: the former's body is an already-valid owner-chip
 // device VA that cannot leave that context, while the latter carries a shareable handle an importer
 // maps for itself.
 enum class BackendKind : uint8_t {
-    FORK_SHM = 0,
+    PROCESS_LOCAL_HOST = 0,
     POSIX_SHM = 1,
     VMM_WINDOW = 2,
     REMOTE_SIDECAR = 3,
     DEVICE_MALLOC = 4,
-    FORK_COW = 5,
     VMM_SHAREABLE = 6,
     SHARED_FD_SLICE = 7,
+    NAMED_SHM_SLICE = 8,
 };
 
 /**
@@ -260,7 +250,7 @@ inline void validate_buffer_descriptor(const BufferDescriptor &h) {
     if (h.address_space > static_cast<uint8_t>(AddressSpace::DEVICE))
         reject("invalid BufferDescriptor: address_space out of range");
     if (h.access > static_cast<uint8_t>(AccessMode::READWRITE)) reject("invalid BufferDescriptor: access out of range");
-    if (h.backend_kind > static_cast<uint8_t>(BackendKind::SHARED_FD_SLICE))
+    if (h.backend_kind > static_cast<uint8_t>(BackendKind::NAMED_SHM_SLICE))
         reject("invalid BufferDescriptor: backend_kind out of range");
     if (h.body_len > DESC_MAX_BYTES) reject("invalid BufferDescriptor: body_len exceeds DESC_MAX_BYTES");
     if (h.identity.generation == 0) reject("invalid BufferDescriptor: generation 0 is reserved (uninitialized)");
@@ -275,18 +265,22 @@ inline void validate_buffer_descriptor(const BufferDescriptor &h) {
             reject("invalid BufferDescriptor: unsupported address_space x backend_kind (capability matrix)");
     }
 
-    // A copy-on-write page splits on the consumer's first write into a private copy the owner never
-    // sees, so a write grant over FORK_COW would be silently unobservable rather than an error.
-    if (backend == BackendKind::FORK_COW && h.access != static_cast<uint8_t>(AccessMode::READ)) {
-        reject("invalid BufferDescriptor: FORK_COW grants READ only (a child's write would not reach the owner)");
-    }
-
     // Per-backend body schema. `backend_kind` says how the consumer reads `body`, so a body that
     // does not fit the reading is not a smaller backing — it is a different value. A DEVICE_MALLOC
     // body of 3 bytes reads as a TRUNCATED pointer with nothing to distinguish it from a real one.
     switch (backend) {
-    case BackendKind::FORK_SHM:
-    case BackendKind::FORK_COW:
+    case BackendKind::PROCESS_LOCAL_HOST: {
+        if (h.body_len != sizeof(uint64_t) + 16)
+            reject("invalid BufferDescriptor: process-local host body must be exactly 24 bytes");
+        uint64_t base = 0;
+        std::memcpy(&base, h.body, sizeof(base));
+        if (base == 0) reject("invalid BufferDescriptor: address-bearing backend body is a null base");
+        bool has_token = false;
+        for (size_t i = sizeof(base); i < h.body_len; ++i)
+            has_token |= h.body[i] != 0;
+        if (!has_token) reject("invalid BufferDescriptor: process-local host body needs a process token");
+        break;
+    }
     case BackendKind::DEVICE_MALLOC:
     case BackendKind::VMM_WINDOW: {
         if (h.body_len != BACKEND_ADDRESS_BODY_BYTES)
@@ -297,14 +291,22 @@ inline void validate_buffer_descriptor(const BufferDescriptor &h) {
         if (base == 0) reject("invalid BufferDescriptor: address-bearing backend body is a null base");
         break;
     }
-    case BackendKind::POSIX_SHM: {
+    case BackendKind::POSIX_SHM:
+    case BackendKind::NAMED_SHM_SLICE: {
+        const uint16_t name_start = backend == BackendKind::NAMED_SHM_SLICE ? sizeof(uint64_t) : 0;
+        if (h.body_len <= name_start) reject("invalid BufferDescriptor: POSIX_SHM body must carry a shm name");
+        if (name_start) {
+            uint64_t offset = 0;
+            std::memcpy(&offset, h.body, sizeof(offset));
+            if (offset > UINT64_MAX - h.nbytes)
+                reject("invalid BufferDescriptor: named heap slice span overflows uint64");
+        }
         // The consumer opens this by name, and the Python side decodes it as UTF-8 before the open.
         // Restricting the name to printable ASCII other than '/' makes that decode total instead of
         // a second, weaker schema: it is a UTF-8 subset, so bytes that pass here always decode. '/'
         // is excluded because shm_open forbids it inside a name; space and the control range because
         // the name is rendered into paths and diagnostics.
-        if (h.body_len == 0) reject("invalid BufferDescriptor: POSIX_SHM body must carry a shm name");
-        for (uint16_t i = 0; i < h.body_len; ++i) {
+        for (uint16_t i = name_start; i < h.body_len; ++i) {
             const auto c = static_cast<unsigned char>(h.body[i]);
             if (c < 0x21 || c > 0x7E || c == '/') {
                 reject("invalid BufferDescriptor: POSIX_SHM shm name must be printable ASCII without '/'");
@@ -347,6 +349,8 @@ inline void validate_buffer_descriptor(const BufferDescriptor &h) {
         // The authoritative descriptor rides in the per-task sidecar, so nothing belongs here.
         if (h.body_len != 0) reject("invalid BufferDescriptor: REMOTE_SIDECAR carries no body in P1");
         break;
+    default:
+        reject("invalid BufferDescriptor: backend_kind out of range");
     }
 
     // The unused tail of `body` crosses a process boundary with the descriptor, so whatever the

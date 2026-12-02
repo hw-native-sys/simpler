@@ -257,7 +257,6 @@ def chain_runtime(monkeypatch, tmp_path):
             self.fixed_token = None
             self.copy_active = []
             self.allocations = []
-            self._chip_pids = []
 
         def register(self, chip):
             return chip
@@ -385,7 +384,10 @@ def chain_runtime(monkeypatch, tmp_path):
     )
     monkeypatch.setattr(feedback, "_parse_args", lambda: arguments)
     monkeypatch.setattr(feedback, "ReferenceFixture", lambda _: fixture)
-    monkeypatch.setattr(feedback, "Worker", lambda **_: worker)
+    monkeypatch.setattr(Worker, "current", staticmethod(lambda: worker), raising=False)
+    monkeypatch.setattr(Worker, "_in_mpi_application", staticmethod(lambda: True), raising=False)
+    monkeypatch.setattr(feedback, "Worker", Worker)
+    monkeypatch.setattr(feedback, "local_chip_pids", lambda _worker: [3712])
     monkeypatch.setattr(feedback, "_host_buffer", host_buffer)
     monkeypatch.setattr(feedback, "allocate_resident", resident)
     monkeypatch.setattr(feedback, "load_kv_reference", lambda *_: {})

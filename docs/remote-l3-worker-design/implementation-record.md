@@ -1,5 +1,7 @@
 # Remote L3 Implementation Record
 
+This document records the historical PR #866 design and review. Today L2 and L3 use Direct MPI on one or multiple hosts, and SUB uses MPI on its parent’s host. See the [current worker design](../remote-l3-worker-design.md), [wire contract](protocol.md) and [buffer model](buffers-and-transports.md).
+
 Baseline document commit: `565fede20ba0f259c1db0ef8c089c9dcbc2141d6`.
 
 This record tracks implementation against the PR-head remote L3 documents.

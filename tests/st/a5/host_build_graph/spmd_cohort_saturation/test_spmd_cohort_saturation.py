@@ -53,6 +53,7 @@ from simpler.worker import Worker
 from simpler_setup.elf_parser import extract_text_section
 from simpler_setup.kernel_compiler import KernelCompiler
 from simpler_setup.pto_isa import ensure_pto_isa_root
+from simpler_setup.scene_test import scene_level
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 RUNTIME = "host_build_graph"
@@ -212,6 +213,7 @@ def _check(host_out, cohort_count, aic_count, aiv_count):
 @pytest.mark.platforms(["a5sim", "a5"])
 @pytest.mark.device_count(1)
 @pytest.mark.runtime(RUNTIME)
+@scene_level(2)
 def test_the_barrier_actually_fires(st_platform, st_device_ids, tmp_path, capfd):
     """Positive control: a task whose blocks cannot be co-resident must poison.
 
@@ -269,6 +271,7 @@ def test_the_barrier_actually_fires(st_platform, st_device_ids, tmp_path, capfd)
 @pytest.mark.device_count(1)
 @pytest.mark.runtime(RUNTIME)
 @pytest.mark.manual(["a5"])
+@scene_level(2)
 def test_one_full_width_cohort_assembles(st_platform, st_device_ids, tmp_path, assert_cohorts_were_coresident):
     """The premise: a cohort whose blocks wait for each other does assemble.
 
@@ -302,6 +305,7 @@ def test_one_full_width_cohort_assembles(st_platform, st_device_ids, tmp_path, a
 @pytest.mark.device_count(1)
 @pytest.mark.runtime(RUNTIME)
 @pytest.mark.parametrize("cohort_count", [2, pytest.param(12, marks=pytest.mark.manual(["a5"]))])
+@scene_level(2)
 def test_back_to_back_full_width_cohorts_all_assemble(
     st_platform, st_device_ids, tmp_path, cohort_count, assert_cohorts_were_coresident
 ):

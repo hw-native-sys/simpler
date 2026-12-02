@@ -165,7 +165,7 @@ struct TaskArgsView {
     // Copy the i-th tensor into a properly-aligned local and gate it. Bounds-checked: a negative
     // index would otherwise wrap to a huge offset once cast to size_t. This is the ONLY validation
     // a blob element ever gets — nothing downstream re-checks magic, tag, body_len, the view's
-    // containment in its backing, or the FORK_COW read-only rule.
+    // containment in its backing, or the process-local host descriptor schema.
     Tensor tensors(int32_t i) const {
         if (i < 0 || i >= tensor_count) {
             throw std::out_of_range("TaskArgsView::tensors: index out of range");

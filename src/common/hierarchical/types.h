@@ -19,11 +19,8 @@
  *                        directly — no separate dispatch carrier struct)
  *   - ReadyQueue: Orch→Scheduler notification channel
  *
- * Dispatch encodes (callable hash digest, CallConfig, TaskArgs) into the
- * per-WorkerThread shm mailbox with inline std::memcpy of
- * [hash digest][int32 T][int32 S][ChipTensor × T][uint64 × S]; the
- * forked child decodes the same layout to rebuild a TaskArgsView and resolves
- * the digest to a target-private execution slot.
+ * The MPI endpoint serializes the callable identity, configuration and task
+ * arguments. The receiving rank resolves the digest to its private execution slot.
  */
 
 #pragma once
@@ -206,7 +203,7 @@ struct CallableIdentity {
 
 enum class WorkerType : int32_t {
     NEXT_LEVEL = 0,  // Next-level Worker (L3→ChipWorker, L4→Worker(L3), …)
-    SUB = 1,         // SubWorker: fork/shm Python function
+    SUB = 1,         // Python function on a SUB rank
 };
 
 // =============================================================================
@@ -243,6 +240,7 @@ enum class RemoteAddressSpace : int32_t {
     REMOTE_DEVICE = 2,
     REMOTE_WINDOW = 3,
     UB_LDST = 4,
+    REMOTE_HOST = 5,
 };
 
 // RemoteBufferHandle combines wire-visible identity/mapping metadata
@@ -310,12 +308,21 @@ struct RemoteTensorSidecar {
     RemoteTensorDesc desc{};
 };
 
+struct RemoteDomainContextRef {
+    uint32_t scalar_index;
+    uint64_t owner;
+    uint64_t domain_id;
+    uint64_t generation;
+    uint32_t domain_rank;
+};
+
 struct RemoteTaskArgsSidecar {
+    std::vector<RemoteDomainContextRef> domain_contexts;
     std::vector<RemoteTensorSidecar> tensors;
     std::vector<uint8_t> inline_payload;
 
     bool empty() const {
-        if (!inline_payload.empty()) return false;
+        if (!inline_payload.empty() || !domain_contexts.empty()) return false;
         for (const auto &tensor : tensors) {
             if (tensor.present) return false;
         }
@@ -325,6 +332,7 @@ struct RemoteTaskArgsSidecar {
     void clear() {
         tensors.clear();
         inline_payload.clear();
+        domain_contexts.clear();
     }
 };
 
@@ -358,9 +366,7 @@ struct WorkerCompletion {
 // =============================================================================
 //
 // Stores the submitted TaskArgs directly. Dispatch builds a TaskArgsView on
-// demand via `args_view(i)` and encodes it into the mailbox blob via
-// write_blob; the child decodes with read_blob. There is no separate
-// dispatch carrier struct — the slot itself is the dispatch state.
+// demand via `args_view(i)` for the selected MPI endpoint.
 
 struct TaskSlotState {
     std::atomic<TaskState> state{TaskState::FREE};

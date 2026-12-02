@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 import time
 from pathlib import Path
 
@@ -34,9 +35,12 @@ from reference_worker_submit import (
     metrics,
     validate_kv,
 )
+from simpler.mpi_direct_supervisor import run_supervisor
+from simpler.mpi_direct_topology import MpiDirectTopology
 from simpler.task_interface import CallConfig, TensorArgType
 from simpler.worker import Worker
 
+from simpler_setup.tools.mpi_chip_evidence import local_chip_pids
 from simpler_setup.tools.strace_timing import parse_spans
 from simpler_setup.torch_interop import torch_dtype_to_datatype
 
@@ -228,6 +232,13 @@ def _feedback_evidence(log_directory, child_pids, run_ids):
 
 def main():  # noqa: PLR0912, PLR0915 -- one Worker owns the bounded chain and its retained results
     args = _parse_args()
+    if not Worker._in_mpi_application():
+        topology = MpiDirectTopology.local(
+            "a2a3", "host_build_graph", device_ids=[args.device], launch_depth=LAUNCH_DEPTH
+        )
+        return run_supervisor(
+            topology, str(Path(__file__).resolve()), controller_entry="app", app_args=tuple(sys.argv[1:])
+        )
     args.output.mkdir(parents=True, exist_ok=False)
     log_directory = args.output / "host"
     log_directory.mkdir()
@@ -284,21 +295,13 @@ def main():  # noqa: PLR0912, PLR0915 -- one Worker owns the bounded chain and i
             for p in specs
         }
         directions["out"] = TensorArgType.INOUT
-        worker = Worker(
-            level=3,
-            platform="a2a3",
-            runtime="host_build_graph",
-            device_ids=[args.device],
-            num_sub_workers=0,
-            launch_depth=LAUNCH_DEPTH,
-        )
+        worker = Worker.current()
         chip_handle = worker.register(chip)
-        worker.init()
         from _task_interface import _host_log_directory  # noqa: PLC0415
         from simpler.task_interface import _bind_host_log_session_directory  # noqa: PLC0415
 
         log_directory = Path(_host_log_directory() or _bind_host_log_session_directory())
-        child_pids = list(worker._chip_pids)
+        child_pids = local_chip_pids(worker)
         report["host_trace"] = {"directory": str(log_directory), "child_pids": child_pids}
         resident, resident_hosts = {}, {}
         try:

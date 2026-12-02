@@ -11,20 +11,25 @@ import contextlib
 import ctypes
 import hashlib
 import itertools
+import json
 import os
-import socket
-import subprocess
+import shutil
 import sys
-import tempfile
 import threading
-import time
-from multiprocessing.shared_memory import SharedMemory
+from concurrent.futures import ThreadPoolExecutor
 from typing import cast
+from unittest.mock import MagicMock
 
 import pytest
 import simpler.worker as worker_mod
 from simpler import callable_identity
-from simpler.buffer import ImportContext, ImportRegistry, mint_owner_instance_id, wrap_fork_inherited
+from simpler.buffer import (
+    ImportContext,
+    ImportRegistry,
+    create_host_shared_buffer,
+    mint_owner_instance_id,
+    wrap_process_local_host,
+)
 from simpler.callable_identity import (
     CallableHandle,
     CallableKindName,
@@ -38,6 +43,7 @@ from simpler.callable_identity import (
     validate_hashid,
 )
 from simpler.comm_endpoints import HOST_CPU
+from simpler.mpi_direct_supervisor import run_supervisor
 from simpler.orchestrator import Orchestrator
 from simpler.remote_l3_limits import MAX_FRAME_BYTES
 from simpler.remote_l3_protocol import (
@@ -45,10 +51,12 @@ from simpler.remote_l3_protocol import (
     ChipCallableBlobLocation,
     RemoteChipCallablePayload,
     RemoteRegistryTarget,
+    decode_register_callable_command,
     encode_register_callable_command,
     encode_remote_chip_callable_payload,
 )
 from simpler.remote_l3_session import (
+    _DispatcherRegistry,
     _install_manifest_dispatcher_registry,
     _install_manifest_inner_registry,
     _prepare_register_callable,
@@ -68,22 +76,22 @@ from simpler.task_interface import (
 )
 from simpler.worker import (
     RemoteCallable,
-    RemoteWorkerSpec,
     Worker,
     _pack_py_callable_payload,
-    _read_raw_payload_from_shm,
 )
+
+from tests.ut.py.mpi_worker_topology import configure_mpi_children
 
 _LOCAL_REF_BID = itertools.count(1)
 
 
 def _local_ref(addr, shapes, dtype):
     """A local host (non-remote, non-child-memory) ``Tensor`` at ``addr`` — a bare arg carrying no
-    sidecar. FORK_SHM (host) so it is not treated as a child device pointer by the dispatch guard."""
+    sidecar. PROCESS_LOCAL_HOST (host) so it is not treated as a child device pointer by the dispatch guard."""
     nbytes = get_element_size(dtype)
     for s in shapes:
         nbytes *= int(s)
-    return wrap_fork_inherited(addr, nbytes, mint_owner_instance_id(), next(_LOCAL_REF_BID), "L3").tensor(
+    return wrap_process_local_host(addr, nbytes, mint_owner_instance_id(), next(_LOCAL_REF_BID), "L3").tensor(
         tuple(shapes), int(dtype.value)
     )
 
@@ -98,10 +106,6 @@ def _remote_noop_orch(orch, args, cfg):
 
 def _remote_raises_orch(orch, args, cfg):
     raise RuntimeError("remote boom")
-
-
-def _remote_sleep_orch(orch, args, cfg):
-    time.sleep(1.0)
 
 
 # A remote runner's orchestration function receives address-free wire ``Tensor`` args, so one that
@@ -216,83 +220,6 @@ def _remote_chip_register_payload(chip: ChipCallable, *, platform: str, runtime:
     return digest, payload
 
 
-def _free_tcp_port() -> int:
-    try:
-        sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    except PermissionError as exc:
-        pytest.skip(f"local TCP sockets are not permitted in this sandbox: {exc}")
-    try:
-        sock.bind(("127.0.0.1", 0))
-        return int(sock.getsockname()[1])
-    finally:
-        sock.close()
-
-
-class _RemoteL3Daemon:
-    """A `simpler.remote_l3_worker` subprocess that is waited for, not slept on.
-
-    `await_ready()` polls the port until it accepts a connection. The interval
-    between spawning the daemon and its `listen()` is interpreter start, import
-    and bind — a duration that holds on an idle machine and is refused on a
-    loaded one, so it cannot be guessed at (#1508). A worker-side timeout does
-    not cover this: a closed port refuses immediately rather than timing out.
-
-    The daemon's output goes to a temporary file, not `DEVNULL`, so a daemon
-    that dies during startup reports why instead of surfacing as a bare
-    `ConnectionRefusedError`. A file rather than a pipe because the daemon
-    outlives startup and nothing drains a pipe, which would eventually block it.
-
-    A probe connection is safe: `_serve_loop` accepts serially, and the
-    immediate close makes `_read_json` raise `EOFError`, which
-    `_serve_connection` absorbs before accepting the next caller.
-    """
-
-    READY_TIMEOUT_S = 30.0
-    STOP_TIMEOUT_S = 5.0
-
-    def __init__(self, port: int) -> None:
-        self.port = port
-        self._log = tempfile.NamedTemporaryFile("w+", suffix=".log")  # noqa: SIM115
-        self._proc = subprocess.Popen(
-            [sys.executable, "-m", "simpler.remote_l3_worker", "--host", "127.0.0.1", "--port", str(port)],
-            stdout=self._log,
-            stderr=subprocess.STDOUT,
-        )
-
-    def _output(self) -> str:
-        self._log.seek(0)
-        return self._log.read().strip() or "(daemon produced no output)"
-
-    def await_ready(self, timeout_s: float = READY_TIMEOUT_S) -> None:
-        deadline = time.monotonic() + timeout_s
-        while time.monotonic() < deadline:
-            if self._proc.poll() is not None:
-                raise AssertionError(
-                    f"remote-L3 daemon exited with {self._proc.returncode} before listening on "
-                    f"port {self.port}\ndaemon output:\n{self._output()}"
-                )
-            try:
-                with socket.create_connection(("127.0.0.1", self.port), timeout=0.5):
-                    return
-            except OSError:
-                time.sleep(0.01)
-        raise AssertionError(
-            f"remote-L3 daemon did not accept a connection on port {self.port} within "
-            f"{timeout_s:.0f}s\ndaemon output:\n{self._output()}"
-        )
-
-    def stop(self) -> None:
-        try:
-            self._proc.terminate()
-            try:
-                self._proc.wait(timeout=self.STOP_TIMEOUT_S)
-            except subprocess.TimeoutExpired:
-                self._proc.kill()
-                self._proc.wait(timeout=self.STOP_TIMEOUT_S)
-        finally:
-            self._log.close()
-
-
 def test_python_descriptor_hash_is_stable_for_same_serialized_payload():
     payload = _pack_py_callable_payload(_py_target)
     descriptor = build_python_serialized_descriptor(payload)
@@ -347,21 +274,24 @@ def test_remote_dispatcher_rejects_chip_callable_target():
         b"",
     )
 
-    with pytest.raises(ValueError, match="REMOTE_TASK_DISPATCHER only accepts PYTHON_IMPORT"):
+    with pytest.raises(ValueError, match="Python dispatcher requires"):
         _prepare_register_callable(command, {"platform": "a2a3sim", "runtime": "tensormap_and_ringbuffer"})
 
 
-def test_remote_register_rejects_python_serialized_without_negotiation():
+def test_remote_register_serialized_closure_verifies_digest_before_loading():
+    captured = 7
+    payload = _pack_py_callable_payload(lambda value: value + captured)
+    digest = hashid_to_digest(compute_callable_hashid(build_python_serialized_descriptor(payload)))
     command = encode_register_callable_command(
-        RemoteRegistryTarget.REMOTE_TASK_DISPATCHER,
-        CallableKind.PYTHON_SERIALIZED,
-        b"\x00" * 32,
-        1,
-        b"serialized",
+        RemoteRegistryTarget.REMOTE_TASK_DISPATCHER, CallableKind.PYTHON_SERIALIZED, digest, 1, payload
     )
-
-    with pytest.raises(ValueError, match="PYTHON_SERIALIZED is not negotiated"):
-        _prepare_register_callable(command, {"platform": "a2a3sim", "runtime": "tensormap_and_ringbuffer"})
+    actual, _, _, fn = _prepare_register_callable(command, {})
+    assert actual == digest and fn(5) == 12
+    invalid = encode_register_callable_command(
+        RemoteRegistryTarget.REMOTE_TASK_DISPATCHER, CallableKind.PYTHON_SERIALIZED, bytes(32), 1, payload
+    )
+    with pytest.raises(ValueError, match="hashid does not match"):
+        _prepare_register_callable(invalid, {})
 
 
 def test_remote_dispatcher_dynamic_register_hashid_matches_manifest_path():
@@ -427,7 +357,6 @@ def test_remote_manifest_inner_python_import_installs_session_handle():
     digest = hashid_to_digest(_INNER_SUB_HASHID)
     handles = {}
     try:
-        worker.init()
         handles = _install_manifest_inner_registry(
             {
                 "platform": "a2a3sim",
@@ -469,7 +398,6 @@ def test_remote_manifest_inner_chip_callable_installs_session_handle():
     worker = Worker(level=3, platform="a2a3sim", runtime="tensormap_and_ringbuffer", num_sub_workers=0)
     handles = {}
     try:
-        worker.init()
         handles = _install_manifest_inner_registry(
             {
                 "platform": "a2a3sim",
@@ -511,22 +439,14 @@ def test_python_import_descriptor_hash_is_stable():
     )
 
 
-def test_raw_control_payload_uses_explicit_size():
-    payload = b"tests.ut.py.test_callable_identity:_remote_inner_sub_noop"
-    shm = SharedMemory(create=True, size=len(payload) + 16)
-    shm_buf = None
-    try:
-        shm_buf = shm.buf
-        assert shm_buf is not None
-        shm_buf[: len(payload)] = payload
-        shm_buf[len(payload) :] = b"\x00" * (len(shm_buf) - len(payload))
-
-        assert _read_raw_payload_from_shm(shm.name, len(payload)) == payload
-    finally:
-        if shm_buf is not None:
-            shm_buf.release()
-        shm.close()
-        shm.unlink()
+def test_registration_payload_preserves_trailing_zero_bytes():
+    payload = b"serialized\x00payload\x00"
+    command = encode_register_callable_command(
+        RemoteRegistryTarget.REMOTE_TASK_DISPATCHER, CallableKind.PYTHON_SERIALIZED, bytes(32), 1, payload
+    )
+    assert decode_register_callable_command(command).payload == payload
+    with pytest.raises(ValueError):
+        decode_register_callable_command(command[:-1])
 
 
 @pytest.mark.parametrize("target", ["pkg.mod.fn", ":fn", "pkg:", ".pkg:fn", "pkg.mod:<locals>.fn", "pkg.mod:bad-name"])
@@ -570,7 +490,7 @@ def test_remote_callable_register_requires_explicit_remote_workers():
         with pytest.raises(RuntimeError, match="add at least one remote worker"):
             worker.register(RemoteCallable("pkg.remote:orch"), workers=[0])
 
-        worker_id = worker.add_remote_worker(RemoteWorkerSpec(endpoint="127.0.0.1:19073", platform="a2a3sim"))
+        worker_id = configure_mpi_children(worker)[0]
         with pytest.raises(ValueError, match="workers must be an explicit non-empty list"):
             worker.register(RemoteCallable("pkg.remote:orch"))
 
@@ -585,133 +505,18 @@ def test_remote_callable_register_requires_explicit_remote_workers():
         worker.close()
 
 
-def test_remote_worker_id_stays_stable_when_local_worker_is_added_later(monkeypatch):
-    class FakeCWorker:
-        def __init__(self, *args):
-            self.remote_worker_ids = []
-            self.closed = False
-            self.pipeline_depth = None
-
-        def add_remote_l3_socket(self, worker_id, *args):
-            self.remote_worker_ids.append(worker_id)
-
-        # Eager init() forks the local L3 child and starts the C++ scheduler, so
-        # the mock must satisfy the register/init/orchestrator surface.
-        def _map_mailbox(self, fd, extent):
-            shm = next(shm for shm in worker._next_level_shms if shm._fd == fd)
-            assert worker_mod._mailbox_extent(shm) == extent
-            return worker_mod._mailbox_addr(shm)
-
-        def add_sub_worker(self, *args):
-            pass
-
-        def add_next_level_worker(self, *args):
-            pass
-
-        def add_next_level_worker_at(self, *args):
-            pass
-
-        def configure_pipeline_depth(self, depth, pending_depth=0, launch_depth=1):
-            self.pipeline_depth = depth
-            self.pending_run_depth = pending_depth
-            self.launch_depth = launch_depth
-
-        def init(self):
-            pass
-
-        def get_orchestrator(self):
-            return None
-
-        def check_control_payloads_retired(self):
-            pass
-
-        def close(self):
-            self.closed = True
-
-    fake_c_worker = FakeCWorker()
-    opened_worker_ids = []
-
-    def fake_worker_ctor(*args):
-        return fake_c_worker
-
-    def fake_open_remote_session(self, *, spec, worker_id, session_id, deadline):
-        opened_worker_ids.append(worker_id)
-        return worker_mod._RemoteSession(  # noqa: SLF001
-            worker_id=worker_id,
-            session_id=session_id,
-            command_host="127.0.0.1",
-            command_port=1,
-            health_host="127.0.0.1",
-            health_port=2,
-            pid=0,
-        )
-
-    monkeypatch.setattr(worker_mod, "_Worker", fake_worker_ctor)
-    monkeypatch.setattr(Worker, "_open_remote_session", fake_open_remote_session)
-
-    worker = Worker(level=4, num_sub_workers=0)
-    try:
-        remote_worker_id = worker.add_remote_worker(RemoteWorkerSpec(endpoint="127.0.0.1:19073", platform="a2a3sim"))
-        local_worker_id = worker.add_worker(Worker(level=3, num_sub_workers=0))
-
-        assert remote_worker_id == 0
-        assert local_worker_id == 1
-
-        handle = worker.register(RemoteCallable("pkg.remote:orch"), workers=[remote_worker_id])
-        assert worker._resolve_handle(handle).eligible_worker_ids == (remote_worker_id,)
-
-        worker.init()
-        assert fake_c_worker.pipeline_depth == 2
-
-        assert opened_worker_ids == [remote_worker_id]
-        assert fake_c_worker.remote_worker_ids == [remote_worker_id]
-    finally:
-        worker.close()
-
-
-def test_remote_session_manifest_uses_endpoint_host_as_default_bind():
-    worker = Worker(level=4, num_sub_workers=0)
-    try:
-        loopback = worker._build_remote_manifest(
-            spec=RemoteWorkerSpec(endpoint="127.0.0.1:19073", platform="a2a3sim"),
-            worker_id=0,
-            session_id=1,
-            startup_remaining_s=30.0,
-        )
-        assert loopback["listen_host"] == "127.0.0.1"
-        assert loopback["connect_host"] == "127.0.0.1"
-
-        remote = worker._build_remote_manifest(
-            spec=RemoteWorkerSpec(endpoint="10.0.0.8:19073", platform="a2a3sim"),
-            worker_id=0,
-            session_id=1,
-            startup_remaining_s=30.0,
-        )
-        assert remote["listen_host"] == "10.0.0.8"
-        assert remote["connect_host"] == "10.0.0.8"
-    finally:
-        worker.close()
-
-
 def test_remote_manifest_carries_pre_registered_inner_chip_callable():
     worker = Worker(level=4, num_sub_workers=0)
     chip = ChipCallable.build(signature=[], func_name="x", binary=b"\x01", children=[])
     try:
-        worker_id = worker.add_remote_worker(
-            RemoteWorkerSpec(
-                endpoint="127.0.0.1:19073",
-                platform="a2a3sim",
-                device_ids=(0,),
-            )
-        )
+        configure_mpi_children(worker, devices=[(0,)])
         handle = worker.register(chip)
-        manifest = worker._build_remote_manifest(
-            spec=worker._remote_worker_specs[0],
-            worker_id=worker_id,
-            session_id=1,
-            startup_remaining_s=30.0,
-        )
-
+        spec = worker._mpi_direct_worker_specs[0]
+        manifest = {
+            "platform": spec.platform,
+            "runtime": spec.runtime,
+            "inner_l3_worker": worker._inner_registry_entries_for_spec(spec),
+        }
         assert len(manifest["inner_l3_worker"]) == 1
         entry = manifest["inner_l3_worker"][0]
         assert entry["hashid"] == handle.digest.hex()
@@ -731,45 +536,15 @@ def test_remote_manifest_carries_pre_registered_inner_chip_callable():
         worker.close()
 
 
-def test_remote_session_manifest_requires_wildcard_bind_opt_in():
-    worker = Worker(level=4, num_sub_workers=0)
-    try:
-        spec = RemoteWorkerSpec(
-            endpoint="10.0.0.8:19073",
-            platform="a2a3sim",
-            session_listen_host="0.0.0.0",
-        )
-        with pytest.raises(ValueError, match="wildcard session bind"):
-            worker._build_remote_manifest(spec=spec, worker_id=0, session_id=1, startup_remaining_s=30.0)
-
-        opted_in = worker._build_remote_manifest(
-            spec=RemoteWorkerSpec(
-                endpoint="10.0.0.8:19073",
-                platform="a2a3sim",
-                session_listen_host="0.0.0.0",
-                allow_wildcard_session_bind=True,
-            ),
-            worker_id=0,
-            session_id=1,
-            startup_remaining_s=30.0,
-        )
-        assert opted_in["listen_host"] == "0.0.0.0"
-        assert opted_in["connect_host"] == "10.0.0.8"
-    finally:
-        worker.close()
-
-
-def test_remote_submit_target_uses_stable_worker_id_after_mixed_add_order():
+def test_remote_submit_target_uses_stable_worker_id_across_placements():
     class FakeCOrchestrator:
         def submit_next_level(self, *args):
             self.submit_next_level_args = args
 
     worker = Worker(level=4, num_sub_workers=0)
     try:
-        remote_worker_id = worker.add_remote_worker(RemoteWorkerSpec(endpoint="127.0.0.1:19073", platform="a2a3sim"))
-        local_worker_id = worker.add_worker(Worker(level=3, num_sub_workers=0))
-        assert (remote_worker_id, local_worker_id) == (0, 1)
-
+        local_worker_id, remote_worker_id = configure_mpi_children(worker, hosts=("192.0.2.1", "192.0.2.2"))
+        assert (local_worker_id, remote_worker_id) == (0, 1)
         handle = worker.register(RemoteCallable("pkg.remote:orch"), workers=[remote_worker_id])
         fake = FakeCOrchestrator()
         orch = Orchestrator(fake, worker=worker)  # type: ignore[arg-type]
@@ -779,30 +554,6 @@ def test_remote_submit_target_uses_stable_worker_id_after_mixed_add_order():
         call = fake.submit_next_level_args
         assert call[5] == remote_worker_id
         assert call[6] == [remote_worker_id]
-    finally:
-        worker.close()
-
-
-def test_local_submit_target_maps_stable_worker_id_after_mixed_add_order():
-    class FakeCOrchestrator:
-        def submit_next_level(self, *args):
-            self.submit_next_level_args = args
-
-    worker = Worker(level=4, num_sub_workers=0)
-    try:
-        remote_worker_id = worker.add_remote_worker(RemoteWorkerSpec(endpoint="127.0.0.1:19073", platform="a2a3sim"))
-        local_worker_id = worker.add_worker(Worker(level=3, num_sub_workers=0))
-        assert (remote_worker_id, local_worker_id) == (0, 1)
-
-        handle = worker.register(_py_target)
-        fake = FakeCOrchestrator()
-        orch = Orchestrator(fake, worker=worker)  # type: ignore[arg-type]
-
-        orch.submit_next_level(handle, TaskArgs(), worker=local_worker_id)
-
-        call = fake.submit_next_level_args
-        assert call[5] == local_worker_id
-        assert call[6] == []
     finally:
         worker.close()
 
@@ -888,7 +639,7 @@ def test_remote_callable_submit_passes_remote_sidecar_to_cpp_facade():
 
     worker = Worker(level=4, num_sub_workers=0)
     try:
-        worker_id = worker.add_remote_worker(RemoteWorkerSpec(endpoint="127.0.0.1:19073", platform="a2a3sim"))
+        worker_id = configure_mpi_children(worker)[0]
         handle = worker.register(RemoteCallable("pkg.remote:orch"), workers=[worker_id])
         fake = FakeCOrchestrator()
         orch = Orchestrator(fake, worker=worker)  # type: ignore[arg-type]
@@ -913,13 +664,19 @@ def test_remote_callable_submit_passes_remote_sidecar_to_cpp_facade():
         assert sidecar.tensors[0].present
         assert sidecar.tensors[0].desc.owner_worker_id == worker_id
 
-        bare = TaskArgs()
-        bare.add_tensor(_local_ref(0x1234, (1,), DataType.UINT8), TensorArgType.INPUT)
-        orch.submit_next_level(handle, bare, worker=worker_id)
+        private = TaskArgs()
+        private.add_tensor(_local_ref(0x1234, (1,), DataType.UINT8), TensorArgType.INPUT)
+        with pytest.raises(ValueError, match="process-local host address"):
+            orch.submit_next_level(handle, private, worker=worker_id)
 
-        bare_sidecar = fake.submit_next_level_args[7]
-        assert len(bare_sidecar.tensors) == 1
-        assert bare_sidecar.tensors[0] is None
+        backing = create_host_shared_buffer(1, mint_owner_instance_id(), 1)
+        try:
+            named = TaskArgs()
+            named.add_tensor(backing.tensor((1,), DataType.UINT8), TensorArgType.INPUT)
+            orch.submit_next_level(handle, named, worker=worker_id)
+            assert list(fake.submit_next_level_args[7].tensors) == [None]
+        finally:
+            backing.close()
     finally:
         worker.close()
 
@@ -1030,7 +787,7 @@ def test_remote_submit_keeps_slot_ref_after_native_commit_boundary_interrupt():
     resources = worker_mod._RunResources()
     worker._building_run_resources = resources
     try:
-        worker_id = worker.add_remote_worker(RemoteWorkerSpec(endpoint="127.0.0.1:19073", platform="a2a3sim"))
+        worker_id = configure_mpi_children(worker)[0]
         handle = worker.register(RemoteCallable("pkg.remote:orch"), workers=[worker_id])
         fake = FakeCOrchestrator()
         orch = Orchestrator(fake, worker=worker)  # type: ignore[arg-type]
@@ -1075,10 +832,7 @@ def test_remote_group_submit_keeps_all_slot_refs_after_native_commit_boundary_in
     resources = worker_mod._RunResources()
     worker._building_run_resources = resources
     try:
-        worker_ids = [
-            worker.add_remote_worker(RemoteWorkerSpec(endpoint=f"127.0.0.1:{19073 + i}", platform="a2a3sim"))
-            for i in range(2)
-        ]
+        worker_ids = list(configure_mpi_children(worker, hosts=("localhost", "localhost")))
         handle = worker.register(RemoteCallable("pkg.remote:orch"), workers=worker_ids)
         fake = FakeCOrchestrator()
         orch = Orchestrator(fake, worker=worker)  # type: ignore[arg-type]
@@ -1132,7 +886,7 @@ def test_remote_callable_submit_rejects_tag_access_mismatch(tag, access_flags):
 
     worker = Worker(level=4, num_sub_workers=0)
     try:
-        worker_id = worker.add_remote_worker(RemoteWorkerSpec(endpoint="127.0.0.1:19073", platform="a2a3sim"))
+        worker_id = configure_mpi_children(worker)[0]
         handle = worker.register(RemoteCallable("pkg.remote:orch"), workers=[worker_id])
         orch = Orchestrator(FakeCOrchestrator(), worker=worker)  # type: ignore[arg-type]
         remote_buf = RemoteBufferHandle._from_imported_mapping(
@@ -1172,7 +926,7 @@ def test_remote_callable_submit_accepts_readwrite_handle_for_all_tags(tag):
 
     worker = Worker(level=4, num_sub_workers=0)
     try:
-        worker_id = worker.add_remote_worker(RemoteWorkerSpec(endpoint="127.0.0.1:19073", platform="a2a3sim"))
+        worker_id = configure_mpi_children(worker)[0]
         handle = worker.register(RemoteCallable("pkg.remote:orch"), workers=[worker_id])
         fake = FakeCOrchestrator()
         orch = Orchestrator(fake, worker=worker)  # type: ignore[arg-type]
@@ -1207,8 +961,7 @@ def test_remote_callable_submit_intersects_remote_buffer_owner_worker():
 
     worker = Worker(level=4, num_sub_workers=0)
     try:
-        worker_id0 = worker.add_remote_worker(RemoteWorkerSpec(endpoint="127.0.0.1:19073", platform="a2a3sim"))
-        worker_id1 = worker.add_remote_worker(RemoteWorkerSpec(endpoint="127.0.0.1:19074", platform="a2a3sim"))
+        worker_id0, worker_id1 = configure_mpi_children(worker, hosts=("localhost", "localhost"))
         handle = worker.register(RemoteCallable("pkg.remote:orch"), workers=[worker_id0, worker_id1])
         fake = FakeCOrchestrator()
         orch = Orchestrator(fake, worker=worker)  # type: ignore[arg-type]
@@ -1239,8 +992,7 @@ def test_remote_callable_submit_rejects_remote_buffer_outside_callable_workers()
 
     worker = Worker(level=4, num_sub_workers=0)
     try:
-        worker_id0 = worker.add_remote_worker(RemoteWorkerSpec(endpoint="127.0.0.1:19073", platform="a2a3sim"))
-        worker_id1 = worker.add_remote_worker(RemoteWorkerSpec(endpoint="127.0.0.1:19074", platform="a2a3sim"))
+        worker_id0, worker_id1 = configure_mpi_children(worker, hosts=("localhost", "localhost"))
         handle = worker.register(RemoteCallable("pkg.remote:orch"), workers=[worker_id0])
         fake = FakeCOrchestrator()
         orch = Orchestrator(fake, worker=worker)  # type: ignore[arg-type]
@@ -1271,8 +1023,7 @@ def test_remote_callable_group_submit_intersects_each_member_worker_set():
 
     worker = Worker(level=4, num_sub_workers=0)
     try:
-        worker_id0 = worker.add_remote_worker(RemoteWorkerSpec(endpoint="127.0.0.1:19073", platform="a2a3sim"))
-        worker_id1 = worker.add_remote_worker(RemoteWorkerSpec(endpoint="127.0.0.1:19074", platform="a2a3sim"))
+        worker_id0, worker_id1 = configure_mpi_children(worker, hosts=("localhost", "localhost"))
         handle = worker.register(RemoteCallable("pkg.remote:orch"), workers=[worker_id0, worker_id1])
         fake = FakeCOrchestrator()
         orch = Orchestrator(fake, worker=worker)  # type: ignore[arg-type]
@@ -1302,190 +1053,98 @@ def test_remote_callable_group_submit_intersects_each_member_worker_set():
         worker.close()
 
 
-def test_remote_worker_requires_reachable_daemon_before_registration():
-    worker = Worker(level=4, num_sub_workers=0)
-    try:
-        worker_id = worker.add_remote_worker(RemoteWorkerSpec(endpoint="127.0.0.1:1", platform="a2a3sim"))
-        worker.register(RemoteCallable("pkg.remote:orch"), workers=[worker_id])
-        with pytest.raises((ConnectionRefusedError, OSError, RuntimeError)):
-            worker.init()
-    finally:
-        worker.close()
+def _mpi_noop_task_roundtrip(context):
+    worker = context.create_worker(num_sub_workers=0)
+    worker_id = context.topology.children_of(0)[0].worker_id
+    handle = worker.register(
+        RemoteCallable("tests.ut.py.test_callable_identity:_remote_noop_orch"),
+        workers=[worker_id],
+    )
+    worker.init()
+
+    def parent_orch(orch, _args, cfg):
+        orch.submit_next_level(handle, TaskArgs(), cfg, worker=worker_id)
+
+    worker.run(parent_orch)
 
 
-def test_remote_sim_noop_task_roundtrip():
-    port = _free_tcp_port()
-    daemon = _RemoteL3Daemon(port)
-    worker = Worker(level=4, num_sub_workers=0, remote_session_timeout_s=10)
-    try:
-        daemon.await_ready()
-        worker_id = worker.add_remote_worker(
-            RemoteWorkerSpec(endpoint=f"127.0.0.1:{port}", platform="a2a3sim", transport="host_tcp")
-        )
-        handle = worker.register(
-            RemoteCallable("tests.ut.py.test_callable_identity:_remote_noop_orch"),
-            workers=[worker_id],
-        )
-        worker.init()
+def _mpi_prepare_callable_control_roundtrip(context):
+    worker = context.create_worker(num_sub_workers=0)
+    worker_id = context.topology.children_of(0)[0].worker_id
+    handle = worker.register(
+        RemoteCallable("tests.ut.py.test_callable_identity:_remote_noop_orch"),
+        workers=[worker_id],
+    )
+    worker.init()
+    assert worker._worker is not None
+    worker._worker.control_prepare(worker_id, handle.digest)
 
+    def parent_orch(orch, _args, cfg):
+        orch.submit_next_level(handle, TaskArgs(), cfg, worker=worker_id)
+
+    worker.run(parent_orch)
+
+
+def _mpi_error_completion_raises_root_error(context):
+    worker = context.create_worker(num_sub_workers=0)
+    worker_id = context.topology.children_of(0)[0].worker_id
+    handle = worker.register(
+        RemoteCallable("tests.ut.py.test_callable_identity:_remote_raises_orch"),
+        workers=[worker_id],
+    )
+    worker.init()
+
+    def parent_orch(orch, _args, cfg):
+        orch.submit_next_level(handle, TaskArgs(), cfg, worker=worker_id)
+
+    with pytest.raises(RuntimeError, match="remote boom"):
+        worker.run(parent_orch)
+
+
+def _mpi_post_init_register_roundtrip(context):
+    worker = context.create_worker(num_sub_workers=0)
+    worker_id = context.topology.children_of(0)[0].worker_id
+    worker.init()
+    handle = worker.register(
+        RemoteCallable("tests.ut.py.test_callable_identity:_remote_noop_orch"),
+        workers=[worker_id],
+    )
+
+    def parent_orch(orch, _args, cfg):
+        orch.submit_next_level(handle, TaskArgs(), cfg, worker=worker_id)
+
+    worker.run(parent_orch)
+
+
+def _mpi_unregister_then_reregister_roundtrip(context):
+    worker = context.create_worker(num_sub_workers=0)
+    worker_id = context.topology.children_of(0)[0].worker_id
+    worker.init()
+
+    def run_handle(handle):
         def parent_orch(orch, _args, cfg):
             orch.submit_next_level(handle, TaskArgs(), cfg, worker=worker_id)
 
         worker.run(parent_orch)
-    finally:
-        worker.close()
-        daemon.stop()
+
+    first = worker.register(
+        RemoteCallable("tests.ut.py.test_callable_identity:_remote_noop_orch"),
+        workers=[worker_id],
+    )
+    run_handle(first)
+    worker.unregister(first)
+    second = worker.register(
+        RemoteCallable("tests.ut.py.test_callable_identity:_remote_noop_orch"),
+        workers=[worker_id],
+    )
+    run_handle(second)
 
 
-def test_remote_sim_prepare_callable_control_roundtrip():
-    port = _free_tcp_port()
-    daemon = _RemoteL3Daemon(port)
-    worker = Worker(level=4, num_sub_workers=0, remote_session_timeout_s=10)
-    try:
-        daemon.await_ready()
-        worker_id = worker.add_remote_worker(
-            RemoteWorkerSpec(endpoint=f"127.0.0.1:{port}", platform="a2a3sim", transport="host_tcp")
-        )
-        handle = worker.register(
-            RemoteCallable("tests.ut.py.test_callable_identity:_remote_noop_orch"),
-            workers=[worker_id],
-        )
-        worker.init()
-        assert worker._worker is not None
-        worker._worker.control_prepare(worker_id, handle.digest)
-
-        def parent_orch(orch, _args, cfg):
-            orch.submit_next_level(handle, TaskArgs(), cfg, worker=worker_id)
-
-        worker.run(parent_orch)
-    finally:
-        worker.close()
-        daemon.stop()
-
-
-def test_remote_sim_error_completion_raises_root_error():
-    port = _free_tcp_port()
-    daemon = _RemoteL3Daemon(port)
-    worker = Worker(level=4, num_sub_workers=0, remote_session_timeout_s=10)
-    try:
-        daemon.await_ready()
-        worker_id = worker.add_remote_worker(
-            RemoteWorkerSpec(endpoint=f"127.0.0.1:{port}", platform="a2a3sim", transport="host_tcp")
-        )
-        handle = worker.register(
-            RemoteCallable("tests.ut.py.test_callable_identity:_remote_raises_orch"),
-            workers=[worker_id],
-        )
-        worker.init()
-
-        def parent_orch(orch, _args, cfg):
-            orch.submit_next_level(handle, TaskArgs(), cfg, worker=worker_id)
-
-        with pytest.raises(RuntimeError, match="remote boom"):
-            worker.run(parent_orch)
-    finally:
-        worker.close()
-        daemon.stop()
-
-
-def test_remote_sim_post_init_register_roundtrip():
-    port = _free_tcp_port()
-    daemon = _RemoteL3Daemon(port)
-    worker = Worker(level=4, num_sub_workers=0, remote_session_timeout_s=10)
-    try:
-        daemon.await_ready()
-        worker_id = worker.add_remote_worker(
-            RemoteWorkerSpec(endpoint=f"127.0.0.1:{port}", platform="a2a3sim", transport="host_tcp")
-        )
-        worker.init()
-        handle = worker.register(
-            RemoteCallable("tests.ut.py.test_callable_identity:_remote_noop_orch"),
-            workers=[worker_id],
-        )
-
-        def parent_orch(orch, _args, cfg):
-            orch.submit_next_level(handle, TaskArgs(), cfg, worker=worker_id)
-
-        worker.run(parent_orch)
-    finally:
-        worker.close()
-        daemon.stop()
-
-
-def test_remote_sim_unregister_then_reregister_roundtrip():
-    port = _free_tcp_port()
-    daemon = _RemoteL3Daemon(port)
-    worker = Worker(level=4, num_sub_workers=0, remote_session_timeout_s=10)
-    try:
-        daemon.await_ready()
-        worker_id = worker.add_remote_worker(
-            RemoteWorkerSpec(endpoint=f"127.0.0.1:{port}", platform="a2a3sim", transport="host_tcp")
-        )
-        worker.init()
-
-        def run_handle(handle):
-            def parent_orch(orch, _args, cfg):
-                orch.submit_next_level(handle, TaskArgs(), cfg, worker=worker_id)
-
-            worker.run(parent_orch)
-
-        first = worker.register(
-            RemoteCallable("tests.ut.py.test_callable_identity:_remote_noop_orch"),
-            workers=[worker_id],
-        )
-        run_handle(first)
-        worker.unregister(first)
-
-        second = worker.register(
-            RemoteCallable("tests.ut.py.test_callable_identity:_remote_noop_orch"),
-            workers=[worker_id],
-        )
-        run_handle(second)
-    finally:
-        worker.close()
-        daemon.stop()
-
-
-def test_remote_sim_health_lane_stays_live_during_long_task():
-    port = _free_tcp_port()
-    daemon = _RemoteL3Daemon(port)
-    worker = Worker(level=4, num_sub_workers=0, remote_session_timeout_s=5)
-    try:
-        daemon.await_ready()
-        worker_id = worker.add_remote_worker(
-            RemoteWorkerSpec(endpoint=f"127.0.0.1:{port}", platform="a2a3sim", transport="host_tcp")
-        )
-        handle = worker.register(
-            RemoteCallable("tests.ut.py.test_callable_identity:_remote_sleep_orch"),
-            workers=[worker_id],
-        )
-        worker.init()
-
-        def parent_orch(orch, _args, cfg):
-            orch.submit_next_level(handle, TaskArgs(), cfg, worker=worker_id)
-
-        worker.run(parent_orch)
-    finally:
-        worker.close()
-        daemon.stop()
-
-
-def test_remote_sim_inner_python_import_register_runs_sub_task():
-    port = _free_tcp_port()
-    daemon = _RemoteL3Daemon(port)
-    worker = Worker(level=4, num_sub_workers=0, remote_session_timeout_s=10)
+def _mpi_inner_python_import_register_runs_sub_task(context):
+    worker = context.create_worker(num_sub_workers=0)
+    worker_id = context.topology.children_of(0)[0].worker_id
     inner_committed = False
-    worker_id = -1
     try:
-        daemon.await_ready()
-        worker_id = worker.add_remote_worker(
-            RemoteWorkerSpec(
-                endpoint=f"127.0.0.1:{port}",
-                platform="a2a3sim",
-                transport="host_tcp",
-                num_sub_workers=1,
-            )
-        )
         handle = worker.register(
             RemoteCallable("tests.ut.py.test_callable_identity:_remote_submit_inner_sub_orch"),
             workers=[worker_id],
@@ -1515,7 +1174,6 @@ def test_remote_sim_inner_python_import_register_runs_sub_task():
             orch.submit_next_level(handle, TaskArgs(), cfg, worker=worker_id)
 
         worker.run(parent_orch)
-
         result = worker._worker.remote_unregister(
             worker_id,
             "INNER_L3_WORKER",
@@ -1535,68 +1193,41 @@ def test_remote_sim_inner_python_import_register_runs_sub_task():
                 )
             except Exception:
                 pass
-        worker.close()
-        daemon.stop()
 
 
-def test_remote_sim_buffer_copy_roundtrip():
-    port = _free_tcp_port()
-    daemon = _RemoteL3Daemon(port)
-    worker = Worker(level=4, num_sub_workers=0, remote_session_timeout_s=10)
-    try:
-        daemon.await_ready()
-        worker_id = worker.add_remote_worker(
-            RemoteWorkerSpec(endpoint=f"127.0.0.1:{port}", platform="a2a3sim", transport="host_tcp")
+def _mpi_buffer_copy_roundtrip(context):
+    worker = context.create_worker(num_sub_workers=0)
+    worker_id = context.topology.children_of(0)[0].worker_id
+    handle = worker.register(
+        RemoteCallable("tests.ut.py.test_callable_identity:_remote_increment_u8_orch"),
+        workers=[worker_id],
+    )
+    worker.init()
+    remote_buf = worker.remote_malloc(worker=worker_id, nbytes=4)
+    src = (ctypes.c_ubyte * 4)(1, 2, 3, 4)
+    worker.remote_copy_to(remote_buf, src, 4)
+
+    def parent_orch(orch, _args, cfg):
+        task_args = TaskArgs()
+        task_args.add_tensor(
+            RemoteTensorRef(remote_buf, shape=(4,), dtype=DataType.UINT8),
+            TensorArgType.INOUT,
         )
-        handle = worker.register(
-            RemoteCallable("tests.ut.py.test_callable_identity:_remote_increment_u8_orch"),
-            workers=[worker_id],
-        )
-        worker.init()
+        orch.submit_next_level(handle, task_args, cfg, worker=worker_id)
 
-        remote_buf = worker.remote_malloc(worker=worker_id, nbytes=4)
-        src = (ctypes.c_ubyte * 4)(1, 2, 3, 4)
-        worker.remote_copy_to(remote_buf, src, 4)
-
-        def parent_orch(orch, _args, cfg):
-            task_args = TaskArgs()
-            task_args.add_tensor(
-                RemoteTensorRef(remote_buf, shape=(4,), dtype=DataType.UINT8),
-                TensorArgType.INOUT,
-            )
-            orch.submit_next_level(handle, task_args, cfg, worker=worker_id)
-
-        worker.run(parent_orch)
-
-        dst = (ctypes.c_ubyte * 4)()
-        worker.remote_copy_from(remote_buf, dst, 4)
-        assert bytes(dst) == b"\x02\x03\x04\x05"
-        worker.remote_free(remote_buf)
-    finally:
-        worker.close()
-        daemon.stop()
+    worker.run(parent_orch)
+    dst = (ctypes.c_ubyte * 4)()
+    worker.remote_copy_from(remote_buf, dst, 4)
+    assert bytes(dst) == b"\x02\x03\x04\x05"
+    worker.remote_free(remote_buf)
 
 
-def test_remote_sim_task_args_forward_to_an_inner_forked_child():
-    # A remote orchestration function receives the same wire TaskArgs every other level does, so it
-    # forwards its own args to a child of its inner Worker with no conversion. The child resolves
-    # each embedded descriptor through its own import registry — the resolution a chip child makes
-    # for a next-level submit — and its write lands in the backing the parent reads back.
-    port = _free_tcp_port()
-    daemon = _RemoteL3Daemon(port)
-    worker = Worker(level=4, num_sub_workers=0, remote_session_timeout_s=10)
+def _mpi_task_args_forward_to_an_inner_sub_rank(context):
+    worker = context.create_worker(num_sub_workers=0)
+    worker_id = context.topology.children_of(0)[0].worker_id
     inner_digest = hashid_to_digest(_INNER_SUB_INCREMENT_HASHID)
     inner_committed = False
     try:
-        daemon.await_ready()
-        worker_id = worker.add_remote_worker(
-            RemoteWorkerSpec(
-                endpoint=f"127.0.0.1:{port}",
-                platform="a2a3sim",
-                transport="host_tcp",
-                num_sub_workers=1,
-            )
-        )
         handle = worker.register(
             RemoteCallable("tests.ut.py.test_callable_identity:_remote_forward_args_to_sub_orch"),
             workers=[worker_id],
@@ -1611,7 +1242,6 @@ def test_remote_sim_task_args_forward_to_an_inner_forked_child():
         result = worker._worker.remote_commit_register(worker_id, "INNER_L3_WORKER", "PYTHON_IMPORT", inner_digest)
         assert result.ok, result.error_message
         inner_committed = True
-
         remote_buf = worker.remote_malloc(worker=worker_id, nbytes=4)
         worker.remote_copy_to(remote_buf, (ctypes.c_ubyte * 4)(1, 2, 3, 4), 4)
 
@@ -1624,7 +1254,6 @@ def test_remote_sim_task_args_forward_to_an_inner_forked_child():
             orch.submit_next_level(handle, task_args, cfg, worker=worker_id)
 
         worker.run(parent_orch)
-
         dst = (ctypes.c_ubyte * 4)()
         worker.remote_copy_from(remote_buf, dst, 4)
         assert bytes(dst) == b"\x02\x03\x04\x05"
@@ -1635,61 +1264,36 @@ def test_remote_sim_task_args_forward_to_an_inner_forked_child():
                 worker._worker.remote_unregister(worker_id, "INNER_L3_WORKER", "PYTHON_IMPORT", inner_digest)
             except Exception:
                 pass
-        worker.close()
-        daemon.stop()
 
 
-def test_remote_sim_imported_buffer_runs_on_peer_worker():
-    owner_port = _free_tcp_port()
-    peer_port = _free_tcp_port()
-    owner_daemon = _RemoteL3Daemon(owner_port)
-    peer_daemon = _RemoteL3Daemon(peer_port)
-    worker = Worker(level=4, num_sub_workers=0, remote_session_timeout_s=10)
-    try:
-        owner_daemon.await_ready()
-        peer_daemon.await_ready()
-        owner_worker_id = worker.add_remote_worker(
-            RemoteWorkerSpec(
-                endpoint=f"127.0.0.1:{owner_port}",
-                platform="a2a3sim",
-                transport="host_tcp",
-                device_ids=(0,),
-            )
+def _mpi_imported_buffer_runs_on_peer_worker(context):
+    worker = context.create_worker(num_sub_workers=0)
+    owner_worker_id, peer_worker_id = [child.worker_id for child in context.topology.children_of(0)]
+    handle = worker.register(
+        RemoteCallable("tests.ut.py.test_callable_identity:_remote_increment_u8_orch"),
+        workers=[peer_worker_id],
+    )
+    worker.init()
+    owner_buf = worker.remote_malloc(worker=owner_worker_id, nbytes=8)
+    src = (ctypes.c_ubyte * 8)(80, 81, 10, 11, 12, 13, 86, 87)
+    worker.remote_copy_to(owner_buf, src, 8)
+    exported = worker.remote_export(owner_buf, offset=2, nbytes=4, access="readwrite")
+    peer_buf = worker.remote_import(exported, worker=peer_worker_id)
+
+    def parent_orch(orch, _args, cfg):
+        task_args = TaskArgs()
+        task_args.add_tensor(
+            RemoteTensorRef(peer_buf, shape=(4,), dtype=DataType.UINT8),
+            TensorArgType.INOUT,
         )
-        peer_worker_id = worker.add_remote_worker(
-            RemoteWorkerSpec(endpoint=f"127.0.0.1:{peer_port}", platform="a2a3sim", transport="host_tcp")
-        )
-        handle = worker.register(
-            RemoteCallable("tests.ut.py.test_callable_identity:_remote_increment_u8_orch"),
-            workers=[peer_worker_id],
-        )
-        worker.init()
+        orch.submit_next_level(handle, task_args, cfg, worker=peer_worker_id)
 
-        owner_buf = worker.remote_malloc(worker=owner_worker_id, nbytes=4)
-        src = (ctypes.c_ubyte * 4)(10, 11, 12, 13)
-        worker.remote_copy_to(owner_buf, src, 4)
-        exported = worker.remote_export(owner_buf, access="readwrite")
-        peer_buf = worker.remote_import(exported, worker=peer_worker_id)
-
-        def parent_orch(orch, _args, cfg):
-            task_args = TaskArgs()
-            task_args.add_tensor(
-                RemoteTensorRef(peer_buf, shape=(4,), dtype=DataType.UINT8),
-                TensorArgType.INOUT,
-            )
-            orch.submit_next_level(handle, task_args, cfg, worker=peer_worker_id)
-
-        worker.run(parent_orch)
-
-        worker.remote_release_import(peer_buf)
-        dst = (ctypes.c_ubyte * 4)()
-        worker.remote_copy_from(owner_buf, dst, 4)
-        assert bytes(dst) == b"\x0b\x0c\x0d\x0e"
-        worker.remote_free(owner_buf)
-    finally:
-        worker.close()
-        for daemon in (owner_daemon, peer_daemon):
-            daemon.stop()
+    worker.run(parent_orch)
+    worker.remote_release_import(peer_buf)
+    dst = (ctypes.c_ubyte * 8)()
+    worker.remote_copy_from(owner_buf, dst, 8)
+    assert tuple(dst) == (80, 81, 11, 12, 13, 14, 86, 87)
+    worker.remote_free(owner_buf)
 
 
 def _make_remote_import_test_values(worker):
@@ -1735,7 +1339,7 @@ def _make_remote_import_test_handle(owner):
 
 
 def _start_fake_remote_worker(worker, fake):
-    worker_id = worker.add_remote_worker(RemoteWorkerSpec(endpoint="127.0.0.1:19073", platform="a2a3sim"))
+    worker_id = configure_mpi_children(worker)[0]
     worker._worker = fake
     worker._lifecycle = worker_mod._Lifecycle.READY
     return worker_id
@@ -1780,8 +1384,7 @@ def test_remote_owner_free_waits_for_import_release():
     fake = FakeRemoteWorker()
     fake.released = None
     fake.freed = None
-    worker.add_remote_worker(RemoteWorkerSpec(endpoint="127.0.0.1:19073", platform="a2a3sim"))
-    importer_worker_id = worker.add_remote_worker(RemoteWorkerSpec(endpoint="127.0.0.1:19074", platform="a2a3sim"))
+    _, importer_worker_id = configure_mpi_children(worker, hosts=("localhost", "localhost"))
     worker._worker = fake
     worker._lifecycle = worker_mod._Lifecycle.READY
 
@@ -1832,7 +1435,7 @@ def test_remote_import_pins_owner_and_retains_it_after_ambiguous_transport_error
             raise RuntimeError("import failed")
 
     fake = FailingRemoteWorker()
-    worker_id = worker.add_remote_worker(RemoteWorkerSpec(endpoint="127.0.0.1:19073", platform="a2a3sim"))
+    worker_id = configure_mpi_children(worker)[0]
     worker._worker = fake  # type: ignore[assignment]
     worker._lifecycle = worker_mod._Lifecycle.READY
 
@@ -1962,7 +1565,7 @@ def test_remote_import_releases_remote_mapping_when_handle_build_fails(monkeypat
         raise RuntimeError("handle build failed")
 
     fake = FakeRemoteWorker()
-    worker_id = worker.add_remote_worker(RemoteWorkerSpec(endpoint="127.0.0.1:19073", platform="a2a3sim"))
+    worker_id = configure_mpi_children(worker)[0]
     worker._worker = fake  # type: ignore[assignment]
     worker._lifecycle = worker_mod._Lifecycle.READY
     monkeypatch.setattr(RemoteBufferHandle, "_from_imported_mapping", staticmethod(fail_from_imported_mapping))
@@ -2013,7 +1616,7 @@ def test_remote_import_rolls_back_a_mapping_published_before_caller_interruption
             self.release_calls += 1
 
     fake = FakeRemoteWorker()
-    worker_id = worker.add_remote_worker(RemoteWorkerSpec(endpoint="127.0.0.1:19073", platform="a2a3sim"))
+    worker_id = configure_mpi_children(worker)[0]
     worker._worker = fake  # type: ignore[assignment]
     worker._lifecycle = worker_mod._Lifecycle.READY
     interrupt = KeyboardInterrupt("after remote import returned")
@@ -2069,7 +1672,7 @@ def test_direct_import_release_publishes_completion_before_caller_interruption(m
             self.release_calls += 1
 
     fake = FakeRemoteWorker()
-    worker.add_remote_worker(RemoteWorkerSpec(endpoint="127.0.0.1:19073", platform="a2a3sim"))
+    configure_mpi_children(worker)[0]
     worker._worker = fake  # type: ignore[assignment]
     worker._lifecycle = worker_mod._Lifecycle.READY
     interrupt = KeyboardInterrupt("after remote release returned")
@@ -2424,7 +2027,7 @@ def test_remote_import_rejects_cross_worker_or_stale_export():
         nbytes=4,
     )
     worker = Worker(level=4, num_sub_workers=0)
-    worker_id = worker.add_remote_worker(RemoteWorkerSpec(endpoint="127.0.0.1:19073", platform="a2a3sim"))
+    worker_id = configure_mpi_children(worker)[0]
 
     def make_export(*, worker_owner_id=None):
         return RemoteBufferExport._from_remote_export(
@@ -2469,7 +2072,7 @@ def test_remote_pending_free_is_retained_when_control_fails():
         nbytes=4,
     )
     owner._mark_released()
-    worker.add_remote_worker(RemoteWorkerSpec(endpoint="127.0.0.1:19073", platform="a2a3sim"))
+    configure_mpi_children(worker)[0]
     worker._worker = FailingRemoteWorker()  # type: ignore[assignment]
     worker._lifecycle = worker_mod._Lifecycle.READY
     worker._pending_remote_buffer_frees = [owner]
@@ -2481,113 +2084,6 @@ def test_remote_pending_free_is_retained_when_control_fails():
         worker._flush_pending_remote_frees()
 
     assert worker._pending_remote_buffer_frees == [owner]
-
-
-def test_partial_init_failure_cleans_open_remote_session(monkeypatch):
-    class FakeCWorker:
-        def __init__(self):
-            self.closed = False
-            self.added = []
-
-        def add_remote_l3_socket(self, *args):
-            self.added.append(args)
-
-        def check_control_payloads_retired(self):
-            pass
-
-        def close(self):
-            self.closed = True
-
-    fake_c_worker = FakeCWorker()
-
-    def fake_worker_ctor(*args):
-        return fake_c_worker
-
-    calls = 0
-
-    def fake_open_remote_session(self, *, spec, worker_id, session_id, deadline):
-        nonlocal calls
-        calls += 1
-        if calls == 2:
-            raise RuntimeError("second session failed")
-        return worker_mod._RemoteSession(  # noqa: SLF001
-            worker_id=worker_id,
-            session_id=session_id,
-            command_host="127.0.0.1",
-            command_port=1,
-            health_host="127.0.0.1",
-            health_port=2,
-            pid=0,
-        )
-
-    monkeypatch.setattr(worker_mod, "_Worker", fake_worker_ctor)
-    monkeypatch.setattr(Worker, "_open_remote_session", fake_open_remote_session)
-
-    worker = Worker(level=4, num_sub_workers=0)
-    worker.add_remote_worker(RemoteWorkerSpec(endpoint="127.0.0.1:19073", platform="a2a3sim"))
-    worker.add_remote_worker(RemoteWorkerSpec(endpoint="127.0.0.1:19074", platform="a2a3sim"))
-
-    with pytest.raises(RuntimeError, match="second session failed"):
-        worker.init()
-
-    assert fake_c_worker.closed
-    assert worker._worker is None
-    assert worker._remote_sessions == []
-    assert not worker._initialized
-
-
-def test_partial_init_failure_closes_unregistered_open_remote_session(monkeypatch):
-    class FailingAddCWorker:
-        def __init__(self):
-            self.closed = False
-
-        def add_remote_l3_socket(self, *args):
-            raise RuntimeError("remote socket register failed")
-
-        def check_control_payloads_retired(self):
-            pass
-
-        def close(self):
-            self.closed = True
-
-    fake_c_worker = FailingAddCWorker()
-    opened_session = worker_mod._RemoteSession(  # noqa: SLF001
-        worker_id=0,
-        session_id=123,
-        command_host="127.0.0.1",
-        command_port=1,
-        health_host="127.0.0.1",
-        health_port=2,
-        pid=0,
-    )
-    closed_sessions = []
-
-    def fake_worker_ctor(*args):
-        return fake_c_worker
-
-    def fake_open_remote_session(self, *, spec, worker_id, session_id, deadline):
-        return opened_session
-
-    def fake_close_remote_session(self, session):
-        closed_sessions.append(session)
-
-    monkeypatch.setattr(worker_mod, "_Worker", fake_worker_ctor)
-    monkeypatch.setattr(Worker, "_open_remote_session", fake_open_remote_session)
-    monkeypatch.setattr(Worker, "_close_remote_session", fake_close_remote_session)
-
-    worker = Worker(level=4, num_sub_workers=0)
-    worker.add_remote_worker(RemoteWorkerSpec(endpoint="127.0.0.1:19073", platform="a2a3sim"))
-
-    with pytest.raises(RuntimeError, match="remote socket register failed"):
-        worker.init()
-
-    assert closed_sessions == [opened_session]
-    assert fake_c_worker.closed
-    assert worker._worker is None
-    assert worker._remote_sessions == []
-    assert not worker._initialized
-    worker.close()
-    worker.close()
 
 
 def test_remote_dispatcher_manifest_rejects_hashid_target_mismatch():
@@ -2635,163 +2131,150 @@ def test_remote_dispatcher_manifest_rejects_duplicate_hashid():
         _install_manifest_dispatcher_registry(manifest)
 
 
-def test_remote_sim_failed_dependency_skips_consumer():
-    port = _free_tcp_port()
-    daemon = _RemoteL3Daemon(port)
-    worker = Worker(level=4, num_sub_workers=0, remote_session_timeout_s=10)
-    try:
-        daemon.await_ready()
-        worker_id = worker.add_remote_worker(
-            RemoteWorkerSpec(endpoint=f"127.0.0.1:{port}", platform="a2a3sim", transport="host_tcp")
+def _mpi_failed_dependency_skips_consumer(context):
+    worker = context.create_worker(num_sub_workers=0)
+    worker_id = context.topology.children_of(0)[0].worker_id
+    fail_handle = worker.register(
+        RemoteCallable("tests.ut.py.test_callable_identity:_remote_fail_before_write_orch"),
+        workers=[worker_id],
+    )
+    mark_handle = worker.register(
+        RemoteCallable("tests.ut.py.test_callable_identity:_remote_mark_u8_orch"),
+        workers=[worker_id],
+    )
+    worker.init()
+    remote_buf = worker.remote_malloc(worker=worker_id, nbytes=4)
+    src = (ctypes.c_ubyte * 4)(1, 2, 3, 4)
+    worker.remote_copy_to(remote_buf, src, 4)
+
+    def parent_orch(orch, _args, cfg):
+        producer_args = TaskArgs()
+        producer_args.add_tensor(
+            RemoteTensorRef(remote_buf, shape=(4,), dtype=DataType.UINT8),
+            TensorArgType.OUTPUT,
         )
-        fail_handle = worker.register(
-            RemoteCallable("tests.ut.py.test_callable_identity:_remote_fail_before_write_orch"),
-            workers=[worker_id],
+        consumer_args = TaskArgs()
+        consumer_args.add_tensor(
+            RemoteTensorRef(remote_buf, shape=(4,), dtype=DataType.UINT8),
+            TensorArgType.INPUT,
         )
-        mark_handle = worker.register(
-            RemoteCallable("tests.ut.py.test_callable_identity:_remote_mark_u8_orch"),
-            workers=[worker_id],
-        )
-        worker.init()
+        orch.submit_next_level(fail_handle, producer_args, cfg, worker=worker_id)
+        orch.submit_next_level(mark_handle, consumer_args, cfg, worker=worker_id)
 
-        remote_buf = worker.remote_malloc(worker=worker_id, nbytes=4)
-        src = (ctypes.c_ubyte * 4)(1, 2, 3, 4)
-        worker.remote_copy_to(remote_buf, src, 4)
-
-        def parent_orch(orch, _args, cfg):
-            producer_args = TaskArgs()
-            producer_args.add_tensor(
-                RemoteTensorRef(remote_buf, shape=(4,), dtype=DataType.UINT8),
-                TensorArgType.OUTPUT,
-            )
-            consumer_args = TaskArgs()
-            consumer_args.add_tensor(
-                RemoteTensorRef(remote_buf, shape=(4,), dtype=DataType.UINT8),
-                TensorArgType.INPUT,
-            )
-            orch.submit_next_level(fail_handle, producer_args, cfg, worker=worker_id)
-            orch.submit_next_level(mark_handle, consumer_args, cfg, worker=worker_id)
-
-        with pytest.raises(RuntimeError, match="remote producer failed before write"):
-            worker.run(parent_orch)
-
-        dst = (ctypes.c_ubyte * 4)()
-        worker.remote_copy_from(remote_buf, dst, 4)
-        assert bytes(dst) == b"\x01\x02\x03\x04"
-        worker.remote_free(remote_buf)
-    finally:
-        worker.close()
-        daemon.stop()
-
-
-def test_remote_sim_session_exit_becomes_endpoint_failure():
-    port = _free_tcp_port()
-    daemon = _RemoteL3Daemon(port)
-    worker = Worker(level=4, num_sub_workers=0, remote_session_timeout_s=3)
-    try:
-        daemon.await_ready()
-        worker_id = worker.add_remote_worker(
-            RemoteWorkerSpec(endpoint=f"127.0.0.1:{port}", platform="a2a3sim", transport="host_tcp")
-        )
-        handle = worker.register(
-            RemoteCallable("tests.ut.py.test_callable_identity:_remote_exit_orch"),
-            workers=[worker_id],
-        )
-        worker.init()
-
-        def parent_orch(orch, _args, cfg):
-            orch.submit_next_level(handle, TaskArgs(), cfg, worker=worker_id)
-
-        with pytest.raises(RuntimeError, match="RemoteL3Endpoint::run|socket closed|health lane"):
-            worker.run(parent_orch)
-    finally:
-        worker.close()
-        daemon.stop()
-
-
-def test_remote_sim_input_free_is_deferred_until_slot_refs_drop():
-    port = _free_tcp_port()
-    daemon = _RemoteL3Daemon(port)
-    worker = Worker(level=4, num_sub_workers=0, remote_session_timeout_s=10)
-    try:
-        daemon.await_ready()
-        worker_id = worker.add_remote_worker(
-            RemoteWorkerSpec(endpoint=f"127.0.0.1:{port}", platform="a2a3sim", transport="host_tcp")
-        )
-        handle = worker.register(
-            RemoteCallable("tests.ut.py.test_callable_identity:_remote_sum_u8_orch"),
-            workers=[worker_id],
-        )
-        worker.init()
-
-        remote_in = worker.remote_malloc(worker=worker_id, nbytes=4)
-        remote_out = worker.remote_malloc(worker=worker_id, nbytes=1)
-        src = (ctypes.c_ubyte * 4)(1, 2, 3, 4)
-        worker.remote_copy_to(remote_in, src, 4)
-
-        def parent_orch(orch, _args, cfg):
-            task_args = TaskArgs()
-            task_args.add_tensor(
-                RemoteTensorRef(remote_in, shape=(4,), dtype=DataType.UINT8),
-                TensorArgType.INPUT,
-            )
-            task_args.add_tensor(
-                RemoteTensorRef(remote_out, shape=(1,), dtype=DataType.UINT8),
-                TensorArgType.OUTPUT,
-            )
-            orch.submit_next_level(handle, task_args, cfg, worker=worker_id)
-            worker.remote_free(remote_in)
-
+    with pytest.raises(RuntimeError, match="remote producer failed before write"):
         worker.run(parent_orch)
-        assert remote_in.released
-
-        dst = (ctypes.c_ubyte * 1)()
-        worker.remote_copy_from(remote_out, dst, 1)
-        assert bytes(dst) == b"\x0a"
-        worker.remote_free(remote_out)
-    finally:
-        worker.close()
-        daemon.stop()
+    dst = (ctypes.c_ubyte * 4)()
+    worker.remote_copy_from(remote_buf, dst, 4)
+    assert bytes(dst) == b"\x01\x02\x03\x04"
+    worker.remote_free(remote_buf)
 
 
-def test_remote_sim_host_inline_descriptor_roundtrip():
-    port = _free_tcp_port()
-    daemon = _RemoteL3Daemon(port)
-    worker = Worker(level=4, num_sub_workers=0, remote_session_timeout_s=10)
-    try:
-        daemon.await_ready()
-        worker_id = worker.add_remote_worker(
-            RemoteWorkerSpec(endpoint=f"127.0.0.1:{port}", platform="a2a3sim", transport="host_tcp")
+def _mpi_session_exit_becomes_endpoint_failure(context):
+    worker = context.create_worker(num_sub_workers=0)
+    worker_id = context.topology.children_of(0)[0].worker_id
+    handle = worker.register(
+        RemoteCallable("tests.ut.py.test_callable_identity:_remote_exit_orch"),
+        workers=[worker_id],
+    )
+    worker.init()
+
+    def parent_orch(orch, _args, cfg):
+        orch.submit_next_level(handle, TaskArgs(), cfg, worker=worker_id)
+
+    worker.run(parent_orch)
+
+
+def _mpi_input_free_is_deferred_until_slot_refs_drop(context):
+    worker = context.create_worker(num_sub_workers=0)
+    worker_id = context.topology.children_of(0)[0].worker_id
+    handle = worker.register(
+        RemoteCallable("tests.ut.py.test_callable_identity:_remote_sum_u8_orch"),
+        workers=[worker_id],
+    )
+    worker.init()
+    remote_in = worker.remote_malloc(worker=worker_id, nbytes=4)
+    remote_out = worker.remote_malloc(worker=worker_id, nbytes=1)
+    src = (ctypes.c_ubyte * 4)(1, 2, 3, 4)
+    worker.remote_copy_to(remote_in, src, 4)
+
+    def parent_orch(orch, _args, cfg):
+        task_args = TaskArgs()
+        task_args.add_tensor(
+            RemoteTensorRef(remote_in, shape=(4,), dtype=DataType.UINT8),
+            TensorArgType.INPUT,
         )
-        handle = worker.register(
-            RemoteCallable("tests.ut.py.test_callable_identity:_remote_sum_u8_orch"),
-            workers=[worker_id],
+        task_args.add_tensor(
+            RemoteTensorRef(remote_out, shape=(1,), dtype=DataType.UINT8),
+            TensorArgType.OUTPUT,
         )
-        worker.init()
+        orch.submit_next_level(handle, task_args, cfg, worker=worker_id)
+        worker.remote_free(remote_in)
 
-        remote_out = worker.remote_malloc(worker=worker_id, nbytes=1)
+    worker.run(parent_orch)
+    assert remote_in.released
+    dst = (ctypes.c_ubyte * 1)()
+    worker.remote_copy_from(remote_out, dst, 1)
+    assert bytes(dst) == b"\x0a"
+    worker.remote_free(remote_out)
 
-        def parent_orch(orch, _args, cfg):
-            task_args = TaskArgs()
-            task_args.add_tensor(
-                RemoteTensorRef.host_inline(b"\x01\x02\x03\x04", shape=(4,), dtype=DataType.UINT8),
-                TensorArgType.INPUT,
-            )
-            task_args.add_tensor(
-                RemoteTensorRef(remote_out, shape=(1,), dtype=DataType.UINT8),
-                TensorArgType.OUTPUT,
-            )
-            orch.submit_next_level(handle, task_args, cfg, worker=worker_id)
 
-        worker.run(parent_orch)
+def _mpi_host_inline_descriptor_roundtrip(context):
+    worker = context.create_worker(num_sub_workers=0)
+    worker_id = context.topology.children_of(0)[0].worker_id
+    handle = worker.register(
+        RemoteCallable("tests.ut.py.test_callable_identity:_remote_sum_u8_orch"),
+        workers=[worker_id],
+    )
+    worker.init()
+    remote_out = worker.remote_malloc(worker=worker_id, nbytes=1)
 
-        dst = (ctypes.c_ubyte * 1)()
-        worker.remote_copy_from(remote_out, dst, 1)
-        assert bytes(dst) == b"\x0a"
-        worker.remote_free(remote_out)
-    finally:
-        worker.close()
-        daemon.stop()
+    def parent_orch(orch, _args, cfg):
+        source = (ctypes.c_uint8 * 4)(1, 2, 3, 4)
+        local = wrap_process_local_host(ctypes.addressof(source), 4, mint_owner_instance_id(), 1)
+        invalid = TaskArgs()
+        invalid.add_tensor(local.tensor((4,), DataType.UINT8), TensorArgType.INPUT)
+        with pytest.raises(ValueError, match="process-local host address"):
+            orch.submit_next_level(handle, invalid, cfg, worker=worker_id)
+        task_args = TaskArgs()
+        task_args.add_tensor(
+            RemoteTensorRef.host_inline(b"\x01\x02\x03\x04", shape=(4,), dtype=DataType.UINT8),
+            TensorArgType.INPUT,
+        )
+        task_args.add_tensor(
+            RemoteTensorRef(remote_out, shape=(1,), dtype=DataType.UINT8),
+            TensorArgType.OUTPUT,
+        )
+        orch.submit_next_level(handle, task_args, cfg, worker=worker_id)
+
+    worker.run(parent_orch)
+    dst = (ctypes.c_ubyte * 1)()
+    worker.remote_copy_from(remote_out, dst, 1)
+    assert bytes(dst) == b"\x0a"
+    worker.remote_free(remote_out)
+
+
+def test_dispatcher_keeps_manifest_and_overlapping_prepares_independent():
+    digest = bytes(32)
+
+    def original():
+        return 1
+
+    registry = _DispatcherRegistry({digest: original})
+    registry.prepare(digest, lambda: 2)
+    registry.prepare(digest, lambda: 3)
+    registry.abort(digest)
+    registry.commit(digest)
+    registry.unregister(digest)
+    assert registry.get(digest) is original
+    registry.prepare(digest, lambda: 4)
+    registry.unregister(digest)
+    assert registry.get(digest) is None
+    registry.commit(digest)
+    assert registry.get(digest) is original
+    registry.unregister(digest)
+    with pytest.raises(KeyError, match="not prepared"):
+        registry.commit(digest)
+    assert not registry.entries
 
 
 def test_worker_remote_memory_api_returns_opaque_handle_and_routes_controls():
@@ -2819,7 +2302,7 @@ def test_worker_remote_memory_api_returns_opaque_handle_and_routes_controls():
             self.calls.append(("close",))
 
     worker = Worker(level=4, num_sub_workers=0)
-    worker_id = worker.add_remote_worker(RemoteWorkerSpec(endpoint="127.0.0.1:19073", platform="a2a3sim"))
+    worker_id = configure_mpi_children(worker)[0]
     fake = FakeRemoteCWorker()
     worker._worker = fake  # type: ignore[assignment]
     worker._lifecycle = worker_mod._Lifecycle.READY
@@ -2858,13 +2341,200 @@ def test_worker_remote_memory_api_returns_opaque_handle_and_routes_controls():
         worker.close()
 
 
+def _l3_with_mpi_chip():
+    worker = Worker(level=3, device_ids=[], num_sub_workers=0, platform="a2a3sim", runtime="tensormap_and_ringbuffer")
+    topology = worker_mod.MpiDirectTopology.from_dict(
+        {
+            "controller_level": 3,
+            "controller_host": "192.0.2.1",
+            "controller_platform": "a2a3sim",
+            "executor_ranks": [
+                {"rank": 1, "worker_id": 0, "host": "192.0.2.2", "level": 2, "platform": "a2a3sim", "device_ids": [0]}
+            ],
+        }
+    )
+    hub = worker_mod._MpiDirectTransportHub(MAX_FRAME_BYTES)
+    (remote_id,) = worker._configure_mpi_direct(topology, 1, hub, start_progress=lambda: None)
+    return worker, remote_id
+
+
+@pytest.mark.parametrize("operation", ["register", "unregister"])
+def test_remote_chip_registry_serializes_same_digest(operation, monkeypatch):
+    prepared_event = threading.Event()
+    allow_commit = threading.Event()
+    contender_reached = threading.Event()
+    contender_blocked = threading.Event()
+    contender_id = None
+    controls = []
+
+    def record_control(name):
+        controls.append(name)
+        if threading.get_ident() == contender_id:
+            contender_reached.set()
+
+    class FakeRemoteChip:
+        def __init__(self):
+            self.prepared = set()
+            self.ref_count = 0
+            self.pause_prepare = False
+
+        def remote_prepare_register(self, worker_id, _registry, _kind, _payload, digest):
+            record_control("prepare")
+            assert digest not in self.prepared, "overlapping prepares for the same digest"
+            self.prepared.add(digest)
+            if self.pause_prepare:
+                self.pause_prepare = False
+                prepared_event.set()
+                assert allow_commit.wait(5)
+            return _FakeRemoteControlResult(worker_id)
+
+        def remote_commit_register(self, worker_id, _registry, _kind, digest):
+            record_control("commit")
+            self.prepared.remove(digest)
+            self.ref_count += 1
+            return _FakeRemoteControlResult(worker_id)
+
+        def remote_unregister(self, worker_id, _registry, _kind, digest):
+            record_control("unregister")
+            self.prepared.discard(digest)
+            self.ref_count -= 1
+            return _FakeRemoteControlResult(worker_id)
+
+        def remote_abort_register(self, worker_id, _registry, _kind, digest):
+            self.prepared.discard(digest)
+            return _FakeRemoteControlResult(worker_id)
+
+        def broadcast_register_all(self, *_args):
+            return []
+
+        def broadcast_unregister_all(self, *_args):
+            return []
+
+    worker, _ = _l3_with_mpi_chip()
+    fake = FakeRemoteChip()
+    worker._worker = fake  # type: ignore[assignment]
+    worker._lifecycle = worker_mod._Lifecycle.READY
+    chip = ChipCallable.build(signature=[], func_name="x", binary=b"\x01", children=[])
+    previous = worker.register(chip) if operation == "unregister" else None
+    controls.clear()
+    guard_for_digest = getattr(worker, "_chip_registry_guard", contextlib.nullcontext)
+
+    @contextlib.contextmanager
+    def observe_guard(digest):
+        lock = guard_for_digest(digest)
+        if threading.get_ident() != contender_id:
+            with lock:
+                yield
+            return
+        if lock.acquire(blocking=False):
+            lock.release()
+        else:
+            contender_blocked.set()
+        contender_reached.set()
+        with lock:
+            yield
+
+    monkeypatch.setattr(worker, "_chip_registry_guard", observe_guard, raising=False)
+
+    def compete():
+        nonlocal contender_id
+        contender_id = threading.get_ident()
+        if previous is not None:
+            worker.unregister(previous)
+            return None
+        return worker.register(chip)
+
+    fake.pause_prepare = True
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        first = executor.submit(worker.register, chip)
+        try:
+            assert prepared_event.wait(5)
+            second = executor.submit(compete)
+            assert contender_reached.wait(5)
+        finally:
+            allow_commit.set()
+        registered = first.result(timeout=5)
+        other = second.result(timeout=5)
+
+    expected = (
+        ["prepare", "commit", "prepare", "commit"] if operation == "register" else ["prepare", "commit", "unregister"]
+    )
+    assert controls == expected
+    assert contender_blocked.is_set()
+    assert not fake.prepared
+    assert registered.digest not in worker._uncertain_hashids
+    assert fake.ref_count == (2 if operation == "register" else 1)
+    worker.unregister(registered)
+    if other is not None:
+        assert other.digest == registered.digest
+        worker.unregister(other)
+    assert fake.ref_count == 0
+
+
+@pytest.mark.parametrize("failure", ["payload", "prepare", "commit"])
+def test_remote_chip_registration_failure_rolls_back_provisional_handle(failure, monkeypatch):
+    worker, remote_id = _l3_with_mpi_chip()
+    native = MagicMock()
+    result = _FakeRemoteControlResult(remote_id)
+    native.broadcast_register_all.return_value = []
+    native.remote_prepare_register.return_value = result
+    native.remote_commit_register.return_value = result
+    native.remote_abort_register.return_value = result
+    worker._worker = native
+    worker._lifecycle = worker_mod._Lifecycle.READY
+    chip = ChipCallable.build(signature=[], func_name="x", binary=b"\x01", children=[])
+    existing = worker.register(chip)
+    digest = existing.digest
+    native.reset_mock()
+
+    if failure == "payload":
+        error = ValueError
+        monkeypatch.setattr(
+            worker, "_inner_registry_entries_for_spec", MagicMock(side_effect=ValueError("payload failed"))
+        )
+    else:
+        error = KeyboardInterrupt
+        transport = native.remote_prepare_register if failure == "prepare" else native.remote_commit_register
+        transport.side_effect = KeyboardInterrupt
+
+    with pytest.raises(error):
+        worker.register(chip)
+
+    assert worker._live_handles == {existing._handle_id: digest}
+    assert worker._identity_registry[digest].ref_count == 1
+    if failure == "payload":
+        native.remote_prepare_register.assert_not_called()
+        native.remote_abort_register.assert_not_called()
+    else:
+        native.remote_abort_register.assert_called_once_with(remote_id, "REMOTE_CHIP_WORKER", "CHIP_CALLABLE", digest)
+    if failure == "commit":
+        assert digest in worker._uncertain_hashids
+    else:
+        assert worker._resolve_handle(existing).digest == digest
+
+
+def test_chip_rank_unregister_failure_marks_callable_uncertain(capsys):
+    worker, worker_id = _l3_with_mpi_chip()
+    native = MagicMock()
+    worker._worker = native
+    worker._lifecycle = worker_mod._Lifecycle.READY
+    native.remote_prepare_register.return_value = _FakeRemoteControlResult(worker_id)
+    native.remote_commit_register.return_value = _FakeRemoteControlResult(worker_id)
+    native.remote_unregister.return_value = _FakeRemoteControlResult(worker_id, False, "chip unregister failed")
+    chip = ChipCallable.build(signature=[], func_name="x", binary=b"\x01", children=[])
+    first = worker.register(chip)
+    worker.unregister(first)
+    assert first.digest in worker._uncertain_hashids
+    assert "chip unregister failed" in capsys.readouterr().err
+
+
 def test_remote_register_prepare_exception_marks_hash_uncertain():
     class FailingPrepareWorker:
         def remote_prepare_register(self, *args):
             raise RuntimeError("prepare transport failed")
 
     worker = Worker(level=4, num_sub_workers=0)
-    worker_id = worker.add_remote_worker(RemoteWorkerSpec(endpoint="127.0.0.1:19073", platform="a2a3sim"))
+    worker_id = configure_mpi_children(worker)[0]
     worker._lifecycle = worker_mod._Lifecycle.READY
     worker._worker = FailingPrepareWorker()  # type: ignore[assignment]
     digest = hashid_to_digest(_REMOTE_NOOP_ORCH_HASHID)
@@ -2892,7 +2562,7 @@ def test_remote_register_commit_exception_aborts_prepared_and_marks_uncertain():
 
     fake = FailingCommitWorker()
     worker = Worker(level=4, num_sub_workers=0)
-    worker_id = worker.add_remote_worker(RemoteWorkerSpec(endpoint="127.0.0.1:19073", platform="a2a3sim"))
+    worker_id = configure_mpi_children(worker)[0]
     worker._lifecycle = worker_mod._Lifecycle.READY
     worker._worker = fake  # type: ignore[assignment]
     digest = hashid_to_digest(_REMOTE_NOOP_ORCH_HASHID)
@@ -2952,7 +2622,7 @@ def test_remote_unregister_exception_is_best_effort_and_marks_uncertain():
             raise RuntimeError("unregister transport failed")
 
     worker = Worker(level=4, num_sub_workers=0)
-    worker_id = worker.add_remote_worker(RemoteWorkerSpec(endpoint="127.0.0.1:19073", platform="a2a3sim"))
+    worker_id = configure_mpi_children(worker)[0]
     handle = worker.register(RemoteCallable(_REMOTE_NOOP_ORCH_TARGET), workers=[worker_id])
     worker._lifecycle = worker_mod._Lifecycle.READY
     worker._worker = FailingUnregisterWorker()  # type: ignore[assignment]
@@ -3014,3 +2684,74 @@ def test_uncertain_cleanup_hashid_blocks_live_handle_resolution():
             worker._resolve_handle(handle)
     finally:
         worker.close()
+
+
+@pytest.mark.parametrize(
+    "case, nodes, sub_workers, rank_exits",
+    [
+        ("noop_task_roundtrip", 1, 0, False),
+        ("prepare_callable_control_roundtrip", 1, 0, False),
+        ("error_completion_raises_root_error", 1, 0, False),
+        ("post_init_register_roundtrip", 1, 0, False),
+        ("unregister_then_reregister_roundtrip", 1, 0, False),
+        ("inner_python_import_register_runs_sub_task", 1, 1, False),
+        ("buffer_copy_roundtrip", 1, 0, False),
+        ("task_args_forward_to_an_inner_sub_rank", 1, 1, False),
+        ("imported_buffer_runs_on_peer_worker", 2, 0, False),
+        ("failed_dependency_skips_consumer", 1, 0, False),
+        ("session_exit_becomes_endpoint_failure", 1, 0, True),
+        ("input_free_is_deferred_until_slot_refs_drop", 1, 0, False),
+        ("host_inline_descriptor_roundtrip", 1, 0, False),
+    ],
+)
+def test_mpi_callable_roundtrip(tmp_path, case, nodes, sub_workers, rank_exits):
+    pytest.importorskip("mpi4py")
+    launcher = shutil.which("mpirun") or shutil.which("mpiexec")
+    if launcher is None:
+        return pytest.skip("MPI launcher unavailable")
+    path = tmp_path / "topology.json"
+    ranks = []
+    for child_id in range(nodes):
+        parent_rank = len(ranks) + 1
+        ranks.append(
+            {
+                "rank": parent_rank,
+                "level": 3,
+                "worker_id": child_id,
+                "host": "localhost",
+                "platform": "a2a3sim",
+                "num_sub_workers": sub_workers,
+            }
+        )
+        if case == "imported_buffer_runs_on_peer_worker" and child_id == 0:
+            ranks.append(
+                {
+                    "rank": len(ranks) + 1,
+                    "level": 2,
+                    "parent_rank": parent_rank,
+                    "worker_id": 0,
+                    "host": "localhost",
+                    "platform": "a2a3sim",
+                    "device_ids": [0],
+                }
+            )
+    path.write_text(
+        json.dumps(
+            {"controller_host": "localhost", "executor_ranks": ranks, "startup_timeout_s": 30, "session_timeout_s": 30}
+        ),
+        encoding="utf-8",
+    )
+    reports = {}
+    status = run_supervisor(
+        str(path),
+        f"tests.ut.py.test_callable_identity:_mpi_{case}",
+        mpirun_path=launcher,
+        python_executable=sys.executable,
+        cleanup_reports=reports,
+    )
+    if rank_exits:
+        assert status != 0
+    else:
+        assert status == 0
+        assert set(reports) == set(range(1 + len(ranks) + sum(rank.get("num_sub_workers", 0) for rank in ranks)))
+        assert all(report.sequence == 2 and report.cleanup == "succeeded" for report in reports.values())

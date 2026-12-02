@@ -59,9 +59,9 @@ with cache-only mode.
 ## Pytest and Calendar analysis
 
 Use TaskQueue to reserve cards from one A5 UB group and run the A5
-architecture precheck inside the allocation. The L3 `SceneTestCase` selects
-two cards from the supplied pool and registers the cached callable before
-initializing its Worker. Both CI jobs reserve the two devices declared by the
+architecture precheck inside the allocation. The L3 `SceneTestCase` launches
+an MPI root and one chip rank per allocated card. The root registers the
+cached callable on those chip ranks before the first dispatch. Both CI jobs reserve the two devices declared by the
 case. Per-PR adds `--skip-golden` for a smoke run. Daily runs the command below
 to check the output reference additionally.
 

@@ -13,6 +13,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import sys
 import time
 from pathlib import Path
 
@@ -41,7 +42,7 @@ def _generate(llm, ids, sampling, args, report):
             raise RuntimeError("generated token sequences differ from the native reference")
 
 
-def main():
+def _parse_args():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--model", type=Path, required=True)
     parser.add_argument("--prompt-ids", type=Path, required=True)
@@ -60,7 +61,22 @@ def main():
         parser.error("--artifact is required for the Simpler backend")
     if args.output.exists():
         parser.error("output must be a new file")
+    return args
+
+
+def main(*, launch=False):
+    args = _parse_args()
     os.environ["ASCEND_RT_VISIBLE_DEVICES"] = str(args.device)
+    if args.backend == "simpler":
+        # vLLM and Simpler share the MPI rank's NPU context and caller streams.
+        os.environ["VLLM_ENABLE_V1_MULTIPROCESSING"] = "0"
+        if launch:
+            # The native vLLM backend can run without loading Simpler.
+            from simpler.mpi_direct_supervisor import run_supervisor  # noqa: PLC0415
+            from simpler.mpi_direct_topology import MpiDirectTopology  # noqa: PLC0415
+
+            topology = MpiDirectTopology.local("a2a3", "host_build_graph", device_id=0)
+            return run_supervisor(topology, __file__, controller_entry="app", app_args=tuple(sys.argv[1:]))
     os.environ["VLLM_USE_V2_MODEL_RUNNER"] = "0"
     case = str(Path(__file__).resolve().parent)
     os.environ["PYTHONPATH"] = os.pathsep.join(filter(None, (case, os.environ.get("PYTHONPATH"))))
@@ -77,6 +93,7 @@ def main():
         options = {}
         if args.backend == "simpler":
             options.update(
+                distributed_executor_backend="uni",
                 worker_cls="vllm_eager.SimplerWorker",
                 additional_config={"simpler": {"artifact": str(args.artifact.resolve(strict=True))}},
             )
@@ -128,4 +145,4 @@ def main():
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    raise SystemExit(main(launch=True))

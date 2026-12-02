@@ -13,199 +13,47 @@
 
 #include <memory>
 #include <mutex>
-#include <atomic>
-#include <chrono>
+#include <optional>
 #include <condition_variable>
+#include <map>
+#include <deque>
 #include <exception>
 #include <string>
-#include <thread>
 #include <vector>
 
-#include "mpi_group_mailbox.h"
 #include "remote_wire.h"
 #include "worker_manager.h"
 
 class RemoteL3Transport {
 public:
     virtual ~RemoteL3Transport() = default;
-    virtual void submit_frame(const std::vector<uint8_t> &frame) = 0;
-    virtual std::vector<uint8_t> wait_for_reply(remote_l3::FrameType frame_type, uint64_t sequence) = 0;
+    virtual void submit_frame(const std::vector<uint8_t> &frame, std::optional<double> timeout_s = std::nullopt) = 0;
+    virtual std::vector<uint8_t> wait_for_reply(
+        remote_l3::FrameType frame_type, uint64_t sequence, std::optional<double> timeout_s = std::nullopt
+    ) = 0;
     virtual void submit_progress_frame(const std::vector<uint8_t> &frame) = 0;
     virtual bool
     poll_progress_reply(remote_l3::FrameType frame_type, uint64_t sequence, std::vector<uint8_t> &reply) = 0;
-    virtual bool supports_group_batch() const { return false; }
-    virtual void submit_group_progress_frame(
-        const std::vector<uint8_t> &frame, uint64_t task_slot, int32_t group_index, int32_t group_size
-    );
     virtual void shutdown() {}
-};
-
-class RemoteL3SocketTransport : public RemoteL3Transport {
-public:
-    RemoteL3SocketTransport(
-        std::string host, uint16_t port, std::string health_host, uint16_t health_port, double attach_timeout_s,
-        double runtime_timeout_s
-    );
-    ~RemoteL3SocketTransport() override;
-
-    void expect_hello_ready(uint64_t session_id, int32_t worker_id, const std::string &comm_profile);
-    void submit_frame(const std::vector<uint8_t> &frame) override;
-    std::vector<uint8_t> wait_for_reply(remote_l3::FrameType frame_type, uint64_t sequence) override;
-    void submit_progress_frame(const std::vector<uint8_t> &frame) override;
-    bool poll_progress_reply(remote_l3::FrameType frame_type, uint64_t sequence, std::vector<uint8_t> &reply) override;
-    void shutdown() override;
-
-    // Read-only test seam: records the actual deadline passed into the most
-    // recent frame read, so deadline selection can be asserted without timing
-    // the host running the test.
-    bool last_read_used_attach_deadline_for_test() const { return last_read_deadline_ == attach_deadline_; }
-
-private:
-    std::string host_;
-    uint16_t port_{0};
-    std::string health_host_;
-    uint16_t health_port_{0};
-    // Startup-budget clock for the attach phase (command-connect, HELLO read,
-    // health-connect all share attach_deadline_) vs the per-command runtime
-    // timeout for post-attach frame I/O and the health-monitor loop.
-    double attach_timeout_s_{30.0};
-    double runtime_timeout_s_{30.0};
-    std::chrono::steady_clock::time_point attach_deadline_{};
-    int fd_{-1};
-    int health_fd_{-1};
-    std::thread health_thread_;
-    std::atomic<bool> health_stop_{false};
-    std::atomic<bool> health_failed_{false};
-    std::mutex health_mu_;
-    std::string health_error_;
-    std::vector<uint8_t> progress_write_;
-    size_t progress_write_offset_{0};
-    std::vector<uint8_t> progress_read_;
-    size_t progress_read_offset_{0};
-    size_t progress_read_size_{remote_l3::FRAME_HEADER_BYTES};
-    std::chrono::steady_clock::time_point progress_deadline_{};
-    std::chrono::steady_clock::time_point last_read_deadline_{};
-    bool progress_command_active_{false};
-
-    void connect_socket();
-    void close_socket();
-    void start_health_monitor(uint64_t session_id, int32_t worker_id);
-    void stop_health_monitor();
-    void mark_health_failed(const std::string &message);
-    void check_health();
-    void wait_readable(std::chrono::steady_clock::time_point deadline);
-    void wait_writable(std::chrono::steady_clock::time_point deadline);
-    void write_all(const uint8_t *data, size_t size, std::chrono::steady_clock::time_point deadline);
-    std::vector<uint8_t> read_frame(std::chrono::steady_clock::time_point deadline);
-    void reset_progress_command() noexcept;
-};
-
-class MpiGroupMailboxChannel {
-public:
-    MpiGroupMailboxChannel(
-        void *mailbox, size_t mailbox_bytes, int32_t world_size, int mpirun_pid, double runtime_timeout_s
-    );
-
-    std::vector<uint8_t> exchange(const std::vector<uint8_t> &frame, int32_t target_rank);
-    std::vector<uint8_t>
-    exchange_group_task(const std::vector<uint8_t> &frame, int32_t target_rank, uint64_t task_slot, int32_t group_size);
-    void shutdown(const std::vector<uint8_t> &frame);
-    bool terminal() const;
-
-private:
-    uint8_t *mailbox_{nullptr};
-    size_t mailbox_bytes_{0};
-    int32_t world_size_{0};
-    int mpirun_pid_{-1};
-    double runtime_timeout_s_{30.0};
-    uint64_t next_sequence_{1};
-    bool shutdown_sent_{false};
-    mutable std::mutex lane_mu_;
-    std::mutex group_mu_;
-    std::condition_variable group_cv_;
-    bool group_active_{false};
-    bool group_done_{false};
-    bool group_leader_running_{false};
-    uint64_t group_task_slot_{0};
-    int32_t group_arrived_{0};
-    int32_t group_departed_{0};
-    std::vector<std::vector<uint8_t>> group_frames_;
-    std::vector<std::vector<uint8_t>> group_replies_;
-    std::exception_ptr group_error_;
-
-    int32_t load_i32(size_t offset) const;
-    void store_i32(size_t offset, int32_t value);
-    // Wakes the rank-0 futex wait parked on the request-state word.
-    void wake_request_waiter();
-    uint32_t read_u32(size_t offset) const;
-    uint64_t read_u64(size_t offset) const;
-    void write_u32(size_t offset, uint32_t value);
-    void write_u64(size_t offset, uint64_t value);
-    std::string terminal_reason() const;
-    void mark_terminal(const std::string &reason);
-    void kill_mpirun_group() const;
-    std::vector<std::vector<uint8_t>> run_exchange(
-        const std::vector<std::vector<uint8_t>> &frames, mpi_group_mailbox::Opcode opcode,
-        mpi_group_mailbox::Target target, int32_t target_rank
-    );
-};
-
-class MpiGroupMailboxTransport : public RemoteL3Transport {
-public:
-    MpiGroupMailboxTransport(std::shared_ptr<MpiGroupMailboxChannel> channel, int32_t target_rank);
-    ~MpiGroupMailboxTransport() override;
-
-    void submit_frame(const std::vector<uint8_t> &frame) override;
-    std::vector<uint8_t> wait_for_reply(remote_l3::FrameType frame_type, uint64_t sequence) override;
-    void submit_progress_frame(const std::vector<uint8_t> &frame) override;
-    bool poll_progress_reply(remote_l3::FrameType frame_type, uint64_t sequence, std::vector<uint8_t> &reply) override;
-    bool supports_group_batch() const override { return true; }
-    void submit_group_progress_frame(
-        const std::vector<uint8_t> &frame, uint64_t task_slot, int32_t group_index, int32_t group_size
-    ) override;
-    void shutdown() override;
-
-private:
-    // One in-flight progress command runs on progress_thread_ so the
-    // scheduler's submit/poll never blocks: the channel's group rendezvous
-    // waits for every rank's frame, and those frames arrive one per
-    // endpoint from the same scheduler thread.
-    struct ProgressRequest {
-        std::vector<uint8_t> frame;
-        bool group{false};
-        uint64_t task_slot{0};
-        int32_t group_size{0};
-    };
-
-    void start_progress(ProgressRequest request);
-    void progress_worker();
-
-    std::shared_ptr<MpiGroupMailboxChannel> channel_;
-    int32_t target_rank_{-1};
-    std::vector<uint8_t> pending_frame_;
-    bool pending_{false};
-
-    std::thread progress_thread_;
-    std::mutex progress_mu_;
-    std::condition_variable progress_cv_;
-    bool progress_active_{false};
-    bool progress_done_{false};
-    bool progress_stop_{false};
-    ProgressRequest progress_request_;
-    std::vector<uint8_t> progress_reply_;
-    std::exception_ptr progress_error_;
 };
 
 class RemoteL3Endpoint : public WorkerEndpoint {
 public:
     RemoteL3Endpoint(
         int32_t worker_id, uint64_t session_id, std::string transport_name,
-        std::unique_ptr<RemoteL3Transport> transport, WorkerEndpointKind endpoint_kind = WorkerEndpointKind::REMOTE_L3
+        std::unique_ptr<RemoteL3Transport> transport, WorkerEndpointKind endpoint_kind = WorkerEndpointKind::REMOTE_L3,
+        uint32_t resource_sets = 1, uint32_t process_id = 0
     );
 
     const WorkerEndpointCaps &caps() const override { return caps_; }
+    MpiChipSnapshot chip_snapshot() override;
     void submit_progress(Ring *ring, const WorkerDispatch &dispatch) override;
     bool poll_progress(WorkerEndpointProgress &progress) override;
+    size_t available_request_transport() override;
+    void progress_observations() override;
+    bool activate_progress(RunId run_id) override;
+    void request_observation(RunId run_id) override;
+    void request_peer_cancel(RunId run_id) override;
     void request_progress_stop() noexcept override;
     void report_progress_error(const std::string &reason) noexcept override;
     bool report_submission_error(const WorkerDispatch &dispatch, const std::string &reason) noexcept override;
@@ -224,6 +72,9 @@ public:
     void control_remote_unregister(
         remote_l3::RemoteRegistryTarget target_registry, CallableKind callable_kind, const uint8_t *digest
     ) override;
+    DfxFlushReport control_dfx_flush(double timeout_s) override;
+    uint64_t control_committed_device_memory() override;
+    DeviceMemoryInfo control_device_memory_info() override;
     RemoteBufferHandle control_remote_malloc(size_t size) override;
     void control_remote_free(const RemoteBufferHandle &handle) override;
     void
@@ -237,37 +88,47 @@ public:
         int32_t importer_worker_id, const RemoteBufferExport &export_desc, uint32_t requested_access_flags
     ) override;
     void control_remote_release_import(const RemoteBufferHandle &handle) override;
-    std::vector<uint8_t> control_remote_domain(
-        remote_l3::ControlName control_name, const std::vector<uint8_t> &command_bytes, bool group_target = false
-    ) override;
+    std::vector<uint8_t>
+    control_remote_resource(remote_l3::ControlName control_name, const std::vector<uint8_t> &command_bytes) override;
 
 private:
     WorkerEndpointCaps caps_;
     uint64_t session_id_{0};
+    int32_t route_id_;
     std::unique_ptr<RemoteL3Transport> transport_;
     remote_l3::OrderedCommandLane command_lane_;
     std::mutex command_mu_;
     std::condition_variable command_cv_;
 
     struct PendingTask {
-        bool occupied{false};
         WorkerDispatch dispatch{};
-        uint64_t sequence{0};
-    } pending_task_;
+        RunId run_id{INVALID_RUN_ID};
+        uint32_t group_size{0};
+        bool activation_sent{false};
+        bool observation_sent{false};
+        WorkerPreparationDisposition preparation{WorkerPreparationDisposition::NONE};
+        bool accepted{false};
+        bool ended{false};
+        uint32_t slot{0};
+        uint64_t generation{0};
+        uint64_t leaf_dispatch{0};
+        uint32_t capacity{0};
+        MpiTaskReceipt receipt(uint64_t sequence) const;
+    };
+    std::map<uint64_t, PendingTask> tasks_;
+    uint32_t process_id_{0};
+    std::deque<MpiTaskReceipt> terminal_receipts_;
+    bool signal_run(RunId run, remote_l3::FrameType type);
+    size_t available_task_credit_locked() const;
+    uint64_t last_installed_sequence_{0};
     bool progress_stop_requested_{false};
     std::string progress_stop_reason_;
 
-    remote_l3::TaskPayloadWire build_task_payload(const TaskSlotState &slot, int32_t group_index) const;
+    remote_l3::TaskPayloadWire build_task_payload(const TaskSlotState &slot, const WorkerDispatch &dispatch) const;
     // The caller holds command_mu_; this mutates pending_task_ and wakes waiters.
     void finish_progress_command(uint64_t sequence);
     remote_l3::ControlReplyPayload run_control(
-        remote_l3::ControlName control_name, const std::vector<uint8_t> &command_bytes, bool group_target = false
-    );
-};
-
-class MpiGroupMailboxEndpoint final : public RemoteL3Endpoint {
-public:
-    MpiGroupMailboxEndpoint(
-        int32_t worker_id, uint64_t session_id, int32_t rank, std::shared_ptr<MpiGroupMailboxChannel> channel
+        remote_l3::ControlName control_name, const std::vector<uint8_t> &command_bytes,
+        std::optional<double> timeout_s = std::nullopt
     );
 };

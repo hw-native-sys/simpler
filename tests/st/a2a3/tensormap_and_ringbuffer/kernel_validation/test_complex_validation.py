@@ -23,7 +23,7 @@ from simpler_setup.elf_parser import extract_text_section
 from simpler_setup.kernel_compiler import KernelCompiler
 from simpler_setup.log_config import configure_logging
 from simpler_setup.pto_isa import ensure_pto_isa_root
-from simpler_setup.scene_test import _build_l2_ref_args
+from simpler_setup.scene_test import _build_l2_ref_args, scene_level
 
 HERE = Path(__file__).parent
 RUNTIME = "tensormap_and_ringbuffer"
@@ -53,6 +53,7 @@ pytestmark = [
         if code not in (101, 102, 110, 111, 112) or mode == 4
     ],
 )
+@scene_level(2)
 def test_complex_validation(st_platform, st_device_ids, tmp_path, capfd, monkeypatch, mode, code):
     device_logs = tmp_path / "ascend"
     if mode == 4:

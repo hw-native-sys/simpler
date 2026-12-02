@@ -58,6 +58,27 @@ confirm `version.info` / `version.cfg` can be read back successfully.
 
 ### 2. Install This Repository
 
+To run a Worker application with MPI, install a launcher and its matching MPI
+runtime on each host. The Python package depends on `mpi4py`. The launcher checks the MPI
+vendor before starting the job. Use the same Python environment on every rank.
+
+With the allocated device IDs, launch a single L2 on device 0 or an L3 with two
+local L2 children. In an ordinary application's `main()`, `Worker.current()`
+returns the initialized root. A standalone L2 initializes its default device on
+the first call to `Worker.current()`. An application that needs a custom
+constructor or a borrowed framework context can instead create, initialize,
+reuse and close its own L2 Workers on the assigned device. The rank tracks
+their cleanup through application exit. Arguments following `--` are passed to the application.
+
+```bash
+simpler-mpi-direct --local-device 0 --platform a2a3 --app app:main
+simpler-mpi-direct --local-devices 0 1 --platform a2a3 --app app:main -- --iterations 20
+```
+
+For an L4 tree or placement on multiple hosts, use
+`simpler-mpi-direct --topology topology.json --app app:main`.
+Each L2 owns its device in its host's namespace.
+
 Follow the standard flow from
 [getting-started.md](getting-started.md#install) — identical for A3 and A5:
 

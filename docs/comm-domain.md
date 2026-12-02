@@ -196,9 +196,7 @@ rollback rules described in [A5 Host-source domains](a5-host-comm-domain.md).
 
 ### Global CommDomain across local and remote L3 nodes
 
-An L4 worker can build the same `CommContext` shape across any combination of
-forked local L3 workers (`add_worker`) and TCP-connected L3 workers
-(`add_remote_worker`) without `mpirun`:
+An L4 worker builds a Global CommDomain across devices owned by its L3 children. In a static MPI tree, each L3 directs window operations to its L2 ranks. The ordered `members` list supplies the domain ranks and names each member by its logical parent and child Worker IDs.
 
 ```python
 with orch.allocate_domain(
@@ -211,19 +209,7 @@ with orch.allocate_domain(
 ```
 
 Each member is `(l3_worker_id, local_l2_worker_id)`. The order defines dense
-domain ranks. A remote node reads `comm_profile` and `global_device_ranks`
-from `RemoteWorkerSpec`; a local L3 reads the same fields from its `Worker`
-configuration. All participating nodes must use the same profile.
-
-An MPI-launched group registered with `add_mpirun_worker_group` uses the same
-member contract. Registration returns configuration ids and publishes the group
-atomically; it does not establish readiness. The parent writes the manifest
-before launch, and every MPI rank must publish READY before native attach.
-The `MpiL3GroupSpec.hosts` order defines node ranks. Global CommDomain members
-must include the complete returned group; their order still defines dense
-domain ranks. A full MPI group exchanges descriptors rank-side over an MPI
-collective, so the L4 import fanout is skipped; a partial group falls back to
-the L4 descriptor broker above.
+domain ranks. Each L3 uses the communication profile in its MPI topology, and each L2 owns the physical device assigned to its rank. Participating L3s must agree on the profile. The supervisor starts the controller after all executors have reported READY. L4 coordinates the descriptor exchange for the selected members.
 
 Global CommDomain capability follows the backend that the node actually
 loads: a platform ending in `sim` supports the `sim` profile, and a real
@@ -886,7 +872,7 @@ orch.copy_to(handle[chip_idx].buffers["input"], src_buffer)
 `copy_to(dst_handle, src)` is **synchronous** (control-mailbox round-trip +
 synchronous `rtMemcpy` H2D): when it returns, the bytes are in that rank's
 window. `dst` is the window's `VMM_WINDOW` Buffer; `src` is a host `Buffer`. Both ends cross
-the fork as buffer descriptors, and the chip child resolves each one through the same
+the MPI control connection as buffer references, and the chip child resolves each one through the same
 map-once-by-identity path a task argument takes, then DMAs straight out of the
 backing — no intermediate copy, and no host address ever leaves this process:
 
@@ -922,7 +908,7 @@ are legal:
 
 | Source | How | Why it works |
 | ------ | --- | ------------ |
-| **fork-inherited (fork children only)** | `tensor.share_memory_()` **before `Worker.init()`**, named with `worker.make_tensor_arg(t, shapes, dtype)` (FORK_SHM) | the child inherits the MAP_SHARED page at the fork; it resolves to that same VA |
+| **same-process L2 host address** | `worker.make_tensor_arg(t, shapes, dtype)` for a standalone L2 | the address resolves only in the owning process |
 | **worker-allocated shared memory** | `worker.create_buffer(nbytes)` after the children exist, named with `handle.tensor(shapes, dtype)` (POSIX_SHM) | the child maps the shm by identity on first receipt, **zero-copy** |
 
 After direct A5 L2 device initialization has been attempted, a top-level A5/TMR
@@ -958,18 +944,15 @@ simpler stays framework-free — torch/numpy appear only on the caller's side.
 
 - **Zero-copy is a live shared medium.** The buffer's pages are shared with the
   child; during a `run` the child is reading/writing them, so the parent must
-  not read or write the buffer until `run` returns (same contract as a
-  fork-inherited `.share_memory_()` tensor). In-run cross-task ordering (a
+  not read or write the buffer until `run` returns. In-run cross-task ordering (a
   producer task's output read by a consumer task) is enforced by the runtime's
   dependency inference, keyed on the ref's canonical identity — no host-side copy.
 - **`orch.copy_to` is the low-level device path.** It moves host bytes into a
   domain window (`copy_to(dst_handle, src)`, §5); both ends are `Buffer`s, so the
   child resolves them exactly as it resolves a task argument.
-- **Fork-inherited anonymous memory is copy-on-write, hence stale.** Even a
-  tensor the child legitimately inherited is only useful as a *live* input if it
-  is MAP_SHARED: anonymous (non-`share_memory_`) pages are COW, so writes the
-  parent makes *after* fork do not reach the child. A live input must be
-  file-backed (`.share_memory_()` before `init()`) or a `create_buffer` one.
+- **Independent MPI ranks use named storage.** A colocated rank can import a
+  Worker-created POSIX buffer or named ring slice. A raw torch address belongs
+  to its source process, including when torch itself marks its storage shared.
 
 ---
 

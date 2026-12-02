@@ -38,15 +38,18 @@ from __future__ import annotations
 
 import argparse
 import copy
+import json
 import sys
 from pathlib import Path
 
 import torch
 from simpler.buffer import Buffer
+from simpler.mpi_direct_topology import MpiDirectTopology
 from simpler.task_interface import ArgDirection as D
-from simpler.task_interface import CallConfig
+from simpler.task_interface import CallConfig, ChipCallable
 from simpler.worker import Worker
 
+from examples.workers.mpi_chip_application import run_chip_application
 from simpler_setup import SceneTestCase, TaskArgsBuilder, scene_test
 from simpler_setup.compile_pool import compile_worker_budget
 from simpler_setup.goldens.qwen3_14b_decode import (
@@ -596,6 +599,63 @@ def run(  # noqa: PLR0913 -- one knob per standalone CLI option
     if compile_only:
         print("[qwen] compile-only: done", flush=True)
         return 0
+    options = dict(
+        device_ids=device_ids,
+        platform=platform,
+        runtime=runtime,
+        runtime_env=runtime_env,
+        rounds=rounds,
+        skip_golden=skip_golden,
+        seed=seed,
+        seq_len=seq_len,
+        enable_chip_swimlane=enable_chip_swimlane,
+        dump_args=dump_args,
+        enable_pmu=enable_pmu,
+        enable_dep_gen=enable_dep_gen,
+        enable_scope_stats=enable_scope_stats,
+        enable_swimlane_overhead=enable_swimlane_overhead,
+        orchestration_source=orchestration_source,
+        orchestration_function=orchestration_function,
+    )
+    if "orchestration_source" in options and options["orchestration_source"] is not None:
+        options["orchestration_source"] = str(options["orchestration_source"])
+    if Worker._in_mpi_application():
+        return run_prepared(chip, **options)
+    topology = MpiDirectTopology.local(platform, runtime, device_id=device_ids[0])
+    return run_chip_application(
+        topology,
+        "examples.a2a3.tensormap_and_ringbuffer.qwen3_14b_decode.main:mpi_app",
+        chip,
+        app_args=(json.dumps(options),),
+    )
+
+
+def mpi_app():
+    chip = ChipCallable.from_bytes(Path(sys.argv[1]).read_bytes())
+    return run_prepared(chip, **json.loads(sys.argv[2]))
+
+
+def run_prepared(  # noqa: PLR0913 -- mirrors the named options passed to the MPI application
+    chip,
+    *,
+    device_ids,
+    platform,
+    runtime,
+    runtime_env,
+    rounds,
+    skip_golden,
+    seed,
+    seq_len,
+    enable_chip_swimlane,
+    dump_args,
+    enable_pmu,
+    enable_dep_gen,
+    enable_scope_stats,
+    enable_swimlane_overhead,
+    orchestration_source,
+    orchestration_function,
+):
+    spec = _chip_spec(orchestration_source, orchestration_function)
 
     diagnostics = effective_diagnostic_options(
         rounds,

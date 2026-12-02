@@ -10,18 +10,19 @@
 
 import itertools
 import threading
-from multiprocessing.shared_memory import SharedMemory
 from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock
 
 import pytest
+from mpi_worker_topology import bind_region_ranks
 from simpler.buffer import ImportContext, ImportRegistry
 from simpler.callable_identity import CallableHandle
 from simpler.comm_endpoints import DEVICE_AICPU
 from simpler.host_ddr_l3 import ChildHostMappings, _decode
 from simpler.orchestrator import Orchestrator
+from simpler.remote_l3_protocol import ControlName
 from simpler.task_interface import DataType, TaskArgs, TensorTransfer, _materialize_chip_task_args
-from simpler.worker import _COMM_INIT_HEADER, _CTRL_HOST_DDR, Worker, WorkerType, _callback_frame_for, _Lifecycle
+from simpler.worker import _COMM_INIT_HEADER, Worker, _callback_frame_for, _Lifecycle
 
 
 def _args(tensor):
@@ -34,7 +35,7 @@ def _args(tensor):
 def l3(monkeypatch):
     worker = Worker(level=3, device_ids=[0, 1], platform="a5", runtime="tensormap_and_ringbuffer", num_sub_workers=0)
     worker._lifecycle = _Lifecycle.READY
-    worker._chip_shms = [None, None]
+    bind_region_ranks(worker, [0, 1])
     events = []
     imports, children, chips = [], [], []
     for rank in range(2):
@@ -65,21 +66,13 @@ def l3(monkeypatch):
     worker._worker = transport
     worker._orch = Orchestrator(native_orch, worker)
 
-    def comm_init(rank, request_name):
-        request = SharedMemory(name=request_name)
-        try:
-            memory = request.buf
-            assert memory is not None
-            assert _COMM_INIT_HEADER.unpack_from(memory) == (rank, 2)
-            assert memory[-1] == 0
+    def control(rank, command, payload):
+        if command == ControlName.INIT_CHIP_COMM:
+            assert _COMM_INIT_HEADER.unpack_from(payload) == (rank, 2)
+            assert payload[-1] == 0
             events.append(("comm", rank))
-        finally:
-            request.close()
-
-    def control(worker_type, rank, command, payload, timeout):
-        assert worker_type == WorkerType.NEXT_LEVEL
-        assert command == _CTRL_HOST_DDR
-        assert timeout > 0
+            return b""
+        assert command == ControlName.HOST_MAP_CONTROL
         action = _decode(payload)[0]
         events.append((action.name, rank))
         return children[rank].handle(payload)
@@ -89,13 +82,8 @@ def l3(monkeypatch):
             registry.close()
         events.append(("transport_close", -1))
 
-    transport.control_comm_init.side_effect = comm_init
-    transport.control_payload.side_effect = control
+    transport.remote_resource_control.side_effect = control
     transport.close.side_effect = close_transport
-    # No processes/mailboxes are allocated by this fixture; only native and OS
-    # transport boundaries are replaced. Python ownership/admission is real.
-    monkeypatch.setattr(worker, "_broadcast_child_shutdown", lambda _shms: None)
-    monkeypatch.setattr(worker, "_reclaim_child_groups", lambda _deadline: worker._chip_shms.clear())
 
     def resolve_handle(handle, **_kwargs):
         return SimpleNamespace(
@@ -181,8 +169,7 @@ def test_child_map_does_not_require_outer_map(l3, platform, outer_none):
     assert l3.chips[0]._map_host_ddr.call_count == 1
     l3.chips[1]._map_host_ddr.assert_not_called()
     assert l3.local_args[0][1].tensor(0).data == 0x1000010
-    l3.transport.control_payload.assert_not_called()
-    l3.transport.control_comm_init.assert_not_called()
+    l3.transport.remote_resource_control.assert_not_called()
     for chip in l3.chips:
         chip._prepare_host_urma.assert_not_called()
     for release in (l3.table.close, lambda: l3.worker.release_buffer(l3.table)):
@@ -205,7 +192,7 @@ def test_cached_maps_allow_callback_subviews_and_group_dispatch(l3):
     for _ in range(2):
         l3.worker.submit(callback, TaskArgs()).wait()
     assert all(chip._map_host_ddr.call_count == 1 for chip in l3.chips)
-    l3.transport.control_payload.assert_not_called()
+    l3.transport.remote_resource_control.assert_not_called()
     assert [local.tensor(0).data for _, local in l3.local_args] == [0x1000018, 0x1010018] * 2
 
 
@@ -221,7 +208,7 @@ def test_new_backing_maps_with_a_previous_run_still_accepted(l3):
     second = l3.worker.submit(callback, TaskArgs())
     assert l3.chips[0]._map_host_ddr.call_count == 2
     assert l3.chips[1]._map_host_ddr.call_count == 1
-    l3.transport.control_payload.assert_not_called()
+    l3.transport.remote_resource_control.assert_not_called()
     first.wait()
     second.wait()
     l3.worker.release_buffer(second_table)
@@ -255,7 +242,7 @@ def test_outer_host_buffer_is_retained_without_mapping_or_child_dispatch(l3):
     assert not any(chip._map_host_ddr.called for chip in l3.chips)
     pending.wait()
     l3.table.close()
-    l3.transport.control_payload.assert_not_called()
+    l3.transport.remote_resource_control.assert_not_called()
 
 
 def test_completed_calls_keep_registration_until_worker_close(l3):
@@ -395,4 +382,4 @@ def test_unsupported_l3_child_map_is_refused_before_dispatch(l3, platform, runti
     with pytest.raises(RuntimeError, match="L3 MAP requires"):
         l3.worker.submit(dispatch_both(l3), TaskArgs())
     l3.native_orch.submit_next_level_group.assert_not_called()
-    l3.transport.control_payload.assert_not_called()
+    l3.transport.remote_resource_control.assert_not_called()

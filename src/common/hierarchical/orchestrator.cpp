@@ -961,8 +961,7 @@ void Orchestrator::mark_task_accepted(TaskSlot slot) {
 void Orchestrator::await_run_admission(RunId run_id) {
     // Direct device control — malloc / free / copy_* / domain and region
     // creation — reaches a child without a TaskSlot, so the ready-queue FIFO
-    // does not order it and the mailbox mutex only serialises one command at a
-    // time. A prepared successor that freed or overwrote child memory the
+    // does not order it with submitted runs. A prepared successor that freed or overwrote child memory the
     // active run is still reading would break the whole-run ordering the FIFO
     // exists to provide.
     //
@@ -1114,7 +1113,7 @@ SubmitResult Orchestrator::submit_next_level(
     std::vector<std::vector<int32_t>> worker_id_sets;
     if (!eligible_worker_ids.empty()) worker_id_sets = {eligible_worker_ids};
     std::vector<RemoteTaskArgsSidecar> sidecars;
-    if (!remote_sidecar.tensors.empty() || !remote_sidecar.inline_payload.empty()) sidecars = {remote_sidecar};
+    if (!remote_sidecar.tensors.empty() || !remote_sidecar.empty()) sidecars = {remote_sidecar};
     return submit_impl(
         WorkerType::NEXT_LEVEL, callable, config, {args}, std::move(target_worker_ids), std::move(worker_id_sets),
         std::move(sidecars)
@@ -1525,6 +1524,14 @@ void Orchestrator::validate_remote_sidecars(
         const TaskArgs &args = args_list[g];
         const RemoteTaskArgsSidecar &sidecar = remote_sidecars[g];
         if (sidecar.empty() && args.tensor_count() == 0) continue;
+        if (sidecar.empty() && manager_ != nullptr && !eligible_worker_ids[g].empty()) {
+            const bool local_only =
+                std::all_of(eligible_worker_ids[g].begin(), eligible_worker_ids[g].end(), [this](int32_t worker_id) {
+                    const auto *worker = manager_->get_worker_by_id(WorkerType::NEXT_LEVEL, worker_id);
+                    return worker != nullptr && !worker->caps().remote;
+                });
+            if (local_only) continue;
+        }
         if (sidecar.tensors.size() != static_cast<size_t>(args.tensor_count())) {
             throw std::invalid_argument("Orchestrator: remote sidecar tensor count does not match TaskArgs");
         }
@@ -1552,7 +1559,16 @@ void Orchestrator::validate_remote_sidecars(
             if (tensor_sidecar.present && has_local_backing) {
                 throw std::invalid_argument("Orchestrator: remote tensor metadata must not carry a local backing");
             }
-            if (!tensor_sidecar.present && has_local_backing) {
+            const bool named_shm =
+                ref.buffer.body_len > 0 && ref.buffer.address_space == static_cast<uint8_t>(AddressSpace::HOST) &&
+                (ref.buffer.backend_kind == static_cast<uint8_t>(BackendKind::POSIX_SHM) ||
+                 ref.buffer.backend_kind == static_cast<uint8_t>(BackendKind::NAMED_SHM_SLICE)) &&
+                manager_ != nullptr &&
+                std::all_of(eligible_worker_ids[g].begin(), eligible_worker_ids[g].end(), [this](int32_t id) {
+                    const auto kind = manager_->get_worker_by_id(WorkerType::NEXT_LEVEL, id)->caps().kind;
+                    return kind == WorkerEndpointKind::REMOTE_L2 || kind == WorkerEndpointKind::REMOTE_L3;
+                });
+            if (!tensor_sidecar.present && has_local_backing && !named_shm) {
                 throw std::invalid_argument("Orchestrator: remote tensor uses a local backing without sidecar");
             }
             if (args.tag(i) == TensorArgType::OUTPUT && !has_local_backing && !tensor_sidecar.present) {
@@ -1568,7 +1584,8 @@ void Orchestrator::validate_remote_sidecars(
                 bool has_allowed_worker = false;
                 for (int32_t worker_id : eligible_worker_ids[g]) {
                     has_allowed_worker = true;
-                    if (tensor_sidecar.desc.address_space == RemoteAddressSpace::REMOTE_DEVICE &&
+                    if ((tensor_sidecar.desc.address_space == RemoteAddressSpace::REMOTE_DEVICE ||
+                         tensor_sidecar.desc.address_space == RemoteAddressSpace::REMOTE_HOST) &&
                         worker_id != tensor_sidecar.desc.owner_worker_id) {
                         throw std::invalid_argument(
                             "Orchestrator: remote tensor sidecar requires IMPORT_BUFFER before submitting to worker " +

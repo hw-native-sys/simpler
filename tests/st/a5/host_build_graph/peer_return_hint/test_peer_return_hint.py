@@ -19,7 +19,7 @@ from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import CallConfig, DataType, TaskArgs, TensorArgType
 from simpler.worker import Worker
 
-from simpler_setup.scene_test import compile_chip_callable_spec
+from simpler_setup.scene_test import compile_chip_callable_spec, scene_level
 
 HERE = Path(__file__).resolve().parent
 WORDS = 48
@@ -126,6 +126,7 @@ def check_trace(capture, deferred, peer_dmb):
             assert registrations[0]["cycles"] <= notification["cycles"] <= observed["cycles"] < ready["cycles"]
 
 
+@scene_level(2)
 def test_same_kernel_return_hint_with_and_without_defer(st_platform, st_device_ids, tmp_path):
     callable_ = build_callable(st_platform)
     with initialized_worker(st_platform, int(st_device_ids[0]), callable_) as (worker, handle, state):

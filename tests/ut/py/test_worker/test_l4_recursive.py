@@ -6,43 +6,34 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""Unit tests for L4 → L3 → L2 recursive Worker composition.
-
-L4 Worker dispatches to L3 Worker children (PROCESS mode). Each L3 Worker
-has its own SubWorkers. Verifies the full DAG completes and sub callables
-at L3 level see correct data.
-
-No NPU device required: the dataflow tests give their L3 children SubWorkers
-only, and the chip-callable cascade gives them a fake chip (``_harness``).
-"""
+"""Recursive L4, L3 and SUB MPI topology, dispatch and resource ownership."""
 
 from __future__ import annotations
 
 import ast
 import os
-import struct
 import threading
-from multiprocessing.shared_memory import SharedMemory
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pytest
 from _task_interface import DataType
+from mpi_worker_topology import bind_region_ranks
 from simpler.buffer import mint_owner_instance_id, wrap_device_malloc
-from simpler.callable_identity import CallableHandle
-from simpler.task_interface import CallConfig, TaskArgs, TaskHandle
+from simpler.callable_identity import (
+    build_python_import_descriptor,
+    compute_callable_hashid,
+    hashid_to_digest,
+)
+from simpler.mpi_direct_topology import MpiDirectTopology
+from simpler.remote_l3_protocol import ControlName
+from simpler.remote_l3_session import get_inner_handle
+from simpler.task_interface import CallConfig, ChipCallable, TaskArgs, TaskHandle, TensorArgType
 from simpler.worker import RunHandle, Worker, _CloseAttempt, _Lifecycle, attach_exception_note
 
 from tests.st.worker.comm_region.recursive_single_owner._helpers import close_owned_workers
 
-from ._harness import (
-    SIM_PLATFORM,
-    SIM_RUNTIME,
-    TEST_WALL_BUDGET_S,
-    chip_callable,
-    hard_timeout,
-    install_fake_chip,
-    requires_sim_binaries,
-)
+from ._mpi_app import run_mpi_app
 
 _OID = mint_owner_instance_id()
 _HOSTBUF = bytearray(64)
@@ -57,548 +48,154 @@ def _dev_handle(ptr: int, *, wid: int = 0):
 # ---------------------------------------------------------------------------
 
 
-def _make_shared_counter(slots: int = 1):
-    """Allocate `slots` 4-byte shared counters accessible from forked subprocesses.
-
-    `_increment_counter` is a non-atomic read-modify-write, so a slot tolerates
-    at most one writing process: two processes that read before either writes
-    both store the same value and one increment is lost. A test whose
-    increments come from more than one process must give each process its own
-    slot.
-    """
-    shm = SharedMemory(create=True, size=4 * slots)
-    buf = shm.buf
-    assert buf is not None
-    for slot in range(slots):
-        struct.pack_into("i", buf, 4 * slot, 0)
-    return shm, buf
+def _sub_add(args):
+    args[0].buffer[0] += args.scalar(0)
 
 
-def _read_counter(buf, slot: int = 0) -> int:
-    return struct.unpack_from("i", buf, 4 * slot)[0]
+def _l3_dispatch(orch, args, config):
+    assert orch._worker.level == 3
+    sub_args = TaskArgs()
+    sub_args.add_tensor(args.tensor(0), TensorArgType.INOUT)
+    sub_args.add_scalar(args.scalar(0))
+    digest = compute_callable_hashid(build_python_import_descriptor("test_worker.test_l4_recursive", "_sub_add"))
+    orch.submit_sub(get_inner_handle(digest), sub_args)
+    if config.output_prefix:
+        prefix = Path(config.output_prefix)
+        prefix.mkdir(parents=True, exist_ok=True)
+        (prefix / "probe.txt").write_text(str(os.getpid()), encoding="ascii")
 
 
-def _increment_counter(buf, slot: int = 0) -> None:
-    v = struct.unpack_from("i", buf, 4 * slot)[0]
-    struct.pack_into("i", buf, 4 * slot, v + 1)
+def solo_l4_application():
+    root = Worker.current()
+    assert root.level == 4
+    observed = []
+    root.run(lambda orch, _args, _config: observed.append(orch._worker.level))
+    assert observed == [4]
+    with pytest.raises(ValueError, match="needs a SUB or next-level child"):
+        root.register(_sub_add)
 
 
-def _slot_for(worker: Worker, handle: CallableHandle) -> int:
-    return worker._identity_registry[handle.digest].slot_id
-
-
-# ---------------------------------------------------------------------------
-# Test: L4 lifecycle (init / close without submitting any tasks)
-# ---------------------------------------------------------------------------
-
-
-class TestL4Lifecycle:
-    def test_init_close_no_children(self):
-        """L4 with zero next-level workers and zero sub workers."""
-        w4 = Worker(level=4, num_sub_workers=0)
-        w4.init()
-        w4.close()
-
-    def test_init_close_with_l3_child(self):
-        """L4 with one L3 child (no device, sub-only) — init and close cleanly."""
-        l3 = Worker(level=3, num_sub_workers=1)
-        l3.register(lambda args: None)
-
-        w4 = Worker(level=4, num_sub_workers=0)
-        w4.register(lambda orch, args, config: None)
-        w4.add_worker(l3)
-        w4.init()
-        w4.close()
-
-    def test_context_manager(self):
-        """L4 via context manager cleans up correctly."""
-        l3 = Worker(level=3, num_sub_workers=1)
-        l3.register(lambda args: None)
-
-        with Worker(level=4, num_sub_workers=0) as w4:
-            w4.register(lambda orch, args, config: None)
-            w4.add_worker(l3)
-            w4.init()
-
-
-class TestL4Validation:
-    def test_add_worker_requires_level4(self):
-        """add_worker on level 3 raises."""
-        w3 = Worker(level=3, num_sub_workers=0)
-        child = Worker(level=3, num_sub_workers=0)
-        with pytest.raises(RuntimeError, match="level >= 4"):
-            w3.add_worker(child)
-
-    def test_add_worker_after_init_raises(self):
-        w4 = Worker(level=4, num_sub_workers=0)
-        w4.init()
-        child = Worker(level=3, num_sub_workers=0)
-        with pytest.raises(RuntimeError, match="before init"):
-            w4.add_worker(child)
-        w4.close()
-
-    def test_add_initialized_child_raises(self):
-        child = Worker(level=3, num_sub_workers=0)
-        child.init()
-        w4 = Worker(level=4, num_sub_workers=0)
-        with pytest.raises(RuntimeError, match="must be NEW"):
-            w4.add_worker(child)
-        child.close()
-        w4.close()
-
-    def test_l4_device_ids_rejected(self):
-        w4 = Worker(level=4, device_ids=[0], num_sub_workers=0)
-        with pytest.raises(RuntimeError, match="device_ids are only supported on L3"):
-            w4.init()
-
-    def test_add_worker_with_device_ids_rejected(self):
-        w4 = Worker(level=4, device_ids=[0], num_sub_workers=0)
-        child = Worker(level=3, num_sub_workers=0)
-        with pytest.raises(RuntimeError, match="cannot be combined with device_ids"):
-            w4.add_worker(child)
-
-    def test_device_mem_on_l4_rejected(self):
-        # L4 has no chip mailboxes — device memory ops must be rejected rather than silently dispatch
-        # CTRL_MALLOC/FREE/COPY to a next_level (L3 worker) child whose `_child_worker_loop` doesn't
-        # recognise them and would return a garbage pointer from an uninitialised mailbox result slot.
-        # `malloc` is L2-only (TypeError); the child-device ops guard the worker id (IndexError).
-        l3_child = Worker(level=3, num_sub_workers=0)
-        w4 = Worker(level=4, num_sub_workers=0)
-        w4.add_worker(l3_child)
-        w4.init()
-        try:
-            with pytest.raises(TypeError, match="L2-only"):
-                w4.malloc(1024)
-            with pytest.raises(IndexError, match="out of range"):
-                w4.alloc_child_tensor(0, (256,), DataType.FLOAT32)
-            with pytest.raises(IndexError, match="out of range"):
-                w4.free(_dev_handle(0xDEADBEEF, wid=0))
-            with pytest.raises(IndexError, match="out of range"):
-                w4.copy_to(_dev_handle(0xDEAD, wid=0), _HOSTBUF)
-            with pytest.raises(IndexError, match="out of range"):
-                w4.copy_from(_HOSTBUF, _dev_handle(0xBEEF, wid=0))
-        finally:
-            w4.close()
-
-
-@requires_sim_binaries
-class TestL4DynamicRegister:
-    """Cascade of CTRL_REGISTER / CTRL_UNREGISTER through an L4 → L3 worker tree.
-
-    The L3 child carries a fake chip, so the cascade runs the whole path from
-    L4 parent → next_level mailbox → ``_child_worker_loop`` CONTROL handler →
-    ``inner_worker._register_child_chip`` → the L3's own chip mailbox → the
-    chip child's native register. The fake crosses both forks, so no NPU is
-    required.
-    """
-
-    @staticmethod
-    def _l4_over_chip_backed_l3(monkeypatch, *, register_error: str | None = None) -> Worker:
-        install_fake_chip(monkeypatch, register_error=register_error)
-        l3 = Worker(
-            level=3,
-            device_ids=[0],
-            platform=SIM_PLATFORM,
-            runtime=SIM_RUNTIME,
-            num_sub_workers=1,
-            startup_timeout_s=10.0,
+def nested_l4_application():
+    root = Worker.current()
+    assert root.level == 4
+    with pytest.raises(TypeError, match="L2-only"):
+        root.malloc(64)
+    with pytest.raises(IndexError, match="does not name a chip rank"):
+        root.alloc_child_tensor(0, (64,), DataType.UINT8)
+    unknown = _dev_handle(12345)
+    with pytest.raises(ValueError, match="not a live device allocation"):
+        root.free(unknown)
+    with pytest.raises(ValueError, match="not a live device allocation"):
+        root.copy_to(unknown, _HOSTBUF)
+    with pytest.raises(ValueError, match="not a live device allocation"):
+        root.copy_from(_HOSTBUF, unknown)
+    target = "test_worker.test_l4_recursive:_sub_add"
+    digest = hashid_to_digest(compute_callable_hashid(build_python_import_descriptor(*target.split(":"))))
+    children = root._mpi_direct_worker_ids
+    assert root._worker is not None
+    assert children == [0, 1]
+    for child in children:
+        prepared = root._worker.remote_prepare_register(
+            child, "INNER_L3_WORKER", "PYTHON_IMPORT", target.encode(), digest
         )
-        l3.register(lambda args: None)  # at least one registered callable so L3 init is happy
-
-        w4 = Worker(level=4, num_sub_workers=0, startup_timeout_s=10.0)
-        w4.register(lambda orch, args, config: None)
-        w4.add_worker(l3)
-        return w4
-
-    def test_l4_register_chip_callable_after_init_succeeds(self, monkeypatch):
-        w4 = self._l4_over_chip_backed_l3(monkeypatch)
-        try:
-            with hard_timeout(TEST_WALL_BUDGET_S):
-                w4.init()
-                handle = w4.register(chip_callable())
-                assert isinstance(handle, CallableHandle)
-                assert _slot_for(w4, handle) >= 0
-        finally:
-            w4.close()
-
-    def test_l4_register_then_unregister_recycles_cid(self, monkeypatch):
-        w4 = self._l4_over_chip_backed_l3(monkeypatch)
-        try:
-            with hard_timeout(TEST_WALL_BUDGET_S):
-                w4.init()
-                callable_obj = chip_callable()
-                handle_a = w4.register(callable_obj)
-                slot_a = _slot_for(w4, handle_a)
-                w4.unregister(handle_a)
-                assert slot_a not in w4._callable_registry
-                # Slot is freed; the next register reuses it.
-                handle_b = w4.register(callable_obj)
-                assert _slot_for(w4, handle_b) == slot_a
-        finally:
-            w4.close()
-
-    def test_l4_register_surfaces_grandchild_chip_register_failure(self, monkeypatch):
-        # The cascade terminates at the chip child two forks down, not at the
-        # L3 child: a native register that raises there travels back up as the
-        # L4's REGISTER_PARTIAL_FAILURE.
-        w4 = self._l4_over_chip_backed_l3(monkeypatch, register_error="injected chip register failure")
-        try:
-            with hard_timeout(TEST_WALL_BUDGET_S):
-                w4.init()
-                with pytest.raises(RuntimeError, match="REGISTER_PARTIAL_FAILURE"):
-                    w4.register(chip_callable())
-        finally:
-            w4.close()
-
-    def test_l4_register_python_orch_after_start_succeeds(self):
-        counter_shm, counter_buf = _make_shared_counter()
-        try:
-            l3 = Worker(level=3, num_sub_workers=1)
-            l3_sub_handle = l3.register(lambda args: _increment_counter(counter_buf))
-
-            w4 = Worker(level=4, num_sub_workers=0)
-            bootstrap_handle = w4.register(lambda orch, args, config: None)
-            l3_worker_id = w4.add_worker(l3)
-            w4.init()
-
-            def bootstrap(orch, args, config):
-                orch.submit_next_level(bootstrap_handle, TaskArgs(), CallConfig(), worker=l3_worker_id)
-
-            w4.run(bootstrap)
-
-            def dynamic_l3_orch(orch, args, config):
-                orch.submit_sub(l3_sub_handle)
-
-            dynamic_handle = w4.register(dynamic_l3_orch)
-
-            def l4_orch(orch, args, config):
-                orch.submit_next_level(dynamic_handle, TaskArgs(), CallConfig(), worker=l3_worker_id)
-
-            w4.run(l4_orch)
-            w4.close()
-
-            assert _read_counter(counter_buf) == 1
-        finally:
-            counter_shm.close()
-            counter_shm.unlink()
-
-
-# ---------------------------------------------------------------------------
-# Test: L4 → L3 PROCESS mode — single dispatch
-# ---------------------------------------------------------------------------
-
-
-class TestL4ToL3SingleDispatch:
-    def test_l4_dispatches_to_l3_sub(self):
-        """L4 orch submits one task to L3 child. L3 orch runs a sub callable.
-
-        Verifies that the sub callable's shared counter is incremented,
-        proving the full L4 → L3 → sub dispatch chain works.
-        """
-        counter_shm, counter_buf = _make_shared_counter()
-
-        try:
-            # L3 child: one sub worker, one sub callable that increments counter
-            l3 = Worker(level=3, num_sub_workers=1)
-            l3_sub_handle = l3.register(lambda args: _increment_counter(counter_buf))
-
-            def l3_orch(orch, args, config):
-                orch.submit_sub(l3_sub_handle)
-
-            # L4 parent: one next-level child, register L3 orch fn
-            w4 = Worker(level=4, num_sub_workers=0)
-            l3_handle = w4.register(l3_orch)
-            l3_worker_id = w4.add_worker(l3)
-            w4.init()
-
-            def l4_orch(orch, args, config):
-                orch.submit_next_level(l3_handle, TaskArgs(), CallConfig(), worker=l3_worker_id)
-
-            w4.run(l4_orch)
-            w4.close()
-
-            assert _read_counter(counter_buf) == 1
-        finally:
-            counter_shm.close()
-            counter_shm.unlink()
-
-
-# ---------------------------------------------------------------------------
-# Test: L4 → L3 — multiple dispatches
-# ---------------------------------------------------------------------------
-
-
-class TestL4ToL3MultipleDispatches:
-    @pytest.mark.parametrize("dep_method", ["add_dep", "add_dep_wait"])
-    def test_l4_explicit_task_dependency_uses_returned_handle(self, dep_method):
-        counter_shm, counter_buf = _make_shared_counter()
-
-        try:
-            l3 = Worker(level=3, num_sub_workers=1)
-            l3_sub_handle = l3.register(lambda args: _increment_counter(counter_buf))
-
-            def l3_orch(orch, args, config):
-                orch.submit_sub(l3_sub_handle)
-
-            w4 = Worker(level=4, num_sub_workers=0)
-            l3_handle = w4.register(l3_orch)
-            l3_worker_id = w4.add_worker(l3)
-            w4.init()
-
-            def l4_orch(orch, args, config):
-                producer = orch.submit_next_level(l3_handle, TaskArgs(), CallConfig(), worker=l3_worker_id)
-                assert isinstance(producer, TaskHandle)
-                consumer_args = TaskArgs()
-                getattr(consumer_args, dep_method)(producer)
-                consumer = orch.submit_next_level(l3_handle, consumer_args, CallConfig(), worker=l3_worker_id)
-                assert isinstance(consumer, TaskHandle)
-
-            w4.run(l4_orch)
-            w4.close()
-
-            assert _read_counter(counter_buf) == 2
-        finally:
-            counter_shm.close()
-            counter_shm.unlink()
-
-    def test_l4_dispatches_three_times(self):
-        """L4 orch submits 3 tasks to L3 child, each running a sub callable."""
-        counter_shm, counter_buf = _make_shared_counter()
-
-        try:
-            l3 = Worker(level=3, num_sub_workers=1)
-            l3_sub_handle = l3.register(lambda args: _increment_counter(counter_buf))
-
-            def l3_orch(orch, args, config):
-                orch.submit_sub(l3_sub_handle)
-
-            w4 = Worker(level=4, num_sub_workers=0)
-            l3_handle = w4.register(l3_orch)
-            l3_worker_id = w4.add_worker(l3)
-            w4.init()
-
-            def l4_orch(orch, args, config):
-                for _ in range(3):
-                    orch.submit_next_level(l3_handle, TaskArgs(), CallConfig(), worker=l3_worker_id)
-
-            w4.run(l4_orch)
-            w4.close()
-
-            assert _read_counter(counter_buf) == 3
-        finally:
-            counter_shm.close()
-            counter_shm.unlink()
-
-
-# ---------------------------------------------------------------------------
-# Test: L4 → L3 — per-child capture namespace
-# ---------------------------------------------------------------------------
-
-
-class TestL4ChildCaptureNamespace:
-    def test_attached_l3_children_write_under_distinct_namespaces(self, tmp_path):
-        """Two attached L3 children never share one artifact directory.
-
-        Every diagnostic below `output_prefix` uses a fixed filename, and each
-        L3 numbers its own chips from zero, so siblings handed one prefix write
-        over each other. The probe stands in for such an artifact: it is
-        written at the prefix the child was actually handed, so both survive
-        only if the two children were handed different ones.
-        """
-
-        def l3_orch(orch, args, config):
-            os.makedirs(config.output_prefix, exist_ok=True)
-            with open(os.path.join(config.output_prefix, "probe.txt"), "w") as probe:
-                probe.write(str(os.getpid()))
-
-        first = Worker(level=3, num_sub_workers=1)
-        first.register(lambda args: None)
-        second = Worker(level=3, num_sub_workers=1)
-        second.register(lambda args: None)
-
-        w4 = Worker(level=4, num_sub_workers=0)
-        l3_handle = w4.register(l3_orch)
-        first_id = w4.add_worker(first)
-        second_id = w4.add_worker(second)
-        w4.init()
-
-        child_config = CallConfig()
-        child_config.output_prefix = str(tmp_path)
-
-        def l4_orch(orch, args, config):
-            for worker_id in (first_id, second_id):
-                orch.submit_next_level(l3_handle, TaskArgs(), child_config, worker=worker_id)
-
-        w4.run(l4_orch)
-        w4.close()
-
-        probes = {path.parent.name: path.read_text() for path in tmp_path.rglob("probe.txt")}
-        assert set(probes) == {f"node{first_id}", f"node{second_id}"}
-        assert len(set(probes.values())) == 2
-
-
-# ---------------------------------------------------------------------------
-# Test: L4 with own sub workers + L3 child
-# ---------------------------------------------------------------------------
-
-
-class TestL4WithOwnSubs:
-    def test_l4_sub_and_l3_dispatch(self):
-        """L4 has its own sub workers AND dispatches to an L3 child.
-
-        L4's sub callable and L3's sub callable each increment a counter, and
-        both paths must execute. They are the only two increments in this file
-        that run in *different* processes — L4's own SubWorker and the L3
-        child's SubWorker — dispatched from independent WorkerThreads with no
-        ordering between them, so each gets its own slot. Sharing one slot
-        would make the pair a cross-process non-atomic read-modify-write.
-        """
-        counter_shm, counter_buf = _make_shared_counter(slots=2)
-        L3_SLOT, L4_SLOT = 0, 1
-
-        try:
-            # L3 child: sub worker increments counter
-            l3 = Worker(level=3, num_sub_workers=1)
-            l3_sub_handle = l3.register(lambda args: _increment_counter(counter_buf, L3_SLOT))
-
-            def l3_orch(orch, args, config):
-                orch.submit_sub(l3_sub_handle)
-
-            # L4: own sub worker + L3 child
-            w4 = Worker(level=4, num_sub_workers=1)
-            l3_handle = w4.register(l3_orch)
-            l4_verify_handle = w4.register(lambda args: _increment_counter(counter_buf, L4_SLOT))
-            l3_worker_id = w4.add_worker(l3)
-            w4.init()
-
-            def l4_orch(orch, args, config):
-                orch.submit_next_level(l3_handle, TaskArgs(), CallConfig(), worker=l3_worker_id)
-                orch.submit_sub(l4_verify_handle)
-
-            w4.run(l4_orch)
-            w4.close()
-
-            assert _read_counter(counter_buf, L3_SLOT) == 1, "L3 sub callable did not run"
-            assert _read_counter(counter_buf, L4_SLOT) == 1, "L4 sub callable did not run"
-        finally:
-            counter_shm.close()
-            counter_shm.unlink()
-
-
-# ---------------------------------------------------------------------------
-# Test: L4 → L3 — multiple runs
-# ---------------------------------------------------------------------------
-
-
-class TestL4MultipleRuns:
-    def test_l4_multiple_runs_no_leak(self):
-        """Multiple w4.run() calls on the same Worker — slots don't leak."""
-        counter_shm, counter_buf = _make_shared_counter()
-
-        try:
-            l3 = Worker(level=3, num_sub_workers=1)
-            l3_sub_handle = l3.register(lambda args: _increment_counter(counter_buf))
-
-            def l3_orch(orch, args, config):
-                orch.submit_sub(l3_sub_handle)
-
-            w4 = Worker(level=4, num_sub_workers=0)
-            l3_handle = w4.register(l3_orch)
-            l3_worker_id = w4.add_worker(l3)
-            w4.init()
-
-            def l4_orch(orch, args, config):
-                orch.submit_next_level(l3_handle, TaskArgs(), CallConfig(), worker=l3_worker_id)
-
-            for _ in range(5):
-                w4.run(l4_orch)
-
-            w4.close()
-
-            assert _read_counter(counter_buf) == 5
-        finally:
-            counter_shm.close()
-            counter_shm.unlink()
-
-
-# ---------------------------------------------------------------------------
-# Test: L4 → L3 — L3 uses multiple sub workers
-# ---------------------------------------------------------------------------
-
-
-class TestL4L3WithMultipleSubs:
-    def test_l3_child_runs_multiple_subs(self):
-        """L3 child submits 2 sub tasks per dispatch (serialized through 1 worker).
-
-        Uses 1 sub worker because _increment_counter is a non-atomic RMW
-        that races across parallel SubWorker processes.
-        """
-        counter_shm, counter_buf = _make_shared_counter()
-
-        try:
-            l3 = Worker(level=3, num_sub_workers=1)
-            l3_sub_handle = l3.register(lambda args: _increment_counter(counter_buf))
-
-            def l3_orch(orch, args, config):
-                orch.submit_sub(l3_sub_handle)
-                orch.submit_sub(l3_sub_handle)
-
-            w4 = Worker(level=4, num_sub_workers=0)
-            l3_handle = w4.register(l3_orch)
-            l3_worker_id = w4.add_worker(l3)
-            w4.init()
-
-            def l4_orch(orch, args, config):
-                orch.submit_next_level(l3_handle, TaskArgs(), CallConfig(), worker=l3_worker_id)
-
-            w4.run(l4_orch)
-            w4.close()
-
-            assert _read_counter(counter_buf) == 2
-        finally:
-            counter_shm.close()
-            counter_shm.unlink()
-
-
-# ---------------------------------------------------------------------------
-# Test: L3 orch receives its own Orchestrator (not L4's)
-# ---------------------------------------------------------------------------
-
-
-class TestL3OwnOrchestrator:
-    def test_l3_gets_own_orchestrator(self):
-        """The L3 orch fn receives an Orchestrator from the L3 inner worker,
-        not the L4 parent. Prove by checking orch.alloc works at L3 level."""
-        counter_shm, counter_buf = _make_shared_counter()
-
-        try:
-            l3 = Worker(level=3, num_sub_workers=1)
-            l3_sub_handle = l3.register(lambda args: _increment_counter(counter_buf))
-
-            def l3_orch(orch, args, config):
-                # orch is L3's own Orchestrator — alloc + submit_sub should work
-                orch.submit_sub(l3_sub_handle)
-
-            w4 = Worker(level=4, num_sub_workers=0)
-            l3_handle = w4.register(l3_orch)
-            l3_worker_id = w4.add_worker(l3)
-            w4.init()
-
-            def l4_orch(orch, args, config):
-                orch.submit_next_level(l3_handle, TaskArgs(), CallConfig(), worker=l3_worker_id)
-
-            w4.run(l4_orch)
-            w4.close()
-
-            assert _read_counter(counter_buf) == 1
-        finally:
-            counter_shm.close()
-            counter_shm.unlink()
-
-
-# ---------------------------------------------------------------------------
-# Test: generalised _Worker(level) — no hardcoded 3
-# ---------------------------------------------------------------------------
+        assert prepared.ok, prepared.error_message
+        committed = root._worker.remote_commit_register(child, "INNER_L3_WORKER", "PYTHON_IMPORT", digest)
+        assert committed.ok, committed.error_message
+
+    handle = root.register(_l3_dispatch)
+    local = root.register(_sub_add)
+    backing = root.create_buffer(3)
+    try:
+        with TemporaryDirectory() as directory:
+            config = CallConfig()
+            config.output_prefix = directory
+
+            def values(index, amount, dep=None, method=None):
+                result = TaskArgs()
+                result.add_tensor(backing.tensor((1,), DataType.UINT8, byte_offset=index), TensorArgType.INOUT)
+                result.add_scalar(amount)
+                if dep is not None:
+                    assert method is not None
+                    getattr(result, method)(dep)
+                return result
+
+            for method in ("add_dep", "add_dep_wait"):
+
+                def graph(orch, _args, _cfg):
+                    first = orch.submit_next_level(handle, values(0, 2), config, worker=0)
+                    assert isinstance(first, TaskHandle)
+                    second = orch.submit_next_level(handle, values(1, 4, first, method), config, worker=1)
+                    assert isinstance(second, TaskHandle)
+                    orch.submit_sub(local, values(2, 7, second, method))
+
+                root.run(graph)
+            with backing.host_view() as view:
+                assert bytes(view) == bytes((4, 8, 14))
+            probes = {entry.parent.name: entry.read_text() for entry in Path(directory).rglob("probe.txt")}
+            assert set(probes) == {"node0", "node1"}
+            assert len(set(probes.values())) == 2 and str(os.getpid()) not in probes.values()
+    finally:
+        root.release_buffer(backing)
+        root.unregister(local)
+        root.unregister(handle)
+        for child in children:
+            reply = root._worker.remote_unregister(child, "INNER_L3_WORKER", "PYTHON_IMPORT", digest)
+            assert reply.ok, reply.error_message
+
+
+def nested_chip_registration():
+    from examples.workers.l4.vector_add_mpi_direct_l3.main import _build_chip_callable  # noqa: PLC0415
+
+    root = Worker.current()
+    chip = _build_chip_callable("a2a3sim", "tensormap_and_ringbuffer", tiled=True)
+    first = root.register(chip)
+    first_slot = root._identity_registry[first.digest].slot_id
+    reused = root.register(chip)
+    root.unregister(first)
+    assert root._identity_registry[reused.digest].ref_count == 1
+    root.unregister(reused)
+    assert first_slot not in root._callable_registry
+    last = root.register(chip)
+    assert root._identity_registry[last.digest].slot_id == first_slot
+    root.unregister(last)
+    invalid = ChipCallable.build(signature=[], func_name="invalid", binary=b"invalid native image", children=[])
+    with pytest.raises(RuntimeError):
+        root.register(invalid)
+
+
+@pytest.mark.parametrize("entry", ["solo_l4_application", "nested_l4_application", "nested_chip_registration"])
+def test_mpi_l4_lifecycle_dispatch_and_registration(monkeypatch, entry):
+    rows = []
+    root_subs = 0
+    if entry == "nested_l4_application":
+        root_subs = 1
+        rows = [
+            {"rank": i + 1, "worker_id": i, "host": "localhost", "platform": "a2a3sim", "num_sub_workers": 2}
+            for i in range(2)
+        ]
+    elif entry == "nested_chip_registration":
+        rows = [
+            {"rank": 1, "worker_id": 0, "host": "localhost", "platform": "a2a3sim"},
+            {
+                "rank": 2,
+                "parent_rank": 1,
+                "worker_id": 0,
+                "host": "localhost",
+                "level": 2,
+                "platform": "a2a3sim",
+                "device_ids": [0],
+            },
+        ]
+    topology = MpiDirectTopology.from_dict(
+        {
+            "controller_host": "localhost",
+            "controller_platform": "a2a3sim",
+            "controller_runtime": "tensormap_and_ringbuffer",
+            "controller_num_sub_workers": root_subs,
+            "executor_ranks": rows,
+        }
+    )
+    run_mpi_app(monkeypatch, topology, f"test_worker.test_l4_recursive:{entry}")
 
 
 class TestGeneralised_Worker:
@@ -625,7 +222,7 @@ class _RecordingNative:
         self.calls: list[tuple[int, int, bytes]] = []
         self._replies = replies
 
-    def control_payload(self, _worker_type, worker_id, sub_cmd, payload, _timeout):
+    def remote_resource_control(self, worker_id, sub_cmd, payload):
         payload_bytes = bytes(payload)
         self.calls.append((int(worker_id), int(sub_cmd), payload_bytes))
         return self._replies(payload_bytes)
@@ -675,10 +272,11 @@ class TestDelegatedRouting:
             encode_request,
             parse_request,
         )
-        from simpler.worker import _CTRL_DELEGATED_REGION, _forward_delegated_region  # noqa: PLC0415
+        from simpler.worker import _forward_delegated_region  # noqa: PLC0415
 
         native = _RecordingNative(_backend_error_reply)
         worker = Worker(level=3, device_ids=[8, 9], num_sub_workers=0)
+        bind_region_ranks(worker, [8, 9])
         worker._worker = native
         request = encode_request(
             _allocate_request(initiator_path=b"L3", provider_path=b"L3/L2[1]"),
@@ -689,7 +287,7 @@ class TestDelegatedRouting:
         assert len(native.calls) == 1
         child_id, sub_cmd, hop = native.calls[0]
         assert child_id == 1
-        assert sub_cmd == _CTRL_DELEGATED_REGION
+        assert sub_cmd == ControlName.DELEGATED_REGION
         assert hop[: envelope.request_bytes] == envelope.frame
         assert len(hop) == max(envelope.request_bytes, ALLOCATE_REPLY_BYTES)
         assert not any(hop[envelope.request_bytes :])
@@ -701,7 +299,7 @@ class TestDelegatedRouting:
             encode_request,
             parse_request,
         )
-        from simpler.worker import _CTRL_DELEGATED_REGION, _forward_delegated_region  # noqa: PLC0415
+        from simpler.worker import _forward_delegated_region  # noqa: PLC0415
 
         created = []
         original_init = ProviderTransactionTable.__init__
@@ -714,6 +312,7 @@ class TestDelegatedRouting:
         try:
             l3_native = _RecordingNative(_backend_error_reply)
             l3 = Worker(level=3, device_ids=[4], num_sub_workers=0)
+            bind_region_ranks(l3, [4])
             l3._worker = l3_native
             l3._delegated_control_path = "L4/L3[0]"
 
@@ -724,9 +323,9 @@ class TestDelegatedRouting:
 
             l4_native = _RecordingNative(_l4_replies)
             l4 = Worker(level=4, num_sub_workers=0)
+            bind_region_ranks(l4, [4])
             l4._worker = l4_native
             l4._next_level_worker_ids = [0]
-            l4._next_level_workers = [l3]
             l4._delegated_control_path = "L4"
             request = encode_request(
                 _allocate_request(initiator_path=b"L4", provider_path=b"L4/L3[0]/L2[0]"),
@@ -736,8 +335,8 @@ class TestDelegatedRouting:
             _forward_delegated_region(l4, "L4", memoryview(request))
             assert [call[0] for call in l4_native.calls] == [0]
             assert [call[0] for call in l3_native.calls] == [0]
-            assert l4_native.calls[0][1] == _CTRL_DELEGATED_REGION
-            assert l3_native.calls[0][1] == _CTRL_DELEGATED_REGION
+            assert l4_native.calls[0][1] == ControlName.DELEGATED_REGION
+            assert l3_native.calls[0][1] == ControlName.DELEGATED_REGION
             assert l4_native.calls[0][2][: envelope.request_bytes] == envelope.frame
             assert l3_native.calls[0][2][: envelope.request_bytes] == envelope.frame
             assert created == []
@@ -751,18 +350,20 @@ class TestDelegatedRouting:
 
         native = _RecordingNative(_backend_error_reply)
         missing = Worker(level=3, device_ids=[8], num_sub_workers=0)
+        bind_region_ranks(missing, [0])
         missing._worker = native
         staged = encode_request(
             _allocate_request(initiator_path=b"L3", provider_path=b"L3/L2[1]"),
             staged_capacity=ALLOCATE_REPLY_BYTES,
         )
-        with pytest.raises(RegionControlError, match="next L2 child does not exist"):
+        with pytest.raises(RegionControlError, match="unavailable colocated child"):
             _forward_delegated_region(missing, "L3", memoryview(staged))
         remote = Worker(level=4, num_sub_workers=0)
+        bind_region_ranks(remote, [0], host="192.0.2.2")
         remote._worker = native
-        remote._remote_worker_ids = [0]
+        remote._mpi_direct_worker_ids = [0]
         remote._next_level_worker_ids = [0]
-        with pytest.raises(RegionControlError, match="remote child is not supported"):
+        with pytest.raises(RegionControlError, match="unavailable colocated child"):
             _forward_delegated_region(
                 remote,
                 "L4",
@@ -966,14 +567,10 @@ class TestFatalBoundary:
         assert replay.value is close_error
 
     def test_chip_teardown_only_sweeps_store(self):
-        source = _WORKER_PY.read_text(encoding="utf-8")
-        assert "provider_transaction_table = ProviderTransactionTable()" in source
-        terminal = "_handle_ctrl_delegated_region_terminal(buf, provider_transaction_table, provider_region_store)"
-        assert terminal in source
-        teardown = source.split("def _teardown_chip_process_resources(")[1].split("\ndef ")[0]
-        assert "provider_region_store.sweep()" in teardown
-        assert "ProviderTransactionTable" not in teardown
-        assert "table.execute" not in teardown
+        source = (_WORKER_PY.parent / "remote_l3_session.py").read_text()
+        teardown = source.split("    finally:\n        if region_store is not None:")[1]
+        assert "region_store.sweep()" in teardown
+        assert "handle_terminal_delegated_region" not in teardown
 
 
 class _SetupOwnedWorker:
@@ -997,14 +594,14 @@ class TestSetupCleanup:
         with pytest.raises(RuntimeError, match="register failed"):
             raise primary
 
-    def test_add_worker_setup_failure_closes_l4_then_l3_and_keeps_primary(self):
-        primary = RuntimeError("add_worker failed")
+    def test_rank_setup_failure_closes_l4_then_l3_and_keeps_primary(self):
+        primary = RuntimeError("rank setup failed")
         l4 = _SetupOwnedWorker("l4")
         l3 = _SetupOwnedWorker("l3")
         close_owned_workers(primary, l4, l3)
         assert l4.closes == ["l4"]
         assert l3.closes == ["l3"]
-        with pytest.raises(RuntimeError, match="add_worker failed"):
+        with pytest.raises(RuntimeError, match="rank setup failed"):
             raise primary
 
     def test_init_setup_failure_attaches_cleanup_note_and_keeps_primary(self):

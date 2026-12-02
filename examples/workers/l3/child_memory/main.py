@@ -7,49 +7,18 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""L3 Worker API demo — orch-allocated weight, child_memory tensor, two kernel calls.
-
-Pattern (the "load weights once, run kernel many times" idiom):
-
-  * ``orch.malloc(worker_id=0, nbytes)`` — allocate a buffer that lives on
-    the chip child for as long as the chip is alive.
-  * ``orch.copy_to(dev_handle, host_buffer)`` — H2D upload of the weight.
-  * ``Tensor.make(dev_ptr, shape, dtype, child_memory=True)`` —
-    wrap the worker pointer as a tensor that the runtime treats as
-    *already on device*. The runtime's bind gives these no device buffer and
-    no H2D copy-in, and keeps them out of its argument ledger, so the buffer
-    is **not** freed at the end of the task — it stays live for the next
-    invocation.
-  * Submit two kernel tasks pinned to the same worker, both reading the
-    same weight tensor. The second invocation proves the weight survived
-    the first task's teardown.
-
-Primitives introduced over ``multi_chip_dispatch`` (see that example for the
-basics of L3 / orch / submit_next_level):
-
-  * ``orch.malloc / orch.copy_to`` — control-plane device-memory ops that
-    forward to the chip child via mailbox IPC.
-  * ``Tensor.make(..., child_memory=True)`` — opt-out of the
-    runtime's auto-malloc + auto-free for a tensor whose lifetime you
-    manage yourself.
-
-Reuses the kernels from ``examples/a2a3/tensormap_and_ringbuffer/vector_example/``
-(``f = (a + w + 1) * (a + w + 2) + (a + w)``) — only a2a3 kernels exist for
-this orchestration, so the example is a2a3-only on purpose.
-
-Run:
-    python examples/workers/l3/child_memory/main.py -p a2a3sim -d 0
-    python examples/workers/l3/child_memory/main.py -p a2a3   -d 0
-"""
+"""Keep weights on an MPI L2 chip across two submissions by its L3 parent."""
 
 import argparse
 import os
 import sys
+from pathlib import Path
 
 # See the equivalent comment in ../multi_chip_dispatch/main.py — Linux is unaffected.
 os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
 
 import torch  # noqa: E402
+from simpler.mpi_direct_topology import MpiDirectTopology
 from simpler.task_interface import (
     ArgDirection,
     CallConfig,
@@ -62,6 +31,7 @@ from simpler.task_interface import (
 )
 from simpler.worker import Worker
 
+from examples.workers.mpi_chip_application import run_chip_application
 from simpler_setup.kernel_compiler import KernelCompiler
 from simpler_setup.pto_isa import ensure_pto_isa_root
 
@@ -119,28 +89,9 @@ def build_chip_callable(platform: str) -> ChipCallable:
     )
 
 
-def run(platform: str, device_id: int) -> int:
-    """Core logic — callable from both CLI and pytest."""
-    print(f"[child_memory] platform={platform} device={device_id}")
-
-    # --- 1. Worker(level=3, ...) — single chip, no Python sub-workers. We
-    # still need level=3 (not level=2) because orch.malloc + a device (DEVICE_MALLOC)
-    # task arg require the L3 Orchestrator to reach into the chip child via mailbox.
-    worker = Worker(
-        level=3,
-        platform=platform,
-        runtime="tensormap_and_ringbuffer",
-        device_ids=[device_id],
-        num_sub_workers=0,
-    )
-
-    print(f"[child_memory] compiling kernels for {platform}...")
-    chip_callable = build_chip_callable(platform)
-    chip_handle = worker.register(chip_callable)
-
-    print("[child_memory] init worker...")
-    worker.init()
-
+def application() -> int:
+    worker = Worker.current()
+    chip_handle = worker.register(ChipCallable.from_bytes(Path(sys.argv[1]).read_bytes()))
     torch.manual_seed(0)
     f32 = DataType.FLOAT32
     a = w = f1 = f2 = got = None
@@ -195,8 +146,13 @@ def run(platform: str, device_id: int) -> int:
         print("[child_memory] golden + cross-invocation checks PASSED")
     finally:
         a = w = f1 = f2 = got = None  # drop views before close unlinks the shm
-        worker.close()
     return 0
+
+
+def run(platform: str, device_id: int) -> int:
+    chip = build_chip_callable(platform)
+    topology = MpiDirectTopology.local(platform, device_ids=[device_id])
+    return run_chip_application(topology, "examples.workers.l3.child_memory.main:application", chip)
 
 
 def main() -> int:

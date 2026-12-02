@@ -18,7 +18,7 @@ from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import CallConfig, DataType, TaskArgs, TensorArgType
 from simpler.worker import Worker
 
-from simpler_setup.scene_test import compile_chip_callable_spec
+from simpler_setup.scene_test import compile_chip_callable_spec, scene_level
 from tests.st.a5.host_build_graph.acquire.test_cohorts import MAX_LANES, STRIDE
 
 pytestmark = [
@@ -57,6 +57,7 @@ def build_callable(platform):
 
 
 @pytest.mark.parametrize("partial", [False, True], ids=["full", "partial"])
+@scene_level(2)
 def test_independent_interleaved(st_platform, st_device_ids, tmp_path, partial, assert_cohorts_were_coresident):
     worker = Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=int(st_device_ids[0]))
     buffers = []

@@ -13,9 +13,12 @@ from __future__ import annotations
 
 import argparse
 import os
+import sys
+from pathlib import Path
 
 import pytest
 import torch
+from simpler.mpi_direct_topology import MpiDirectTopology
 from simpler.task_interface import (
     ArgDirection,
     CallConfig,
@@ -28,10 +31,10 @@ from simpler.task_interface import (
 )
 from simpler.worker import Worker
 
+from examples.workers.mpi_chip_application import TorchHostBuffers, run_chip_application
 from simpler_setup.elf_parser import extract_text_section
 from simpler_setup.kernel_compiler import KernelCompiler
 from simpler_setup.pto_isa import ensure_pto_isa_root
-from simpler_setup.torch_interop import make_tensor_arg
 
 pytestmark = [
     pytest.mark.coverage_runtime("tensormap_and_ringbuffer"),
@@ -184,6 +187,8 @@ def _run_case_on_worker(worker: Worker, chip_handle, elem_count: int, nranks: in
         torch.frombuffer(tg_shm.buf, dtype=torch.float32, count=tget_elems).copy_(tget_zero[r])
         torch.frombuffer(tp_shm.buf, dtype=torch.float32, count=tput_elems).copy_(tput_zero[r])
 
+    host_outputs = TorchHostBuffers(worker)
+
     def orch_fn(orch, _args, cfg):
         with orch.allocate_domain(
             workspace_engines=("rdma",),
@@ -223,17 +228,19 @@ def _run_case_on_worker(worker: Worker, chip_handle, elem_count: int, nranks: in
                     domain.buffers["tput_recv"].tensor((tput_elems,), DataType.FLOAT32),
                     TensorArgType.INOUT,
                 )
-                args.add_tensor(make_tensor_arg(worker, status[rank]), TensorArgType.OUTPUT_EXISTING)
+                args.add_tensor(host_outputs.argument(status[rank]), TensorArgType.OUTPUT_EXISTING)
                 args.add_scalar(domain.device_ctx)
                 args.add_scalar(elem_count)
                 orch.submit_next_level(chip_handle, args, cfg, worker=rank)
 
     try:
         worker.run(orch_fn, args=None, config=CallConfig())
+        host_outputs.copy_back(status)
     except RuntimeError:
         _print_status(elem_count, status)
         raise
     finally:
+        host_outputs.close()
         for r in range(nranks):
             worker.release_buffer(send_buf[r])
             worker.release_buffer(tget_buf[r])
@@ -250,18 +257,31 @@ def run_case(platform: str, device_ids: list[int], elem_count: int, *, build: bo
 
     case_buffers = _make_case_buffers(elem_count, len(device_ids))
     chip_callable = build_chip_callable(platform)
-    worker = Worker(
-        level=3,
-        platform=platform,
-        runtime="tensormap_and_ringbuffer",
-        device_ids=device_ids,
-        num_sub_workers=0,
-        build=build,
-    )
+    if not Worker._in_mpi_application():
+        topology = MpiDirectTopology.local(platform, "tensormap_and_ringbuffer", device_ids=device_ids)
+        return (
+            run_chip_application(
+                topology,
+                "examples.a5.tensormap_and_ringbuffer.rdma_deferred_completion_demo.test_rdma_deferred_completion_demo:mpi_app",
+                chip_callable,
+                app_args=(str(elem_count), str(len(device_ids))),
+            )
+            == 0
+        )
+    return int(_run_prepared(chip_callable, elem_count, len(device_ids), case_buffers)) == 0
+
+
+def mpi_app():
+    elem_count, nranks = map(int, sys.argv[2:4])
+    chip = ChipCallable.from_bytes(Path(sys.argv[1]).read_bytes())
+    return _run_prepared(chip, elem_count, nranks, _make_case_buffers(elem_count, nranks))
+
+
+def _run_prepared(chip_callable, elem_count, nranks, case_buffers):
+    worker = Worker.current()
     chip_handle = worker.register(chip_callable)
     try:
-        worker.init()
-        return _run_case_on_worker(worker, chip_handle, elem_count, len(device_ids), case_buffers)
+        return 0 if _run_case_on_worker(worker, chip_handle, elem_count, nranks, case_buffers) else 1
     finally:
         worker.close()
 

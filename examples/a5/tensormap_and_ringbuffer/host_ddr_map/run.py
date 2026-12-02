@@ -9,6 +9,7 @@
 """Two shared L3 Host tables mapped locally by every A5 child."""
 
 import argparse
+import json
 import socket
 import sys
 import tempfile
@@ -16,10 +17,12 @@ from contextlib import ExitStack
 from pathlib import Path
 
 import numpy as np
+from simpler.mpi_direct_topology import MpiDirectTopology
 from simpler.task_interface import ArgDirection as D
-from simpler.task_interface import CallConfig, DataType, TaskArgs, TensorArgType, TensorTransfer
+from simpler.task_interface import CallConfig, ChipCallable, DataType, TaskArgs, TensorArgType, TensorTransfer
 from simpler.worker import Worker
 
+from examples.workers.mpi_chip_application import run_chip_application
 from simpler_setup.scene_test import compile_chip_callable_spec
 
 ROOT = Path(__file__).resolve().parent
@@ -59,16 +62,7 @@ def build_callable(runtime="tensormap_and_ringbuffer"):
 def make_worker(devices, staged, *, num_sub_workers=0):
     if len(devices) < 2 or len(set(devices)) != len(devices):
         raise ValueError("at least two distinct A5 devices are required")
-    return Worker(
-        level=3,
-        platform="a5",
-        runtime=RUNTIME,
-        device_ids=list(devices),
-        num_sub_workers=num_sub_workers,
-        pipeline_depth=2 if staged else 1,
-        pending_run_depth=2 if staged else 1,
-        launch_depth=1,
-    )
+    return Worker.current()
 
 
 def host_array(worker, value):
@@ -125,8 +119,39 @@ def hold_run_at_gate(path):
     return hold
 
 
-def run(devices=(0, 1), *, staged=False, output_prefix=""):
-    compiled = build_callable()
+def mpi_app():
+    options = json.loads(sys.argv[2])
+    return run(compiled=ChipCallable.from_bytes(Path(sys.argv[1]).read_bytes()), **options)
+
+
+def run(devices=(0, 1), *, staged=False, output_prefix="", compiled=None):
+    if compiled is None:
+        compiled = build_callable()
+    if not Worker._in_mpi_application():
+        depth = 2 if staged else 1
+        topology = MpiDirectTopology.local(
+            "a5",
+            RUNTIME,
+            device_ids=devices,
+            num_sub_workers=int(staged),
+            pipeline_depth=depth,
+            pending_run_depth=depth,
+            launch_depth=1,
+        )
+        status = run_chip_application(
+            topology,
+            "examples.a5.tensormap_and_ringbuffer.host_ddr_map.run:mpi_app",
+            compiled,
+            app_args=(json.dumps(dict(devices=devices, staged=staged, output_prefix=output_prefix)),),
+        )
+        if status:
+            raise RuntimeError(f"MPI application exited with status {status}")
+        return
+
+    return _run_mapping(devices, staged, output_prefix, compiled)
+
+
+def _run_mapping(devices, staged, output_prefix, compiled):
     with ExitStack() as resources:
         gate_dir = resources.enter_context(tempfile.TemporaryDirectory(prefix="host-map-"))
         listener = resources.enter_context(socket.socket(socket.AF_UNIX))
@@ -137,7 +162,6 @@ def run(devices=(0, 1), *, staged=False, output_prefix=""):
         entry = worker.register(compiled)
         gate = worker.register(hold_run_at_gate(listener.getsockname())) if staged else None
         try:
-            worker.init()
             tables = [worker.create_buffer((ROWS + 1) * WIDTH * 2) for _ in range(2)]
             ids = np.array([0, ROWS - 1, 7, 7, -1, ROWS], np.int32)
             ids_host = host_array(worker, ids)

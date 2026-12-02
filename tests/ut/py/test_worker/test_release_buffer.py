@@ -22,17 +22,20 @@ own independent check in ``release_buffer``.
 from __future__ import annotations
 
 import threading
+from multiprocessing.shared_memory import SharedMemory
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
 from _task_interface import DataType, TensorArgType
 from simpler.buffer import AccessMode, create_host_shared_buffer, mint_owner_instance_id, wrap_device_malloc
+from simpler.mpi_direct_topology import MpiDirectTopology
 from simpler.orchestrator import Orchestrator
 from simpler.task_interface import CallConfig, TaskArgs
 from simpler.worker import RunHandle, Worker, _RunResources
 
-from ._harness import ObservedCondition, fake_chip_l3
+from ._harness import ObservedCondition
+from ._mpi_app import run_mpi_app
 
 _F32 = 0  # DataType.FLOAT32 value
 _OID = mint_owner_instance_id()
@@ -78,7 +81,6 @@ class TestTouchedIdentityTracking:
 
     def test_submit_next_level_group_records_touched_identity_per_member(self, monkeypatch):
         w = _l3()
-        w._chip_shms = [object(), object()]
         o = _fake_orchestrator(w, monkeypatch)
         w._building_run_resources = _RunResources()
         buf_a = create_host_shared_buffer(64, _OID, buffer_id=2)
@@ -169,10 +171,10 @@ def _in_flight_handle(w: Worker, identity, *, done: bool) -> RunHandle:
 
 
 def _l3_with_registered_buffer(nbytes: int = 64):
-    """An L3 Worker (one fake chip child, so create_buffer's topology gate passes) plus one
-    buffer already registered in w._buffers, the way Worker.create_buffer() would leave it."""
-    w = _l3()
-    w._chip_shms = [object()]
+    """One MPI SUB consumer makes the host backing eligible for dispatch."""
+    w = Worker(level=3, num_sub_workers=1, platform="a2a3sim", runtime="tensormap_and_ringbuffer")
+    topology = MpiDirectTopology.local("a2a3sim", device_ids=[], num_sub_workers=1)
+    w._configure_mpi_direct(topology, 1, MagicMock(), start_progress=lambda: None)
     buf = w._create_buffer_locked(nbytes)
     return w, buf
 
@@ -465,24 +467,36 @@ class TestReleaseBufferReexport:
         w.release_buffer(buf)
         assert buf.identity not in w._reexport_by_source
 
-    def test_close_clears_the_forwarding_handles(self, monkeypatch):
-        # The same cache at teardown: it holds an entry per backing ever forwarded, so leaving it
-        # out of close()'s cleanup table keeps every one of them alive for the Worker's lifetime.
-        with fake_chip_l3(monkeypatch, device_ids=(0,)) as w:
-            buf = w.create_buffer(64)
-            w._reexport(buf.to_descriptor())
-            assert w._reexport_by_source
-        assert not w._reexport_by_source
+
+def release_consumer_application():
+    worker = Worker.current()
+    output = worker.create_buffer(64)
+    target = worker.register(lambda args: args[0].buffer.__setitem__(0, 29))
+    # Keep the actual serialized descriptor for a second dispatch after unlink.
+    args = TaskArgs()
+    args.add_tensor(output.tensor((64,), DataType.UINT8), TensorArgType.INOUT)
+    worker.run(lambda orch, _args, _cfg: orch.submit_sub(target, args))
+    with output.host_view() as view:
+        assert view[0] == 29
+    worker._reexport(output.to_descriptor())
+    assert output.shm is not None
+    name = output.shm.name
+    worker.release_buffer(output)
+    assert output.identity not in worker._reexport_by_source
+    with pytest.raises(FileNotFoundError):
+        SharedMemory(name=name)
+    with pytest.raises(RuntimeError) as refused:
+        worker.run(lambda orch, _args, _cfg: orch.submit_sub(target, args))
+    assert name in str(refused.value)
+    worker.unregister(target)
+
+    another = worker.create_buffer(64)
+    worker._reexport(another.to_descriptor())
+    assert worker._reexport_by_source
+    worker.close()
+    assert not worker._reexport_by_source
 
 
-class TestReleaseBufferImportBroadcast:
-    def test_broadcasts_to_a_real_forked_chip_child_without_error(self, monkeypatch, capsys):
-        # Exercises the real wire round-trip against a live forked chip child (device-free via the
-        # fake-chip-L3 harness, but _run_chip_main_loop and its ImportRegistry are production code,
-        # not faked): the new _CTRL_IMPORT_RELEASE sub_cmd must reach the child's handle_control and
-        # return cleanly, proving the sub_cmd numbering and CanonicalIdentity wire packing agree on
-        # both ends rather than just in the mocked unit tests above.
-        with fake_chip_l3(monkeypatch, device_ids=(0,)) as w:
-            buf = w.create_buffer(64)
-            w.release_buffer(buf)
-        assert "reported errors" not in capsys.readouterr().err
+def test_release_retires_consumer_imports_and_close_drops_forwarding_handles(monkeypatch):
+    topology = MpiDirectTopology.local("a2a3sim", device_ids=[0], num_sub_workers=1)
+    run_mpi_app(monkeypatch, topology, "test_worker.test_release_buffer:release_consumer_application")

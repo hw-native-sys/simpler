@@ -48,6 +48,7 @@ from simpler.worker import Worker
 from simpler_setup.elf_parser import extract_text_section
 from simpler_setup.kernel_compiler import KernelCompiler
 from simpler_setup.pto_isa import ensure_pto_isa_root
+from simpler_setup.scene_test import scene_level
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 RUNTIME = "host_build_graph"
@@ -175,6 +176,7 @@ def _assert_mix_was_coresident(host_out, context):
 @pytest.mark.platforms(["a5sim", "a5"])
 @pytest.mark.device_count(1)
 @pytest.mark.runtime(RUNTIME)
+@scene_level(2)
 def test_mix_subtasks_run_together(st_platform, st_device_ids):
     """The baseline: nothing else competing, the 1C2V must still co-reside."""
     worker = Worker(level=2, platform=st_platform, runtime=RUNTIME, device_id=int(st_device_ids[0]))
@@ -193,6 +195,7 @@ def test_mix_subtasks_run_together(st_platform, st_device_ids):
 @pytest.mark.platforms(["a5"])
 @pytest.mark.device_count(1)
 @pytest.mark.runtime(RUNTIME)
+@scene_level(2)
 def test_mix_subtasks_run_together_with_the_aivs_busy(st_platform, st_device_ids, tmp_path):
     """And still when the AIVs reach their subtasks later than the AIC does.
 

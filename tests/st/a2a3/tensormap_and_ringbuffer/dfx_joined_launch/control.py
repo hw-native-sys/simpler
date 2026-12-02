@@ -8,27 +8,12 @@
 # -----------------------------------------------------------------------------------------------------------
 """Control collecting runs without waiting on their execution or admission fences."""
 
-import ctypes
 import json
 import sys
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import wait as wait_futures
 
-from simpler.task_interface import MAILBOX_RUN_ENTRY_STRIDE, MAILBOX_RUN_ENTRY_TABLE_OFFSET
-from simpler.worker import (
-    _ACTIVATE,
-    _NATIVE_PREPARED,
-    _OFF_ENTRY_ACCEPTED,
-    _OFF_ENTRY_GENERATION,
-    _OFF_ENTRY_PREPARATION_DISPOSITION,
-    _OFF_ENTRY_STATE,
-    _TASK_ACCEPTED,
-    _TASK_LAUNCHED,
-    _TASK_PROTOCOL_VERSION,
-    _mailbox_load_i32,
-    _mailbox_load_u64,
-    _read_run_entry_identity,
-)
+from simpler_setup.tools.mpi_chip_evidence import ChipEvidence, TaskPhase, local_chip_pids
 
 from .notify import check_identity
 
@@ -99,46 +84,36 @@ def wait_receipt(trace, prefixes, handles, timeout):
 
 def _pair_entries(worker, identities):
     rows = []
+    pids = local_chip_pids(worker)
     for wanted in identities:
-        rank = worker._chip_pids.index(wanted["host_pid"])  # noqa: SLF001 -- sidecar's actual chip child
-        mapping = worker._chip_shms[rank].buf  # noqa: SLF001 -- read-only run-state evidence
-        base = ctypes.addressof(ctypes.c_char.from_buffer(mapping))
-        found = None
-        count = (len(mapping) - MAILBOX_RUN_ENTRY_TABLE_OFFSET) // MAILBOX_RUN_ENTRY_STRIDE
-        for index in range(count):
-            offset = MAILBOX_RUN_ENTRY_TABLE_OFFSET + index * MAILBOX_RUN_ENTRY_STRIDE
-            address = base + offset
-            generation = _mailbox_load_u64(address + _OFF_ENTRY_GENERATION)
-            if not generation % 2:
-                continue
-            with mapping[offset : offset + MAILBOX_RUN_ENTRY_STRIDE] as entry:
-                identity = _read_run_entry_identity(entry)
-            expected = (
-                _TASK_PROTOCOL_VERSION,
-                *(
-                    wanted[key]
-                    for key in (
-                        "run_id",
-                        "pipeline_slot",
-                        "pipeline_generation",
-                        "endpoint_dispatch_id",
-                        "task_slot",
-                        "group_index",
-                        "group_size",
-                    )
-                ),
+        endpoint = ChipEvidence(worker, pids.index(wanted["host_pid"]))
+        _, receipts = endpoint.read()
+        match = [
+            task
+            for task in receipts
+            if task.parent_run == wanted["run_id"]
+            and task.slot == wanted["pipeline_slot"]
+            and task.generation == wanted["pipeline_generation"]
+            and task.leaf_dispatch == wanted["endpoint_dispatch_id"]
+            and task.task_slot == wanted["task_slot"]
+            and task.group_index == wanted["group_index"]
+            and task.group_size == wanted["group_size"]
+            and task.phase in (TaskPhase.PENDING, TaskPhase.LAUNCHED)
+        ]
+        assert len(match) <= 1, f"duplicate live dispatch for {wanted}"
+        if not match:
+            rows.append(None)
+            continue
+        task = match[0]
+        rows.append(
+            dict(
+                state=task.phase.name,
+                disposition=task.preparation,
+                activated=task.activation_sent,
+                accepted=task.accepted,
+                sequence=task.sequence,
             )
-            row = {
-                "identity": identity,
-                "state": _mailbox_load_i32(address + _OFF_ENTRY_STATE),
-                "disposition": _mailbox_load_i32(address + _OFF_ENTRY_PREPARATION_DISPOSITION),
-                "accepted": _mailbox_load_i32(address + _OFF_ENTRY_ACCEPTED),
-                "entry_generation": generation,
-            }
-            if identity == expected and generation == _mailbox_load_u64(address + _OFF_ENTRY_GENERATION):
-                assert found is None, f"ambiguous live entries for {wanted}"
-                found = row
-        rows.append(found)
+        )
     return rows
 
 
@@ -148,7 +123,7 @@ def wait_serial_fallback(worker, gate, trace, prefixes, handles, timeout):
         trace, prefixes, handles, trace.await_activation(handles[-1]._run_id, timeout)
     )
     assert not activation["launched"], f"incompatible successor launched: {activation}"
-    assert activation["disposition"] == _NATIVE_PREPARED, activation
+    assert activation["disposition"] == 2, activation
     predecessor, successor = identities
     assert (
         predecessor["host_pid"] == successor["host_pid"]
@@ -158,10 +133,12 @@ def wait_serial_fallback(worker, gate, trace, prefixes, handles, timeout):
     rows = _pair_entries(worker, identities)
     assert all(row is not None for row in rows), f"activated pair has no exact live entries: {identities}"
     ahead, behind = rows
-    assert ahead["state"] == _TASK_LAUNCHED and ahead["accepted"] == _TASK_ACCEPTED, rows
-    assert behind["state"] == _ACTIVATE and behind["disposition"] == _NATIVE_PREPARED and behind["accepted"] == 0, rows
+    assert ahead["state"] == "LAUNCHED" and ahead["accepted"] is True, rows
+    assert (
+        behind["state"] == "PENDING" and behind["activated"] and behind["disposition"] == 2 and behind["accepted"] == 0
+    ), rows
     assert matching_receipt(trace.spans(), *identities) is None, "incompatible pair joined"
-    return {"predecessor": predecessor, "successor": successor, "mailbox": rows}
+    return {"predecessor": predecessor, "successor": successor, "receipts": rows}
 
 
 class UnsettledSubmission(TimeoutError):

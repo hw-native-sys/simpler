@@ -194,6 +194,11 @@ class HostMappingRegistry:
                     continue
                 self._close_locked(identity, record)
 
+    def retains_import(self, identity):
+        self._check_pid()
+        with self._lock:
+            return identity in self._records
+
     def check_unregistered(self, identity):
         self._check_pid()
         with self._lock:

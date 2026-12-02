@@ -18,7 +18,7 @@ from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import CallConfig, DataType, TaskArgs, TensorArgType
 from simpler.worker import Worker
 
-from simpler_setup.scene_test import compile_chip_callable_spec
+from simpler_setup.scene_test import compile_chip_callable_spec, scene_level
 
 pytestmark = [
     pytest.mark.platforms(["a5", "a5sim"]),
@@ -65,6 +65,7 @@ def build_callable(platform, masks=False):
 
 
 @pytest.mark.parametrize("cohorts", [3, 12])
+@scene_level(2)
 def test_full_width_interleaved(st_platform, st_device_ids, tmp_path, cohorts, assert_cohorts_were_coresident):
     worker = Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=int(st_device_ids[0]))
     try:
@@ -115,6 +116,7 @@ def test_full_width_interleaved(st_platform, st_device_ids, tmp_path, cohorts, a
 
 @pytest.mark.parametrize("mask", [1, 2, 3, 5, 6, 7])
 @pytest.mark.parametrize("partial", [False, True], ids=["full", "partial"])
+@scene_level(2)
 def test_mask_cohorts(st_platform, st_device_ids, tmp_path, mask, partial, assert_cohorts_were_coresident):
     worker = Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=int(st_device_ids[0]))
     buffers = []
@@ -192,6 +194,7 @@ def build_entry_order_callable(platform):
     return compile_chip_callable_spec(spec, platform, "host_build_graph", (__file__, platform, "cohort_entry_order"))
 
 
+@scene_level(2)
 def test_cohort_block_can_return_before_its_peer_enters(st_platform, st_device_ids, tmp_path):
     worker = Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=int(st_device_ids[0]))
     try:

@@ -33,10 +33,12 @@ from __future__ import annotations
 import argparse
 import os
 import sys
+from pathlib import Path
 
 os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
 
 import torch  # noqa: E402
+from simpler.mpi_direct_topology import MpiDirectTopology
 from simpler.task_interface import (  # noqa: E402
     ArgDirection,
     CallConfig,
@@ -51,6 +53,7 @@ from simpler.task_interface import (  # noqa: E402
 )
 from simpler.worker import Worker  # noqa: E402
 
+from examples.workers.mpi_chip_application import TorchHostBuffers, run_chip_application
 from simpler_setup.elf_parser import extract_text_section  # noqa: E402
 from simpler_setup.kernel_compiler import KernelCompiler  # noqa: E402
 from simpler_setup.pto_isa import ensure_pto_isa_root  # noqa: E402
@@ -122,29 +125,25 @@ def _add_domain_scratch(args: TaskArgs, domain: ChipDomainContext) -> None:
     args.add_scalar(domain.device_ctx)
 
 
-def run(platform: str, device_ids: list[int]) -> int:
-    print(f"[domain_rank_map] platform={platform} devices={device_ids}")
+def application() -> int:
+    allreduce_image, platform, count = sys.argv[1:]
+    nranks = int(count)
+    print(f"[domain_rank_map] platform={platform}")
     host_inputs = {
         worker_idx: torch.tensor(
             [worker_idx * 100 + i for i in range(COUNT)],
             dtype=torch.float32,
-        ).share_memory_()
-        for worker_idx in range(len(device_ids))
+        )
+        for worker_idx in range(nranks)
     }
     outputs = {
-        name: {worker_idx: torch.zeros(COUNT, dtype=torch.float32).share_memory_() for worker_idx in worker_indices}
+        name: {worker_idx: torch.zeros(COUNT, dtype=torch.float32) for worker_idx in worker_indices}
         for name, worker_indices in DOMAINS.items()
     }
 
-    worker = Worker(
-        level=3,
-        platform=platform,
-        runtime="tensormap_and_ringbuffer",
-        device_ids=device_ids,
-        num_sub_workers=0,
-    )
-    print("[domain_rank_map] compiling communication kernel...")
-    allreduce_handle = worker.register(build_allreduce_callable(platform))
+    worker = Worker.current()
+    host_buffers = TorchHostBuffers(worker)
+    allreduce_handle = worker.register(ChipCallable.from_bytes(Path(allreduce_image).read_bytes()))
 
     # `ok` is mutated by the orch closures; wrap in a list for nonlocal write.
     state = {"ok": True}
@@ -159,7 +158,7 @@ def run(platform: str, device_ids: list[int]) -> int:
 
         Submits no tasks — purely inspects the handles, then releases.  Both
         live simultaneously so we can assert chip 2's two domains carve
-        distinct scratch pointers.
+        distinct scratch buffers.
         """
         even = orch.allocate_domain(
             name="even", workers=DOMAINS["even"], window_size=WINDOW_SIZE, buffers=_scratch_buffers()
@@ -173,11 +172,11 @@ def run(platform: str, device_ids: list[int]) -> int:
                     domain = handle[chip_idx]
                     print(
                         f"[domain_rank_map] {name} chip {chip_idx}: domain_rank={domain.domain_rank} "
-                        f"domain_size={domain.domain_size} scratch=0x{domain.buffers['scratch'].base:x}"
+                        f"domain_size={domain.domain_size} scratch={domain.buffers['scratch'].nbytes}B"
                     )
                     if domain.domain_rank != expected_rank[name][chip_idx] or domain.domain_size != 2:
                         state["ok"] = False
-                    if domain.device_ctx == 0 or domain.buffers["scratch"].base == 0:
+                    if domain.device_ctx == 0 or domain.buffers["scratch"].nbytes < SCRATCH_NBYTES:
                         state["ok"] = False
             # A non-member chip is absent from the domain handle.
             try:
@@ -187,8 +186,8 @@ def run(platform: str, device_ids: list[int]) -> int:
             except KeyError:
                 pass
             # Chip 2's two domains carve distinct scratch slices.
-            if even[2].buffers["scratch"].base == tail[2].buffers["scratch"].base:
-                print("[domain_rank_map] chip 2 domains share a scratch pointer")
+            if even[2].buffers["scratch"].identity == tail[2].buffers["scratch"].identity:
+                print("[domain_rank_map] chip 2 domains share a scratch buffer")
                 state["ok"] = False
         finally:
             tail.release()
@@ -207,11 +206,11 @@ def run(platform: str, device_ids: list[int]) -> int:
                     domain = handle[worker_idx]
                     args = TaskArgs()
                     args.add_tensor(
-                        worker.make_tensor_arg(host_inputs[worker_idx], shapes=(COUNT,), dtype=_F32),
+                        host_buffers.argument(host_inputs[worker_idx]),
                         TensorArgType.INPUT,
                     )
                     args.add_tensor(
-                        worker.make_tensor_arg(outputs[domain_name][worker_idx], shapes=(COUNT,), dtype=_F32),
+                        host_buffers.argument(outputs[domain_name][worker_idx]),
                         TensorArgType.OUTPUT_EXISTING,
                     )
                     _add_domain_scratch(args, domain)
@@ -221,9 +220,6 @@ def run(platform: str, device_ids: list[int]) -> int:
         return _orch_fn
 
     try:
-        print("[domain_rank_map] init worker...")
-        worker.init()
-
         print("[domain_rank_map] verifying domain rank map...")
         worker.run(verify_orch_fn, args=None, config=CallConfig())
 
@@ -232,6 +228,7 @@ def run(platform: str, device_ids: list[int]) -> int:
         print("[domain_rank_map] running one allreduce per domain...")
         for domain_name in DOMAINS:
             worker.run(reduce_orch_fn(domain_name), args=None, config=CallConfig())
+        host_buffers.copy_back(value for group in outputs.values() for value in group.values())
 
         ok = state["ok"]
         for domain_name, worker_indices in DOMAINS.items():
@@ -249,7 +246,17 @@ def run(platform: str, device_ids: list[int]) -> int:
         print("[domain_rank_map] communication checks PASSED")
         return 0
     finally:
-        worker.close()
+        host_buffers.close()
+
+
+def run(platform: str, device_ids: list[int]) -> int:
+    topology = MpiDirectTopology.local(platform, device_ids=device_ids)
+    return run_chip_application(
+        topology,
+        "examples.workers.l3.domain_rank_map.main:application",
+        build_allreduce_callable(platform),
+        app_args=(platform, str(len(device_ids))),
+    )
 
 
 def main() -> int:

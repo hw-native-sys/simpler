@@ -114,7 +114,7 @@ def run(device=0, runtime="tensormap_and_ringbuffer"):
             raise
 
 
-if __name__ == "__main__":
+def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--device", type=int, default=0)
     parser.add_argument(
@@ -122,3 +122,9 @@ if __name__ == "__main__":
     )
     arguments = parser.parse_args()
     run(arguments.device, arguments.runtime)
+
+
+if __name__ == "__main__":
+    from simpler.mpi_direct_supervisor import run_local_l2_script
+
+    raise SystemExit(run_local_l2_script(__file__, default_platform="a5"))

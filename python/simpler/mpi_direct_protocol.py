@@ -29,7 +29,11 @@ def _assert_native_wire_constants() -> None:
     import _task_interface as native  # noqa: PLC0415
 
     from .remote_l3_limits import FRAME_HEADER_BYTES, MAX_FRAME_PAYLOAD_BYTES  # noqa: PLC0415
+    from .remote_l3_protocol import PROTOCOL_VERSION  # noqa: PLC0415
 
+    native_version = getattr(native, "_REMOTE_PROTOCOL_VERSION", None)
+    if native_version != PROTOCOL_VERSION:
+        raise RuntimeError(f"MPI wire version mismatch: Python={PROTOCOL_VERSION}, native={native_version}")
     for tag in MpiDirectTag:
         if int(tag) != getattr(native._MpiDirectTag, tag.name).value:
             raise RuntimeError(f"MPI direct wire tag mismatch: {tag.name}")

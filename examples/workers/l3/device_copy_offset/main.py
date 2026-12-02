@@ -7,33 +7,17 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""L3 partial-copy demo — ``copy_to`` / ``copy_from`` with offsets, no kernels.
+"""Verify byte offsets and bounds for copies to and from one MPI L2 device allocation.
 
-A sub-range of a device allocation is named by **the allocation plus an offset**, never by a handle
-rebuilt at an interior address: an interior handle carries a canonical identity that names no
-allocation at all, and is refused. This example drives the offset form across the fork boundary and
-checks the bytes landed where they were addressed.
-
-Why L3 rather than L2 (``examples/workers/l2/worker_malloc``, which covers the whole-buffer form on
-one process): at L3 the chip runs in a **forked child**, so neither end of a copy travels as an
-address. The parent sends two ``BufferDescriptor``s plus the span, and the child resolves each
-descriptor through its own ``ImportRegistry`` and adds the offset to *the base it resolved itself*.
-That last step has no other coverage — a parent-side unit test can only prove the descriptor still
-names the allocation's own base and that the span went out intact. Applying an offset twice, on the
-wrong side, or in the wrong process all produce a valid-looking copy that lands at the wrong address,
-which is exactly what the untouched-neighbour assertions below catch.
-
-Kernel-free and does not call ``worker.run()``: the copies are control-plane operations, so the
-sequence is malloc -> H2D -> D2H -> free on the Worker API directly.
-
-Run:
-    python examples/workers/l3/device_copy_offset/main.py -p a2a3sim -d 0
-    python examples/workers/l3/device_copy_offset/main.py -p a2a3   -d 0
+The L3 root writes a short source range at a different offset on the chip and copies it back.
+Canaries detect writes outside either destination. The application then frees the device buffer.
 """
 
 import argparse
 import sys
 
+from simpler.mpi_direct_supervisor import run_supervisor
+from simpler.mpi_direct_topology import MpiDirectTopology
 from simpler.task_interface import DataType
 from simpler.worker import Worker
 
@@ -162,17 +146,8 @@ def _check_bounds_are_enforced(worker: Worker, dev_h, host_src) -> None:
     print(f"[device_copy_offset]   {len(cases)} out-of-range spans refused")
 
 
-def run(platform: str, device_id: int) -> int:
-    """Core logic — callable from both CLI and pytest."""
-    print(f"[device_copy_offset] platform={platform} device={device_id}")
-    worker = Worker(
-        level=3,
-        platform=platform,
-        runtime="tensormap_and_ringbuffer",
-        device_ids=[device_id],
-        num_sub_workers=0,
-    )
-    worker.init()
+def application() -> int:
+    worker = Worker.current()
     host_src = host_dst = None
     try:
         # The host end of an L3 copy is a Buffer, never a raw address: the chip child maps it by name
@@ -193,8 +168,15 @@ def run(platform: str, device_id: int) -> int:
         for handle in (host_src, host_dst):
             if handle is not None:
                 handle.close()
-        worker.close()
     return 0
+
+
+def run(platform: str, device_id: int) -> int:
+    return run_supervisor(
+        MpiDirectTopology.local(platform, device_ids=[device_id]),
+        "examples.workers.l3.device_copy_offset.main:application",
+        controller_entry="app",
+    )
 
 
 def main() -> int:

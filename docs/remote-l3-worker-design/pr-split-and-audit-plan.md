@@ -1,5 +1,7 @@
 # PR Split and Audit Plan
 
+This document records the historical PR #866 design and review. Today L2 and L3 use Direct MPI on one or multiple hosts, and SUB uses MPI on its parent’s host. See the [current worker design](../remote-l3-worker-design.md), [wire contract](protocol.md) and [buffer model](buffers-and-transports.md).
+
 This plan defines how to split the large PR #866 remote L3 branch into
 reviewable stacked PRs without losing the document contract or hiding
 correctness, race, and resource-lifetime risks across PR boundaries.

@@ -9,11 +9,14 @@
 """Mapping checks the loaded backend without changing ordinary Host allocation."""
 
 import ctypes
+import os
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
+from simpler.mpi_direct_supervisor import run_supervisor
+from simpler.mpi_direct_topology import MpiDirectTopology
 from simpler.task_interface import ArgDirection, CallConfig, DataType, TaskArgs, TensorTransfer
 from simpler.worker import Worker, _Lifecycle
 
@@ -128,11 +131,27 @@ def test_allocation_policy_option_is_removed(worker, option):
         pytest.param("a2a3", marks=[pytest.mark.requires_hardware, pytest.mark.platforms(["a2a3"])]),
     ],
 )
-def test_creation_with_real_loaded_runtime(platform, runtime, request, monkeypatch):
+def test_creation_with_real_loaded_runtime(platform, runtime, request):
     device = int(str(request.config.getoption("--device")).split("-")[0].split(",")[0])
-    worker = Worker(level=2, platform=platform, runtime=runtime, device_id=device)
+
+    topology = MpiDirectTopology.local(platform, runtime, device_id=device)
+    reports = {}
+    assert (
+        run_supervisor(
+            topology,
+            "tests.ut.py.hardware.test_host_ddr_capability:_verify_loaded_runtime",
+            controller_entry="app",
+            cleanup_reports=reports,
+        )
+        == 0
+    )
+    assert reports[0].cleanup == "succeeded"
+
+
+def _verify_loaded_runtime():
+    worker = Worker.current()
+    platform, runtime = worker._config["platform"], worker._config["runtime"]
     try:
-        worker.init()
         root = Path(__file__).resolve().parents[4]
         variant = "sim" if platform.endswith("sim") else "onboard"
         arch = platform.removesuffix("sim")
@@ -145,7 +164,7 @@ def test_creation_with_real_loaded_runtime(platform, runtime, request, monkeypat
         ordinary.shm.buf[:4] = b"data"
         worker.release_buffer(ordinary)
         for value in ("OFF", "ON"):
-            monkeypatch.setenv("SIMPLER_ENABLE_PTO_URMA_WORKSPACE", value)
+            os.environ["SIMPLER_ENABLE_PTO_URMA_WORKSPACE"] = value
             if worker._chip_worker._host_ddr_mapping_supported:
                 readable = worker.create_buffer(64)
                 registry = worker._l2_import_registry().host_mappings

@@ -80,10 +80,16 @@ private:
     };
 
     void cancel_route(int32_t worker_id, const std::string &message);
-    void enqueue(int32_t worker_id, MpiDirectTag tag, const std::vector<uint8_t> &frame, double timeout_s);
-    std::optional<std::vector<uint8_t>>
-    receive(int32_t worker_id, remote_l3::FrameType frame_type, uint64_t sequence, double timeout_s);
-    void expect_hello_ready(int32_t worker_id, double timeout_s);
+    void enqueue(
+        int32_t worker_id, MpiDirectTag tag, const std::vector<uint8_t> &frame, double timeout_s,
+        bool caller_deadline = false
+    );
+    std::optional<std::vector<uint8_t>> receive(
+        int32_t worker_id, remote_l3::FrameType frame_type, uint64_t sequence, double timeout_s,
+        bool caller_deadline = false
+    );
+    remote_l3::HelloPayload
+    expect_hello_ready(int32_t worker_id, double timeout_s, bool remote_chip = false, bool remote_sub = false);
     void throw_if_terminal_locked() const;
     void throw_if_route_terminal_locked(const Route &route) const;
     void fail_locked(const std::string &message);
@@ -108,9 +114,11 @@ public:
         std::shared_ptr<MpiDirectTransportHub> hub, int32_t worker_id, double attach_timeout_s, double runtime_timeout_s
     );
 
-    void expect_hello_ready();
-    void submit_frame(const std::vector<uint8_t> &frame) override;
-    std::vector<uint8_t> wait_for_reply(remote_l3::FrameType frame_type, uint64_t sequence) override;
+    remote_l3::HelloPayload expect_hello_ready(bool remote_chip = false, bool remote_sub = false);
+    void submit_frame(const std::vector<uint8_t> &frame, std::optional<double> timeout_s = std::nullopt) override;
+    std::vector<uint8_t> wait_for_reply(
+        remote_l3::FrameType frame_type, uint64_t sequence, std::optional<double> timeout_s = std::nullopt
+    ) override;
     void submit_progress_frame(const std::vector<uint8_t> &frame) override;
     bool poll_progress_reply(remote_l3::FrameType frame_type, uint64_t sequence, std::vector<uint8_t> &reply) override;
     void shutdown() override;
@@ -120,7 +128,7 @@ private:
     int32_t worker_id_{-1};
     double attach_timeout_s_{0.0};
     double runtime_timeout_s_{0.0};
-    std::chrono::steady_clock::time_point progress_deadline_{};
+    std::unordered_map<uint64_t, std::chrono::steady_clock::time_point> progress_deadlines_;
     std::atomic<bool> progress_active_{false};
     std::atomic<bool> closed_{false};
 };

@@ -18,8 +18,6 @@ import threading
 import weakref
 from multiprocessing.shared_memory import SharedMemory
 from pathlib import Path
-from types import SimpleNamespace
-from typing import Any, cast
 from unittest.mock import Mock, patch
 
 import numpy as np
@@ -113,10 +111,10 @@ def test_memory_source_is_part_of_reuse_identity():
     ],
 )
 def test_host_domain_capability_before_backend(platform, runtime, engines, accepted):
-    owner = SimpleNamespace(level=3, _config={"device_ids": [0, 1], "platform": platform, "runtime": runtime})
+    owner = Worker(level=3, device_ids=[0, 1], platform=platform, runtime=runtime)
 
     def call():
-        return Worker._domain_config(cast(Any, owner), [0, 1], 4096, [], True, engines, AddressSpace.HOST)
+        return owner._domain_config([0, 1], 4096, [], True, engines, AddressSpace.HOST)
 
     if accepted:
         assert call().memory_source == AddressSpace.HOST

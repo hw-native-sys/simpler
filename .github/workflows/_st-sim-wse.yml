@@ -130,6 +130,10 @@ jobs:
           install-torch: ${{ inputs.setup_variant == 'github' && 'true' || 'false' }}
           system-site-packages: ${{ inputs.setup_variant == 'self-cpu' && 'true' || 'false' }}
 
+      - name: Set up MPI for hosted tests
+        if: inputs.setup_variant == 'github'
+        uses: ./.github/actions/setup-test-mpi
+
       - name: Run pytest scene tests (wsesim)
         run: |
           .venv/bin/python -m pytest examples tests/st --platform wsesim --device 0-15 --max-parallel "$ST_MAX_PARALLEL" -v \

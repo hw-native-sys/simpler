@@ -17,6 +17,8 @@ from pathlib import Path
 
 import torch
 from safetensors.torch import load_file
+from simpler.mpi_direct_supervisor import run_supervisor
+from simpler.mpi_direct_topology import MpiDirectTopology
 from simpler.task_interface import CallConfig, TaskArgs, TensorArgType
 from simpler.worker import Worker
 
@@ -107,6 +109,11 @@ def main() -> int:
     parser.add_argument("--device", type=int, required=True)
     parser.add_argument("--steps", type=int, default=1)
     args = parser.parse_args()
+    if not Worker._in_mpi_application():
+        topology = MpiDirectTopology.local("a2a3", "host_build_graph", device_ids=[args.device], launch_depth=1)
+        return run_supervisor(
+            topology, str(Path(__file__).resolve()), controller_entry="app", app_args=tuple(sys.argv[1:])
+        )
     case = args.repo / "examples/a2a3/host_build_graph/qwen3_14b_serving_effective"
     fixture_mod = _load(case / "fixture.py", "qwen_real_fixture")
     weights_mod = _load(case / "weights.py", "qwen_real_weights")
@@ -140,16 +147,8 @@ def main() -> int:
     host_values["sampled_ids"] = torch.zeros((BATCH, 8), dtype=torch.int32)
     host_values["next_hidden"] = torch.zeros((BATCH, HIDDEN), dtype=torch.bfloat16)
 
-    worker = Worker(
-        level=3,
-        platform="a2a3",
-        runtime="host_build_graph",
-        device_ids=[args.device],
-        num_sub_workers=0,
-        launch_depth=1,
-    )
+    worker = Worker.current()
     chip_handle = worker.register(chip)
-    worker.init()
     host_buffers = {}
     device_buffers = {}
     try:

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import sys
 from collections import deque
 from pathlib import Path
 from typing import Any
@@ -30,8 +31,12 @@ from device_feedback_worker_submit import (
 from real_worker_submit import BATCH, PADDED_VOCAB, _bind, _view
 from reference_fixture import ReferenceFixture
 from reference_worker_submit import allocate_resident, load_kv_reference, validate_kv
+from simpler.mpi_direct_supervisor import run_supervisor
+from simpler.mpi_direct_topology import MpiDirectTopology
 from simpler.task_interface import CallConfig, TensorArgType
 from simpler.worker import Worker
+
+from simpler_setup.tools.mpi_chip_evidence import local_chip_pids
 
 _PRIVATE = ("k_cache", "v_cache", "sampled_ids_in", "sampled_ids", "next_hidden")
 _RETAINED = []
@@ -204,6 +209,17 @@ def _parse_args():
 
 def main():  # noqa: PLR0912, PLR0915 -- one Worker owns the request pool and its cleanup
     args = _parse_args()
+    if not Worker._in_mpi_application():
+        topology = MpiDirectTopology.local(
+            "a2a3",
+            "host_build_graph",
+            device_ids=[args.device],
+            pipeline_depth=args.pipeline_depth,
+            launch_depth=args.launch_depth,
+        )
+        return run_supervisor(
+            topology, str(Path(__file__).resolve()), controller_entry="app", app_args=tuple(sys.argv[1:])
+        )
     if len(args.request_steps) < 3 or min(args.request_steps) < 2 or args.pipeline_depth < 4:
         raise ValueError("require at least three multi-step requests and at least four resource sets")
     args.output.mkdir(parents=True, exist_ok=False)
@@ -235,17 +251,8 @@ def main():  # noqa: PLR0912, PLR0915 -- one Worker owns the request pool and it
             for item in specs
         }
         directions["out"] = TensorArgType.INOUT
-        worker = Worker(
-            level=3,
-            platform="a2a3",
-            runtime="host_build_graph",
-            device_ids=[args.device],
-            num_sub_workers=0,
-            pipeline_depth=args.pipeline_depth,
-            launch_depth=args.launch_depth,
-        )
+        worker = Worker.current()
         chip_handle = worker.register(chip)
-        worker.init()
         from _task_interface import _host_log_directory  # noqa: PLC0415
 
         log_directory = Path(_host_log_directory())
@@ -427,7 +434,7 @@ def main():  # noqa: PLR0912, PLR0915 -- one Worker owns the request pool and it
 
         _run_requests(args.request_steps, start, submit, finish, checkpoint)
         execution = _await_joined_evidence(
-            log_directory, list(worker._chip_pids), tuple(zip(runs, runs[1:])), allow_serial=True
+            log_directory, local_chip_pids(worker), tuple(zip(runs, runs[1:])), allow_serial=True
         )
         serial_pairs = {tuple(pair) for pair in execution["serial_pairs"]}
         replacements = {row["run_id"] for row in rows if row["request_id"] >= 2 and row["step"] == 0}

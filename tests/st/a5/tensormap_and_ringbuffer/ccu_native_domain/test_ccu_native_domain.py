@@ -18,7 +18,6 @@ from pathlib import Path
 
 import pytest
 from simpler import CcuConfig
-from simpler.ccu import ChipCcuRunSet
 from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import (
     ChipCallable,
@@ -32,6 +31,7 @@ from simpler.worker import Worker
 from simpler_setup.elf_parser import extract_text_section
 from simpler_setup.kernel_compiler import KernelCompiler
 from simpler_setup.pto_isa import ensure_pto_isa_root
+from simpler_setup.scene_test import scene_level
 
 pytestmark = pytest.mark.manual(["a5"])
 
@@ -83,18 +83,12 @@ def _build_callable(
 @pytest.mark.platforms(["a5"])
 @pytest.mark.runtime(_RUNTIME)
 @pytest.mark.device_count(2)
+@scene_level(3)
 def test_registration_isolated_across_two_live_domains(st_platform, st_device_ids, tmp_path):
-    worker = Worker(
-        level=3,
-        platform=st_platform,
-        runtime=_RUNTIME,
-        device_ids=[int(device) for device in st_device_ids[:2]],
-        num_sub_workers=0,
-    )
+    worker = Worker.current()
     domains = []
     try:
         callable_handle = worker.register(_build_callable(tmp_path))
-        worker.init()
 
         def allocate(orch, _args, _config):
             for name in ("first", "second"):
@@ -144,17 +138,11 @@ def test_registration_isolated_across_two_live_domains(st_platform, st_device_id
 @pytest.mark.platforms(["a5"])
 @pytest.mark.runtime(_RUNTIME)
 @pytest.mark.device_count(2)
+@scene_level(3)
 def test_unenabled_domain_rejects_ccu_registration(st_platform, st_device_ids, tmp_path):
-    worker = Worker(
-        level=3,
-        platform=st_platform,
-        runtime=_RUNTIME,
-        device_ids=[int(device) for device in st_device_ids[:2]],
-        num_sub_workers=0,
-    )
+    worker = Worker.current()
     try:
         callable_handle = worker.register(_build_callable(tmp_path))
-        worker.init()
         domains = []
 
         def allocate(orch, _args, _config):
@@ -177,17 +165,12 @@ def test_unenabled_domain_rejects_ccu_registration(st_platform, st_device_ids, t
 @pytest.mark.runtime(_RUNTIME)
 @pytest.mark.device_count(2)
 @pytest.mark.parametrize("replace_callable", [False, True])
+@scene_level(3)
 def test_two_missions_b_before_a(st_platform, st_device_ids, tmp_path, request, replace_callable):
     rounds = request.config.getoption("--rounds")
     assert rounds > 0
     target = _build_callable(tmp_path)
-    worker = Worker(
-        level=3,
-        platform=st_platform,
-        runtime=_RUNTIME,
-        device_ids=[int(device) for device in st_device_ids[:2]],
-        num_sub_workers=0,
-    )
+    worker = Worker.current()
     retained = []
     try:
         callable_handle = worker.register(target)
@@ -196,7 +179,6 @@ def test_two_missions_b_before_a(st_platform, st_device_ids, tmp_path, request, 
             if replace_callable
             else callable_handle
         )
-        worker.init()
         outputs = [[worker.create_buffer(64) for _ in range(3)] for _ in range(2)]
 
         def run_round(orch, _args, config):
@@ -255,25 +237,28 @@ def test_two_missions_b_before_a(st_platform, st_device_ids, tmp_path, request, 
 @pytest.mark.platforms(["a5"])
 @pytest.mark.runtime(_RUNTIME)
 @pytest.mark.device_count(2)
-def test_interleaved_callable_association_during_active_run(st_platform, st_device_ids, tmp_path, monkeypatch):
-    worker = Worker(
-        level=3,
-        platform=st_platform,
-        runtime=_RUNTIME,
-        device_ids=[int(device) for device in st_device_ids[:2]],
-        num_sub_workers=0,
+@scene_level(3)
+def test_interleaved_callable_association_during_active_run(st_platform, st_device_ids, tmp_path):
+    from tests.st.a5.tensormap_and_ringbuffer.ccu_native_domain.mpi_scene import image, launch  # noqa: PLC0415
+
+    images = [image(_build_callable(tmp_path / str(index), variant=index)) for index in range(2)]
+    launch(
+        "tests.st.a5.tensormap_and_ringbuffer.ccu_native_domain.test_ccu_native_domain:interleaved_controller",
+        st_platform,
+        st_device_ids[:2],
+        _RUNTIME,
+        tmp_path,
+        {"images": images},
+        observe_begin=True,
     )
-    started_reader, started_writer = os.pipe()
-    begin = ChipCcuRunSet.begin
 
-    def observe_begin(run):
-        begin(run)
-        os.write(started_writer, b"1")
 
-    monkeypatch.setattr(ChipCcuRunSet, "begin", observe_begin)
+def interleaved_controller(context):
+    worker = context.create_worker()
+    params = context.startup_parameters
+    started_reader = os.open(params["begin_fifo"], os.O_RDWR | os.O_NONBLOCK)
     try:
-        handles = [worker.register(_build_callable(tmp_path / str(index), variant=index)) for index in range(2)]
-        worker.init()
+        handles = [worker.register(ChipCallable.from_bytes(raw)) for raw in params["images"]]
         outputs = [[[worker.create_buffer(64) for _ in range(3)] for _ in range(2)] for _ in handles]
         for callable_outputs in outputs:
             for rank_outputs in callable_outputs:
@@ -310,7 +295,7 @@ def test_interleaved_callable_association_during_active_run(st_platform, st_devi
 
             first_rank0 = submit(0, 0)
             # A started run cannot finish its exit handshake until the peer is submitted.
-            ready, _, _ = select.select([started_reader], [], [], 30.0)
+            ready, _, _ = select.select([started_reader], [], [], context.topology.session_timeout_s)
             assert ready, "rank 0 did not begin the first CCU run"
             assert os.read(started_reader, 1) == b"1"
             submit(1, 0, first_rank0)
@@ -332,47 +317,44 @@ def test_interleaved_callable_association_during_active_run(st_platform, st_devi
             worker.close()
         finally:
             os.close(started_reader)
-            os.close(started_writer)
 
 
 @pytest.mark.platforms(["a5"])
 @pytest.mark.runtime(_RUNTIME)
 @pytest.mark.device_count(2)
 @pytest.mark.parametrize("fault", ["missing_done", "missing_trigger"])
+@scene_level(3)
 def test_mission_failure_allows_terminal_cleanup(st_platform, st_device_ids, tmp_path, monkeypatch, request, fault):
     log_root = tmp_path / "ascend"
     log_root.mkdir()
     monkeypatch.setenv("ASCEND_PROCESS_LOG_PATH", str(log_root))
-    target = _build_callable(tmp_path)
-    worker = Worker(
-        level=3,
-        platform=st_platform,
-        runtime=_RUNTIME,
-        device_ids=[int(device) for device in st_device_ids[:2]],
-        num_sub_workers=0,
+    from tests.st.a5.tensormap_and_ringbuffer.ccu_native_domain.mpi_scene import image, launch  # noqa: PLC0415
+    from tests.st.a5.tensormap_and_ringbuffer.ccu_window_transfer.test_ccu_window_transfer import (  # noqa: PLC0415
+        _exercise_window_transfer,  # noqa: PLC0415
     )
-    retained = []
-    outputs = []
-    child_pids = set()
-    exit_reader, exit_writer = os.pipe()
-    os.set_blocking(exit_reader, False)
-    run_error = None
-    child_exit = os._exit
 
-    def observe_child_exit(code):
-        try:
-            os.write(exit_writer, f"{os.getpid()}:{code}\n".encode())
-        finally:
-            child_exit(code)
+    child_pids = launch(
+        "tests.st.a5.tensormap_and_ringbuffer.ccu_native_domain.test_ccu_native_domain:mission_failure_controller",
+        st_platform,
+        st_device_ids[:2],
+        _RUNTIME,
+        tmp_path / "fault",
+        {"chip": image(_build_callable(tmp_path)), "fault": fault, "log_root": str(log_root)},
+    )
+    replacement_pids = _exercise_window_transfer(
+        st_platform, st_device_ids[:2], tmp_path / "replacement", request, (0, 1)
+    )
+    assert child_pids.isdisjoint(replacement_pids)
+    print(f"CCU {fault}: same-device transfer passed in fresh MPI chip owners {sorted(replacement_pids)}", flush=True)
 
-    # The native scheduler may reap first; a signal never reaches os._exit.
-    monkeypatch.setattr(os, "_exit", observe_child_exit)
 
+def mission_failure_controller(context):
+    params = context.startup_parameters
+    worker = context.create_worker()
+    fault, log_root = params["fault"], Path(params["log_root"])
+    retained, outputs, run_error = [], [], None
     try:
-        callable_handle = worker.register(target)
-        worker.init()
-        child_pids.update(worker._chip_pids)
-        assert len(child_pids) == 2
+        callable_handle = worker.register(ChipCallable.from_bytes(params["chip"]))
         outputs = [[worker.create_buffer(64) for _ in range(3)] for _ in range(2)]
         for rank_outputs in outputs:
             for output in rank_outputs:
@@ -403,7 +385,7 @@ def test_mission_failure_allows_terminal_cleanup(st_platform, st_device_ids, tmp
             worker.run(fail_round)
         run_error = failed_run.value
         assert retained, "failure occurred before CCU domain creation and fault injection"
-        for device in st_device_ids[:2]:
+        for device in context.topology.chip_inventory(0)[0]:
             logs = list(log_root.glob(f"debug/device-{device}/device-*.log"))
             assert logs, f"no device logs for {fault} on device {device} under {log_root}"
             evidence = "\n".join(log.read_text(errors="replace") for log in logs)
@@ -425,53 +407,20 @@ def test_mission_failure_allows_terminal_cleanup(st_platform, st_device_ids, tmp
             worker.run(lambda *_: None)
         print(f"CCU {fault} observed; further run admission rejected", flush=True)
     finally:
-        exit_records = bytearray()
-        close_error = None
         try:
-            try:
-                worker.close()
-            except RuntimeError as error:
-                close_error = error
-            try:
-                while chunk := os.read(exit_reader, 4096):
-                    exit_records.extend(chunk)
-            except BlockingIOError:
-                pass
-        finally:
-            os.close(exit_reader)
-            os.close(exit_writer)
-        child_exits = {
-            int(pid): int(code) for record in exit_records.decode().splitlines() for pid, code in [record.split(":")]
-        }
-        if close_error is not None and close_error is not run_error:
-            raise close_error
+            worker.close()
+        except RuntimeError as error:
+            if error is not run_error:
+                raise
         assert worker._worker is None
         assert retained and all(domain.freed for domain in retained)
         assert all(output.closed for rank_outputs in outputs for output in rank_outputs)
-        assert not worker._chip_pids and not worker._chip_shms
-        assert child_pids <= child_exits.keys(), "CCU chip child crashed or did not reach controlled exit"
-        for pid in child_pids:
-            assert child_exits[pid] == 0, f"CCU chip child {pid} has unexpected exit code {child_exits[pid]}"
-            with pytest.raises(ProcessLookupError):
-                os.kill(pid, 0)
-        worker._close_framework()
-        print(f"CCU chip children reached controlled exit: {child_exits}", flush=True)
-
-    monkeypatch.setattr(os, "_exit", child_exit)
-    from tests.st.a5.tensormap_and_ringbuffer.ccu_window_transfer.test_ccu_window_transfer import (  # noqa: PLC0415
-        _exercise_window_transfer,
-    )
-
-    replacement_pids = _exercise_window_transfer(
-        st_platform, st_device_ids[:2], tmp_path / "replacement", request, (0, 1)
-    )
-    assert replacement_pids and child_pids.isdisjoint(replacement_pids)
-    print(f"CCU {fault}: same-device transfer passed in new chip processes {sorted(replacement_pids)}", flush=True)
 
 
 @pytest.mark.platforms(["a5"])
 @pytest.mark.runtime(_RUNTIME)
 @pytest.mark.device_count(2)
+@scene_level(3)
 def test_multidomain_chip_resident_missions_reuse(st_platform, st_device_ids, tmp_path, request, capfd):
     """Two reordered domains execute in one CHIP run; resident missions stop normally."""
     _exercise_multidomain_chip(st_platform, st_device_ids, tmp_path, request, capfd, finite=False)
@@ -480,6 +429,7 @@ def test_multidomain_chip_resident_missions_reuse(st_platform, st_device_ids, tm
 @pytest.mark.platforms(["a5"])
 @pytest.mark.runtime(_RUNTIME)
 @pytest.mark.device_count(2)
+@scene_level(3)
 def test_multidomain_chip_finite_missions_reuse(st_platform, st_device_ids, tmp_path, request, capfd):
     """Three domain registrations execute and naturally exit in one CHIP run."""
     _exercise_multidomain_chip(st_platform, st_device_ids, tmp_path, request, capfd, finite=True)
@@ -488,6 +438,7 @@ def test_multidomain_chip_finite_missions_reuse(st_platform, st_device_ids, tmp_
 @pytest.mark.platforms(["a5"])
 @pytest.mark.runtime(_RUNTIME)
 @pytest.mark.device_count(2)
+@scene_level(3)
 def test_ccu_stream_pool_grows_and_reuses_across_callables(st_platform, st_device_ids, tmp_path, request, capfd):
     """Alternate two finite and three resident missions on one L2 stream pool."""
     _exercise_multidomain_chip(st_platform, st_device_ids, tmp_path, request, capfd, finite=False, vary_missions=True)
@@ -498,20 +449,13 @@ def _exercise_multidomain_chip(st_platform, st_device_ids, tmp_path, request, ca
     logger = logging.getLogger("simpler")
     previous_level = logger.level
     logger.setLevel(logging.INFO)
-    worker = Worker(
-        level=3,
-        platform=st_platform,
-        runtime=_RUNTIME,
-        device_ids=[int(d) for d in st_device_ids[:2]],
-        num_sub_workers=0,
-    )
+    worker = Worker.current()
     retained = []
     registrations = []
     try:
         orchestration_source = _ROOT / "kernels/orchestration/ccu_multidomain_finite_orch.cpp" if finite else None
         handle = worker.register(_build_callable(tmp_path, multidomain=True, orchestration_source=orchestration_source))
         single_handle = worker.register(_build_callable(tmp_path / "single")) if vary_missions else None
-        worker.init()
         outputs = [[worker.create_buffer(64) for _ in range(3)] for _ in range(2)]
         for generation in range(1, rounds + 1):
             single_domain = vary_missions and generation % 2 == 1
@@ -599,25 +543,19 @@ def _exercise_multidomain_chip(st_platform, st_device_ids, tmp_path, request, ca
 @pytest.mark.platforms(["a5"])
 @pytest.mark.runtime(_RUNTIME)
 @pytest.mark.device_count(2)
+@scene_level(3)
 def test_register_and_launch_only_target_worker(st_platform, st_device_ids, tmp_path, capfd):
     """A passive domain member does not register or launch a mission."""
     logger = logging.getLogger("simpler")
     previous_level = logger.level
     logger.setLevel(logging.INFO)
-    worker = Worker(
-        level=3,
-        platform=st_platform,
-        runtime=_RUNTIME,
-        device_ids=[int(d) for d in st_device_ids[:2]],
-        num_sub_workers=0,
-    )
+    worker = Worker.current()
     retained = []
     registrations = []
     try:
         handle = worker.register(
             _build_callable(tmp_path, orchestration_source=_ROOT / "kernels/orchestration/ccu_target_orch.cpp"),
         )
-        worker.init()
         outputs = [worker.create_buffer(64) for _ in range(3)]
         for output in outputs:
             output.shm.buf[:] = bytes(64)

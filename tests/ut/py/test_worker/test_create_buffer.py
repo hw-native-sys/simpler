@@ -26,33 +26,16 @@ from simpler.buffer import (
     AddressSpace,
     BackendKind,
     BufferIdentityExhaustedError,
-    LocalEndpointBufferIdentityAllocator,
-    mint_owner_instance_id,
 )
-from simpler.worker import Worker, _Lifecycle, _NoBufferConsumerError, _SharedExclusiveLock
+from simpler.worker import Worker, _Lifecycle, _MpiDirectTransportHub, _NoBufferConsumerError
+
+from tests.ut.py.mpi_worker_topology import bind_region_ranks, configure_mpi_children
 
 
 def _bare_worker(level: int, *, chip: int = 0, sub: int = 0, next_level: int = 0) -> Worker:
-    w = Worker.__new__(Worker)
-    w.level = level
-    w._chip_shms = [object()] * chip
-    w._sub_shms = [object()] * sub
-    w._next_level_shms = [object()] * next_level
-    w._registry_lock = threading.Lock()
-    w._owner_instance_id = mint_owner_instance_id()
-    w._buffer_identity_allocator = LocalEndpointBufferIdentityAllocator(w._owner_instance_id)
-    w._buffers = {}
-    w._hierarchical_start_mu = threading.Lock()
-    w._hierarchical_start_cv = threading.Condition(w._hierarchical_start_mu)
-    w._accepted_run_handles = set()
-    w._abandoned_run_handles = []
-    # Run admission is shared/exclusive now, not a plain Lock: production code calls
-    # `.exclusive()` / `.shared()` on it, so the stand-in has to be the real type.
-    w._submit_mu = _SharedExclusiveLock()
-    w._chip_run_touched_identities = {}
-    w._chip_import_registry = None
-    w._reexport_by_source = {}
-    w._worker = None
+    w = Worker(level=level, num_sub_workers=sub)
+    if level >= 3 and (chip or next_level):
+        bind_region_ranks(w, range(chip))
     return w
 
 
@@ -73,8 +56,8 @@ def _drain(w: Worker) -> None:
     ],
     ids=["chip", "sub", "next_level"],
 )
-def test_any_forked_child_admits_a_buffer(kwargs):
-    w = _bare_worker(4, **kwargs)
+def test_any_mpi_child_admits_a_buffer(kwargs):
+    w = _bare_worker(4 if "next_level" in kwargs else 3, **kwargs)
     try:
         buffer = w._create_buffer_locked(64)
         assert buffer.nbytes == 64
@@ -86,7 +69,7 @@ def test_any_forked_child_admits_a_buffer(kwargs):
 
 def test_childless_l3_plus_is_refused():
     w = _bare_worker(3)
-    with pytest.raises(RuntimeError, match="at least one forked"):
+    with pytest.raises(RuntimeError, match="at least one child"):
         w._create_buffer_locked(64)
     assert not w._buffers
 
@@ -272,7 +255,7 @@ def test_init_and_pre_init_burn_do_not_mix_nonces(monkeypatch):
             worker.close()
 
 
-def test_add_worker_child_keeps_constructor_identity_across_init():
+def test_mpi_child_keeps_constructor_identity_across_init():
     parent = Worker(level=4)
     child = Worker(level=3)
     try:
@@ -281,11 +264,19 @@ def test_add_worker_child_keeps_constructor_identity_across_init():
         first = child._burn_buffer_identity()
         assert bytes(first.owner_instance_id) == child_nonce
         assert int(first.buffer_id) == 1
-        parent.add_worker(child)
-        assert parent._next_level_workers == [child]
+        configure_mpi_children(parent)
+        assert parent._mpi_direct_session is not None
+        topology = parent._mpi_direct_session.topology
+        child._configure_mpi_direct(
+            topology,
+            1,
+            _MpiDirectTransportHub(topology.max_pending_frame_bytes),
+            parent_rank=1,
+            start_progress=lambda: None,
+        )
         assert bytes(parent._owner_instance_id) != child_nonce
         child._init_hierarchical = lambda: None  # type: ignore[method-assign]
-        child._start_hierarchical = lambda: None  # type: ignore[method-assign]
+        child._start_hierarchical = lambda: setattr(child._mpi_direct_session, "active", True)  # type: ignore[method-assign]
         child.init(_startup_deadline=time.monotonic() + 30)
         assert bytes(child._owner_instance_id) == child_nonce
         assert child._buffer_identity_allocator is allocator
@@ -308,7 +299,7 @@ class _CountingMalloc:
         self.calls = 0
         self.fail = fail
 
-    def malloc(self, worker_id: int, nbytes: int) -> int:
+    def remote_resource_control(self, worker_id, command, payload):
         self.calls += 1
         if self.fail:
             raise RuntimeError("native malloc failed")
@@ -318,7 +309,7 @@ class _CountingMalloc:
 def _ready_l3() -> Worker:
     worker = Worker(level=3, num_sub_workers=0, platform="a2a3sim", runtime="tensormap_and_ringbuffer")
     worker._lifecycle = _Lifecycle.READY
-    worker._chip_shms = [object()]
+    bind_region_ranks(worker, [0])
     return worker
 
 

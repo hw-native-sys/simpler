@@ -98,9 +98,9 @@ public:
         std::function<void()> ready_notify_cb = {}
     );
 
-    // Allocate an intermediate buffer from the Worker's HeapRing (MAP_SHARED, visible to forked child
-    // workers) and return its VA. Registered in the tensormap under the identity's canonical hash
-    // (matching how infer_deps keys a Tensor), so the caller can wrap the VA as a FORK_SHM
+    // Allocate an intermediate buffer from the Worker's HeapRing and return its local address.
+    // Register it in the tensormap under the identity's canonical hash
+    // (matching how infer_deps keys a Tensor), so the caller can describe a named ring slice as a
     // Buffer carrying `identity` and a ref over it dependency-wires to this slot. Backs
     // Worker.alloc_shared_tensor / Orchestrator.alloc (Python).
     //
@@ -123,9 +123,7 @@ public:
     /**
      * Publish every diagnostic run a next-level worker has closed.
      *
-     * Serialized against the other control commands by that endpoint's mailbox
-     * mutex, like every command here. The caller is responsible for issuing it
-     * only when no run of its own is outstanding.
+     * Issue this endpoint control command after the caller's outstanding runs finish.
      */
     DfxFlushReport flush_diagnostics(int worker_id, double timeout_s);
 

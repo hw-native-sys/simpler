@@ -192,7 +192,7 @@ TEST(PendingQueue, SuccessorIsPreparableWhileThePredecessorStillExecutes) {
 // Both dispatch shapes read `TaskSlotState::pipeline_lease` before choosing
 // TASK_READY or PREPARE_READY, so a run built without a lease must have its
 // already-registered slots restamped when it acquires one. A zero generation
-// here is exactly what `LocalMailboxEndpoint::submit_progress` rejects.
+// here is exactly what `MPI endpoint submission` rejects.
 TEST(PendingQueue, BothDispatchIdentitiesResolveAfterALeaselessBuild) {
     PendingQueueHarness h(/*depth=*/2, /*pending_depth=*/4);
 

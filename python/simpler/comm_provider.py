@@ -18,6 +18,7 @@ from __future__ import annotations
 import ctypes
 import errno
 import logging
+import os
 import uuid
 from dataclasses import dataclass
 from enum import Enum, IntEnum
@@ -292,11 +293,14 @@ def _posix_token_from_descriptor(descriptor: BufferDescriptor) -> str:
 
 
 def _posix_object_size(token: str) -> int:
-    shm = SharedMemory(name=_posix_shm_create_name(token), create=False)
+    import _posixshmem  # noqa: PLC0415
+
+    # A rank inspecting another rank's storage must not register ownership with its resource tracker.
+    fd = _posixshmem.shm_open("/" + _posix_shm_create_name(token), os.O_RDONLY, mode=0o600)
     try:
-        return int(shm.size)
+        return os.fstat(fd).st_size
     finally:
-        shm.close()
+        os.close(fd)
 
 
 def _vmm_shareable_facts(descriptor: BufferDescriptor) -> tuple[int, int, int]:

@@ -8,14 +8,14 @@
 # -----------------------------------------------------------------------------------------------------------
 """A node hook retires invocation state only after the real command loop drains."""
 
-import socket
 import struct
 from types import SimpleNamespace
 from typing import cast
 
 import pytest
 from simpler import remote_l3_session
-from simpler.remote_l3_protocol import Frame, FrameHeader, FrameType, decode_frame
+from simpler.mpi_direct_runtime import _ExecutorFrameChannel
+from simpler.remote_l3_protocol import Frame, FrameHeader, FrameType, RemoteTaskArgsWire
 from simpler.task_interface import CallConfig, TaskArgs
 from simpler.worker import Worker
 
@@ -34,13 +34,18 @@ def test_task_completed_runs_after_drain_before_completion(monkeypatch, failure)
     replies = []
 
     class Connection:
-        def sendall(self, data):
-            reply = decode_frame(data)
+        def receive_frame(self):
+            return next(frames)
+
+        def send_frame(self, header, payload):
+            reply = Frame(header, payload)
             replies.append(reply)
             if reply.header.frame_type == FrameType.COMPLETION:
                 events.append("reply")
 
     class InnerWorker:
+        level = 3
+
         def run(self, fn, args, config):
             events.append("entry")
             fn(None, args, config)
@@ -53,20 +58,19 @@ def test_task_completed_runs_after_drain_before_completion(monkeypatch, failure)
         if failure == "callback":
             raise RuntimeError("retirement failed")
 
-    monkeypatch.setattr(remote_l3_session, "read_frame", lambda conn: next(frames))
     monkeypatch.setattr(
         remote_l3_session,
         "decode_task_payload",
         lambda data: SimpleNamespace(
             callable_digest=digest,
-            args=None,
+            args=RemoteTaskArgsWire((), (), (), b""),
             config=CallConfig(),
         ),
     )
     monkeypatch.setattr(remote_l3_session, "_materialize_task_args", lambda *a, **k: (TaskArgs(), []))
     monkeypatch.setattr(remote_l3_session, "_level_capture_prefix", lambda prefix, worker: prefix)
     remote_l3_session._run_command_loop(
-        cast(socket.socket, Connection()),
+        cast(_ExecutorFrameChannel, Connection()),
         {"session_id": 1, "worker_id": 3},
         cast(Worker, InnerWorker()),
         manifest_dispatch_registry={digest: lambda *args: None},

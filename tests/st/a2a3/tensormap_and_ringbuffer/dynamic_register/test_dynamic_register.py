@@ -7,20 +7,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""End-to-end ST for post-start Worker.register(ChipCallable) at L3.
-
-Exercises the _CTRL_REGISTER IPC path end-to-end: parent stages a
-ChipCallable in shared memory after child startup, broadcasts CTRL_REGISTER to
-every chip child, the child mmaps + prepares, and the resulting
-CallableHandle is indistinguishable from a pre-start preparation when used
-in run().
-
-The UT suite (tests/ut/py/test_worker/test_host_worker.py) already covers
-the facade-level paths (lock guard, capacity overflow, lambda rejection, run
-race detection, shm name generator). This file's job is to prove the
-bytes actually traverse shm to the chip child and prepare succeeds —
-which only a real (sim or device) chip child can confirm.
-"""
+"""Dynamic chip registration, dispatch, capacity and release over local MPI ranks."""
 
 import os
 
@@ -33,7 +20,7 @@ from simpler.worker import Worker
 
 from simpler_setup import TaskArgsBuilder, TensorArg
 from simpler_setup.kernel_compiler import KernelCompiler
-from simpler_setup.scene_test import _build_l3_task_args
+from simpler_setup.scene_test import _build_l3_task_args, _RehostedTaskArgs, scene_level
 
 _RUNTIME = "tensormap_and_ringbuffer"
 _HERE = os.path.dirname(os.path.abspath(__file__))
@@ -103,13 +90,25 @@ def _unique_py_callable(index: int):
     return fn
 
 
+_rank_buffers = []
+
+
+@pytest.fixture(autouse=True)
+def release_rank_buffers():
+    yield
+    while _rank_buffers:
+        _rank_buffers.pop().release()
+
+
 def _make_args(a: float, b: float) -> TaskArgsBuilder:
     size = 128 * 128
-    return TaskArgsBuilder(
-        TensorArg("a", torch.full((size,), a, dtype=torch.float32).share_memory_()),
-        TensorArg("b", torch.full((size,), b, dtype=torch.float32).share_memory_()),
-        TensorArg("f", torch.zeros(size, dtype=torch.float32).share_memory_()),
+    args = TaskArgsBuilder(
+        TensorArg("a", torch.full((size,), a, dtype=torch.float32)),
+        TensorArg("b", torch.full((size,), b, dtype=torch.float32)),
+        TensorArg("f", torch.zeros(size, dtype=torch.float32)),
     )
+    _rank_buffers.append(_RehostedTaskArgs(Worker.current(), args))
+    return args
 
 
 def _golden(a: float, b: float) -> float:
@@ -121,6 +120,7 @@ def _golden(a: float, b: float) -> float:
 @pytest.mark.platforms(["a2a3sim"])
 @pytest.mark.device_count(1)
 @pytest.mark.runtime(_RUNTIME)
+@scene_level(3)
 def test_prepare_new_identity_after_start_then_run(st_platform, st_device_ids):
     """Happy path: prepare one identity pre-start and another post-start.
 
@@ -131,19 +131,9 @@ def test_prepare_new_identity_after_start_then_run(st_platform, st_device_ids):
     chip_callable = _build_vector_callable(st_platform)
     post_callable = _build_vector_callable(st_platform, extra_unused_child=True)
 
-    worker = Worker(
-        level=3,
-        device_ids=[int(st_device_ids[0])],
-        num_sub_workers=0,
-        platform=st_platform,
-        runtime=_RUNTIME,
-    )
+    worker = Worker.current()
     pre_handle = worker.register(chip_callable)
 
-    # Pre-allocate both runs' tensors BEFORE Worker.init() so the
-    # share_memory_() mappings are inherited by the forked chip child.
-    # share_memory_ regions created after fork in the parent are not visible
-    # to the chip child, so dispatch on those would segfault.
     a, b = 2.0, 3.0
     expected = _golden(a, b)
     args_pre = _make_args(a, b)
@@ -152,49 +142,39 @@ def test_prepare_new_identity_after_start_then_run(st_platform, st_device_ids):
     chip_args_post, output_names_post = _build_l3_task_args(args_post, _ORCH_SIG, worker)
     assert output_names_pre == ["f"] and output_names_post == ["f"]
 
-    worker.init()
-    try:
-        config = CallConfig()
+    config = CallConfig()
 
-        # 1. Run pre_handle once against the snapshot-prepared chip callable.
-        #    init() already forked the chip children and prepared the startup
-        #    snapshot, so they are in _run_chip_main_loop — the only state in
-        #    which the CTRL_REGISTER broadcast in step 2 can be ACKed.
-        def orch_pre(o, _args, _cfg):
-            o.submit_next_level(pre_handle, chip_args_pre, config, worker=0)
+    # Establish a successful dispatch before introducing a distinct identity.
+    def orch_pre(o, _args, _cfg):
+        o.submit_next_level(pre_handle, chip_args_pre, config, worker=0)
 
-        worker.run(orch_pre)
-        got_pre = args_pre.f
-        assert torch.allclose(got_pre, torch.full_like(got_pre, expected), rtol=1e-5, atol=1e-5), (
-            f"pre_handle={pre_handle.hashid}: expected {expected}, got {got_pre[:4].tolist()}..."
-        )
+    worker.run(orch_pre)
+    got_pre = args_pre.f
+    assert torch.allclose(got_pre, torch.full_like(got_pre, expected), rtol=1e-5, atol=1e-5), (
+        f"pre_handle={pre_handle.hashid}: expected {expected}, got {got_pre[:4].tolist()}..."
+    )
 
-        # 2. Now do the post-start dynamic prepare. The parent stages bytes
-        #    in shm and broadcasts CTRL_REGISTER; the child mmaps and calls
-        #    prepare_callable_from_blob. post_handle is unknown to the
-        #    CoW-inherited registry on the child side — only the IPC path
-        #    can deliver it.
-        post_handle = worker.register(post_callable)
-        assert post_handle.hashid != pre_handle.hashid
+    # Send the new identity to the already executing ranks.
+    post_handle = worker.register(post_callable)
+    assert post_handle.hashid != pre_handle.hashid
 
-        # 3. Run with post_handle. If CTRL_REGISTER delivered correctly, the
-        #    child has the identity prepared; otherwise dispatch will fail.
-        def orch_post(o, _args, _cfg):
-            o.submit_next_level(post_handle, chip_args_post, config, worker=0)
+    # 3. Run with post_handle. If CTRL_REGISTER delivered correctly, the
+    #    child has the identity prepared; otherwise dispatch will fail.
+    def orch_post(o, _args, _cfg):
+        o.submit_next_level(post_handle, chip_args_post, config, worker=0)
 
-        worker.run(orch_post)
-        got_post = args_post.f
-        assert torch.allclose(got_post, torch.full_like(got_post, expected), rtol=1e-5, atol=1e-5), (
-            f"post_handle={post_handle.hashid}: expected {expected}, got {got_post[:4].tolist()}..."
-        )
-    finally:
-        worker.close()
+    worker.run(orch_post)
+    got_post = args_post.f
+    assert torch.allclose(got_post, torch.full_like(got_post, expected), rtol=1e-5, atol=1e-5), (
+        f"post_handle={post_handle.hashid}: expected {expected}, got {got_post[:4].tolist()}..."
+    )
 
 
 @pytest.mark.platforms(["a2a3sim"])
 @pytest.mark.manual(["a2a3sim"])
 @pytest.mark.device_count(2)
 @pytest.mark.runtime(_RUNTIME)
+@scene_level(3)
 def test_prepare_new_identity_after_start_parallel_broadcast(st_platform, st_device_ids):
     """Two chip children, post-start prepare broadcasts to both in parallel.
 
@@ -206,13 +186,7 @@ def test_prepare_new_identity_after_start_parallel_broadcast(st_platform, st_dev
     chip_callable = _build_vector_callable(st_platform)
     post_callable = _build_vector_callable(st_platform, extra_unused_child=True)
     device_ids = [int(d) for d in st_device_ids[:2]]
-    worker = Worker(
-        level=3,
-        device_ids=device_ids,
-        num_sub_workers=0,
-        platform=st_platform,
-        runtime=_RUNTIME,
-    )
+    worker = Worker.current()
     pre_handle = worker.register(chip_callable)
     a, b = 2.0, 3.0
     expected = _golden(a, b)
@@ -224,33 +198,31 @@ def test_prepare_new_identity_after_start_parallel_broadcast(st_platform, st_dev
     chip_args_pre, _ = _build_l3_task_args(args_pre, _ORCH_SIG, worker)
     chip_args_post = [_build_l3_task_args(args, _ORCH_SIG, worker)[0] for args in args_post]
 
-    worker.init()
-    try:
-        config = CallConfig()
+    config = CallConfig()
 
-        def orch_pre(o, _a, _c):
-            o.submit_next_level(pre_handle, chip_args_pre, config, worker=0)
+    def orch_pre(o, _a, _c):
+        o.submit_next_level(pre_handle, chip_args_pre, config, worker=0)
 
-        worker.run(orch_pre)
-        assert torch.allclose(args_pre.f, torch.full_like(args_pre.f, expected), rtol=1e-5, atol=1e-5)
+    worker.run(orch_pre)
+    assert torch.allclose(args_pre.f, torch.full_like(args_pre.f, expected), rtol=1e-5, atol=1e-5)
 
-        # Now broadcast CTRL_REGISTER to BOTH chip mailboxes in parallel.
-        post_handle = worker.register(post_callable)
+    # Now broadcast CTRL_REGISTER to BOTH chip mailboxes in parallel.
+    post_handle = worker.register(post_callable)
 
-        def orch_post(o, _a, _c):
-            o.submit_next_level_group(post_handle, chip_args_post, config, workers=[0, 1])
+    def orch_post(o, _a, _c):
+        o.submit_next_level_group(post_handle, chip_args_post, config, workers=[0, 1])
 
-        worker.run(orch_post)
-        for args in args_post:
-            assert torch.allclose(args.f, torch.full_like(args.f, expected), rtol=1e-5, atol=1e-5)
-    finally:
-        worker.close()
+    worker.run(orch_post)
+    for args in args_post:
+        assert torch.allclose(args.f, torch.full_like(args.f, expected), rtol=1e-5, atol=1e-5)
 
 
 @pytest.mark.platforms(["a2a3sim"])
 @pytest.mark.manual(["a2a3sim"])
 @pytest.mark.device_count(1)
 @pytest.mark.runtime(_RUNTIME)
+@scene_level(3)
+@pytest.mark.mpi_worker(sub_workers=1)
 def test_prepare_capacity_overflow_post_start(st_platform, st_device_ids):
     """Saturate callable capacity pre-start, then verify post-start prepare hits
     the same ``MAX_REGISTERED_CALLABLE_IDS`` ceiling for a new hashid.
@@ -260,16 +232,7 @@ def test_prepare_capacity_overflow_post_start(st_platform, st_device_ids):
     protocol-aware so the operator sees the same diagnostic in both paths).
     """
     chip_callable = _build_vector_callable(st_platform)
-    worker = Worker(
-        level=3,
-        device_ids=[int(st_device_ids[0])],
-        # A sub worker gives the LOCAL_PYTHON fillers below a valid resolver, so
-        # they exercise the shared capacity ceiling as eligible registrations
-        # (not inert ones) alongside the chip callable.
-        num_sub_workers=1,
-        platform=st_platform,
-        runtime=_RUNTIME,
-    )
+    worker = Worker.current()
     # Fill the registry pre-start with distinct sub fn identities (cheap, no
     # device cost).
     for i in range(MAX_REGISTERED_CALLABLE_IDS - 1):
@@ -280,28 +243,25 @@ def test_prepare_capacity_overflow_post_start(st_platform, st_device_ids):
     args_pre = _make_args(a, b)
     chip_args_pre, _ = _build_l3_task_args(args_pre, _ORCH_SIG, worker)
 
-    worker.init()
-    try:
-        config = CallConfig()
+    config = CallConfig()
 
-        def orch_pre(o, _a, _c):
-            o.submit_next_level(chip_handle, chip_args_pre, config, worker=0)
+    def orch_pre(o, _a, _c):
+        o.submit_next_level(chip_handle, chip_args_pre, config, worker=0)
 
-        worker.run(orch_pre)
+    worker.run(orch_pre)
 
-        # The very next dynamic prepare of a new identity hits the capacity
-        # ceiling. Re-preparing ``chip_callable`` itself would only create
-        # another handle to the existing identity.
-        with pytest.raises(RuntimeError, match="MAX_REGISTERED_CALLABLE_IDS"):
-            worker.register(_build_vector_callable(st_platform, extra_unused_child=True))
-    finally:
-        worker.close()
+    # The very next dynamic prepare of a new identity hits the capacity
+    # ceiling. Re-preparing ``chip_callable`` itself would only create
+    # another handle to the existing identity.
+    with pytest.raises(RuntimeError, match="MAX_REGISTERED_CALLABLE_IDS"):
+        worker.register(_build_vector_callable(st_platform, extra_unused_child=True))
 
 
 @pytest.mark.platforms(["a2a3sim"])
 @pytest.mark.manual(["a2a3sim"])
 @pytest.mark.device_count(1)
 @pytest.mark.runtime(_RUNTIME)
+@scene_level(3)
 def test_duplicate_prepare_same_hashid_survives_one_unregister(st_platform, st_device_ids):
     """prepare same hashid twice, unregister one handle, run the other.
 
@@ -311,13 +271,7 @@ def test_duplicate_prepare_same_hashid_survives_one_unregister(st_platform, st_d
     handle; the remaining handle must still dispatch successfully.
     """
     chip_callable = _build_vector_callable(st_platform)
-    worker = Worker(
-        level=3,
-        device_ids=[int(st_device_ids[0])],
-        num_sub_workers=0,
-        platform=st_platform,
-        runtime=_RUNTIME,
-    )
+    worker = Worker.current()
     pre_handle = worker.register(chip_callable)
 
     a, b = 2.0, 3.0
@@ -329,49 +283,46 @@ def test_duplicate_prepare_same_hashid_survives_one_unregister(st_platform, st_d
     chip_args_one, _ = _build_l3_task_args(args_one, _ORCH_SIG, worker)
     chip_args_two, _ = _build_l3_task_args(args_two, _ORCH_SIG, worker)
 
-    worker.init()
-    try:
-        config = CallConfig()
+    config = CallConfig()
 
-        # 1. Trigger fork via pre_handle to put the chip child into the main loop.
-        def orch_one(o, _args, _cfg):
-            o.submit_next_level(pre_handle, chip_args_one, config, worker=0)
+    # 1. Trigger fork via pre_handle to put the chip child into the main loop.
+    def orch_one(o, _args, _cfg):
+        o.submit_next_level(pre_handle, chip_args_one, config, worker=0)
 
-        worker.run(orch_one)
-        assert torch.allclose(args_one.f, torch.full_like(args_one.f, expected), rtol=1e-5, atol=1e-5)
+    worker.run(orch_one)
+    assert torch.allclose(args_one.f, torch.full_like(args_one.f, expected), rtol=1e-5, atol=1e-5)
 
-        # 2. Prepare the same callable after start. This returns another
-        # public handle for the same hashid, not a new identity.
-        duplicate_handle = worker.register(chip_callable)
-        assert duplicate_handle.hashid == pre_handle.hashid
-        assert duplicate_handle.digest == pre_handle.digest
-        assert duplicate_handle._handle_id != pre_handle._handle_id
+    # 2. Prepare the same callable after start. This returns another
+    # public handle for the same hashid, not a new identity.
+    duplicate_handle = worker.register(chip_callable)
+    assert duplicate_handle.hashid == pre_handle.hashid
+    assert duplicate_handle.digest == pre_handle.digest
+    assert duplicate_handle._handle_id != pre_handle._handle_id
 
-        # 3. Drop the first handle. The child must keep the prepared identity
-        # alive for duplicate_handle.
-        worker.unregister(pre_handle)
+    # 3. Drop the first handle. The child must keep the prepared identity
+    # alive for duplicate_handle.
+    worker.unregister(pre_handle)
 
-        with pytest.raises(KeyError, match="not live"):
-            worker.run(lambda o, _args, _cfg: o.submit_next_level(pre_handle, chip_args_one, config, worker=0))
+    with pytest.raises(KeyError, match="not live"):
+        worker.run(lambda o, _args, _cfg: o.submit_next_level(pre_handle, chip_args_one, config, worker=0))
 
-        def orch_two(o, _args, _cfg):
-            o.submit_next_level(duplicate_handle, chip_args_two, config, worker=0)
+    def orch_two(o, _args, _cfg):
+        o.submit_next_level(duplicate_handle, chip_args_two, config, worker=0)
 
-        worker.run(orch_two)
-        assert torch.allclose(args_two.f, torch.full_like(args_two.f, expected), rtol=1e-5, atol=1e-5)
+    worker.run(orch_two)
+    assert torch.allclose(args_two.f, torch.full_like(args_two.f, expected), rtol=1e-5, atol=1e-5)
 
-        # 4. Dropping the final handle invalidates it through the public API.
-        worker.unregister(duplicate_handle)
-        with pytest.raises(KeyError, match="not live"):
-            worker.run(lambda o, _args, _cfg: o.submit_next_level(duplicate_handle, chip_args_two, config, worker=0))
-    finally:
-        worker.close()
+    # 4. Dropping the final handle invalidates it through the public API.
+    worker.unregister(duplicate_handle)
+    with pytest.raises(KeyError, match="not live"):
+        worker.run(lambda o, _args, _cfg: o.submit_next_level(duplicate_handle, chip_args_two, config, worker=0))
 
 
 @pytest.mark.platforms(["a2a3sim"])
 @pytest.mark.manual(["a2a3sim"])
 @pytest.mark.device_count(1)
 @pytest.mark.runtime(_RUNTIME)
+@scene_level(3)
 def test_unregister_last_handle_allows_reprepare_same_hashid(st_platform, st_device_ids):
     """prepare → run → unregister final handle → prepare same identity again.
 
@@ -381,13 +332,7 @@ def test_unregister_last_handle_allows_reprepare_same_hashid(st_platform, st_dev
     """
     chip_callable = _build_vector_callable(st_platform)
     post_callable = _build_vector_callable(st_platform, extra_unused_child=True)
-    worker = Worker(
-        level=3,
-        device_ids=[int(st_device_ids[0])],
-        num_sub_workers=0,
-        platform=st_platform,
-        runtime=_RUNTIME,
-    )
+    worker = Worker.current()
     pre_handle = worker.register(chip_callable)
 
     a, b = 2.0, 3.0
@@ -399,41 +344,37 @@ def test_unregister_last_handle_allows_reprepare_same_hashid(st_platform, st_dev
     chip_args_two, _ = _build_l3_task_args(args_two, _ORCH_SIG, worker)
     chip_args_three, _ = _build_l3_task_args(args_three, _ORCH_SIG, worker)
 
-    worker.init()
-    try:
-        config = CallConfig()
+    config = CallConfig()
 
-        def orch_one(o, _args, _cfg):
-            o.submit_next_level(pre_handle, chip_args_one, config, worker=0)
+    def orch_one(o, _args, _cfg):
+        o.submit_next_level(pre_handle, chip_args_one, config, worker=0)
 
-        worker.run(orch_one)
-        assert torch.allclose(args_one.f, torch.full_like(args_one.f, expected), rtol=1e-5, atol=1e-5)
+    worker.run(orch_one)
+    assert torch.allclose(args_one.f, torch.full_like(args_one.f, expected), rtol=1e-5, atol=1e-5)
 
-        dyn_handle = worker.register(post_callable)
+    dyn_handle = worker.register(post_callable)
 
-        def orch_two(o, _args, _cfg):
-            o.submit_next_level(dyn_handle, chip_args_two, config, worker=0)
+    def orch_two(o, _args, _cfg):
+        o.submit_next_level(dyn_handle, chip_args_two, config, worker=0)
 
-        worker.run(orch_two)
-        assert torch.allclose(args_two.f, torch.full_like(args_two.f, expected), rtol=1e-5, atol=1e-5)
+    worker.run(orch_two)
+    assert torch.allclose(args_two.f, torch.full_like(args_two.f, expected), rtol=1e-5, atol=1e-5)
 
-        worker.unregister(dyn_handle)
-        with pytest.raises(KeyError, match="not live"):
-            worker.run(lambda o, _args, _cfg: o.submit_next_level(dyn_handle, chip_args_two, config, worker=0))
+    worker.unregister(dyn_handle)
+    with pytest.raises(KeyError, match="not live"):
+        worker.run(lambda o, _args, _cfg: o.submit_next_level(dyn_handle, chip_args_two, config, worker=0))
 
-        # Re-prepare the same hashid after its final handle was dropped.
-        again_handle = worker.register(post_callable)
-        assert again_handle.hashid == dyn_handle.hashid
-        assert again_handle.digest == dyn_handle.digest
-        assert again_handle._handle_id != dyn_handle._handle_id
+    # Re-prepare the same hashid after its final handle was dropped.
+    again_handle = worker.register(post_callable)
+    assert again_handle.hashid == dyn_handle.hashid
+    assert again_handle.digest == dyn_handle.digest
+    assert again_handle._handle_id != dyn_handle._handle_id
 
-        def orch_three(o, _args, _cfg):
-            o.submit_next_level(again_handle, chip_args_three, config, worker=0)
+    def orch_three(o, _args, _cfg):
+        o.submit_next_level(again_handle, chip_args_three, config, worker=0)
 
-        worker.run(orch_three)
-        assert torch.allclose(args_three.f, torch.full_like(args_three.f, expected), rtol=1e-5, atol=1e-5)
-    finally:
-        worker.close()
+    worker.run(orch_three)
+    assert torch.allclose(args_three.f, torch.full_like(args_three.f, expected), rtol=1e-5, atol=1e-5)
 
 
 if __name__ == "__main__":

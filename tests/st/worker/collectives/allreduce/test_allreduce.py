@@ -15,17 +15,19 @@ that causes golden-mismatch failures on sequential worker.run() calls.
 """
 
 import json
-import os
 import re
-from multiprocessing.shared_memory import SharedMemory
+import sys
 from pathlib import Path
 
 import pytest
 import torch
+from simpler.mpi_direct_supervisor import run_supervisor
+from simpler.mpi_direct_topology import MpiDirectTopology
 from simpler.task_interface import ArgDirection as D
 from simpler.worker import Worker
 
 from simpler_setup import SceneTestCase, scene_test
+from simpler_setup.tools.mpi_chip_evidence import local_chip_pids
 
 from .._helpers import (
     CollectiveReduceOp,
@@ -521,13 +523,12 @@ def _assert_rejected_domain_error(error, platform, rank_logs):
         assert re.search(r"reduce_op=1 unsupported|failed with code -5\b", error), error
         return
     match = re.search(
-        r"chip_process dev=(\d+): chip run: RuntimeError: chip run lane is poisoned: "
+        r"chip run lane is poisoned: "
         r"finalize_native_run failed with code 507018 "
         r"\(run_id=\d+ slot=\d+ generation=\d+ dispatch_id=\d+ run_epoch=\d+\)",
         error,
     )
     assert match is not None, error
-    assert int(match[1]) in rank_logs, error
     assert len(rank_logs) == 2
     for record in rank_logs.values():
         assert record["source"].name == f"host.{record['pid']}.log"
@@ -540,22 +541,55 @@ def _assert_rejected_domain_error(error, platform, rank_logs):
         ), f"missing controlled INVALID_ARGS classification in {record['path']}"
 
 
+def _rejected_domain_rank_pytest():
+    result_path, *pytest_args = sys.argv[1:]
+    result = pytest.main(pytest_args)
+    Path(result_path).write_text(str(int(result)))
+    return int(result)
+
+
+def _assert_rejected_domain_job(platform, devices, request):
+    topology = MpiDirectTopology.local(platform, "tensormap_and_ringbuffer", device_ids=devices)
+    receipt = request.getfixturevalue("tmp_path") / "rank-pytest-result"
+    reports = {}
+    code = run_supervisor(
+        topology,
+        "tests.st.worker.collectives.allreduce.test_allreduce:_rejected_domain_rank_pytest",
+        controller_entry="app",
+        app_args=(str(receipt), *request.config.invocation_params.args),
+        cleanup_reports=reports,
+    )
+    assert receipt.read_text() == "0", "the collective error assertions inside rank 0 failed"
+    assert code != 0
+    assert set(reports) == set(range(topology.world_size))
+    for rank, report in reports.items():
+        assert report.sequence == 2 and report.cleanup == "failed", report
+        if rank == 0:
+            assert report.role == "L3" and report.command == "not_observed", report
+            causes = ("window reclamation is unconfirmed",)
+        else:
+            assert report.role == "L2" and report.command == "observed", report
+            native_error = -5 if platform.endswith("sim") else 507018
+            causes = (
+                "communication resource reclamation is unconfirmed",
+                f"chip run lane is poisoned: finalize_native_run failed with code {native_error} ",
+            )
+        assert len(report.failures) == 1 and any(cause in report.failures[0] for cause in causes), report
+
+
 def _run_rejected_domain_case(case, platform, device_ids, request, monkeypatch):
     from _task_interface import _host_log_directory  # noqa: PLC0415  # pyright: ignore[reportMissingImports]
 
+    if not Worker._in_mpi_application():
+        _assert_rejected_domain_job(platform, device_ids, request)
+        return
     request.getfixturevalue("drain_host_log")
     directory = _host_log_directory()
     assert directory
     log_directory = Path(directory)
     output = request.getfixturevalue("tmp_path") / "collective-rejection"
     rank_logs, captured_logs, primary_error = {}, {}, None
-    worker = Worker(
-        level=3,
-        platform=platform,
-        runtime=case._st_runtime,
-        device_ids=device_ids,
-        num_sub_workers=0,
-    )
+    worker = Worker.current()
     domains, release_calls = [], []
     allocate = worker._allocate_domain
     release = worker._release_domain_claimed
@@ -576,11 +610,11 @@ def _run_rejected_domain_case(case, platform, device_ids, request, monkeypatch):
         handles = {name: value if name.endswith("_sig") else worker.register(value) for name, value in compiled.items()}
         monkeypatch.setattr(type(case), "_st_chip_handles", handles, raising=False)
         worker._st_device_id = device_ids[0]
-        worker.init()
-        pids = (*worker._chip_pids, *worker._sub_pids, *worker._next_level_pids)
-        mailboxes = tuple(shm.name for shm in (*worker._chip_shms, *worker._next_level_shms))
-        assert len(worker._chip_pids) == len(device_ids) == 2
-        for device, pid in zip(device_ids, worker._chip_pids, strict=True):
+        pids = local_chip_pids(worker)
+        session = worker._mpi_direct_session
+        assert session.active and not session.retired
+        assert len(set(pids)) == len(device_ids) == 2
+        for device, pid in zip(device_ids, pids, strict=True):
             source = log_directory / f"host.{pid}.log"
             rank_logs[device] = (pid, source, source.stat().st_size if source.exists() else 0)
         with pytest.raises(RuntimeError) as failure:
@@ -599,13 +633,7 @@ def _run_rejected_domain_case(case, platform, device_ids, request, monkeypatch):
                 ("domain-retirement", f"True:{domain.allocation_id}")
             ]
             assert worker._worker is None
-            assert not worker._chip_pids and not worker._sub_pids and not worker._next_level_pids
-            for pid in pids:
-                with pytest.raises(ChildProcessError):
-                    os.waitpid(pid, os.WNOHANG)
-            for name in mailboxes:
-                with pytest.raises(FileNotFoundError):
-                    SharedMemory(name=name)
+            assert session.retired and not session.active
         assert release_calls == [domain]
     finally:
         try:
@@ -623,6 +651,7 @@ def _run_rejected_domain_case(case, platform, device_ids, request, monkeypatch):
 
 @pytest.mark.device_count(2)
 @scene_test(level=3, runtime="tensormap_and_ringbuffer")
+@pytest.mark.mpi_owns_launcher
 class TestAllreduceBidirectionalRingRejectNonSum(SceneTestCase):
     """Negative test: bidirectional_ring rejects a non-Sum reduce_op via rt_report_fatal."""
 
@@ -650,6 +679,7 @@ class TestAllreduceBidirectionalRingRejectNonSum(SceneTestCase):
 
 @pytest.mark.device_count(2)
 @scene_test(level=3, runtime="tensormap_and_ringbuffer")
+@pytest.mark.mpi_owns_launcher
 class TestAllreduceIbingRejectNonSum(SceneTestCase):
     """Negative test: ibing rejects a non-Sum reduce_op via rt_report_fatal."""
 

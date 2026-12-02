@@ -23,13 +23,15 @@ import json
 import logging
 import os
 import re
+import shlex
+import shutil
 import signal
 import subprocess
 import sys
 import tempfile
 import time
 import typing
-from contextlib import ExitStack, contextmanager
+from contextlib import contextmanager
 from pathlib import Path
 
 # Make simpler's TIMING and NUL levels acceptable to pytest's `--log-level` validator.
@@ -128,10 +130,9 @@ _device_pool: DevicePool | None = None
 
 
 class Network1Peer(typing.NamedTuple):
-    endpoint: str
+    host: str
     remote_device_ids: tuple[int, ...]
     session_timeout_s: float
-    session_listen_host: str
 
 
 @pytest.fixture
@@ -292,6 +293,7 @@ def pytest_addoption(parser):
         default=False,
         help=argparse.SUPPRESS,
     )
+    parser.addoption("--pooled-l2", action="store_true", help=argparse.SUPPRESS)
     parser.addoption(
         "--level",
         action="store",
@@ -640,11 +642,16 @@ def _validate_level_filters(config) -> None:
 def _configure_ascend_logs(config) -> None:
     """Keep A5 process/device logs with the JUnit artifacts, including child processes."""
     report = getattr(config, "_environment_xmlpath", config.getoption("xmlpath", default=None))
-    if config.getoption("--platform", default=None) != "a5" or not report:
+    if config.getoption("--platform", default=None) != "a5":
         return
     if os.environ.get("ASCEND_PROCESS_LOG_PATH"):
         return
-    log_dir = Path(report).resolve().parent / "ascend"
+    if report:
+        log_dir = Path(report).resolve().parent / "ascend"
+    else:
+        temporary = tempfile.TemporaryDirectory(prefix="simpler-a5-logs-")
+        config.add_cleanup(temporary.cleanup)
+        log_dir = Path(temporary.name)
     log_dir.mkdir(parents=True, exist_ok=True)
     patch = pytest.MonkeyPatch()
     patch.setenv("ASCEND_PROCESS_LOG_PATH", str(log_dir))
@@ -654,6 +661,10 @@ def _configure_ascend_logs(config) -> None:
 @pytest.hookimpl(tryfirst=True)
 def pytest_configure(config):
     """Register custom markers and apply global config."""
+    config.addinivalue_line("markers", "mpi_owns_launcher: the test verifies the outcome of its own MPI job")
+    config.addinivalue_line(
+        "markers", "mpi_worker(**options): local MPI L3 sub-worker count and run admission settings"
+    )
     config.addinivalue_line("markers", "platforms(list): supported execution platforms")
     config.addinivalue_line("markers", "ut_arches(*arches): architectures a Python unit test covers")
     config.addinivalue_line("markers", "requires_hardware: test needs a real Ascend device")
@@ -759,7 +770,10 @@ def pytest_configure(config):
     # exactly one device. L2 Worker is session-scoped inside xdist children, so
     # all tests on this worker share one ChipWorker init().
     worker_id = os.environ.get("PYTEST_XDIST_WORKER")
-    if worker_id and worker_id.startswith("gw"):
+    mpi_device = os.environ.get("SIMPLER_PYTEST_MPI_DEVICE")
+    if worker_id and mpi_device is not None:
+        config.option.device = mpi_device
+    elif worker_id and worker_id.startswith("gw"):
         try:
             idx = int(worker_id[2:])
         except ValueError:
@@ -861,6 +875,10 @@ def pytest_collection_modifyitems(session, config, items):  # noqa: PLR0912
                 deselected.append(item)
                 continue
             keep.append(item)
+            continue
+
+        if config.getoption("--pooled-l2", default=False):
+            deselected.append(item)
             continue
 
         # Standalone pytest test (resource functions and ordinary tests).
@@ -965,6 +983,7 @@ class _ResourceJob(typing.NamedTuple):
     # ``--runtime``.
     runtime: str | None
     device_count: int
+    worker_flags: tuple[str, ...] = ()
 
 
 def _collect_st_runtimes(items, level=None):
@@ -979,6 +998,38 @@ def _collect_st_runtimes(items, level=None):
         if rt and (level is None or lvl == level):
             runtimes.add(rt)
     return sorted(runtimes)
+
+
+def _l3_worker_flags(cls, cases):
+    from simpler_setup.scene_test import _class_wants_sdma, _scene_admission_kwargs  # noqa: PLC0415
+
+    flags = ["--sub-workers", str(max(case.get("config", {}).get("num_sub_workers", 0) for case in cases))]
+    if getattr(cls, "_st_collect_across_runs", False):
+        flags.append("--collect-across-runs")
+    if _class_wants_sdma(cls):
+        flags.append("--enable-sdma")
+    for key, value in _scene_admission_kwargs(cls, cases).items():
+        flags.extend(("--" + key.replace("_", "-"), str(value)))
+    return tuple(flags)
+
+
+def _standalone_worker_launch(item, device_count):
+    """Select the MPI placement owned by the dispatcher for a standalone pytest item."""
+    if item.get_closest_marker("mpi_owns_launcher"):
+        return "standalone", ()
+    level = _item_scene_level(item)
+    if level == SceneTestLevel.NODE:
+        flags = []
+        placement = item.get_closest_marker("mpi_worker")
+        if placement:
+            for key, value in placement.kwargs.items():
+                flags.extend(("--" + key.replace("_", "-"), str(value)))
+        if item.get_closest_marker("sdma"):
+            flags.append("--enable-sdma")
+        return "l3", tuple(flags)
+    if level == SceneTestLevel.CHIP and device_count == 1:
+        return "l2", ()
+    return "standalone", ()
 
 
 def _collect_resource_jobs(items, platform, manual_mode="exclude"):
@@ -1014,17 +1065,22 @@ def _collect_resource_jobs(items, platform, manual_mode="exclude"):
         if not rt:
             continue
         max_dev = 1
-        saw_case = False
+        selected_cases = []
         for case in getattr(cls, "CASES", []):
             if platform and platform not in case.get("platforms", []):
                 continue
             if not _manual_mode_matches(is_manual_scene_case(item, case, platform), manual_mode):
                 continue
-            saw_case = True
+            selected_cases.append(case)
             max_dev = max(max_dev, int(case.get("config", {}).get("device_count", 1)))
-        if saw_case:
+        if selected_cases:
             l3_by_nodeid[item.nodeid] = _ResourceJob(
-                kind="l3", nodeid=item.nodeid, label=cls.__name__, runtime=rt, device_count=max_dev
+                kind="standalone" if item.get_closest_marker("mpi_owns_launcher") else "l3",
+                nodeid=item.nodeid,
+                label=cls.__name__,
+                runtime=rt,
+                device_count=max_dev,
+                worker_flags=_l3_worker_flags(cls, selected_cases),
             )
     jobs.extend(l3_by_nodeid.values())
 
@@ -1046,8 +1102,10 @@ def _collect_resource_jobs(items, platform, manual_mode="exclude"):
         if platforms_marker and platform and platform not in platforms_marker.args[0]:
             continue
         dev_count = int(dev_marker.args[0]) if dev_marker.args else 1
+        kind, flags = _standalone_worker_launch(item, dev_count)
         standalone_by_nodeid[item.nodeid] = _ResourceJob(
-            kind="standalone",
+            kind=kind,
+            worker_flags=flags,
             nodeid=item.nodeid,
             label=item.name,
             runtime=runtime,
@@ -1167,6 +1225,25 @@ def _resource_child_command(spec, device_ids, platform, manual_mode, cfg):
         command.extend(["--case", str(selector)])
     command.extend(_resource_child_diagnostic_argv(cfg))
     command.extend(_test_environments.child_receipt_argv(cfg, [spec.nodeid]))
+    if spec.kind == "l3" and platform:
+        return [
+            sys.executable,
+            "-m",
+            "simpler.mpi_direct_supervisor",
+            "--platform",
+            platform,
+            "--runtime",
+            spec.runtime,
+            "--local-devices",
+            *(str(device) for device in device_ids),
+            *spec.worker_flags,
+            "--app",
+            "pytest:console_main",
+            "--",
+            *command[3:],
+        ]
+    if spec.kind == "l2" and platform:
+        return _l2_mpi_pytest_command(command, platform, device_ids[0])
     return command
 
 
@@ -1200,6 +1277,48 @@ def _invocation_has_option(cfg, options):
         if text in options or any(text.startswith(f"{option}=") for option in options):
             return True
     return False
+
+
+def _l2_mpi_pytest_command(command, platform, device_id):
+    """Execute pytest and its pooled Workers on the assigned standalone L2 rank."""
+    return [
+        sys.executable,
+        "-m",
+        "simpler.mpi_direct_supervisor",
+        "--platform",
+        platform,
+        "--local-device",
+        str(device_id),
+        "--app",
+        "pytest:console_main",
+        "--",
+        "--device",
+        str(device_id),
+        *_strip_value_options(command[3:], {"--device"}),
+    ]
+
+
+@pytest.hookimpl(optionalhook=True)
+def pytest_xdist_setupnodes(config, specs):
+    """Place each chip test process in its own singleton MPI job and device slot."""
+    platform = config.getoption("--platform")
+    if not platform or config.getoption("--level") != 2:
+        return
+    devices = _parse_device_range(config.getoption("--device"))
+    if len(specs) > len(devices):
+        raise pytest.UsageError("L2 pytest workers exceed the supplied device count")
+    for spec, device in zip(specs, devices, strict=False):
+        if not spec.popen or spec.via:
+            raise pytest.UsageError("L2 MPI test distribution requires local pytest-xdist workers")
+        spec.python = shlex.join(
+            [
+                *(shlex.split(spec.python) if spec.python else [sys.executable]),
+                "-m",
+                "simpler_setup.pytest_mpi_worker",
+                platform,
+                str(device),
+            ]
+        )
 
 
 def _l2_xdist_options(cfg, max_parallel: int):
@@ -1492,7 +1611,7 @@ def _dispatch_test_phases(session, resource_specs):  # noqa: PLR0912, PLR0915
             flush=True,
         )
     for rt in l2_runtimes:
-        cmd = base_args + ["--resource-child", "--runtime", rt, "--level", "2"]
+        cmd = base_args + ["--resource-child", "--pooled-l2", "--runtime", rt, "--level", "2"]
         members = (
             [
                 item.nodeid
@@ -1507,6 +1626,8 @@ def _dispatch_test_phases(session, resource_specs):  # noqa: PLR0912, PLR0915
         cmd += receipt_args
         if xdist_active:
             cmd += xdist_options
+        elif platform:
+            cmd = _l2_mpi_pytest_command(cmd, platform, device_ids[0])
         # Per-runtime sink for the in-process poison guards (issue #1110). Each
         # xdist worker appends the classes it poison-skips; we re-run them in a
         # fresh subprocess after this one exits so they don't silently lose
@@ -1545,7 +1666,10 @@ def _dispatch_test_phases(session, resource_specs):  # noqa: PLR0912, PLR0915
             os.unlink(sink_path)
         except FileNotFoundError:
             pass
-        if deferred and _l2_poison_retry(retry_base, rt, deferred, cwd) != 0:
+        if (
+            deferred
+            and _l2_poison_retry(retry_base, rt, deferred, cwd, platform=platform, device_id=device_ids[0]) != 0
+        ):
             l2_failed = True
             print(f"*** FAIL: L2 {rt} poison-retry — expand group above ***", flush=True)
             if fail_fast:
@@ -1745,7 +1869,8 @@ def pytest_runtestloop(session):
     runtimes_all = _collect_st_runtimes(session.items)
     resource_specs = _collect_resource_jobs(session.items, platform, manual_mode)
     if not resource_specs and len(runtimes_all) <= 1 and not level_filter_explicit:
-        return
+        if not platform or not _collect_st_runtimes(session.items, level=2):
+            return
 
     return _dispatch_test_phases(session, resource_specs)
 
@@ -2011,10 +2136,10 @@ def st_platform(request):
 
 @pytest.fixture(scope="session")
 def st_network1_peer():
-    """Network1 endpoint and remote device pool from the network1 runner environment."""
-    endpoint = os.environ.get("NETWORK1_REMOTE_ENDPOINT", "")
-    if not endpoint:
-        pytest.skip("NETWORK1_REMOTE_ENDPOINT is required for network1 tests")
+    """MPI peer host and device pool from the Network1 runner environment."""
+    host = os.environ.get("NETWORK1_REMOTE_HOST", "")
+    if not host:
+        pytest.skip("NETWORK1_REMOTE_HOST is required for network1 tests")
     remote_devices = os.environ.get("NETWORK1_REMOTE_DEVICES", "")
     if not remote_devices:
         pytest.skip("NETWORK1_REMOTE_DEVICES is required for network1 tests")
@@ -2022,12 +2147,10 @@ def st_network1_peer():
         session_timeout_s = float(os.environ.get("NETWORK1_L3_SESSION_TIMEOUT_S", "120"))
     except ValueError as e:
         pytest.fail(f"NETWORK1_L3_SESSION_TIMEOUT_S must be a float: {e}")
-    # The remote peer connects back to the parent session runner.
     return Network1Peer(
-        endpoint=endpoint,
+        host=host,
         remote_device_ids=tuple(_parse_device_range(remote_devices)),
         session_timeout_s=session_timeout_s,
-        session_listen_host=os.environ.get("NETWORK1_L3_SESSION_LISTEN_HOST", "0.0.0.0"),  # noqa: S104
     )
 
 
@@ -2047,13 +2170,36 @@ def st_network1_remote_device_ids(request, st_network1_peer):
 
 
 @pytest.fixture()
+def st_network1_mpi(st_platform, st_device_ids, st_network1_peer, st_network1_remote_device_ids):
+    """Arguments for a static worker tree using exactly this test's device grants."""
+    launcher = shutil.which("mpirun") or shutil.which("mpiexec")
+    if not launcher:
+        pytest.fail("the network1 launcher requires mpirun or mpiexec")
+    for name in ("NETWORK1_LOCAL_IP", "NETWORK1_MPI_PYTHON"):
+        if not os.environ.get(name):
+            pytest.fail(f"the network1 launcher requires {name}")
+    return {
+        "image_directory": os.environ.get("NETWORK1_IMAGE_DIRECTORY"),
+        "mpirun_path": launcher,
+        "python_executable": os.environ["NETWORK1_MPI_PYTHON"],
+        "local_host": os.environ["NETWORK1_LOCAL_IP"],
+        "remote_host": st_network1_peer.host,
+        "local_devices": ",".join(map(str, st_device_ids)),
+        "remote_devices": ",".join(map(str, st_network1_remote_device_ids)),
+        "startup_timeout": st_network1_peer.session_timeout_s,
+        "session_timeout": st_network1_peer.session_timeout_s,
+        "platform": st_platform,
+    }
+
+
+@pytest.fixture()
 def st_network1_logs(request, monkeypatch):
     """Per-test parent log directory for network1 scene tests."""
     if _item_scene_level(request.node) != SceneTestLevel.NETWORK1:
         pytest.fail("st_network1_logs requires SceneTestLevel.NETWORK1")
     run_dir = os.environ.get("RUN_DIR", "")
     if not run_dir:
-        if not os.environ.get("NETWORK1_REMOTE_ENDPOINT") or not os.environ.get("NETWORK1_REMOTE_DEVICES"):
+        if not os.environ.get("NETWORK1_REMOTE_HOST") or not os.environ.get("NETWORK1_REMOTE_DEVICES"):
             pytest.skip("network1 runner environment is required for network1 tests")
         pytest.fail("RUN_DIR is required for network1 tests")
     machine = os.environ.get("NETWORK1_MACHINE", "parent")
@@ -2154,7 +2300,7 @@ def _read_l2_poison_sink(path):
     return list(dict.fromkeys(selectors))
 
 
-def _l2_poison_retry(base_args, rt, selectors, cwd):
+def _l2_poison_retry(base_args, rt, selectors, cwd, *, platform=None, device_id=0):
     """Re-run poison-skipped L2 classes for ``rt`` in a fresh subprocess.
 
     A new process gets a clean card — the op-timeout poison does not survive a
@@ -2163,9 +2309,11 @@ def _l2_poison_retry(base_args, rt, selectors, cwd):
     worked. Runs *without* the sink env so a retried class that itself
     re-poisons is not collected again: this is a single bounded pass, not a
     recursive loop. Returns the subprocess return code."""
-    cmd = base_args + ["--resource-child", "--runtime", rt, "--level", "2"]
+    cmd = base_args + ["--resource-child", "--pooled-l2", "--runtime", rt, "--level", "2"]
     for sel in selectors:
         cmd += ["--case", sel]
+    if platform:
+        cmd = _l2_mpi_pytest_command(cmd, platform, device_id)
     env = {k: v for k, v in os.environ.items() if k != _L2_POISON_SINK_ENV}
     label = f"L2 {rt} poison-retry ({len(selectors)} class(es), fresh process)"
     print(f"::group::{label}", flush=True)
@@ -2292,58 +2440,21 @@ def st_worker(request, st_platform, device_pool, _l2_worker_pool, _l2_poisoned):
         # this Worker and drops it from the pool so the next test rebuilds.
 
     elif level == 3:
-        max_devices = max((c.get("config", {}).get("device_count", 1) for c in cls.CASES), default=1)
-        max_subs = max((c.get("config", {}).get("num_sub_workers", 0) for c in cls.CASES), default=0)
-        from simpler_setup.scene_test import _scene_admission_kwargs  # noqa: PLC0415
+        from simpler_setup.scene_test import _bind_l3_scene_group  # noqa: PLC0415
 
+        requested = _parse_device_range(request.config.getoption("--device"))
+        owned = device_pool.allocate(len(requested))
+        if owned != requested:
+            device_pool.release(owned or [])
+            pytest.fail("the L3 MPI root must own exactly the device grants of its pytest job")
         try:
-            admission_kwargs = _scene_admission_kwargs(cls, cls.CASES)
-        except SystemExit as error:
-            pytest.fail(str(error))
-        ids = device_pool.allocate(max_devices)
-        if not ids:
-            pytest.fail(
-                f"need {max_devices} devices but --device pool has {len(device_pool._available)}; widen --device range"
-            )
-        from simpler.worker import Worker  # noqa: PLC0415
-
-        # Cross-run retention is opt-in per class, because it changes when a
-        # diagnostic file exists: with it on, `run()` returning no longer
-        # implies the artifact is written and `flush_diagnostics()` is the
-        # barrier. Default False leaves every existing case unchanged.
-        with ExitStack() as cleanup:
-            cleanup.callback(device_pool.release, ids)
-            w = Worker(
-                level=3,
-                device_ids=ids,
-                num_sub_workers=max_subs,
-                platform=st_platform,
-                runtime=runtime,
-                enable_sdma=wants_sdma,
-                collect_across_runs=getattr(cls, "_st_collect_across_runs", False),
-                **admission_kwargs,
-            )
-            cleanup.callback(w.close)
-            w._st_device_id = ids[0]  # expose primary device to test_run for profiling snapshots
-
-            # Register SubCallable entries from cls.CALLABLE
-            sub_handles = {}
-            chip_handles = {}
-            for entry in cls.CALLABLE.get("callables", []):
-                if "callable" in entry:
-                    handle = w.register(entry["callable"])
-                    sub_handles[entry["name"]] = handle
-                elif "orchestration" in entry:
-                    name = entry["name"]
-                    chip = cls._compile_l3_chip_callable(st_platform, entry)
-                    handle = w.register(chip)
-                    chip_handles[name] = handle
-                    chip_handles[f"{name}_sig"] = entry["orchestration"].get("signature", [])
-            cls._st_sub_handles = sub_handles
-            cls._st_chip_handles = chip_handles
-
-            w.init()
+            w, sub_handles, chip_handles = _bind_l3_scene_group([cls], st_platform)
+            cls._st_sub_handles = sub_handles[cls]
+            cls._st_chip_handles = chip_handles[cls]
+            w._st_device_id = owned[0]
             yield w
+        finally:
+            device_pool.release(owned)
 
 
 @pytest.fixture()

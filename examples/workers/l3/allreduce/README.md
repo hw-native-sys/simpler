@@ -3,10 +3,9 @@
 Simplest "how to use the L3 `Worker` interface for a collective" demo.
 Walks through the full flow:
 
-1. **`Worker(level=3)`** — create a host-level worker on the target platform
-2. **`worker.register(chip_callable)`** — register a compiled `ChipCallable`
-   (onephase allreduce kernel + orchestration shim)
-3. **`worker.init()`** — fork chip children; lazy base-communication init
+1. Build the collective callable and launch an MPI L3 application with one L2 rank per device.
+2. Obtain the application Worker with `Worker.current()`.
+3. Register the compiled callable with `worker.register(chip_callable)`.
 4. **`orch.allocate_domain(...)`** — allocate a communication domain with a
    `CommBufferSpec` scratch window
 5. **`orch.submit_next_level_group(chip_handle, args_list, cfg, workers=...)`** —

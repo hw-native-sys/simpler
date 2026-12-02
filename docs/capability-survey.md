@@ -34,16 +34,14 @@ be re-checked directly.
 
 The 7-level model (L6 Cluster … L0 Core) is declared in
 [hierarchical-level-runtime.md](hierarchical-level-runtime.md). Its own status
-table is accurate: L3 implemented; L4 local implemented, remote host_tcp shipped;
-L5/L6 untested.
+table describes the hierarchy. Direct MPI supports L3→L2 and L4→L3 in a static worker tree. L5/L6 remain untested.
 
 **The level is a label in C++ and a real branch in Python.** `Worker` stores
 `level_` (`src/common/hierarchical/worker.cpp:56`) and nothing else reads it, so
 L3–L6 execute byte-identical Orchestrator / Scheduler / WorkerManager code. The
 Python facade *does* branch: `level == 2` → single `ChipWorker`, `level >= 3` →
 hierarchical, anything else `ValueError`
-(`python/simpler/worker.py:4117-4123`); `add_remote_worker` and the
-remote-memory APIs require `level >= 4` (`:2367`, `:2603`). A worker level is a
+in `python/simpler/worker.py`. An L3 or L4 controller operates on its immediate children. A worker level is a
 position in the orchestration tree and carries no physical meaning by itself.
 
 ### L2 — one chip (shipped)
@@ -84,13 +82,12 @@ and `SIMPLER_TMR_SERIAL_ORCH_SCHED_ENABLE` is off
 
 ### L3 — one host, many device ids (shipped)
 
-One forked process per `device_ids` entry, each binding its own `ChipWorker` in
-the child (`python/simpler/worker.py:4366-4409`). Every parent↔child edge is a
-POSIX-shm mailbox, and the HeapRing is mmap'd **before** any fork so children
-inherit it (`src/common/hierarchical/worker.cpp:55-66`) — that shared region,
-not just the mailbox, is what makes parent-allocated tensors visible to chip
-children. Collectives are explicitly single-host: both backends state "Scope:
-L3 single-host multi-card only" (`src/a2a3/platform/onboard/host/comm_hccl.cpp:19`).
+A local L3 controls one MPI L2 rank per selected device. Each L2 constructs its own
+`ChipWorker` and owns the device execution context. A named POSIX shared buffer
+or heap slice can be mapped by another process on the same host. Ordinary process-local
+host addresses belong to their creating process. The device communication domain
+manages its own windows and peer access. [Worker design](remote-l3-worker-design.md)
+and [buffer ABI](buffer-abi.md).
 
 Two additional shipped L3↔L2 channels bypass the level abstraction and talk to
 AICPU directly: [l3-l2-orch-comm.md](l3-l2-orch-comm.md) and
@@ -98,24 +95,11 @@ AICPU directly: [l3-l2-orch-comm.md](l3-l2-orch-comm.md) and
 `examples/workers/l3/`. Parent-directed targeting of a specific child is
 [directed-next-level-scheduling.md](directed-next-level-scheduling.md).
 
-### L4 — host → remote host (host_tcp data plane shipped)
+### L4 and L3 over MPI
 
-Shipped: `add_remote_worker(RemoteWorkerSpec)` → JSON manifest over TCP →
-`simpler-remote-worker` daemon → session runner → C++ `RemoteL3Endpoint`
-registered as a NEXT_LEVEL endpoint and dispatched by the same Scheduler
-(`python/simpler/worker.py:2362-2375`; `src/common/hierarchical/worker.cpp:82-93`).
-The remote session builds a real `Worker(level=3, device_ids=…)` and initialises
-its chip subtree before answering READY.
+One launcher starts the controller and its L3/L2 executors. Parents dispatch directed and grouped tasks by logical child Worker ID. MPI carries the ordered controls, task metadata, completions and heartbeats. An explicit copy can transfer bytes to the selected executor. A same-host POSIX shared-memory mapping resolves only in participating processes on that host. Device-side peer reads require a communication domain and the appropriate physical fabric.
 
-`transport` defaults to `"host_tcp"`, and the daemon rejects other
-profiles. Remote buffers use session-managed host storage, so `REMOTE_WINDOW` /
-`UB_LDST` remain protocol placeholders for future peer-memory transports. The
-A2 RoCE / A3 HCCS / A5 UB HCOMM profiles are documented contracts marked
-hardware-gated
-([remote-l3-worker-design.md](remote-l3-worker-design.md):71-77).
-`examples/workers/l4/vector_add_mixed_l3/` is the L4 example — one parent
-driving a local L3 subtree and a remote one on a second machine — and the
-`st-network1-onboard-a2a3` job starts the daemon on that peer.
+The two-host `st-network1-onboard-a2a3` job reserves devices on both machines. It exercises the group vector graph, directed and grouped peer TLOAD, and compute followed by peer TLOAD on the same domain. See the [MPI worker example](../examples/workers/l4/vector_add_mpi_direct_l3/README.md).
 
 ## Launching AICore and AICPU work (the CANN surface)
 
@@ -309,7 +293,6 @@ re-check before editing.
 | Location | Claims | Reality |
 | -------- | ------ | ------- |
 | `hardware/chip-architecture.md:232` | AIC_CTRL MMIO is `Device-nGnRnE` | `Device-nGnRE`, proven from driver source (`hardware/mmio-performance.md:12`) |
-| `worker-manager.md:174`, `:190` | dispatch poll uses `sleep_for(50us)`, "not busy-wait" | every mailbox wait spins; liveness is a wall-clock sample (`src/common/hierarchical/worker_manager.cpp:58`). A dispatch-path sleep is now banned by [codestyle](../.claude/rules/codestyle.md) rule 5 |
 | `dynamic-linking.md:259` | AICore ELF is "registered each `launch_aicore_kernel()` call" | registration is lazy and cached (`device_runner_base.cpp:1101-1124`) |
 | `dynamic-linking.md:355-361` | AICPU launches before AICore; call is `rtKernelLaunch` | AICore launches first; the call is `rtKernelLaunchWithHandleV2` |
 | `comm-domain.md:111` | window is VMM + shareable-handle import with `aclrtDeviceEnablePeerAccess` | a2a3 prefers Fabric V2 (`comm_hccl.cpp:762`); the doc never mentions Fabric |

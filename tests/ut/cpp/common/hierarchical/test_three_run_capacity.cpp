@@ -44,6 +44,7 @@
 
 #include "call_config.h"
 #include "worker_manager.h"
+#include "mpi_direct_transport.h"
 #include "run_resource_arena.h"
 #include "ring.h"
 #include "runtime_c_api.h"
@@ -456,57 +457,6 @@ TEST(ThreeRunCapacityLaneTest, DiagnosticsStayExclusiveToOneLaunchedRunAtCapacit
 // A run staged before the run ahead of it launches
 // ---------------------------------------------------------------------------
 
-char *capacity_task_frame(std::array<char, MAILBOX_SIZE> &mailbox, size_t index) {
-    return mailbox.data() + (MAILBOX_FIRST_TASK_FRAME + index) * MAILBOX_FRAME_SIZE;
-}
-
-// A run's state lives in its own entry, allocated in submission order, rather
-// than in the request frame that delivered its payload.
-MailboxRunEntry *capacity_entry(std::array<char, MAILBOX_SIZE> &mailbox, size_t index) {
-    return mailbox_run_entry(mailbox.data(), index);
-}
-
-MailboxState capacity_entry_state(const MailboxRunEntry *entry) {
-    return static_cast<MailboxState>(__atomic_load_n(&entry->state, __ATOMIC_ACQUIRE));
-}
-
-void set_capacity_entry_state(MailboxRunEntry *entry, MailboxState state) {
-    __atomic_store_n(&entry->state, static_cast<int32_t>(state), __ATOMIC_RELEASE);
-}
-
-void set_capacity_entry_disposition(MailboxRunEntry *entry, MailboxPreparationDisposition disposition) {
-    __atomic_store_n(&entry->preparation_disposition, static_cast<int32_t>(disposition), __ATOMIC_RELEASE);
-}
-
-/** The child's hand-off: echo the frame's generation, then stage the entry. */
-void capacity_consume_frame(
-    std::array<char, MAILBOX_SIZE> &mailbox, size_t frame_index, MailboxPreparationDisposition disposition
-) {
-    char *frame = capacity_task_frame(mailbox, frame_index);
-    uint64_t entry_index = 0;
-    uint64_t frame_generation = 0;
-    std::memcpy(&entry_index, frame + MAILBOX_OFF_FRAME_ENTRY_INDEX, sizeof(entry_index));
-    std::memcpy(&frame_generation, frame + MAILBOX_OFF_FRAME_GENERATION, sizeof(frame_generation));
-    MailboxRunEntry *entry = capacity_entry(mailbox, static_cast<size_t>(entry_index));
-    set_capacity_entry_disposition(entry, disposition);
-    __atomic_store_n(&entry->frame_consumed_generation, frame_generation, __ATOMIC_RELEASE);
-    set_capacity_entry_state(entry, MailboxState::FRAME_STAGED);
-}
-
-TaskSlot capacity_progress_slot(Ring &ring, RunId run_id, uint32_t pipeline_slot, uint64_t generation) {
-    AllocResult allocation = ring.alloc(/*heap_bytes=*/0, /*depth=*/0);
-    if (allocation.slot == INVALID_SLOT) return INVALID_SLOT;
-    TaskSlotState *slot = ring.slot_state(allocation.slot);
-    if (slot == nullptr) return INVALID_SLOT;
-    slot->reset();
-    slot->run_id = run_id;
-    slot->pipeline_lease = PipelineSlotLease{pipeline_slot, 0, generation};
-    return allocation.slot;
-}
-
-// The interleaving the scheduler is allowed to produce: C is staged while B is only prepared, so
-// its own preparation cannot happen yet. It must stay eligible rather than fall back for good, and
-// the preparation it gets once B launches must be the one the parent sees.
 TEST(ThreeRunCapacityLaneTest, ARunStagedBeforeItsPredecessorLaunchesIsPreparedWhenItDoes) {
     ChipWorker worker;
     prime_worker(worker, /*depth=*/3, /*launch_depth=*/3);
@@ -541,83 +491,8 @@ TEST(ThreeRunCapacityLaneTest, ARunStagedBeforeItsPredecessorLaunchesIsPreparedW
 
 // The other half of that interleaving, at the endpoint: a staged frame reported validated-only and
 // then promoted must reach the parent a second time, or the authorization it earned is never given.
-TEST(ThreeRunCapacityEndpointTest, ALaterNativePreparationIsReportedOnceMore) {
-    alignas(8) std::array<char, MAILBOX_SIZE> mailbox{};
-    Ring allocator;
-    allocator.init(/*heap_bytes=*/0);
-    const TaskSlot active_slot = capacity_progress_slot(allocator, /*run_id=*/71, /*pipeline_slot=*/0, 5);
-    const TaskSlot staged_slot = capacity_progress_slot(allocator, /*run_id=*/72, /*pipeline_slot=*/1, 6);
-    ASSERT_NE(active_slot, INVALID_SLOT);
-    ASSERT_NE(staged_slot, INVALID_SLOT);
-
-    LocalMailboxEndpoint endpoint(/*worker_id=*/0, mailbox.data(), mailbox.size(), /*child_pid=*/-1,
-                                  /*granted_sets=*/3);
-    endpoint.submit_progress(&allocator, WorkerDispatch{active_slot, 0, /*dispatch_id=*/81, /*prepare_only=*/false});
-    endpoint.submit_progress(&allocator, WorkerDispatch{staged_slot, 0, /*dispatch_id=*/82, /*prepare_only=*/true});
-
-    // Entry 1 is the second submission; its payload went out on request frame 1.
-    MailboxRunEntry *staged_entry = capacity_entry(mailbox, 1);
-    ASSERT_EQ(capacity_entry_state(staged_entry), MailboxState::IDLE);
-
-    // Staged behind a predecessor that has not launched: the child can only say it validated the
-    // payload it just took.
-    capacity_consume_frame(mailbox, 1, MailboxPreparationDisposition::VALIDATED_ONLY);
-    WorkerEndpointProgress progress;
-    ASSERT_TRUE(endpoint.poll_progress(progress));
-    EXPECT_EQ(progress.kind, WorkerProgressKind::FRAME_STAGED);
-    EXPECT_EQ(progress.dispatch.dispatch_id, 82u);
-    EXPECT_EQ(progress.preparation_disposition, MailboxPreparationDisposition::VALIDATED_ONLY);
-
-    // Nothing has changed yet, so nothing is reported again.
-    EXPECT_FALSE(endpoint.poll_progress(progress));
-
-    // The child prepares it natively once its predecessor reaches the device and republishes into
-    // the same entry, under the same identity. Only the disposition word moves: the state word is
-    // the parent's exchange, and the frame that carried the payload is long since back.
-    set_capacity_entry_disposition(staged_entry, MailboxPreparationDisposition::NATIVE_PREPARED);
-    set_capacity_entry_state(staged_entry, MailboxState::FRAME_STAGED);
-    ASSERT_TRUE(endpoint.poll_progress(progress));
-    EXPECT_EQ(progress.kind, WorkerProgressKind::FRAME_STAGED);
-    EXPECT_EQ(progress.dispatch.dispatch_id, 82u);
-    EXPECT_EQ(progress.preparation_disposition, MailboxPreparationDisposition::NATIVE_PREPARED);
-
-    // Once, not on every poll: a promotion is a change, and the report follows the change.
-    EXPECT_FALSE(endpoint.poll_progress(progress));
-    EXPECT_EQ(capacity_entry_state(staged_entry), MailboxState::FRAME_STAGED);
-    allocator.shutdown();
-}
-
 // An activation the parent has already published is the parent's word on that frame, and a
 // promotion must not be read as a reason to revisit it.
-TEST(ThreeRunCapacityEndpointTest, APromotionDoesNotDisturbAnActivationAlreadyPublished) {
-    alignas(8) std::array<char, MAILBOX_SIZE> mailbox{};
-    Ring allocator;
-    allocator.init(/*heap_bytes=*/0);
-    const TaskSlot staged_slot = capacity_progress_slot(allocator, /*run_id=*/73, /*pipeline_slot=*/0, 7);
-    ASSERT_NE(staged_slot, INVALID_SLOT);
-
-    LocalMailboxEndpoint endpoint(/*worker_id=*/0, mailbox.data(), mailbox.size(), /*child_pid=*/-1,
-                                  /*granted_sets=*/3);
-    endpoint.submit_progress(&allocator, WorkerDispatch{staged_slot, 0, /*dispatch_id=*/83, /*prepare_only=*/true});
-    MailboxRunEntry *staged_entry = capacity_entry(mailbox, 0);
-
-    capacity_consume_frame(mailbox, 0, MailboxPreparationDisposition::NATIVE_PREPARED);
-    WorkerEndpointProgress progress;
-    ASSERT_TRUE(endpoint.poll_progress(progress));
-    EXPECT_EQ(progress.preparation_disposition, MailboxPreparationDisposition::NATIVE_PREPARED);
-
-    // The parent authorizes it, which writes ACTIVATE into the frame.
-    EXPECT_TRUE(endpoint.activate_progress(/*run_id=*/73));
-    EXPECT_EQ(capacity_entry_state(staged_entry), MailboxState::ACTIVATE);
-
-    // A republished disposition on an activated frame changes nothing: the state is the child's to
-    // move from here, and the endpoint neither reports again nor rewrites it.
-    set_capacity_entry_disposition(staged_entry, MailboxPreparationDisposition::NATIVE_PREPARED);
-    EXPECT_FALSE(endpoint.poll_progress(progress));
-    EXPECT_EQ(capacity_entry_state(staged_entry), MailboxState::ACTIVATE);
-    allocator.shutdown();
-}
-
 // ---------------------------------------------------------------------------
 // Orchestrator: leasing and authorizing more than one successor
 // ---------------------------------------------------------------------------
@@ -976,188 +851,78 @@ TEST(ThreeRunCapacityOrchestratorTest, ADepthOfTwoStillLeasesAndAuthorizesOneSuc
 
 }  // namespace
 
-TEST(ThreeRunCapacityEndpointTest, PhysicalEndRetainsTheEntryUntilStrongTerminalDelivery) {
-    alignas(8) std::array<char, MAILBOX_SIZE> mailbox{};
-    Ring allocator;
-    allocator.init(/*heap_bytes=*/0);
-    const TaskSlot first = capacity_progress_slot(allocator, 171, 0, 15);
-    const TaskSlot second = capacity_progress_slot(allocator, 172, 0, 16);
-    LocalMailboxEndpoint endpoint(0, mailbox.data(), mailbox.size(), -1, 3);
-    endpoint.submit_progress(&allocator, WorkerDispatch{first, 0, 181, false});
-    capacity_consume_frame(mailbox, 0, MailboxPreparationDisposition::NATIVE_PREPARED);
-    auto *entry = capacity_entry(mailbox, 0);
-    const auto old_generation = entry->entry_generation;
-    __atomic_store_n(&entry->accepted, MAILBOX_TASK_ACCEPTED, __ATOMIC_RELEASE);
-    __atomic_store_n(&entry->admissible_run_resource_sets, 3, __ATOMIC_RELEASE);
-    set_capacity_entry_state(entry, MailboxState::TASK_ENDED);
-    WorkerEndpointProgress progress;
-    ASSERT_TRUE(endpoint.poll_progress(progress));
-    EXPECT_EQ(progress.kind, WorkerProgressKind::ACCEPTED);
-    ASSERT_TRUE(endpoint.poll_progress(progress));
-    EXPECT_EQ(progress.kind, WorkerProgressKind::ENDED);
-    EXPECT_EQ(progress.dispatch.dispatch_id, 181u);
-    EXPECT_EQ(progress.completion.task_slot, first);
-    EXPECT_EQ(progress.completion.group_index, 0);
-    EXPECT_EQ(progress.completion.worker_id, 0);
-    EXPECT_EQ(progress.completion.admissible_run_resource_sets, 3u);
-    EXPECT_FALSE(endpoint.poll_progress(progress));
-    EXPECT_EQ(entry->entry_generation, old_generation);
-    endpoint.request_observation(171);
-    EXPECT_EQ(__atomic_load_n(&entry->observation_requested, __ATOMIC_ACQUIRE), 1);
-    EXPECT_EQ(capacity_entry_state(entry), MailboxState::TASK_ENDED);
-    EXPECT_EQ(entry->accepted, MAILBOX_TASK_ACCEPTED);
-    set_capacity_entry_state(entry, MailboxState::TASK_DONE);
-    ASSERT_TRUE(endpoint.poll_progress(progress));
-    EXPECT_EQ(progress.kind, WorkerProgressKind::COMPLETED);
-    EXPECT_EQ(entry->entry_generation % 2, 0u);
-    endpoint.submit_progress(&allocator, WorkerDispatch{second, 0, 182, false});
-    ASSERT_NE(entry->entry_generation, old_generation);
-    EXPECT_EQ(entry->observation_requested, 0);
-    endpoint.request_observation(171);  // Old run identity cannot request its successor.
-    EXPECT_EQ(entry->observation_requested, 0);
-    allocator.shutdown();
-}
-
-TEST(ThreeRunCapacityEndpointTest, PeerCancellationNamesOnlyTheLiveRunAndDoesNotRetireIt) {
-    alignas(8) std::array<char, MAILBOX_SIZE> mailbox{};
-    Ring allocator;
-    allocator.init(0);
-    const TaskSlot first = capacity_progress_slot(allocator, 171, 0, 15);
-    const TaskSlot second = capacity_progress_slot(allocator, 172, 1, 16);
-    const TaskSlot replacement = capacity_progress_slot(allocator, 173, 0, 17);
-    LocalMailboxEndpoint endpoint(0, mailbox.data(), mailbox.size(), -1, 3);
-    endpoint.submit_progress(&allocator, WorkerDispatch{first, 0, 181, false});
-    capacity_consume_frame(mailbox, 0, MailboxPreparationDisposition::NATIVE_PREPARED);
-    endpoint.submit_progress(&allocator, WorkerDispatch{second, 0, 182, false});
-    capacity_consume_frame(mailbox, 1, MailboxPreparationDisposition::NATIVE_PREPARED);
-    auto *entry = capacity_entry(mailbox, 0);
-    auto *other = capacity_entry(mailbox, 1);
-    const auto state = capacity_entry_state(entry);
-    const auto generation = entry->entry_generation;
-    endpoint.request_peer_cancel(171);
-    EXPECT_EQ(entry->peer_cancel_requested, 1);
-    EXPECT_EQ(other->peer_cancel_requested, 0);
-    EXPECT_EQ(entry->entry_generation, generation);
-    EXPECT_EQ(capacity_entry_state(entry), state);
-
-    // A damaged/stale identity never grants a write into the occupied entry.
-    const auto dispatch = other->dispatch_id;
-    other->dispatch_id++;
-    endpoint.request_peer_cancel(172);
-    EXPECT_EQ(other->peer_cancel_requested, 0);
-    other->dispatch_id = dispatch;
-    set_capacity_entry_state(entry, MailboxState::TASK_FAILED);
-    WorkerEndpointProgress progress;
-    while (endpoint.poll_progress(progress)) {
-        if (progress.kind == WorkerProgressKind::COMPLETED) break;
-    }
-    ASSERT_EQ(progress.kind, WorkerProgressKind::COMPLETED);
-    endpoint.submit_progress(&allocator, WorkerDispatch{replacement, 0, 183, false});
-    ASSERT_NE(entry->entry_generation, generation);
-    EXPECT_EQ(entry->peer_cancel_requested, 0);
-    endpoint.request_peer_cancel(171);
-    EXPECT_EQ(entry->peer_cancel_requested, 0);
-    allocator.shutdown();
-}
-
-TEST(ThreeRunCapacityEndpointTest, AWaitBeforePublicationPersistsWithoutPeriodicRequests) {
-    class CountingEndpoint : public LocalMailboxEndpoint {
-    public:
-        CountingEndpoint(void *mailbox, size_t bytes) :
-            LocalMailboxEndpoint(0, mailbox, bytes, -1, 1) {}
-        void request_observation(RunId id) override {
-            ++requests;
-            LocalMailboxEndpoint::request_observation(id);
-        }
-        size_t requests{0};
-    };
-    alignas(8) std::array<char, MAILBOX_SIZE> mailbox{};
-    Ring allocator;
-    allocator.init(/*heap_bytes=*/1ULL << 20);
-    TensorMap tm;
-    Scope scope;
-    ReadyQueue sub;
-    NextLevelReadyQueues next;
-    next.reset({0});
-    WorkerManager manager;
-    auto endpoint = std::make_unique<CountingEndpoint>(mailbox.data(), mailbox.size());
-    auto *const counter = endpoint.get();
-    manager.add_next_level_endpoint(std::move(endpoint));
-    Orchestrator orch;
-    manager.start(
-        &allocator, [](WorkerCompletion) {}, [](WorkerDispatch) {}, {}, {},
-        [&orch](RunId id) noexcept {
-            return orch.run_observation_requested(id);
-        }
-    );
-    orch.init(&tm, &allocator, &scope, &sub, &next, &manager);
-    const RunId run = orch.begin_run();
-    CallableIdentity callable;
-    callable.digest.fill(192);
-    const auto submitted = orch.submit_next_level(callable, TaskArgs{}, CallConfig{}, 0);
-    orch.close_run_submission(run);
-
-    // No entry exists yet. The caller deadline ends this wait, not its demand
-    // for a strong result once the actual dispatch is published.
-    EXPECT_FALSE(orch.wait_run_for(run, 0));
-    EXPECT_EQ(counter->requests, 0u);
-    EXPECT_FALSE(orch.wait_run_for(run, 0.01));
-    EXPECT_EQ(counter->requests, 1u) << "one persistent demand must replace timer-driven retries";
-    EXPECT_FALSE(orch.wait_run_for(run, 0.0001));
-    EXPECT_EQ(counter->requests, 1u) << "a later waiter shares the run's existing demand";
-    auto *const thread = manager.get_worker_by_id(WorkerType::NEXT_LEVEL, 0);
-    ASSERT_NE(thread, nullptr);
-    allocator.slot_state(submitted.task_slot)->state.store(TaskState::RUNNING);
-    thread->dispatch(WorkerDispatch{submitted.task_slot, 0, 0, false});
-    auto *const entry = capacity_entry(mailbox, 0);
-    EXPECT_EQ(entry->observation_requested, 1) << "the wait preceded this entry's publication";
-
-    capacity_consume_frame(mailbox, 0, MailboxPreparationDisposition::NATIVE_PREPARED);
-    set_capacity_entry_state(entry, MailboxState::TASK_DONE);
-    manager.progress();
-    allocator.slot_state(submitted.task_slot)->state.store(TaskState::COMPLETED);
-    EXPECT_TRUE(orch.on_consumed(submitted.task_slot));
-    orch.release_run(run);
-    EXPECT_FALSE(orch.run_observation_requested(run));
-    manager.stop();
-    allocator.shutdown();
-}
-
 namespace {
 
-void complete_capacity_requests(
-    std::array<char, MAILBOX_SIZE> &mailbox, uint32_t capacity,
-    std::array<uint64_t, MAILBOX_REQUEST_FRAMES> &consumed_generations
-) {
-    for (size_t frame_index = 0; frame_index < MAILBOX_REQUEST_FRAMES; ++frame_index) {
-        char *frame = capacity_task_frame(mailbox, frame_index);
-        const auto state = static_cast<MailboxState>(
-            __atomic_load_n(reinterpret_cast<int32_t *>(frame + MAILBOX_OFF_STATE), __ATOMIC_ACQUIRE)
-        );
-        if (state != MailboxState::TASK_READY && state != MailboxState::PREPARE_READY &&
-            state != MailboxState::ACTIVATE)
-            continue;
-        uint64_t generation = 0;
-        std::memcpy(&generation, frame + MAILBOX_OFF_FRAME_GENERATION, sizeof(generation));
-        if (generation == consumed_generations[frame_index]) continue;
-        consumed_generations[frame_index] = generation;
-        uint64_t index = 0;
-        std::memcpy(&index, frame + MAILBOX_OFF_FRAME_ENTRY_INDEX, sizeof(index));
-        capacity_consume_frame(mailbox, frame_index, MailboxPreparationDisposition::NATIVE_PREPARED);
-        auto *entry = capacity_entry(mailbox, index);
-        __atomic_store_n(&entry->accepted, MAILBOX_TASK_ACCEPTED, __ATOMIC_RELEASE);
-        __atomic_store_n(&entry->admissible_run_resource_sets, capacity, __ATOMIC_RELEASE);
-        set_capacity_entry_state(entry, MailboxState::TASK_DONE);
+class CapacityRanks {
+public:
+    std::shared_ptr<MpiDirectTransportHub> hub = std::make_shared<MpiDirectTransportHub>(
+        2 * (remote_l3::MAX_FRAME_PAYLOAD_BYTES + remote_l3::FRAME_HEADER_BYTES)
+    );
+    explicit CapacityRanks(Worker &worker, int chips = 1) {
+        for (int id = 0; id < chips; ++id) {
+            remote_l3::HelloPayload hello;
+            hello.process_id = 1234;
+            hello.session_id = 1;
+            hello.worker_id = id;
+            hello.comm_profile = "sim";
+            hello.ready_state = remote_l3::ReadyState::READY;
+            hello.feature_flags = remote_l3::HELLO_FEATURE_REMOTE_CHIP;
+            hello.pipeline_depth = 3;
+            hello.resource_sets = 3;
+            hub->register_route(id, id + 1, 1, "sim");
+            hub->deliver(
+                id + 1, MpiDirectTag::LIFECYCLE,
+                remote_l3::encode_frame({remote_l3::FrameType::HELLO, 1, id, 0}, remote_l3::encode_hello(hello))
+            );
+            worker.add_remote_l3_mpi(id, 1, "mpi", hub, 5, 5, 2);
+        }
     }
-}
+    remote_l3::FrameHeader task() {
+        auto frame = hub->poll_outbound(5);
+        if (!frame) throw std::runtime_error("Scheduler produced no MPI task");
+        auto header = remote_l3::decode_frame(frame->frame).header;
+        hub->complete_outbound(frame->ticket);
+        EXPECT_EQ(header.frame_type, remote_l3::FrameType::TASK);
+        return header;
+    }
+    void
+    progress(remote_l3::FrameHeader header, WorkerProgressKind kind, uint32_t measured = 0, uint8_t disposition = 0) {
+        header.frame_type = remote_l3::FrameType::TASK_PROGRESS;
+        std::vector<uint8_t> receipt(26);
+        receipt[0] = static_cast<uint8_t>(kind);
+        receipt[1] = disposition;
+        receipt[2] = static_cast<uint8_t>(measured);
+        receipt[10] = receipt[18] = static_cast<uint8_t>(header.sequence);
+        hub->deliver(header.worker_id + 1, MpiDirectTag::COMMAND_REPLY, remote_l3::encode_frame(header, receipt));
+    }
+    void terminal(remote_l3::FrameHeader header, uint32_t measured) {
+        header.frame_type = remote_l3::FrameType::COMPLETION;
+        hub->deliver(
+            header.worker_id + 1, MpiDirectTag::COMMAND_REPLY,
+            remote_l3::encode_frame(header, remote_l3::encode_completion({header.sequence, 0, {}, measured}))
+        );
+    }
+    void pump(uint32_t measured) {
+        while (auto frame = hub->poll_outbound(0)) {
+            auto head = remote_l3::decode_frame(frame->frame).header;
+            hub->complete_outbound(frame->ticket);
+            if (head.frame_type == remote_l3::FrameType::TASK_STAGE)
+                progress(head, WorkerProgressKind::FRAME_STAGED, 0, 2);
+            if (head.frame_type == remote_l3::FrameType::TASK ||
+                head.frame_type == remote_l3::FrameType::TASK_ACTIVATE) {
+                progress(head, WorkerProgressKind::ACCEPTED);
+                terminal(head, measured);
+            }
+        }
+    }
+};
 
 }  // namespace
 
 TEST(ThreeRunCapacityEndpointTest, PhysicalEndFoldsMeasuredCapacityBeforeSemanticDelivery) {
-    alignas(8) std::array<char, MAILBOX_SIZE> mailbox{};
     Worker worker(3, 1ULL << 20);
     worker.configure_pipeline_depth(3, 0, 3, 1);
-    worker.add_next_level_worker(0, mailbox.data(), mailbox.size(), -1, 3);
+    CapacityRanks ranks(worker);
     worker.init();
     Orchestrator &orch = worker.get_orchestrator();
     const RunId first = orch.begin_run();
@@ -1165,26 +930,15 @@ TEST(ThreeRunCapacityEndpointTest, PhysicalEndFoldsMeasuredCapacityBeforeSemanti
     callable.digest.fill(219);
     orch.submit_next_level(callable, TaskArgs{}, CallConfig{}, 0);
     orch.close_run_submission(first);
-    auto *const entry = capacity_entry(mailbox, 0);
-    const bool dispatched = settled_within([&] {
-        return __atomic_load_n(
-                   reinterpret_cast<int32_t *>(capacity_task_frame(mailbox, 0) + MAILBOX_OFF_STATE), __ATOMIC_ACQUIRE
-               ) == static_cast<int32_t>(MailboxState::TASK_READY);
-    });
-    EXPECT_TRUE(dispatched);
-    if (dispatched) {
-        capacity_consume_frame(mailbox, 0, MailboxPreparationDisposition::NATIVE_PREPARED);
-        __atomic_store_n(&entry->accepted, MAILBOX_TASK_ACCEPTED, __ATOMIC_RELEASE);
-        __atomic_store_n(&entry->admissible_run_resource_sets, 3, __ATOMIC_RELEASE);
-        const uint64_t generation = __atomic_load_n(&entry->entry_generation, __ATOMIC_ACQUIRE);
-        set_capacity_entry_state(entry, MailboxState::TASK_ENDED);
+    const auto first_frame = ranks.task();
+    ranks.progress(first_frame, WorkerProgressKind::ACCEPTED);
+    ranks.progress(first_frame, WorkerProgressKind::ENDED, 3);
+    {
         const bool measured_before_delivery = settled_within([&] {
             return orch.admissible_depth() == 3;
         });
         EXPECT_TRUE(measured_before_delivery)
             << "the actual end callback returned execution credit without forwarding measured capacity";
-        EXPECT_EQ(__atomic_load_n(&entry->entry_generation, __ATOMIC_ACQUIRE), generation);
-        EXPECT_EQ(capacity_entry_state(entry), MailboxState::TASK_ENDED);
         EXPECT_FALSE(orch.run_done(first));
 
         std::vector<RunId> successors;
@@ -1198,17 +952,15 @@ TEST(ThreeRunCapacityEndpointTest, PhysicalEndFoldsMeasuredCapacityBeforeSemanti
             EXPECT_EQ(orch.active_run_id(), successors[0]);
             EXPECT_EQ(orch.preparable_run_ids(), (std::vector<RunId>{successors[1], successors[2]}));
             EXPECT_FALSE(orch.run_done(first));
-            EXPECT_EQ(capacity_entry_state(entry), MailboxState::TASK_ENDED);
         }
 
-        // The terminal route remains a positive control for the same actual mailbox figure.
-        set_capacity_entry_state(entry, MailboxState::TASK_DONE);
+        // The terminal route remains a positive control for the same advertised capacity.
+        ranks.terminal(first_frame, 3);
         EXPECT_TRUE(orch.wait_run_for(first, 5.0));
         EXPECT_EQ(orch.admissible_depth(), 3u);
         orch.release_run(first);
-        std::array<uint64_t, MAILBOX_REQUEST_FRAMES> consumed_generations{};
         EXPECT_TRUE(settled_within([&] {
-            complete_capacity_requests(mailbox, 3, consumed_generations);
+            ranks.pump(3);
             return std::all_of(successors.begin(), successors.end(), [&](RunId id) {
                 return orch.run_done(id);
             });
@@ -1224,10 +976,9 @@ TEST(ThreeRunCapacityEndpointTest, PhysicalEndFoldsMeasuredCapacityBeforeSemanti
 TEST(ThreeRunCapacityEndpointTest, TerminalFallbackRegistersNarrowingBeforePromotingTheNextRun) {
     for (uint32_t reported : {0u, 1u}) {
         SCOPED_TRACE(reported);
-        alignas(8) std::array<char, MAILBOX_SIZE> mailbox{};
         Worker worker(3, 1ULL << 20);
         worker.configure_pipeline_depth(3, 0, 3);
-        worker.add_next_level_worker(0, mailbox.data(), mailbox.size(), -1, 3);
+        CapacityRanks ranks(worker);
         worker.init();
         auto &orch = worker.get_orchestrator();
         CallableIdentity callable;
@@ -1243,26 +994,17 @@ TEST(ThreeRunCapacityEndpointTest, TerminalFallbackRegistersNarrowingBeforePromo
             if (point == OrchestratorTestPoint::RUN_ACTIVATION_PUBLISHED)
                 capacity_at_promotion.store(orch.admission_depth_, std::memory_order_release);
         });
-        auto *entry = capacity_entry(mailbox, 0);
-        EXPECT_TRUE(settled_within([&] {
-            return __atomic_load_n(
-                       reinterpret_cast<int32_t *>(capacity_task_frame(mailbox, 0) + MAILBOX_OFF_STATE),
-                       __ATOMIC_ACQUIRE
-                   ) == static_cast<int32_t>(MailboxState::TASK_READY);
-        }));
-        capacity_consume_frame(mailbox, 0, MailboxPreparationDisposition::NATIVE_PREPARED);
-        __atomic_store_n(&entry->accepted, MAILBOX_TASK_ACCEPTED, __ATOMIC_RELEASE);
-        __atomic_store_n(&entry->admissible_run_resource_sets, reported, __ATOMIC_RELEASE);
-        set_capacity_entry_state(entry, MailboxState::TASK_DONE);
+        const auto first_frame = ranks.task();
+        ranks.progress(first_frame, WorkerProgressKind::ACCEPTED);
+        ranks.terminal(first_frame, reported);
         EXPECT_TRUE(settled_within([&] {
             return capacity_at_promotion.load(std::memory_order_acquire) != 0;
         }));
         EXPECT_EQ(capacity_at_promotion.load(std::memory_order_acquire), reported == 0 ? 3u : 1u);
         EXPECT_TRUE(orch.wait_run_for(runs[0], 5.0));
         orch.release_run(runs[0]);
-        std::array<uint64_t, MAILBOX_REQUEST_FRAMES> consumed_generations{};
         EXPECT_TRUE(settled_within([&] {
-            complete_capacity_requests(mailbox, reported, consumed_generations);
+            ranks.pump(reported);
             return orch.run_done(runs[1]);
         }));
         EXPECT_TRUE(orch.wait_run_for(runs[1], 5.0));
@@ -1274,32 +1016,19 @@ TEST(ThreeRunCapacityEndpointTest, TerminalFallbackRegistersNarrowingBeforePromo
 TEST(ThreeRunCapacityEndpointTest, GroupCapacityWaitsForEveryPhysicalMemberAndClosedSubmission) {
     for (uint32_t second_report : {0u, 2u}) {
         SCOPED_TRACE(second_report);
-        alignas(8) std::array<char, MAILBOX_SIZE> first_mailbox{};
-        alignas(8) std::array<char, MAILBOX_SIZE> second_mailbox{};
         Worker worker(3, 1ULL << 20);
         worker.configure_pipeline_depth(3, 0, 3, 1);
-        worker.add_next_level_worker(0, first_mailbox.data(), first_mailbox.size(), -1, 3);
-        worker.add_next_level_worker(1, second_mailbox.data(), second_mailbox.size(), -1, 3);
+        CapacityRanks ranks(worker, 2);
         worker.init();
         auto &orch = worker.get_orchestrator();
         const RunId run = orch.begin_run();
         CallableIdentity callable;
         callable.digest.fill(223);
         orch.submit_next_level_group(callable, {TaskArgs{}, TaskArgs{}}, CallConfig{}, {0, 1});
-        std::array<std::array<char, MAILBOX_SIZE> *, 2> mailboxes{&first_mailbox, &second_mailbox};
-        for (size_t index = 0; index < mailboxes.size(); ++index) {
-            auto &mailbox = *mailboxes[index];
-            EXPECT_TRUE(settled_within([&] {
-                return __atomic_load_n(
-                           reinterpret_cast<int32_t *>(capacity_task_frame(mailbox, 0) + MAILBOX_OFF_STATE),
-                           __ATOMIC_ACQUIRE
-                       ) == static_cast<int32_t>(MailboxState::TASK_READY);
-            }));
-            capacity_consume_frame(mailbox, 0, MailboxPreparationDisposition::NATIVE_PREPARED);
-            auto *entry = capacity_entry(mailbox, 0);
-            __atomic_store_n(&entry->accepted, MAILBOX_TASK_ACCEPTED, __ATOMIC_RELEASE);
-            __atomic_store_n(&entry->admissible_run_resource_sets, index == 0 ? 3u : second_report, __ATOMIC_RELEASE);
-            set_capacity_entry_state(entry, MailboxState::TASK_ENDED);
+        const std::array frames{ranks.task(), ranks.task()};
+        for (const auto &frame : frames) {
+            ranks.progress(frame, WorkerProgressKind::ACCEPTED);
+            ranks.progress(frame, WorkerProgressKind::ENDED, frame.worker_id == 0 ? 3 : second_report);
         }
         EXPECT_TRUE(settled_within([&] {
             std::shared_ptr<RunState> state;
@@ -1319,138 +1048,16 @@ TEST(ThreeRunCapacityEndpointTest, GroupCapacityWaitsForEveryPhysicalMemberAndCl
         EXPECT_EQ(orch.admissible_depth(), 1u);
         EXPECT_EQ(orch.active_run_id(), run);
         EXPECT_FALSE(orch.run_done(run));
-        for (auto *mailbox : mailboxes) {
-            auto *entry = capacity_entry(*mailbox, 0);
-            EXPECT_EQ(capacity_entry_state(entry), MailboxState::TASK_ENDED);
-            EXPECT_EQ(__atomic_load_n(&entry->entry_generation, __ATOMIC_ACQUIRE) % 2, 1u);
-        }
         orch.close_run_submission(run);
         EXPECT_TRUE(settled_within([&] {
             return orch.admissible_depth() == (second_report == 0 ? 3u : 2u);
         }));
         EXPECT_FALSE(orch.run_done(run));
-        for (auto *mailbox : mailboxes)
-            set_capacity_entry_state(capacity_entry(*mailbox, 0), MailboxState::TASK_DONE);
+        for (const auto &frame : frames)
+            ranks.terminal(frame, frame.worker_id == 0 ? 3 : second_report);
         EXPECT_TRUE(orch.wait_run_for(run, 5.0));
         EXPECT_EQ(orch.admissible_depth(), second_report == 0 ? 3u : 2u);
         orch.release_run(run);
         worker.close();
     }
-}
-
-TEST(ThreeRunCapacityEndpointTest, PersistentDemandWaitsOnlyThroughAuthorizedActivationPublication) {
-    CapacityHarness h(2, 2);
-    const auto first = h.build_closed_run(301);
-    const auto second = h.build_closed_run(302);
-    h.accept(first);
-    alignas(8) std::array<char, MAILBOX_SIZE> mailbox{};
-    LocalMailboxEndpoint endpoint(0, mailbox.data(), mailbox.size(), -1, 2);
-    endpoint.set_observation_demand([&](RunId id) {
-        return h.orch.run_observation_requested(id);
-    });
-    endpoint.set_activation_permission([&](RunId id) {
-        return h.orch.run_activation_authorized(id);
-    });
-    endpoint.submit_progress(&h.allocator, WorkerDispatch{first.task.task_slot, 0, 1, false});
-    endpoint.submit_progress(&h.allocator, WorkerDispatch{second.task.task_slot, 0, 2, true});
-    auto *a = capacity_entry(mailbox, 0);
-    auto *b = capacity_entry(mailbox, 1);
-    EXPECT_TRUE(h.orch.run_activation_authorized(second.id));
-    EXPECT_FALSE(h.orch.wait_run_for(first.id, 0.0001));
-    ASSERT_TRUE(h.orch.run_observation_requested(first.id));
-    endpoint.progress_observations();
-    EXPECT_EQ(a->observation_requested, 0) << "installed eligible B is still being classified";
-    capacity_consume_frame(mailbox, 1, MailboxPreparationDisposition::NATIVE_PREPARED);
-    endpoint.progress_observations();
-    EXPECT_EQ(a->observation_requested, 0) << "native preparation is not parent ACTIVATE publication";
-    ASSERT_TRUE(endpoint.activate_progress(second.id));
-    endpoint.progress_observations();
-    EXPECT_EQ(capacity_entry_state(b), MailboxState::ACTIVATE);
-    EXPECT_EQ(a->observation_requested, 1) << "do not wait for B launch, admission or semantic result";
-}
-
-TEST(ThreeRunCapacityEndpointTest, ObservationRechecksInstallationsAcrossTheUnlockedPolicyQuery) {
-    alignas(8) std::array<char, MAILBOX_SIZE> mailbox{};
-    Ring ring;
-    ring.init(0);
-    const auto retired = capacity_progress_slot(ring, 400, 2, 40);
-    const auto a = capacity_progress_slot(ring, 401, 0, 41);
-    const auto b = capacity_progress_slot(ring, 402, 1, 42);
-    const auto c = capacity_progress_slot(ring, 403, 2, 43);
-    LocalMailboxEndpoint endpoint(0, mailbox.data(), mailbox.size(), -1, 3);
-    endpoint.submit_progress(&ring, WorkerDispatch{retired, 0, 1, false});
-    endpoint.submit_progress(&ring, WorkerDispatch{a, 0, 2, false});
-    capacity_consume_frame(mailbox, 0, MailboxPreparationDisposition::NATIVE_PREPARED);
-    endpoint.submit_progress(&ring, WorkerDispatch{b, 0, 3, true});
-    set_capacity_entry_state(capacity_entry(mailbox, 0), MailboxState::TASK_DONE);
-    WorkerEndpointProgress terminal;
-    ASSERT_TRUE(endpoint.poll_progress(terminal));
-    ASSERT_EQ(terminal.kind, WorkerProgressKind::COMPLETED);
-    ASSERT_EQ(terminal.dispatch.dispatch_id, 1u);
-    // A remains in entry1 and B in entry2. C reuses the now-free entry0,
-    // which the observation scan has already passed before B's policy query.
-    capacity_consume_frame(mailbox, 1, MailboxPreparationDisposition::NATIVE_PREPARED);
-    bool installed = false;
-    endpoint.set_activation_permission([&](RunId id) {
-        if (!installed) {
-            installed = true;
-            endpoint.submit_progress(&ring, WorkerDispatch{c, 0, 4, true});
-        }
-        return id == 403;
-    });
-    endpoint.request_observation(401);
-    ASSERT_TRUE(installed);
-    EXPECT_EQ(capacity_entry(mailbox, 0)->run_id, 403u);
-    EXPECT_EQ(capacity_entry(mailbox, 1)->observation_requested, 0);
-    endpoint.request_observation(401);
-    EXPECT_EQ(capacity_entry(mailbox, 1)->observation_requested, 0) << "newly installed eligible C owns precedence";
-    capacity_consume_frame(mailbox, 1, MailboxPreparationDisposition::VALIDATED_ONLY);
-    endpoint.request_observation(401);
-    EXPECT_EQ(capacity_entry(mailbox, 1)->observation_requested, 1);
-    ring.shutdown();
-}
-
-TEST(ThreeRunCapacityEndpointTest, ClassificationFailureAndIneligibleSuccessorsNeverStrandObservation) {
-    for (int scenario = 0; scenario != 5; ++scenario) {
-        alignas(8) std::array<char, MAILBOX_SIZE> mailbox{};
-        Ring ring;
-        ring.init(0);
-        const auto a = capacity_progress_slot(ring, 501, 0, 51);
-        const auto b = capacity_progress_slot(ring, 502, 1, 52);
-        LocalMailboxEndpoint endpoint(0, mailbox.data(), mailbox.size(), -1, 2);
-        endpoint.submit_progress(&ring, WorkerDispatch{a, 0, 1, false});
-        endpoint.submit_progress(&ring, WorkerDispatch{b, 0, 2, true});
-        endpoint.set_activation_permission([&](RunId) {
-            if (scenario == 4) throw std::runtime_error("policy unavailable");
-            return scenario != 0;
-        });
-        if (scenario == 1) capacity_consume_frame(mailbox, 1, MailboxPreparationDisposition::VALIDATED_ONLY);
-        if (scenario == 2) set_capacity_entry_state(capacity_entry(mailbox, 1), MailboxState::TASK_FAILED);
-        if (scenario == 3) set_capacity_entry_state(capacity_entry(mailbox, 1), MailboxState::TASK_DONE);
-        endpoint.request_observation(501);
-        EXPECT_EQ(capacity_entry(mailbox, 0)->observation_requested, 1) << scenario;
-        ring.shutdown();
-    }
-}
-
-TEST(ThreeRunCapacityEndpointTest, PublishedDemandIsNeverWithdrawnAndTerminalEntriesAreNeverWritten) {
-    alignas(8) std::array<char, MAILBOX_SIZE> mailbox{};
-    Ring ring;
-    ring.init(0);
-    const auto a = capacity_progress_slot(ring, 601, 0, 61);
-    const auto b = capacity_progress_slot(ring, 602, 1, 62);
-    LocalMailboxEndpoint endpoint(0, mailbox.data(), mailbox.size(), -1, 2);
-    endpoint.set_activation_permission([](RunId) {
-        return true;
-    });
-    endpoint.submit_progress(&ring, WorkerDispatch{a, 0, 1, false});
-    endpoint.request_observation(601);
-    EXPECT_EQ(capacity_entry(mailbox, 0)->observation_requested, 1);
-    endpoint.submit_progress(&ring, WorkerDispatch{b, 0, 2, true});
-    endpoint.request_observation(601);
-    EXPECT_EQ(capacity_entry(mailbox, 0)->observation_requested, 1);
-    set_capacity_entry_state(capacity_entry(mailbox, 1), MailboxState::TASK_DONE);
-    endpoint.request_observation(602);
-    EXPECT_EQ(capacity_entry(mailbox, 1)->observation_requested, 0);
-    ring.shutdown();
 }

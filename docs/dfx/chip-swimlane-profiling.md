@@ -323,12 +323,7 @@ parent-assigned node namespace:
         └── ...
 ```
 
-`nodeN` uses the stable worker id returned by `Worker.add_worker()`,
-`Worker.add_remote_worker()`, or `Worker.add_mpirun_worker_group()`; one
-counter serves all three, so a local child and a remote one never share a
-number. Local, TCP-remote, and MPI-launched L3 Workers follow the same layout,
-so separately collected node subtrees can be placed below one run root without
-both claiming `rank0/d0`. A Worker that has no parent is the root of its
+`nodeN` uses the stable Worker ID of the L3 child within its parent's topology. Local and remote L3 workers use the same layout, so separately collected node subtrees can share one run root. A Worker that has no parent is the root of its
 capture tree and keeps the supplied prefix, preserving the direct-L3 layout
 above. At deeper levels the same rule is recursive: an attached L4 Worker owns
 a `network1N` directory before its L3 children add their `nodeN` directories.

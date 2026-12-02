@@ -110,16 +110,9 @@ def close_owned_workers(primary: BaseException | None, *workers: Any) -> None:
 
 
 def make_l3_worker(platform: str, device_id: int) -> tuple[Worker, Any]:
-    worker = Worker(
-        level=3,
-        device_ids=[int(device_id)],
-        num_sub_workers=0,
-        platform=platform,
-        runtime=_RUNTIME,
-    )
+    worker = Worker.current()
     try:
         handle = worker.register(build_chip_callable(platform))
-        worker.init()
         return worker, handle
     except BaseException as primary:
         close_owned_workers(primary, worker)

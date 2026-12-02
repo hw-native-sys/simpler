@@ -29,10 +29,10 @@ cursor is planted, so the reader is driven over records that no run produced.
 
 import ast
 import contextlib
+import ctypes
 import importlib.util
 import inspect
 import json
-import mmap
 import os
 import sys
 import textwrap
@@ -45,6 +45,7 @@ from simpler.buffer import create_host_shared_buffer, mint_owner_instance_id
 
 from simpler_setup.tools.strace_timing import parse_spans
 from tests.st.a2a3.tensormap_and_ringbuffer.dfx_joined_launch.control import UnsettledSubmission, gated_refill
+from tests.ut.py.mpi_worker_topology import receipt_worker
 
 #: The suites carrying this reader. Both are loaded, because they hold separate copies of it and a
 #: repair applied to one would otherwise go missing from the other.
@@ -265,13 +266,13 @@ def test_dfx_refill_offers_successors_before_strong_observation(name, tmp_path, 
         gated_refill=gated_refill,
         UnsettledSubmission=UnsettledSubmission,
     )
-    from simpler.worker import _TASK_PROTOCOL_VERSION  # noqa: PLC0415
+    from simpler.remote_l3_protocol import PROTOCOL_VERSION  # noqa: PLC0415
 
     def activated(run_id, _timeout):
         job = jobs[run_id - 1]
         return {
             "pid": 4242,
-            "identity": [_TASK_PROTOCOL_VERSION, run_id, job.slot, job.generation, run_id, run_id - 1, 0, 1],
+            "identity": [PROTOCOL_VERSION, run_id, job.slot, job.generation, run_id, run_id - 1, 0, 1],
             "activated": 1,
             "launched": 1,
         }
@@ -527,27 +528,15 @@ def _controlled_stream_fault_case(
                 return result
 
         monkeypatch.setattr(module, "_WideWindowObserver", CapturedObserver)
-    mapping = mmap.mmap(-1, 64)
-    mapping_view = memoryview(mapping)
-    worker = SimpleNamespace(
-        _chip_pids=[pid],
-        _config={"device_ids": [device]},
-        _chip_run_resource_set_counts=[count],
-        _chip_shms=[SimpleNamespace(buf=mapping_view)],
-        create_buffer=Buffer,
+    worker = receipt_worker(
+        [pid], _config={"device_ids": [device]}, _chip_run_resource_set_counts=[count], create_buffer=Buffer
     )
 
     def invoke():
-        try:
-            if wide:
-                case.test_one_failure_amid_a_wide_prefix_is_its_own("a5", worker)
-            else:
-                case.test_a_failing_successor_reports_its_own_status(arch, worker)
-        finally:
-            # This is real buffer-protocol backing. A leaked sampler export makes close fail,
-            # including on a controlled scene failure; shutdown is never mocked away.
-            mapping_view.release()
-            mapping.close()
+        if wide:
+            case.test_one_failure_amid_a_wide_prefix_is_its_own("a5", worker)
+        else:
+            case.test_a_failing_successor_reports_its_own_status(arch, worker)
 
     return SimpleNamespace(
         invoke=invoke,
@@ -715,7 +704,7 @@ def _owned_stream_cursor(suite, monkeypatch, tmp_path, before="", device=2):
     path = tmp_path / "host.4242.log"
     path.write_text(before)
     monkeypatch.setattr(suite, "_child_log_directory", lambda: str(tmp_path))
-    return suite._RunTrace(SimpleNamespace(_chip_pids=[4242], _config={"device_ids": [device]})), path
+    return suite._RunTrace(receipt_worker([4242], _config={"device_ids": [device]})), path
 
 
 @pytest.mark.parametrize("zero_values", [False, True])
@@ -737,11 +726,11 @@ def test_owned_stream_failure_joins_exact_fields_including_zero(suite, monkeypat
 
 
 def test_native_failure_accepts_the_hosts_actual_null_pointer_format(suite, monkeypatch, tmp_path):
-    rendered = suite.ctypes.create_string_buffer(32)
-    snprintf = suite.ctypes.CDLL(None).snprintf
-    snprintf.argtypes = [suite.ctypes.c_void_p, suite.ctypes.c_size_t, suite.ctypes.c_char_p]
-    snprintf.restype = suite.ctypes.c_int
-    count = snprintf(rendered, len(rendered), b"%p", suite.ctypes.c_void_p(None))
+    rendered = ctypes.create_string_buffer(32)
+    snprintf = ctypes.CDLL(None).snprintf
+    snprintf.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_char_p]
+    snprintf.restype = ctypes.c_int
+    count = snprintf(rendered, len(rendered), b"%p", ctypes.c_void_p(None))
     assert 0 < count < len(rendered)
     root, boundary, native, error = _synthetic_stream_rows()
     trace, path = _owned_stream_cursor(suite, monkeypatch, tmp_path)
@@ -837,7 +826,7 @@ def test_stream_identity_needs_explicit_unambiguous_pid_device_binding(suite, mo
     path = tmp_path / "host.4242.log"
     path.touch()
     monkeypatch.setattr(suite, "_child_log_directory", lambda: str(tmp_path))
-    worker = SimpleNamespace(_chip_pids=[4242])
+    worker = receipt_worker([4242])
     if config is not None:
         worker._config = config
     trace = suite._RunTrace(worker)
@@ -851,7 +840,7 @@ def test_stream_identity_uses_actual_pid_device_order_without_timing(suite, monk
     for pid in (4242, 5353):
         (tmp_path / f"host.{pid}.log").touch()
     monkeypatch.setattr(suite, "_child_log_directory", lambda: str(tmp_path))
-    trace = suite._RunTrace(SimpleNamespace(_chip_pids=[4242, 5353], _config={"device_ids": [7, 2]}))
+    trace = suite._RunTrace(receipt_worker([4242, 5353], _config={"device_ids": [7, 2]}))
     root, _boundary, native, error = _synthetic_stream_rows(pid=5353, device=2)
     (tmp_path / "host.5353.log").write_text(root + native)
     trace.take()
@@ -894,47 +883,48 @@ def test_propagated_lane_error_needs_an_independently_failed_handle(suite, monke
 
 
 @pytest.mark.parametrize("blocked", [False, True], ids=["stopped", "still-reading"])
-def test_wide_fault_sampler_keeps_real_mapping_until_checked_thread_shutdown(blocked, monkeypatch, tmp_path):
+def test_wide_fault_sampler_holds_endpoint_operation_until_snapshot_returns(blocked, monkeypatch):
     module = _load_suite("a5_fault_sampler", _SUITES["a5_tmr"], monkeypatch)
-    mapping = mmap.mmap(-1, 64)
-    mapping_view = memoryview(mapping)
-    worker = SimpleNamespace(_chip_shms=[SimpleNamespace(buf=mapping_view)])
-    entered, release = module.threading.Event(), module.threading.Event()
+    entered, release, reading = (module.threading.Event() for _ in range(3))
     calls = []
 
-    def snapshot(_entries):
-        calls.append(mapping[0])
+    @contextlib.contextmanager
+    def operation_lease(*args, **kwargs):
+        reading.set()
+        try:
+            yield
+        finally:
+            reading.clear()
+
+    def rows():
+        assert reading.is_set()
+        calls.append(True)
         if blocked and len(calls) == 2:
             entered.set()
             assert release.wait(5.0)
-            calls.append(mapping[0])
-        return []
+        return ()
 
-    monkeypatch.setattr(module, "_coherent_snapshot", snapshot)
-    observer = module._WideWindowObserver(worker, [], _planted_case_runs(module, []), 5)
+    worker = receipt_worker([4242], rows)
+    worker._operation_lease = operation_lease
+    observer = module._WideWindowObserver(worker, module.ChipEvidence(worker), _planted_case_runs(module, []), 5)
     try:
         observer.__enter__()
-        assert observer.samples >= 1, "the protected observer must be ready before the case submits"
+        assert observer.samples >= 1
         if blocked:
             assert entered.wait(2.0)
             monkeypatch.setattr(module, "_OBSERVER_JOIN_BUDGET_S", 0.0)
             with pytest.raises(AssertionError, match="did not exit"):
                 observer.__exit__(None, None, None)
-            mapping_view.release()
-            with pytest.raises(BufferError):
-                mapping.close()
+            assert reading.is_set()
         else:
             observer.__exit__(None, None, None)
-            mapping_view.release()
-            mapping.close()
+            assert not reading.is_set()
     finally:
         release.set()
         observer._thread.join(2.0)
         assert not observer._thread.is_alive()
         observer._shutdown()
-        mapping_view.release()
-        mapping.close()
-    assert calls and all(value == 0 for value in calls)
+    assert calls and not reading.is_set()
 
 
 @pytest.fixture(params=sorted(_SUITES), ids=sorted(_SUITES))

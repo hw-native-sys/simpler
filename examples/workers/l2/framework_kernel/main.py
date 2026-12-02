@@ -303,4 +303,9 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    if "--compile-only" in sys.argv[1:]:
+        main()
+    else:
+        from simpler.mpi_direct_supervisor import run_local_l2_script
+
+        raise SystemExit(run_local_l2_script(__file__))

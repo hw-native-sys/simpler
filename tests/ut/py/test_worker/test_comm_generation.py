@@ -17,6 +17,9 @@ from pathlib import Path
 
 import pytest
 from simpler.comm_generation import CommGeneration
+from simpler.remote_l3_protocol import ControlName
+
+from tests.ut.py.mpi_worker_topology import bind_region_ranks
 
 
 @pytest.mark.parametrize("platform", ["a2a3", "a5"])
@@ -68,6 +71,8 @@ def test_crashed_owner_is_reclaimed_on_next_generation(tmp_path):
 import os, sys
 from pathlib import Path
 from simpler.comm_generation import CommGeneration
+from simpler.remote_l3_protocol import ControlName
+from tests.ut.py.mpi_worker_topology import bind_region_ranks
 owner = CommGeneration(sys.argv[1])
 Path(owner.rootinfo_path).write_text('incomplete generation')
 print(owner.rootinfo_path, flush=True)
@@ -124,11 +129,11 @@ def test_worker_stops_admission_after_any_rank_failure(monkeypatch, operation):
     from simpler.worker import Worker  # noqa: PLC0415
 
     worker = Worker(level=3, platform="a2a3", runtime="tensormap_and_ringbuffer", device_ids=[0])
-    worker._worker = SimpleNamespace(
-        control_release_domain=Mock(side_effect=RuntimeError("rank failure")),
-        control_alloc_domain=Mock(side_effect=RuntimeError("rank failure")),
-    )
-    request = SharedMemory(create=True, size=8)
+    bind_region_ranks(worker, [0])
+    worker._worker = SimpleNamespace(remote_resource_control=Mock(side_effect=RuntimeError("rank failure")))
+    request = SharedMemory(create=True, size=worker_module._DOMAIN_REQ_HEADER.size + 4)
+    assert request.buf is not None
+    worker_module._DOMAIN_REQ_HEADER.pack_into(request.buf, 0, 7, 1, 0, 4096, 0)
     try:
         with pytest.raises(RuntimeError, match=f"{operation}_domain") as failed:
             worker._dispatch_control_domain(
@@ -164,11 +169,20 @@ def test_confirmed_abort_clears_only_its_allocation_failure(monkeypatch, sticky,
     import simpler.worker as module  # noqa: PLC0415
 
     worker = module.Worker(level=3, platform="a2a3", runtime="tensormap_and_ringbuffer", device_ids=[0])
-    worker._worker = SimpleNamespace(
-        control_alloc_domain=Mock(side_effect=RuntimeError("allocation failure")),
-        control_release_domain=Mock(side_effect=RuntimeError("abort failure") if abort_fails else None),
-    )
-    request = SharedMemory(create=True, size=8)
+    bind_region_ranks(worker, [0])
+
+    def reply(_child, control, _payload):
+        if control == ControlName.ALLOC_CHIP_DOMAIN:
+            raise RuntimeError("allocation failure")
+        assert control == ControlName.RELEASE_CHIP_DOMAIN
+        if abort_fails:
+            raise RuntimeError("abort failure")
+        return b""
+
+    worker._worker = SimpleNamespace(remote_resource_control=reply)
+    request = SharedMemory(create=True, size=module._DOMAIN_REQ_HEADER.size + 4)
+    assert request.buf is not None
+    module._DOMAIN_REQ_HEADER.pack_into(request.buf, 0, 7, 1, 0, 4096, 0)
     handle = module.CommDomainHandle(
         name="pending",
         workers=(0,),
@@ -253,11 +267,12 @@ def test_bootstrap_failure_stops_domain_admission(monkeypatch):
 
     worker = Worker(level=3, platform="a2a3", runtime="tensormap_and_ringbuffer", device_ids=[0])
     bootstrap = Mock(side_effect=RuntimeError("bootstrap failed"))
-    worker._worker = SimpleNamespace(control_comm_init=bootstrap)
+    bind_region_ranks(worker, [0])
+    worker._worker = SimpleNamespace(remote_resource_control=bootstrap)
     monkeypatch.setattr(worker, "_comm_plan_rootinfo_path", lambda: "/tmp/test-bootstrap.bin")
     monkeypatch.setattr(worker_module, "_validate_domain_allocation", lambda *args: None)
     try:
-        with pytest.raises(RuntimeError, match="_ensure_comm_base") as failed:
+        with pytest.raises(RuntimeError, match="initialization failed on chip 0") as failed:
             worker._allocate_domain(name="first", workers=(0,), window_size=4096, buffers=[])
         assert worker._comm_domain_error is failed.value
         with pytest.raises(RuntimeError, match="admission stopped"):

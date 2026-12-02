@@ -207,8 +207,8 @@ class _EndpointTopologyEntry:
     path: str
     deployment: EndpointDeployment
     node_identity: str
-    #: Endpoint incarnation nonce. Local HOST_CPU/AICPU/AICORE entries carry one; Remote/MPI
-    #: entries leave it absent. Allocator presence is a separate frozen startup fact.
+    #: Endpoint incarnation nonce. A live MPI job binds it to the allocator in the owning rank.
+    #: An unbound static topology cannot establish allocator presence.
     owner_instance_id: bytes | None = None
     has_buffer_identity_allocator: bool | None = None
     mpi_session: MpiSessionView | None = None
@@ -316,8 +316,10 @@ class EndpointRegistry:
                 self.registry_epoch,
             ):
                 raise ValueError("MPI endpoint record does not belong to this registry identity")
-            self._parse(view.owner_path)
-            rank_path = _format_worker_path(3, parent_path=view.owner_path, index=view.worker_id)
+            owner = self._parse(view.owner_path)
+            rank_path = _format_worker_path(
+                owner.segments[-1].level - 1, parent_path=view.owner_path, index=view.worker_id
+            )
             if record.path != rank_path and not record.path.startswith(rank_path + "/"):
                 raise ValueError("MPI session view does not match its endpoint path")
             session_key = (view.owner_path, view.session_id)
@@ -616,7 +618,7 @@ class AdapterProfile(str, Enum):
     # These profiles do not currently travel in a `GlobalDomainCommand`, which is why
     # `global_comm_domain._ADAPTER_PROFILE_IDS` does not number them. They still enter the same
     # Buffer candidate/service judgment as the profiles used by region planning.
-    FORK_INHERITED_VA = "FORK_INHERITED_VA"
+    PROCESS_LOCAL_HOST = "PROCESS_LOCAL_HOST"
     DEVICE_LOCAL = "DEVICE_LOCAL"
     # A host endpoint reaching a chip-owned `DEVICE_MALLOC` Buffer by asking that chip to copy. The
     # planner has no counterpart because `_backend_kind_for_provider` never gives a region a
@@ -709,7 +711,6 @@ class BufferAccessQuery:
     same_endpoint: bool = False
     platform: str | None = None
     runtime: str | None = None
-    fork_inherited: bool = True
     host_file_attached: bool = False
 
 
@@ -856,7 +857,7 @@ class DefaultRegionAccessService:
         if candidate.profile in (
             AdapterProfile.HOST_VMM_COPY,
             AdapterProfile.HOST_SHM_MAP,
-            AdapterProfile.FORK_INHERITED_VA,
+            AdapterProfile.PROCESS_LOCAL_HOST,
             AdapterProfile.DEVICE_LOCAL,
             AdapterProfile.OWNER_DEVICE_COPY,
         ):
@@ -1063,9 +1064,9 @@ def buffer_adapter_candidates(query: BufferAccessQuery) -> tuple[_AdapterCandida
     the exclusion is structural rather than merely unimplemented it stays here instead, so that an
     injected service cannot override it.
     """
-    if query.backend_kind in (BackendKind.FORK_SHM, BackendKind.FORK_COW) and not query.fork_inherited:
+    if query.backend_kind == BackendKind.PROCESS_LOCAL_HOST and not query.same_endpoint:
         return _explicit_transfer_candidates(
-            "fork-inherited VA is unavailable in a new interpreter; use a shared Buffer"
+            "process-local host address requires its owning process; use a named shared Buffer"
         )
     if query.backend_kind is BackendKind.SHARED_FD_SLICE and not query.host_file_attached:
         return _explicit_transfer_candidates("shared heap fd was not attached to this endpoint")
@@ -1088,9 +1089,9 @@ def _host_consumer_candidates(backend_kind: BackendKind, same_node: bool) -> tup
     """
     if not same_node:
         return _remote_copy_candidates()
-    if backend_kind in (BackendKind.FORK_SHM, BackendKind.FORK_COW):
-        return (_AdapterCandidate(AdapterKind.DIRECT_MAP, AdapterProfile.FORK_INHERITED_VA),)
-    if backend_kind in (BackendKind.POSIX_SHM, BackendKind.SHARED_FD_SLICE):
+    if backend_kind == BackendKind.PROCESS_LOCAL_HOST:
+        return (_AdapterCandidate(AdapterKind.DIRECT_MAP, AdapterProfile.PROCESS_LOCAL_HOST),)
+    if backend_kind in (BackendKind.POSIX_SHM, BackendKind.NAMED_SHM_SLICE, BackendKind.SHARED_FD_SLICE):
         return (_AdapterCandidate(AdapterKind.DIRECT_MAP, AdapterProfile.HOST_SHM_MAP),)
     if backend_kind is BackendKind.DEVICE_MALLOC:
         return (_AdapterCandidate(AdapterKind.OWNER_DELEGATED_COPY, AdapterProfile.OWNER_DEVICE_COPY),)
@@ -1133,9 +1134,9 @@ def _device_consumer_candidates(
         )
     if backend_kind is BackendKind.DEVICE_MALLOC:
         return _explicit_transfer_candidates("DEVICE_MALLOC cannot be imported by a peer endpoint")
-    if backend_kind in (BackendKind.FORK_SHM, BackendKind.FORK_COW):
+    if backend_kind == BackendKind.PROCESS_LOCAL_HOST:
         return _explicit_transfer_candidates("fork-inherited VA is unavailable at this endpoint")
-    if backend_kind in (BackendKind.POSIX_SHM, BackendKind.SHARED_FD_SLICE):
+    if backend_kind in (BackendKind.POSIX_SHM, BackendKind.NAMED_SHM_SLICE, BackendKind.SHARED_FD_SLICE):
         return _explicit_transfer_candidates("explicit transfer materializer is not implemented yet")
     return _explicit_transfer_candidates(f"unsupported backend {backend_kind!r}")
 

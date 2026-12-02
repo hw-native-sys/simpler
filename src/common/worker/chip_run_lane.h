@@ -11,6 +11,7 @@
 
 #pragma once
 
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <exception>
@@ -49,8 +50,10 @@ public:
     // Release a caller-owned submission after its last possible execution.
     // Keep the handle for a checked retry if finalization fails.
     void finalize_after_last_use();
-    void bind_peer_cancel(const int32_t *request);
+    void enable_peer_cancel();
+    void request_peer_cancel();
 
+    std::array<uint64_t, 3> lease_identity() const;
     bool launched() const;
     // Physical END awaiting result observation, distinct from cached TERMINAL.
     bool execution_ended() const;
@@ -103,7 +106,8 @@ public:
     ChipRun submit(
         int32_t callable_id, const ChipStorageTaskArgs &args, const CallConfig &config,
         volatile int32_t *accepted_state = nullptr, int32_t accepted_value = 0, void *caller_stream = nullptr,
-        ChipRun *prepared_out = nullptr, ChipRunOwner owner = ChipRunOwner::Lane
+        ChipRun *prepared_out = nullptr, ChipRunOwner owner = ChipRunOwner::Lane, bool activated = true,
+        uint64_t run_id = 0, uint64_t dispatch_id = 0, NativeRunProvenance provenance = {}
     );
 
     void drain();
