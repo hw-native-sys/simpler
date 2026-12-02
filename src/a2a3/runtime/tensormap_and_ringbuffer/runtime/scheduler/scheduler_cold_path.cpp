@@ -801,12 +801,26 @@ int32_t SchedulerContext::retire_claimed_cores(Runtime *runtime, const int32_t *
     // metadata before a unique retirement claimant can enter this helper.
     const uint64_t deadline = platform_aicore_exit_deadline();
     const int32_t rc = platform_retire_aicore_group(targets, count, deadline, released);
+    const void *reports[PLATFORM_MAX_CORES];
+    size_t report_count = 0;
     for (size_t i = 0; i < count; ++i) {
         if (!released[i]) continue;
         Handshake *report = &runtime->get_workers()[claimed_ids[i]];
         aicore_invalidate_retired_report(report);
-        cache_flush_range(report, sizeof(*report));
-        __atomic_fetch_or(&retirement_state_[claimed_ids[i]], RETIREMENT_RELEASED, __ATOMIC_RELEASE);
+        reports[report_count++] = report;
+    }
+    if (report_count != 0) {
+        // The cancellation drain relies on RELEASED only after cache writeback completes.
+        cache_flush_ranges(reports, report_count, sizeof(Handshake));
+
+        // Only the claimant sets RELEASED, with both claim bits already set.
+        // If a non-claimant can set another state bit, use fetch_or to preserve it.
+        constexpr uint8_t kReleasedState = RETIREMENT_READY | RETIREMENT_REQUESTED | RETIREMENT_RELEASED;
+        static_assert(kReleasedState == RETIREMENT_STATE_MASK, "Revisit the retirement release store for new bits");
+        for (size_t i = 0; i < count; ++i) {
+            if (!released[i]) continue;
+            __atomic_store_n(&retirement_state_[claimed_ids[i]], kReleasedState, __ATOMIC_RELEASE);
+        }
     }
     wmb();
     if (rc != 0) {

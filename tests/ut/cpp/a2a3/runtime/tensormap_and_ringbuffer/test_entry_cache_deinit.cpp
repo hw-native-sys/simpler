@@ -102,6 +102,7 @@ public:
 namespace aicpu_cache_maintenance {
 void invalidate_range_impl(const void *address, size_t bytes) { invalidations.emplace_back(address, bytes); }
 void flush_range_impl(const void *, size_t) {}
+void flush_ranges_impl(const void *const *, size_t, size_t) {}
 }  // namespace aicpu_cache_maintenance
 
 TEST(EntryCacheDeinit, PeerCancellationIgnoresOldEpochAndPreservesPriorError) {

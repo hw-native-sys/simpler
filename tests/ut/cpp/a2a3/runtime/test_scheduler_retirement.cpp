@@ -11,11 +11,13 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdlib>
+#include <functional>
 #include <future>
 #include <memory>
 #include <mutex>
@@ -24,6 +26,7 @@
 #include "runtime.h"
 #include "scheduler/scheduler_context.h"
 #ifdef PTO_ASYNC_WAIT_H
+#include "aicpu/cache_maintenance.h"
 #include "runtime_core.h"
 #else
 #include "common/host_build_graph/hbg_graph_image_test_support.h"
@@ -47,6 +50,9 @@ bool pause_open = false;
 bool open_paused = false;
 bool resume_open = false;
 bool silent_first_core = false;
+#ifdef PTO_ASYNC_WAIT_H
+std::function<void(const void *const *, size_t, size_t)> on_report_flush;
+#endif
 std::shared_future<void> peer_dispatch_exits;
 #ifndef PTO_ASYNC_WAIT_H
 struct ExitProbe {
@@ -146,6 +152,14 @@ volatile uint32_t *get_reg_ptr(uint64_t address, RegId reg) {
 
 #ifdef PTO_ASYNC_WAIT_H
 void AsyncWaitList::log_diagnostics(AICoreCompletionMailbox *, const char *) {}
+
+namespace aicpu_cache_maintenance {
+void invalidate_range_impl(const void *, size_t) {}
+void flush_range_impl(const void *, size_t) {}
+void flush_ranges_impl(const void *const *reports, size_t count, size_t bytes_per_range) {
+    if (on_report_flush) on_report_flush(reports, count, bytes_per_range);
+}
+}  // namespace aicpu_cache_maintenance
 #endif
 
 void platform_init_aicore_regs(uint64_t address) {
@@ -1242,6 +1256,103 @@ TEST_F(SchedulerRetirement, CancelledDrainRequiresEveryCoreRelease) {
     EXPECT_EQ(result.source, 1u);
     EXPECT_EQ(result.core, 0);
     EXPECT_EQ(result.released_cores, kCores - 1);
+}
+
+class RetirementReportBatch : public SchedulerRetirement {
+protected:
+    std::array<int, kCores> flushed{};
+    int flushes = 0;
+
+    void observe_flush() {
+        on_report_flush = [this](const void *const *reports, size_t count, size_t bytes_per_range) {
+            ++flushes;
+            EXPECT_EQ(bytes_per_range, sizeof(Handshake));
+            for (size_t i = 0; i < count; ++i) {
+                const auto it = std::find(expected_reports.begin(), expected_reports.end(), reports[i]);
+                if (it == expected_reports.end()) {
+                    ADD_FAILURE() << "Unexpected retirement report";
+                    continue;
+                }
+                EXPECT_EQ((*it)->aicore_done, 0u);
+                EXPECT_EQ((*it)->aicpu_ready, 0u);
+                ++flushed[it - expected_reports.begin()];
+            }
+            KernelErrorCleanup result{};
+            context->drain_cancelled_run(UINT64_MAX, result);
+            EXPECT_EQ(result.released_cores, 0);
+        };
+    }
+
+    void TearDown() override { on_report_flush = nullptr; }
+};
+
+TEST_F(RetirementReportBatch, FlushesOnlySuccessfulUniqueReportsBeforeRelease) {
+    handshake();
+    silent_first_core = true;
+    observe_flush();
+
+    const int32_t ids[] = {0, 1, 1, 4};
+    EXPECT_EQ(SchedulerContextTestPeer::request(*context, runtime.get(), ids, 4), -1);
+    EXPECT_EQ(flushed, (std::array<int, kCores>{0, 1, 0, 0, 1, 0}));
+    EXPECT_EQ(flushes, 1);
+
+    KernelErrorCleanup result{};
+    context->drain_cancelled_run(UINT64_MAX, result);
+    EXPECT_EQ(result.released_cores, 2);
+    EXPECT_EQ(SchedulerContextTestPeer::request(*context, runtime.get(), ids, 4), 0);
+    EXPECT_EQ(flushes, 1);
+}
+
+TEST_F(RetirementReportBatch, AllFailedReportsSkipWritebackAndRelease) {
+    handshake();
+    silent_first_core = true;
+    observe_flush();
+
+    const int32_t ids[] = {0};
+    EXPECT_EQ(SchedulerContextTestPeer::request(*context, runtime.get(), ids, 1), -1);
+    EXPECT_EQ(flushes, 0);
+    KernelErrorCleanup result{};
+    context->drain_cancelled_run(UINT64_MAX, result);
+    EXPECT_EQ(result.released_cores, 0);
+}
+
+TEST_F(RetirementReportBatch, EmergencyRequestsDuringWritebackPreserveRelease) {
+    handshake();
+    std::promise<void> writeback_started;
+    std::promise<void> finish_writeback;
+    auto started = writeback_started.get_future();
+    auto resume = finish_writeback.get_future();
+    std::atomic<int> writebacks{0};
+    on_report_flush = [&](const void *const *, size_t count, size_t) {
+        if (writebacks.fetch_add(1) != 0) return;
+        EXPECT_EQ(count, kCores);
+        writeback_started.set_value();
+        resume.wait();
+    };
+
+    auto claimant = std::async(std::launch::async, [&] {
+        return request_all();
+    });
+    if (started.wait_for(std::chrono::seconds(3)) == std::future_status::ready) {
+        // The fatal sweep adds REQUESTED again while the claimant owns the reports.
+        emergency();
+        KernelErrorCleanup result{};
+        context->drain_cancelled_run(UINT64_MAX, result);
+        EXPECT_EQ(result.released_cores, 0);
+    } else {
+        ADD_FAILURE() << "The claimant did not reach report writeback";
+    }
+    finish_writeback.set_value();
+    EXPECT_EQ(claimant.get(), 0);
+
+    // A repeat request after publication must also preserve RELEASED.
+    EXPECT_EQ(request_all(), 0);
+    expect_once();
+    EXPECT_EQ(writebacks.load(), 1);
+    EXPECT_EQ(batches.load(), 1);
+    KernelErrorCleanup result{};
+    context->drain_cancelled_run(UINT64_MAX, result);
+    EXPECT_EQ(result.released_cores, kCores);
 }
 #endif
 
