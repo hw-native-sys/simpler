@@ -69,6 +69,7 @@
 #include "acl/acl.h"
 #include "hccl/hccl.h"
 #include "hccl/hccl_comm.h"
+#include "hccl/hccl_rank_graph.h"
 #include "hccl/hccl_types.h"
 #include "pto/comm/async/sdma/sdma_workspace_manager.hpp"
 #include "pto/comm/async/urma/urma_workspace_manager.hpp"
@@ -961,19 +962,38 @@ static bool validate_urma_ranks(CommHandle h, const uint32_t *rank_ids, size_t r
 }
 
 #if PTO_COMM_WORKSPACE_URMA_SUPPORTED
+using HcclRankGraphGetLinksFn = HcclResult (*)(HcclComm, uint32_t, uint32_t, uint32_t, CommLink **, uint32_t *);
+
+static HcclRankGraphGetLinksFn resolve_rank_graph_get_links() {
+    if (void *sym = dlsym(RTLD_DEFAULT, "HcclRankGraphGetLinks")) {
+        return reinterpret_cast<HcclRankGraphGetLinksFn>(sym);
+    }
+    for (const char *lib : {"libhcomm.so", "libhccl.so"}) {
+        if (void *handle = dlopen(lib, RTLD_LAZY | RTLD_NOLOAD)) {
+            void *sym = dlsym(handle, "HcclRankGraphGetLinks");
+            dlclose(handle);
+            if (sym != nullptr) {
+                return reinterpret_cast<HcclRankGraphGetLinksFn>(sym);
+            }
+        }
+    }
+    return nullptr;
+}
+
 static bool has_all_layer0_ub_links(HcclComm comm, uint32_t domain_rank, uint32_t rank_count) {
+    const HcclRankGraphGetLinksFn get_links = resolve_rank_graph_get_links();
+    if (get_links == nullptr) return true;
     for (uint32_t peer = 0; peer < rank_count; ++peer) {
         if (peer == domain_rank) continue;
         uint32_t link_num = 0;
         CommLink *link_list = nullptr;
-        if (HcclRankGraphGetLinks(comm, 0, domain_rank, peer, &link_list, &link_num) != HCCL_SUCCESS) {
+        if (get_links(comm, 0, domain_rank, peer, &link_list, &link_num) != HCCL_SUCCESS) {
             return false;
         }
         bool found = false;
         for (uint32_t i = 0; i < link_num; ++i) {
             const CommProtocol proto = link_list[i].linkAttr.linkProtocol;
-            if (proto == pto::comm::urma::detail::kCommProtocolUbcCtp ||
-                proto == pto::comm::urma::detail::kCommProtocolUbcTp) {
+            if (proto == COMM_PROTOCOL_UBC_CTP || proto == COMM_PROTOCOL_UBC_TP) {
                 found = true;
                 break;
             }
