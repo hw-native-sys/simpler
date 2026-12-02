@@ -406,52 +406,83 @@ TEST_F(CalendarDeferTest, RejectsInvalidCallableBeforeCheckingItsInputWait) {
     EXPECT_EQ(done, 0U);
 }
 
-TEST_F(CalendarDeferTest, ExitDuringKernelPreservesItsTimingAndSuppressesDone) {
+TEST_F(CalendarDeferTest, PrefailedLaneRunsReadyRowsUntilItsNextCheckpoint) {
     struct Program {
         CalendarRangeHeader header;
-        CalendarExecutionRow row;
+        CalendarExecutionRow rows[PERCOUNTER_SPIN_CHECK_INTERVAL + 1];
         CalendarDispatch dispatch;
         CalendarExecutionExtra extra;
     } program{};
     DispatchPayload arguments{};
-    arguments.args[0] = reinterpret_cast<int64_t>(&lifecycle);
-    const PercounterKernelFunc kernel = [](int64_t *args) {
-        *reinterpret_cast<uint32_t *>(args[0]) = AICORE_LIFECYCLE_EXIT_BIT;
-        const auto start = get_sys_cnt_aicore();
-        while (get_sys_cnt_aicore() - start < PERCOUNTER_EXIT_POLL_CYCLES)
-            std::this_thread::yield();
-    };
-    program.row.block_count = 1;
+    const PercounterKernelFunc kernel = [](int64_t *) {};
+    for (auto &row : program.rows)
+        row.block_count = 1;
     program.dispatch.kernel_entry = reinterpret_cast<uint64_t>(kernel);
     program.dispatch.args_address = reinterpret_cast<uint64_t>(&arguments);
     program.dispatch.done_add_cmd = percounter_soc_sram_add_address(reinterpret_cast<uint64_t>(&done));
     program.dispatch.extra_offset = offsetof(Program, extra) - offsetof(Program, dispatch);
     program.extra.shell_task_id = -1;
     CalendarRange range{};
-    range.rows_offset = offsetof(Program, row);
-    range.row_count = 1;
+    range.rows_offset = offsetof(Program, rows);
+    range.row_count = std::size(program.rows);
     range.binding_offset = offsetof(Program, dispatch);
     PercounterSsbufRegion cluster{};
     producer.bind_ssbuf(&cluster);
-    PercounterProfileBuffer profile{};
-    profile.task_capacity = 1;
-    PercounterTaskTiming record{};
-    uint32_t count = 0;
-    producer.profile_buffer = &profile;
-    producer.profile_task_count = &count;
-    producer.task_records = &record;
+    control.lane_error = static_cast<uint64_t>(SchedulerGraphResult::TIMEOUT);
 
     EXPECT_FALSE(percounter_calendar_execute_range(
         producer, reinterpret_cast<const uint8_t *>(&program), sizeof(program), range, 0, 0, 0, 0
     ));
+    EXPECT_EQ(done, PERCOUNTER_SPIN_CHECK_INTERVAL);
+    EXPECT_EQ(control.lane_error, static_cast<uint64_t>(SchedulerGraphResult::TIMEOUT));
+}
+
+TEST_F(CalendarDeferTest, ExitDuringOrdinaryKernelStopsAtTheNextRowCheckpoint) {
+    struct Program {
+        CalendarRangeHeader header;
+        CalendarExecutionRow rows[2];
+        CalendarDispatch dispatch;
+        CalendarExecutionExtra extra;
+    } program{};
+    DispatchPayload arguments{};
+    arguments.args[0] = reinterpret_cast<int64_t>(&lifecycle);
+    arguments.args[1] = reinterpret_cast<int64_t>(&producer.last_exit_poll);
+    const PercounterKernelFunc kernel = [](int64_t *args) {
+        *reinterpret_cast<uint32_t *>(args[0]) = AICORE_LIFECYCLE_EXIT_BIT;
+        *reinterpret_cast<uint64_t *>(args[1]) = 0;
+    };
+    program.rows[0].block_count = 1;
+    program.rows[1] = program.rows[0];
+    program.dispatch.kernel_entry = reinterpret_cast<uint64_t>(kernel);
+    program.dispatch.args_address = reinterpret_cast<uint64_t>(&arguments);
+    program.dispatch.done_add_cmd = percounter_soc_sram_add_address(reinterpret_cast<uint64_t>(&done));
+    program.dispatch.extra_offset = offsetof(Program, extra) - offsetof(Program, dispatch);
+    program.extra.shell_task_id = -1;
+    CalendarRange range{};
+    range.rows_offset = offsetof(Program, rows);
+    range.row_count = std::size(program.rows);
+    range.binding_offset = offsetof(Program, dispatch);
+    PercounterSsbufRegion cluster{};
+    producer.bind_ssbuf(&cluster);
+    PercounterProfileBuffer profile{};
+    std::array<PercounterTaskTiming, 2> records{};
+    profile.task_capacity = records.size();
+    uint32_t count = 0;
+    producer.profile_buffer = &profile;
+    producer.profile_task_count = &count;
+    producer.task_records = records.data();
+
+    EXPECT_FALSE(percounter_calendar_execute_range(
+        producer, reinterpret_cast<const uint8_t *>(&program), sizeof(program), range, 0,
+        PERCOUNTER_SPIN_CHECK_INTERVAL - 1, 0, 0
+    ));
     EXPECT_EQ(lifecycle, AICORE_LIFECYCLE_EXIT_BIT);
     EXPECT_EQ(control.lane_error, 0U);
-    EXPECT_EQ(done, 0U);
-    percounter_commit_task_timing(producer);
+    EXPECT_EQ(done, 1U);
     ASSERT_EQ(count, 1U);
-    EXPECT_EQ(record.start, producer.work_window.start_cycle);
-    EXPECT_EQ(record.finish, producer.work_window.end_cycle);
-    EXPECT_GT(record.finish, record.start);
+    EXPECT_EQ(records[0].start, producer.work_window.start_cycle);
+    EXPECT_EQ(records[0].finish, producer.work_window.end_cycle);
+    EXPECT_GT(records[0].finish, records[0].start);
 }
 
 TEST_F(CalendarDeferTest, ExitDuringPmuCollectionSuppressesTaskAndShellCredits) {
@@ -565,6 +596,29 @@ TEST_F(CalendarDeferTest, PeerReturnHintDoesNotReplaceDeferredCompletion) {
     ASSERT_TRUE((percounter_wait_paced_inputs<1, true>(producer, &wait, 2, 0)));
     EXPECT_EQ(done, defer_bit | 1U);
     EXPECT_EQ(control.async_settled, 1U);
+}
+
+TEST_F(CalendarDeferTest, SpmdCompletionWaitKeepsLocalGateAndDmbFallback) {
+    CalendarPeerEndpoint endpoint{0, 2, CALENDAR_PEER_SPMD_ENDPOINT};
+    producer.peer_endpoints = &endpoint;
+    const auto local_ready = [] {
+        return true;
+    };
+    const auto local_stopped = [] {
+        return false;
+    };
+
+    done = defer_bit | 1;
+    write_reg(RegId::DATA_MAIN_BASE, 0);
+    EXPECT_FALSE(percounter_wait_spmd_input<true>(producer, &wait, 1, 0, 0, local_stopped));
+    EXPECT_TRUE(percounter_wait_spmd_input<true>(producer, &wait, 1, 0, 0, local_ready));
+
+    done = 0;
+    write_reg(RegId::DATA_MAIN_BASE, endpoint.token_base);
+    lifecycle = AICORE_LIFECYCLE_EXIT_BIT;
+    producer.last_exit_poll = 0;
+    EXPECT_FALSE(percounter_wait_spmd_input<true>(producer, &wait, 1, 0, 0, local_ready));
+    EXPECT_EQ(control.lane_error, 0U);
 }
 
 TEST_F(CalendarDeferTest, SharesADeferredCompletionOnlyAfterTheOwnerHasObservedIt) {

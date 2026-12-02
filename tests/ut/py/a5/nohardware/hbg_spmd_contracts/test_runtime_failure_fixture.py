@@ -248,7 +248,7 @@ def test_failed_output_checks_return_writes_and_untouched_successor(native, corr
         records[lane, :2] = 1
         records[lane, 8:14] = torch.tensor([1, 1, lane + 1, 1, 100, 200])
     values = [records.flatten(), torch.zeros(16, dtype=torch.int64)]
-    native._check_output(values, 1, 1, 3, failed=True)
+    native._check_output(values, 1, 1, 3, failed=True, successor_returned=False)
     if corruption == "duplicate":
         records[0, 0] = 2
     elif corruption == "missing_return":
@@ -264,7 +264,7 @@ def test_failed_output_checks_return_writes_and_untouched_successor(native, corr
     else:
         records[0, 14] = 1
     with pytest.raises(AssertionError):
-        native._check_output(values, 1, 1, 3, failed=True)
+        native._check_output(values, 1, 1, 3, failed=True, successor_returned=False)
 
 
 @pytest.mark.parametrize("recovery", (False, True))
@@ -365,12 +365,23 @@ def test_failed_capture_checks_the_actual_injected_stall(native):
         native._check_failed_capture(raw, 0, 1, 7, 0)
 
 
-def test_failed_capture_refuses_successor_execution(native):
+@pytest.mark.parametrize(
+    "completed,early,error",
+    [(False, False, "unfinished input"), (True, True, "before its inputs finished"), (True, False, None)],
+)
+def test_bounded_failure_successor_requires_completed_inputs(native, completed, early, error):
     raw = _calendar_capture()
     events = raw["calendar_task_events"]["records"]
-    events.append({**events[0], "task_id": 1})
-    with pytest.raises(AssertionError, match="successor returned"):
-        native._check_failed_capture(raw, 0, 1, 7, 0)
+    root = events[0]
+    if completed:
+        events.extend({**root, "cluster_lane": lane} for lane in (1, 2))
+    start = root["finish_cycles"] - int(early)
+    events.append({**root, "task_id": 1, "kernel_start_cycles": start, "finish_cycles": start + 100})
+    if error is None:
+        assert native._check_failed_capture(raw, 0, 1, 7, 0)
+    else:
+        with pytest.raises(AssertionError, match=error):
+            native._check_failed_capture(raw, 0, 1, 7, 0)
 
 
 @pytest.mark.parametrize("platform,stall_ms", [("a5sim", 2500), ("a5", 2500), ("a5sim", -1), ("a5", -1)])
