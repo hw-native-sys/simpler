@@ -44,7 +44,6 @@ void ReadyQueuePopulations::add(const ReadyQueuePopulations &other) {
         add_population(&ready_sync[i], other.ready_sync[i]);
     }
     add_population(&dummy, other.dummy);
-    add_population(&graph_prepare, other.graph_prepare);
 }
 
 bool ReadyQueuePopulations::derive_capacities(ReadyQueueCapacities *capacities) const {
@@ -52,7 +51,7 @@ bool ReadyQueuePopulations::derive_capacities(ReadyQueueCapacities *capacities) 
     for (int i = 0; i < NUM_RESOURCE_SHAPES; ++i) {
         if (ready[i] > READY_QUEUE_CAPACITY_LIMIT || ready_sync[i] > READY_QUEUE_CAPACITY_LIMIT) return false;
     }
-    if (dummy > READY_QUEUE_CAPACITY_LIMIT || graph_prepare > READY_QUEUE_CAPACITY_LIMIT) {
+    if (dummy > READY_QUEUE_CAPACITY_LIMIT) {
         return false;
     }
 
@@ -62,7 +61,6 @@ bool ReadyQueuePopulations::derive_capacities(ReadyQueueCapacities *capacities) 
         capacities->ready_sync[i] = capacity_for_population(ready_sync[i]);
     }
     capacities->dummy = capacity_for_population(dummy);
-    capacities->graph_prepare = 2 * capacity_for_population(graph_prepare);
     return true;
 }
 
@@ -71,10 +69,9 @@ int32_t derive_ready_queue_capacities(const ReadyQueuePopulations &populations, 
 
     LOG_ERROR(
         "host-orch: ready queue reachable population exceeds %" PRIu64 " (ready=%" PRIu64 "/%" PRIu64 "/%" PRIu64
-        ", sync=%" PRIu64 "/%" PRIu64 "/%" PRIu64 ", dummy=%" PRIu64 ", graph_prepare=%" PRIu64 ")",
+        ", sync=%" PRIu64 "/%" PRIu64 "/%" PRIu64 ", dummy=%" PRIu64 ")",
         READY_QUEUE_CAPACITY_LIMIT, populations.ready[0], populations.ready[1], populations.ready[2],
-        populations.ready_sync[0], populations.ready_sync[1], populations.ready_sync[2], populations.dummy,
-        populations.graph_prepare
+        populations.ready_sync[0], populations.ready_sync[1], populations.ready_sync[2], populations.dummy
     );
     return report_scheduler_error(SIMPLER_ERROR_READY_QUEUE_OVERFLOW);
 }
