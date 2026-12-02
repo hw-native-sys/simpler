@@ -231,6 +231,31 @@
         width: 3px;
         background: #253a36;
       }
+      .address-map {
+        margin-top: 10px;
+      }
+      .address-track {
+        position: relative;
+        height: 16px;
+        background: #e7ece9;
+        border-radius: 3px;
+      }
+      .address-track span {
+        position: absolute;
+        inset-block: 3px;
+        min-width: 2px;
+        background: var(--tone, #73a797);
+      }
+      .address-track .touch {
+        inset-block: 0;
+        background: transparent;
+        border: 2px solid #192f31;
+      }
+      .address-scale {
+        display: flex;
+        justify-content: space-between;
+        gap: 6px;
+      }
       .scroll {
         overflow: auto;
       }
@@ -354,6 +379,21 @@
             for="seek"
           ></output>
         </div>
+        <div class="controls">
+          <label>Access path <select id="filter">
+            <option value="all">All</option>
+            <option value="remote">Remote</option>
+            <option value="sram">Remote + Local</option>
+            <option value="local">Local</option>
+            <option value="global">Global memory</option>
+            <option value="host">Host transfer</option>
+          </select></label>
+          <label>Speed <select id="speed">
+            <option value="0.5">0.5×</option><option value="1" selected>1×</option>
+            <option value="2">2×</option><option value="4">4×</option>
+          </select></label>
+          <label>Jump to <select id="jump" aria-label="Jump to first access by instruction and path"></select></label>
+        </div>
         <div id="story" aria-live="polite">
           <div id="route"></div>
           <code id="detail"></code>
@@ -378,16 +418,7 @@
         <div class="bar">
           <h2 id="journal">Memory operations</h2>
           <div class="controls">
-            <label
-              >Access path
-              <select id="filter">
-                <option value="all">All</option>
-                <option value="remote">Remote</option>
-                <option value="local">Local</option>
-                <option value="global">Global memory</option>
-                <option value="host">Host transfer</option>
-              </select></label
-            ><button id="older">Previous page</button><button id="newer">Next page</button
+            <button id="older">Previous page</button><button id="newer">Next page</button
             ><small id="page"></small>
           </div>
         </div>
@@ -464,6 +495,13 @@
       const hex = (n) => "0x" + n.toString(16),
         span = (a, b) => "[" + hex(a) + ", " + hex(b) + ") · " + (b - a) + " B";
       const footprint = (a) => (a.ranges || [[a.start, a.end]]).map(([s, e]) => span(s, e)).join(" + ");
+      const dmaCopies = new Map();
+      for (const a of accesses) {
+        if (a.actor !== "dma") continue;
+        if (!dmaCopies.has(a.dma_event_index)) dmaCopies.set(a.dma_event_index, {});
+        dmaCopies.get(a.dma_event_index)[a.op] = a;
+      }
+      const dmaCopy = (a) => a?.actor === "dma" ? dmaCopies.get(a.dma_event_index) : undefined;
       function operation(a) {
         if (a.actor === "dma") {
           const endpoint = a.op === "read" ? "source read" : "destination write";
@@ -581,15 +619,18 @@
         );
       }
       let step = 0,
+        position = 0,
         timer = null,
         page = 0,
         applied = 0;
+      let steps = [0];
       const written = new Map(),
         downloads = new Map();
       function applyAccess(a) {
         if (a.actor === "host" && a.op === "read") {
           downloads.set(a.window + ":" + a.start + ":" + a.end, a);
         }
+        a = dmaCopy(a)?.write ?? a;
         if (a.op !== "write") return;
         const footprint = a.operands
           ? a.operands.map((v) => [v.offset, v.offset + v.bytes])
@@ -625,6 +666,32 @@
         );
         return n;
       }
+      function addressTrack(key, low, high, access) {
+        const track = node("div", "address-track");
+        const show = (start, end, cls, kind) => {
+          start = Math.max(start, low);
+          end = Math.min(end, high);
+          if (start >= end) return;
+          const segment = node("span", cls);
+          if (kind) paint(segment, kind);
+          segment.style.left = (100 * (start - low)) / (high - low) + "%";
+          segment.style.width = (100 * (end - start)) / (high - low) + "%";
+          segment.title = span(start, end);
+          track.append(segment);
+        };
+        for (const [begin, end] of written.get(key) || []) show(begin, end);
+        for (const r of regions) {
+          if (r.window !== key) continue;
+          for (const [begin, end] of written.get(key) || [])
+            show(Math.max(begin, r.start), Math.min(end, r.end), "", r.kind);
+        }
+        if (access) for (const [begin, end] of access.ranges || [[access.start, access.end]]) show(begin, end, "touch");
+        const scale = node("div", "address-scale mono");
+        scale.append(node("small", "", hex(low)), node("small", "", hex(high)));
+        const map = node("div", "address-map");
+        map.append(track, scale);
+        return map;
+      }
       const coreKeys = data.used;
       $("core-mode").hidden = coreKeys.length <= 8;
       $("all-cores").onchange = () => renderCards(accesses[step - 1]);
@@ -644,13 +711,14 @@
         const dy = end.bottom - start.bottom;
         const motion = marker.animate(
           [{ transform: "translate(0,0)" }, { transform: `translate(${dx}px,${dy}px)` }],
-          { duration: 550, easing: "ease-in-out" },
+          { duration: 550 / Number($("speed").value), easing: "ease-in-out" },
         );
         motion.onfinish = () => marker.remove();
       }
       function renderCards(a) {
-        const target = a?.window,
-          source = a ? (a.actor === "host" ? "host" : "core-" + a.core) : null;
+        const dma = dmaCopy(a);
+        const target = dma?.write.window ?? a?.window,
+          source = dma?.read.window ?? (a ? (a.actor === "host" ? "host" : "core-" + a.core) : null);
         const list = $("cards");
         list.replaceChildren();
         const focus = coreKeys.length > 8 && !$("all-cores").checked;
@@ -667,7 +735,9 @@
           const h = node("div", "bar");
           h.append(node("h3", "", windowName(key)));
           const role =
-            key === source && key === target
+            dma && active
+              ? (key === source ? "DMA source" : "DMA destination")
+              : key === source && key === target
               ? "Issuer and target"
               : key === source
                 ? "Issuer"
@@ -708,31 +778,44 @@
             }
           } else {
             const segments = written.get(key) || [];
+            const capacity = data.windows[key];
+            const selected = dma && key === source ? dma.read : key === target ? (dma?.write ?? a) : null;
+            if (capacity > 0) {
+              c.append(addressTrack(key, 0, capacity, selected));
+              if (selected) {
+                const padding = Math.max(16, Math.ceil((selected.end - selected.start) / 2));
+                const low = Math.max(0, selected.start - padding), high = Math.min(capacity, selected.end + padding);
+                if (high > low && (low > 0 || high < capacity))
+                  c.append(node("small", "muted", "Zoom to accessed offsets"), addressTrack(key, low, high, selected));
+                c.append(node("div", "mono", footprint(selected)));
+              }
+            }
             for (const [i, r] of regions.entries()) {
               if (r.window !== key) continue;
               const count = segments.reduce(
                 (sum, [s, e]) => sum + Math.max(0, Math.min(e, r.end) - Math.max(s, r.start)),
                 0,
               );
-              if (count || a?.regions.includes(i)) c.append(object(r, count, Boolean(a?.regions.includes(i))));
+              const touched = selected?.regions.includes(i);
+              if (count || touched) c.append(object(r, count, Boolean(touched)));
             }
-            if (key === target && a.regions.length === 0)
-              c.append(node("div", "object current", "Unannotated · " + footprint(a)));
+            if (selected && selected.regions.length === 0)
+              c.append(node("div", "object current", "Unannotated · " + selected.unannotated + " B"));
             if (data.windows[key] !== undefined)
               c.append(node("small", "muted", "Capacity: " + data.windows[key] + " B"));
           }
-          if (!c.querySelector(".object"))
+          if (!c.querySelector(".object") && (key === "host" || !written.get(key)?.length))
             c.append(
               node(
                 "div",
                 "empty",
-                key === "host" ? "No initial host data annotated" : "No writes to annotated data yet",
+                key === "host" ? "No initial host data annotated" : "No recorded writes yet",
               ),
             );
           list.append(c);
         }
         if (a) {
-          const direction = a.op === "read" ? [target, source] : [source, target];
+          const direction = !dma && a.op === "read" ? [target, source] : [source, target];
           animateTransfer(list, ...direction, regions[a.regions[0]]?.kind || "unknown");
         }
       }
@@ -778,22 +861,22 @@
           ),
         );
       }
+      const pageSize = 16;
       function renderRows() {
-        const key = $("filter").value,
-          rows = accesses.map((a, i) => [a, i]).filter(([a]) => key === "all" || a.path === key);
-        const limit = 16,
-          pages = Math.max(1, Math.ceil(rows.length / limit));
+        const pages = Math.max(1, Math.ceil((steps.length - 1) / pageSize));
         page = Math.min(page, pages - 1);
         $("older").disabled = page === 0;
         $("newer").disabled = page === pages - 1;
         $("page").textContent = page + 1 + " / " + pages;
         const table = $("rows");
         table.replaceChildren();
-        for (const [a, i] of rows.slice(page * limit, (page + 1) * limit)) {
-          const b = node("button", "", String(i + 1));
+        const first = page * pageSize + 1;
+        for (let i = first; i < Math.min(first + pageSize, steps.length); i++) {
+          const record = steps[i], a = accesses[record - 1];
+          const b = node("button", "", String(record));
           b.onclick = () => {
             stop();
-            go(i + 1, false);
+            go(i, false);
           };
           const r = textRow(table, [
             b,
@@ -803,11 +886,12 @@
             footprint(a),
             names(a),
           ]);
-          if (i + 1 === step) r.className = "current";
+          if (record === step) r.className = "current";
         }
       }
       function go(value, follow = true) {
-        step = Math.min(accesses.length, Math.max(0, Number(value)));
+        position = Math.min(steps.length - 1, Math.max(0, Number(value)));
+        step = steps[position];
         if (step < applied) {
           written.clear();
           downloads.clear();
@@ -815,19 +899,22 @@
         }
         while (applied < step) applyAccess(accesses[applied++]);
         const a = accesses[step - 1];
-        $("seek").value = step;
-        $("counter").textContent = step + " / " + accesses.length;
-        $("prev").disabled = !step;
-        $("next").disabled = step === accesses.length;
+        $("seek").value = position;
+        $("counter").textContent = position + " / " + (steps.length - 1);
+        $("prev").disabled = !position;
+        $("next").disabled = position === steps.length - 1;
         if (!a) {
           $("route").textContent = "Initial placement";
           $("detail").textContent =
-            "Declared inputs start on the Host. Select Next to see the first measured access.";
+            steps.length > 1 ? "Declared inputs start on the Host. Select Next to see the first matching access."
+              : "No records match this access path.";
         } else {
           const target = windowName(a.window),
             actor = issuer(a);
-          $("route").textContent =
-            a.op === "write"
+          const dma = dmaCopy(a);
+          $("route").textContent = dma
+            ? windowName(dma.read.window) + " → " + windowName(dma.write.window) + " · DMA #" + a.request_id
+            : a.op === "write"
               ? actor + " → " + target + " · Write " + names(a)
               : target + " → " + actor + " · Read " + names(a);
           $("detail").textContent = [
@@ -850,7 +937,7 @@
         $("operand-rows").textContent = a?.operands
           ?.map((v) => `PC ${hex(v.pc)} · ${span(v.offset, v.offset + v.bytes)}`)
           .join("\n") || "";
-        if (follow && $("filter").value === "all") page = Math.floor(Math.max(0, step - 1) / 16);
+        if (follow) page = Math.floor(Math.max(0, position - 1) / pageSize);
         renderCards(a);
         renderSlice(a);
         renderRows();
@@ -871,35 +958,64 @@
         timer = null;
         $("play").textContent = "Play";
       }
+      function startTimer() {
+        clearInterval(timer);
+        timer = setInterval(() => {
+          go(position + 1);
+          if (position === steps.length - 1) stop();
+        }, 760 / Number($("speed").value));
+      }
       $("play").onclick = () => {
         if (timer) {
           stop();
           return;
         }
-        if (step === accesses.length) go(0);
+        if (position === steps.length - 1) go(0);
         $("play").textContent = "Pause";
-        timer = setInterval(() => {
-          go(step + 1);
-          if (step === accesses.length) stop();
-        }, 760);
+        startTimer();
       };
-      $("play").disabled = !accesses.length;
+      $("speed").onchange = () => { if (timer) startTimer(); };
       $("prev").onclick = () => {
         stop();
-        go(step - 1);
+        go(position - 1);
       };
       $("next").onclick = () => {
         stop();
-        go(step + 1);
+        go(position + 1);
       };
-      $("seek").max = accesses.length;
       $("seek").oninput = (e) => {
         stop();
         go(e.target.value);
       };
-      $("filter").onchange = () => {
-        page = 0;
-        renderRows();
+      function selectPath() {
+        stop();
+        const path = $("filter").value;
+        steps = [0];
+        const jump = $("jump");
+        jump.replaceChildren(new Option("Choose an access", ""), new Option("Initial placement", 0));
+        const seen = new Set();
+        for (const [i, a] of accesses.entries()) {
+          if (!(path === "all" || path === a.path || (path === "sram" && ["local", "remote"].includes(a.path)))) continue;
+          if (a.actor === "dma" && a.op === "write" && path !== "local") continue;
+          const label = paths[a.path] + " · " + operation(a) + (a.footprint_bytes === undefined ? "" : " · " + a.op);
+          if (!seen.has(label)) {
+            jump.add(new Option("#" + (i + 1) + " · " + label, steps.length));
+            seen.add(label);
+          }
+          steps.push(i + 1);
+        }
+        $("seek").max = steps.length - 1;
+        $("play").disabled = steps.length === 1;
+        const next = steps.findIndex((record) => record >= step);
+        go(next === -1 ? steps.length - 1 : next);
+      }
+      $("filter").onchange = selectPath;
+      $("jump").onchange = () => {
+        if ($("jump").value !== "") {
+          stop();
+          go($("jump").value);
+        }
+        $("jump").selectedIndex = 0;
       };
       $("older").onclick = () => {
         page--;
@@ -909,7 +1025,7 @@
         page++;
         renderRows();
       };
-      go(0);
+      selectPath();
     </script>
   </body>
 </html>

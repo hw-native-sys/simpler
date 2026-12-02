@@ -193,11 +193,12 @@ python -m simpler_setup.tools.wse.memory_report "$run_dir"
 | ------ | ------------- |
 | `memory_access_records.jsonl` and `memory_accesses.json` | Raw records and decoded Tile, scalar and DMA accesses give the physical issuer, target window, byte ranges and traffic. The decoded data can be consumed independently. |
 | `merged_swimlane.json` | Open in Perfetto. Inspect PE instructions on the issuing kernel lane and DMA requests on the Core’s DMA lane. Swimlane and access records use the same capture ID and monotonic clock. |
-| `wse_memory_report.html` | Open locally. Step through Host copies, local computation and cross-Core transfers, inspect touched byte ranges and compare measured remote traffic with declared expectations. |
+| `wse_memory_report.html` | Open locally. Filter replay by access path, adjust playback speed, and inspect the full window or zoom in on touched offsets. Earlier writes stay visible in the placement view. Compare measured remote traffic with declared expectations. |
 
 For DMA, the collector observes a completed engine request. Its source read and destination write
 share a request ID and completion timestamp. Row ranges exclude stride gaps, and transferred bytes
 include every row. The remote payload is counted once as a read; the destination write is local.
+The animation opens one step per DMA request and highlights the exact row ranges in both windows.
 For an example with two issuers and a strided request, run
 `tests.st.wse.host_build_graph.dma.test_dma_exchange` under the same launcher with `--sync`.
 The swimlane can link a DMA notification to a PE's measured acquire when the PE observed a
