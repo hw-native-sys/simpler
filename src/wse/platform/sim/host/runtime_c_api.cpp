@@ -21,6 +21,7 @@
  */
 
 #include "device_runner.h"
+#include "host_log.h"
 #include "runtime_c_api.h"
 #include <algorithm>
 #include <cstdio>
@@ -29,6 +30,18 @@
 extern "C" {
 
 int requires_aicpu_executor(void) { return 0; }
+
+int bind_global_memory_ctx(DeviceContextHandle ctx, int fd, int charge_capacity) {
+    if (!ctx || fd < 0) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+    auto *runner = static_cast<DeviceRunner *>(ctx);
+    try {
+        runner->bind_global_memory(fd, charge_capacity != 0);
+        return 0;
+    } catch (const std::exception &e) {
+        LOG_ERROR("Shared global memory initialization failed: %s", e.what());
+        return PTO_RUNTIME_ERR_INTERNAL;
+    }
+}
 
 int get_fixed_memory_window_ctx(DeviceContextHandle ctx, int32_t core_id, uint64_t *base, uint64_t *bytes) {
     if (!base || !bytes) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;

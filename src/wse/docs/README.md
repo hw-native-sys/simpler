@@ -47,8 +47,8 @@ The default has 40 Cores, four PEs per Core, and 100 MiB SRAM per Core, includin
 a 256 KiB runtime reservation. Change this build input and rebuild to use another
 fixed device model. Configuration is not changed through Python during execution.
 
-Worker initialization maps local SRAM, chip-global memory and the two chip-shared
-synchronization regions. The host gets data addresses with
+Worker initialization maps local SRAM, the GM domain shared by four Device IDs,
+and the two synchronization regions on each Device. The host gets data addresses with
 `worker.get_base_addr(coreid=...)` or `worker.get_base_addr(memory="global")`.
 A kernel obtains its synchronization region from its execution context with
 `get_kernel_sync_region(args)`. See [device memory layout and ownership](sram.md).

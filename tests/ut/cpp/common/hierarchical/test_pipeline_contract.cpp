@@ -12,6 +12,7 @@
 #include <optional>
 #include <string>
 #include <type_traits>
+#include <utility>
 
 #include <gtest/gtest.h>
 
@@ -21,11 +22,12 @@
 
 namespace {
 
-// The binding passes the existing parameters positionally. Borrowed context
-// generation is appended and optional; an insertion would change those callers.
+// The binding passes these parameters positionally. Append new optional parameters
+// so existing callers keep the same argument order.
 using ExpectedChipWorkerInit = void (ChipWorker::*)(
     const std::string &, const std::string &, const std::string &, const std::string &, int, const CallConfig *, bool,
-    const std::string &, const std::string &, bool, uint64_t, bool, uint32_t, std::optional<uint64_t>
+    const std::string &, const std::string &, bool, uint64_t, bool, uint32_t, std::optional<uint64_t>,
+    std::optional<std::pair<int, bool>>
 );
 static_assert(
     std::is_same_v<decltype(&ChipWorker::init), ExpectedChipWorkerInit>,

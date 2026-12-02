@@ -286,7 +286,7 @@ void ChipWorker::init(
     const std::string &dispatcher_path, int device_id, const CallConfig *prewarm_config, bool enable_sdma,
     const std::string &sim_context_path, const std::string &sdma_warmup_path, bool collect_across_runs,
     uint64_t workspace_budget_bytes, bool manage_workspace, uint32_t requested_pipeline_depth,
-    std::optional<uint64_t> borrowed_context_generation
+    std::optional<uint64_t> borrowed_context_generation, std::optional<std::pair<int, bool>> global_memory_backing
 ) {
     if (finalized_) {
         throw std::runtime_error("ChipWorker already finalized; cannot reinitialize");
@@ -603,6 +603,12 @@ void ChipWorker::init(
     int init_rc = 0;
     std::string init_error_detail;
     try {
+        if (global_memory_backing) {
+            auto bind = module->required<decltype(&bind_global_memory_ctx)>("bind_global_memory_ctx");
+            const auto [fd, charge_capacity] = *global_memory_backing;
+            if (bind(device_ctx_, fd, charge_capacity) != 0)
+                throw std::runtime_error("failed to attach shared global memory to device");
+        }
         std::vector<uint8_t> aicpu_bytes;
         if (requires_aicpu) {
             aicpu_bytes = read_binary_file(aicpu_path);
