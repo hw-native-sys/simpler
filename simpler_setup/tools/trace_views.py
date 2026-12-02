@@ -1,0 +1,142 @@
+# Copyright (c) PyPTO Contributors.
+# This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+# CANN Open Software License Agreement Version 2.0 (the "License").
+# Please refer to the License for details. You may not use this file except in compliance with the License.
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+# INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+# See LICENSE in the root of the software repository for the full text of the License.
+# -----------------------------------------------------------------------------------------------------------
+"""Separate a single-chip merged trace into HostTrace and ChipSwimlane documents."""
+
+import argparse
+import copy
+import hashlib
+import json
+from pathlib import Path
+from typing import Any
+
+from .trace_clock import shift_timestamp_details
+
+HOST_META = frozenset({"host_async", "host_orch", "host_threads", "host_run_lifetimes", "host_graph_entry"})
+DEVICE_META = frozenset(
+    {
+        "graph_scheduler",
+        "clock_alignment",
+        "placement",
+        "host_capture",
+        "host_records_complete",
+        "relation",
+        "cross_domain_latency_available",
+        "trace_status",
+    }
+)
+
+
+def _flow_key(event):
+    return (
+        event.get("cat"),
+        event.get("name"),
+        event.get("scope"),
+        json.dumps(event.get("id2", event.get("id")), sort_keys=True),
+    )
+
+
+def _view_events(events, pids):
+    flows = {}
+    for event in events:
+        if event.get("ph") in ["s", "t", "f"]:
+            flows.setdefault(_flow_key(event), []).append(event)
+    allowed = {
+        key
+        for key, group in flows.items()
+        if all(e.get("pid") in pids for e in group)
+        and any(e["ph"] == "s" for e in group)
+        and any(e["ph"] == "f" for e in group)
+    }
+    return [
+        copy.deepcopy(e)
+        for e in events
+        if e.get("pid") in pids and (e.get("ph") not in ["s", "t", "f"] or _flow_key(e) in allowed)
+    ]
+
+
+def _document(source, events, kind, pair_id) -> dict[str, Any]:
+    metadata = copy.deepcopy(source.get("metadata", {}))
+    offset = round(min((e["ts"] for e in events if "ts" in e), default=0) * 1000) / 1000
+    for event in events:
+        if "ts" in event:
+            event["ts"] -= offset
+        if "args" in event:
+            event["args"] = shift_timestamp_details(event["args"], offset)
+    for key in DEVICE_META if kind == "HostTrace" else HOST_META:
+        metadata.pop(key, None)
+    metadata = shift_timestamp_details(metadata, offset)
+    original_origin = source.get("metadata", {}).get("timeline_origin_ns")
+    if original_origin is not None:
+        metadata["timeline_origin_ns"] = original_origin + round(offset * 1000)
+    metadata["split_view"] = dict(
+        pair_id=pair_id,
+        kind=kind,
+        source_time_offset_us=offset,
+        source_timeline_origin_ns=original_origin,
+        time_axis="Host CLOCK_MONOTONIC relative" if kind == "HostTrace" else "single-chip device-relative",
+        mapping="source_ts_us = displayed_ts_us + source_time_offset_us",
+        source_clock_alignment=copy.deepcopy(source.get("metadata", {}).get("clock_alignment")),
+    )
+    metadata["layout"] = "host_trace" if kind == "HostTrace" else "device_chip_swimlane"
+    return dict(displayTimeUnit=source.get("displayTimeUnit", "ns"), traceEvents=events, metadata=metadata)
+
+
+def split_trace_views(source):
+    """Return standalone views with common pair identity and independent zero origins.
+
+    This input contract is one chip: Host pid1 and device pids2/3/4 (optional7).
+    Cross-view flows are omitted; original timing and mapping remain recoverable.
+    """
+    metadata = source.get("metadata", {})
+    if metadata.get("recorded_window") or metadata.get("layout") in {"host_trace", "device_chip_swimlane"}:
+        raise ValueError("unsupported layout for single-chip Host/device splitting")
+    if metadata.get("runtime") != "host_build_graph" or metadata.get("scheduler_model") == "calendar":
+        raise ValueError("trace view split requires a single-chip A3 HBG AICPU trace")
+    unknown = {e.get("pid") for e in source["traceEvents"]} - {1, 2, 3, 4, 6, 7}
+    if unknown:
+        raise ValueError(f"trace view split requires a single-chip trace; unexpected processes {unknown}")
+    digest = hashlib.sha256()
+    for chunk in json.JSONEncoder(sort_keys=True, separators=(",", ":")).iterencode(source):
+        digest.update(chunk.encode())
+    pair_id = digest.hexdigest()[:24]
+    host = _document(source, _view_events(source["traceEvents"], {1}), "HostTrace", pair_id)
+    device = _document(source, _view_events(source["traceEvents"], {2, 3, 4, 6, 7}), "ChipSwimlane", pair_id)
+    return host, device
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("input", type=Path)
+    parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument(
+        "--chip-host-orch", action="store_true", help="add paired current-invocation Host Orch to ChipSwimlane"
+    )
+    args = parser.parse_args()
+    host, device = split_trace_views(json.loads(args.input.read_text()))
+    if args.chip_host_orch:
+        from .chip_host_context import attach_host_orch  # noqa: PLC0415
+
+        device = attach_host_orch(host, device)
+    args.output_dir.mkdir(parents=True, exist_ok=True)
+    created = []
+    try:
+        for name, document in [("HostTrace.json", host), ("ChipSwimlane.json", device)]:
+            path = args.output_dir / name
+            with path.open("x") as stream:
+                created.append(path)
+                json.dump(document, stream, separators=(",", ":"))
+            print(path)
+    except BaseException:
+        for path in created:
+            path.unlink()
+        raise
+
+
+if __name__ == "__main__":
+    main()

@@ -723,6 +723,67 @@ python -m simpler_setup.tools.swimlane_converter \
     build_output/<case>/dfx_outputs --dispatch-id 17:5
 ```
 
+#### Graph lifecycle and standalone views
+
+A3 HBG Graph detail appears within **AICPU Scheduler**. `Graph Init` is the
+recorded instance-initialization interval on its actual thread. `Prepare &
+Publish` spans consecutive materialization slices for one Graph on one thread;
+its details retain slice counts and measured preparation/publication sums.
+The span includes gaps and does not represent continuous CPU utilization.
+A handoff to another Graph or another thread starts a separate span.
+
+Two logical tracks follow the observed preparation thread:
+
+- **Dependencies Ready / First Start / Last End**: timestamp markers for the
+  post-open external readiness observation and the first/last physical kernel boundaries.
+  Readiness is sampled after the gate opens; a concurrently dispatched kernel can
+  start before this observation. Its readiness-to-start delta can therefore be
+  negative and is not an exact measurement of gate-opening latency.
+- **Graph Finish**: the measured completion and external consumer-release
+  processing interval. Logical completion occurs within this interval.
+
+The markers retain the actual scheduler thread or executing core in their
+attributes. They summarize observations rather than add hardware actors.
+Instances join by `(run_epoch, outer_task_id)`; missing evidence stays missing.
+First runnable time is not inferred from readiness or publication.
+
+Split one single-chip A3 HBG AICPU trace into separately viewable documents:
+
+```bash
+python -m simpler_setup.tools.trace_views merged_swimlane.json \
+    --output-dir views
+```
+
+`views/ChipSwimlane.json` contains device processes 2–4 and lifecycle process 6
+when present. A3 scheduler overhead counters are under process 2.
+`views/HostTrace.json` preserves the recorded Host input lanes.
+Host buffer details remain attachment inputs until `--chip-host-orch` is requested.
+Each view starts at its own zero, with the shared source mapping saved in
+`metadata.split_view`. Cross-view arrows are omitted; internal device flows
+retain their identity. This splitter accepts a single chip, not a merged
+multi-Rank timeline. Recorded-window layouts are rejected because they assign
+process IDs by data population rather than this Host/device contract.
+
+To include the current native invocation's Host orchestration above the device
+tracks, collect Host buffer records alongside its Host clock-alignment log and
+add `--chip-host-orch` to the split command. The converter reads the sibling
+`host_phase_records.jsonl` and `host_clock_alignment.*.log` files. Full native
+identity (PID, invocation, run, dispatch, epoch, slot, generation), matching pair
+identity, common source origin, and saved alignment are required. Missing or
+ambiguous evidence rejects the attachment. Only active threads of that invocation
+are included. Existing paired documents can also be composed directly:
+
+```bash
+python -m simpler_setup.tools.chip_host_context \
+    --host views/HostTrace.json --device views/ChipSwimlane.json \
+    -o chip_with_host_orch.json
+```
+
+Device intervals and internal relative timing are preserved. Host/device
+placement retains the original alignment uncertainty; a displayed cross-domain
+gap is not an exact launch-latency measurement. The launch timestamp is retained
+in `metadata.host_orch_context`.
+
 ### Optional alignment embedded in a single capture
 
 For `host_build_graph` captures, single-file conversion prefers sibling

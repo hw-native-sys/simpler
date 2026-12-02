@@ -7,6 +7,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
+import builtins
 import copy
 import json
 import os
@@ -19,6 +20,7 @@ from _capture_builder import Capture
 from simpler_setup.tools import sched_overhead_analysis
 from simpler_setup.tools import swimlane_converter as sc
 from simpler_setup.tools._runtime_dispatch import HBG_RUNTIME
+from simpler_setup.tools.trace_views import split_trace_views
 
 
 def _capture(frequency=1_000_000_000):
@@ -582,3 +584,69 @@ def test_background_capture_accepts_logs_without_run_identity(tmp_path, monkeypa
     assert "run_epoch" not in log.read_text()
     _convert(monkeypatch, path)
     assert json.loads(path.read_text())["metadata"]["clock_alignment"]["status"] == "bounded"
+
+
+def test_native_alignment_matches_parent_dispatch_separately_from_device_epoch(tmp_path):
+    path, log = _artifacts(tmp_path)
+    raw = json.loads(path.read_text())
+    raw["aicore_tasks"][0][6] = 19
+    path.write_text(json.dumps(raw))
+    log.write_text(log.read_text().replace("generation=1", "generation=1 run_epoch=19"))
+    enriched, placement = sc._prepare_capture_clock_alignment(path)
+    assert placement is not None
+    identity = enriched["metadata"]["clock_alignment"]["host_identity"]
+    assert identity["run_id"] == 1 and identity["run_epoch"] == 19
+    assert identity["os_pid"] == 42 and identity["host_invocation"] == 1
+
+
+@pytest.mark.parametrize("unreadable", ["clock_log", "phase_records"])
+def test_optional_host_context_io_failure_preserves_conversion_with_saved_alignment(
+    tmp_path, monkeypatch, capsys, unreadable
+):
+    path, log = _artifacts(tmp_path)
+    _convert(monkeypatch, path)
+    saved = path.read_bytes()
+    records = tmp_path / "host_phase_records.jsonl"
+    records.write_text(json.dumps(dict(pid=42, inv=1, records=[])) + "\n")
+    blocked_path = log if unreadable == "clock_log" else records
+    owner = type(path) if unreadable == "clock_log" else builtins
+    original_open = owner.open
+    blocked = []
+
+    def deny_optional_read(self, *args, **kwargs):
+        if isinstance(self, (str, os.PathLike)) and os.fspath(self) == os.fspath(blocked_path):
+            blocked.append(self)
+            raise PermissionError("injected optional Host context read failure")
+        return original_open(self, *args, **kwargs)
+
+    monkeypatch.setattr(owner, "open", deny_optional_read)
+    output = tmp_path / "optional-host.json"
+    _convert(monkeypatch, path, "-o", str(output))
+    assert blocked == [blocked_path]
+    assert output.exists() and json.loads(output.read_text())["traceEvents"]
+    assert path.read_bytes() == saved
+    assert "optional Host context" in capsys.readouterr().err
+
+
+def test_recorded_window_cannot_be_split_as_the_single_chip_process_layout(tmp_path):
+    data = sc._decode_perf_data(_recorded_capture())
+    output = tmp_path / "recorded.json"
+    sc.generate_chrome_trace_json(
+        data["tasks"], output, runtime_name=data["runtime"], timeline_metadata=data["timeline_metadata"]
+    )
+    with pytest.raises(ValueError, match="unsupported layout"):
+        split_trace_views(json.loads(output.read_text()))
+
+
+@pytest.mark.parametrize("malformed", ["utf8", "missing_identity"])
+def test_malformed_optional_host_records_warn_and_keep_saved_alignment(tmp_path, monkeypatch, capsys, malformed):
+    path, _log = _artifacts(tmp_path)
+    _convert(monkeypatch, path)
+    before = path.read_bytes()
+    records = tmp_path / "host_phase_records.jsonl"
+    records.write_bytes(b"\xff\n" if malformed == "utf8" else b'{"records":[]}\n')
+    output = tmp_path / "ordinary.json"
+    _convert(monkeypatch, path, "-o", str(output))
+    assert output.exists() and path.read_bytes() == before
+    warning = capsys.readouterr().err
+    assert "optional Host context" in warning and str(tmp_path) in warning
