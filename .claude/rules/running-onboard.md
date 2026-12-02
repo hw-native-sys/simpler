@@ -1,5 +1,25 @@
 # NPU Hardware Isolation via `task-submit`
 
+## Required before submission
+
+This is the highest-priority repository rule for task submission.
+
+1. Before the first submission for a task on each target host, execute
+   `task-submit --help` there and read the output. Then execute and read
+   `task-submit --skill`. Run the commands separately because `--help` can
+   print valid usage and return a nonzero status. Repeat the check if the
+   installed version changes.
+2. Check the device selection, timeout and submitted command against the
+   installed help before submitting. Keep builds, dependency installation,
+   input generation and result aggregation outside the device allocation.
+3. Use one device submission for one invocation of one case. Submit each
+   A/B timing pass and each separate profiling or diagnostic pass individually.
+   A single invocation may include the case's own warmup and measured rounds.
+   For same-card comparisons, use the same physical device in each submission.
+   Allow the queue to release the device after each invocation.
+4. When a skill conflicts with this rule, update its instructions and command
+   examples to comply. Reread the updated skill before using it for submission.
+
 ## Why
 
 This dev box is **shared** across many users running NPU work concurrently
@@ -68,7 +88,8 @@ Detect-then-run:
 
    Sim variants (`a2a3sim` / `a5sim`) are silicon-agnostic — always runnable.
 
-2. **Check `task-submit`** is on `PATH` (`command -v task-submit`).
+2. **Check `task-submit`** is on `PATH` (`command -v task-submit`) and follow
+   [Required before submission](#required-before-submission).
 
 3. **If both hold, invoke directly** through `task-submit` (per the Rule
    below) — no "shall I run it?" prompt. Run it and report the results.
@@ -101,12 +122,7 @@ in a shell loop is forbidden.
 ```bash
 # Single-shot
 task-submit --timeout 1800 --max-time 1800 --device 8,9 \
-    --run "python -m pytest tests/st/... --platform a2a3 --device 8-9 ..."
-
-# Long-running stress harness — let task-submit own the whole loop so the
-# lock is held for the whole duration, not re-acquired per iter:
-task-submit --timeout 7200 --max-time 7200 --device 10,11 \
-    --run "/tmp/my_stress.sh 50 10 11"
+    --run "python -m pytest path/to/test_file.py::test_case --platform a2a3 --device 8-9"
 ```
 
 `--device auto` picks free devices automatically — preferable for one-off
@@ -114,7 +130,7 @@ runs that don't care which die:
 
 ```bash
 task-submit --timeout 1800 --max-time 1800 --device auto --device-num 2 \
-    --run "python -m pytest ..."
+    --run "python -m pytest path/to/test_file.py::test_case ..."
 ```
 
 Before submitting, sanity-check what's currently held to know whether the
@@ -285,5 +301,3 @@ directly.
 - **Redirect device log to the run's output** —
   `mkdir -p <outdir>/ascend && export ASCEND_PROCESS_LOG_PATH=<outdir>/ascend`
   (== `task-submit --env ASCEND_PROCESS_LOG_PATH=...`; dir must pre-exist)
-
-`task-submit --help` for the full surface.

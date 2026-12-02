@@ -494,14 +494,32 @@ inline std::vector<PeerTask> plan_peer_notifications(
     plan_spmd_notifications(phase, waits, tmpl, endpoints, result, image, enable_peer_hints);
     if (!enable_peer_hints) return {};
 
-    const uint32_t first_vector_row = tmpl.indexes[workers / PLATFORM_CORES_PER_BLOCKDIM];
-    for (size_t i = first_vector_row; i < tmpl.rows.size(); ++i) {
-        const auto task = percounter_order_task_id(tmpl.rows[i].entry);
-        if (result[task].spmd_targets.empty()) continue;
-        const uint32_t offset = tmpl.rows_offset + i * sizeof(CalendarExecutionRow);
-        auto execution = image.load<CalendarExecutionRow>(offset);
-        execution.flags |= CALENDAR_EXEC_SPMD_SEND;
-        image.store(offset, execution);
+    const auto suppress_redundant_local_hint = [&](size_t task, size_t cluster, size_t next) {
+        const auto &source = phase.tasks[task];
+        const auto &targets = result[task].spmd_targets;
+        // Other clusters in the synchronized cohort still notify this CUBE.
+        if (!source.is_mix || !source.sync_start || source.block_num <= 1 || targets.size() != 1 ||
+            targets[0] != cluster)
+            return false;
+        const auto &row = tmpl.rows[next];
+        if (row.local_join == CALENDAR_NO_JOIN || tmpl.joins[row.local_join].leader_lane != 0) return false;
+        const auto &dependencies = waits.task_fanins[percounter_order_task_id(row.entry)];
+        return dependencies.size() == 1 && dependencies[0] == static_cast<int32_t>(task);
+    };
+    const size_t clusters = workers / PLATFORM_CORES_PER_BLOCKDIM;
+    for (size_t worker = clusters; worker < workers; ++worker) {
+        const size_t cluster = (worker - clusters) / (PLATFORM_CORES_PER_BLOCKDIM - 1);
+        const size_t end = tmpl.indexes[worker + 1];
+        for (size_t i = tmpl.indexes[worker]; i < end; ++i) {
+            const auto task = percounter_order_task_id(tmpl.rows[i].entry);
+            if (result[task].spmd_targets.empty()) continue;
+            const uint32_t offset = tmpl.rows_offset + i * sizeof(CalendarExecutionRow);
+            auto execution = image.load<CalendarExecutionRow>(offset);
+            execution.flags |= CALENDAR_EXEC_SPMD_SEND;
+            if (i + 1 < end && suppress_redundant_local_hint(task, cluster, i + 1))
+                execution.flags |= CALENDAR_EXEC_SPMD_DEFER_ONLY;
+            image.store(offset, execution);
+        }
     }
     if (image.peer_single_waits != 0 || image.peer_double_waits != 0 || image.peer_spmd_edges != 0) {
         image.peer_endpoints_offset = image.allocate<CalendarPeerEndpoint>(workers);

@@ -162,7 +162,7 @@ def _check_successful_capture(raw):
     assert len(executed) == len(tasks) and executed <= retired
 
 
-def _check_output(values, capacity, blocks, mask, *, failed):
+def _check_output(values, capacity, blocks, mask, *, failed, successor_returned):
     records = values[0].view(capacity * 3 + 1, 16)
     expected = torch.zeros_like(records)
     for block in range(blocks):
@@ -176,7 +176,7 @@ def _check_output(values, capacity, blocks, mask, *, failed):
             expected[block * 3 + lane, 12:14] = row[12:14]
     torch.testing.assert_close(records, expected, rtol=0, atol=0)
     summary = torch.zeros_like(values[1])
-    if not failed:
+    if successor_returned:
         summary[0] = blocks * bin(mask).count("1")
     torch.testing.assert_close(values[1], summary, rtol=0, atol=0)
 
@@ -184,18 +184,28 @@ def _check_output(values, capacity, blocks, mask, *, failed):
 def _check_failed_capture(raw, root_id, blocks, mask, lane, *, nonreturning=False, stall_ms=_STALL_MS):
     events = raw["calendar_task_events"]["records"]
     returns = [row for row in events if row["kind"] == "kernel_end"]
-    assert all(row["task_id"] == root_id and row["block_count"] == blocks for row in returns), (
-        "a successor returned after the injected root timeout"
-    )
+    root_returns = [row for row in returns if row["task_id"] == root_id]
+    assert all(row["block_count"] == blocks for row in root_returns)
+    successors = [row for row in returns if row["task_id"] != root_id]
+    assert len(successors) <= 1
     stalled_lanes = {1, 2} if mask in (2, 4) else {lane}
-    stalled = [row for row in returns if row["block_index"] == 0 and row["cluster_lane"] in stalled_lanes]
+    stalled = [row for row in root_returns if row["block_index"] == 0 and row["cluster_lane"] in stalled_lanes]
     if nonreturning:
         assert not stalled, "the non-returning kernel produced a return record"
+        assert not successors, "the successor ran with an unfinished input"
     else:
         assert len(stalled) == 1, stalled
         (execution,) = stalled
         frequency = raw["metadata"]["clock_freq_hz"]
         assert execution["cycles"] - execution["kernel_start_cycles"] >= stall_ms * frequency // 1000
+        # Bounded returns can publish DONE before a lane reaches its next EXIT checkpoint.
+        if successors:
+            (successor,) = successors
+            assert successor["block_count"] == 1
+            assert len(root_returns) == blocks * bin(mask).count("1"), "successor ran with an unfinished input"
+            assert successor["kernel_start_cycles"] >= max(row["finish_cycles"] for row in root_returns), (
+                "successor started before its inputs finished"
+            )
     lifecycle = raw["aicpu_lifecycle_records"]
     assert {row["aicpu_thread_id"] for row in lifecycle} == {0, 1}
     observers = [row for row in lifecycle if row.get("observe_start_cycles")]
@@ -203,6 +213,7 @@ def _check_failed_capture(raw, root_id, blocks, mask, lane, *, nonreturning=Fals
         row["observe_end_cycles"] >= row["observe_start_cycles"] and row["sinks_observed_cycles"] == 0
         for row in observers
     )
+    return bool(successors)
 
 
 @pytest.mark.timeout(300)
@@ -545,6 +556,7 @@ def _run_pass(  # noqa: PLR0912 -- one Worker owns healthy, failed, and cleanup 
     failed = False
     run_in_flight = False
     evidence = []
+    healthy_root = None
     proof_call = {
         "platform": platform,
         "device": int(device_id),
@@ -590,10 +602,19 @@ def _run_pass(  # noqa: PLR0912 -- one Worker owns healthy, failed, and cleanup 
             path, raw = _capture(prefix)
             run_epoch = _check_calendar_capture(raw, native_graph)
             proof_call.update(capture=str(path), capture_run_epoch=run_epoch)
-            if not failed:
-                root_id, launched = _root_block_num(raw)
+            if failed:
+                assert run_epoch > evidence[-1]["run_epoch"]
+                assert healthy_root is not None
+                root_id, launched = healthy_root
+                successor_returned = _check_failed_capture(
+                    raw, root_id, launched, mask, lane, nonreturning=nonreturning, stall_ms=stall_ms
+                )
+            else:
+                healthy_root = _root_block_num(raw)
+                _, launched = healthy_root
                 assert blocks < 0 or launched == blocks
                 _check_two_wave_topology(raw, launched, mask, two_wave)
+                successor_returned = True
             # A STARS-killed op can poison device access; its D2H output is
             # not readable evidence. Host-exported failure records remain
             # mandatory and must not masquerade as a successful capture.
@@ -601,10 +622,8 @@ def _run_pass(  # noqa: PLR0912 -- one Worker owns healthy, failed, and cleanup 
                 assert len(buffers) == len(values)
                 for buffer, value in zip(buffers, values):
                     worker.copy_from(value, buffer)
-                _check_output(values, capacity, launched, mask, failed=failed)
+                _check_output(values, capacity, launched, mask, failed=failed, successor_returned=successor_returned)
             if failed:
-                assert run_epoch > evidence[-1]["run_epoch"]
-                _check_failed_capture(raw, root_id, launched, mask, lane, nonreturning=nonreturning, stall_ms=stall_ms)
                 if not nonreturning:
                     assert values[0].view(-1, 16)[lane, 0] == 1
                 rejected_count = worker.scheduler_mode_publish_count

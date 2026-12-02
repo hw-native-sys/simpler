@@ -321,6 +321,53 @@ TEST(CalendarPhases, FullVectorWaveSkipsBroadcastOnlyForItsSoleMixConsumer) {
     }
 }
 
+TEST(CalendarPhases, OnlyTheAdjacentLocalMixFollowerCanSkipAnOrdinaryHint) {
+    constexpr uint32_t clusters = 4;
+    const std::vector<std::vector<int32_t>> fanins{{}, {0}};
+    auto tasks = cube_tasks(fanins);
+    tasks[0].is_mix = true;
+    tasks[0].active_mask = 7;
+    tasks[0].subtask_count = 3;
+    tasks[0].block_num = clusters;
+    tasks[1].is_mix = true;
+    tasks[1].active_mask = 3;
+    tasks[1].subtask_count = 2;
+
+    for (const bool sync_source : {true, false}) {
+        SCOPED_TRACE(sync_source);
+        tasks[0].sync_start = sync_source;
+        std::vector<CalendarPhase> phases;
+        ASSERT_TRUE(plan_calendar_phases(tasks, {}, &phases));
+        auto plan = std::make_shared<CalendarPlan>();
+        ASSERT_TRUE(build_static_calendar(phases[0].tasks, clusters, {}, plan.get()));
+        RangeCalendarImage image;
+        ASSERT_TRUE(build_range_calendar({{&phases[0], plan, false}}, {}, tasks.size(), clusters, &image));
+        const auto sender = image.load<CalendarSpmdPeerExtra>(image.extras[0].offset);
+        ASSERT_EQ(sender.target_count, 1U);
+        ASSERT_LT(sender.single_worker, clusters);
+
+        const auto header = image.load<CalendarRangeHeader>(0);
+        uint32_t senders = 0;
+        uint32_t defer_only = 0;
+        for (uint32_t i = 0; i < header.range_count; ++i) {
+            const auto range = image.load<CalendarRange>(header.range_offset + i * sizeof(CalendarRange));
+            for (uint32_t j = 0; j < range.row_count; ++j) {
+                const auto row = image.load<CalendarExecutionRow>(range.rows_offset + j * sizeof(CalendarExecutionRow));
+                if ((row.flags & CALENDAR_EXEC_SPMD_SEND) != 0) ++senders;
+                if ((row.flags & CALENDAR_EXEC_SPMD_DEFER_ONLY) == 0) continue;
+                EXPECT_NE(row.flags & CALENDAR_EXEC_SPMD_SEND, 0);
+                ASSERT_LT(j + 1, range.row_count);
+                const auto next =
+                    image.load<CalendarExecutionRow>(range.rows_offset + (j + 1) * sizeof(CalendarExecutionRow));
+                EXPECT_NE(next.mix_delta, 0U);
+                ++defer_only;
+            }
+        }
+        EXPECT_EQ(senders, 2 * clusters);
+        EXPECT_EQ(defer_only, sync_source ? 1U : 0U);
+    }
+}
+
 TEST(CalendarPhases, SharedFanoutRebindsAddressesAndHandlesDifferentInitialTokens) {
     RangeCalendarImage image;
     image.bytes.resize(sizeof(CalendarRangeHeader));

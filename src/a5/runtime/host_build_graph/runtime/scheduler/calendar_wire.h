@@ -114,6 +114,7 @@ struct alignas(32) CalendarRange {
 enum : uint16_t {
     CALENDAR_EXEC_ROLE_MASK = 3,
     CALENDAR_EXEC_SYNC_START = 1 << 2,
+    CALENDAR_EXEC_SPMD_DEFER_ONLY = 1 << 3,
     CALENDAR_EXEC_CONTROL = 1 << 4,
     CALENDAR_EXEC_SINK = 1 << 5,
     CALENDAR_EXEC_PREDICATE = 1 << 6,

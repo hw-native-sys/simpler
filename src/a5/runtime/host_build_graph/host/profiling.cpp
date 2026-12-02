@@ -95,6 +95,7 @@ const char *task_event_name(PercounterTaskEventKind kind) {
     case PercounterTaskEventKind::PeerPeriodicReady:
         return "peer_dmb_periodic_ready";
     case PercounterTaskEventKind::PeerInitialProof:
+    case PercounterTaskEventKind::PeerInitialCountProof:
         return "peer_dmb_initial_proof";
     case PercounterTaskEventKind::PeerObserved:
         return "peer_dmb_observed";
@@ -179,6 +180,8 @@ bool export_profile(const ProfileOwner &owner) {
         if (event.kind == PercounterTaskEventKind::PeerPeriodicReady)
             task_events << ",\"cycles_since_last_check\":" << (event.detail >> 32)
                         << ",\"ready_inputs\":" << uint32_t(event.detail);
+        if (event.kind == PercounterTaskEventKind::PeerInitialCountProof)
+            task_events << ",\"ready_inputs\":" << event.detail;
         if (event.kind == PercounterTaskEventKind::PeerObserved ||
             event.kind == PercounterTaskEventKind::PeerInitialProof) {
             task_events << ",\"token\":" << (event.detail >> 32) << ",\"ready_inputs\":" << uint32_t(event.detail);
