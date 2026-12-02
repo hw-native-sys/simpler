@@ -149,3 +149,4 @@ jobs:
     uses: ./.github/workflows/_st-model-a5.yml
     with:
       runs_on: '["self-hosted","a5"]'
+      full_accuracy: false

@@ -30,7 +30,6 @@ MODEL = json.loads(KERNEL_CONFIG.read_text())
 @scene_test(level=3, runtime=RUNTIME, automatic_admission=True)
 class TestDeepSeekV41K5(SceneTestCase):
     MANAGES_DIAGNOSTICS = True
-    SKIP_GOLDEN = True
     CALLABLE = {
         "callables": [
             {
@@ -111,5 +110,6 @@ class TestDeepSeekV41K5(SceneTestCase):
             self._output,
             rounds=kwargs["rounds"],
             diagnostics=self._diagnostics,
+            full_accuracy=not kwargs["skip_golden"],
         )
         write_json(self._output / "run.json", {"devices": devices, "provenance": identity(CASE), **result})

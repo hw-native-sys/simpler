@@ -96,14 +96,14 @@ repos:
     - repo: https://github.com/pre-commit/pre-commit-hooks
       rev: v4.6.0
       hooks:
-        # Vendored kernel sources can contain a whole-network translation unit.
+        # A kernel snapshot can contain a whole-network translation unit.
         # Keep the standard limit for all other files, including binary artifacts.
         - id: check-added-large-files
           args: [--maxkb=750]
-          exclude: &vendored_kernel_sources '^(examples|tests/st)/(.*/)?kernels/vendor/.*\.(cpp|cc|cxx|h|hh|hpp|hxx|inc|ll)$'
+          exclude: &kernel_snapshot_sources '^(?:(?:examples|tests/st)/(.*/)?kernels/vendor/|tests/st/a5/host_build_graph/deepseek_v41_full_model/kernels/(?:aic|aiv|orchestration)/).*\.(cpp|cc|cxx|h|hh|hpp|hxx|inc|ll)$'
         - id: check-added-large-files
-          name: Check size of vendored kernel sources
-          files: *vendored_kernel_sources
+          name: Check size of kernel snapshot sources
+          files: *kernel_snapshot_sources
           args: [--maxkb=1024]
         - id: check-yaml
         - id: end-of-file-fixer
@@ -117,7 +117,8 @@ repos:
       hooks:
         - id: clang-format
           types_or: [c++, c]
-          exclude: ^3rdparty/|vendor/
+          # Keep harvested K5 translation unit bodies identical to the export.
+          exclude: ^3rdparty/|vendor/|^tests/st/a5/host_build_graph/deepseek_v41_full_model/kernels/(aic|aiv|orchestration)/
 
     - repo: local
       hooks:

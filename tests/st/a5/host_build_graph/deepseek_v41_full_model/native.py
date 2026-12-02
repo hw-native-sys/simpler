@@ -32,8 +32,7 @@ from simpler_setup.scene_test_cache import (
 )
 
 CASE_DIR = Path(__file__).resolve().parent
-VENDOR_DIR = CASE_DIR / "kernels" / "vendor"
-KERNEL_CONFIG = VENDOR_DIR / "kernel_config.json"
+KERNEL_CONFIG = CASE_DIR / "kernel_config.json"
 PROGRAM = "k5"
 RUNTIME = "host_build_graph"
 
@@ -191,6 +190,7 @@ def compile_program(*, cache_only=False):
             "platform": "a5",
             "compiler": compiler.incore_compile_cache_token(kernel["core_type"]),
             "source_version": native_key,
+            "external": bool(kernel.get("external")),
             "helpers": [hashlib.sha256(source.read_bytes()).hexdigest() for source in kernel.get("vpto_sources", ())],
         }
         key = compile_incore_artifact_key(metadata, kernel["source"], includes)

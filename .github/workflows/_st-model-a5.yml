@@ -9,6 +9,9 @@ on:
       runs_on:
         required: true
         type: string
+      full_accuracy:
+        required: true
+        type: boolean
 
 jobs:
   run:
@@ -73,6 +76,8 @@ jobs:
           python "$DSV41_CASE_DIR/main.py" verify
 
       - name: Run DeepSeek V4.1 K5 (a5)
+        env:
+          DSV41_FULL_ACCURACY: ${{ inputs.full_accuracy }}
         run: |
           mkdir -p "$DSV41_REPORT_DIR"
           # TaskQueue reads the submitted command from a single line.
@@ -80,13 +85,18 @@ jobs:
           set -e
           source .dsv41/activate.sh
           bash .claude/skills/onboard-arch-precheck/check.sh a5
+          golden_args=()
+          if [[ "$DSV41_FULL_ACCURACY" == false ]]; then
+            golden_args+=(--skip-golden)
+          fi
           python -m pytest "$DSV41_CASE_DIR" --platform a5 --runtime host_build_graph \
             --manual only --device "${1:?TaskQueue device allocation is required}" --max-parallel 1 \
             --require-pto-isa --pto-session-timeout 1500 --environment-receipts -p no:xdist \
-            --junitxml "$DSV41_REPORT_DIR/pytest.xml" -v
+            --junitxml "$DSV41_REPORT_DIR/pytest.xml" -v "${golden_args[@]}"
           SH
-          task-submit --device auto --device-num "${DEVICE_NUM:-4}" --timeout 3300 --max-time 1800 \
-            --env DSV41_CASE_DIR --env DSV41_READY_DIR --env DSV41_REPORT_DIR \
+          device_count="$(.venv/bin/python -c 'import json, sys; print(json.load(open(sys.argv[1]))["device_count"])' "$DSV41_CASE_DIR/case.json")"
+          task-submit --device auto --device-num "$device_count" --timeout 3300 --max-time 1800 \
+            --env DSV41_CASE_DIR --env DSV41_READY_DIR --env DSV41_REPORT_DIR --env DSV41_FULL_ACCURACY \
             --run 'bash .dsv41/run.sh "$TASK_DEVICE"'
 
           test -s "$DSV41_REPORT_DIR/k5/run.json"

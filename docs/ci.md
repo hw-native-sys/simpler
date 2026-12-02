@@ -137,7 +137,7 @@ Maintainer/admin PR comment /run a3-network1
 | `st-onboard-a5` | a5 self-hosted | Default SDMA+URMA / RDMA=OFF build and `pytest examples tests/st --platform a5 --exclude-level 4 --device ...`, including SDMA and the active URMA regressions, then adaptive-parallel DFX feature smokes |
 | `st-framework-a5` | a5 self-hosted | `pytest examples tests/st --platform a5 --test-environment torch_npu --manual exclude --require-pto-isa --device ... --max-parallel 4 -p no:xdist` in one exclusive four-device task, then verify plan/JUnit |
 | `st-network1-onboard-a2a3` (Daily or `/run a3-network1`) | a pair of `a2a3pod` machines | `pytest examples tests/st --level 4 --platform a2a3 --device ... --max-parallel 1`, one L3 daemon on the peer |
-| `st-model-onboard-a5` | a5 self-hosted | Run the two-card EP2 DSpark K5 HBG functional case in Per-PR and Daily. |
+| `st-model-onboard-a5` | a5 self-hosted | Run the two-card EP2 DSpark K5 HBG smoke in Per-PR and the golden comparison in Daily. |
 | `st-model-onboard-a2a3` | a2a3 self-hosted | Qwen3-14B golden checks and DeepSeek V4 Flash smokes for both runtimes, selected with `--manual only` and scheduled across four devices, in parallel with `st-onboard-a2a3` in Per-PR |
 
 ### Job phase contract
@@ -252,10 +252,10 @@ result.
 The A5 model job runs on A5-relevant ST changes in Per-PR and in Daily.
 It builds the checked-in K5 C++ and VPTO LLVM IR with CANN or restores the
 callable from cache. A fresh process verifies reuse before TaskQueue
-reserves devices from one UB group. The runner's `DEVICE_NUM` sets the
-reservation budget, and pytest selects two cards for the EP2 case. The
-job checks one synthetic K5 dispatch with DFX disabled and uploads its
-receipt, logs and JUnit. The same pytest entry supports multi-round
+reserves the two devices declared by the EP2 case from one UB group. Both jobs
+check one seeded synthetic K5 dispatch with DFX disabled and upload their
+receipt, logs and JUnit. Daily additionally compares the token, state and RoPE
+outputs with a CPU reference. The same pytest entry supports multi-round
 timing, dependency graphs and chip swimlanes for Calendar tuning.
 
 [DeepSeek V4.1 A5 HBG case](../tests/st/a5/host_build_graph/deepseek_v41_full_model/README.md)

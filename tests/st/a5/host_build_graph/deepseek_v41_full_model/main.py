@@ -24,10 +24,10 @@ from simpler_setup.tools.strace_timing import group_invocations, invocation_span
 
 if __package__:
     from .fixture import Fixture
-    from .native import CASE_DIR, KERNEL_CONFIG, PROGRAM, RUNTIME, VENDOR_DIR, compile_program
+    from .native import CASE_DIR, KERNEL_CONFIG, PROGRAM, RUNTIME, compile_program
 else:
     from fixture import Fixture
-    from native import CASE_DIR, KERNEL_CONFIG, PROGRAM, RUNTIME, VENDOR_DIR, compile_program
+    from native import CASE_DIR, KERNEL_CONFIG, PROGRAM, RUNTIME, compile_program
 
 REPO = CASE_DIR.parents[4]
 DEVICE_WALL = "chip.run.runner_run.device_wall"
@@ -188,7 +188,7 @@ def trace_report(output, count, *, overhead):
     return result
 
 
-def run(worker, handle, host_slots, output, *, rounds, diagnostics):
+def run(worker, handle, host_slots, output, *, rounds, diagnostics, full_accuracy):
     if rounds < 1:
         raise ValueError("--rounds must be positive")
     if diagnostics.scope_stats:
@@ -197,7 +197,7 @@ def run(worker, handle, host_slots, output, *, rounds, diagnostics):
     capture_device = diagnostics.chip_swimlane or diagnostics.dump_args or diagnostics.pmu
     capture_dir = Path(mkdtemp(prefix="trace-", dir=output)) if capture_graph or capture_device else None
 
-    fixture = Fixture(worker, VENDOR_DIR)
+    fixture = Fixture(worker, CASE_DIR)
     fixture.stage_resident(worker)
     configs = []
     if capture_graph:
@@ -219,9 +219,9 @@ def run(worker, handle, host_slots, output, *, rounds, diagnostics):
         for _ in range(rounds):
             fixture.restore()
             worker.run(dispatch, config=config)
-        fixture.validate()
+            fixture.validate(full_accuracy=full_accuracy)
 
-    report = {"passed": True, "rounds": rounds}
+    report = {"passed": True, "rounds": rounds, "full_accuracy": full_accuracy}
     if capture_dir is not None:
         report["trace"] = str(capture_dir.relative_to(output))
         report["swimlane_overhead"] = diagnostics.swimlane_overhead

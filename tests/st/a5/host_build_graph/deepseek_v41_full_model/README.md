@@ -6,10 +6,13 @@ It uses EP2/DP2, LM head TP1, 12 active requests per rank and 8192 tokens of
 synthetic history KV per request. Each rank has 12 target experts and four
 draft experts.
 
-The test checks that all 24 requests remain active and accept six tokens.
-Each request's accepted IDs must match the five draft IDs and the sampled
-bonus ID. It also checks the token ID range and selected outputs for finite
-values. K5 starts from its frozen history and request state.
+The test checks every dispatch for 24 full-width requests, agreement between
+accepted, draft and bonus IDs, and finite outputs. Both job modes use seeded
+BF16 embedding weights and sampling inputs with the same frozen history and
+request state. The LM heads keep zero weights, so an independent CPU calculation
+can predict the five greedy tokens and the nonzero stochastic bonus that varies
+with the seed. Daily compares the token and request-state outputs exactly and
+checks the context and query RoPE values with absolute tolerance `1e-6`.
 
 ## Source provenance and preparation
 
@@ -19,12 +22,14 @@ Lib entry is `models/deepseek_v4_1_flash/decode_fwd_dspark.py` with
 --start-pos 8192 --experts-per-rank 12 --draft-experts-per-rank 4
 --balanced-routing`.
 
-`kernels/vendor/` holds the Lib snapshot. Its `orchestration/` directory
-contains `l2_decode_fwd_dspark.cpp`, and `aic/` and `aiv/` hold the generated
-kernels. The directory also contains the VPTO LLVM IR, shared external sources
-and fused expert entries. `kernel_config.json` records signatures and includes,
-and `dispatch.json` describes rank arguments and communication windows.
-The fixture retains the same synthetic bytes as the two-card run. The two ranks
+`kernels/orchestration/` contains `l2_decode_fwd_dspark.cpp`. `kernels/aic/`
+and `kernels/aiv/` hold the generated kernels, and `kernels/vpto/` holds
+their VF LLVM IR helpers. The external Lib sources and fused expert entries
+live in `kernels/vendor/`. At the case root, `kernel_config.json` records
+signatures and includes, and `dispatch.json` describes rank arguments and
+communication windows. `fixture.json` and `fixture_data/` describe the input
+tensors and carry their compressed data.
+The fixture retains the synthetic history of the two-card run. The two ranks
 share compressed RoPE data and reconstructed tensors are checked against
 their SHA-256 digests.
 
@@ -56,8 +61,9 @@ with cache-only mode.
 Use TaskQueue to reserve cards from one A5 UB group and run the A5
 architecture precheck inside the allocation. The L3 `SceneTestCase` selects
 two cards from the supplied pool and registers the cached callable before
-initializing its Worker. Run the same command as Per-PR and Daily for one
-functional dispatch.
+initializing its Worker. Both CI jobs reserve the two devices declared by the
+case. Per-PR adds `--skip-golden` for a smoke run. Daily runs the command below
+to check the output reference additionally.
 
 ```bash
 python -m pytest "$case_dir" --platform a5 --runtime host_build_graph \
@@ -89,4 +95,4 @@ it writes `merged_swimlane.json` with dependency arrows and records the
 device span in the capture's `trace.json`. Per-rank exports are under
 `k5/trace-*/rank*/`. Use a fresh report directory for each run to retain the
 artifacts from both A/B arms. CI uploads the functional receipt, runtime
-logs and JUnit. The CI runner's `DEVICE_NUM` sets the reservation budget.
+logs and JUnit.
