@@ -57,6 +57,11 @@ SramStorage::GlobalMemoryBacking SramStorage::global_memory_backing() const {
     return *global_backing_;
 }
 
+std::vector<GlobalMemoryWindow> SramStorage::global_memory_windows() const {
+    std::scoped_lock lock(mutex_);
+    return local_ ? global_windows_ : std::vector<GlobalMemoryWindow>{};
+}
+
 SramStorage::SramStorage(DeviceGroup group) :
     SramStorage() {
     group_ = std::move(group);
@@ -82,24 +87,48 @@ void SramStorage::bind_group_memory(int32_t device_id) {
     const auto first_in_domain = std::lower_bound(devices.begin(), devices.end(), domain_id * DEVICES_PER_GM_DOMAIN);
     const bool charge_capacity = *first_in_domain == device_id;
 
-    const auto path = group.directory + "/gm-" + std::to_string(domain_id);
+    // Only participating GM domains consume a slot. The same sorted physical IDs
+    // produce identical file offsets in every child, including for sparse groups.
+    std::vector<uint32_t> domains;
+    for (int32_t member : devices) {
+        const uint32_t domain = member / DEVICES_PER_GM_DOMAIN;
+        if (domains.empty() || domains.back() != domain) domains.push_back(domain);
+    }
+    const long page = sysconf(_SC_PAGESIZE);
+    if (page <= 0) throw std::runtime_error(label + ": cannot determine host page size");
+    const uint64_t bytes = DEFAULT_GLOBAL_MEMORY_BYTES;
+    const auto alignment = static_cast<size_t>(page);
+    if (bytes > SIZE_MAX - (alignment - 1)) throw std::length_error(label + ": global memory stride overflow");
+    const auto stride = (static_cast<size_t>(bytes) + alignment - 1) / alignment * alignment;
+    const auto max_extent = std::min<uint64_t>(SIZE_MAX, std::numeric_limits<off_t>::max());
+    if (stride && domains.size() > max_extent / stride) throw std::length_error(label + ": group GM extent overflow");
+    const auto total = domains.size() * stride;
+
+    const auto path = group.directory + "/gm";
     const int fd = open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);
     if (fd < 0) throw std::system_error(errno, std::generic_category(), label + ": open " + path);
     const auto close_fd = RAIIScopeGuard([fd] {
         close(fd);
     });
-    const uint64_t bytes = DEFAULT_GLOBAL_MEMORY_BYTES;
-    if (bytes > static_cast<uint64_t>(std::numeric_limits<off_t>::max()))
-        throw std::length_error(label + ": global memory exceeds file capacity");
     struct stat info{};
     if (fstat(fd, &info) != 0) throw std::system_error(errno, std::generic_category(), label + ": stat global memory");
-    if (!S_ISREG(info.st_mode) || (info.st_size != 0 && static_cast<uint64_t>(info.st_size) != bytes))
+    if (!S_ISREG(info.st_mode) || (info.st_size != 0 && static_cast<uint64_t>(info.st_size) != total))
         throw std::invalid_argument(label + ": incompatible global memory backing");
     // All participants load the same platform spec. Concurrent first attachments
     // can extend the empty file to that same size without discarding peer data.
-    if (info.st_size == 0 && ftruncate(fd, static_cast<off_t>(bytes)) != 0)
+    if (info.st_size == 0 && ftruncate(fd, static_cast<off_t>(total)) != 0)
         throw std::system_error(errno, std::generic_category(), label + ": size global memory");
-    global_ = map(bytes, fd);
+    auto mapping = map(total, fd);
+    const auto base = reinterpret_cast<uint64_t>(mapping.get());
+    std::vector<GlobalMemoryWindow> windows;
+    windows.reserve(domains.size());
+    for (size_t i = 0; i < domains.size(); ++i) {
+        const auto offset = i * stride;
+        windows.push_back({domains[i], {base + offset, bytes}, offset});
+    }
+    home_slot_ = std::lower_bound(domains.begin(), domains.end(), domain_id) - domains.begin();
+    global_windows_ = std::move(windows);
+    global_ = std::move(mapping);
     global_backing_ = GlobalMemoryBacking{domain_id, info.st_dev, info.st_ino, charge_capacity};
 }
 
@@ -111,8 +140,11 @@ void SramStorage::initialize(uint32_t device_id) {
     auto local = map(total_bytes_);
     auto sync = map((DEFAULT_KERNEL_SYNC_BYTES + DEFAULT_CALENDAR_SYNC_BYTES));
     if (!global_backing_) {
-        global_ = map(DEFAULT_GLOBAL_MEMORY_BYTES);
-        global_backing_ = GlobalMemoryBacking{device_id / DEVICES_PER_GM_DOMAIN, 0, 0, true};
+        const auto domain = device_id / DEVICES_PER_GM_DOMAIN;
+        auto mapping = map(DEFAULT_GLOBAL_MEMORY_BYTES);
+        global_windows_ = {{domain, {reinterpret_cast<uint64_t>(mapping.get()), DEFAULT_GLOBAL_MEMORY_BYTES}, 0}};
+        global_ = std::move(mapping);
+        global_backing_ = GlobalMemoryBacking{domain, 0, 0, true};
     }
     sync_ = std::move(sync);
     local_ = std::move(local);
@@ -132,7 +164,7 @@ SramRegion SramStorage::sync_region() const {
 MemoryWindow SramStorage::window(int32_t core) const {
     std::scoped_lock lock(mutex_);
     if (!local_) throw std::logic_error("WSE fixed memory is not initialized");
-    if (core == GLOBAL_MEMORY) return {reinterpret_cast<uint64_t>(global_.get()), DEFAULT_GLOBAL_MEMORY_BYTES};
+    if (core == GLOBAL_MEMORY) return global_windows_[home_slot_].window;
     if (core < 0 || static_cast<size_t>(core) >= capacities_.size()) throw std::invalid_argument("invalid SRAM Core");
     return local_window_locked(core);
 }
@@ -168,7 +200,7 @@ void SramStorage::check_application(uint64_t address, uint64_t bytes) const {
                bytes <= window.bytes - (address - window.base);
     };
     if (local_) {
-        if (contains({reinterpret_cast<uint64_t>(global_.get()), DEFAULT_GLOBAL_MEMORY_BYTES})) return;
+        if (contains(global_windows_[home_slot_].window)) return;
         const auto base = reinterpret_cast<uint64_t>(local_.get());
         if (address >= base && address - base < total_bytes_) {
             const auto next = std::upper_bound(starts_.begin(), starts_.end(), address - base);
@@ -223,6 +255,7 @@ void SramStorage::clear() {
     if (!group_) {
         global_.reset();
         global_backing_.reset();
+        global_windows_.clear();
     }
     local_.reset();
     for (auto &used : runtime_used_)

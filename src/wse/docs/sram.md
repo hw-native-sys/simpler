@@ -24,7 +24,8 @@ Worker and each new L3 Worker initializes its own storage.
 
 During local L3 startup the parent creates a private directory and passes its
 path and the physical Device list to each child. After fork, the WSE runtime
-uses its compiled spec to open the backing for its domain. The parent removes
+uses its compiled spec to map the participating GM domains at distinct offsets
+in the group's sparse backing file. The parent removes
 the directory after all children have attached. Their mappings remain valid
 until their native contexts are destroyed, including across device
 finalization and reinitialization on the same context. A child that cannot
@@ -80,7 +81,26 @@ consumer_kv = worker.get_base_addr(memory="global", worker_id=1) + kv_offset
 Build the producer's Tensor argument from `producer_kv` and the consumer's
 from `consumer_kv`. Each handle belongs to its child process. Order the
 consumer submission after producer completion when it needs the updated KV.
-For `device_ids=[3, 4]`, the same queries address independent domains.
+For `device_ids=[3, 4]`, the same Host queries select GM 0 and GM 1.
+Every child maps both domains during Worker startup. A deployment identifies a
+KV page by its physical GM domain, byte offset, shape and element type. A WSE
+Host orchestration resolves that location in the executing Device's address
+space and passes it to the kernel as an ordinary Tensor.
+
+```cpp
+// On Device 4, read one 4 KiB page from Device 3's home GM.
+uint32_t shape[] = {1024};
+auto kv = rt_global_tensor(0, 4096, shape, 1, DataType::INT32);
+task.add_input(kv);
+```
+
+The PE can issue a normal `TLOAD` from this input and another from the same
+offset in its home GM. An inactive domain or a Tensor extending past its
+domain's capacity fails during orchestration. Mapping establishes
+addressability. For HBG dependency inference on overlapping ranges, resolve
+one Tensor for the allocation and derive its views from that Tensor so they
+share a buffer identity. The example waits for both producers to finish before
+submitting the consumer.
 
 Address arithmetic and copy offsets are in bytes. A derived address retains
 its original window identity and available length. Copies must fit in that
@@ -264,9 +284,14 @@ and measured reads and writes per Device, Core and PE.
 `wse_gm_layout.json` contains the same figures. Declare the KV once with its
 `gm_domain_id`, offset and length. Capacity and occupied ranges are counted
 once per domain, while traffic includes each executed read or write.
-Repeat with `--devices 3 4` in a fresh directory to exercise independent domains.
+Repeat with `--devices 3 4` in a fresh directory. In that run Device 4,
+Core 2, PE 2 reads two distinct KV pages from offset 4096 in the same kernel.
+Expect a 4096-byte `TLOAD` in GM 0 and another in GM 1, with 128 GiB total
+capacity. For `--devices 1 3` the consumer reads one shared page, with 64 GiB
+total capacity. Attribute traffic to the domain that owns the accessed
+address and to the Device, Core and PE that issued it.
 
-Use `--mode remote` for inter-Core reads and writes alone. Use `--mode all` to
+Use `--mode remote` for inter-Core SRAM and peer-domain GM reads and writes. Use `--mode all` to
 include local, global and Host traffic and see how storage was populated.
 The collector groups five public PTO calls: `TLOAD`, `TSTORE`, `TSTORE_FP`,
 `MGATHER` and `MSCATTER`. All CPU-supported overloads use the same boundary.

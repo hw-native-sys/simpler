@@ -314,7 +314,8 @@ struct WseRun {
     WseRun(
         const WseGraphDescriptor *d, uint32_t cores, const wse::SramRegion *storage, uint32_t region_count,
         const wse::SramAllocation *allocations, uint32_t allocation_count, const WseCalendarBinding &binding,
-        uint32_t level, const wse::DmaPort *dma_ports, wse::MemoryWindow global_memory
+        uint32_t level, const wse::DmaPort *dma_ports, const wse::GlobalMemoryWindow *global_windows,
+        size_t global_window_count
     ) :
         expected_tasks(d->expected_tasks),
         swimlane_level(level),
@@ -443,9 +444,11 @@ struct WseRun {
         std::vector<wse::SramAllocation> used_allocations;
         auto validate_storage = [&](uint64_t address, uint64_t bytes) {
             if (bytes > UINT64_MAX - address) throw std::invalid_argument("WSE tensor address overflow");
-            if (global_memory.bytes && address >= global_memory.base) {
-                const auto offset = address - global_memory.base;
-                if (offset < global_memory.bytes && bytes <= global_memory.bytes - offset) return;
+            for (size_t i = 0; i < global_window_count; ++i) {
+                const auto &window = global_windows[i].window;
+                if (address < window.base) continue;
+                const auto offset = address - window.base;
+                if (offset < window.bytes && bytes <= window.bytes - offset) return;
             }
             bool is_sram = false;
             for (uint32_t i = 0; i < region_count; ++i) {
@@ -655,17 +658,18 @@ struct WseRun {
     }
 };
 
-extern "C" WseRun *wse_create_run(
+extern "C" WseRun *wse_create_run_with_gm_windows(
     const WseGraphDescriptor *d, uint32_t cores, uint64_t epoch, const wse::SramRegion *regions, uint32_t region_count,
     const wse::SramAllocation *allocations, uint32_t allocation_count, const WseCalendarBinding *binding,
     uint32_t swimlane_level, char *error, size_t error_size, const wse::DmaPort *dma_ports,
-    wse::MemoryWindow global_memory
+    const wse::GlobalMemoryWindow *global_windows, size_t global_window_count
 ) {
     try {
         if (!d || !cores || cores > region_count || region_count > wse::MAX_CORE_COUNT || !epoch || !regions)
             throw std::invalid_argument("invalid WSE SRAM run descriptor");
         if (d->descriptor_bytes < sizeof(*d) || d->nodes_address - reinterpret_cast<uintptr_t>(d) < sizeof(*d))
             throw std::invalid_argument("WSE descriptor lacks per-PE calendar header");
+        if (global_window_count && !global_windows) throw std::invalid_argument("missing WSE GM window table");
         if (swimlane_level > 4) throw std::invalid_argument("invalid WSE swimlane level");
         if (!binding || !binding->assign) throw std::invalid_argument("missing WSE Host calendar binding");
         const auto &sync = binding->memory;
@@ -674,7 +678,7 @@ extern "C" WseRun *wse_create_run(
             throw std::invalid_argument("invalid WSE chip sync SRAM descriptor");
         return new WseRun(
             d, cores, regions, region_count, allocations, allocation_count, *binding, swimlane_level, dma_ports,
-            global_memory
+            global_windows, global_window_count
         );
     } catch (const std::exception &e) {
         if (error && error_size) std::snprintf(error, error_size, "%s", e.what());
