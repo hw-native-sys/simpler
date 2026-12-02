@@ -34,6 +34,17 @@ static constexpr uint32_t MAX_ERROR_BYTES = 4096U;
 static constexpr uint32_t MAX_TENSORS = 4096U;
 static constexpr uint32_t MAX_SCALARS = 4096U;
 static constexpr uint32_t MAX_INLINE_PAYLOAD_BYTES = 1024U * 1024U;
+inline constexpr uint64_t HOST_INLINE_WRITEBACK = 1;
+struct HostStagingRange {
+    uintptr_t address{0};
+    size_t size{0};
+    bool reads{false};
+    bool writes{false};
+};
+
+// Validate the local views without reading them. The scheduler copies inputs once ready.
+std::vector<HostStagingRange> plan_host_staging(const TaskArgs &args, const RemoteTaskArgsSidecar &sidecar);
+
 static constexpr uint32_t MAX_TRANSPORT_PROFILE_BYTES = 128U;
 static constexpr uint32_t MAX_TRANSPORT_DESCRIPTOR_BYTES = 4096U;
 static constexpr uint32_t REMOTE_BUFFER_ACCESS_READ = 1U << 0;
@@ -78,6 +89,7 @@ enum class ReadyState : uint32_t {
 enum class RemoteRegistryTarget : uint32_t {
     REMOTE_TASK_DISPATCHER = 1,
     INNER_L3_WORKER = 2,
+    REMOTE_CHIP_WORKER = 3,
 };
 
 // FrameHeader::flags bit: the caller addresses every member of the target's
@@ -86,6 +98,7 @@ enum class RemoteRegistryTarget : uint32_t {
 inline constexpr uint32_t FRAME_FLAG_GROUP_TARGET = 0x1;
 // Every defined flag bit; a frame carrying any other bit is rejected.
 inline constexpr uint32_t FRAME_FLAGS_KNOWN = FRAME_FLAG_GROUP_TARGET;
+inline constexpr uint64_t HELLO_FEATURE_REMOTE_CHIP = 1ULL << 0;
 
 struct FrameHeader {
     FrameType frame_type{FrameType::HELLO};
@@ -130,6 +143,7 @@ struct CompletionPayload {
     uint64_t sequence{0};
     int32_t error_code{0};
     std::string error_message;
+    std::vector<uint8_t> host_writeback{};
 };
 
 struct ControlPayload {
@@ -194,7 +208,8 @@ std::vector<uint8_t> encode_task_payload(const TaskPayloadWire &payload);
 TaskPayloadWire decode_task_payload(const uint8_t *data, size_t size);
 
 std::vector<uint8_t> encode_completion(const CompletionPayload &payload);
-CompletionPayload decode_completion(const uint8_t *data, size_t size, uint64_t expected_sequence);
+CompletionPayload
+decode_completion(const uint8_t *data, size_t size, uint64_t expected_sequence, size_t expected_host_writeback = 0);
 
 std::vector<uint8_t> encode_control(const ControlPayload &payload);
 ControlPayload decode_control(const uint8_t *data, size_t size);

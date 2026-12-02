@@ -195,6 +195,20 @@ pip install --no-build-isolation -e .
 
 This builds the nanobind `_task_interface` extension **and** pre-builds runtime binaries for available toolchains into `build/lib/`. Sim platforms (a2a3sim, a5sim) are built when `gcc`/`g++` are available; onboard platforms (a2a3, a5) are built when `ccec` and the cross-compiler under `ASCEND_HOME_PATH` are available. Each architecture has its own sources, compiler target, and output directory.
 
+### Building with MPI
+
+`SIMPLER_NATIVE_MPI` defaults to `ON`. CMake enables Direct MPI when it finds
+MPI C++ development libraries. In that build, `_task_interface` links to the
+MPI shared libraries. At runtime the loader must find those libraries on
+every machine importing the wheel, even for mailbox-only applications.
+For an MPI installation outside the system library paths, configure the
+loader search path, such as `LD_LIBRARY_PATH` on Linux, before starting Python.
+Use the same MPI installation for Simpler, the launcher and `mpi4py`.
+
+For a build without that import-time dependency, set
+`CMAKE_ARGS="-DSIMPLER_NATIVE_MPI=OFF"` when building or installing Simpler.
+This build supports mailbox execution. Direct MPI requires an MPI-enabled build.
+
 ### No rebuild on import
 
 `pyproject.toml` sets `editable.rebuild = false`, so importing the package does **not** trigger a `cmake --build`. (Enabling it breaks under build isolation: the cmake path baked into `build.ninja` points into pip's deleted ephemeral env, so the next import fails with `cmake: No such file or directory` — see [Python packaging](python-packaging.md).) Therefore **any** C++ change — nanobind bindings or runtime/platform sources — only takes effect after re-running `pip install --no-build-isolation -e .`. The rebuild is incremental via the persistent cmake caches under `build/cache/` (~1-2s for a one-file change). CI should never use editable installs.

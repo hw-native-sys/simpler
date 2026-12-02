@@ -210,6 +210,7 @@ def test_controller_worker_installs_initial_registry(monkeypatch):
     from simpler import worker as worker_mod
 
     context = object.__new__(runtime.MpiDirectControllerContext)
+    context.topology = SimpleNamespace(controller_level=4)
     context._startup_record = {"parameters": {"x": 1}, "inner_l3_worker": []}
     context.startup_registry = {}
     context.attach = Mock()
@@ -481,6 +482,7 @@ def test_controller_registry_uses_requested_worker_descriptor_context(monkeypatc
     from simpler import worker as worker_mod
 
     context = object.__new__(runtime.MpiDirectControllerContext)
+    context.topology = SimpleNamespace(controller_level=4)
     context._startup_record = {"inner_l3_worker": [], **stale_context}
     context.attach = Mock()
     worker = object()
