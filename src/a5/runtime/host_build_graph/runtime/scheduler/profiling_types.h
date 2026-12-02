@@ -195,7 +195,7 @@ enum class PercounterTaskEventKind : uint32_t {
 struct PercounterTaskEvent {
     uint64_t cycles;
     uint64_t entry;
-    uint64_t detail;  // Completion contribution or deferred group reference.
+    uint64_t detail;  // For RowBegin, the Ready timestamp or zero if the row never became ready.
     PercounterTaskEventKind kind;
     uint32_t previous_poll_delta;  // MOV samples only; UINT32_MAX when no previous poll is available.
 };

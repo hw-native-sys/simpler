@@ -29,6 +29,7 @@
 #include "common/unified_log.h"
 #include "host_build_graph/host/graph_cache.h"
 #include "host_build_graph/runtime.h"
+#include "host_log.h"
 #include "scheduler/calendar_wire.h"
 
 namespace simpler::percounter {
@@ -332,6 +333,9 @@ struct CalendarTraining {
         auto selected = baseline;
         uint64_t selected_cycles = baseline_cycles;
         const char *selected_variant = "cold";
+        const bool report_ideal = HostLogger::get_instance().is_enabled(simpler::log::LogLevel::DEBUG);
+        std::vector<std::pair<const char *, std::shared_ptr<const CalendarPlan>>> ideal_candidates;
+        if (report_ideal) ideal_candidates.emplace_back(selected_variant, baseline);
         for (const auto &variant : variants) {
             auto candidate = std::make_shared<CalendarPlan>();
             uint64_t predicted = 0;
@@ -347,6 +351,7 @@ struct CalendarTraining {
                 continue;
             }
             LOG_INFO("A5 calendar: TRIAL variant=%s cycles=%" PRIu64 " pid=%d", variant.name, predicted, getpid());
+            if (report_ideal) ideal_candidates.emplace_back(variant.name, candidate);
             if (predicted >= selected_cycles) continue;
             selected = std::move(candidate);
             selected_cycles = predicted;
@@ -359,6 +364,9 @@ struct CalendarTraining {
         const auto id = calendar_plan_id(*selected);
         const auto rows = static_cast<uint32_t>(selected->logical_row_by_packed.size());
         const auto changed = static_cast<unsigned>(selected->bytes != baseline->bytes);
+        if (report_ideal) {
+            report_ideal_candidates(ideal_candidates, costs, training_start);
+        }
         const std::lock_guard<std::mutex> lock(cache->mutex);
         if (cache->plans.try_emplace(key, std::move(selected)).second) {
             LOG_INFO(
@@ -369,6 +377,50 @@ struct CalendarTraining {
                 training_us, calendar_key_kind_name(static_cast<CalendarKeyKind>(key.front())), calendar_key_id(key)
             );
         }
+    }
+
+    void report_ideal_candidates(
+        const std::vector<std::pair<const char *, std::shared_ptr<const CalendarPlan>>> &candidates,
+        const std::vector<CalendarRowCost> &costs, std::chrono::steady_clock::time_point training_start
+    ) const {
+        const auto key_id = calendar_key_id(key);
+        const auto iteration = static_cast<uint64_t>(
+            std::chrono::duration_cast<std::chrono::nanoseconds>(training_start.time_since_epoch()).count()
+        );
+        constexpr auto one_us = PLATFORM_PROF_SYS_CNT_FREQ / 1'000'000;
+        uint64_t best_zero = UINT64_MAX;
+        uint64_t best_one_us = UINT64_MAX;
+        const char *zero_variant = nullptr;
+        const char *one_us_variant = nullptr;
+        for (const auto &[variant, plan] : candidates) {
+            uint64_t zero = 0;
+            uint64_t gap = 0;
+            if (!evaluate_static_calendar(tasks, cluster_count, *plan, costs, &zero) ||
+                !evaluate_static_calendar(tasks, cluster_count, *plan, costs, &gap, one_us)) {
+                LOG_WARN(
+                    "A5 calendar: ideal replay failed for variant=%s pid=%d key=%016" PRIx64, variant, getpid(), key_id
+                );
+                return;
+            }
+            LOG_DEBUG(
+                "A5 calendar: IDEAL_TRIAL pid=%d key=%016" PRIx64 " iteration=%" PRIu64 " variant=%s plan=%016" PRIx64
+                " zero_cycles=%" PRIu64 " one_us_cycles=%" PRIu64,
+                getpid(), key_id, iteration, variant, calendar_plan_id(*plan), zero, gap
+            );
+            if (zero < best_zero) {
+                best_zero = zero;
+                zero_variant = variant;
+            }
+            if (gap < best_one_us) {
+                best_one_us = gap;
+                one_us_variant = variant;
+            }
+        }
+        LOG_DEBUG(
+            "A5 calendar: IDEAL_BEST pid=%d key=%016" PRIx64 " iteration=%" PRIu64 " candidates=%zu "
+            "zero_variant=%s zero_cycles=%" PRIu64 " one_us_variant=%s one_us_cycles=%" PRIu64,
+            getpid(), key_id, iteration, candidates.size(), zero_variant, best_zero, one_us_variant, best_one_us
+        );
     }
 };
 

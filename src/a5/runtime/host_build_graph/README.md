@@ -93,11 +93,8 @@ One additional SoC SRAM SET slot carries START and EXIT for all workers in the
 run. Each lane samples its previous value before publishing its startup report.
 After discovery and calendar initialization, the AICPU leader publishes the next
 even generation with a direct store to SET. The AICPU publishes EXIT to the
-same address with the low bit set. The high bit is set when any core registers
-a real deferred condition. Consumers sample this sticky bit after their waits.
-A lane that sees it invalidates its data cache before subsequent kernels so
-ordinary rows can also observe data changed through asynchronous execution. If discovery fails, it first records that
-EXIT generation for each worker without a validated register window. The Host
+same address with the low bit set. If discovery fails, the AICPU first records
+that EXIT generation for each worker without a validated register window. The Host
 upload clears these per-worker slots before launch. A late worker that first
 samples the current EXIT can acknowledge its matching slot and return. The
 run still reports incomplete retirement for those missing windows.
@@ -127,6 +124,17 @@ in order. Each executable task has its own defer bit within the slot.
 4. The remaining successors observe the DONE threshold and can proceed. A
    phase exit services registrations for tasks without a polling successor in
    that phase.
+
+The scheduler waits for dependency completion and orders kernel entry after
+observing DONE. A MIX leader can use the barrier before its SSBUF release to
+order its own entry. Its followers order their own release observations at
+entry. For unpredicated rows, the scheduler validates the callable and resolves
+the optional timing slot during binding, before waiting for task inputs.
+A kernel that may read cached data written asynchronously must
+invalidate every affected cache line that it may read and wait for that
+maintenance to finish before its first such read. A kernel that knows the input
+range can use `DCCI SINGLE_CACHE_LINE` for those lines, followed by a `DSB`.
+This applies to synchronous consumers and to inputs that reuse a GM address.
 
 Each lane's invocation context contains an SSBUF marker for access to its
 registration scratch. The kernel sets the marker before validating the deferred

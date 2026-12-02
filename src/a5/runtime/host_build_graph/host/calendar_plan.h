@@ -671,11 +671,11 @@ inline bool build_static_calendar(
     return pack(state, tasks, shape.row_count, predicted, out);
 }
 
-// Replay the packed order using the placement costs. Resource edges carry lane occupancy.
-// Fanin uses the maximum output latency over all rows of its producer.
+// Replay one candidate. A dependent launch pays the gap after both its inputs and
+// lanes are ready. The initial wave starts at zero, as in AICore wall timing.
 inline bool evaluate_static_calendar(
     const std::vector<TaskInput> &tasks, uint32_t cluster_count, const CalendarPlan &plan,
-    const std::vector<CalendarRowCost> &costs, uint64_t *predicted_cycles
+    const std::vector<CalendarRowCost> &costs, uint64_t *predicted_cycles, uint64_t launch_gap_cycles = 0
 ) {
     using namespace calendar_detail;
     Shape shape;
@@ -696,8 +696,10 @@ inline bool evaluate_static_calendar(
         if (task.inline_completed) continue;
         const auto &s = shape.tasks[id];
         for (uint32_t g = s.first_group; g < s.first_group + s.group_count; ++g) {
-            for (int32_t i = 0; i < task.fanin_count; ++i)
-                edge(shape.group_count + static_cast<size_t>(task.fanin_ids[i]), g, 0);
+            for (int32_t i = 0; i < task.fanin_count; ++i) {
+                const auto predecessor = static_cast<size_t>(task.fanin_ids[i]);
+                if (!tasks[predecessor].inline_completed) edge(shape.group_count + predecessor, g, launch_gap_cycles);
+            }
         }
     }
     for (uint32_t worker = 0; worker < layout.header.worker_count; ++worker) {
@@ -709,7 +711,10 @@ inline bool evaluate_static_calendar(
             const auto block = static_cast<uint32_t>(percounter_order_block_idx(row.entry));
             const size_t group = shape.tasks[id].first_group + (tasks[id].sync_start ? 0 : block);
             const auto cost = row_cost(costs, plan.logical_row_by_packed[i]);
-            if (prev_group != graph_nodes) edge(prev_group, group, prev_occupancy);
+            if (prev_group != graph_nodes) {
+                if (launch_gap_cycles > UINT64_MAX - prev_occupancy) return false;
+                edge(prev_group, group, prev_occupancy + launch_gap_cycles);
+            }
             edge(group, shape.group_count + static_cast<size_t>(id), cost.output_latency());
             prev_group = group;
             prev_occupancy = cost.occupancy_cycles;
