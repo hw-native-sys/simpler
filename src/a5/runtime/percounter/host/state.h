@@ -44,9 +44,11 @@
 #include "intrinsic.h"
 #include "host/platform_compile_info.h"
 #include "callable_entry.h"
+#include "fanin_reduction.h"
 #include "image/image_pack.h"
 #include "scheduler/argument_metadata.h"
 #include "graph_template.h"
+#include "partial_join.h"
 #include "region_plan.h"
 #include "scheduler/scheduler_layout.h"
 #include "profiling.h"
@@ -290,51 +292,11 @@ inline StateSelection select_percounter_state(
         }
     }
 
-    // Keep sync cohorts first in the lease so allocation pressure does not
-    // displace their existing mappings. The AICPU clears both groups before READY.
-    std::vector<uint64_t> notify_addresses;
-    const uint64_t notify_count = sync_cohort_count + completion_plan.chains.size();
-    if (notify_count != 0) {
-        SchedulerDoneNotifications notifications{};
-        if (api->acquire_scheduler_notifications(
-                SchedulerNotificationPurpose::COMPLETION_COUNTER, static_cast<size_t>(notify_count), &notifications
-            ) == 0) {
-            notify_addresses = std::move(notifications.addresses);
-            if (notifications.owner != nullptr) runtime->retain_pending_resource(std::move(notifications.owner));
-        }
-        const auto mapped = [&](size_t index) {
-            return index < notify_addresses.size() && a5_cnt_notify_increment_address(notify_addresses[index]) != 0;
-        };
-        uint64_t mapped_sync = 0;
-        for (size_t index = 0; index < sync_cohort_count; ++index)
-            mapped_sync += mapped(index);
-        size_t mapped_chains = 0;
-        for (size_t chain = 0; chain < completion_plan.chains.size(); ++chain)
-            mapped_chains += mapped(sync_cohort_count + chain);
-        const auto mapped_tasks =
-            std::count_if(completion_plan.task_chains.begin(), completion_plan.task_chains.end(), [&](uint32_t chain) {
-                return chain != UINT32_MAX && mapped(sync_cohort_count + chain);
-            });
-        LOG_TIMING(
-            "A5 percounter: completion counters planned_chains=%zu mapped_chains=%zu eligible_tasks=%" PRIu64
-            " mapped_tasks=%zu mapped_sync=%" PRIu64 " sync_cohorts=%" PRIu64,
-            completion_plan.chains.size(), mapped_chains, completion_notify_count, static_cast<size_t>(mapped_tasks),
-            mapped_sync, sync_cohort_count
-        );
-    }
-
     ExternalAddresses external{};
     external.graph_storage = reinterpret_cast<uint64_t>(runtime->get_gm_sm_ptr()) + device_segments.storage;
     external.graph_storage_count = task_count;
     external.callable_table = runtime->callable_entry_table_addr();
     external.callable_count = static_cast<uint64_t>(runtime->callable_table_len());
-    external.sync_notify = notify_addresses.data();
-    external.sync_notify_count = std::min<uint64_t>(notify_addresses.size(), sync_cohort_count);
-    if (notify_addresses.size() > sync_cohort_count) {
-        external.completion_plan = &completion_plan;
-        external.completion_notify = notify_addresses.data() + sync_cohort_count;
-        external.completion_notify_count = notify_addresses.size() - sync_cohort_count;
-    }
     BuildResult build{};
     const GraphPlanInput graph_plan{
         graph.templates.data(), graph.templates.size(), graph.invocations.data(), graph.invocations.size()
@@ -364,6 +326,31 @@ inline StateSelection select_percounter_state(
         return StateSelection::FAILED;
     }
 
+    const size_t redundant = reduce_table_waits(inputs, layout, host_base, device_base);
+    LOG_TIMING("A5 percounter: table=%zu transitive_refs_removed=%zu", inputs.size(), redundant);
+    // Sync cohorts and completion chains have priority over additional joins in a partial lease.
+    const auto acquire = [&](size_t notify_count) {
+        std::vector<uint64_t> notify_addresses;
+        SchedulerDoneNotifications notifications{};
+        if (api->acquire_scheduler_notifications(
+                SchedulerNotificationPurpose::COMPLETION_COUNTER, notify_count, &notifications
+            ) == 0) {
+            notify_addresses = std::move(notifications.addresses);
+            if (notifications.owner != nullptr) runtime->retain_pending_resource(std::move(notifications.owner));
+        }
+        return notify_addresses;
+    };
+    const auto joins = bind_planned_notifications(inputs, layout, host_base, device_base, completion_plan, acquire);
+    LOG_TIMING(
+        "A5 percounter: completion counters planned_chains=%zu mapped_chains=%zu eligible_tasks=%" PRIu64
+        " mapped_tasks=%zu mapped_sync=%zu sync_cohorts=%" PRIu64,
+        completion_plan.chains.size(), joins.mapped_chains, completion_notify_count, joins.mapped_chain_tasks,
+        joins.mapped_sync, sync_cohort_count
+    );
+    LOG_TIMING(
+        "A5 percounter: table=%zu partial_joins=%zu removed_refs=%zu single_block_members=%zu terminal_refs=%zu",
+        inputs.size(), joins.groups, joins.removed_refs, joins.single_block_members, joins.removed_terminal_refs
+    );
     const auto *terminal_control = region_at<PercounterControl>(host_base, layout.control_offset);
     if (terminal_control->terminal.step_count != 0)
         LOG_TIMING(

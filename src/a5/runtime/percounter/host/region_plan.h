@@ -169,14 +169,6 @@ struct ExternalAddresses {
     uint64_t graph_storage_count = 0;
     uint64_t callable_table = 0;
     uint64_t callable_count = 0;
-    // One CntNotify SET/read address per sync cohort, in cohort order, or null
-    // to leave every cohort on the GM arrival sectors. A zero entry leaves that
-    // one cohort there, which is how an exhausted pool degrades.
-    const uint64_t *sync_notify = nullptr;
-    uint64_t sync_notify_count = 0;
-    const SchedulerCompletionCounterPlan *completion_plan = nullptr;
-    const uint64_t *completion_notify = nullptr;
-    uint64_t completion_notify_count = 0;
 };
 
 /**
@@ -391,6 +383,11 @@ struct TaskInput {
     uint32_t active_mask{0};
 };
 
+inline size_t table_fanin_producer_id(uint64_t ref, uint64_t device_base, const PercounterLayout &layout) {
+    const uint64_t address = ref & ~PERCOUNTER_COMPLETION_NOTIFY;
+    return (address - device_base - layout.counters_offset) / sizeof(PercounterCounter);
+}
+
 // Fold only top-level joins with no payload, predicate or sync-start.
 inline bool percounter_fold_dependency_tasks(
     std::vector<TaskInput> &tasks, std::vector<std::vector<int32_t>> &rows, std::vector<int64_t> &folded
@@ -516,6 +513,39 @@ inline T *region_at(void *base, uint64_t offset) {
     return reinterpret_cast<T *>(static_cast<uint8_t *>(base) + offset);
 }
 
+// Bind the mapped lease prefix after wait pruning. Missing or unusable slots
+// leave the original GM counters and sync arrival sectors in place.
+inline void bind_table_notifications(
+    const PercounterLayout &layout, void *base, uint64_t device_base, const SchedulerCompletionCounterPlan &plan,
+    const std::vector<uint64_t> &lease
+) {
+    auto *sync_notify = region_at<uint64_t>(base, layout.sync_notify_offset);
+    const size_t sync_count = layout.sync_cohort_count;
+    for (size_t index = 0; index < std::min(sync_count, lease.size()); ++index) {
+        if (a5_cnt_notify_increment_address(lease[index])) sync_notify[index] = lease[index];
+    }
+    if (plan.chains.empty() || lease.size() <= sync_count) return;
+    const size_t mapped = std::min(plan.chains.size(), lease.size() - sync_count);
+    auto *counters = region_at<PercounterCounter>(base, layout.counters_offset);
+    for (size_t id = 0; id < layout.table_task_count; ++id) {
+        const auto chain = plan.task_chains[id];
+        if (chain >= mapped) continue;
+        const auto address = lease[sync_count + chain];
+        if (!a5_cnt_notify_increment_address(address)) continue;
+        counters[id].completion_notify_address = address;
+        counters[id].completion_notify_target = plan.thresholds[id];
+    }
+    const auto *rows = region_at<PercounterFanin>(base, layout.fanin_offset);
+    auto *refs = region_at<uint64_t>(base, layout.fanin_addr_offset);
+    for (size_t id = 0; id < layout.table_task_count; ++id) {
+        for (int i = 0; i < rows[id].count; ++i) {
+            auto &ref = refs[rows[id].begin + i];
+            if (counters[table_fanin_producer_id(ref, device_base, layout)].completion_notify_address)
+                ref |= PERCOUNTER_COMPLETION_NOTIFY;
+        }
+    }
+}
+
 /**
  * Fill the percounter region.
  *
@@ -552,17 +582,6 @@ inline bool build_tables(
     auto *fanin = region_at<PercounterFanin>(base, layout.fanin_offset);
     auto *fanin_addr = region_at<uint64_t>(base, layout.fanin_addr_offset);
     auto *counters = region_at<PercounterCounter>(base, layout.counters_offset);
-    if (external.completion_plan != nullptr && external.completion_notify != nullptr) {
-        const auto &plan = *external.completion_plan;
-        for (uint64_t id = 0; id < task_count; ++id) {
-            const uint32_t chain = plan.task_chains[id];
-            if (chain >= external.completion_notify_count) continue;
-            const uint64_t set = external.completion_notify[chain];
-            if (a5_cnt_notify_increment_address(set) == 0) continue;
-            counters[id].completion_notify_address = set;
-            counters[id].completion_notify_target = plan.thresholds[id];
-        }
-    }
     auto *metadata = region_at<PercounterTaskMetadata>(base, layout.metadata_offset);
     for (uint64_t id = 0; id < layout.task_count; ++id)
         metadata[id].sync_index = PERCOUNTER_NO_SYNC;
@@ -640,7 +659,6 @@ inline bool build_tables(
                 auto &ref = fanin_addr[row_begin + row.count];
                 ref =
                     device_base + layout.counters_offset + static_cast<uint64_t>(producer) * sizeof(PercounterCounter);
-                if (counters[producer].completion_notify_address != 0) ref |= PERCOUNTER_COMPLETION_NOTIFY;
                 ++row.count;
             }
             // Edge validation and sink discovery use the input DAG.
@@ -958,16 +976,6 @@ inline bool build_tables(
     control->sync_cohort_count = layout.sync_cohort_count;
     control->sync_arrivals_offset = layout.sync_arrivals_offset;
     control->sync_notify_offset = layout.sync_notify_offset;
-    auto *sync_notify = region_at<uint64_t>(base, layout.sync_notify_offset);
-    for (uint64_t cohort = 0; cohort < layout.sync_cohort_count; ++cohort) {
-        const uint64_t set =
-            external.sync_notify != nullptr && cohort < external.sync_notify_count ? external.sync_notify[cohort] : 0;
-        // A slot whose SET address is not 32-byte aligned has no ADD alias, so
-        // that cohort keeps the GM arrival sectors, as does an unmapped one.
-        // Publishing only the addresses that pass leaves the device's own
-        // alias rule total over this table.
-        sync_notify[cohort] = a5_cnt_notify_increment_address(set) == 0 ? 0 : set;
-    }
     control->metadata_offset = layout.metadata_offset;
     control->metadata_ready_offset = layout.metadata_ready_offset;
     control->segments_offset = layout.segments_offset;

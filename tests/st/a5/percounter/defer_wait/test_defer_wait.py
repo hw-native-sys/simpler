@@ -26,5 +26,12 @@ class TestPercounterPeerDeferWait(SceneTestCase):
     compute_golden = _PeerNotify.compute_golden
 
 
+@scene_test(level=3, runtime="percounter")
+class TestPercounterSharedPeerDeferWait(TestPercounterPeerDeferWait):
+    CALLABLE = deepcopy(_PeerNotify.CALLABLE)
+    CALLABLE["callables"][0]["orchestration"]["source"] = "shared_wait.cpp"
+    CASES = [dict(deepcopy(_PeerNotify.CASES[0]), name="shared_deferred_input")]
+
+
 if __name__ == "__main__":
     SceneTestCase.run_module(__name__)
