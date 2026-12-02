@@ -20,7 +20,7 @@ import time
 from collections import Counter
 from dataclasses import replace
 from pathlib import Path
-from typing import cast
+from typing import Any, cast
 
 import pytest
 from simpler.buffer import AddressSpace, buffer_reference, wrap_vmm_window
@@ -2279,10 +2279,10 @@ def test_a5_hccl_concurrent_import_and_release_fanout_rendezvous(monkeypatch):
     n0 = parent.add_worker(node0)
     n1 = parent.add_worker(node1)
     resources = _RunResources()
-    parent._worker = object()
+    parent._worker = cast(Any, object())
     parent._building_run_resources = resources
-    node0._worker = make_fake_chip_worker(0)
-    node1._worker = make_fake_chip_worker(1)
+    node0._worker = cast(Any, make_fake_chip_worker(0))
+    node1._worker = cast(Any, make_fake_chip_worker(1))
     runtimes = parent._resolved_global_nodes()
     comm_inits = {n0: {}, n1: {}}
     node_workers = {n0: node0, n1: node1}
@@ -2325,7 +2325,7 @@ def test_a5_hccl_concurrent_import_and_release_fanout_rendezvous(monkeypatch):
         parent.close()
 
 
-def test_global_domain_view_ccu_registration_and_submission():
+def test_global_domain_view_ccu_registration_and_submission(monkeypatch):
     import contextlib as contextlib_mod  # noqa: PLC0415
     import struct as struct_mod  # noqa: PLC0415
 
@@ -2366,11 +2366,12 @@ def test_global_domain_view_ccu_registration_and_submission():
         platform="a5",
         runtime="tensormap_and_ringbuffer",
     )
-    l3._worker = FakeNative()
-    l3._building_run_resources = _RunResources()
-    l3._operation_lease = lambda *_args, **_kwargs: contextlib_mod.nullcontext()
-    l3._control_admission = lambda *_args, **_kwargs: contextlib_mod.nullcontext()
-    l3._resolve_handle = lambda handle, expected_namespace="LOCAL_CHIP": FakeState()
+    resources = _RunResources()
+    l3._worker = cast(Any, FakeNative())
+    l3._building_run_resources = resources
+    monkeypatch.setattr(l3, "_operation_lease", lambda *_args, **_kwargs: contextlib_mod.nullcontext())
+    monkeypatch.setattr(l3, "_control_admission", lambda *_args, **_kwargs: contextlib_mod.nullcontext())
+    monkeypatch.setattr(l3, "_resolve_handle", lambda _handle, expected_namespace="LOCAL_CHIP": FakeState())
     try:
         members = (GlobalDomainMember(0, 0, 0, 0), GlobalDomainMember(1, 0, 1, 1))
         ctx = ChipDomainContext(
@@ -2393,7 +2394,7 @@ def test_global_domain_view_ccu_registration_and_submission():
             _ccu_register_fn=l3._get_or_register_global_domain_ccu,
         )
         view._committed = True
-        handle = FakeHandle()
+        handle: Any = FakeHandle()
         binding1 = view.get_or_register_ccu(handle, ccu_id=0, worker=0)
         binding2 = view.get_or_register_ccu(handle, ccu_id=0, worker=0)
         assert binding1 is binding2
@@ -2408,8 +2409,8 @@ def test_global_domain_view_ccu_registration_and_submission():
         bound_args = l3._prepare_ccu_submission(handle, [0], [args], ccu_bindings=[binding1])
         assert bound_args[0].ccu_bindings() == [(5, 0x10000001, 0)]
         # GlobalCommDomainView must NOT be enrolled as an L3-owned live domain.
-        assert l3._building_run_resources.live_domains == {}
-        assert l3._global_domain_provenance_id(5) in l3._building_run_resources.ccu_domains
+        assert resources.live_domains == {}
+        assert l3._global_domain_provenance_id(5) in resources.ccu_domains
     finally:
         l3._building_run_resources = None
         l3._worker = None

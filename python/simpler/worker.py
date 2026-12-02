@@ -5546,7 +5546,7 @@ class _RunResources:
 
     remote_slot_refs: list[_RemoteSlotRefClaim | RemoteBufferHandle] = field(default_factory=list)
     live_domains: dict[str, CommDomainHandle] = field(default_factory=dict)
-    ccu_domains: dict[int, CommDomainHandle] = field(default_factory=dict)
+    ccu_domains: dict[int, CommDomainHandle | GlobalCommDomainView] = field(default_factory=dict)
     ccu_bindings: dict[tuple[int, bytes], bytes] = field(default_factory=dict)
     pending_release_domains: list[CommDomainHandle] = field(default_factory=list)
     live_global_domains: dict[str, GlobalCommDomainHandle] = field(default_factory=dict)
@@ -11443,6 +11443,8 @@ class Worker:
     def _domain_config(  # noqa: PLR0912 -- validate domain topology and platform-specific engines
         self, members, window_size, buffers, retain_after_run, workspace_engines=(), memory_source=AddressSpace.DEVICE
     ) -> DomainConfig:
+        nodes: dict[int, _GlobalNodeRuntime] | None = None
+        l4_members: tuple[tuple[int, int], ...] = ()
         if self.level == 3:
             ids = tuple(self._config.get("device_ids", ()))
             members = tuple(operator.index(member) for member in members)
@@ -11452,10 +11454,11 @@ class Worker:
             _validate_global_device_ranks("Worker.global_device_ranks", ranks, len(ids))
             topology = (self._config.get("platform"), ids, ranks or tuple(range(len(ids))))
         elif self.level >= 4:
-            members = tuple((operator.index(node), operator.index(chip)) for node, chip in members)
+            l4_members = tuple((operator.index(node), operator.index(chip)) for node, chip in members)
+            members = l4_members
             nodes = self._resolved_global_nodes()
             targets = []
-            for node_id, chip in members:
+            for node_id, chip in l4_members:
                 node = nodes.get(node_id)
                 if node is None or chip < 0 or chip >= len(node.device_ids):
                     raise ValueError("domain members must name registered (node, chip) worker ids")
@@ -11494,7 +11497,8 @@ class Worker:
             if config.workspace_engines and runtime != "tensormap_and_ringbuffer":
                 raise ValueError("Host-source URMA requires the A5 tensormap_and_ringbuffer runtime")
         if self.level >= 4:
-            involved_nodes = [nodes[node_id] for node_id in dict.fromkeys(node_id for node_id, _chip in config.members)]
+            assert nodes is not None
+            involved_nodes = [nodes[node_id] for node_id in dict.fromkeys(node_id for node_id, _chip in l4_members)]
             profiles = {node.comm_profile for node in involved_nodes}
             if profiles == {GLOBAL_DOMAIN_PROFILE_A5_HCCL}:
                 if any(node.platform != "a5" for node in involved_nodes):
@@ -11864,7 +11868,7 @@ class Worker:
             common = tuple(ccu_bindings)
             plans = [common] * len(worker_ids)
         encoded_plans = []
-        used_domains = {}
+        used_domains: dict[int, Any] = {}
         for chip, plan in zip(worker_ids, plans):
             encoded = {}
             for binding in plan:
@@ -12032,6 +12036,7 @@ class Worker:
                         or state.command.generation != name.generation
                     ):
                         raise KeyError("communication domain reference has no live grant on this node")
+                    view = state.view
                     if state.borrowed_handle is None:
                         command = state.command
                         local = {context.domain_rank: context.buffers for context in state.contexts.values()}
@@ -12045,14 +12050,14 @@ class Worker:
                             attachments=command.attachments,
                             domain_id=command.domain_id,
                             generation=command.generation,
-                            mapping_size=state.view.mapping_size,
+                            mapping_size=view.mapping_size,
                             requested_window_size=command.window_size,
                             retain_after_run=command.retain_after_run,
                             ref=name,
                             _release_fn=None,
                         )
                         state.borrowed_handle._ccu_register_fn = (
-                            lambda _dom, ch, *, ccu_id, worker, view=state.view: view.get_or_register_ccu(
+                            lambda _dom, ch, *, ccu_id, worker, view=view: view.get_or_register_ccu(
                                 ch, ccu_id=ccu_id, worker=worker
                             )
                         )
@@ -12852,6 +12857,8 @@ class Worker:
         request_size = desc_end + len(root_info)
         capacity = max(request_size, LOCAL_IMPORT_REPLY.size)
         native = self._worker
+        if native is None:
+            raise RuntimeError("Global CommDomain node import requires a ready L3 Worker")
         results: list[tuple[int, int, int] | None] = [None] * len(local_members)
         errors: list[BaseException | None] = [None] * len(local_members)
 
@@ -13013,12 +13020,12 @@ class Worker:
         if state.view is not None:
             state.view._committed = False  # noqa: SLF001 -- node session owns the transaction
         self._drop_domain_allocs(self._global_domain_provenance_id(command.domain_id))
-        if self._worker is None:
+        native = self._worker
+        if native is None:
             return
         local_members = tuple(
             member for member in state.command.members if member.domain_rank in state.prepared_domain_ranks
         )
-        native = self._worker
         errors_by_index: list[BaseException | None] = [None] * len(local_members)
 
         release_timeout_s = self._global_domain_timeout_s(
@@ -13151,7 +13158,8 @@ class Worker:
         return 0
 
     def _local_global_domain_control(self, worker_id: int, control_name: int, payload: bytes) -> bytes:
-        if self._worker is None:
+        native = self._worker
+        if native is None:
             raise RuntimeError("Global CommDomain control requires a ready hierarchical Worker")
         if worker_id not in self._next_level_worker_ids:
             raise ValueError(f"Global CommDomain worker {worker_id} is not a local L3 worker")
@@ -13166,7 +13174,7 @@ class Worker:
         control_enum = ControlName(control_name)
         collective = control_enum in (ControlName.ALLOC_DOMAIN, ControlName.RELEASE_DOMAIN)
         reply = bytes(
-            self._worker.control_payload(
+            native.control_payload(
                 WorkerType.NEXT_LEVEL,
                 int(worker_id),
                 _CTRL_GLOBAL_DOMAIN_NODE,

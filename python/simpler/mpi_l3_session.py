@@ -27,6 +27,7 @@ from .global_comm_domain import (
     GLOBAL_DOMAIN_MAX_ROOT_INFO_BYTES,
     GLOBAL_DOMAIN_PROFILE_A5_HCCL,
     GlobalDomainCommand,
+    GlobalDomainDescriptor,
     GlobalDomainPhase,
     GlobalDomainReleaseCommand,
     decode_prepare_reply,
@@ -122,8 +123,8 @@ class MpiGlobalDomainExchange:
         *,
         rank_count: int,
         profile: str,
-    ) -> tuple[tuple[Any, ...], bytes]:
-        descriptor_by_rank = {}
+    ) -> tuple[tuple[GlobalDomainDescriptor, ...], bytes]:
+        descriptor_by_rank: dict[int, GlobalDomainDescriptor] = {}
         root_info = b""
         for _rank, _ok, _message, payload in sorted(gathered, key=lambda item: int(item[0])):
             part_descriptors, part_root_info = decode_prepare_reply(bytes(payload))
