@@ -36,7 +36,7 @@ struct QueueRecord {
 
 struct TransferRecord {
     int64_t status;
-    int64_t sender;
+    int64_t qp_idx_base;
     int64_t jetties;
     int64_t peer;
     int64_t rows_per_peer;
@@ -49,7 +49,7 @@ struct TransferRecord {
     int64_t mode;
     int64_t chunks;
     int64_t repeats;
-    int64_t logical_sender;
+    int64_t logical_block;
     int64_t error;
     QueueRecord queues[kMaxJetties];
 };

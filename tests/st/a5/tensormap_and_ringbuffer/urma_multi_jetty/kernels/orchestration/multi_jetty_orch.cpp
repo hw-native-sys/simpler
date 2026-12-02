@@ -24,7 +24,7 @@ simpler::tmr::Tensor view(const simpler::tmr::Tensor &tensor, uint32_t count, ui
 }  // namespace
 
 extern "C" __attribute__((visibility("default"))) OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &) {
-    return OrchestrationConfig{.expected_arg_count = 12};
+    return OrchestrationConfig{.expected_arg_count = 13};
 }
 
 extern "C" __attribute__((visibility("default"))) void aicpu_orchestration_entry(const ChipTaskArgs &orch_args) {
@@ -40,6 +40,7 @@ extern "C" __attribute__((visibility("default"))) void aicpu_orchestration_entry
     const uint32_t waves = orch_args.scalar<uint32_t>(3);
     const uint32_t repeats = orch_args.scalar<uint32_t>(4);
     const bool put = orch_args.scalar<uint32_t>(5) != 0;
+    const uint32_t reuse_session = orch_args.scalar<uint32_t>(6);
     TaskId previous = TaskId::invalid();
     const uint32_t phases = waves + (put ? 1 : 0);
     for (uint32_t wave = 0; wave < phases; ++wave) {
@@ -58,6 +59,7 @@ extern "C" __attribute__((visibility("default"))) void aicpu_orchestration_entry
         transfer.add_scalar(slots);
         transfer.add_scalar(readback ? 1 : repeats);
         transfer.add_scalar(readback ? 2 : (put ? 1 : 0));
+        transfer.add_scalar(reuse_session);
         if (previous.is_valid()) transfer.add_dep(previous);
         transfer.launch_spec.set_block_num(static_cast<int16_t>(slots));
         transfer.launch_spec.set_require_sync_start(true);

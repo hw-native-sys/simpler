@@ -25,11 +25,6 @@
 
 #include "platform_comm/comm_context.h"
 
-#if defined(PTO_URMA_SUPPORTED)
-#include "intrinsic.h"
-#include "platform_comm/urma_workspace_layout.h"
-#endif
-
 #ifndef __aicore__
 #define __aicore__
 #endif
@@ -54,6 +49,7 @@ enum class Layout : uint8_t {
 };
 
 namespace comm {
+struct AsyncSession;
 enum class DmaEngine : uint8_t {
     SDMA = 0,
     URMA = 1,
@@ -211,97 +207,23 @@ inline __aicore__ bool is_flat_contiguous_1d(TensorT &tensor) {
     return packed_layout && one_dim_logical;
 }
 
-struct UrmaSession;
-
 #if defined(PTO_URMA_SUPPORTED)
-inline __aicore__ bool
-build_urma_session(uint32_t sender_id, __gm__ uint8_t *workspace, uint32_t peer, pto::comm::AsyncSession &session) {
-    session = pto::comm::AsyncSession{};
-    // Activate both URMA union alternatives without consulting the CCE block identity.
-    pto::comm::detail::ActivateEngineState<pto::comm::DmaEngine::URMA>(session);
-    session.valid = false;
-    session.contextGm = workspace;
-    session.destRankId = peer;
-    if (workspace == nullptr || sender_id == UINT32_MAX) return false;
-    auto *info = reinterpret_cast<__gm__ UrmaInfo *>(workspace);
-    const uint32_t per_sender = info->jettiesPerCore;
-    if (peer >= info->rankCount || per_sender == 0 || per_sender > pto::comm::urma::kUrmaMaxJettiesPerCore)
-        return false;
-    uint32_t bound = 0;
-    if (info->layout == UrmaLayout::PER_PEER) {
-        if (static_cast<uint64_t>(info->rankCount) * info->rowsPerPeer != info->jettyCount) return false;
-        bound = info->rowsPerPeer;
-    } else if (info->layout == UrmaLayout::SHARED_POOL) {
-        if (info->rowsPerPeer != 1) return false;
-        bound = info->jettyCount;
-    } else {
-        return false;
-    }
-    if (bound < per_sender || bound % per_sender != 0 || sender_id >= bound / per_sender) return false;
-    session.cfg.urma.qpCount = per_sender;
-    session.qpIdxBase = sender_id * per_sender;
-    session.valid = true;
-    return true;
-}
-
-// The ISA reads the sender header. AICPU completion tokens retain the domain root.
-struct UrmaSession : pto::comm::AsyncSession {
-    __gm__ uint8_t *domain_workspace{nullptr};
-
-    __aicore__ UrmaSession() = default;
-    UrmaSession(const UrmaSession &) = delete;
-    UrmaSession &operator=(const UrmaSession &) = delete;
-};
-
-namespace detail {
-inline __aicore__ bool
-bind_urma_session(uint32_t sender_id, const __gm__ CommWorkspace &urma, UrmaSession &session, uint32_t peer) {
-    const uint64_t addr = urma.addr;
-    const uint64_t size = urma.size;
-    session.valid = false;
-    session.domain_workspace = nullptr;
-    auto *workspace = reinterpret_cast<__gm__ uint8_t *>(addr);
-    if (size < sizeof(UrmaInfo) || addr % CHIP_ALIGN_SIZE != 0 ||
-        !build_urma_session(sender_id, workspace, peer, session))
-        return false;
-
-    auto *info = reinterpret_cast<__gm__ const UrmaInfo *>(workspace);
-    const uint32_t block = static_cast<uint32_t>(get_block_idx());
-    const uint64_t stride = info->gatherRuntimeStride;
-    if (info->gatherRuntimeBase == 0 || stride == 0) {
-        session.valid = false;
-        return false;
-    }
-    if (block != sender_id) {
-        const uint64_t offset = sender_view_offset(size, sender_id);
-        if (offset > UINT64_MAX - addr || sizeof(UrmaInfo) > UINT64_MAX - addr - offset) {
-            session.valid = false;
-            return false;
-        }
-        auto *view = reinterpret_cast<__gm__ UrmaInfo *>(addr + offset);
-        // ISA adds block * stride. The slot is private to this physical sender
-        // and shared by all of its sessions in this domain.
-        const uint64_t base = info->gatherRuntimeBase + stride * sender_id - stride * block;
-        if (view->gatherRuntimeBase != base) {
-            __builtin_memcpy(view, info, sizeof(UrmaInfo));
-            view->gatherRuntimeBase = base;
-#if !defined(__CPU_SIM)
-            pto::comm::urma::DcciCachelines(reinterpret_cast<__gm__ uint8_t *>(view), sizeof(UrmaInfo));
-            dsb(DSB_DDR);
+// Only vector cores own URMA queues. The ISA builder is also available when compiling for a cube core.
+inline __aicore__ bool can_access_submission_workspace([[maybe_unused]] __gm__ uint8_t *workspace) {
+#if defined(__DAV_CUBE__)
+    return false;
+#else
+    return workspace != nullptr;
 #endif
-        }
-        session.contextGm = reinterpret_cast<__gm__ uint8_t *>(view);
-    }
-    session.cfg.urma.cqePolicy = pto::comm::urma::UrmaCqePolicy::OneCqe;
-    session.domain_workspace = workspace;
-    return true;
 }
 
-}  // namespace detail
-
-inline __aicore__ bool
-build_urma_session(const AsyncCtx &ctx, const __gm__ CommWorkspace &urma, UrmaSession &session, uint32_t peer = 0) {
-    return detail::bind_urma_session(ctx.urma_sender_id, urma, session, peer);
+inline __aicore__ bool valid_domain_workspace(const __gm__ CommWorkspace &urma) {
+    if (!can_access_submission_workspace(reinterpret_cast<__gm__ uint8_t *>(urma.addr)) ||
+        urma.addr % pto::comm::urma::kCacheLineSize != 0 || urma.size < sizeof(UrmaInfo)) {
+        return false;
+    }
+    auto *info = reinterpret_cast<__gm__ const UrmaInfo *>(urma.addr);
+    return info->gatherRuntimeBase != 0 && info->gatherRuntimeStride != 0;
 }
 
 template <typename TensorT>
@@ -323,11 +245,12 @@ inline __aicore__ bool queue_row_for(__gm__ uint8_t *workspace, uint32_t peer, u
         info->jettiesPerCore > pto::comm::urma::kUrmaMaxJettiesPerCore || info->rowsPerPeer == 0)
         return false;
     if (info->layout == UrmaLayout::PER_PEER) {
-        if (jetty >= info->rowsPerPeer ||
+        if (jetty >= info->rowsPerPeer || info->rowsPerPeer % info->jettiesPerCore != 0 ||
             static_cast<uint64_t>(info->rankCount) * info->rowsPerPeer != info->jettyCount)
             return false;
         row = peer * info->rowsPerPeer + jetty;
     } else if (info->layout == UrmaLayout::SHARED_POOL) {
+        if (info->rowsPerPeer != 1 || info->jettyCount % info->jettiesPerCore != 0) return false;
         row = jetty;
     } else {
         return false;
@@ -426,21 +349,24 @@ post_urma_segment(__gm__ const Remote *remote, __gm__ const Local *local, pto::c
 }
 #endif
 
-inline __aicore__ bool can_submit(const UrmaSession &session, uint32_t sender) {
-    if (!session.valid || session.engine != pto::comm::DmaEngine::URMA || session.domain_workspace == nullptr ||
-        session.contextGm == nullptr || session.submitMode != pto::comm::AsyncSubmitMode::IMMEDIATE ||
-        session.rt.urma.batchWqeCount != 0 || session.cfg.urma.cqePolicy != pto::comm::urma::UrmaCqePolicy::OneCqe)
+inline __aicore__ bool can_submit(const pto::comm::AsyncSession &session) {
+    if (!session.valid || session.engine != pto::comm::DmaEngine::URMA ||
+        !can_access_submission_workspace(session.contextGm) ||
+        session.submitMode != pto::comm::AsyncSubmitMode::IMMEDIATE || session.rt.urma.batchWqeCount != 0 ||
+        session.cfg.urma.cqePolicy != pto::comm::urma::UrmaCqePolicy::OneCqe) {
         return false;
-    const uint32_t width = reinterpret_cast<__gm__ const UrmaInfo *>(session.contextGm)->jettiesPerCore;
-    return width != 0 && width == session.cfg.urma.qpCount &&
-           static_cast<uint64_t>(sender) * width == session.qpIdxBase;
+    }
+    // A caller-provided session must own this AIV's entire native queue group.
+    pto::comm::AsyncSession current;
+    return pto::comm::BuildAsyncSession<pto::comm::DmaEngine::URMA>(session.contextGm, current) &&
+           session.qpIdxBase == current.qpIdxBase && session.cfg.urma.qpCount == current.cfg.urma.qpCount;
 }
 
 template <typename Runtime, typename Remote, typename Local>
 inline __aicore__ bool
-submit_segmented_request(Runtime &runtime, UrmaSegmentedRequest<Remote, Local> desc, UrmaSession &session) {
-    if (!can_submit(session, runtime.sender_id()) || desc.remote_count != 1 || desc.local_count != 1 ||
-        desc.remote == nullptr || desc.local == nullptr) {
+submit_segmented_request(Runtime &runtime, UrmaSegmentedRequest<Remote, Local> desc, pto::comm::AsyncSession &session) {
+    if (!can_submit(session) || desc.remote_count != 1 || desc.local_count != 1 || desc.remote == nullptr ||
+        desc.local == nullptr) {
         runtime.set_error(RequestError::INVALID);
         return false;
     }
@@ -475,7 +401,7 @@ submit_segmented_request(Runtime &runtime, UrmaSegmentedRequest<Remote, Local> d
     }
     // In an inline descriptor event the per-jetty CQ field is the *begin*
     // sequence. ISA waits on urmaTargetCqe and the end BB sequence.
-    return runtime.register_target({session.domain_workspace, row, event.urmaTargetBbPerJetty[0], event.urmaTargetCqe});
+    return runtime.register_target({session.contextGm, row, event.urmaTargetBbPerJetty[0], event.urmaTargetCqe});
 }
 #endif
 
@@ -512,7 +438,7 @@ inline __aicore__ bool submit_tensor_chunks(
     const uint64_t chunks = chunk_count(elem_count * sizeof(RawDType));
     if (!preflight_urma_request(runtime, session, chunks, desc.remote_rank)) return false;
     const uint64_t capacity = per_peer ? chunks : chunks * session.cfg.urma.qpCount;
-    // A native Final queued by another session on this sender must never be
+    // A native Final queued by another session on this AIV must never be
     // published using a narrowed queue group.
     if (per_peer && !pto::comm::urma::detail::ValidateUrmaSubmissionTransition(
                         session, pto::comm::urma::UrmaBatchKind::Continuous, pto::comm::urma::UrmaCqePolicy::OneCqe
@@ -524,7 +450,7 @@ inline __aicore__ bool submit_tensor_chunks(
         runtime.set_error(RequestError::REGISTRATION_FAILED);
         return false;
     }
-    const uint32_t sender_base = session.qpIdxBase;
+    const uint32_t group_base = session.qpIdxBase;
     const uint32_t jetties = session.cfg.urma.qpCount;
     if (per_peer) session.cfg.urma.qpCount = 1;
     uint32_t sequence = session.rt.urma.nextWqeSeq;
@@ -539,7 +465,7 @@ inline __aicore__ bool submit_tensor_chunks(
             desc.op, dst_slice, src_slice, desc.workspace, desc.remote_rank
         };
         // A PER_PEER chunk registers only the queue receiving its single SQE.
-        if (per_peer) session.qpIdxBase = sender_base + sequence % jetties;
+        if (per_peer) session.qpIdxBase = group_base + sequence % jetties;
         if (!submit_urma_request_once(runtime, chunk_desc, session)) {
             submitted = false;
             break;
@@ -547,7 +473,7 @@ inline __aicore__ bool submit_tensor_chunks(
         ++sequence;
         offset += current_elems;
     }
-    session.qpIdxBase = sender_base;
+    session.qpIdxBase = group_base;
     session.cfg.urma.qpCount = jetties;
     return runtime.finish() && submitted;
 }
@@ -555,7 +481,8 @@ inline __aicore__ bool submit_tensor_chunks(
 
 template <typename Runtime, typename DstTensor, typename SrcTensor>
 inline __aicore__ bool submit_chunked_urma_request(
-    Runtime &runtime, UrmaRequestDescriptor<DstTensor, SrcTensor> desc, [[maybe_unused]] UrmaSession *bound = nullptr
+    Runtime &runtime, UrmaRequestDescriptor<DstTensor, SrcTensor> desc,
+    [[maybe_unused]] pto::comm::AsyncSession *bound = nullptr
 ) {
     using RawDType = typename DstTensor::RawDType;
     static_assert(std::is_same_v<RawDType, typename SrcTensor::RawDType>, "URMA transfer requires matching dtypes");
@@ -571,32 +498,24 @@ inline __aicore__ bool submit_chunked_urma_request(
         return false;
     }
 #if defined(PTO_URMA_SUPPORTED)
+    if (desc.domain && (!valid_domain_workspace(*desc.domain) ||
+                        reinterpret_cast<__gm__ uint8_t *>(desc.domain->addr) != desc.workspace)) {
+        runtime.set_error(RequestError::INVALID);
+        return false;
+    }
     if (bound == nullptr) {
-        UrmaSession session;
-        // The raw-pointer overload predates domain-owned sender headers.
-        const bool built = desc.domain ?
-                               detail::bind_urma_session(runtime.sender_id(), *desc.domain, session, desc.remote_rank) :
-                               build_urma_session(runtime.sender_id(), desc.workspace, desc.remote_rank, session);
-        if (built && (!desc.domain || session.domain_workspace == desc.workspace)) {
-            session.domain_workspace = desc.workspace;
+        pto::comm::AsyncSession session;
+        if (can_access_submission_workspace(desc.workspace) &&
+            pto::comm::BuildAsyncSession<pto::comm::DmaEngine::URMA>(desc.workspace, desc.remote_rank, session)) {
             return submit_tensor_chunks(runtime, desc, session, elem_count);
         }
-    } else if (bound->domain_workspace == desc.workspace && can_submit(*bound, runtime.sender_id())) {
+    } else if (bound->contextGm == desc.workspace && can_submit(*bound)) {
         return submit_tensor_chunks(runtime, desc, *bound, elem_count);
     }
 #endif
     runtime.set_error(RequestError::INVALID);
     return false;
 }
-
-template <typename Session>
-inline __aicore__ __gm__ uint8_t *completion_workspace(const Session &session) {
-    return session.contextGm;
-}
-
-#if defined(PTO_URMA_SUPPORTED)
-inline __aicore__ __gm__ uint8_t *completion_workspace(const UrmaSession &session) { return session.domain_workspace; }
-#endif
 
 template <typename Runtime, typename PtoAsyncEvent, typename PtoAsyncSession>
 inline __aicore__ bool register_urma_async_event(
@@ -611,7 +530,7 @@ inline __aicore__ bool register_urma_async_event(
         }
         return true;
     }
-    if (!session.valid || completion_workspace(session) != workspace || workspace == nullptr ||
+    if (!session.valid || session.contextGm != workspace || workspace == nullptr ||
         static_cast<uint32_t>(event.engine) != static_cast<uint32_t>(::pto::comm::DmaEngine::URMA) ||
         event.engine != session.engine || count > pto::comm::urma::kUrmaMaxJettiesPerCore ||
         event.urmaJettyBase < session.qpIdxBase ||

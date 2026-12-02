@@ -307,12 +307,12 @@ extern "C" HcclResult HcclCommDestroy(HcclComm comm) {
     return HCCL_SUCCESS;
 }
 
-static void assert_urma_sender_storage(const CommContext &ctx) {
+static void assert_urma_workspace_allocation(const CommContext &ctx) {
     const auto &workspace = comm_workspace<CommWorkspaceKind::URMA>(ctx);
     assert(workspace.size == 8192);  // The size advertised by the fixture's ISA manager.
     assert(workspace.addr != ctx.windowsIn[ctx.rankId]);
     const auto capacity = mappings.at(reinterpret_cast<void *>(workspace.addr));
-    assert(capacity == simpler::urma::sender_view_offset(workspace.size, workspace_fixture::device_aiv_count));
+    assert(capacity == workspace.size);
 }
 
 // A failed initializer keeps admission closed until its owner is aborted.
@@ -751,7 +751,7 @@ static void test_host_domain(const std::string &scenario) {
     const auto *context = reinterpret_cast<const CommContext *>(ctx);
     assert(context->windowsIn[0] == base && context->windowsOut[0] == base);
     if (mask != 0) {
-        assert_urma_sender_storage(*context);
+        assert_urma_workspace_allocation(*context);
         for (size_t peer = 1; peer < COMM_MAX_RANK_NUM; ++peer)
             assert(context->windowsIn[peer] == 0);
         assert(registered_hosts.size() == 1);
@@ -1208,7 +1208,7 @@ int main(int argc, char **argv) {
     assert(sized_jetties == 2 && initialized_jetties == 2 && initialized_sq_depth == 512);
     assert(sized_aivs == 2 && initialized_aivs == 2);
     const auto &multi_context = *reinterpret_cast<const CommContext *>(first_ctx);
-    assert_urma_sender_storage(multi_context);
+    assert_urma_workspace_allocation(multi_context);
     auto *multi_info = reinterpret_cast<const pto::comm::urma::UrmaInfo *>(
         comm_workspace<CommWorkspaceKind::URMA>(multi_context).addr
     );

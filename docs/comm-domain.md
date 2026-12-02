@@ -612,12 +612,13 @@ storage scales with their actual depths. Workspace descriptor bytes exclude
 HCCL-owned queue storage and must not be reported as total communication memory.
 Different AIVs never share a producer queue.
 
-Each GET/PUT request is split into chunks of at most 256 MiB. Chunk `i` uses
-jetty `i % J` within that sender's group; its absolute row is
-`peer * rowsPerPeer + urma_sender_id * J + i % J`. Every request restarts at
-jetty zero, including consecutive small requests. There is no persistent
-round-robin cursor and no implicit ordering across different queues. Requests
-that require ordering must establish completion dependencies.
+Each GET/PUT request is split into chunks of at most 256 MiB. A fresh
+session starts at jetty zero. A reused session continues from its native
+`nextWqeSeq` cursor. Chunk `i` uses jetty `(start + i) % J` in the executing
+AIV's group, where `start` is the initial 32-bit cursor and the addition
+wraps at 32 bits. The absolute row is
+`peer * rowsPerPeer + session.qpIdxBase + jetty`. Requests that require
+ordering across queues must establish completion dependencies.
 
 Before posting, the runtime checks the entire request against each queue's
 actual chunk count and the task's remaining completion capacity. Each chunk
@@ -626,23 +627,18 @@ All participating queue targets must complete before dependent tasks start.
 See the [multi-jetty acceptance tests](../tests/st/a5/tensormap_and_ringbuffer/urma_multi_jetty/README.md)
 for real queue-counter checks, boundary cases and the timing comparison.
 
-`get_async_ctx(args)` carries `urma_sender_id`, the scheduler's contiguous
-resident AIV ordinal, including distinct identities for both lanes of a MIX
-cluster. It remains the same across tasks and both dispatch buffers. It is
-neither a hardware core ID nor a task-local block index. AIC and unbound
-contexts have no valid sender and cannot submit URMA requests.
+PTO ISA constructs the session on the executing AIV using
+`pto::comm::BuildAsyncSession<pto::comm::DmaEngine::URMA>`. The builder
+selects the queue group from the physical block and subblock, including both
+AIVs in a MIX block. AIC requests are rejected before posting. Gather/Scatter uses the same physical AIV to select its
+staging slice. AIVs in one domain share the workspace base. A kernel can
+supply the domain workspace with each request or reuse a native
+`pto::comm::AsyncSession` built on the same AIV and workspace.
 
-The URMA adapter constructs its session directly from this identity and the
-chosen workspace; it does not use CCE block IDs. It checks the workspace
-layout, peer and queue bounds before posting. The same adapter binds AIV
-requests to Host or Device URMA workspaces without changing peer MR addressing.
-ISA-specific session activation is isolated in the adapter's session helper
-and must be checked when updating the ISA pin.
-
-The A5 common request layer (`src/a5/runtime/urma/urma_request.h`) handles
-session binding, queue preflight, chunking and conversion of ISA events into
-workspace/queue-row/BB/CQE completion targets. Its runtime adapter supplies the
-sender identity, checks and reserves completion capacity before the first post,
+The A5 common request layer (`src/a5/runtime/urma/urma_request.h`) checks
+workspace layout, peer and queue bounds, splits tensor transfers into chunks
+and converts ISA events into workspace/queue-row/BB/CQE completion targets.
+Its runtime adapter checks and reserves completion capacity before the first post,
 registers each actual target, finishes the reservation on success or partial
 failure, and records the first error. TMR converts these targets into its
 existing completion tokens and publishes the slab at the kernel request entry.

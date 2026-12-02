@@ -192,16 +192,17 @@ const auto &urma = comm_workspace<CommWorkspaceKind::URMA>(*ctx);
 if (!send_request_entry(async, UrmaTput(remote_destination, 1, local_source, 1), urma)) return;
 ```
 
-To reuse a session, bind it once and pass it to each submission. A single
-session can issue tensor and descriptor calls, including native ISA operations.
-The optional last argument sets the default peer for native tensor operations
-that omit it. Its default is zero. Each explicit tensor peer,
+Build a PTO ISA session on the executing AIV to reuse it across tensor,
+descriptor and native ISA operations. Pass `workspace, peer, session` to
+`BuildAsyncSession` to set the default peer for native tensor calls, or
+`workspace, session` to use peer zero. Each explicit tensor peer,
 `GatherDestination.peer` or `ScatterSource.peer` selects the peer for that
 request.
 
 ```cpp
-simpler::urma::UrmaSession session;
-if (!simpler::urma::build_urma_session(async, urma, session)) {
+auto *workspace = reinterpret_cast<__gm__ uint8_t *>(urma.addr);
+pto::comm::AsyncSession session;
+if (!pto::comm::BuildAsyncSession<pto::comm::DmaEngine::URMA>(workspace, session)) {
     pto2::detail::set_urma_error(async, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
     pto2::detail::defer_flush(async);
     return;
@@ -210,25 +211,19 @@ if (!send_request_entry(async, UrmaTput(dst_tensor, src_tensor, urma, peer), ses
 if (!send_request_entry(async, UrmaTget(local_destination, 1, remote_source, 1), session)) return;
 ```
 
-Host reserves one cache-line-padded `UrmaInfo` slot per physical AIV after
-the ISA workspace. `CommWorkspace.size` gives the ISA byte count. When the
-native block index selects the sender's staging area directly, the session
-uses the original header. Otherwise the builder uses that sender's slot and
-adjusts its `gatherRuntimeBase`. Sessions on the same sender and domain share
-that header. All headers point to the domain's original queues, registered
-memory and staging storage. The communication window remains available for
-tensor data at the offsets assigned during allocation.
-
-Use the domain's `CommWorkspace` for sender-aware binding. The legacy tensor
-overload that accepts only a raw ISA workspace address retains its original
-block-indexed staging behavior when it builds its own session.
+The host allocates the ISA workspace reported by the domain's
+`CommWorkspace`. The native builder sets `session.contextGm` to its base and
+selects the queue group from the physical AIV block and subblock. PTO uses
+the same AIV to select Gather/Scatter staging inside that workspace. Both
+lanes of a MIX block can submit through their own queue groups and staging
+slices. The domain and raw workspace forms use this same layout.
 
 Each call submits one immediate operation. Both local and peer payload ranges
 must belong to their respective registered memory regions. Keep payloads live
 through completion and declare the corresponding task dependencies before
 consuming the result. The AIV reserves one completion entry before submission.
 A native descriptor operation issued on the same session after a combined call
-uses the same sender staging area. Check the return value of any native
+uses the same AIV's staging slice. Check the return value of any native
 `event.Wait(session)`. A native wait consumes CQ entries, so its queue must
 have a single consumer during that wait. After FIN, the AICPU uses the original domain workspace
 to check the registered queue progress and propagate observable CQ errors.

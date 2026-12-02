@@ -56,27 +56,28 @@ extern "C" __aicore__ __attribute__((always_inline)) void kernel_entry(__gm__ in
     const uint32_t slots = args[6];
     const uint32_t repeats = args[7];
     const uint32_t mode = args[8];
+    const bool reuse_session = args[9] != 0;
     if (comm == nullptr || comm->rankId != 0 || comm->rankNum != 2 || logical >= slots || mode > 2) {
         fail(ctx, record, -1);
         return;
     }
     const auto &workspace_desc = comm_workspace<CommWorkspaceKind::URMA>(*comm);
     auto *workspace = reinterpret_cast<__gm__ uint8_t *>(workspace_desc.addr);
-    simpler::urma::UrmaSession session;
-    if (!simpler::urma::build_urma_session(ctx, workspace_desc, session, 1)) {
+    pto::comm::AsyncSession session;
+    if (!pto::comm::BuildAsyncSession<pto::comm::DmaEngine::URMA>(workspace, 1, session)) {
         fail(ctx, record, -2);
         return;
     }
     auto *info = reinterpret_cast<__gm__ pto::comm::urma::UrmaInfo *>(workspace);
-    const uint32_t jetties = info->jettiesPerCore;
+    const uint32_t jetties = session.cfg.urma.qpCount;
     if (info->layout != pto::comm::urma::UrmaLayout::PER_PEER || jetties > urma_test::kMaxJetties) {
         fail(ctx, record, -3);
         return;
     }
-    const uint32_t row_base = info->rowsPerPeer + ctx.urma_sender_id * jetties;
+    const uint32_t row_base = info->rowsPerPeer + session.qpIdxBase;
     auto *wq = reinterpret_cast<__gm__ pto::comm::urma::UrmaWQCtx *>(info->sqPtr) + row_base;
     auto *cq = reinterpret_cast<__gm__ pto::comm::urma::UrmaCqCtx *>(info->scqPtr) + row_base;
-    record->sender = ctx.urma_sender_id;
+    record->qp_idx_base = session.qpIdxBase;
     record->jetties = jetties;
     record->peer = 1;
     record->rows_per_peer = info->rowsPerPeer;
@@ -86,7 +87,7 @@ extern "C" __aicore__ __attribute__((always_inline)) void kernel_entry(__gm__ in
     record->mode = mode;
     record->chunks = simpler::urma::chunk_count(static_cast<uint64_t>(elems) * sizeof(float));
     record->repeats = repeats;
-    record->logical_sender = logical;
+    record->logical_block = logical;
     for (uint32_t j = 0; j < jetties; ++j) {
         auto &queue = record->queues[j];
         queue.row = row_base + j;
@@ -110,8 +111,8 @@ extern "C" __aicore__ __attribute__((always_inline)) void kernel_entry(__gm__ in
     const uint32_t before = *ctx.completion_count;
     record->begin_cycles = get_sys_cnt();
     for (uint32_t rep = 0; rep < repeats; ++rep) {
-        const bool ok = mode == 1 ? send_request_entry(ctx, UrmaTput(dst, src, workspace_desc, 1)) :
-                                    send_request_entry(ctx, UrmaTget(dst, src, workspace_desc, 1));
+        const auto request = mode == 1 ? UrmaTput(dst, src, workspace_desc, 1) : UrmaTget(dst, src, workspace_desc, 1);
+        const bool ok = reuse_session ? send_request_entry(ctx, request, session) : send_request_entry(ctx, request);
         if (!ok) {
             fail(ctx, record, -4);
             return;
