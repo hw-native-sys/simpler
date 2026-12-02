@@ -17,6 +17,7 @@ require the matching source checkout and its pytest configuration.
 - **[sched_overhead_analysis](#sched_overhead_analysis)** — scheduler overhead / Tail OH breakdown
 - **[critical_path](#critical_path)** — chip swimlane critical-path compute/stall analysis
 - **[strace_timing](#strace_timing)** — per-stage `chip.run` breakdown (host + AICPU phases) from `[STRACE]` log markers → TPOT table, per-round table (`--rounds-table`), nested tree (`--tree`), or Perfetto JSON
+- **[host_trace](#host_trace)** — Host logs and collector sidecars → process/thread HostTrace with chip envelopes and explicit step/run dependency links
 - **[hbg_bind_phases](#hbg_bind_phases)** — `host_build_graph` `bind`-stage segments from the `chip.run.bind.*` spans → per-segment min/median/max plus the control-plane total
 - **[phase_time_split](#phase_time_split)** — the same segment spans split into on-CPU and off-CPU per segment, from per-thread CPU clocks, with cold and warm binds reported separately
 - **[dump_viewer](#dump_viewer)** — inspect / export args dumps (see [docs/args-dump.md](../../docs/dfx/args-dump.md) for full workflow)
@@ -531,6 +532,23 @@ view.
 The swimlane is the only view that renders `ext.` spans: every table and
 `--trace-out` keys on `(pid, inv)`, which no external producer has. See
 [docs/dfx/host-trace.md](../../docs/dfx/host-trace.md) for that contract.
+
+---
+
+## host_trace
+
+Export one chip's Host logs as a process-organized Perfetto JSON:
+
+```bash
+python -m simpler_setup.tools.host_trace server.log host_logs/ \
+    --runtime host_build_graph --run-id 718 --run-id 719 -o HostTrace.json
+```
+
+Use `--host-phase-records` for orchestration and recorder detail,
+`--supply-records` for Serving intervals, and `--step-run-records` for submission
+identity labels and cross-layer links. These options accept repeated JSONL paths.
+`--buffer-detail omit` selects the compact pipeline view. See the
+[HostTrace workflow and collector contracts](../../docs/dfx/host-trace.md#process-organized-hosttrace).
 
 ---
 
