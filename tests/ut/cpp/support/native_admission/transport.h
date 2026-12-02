@@ -45,6 +45,7 @@ struct Control {
     bool retired{false};
     size_t calls_after_retire{0};
     int attach_rc{0};
+    std::function<void()> attach_hook;
     int pmu_start_rc{0};
     size_t pmu_start_calls{0};
     size_t pmu_stop_calls{0};
@@ -88,6 +89,7 @@ struct Control {
     size_t d2h_calls{0};
     size_t d2h_bytes{0};
     std::vector<const void *> downloads;
+    std::function<int(const void *, uint64_t)> d2h_hook;
     // Opt-in registration leaf; the real maker/registry/control-stream wait remain above it.
     bool allow_registration{false};
     int registration_launch_rc{0};
@@ -97,6 +99,12 @@ struct Control {
     size_t fail_async_memset{0};
     int stream_sync_rc{0};
     std::function<void()> stream_sync_hook;
+    std::vector<int32_t> stream_sync_timeouts;
+    int stream_query_rc{0};
+    std::function<int(void *)> stream_query_hook;
+    size_t device_sync_calls{0};
+    int device_sync_rc{0};
+    int reset_device_force_calls{0};
     std::vector<void *> observed_streams;
     bool events_complete{true};
     bool recording_active{false};
@@ -106,5 +114,6 @@ struct Control {
     std::vector<std::pair<void *, const void *>> uploads;
 };
 Control &control();
+void set_d2h_hook(std::function<int(const void *, uint64_t)> hook);
 void release_provider_state();
 }  // namespace native_admission_transport

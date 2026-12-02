@@ -34,8 +34,7 @@ __aicore__ void submit(__gm__ int64_t *args, AsyncCtx &ctx, __gm__ uint64_t *met
     pto2::detail::SdmaSubmissionScope submission;
     pto2::resident::AsyncReservation reservation{};
     bool failed = workspace == nullptr || comm->rankNum != 2 || ctx.resident_enabled != 1;
-    if (!failed) failed = !submission.acquire(ctx);
-    if (!failed) failed = !pto::comm::BuildAsyncSession(scratch, workspace, session, 0);
+    if (!failed) failed = !submission.acquire_session(ctx, scratch, workspace, session, 0);
     if (!failed) {
         reservation = pto2::resident::reserve_conditions(ctx.resident, session.cfg.sdma.queueNum);
         failed = reservation.serial == 0;

@@ -112,6 +112,10 @@ public:
     int poll_execution(const ActiveExecution &active) override;
     int wait_execution_proofs(ActiveExecution &active) override;
     std::optional<int> progress_execution_proofs(ActiveExecution &active) override;
+    int query_execution_error_nonblocking(const ActiveExecution &active) override;
+    int observe_stopped_execution_verdict(
+        ActiveExecution &active, StreamDeadline deadline, bool *probed = nullptr
+    ) override;
     int retire_completed_execution(ActiveExecution &active) override;
     DrainOutcome drain_execution(ActiveExecution &active) override;
     bool can_accept_run() const override { return !device_unusable_.load(std::memory_order_acquire); }
@@ -279,6 +283,7 @@ private:
     // Order kernel enqueue against abort on the owned AICore stream.
     std::mutex calendar_submit_mu_;
 
+protected:
     // Where each run-resource set is in its run, and which run that is. Per set
     // rather than per runner: with two runs launched a predecessor reaching
     // `Drained` says nothing about a successor still executing. See
@@ -286,7 +291,6 @@ private:
     // check relies on.
     RunProgressSlots run_progress_;
 
-protected:
     /** The progress table holds one slot per run-resource set. */
     ArchRunResourceStaging build_arch_run_resources(size_t granted) override {
         ArchRunResourceStaging staged;

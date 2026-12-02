@@ -45,8 +45,14 @@ public:
     SdmaSubmissionScope(const SdmaSubmissionScope &) = delete;
     SdmaSubmissionScope &operator=(const SdmaSubmissionScope &) = delete;
 
-    inline __aicore__ bool acquire(AsyncCtx &ctx) {
-        guard_ = resident::sdma_submission_guard(ctx.resident, static_cast<uint32_t>(get_block_idx()));
+    template <typename ScratchTile>
+    inline __aicore__ bool acquire_session(
+        AsyncCtx &ctx, ScratchTile &scratch, __gm__ uint8_t *workspace, pto::comm::AsyncSession &session,
+        uint32_t sync_id
+    ) {
+        // The two AIVs in a physical cluster share one SDMA queue and its submission guard.
+        const uint32_t channel_group = static_cast<uint32_t>(get_block_idx());
+        guard_ = resident::sdma_submission_guard(ctx.resident, channel_group);
         if (guard_ == nullptr) return false;
         const uint64_t start = get_sys_cnt();
         constexpr uint64_t timeout = UINT64_C(5) * PLATFORM_PROF_SYS_CNT_FREQ;
@@ -54,13 +60,20 @@ public:
             const auto result = resident::sdma_try_acquire(*guard_);
             if (result == resident::SdmaGuardResult::ACQUIRED) {
                 owned_ = true;
-                return true;
+                break;
             }
             if (result == resident::SdmaGuardResult::FAILED || get_sys_cnt() - start >= timeout) {
                 defer_error(ctx, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
                 return false;
             }
         }
+        if (!pto::comm::BuildAsyncSession(
+                scratch, workspace, session, sync_id, {pto::comm::sdma::kDefaultSdmaBlockBytes, 0, 1}, channel_group
+            )) {
+            defer_error(ctx, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
+            return false;
+        }
+        return true;
     }
 
     inline __aicore__ bool release(bool success, __gm__ uint8_t *workspace) {
@@ -146,7 +159,6 @@ send_request_entry(AsyncCtx &ctx, SdmaRequestDescriptor<DstTensor, SrcTensor, Sc
     }
     if (source_bytes == 0) return true;
     pto2::detail::SdmaSubmissionScope submission;
-    if (!submission.acquire(ctx)) return false;
     simpler::comm::async::HbgCompletionWriter<AsyncCtx> writer{ctx};
     // A5 SDMA TPUT copies through the MTE fallback and returns no record, so it
     // must not be held back by resident-group condition capacity.
@@ -157,7 +169,11 @@ send_request_entry(AsyncCtx &ctx, SdmaRequestDescriptor<DstTensor, SrcTensor, Sc
                 simpler::comm::async::sdma::TputCompletion::SYNCHRONOUS
             ) :
             simpler::comm::async::sdma::tget(desc.dst, desc.src, desc.scratch, desc.workspace, desc.sync_id);
-    const auto result = simpler::comm::async::submit_request(writer, request);
+    const auto build_session = [&](ScratchTileT &scratch, __gm__ uint8_t *workspace, pto::comm::AsyncSession &session,
+                                   uint32_t sync_id) __aicore__ {
+        return submission.acquire_session(ctx, scratch, workspace, session, sync_id);
+    };
+    const auto result = simpler::comm::async::submit_request(writer, request, build_session);
     const bool registered = !result.failed();
     if (!submission.release(registered, desc.workspace)) {
         pto2::detail::defer_error(ctx, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);

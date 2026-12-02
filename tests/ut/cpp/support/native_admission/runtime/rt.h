@@ -16,6 +16,7 @@ struct rtHostInputInfo_t {
     uint32_t dataOffset;
 };
 using rtStream_t = void *;
+using rtContext_t = void *;
 using rtFuncHandle = void *;
 using rtError_t = int32_t;
 constexpr int RT_ERROR_NONE = 0;
@@ -49,6 +50,8 @@ int rtMemcpyAsync(
 );
 int rtMemcpy(void *dst, uint64_t capacity, const void *src, uint64_t bytes, rtMemcpyKind_t kind);
 int rtGetC2cCtrlAddr(uint64_t *address, uint32_t *bytes);
+int rtCtxGetCurrent(rtContext_t *context);
+int rtCtxSetCurrent(rtContext_t context);
 int rtSetDevice(int32_t device);
 int rtDeviceReset(int32_t device);
 int rtStreamCreate(rtStream_t *stream, int32_t priority);

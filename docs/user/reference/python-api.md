@@ -163,6 +163,33 @@ Direct L2 handles validate the execution context inside the native wait.
 completion verdict: the handle, its argument snapshot and its Buffer uses remain
 intact; restore the required context before retrying.
 
+On a direct L2 run, a blocking `wait()` (including inside synchronous `Worker.run()`)
+can raise `NativeRunWaitIncomplete` (a `TimeoutError` from `simpler.task_interface`)
+when device execution has stopped and URMA requests still need to complete.
+The exception carries `exc.handle` pointing to the live `RunHandle`, which stays
+usable, and the run keeps its argument references, Buffer uses, and communication
+domain. Call `exc.handle.wait()` (or `handle.wait()`) again without re-submitting.
+An ordinary terminal execution error, including a device execution timeout, is raised
+as the run's error.
+
+This example waits once (or catches from `worker.run()`). If it returns or exposes a
+handle, keep it with the request and its operands, including after the application's own
+deadline expires. The caller can wait on that handle later.
+
+```python
+from simpler.task_interface import NativeRunWaitIncomplete
+
+def wait_once(handle):
+    try:
+        handle.wait()
+    except NativeRunWaitIncomplete as exc:
+        return exc.handle
+    return None
+
+
+pending_run = wait_once(handle)  # or catch NativeRunWaitIncomplete from worker.run() and retry exc.handle.wait()
+```
+
 `RunPreparationRefused`, also from `simpler.task_interface`, is a terminal
 `RuntimeError` subclass stating that this invocation enqueued no operator kernel and
 released its native input bindings and preparation resources. It can surface

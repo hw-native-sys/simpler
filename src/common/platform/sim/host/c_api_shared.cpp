@@ -722,10 +722,10 @@ int device_begin_domain_session_release_ctx(DeviceContextHandle ctx, uint64_t se
     }
 }
 
-int device_finish_domain_session_release_ctx(DeviceContextHandle ctx, uint64_t session, int confirmed) {
+int device_finish_domain_session_release_ctx(DeviceContextHandle ctx, uint64_t session, int outcome) {
     if (ctx == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
     try {
-        return static_cast<SimDeviceRunnerBase *>(ctx)->finish_domain_session_release(session, confirmed != 0) ?
+        return static_cast<SimDeviceRunnerBase *>(ctx)->finish_domain_session_release(session, outcome) ?
                    0 :
                    PTO_RUNTIME_ERR_INVALID_STATE;
     } catch (...) {
@@ -744,12 +744,10 @@ int device_begin_domain_release_ctx(DeviceContextHandle ctx, uint64_t session, u
     }
 }
 
-int device_finish_domain_release_ctx(DeviceContextHandle ctx, uint64_t session, uint64_t allocation, int confirmed) {
+int device_finish_domain_release_ctx(DeviceContextHandle ctx, uint64_t session, uint64_t allocation, int outcome) {
     if (ctx == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
     try {
-        return static_cast<SimDeviceRunnerBase *>(ctx)->finish_domain_buffer_release(
-                   session, allocation, confirmed != 0
-               ) ?
+        return static_cast<SimDeviceRunnerBase *>(ctx)->finish_domain_buffer_release(session, allocation, outcome) ?
                    0 :
                    PTO_RUNTIME_ERR_INVALID_STATE;
     } catch (...) {
@@ -761,6 +759,22 @@ void device_release_caller_buffers_ctx(DeviceContextHandle ctx, uint64_t borrow_
     if (ctx == NULL || borrow_id == 0) return;
     try {
         static_cast<SimDeviceRunnerBase *>(ctx)->release_caller_buffers(borrow_id, keep != 0);
+    } catch (...) {}
+}
+
+void device_retain_caller_buffers_retryable_ctx(DeviceContextHandle ctx, uint64_t borrow_id, uint64_t run_epoch) {
+    if (ctx == NULL || borrow_id == 0) return;
+    try {
+        static_cast<SimDeviceRunnerBase *>(ctx)->retain_caller_buffers_retryable(borrow_id, run_epoch);
+    } catch (...) {}
+}
+
+void device_settle_retained_caller_buffers_ctx(
+    DeviceContextHandle ctx, uint64_t borrow_id, uint64_t run_epoch, int proven_done
+) {
+    if (ctx == NULL || borrow_id == 0 || run_epoch == 0) return;
+    try {
+        static_cast<SimDeviceRunnerBase *>(ctx)->settle_retained_caller_buffers(borrow_id, run_epoch, proven_done != 0);
     } catch (...) {}
 }
 
@@ -1420,7 +1434,12 @@ int simpler_bind_peer_cancel(DeviceContextHandle ctx, RuntimeHandle runtime, con
     try {
         if (!peer_cancel_supported_impl()) return PTO_RUNTIME_ERR_UNSUPPORTED;
         SimNativeRunContext *state = native_run_context(ctx, runtime, "simpler_bind_peer_cancel");
-        return state != nullptr && state->bind_peer_cancel(request) ? 0 : PTO_RUNTIME_ERR_INVALID_STATE;
+        if (state == nullptr) return PTO_RUNTIME_ERR_INVALID_STATE;
+        if (request == nullptr) {
+            state->detach_peer_cancel();
+            return 0;
+        }
+        return state->bind_peer_cancel(request) ? 0 : PTO_RUNTIME_ERR_INVALID_STATE;
     } catch (...) {
         return PTO_RUNTIME_ERR_INTERNAL;
     }
@@ -1511,6 +1530,7 @@ int simpler_wait_run_completion(DeviceContextHandle ctx, RuntimeHandle runtime) 
         } else if (state->runtime != nullptr) {
             const int release_rc = release_run_bindings_impl(state->runtime.get(), &state->host_api);
             if (release_rc != 0) return release_rc;
+            state->bindings_released = true;
             state->active_execution->prepared->runtime = nullptr;
             state->runtime.reset();
         }
@@ -1631,6 +1651,7 @@ static int finalize_native_run(DeviceContextHandle ctx, RuntimeHandle runtime, b
     emit_native_run_runner_wall(state);
 
     int validation_rc = PTO_RUNTIME_ERR_INTERNAL;
+    bool bindings_released = state->bindings_released;
     try {
         if (attach_rc == 0) {
             if (launched) collect_completion_feedback(state);
@@ -1653,6 +1674,10 @@ static int finalize_native_run(DeviceContextHandle ctx, RuntimeHandle runtime, b
                 // after output delivery or its refusal has ended that reader.
                 const int release_rc =
                     state->runtime != nullptr ? release_run_bindings_impl(state->runtime.get(), &state->host_api) : 0;
+                if (release_rc == 0) {
+                    state->bindings_released = true;
+                    bindings_released = true;
+                }
                 if (validation_rc == 0) validation_rc = release_rc;
             }
             if (launched && execution_rc == 0 && !state->execution_retired) emit_device_phase_markers(state->runner);
@@ -1676,14 +1701,16 @@ static int finalize_native_run(DeviceContextHandle ctx, RuntimeHandle runtime, b
         state->runner_claimed = false;
     }
     if (state->retired_host_staging != nullptr) state->runner->free_tensor(state->retired_host_staging);
+    const bool last_use_proved = launched && state->physical_complete && bindings_released;
     state->runner->release_run_result(state->descriptor.run_epoch);
     destroy_native_run_context(state);
+    if (last_use_proved) publish_proved_last_use(state, run_epoch);
     emit_native_run_host_wall(trace_inv, trace_hid, trace_start_ns);
     if (export_clock_log && !export_host_clock_alignment_log(output_prefix, trace_inv, clock_log_offset)) {
         return PTO_RUNTIME_ERR_INTERNAL;
     }
     if (validation_rc != 0) return validation_rc;
-    if (no_submission && !launched) publish_released_preparation(state, run_epoch);
+    if (!last_use_proved && no_submission && !launched) publish_released_preparation(state, run_epoch);
     return launched ? execution_rc : 0;
 } catch (...) {
     return PTO_RUNTIME_ERR_INTERNAL;

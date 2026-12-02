@@ -115,6 +115,20 @@ class CallerDeviceBuffers {
             bases(std::move(values)),
             active_alias(alias) {}
     };
+    struct RetainedRecord {
+        std::vector<uint64_t> borrow_bases;
+        std::vector<uint64_t> write_bases;
+    };
+    struct RetainedKey {
+        Identity identity{};
+        uint64_t epoch{0};
+        bool operator==(const RetainedKey &other) const { return identity == other.identity && epoch == other.epoch; }
+    };
+    struct RetainedKeyHash {
+        size_t operator()(const RetainedKey &key) const noexcept {
+            return IdentityHash{}(key.identity) ^ (std::hash<uint64_t>{}(key.epoch) * 0x9e3779b97f4a7c15ULL);
+        }
+    };
 
 public:
     // Compute borrows use pipeline-slot IDs; external buffer leases use the high-bit namespace.
@@ -200,6 +214,7 @@ public:
                 all_resolved = false;
             }
         }
+        last_retained_epoch_.try_emplace(Identity(identity), watermark_oom_floor_);
         if (taken.empty()) {
             borrows_.erase(identity);
         } else {
@@ -226,6 +241,82 @@ public:
     void release(uint64_t identity, bool keep) {
         std::scoped_lock lk(mu_);
         release_locked(Identity(identity), keep);
+    }
+
+    /** Retain active borrows and write declarations under an epoch while finalization is pending. */
+    void retain_retryable(uint64_t identity, uint64_t epoch) {
+        if (identity == 0) return;
+        if (epoch == 0) {
+            release(identity, true);
+            return;
+        }
+        std::scoped_lock lk(mu_);
+        const Identity key(identity);
+        const auto last_it = last_retained_epoch_.find(key);
+        if (last_it != last_retained_epoch_.end()) {
+            if (epoch <= last_it->second) return;
+        } else if (epoch <= watermark_oom_floor_) {
+            return;
+        }
+        if (retained_records_.find(RetainedKey{key, epoch}) != retained_records_.end()) return;
+        const auto borrowed = borrows_.find(key);
+        const auto written = writes_.find(key);
+        if (borrowed == borrows_.end() && written == writes_.end()) {
+            record_watermark_locked(key, epoch);
+            return;
+        }
+        RetainedRecord record;
+        if (borrowed != borrows_.end()) {
+            record.borrow_bases = std::move(borrowed->second.bases);
+            borrows_.erase(borrowed);
+        }
+        if (written != writes_.end()) {
+            record.write_bases = std::move(written->second.bases);
+            writes_.erase(written);
+        }
+        if (record.borrow_bases.empty() && record.write_bases.empty()) {
+            record_watermark_locked(key, epoch);
+            return;
+        }
+        record_watermark_locked(key, epoch);
+        try {
+            auto [it, inserted] = retained_records_.try_emplace(RetainedKey{key, epoch});
+            if (!inserted) {
+                for (const uint64_t base : it->second.borrow_bases)
+                    mark_release_refused(base);
+                for (const uint64_t base : it->second.write_bases) {
+                    mark_write_unproven(base);
+                    mark_release_refused(base);
+                }
+            }
+            it->second = std::move(record);
+        } catch (...) {
+            for (const uint64_t base : record.borrow_bases)
+                mark_release_refused(base);
+            for (const uint64_t base : record.write_bases) {
+                mark_write_unproven(base);
+                mark_release_refused(base);
+            }
+        }
+    }
+
+    /** Settle one epoch-bound retention: drop on proven completion, otherwise permanently quarantine. */
+    void settle_retryable(uint64_t identity, uint64_t epoch, bool proven_done) {
+        if (identity == 0 || epoch == 0) return;
+        std::scoped_lock lk(mu_);
+        const Identity key(identity);
+        record_watermark_locked(key, epoch);
+        const auto retained = retained_records_.find(RetainedKey{key, epoch});
+        if (retained == retained_records_.end()) return;
+        if (!proven_done) {
+            for (const uint64_t base : retained->second.borrow_bases)
+                mark_release_refused(base);
+            for (const uint64_t base : retained->second.write_bases) {
+                mark_write_unproven(base);
+                mark_release_refused(base);
+            }
+        }
+        retained_records_.erase(retained);
     }
 
     /** Keep the slot's current borrows and writes under the original run handle. */
@@ -319,6 +410,7 @@ public:
                 if (allocations_.at(allocation.base).revoked) return false;
                 written.push_back(allocation.base);
             }
+            last_retained_epoch_.try_emplace(Identity(identity), watermark_oom_floor_);
             if (written.empty()) {
                 writes_.erase(identity);
                 return true;
@@ -350,7 +442,9 @@ public:
         Allocation allocation;
         if (!resolve_locked(addr, bytes, &allocation)) return false;
         const auto entry = allocations_.find(allocation.base);
-        if (entry != allocations_.end() && (entry->second.write_unproven || entry->second.revoked)) return true;
+        if (entry != allocations_.end() &&
+            (entry->second.write_unproven || entry->second.revoked || retained_writes_base_locked(allocation.base)))
+            return true;
         for (const auto &[writer, written] : writes_) {
             if (writer == Identity(identity) || (identity != 0 && written.active_alias == identity)) continue;
             for (const uint64_t one : written.bases) {
@@ -412,8 +506,7 @@ public:
         std::scoped_lock lk(mu_);
         std::size_t count = 0;
         for (const auto &[base, entry] : allocations_) {
-            (void)base;
-            if (entry.release_refused) ++count;
+            if (entry.release_refused || retained_borrows_base_locked(base)) ++count;
         }
         return count;
     }
@@ -488,6 +581,16 @@ public:
         return true;
     }
 
+    /** A backend refusal before release drops the reservation and keeps all views revoked. */
+    bool defer_domain_release(uint64_t session, uint64_t allocation) {
+        std::scoped_lock lk(mu_);
+        if (domain_session_releases_.find(session) != domain_session_releases_.end()) return false;
+        const auto found = domain_owners_.find(std::make_pair(session, allocation));
+        if (found == domain_owners_.end() || found->second.state != DomainReleaseState::RELEASING) return false;
+        found->second.state = DomainReleaseState::REVOKED;
+        return true;
+    }
+
     /** Forget only an owner whose reserved platform release was confirmed successful. */
     bool finish_domain_release(uint64_t session, uint64_t allocation) {
         std::scoped_lock lk(mu_);
@@ -553,6 +656,21 @@ public:
         return true;
     }
 
+    /** A backend refusal before close drops the session reservation and keeps every view revoked. */
+    bool defer_domain_session_release(uint64_t session) {
+        std::scoped_lock lk(mu_);
+        const auto pending = domain_session_releases_.find(session);
+        if (pending == domain_session_releases_.end() || pending->second != DomainReleaseState::RELEASING) return false;
+        for (const auto &[key, owner] : domain_owners_) {
+            if (key.first == session && owner.state != DomainReleaseState::RELEASING) return false;
+        }
+        for (auto &[key, owner] : domain_owners_) {
+            if (key.first == session) owner.state = DomainReleaseState::REVOKED;
+        }
+        pending->second = DomainReleaseState::REVOKED;
+        return true;
+    }
+
     /** A failed/ambiguous backend close quarantines all grants without retry. */
     bool finish_domain_session_release(uint64_t session, bool confirmed) {
         std::scoped_lock lk(mu_);
@@ -586,28 +704,59 @@ public:
     }
 
 private:
+    void record_watermark_locked(const Identity &key, uint64_t epoch) noexcept {
+        const auto last_it = last_retained_epoch_.find(key);
+        if (last_it != last_retained_epoch_.end()) {
+            if (epoch > last_it->second) last_it->second = epoch;
+            return;
+        }
+        try {
+            last_retained_epoch_.try_emplace(key, epoch);
+        } catch (...) {
+            if (epoch > watermark_oom_floor_) watermark_oom_floor_ = epoch;
+        }
+    }
+
     void release_locked(Identity identity, bool keep) {
         const auto borrowed = borrows_.find(identity);
-        if (borrowed != borrows_.end()) {
-            if (keep) {
+        const auto written = writes_.find(identity);
+        if (keep) {
+            if (borrowed != borrows_.end()) {
                 for (const uint64_t base : borrowed->second.bases)
                     mark_release_refused(base);
             }
-            borrows_.erase(borrowed);
-        }
-        const auto written = writes_.find(identity);
-        if (written == writes_.end()) return;
-        if (keep) {
-            for (const uint64_t base : written->second.bases) {
-                // Both marks, for the same reason: a consumer that may still be writing these
-                // bytes may still be reading them too, so the pages cannot go back either. The
-                // borrow usually said that already — this reaches the allocation a run declared
-                // through a declaration even if no admission borrow was taken.
-                mark_write_unproven(base);
-                mark_release_refused(base);
+            if (written != writes_.end()) {
+                for (const uint64_t base : written->second.bases) {
+                    mark_write_unproven(base);
+                    mark_release_refused(base);
+                }
             }
         }
-        writes_.erase(written);
+        if (borrowed != borrows_.end()) borrows_.erase(borrowed);
+        if (written != writes_.end()) writes_.erase(written);
+    }
+
+    static bool contains_base(const std::vector<uint64_t> &bases, uint64_t base) {
+        for (const uint64_t one : bases) {
+            if (one == base) return true;
+        }
+        return false;
+    }
+
+    bool retained_borrows_base_locked(uint64_t base) const {
+        for (const auto &[key, retained] : retained_records_) {
+            (void)key;
+            if (contains_base(retained.borrow_bases, base) || contains_base(retained.write_bases, base)) return true;
+        }
+        return false;
+    }
+
+    bool retained_writes_base_locked(uint64_t base) const {
+        for (const auto &[key, retained] : retained_records_) {
+            (void)key;
+            if (contains_base(retained.write_bases, base)) return true;
+        }
+        return false;
     }
 
     /** One registered extent, its owner kind and facts that can outlive every run. */
@@ -682,7 +831,8 @@ private:
 
     bool borrowed_locked(uint64_t base) const {
         const auto entry = allocations_.find(base);
-        if (entry != allocations_.end() && entry->second.release_refused) return true;
+        if ((entry != allocations_.end() && entry->second.release_refused) || retained_borrows_base_locked(base))
+            return true;
         for (const auto &[identity, held] : borrows_) {
             (void)identity;
             for (const uint64_t one : held.bases) {
@@ -697,6 +847,9 @@ private:
     std::map<std::pair<uint64_t, uint64_t>, DomainOwner> domain_owners_;
     std::map<uint64_t, DomainReleaseState> domain_session_releases_;
     std::unordered_map<Identity, Records, IdentityHash> borrows_;
+    std::unordered_map<RetainedKey, RetainedRecord, RetainedKeyHash> retained_records_;
+    std::unordered_map<Identity, uint64_t, IdentityHash> last_retained_epoch_;
+    uint64_t watermark_oom_floor_{0};
     // Which allocations each run has said it produces. Separate from `borrows_` because the two
     // answer different questions and are established at different moments: the borrow at
     // admission, the declaration at that run's own bind.

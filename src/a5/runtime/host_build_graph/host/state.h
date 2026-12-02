@@ -12,11 +12,16 @@
 
 #pragma once
 
+#include <unistd.h>
+
+#include <algorithm>
+#include <array>
 #include <cinttypes>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
 #include <map>
+#include <memory>
 #include <mutex>
 #include <optional>
 #include <unordered_map>
@@ -28,6 +33,8 @@
 #include "common/host_phase_kind.h"
 #include "common/unified_log.h"
 #include "host_log.h"
+#include "host/scheduler_notification_address.h"
+#include "host_build_graph/host/graph_host_state.h"
 #include "host_build_graph/runtime.h"
 #include "host_build_graph/shared_memory.h"
 #include "intrinsic.h"
@@ -191,6 +198,22 @@ inline bool validate_graph_config_structures(
     for (const auto &[id, body] : pending)
         cache.graph_structures.try_emplace(id, *body);
     return true;
+}
+
+inline int checked_urma_bindings_layout(
+    uint64_t calendar_end, size_t domain_count, uint64_t *bindings_offset_out, uint64_t *calendar_end_out
+) {
+    if (bindings_offset_out == nullptr || calendar_end_out == nullptr) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+    *bindings_offset_out = 0;
+    *calendar_end_out = calendar_end;
+    if (domain_count == 0) return 0;
+    constexpr uint64_t mask = alignof(UrmaRunBinding) - 1;
+    if (calendar_end > SIZE_MAX - mask || domain_count > UINT32_MAX) return PTO_RUNTIME_ERR_INTERNAL;
+    const uint64_t bindings_offset = (calendar_end + mask) & ~mask;
+    if (domain_count > (SIZE_MAX - bindings_offset) / sizeof(UrmaRunBinding)) return PTO_RUNTIME_ERR_INTERNAL;
+    *bindings_offset_out = bindings_offset;
+    *calendar_end_out = bindings_offset + static_cast<uint64_t>(domain_count) * sizeof(UrmaRunBinding);
+    return 0;
 }
 
 // The caller has validated task shape, kernel IDs and predicate metadata.
@@ -450,7 +473,14 @@ inline int publish_calendar_state(
     constexpr uint64_t alignment = 128;
     if (layout.total_size > SIZE_MAX - alignment - calendar.bytes.size()) return PTO_RUNTIME_ERR_INTERNAL;
     const uint64_t calendar_offset = (layout.total_size + alignment - 1) & ~(alignment - 1);
-    const uint64_t calendar_end = calendar_offset + calendar.bytes.size();
+    uint64_t calendar_end = calendar_offset + calendar.bytes.size();
+    uint64_t bindings_offset = 0;
+    const auto &urma_domains = api->urma.domains;
+    if (!urma_domains.empty()) {
+        const int bindings_rc =
+            checked_urma_bindings_layout(calendar_end, urma_domains.size(), &bindings_offset, &calendar_end);
+        if (bindings_rc != 0) return bindings_rc;
+    }
     uint64_t allocation_size = calendar_end;
     uint64_t dump_offset = 0;
     if (dump.layout.total_size != 0) {
@@ -559,8 +589,14 @@ inline int publish_calendar_state(
     }
     {
         auto *control = region_at<PercounterControl>(host_base, layout.control_offset);
+        if (!urma_domains.empty()) {
+            auto *bindings = region_at<UrmaRunBinding>(host_base, bindings_offset);
+            for (size_t i = 0; i < urma_domains.size(); ++i)
+                bindings[i] = urma_domains[i].binding;
+            control->urma = {bindings_offset - layout.control_offset, static_cast<uint32_t>(urma_domains.size())};
+        }
         control->calendar_offset = calendar_offset - layout.control_offset;
-        control->image_bytes = allocation_size;
+        control->image_bytes = allocation_size - layout.control_offset;
         if (dump_offset != 0) {
             control->args_dump_offset = dump_offset - layout.control_offset;
             auto *host_dump = region_at<std::byte>(host_base, dump_offset);
@@ -581,7 +617,7 @@ inline int publish_calendar_state(
         auto *host_calendar = region_at<std::byte>(host_base, calendar_offset);
         std::memcpy(host_calendar, calendar.bytes.data(), calendar.bytes.size());
         runtime->add_pending_metadata(
-            static_cast<std::byte *>(device_state) + calendar_offset, host_calendar, calendar.bytes.size(),
+            static_cast<std::byte *>(device_state) + calendar_offset, host_calendar, calendar_end - calendar_offset,
             HostPhaseKind::Count, {}
         );
         for (size_t p = 0; log_cache_events && p < range_inputs.size(); ++p) {

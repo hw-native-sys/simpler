@@ -102,6 +102,7 @@ extern "C" __attribute__((weak, visibility("hidden"))) bool publish_runtime_chip
 
 DeviceRunner::~DeviceRunner() {
     calendar_faults_.stop();
+    stop_urma_scans();
     finalize();
 }
 
@@ -996,6 +997,25 @@ std::optional<int> DeviceRunner::progress_execution_proofs(ActiveExecution &acti
     return DeviceRunnerBase::progress_execution_proofs(active);
 }
 
+int DeviceRunner::query_execution_error_nonblocking(const ActiveExecution &active) {
+    if (active.prepared == nullptr) return 0;
+    PreparedExecution &prepared = *active.prepared;
+    if (const int abort_rc = run_stream_abort_error(prepared); abort_rc != 0) return abort_rc;
+    if (calendar_fault_pending(prepared)) return 0;
+    if (prepared.aicpu_fault_sdk_rc != 0) {
+        if (prepared.observed_stream_verdict == 0) prepared.observed_stream_verdict = prepared.aicpu_fault_sdk_rc;
+        return prepared.aicpu_fault_sdk_rc;
+    }
+    return DeviceRunnerBase::query_execution_error_nonblocking(active);
+}
+
+int DeviceRunner::observe_stopped_execution_verdict(ActiveExecution &active, StreamDeadline deadline, bool *probed) {
+    if (probed != nullptr) *probed = false;
+    const bool poll = deadline == FaultClock::time_point::min();
+    if (poll && active.prepared != nullptr && calendar_fault_pending(*active.prepared)) return 0;
+    return DeviceRunnerBase::observe_stopped_execution_verdict(active, deadline, probed);
+}
+
 int DeviceRunner::retire_completed_execution(ActiveExecution &active) {
     if (active.prepared == nullptr) return SIMPLER_NATIVE_RUN_POLL_ERROR;
     PreparedExecution &prepared = *active.prepared;
@@ -1026,7 +1046,9 @@ DrainOutcome DeviceRunner::drain_execution(ActiveExecution &active) {
     const RunProgressState state = run_progress_.state_of(prepared.identity);
     if (state == RunProgressState::DeviceComplete) prepared.physical_complete = true;
     if (!prepared.resources_owned && prepared.physical_complete) {
-        const int rc = wait_run_fence(prepared);
+        int rc = wait_run_fence(prepared);
+        if (rc == 0 && prepared.observed_stream_verdict != 0) rc = prepared.observed_stream_verdict;
+        if (rc == 0 && prepared.aicpu_fault_sdk_rc != 0) rc = prepared.aicpu_fault_sdk_rc;
         if (rc != 0) {
             if (prepared.streams.aicore == stream_aicore_)
                 calendar_faults_.wait_after_stream_error(rc == ACL_ERROR_RT_AICPU_EXCEPTION);
@@ -1048,9 +1070,11 @@ DrainOutcome DeviceRunner::drain_execution(ActiveExecution &active) {
     int rc = wait_with_aicpu_fault_watch(prepared);
     if (rc == 0) {
         rc = wait_run_fence(prepared);
+        if (rc == 0 && prepared.observed_stream_verdict != 0) rc = prepared.observed_stream_verdict;
         if (rc != 0 && prepared.streams.aicore == stream_aicore_)
             calendar_faults_.wait_after_stream_error(rc == ACL_ERROR_RT_AICPU_EXCEPTION);
     }
+    if (rc == 0 && prepared.observed_stream_verdict != 0) rc = prepared.observed_stream_verdict;
     if (const int abort_error = run_stream_abort_error(prepared); abort_error != 0)
         return DrainOutcome::device_error(rc != 0 ? rc : abort_error, prepared.physical_complete);
     if (rc != 0) {
@@ -1290,7 +1314,9 @@ int DeviceRunner::queue_cross_run_wait(
 }
 
 void DeviceRunner::mark_device_unusable(int runtime_rc) {
-    device_unusable_.store(true, std::memory_order_release);
+    revoke_urma_launches_and_mark([&] {
+        device_unusable_.store(true, std::memory_order_release);
+    });
     if (execution_mode_latch_.is_kernel()) kernel_exec_state_.poison(runtime_rc);
 }
 

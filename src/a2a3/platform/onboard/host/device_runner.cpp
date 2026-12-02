@@ -568,7 +568,8 @@ DrainOutcome DeviceRunner::drain_execution(ActiveExecution &active) {
     if (active.prepared == nullptr) return DrainOutcome::device_error(PTO_RUNTIME_ERR_INTERNAL);
     PreparedExecution &prepared = *active.prepared;
     if (!prepared.resources_owned) {
-        const int rc = wait_run_fence(prepared);
+        int rc = wait_run_fence(prepared);
+        if (rc == 0 && prepared.observed_stream_verdict != 0) rc = prepared.observed_stream_verdict;
         if (rc != 0) {
             log_run_failure(prepared, rc);
             recover_device_or_mark_unusable(rc);
@@ -1037,6 +1038,7 @@ int DeviceRunner::reap_run(PreparedExecution &prepared, int *diagnostics_rc) {
     const DfxRunConfig &dfx = prepared.dfx;
     const uint32_t pipeline_slot = prepared.pipeline_slot;
     int rc = wait_run_fence(prepared);
+    if (rc == 0 && prepared.observed_stream_verdict != 0) rc = prepared.observed_stream_verdict;
     if (rc != 0) {
         log_run_failure(prepared, rc);
         // The fence wait surfaces the AICore op-timeout (STARS-reaped op ->
