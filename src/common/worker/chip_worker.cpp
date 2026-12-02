@@ -488,8 +488,7 @@ void ChipWorker::init(
         comm_global_domain_prepare_ex_fn_ =
             module->optional<CommGlobalDomainPrepareExFn>("comm_global_domain_prepare_ex");
         comm_global_domain_import_fn_ = module->required<CommGlobalDomainImportFn>("comm_global_domain_import");
-        comm_global_domain_import_ex_fn_ =
-            module->optional<CommGlobalDomainImportExFn>("comm_global_domain_import_ex");
+        comm_global_domain_import_ex_fn_ = module->optional<CommGlobalDomainImportExFn>("comm_global_domain_import_ex");
         comm_global_domain_release_fn_ = module->required<CommGlobalDomainReleaseFn>("comm_global_domain_release");
         comm_global_domain_comm_handle_fn_ =
             module->optional<CommGlobalDomainCommHandleFn>("comm_global_domain_comm_handle");
@@ -3446,8 +3445,8 @@ uint64_t ChipWorker::comm_global_domain_import(
     if (comm_global_domain_import_ex_fn_ != nullptr) {
         rc = comm_global_domain_import_ex_fn_(
             domain_id, reinterpret_cast<const CommGlobalDomainDescriptor *>(descriptors.data()),
-            descriptors.size() / sizeof(CommGlobalDomainDescriptor),
-            root_info.empty() ? nullptr : root_info.data(), root_info.size(), &device_ctx
+            descriptors.size() / sizeof(CommGlobalDomainDescriptor), root_info.empty() ? nullptr : root_info.data(),
+            root_info.size(), &device_ctx
         );
     } else {
         if (!root_info.empty()) {

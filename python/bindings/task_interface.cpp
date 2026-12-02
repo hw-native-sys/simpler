@@ -4537,8 +4537,7 @@ NB_MODULE(_task_interface, m) {
             },
             nb::arg("domain_id"), nb::arg("domain_rank"), nb::arg("rank_count"), nb::arg("window_size"),
             nb::arg("profile"), nb::arg("workspace_mask") = uint32_t{0}, nb::arg("urma_jetties_per_aiv") = uint32_t{1},
-            nb::arg("urma_sq_depth") = uint32_t{0},
-            nb::arg("ccu_mode") = static_cast<uint32_t>(COMM_CCU_MODE_SCHED),
+            nb::arg("urma_sq_depth") = uint32_t{0}, nb::arg("ccu_mode") = static_cast<uint32_t>(COMM_CCU_MODE_SCHED),
             "Create a Global CommDomain local window with optional workspace engines and root_info."
         )
         .def(

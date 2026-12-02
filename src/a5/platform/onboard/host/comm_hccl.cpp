@@ -3097,7 +3097,9 @@ std::mutex g_global_domain_mutex;
 CommHandle_ *global_domain_handle() {
     static CommHandle_ instance{};
     static std::once_flag init_flag;
-    std::call_once(init_flag, []() { instance.next_ccu_registration = 0x10000000ULL; });
+    std::call_once(init_flag, []() {
+        instance.next_ccu_registration = 0x10000000ULL;
+    });
     return &instance;
 }
 
@@ -3106,8 +3108,7 @@ static_assert(
     "HcclRootInfo size differs from COMM_GLOBAL_DOMAIN_MAX_ROOT_INFO_BYTES"
 );
 static_assert(
-    sizeof(CommCcuWindow) <= COMM_GLOBAL_DOMAIN_HANDLE_BYTES,
-    "CommCcuWindow exceeds COMM_GLOBAL_DOMAIN_HANDLE_BYTES"
+    sizeof(CommCcuWindow) <= COMM_GLOBAL_DOMAIN_HANDLE_BYTES, "CommCcuWindow exceeds COMM_GLOBAL_DOMAIN_HANDLE_BYTES"
 );
 
 static int exchange_global_ccu_windows(
@@ -3139,12 +3140,13 @@ static int exchange_global_ccu_windows(
         cleanup();
         return -1;
     }
-    const HcclResult hret =
-        HcclAllGather(send_dev, recv_dev, entry_bytes, HCCL_DATA_TYPE_UINT8, comm, stream);
+    const HcclResult hret = HcclAllGather(send_dev, recv_dev, entry_bytes, HCCL_DATA_TYPE_UINT8, comm, stream);
     const aclError restore_rc = aclrtSetCurrentContext(caller_context);
     if (restore_rc != ACL_SUCCESS) {
-        LOG_ERROR("[global domain rank %u] restore context after HcclAllGather failed: %d", domain_rank,
-                  static_cast<int>(restore_rc));
+        LOG_ERROR(
+            "[global domain rank %u] restore context after HcclAllGather failed: %d", domain_rank,
+            static_cast<int>(restore_rc)
+        );
         cleanup();
         return -1;
     }
@@ -3247,8 +3249,10 @@ extern "C" int comm_global_domain_prepare_ex(
         auto *gh = global_domain_handle();
         if (gh->cleanup_failed) return COMM_RECLAMATION_UNCONFIRMED;
         if (gh->domain_allocations.count(domain_id) != 0) {
-            LOG_ERROR("[global domain rank %u] duplicate domain_id=%llu", domain_rank,
-                      static_cast<unsigned long long>(domain_id));
+            LOG_ERROR(
+                "[global domain rank %u] duplicate domain_id=%llu", domain_rank,
+                static_cast<unsigned long long>(domain_id)
+            );
             return -1;
         }
     }
@@ -3267,7 +3271,8 @@ extern "C" int comm_global_domain_prepare_ex(
     alloc->global_workspace_mask = workspace_mask;
     alloc->global_requested_window_size = window_size;
     alloc->rank_ids.resize(rank_count);
-    for (uint32_t i = 0; i < rank_count; ++i) alloc->rank_ids[i] = i;
+    for (uint32_t i = 0; i < rank_count; ++i)
+        alloc->rank_ids[i] = i;
 
     aclrtPhysicalMemProp prop{};
     prop.handleType = ACL_MEM_HANDLE_TYPE_NONE;

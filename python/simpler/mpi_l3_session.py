@@ -116,6 +116,31 @@ class MpiGlobalDomainExchange:
             raise failure[0]
         return list(result[0])
 
+    @staticmethod
+    def _merge_prepare_replies(
+        gathered: list[Any],
+        *,
+        rank_count: int,
+        profile: str,
+    ) -> tuple[tuple[Any, ...], bytes]:
+        descriptor_by_rank = {}
+        root_info = b""
+        for _rank, _ok, _message, payload in sorted(gathered, key=lambda item: int(item[0])):
+            part_descriptors, part_root_info = decode_prepare_reply(bytes(payload))
+            if part_root_info:
+                if root_info:
+                    raise RuntimeError("MPI Global CommDomain exchange returned multiple root_info blobs")
+                root_info = part_root_info
+            for descriptor in part_descriptors:
+                if descriptor.domain_rank in descriptor_by_rank:
+                    raise RuntimeError("MPI Global CommDomain exchange returned a duplicate domain rank")
+                descriptor_by_rank[descriptor.domain_rank] = descriptor
+        descriptors = tuple(descriptor_by_rank[rank] for rank in range(rank_count))
+        validate_descriptor_table(descriptors, rank_count=rank_count, profile=profile)
+        if profile == GLOBAL_DOMAIN_PROFILE_A5_HCCL and len(root_info) != GLOBAL_DOMAIN_MAX_ROOT_INFO_BYTES:
+            raise RuntimeError("MPI Global CommDomain exchange did not produce a valid a5-hccl-v1 root_info")
+        return descriptors, root_info
+
     def prepare_import(self, command: GlobalDomainCommand, inner_worker: Worker, worker_id: int) -> bytes | None:
         if command.phase is not GlobalDomainPhase.PREPARE_EXPORT:
             return None
@@ -163,22 +188,11 @@ class MpiGlobalDomainExchange:
             raise RuntimeError(f"MPI Global CommDomain prepare failed on rank {rank}: {message}")
 
         try:
-            descriptor_by_rank = {}
-            root_info = b""
-            for _rank, _ok, _message, payload in sorted(gathered, key=lambda item: int(item[0])):
-                part_descriptors, part_root_info = decode_prepare_reply(bytes(payload))
-                if part_root_info:
-                    if root_info:
-                        raise RuntimeError("MPI Global CommDomain exchange returned multiple root_info blobs")
-                    root_info = part_root_info
-                for descriptor in part_descriptors:
-                    if descriptor.domain_rank in descriptor_by_rank:
-                        raise RuntimeError("MPI Global CommDomain exchange returned a duplicate domain rank")
-                    descriptor_by_rank[descriptor.domain_rank] = descriptor
-            descriptors = tuple(descriptor_by_rank[rank] for rank in range(len(command.members)))
-            validate_descriptor_table(descriptors, rank_count=len(command.members), profile=command.profile)
-            if command.profile == GLOBAL_DOMAIN_PROFILE_A5_HCCL and len(root_info) != GLOBAL_DOMAIN_MAX_ROOT_INFO_BYTES:
-                raise RuntimeError("MPI Global CommDomain exchange did not produce a valid a5-hccl-v1 root_info")
+            descriptors, root_info = self._merge_prepare_replies(
+                gathered,
+                rank_count=len(command.members),
+                profile=command.profile,
+            )
         except BaseException:
             release_local()
             raise

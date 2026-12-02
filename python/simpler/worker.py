@@ -272,7 +272,6 @@ from .global_comm_domain import (
     decode_comm_init_result,
     decode_copy_command,
     decode_copy_result,
-    decode_descriptor_table,
     decode_domain_buffer_refs,
     decode_domain_command,
     decode_prepare_reply,
@@ -281,7 +280,6 @@ from .global_comm_domain import (
     encode_comm_init_result,
     encode_copy_command,
     encode_copy_result,
-    encode_descriptor_table,
     encode_domain_buffer_refs,
     encode_domain_command,
     encode_prepare_reply,
@@ -11502,9 +11500,7 @@ class Worker:
                 if any(node.platform != "a5" for node in involved_nodes):
                     raise ValueError("a5-hccl-v1 Global CommDomain requires real A5 nodes")
                 if config.workspace_engines not in (("urma",), ("ccu",)):
-                    raise ValueError(
-                        "a5-hccl-v1 Global CommDomain requires workspace_engines=('urma',) or ('ccu',)"
-                    )
+                    raise ValueError("a5-hccl-v1 Global CommDomain requires workspace_engines=('urma',) or ('ccu',)")
                 if config.workspace_engines == ("urma",):
                     if any(node.runtime != "tensormap_and_ringbuffer" for node in involved_nodes):
                         raise ValueError("URMA Global CommDomain requires the A5 tensormap_and_ringbuffer runtime")
@@ -11512,8 +11508,7 @@ class Worker:
                     if len(config.members) < 2:
                         raise ValueError("CCU Global CommDomain requires at least two members")
                     if any(
-                        node.runtime not in ("tensormap_and_ringbuffer", "host_build_graph")
-                        for node in involved_nodes
+                        node.runtime not in ("tensormap_and_ringbuffer", "host_build_graph") for node in involved_nodes
                     ):
                         raise ValueError(
                             "CCU Global CommDomain requires A5 tensormap_and_ringbuffer or host_build_graph"
@@ -11831,9 +11826,7 @@ class Worker:
         # Keep the 1-rank local subcommunicator id disjoint from the domain's
         # channel subcommunicator id (which uses low-bit view.domain_id).
         registration_context_id = (1 << 32) | int(seq)
-        payload = _CCU_DOMAIN_REQUEST.pack(
-            view.domain_id, view.generation, _CCU_REGISTER_GLOBAL_DOMAIN, digest, 0
-        )
+        payload = _CCU_DOMAIN_REQUEST.pack(view.domain_id, view.generation, _CCU_REGISTER_GLOBAL_DOMAIN, digest, 0)
         payload += struct.pack("<QIII", registration_context_id, rank_count, context.domain_rank, ccu_id)
         payload += struct.pack(f"<{rank_count}I", *range(rank_count))
         try:
@@ -12765,9 +12758,7 @@ class Worker:
         state = _GlobalNodeDomainState(command=command)
         self._global_node_domains[command.domain_id] = state
         local_members = self._global_local_members(command, node_worker_id)
-        root_info_budget = (
-            GLOBAL_DOMAIN_MAX_ROOT_INFO_BYTES if command.profile == GLOBAL_DOMAIN_PROFILE_A5_HCCL else 0
-        )
+        root_info_budget = GLOBAL_DOMAIN_MAX_ROOT_INFO_BYTES if command.profile == GLOBAL_DOMAIN_PROFILE_A5_HCCL else 0
         capacity = max(
             LOCAL_PREPARE_REQUEST.size,
             LOCAL_PREPARE_REPLY.size + GLOBAL_DOMAIN_DESCRIPTOR_BYTES + root_info_budget,
@@ -12864,9 +12855,7 @@ class Worker:
         results: list[tuple[int, int, int] | None] = [None] * len(local_members)
         errors: list[BaseException | None] = [None] * len(local_members)
 
-        import_timeout_s = self._global_domain_timeout_s(
-            collective=(command.profile == GLOBAL_DOMAIN_PROFILE_A5_HCCL)
-        )
+        import_timeout_s = self._global_domain_timeout_s(collective=(command.profile == GLOBAL_DOMAIN_PROFILE_A5_HCCL))
 
         def import_one(index: int, member: GlobalDomainMember) -> None:
             try:
@@ -13151,10 +13140,7 @@ class Worker:
             command = decode_domain_command(payload)
             if command.phase is GlobalDomainPhase.PREPARE_EXPORT:
                 return (
-                    4
-                    + GLOBAL_DOMAIN_MAX_RANKS * GLOBAL_DOMAIN_DESCRIPTOR_BYTES
-                    + 8
-                    + GLOBAL_DOMAIN_MAX_ROOT_INFO_BYTES
+                    4 + GLOBAL_DOMAIN_MAX_RANKS * GLOBAL_DOMAIN_DESCRIPTOR_BYTES + 8 + GLOBAL_DOMAIN_MAX_ROOT_INFO_BYTES
                 )
             if command.phase is GlobalDomainPhase.COMMIT:
                 return len(command.members) * len(command.buffers) * GLOBAL_DOMAIN_BUFFER_REF_BYTES
@@ -13268,6 +13254,142 @@ class Worker:
                     descriptor, owner_worker_id=node, remote_ref=(reference_id, generation) if remote else None
                 )
         return result
+
+    def _prepare_global_domain_nodes(
+        self,
+        base_command: GlobalDomainCommand,
+        *,
+        involved_nodes: tuple[int, ...],
+        mpi_group: _MpiL3GroupRuntime | None,
+        prepared_nodes: list[int],
+    ) -> tuple[tuple[GlobalDomainDescriptor, ...], bytes]:
+        from .remote_l3_protocol import ControlName  # noqa: PLC0415
+
+        root_info = b""
+        if mpi_group is not None:
+            # A full MPI group exchanges descriptors rank-side (the session
+            # runner's collective), so one ALLOC_DOMAIN fanout both prepares
+            # and imports; the reply already carries the complete table.
+            prepared_nodes.extend(involved_nodes)
+            reply = self._mpi_group_control(
+                mpi_group,
+                ControlName.ALLOC_DOMAIN,
+                encode_domain_command(base_command),
+            )
+            descriptors, root_info = decode_prepare_reply(reply)
+        else:
+            descriptor_by_rank: dict[int, GlobalDomainDescriptor] = {}
+            for node_worker_id in involved_nodes:
+                prepared_nodes.append(node_worker_id)
+                reply = self._global_domain_control(
+                    node_worker_id,
+                    ControlName.ALLOC_DOMAIN,
+                    encode_domain_command(base_command),
+                )
+                part_descriptors, part_root_info = decode_prepare_reply(reply)
+                if part_root_info:
+                    if root_info:
+                        raise RuntimeError("Global CommDomain prepare returned multiple root_info blobs")
+                    root_info = part_root_info
+                for descriptor in part_descriptors:
+                    if descriptor.domain_rank in descriptor_by_rank:
+                        raise RuntimeError("Global CommDomain prepare returned a duplicate rank")
+                    descriptor_by_rank[descriptor.domain_rank] = descriptor
+            descriptors = tuple(descriptor_by_rank[rank] for rank in range(len(base_command.members)))
+        validate_descriptor_table(descriptors, rank_count=len(base_command.members), profile=base_command.profile)
+        if descriptors[0].mapping_size < base_command.window_size:
+            raise RuntimeError("Global CommDomain backend mapped less than the requested window size")
+        if base_command.profile == GLOBAL_DOMAIN_PROFILE_A5_HCCL:
+            if len(root_info) != GLOBAL_DOMAIN_MAX_ROOT_INFO_BYTES:
+                raise RuntimeError("a5-hccl-v1 Global CommDomain prepare did not produce a valid root_info")
+        elif root_info:
+            raise RuntimeError("Global CommDomain prepare returned unexpected root_info")
+        return descriptors, root_info
+
+    def _fanout_global_domain_import(
+        self,
+        import_command: GlobalDomainCommand,
+        involved_nodes: tuple[int, ...],
+    ) -> None:
+        from .remote_l3_protocol import ControlName  # noqa: PLC0415
+
+        import_wire = encode_domain_command(import_command)
+        import_errors: list[BaseException | None] = [None] * len(involved_nodes)
+
+        def import_node(index: int, target_node_id: int) -> None:
+            try:
+                self._global_domain_control(target_node_id, ControlName.ALLOC_DOMAIN, import_wire)
+            except BaseException as exc:  # noqa: BLE001
+                import_errors[index] = exc
+
+        # Fan out IMPORT concurrently across all involved nodes so
+        # collective backends (a5-hccl-v1 HcclCommInitRootInfo + URMA/CCU)
+        # rendezvous across nodes without deadlocking.
+        _start_and_join_threads(
+            enumerate(involved_nodes),
+            lambda item: import_node(*item),
+            name_prefix="global-domain-import-node-",
+        )
+        for import_error in import_errors:
+            if import_error is not None:
+                raise import_error
+
+    def _abort_global_domain_nodes(
+        self,
+        abort_command: GlobalDomainCommand,
+        *,
+        mpi_group: _MpiL3GroupRuntime | None,
+        prepared_nodes: list[int],
+    ) -> None:
+        from .remote_l3_protocol import ControlName  # noqa: PLC0415
+
+        if not prepared_nodes:
+            return
+        if mpi_group is not None:
+            try:
+                self._mpi_group_control(
+                    mpi_group,
+                    ControlName.ALLOC_DOMAIN,
+                    encode_domain_command(abort_command),
+                )
+            except BaseException as abort_error:  # noqa: BLE001
+                # The domain is not registered on this path, so no run fence
+                # and no close() sweep can reach whatever the failed ABORT
+                # leaves mapped. Refusing further work is the only boundary
+                # that keeps a later run from being admitted as if the
+                # teardown had succeeded.
+                self._record_unreclaimable(
+                    f"Global CommDomain {abort_command.name!r} ABORT cleanup failed for MPI group "
+                    f"{mpi_group.group_id!r}; backend windows may remain mapped",
+                    abort_error,
+                )
+            return
+        abort_wire = encode_domain_command(abort_command)
+        abort_errors: list[BaseException | None] = [None] * len(prepared_nodes)
+
+        def abort_node(index: int, target_node_id: int) -> None:
+            try:
+                self._global_domain_control(target_node_id, ControlName.ALLOC_DOMAIN, abort_wire)
+            except BaseException as abort_error:  # noqa: BLE001
+                abort_errors[index] = abort_error
+
+        _start_and_join_threads(
+            enumerate(prepared_nodes),
+            lambda item: abort_node(*item),
+            name_prefix="global-domain-abort-node-",
+        )
+        for target_node_id, abort_error in zip(prepared_nodes, abort_errors):
+            if abort_error is not None:
+                # The domain is not registered on this path, so no run fence
+                # and no close() sweep can reach whatever the failed ABORT
+                # leaves mapped. Refusing further work is the only boundary
+                # that keeps a later run from being admitted as if the
+                # teardown had succeeded.
+                self._record_unreclaimable(
+                    f"Global CommDomain {abort_command.name!r} ABORT cleanup failed for node worker "
+                    f"{target_node_id}; backend windows may remain mapped",
+                    abort_error,
+                )
 
     def _allocate_global_domain(  # noqa: PLR0912 -- transaction validation and prepare/import/commit rollback stay ordered
         self,
@@ -13419,45 +13541,12 @@ class Worker:
                     raise RuntimeError(f"Global CommDomain COMM_INIT capability mismatch on node {node_worker_id}")
 
             mpi_group = self._mpi_group_for_involved_nodes(involved_nodes)
-            root_info = b""
-            if mpi_group is not None:
-                # A full MPI group exchanges descriptors rank-side (the session
-                # runner's collective), so one ALLOC_DOMAIN fanout both prepares
-                # and imports; the reply already carries the complete table.
-                prepared_nodes.extend(involved_nodes)
-                reply = self._mpi_group_control(
-                    mpi_group,
-                    ControlName.ALLOC_DOMAIN,
-                    encode_domain_command(base_command),
-                )
-                descriptors, root_info = decode_prepare_reply(reply)
-            else:
-                descriptor_by_rank: dict[int, GlobalDomainDescriptor] = {}
-                for node_worker_id in involved_nodes:
-                    prepared_nodes.append(node_worker_id)
-                    reply = self._global_domain_control(
-                        node_worker_id,
-                        ControlName.ALLOC_DOMAIN,
-                        encode_domain_command(base_command),
-                    )
-                    part_descriptors, part_root_info = decode_prepare_reply(reply)
-                    if part_root_info:
-                        if root_info:
-                            raise RuntimeError("Global CommDomain prepare returned multiple root_info blobs")
-                        root_info = part_root_info
-                    for descriptor in part_descriptors:
-                        if descriptor.domain_rank in descriptor_by_rank:
-                            raise RuntimeError("Global CommDomain prepare returned a duplicate rank")
-                        descriptor_by_rank[descriptor.domain_rank] = descriptor
-                descriptors = tuple(descriptor_by_rank[rank] for rank in range(len(domain_members_tuple)))
-            validate_descriptor_table(descriptors, rank_count=len(domain_members_tuple), profile=profile)
-            if descriptors[0].mapping_size < window_size:
-                raise RuntimeError("Global CommDomain backend mapped less than the requested window size")
-            if profile == GLOBAL_DOMAIN_PROFILE_A5_HCCL:
-                if len(root_info) != GLOBAL_DOMAIN_MAX_ROOT_INFO_BYTES:
-                    raise RuntimeError("a5-hccl-v1 Global CommDomain prepare did not produce a valid root_info")
-            elif root_info:
-                raise RuntimeError("Global CommDomain prepare returned unexpected root_info")
+            descriptors, root_info = self._prepare_global_domain_nodes(
+                base_command,
+                involved_nodes=involved_nodes,
+                mpi_group=mpi_group,
+                prepared_nodes=prepared_nodes,
+            )
 
             commit_command = GlobalDomainCommand(
                 phase=GlobalDomainPhase.COMMIT,
@@ -13496,26 +13585,7 @@ class Worker:
                     ccu_mode=base_command.ccu_mode,
                     root_info=root_info,
                 )
-                import_wire = encode_domain_command(import_command)
-                import_errors: list[BaseException | None] = [None] * len(involved_nodes)
-
-                def import_node(index: int, target_node_id: int) -> None:
-                    try:
-                        self._global_domain_control(target_node_id, ControlName.ALLOC_DOMAIN, import_wire)
-                    except BaseException as exc:  # noqa: BLE001
-                        import_errors[index] = exc
-
-                # Fan out IMPORT concurrently across all involved nodes so
-                # collective backends (a5-hccl-v1 HcclCommInitRootInfo + URMA/CCU)
-                # rendezvous across nodes without deadlocking.
-                _start_and_join_threads(
-                    enumerate(involved_nodes),
-                    lambda item: import_node(*item),
-                    name_prefix="global-domain-import-node-",
-                )
-                for import_error in import_errors:
-                    if import_error is not None:
-                        raise import_error
+                self._fanout_global_domain_import(import_command, involved_nodes)
             member_buffers = self._commit_global_domain_buffers(commit_command, involved_nodes)
             handle = CommDomainHandle(
                 name=name,
@@ -13561,51 +13631,11 @@ class Worker:
                 urma_sq_depth=base_command.urma_sq_depth,
                 ccu_mode=base_command.ccu_mode,
             )
-            if mpi_group is not None and prepared_nodes:
-                try:
-                    self._mpi_group_control(
-                        mpi_group,
-                        ControlName.ALLOC_DOMAIN,
-                        encode_domain_command(abort_command),
-                    )
-                except BaseException as abort_error:  # noqa: BLE001
-                    # The domain is not registered on this path, so no run fence
-                    # and no close() sweep can reach whatever the failed ABORT
-                    # leaves mapped. Refusing further work is the only boundary
-                    # that keeps a later run from being admitted as if the
-                    # teardown had succeeded.
-                    self._record_unreclaimable(
-                        f"Global CommDomain {name!r} ABORT cleanup failed for MPI group "
-                        f"{mpi_group.group_id!r}; backend windows may remain mapped",
-                        abort_error,
-                    )
-            elif prepared_nodes:
-                abort_wire = encode_domain_command(abort_command)
-                abort_errors: list[BaseException | None] = [None] * len(prepared_nodes)
-
-                def abort_node(index: int, target_node_id: int) -> None:
-                    try:
-                        self._global_domain_control(target_node_id, ControlName.ALLOC_DOMAIN, abort_wire)
-                    except BaseException as abort_error:  # noqa: BLE001
-                        abort_errors[index] = abort_error
-
-                _start_and_join_threads(
-                    enumerate(prepared_nodes),
-                    lambda item: abort_node(*item),
-                    name_prefix="global-domain-abort-node-",
-                )
-                for target_node_id, abort_error in zip(prepared_nodes, abort_errors):
-                    if abort_error is not None:
-                        # The domain is not registered on this path, so no run fence
-                        # and no close() sweep can reach whatever the failed ABORT
-                        # leaves mapped. Refusing further work is the only boundary
-                        # that keeps a later run from being admitted as if the
-                        # teardown had succeeded.
-                        self._record_unreclaimable(
-                            f"Global CommDomain {name!r} ABORT cleanup failed for node worker "
-                            f"{target_node_id}; backend windows may remain mapped",
-                            abort_error,
-                        )
+            self._abort_global_domain_nodes(
+                abort_command,
+                mpi_group=mpi_group,
+                prepared_nodes=prepared_nodes,
+            )
             raise
 
         resources.live_global_domains[name] = handle

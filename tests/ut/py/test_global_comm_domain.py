@@ -2026,7 +2026,7 @@ def test_a5_hccl_wire_command_and_prepare_reply_codecs():
         )
         for rank in range(2)
     )
-    root_info = bytes((i % 251 for i in range(GLOBAL_DOMAIN_MAX_ROOT_INFO_BYTES)))
+    root_info = bytes(i % 251 for i in range(GLOBAL_DOMAIN_MAX_ROOT_INFO_BYTES))
 
     prep = GlobalDomainCommand(
         phase=GlobalDomainPhase.PREPARE_EXPORT,
@@ -2141,15 +2141,11 @@ def test_l4_a5_hccl_domain_config_workspace_validation():
         )
     )
     try:
-        cfg_urma = parent._domain_config(
-            ((n0, 0), (n1, 0)), 4096, (), False, workspace_engines=("urma",)
-        )
+        cfg_urma = parent._domain_config(((n0, 0), (n1, 0)), 4096, (), False, workspace_engines=("urma",))
         assert cfg_urma.workspace_engines == ("urma",)
         assert cfg_urma.workspace_mask() == (1 << 1)
 
-        cfg_ccu = parent._domain_config(
-            ((n0, 0), (n1, 0)), 4096, (), False, workspace_engines=("ccu",)
-        )
+        cfg_ccu = parent._domain_config(((n0, 0), (n1, 0)), 4096, (), False, workspace_engines=("ccu",))
         assert cfg_ccu.workspace_engines == ("ccu",)
         assert cfg_ccu.workspace_mask() == (1 << 3)
 
@@ -2168,7 +2164,6 @@ def test_a5_hccl_concurrent_import_and_release_fanout_rendezvous(monkeypatch):
         GLOBAL_DOMAIN_MAX_ROOT_INFO_BYTES,
         GLOBAL_DOMAIN_PROFILE_A5_HCCL,
     )
-    from simpler.remote_l3_protocol import ControlName  # noqa: PLC0415
     from simpler.task_interface import CommBufferSpec  # noqa: PLC0415
     from simpler.worker import (  # noqa: PLC0415
         CTRL_GLOBAL_DOMAIN_IMPORT,
@@ -2184,7 +2179,7 @@ def test_a5_hccl_concurrent_import_and_release_fanout_rendezvous(monkeypatch):
         _RunResources,
     )
 
-    root_info_blob = bytes(((i * 17 + 3) % 256 for i in range(GLOBAL_DOMAIN_MAX_ROOT_INFO_BYTES)))
+    root_info_blob = bytes((i * 17 + 3) % 256 for i in range(GLOBAL_DOMAIN_MAX_ROOT_INFO_BYTES))
     # 2 nodes x 2 chips = 4 ranks: a sequential IMPORT or RELEASE loop would deadlock here.
     import_barrier = threading.Barrier(4, timeout=5.0)
     release_barrier = threading.Barrier(4, timeout=5.0)
@@ -2405,9 +2400,7 @@ def test_global_domain_view_ccu_registration_and_submission():
         assert binding1.registration_id == 0x10000001
         assert len(captured_payloads) == 1
         _worker_id, raw = captured_payloads[0]
-        collective_id, rank_count, domain_rank, ccu_id = struct_mod.unpack_from(
-            "<QIII", raw, _CCU_DOMAIN_REQUEST.size
-        )
+        collective_id, rank_count, domain_rank, ccu_id = struct_mod.unpack_from("<QIII", raw, _CCU_DOMAIN_REQUEST.size)
         assert collective_id >= (1 << 32)
         assert (rank_count, domain_rank, ccu_id) == (2, 1, 0)
 

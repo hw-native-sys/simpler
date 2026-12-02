@@ -16,6 +16,7 @@ import contextlib
 import ctypes
 import struct
 import time
+from dataclasses import dataclass
 from pathlib import Path
 
 from simpler.callable_identity import CallableHandle
@@ -277,6 +278,228 @@ def _urma_input(rank: int, round_idx: int) -> tuple[float, ...]:
     return struct.unpack(f"<{URMA_COUNT}f", raw)
 
 
+def _allocate_demo_domain(
+    worker: Worker,
+    *,
+    mode: str,
+    domain_name: str,
+    members: tuple[tuple[int, int], ...],
+) -> tuple[GlobalCommDomainHandle, float]:
+    live_domain: GlobalCommDomainHandle | None = None
+    t_alloc0 = time.perf_counter()
+
+    def alloc_orch(orch, _args, _cfg):
+        nonlocal live_domain
+        if mode == "urma":
+            live_domain = orch.allocate_global_domain(
+                name=domain_name,
+                members=members,
+                window_size=URMA_WINDOW_SIZE,
+                buffers=(
+                    CommBufferSpec(
+                        "urma_reserved",
+                        "int32",
+                        URMA_RESERVED_NBYTES // URMA_FLOAT_NBYTES,
+                        URMA_RESERVED_NBYTES,
+                    ),
+                    CommBufferSpec("input_window", "float32", URMA_COUNT, URMA_DATA_NBYTES),
+                    CommBufferSpec("out_window", "float32", URMA_COUNT, URMA_DATA_NBYTES),
+                    CommBufferSpec("result_window", "float32", URMA_COUNT, URMA_DATA_NBYTES),
+                ),
+                workspace_engines=("urma",),
+                retain_after_run=True,
+            )
+        else:
+            live_domain = orch.allocate_global_domain(
+                name=domain_name,
+                members=members,
+                window_size=CCU_WINDOW_SIZE,
+                buffers=(
+                    CommBufferSpec("data", "uint64", 4096, CCU_DATA_NBYTES),
+                    CommBufferSpec("audit0", "uint64", 8, CCU_AUDIT_NBYTES),
+                    CommBufferSpec("audit1", "uint64", 8, CCU_AUDIT_NBYTES),
+                    CommBufferSpec("verify_out", "uint64", 4096, CCU_DATA_NBYTES),
+                ),
+                workspace_engines=("ccu",),
+                retain_after_run=True,
+            )
+
+    worker.run(alloc_orch, args=None, config=CallConfig())
+    alloc_ms = (time.perf_counter() - t_alloc0) * 1000.0
+    assert live_domain is not None
+    return live_domain, alloc_ms
+
+
+@dataclass(frozen=True)
+class _DemoSession:
+    worker: Worker
+    n_local: int
+    n_remote: int
+    local_node: int
+    remote_node: int
+    local_handle: CallableHandle
+    remote_handle: CallableHandle
+    chip_digest: bytes
+    parent_keepalive: list[TaskArgs]
+
+    @property
+    def nranks(self) -> int:
+        return self.n_local + self.n_remote
+
+
+def _run_urma_round(
+    session: _DemoSession,
+    *,
+    domain_name: str,
+    cycle: int,
+    round_idx: int,
+    rounds: int,
+) -> None:
+    nranks = session.nranks
+    inputs = [_urma_input(rank, round_idx + cycle * 100) for rank in range(nranks)]
+    t_run0 = time.perf_counter()
+
+    def exec_urma(orch, _args, cfg):
+        domain = orch.get_domain(domain_name)
+        for rank in range(nranks):
+            orch.copy_to_global_domain(
+                domain,
+                rank,
+                struct.pack(f"<{URMA_COUNT}f", *inputs[rank]),
+                buffer="input_window",
+            )
+        local_args = TaskArgs()
+        local_args.add_scalar(domain.domain_id)
+        local_args.add_scalar(session.n_local)
+        remote_args = TaskArgs()
+        remote_args.add_scalar(domain.domain_id)
+        remote_args.add_scalar(session.n_remote)
+        _add_digest_scalars(remote_args, session.chip_digest)
+        session.parent_keepalive[:] = [local_args, remote_args]
+        orch.submit_next_level(session.local_handle, local_args, cfg, worker=session.local_node)
+        orch.submit_next_level(session.remote_handle, remote_args, cfg, worker=session.remote_node)
+
+    session.worker.run(exec_urma, args=None, config=CallConfig())
+    run_ms = (time.perf_counter() - t_run0) * 1000.0
+
+    observed_out: list[tuple[float, ...]] = []
+    observed_res: list[tuple[float, ...]] = []
+
+    def read_urma(orch, _args, _cfg):
+        domain = orch.get_domain(domain_name)
+        for rank in range(nranks):
+            raw_out = orch.copy_from_global_domain(domain, rank, URMA_DATA_NBYTES, buffer="out_window")
+            raw_res = orch.copy_from_global_domain(domain, rank, URMA_DATA_NBYTES, buffer="result_window")
+            observed_out.append(struct.unpack(f"<{URMA_COUNT}f", raw_out))
+            observed_res.append(struct.unpack(f"<{URMA_COUNT}f", raw_res))
+
+    session.worker.run(read_urma, args=None, config=CallConfig())
+    max_out_err = 0.0
+    max_res_err = 0.0
+    for rank in range(nranks):
+        peer = (rank + 1) % nranks
+        expected_out = inputs[peer]
+        expected_res = struct.unpack(
+            f"<{URMA_COUNT}f",
+            struct.pack(f"<{URMA_COUNT}f", *(v + 1.0 for v in expected_out)),
+        )
+        rank_out_err = max(abs(a - b) for a, b in zip(observed_out[rank], expected_out))
+        rank_res_err = max(abs(a - b) for a, b in zip(observed_res[rank], expected_res))
+        max_out_err = max(max_out_err, rank_out_err)
+        max_res_err = max(max_res_err, rank_res_err)
+    if max_out_err > 0.0 or max_res_err > 0.0:
+        raise AssertionError(
+            f"URMA mismatch cycle={cycle} round={round_idx}: max_out_err={max_out_err} max_res_err={max_res_err}"
+        )
+    print(
+        f"[a5-global-urma] cycle={cycle} round={round_idx}/{rounds} "
+        f"run_ms={run_ms:.2f} max_out_err={max_out_err:.1e} max_res_err={max_res_err:.1e} PASS",
+        flush=True,
+    )
+
+
+def _run_ccu_round(
+    session: _DemoSession,
+    *,
+    domain_name: str,
+    cycle: int,
+    round_idx: int,
+    rounds: int,
+    mask: int,
+) -> None:
+    nranks = session.nranks
+    generation = cycle * rounds + round_idx
+    payloads = [
+        bytes((i * 17 + rank * 73 + generation * 11) % 256 for i in range(16384)) + bytes([0xA5]) * 16384
+        for rank in range(nranks)
+    ]
+    generation_word = generation | ((mask + 1) << 32)
+    t_run0 = time.perf_counter()
+
+    def exec_ccu(orch, _args, cfg):
+        domain = orch.get_domain(domain_name)
+        for rank in range(nranks):
+            orch.copy_to_global_domain(domain, rank, payloads[rank], buffer="data")
+        local_args = TaskArgs()
+        local_args.add_scalar(domain.domain_id)
+        local_args.add_scalar(session.n_local)
+        local_args.add_scalar(generation_word)
+        remote_args = TaskArgs()
+        remote_args.add_scalar(domain.domain_id)
+        remote_args.add_scalar(session.n_remote)
+        remote_args.add_scalar(generation_word)
+        _add_digest_scalars(remote_args, session.chip_digest)
+        session.parent_keepalive[:] = [local_args, remote_args]
+        orch.submit_next_level(session.local_handle, local_args, cfg, worker=session.local_node)
+        orch.submit_next_level(session.remote_handle, remote_args, cfg, worker=session.remote_node)
+
+    session.worker.run(exec_ccu, args=None, config=CallConfig())
+    run_ms = (time.perf_counter() - t_run0) * 1000.0
+
+    observed_audits: list[tuple[tuple[int, ...], tuple[int, ...]]] = []
+    observed_data: list[bytes] = []
+    observed_verify: list[bytes] = []
+
+    def read_ccu(orch, _args, _cfg):
+        domain = orch.get_domain(domain_name)
+        for rank in range(nranks):
+            a0 = struct.unpack("<8Q", orch.copy_from_global_domain(domain, rank, 64, buffer="audit0"))
+            a1 = struct.unpack("<8Q", orch.copy_from_global_domain(domain, rank, 64, buffer="audit1"))
+            observed_audits.append((a0, a1))
+            observed_data.append(orch.copy_from_global_domain(domain, rank, CCU_DATA_NBYTES, buffer="data"))
+            observed_verify.append(orch.copy_from_global_domain(domain, rank, CCU_DATA_NBYTES, buffer="verify_out"))
+
+    session.worker.run(read_ccu, args=None, config=CallConfig())
+    displacement = (generation % 8) * 64
+    length = ((generation % 16) + 1) * 64
+    for rank in range(nranks):
+        for index in range(2):
+            if (mask & (1 << (1 - index))) == 0:
+                continue
+            audit = observed_audits[rank][index]
+            expected_tail = (length, (rank - 1) % nranks, (rank + 1) % nranks, 1)
+            if audit[4:] != expected_tail:
+                raise AssertionError(
+                    f"CCU audit mismatch cycle={cycle} round={round_idx} rank={rank} "
+                    f"idx={index}: got={audit[4:]} expected={expected_tail}"
+                )
+        expected = bytearray(payloads[rank])
+        for ccu_id in range(2):
+            if (mask & (1 << ccu_id)) == 0:
+                continue
+            src = ccu_id * 8192 + displacement
+            dst = 16384 + src
+            expected[dst : dst + length] = payloads[(rank + 1) % nranks][src : src + length]
+        if observed_verify[rank] != expected:
+            raise AssertionError(f"CCU verify_out mismatch cycle={cycle} round={round_idx} rank={rank}")
+        if observed_data[rank] != expected:
+            raise AssertionError(f"CCU window data mismatch cycle={cycle} round={round_idx} rank={rank}")
+    print(
+        f"[a5-global-ccu] cycle={cycle} round={round_idx}/{rounds} mask={mask} len={length}B run_ms={run_ms:.2f} PASS",
+        flush=True,
+    )
+
+
 def run_demo(
     *,
     mode: str,
@@ -339,51 +562,28 @@ def run_demo(
             remote_handle = worker.register(RemoteCallable(REMOTE_CCU_TARGET), workers=[remote_node])
         worker.init()
 
+        session = _DemoSession(
+            worker=worker,
+            n_local=n_local,
+            n_remote=n_remote,
+            local_node=local_node,
+            remote_node=remote_node,
+            local_handle=local_handle,
+            remote_handle=remote_handle,
+            chip_digest=chip_handle.digest,
+            parent_keepalive=parent_keepalive,
+        )
         members = tuple((local_node, i) for i in range(n_local)) + tuple((remote_node, i) for i in range(n_remote))
         cycles = 2 if reallocate else 1
+        ccu_masks = (3, 1, 2, 0)
         for cycle in range(cycles):
             domain_name = f"a5-global-{mode}-c{cycle}"
-            t_alloc0 = time.perf_counter()
-
-            def alloc_orch(orch, _args, _cfg):
-                nonlocal live_domain
-                if mode == "urma":
-                    live_domain = orch.allocate_global_domain(
-                        name=domain_name,
-                        members=members,
-                        window_size=URMA_WINDOW_SIZE,
-                        buffers=(
-                            CommBufferSpec(
-                                "urma_reserved",
-                                "int32",
-                                URMA_RESERVED_NBYTES // URMA_FLOAT_NBYTES,
-                                URMA_RESERVED_NBYTES,
-                            ),
-                            CommBufferSpec("input_window", "float32", URMA_COUNT, URMA_DATA_NBYTES),
-                            CommBufferSpec("out_window", "float32", URMA_COUNT, URMA_DATA_NBYTES),
-                            CommBufferSpec("result_window", "float32", URMA_COUNT, URMA_DATA_NBYTES),
-                        ),
-                        workspace_engines=("urma",),
-                        retain_after_run=True,
-                    )
-                else:
-                    live_domain = orch.allocate_global_domain(
-                        name=domain_name,
-                        members=members,
-                        window_size=CCU_WINDOW_SIZE,
-                        buffers=(
-                            CommBufferSpec("data", "uint64", 4096, CCU_DATA_NBYTES),
-                            CommBufferSpec("audit0", "uint64", 8, CCU_AUDIT_NBYTES),
-                            CommBufferSpec("audit1", "uint64", 8, CCU_AUDIT_NBYTES),
-                            CommBufferSpec("verify_out", "uint64", 4096, CCU_DATA_NBYTES),
-                        ),
-                        workspace_engines=("ccu",),
-                        retain_after_run=True,
-                    )
-
-            worker.run(alloc_orch, args=None, config=CallConfig())
-            alloc_ms = (time.perf_counter() - t_alloc0) * 1000.0
-            assert live_domain is not None
+            live_domain, alloc_ms = _allocate_demo_domain(
+                worker,
+                mode=mode,
+                domain_name=domain_name,
+                members=members,
+            )
             print(
                 f"[a5-global-{mode}] cycle={cycle} runtime={runtime} ranks={nranks} "
                 f"(local={local_devices}, remote={remote_devices}) domain_id={live_domain.domain_id} "
@@ -391,155 +591,23 @@ def run_demo(
                 flush=True,
             )
 
-            ccu_masks = (3, 1, 2, 0)
             for round_idx in range(1, rounds + 1):
                 if mode == "urma":
-                    inputs = [_urma_input(rank, round_idx + cycle * 100) for rank in range(nranks)]
-                    t_run0 = time.perf_counter()
-
-                    def exec_urma(orch, _args, cfg):
-                        domain = orch.get_domain(domain_name)
-                        for rank in range(nranks):
-                            orch.copy_to_global_domain(
-                                domain,
-                                rank,
-                                struct.pack(f"<{URMA_COUNT}f", *inputs[rank]),
-                                buffer="input_window",
-                            )
-                        local_args = TaskArgs()
-                        local_args.add_scalar(domain.domain_id)
-                        local_args.add_scalar(n_local)
-                        remote_args = TaskArgs()
-                        remote_args.add_scalar(domain.domain_id)
-                        remote_args.add_scalar(n_remote)
-                        _add_digest_scalars(remote_args, chip_handle.digest)
-                        parent_keepalive[:] = [local_args, remote_args]
-                        orch.submit_next_level(local_handle, local_args, cfg, worker=local_node)
-                        orch.submit_next_level(remote_handle, remote_args, cfg, worker=remote_node)
-
-                    worker.run(exec_urma, args=None, config=CallConfig())
-                    run_ms = (time.perf_counter() - t_run0) * 1000.0
-
-                    observed_out: list[tuple[float, ...]] = []
-                    observed_res: list[tuple[float, ...]] = []
-
-                    def read_urma(orch, _args, _cfg):
-                        domain = orch.get_domain(domain_name)
-                        for rank in range(nranks):
-                            raw_out = orch.copy_from_global_domain(
-                                domain, rank, URMA_DATA_NBYTES, buffer="out_window"
-                            )
-                            raw_res = orch.copy_from_global_domain(
-                                domain, rank, URMA_DATA_NBYTES, buffer="result_window"
-                            )
-                            observed_out.append(struct.unpack(f"<{URMA_COUNT}f", raw_out))
-                            observed_res.append(struct.unpack(f"<{URMA_COUNT}f", raw_res))
-
-                    worker.run(read_urma, args=None, config=CallConfig())
-                    max_out_err = 0.0
-                    max_res_err = 0.0
-                    for rank in range(nranks):
-                        peer = (rank + 1) % nranks
-                        expected_out = inputs[peer]
-                        expected_res = struct.unpack(
-                            f"<{URMA_COUNT}f",
-                            struct.pack(f"<{URMA_COUNT}f", *(v + 1.0 for v in expected_out)),
-                        )
-                        max_out_err = max(
-                            max_out_err, max(abs(a - b) for a, b in zip(observed_out[rank], expected_out))
-                        )
-                        max_res_err = max(
-                            max_res_err, max(abs(a - b) for a, b in zip(observed_res[rank], expected_res))
-                        )
-                    if max_out_err > 0.0 or max_res_err > 0.0:
-                        raise AssertionError(
-                            f"URMA mismatch cycle={cycle} round={round_idx}: "
-                            f"max_out_err={max_out_err} max_res_err={max_res_err}"
-                        )
-                    print(
-                        f"[a5-global-urma] cycle={cycle} round={round_idx}/{rounds} "
-                        f"run_ms={run_ms:.2f} max_out_err={max_out_err:.1e} max_res_err={max_res_err:.1e} PASS",
-                        flush=True,
+                    _run_urma_round(
+                        session,
+                        domain_name=domain_name,
+                        cycle=cycle,
+                        round_idx=round_idx,
+                        rounds=rounds,
                     )
                 else:
-                    generation = cycle * rounds + round_idx
-                    mask = ccu_masks[(round_idx - 1) % len(ccu_masks)]
-                    payloads = [
-                        bytes((i * 17 + rank * 73 + generation * 11) % 256 for i in range(16384))
-                        + bytes([0xA5]) * 16384
-                        for rank in range(nranks)
-                    ]
-                    generation_word = generation | ((mask + 1) << 32)
-                    t_run0 = time.perf_counter()
-
-                    def exec_ccu(orch, _args, cfg):
-                        domain = orch.get_domain(domain_name)
-                        for rank in range(nranks):
-                            orch.copy_to_global_domain(domain, rank, payloads[rank], buffer="data")
-                        local_args = TaskArgs()
-                        local_args.add_scalar(domain.domain_id)
-                        local_args.add_scalar(n_local)
-                        local_args.add_scalar(generation_word)
-                        remote_args = TaskArgs()
-                        remote_args.add_scalar(domain.domain_id)
-                        remote_args.add_scalar(n_remote)
-                        remote_args.add_scalar(generation_word)
-                        _add_digest_scalars(remote_args, chip_handle.digest)
-                        parent_keepalive[:] = [local_args, remote_args]
-                        orch.submit_next_level(local_handle, local_args, cfg, worker=local_node)
-                        orch.submit_next_level(remote_handle, remote_args, cfg, worker=remote_node)
-
-                    worker.run(exec_ccu, args=None, config=CallConfig())
-                    run_ms = (time.perf_counter() - t_run0) * 1000.0
-
-                    observed_audits: list[tuple[tuple[int, ...], tuple[int, ...]]] = []
-                    observed_data: list[bytes] = []
-                    observed_verify: list[bytes] = []
-
-                    def read_ccu(orch, _args, _cfg):
-                        domain = orch.get_domain(domain_name)
-                        for rank in range(nranks):
-                            a0 = struct.unpack("<8Q", orch.copy_from_global_domain(domain, rank, 64, buffer="audit0"))
-                            a1 = struct.unpack("<8Q", orch.copy_from_global_domain(domain, rank, 64, buffer="audit1"))
-                            observed_audits.append((a0, a1))
-                            observed_data.append(
-                                orch.copy_from_global_domain(domain, rank, CCU_DATA_NBYTES, buffer="data")
-                            )
-                            observed_verify.append(
-                                orch.copy_from_global_domain(domain, rank, CCU_DATA_NBYTES, buffer="verify_out")
-                            )
-
-                    worker.run(read_ccu, args=None, config=CallConfig())
-                    displacement = (generation % 8) * 64
-                    length = ((generation % 16) + 1) * 64
-                    for rank in range(nranks):
-                        for index in range(2):
-                            if (mask & (1 << (1 - index))) == 0:
-                                continue
-                            audit = observed_audits[rank][index]
-                            expected_tail = (length, (rank - 1) % nranks, (rank + 1) % nranks, 1)
-                            if audit[4:] != expected_tail:
-                                raise AssertionError(
-                                    f"CCU audit mismatch cycle={cycle} round={round_idx} rank={rank} "
-                                    f"idx={index}: got={audit[4:]} expected={expected_tail}"
-                                )
-                        expected = bytearray(payloads[rank])
-                        for ccu_id in range(2):
-                            if (mask & (1 << ccu_id)) == 0:
-                                continue
-                            src = ccu_id * 8192 + displacement
-                            dst = 16384 + src
-                            expected[dst : dst + length] = payloads[(rank + 1) % nranks][src : src + length]
-                        if observed_verify[rank] != expected:
-                            raise AssertionError(f"CCU verify_out mismatch cycle={cycle} round={round_idx} rank={rank}")
-                        if observed_data[rank] != expected:
-                            raise AssertionError(
-                                f"CCU window data mismatch cycle={cycle} round={round_idx} rank={rank}"
-                            )
-                    print(
-                        f"[a5-global-ccu] cycle={cycle} round={round_idx}/{rounds} mask={mask} "
-                        f"len={length}B run_ms={run_ms:.2f} PASS",
-                        flush=True,
+                    _run_ccu_round(
+                        session,
+                        domain_name=domain_name,
+                        cycle=cycle,
+                        round_idx=round_idx,
+                        rounds=rounds,
+                        mask=ccu_masks[(round_idx - 1) % len(ccu_masks)],
                     )
 
             t_rel0 = time.perf_counter()
