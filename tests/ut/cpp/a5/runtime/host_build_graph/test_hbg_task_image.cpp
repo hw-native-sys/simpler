@@ -200,4 +200,30 @@ TEST_F(CalendarTaskImage, WideGraphBoundaryDoesNotConsumeAKernelVector) {
     EXPECT_EQ(task_image::payload(packed.get(), layout, 1).scalar_data(), args[1].args);
     EXPECT_EQ(args[1].args[0], 100 + GRAPH_MAX_SCALAR_ARGS);
 }
+
+TEST_F(CalendarTaskImage, GraphOutputAddressesAndPrivateExecutionAddressesRebaseIndependently) {
+    constexpr uint64_t heap_base = 0x40000;
+    for (uint64_t i = 0; i < 2; ++i) {
+        auto &entry = *new (&handle.header->tasks.task_storage[i]) ChipTaskStorage{};
+        entry.slot.task_kind = TaskKind::GRAPH;
+        entry.task.packed_buffer_base = reinterpret_cast<void *>(HEAP_VIRTUAL_BASE + 4096);
+        entry.task.packed_buffer_end = reinterpret_cast<void *>(HEAP_VIRTUAL_BASE + 8192);
+        entry.task.graph_execution_address = HEAP_VIRTUAL_BASE + i * 1024;
+        entry.task.graph_execution_bytes = 1024;
+    }
+    const sm_layout::BindUsage usage{2, 0, 0, 0};
+    const auto layout = task_image::layout(source(), capacity, usage);
+    auto packed = image(layout.end);
+    ASSERT_EQ(
+        task_image::pack(source(), capacity, usage, {heap_base, 8192}, static_cast<char *>(packed.get()), 0x10000000),
+        layout.end
+    );
+    for (uint64_t i = 0; i < 2; ++i) {
+        const auto &task = task_image::task_at(packed.get(), layout, i).task;
+        EXPECT_EQ(task.packed_buffer_base, reinterpret_cast<void *>(heap_base + 4096));
+        EXPECT_EQ(task.packed_buffer_end, reinterpret_cast<void *>(heap_base + 8192));
+        EXPECT_EQ(task.graph_execution_address, heap_base + i * 1024);
+        EXPECT_EQ(task.graph_execution_bytes, 1024U);
+    }
+}
 }  // namespace

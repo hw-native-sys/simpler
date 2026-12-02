@@ -473,10 +473,13 @@ computation, tensormap registration, scope bookkeeping — are 22% of `host_orch
 on qwen and 25–30% on dsv4, and they are the second-largest item inside it.
 Subtract the records' sum from the segment to see them.
 
-**`heap_used=` on `host_orch` is the run's real GM footprint**, so it is the
-metric for any change to allocation or to the Graph expansion pool. It is exact
-and repeatable — byte-identical across runs — which makes it a better regression
-signal than any duration on a shared box.
+**`heap_used=` on `host_orch` tracks the run's GM heap demand.** On A5 it includes
+the final aligned Graph output allocation and reports the byte count used for
+capacity validation. The timestamp and counters cover orchestration alone.
+If A5 orchestration completes and the bind stops before the layout is ready,
+`host_orch` still records the interval and omits `heap_used=`.
+The `heap=` value on A5 `static_arena` reports the configured capacity reserved
+by the context. Use `heap_used=` to compare the memory demand of different layouts.
 
 ## Traps
 

@@ -88,6 +88,11 @@ void layer(const GraphTaskArgs &args, const LayerConfig &config) {
     mul_args.add_input(left, right);
     mul_args.add_output(output);
     rt_submit_aiv_task(FUNC_MUL, mul_args);
+
+    if (config.variant != 0) {
+        const std::array<uint32_t, 1> scratch_shape{2 * a.shapes[0]};
+        alloc_tensors(TensorCreateInfo(scratch_shape.data(), scratch_shape.size(), DataType::FLOAT32));
+    }
 }
 
 void submit_layer(const GraphTaskArgs &args, int variant) { rt_submit_graph(&layer, args, LayerConfig{variant}); }

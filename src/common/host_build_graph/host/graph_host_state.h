@@ -121,6 +121,7 @@ struct GraphCacheRecord {
 };
 
 struct GraphHostState {
+    bool separate_execution_storage{false};
     bool (*execution_storage_bytes)(const Graph &, uint64_t *) = [](const Graph &definition, uint64_t *bytes) {
         *bytes = definition.execution_storage_bytes;
         return *bytes != 0;
