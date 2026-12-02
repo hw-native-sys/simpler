@@ -18,7 +18,7 @@ A change to an A5 CPU-only UT selects the common and A5 CPU suites. A5 framework
 including DFX smokes, run when both `a5_changed` and `st_affected` are true.
 A5 simulation, CPU tests and profiling remain automatic under their existing
 change gates. Daily retains its A5 jobs. A2/A3 multi-machine Network1 validation
-runs only in Daily, including manually dispatched Daily runs.
+runs in Daily and on demand with `/run a3-network1`.
 
 A5 UT allows 60 minutes overall, including setup and device-queue waits. Each
 task client waits up to 60 minutes for queueing and execution together; actual
@@ -31,12 +31,12 @@ selects it for diagnostics. A2/A3 retains automatic coverage.
 
 ## Full Job Matrix
 
-The matrix covers automatic PR CI and Daily.
+The matrix covers automatic PR CI, on-demand PR commands and Daily.
 
 | Category | CPU (no hardware) | a2a3 runner | a5 runner |
 | -------- | ----------------- | ----------- | --------- |
 | **ut** | `ut` (py + cpp) | `ut-a2a3` (py + cpp) | `ut-a5` (py + SDK cpp) |
-| **st** | `st-sim-a2a3`, `st-sim-a5`, `st-sim-wse` | `st-onboard-a2a3`, `st-network1-onboard-a2a3` (Daily only), `st-model-onboard-a2a3`, `st-framework-a2a3` | `st-onboard-a5`, `st-framework-a5` |
+| **st** | `st-sim-a2a3`, `st-sim-a5`, `st-sim-wse` | `st-onboard-a2a3`, `st-network1-onboard-a2a3` (Daily or `/run a3-network1`), `st-model-onboard-a2a3`, `st-framework-a2a3` | `st-onboard-a5`, `st-framework-a5` |
 
 ## GitHub Actions Jobs
 
@@ -116,6 +116,11 @@ PullRequest
   ├── st-framework-a2a3 (a2a3 self-hosted)     — a2a3_changed && st_affected
   ├── st-framework-a5   (a5 self-hosted)       — a5_changed && st_affected
   └── st-model-onboard-a2a3       (a2a3 self-hosted)      — a2a3_changed && st_affected
+
+Maintainer/admin PR comment /run a3-network1
+  └── CI Command → CI A3 Network1 → st-network1-onboard-a2a3 (two machines)
+
+      CI Command Status / CI Command Progress (hosted)        — aggregate and suite visibility
 ```
 
 | Job | Runner | What it runs |
@@ -130,7 +135,7 @@ PullRequest
 | `ut-a5` | a5 self-hosted | SDK-only pytest and CTest run on the host. Device UT and CANN example smokes use the device queue. |
 | `st-onboard-a5` | a5 self-hosted | Default SDMA+URMA / RDMA=OFF build and `pytest examples tests/st --platform a5 --exclude-level 4 --device ...`, including SDMA and the active URMA regressions, then adaptive-parallel DFX feature smokes |
 | `st-framework-a5` | a5 self-hosted | `pytest examples tests/st --platform a5 --test-environment torch_npu --manual exclude --require-pto-isa --device ... --max-parallel 4 -p no:xdist` in one exclusive four-device task, then verify plan/JUnit |
-| `st-network1-onboard-a2a3` (Daily only) | a pair of `a2a3pod` machines | `pytest examples tests/st --level 4 --platform a2a3 --device ... --max-parallel 1`, one L3 daemon on the peer |
+| `st-network1-onboard-a2a3` (Daily or `/run a3-network1`) | a pair of `a2a3pod` machines | `pytest examples tests/st --level 4 --platform a2a3 --device ... --max-parallel 1`, one L3 daemon on the peer |
 | `st-model-onboard-a2a3` | a2a3 self-hosted | Qwen3-14B golden checks and DeepSeek V4 Flash smokes for both runtimes, selected with `--manual only` and scheduled across four devices, in parallel with `st-onboard-a2a3` in Per-PR |
 
 ### Job phase contract
@@ -240,8 +245,8 @@ result.
 
 ### Multi-machine network1 jobs
 
-`st-network1-onboard-a2a3` runs only in `daily.yml`, on its schedule or through
-`workflow_dispatch`, and is the only job spanning two machines. The runner it
+`st-network1-onboard-a2a3` runs in scheduled or manually dispatched Daily runs and on PRs through
+`/run a3-network1`. The runner it
 lands on becomes the L4 parent and drives its peer entirely over ssh; the peer
 runs no workflow code at all. Everything that identifies either machine —
 addresses, the device split, ports, the staging root, proxies — comes from a
@@ -310,7 +315,7 @@ re-runs through `workflow_dispatch`. It also runs packaging and no-hardware
 unit tests on macOS. A2/A3, A5 and WSE simulation runs on Ubuntu and macOS;
 onboard runs on the A2/A3 and A5 self-hosted pools. The
 same DFX smoke steps used by Per-PR run once in each Daily platform job, and
-the A2/A3 `network1` corpus runs exclusively in Daily through the existing two-machine workflow. The
+the A2/A3 `network1` corpus uses the same two-machine workflow as `/run a3-network1`. The
 main Per-PR scene-test steps keep the default `--manual exclude`, so moving an
 ordinary case to Daily does not require a second workflow exclusion list.
 
@@ -821,13 +826,15 @@ framework-callback close or early HOST-backing release. It does not establish
 overlap, arbitrary strides/cross-tile aliasing, PyPTO dispatch or capture/replay.
 Qualification is limited to the actual platform and environment in each receipt.
 
-### A5 PR comment command
+### PR hardware test commands
 
-`ci-a5-comment.yml` retains the `/run-a5` command for future use. Its entry
-job is disabled while A5 UT and onboard scene tests run in ordinary PR CI.
-A PR comment can create a workflow run with all jobs skipped. The permission
-check, merge snapshot validation, suite calls and result reporting are kept
-together so the command can be re-enabled at the entry job.
+Maintainers and admins can request the A3 two-machine Network1 suite with
+`/run a3-network1` or `/run-a3-network1`. The controller pins the PR test merge
+and reports the result and job-log link under `ci/run/a3-network1` in PR Checks.
+A5 UT and onboard scene tests run through automatic PR CI on affected changes.
+The A5 comment command is disabled.
+
+See [PR hardware test commands](ci/pr-commands.md) for permissions and recovery.
 
 ### Self-hosted CPU runner contract
 
