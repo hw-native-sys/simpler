@@ -12,8 +12,21 @@
 #include "inner_kernel.h"
 #include "runtime_types.h"
 
+#include "scheduler/async_completion.h"
+
+namespace {
+thread_local bool fail_completion_poll = false;
+
+CompletionPollResult test_poll_completion(const CompletionToken &token) {
+    if (fail_completion_poll) return {CompletionPollState::FAILED, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID};
+    return percounter_poll_valid_completion(token);
+}
+}  // namespace
+
 uint64_t get_aicore_report_epoch();
+#define percounter_poll_valid_completion test_poll_completion
 #include "lane_loop.h"
+#undef percounter_poll_valid_completion
 #include "graph_template.h"
 #include "terminal_pipeline.h"
 #include "scheduler/argument_metadata.h"
@@ -2551,6 +2564,171 @@ TEST(PercounterAcquire, ExtendedTerminalPipelineExecutesEveryBlockAndRoleOnce) {
             }
         }
         f.expect_completed(i);
+    }
+}
+
+TEST(PercounterAcquire, TerminalWaitPreparesAndConsumesTheNextCallable) {
+    Fixture f({task(2), task(2), task(2)});
+    auto &plan = f.control->terminal;
+    plan.step_count = 2;
+    plan.steps[0] = 1;
+    plan.steps[1] = 2;
+    plan.prerequisite_count = 1;
+    plan.prerequisites[0] = 0;
+    f.running_lane = 1;
+    uint32_t blocked_polls = 0;
+    on_poll = [&] {
+        if (percounter_ssbuf_load_field(&f.signals[0].terminal_grant[0]) != 0 || ++blocked_polls != 3) return;
+
+        // The first stop check is at phase entry, the second is the first
+        // blocked iteration, and the third occurs after lookahead ran.
+        EXPECT_TRUE(f.calls.empty());
+        f.counters[2].function_addresses[1] = 0;
+        percounter_gm_store(f.counters[0].value, PERCOUNTER_COUNTER_PUBLISHED);
+    };
+    const bool completed = percounter_run_terminal(f.cfg[1], &f.state[1]);
+    on_poll = {};
+    ASSERT_TRUE(completed);
+    EXPECT_EQ(blocked_polls, 3U);
+    ASSERT_EQ(f.calls.size(), 2U);
+    EXPECT_EQ(f.calls[0][0], 1);
+    EXPECT_EQ(f.calls[1][0], 2);
+}
+
+TEST(PercounterAcquire, TerminalMixConsumesEachRolesCallablePreparedBeforeGrant) {
+    const int32_t vector_id = 0;
+    const int32_t mix_id = 1;
+    const int32_t sink_id = 2;
+    auto mix = task(7, 2);
+    mix.fanin_ids = &vector_id;
+    mix.fanin_count = 1;
+    auto sink = task(7, 2);
+    sink.fanin_ids = &mix_id;
+    sink.fanin_count = 1;
+    Fixture f({task(2, 4), mix, sink}, 2, {}, false, true, synchronous_task);
+    const auto &plan = f.control->terminal;
+    ASSERT_EQ(plan.step_count, 3U);
+    ASSERT_EQ(plan.steps[0], vector_id);
+    ASSERT_EQ(plan.steps[1], mix_id);
+    ASSERT_EQ(plan.steps[2], sink_id);
+    ASSERT_EQ(f.counters[vector_id].completion_notify_address, 0U);
+
+    const std::array<uint64_t, 3> addresses{
+        reinterpret_cast<uint64_t>(&terminal_role_kernel<0>), reinterpret_cast<uint64_t>(&terminal_role_kernel<1>),
+        reinterpret_cast<uint64_t>(&terminal_role_kernel<2>)
+    };
+    for (uint32_t id = vector_id; id <= sink_id; ++id) {
+        for (uint32_t role = 0; role < addresses.size(); ++role) {
+            if ((f.inputs[id].active_mask & (1U << role)) != 0)
+                f.counters[id].function_addresses[role] = addresses[role];
+        }
+    }
+
+    // Hold the vector completion one credit short after every real block retires.
+    f.counters[vector_id].value = percounter_counter_preset(f.inputs[vector_id].block_num + 1);
+    std::array<std::atomic<uint32_t>, 6> blocked_polls{};
+    std::array<std::atomic<uint32_t>, 6> sink_calls{};
+    std::array<std::atomic<bool>, 6> status{};
+    std::atomic<size_t> finished{0};
+    execute_terminal_role = [&](uint32_t role, int64_t *args) {
+        if (args[0] == vector_id) return;
+        const auto *context = percounter_current_context();
+        const auto block = context->local.block_idx;
+        ASSERT_LT(block, f.signals.size());
+        EXPECT_EQ(context, &f.signals[block].contexts[role].value);
+        EXPECT_EQ(percounter_ssbuf_load_field(&f.signals[block].terminal_grant[1]), 1U);
+        if (args[0] == sink_id) sink_calls[block * addresses.size() + role].fetch_add(1, std::memory_order_relaxed);
+    };
+    on_poll = [&] {
+        for (size_t cluster = 0; cluster < f.signals.size(); ++cluster) {
+            auto &ssbuf = f.signals[cluster];
+            if (percounter_ssbuf_load_field(&ssbuf.terminal_grant[1]) != 0 ||
+                percounter_ssbuf_load_field(&ssbuf.terminal_ready[0]) != 2 ||
+                percounter_ssbuf_load_field(&ssbuf.terminal_ready[1]) != 2 ||
+                percounter_ssbuf_load_field(&ssbuf.terminal_ready[2]) != 2)
+                continue;
+            for (size_t role = 0; role < addresses.size(); ++role) {
+                if (current_context == &ssbuf.contexts[role].value)
+                    blocked_polls[cluster * addresses.size() + role].fetch_add(1, std::memory_order_release);
+            }
+        }
+    };
+    std::vector<std::thread> lanes;
+    for (size_t lane = 0; lane < f.cfg.size(); ++lane) {
+        lanes.emplace_back([&, lane] {
+            percounter_bind_sim_context(&f.signals[lane / 3].contexts[lane % 3].value);
+            status[lane].store(percounter_run_terminal(f.cfg[lane], &f.state[lane]), std::memory_order_relaxed);
+            finished.fetch_add(1, std::memory_order_release);
+        });
+    }
+    const auto all_blocked = [&] {
+        // AIV0 may observe all-ready on its last peer poll, before the first
+        // predecessor poll. By the third poll each wait has tried lookahead.
+        return std::all_of(blocked_polls.begin(), blocked_polls.end(), [](const auto &polls) {
+            return polls.load(std::memory_order_acquire) >= 3;
+        });
+    };
+    const auto wait_limit = std::chrono::seconds(2);
+    const auto deadline = std::chrono::steady_clock::now() + wait_limit;
+    while (!all_blocked() && std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+    const bool reached_gate = all_blocked();
+    if (reached_gate) {
+        EXPECT_FALSE(f.completed(vector_id));
+        for (auto &cluster : f.signals)
+            EXPECT_EQ(percounter_ssbuf_load_field(&cluster.terminal_grant[1]), 0U);
+        for (auto &address : f.counters[sink_id].function_addresses) percounter_gm_store(address, uint64_t{0});
+        percounter_gm_store(f.counters[vector_id].value, PERCOUNTER_COUNTER_PUBLISHED);
+    } else {
+        percounter_gm_store(f.control->lane_error, static_cast<uint64_t>(SchedulerGraphResult::INVALID_ARGUMENTS));
+    }
+
+    const auto finish_deadline = std::chrono::steady_clock::now() + wait_limit;
+    while (finished.load(std::memory_order_acquire) != lanes.size() &&
+           std::chrono::steady_clock::now() < finish_deadline)
+        std::this_thread::yield();
+    if (finished.load(std::memory_order_acquire) != lanes.size())
+        percounter_gm_store(f.control->lane_error, static_cast<uint64_t>(SchedulerGraphResult::INVALID_ARGUMENTS));
+    for (auto &lane : lanes)
+        lane.join();
+    on_poll = {};
+    execute_terminal_role = {};
+
+    ASSERT_TRUE(reached_gate);
+    EXPECT_EQ(f.control->lane_error, 0U);
+    for (size_t lane = 0; lane < f.cfg.size(); ++lane) {
+        EXPECT_TRUE(status[lane].load(std::memory_order_relaxed));
+        EXPECT_EQ(sink_calls[lane].load(std::memory_order_relaxed), 1U);
+    }
+    f.expect_completed(sink_id);
+}
+
+TEST(PercounterAcquire, TerminalWaitSkipsLookaheadOnStopOrAsyncFailure) {
+    for (const bool stop : {true, false}) {
+        Fixture f({task(2), task(2), task(2)});
+        auto &plan = f.control->terminal;
+        plan.step_count = 2;
+        plan.steps[0] = 1;
+        plan.steps[1] = 2;
+        auto &state = f.state[1];
+        if (stop) {
+            write_reg(RegId::DATA_MAIN_BASE, AICORE_EXIT_SIGNAL);
+        } else {
+            auto &held = f.async_completions[0];
+            held.pending_mask = 1;
+            state.async_head = 1;
+            fail_completion_poll = true;
+        }
+
+        TerminalLookahead ahead;
+        EXPECT_FALSE(percounter_terminal_wait(f.cfg[1], &state, 0, 0, &ahead));
+        fail_completion_poll = false;
+        EXPECT_EQ(ahead.attempted, UINT32_MAX);
+        EXPECT_EQ(ahead.prepared, UINT32_MAX);
+        EXPECT_EQ(
+            f.control->lane_error,
+            stop ? 0U : static_cast<uint64_t>(SchedulerGraphResult::ASYNC_COMPLETION_INVALID)
+        );
+        write_reg(RegId::DATA_MAIN_BASE, 0);
     }
 }
 
