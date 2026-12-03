@@ -87,6 +87,8 @@ struct HostBodyTask {
     bool has_predicate;
     std::array<int32_t, PLATFORM_CORES_PER_BLOCKDIM> kernel_ids{};
     int32_t timing_slot{TASK_TIMING_SLOT_NONE};
+    bool observe_cache{false};
+    bool reads_parameter{false};
 };
 
 struct HostGraphTemplate {
@@ -269,6 +271,8 @@ struct TaskInput {
     // Actual kernels; a dependency-only block uses no kernel but still targets AIV.
     uint32_t active_mask{0};
     int32_t timing_slot{TASK_TIMING_SLOT_NONE};
+    // Invalidate scalar L1 data cache before running because this task accesses reused heap memory.
+    bool observe_cache{false};
 };
 
 // Fold only top-level joins with no payload, predicate or sync-start.

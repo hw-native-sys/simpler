@@ -58,7 +58,7 @@ inline CalendarKey make_graph_calendar_signature(const HostGraphTemplate &body, 
         const int32_t end = body.fanin_offsets[i + 1];
         key.insert(
             key.end(), {task.active_mask, task.block_num, task.subtask_total, task.sync_start, task.has_predicate,
-                        task.sink, static_cast<uint64_t>(end - begin)}
+                        task.observe_cache, task.reads_parameter, task.sink, static_cast<uint64_t>(end - begin)}
         );
         for (size_t lane = 0; lane < task.kernel_ids.size(); ++lane)
             if (task.active_mask & (1U << lane)) key.push_back(static_cast<uint64_t>(task.kernel_ids[lane]));
@@ -111,6 +111,7 @@ graph_structure_difference(const HostGraphTemplate &expected, const HostGraphTem
             {id, "subtask_total", before.subtask_total, after.subtask_total},
             {id, "sync_start", before.sync_start, after.sync_start},
             {id, "has_predicate", before.has_predicate, after.has_predicate},
+            {id, "observe_cache", before.observe_cache, after.observe_cache},
             {id, "sink", before.sink, after.sink},
             {id, "fanin_count", static_cast<uint64_t>(expected_count), static_cast<uint64_t>(actual_count)},
         };
@@ -190,7 +191,7 @@ inline CalendarKey make_calendar_key(
             key.end(),
             {task.active_mask, static_cast<uint64_t>(task.block_num), static_cast<uint64_t>(task.subtask_count),
              task.sync_start, task.inline_completed, static_cast<uint64_t>(task.fanin_count),
-             static_cast<uint64_t>(task.graph_invocation), task.has_predicate}
+             static_cast<uint64_t>(task.graph_invocation), task.has_predicate, task.observe_cache}
         );
         for (uint32_t lane = 0; lane < PLATFORM_CORES_PER_BLOCKDIM; ++lane) {
             if ((task.active_mask & (1U << lane)) != 0) key.push_back(metadata[id].kernel_ids[lane]);

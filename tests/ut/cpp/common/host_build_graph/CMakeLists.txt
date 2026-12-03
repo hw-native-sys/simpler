@@ -87,6 +87,7 @@ foreach(arch a2a3 a5)
     add_library(${arch}_hbg_recorder_fixture SHARED
         ${CMAKE_SOURCE_DIR}/common/support/hbg_recorder_fixture.cpp
         ${HBG_HOST_DIR}/graph_recording.cpp
+        ${HBG_HOST_DIR}/heap_planner.cpp
         ${HBG_HOST_DIR}/graph_recorder_pool.cpp
         ${HBG_HOST_DIR}/tensormap.cpp
         ${CMAKE_SOURCE_DIR}/support/unified_log_stubs.cpp
@@ -136,6 +137,7 @@ endforeach()
 # library. That is the whole of what they have beyond a plain case.
 hbg_cases(
     test_hbg_graph_submit_failure.cpp
+    test_hbg_heap_planner.cpp
     test_hbg_graph_definition_arena.cpp
     test_hbg_graph_ed_qualification.cpp
     test_hbg_graph_recording_bounds.cpp
@@ -167,6 +169,7 @@ hbg_case(test_hbg_bind_ledger.cpp
         ${SIMPLER_SRC}/@arch@/runtime/host_build_graph/host/runtime_maker.cpp
         ${HBG_HOST_DIR}/orchestrator.cpp
         ${HBG_HOST_DIR}/graph_recording.cpp
+        ${HBG_HOST_DIR}/heap_planner.cpp
         ${HBG_HOST_DIR}/graph_submit.cpp
         ${HBG_HOST_DIR}/graph_host_state.cpp
         ${HBG_HOST_DIR}/orch_profiling.cpp

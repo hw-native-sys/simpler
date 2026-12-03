@@ -34,6 +34,8 @@ struct BodyTaskShape {
     int32_t total_required_subtasks;
     std::array<int32_t, PLATFORM_CORES_PER_BLOCKDIM> kernel_ids{};
     int32_t timing_slot{TASK_TIMING_SLOT_NONE};
+    bool observe_cache{false};
+    bool reads_parameter{false};
 };
 
 enum class TemplateStatus : uint8_t {
@@ -117,6 +119,8 @@ inline TemplateResult build_graph_template(
         task.block_num = static_cast<uint32_t>(shape.block_num);
         task.sync_start = shape.sync_start;
         task.has_predicate = shape.has_predicate;
+        task.observe_cache = shape.observe_cache;
+        task.reads_parameter = shape.reads_parameter;
         task.kernel_ids = shape.kernel_ids;
         if (!dummy) task.timing_slot = shape.timing_slot;
         task.sink = !has_consumer[static_cast<size_t>(i)];
@@ -152,10 +156,25 @@ inline TemplateResult read_graph_template(
             return TemplateResult{TemplateStatus::MALFORMED, "a body task does not decode", i};
         const TaskAttrs attrs(source.task_attrs);
         auto &shape = shapes[static_cast<size_t>(i)];
-        shape = BodyTaskShape{source.active_mask.raw(), attrs.requires_sync_start(),    attrs.has_predicate(),
-                              source.logical_block_num, source.total_required_subtasks, {},
-                              attrs.timing_slot()};
+        shape = BodyTaskShape{
+            source.active_mask.raw(),
+            attrs.requires_sync_start(),
+            attrs.has_predicate(),
+            source.logical_block_num,
+            source.total_required_subtasks,
+            {},
+            attrs.timing_slot(),
+            (source.heap_flags & GRAPH_SUBTASK_OBSERVE_CACHE) != 0
+        };
         std::copy_n(source.kernel_id, shape.kernel_ids.size(), shape.kernel_ids.begin());
+        for (int32_t j = 0; j < source.tensor_count; ++j) {
+            simpler::hbg::TensorData tensor{};
+            if (!graph_definition_load_element<simpler::hbg::TensorData>(
+                    view, object, definition.off_tensors, definition.tensor_arg_count, source.tensor_offset + j, &tensor
+                ))
+                return TemplateResult{TemplateStatus::MALFORMED, "a body tensor does not decode", i};
+            shape.reads_parameter |= tensor.owner_task_id.space() == TaskId::Space::PARAM;
+        }
     }
     std::vector<int32_t> rows(n + 1, 0);
     std::vector<uint16_t> wire_indices(static_cast<size_t>(definition.edge_count), 0);

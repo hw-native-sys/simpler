@@ -80,7 +80,7 @@ bool native_graph_plan_definition(
         def.boundary_scalar_count > GRAPH_MAX_SCALAR_ARGS || def.tensor_arg_count < 0 ||
         def.tensor_arg_count > def.task_count * MAX_TENSOR_ARGS || def.scalar_arg_count < 0 ||
         def.scalar_arg_count > def.task_count * MAX_SCALAR_ARGS || def.predicate_count < 0 ||
-        def.predicate_count > def.task_count)
+        def.predicate_count > def.task_count || def.required_heap % CHIP_ALIGN_SIZE != 0)
         return fail(error, "invalid Definition header counts");
     GraphExecutionStorageLayout legacy{};
     if (!graph_execution_storage_layout(
@@ -160,15 +160,15 @@ bool native_graph_plan_definition(
     }
 
     next.children.resize(static_cast<size_t>(def.task_count));
-    uint64_t required_heap = 0;
     for (int32_t i = 0; i < def.task_count; ++i) {
         const auto task = element<SubTaskDefinition>(next.image, def.off_sub_tasks, i);
         const TaskAttrs attrs(task.task_attrs);
         const auto mask = task.active_mask;
         const auto active = static_cast<uint32_t>(mask.count());
-        if (!mask.is_valid() || task.reserved != 0 || (task.ed_flags & ~(ED_FLAG_CANDIDATE | ED_FLAG_TRACKED)) != 0 ||
-            task.logical_block_num <= 0 || task.tensor_count < 0 || task.tensor_count > MAX_TENSOR_ARGS ||
-            task.scalar_count < 0 || task.scalar_count > MAX_SCALAR_ARGS || task.tensor_offset < 0 ||
+        if (!mask.is_valid() || (task.heap_flags & ~GRAPH_SUBTASK_OBSERVE_CACHE) != 0 ||
+            (task.ed_flags & ~(ED_FLAG_CANDIDATE | ED_FLAG_TRACKED)) != 0 || task.logical_block_num <= 0 ||
+            task.tensor_count < 0 || task.tensor_count > MAX_TENSOR_ARGS || task.scalar_count < 0 ||
+            task.scalar_count > MAX_SCALAR_ARGS || task.tensor_offset < 0 ||
             task.tensor_offset > def.tensor_arg_count ||
             task.tensor_count > def.tensor_arg_count - task.tensor_offset || task.scalar_offset < 0 ||
             task.scalar_offset > def.scalar_arg_count ||
@@ -181,11 +181,9 @@ bool native_graph_plan_definition(
             ((task.ed_flags & ED_FLAG_CANDIDATE) != 0 && (in(i) == in(i + 1) || attrs.has_predicate() || active == 0)))
             return fail(error, "invalid child shape or argument span");
         const auto offset = element<uint64_t>(next.image, def.off_sub_task_offsets, i);
-        const uint64_t output_bytes = CHIP_ALIGN_UP(static_cast<uint64_t>(task.total_output_size), CHIP_ALIGN_SIZE);
-        if (offset != required_heap || required_heap > def.required_heap ||
-            output_bytes > def.required_heap - required_heap)
+        const uint64_t output_bytes = static_cast<uint64_t>(task.total_output_size);
+        if (offset % CHIP_ALIGN_SIZE != 0 || offset > def.required_heap || output_bytes > def.required_heap - offset)
             return fail(error, "invalid child heap extent");
-        required_heap += output_bytes;
         auto &child = next.children[i];
         child.predicate_offset = SCHEDULER_NATIVE_NO_PREDICATE;
         child.execution_prefix = next.execution_count;
@@ -239,7 +237,6 @@ bool native_graph_plan_definition(
                 return fail(error, "invalid child predicate");
         }
     }
-    if (required_heap != def.required_heap) return fail(error, "incomplete child heap coverage");
     if (next.args_bytes > def.execution_storage_bytes) next.resident_supported = false;
     if (error != nullptr) error->clear();
     *out = std::move(next);

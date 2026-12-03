@@ -1226,8 +1226,10 @@ inline __aicore__ bool percounter_calendar_execute_range(
                     credited = true;
                 }
             };
+            const bool observe_cache = (flags & CALENDAR_EXEC_OBSERVE_CACHE) != 0;
             if (!percounter_run_task(
-                    cfg, call, extra, entry, sample, measurement, profile_tasks, inputs_ordered, on_return
+                    cfg, call, extra, entry, sample, measurement, profile_tasks, inputs_ordered, observe_cache,
+                    on_return
                 ))
                 return false;
             // Rows that defer publication keep their EXIT poll after timing and PMU collection.

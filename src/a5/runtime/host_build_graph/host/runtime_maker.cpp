@@ -76,6 +76,7 @@
 #include "scheduler/scheduler_graph.h"
 #include "scheduler/scheduler_args_dump.h"
 #include "scheduler/scheduler_types.h"
+#include "host_build_graph/host/heap_planner.h"
 #include "host_build_graph/host/host_tensor_access.h"
 #include "host_build_graph/host/retained_prepare_plan.h"
 #include "host_build_graph/host/graph_host_state.h"
@@ -296,20 +297,21 @@ static BindPhaseMark bind_phase_begin() {
     return mark;
 }
 
-static void
-record_bind_phase(HostPhaseKind kind, const BindPhaseMark &mark, const char *attrs = "", uint64_t payload = 0) {
+static void record_bind_phase(
+    HostPhaseKind kind, const BindPhaseMark &mark, const char *attrs = "", uint64_t payload = 0,
+    const BindPhaseMark *end = nullptr
+) {
     const int64_t start_ns = mark.start_ns;
     if (!host_phase_breakdown_enabled()) {
-        host_phase_record_bind(static_cast<uint32_t>(kind), static_cast<uint64_t>(start_ns), attrs, payload);
+        host_phase_record_bind(
+            static_cast<uint32_t>(kind), static_cast<uint64_t>(start_ns), attrs, payload,
+            end == nullptr ? 0 : static_cast<uint64_t>(end->start_ns)
+        );
         return;
     }
-    const BindKernelCounters now = bind_kernel_counters();
-    // Closes both spans at the same instant. The counters have to be read before the
-    // attribute string can be formatted, and the record path takes four early returns
-    // before it would reach a clock of its own, so leaving the end timestamp to it
-    // would let the duration cover work the counts do not. Both ends of the phase now
-    // read counters and then the clock, one call apart.
-    const int64_t end_ns = bind_now_ns();
+    const BindPhaseMark finish = end == nullptr ? bind_phase_begin() : *end;
+    const BindKernelCounters &now = finish.counters;
+    const int64_t end_ns = finish.start_ns;
     auto since = [](uint64_t current, uint64_t mark) {
         return current >= mark ? current - mark : 0;
     };
@@ -706,7 +708,7 @@ void release_scheduler_state(Runtime *runtime) {
 bool create_scheduler_state(
     Runtime *runtime, const HostApi *api, SharedMemoryHandle &host_sm_handle, int32_t total_tasks,
     uint64_t task_window_size, const GraphCalendarHints &calendar_hints,
-    const sm_layout::SegmentOffsets &device_segments, void *uploaded_sm
+    const sm_layout::SegmentOffsets &device_segments, void *uploaded_sm, const std::vector<uint8_t> &task_observe_cache
 ) {
     release_scheduler_state(runtime);
     if (total_tasks < 0 || task_window_size == 0 || static_cast<uint64_t>(total_tasks) > task_window_size) {
@@ -832,12 +834,13 @@ bool create_scheduler_state(
     if (classified + inline_completed_task_refs.size() != static_cast<uint64_t>(total_tasks)) return false;
     return simpler::percounter::publish_calendar_state(
         runtime, api, host_sm_handle, total_tasks, task_metadata, inline_completed_task_refs, calendar_hints,
-        device_segments, uploaded_sm
+        device_segments, uploaded_sm, task_observe_cache
     );
 }
 
 struct HostPreparePlan : RetainedHostPrepareState {
     GraphCalendarHints calendar_hints;
+    std::vector<uint8_t> task_observe_cache;
 };
 
 int32_t commit_host_plan(Runtime *runtime, const HostApi *api, HostPreparePlan &plan) {
@@ -926,7 +929,8 @@ int32_t commit_host_plan(Runtime *runtime, const HostApi *api, HostPreparePlan &
     );
     always_assert(compacted == image_bytes);
     if (!create_scheduler_state(
-            runtime, api, host_sm_handle, total_tasks, task_capacity, plan.calendar_hints, device_segments, upload_base
+            runtime, api, host_sm_handle, total_tasks, task_capacity, plan.calendar_hints, device_segments, upload_base,
+            plan.task_observe_cache
         ))
         return PTO_RUNTIME_ERR_INTERNAL;
 
@@ -942,7 +946,7 @@ int32_t commit_host_plan(Runtime *runtime, const HostApi *api, HostPreparePlan &
 
 int32_t run_host_orchestration(
     Runtime *runtime, const HostApi *api, HostTensorAccessor &tensor_access, uint64_t sm_size, uint64_t task_capacity,
-    void *host_orch_func_ptr, const ChipTaskArgs &orch_l2, HostPreparePlan &plan
+    uint64_t heap_capacity, void *host_orch_func_ptr, const ChipTaskArgs &orch_l2, HostPreparePlan &plan
 ) {
     // The dep_gen graph belongs to the orchestration that is about to run.
     dep_gen_host_graph_begin_capture();
@@ -1118,16 +1122,8 @@ int32_t run_host_orchestration(
     }
 
     const int32_t total_tasks = orchestrator.task_allocator.active_count();
-    {
-        char attrs[kBindAttrsCapacity];
-        snprintf(
-            attrs, sizeof(attrs), "tasks=%" PRId32 " heap_used=%" PRIu64 " sm_mirror=%" PRIu64, total_tasks,
-            orchestrator.task_allocator.heap_used_bytes(), sm_size
-        );
-        record_bind_phase(HostPhaseKind::BindHostOrch, orch_phase, attrs);
-    }
-    // After the span closes: the reduction walks a few hundred records and emits
-    // five markers, which must not be charged to the bind it measures.
+    // The heap attributes describe the finished plan. The span ends before Graph Definition binding.
+    const BindPhaseMark orch_done = bind_phase_begin();
 
     // total_tasks sizes the bounded per-segment H2D copies below; a value outside
     // [0, task_capacity] would make those copies read/write out of bounds.
@@ -1138,6 +1134,23 @@ int32_t run_host_orchestration(
 
     if (!bind_graph_definitions(runtime, api, *graph_state, total_tasks, plan.calendar_hints)) {
         return PTO_RUNTIME_ERR_INTERNAL;
+    }
+
+    simpler::hbg::HeapPlanStats heap_stats;
+    if (!simpler::hbg::plan_and_rewrite_host_heap(
+            orchestrator, total_tasks, {heap_capacity, /*respect_early_dispatch=*/false}, &heap_stats
+        )) {
+        LOG_ERROR("host-orch: failed to plan the tensor heap");
+        return PTO_RUNTIME_ERR_INTERNAL;
+    }
+    {
+        char attrs[kBindAttrsCapacity];
+        snprintf(
+            attrs, sizeof(attrs),
+            "tasks=%" PRId32 " heap_raw=%" PRIu64 " heap_planned=%" PRIu64 " war_edges=%" PRIu32 " sm_mirror=%" PRIu64,
+            total_tasks, heap_stats.raw_heap_bytes, heap_stats.planned_heap_bytes, heap_stats.war_edges_added, sm_size
+        );
+        record_bind_phase(HostPhaseKind::BindHostOrch, orch_phase, attrs, 0, &orch_done);
     }
 
     host_phase_trace_note_submitted(static_cast<uint64_t>(total_tasks));
@@ -1186,16 +1199,20 @@ int32_t run_host_orchestration(
     // stays inside the region even when its width exceeds the bytes that buffer
     // asked for.
     const uint64_t heap_bytes = CHIP_ALIGN_UP(
-        std::max<uint64_t>(orchestrator.task_allocator.heap_used_bytes(), CHIP_ALIGN_SIZE),
-        DeviceArena::kDefaultBaseAlign
+        std::max<uint64_t>(heap_stats.planned_heap_bytes, CHIP_ALIGN_SIZE), DeviceArena::kDefaultBaseAlign
     );
     plan.host_sm = host_sm;
     plan.sm_size = sm_size;
     plan.task_capacity = task_capacity;
     plan.heap_bytes = heap_bytes;
+    plan.task_observe_cache = std::move(heap_stats.task_observe_cache);
     plan.image_bytes = image_bytes;
     plan.total_tasks = total_tasks;
     plan.bind_usage = bind_usage;
+    LOG_INFO(
+        "host-orch: submitted %d tasks on host heap_raw=%" PRIu64 " heap_planned=%" PRIu64 " war_edges=%" PRIu32,
+        total_tasks, heap_stats.raw_heap_bytes, heap_stats.planned_heap_bytes, heap_stats.war_edges_added
+    );
     return total_tasks;
 }
 
@@ -1601,7 +1618,7 @@ extern "C" int bind_callable_to_runtime_impl(
         ChipTaskArgs orch_l2;
         orch_l2.create_from_entry_storage(runtime->get_orch_args());
         int32_t total_tasks = run_host_orchestration(
-            runtime, api, tensor_access, sm_size, task_capacity, host_orch_func_ptr, orch_l2, *plan
+            runtime, api, tensor_access, sm_size, task_capacity, heap_capacity, host_orch_func_ptr, orch_l2, *plan
         );
         const BindPhaseMark view_close_phase = bind_phase_begin();
         tensor_access.close();
@@ -1611,7 +1628,6 @@ extern "C" int bind_callable_to_runtime_impl(
             return total_tasks;
         }
         runtime->dev.host_total_tasks = total_tasks;
-        LOG_INFO("host-orch: submitted %d tasks on host", total_tasks);
     }
 
     if (plan->heap_bytes > heap_capacity) {

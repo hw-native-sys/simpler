@@ -1154,6 +1154,31 @@ TEST(CalendarPhases, KeepsGraphBodyShapesAndOwnsDependenciesAfterMove) {
     EXPECT_EQ(phase.tasks[2].fanin_ids[0], 1);
 }
 
+TEST(CalendarPhases, ObservesReusedParametersOnlyInTheInvocationThatBindsThem) {
+    HostGraphTemplate body;
+    BodyTaskShape shapes[] = {{2, false, false, 1, 1}, {2, false, false, 1, 1}, {2, false, false, 1, 1}};
+    shapes[0].observe_cache = true;
+    shapes[1].reads_parameter = true;
+    const int32_t offsets[] = {0, 0, 0, 0};
+    ASSERT_EQ(build_graph_template(shapes, 3, offsets, nullptr, 0, 6, &body).status, TemplateStatus::OK);
+
+    std::vector<TaskInput> outer(2);
+    outer[0].graph_invocation = 0;
+    outer[1].graph_invocation = 1;
+    outer[1].observe_cache = true;
+    const GraphInvocationInput invocations[] = {{0, 0}, {1, 0}};
+    std::vector<CalendarPhase> phases;
+    ASSERT_TRUE(plan_calendar_phases(outer, {&body, 1, invocations, 2}, &phases));
+    ASSERT_EQ(phases.size(), 2U);
+    for (const auto &phase : phases) {
+        ASSERT_EQ(phase.tasks.size(), 3U);
+        EXPECT_TRUE(phase.tasks[0].observe_cache);
+        EXPECT_FALSE(phase.tasks[2].observe_cache);
+    }
+    EXPECT_FALSE(phases[0].tasks[1].observe_cache);
+    EXPECT_TRUE(phases[1].tasks[1].observe_cache);
+}
+
 TEST(CalendarPhases, ReportsInvalidWorkerTopology) {
     HostGraphTemplate body;
     const BodyTaskShape shape{1, false, false, 1, 1};

@@ -187,7 +187,8 @@ inline bool publish_calendar_state(
     Runtime *runtime, const HostApi *api, SharedMemoryHandle &host_sm_handle, int32_t total_tasks,
     const std::vector<SchedulerTaskMetadata> &task_metadata, const std::vector<int64_t> &inline_completed_task_ids,
     const std::map<int32_t, simpler::hbg::GraphCalendarHint> &calendar_hints,
-    const sm_layout::SegmentOffsets &device_segments, const void *uploaded_sm
+    const sm_layout::SegmentOffsets &device_segments, const void *uploaded_sm,
+    const std::vector<uint8_t> &task_observe_cache = {}
 ) {
     if (total_tasks < 0) return false;
     const bool enable_peer_hints = std::strcmp(get_platform(), "a5") == 0;
@@ -233,6 +234,7 @@ inline bool publish_calendar_state(
         ChipTaskSlotState &slot = host_sm_handle.header->tasks.get_slot_state_by_task_id(task_id);
         TaskInput &input = inputs[t];
         input.inline_completed = inline_completed[t];
+        input.observe_cache = t < task_observe_cache.size() && task_observe_cache[t] != 0;
         if (input.graph_invocation >= 0) {
             const HostGraphTemplate &tmpl =
                 graph.templates[graph.invocations[static_cast<size_t>(input.graph_invocation)].template_index];
@@ -370,6 +372,8 @@ inline bool publish_calendar_state(
                         }
                     );
                 }
+                // The same Definition can bind a reused or fresh parameter.
+                key.push_back(inputs[invocation.shell_task_id].observe_cache);
             }
             auto &event = calendar_events[n];
             event.kind = static_cast<CalendarKeyKind>(key.front());

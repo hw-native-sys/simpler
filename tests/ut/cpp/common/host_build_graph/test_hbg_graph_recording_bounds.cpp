@@ -251,6 +251,45 @@ TEST_F(HbgGraphRecordingBoundsTest, ABoundaryOfNoTensorsRecordsAndPublishes) {
     EXPECT_EQ(definition->task_count, 1u);
 }
 
+TEST_F(HbgGraphRecordingBoundsTest, PublishesTheHeapObservationFlagsInTheDefinition) {
+    orch.begin_scope();
+    GraphTaskArgs boundary;
+    const auto graph = orch.graph_begin(0x20E50A12, boundary);
+    ASSERT_TRUE(graph.recording);
+    ASSERT_TRUE(orch.graph_prepare(graph.recording_handle, boundary));
+
+    uint32_t shape[] = {16};
+    const TensorCreateInfo output(shape, 1, DataType::UINT32);
+    MixedKernels kernel{};
+    kernel.aiv0_kernel_id = 0;
+    CoreTaskArgs first_args;
+    first_args.add_output(output);
+    const auto first = orch.submit_task(kernel, first_args);
+    ASSERT_TRUE(first.task_id().is_valid());
+
+    CoreTaskArgs middle_args;
+    middle_args.add_input(first.get_ref(0));
+    middle_args.add_output(output);
+    const auto middle = orch.submit_task(kernel, middle_args);
+    ASSERT_TRUE(middle.task_id().is_valid());
+
+    CoreTaskArgs last_args;
+    last_args.add_input(middle.get_ref(0));
+    last_args.add_output(output);
+    ASSERT_TRUE(orch.submit_task(kernel, last_args).task_id().is_valid());
+    ASSERT_TRUE(orch.graph_end());
+
+    const auto images = graph_host_definitions(*graph_state);
+    ASSERT_EQ(images.size(), 1U);
+    const auto *base = definition_staging.data() + images.front().object_offset + sizeof(GraphImageHeader);
+    const auto &definition = *reinterpret_cast<const Graph *>(base);
+    ASSERT_EQ(definition.task_count, 3U);
+    const auto *tasks = reinterpret_cast<const SubTaskDefinition *>(base + definition.off_sub_tasks);
+    EXPECT_EQ(tasks[0].heap_flags, 0U);
+    EXPECT_EQ(tasks[1].heap_flags, 0U);
+    EXPECT_EQ(tasks[2].heap_flags, GRAPH_SUBTASK_OBSERVE_CACHE);
+}
+
 // A manual-scope producer has no tensor-map output edge. The Graph shell must
 // preserve its explicit predecessor on the first recording, an in-flight reuse,
 // and a published cache hit. Those invocation edges never enter the Definition.

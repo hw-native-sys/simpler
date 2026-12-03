@@ -125,11 +125,16 @@ enum : uint16_t {
     CALENDAR_EXEC_SPMD_WAIT = 1 << 11,
     CALENDAR_EXEC_SPMD_SEND = 1 << 12,
     CALENDAR_EXEC_PACED_WAIT = 1 << 13,
+    CALENDAR_EXEC_OBSERVE_CACHE = 1 << 15,
 };
 
 inline constexpr uint32_t CALENDAR_TASK_TIMING_SHIFT = 10;
 inline constexpr uint16_t CALENDAR_TASK_TIMING_MASK = 0x1f;
 static_assert(NUM_TASK_TIMING_SLOTS <= CALENDAR_TASK_TIMING_MASK);
+static_assert(
+    (CALENDAR_EXEC_OBSERVE_CACHE & (CALENDAR_TASK_TIMING_MASK << CALENDAR_TASK_TIMING_SHIFT)) == 0,
+    "CALENDAR_EXEC_OBSERVE_CACHE must not collide with CALENDAR_TASK_TIMING bits"
+);
 
 inline constexpr uint16_t calendar_task_timing_flag(int32_t slot) {
     return static_cast<uint16_t>((slot + 1) << CALENDAR_TASK_TIMING_SHIFT);
