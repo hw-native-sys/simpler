@@ -11,9 +11,11 @@
 from __future__ import annotations
 
 import ctypes
+import os
 import struct
 import threading
 import time
+from collections import deque
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from enum import Enum, IntEnum
@@ -611,7 +613,10 @@ class _BoundSpscQueue:
         self._output_active: _SpscQueueMessage | None = None
         self._desc_fields = bytearray(24)
         self._desc_seq = bytearray(8)
+        self._desc_full = bytearray(_SPSC_QUEUE_DESCRIPTOR_BYTES)
         self._desc_read = bytearray(_SPSC_QUEUE_DESCRIPTOR_BYTES)
+        self._fast_path = os.environ.get("SIMPLER_SPSC_FAST_PATH") == "1"
+        self._in_slot_meta: deque[tuple[int, int]] = deque()
         self.input = _SpscQueueInitiatorInput(self)
         self.output = _SpscQueueInitiatorOutput(self)
 
@@ -685,11 +690,8 @@ class _BoundSpscQueue:
             self._state = _SpscQueueState.POISONED_REMOTE
             raise RuntimeError("SPSC queue remote abort observed")
 
-    def _refresh_counter(self, offset: int, local_value: int) -> int:
-        result = self._signal_test(offset, local_value, WaitCmp.NE)
-        if not result.matched:
-            return local_value
-        observed = int(result.observed) & 0xFFFF_FFFF
+    def _reconstruct_counter(self, observed_raw: int, local_value: int) -> int:
+        observed = int(observed_raw) & 0xFFFF_FFFF
         local_low = local_value & 0xFFFF_FFFF
         delta = ctypes.c_int32((observed - local_low) & 0xFFFF_FFFF).value
         if delta < 0 or delta > int(self._layout.depth):
@@ -698,26 +700,35 @@ class _BoundSpscQueue:
             raise error
         return local_value + delta
 
+    def _refresh_counter(self, offset: int, local_value: int) -> int:
+        result = self._signal_test(offset, local_value, WaitCmp.NE)
+        if not result.matched:
+            return local_value
+        return self._reconstruct_counter(result.observed, local_value)
+
     def _wait_remaining_seconds(self, deadline_ns: int) -> float:
         remaining_ns = int(deadline_ns) - time.monotonic_ns()
         if remaining_ns <= 0:
             return 0.0
         return remaining_ns / 1_000_000_000
 
-    def _wait_progress(self, offset: int, local_value: int, deadline_ns: int) -> None:
-        self._sample_peer_abort()
+    def _wait_progress(self, offset: int, local_value: int, deadline_ns: int) -> int:
+        if not self._fast_path:
+            self._sample_peer_abort()
         remaining = self._wait_remaining_seconds(deadline_ns)
         if remaining <= 0:
             self._sample_peer_abort()
             raise TimeoutError("SPSC queue operation timed out")
         try:
-            self._run_primitive(
+            observed = self._run_primitive(
                 lambda: self._instance.counter(offset).wait(_counter_low32(local_value), WaitCmp.NE, remaining)
             )
         except TimeoutError:
             self._sample_peer_abort()
             raise TimeoutError("SPSC queue operation timed out") from None
-        self._sample_peer_abort()
+        if not self._fast_path:
+            self._sample_peer_abort()
+        return int(observed)
 
     def _blocking_deadline(self, timeout: float) -> int:
         if timeout is None or float(timeout) <= 0:
@@ -727,6 +738,10 @@ class _BoundSpscQueue:
     def _write_descriptor(
         self, offset: int, seq: int, opcode: SpscQueueOpcode, payload_offset: int, nbytes: int
     ) -> None:
+        if self._fast_path:
+            self._desc_full[:] = struct.pack("<QQQQ", int(seq), int(opcode), int(payload_offset), int(nbytes))
+            self._run_primitive(self._instance.payload_write, offset, self._desc_full, _SPSC_QUEUE_DESCRIPTOR_BYTES)
+            return
         self._desc_fields[:] = _DESCRIPTOR_FIELDS_STRUCT.pack(int(opcode), int(payload_offset), int(nbytes))
         self._desc_seq[:] = struct.pack("<Q", int(seq))
         self._run_primitive(self._instance.payload_write, offset + 8, self._desc_fields, 24)
@@ -771,17 +786,22 @@ class _BoundSpscQueue:
     def _replay_released_input_descriptors(self, old_head: int, new_head: int) -> None:
         cursor = old_head
         while cursor < new_head:
-            slot_index = cursor & (self._layout.depth - 1)
-            slot_offset = self._layout.input_desc_offset + slot_index * _SPSC_QUEUE_DESCRIPTOR_BYTES
-            message = self._read_descriptor(slot_offset)
-            if message.seq != cursor + 1:
-                error = RuntimeError("SPSC queue input release replay seq mismatch")
-                self._poison_local(error)
-                raise error
+            if self._fast_path:
+                payload_offset, payload_nbytes = self._in_slot_meta.popleft()
+            else:
+                slot_index = cursor & (self._layout.depth - 1)
+                slot_offset = self._layout.input_desc_offset + slot_index * _SPSC_QUEUE_DESCRIPTOR_BYTES
+                message = self._read_descriptor(slot_offset)
+                if message.seq != cursor + 1:
+                    error = RuntimeError("SPSC queue input release replay seq mismatch")
+                    self._poison_local(error)
+                    raise error
+                payload_offset = message.payload_offset
+                payload_nbytes = message.payload_nbytes
             self._input_payload_head = self._advance_payload_head(
                 self._input_payload_head,
-                message.payload_offset,
-                message.payload_nbytes,
+                payload_offset,
+                payload_nbytes,
                 self._layout.input_arena_offset,
                 self._layout.input_arena_bytes,
             )
@@ -834,36 +854,50 @@ class _SpscQueueInitiatorInput:
                 raise RuntimeError("SPSC queue input is stopped")
             self._queue._wait_progress(self._queue._layout.input_desc_head_offset, self._queue._input_head, deadline_ns)
 
-    def _try_enqueue(self, buffer_or_none: object, nbytes: int, opcode: SpscQueueOpcode) -> bool:
-        queue = self._queue
-        nbytes = int(nbytes)
+    def _validate_enqueue_args(self, buffer_or_none: object, nbytes: int, opcode: SpscQueueOpcode) -> SpscQueueOpcode:
         if nbytes < 0:
             raise ValueError("SPSC queue nbytes must be non-negative")
         try:
-            opcode = SpscQueueOpcode(opcode)
+            validated_opcode = SpscQueueOpcode(opcode)
         except ValueError as exc:
             raise ValueError("SPSC queue input opcode must be DATA or STOP") from exc
-        if opcode not in (SpscQueueOpcode.DATA, SpscQueueOpcode.STOP):
+        if validated_opcode not in (SpscQueueOpcode.DATA, SpscQueueOpcode.STOP):
             raise ValueError("SPSC queue input opcode must be DATA or STOP")
-        if opcode is SpscQueueOpcode.STOP and nbytes != 0:
+        if validated_opcode is SpscQueueOpcode.STOP and nbytes != 0:
             raise ValueError("SPSC queue STOP must be zero-byte")
         if nbytes == 0:
             if buffer_or_none is not None:
                 raise ValueError("SPSC queue zero-byte enqueue requires buffer_or_none == None")
         elif buffer_or_none is None:
             raise ValueError("SPSC queue nonzero enqueue requires a host buffer")
-        queue._ensure_usable()
-        if nbytes > int(queue._layout.input_arena_bytes):
-            return False
-        if queue._input_stop_published:
-            return False
-        queue._sample_peer_abort()
-        if nbytes != 0:
-            self._require_enqueue_source(buffer_or_none, nbytes)
+        return validated_opcode
+
+    def _refresh_input_head_if_needed(self, nbytes: int) -> None:
+        queue = self._queue
+        need_refresh = not queue._fast_path
+        if not need_refresh:
+            ring_full = queue._input_tail - queue._input_head >= queue._layout.depth
+            arena_full = nbytes != 0 and queue._reserve_input_payload(nbytes, queue._input_payload_tail) is None
+            need_refresh = ring_full or arena_full
+        if not need_refresh:
+            return
         old_head = queue._input_head
         queue._input_head = queue._refresh_counter(queue._layout.input_desc_head_offset, queue._input_head)
         if queue._input_head != old_head:
             queue._replay_released_input_descriptors(old_head, queue._input_head)
+
+    def _try_enqueue(self, buffer_or_none: object, nbytes: int, opcode: SpscQueueOpcode) -> bool:
+        queue = self._queue
+        nbytes = int(nbytes)
+        opcode = self._validate_enqueue_args(buffer_or_none, nbytes, opcode)
+        queue._ensure_usable()
+        if nbytes > int(queue._layout.input_arena_bytes) or queue._input_stop_published:
+            return False
+        if not queue._fast_path:
+            queue._sample_peer_abort()
+        if nbytes != 0:
+            self._require_enqueue_source(buffer_or_none, nbytes)
+        self._refresh_input_head_if_needed(nbytes)
         if queue._input_tail - queue._input_head >= queue._layout.depth:
             return False
         payload_offset = 0
@@ -877,6 +911,8 @@ class _SpscQueueInitiatorInput:
         seq = queue._input_tail + 1
         slot_index = queue._input_tail & (queue._layout.depth - 1)
         slot_offset = queue._layout.input_desc_offset + slot_index * _SPSC_QUEUE_DESCRIPTOR_BYTES
+        if queue._fast_path:
+            queue._in_slot_meta.append((payload_offset, nbytes))
         queue._write_descriptor(slot_offset, seq, opcode, payload_offset, nbytes)
         queue._input_tail += 1
         queue._input_payload_tail = next_payload_tail + nbytes
@@ -905,15 +941,8 @@ class _SpscQueueInitiatorOutput:
     def __init__(self, queue: _BoundSpscQueue) -> None:
         self._queue = queue
 
-    def try_peek(self) -> _SpscQueueMessage | None:
+    def _acquire_output_at_head(self) -> _SpscQueueMessage:
         queue = self._queue
-        queue._ensure_usable()
-        queue._sample_peer_abort()
-        if queue._output_active is not None:
-            return queue._output_active
-        queue._output_tail = queue._refresh_counter(queue._layout.output_desc_tail_offset, queue._output_tail)
-        if queue._output_tail == queue._output_head:
-            return None
         slot_index = queue._output_head & (queue._layout.depth - 1)
         slot_offset = queue._layout.output_desc_offset + slot_index * _SPSC_QUEUE_DESCRIPTOR_BYTES
         message = queue._read_descriptor(slot_offset)
@@ -954,9 +983,30 @@ class _SpscQueueInitiatorOutput:
         queue._output_active = owned
         return owned
 
+    def try_peek(self) -> _SpscQueueMessage | None:
+        queue = self._queue
+        queue._ensure_usable()
+        if not queue._fast_path:
+            queue._sample_peer_abort()
+        if queue._output_active is not None:
+            return queue._output_active
+        if queue._output_tail == queue._output_head or not queue._fast_path:
+            queue._output_tail = queue._refresh_counter(queue._layout.output_desc_tail_offset, queue._output_tail)
+        if queue._output_tail == queue._output_head:
+            return None
+        return self._acquire_output_at_head()
+
     def peek(self, timeout: float) -> _SpscQueueMessage:
         queue = self._queue
         deadline_ns = queue._blocking_deadline(timeout)
+        if queue._fast_path:
+            queue._ensure_usable()
+            if queue._output_active is not None:
+                return queue._output_active
+            if queue._output_tail == queue._output_head:
+                observed = queue._wait_progress(queue._layout.output_desc_tail_offset, queue._output_tail, deadline_ns)
+                queue._output_tail = queue._reconstruct_counter(observed, queue._output_tail)
+            return self._acquire_output_at_head()
         while True:
             message = self.try_peek()
             if message is not None:

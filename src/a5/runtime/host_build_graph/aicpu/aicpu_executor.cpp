@@ -262,7 +262,9 @@ int32_t AicpuExecutor::init(Runtime *runtime) {
     }
 
     // The leader publishes START in SoC SRAM after topology, dependency counters and diagnostics are ready.
-    if (!init_failed_.load(std::memory_order_acquire)) {
+    // In resident L3-L2 MQ mode, AICores stay parked at the admission gate until L3 enqueues each step.
+    if (!init_failed_.load(std::memory_order_acquire) &&
+        !simpler::percounter::percounter_resident_mq_enabled(runtime)) {
         publish_partition(runtime, tidx, nthreads);
     }
 
