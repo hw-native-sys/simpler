@@ -37,6 +37,7 @@
 #include "calendar_args_dump.h"
 #include "calendar_cache.h"
 #include "calendar_image.h"
+#include "calendar_cluster_arguments.h"
 #include "graph_template.h"
 #include "region_plan.h"
 #include "profiling.h"
@@ -197,6 +198,7 @@ inline bool publish_calendar_state(
         inline_completed[static_cast<size_t>(id)] = true;
 
     std::vector<TaskInput> inputs(task_count);
+    std::vector<uint8_t> relocatable_tensor_counts(task_count);
     GraphInputs graph{};
     int64_t graph_failed_task = -1;
     const TemplateResult graph_status = gather_graph_inputs(
@@ -228,6 +230,8 @@ inline bool publish_calendar_state(
     // no list carries.
     uint64_t block_total = graph.body_blocks;
     uint64_t defer_rows = 0;
+    const auto address_space = std::strcmp(get_platform(), "a5sim") == 0 ? SchedulerCallableAddressSpace::HOST :
+                                                                           SchedulerCallableAddressSpace::DEVICE;
     for (size_t t = 0; t < task_count; ++t) {
         const int64_t task_id = static_cast<int64_t>(t);
         ChipTaskSlotState &slot = host_sm_handle.header->tasks.get_slot_state_by_task_id(task_id);
@@ -249,6 +253,21 @@ inline bool publish_calendar_state(
                 return false;
             }
             input.active_mask = slot.active_mask.raw();
+            if (address_space == SchedulerCallableAddressSpace::DEVICE) {
+                const int32_t tensors = slot.to_payload().tensor_count;
+                const int32_t scalars = slot.to_payload().scalar_count;
+                bool relocatable = candidate_for_cluster_arguments(
+                    input.active_mask, slot.logical_block_num, input.has_predicate, tensors, scalars
+                );
+                for (uint32_t role = 0; role < PLATFORM_CORES_PER_BLOCKDIM; ++role) {
+                    if ((input.active_mask & (1U << role)) == 0) continue;
+                    const auto *proof = runtime->get_function_input_cache_proof(task_metadata[t].kernel_ids[role]);
+                    const uint8_t core = role == 0 ? CORE_INPUT_CACHE_AIC : CORE_INPUT_CACHE_AIV;
+                    relocatable = relocatable && proof != nullptr &&
+                                  core_allows_argument_relocation(*proof, core, tensors, scalars);
+                }
+                if (relocatable) relocatable_tensor_counts[t] = static_cast<uint8_t>(tensors);
+            }
             if (input.active_mask != 0) input.timing_slot = slot.task_attrs.timing_slot();
             input.block_num = slot.logical_block_num;
             input.is_mix = placement == TaskPlacement::MIX;
@@ -430,8 +449,16 @@ inline bool publish_calendar_state(
         LOG_ERROR("A5 HBG calendar: state layout overflow");
         return false;
     }
+    const size_t ordinary_size = calendar.bytes.size();
+    ClusterArgumentsPlan cluster_arguments(calendar);
+    if (uploaded_sm != nullptr && range_inputs.size() == 1 && graph_plan.invocation_count == 0 && !api->pmu_enabled() &&
+        dump_level == DumpArgsLevel::OFF)
+        cluster_arguments.prepare(relocatable_tensor_counts, cluster_count);
     constexpr uint64_t alignment = 128;
-    if (layout.total_size > SIZE_MAX - alignment - calendar.bytes.size()) return false;
+    if (layout.total_size > SIZE_MAX - alignment - calendar.bytes.size()) {
+        cluster_arguments.restore();
+        if (layout.total_size > SIZE_MAX - alignment - calendar.bytes.size()) return false;
+    }
     const uint64_t calendar_offset = (layout.total_size + alignment - 1) & ~(alignment - 1);
     const uint64_t calendar_end = calendar_offset + calendar.bytes.size();
     uint64_t allocation_size = calendar_end;
@@ -445,14 +472,33 @@ inline bool publish_calendar_state(
     const auto calendar_header = calendar.load<CalendarRangeHeader>(0);
     void *device_state = nullptr;
     void *host_base = nullptr;
-    if (api->acquire_scheduler_state_storage(
-            static_cast<size_t>(allocation_size), alignof(PercounterControl), &device_state, &host_base
-        ) != 0 ||
-        device_state == nullptr || host_base == nullptr) {
-        LOG_ERROR("A5 HBG calendar: failed to obtain %" PRIu64 " scheduler state bytes", layout.total_size);
-        return false;
+    const auto acquire = [&] {
+        device_state = nullptr;
+        host_base = nullptr;
+        return api->acquire_scheduler_state_storage(
+                   static_cast<size_t>(allocation_size), alignof(PercounterControl), &device_state, &host_base
+               ) == 0 &&
+               device_state != nullptr && host_base != nullptr;
+    };
+    if (!acquire()) {
+        // Cluster replicas are optional. Retry once at the ordinary size before rejecting this submission.
+        const bool retry = calendar.bytes.size() != ordinary_size;
+        if (retry) {
+            cluster_arguments.restore();
+            allocation_size = calendar_offset + ordinary_size;
+        }
+        if (!retry || !acquire()) {
+            LOG_ERROR("A5 calendar: failed to obtain %" PRIu64 " scheduler state bytes", allocation_size);
+            return false;
+        }
     }
     const uint64_t device_base = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(device_state));
+
+    if (cluster_arguments.restore_if_overlapping(
+            uploaded_sm, device_segments, reinterpret_cast<uint64_t>(runtime->get_gm_sm_ptr()),
+            runtime->dev.sm_image_bytes, device_base, allocation_size
+        ))
+        allocation_size = calendar_offset + ordinary_size;
 
     SchedulerDoneNotifications notifications{};
     // The last SET slot is a run-wide lifecycle word. Keep it out of the
@@ -482,8 +528,6 @@ inline bool publish_calendar_state(
     }
 
     if (task_count != 0 && uploaded_sm == nullptr) return false;
-    const auto address_space = std::strcmp(get_platform(), "a5sim") == 0 ? SchedulerCallableAddressSpace::HOST :
-                                                                           SchedulerCallableAddressSpace::DEVICE;
     const uint64_t host_image = reinterpret_cast<uint64_t>(uploaded_sm);
     const uint64_t device_image = reinterpret_cast<uint64_t>(runtime->get_gm_sm_ptr());
     const auto image_address = [&](const void *address, uint64_t bytes, uint64_t &device_address) {
@@ -527,6 +571,11 @@ inline bool publish_calendar_state(
             );
             return false;
         }
+        if (tensors != 0) {
+            uint64_t descriptor = 0;
+            if (image_address(payload.tensor_data(), sizeof(*payload.tensor_data()), descriptor))
+                counters[id].arguments_address = calendar_encode_tensor_hint(arguments_address, descriptor);
+        }
     }
 
     if (graph.section_bytes != 0) {
@@ -558,6 +607,7 @@ inline bool publish_calendar_state(
             LOG_ERROR("A5 calendar: failed to bind leased SoC SRAM counters");
             return false;
         }
+        bind_cluster_arguments(calendar, uploaded_sm, device_segments, device_base, calendar_offset);
         if (notifications.owner != nullptr) runtime->retain_pending_resource(std::move(notifications.owner));
         auto *host_calendar = region_at<std::byte>(host_base, calendar_offset);
         std::memcpy(host_calendar, calendar.bytes.data(), calendar.bytes.size());

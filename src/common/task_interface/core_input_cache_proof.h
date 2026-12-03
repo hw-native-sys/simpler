@@ -58,7 +58,37 @@ inline uint64_t core_input_cache_proof_digest(const CoreInputCacheProof &proof, 
     return fnv1a_64_append(hash, proof.ranges, sizeof(proof.ranges));
 }
 
+inline constexpr uint32_t CORE_RELOCATED_ARGS_MAGIC = 0x32504348U;  // HCP2
+inline bool core_allows_argument_relocation(
+    const CoreInputCacheProof &proof, uint8_t role, uint32_t tensor_count, uint32_t scalar_count
+) {
+    if (proof.magic != CORE_RELOCATED_ARGS_MAGIC || (role != CORE_INPUT_CACHE_AIC && role != CORE_INPUT_CACHE_AIV) ||
+        (proof.core_mask & (role << 2)) == 0)
+        return false;
+    const auto *signature = reinterpret_cast<const uint8_t *>(proof.ranges) + (role == CORE_INPUT_CACHE_AIC ? 0 : 2);
+    return tensor_count == signature[0] && scalar_count >= signature[1] && scalar_count <= CORE_MAX_SCALAR_ARGS;
+}
+
 inline bool core_input_cache_proof_matches_text(const CoreInputCacheProof &proof, const void *text, size_t size) {
+    if (proof.magic == CORE_RELOCATED_ARGS_MAGIC) {
+        const uint8_t valid = proof.core_mask & CORE_INPUT_CACHE_BOTH;
+        const uint8_t reloc = proof.core_mask >> 2;
+        const bool canonical = valid != 0 && reloc != 0 && (reloc & ~valid) == 0 &&
+                               proof.mode == CoreInputCacheMode::NO_CACHED_READS && proof.range_count == 0 &&
+                               proof.min_tensor_count <= CORE_MAX_TENSOR_ARGS && text && size;
+        if (!canonical) return false;
+        const auto *records = reinterpret_cast<const uint8_t *>(proof.ranges);
+        for (uint32_t role = 0; role < 2; ++role) {
+            const uint32_t tensors = records[2 * role];
+            const uint32_t scalars = records[2 * role + 1];
+            if (tensors > proof.min_tensor_count || scalars > CORE_MAX_SCALAR_ARGS ||
+                (((reloc >> role) & 1U) == 0 && (tensors != 0 || scalars != 0)))
+                return false;
+        }
+        for (size_t i = 4; i < sizeof(proof.ranges); ++i)
+            if (records[i]) return false;
+        return proof.digest == core_input_cache_proof_digest(proof, text, size);
+    }
     if (proof.magic != CORE_INPUT_CACHE_PROOF_MAGIC || proof.core_mask == 0 ||
         proof.core_mask > CORE_INPUT_CACHE_BOTH || proof.min_tensor_count > CORE_MAX_TENSOR_ARGS ||
         proof.range_count > CORE_INPUT_CACHE_MAX_RANGES || size == 0 || text == nullptr)

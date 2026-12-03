@@ -64,7 +64,7 @@ struct alignas(128) PercounterCounter {
     uint32_t completion_notify_target;
     uint32_t calendar_defer_bit;
     uint64_t function_addresses[PLATFORM_CORES_PER_BLOCKDIM];
-    uint64_t arguments_address;
+    uint64_t arguments_address;  // Host transfers this binding, including its optional hint, to CalendarDispatch.
     uint64_t predicate_address;
 };
 static_assert(sizeof(PercounterCounter) == 128);

@@ -325,3 +325,30 @@ TEST(CoreInputCacheProof, RegistrationChecksCurrentCodeAndLastChildForEachFuncti
     proofs = chip_callable_input_cache_proofs(chip, 5);
     EXPECT_EQ(proofs[4].mode, CoreInputCacheMode::UNKNOWN);
 }
+
+TEST(CoreArgumentRelocation, RoleSpecificShapeAndDigestAreRequired) {
+    const uint8_t text[] = {0, 240, 97, 64};
+    CoreInputCacheProof proof{};
+    proof.magic = CORE_RELOCATED_ARGS_MAGIC;
+    proof.mode = CoreInputCacheMode::NO_CACHED_READS;
+    proof.min_tensor_count = 3;
+    proof.core_mask = 15;
+    auto *shapes = reinterpret_cast<uint8_t *>(proof.ranges);
+    shapes[0] = 1;
+    shapes[1] = 4;
+    shapes[2] = 3;
+    shapes[3] = 0;
+    proof.digest = core_input_cache_proof_digest(proof, text, sizeof(text));
+    ASSERT_TRUE(core_input_cache_proof_matches_text(proof, text, sizeof(text)));
+    EXPECT_TRUE(core_allows_argument_relocation(proof, CORE_INPUT_CACHE_AIC, 1, 4));
+    EXPECT_FALSE(core_allows_argument_relocation(proof, CORE_INPUT_CACHE_AIC, 1, 3));
+    EXPECT_FALSE(core_allows_argument_relocation(proof, CORE_INPUT_CACHE_AIC, 3, 4));
+    EXPECT_TRUE(core_allows_argument_relocation(proof, CORE_INPUT_CACHE_AIV, 3, 0));
+    EXPECT_FALSE(core_allows_argument_relocation(proof, CORE_INPUT_CACHE_AIV, 1, 4));
+    EXPECT_FALSE(core_allows_argument_relocation(proof, CORE_INPUT_CACHE_BOTH, 3, 4));
+    shapes[1] = 5;
+    EXPECT_FALSE(core_input_cache_proof_matches_text(proof, text, sizeof(text)));
+    shapes[5] = 1;
+    proof.digest = core_input_cache_proof_digest(proof, text, sizeof(text));
+    EXPECT_FALSE(core_input_cache_proof_matches_text(proof, text, sizeof(text)));
+}

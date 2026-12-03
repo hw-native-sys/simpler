@@ -144,9 +144,22 @@ struct alignas(16) CalendarExecutionRow {
     uint16_t flags;
 };
 
+// Static argument vectors are 64-byte aligned. If bit zero is set, bits 1..5
+// encode a nearby immutable Tensor in 128-byte units before the vector.
+// Unmarked Graph pointers only require uint64_t alignment and stay unmodified.
+inline constexpr uint64_t CALENDAR_TENSOR_HINT_MASK = 63;
+inline constexpr uint64_t CALENDAR_TENSOR_HINT_UNIT = 128;
+
+inline constexpr uint64_t calendar_encode_tensor_hint(uint64_t args, uint64_t descriptor) {
+    if ((args & CALENDAR_TENSOR_HINT_MASK) != 0 || descriptor == 0 || descriptor >= args) return args;
+    const uint64_t delta = args - descriptor;
+    if (delta % CALENDAR_TENSOR_HINT_UNIT != 0 || delta > 32 * CALENDAR_TENSOR_HINT_UNIT) return args;
+    return args | ((delta / CALENDAR_TENSOR_HINT_UNIT - 1) << 1) | 1;
+}
+
 struct alignas(32) CalendarDispatch {
     uint64_t kernel_entry;
-    uint64_t args_address;
+    uint64_t args_address;  // A top-level argument binding may carry a descriptor prefetch hint in its low bits.
     uint64_t done_add_cmd;
     uint32_t waits_offset;
     uint32_t extra_offset;

@@ -152,3 +152,71 @@ def test_decoder_hang_uses_remaining_upload_budget(monkeypatch, tmp_path):
     # Allow a loaded CI host to spawn and reap the process. A missed timeout
     # still waits for the full 15-second sleep and fails this assertion.
     assert time.monotonic() - started < 5
+
+
+@pytest.mark.parametrize("tensor_count,scalar_count", [(1, 0), (2, 3), (3, 1), (32, 16)])
+def test_relocation_exact_descriptor_prefix_and_scalar_extent(monkeypatch, tensor_count, scalar_count):
+    program = [f"LD_IO.b64 X1, [X0], #{8 * (tensor_count - 1)}, #0", "LD_IO.b64 X2, [X1], #0, #0"]
+    if scalar_count:
+        program.append(f"LD_IO.b64 X3, [X0], #{8 * (tensor_count + scalar_count - 1)}, #0")
+    program += ["MOVI X0, #0", "RET"]
+    footer = _package(monkeypatch, program)
+    assert footer[:4] == b"HCP2"
+    assert footer[7] == 2 | (2 << 2)
+    assert tuple(footer[16:20]) == (0, 0, tensor_count, scalar_count)
+    assert not any(footer[20:])
+
+
+@pytest.mark.parametrize(
+    "operation",
+    [
+        "CMP.EQ.s64 X1, X2",
+        "SUB.s64 X3, X1, X0",
+        "ST_DEV.b64 X1, [X2], #0",
+        "ST_DEV.b64 X2, [X1], #0",
+        "LD_IO.b32 X3, [X0], #0, #0",
+        "LD_IO.b64 X3, [X1], #48, #0",
+        "MOV CONDITION_FLAG, X1",
+        "MOV_UB_TO_OUT_ALIGN_V2 [X1], [X2], X3, X4",
+        "CALLR X1",
+    ],
+)
+def test_relocation_identity_mutation_and_escape_fall_back(monkeypatch, operation):
+    footer = _package(
+        monkeypatch, ["LD_IO.b64 X1, [X0], #0, #0", "LD_IO.b64 X2, [X1], #0, #0", operation, "MOVI X0, #0", "RET"]
+    )
+    assert not footer or footer[:4] == b"HCP1"
+
+
+def test_relocation_decode_once_preserves_cache_proof_on_timeout(monkeypatch):
+    code = _instructions(["LD_IO.b64 X1, [X0], #0, #0", "LD_IO.b64 X2, [X1], #0, #0", "MOVI X0, #0", "RET"])
+    decoded = []
+
+    def decode(tool, text, flags, *, deadline):
+        decoded.append(flags)
+        return code
+
+    def timeout(*args):
+        raise TimeoutError
+
+    monkeypatch.setenv("ASCEND_HOME_PATH", "cann")
+    monkeypatch.setattr(proof, "_decode", decode)
+    monkeypatch.setattr(proof, "_relocated_args_proof", timeout)
+    result = proof.annotate_a5_hbg_text(bytes(16), "aic")
+    assert decoded == [proof._ELF_FLAGS["aic"]]
+    assert result[16:20] == b"HCP1"
+
+
+def test_relocation_each_family_has_its_own_descriptor_prefix(monkeypatch):
+    monkeypatch.setenv("ASCEND_HOME_PATH", "cann")
+
+    def decode(tool, text, flags, *, deadline):
+        last_slot = 0 if flags == proof._ELF_FLAGS["aic"] else 2
+        return _instructions(
+            [f"LD_IO.b64 X1, [X0], #{8 * last_slot}, #0", "LD_IO.b64 X2, [X1], #0, #0", "MOVI X0, #0", "RET"]
+        )
+
+    monkeypatch.setattr(proof, "_decode", decode)
+    out = proof.annotate_a5_hbg_text(bytes(16))
+    assert out[-40:-36] == b"HCP2" and out[-33] == 15
+    assert tuple(out[-24:-20]) == (1, 0, 3, 0)

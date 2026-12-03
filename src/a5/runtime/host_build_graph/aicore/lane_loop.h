@@ -289,13 +289,24 @@ inline __aicore__ bool percounter_prepare_kernel_call(
     ProfileScope scope(cfg.scalar, ProfilePhase::BindContext, entry);
     const __gm__ volatile CalendarDispatch &binding = dispatch;
     const uint64_t function = binding.kernel_entry;
-    auto *payload = reinterpret_cast<__gm__ DispatchPayload *>(binding.args_address);
+    const uint64_t encoded = binding.args_address;
+    const bool hinted = (encoded & 1) != 0;
+    const uint64_t args = hinted ? encoded & ~CALENDAR_TENSOR_HINT_MASK : encoded;
+    auto *payload = reinterpret_cast<__gm__ DispatchPayload *>(args);
     if (function == 0 || payload == nullptr) {
         percounter_fail(
             cfg, SchedulerGraphResult::INVALID_CALLABLE, extra.task_id, row_flags & CALENDAR_EXEC_ROLE_MASK
         );
         return false;
     }
+#if defined(__CCE_AICORE__)
+    // Only prefetch the frozen argument vector before its inputs become ready.
+    dc_preload(payload->args, 0);
+    if (hinted) {
+        const uint64_t units = ((encoded & CALENDAR_TENSOR_HINT_MASK) >> 1) + 1;
+        dc_preload(reinterpret_cast<__gm__ uint64_t *>(args - units * CALENDAR_TENSOR_HINT_UNIT), 0);
+    }
+#endif
     call.kernel = reinterpret_cast<PercounterKernelFunc>(function);
     call.arguments = reinterpret_cast<__gm__ int64_t *>(payload->args);
     if (__builtin_expect(cfg.task_timing_slots != nullptr, false)) {

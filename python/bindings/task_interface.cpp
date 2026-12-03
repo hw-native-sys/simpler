@@ -3370,8 +3370,18 @@ NB_MODULE(_task_interface, m) {
                     const auto &child = parent.child(i);
                     const size_t size = child.binary_size();
                     const void *text = child.binary_data();
-                    if (size == 0 || core_input_cache_proof_matches_text(child.input_cache_proof(), text, size))
-                        continue;
+                    if (size == 0) continue;
+                    const auto previous = child.input_cache_proof();
+                    const bool certified = core_input_cache_proof_matches_text(previous, text, size);
+                    if (certified) {
+                        // Only the independent relocation extension can improve this old proof.
+                        const int tensor_args =
+                            child.sig_count() - count_scalar_args(child.signature_, child.sig_count());
+                        if (previous.magic == CORE_RELOCATED_ARGS_MAGIC ||
+                            previous.mode != CoreInputCacheMode::NO_CACHED_READS || tensor_args <= 0 ||
+                            tensor_args > CORE_MAX_TENSOR_ARGS)
+                            continue;
+                    }
                     const auto artifact = nb::cast<nb::bytes>(annotate(nb::bytes(text, size)));
                     if (artifact.size() != size + sizeof(CoreInputCacheProof) ||
                         std::memcmp(artifact.c_str(), text, size) != 0)
@@ -3379,6 +3389,10 @@ NB_MODULE(_task_interface, m) {
                     CoreInputCacheProof proof;
                     std::memcpy(&proof, artifact.c_str() + size, sizeof(proof));
                     if (!core_input_cache_proof_matches_text(proof, text, size)) continue;
+                    if (certified && (proof.magic != CORE_RELOCATED_ARGS_MAGIC ||
+                                      (proof.core_mask & previous.core_mask) != previous.core_mask ||
+                                      proof.min_tensor_count > previous.min_tensor_count))
+                        continue;
                     if (!copy) copy.emplace(self);
                     const size_t offset =
                         offsetof(ChipCallable, storage_) + parent.child_offset(i) + offsetof(CoreCallable, storage_);

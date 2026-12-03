@@ -48,6 +48,12 @@ struct RangeCalendarImage {
         uint32_t role;
     };
 
+    struct ClusterBinding {
+        uint32_t task;
+        uint32_t roles_offset;
+        uint32_t arguments_offset{};
+    };
+
     struct ExtraPatch {
         uint32_t offset;
         uint32_t global_task;
@@ -75,6 +81,7 @@ struct RangeCalendarImage {
     std::vector<std::byte> bytes;
     std::vector<WaitPatch> waits;
     std::vector<DispatchPatch> dispatches;
+    std::vector<ClusterBinding> cluster_bindings;
     std::vector<ExtraPatch> extras;
     std::vector<PhaseEnd> phase_ends;
     std::vector<RangeTail> tails;
@@ -578,6 +585,66 @@ emit_execution_extra(RangeCalendarImage &image, const CalendarExecutionExtra &ex
 }
 
 }  // namespace range_calendar_detail
+
+// Frozen 1C2V work shares each function/argument binding across many clusters.
+// Keep all three role-specific descriptors of one cluster in one L2 line.
+struct alignas(128) CalendarClusterDispatch {
+    CalendarDispatch roles[3];
+};
+static_assert(sizeof(CalendarClusterDispatch) == 128);
+
+inline bool distribute_frozen_mix_dispatches(
+    RangeCalendarImage &image, const std::vector<uint8_t> &tensor_counts, uint32_t clusters
+) {
+    const size_t eligible = std::count_if(tensor_counts.begin(), tensor_counts.end(), [](uint8_t n) {
+        return n != 0;
+    });
+    if (eligible == 0) return true;
+    // This is optional layout work. Keep the ordinary image when a 32-bit row offset may overflow.
+    const uint64_t begin = (uint64_t{image.bytes.size()} + 127u) & ~uint64_t{127};
+    if (begin > UINT32_MAX || eligible > (UINT32_MAX - begin) / sizeof(CalendarClusterDispatch) / clusters) return true;
+
+    std::vector<std::vector<uint32_t>> cluster_offsets(tensor_counts.size());
+    for (size_t i = 0; i < tensor_counts.size(); ++i) {
+        if (tensor_counts[i]) cluster_offsets[i].resize(clusters);
+    }
+    const auto header = image.load<CalendarRangeHeader>(0);
+    for (uint32_t worker = 0; worker < header.worker_count; ++worker) {
+        const uint32_t cluster = calendar_detail::worker_cluster(clusters, worker);
+        const uint32_t first = image.load<uint32_t>(header.worker_index_offset + worker * sizeof(uint32_t));
+        const uint32_t end = image.load<uint32_t>(header.worker_index_offset + (worker + 1) * sizeof(uint32_t));
+        for (uint32_t r = first; r < end; ++r) {
+            const auto range = image.load<CalendarRange>(header.range_offset + r * sizeof(CalendarRange));
+            for (uint32_t i = 0; i < range.row_count; ++i) {
+                const uint32_t row_offset = range.rows_offset + i * sizeof(CalendarExecutionRow);
+                auto row = image.load<CalendarExecutionRow>(row_offset);
+                const auto src = image.load<CalendarDispatch>(range.binding_offset + row.dispatch_offset);
+                const auto extra = image.load<CalendarExecutionExtra>(range.binding_offset + src.extra_offset);
+                if (extra.task_id >= cluster_offsets.size()) return false;
+                auto &offsets = cluster_offsets[extra.task_id];
+                if (offsets.empty()) continue;
+                auto &group = offsets[cluster];
+                if (group == 0) {
+                    group = image.allocate<CalendarClusterDispatch>(1);
+                    if (group == 0) return false;
+                    image.cluster_bindings.push_back({extra.task_id, group});
+                }
+                const uint32_t role = row.flags & CALENDAR_EXEC_ROLE_MASK;
+                if (role >= 3) return false;
+                const uint32_t target = group + role * sizeof(CalendarDispatch);
+                // extra_offset is nonzero for every initialized dispatch. Reuse the same role's
+                // replica when this physical cluster has multiple blocks of the task.
+                if (image.load<CalendarDispatch>(target).extra_offset == 0) {
+                    image.store(target, src);
+                    image.dispatches.push_back({target, extra.task_id, -1, role});
+                }
+                row.dispatch_offset = target - range.binding_offset;
+                image.store(row_offset, row);
+            }
+        }
+    }
+    return true;
+}
 
 inline bool build_range_calendar(
     const std::vector<RangeCalendarInput> &inputs, const GraphPlanInput &graphs, uint32_t outer_count,

@@ -13,14 +13,41 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdlib>
+#include <new>
 #include <cstring>
 #include <vector>
+#include <set>
 
 #include "aicpu/peer_fanout.h"
 #include "host/calendar_cache.h"
+#include "host/calendar_cluster_arguments.h"
 #include "host/calendar_event_score.h"
 #include "host/calendar_image.h"
 #include "host/graph_template.h"
+
+namespace calendar_allocation_fault {
+thread_local int countdown = -1;
+thread_local bool fired = false;
+void check() {
+    if (countdown == 0) {
+        fired = true;
+        throw std::bad_alloc();
+    }
+    if (countdown > 0) --countdown;
+}
+}  // namespace calendar_allocation_fault
+
+void *operator new(std::size_t size) {
+    calendar_allocation_fault::check();
+    if (void *p = std::malloc(size == 0 ? 1 : size)) return p;
+    throw std::bad_alloc();
+}
+void *operator new[](std::size_t size) { return ::operator new(size); }
+void operator delete(void *p) noexcept { std::free(p); }
+void operator delete[](void *p) noexcept { std::free(p); }
+void operator delete(void *p, std::size_t) noexcept { std::free(p); }
+void operator delete[](void *p, std::size_t) noexcept { std::free(p); }
 
 namespace simpler::percounter {
 namespace {
@@ -92,6 +119,274 @@ TEST(CalendarPhases, PeerDiamondPreservesBothOriginalJoinWaits) {
         EXPECT_EQ(wait.read_cmd, original.read_cmd);
         EXPECT_EQ(wait.target, original.target);
         EXPECT_EQ(wait.read_cmd & CALENDAR_WAIT_TAG_MASK, CALENDAR_WAIT_DEFER);
+    }
+}
+
+TEST(CalendarPhases, DistributesOnlyCertifiedWideUnpredicatedMixOnClusterLocalLines) {
+    struct Shape {
+        uint8_t mask;
+        int blocks;
+        bool predicate;
+    };
+    for (const auto [mask, blocks, predicate] :
+         {Shape{7, 8, false}, Shape{7, 7, false}, Shape{7, 8, true}, Shape{2, 8, false}, Shape{4, 8, false},
+          Shape{2, 7, false}, Shape{4, 8, true}}) {
+        TaskInput task{};
+        task.active_mask = mask;
+        task.is_mix = mask == 7;
+        task.core_type_index = task.is_mix ? 0 : 1;
+        task.subtask_count = task.is_mix ? 3 : 1;
+        task.block_num = blocks;
+        task.has_predicate = predicate;
+        constexpr uint32_t clusters = 4;
+        std::vector<CalendarPhase> phases;
+        ASSERT_TRUE(plan_calendar_phases({task}, {}, &phases));
+        auto plan = std::make_shared<CalendarPlan>();
+        ASSERT_TRUE(build_static_calendar(phases.front().tasks, clusters, {}, plan.get()));
+        RangeCalendarImage image;
+        ASSERT_TRUE(build_range_calendar({{&phases.front(), plan, false}}, {}, 1, clusters, &image));
+        const auto ordinary = image.bytes;
+        ASSERT_TRUE(distribute_frozen_mix_dispatches(image, {0}, clusters));
+        EXPECT_EQ(image.bytes, ordinary);
+        ASSERT_TRUE(image.cluster_bindings.empty());
+
+        // The host checks shape before checking the registered certificates for all active roles.
+        const bool eligible = candidate_for_cluster_arguments(mask, blocks, predicate, 2, 3);
+        ASSERT_EQ(eligible, mask == 7 && blocks >= 8 && !predicate);
+        ASSERT_TRUE(distribute_frozen_mix_dispatches(image, {static_cast<uint8_t>(eligible ? 2 : 0)}, clusters));
+        const auto header = image.load<CalendarRangeHeader>(0);
+        std::set<uint32_t> role_addresses[3];
+        std::array<std::set<uint32_t>, clusters> lines;
+        for (uint32_t worker = 0; worker < header.worker_count; ++worker) {
+            const uint32_t begin = image.load<uint32_t>(header.worker_index_offset + worker * 4);
+            const uint32_t end = image.load<uint32_t>(header.worker_index_offset + (worker + 1) * 4);
+            for (uint32_t k = begin; k < end; ++k) {
+                const auto range = image.load<CalendarRange>(header.range_offset + k * sizeof(CalendarRange));
+                for (uint32_t j = 0; j < range.row_count; ++j) {
+                    const auto row =
+                        image.load<CalendarExecutionRow>(range.rows_offset + j * sizeof(CalendarExecutionRow));
+                    const uint32_t role = row.flags & CALENDAR_EXEC_ROLE_MASK;
+                    const uint32_t addr = range.binding_offset + row.dispatch_offset;
+                    role_addresses[role].insert(addr);
+                    lines[calendar_detail::worker_cluster(clusters, worker)].insert(addr / 128);
+                    if (eligible) EXPECT_EQ(addr % 128, role * sizeof(CalendarDispatch));
+                }
+            }
+        }
+        for (uint32_t role = 0; role < 3; ++role) {
+            const auto expected = (mask & (1U << role)) ? (eligible ? clusters : 1U) : 0U;
+            EXPECT_EQ(role_addresses[role].size(), expected);
+        }
+        if (eligible) {
+            std::set<uint32_t> distinct;
+            for (const auto &by_cluster : lines) {
+                ASSERT_EQ(by_cluster.size(), 1U);
+                distinct.insert(*by_cluster.begin());
+            }
+            EXPECT_EQ(distinct.size(), clusters);
+        }
+    }
+    for (const uint8_t mask : {0U, 1U, 3U, 5U, 6U})
+        EXPECT_FALSE(candidate_for_cluster_arguments(mask, 8, false, 2, 3));
+}
+
+class CalendarArguments : public testing::Test {
+protected:
+    static constexpr uint32_t clusters = 4;
+    static constexpr uint64_t device_sm = 0x10000000;
+    static constexpr uint64_t device_state = 0x20000000;
+    static constexpr uint64_t calendar_offset = 0x4000;
+    struct PackedCall {
+        ChipTaskStorage storage{};
+        simpler::hbg::Tensor tensors[2]{};
+        DispatchPayload arguments{};
+    } call;
+    struct Tables {
+        PercounterControl control{};
+        PercounterCounter counter{};
+    } tables;
+    sm_layout::SegmentOffsets segments{};
+    PercounterLayout layout{};
+    RangeCalendarImage ordinary;
+    std::vector<uint64_t> notifications;
+    const std::vector<uint8_t> tensor_counts{2};
+
+    void SetUp() override {
+        TaskInput task{};
+        task.active_mask = 7;
+        task.is_mix = true;
+        task.subtask_count = 3;
+        task.block_num = 8;
+        std::vector<CalendarPhase> phases;
+        ASSERT_TRUE(plan_calendar_phases({task}, {}, &phases));
+        auto plan = std::make_shared<CalendarPlan>();
+        ASSERT_TRUE(build_static_calendar(phases.front().tasks, clusters, {}, plan.get()));
+        ASSERT_TRUE(build_range_calendar({{&phases.front(), plan, false}}, {}, 1, clusters, &ordinary));
+        segments.storage = offsetof(PackedCall, storage);
+        segments.tensor_pool = offsetof(PackedCall, tensors);
+        segments.scalar_pool = offsetof(PackedCall, arguments);
+        segments.end = sizeof(PackedCall);
+        auto &payload = call.storage.payload;
+        payload.tensor_count = 2;
+        payload.scalar_count = 3;
+        payload.bind_regions(call.tensors, call.arguments.args + 2, nullptr);
+        const uint32_t shape[]{4};
+        for (uint32_t i = 0; i < 2; ++i) {
+            call.tensors[i].init_external(
+                reinterpret_cast<void *>(0x40000 + i * 64), 16, shape, 1, DataType::UINT32, 0, false,
+                AddressSpace::DEVICE
+            );
+            call.arguments.args[i] = device_sm + segments.tensor_pool + i * sizeof(simpler::hbg::Tensor);
+        }
+        call.arguments.args[2] = 17;
+        call.arguments.args[3] = UINT64_MAX;
+        call.arguments.args[4] = 0x123456789abcdef0;
+        layout.counters_offset = offsetof(Tables, counter);
+        layout.task_count = 1;
+        tables.counter.arguments_address = device_sm + segments.scalar_pool;
+        for (uint32_t role = 0; role < 3; ++role)
+            tables.counter.function_addresses[role] = (role + 1) * 8;
+        notifications.resize(ordinary.load<CalendarRangeHeader>(0).notify_slots_count);
+        for (size_t i = 0; i < notifications.size(); ++i)
+            notifications[i] = 0x1000 + i * 32;
+    }
+
+    void publish_and_check(RangeCalendarImage &image, bool replicated) {
+        ASSERT_TRUE(bind_range_calendar(image, device_state, layout, &tables, notifications));
+        bind_cluster_arguments(image, &call, segments, device_state, calendar_offset);
+        const auto published = image.bytes;
+        const auto read = [&](uint32_t offset, auto &value) {
+            ASSERT_LE(offset + sizeof(value), published.size());
+            std::memcpy(&value, published.data() + offset, sizeof(value));
+        };
+        CalendarRangeHeader header{};
+        read(0, header);
+        std::array<std::set<uint64_t>, clusters> argument_tables;
+        std::array<uint32_t, clusters> roles_seen{};
+        for (uint32_t worker = 0; worker < header.worker_count; ++worker) {
+            uint32_t begin = 0, end = 0;
+            read(header.worker_index_offset + worker * sizeof(uint32_t), begin);
+            read(header.worker_index_offset + (worker + 1) * sizeof(uint32_t), end);
+            const uint32_t cluster = calendar_detail::worker_cluster(clusters, worker);
+            for (uint32_t r = begin; r < end; ++r) {
+                CalendarRange range{};
+                read(header.range_offset + r * sizeof(CalendarRange), range);
+                for (uint32_t row_index = 0; row_index < range.row_count; ++row_index) {
+                    CalendarExecutionRow row{};
+                    read(range.rows_offset + row_index * sizeof(CalendarExecutionRow), row);
+                    CalendarDispatch dispatch{};
+                    read(range.binding_offset + row.dispatch_offset, dispatch);
+                    const uint32_t role = row.flags & CALENDAR_EXEC_ROLE_MASK;
+                    ASSERT_LT(role, 3U);
+                    EXPECT_EQ(dispatch.kernel_entry, (role + 1) * 8U);
+                    roles_seen[cluster] |= 1U << role;
+                    const uint64_t args = dispatch.args_address & ~CALENDAR_TENSOR_HINT_MASK;
+                    argument_tables[cluster].insert(args);
+                    if (!replicated) {
+                        EXPECT_EQ(args, device_sm + segments.scalar_pool);
+                        continue;
+                    }
+                    ASSERT_GE(args, device_state + calendar_offset);
+                    const uint64_t args_offset = args - device_state - calendar_offset;
+                    ASSERT_LE(args_offset + sizeof(DispatchPayload), published.size());
+                    ASSERT_GE(args_offset, 2 * sizeof(simpler::hbg::Tensor));
+                    EXPECT_EQ(args % 128, 0U);
+                    const uint64_t descriptor = args - 2 * sizeof(simpler::hbg::Tensor);
+                    ASSERT_NE(dispatch.args_address & 1, 0U);
+                    EXPECT_EQ(((dispatch.args_address & CALENDAR_TENSOR_HINT_MASK) >> 1) + 1, 2U);
+                    DispatchPayload bound{};
+                    read(args_offset, bound);
+                    for (uint32_t tensor = 0; tensor < 2; ++tensor) {
+                        EXPECT_EQ(bound.args[tensor], descriptor + tensor * sizeof(simpler::hbg::Tensor));
+                        simpler::hbg::Tensor copied{};
+                        read(args_offset - (2 - tensor) * sizeof(simpler::hbg::Tensor), copied);
+                        EXPECT_EQ(std::memcmp(&copied, &call.tensors[tensor], sizeof(copied)), 0);
+                        EXPECT_EQ(copied.buffer.addr, 0x40000 + tensor * 64);
+                    }
+                    EXPECT_EQ(bound.args[2], 17U);
+                    EXPECT_EQ(bound.args[3], UINT64_MAX);
+                    EXPECT_EQ(bound.args[4], 0x123456789abcdef0U);
+                }
+            }
+        }
+        std::set<uint64_t> all_tables;
+        for (uint32_t cluster = 0; cluster < clusters; ++cluster) {
+            EXPECT_EQ(roles_seen[cluster], 7U);
+            ASSERT_EQ(argument_tables[cluster].size(), 1U);
+            all_tables.insert(*argument_tables[cluster].begin());
+        }
+        EXPECT_EQ(all_tables.size(), replicated ? clusters : 1U);
+    }
+};
+
+TEST_F(CalendarArguments, HostAllocationFailureKeepsCanonicalCalendarPublishable) {
+    unsigned failures = 0;
+    bool completed = false;
+    for (int fail_at = 0; fail_at < 256; ++fail_at) {
+        SCOPED_TRACE(fail_at);
+        auto image = ordinary;
+        ClusterArgumentsPlan optional(image);
+        calendar_allocation_fault::fired = false;
+        calendar_allocation_fault::countdown = fail_at;
+        bool escaped = false;
+        try {
+            optional.prepare(tensor_counts, clusters);
+        } catch (const std::bad_alloc &) {
+            escaped = true;
+        }
+        calendar_allocation_fault::countdown = -1;
+        if (!calendar_allocation_fault::fired) {
+            completed = true;
+            publish_and_check(image, true);
+            break;
+        }
+        ++failures;
+        ASSERT_FALSE(escaped);
+        EXPECT_EQ(image.bytes, ordinary.bytes);
+        EXPECT_EQ(image.dispatches.size(), ordinary.dispatches.size());
+        EXPECT_TRUE(image.cluster_bindings.empty());
+        publish_and_check(image, false);
+    }
+    EXPECT_TRUE(completed);
+    EXPECT_GT(failures, 0U);
+}
+
+TEST_F(CalendarArguments, AllClusterRolesUseLocalDescriptorsAndPreserveScalarsAndTensorData) {
+    auto image = ordinary;
+    ASSERT_TRUE(distribute_frozen_mix_dispatches(image, tensor_counts, clusters));
+    ASSERT_TRUE(plan_cluster_arguments(image, tensor_counts));
+    ASSERT_EQ(image.cluster_bindings.size(), clusters);
+    publish_and_check(image, true);
+}
+
+TEST_F(CalendarArguments, SchedulerStorageOverlapPublishesCanonicalArguments) {
+    for (const uint64_t addr : {device_sm, device_state, device_sm - 8, device_state - 8}) {
+        SCOPED_TRACE(addr);
+        auto image = ordinary;
+        ClusterArgumentsPlan optional(image);
+        optional.prepare(tensor_counts, clusters);
+        ASSERT_FALSE(image.cluster_bindings.empty());
+        call.tensors[0].buffer.addr = addr;
+        ASSERT_TRUE(optional.restore_if_overlapping(
+            &call, segments, device_sm, sizeof(call), device_state, calendar_offset + image.bytes.size()
+        ));
+        EXPECT_EQ(image.bytes, ordinary.bytes);
+        EXPECT_TRUE(image.cluster_bindings.empty());
+        publish_and_check(image, false);
+    }
+}
+
+TEST_F(CalendarArguments, AdjacentTensorStorageKeepsClusterArguments) {
+    for (const uint64_t addr : {device_sm - 16, device_sm + sizeof(call), device_state - 16}) {
+        SCOPED_TRACE(addr);
+        auto image = ordinary;
+        ClusterArgumentsPlan optional(image);
+        optional.prepare(tensor_counts, clusters);
+        call.tensors[0].buffer.addr = addr;
+        EXPECT_FALSE(optional.restore_if_overlapping(
+            &call, segments, device_sm, sizeof(call), device_state, calendar_offset + image.bytes.size()
+        ));
+        EXPECT_FALSE(image.cluster_bindings.empty());
     }
 }
 

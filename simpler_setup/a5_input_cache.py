@@ -494,8 +494,153 @@ def _bounded_ranges(touches) -> list[_Range]:
     return ranges
 
 
+_MovedAddress = Union[tuple[int, int], None]
+
+
+def _loaded_metadata(
+    tensor_count: int, base: _MovedAddress, width: int, displacement: int
+) -> tuple[_MovedAddress, int]:
+    required_scalars = 0
+    value = None
+    if base is not None:
+        kind, off = base
+        off += displacement
+        if kind == 0:
+            if off < 0 or off + width > 384:
+                raise _Unproven("load outside copied argument table")
+            if off < 8 * tensor_count:
+                if width != 8 or off % 8:
+                    raise _Unproven("observing bytes of patched descriptor address")
+                value = (1 + off // 8, 0)
+            else:
+                required_scalars = (off + width + 7) // 8 - tensor_count
+        # Only entire pointer-free data fields are modeled. Data base
+        # and view start contain the same value in both descriptors.
+        elif off not in (0, 24) or width != 8:
+            raise _Unproven("unmodeled descriptor field")
+    return value, required_scalars
+
+
+def _relocation_step(ins: _Instruction, regs: list[_MovedAddress], tensor_count: int) -> int:
+    op, args = ins.name, ins.args
+    required_scalars = 0
+
+    def read(arg: str) -> _MovedAddress:
+        if arg.startswith("[") and arg.endswith("]"):
+            arg = arg[1:-1]
+        return regs[_reg(arg)]
+
+    def write(dst: str, value: _MovedAddress = None) -> None:
+        index = _reg(dst)
+        if index >= 30:
+            raise _Unproven("rewritten frame or return register")
+        regs[index] = value
+
+    def invariant(*operands: str) -> None:
+        for arg in operands:
+            if arg.startswith(("X", "[")) and read(arg) is not None:
+                raise _Unproven("identity, partial value or escape of relocated pointer")
+
+    # A MOV may carry the full pointer within GPRs, never into an SPR or
+    # the condition flags. Fixed displacement retains its object identity.
+    if op == "MOV" and len(args) == 2:
+        if not args[0].startswith("X"):
+            raise _Unproven("special register write")
+        if args[1] in ("SUBBLOCKID", "SYS_VA_BASE"):
+            write(args[0])
+        else:
+            write(args[0], read(args[1]))
+    elif op == "MOVI" and len(args) == 2 and args[1].startswith("#"):
+        write(args[0])
+    elif op in ("ADDI", "SUBI") and len(args) == 3:
+        base = read(args[1])
+        off = _imm(args[2]) * (1 if op == "ADDI" else -1)
+        write(args[0], (base[0], base[1] + off) if base is not None else None)
+    elif op.startswith("LD_IO.") and len(args) == 4 and args[3] == "#0":
+        width = {"LD_IO.b8": 1, "LD_IO.b16": 2, "LD_IO.b32": 4, "LD_IO.b64": 8}.get(op)
+        if width is None:
+            raise _Unproven("unknown scalar load width")
+        base = read(args[1])
+        value, required_scalars = _loaded_metadata(tensor_count, base, width, _imm(args[2]))
+        write(args[0], value)
+    elif op in ("LD.b32", "LD_DEV.b32", "LD_DEV.b64"):
+        invariant(*args[1:])
+        write(args[0])
+    elif op in ("ST_DEV.b32", "ST_DEV.b64"):
+        invariant(*args)
+    elif op in ("CMP.EQ.s64", "CMP.NE.s64", "DSB", "NOP"):
+        invariant(*args)
+    elif op in ("MOVK", "SHLI.b64", "SHRI.u64"):
+        invariant(*args)
+        write(args[0])
+    elif op in (
+        "ADD.s64",
+        "SUB.s64",
+        "MUL.s64",
+        "REM.s64",
+        "AND.b64",
+        "XOR.b64",
+        "NEG.s64",
+        "SIGNEXT.s32",
+        "ZEROEXT.u32",
+    ):
+        invariant(*args[1:])
+        write(args[0])
+    else:
+        raise _Unproven("unsupported metadata use: " + op)
+    return required_scalars
+
+
+def _relocated_args_proof(insns: dict[int, _Instruction], tensor_count: int, deadline: float) -> int:
+    """Prove the moved pointers are used only to read the frozen copies.
+
+    Evaluate both successors independently. Unknown hardware, side effects, indirect
+    control and loops fall back. The separate input-cache verifier validates all other
+    memory bases for the actual execution family.
+    Return the minimum scalar-word span at precisely this descriptor prefix length.
+    """
+    if not 0 <= tensor_count <= _MAX_TENSORS:
+        raise _Unproven("unsupported descriptor prefix")
+    work: list[tuple[int, tuple[_MovedAddress, ...]]] = [(0, ((0, 0),) + (None,) * 31)]
+    seen = set()
+    required_scalars = 0
+    returned = False
+    while work:
+        _time_left(deadline)
+        pc, state = work.pop()
+        if (pc, state) in seen:
+            continue
+        seen.add((pc, state))
+        if len(seen) > 8192 or pc not in insns:
+            raise _Unproven("relocation control or state limit")
+        ins = insns[pc]
+        op, args = ins.name, ins.args
+        if ins.width != 4:
+            raise _Unproven("unmodeled instruction width")
+        regs = list(state)
+        if op == "RET" and not args:
+            if regs[0] is not None:
+                raise _Unproven("returning a relocated address")
+            returned = True
+            continue
+        if op in ("JUMPI", "JUMPCI") and len(args) == 1:
+            dest = _imm(args[0])
+            if dest <= pc or dest not in insns:
+                raise _Unproven("indirect, invalid or cyclic relocation control")
+            work.append((dest, state))
+            if op == "JUMPCI":
+                work.append((pc + 4, state))
+            continue
+
+        required_scalars = max(required_scalars, _relocation_step(ins, regs, tensor_count))
+        work.append((pc + 4, tuple(regs)))
+    if not returned or required_scalars > 16:
+        raise _Unproven("unsupported Scalar signature")
+    return required_scalars
+
+
 def annotate_a5_hbg_text(text: bytes, core_type: str | None = None, *, deadline: float | None = None) -> bytes:
-    """Append an HCP1 proof for the A5 execution families verified on these exact bytes.
+    """Append role-specific cache and optional argument relocation evidence for these bytes.
 
     A stripped export may have no core kind. Decode it independently under
     both instruction sets. If their combined footprint cannot fit, keep the
@@ -512,11 +657,13 @@ def annotate_a5_hbg_text(text: bytes, core_type: str | None = None, *, deadline:
         deadline = monotonic() + 15.0
     decoder = Path(sdk) / "bin" / "llvm-objdump"
     mask, min_tensors = 0, 0
+    reloc_families: dict[str, tuple[dict[int, _Instruction], int]] = {}
     ranges: list[_Range] = []
     for family in _ELF_FLAGS if core_type is None else (core_type,):
         try:
             _time_left(deadline)
-            required, touches = _Verifier(text, _ELF_FLAGS[family], decoder, deadline).verify()
+            verifier = _Verifier(text, _ELF_FLAGS[family], decoder, deadline)
+            required, touches = verifier.verify()
             ranges = _bounded_ranges([*ranges, *touches])
         except (TimeoutError, subprocess.TimeoutExpired):
             return text
@@ -525,15 +672,52 @@ def annotate_a5_hbg_text(text: bytes, core_type: str | None = None, *, deadline:
             continue
         min_tensors = max(required, min_tensors)
         mask |= _CORE_MASK[family]
+        if not touches:
+            reloc_families[family] = (verifier.instructions, required)
     if not mask:
         return text
+    return _pack_input_proof(text, mask, min_tensors, ranges, reloc_families, deadline)
+
+
+def _pack_input_proof(
+    text: bytes,
+    mask: int,
+    min_tensors: int,
+    ranges: list[_Range],
+    reloc_families: dict[str, tuple[dict[int, _Instruction], int]],
+    deadline: float,
+) -> bytes:
     prefix = struct.pack("<4sBBBB", b"HCP1", 2 if ranges else 1, len(ranges), min_tensors, mask)
     records = b"".join(struct.pack("<BBHI", r.slot, r.scale, r.size, r.offset) for r in ranges).ljust(24, b"\0")
     digest = 0xCBF29CE484222325
-    for segment in (text, prefix, records):
-        for offset in range(0, len(segment), 65536):
-            if monotonic() >= deadline:
-                return text
-            for byte in segment[offset : offset + 65536]:
-                digest = ((digest ^ byte) * 0x100000001B3) & _MASK
-    return text + prefix + struct.pack("<Q", digest) + records
+    for offset in range(0, len(text), 65536):
+        if monotonic() >= deadline:
+            return text
+        for byte in text[offset : offset + 65536]:
+            digest = ((digest ^ byte) * 0x100000001B3) & _MASK
+
+    def packed(header: bytes, payload: bytes) -> bytes:
+        value = digest
+        for byte in header + payload:
+            value = ((value ^ byte) * 0x100000001B3) & _MASK
+        return text + header + struct.pack("<Q", value) + payload
+
+    legacy = packed(prefix, records)
+    if ranges:
+        return legacy
+    reloc_mask = 0
+    signature = bytearray(24)
+    for family, (decoded, num_tensors) in reloc_families.items():
+        try:
+            required = _relocated_args_proof(decoded, num_tensors, deadline)
+        except (TimeoutError, subprocess.TimeoutExpired):
+            return legacy
+        except (ValueError, IndexError):
+            continue
+        offset = 2 * (_CORE_MASK[family] - 1)
+        signature[offset : offset + 2] = (num_tensors, required)
+        reloc_mask |= _CORE_MASK[family]
+    if not reloc_mask:
+        return legacy
+    header = struct.pack("<4sBBBB", b"HCP2", 1, 0, min_tensors, mask | (reloc_mask << 2))
+    return packed(header, bytes(signature))
