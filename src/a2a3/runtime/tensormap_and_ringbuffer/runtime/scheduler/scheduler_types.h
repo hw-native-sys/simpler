@@ -548,10 +548,10 @@ struct alignas(64) SchedChipSwimlaneCounters {
 // sync_start drain coordination
 // =============================================================================
 
-// When sync_start_pending != 0, all scheduler threads skip dispatch
-// (only process completions) until the fixed coordinator finishes launching all blocks.
+// Positive block counts select the legacy/gated capacity drain.
+// SchedulerContext::READY_SS_GATE selects unified ready sync_start wave dispatch.
 struct alignas(64) SyncStartDrainState {
-    std::atomic<int32_t> sync_start_pending{0};              // 0=normal; -1=initializing; >0=active (value=block_num)
+    std::atomic<int32_t> sync_start_pending{0};              // 0=idle; -1=init; >0=block_num or READY_SS_GATE
     std::atomic<ChipTaskSlotState *> pending_task{nullptr};  // held task (not re-queued)
     std::atomic<uint64_t> drain_attempt{0};                  // incremented whenever an ack round is reset
     // The coordinator publishes stage_go after global capacity is confirmed.
