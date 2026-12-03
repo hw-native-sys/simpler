@@ -1054,6 +1054,46 @@ TEST(WorkspaceManagerDefault, ObsoleteGenerationsAreReclaimedWithNoBudgetPressur
     EXPECT_FALSE(m.has_reclaimable());
 }
 
+TEST(WorkspaceManagerDefault, PrepareReusesOnlyMatchingIdleStaging) {
+    FakeBackend backend;
+    WorkspaceManager m;
+    ASSERT_TRUE(m.configure(backend.ops()));
+    const auto slot = WorkspaceManager::staging_region(0);
+    const auto other = WorkspaceManager::staging_region(1);
+    void *old_size = nullptr;
+    void *other_slot = nullptr;
+    void *wanted = nullptr;
+    ASSERT_NO_FATAL_FAILURE(publish_and_retire(m, slot, 1, kOneMiB, &old_size));
+    ASSERT_NO_FATAL_FAILURE(publish_and_retire(m, other, 2, kTwoMiB, &other_slot));
+    ASSERT_NO_FATAL_FAILURE(publish_and_retire(m, slot, 3, kTwoMiB, &wanted));
+    ASSERT_TRUE(m.note_unpublished(other_slot));
+    ASSERT_TRUE(m.note_unpublished(wanted));
+
+    ASSERT_EQ(m.reclaim_obsolete(0, kTwoMiB), 0);
+    EXPECT_FALSE(m.owns(old_size));
+    EXPECT_FALSE(m.owns(other_slot));
+    EXPECT_EQ(m.reserved_bytes(), kTwoMiB);
+    EXPECT_EQ(m.acquire(slot, 4, kTwoMiB), wanted);
+}
+
+TEST(WorkspaceManagerDefault, StagingHintDoesNotReserveCapacity) {
+    FakeBackend backend;
+    WorkspaceManager m;
+    ASSERT_TRUE(m.configure(backend.ops()));
+    ASSERT_TRUE(m.set_limit(kOneMiB));
+    const auto region = WorkspaceManager::staging_region(0);
+    void *idle = nullptr;
+    ASSERT_NO_FATAL_FAILURE(publish_and_retire(m, region, 1, kOneMiB, &idle));
+    ASSERT_TRUE(m.note_unpublished(idle));
+
+    ASSERT_EQ(m.reclaim_obsolete(0, kOneMiB), 0);
+    ASSERT_TRUE(backend.released.empty());
+    // A different prepare can reach the allocator before the hinted bind.
+    ASSERT_NE(m.acquire(WorkspaceManager::staging_region(1), 2, kOneMiB), nullptr);
+    EXPECT_EQ(backend.released, std::vector<void *>{idle});
+    EXPECT_EQ(m.reserved_bytes(), kOneMiB);
+}
+
 TEST(WorkspaceManagerDefault, ACurrentBackingIsNeverReclaimed) {
     FakeBackend backend;
     WorkspaceManager m;

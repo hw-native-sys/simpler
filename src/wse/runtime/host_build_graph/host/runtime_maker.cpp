@@ -1602,7 +1602,7 @@ extern "C" int bind_callable_to_runtime_impl(
 
     const BindPhaseMark arena_build_phase = bind_phase_begin();
     auto plan = std::make_shared<HostPreparePlan>();
-    plan->staging_bytes = required_temp_bytes == 0 ? 0 : required_temp_bytes + RetainedTempBump::kAlignment - 1;
+    plan->staging_bytes = RetainedTempBump::allocation_bytes(required_temp_bytes);
     size_t staging_capacity = 0;
     api->get_retained_temp_buffer(&plan->staging_backing, &staging_capacity);
     DeviceArena &host_arena = plan->host_arena;

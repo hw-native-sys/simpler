@@ -702,13 +702,15 @@ public:
 
     /**
      * Release obsolete workspace generations whose consumers have all
-     * finished, and compact fully released ledger records.
+     * finished, and compact fully released ledger records. A nonzero staging
+     * request may retain one exact match if the slot lacks an idle block
+     * large enough for the next bind.
      *
      * The caller must have attached this thread to the device: the releases
      * are device calls. A no-op on an unmanaged context and when the ledger
      * has nothing reclaimable.
      */
-    int reclaim_workspace_obsolete();
+    int reclaim_workspace_obsolete(uint32_t staging_slot = 0, const ChipStorageTaskArgs *args = nullptr);
 
     /**
      * Fill one workspace report. False when this context is not managed.

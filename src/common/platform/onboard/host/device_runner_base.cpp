@@ -68,6 +68,8 @@
 #include "platform_comm/comm.h"
 #include "runtime_c_api.h"
 #include "task_args_wire.h"
+#include "utils/program_tensor_args.h"
+#include "utils/temp_buffer_plan.h"
 #include "utils/elf_build_id.h"
 // `runtime.h` (pulled in via `device_runner_helpers.h` in the base header)
 // supplies the per-arch `Handshake` + `Runtime` types used by
@@ -1162,7 +1164,19 @@ int DeviceRunnerBase::install_staged_workspace() {
     return 0;
 }
 
-int DeviceRunnerBase::reclaim_workspace_obsolete() {
+// Reclaim runs before bind's argument validation. An invalid request has no reuse hint.
+static size_t upcoming_staging_bytes(const ChipStorageTaskArgs *args) {
+    if (args == nullptr || args->tensor_count() < 0 || args->tensor_count() > CHIP_MAX_TENSOR_ARGS) return 0;
+    size_t packed = 0;
+    for (int i = 0; i < args->tensor_count(); ++i) {
+        const auto &tensor = args->tensor(i);
+        if (tensor.transfer == TensorTransfer::H2D && !program_h2d_range_valid(tensor)) return 0;
+        packed += packed_tensor_staging_bytes(tensor);
+    }
+    return RetainedTempBump::allocation_bytes(packed);
+}
+
+int DeviceRunnerBase::reclaim_workspace_obsolete(uint32_t staging_slot, const ChipStorageTaskArgs *args) {
     // Retired arena addresses must be detached before the ledger can release
     // their backing. This also returns their capacity before an input-staging
     // allocation can refuse a prepare that has not reached arena setup yet.
@@ -1171,7 +1185,7 @@ int DeviceRunnerBase::reclaim_workspace_obsolete() {
     // The caller owns proving this thread is attached; this only performs the
     // device releases the ledger has already decided are safe.
     if (!workspace_.enabled() || !workspace_.has_reclaimable()) return 0;
-    return workspace_.reclaim_obsolete();
+    return workspace_.reclaim_obsolete(staging_slot, upcoming_staging_bytes(args));
 }
 
 bool DeviceRunnerBase::workspace_report(SimplerWorkspaceReport *out) const { return workspace_.report(out); }

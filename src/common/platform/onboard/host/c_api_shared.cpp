@@ -2078,7 +2078,9 @@ static int prepare_native_run(
         // fact, and a prepare that returned success would leave the caller
         // with no indication of it at all unless a later growth happened to
         // refuse. The cleanup path releases whatever this prepare had taken.
-        const int reclaim_rc = runner->reclaim_workspace_obsolete();
+        const int reclaim_rc = runner->reclaim_workspace_obsolete(
+            state->descriptor.pipeline_slot, static_cast<const ChipStorageTaskArgs *>(args)
+        );
         if (reclaim_rc != 0) return cleanup_failed_prepare(state, reclaim_rc, thread_attached);
         const int storage_rc = runner->prepare_run_storage(state->descriptor.pipeline_slot);
         if (storage_rc != 0) return cleanup_failed_prepare(state, storage_rc, thread_attached);

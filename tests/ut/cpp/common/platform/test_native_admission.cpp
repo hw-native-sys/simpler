@@ -256,6 +256,7 @@ public:
         };
         submission_storage_[0]->fence = std::make_unique<RunCompletionFence>(std::move(ops));
     }
+    void use_input_argument() { callables_.at(1).signature = {ArgDirection::IN}; }
     void use_inout_argument() { callables_.at(1).signature = {ArgDirection::INOUT}; }
     std::array<void *, 2> boundary_events(const NativeRunIdentity &identity) const {
         return {
@@ -1413,6 +1414,87 @@ TEST_F(NativeAdmissionTest, PreparedBackingSurvivesSlotReuseUntilItsObservationE
     EXPECT_EQ(control().d2h_calls, 0u);
     EXPECT_EQ(simpler_poll_run(&runner, successor.storage), SIMPLER_NATIVE_RUN_POLL_COMPLETE);
     EXPECT_EQ(simpler_finalize_run(&runner, successor.storage), 0);
+}
+
+TEST_F(NativeAdmissionTest, ObservedProgramOutputReusesStagingWithoutPublishingAnotherBlock) {
+    FencedCompletionRunner runner;
+    runner.use_inout_argument();
+    uint64_t staging = 0;
+    SimplerWorkspaceReport first{};
+    for (uint64_t epoch = 1; epoch <= 3; ++epoch) {
+        Attempt call(runner, 0, epoch, 1031);
+        ASSERT_EQ(call.prepare(), 0);
+        SimplerWorkspaceReport report{};
+        ASSERT_TRUE(runner.workspace_report(&report));
+        if (epoch == 1) {
+            staging = runner.retained_temp_addr(0);
+            ASSERT_NE(staging, 0u);
+            first = report;
+        }
+        EXPECT_EQ(runner.retained_temp_addr(0), staging);
+        EXPECT_EQ(report.blocks_published, first.blocks_published);
+        ASSERT_EQ(simpler_launch_run(&runner, call.storage), 0);
+        ASSERT_EQ(simpler_wait_run_completion(&runner, call.storage), 0);
+        ASSERT_EQ(runner.retained_temp_addr(0), 0u);
+        ASSERT_EQ(simpler_wait_run(&runner, call.storage), 0);
+        ASSERT_EQ(simpler_finalize_run(&runner, call.storage), 0);
+    }
+}
+
+TEST_F(NativeAdmissionTest, CurrentInputStagingCoversNextBindAfterLateOutputObservation) {
+    FencedCompletionRunner runner;
+    runner.use_inout_argument();
+    Attempt output(runner, 0, 1);
+    ASSERT_EQ(output.prepare(), 0);
+    const auto old = runner.retained_temp_addr(0);
+    ASSERT_NE(old, 0u);
+    ASSERT_EQ(simpler_launch_run(&runner, output.storage), 0);
+    ASSERT_EQ(simpler_wait_run_completion(&runner, output.storage), 0);
+
+    runner.use_input_argument();
+    Attempt input(runner, 0, 2, 2048);
+    ASSERT_EQ(input.prepare(), 0);
+    const auto current = runner.retained_temp_addr(0);
+    ASSERT_NE(current, old);
+    ASSERT_EQ(simpler_launch_run(&runner, input.storage), 0);
+    ASSERT_EQ(simpler_wait_run(&runner, input.storage), 0);
+    ASSERT_EQ(simpler_finalize_run(&runner, input.storage), 0);
+    control().selected_free = reinterpret_cast<void *>(old);
+    ASSERT_EQ(simpler_wait_run(&runner, output.storage), 0);
+    ASSERT_EQ(simpler_finalize_run(&runner, output.storage), 0);
+    ASSERT_EQ(control().selected_free_attempts, 0u);
+
+    Attempt next(runner, 0, 3);
+    ASSERT_EQ(next.prepare(), 0);
+    EXPECT_EQ(runner.retained_temp_addr(0), current);
+    EXPECT_EQ(control().selected_free_attempts, 1u);
+    ASSERT_EQ(simpler_finalize_run(&runner, next.storage), 0);
+}
+
+TEST_F(NativeAdmissionTest, MissingOrOutOfRangeArgumentsSweepIdleStagingBeforeBind) {
+    for (bool missing : {true, false}) {
+        FencedCompletionRunner runner;
+        runner.use_inout_argument();
+        Attempt output(runner, 0, 1);
+        ASSERT_EQ(output.prepare(), 0);
+        const auto staging = runner.retained_temp_addr(0);
+        ASSERT_NE(staging, 0u);
+        ASSERT_EQ(simpler_launch_run(&runner, output.storage), 0);
+        ASSERT_EQ(simpler_wait_run_completion(&runner, output.storage), 0);
+        ASSERT_EQ(runner.retained_temp_addr(0), 0u);
+        ASSERT_EQ(simpler_wait_run(&runner, output.storage), 0);
+        ASSERT_EQ(simpler_finalize_run(&runner, output.storage), 0);
+
+        Attempt next(runner, 0, 2);
+        --next.args.tensor(0).buffer.size;
+        const auto *args = missing ? nullptr : &next.args;
+        // A distinct release error proves prepare reached the sweep before bind.
+        control().selected_free = reinterpret_cast<void *>(staging);
+        control().selected_free_rc = -761;
+        EXPECT_EQ(simpler_prepare_run(&runner, next.storage, 1, args, &next.config, &next.descriptor), -761);
+        control().selected_free_rc = 0;
+        control().selected_free = nullptr;
+    }
 }
 
 TEST_F(NativeAdmissionTest, ReusedExecutionSlotsPreserveSixUnobservedProgramOutputs) {
