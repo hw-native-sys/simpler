@@ -55,7 +55,7 @@ void AicpuExecutor::publish_partition(Runtime *runtime, int32_t tidx, int32_t) {
 
 int32_t AicpuExecutor::supervise(Runtime *runtime, int32_t thread_idx) {
     return simpler::percounter::percounter_supervise(
-        runtime, scheduler_timeout_cycles(), aicpu_thread_num_, thread_idx, [this, thread_idx] {
+        runtime, scheduler_timeout_cycles(), aicpu_thread_num_, thread_idx, watchdog_snapshot_, [this, thread_idx] {
             return service_args_dump(thread_idx);
         }
     );

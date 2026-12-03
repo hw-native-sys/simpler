@@ -297,11 +297,18 @@ class RuntimeBuilder:
         cfg = build_config[target]
         include_dirs = [str((config_dir / p).resolve()) for p in cfg["include_dirs"]]
         source_dirs = [str((config_dir / p).resolve()) for p in cfg["source_dirs"]]
-        if self._arch in ("a2a3", "a5") and config_dir.name == "tensormap_and_ringbuffer":
+        tmr_uses_pto = self._arch in ("a2a3", "a5") and config_dir.name == "tensormap_and_ringbuffer"
+        if tmr_uses_pto or (
+            self._arch == "a5"
+            and config_dir.name == "host_build_graph"
+            and (target == "aicore" or (target == "aicpu" and self.platform == "a5"))
+        ):
             from .pto_isa import ensure_pto_isa_root  # noqa: PLC0415
 
             pto_root = Path(ensure_pto_isa_root())
-            include_dirs.extend(str(pto_root / name) for name in ("include", "pkg_inc"))
+            include_dirs.append(str(pto_root / "include"))
+            if tmr_uses_pto:
+                include_dirs.append(str(pto_root / "pkg_inc"))
         return include_dirs, source_dirs
 
     def _requires_pto_isa_metadata_validation(self) -> bool:

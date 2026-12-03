@@ -73,6 +73,12 @@ public:
     using std::runtime_error::runtime_error;
 };
 
+// Chip execution has ended. The run owns its buffers until its URMA queues drain.
+class NativeRunWaitIncomplete : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
+
 // This invocation enqueued no operator kernel, and its native input bindings and
 // preparation resources have all been released. It supplies no verdict about
 // any other run or about whether the execution environment accepts a retry.
@@ -714,6 +720,7 @@ private:
     using EnsureAclReadyFn = int (*)(void *, int);
     using CreateCommStreamFn = void *(*)(void *);
     using DestroyCommStreamFn = int (*)(void *, void *);
+    using BindUrmaCommFn = void (*)(DeviceContextHandle, void *);
     using CommInitFn = void *(*)(int, int, void *, const char *);
     using CommAllocWindowsFn = int (*)(void *, size_t, uint64_t *);
     using CommGetLocalWindowBaseFn = int (*)(void *, uint64_t *);
@@ -894,6 +901,7 @@ private:
     CreateCommStreamFn create_comm_stream_fn_ = nullptr;
     DestroyCommStreamFn destroy_comm_stream_fn_ = nullptr;
     CommInitFn comm_init_fn_ = nullptr;
+    BindUrmaCommFn bind_urma_comm_fn_ = nullptr;
     CommAllocWindowsFn comm_alloc_windows_fn_ = nullptr;
     CommGetLocalWindowBaseFn comm_get_local_window_base_fn_ = nullptr;
     CommGetWindowSizeFn comm_get_window_size_fn_ = nullptr;

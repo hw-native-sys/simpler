@@ -1539,21 +1539,26 @@ protected:
             return static_cast<CallerDeviceBuffers *>(ctx)->begin_domain_release(s, a) ? 0 :
                                                                                          PTO_RUNTIME_ERR_INVALID_STATE;
         };
-        worker.device_finish_domain_release_ctx_fn_ = [](void *ctx, uint64_t s, uint64_t a, int confirmed) {
+        worker.device_finish_domain_release_ctx_fn_ = [](void *ctx, uint64_t s, uint64_t a, int outcome) {
             auto *owners = static_cast<CallerDeviceBuffers *>(ctx);
-            return (confirmed ? owners->finish_domain_release(s, a) : owners->mark_domain_release_unconfirmed(s, a)) ?
-                       0 :
-                       PTO_RUNTIME_ERR_INVALID_STATE;
+            bool settled = false;
+            if (outcome == SIMPLER_DOMAIN_RELEASE_DEFERRED) settled = owners->defer_domain_release(s, a);
+            else if (outcome == SIMPLER_DOMAIN_RELEASE_CONFIRMED) settled = owners->finish_domain_release(s, a);
+            else settled = owners->mark_domain_release_unconfirmed(s, a);
+            return settled ? 0 : PTO_RUNTIME_ERR_INVALID_STATE;
         };
         worker.device_begin_domain_session_release_ctx_fn_ = [](void *ctx, uint64_t s) {
             return static_cast<CallerDeviceBuffers *>(ctx)->begin_domain_session_release(s) ?
                        0 :
                        PTO_RUNTIME_ERR_INVALID_STATE;
         };
-        worker.device_finish_domain_session_release_ctx_fn_ = [](void *ctx, uint64_t s, int confirmed) {
-            return static_cast<CallerDeviceBuffers *>(ctx)->finish_domain_session_release(s, confirmed != 0) ?
-                       0 :
-                       PTO_RUNTIME_ERR_INVALID_STATE;
+        worker.device_finish_domain_session_release_ctx_fn_ = [](void *ctx, uint64_t s, int outcome) {
+            auto *owners = static_cast<CallerDeviceBuffers *>(ctx);
+            const bool settled =
+                outcome == SIMPLER_DOMAIN_RELEASE_DEFERRED ?
+                    owners->defer_domain_session_release(s) :
+                    owners->finish_domain_session_release(s, outcome == SIMPLER_DOMAIN_RELEASE_CONFIRMED);
+            return settled ? 0 : PTO_RUNTIME_ERR_INVALID_STATE;
         };
         worker.comm_release_domain_windows_fn_ = [](void *, uint64_t, size_t, uint32_t) {
             ++g_domain_release_calls;
@@ -1607,6 +1612,43 @@ TEST_F(ChipWorkerDomainOwnersTest, ImplicitSessionCloseRevokesAndForgetsEnrolled
     owners.release(23, false);
     EXPECT_NO_THROW(worker.comm_destroy(session));
     EXPECT_EQ(g_domain_destroy_calls, 1);
+    EXPECT_FALSE(owners.has_domain_owner(session, 11));
+}
+
+TEST_F(ChipWorkerDomainOwnersTest, UrmaBackendRefusalKeepsDomainReleaseRetryable) {
+    grant();
+    const CallerDeviceBuffers::Span span{0xA000, 1};
+    g_domain_backend_rc = COMM_DOMAIN_ADMISSION_STOPPED;
+    EXPECT_THROW(worker.comm_release_domain_windows(session, 11, 1, 0), std::runtime_error);
+    EXPECT_EQ(g_domain_release_calls, 1);
+    EXPECT_TRUE(owners.has_domain_owner(session, 11));
+    EXPECT_THROW(owners.borrow(23, &span, 1), std::runtime_error);
+    EXPECT_FALSE(worker.comm_cleanup_unconfirmed_);
+    EXPECT_FALSE(worker.comm_reclamation_unconfirmed_);
+
+    g_domain_backend_rc = 0;
+    EXPECT_NO_THROW(worker.comm_release_domain_windows(session, 11, 1, 0));
+    EXPECT_EQ(g_domain_release_calls, 2);
+    EXPECT_FALSE(owners.has_domain_owner(session, 11));
+}
+
+TEST_F(ChipWorkerDomainOwnersTest, UrmaBackendRefusalKeepsSessionCloseRetryable) {
+    grant();
+    ASSERT_NE(worker.create_comm_session(reinterpret_cast<void *>(session), nullptr, false), nullptr);
+    const CallerDeviceBuffers::Span span{0xA000, 1};
+    g_domain_backend_rc = COMM_DOMAIN_ADMISSION_STOPPED;
+    EXPECT_THROW(worker.comm_destroy(session), std::runtime_error);
+    EXPECT_EQ(g_domain_destroy_calls, 1);
+    EXPECT_TRUE(owners.has_domain_owner(session, 11));
+    EXPECT_THROW(owners.borrow(23, &span, 1), std::runtime_error);
+    EXPECT_FALSE(worker.comm_cleanup_unconfirmed_);
+    EXPECT_FALSE(worker.comm_reclamation_unconfirmed_);
+    ASSERT_EQ(worker.comm_sessions_.size(), 1u);
+    EXPECT_EQ(reinterpret_cast<uint64_t>(worker.comm_sessions_.front().handle), session);
+
+    g_domain_backend_rc = 0;
+    EXPECT_NO_THROW(worker.comm_destroy(session));
+    EXPECT_EQ(g_domain_destroy_calls, 2);
     EXPECT_FALSE(owners.has_domain_owner(session, 11));
 }
 

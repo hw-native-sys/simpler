@@ -36,6 +36,8 @@
 #include "graph_prepare.h"
 #include "peer_fanout.h"
 #include "runtime.h"
+#include "urma_watchdog_snapshot.h"
+#include "calendar_watchdog_state.h"
 #include "aicpu/chip_swimlane_collector_aicpu.h"
 #include "scheduler/wire_types.h"
 #include "scheduler/scheduler_watchdog.h"
@@ -244,7 +246,7 @@ inline int32_t percounter_settle_run_error(Runtime *runtime) {
 template <typename ServiceArgsDump>
 inline int32_t percounter_supervise(
     Runtime *runtime, uint64_t timeout_cycles, int32_t aicpu_thread_count, int32_t thread_idx,
-    ServiceArgsDump service_args_dump
+    UrmaWatchdogSnapshot &watchdog_snapshot, ServiceArgsDump service_args_dump
 ) {
     PercounterControl *control = percounter_control(runtime);
     if (control == nullptr || runtime->dev.host_total_tasks < 0 || runtime->get_gm_sm_ptr() == nullptr) {
@@ -284,17 +286,18 @@ inline int32_t percounter_supervise(
     uint64_t outstanding = 0;
     uint64_t registered = 0;
     uint64_t settled = 0;
+    const auto refresh_deferred = [&] {
+        cache_invalidate_range(&control->async_registered, 2 * sizeof(uint64_t));
+        registered = control->async_registered;
+        settled = control->async_settled;
+        outstanding = registered - settled;
+    };
     while (true) {
         while (resolved < sink_count && percounter_task_published(counters[sinks[resolved]]))
             ++resolved;
         const bool sinks_done = resolved >= sink_count;
         // The final sink publication follows every registration allocation.
-        if (sinks_done || error_poll_count == 63) {
-            cache_invalidate_range(&control->async_registered, 2 * sizeof(uint64_t));
-            registered = control->async_registered;
-            settled = control->async_settled;
-            outstanding = registered - settled;
-        }
+        if (sinks_done || error_poll_count == 63) refresh_deferred();
         const uint64_t now = get_sys_cnt_aicpu();
         // A deferred kernel that returned without its condition met shows up in
         // the registration count before any counter moves, so both are progress.
@@ -336,13 +339,32 @@ inline int32_t percounter_supervise(
                 scanned = true;
                 last_progress_cycles = now;
             } else {
-                // Two scans a half-budget apart saw the same component state.
+                // A Core may publish while the supervisor reads the slots or gathers the fault record.
+                // Recheck the cheap signals on both sides of sampling before committing the timeout.
+                const auto progress_changed = [&] {
+                    refresh_deferred();
+                    return resolved + registered + settled != last_progress ||
+                           (!sinks_done && percounter_task_published(counters[sinks[resolved]]));
+                };
+                if (progress_changed()) continue;
+                auto sample = capture_urma_watchdog_snapshot(*control);
+                capture_stalled_calendar(*control, sample, percounter_read_slot);
+                const uint64_t confirmed = percounter_progress_fingerprint(*calendar);
+                if (progress_changed()) continue;
+                if (confirmed != fingerprint) {
+                    fingerprint = confirmed;
+                    last_progress_cycles = get_sys_cnt_aicpu();
+                    continue;
+                }
+
                 error = static_cast<uint64_t>(SchedulerGraphResult::TIMEOUT);
                 LOG_ERROR(
                     "A5 HBG calendar: no progress; %" PRIu64 " of %" PRIu64 " sinks complete, %" PRIu64
                     " deferred completions outstanding",
                     resolved, sink_count, outstanding
                 );
+                watchdog_snapshot = sample;
+                log_urma_watchdog_snapshot(watchdog_snapshot);
                 break;
             }
         }

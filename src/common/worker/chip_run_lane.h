@@ -57,6 +57,7 @@ public:
     bool launched() const;
     // Physical END awaiting result observation, distinct from cached TERMINAL.
     bool execution_ended() const;
+    // A blocking wait on any handle in the lane waits on its front execution.
 
     /**
      * This run's diagnostic admission deadline, or a default-constructed

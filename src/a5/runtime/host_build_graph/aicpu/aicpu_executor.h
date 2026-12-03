@@ -17,6 +17,7 @@
 #include "args_dump_service.h"
 #include "aicpu/device_run_result_aicpu.h"
 #include "common/run_terminal_accumulator.h"
+#include "scheduler/urma_watchdog_payload.h"
 #include "utils/thread_completion_gate.h"
 
 class Runtime;
@@ -49,12 +50,12 @@ struct AicpuExecutor {
     // positively reached the end of their audited path, so a run is a success
     // only when every one of them did rather than when none of them complained;
     // `terminal_publisher_` carries the finalizer's decision across teardown to
-    // the sole cleanup owner that publishes it. This runtime attaches no
-    // diagnostic payload: its scene lives in the AICore run control, which the
-    // supervisor already latches into the shared header.
+    // the sole cleanup owner that publishes it. Only the supervisor writes the
+    // watchdog snapshot, before releasing the other threads for shutdown.
     RunTerminalAccumulator terminal_;
     std::atomic<int32_t> normal_path_claims_{0};
     RunTerminalPublisher terminal_publisher_;
+    simpler::percounter::UrmaWatchdogSnapshot watchdog_snapshot_{};
 
     std::atomic<bool> shutdown_ready_{false};
     std::atomic<int32_t> shutdown_signaled_{0};

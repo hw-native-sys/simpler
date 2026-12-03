@@ -55,14 +55,22 @@ inline __aicore__ bool is_post_done_record(pto::comm::CompletionKind kind) {
     return kind == pto::comm::CompletionKind::SDMA_POST_DONE;
 }
 
+struct DefaultSessionBuilder {
+    template <typename Scratch>
+    __aicore__ bool
+    operator()(Scratch &scratch, __gm__ uint8_t *workspace, pto::comm::AsyncSession &session, uint32_t sync_id) const {
+        return pto::comm::BuildAsyncSession(scratch, workspace, session, sync_id);
+    }
+};
+
 // Deferred SDMA submit: reserve completion capacity, post, then commit the
 // post-done records exported by PTO-ISA. A zero-element transfer does not post.
 // A synchronous TPUT copies inline and needs no completion record, so it posts
 // before reserving and only reserves if the SDK unexpectedly returns a handle.
-template <typename Writer, typename Dst, typename Src, typename Scratch>
+template <typename Writer, typename Dst, typename Src, typename Scratch, typename BuildSession = DefaultSessionBuilder>
 inline __aicore__ SubmitResult submit_request(
     Writer &writer, Operation operation, Dst &dst, Src &src, Scratch &scratch, __gm__ uint8_t *workspace,
-    uint32_t sync_id, TputCompletion tput_completion = TputCompletion::ASYNC_POST
+    uint32_t sync_id, TputCompletion tput_completion = TputCompletion::ASYNC_POST, BuildSession build_session = {}
 ) {
     if (writer.error_code() != SIMPLER_ERROR_NONE) {
         publish(writer);
@@ -79,7 +87,7 @@ inline __aicore__ SubmitResult submit_request(
     }
 
     pto::comm::AsyncSession session;
-    if (!pto::comm::BuildAsyncSession(scratch, workspace, session, sync_id) || session.cfg.sdma.queueNum == 0) {
+    if (!build_session(scratch, workspace, session, sync_id) || session.cfg.sdma.queueNum == 0) {
         fail(writer, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
         publish(writer);
         return {SubmitState::REJECTED, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID, 0, 0};
@@ -119,13 +127,12 @@ inline __aicore__ SubmitResult submit_request(
     );
 }
 
-// The seven-argument submit_request remains the implementation. This overload
-// is the request-typed entry.
-template <typename Writer, typename Dst, typename Src, typename Scratch>
-inline __aicore__ SubmitResult submit_request(Writer &writer, Request<Dst, Src, Scratch> request) {
+template <typename Writer, typename Dst, typename Src, typename Scratch, typename BuildSession = DefaultSessionBuilder>
+inline __aicore__ SubmitResult
+submit_request(Writer &writer, Request<Dst, Src, Scratch> request, BuildSession build_session = {}) {
     return submit_request(
         writer, request.operation, request.dst, request.src, request.scratch, request.workspace, request.sync_id,
-        request.tput_completion
+        request.tput_completion, build_session
     );
 }
 

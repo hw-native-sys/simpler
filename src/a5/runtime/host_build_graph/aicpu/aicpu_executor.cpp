@@ -455,7 +455,16 @@ void AicpuExecutor::snapshot_run_terminal(Runtime *runtime, bool cores_retired) 
     // participant error whatever the audited-path answer is, which is why the
     // read stays and only the verdict is withheld.
     const bool normal_path = cores_retired && normal_path_claims_.load(std::memory_order_acquire) == aicpu_thread_num_;
-    terminal_publisher_.take(run_terminal_select(normal_path, header_status, terminal_), nullptr, 0);
+    const auto selection = run_terminal_select(normal_path, header_status, terminal_);
+    using namespace simpler::percounter;
+    if (watchdog_snapshot_.header.version == URMA_WATCHDOG_PAYLOAD_VERSION) {
+        terminal_publisher_.take(selection, &watchdog_snapshot_, sizeof(watchdog_snapshot_));
+    } else if (selection.code == -SIMPLER_ERROR_SCHEDULER_TIMEOUT) {
+        const UrmaWatchdogSnapshotHeader absent{0, 0, URMA_WATCHDOG_PAYLOAD_VERSION, 0, 0, 0};
+        terminal_publisher_.take(selection, &absent, sizeof(absent));
+    } else {
+        terminal_publisher_.take(selection, nullptr, 0);
+    }
 }
 
 void AicpuExecutor::handoff_run_terminal() {
@@ -473,6 +482,7 @@ void AicpuExecutor::reset_entry_state() {
     completion_gate_.reset();
     terminal_.reset();
     normal_path_claims_.store(0, std::memory_order_release);
+    watchdog_snapshot_.header.version = 0;
     shutdown_ready_.store(false, std::memory_order_release);
     shutdown_signaled_.store(0, std::memory_order_release);
     run_status_.store(0, std::memory_order_release);

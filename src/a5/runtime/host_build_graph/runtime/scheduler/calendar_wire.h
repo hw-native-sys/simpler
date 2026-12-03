@@ -25,6 +25,8 @@
 
 #pragma once
 
+#include <type_traits>
+
 #include <cstddef>
 #include <cstdint>
 
@@ -107,8 +109,51 @@ struct alignas(32) CalendarRange {
     uint32_t exit_wait_offset;
     uint32_t exit_wait_count;
     uint32_t graph_shell_id;
-    uint32_t phase_row_offset;  // Rows on this worker before this range, within this phase.
-    uint32_t pmu_offset;        // Optional, per invocation, one cell per packed row.
+    uint32_t phase_row_offset;            // Rows on this worker before this range, within this phase.
+    uint32_t pmu_offset;                  // Optional, per invocation, one cell per packed row.
+    uint32_t progress_offset{};           // Per-row state when this URMA lane can run a ready successor.
+    uint32_t collective_choice_offset{};  // This lane's one-based range row and its handshake stage.
+    uint32_t collective_lock_offset{};    // Locks multi-lane reservations within the phase.
+};
+
+// Only the assigned lane reads or writes this state. Its array starts on a private cache line.
+enum class CalendarRowState : uint32_t { Waiting, InputsReady, Retired };
+
+struct CalendarRowProgress {
+    uint64_t defer_cursor;
+    uint32_t next_input;
+    CalendarRowState state;
+    uint32_t collective_offset;  // Calendar-relative address of this row's collective, if any.
+};
+
+struct CalendarCollective {
+    uint64_t inputs_remaining;
+    uint64_t stage;  // One reservation per group. The first member records the release after all arrive.
+    uint32_t members_offset;
+    uint32_t member_count;
+};
+
+enum : uint64_t { CALENDAR_COLLECTIVE_OPEN, CALENDAR_COLLECTIVE_RESERVED, CALENDAR_COLLECTIVE_RELEASED };
+
+enum class CalendarChoiceStage : uint32_t { Granted, Reserved, Arrived, Released };
+
+#if defined(__CCE_AICORE__)
+#define PERCOUNTER_CALENDAR_AICORE [aicore]
+#else
+#define PERCOUNTER_CALENDAR_AICORE
+#endif
+
+// Zero is a free lane. The low word identifies the row throughout this reservation.
+PERCOUNTER_CALENDAR_AICORE inline constexpr uint64_t
+calendar_collective_choice(uint32_t row, CalendarChoiceStage stage) {
+    return (static_cast<uint64_t>(stage) << 32) | row;
+}
+
+#undef PERCOUNTER_CALENDAR_AICORE
+
+struct CalendarCollectiveMember {
+    uint32_t choice_offset;
+    uint32_t row;  // One-based within this member's range.
 };
 
 enum : uint16_t {
@@ -236,6 +281,14 @@ struct CalendarDispatchPatch {
 
 static_assert(sizeof(CalendarRangeHeader) == 40 && sizeof(CalendarPeerFanout) == 16);
 static_assert(sizeof(CalendarRange) == 64);
+static_assert(sizeof(CalendarRowProgress) == 24);
+static_assert(std::is_trivially_copyable_v<CalendarRowProgress> && std::is_standard_layout_v<CalendarRowProgress>);
+static_assert(sizeof(CalendarCollective) == 24);
+static_assert(std::is_trivially_copyable_v<CalendarCollective> && std::is_standard_layout_v<CalendarCollective>);
+static_assert(sizeof(CalendarCollectiveMember) == 8);
+static_assert(
+    std::is_trivially_copyable_v<CalendarCollectiveMember> && std::is_standard_layout_v<CalendarCollectiveMember>
+);
 static_assert(sizeof(CalendarExecutionRow) == 16);
 static_assert(sizeof(CalendarDispatch) == 32);
 static_assert(sizeof(CalendarExecutionExtra) == 32);

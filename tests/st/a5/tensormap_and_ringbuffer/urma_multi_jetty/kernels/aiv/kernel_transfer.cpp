@@ -39,47 +39,63 @@ inline __aicore__ void flush(__gm__ urma_test::TransferRecord *record) {
 }
 
 inline __aicore__ void fail(AsyncCtx &ctx, __gm__ urma_test::TransferRecord *record, int64_t status) {
-    record->status = status;
-    pto2::detail::set_urma_error(ctx, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
-    record->error = *ctx.completion_error_code;
-    flush(record);
+    if (ctx.completion_error_code && *ctx.completion_error_code == SIMPLER_ERROR_NONE)
+        pto2::detail::defer_error(ctx, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
+    if (record != nullptr) {
+        record->status = status;
+        record->error = ctx.completion_error_code ? *ctx.completion_error_code : SIMPLER_ERROR_ASYNC_COMPLETION_INVALID;
+        flush(record);
+    }
     pto2::detail::defer_flush(ctx);
 }
 }  // namespace
 
 extern "C" __aicore__ __attribute__((always_inline)) void kernel_entry(__gm__ int64_t *args) {
     AsyncCtx ctx = get_async_ctx(args);
-    const uint32_t logical = get_block_idx(args);
-    auto *record = reinterpret_cast<__gm__ urma_test::TransferRecord *>(ptr<int64_t>(args[3])) + logical;
+    const uint32_t slots = args[6];
+    const uint32_t block = get_block_idx(args);
+    const bool reuse_session = args[9] != 0;
+    const bool fixed_senders = args[10] != 0;
+    auto *records = reinterpret_cast<__gm__ urma_test::TransferRecord *>(ptr<int64_t>(args[3]));
+    auto *record = !fixed_senders && block < slots ? records + block : nullptr;
     auto *comm = reinterpret_cast<__gm__ CommContext *>(args[4]);
     const uint32_t elems = args[5];
-    const uint32_t slots = args[6];
     const uint32_t repeats = args[7];
     const uint32_t mode = args[8];
-    const bool reuse_session = args[9] != 0;
-    if (comm == nullptr || comm->rankId != 0 || comm->rankNum != 2 || logical >= slots || mode > 2) {
+    if (comm == nullptr || comm->rankId != 0 || comm->rankNum != 2 || (!fixed_senders && block >= slots) || mode > 2) {
         fail(ctx, record, -1);
         return;
     }
+    constexpr uint32_t peer = 1;
     const auto &workspace_desc = comm_workspace<CommWorkspaceKind::URMA>(*comm);
     auto *workspace = reinterpret_cast<__gm__ uint8_t *>(workspace_desc.addr);
+    using namespace pto::comm::urma;
     pto::comm::AsyncSession session;
-    if (!pto::comm::BuildAsyncSession<pto::comm::DmaEngine::URMA>(workspace, 1, session)) {
+    if (workspace_desc.size < sizeof(UrmaInfo) ||
+        !pto::comm::BuildAsyncSession<pto::comm::DmaEngine::URMA>(workspace, peer, session)) {
         fail(ctx, record, -2);
         return;
     }
-    auto *info = reinterpret_cast<__gm__ pto::comm::urma::UrmaInfo *>(workspace);
+    const auto *info = reinterpret_cast<const __gm__ UrmaInfo *>(workspace);
     const uint32_t jetties = session.cfg.urma.qpCount;
-    if (info->layout != pto::comm::urma::UrmaLayout::PER_PEER || jetties > urma_test::kMaxJetties) {
+    const uint32_t qp_base = session.qpIdxBase;
+    uint32_t row_base = 0;
+    if (info->layout != UrmaLayout::PER_PEER || info->rankCount != comm->rankNum || jetties == 0 ||
+        jetties > urma_test::kMaxJetties || jetties != info->jettiesPerCore || jetties > info->rowsPerPeer ||
+        qp_base % jetties != 0 || qp_base > info->rowsPerPeer - jetties ||
+        !simpler::urma::queue_row_for(workspace, peer, qp_base, row_base)) {
         fail(ctx, record, -3);
         return;
     }
-    const uint32_t row_base = info->rowsPerPeer + session.qpIdxBase;
-    auto *wq = reinterpret_cast<__gm__ pto::comm::urma::UrmaWQCtx *>(info->sqPtr) + row_base;
-    auto *cq = reinterpret_cast<__gm__ pto::comm::urma::UrmaCqCtx *>(info->scqPtr) + row_base;
-    record->qp_idx_base = session.qpIdxBase;
+    // A full cohort uses the physical sender's slot even when the scheduler rotates logical blocks.
+    const uint32_t logical = fixed_senders ? qp_base / jetties : block;
+    if (logical >= slots) return;
+    record = records + logical;
+    auto *wq = reinterpret_cast<__gm__ UrmaWQCtx *>(info->sqPtr) + row_base;
+    auto *cq = reinterpret_cast<__gm__ UrmaCqCtx *>(info->scqPtr) + row_base;
+    record->qp_idx_base = qp_base;
     record->jetties = jetties;
-    record->peer = 1;
+    record->peer = peer;
     record->rows_per_peer = info->rowsPerPeer;
     record->cycle_hz = static_cast<int64_t>(PLATFORM_PROF_SYS_CNT_FREQ);
     record->workspace_bytes = workspace_desc.size;
@@ -104,14 +120,15 @@ extern "C" __aicore__ __attribute__((always_inline)) void kernel_entry(__gm__ in
     auto *local_source = ptr<float>(args[0]) + static_cast<uint64_t>(logical) * elems;
     auto *local_peer_region = ptr<float>(mode == 0 ? args[0] : args[1]) + static_cast<uint64_t>(logical) * elems;
     const uint64_t remote_offset = reinterpret_cast<uint64_t>(local_peer_region) - comm->windowsIn[0];
-    auto *remote = pto2::urma_backend::peer_mr_ptr<float>(workspace, 1, remote_offset);
+    auto *remote = pto2::urma_backend::peer_mr_ptr<float>(workspace, peer, remote_offset);
     auto *out = ptr<float>(args[2]) + static_cast<uint64_t>(logical) * elems;
     auto src = data(mode == 1 ? local_source : remote, elems);
     auto dst = data(mode == 1 ? remote : out, elems);
     const uint32_t before = *ctx.completion_count;
     record->begin_cycles = get_sys_cnt();
     for (uint32_t rep = 0; rep < repeats; ++rep) {
-        const auto request = mode == 1 ? UrmaTput(dst, src, workspace_desc, 1) : UrmaTget(dst, src, workspace_desc, 1);
+        const auto request =
+            mode == 1 ? UrmaTput(dst, src, workspace_desc, peer) : UrmaTget(dst, src, workspace_desc, peer);
         const bool ok = reuse_session ? send_request_entry(ctx, request, session) : send_request_entry(ctx, request);
         if (!ok) {
             fail(ctx, record, -4);

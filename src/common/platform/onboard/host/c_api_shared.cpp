@@ -25,7 +25,9 @@
  */
 
 #include "host/host_dependency_capture_scope.h"
+#include <chrono>
 #include <optional>
+#include <thread>
 #include "callable.h"
 #include "callable_protocol.h"
 #include "call_config.h"
@@ -184,6 +186,7 @@ void runtime_collect_completion_feedback_impl(const Runtime *runtime, const Host
  */
 int release_run_bindings_impl(Runtime *runtime, const HostApi *api);
 extern "C" int set_run_ccu_workspace_impl(Runtime *, uint64_t) __attribute__((weak));
+extern "C" int acquire_hbg_urma_run(void *, const uint64_t *, int32_t, UrmaRunLease *) __attribute__((weak));
 __attribute__((weak)) int concurrent_native_prepare_supported_impl(void) { return 0; }
 /**
  * Whether this runtime publishes a device-teardown report.
@@ -868,10 +871,10 @@ int device_begin_domain_session_release_ctx(DeviceContextHandle ctx, uint64_t se
     }
 }
 
-int device_finish_domain_session_release_ctx(DeviceContextHandle ctx, uint64_t session, int confirmed) {
+int device_finish_domain_session_release_ctx(DeviceContextHandle ctx, uint64_t session, int outcome) {
     if (ctx == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
     try {
-        return static_cast<DeviceRunnerBase *>(ctx)->finish_domain_session_release(session, confirmed != 0) ?
+        return static_cast<DeviceRunnerBase *>(ctx)->finish_domain_session_release(session, outcome) ?
                    0 :
                    PTO_RUNTIME_ERR_INVALID_STATE;
     } catch (...) {
@@ -890,10 +893,10 @@ int device_begin_domain_release_ctx(DeviceContextHandle ctx, uint64_t session, u
     }
 }
 
-int device_finish_domain_release_ctx(DeviceContextHandle ctx, uint64_t session, uint64_t allocation, int confirmed) {
+int device_finish_domain_release_ctx(DeviceContextHandle ctx, uint64_t session, uint64_t allocation, int outcome) {
     if (ctx == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
     try {
-        return static_cast<DeviceRunnerBase *>(ctx)->finish_domain_buffer_release(session, allocation, confirmed != 0) ?
+        return static_cast<DeviceRunnerBase *>(ctx)->finish_domain_buffer_release(session, allocation, outcome) ?
                    0 :
                    PTO_RUNTIME_ERR_INVALID_STATE;
     } catch (...) {
@@ -2162,6 +2165,23 @@ static int prepare_native_run(
         // is still active and apply_call_config was skipped.
         runner->begin_host_phase_run(state->descriptor.pipeline_slot, DfxRunConfig::from(*config));
 
+        if (args != nullptr && acquire_hbg_urma_run != nullptr) {
+            const auto generation = runner->device_health().generation();
+            const auto &call = *static_cast<const ChipStorageTaskArgs *>(args);
+            rc = runner->urma_comm_context()->acquire([&](void *comm) {
+                return acquire_hbg_urma_run(comm, call.scalar_data(), call.scalar_count(), &state->host_api.urma);
+            });
+            if (rc == COMM_DOMAIN_ADMISSION_STOPPED && overlaps_active_run) rc = PTO_RUNTIME_ERR_PREPARED_INCOMPATIBLE;
+            if (rc != 0) return cleanup_failed_prepare(state, rc, thread_attached);
+            auto &urma = state->host_api.urma;
+            if (!urma.domains.empty()) {
+                urma.launch_permission = runner->acquire_urma_launch_permission(
+                    generation, urma.stopped_scan ? urma.stopped_scan->thread : nullptr
+                );
+                if (urma.launch_permission.expired())
+                    return cleanup_failed_prepare(state, PTO_RUNTIME_ERR_INVALID_STATE, thread_attached);
+            }
+        }
         runner->configure_arena_initialization(
             state->descriptor.pipeline_slot, runner->execution_mode_latch().is_latched() &&
                                                  !DfxRunConfig::from(state->config).diagnostics_any() &&
@@ -2623,9 +2643,44 @@ static void collect_completion_feedback(OnboardNativeRunContext *state) {
     runtime_collect_completion_feedback_impl(state->runtime.get(), &state->host_api);
 }
 
-static int retire_completed_native_run(OnboardNativeRunContext *state) {
+// The stopped chip cannot post again. Its exclusive queue claims last through physical retirement.
+static UrmaWait urma_wait_budget(const OnboardNativeRunContext *state) {
+    return state->host_api.urma.domains.empty() ? UrmaWait::poll() :
+                                                  UrmaWait::for_ms(state->runner->stream_sync_timeout_ms());
+}
+
+static int stopped_urma_queue_status(OnboardNativeRunContext *state, UrmaWait mode) {
+    if (state->host_api.urma.domains.empty() || state->urma_drained_after_chip_stop.load(std::memory_order_acquire))
+        return SIMPLER_NATIVE_RUN_POLL_COMPLETE;
+    auto &urma = state->host_api.urma;
+    // An observed execution error is already deliverable. A later finalize
+    // can collect late queue evidence without replacing that error.
+    const auto status =
+        state->completion_rc != 0 ? urma.check_stopped_queues_once(mode) : urma.check_stopped_queues(mode);
+    if (observed_urma_queue_state(status) == UrmaScanState::PENDING) return SIMPLER_NATIVE_RUN_POLL_NOT_READY;
+    if (status != UrmaScanState::READY) return SIMPLER_NATIVE_RUN_POLL_ERROR;
+    state->urma_drained_after_chip_stop.store(true, std::memory_order_release);
+    return SIMPLER_NATIVE_RUN_POLL_COMPLETE;
+}
+
+static int retire_completed_native_run(OnboardNativeRunContext *state, UrmaWait mode) {
     if (state->execution_retired) return SIMPLER_NATIVE_RUN_POLL_COMPLETE;
     if (state->active_execution == nullptr) return SIMPLER_NATIVE_RUN_POLL_ERROR;
+    if (!state->host_api.urma.domains.empty()) {
+        const auto &prepared = state->active_execution->prepared;
+        if (!prepared) return SIMPLER_NATIVE_RUN_POLL_ERROR;
+        // Blocking and cooperative waits can prove the chip has stopped before
+        // stream retirement. Poll only when there is no retained proof.
+        if (!prepared->physical_complete) {
+            if (!prepared->resources_owned) return SIMPLER_NATIVE_RUN_POLL_ERROR;
+            const int rc = state->runner->poll_execution(*state->active_execution);
+            if (rc != SIMPLER_NATIVE_RUN_POLL_COMPLETE) return rc;
+        }
+        const int queues = stopped_urma_queue_status(state, mode);
+        if (queues == SIMPLER_NATIVE_RUN_POLL_NOT_READY && mode.blocking())
+            return SIMPLER_NATIVE_RUN_URMA_DRAIN_PENDING;
+        if (queues != SIMPLER_NATIVE_RUN_POLL_COMPLETE) return queues;
+    }
     const int rc = state->runner->retire_completed_execution(*state->active_execution);
     if (rc != SIMPLER_NATIVE_RUN_POLL_COMPLETE) return rc;
     note_workspace_fact(state, WorkspaceManager::RunFact::DrainProvedComplete);
@@ -2672,6 +2727,8 @@ static int retire_completed_native_run(OnboardNativeRunContext *state) {
         state->runner->release_native_run_reservation(state);
         state->runner_reserved = false;
     }
+    state->chip_complete_waiting_for_urma = false;
+    state->host_api.urma.retire_queues();
     state->physical_complete = true;
     state->execution_retired = true;
     state->phase.store(NativeRunPhase::Complete, std::memory_order_release);
@@ -2690,11 +2747,20 @@ int simpler_query_run_completion(DeviceContextHandle ctx, RuntimeHandle runtime)
         const auto &prepared = state->active_execution->prepared;
         // A failed drain also retires the progress slot. Once its boundaries
         // are gone, only the carrier's recorded physical evidence is usable.
-        if (!prepared || !prepared->resources_owned)
-            return prepared && prepared->physical_complete ? SIMPLER_NATIVE_RUN_POLL_COMPLETE :
-                                                             SIMPLER_NATIVE_RUN_POLL_ERROR;
+        if (!prepared) return SIMPLER_NATIVE_RUN_POLL_ERROR;
+        if (!prepared->resources_owned) {
+            if (!prepared->physical_complete) return SIMPLER_NATIVE_RUN_POLL_ERROR;
+            if (state->host_api.urma.domains.empty()) return SIMPLER_NATIVE_RUN_POLL_COMPLETE;
+        }
         if (state->runner->enter_run_thread() != 0) return SIMPLER_NATIVE_RUN_POLL_ERROR;
-        return state->runner->poll_execution(*state->active_execution);
+        // A borrowed stream has a separate caller-tail fence even after the chip stops.
+        const bool use_urma_stop_proof =
+            prepared->physical_complete && prepared->caller_stream == nullptr && !state->host_api.urma.domains.empty();
+        if (prepared->resources_owned && !use_urma_stop_proof) {
+            const int poll = state->runner->poll_execution(*state->active_execution);
+            if (poll != SIMPLER_NATIVE_RUN_POLL_COMPLETE) return poll;
+        }
+        return stopped_urma_queue_status(state, UrmaWait::poll());
     } catch (...) {
         return SIMPLER_NATIVE_RUN_POLL_ERROR;
     }
@@ -2724,7 +2790,7 @@ int simpler_poll_run(DeviceContextHandle ctx, RuntimeHandle runtime) {
         const int attach_rc = state->runner->enter_run_thread();
         if (attach_rc != 0) return SIMPLER_NATIVE_RUN_POLL_ERROR;
         if (state->poll_peer_cancel() != 0) return SIMPLER_NATIVE_RUN_POLL_ERROR;
-        return retire_completed_native_run(state);
+        return retire_completed_native_run(state, UrmaWait::poll());
     } catch (...) {
         return SIMPLER_NATIVE_RUN_POLL_ERROR;
     }
@@ -2746,6 +2812,7 @@ static int advance_native_run_observation(
         const int attach_rc = state->runner->enter_run_thread();
         if (attach_rc != 0) return attach_rc;
         if (state->active_execution == nullptr) return PTO_RUNTIME_ERR_INVALID_STATE;
+        const auto budget = cooperative ? UrmaWait::poll() : urma_wait_budget(state);
         const std::optional<int> cancel_rc = cooperative ? state->progress_peer_cancel_observation() :
                                                            std::optional<int>(state->await_peer_cancel_progress());
         if (!cancel_rc) return 0;
@@ -2755,14 +2822,17 @@ static int advance_native_run_observation(
                           std::optional<int>(state->runner->wait_execution_proofs(*state->active_execution));
         if (!progress) return 0;
         if (*progress != 0) return *progress;
-        const int retire_rc = retire_completed_native_run(state);
-        // Physical proof is sticky, but stream-pair retirement can still be
-        // temporarily unavailable. Keep the carrier live for the next progress
-        // call; only the blocking API requires retirement before it returns.
+        const int retire_rc = retire_completed_native_run(state, budget);
+        if (retire_rc == SIMPLER_NATIVE_RUN_POLL_COMPLETE) {
+            *complete = 1;
+            return 0;
+        }
+        if (state->completion_rc != 0) return state->completion_rc;
+        // Cooperative progress leaves both an outstanding queue scan and a busy
+        // stream-pair retirement to the next call. Blocking queue expiry is
+        // reported separately by retire_completed_native_run.
         if (retire_rc == SIMPLER_NATIVE_RUN_POLL_NOT_READY) return cooperative ? 0 : PTO_RUNTIME_ERR_INTERNAL;
-        if (retire_rc != SIMPLER_NATIVE_RUN_POLL_COMPLETE) return retire_rc;
-        *complete = 1;
-        return 0;
+        return retire_rc;
     } catch (...) {
         return PTO_RUNTIME_ERR_INTERNAL;
     }
@@ -2777,15 +2847,34 @@ int simpler_wait_run_completion(DeviceContextHandle ctx, RuntimeHandle runtime) 
     return advance_native_run_observation(ctx, runtime, &complete, false, "simpler_wait_run_completion");
 }
 
-int simpler_wait_run(DeviceContextHandle ctx, RuntimeHandle runtime) {
-    OnboardNativeRunContext *state = native_run_context(ctx, runtime, "simpler_wait_run");
-    if (state == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
+// The chip's stream result is already recorded. Keep an unready engine retryable.
+static int finish_stopped_urma_wait(OnboardNativeRunContext *state, UrmaWait budget) {
+    const int queues = stopped_urma_queue_status(state, budget);
+    if (queues != SIMPLER_NATIVE_RUN_POLL_COMPLETE) {
+        if (state->completion_rc != 0) return state->completion_rc;
+        if (queues == SIMPLER_NATIVE_RUN_POLL_NOT_READY) return SIMPLER_NATIVE_RUN_WAIT_INCOMPLETE;
+        state->completion_rc = PTO_RUNTIME_ERR_INTERNAL;
+        state->runner->invalidate_arena_initialization();
+        return state->completion_rc;
+    }
+    state->chip_complete_waiting_for_urma = false;
+    state->host_api.urma.retire_queues();
+    state->physical_complete = true;
+    emit_native_run_runner_wall(state);
+    note_workspace_fact(state, WorkspaceManager::RunFact::DrainProvedComplete);
+    state->phase.store(NativeRunPhase::Complete, std::memory_order_release);
+    return state->completion_rc;
+}
+
+static int wait_native_run(OnboardNativeRunContext *state, UrmaWait budget) {
     if (state->caller_owns_submission) return PTO_RUNTIME_ERR_UNSUPPORTED;
     if (state->phase.load(std::memory_order_acquire) == NativeRunPhase::Prepared) return PTO_RUNTIME_ERR_INTERNAL;
-    if (state->result_observed) return state->completion_rc;
+    if (state->result_observed && (!state->chip_complete_waiting_for_urma || state->completion_rc != 0))
+        return state->completion_rc;
     // Context refusal precedes observation and remains retryable.
     const int attach_rc = state->runner->enter_run_thread();
     if (attach_rc != 0) return attach_rc;
+    if (state->chip_complete_waiting_for_urma) return finish_stopped_urma_wait(state, budget);
     DrainOutcome drain{};
     note_workspace_fact(state, WorkspaceManager::RunFact::DrainAttempted);
     try {
@@ -2809,13 +2898,23 @@ int simpler_wait_run(DeviceContextHandle ctx, RuntimeHandle runtime) {
     if (state->completion_rc == 0) state->completion_rc = drain.combined();
     if (state->completion_rc != 0) state->runner->invalidate_arena_initialization();
     state->result_observed = true;
+    if (drain.physical_complete && !state->host_api.urma.domains.empty()) {
+        state->chip_complete_waiting_for_urma = true;
+        return finish_stopped_urma_wait(state, budget);
+    }
     state->physical_complete = state->physical_complete || drain.physical_complete;
     if (state->physical_complete) {
+        state->host_api.urma.retire_queues();
         note_workspace_fact(state, WorkspaceManager::RunFact::DrainProvedComplete);
         state->phase.store(NativeRunPhase::Complete, std::memory_order_release);
     }
     emit_native_run_runner_wall(state);
     return state->completion_rc;
+}
+
+int simpler_wait_run(DeviceContextHandle ctx, RuntimeHandle runtime) {
+    auto *state = native_run_context(ctx, runtime, "simpler_wait_run");
+    return state ? wait_native_run(state, urma_wait_budget(state)) : PTO_RUNTIME_ERR_INTERNAL;
 }
 
 /**
@@ -2903,7 +3002,10 @@ int simpler_probe_run_retention(
             // The device half alone, exactly as the ordinary wait decides it: a
             // diagnostics ownership failure still fails the run, and is not
             // evidence that the device finished.
-            if (successor_drain.device_rc == 0) {
+            const bool stopped =
+                successor_drain.physical_complete &&
+                stopped_urma_queue_status(successor, urma_wait_budget(successor)) == SIMPLER_NATIVE_RUN_POLL_COMPLETE;
+            if (successor_drain.device_rc == 0 && stopped) {
                 note_workspace_fact(successor, WorkspaceManager::RunFact::DrainProvedComplete);
             }
             // The fixture drained it, so it reaches finalize in the same phase an
@@ -2911,7 +3013,9 @@ int simpler_probe_run_retention(
             // a zero: a context starts at -1 so a run that never completed cannot
             // read as success, and the fixture performed this run's launch and
             // drain, so it is what decides.
-            successor->physical_complete = successor_drain.physical_complete;
+            successor->physical_complete = stopped;
+            if (stopped) successor->host_api.urma.retire_queues();
+            successor->chip_complete_waiting_for_urma = successor_drain.physical_complete && !stopped;
             successor->completion_rc = report->successor_drain_rc;
             if (successor->completion_rc != 0) successor->runner->invalidate_arena_initialization();
             successor->phase.store(NativeRunPhase::Complete, std::memory_order_release);
@@ -2989,12 +3093,17 @@ static int finalize_native_run(
     }
     auto *prepared =
         state->active_execution ? state->active_execution->prepared.get() : state->prepared_execution.get();
+    const auto budget = urma_wait_budget(state);
     const bool caller_submitted = state->caller_owns_submission && state->active_execution != nullptr;
     if (caller_submitted && !state->physical_complete) {
-        const int rc = state->runner->finish_caller_submission(*state->active_execution);
-        if (rc != 0) return rc;
-        state->physical_complete = true;
-        note_workspace_fact(state, WorkspaceManager::RunFact::DrainProvedComplete);
+        if (!state->chip_complete_waiting_for_urma) {
+            const int rc = state->runner->finish_caller_submission(*state->active_execution);
+            if (rc != 0) return rc;
+            // Later work on the caller's stream does not belong to this submission.
+            state->chip_complete_waiting_for_urma = true;
+        }
+        const int rc = finish_stopped_urma_wait(state, budget);
+        if (!state->physical_complete) return rc;
     }
     if (prepared && prepared->diagnostic_window_open) {
         const int rc = state->runner->close_caller_diagnostics(*prepared);
@@ -3005,11 +3114,15 @@ static int finalize_native_run(
                                               WorkspaceManager::RunFact::NoDeviceSubmission
     );
     if (!transfer && !state->result_observed && launched && attach_rc == 0) {
-        execution_rc = simpler_wait_run(ctx, runtime);
+        execution_rc = wait_native_run(state, budget);
         if (execution_rc == SIMPLER_NATIVE_RUN_WAIT_INCOMPLETE && !state->physical_complete) return execution_rc;
     }
     state->completion_rc = execution_rc;
     if ((launched || caller_submitted) && execution_rc != 0) state->runner->invalidate_arena_initialization();
+    if (state->chip_complete_waiting_for_urma) {
+        execution_rc = finish_stopped_urma_wait(state, budget);
+        if (!state->physical_complete) return execution_rc;
+    }
     if (launched && !state->physical_complete) {
         // A cached error is not permission to release a live or unknown reader.
         // Keep the carrier, IO, actual streams and all unresolved cleanup debt.
@@ -3252,8 +3365,12 @@ int simpler_run(
     int rc = simpler_prepare_run(ctx, runtime, callable_id, args, config, descriptor);
     if (rc != 0) return rc;
     rc = simpler_launch_run(ctx, runtime);
-    if (rc == 0) rc = simpler_wait_run(ctx, runtime);
-    int finalize_rc = simpler_finalize_run(ctx, runtime);
+    if (rc == 0) {
+        rc = simpler_wait_run(ctx, runtime);
+        // Finalize rechecks an outstanding queue and returns its terminal result.
+        if (rc == SIMPLER_NATIVE_RUN_WAIT_INCOMPLETE) rc = 0;
+    }
+    const int finalize_rc = simpler_finalize_run(ctx, runtime);
     return finalize_rc != 0 ? finalize_rc : rc;
 }
 

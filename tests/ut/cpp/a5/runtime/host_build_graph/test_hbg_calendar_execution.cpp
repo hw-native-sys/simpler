@@ -11,6 +11,16 @@
 
 #include "inner_kernel.h"
 #include "runtime_types.h"
+#include "scheduler/profiling_record.h"
+
+namespace simpler::percounter {
+namespace {
+template <>
+struct TaskProfileCompilation<> {
+    static constexpr bool enabled = true;
+};
+}  // namespace
+}  // namespace simpler::percounter
 
 uint64_t get_aicore_report_epoch();
 #include "lane_loop.h"
@@ -174,6 +184,9 @@ struct CalendarDeferTest : testing::Test {
         ASSERT_TRUE(percounter_calendar_seal(producer, &extra, true, &timing, 0, &deferred));
         ASSERT_TRUE(deferred);
     }
+
+    void run_collective_notifier(bool mixed);
+    void run_competing_collectives(bool partial_overlap);
 };
 
 TEST(CalendarLifecycle, EarlyAndLateWorkersAcknowledgeOnlyTheirOwnRejectedExitAcrossWrap) {
@@ -286,6 +299,480 @@ TEST_F(CalendarDeferTest, RegistrationSetsFlagWithoutReleasingTheTaskOrGraph) {
     EXPECT_EQ(shell_done, 1U);
     EXPECT_EQ(control.async_settled, 1U);
     EXPECT_GE(sample.defer_completion, sample.defer_register);
+}
+
+TEST_F(CalendarDeferTest, SecondCollectiveCanFollowAnInOrderRetirement) {
+    struct Program {
+        CalendarRangeHeader header{};
+        uint64_t choice{};
+        uint64_t lock{};
+        CalendarCollective collective{};
+        CalendarCollectiveMember member{};
+        CalendarDispatch binding{};
+        CalendarExecutionRow rows[3]{};
+        CalendarRowProgress progress[3]{};
+    } program;
+    control.async_registered = 1;
+    program.collective = {1, CALENDAR_COLLECTIVE_OPEN, offsetof(Program, member), 1};
+    program.member = {offsetof(Program, choice), 2};
+    program.progress[0].state = CalendarRowState::InputsReady;
+    program.progress[1].collective_offset = offsetof(Program, collective);
+    // Row 0 retired in order. Row 2 is also ready and makes a missed row 1 observable.
+    uint32_t next = 0, selected = 0;
+    ASSERT_TRUE(percounter_calendar_next_ready_row(
+        producer, program.rows, reinterpret_cast<const uint8_t *>(&program.binding),
+        reinterpret_cast<const uint8_t *>(&program), sizeof(program), program.progress, 1, 3, next, selected,
+        &program.choice, &program.lock
+    ));
+    EXPECT_EQ(selected, 1u);
+    EXPECT_EQ(program.collective.inputs_remaining, 0u);
+    EXPECT_EQ(program.choice, 2u);
+}
+
+void CalendarDeferTest::run_collective_notifier(bool mixed) {
+    struct Program {
+        CalendarRangeHeader header{};
+        uint64_t lock{};
+        uint64_t choices[2]{};
+        CalendarCollective collectives[2]{};
+        CalendarCollectiveMember members[2][2]{};
+        CalendarDispatch bindings[2]{};
+        CalendarExecutionExtra extras[2]{};
+        CalendarWait waits[2]{};
+        CalendarExecutionRow rows[2][2]{};
+        CalendarLocalJoin joins[2]{};
+        alignas(64) CalendarRowProgress progress[2][2]{};
+    } program;
+    alignas(32) uint32_t cube_done = 1, consumed = 0, notified = 0;
+    constexpr uint32_t binding = offsetof(Program, bindings);
+    constexpr uint32_t waits = offsetof(Program, waits) - binding;
+    constexpr uint32_t extras = offsetof(Program, extras) - binding;
+    program.waits[0] = wait;
+    program.waits[1] = {reinterpret_cast<uint64_t>(&cube_done) | CALENDAR_WAIT_NOTIFY, 1};
+    program.bindings[0] = {0, 0, percounter_soc_sram_add_address(reinterpret_cast<uint64_t>(&consumed)), waits, extras};
+    DispatchPayload args{};
+    args.args[0] = reinterpret_cast<uint64_t>(&signal);
+    const PercounterKernelFunc notify = [](int64_t *args) {
+        percounter_gm_store(*reinterpret_cast<uint32_t *>(args[0]), uint32_t{1});
+    };
+    program.bindings[1] = {
+        reinterpret_cast<uint64_t>(notify), reinterpret_cast<uint64_t>(&args),
+        percounter_soc_sram_add_address(reinterpret_cast<uint64_t>(&notified)), waits + sizeof(CalendarWait),
+        extras + sizeof(CalendarExecutionExtra)
+    };
+    seal(sample);
+    PercounterSsbufRegion cluster{};
+    cluster.mix.arrive[2] = 37;
+    cluster.mix.release[1] = 38;
+    std::array<LaneConfig, 2> lanes{producer, producer};
+    std::array<bool, 2> ok{};
+    std::array<uint32_t, 2> exited{};
+    const auto run = [&](uint32_t i) {
+        auto &lane = lanes[i];
+        lane.cluster_lane = i + 1;
+        lane.bind_ssbuf(&cluster);
+        CalendarRange range{};
+        range.rows_offset = offsetof(Program, rows) + i * sizeof(program.rows[0]);
+        range.row_count = 2;
+        range.binding_offset = binding;
+        range.progress_offset = offsetof(Program, progress) + i * sizeof(program.progress[0]);
+        range.collective_lock_offset = offsetof(Program, lock);
+        range.collective_choice_offset = offsetof(Program, choices) + i * sizeof(uint64_t);
+        ok[i] = percounter_calendar_execute_range(
+            lane, reinterpret_cast<const uint8_t *>(&program), sizeof(program), range, 0, 0, 0, i + 1
+        );
+        percounter_gm_store(exited[i], uint32_t{1});
+    };
+    for (uint16_t i = 0; i < 2; ++i) {
+        const auto dispatch = static_cast<uint32_t>(i * sizeof(CalendarDispatch));
+        auto &join = program.joins[i];
+        join.leader_lane = 1;
+        join.arrive[1] = join.arrive[2] = i + 1U;
+        for (uint16_t lane = 0; lane < 2; ++lane) {
+            auto &row = program.rows[lane][i];
+            row = {
+                dispatch,
+                0,
+                mixed ? uint16_t{0} : lane,
+                mixed ? uint16_t{1} : uint16_t{2},
+                1,
+                static_cast<uint16_t>(
+                    (lane + 1) | (mixed ? 0 : CALENDAR_EXEC_SYNC_START) | (i == 0 ? CALENDAR_EXEC_CONTROL : 0)
+                )
+            };
+            if (mixed)
+                row.mix_delta = reinterpret_cast<const uint8_t *>(&join) - reinterpret_cast<const uint8_t *>(&row);
+        }
+        program.collectives[i] = {
+            2, CALENDAR_COLLECTIVE_OPEN,
+            static_cast<uint32_t>(offsetof(Program, members) + i * sizeof(program.members[0])), 2
+        };
+        for (uint32_t lane = 0; lane < 2; ++lane) {
+            program.members[i][lane] = {
+                static_cast<uint32_t>(offsetof(Program, choices) + lane * sizeof(uint64_t)), i + 1U
+            };
+            program.progress[lane][i].collective_offset =
+                offsetof(Program, collectives) + i * sizeof(CalendarCollective);
+        }
+    }
+    std::thread first(run, 0), second(run, 1);
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+    while ((percounter_gm_read(exited[0]) == 0 || percounter_gm_read(exited[1]) == 0) &&
+           std::chrono::steady_clock::now() < deadline)
+        std::this_thread::yield();
+    if (percounter_gm_read(exited[0]) == 0 || percounter_gm_read(exited[1]) == 0)
+        percounter_gm_store(control.lane_error, uint64_t{1});
+    first.join();
+    second.join();
+    EXPECT_EQ(ok, (std::array<bool, 2>{true, true}));
+    EXPECT_EQ(notified, 2U);
+    EXPECT_EQ(consumed, 2U);
+    EXPECT_EQ(control.async_settled, 1U);
+    for (const auto &cohort : program.collectives) {
+        EXPECT_EQ(cohort.inputs_remaining, 0U);
+        EXPECT_EQ(cohort.stage, CALENDAR_COLLECTIVE_RELEASED);
+    }
+    EXPECT_EQ(program.choices[0], 0U);
+    EXPECT_EQ(program.choices[1], 0U);
+    EXPECT_EQ(cluster.mix.arrive[2], 37U);
+    EXPECT_EQ(cluster.mix.release[1], 38U);
+}
+
+TEST_F(CalendarDeferTest, SharedAivsRunReadyNotifierBeforeBlockedConsumerCollective) { run_collective_notifier(false); }
+
+TEST_F(CalendarDeferTest, MixedCollectiveUsesOwnArrivalsWhenReversingCalendarOrder) { run_collective_notifier(true); }
+
+void CalendarDeferTest::run_competing_collectives(bool partial_overlap) {
+    struct Program {
+        CalendarRangeHeader header{};
+        uint64_t lock{};
+        uint64_t choices[3]{};
+        CalendarCollective collectives[2]{};
+        CalendarCollectiveMember members[2][2]{};
+        CalendarDispatch binding{};
+        CalendarWait gate{};
+        CalendarExecutionRow rows[3]{};
+        alignas(64) CalendarRowProgress progress[3][3]{};
+    } program;
+    alignas(32) uint32_t blocked = 0;
+    program.rows[0].wait_count = 1;
+    program.gate = {reinterpret_cast<uint64_t>(&blocked) | CALENDAR_WAIT_NOTIFY, 1};
+    program.binding.waits_offset = offsetof(Program, gate) - offsetof(Program, binding);
+    control.async_registered = 1;
+    const uint32_t lane_count = partial_overlap ? 3 : 2;
+    for (uint32_t lane = 0; lane < lane_count; ++lane)
+        for (uint32_t row : {1U, 2U})
+            program.progress[lane][row].state = CalendarRowState::Retired;
+    for (uint32_t group = 0; group < 2; ++group) {
+        program.collectives[group] = {
+            2, CALENDAR_COLLECTIVE_OPEN,
+            static_cast<uint32_t>(offsetof(Program, members) + group * sizeof(program.members[0])), 2
+        };
+        const uint32_t start = partial_overlap ? group : 0;
+        for (uint32_t lane = start; lane < start + 2; ++lane) {
+            program.members[group][lane - start] = {
+                static_cast<uint32_t>(offsetof(Program, choices) + lane * sizeof(uint64_t)), group + 2
+            };
+            program.progress[lane][group + 1].collective_offset =
+                offsetof(Program, collectives) + group * sizeof(CalendarCollective);
+            program.progress[lane][group + 1].state = CalendarRowState::Waiting;
+        }
+    }
+    std::array<std::array<uint32_t, 2>, 3> selections{};
+    std::array<uint32_t, 3> exited{};
+    std::array<LaneConfig, 3> lanes{producer, producer, producer};
+    const auto run = [&](uint32_t lane) {
+        uint32_t next = lane % 2 + 1;
+        const uint32_t selections_count = partial_overlap && lane != 1 ? 1 : 2;
+        for (uint32_t i = 0; i < selections_count; ++i) {
+            auto &selected = selections[lane][i];
+            auto *image = reinterpret_cast<const uint8_t *>(&program);
+            auto *binding = reinterpret_cast<const uint8_t *>(&program.binding);
+            if (!percounter_calendar_next_ready_row(
+                    lanes[lane], program.rows, binding, image, sizeof(program), program.progress[lane], 0, 3, next,
+                    selected, &program.choices[lane], &program.lock
+                ))
+                break;
+            auto &row = program.progress[lane][selected];
+            if (!percounter_calendar_wait_collective(
+                    lanes[lane], image, sizeof(program), row.collective_offset, program.choices[lane], selected + 1
+                ))
+                break;
+            row.state = CalendarRowState::Retired;
+            percounter_gm_store(program.choices[lane], uint64_t{0});
+        }
+        percounter_gm_store(exited[lane], uint32_t{1});
+    };
+    std::vector<std::thread> workers;
+    for (uint32_t lane = 0; lane < lane_count; ++lane)
+        workers.emplace_back(run, lane);
+    const auto all_exited = [&] {
+        for (uint32_t lane = 0; lane < lane_count; ++lane)
+            if (percounter_gm_read(exited[lane]) == 0) return false;
+        return true;
+    };
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+    while (!all_exited() && std::chrono::steady_clock::now() < deadline)
+        std::this_thread::yield();
+    if (!all_exited()) percounter_gm_store(control.lane_error, uint64_t{1});
+    for (auto &worker : workers)
+        worker.join();
+    EXPECT_EQ(control.lane_error, 0U);
+    if (partial_overlap) {
+        EXPECT_EQ(selections[0][0], 1U);
+        EXPECT_EQ(selections[2][0], 2U);
+    } else {
+        EXPECT_EQ(selections[0], selections[1]);
+    }
+    auto chosen = selections[1];
+    std::sort(chosen.begin(), chosen.end());
+    EXPECT_EQ(chosen, (std::array<uint32_t, 2>{1, 2}));
+    for (const auto &cohort : program.collectives) {
+        EXPECT_EQ(cohort.inputs_remaining, 0U);
+        EXPECT_EQ(cohort.stage, CALENDAR_COLLECTIVE_RELEASED);
+    }
+}
+
+TEST_F(CalendarDeferTest, CompetingCollectivesChooseTheSameRowFromDifferentScanPositions) {
+    run_competing_collectives(false);
+}
+
+TEST_F(CalendarDeferTest, PartiallyOverlappingCollectivesUseOnlyTheirOwnLanes) { run_competing_collectives(true); }
+
+TEST_F(CalendarDeferTest, ReservedChoiceIsNotSelectedBeforeGrant) {
+    struct Program {
+        CalendarRangeHeader header{};
+        uint64_t lock{1};
+        uint64_t choices[2]{calendar_collective_choice(1, CalendarChoiceStage::Reserved), 0};
+        CalendarCollective group{};
+        CalendarCollectiveMember members[2]{};
+        CalendarDispatch binding{};
+        CalendarExecutionRow row{0, 0, 0, 2, 0, 1 | CALENDAR_EXEC_SYNC_START};
+        alignas(64) CalendarRowProgress progress{};
+    } program;
+    program.group = {0, CALENDAR_COLLECTIVE_RESERVED, offsetof(Program, members), 2};
+    program.members[0] = {offsetof(Program, choices), 1};
+    program.members[1] = {offsetof(Program, choices) + sizeof(uint64_t), 1};
+    program.progress.state = CalendarRowState::InputsReady;
+    program.progress.collective_offset = offsetof(Program, group);
+    const auto *image = reinterpret_cast<const uint8_t *>(&program);
+    const auto *binding = reinterpret_cast<const uint8_t *>(&program.binding);
+    const auto select = [&](uint32_t &selected) {
+        uint32_t next = 0;
+        return percounter_calendar_next_ready_row(
+            producer, &program.row, binding, image, sizeof(program), &program.progress, 0, 1, next, selected,
+            &program.choices[0], &program.lock
+        );
+    };
+
+    // An exit proves that selection parked. It must not mistake the reservation for a malformed row.
+    lifecycle = AICORE_LIFECYCLE_EXIT_BIT;
+    uint32_t selected = UINT32_MAX;
+    EXPECT_FALSE(select(selected));
+    EXPECT_EQ(selected, UINT32_MAX);
+    EXPECT_EQ(control.lane_error, 0u);
+    EXPECT_EQ(program.choices[1], 0u);
+
+    program.choices[1] = calendar_collective_choice(1, CalendarChoiceStage::Reserved);
+    program.lock = 0;
+    EXPECT_FALSE(select(selected));
+    EXPECT_EQ(selected, UINT32_MAX);
+    EXPECT_EQ(control.lane_error, 0u);
+    EXPECT_EQ(program.choices[0], calendar_collective_choice(1, CalendarChoiceStage::Reserved));
+    EXPECT_EQ(program.choices[1], calendar_collective_choice(1, CalendarChoiceStage::Reserved));
+
+    lifecycle = 0;
+    program.choices[0] = calendar_collective_choice(1, CalendarChoiceStage::Granted);
+    EXPECT_TRUE(select(selected));
+    EXPECT_EQ(selected, 0u);
+}
+
+TEST_F(CalendarDeferTest, FullWidthCollectiveReleasesEachLaneOnlyAfterTheLastArrival) {
+    constexpr uint32_t width = 64;
+    struct Program {
+        CalendarRangeHeader header{};
+        CalendarCollective group{};
+        CalendarCollectiveMember members[width]{};
+        uint64_t choices[width]{};
+    } program;
+    constexpr uint32_t group_offset = offsetof(Program, group);
+    program.group = {0, CALENDAR_COLLECTIVE_RESERVED, offsetof(Program, members), width};
+    for (uint32_t lane = 0; lane < width; ++lane) {
+        const auto offset = static_cast<uint32_t>(offsetof(Program, choices) + lane * sizeof(uint64_t));
+        program.members[lane] = {offset, lane + 1};
+        program.choices[lane] = calendar_collective_choice(lane + 1, CalendarChoiceStage::Granted);
+    }
+
+    const auto *image = reinterpret_cast<const uint8_t *>(&program);
+    std::array<uint32_t, width> joined{};
+    uint64_t exited = 0;
+    const auto run = [&](uint32_t lane) {
+        LaneConfig cfg = producer;
+        cfg.cluster_index = lane / 2;
+        cfg.cluster_lane = 1 + lane % 2;
+        if (percounter_calendar_wait_collective(
+                cfg, image, sizeof(program), group_offset, program.choices[lane], lane + 1
+            ))
+            ++joined[lane];
+        percounter_gm_fetch_add(exited, uint64_t{1});
+    };
+    std::vector<std::thread> workers;
+    workers.reserve(width);
+    for (uint32_t lane = 0; lane + 1 < width; ++lane)
+        workers.emplace_back(run, lane);
+
+    const auto first_members_arrived = [&] {
+        for (uint32_t lane = 0; lane + 1 < width; ++lane)
+            if (percounter_gm_read(program.choices[lane]) !=
+                calendar_collective_choice(lane + 1, CalendarChoiceStage::Arrived))
+                return false;
+        return true;
+    };
+    const auto arrive_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (!first_members_arrived() && percounter_gm_read(exited) == 0 &&
+           std::chrono::steady_clock::now() < arrive_deadline)
+        std::this_thread::yield();
+    EXPECT_TRUE(first_members_arrived());
+    EXPECT_EQ(percounter_gm_read(program.group.stage), CALENDAR_COLLECTIVE_RESERVED);
+    EXPECT_EQ(percounter_gm_read(exited), 0u);
+    EXPECT_EQ(
+        percounter_gm_read(program.choices[width - 1]), calendar_collective_choice(width, CalendarChoiceStage::Granted)
+    );
+
+    workers.emplace_back(run, width - 1);
+    const auto release_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+    while (percounter_gm_read(exited) != width && std::chrono::steady_clock::now() < release_deadline)
+        std::this_thread::yield();
+    if (percounter_gm_read(exited) != width) percounter_gm_store(control.lane_error, uint64_t{1});
+    for (auto &worker : workers)
+        worker.join();
+    EXPECT_EQ(control.lane_error, 0u);
+    EXPECT_EQ(program.group.stage, CALENDAR_COLLECTIVE_RELEASED);
+    for (uint32_t lane = 0; lane < width; ++lane) {
+        EXPECT_EQ(joined[lane], 1u);
+        EXPECT_EQ(program.choices[lane], calendar_collective_choice(lane + 1, CalendarChoiceStage::Released));
+    }
+}
+
+TEST_F(CalendarDeferTest, LateNotifierWaitsForItsOwnInputAndUnblocksTheOriginalLaneOnce) {
+    struct Program {
+        CalendarRangeHeader header;
+        CalendarExecutionRow rows[4];
+        CalendarDispatch bindings[3];
+        CalendarWait waits[4];
+        CalendarExecutionExtra extra;
+        alignas(64) CalendarRowProgress progress[4];
+    } program{};
+    alignas(32) uint32_t prerequisite = 1, independent = 0, consumed = 0, entered = 1, exit_gate = 0, exited = 0;
+    const auto direct = [](uint32_t &word) {
+        return CalendarWait{reinterpret_cast<uint64_t>(&word) | CALENDAR_WAIT_NOTIFY, 1};
+    };
+    program.waits[0] = wait;
+    program.waits[1] = direct(prerequisite);
+    program.waits[2] = direct(entered);
+    program.waits[3] = direct(exit_gate);
+    const uint32_t waits_offset = offsetof(Program, waits) - offsetof(Program, bindings);
+    const uint32_t extra_offset = offsetof(Program, extra) - offsetof(Program, bindings);
+    program.rows[0] = program.rows[1] = {0, 0, 0, 1, 1, 1 | CALENDAR_EXEC_CONTROL};
+    program.rows[2] = {sizeof(CalendarDispatch), 0, 0, 1, 1, 1};
+    program.rows[3] = {2 * sizeof(CalendarDispatch), 0, 0, 1, 0, 1 | CALENDAR_EXEC_CONTROL};
+    program.bindings[0] = {
+        0, 0, percounter_soc_sram_add_address(reinterpret_cast<uint64_t>(&consumed)), waits_offset, extra_offset
+    };
+    DispatchPayload args{};
+    args.args[1] = reinterpret_cast<uint64_t>(&signal);
+    const PercounterKernelFunc notify = [](int64_t *args) {
+        args[2] = get_sys_cnt_aicore();
+        __atomic_fetch_add(args, INT64_C(1), __ATOMIC_RELAXED);
+        percounter_gm_store(*reinterpret_cast<uint32_t *>(args[1]), uint32_t{1});
+        args[3] = get_sys_cnt_aicore();
+    };
+    program.bindings[1] = {
+        reinterpret_cast<uint64_t>(notify), reinterpret_cast<uint64_t>(&args), 0, waits_offset + sizeof(CalendarWait),
+        extra_offset
+    };
+    program.bindings[2] = {
+        0, 0, percounter_soc_sram_add_address(reinterpret_cast<uint64_t>(&independent)), 0, extra_offset
+    };
+    CalendarRange range{};
+    range.rows_offset = offsetof(Program, rows);
+    range.row_count = 4;
+    range.binding_offset = offsetof(Program, bindings);
+    range.entry_wait_offset = offsetof(Program, waits) + 2 * sizeof(CalendarWait);
+    range.exit_wait_offset = offsetof(Program, waits) + 3 * sizeof(CalendarWait);
+    range.entry_wait_count = range.exit_wait_count = 1;
+    range.tail_add_cmd = percounter_soc_sram_add_address(reinterpret_cast<uint64_t>(&exited));
+
+    seal(sample);
+    PercounterSsbufRegion cluster{};
+    LaneConfig lane = producer;
+    lane.cluster_lane = 1;
+    lane.bind_ssbuf(&cluster);
+    bool ok = false;
+    const auto run = [&] {
+        ok = percounter_calendar_execute_range(
+            lane, reinterpret_cast<const uint8_t *>(&program), sizeof(program), range, 0, 0, 0, lane.cluster_lane
+        );
+    };
+    const auto reached = [](auto &word, uint64_t target) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (percounter_gm_read(word) != target && std::chrono::steady_clock::now() < deadline)
+            std::this_thread::yield();
+        return percounter_gm_read(word) == target;
+    };
+
+    // The fixed calendar can only poll its first consumer even though the notifier is ready.
+    std::thread fixed(run);
+    EXPECT_TRUE(reached(groups[0].calendar_defer_owner, 2));
+    EXPECT_EQ(percounter_gm_read(consumed), 0U);
+    EXPECT_EQ(percounter_gm_read(independent), 0U);
+    EXPECT_EQ(percounter_gm_read(signal), 0U);
+    percounter_gm_store(control.lane_error, uint64_t{1});
+    fixed.join();
+    EXPECT_FALSE(ok);
+
+    percounter_gm_store(control.lane_error, uint64_t{0});
+    range.progress_offset = offsetof(Program, progress);
+    std::array<PercounterTaskEvent, 96> events{};
+    lane.task_events = events.data();
+    lane.task_event_capacity = events.size();
+    prerequisite = 0;
+    entered = 0;
+    std::thread flexible(run);
+    percounter_gm_store(entered, uint32_t{1});
+    EXPECT_TRUE(reached(independent, 1));
+    EXPECT_EQ(percounter_gm_read(signal), 0U);
+    EXPECT_EQ(percounter_gm_read(consumed), 0U);
+    percounter_gm_store(prerequisite, uint32_t{1});
+    EXPECT_TRUE(reached(consumed, 2));
+    EXPECT_EQ(percounter_gm_read(exited), 0U);
+    percounter_gm_store(exit_gate, uint32_t{1});
+    if (!reached(exited, 1)) percounter_gm_store(control.lane_error, uint64_t{1});
+    flexible.join();
+    EXPECT_TRUE(ok);
+    EXPECT_EQ(args.args[0], 1U);
+    EXPECT_EQ(independent, 1U);
+    EXPECT_EQ(consumed, 2U);
+    ASSERT_EQ(lane.task_event_dropped, 0U);
+    std::vector<PercounterTaskEvent> scans;
+    std::vector<PercounterTaskEvent> rows;
+    for (uint32_t i = 0; i < lane.task_event_count; ++i) {
+        if (events[i].kind == PercounterTaskEventKind::ReadyRowScan) scans.push_back(events[i]);
+        if (events[i].kind == PercounterTaskEventKind::RowBegin) rows.push_back(events[i]);
+    }
+    ASSERT_EQ(scans.size(), 4U);
+    ASSERT_EQ(rows.size(), scans.size());
+    for (size_t i = 0; i < scans.size(); ++i) {
+        EXPECT_GT(scans[i].detail, 0U);
+        EXPECT_LE(scans[i].detail, scans[i].cycles);
+        EXPECT_LE(scans[i].cycles, rows[i].cycles);
+        EXPECT_LE(rows[i].cycles, rows[i].detail);
+        if (i != 0) EXPECT_LE(scans[i - 1].cycles, scans[i].detail);
+    }
+    EXPECT_LE(scans[1].cycles, static_cast<uint64_t>(args.args[2]));
+    EXPECT_GE(scans[2].detail, static_cast<uint64_t>(args.args[3]));
+    EXPECT_EQ(control.async_settled, 1U);
+    EXPECT_EQ(shell_done, 1U);
 }
 
 TEST_F(CalendarDeferTest, TwoSuccessorsSettleEveryDeferredGroupOnce) {
@@ -640,6 +1127,37 @@ TEST_F(CalendarDeferTest, SpmdCompletionWaitKeepsLocalGateAndDmbFallback) {
     producer.last_exit_poll = 0;
     EXPECT_FALSE(percounter_wait_spmd_input<true>(producer, &wait, 1, 0, 0, local_ready));
     EXPECT_EQ(control.lane_error, 0U);
+}
+
+TEST_F(CalendarDeferTest, LastOf64ConditionsGatesItsTaskAndShellWhileASecondGroupSettles) {
+    std::array<DeferredCompletionEntry, MAX_COMPLETIONS_PER_TASK> conditions;
+    conditions.fill(entries[0]);
+    conditions.back().expected_value = 2;
+    producer.async_entries = conditions.data();
+    bool deferred = false;
+    scratch.count = conditions.size();
+    ASSERT_TRUE(percounter_calendar_seal(producer, &extra, true, &sample, 0, &deferred));
+    ASSERT_TRUE(deferred);
+    ASSERT_EQ(groups[0].pending_mask, UINT64_MAX);
+
+    CalendarTiming second_sample{};
+    scratch.count = 5;
+    ASSERT_TRUE(percounter_calendar_seal(producer, &extra, true, &second_sample, 1, &deferred));
+    conditions.fill({});  // The lane can reuse the scratch immediately after return.
+    signal = 1;
+    uint64_t cursor = 0;
+    ASSERT_TRUE(percounter_calendar_service_defer(producer, 0, &cursor));
+    ASSERT_TRUE(percounter_calendar_service_defer(producer, 0, &cursor));
+    EXPECT_EQ(groups[0].pending_mask, uint64_t{1} << 63);
+    EXPECT_EQ(groups[1].pending_mask, 0U);
+    EXPECT_EQ(done, defer_bit | 1);
+    EXPECT_EQ(shell_done, 1U);
+    signal = 2;
+    wait.target = (uint64_t{24} << 24) | 2;
+    ASSERT_TRUE(percounter_calendar_wait_list(producer, &wait, 1));
+    EXPECT_EQ(done, defer_bit | 2);
+    EXPECT_EQ(shell_done, 2U);
+    EXPECT_EQ(control.async_settled, 2U);
 }
 
 TEST_F(CalendarDeferTest, SharesADeferredCompletionOnlyAfterTheOwnerHasObservedIt) {

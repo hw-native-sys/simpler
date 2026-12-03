@@ -480,8 +480,9 @@ int comm_barrier(CommHandle h);
 /**
  * Destroy the communicator and release all resources.
  *
- * The handle is consumed except when COMM_RECLAMATION_UNCONFIRMED is returned.
- * That result retains the owner and its dependent stream/device environment.
+ * COMM_DOMAIN_ADMISSION_STOPPED refuses destruction before releasing anything, so the handle can be retried.
+ * COMM_RECLAMATION_UNCONFIRMED retains the owner and its dependent stream/device environment for teardown.
+ * Other outcomes consume the handle.
  *
  * @param h  Handle from comm_init().
  * @return 0 on success, non-zero on failure.

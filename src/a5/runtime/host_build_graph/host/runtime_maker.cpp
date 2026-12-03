@@ -76,6 +76,7 @@
 #include "scheduler/scheduler_graph.h"
 #include "scheduler/scheduler_args_dump.h"
 #include "scheduler/scheduler_types.h"
+#include "scheduler/urma_watchdog_payload.h"
 #include "host_build_graph/host/host_tensor_access.h"
 #include "host_build_graph/host/retained_prepare_plan.h"
 #include "host_build_graph/host/graph_host_state.h"
@@ -1785,6 +1786,11 @@ extern "C" int copy_back_run_outputs_impl(const Runtime *runtime, const HostApi 
                                error_name(-runtime_status) :
                                "unknown";
         LOG_ERROR("Observed runtime status: %d (shared scheduler header not read) error=%s", runtime_status, name);
+        size_t snapshot_bytes = 0;
+        const void *snapshot = api->run_result(&snapshot_bytes);
+        if (!simpler::percounter::log_urma_watchdog_payload(snapshot, snapshot_bytes) &&
+            runtime_status == -SIMPLER_ERROR_SCHEDULER_TIMEOUT)
+            LOG_ERROR("A5 HBG URMA terminal: timeout diagnostics unavailable");
     }
 
     if (skip_tensor_copy_back) {

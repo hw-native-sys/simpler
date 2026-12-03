@@ -480,6 +480,7 @@ void ChipWorker::init(
         create_comm_stream_fn_ = module->required<CreateCommStreamFn>("create_comm_stream_ctx");
         destroy_comm_stream_fn_ = module->required<DestroyCommStreamFn>("destroy_comm_stream_ctx");
         comm_init_fn_ = module->required<CommInitFn>("comm_init");
+        bind_urma_comm_fn_ = module->optional<BindUrmaCommFn>("bind_urma_comm_ctx");
         comm_alloc_windows_fn_ = module->required<CommAllocWindowsFn>("comm_alloc_windows");
         comm_get_local_window_base_fn_ = module->required<CommGetLocalWindowBaseFn>("comm_get_local_window_base");
         comm_get_window_size_fn_ = module->required<CommGetWindowSizeFn>("comm_get_window_size");
@@ -1079,6 +1080,7 @@ void ChipWorker::clear_runtime_binding(bool release_device_reservation) {
     create_comm_stream_fn_ = nullptr;
     destroy_comm_stream_fn_ = nullptr;
     comm_init_fn_ = nullptr;
+    bind_urma_comm_fn_ = nullptr;
     comm_alloc_windows_fn_ = nullptr;
     comm_get_local_window_base_fn_ = nullptr;
     comm_get_window_size_fn_ = nullptr;
@@ -2104,6 +2106,9 @@ void ChipWorker::wait_native_run_completion(const ChipWorkerNativeRun &run) {
     if (lease == NativeRunLease::AlreadyComplete) return;
     if (lease != NativeRunLease::Acquired) throw_native_run_lease_error(run, lease, "wait_native_run_completion");
     const int rc = wait_run_completion_fn_(device_ctx_, storage);
+    if (rc == SIMPLER_NATIVE_RUN_URMA_DRAIN_PENDING) {
+        throw NativeRunWaitIncomplete("native run completion wait incomplete; retry wait or finalize");
+    }
     if (rc != 0) {
         throw std::runtime_error("wait_native_run_completion failed with code " + std::to_string(rc));
     }
@@ -2695,18 +2700,34 @@ int ChipWorker::destroy_comm_session(CommSession &session) {
         } catch (...) {
             comm_reclamation_unconfirmed_ = true;
             retain_unconfirmed_comm_cleanup();
-            if (guarded) (void)device_finish_domain_session_release_ctx_fn_(device_ctx_, session_id, 0);
+            if (guarded)
+                (void)device_finish_domain_session_release_ctx_fn_(
+                    device_ctx_, session_id, SIMPLER_DOMAIN_RELEASE_UNCONFIRMED
+                );
             throw;
         }
+        if (rc == COMM_DOMAIN_ADMISSION_STOPPED) {
+            if (!guarded || device_finish_domain_session_release_ctx_fn_(
+                                device_ctx_, session_id, SIMPLER_DOMAIN_RELEASE_DEFERRED
+                            ) == 0)
+                return rc;
+            comm_reclamation_unconfirmed_ = true;
+            retain_unconfirmed_comm_cleanup();
+            return COMM_RECLAMATION_UNCONFIRMED;
+        }
         if (rc == COMM_RECLAMATION_UNCONFIRMED) {
-            if (guarded) (void)device_finish_domain_session_release_ctx_fn_(device_ctx_, session_id, 0);
+            if (guarded)
+                (void)device_finish_domain_session_release_ctx_fn_(
+                    device_ctx_, session_id, SIMPLER_DOMAIN_RELEASE_UNCONFIRMED
+                );
             comm_reclamation_unconfirmed_ = true;
             retain_unconfirmed_comm_cleanup();
             return rc;
         }
     }
     if (guarded) {
-        const int settled = device_finish_domain_session_release_ctx_fn_(device_ctx_, session_id, rc == 0);
+        const int outcome = rc == 0 ? SIMPLER_DOMAIN_RELEASE_CONFIRMED : SIMPLER_DOMAIN_RELEASE_UNCONFIRMED;
+        const int settled = device_finish_domain_session_release_ctx_fn_(device_ctx_, session_id, outcome);
         if (rc != 0 || settled != 0) {
             comm_reclamation_unconfirmed_ = true;
             retain_unconfirmed_comm_cleanup();
@@ -2747,6 +2768,7 @@ uint64_t ChipWorker::create_base_comm(int rank, int nranks, const std::string &r
         if (destroy_comm_stream_best_effort(stream, &rc) != 0) retain_unconfirmed_comm_stream(stream);
         throw std::runtime_error("comm_init: duplicate comm handle");
     }
+    if (bind_urma_comm_fn_) bind_urma_comm_fn_(device_ctx_, handle);
     base_comm_handle_ = reinterpret_cast<uint64_t>(handle);
     return base_comm_handle_;
 }
@@ -2757,7 +2779,8 @@ void ChipWorker::clear_comm_sessions() {
         if (it->handle == nullptr && it->stream == nullptr) {
             continue;
         }
-        destroy_comm_session(*it);
+        if (destroy_comm_session(*it) == COMM_DOMAIN_ADMISSION_STOPPED)
+            throw std::runtime_error("comm_destroy: a prepared Run still owns the domain");
         require_comm_cleanup_confirmed();
     }
     comm_sessions_.clear();
@@ -3482,13 +3505,20 @@ void ChipWorker::release_domain_windows(
     } catch (...) {
         comm_reclamation_unconfirmed_ = true;
         retain_unconfirmed_comm_cleanup();
-        if (enrolled) (void)device_finish_domain_release_ctx_fn_(device_ctx_, comm_handle, allocation_id, 0);
+        if (enrolled)
+            (void)device_finish_domain_release_ctx_fn_(
+                device_ctx_, comm_handle, allocation_id, SIMPLER_DOMAIN_RELEASE_UNCONFIRMED
+            );
         throw;
     }
     if (rc == COMM_RECLAMATION_UNCONFIRMED) retain_unconfirmed_comm_cleanup();
     if (enrolled) {
-        const int settled = device_finish_domain_release_ctx_fn_(device_ctx_, comm_handle, allocation_id, rc == 0);
-        if (rc != 0 || settled != 0) {
+        const bool deferred = rc == COMM_DOMAIN_ADMISSION_STOPPED;
+        const int outcome = deferred ? SIMPLER_DOMAIN_RELEASE_DEFERRED :
+                            rc == 0  ? SIMPLER_DOMAIN_RELEASE_CONFIRMED :
+                                       SIMPLER_DOMAIN_RELEASE_UNCONFIRMED;
+        const int settled = device_finish_domain_release_ctx_fn_(device_ctx_, comm_handle, allocation_id, outcome);
+        if (settled != 0 || (rc != 0 && !deferred)) {
             comm_reclamation_unconfirmed_ = true;
             retain_unconfirmed_comm_cleanup();
             throw std::runtime_error("comm allocation release is unconfirmed");
@@ -3610,6 +3640,8 @@ void ChipWorker::comm_destroy_all() {
             continue;
         }
         int rc = destroy_comm_session(*it);
+        if (rc == COMM_DOMAIN_ADMISSION_STOPPED)
+            throw std::runtime_error("comm_destroy_all: a prepared Run still owns the domain");
         if (rc == COMM_RECLAMATION_UNCONFIRMED) {
             throw std::runtime_error("comm_destroy_all: communication cleanup is unconfirmed");
         }

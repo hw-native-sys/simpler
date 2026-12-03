@@ -36,8 +36,8 @@
  * verdict, code and code source are a common vocabulary — but never the
  * payload, which is opaque diagnostic bytes whose layout the runtime picks
  * (`tensormap_and_ringbuffer` publishes the error tail of its
- * `SharedMemoryHeader`; `host_build_graph` keeps no such shared state and
- * publishes none). Late host reads follow the call's owner, independently of
+ * `SharedMemoryHeader`; A5 `host_build_graph` can publish a watchdog
+ * snapshot). Late host reads follow the call's owner, independently of
  * which run currently occupies its execution slot.
  *
  * **`published` carries the run's epoch, not a constant.** Staleness is then
