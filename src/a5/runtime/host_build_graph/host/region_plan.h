@@ -89,6 +89,7 @@ struct HostBodyTask {
     int32_t timing_slot{TASK_TIMING_SLOT_NONE};
     bool observe_cache{false};
     bool reads_parameter{false};
+    CalendarArgumentPrefetch prefetch{};
 };
 
 struct HostGraphTemplate {

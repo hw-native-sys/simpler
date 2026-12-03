@@ -622,11 +622,10 @@ inline __aicore__ bool percounter_wait_spmd_input(
     );
 }
 
-template <typename Prepare>
 inline __aicore__ bool percounter_calendar_enter(
     const LaneConfig &cfg, const __gm__ CalendarLocalJoin *join, const __gm__ CalendarWait *waits, uint32_t wait_count,
     uint32_t sequence_base, uint32_t lead, uint32_t blocks, bool sync, uint64_t entry, uint16_t flags, uint32_t worker,
-    Prepare &&prepare, bool &inputs_ordered
+    bool &inputs_ordered
 ) {
     // Keep the first probes immediate. Longer groups use a staggered
     // retry interval so idle lanes do not flood one completion word.
@@ -654,7 +653,7 @@ inline __aicore__ bool percounter_calendar_enter(
         return true;
     };
     if (join == nullptr) {
-        return prepare() && enter();
+        return enter();
     }
 
     ProfileScope mix_scope(cfg.scalar, ProfilePhase::MixRendezvous, entry);
@@ -669,7 +668,6 @@ inline __aicore__ bool percounter_calendar_enter(
     // satisfies an observer still polling an older arrival or release.
     if (lead != lane) {
         const uint32_t release = sequence_base + join->arrive[lead];
-        if (!prepare()) return false;
         if (!percounter_calendar_wait(cfg, [&]() __aicore__ {
                 return percounter_ssbuf_load_field(&signal->release[lead]) >= release;
             }))
@@ -686,7 +684,6 @@ inline __aicore__ bool percounter_calendar_enter(
     const auto *first = &signal->arrive[low_ordinal != 0 ? low_lane : high_lane];
     const uint32_t first_token = sequence_base + (low_ordinal != 0 ? low_ordinal : high_ordinal);
     const uint32_t release = sequence_base + join->arrive[lane];
-    if (!prepare()) return false;
     const auto wait_local = [&]() __aicore__ {
         if (low_ordinal != 0 && high_ordinal != 0) {
             const auto *second = &signal->arrive[high_lane];
@@ -1152,19 +1149,16 @@ inline __aicore__ bool percounter_calendar_execute_range(
         const auto bind_call = [&]() __aicore__ {
             return percounter_prepare_kernel_call(cfg, *dispatch, *extra, block, blocks, flags, entry, call);
         };
-        const auto prepare = [&]() __aicore__ {
-            // Predicated rows bind only once their data-dependent predicate selects the kernel.
-            return control_row || has_predicate || bind_call();
-        };
+        const uint32_t wait_count = row->wait_count;
+        // Predicated rows bind only once their data-dependent predicate selects the kernel.
+        if (!control_row && !has_predicate && !bind_call()) return false;
         if (peer != nullptr && peer->input_count != 0) {
-            if (!prepare()) return false;
-            if (!percounter_wait_peer_inputs(cfg, *peer, waits, row->wait_count, worker, entry)) return false;
+            if (!percounter_wait_peer_inputs(cfg, *peer, waits, wait_count, worker, entry)) return false;
             percounter_record_task_event(
                 cfg, PercounterTaskEventKind::InputsReady, entry, percounter_task_event_clock(cfg)
             );
         } else if ((flags & CALENDAR_EXEC_INPUT_FOLLOWER) != 0) {
-            if (!prepare()) return false;
-            if (row->wait_count != 0) {
+            if (wait_count != 0) {
                 percounter_fail(cfg, SchedulerGraphResult::INVALID_ARGUMENTS, percounter_order_task_id(entry));
                 return false;
             }
@@ -1174,16 +1168,14 @@ inline __aicore__ bool percounter_calendar_execute_range(
                                    percounter_calendar_wait_cluster_input(cfg, waits[0], sequence, entry);
             if (!ready) return false;
         } else if ((flags & CALENDAR_EXEC_FANIN) != 0) {
-            if (!prepare()) return false;
-            const auto retry_cycles = percounter_calendar_retry_cycles(cfg, blocks, row->wait_count != 0);
-            if (!percounter_calendar_wait_fanin(cfg, waits, mix_delta, row->wait_count, entry, retry_cycles))
-                return false;
+            const auto retry_cycles = percounter_calendar_retry_cycles(cfg, blocks, wait_count != 0);
+            if (!percounter_calendar_wait_fanin(cfg, waits, mix_delta, wait_count, entry, retry_cycles)) return false;
             percounter_record_task_event(
                 cfg, PercounterTaskEventKind::InputsReady, entry, percounter_task_event_clock(cfg)
             );
         } else if (!percounter_calendar_enter(
-                       cfg, join, waits, row->wait_count, sequence_base, lead, blocks, sync, entry, flags, worker,
-                       prepare, inputs_ordered
+                       cfg, join, waits, wait_count, sequence_base, lead, blocks, sync, entry, flags, worker,
+                       inputs_ordered
                    )) {
             return false;
         }

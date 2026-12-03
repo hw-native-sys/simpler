@@ -31,6 +31,7 @@
 #include "common/lane_mask.h"
 #include "scheduler/ssbuf.h"
 #include "invocation_context.h"
+#include "scheduler/calendar_wire.h"
 #include "scheduler/scheduler_types.h"
 
 // Bootstrap marker shared between Host, AICPU and AICore.
@@ -66,6 +67,7 @@ struct alignas(128) PercounterCounter {
     uint64_t function_addresses[PLATFORM_CORES_PER_BLOCKDIM];
     uint64_t arguments_address;
     uint64_t predicate_address;
+    CalendarArgumentPrefetch prefetch;
 };
 static_assert(sizeof(PercounterCounter) == 128);
 
