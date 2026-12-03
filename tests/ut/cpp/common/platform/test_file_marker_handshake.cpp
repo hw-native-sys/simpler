@@ -285,12 +285,20 @@ TEST(FileMarkerHandshakeTest, RepeatedAllocationsRetireExactlyTheirFiles) {
     const auto root = directory.rootinfo_path();
     const auto unrelated = file_marker_handshake::marker_path(root, 19, "alloc_99_release", 0);
     ASSERT_TRUE(file_marker_handshake::publish_marker(unrelated));
+    const std::array<std::string, 4> retained{
+        file_marker_handshake::marker_path(root, 19, "alloc_0_rdma_0", 0),
+        file_marker_handshake::marker_path(root, 17, "alloc_99_rdma_0", 0),
+        file_marker_handshake::marker_path(root, 17, "alloc_0_rdma_0", 2),
+        file_marker_handshake::marker_path(root, 17, "alloc_0_rdma_other", 0)
+    };
+    for (const auto &path : retained)
+        ASSERT_TRUE(file_marker_handshake::publish_marker(path));
     for (uint64_t allocation = 0; allocation < 8; ++allocation) {
         const auto prefix = "alloc_" + std::to_string(allocation) + "_";
         for (int rank = 0; rank < 2; ++rank) {
             for (const auto *phase :
                  {"fabric_announce", "fabric_ready", "host_ready", "host_failed", "host_window", "host_mapped",
-                  "release"}) {
+                  "release", "rdma_0", "rdma_1", "rdma_2", "rdma_failed"}) {
                 ASSERT_TRUE(
                     file_marker_handshake::publish_marker(
                         file_marker_handshake::marker_path(root, 17, prefix + phase, rank)
@@ -307,6 +315,7 @@ TEST(FileMarkerHandshakeTest, RepeatedAllocationsRetireExactlyTheirFiles) {
             file_marker_handshake::marker_path(root, 17, prefix + "release_consumed", 0), std::chrono::seconds(1)
         ));
         EXPECT_TRUE(std::filesystem::exists(file_marker_handshake::marker_path(root, 17, prefix + "release", 0)));
+        EXPECT_TRUE(std::filesystem::exists(file_marker_handshake::marker_path(root, 17, prefix + "rdma_2", 1)));
         ASSERT_TRUE(file_marker_handshake::retire_allocation(root, 1, 2, 17, allocation).ok());
         ASSERT_TRUE(leader.get().ok());
         size_t remaining = 0;
@@ -314,8 +323,10 @@ TEST(FileMarkerHandshakeTest, RepeatedAllocationsRetireExactlyTheirFiles) {
             (void)entry;
             ++remaining;
         }
-        EXPECT_EQ(remaining, 1U);
+        EXPECT_EQ(remaining, 1U + retained.size());
         EXPECT_TRUE(std::filesystem::exists(unrelated));
+        for (const auto &path : retained)
+            EXPECT_TRUE(std::filesystem::exists(path));
     }
 }
 

@@ -25,10 +25,18 @@ and a5 has a stronger DMA/HBM coherency model:
 | **AICore** (AIC / AIV / MIX) | **Yes** | **No** | **No** |
 | Host DMA (`rtMemcpy` from host RAM) | No | **Yes** | **No** |
 | SDMA engine (device-side DMA) | No (assumed) | **Yes** | **No** |
-| Device writes to RDMA/URMA completion records (CQEs) | N/A (unsupported) | N/A (unsupported) | **No** |
+| Device writes to RDMA completion records (CQEs) | Conservatively treated as non-coherent for A3 IN_DIE | **Yes** | **No** |
+| Device writes to URMA completion records (CQEs) | N/A (unsupported) | N/A (unsupported) | **No** |
 
-The RDMA/URMA backends are supported only on A5. A2/A3 is outside their
-supported platform scope; the corresponding cache-policy entries are not applicable.
+A3 TMR can build the optional IN_DIE RDMA backend. Its AICPU consumer
+invalidates each cache line before acquire-loading workspace metadata and CQEs,
+then writes back successful CQ/SQ tails, using the AICore/AICPU coherence contract
+for shared producer/consumer control memory. NIC doorbells use ordered volatile
+MMIO stores without atomics or cache maintenance. AIV only posts WQEs and never
+calls the provider's CQ-draining `Progress/Wait/Test` path. This is a
+conservative implementation policy, not a measured A3 NIC coherency guarantee.
+CQE atomic publication and reuse still require A3 hardware acceptance. URMA
+remains A5-only.
 
 These are AICPU-side data-cache rules, not instructions to flush an
 AICore L2 cache. The AICPU cache can contain an old copy of a GM address;

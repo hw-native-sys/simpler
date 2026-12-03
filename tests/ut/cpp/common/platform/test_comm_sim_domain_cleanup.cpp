@@ -52,6 +52,22 @@ int fault_munmap(void *address, size_t size) {
 #undef shm_unlink
 
 namespace {
+TEST(CommSimConfig, ThreeFieldNativeConfigAllocatesWithoutRdmaOptions) {
+    const auto identity = "native-config-" + std::to_string(getpid());
+    auto *handle = comm_init(0, 1, nullptr, identity.c_str());
+    ASSERT_NE(handle, nullptr);
+    const uint32_t ranks[]{0};
+    const CommWorkspaceConfig config{1, 0, COMM_CCU_MODE_SCHED};
+    uint64_t context = 0, base = 0;
+    size_t size = 0;
+    EXPECT_EQ(comm_alloc_domain_windows(handle, 1, ranks, 1, 0, 128, 0, &context, &base, &size, &config), 0);
+    EXPECT_NE(context, 0U);
+    EXPECT_NE(base, 0U);
+    EXPECT_EQ(size, 128U);
+    EXPECT_EQ(comm_release_domain_windows(handle, 1, 1, 0), 0);
+    EXPECT_EQ(comm_destroy(handle), 0);
+}
+
 class CommSimDomainCleanupTest : public ::testing::Test {
 protected:
     void SetUp() override {
