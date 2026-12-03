@@ -155,10 +155,9 @@ bool validate_graph_image(const void *image, size_t bytes, uint64_t graph_key, s
         const auto mask = task.active_mask;
         const auto active = static_cast<uint32_t>(mask.count());
         if (!mask.is_valid() || (task.heap_flags & ~GRAPH_SUBTASK_OBSERVE_CACHE) != 0 ||
-            (task.ed_flags &
-             ~(simpler::hbg::recorded_dispatch::candidate | simpler::hbg::recorded_dispatch::tracked)) != 0 ||
-            task.logical_block_num <= 0 || task.tensor_count < 0 || task.tensor_count > MAX_TENSOR_ARGS ||
-            task.scalar_count < 0 || task.scalar_count > MAX_SCALAR_ARGS || task.tensor_offset < 0 ||
+            (task.ed_flags & ~simpler::hbg::recorded_dispatch::known_flags) != 0 || task.logical_block_num <= 0 ||
+            task.tensor_count < 0 || task.tensor_count > MAX_TENSOR_ARGS || task.scalar_count < 0 ||
+            task.scalar_count > MAX_SCALAR_ARGS || task.tensor_offset < 0 ||
             task.tensor_offset > def.tensor_arg_count ||
             task.tensor_count > def.tensor_arg_count - task.tensor_offset || task.scalar_offset < 0 ||
             task.scalar_offset > def.scalar_arg_count ||
@@ -171,6 +170,9 @@ bool validate_graph_image(const void *image, size_t bytes, uint64_t graph_key, s
             ((task.ed_flags & simpler::hbg::recorded_dispatch::candidate) != 0 &&
              (in(i) == in(i + 1) || attrs.has_predicate() || active == 0)))
             return fail(error, "invalid child shape or argument span");
+        if ((task.ed_flags & simpler::hbg::recorded_dispatch::frontier) != 0 &&
+            ((task.ed_flags & simpler::hbg::recorded_dispatch::candidate) == 0 || out_row(i) != out_row(i + 1)))
+            return fail(error, "invalid Graph publication frontier");
         if (task.tensor_offset != tensor_cursor || task.scalar_offset != scalar_cursor)
             return fail(error, "noncanonical child argument span");
         tensor_cursor += task.tensor_count;

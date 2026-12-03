@@ -206,6 +206,8 @@ TEST_F(HbgGraphEdQualificationTest, AllFlaggedProducersMakeCandidateAndSortItsRo
     ASSERT_NE(fanin_indices, nullptr);
 
     EXPECT_NE(tasks[2].ed_flags & ED_FLAG_CANDIDATE, 0);
+    EXPECT_NE(tasks[2].ed_flags & ED_FLAG_GRAPH_FRONTIER, 0);
+    EXPECT_NE(tasks[2].ed_flags & ED_FLAG_TRACKED, 0);
     EXPECT_NE(tasks[0].ed_flags & ED_FLAG_TRACKED, 0);
     EXPECT_NE(tasks[1].ed_flags & ED_FLAG_TRACKED, 0);
     // A body root's real gate is the outer shell's activation, not this CSR.
@@ -320,4 +322,26 @@ TEST_F(HbgGraphEdQualificationTest, OneUnflaggedProducerDisqualifiesTheShell) {
 
     EXPECT_EQ(slot_of(shell).ed_flags & ED_FLAG_CANDIDATE, 0);
     EXPECT_EQ(slot_of(producer).ed_flags & ED_FLAG_TRACKED, 0);
+}
+
+TEST_F(HbgGraphEdQualificationTest, OnlyRequestedSuccessorMarksItsGraphPredecessor) {
+    GraphTaskArgs boundary_args;
+    const auto caller = boundary_tensor();
+    const auto param = begin_body(0x6ED0C001, boundary_args, caller);
+    record_task(param, true);
+    ASSERT_TRUE(orch.graph_end());
+    orch.graph_commit();
+    const TaskId first = submit_shell(0x6ED0C001, boundary_args);
+    EXPECT_EQ(slot_of(first).ed_flags & ED_FLAG_GRAPH_PRESTAGE_PRODUCER, 0);
+    boundary_args.set_dependencies(&first, 1);
+    const TaskId second = submit_shell(0x6ED0C001, boundary_args);
+    EXPECT_EQ(slot_of(first).ed_flags & ED_FLAG_GRAPH_PRESTAGE_PRODUCER, 0);
+    GraphTaskArgs third_args;
+    third_args.add_input(caller);
+    third_args.set_prestage_roots();
+    third_args.set_dependencies(&second, 1);
+    const TaskId third = submit_shell(0x6ED0C001, third_args);
+    EXPECT_NE(slot_of(second).ed_flags & ED_FLAG_GRAPH_PRESTAGE_PRODUCER, 0);
+    EXPECT_NE(slot_of(third).ed_flags & ED_FLAG_GRAPH_PRESTAGE, 0);
+    EXPECT_EQ(slot_of(third).ed_flags & ED_FLAG_GRAPH_PRESTAGE_PRODUCER, 0);
 }

@@ -21,6 +21,7 @@
 #include "host_build_graph/task_id.h"
 #include "host_build_graph/runtime_types.h"
 #include "tensor.h"
+#include "graph_prestage_handoff.h"
 
 #include "graph.h"
 // A body's producers precede their consumers, so a fanin CSR row holds at most
@@ -77,6 +78,11 @@ struct GraphExecution {
     int32_t constructed_tasks{0};
     int32_t consumed_tensor_args{0};
     bool topology_prepared{false};
+    GraphPrestageHandoff prestage_handoff;
+    // P only sets the notification. The successor's S owns retry/list state.
+    std::atomic<bool> prestage_notified{false};
+    GraphExecution *prestage_previous{nullptr};
+    GraphExecution *prestage_next{nullptr};
     ChipTaskSlotState *outer_slot{nullptr};
     // Shell pointers stay fixed; published_tasks bounds access to constructed entries.
     ChipTaskStorage *task_storage{nullptr};

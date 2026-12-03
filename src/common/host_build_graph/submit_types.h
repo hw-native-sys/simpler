@@ -27,6 +27,8 @@ inline constexpr int32_t INVALID_KERNEL_ID = -1;
 namespace simpler::hbg::recorded_dispatch {
 inline constexpr uint8_t candidate = 1u << 0;
 inline constexpr uint8_t tracked = 1u << 1;
+inline constexpr uint8_t frontier = 1u << 3;
+inline constexpr uint8_t known_flags = candidate | tracked | frontier;
 }  // namespace simpler::hbg::recorded_dispatch
 
 // Dispatch-predicate comparison operator. The scheduler evaluates the predicate

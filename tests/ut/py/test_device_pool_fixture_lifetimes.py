@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import importlib.util
 import inspect
+import subprocess
 import sys
 from contextlib import ExitStack
 from pathlib import Path
@@ -209,6 +210,24 @@ def _pooled_fixture(lifetime, platform="a2a3", runtime="host_build_graph"):
         "_l2_poisoned": set(),
     }
     return values, _fixture_value(_ROOT_FIXTURES.st_worker, values, lifetime)
+
+
+def test_graph_prestage_collects_only_physical_handshakes():
+    scene = "tests/st/a2a3/host_build_graph/graph_execution/test_graph_prestage_handshake.py"
+    result = subprocess.run(
+        [sys.executable, "-m", "pytest", scene, "--collect-only", "--platform", "a2a3", "-q", "-p", "no:xdist"],
+        cwd=_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    selected = [line for line in result.stdout.splitlines() if line.startswith(scene + "::")]
+    assert selected == [
+        f"{scene}::TestGraphPrestageHandshake::test_physical_slot_handshake[earlier_unplaced_block]",
+        f"{scene}::TestGraphPrestageHandshake::test_physical_slot_handshake[staged_then_released]",
+        f"{scene}::TestGraphPrestageHandshake::test_physical_slot_handshake[unplaced_aic_before_aiv]",
+    ], result.stdout
 
 
 _ISOLATED_FIXTURES = [

@@ -255,6 +255,17 @@ hbg_cases(
     ARCHS a2a3 ORCH
     SOURCES ${SIMPLER_SRC}/common/host_build_graph/device/graph_execution.cpp)
 
+# WSE consumes the same immutable Definition flag vocabulary through its Host parser.
+simpler_ut_add_target(NAME test_wse_hbg_graph_definition_flags
+    ARCH wse RUNTIME host_build_graph TIER host
+    SOURCES test_wse_graph_definition_flags.cpp
+        ${SIMPLER_SRC}/wse/runtime/host_build_graph/host/native_graph_plan.cpp
+    INCLUDES ${SIMPLER_SRC}/wse/runtime/host_build_graph/host
+        ${HBG_HOST_DIR}
+        ${SIMPLER_SRC}/common/host_build_graph
+        ${CMAKE_SOURCE_DIR}
+    SCOPE common LABEL no_hardware)
+
 # Everything else here is a case of this runtime with nothing beyond the
 # directory's own contract, built for both arches. Declaring one above takes it
 # out of this sweep, so the exceptions are the declarations themselves.

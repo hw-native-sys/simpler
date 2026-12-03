@@ -325,3 +325,341 @@ TEST_F(GraphActivationTest, ShellReadinessCannotRouteUnpreparedTasks) {
         EXPECT_EQ(sched.get_ready_tasks_batch(sched.ready_queues, ResourceShape::AIC, ready, 2), 0);
     }
 }
+
+class GraphPrestageTest : public GraphActivationTest {
+protected:
+    std::array<ChipTaskStorage, 3> outer{};
+    std::array<std::atomic<ChipTaskState>, 3> outer_states{};
+    std::array<ChipTaskStorage, 3> previous_tasks{};
+    std::array<std::atomic<ChipTaskState>, 3> previous_states{};
+    std::array<int32_t, 4> previous_rows{0, 0, 1, 2};
+    std::array<ChipTaskStorage, 1> next_tasks{};
+    std::array<std::atomic<ChipTaskState>, 1> next_states{};
+    std::array<int32_t, 2> next_rows{0, 0};
+    std::array<int32_t, 2> external{0, 0};
+    GraphExecution previous{}, next{}, other{};
+
+    void SetUp() override {
+        GraphActivationTest::SetUp();
+        auto &header = sm_handle->header->tasks;
+        header.total_tasks = 3;
+        header.task_storage = outer.data();
+        header.task_states = outer_states.data();
+        sched.task_view.tasks = &header;
+        for (int i = 0; i < 3; ++i) {
+            outer[i].task.task_id = TaskId::make_global(i);
+            outer[i].slot.task_kind = TaskKind::GRAPH;
+            outer_states[i].store(CHIP_TASK_PENDING);
+            init_sub_task(previous_tasks[i], previous_states.data(), i, CHIP_TASK_PUBLISHED);
+            previous_tasks[i].slot.graph_context = &previous;
+        }
+        outer[0].slot.graph_context = &previous;
+        outer[1].slot.graph_context = &next;
+        outer[2].slot.graph_context = &other;
+        previous.outer_slot = &outer[0].slot;
+        previous.task_storage = previous_tasks.data();
+        previous.task_states = previous_states.data();
+        previous.task_count = 3;
+        previous.fanin_offsets = previous_rows.data();
+        previous.published_tasks.store(3);
+        previous.admitted_tasks.store(3);
+        previous_tasks[2].slot.active_mask = LaneMask::aiv0();
+        previous_tasks[2].slot.ed_flags = ED_FLAG_CANDIDATE | ED_FLAG_GRAPH_FRONTIER;
+        init_sub_task(next_tasks[0], next_states.data(), 0, CHIP_TASK_PENDING);
+        next_tasks[0].task.task_id = TaskId::make_sub_task(1, 0);
+        next_tasks[0].slot.graph_context = &next;
+        next_tasks[0].slot.ed_flags = ED_FLAG_CANDIDATE;
+        next.outer_slot = &outer[1].slot;
+        next.task_storage = next_tasks.data();
+        next.task_states = next_states.data();
+        next.task_count = 1;
+        next.fanin_offsets = next_rows.data();
+        next.published_tasks.store(1);
+        next.admitted_tasks.store(1);
+        outer[1].slot.ed_flags = ED_FLAG_GRAPH_PRESTAGE;
+        outer[1].payload.bind_regions(nullptr, nullptr, external.data());
+        outer[1].payload.fanin_count = 1;
+    }
+
+    ChipTaskSlotState *pop_staged() {
+        sched.service_graph_prestage(next);
+        return sched.early_dispatch_queues[static_cast<int>(ResourceShape::AIC)].pop_tagged(nullptr);
+    }
+};
+
+TEST_F(GraphPrestageTest, FrontierOnlyNotifiesAndCompletionDoesNotWaitForOwner) {
+    sched.register_graph_prestage(next);
+    sched.publish_graph_frontier(previous_tasks[2].slot);
+    auto &queue = sched.early_dispatch_queues[static_cast<int>(ResourceShape::AIC)];
+    EXPECT_EQ(queue.pop(), nullptr) << "P must only notify the successor's S";
+    EXPECT_EQ(next.route_cursor.load(), 0);
+    EXPECT_EQ(sched.signal_graph_external_ready(outer[1].slot, 0), 1);
+    EXPECT_EQ(sched.ready_queues[static_cast<int>(ResourceShape::AIC)].pop(), &next_tasks[0].slot);
+    EXPECT_EQ(sched.ready_queues[static_cast<int>(ResourceShape::AIC)].pop(), nullptr);
+}
+
+TEST_F(GraphPrestageTest, RegistrationBeforeFrontierStagesOnceAndWaitsForExternalReady) {
+    sched.register_graph_prestage(next);
+    EXPECT_EQ(pop_staged(), nullptr);
+    sched.publish_graph_frontier(previous_tasks[2].slot);
+    EXPECT_EQ(pop_staged(), &next_tasks[0].slot);
+    EXPECT_FALSE(graph_execution_external_ready(next));
+    EXPECT_EQ(next.route_cursor.load(), 0);
+    sched.publish_graph_frontier(previous_tasks[2].slot);
+    EXPECT_EQ(pop_staged(), nullptr);
+    EXPECT_EQ(sched.signal_graph_external_ready(outer[1].slot, 0), 1);
+    ChipTaskSlotState *ready[2]{};
+    ASSERT_EQ(sched.get_ready_tasks_batch(sched.ready_queues, ResourceShape::AIC, ready, 2), 1);
+    EXPECT_EQ(ready[0], &next_tasks[0].slot);
+    EXPECT_EQ(sched.signal_graph_external_ready(outer[1].slot, 0), 0);
+}
+
+TEST_F(GraphPrestageTest, FrontierBeforeRegistrationIsRetained) {
+    sched.publish_graph_frontier(previous_tasks[2].slot);
+    EXPECT_EQ(pop_staged(), nullptr);
+    sched.register_graph_prestage(next);
+    EXPECT_EQ(pop_staged(), &next_tasks[0].slot);
+    sched.register_graph_prestage(next);
+    EXPECT_EQ(pop_staged(), nullptr);
+}
+
+TEST_F(GraphPrestageTest, UnplacedProducerOnRequiredCoreTypeBlocksPrestage) {
+    previous_states[1].store(CHIP_TASK_PENDING);
+    sched.register_graph_prestage(next);
+    sched.publish_graph_frontier(previous_tasks[2].slot);
+    EXPECT_EQ(pop_staged(), nullptr);
+    previous_states[1].store(CHIP_TASK_PUBLISHED);
+    sched.publish_graph_frontier(previous_tasks[2].slot);
+    EXPECT_EQ(pop_staged(), &next_tasks[0].slot);
+}
+
+TEST_F(GraphPrestageTest, OwnerRetriesPlacementWithoutAnotherCompletionNotification) {
+    previous_states[1].store(CHIP_TASK_PENDING);
+    sched.register_graph_prestage(next);
+    sched.publish_graph_frontier(previous_tasks[2].slot);
+    EXPECT_FALSE(sched.service_graph_prestage(next));
+    EXPECT_EQ(pop_staged(), nullptr);
+    previous_states[1].store(CHIP_TASK_PUBLISHED, std::memory_order_release);
+    EXPECT_TRUE(sched.service_graph_prestage(next));
+    EXPECT_EQ(pop_staged(), &next_tasks[0].slot);
+    EXPECT_EQ(pop_staged(), nullptr);
+}
+
+TEST_F(GraphPrestageTest, DirectGraphMustPlaceItsAicWorkBeforeAnAivRootCanStage) {
+    // The AIC and AIV branches both depend on task 0. The AIV terminal can
+    // publish its frontier while the AIC branch still has no placement.
+    std::array<uint16_t, 2> previous_inputs{0, 0};
+    previous.fanin_indices = previous_inputs.data();
+    previous_states[1].store(CHIP_TASK_PENDING);
+    next_tasks[0].slot.active_mask = LaneMask::aiv0();
+    auto &queue = sched.early_dispatch_queues[static_cast<int>(ResourceShape::AIV)];
+
+    sched.register_graph_prestage(next);
+    sched.publish_graph_frontier(previous_tasks[2].slot);
+    EXPECT_FALSE(sched.service_graph_prestage(next));
+    EXPECT_EQ(queue.pop(), nullptr);
+
+    previous_states[1].store(CHIP_TASK_PUBLISHED);
+    EXPECT_TRUE(sched.service_graph_prestage(next));
+    EXPECT_EQ(queue.pop(), &next_tasks[0].slot);
+    EXPECT_EQ(queue.pop(), nullptr);
+    EXPECT_FALSE(previous.is_completed(1));
+    EXPECT_FALSE(graph_execution_external_ready(next));
+}
+
+TEST_F(GraphPrestageTest, PendingMixedSyncRootStillReleasesWithoutOwnerService) {
+    auto &root = next_tasks[0].slot;
+    root.active_mask = LaneMask(true, true, true);
+    root.task_attrs.set_sync_start();
+    sched.register_graph_prestage(next);
+    sched.publish_graph_frontier(previous_tasks[2].slot);
+    EXPECT_TRUE(sched.service_graph_prestage(next));
+    EXPECT_EQ(sched.early_sync_start_queue.pop(), &root);
+    EXPECT_EQ(next.route_cursor.load(), 0);
+    EXPECT_FALSE(graph_execution_external_ready(next));
+    EXPECT_EQ(sched.signal_graph_external_ready(outer[1].slot, 0), 1);
+    EXPECT_EQ(sched.ready_sync_queues[static_cast<int>(ResourceShape::MIX)].pop(), &root);
+    EXPECT_EQ(sched.signal_graph_external_ready(outer[1].slot, 0), 0);
+}
+
+TEST_F(GraphPrestageTest, MultipleGraphPredecessorsUseOrdinaryReadiness) {
+    external[1] = 2;
+    outer[1].payload.fanin_count = 2;
+    sched.register_graph_prestage(next);
+    sched.publish_graph_frontier(previous_tasks[2].slot);
+    EXPECT_EQ(pop_staged(), nullptr);
+    EXPECT_EQ(sched.signal_graph_external_ready(outer[1].slot, 0), 1);
+}
+
+TEST_F(GraphPrestageTest, SecondSuccessorUsesOrdinaryRoutingWithoutPendingOwnerWork) {
+    ChipTaskStorage other_root{};
+    std::atomic<ChipTaskState> other_state{CHIP_TASK_PENDING};
+    init_sub_task(other_root, &other_state, 0, CHIP_TASK_PENDING);
+    other_root.task.task_id = TaskId::make_sub_task(2, 0);
+    other_root.slot.ed_flags = ED_FLAG_CANDIDATE;
+    other_root.slot.graph_context = &other;
+    other.outer_slot = &outer[2].slot;
+    other.task_storage = &other_root;
+    other.task_states = &other_state;
+    other.task_count = 1;
+    other.fanin_offsets = next_rows.data();
+    other.published_tasks.store(1);
+    outer[2].slot.ed_flags = ED_FLAG_GRAPH_PRESTAGE;
+    outer[2].payload.bind_regions(nullptr, nullptr, external.data());
+    outer[2].payload.fanin_count = 1;
+
+    sched.register_graph_prestage(next);
+    sched.admit_graph_tasks(other, 0, 1, 0);
+    EXPECT_EQ(other.prestage_previous, nullptr);
+    sched.publish_graph_frontier(previous_tasks[2].slot);
+    EXPECT_EQ(pop_staged(), &next_tasks[0].slot);
+    EXPECT_EQ(pop_staged(), nullptr);
+    EXPECT_EQ(sched.signal_graph_external_ready(outer[2].slot, 0), 1);
+    EXPECT_EQ(sched.ready_queues[static_cast<int>(ResourceShape::AIC)].pop(), &other_root.slot);
+}
+
+TEST_F(GraphPrestageTest, UnfinishedExternalProducerPreventsPrestage) {
+    external[1] = 2;
+    outer[2].slot.task_kind = TaskKind::KERNEL;
+    outer[1].payload.fanin_count = 2;
+    sched.register_graph_prestage(next);
+    sched.publish_graph_frontier(previous_tasks[2].slot);
+    EXPECT_EQ(pop_staged(), nullptr);
+    outer_states[2].store(CHIP_TASK_COMPLETED);
+    sched.publish_graph_frontier(previous_tasks[2].slot);
+    EXPECT_EQ(pop_staged(), &next_tasks[0].slot);
+}
+
+TEST_F(GraphPrestageTest, PreparedSuccessorWaitsForFinalAdmission) {
+    next.admitted_tasks.store(0);
+    sched.register_graph_prestage(next);
+    sched.publish_graph_frontier(previous_tasks[2].slot);
+    EXPECT_EQ(pop_staged(), nullptr);
+    sched.admit_graph_tasks(next, 0, 1, 0);
+    EXPECT_EQ(pop_staged(), &next_tasks[0].slot);
+}
+
+TEST_F(GraphPrestageTest, PreparedPredecessorCannotExposeAnUnadmittedBody) {
+    previous.admitted_tasks.store(0);
+    sched.register_graph_prestage(next);
+    sched.publish_graph_frontier(previous_tasks[2].slot);
+    EXPECT_EQ(pop_staged(), nullptr);
+    previous.admitted_tasks.store(previous.task_count, std::memory_order_release);
+    sched.publish_graph_frontier(previous_tasks[2].slot);
+    EXPECT_EQ(pop_staged(), &next_tasks[0].slot);
+    EXPECT_FALSE(graph_execution_external_ready(next));
+}
+
+TEST_F(GraphPrestageTest, ExternalReadyBeforeAdmissionRoutesRootOnceWithoutPrestage) {
+    next.admitted_tasks.store(0);
+    EXPECT_EQ(sched.signal_graph_external_ready(outer[1].slot, 0), 0);
+    sched.publish_graph_frontier(previous_tasks[2].slot);
+    sched.admit_graph_tasks(next, 0, 1, 0);
+    EXPECT_EQ(pop_staged(), nullptr);
+    ChipTaskSlotState *ready[2]{};
+    ASSERT_EQ(sched.get_ready_tasks_batch(sched.ready_queues, ResourceShape::AIC, ready, 2), 1);
+    EXPECT_EQ(ready[0], &next_tasks[0].slot);
+    EXPECT_EQ(sched.signal_graph_external_ready(outer[1].slot, 0), 0);
+    EXPECT_EQ(sched.get_ready_tasks_batch(sched.ready_queues, ResourceShape::AIC, ready, 2), 0);
+}
+
+TEST_F(GraphPrestageTest, SharedAivPlacementPreparesRootBeforeProducerCompletes) {
+    next_tasks[0].slot.active_mask = LaneMask::aiv0();
+    previous_tasks[2].slot.ed_flags |= ED_FLAG_TRACKED;
+    previous_states[2].store(CHIP_TASK_PENDING);
+    sched.register_graph_prestage(next);
+    sched.publish_graph_frontier(previous_tasks[2].slot);
+    auto &queue = sched.early_dispatch_queues[static_cast<int>(ResourceShape::AIV)];
+    EXPECT_EQ(queue.pop_tagged(nullptr), nullptr);
+    ASSERT_TRUE(sched.account_published_blocks(previous_tasks[2].slot, 1));
+    sched.seal_ed_publish_list(previous_tasks[2].slot);
+    sched.service_graph_prestage(next);
+    EXPECT_EQ(queue.pop_tagged(nullptr), &next_tasks[0].slot);
+    EXPECT_FALSE(previous.is_completed(2));
+    EXPECT_FALSE(graph_execution_external_ready(next));
+}
+
+TEST_F(GraphPrestageTest, FatalHeaderDoesNotQueueSuccessor) {
+    sched.register_graph_prestage(next);
+    sm_handle->header->sched_error_code.store(SIMPLER_ERROR_INVALID_ARGS);
+    sched.publish_graph_frontier(previous_tasks[2].slot);
+    EXPECT_EQ(pop_staged(), nullptr);
+}
+
+TEST(GraphPrestageHandoff, ConcurrentEventsHaveOneFirstNotificationAndRejectSecondSuccessor) {
+    using Registration = GraphPrestageHandoff::Registration;
+    for (int round = 0; round < 64; ++round) {
+        GraphPrestageHandoff handoff;
+        ChipTaskStorage first{}, second{};
+        ChipTaskSlotState *frontier = nullptr;
+        std::atomic<bool> start{false};
+        std::thread publisher([&] {
+            while (!start.load(std::memory_order_acquire))
+                std::this_thread::yield();
+            frontier = handoff.publish_frontier();
+        });
+        start.store(true, std::memory_order_release);
+        const auto registration = handoff.register_successor(&first.slot);
+        publisher.join();
+        EXPECT_EQ(registration, frontier == &first.slot ? Registration::Waiting : Registration::FrontierSeen);
+        EXPECT_EQ(handoff.register_successor(&second.slot), Registration::Rejected);
+        EXPECT_EQ(handoff.publish_frontier(), &first.slot);
+    }
+}
+
+class GraphTransitivePrestageTest : public GraphPrestageTest {
+protected:
+    ChipTaskStorage ancestor_task{};
+    std::atomic<ChipTaskState> ancestor_state{CHIP_TASK_PENDING};
+    GraphExecution ancestor{};
+
+    void SetUp() override {
+        GraphPrestageTest::SetUp();
+        ancestor.task_storage = &ancestor_task;
+        ancestor.task_states = &ancestor_state;
+        ancestor.task_count = 1;
+        ancestor.published_tasks.store(1);
+        ancestor.admitted_tasks.store(1);
+        ancestor.outer_slot = &outer[0].slot;
+        ancestor_task.slot.task_kind = TaskKind::KERNEL;
+        ancestor_task.slot.active_mask = LaneMask::aic();
+        outer[0].slot.graph_context = &ancestor;
+        outer[1].slot.graph_context = &previous;
+        previous.outer_slot = &outer[1].slot;
+        for (auto &task : previous_tasks)
+            task.slot.active_mask = LaneMask::aiv0();
+        previous_states[0].store(CHIP_TASK_PUBLISHED);
+        previous_states[1].store(CHIP_TASK_PUBLISHED);
+        outer[2].slot.graph_context = &next;
+        next.outer_slot = &outer[2].slot;
+        outer[2].slot.ed_flags = ED_FLAG_GRAPH_PRESTAGE;
+        external[0] = 1;
+        outer[2].payload.bind_regions(nullptr, nullptr, external.data());
+        outer[2].payload.fanin_count = 1;
+        next_tasks[0].task.task_id = TaskId::make_sub_task(2, 0);
+    }
+};
+
+TEST_F(GraphTransitivePrestageTest, ThirdGraphCannotClaimAnAncestorsUnpublishedCoreType) {
+    sched.register_graph_prestage(next);
+    sched.publish_graph_frontier(previous_tasks[2].slot);
+    EXPECT_EQ(pop_staged(), nullptr);
+    ancestor_state.store(CHIP_TASK_PUBLISHED);
+    sched.publish_graph_frontier(previous_tasks[2].slot);
+    EXPECT_EQ(pop_staged(), &next_tasks[0].slot);
+    EXPECT_FALSE(graph_execution_external_ready(next));
+    EXPECT_FALSE(ancestor.is_completed(0));
+}
+
+TEST_F(GraphTransitivePrestageTest, ThirdGraphWaitsForUnplacedEarlierOrdinaryTask) {
+    outer[0].slot.task_kind = TaskKind::KERNEL;
+    outer[0].slot.graph_context = nullptr;
+    outer[0].slot.active_mask = LaneMask::aic();
+    sched.register_graph_prestage(next);
+    sched.publish_graph_frontier(previous_tasks[2].slot);
+    EXPECT_EQ(pop_staged(), nullptr);
+    outer_states[0].store(CHIP_TASK_PUBLISHED);
+    sched.publish_graph_frontier(previous_tasks[2].slot);
+    EXPECT_EQ(pop_staged(), &next_tasks[0].slot);
+    EXPECT_FALSE(graph_execution_external_ready(next));
+}

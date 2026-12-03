@@ -596,7 +596,9 @@ Definition. It contains:
 - each sub-task's early-dispatch verdicts (`ED_FLAG_CANDIDATE` when every
   producer allows early resolve and the task itself carries no predicate, a
   dispatchable shape and at least one internal producer; `ED_FLAG_TRACKED` when
-  some candidate names it as a producer). A candidate's fanin CSR row is stored
+  some candidate names it as a producer). A terminal candidate also records
+  `ED_FLAG_GRAPH_FRONTIER` and `ED_FLAG_TRACKED` for cross-Graph preparation.
+  A candidate's fanin CSR row is stored
   sorted by producer index, so its tail names its deepest producer; every other
   row keeps record order. `bind_graph_topology` validates these flags and
   materialization replays them onto each task's slot, where the publish chain
@@ -836,12 +838,32 @@ different party:
   itself — it has nothing of its own to place — but stages the body's roots,
   each an ordinary AICore task. They ring on the ordinary route, when the
   shell's producers complete and `push_ready_routed` calls `signal_graph_external_ready`
-  inline to open the external gate. A Graph as a *producer* is the direction not
-  supported: a shell publishes no placement of its own for a consumer to bet on.
+  inline to open the external gate.
+- **Across Graphs.** `GraphTaskArgs::set_prestage_roots(true)` opts an invocation
+  into A3 root preparation from its unique predecessor Graph. The S intake owner
+  registers the fully admitted successor. A terminal early-dispatch candidate in the predecessor
+  signals its publication frontier; the later registration/frontier RMW observes
+  the earlier event and sets a coalesced successor notification. P never scans
+  prior resources in this callback. The successor S keeps a run-owned pending
+  list, checks one Graph per intake pass and retries blocked placement without
+  requiring another completion event. Before queueing roots, all earlier unfinished Graph bodies
+  must be fully admitted. M publication alone does not establish dependency
+  registration or permit staging. Every kernel in the direct predecessor Graph must
+  have placed all its blocks or completed, even when it uses a different core type
+  from the successor roots. In other earlier Graphs and ordinary outer tasks, the
+  placement check covers work using a core type demanded by those roots. Other
+  direct outer producers must be completed. The proof stops at the first
+  blocking placement. External-ready completion still routes roots and rings
+  staged doorbells immediately, even before S services a notification. Multiple
+  Graph predecessors or a second successor retain ordinary scheduling without
+  entering the pending list. Each run owns its handoff state. Host marks a
+  predecessor for whole-body placement tracking only when a successor requests preparation.
+  The hint does not complete a task or release a doorbell;
+  external readiness remains the only computation gate. A5 ignores this hint.
 - **A root's own verdict.** Materialization, not recording, decides it, and the
   decision is three terms rather than the recorded conjunction: the shell must
-  itself be a candidate, since staging a root can only ever happen on a shell
-  release; and the root must be neither `DUMMY` (no dispatchable shape to index
+  be a candidate or explicitly permit cross-Graph preparation; and the root must
+  be neither `DUMMY` (no dispatchable shape to index
   a per-shape early-dispatch queue with) nor predicated (an early release
   returns before the predicate test). Deciding it at materialization is what
   keeps the flag off a slot a reader can already see.

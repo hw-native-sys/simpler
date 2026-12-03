@@ -581,9 +581,8 @@ bool graph_fill_definition(const GraphRecording &recording, Graph definition, st
         TaskAttrs wire_attrs = source.task_attrs;
         wire_attrs.set_early_resolve(false);
         task.task_attrs = wire_attrs.raw();
-        // Assignment, not accumulation: this entry may hold a previous body's
-        // verdict, and only a consumer recorded later can add ED_FLAG_TRACKED to
-        // it, which happens after this write.
+        // Reset any previous body's verdict. Later consumers and the terminal
+        // frontier pass add their placement tracking flags after this write.
         task.ed_flags = ed_candidate ? ED_FLAG_CANDIDATE : 0;
         task.heap_flags = 0;
         task.logical_block_num = source.logical_block_num;
@@ -638,6 +637,10 @@ bool graph_fill_definition(const GraphRecording &recording, Graph definition, st
     if (!compact_graph_heap(recording, definition, tasks, sub_task_offsets, tensors, predicates)) return false;
     for (int32_t i = 0; i < recording.task_count; ++i)
         fanout_offsets[i + 1] += fanout_offsets[i];
+    for (int32_t i = 0; i < recording.task_count; ++i) {
+        if (fanout_offsets[i] == fanout_offsets[i + 1] && (tasks[i].ed_flags & ED_FLAG_CANDIDATE) != 0)
+            tasks[i].ed_flags |= ED_FLAG_GRAPH_FRONTIER | ED_FLAG_TRACKED;
+    }
     std::vector<int32_t> cursors(fanout_offsets, fanout_offsets + recording.task_count);
     for (int32_t consumer = 0; consumer < recording.task_count; ++consumer) {
         for (int32_t f = fanin_offsets[consumer]; f < fanin_offsets[consumer + 1]; ++f) {

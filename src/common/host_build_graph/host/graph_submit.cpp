@@ -336,6 +336,7 @@ bool graph_submit_outer(
     // activates — visible only as SIMPLER_ERROR_SCHEDULER_TIMEOUT.
     slot.logical_block_num = 1;
     slot.task_kind = TaskKind::GRAPH;
+    if (args.prestage_roots()) slot.ed_flags |= ED_FLAG_GRAPH_PRESTAGE;
     orch->ready_queue_populations.add_task(slot.active_mask, slot.task_attrs, slot.task_kind);
 
     task.task_id = task_id;
@@ -429,6 +430,20 @@ bool graph_submit_outer(
         for (int32_t i = 0; i < payload.fanin_count; i++) {
             orch->sm_header->tasks.get_slot_state_by_task_id(shell_fanin[i]).ed_flags |= ED_FLAG_TRACKED;
         }
+    }
+    if (args.prestage_roots()) {
+        ChipTaskSlotState *previous = nullptr;
+        bool unique = true;
+        for (int32_t i = 0; i < payload.fanin_count; ++i) {
+            auto &producer = orch->sm_header->tasks.get_slot_state_by_task_id(shell_fanin[i]);
+            if (producer.task_kind != TaskKind::GRAPH) continue;
+            if (previous != nullptr && previous != &producer) {
+                unique = false;
+                break;
+            }
+            previous = &producer;
+        }
+        if (unique && previous != nullptr) previous->ed_flags |= ED_FLAG_GRAPH_PRESTAGE_PRODUCER;
     }
 
     pending.outer_slot = &slot;

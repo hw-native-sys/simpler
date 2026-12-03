@@ -150,7 +150,7 @@ bool bind_graph_topology(GraphExecution &execution, const GraphImageView &image,
             task.tensor_count > definition.tensor_arg_count - task.tensor_offset ||
             task.scalar_offset > definition.scalar_arg_count ||
             task.scalar_count > definition.scalar_arg_count - task.scalar_offset || !task.active_mask.is_valid() ||
-            (task.ed_flags & ~(ED_FLAG_CANDIDATE | ED_FLAG_TRACKED)) != 0 ||
+            (task.ed_flags & ~simpler::hbg::recorded_dispatch::known_flags) != 0 ||
             (task.heap_flags & ~GRAPH_SUBTASK_OBSERVE_CACHE) != 0 || task.logical_block_num <= 0 ||
             task.total_required_subtasks < 0) {
             return false;
@@ -201,6 +201,18 @@ bool bind_graph_topology(GraphExecution &execution, const GraphImageView &image,
             (begin == end || consumer_task.predicate_slot != 0 ||
              consumer_task.active_mask.to_shape() == ResourceShape::DUMMY)) {
             return false;
+        }
+        if ((consumer_task.ed_flags & ED_FLAG_GRAPH_FRONTIER) != 0) {
+            int32_t out_begin = 0, out_end = 0;
+            if ((consumer_task.ed_flags & ED_FLAG_CANDIDATE) == 0 ||
+                !graph_definition_load_element<int32_t>(
+                    image, object, definition.off_fanout_offsets, definition.task_count + 1, consumer, &out_begin
+                ) ||
+                !graph_definition_load_element<int32_t>(
+                    image, object, definition.off_fanout_offsets, definition.task_count + 1, consumer + 1, &out_end
+                ) ||
+                out_begin != out_end)
+                return false;
         }
         for (int32_t edge = begin; edge < end; ++edge) {
             if (indices[edge] >= consumer) return false;
@@ -471,12 +483,12 @@ GraphMaterializeResult graph_execution_materialize_slice(
     const int32_t first = execution.materialized_tasks;
     const int32_t last = std::min(execution.task_count, first + max_tasks);
     const uintptr_t outer_base = execution.heap_base;
-    // stage_graph_roots_early is the only path that gives a body root a staging
-    // claim, and it runs only when the shell itself is released early, so under
-    // a shell the host did not qualify no root can ever be staged. The shell's
-    // verdict is written by the host before upload and never changes, so this is
+    // Root staging requires either an eligible outer publish edge or an explicit
+    // per-invocation hint. The ordinary external-ready route remains the launch gate.
+    // The shell's verdict is written by the host before upload and never changes, so this is
     // loop-invariant for the whole execution.
-    const bool shell_stages_roots = (outer_slot.ed_flags & ED_FLAG_CANDIDATE) != 0;
+    const bool shell_stages_roots = (outer_slot.ed_flags & (ED_FLAG_CANDIDATE | ED_FLAG_GRAPH_PRESTAGE)) != 0;
+    const bool tracks_body_placement = (outer_slot.ed_flags & ED_FLAG_GRAPH_PRESTAGE_PRODUCER) != 0;
     for (int32_t i = first; i < last; ++i) {
         ChipTaskStorage *storage = &execution.task_at(i);
         if (i >= execution.constructed_tasks) {
@@ -512,10 +524,12 @@ GraphMaterializeResult graph_execution_materialize_slice(
         execution.reset_task_state(i);
         slot.active_mask = source.active_mask;
         slot.task_attrs = TaskAttrs(source.task_attrs);
-        // Recording decided these once for the whole body; every execution of the
-        // same Definition qualifies the same tasks, so materialization only
-        // replays the verdict.
         slot.ed_flags = source.ed_flags;
+        // A hinted successor needs the last block placement of every kernel in this invocation.
+        // Otherwise a terminal frontier has no internal consumer for its placement.
+        if (tracks_body_placement && !slot.active_mask.is_empty()) slot.ed_flags |= ED_FLAG_TRACKED;
+        else if ((source.ed_flags & ED_FLAG_GRAPH_FRONTIER) != 0)
+            slot.ed_flags &= static_cast<uint8_t>(~(ED_FLAG_GRAPH_FRONTIER | ED_FLAG_TRACKED));
         slot.total_required_subtasks = source.total_required_subtasks;
         slot.logical_block_num = source.logical_block_num;
         slot.sub_task_local_id = i;

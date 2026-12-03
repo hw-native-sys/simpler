@@ -166,7 +166,7 @@ bool native_graph_plan_definition(
         const auto mask = task.active_mask;
         const auto active = static_cast<uint32_t>(mask.count());
         if (!mask.is_valid() || (task.heap_flags & ~GRAPH_SUBTASK_OBSERVE_CACHE) != 0 ||
-            (task.ed_flags & ~(ED_FLAG_CANDIDATE | ED_FLAG_TRACKED)) != 0 || task.logical_block_num <= 0 ||
+            (task.ed_flags & ~simpler::hbg::recorded_dispatch::known_flags) != 0 || task.logical_block_num <= 0 ||
             task.tensor_count < 0 || task.tensor_count > MAX_TENSOR_ARGS || task.scalar_count < 0 ||
             task.scalar_count > MAX_SCALAR_ARGS || task.tensor_offset < 0 ||
             task.tensor_offset > def.tensor_arg_count ||
@@ -180,6 +180,9 @@ bool native_graph_plan_definition(
             (active == 0 && (task.logical_block_num != 1 || attrs.has_predicate() || attrs.requires_sync_start())) ||
             ((task.ed_flags & ED_FLAG_CANDIDATE) != 0 && (in(i) == in(i + 1) || attrs.has_predicate() || active == 0)))
             return fail(error, "invalid child shape or argument span");
+        if ((task.ed_flags & ED_FLAG_GRAPH_FRONTIER) != 0 &&
+            ((task.ed_flags & ED_FLAG_CANDIDATE) == 0 || out_row(i) != out_row(i + 1)))
+            return fail(error, "invalid Graph publication frontier");
         const auto offset = element<uint64_t>(next.image, def.off_sub_task_offsets, i);
         const uint64_t output_bytes = static_cast<uint64_t>(task.total_output_size);
         if (offset % CHIP_ALIGN_SIZE != 0 || offset > def.required_heap || output_bytes > def.required_heap - offset)
