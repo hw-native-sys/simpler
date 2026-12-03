@@ -9,6 +9,9 @@ inputs:
     description: CANN environment setup script.
     required: false
     default: /usr/local/Ascend/cann/set_env.sh
+  client-timeout-seconds:
+    description: Client wait limit including device queueing and execution.
+    required: false
 
 runs:
   using: composite
@@ -18,6 +21,7 @@ runs:
       working-directory: ${{ github.workspace }}
       env:
         CANN_ENV: ${{ inputs.cann-env }}
+        CLIENT_TIMEOUT_S: ${{ inputs.client-timeout-seconds }}
         DFX_PLATFORM: ${{ inputs.platform }}
       run: |
         set -euo pipefail
@@ -207,10 +211,5 @@ runs:
         exit "$failed"
         DFX_DRIVER
 
-        if [[ "$DFX_PLATFORM" == "a2a3" ]]; then
-          task-submit --timeout 1800 --max-time 1800 --device auto --device-num "$DEVICE_NUM" \
-            --run "bash '$DRIVER' a2a3 \$TASK_DEVICE"
-        else
-          task-submit --timeout 1800 --max-time 1800 --device auto --device-num "$DEVICE_NUM" \
-            --run "bash '$DRIVER' a5 \$TASK_DEVICE"
-        fi
+        task-submit --timeout "${CLIENT_TIMEOUT_S:-1800}" --max-time 1800 \
+          --device auto --device-num "$DEVICE_NUM" --run "bash '$DRIVER' '$DFX_PLATFORM' \$TASK_DEVICE"

@@ -39,6 +39,14 @@ on:
         required: false
         default: 75
         type: number
+      device_timeout_seconds:
+        description: Execution limit for the main device task.
+        required: false
+        type: number
+      client_timeout_seconds:
+        description: Client wait limit including device queueing and execution.
+        required: false
+        type: number
 
 jobs:
   run:
@@ -46,6 +54,8 @@ jobs:
     runs-on: ${{ fromJSON(inputs.runs_on) }}
     timeout-minutes: ${{ inputs.job_timeout_minutes }}
     env:
+      DEVICE_TIMEOUT_S: ${{ inputs.device_timeout_seconds || '' }}
+      CLIENT_TIMEOUT_S: ${{ inputs.client_timeout_seconds || '' }}
       MANUAL_MODE: ${{ inputs.manual_mode }}
       SESSION_TIMEOUT_S: ${{ inputs.session_timeout_seconds }}
       SIMPLER_ENABLE_PTO_RDMA_WORKSPACE: "OFF"
@@ -119,18 +129,8 @@ jobs:
       - name: Run pytest scene tests (a5)
         run: |
           source /usr/local/Ascend/cann/set_env.sh
-          # Three nested budgets, each derived from the one it contains, so
-          # that raising the sweep does not silently leave an outer one
-          # behind:
-          #   --max-time  the run itself, which must outlast the session
-          #               budget or the device is reclaimed before pytest can
-          #               report its own timeout and name what was stuck;
-          #   --timeout   how long the client waits, which covers that run
-          #               plus the queue ahead of it on a shared pool.
-          # At the default these are the 1800 s and 3300 s this job has been
-          # using, and the job's own timeout-minutes has to stay above both.
-          MAX_TIME_S=$((SESSION_TIMEOUT_S + 600))
-          QUEUE_TIMEOUT_S=$((MAX_TIME_S + 1500))
+          MAX_TIME_S=${DEVICE_TIMEOUT_S:-$((SESSION_TIMEOUT_S + 600))}
+          QUEUE_TIMEOUT_S=${CLIENT_TIMEOUT_S:-$((MAX_TIME_S + 1500))}
           task-submit --timeout "$QUEUE_TIMEOUT_S" --max-time "$MAX_TIME_S" --device auto --device-num "$DEVICE_NUM" \
             --env SIMPLER_ENABLE_PTO_RDMA_WORKSPACE --env SIMPLER_CAPTURE_PROBES \
             --run ".venv/bin/python -m pytest examples tests/st --ignore-glob='tests/st/a5/*/deepseek_v41_full_model' --platform a5 --exclude-level 4 --device \$TASK_DEVICE -v --require-pto-isa --pto-session-timeout $SESSION_TIMEOUT_S --manual '$MANUAL_MODE' --environment-receipts --verify-feature-coverage --coverage-partition all --junitxml outputs/default-ci/main.xml"
@@ -140,6 +140,7 @@ jobs:
         uses: ./.github/actions/run-onboard-dfx-smokes
         with:
           platform: a5
+          client-timeout-seconds: ${{ inputs.client_timeout_seconds || '' }}
 
       - name: Verify default environment coverage (a5)
         if: always()

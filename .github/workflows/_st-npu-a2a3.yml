@@ -32,6 +32,14 @@ on:
         description: Room for runner setup, device queueing, the main sweep and follow-up steps.
         default: 60
         type: number
+      device_timeout_seconds:
+        description: Execution limit for the main device task.
+        required: false
+        type: number
+      client_timeout_seconds:
+        description: Client wait limit including device queueing and execution.
+        required: false
+        type: number
 
 jobs:
   run:
@@ -39,6 +47,8 @@ jobs:
     runs-on: ${{ fromJSON(inputs.runs_on) }}
     timeout-minutes: ${{ inputs.job_timeout_minutes }}
     env:
+      DEVICE_TIMEOUT_S: ${{ inputs.device_timeout_seconds || '' }}
+      CLIENT_TIMEOUT_S: ${{ inputs.client_timeout_seconds || '' }}
       MANUAL_MODE: ${{ inputs.manual_mode }}
       SIMPLER_SCHEDULER_TIMEOUT_MS: "2000"
       SIMPLER_OP_EXECUTE_TIMEOUT_US: "3000000"
@@ -115,7 +125,8 @@ jobs:
           SESSION_TIMEOUT_S: ${{ inputs.session_timeout_seconds }}
         run: |
           source /usr/local/Ascend/cann/set_env.sh
-          task-submit --timeout 1800 --max-time "$((SESSION_TIMEOUT_S + 600))" --device auto --device-num "$DEVICE_NUM" \
+          MAX_TIME_S=${DEVICE_TIMEOUT_S:-$((SESSION_TIMEOUT_S + 600))}
+          task-submit --timeout "${CLIENT_TIMEOUT_S:-$MAX_TIME_S}" --max-time "$MAX_TIME_S" --device auto --device-num "$DEVICE_NUM" \
             --run ".venv/bin/python -m pytest examples tests/st -m 'not sdma and not sdma_fault' --platform a2a3 --exclude-level 4 --device \$TASK_DEVICE -v --require-pto-isa --pto-session-timeout $SESSION_TIMEOUT_S --manual '$MANUAL_MODE' --environment-receipts --verify-feature-coverage --coverage-partition main --junitxml outputs/default-ci/main.xml"
 
       - name: Run SDMA tests (a2a3)
@@ -123,14 +134,14 @@ jobs:
         run: |
           source /usr/local/Ascend/cann/set_env.sh
           SDMA_TESTS="examples tests/st -m 'sdma and not sdma_fault'"
-          task-submit --timeout 1800 --max-time 1800 --device auto --device-num 2 \
+          task-submit --timeout "${CLIENT_TIMEOUT_S:-1800}" --max-time 1800 --device auto --device-num 2 \
             --run ".venv/bin/python -m pytest $SDMA_TESTS --platform a2a3 --device \$TASK_DEVICE -v --require-pto-isa --pto-session-timeout 600 --environment-receipts --verify-feature-coverage --coverage-partition sdma --junitxml outputs/default-ci/sdma.xml"
 
       - name: Run SDMA fault-recovery tests (a2a3)
         if: inputs.manual_mode != 'only'
         run: |
           source /usr/local/Ascend/cann/set_env.sh
-          task-submit --timeout 1800 --max-time 1800 --device auto --device-num 1 \
+          task-submit --timeout "${CLIENT_TIMEOUT_S:-1800}" --max-time 1800 --device auto --device-num 1 \
             --run ".venv/bin/python -m pytest examples tests/st -m sdma_fault --platform a2a3 --device \$TASK_DEVICE -v --require-pto-isa --pto-session-timeout 600 --environment-receipts --verify-feature-coverage --coverage-partition sdma_fault --junitxml outputs/default-ci/sdma_fault.xml"
 
       - name: Run DFX smokes (a2a3)
@@ -138,6 +149,7 @@ jobs:
         uses: ./.github/actions/run-onboard-dfx-smokes
         with:
           platform: a2a3
+          client-timeout-seconds: ${{ inputs.client_timeout_seconds || '' }}
 
       - name: Verify default environment coverage (a2a3)
         if: always()

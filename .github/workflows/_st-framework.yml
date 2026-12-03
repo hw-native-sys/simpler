@@ -22,13 +22,32 @@ on:
         required: false
         type: string
         default: exclude
+      session_timeout_seconds:
+        description: Pytest session limit for the main test run.
+        required: false
+        type: number
+      device_timeout_seconds:
+        description: Execution limit for the main device task.
+        required: false
+        type: number
+      client_timeout_seconds:
+        description: Client wait limit including device queueing and execution.
+        required: false
+        type: number
+      job_timeout_minutes:
+        description: Override the platform-specific job time limit.
+        required: false
+        type: number
 
 jobs:
   run:
     name: st-framework-${{ inputs.platform }}
     runs-on: ${{ fromJSON(inputs.runs_on) }}
-    timeout-minutes: ${{ inputs.platform == 'a5' && 60 || 45 }}
+    timeout-minutes: ${{ inputs.job_timeout_minutes || (inputs.platform == 'a5' && 60 || 45) }}
     env:
+      DEVICE_TIMEOUT_S: ${{ inputs.device_timeout_seconds || '' }}
+      CLIENT_TIMEOUT_S: ${{ inputs.client_timeout_seconds || '' }}
+      SESSION_TIMEOUT_S: ${{ inputs.session_timeout_seconds || '' }}
       TORCH_DEVICE_BACKEND_AUTOLOAD: "0"
       SIMPLER_SCHEDULER_TIMEOUT_MS: "2000"
       SIMPLER_OP_EXECUTE_TIMEOUT_US: "3000000"
@@ -109,14 +128,14 @@ jobs:
           task-submit --list
           task-submit --env CANN_ENV --env MANUAL_MODE --env PLATFORM --env PYTEST_ADDOPTS --env FRAMEWORK_WHEEL_SITE \
             --env SIMPLER_FRAMEWORK_BUILD_DIR --env SIMPLER_FRAMEWORK_NATIVE_PROBE --env SIMPLER_FRAMEWORK_DESTROY_SHIM \
-            --timeout 2100 --max-time 1200 --device auto --device-num 4 \
+            --timeout "${CLIENT_TIMEOUT_S:-2100}" --max-time "${DEVICE_TIMEOUT_S:-1200}" --device auto --device-num 4 \
             --run "source \"\$CANN_ENV\" && \
               export PYTHONPATH=\"\$FRAMEWORK_WHEEL_SITE\${PYTHONPATH:+:\$PYTHONPATH}\" && \
               .claude/skills/onboard-arch-precheck/check.sh \"\$PLATFORM\" && \
               npu-smi info > outputs/framework-ci/npu-smi.txt && \
               .venv-framework/bin/python .github/actions/setup-framework/identity.py --platform \"\$PLATFORM\" && \
               .venv-framework/bin/python -m pytest examples tests/st --platform \"\$PLATFORM\" --test-environment torch_npu --environment-receipts --verify-feature-coverage --coverage-partition all \
-              --manual \"\$MANUAL_MODE\" --require-pto-isa --device \$TASK_DEVICE --max-parallel 4 -p no:xdist -v -s \
+              --manual \"\$MANUAL_MODE\" --require-pto-isa --device \$TASK_DEVICE --max-parallel 4 ${SESSION_TIMEOUT_S:+--pto-session-timeout $SESSION_TIMEOUT_S} -p no:xdist -v -s \
               --basetemp outputs/framework-ci/pytest --junitxml outputs/framework-ci/results.xml"
           .venv-framework/bin/python -m simpler_setup.test_environments verify outputs/framework-ci/results.plan.json outputs/framework-ci/results.xml
 

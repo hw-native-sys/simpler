@@ -12,13 +12,33 @@ on:
       full_accuracy:
         required: true
         type: boolean
+      session_timeout_seconds:
+        description: Pytest session limit for the main test run.
+        required: false
+        type: number
+      device_timeout_seconds:
+        description: Execution limit for the main device task.
+        required: false
+        type: number
+      client_timeout_seconds:
+        description: Client wait limit including device queueing and execution.
+        required: false
+        type: number
+      job_timeout_minutes:
+        description: Wall-clock limit for the entire job.
+        required: false
+        type: number
+        default: 120
 
 jobs:
   run:
     name: st-model-onboard-a5
     runs-on: ${{ fromJSON(inputs.runs_on) }}
-    timeout-minutes: 120
+    timeout-minutes: ${{ inputs.job_timeout_minutes }}
     env:
+      DEVICE_TIMEOUT_S: ${{ inputs.device_timeout_seconds || '' }}
+      CLIENT_TIMEOUT_S: ${{ inputs.client_timeout_seconds || '' }}
+      SESSION_TIMEOUT_S: ${{ inputs.session_timeout_seconds || '' }}
       DSV41_CASE_DIR: tests/st/a5/host_build_graph/deepseek_v41_full_model
       DSV41_READY_DIR: ${{ github.workspace }}/.dsv41/ready
       DSV41_REPORT_DIR: ${{ github.workspace }}/outputs/a5-model
@@ -91,12 +111,12 @@ jobs:
           fi
           python -m pytest "$DSV41_CASE_DIR" --platform a5 --runtime host_build_graph \
             --manual only --device "${1:?TaskQueue device allocation is required}" --max-parallel 1 \
-            --require-pto-isa --pto-session-timeout 1500 --environment-receipts -p no:xdist \
+            --require-pto-isa --pto-session-timeout "${SESSION_TIMEOUT_S:-1500}" --environment-receipts -p no:xdist \
             --junitxml "$DSV41_REPORT_DIR/pytest.xml" -v "${golden_args[@]}"
           SH
           device_count="$(.venv/bin/python -c 'import json, sys; print(json.load(open(sys.argv[1]))["device_count"])' "$DSV41_CASE_DIR/case.json")"
-          task-submit --device auto --device-num "$device_count" --timeout 3300 --max-time 1800 \
-            --env DSV41_CASE_DIR --env DSV41_READY_DIR --env DSV41_REPORT_DIR --env DSV41_FULL_ACCURACY \
+          task-submit --device auto --device-num "$device_count" --timeout "${CLIENT_TIMEOUT_S:-3300}" --max-time "${DEVICE_TIMEOUT_S:-1800}" \
+            --env SESSION_TIMEOUT_S --env DSV41_CASE_DIR --env DSV41_READY_DIR --env DSV41_REPORT_DIR --env DSV41_FULL_ACCURACY \
             --run 'bash .dsv41/run.sh "$TASK_DEVICE"'
 
           test -s "$DSV41_REPORT_DIR/k5/run.json"

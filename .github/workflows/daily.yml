@@ -75,6 +75,10 @@ jobs:
       platform: a2a3
       runs_on: '["self-hosted","a2a3"]'
       manual_mode: include
+      session_timeout_seconds: 7200
+      device_timeout_seconds: 9000
+      client_timeout_seconds: 9900
+      job_timeout_minutes: 180
 
   st-framework-a5:
     uses: ./.github/workflows/_st-framework.yml
@@ -82,6 +86,10 @@ jobs:
       platform: a5
       runs_on: '["self-hosted","a5"]'
       manual_mode: include
+      session_timeout_seconds: 7200
+      device_timeout_seconds: 9000
+      client_timeout_seconds: 9900
+      job_timeout_minutes: 180
 
   st-onboard-a2a3:
     uses: ./.github/workflows/_st-npu-a2a3.yml
@@ -89,8 +97,10 @@ jobs:
       runs_on: '["self-hosted","a2a3"]'
       include_dfx_smokes: true
       manual_mode: include
-      session_timeout_seconds: 1800
-      job_timeout_minutes: 90
+      session_timeout_seconds: 7200
+      device_timeout_seconds: 9000
+      client_timeout_seconds: 9900
+      job_timeout_minutes: 180
 
   st-onboard-a5:
     uses: ./.github/workflows/_st-npu-a5.yml
@@ -98,11 +108,10 @@ jobs:
       runs_on: '["self-hosted","a5"]'
       include_dfx_smokes: true
       manual_mode: include
-      # include selects the Per-PR sweep and everything deferred out of it,
-      # a corpus the 1200 s default never sized. The job timeout stays above
-      # the queue wait this implies, which is 95 minutes.
-      session_timeout_seconds: 3600
-      job_timeout_minutes: 120
+      session_timeout_seconds: 7200
+      device_timeout_seconds: 9000
+      client_timeout_seconds: 9900
+      job_timeout_minutes: 180
 
   st-network1-onboard-a2a3:
     uses: ./.github/workflows/_st-network1.yml
@@ -119,3 +128,7 @@ jobs:
     with:
       runs_on: '["self-hosted","a5"]'
       full_accuracy: true
+      session_timeout_seconds: 7200
+      device_timeout_seconds: 9000
+      client_timeout_seconds: 9900
+      job_timeout_minutes: 180

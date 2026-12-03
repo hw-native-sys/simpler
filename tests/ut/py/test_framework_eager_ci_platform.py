@@ -220,8 +220,15 @@ runpy.run_path(sys.argv_path, run_name='__main__')
     assert "optional backend imported" not in result.stderr
 
 
-@pytest.mark.parametrize("platform_name,actual_platform", [("a2a3", "a2a3"), ("a5", "a5"), ("a5", "a2a3")])
-def test_real_workflow_body_preserves_platform_through_the_exclusive_task(tmp_path, platform_name, actual_platform):
+@pytest.mark.parametrize(
+    "platform_name,actual_platform,caller",
+    [("a2a3", "a2a3", "ci"), ("a5", "a5", "ci"), ("a5", "a2a3", "ci"), ("a5", "a5", "daily")],
+)
+def test_real_workflow_body_preserves_platform_through_the_exclusive_task(
+    tmp_path, platform_name, actual_platform, caller
+):
+    inputs = _yaml(_ROOT / f".github/workflows/{caller}.yml")["jobs"][f"st-framework-{platform_name}"]["with"]
+    client, device = ("9900", "9000") if caller == "daily" else ("2100", "1200")
     workflow = _yaml(_WORKFLOW)
     steps = workflow["jobs"]["run"]["steps"]
     setup = next(step for step in steps if "uses" in step and step["uses"].endswith("setup-framework"))
@@ -242,8 +249,8 @@ def test_real_workflow_body_preserves_platform_through_the_exclusive_task(tmp_pa
         "args=sys.argv[1:]\n"
         "if args==['--list']: sys.exit(0)\n"
         "assert args[args.index('--device-num')+1]=='4'\n"
-        "assert args[args.index('--timeout')+1]=='2100'\n"
-        "assert args[args.index('--max-time')+1]=='1200'\n"
+        f"assert args[args.index('--timeout')+1] == {client!r}\n"
+        f"assert args[args.index('--max-time')+1] == {device!r}\n"
         "assert ['--env','PLATFORM']==args[4:6]\n"
         "assert ['--env','PYTEST_ADDOPTS']==args[6:8]\n"
         "assert ['--env','FRAMEWORK_WHEEL_SITE']==args[8:10]\n"
@@ -271,6 +278,9 @@ def test_real_workflow_body_preserves_platform_through_the_exclusive_task(tmp_pa
             "PLATFORM": platform_name,
             "MANUAL_MODE": "exclude",
             "ACTUAL_PLATFORM": actual_platform,
+            "CLIENT_TIMEOUT_S": inputs.get("client_timeout_seconds", ""),
+            "DEVICE_TIMEOUT_S": inputs.get("device_timeout_seconds", ""),
+            "SESSION_TIMEOUT_S": inputs.get("session_timeout_seconds", ""),
             "COMMAND_LOG": str(log),
             "PYTEST_ADDOPTS": "-o pythonpath=/framework-site",
             "FRAMEWORK_WHEEL_SITE": "/framework-site",
@@ -289,6 +299,10 @@ def test_real_workflow_body_preserves_platform_through_the_exclusive_task(tmp_pa
     commands = [json.loads(line) for line in log.read_text().splitlines()]
     assert commands[0] == [".github/actions/setup-framework/identity.py", "--platform", platform_name]
     pytest_command = commands[1]
+    if caller == "daily":
+        assert pytest_command[pytest_command.index("--pto-session-timeout") + 1] == "7200"
+    else:
+        assert "--pto-session-timeout" not in pytest_command
     assert pytest_command[:4] == ["-m", "pytest", "examples", "tests/st"]
     assert pytest_command[pytest_command.index("--platform") + 1] == platform_name
     assert pytest_command[pytest_command.index("--max-parallel") + 1] == "4"
@@ -390,7 +404,9 @@ def test_each_caller_routes_both_platforms_to_the_same_reusable_workflow(caller)
             if platform_name == "a5":
                 assert job["with"]["ref"] == "${{ github.sha }}"
     workflow = _yaml(_WORKFLOW)
-    assert workflow["jobs"]["run"]["timeout-minutes"] == "${{ inputs.platform == 'a5' && 60 || 45 }}"
+    assert workflow["jobs"]["run"]["timeout-minutes"] == (
+        "${{ inputs.job_timeout_minutes || (inputs.platform == 'a5' && 60 || 45) }}"
+    )
     assert workflow["jobs"]["run"]["steps"][-1]["with"]["name"] == (
         "framework-${{ inputs.platform }}-${{ github.run_id }}-${{ github.run_attempt }}"
     )
