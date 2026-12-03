@@ -33,6 +33,7 @@ from _task_interface import (  # pyright: ignore[reportMissingImports]
     TaskHandle,
     TaskState,
     TensorArgType,
+    TensorTransfer,
     arg_direction_name,
     get_dtype_name,
     get_element_size,
@@ -848,6 +849,24 @@ class TestTaskArgs:
         assert args.tensor_count() == 0
         assert len(args) == 1
 
+    def test_replay_snapshot_is_independent_of_builder(self):
+        args = TaskArgs()
+        tensor = _dev_ref(0x1000, (4,), DataType.INT32)
+        args.add_tensor(tensor, TensorArgType.INOUT)
+        args.add_scalar(42)
+
+        snapshot = args.snapshot_for_replay()
+        args.clear()
+
+        assert snapshot.identities() == [tensor.buffer.identity]
+        assert snapshot.tag(0) == TensorArgType.INOUT
+        assert snapshot.scalar(0) == 42
+
+    def test_replay_snapshot_rejects_mapped_host_arguments(self):
+        args = TaskArgs()
+        args.add_tensor(_fork_ref(0x1000, (4,), DataType.INT32), transfer=TensorTransfer.MAP)
+        assert args.snapshot_for_replay() is None
+
     def test_task_handle_is_opaque_and_dependency_methods_require_one(self):
         with pytest.raises(TypeError):
             TaskHandle()
@@ -1046,6 +1065,7 @@ class TestRemoteTaskArgsSidecar:
         assert args.tensor_count() == 1
         # An arg destined for a remote worker carries a REMOTE_SIDECAR placeholder ref (no local backing).
         assert args.tensor(0).buffer.backend_kind == BackendKind.REMOTE_SIDECAR
+        assert args.snapshot_for_replay() is None
         assert args.tensor(0).buffer.nbytes == 64
         assert args.tensor(0).byte_offset == 8
         assert args.tag(0) == TensorArgType.OUTPUT
