@@ -13,7 +13,7 @@
 #include "aicpu/platform_regs.h"
 #include "common/memory_barrier.h"
 #include "completion_token.h"
-#include "rdma/in_die_completion.h"
+#include "comm/rdma/in_die_completion.h"
 #include "runtime_status.h"
 
 namespace simpler::rdma {

@@ -21,8 +21,8 @@
 
 #include "async_kernel_api.h"
 #include "platform_comm/comm_context.h"
-#include "rdma/rdma_request.h"
-#include "rdma/in_die_submission.h"
+#include "comm/rdma/rdma_request.h"
+#include "comm/rdma/in_die_submission.h"
 
 namespace simpler::rdma {
 

@@ -89,7 +89,7 @@ SDMA 的 Worker 级 workspace provision 不接收 domain members 或业务 MR，
 
 ## 3. 请求 ABI 与 AIV 提交 {#aiv-request-interfaces}
 
-每次请求为六个有序 uint64，类型定义在 [rdma_request.h](../../../src/common/rdma/rdma_request.h)：
+每次请求为六个有序 uint64，类型定义在 [rdma_request.h](../../../src/a2a3/platform/include/comm/rdma/rdma_request.h)：
 
 ```cpp
 struct RdmaTransferArgsV1 {
@@ -137,7 +137,7 @@ QP 锁可能有界等待；容量不足则返回 false，表示本次未提交�
 
 事件高 32 位是 `queueIndex=peer*qpNum+qp_index`，低 32 位是提交后的目标 SQ head。高字 0xffffffff 为错误，目标为零无效；32 位计数耗尽由 PTO 报错，不自行解释为无限回绕。
 
-条件保存完整 handle、workspace cookie 和任务身份。域的真实所有权由既有 run lease 保护；TaskId 派生值不是跨 run 的 domain generation。源文件为 [in_die_completion.h](../../../src/common/rdma/in_die_completion.h)、[rdma_completion_scheduler.h](../../../src/a2a3/runtime/tensormap_and_ringbuffer/runtime/backend/rdma/rdma_completion_scheduler.h) 与 [async_wait.h](../../../src/a2a3/runtime/tensormap_and_ringbuffer/runtime/async_wait.h)。
+条件保存完整 handle、workspace cookie 和任务身份。域的真实所有权由既有 run lease 保护；TaskId 派生值不是跨 run 的 domain generation。源文件为 [in_die_completion.h](../../../src/a2a3/platform/include/comm/rdma/in_die_completion.h)、[rdma_completion_scheduler.h](../../../src/a2a3/runtime/tensormap_and_ringbuffer/runtime/backend/rdma/rdma_completion_scheduler.h) 与 [async_wait.h](../../../src/a2a3/runtime/tensormap_and_ringbuffer/runtime/async_wait.h)。
 
 ### AICPU 独占 CQ 消费与回收
 
