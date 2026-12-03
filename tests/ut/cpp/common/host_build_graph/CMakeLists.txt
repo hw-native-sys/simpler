@@ -19,18 +19,7 @@
 foreach(arch a2a3 a5)
     simpler_ut_includes(${arch} host_build_graph aicpu _hbg_includes)
 
-    # Not a glob of platform/shared/aicpu: two of the eight files there are
-    # what every hbg target needs, and pulling the rest in would collide. They
-    # define globals that inline functions in the platform headers reach —
-    # g_platform_run_result_base / _epoch and the scope-stats device module
-    # state — so any target compiling those headers is undefined without them.
-    # args_dump_aicpu belongs to the orch library below, and the remaining
-    # four are linked only by the targets that exercise them, some of which
-    # substitute a stub for the real implementation.
-    #
-    # The CANN platform stand-ins come from the arch's support archive rather
-    # than being compiled in, so a case that brings a real one of them simply
-    # never pulls the archive's copy.
+    # Scope statistics and device result state are shared by both executors.
     add_library(${arch}_hbg_objs OBJECT
         ${SIMPLER_SRC}/common/platform/shared/aicpu/scope_stats_collector_aicpu.cpp
         ${SIMPLER_SRC}/common/platform/shared/aicpu/device_run_result_base_aicpu.cpp
@@ -38,6 +27,12 @@ foreach(arch a2a3 a5)
     target_include_directories(${arch}_hbg_objs PUBLIC ${_hbg_includes})
     target_link_libraries(${arch}_hbg_objs PUBLIC ${arch}_ut_support)
     if(arch STREQUAL "a2a3")
+        # Pull phase recording in only when a case does not provide its own collector.
+        add_library(a2a3_hbg_phase_collector STATIC
+            ${SIMPLER_SRC}/common/platform/shared/aicpu/chip_swimlane_collector_aicpu.cpp)
+        target_include_directories(a2a3_hbg_phase_collector PRIVATE ${_hbg_includes})
+        target_link_libraries(a2a3_hbg_phase_collector PUBLIC a2a3_ut_support)
+        target_link_libraries(${arch}_hbg_objs PUBLIC a2a3_hbg_phase_collector)
         add_library(a2a3_hbg_full_arena STATIC ${SIMPLER_SRC}/common/host_build_graph/full_arena/runtime_init.cpp)
         target_include_directories(a2a3_hbg_full_arena PRIVATE ${_hbg_includes})
         target_link_libraries(${arch}_hbg_objs PUBLIC a2a3_hbg_full_arena)
@@ -205,7 +200,6 @@ hbg_case(test_hbg_scheduler_drain.cpp ARCHS a2a3
         ${SIMPLER_SRC}/@arch@/runtime/host_build_graph/runtime/scheduler/scheduler_completion.cpp
         ${SIMPLER_SRC}/@arch@/platform/shared/aicpu/pmu_collector_aicpu.cpp
         ${SIMPLER_SRC}/common/platform/shared/aicpu/args_dump_aicpu.cpp
-        ${SIMPLER_SRC}/common/platform/shared/aicpu/chip_swimlane_collector_aicpu.cpp
         ${SIMPLER_SRC}/common/platform/shared/aicpu/device_phase_aicpu.cpp
         ${SIMPLER_SRC}/a2a3/platform/sim/aicpu/inner_platform_regs.cpp)
 
@@ -218,7 +212,6 @@ hbg_case(test_hbg_stall_dump_level.cpp ARCHS a2a3
         # every core's GlobalContext.
         ${SIMPLER_SRC}/common/platform/shared/aicpu/aicpu_device_config.cpp
         ${SIMPLER_SRC}/common/platform/shared/aicpu/args_dump_aicpu.cpp
-        ${SIMPLER_SRC}/common/platform/shared/aicpu/chip_swimlane_collector_aicpu.cpp
         ${SIMPLER_SRC}/common/platform/shared/aicpu/device_phase_aicpu.cpp
         ${CMAKE_CURRENT_SOURCE_DIR}/support/stall_dump_level_a2a3_stubs.cpp
         ${SIMPLER_SRC}/a2a3/platform/sim/aicpu/inner_platform_regs.cpp)

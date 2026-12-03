@@ -28,29 +28,6 @@ CALENDAR_MODEL = "calendar"
 
 
 @dataclass(frozen=True)
-class LaneContext:
-    """What a runtime's lane contributor is given, and what it must not invent.
-
-    ``pid`` and ``tid_base`` are assigned by the common converter, which owns the
-    whole trace's numbering: a contributor that picked its own could collide with
-    a lane the converter -- or another runtime's contributor -- already placed.
-    Every tid a contributor emits must be ``tid_base`` plus an offset it chooses
-    within its own lanes.
-
-    ``display`` is this runtime's own task-id formatter; ``with_run_epoch`` and
-    ``task_slice_start_us`` are common rules -- how a record's run is stamped onto
-    an event, and where a task row's slice begins -- which are not a runtime's to
-    decide and must not be reimplemented per contributor.
-    """
-
-    pid: int
-    tid_base: int
-    display: Callable[[object], str]
-    with_run_epoch: Callable[[dict, dict], dict]
-    task_slice_start_us: Callable[[dict], float]
-
-
-@dataclass(frozen=True)
 class WorkerLaneContext:
     """What a contributor needs to mark its own task events on the Worker View.
 

@@ -54,6 +54,10 @@
 // include would switch itself off silently if that path ever went away.
 #include "profiling_config.h"
 
+#if SIMPLER_DFX
+#include "aicpu/chip_swimlane_collector_aicpu.h"
+#endif
+
 #if SIMPLER_ORCH_PROFILING || SIMPLER_SCHED_PROFILING
 #include "aicpu/device_time.h"  // get_sys_cnt_aicpu, used only by the timed blocks below
 #endif
@@ -1533,6 +1537,25 @@ struct SchedulerState {
         }
     }
 
+#if SIMPLER_DFX
+    static uint64_t graph_trace_start() {
+        return get_chip_swimlane_level() >= ChipSwimlaneLevel::SCHED_PHASES ? get_sys_cnt_aicpu() : 0;
+    }
+
+    static void graph_trace_point(int32_t thread_idx, SchedPhaseKind phase, TaskId identity) {
+        const uint64_t stamp = graph_trace_start();
+        if (stamp != 0) {
+            chip_swimlane_aicpu_record_task_phase(thread_idx, phase, stamp, stamp, 0, identity, 0);
+        }
+    }
+
+    static void
+    graph_trace_record(int32_t thread_idx, SchedPhaseKind phase, uint64_t start, TaskId identity, uint32_t tasks = 0) {
+        if (start == 0) return;
+        chip_swimlane_aicpu_record_task_phase(thread_idx, phase, start, get_sys_cnt_aicpu(), 0, identity, tasks);
+    }
+#endif
+
     // `image` is the calling thread's own view of this run's Definition section;
     // it is passed down rather than held here, because a view names the launch
     // arguments of one thread and this context is shared by all of them.
@@ -1546,7 +1569,16 @@ struct SchedulerState {
         const GraphMaterializeResult result =
             graph_execution_materialize_slice(outer_slot, *execution, image, max_tasks, tasks_materialized);
         if (result == GraphMaterializeResult::PENDING || result == GraphMaterializeResult::MATERIALIZED) {
+#if SIMPLER_DFX
+            const uint64_t publish_start = graph_trace_start();
+#endif
             graph_incremental_publish(*execution, before, execution->materialized_tasks, thread_idx);
+#if SIMPLER_DFX
+            graph_trace_record(
+                thread_idx, SchedPhaseKind::GraphPublish, publish_start, outer_slot.to_descriptor().task_id,
+                static_cast<uint32_t>(execution->materialized_tasks - before)
+            );
+#endif
         }
         return result;
     }
@@ -1564,7 +1596,14 @@ struct SchedulerState {
     int32_t signal_graph_external_ready(ChipTaskSlotState &outer_slot, int32_t thread_idx) {
         GraphExecution *execution = graph_execution_from_outer_slot(outer_slot);
         if (execution == nullptr) return 0;
-        graph_execution_signal_external_ready(*execution);
+        const bool opened = graph_execution_signal_external_ready(*execution);
+#if SIMPLER_DFX
+        if (opened) {
+            graph_trace_point(thread_idx, SchedPhaseKind::GraphExternalReady, outer_slot.to_descriptor().task_id);
+        }
+#else
+        (void)opened;
+#endif
         return graph_route_ready_roots(*execution, thread_idx);
     }
 
@@ -1626,6 +1665,9 @@ struct SchedulerState {
         const bool graph_completed = graph_execution_complete_sub_task(*execution);
         graph_execution_retire_sub_task(*execution);
         if (!graph_completed) return outcome;
+#if SIMPLER_DFX
+        const uint64_t complete_start = graph_trace_start();
+#endif
 
         // Internal tasks count as zero stream tasks. The final sub-task publishes
         // the outer task exactly once, waking external consumers and
@@ -1638,6 +1680,14 @@ struct SchedulerState {
             outcome.stream_tasks_completed = 1;
         }
         graph_execution_mark_completed(*execution);
+#if SIMPLER_DFX
+        if (execution->outer_slot != nullptr) {
+            graph_trace_record(
+                thread_idx, SchedPhaseKind::GraphComplete, complete_start,
+                execution->outer_slot->to_descriptor().task_id, static_cast<uint32_t>(execution->task_count)
+            );
+        }
+#endif
         return outcome;
     }
 
