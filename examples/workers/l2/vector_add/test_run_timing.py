@@ -66,9 +66,10 @@ def _drive_one_run(platform: str, device_id: int, *, enable_chip_swimlane: bool 
         host_a = torch.full((N_ROWS, N_COLS), 1.0, dtype=torch.float32)
         host_b = torch.full((N_ROWS, N_COLS), 2.0, dtype=torch.float32)
 
-        dev_a = worker.malloc(NBYTES)
-        dev_b = worker.malloc(NBYTES)
-        dev_out = worker.malloc(NBYTES)
+        memory = worker.device_memory()
+        dev_a = memory.malloc(NBYTES)
+        dev_b = memory.malloc(NBYTES)
+        dev_out = memory.malloc(NBYTES)
         worker.copy_to(dev_a, host_a)
         worker.copy_to(dev_b, host_b)
 
@@ -87,9 +88,9 @@ def _drive_one_run(platform: str, device_id: int, *, enable_chip_swimlane: bool 
         # the markers aren't from an early-error path).
         host_out = torch.zeros(N_ROWS, N_COLS, dtype=torch.float32)
         worker.copy_from(host_out, dev_out)
-        worker.free(dev_a)
-        worker.free(dev_b)
-        worker.free(dev_out)
+        memory.free(dev_a)
+        memory.free(dev_b)
+        memory.free(dev_out)
         assert torch.allclose(host_out, host_a + host_b, rtol=1e-5, atol=1e-5), (
             f"vector_add kernel output diverged; max |a+b - out| = "
             f"{float(torch.max(torch.abs(host_out - (host_a + host_b)))):.3e} "

@@ -7,31 +7,11 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""L3 Worker API demo — orch-allocated weight, child_memory tensor, two kernel calls.
+"""Upload one device-resident weight on L3 and use it in two kernel calls.
 
-Pattern (the "load weights once, run kernel many times" idiom):
-
-  * ``orch.malloc(worker_id=0, nbytes)`` — allocate a buffer that lives on
-    the chip child for as long as the chip is alive.
-  * ``orch.copy_to(dev_handle, host_buffer)`` — H2D upload of the weight.
-  * ``Tensor.make(dev_ptr, shape, dtype, child_memory=True)`` —
-    wrap the worker pointer as a tensor that the runtime treats as
-    *already on device*. The runtime's bind gives these no device buffer and
-    no H2D copy-in, and keeps them out of its argument ledger, so the buffer
-    is **not** freed at the end of the task — it stays live for the next
-    invocation.
-  * Submit two kernel tasks pinned to the same worker, both reading the
-    same weight tensor. The second invocation proves the weight survived
-    the first task's teardown.
-
-Primitives introduced over ``multi_chip_dispatch`` (see that example for the
-basics of L3 / orch / submit_next_level):
-
-  * ``orch.malloc / orch.copy_to`` — control-plane device-memory ops that
-    forward to the chip child via mailbox IPC.
-  * ``Tensor.make(..., child_memory=True)`` — opt-out of the
-    runtime's auto-malloc + auto-free for a tensor whose lifetime you
-    manage yourself.
+Select the allocator for child 0 with ``worker.device_memory(worker_id=0)``.
+Allocate the weight buffer once, copy in its contents, and pass a Tensor view
+to both kernel submissions. Release the buffer after the run completes.
 
 Reuses the kernels from ``examples/a2a3/tensormap_and_ringbuffer/vector_example/``
 (``f = (a + w + 1) * (a + w + 2) + (a + w)``) — only a2a3 kernels exist for
@@ -167,14 +147,11 @@ def run(platform: str, device_id: int) -> int:
         s = a + w
         expected = (s + 1) * (s + 2) + s
 
-        def orch_fn(orch, _args, cfg):
-            # Allocate the weight on chip 0 as a DEVICE_MALLOC handle (kind4; successor of the former
-            # child_memory=True Tensor). alloc_child_tensor rtMallocs inside the chip child's bound
-            # device context and wraps the pointer as a handle owned by this worker — NOT auto-freed at
-            # end-of-task, so both kernel calls share the same live weight (reclaimed at worker.close()).
-            w_h = orch.alloc_child_tensor(worker_id=0, shapes=(SIZE,), dtype=DataType.FLOAT32)
-            orch.copy_to(w_h, w_src)  # H2D: host weight buffer -> the device handle
+        memory = worker.device_memory(worker_id=0)
+        w_h = memory.malloc(NBYTES)
+        worker.copy_to(w_h, w_src)
 
+        def orch_fn(orch, _args, cfg):
             for out_h in (f1_h, f2_h):
                 ta = TaskArgs()
                 ta.add_tensor(Tensor(a_h, shapes=(SIZE,), dtype=f32), TensorArgType.INPUT)
@@ -182,8 +159,9 @@ def run(platform: str, device_id: int) -> int:
                 ta.add_tensor(Tensor(out_h, shapes=(SIZE,), dtype=f32), TensorArgType.OUTPUT_EXISTING)
                 orch.submit_next_level(chip_handle, ta, cfg, worker=0)
 
-        print("[child_memory] running DAG (1 malloc + 1 copy_to + 2 kernel tasks)...")
+        print("[child_memory] running two kernels with one device weight...")
         worker.run(orch_fn, args=None, config=CallConfig())
+        memory.free(w_h)
 
         # --- 3. Verify — both outputs must equal the same golden, and they must agree with each other
         # (proves the second invocation read the same weight, not freed/garbage memory).

@@ -85,9 +85,10 @@ def run(device=0, runtime="tensormap_and_ringbuffer"):
         args = TaskArgs()
         args.add_tensor(table.tensor((4096, 64), DataType.FP8E4M3FN), transfer=TensorTransfer.MAP)
         assert len(data) == len(dtypes)
+        memory = worker.device_memory()
         for i, value in enumerate(data):
             dtype = dtypes[i]
-            handle = worker.malloc(value.nbytes)
+            handle = memory.malloc(value.nbytes)
             handles.append(handle)
             worker.copy_to(handle, value)
             args.add_tensor(

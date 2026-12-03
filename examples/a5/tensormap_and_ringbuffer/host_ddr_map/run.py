@@ -79,8 +79,8 @@ def host_array(worker, value):
     return buffer
 
 
-def device_array(worker, rank, value, dtype):
-    buffer = worker.alloc_child_tensor(rank, value.shape, dtype)
+def device_array(worker, rank, value):
+    buffer = worker.device_memory(worker_id=rank).malloc(value.nbytes)
     source = host_array(worker, value)
     worker.copy_to(buffer, source)
     return buffer
@@ -144,9 +144,9 @@ def run(devices=(0, 1), *, staged=False, output_prefix=""):
             outputs = [
                 [
                     [
-                        device_array(worker, rank, np.zeros((6, WIDTH), np.uint16), DataType.BFLOAT16),
-                        device_array(worker, rank, np.zeros((6, WIDTH), np.float32), DataType.FLOAT32),
-                        device_array(worker, rank, np.zeros(1, np.int32), DataType.INT32),
+                        device_array(worker, rank, np.zeros((6, WIDTH), np.uint16)),
+                        device_array(worker, rank, np.zeros((6, WIDTH), np.float32)),
+                        device_array(worker, rank, np.zeros(1, np.int32)),
                     ]
                     for rank in range(len(devices))
                 ]

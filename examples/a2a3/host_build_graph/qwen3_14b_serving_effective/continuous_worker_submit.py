@@ -381,7 +381,7 @@ def main():  # noqa: PLR0912, PLR0915 -- one Worker owns the request pool and it
                 raise AssertionError("completed run has unpublished cleanup")
             if step + 1 < state["submitted"]:
                 try:
-                    worker.free(slots[state["slot"]]["tokens"][step])
+                    worker.device_memory(worker_id=0).free(slots[state["slot"]]["tokens"][step])
                 except RuntimeError as exc:
                     if "still referenced" not in str(exc):
                         raise

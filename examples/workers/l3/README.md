@@ -66,7 +66,7 @@ has its own README with the run commands and what the golden check proves.
 | Directory | New concept |
 | --------- | ----------- |
 | [`multi_chip_dispatch/`](multi_chip_dispatch/) | Two chips + one SubWorker. An orchestration fn dispatches a `ChipCallable` to each chip, then submits a Python callable to collect/verify results. The smallest correct L3 program. |
-| [`child_memory/`](child_memory/) | `orch.malloc` + `ChipTensor(child_memory=True)` to load a weight once and reuse it across multiple kernel invocations on the same chip. |
+| [`child_memory/`](child_memory/) | Load a weight with `worker.device_memory(worker_id=0)` and reuse its Tensor view across two kernel calls on that chip. |
 | [`device_copy_offset/`](device_copy_offset/) | `copy_to` / `copy_from` with `dst_offset` / `src_offset`: a sub-range is named by the allocation plus an offset, and the forked chip child applies that offset to the base it resolved itself. |
 | [`per_task_runtime_env/`](per_task_runtime_env/) | One L3 launch where each L2 task binds its own ring sizes through `CallConfig.runtime_env`. |
 

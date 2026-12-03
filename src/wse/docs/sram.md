@@ -52,13 +52,14 @@ from simpler.task_interface import DataType
 worker = Worker(level=2, platform="wsesim", runtime="host_build_graph", device_id=0)
 worker.init()
 try:
-    core3 = worker.get_base_addr(coreid=3)
+    memory = worker.device_memory()
+    core3 = memory.get_base_addr(coreid=3)
     data = torch.arange(16, dtype=torch.float32)
     address = core3 + 128
     worker.copy_to(address, data)
     tensor = address.tensor(shapes=(16,), dtype=DataType.FLOAT32)
 
-    global_memory = worker.get_base_addr(memory="global")
+    global_memory = memory.get_base_addr(memory="global")
     worker.copy_to(global_memory + 128, data)
 finally:
     worker.close()
@@ -68,14 +69,15 @@ finally:
 `get_base_addr(memory="local", coreid=0)`. Global memory takes no Core ID. When global memory is disabled, querying it reports that
 the window is unavailable.
 
-At L3, `worker_id` indexes the configured list. For `device_ids=[3, 1]`,
+At L3, select a child explicitly with `worker.device_memory(worker_id=...)`.
+The rank indexes the configured Device list. For `device_ids=[3, 1]`,
 child 0 is Device 3 and child 1 is Device 1. Both addresses refer to the same
 KV bytes in domain 0, and Device 1 accounts for its capacity.
 
 ```python
 kv_offset = 4096
-producer_kv = worker.get_base_addr(memory="global", worker_id=0) + kv_offset
-consumer_kv = worker.get_base_addr(memory="global", worker_id=1) + kv_offset
+producer_kv = worker.device_memory(worker_id=0).get_base_addr(memory="global") + kv_offset
+consumer_kv = worker.device_memory(worker_id=1).get_base_addr(memory="global") + kv_offset
 ```
 
 Build the producer's Tensor argument from `producer_kv` and the consumer's

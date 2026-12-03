@@ -13,7 +13,8 @@ python examples/workers/l3/device_copy_offset/main.py -p a2a3   -d 0
 A sub-range of a device allocation is named by **the allocation plus an offset**:
 
 ```python
-dev = worker.alloc_child_tensor(worker_id=0, shapes=(4096,), dtype=DataType.UINT8)
+memory = worker.device_memory(worker_id=0)
+dev = memory.malloc(4096)
 worker.copy_to(dev, host_src, dst_offset=1000, src_offset=24, nbytes=700)
 worker.copy_from(host_dst, dev, dst_offset=24, src_offset=1000, nbytes=700)
 ```

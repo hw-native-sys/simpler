@@ -16,8 +16,6 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from simpler_setup.torch_interop import torch_dtype_to_datatype
-
 CASE = Path(__file__).resolve().parents[4] / "examples/a2a3/host_build_graph/qwen3_14b_serving_effective"
 sys.path.insert(0, str(CASE))
 import device_feedback_worker_submit as feedback  # noqa: E402
@@ -218,7 +216,7 @@ def test_retained_output_capacity_is_checked_before_allocating():
 
 @pytest.fixture
 def chain_runtime(monkeypatch, tmp_path):
-    for name, value in (("BATCH", 2), ("PADDED_VOCAB", 3), ("HIDDEN", 4)):
+    for name, value in (("BATCH", 2), ("PADDED_VOCAB", 3)):
         monkeypatch.setattr(feedback, name, value)
 
     class Buffer:
@@ -265,9 +263,12 @@ def chain_runtime(monkeypatch, tmp_path):
         def init(self):
             pass
 
-        def alloc_child_tensor(self, _rank, shape, dtype):
-            dtype = {torch_dtype_to_datatype(t).value: t for t in (torch.int32, torch.float32, torch.bfloat16)}[dtype]
-            buffer = Buffer(shape, dtype, device=True)
+        def device_memory(self, *, worker_id):
+            assert worker_id == 0
+            return self
+
+        def malloc(self, nbytes):
+            buffer = Buffer((nbytes,), torch.uint8, device=True)
             self.allocations.append(buffer)
             return buffer
 
@@ -277,6 +278,8 @@ def chain_runtime(monkeypatch, tmp_path):
         def copy_to(self, destination, source):
             self.copy_active.append(len(self.pending))
             assert not self.pending
+            assert destination.nbytes == source.nbytes
+            destination.value = feedback._view(destination, source.value.shape, source.value.dtype)
             destination.value.copy_(source.value)
 
         def copy_from(self, destination, source):

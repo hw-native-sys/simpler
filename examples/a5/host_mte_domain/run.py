@@ -117,9 +117,8 @@ def run_lifecycle(worker, entry, runtime, inputs, config):  # noqa: PLR0915 -- o
     try:
         for name in DOMAIN_MEMBERS:
             for worker_id in (0, 1):
-                outputs[name, worker_id] = [
-                    worker.alloc_child_tensor(worker_id, (COUNT,), DataType.FLOAT32) for _ in range(2)
-                ]
+                memory = worker.device_memory(worker_id=worker_id)
+                outputs[name, worker_id] = [memory.malloc(NBYTES) for _ in range(2)]
 
         def allocate(orch, name):
             def initialize(domain):
@@ -230,9 +229,10 @@ def run_lifecycle(worker, entry, runtime, inputs, config):  # noqa: PLR0915 -- o
         verify(("device",), 2)
         domains["device"].release()
         assert domains["device"].freed
-        for buffers in outputs.values():
+        for (_, worker_id), buffers in outputs.items():
+            memory = worker.device_memory(worker_id=worker_id)
             for output in buffers:
-                worker.free(output)
+                memory.free(output)
         print(f"PASS runtime={runtime} retained_updates_reordered_members_isolation_and_release=True", flush=True)
     finally:
         scratch.close()
