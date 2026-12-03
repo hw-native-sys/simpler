@@ -164,6 +164,7 @@ pto::comm::AsyncEvent post_urma_segment(
 
 #include "urma/urma_request.h"
 #include "backend/urma/urma_completion_kernel.h"
+#include "platform_comm/async/io.h"
 #include "scheduler/scheduler_context.h"
 #include <pto/comm/async/urma/urma_types.hpp>
 
@@ -344,7 +345,6 @@ struct RegistrationFixture {
     alignas(64) std::array<std::array<uint8_t, 16 * 64>, 8> cq_storage{};
     DeferredCompletionSlab slab{};
     AsyncCtx ctx{AsyncCtx::make(TaskId::make(0, 7), &slab)};
-    simpler::urma::TmrRequestAdapter runtime{ctx};
     AsyncSession session{};
     TestEvent event{};
 
@@ -378,10 +378,42 @@ struct RegistrationFixture {
     uint8_t *workspace() { return reinterpret_cast<uint8_t *>(&info); }
     CommWorkspace managed_workspace() { return {reinterpret_cast<uint64_t>(workspace()), sizeof(info)}; }
 
-    bool register_event() { return simpler::urma::register_urma_async_event(runtime, event, session, workspace()); }
+    template <typename Fn>
+    decltype(auto) with_runtime(Fn &&fn) {
+        using Writer = simpler::comm::async::SlabCompletionWriter<AsyncCtx>;
+        Writer writer{ctx};
+        simpler::comm::async::urma::WriterRuntime<Writer> runtime{
+            writer, simpler::comm::async::urma::writer_remaining(writer, 0)
+        };
+        return fn(runtime);
+    }
+
+    bool capacity_available(uint64_t required) {
+        return with_runtime([&](auto &runtime) {
+            return runtime.capacity_available(required);
+        });
+    }
+
+    void set_request_error(simpler::urma::RequestError error) {
+        with_runtime([&](auto &runtime) {
+            runtime.set_error(error);
+        });
+    }
+
+    // register_urma_async_event commits through an already-open reservation.
+    bool register_event() {
+        return with_runtime([&](auto &runtime) {
+            if (event.urmaJettyCount != 0) (void)runtime.reserve(event.urmaJettyCount);
+            const bool accepted = simpler::urma::register_urma_async_event(runtime, event, session, workspace());
+            if (runtime.open && !runtime.finish()) return false;
+            return accepted;
+        });
+    }
 
     bool preflight(uint64_t chunks) {
-        return simpler::urma::preflight_urma_request(runtime, session, chunks, session.destRankId);
+        return with_runtime([&](auto &runtime) {
+            return simpler::urma::preflight_urma_request(runtime, session, chunks, session.destRankId);
+        });
     }
 };
 
@@ -534,7 +566,7 @@ TEST(A5UrmaCompletionKernel, InvalidPublishedCountCannotUnderflowCapacity) {
     fixture.ctx.completion_capacity = 2;
     fixture.slab.count = 3;
 
-    EXPECT_FALSE(fixture.runtime.capacity_available(1));
+    EXPECT_FALSE(fixture.capacity_available(1));
     EXPECT_FALSE(fixture.register_event());
     EXPECT_EQ(fixture.slab.count, 3u);
     EXPECT_EQ(fixture.event.wait_calls, 0u);
@@ -544,7 +576,7 @@ TEST(A5UrmaCompletionKernel, FailedContextCannotAdmitMoreWork) {
     RegistrationFixture fixture;
     fixture.slab.error_code = SIMPLER_ERROR_ASYNC_COMPLETION_INVALID;
 
-    EXPECT_FALSE(fixture.runtime.capacity_available(1));
+    EXPECT_FALSE(fixture.capacity_available(1));
     EXPECT_FALSE(fixture.register_event());
     EXPECT_EQ(fixture.slab.count, 0u);
     EXPECT_EQ(fixture.slab.error_code, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
@@ -787,7 +819,12 @@ protected:
     }
 
     CompletionPollResult poll(const volatile DeferredCompletionEntry &entry) {
-        return pto2::urma_backend::poll_urma_event_handle(entry.addr, entry.backend_cookie, entry.expected_value);
+        simpler::comm::async::HostAtomicIo io;
+        const auto token = simpler::comm::async::urma::event_token(
+            static_cast<uint32_t>(entry.addr >> 32), static_cast<uint32_t>(entry.addr), entry.expected_value,
+            entry.backend_cookie
+        );
+        return simpler::comm::async::urma::poll(token, io);
     }
 };
 
@@ -905,7 +942,9 @@ protected:
 
     template <typename T = float>
     bool submit(uint64_t elements = kElements) {
-        return submit_with<T>(runtime, elements);
+        return with_runtime([&](auto &runtime) {
+            return submit_with<T>(runtime, elements);
+        });
     }
 
     template <typename T = float, typename Runtime>
@@ -1228,7 +1267,7 @@ TEST_P(A5UrmaChunkedSubmission, SecondChunkPartialFailureRetainsTargetsAndBlocks
     for (uint32_t i = 0; i < slab.count; ++i)
         EXPECT_EQ(slab.entries[i].backend_cookie, reinterpret_cast<uint64_t>(workspace()));
     EXPECT_EQ(slab.error_code, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
-    runtime.set_error(simpler::urma::RequestError::REGISTRATION_FAILED);
+    set_request_error(simpler::urma::RequestError::REGISTRATION_FAILED);
     EXPECT_EQ(slab.error_code, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
     EXPECT_EQ(total_wait_calls, 0u);
     expect_consumer_blocked();
@@ -1423,7 +1462,12 @@ TEST_P(A5UrmaDescriptorSubmission, PostsWithCallerSessionAndRegistersEndProgress
     cq_tail[7] = 10;
     sq_tail[7] = 11;
     auto poll = [&] {
-        return pto2::urma_backend::poll_urma_event_handle(entry.addr, entry.backend_cookie, entry.expected_value);
+        simpler::comm::async::HostAtomicIo io;
+        const auto token = simpler::comm::async::urma::event_token(
+            static_cast<uint32_t>(entry.addr >> 32), static_cast<uint32_t>(entry.addr), entry.expected_value,
+            entry.backend_cookie
+        );
+        return simpler::comm::async::urma::poll(token, io);
     };
     EXPECT_EQ(poll().state, CompletionPollState::PENDING);
     *reinterpret_cast<uint32_t *>(cq_storage[7].data() + 10 * 64) = 1u << 2;

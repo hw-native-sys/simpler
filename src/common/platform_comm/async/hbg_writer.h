@@ -1,0 +1,79 @@
+/*
+ * Copyright (c) PyPTO Contributors.
+ * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+ * CANN Open Software License Agreement Version 2.0 (the "License").
+ * Please refer to the License for details. You may not use this file except in compliance with the License.
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+ * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+ * See LICENSE in the root of the software repository for the full text of the License.
+ * -----------------------------------------------------------------------------------------------------------
+ */
+
+#pragma once
+
+#include "platform_comm/async/writer.h"
+
+namespace simpler::comm::async {
+
+// Wraps the resident group's existing reserve, commit, and finish calls.
+// The executor flushes and seals the group.
+template <typename Ctx>
+struct HbgCompletionWriter {
+    Ctx &ctx;
+    uint32_t written{0};
+    int32_t local_error{SIMPLER_ERROR_NONE};
+    pto2::resident::AsyncReservation reservation{};
+
+    __aicore__ int32_t error_code() const {
+        const auto *data = pto2::resident::detail::group(ctx.resident);
+        if (data != nullptr && data->error_code != SIMPLER_ERROR_NONE) return data->error_code;
+        return local_error;
+    }
+
+    __aicore__ void fail(int32_t error) {
+        local_error = error;
+        pto2::detail::defer_error(ctx, error);
+    }
+
+    __aicore__ bool reserve(uint32_t upper_bound, CompletionReservation &out) {
+        out = {};
+        written = 0;
+        reservation = pto2::resident::reserve_conditions(ctx.resident, upper_bound);
+        if (reservation.serial == 0) {
+            if (local_error == SIMPLER_ERROR_NONE) local_error = error_code();
+            if (local_error == SIMPLER_ERROR_NONE) local_error = SIMPLER_ERROR_ASYNC_WAIT_OVERFLOW;
+            return false;
+        }
+        out.opaque0 = reservation.serial;
+        out.capacity = upper_bound;
+        out.valid = true;
+        return true;
+    }
+
+    __aicore__ bool commit(CompletionReservation &out, const CompletionToken &token) {
+        if (!out.valid || written >= out.capacity) {
+            fail(SIMPLER_ERROR_ASYNC_REGISTRATION_FAILED);
+            return false;
+        }
+        if (!pto2::resident::commit_condition(ctx.resident, reservation, token)) {
+            if (local_error == SIMPLER_ERROR_NONE) local_error = SIMPLER_ERROR_ASYNC_REGISTRATION_FAILED;
+            return false;
+        }
+        ++written;
+        return true;
+    }
+
+    __aicore__ bool finish(CompletionReservation &out, uint32_t actual_count) {
+        if (!out.valid || !pto2::resident::finish_reservation(ctx.resident, reservation, actual_count)) {
+            if (local_error == SIMPLER_ERROR_NONE) local_error = SIMPLER_ERROR_ASYNC_REGISTRATION_FAILED;
+            return false;
+        }
+        out.valid = false;
+        return true;
+    }
+
+    // The executor flushes and seals the group.
+    __aicore__ void publish() {}
+};
+
+}  // namespace simpler::comm::async

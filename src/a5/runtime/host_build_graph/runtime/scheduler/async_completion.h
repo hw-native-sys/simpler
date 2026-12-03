@@ -40,6 +40,7 @@
 #include "host_build_graph/completion_types.h"
 #include "host_build_graph/completion_token.h"
 #include "platform_comm/ccu/ccu_native_abi.h"
+#include "platform_comm/async/completion.h"
 #include "scheduler/gm.h"
 
 /** A CCU event sample, ordered against the clear that may follow it. */
@@ -85,26 +86,42 @@ inline __aicore__ bool percounter_completion_token_valid(const CompletionToken &
     return false;
 }
 
+// Local to each translation unit so its loads keep that unit's profiling policy.
+namespace {
+struct PercounterIo {
+    __aicore__ uint32_t load_u32(uint64_t addr) const {
+        return percounter_gm_read(*reinterpret_cast<__gm__ uint32_t *>(addr));
+    }
+    __aicore__ uint64_t load_u64(uint64_t addr) const {
+        return percounter_gm_read(*reinterpret_cast<__gm__ uint64_t *>(addr));
+    }
+    __aicore__ void store_u32(uint64_t addr, uint32_t value) const {
+        (void)addr;
+        (void)value;
+    }
+    __aicore__ void store_u64(uint64_t addr, uint64_t value) const {
+        if (value == 0) percounter_ccu_event_clear(reinterpret_cast<__gm__ uint64_t *>(addr));
+    }
+    __aicore__ void acquire() const {}
+    __aicore__ void release() const {}
+    __aicore__ void device_barrier() const {
+#if defined(__CCE_AICORE__)
+        simpler::percounter::percounter_scalar_memory_issue(
+            simpler::percounter::ProfilePhase::DsbDdr, 1, []() __aicore__ {
+                dsb(DSB_DDR);
+            }
+        );
+#endif
+    }
+};
+}  // namespace
+
 /** One sample of one condition; the caller re-reads a pending one later. */
 static inline __aicore__ CompletionPollResult percounter_poll_valid_completion(const CompletionToken &token) {
-    if (token.completion_type == COMPLETION_TYPE_CCU) {
-        auto *event = reinterpret_cast<__gm__ uint64_t *>(token.addr);
-        if ((percounter_ccu_event_read(event) & token.backend_cookie) != token.backend_cookie)
-            return {CompletionPollState::PENDING, 0};
-        percounter_ccu_event_clear(event);
-        return percounter_ccu_event_read(event) == 0 ?
-                   CompletionPollResult{CompletionPollState::READY, 0} :
-                   CompletionPollResult{CompletionPollState::FAILED, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID};
+    if (token.completion_type != COMPLETION_TYPE_COUNTER &&
+        token.completion_type != COMPLETION_TYPE_SDMA_EVENT_RECORD && token.completion_type != COMPLETION_TYPE_CCU) {
+        return {CompletionPollState::FAILED, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID};
     }
-
-    if (token.completion_type == COMPLETION_TYPE_SDMA_EVENT_RECORD) {
-        auto *record = reinterpret_cast<__gm__ uint64_t *>(token.addr);
-        const uint64_t completed = percounter_gm_read(*record);
-        return {completed >= token.backend_cookie ? CompletionPollState::READY : CompletionPollState::PENDING, 0};
-    }
-
-    auto *counter = reinterpret_cast<__gm__ uint32_t *>(token.addr);
-    const uint32_t value = percounter_gm_read(*counter);
-    if (value > INT32_MAX) return {CompletionPollState::PENDING, 0};
-    return {value >= token.expected_value ? CompletionPollState::READY : CompletionPollState::PENDING, 0};
+    PercounterIo io;
+    return simpler::comm::async::poll_completion(token, io);
 }
