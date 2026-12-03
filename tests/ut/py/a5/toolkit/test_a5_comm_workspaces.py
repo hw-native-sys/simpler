@@ -93,14 +93,14 @@ def build_host_resource_binary(build, rdma, *, ccu_backend=False):
             f"-I{cann}/pkg_inc",
         ]
         host = ROOT / "src/a5/platform/onboard/host"
-        common = ROOT / "src/common/platform_comm/ccu"
+        ccu_host = ROOT / "src/a5/platform/shared/host/ccu"
         backend_sources = [
             str(host / name)
             for name in (
                 "ccu_domain_registration_hcomm.cpp",
                 "ccu_run_lifecycle_hcomm.cpp",
             )
-        ] + [str(common / name) for name in ("ccu_native_module.cpp", "ccu_domain_registration.cpp")]
+        ] + [str(ccu_host / name) for name in ("ccu_native_module.cpp", "ccu_domain_registration.cpp")]
         backend_libraries = [
             f"-L{cann}/lib64",
             f"-Wl,-rpath,{cann}/lib64",
@@ -137,8 +137,8 @@ def build_host_resource_binary(build, rdma, *, ccu_backend=False):
             f"-I{ROOT}/src/a5/platform/onboard/host",
             f"-I{ROOT}/tests/ut/py/support",
             str(Path(__file__).with_name("comm_workspaces_host.cpp")),
-            str(ROOT / "src/common/platform_comm/ccu/ccu_domain_owner.cpp"),
-            str(ROOT / "src/common/platform_comm/ccu/ccu_run_lifecycle.cpp"),
+            str(ROOT / "src/a5/platform/shared/host/ccu/ccu_domain_owner.cpp"),
+            str(ROOT / "src/a5/platform/shared/host/ccu/ccu_run_lifecycle.cpp"),
             *backend_sources,
             *backend_libraries,
             "-ldl",
@@ -307,8 +307,9 @@ def ccu_failure_binary(tmp_path_factory):
             "-std=c++17",
             "-shared",
             "-fPIC",
+            f"-I{ROOT}/src/a5/platform/include",
             f"-I{ROOT}/src/common",
-            str(ROOT / "tests/ut/cpp/common/platform/support/ccu_native_test_module.cpp"),
+            str(ROOT / "tests/ut/cpp/a5/platform/support/ccu_native_test_module.cpp"),
             "-o",
             str(module),
         ],

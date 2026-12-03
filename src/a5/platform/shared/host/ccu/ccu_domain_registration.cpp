@@ -9,7 +9,7 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 
-#include "ccu_domain_registration.h"
+#include "platform_comm/ccu/ccu_domain_registration.h"
 
 #include <map>
 #include <set>

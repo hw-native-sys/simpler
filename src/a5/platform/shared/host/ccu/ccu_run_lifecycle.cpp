@@ -9,7 +9,7 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 
-#include "ccu_run_lifecycle.h"
+#include "platform_comm/ccu/ccu_run_lifecycle.h"
 
 #include <map>
 #include <stdexcept>

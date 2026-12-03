@@ -9,7 +9,7 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 
-#include "ccu_native_module.h"
+#include "platform_comm/ccu/ccu_native_module.h"
 
 #include <algorithm>
 #include <cerrno>

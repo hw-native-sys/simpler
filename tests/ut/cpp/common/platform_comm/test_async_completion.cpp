@@ -15,8 +15,6 @@
 
 #include <gtest/gtest.h>
 
-#include "platform_comm/async/backends/ccu/completion.h"
-#include "platform_comm/async/backends/ccu/submit.h"
 #include "platform_comm/async/backends/counter/completion.h"
 #include "platform_comm/async/backends/rdma/completion.h"
 #include "platform_comm/async/backends/rdma/submit.h"
@@ -24,7 +22,6 @@
 #include "platform_comm/async/backends/urma/completion.h"
 #include "platform_comm/async/dispatch.h"
 #include "platform_comm/async/submit.h"
-#include "platform_comm/ccu/ccu_native_abi.h"
 
 namespace {
 
@@ -43,7 +40,7 @@ using simpler::comm::async::SubmitState;
 
 using AllBackends = BackendList<
     simpler::comm::async::counter::Backend, simpler::comm::async::sdma::Backend, simpler::comm::async::urma::Backend,
-    simpler::comm::async::rdma::Backend, simpler::comm::async::ccu::Backend>;
+    simpler::comm::async::rdma::Backend>;
 
 // The full list instantiates the RDMA backend, which reads on_cqe_error.
 struct IdleRdmaEnv {
@@ -208,29 +205,7 @@ TEST(AsyncProtocol, SdmaPollComparesThePostId) {
     EXPECT_EQ(io.load_u64(0x80), 4u);
 }
 
-TEST(AsyncProtocol, CcuSubmitStoresTheHistoricalEngineId) {
-    FakeWriter writer;
-    const auto result = simpler::comm::async::ccu::submit_request(
-        writer, simpler::comm::async::ccu::mission(0x40, SIMPLER_CCU_EVENT_MASK)
-    );
-    EXPECT_EQ(result.state, SubmitState::ACCEPTED);
-    EXPECT_EQ(writer.fail_count, 0);
-    EXPECT_EQ(writer.publish_count, 1);
-    ASSERT_EQ(writer.tokens.size(), 1u);
-    EXPECT_EQ(writer.tokens[0].engine, 3u);
-    EXPECT_EQ(writer.tokens[0].completion_type, static_cast<int32_t>(CompletionType::CCU));
-    EXPECT_EQ(writer.tokens[0].backend_cookie, SIMPLER_CCU_EVENT_MASK);
-
-    writer = {};
-    const auto rejected =
-        simpler::comm::async::ccu::submit_request(writer, simpler::comm::async::ccu::mission(0x40, 2));
-    EXPECT_TRUE(rejected.failed());
-    EXPECT_EQ(writer.fail_count, 1);
-    EXPECT_EQ(writer.publish_count, 1);
-    EXPECT_TRUE(writer.tokens.empty());
-}
-
-TEST(AsyncProtocol, CounterAndCcuSubmitReportRegistrationFailures) {
+TEST(AsyncProtocol, CounterSubmitReportsRegistrationFailures) {
     FakeWriter writer;
     writer.capacity = 0;
     auto overflow = simpler::comm::async::counter::submit_request(writer, simpler::comm::async::counter::wait(0x10, 1));
@@ -243,17 +218,6 @@ TEST(AsyncProtocol, CounterAndCcuSubmitReportRegistrationFailures) {
     auto invalid = simpler::comm::async::counter::submit_request(writer, simpler::comm::async::counter::wait(0, 1));
     EXPECT_EQ(invalid.state, SubmitState::REJECTED);
     EXPECT_EQ(invalid.error_code, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
-    EXPECT_EQ(writer.fail_count, 1);
-    EXPECT_EQ(writer.publish_count, 1);
-
-    writer = {};
-    writer.commit_limit = 0;
-    auto commit_failed = simpler::comm::async::ccu::submit_request(
-        writer, simpler::comm::async::ccu::mission(0x40, SIMPLER_CCU_EVENT_MASK)
-    );
-    EXPECT_EQ(commit_failed.state, SubmitState::REJECTED);
-    EXPECT_EQ(commit_failed.registered_count, 0u);
-    EXPECT_EQ(commit_failed.error_code, SIMPLER_ERROR_ASYNC_REGISTRATION_FAILED);
     EXPECT_EQ(writer.fail_count, 1);
     EXPECT_EQ(writer.publish_count, 1);
 
@@ -279,26 +243,6 @@ TEST(AsyncProtocol, CounterAndCcuSubmitReportRegistrationFailures) {
         simpler::comm::async::counter::submit_request(writer, simpler::comm::async::counter::wait(0x10, 1));
     EXPECT_EQ(counter_commit.state, SubmitState::REJECTED);
     EXPECT_EQ(counter_commit.registered_count, 0u);
-    EXPECT_EQ(writer.fail_count, 1);
-    EXPECT_EQ(writer.publish_count, 1);
-
-    writer = {};
-    writer.capacity = 0;
-    auto ccu_overflow = simpler::comm::async::ccu::submit_request(
-        writer, simpler::comm::async::ccu::mission(0x40, SIMPLER_CCU_EVENT_MASK)
-    );
-    EXPECT_EQ(ccu_overflow.state, SubmitState::REJECTED);
-    EXPECT_EQ(ccu_overflow.error_code, SIMPLER_ERROR_ASYNC_WAIT_OVERFLOW);
-    EXPECT_EQ(writer.fail_count, 1);
-    EXPECT_EQ(writer.publish_count, 1);
-
-    writer = {};
-    writer.finish_fails = true;
-    auto ccu_finish = simpler::comm::async::ccu::submit_request(
-        writer, simpler::comm::async::ccu::mission(0x40, SIMPLER_CCU_EVENT_MASK)
-    );
-    EXPECT_EQ(ccu_finish.state, SubmitState::PARTIAL_FAILURE);
-    EXPECT_EQ(ccu_finish.registered_count, 1u);
     EXPECT_EQ(writer.fail_count, 1);
     EXPECT_EQ(writer.publish_count, 1);
 }
@@ -397,25 +341,6 @@ TEST(AsyncProtocol, SdmaRecordsFollowThePostResult) {
     EXPECT_EQ(second_commit.error_code, SIMPLER_ERROR_ASYNC_REGISTRATION_FAILED);
     EXPECT_EQ(writer.fail_count, 1);
     EXPECT_EQ(writer.publish_count, 1);
-}
-
-TEST(AsyncProtocol, CcuPollConsumesTheEventOnce) {
-    FakeIo io;
-    io.write(0x40, 0);
-    const auto token = simpler::comm::async::ccu::event_token(0x40, SIMPLER_CCU_EVENT_MASK);
-    EXPECT_EQ(simpler::comm::async::ccu::poll(token, io).state, CompletionPollState::PENDING);
-    io.write(0x40, SIMPLER_CCU_EVENT_MASK);
-    io.barriers = 0;
-    EXPECT_EQ(simpler::comm::async::ccu::poll(token, io).state, CompletionPollState::READY);
-    EXPECT_EQ(io.barriers, 2);
-    EXPECT_EQ(io.load_u64(0x40), 0u);
-    EXPECT_EQ(simpler::comm::async::ccu::poll(token, io).state, CompletionPollState::PENDING);
-
-    struct StuckIo : FakeIo {
-        void store_u64(uint64_t addr, uint64_t) { write(addr, 0x4); }
-    } stuck;
-    stuck.write(0x40, SIMPLER_CCU_EVENT_MASK);
-    EXPECT_EQ(simpler::comm::async::ccu::poll(token, stuck).state, CompletionPollState::FAILED);
 }
 
 TEST(AsyncProtocol, CounterPollTreatsANegativeSampleAsPending) {
@@ -552,15 +477,6 @@ TEST(AsyncProtocol, UnifiedEntryDispatchesOnTheRequestType) {
     EXPECT_EQ(writer.tokens[0].engine, 0u);
     EXPECT_EQ(writer.tokens[0].completion_type, static_cast<int32_t>(CompletionType::COUNTER));
     EXPECT_EQ(writer.tokens[0].expected_value, 3u);
-
-    writer = {};
-    const auto mission =
-        simpler::comm::async::submit_request(writer, simpler::comm::async::ccu::mission(0x40, SIMPLER_CCU_EVENT_MASK));
-    EXPECT_EQ(mission.state, SubmitState::ACCEPTED);
-    EXPECT_EQ(writer.publish_count, 1);
-    ASSERT_EQ(writer.tokens.size(), 1u);
-    EXPECT_EQ(writer.tokens[0].engine, 3u);
-    EXPECT_EQ(writer.tokens[0].completion_type, static_cast<int32_t>(CompletionType::CCU));
 }
 
 struct RdmaFakeEvent {

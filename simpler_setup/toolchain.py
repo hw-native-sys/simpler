@@ -686,8 +686,9 @@ def _ccu_sdk_layout() -> tuple[tuple[Path, Path], tuple[Path, ...], tuple[Path, 
     machine = platform.machine()
     if machine not in _CCU_ELF_MACHINES:
         raise ValueError(f"Unsupported CCU Host architecture: {machine}")
+    abi_root = PROJECT_ROOT / "src/a5/platform/include"
     common = PROJECT_ROOT / "src/common"
-    abi_header = common / _CCU_ABI_HEADER
+    abi_header = abi_root / _CCU_ABI_HEADER
     if not abi_header.is_file():
         raise FileNotFoundError(f"simpler CCU ABI header not found; searched {abi_header}")
     for header in _CCU_SDK_HEADERS:
@@ -704,13 +705,13 @@ def _ccu_sdk_layout() -> tuple[tuple[Path, Path], tuple[Path, ...], tuple[Path, 
             raise ValueError(f"CANN CCU library {path} is not a {machine} Linux ELF shared library")
         library_paths.append(path)
 
-    sdk_includes = {}
+    sdk_includes: dict[Path, Path] = {}
     for root in roots:
         for relative in _CCU_SDK_INCLUDE_DIRS:
             directory = root / relative
             if directory.is_dir():
                 sdk_includes.setdefault(directory.resolve(), directory)
-    include_dirs = (common, *sdk_includes.values())
+    include_dirs = tuple([abi_root, common, *sdk_includes.values()])
     return roots, include_dirs, tuple(library_paths)
 
 
