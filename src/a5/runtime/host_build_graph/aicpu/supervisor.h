@@ -199,19 +199,6 @@ inline uint64_t percounter_progress_fingerprint(const CalendarRangeHeader &calen
 }
 
 /**
- * Wait until every top-level sink has completed, a lane reports an error, or
- * progress stops for the scheduler timeout. Returns the run status to publish:
- * 0, or the code latched into the shared header.
- *
- * The sinks are what the host found no consumer for. Every task reaches one
- * along consumer edges and a producer completes before its consumer, so the
- * sinks completing covers the graph. A Graph invocation is covered by its
- * shell, which its body's sinks publish into.
- *
- * With no other AICPU thread to assist, the supervisor materializes the Graph
- * bodies itself before it starts watching.
- */
-/**
  * This runtime's error, settled into the shared header at the terminal.
  *
  * The supervisor stops watching when the completion count is in, and a lane
@@ -228,19 +215,24 @@ inline uint64_t percounter_progress_fingerprint(const CalendarRangeHeader &calen
 inline int32_t percounter_settle_run_error(Runtime *runtime) {
     if (runtime == nullptr || runtime->get_gm_sm_ptr() == nullptr) return 0;
     auto *header = static_cast<SharedMemoryHeader *>(runtime->get_gm_sm_ptr());
-    PercounterControl *control = percounter_control(runtime);
-    if (control != nullptr) {
-        cache_invalidate_range(&control->lane_error, sizeof(control->lane_error));
-        uint64_t error = control->lane_error;
-        if (error == 0) error = percounter_graph_prepare_error(control, false);
-        if (error != 0) {
-            LOG_ERROR("A5 HBG calendar: run error %" PRIu64 " settled at the terminal", error);
-            (void)latch_aicore_scheduler_runtime_error(&header->sched_error_code, error);
-        }
-    }
+    const int32_t latched = runtime_status_from_error_code(header->sched_error_code.load(std::memory_order_acquire));
+    if (latched != 0) return latched;
+    auto *control = percounter_control(runtime);
+    if (control == nullptr) return 0;
+    cache_invalidate_range(&control->lane_error, sizeof(control->lane_error));
+    uint64_t error = control->lane_error;
+    if (error == 0) error = percounter_graph_prepare_error(control, false);
+    if (error == 0) return 0;
+    LOG_ERROR("A5 HBG calendar: run error %" PRIu64 " settled at the terminal", error);
+    (void)latch_aicore_scheduler_runtime_error(&header->sched_error_code, error);
     return runtime_status_from_error_code(header->sched_error_code.load(std::memory_order_acquire));
 }
 
+/**
+ * Wait until the top-level sinks and deferred completions settle, an error
+ * arrives, or progress stalls. A sink covers its producers, and a Graph shell
+ * covers its body's sinks. The terminal collects errors after retirement.
+ */
 template <typename ServiceArgsDump>
 inline int32_t percounter_supervise(
     Runtime *runtime, uint64_t timeout_cycles, int32_t aicpu_thread_count, int32_t thread_idx,
@@ -348,27 +340,7 @@ inline int32_t percounter_supervise(
         }
         SPIN_WAIT_HINT();
     }
-    // The loop leaves on the sinks as readily as on an error, and between its
-    // last error poll and that exit a lane can still fail -- a lane that fails
-    // after publishing its final block sets the word later than any poll inside
-    // the loop could read it. So both error words are read once more here: this
-    // run is a success only when they are clear at the moment the supervisor
-    // stops watching, not merely at its last poll.
-    if (error == 0) {
-        cache_invalidate_range(&control->lane_error, sizeof(control->lane_error));
-        error = control->lane_error;
-        if (error != 0) {
-            LOG_ERROR(
-                "A5 HBG calendar: lane reported error %" PRIu64 " with all %" PRIu64 " sinks complete", error,
-                sink_count
-            );
-        } else {
-            error = percounter_graph_prepare_error(control);
-        }
-    }
-    // After the reads above, so the settle reports what failed rather than
-    // reading this back, and before the report, so an assistant still holding
-    // an invocation stops at its next slice.
+    // An assistant still preparing a failed run stops at its next slice.
     percounter_graph_prepare_stop(control, error);
     percounter_graph_prepare_report(control, start_cycles);
     if (timing != nullptr) {

@@ -105,6 +105,23 @@ upload clears these per-worker slots before launch. A late worker that first
 samples the current EXIT can acknowledge its matching slot and return. The
 run still reports incomplete retirement for those missing windows.
 The lease outlives every worker using it. START and EXIT use CntNotify.
+The supervisor observes the first lane error and requests shutdown for the
+whole run. On hardware, calendar dependency waits observe only their
+dependencies. Lanes sample EXIT in diagnostic waits and at retirement. On
+runtime-owned Program streams, the host matches the AICPU exception to the
+submitted task and confirms the run's device result before aborting the
+AICore stream. A matched notice stays pending while live readback cannot
+confirm the run's result and the AICore boundary is outstanding. The
+configured waits and the CANN operator watchdog still bound execution
+when the result stays undecided or the run uses external streams.
+Host abort propagation applies to runs on that stream pair without
+physical completion proof. Explicit observation of a completed predecessor
+uses the SDK verdict from its original streams.
+Simulated cores sample EXIT cooperatively because they are host threads.
+The terminal retains a latched failure even if ready rows publish completion
+during retirement. A failed run abandons pending completions. The runtime
+retains their backing while it lacks proof that every worker has stopped.
+An aborted lane can leave its active profiling buffer unpublished.
 When a calendar binds peer notifications, the AICPU samples the subscribed
 workers' DATA_MAIN_BASE values before START. Those registers are reserved for
 peer notification tokens during execution. The AICPU retains the peer group

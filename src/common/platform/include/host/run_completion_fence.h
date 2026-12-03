@@ -11,6 +11,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cstddef>
@@ -47,6 +48,18 @@ public:
         if (!deadline_) deadline_ = *now + std::chrono::milliseconds(timeout_ms);
         if (*now < *deadline_) return std::nullopt;
         return std::forward<Wait>(wait)(1);
+    }
+
+    template <typename Wait>
+    std::optional<int> wait_slice(int timeout_ms, TimePoint now, int slice_ms, int timeout_rc, Wait &&wait) {
+        using Ms = std::chrono::milliseconds;
+        if (!deadline_) deadline_ = now + Ms(timeout_ms);
+        const auto remaining = std::chrono::ceil<Ms>(*deadline_ - now).count();
+        const bool expired = remaining <= 0;
+        const int budget_ms = expired ? 1 : static_cast<int>(std::min<int64_t>(slice_ms, remaining));
+        const int rc = wait(budget_ms);
+        if (!expired && rc == timeout_rc) return std::nullopt;
+        return rc;
     }
 
     void reset() noexcept { deadline_.reset(); }
@@ -313,6 +326,17 @@ public:
     int wait(const NativeRunIdentity &identity, int timeout_ms) {
         std::lock_guard<std::mutex> lock(mutex_);
         return *wait_boundaries_locked(identity, timeout_ms, std::nullopt);
+    }
+
+    // Release the fence between SDK waits so an independent recovery observer
+    // can inspect the AICore boundary. Each event owns its deadline and asks
+    // the SDK for a final verdict when that deadline has elapsed.
+    std::optional<int> wait_slice(
+        const NativeRunIdentity &identity, int timeout_ms, int slice_ms, int timeout_rc,
+        EventObservationBudget::TimePoint now
+    ) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return wait_boundaries_locked(identity, timeout_ms, std::nullopt, WaitSlice{slice_ms, timeout_rc, now});
     }
 
     // Same ordered physical wait as wait(), but return pending instead of
@@ -671,8 +695,15 @@ private:
         }
     };
 
+    struct WaitSlice {
+        int ms;
+        int timeout_rc;
+        EventObservationBudget::TimePoint now;
+    };
+
     std::optional<int> wait_boundaries_locked(
-        const NativeRunIdentity &identity, int timeout_ms, std::optional<EventObservationBudget::TimePoint> now
+        const NativeRunIdentity &identity, int timeout_ms, std::optional<EventObservationBudget::TimePoint> now,
+        std::optional<WaitSlice> slice = std::nullopt
     ) {
         if (!owns(identity) || !fully_fenced()) return PTO_RUNTIME_ERR_INTERNAL;
         // AICPU first, with a separate wait budget for each boundary.
@@ -682,17 +713,21 @@ private:
             if (target.complete) continue;
             int rc = 0;
             bool complete = false;
+            if ((now || slice) && target.error != 0) return target.error;
             if (now) {
-                if (target.error != 0) return target.error;
                 rc = ops_.query(target.event, &complete);
                 if (rc != 0 || complete) trace_observation(role, "query", rc, complete, cached, true);
             }
             if (rc == 0 && !complete) {
-                const auto step = target.observation_budget.wait_pending(timeout_ms, now, [&](int budget_ms) {
+                auto wait = [&](int budget_ms) {
                     const int wait_rc = ops_.wait(target.event, budget_ms);
                     trace_observation(role, "wait", wait_rc, wait_rc == 0, cached, true);
                     return wait_rc;
-                });
+                };
+                const auto step = slice ? target.observation_budget.wait_slice(
+                                              timeout_ms, slice->now, slice->ms, slice->timeout_rc, wait
+                                          ) :
+                                          target.observation_budget.wait_pending(timeout_ms, now, wait);
                 if (!step) return std::nullopt;
                 rc = *step;
             }
@@ -701,6 +736,7 @@ private:
                 return rc;
             }
             target.complete = true;
+            if (slice && role == StreamRole::Aicpu && !boundary(StreamRole::Aicore).complete) return std::nullopt;
         }
         return 0;
     }

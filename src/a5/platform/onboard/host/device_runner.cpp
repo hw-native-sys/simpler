@@ -25,6 +25,8 @@
 #include "host_log.h"
 #include "platform_comm/comm.h"
 #include "runtime_c_api.h"
+#include "runtime_status/error_codes.h"
+#include "runtime_status/error_names.h"
 
 #include <dlfcn.h>
 
@@ -98,7 +100,10 @@ extern "C" __attribute__((weak, visibility("hidden"))) bool publish_runtime_chip
 // DeviceRunner Implementation
 // =============================================================================
 
-DeviceRunner::~DeviceRunner() { finalize(); }
+DeviceRunner::~DeviceRunner() {
+    calendar_faults_.stop();
+    finalize();
+}
 
 // `setup_static_arena`, `attach_current_thread`, `configure_aicore_op_timeout`,
 // `ensure_device_initialized`, `ensure_aicpu_runtime_registered`, `query_max_block_dim`,
@@ -591,6 +596,12 @@ LaunchTransactionResult DeviceRunner::launch_execution_impl(PreparedExecution &p
         execution_mode_latch_.is_kernel() ? borrowed_run_streams() : RunStreams{stream_aicpu_, stream_aicore_};
     if (prepared.caller_stream != nullptr) prepared.streams.aicpu = prepared.caller_stream;
     const auto &streams = prepared.streams;
+    const auto submit_kernel = [&](auto &&submit) -> int {
+        if (streams.aicore != stream_aicore_) return submit();
+        std::lock_guard<std::mutex> lock(calendar_submit_mu_);
+        if (device_unusable_.load(std::memory_order_acquire)) return PTO_RUNTIME_ERR_INVALID_STATE;
+        return submit();
+    };
 
     if (prepared.caller_stream != nullptr && !execution_mode_latch_.is_kernel()) {
         const int rc = validate_caller_stream(prepared.caller_stream);
@@ -718,10 +729,13 @@ LaunchTransactionResult DeviceRunner::launch_execution_impl(PreparedExecution &p
             LOG_INFO("=== launch_aicore_kernel ===");
             if (!prepared.caller_owns_submission)
                 (void)run_progress_.publish(prepared.identity, RunProgressState::Submitted);
-            int launch_rc = launch_aicore_kernel(streams.aicore, prepared.kernel_args);
+            const int launch_rc = submit_kernel([&] {
+                return launch_aicore_kernel(streams.aicore, prepared.kernel_args);
+            });
             if (launch_rc != 0) {
                 LOG_ERROR("launch_aicore_kernel failed: %d", launch_rc);
-                if (!prepared.caller_owns_submission) recover_device_or_mark_unusable(launch_rc);
+                if (!prepared.caller_owns_submission && !device_unusable_.load(std::memory_order_acquire))
+                    recover_device_or_mark_unusable(launch_rc);
                 return launch_rc;
             }
             sink.mark_submitted();
@@ -737,16 +751,51 @@ LaunchTransactionResult DeviceRunner::launch_execution_impl(PreparedExecution &p
             // the topology-derived launch count above.
             int aicpu_launch_n =
                 (runtime.get_aicpu_launch_count() > 0) ? runtime.get_aicpu_launch_count() : launch_aicpu_num;
+            // A Program lane owns its stream pair and poisons all its joined
+            // successors on failure. Caller streams have independent owners.
+            DeviceTaskFaultWatch notice;
+            DeviceFaultMonitor *monitor = nullptr;
+            if (prepared.scheduler_runtime_mode == SCHEDULER_RUNTIME_MODE_CALENDAR &&
+                !execution_mode_latch_.is_kernel() && prepared.caller_stream == nullptr &&
+                !prepared.caller_owns_submission && streams.aicpu == stream_aicpu_ &&
+                streams.aicore == stream_aicore_) {
+                monitor = fault_monitor_if_held();
+                if (monitor != nullptr) notice.start(*monitor);
+            }
             STRACE_HOST_SPAN_AT("chip.run.runner_run.aicpu_launch", STRACE_NOW_NS(), 0, 2);
-            int launch_rc = launch_aicpu_payload(
-                streams.aicpu, prepared.kernel_args.launch_payload(), prepared.kernel_args.launch_payload_bytes(),
-                host::KernelNames::RunName, aicpu_launch_n
-            );
+            const int launch_rc = submit_kernel([&] {
+                return launch_aicpu_payload(
+                    streams.aicpu, prepared.kernel_args.launch_payload(), prepared.kernel_args.launch_payload_bytes(),
+                    host::KernelNames::RunName, aicpu_launch_n
+                );
+            });
             if (launch_rc != 0) {
                 LOG_ERROR("launch_aicpu_payload (main) failed: %d", launch_rc);
                 return launch_rc;
             }
             sink.mark_submitted();
+            int32_t stream_id = -1;
+            if (monitor != nullptr) {
+                uint32_t task_id = 0;
+                const int task_rc = aclrtGetThreadLastTaskId(&task_id);
+                const int stream_rc = aclrtStreamGetId(streams.aicpu, &stream_id);
+                if (task_rc == ACL_SUCCESS && stream_rc == ACL_SUCCESS && stream_id >= 0) {
+                    notice.bind(
+                        DeviceFaultNotice{
+                            static_cast<uint32_t>(device_id_), static_cast<uint32_t>(stream_id), task_id,
+                            ACL_ERROR_RT_AICPU_EXCEPTION, 0
+                        }
+                    );
+                    prepared.aicpu_fault_watch = arm_calendar_fault(prepared, *monitor, std::move(notice));
+                } else {
+                    LOG_WARN(
+                        "A5 Calendar run epoch %llu: AICPU fault watch unbound (task rc=%d id=%u, stream rc=%d id=%d)",
+                        static_cast<unsigned long long>(prepared.identity.run_epoch), task_rc, task_id, stream_rc,
+                        stream_id
+                    );
+                    if (stream_rc != ACL_SUCCESS) stream_id = -1;
+                }
+            }
             // The AICPU kernel spins in the handshake until the AICore workers publish,
             // but it returns on its own schedule: the AICore kernel may still be in its
             // tail. Queueing this run's own AICore boundary ahead of the AICPU boundary
@@ -777,7 +826,7 @@ LaunchTransactionResult DeviceRunner::launch_execution_impl(PreparedExecution &p
                         RunBoundaryMarks::Position::WholeOperatorEnd, prepared.identity, streams.aicpu
                     );
             }
-            const int boundary_rc = record_run_boundary(prepared, RunCompletionFence::StreamRole::Aicpu);
+            const int boundary_rc = record_run_boundary(prepared, RunCompletionFence::StreamRole::Aicpu, stream_id);
             if (!prepared.caller_owns_submission && boundary_rc == 0 && whole_operator)
                 note_whole_operator_boundary(prepared);
             if (boundary_rc != 0) return boundary_rc;
@@ -801,11 +850,147 @@ int DeviceRunner::poll_execution(const ActiveExecution &active) {
     // terminal result for this run. What it no longer decides is completion:
     // that is this run's own boundaries, with the streams left as the evidence
     // the no-boundary fallback inside poll_run_fence needs.
-    const int rc = poll_run_fence(*active.prepared);
+    PreparedExecution &prepared = *active.prepared;
+    if (run_stream_abort_error(prepared) != 0) return SIMPLER_NATIVE_RUN_POLL_ERROR;
+    if (calendar_fault_pending(prepared)) return SIMPLER_NATIVE_RUN_POLL_NOT_READY;
+    const int rc = poll_run_fence(prepared);
+    if (rc == SIMPLER_NATIVE_RUN_POLL_ERROR && calendar_fault_pending(prepared, true))
+        return SIMPLER_NATIVE_RUN_POLL_NOT_READY;
     if (rc == SIMPLER_NATIVE_RUN_POLL_COMPLETE) {
+        if (!retire_calendar_fault(prepared, false)) return SIMPLER_NATIVE_RUN_POLL_NOT_READY;
         (void)run_progress_.publish(identity, RunProgressState::DeviceComplete);
     }
     return rc;
+}
+
+int DeviceRunner::run_stream_abort_error(const PreparedExecution &prepared) const {
+    if (prepared.physical_complete) return 0;
+    const int rc = calendar_stream_abort_rc_.load(std::memory_order_acquire);
+    if (rc == 0 || prepared.streams.aicore != stream_aicore_) return 0;
+    // A query can prove this epoch complete before its explicit observer or
+    // resource retirement runs. A successor's abort cannot erase that proof.
+    return run_progress_.state_of(prepared.identity) == RunProgressState::DeviceComplete ? 0 : rc;
+}
+
+bool DeviceRunner::arm_calendar_fault(
+    PreparedExecution &prepared, DeviceFaultMonitor &monitor, DeviceTaskFaultWatch notice
+) {
+    try {
+        calendar_faults_.arm(
+            {prepared.identity, prepared.streams.aicore, std::move(notice)}, monitor,
+            [this, context = owned_context_](const CalendarFaultRecovery::Run &run, int failure) {
+                // Use the owned context only on a matched fault. No caller
+                // stream or borrowed context participates in this observer.
+                if (rtCtxSetCurrent(context) != 0) return CalendarFaultRecovery::Outcome::Retry;
+                return recover_calendar_fault(run, failure);
+            }
+        );
+    } catch (const std::exception &error) {
+        LOG_WARN("Could not arm A5 Calendar recovery: %s", error.what());
+        return false;
+    }
+    return true;
+}
+
+bool DeviceRunner::retire_calendar_fault(PreparedExecution &prepared, bool blocking) {
+    if (!prepared.aicpu_fault_watch) return true;
+    if (!calendar_faults_.retire(prepared.identity.run_epoch, blocking)) return false;
+    prepared.aicpu_fault_watch = false;
+    return true;
+}
+
+bool DeviceRunner::calendar_fault_pending(const PreparedExecution &prepared, bool sdk_error) {
+    return prepared.aicpu_fault_watch && calendar_faults_.pending(prepared.identity.run_epoch, sdk_error);
+}
+
+CalendarFaultRecovery::Outcome
+DeviceRunner::recover_calendar_fault(const CalendarFaultRecovery::Run &fault, int failure) {
+    using Outcome = CalendarFaultRecovery::Outcome;
+    const auto slot = fault.identity.pipeline_slot;
+    const auto epoch = fault.identity.run_epoch;
+    const int read_rc = read_device_run_result(slot, epoch, /*failure_only=*/true);
+    bool core_done = false;
+    if (run_fence(slot).query_boundary(fault.identity, RunCompletionFence::StreamRole::Aicore, &core_done) == 0 &&
+        core_done)
+        return Outcome::Retired;
+    if (read_rc != 0) return Outcome::Retry;
+    const DeviceRunTerminal terminal = device_run_terminal(slot, epoch);
+    if (terminal.state == DeviceRunTerminalState::Succeeded) return Outcome::Retired;
+    if (terminal.state != DeviceRunTerminalState::Failed) return Outcome::Retry;
+
+    mark_device_unusable(failure);
+    int abort_rc;
+    {
+        // Finish an enqueue already inside the driver. Future enqueues see
+        // the poison under this same gate before calling the SDK.
+        std::lock_guard<std::mutex> lock(calendar_submit_mu_);
+        abort_rc = aclrtStreamAbort(fault.aicore_stream);
+    }
+    if (abort_rc == ACL_SUCCESS) skip_next_fatal_drain_.store(true, std::memory_order_release);
+    // Abort can discard event records and leave cross-stream waits pending.
+    // Preserve the failure and quarantine backing without claiming last use.
+    const char *name =
+        terminal.code < 0 && terminal.code >= -PTO_RUNTIME_LATCHED_CODE_MAX ? error_name(-terminal.code) : "unknown";
+    LOG_ERROR(
+        "A5 Calendar run epoch %llu: runtime error %d (%s), AICPU error %d, AICore stream abort returned %d",
+        static_cast<unsigned long long>(epoch), terminal.code, name, failure, abort_rc
+    );
+    calendar_stream_abort_rc_.store(failure, std::memory_order_release);
+    return Outcome::Aborted;
+}
+
+int DeviceRunner::settle_calendar_fault(PreparedExecution &prepared, int sdk_rc) {
+    if (calendar_fault_pending(prepared, sdk_rc == ACL_ERROR_RT_AICPU_EXCEPTION))
+        calendar_faults_.wait(prepared.identity.run_epoch);
+    return sdk_rc;
+}
+
+int DeviceRunner::wait_with_aicpu_fault_watch(PreparedExecution &prepared) {
+    if (prepared.aicpu_fault_sdk_rc != 0) return settle_calendar_fault(prepared, prepared.aicpu_fault_sdk_rc);
+    if (!prepared.aicpu_fault_watch || prepared.physical_complete) return run_stream_abort_error(prepared);
+    auto &fence = run_fence(prepared.pipeline_slot);
+    if (!fence.fenced(prepared.identity)) return run_stream_abort_error(prepared);
+    for (;;) {
+        if (calendar_fault_pending(prepared)) (void)settle_calendar_fault(prepared, 0);
+        if (const int failure = run_stream_abort_error(prepared); failure != 0) return failure;
+        const auto rc = fence.wait_slice(
+            prepared.identity, timeout_config_.stream_sync_timeout_ms, 20, ACL_ERROR_RT_EVENT_SYNC_TIMEOUT,
+            FaultClock::now()
+        );
+        if (!rc) continue;
+        if (*rc == 0) (void)retire_calendar_fault(prepared, true);
+        return settle_calendar_fault(prepared, *rc);
+    }
+}
+
+int DeviceRunner::wait_execution_proofs(ActiveExecution &active) {
+    if (active.prepared != nullptr) {
+        const int failure = wait_with_aicpu_fault_watch(*active.prepared);
+        if (failure != 0) return failure;
+    }
+    return DeviceRunnerBase::wait_execution_proofs(active);
+}
+
+std::optional<int> DeviceRunner::progress_execution_proofs(ActiveExecution &active) {
+    if (active.prepared != nullptr && active.prepared->aicpu_fault_watch) {
+        auto &prepared = *active.prepared;
+        if (prepared.aicpu_fault_sdk_rc != 0) {
+            if (calendar_fault_pending(prepared)) return std::nullopt;
+            return prepared.aicpu_fault_sdk_rc;
+        }
+        if (const int failure = run_stream_abort_error(prepared); failure != 0) return failure;
+        if (calendar_fault_pending(prepared)) return std::nullopt;
+        const auto rc =
+            run_fence(prepared.pipeline_slot)
+                .progress_wait(prepared.identity, timeout_config_.stream_sync_timeout_ms, FaultClock::now());
+        if (!rc) return std::nullopt;
+        if (*rc != 0) {
+            prepared.aicpu_fault_sdk_rc = *rc;
+            return calendar_fault_pending(prepared, *rc == ACL_ERROR_RT_AICPU_EXCEPTION) ? std::nullopt : rc;
+        }
+        if (!retire_calendar_fault(prepared, false)) return std::nullopt;
+    }
+    return DeviceRunnerBase::progress_execution_proofs(active);
 }
 
 int DeviceRunner::retire_completed_execution(ActiveExecution &active) {
@@ -835,15 +1020,19 @@ DrainOutcome DeviceRunner::drain_execution(ActiveExecution &active) {
     if (active.prepared == nullptr) return DrainOutcome::device_error(PTO_RUNTIME_ERR_INTERNAL);
     PreparedExecution &prepared = *active.prepared;
     const uint32_t pipeline_slot = prepared.pipeline_slot;
+    const RunProgressState state = run_progress_.state_of(prepared.identity);
+    if (state == RunProgressState::DeviceComplete) prepared.physical_complete = true;
     if (!prepared.resources_owned && prepared.physical_complete) {
         const int rc = wait_run_fence(prepared);
         if (rc != 0) {
+            if (prepared.streams.aicore == stream_aicore_)
+                calendar_faults_.wait_after_stream_error(rc == ACL_ERROR_RT_AICPU_EXCEPTION);
             log_run_failure(prepared, rc);
             recover_device_or_mark_unusable(rc);
         }
         return DrainOutcome{rc, prepared.retirement_diagnostics_rc, true};
     }
-    if (!prepared.resources_owned || run_progress_.state_of(prepared.identity) == RunProgressState::Idle) {
+    if (!prepared.resources_owned || state == RunProgressState::Idle) {
         LOG_ERROR(
             "drain_execution: slot %u does not describe run epoch %llu (owns=%d)", pipeline_slot,
             static_cast<unsigned long long>(prepared.identity.run_epoch), static_cast<int>(prepared.resources_owned)
@@ -853,8 +1042,14 @@ DrainOutcome DeviceRunner::drain_execution(ActiveExecution &active) {
     auto drain_cleanup = RAIIScopeGuard([this, &prepared]() {
         cleanup_execution(prepared, /*launched=*/true);
     });
-
-    int rc = wait_run_fence(prepared);
+    int rc = wait_with_aicpu_fault_watch(prepared);
+    if (rc == 0) {
+        rc = wait_run_fence(prepared);
+        if (rc != 0 && prepared.streams.aicore == stream_aicore_)
+            calendar_faults_.wait_after_stream_error(rc == ACL_ERROR_RT_AICPU_EXCEPTION);
+    }
+    if (const int abort_error = run_stream_abort_error(prepared); abort_error != 0)
+        return DrainOutcome::device_error(rc != 0 ? rc : abort_error, prepared.physical_complete);
     if (rc != 0) {
         log_run_failure(prepared, rc);
         // The fence wait surfaces the AICore op-timeout (STARS-reaped op ->
@@ -992,6 +1187,7 @@ void DeviceRunner::emit_device_dep_gen_graph(
 
 void DeviceRunner::cleanup_execution(PreparedExecution &prepared, bool launched) noexcept {
     if (!prepared.resources_owned) return;
+    (void)retire_calendar_fault(prepared, true);
 
     // Before anything is released, and before the poison is read: a queued
     // stream wait naming one of this run's boundaries must not outlive the
@@ -1113,6 +1309,7 @@ int DeviceRunner::quiesce_host_uses() {
 
 void DeviceRunner::recover_device_or_mark_unusable(int aicore_rc) {
     mark_device_unusable(aicore_rc);
+    if (skip_next_fatal_drain_.load(std::memory_order_acquire)) return;
     // A borrowed context cannot drain or reset the caller's entire device.
     // Poison stops this runner's admission; recovery belongs to the caller.
     if (execution_mode_latch_.is_kernel()) {
@@ -1239,7 +1436,11 @@ int DeviceRunner::force_reset_device() {
             LOG_ERROR("force_reset_device: could not bind device %d; reset skipped", device_id_);
             return PTO_RUNTIME_ERR_INTERNAL;
         }
-        (void)aclrtSynchronizeDeviceWithTimeout(timeout_config_.stream_sync_timeout_ms);
+        // An aborted stream can leave cross-stream waits pending until reset.
+        // Try the reset directly once when a retry is available.
+        const bool skip_drain = skip_next_fatal_drain_.exchange(false, std::memory_order_acq_rel);
+        if (!skip_drain || dma_workspace_handle_ != nullptr)
+            (void)aclrtSynchronizeDeviceWithTimeout(timeout_config_.stream_sync_timeout_ms);
         aclError rc = aclrtResetDeviceForce(device_id_);
         if (rc != ACL_SUCCESS) {
             LOG_ERROR("force_reset_device: aclrtResetDeviceForce(%d) failed: %d", device_id_, static_cast<int>(rc));
@@ -1308,6 +1509,7 @@ int DeviceRunner::force_reset_device() {
 // `DeviceRunnerBase`.
 
 int DeviceRunner::finalize_impl() {
+    calendar_faults_.stop();
     // Fatal cleanup must not walk poisoned streams, mappings, or allocations.
     // Stop collector threads locally, drain and force-reset the card, then
     // forget the old generation's handles.
@@ -1316,9 +1518,8 @@ int DeviceRunner::finalize_impl() {
         stop_shared_collectors_for_device_failure();
         dep_gen_collector_.stop_for_device_failure();
 
-        // force_reset_device() drains before it resets and returns 0 only when
-        // its post-reset probe confirms the card, so a second pass runs against
-        // a settled card and can recover a poison the first pass could not. A
+        // force_reset_device() returns 0 only when its post-reset probe confirms
+        // the card, so a second pass can recover a poison the first pass could not. A
         // Worker holding CP-process SDMA streams gets a single attempt: there a
         // non-confirming reset already blocks on the driver's remote-event
         // timeout, which a retry only multiplies. Read dma_workspace_handle_
@@ -1369,6 +1570,7 @@ int DeviceRunner::finalize_impl() {
         if (abandon_rc == 0) {
             device_sweep_clean_.reset();
             device_id_ = -1;
+            calendar_stream_abort_rc_.store(0, std::memory_order_release);
             device_unusable_.store(false, std::memory_order_release);
         }
         LOG_WARN("DeviceRunner finalized after fatal device failure");

@@ -4049,17 +4049,37 @@ uint64_t DeviceRunnerBase::arm_chip_swimlane_run_terminal_bank(uint64_t run_epoc
     return reinterpret_cast<uint64_t>(armed);
 }
 
-int DeviceRunnerBase::read_device_run_result(uint32_t pipeline_slot, uint64_t run_epoch) {
-    std::lock_guard<std::mutex> lock(run_result_mu_);
+int DeviceRunnerBase::read_device_run_result(uint32_t pipeline_slot, uint64_t run_epoch, bool failure_only) {
+    std::unique_lock<std::mutex> lock(run_result_mu_);
     const auto it = run_result_storage_.find(run_epoch);
     if (it == run_result_storage_.end() || it->second.pipeline_slot != pipeline_slot) return 0;
-    RunResultStorage &storage = it->second;
-    if (!storage.initialized) return 0;
-    if (storage.read != RunRecordRead::NotAttempted) return storage.transfer_rc;
-    storage.transfer_rc = rtMemcpy(
-        &storage.region, sizeof(storage.region), storage.lease.device_ptr, sizeof(storage.region),
-        RT_MEMCPY_DEVICE_TO_HOST
-    );
+    if (!it->second.initialized) return 0;
+    const auto decided = [&](const RunResultStorage &storage) {
+        if (storage.read == RunRecordRead::NotAttempted) return false;
+        // An ordinary observation can cache an early or failed copy after an
+        // SDK error. It does not consume the matched live notice's retry.
+        if (!failure_only) return true;
+        return storage.read == RunRecordRead::Ok &&
+               device_run_result_terminal(storage.region, run_epoch).state != DeviceRunTerminalState::Undecided;
+    };
+    if (decided(it->second)) return it->second.transfer_rc;
+    const void *source = it->second.lease.device_ptr;
+    // Explicit observation owns the run. A live failure read holds a recovery
+    // pin until it publishes its verdict. Neither needs the result-table lock
+    // across a driver call that can block progress on unrelated epochs.
+    lock.unlock();
+    DeviceRunResultRegion region{};
+    const int rc = rtMemcpy(&region, sizeof(region), source, sizeof(region), RT_MEMCPY_DEVICE_TO_HOST);
+    if (failure_only &&
+        (rc != 0 || device_run_result_terminal(region, run_epoch).state != DeviceRunTerminalState::Failed))
+        return rc;
+    lock.lock();
+    const auto current = run_result_storage_.find(run_epoch);
+    if (current == run_result_storage_.end() || current->second.pipeline_slot != pipeline_slot) return rc;
+    RunResultStorage &storage = current->second;
+    if (decided(storage)) return storage.transfer_rc;
+    storage.region = region;
+    storage.transfer_rc = rc;
     storage.read = storage.transfer_rc == 0 ? RunRecordRead::Ok : RunRecordRead::Failed;
     if (storage.transfer_rc != 0) {
         storage.region = DeviceRunResultRegion{};
@@ -4872,7 +4892,9 @@ int DeviceRunnerBase::arm_run_fence(const PreparedExecution &prepared) {
     return rc;
 }
 
-int DeviceRunnerBase::record_run_boundary(const PreparedExecution &prepared, RunCompletionFence::StreamRole role) {
+int DeviceRunnerBase::record_run_boundary(
+    const PreparedExecution &prepared, RunCompletionFence::StreamRole role, int32_t known_stream_id
+) {
     const rtStream_t stream =
         role == RunCompletionFence::StreamRole::Aicpu ? prepared.streams.aicpu : prepared.streams.aicore;
     RunCompletionFence &fence = run_fence(prepared.pipeline_slot);
@@ -4881,9 +4903,9 @@ int DeviceRunnerBase::record_run_boundary(const PreparedExecution &prepared, Run
     // filter. A number survives both the stream's replacement and the device
     // reset that would invalidate the handle; asking the handle later does not.
     {
-        int32_t stream_id = -1;
-        if (aclrtStreamGetId(static_cast<aclrtStream>(stream), &stream_id) == ACL_SUCCESS) {
-            run_stream_ids_.note(stream_id);
+        if (known_stream_id >= 0 ||
+            aclrtStreamGetId(static_cast<aclrtStream>(stream), &known_stream_id) == ACL_SUCCESS) {
+            run_stream_ids_.note(known_stream_id);
         } else {
             // A stream this run submits on whose id is unknown. Skipping it
             // silently would leave the history claiming to be whole while
