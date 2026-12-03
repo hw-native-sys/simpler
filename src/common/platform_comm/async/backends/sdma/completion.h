@@ -122,6 +122,9 @@ struct Backend {
         return sdma::poll(token, io);
     }
 
+    // PTO-ISA stores the latest completed post ID as a monotonic uint64_t in one
+    // cache-line-sized record per queue. poll compares it with the post ID in
+    // backend_cookie; do not clear or otherwise retire the shared record.
     template <typename Env>
     static __aicore__ void retire(const CompletionToken &, Env &) {}
 };

@@ -16,6 +16,7 @@
 
 #include "constants.h"
 #include "kernel_error.h"
+#include "platform_comm/async/types.h"
 
 // Types shared across the AICore↔AICPU boundary.
 //
@@ -72,6 +73,15 @@ static_assert(
 static_assert(
     sizeof(DeferredCompletionSlab) % CHIP_ALIGN_SIZE == 0,
     "DeferredCompletionSlab size must preserve array element cache-line boundaries"
+);
+
+static_assert(
+    COMPLETION_TYPE_COUNTER == static_cast<int32_t>(simpler::comm::async::CompletionType::COUNTER),
+    "completion type drift"
+);
+static_assert(
+    COMPLETION_TYPE_SDMA_EVENT_RECORD == static_cast<int32_t>(simpler::comm::async::CompletionType::SDMA_EVENT_RECORD),
+    "completion type drift"
 );
 
 #endif  // SRC_A2A3_RUNTIME_TENSORMAP_AND_RINGBUFFER_RUNTIME_AICORE_COMPLETION_MAILBOX_TYPES_H_

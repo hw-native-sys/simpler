@@ -66,8 +66,10 @@ def test_rdma_completion_type_is_registered_in_async_wait() -> None:
 
     assert "#define COMPLETION_TYPE_RDMA_EVENT_HANDLE 3" in type_source
     assert "backend/rdma/rdma_completion_scheduler.h" in wait_source
-    assert "case COMPLETION_TYPE_RDMA_EVENT_HANDLE:" in wait_source
-    assert "pto2::rdma_backend::retire_rdma_event_handle(addr, backend_cookie)" in wait_source
+    assert "struct TmrPollEnv" in wait_source
+    assert "pto2::rdma_backend::LogFailedCqe on_cqe_error" in wait_source
+    assert "poll_completion(token, io, TmrPollEnv{})" in wait_source
+    assert "retire_completion(token)" in wait_source
 
 
 def test_a5_host_cmake_keeps_optional_rdma_provider() -> None:

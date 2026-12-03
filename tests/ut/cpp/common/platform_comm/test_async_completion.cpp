@@ -22,21 +22,51 @@
 #include "platform_comm/async/backends/rdma/submit.h"
 #include "platform_comm/async/backends/sdma/completion.h"
 #include "platform_comm/async/backends/urma/completion.h"
-#include "platform_comm/async/completion.h"
+#include "platform_comm/async/dispatch.h"
 #include "platform_comm/async/submit.h"
 #include "platform_comm/ccu/ccu_native_abi.h"
 
 namespace {
 
 using simpler::comm::async::Backend;
+using simpler::comm::async::BackendList;
+using simpler::comm::async::CompletionPollResult;
 using simpler::comm::async::CompletionPollState;
 using simpler::comm::async::CompletionReservation;
 using simpler::comm::async::CompletionToken;
 using simpler::comm::async::CompletionType;
 using simpler::comm::async::engine_id;
 using simpler::comm::async::make_token;
+using simpler::comm::async::NoPollEnv;
 using simpler::comm::async::SubmitResult;
 using simpler::comm::async::SubmitState;
+
+using AllBackends = BackendList<
+    simpler::comm::async::counter::Backend, simpler::comm::async::sdma::Backend, simpler::comm::async::urma::Backend,
+    simpler::comm::async::rdma::Backend, simpler::comm::async::ccu::Backend>;
+
+// The full list instantiates the RDMA backend, which reads on_cqe_error.
+struct IdleRdmaEnv {
+    simpler::comm::async::rdma::NoErrorHook on_cqe_error;
+};
+
+struct RetireProbe {
+    int calls{0};
+};
+
+struct ProbeBackend {
+    static constexpr CompletionType kType = CompletionType::COUNTER;
+
+    template <typename Io, typename Env>
+    static CompletionPollResult poll(const CompletionToken &, Io &, Env &) {
+        return simpler::comm::async::poll_pending();
+    }
+
+    template <typename Env>
+    static void retire(const CompletionToken &, Env &env) {
+        ++env.calls;
+    }
+};
 
 struct FakeIo {
     std::vector<std::pair<uint64_t, uint64_t>> words;
@@ -414,7 +444,10 @@ TEST(AsyncProtocol, UrmaAndRdmaRejectAnUnusableToken) {
     EXPECT_EQ(simpler::comm::async::rdma::poll(bad, io).state, CompletionPollState::FAILED);
     CompletionToken unknown;
     unknown.completion_type = 99;
-    EXPECT_EQ(simpler::comm::async::poll_completion(unknown, io).state, CompletionPollState::FAILED);
+    IdleRdmaEnv env;
+    const auto unknown_result = simpler::comm::async::poll_in(AllBackends{}, unknown, io, env);
+    EXPECT_EQ(unknown_result.state, CompletionPollState::FAILED);
+    EXPECT_EQ(unknown_result.error_code, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
 }
 
 TEST(AsyncProtocol, RdmaReportsTheFailingCqeBeforeTheTailMoves) {
@@ -472,8 +505,13 @@ TEST(AsyncProtocol, RdmaReportsTheFailingCqeBeforeTheTailMoves) {
     Capture capture;
     capture.io = &io;
 
+    struct CaptureEnv {
+        std::reference_wrapper<Capture> on_cqe_error;
+    };
+    CaptureEnv hook{std::ref(capture)};
+
     const auto token = simpler::comm::async::rdma::event_token(1u, kWorkspace);
-    const auto result = simpler::comm::async::poll_completion(token, io, std::ref(capture));
+    const auto result = simpler::comm::async::poll_in(AllBackends{}, token, io, hook);
     EXPECT_EQ(result.state, CompletionPollState::FAILED);
     EXPECT_EQ(result.error_code, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
     EXPECT_EQ(capture.calls, 1);
@@ -593,6 +631,32 @@ TEST(AsyncProtocol, RdmaSubmitRegistersTheEventHandle) {
     EXPECT_EQ(writer.fail_count, 1);
     EXPECT_EQ(writer.publish_count, 1);
     EXPECT_EQ(writer.tokens.size(), 1u);
+}
+
+TEST(AsyncProtocol, DispatchRejectsATypeOutsideTheList) {
+    using CounterOnly = BackendList<simpler::comm::async::counter::Backend>;
+    FakeIo io;
+    io.write(0x80, 4);
+    const auto token = simpler::comm::async::sdma::post_done_token(0x80, 4);
+    NoPollEnv env;
+    const auto result = simpler::comm::async::poll_in(CounterOnly{}, token, io, env);
+    EXPECT_EQ(result.state, CompletionPollState::FAILED);
+    EXPECT_EQ(result.error_code, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
+    EXPECT_EQ(io.load_u64(0x80), 4u);
+}
+
+TEST(AsyncProtocol, RetireLeavesAnUnlistedTypeUntouched) {
+    using ProbeList = BackendList<ProbeBackend>;
+    RetireProbe env;
+    CompletionToken unknown;
+    unknown.completion_type = static_cast<int32_t>(CompletionType::SDMA_EVENT_RECORD);
+    simpler::comm::async::retire_in(ProbeList{}, unknown, env);
+    EXPECT_EQ(env.calls, 0);
+
+    CompletionToken known;
+    known.completion_type = static_cast<int32_t>(CompletionType::COUNTER);
+    simpler::comm::async::retire_in(ProbeList{}, known, env);
+    EXPECT_EQ(env.calls, 1);
 }
 
 TEST(AsyncProtocol, LegacyBraceInitializationStillSetsTheEngineSlot) {

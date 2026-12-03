@@ -40,7 +40,7 @@
 #include "host_build_graph/completion_types.h"
 #include "host_build_graph/completion_token.h"
 #include "platform_comm/ccu/ccu_native_abi.h"
-#include "platform_comm/async/completion.h"
+#include "platform_comm/async/arch_backends.h"
 #include "scheduler/gm.h"
 
 /** A CCU event sample, ordered against the clear that may follow it. */
@@ -118,10 +118,10 @@ struct PercounterIo {
 
 /** One sample of one condition; the caller re-reads a pending one later. */
 static inline __aicore__ CompletionPollResult percounter_poll_valid_completion(const CompletionToken &token) {
-    if (token.completion_type != COMPLETION_TYPE_COUNTER &&
-        token.completion_type != COMPLETION_TYPE_SDMA_EVENT_RECORD && token.completion_type != COMPLETION_TYPE_CCU) {
-        return {CompletionPollState::FAILED, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID};
-    }
+    using HbgBackends = simpler::comm::async::BackendList<
+        simpler::comm::async::counter::Backend, simpler::comm::async::sdma::Backend,
+        simpler::comm::async::ccu::Backend>;
     PercounterIo io;
-    return simpler::comm::async::poll_completion(token, io);
+    simpler::comm::async::NoPollEnv env;
+    return simpler::comm::async::poll_in(HbgBackends{}, token, io, env);
 }

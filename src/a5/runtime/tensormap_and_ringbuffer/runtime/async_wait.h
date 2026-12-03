@@ -17,12 +17,10 @@
 
 #include "aicpu/platform_regs.h"
 #include "backend/rdma/rdma_completion_scheduler.h"
-#include "backend/sdma/sdma_completion_scheduler.h"
-#include "backend/urma/urma_completion_scheduler.h"
 #include "intrinsic.h"
 #include "aicore_completion_mailbox.h"
 #include "completion_token.h"
-#include "platform_comm/async/completion.h"
+#include "platform_comm/async/arch_backends.h"
 #include "platform_comm/async/io.h"
 #include "runtime_types.h"
 #include "common/unified_log.h"
@@ -51,6 +49,10 @@ struct CompletionCondition {
     void retire();
 };
 
+struct TmrPollEnv {
+    pto2::rdma_backend::LogFailedCqe on_cqe_error;
+};
+
 inline CompletionPollResult CompletionCondition::test() const {
     if (satisfied) {
         return {CompletionPollState::READY, SIMPLER_ERROR_NONE};
@@ -65,7 +67,7 @@ inline CompletionPollResult CompletionCondition::test() const {
     token.engine = static_cast<uint32_t>(engine);
     token.completion_type = completion_type;
     token.backend_cookie = backend_cookie;
-    const auto result = simpler::comm::async::poll_completion(token, io, pto2::rdma_backend::LogFailedCqe{});
+    const auto result = simpler::comm::async::poll_completion(token, io, TmrPollEnv{});
     if (result.state == CompletionPollState::FAILED) {
         LOG_ERROR(
             "async completion failed: type=%d engine=%u addr=0x%llx cookie=%llu expected=%u error=%d", completion_type,
@@ -78,21 +80,13 @@ inline CompletionPollResult CompletionCondition::test() const {
 
 inline void CompletionCondition::retire() {
     if (retired) return;
-    switch (completion_type) {
-    case COMPLETION_TYPE_SDMA_EVENT_RECORD:
-        retire_sdma_post_done_record(addr, backend_cookie);
-        break;
-    case COMPLETION_TYPE_URMA_EVENT_HANDLE:
-        pto2::urma_backend::retire_urma_event_handle(addr, backend_cookie);
-        break;
-    case COMPLETION_TYPE_RDMA_EVENT_HANDLE:
-        pto2::rdma_backend::retire_rdma_event_handle(addr, backend_cookie);
-        break;
-    case COMPLETION_TYPE_COUNTER:
-    case COMPLETION_TYPE_CCU:
-    default:
-        break;
-    }
+    simpler::comm::async::CompletionToken token;
+    token.addr = addr;
+    token.expected_value = expected_value;
+    token.engine = static_cast<uint32_t>(engine);
+    token.completion_type = completion_type;
+    token.backend_cookie = backend_cookie;
+    simpler::comm::async::retire_completion(token);
     retired = true;
 }
 

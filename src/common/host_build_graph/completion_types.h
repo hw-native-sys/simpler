@@ -13,6 +13,8 @@
 
 #include <stdint.h>
 
+#include "platform_comm/async/types.h"
+
 inline constexpr int32_t MAX_COMPLETIONS_PER_TASK = 64;
 
 #define COMPLETION_ENGINE_SDMA 0u
@@ -35,3 +37,15 @@ struct DeferredCompletionEntry {
 };
 
 static_assert(sizeof(DeferredCompletionEntry) == 32, "DeferredCompletionEntry layout drift");
+
+static_assert(
+    COMPLETION_TYPE_COUNTER == static_cast<int32_t>(simpler::comm::async::CompletionType::COUNTER),
+    "completion type drift"
+);
+static_assert(
+    COMPLETION_TYPE_SDMA_EVENT_RECORD == static_cast<int32_t>(simpler::comm::async::CompletionType::SDMA_EVENT_RECORD),
+    "completion type drift"
+);
+static_assert(
+    COMPLETION_TYPE_CCU == static_cast<int32_t>(simpler::comm::async::CompletionType::CCU), "completion type drift"
+);

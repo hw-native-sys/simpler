@@ -405,6 +405,4 @@ struct LogFailedCqe {
     }
 };
 
-inline void retire_rdma_event_handle(uint64_t /*event_handle*/, uint64_t /*workspace_addr*/) {}
-
 }  // namespace pto2::rdma_backend

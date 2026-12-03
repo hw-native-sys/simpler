@@ -48,7 +48,4 @@ inline void store_device_u32(uint64_t addr, uint32_t value) {
 #endif
 }
 
-// Only the AICPU consumer publishes tails; accepted AIV posts never enter ISA's CQ drain.
-inline void retire_urma_event_handle(uint64_t /*event_handle*/, uint64_t /*workspace_addr*/) {}
-
 }  // namespace pto2::urma_backend

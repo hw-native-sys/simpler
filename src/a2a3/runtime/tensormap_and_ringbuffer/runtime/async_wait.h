@@ -17,12 +17,12 @@
 #include <cstdint>
 
 #include "aicpu/platform_regs.h"
-#include "backend/sdma/sdma_completion_scheduler.h"
 #include "backend/rdma/rdma_completion_scheduler.h"
 #include "intrinsic.h"
 #include "aicore_completion_mailbox.h"
 #include "completion_token.h"
-#include "platform_comm/async/completion.h"
+#include "platform_comm/async/arch_backends.h"
+#include "platform_comm/async/io.h"
 #include "runtime_types.h"
 
 struct SchedulerState;
@@ -75,12 +75,6 @@ inline CompletionPollResult CompletionCondition::test() const {
         return {CompletionPollState::READY, SIMPLER_ERROR_NONE};
     }
     if (completion_type == COMPLETION_TYPE_RDMA_IN_DIE_EVENT_HANDLE) return rdma_in_die_poll_op(*this);
-    // Only counter and SDMA records go through the shared dispatcher. Reject
-    // any other type: it would reach a backend this runtime never posts to,
-    // and rdma::poll reports a zero handle as READY.
-    if (completion_type != COMPLETION_TYPE_COUNTER && completion_type != COMPLETION_TYPE_SDMA_EVENT_RECORD) {
-        return {CompletionPollState::FAILED, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID};
-    }
     if (completion_type == COMPLETION_TYPE_COUNTER && counter_addr == nullptr) {
         return {CompletionPollState::FAILED, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID};
     }
@@ -102,10 +96,16 @@ inline CompletionPollResult CompletionCondition::test() const {
 
 inline void CompletionCondition::retire() {
     if (retired) return;
-    if (completion_type == COMPLETION_TYPE_SDMA_EVENT_RECORD) {
-        retire_sdma_post_done_record(addr, backend_cookie);
-    } else if (completion_type == COMPLETION_TYPE_RDMA_IN_DIE_EVENT_HANDLE) {
+    if (completion_type == COMPLETION_TYPE_RDMA_IN_DIE_EVENT_HANDLE) {
         simpler::rdma::retire_rdma_in_die_event(rdma_cursor);
+    } else {
+        simpler::comm::async::CompletionToken token;
+        token.addr = addr;
+        token.expected_value = expected_value;
+        token.engine = static_cast<uint32_t>(engine);
+        token.completion_type = completion_type;
+        token.backend_cookie = backend_cookie;
+        simpler::comm::async::retire_completion(token);
     }
     retired = true;
 }
