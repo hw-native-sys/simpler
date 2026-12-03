@@ -14,15 +14,36 @@ state is initialized at the device boundary that excludes its previous writers.
 There is no separate Host-submitted reset task or new AICore launch ABI.
 
 Onboard Program and Kernel deliver the runtime descriptor and initial image in
-the AICPU launch. AICPU resolves both sections from checked offsets in the RTS-delivered packet. The entry gate
-initializes the writable state before schedulers start consuming the image.
+the AICPU launch. AICPU resolves both sections from checked offsets in the RTS-delivered packet. Native admission and image restoration
+initialize the writable state before schedulers start consuming the image.
 Caller-stream ordering also applies to prerequisite copies such as the A5
 scheduler state. A recorded model can run repeatedly or be destroyed before
 its first execution.
 
-The AICPU entry restores the complete prepared HBG image from the RTS packet to the shared writable arena.
-Scheduler pointers use addresses in that arena, and the packet carries zero image references.
-Each replay starts from the snapshot recorded for that launch.
+On A2/A3, the AICPU entry restores the runtime and shared headers and binds the
+initial task table directly to the RTS snapshot. During attachment, AICPU
+initializes writable task slots and progress bytes from the used records in
+disjoint AICPU thread partitions. An acquire/release arrival barrier publishes
+every partition before any thread classifies tasks or inspects dependencies.
+Tensor, scalar and fanin offsets resolve relative to their original read-only
+record. The writable arena contains task slots and completion bytes rather than
+a second copy of the immutable argument pools. Source cache maintenance covers the complete RTS image before consumers read it.
+On A2/A3, image packets below 256 KiB retain serial restoration in the native
+initializer. Larger packets use a validated, published image view. After
+successful affinity admission, effective participants maintain disjoint whole
+cache-line ranges, each completing its maintenance before an acquire/release
+arrival. The last logical participant waits for every range, restores the mutable
+prefix and patches references, then publishes image readiness. Other callbacks
+remain excluded from image consumption. A reference repair failure is returned
+to every participant; the repair owner cancels AICore startup before contributing
+native completion. Header/admission rejection retains the gate's callback-zero
+cancellation owner. These rendezvous are per invocation, and reuse requires all
+previous native callbacks to have retired.
+
+A5 restores the complete prepared HBG image to the shared writable arena and
+carries zero image references. Each replay on either platform starts from the
+snapshot recorded for that launch. RTS storage must remain valid through all
+AICPU and AICore consumers; captured models retain it for subsequent replays.
 
 | Region | Preserved information | Per-execution state |
 | ------ | --------------------- | ------------------- |
@@ -55,8 +76,11 @@ publishes after its own runtime work and local cleanup.
 For A3 and A5 legacy HBG, device runtime attachment restores shared-header and
 task progress before classification and dispatch. Queue slots and the AICore
 mailbox use their own initializers; zeroing raw memory is not a substitute.
-`SharedMemoryHeader::reset_execution_state` and the task/payload reset methods
-preserve prepared arguments while clearing mutable progress and scheduler errors.
+The task/payload reset methods preserve prepared arguments while clearing
+mutable progress. A3 resets scheduler errors on the boot leader and task state
+in disjoint thread partitions; all participants reach the reset and classification
+barriers even when attachment fails. A5 uses
+`SharedMemoryHeader::reset_execution_state` for its serial reset.
 
 A5 resident HBG has a different startup path. Before READY, Core can read stable
 configuration but must not consume a previous invocation's mutable error as its
@@ -122,3 +146,24 @@ CPU controls in both do not qualify A5 replay hardware. Host construction
 statistics are not per-replay measurements. DFX recording, concurrent-model
 execution and in-place parameter updates are not provided by this restoration
 mechanism.
+
+## Host packet storage
+
+For onboard A3 image references, staging reserves the complete launch packet
+using the staged Graph section length, descriptor layout, image length and
+reference count. The runtime compacts directly into its aligned image range.
+Successful metadata staging seals the owned image; no caller may rewrite its
+const prepared source before submission. A later prepare reacquires writable
+staging. Ordinary caller-owned metadata is still snapshotted by copying.
+Publication fills the prefix, descriptor, binding and reference table and keeps
+the allocation alive in `KernelArgsHelper` until the run view is released.
+Neither execution entry signature nor the RTS packet layout changes.
+
+The internal HostApi staging request carries the actual reference count. A5,
+WSE and simulator paths retain their ordinary staging behavior when it is zero.
+If the final layout does not match the reserved layout, publication constructs
+an ordinary packet and copies the image. An allocation retained by prepared
+resources or a launch helper is detached on the next staging acquire, including
+same-capacity reuse. Releasing metadata does not release an in-flight packet.
+This Host optimization does not remove RTS delivery, source cache maintenance,
+or initialization of writable Device state.

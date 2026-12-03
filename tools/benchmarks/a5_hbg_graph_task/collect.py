@@ -170,7 +170,7 @@ class ManifestCaseCheck:
         ]
         if len(items) != 1:
             raise pytest.UsageError("manifest must select exactly one scene test")
-        selected = items[0].instance._matching_cases("a5", SimpleNamespace(config=session.config))
+        selected = items[0].instance._matching_cases("a5", SimpleNamespace(config=session.config, node=items[0]))
         if len(selected) != 1 or selected[0]["name"] != expected["case"]:
             raise pytest.UsageError("manifest must select exactly one matching case")
         for field in ("params", "config"):

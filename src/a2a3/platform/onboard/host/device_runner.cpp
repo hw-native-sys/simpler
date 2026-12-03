@@ -28,7 +28,6 @@
 #include <algorithm>
 #include <chrono>
 #include <cstddef>
-#include <iostream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -51,6 +50,7 @@
 #include "utils/elf_build_id.h"
 #include "host/dfx_run_config.h"
 #include "host/host_graph_runs.h"
+#include "common/hbg_thread_plan.h"
 #include "host/host_regs.h"  // Register address retrieval
 #include "host/raii_scope_guard.h"
 #include "host/run_boundary.h"
@@ -454,11 +454,24 @@ int DeviceRunner::prepare_execution(
             return PTO_RUNTIME_ERR_INTERNAL;
         }
         const auto &user_cpus = aicpu_topology_;
-        int resolved_aicpu = resolve_aicpu_thread_num(
-            runtime.get_aicpu_thread_num(), static_cast<int>(user_cpus.size()), PLATFORM_DEFAULT_AICPU_THREAD_NUM
-        );
-        if (resolved_aicpu < 0) return PTO_RUNTIME_ERR_INTERNAL;
-        if (!simpler::a2a3::compute_allowed_cpus(user_cpus, resolved_aicpu, allowed)) {
+        const bool has_graphs = runtime.has_graph_definitions();
+        const int usable = static_cast<int>(user_cpus.size());
+        const auto plan =
+            has_graphs ?
+                simpler::a2a3::HbgThreadPlan::resolve(config.aicpu_thread_num, usable, true) :
+                simpler::a2a3::HbgThreadPlan{
+                    resolve_aicpu_thread_num(runtime.get_aicpu_thread_num(), usable, PLATFORM_DEFAULT_AICPU_THREAD_NUM),
+                    false
+                };
+        const int resolved_aicpu = plan.valid() ? plan.active_count : -1;
+        if (resolved_aicpu < 0) {
+            LOG_ERROR(
+                "A2A3 cannot fit active threads: requested=%d usable=%zu graph=%d (Graph auto=5, minimum=3)",
+                config.aicpu_thread_num, user_cpus.size(), has_graphs
+            );
+            return PTO_RUNTIME_ERR_INTERNAL;
+        }
+        if (!simpler::a2a3::compute_allowed_cpus(user_cpus, resolved_aicpu, allowed, plan.colocated_count())) {
             LOG_ERROR(
                 "A2A3 AICPU topology has %zu user cpus, cannot fit %d active threads", user_cpus.size(), resolved_aicpu
             );
@@ -532,7 +545,8 @@ int DeviceRunner::poll_execution(const ActiveExecution &active) {
     // result. Completion uses the run's bound handles, including the no-boundary
     // fallback inside poll_run_fence. A second run may have submitted on the
     // same pair; the named owner's result belongs only to this run.
-    return run_streams_.poll(&prepared, [this, &prepared](void *, void *) {
+    if (prepared.stream_owner == nullptr) return SIMPLER_NATIVE_RUN_POLL_ERROR;
+    return prepared.stream_owner->poll(&prepared, [this, &prepared](void *, void *) {
         return poll_run_fence(prepared);
     });
 }
@@ -554,7 +568,7 @@ int DeviceRunner::retire_completed_execution(ActiveExecution &active) {
     emit_device_dep_gen_graph(prepared.dfx, prepared.identity.run_epoch, true, false);
     print_handshake_results(prepared.kernel_args, prepared.num_aicore);
     prepared.aicore_retirement_attempted = true;
-    const int retire_rc = retire_run_aicore_stream(&prepared, RunStreamPair::CompletionStatus::Complete);
+    const int retire_rc = retire_run_aicore_stream(prepared, RunStreamPair::CompletionStatus::Complete);
     if (retire_rc != 0) return SIMPLER_NATIVE_RUN_POLL_ERROR;
     cleanup_execution(prepared, true);
     return SIMPLER_NATIVE_RUN_POLL_COMPLETE;
@@ -597,7 +611,7 @@ DrainOutcome DeviceRunner::drain_execution(ActiveExecution &active) {
     // stale. Publish retirement so cleanup does not replace it with an
     // unproven state after the device result has already been established.
     prepared.aicore_retirement_attempted = true;
-    rc = retire_run_aicore_stream(&prepared, RunStreamPair::CompletionStatus::Complete);
+    rc = retire_run_aicore_stream(prepared, RunStreamPair::CompletionStatus::Complete);
     if (rc != 0) return DrainOutcome::device_error(rc, prepared.physical_complete);
 
     // Reads device memory, so it must precede KernelArgs/runtime cleanup. Sized
@@ -648,7 +662,7 @@ void DeviceRunner::cleanup_execution(PreparedExecution &prepared, bool retire_ai
     prepared.kernel_args.args.pmu_reg_addrs = 0;
     if (retire_aicore && !abandon && !prepared.aicore_retirement_attempted) {
         prepared.aicore_retirement_attempted = true;
-        (void)retire_run_aicore_stream(&prepared, RunStreamPair::CompletionStatus::Unproven);
+        (void)retire_run_aicore_stream(prepared, RunStreamPair::CompletionStatus::Unproven);
     }
     // The fence's arming, not its events: the slot keeps those for its next
     // run. A fatal teardown has already invalidated the whole device
@@ -693,7 +707,7 @@ int DeviceRunner::create_run_stream(void **out) {
 }
 
 int DeviceRunner::ensure_run_streams() {
-    int rc = run_streams_.ensure();
+    int rc = run_streams_.shared_pair().ensure();
     if (rc != 0) {
         LOG_ERROR("ensure_run_streams failed: %d", rc);
         ACL_LOG_ERROR_DETAIL(rc);
@@ -729,8 +743,11 @@ int DeviceRunner::ensure_aicore_reg_table(AicoreRegKind kind) {
     return 0;
 }
 
-int DeviceRunner::retire_run_aicore_stream(const void *owner, RunStreamPair::CompletionStatus completion_status) {
-    int rc = run_streams_.retire(completion_status, owner);
+int DeviceRunner::retire_run_aicore_stream(
+    const PreparedExecution &owner, RunStreamPair::CompletionStatus completion_status
+) {
+    if (owner.stream_owner == nullptr) return 0;
+    int rc = owner.stream_owner->retire(completion_status, &owner);
     if (rc != 0) {
         LOG_ERROR("rtStreamDestroy (run AICore stream) failed: %d, the handle is retained for teardown", rc);
     }
@@ -774,14 +791,24 @@ LaunchTransactionResult DeviceRunner::launch_run(PreparedExecution &prepared, La
     // Kernel preparation binds its borrowed streams before capture. Program
     // selects its pair here under the execution claim, preserving earlier
     // generations until their observation owners have released them.
-    if (!prepared.streams.ready() && ensure_run_streams() != 0) {
-        return LaunchTransactionResult{};
-    }
-    if (!prepared.streams.ready())
+    if (!prepared.streams.ready()) {
+        const bool exclusive =
+            prepared.joinable_boundary && prepared.caller_stream == nullptr && !execution_mode_latch().is_kernel();
+        if (exclusive) {
+            const int rc = run_streams_.acquire_exclusive(prepared.stream_owner, prepared.stream_lifetime);
+            if (rc != 0) return LaunchTransactionResult{rc, LaunchProgress::NotStarted, LaunchReceipt{}};
+        } else {
+            const int rc = ensure_run_streams();
+            if (rc != 0) return LaunchTransactionResult{rc, LaunchProgress::NotStarted, LaunchReceipt{}};
+            prepared.stream_owner = &run_streams_.shared_pair();
+        }
         prepared.streams = {
-            static_cast<rtStream_t>(run_streams_.aicpu()), static_cast<rtStream_t>(run_streams_.aicore())
+            static_cast<rtStream_t>(prepared.stream_owner->aicpu()),
+            static_cast<rtStream_t>(prepared.stream_owner->aicore())
         };
-    if (!prepared.stream_lifetime) prepared.stream_lifetime = run_streams_.retain_aicore();
+    }
+    if (prepared.stream_owner == nullptr) prepared.stream_owner = &run_streams_.shared_pair();
+    if (!prepared.stream_lifetime) prepared.stream_lifetime = prepared.stream_owner->retain_aicore();
     if (prepared.caller_stream != nullptr) prepared.streams.aicpu = prepared.caller_stream;
     const auto &streams = prepared.streams;
     if (prepared.caller_stream != nullptr && !execution_mode_latch_.is_kernel()) {
@@ -882,7 +909,7 @@ LaunchTransactionResult DeviceRunner::launch_run(PreparedExecution &prepared, La
             // the arming block: everything the block covers is rollback-free.
             int rc = prepared.caller_owns_submission ?
                          0 :
-                         run_streams_.mark_submitted(
+                         prepared.stream_owner->mark_submitted(
                              &prepared, prepared.streams.aicore,
                              execution_mode_latch().is_kernel() ? prepared.streams.aicpu : nullptr
                          );
@@ -1982,9 +2009,9 @@ int RunRetentionProbePeer::retire_predecessor_ownership(DeviceRunnerBase &runner
     // for the same reason: it keeps this run's later cleanup from replacing a
     // proven Complete retirement with an Unproven one.
     prepared.aicore_retirement_attempted = true;
-    // Complete keeps the AICore stream, so the successor's `ensure()` reuses the
-    // pair instead of replacing a stream this run has proven it is done with.
-    return self.retire_run_aicore_stream(&prepared, RunStreamPair::CompletionStatus::Complete);
+    // This shared-path fixture keeps the AICore stream on Complete, so the
+    // successor's `ensure()` can reuse it even before semantic observation.
+    return self.retire_run_aicore_stream(prepared, RunStreamPair::CompletionStatus::Complete);
 }
 
 void RunRetentionProbePeer::adopt_drain_ownership(DeviceRunnerBase &, const PreparedExecution &) {

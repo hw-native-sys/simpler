@@ -182,8 +182,14 @@ struct HostApiOps {
     // uninitialized with no meaning carried between binds. `addr_out` receives a
     // pointer aligned to `alignment` (a power of two) with at least `bytes`
     // behind it. Returns 0 on success.
+    // A nonzero image_reference_count describes an inline RTS image. Platforms
+    // may reserve its final packet around the returned image; callers write only
+    // the requested bytes. After stage_launch_metadata succeeds, these bytes are
+    // sealed: writers must reacquire staging for another preparation. Simulation
+    // and raw-image transports retain plain staging.
     int (*acquire_run_image_staging)(
-        void *runner_ctx, uint32_t pipeline_slot, size_t bytes, size_t alignment, void **addr_out
+        void *runner_ctx, uint32_t pipeline_slot, size_t bytes, size_t alignment, void **addr_out,
+        size_t image_reference_count
     );
     // Commit the three pooled regions (GM heap, runtime shared memory, and
     // prebuilt runtime arena) into the bank each one selects, as independent
@@ -289,7 +295,9 @@ struct HostApiOps {
     // Optional: only automatic onboard admission can park a managed commit.
     std::shared_ptr<void> (*get_prepare_plan)(void *runner_ctx, uint32_t pipeline_slot);
     void (*set_prepare_plan)(void *runner_ctx, uint32_t pipeline_slot, uint64_t run_epoch, std::shared_ptr<void> plan);
-    // Replaces this slot's pending launch metadata with owned byte snapshots.
+    // Replaces this slot's pending launch metadata with owned immutable values.
+    // Ordinary caller buffers are copied. A platform-owned final-packet image
+    // acquired above may instead transfer shared ownership and is then sealed.
     // An empty batch clears a previous unpublished batch. No device work is
     // submitted here; the onboard launch owns publication and source lifetime.
     int (*stage_launch_metadata)(
@@ -467,12 +475,15 @@ public:
         }
         return ops_->acquire_sm_mirror(runner_ctx_, pipeline_slot_, bytes, alignment, addr_out);
     }
-    int acquire_run_image_staging(size_t bytes, size_t alignment, void **addr_out) const {
+    int
+    acquire_run_image_staging(size_t bytes, size_t alignment, void **addr_out, size_t image_reference_count = 0) const {
         if (ops_->acquire_run_image_staging == nullptr) {
             if (addr_out != nullptr) *addr_out = nullptr;
             return -1;
         }
-        return ops_->acquire_run_image_staging(runner_ctx_, pipeline_slot_, bytes, alignment, addr_out);
+        return ops_->acquire_run_image_staging(
+            runner_ctx_, pipeline_slot_, bytes, alignment, addr_out, image_reference_count
+        );
     }
     int setup_static_arena(size_t gm_heap_size, size_t gm_sm_size, size_t runtime_arena_size) const {
         return ops_->setup_static_arena(

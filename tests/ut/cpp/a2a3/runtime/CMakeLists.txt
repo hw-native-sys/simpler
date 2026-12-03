@@ -37,6 +37,7 @@ target_include_directories(test_a2a3_hbg_scheduler_retirement PRIVATE
 target_sources(test_a2a3_hbg_scheduler_retirement PRIVATE
     ${HBG_COMMON_SHARED_DIR}/runtime.cpp
     ${HBG_RUNTIME_DIR}/scheduler/scheduler_dispatch.cpp
+    ${HBG_RUNTIME_DIR}/scheduler/graph_materializer.cpp
     ${HBG_RUNTIME_DIR}/scheduler/scheduler_completion.cpp
     ${SIMPLER_SRC}/common/host_build_graph/device/graph_execution.cpp
     ${SIMPLER_SRC}/common/platform/shared/aicpu/device_phase_aicpu.cpp

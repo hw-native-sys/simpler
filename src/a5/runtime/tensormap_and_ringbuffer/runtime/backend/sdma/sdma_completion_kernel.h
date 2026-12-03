@@ -18,6 +18,7 @@
 
 #include "async_kernel_api.h"
 #include "aicore_completion_mailbox_types.h"
+#include "platform_comm/async/backends/sdma/submit.h"
 #include "runtime_status.h"
 
 #ifndef __aicore__
@@ -75,43 +76,11 @@ inline __aicore__ SdmaRequestDescriptor<DstTensor, SrcTensor, ScratchTileT> Sdma
 
 namespace pto2::detail {
 
-inline __aicore__ void
-register_sdma_post_done_record(AsyncCtx &ctx, volatile __gm__ void *record_addr, uint64_t post_id) {
-    CompletionToken token{
-        reinterpret_cast<uint64_t>(record_addr), 0, COMPLETION_ENGINE_SDMA, COMPLETION_TYPE_SDMA_EVENT_RECORD, post_id
-    };
-    (void)register_completion_condition(ctx, token);
-}
-
+// Non-deferred SDMA posts wait in the kernel. Deferred posts use the common submit.
 template <typename PtoAsyncEvent, typename PtoAsyncSession>
-inline __aicore__ void
-register_pto_async_event(AsyncCtx &ctx, const PtoAsyncEvent &event, const PtoAsyncSession &session) {
+inline __aicore__ void wait_posted_event(AsyncCtx &ctx, const PtoAsyncEvent &event, const PtoAsyncSession &session) {
     if (!ctx.task_token.is_valid() || ctx.completion_count == nullptr || ctx.completion_entries == nullptr) {
         (void)event.Wait(session);
-        return;
-    }
-    if (event.handle == 0) {
-        return;
-    }
-
-    const uint32_t engine = static_cast<uint32_t>(event.engine);
-    if (engine != static_cast<uint32_t>(::pto::comm::DmaEngine::SDMA)) {
-        defer_error(ctx, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
-        return;
-    }
-
-    uint64_t post_id = 0;
-    uint32_t queue_num = 0;
-    __gm__ uint8_t *post_done_base = session.rt.sdma.postDoneBase;
-    if (!::pto::comm::sdma::detail::DecodeSdmaEventHandle(event.handle, post_id, queue_num) ||
-        post_done_base == nullptr) {
-        defer_error(ctx, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
-        return;
-    }
-    for (uint32_t queue_id = 0; queue_id < queue_num; ++queue_id) {
-        register_sdma_post_done_record(
-            ctx, ::pto::comm::sdma::detail::GetPostDoneRecordAddr(post_done_base, queue_id), post_id
-        );
     }
 }
 
@@ -124,19 +93,33 @@ register_pto_async_event(AsyncCtx &ctx, const PtoAsyncEvent &event, const PtoAsy
 template <typename DstTensor, typename SrcTensor, typename ScratchTileT>
 inline __aicore__ bool
 send_request_entry(AsyncCtx &ctx, SdmaRequestDescriptor<DstTensor, SrcTensor, ScratchTileT> desc) {
-    pto::comm::AsyncSession session;
-    if (!pto::comm::BuildAsyncSession(desc.scratch, desc.workspace, session, desc.sync_id)) {
-        pto2::detail::defer_error(ctx, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
-        return false;
+    if (!async_ctx_is_deferred(ctx)) {
+        pto::comm::AsyncSession session;
+        if (!pto::comm::BuildAsyncSession(desc.scratch, desc.workspace, session, desc.sync_id)) {
+            pto2::detail::defer_error(ctx, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
+            return false;
+        }
+        pto::comm::AsyncEvent event;
+        if (desc.op == SdmaOp::TGET) {
+            event = pto::comm::TGET_ASYNC(desc.dst, desc.src, session);
+        } else {
+            event = pto::comm::TPUT_ASYNC(desc.dst, desc.src, session);
+        }
+        pto2::detail::wait_posted_event(ctx, event, session);
+        pto2::detail::defer_flush(ctx);
+        return true;
     }
 
-    pto::comm::AsyncEvent event;
-    if (desc.op == SdmaOp::TGET) {
-        event = pto::comm::TGET_ASYNC(desc.dst, desc.src, session);
-    } else {
-        event = pto::comm::TPUT_ASYNC(desc.dst, desc.src, session);
-    }
-    pto2::detail::register_pto_async_event(ctx, event, session);
-    pto2::detail::defer_flush(ctx);
-    return true;
+    simpler::comm::async::SlabCompletionWriter<AsyncCtx> writer{ctx};
+    // A5 SDMA TPUT copies through the MTE fallback and returns no record, so it
+    // must not be held back by completion-slab capacity.
+    const auto request =
+        desc.op == SdmaOp::TPUT ?
+            simpler::comm::async::sdma::tput(
+                desc.dst, desc.src, desc.scratch, desc.workspace, desc.sync_id,
+                simpler::comm::async::sdma::TputCompletion::SYNCHRONOUS
+            ) :
+            simpler::comm::async::sdma::tget(desc.dst, desc.src, desc.scratch, desc.workspace, desc.sync_id);
+    const auto result = simpler::comm::async::submit_request(writer, request);
+    return !result.failed();
 }

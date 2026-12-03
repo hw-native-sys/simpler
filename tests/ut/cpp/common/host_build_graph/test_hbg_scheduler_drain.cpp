@@ -45,7 +45,7 @@ public:
         constexpr uint64_t kAttempt = 41;
         const uint64_t subtree_token = sync_start_drain_ack_subtree_token(kAttempt);
 
-        context.active_sched_threads_ = kActiveThreads;
+        context.thread_plan_ = {kActiveThreads + 1, false};
         context.completed_.store(false, std::memory_order_relaxed);
         context.drain_state_.sync_start_pending.store(1, std::memory_order_relaxed);
         context.drain_state_.drain_attempt.store(kAttempt, std::memory_order_relaxed);

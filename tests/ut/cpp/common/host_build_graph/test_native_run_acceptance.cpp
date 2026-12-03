@@ -138,6 +138,24 @@ TEST(NativeRunAcceptanceTest, BlockingObserverDeliversPeerCancellationBeforeDrai
     EXPECT_EQ(runner.requests, 1);
 }
 
+TEST(NativeRunAcceptanceTest, CooperativePeerCancellationDoesNotBlockOrProveRetirementOnTimeout) {
+    CancelRunner runner;
+    int32_t request = 1;
+    NativeRunContext<CancelRunner> context(&runner, CallConfig{}, 0, make_descriptor(nullptr), nullptr);
+    context.active_execution = std::make_unique<CancelRunner::ActiveExecution>();
+    context.peer_cancel_request = &request;
+    runner.poll = [] {
+        return SIMPLER_NATIVE_RUN_POLL_NOT_READY;
+    };
+    EXPECT_FALSE(context.progress_peer_cancel_observation().has_value());
+    EXPECT_EQ(runner.requests, 1);
+    runner.timeout_ms = 0;
+    EXPECT_EQ(context.progress_peer_cancel_observation(), std::optional<int>(SIMPLER_NATIVE_RUN_WAIT_INCOMPLETE));
+    EXPECT_EQ(runner.drains, 0);
+    EXPECT_FALSE(context.physical_complete);
+    EXPECT_EQ(runner.requests, 1);
+}
+
 TEST(NativeRunAcceptanceTest, UndeliveredCancellationAndExpiredWaitDoNotProveRetirement) {
     for (bool transfer_failure : {false, true}) {
         CancelRunner runner;

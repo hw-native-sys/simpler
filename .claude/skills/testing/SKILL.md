@@ -18,6 +18,10 @@ run.
 
 ## Running Tests
 
+Follow the [shared submission rules](../../rules/running-onboard.md#required-before-submission)
+before submitting through `task-submit`. Collect and build tests outside the
+device allocation, then submit one hardware test case per task.
+
 **Important**: Always read `.github/workflows/ci.yml` first for the current
 `--pto-session-timeout` values. Quarantines are marker-based, so mirror the
 a2a3 sweep with `-m "not sdma and not sdma_fault" --exclude-level 4` rather than
@@ -64,36 +68,12 @@ In CI, `pip install .` pre-builds all runtimes before tests run.
 # Python unit tests (no hardware)
 pytest tests/ut -m 'not requires_hardware and not requires_toolkit'
 
-# Python unit tests (a2a3 hardware)
-pytest tests/ut -m requires_hardware --platform a2a3
-
 # C++ unit tests (no hardware)
 cmake -B tests/ut/cpp/build -S tests/ut/cpp && cmake --build tests/ut/cpp/build
 ctest --test-dir tests/ut/cpp/build -L '^no_hardware$' --output-on-failure
 
-# C++ unit tests (a2a3 hardware)
-ctest --test-dir tests/ut/cpp/build -L "^requires_hardware_a2a3$" --output-on-failure
-
 # All simulation scene tests (extract --pto-session-timeout from ci.yml)
 pytest examples tests/st --platform a2a3sim \
-    --pto-session-timeout <timeout>
-
-# All hardware scene tests — mirror ci.yml: deselect the quarantined marker, or
-# those tests fail here and nowhere else
-pytest examples tests/st -m "not sdma and not sdma_fault" --exclude-level 4 --platform a2a3 --device <range> \
-    --pto-session-timeout <timeout>
-
-# The quarantined tests, the way CI runs them — same corpus, selected by the
-# marker, run after the sweep rather than inside it. Never a path list: that is
-# what the marker replaced.
-pytest examples tests/st -m "sdma and not sdma_fault" \
-    --platform a2a3 --device <2 devs> --pto-session-timeout <timeout>
-# Run the a2a3 fault-injection case in its own task/device.
-pytest examples tests/st -m sdma_fault \
-    --platform a2a3 --device <1 dev> --pto-session-timeout <timeout>
-
-# A5 runs the corpus below level 4, including SDMA tests, on both host architectures.
-pytest examples tests/st --exclude-level 4 --platform a5 --device <range> \
     --pto-session-timeout <timeout>
 
 # Single runtime
@@ -106,6 +86,12 @@ pytest tests/st/a2a3/host_build_graph/vector_example --platform a2a3sim --manual
 python tests/st/a2a3/host_build_graph/vector_example/test_vector_example.py \
     -p a2a3sim --manual include
 ```
+
+For hardware, collect matching cases with the CI filters above and
+`pytest --collect-only` outside the queue. Submit each selected pytest node
+ID in a separate allocation. Select each hardware C++ case by its exact
+CTest name with `-R '^test_name$'`. On shared hosts, run the architecture
+precheck and that case in the same allocation.
 
 ## Pre-Commit Testing Strategy
 
@@ -140,7 +126,9 @@ Guessing `a2a3` in the first case runs hardware tests against silicon nobody has
 
 ### Step 2 — Test Scope
 
-Run `git diff --name-only` (or `git diff --cached --name-only` for staged changes) and match the **first** applicable rule:
+Run `git diff --name-only` (or `git diff --cached --name-only` for staged changes) and match the **first** applicable rule.
+Use the command patterns to select the scope. For hardware, collect the
+matching cases first and submit them individually.
 
 | Changed paths | Scope | Command pattern |
 | ------------- | ----- | --------------- |
@@ -159,17 +147,15 @@ Parallelism is handled by the `#591` scheduler (`simpler_setup/parallel_schedule
 
 **Simulation (`a2a3sim`)**: `--max-parallel auto` = `min(nproc, len(--device))`. Pass `--device 0-15` for a big virtual pool; `auto` caps in-flight at the CPU count. Override with `--max-parallel N` on CPU-constrained runners.
 
-**Hardware (`a2a3`)**: `--max-parallel auto` = `len(--device)`. One in-flight subprocess per physical device — each device runs a dedicated ChipWorker (see `docs/ci.md`).
+**Hardware**: Let `task-submit` schedule independent one-case jobs. Use the
+device IDs assigned to each job.
 
 ### Step 4 — Device Detection (hardware only)
 
-When testing on `a2a3`, detect idle devices:
-
-```bash
-npu-smi info || task-submit --run "npu-smi info"
-```
-
-Pick devices whose **HBM-Usage is 0** and find the **longest consecutive sub-range** (at most 4). Pass as `--device <start>-<end>` (or `--device <id>` if only one idle device). If no idle device is found, skip hardware testing and warn.
+Inspect the queue with `task-submit --list`. Request only the number of
+devices required by the case with `--device auto --device-num N`.
+For same-card comparisons, request the previously assigned device in each
+submission.
 
 ### Decision Tree
 
@@ -188,7 +174,7 @@ git diff --name-only
        ├─ Runtime C++ changed (src/{arch}/)? ──→ pip install --no-build-isolation -e . first
        │
        └─ npu-smi found?
-            ├─ Yes → sim + hardware (idle devs, max 4)
+            ├─ Yes → sim + hardware (submit each case)
             └─ No  → sim only
 ```
 
@@ -198,7 +184,7 @@ git diff --name-only
    - Examples: `examples/{arch}/<runtime>/<name>/`
    - Device-only scene tests: `tests/st/{arch}/<runtime>/<name>/`
 2. Add `test_<name>.py` with a `@scene_test`-decorated class (see [writing scene tests](../../../docs/testing/writing-tests.md#new-scene-test) for the full template: `CALLABLE`, `CASES`, `generate_args`, `compute_golden`). End with `if __name__ == "__main__": SceneTestCase.run_module(__name__)` so the file runs standalone.
-3. Omit `CASES[*]["config"]["aicpu_thread_num"]` unless the test specifically exercises a thread-count or scheduler-topology behavior. The default automatically selects the correct count for each architecture; do not copy or pin that default. When an override is necessary, add a nearby comment explaining the test dependency. The framework rejects unknown `config` keys at import time; the accepted keys are `aicpu_thread_num`, `runtime_env`, `device_count`, and `num_sub_workers`, with `ring_task_window`, `ring_heap`, and `ring_dep_pool` under `runtime_env`. Do not set `ring_heap` on a `host_build_graph` case — that runtime commits its graph heap to the size orchestration measured and warns that the knob reached nothing.
+3. Omit `CASES[*]["config"]["aicpu_thread_num"]` unless the test specifically exercises a thread-count or scheduler-topology behavior. The default automatically selects the correct count for each architecture; do not copy or pin that default. When an override is necessary, add a nearby comment explaining the test dependency. The framework rejects unknown `config` keys at import time; the accepted keys are `aicpu_thread_num`, `runtime_env`, `device_count`, and `num_sub_workers`, with `ring_task_window`, `ring_heap`, and `ring_dep_pool` under `runtime_env`. For A2/A3 and A5 `host_build_graph` cases that exceed the default heap, follow the [per-Worker heap sizing guidance](../../../docs/testing/writing-tests.md).
 4. Add kernel source files under `kernels/aic/`, `kernels/aiv/`, and/or `kernels/orchestration/` — referenced by `CALLABLE["orchestration"]["source"]` / `CALLABLE["incores"][*]["source"]` as paths relative to the test file.
 5. Pytest auto-discovers any `test_*.py` under `examples/` and `tests/st/`; no registration needed.
 6. If a kernel waits for its siblings — a Mix task's 1C2V, or a sync_start cohort's blocks — **bound the wait by elapsed time, not by a poll count**, and write a poison value when it expires. A poll costs a different amount in the CPU-stub build than on silicon and more again when the machine is busy, so a count calibrated on a quiet box runs out beside other work and the case dies as a killed op instead of reporting its own give-up. Use the clock's matching tick rate: `1'000'000'000` ticks/s for the stub's nanosecond clock and `PLATFORM_PROF_SYS_CNT_FREQ` on device. Select the stub clock on `#ifdef PTO_CPUSTUB_HPP` — never on `#ifndef dcci`, which is unconditionally true and compiles the onboard cache maintenance away. Conversely, **do not decide co-residency from whether the wait expired**: use the `assert_cohorts_were_coresident` fixture, which judges interval intersection from the swimlane record. See [kernels that wait for siblings](../../../docs/testing/writing-tests.md#kernels-that-wait-for-siblings-mix-sync_start).

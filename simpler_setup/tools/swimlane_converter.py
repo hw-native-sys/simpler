@@ -49,14 +49,22 @@ from simpler_setup.tools import containment
 from simpler_setup.tools._runtime_dispatch import (
     CALENDAR_MODEL,
     HBG_RUNTIME,
-    LaneContext,
     WorkerLaneContext,
     get,
     normalize_task_id_int,
     resolve_runtime,
 )
 from simpler_setup.tools.hbg.calendar import scheduler_view as calendar_scheduler_view
-from simpler_setup.tools.strace_timing import host_process_lanes, parse_span_records, parse_spans, span_family
+from simpler_setup.tools.hbg.graph_scheduler import integrate_graph_scheduler
+from simpler_setup.tools.hbg.resource_view import capture_context
+from simpler_setup.tools.strace_timing import (
+    _PIPELINE_IDENTITY_FIELDS,
+    _parsed_attrs,
+    host_process_lanes,
+    parse_span_records,
+    parse_spans,
+    span_family,
+)
 
 
 def _func_id_to_letter(func_id):
@@ -515,7 +523,7 @@ def _read_clock_alignment(raw):
     return _StoredClockAlignment(record, frequency_hz)
 
 
-def _clock_alignment_record(placement):
+def _clock_alignment_record(placement, spans=()):
     """Serialize one mapping, bounding both window slack and phase-join freedom."""
     if placement.capture is None or placement.join is None:
         raise ValueError("clock alignment requires device records")
@@ -530,13 +538,29 @@ def _clock_alignment_record(placement):
     ]
     lo = math.floor(min(item.map_cycles_to_host_ns(anchor) for item in candidates))
     hi = math.ceil(max(item.map_cycles_to_host_ns(anchor) + item.slack_ns for item in candidates))
-    return {
+    record = {
         "status": "bounded",
         "device_anchor_cycles": anchor,
         "host_anchor_ns": int(round(placement.map_cycles_to_host_ns(anchor))),
         "host_anchor_min_ns": lo,
         "host_anchor_max_ns": hi,
     }
+    roots = [
+        s
+        for s in spans
+        if (s.pid, s.inv) == (placement.host.pid, placement.host.inv)
+        and s.name == containment.RUN_SPAN
+        and not s.is_device
+    ]
+    if len(roots) == 1:
+        attrs = _parsed_attrs(roots[0])
+        if all(type(attrs.get(field)) is int for field in _PIPELINE_IDENTITY_FIELDS):
+            record["host_identity"] = dict(
+                os_pid=placement.host.pid,
+                host_invocation=placement.host.inv,
+                **{field: attrs[field] for field in _PIPELINE_IDENTITY_FIELDS},
+            )
+    return record
 
 
 def _json_object_members(text, start):
@@ -693,6 +717,11 @@ def _matching_capture_host_windows(raw, spans, sidecar):
     # must be among them; logs carrying no `run_epoch` predate it, and absence
     # is not contradiction.
     epoch = _capture_run_epoch(raw)
+    if epoch is None:
+        epochs = {row[6] for row in raw.get("aicore_tasks", []) if len(row) >= 7}
+        if len(epochs) == 1:
+            observed = next(iter(epochs))
+            epoch = observed if type(observed) is int and observed > 0 else None
     if epoch is not None and windows:
         if len({window.pid for window in windows}) > 1:
             raise ValueError("candidate Host invocations span processes, and a run_epoch is per process")
@@ -727,6 +756,23 @@ def _is_host_orchestrated_capture(raw):
         or bool(raw.get("host_device_uploads"))
         or isinstance(metadata.get("host_capture"), dict)
     )
+
+
+def _select_alignment_window(raw, spans, sidecars):
+    matches = {}
+    last_error = None
+    for sidecar in [one for one in sidecars if one] or [None]:
+        try:
+            for window in _matching_capture_host_windows(raw, spans, sidecar):
+                matches[window.pid, window.inv] = window
+        except ValueError as error:
+            last_error = error
+    if not matches and last_error is not None:
+        raise last_error
+    if len(matches) != 1:
+        raise ValueError("capture does not uniquely identify a Host invocation")
+    window = next(iter(matches.values()))
+    return window
 
 
 def _prepare_capture_clock_alignment(path, host_logs=None):
@@ -764,14 +810,15 @@ def _prepare_capture_clock_alignment(path, host_logs=None):
         for log in logs:
             with log.open() as input_file:
                 spans.extend(parse_spans(input_file))
-        sidecar_path = companions / "dispatch_identity.json"
-        sidecar = json.loads(sidecar_path.read_text()) if sidecar_path.is_file() else None
-        windows = _matching_capture_host_windows(raw, spans, sidecar)
-        if len(windows) != 1:
-            raise ValueError("capture does not uniquely identify a Host invocation")
+
+        sidecars = []
+        for name in ("dispatch_identity.json", "dispatch_identity.timing.json"):
+            candidate = companions / name
+            sidecars.append(json.loads(candidate.read_text()) if candidate.is_file() else None)
+        window = _select_alignment_window(raw, spans, sidecars)
         capture = containment.capture_windows(raw)
-        placement = containment.place(windows[0], capture)
-        record = _clock_alignment_record(placement)
+        placement = containment.place(window, capture)
+        record = _clock_alignment_record(placement, spans)
     except (OSError, ValueError, KeyError, TypeError) as error:
         placement = None
         record = {"status": "unavailable", "reason": str(error)}
@@ -2450,6 +2497,7 @@ def generate_chrome_trace_json(  # noqa: PLR0912, PLR0913, PLR0915
     chip_swimlane_level=None,
     calendar_task_events=None,
     sources_by_consumer=None,
+    host_context=None,
 ):
     """Generate Chrome Trace Event Format JSON from task data.
 
@@ -2471,7 +2519,6 @@ def generate_chrome_trace_json(  # noqa: PLR0912, PLR0913, PLR0915
         chip_swimlane_level: Profiling level declared by the capture
 
     Generates processes in the trace:
-        - pid=5 "Graph Execution": one end-to-end envelope per Graph task
         - pid=1 "Host/AICPU Orchestrator": orchestrator phase bars (chip_swimlane_level >= 4)
         - pid=2 "AICPU/AICore Scheduler": scheduler record bars (chip_swimlane_level >= 3)
         - pid=3 "Scheduler View": dispatch→finish, or the calendar block lifetime view
@@ -2612,9 +2659,8 @@ def generate_chrome_trace_json(  # noqa: PLR0912, PLR0913, PLR0915
                     )
 
     # Metadata event: Process names and sort order.
-    # pid is renumbered in pipeline order (top → bottom in Perfetto):
-    #   pid=1  AICPU Orchestrator  (submits tasks — earliest)
-    #   pid=5  Graph Execution     (Scheduler-local expansion + execution)
+    # Process groups follow their numeric identifiers (top → bottom in Perfetto):
+    #   pid=1  Host CPU / AICPU Orchestrator
     #   pid=2  AICPU Scheduler     (pops ready, dispatches, completes)
     #   pid=3  Scheduler View      (AICPU-eye view of each worker's dispatch→finish)
     #   pid=4  Worker View         (physical AIC/AIV execution rows)
@@ -2649,23 +2695,6 @@ def generate_chrome_trace_json(  # noqa: PLR0912, PLR0913, PLR0915
         """
         func_id = resolve_task_func_id_from_kernel_map(task_id, deps_kernel_map)
         return _task_display_name(func_id, func_id_to_name, task_label, spmd=task_id in spmd_task_ids)
-
-    # The lane this runtime draws for itself, if it draws one. pid 5 and the tid
-    # block above 5000 are reserved here rather than in the contributor, so the
-    # numbering of the whole trace stays owned by one place.
-    events.extend(
-        runtime.contribute_events(
-            tasks,
-            scheduler_phases,
-            LaneContext(
-                pid=5,
-                tid_base=5000,
-                display=task_display,
-                with_run_epoch=_with_run_epoch,
-                task_slice_start_us=_task_slice_start_us,
-            ),
-        )
-    )
 
     events.append({"args": {"name": "Worker View"}, "cat": "__metadata", "name": "process_name", "ph": "M", "pid": 4})
     events.append({"args": {"sort_index": 4}, "cat": "__metadata", "name": "process_sort_index", "ph": "M", "pid": 4})
@@ -3028,11 +3057,10 @@ def generate_chrome_trace_json(  # noqa: PLR0912, PLR0913, PLR0915
     edges_by_pred = deps_edges or {}
 
     # AICPU Scheduler phase events (chip_swimlane_level >= 3)
+    def sched_lane_tid(thread_idx, lane=0):
+        return 30000 + thread_idx * 10 + lane
+
     if scheduler_phases:
-
-        def sched_lane_tid(thread_idx, lane=0):
-            return 30000 + thread_idx * 10 + lane
-
         # Process metadata
         producers = {stream.get("producer") for stream in (scheduler_streams or []) if stream.get("producer")}
         scheduler_process_name = "AICore Scheduler" if producers == {"aicore"} else "AICPU Scheduler"
@@ -3171,6 +3199,8 @@ def generate_chrome_trace_json(  # noqa: PLR0912, PLR0913, PLR0915
 
             for record in thread_records:
                 raw_phase = record.get("phase", "unknown")
+                if runtime_name == HBG_RUNTIME and not calendar_capture and raw_phase == "graph_prepare":
+                    continue
                 phase = runtime.canonical_sched_phase(raw_phase)
                 if phase not in sched_lane_phases:
                     continue
@@ -4107,6 +4137,21 @@ def generate_chrome_trace_json(  # noqa: PLR0912, PLR0913, PLR0915
         }
     if metadata:
         trace["metadata"] = metadata
+    if runtime_name == HBG_RUNTIME and not calendar_capture:
+        integrate_graph_scheduler(
+            trace,
+            scheduler_phases,
+            tasks,
+            tid_for_thread=sched_lane_tid,
+            worker_tid_for_task=lambda task: core_to_tid[task["core_id"]],
+            scheduler_streams=scheduler_streams,
+        )
+    if runtime_name == HBG_RUNTIME and host_context is not None:
+        metadata["host_orch"] = dict(
+            host_context.get("native_invocations") or {}, passes=host_context.get("passes", [])
+        )
+    if scheduler_model is not None:
+        metadata["scheduler_model"] = scheduler_model
     if output_path is not None:
         _atomic_json(Path(output_path), trace)
 
@@ -4151,7 +4196,7 @@ Examples:
     parser.add_argument(
         "--func-names",
         help=(
-            "Path to name_map*.json for func_id to function name mapping. "
+            "Path to name_map*.json for callable names or WSE task names. "
             "Defaults to a unique sibling name_map*.json next to the input."
         ),
     )
@@ -4298,16 +4343,19 @@ def _find_sibling_name_map(input_path, companion_dir=None):
     return None
 
 
+def _resolve_name_map_path(args, input_path):
+    if args.func_names:
+        return Path(args.func_names)
+    return None if args.kernel_config else _find_sibling_name_map(input_path)
+
+
 def _load_func_names(args, input_path):
     """Load func_id→name mapping from an explicit or sibling source.
 
     Returns:
         tuple: (func_id_to_name dict, orchestrator_name str or None)
     """
-    func_names_path = Path(args.func_names) if args.func_names else None
-    if func_names_path is None and not args.kernel_config:
-        func_names_path = _find_sibling_name_map(input_path)
-
+    func_names_path = _resolve_name_map_path(args, input_path)
     if func_names_path is not None:
         if args.verbose:
             source = "Auto-discovered" if not args.func_names else "Loading"
@@ -4525,6 +4573,16 @@ def _companion_directory(records_path):
         file=sys.stderr,
     )
     return path.parent
+
+
+def _optional_host_context(input_path, runtime_name):
+    if runtime_name != HBG_RUNTIME:
+        return None
+    try:
+        return capture_context(_companion_directory(input_path))
+    except (OSError, UnicodeError, ValueError) as error:
+        print(f"Warning: optional Host context unavailable for {input_path}: {error}", file=sys.stderr)
+        return None
 
 
 _RANK_PID_STRIDE = 100
@@ -5808,12 +5866,14 @@ def _generate_l3_trace(args, root):  # noqa: PLR0912
         placement = placements[rank]
         raw = raw_inputs[rank]
         if _is_host_orchestrated_capture(raw):
-            record = _clock_alignment_record(placement)
+            record = _clock_alignment_record(placement, host_spans)
             try:
                 _write_clock_alignment_record(records_path, raw, record)
             except (OSError, ValueError) as error:
                 print(f"Warning: could not save clock alignment: {error}", file=sys.stderr)
-        data = _decode_perf_data(raw, timeline_origin_ns=global_origin_ns, placement=placement)
+        data = _decode_perf_data(
+            raw, timeline_origin_ns=global_origin_ns, placement=placement, source=str(records_path)
+        )
         artifacts = _load_rank_local_artifacts(records_path, companion_dirs[rank])
         dispatch_identity = artifacts["dispatch_identity"]
         trace = generate_chrome_trace_json(
@@ -5965,11 +6025,15 @@ def _reject_wse_options(args):
 
 
 def _convert_wse(args, input_path, raw):
-    from simpler_setup.tools.wse.swimlane import convert_recorded_swimlane  # noqa: PLC0415
+    from simpler_setup.tools.wse.swimlane import convert_recorded_swimlane, load_task_names  # noqa: PLC0415
 
     output = _resolve_output_path(args, input_path)
     _require_separate_output(input_path, output)
-    trace = convert_recorded_swimlane(raw, input_path.parent, output, max_level=args.wse_level, memory=args.wse_memory)
+    name_map_path = _resolve_name_map_path(args, input_path)
+    task_names = load_task_names(name_map_path) if name_map_path is not None else None
+    trace = convert_recorded_swimlane(
+        raw, input_path.parent, output, max_level=args.wse_level, memory=args.wse_memory, task_names=task_names
+    )
     _atomic_json(output, trace)
     print(f"  Output: {output}")
     return 0
@@ -6016,7 +6080,7 @@ def main():
         if (raw.get("metadata") or {}).get("platform") == "wsesim":
             return _convert_wse(args, input_path, raw)
         _reject_wse_options(args)
-        data = _decode_perf_data(raw, placement=placement)
+        data = _decode_perf_data(raw, placement=placement, source=str(input_path))
         if (data.get("timeline_metadata") or {}).get("recorded_window"):
             if args.overhead or args.deps_json:
                 raise ValueError("recorded windows cannot derive dependency flows or invocation overhead")
@@ -6066,6 +6130,7 @@ def main():
             timeline_metadata=data.get("timeline_metadata"),
             core_to_thread=data.get("core_to_thread"),
             host_device_uploads=data.get("host_device_uploads"),
+            host_context=_optional_host_context(input_path, data["runtime"]),
             aicpu_lifecycle_records=data.get("aicpu_lifecycle_records"),
             calendar_task_events=data.get("calendar_task_events"),
             deps_edges=deps_edges,

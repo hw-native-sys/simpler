@@ -44,6 +44,22 @@ if(NOT PTO_ISA_ROOT)
         "(needs pto-isa headers + CANN 9.0+)")
 endif()
 list(APPEND CMAKE_CUSTOM_INCLUDE_DIRS "${PTO_ISA_ROOT}/include")
+option(SIMPLER_ENABLE_PTO_RDMA_WORKSPACE "Enable PTO RDMA domain workspaces" OFF)
+if(SIMPLER_ENABLE_PTO_RDMA_WORKSPACE)
+    find_path(PTO_HCCP_INCLUDE_DIR hccp.h
+        HINTS ENV PTO_HCCP_INCLUDE_DIR
+        PATHS ${ASCEND_HOME_PATH}/include ${ASCEND_HOME_PATH}/pkg_inc/hccp)
+    find_path(IBVERBS_INCLUDE_DIR infiniband/verbs.h)
+    if(NOT PTO_HCCP_INCLUDE_DIR OR NOT IBVERBS_INCLUDE_DIR)
+        message(FATAL_ERROR "A3 RDMA requires matching HCCP headers (PTO_HCCP_INCLUDE_DIR) and libibverbs development headers")
+    endif()
+    list(APPEND CMAKE_CUSTOM_INCLUDE_DIRS
+        "${PTO_ISA_ROOT}/pkg_inc"
+        "${PTO_HCCP_INCLUDE_DIR}" "${IBVERBS_INCLUDE_DIR}"
+        "${ASCEND_HOME_PATH}/pkg_inc/aicpu" "${ASCEND_HOME_PATH}/pkg_inc/driver"
+        "${ASCEND_HOME_PATH}/${CMAKE_SYSTEM_PROCESSOR}-linux/pkg_inc/aicpu"
+        "${ASCEND_HOME_PATH}/${CMAKE_SYSTEM_PROCESSOR}-linux/pkg_inc/driver")
+endif()
 
 # Build complete source list: core host sources + sources from CUSTOM_SOURCE_DIRS
 set(HOST_RUNTIME_SOURCES "")
@@ -129,10 +145,18 @@ endif()
 target_compile_definitions(host_runtime PRIVATE
     SIMPLER_PLATFORM_NAME="a2a3"
     SIMPLER_RUNTIME_NAME="${SIMPLER_RUNTIME_NAME}"
+    # Select the A2/A3 PTO workspace contract in the ordinary host compiler.
+    PTO_NPU_ARCH_A2A3
     PTO_COMM_WORKSPACE_SDMA_SUPPORTED=1
     PTO_COMM_WORKSPACE_URMA_SUPPORTED=0
-    PTO_COMM_WORKSPACE_RDMA_SUPPORTED=0
 )
+if(SIMPLER_ENABLE_PTO_RDMA_WORKSPACE)
+    target_compile_definitions(host_runtime PRIVATE
+        SIMPLER_ENABLE_PTO_RDMA_WORKSPACE PTO_COMM_WORKSPACE_RDMA_SUPPORTED=1
+        PTO_RDMA_SUPPORTED PTO_RDMA_BACKEND_IN_DIE_SUPPORTED)
+else()
+    target_compile_definitions(host_runtime PRIVATE PTO_COMM_WORKSPACE_RDMA_SUPPORTED=0)
+endif()
 
 set(SIMPLER_PTO_ISA_BUILD_COMMIT "" CACHE STRING
     "PTO-ISA commit used for host_runtime cache key")

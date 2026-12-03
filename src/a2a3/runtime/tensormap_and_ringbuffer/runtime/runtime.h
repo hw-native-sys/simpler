@@ -214,15 +214,10 @@ struct alignas(64) DeviceRuntimeLaunchDesc {
     // `orch_so_table_[active_callable_id_]`.
     int32_t active_callable_id_;
 
-    // How this run's entry arguments reached the device, and how many of each
-    // the sender put there. Ahead of the storage they describe, so the shortest
-    // publication still carries them: on the launch route that publication ends
-    // at `orch_args_storage_` and the values arrive as launch arguments
-    // instead.
-    //
-    // Duplicated in the launch header, where the AICPU compares the two. That
-    // comparison finds a run whose two sides disagree; it says nothing about
-    // whether values carrying the same counts are this run's.
+    // Entry counts and carrier. In onboard execution the compact ChipTensor
+    // and scalar tail follows the launch-owned control prefix; simulation
+    // consumes its resident entry storage. These counts have a single wire
+    // carrier, the descriptor.
     uint32_t entry_tensor_count_;
     uint32_t entry_scalar_count_;
     uint32_t entry_args_source_;  // EntryArgsSource
@@ -232,15 +227,11 @@ struct alignas(64) DeviceRuntimeLaunchDesc {
     uint32_t pmu_event_type;   // PmuEventType; zero while PMU is disabled.
     uint32_t dump_args_level;  // DumpArgsLevel; zero while argument dumping is disabled.
 
-    uint64_t shared_state_addr;  // Borrowed address of RuntimeSharedState.
+    uint64_t shared_state_addr;     // Borrowed address of RuntimeSharedState.
+    uint64_t callable_generation_;  // Registration residency of the active callable.
 
-    // Entry args, adopted on the host. Last of the uploaded fields, because it
-    // is the only one whose useful length is a property of the run: a
-    // steady-state publication stops after `tensor_count_` of its
-    // CHIP_MAX_TENSOR_ARGS slots (`runtime_device_copy_size`), and every field
-    // above it is therefore inside every publication regardless of that count.
-    // Slots past the count keep whatever an earlier run of this allocation
-    // wrote; the consumers are count-bounded and must stay so.
+    // Host bind/snapshot and simulation storage. Onboard RTS carries the
+    // control prefix above and the compact tensor/scalar tail, not this array.
     simpler::tmr::EntryArgsStorage orch_args_storage_;
 };
 
@@ -288,6 +279,7 @@ public:
 
     int get_worker_count() const { return dev.worker_count; }
     void set_worker_count(int n) { dev.worker_count = n; }
+    bool has_graph_definitions() const { return false; }
     int get_aicpu_thread_num() const { return dev.aicpu_thread_num; }
     void set_aicpu_thread_num(int n) { dev.aicpu_thread_num = n; }
     Handshake *get_workers() { return reinterpret_cast<RuntimeSharedState *>(dev.shared_state_addr)->workers; }
@@ -327,17 +319,6 @@ public:
     EntryArgsSource get_entry_args_source() const;
     uint32_t get_entry_tensor_count() const;
     uint32_t get_entry_scalar_count() const;
-
-    /**
-     * Adopt entry values from raw launch-argument bytes.
-     *
-     * `payload` is the launch package's entry region, read as bytes: its base
-     * alignment belongs to whoever allocated the launch arguments, so nothing
-     * types it until it has landed in the 64-byte-aligned storage above.
-     * Rejects counts outside capacity or disagreeing with the descriptor's own,
-     * and writes nothing when it rejects.
-     */
-    bool adopt_entry_args_from_launch(const void *payload, uint32_t tensor_count, uint32_t scalar_count);
 
     // Prebuilt-arena fast path (trb only). Set by host's
     // bind_callable_to_runtime_impl; consumed by AICPU at boot to attach a
@@ -476,10 +457,6 @@ static_assert(
     "stays cache-line aligned"
 );
 static_assert(
-    offsetof(DeviceRuntimeLaunchDesc, orch_args_storage_) <= LAUNCH_ROUTE_PREFIX_CACHE_BYTES,
-    "the launch route's published prefix must fit the fixed per-allocation host copy a slot keeps of it"
-);
-static_assert(
     offsetof(DeviceRuntimeLaunchDesc, orch_args_storage_) % 64 == 0,
     "orch_args_storage_ must start on a cache line: the steady-state length is its offset plus a whole "
     "number of 64-byte-aligned Tensor slots, and both halves have to stay line-aligned"
@@ -490,46 +467,21 @@ static_assert(
         sizeof(DeviceRuntimeLaunchDesc),
     "entry storage must end the descriptor"
 );
-// Descriptor upload length; TMR bounds entry storage by the current tensor count.
+// Host snapshot length; TMR bounds entry storage by the current tensor count.
 size_t runtime_device_copy_size(const Runtime &rt);
 
 // Fully initialized descriptor bytes. Shared worker state has a separate publication.
 size_t runtime_device_initialized_prefix_size(const Runtime &rt);
 size_t runtime_device_extent_size(const Runtime &rt);
 
-// Bytes carried in a Kernel invocation launch package.
+// Bytes of the common RTS launch control prefix.
 size_t runtime_device_launch_size(const Runtime &rt);
 
-// This run's entry-argument routing facts, captured from `rt` while it is still
-// this run's. Defined per-runtime, and `supported` is false on a runtime with no
-// launch route, which is what keeps the shared host launch path runtime-agnostic.
+// Runtime-specific entry storage offsets and actual counts, captured at prepare.
+// HBG has no TMR entry storage and uses its own graph/image tail.
 LaunchEntryArgsPlan runtime_launch_entry_args_plan(const Runtime &rt);
 
 // Always 0: a Graph is a host_build_graph concept, so no run of this runtime
 // carries a Definition section. Present so the shared host launch path needs no
 // runtime-specific branch.
 uint32_t runtime_graph_section_bytes(const Runtime &rt);
-/**
- * Whether a launch header may be adopted, decided before any payload address is
- * formed from it.
- *
- * Every rejection is its own verdict so a caller can say which check failed,
- * and the order is the contract: an undefined source is refused before it is
- * compared, the comparison before the offset, the offset before the counts, and
- * the counts — both against capacity and against the descriptor's own — before
- * anything derives an address. `Descriptor` means this run's values are already
- * in place and there is nothing to adopt.
- */
-enum class LaunchEntryArgsVerdict : int32_t {
-    Descriptor,
-    Adopt,
-    UndefinedSource,
-    SourceMismatch,
-    UnexpectedOffset,
-    CountsPastCapacity,
-    CountsMismatch,
-};
-
-LaunchEntryArgsVerdict classify_launch_entry_args(
-    const Runtime &rt, uint32_t source, uint32_t offset, uint32_t tensor_count, uint32_t scalar_count
-);

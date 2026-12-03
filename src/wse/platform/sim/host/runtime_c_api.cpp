@@ -21,9 +21,8 @@
  */
 
 #include "device_runner.h"
+#include "host_log.h"
 #include "runtime_c_api.h"
-#include <algorithm>
-#include <cstdio>
 #include <stdexcept>
 
 extern "C" {
@@ -55,6 +54,17 @@ DeviceContextHandle create_device_context(void) {
         return static_cast<DeviceContextHandle>(new DeviceRunner());
     } catch (...) {
         return NULL;
+    }
+}
+
+DeviceContextHandle
+create_device_context_for_group(const char *directory, const int32_t *device_ids, size_t count, int32_t device_id) {
+    try {
+        wse::SramStorage::DeviceGroup group{directory ? directory : "", {}, device_id};
+        if (device_ids && count) group.devices.assign(device_ids, device_ids + count);
+        return new DeviceRunner(std::move(group));
+    } catch (...) {
+        return nullptr;
     }
 }
 

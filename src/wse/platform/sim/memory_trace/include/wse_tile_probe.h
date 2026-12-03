@@ -14,15 +14,15 @@
 // Capture-only kernel ABI. The client checks this symbol on the invoked ELF,
 // including kernels which contain no PTO instructions.
 extern "C" {
-[[gnu::used, gnu::visibility("default")]] inline unsigned char wse_tile_probe = 1;
+[[gnu::used, gnu::visibility("default")]] inline unsigned char wse_pto_memory_probe = 1;
 
-[[gnu::noipa, gnu::used, gnu::visibility("default")]] inline void wse_tile_begin(
-    bool write, const void *address, int64_t rows, int64_t columns, int64_t row_stride, unsigned element_bytes
+[[gnu::noipa, gnu::used, gnu::visibility("default")]] inline void wse_pto_begin(
+    const char *opcode, const void *address, int64_t rows, int64_t columns, int64_t row_stride, unsigned element_bytes
 ) {
     asm volatile(""
                  :
-                 : "r"(write), "r"(address), "r"(rows), "r"(columns), "r"(row_stride), "r"(element_bytes)
+                 : "r"(opcode), "r"(address), "r"(rows), "r"(columns), "r"(row_stride), "r"(element_bytes)
                  : "memory");
 }
-[[gnu::noipa, gnu::used, gnu::visibility("default")]] inline void wse_tile_end() { asm volatile("" ::: "memory"); }
+[[gnu::noipa, gnu::used, gnu::visibility("default")]] inline void wse_pto_end() { asm volatile("" ::: "memory"); }
 }

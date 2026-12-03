@@ -41,6 +41,7 @@ Every level uses the same structure:
 | `level` | Which level this mapping describes |
 | `orchestrator_name` | Display name for the orchestrator at this level (optional, from `"name"` in CALLABLE) |
 | `callable_id_to_name` | Maps next-level-down callable IDs to human-readable names |
+| `task_id_to_name` | Optional WSE task names keyed by task ID within the captured run |
 
 ### L2 (Orchestration + Incores)
 
@@ -72,6 +73,23 @@ ChipCallable entries and SubWorker entries share this index space.
   "callable_id_to_name": {
     "0": "vector_kernel",
     "1": "verify"
+  }
+}
+```
+
+### WSE task names
+
+A WSE application can write `task_id_to_name` to its `name_map_<case>.json`.
+Use each calendar task ID as a decimal string and a non-empty display name as its value.
+The swimlane converter appends the task ID to the display name on each kernel slice.
+Tasks without a name use the standard `SS` or `Group` label.
+
+```json
+{
+  "level": 2,
+  "task_id_to_name": {
+    "0": "Embedding",
+    "9": "Decode"
   }
 }
 ```

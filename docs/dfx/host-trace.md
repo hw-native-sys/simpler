@@ -170,7 +170,7 @@ output sees the original text; a consumer reading the raw log does not.
 chip.run                                      (= host_wall)
 ├─ chip.run.bind
 │  ├─ chip.run.bind.args        (ntensor=N: per-tensor retained-buffer slice + H2D)
-│  ├─ chip.run.bind.prebuilt    (TMR: prebuilt runtime-arena lookup/build + host image snapshot)
+│  ├─ chip.run.bind.prebuilt    (TMR: prebuilt runtime-arena lookup/build + snapshot on a publication miss)
 │  └─ .{arena_build,static_arena,gm_heap,shared_mem,runtime_init,host_orch,
 │       graph_pack,arena_h2d,host_view_close}
 │           HBG host prepare-path segments, with SIMPLER_HBG_BIND_BREAKDOWN_ENABLE=1
@@ -477,6 +477,128 @@ buckets by `hid`, and prints each callable's mean `chip.run` plus per-stage
 means. With `--trace-out` it writes one `ph:"X"` event per span on a synthetic
 per-invocation lane, so each call renders as an isolated nested tree in
 [Perfetto](https://ui.perfetto.dev) / `chrome://tracing`.
+
+### Process-organized HostTrace
+
+Use `host_trace` to inspect a Serving capture across Engine, L3 and L2 processes,
+including collector detail, chip envelopes and submission-identity handoffs.
+Use `strace_timing --swimlane` for the direct STRACE scheduler timeline with
+the parser's native names and thread layout.
+
+The supported Serving workflow uses logs and sidecars from one capture session
+on one Host clock. Host logs provide native run/invocation IDs, runtime spans,
+and lightweight device timing. Host phase-record sidecars add orchestration and
+recorder detail. Serving interval sidecars provide Engine/input stages; the
+submission sidecar is required to answer which native run belongs to an Engine
+step. A shared run number from an `ext.<producer>.*` event belongs to that
+producer's namespace and does not establish a runtime association.
+
+Export Host logs and optional collector sidecars into one Perfetto JSON:
+
+```bash
+python -m simpler_setup.tools.host_trace server.log host_logs/ \
+    --runtime host_build_graph --native-pid 3000 --run-id 718 --run-id 719 \
+    --host-phase-records run718/host_phase_records.jsonl \
+    --host-phase-records run719/host_phase_records.jsonl \
+    --supply-records engine.jsonl --supply-records worker.jsonl \
+    --step-run-records step-run-engine.jsonl --step-run-records step-run-worker.jsonl \
+    -o HostTrace.json
+```
+
+Only the logs and output path are required. `--runtime` names the L2 Host
+thread appropriately for HBG or TMR. Repeated `--run-id` selects native runs;
+`--native-pid` disambiguates run IDs from different processes. Engine, L3 Worker
+and L2 Chip Worker Host processes have separate groups. Recorded operations and
+buffer details share the same physical TID. `--buffer-detail omit` produces a
+compact pipeline view from the same capture. The exporter creates its output
+exclusively and leaves an existing file intact.
+
+Logical slot tracks describe the Host launch-to-L3-completion observation
+interval. Their positive display IDs are separate from real OS threads. Waiting,
+call state and nested preparation intervals retain their original elapsed times;
+they do not measure CPU utilization or isolated device execution time. A call
+state requires a unique matching parent dispatch and recorded launch/completion
+boundaries. Missing or ambiguous evidence leaves that association absent.
+
+For Host detail use `enable_chip_swimlane=0`,
+`SIMPLER_HBG_HOST_PHASE_RECORDS_ENABLE=1`, and a per-invocation output prefix.
+Keep TIMING Host logging and prebind a persistent log directory before the first
+output run. `SIMPLER_HBG_BIND_BREAKDOWN_ENABLE` controls the separate summary
+logs; it does not enable the Host record pool. Selected phase passes with dropped
+records are rejected rather than presented as complete detail.
+
+Lightweight `device_wall` markers carry absolute chip cycle boundaries.
+`host_execution.chip_execution_events` preserves their same-chip durations and
+spacing, and intersects the enclosing Host runner/launch bounds for a common
+placement. It validates Host launch evidence and refuses incompatible clocks or
+an empty placement intersection. A `Chip Execution` observation track appears
+inside the L2 Host process only for invocations with all four markers:
+`chip.run`, `chip.run.runner_run`, `chip.run.runner_run.aicpu_launch`, and
+`device_wall` carrying absolute cycles. A run missing its launch marker is
+omitted from the chip track; placement uses the remaining eligible runs.
+An absent envelope does not prove that a run performed no chip work.
+Event details retain the Host placement uncertainty. Select one chip's native
+process when logs contain multiple devices.
+
+Serving collectors can supply JSONL intervals with `name`, `pid`, `tid`,
+`start_ns`, `end_ns` and producer attributes such as `step` or `step_id`.
+All boundaries use Host CLOCK_MONOTONIC nanoseconds. Supply intervals match
+existing blocks by PID, TID, original name and exact absolute boundaries;
+missing intervals intersecting the selected observation window are restored.
+Zero-duration records remain metadata points. The window selects observations;
+it does not establish step/run correspondence.
+
+Serving step/run labels require explicit submission evidence. At decode
+submission, record the prepared batch's `prepared_step_id` and the run ID from
+the returned native handle, preserving the PyPTO dispatch ID separately. The
+Engine records its originating `StepCommand.step_id` under the same session.
+A `step_run_submit` record contains `session_id`, `step_id`, `l3_pid`, `run_id`,
+`native_worker_namespace` and `pypto_dispatch_id`; an `engine_step` record
+contains `session_id`, `engine_pid` and `step_id`. These sidecars are supplied
+by the Serving collector. The exporter does not infer their contents.
+
+Matched blocks display `step685 / run718`. Association uses recorded identities;
+timestamps and numeric differences never select a corresponding step. L2
+observations inherit the association through their full native identity and
+recorded L3 completion observer. Conflicts are rejected and unmatched blocks
+keep their original label. A step with several explicitly recorded runs lists
+them together.
+
+Reapplying correlation invalidates previously derived flow endpoints, dependency
+lists and Result Observation intervals. Run `host_flows` afterward to regenerate
+navigation from the current submission evidence. Unscoped scheduler-loop spans
+retain their measured OS thread and interval without acquiring a run identity.
+
+Click a block to navigate recorded handoffs. Same-thread order and enclosing
+call context have separate relationship names; they do not assert tensor data
+dependencies. Runtime-completion-to-Engine-result flows terminate on a
+`Result Observation` subinterval within the wait/apply block: matched native
+completion end through Engine wait/apply end. This derived elapsed observation
+is labelled separately from measured CPU work. Original measured blocks retain
+their times.
+
+The JSON exporter orders equal-start endpoints before serialization. Crossing
+intervals on a physical track can make Perfetto's slice binding ambiguous, so
+flows touching those tracks are omitted and reported in
+`metadata.host_flows.ambiguous_tracks` and `omitted_edges`. The measured blocks
+remain visible. Dependency names, evidence and connected block IDs are retained
+in the attributes of supported endpoints.
+
+Individual transformations are also available for an existing HostTrace whose
+blocks carry `args.os_pid` and `args.os_tid`:
+
+```bash
+python -m simpler_setup.tools.host_views HostTrace.json -o HostTrace-processes.json
+python -m simpler_setup.tools.host_correlation HostTrace-processes.json \
+    --records step-run-engine.jsonl --records step-run-worker.jsonl \
+    -o HostTrace-correlated.json
+python -m simpler_setup.tools.host_flows HostTrace-correlated.json -o HostTrace-flows.json
+```
+
+The organizer stores source points and flows as metadata. It preserves the saved
+`metadata.host_async.window_start_ns` / `window_end_ns`; for a trace produced by
+a splitter, the saved source origin and the last visible interval bound supply
+restoration when explicit window bounds are absent.
 
 `--swimlane` is a separate view. Host slices keep their real OS pid/tid, and
 task submission-to-dispatch handoffs render as flow arrows.

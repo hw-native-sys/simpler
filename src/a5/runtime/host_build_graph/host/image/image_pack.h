@@ -119,6 +119,9 @@ inline uint64_t pack(
         storage[i].task.packed_buffer_end = reinterpret_cast<void *>(
             sm_layout::rebased_heap_addr(reinterpret_cast<uint64_t>(storage[i].task.packed_buffer_end), heap)
         );
+        storage[i].task.graph_execution_address =
+            graph ? sm_layout::rebased_heap_addr(storage[i].task.graph_execution_address, heap) : 0;
+        if (!graph) storage[i].task.graph_execution_bytes = 0;
         dst.predicate.addr = sm_layout::rebased_heap_addr(dst.predicate.addr, heap);
     }
     for (uint64_t i = 0; i < used.tensor_elems; ++i) {

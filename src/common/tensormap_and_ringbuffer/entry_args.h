@@ -42,22 +42,16 @@ namespace simpler::tmr {
  *
  * Member order is the upload contract, not a preference. The scalars and the
  * two counts come first and `tensors_` last, so the bytes a run actually filled
- * are one contiguous range starting at offset 0 — which is what lets
- * `runtime_device_copy_size` stop after `tensor_count_` tensors and still hand
- * `rtMemcpy` a single prefix. The tensor array is the reason: it is
- * `CHIP_MAX_TENSOR_ARGS` 128-byte slots, two orders of magnitude larger than
- * everything else in the descriptor put together, and an entry typically fills
- * a handful. The scalars are copied in full at 1 KiB rather than bounded too,
- * because a second bounded array would need a second range and the whole point
- * is to keep one copy.
+ * are one contiguous range starting at offset 0. The Host snapshot includes
+ * the fixed scalar storage and only the occupied tensor slots; onboard encoding
+ * emits compact boundary descriptors and occupied scalar bits.
  *
  * This is deliberately not `TaskArgsTpl`: that template puts its tensors first,
  * it is shared with host_build_graph, the mailbox and the task-args wire, and
  * the only thing this needs from it is the six accessors below. Reordering it
  * there to serve one descriptor would move layout under all of them.
  *
- * Slots at or past `tensor_count_` hold whatever an earlier run of the same
- * allocation left, because a short publication does not reach them. Every
+ * Slots at or past `tensor_count_` are outside the used prefix. Every
  * consumer is bounded by the counts and must stay so; see
  * `ChipTaskArgs::create_from_entry_storage`.
  */
@@ -109,48 +103,6 @@ struct alignas(64) EntryArgsStorage {
             return sizeof(EntryArgsStorage);
         }
         return offsetof(EntryArgsStorage, tensors_) + static_cast<size_t>(tensor_count_) * sizeof(Tensor);
-    }
-
-    /**
-     * Bytes a launch package carries for `tensor_count` tensors and
-     * `scalar_count` scalars: the values themselves, with none of this object's
-     * padding or unfilled slots.
-     */
-    static constexpr size_t wire_bytes(uint32_t tensor_count, uint32_t scalar_count) {
-        return static_cast<size_t>(tensor_count) * sizeof(Tensor) +
-               static_cast<size_t>(scalar_count) * sizeof(uint64_t);
-    }
-
-    /**
-     * Adopt `tensor_count` tensors followed by `scalar_count` scalars from raw
-     * wire bytes.
-     *
-     * `payload` is read as bytes and never addressed as a `Tensor *`: it points
-     * into a buffer whose base alignment belongs to whoever allocated it, and
-     * this type is 64-byte aligned. The copy target carries that alignment
-     * because it is this object, so the values are typed only after landing
-     * here — the same rule `TaskArgsView::tensors` follows for the L3+ blob.
-     *
-     * Either both counts fit or nothing is written: a partially decoded entry
-     * would leave counts and values disagreeing, which every consumer trusts.
-     * Returns whether the counts were in range.
-     */
-    bool load_from_wire(const void *payload, uint32_t tensor_count, uint32_t scalar_count) {
-        if (tensor_count > CHIP_MAX_TENSOR_ARGS || scalar_count > CHIP_MAX_SCALAR_ARGS) return false;
-        if (payload == nullptr && wire_bytes(tensor_count, scalar_count) != 0) return false;
-        const auto *bytes = static_cast<const unsigned char *>(payload);
-        if (tensor_count > 0) {
-            memcpy(tensors_, bytes, static_cast<size_t>(tensor_count) * sizeof(Tensor));
-        }
-        if (scalar_count > 0) {
-            memcpy(
-                scalars_, bytes + static_cast<size_t>(tensor_count) * sizeof(Tensor),
-                static_cast<size_t>(scalar_count) * sizeof(uint64_t)
-            );
-        }
-        tensor_count_ = static_cast<int32_t>(tensor_count);
-        scalar_count_ = static_cast<int32_t>(scalar_count);
-        return true;
     }
 };
 

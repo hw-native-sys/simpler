@@ -28,6 +28,7 @@
 
 #include "aicore_completion_mailbox.h"
 #include "async_wait.h"
+#include "platform_comm/async/io.h"
 #include "scheduler/scheduler.h"
 
 namespace {
@@ -35,6 +36,13 @@ namespace {
 // The mailbox stores a token and compares it for identity; it never decodes one, so
 // any distinct handle serves here -- the ring it names is not read.
 TaskId make_token(int32_t local) { return TaskId::make(0, local); }
+
+CompletionPollResult poll_sdma_record(uint64_t record_addr, uint64_t expected_post_id) {
+    simpler::comm::async::HostAtomicIo io;
+    return simpler::comm::async::sdma::poll(
+        simpler::comm::async::sdma::post_done_token(record_addr, expected_post_id), io
+    );
+}
 
 AICoreCompletionMailbox *fresh_mailbox() {
     // ~256KB heap allocation — avoid stack/BSS pressure across tests.
@@ -195,11 +203,25 @@ TEST(AICoreCompletionMailbox, SdmaPostDoneRecordUsesMonotonicPostId) {
     EXPECT_EQ(cond.test().state, CompletionPollState::READY);
     completed_post_id += 1;
     EXPECT_EQ(cond.test().state, CompletionPollState::READY);
-    EXPECT_EQ(poll_sdma_post_done_record(/*record_addr=*/0, cond.backend_cookie).state, CompletionPollState::FAILED);
-    EXPECT_EQ(poll_sdma_post_done_record(cond.addr, /*expected_post_id=*/0).state, CompletionPollState::FAILED);
+    EXPECT_EQ(poll_sdma_record(/*record_addr=*/0, cond.backend_cookie).state, CompletionPollState::FAILED);
+    EXPECT_EQ(poll_sdma_record(cond.addr, /*expected_post_id=*/0).state, CompletionPollState::FAILED);
 
     cond.retire();
     EXPECT_EQ(completed_post_id, (uint64_t{1} << 40) + 18);
+}
+
+TEST(AICoreCompletionMailbox, UnsupportedCompletionTypesAreRejected) {
+    // A2/A3 kernels register counter, SDMA and in-die RDMA records only. A type
+    // this runtime never posts must fail rather than reach a backend poller:
+    // rdma::poll reports a zero handle as READY, which would retire an
+    // unfinished task.
+    for (const int32_t completion_type : {2, 3, 99, -1}) {
+        CompletionCondition cond{};
+        cond.completion_type = completion_type;
+        const auto result = cond.test();
+        EXPECT_EQ(result.state, CompletionPollState::FAILED) << "completion_type=" << completion_type;
+        EXPECT_EQ(result.error_code, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID) << "completion_type=" << completion_type;
+    }
 }
 
 // =============================================================================

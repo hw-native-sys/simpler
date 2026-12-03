@@ -23,6 +23,11 @@ while TGET and TPUT run in alternation. The test checks payloads, dependent
 consumers, receive windows, and independent release and recreation in both
 directions. It does not exercise simultaneous transfers across domains.
 
+The native-wait and multi-peer cases build a `pto::comm::AsyncSession` on
+each AIV. They check that each deferred entry identifies the domain workspace
+and the queue row for its peer. Two consecutive CQ sequence numbers on one
+jetty establish that the native wait on the second request also covers the first.
+
 The repeated cases check the number of registered completion entries against
 the first request and the requested repeat count. Identical final tensor values
 therefore cannot hide a loop that issues fewer requests.
@@ -31,7 +36,7 @@ The PUT readback is issued by the sending rank after its deferred PUT task
 completes. It reads the destination region on the peer, so it does not depend
 on an unsynchronized peer-side consumer. Producers are serialized per actual
 queue; these cases do not claim multi-AIV shared-queue concurrency coverage.
-The [concurrent sender suite](../urma_concurrent_senders/README.md) covers
+The [concurrent AIV suite](../urma_concurrent_senders/README.md) covers
 independent AIV queue groups, MIX lanes, multiple peers, and physical ring reuse.
 The consumer processes full 8192-element tiles; the case builder rejects nonpositive
 or unaligned extents. Large cases use approximately 512 MiB of registered window per rank plus local
@@ -56,12 +61,12 @@ source /usr/local/Ascend/cann/set_env.sh
 pip install --no-build-isolation -e '.[test]' --config-settings=build.targets=build_package_a5
 python -m simpler_setup.tools.scene_test_compile \
   tests/st/a5/tensormap_and_ringbuffer/urma_deferred_completion \
-  --platform a5 --require-pto-isa --compile-workers 4
+  --platform a5 --manual include --require-pto-isa --compile-workers 4
 mkdir -p outputs/urma/ascend
 export ASCEND_PROCESS_LOG_PATH="$PWD/outputs/urma/ascend"
 .claude/skills/onboard-arch-precheck/check.sh a5
 task-submit --device auto --device-num 3 --timeout 1800 --max-time 1800 \
-  --run ".venv/bin/python -m pytest tests/st/a5/tensormap_and_ringbuffer/urma_deferred_completion --platform a5 --device \$TASK_DEVICE --require-pto-isa --pto-session-timeout 1200 -v"
+  --run ".venv/bin/python -m pytest tests/st/a5/tensormap_and_ringbuffer/urma_deferred_completion --platform a5 --manual include --device \$TASK_DEVICE --require-pto-isa --pto-session-timeout 1200 -v"
 ```
 
 `TestUrmaChunkedFetch` is temporarily skipped after a device scheduler timeout in
@@ -72,9 +77,9 @@ under `outputs/urma/`.
 
 ## Validation scope
 
-The main PR CI workflow does not include an A5 onboard job. Hardware validation
-of these transfers and lifecycle cases requires a separate A5 run using the
-three-device command above. RDMA remains OFF by default.
+The A5 onboard PR job exercises Gather PUT and Scatter GET. Daily includes
+the manual transfer and lifecycle cases. Use the three-device command above
+to run the same selection locally. RDMA remains OFF by default.
 
 These cases request `workspace_engines=("urma",)` and obtain a checked context
 with `handle.device_context(rank, workspace_engines=("urma",))`. Kernels read

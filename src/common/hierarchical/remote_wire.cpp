@@ -166,6 +166,7 @@ bool valid_remote_registry_target(uint32_t v) {
     switch (static_cast<RemoteRegistryTarget>(v)) {
     case RemoteRegistryTarget::REMOTE_TASK_DISPATCHER:
     case RemoteRegistryTarget::INNER_L3_WORKER:
+    case RemoteRegistryTarget::REMOTE_CHIP_WORKER:
         return true;
     }
     return false;
@@ -206,7 +207,11 @@ std::string call_config_prefix(const CallConfig &config) {
 }
 
 void validate_desc_against_inline_payload(const RemoteTensorDesc &desc, size_t inline_payload_len) {
-    ensure(desc.flags == 0, "remote_wire: RemoteTensorDesc flags are reserved in v1");
+    ensure(
+        desc.flags == 0 ||
+            (desc.address_space == RemoteAddressSpace::HOST_INLINE && desc.flags == HOST_INLINE_WRITEBACK),
+        "remote_wire: invalid RemoteTensorDesc flags"
+    );
     ensure(
         desc.nbytes <= std::numeric_limits<uint64_t>::max() - desc.offset,
         "remote_wire: RemoteTensorDesc offset+nbytes overflows"
@@ -233,6 +238,55 @@ void validate_desc_against_inline_payload(const RemoteTensorDesc &desc, size_t i
 }
 
 }  // namespace
+
+std::vector<HostStagingRange> plan_host_staging(const TaskArgs &args, const RemoteTaskArgsSidecar &sidecar) {
+    std::vector<HostStagingRange> ranges;
+    size_t inline_size = sidecar.inline_payload.size();
+    for (int32_t i = 0; i < args.tensor_count(); ++i) {
+        const auto index = static_cast<size_t>(i);
+        const Tensor &ref = args.tensor(i);
+        if (!is_fork_host_buffer(ref.buffer) || (!sidecar.tensors.empty() && sidecar.tensors[index].present)) continue;
+        if (args.transfer(i) != TensorTransfer::H2D) {
+            throw std::invalid_argument("Direct MPI Host tensors require H2D transfer");
+        }
+        const uint64_t size = tensor_extent_bytes(ref);
+        if (inline_size > MAX_INLINE_PAYLOAD_BYTES || size > MAX_INLINE_PAYLOAD_BYTES - inline_size) {
+            throw std::invalid_argument("Direct MPI Host tensor staging exceeds the inline byte limit");
+        }
+        uint64_t stride = 1;
+        for (uint32_t k = ref.ndims; k != 0; --k) {
+            const uint32_t dim = k - 1;
+            if (ref.shapes[dim] > 1 && ref.strides[dim] != stride) {
+                throw std::invalid_argument("Direct MPI Host tensor staging requires a contiguous view");
+            }
+            stride *= ref.shapes[dim];
+        }
+        const auto direction =
+            index < sidecar.host_directions.size() ? sidecar.host_directions[index] : ArgDirection::SCALAR;
+        const bool reads = direction == ArgDirection::IN || direction == ArgDirection::INOUT;
+        const bool writes = direction == ArgDirection::OUT || direction == ArgDirection::INOUT;
+        const auto access = static_cast<AccessMode>(ref.buffer.access);
+        if ((!reads && !writes) || (reads && access == AccessMode::WRITE) || (writes && access == AccessMode::READ)) {
+            throw std::invalid_argument("Direct MPI Host tensor access does not cover the CHIP callable direction");
+        }
+        uint64_t base = 0;
+        std::memcpy(&base, ref.buffer.body, sizeof(base));
+        constexpr auto max_address = std::numeric_limits<uintptr_t>::max();
+        if (base > max_address || ref.byte_offset > max_address - base || size > max_address - base - ref.byte_offset) {
+            throw std::invalid_argument("Direct MPI Host tensor address range overflows");
+        }
+        const auto address = static_cast<uintptr_t>(base + ref.byte_offset);
+        for (const auto &other : ranges) {
+            if ((writes || other.writes) && address < other.address + other.size && other.address < address + size) {
+                throw std::invalid_argument("Direct MPI Host tensor staging requires disjoint writable views");
+            }
+        }
+        if (ranges.empty()) ranges.resize(static_cast<size_t>(args.tensor_count()));
+        ranges[index] = {address, static_cast<size_t>(size), reads, writes};
+        inline_size += static_cast<size_t>(size);
+    }
+    return ranges;
+}
 
 std::vector<uint8_t> encode_frame(const FrameHeader &header, const std::vector<uint8_t> &payload) {
     ensure(payload.size() <= MAX_FRAME_PAYLOAD_BYTES, "remote_wire: frame payload exceeds maximum");
@@ -563,21 +617,30 @@ TaskPayloadWire decode_task_payload(const uint8_t *data, size_t size) {
 
 std::vector<uint8_t> encode_completion(const CompletionPayload &payload) {
     ensure(payload.error_message.size() <= MAX_ERROR_BYTES, "remote_wire: completion error message too long");
+    ensure(
+        payload.host_writeback.empty() ||
+            (payload.error_code == 0 && payload.host_writeback.size() <= MAX_INLINE_PAYLOAD_BYTES),
+        "remote_wire: invalid completion writeback"
+    );
     std::vector<uint8_t> out;
     put_u64(out, payload.sequence);
     put_i32(out, payload.error_code);
     put_string(out, payload.error_message, MAX_ERROR_BYTES, "completion.error_message");
+    put_bytes(out, payload.host_writeback.data(), payload.host_writeback.size());
     return out;
 }
 
-CompletionPayload decode_completion(const uint8_t *data, size_t size, uint64_t expected_sequence) {
+CompletionPayload
+decode_completion(const uint8_t *data, size_t size, uint64_t expected_sequence, size_t expected_host_writeback) {
     size_t offset = 0;
     CompletionPayload payload;
     payload.sequence = get_u64(data, size, offset);
     ensure(payload.sequence == expected_sequence, "remote_wire: completion sequence mismatch");
     payload.error_code = get_i32(data, size, offset);
     payload.error_message = get_string(data, size, offset, MAX_ERROR_BYTES, "completion.error_message");
-    ensure(offset == size, "remote_wire: trailing bytes after completion");
+    const size_t expected = payload.error_code == 0 ? expected_host_writeback : 0;
+    ensure(expected <= MAX_INLINE_PAYLOAD_BYTES && size - offset == expected, "remote_wire: invalid completion size");
+    payload.host_writeback.assign(data + offset, data + size);
     return payload;
 }
 

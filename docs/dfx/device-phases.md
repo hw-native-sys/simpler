@@ -24,7 +24,7 @@ run-wall `{start, end}` pair used, generalized to `N` pairs.
 | `SoLoad` | orchestration-SO `dlopen` (real cost only on a first/changed callable; ~0 when cached) |
 | `GraphBuild` | `orchestrate()` — submit tasks (the scheduler dispatches concurrently). **A container** for the three prep sub-phases below plus the `OrchWindow`/`SchedWindow` work. |
 | `ConfigValidate` | (inside `GraphBuild`, orch thread) `config_func()` + arg-count validate |
-| `ArenaWire` | (inside `GraphBuild`, orch thread) attach the prebuilt runtime arena + wire device pointers |
+| `ArenaWire` | (inside `GraphBuild`, orch thread) attach the prebuilt runtime arena + wire device pointers (A2/A3 TMR also includes error recovery reconstruction) |
 | `SmReset` | (inside `GraphBuild`, orch thread) SM/ring reset + finalize + bind, up to releasing the scheduler threads |
 | `PostOrch` | last-thread teardown after the run completes — a2a3 deinit invalidates host-DMA/SDMA-published state before reset; a5 resets scheduler state without cache invalidation. Stamped only on the thread that finishes last, so it is the real teardown tail, strictly after `sched`. |
 | `OrchWindow` | orchestrator thread's submit window (the former device-log `orch_start/end`) |

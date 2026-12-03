@@ -225,7 +225,7 @@ inline __aicore__ void aicore_stage_native_report(
  */
 struct alignas(64) SchedulerBootstrapInputs {
     volatile uint32_t runtime_mode;         // SCHEDULER_RUNTIME_MODE_*; 0 before publication
-    volatile uint32_t reserved_;            // keeps worker_context_base 8-byte aligned
+    uint32_t calendar_worker_limits;        // Exclusive A5 worker bounds: low 16 bits AIC, high 16 bits AIV.
     volatile uint64_t worker_context_base;  // A5 calendar control or WSE worker contexts
     uint64_t lifecycle_notify_address;      // A5 calendar SoC SRAM START/EXIT broadcast
     uint64_t rejected_exit_address;         // Launch-cleared per-worker slots for rejected discovery
@@ -321,9 +321,11 @@ struct alignas(64) DeviceRuntimeLaunchDesc {
     uint32_t graph_section_source;
     // Per-invocation granularity travels in every descriptor publication.
     uint32_t chip_swimlane_level;
-    uint32_t pmu_event_type;   // PmuEventType; zero while PMU is disabled.
-    uint32_t dump_args_level;  // DumpArgsLevel; zero while argument dumping is disabled.
-    uint32_t graph_section_reserved[9];
+    uint32_t pmu_event_type;        // PmuEventType; zero while PMU is disabled.
+    uint32_t dump_args_level;       // DumpArgsLevel; zero while argument dumping is disabled.
+    uint32_t graph_section_offset;  // Packet-relative; zero for the simulated carrier.
+    LaunchImageSection image_section;
+    uint32_t graph_section_reserved[6];
 
     // Size of the shipped shared-memory image, argument pools included. Set by the
     // host before the image is copied; the AICPU cannot recompute it because the pool
@@ -534,6 +536,7 @@ public:
 
     int get_worker_count() const { return dev.worker_count; }
     void set_worker_count(int n) { dev.worker_count = n; }
+    bool has_graph_definitions() const { return dev.graph_section_bytes != 0; }
     int get_aicpu_thread_num() const { return dev.aicpu_thread_num; }
     void set_aicpu_thread_num(int n) { dev.aicpu_thread_num = n; }
     Handshake *get_workers() { return reinterpret_cast<RuntimeSharedState *>(dev.shared_state_addr)->workers; }
@@ -547,6 +550,7 @@ public:
         uint64_t rejected_exit_address = 0
     ) {
         dev.scheduler_bootstrap.runtime_mode = mode;
+        dev.scheduler_bootstrap.calendar_worker_limits = 0;
         dev.scheduler_bootstrap.worker_context_base = worker_context_base;
         dev.scheduler_bootstrap.lifecycle_notify_address = lifecycle_notify_address;
         dev.scheduler_bootstrap.rejected_exit_address = rejected_exit_address;

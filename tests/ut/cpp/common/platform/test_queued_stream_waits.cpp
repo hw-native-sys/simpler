@@ -265,6 +265,26 @@ TEST_F(Fixture, ProvenBoundariesLicenseABoundedWaitOnTheProofEvent) {
     EXPECT_EQ(device_.last_wait_timeout_ms(), kTimeoutMs);
 }
 
+TEST_F(Fixture, CooperativeProofHasItsOwnBudgetAndKeepsDebtOnExpiry) {
+    open_cross_run_wait();
+    complete_predecessor_boundaries();
+    using namespace std::chrono_literals;
+    const EventObservationBudget::TimePoint own_wait_start{};
+    const auto proof_start = own_wait_start + 90ms;
+    EXPECT_FALSE(waits_.progress_discharge(kPredecessor, 100, proof_start).has_value());
+    EXPECT_FALSE(waits_.progress_discharge(kPredecessor, 100, own_wait_start + 101ms).has_value());
+    EXPECT_EQ(device_.waits(), 0);
+    EXPECT_TRUE(waits_.holds_reference_to(kPredecessor));
+    device_.fail_next_waits(1);
+    EXPECT_EQ(waits_.progress_discharge(kPredecessor, 100, proof_start + 100ms), std::optional<int>(507047));
+    EXPECT_EQ(device_.last_wait_timeout_ms(), 1);
+    EXPECT_TRUE(waits_.holds_reference_to(kPredecessor));
+    EXPECT_NE(fence_.retire(kPredecessor), 0);
+    device_.complete_next(device_.successor_aicore_stream(), 1);
+    EXPECT_EQ(waits_.discharge(kPredecessor, true, kTimeoutMs), 0);
+    EXPECT_FALSE(waits_.holds_reference_to(kPredecessor));
+}
+
 TEST_F(Fixture, ATimingOutProofWaitReportsItsErrorAndKeepsTheReference) {
     open_cross_run_wait();
     complete_predecessor_boundaries();

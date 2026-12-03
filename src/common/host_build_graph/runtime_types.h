@@ -286,9 +286,9 @@ struct alignas(64) TaskDescriptor {
     // `packed_buffer_base` offset are unchanged.
     uint32_t graph_definition_offset;
 
-    // Pads the descriptor to the cache line ChipTaskStorage places the slot state
-    // on, which is what makes that container's slot offset equal to this size.
-    uint8_t reserved[20];
+    // Calendar Graphs keep execution storage separate from their packed outputs.
+    uint64_t graph_execution_address;
+    uint64_t graph_execution_bytes;
 
     // This task's other two records, defined below once ChipTaskStorage is complete.
     ChipTaskSlotState &to_slot();
@@ -301,6 +301,10 @@ struct alignas(64) TaskDescriptor {
 // ABI depend on the descriptor size and packed_buffer_base offset staying fixed.
 static_assert(sizeof(TaskDescriptor) == 64, "TaskDescriptor size is part of the shared-memory ABI");
 static_assert(offsetof(TaskDescriptor, packed_buffer_base) == 24, "packed_buffer_base offset must be unchanged");
+static_assert(
+    std::is_trivially_copyable_v<TaskDescriptor> && std::is_standard_layout_v<TaskDescriptor>,
+    "TaskDescriptor crosses to the device by memcpy"
+);
 
 // =============================================================================
 // Per-Slot Scheduling State
@@ -796,7 +800,7 @@ static_assert(offsetof(ChipTaskSlotState, initial_task_state) == 61, "ChipTaskSl
  * accessors below rest on, and none of the three types may be instantiated on its
  * own. A GLOBAL task's storage sits in the shared-memory storage segment, indexed by
  * its local task id (SharedMemoryTaskHeader::storage_at); a sub-task's sits in
- * its Graph's own heap tail, indexed by its position in the body
+ * its Graph's execution storage, indexed by its position in the body
  * (GraphExecution::task_at). The two therefore share one addressing rule, which is
  * what lets the scheduler reach a task's descriptor and payload from its slot state
  * with neither record naming the other.

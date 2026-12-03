@@ -287,7 +287,11 @@ public:
     static void force_assignment_failure(SchedulerContext &context) {
         // Fault-injected discovery geometry stays within the allocated tables.
         context.cores_total_num_ = PLATFORM_MAX_CORES;
+#ifdef PTO_ASYNC_WAIT_H
         context.aicpu_thread_num_ = 2;
+#else
+        context.thread_plan_ = {2, false};
+#endif
         for (int i = 0; i < PLATFORM_MAX_CORES; ++i)
             context.core_type_compact_[i] = static_cast<uint8_t>(CoreType::AIC);
     }
@@ -632,6 +636,7 @@ TEST_F(HbgDispatchFailure, GraphBodyReadyOverflowStopsBeforeDispatchingQueuedTas
     ASSERT_TRUE(queue.push(&waiting.slot));
     // A consumer has claimed the first cell but has not freed it. Dispatch can still take the second.
     queue.dequeue_pos.store(1);
+    EXPECT_EQ(context->run_materialization_thread(runtime.get(), 1), 0);
     EXPECT_EQ(context->resolve_and_dispatch(runtime.get(), 1), 0);
     EXPECT_EQ(header.sched_error_code.load(), SIMPLER_ERROR_READY_QUEUE_OVERFLOW);
     EXPECT_EQ(header.sched_error_thread.load(), 1);

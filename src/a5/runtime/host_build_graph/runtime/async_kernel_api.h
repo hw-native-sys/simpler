@@ -130,14 +130,21 @@ inline __aicore__ bool register_completion_condition(AsyncCtx &ctx, const Comple
     return ctx.resident_enabled == 1 && pto2::resident::register_completion_condition(ctx.resident, token);
 }
 
+#include "platform_comm/async/backends/ccu/submit.h"
+#include "platform_comm/async/backends/counter/submit.h"
+#include "platform_comm/async/hbg_writer.h"
+
 inline __aicore__ bool submit_ccu_mission(
     AsyncCtx &ctx, const __gm__ CommContext *domain, uint32_t ccu_id, const void *parameters, uint64_t parameter_size
 ) {
     const auto *workspace = simpler::ccu::ccu_workspace(domain);
     const auto *mission = simpler::ccu::ccu_control(workspace, ccu_id);
     auto register_ccu_completion = [&](uint64_t address, uint64_t mask) __aicore__ {
-        const CompletionToken token{address, 0, COMPLETION_ENGINE_CCU, COMPLETION_TYPE_CCU, mask};
-        return register_completion_condition(ctx, token);
+        if (ctx.resident_enabled != 1) return false;
+        simpler::comm::async::HbgCompletionWriter<AsyncCtx> writer{ctx};
+        const auto result =
+            simpler::comm::async::ccu::submit_request(writer, simpler::comm::async::ccu::mission(address, mask));
+        return !result.failed();
     };
     const bool submitted = simpler::ccu::submit_mission(mission, parameters, parameter_size, register_ccu_completion);
     if (!submitted) pto2::detail::defer_error(ctx, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
@@ -166,8 +173,8 @@ send_notification(volatile __gm__ void *remote_counter_addr, int32_t value, pto:
 
 inline __aicore__ void
 save_expected_notification_counter(AsyncCtx &ctx, volatile __gm__ void *counter_addr, uint32_t expected_value) {
-    CompletionToken token{
-        reinterpret_cast<uint64_t>(counter_addr), expected_value, COMPLETION_ENGINE_SDMA, COMPLETION_TYPE_COUNTER, 0
-    };
-    (void)register_completion_condition(ctx, token);
+    simpler::comm::async::HbgCompletionWriter<AsyncCtx> writer{ctx};
+    (void)simpler::comm::async::counter::submit_request(
+        writer, simpler::comm::async::counter::wait(reinterpret_cast<uint64_t>(counter_addr), expected_value)
+    );
 }

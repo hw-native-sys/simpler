@@ -361,12 +361,6 @@ static uint64_t read_ring_override(const uint64_t *base, int idx) {
 // ring_task_window points at the first slot of a per-ring array in the RuntimeEnv
 // wire struct (0 = unset); hbg keeps one task table and reads slot 0. A per-task
 // entry wins over the compile-time default, and there is nothing between them.
-//
-// The heap takes no configuration: its device region is committed after
-// orchestration, sized to what the graph turned out to need, so there is nothing
-// to resolve up front. RuntimeEnv::ring_heap stays the reclaiming runtime's knob;
-// this function does not resolve it, and the caller reads it only to warn that it
-// reaches nothing here.
 static bool resolve_graph_task_capacity(const uint64_t *ring_task_window, uint64_t *task_capacity) {
     *task_capacity = CHIP_DEFAULT_GRAPH_TASKS;
 
@@ -719,7 +713,12 @@ int32_t commit_host_plan(Runtime *runtime, const HostApi *api, HostPreparePlan &
     const uint64_t image_bytes = plan.image_bytes;
     const int32_t total_tasks = plan.total_tasks;
     const auto &bind_usage = plan.bind_usage;
-    const uint64_t device_arena_bytes = layout.off_copied_end + image_bytes;
+    const auto segments = sm_layout::segment_offsets(sm_layout::image_extents(bind_usage));
+    const bool launch_image = api->launch_owns_execution_image();
+    // Onboard only the working task records and completion bytes live here.
+    // Their immutable fanin and argument pools stay in RTS launch storage.
+    const uint64_t working_sm_bytes = launch_image ? segments.fanin_pool : image_bytes;
+    const uint64_t device_arena_bytes = layout.off_copied_end + working_sm_bytes;
     const BindPhaseMark static_arena_phase = bind_phase_begin();
     runtime->dev.sm_image_bytes = image_bytes;
     if (const int rc = api->setup_static_arena(heap_bytes, /*gm_sm_size=*/0, device_arena_bytes); rc != 0) {
@@ -791,7 +790,9 @@ int32_t commit_host_plan(Runtime *runtime, const HostApi *api, HostPreparePlan &
     // gap — every reader indexes a segment through the layout — which is what makes
     // clearing the whole block per bind unnecessary rather than merely expensive.
     void *staging_addr = nullptr;
-    if (api->acquire_run_image_staging(static_cast<size_t>(upload_bytes), CHIP_ALIGN_SIZE, &staging_addr) != 0 ||
+    if (api->acquire_run_image_staging(
+            static_cast<size_t>(upload_bytes), CHIP_ALIGN_SIZE, &staging_addr, launch_image ? 1 : 0
+        ) != 0 ||
         staging_addr == nullptr) {
         LOG_ERROR("host-orch: staging for a %" PRIu64 "-byte runtime image is unavailable", upload_bytes);
         return PTO_RUNTIME_ERR_INTERNAL;
@@ -814,6 +815,13 @@ int32_t commit_host_plan(Runtime *runtime, const HostApi *api, HostPreparePlan &
         arena_dev + layout.off_copied_begin, upload_base, upload_bytes, bind_usage.fanin_elems, bind_usage.tensor_elems,
         bind_usage.scalar_elems
     );
+    if (launch_image) {
+        const uint64_t storage_field = reinterpret_cast<uint64_t>(device_sm) + offsetof(SharedMemoryHeader, tasks) +
+                                       offsetof(SharedMemoryTaskHeader, initial_storage);
+        runtime->set_execution_image_binding(
+            copied_bytes + sizeof(SharedMemoryHeader), {{storage_field, copied_bytes + segments.storage}}
+        );
+    }
     return total_tasks;
 }
 
@@ -1627,7 +1635,8 @@ extern "C" int publish_run_image_impl(Runtime *runtime, const HostApi *api) {
         LOG_ERROR("publish_run_image_impl: no prepared runtime image to publish");
         return PTO_RUNTIME_ERR_INTERNAL;
     }
-    // The platform snapshots the sources before this record dies. Onboard
+    // The platform copies ordinary metadata and retains the sealed owned image
+    // before this record dies. Onboard
     // launches carry the image in the RTS packet and queue prerequisites
     // before AICPU entry. Synchronous backends copy all regions.
     std::vector<HostMetadataRegion> metadata;

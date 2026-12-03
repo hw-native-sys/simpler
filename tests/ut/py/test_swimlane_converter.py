@@ -10,6 +10,7 @@
 
 import json
 import re
+import sys
 from pathlib import Path
 
 import pytest
@@ -24,7 +25,9 @@ from _task_ids import tmr_task as _tmr
 from simpler_setup.tools import containment
 from simpler_setup.tools import swimlane_converter as sc
 from simpler_setup.tools._runtime_dispatch import CALENDAR_MODEL, HBG_RUNTIME, TMR_RUNTIME
+from simpler_setup.tools.chip_host_context import attach_host_orch
 from simpler_setup.tools.strace_timing import parse_spans, to_host_swimlane
+from simpler_setup.tools.trace_views import split_trace_views
 
 # Every capture names the runtime whose TaskId layout its ids follow — the collector
 # writes it unconditionally, and the decoder refuses a document without it. These
@@ -2168,7 +2171,7 @@ def test_dropped_host_capture_is_visible_and_disables_cross_domain_flows(tmp_pat
         )
 
 
-def test_graph_prepare_phases_create_graph_execution_envelopes(tmp_path):
+def test_graph_prepare_phases_create_independent_execution_tracks(tmp_path):
     out = tmp_path / "trace.json"
     outer_a = 3
     outer_b = 7
@@ -2198,20 +2201,14 @@ def test_graph_prepare_phases_create_graph_execution_envelopes(tmp_path):
 
     with open(out) as f:
         events = json.load(f)["traceEvents"]
-    assert any(
-        event.get("ph") == "M" and event.get("pid") == 5 and event.get("args", {}).get("name") == "Graph Execution"
-        for event in events
-    )
-    graph_events = [event for event in events if event.get("cat") == "graph_execution"]
-    assert [event["args"]["outer_task_id"] for event in graph_events] == [outer_a, outer_b]
-    assert graph_events[0]["args"]["visible_sub_task_count"] == 2
-    assert graph_events[0]["args"]["prepare_slice_count"] == 2
-    assert graph_events[0]["ts"] == 1.0
-    assert graph_events[0]["dur"] == 4.0
-    assert (
-        sum(event.get("cat") == "scheduler" and event.get("name", "").startswith("graph_prepare(") for event in events)
-        == 3
-    )
+    assert not any(event.get("pid") == 5 for event in events)
+    graph_events = [event for event in events if event.get("args", {}).get("stage")]
+    prepare = [e for e in graph_events if e["args"].get("stage") == "prepare_context"]
+    batches = [e for e in graph_events if e["args"].get("stage") == "prepare_batch"]
+    assert len(prepare) == 2
+    assert batches == []
+    assert {e["tid"] for e in prepare + batches} == {30000}
+    assert all(e["pid"] == 2 for e in graph_events)
 
 
 def test_spmd_pred_routes_dependency_to_earliest_slice(tmp_path):
@@ -3749,3 +3746,35 @@ def test_calendar_l1_keeps_graph_task_identity_and_setup_interval(tmp_path):
     assert worker[0]["args"]["kernel-duration-us"] == pytest.approx(9.0)
     assert worker[0]["args"]["local_setup_us"] == pytest.approx(0.5)
     assert worker[0]["args"]["run_epoch"] == 4
+
+
+def test_single_directory_single_conversion_preserves_host_attachment(tmp_path, monkeypatch):
+    root = tmp_path / "dfx_outputs"
+    directory = _write_hbg_l3_rank(root, 0, host_shift_ns=0, task_id=7)
+    path = directory / "chip_swimlane_records.json"
+    log = directory / "host_clock_alignment.1000.log"
+    lines = [
+        line + " run_id=17 dispatch_id=1 slot_id=0 generation=1 run_epoch=0" if "name=chip.run ts=" in line else line
+        for line in log.read_text().splitlines()
+    ]
+    lines.append(
+        "[STRACE] v=1 pid=1000 tid=1000 inv=1 hid=abc depth=2 name=chip.run.runner_run.aicpu_launch ts=2000 dur=0"
+    )
+    log.write_text("\n".join(lines) + "\n")
+    (directory / "host_phase_records.jsonl").write_text(
+        json.dumps(
+            dict(pid=1000, inv=1, records=[dict(phase="graph_submit", start_ns=1500, end_ns=1800, tid=1000, detail=1)])
+        )
+        + "\n"
+    )
+    single = tmp_path / "single.json"
+    monkeypatch.setattr(sys, "argv", ["converter", str(path), "-o", str(single)])
+    assert sc.main() == 0
+    identity = json.loads(path.read_text())["metadata"]["clock_alignment"]["host_identity"]
+    args = sc._build_parser().parse_args([str(root), "--dispatch", "d0", "-o", str(tmp_path / "merged.json")])
+    sc._generate_l3_trace(args, root)
+    assert json.loads(path.read_text())["metadata"]["clock_alignment"]["host_identity"] == identity
+    assert sc.main() == 0
+    host, chip = split_trace_views(json.loads(single.read_text()))
+    attached = attach_host_orch(host, chip)
+    assert attached["metadata"]["host_orch_context"]["native_identity"] == identity

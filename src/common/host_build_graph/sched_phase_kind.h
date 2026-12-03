@@ -57,29 +57,34 @@ namespace simpler::hbg {
  *   host-side gap reconstruction used for an AICPU capture.
  */
 enum class SchedPhaseKind : uint8_t {
-    Complete = 0,            // Observe FINs and run completion work inline.
-                             // tasks_processed = finished subtasks + sub-block retires.
-    Dispatch = 1,            // Publish ready tasks to AICore.
-                             // tasks_processed = subtasks published.
-    Dummy = 2,               // Explicit-dummy and false-predicate drain.
-                             // tasks_processed = dummy tasks consumed.
-    EarlyDispatch = 3,       // Pre-stage a flagged producer's gated consumers.
-                             // tasks_processed = blocks staged.
-    Drain = 5,               // sync_start stop-the-world drain attempt.
-    DrainPrepare = 6,        // Nested sync_start staging prepare pass.
-                             // tasks_processed = subtasks prepared.
-    DrainPublish = 7,        // Nested sync_start MMIO publication pass.
-                             // tasks_processed = subtasks published.
-    AsyncPoll = 8,           // Async-engine completion polling.
-                             // tasks_processed = async subtasks completed.
-    GraphPrepare = 9,        // Bounded Graph Definition materialization slice.
-                             // tasks_processed = sub-tasks patched.
-    ResolveStandalone = 10,  // Dedicated resolution-thread work.
-                             // tasks_processed = completed SPSC slots.
-    Bootstrap = 11,          // AICore scheduler bring-up.
-                             // tasks_processed = tasks held at bootstrap.
-    StateProbe = 12,         // Scheduler-local Dispatch Slot / Ready state read.
-    Idle = 15,               // AICore scheduler spin with no progress.
+    Complete = 0,              // Observe FINs and run completion work inline.
+                               // tasks_processed = finished subtasks + sub-block retires.
+    Dispatch = 1,              // Publish ready tasks to AICore.
+                               // tasks_processed = subtasks published.
+    Dummy = 2,                 // Explicit-dummy and false-predicate drain.
+                               // tasks_processed = dummy tasks consumed.
+    EarlyDispatch = 3,         // Pre-stage a flagged producer's gated consumers.
+                               // tasks_processed = blocks staged.
+    Drain = 5,                 // sync_start stop-the-world drain attempt.
+    DrainPrepare = 6,          // Nested sync_start staging prepare pass.
+                               // tasks_processed = subtasks prepared.
+    DrainPublish = 7,          // Nested sync_start MMIO publication pass.
+                               // tasks_processed = subtasks published.
+    AsyncPoll = 8,             // Async-engine completion polling.
+                               // tasks_processed = async subtasks completed.
+    GraphLocalize = 210,       // Graph instance initialization; tasks_processed = logical task count.
+    GraphQueued = 211,         // Materialization queue insertion timestamp.
+    GraphExternalReady = 212,  // First external dependency gate opening timestamp.
+    GraphPublish = 213,        // Publish a materialized range and register dependencies.
+    GraphComplete = 214,       // Graph completion and external consumer release interval.
+    GraphPrepare = 9,          // Bounded Graph Definition materialization slice.
+                               // tasks_processed = sub-tasks patched.
+    ResolveStandalone = 10,    // Dedicated resolution-thread work.
+                               // tasks_processed = completed SPSC slots.
+    Bootstrap = 11,            // AICore scheduler bring-up.
+                               // tasks_processed = tasks held at bootstrap.
+    StateProbe = 12,           // Scheduler-local Dispatch Slot / Ready state read.
+    Idle = 15,                 // AICore scheduler spin with no progress.
     ScalarWindow = 16,
     ScalarCompletions = 18,
     ScalarGraphControl = 19,
@@ -199,6 +204,16 @@ constexpr const char *sched_phase_kind_name(SchedPhaseKind kind) {
         return "drain_publish";
     case SchedPhaseKind::AsyncPoll:
         return "async_poll";
+    case SchedPhaseKind::GraphLocalize:
+        return "graph_localize";
+    case SchedPhaseKind::GraphQueued:
+        return "graph_queued";
+    case SchedPhaseKind::GraphExternalReady:
+        return "graph_external_ready";
+    case SchedPhaseKind::GraphPublish:
+        return "graph_publish";
+    case SchedPhaseKind::GraphComplete:
+        return "graph_complete";
     case SchedPhaseKind::GraphPrepare:
         return "graph_prepare";
     case SchedPhaseKind::ResolveStandalone:
@@ -404,10 +419,13 @@ constexpr const char *sched_phase_kind_name(SchedPhaseKind kind) {
 }
 
 // Whether a record of this phase names the task it acted on, which decides whether the
-// exporter writes phase_data.task_id or null. GraphPrepare names the outer modular task
-// whose Definition it expanded; every other phase of this runtime acts on a batch rather
-// than one task, and its task_id field holds nothing.
-constexpr bool sched_phase_carries_task_id(SchedPhaseKind kind) { return kind == SchedPhaseKind::GraphPrepare; }
+// exporter writes phase_data.task_id or null. Graph lifecycle records name their
+// outer modular task. Other phases act on a batch and carry no task identity.
+constexpr bool sched_phase_carries_task_id(SchedPhaseKind kind) {
+    return kind == SchedPhaseKind::GraphPrepare || kind == SchedPhaseKind::GraphLocalize ||
+           kind == SchedPhaseKind::GraphQueued || kind == SchedPhaseKind::GraphExternalReady ||
+           kind == SchedPhaseKind::GraphPublish || kind == SchedPhaseKind::GraphComplete;
+}
 
 // Whether a record of this phase carries the ready-queue hit/miss deltas, which decides
 // whether the exporter writes them beside it. They are a property of a pop attempt, so

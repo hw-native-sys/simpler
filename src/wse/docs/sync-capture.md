@@ -6,7 +6,9 @@ Every PE obtains the kernel region from its Core's GlobalContext. For example,
 `get_kernel_sync_region(args).at(0, sizeof(uint32_t), alignof(uint32_t))` resolves
 the first word. A producer can issue an ordinary release store there and a
 consumer an acquire load. The Host calendar assigns words for predecessors,
-Block completion and Group arrivals in the other region. Instrumentation
+Block completion and Group arrivals in the other region. DMA completion slots
+occupy its tail. DMA can also publish a release notification to an application
+word, which a consumer PE can observe directly. Instrumentation
 rejects a captured kernel access crossing into the calendar region.
 
 ## Capture one execution
@@ -52,7 +54,7 @@ The caller can declare which word publishes which data interval. For the example
 }
 ```
 
-The check covers one producer invocation and one consumer invocation, with one lifetime for the protected interval. It requires the all-access mode and measured data operands. If any protected access uses TLOAD or TSTORE, add `--tile-detail operands`. The checker takes the union of the actual operand byte intervals, including holes and repeated addresses. A logical Tile footprint and an aggregate byte count leave coverage unresolved. A protocol link identifies the unique release that can explain a successful acquire of the declared value in this run.
+The check covers one producer invocation and one consumer invocation, with one lifetime for the protected interval. It requires the all-access mode and measured data operands. If any protected access is grouped as a PTO memory instruction, add `--tile-detail operands`. The checker takes the union of the actual operand byte intervals, including holes and repeated addresses. A logical Tile footprint and an aggregate byte count leave coverage unresolved. A protocol link identifies the unique release that can explain a successful acquire of the declared value in this run.
 
 | Verdict | Evidence |
 | ------- | -------- |

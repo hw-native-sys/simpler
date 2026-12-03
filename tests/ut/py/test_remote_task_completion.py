@@ -12,10 +12,11 @@ import socket
 import struct
 from types import SimpleNamespace
 from typing import cast
+from unittest.mock import Mock
 
 import pytest
 from simpler import remote_l3_session
-from simpler.remote_l3_protocol import Frame, FrameHeader, FrameType, decode_frame
+from simpler.remote_l3_protocol import CallableKind, Frame, FrameHeader, FrameType, decode_frame
 from simpler.task_interface import CallConfig, TaskArgs
 from simpler.worker import Worker
 
@@ -41,6 +42,8 @@ def test_task_completed_runs_after_drain_before_completion(monkeypatch, failure)
                 events.append("reply")
 
     class InnerWorker:
+        level = 3
+
         def run(self, fn, args, config):
             events.append("entry")
             fn(None, args, config)
@@ -80,6 +83,61 @@ def test_task_completed_runs_after_drain_before_completion(monkeypatch, failure)
         int(failure is not None),
         int(failure is not None),
     ]
+
+
+@pytest.mark.parametrize("fatal", [False, True])
+def test_l2_task_rejection_or_terminal_failure(monkeypatch, fatal):
+    digest = bytes.fromhex("ab" * 32)
+    frames = iter(
+        (
+            Frame(FrameHeader(FrameType.TASK, 1, 3, 1), b"reject" if not fatal else b"run"),
+            Frame(FrameHeader(FrameType.TASK, 1, 3, 2), b"run"),
+            Frame(FrameHeader(FrameType.SHUTDOWN, 1, 3, 3), b""),
+        )
+    )
+    received = []
+    replies = []
+    worker = Mock(level=2)
+    if fatal:
+        worker.run.side_effect = RuntimeError("device execution failed")
+
+    def read(_conn):
+        frame = next(frames)
+        received.append(frame.header.frame_type)
+        return frame
+
+    def materialize(payload, *_args, **_kwargs):
+        if payload == b"reject":
+            raise ValueError("stale buffer reference")
+        return TaskArgs(), []
+
+    monkeypatch.setattr(remote_l3_session, "read_frame", read)
+    monkeypatch.setattr(
+        remote_l3_session,
+        "decode_task_payload",
+        lambda payload: SimpleNamespace(callable_digest=digest, args=payload, config=CallConfig()),
+    )
+    monkeypatch.setattr(remote_l3_session, "_materialize_task_args", materialize)
+    monkeypatch.setattr(remote_l3_session, "_level_capture_prefix", lambda prefix, _worker: prefix)
+    conn = Mock(sendall=lambda data: replies.append(decode_frame(data)))
+
+    def run():
+        remote_l3_session._run_command_loop(
+            conn, {"session_id": 1, "worker_id": 3}, worker, {(CallableKind.CHIP_CALLABLE, digest): Mock()}
+        )
+
+    if fatal:
+        with pytest.raises(RuntimeError, match="device execution failed"):
+            run()
+        worker._close_framework.assert_called_once()
+        assert received == [FrameType.TASK]
+        assert [reply.header.frame_type for reply in replies] == [FrameType.HELLO]
+    else:
+        run()
+        worker._close_framework.assert_not_called()
+        assert received == [FrameType.TASK, FrameType.TASK, FrameType.SHUTDOWN]
+        assert [struct.unpack_from("<Qi", reply.payload)[1] for reply in replies[1:]] == [1, 0]
+    worker.run.assert_called_once()
 
 
 if __name__ == "__main__":

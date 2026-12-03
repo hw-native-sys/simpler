@@ -163,7 +163,10 @@ def _validate_task_event(row):
             raise ValueError(f"invalid calendar task event {field}")
     if not 0 <= row["block_index"] < row["block_count"] or row["cluster_lane"] >= 3 or row["cycles"] == 0:
         raise ValueError("invalid calendar task event coordinates or timestamp")
-    if row["kind"].startswith("peer_dmb_"):
+    if row["kind"] == "peer_dmb_initial_proof" and "token" not in row:
+        if type(row.get("ready_inputs")) is not int or row["ready_inputs"] != 1:
+            raise ValueError("invalid CntNotify completion check without a DMB sample")
+    elif row["kind"].startswith("peer_dmb_"):
         _validate_peer_event(row)
     if row["kind"] == "kernel_end":
         dispatch, start, finish = (

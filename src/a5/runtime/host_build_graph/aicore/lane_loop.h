@@ -19,6 +19,7 @@
 #include "aicore/pmu_collector_aicore.h"
 #include "common/device_phase.h"
 #include "common/platform_config.h"
+#include "host_build_graph/tensor.h"
 #include "async_completion_types.h"
 #include "scheduler/async_completion.h"
 #include "dispatch_payload.h"
@@ -43,8 +44,6 @@ namespace {
 
 typedef void (*PercounterKernelFunc)(__gm__ int64_t *);
 
-/** How often a spinning lane looks at the lifecycle notification and the error word. */
-inline constexpr uint32_t PERCOUNTER_SPIN_CHECK_INTERVAL = 64;
 // The lifecycle word is shared by all lanes, including ones idle for the entire graph.
 inline constexpr uint64_t PERCOUNTER_EXIT_POLL_CYCLES = 16 * (PLATFORM_PROF_SYS_CNT_FREQ / 1000000);  // 16 us
 
@@ -68,8 +67,6 @@ struct LaneConfig {
     mutable const __gm__ CalendarPeerEndpoint *peer_endpoints{nullptr};
     mutable bool peer_dmb_source_in_use{false};
     __gm__ volatile uint32_t *lifecycle_notify;
-    mutable uint64_t last_exit_poll{0};
-    mutable bool async_inputs_active{false};
     __gm__ PercounterControl *control;
     bool args_dump_enabled{false};
     uint64_t pmu_reg_base{0};
@@ -84,6 +81,12 @@ struct LaneConfig {
     uint32_t cluster_count;
     uint32_t aiv_per_cluster;
     PERCOUNTER_SSBUF PercounterSsbufRegion *ssbuf;
+    PERCOUNTER_SSBUF PercounterInvocationContext *lane_context;
+
+    inline __aicore__ void bind_ssbuf(PERCOUNTER_SSBUF PercounterSsbufRegion *region) {
+        ssbuf = region;
+        lane_context = &region->contexts[cluster_lane].value;
+    }
 };
 
 // The next callable owns the entire UB. A previous DMA must finish reading our
@@ -178,23 +181,16 @@ percounter_fail(const LaneConfig &cfg, SchedulerGraphResult result, int64_t task
         percounter_gm_store(cfg.control->lane_error_claim, uint64_t{2});
 }
 
-inline __aicore__ bool percounter_exit_signalled(const LaneConfig &cfg, uint64_t now) {
-    if (now - cfg.last_exit_poll < PERCOUNTER_EXIT_POLL_CYCLES) return false;
-    cfg.last_exit_poll = now;
+inline __aicore__ bool percounter_exit_signalled(const LaneConfig &cfg, uint64_t &last_poll) {
+    const uint64_t now = get_sys_cnt_aicore();
+    if (now - last_poll < PERCOUNTER_EXIT_POLL_CYCLES) return false;
+    last_poll = now;
     return (percounter_soc_sram_read(*cfg.lifecycle_notify) & AICORE_LIFECYCLE_EXIT_BIT) != 0;
 }
 
-inline __aicore__ bool percounter_exit_signalled(const LaneConfig &cfg) {
-    return percounter_exit_signalled(cfg, get_sys_cnt_aicore());
-}
-
-/** True when the lane should stop: EXIT is signalled or some lane has failed. */
-inline __aicore__ bool percounter_should_stop(const LaneConfig &cfg, bool check_exit = true) {
-    return percounter_gm_read(cfg.control->lane_error) != 0 || (check_exit && percounter_exit_signalled(cfg));
-}
-
 inline __aicore__ __gm__ pto2::resident::AsyncGroupData *percounter_init_async_record(
-    __gm__ PercounterControl *control, int block_idx, uint64_t group_offset, uint64_t run_epoch
+    __gm__ PercounterControl *control, int block_idx, uint64_t group_offset, uint64_t entries_offset,
+    uint64_t run_epoch, uint32_t cluster_count
 ) {
     using pto2::resident::AsyncGroupData;
     const uint64_t lane = static_cast<uint64_t>(block_idx);
@@ -213,9 +209,9 @@ inline __aicore__ __gm__ pto2::resident::AsyncGroupData *percounter_init_async_r
     record->reservation_begin = 0;
     record->reservation_written = 0;
     record->state = pto2::resident::AsyncPublicationState::OPEN;
-    record->sdma_guards_offset = percounter_gm_read(control->sdma_guards_offset);
-    record->sdma_guard_count = static_cast<uint32_t>(percounter_gm_read(control->cluster_count));
-    record->entries_offset = percounter_gm_read(control->async_entries_offset) + lane * record->entries_bytes;
+    record->sdma_guards_offset = control->sdma_guards_offset;
+    record->sdma_guard_count = cluster_count;
+    record->entries_offset = entries_offset;
     for (uint64_t offset = 0; offset < sizeof(AsyncGroupData); offset += 64)
         dcci(reinterpret_cast<__gm__ uint8_t *>(record) + offset, SINGLE_CACHE_LINE, CACHELINE_OUT);
     dsb((mem_dsb_t)0);
@@ -223,47 +219,108 @@ inline __aicore__ __gm__ pto2::resident::AsyncGroupData *percounter_init_async_r
 }
 
 struct CalendarKernelCall {
-    uint64_t function;
-    __gm__ DispatchPayload *arguments;
+    PercounterKernelFunc kernel;
+    __gm__ int64_t *arguments;
+    __gm__ TaskTimingRecord *timing_slot;
 };
 
-inline __aicore__ CalendarKernelCall percounter_prepare_kernel_call(
-    const LaneConfig &cfg, const __gm__ CalendarDispatch &dispatch, uint32_t block, uint32_t blocks, uint64_t entry
+struct PercounterLaneBinding {
+    __gm__ pto2::resident::AsyncGroupData *group;
+    uint64_t group_offset;
+    uint64_t entries_offset;
+    uint64_t run_epoch;
+    __gm__ TaskTimingRecord *task_timing_slots;
+    __gm__ PercounterCounter *counters;
+    __gm__ PercounterAsyncCompletion *async_completions;
+    uint64_t async_completion_capacity;
+    uint64_t task_count;
+    uint64_t image_bytes;
+    uint64_t calendar_offset;
+    uint64_t profiling_level;
+    bool valid_task_count;
+    bool args_dump_enabled;
+};
+
+inline __aicore__ PercounterLaneBinding
+percounter_prepare_lane_binding(__gm__ PercounterControl *control, int block_idx, uint32_t cluster_count) {
+    const uint64_t worker = static_cast<uint64_t>(block_idx);
+    const uint64_t group_offset = control->async_groups_offset + worker * sizeof(pto2::resident::AsyncGroupData);
+    const uint64_t entries_offset =
+        control->async_entries_offset + worker * PERCOUNTER_ASYNC_CAPACITY * sizeof(DeferredCompletionEntry);
+    const uint64_t run_epoch = control->async_run_epoch;
+    // The host owns these fields. AICPU publishes topology and endpoints at START.
+    PercounterLaneBinding binding{};
+    binding.group =
+        percounter_init_async_record(control, block_idx, group_offset, entries_offset, run_epoch, cluster_count);
+    binding.group_offset = group_offset;
+    binding.entries_offset = entries_offset;
+    binding.run_epoch = run_epoch;
+    const uint64_t timing_offset = control->task_timing_offset;
+    if (timing_offset != 0)
+        binding.task_timing_slots =
+            scheduler_state_at<TaskTimingRecord>(control, timing_offset) + block_idx * NUM_TASK_TIMING_SLOTS;
+    binding.counters = scheduler_state_at<PercounterCounter>(control, control->counters_offset);
+    binding.async_completions =
+        scheduler_state_at<PercounterAsyncCompletion>(control, control->async_completions_offset);
+    binding.async_completion_capacity = control->async_completion_capacity;
+    binding.task_count = control->task_count;
+    binding.image_bytes = control->image_bytes;
+    binding.calendar_offset = control->calendar_offset;
+    binding.profiling_level = control->profiling_level;
+    binding.valid_task_count = control->table_task_count == control->graph_storage_count;
+    binding.args_dump_enabled = control->args_dump_offset != 0;
+    return binding;
+}
+
+inline __aicore__ bool percounter_prepare_kernel_call(
+    const LaneConfig &cfg, const __gm__ CalendarDispatch &dispatch, const __gm__ CalendarExecutionExtra &extra,
+    uint32_t block, uint32_t blocks, uint16_t row_flags, uint64_t entry, CalendarKernelCall &call
 ) {
     ProfileScope scope(cfg.scalar, ProfilePhase::BindContext, entry);
     const __gm__ volatile CalendarDispatch &binding = dispatch;
-    CalendarKernelCall call{binding.kernel_entry, reinterpret_cast<__gm__ DispatchPayload *>(binding.args_address)};
-    auto *context = &cfg.ssbuf->contexts[cfg.cluster_lane].value;
+    const uint64_t function = binding.kernel_entry;
+    auto *payload = reinterpret_cast<__gm__ DispatchPayload *>(binding.args_address);
+    if (function == 0 || payload == nullptr) {
+        percounter_fail(
+            cfg, SchedulerGraphResult::INVALID_CALLABLE, extra.task_id, row_flags & CALENDAR_EXEC_ROLE_MASK
+        );
+        return false;
+    }
+#if defined(__CCE_AICORE__)
+    const uint32_t argument_bytes = extra.prefetch.argument_bytes;
+    for (uint32_t offset = 0; offset < argument_bytes; offset += CALENDAR_PREFETCH_LINE_BYTES)
+        dc_preload(payload->args, offset);
+    const uint32_t tensor_bytes = extra.prefetch.tensor_bytes;
+    auto *tensors =
+        reinterpret_cast<__gm__ uint64_t *>(reinterpret_cast<uint64_t>(payload->args) - extra.prefetch.tensor_distance);
+    for (uint32_t offset = 0; offset < tensor_bytes; offset += sizeof(simpler::hbg::Tensor))
+        dc_preload(tensors, offset);
+#endif
+    call.kernel = reinterpret_cast<PercounterKernelFunc>(function);
+    call.arguments = reinterpret_cast<__gm__ int64_t *>(payload->args);
+    if (__builtin_expect(cfg.task_timing_slots != nullptr, false)) {
+        const int32_t timing_slot =
+            static_cast<int32_t>((row_flags >> CALENDAR_TASK_TIMING_SHIFT) & CALENDAR_TASK_TIMING_MASK) - 1;
+        if (timing_slot >= 0 && timing_slot < NUM_TASK_TIMING_SLOTS)
+            call.timing_slot = cfg.task_timing_slots + timing_slot;
+    }
+    auto *context = cfg.lane_context;
     percounter_ssbuf_store_field(&context->local.block_idx, static_cast<int32_t>(block));
     percounter_ssbuf_store_field(&context->local.block_num, static_cast<int32_t>(blocks));
-    return call;
+    return true;
 }
 
 template <typename OnReturn>
 inline __aicore__ bool percounter_run_task(
-    const LaneConfig &cfg, const CalendarKernelCall &call, const __gm__ CalendarExecutionExtra *extra, uint32_t role,
-    uint64_t entry, __gm__ CalendarTiming *calendar_timing, __gm__ CalendarPmuCell *pmu, uint16_t row_flags,
+    const LaneConfig &cfg, const CalendarKernelCall &call, const __gm__ CalendarExecutionExtra *extra, uint64_t entry,
+    __gm__ CalendarTiming *calendar_timing, __gm__ CalendarPmuCell *pmu, bool timing_enabled, bool inputs_ordered,
     OnReturn &&on_return
 ) {
     ProfileScope profile_scope(cfg.scalar, ProfilePhase::Run, entry);
-    const bool timing_enabled = cfg.profile != nullptr || cfg.profile_buffer != nullptr;
-    const uint64_t receive_time = timing_enabled ? get_sys_cnt_aicore() : 0;
-    const uint64_t function = call.function;
-    auto *arguments = call.arguments;
-    if (function == 0 || arguments == nullptr) {
-        percounter_fail(
-            cfg, SchedulerGraphResult::INVALID_CALLABLE, extra == nullptr ? -1 : static_cast<int64_t>(extra->task_id),
-            role
-        );
-        return false;
-    }
-    // Acquire business inputs on the consuming core after its dependencies settle.
-    // Once a run has deferred, even later ordinary rows may reuse the same GM lines.
-    if (!cfg.async_inputs_active)
-        cfg.async_inputs_active =
-            (percounter_soc_sram_read(*cfg.lifecycle_notify) & AICORE_LIFECYCLE_ASYNC_INPUT_BIT) != 0;
-    if (cfg.async_inputs_active) percounter_observe_data_cache(arguments);
-    else percounter_memory_barrier();
+    const uint64_t receive_time = task_profile_compiled || timing_enabled ? get_sys_cnt_aicore() : 0;
+    // The MIX leader already ordered its dependencies before publishing release.
+    // Each other lane orders its own observation here.
+    if (!inputs_ordered) percounter_memory_barrier();
     __gm__ ChipSwimlaneAicoreTaskRecord *record = nullptr;
     if (cfg.profile != nullptr) {
         record = chip_swimlane_aicore_wait_task_record(cfg.profile_head, cfg.profile);
@@ -274,22 +331,16 @@ inline __aicore__ bool percounter_run_task(
     }
 
     percounter_release_dmb_source(cfg);
-    PercounterKernelFunc kernel = reinterpret_cast<PercounterKernelFunc>(function);
     if (pmu != nullptr) pmu_aicore_begin();
     const bool first_kernel = cfg.work_window.start_cycle == 0;
-    __gm__ TaskTimingRecord *slot = nullptr;
-    if (__builtin_expect(cfg.task_timing_slots != nullptr, false)) {
-        const int32_t timing_slot =
-            static_cast<int32_t>((row_flags >> CALENDAR_TASK_TIMING_SHIFT) & CALENDAR_TASK_TIMING_MASK) - 1;
-        if (timing_slot >= 0 && timing_slot < NUM_TASK_TIMING_SLOTS) slot = cfg.task_timing_slots + timing_slot;
-    }
+    auto *slot = call.timing_slot;
     const uint64_t start_time =
         timing_enabled || slot != nullptr || first_kernel || calendar_timing != nullptr ? get_sys_cnt_aicore() : 0;
     if (first_kernel) cfg.work_window.start_cycle = start_time;
     if constexpr (profile_compiled) {
         if (cfg.scalar != nullptr) ++cfg.scalar->depth;
     }
-    kernel(reinterpret_cast<__gm__ int64_t *>(arguments->args));
+    call.kernel(call.arguments);
     const uint64_t kernel_end = timing_enabled || slot != nullptr ? get_sys_cnt_aicore() : 0;
     if (pmu != nullptr) pmu_aicore_end();
     if constexpr (profile_compiled) {
@@ -302,7 +353,7 @@ inline __aicore__ bool percounter_run_task(
     }
     const uint64_t end_time = get_sys_cnt_aicore();
     cfg.work_window.end_cycle = end_time;
-    const bool continue_execution = on_return(end_time);
+    on_return();
     if (slot != nullptr && kernel_end > start_time) {
         if (start_time < slot->dispatch_cycle) slot->dispatch_cycle = start_time;
         if (kernel_end > slot->finish_cycle) slot->finish_cycle = kernel_end;
@@ -328,36 +379,25 @@ inline __aicore__ bool percounter_run_task(
         cfg.pending_stream_record = record;
         cfg.pending_task_valid = true;
     }
-    return continue_execution;
+    return true;
 }
 
-inline __aicore__ bool percounter_clear_mix_signal(const LaneConfig &cfg, uint64_t timeout_cycles) {
-    auto *ready = scheduler_state_at<uint64_t>(cfg.control, cfg.control->mix_signal_ready_offset) + cfg.cluster_index;
-    if (cfg.cluster_lane == 1) {
-        auto &signal = cfg.ssbuf->mix;
-        for (uint32_t lane = 0; lane < PLATFORM_CORES_PER_BLOCKDIM; ++lane) {
-            percounter_ssbuf_store_field(&signal.arrive[lane], uint32_t{0});
-            percounter_ssbuf_store_field(&signal.release[lane], uint32_t{0});
-        }
-        percounter_memory_barrier();
-        percounter_gm_store(*ready, uint64_t{1});
+inline __aicore__ void percounter_clear_mix_signal() {
+    auto &signal = percounter_ssbuf_region(platform_ssbuf_hardware_base_address())->mix;
+    for (uint32_t lane = 0; lane < PLATFORM_CORES_PER_BLOCKDIM; ++lane) {
+        percounter_ssbuf_store_field(&signal.arrive[lane], uint32_t{0});
+        percounter_ssbuf_store_field(&signal.release[lane], uint32_t{0});
     }
-    const uint64_t start = get_sys_cnt_aicore();
-    while (percounter_gm_read(*ready) == 0) {
-        if (percounter_should_stop(cfg)) return false;
-        if (get_sys_cnt_aicore() - start > timeout_cycles) {
-            percounter_fail(cfg, SchedulerGraphResult::TIMEOUT);
-            return false;
-        }
-    }
-    return true;
+    percounter_memory_barrier();
 }
 
 #include "calendar_args_dump.h"
 #include "calendar_loop.h"
 
+template <bool Empty = false>
 inline __aicore__ AicoreWorkWindow run_percounter_lane(
-    __gm__ PercounterControl *control, int block_idx, CoreType core_type, __gm__ volatile uint32_t *lifecycle_notify
+    __gm__ PercounterControl *control, int block_idx, CoreType core_type, __gm__ volatile uint32_t *lifecycle_notify,
+    const PercounterLaneBinding &binding
 ) {
     // The caller invalidates the data cache after observing AICPU READY.
     // Configuration is immutable after that publication; use cached loads here.
@@ -376,14 +416,15 @@ inline __aicore__ AicoreWorkWindow run_percounter_lane(
         return {};
     }
 
+    if constexpr (Empty) return {};
+
     LaneConfig cfg{};
     cfg.lifecycle_notify = lifecycle_notify;
-    cfg.last_exit_poll = get_sys_cnt_aicore();
     PercounterScalarTrace scalar{};
     PercounterScalarBinding scalar_binding;
     uint32_t task_count = 0;
     uint32_t task_dropped = 0;
-    const uint64_t level = control->profiling_level;
+    const uint64_t level = binding.profiling_level;
     if (level >= 2) {
         cfg.profile_buffer =
             scheduler_state_at<PercounterProfileBuffer>(control, control->profile_buffers_offset) + block_idx;
@@ -411,41 +452,32 @@ inline __aicore__ AicoreWorkWindow run_percounter_lane(
     }
     ProfileScope setup_scope(cfg.scalar, ProfilePhase::LaneSetup);
     cfg.control = control;
-    if (control->task_timing_offset != 0)
-        cfg.task_timing_slots = scheduler_state_at<TaskTimingRecord>(control, control->task_timing_offset) +
-                                block_idx * NUM_TASK_TIMING_SLOTS;
-    cfg.counters = scheduler_state_at<PercounterCounter>(control, control->counters_offset);
-    cfg.task_count = control->task_count;
-    if (control->table_task_count != control->graph_storage_count) {
+    cfg.task_timing_slots = binding.task_timing_slots;
+    cfg.counters = binding.counters;
+    cfg.task_count = binding.task_count;
+    if (!binding.valid_task_count) {
         percounter_fail(cfg, SchedulerGraphResult::INVALID_TASK_COUNT);
         return {};
     }
-    const uint64_t async_group_offset = percounter_gm_read(control->async_groups_offset) +
-                                        static_cast<uint64_t>(block_idx) * sizeof(pto2::resident::AsyncGroupData);
-    const uint64_t async_run_epoch = percounter_gm_read(control->async_run_epoch);
-    cfg.async_group = percounter_init_async_record(control, block_idx, async_group_offset, async_run_epoch);
-    cfg.async_entries = scheduler_state_at<DeferredCompletionEntry>(
-        control, control->async_entries_offset +
-                     static_cast<uint64_t>(block_idx) * PERCOUNTER_ASYNC_CAPACITY * sizeof(DeferredCompletionEntry)
-    );
-    cfg.async_completions = scheduler_state_at<PercounterAsyncCompletion>(control, control->async_completions_offset);
-    cfg.async_completion_capacity = control->async_completion_capacity;
+    cfg.async_group = binding.group;
+    cfg.async_entries = scheduler_state_at<DeferredCompletionEntry>(control, binding.entries_offset);
+    cfg.async_completions = binding.async_completions;
+    cfg.async_completion_capacity = binding.async_completion_capacity;
     cfg.cluster_index = coordinate.cluster_index;
     cfg.cluster_lane = coordinate.cluster_lane;
     cfg.cluster_count = static_cast<uint32_t>(cluster_count);
     cfg.aiv_per_cluster = static_cast<uint32_t>(aiv_per_cluster);
 
-    const uint64_t timeout_cycles = control->scheduler_timeout_cycles;
     // Lane setup precedes the first calendar range.
     dsb((mem_dsb_t)0);
-    cfg.ssbuf = percounter_ssbuf_region(platform_ssbuf_hardware_base_address());
-    auto *context = &cfg.ssbuf->contexts[cfg.cluster_lane].value;
+    cfg.bind_ssbuf(percounter_ssbuf_region(platform_ssbuf_hardware_base_address()));
+    auto *context = cfg.lane_context;
     context->global.sub_block_id = cfg.cluster_lane == 2 ? 1 : 0;
     context->global.async_present = 1;
     context->global.async_image_address = reinterpret_cast<uint64_t>(control);
-    context->global.async_image_bytes = percounter_gm_read(control->image_bytes);
-    context->global.async_run_epoch = async_run_epoch;
-    context->global.async_group_offset = async_group_offset;
+    context->global.async_image_bytes = binding.image_bytes;
+    context->global.async_run_epoch = binding.run_epoch;
+    context->global.async_group_offset = binding.group_offset;
     context->global.async_group_index = static_cast<uint32_t>(block_idx);
     context->global.async_output_capture_refused = 0;
     percounter_ssbuf_store_field(&context->async_touched, uint32_t{0});
@@ -455,18 +487,16 @@ inline __aicore__ AicoreWorkWindow run_percounter_lane(
         return {};
     }
 #endif
-    if (control->mix_signal_ready_offset != 0 && !percounter_clear_mix_signal(cfg, timeout_cycles)) return {};
-
     ChipSwimlaneAicoreLocalState profile{};
     if (level == 1 && SIMPLER_GET_DFX_FLAG(get_aicore_profiling_flag(), SIMPLER_DFX_FLAG_CHIP_SWIMLANE)) {
         cfg.profile_head = get_chip_swimlane_aicore_head();
         if (cfg.profile_head != nullptr) cfg.profile = &profile;
     }
     setup_scope.close();
-    cfg.args_dump_enabled = percounter_gm_read(control->args_dump_offset) != 0;
+    cfg.args_dump_enabled = binding.args_dump_enabled;
     if (SIMPLER_GET_DFX_FLAG(get_aicore_profiling_flag(), SIMPLER_DFX_FLAG_PMU))
         cfg.pmu_reg_base = get_aicore_pmu_reg_base();
-    percounter_calendar_loop(cfg);
+    percounter_calendar_loop(cfg, binding.calendar_offset, binding.image_bytes);
     percounter_release_dmb_source(cfg);
     percounter_commit_task_timing(cfg);
     if (cfg.profile != nullptr) percounter_flush_stream_records(&profile);
@@ -504,7 +534,7 @@ inline __aicore__ AicoreWorkWindow run_percounter_lane(
 inline __aicore__ bool percounter_ack_rejected_exit(__gm__ uint32_t &request, uint32_t signal) {
     if ((signal & AICORE_LIFECYCLE_EXIT_BIT) == 0) return false;
     percounter_memory_barrier();  // Order the SoC SRAM observation before reading the published GM request.
-    if (percounter_gm_read(request) != (signal & ~AICORE_LIFECYCLE_ASYNC_INPUT_BIT)) return false;
+    if (percounter_gm_read(request) != signal) return false;
     percounter_gm_store(request, uint32_t{0});
     percounter_memory_barrier();
     return true;
@@ -519,17 +549,14 @@ inline __aicore__ PercounterAdmission percounter_wait_for_admission(
     // A worker that first samples the already-published EXIT has no later
     // transition to wait for. The launch-cleared slot disambiguates a retained EXIT.
     if (request != nullptr && percounter_ack_rejected_exit(*request, previous)) return PercounterAdmission::Rejected;
-    uint64_t timeout_cycles = 0;
-    if (control != nullptr) {
-        percounter_observe_data_cache(reinterpret_cast<__gm__ void *>(control));
-        timeout_cycles = percounter_gm_read(control->scheduler_timeout_cycles);
-    }
+    // The timeout is bypass-loaded. START acquires the remaining launch image.
+    const uint64_t timeout_cycles = control != nullptr ? percounter_gm_read(control->scheduler_timeout_cycles) : 0;
     const uint64_t ready_wait_start = get_sys_cnt_aicore();
     const uint64_t poll_cycles = 512U + 16U * static_cast<uint32_t>(block_idx);
     bool timed_out = false;
     for (;;) {
         const uint32_t signal = percounter_soc_sram_read(lifecycle);
-        if (((signal ^ previous) & ~AICORE_LIFECYCLE_ASYNC_INPUT_BIT) != 0) {
+        if (signal != previous) {
             if (signal & AICORE_LIFECYCLE_EXIT_BIT)
                 return request != nullptr && percounter_ack_rejected_exit(*request, signal) ?
                            PercounterAdmission::Rejected :
@@ -555,6 +582,7 @@ inline __aicore__ PercounterAdmission percounter_wait_for_admission(
  * The lane samples the lifecycle generation before reporting, waits for START,
  * executes its ranges and acknowledges the AICPU's EXIT.
  */
+template <bool Empty = false>
 inline __aicore__ void percounter_aicore_execute(__gm__ Runtime *runtime, int block_idx, CoreType core_type) {
     __gm__ Handshake *handshake =
         (__gm__ Handshake *)(&reinterpret_cast<__gm__ RuntimeSharedState *>(runtime->dev.shared_state_addr)
@@ -570,6 +598,25 @@ inline __aicore__ void percounter_aicore_execute(__gm__ Runtime *runtime, int bl
     if (lifecycle == nullptr) return;
     const uint32_t previous = percounter_soc_sram_read(*lifecycle);
     percounter_memory_barrier();  // Complete the sample before discovery can authorize START or EXIT.
+
+    const bool valid_control =
+        control != nullptr && reinterpret_cast<uint64_t>(control) % alignof(PercounterControl) == 0;
+#if defined(__CCE_AICORE__)
+    // A preceding invocation may have left the physical core in atomic store mode.
+    set_atomic_none();
+#endif
+    PercounterLaneBinding binding{};
+    if (valid_control) {
+        const int32_t clusters = runtime->dev.worker_count / PLATFORM_CORES_PER_BLOCKDIM;
+        percounter_observe_data_cache(reinterpret_cast<__gm__ void *>(control));
+        binding = percounter_prepare_lane_binding(control, block_idx, static_cast<uint32_t>(clusters));
+        const int32_t vector_rank = block_idx - clusters;
+        // START follows discovery of every lane. The V0 report includes the
+        // completion of this cluster's SSBUF initialization.
+        if (core_type == CoreType::AIV && vector_rank >= 0 && vector_rank % PLATFORM_AIV_CORES_PER_BLOCKDIM == 0 &&
+            percounter_gm_read(control->requires_mix_init) != 0)
+            percounter_clear_mix_signal();
+    }
 
     const uint64_t report_epoch = get_aicore_report_epoch();
     handshake->work_start_cycle = 0;
@@ -589,8 +636,6 @@ inline __aicore__ void percounter_aicore_execute(__gm__ Runtime *runtime, int bl
     dcci(handshake, SINGLE_CACHE_LINE, CACHELINE_OUT);
     dsb((mem_dsb_t)0);
 
-    const bool valid_control =
-        control != nullptr && reinterpret_cast<uint64_t>(control) % alignof(PercounterControl) == 0;
     // The rejection slots are available even when the calendar control is malformed.
     auto *requests = reinterpret_cast<__gm__ uint32_t *>(runtime->dev.scheduler_bootstrap.rejected_exit_address);
     const auto admission = percounter_wait_for_admission(
@@ -600,12 +645,8 @@ inline __aicore__ void percounter_aicore_execute(__gm__ Runtime *runtime, int bl
     if (admission == PercounterAdmission::Rejected) return;
     if (admission == PercounterAdmission::Start) {
         percounter_observe_data_cache(reinterpret_cast<__gm__ void *>(control));
-#if defined(__CCE_AICORE__)
-        // A preceding invocation may have left the physical core in atomic store mode.
-        set_atomic_none();
-#endif
         write_reg(RegId::COND, AICORE_IDLE_VALUE);
-        const auto work_window = run_percounter_lane(control, block_idx, core_type, lifecycle);
+        const auto work_window = run_percounter_lane<Empty>(control, block_idx, core_type, lifecycle, binding);
         handshake->work_start_cycle = work_window.start_cycle;
         handshake->work_end_cycle = work_window.end_cycle;
         dcci(handshake, SINGLE_CACHE_LINE, CACHELINE_OUT);

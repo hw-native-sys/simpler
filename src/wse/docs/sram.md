@@ -2,7 +2,7 @@
 
 WSE establishes its memory windows when the Worker initializes. The platform
 provides one local application window per Core, a shared sync SRAM window on
-each chip, and an optional chip-global memory window. Addresses and lengths belong to the
+each Device, and an optional global memory (GM) window. Addresses and lengths belong to the
 device context and stay valid until it closes.
 
 The simulation configures each Core's total SRAM capacity and runtime
@@ -13,15 +13,31 @@ A Core's block starts after the **full capacities** of preceding Cores.
 Applications query each window so their layouts also work on platforms that
 map the windows at different device addresses.
 
-The simulation spec sets the chip-global window capacity with
-`hardware.global_memory_bytes`. A zero capacity disables this window.
+The WSE spec sets `hardware.devices_per_gm_domain` to four. In a local L3
+Worker, each consecutive group of four Device IDs shares one GM domain.
+Devices 0–3 address domain 0, Devices 4–7 address domain 1, and so on.
+An L3 Worker may start any subset in any order. Each domain belongs to that
+Worker. Its lowest participating Device ID accounts for the full GM capacity
+in `committed_device_memory`. The spec sets the capacity of **one domain** with
+`hardware.global_memory_bytes`. Zero disables its window. Each standalone L2
+Worker and each new L3 Worker initializes its own storage.
+
+During local L3 startup the parent creates a private directory and passes its
+path and the physical Device list to each child. After fork, the WSE runtime
+uses its compiled spec to open the backing for its domain. The parent removes
+the directory after all children have attached. Their mappings remain valid
+until their native contexts are destroyed, including across device
+finalization and reinitialization on the same context. A child that cannot
+attach fails Worker initialization and reports its Device and the reason.
+
 Host copies can populate both local and global windows. Moving data from
 global memory to a Core during execution requires a separate transfer.
 
 The fixed device specification sets two capacities, `hardware.kernel_sync_sram_bytes`
 and `hardware.calendar_sync_sram_bytes`. Each executing Core receives the same
 kernel base and extent in its GlobalContext. The Host planner assigns dependency
-words within the calendar region. The platform initializes the memory when
+words from the start of the calendar region. Its tail holds one DMA completion
+word per submission slot, separately from application notification words. The platform initializes the memory when
 creating the Worker. Kernel words persist between submissions until their owners
 reset them at a safe synchronization point.
 
@@ -48,9 +64,23 @@ finally:
 ```
 
 `get_base_addr(coreid=0)` also selects local SRAM. The explicit form is
-`get_base_addr(memory="local", coreid=0)`. Global memory has chip scope and
-takes no Core ID. When global memory is disabled, querying it reports that
+`get_base_addr(memory="local", coreid=0)`. Global memory takes no Core ID. When global memory is disabled, querying it reports that
 the window is unavailable.
+
+At L3, `worker_id` indexes the configured list. For `device_ids=[3, 1]`,
+child 0 is Device 3 and child 1 is Device 1. Both addresses refer to the same
+KV bytes in domain 0, and Device 1 accounts for its capacity.
+
+```python
+kv_offset = 4096
+producer_kv = worker.get_base_addr(memory="global", worker_id=0) + kv_offset
+consumer_kv = worker.get_base_addr(memory="global", worker_id=1) + kv_offset
+```
+
+Build the producer's Tensor argument from `producer_kv` and the consumer's
+from `consumer_kv`. Each handle belongs to its child process. Order the
+consumer submission after producer completion when it needs the updated KV.
+For `device_ids=[3, 4]`, the same queries address independent domains.
 
 Address arithmetic and copy offsets are in bytes. A derived address retains
 its original window identity and available length. Copies must fit in that
@@ -58,6 +88,47 @@ window, including when the adjacent address belongs to another Core.
 Application copies cannot write the runtime reservation. Layouts that need
 object-level overlap checks must also track the offset and length of each
 object placed within a window.
+
+## Asynchronous remote reads
+
+At Worker initialization wsesim starts one DMA thread per configured Core.
+All four PEs submit to their Core's engine. Each PE owns two descriptor slots
+in the Core's runtime reserve. The SRAM report lists each pool as
+`dma_descriptors` and gives the offset and size of the completion slots
+in `sync_memory`. Engines sleep while idle and are joined before the Worker
+releases its memory.
+
+A kernel includes `wse/dma.h` and supplies pointers into one remote Core's
+application SRAM and its own local application SRAM. For example, this reads
+three 64-byte rows starting 256 bytes apart into three adjacent local rows.
+
+```cpp
+wse::DmaTransfer copy{dst, src, 3, 64, 256, 64};
+auto event = wse::dma_submit(args, copy);
+// The issuing PE can compute on other data here.
+wse::dma_wait(args, event);
+wse::dma_release(args, event);
+```
+
+Use one row for a contiguous transfer. All strides are in bytes between row
+starts. Destination rows must be disjoint. The runtime checks both windows
+before accepting a request. Each event identifies one transfer, and later
+requests can finish first. Retain the event until every user is done with it.
+Trying to submit with both of the issuing PE's slots occupied reports an error.
+
+The producer must publish source readiness before submission and keep the source
+stable until completion. For consumption by another PE, set `notify_address`
+to an aligned application sync word and `notify_value` to its expected value.
+The engine publishes it with release ordering after all destination rows are
+visible. The consumer can acquire that word and load its local Tile. Reuse the
+destination only after its consumers have finished. The completion notification
+and destination lifetime are separate.
+
+The [DMA exchange scene](../../../tests/st/wse/host_build_graph/dma/test_dma_exchange.py)
+exercises two PEs on Core 6 reading Core 2. Chip swimlane capture shows the
+submitting PE and the executing DMA. Memory capture records the transferred
+rows and the subsequent local Tile reads separately. These CPU timestamps
+describe the observed run; chip bandwidth and latency require a timing model.
 
 ## Lifetime
 
@@ -99,8 +170,8 @@ In `cores`, compare each `runtime_used` with its `reserve`. The valid runtime
 address interval is `[runtime_base, runtime_base + reserve)`.
 The `sync_memory` entry gives the chip-wide base and capacity, application
 size, runtime offset and size, and each allocated calendar word's offset,
-width, initial value, target and role. `global_memory` gives the chip-global
-base and capacity. The simulator reserves
+width, initial value, target and role. `global_memory` gives the Device's mapped GM
+base and domain capacity. The simulator reserves
 virtual memory at init and the OS backs pages as they are touched. The
 committed-memory count describes modeled capacity, and `application_used`
 includes the whole registered local application window. Tracking written bytes
@@ -122,14 +193,14 @@ task placement changes.
 
 ## Trace application memory in wsesim
 
-The optional Linux AArch64 collector measures application memory in a run with
-one Worker and one submission. It resolves each executed CPU ELF operand against
+The optional Linux AArch64 collector measures application memory for a standalone
+Worker or the local Device children of one L3 Worker. It resolves each executed CPU ELF operand against
 the Worker's configured windows. An access to the issuing Core's SRAM is local,
-an access to another Core's SRAM is remote, and the chip's global window has
+an access to another Core's SRAM is remote, and the Device's GM window has
 its own category. Host copies are recorded after a successful transfer.
 
 Build the client with the DynamoRIO SDK. Start a workload with the capture
-launcher so it compiles the PE kernels with WSE Tile probes. An existing kernel
+launcher so it compiles the PE kernels with WSE instruction probes. An existing kernel
 ELF needs to be rebuilt to expose those probes. The workload uses the ordinary
 PTO calls and sets `enable_chip_swimlane` to its desired level for the same
 submission. Use a fresh output directory.
@@ -142,16 +213,25 @@ run_dir=build/ss-group-memory
 python -m simpler_setup.tools.wse.memory_capture --mode all \
     --drrun "$DYNAMORIO_ROOT/bin64/drrun" \
     --client build/wse-memory-client/libwse_memory_trace.so "$run_dir" -- \
-    python -m tests.st.wse.host_build_graph.memory_access.test_memory_access "$run_dir"
+    "$VIRTUAL_ENV/bin/python" -m tests.st.wse.host_build_graph.memory_access.test_memory_access "$run_dir"
 python -m simpler_setup.tools.swimlane_converter "$run_dir/chip_swimlane_records.json"
 python -m simpler_setup.tools.wse.memory_report "$run_dir"
 ```
 
 | Output | How to use it |
 | ------ | ------------- |
-| `memory_access_records.jsonl` and `memory_accesses.json` | Raw records and decoded Tile/scalar accesses with physical issuer, destination window, offset and bytes. The decoded data can be consumed independently. |
-| `merged_swimlane.json` | Open in Perfetto. Inspect the access on the issuing Core / PE in its kernel interval. Swimlane and access records use the same capture ID and monotonic clock. |
-| `wse_memory_report.html` | Open locally. Step through Host copies, local computation and cross-Core transfers, inspect touched byte ranges and compare measured remote traffic with declared expectations. |
+| `memory_access_records.jsonl` and `memory_accesses.json` | Raw records and decoded Tile, scalar and DMA accesses give the physical issuer, target window, byte ranges and traffic. The decoded data can be consumed independently. |
+| `merged_swimlane.json` | Open in Perfetto. Inspect PE instructions on the issuing kernel lane and DMA requests on the Core’s DMA lane. Swimlane and access records use the same capture ID and monotonic clock. |
+| `wse_memory_report.html` | Open locally. Filter replay by access path, adjust playback speed, and inspect the full window or zoom in on touched offsets. Earlier writes stay visible in the placement view. Compare measured remote traffic with declared expectations. |
+
+For DMA, the collector observes a completed engine request. Its source read and destination write
+share a request ID and completion timestamp. Row ranges exclude stride gaps, and transferred bytes
+include every row. The remote payload is counted once as a read; the destination write is local.
+The animation opens one step per DMA request and highlights the exact row ranges in both windows.
+For an example with two issuers and a strided request, run
+`tests.st.wse.host_build_graph.dma.test_dma_exchange` under the same launcher with `--sync`.
+The swimlane can link a DMA notification to a PE's measured acquire when the PE observed a
+value transition and the word has a unique publisher in the capture.
 
 The example submits an SS on Core 2 and a synchronized Group on Cores 2 and 6.
 Core 6 / PE 3 reads X on Core 2 with a 32-byte TLOAD and a 4-byte scalar
@@ -165,14 +245,54 @@ python -m tests.st.wse.host_build_graph.memory_access.test_memory_access --verif
 python -m tests.st.wse.host_build_graph.memory_access.test_memory_access --verify-operations "$run_dir"
 ```
 
+For shared GM, capture both Devices in the same L3 run. This workload
+writes a KV page through Device 0 and reads it through Device 1:
+
+```bash
+run_dir=build/shared-gm-kv
+case_module=tests.st.wse.host_build_graph.shared_gm.test_shared_gm
+python -m simpler_setup.tools.wse.memory_capture --mode all \
+    --drrun "$DYNAMORIO_ROOT/bin64/drrun" \
+    --client build/wse-memory-client/libwse_memory_trace.so "$run_dir" -- \
+    "$VIRTUAL_ENV/bin/python" -m "$case_module" "$run_dir" --devices 0 1
+python -m simpler_setup.tools.wse.memory_report "$run_dir"
+python -m "$case_module" "$run_dir" --devices 0 1 --verify-report
+```
+
+Open `wse_memory_report.html` for each domain's capacity, declared objects
+and measured reads and writes per Device, Core and PE.
+`wse_gm_layout.json` contains the same figures. Declare the KV once with its
+`gm_domain_id`, offset and length. Capacity and occupied ranges are counted
+once per domain, while traffic includes each executed read or write.
+Repeat with `--devices 3 4` in a fresh directory to exercise independent domains.
+
 Use `--mode remote` for inter-Core reads and writes alone. Use `--mode all` to
 include local, global and Host traffic and see how storage was populated.
-`--tile-detail semantic` (default) aggregates observed operand traffic within
-each PTO operation and leaves ordinary accesses separate. `operands` also
-retains the individual machine operands within a Tile, while `tile_only`
-provides logical Tile footprints and leaves measured totals unavailable.
-Repeated accesses count each time. Byte totals and timestamps describe the
-instrumented CPU ELF run. Instrumentation can change timing and code generation.
+The collector groups five public PTO calls: `TLOAD`, `TSTORE`, `TSTORE_FP`,
+`MGATHER` and `MSCATTER`. All CPU-supported overloads use the same boundary.
+`TSTORE_FP` keeps its public name even though it dispatches the `TSTORE`
+implementation. Other PTO APIs currently have no dedicated instruction
+group. Their executed window accesses, like accesses from ordinary C++,
+appear under **C++** unless a supported inner call owns them. An API that
+only returns an event can produce zero data traffic.
+
+`--tile-detail semantic` (default) reports one Perfetto slice per selected
+call. Each window and direction has an independent measured byte count and
+a union of the byte ranges touched. An indexed read that visits one address
+three times counts all three reads. An atomic scatter can have read and
+write groups in the same slice. The JSON's `pto_call` joins those groups.
+`operands` also keeps individual machine accesses with PC and timestamp.
+`tile_only` reports footprints without measured totals or ordinary PE accesses.
+For a simple ND transfer it can use the declared footprint; for indexed or
+other unrepresented layouts it derives the footprint from executed addresses.
+The encoded footprint source distinguishes these cases. Times and byte totals
+refer to the instrumented CPU ELF execution.
+
+For a workload that exercises all five operations, replace the example
+module in the capture command with
+`tests.st.wse.host_build_graph.memory_access.test_mixed_access`.
+Run its `--verify-capture` option against the output directory to check
+local, remote and global attribution, repeated indices and ordinary traffic.
 
 The caller can supply `memory_annotations.json` beside the capture. Each
 region specifies `name`, `kind` (weight, activation, kv_cache or runtime_sync),
@@ -182,9 +302,8 @@ Optional `expected_remote_read_bytes` and `expected_remote_write_bytes` specify
 application expectations. Without annotations, access classification and
 measurement use the recorded windows directly.
 
-The collector supports fixed-width contiguous scalar and NEON operands, and
-row-major ND Tile rectangles with unit column stride in one registered window.
-Unsupported accesses that might affect a measured window, a fault in a PE kernel
-or incomplete raw records invalidate the capture. Private runtime SRAM, PE
-temporaries and Host RAM outside the application windows are outside its
-coverage. The observed order alone does not establish data readiness.
+The native collector handles scalar and NEON operands, atomic operations and
+supported predicated SVE loads and stores. Unknown operand semantics, faults in
+a PE kernel and incomplete raw records invalidate the capture. Private runtime
+SRAM, PE temporaries and Host RAM outside the application windows are outside
+its coverage. The observed order alone does not establish data readiness.

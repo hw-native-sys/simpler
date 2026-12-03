@@ -18,6 +18,8 @@
 #include "common/platform_config.h"
 #include "common/unified_log.h"
 #include "scheduler_types.h"
+#include "common/hbg_thread_plan.h"
+#include "graph_materializer.h"
 
 #include "scheduler/scheduler.h"
 
@@ -133,18 +135,23 @@ public:
     // Per-thread execution entry points (called by AicpuExecutor::run)
     // =========================================================================
 
+    int32_t run_thread(Runtime *runtime, int32_t thread_idx) {
+        if (thread_idx == thread_plan_.materialization_thread()) return run_materialization_thread(runtime, thread_idx);
+        if (thread_idx == thread_plan_.resolution_thread()) return run_resolution_thread(runtime, thread_idx);
+        return resolve_and_dispatch(runtime, thread_idx);
+    }
+
     // Main scheduler thread entry: poll completion + dispatch ready tasks.
     int32_t resolve_and_dispatch(Runtime *runtime, int32_t thread_idx);
 
-    // Dedicated resolution (P) thread entry (3S+1P). Owns no cores: drains the
+    // Dedicated resolution (P) thread entry. Owns no cores: drains the
     // per-S CompletedTaskQueues and runs complete_task for each finished task
     // (task_states publish + wake-list drain), making P
-    // the sole producer of the ready queues. Owns completed_tasks_ / termination.
+    // completion-path producer of ready queues. Owns completed_tasks_ / termination.
     int32_t run_resolution_thread(Runtime *runtime, int32_t thread_idx);
-
-    // Index of the dedicated resolution (P) thread — the last AICPU thread.
-    // host_build_graph always reserves it (aicpu_thread_num >= 2 is required).
-    int32_t p_thread_idx() const { return p_thread_idx_; }
+    int32_t run_materialization_thread(Runtime *runtime, int32_t thread_idx) {
+        return materializer_.run(*this, runtime, thread_idx);
+    }
 
     // Retire the cores this thread owns, on its way out of resolve_and_dispatch.
     // Threads that own none no-op. Runs before the completion latch, so no
@@ -179,6 +186,7 @@ public:
     bool is_completed() const { return completed_.load(std::memory_order_acquire); }
 
     friend class SchedulerContextTestPeer;
+    friend class GraphMaterializer;
 
 private:
     // =========================================================================
@@ -251,17 +259,9 @@ private:
     uint32_t func_id_to_addr_count_{0};
 
     // --- Thread/core configuration ---
-    int32_t active_sched_threads_{0};
-    int32_t aicpu_thread_num_{0};
+    simpler::a2a3::HbgThreadPlan thread_plan_{};
     int32_t cores_total_num_{0};
-
-    // --- 3S+1P dedicated resolution thread ---
-    // The AICPU threads split into (aicpu_thread_num_ - 1) core-owning schedulers
-    // (S) plus one core-less resolution thread (P) at index p_thread_idx_ =
-    // aicpu_thread_num_ - 1. host_build_graph requires aicpu_thread_num_ >= 2 (one
-    // S + one P). Each S thread hands its finished tasks to P through
-    // sp_queues_[its_thread_idx].
-    int32_t p_thread_idx_{-1};
+    GraphMaterializer materializer_;
     CompletedTaskQueue sp_queues_[MAX_AICPU_THREADS];
 
     // Cluster-ordered worker_id lists, populated by post_handshake_init().
@@ -294,6 +294,10 @@ private:
     // Core management (scheduler_cold_path.cpp)
     // =========================================================================
 
+    bool has_pending_work() const {
+        return !materializer_.done() || completed_tasks_.load(std::memory_order_relaxed) < total_tasks_;
+    }
+    void flush_thread_diagnostics(int32_t thread_idx);
     // Assign discovered cores (cluster = 1 AIC + 2 AIV) round-robin across scheduler threads.
     bool assign_cores_to_threads();
 

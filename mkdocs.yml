@@ -130,6 +130,7 @@ nav:
       - TMR A2/A3 vs A5: tensormap-and-ringbuffer-a2a3-vs-a5.md
       - A5 AICPU core selection: design/a5-fg-pg-core-selection.en.md
       - A5 PGO 日历 DMB 通知: zh-cn/design/percounter-peer-dmb.md
+      - A5 HBG Calendar 的 Graph heap 复用设计: zh-cn/design/a5-hbg-calendar-graph-heap-reuse.md
       - Local Host DDR access: design/a5-host-ddr.md
       - Run completion fences: design/run-completion-fence.md
       - Native framework submission: design/native-framework-submission.md
@@ -198,6 +199,8 @@ nav:
       - Python Callable Serialization: python-callable-serialization.md
   - Multi-chip and comm:
       - Communication Domains: comm-domain.md
+      - A3 IN_DIE RDMA:
+          - 设计与接口: zh-cn/design/rdma-a3-simpler.md
       - A5 Host-source Domains: a5-host-comm-domain.md
       - L3-L2 Orchestrator Comm: l3-l2-orch-comm.md
       - L3-L2 Message Queue: l3-l2-message-queue.md
@@ -237,6 +240,7 @@ nav:
           - Adding a C++ unit test: testing/adding-a-cpp-unit-test.md
           - Scene-test device-memory fixtures: testing/child-memory.md
       - CI Pipeline: ci.md
+      - PR hardware test commands: ci/pr-commands.md
       - Python Packaging: python-packaging.md
       - Sanitizers: sanitizers.md
       - Sim Multi-Device Isolation: sim-multi-device-isolation.md

@@ -88,4 +88,8 @@ foreach(runtime ${SIMPLER_RUNTIMES})
         TIMEOUT 30)
 endforeach()
 
+a5_platform_case(test_calendar_fault_recovery.cpp
+    INCLUDES ${A5_ONBOARD_HOST_DIR} ${SIMPLER_SRC}/common/worker)
+set_tests_properties(test_a5_calendar_fault_recovery PROPERTIES TIMEOUT 20)
+
 simpler_ut_glob_cases(a5_platform_case)

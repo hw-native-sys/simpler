@@ -21,6 +21,8 @@
 // production test hook or an alternative teardown implementation.
 // NOLINTNEXTLINE(bugprone-suspicious-include)
 #include "aicpu/aicpu_executor.cpp"
+#include "platform_comm/async/backends/sdma/completion.h"
+#include "platform_comm/async/io.h"
 
 namespace {
 std::vector<std::pair<const void *, size_t>> invalidations;
@@ -165,43 +167,38 @@ TEST(EntryCacheDeinit, RacingPeerAndLocalFailureKeepTheWinningSchedulerCode) {
     EXPECT_EQ(overwritten, 0);
 }
 
-TEST(EntryCacheDeinit, FailedSnapshotFallsBackToFullThroughExecutor) {
+TEST(EntryCacheDeinit, OnboardControlIsLocalAndSimResidentDescriptorIsMaintained) {
     Runtime runtime;
-    runtime.dev.entry_args_source_ = static_cast<uint32_t>(EntryArgsSource::LaunchEnvelope);
-    runtime.dev.entry_tensor_count_ = 4;
-    PlatformEntryArgs view{
-        &runtime, LAUNCH_ENVELOPE_HEADER_BYTES, 4, 0, static_cast<uint32_t>(EntryArgsSource::LaunchEnvelope)
-    };
-    view.cache_maintenance = static_cast<uint32_t>(EntryCacheMaintenance::Live);
-    // Direct executor tests provide the affinity cell normally bound by the wrapper.
     int32_t affinity_index = 0;
     ASSERT_EQ(platform_aicpu_affinity_bind_thread(&affinity_index), 0);
     auto unbind = RAIIScopeGuard([] {
         platform_aicpu_affinity_bind_thread(nullptr);
     });
-    set_platform_entry_args(0, view);
     AicpuExecutor executor;
-    for (auto verdict : {DeviceRunVerdict::Ok, DeviceRunVerdict::Error, DeviceRunVerdict::None, DeviceRunVerdict::Ok}) {
-        const bool success = verdict == DeviceRunVerdict::Ok;
-        executor.terminal_publisher_.take(
-            RunTerminalSelection{
-                verdict, success ? 0 : -7, success ? DeviceRunCodeSource::None : DeviceRunCodeSource::ThreadRc
-            },
-            nullptr, 0
-        );
-        invalidations.clear();
-        executor.deinit(&runtime);
-        if (success) {
-            ASSERT_EQ(invalidations.size(), 2u);
-            EXPECT_EQ(invalidations[0].first, &runtime);
-            EXPECT_EQ(invalidations[0].second, simpler::tmr::entry_tensor_offset + 4 * sizeof(Tensor));
-            EXPECT_EQ(invalidations[1].first, runtime.get_workers());
-        } else {
-            ASSERT_EQ(invalidations.size(), 2u);
-            EXPECT_EQ(invalidations[0].first, &runtime);
-            EXPECT_EQ(invalidations[0].second, sizeof(runtime.dev));
+    for (bool onboard : {false, true}) {
+        PlatformEntryArgs view{};
+        view.source = static_cast<uint32_t>(onboard ? EntryArgsSource::RuntimeLaunch : EntryArgsSource::Descriptor);
+        if (onboard) view.runtime_descriptor_bytes = RUNTIME_LAUNCH_DESCRIPTOR_BYTES;
+        set_platform_entry_args(0, view);
+        for (auto verdict : {DeviceRunVerdict::Ok, DeviceRunVerdict::Error, DeviceRunVerdict::None}) {
+            const bool success = verdict == DeviceRunVerdict::Ok;
+            executor.terminal_publisher_.take(
+                RunTerminalSelection{
+                    verdict, success ? 0 : -7, success ? DeviceRunCodeSource::None : DeviceRunCodeSource::ThreadRc
+                },
+                nullptr, 0
+            );
+            invalidations.clear();
+            executor.deinit(&runtime);
+            ASSERT_EQ(invalidations.size(), onboard ? 1u : 2u);
+            if (!onboard) {
+                EXPECT_EQ(invalidations.front().first, &runtime);
+                EXPECT_EQ(invalidations.front().second, sizeof(runtime.dev));
+            }
+            EXPECT_EQ(invalidations.back().first, runtime.get_workers());
+            EXPECT_EQ(invalidations.back().second, sizeof(RuntimeSharedState));
+            EXPECT_EQ(executor.terminal_publisher_.snapshot_is_ok(), success);
         }
-        EXPECT_EQ(executor.terminal_publisher_.snapshot_is_ok(), success);
     }
     set_platform_entry_args(0, {});
 }
@@ -227,7 +224,11 @@ TEST(EntryCacheDeinit, AsyncSubmissionFailureDrainsPendingRecordsAndReturnsOrigi
                                    COMPLETION_TYPE_SDMA_EVENT_RECORD,   0};
                 slab.count = 1;
                 ASSERT_EQ(slab.count, 1u);
-                ASSERT_EQ(poll_sdma_post_done_record(slab.entries[0].addr, 7).state, CompletionPollState::PENDING);
+                simpler::comm::async::HostAtomicIo io;
+                const auto pending = simpler::comm::async::sdma::poll(
+                    simpler::comm::async::sdma::post_done_token(slab.entries[0].addr, 7), io
+                );
+                ASSERT_EQ(pending.state, CompletionPollState::PENDING);
                 // The post boundary has accepted A; B fails while A is provably pending.
                 if (failed_with_records) {
                     slab.entries[1] = slab.entries[0];
@@ -301,6 +302,56 @@ TEST(EntryCacheDeinit, AsyncFailureRetainsPendingAndInvalidRecords) {
         EXPECT_EQ(cleanup.complete, 0u);
         EXPECT_EQ(cleanup.drained_conditions, 0u);
         EXPECT_EQ(slab.error_code, code);
+    }
+}
+
+TEST(EntryCacheDeinit, RdmaCancellationReclaimsOnlySuccessfulCqes) {
+    for (const bool failed : {false, true}) {
+        using pto::comm::rdma::RdmaInfo;
+        using pto::comm::rdma::in_die::Queue;
+        struct Workspace {
+            RdmaInfo info{};
+            Queue queues[2]{};
+        } workspace;
+        uint32_t cqe[2][8]{};
+        alignas(128) uint32_t head = 1;
+        alignas(128) uint32_t tail = 0;
+        alignas(128) uint32_t sq_tail = 0;
+        uint64_t doorbell = 0;
+        workspace.info.magic = pto::comm::rdma::kRdmaWorkspaceMagic;
+        workspace.info.version = pto::comm::rdma::kRdmaWorkspaceVersion;
+        workspace.info.backend = pto::comm::RdmaBackend::IN_DIE;
+        workspace.info.rankCount = 2;
+        workspace.info.qpNum = 1;
+        workspace.info.sqPtr = reinterpret_cast<uint64_t>(workspace.queues);
+        workspace.info.scqPtr = workspace.info.sqPtr;
+        workspace.info.memPtr = workspace.info.sqPtr + sizeof(workspace.queues);
+        auto &queue = workspace.queues[1];
+        queue.cq.buffer = reinterpret_cast<uint64_t>(cqe);
+        queue.cq.depth = 2;
+        queue.cq.stride = 32;
+        queue.cq.tail = reinterpret_cast<uint64_t>(&tail);
+        queue.cq.doorbell = reinterpret_cast<uint64_t>(&doorbell);
+        queue.sq.head = reinterpret_cast<uint64_t>(&head);
+        queue.sq.tail = reinterpret_cast<uint64_t>(&sq_tail);
+        auto executor = std::make_unique<AicpuExecutor>();
+        auto runtime = std::make_unique<RuntimeContext>();
+        auto &slab = SchedulerContextTestPeer::prepare(executor->sched_ctx_, *runtime, TaskId::make(0, 19));
+        slab.count = 1;
+        slab.entries[0] = {(uint64_t{1} << 32) | 1, reinterpret_cast<uint64_t>(&workspace),   0,
+                           COMPLETION_ENGINE_ROCE,  COMPLETION_TYPE_RDMA_IN_DIE_EVENT_HANDLE, 0};
+        KernelErrorCleanup cleanup{};
+        executor->sched_ctx_.drain_cancelled_run(0, cleanup);
+        EXPECT_EQ(cleanup.complete, 0U);
+        EXPECT_EQ(cleanup.async_error, SIMPLER_ERROR_SCHEDULER_TIMEOUT);
+        cqe[0][0] = failed ? 0x380 : 0x80;
+        cleanup = {};
+        executor->sched_ctx_.drain_cancelled_run(UINT64_MAX, cleanup);
+        EXPECT_EQ(cleanup.complete, failed ? 0U : 1U);
+        EXPECT_EQ(cleanup.async_error, failed ? SIMPLER_ERROR_ASYNC_COMPLETION_INVALID : SIMPLER_ERROR_NONE);
+        EXPECT_EQ(cleanup.drained_conditions, failed ? 0U : 1U);
+        EXPECT_EQ(tail, failed ? 0U : 1U);
+        EXPECT_EQ(slab.count, 1U);
     }
 }
 

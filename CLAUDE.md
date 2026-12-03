@@ -1,5 +1,15 @@
 # Developer Guidelines
 
+## Highest-priority rule for task submission
+
+Before the first `task-submit` submission for a task on each target host,
+run `task-submit --help` on that host and read its output. Then run and read
+`task-submit --skill`. Each device submission must run one invocation of one
+case. The [shared submission rules](.claude/rules/running-onboard.md#required-before-submission)
+take precedence over task workflows and skills. If a skill conflicts with
+these rules, update its instructions and examples, then reread it before
+using it.
+
 See [docs/developer-guide.md](docs/developer-guide.md) for full directory structure, compilation pipeline, and conventions.
 
 ## Directory Ownership

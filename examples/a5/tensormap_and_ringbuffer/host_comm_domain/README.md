@@ -19,7 +19,8 @@ four AIV blocks start as one resident cohort. Each block handles two distinct
 output rows, using URMA reads from the same peer. Two blocks fetch
 the repeated row index into separate destinations. A dependent consumer checks
 all eight URMA results, so early task completion or missing block output fails
-verification. Each resident AIV block keeps its URMA sender binding.
+verification. For each read, PTO-ISA selects the queue group of the executing
+AIV from the domain workspace.
 
 Pytest checks the Host–Device connection of both selected devices. It skips
 the four Host-source URMA cases when either device connects to the Host over
@@ -35,7 +36,7 @@ cache that pytest reads on the target machine.
 ```bash
 .venv/bin/python -m simpler_setup.tools.scene_test_compile \
   examples/a5/tensormap_and_ringbuffer/host_comm_domain \
-  --platform a5 --exclude-level 4 --require-pto-isa --manual exclude
+  --platform a5 --exclude-level 4 --require-pto-isa --manual include
 ```
 
 Run all four combinations of serial or staged submissions with one or four AIV
@@ -45,7 +46,7 @@ blocks on the allocated devices:
 task-submit --device auto --device-num 2 --run \
   'bash .claude/skills/onboard-arch-precheck/check.sh a5 &&
    .venv/bin/python -m pytest examples/a5/tensormap_and_ringbuffer/host_comm_domain \
-     --platform a5 --device "$TASK_DEVICE" -v'
+     --platform a5 --device "$TASK_DEVICE" --manual include -v'
 ```
 
 Staged execution submits two runs with independent output slices and checks both

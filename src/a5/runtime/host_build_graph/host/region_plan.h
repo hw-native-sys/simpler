@@ -51,7 +51,7 @@ struct PercounterLayout {
     uint64_t async_completions_offset;
     uint64_t async_completion_capacity;
     uint64_t mix_task_count;
-    uint64_t mix_signal_ready_offset;
+    bool requires_mix_init;
     uint64_t graph_invocation_count;
     uint64_t graph_invocations_offset;
     uint64_t graph_prepare_offset;
@@ -87,6 +87,7 @@ struct HostBodyTask {
     bool has_predicate;
     std::array<int32_t, PLATFORM_CORES_PER_BLOCKDIM> kernel_ids{};
     int32_t timing_slot{TASK_TIMING_SLOT_NONE};
+    CalendarArgumentPrefetch prefetch{};
 };
 
 struct HostGraphTemplate {
@@ -141,6 +142,7 @@ inline bool plan_layout(
     next.task_count = task_count;
     next.table_task_count = table_task_count;
     next.mix_task_count = mix_task_count;
+    next.requires_mix_init = mix_task_count != 0 || uses_cluster_input_share;
     next.graph_invocation_count = graph.invocation_count;
     next.graph_templates_bytes = graph.templates_bytes;
     next.async_completion_capacity = defer_rows;
@@ -157,8 +159,6 @@ inline bool plan_layout(
         !PERCOUNTER_RESERVE(table_task_count, uint64_t, sinks_offset) ||
         !PERCOUNTER_RESERVE(task_count, PercounterCounter, counters_offset) ||
         !PERCOUNTER_RESERVE(cluster_count, pto2::resident::AsyncSdmaSubmissionGuard, sdma_guards_offset) ||
-        ((mix_task_count != 0 || uses_cluster_input_share) &&
-         !PERCOUNTER_RESERVE(SCHEDULER_CLUSTER_CAPACITY, uint64_t, mix_signal_ready_offset)) ||
         (graph.invocation_count != 0 &&
          (!PERCOUNTER_RESERVE(graph.invocation_count, PercounterGraphInvocation, graph_invocations_offset) ||
           !PERCOUNTER_RESERVE(1, PercounterGraphPrepare, graph_prepare_offset) ||
@@ -399,7 +399,7 @@ inline bool build_tables(
     control->counters_offset = layout.counters_offset;
     control->sdma_guards_offset = layout.sdma_guards_offset;
     control->mix_task_count = layout.mix_task_count;
-    control->mix_signal_ready_offset = layout.mix_signal_ready_offset;
+    control->requires_mix_init = layout.requires_mix_init;
     control->graph_invocation_count = layout.graph_invocation_count;
     control->graph_invocations_offset = layout.graph_invocations_offset;
     control->graph_prepare_offset = layout.graph_prepare_offset;

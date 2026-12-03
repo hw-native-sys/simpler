@@ -164,8 +164,7 @@ static inline const char *error_hint(int32_t code) {
                "reclaimed sooner; enable CallConfig.enable_scope_stats to see which scope peaked";
     case SIMPLER_ERROR_HEAP_RING_DEADLOCK:
         return "shrink per-task args / intermediate tensors; in a reclaiming runtime raise "
-               "runtime_env.ring_heap -- host_build_graph's graph heap has no knob, so a graph too "
-               "large for the device fails host-side at the region commit instead";
+               "runtime_env.ring_heap";
     case SIMPLER_ERROR_FLOW_CONTROL_DEADLOCK:
         return "raise runtime_env.ring_task_window or shrink the graph; in a reclaiming "
                "runtime also check for nested submission or a stalled consumer";

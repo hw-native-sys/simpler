@@ -18,6 +18,8 @@ from simpler.worker import Worker
 
 from tests.st.a5.tensormap_and_ringbuffer.ccu_native_domain.test_ccu_native_domain import _build_callable
 
+pytestmark = pytest.mark.manual(["a5"])
+
 
 @pytest.mark.platforms(["a5"])
 @pytest.mark.runtime("tensormap_and_ringbuffer")

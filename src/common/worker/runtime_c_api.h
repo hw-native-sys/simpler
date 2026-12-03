@@ -519,6 +519,14 @@ const PipelineContract *get_pipeline_contract(void);
 DeviceContextHandle create_device_context(void);
 
 /**
+ * Construct one participating device's context. The sibling IDs are physical device IDs in
+ * launch order. The parent owns the private group directory through initialization of every
+ * member. All arguments are borrowed for this call. Returns NULL on failure.
+ */
+DeviceContextHandle
+create_device_context_for_group(const char *directory, const int32_t *device_ids, size_t count, int32_t device_id);
+
+/**
  * Destroy a device context created by create_device_context().
  * The caller must finalize every prepared native run and call
  * finalize_device() first. Two conditions make this operation log an error and
@@ -579,7 +587,7 @@ typedef struct CallerBufferSpan {
 } CallerBufferSpan;
 
 /**
- * Take `borrow_id`'s reference on the caller allocations covering `spans`.
+ * Take `borrow_id`'s reference on known caller allocations and registered native domain views.
  *
  * Every known allocation is retained, including when other spans are external. Re-borrowing
  * replaces this id's set. The caller must release the id even after incomplete coverage.
@@ -590,6 +598,26 @@ typedef struct CallerBufferSpan {
 int device_borrow_caller_buffers_ctx(
     DeviceContextHandle ctx, const CallerBufferSpan *spans, uint32_t count, uint64_t borrow_id
 );
+
+/** Register native allocation views after the communication backend proves their owner. */
+int device_register_domain_owner_ctx(
+    DeviceContextHandle ctx, uint64_t session, uint64_t allocation, const CallerBufferSpan *spans, uint32_t count
+);
+
+/** 1 for an enrolled owner (including revoked), 0 for absent, negative for query failure. */
+int device_domain_owner_registered_ctx(DeviceContextHandle ctx, uint64_t session, uint64_t allocation);
+
+/** Reserve all enrolled session owners atomically before an implicit backend close. */
+int device_begin_domain_session_release_ctx(DeviceContextHandle ctx, uint64_t session);
+
+/** Confirm the backend close, or quarantine all its enrolled owners. */
+int device_finish_domain_session_release_ctx(DeviceContextHandle ctx, uint64_t session, int confirmed);
+
+/** Revoke new loans and reserve one platform release; refuses while any consumer remains. */
+int device_begin_domain_release_ctx(DeviceContextHandle ctx, uint64_t session, uint64_t allocation);
+
+/** Confirm a successful release, or quarantine an ambiguous result without authorizing a retry. */
+int device_finish_domain_release_ctx(DeviceContextHandle ctx, uint64_t session, uint64_t allocation, int confirmed);
 
 /**
  * Drop `borrow_id`'s reference, or keep it for the process's remaining life.
@@ -1208,6 +1236,16 @@ int simpler_bind_peer_cancel(DeviceContextHandle ctx, RuntimeHandle runtime, con
  * An error retains unresolved debt and does not prove device stop.
  */
 int simpler_wait_run_completion(DeviceContextHandle ctx, RuntimeHandle runtime);
+
+/**
+ * Cooperatively advance a requested physical completion wait. Zero with
+ * *complete == 0 keeps the run live; zero with *complete == 1 proves owned
+ * retirement. Nonzero preserves the actual wait error without proving stop.
+ * The runtime owns the same per-synchronization budgets as its blocking wait.
+ * Healthy pending work does not block the progress owner; expiry may perform
+ * the SDK's bounded final check. The semantic observer is still separate.
+ */
+int simpler_progress_run_observation(DeviceContextHandle ctx, RuntimeHandle runtime, int *complete);
 
 /**
  * Observe the actual run streams once; may include later queued work.

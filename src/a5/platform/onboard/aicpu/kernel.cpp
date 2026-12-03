@@ -105,7 +105,7 @@ static void bind_platform_task(KernelArgs *k_args) {
     set_platform_scope_stats_run_terminal(k_args->scope_stats_run_terminal_bank);
 }
 
-static int execute_platform_task(void *arg, Runtime *runtime) {
+static int execute_platform_task(void *arg, Runtime *runtime, const PlatformEntryArgs &entry_args) {
     // Log severity was snapshot once by simpler_aicpu_init at worker init; the
     // resident SO keeps it across launches, so exec does not re-snapshot.
     if (arg == nullptr) {
@@ -130,18 +130,7 @@ static int execute_platform_task(void *arg, Runtime *runtime) {
     // survivor index so no other thread writes the slot and no other thread's
     // arguments are borrowed. Base and offset stay separate: the runtime forms
     // the payload address only after checking both against its descriptor.
-    set_platform_entry_args(
-        platform_aicpu_affinity_thread_idx(),
-        PlatformEntryArgs{
-            arg, k_args->entry_args_offset, k_args->entry_tensor_count, k_args->entry_scalar_count,
-            k_args->entry_args_source, k_args->graph_section_offset, k_args->graph_section_bytes,
-            k_args->graph_section_source, k_args->entry_cache_maintenance,
-            k_args->entry_args_source == static_cast<uint32_t>(EntryArgsSource::KernelInvocation) ?
-                k_args->runtime_section.descriptor_offset :
-                0u,
-            k_args->runtime_descriptor_bytes
-        }
-    );
+    set_platform_entry_args(platform_aicpu_affinity_thread_idx(), entry_args);
     AicpuPhaseScope run_wall(AicpuPhase::RunWall);
 
     int rc = aicpu_execute(runtime);
@@ -160,7 +149,11 @@ extern "C" __attribute__((visibility("default"))) int simpler_aicpu_exec(void *a
     auto *args = static_cast<KernelArgs *>(arg);
     RuntimeLaunchView runtime_view;
     auto *runtime = runtime_view.bind(*args);
-    if (runtime == nullptr) return -1;
+    const bool rejected_payload = runtime == nullptr;
+    if (rejected_payload) {
+        runtime = runtime_view.control_for_rejection();
+        if (runtime == nullptr) return -1;
+    }
     bind_platform_task(args);
     NativeInvocationEntry invocation{
         runtime->get_aicpu_launch_count(),
@@ -173,7 +166,8 @@ extern "C" __attribute__((visibility("default"))) int simpler_aicpu_exec(void *a
         [](const void *image, size_t bytes) {
             return restore_hbg_execution_image(image, bytes, cache_invalidate_range, cache_flush_range);
         },
-        runtime_view.execution_image_bytes()
+        runtime_view.execution_image_bytes(),
+        rejected_payload ? -1 : 0
     };
     const auto entry = platform_aicpu_entry_gate_filter(
         runtime->get_aicpu_allowed_cpus(), runtime->get_aicpu_allowed_cpu_count(), invocation.callbacks,
@@ -181,8 +175,8 @@ extern "C" __attribute__((visibility("default"))) int simpler_aicpu_exec(void *a
     );
     return invocation.complete(
         entry,
-        [arg, runtime] {
-            return execute_platform_task(arg, runtime);
+        [arg, runtime, &runtime_view] {
+            return execute_platform_task(arg, runtime, runtime_view.entry_args());
         },
         [runtime, args] {
             (void)abort_aicore_startup(runtime, args->regs, args->run_result_epoch);

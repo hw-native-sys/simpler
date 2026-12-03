@@ -13,13 +13,11 @@
 
 #include <atomic>
 #include <cstddef>
-#include <cstdint>
 #include <memory>
-#include <new>
 #include <utility>
 #include <vector>
 
-#include "host/aligned_image_storage.h"
+#include "host/runtime_image_storage.h"
 #include "host/scratch_pool.h"
 #include "utils/device_arena.h"
 #include "utils/retained_scheduler_storage.h"
@@ -78,7 +76,7 @@ public:
         }
     };
 
-    using ImageStorage = AlignedImageStorage;
+    using ImageStorage = RuntimeImageStorage;
 
     struct ArenaRegion {
         ArenaRegion(DeviceArena::AllocFn alloc, DeviceArena::FreeFn free_fn, void *ctx) :

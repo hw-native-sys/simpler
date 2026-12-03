@@ -53,11 +53,10 @@ extern "C" __aicore__ __attribute__((always_inline)) void kernel_entry(__gm__ in
     const uint32_t width = args[11];
     auto *barrier = reinterpret_cast<__gm__ int64_t *>(args[12]);
     const uint32_t wave = args[13];
-    const bool independent = args[14] != 0;
     auto *record = ptr<int64_t>(args[3]) + local_block * kRecordWords;
     record[8] = get_sys_cnt();
     if (comm == nullptr || comm->rankId != 0 || peers == 0 || peers > 2 || comm->rankNum != peers + 1 ||
-        logical >= slots) {
+        logical >= slots || comm_workspace<CommWorkspaceKind::URMA>(*comm).addr == 0) {
         record[0] = -1;
         flush(record);
         pto2::detail::set_urma_error(ctx, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
@@ -67,9 +66,11 @@ extern "C" __aicore__ __attribute__((always_inline)) void kernel_entry(__gm__ in
     auto *workspace = reinterpret_cast<__gm__ uint8_t *>(comm_workspace<CommWorkspaceKind::URMA>(*comm).addr);
     auto *info = reinterpret_cast<__gm__ pto::comm::urma::UrmaInfo *>(workspace);
     const uint32_t jetties = info->jettiesPerCore;
-    if (info->layout != pto::comm::urma::UrmaLayout::PER_PEER || jetties == 0 || info->rankCount != comm->rankNum ||
-        info->rowsPerPeer < jetties || info->rowsPerPeer % jetties != 0 ||
-        ctx.urma_sender_id >= info->rowsPerPeer / jetties ||
+    pto::comm::AsyncSession session;
+    if (!pto::comm::BuildAsyncSession<pto::comm::DmaEngine::URMA>(workspace, session) ||
+        session.contextGm != workspace || info->layout != pto::comm::urma::UrmaLayout::PER_PEER ||
+        info->rankCount != comm->rankNum || jetties != session.cfg.urma.qpCount || info->rowsPerPeer < jetties ||
+        info->rowsPerPeer % jetties != 0 || session.qpIdxBase > info->rowsPerPeer - jetties ||
         static_cast<uint64_t>(info->rankCount) * info->rowsPerPeer != info->jettyCount) {
         record[0] = -2;
         flush(record);
@@ -77,16 +78,15 @@ extern "C" __aicore__ __attribute__((always_inline)) void kernel_entry(__gm__ in
         pto2::detail::defer_flush(ctx);
         return;
     }
-    const uint32_t sender_base = ctx.urma_sender_id * jetties;
-    const uint32_t row_base = info->rowsPerPeer + sender_base;
+    const uint32_t row_base = info->rowsPerPeer + session.qpIdxBase;
     auto *wq = reinterpret_cast<__gm__ pto::comm::urma::UrmaWQCtx *>(info->sqPtr) + row_base;
     auto *cq = reinterpret_cast<__gm__ pto::comm::urma::UrmaCqCtx *>(info->scqPtr) + row_base;
     auto *second_wq = peers == 2 ? wq + info->rowsPerPeer : nullptr;
-    record[1] = ctx.urma_sender_id;
+    record[1] = session.qpIdxBase;
     record[2] = logical;
     record[3] = get_block_idx();
     record[4] = get_subblockid();
-    record[5] = row_base;
+    record[5] = reinterpret_cast<uint64_t>(workspace);
     record[6] = jetties;
     record[10] = wq[0].depth;
     record[11] = cq[0].depth;
@@ -97,6 +97,7 @@ extern "C" __aicore__ __attribute__((always_inline)) void kernel_entry(__gm__ in
     record[16] = simpler::urma::load_urma_counter(wq[0].headAddr);
     record[19] = simpler::urma::load_urma_counter(cq[0].tailAddr);
     record[20] = peers;
+    record[21] = get_subblockdim();
     record[0] = 2;
     flush(record);
     if (put && wave == 0 && width > 1) {
@@ -141,7 +142,7 @@ extern "C" __aicore__ __attribute__((always_inline)) void kernel_entry(__gm__ in
                 flush(record);
                 return;
             }
-            const uint32_t peer_row = peer * info->rowsPerPeer + sender_base;
+            const uint32_t peer_row = peer * info->rowsPerPeer + session.qpIdxBase;
             for (uint32_t i = request_begin; i < *ctx.completion_count; ++i) {
                 const uint32_t actual_row = ctx.completion_entries[i].addr >> 32;
                 if (actual_row < peer_row || actual_row >= peer_row + jetties ||
@@ -161,7 +162,6 @@ extern "C" __aicore__ __attribute__((always_inline)) void kernel_entry(__gm__ in
     record[14] = second_wq ? second_wq->submittedWqeCount : 0;
     record[17] = simpler::urma::load_urma_counter(wq[0].headAddr);
     record[18] = get_sub_block_id(args);
-    record[21] = independent;
     record[28] = receive_offset;
     record[31] = *ctx.completion_error_code;
     record[9] = get_sys_cnt();

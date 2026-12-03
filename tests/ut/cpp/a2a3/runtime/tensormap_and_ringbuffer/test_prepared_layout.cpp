@@ -250,3 +250,36 @@ TEST_F(PreparedRuntime, DestroyRewirePreservesAllocatorResourcesAcrossRuns) {
     }
 }
 }  // namespace
+
+TEST_F(PreparedRuntime, InterruptedArenaRebuildUsesIndependentRecipeAndPreservesUserHeap) {
+    auto *bootstrap = runtime_arena_bootstrap(arena.base(), layout.offsets.off_runtime);
+    ::new (bootstrap) RuntimeArenaBootstrap{layout, reinterpret_cast<uint64_t>(heap.data()), 1};
+    std::fill(heap.begin(), heap.end(), char{0x5a});
+    ASSERT_TRUE(bootstrap->begin());
+    // Model an interrupted execution: none of its mutable context is trusted.
+    rt->prebuilt_layout = {};
+    rt->gm_heap = nullptr;
+    rt->orchestrator.fanin_seen_current_epoch = 123;
+    rt->scheduler.ring_sched_states[0].last_task_alive = 13;
+    bootstrap->complete(false);
+    ASSERT_FALSE(bootstrap->begin());
+    rt = runtime_rebuild_prebuilt_arena(arena, *bootstrap, sm);
+    ASSERT_NE(rt, nullptr);
+    EXPECT_EQ(rt->prebuilt_layout.offsets.off_runtime, layout.offsets.off_runtime);
+    EXPECT_EQ(rt->gm_heap, heap.data());
+    EXPECT_EQ(rt->scheduler.ring_sched_states[0].last_task_alive, 0);
+    EXPECT_EQ(rt->orchestrator.fanin_seen_current_epoch, 1u);
+    EXPECT_EQ(bootstrap->ready, 0u);
+    runtime_wire_arena_pointers(arena, layout, rt);
+    ASSERT_TRUE(rt->sm_handle->init_prepared(
+        sm, layout.prepared.sm_bytes, key.task_window_sizes, key.heap_sizes, layout.prepared
+    ));
+    ASSERT_TRUE(runtime_reset_for_reuse_prepared(layout, rt));
+    EXPECT_TRUE(std::all_of(heap.begin(), heap.end(), [](char value) {
+        return value == char{0x5a};
+    }));
+    runtime_destroy(rt, arena);
+    bootstrap->complete(true);
+    EXPECT_TRUE(bootstrap->begin());
+    EXPECT_EQ(bootstrap->ready, 0u);
+}

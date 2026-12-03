@@ -111,10 +111,12 @@ onboard Path A implementation:
    `src/common/aicpu_loader/{host,device}`.
 2. **AICPU per-task launch ABI.**
    The per-task launch hands the front-less `KernelArgs` payload directly to
-   `rtsLaunchCpuKernel()`. `argsSize` includes the header and any trailing
-   invocation, graph-definition and runtime-descriptor sections. The AICPU entry
-   receives the packet base directly. Onboard HBG and TMR Kernel locate the
-   delivered descriptor by its packet-relative offset and byte length.
+   `rtsLaunchCpuKernel()`. `argsSize` includes the header, runtime descriptor
+   and runtime-specific tail (TMR entry arguments or HBG graph/image sections).
+   The AICPU entry receives the packet base directly. Onboard HBG and TMR,
+   in both Program and Kernel modes, locate the descriptor through
+   `runtime_section` and `runtime_descriptor_bytes`. See
+   [Runtime descriptors and shared state](#runtime-descriptors-and-shared-state).
    Two sibling entries reuse the same launch mechanism with their own, smaller
    payloads instead of `KernelArgs`:
    - `simpler_aicpu_init` takes an `InitArgs` (device id + log config), launched
@@ -142,9 +144,11 @@ ABI passes only the front-less `KernelArgs` and carries no CANN launch front.
 The per-task launch buffer begins with these `KernelArgs` fields:
 
 ```text
-KernelArgs + 0:  borrowed runtime_args or inline image section (offset, bytes)
+KernelArgs + 0:  runtime_args (simulation only)
 KernelArgs + 8:  regs
 ```
+
+Onboard execution locates the descriptor through `runtime_section`.
 
 An earlier revision wrapped this payload behind a 48-byte CANN launch front
 (`AicpuLaunchArgs`, an opaque pointer at offset 40 plus the payload at offset
@@ -169,19 +173,39 @@ handshake reports and teardown gates. Both processors use the same shared-state
 address; the platform initializes its reports once before use and retains the
 allocation until all native or captured consumers have ended.
 
-Onboard HBG Program and Kernel execution append the compact Runtime descriptor
-to the AICPU launch package after any Graph Definition. The header gives the
-descriptor offset and length and, when present, the execution image offset and
-length. The image length covers its header, snapshot and reference table.
-RTS copies the complete packet by `argsSize` with zero host-input relocations.
-TMR Program publishes a separately allocated descriptor on the AICPU stream.
+Onboard execution uses one argument layout for both runtimes and both
+Program and Kernel modes:
 
-In TMR Kernel mode the host appends the KernelInvocation at byte 192 and the
-Runtime control descriptor after the invocation. The packet identifies the
-descriptor by its byte offset from the packet base and its length. RTS copies
-the complete packet according to `argsSize`, with zero host-input relocations.
-The AICPU validates the layout before reading the descriptor. Host preparation
-snapshots the control values and invocation arguments for this launch.
+```text
+[KernelArgs, 192-byte header span]
+[DeviceRuntimeLaunchDesc control prefix]
+[Runtime-specific arguments, from the next 64-byte boundary]
+```
+
+The header names the fixed descriptor offset, descriptor length and whole
+packet length; the runtime-specific argument span is derived from these.
+TMR carries only the bound DEVICE tensor descriptors (`ChipTensor`) and
+scalar bits after its control prefix. Callable residency generation and
+argument counts are in the descriptor itself. For ProgramMode, the counts
+come from the actual bound arguments, including calls with an empty or partial
+declared signature. The existing registration's two entry-count fields both
+use an unconstrained sentinel (UINT32_MAX) for ProgramMode; KernelMode registers
+exact counts (including zero) and enforces them at preparation and device
+entry. Both paths independently check the delivered descriptor's counts and
+argument bounds. This does not introduce any additional launch section or
+change the callable signature used for Program IO binding. The existing run epoch in the
+platform header identifies the invocation, without an additional invocation
+header or binding. HBG's Graph Definition and execution image ranges are
+packet-relative fields of its descriptor. The execution image length includes
+its header, snapshot and reference table.
+
+RTS copies the complete packet by `argsSize` with zero host-input relocations.
+Host preparation snapshots the control and the bound arguments for this launch;
+metadata needed by external arenas retains its own ordered publication.
+HBG image staging reserves this same final layout before compaction. Publication
+retains the matching packet owner and fills its descriptor and graph section
+without relocating the image. A retained prior packet forces fresh staging;
+external sources and layout mismatches use a snapshot copy.
 
 AICore receives the shared-state address and required bootstrap values directly
 as scalar launch arguments. It never borrows a descriptor from an AICPU argument
@@ -191,13 +215,26 @@ control access requires cache-line alignment. Copying the control view preserves
 its borrowed device addresses. No per-thread view is published into
 shared runtime state or retained after its device entry returns.
 
-TMR KernelInvocation carries tensor descriptors and scalar values, not tensor
+A malformed argument tail does not authorize user execution or image
+restoration. When the existing launch header and control prefix are structurally
+usable for startup retirement, all callbacks enter the native invocation gate
+with a failing preflight status. The gate initializes the existing result record,
+rejects runtime work, and assigns AICore startup retirement to callback zero
+before the last callback publishes completion. If the control framing or
+required startup binding is invalid, the entry cannot establish that retirement
+contract and returns an error for Host recovery without using an untrusted
+control address. The RTS entry has no independent allocation-length or pointer
+provenance information.
+
+The TMR entry tail carries tensor descriptors and scalar values, not tensor
 storage. HBG Graph Definitions keep their per-reader launch-envelope view.
 In onboard HBG Program and Kernel modes, the packed initial execution image is
 a separate section of the same packet. The native AICPU entry checks the
-section bounds, restores the mutable prefix to the working arena and binds
-the device fields to their offsets in the RTS snapshot before releasing the
-scheduling threads on each execution. When these references are present, the
+section bounds before restoration. A3 restores the mutable prefix to the working
+arena and binds the device fields to their offsets in the RTS snapshot. Large
+images use partitioned cache maintenance; all participants finish before reference
+repair and task initialization release scheduling. A5 retains full-image
+restoration into its working arena. When direct references are present, the
 snapshot data starts at an actual 64-byte-aligned device address. Simpler
 retains this arena separately so it stays valid through device retirement and
 any retained model use. Simulation delivers the image through a synchronous copy.
@@ -210,7 +247,7 @@ its own delivered values while its external references obey the existing caller
 ordering and lifetime contract.
 
 RTS argument storage carries the descriptor and HBG image without a Simpler-owned
-pinned upload source for those bytes. HBG uses the same RTS route for Program,
+pinned upload source for those bytes. Both runtimes use the same RTS route for Program,
 Kernel eager and capture. AICPU and AICore receive the address of the
 same Simpler-owned handshake allocation. The mutable image prefix is copied on device
 into the writable execution arena. Shared scheduler storage and notification or

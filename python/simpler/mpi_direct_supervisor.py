@@ -16,6 +16,7 @@ import contextlib
 import json
 import os
 import secrets
+import select
 import signal
 import socket
 import subprocess
@@ -54,8 +55,12 @@ class _StartupGateRankFailure(RuntimeError):
     pass
 
 
-def _host_slots(topology: MpiDirectTopology) -> tuple[tuple[str, int], ...]:
-    return tuple((host, sum(1 for _ in ranks)) for host, ranks in groupby(topology.hosts))
+class _DeviceAdmissionFailure(RuntimeError):
+    pass
+
+
+def _host_slots(topology: MpiDirectTopology, first_rank: int = 0) -> tuple[tuple[str, int], ...]:
+    return tuple((host, sum(1 for _ in ranks)) for host, ranks in groupby(topology.hosts[first_rank:]))
 
 
 def _detect_launcher_family(mpirun_path: str) -> str:
@@ -125,18 +130,20 @@ def _detect_mpi4py_family(python_executable: str | None = None) -> tuple[str, st
 
 
 @contextlib.contextmanager
-def _launcher_hostfile(topology: MpiDirectTopology, launcher_family: str):
+def _launcher_hostfile(topology: MpiDirectTopology, launcher_family: str, first_rank: int = 0):
     if launcher_family != "mpich":
         yield None
         return
     with tempfile.NamedTemporaryFile(mode="w", prefix="simpler-mpi-hosts-", suffix=".txt", encoding="utf-8") as stream:
-        for host, slots in _host_slots(topology):
+        for host, slots in _host_slots(topology, first_rank):
             stream.write(f"{host}:{slots}\n")
         stream.flush()
         yield stream.name
 
 
-def _family_launcher_args(topology: MpiDirectTopology, launcher_family: str, hostfile_path: str | None) -> list[str]:
+def _family_launcher_args(
+    topology: MpiDirectTopology, launcher_family: str, hostfile_path: str | None, first_rank: int = 0
+) -> list[str]:
     if launcher_family == "mpich":
         if not hostfile_path:
             raise ValueError("MPICH/Hydra launch requires a local hostfile")
@@ -149,7 +156,7 @@ def _family_launcher_args(topology: MpiDirectTopology, launcher_family: str, hos
                     args.extend(("-genv", name, os.environ[name]))
         return args
     if launcher_family == "openmpi":
-        host_spec = ",".join(f"{host}:{slots}" for host, slots in _host_slots(topology))
+        host_spec = ",".join(f"{host}:{slots}" for host, slots in _host_slots(topology, first_rank))
         args = ["--host", host_spec, "--map-by", "slot", "--bind-to", "none"]
         if os.geteuid() == 0:
             args.append("--allow-run-as-root")
@@ -170,13 +177,14 @@ def _build_command(  # noqa: PLR0913 -- launcher construction mirrors the comple
     manifest_json: str,
     python_executable: str | None = None,
     startup_port: int,
+    first_rank: int = 0,
 ) -> list[str]:
     return [
         mpirun_path,
-        *_family_launcher_args(topology, launcher_family, hostfile_path),
+        *_family_launcher_args(topology, launcher_family, hostfile_path, first_rank),
         *topology.launcher_args,
         "-np",
-        str(topology.world_size),
+        str(topology.world_size - first_rank),
         python_executable or sys.executable,
         "-m",
         "simpler.mpi_direct_runtime",
@@ -197,7 +205,8 @@ def _drain_failed_startup(
     listener: socket.socket,
     proc: subprocess.Popen[Any],
     peers: dict[int, socket.socket],
-    failure: _StartupGateRankFailure,
+    failure: Exception,
+    first_rank: int,
 ) -> None:
     deadline = time.monotonic() + topology.session_timeout_s
 
@@ -211,7 +220,7 @@ def _drain_failed_startup(
 
     for peer in peers.values():
         reject(peer)
-    while len(peers) < topology.world_size:
+    while len(peers) < topology.world_size - first_rank:
         remaining = deadline - time.monotonic()
         if remaining <= 0 or proc.poll() is not None:
             return
@@ -223,7 +232,7 @@ def _drain_failed_startup(
         try:
             message = _gate_recv(peer, min(deadline, time.monotonic() + 5.0))
             rank = message.get("rank")
-            if message.get("token") == token and type(rank) is int and 0 <= rank < topology.world_size:
+            if message.get("token") == token and type(rank) is int and first_rank <= rank < topology.world_size:
                 if rank not in peers and message.get("state") in ("ready", "failed"):
                     peers[rank] = peer
                 reject(peer)
@@ -250,18 +259,29 @@ def _startup_gate(  # noqa: PLR0912 -- one owner validates bootstrap, readiness 
     listener: socket.socket,
     proc: subprocess.Popen[Any],
     startup_payloads: Mapping[int, bytes] | None = None,
+    *,
+    external: tuple[socket.socket, dict[str, object]] | None = None,
 ) -> None:
     deadline = time.monotonic() + topology.startup_timeout_s
     peers: dict[int, socket.socket] = {}
     bootstrapped: set[int] = set()
-    failure = None
+    failure: Exception | None = None
+    first_rank = int(external is not None)
     try:
-        while len(peers) < topology.world_size:
+        while len(peers) < topology.world_size - first_rank:
+            if external is not None and select.select([external[0]], [], [], 0)[0]:
+                raise RuntimeError("Worker exited before MPI startup completed")
             if proc.poll() is not None:
                 raise RuntimeError(f"MPI job exited before startup gate completed (status {proc.returncode})")
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise TimeoutError("MPI startup gate timed out waiting for all ranks")
+                if topology.controller_level != 3:
+                    raise TimeoutError("MPI startup gate timed out waiting for all ranks")
+                missing = sorted(set(range(first_rank, topology.world_size)).difference(peers))
+                failure = TimeoutError(
+                    f"MPI startup gate timed out waiting for all ranks: ready={sorted(peers)}, missing={missing}"
+                )
+                break
             listener.settimeout(min(0.25, remaining))
             try:
                 peer, _address = listener.accept()
@@ -276,7 +296,7 @@ def _startup_gate(  # noqa: PLR0912 -- one owner validates bootstrap, readiness 
                     rank = int(message.get("rank", -1))  # type: ignore[arg-type]
                 except (TypeError, ValueError) as exc:
                     raise _StartupGateRankFailure("invalid MPI startup rank") from exc
-                if rank < 0 or rank >= topology.world_size or rank in peers:
+                if rank < first_rank or rank >= topology.world_size or rank in peers:
                     raise _StartupGateRankFailure(f"invalid or duplicate MPI startup rank {rank}")
                 if message.get("state") == "bootstrap":
                     if startup_payloads is None or rank in bootstrapped:
@@ -304,10 +324,27 @@ def _startup_gate(  # noqa: PLR0912 -- one owner validates bootstrap, readiness 
                     peer.close()
                 continue
         if failure is not None:
-            _drain_failed_startup(topology, token, listener, proc, peers, failure)
+            _drain_failed_startup(topology, token, listener, proc, peers, failure, first_rank)
             raise failure
+        response: dict[str, object] = {"token": token, "state": "go_mpi"}
+        if external is not None:
+            control, identity = external
+            control.settimeout(max(0.001, deadline - time.monotonic()))
+            _gate_send(control, {"state": "prepared", **identity})
+            mpi_port = _gate_recv(control, deadline).get("mpi_port")
+            if not isinstance(mpi_port, str) or not mpi_port:
+                raise ValueError("invalid MPI join port")
+            response["mpi_port"] = mpi_port
         for rank in sorted(peers):
-            _gate_send(peers[rank], {"token": token, "state": "go_mpi"})
+            _gate_send(peers[rank], response)
+        if external is not None:
+            if _gate_recv(external[0], deadline).get("state") != "joined":
+                raise RuntimeError("L3 did not confirm its MPI communicator")
+            for rank in sorted(peers):
+                try:
+                    _gate_send(peers[rank], {"token": token, "state": "initialize_l2"})
+                except OSError as exc:
+                    raise _DeviceAdmissionFailure(f"could not admit MPI L2 rank {rank}") from exc
     except BaseException as exc:
         if failure is None:
             for peer in peers.values():
@@ -338,6 +375,40 @@ def _terminate_job(proc: subprocess.Popen[Any], timeout_s: float = 5.0) -> None:
         proc.wait(timeout=timeout_s)
 
 
+def _wait_for_runtime_failure(
+    proc: subprocess.Popen[Any],
+    receiver: _CleanupReceiver,
+    ledger: MpiDirectCleanupLedger,
+    timeout_s: float,
+    control: socket.socket | None = None,
+) -> int:
+    while proc.poll() is None:
+        if control is not None and select.select([control], [], [], 0)[0]:
+            receiver.request_failure("L3 application disconnected")
+        if not receiver.wait_for_failure(0.1):
+            continue
+        deadline = time.monotonic() + timeout_s
+        while proc.poll() is None and any(report.sequence < 2 for report in ledger.snapshot().values()):
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                break
+            time.sleep(min(0.05, remaining))
+        pending = [report.rank for report in ledger.snapshot().values() if report.sequence < 2]
+        with contextlib.suppress(OSError, ValueError):
+            print(json.dumps({"mpi_direct_failure": receiver.failure, "pending_cleanup_ranks": pending}), flush=True)
+        _terminate_job(proc)
+        return 1
+    status = int(proc.wait())
+    if control is not None and status == 0:
+        deadline = time.monotonic() + timeout_s
+        while not receiver.wait_for_failure(0) and ledger.snapshot()[0].sequence < 2:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or select.select([control], [], [], min(0.1, remaining))[0]:
+                receiver.request_failure("L3 application cleanup was not confirmed")
+                break
+    return status or int(receiver.wait_for_failure(0))
+
+
 @contextlib.contextmanager
 def _job_termination_handlers():
     previous = {}
@@ -363,6 +434,7 @@ def run_supervisor(
     python_executable: str | None = None,
     cleanup_reports: dict[int, MpiDirectCleanupReport] | None = None,
     startup_by_rank: Mapping[int, dict] | None = None,
+    external_controller: tuple[socket.socket, int] | None = None,
 ) -> int:
     """Own a static MPI job and optionally bootstrap each rank before MPI init.
 
@@ -372,6 +444,10 @@ def run_supervisor(
     256 MiB and travels over the authenticated startup socket, never argv.
     """
     topology = MpiDirectTopology.load(topology_path)
+    if external_controller is not None and (topology.controller_level != 3 or startup_by_rank is not None):
+        raise ValueError("external MPI controllers require an independent L3 topology")
+    control, external_session_id = external_controller or (None, 0)
+    first_rank = int(control is not None)
     startup_payloads = None
     if startup_by_rank is not None:
         if any(type(rank) is not int or not 0 <= rank < topology.world_size for rank in startup_by_rank):
@@ -386,15 +462,23 @@ def run_supervisor(
             f"{mpi4py_vendor} ({mpi4py_family}); use a matching launcher or rebuild "
             "mpi4py with the launcher's MPI compiler"
         )
-    session_id = secrets.randbits(64) or 1
+    session_id = external_session_id or secrets.randbits(64) or 1
     gate_token = secrets.token_urlsafe(32)
     job_id = secrets.token_hex(16)
     ledger = MpiDirectCleanupLedger(topology, job_id, session_id)
     try:
-        with _job_termination_handlers(), _CleanupReceiver(topology.controller_host, gate_token, ledger) as receiver:
+        coordinate_failure = topology.controller_level == 3
+        with (
+            _job_termination_handlers(),
+            _CleanupReceiver(topology.controller_host, gate_token, ledger, coordinate_failure) as receiver,
+        ):
             manifest = topology.runtime_manifest(session_id)
+            if control is not None:
+                manifest["external_controller"] = True
             manifest["bootstrap"] = startup_payloads is not None
             manifest["cleanup_report"] = {"job_id": job_id, "port": receiver.port}
+            if coordinate_failure:
+                manifest["cleanup_report"]["coordinate_failure"] = True
             manifest_json = base64.urlsafe_b64encode(
                 json.dumps(manifest, separators=(",", ":")).encode("utf-8")
             ).decode("ascii")
@@ -405,7 +489,7 @@ def run_supervisor(
             gate_port = int(listener.getsockname()[1])
             proc: subprocess.Popen[Any] | None = None
             try:
-                with _launcher_hostfile(topology, launcher_family) as hostfile_path:
+                with _launcher_hostfile(topology, launcher_family, first_rank) as hostfile_path:
                     command = _build_command(
                         topology,
                         mpirun_path=mpirun_path,
@@ -415,11 +499,23 @@ def run_supervisor(
                         manifest_json=manifest_json,
                         python_executable=python_executable,
                         startup_port=gate_port,
+                        first_rank=first_rank,
                     )
                     proc = subprocess.Popen(
                         command, start_new_session=True, env={**os.environ, MPI_DIRECT_STARTUP_TOKEN_ENV: gate_token}
                     )
-                    _startup_gate(topology, gate_token, listener, proc, startup_payloads)
+                    external = (
+                        (control, {"job_id": job_id, "token": gate_token, "cleanup_port": receiver.port})
+                        if control is not None
+                        else None
+                    )
+                    gate_options = {"external": external} if external is not None else {}
+                    try:
+                        _startup_gate(topology, gate_token, listener, proc, startup_payloads, **gate_options)
+                    except _DeviceAdmissionFailure as exc:
+                        receiver.request_failure(str(exc))
+                    if coordinate_failure:
+                        return _wait_for_runtime_failure(proc, receiver, ledger, topology.session_timeout_s, control)
                     return int(proc.wait())
             except BaseException:
                 with contextlib.suppress(OSError):
@@ -450,5 +546,19 @@ def main(argv: list[str] | None = None) -> int:
     )
 
 
+def _run_external_controller(fd: int, topology_path: str, session_id: int) -> int:
+    with socket.socket(fileno=fd) as control:
+        try:
+            return run_supervisor(topology_path, "", external_controller=(control, session_id))
+        except Exception as exc:  # noqa: BLE001 -- forward the supervisor error over the private socket
+            with contextlib.suppress(OSError):
+                control.settimeout(0.25)
+                _gate_send(control, {"state": "failed", "error": str(exc)[:4096]})
+            print(f"MPI Worker supervisor: {exc}", file=sys.stderr, flush=True)
+            return 1
+
+
 if __name__ == "__main__":
+    if sys.argv[1:2] == ["--external-controller"]:
+        raise SystemExit(_run_external_controller(int(sys.argv[2]), sys.argv[3], int(sys.argv[4])))
     raise SystemExit(main())

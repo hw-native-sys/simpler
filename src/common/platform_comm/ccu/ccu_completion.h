@@ -13,6 +13,7 @@
 #include <atomic>
 #include <cstdint>
 #include "ccu_native_abi.h"
+#include "platform_comm/async/backends/ccu/completion.h"
 
 namespace simpler::ccu {
 enum class CompletionPollState : uint8_t { pending, ready, failed, protocol_error };
@@ -43,12 +44,20 @@ struct EventIo {
 
 template <typename Io = EventIo>
 inline CompletionPollResult poll_completion(uint64_t address, uint64_t mask) {
-    if (address == 0 || address % alignof(uint64_t) != 0 || mask != SIMPLER_CCU_EVENT_MASK)
-        return {CompletionPollState::protocol_error, 0};
-    if ((Io::load(address) & mask) != mask) return {CompletionPollState::pending, 0};
-    Io::clear(address);
-    // The completion cannot release dependencies until the hardware clear is confirmed.
-    if (Io::load(address) != 0) return {CompletionPollState::protocol_error, 0};
-    return {CompletionPollState::ready, 0};
+    struct Adapter {
+        uint64_t load_u64(uint64_t addr) const { return Io::load(addr); }
+        void store_u64(uint64_t addr, uint64_t value) const {
+            if (value == 0) Io::clear(addr);
+        }
+        uint32_t load_u32(uint64_t) const { return 0; }
+        void store_u32(uint64_t, uint32_t) const {}
+        void acquire() const {}
+        void release() const {}
+        void device_barrier() const {}
+    } adapter;
+    const auto result = simpler::comm::async::ccu::poll(simpler::comm::async::ccu::event_token(address, mask), adapter);
+    if (result.state == simpler::comm::async::CompletionPollState::PENDING) return {CompletionPollState::pending, 0};
+    if (result.state == simpler::comm::async::CompletionPollState::READY) return {CompletionPollState::ready, 0};
+    return {CompletionPollState::protocol_error, 0};
 }
 }  // namespace simpler::ccu

@@ -56,7 +56,9 @@ inline GraphImageView graph_image_view_for_reader(const Runtime &runtime) {
     const PlatformEntryArgs args = get_platform_entry_args(platform_aicpu_affinity_thread_idx());
     if (args.args_base == nullptr) return view;
     if (args.graph_source != static_cast<uint32_t>(GraphSectionSource::LaunchEnvelope)) return view;
-    if (args.graph_offset != LAUNCH_ENVELOPE_HEADER_BYTES || args.graph_bytes != bytes) return view;
+    if (args.runtime_descriptor_bytes != RUNTIME_LAUNCH_DESCRIPTOR_BYTES ||
+        args.graph_offset != runtime_launch_payload_offset(args.runtime_descriptor_bytes) || args.graph_bytes != bytes)
+        return view;
     view.section = static_cast<const std::byte *>(args.args_base) + args.graph_offset;
     view.bytes = bytes;
     return view;

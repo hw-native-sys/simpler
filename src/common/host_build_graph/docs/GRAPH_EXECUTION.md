@@ -19,7 +19,7 @@ recording's own address space instead of consuming task-window slots or heap.
 Later calls for the same in-flight identity submit more shells without waiting
 for recording, and a call for a *different* identity opens its own recording on
 its own thread rather than waiting. At orchestration completion, the caller joins
-every recording, fills each shell's heap range and prepares the recorded Graph
+every recording, assigns each shell's heap storage and prepares the recorded Graph
 representation that its runtime consumes.
 Cached invocations submit the same one `GRAPH` task directly — a cache hit never
 waits on a recording. Each runtime turns the saved topology into executable
@@ -544,9 +544,11 @@ nothing during a run.
 
 Commit is therefore a barrier at exactly one point, orchestration completion. It
 waits for **every** recording to leave `RECORDING`, then walks deferred shells in
-original submission order, reserves each shell's real heap block using its
-Definition's `required_heap`, patches the task descriptor and the shell's
-Definition offset, and lets the image be prepared. That wait is on recording
+original submission order and reserves each shell's execution storage. The
+contiguous layout used by A2/A3 also reserves the Definition's `required_heap`
+as part of that block. A5 Calendar sets each Graph's packed output range during
+binding, when all Definitions are available. Image preparation resolves each
+shell's Definition reference. The completion barrier waits on recording
 *state*, not on the recorder pool: a job returns from `graph_end` before its own
 captures are destroyed, so the host orchestration entry's scope guard joins the
 jobs belonging to this bind's `RuntimeContext` separately, on both normal return
@@ -630,9 +632,9 @@ For a cache hit, the Host Orchestrator:
 
 1. validates the fixed boundary contract;
 2. reserves one task-window slot;
-3. reserves one heap block large enough for every internal intermediate, plus
-   the Definition's `execution_storage_bytes` for sub-task storage and its
-   argument pools;
+3. reserves storage for execution state and arguments. A2/A3's packed block
+   also includes the Definition's `required_heap` for internal intermediates.
+   A5 Calendar chooses the packed output address after all Definitions are ready;
 4. computes only external fanin and boundary tensormap effects;
 5. emits one outer `GRAPH` task;
 6. stores boundary values in the outer task's ordinary compact argument pools.
@@ -644,14 +646,13 @@ task's tensors in one pass rather than switching element stride on the `GRAPH`
 kind. Graph scheduling never dispatches the outer payload as a kernel payload;
 device materialization reads the boundary from it directly.
 
-Sub-tasks consume no task-table slots. Their descriptor, payload, slot
-state, argument pools, fanin rows and completion states live in the tail of the outer
-`GRAPH` task's own heap block, past `required_heap`:
+Sub-tasks consume no task-table slots. One execution storage range holds their
+descriptors, payloads, slot state, argument pools, fanin rows and completion states:
 `[GraphExecution][ChipTaskStorage...][tensor pool][scalar pool][fanin rows][fanin indices][task_states]`.
 The state array is last because a byte needs no alignment, so appending it moves no other
-region. One `TaskAllocator::alloc` covers both the packed outputs and this execution
-storage, so they are reclaimed together without a separate device allocation or release
-path.
+region. A2/A3 places this storage in the shell's heap block, after `required_heap`
+bytes of packed outputs. A5 Calendar uses a separate address in the shell for
+execution storage and gives each serial Graph the same packed output address.
 
 A sub-task's payload holds no argument array of its own — it names each region by
 a delta, like any other payload. Its pools are the tensor and scalar regions of the
@@ -664,15 +665,15 @@ by-value copy of the Definition's, taken at localize — the two regions after t
 pool, rows of `task_count + 1` then `edge_count` indices — because the image it is read
 from is the localizing thread's launch arguments and no peer may address those.
 
-The Host computes the execution-storage size before allocating the outer task's
-heap. It records the Definition's position in the run's section as the outer
+The Host computes the execution-storage size before allocating it. It records
+the Definition's position in the run's section as the outer
 task's `graph_definition_offset` and compacts the outer payload's tensor/scalar
 regions with every other task's argument pools. The copied arena zone and
-compact shared-memory image travel in one H2D. During the parallel initial
-classify, the Scheduler constructs `GraphExecution` in the outer heap tail,
+compact shared-memory image travel in one H2D on A2/A3. During device preparation,
+the runtime constructs `GraphExecution` in the invocation's execution storage,
 binds it to the Definition that offset names and to the outer payload, and puts
-the execution pointer in the outer slot's `graph_context`, which was null until
-then. Sub-task storage remains untouched until bounded materialization begins.
+the execution pointer in the outer slot's `graph_context`. Sub-task storage
+remains untouched until bounded materialization begins.
 
 ## Scheduler flow
 
@@ -726,14 +727,23 @@ inside a run.
 A Graph is placed in two independent control flows, which reach the runtime by
 different routes:
 
-- `graph_prepare_queue`: materialize the saved sub-tasks even while external
-  fanin is still pending. Core-owning Scheduler threads pop at most one item per
-  loop; a prepare call expands at most four sub-tasks and requeues unfinished
-  work, interleaving Graph expansion with normal scheduling.
+- `graph_prepare_queue`: the dedicated, core-less materializer M consumes each
+  tagged Graph continuously, even while external fanin is pending. Each slice
+  expands at most four sub-tasks, publishes its new range and checks stop/error
+  state. M finishes that Graph before taking the next queue item; unfinished
+  Graphs are not requeued. Core-owning S threads remain available for dispatch.
 - external fanin readiness: acted on inline by `push_ready_routed`, on the
   completion path, in the same call that releases an ordinary early-dispatch
   consumer. A shell occupies no core, so its readiness is a release rather than a
   dispatch and needs no queue of its own.
+
+Graph runs default to five active AICPU threads: three core-owning dispatchers
+(S), one completion resolver (P) and one materializer (M). Explicit counts of
+three, four and five reserve one, two and three S threads respectively. The Host
+requires the requested Graph count to fit the actual usable AICPU pool. M reads
+its own launch-package Definition view and never participates in the S drain.
+Normal termination requires both task completion and M's final publication tail;
+actual materialization progress contributes to the scheduling watchdog.
 
 Keeping release off the scheduler loop is load-bearing, not incidental. A
 `sync_start` cohort that cannot fit enters the global drain, and every Scheduler
@@ -937,8 +947,8 @@ are otherwise supported; ordinary ChipTensor dependencies are always preserved.
 With L2 swimlane level 4:
 
 - `Graph Execution` spans an outer Graph execution;
-- `AICPU Scheduler` shows bounded `graph_prepare` slices separately from normal
-  dispatch;
+- the A2/A3 materializer M lane shows `graph_prepare` slices separately from
+  the S threads' normal dispatch;
 - existing Scheduler and Worker lanes show the expanded internal tasks.
 
 The scene coverage under `tests/st/{a2a3,a5}/host_build_graph/graph_execution`

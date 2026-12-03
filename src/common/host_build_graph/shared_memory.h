@@ -35,6 +35,7 @@
 
 #include <stddef.h>
 
+#include <cassert>
 #include <cstring>
 
 #include "assert_compat.h"
@@ -138,7 +139,13 @@ struct alignas(64) SharedMemoryTaskHeader {
     // Serial invocation boundary: no scheduler or completion writer may still use this table.
     // Restore all producers before classification can inspect their state or register a waiter.
     void reset_execution_state(const ChipTaskStorage *initial = nullptr) {
-        for (int32_t id = 0; id < total_tasks; ++id) {
+        reset_execution_state_range(0, total_tasks, initial);
+    }
+
+    // Disjoint ranges may initialize concurrently; all ranges must finish before any reader runs.
+    void reset_execution_state_range(int32_t begin, int32_t end, const ChipTaskStorage *initial = nullptr) {
+        assert(begin >= 0 && begin <= end && end <= total_tasks);
+        for (int32_t id = begin; id < end; ++id) {
             auto &entry = task_storage[id];
             if (initial != nullptr) entry.bind_initial_task(initial[id]);
             entry.slot.reset_execution_state();
@@ -183,6 +190,10 @@ struct alignas(CHIP_ALIGN_SIZE) SharedMemoryHeader {
     // Historical fault evidence belongs to NativeInvocationEvidence, not this header.
     void reset_execution_state(const ChipTaskStorage *initial = nullptr) {
         tasks.reset_execution_state(initial);
+        reset_scheduler_errors();
+    }
+
+    void reset_scheduler_errors() {
         sched_error_bitmap.store(0, std::memory_order_relaxed);
         sched_error_code.store(SIMPLER_ERROR_NONE, std::memory_order_relaxed);
         sched_error_thread.store(-1, std::memory_order_relaxed);

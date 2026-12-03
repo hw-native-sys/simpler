@@ -9,6 +9,7 @@
 """CPU regressions for native capture failure evidence; no device is loaded."""
 
 import importlib.util
+import os
 import subprocess
 import sys
 from pathlib import Path
@@ -17,6 +18,32 @@ from types import SimpleNamespace
 import pytest
 
 _ROOT = Path(__file__).resolve().parents[4]
+
+
+@pytest.mark.parametrize(
+    "entrypoint",
+    [
+        ["tests/st/a2a3/kernel_capture/test_hbg_capture.py"],
+        ["-m", "tests.st.a2a3.kernel_capture.test_hbg_capture"],
+    ],
+    ids=["script", "module"],
+)
+def test_build_probe_entrypoint_without_pythonpath(tmp_path, entrypoint):
+    env = os.environ.copy()
+    if env.pop("PYTHONPATH", None):
+        lookup = "from importlib.util import find_spec; print(find_spec('simpler') is not None)"
+        available = subprocess.check_output([sys.executable, "-c", lookup], cwd=tmp_path, env=env, text=True)
+        if available.strip() == "False":
+            pytest.skip("The CMake source-tree setup requires PYTHONPATH to import simpler")
+
+    # Reach the builder without requiring a compiler or an Ascend device.
+    build = tmp_path / "existing-file"
+    build.touch()
+    result = subprocess.run(
+        [sys.executable, *entrypoint, str(build)], cwd=_ROOT, env=env, capture_output=True, text=True, check=False
+    )
+    assert result.returncode != 0
+    assert "FileExistsError" in result.stderr and str(build) in result.stderr, result.stderr
 
 
 @pytest.fixture

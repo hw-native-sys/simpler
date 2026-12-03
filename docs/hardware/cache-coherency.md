@@ -25,10 +25,18 @@ and a5 has a stronger DMA/HBM coherency model:
 | **AICore** (AIC / AIV / MIX) | **Yes** | **No** | **No** |
 | Host DMA (`rtMemcpy` from host RAM) | No | **Yes** | **No** |
 | SDMA engine (device-side DMA) | No (assumed) | **Yes** | **No** |
-| Device writes to RDMA/URMA completion records (CQEs) | N/A (unsupported) | N/A (unsupported) | **No** |
+| Device writes to RDMA completion records (CQEs) | Conservatively treated as non-coherent for A3 IN_DIE | **Yes** | **No** |
+| Device writes to URMA completion records (CQEs) | N/A (unsupported) | N/A (unsupported) | **No** |
 
-The RDMA/URMA backends are supported only on A5. A2/A3 is outside their
-supported platform scope; the corresponding cache-policy entries are not applicable.
+A3 TMR can build the optional IN_DIE RDMA backend. Its AICPU consumer
+invalidates each cache line before acquire-loading workspace metadata and CQEs,
+then writes back successful CQ/SQ tails, using the AICore/AICPU coherence contract
+for shared producer/consumer control memory. NIC doorbells use ordered volatile
+MMIO stores without atomics or cache maintenance. AIV only posts WQEs and never
+calls the provider's CQ-draining `Progress/Wait/Test` path. This is a
+conservative implementation policy, not a measured A3 NIC coherency guarantee.
+CQE atomic publication and reuse still require A3 hardware acceptance. URMA
+remains A5-only.
 
 These are AICPU-side data-cache rules, not instructions to flush an
 AICore L2 cache. The AICPU cache can contain an old copy of a GM address;
@@ -393,13 +401,14 @@ clarified coherence contract; the a2a3 descriptor maintenance stays.
 ## The "SDMA → AICPU" path: a2a3 is conservative, a5 is coherent
 
 SDMA is a separate device-side DMA engine. On a2a3 it writes GM but is
-not known to snoop AICPU's data cache. Current a2a3 runtime code (see
-`src/a2a3/runtime/tensormap_and_ringbuffer/runtime/backend/sdma/sdma_completion_scheduler.h`
-and the SDMA-engine async-wait completion path in
-`runtime/async_wait.h` / `runtime/scheduler/scheduler.h`)
-**does** invalidate before reading SDMA-written counters and records,
-on the conservative assumption that SDMA is not in AICPU's coherency
-domain.
+not known to snoop AICPU's data cache. Both a2a3 runtimes invalidate the
+post-done record's cache line in `CompletionCondition::test()`, before
+`poll_completion`, and only for `SDMA_EVENT_RECORD`
+(`src/a2a3/runtime/tensormap_and_ringbuffer/runtime/async_wait.h` and
+`src/a2a3/runtime/host_build_graph/runtime/async_wait.h`).
+SDMA-written counters are still invalidated on the async-wait poll path
+in each runtime's `runtime/scheduler/scheduler.h`. This is the
+conservative assumption that SDMA is not in AICPU's coherency domain.
 
 On a5, SDMA writes are coherent with AICPU reads, so the matching a5
 SDMA completion helpers do not invalidate or flush cache lines. The same

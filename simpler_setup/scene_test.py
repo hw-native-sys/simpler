@@ -1177,6 +1177,41 @@ def is_manual_for_platform(manual, platform: str | None) -> bool:
     return bool(manual)
 
 
+def manual_marker_applies(marker, platform: str | None) -> bool:
+    if marker is None:
+        return False
+
+    import pytest  # noqa: PLC0415
+
+    unknown_kwargs = set(marker.kwargs) - {"platforms"}
+    if unknown_kwargs:
+        names = ", ".join(sorted(unknown_kwargs))
+        raise pytest.UsageError(f"@pytest.mark.manual got unsupported keyword argument(s): {names}")
+    if marker.args and "platforms" in marker.kwargs:
+        raise pytest.UsageError(
+            "@pytest.mark.manual platforms must be passed either positionally or by keyword, not both"
+        )
+
+    if "platforms" in marker.kwargs:
+        platforms = marker.kwargs["platforms"]
+    elif marker.args:
+        platforms = marker.args[0] if len(marker.args) == 1 else marker.args
+    else:
+        return True
+    if platforms is None or platform is None:
+        return True
+    return is_manual_for_platform(platforms, platform)
+
+
+def is_manual_item(item, platform):
+    return any(manual_marker_applies(marker, platform) for marker in item.iter_markers("manual"))
+
+
+def is_manual_scene_case(item, case, platform):
+    """A pytest method or parameter may move all its matching scene cases to Daily."""
+    return is_manual_for_platform(case.get("manual"), platform) or is_manual_item(item, platform)
+
+
 def _select_cases(test_classes, platform: str, selectors: list[tuple], manual_mode: str):
     """Resolve (class, case) pairs to run. Validates selectors strictly.
 
@@ -1648,7 +1683,8 @@ def run_class_cases(  # noqa: PLR0913 -- shared layer-5 entry; kwargs mirror CLI
     """
     cls_name = type(cls_inst).__name__
     callable_spec = getattr(type(cls_inst), "CALLABLE", None)
-    diagnostics_on = (
+    framework_diagnostics = not getattr(cls_inst, "MANAGES_DIAGNOSTICS", False)
+    diagnostics_on = framework_diagnostics and (
         enable_chip_swimlane
         or enable_dump_args
         or enable_pmu
@@ -1687,15 +1723,16 @@ def run_class_cases(  # noqa: PLR0913 -- shared layer-5 entry; kwargs mirror CLI
                     worker.flush_diagnostics()
                 except RuntimeError as error:
                     logger.warning("[%s] diagnostic flush failed: %s", case_label, error)
-            finalize_diagnostic_outputs(
-                case_label,
-                prefix,
-                callable_spec=callable_spec,
-                chip_swimlane=enable_chip_swimlane,
-                dep_gen=enable_dep_gen,
-                scope_stats=enable_scope_stats,
-                swimlane_overhead=enable_swimlane_overhead,
-            )
+            if framework_diagnostics:
+                finalize_diagnostic_outputs(
+                    case_label,
+                    prefix,
+                    callable_spec=callable_spec,
+                    chip_swimlane=enable_chip_swimlane,
+                    dep_gen=enable_dep_gen,
+                    scope_stats=enable_scope_stats,
+                    swimlane_overhead=enable_swimlane_overhead,
+                )
 
 
 def _describe_mismatch(actual, expected, rtol, atol) -> str:
@@ -2023,6 +2060,8 @@ class SceneTestCase:
     # self-describing enough to still be checked.
     SKIP_GOLDEN: bool = False
     RUNTIME_ENV: dict = {}
+    # A custom execution hook may capture separate passes and convert them off-card.
+    MANAGES_DIAGNOSTICS: bool = False
 
     def generate_args(self, params) -> TaskArgsBuilder:
         """Return TaskArgsBuilder with ordered TensorArg/Scalar specs."""
@@ -2054,15 +2093,19 @@ class SceneTestCase:
         return compile_chip_callable_spec(cls.CALLABLE, platform, cls._st_runtime, cache_key)
 
     @classmethod
+    def _compile_l3_chip_callable(cls, platform, entry):
+        """Load or compile one L3 chip callable before Worker initialization."""
+        cache_key = l3_compile_cache_key(cls.__module__, cls.__qualname__, entry["name"], platform, cls._st_runtime)
+        return compile_chip_callable_spec(entry, platform, cls._st_runtime, cache_key)
+
+    @classmethod
     def _compile_l3_callables(cls, platform):
         """Compile all ChipCallable entries in CALLABLE['callables'] (L3)."""
         compiled = {}
         for entry in cls.CALLABLE["callables"]:
             if "orchestration" in entry:
                 name = entry["name"]
-                cache_key = l3_compile_cache_key(cls.__module__, cls.__qualname__, name, platform, cls._st_runtime)
-                chip = compile_chip_callable_spec(entry, platform, cls._st_runtime, cache_key)
-                compiled[name] = chip
+                compiled[name] = cls._compile_l3_chip_callable(platform, entry)
                 compiled[f"{name}_sig"] = entry["orchestration"].get("signature", [])
         return compiled
 
@@ -2495,7 +2538,7 @@ class SceneTestCase:
                 continue
             if not _match_selectors(cls_name, case["name"], selectors):
                 continue
-            is_manual = is_manual_for_platform(case.get("manual"), st_platform)
+            is_manual = is_manual_scene_case(request.node, case, st_platform)
             if manual_mode == "exclude" and is_manual:
                 continue
             if manual_mode == "only" and not is_manual:
@@ -3101,8 +3144,7 @@ def _create_standalone_worker(group, level, args, selected_by_cls):
                 cls_sub_handles[entry["name"]] = handle
             elif "orchestration" in entry:
                 name = entry["name"]
-                cache_key = l3_compile_cache_key(cls.__module__, cls.__qualname__, name, args.platform, cls._st_runtime)
-                chip = compile_chip_callable_spec(entry, args.platform, cls._st_runtime, cache_key)
+                chip = cls._compile_l3_chip_callable(args.platform, entry)
                 handle = worker.register(chip)
                 cls_chip_handles[name] = handle
                 cls_chip_handles[f"{name}_sig"] = entry["orchestration"].get("signature", [])

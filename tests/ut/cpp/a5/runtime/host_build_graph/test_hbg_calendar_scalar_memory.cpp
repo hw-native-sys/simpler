@@ -84,6 +84,19 @@ TEST(PercounterScalarMemory, SimulatedSynchronizationTokensRetainEveryAccess) {
     EXPECT_EQ(observation.phases(), (std::vector{ProfilePhase::SsbufStore, ProfilePhase::SsbufLoad}));
 }
 
+TEST(PercounterScalarMemory, RejectsCompletionTypesTheLaneCannotStore) {
+    CompletionToken urma{};
+    urma.completion_type = static_cast<int32_t>(simpler::comm::async::CompletionType::URMA_EVENT_HANDLE);
+    CompletionToken rdma{};
+    rdma.completion_type = static_cast<int32_t>(simpler::comm::async::CompletionType::RDMA_EVENT_HANDLE);
+    const auto urma_result = percounter_poll_valid_completion(urma);
+    const auto rdma_result = percounter_poll_valid_completion(rdma);
+    EXPECT_EQ(urma_result.state, CompletionPollState::FAILED);
+    EXPECT_EQ(urma_result.error_code, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
+    EXPECT_EQ(rdma_result.state, CompletionPollState::FAILED);
+    EXPECT_EQ(rdma_result.error_code, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
+}
+
 TEST(PercounterScalarMemory, SimulatedCcuReadAndClearRetainEveryAccess) {
     Observation observation;
     uint64_t event = 9;

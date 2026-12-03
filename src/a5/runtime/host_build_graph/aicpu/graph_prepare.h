@@ -126,8 +126,7 @@ inline bool percounter_prepare_invocation(
     cache_invalidate_range(patches, static_cast<size_t>(tmpl->task_count) * sizeof(*patches));
     void *dump_image =
         control->args_dump_offset == 0 ? nullptr : percounter_region<void>(control, control->args_dump_offset);
-    const auto *argument_end = outer.to_descriptor().packed_buffer_end;
-    const uint64_t argument_bytes = reinterpret_cast<uintptr_t>(argument_end) - reinterpret_cast<uintptr_t>(execution);
+    const uint64_t argument_bytes = outer.to_descriptor().graph_execution_bytes;
     int32_t materialized = 0;
     uint32_t ready_count = 0;
     while (true) {

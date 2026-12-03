@@ -77,7 +77,7 @@ def _protocol_check(spec, capture, synced, accesses, origin, window_key):  # noq
             continue
         if not any(lo < end and start < hi for lo, hi in r.get("ranges", [(r["start"], r["end"])])):
             continue
-        if "logical_bytes" in r:
+        if "footprint_bytes" in r:
             if "operands" not in r:
                 return "warning", "Use --tile-detail operands to establish exact protected Tile accesses.", None
             for operand in r["operands"]:
@@ -206,6 +206,36 @@ def _track_map(events, level):
     }
 
 
+def _dma_notifications(events, records, origin):
+    """Link an observed value transition only when exactly one recorded DMA could publish it."""
+    writes = defaultdict(list)
+    for event in events:
+        args = event.get("args", {})
+        if event.get("cat") == "wse.dma" and args.get("phase") == "complete" and "notify_offset" in args:
+            writes[args["notify_offset"]].append(event)
+    candidates = {offset: entries[0] for offset, entries in writes.items() if len(entries) == 1}
+    if not candidates:
+        return {}
+    # The collector admits only application sync words; calendar SRAM is disjoint and
+    # Host copies to sync SRAM are rejected. Any observed overlapping kernel write is ambiguous.
+    for r in records:
+        if r["op"] != "read" and r.get("success") is not False:
+            for word in range(r["offset"] & ~3, r["offset"] + r["bytes"], 4):
+                candidates.pop(word, None)
+    prior, edges = set(), {}
+    for i, r in enumerate(records):
+        done = candidates.get(r["offset"])
+        if done is None or r["op"] != "read" or r["bytes"] != 4 or r["order"] != "acquire":
+            continue
+        key = (r["offset"], r["task_id"], r["block_idx"], *_identity(r))
+        if r["observed"] != done["args"]["notify_value"]:
+            prior.add(key)
+        elif key in prior and r["end_ns"] - origin >= round(done["ts"] * 1000):
+            edges[i] = done
+            prior.remove(key)
+    return edges
+
+
 def append_kernel_sync(trace, joined):
     records, checks = joined["sync_accesses"], joined["sync_protocols"]
     level = trace["metadata"]["chip_swimlane_level"]
@@ -222,6 +252,7 @@ def append_kernel_sync(trace, joined):
             flow = {"id": flow_id, "cat": "flow", "name": check["name"]}
             edges[src].append({**flow, "ph": "s"})
             edges[dst].append({**flow, "ph": "f", "bp": "e"})
+    dma_notifications = _dma_notifications(events, records, origin)
     last = {}
     for index, r in enumerate(records):
         core, pe = _identity(r)
@@ -248,6 +279,11 @@ def append_kernel_sync(trace, joined):
                 }
             )
             if lv == 2:
+                if (source := dma_notifications.get(index)) is not None:
+                    flow_id += 1
+                    flow = {"id": flow_id, "cat": "flow", "name": "DMA notification observed"}
+                    events.append({**flow, "ph": "s", "pid": source["pid"], "tid": source["tid"], "ts": source["ts"]})
+                    events.append({**endpoint, **flow, "ph": "f", "bp": "e", "ts": (r["end_ns"] - origin) / 1000})
                 for flow in edges[index]:
                     # Store and load instruction intervals can overlap on different PEs.
                     stamp = r["monotonic_ns"] if flow["ph"] == "s" else r["end_ns"]

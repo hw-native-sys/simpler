@@ -545,6 +545,37 @@ TEST(GraphExecutionArguments, MaterializationWritesTheOnlyScalarStorage) {
     }
 }
 
+TEST(GraphExecutionArguments, AliasedPackedOutputsKeepPrivateExecutionArguments) {
+    const auto definition = make_test_definition(0x1234, 0);
+    const TestDefinitionObject object(definition);
+    AlignedStorage outputs(object.definition()->required_heap, 0x5a);
+    OuterHeap first(definition, 0, GraphArgumentStorage::KERNEL_ARGUMENTS);
+    OuterHeap second(definition, 0, GraphArgumentStorage::KERNEL_ARGUMENTS);
+    first.bind_packed_outputs(outputs);
+    second.bind_packed_outputs(outputs);
+    auto *a = first.initialize_execution(object, 0x2000, 17);
+    auto *b = second.initialize_execution(object, 0x3000, 93);
+    ASSERT_NE(a, nullptr);
+    ASSERT_NE(b, nullptr);
+    ASSERT_EQ(
+        graph_execution_materialize_slice(*a->outer_slot, *a, first.image(), 2), GraphMaterializeResult::MATERIALIZED
+    );
+    ASSERT_EQ(
+        graph_execution_materialize_slice(*b->outer_slot, *b, second.image(), 2), GraphMaterializeResult::MATERIALIZED
+    );
+    EXPECT_EQ(a->task_at(0).task.packed_buffer_base, outputs.data());
+    EXPECT_EQ(b->task_at(0).task.packed_buffer_base, outputs.data());
+    const uint64_t output_view = reinterpret_cast<uint64_t>(outputs.bytes() + 16);
+    EXPECT_EQ(a->task_at(1).payload.tensor_data()[0].buffer.addr, output_view);
+    EXPECT_EQ(b->task_at(1).payload.tensor_data()[0].buffer.addr, output_view);
+    EXPECT_NE(a->kernel_arguments(0), b->kernel_arguments(0));
+    EXPECT_EQ(a->kernel_arguments(0)[1], 17U);
+    EXPECT_EQ(b->kernel_arguments(0)[1], 93U);
+    EXPECT_TRUE(std::all_of(outputs.bytes(), outputs.bytes() + outputs.size(), [](uint8_t value) {
+        return value == 0x5a;
+    }));
+}
+
 TEST(GraphExecutionStorage, ComputesAlignedExactSize) {
     constexpr int32_t TASK_COUNT = 7;
     constexpr uint32_t TENSOR_ARGS = 11;

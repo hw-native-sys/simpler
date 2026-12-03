@@ -126,6 +126,7 @@ from simpler.worker import (
 
 from simpler_setup import SceneTestCase, scene_test
 from simpler_setup.tools.strace_timing import parse_spans
+from tests.st.a2a3.host_build_graph.worker_async_fifo.device_gate import DeviceGate, device_gate_environment
 
 #: The point-in-time host span one joined launch publishes. Its attributes carry both run
 #: identities, so a claim belongs to an exact pair, and carry `observed` separately from
@@ -464,6 +465,8 @@ class _RunTrace:
         self._offsets = {pid: self._size(pid) for pid in self._pids}
         #: ``(pid, inv)`` -> the ``(dispatch id, pipeline slot)`` that invocation ran.
         self.run_of_invocation: dict[tuple, tuple] = {}
+        #: Parent submission id -> the native run keys published for that submission.
+        self.keys_by_run_id: dict[int, set[tuple]] = {}
         #: ``(pid, inv)`` -> that run's AICPU device wall, as absolute counter ticks.
         self.wall_of_invocation: dict[tuple, dict] = {}
         #: ``(pid, inv)`` -> that run's two device-boundary marker times, or their reasons.
@@ -515,6 +518,16 @@ class _RunTrace:
         with contextlib.suppress(KeyError, ValueError):
             key = (int(attributes["dispatch_id"]), int(attributes["slot_id"]))
             self.run_of_invocation[pid, span.inv] = key
+            run_id = int(attributes["run_id"])
+            self.keys_by_run_id.setdefault(run_id, set()).add(key)
+
+    def submitted_keys(self, run_ids):
+        """Resolve exact native identities in parent submission order."""
+        matches = [self.keys_by_run_id.get(run_id, set()) for run_id in run_ids]
+        if any(len(keys) != 1 for keys in matches):
+            return None
+        keys = [next(iter(keys)) for keys in matches]
+        return keys if len(set(keys)) == len(run_ids) else None
 
     def _note_wall(self, pid, span):
         attributes = _attributes(span)
@@ -946,9 +959,11 @@ class _EarlyEnqueueBase(SceneTestCase):
         once per chain step. Composing this is what a chained device result has to show."""
         return value + control + _CHAIN_LENGTH * control
 
-    def _submit_vector(self, worker, arg_buffers, output_prefix, *, spin_iters=0):
-        vector_handle = type(self)._st_chip_handles["vector"]
-        vector_signature = type(self)._st_chip_handles["vector_sig"]
+    def _submit_vector(self, worker, arg_buffers, output_prefix, *, spin_iters=0, gate_address=None):
+        name = "vector" if gate_address is None else "gated_vector"
+        control = spin_iters if gate_address is None else gate_address
+        vector_handle = type(self)._st_chip_handles[name]
+        vector_signature = type(self)._st_chip_handles[f"{name}_sig"]
         # A non-empty output prefix is what makes the chip child bind its host log to a file
         # instead of leaving it on the inherited stderr, which is what gives the joined-launch
         # spans a destination this process can read by child pid. No diagnostic flag is set, so
@@ -960,7 +975,7 @@ class _EarlyEnqueueBase(SceneTestCase):
         )
 
         def graph(orch, _args, _cfg):
-            chip_args = _chip_args(arg_buffers, vector_signature, spin_iters)
+            chip_args = _chip_args(arg_buffers, vector_signature, control)
             orch.submit_next_level(vector_handle, chip_args, config, worker=0)
 
         return worker.submit(graph)
@@ -1031,6 +1046,28 @@ class _EarlyEnqueueBase(SceneTestCase):
 class TestEarlyEnqueueDepthTwo(_EarlyEnqueueBase):
     """At ``launch_depth=2`` a successor's work reaches the device while its predecessor runs."""
 
+    CALLABLE = {
+        "callables": [
+            *_CALLABLES["callables"],
+            {
+                **_CALLABLES["callables"][0],
+                "name": "gated_vector",
+                "incores": [
+                    {
+                        **_CALLABLES["callables"][0]["incores"][0],
+                        "source": f"{_KERNELS}/aiv/gated_add.cpp",
+                    },
+                    _CALLABLES["callables"][0]["incores"][1],
+                ],
+            },
+        ],
+    }
+
+    @pytest.fixture(scope="class", autouse=True)
+    def _gate_failure_budgets(self):
+        with device_gate_environment():
+            yield
+
     CASES = [
         {
             "name": "early_enqueue",
@@ -1056,6 +1093,7 @@ class TestEarlyEnqueueDepthTwo(_EarlyEnqueueBase):
         )
         self.test_two_runs_are_launched_and_accepted_at_once("a2a3", worker)
         self.test_sustained_refill_overlaps_successive_run_pairs("a2a3", worker)
+        self.test_observe_and_refill_overlaps_successive_run_pairs("a2a3", worker)
 
     def test_two_runs_are_launched_and_accepted_at_once(self, st_platform, st_worker):
         """Admission, the ordering the admission exists for, and what the device then did."""
@@ -1121,117 +1159,113 @@ class TestEarlyEnqueueDepthTwo(_EarlyEnqueueBase):
         )
 
     def test_sustained_refill_overlaps_successive_run_pairs(self, st_platform, st_worker):
-        """N, S, T, R: each retirement must free one admission *and* one authorization.
+        self._assert_sustained_refill(st_platform, st_worker, observe_on_refill=False)
 
-        Correct results from four runs would pass under ordinary serial execution, so they are
-        not the evidence here. What is: the *set of distinct run pairs* ever seen launched
-        together. One pair is the first overlap; a second pair names a later predecessor and a
-        later successor, which is renewed early enqueue rather than a single opening one.
-        """
+    def test_observe_and_refill_overlaps_successive_run_pairs(self, st_platform, st_worker):
+        """A two-slot client waits for the oldest result before refilling that slot."""
+        self._assert_sustained_refill(st_platform, st_worker, observe_on_refill=True)
+
+    def _assert_sustained_refill(self, st_platform, st_worker, *, observe_on_refill):
+        """Each accepted successor must refill before its predecessor leaves the device."""
         if st_platform != "a2a3":
             pytest.skip("early enqueue is gated to a2a3 onboard host_build_graph")
 
         trace = _RunTrace(st_worker)
-        # Taken before the sampler starts and before anything is submitted. Without it the
-        # sampler's first pass would adopt the previous case's two terminal frame identities, and
-        # an older established edge could be counted towards this case's refill.
-        with _frames(st_worker) as floor_entries:
-            case_runs = _CaseRuns(floor_entries)
-        pairs: set[tuple] = set()
-        stop = threading.Event()
-
-        def sample():
-            with _frames(st_worker) as frames:
-                while not stop.is_set():
-                    snapshot = _coherent_snapshot(frames)
-                    case_runs.note(snapshot)
-                    if _two_distinct_runs_launched(snapshot):
-                        assert snapshot is not None
-                        pairs.add(tuple(sorted(identity for identity, _, _ in snapshot)))
-                    time.sleep(0.0005)
-
-        # Every run spins, so each is long enough to be sampled while the next is admitted
-        # behind it; the sampler runs alongside because `wait` blocks.
-        sampler = threading.Thread(target=sample, daemon=True)
-        sampler.start()
-        handles = []
-        outs = []
-        expected = []
+        gates, buffers, groups, handles, run_ids, outs, expected = [], [], [], [], [], [], []
         records: list[dict] = []
+        a = b = out = None
         try:
+            # Allocate test-owned control storage before occupying any admission slot.
+            for _ in range(3):
+                gates.append(DeviceGate(st_worker))
+            for index in range(4):
+                a_buf, a = self._tensor_from_host_buffer(st_worker, float(index + 1))
+                b_buf, b = self._tensor_from_host_buffer(st_worker, float(index + 2))
+                out_buf, out = self._tensor_from_host_buffer(st_worker, 0.0)
+                group = [a_buf, b_buf, out_buf]
+                buffers.extend(group)
+                groups.append(group)
+                expected.append(self._expected(a, b))
+                outs.append(out)
+
             with tempfile.TemporaryDirectory(prefix="simpler-early-enqueue-refill-") as output_prefix:
-                for index in range(4):
-                    a_buf, a = self._tensor_from_host_buffer(st_worker, float(index + 1))
-                    b_buf, b = self._tensor_from_host_buffer(st_worker, float(index + 2))
-                    out_buf, out = self._tensor_from_host_buffer(st_worker, 0.0)
-                    expected.append(self._expected(a, b))
-                    outs.append(out)
-                    handles.append(
-                        self._submit_vector(
-                            st_worker, [a_buf, b_buf, out_buf], output_prefix, spin_iters=_REFILL_SPIN_ITERS
-                        )
-                    )
+                for index, group in enumerate(groups):
+                    address = gates[index].address if index < len(gates) else 0
+                    handle = self._submit_vector(st_worker, group, output_prefix, gate_address=address)
+                    handles.append(handle)
+                    run_id = handle._run_id  # noqa: SLF001 -- capture submission identity before wait clears it
+                    assert run_id is not None and run_id not in run_ids
+                    run_ids.append(run_id)
+                    if index:
+                        # Acceptance is a persistent per-run predicate, not a sampled
+                        # window in the reusable mailbox. The predecessor is still gated.
+                        self._wait_accepted(st_worker, run_id)
+                        predecessor = gates[index - 1]
+                        predecessor.wait_entered()
+                        predecessor.release()
+                        if observe_on_refill:
+                            handles[index - 1].wait(30.0)
+                    if index < len(gates):
+                        gates[index].wait_entered()
                 for handle in handles:
-                    handle.wait()
-                _await_records(
-                    trace,
-                    records,
-                    _EVIDENCE_BUDGET_S,
-                    lambda seen: _chained(_non_overlapping_whole_operator_pairs(trace, seen, case_runs)),
-                )
+                    handle.wait(30.0)
+                self._assert_refill_evidence(trace, records, run_ids)
+
+            for index, (out, want) in enumerate(zip(outs, expected)):
+                assert torch.equal(out, want), f"run {index} produced the wrong result"
         finally:
-            stop.set()
-            sampler.join(timeout=10.0)
+            # Release every gate on failure so cleanup can drain all submitted runs.
+            for gate in gates:
+                with contextlib.suppress(Exception):
+                    gate.release()
+            for handle in handles:
+                with contextlib.suppress(Exception):
+                    handle.wait(30.0)
+            outs.clear()
+            a = b = out = None
+            if all(handle.done for handle in handles):
+                for buffer in buffers:
+                    buffer.close()
+                for gate in gates:
+                    gate.close()
 
-        for index, (out, want) in enumerate(zip(outs, expected)):
-            assert torch.equal(out, want), f"run {index} produced the wrong result"
-        assert len(pairs) >= 2, (
-            f"early enqueue did not renew across the four runs: distinct overlapping run pairs seen = {len(pairs)}"
-        )
-        assert len(case_runs) <= 4, (
-            f"more runs than this case submitted were attributed to it: {case_runs.sorted_keys()} "
-            f"above dispatch floor {case_runs.floor}"
-        )
+    @staticmethod
+    def _wait_accepted(worker, run_id):
+        deadline = time.monotonic() + 10.0
+        while not worker._orch._run_accepted(run_id):  # noqa: SLF001 -- persistent per-run acceptance
+            assert time.monotonic() < deadline, f"run {run_id} never reached native acceptance"
+            time.sleep(0.001)
 
-        # And the same for the device-side relation, which is what makes the refill *renewed*
-        # rather than one opening: two different pairs, chained, each with its successor's
-        # submission completed while that pair's predecessor had not. Every end of every pair is
-        # one of this case's own four runs, so an older case's edge cannot supply either.
+    @staticmethod
+    def _assert_refill_evidence(trace, records, run_ids):
+        """Match durable native receipts to all four submitted ids."""
+
+        def chain_proved(seen):
+            keys = trace.submitted_keys(run_ids)
+            if keys is None:
+                return False
+            required = set(zip(keys, keys[1:]))
+            return required.issubset(_non_overlapping_whole_operator_pairs(trace, seen, set(keys)))
+
+        _await_records(trace, records, _EVIDENCE_BUDGET_S, chain_proved)
+        keys = trace.submitted_keys(run_ids)
+        assert keys is not None, f"missing or ambiguous identities for submissions {run_ids}: {trace.keys_by_run_id}"
+        required = set(zip(keys, keys[1:]))
+        case_runs = set(keys)
         established = _established_pairs(records, case_runs)
-        assert len(established) >= 2, (
-            f"early enqueue was established for fewer than two distinct run pairs: {sorted(established)}; "
-            f"this case's runs={case_runs.sorted_keys()} above dispatch floor {case_runs.floor}, "
-            f"records={records}"
+        assert required.issubset(established), (
+            f"missing early-enqueue edges {sorted(required - established)}; records={records}"
         )
-        assert _chained(established), (
-            f"the established pairs are not consecutive — no pair's predecessor is another's "
-            f"successor, so this is not one chain of refills: {sorted(established)}"
-        )
-
-        # Each of those overlaps still executed serially on the device, whole operator against
-        # whole operator — and the *measured* edges must themselves chain. Requiring a chain of
-        # the established edges and separately two measured ones is not the same claim: with
-        # established = {N->S, S->T, T->R} and S->T unmeasured,
-        # non_overlapping = {N->S, T->R} satisfies both and contains no two consecutive measured
-        # edges. So the chain is required of `non_overlapping`, which subsumes the count.
         ordered, overlapping, within_tick, unmeasured = _whole_operator_order(trace, records, case_runs)
-        non_overlapping = ordered | within_tick
         assert not overlapping, (
-            f"a joined successor's AICore stream was released before its predecessor's whole "
-            f"operator had finished, so the queued ordering edge did not hold: {sorted(overlapping)}; "
-            f"{_boundary_detail(trace, overlapping)}"
+            f"whole operators overlapped: {sorted(overlapping)}; {_boundary_detail(trace, overlapping)}"
         )
-        assert _chained(non_overlapping), (
-            f"the measured whole-operator edges are not consecutive, so sustained refill is not "
-            f"established on the device: non_overlapping={sorted(non_overlapping)}, "
-            f"unmeasured={sorted(unmeasured)}; {_boundary_detail(trace, established)}"
+        assert required.issubset(ordered | within_tick), (
+            f"missing whole-operator boundary evidence: {sorted(required - (ordered | within_tick))}; "
+            f"unmeasured={sorted(unmeasured)}; {_boundary_detail(trace, required)}"
         )
-
-        # The AICPU walls, as bounded supporting evidence: an overlap there is a failure too.
         _, wall_overlapping, _ = _device_execution_order(trace, records, case_runs)
-        assert not wall_overlapping, (
-            f"a joined pair's AICPU device walls overlap: {sorted(wall_overlapping)}; walls={trace.wall_of_invocation}"
-        )
+        assert not wall_overlapping, f"AICPU device walls overlapped: {sorted(wall_overlapping)}"
 
 
 @scene_test(level=3, runtime="host_build_graph", collect_across_runs=True)

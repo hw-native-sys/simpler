@@ -161,6 +161,9 @@ class _FakeChipRun:
     def done(self) -> bool:
         return True
 
+    def _progress_observation(self) -> bool:
+        return self.done()
+
     def wait(self, timeout: float = -1.0) -> bool:
         self.wait_count += 1
         if self.error is not None:

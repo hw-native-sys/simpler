@@ -74,6 +74,25 @@ def test_runtime_rebuild_during_measurement_refuses_the_result(collector, tmp_pa
     assert not (args.output / "results.json").exists()
 
 
+def test_fixed_manifest_collects_real_scene_case(collector):
+    manifest = json.loads(Path(collector.__file__).with_name("fixed-cases.json").read_text())
+    case = next(
+        case
+        for case in manifest["scenes"]
+        if (case["class"], case["case"]) == ("TestAlternatingMatmulAddHostBuildGraph", "Case1")
+    )
+    node = f"{case['path']}::{case['class']}::test_run"
+    result = subprocess.run(
+        collector.pytest_command(case)
+        + [node, "--collect-only", "--platform", "a5", "--case", case["case"], "--manual", "include", "-q"],
+        cwd=collector.ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert result.returncode == pytest.ExitCode.OK, result.stdout + result.stderr
+
+
 @pytest.mark.parametrize("changed_field", [None, "params", "config", "case"])
 def test_manifest_is_checked_in_the_executing_pytest_process(collector, tmp_path, changed_field):
     source = tmp_path / "test_manifest_scene.py"

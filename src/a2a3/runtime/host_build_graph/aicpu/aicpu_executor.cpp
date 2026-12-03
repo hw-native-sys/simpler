@@ -76,10 +76,11 @@ struct AicpuExecutor {
     // Parallel-boot-classify coordination (see AicpuExecutor::run). classify_ready_
     // is published by the boot leader once its leader-only orchestration setup is
     // visible; classify_arrived_ is the barrier counting threads that finished
-    // their slice of the initial classify. Both are one-shot per run and reset in
-    // deinit().
+    // their slice of the initial classify. reset_arrived_ separates task-state
+    // initialization from classification. All are reset between invocations.
     std::atomic<bool> classify_ready_{false};
     std::atomic<int32_t> classify_arrived_{0};
+    std::atomic<int32_t> reset_arrived_{0};
 
     int32_t aicpu_thread_num_{0};
 
@@ -240,7 +241,7 @@ int32_t AicpuExecutor::run(Runtime *runtime) {
     // Boot: the last AICPU thread (aicpu_thread_num_ - 1) performs the one-time
     // host-orch attach. host_build_graph's orchestrator already ran on the host,
     // and published the initial task records. This thread attaches the prebuilt
-    // arena, initializes the writable task table, hands the task count to the scheduler,
+    // arena, initializes shared scheduler state, hands the task count to the scheduler,
     // and releases the other threads. It then falls through and schedules its own
     // cores like every other thread — host_build_graph has no device-side
     // orchestrator, so there is no orch/sched split.
@@ -286,12 +287,6 @@ int32_t AicpuExecutor::run(Runtime *runtime) {
                 initial == nullptr ?
                     runtime->dev.sm_image_bytes :
                     sm_layout::segment_offsets(sm_layout::image_extents({live_slots, 0, 0, 0})).fanin_pool;
-            // sm_handle and the scheduler state are the device-only zone: their
-            // bytes never travel, so they start as whatever the pooled arena last
-            // held. Zeroing the handle first is what makes attach_populated's
-            // assignment of every field checkable here rather than by inspecting
-            // attach_populated.
-            memset(rt->sm_handle, 0, sizeof(*rt->sm_handle));
             if (!rt->sm_handle->attach_populated(
                     sm_ptr, sm_size, rt->prebuilt_layout.task_capacity, live_slots, sm_size
                 )) {
@@ -319,7 +314,7 @@ int32_t AicpuExecutor::run(Runtime *runtime) {
                 // neither call.
                 // The attach view is valid; no classification or dispatch is released yet.
                 // Prepared arguments survive, while progress belongs to this invocation.
-                rt->sm_handle->header->reset_execution_state(initial);
+                rt->sm_handle->header->reset_scheduler_errors();
                 rt->scheduler->seed_queue_slots();
                 rt->aicore_mailbox->init_empty();
             }
@@ -345,17 +340,26 @@ int32_t AicpuExecutor::run(Runtime *runtime) {
         }
 
         // Publish "leader setup done" (SM attached, task count latched, queues
-        // allocated). Every thread then classifies its slice below before any of
-        // them may dispatch — the leader holds runtime_init_ready_ until then.
+        // allocated). Threads initialize their task slices, rendezvous, then classify.
+        // runtime_init_ready_ remains false until all classification completes.
         classify_ready_.store(true, std::memory_order_release);
     }
 
-    // Parallel initial classify. Every AICPU thread waits for the leader's
-    // orchestration setup, seeds its disjoint slice of the whole graph's ready
-    // set + wake lists, then barriers. Only once all slices are done does the
-    // leader publish runtime_init_ready_, so no thread dispatches against a
-    // half-seeded graph.
+    // Leader setup precedes parallel task reset. All task states precede parallel
+    // classification; all ready sets and wake lists precede dispatch.
     while (!classify_ready_.load(std::memory_order_acquire)) {
+        SPIN_WAIT_HINT();
+    }
+    if (rt != nullptr) {
+        auto &tasks = rt->sm_handle->header->tasks;
+        const int32_t begin = static_cast<int64_t>(tasks.total_tasks) * thread_idx / aicpu_thread_num_;
+        const int32_t end = static_cast<int64_t>(tasks.total_tasks) * (thread_idx + 1) / aicpu_thread_num_;
+        tasks.reset_execution_state_range(begin, end, tasks.initial_storage);
+    }
+    // Every participant arrives even after failed attachment. Classification may
+    // inspect producers in any partition, so all task states must be visible.
+    reset_arrived_.fetch_add(1, std::memory_order_acq_rel);
+    while (reset_arrived_.load(std::memory_order_acquire) < aicpu_thread_num_) {
         SPIN_WAIT_HINT();
     }
     if (!sched_ctx_.is_completed() && rt != nullptr) {
@@ -386,11 +390,7 @@ int32_t AicpuExecutor::run(Runtime *runtime) {
             // failure.
             normal_path = false;
         } else {
-            // 3S+1P: the last thread is the core-less resolution (P) thread; the
-            // rest are core-owning schedulers (S).
-            int32_t completed = (thread_idx == sched_ctx_.p_thread_idx()) ?
-                                    sched_ctx_.run_resolution_thread(runtime, thread_idx) :
-                                    sched_ctx_.resolve_and_dispatch(runtime, thread_idx);
+            const int32_t completed = sched_ctx_.run_thread(runtime, thread_idx);
             if (completed < 0) {
                 LOG_ERROR("Thread %d: Scheduler failed with rc=%d", thread_idx, completed);
                 run_rc = completed;
@@ -486,6 +486,7 @@ void AicpuExecutor::reset_entry_state() {
     hs_thread_seq_.store(0, std::memory_order_release);
     classify_ready_.store(false, std::memory_order_release);
     classify_arrived_.store(0, std::memory_order_release);
+    reset_arrived_.store(0, std::memory_order_release);
     thread_idx_.store(0, std::memory_order_release);
 }
 

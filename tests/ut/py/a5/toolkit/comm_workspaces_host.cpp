@@ -10,6 +10,7 @@
  */
 #include <sys/mman.h>
 
+#include <algorithm>
 #include <cassert>
 #include <cstring>
 #include <fstream>
@@ -19,7 +20,7 @@
 #include <vector>
 
 #include "comm_workspace_managers.h"
-#include "comm_hccl.cpp"
+#include "comm_hccl.cpp"  // NOLINT(bugprone-suspicious-include): exercise backend owners with fake ACL
 
 namespace simpler::ccu {
 bool fail_window_token = false;
@@ -307,12 +308,12 @@ extern "C" HcclResult HcclCommDestroy(HcclComm comm) {
     return HCCL_SUCCESS;
 }
 
-static void assert_urma_sender_storage(const CommContext &ctx) {
+static void assert_urma_workspace_allocation(const CommContext &ctx) {
     const auto &workspace = comm_workspace<CommWorkspaceKind::URMA>(ctx);
     assert(workspace.size == 8192);  // The size advertised by the fixture's ISA manager.
     assert(workspace.addr != ctx.windowsIn[ctx.rankId]);
     const auto capacity = mappings.at(reinterpret_cast<void *>(workspace.addr));
-    assert(capacity == simpler::urma::sender_view_offset(workspace.size, workspace_fixture::device_aiv_count));
+    assert(capacity == workspace.size);
 }
 
 // A failed initializer keeps admission closed until its owner is aborted.
@@ -325,6 +326,35 @@ static void check_failed_admission(CommHandle h, uint64_t failed_id, uint64_t &n
     assert(comm_alloc_domain_windows(h, next_id++, ranks, h->nranks, 0, 4096, 0, &ctx, &base, &size) != 0);
     assert(ctx == 0 && base == 0 && size == 0);
     assert(*h->last_allocation_id == failed_id);
+}
+
+static void
+assert_domain_allocation_views(CommHandle h, uint64_t id, uint64_t context, uint64_t local_base, size_t local_bytes) {
+    size_t count = 0;
+    assert(comm_query_domain_allocation(h, id, nullptr, 0, &count) == 0);
+    const auto &owner = *h->domain_allocations.at(id);
+    assert(count == owner.peer_windows.size() + owner.host_peer_windows.size() + 2);
+    std::vector<CommAllocationSpan> views(count);
+    assert(comm_query_domain_allocation(h, id, views.data(), views.size(), &count) == 0);
+    auto contains = [&](uint64_t addr, uint64_t bytes) {
+        return std::any_of(views.begin(), views.end(), [&](const auto &view) {
+            return view.addr == addr && view.bytes == bytes;
+        });
+    };
+    assert(contains(context, sizeof(CommContext)));
+    assert(contains(local_base, local_bytes));
+    for (const auto &peer : owner.peer_windows) {
+        assert(contains(reinterpret_cast<uint64_t>(peer.address), owner.mapping_size));
+    }
+    if (!owner.host_peer_windows.empty()) {
+        const auto &ctx = *reinterpret_cast<const CommContext *>(context);
+        for (uint32_t rank = 0; rank < ctx.rankNum; ++rank) {
+            if (rank != ctx.rankId) assert(contains(ctx.windowsIn[rank], local_bytes));
+        }
+    }
+    CommAllocationSpan sentinel{123, 456};
+    assert(comm_query_domain_allocation(h, id, &sentinel, 1, &count) != 0);
+    assert(count == views.size() && sentinel.addr == 123 && sentinel.bytes == 456);
 }
 
 static void test_peer_import_rollback(CommHandle h, uint64_t &next_id) {
@@ -345,7 +375,8 @@ static void test_peer_import_rollback(CommHandle h, uint64_t &next_id) {
         uint64_t base = 0;
         size_t size = 0;
         const int rc = comm_alloc_domain_windows(h, id, ranks, 2, 0, 4096, mask, &ctx, &base, &size);
-        if (rc != 0) check_failed_admission(h, id, next_id);
+        if (rc == 0) assert_domain_allocation_views(h, id, ctx, base, size);
+        else check_failed_admission(h, id, next_id);
         return rc;
     };
     uint64_t held_id = 0, held_ctx = 0;
@@ -369,6 +400,9 @@ static void test_peer_import_rollback(CommHandle h, uint64_t &next_id) {
             assert(injected_peer_failures == old_failures + (failure != PeerFailure::NONE));
             assert(ctx == 0 && h->domain_allocations.count(rejected) == 1);
             assert(comm_abort_domain_windows(h, rejected, 2, 0) == 0);
+            size_t rejected_count = 99;
+            assert(comm_query_domain_allocation(h, rejected, nullptr, 0, &rejected_count) != 0);
+            assert(rejected_count == 0);
             assert(h->domain_allocations.size() == held_domains);
             assert(mappings.size() == held_mappings && physical_handles == held_physical);
             assert(imported_handles.size() == held_imports && peer_mappings.size() == held_peers);
@@ -707,7 +741,7 @@ static void test_host_domain(const std::string &scenario) {
         const auto marker = barrier_marker_path(h->rootinfo_path, h->run_token, tag, 1);
         assert(file_marker_handshake::publish_marker(marker));
     }
-    const CommWorkspaceConfig config{2, 512};
+    const CommWorkspaceConfig config{2, 512, COMM_CCU_MODE_SCHED, 1, 0, {}};
     std::unique_ptr<HostPeerBacking> peer_backing;
     if (peer_mte) peer_backing = std::make_unique<HostPeerBacking>(h.get(), 1, 1);
     const int rc = comm_alloc_host_domain_windows(
@@ -751,7 +785,7 @@ static void test_host_domain(const std::string &scenario) {
     const auto *context = reinterpret_cast<const CommContext *>(ctx);
     assert(context->windowsIn[0] == base && context->windowsOut[0] == base);
     if (mask != 0) {
-        assert_urma_sender_storage(*context);
+        assert_urma_workspace_allocation(*context);
         for (size_t peer = 1; peer < COMM_MAX_RANK_NUM; ++peer)
             assert(context->windowsIn[peer] == 0);
         assert(registered_hosts.size() == 1);
@@ -880,6 +914,7 @@ static void test_host_mte_domain(const std::string &scenario) {
             h.get(), id, ranks, 2, 0, 256, 0, name.c_str(), &context, &base, &actual_size
         );
         if (rc == 0) {
+            assert_domain_allocation_views(h.get(), id, context, base, actual_size);
             assert(base != 0 && actual_size == size);
             const auto &ctx = *reinterpret_cast<const CommContext *>(context);
             assert(ctx.rankId == 0 && ctx.rankNum == 2 && ctx.winSize == size);
@@ -1102,12 +1137,15 @@ int main(int argc, char **argv) {
         uint64_t base = 0;
         size_t size = 0;
         const int rc = comm_alloc_domain_windows(h, id, ranks, count, 0, 4096, mask, &ctx, &base, &size, config);
-        if (rc != 0) check_failed_admission(h, id, next_id);
+        if (rc == 0) assert_domain_allocation_views(h, id, ctx, base, size);
+        else check_failed_admission(h, id, next_id);
         return rc;
     };
     auto release = [&](uint64_t id) {
         const auto count = h->domain_allocations.at(id)->nranks;
         assert(comm_release_domain_windows(h, id, count, 0) == 0);
+        size_t view_count = 99;
+        assert(comm_query_domain_allocation(h, id, nullptr, 0, &view_count) != 0 && view_count == 0);
     };
     uint64_t first = 0, first_ctx = 0;
     uint64_t base = 0;
@@ -1158,9 +1196,10 @@ int main(int argc, char **argv) {
     // Synchronous mappings do not depend on any asynchronous provider or RoCE bootstrap.
     unsetenv("PTO_ROCE_PHYIDS");
     unsetenv("PTO_ROCE_LOCAL_IP");
+    const CommWorkspaceConfig plain_config{1, 0, COMM_CCU_MODE_SCHED};
     for (int unavailable : {0, 1, 2}) {
         fail_engine = throw_engine = unavailable;
-        assert(allocate(0, first, first_ctx) == 0);
+        assert(allocate(0, first, first_ctx, &plain_config) == 0);
         assert(started[0] == 0 && started[1] == 0 && started[2] == 0);
         const auto *ctx = reinterpret_cast<CommContext *>(first_ctx);
         for (const auto &workspace : ctx->workspaces)
@@ -1192,13 +1231,17 @@ int main(int argc, char **argv) {
     assert(mappings.empty() && physical_handles == 0);
     fail_engine = -1;
 
-    for (const CommWorkspaceConfig config : {CommWorkspaceConfig{0, 0}, {9, 0}, {2, 3}, {2, 1u << 31}}) {
+    for (const CommWorkspaceConfig config :
+         {CommWorkspaceConfig{0, 0, COMM_CCU_MODE_SCHED, 1, 0, {}},
+          {9, 0, COMM_CCU_MODE_SCHED, 1, 0, {}},
+          {2, 3, COMM_CCU_MODE_SCHED, 1, 0, {}},
+          {2, 1u << 31, COMM_CCU_MODE_SCHED, 1, 0, {}}}) {
         const int starts = started[1];
         assert(allocate(2, first, first_ctx, &config) == COMM_DOMAIN_URMA_CONFIG_INVALID);
         assert(started[1] == starts && h->domain_allocations.empty());
         assert(mappings.empty() && physical_handles == 0);
     }
-    const CommWorkspaceConfig multi{2, 512};
+    const CommWorkspaceConfig multi{2, 512, COMM_CCU_MODE_SCHED, 1, 0, {}};
     assert(allocate(0, first, first_ctx, &multi) == COMM_DOMAIN_URMA_CONFIG_INVALID);
     device_aiv_count = 129;
     assert(allocate(2, first, first_ctx, &multi) == COMM_DOMAIN_URMA_CONFIG_INVALID);
@@ -1208,7 +1251,7 @@ int main(int argc, char **argv) {
     assert(sized_jetties == 2 && initialized_jetties == 2 && initialized_sq_depth == 512);
     assert(sized_aivs == 2 && initialized_aivs == 2);
     const auto &multi_context = *reinterpret_cast<const CommContext *>(first_ctx);
-    assert_urma_sender_storage(multi_context);
+    assert_urma_workspace_allocation(multi_context);
     auto *multi_info = reinterpret_cast<const pto::comm::urma::UrmaInfo *>(
         comm_workspace<CommWorkspaceKind::URMA>(multi_context).addr
     );

@@ -255,6 +255,26 @@ def test_dmb_register_observation_precedes_completion_check_on_receiver_lane():
         scheduler_view.parse_capture(section)
 
 
+def test_initial_count_can_satisfy_spmd_wait_without_a_dmb_sample():
+    row = dict(run_epoch=1, task_id=3, worker_id=0, block_index=0, block_count=1, cluster_index=0, cluster_lane=0)
+    section = dict(
+        records=[
+            dict(row, kind="peer_dmb_wait_begin", cycles=1, input_count=1),
+            dict(row, kind="peer_dmb_initial_proof", cycles=12, ready_inputs=1),
+        ],
+        range_records=[],
+        dropped=0,
+        unmatched_deferred_updates=0,
+        folded_task_ids=[],
+        inline_completed_task_ids=[],
+    )
+    capture = scheduler_view.decode_capture(scheduler_view.parse_capture(section), float)
+    events = list(scheduler_view.trace_events(capture, 3, str))
+    (wait,) = [e for e in events if e["cat"] == "calendar_dmb" and e["ph"] == "X"]
+    assert (wait["ts"], wait["dur"]) == (1, 11)
+    assert "token" not in wait["args"]
+
+
 def test_periodic_count_releases_wait_without_a_new_dmb_token():
     row = dict(run_epoch=1, task_id=3, worker_id=0, block_index=0, block_count=1, cluster_index=0, cluster_lane=0)
     records = [

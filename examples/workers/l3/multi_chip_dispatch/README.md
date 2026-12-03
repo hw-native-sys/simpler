@@ -155,6 +155,59 @@ On real hardware (`-p a2a3 -d 0-1`) device memory is a separate address space
 from host memory, but the runtime handles DMA transparently based on the
 `TensorArgType` tags — the user-side code is identical to sim.
 
+### Direct MPI across one or more hosts
+
+Run your application with `python app.py` and pass the deployment to its
+`Worker(level=3)`. `Worker.init()` starts an L2 rank for each card. For example,
+use one local card and one remote card:
+
+```python
+worker = Worker(
+    level=3,
+    platform="a2a3",
+    runtime="tensormap_and_ringbuffer",
+    controller_host="192.0.2.10",
+    device_ids=[4],
+    remote_devices={"192.0.2.20": [5]},
+)
+# Register ChipCallables here.
+worker.init()
+try:
+    worker.run(orchestration, args, config)
+finally:
+    worker.close()
+```
+
+Initialize the Worker on the main thread on Linux with MPICH and mpi4py.
+The application is rank 0 and the C++ Scheduler advances Direct MPI
+requests. Build Simpler and mpi4py against the same MPI installation, and
+make Simpler and the matching Python environment available on each host.
+The native extension in an MPI-enabled build links to the MPI shared
+libraries. Make those libraries discoverable by the dynamic loader on every
+host before importing Simpler, including in applications using mailbox.
+See [Building with MPI](../../../../docs/developer-guide.md#building-with-mpi).
+
+Use the controller's reachable address for a multi-host deployment. Local
+cards come first in logical Worker order, followed by remote hosts and cards
+in the order provided. For a single host, use `controller_host="127.0.0.1"`
+and `device_ids`. For a remote-only deployment, pass an empty local device list
+and the remote host mappings.
+
+L2 ranks initialize devices after the application joins the MPI communicator.
+After device initialization is released, the application allows the
+supervisor the cleanup timeout to collect results and exit. A rank without a
+terminal cleanup report stays `unknown`. Restart the application if a dynamic
+join timeout requests it.
+
+Direct MPI accepts contiguous Host tensors backed by `make_tensor_arg()`.
+The scheduler stages inputs when a task is ready and writes outputs back
+before marking it complete. The ChipCallable signature determines the
+transfer direction. TaskArgs tags control dependency tracking. The combined
+inline payload is limited to 1 MiB per task. Writable views within each task
+must be disjoint. The submission checks these restrictions before scheduling.
+Support for tensors backed by `Worker.create_buffer()` on Direct MPI is
+tracked in [#3319](https://github.com/hw-native-sys/simpler/issues/3319).
+
 ## Common pitfalls
 
 - **Not using `share_memory_()`** → chip child sees zeros where it expects

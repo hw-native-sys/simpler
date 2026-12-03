@@ -209,7 +209,7 @@ def kernel_symbol_runtime(tmp_path_factory):
         committed_device_memory_ctx device_memory_info_ctx
         copy_to_device_ctx copy_from_device_ctx simpler_register_callable simpler_run
         simpler_prepare_run simpler_launch_run simpler_launch_run_joined simpler_poll_run simpler_wait_run
-        simpler_wait_run_completion
+        simpler_wait_run_completion simpler_progress_run_observation
         simpler_finalize_run simpler_finalize_run_with_delivery
         supports_concurrent_native_prepare_ctx supports_joined_native_launch_ctx
         get_arena_bank_gm_heap_base_ctx get_retained_temp_addr_ctx
@@ -266,7 +266,7 @@ def kernel_symbol_runtime(tmp_path_factory):
         sentinels = source.with_suffix(".sentinels.cpp")
         library = source.with_suffix(".so")
         size = (
-            "0" if early_failure == "size" else ("sizeof(NativeRunDescriptor) + 16" if progress else "sizeof(uint64_t)")
+            "0" if early_failure == "size" else ("sizeof(NativeRunDescriptor) + 24" if progress else "sizeof(uint64_t)")
         )
         alignment = "3 * alignof(uint64_t)" if early_failure == "alignment" else "alignof(uint64_t)"
         releasable = (
@@ -349,10 +349,12 @@ def kernel_symbol_runtime(tmp_path_factory):
                 if "simpler_execution_environment_releasable_ctx" not in missing
                 else ""
             )
+            + ('extern "C" void test_progress_record_owner_close();\n' if progress else "")
             + "int finalize_device(DeviceContextHandle ctx) {\n"
             "    ++closes;\n"
             "    if (finalize_failures > 0) { --finalize_failures; return -77; }\n"
-            "    live_progress_runs = 0;\n"
+            + ("    test_progress_record_owner_close();\n" if progress else "")
+            + "    live_progress_runs = 0;\n"
             f"    static_cast<Context *>(ctx)->cleanup_proven = {'false' if unproven_cleanup else 'true'};\n"
             "    return 0;\n"
             "}\n"
@@ -480,6 +482,7 @@ def kernel_symbol_runtime(tmp_path_factory):
             "simpler_poll_run",
             "simpler_wait_run",
             "simpler_wait_run_completion",
+            "simpler_progress_run_observation",
             "simpler_finalize_run",
             "simpler_finalize_run_with_delivery",
             "supports_concurrent_native_prepare_ctx",
@@ -500,7 +503,7 @@ def kernel_symbol_runtime(tmp_path_factory):
                     #include <thread>
                     // Shared lock-free words survive the real Worker's fork on both
                     // supported host OSes, without a process-shared pthread extension.
-                    struct SharedProgress { int values[40]; };
+                    struct SharedProgress { int values[46]; };
                     static_assert(__atomic_always_lock_free(sizeof(int), nullptr));
                     static SharedProgress *progress;
                     extern "C" int test_progress_init() {
@@ -517,6 +520,9 @@ def kernel_symbol_runtime(tmp_path_factory):
                     }
                     static int increment(int index) {
                         return __atomic_add_fetch(&progress->values[index], 1, __ATOMIC_ACQ_REL);
+                    }
+                    extern "C" void test_progress_record_owner_close() {
+                        if (progress != nullptr) increment(44);
                     }
                     extern "C" int test_progress_get(int index) {
                         return __atomic_load_n(&progress->values[index], __ATOMIC_ACQUIRE);
@@ -535,8 +541,9 @@ def kernel_symbol_runtime(tmp_path_factory):
                         NativeRunDescriptor descriptor;
                         int ordinal;
                         int observed_rc = 0;
+                        bool observation_started = false;
                     };
-                    static_assert(sizeof(ProgressRun) <= sizeof(NativeRunDescriptor) + 16);
+                    static_assert(sizeof(ProgressRun) <= sizeof(NativeRunDescriptor) + 24);
                     int simpler_prepare_run(DeviceContextHandle, RuntimeHandle storage, int32_t,
                                             const void *, const CallConfig *, const NativeRunDescriptor *descriptor) {
                         auto *run = new (storage) ProgressRun{UINT64_C(0x534d504c52554e31), *descriptor, increment(0)};
@@ -558,6 +565,7 @@ def kernel_symbol_runtime(tmp_path_factory):
                         return 0;
                     }
                     int simpler_launch_run_joined(DeviceContextHandle ctx, RuntimeHandle storage, RuntimeHandle) {
+                        increment(40);
                         return simpler_launch_run(ctx, storage);
                     }
                     int simpler_poll_run(DeviceContextHandle, RuntimeHandle storage) {
@@ -569,6 +577,23 @@ def kernel_symbol_runtime(tmp_path_factory):
                         const bool complete = test_progress_get(3) || test_progress_get(8 + run->ordinal);
                         if (complete) increment(37);
                         return complete ? SIMPLER_NATIVE_RUN_POLL_COMPLETE : SIMPLER_NATIVE_RUN_POLL_NOT_READY;
+                    }
+                    int simpler_progress_run_observation(
+                        DeviceContextHandle ctx, RuntimeHandle storage, int *complete) {
+                        if (complete == nullptr) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+                        *complete = 0;
+                        auto *run = static_cast<ProgressRun *>(storage);
+                        if (!run->observation_started) {
+                            run->observation_started = true;
+                            increment(38);
+                        }
+                        const int rc = simpler_poll_run(ctx, storage);
+                        if (rc == SIMPLER_NATIVE_RUN_POLL_COMPLETE) {
+                            *complete = 1;
+                            return 0;
+                        }
+                        if (rc != SIMPLER_NATIVE_RUN_POLL_NOT_READY) return rc;
+                        return run->ordinal == 1 ? test_progress_get(39) : 0;
                     }
                     int simpler_wait_run_completion(DeviceContextHandle, RuntimeHandle storage) {
                         auto *run = static_cast<ProgressRun *>(storage);
@@ -582,6 +607,11 @@ def kernel_symbol_runtime(tmp_path_factory):
                         auto *run = static_cast<ProgressRun *>(storage);
                         increment(2);
                         if (run->ordinal == 1 && !test_progress_wait(16, 1, 10000)) return -89;
+                        if (test_progress_get(41) && !test_progress_get(3) &&
+                            !test_progress_get(8 + run->ordinal)) {
+                            increment(42);
+                            return SIMPLER_NATIVE_RUN_WAIT_INCOMPLETE;
+                        }
                         const int result = test_progress_get(12) == 2 && run->ordinal == 2
                             ? test_progress_get(24)
                             : (test_progress_get(12)
@@ -604,6 +634,7 @@ def kernel_symbol_runtime(tmp_path_factory):
                         if (deliver_outputs && run->observed_rc == 0)
                             test_progress_set(20 + run->ordinal, 1000 + run->ordinal);
                         *static_cast<uint64_t *>(storage) = 0;
+                        increment(45);
                         --live_progress_runs;
                         return 0;
                     }
@@ -620,6 +651,7 @@ def kernel_symbol_runtime(tmp_path_factory):
                     void device_release_caller_buffers_ctx(DeviceContextHandle, uint64_t, int keep) {
                         if (keep && !test_progress_get(32)) std::abort();
                         test_progress_set(35, keep);
+                        if (keep) increment(43);
                     }
                     int supports_concurrent_native_prepare_ctx(DeviceContextHandle) { return 1; }
                     int supports_joined_native_launch_ctx(DeviceContextHandle) { return 1; }
@@ -1016,6 +1048,101 @@ class TestChipWorkerKernelSymbols:
 
 
 class TestWorkerNativeChip:
+    def test_ready_frame_is_consumed_before_blocking_observation(self, l3_progress_owner):
+        import simpler.worker as worker_module  # noqa: PLC0415
+        from simpler.task_interface import (  # noqa: PLC0415
+            MAILBOX_RUN_ENTRY_STRIDE,
+            MAILBOX_RUN_ENTRY_TABLE_OFFSET,
+            mailbox_run_entry_count,
+        )
+
+        worker, control, handle = l3_progress_owner
+        shared = worker._chip_shms[0].buf
+        assert shared is not None
+        base = ctypes.addressof(ctypes.c_char.from_buffer(shared))
+        request_words = [
+            base
+            + MAILBOX_RUN_ENTRY_TABLE_OFFSET
+            + index * MAILBOX_RUN_ENTRY_STRIDE
+            + worker_module._OFF_ENTRY_OBSERVATION_REQUESTED
+            for index in range(mailbox_run_entry_count(2))
+        ]
+        frame_states = [
+            base + (index + 1) * worker_module.MAILBOX_FRAME_SIZE + worker_module._OFF_STATE
+            for index in range(worker_module.MAILBOX_REQUEST_FRAMES)
+        ]
+
+        def wait_for_word(addresses, expected):
+            deadline = time.monotonic() + 3
+            while not any(worker_module._mailbox_load_i32(word) == expected for word in addresses):
+                assert time.monotonic() < deadline, "parent did not publish the expected mailbox state"
+                time.sleep(0.001)
+
+        # Hold the child's execution poll after the frame scan and before result observation.
+        control.test_progress_set(29, 1)
+        control.test_progress_set(9, 1)
+        first = _submit_progress_call(worker, handle)
+        second = None
+        observer = threading.Thread(target=first.wait, kwargs={"timeout": 10})
+        try:
+            assert control.test_progress_wait(30, 1, 3000)
+            control.test_progress_set(9, 0)
+            observer.start()
+            wait_for_word(request_words, 1)
+            second = _submit_progress_call(worker, handle)
+            wait_for_word(frame_states, worker_module._PREPARE_READY)
+            control.test_progress_set(31, 1)
+
+            assert control.test_progress_wait(0, 2, 2000), "B must prepare while A's result is still pending"
+            assert observer.is_alive()
+        finally:
+            for release in (31, 28, 16, 3):
+                control.test_progress_set(release, 1)
+            if observer.ident is not None:
+                observer.join(10)
+                assert not observer.is_alive()
+            first.wait(timeout=10)
+            if second is not None:
+                second.wait(timeout=10)
+
+    def test_l3_late_successor_stages_while_predecessor_observation_is_pending(self, l3_progress_owner):
+        worker, control, handle = l3_progress_owner
+        first = _submit_progress_call(worker, handle)
+        assert control.test_progress_wait(1, 1, 5000)
+        results = []
+
+        def wait_first():
+            try:
+                first.wait(timeout=10)
+                results.append("delivered")
+            except BaseException as error:
+                results.append(error)
+
+        waiter = threading.Thread(target=wait_first)
+        waiter.start()
+        second = None
+        try:
+            deadline = time.monotonic() + 3.0
+            while not (control.test_progress_get(38) or control.test_progress_get(6)):
+                assert time.monotonic() < deadline, "A never entered native observation"
+                threading.Event().wait(0.001)
+            # This frame does not exist until AFTER the request has entered
+            # native observation. The old pre-wait mailbox rescan cannot see it.
+            second = _submit_progress_call(worker, handle)
+            assert control.test_progress_wait(0, 2, 1000), "B's late frame was not prepared while A ran"
+            assert control.test_progress_get(6) == 0, "A entered a blocking physical wait"
+            assert control.test_progress_get(2) == control.test_progress_get(37) == 0
+            assert control.test_progress_get(38) == 1, "A entered its native observation more than once"
+            assert not first.done and not results
+        finally:
+            control.test_progress_set(3, 1)
+            waiter.join(10)
+            assert not waiter.is_alive()
+            if second is not None:
+                second.wait(timeout=10)
+        assert results == ["delivered"]
+        assert control.test_progress_get(6) == 0
+
     def test_l3_newly_staged_successor_activates_before_requested_predecessor_observation(self, l3_progress_owner):
         from simpler import worker as worker_module  # noqa: PLC0415
         from simpler.task_interface import (  # noqa: PLC0415
@@ -1183,6 +1310,7 @@ class TestWorkerNativeChip:
             native_activated=True,
             chip_run=a_run,
             ended_published=True,
+            observation_requested=False,
         )
         b = SimpleNamespace(
             index=1,
@@ -1194,6 +1322,7 @@ class TestWorkerNativeChip:
             ccu_binding=None,
             chip_run=b_run,
             ended_published=False,
+            observation_requested=False,
         )
         # The production sort uses dispatch_id at identity index4.
         a.identity = (0, 0, 0, 0, 1)
@@ -1241,6 +1370,7 @@ class TestWorkerNativeChip:
             "live_execution": False,
             "pending_activation": True,
             "pressure": False,
+            "frame_addrs": [],
             "_mailbox_load_i32": load,
             "_read_run_entry_identity": lambda buf: a.identity if buf == b"a" else (),
             "fail_run": fail,
@@ -1319,7 +1449,7 @@ class TestWorkerNativeChip:
             control.test_progress_set(3, 1)
 
     @pytest.mark.parametrize("l3_progress_owner", [(1, 1), (2, 2)], indirect=True)
-    def test_l3_explicit_wait_reaches_a_launched_call_before_physical_end(self, l3_progress_owner):
+    def test_l3_explicit_wait_polls_a_launched_call_before_physical_end(self, l3_progress_owner):
         worker, control, handle = l3_progress_owner
         run = _submit_progress_call(worker, handle)
         assert control.test_progress_wait(1, 1, 5000)
@@ -1335,7 +1465,8 @@ class TestWorkerNativeChip:
         waiter = threading.Thread(target=wait)
         waiter.start()
         try:
-            assert control.test_progress_wait(6, 1, 5000), "explicit wait never reached the bounded native waiter"
+            assert control.test_progress_wait(38, 1, 5000), "explicit wait never armed the native completion budget"
+            assert control.test_progress_get(6) == 0
             assert not result
             assert control.test_progress_get(9) == 0, "the physical poll must remain not-ready"
         finally:
@@ -1345,6 +1476,107 @@ class TestWorkerNativeChip:
         assert result == ["delivered"]
         assert control.test_progress_get(2) == 1
         assert control.test_progress_get(4) == 1
+
+    def test_l3_requested_observation_times_out_without_false_end(self, l3_progress_owner):
+        worker, control, handle = l3_progress_owner
+        run = _submit_progress_call(worker, handle)
+        assert control.test_progress_wait(1, 1, 5000)
+        result = []
+
+        def wait():
+            try:
+                run.wait(timeout=10)
+                result.append("delivered")
+            except BaseException as error:
+                result.append(error)
+
+        waiter = threading.Thread(target=wait)
+        waiter.start()
+        try:
+            assert control.test_progress_wait(38, 1, 5000)
+            control.test_progress_set(39, 507047)
+            # No physical completion was published. Expiry must still reach
+            # the native error/cleanup path, with no output delivery.
+            assert control.test_progress_wait(2, 1, 5000)
+            assert control.test_progress_get(37) == control.test_progress_get(6) == 0
+            assert not run.done
+            assert control.test_progress_get(38) == 1
+        finally:
+            control.test_progress_set(3, 1)
+            waiter.join(10)
+        assert not waiter.is_alive()
+        assert len(result) == 1 and isinstance(result[0], RuntimeError)
+        assert "progress_run_observation failed with code 507047" in str(result[0])
+        assert control.test_progress_get(4) == 1
+        assert control.test_progress_get(21) == 0
+
+    @pytest.mark.parametrize("cleanup_refusal", [False, True], ids=["wait-incomplete", "finalize-refused"])
+    def test_l3_observation_failure_retains_unfinished_joined_runs_until_owner_close(
+        self, l3_progress_owner, cleanup_refusal
+    ):
+        worker, control, handle = l3_progress_owner
+        first = _submit_progress_call(worker, handle)
+        assert control.test_progress_wait(1, 1, 5000)
+        results = []
+
+        def wait_first():
+            try:
+                first.wait(timeout=10)
+                results.append("delivered")
+            except BaseException as error:
+                results.append(error)
+
+        waiter = threading.Thread(target=wait_first)
+        waiter.start()
+        second = None
+        try:
+            assert control.test_progress_wait(38, 1, 5000)
+            second = _submit_progress_call(worker, handle)
+            assert control.test_progress_wait(1, 2, 5000)
+            assert control.test_progress_get(40) == 1, "B must actually be joined behind A"
+            assert control.test_progress_get(37) == 0, "neither run has a physical completion receipt"
+
+            # Adapter reports an SDK timeout for A. Both runs remain physically
+            # pending: either strong wait is incomplete, or the checked native
+            # finalizer refuses reclamation. Only the owner can recover.
+            control.test_progress_set(32, 507047)
+            control.test_progress_set(41, int(not cleanup_refusal))
+            if cleanup_refusal:
+                control.test_progress_set(18, 507047)
+                control.test_progress_set(33, -1000)
+            control.test_progress_set(16, 1)
+            control.test_progress_set(39, 507047)
+            waiter.join(10)
+            assert not waiter.is_alive()
+            assert len(results) == 1 and isinstance(results[0], RuntimeError)
+            assert "507047" in str(results[0])
+            with pytest.raises(RuntimeError, match="507047"):
+                first.wait(timeout=5)
+            with pytest.raises(RuntimeError, match="507047") as second_failure:
+                second.wait(timeout=5)
+            with pytest.raises(RuntimeError, match="507047") as second_retry:
+                second.wait(timeout=5)
+            assert str(second_retry.value) == str(second_failure.value)
+            if cleanup_refusal:
+                assert control.test_progress_get(4) >= 2
+                assert control.test_progress_get(42) == 0
+            else:
+                assert control.test_progress_get(42) >= 2
+                assert control.test_progress_get(4) == 0
+            assert control.test_progress_get(43) >= 2, "unproved native borrows must be retained"
+            assert control.test_progress_get(37) == 0
+            # Once A fails, the existing owner teardown may attempt B's bounded
+            # physical wait. It still cannot prove completion in this scenario.
+            assert control.test_progress_get(6) == 1
+            assert control.test_progress_get(45) == 0, "unproved carriers must not be destroyed"
+            assert control.test_progress_get(21) == control.test_progress_get(22) == 0
+            worker.close()
+            assert control.test_progress_get(44) == 1, "only the owner close discharges unresolved debt"
+            assert control.test_progress_get(37) == control.test_progress_get(45) == 0
+        finally:
+            control.test_progress_set(3, 1)
+            waiter.join(10)
+            assert not waiter.is_alive()
 
     @pytest.mark.parametrize("semantic_terminal_owner", [2], indirect=True, ids=["staged-grant2"])
     def test_refill_launches_before_a_predecessor_strong_observer(self, semantic_terminal_owner):

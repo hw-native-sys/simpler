@@ -1,5 +1,25 @@
 # NPU Hardware Isolation via `task-submit`
 
+## Required before submission
+
+This is the highest-priority repository rule for task submission.
+
+1. Before the first submission for a task on each target host, execute
+   `task-submit --help` there and read the output. Then execute and read
+   `task-submit --skill`. Run the commands separately because `--help` can
+   print valid usage and return a nonzero status. Repeat the check if the
+   installed version changes.
+2. Check the device selection, timeout and submitted command against the
+   installed help before submitting. Keep builds, dependency installation,
+   input generation and result aggregation outside the device allocation.
+3. Use one device submission for one invocation of one case. Submit each
+   A/B timing pass and each separate profiling or diagnostic pass individually.
+   A single invocation may include the case's own warmup and measured rounds.
+   For same-card comparisons, use the same physical device in each submission.
+   Allow the queue to release the device after each invocation.
+4. When a skill conflicts with this rule, update its instructions and command
+   examples to comply. Reread the updated skill before using it for submission.
+
 ## Why
 
 This dev box is **shared** across many users running NPU work concurrently
@@ -68,7 +88,8 @@ Detect-then-run:
 
    Sim variants (`a2a3sim` / `a5sim`) are silicon-agnostic — always runnable.
 
-2. **Check `task-submit`** is on `PATH` (`command -v task-submit`).
+2. **Check `task-submit`** is on `PATH` (`command -v task-submit`) and follow
+   [Required before submission](#required-before-submission).
 
 3. **If both hold, invoke directly** through `task-submit` (per the Rule
    below) — no "shall I run it?" prompt. Run it and report the results.
@@ -101,12 +122,7 @@ in a shell loop is forbidden.
 ```bash
 # Single-shot
 task-submit --timeout 1800 --max-time 1800 --device 8,9 \
-    --run "python -m pytest tests/st/... --platform a2a3 --device 8-9 ..."
-
-# Long-running stress harness — let task-submit own the whole loop so the
-# lock is held for the whole duration, not re-acquired per iter:
-task-submit --timeout 7200 --max-time 7200 --device 10,11 \
-    --run "/tmp/my_stress.sh 50 10 11"
+    --run "python -m pytest path/to/test_file.py::test_case --platform a2a3 --device 8-9"
 ```
 
 `--device auto` picks free devices automatically — preferable for one-off
@@ -114,7 +130,7 @@ runs that don't care which die:
 
 ```bash
 task-submit --timeout 1800 --max-time 1800 --device auto --device-num 2 \
-    --run "python -m pytest ..."
+    --run "python -m pytest path/to/test_file.py::test_case ..."
 ```
 
 Before submitting, sanity-check what's currently held to know whether the
@@ -230,7 +246,7 @@ for the signature that actually fired:**
 | `FATAL: Task Allocator Deadlock` / `FATAL: Dependency Pool Deadlock` / `FATAL: Fanin Spill Pool Deadlock` | an allocator or pool could not reclaim enough space | This header identifies the blocked resource, not the root cause. Classify it using the structural/timeout line that follows. |
 | `Provable head-of-line deadlock` | **proven open-scope structural deadlock** | TRB only: the reclaim head is the oldest task owned by an open scope on that ring. The blocked orchestrator cannot end that scope, so the head cannot become consumed. On A5, classification waits for at least 10 ms without reclaim progress and an exact-watermark publication acknowledgment. |
 | `No reclaim progress for ~500 ms` / `cannot reclaim space after ~500 ms` | allocator/pool **reclaim timeout** | TRB only — the 500ms backstop (`ALLOC_DEADLOCK_TIMEOUT_CYCLES`) lives in its reclaiming allocators. It proves prolonged lack of reclaim progress, not why progress stopped; check capacity, the dumped head, consumers and scheduler state. |
-| `Graph Too Large` / `Fanin Capacity Exhausted` / `TensorMap Entry Pool Exhausted` | **capacity**, HBG only | HBG is whole-graph-resident and reclaims nothing mid-run, so this is a sizing verdict reached immediately, not a stall. The line carries used/capacity and the requested amount; raise `runtime_env.ring_task_window` (any positive count — HBG indexes slots by task id and masks with nothing) / `CHIP_TENSORMAP_POOL_SIZE`, or shrink the graph. Inline fanin is hard-capped at `CHIP_MAX_FANIN=128`; HBG has no dependency spill pool. HBG's graph heap has no knob and cannot exhaust: it is committed after orchestration at the measured size, so a graph too large for the device fails host-side at that commit. |
+| `Graph Too Large` / `Fanin Capacity Exhausted` / `TensorMap Entry Pool Exhausted` | **capacity**, HBG only | HBG is whole-graph-resident and reclaims nothing mid-run, so this is a sizing verdict reached immediately, not a stall. The line carries used/capacity and the requested amount; raise `runtime_env.ring_task_window` (any positive count — HBG indexes slots by task id and masks with nothing) / `CHIP_TENSORMAP_POOL_SIZE`, or shrink the graph. Inline fanin is hard-capped at `CHIP_MAX_FANIN=128`; HBG has no dependency spill pool. For the host-side `HBG heap capacity exceeded` diagnostic, size `runtime_env.ring_heap` using the reported required bytes and use a fresh context when changing capacity. |
 | `Timeout (N cycles): producer/consumers ...` | **SPIN** wait on a specific producer/consumer | `runtime_core.cpp`. |
 | `HandleTaskTimeout` / `kill aicpu-sd` | **OS op-execute timeout** | STARS/tsdaemon, default 45s (`PLATFORM_OP_EXECUTE_TIMEOUT_US`). **A 45s kill ≠ deadlock** — the op was merely long or stalled. Raise this constant to measure true on-device duration. |
 | `log_stall_diagnostics` (cores idle + tasks `state=WAIT fanin 0/N` + `completed` frozen) | **forward-progress stall** | No dedicated detector — intermittent races (often contention-triggered) land here and are reaped only by the op-timeout above. |
@@ -285,5 +301,3 @@ directly.
 - **Redirect device log to the run's output** —
   `mkdir -p <outdir>/ascend && export ASCEND_PROCESS_LOG_PATH=<outdir>/ascend`
   (== `task-submit --env ASCEND_PROCESS_LOG_PATH=...`; dir must pre-exist)
-
-`task-submit --help` for the full surface.

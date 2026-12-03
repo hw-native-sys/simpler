@@ -1047,6 +1047,9 @@ class _FakeChipRun:
     def done(self) -> bool:
         return self._lane._progress(self)
 
+    def _progress_observation(self) -> bool:
+        return self.done()
+
     def _raise_if_failed(self) -> None:
         assert self.terminal
         if self.error is not None:
@@ -1992,6 +1995,41 @@ def test_two_frame_hbg_prepares_already_staged_successor_after_active_claim():
         harness.cw.completed[1].set()
         harness.wait_state(1, worker_mod._TASK_DONE)
     finally:
+        harness.close()
+
+
+def test_two_frame_observation_does_not_preempt_a_published_successor(monkeypatch):
+    harness = _TwoFrameLoopHarness(
+        supports_concurrent_native_prepare=True,
+        chip_runtime="host_build_graph",
+    )
+    launch = harness.cw._launch_native_run
+
+    def publish_during_launch(token):
+        launch(token)
+        if token.slot_id == 0:
+            # The producer publishes the next request after this iteration's
+            # frame scan, then requests the first run's strong observation.
+            harness.publish(1, 2, state=worker_mod._PREPARE_READY)
+            address = harness.mailbox_addr + harness._entry_offset(0) + worker_mod._OFF_ENTRY_OBSERVATION_REQUESTED
+            _mailbox_store_i32(address, 1)
+
+    monkeypatch.setattr(harness.cw, "_launch_native_run", publish_during_launch)
+    try:
+        harness.publish(0, 1)
+        harness.start()
+        assert harness.cw.launched[0].wait(5.0)
+        assert harness.cw.prepared[1].wait(1.0), "published successor must be prepared before blocking observation"
+        assert not harness.cw.completed[0].is_set()
+        _mailbox_store_i32(harness.state_addr(1), worker_mod._ACTIVATE)
+        harness.cw.completed[0].set()
+        assert harness.cw.launched[1].wait(5.0)
+        harness.cw.completed[1].set()
+        harness.wait_state(0, worker_mod._TASK_DONE)
+        harness.wait_state(1, worker_mod._TASK_DONE)
+    finally:
+        harness.cw.completed[0].set()
+        harness.cw.completed[1].set()
         harness.close()
 
 
@@ -7069,7 +7107,7 @@ class TestUnreclaimedDeviceStateIsNeverSilent:
                 assert struct.unpack_from(f"<{len(members)}I", req_buf, header.size) == members
                 assert worker_mod._DOMAIN_WORKSPACE_CONFIG.unpack_from(
                     req_buf, worker_mod._DOMAIN_WORKSPACE_CONFIG_OFFSET
-                ) == (1, 0, 1)
+                ) == (1, 0, 1, 1, 0, b"\0" * 64)
             for chip_idx in owners:
                 reply_buf = reply_shms[chip_idx].buf
                 assert reply_buf is not None
@@ -7152,7 +7190,16 @@ class TestUnreclaimedDeviceStateIsNeverSilent:
 
             cw = cast(Any, SimpleNamespace())
 
-            def committed(*args, workspace_mask, urma_jetties_per_aiv, urma_sq_depth, ccu_mode):
+            def committed(
+                *args,
+                workspace_mask,
+                urma_jetties_per_aiv,
+                urma_sq_depth,
+                ccu_mode,
+                rdma_qp_num,
+                rdma_base_port,
+                rdma_local_ip,
+            ):
                 assert workspace_mask == 0
                 ctypes.c_uint64.from_address(args[5]).value = 1
                 return 0xC7, 0xB000, 64
@@ -7185,7 +7232,16 @@ class TestUnreclaimedDeviceStateIsNeverSilent:
             worker_mod._DOMAIN_REQ_HEADER.pack_into(req_buf, 0, 7, 1, 0, 64, 0)
             struct.pack_into("<I", req_buf, worker_mod._DOMAIN_REQ_HEADER.size, 0)
 
-            def committed_then_failed(*args, workspace_mask, urma_jetties_per_aiv, urma_sq_depth, ccu_mode):
+            def committed_then_failed(
+                *args,
+                workspace_mask,
+                urma_jetties_per_aiv,
+                urma_sq_depth,
+                ccu_mode,
+                rdma_qp_num,
+                rdma_base_port,
+                rdma_local_ip,
+            ):
                 assert workspace_mask == 0
                 commit_address = args[5]
                 ctypes.c_uint64.from_address(commit_address).value = 1

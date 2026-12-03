@@ -12,7 +12,8 @@ import os
 
 import pytest
 
-from tests.st.a2a3.kernel_capture.test_hbg_capture import _run_capture_probe, build_probe
+from tests.st.a2a3.kernel_capture.prepare_probes import probe_inputs
+from tests.st.a2a3.kernel_capture.test_hbg_capture import _run_capture_probe
 
 pytestmark = [
     pytest.mark.requires_hardware,
@@ -22,9 +23,9 @@ pytestmark = [
 
 
 def test_hbg_program_inline_packet(request, tmp_path):
-    binaries = build_probe(tmp_path / "build", platform=request.config.getoption("--platform"))
+    binaries, _ = probe_inputs(tmp_path / "build", request.config.getoption("--platform"), "hbg")
     device = str(request.config.getoption("--device")).split("-")[0].split(",")[0]
     result = _run_capture_probe([binaries[0], device, "16", *binaries[1:]], tmp_path, dict(os.environ))
     assert result.returncode == 0, result.stdout + result.stderr
-    assert "stage=program-inline-packet-with-zero-references rc=0" in result.stdout
+    assert "stage=program-inline-packet rc=0" in result.stdout
     assert result.stdout.count("stage=program-output rc=0") == 16

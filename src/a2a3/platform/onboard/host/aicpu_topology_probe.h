@@ -45,8 +45,11 @@ bool probe_aicpu_topology(uint32_t device_id, std::vector<AicpuLogicalCpu> &out_
 // Pick the active cpu_ids that should survive the on-device filter gate.
 // The result order is the deterministic exec_idx order consumed by the runtime:
 // for tensormap_and_ringbuffer, the highest index is the orchestrator slot.
+// colocated_count names a shared-state prefix to keep together when the whole
+// active set cannot fit one cluster; zero requests the whole active set.
 bool compute_allowed_cpus(
-    const std::vector<AicpuLogicalCpu> &user_cpus, int32_t active_count, std::vector<int32_t> &out_allowed_cpus
+    const std::vector<AicpuLogicalCpu> &user_cpus, int32_t active_count, std::vector<int32_t> &out_allowed_cpus,
+    int32_t colocated_count = 0
 );
 
 }  // namespace simpler::a2a3

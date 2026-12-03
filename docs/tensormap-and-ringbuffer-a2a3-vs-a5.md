@@ -322,8 +322,15 @@ compatible successor can be submitted while its predecessor is live, but
 whole-operator device execution stays serial. Ordering waits for the
 predecessor's AICore end before the successor may reset the shared arena. Live
 preparation requires a prebuilt-arena cache hit; rebuilding or resizing that arena
-is refused while a predecessor owns it. Each preparation snapshots the complete
-host image, including cache hits. Launch publishes that image on its AICPU stream
+is refused while a predecessor owns it. In ProgramMode or KernelMode without
+diagnostics on bank zero, a preparation with no active native run initializes the arena synchronously
+and records initialization on the cache entry. Matching initialized entries omit
+metadata staging, without requiring a completed user run. Cache invalidation or
+replacement clears that proof. Observed execution errors and ineligible or ordered
+publications revoke readiness. Only preparation certifies initialization; error
+observers only clear an atomic flag and never read mutable cache state. Capture
+refusal preserves ordinary publication.
+Other preparations snapshot the complete host image. Launch publishes that image on its AICPU stream
 after the predecessor's whole-operator boundary and before the run descriptor.
 An enqueued image is not evidence that a captured graph has executed. The default
 image is approximately 24.7 MB per run; the run retains a host snapshot and pinned

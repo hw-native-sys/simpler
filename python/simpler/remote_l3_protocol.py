@@ -36,6 +36,7 @@ MAX_ERROR_BYTES = 4096
 MAX_TENSORS = 4096
 MAX_SCALARS = 4096
 MAX_INLINE_PAYLOAD_BYTES = 1024 * 1024
+HOST_INLINE_WRITEBACK = 1
 # Mirrors DESC_MAX_BYTES in src/common/task_interface/buffer.h. ``BufferDescriptor`` construction
 # re-checks it, so this bound only makes an over-long body fail at the field that carries it.
 MAX_BUFFER_DESCRIPTOR_BODY_BYTES = 32
@@ -54,6 +55,7 @@ CALLABLE_HASH_DIGEST_BYTES = 32
 FRAME_FLAG_GROUP_TARGET = 0x1
 # Every defined flag bit; a frame carrying any other bit is rejected.
 FRAME_FLAGS_KNOWN = FRAME_FLAG_GROUP_TARGET
+HELLO_FEATURE_REMOTE_CHIP = 1 << 0
 MAGIC = b"SLR3"
 
 
@@ -90,6 +92,7 @@ class ControlName(enum.IntEnum):
 class RemoteRegistryTarget(enum.IntEnum):
     REMOTE_TASK_DISPATCHER = 1
     INNER_L3_WORKER = 2
+    REMOTE_CHIP_WORKER = 3
 
 
 class CallableKind(enum.IntEnum):
@@ -505,8 +508,10 @@ def decode_remote_tensor_desc(reader: _Reader) -> RemoteTensorDesc:
 
 
 def _validate_desc(desc: RemoteTensorDesc, inline_payload_len: int) -> None:
-    if desc.flags != 0:
-        raise ValueError("remote_wire: RemoteTensorDesc flags are reserved in v1")
+    if desc.flags != 0 and not (
+        desc.address_space == RemoteAddressSpace.HOST_INLINE and desc.flags == HOST_INLINE_WRITEBACK
+    ):
+        raise ValueError("remote_wire: invalid RemoteTensorDesc flags")
     if desc.offset + desc.nbytes > 0xFFFFFFFFFFFFFFFF:
         raise ValueError("remote_wire: RemoteTensorDesc offset+nbytes overflows")
     if desc.address_space == RemoteAddressSpace.HOST_INLINE:
@@ -571,11 +576,13 @@ def decode_task_payload(data: bytes) -> TaskPayloadWire:
     return TaskPayloadWire(digest, cfg, args)
 
 
-def encode_completion(sequence: int, error_code: int, error_message: str) -> bytes:
+def encode_completion(sequence: int, error_code: int, error_message: str, host_writeback: bytes = b"") -> bytes:
     data = error_message.encode("utf-8")
     if len(data) > MAX_ERROR_BYTES:
         raise ValueError("remote_wire: completion error message too long")
-    return struct.pack("<QiI", int(sequence), int(error_code), len(data)) + data
+    if host_writeback and (error_code or len(host_writeback) > MAX_INLINE_PAYLOAD_BYTES):
+        raise ValueError("remote_wire: invalid completion writeback")
+    return struct.pack("<QiI", int(sequence), int(error_code), len(data)) + data + host_writeback
 
 
 def decode_control(data: bytes) -> ControlPayload:
