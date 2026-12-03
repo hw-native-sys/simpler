@@ -29,3 +29,9 @@
 // executor reserves a fixed-size `orch_so_table_[MAX_REGISTERED_CALLABLE_IDS]`
 // keyed by callable_id, so this bound is part of the host↔AICPU protocol.
 constexpr int32_t MAX_REGISTERED_CALLABLE_IDS = 64;
+
+// Program's callable signature need not declare the invocation's arity. At
+// registration only, both count fields may carry this value; a Kernel
+// registration always carries exact counts, including zero. Invocation
+// descriptors always contain the actual, bounded counts.
+constexpr uint32_t TMR_UNCONSTRAINED_ENTRY_COUNT = UINT32_MAX;

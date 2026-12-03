@@ -45,10 +45,16 @@ typedef struct CommWorkspaceConfig {
     uint32_t urma_jetties_per_aiv;
     uint32_t urma_sq_depth;
     uint32_t ccu_mode;
+    uint32_t rdma_qp_num;     // RDMA requires 1..8; unused RDMA options may be zero-initialized.
+    uint32_t rdma_base_port;  // Zero requests automatic per-domain reservation.
+    char rdma_local_ip[64];
 } CommWorkspaceConfig;
 #ifdef __cplusplus
 static_assert(std::is_trivially_copyable_v<CommWorkspaceConfig> && std::is_standard_layout_v<CommWorkspaceConfig>);
-static_assert(sizeof(CommWorkspaceConfig) == 12);
+static_assert(sizeof(CommWorkspaceConfig) == 84);
+static_assert(offsetof(CommWorkspaceConfig, rdma_qp_num) == 12);
+static_assert(offsetof(CommWorkspaceConfig, rdma_base_port) == 16);
+static_assert(offsetof(CommWorkspaceConfig, rdma_local_ip) == 20);
 #endif
 // Abort (also for run sets): 0 confirms stop; 1 awaits completion after successful abort;
 // COMM_RECLAMATION_UNCONFIRMED retains owners after an SDK error.
@@ -78,6 +84,22 @@ enum { COMM_DOMAIN_ADMISSION_STOPPED = -8 };
 
 // Allocation reply ownership: zero means no result has been reported yet.
 enum { COMM_DOMAIN_OWNED = 1, COMM_DOMAIN_REJECTED = 2 };
+
+/** One published byte extent backed by a native communication allocation. */
+typedef struct CommAllocationSpan {
+    uint64_t addr;
+    uint64_t bytes;
+} CommAllocationSpan;
+
+/**
+ * Query all published context/window views of one live domain allocation.
+ * A null spans with zero capacity queries the required count. Insufficient
+ * capacity reports that count without writing any spans. Other failures set
+ * count_out to zero. The caller serializes this query with allocation/release.
+ */
+int comm_query_domain_allocation(
+    CommHandle h, uint64_t allocation_id, CommAllocationSpan *spans, size_t capacity, size_t *count_out
+);
 
 #define COMM_GLOBAL_DOMAIN_VERSION 2U
 #define COMM_GLOBAL_DOMAIN_HANDLE_BYTES 256U
@@ -382,6 +404,8 @@ int comm_prepare_ccu_run(
  * each rank's resources independently after that fence. Backends that
  * use a native subset barrier scope it by `allocation_id` and use
  * `rank_count` for its participant count and `domain_rank` for the caller's position.
+ * A3 RDMA checks every local QP's submitted/reclaimed counters before entering
+ * that barrier. An unconfirmed drain retains the entire domain without teardown.
  *
  * Domain VMM mappings and imported physical handles are released explicitly.
  * Shared workspace borrows end here; process-wide EnablePeerAccess routes and
@@ -466,4 +490,8 @@ int comm_destroy(CommHandle h);
 
 #ifdef __cplusplus
 }
+static_assert(
+    std::is_trivially_copyable_v<CommAllocationSpan> && std::is_standard_layout_v<CommAllocationSpan> &&
+    sizeof(CommAllocationSpan) == 16
+);
 #endif

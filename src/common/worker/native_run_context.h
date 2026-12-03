@@ -13,6 +13,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <optional>
 #include <cstdint>
 #include <cstring>
 #include <memory>
@@ -99,6 +100,7 @@ struct NativeRunContext {
     bool completion_feedback_attempted{false};
     const int32_t *peer_cancel_request{nullptr};
     bool peer_cancel_sent{false};
+    std::optional<std::chrono::steady_clock::time_point> peer_cancel_observation_deadline;
 
     bool bind_peer_cancel(const int32_t *request) {
         if (request == nullptr || phase.load(std::memory_order_acquire) != NativeRunPhase::Prepared ||
@@ -117,6 +119,14 @@ struct NativeRunContext {
         return rc;
     }
 
+    std::optional<int> poll_peer_cancel_progress() {
+        if (peer_cancel_request == nullptr ||
+            runner->poll_execution(*active_execution) != SIMPLER_NATIVE_RUN_POLL_NOT_READY)
+            return 0;
+        const int rc = poll_peer_cancel();
+        return rc == 0 ? std::nullopt : std::optional<int>(rc);
+    }
+
     int await_peer_cancel_progress() {
         if (peer_cancel_request != nullptr) {
             const int timeout_ms = runner->peer_cancel_wait_timeout_ms();
@@ -124,9 +134,9 @@ struct NativeRunContext {
             // Keep short completions fast, but let a healthy long-running kernel
             // execute without occupying a host core for its entire lifetime.
             const auto spin_until = start + std::chrono::microseconds(100);
-            while (runner->poll_execution(*active_execution) == SIMPLER_NATIVE_RUN_POLL_NOT_READY) {
-                const int rc = poll_peer_cancel();
-                if (rc != 0) return rc;
+            while (true) {
+                const auto step = poll_peer_cancel_progress();
+                if (step) return *step;
                 const auto now = std::chrono::steady_clock::now();
                 if (timeout_ms >= 0 && now - start >= std::chrono::milliseconds(timeout_ms))
                     return SIMPLER_NATIVE_RUN_WAIT_INCOMPLETE;
@@ -134,6 +144,20 @@ struct NativeRunContext {
             }
         }
         return 0;
+    }
+
+    std::optional<int> progress_peer_cancel_observation() {
+        const auto step = poll_peer_cancel_progress();
+        if (step) return step;
+        const int timeout_ms = runner->peer_cancel_wait_timeout_ms();
+        if (timeout_ms >= 0) {
+            const auto now = std::chrono::steady_clock::now();
+            if (!peer_cancel_observation_deadline) {
+                peer_cancel_observation_deadline = now + std::chrono::milliseconds(timeout_ms);
+            }
+            if (now >= *peer_cancel_observation_deadline) return SIMPLER_NATIVE_RUN_WAIT_INCOMPLETE;
+        }
+        return std::nullopt;
     }
 
     DrainOutcome drain_with_peer_cancel() {

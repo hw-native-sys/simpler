@@ -18,6 +18,7 @@
 #include <vector>
 
 #include "host/run_stream_pair.h"
+#include "host/run_stream_pair_pool.h"
 
 namespace {
 
@@ -634,6 +635,96 @@ TEST(RunStreamPair, BorrowedStreamsAreTrackedWithoutCreatingOrDestroyingOwnedStr
     EXPECT_EQ(pair.destroy(), 0);
     EXPECT_EQ(fake.live_count(), 0u);
     EXPECT_EQ(pair.created_count(), 0u);
+}
+
+RunStreamPairPool make_pool(FakeStreams &fake) {
+    return RunStreamPairPool(
+        [&fake](void **out) {
+            return fake.create(out);
+        },
+        [&fake](void *s) {
+            return fake.destroy(s);
+        }
+    );
+}
+
+TEST(RunStreamPairPool, PhysicalRetirementDoesNotReleaseObserverStreams) {
+    FakeStreams fake;
+    auto pool = make_pool(fake);
+    RunStreamPair *first = nullptr;
+    std::shared_ptr<void> first_lease;
+    ASSERT_EQ(pool.acquire_exclusive(first, first_lease), 0);
+    ASSERT_EQ(first->mark_submitted(kOwnerA), 0);
+    ASSERT_EQ(first->retire(CompletionStatus::Complete, kOwnerA), 0);
+    const auto cpu = first->aicpu();
+    const auto core = first->aicore();
+
+    RunStreamPair *second = nullptr;
+    std::shared_ptr<void> second_lease;
+    ASSERT_EQ(pool.acquire_exclusive(second, second_lease), 0);
+    EXPECT_NE(second->aicpu(), cpu);
+    EXPECT_NE(second->aicore(), core);
+    ASSERT_EQ(second->mark_submitted(kOwnerB), 0);
+    EXPECT_FALSE(pool.grant_is_replaceable());
+
+    first_lease.reset();
+    RunStreamPair *refill = nullptr;
+    std::shared_ptr<void> refill_lease;
+    ASSERT_EQ(pool.acquire_exclusive(refill, refill_lease), 0);
+    EXPECT_EQ(refill, first);
+    EXPECT_EQ(refill->aicpu(), cpu);
+    EXPECT_EQ(refill->aicore(), core);
+    EXPECT_EQ(pool.created_count(), 2u);
+    EXPECT_EQ(pool.destroy(), PTO_RUNTIME_ERR_INVALID_STATE);
+    ASSERT_EQ(second->retire(CompletionStatus::Complete, kOwnerB), 0);
+    second_lease.reset();
+    refill_lease.reset();
+    EXPECT_EQ(pool.destroy(), 0);
+    EXPECT_TRUE(pool.retired());
+    EXPECT_EQ(fake.live_count(), 0u);
+}
+
+TEST(RunStreamPairPool, CodePublicationDoesNotChangeHeldPair) {
+    FakeStreams fake;
+    auto pool = make_pool(fake);
+    RunStreamPair *first = nullptr;
+    std::shared_ptr<void> first_lease;
+    ASSERT_EQ(pool.acquire_exclusive(first, first_lease), 0);
+    void *old_core = first->aicore();
+    pool.mark_stale();
+    RunStreamPair *second = nullptr;
+    std::shared_ptr<void> second_lease;
+    ASSERT_EQ(pool.acquire_exclusive(second, second_lease), 0);
+    EXPECT_EQ(first->aicore(), old_core);
+    EXPECT_NE(second->aicore(), old_core);
+    first_lease.reset();
+    RunStreamPair *next = nullptr;
+    std::shared_ptr<void> next_lease;
+    ASSERT_EQ(pool.acquire_exclusive(next, next_lease), 0);
+    EXPECT_EQ(next, first);
+    EXPECT_NE(next->aicore(), old_core);
+    second_lease.reset();
+    next_lease.reset();
+    EXPECT_EQ(pool.destroy(), 0);
+}
+
+TEST(RunStreamPairPool, FailedOperationsKeepOwnershipForRetry) {
+    FakeStreams fake;
+    auto pool = make_pool(fake);
+    RunStreamPair *pair = nullptr;
+    std::shared_ptr<void> lease;
+    fake.fail_next_creates(1);
+    EXPECT_EQ(pool.acquire_exclusive(pair, lease), -7);
+    EXPECT_EQ(pair, nullptr);
+    EXPECT_FALSE(lease);
+    ASSERT_EQ(pool.acquire_exclusive(pair, lease), 0);
+    EXPECT_EQ(pool.created_count(), 1u);
+    lease.reset();
+    fake.fail_next_destroys(1);
+    EXPECT_EQ(pool.destroy(), -13);
+    EXPECT_FALSE(pool.retired());
+    EXPECT_EQ(pool.destroy(), 0);
+    EXPECT_TRUE(pool.retired());
 }
 
 }  // namespace

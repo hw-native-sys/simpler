@@ -22,7 +22,8 @@
 #include "intrinsic.h"
 #include "aicore_completion_mailbox.h"
 #include "completion_token.h"
-#include "platform_comm/ccu/ccu_completion.h"
+#include "platform_comm/async/completion.h"
+#include "platform_comm/async/io.h"
 #include "runtime_types.h"
 #include "common/unified_log.h"
 
@@ -35,16 +36,6 @@ inline constexpr int32_t MAX_ASYNC_WAITS = 64;
 // try_push_normal_done / try_pop) lives as AICoreCompletionMailbox member
 // functions in aicore_completion_mailbox.h. This file only holds the
 // application layer: translating drained messages into wait-list state.
-
-struct CompletionCondition;
-
-using CompletionPollFn = CompletionPollResult (*)(const CompletionCondition &);
-using CompletionRetireFn = void (*)(CompletionCondition &);
-
-struct CompletionBackendOps {
-    CompletionPollFn poll;
-    CompletionRetireFn retire;
-};
 
 struct CompletionCondition {
     AsyncEngine engine{ASYNC_ENGINE_SDMA};
@@ -60,89 +51,47 @@ struct CompletionCondition {
     void retire();
 };
 
-// Per-completion-type ops. SDMA_EVENT_RECORD detail lives in
-// backend/sdma/sdma_completion_scheduler.h; the op wrappers below are thin
-// glue mapping CompletionCondition.addr into the backend's raw-addr helpers.
-inline CompletionPollResult counter_poll_op(const CompletionCondition &cond) {
-    if (cond.counter_addr == nullptr) {
-        return {CompletionPollState::FAILED, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID};
-    }
-    return {
-        *cond.counter_addr >= cond.expected_value ? CompletionPollState::READY : CompletionPollState::PENDING,
-        SIMPLER_ERROR_NONE
-    };
-}
-
-inline void counter_retire_op(CompletionCondition & /*cond*/) {}
-
-inline CompletionPollResult sdma_event_record_poll_op(const CompletionCondition &cond) {
-    return poll_sdma_post_done_record(cond.addr, cond.backend_cookie);
-}
-
-inline void sdma_event_record_retire_op(CompletionCondition &cond) {
-    retire_sdma_post_done_record(cond.addr, cond.backend_cookie);
-}
-
-inline CompletionPollResult urma_event_handle_poll_op(const CompletionCondition &cond) {
-    return pto2::urma_backend::poll_urma_event_handle(cond.addr, cond.backend_cookie, cond.expected_value);
-}
-
-inline void urma_event_handle_retire_op(CompletionCondition &cond) {
-    pto2::urma_backend::retire_urma_event_handle(cond.addr, cond.backend_cookie);
-}
-
-inline CompletionPollResult rdma_event_handle_poll_op(const CompletionCondition &cond) {
-    return pto2::rdma_backend::poll_rdma_event_handle(cond.addr, cond.backend_cookie);
-}
-
-inline void rdma_event_handle_retire_op(CompletionCondition &cond) {
-    pto2::rdma_backend::retire_rdma_event_handle(cond.addr, cond.backend_cookie);
-}
-
-inline CompletionPollResult ccu_poll_op(const CompletionCondition &cond) {
-    const auto result = simpler::ccu::poll_completion(cond.addr, cond.backend_cookie);
-    if (result.state == simpler::ccu::CompletionPollState::pending)
-        return {CompletionPollState::PENDING, SIMPLER_ERROR_NONE};
-    if (result.state == simpler::ccu::CompletionPollState::ready)
-        return {CompletionPollState::READY, SIMPLER_ERROR_NONE};
-    LOG_ERROR(
-        "CCU completion failed: event=0x%llx mask=%llu native_error=%lld", static_cast<unsigned long long>(cond.addr),
-        static_cast<unsigned long long>(cond.backend_cookie), static_cast<long long>(result.native_error)
-    );
-    return {CompletionPollState::FAILED, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID};
-}
-
-inline void ccu_retire_op(CompletionCondition & /*cond*/) {}
-
-inline const CompletionBackendOps *completion_backend_ops_for(int completion_type) {
-    static const CompletionBackendOps kOps[] = {
-        {counter_poll_op, counter_retire_op},                      // COMPLETION_TYPE_COUNTER = 0
-        {sdma_event_record_poll_op, sdma_event_record_retire_op},  // COMPLETION_TYPE_SDMA_EVENT_RECORD = 1
-        {urma_event_handle_poll_op, urma_event_handle_retire_op},  // COMPLETION_TYPE_URMA_EVENT_HANDLE = 2
-        {rdma_event_handle_poll_op, rdma_event_handle_retire_op},  // COMPLETION_TYPE_RDMA_EVENT_HANDLE = 3
-        {ccu_poll_op, ccu_retire_op},                              // COMPLETION_TYPE_CCU = 4
-    };
-    constexpr int kOpsCount = static_cast<int>(sizeof(kOps) / sizeof(kOps[0]));
-    if (completion_type < 0 || completion_type >= kOpsCount) return nullptr;
-    return &kOps[completion_type];
-}
-
 inline CompletionPollResult CompletionCondition::test() const {
     if (satisfied) {
         return {CompletionPollState::READY, SIMPLER_ERROR_NONE};
     }
-    const CompletionBackendOps *ops = completion_backend_ops_for(completion_type);
-    if (ops == nullptr || ops->poll == nullptr) {
+    if (completion_type == COMPLETION_TYPE_COUNTER && counter_addr == nullptr) {
         return {CompletionPollState::FAILED, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID};
     }
-    return ops->poll(*this);
+    simpler::comm::async::HostAtomicIo io;
+    simpler::comm::async::CompletionToken token;
+    token.addr = addr;
+    token.expected_value = expected_value;
+    token.engine = static_cast<uint32_t>(engine);
+    token.completion_type = completion_type;
+    token.backend_cookie = backend_cookie;
+    const auto result = simpler::comm::async::poll_completion(token, io, pto2::rdma_backend::LogFailedCqe{});
+    if (result.state == CompletionPollState::FAILED) {
+        LOG_ERROR(
+            "async completion failed: type=%d engine=%u addr=0x%llx cookie=%llu expected=%u error=%d", completion_type,
+            static_cast<unsigned>(engine), static_cast<unsigned long long>(addr),
+            static_cast<unsigned long long>(backend_cookie), expected_value, result.error_code
+        );
+    }
+    return result;
 }
 
 inline void CompletionCondition::retire() {
     if (retired) return;
-    const CompletionBackendOps *ops = completion_backend_ops_for(completion_type);
-    if (ops != nullptr && ops->retire != nullptr) {
-        ops->retire(*this);
+    switch (completion_type) {
+    case COMPLETION_TYPE_SDMA_EVENT_RECORD:
+        retire_sdma_post_done_record(addr, backend_cookie);
+        break;
+    case COMPLETION_TYPE_URMA_EVENT_HANDLE:
+        pto2::urma_backend::retire_urma_event_handle(addr, backend_cookie);
+        break;
+    case COMPLETION_TYPE_RDMA_EVENT_HANDLE:
+        pto2::rdma_backend::retire_rdma_event_handle(addr, backend_cookie);
+        break;
+    case COMPLETION_TYPE_COUNTER:
+    case COMPLETION_TYPE_CCU:
+    default:
+        break;
     }
     retired = true;
 }

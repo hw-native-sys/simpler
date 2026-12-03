@@ -12,6 +12,7 @@ import argparse
 import json
 from pathlib import Path
 
+from . import gm_report
 from .memory_events import correlate_accesses
 
 
@@ -29,14 +30,25 @@ def write_report(directory, annotations=None, output=None):
         directory / "merged_swimlane.json",
     ]
     destination = Path(output) if output else directory / "wse_memory_report.html"
-    sources = [*inputs, directory / "chip_swimlane_records.json", directory / "memory_access_records.jsonl"]
-    if any(path.exists() and destination.exists() and destination.samefile(path) for path in sources):
+    sources = [
+        *inputs,
+        directory / "chip_swimlane_records.json",
+        directory / "memory_access_records.jsonl",
+        *directory.glob("memory_access_records.jsonl.*"),
+    ]
+    layout = directory / "wse_gm_layout.json"
+    if any(path.exists() and destination.exists() and destination.samefile(path) for path in [*sources, layout]):
         raise ValueError("report output would overwrite an input")
     capture, labels, trace = inputs
     annotations = json.loads(labels.read_text(encoding="utf-8")) if annotations or labels.exists() else None
-    report = build_report(
-        json.loads(capture.read_text(encoding="utf-8")), annotations, json.loads(trace.read_text(encoding="utf-8"))
-    )
+    capture = json.loads(capture.read_text(encoding="utf-8"))
+    if "devices" in capture:
+        if any(path.exists() and layout.exists() and layout.samefile(path) for path in sources):
+            raise ValueError("GM layout output would overwrite an input")
+        summary = gm_report.summarize(capture, annotations)
+        gm_report.write(summary, directory, destination)
+        return destination
+    report = build_report(capture, annotations, json.loads(trace.read_text(encoding="utf-8")))
     # Browser JSON numbers cannot retain every uint64_t synchronization value.
     for row in report["sync_accesses"]:
         for key in ("observed", "written"):

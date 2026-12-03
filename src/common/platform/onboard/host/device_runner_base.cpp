@@ -31,7 +31,6 @@
 #include <unistd.h>
 
 #include <algorithm>
-#include <array>
 #include <cassert>
 #include <chrono>
 #include <cstddef>
@@ -40,6 +39,7 @@
 #include <cstring>
 #include <memory>
 #include <new>
+#include <optional>
 #include <sstream>
 #include <string_view>
 
@@ -63,6 +63,7 @@
 #include "host/run_boundary.h"
 #include "host/run_resource_growth.h"
 #include "host/run_resource_trim.h"
+#include "host/runtime_image_storage.h"
 #include "host_log.h"
 #include "platform_comm/comm.h"
 #include "runtime_c_api.h"
@@ -1356,12 +1357,19 @@ int DeviceRunnerBase::stage_launch_metadata(
     if (slot.arena_initialization_enabled && count == 1 && regions != nullptr && !regions[0].execution_image &&
         regions[0].device_target != nullptr && regions[0].host_source != nullptr && regions[0].bytes != 0) {
         std::lock_guard<std::mutex> lock(native_run_mu_);
+        const auto &image = regions[0];
+        const bool cached =
+            prebuilt_runtime_arena_cache_.owns_image(image.device_target, image.host_source, image.bytes);
+        const bool ordered_tmr_reuse = PLATFORM_SUPPORTS_ORDERED_TMR_ARENA_REUSE &&
+                                       std::string_view(SIMPLER_RUNTIME_NAME) == "tensormap_and_ringbuffer" &&
+                                       execution_mode_latch().is_latched() && !execution_mode_latch().is_kernel();
+        if (cached && prebuilt_runtime_arena_cache_.initialized() &&
+            (active_native_run_count_ == 0 || ordered_tmr_reuse)) {
+            // Ordered A3 TMR entry checks the device arena's recovery state after
+            // the predecessor boundary; a host observation may still be pending.
+            return slot.staged_launch_metadata.prepare(nullptr, 0);
+        }
         if (active_native_run_count_ == 0) {
-            const auto &image = regions[0];
-            const bool cached =
-                prebuilt_runtime_arena_cache_.owns_image(image.device_target, image.host_source, image.bytes);
-            if (cached && prebuilt_runtime_arena_cache_.initialized())
-                return slot.staged_launch_metadata.prepare(nullptr, 0);
             invalidate_arena_initialization();
             const int rc =
                 rtMemcpy(image.device_target, image.bytes, image.host_source, image.bytes, RT_MEMCPY_HOST_TO_DEVICE);
@@ -1377,7 +1385,19 @@ int DeviceRunnerBase::stage_launch_metadata(
     // An ordered publication may be partial or may never execute. It does not
     // establish a new synchronous-initialization proof.
     invalidate_arena_initialization();
-    return slot.staged_launch_metadata.prepare(regions, count, true, owner);
+    std::shared_ptr<const RuntimeImageStorage> image_owner;
+    if (regions != nullptr && pipeline_slot < run_image_stagings_.size()) {
+        const auto &staging = run_image_stagings_[pipeline_slot];
+        if (staging) {
+            for (size_t i = 0; i < count; ++i) {
+                if (regions[i].execution_image) {
+                    if (staging->holds_image(regions[i].host_source, regions[i].bytes)) image_owner = staging;
+                    break;
+                }
+            }
+        }
+    }
+    return slot.staged_launch_metadata.prepare(regions, count, true, owner, std::move(image_owner));
 }
 
 void DeviceRunnerBase::configure_arena_initialization(uint32_t slot, bool enabled) {
@@ -1490,11 +1510,31 @@ int DeviceRunnerBase::acquire_sm_mirror(uint32_t pipeline_slot, size_t bytes, si
 }
 
 int DeviceRunnerBase::acquire_run_image_staging(
-    uint32_t pipeline_slot, size_t bytes, size_t alignment, void **addr_out
+    uint32_t pipeline_slot, size_t bytes, size_t alignment, void **addr_out, size_t image_reference_count
 ) {
     if (addr_out == nullptr) return -1;
     *addr_out = nullptr;
-    if (pipeline_slot >= run_image_stagings_.size()) return -1;
+    if (pipeline_slot >= run_image_stagings_.size() || alignment == 0 || (alignment & (alignment - 1)) != 0) return -1;
+    if (image_reference_count != 0 && alignment <= HBG_IMAGE_ALIGNMENT) {
+        if (pipeline_slot >= submission_storage_.size()) return -1;
+        const size_t graph_bytes = submission_storage_[pipeline_slot]->args.graph_section_bytes;
+        RuntimeImagePacketLayout layout{};
+        if (!RuntimeImagePacketLayout::make(
+                RUNTIME_LAUNCH_DESCRIPTOR_BYTES, graph_bytes, bytes, image_reference_count, layout
+            ))
+            return -1;
+        void *base = nullptr;
+        if (PreparedRunResources::acquire_image(
+                run_image_stagings_[pipeline_slot], layout.packet_bytes, HBG_IMAGE_ALIGNMENT, &base
+            ) != 0)
+            return -1;
+        auto &owner = *run_image_stagings_[pipeline_slot];
+        owner.packet_base = static_cast<std::byte *>(base);
+        owner.packet_layout = layout;
+        owner.image_bytes = bytes;
+        *addr_out = owner.packet_base + layout.data_offset;
+        return 0;
+    }
     return PreparedRunResources::acquire_image(run_image_stagings_[pipeline_slot], bytes, alignment, addr_out) == 0 ?
                0 :
                -1;
@@ -2244,7 +2284,7 @@ int DeviceRunnerBase::init_kernel_context(int device_id) {
     }
     // Reserve each slot and initialize its private workers before recording.
     for (auto &storage : submission_storage_) {
-        rc = reserve_slot_runtime_args(kernel_runtime_, mem_alloc_, storage->args, 0, /*launch_owned=*/true);
+        rc = reserve_slot_runtime_args(kernel_runtime_, mem_alloc_, storage->args, 0);
         if (rc != 0) return rc;
     }
     return prepare_spare_submission_storage(control_stream);
@@ -2774,6 +2814,20 @@ int DeviceRunnerBase::launch_device_register(int32_t callable_id) {
     return register_callable_on_device(callable_id, control_stream);
 }
 
+// Existing registration counts describe the signature constraint, not
+// necessarily the number of values that a Program invocation supplies.
+static simpler::tmr::EntryCallableIdentity callable_entry_identity(
+    int32_t callable_id, uint64_t generation, const std::vector<ArgDirection> &signature, bool strict
+) {
+    if (!strict) return {callable_id, generation, TMR_UNCONSTRAINED_ENTRY_COUNT, TMR_UNCONSTRAINED_ENTRY_COUNT};
+    uint32_t tensors = 0, scalars = 0;
+    for (const auto direction : signature) {
+        if (direction == ArgDirection::SCALAR) ++scalars;
+        else ++tensors;
+    }
+    return {callable_id, generation, tensors, scalars};
+}
+
 int DeviceRunnerBase::register_callable_on_device(int32_t callable_id, rtStream_t control_stream) {
     auto it = callables_.find(callable_id);
     if (it == callables_.end()) {
@@ -2794,10 +2848,11 @@ int DeviceRunnerBase::register_callable_on_device(int32_t callable_id, rtStream_
     reg_args.dev_orch_so_addr = state.dev_orch_so_addr;
     reg_args.dev_orch_so_size = state.dev_orch_so_size;
     reg_args.residency_generation = state.residency_generation;
-    for (const auto direction : state.signature) {
-        if (direction == ArgDirection::SCALAR) ++reg_args.scalar_count;
-        else ++reg_args.tensor_count;
-    }
+    const auto identity = callable_entry_identity(
+        callable_id, state.residency_generation, state.signature, execution_mode_latch_.is_kernel()
+    );
+    reg_args.tensor_count = identity.tensor_count;
+    reg_args.scalar_count = identity.scalar_count;
     snprintf(reg_args.device_orch_func_name, sizeof(reg_args.device_orch_func_name), "%s", state.func_name.c_str());
     snprintf(
         reg_args.device_orch_config_name, sizeof(reg_args.device_orch_config_name), "%s", state.config_name.c_str()
@@ -3834,11 +3889,8 @@ int DeviceRunnerBase::launch_aicore_kernel(rtStream_t stream, const KernelArgsHe
     fill_arch_launch_args(packet.args, helper.args);
     rtArgsEx_t rt_args{};
     rt_args.args = &packet;
-    rt_args.argsSize = sizeof(packet.args);
-    if (helper.uses_rts_runtime_args()) {
-        if (!helper.read_aicore_descriptor(packet.descriptor)) return PTO_RUNTIME_ERR_INTERNAL;
-        rt_args.argsSize = sizeof(packet);
-    }
+    if (!helper.read_aicore_descriptor(packet.descriptor)) return PTO_RUNTIME_ERR_INTERNAL;
+    rt_args.argsSize = sizeof(packet);
 
     rtTaskCfgInfo_t cfg = {};
     cfg.schemMode = RT_SCHEM_MODE_BATCH;
@@ -3998,17 +4050,37 @@ uint64_t DeviceRunnerBase::arm_chip_swimlane_run_terminal_bank(uint64_t run_epoc
     return reinterpret_cast<uint64_t>(armed);
 }
 
-int DeviceRunnerBase::read_device_run_result(uint32_t pipeline_slot, uint64_t run_epoch) {
-    std::lock_guard<std::mutex> lock(run_result_mu_);
+int DeviceRunnerBase::read_device_run_result(uint32_t pipeline_slot, uint64_t run_epoch, bool failure_only) {
+    std::unique_lock<std::mutex> lock(run_result_mu_);
     const auto it = run_result_storage_.find(run_epoch);
     if (it == run_result_storage_.end() || it->second.pipeline_slot != pipeline_slot) return 0;
-    RunResultStorage &storage = it->second;
-    if (!storage.initialized) return 0;
-    if (storage.read != RunRecordRead::NotAttempted) return storage.transfer_rc;
-    storage.transfer_rc = rtMemcpy(
-        &storage.region, sizeof(storage.region), storage.lease.device_ptr, sizeof(storage.region),
-        RT_MEMCPY_DEVICE_TO_HOST
-    );
+    if (!it->second.initialized) return 0;
+    const auto decided = [&](const RunResultStorage &storage) {
+        if (storage.read == RunRecordRead::NotAttempted) return false;
+        // An ordinary observation can cache an early or failed copy after an
+        // SDK error. It does not consume the matched live notice's retry.
+        if (!failure_only) return true;
+        return storage.read == RunRecordRead::Ok &&
+               device_run_result_terminal(storage.region, run_epoch).state != DeviceRunTerminalState::Undecided;
+    };
+    if (decided(it->second)) return it->second.transfer_rc;
+    const void *source = it->second.lease.device_ptr;
+    // Explicit observation owns the run. A live failure read holds a recovery
+    // pin until it publishes its verdict. Neither needs the result-table lock
+    // across a driver call that can block progress on unrelated epochs.
+    lock.unlock();
+    DeviceRunResultRegion region{};
+    const int rc = rtMemcpy(&region, sizeof(region), source, sizeof(region), RT_MEMCPY_DEVICE_TO_HOST);
+    if (failure_only &&
+        (rc != 0 || device_run_result_terminal(region, run_epoch).state != DeviceRunTerminalState::Failed))
+        return rc;
+    lock.lock();
+    const auto current = run_result_storage_.find(run_epoch);
+    if (current == run_result_storage_.end() || current->second.pipeline_slot != pipeline_slot) return rc;
+    RunResultStorage &storage = current->second;
+    if (decided(storage)) return storage.transfer_rc;
+    storage.region = region;
+    storage.transfer_rc = rc;
     storage.read = storage.transfer_rc == 0 ? RunRecordRead::Ok : RunRecordRead::Failed;
     if (storage.transfer_rc != 0) {
         storage.region = DeviceRunResultRegion{};
@@ -4311,7 +4383,6 @@ int DeviceRunnerBase::prepare_caller_submission(void *owner, PreparedExecution &
     prepared.caller_owns_submission = true;
     if (prepared.kernel_args.args.run_result_data_base != 0)
         set_result_retain_evidence(prepared.identity.run_epoch, prepared.pipeline_slot);
-    prepared.prepared_resources->submission_->args.published_prefix_bytes = 0;
     return 0;
 }
 
@@ -4340,10 +4411,7 @@ int DeviceRunnerBase::finish_caller_submission(ActiveExecution &active) {
 
 int DeviceRunnerBase::queue_run_entry(PreparedExecution &prepared, LaunchProgressSink &sink) {
     return submission_storage_[prepared.pipeline_slot]->caller_order->fork(prepared.identity, sink, [&] {
-        const int rc = publish_for_launch(
-            prepared.kernel_args, prepared.streams.aicpu, sink, prepared.caller_owns_submission,
-            execution_mode_latch().is_kernel()
-        );
+        const int rc = publish_for_launch(prepared.kernel_args, prepared.streams.aicpu, sink);
         if (rc == 0 && prepared.kernel_args.args.run_result_data_base != 0) {
             std::lock_guard<std::mutex> lock(run_result_mu_);
             run_result_storage_.at(prepared.identity.run_epoch).initialized = true;
@@ -4825,7 +4893,9 @@ int DeviceRunnerBase::arm_run_fence(const PreparedExecution &prepared) {
     return rc;
 }
 
-int DeviceRunnerBase::record_run_boundary(const PreparedExecution &prepared, RunCompletionFence::StreamRole role) {
+int DeviceRunnerBase::record_run_boundary(
+    const PreparedExecution &prepared, RunCompletionFence::StreamRole role, int32_t known_stream_id
+) {
     const rtStream_t stream =
         role == RunCompletionFence::StreamRole::Aicpu ? prepared.streams.aicpu : prepared.streams.aicore;
     RunCompletionFence &fence = run_fence(prepared.pipeline_slot);
@@ -4834,9 +4904,9 @@ int DeviceRunnerBase::record_run_boundary(const PreparedExecution &prepared, Run
     // filter. A number survives both the stream's replacement and the device
     // reset that would invalidate the handle; asking the handle later does not.
     {
-        int32_t stream_id = -1;
-        if (aclrtStreamGetId(static_cast<aclrtStream>(stream), &stream_id) == ACL_SUCCESS) {
-            run_stream_ids_.note(stream_id);
+        if (known_stream_id >= 0 ||
+            aclrtStreamGetId(static_cast<aclrtStream>(stream), &known_stream_id) == ACL_SUCCESS) {
+            run_stream_ids_.note(known_stream_id);
         } else {
             // A stream this run submits on whose id is unknown. Skipping it
             // silently would leave the history claiming to be whole while
@@ -4890,27 +4960,41 @@ int DeviceRunnerBase::poll_run_fence(const PreparedExecution &prepared) {
     return SIMPLER_NATIVE_RUN_POLL_ERROR;
 }
 
-int DeviceRunnerBase::wait_execution_completion(ActiveExecution &active) {
+int DeviceRunnerBase::wait_execution_proofs(ActiveExecution &active) {
+    return *advance_execution_proofs(active, false);
+}
+
+std::optional<int> DeviceRunnerBase::progress_execution_proofs(ActiveExecution &active) {
+    return advance_execution_proofs(active, true);
+}
+
+std::optional<int> DeviceRunnerBase::advance_execution_proofs(ActiveExecution &active, bool cooperative) {
     if (active.prepared == nullptr) return PTO_RUNTIME_ERR_INVALID_STATE;
     PreparedExecution &prepared = *active.prepared;
+    const int timeout_ms = timeout_config_.stream_sync_timeout_ms;
     if (!prepared.physical_complete) {
         const RunBoundaryWait observed = wait_and_retain_run_boundaries(
-            run_fence(prepared.pipeline_slot), run_boundaries_observed_, prepared.identity,
-            timeout_config_.stream_sync_timeout_ms
+            run_fence(prepared.pipeline_slot), run_boundaries_observed_, prepared.identity, timeout_ms,
+            cooperative ? std::optional(EventObservationBudget::Clock::now()) : std::nullopt
         );
         if (observed.rc != 0) return observed.rc;
+        if (observed.completion == RunCompletionFence::Completion::Pending) return std::nullopt;
         if (observed.completion != RunCompletionFence::Completion::Complete) return PTO_RUNTIME_ERR_INTERNAL;
         prepared.physical_complete = true;
     }
-    const int caller_rc = submission_storage_[prepared.pipeline_slot]->caller_order->discharge(
-        prepared.identity, timeout_config_.stream_sync_timeout_ms, true, false
-    );
-    if (caller_rc != 0) return caller_rc;
-    const int wait_rc = queued_waits_->discharge(prepared.identity, true, timeout_config_.stream_sync_timeout_ms);
-    if (wait_rc != 0) return wait_rc;
+    auto &caller_order = *submission_storage_[prepared.pipeline_slot]->caller_order;
+    const std::optional<int> caller_rc =
+        cooperative ?
+            caller_order.progress_discharge(prepared.identity, timeout_ms, EventObservationBudget::Clock::now()) :
+            std::optional<int>(caller_order.discharge(prepared.identity, timeout_ms, true, false));
+    if (!caller_rc || *caller_rc != 0) return caller_rc;
+    const std::optional<int> wait_rc =
+        cooperative ?
+            queued_waits_->progress_discharge(prepared.identity, timeout_ms, EventObservationBudget::Clock::now()) :
+            std::optional<int>(queued_waits_->discharge(prepared.identity, true, timeout_ms));
+    if (!wait_rc || *wait_rc != 0) return wait_rc;
     if (queued_waits_->holds_reference_to(prepared.identity)) return PTO_RUNTIME_ERR_INTERNAL;
-    const int retire_rc = retire_completed_execution(active);
-    return retire_rc == SIMPLER_NATIVE_RUN_POLL_COMPLETE ? 0 : PTO_RUNTIME_ERR_INTERNAL;
+    return 0;
 }
 
 int DeviceRunnerBase::wait_run_fence(PreparedExecution &prepared) {
@@ -4935,14 +5019,6 @@ int DeviceRunnerBase::wait_run_fence(PreparedExecution &prepared) {
             prepared.identity, rc, cached_physical, prepared.physical_complete, polled, poll_result,
             run_boundaries_observed_.observed(prepared.identity)
         );
-    }
-    // Retirement releases the run view before a caller observes success. Match
-    // the allocation's last publication epoch instead of retaining that view;
-    // a new prepare or free invalidates the old observer's qualification.
-    if (rc == 0 && !execution_mode_latch_.is_kernel()) {
-        std::lock_guard<std::mutex> storage_lock(prepared_storage_mutex_);
-        slot_persistent_args(prepared.pipeline_slot)
-            .entry_cache_qualification.observe_success(prepared.identity.run_epoch);
     }
     if (rc != 0) (void)read_device_run_result(prepared.pipeline_slot, prepared.identity.run_epoch);
     return rc;
@@ -5431,24 +5507,20 @@ void DeviceRunnerBase::read_device_wall_ns(uint32_t pipeline_slot) {
 int DeviceRunnerBase::init_runtime_args_with_metadata(
     Runtime &runtime, KernelArgsHelper &kernel_args, SlotPersistentArgs &slot
 ) {
-    int rc = kernel_args.prepare_runtime_args(runtime, mem_alloc_, slot, execution_mode_latch_.is_kernel());
+    int rc = kernel_args.prepare_runtime_args(runtime, mem_alloc_, slot);
     if (rc != 0) {
         LOG_ERROR("prepare_runtime_args failed: %d", rc);
         return rc;
     }
-    if (execution_mode_latch_.is_kernel() && runtime_launch_entry_args_plan(runtime).supported) {
+    if (runtime_launch_entry_args_plan(runtime).supported) {
         const int32_t callable_id = runtime.get_active_callable_id();
         const auto registered = callables_.find(callable_id);
         if (registered == callables_.end()) return PTO_RUNTIME_ERR_INVALID_STATE;
-        uint32_t tensors = 0;
-        uint32_t scalars = 0;
-        for (const auto direction : registered->second.signature) {
-            if (direction == ArgDirection::SCALAR) ++scalars;
-            else ++tensors;
-        }
-        rc = kernel_args.prepare_kernel_invocation(
-            {callable_id, registered->second.residency_generation, tensors, scalars}
+        const auto identity = callable_entry_identity(
+            callable_id, registered->second.residency_generation, registered->second.signature,
+            execution_mode_latch_.is_kernel()
         );
+        rc = kernel_args.prepare_entry_args(identity);
         if (rc != 0) return rc;
     }
     // Both runtimes publish on the bound AICPU stream inside the launch

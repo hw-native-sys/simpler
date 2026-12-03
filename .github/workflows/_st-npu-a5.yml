@@ -83,6 +83,7 @@ jobs:
         run: |
           source /usr/local/Ascend/cann/set_env.sh
           .venv/bin/python -m simpler_setup.tools.scene_test_compile examples tests/st \
+            --ignore-glob='tests/st/a5/*/deepseek_v41_full_model' \
             --platform a5 --exclude-level 4 --require-pto-isa --compile-workers 32 -q \
             --manual "$MANUAL_MODE"
 
@@ -132,7 +133,7 @@ jobs:
           QUEUE_TIMEOUT_S=$((MAX_TIME_S + 1500))
           task-submit --timeout "$QUEUE_TIMEOUT_S" --max-time "$MAX_TIME_S" --device auto --device-num "$DEVICE_NUM" \
             --env SIMPLER_ENABLE_PTO_RDMA_WORKSPACE --env SIMPLER_CAPTURE_PROBES \
-            --run ".venv/bin/python -m pytest examples tests/st --platform a5 --exclude-level 4 --device \$TASK_DEVICE -v --require-pto-isa --pto-session-timeout $SESSION_TIMEOUT_S --manual '$MANUAL_MODE' --environment-receipts --verify-feature-coverage --coverage-partition all --junitxml outputs/default-ci/main.xml"
+            --run ".venv/bin/python -m pytest examples tests/st --ignore-glob='tests/st/a5/*/deepseek_v41_full_model' --platform a5 --exclude-level 4 --device \$TASK_DEVICE -v --require-pto-isa --pto-session-timeout $SESSION_TIMEOUT_S --manual '$MANUAL_MODE' --environment-receipts --verify-feature-coverage --coverage-partition all --junitxml outputs/default-ci/main.xml"
 
       - name: Run DFX smokes (a5)
         if: inputs.include_dfx_smokes

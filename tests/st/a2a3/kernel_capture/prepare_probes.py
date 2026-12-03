@@ -25,7 +25,7 @@ _CAPACITY_PROBES = ("capture_capacity", "capture_capacity_pressure")
 def _build_inputs(build, platform, probe, runtime):
     from tests.st.a2a3.kernel_capture import _capture_capacity, test_hbg_capture, test_kernel_capture  # noqa: PLC0415
 
-    if probe in _CAPACITY_PROBES:
+    if probe in (*_CAPACITY_PROBES, "tmr_program_packet"):
         return _capture_capacity.build_probe(build, platform, runtime, probe)
     if probe == "internal_streams":
         *command, _ = test_kernel_capture.build_capture_probe(build, platform)
@@ -45,7 +45,7 @@ def prepare(output, platform):
     inputs = {}
     for runtime, probes in (
         ("host_build_graph", (*_CAPACITY_PROBES, *_HBG_VARIANTS)),
-        ("tensormap_and_ringbuffer", (*_CAPACITY_PROBES, "internal_streams")),
+        ("tensormap_and_ringbuffer", (*_CAPACITY_PROBES, "internal_streams", "tmr_program_packet")),
     ):
         inputs[runtime] = {}
         for probe in probes:

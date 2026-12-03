@@ -444,6 +444,11 @@ def resolve_records(lines):  # noqa: PLR0912
             else {}
         ),
         **({"empty_pto_calls": kernel.empty_calls} if kernel.empty_calls and header["mode"] == "all" else {}),
+        **(
+            {k: _uint(header, k) for k in ("device_id", "gm_domain_id", "backing_device", "backing_inode")}
+            if "device_id" in header
+            else {}
+        ),
         "tile_detail": kernel.detail,
         "raw_record_counts": raw,
         "remote_bytes": remote_bytes,
@@ -460,9 +465,43 @@ def resolve_records(lines):  # noqa: PLR0912
     }
 
 
+def _verify_device_layouts(directory, devices):
+    streams = {device["device_id"]: device for device in devices}
+    for path in directory.rglob("wse_sram.json"):
+        layout = json.loads(path.read_text())
+        device = _uint(layout, "device_id")
+        if device not in streams:
+            raise ValueError(f"missing memory capture for Device {device} in {path}")
+        stream = streams[device]
+        gm = layout["global_memory"]
+        capacity = next((w["bytes"] for w in stream["windows"] if w["memory"] == "global"), 0)
+        if stream["gm_domain_id"] != gm["gm_domain_id"] or capacity != gm["bytes"]:
+            raise ValueError(f"captured GM domain or capacity differs from Device {device} layout")
+
+
 def convert(directory):
-    with (directory / RAW).open() as records:
-        capture = resolve_records(records)
+    children = sorted(directory.glob(RAW + ".*"))
+    raw = directory / RAW
+    if children:
+        if raw.exists():
+            raise ValueError("expected the chip processes of one local L3 Worker")
+        devices = []
+        for path in children:
+            with path.open() as records:
+                devices.append(resolve_records(records))
+        devices.sort(key=lambda d: d["device_id"])
+        if len({d["device_id"] for d in devices}) != len(devices):
+            raise ValueError("repeated Device ID in chip process captures")
+        _verify_device_layouts(directory, devices)
+        first = devices[0]
+        settings = ("capture_id", "mode", "tile_detail")
+        if any(d[key] != first[key] for d in devices for key in settings):
+            raise ValueError("chip process captures have different IDs or collection settings")
+        capture = {key: first[key] for key in settings}
+        capture["devices"] = devices
+    else:
+        with raw.open() as records:
+            capture = resolve_records(records)
     output = directory / RESOLVED
     stream = tempfile.NamedTemporaryFile("w", dir=directory, delete=False)
     temporary = Path(stream.name)
@@ -502,7 +541,7 @@ def main():
             parser.error("a workload command requires --client")
         args.directory.mkdir(parents=True, exist_ok=True)
         raw = (args.directory / RAW).resolve()
-        if raw.exists() or (args.directory / RESOLVED).exists():
+        if raw.exists() or any(args.directory.glob(RAW + ".*")) or (args.directory / RESOLVED).exists():
             parser.error("choose a fresh output directory for a new capture")
         capture_id = uuid.uuid4().hex
         options = [str(raw), args.mode or "all", capture_id, args.tile_detail or "semantic"]

@@ -32,7 +32,7 @@ inline __aicore__ void action_task(__gm__ int64_t *args) {
         delay(milliseconds);
         add(cell(control, Control::PREREQUISITE, instance), 1);
     } else if (action == Action::WARM) {
-        // Scalar cached reads are intentional; the later consumer does not invalidate payload itself.
+        // Warm the old cache lines before another core publishes the payload.
         int64_t sum = 0;
         for (int64_t execution = base; execution < base + waiters * blocks * 3; ++execution)
             for (int64_t i = 0; i < kPayloadWords; ++i)
@@ -89,9 +89,15 @@ inline __aicore__ void action_task(__gm__ int64_t *args) {
             for (int64_t local = 0; local < blocks * 3; ++local) {
                 if ((mask & (int64_t{1} << (local % 3))) == 0) continue;
                 const int64_t execution = base + local;
+                auto *source = payload + execution * kPayloadWords;
+#ifndef PTO_CPUSTUB_HPP
+                dcci(source, SINGLE_CACHE_LINE);
+                dcci(source + kPayloadWords / 2, SINGLE_CACHE_LINE);
+                dsb(DSB_DDR);
+#endif
+                const auto *received = reinterpret_cast<volatile __gm__ int32_t *>(source);
                 for (int64_t i = 0; i < kPayloadWords; ++i)
-                    result[execution * kPayloadWords + i] =
-                        reinterpret_cast<volatile __gm__ int32_t *>(payload)[execution * kPayloadWords + i] + 7;
+                    result[execution * kPayloadWords + i] = received[i] + 7;
                 flush(result + execution * kPayloadWords);
                 flush(result + execution * kPayloadWords + kPayloadWords / 2);
             }

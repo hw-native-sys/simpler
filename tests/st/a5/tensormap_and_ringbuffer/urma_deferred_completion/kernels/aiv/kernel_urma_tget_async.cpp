@@ -88,11 +88,10 @@ inline __aicore__ bool rendezvous(__gm__ DescriptorScratch *scratch, uint32_t la
 template <bool Put>
 inline __aicore__ bool submit_descriptor_transfer(
     AsyncCtx &ctx, __gm__ DescriptorScratch *scratch, uint32_t lane, const __gm__ CommWorkspace &urma, uint32_t peer,
-    simpler::urma::UrmaSession &session, __gm__ float *local, __gm__ float *remote, uint32_t elems, uint32_t repeats,
+    pto::comm::AsyncSession &session, __gm__ float *local, __gm__ float *remote, uint32_t elems, uint32_t repeats,
     bool native_wait
 ) {
     auto *workspace = reinterpret_cast<__gm__ uint8_t *>(urma.addr);
-    const auto *info = reinterpret_cast<__gm__ const pto::comm::urma::UrmaInfo *>(workspace);
     using Remote = std::conditional_t<Put, pto::comm::GatherDestination, pto::comm::ScatterSource>;
     using Local = std::conditional_t<Put, pto::comm::GatherSegment, pto::comm::ScatterSegment>;
     auto *range = reinterpret_cast<__gm__ Remote *>(scratch[lane].range);
@@ -112,26 +111,17 @@ inline __aicore__ bool submit_descriptor_transfer(
         dsb(DSB_DDR);
         if (native_wait && i == 1) {
             // Both siblings have registered A before either can enter native B.
-            const auto *bound = reinterpret_cast<__gm__ const pto::comm::urma::UrmaInfo *>(session.contextGm);
-            const auto stride = info->gatherRuntimeStride;
-            bool ok = bound->gatherRuntimeBase + static_cast<uint64_t>(get_block_idx()) * stride ==
-                      info->gatherRuntimeBase + static_cast<uint64_t>(ctx.urma_sender_id) * stride;
-            ok = ok && rendezvous(scratch, lane, Put ? 1 : 2);
-            if (ok) {
-                pto::comm::AsyncEvent event;
-                if constexpr (Put) {
-                    event = pto::comm::TPUT_ASYNC<pto::comm::DmaEngine::URMA>(range, 1, segment, 1, session);
-                } else {
-                    event = pto::comm::TGET_ASYNC<pto::comm::DmaEngine::URMA>(segment, 1, range, 1, session);
-                }
-                ok = !event.postFailed && event.Wait(session);
-                // Consecutive CQ sequence numbers on the single jetty establish that Wait(B) covered A.
-                ok = ok && event.urmaJettyBase == session.qpIdxBase &&
-                     event.urmaTargetCqe == ctx.completion_entries[before].expected_value + 1U;
+            if (!rendezvous(scratch, lane, Put ? 1 : 2)) return false;
+            pto::comm::AsyncEvent event;
+            if constexpr (Put) {
+                event = pto::comm::TPUT_ASYNC<pto::comm::DmaEngine::URMA>(range, 1, segment, 1, session);
+            } else {
+                event = pto::comm::TGET_ASYNC<pto::comm::DmaEngine::URMA>(segment, 1, range, 1, session);
             }
-            if (!ok) {
+            // Consecutive CQ sequence numbers on the single jetty establish that Wait(B) covered A.
+            if (event.postFailed || !event.Wait(session) || event.urmaJettyBase != session.qpIdxBase ||
+                event.urmaTargetCqe != ctx.completion_entries[before].expected_value + 1U)
                 return false;
-            }
             continue;
         }
         if constexpr (Put) {
@@ -145,10 +135,15 @@ inline __aicore__ bool submit_descriptor_transfer(
         }
     }
     uint32_t expected_row = 0;
-    const auto first_jetty = ctx.urma_sender_id * info->jettiesPerCore;
-    return ctx.completion_count != nullptr && *ctx.completion_count - before == repeats - (native_wait ? 1 : 0) &&
-           simpler::urma::queue_row_for(workspace, peer, first_jetty, expected_row) &&
-           (ctx.completion_entries[before].addr >> 32) == expected_row;
+    if (ctx.completion_count == nullptr || *ctx.completion_count - before != repeats - (native_wait ? 1 : 0) ||
+        !simpler::urma::queue_row_for(workspace, peer, session.qpIdxBase, expected_row))
+        return false;
+    for (uint32_t i = before; i < *ctx.completion_count; ++i) {
+        const auto &entry = ctx.completion_entries[i];
+        if ((entry.addr >> 32) != expected_row || entry.backend_cookie != reinterpret_cast<uint64_t>(workspace))
+            return false;
+    }
+    return true;
 }
 #endif
 
@@ -187,9 +182,9 @@ extern "C" __aicore__ __attribute__((always_inline)) void kernel_entry(__gm__ in
         const bool native_wait = args[6] >= 4;
         remote += offset;
         auto *output = tensor_data(out_tensor) + offset;
-        simpler::urma::UrmaSession session;
-        bool ok = !native_wait || (ranks == 3 ? simpler::urma::build_urma_session(ctx, urma, session) :
-                                                simpler::urma::build_urma_session(ctx, urma, session, peer));
+        pto::comm::AsyncSession session;
+        bool ok = ranks == 3 ? pto::comm::BuildAsyncSession<pto::comm::DmaEngine::URMA>(workspace, session) :
+                               pto::comm::BuildAsyncSession<pto::comm::DmaEngine::URMA>(workspace, peer, session);
         if (ok && ranks == 3) {
             const uint32_t half = lane_elems / 2;
             const uint32_t quarter = half / 2;

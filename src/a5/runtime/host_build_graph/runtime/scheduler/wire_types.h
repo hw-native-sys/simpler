@@ -31,10 +31,8 @@
 #include "common/lane_mask.h"
 #include "scheduler/ssbuf.h"
 #include "invocation_context.h"
+#include "scheduler/calendar_wire.h"
 #include "scheduler/scheduler_types.h"
-
-// Bootstrap marker shared between Host, AICPU and AICore.
-constexpr uint32_t SCHEDULER_RUNTIME_MODE_CALENDAR = 5;
 
 namespace simpler::percounter {
 
@@ -66,6 +64,7 @@ struct alignas(128) PercounterCounter {
     uint64_t function_addresses[PLATFORM_CORES_PER_BLOCKDIM];
     uint64_t arguments_address;
     uint64_t predicate_address;
+    CalendarArgumentPrefetch prefetch;
 };
 static_assert(sizeof(PercounterCounter) == 128);
 
@@ -194,7 +193,7 @@ struct alignas(128) PercounterControl {
     uint64_t graph_invocation_count;
     uint64_t graph_invocations_offset;
     uint64_t graph_prepare_offset;
-    uint64_t mix_signal_ready_offset;
+    uint64_t requires_mix_init;
     uint64_t counters_offset;
     uint64_t cluster_count;
     uint64_t aiv_per_cluster;
@@ -239,7 +238,7 @@ static_assert(
 );
 static_assert(
     offsetof(PercounterControl, lane_error) / 128 != offsetof(PercounterControl, async_registered) / 128,
-    "lane_error is read every task; it must not share a line with the counts lanes increment"
+    "the supervisor's error word must not share a line with the counts lanes increment"
 );
 static_assert(std::is_trivially_copyable_v<PercounterControl> && std::is_standard_layout_v<PercounterControl>);
 

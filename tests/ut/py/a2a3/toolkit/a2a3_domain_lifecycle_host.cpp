@@ -67,6 +67,12 @@ bool fabric_supported = true;
 int unsupported_attempts = 0;
 std::weak_ptr<PhysicalAllocation> unsupported_resource;
 bool fail_context_upload = false;
+const void *fail_device_read = nullptr;
+int device_free_calls = 0;
+int fail_device_free_call = -1;
+int device_alloc_calls = 0;
+int fail_device_alloc_call = -1;
+bool fail_device_memset = false;
 bool reject_explicit_access = false;
 int explicit_access_calls = 0;
 enum class PeerFailure { NONE, IMPORT, RESERVE, MAP };
@@ -121,14 +127,27 @@ extern "C" aclError aclrtHostMemMapCapabilities(uint32_t, aclrtHacType engine, a
     *capability = host_sdma_capability;
     return ACL_SUCCESS;
 }
-extern "C" aclError aclrtMalloc(void **out, size_t bytes, aclrtMemMallocPolicy) { return map_buffer(out, bytes); }
-extern "C" aclError aclrtFree(void *p) { return unmap_buffer(p); }
-extern "C" aclError aclrtMemcpy(void *out, size_t, const void *in, size_t bytes, aclrtMemcpyKind) {
+extern "C" aclError aclrtMalloc(void **out, size_t bytes, aclrtMemMallocPolicy) {
+    if (++device_alloc_calls == fail_device_alloc_call) return ACL_ERROR_FAILURE;
+    return map_buffer(out, bytes);
+}
+extern "C" aclError aclrtFree(void *p) {
+    ++device_free_calls;
+    const auto status = unmap_buffer(p);
+    return device_free_calls == fail_device_free_call ? ACL_ERROR_FAILURE : status;
+}
+extern "C" aclError aclrtMemcpy(void *out, size_t, const void *in, size_t bytes, aclrtMemcpyKind kind) {
     if (fail_context_upload && bytes == sizeof(CommContext)) return 1;
+    if (fail_device_read != nullptr && kind == ACL_MEMCPY_DEVICE_TO_HOST && in == fail_device_read)
+        return ACL_ERROR_FAILURE;
+#ifdef SIMPLER_ENABLE_PTO_RDMA_WORKSPACE
+    if (rdma_fixture::counter_addresses.count(reinterpret_cast<uint64_t>(in)) != 0) return ACL_ERROR_FAILURE;
+#endif
     std::memcpy(out, in, bytes);
     return ACL_SUCCESS;
 }
 extern "C" aclError aclrtMemset(void *out, size_t, int32_t value, size_t bytes) {
+    if (fail_device_memset) return ACL_ERROR_FAILURE;
     std::memset(out, value, bytes);
     return ACL_SUCCESS;
 }
@@ -280,7 +299,7 @@ static void test_host_registration_lifecycle(const std::string &scenario) {
     fail_host_reserve = scenario == "host_reserve_failure";
     const uint32_t mask = sdma ? comm_workspace_bit(CommWorkspaceKind::SDMA) : 0;
     // A2/A3 has no URMA engine, so any non-default engine configuration is rejected.
-    const CommWorkspaceConfig urma_config{2, 0};
+    const CommWorkspaceConfig urma_config{2, 0, COMM_CCU_MODE_SCHED, 1, 0, {}};
     assert(
         comm_alloc_host_domain_windows(
             h.get(), 2, ranks, h->nranks, 0, size, 0, name.c_str(), &ctx, &base, &mapped, &urma_config
@@ -531,7 +550,8 @@ int main(int argc, char **argv) {
     const uint32_t ranks[] = {0, 1};
     uint64_t ctx = 0, base = 0;
     size_t size = 0;
-    const int rc = comm_alloc_domain_windows(h, id, ranks, 2, 0, 4096, 0, &ctx, &base, &size);
+    const CommWorkspaceConfig config{1, 0, COMM_CCU_MODE_SCHED};
+    const int rc = comm_alloc_domain_windows(h, id, ranks, 2, 0, 4096, 0, &ctx, &base, &size, &config);
     if (scenario == "success") {
         assert(rc == 0 && ctx != 0 && base != 0 && size == 4096);
         const auto saved = mappings.size();

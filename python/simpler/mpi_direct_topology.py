@@ -6,19 +6,67 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""Validated static topology for the direct-MPI L4 control plane."""
+"""Validated static topology for direct-MPI Worker trees."""
 
 from __future__ import annotations
 
 import ipaddress
 import json
 import math
+from collections.abc import Sequence
 from dataclasses import asdict, dataclass, replace
 from itertools import count, groupby, islice
 from pathlib import Path
 from typing import Any
 
 from .remote_l3_limits import MAX_FRAME_BYTES
+
+
+def build_l3_mpi_topology(
+    controller_host: str,
+    local_devices: Sequence[int],
+    remote_groups: Sequence[tuple[str, Sequence[int]]],
+    *,
+    platform: str,
+    comm_profile: str,
+    runtime: str = "tensormap_and_ringbuffer",
+) -> dict[str, Any]:
+    """Build a static L3 MPI topology with card order preserved within each host."""
+    hosts = {controller_host}
+    placement = [(controller_host, device) for device in local_devices]
+    for host, devices in remote_groups:
+        if host in hosts:
+            raise ValueError(f"host {host!r} must be listed once, with local cards on the controller")
+        if not devices:
+            raise ValueError(f"remote host {host!r} requires at least one device")
+        hosts.add(host)
+        placement.extend((host, device) for device in devices)
+
+    if not placement:
+        raise ValueError("Direct MPI requires at least one L2 device")
+
+    return {
+        "controller_level": 3,
+        "controller_host": controller_host,
+        "controller_platform": platform,
+        "controller_runtime": runtime,
+        "controller_comm_profile": comm_profile,
+        "executor_ranks": [
+            {
+                "rank": worker_id + 1,
+                "parent_rank": 0,
+                "worker_id": worker_id,
+                "level": 2,
+                "host": host,
+                "platform": platform,
+                "runtime": runtime,
+                "comm_profile": comm_profile,
+                "device_ids": [device],
+                "global_device_ranks": [worker_id],
+            }
+            for worker_id, (host, device) in enumerate(placement)
+        ],
+    }
 
 
 def _positive_finite(value: Any, field: str) -> float:
@@ -50,11 +98,15 @@ class MpiDirectExecutorSpec:
     comm_profile: str
     global_device_ranks: tuple[int, ...]
     enable_sdma: bool = False
+    level: int = 3
+    parent_rank: int = 0
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> MpiDirectExecutorSpec:
         spec = cls(
             enable_sdma=data.get("enable_sdma", False),
+            level=int(data.get("level", 3)),
+            parent_rank=int(data.get("parent_rank", 0)),
             rank=int(data["rank"]),
             worker_id=int(data["worker_id"]),
             host=str(data["host"]),
@@ -71,6 +123,10 @@ class MpiDirectExecutorSpec:
             raise ValueError("executor rank must be positive; rank 0 is the controller")
         if spec.worker_id < 0:
             raise ValueError("executor worker_id must be non-negative")
+        if spec.level not in (2, 3) or spec.parent_rank < 0:
+            raise ValueError("executor must be an L2 or L3 with a non-negative parent rank")
+        if spec.level == 2 and (len(spec.device_ids) != 1 or spec.num_sub_workers):
+            raise ValueError("an MPI L2 executor must own one device and no children")
         if not spec.host or not spec.platform or not spec.runtime or not spec.comm_profile:
             raise ValueError("executor host, platform, runtime, and comm_profile must be non-empty")
         if spec.num_sub_workers < 0:
@@ -104,6 +160,10 @@ class MpiDirectTopology:
     max_pending_frame_bytes: int
     launcher_args: tuple[str, ...]
     health_timeout_s: float | None = None
+    controller_level: int = 4
+    controller_platform: str = ""
+    controller_runtime: str = "tensormap_and_ringbuffer"
+    controller_comm_profile: str = "sim"
 
     @property
     def effective_health_timeout_s(self) -> float:
@@ -125,8 +185,13 @@ class MpiDirectTopology:
             raise RuntimeError("executor table is not rank ordered")
         return spec
 
+    def children_of(self, rank: int) -> tuple[MpiDirectExecutorSpec, ...]:
+        return tuple(spec for spec in self.executors if spec.parent_rank == rank)
+
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> MpiDirectTopology:
+        if "controller_device_ids" in data:
+            raise ValueError("declare every L2 device in executor_ranks for a Direct MPI L3 controller")
         parsed = tuple(MpiDirectExecutorSpec.from_dict(item) for item in data.get("executor_ranks", ()))
         explicit = {rank for spec in parsed for rank in spec.global_device_ranks}
         available_ranks = (rank for rank in count() if rank not in explicit)
@@ -140,6 +205,10 @@ class MpiDirectTopology:
         topology = cls(
             controller_rank=int(data.get("controller_rank", 0)),
             controller_host=str(data.get("controller_host", "localhost")),
+            controller_level=int(data.get("controller_level", 4)),
+            controller_platform=str(data.get("controller_platform", "")),
+            controller_runtime=str(data.get("controller_runtime", "tensormap_and_ringbuffer")),
+            controller_comm_profile=str(data.get("controller_comm_profile", "sim")),
             executors=executors,
             startup_timeout_s=_positive_finite(data.get("startup_timeout_s", 60.0), "startup_timeout_s"),
             session_timeout_s=_positive_finite(data.get("session_timeout_s", 30.0), "session_timeout_s"),
@@ -180,8 +249,7 @@ class MpiDirectTopology:
             raise ValueError("topology hosts must be contiguous in rank order")
         if [spec.rank for spec in self.executors] != list(range(1, self.world_size)):
             raise ValueError("executor ranks must be dense and ordered from 1 to world_size-1")
-        if [spec.worker_id for spec in self.executors] != list(range(len(self.executors))):
-            raise ValueError("executor worker_ids must be dense and ordered from 0")
+        self._validate_worker_tree()
         all_global_ranks = [rank for spec in self.executors for rank in spec.global_device_ranks]
         if len(set(all_global_ranks)) != len(all_global_ranks):
             raise ValueError("global_device_ranks must be unique across all executors")
@@ -190,6 +258,20 @@ class MpiDirectTopology:
         health_timeout = _positive_finite(self.effective_health_timeout_s, "health_timeout_s")
         if self.heartbeat_interval_s >= health_timeout:
             raise ValueError("heartbeat_interval_s must be shorter than the effective health_timeout_s")
+
+    def _validate_worker_tree(self) -> None:
+        if self.controller_level not in (3, 4):
+            raise ValueError("direct MPI controller must be L3 or L4")
+        if [spec.worker_id for spec in self.executors] != list(range(len(self.executors))):
+            raise ValueError("executor worker_ids must be dense and ordered from 0")
+        if any(spec.level != self.controller_level - 1 or spec.parent_rank != 0 for spec in self.executors):
+            raise ValueError("only executors of a standalone L3 or L4 controller are supported")
+        if self.controller_level == 3:
+            if not self.controller_platform:
+                raise ValueError("an L3 controller requires controller_platform")
+            placements = [(spec.host, spec.device_ids[0]) for spec in self.executors]
+            if len(set(placements)) != len(placements):
+                raise ValueError("a device has multiple L2 owners")
 
     def runtime_manifest(self, session_id: int) -> dict[str, Any]:
         if int(session_id) == 0:

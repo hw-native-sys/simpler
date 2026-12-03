@@ -9,8 +9,7 @@ description: Review a GitHub PR, a fixed commit range, or commits on the current
 
 1. **Require an active persistent Goal before starting review work.** Follow
    [the Goal prerequisite](#goal-prerequisite) before collecting evidence or
-   inspecting the change. This applies to read-only reviews and every review
-   depth.
+   inspecting the change, including read-only reviews.
 2. **Preserve the requester's review intent.** Use their instructions and prior
    context to establish the scope and stopping conditions. A short invocation
    such as `review 3305` sets the target, invokes the full review workflow, and
@@ -26,6 +25,10 @@ description: Review a GitHub PR, a fixed commit range, or commits on the current
    satisfaction status and its evidence or verification limit. Give each
    unsatisfied item a concrete suggested change. State whether the review Goal
    was achieved and why. If work remains, name the open items and the blocker.
+5. **Deliver the complete [review report](references/review-report.md).** Explain
+   the background, actual changes, benefits, and costs for every verdict.
+   When publication is authorized, submit the same report as the GitHub Review
+   body and verify the stored text.
 
 **Code quality takes priority over completing the feature as proposed.**
 Verify functional correctness and judge how the design affects the next
@@ -81,6 +84,7 @@ Keep the Goal objective to the target identifier and the obligation to confirm
 that the review satisfies every applicable requirement of this skill. For
 example, use “Complete the review of PR #3305 and verify through self-audit that
 it satisfies every applicable requirement of the `review-pr` skill.”
+Include authorized publication in the completion conditions when requested.
 
 Maintain a working checkpoint with the agreed scope and stopping conditions,
 pinned base/head SHAs, changed call paths, feature requirements, quality
@@ -109,10 +113,7 @@ Before delivery recheck a PR's head. If it moved, reconcile the new diff and
 rerun affected checks, or label the result with the reviewed head and its limits.
 
 Use [change breakdown](references/repository-checks.md#change-breakdown) to
-classify churn and flag oversized PRs. Use a brief review for a single file with
-under about 50 changed lines and no concurrency, ABI, ownership, or security
-impact. Review deeply for over about 500 changed lines, three or more files,
-or any of those risk areas. Review depth scales the analysis and report.
+classify churn and flag the burden of reviewing and merging a large change.
 
 ## Inspect the change
 
@@ -134,11 +135,13 @@ Record material disagreements between sources. For example, if the user expects
 end-to-end retry and the PR only supplies a helper, preserve both scopes and
 explain the unmet behavior. If no coherent spec is available, record that limit.
 
-Describe the actual behavior from the diff and its callers, then compare it
-with the stated goal in both directions. Check for unmet requirements and
-extra behavior or obligations. Capture each in the [review checklist](#3-implementation-and-evidence).
-An independently observed quality improvement belongs in the quality
-assessment when it fits the agreed scope.
+Trace the changed behavior through callers at the baseline and reviewed head.
+Check functional and performance effects on the affected paths, including
+effects of changes labeled as refactors, configuration, or documentation.
+Compare the resulting behavior with the stated goal in both directions.
+Capture unmet requirements and extra behavior or obligations in the
+[review checklist](references/review-report.md#implementation-and-evidence).
+Record independently observed quality improvements within the agreed scope.
 
 ### Inspect the code and callers
 
@@ -148,8 +151,8 @@ coupling, reuse, performance and resources, data and ABI, concurrency and
 lifetime, failure paths, tests, and documentation. Also assess simplicity,
 naming, compatibility and change scope, and operability.
 For each, compare the before and after, cite the evidence, and state the
-benefit, cost, or lack of material change. Assess the actual effects of docs
-and config changes too. Give a reason for each dimension that is inapplicable.
+benefit, cost, or lack of material change. Give a reason for each dimension
+that is inapplicable.
 
 Apply the guide's checks for **security and privacy, build and dependency
 integrity, rollout and data migration, numerical correctness, and
@@ -175,11 +178,11 @@ ownership, identify who publishes and observes each state, the happens-before
 relations, and when reuse and release are allowed. Tie a race or resource finding
 to a specific interleaving or allocation and cleanup path.
 
-For a deep review, describe the mechanism in the report. Cover the central
-types and state transitions, concurrency and ownership, cross-boundary
-contracts, extension points, and realistic alternatives. Explain the costs
-and benefits with the same example used for the baseline. For a large diff,
-include a practical commit or subsystem review order.
+Describe the mechanism in the report. Cover relevant types, state transitions,
+concurrency and ownership, cross-boundary contracts, extension points, and
+realistic alternatives. Explain the costs and benefits with the same example
+used for the baseline. Include a practical review order when readers need one
+to follow changes across commits or subsystems.
 
 Apply the checks that match the change:
 
@@ -228,111 +231,43 @@ skill and its required references. Use the findings and checkpoint as evidence.
   baseline comparison and each material conclusion use that evidence.
 - Verify the changed lines behind each finding, its concrete effect, and its
   severity. Apply the same check to findings from any independent reviewer.
-- Check that every item has a visible [status](#3-implementation-and-evidence),
-  that each status follows from the evidence, and that each **Unsatisfied** row
-  gives a concrete suggested change. State the open judgment for each evidence
-  or inspection limit.
+- Audit the draft's [background, actual changes, and trade-offs](references/review-report.md#background-and-goal):
+  - The background identifies the baseline entry point, input, behavior, and
+    concrete problem. A case connects them to an acceptance criterion.
+  - Each material change names its location, affected caller or entry point,
+    trigger, before-and-after sequence, and observable effect. Check that
+    details that affect correctness or the verdict have a separate item or
+    bold label, including applicable interfaces, state, lifetime, and errors.
+  - Benefits and costs use the same case and identify who gains or pays and
+    when. Check the pinned evidence, distinguish observed, author-reported,
+    and inferred effects, and name verification gaps that affect the verdict.
+
+  Fill in sections that only contain headings or generalities and restore
+  any omitted detail that could change the verdict before delivery. For
+  example, “adds publishing and readback” needs the creation request fields,
+  where the reviewed SHA is used, and when each check runs. Confirm the
+  draft includes every substantiated finding.
+- Check that every item has a visible
+  [status](references/review-report.md#implementation-and-evidence), that each
+  status follows from the evidence, and that each **Unsatisfied** row gives a
+  concrete suggested change. State the open judgment for each evidence or
+  inspection limit.
 
 Investigate every gap that available evidence can close, update the conclusion,
 and repeat the self-audit before delivery. Finding a blocker settles the
-recommendation under the [merge rules](#5-merge-recommendation). Finish the
-remaining in-scope review and report all substantiated findings together.
-
-Mark the Goal complete only after the final self-audit confirms all applicable
-review requirements are satisfied, the report accounts for every review item,
-and the verdict follows from the evidence.
-If a blocker leaves any required work unresolved, report the confirmed findings,
-the review items still open, and that the Goal was not achieved.
+recommendation under the [merge rules](references/review-report.md#merge-recommendation).
+Finish the remaining in-scope review and report all substantiated findings
+together.
 
 ## Deliver the review
 
-For a full review, use §§0–5 below. A brief review may condense the background
-and solution. Include the review checklist, Goal outcome, review limits, and
-applicable appendices at either depth.
+Give the requester the complete [review report](references/review-report.md).
+When requested and authorized, follow the
+[publication and verification steps](references/review-report.md#publish-an-authorized-review).
+Mark the Goal complete when the final self-audit passes, the report accounts
+for every review item, and any requested publication is verified.
 
-### 0. Summary
-
-Lead with the verdict and the quality findings or trade-offs driving it.
-Name the reviewed base/head and summarize coverage of **Quality**, **Spec**,
-and **Standards**, with the material evidence limits.
 State **Review Goal achieved** or **Review Goal not achieved** and give the
 reason. A fully substantiated **Request changes** verdict can satisfy the
-review Goal. Report the change's acceptance criteria in the checklist.
-
-### 1. Background and problem
-
-Explain the baseline, concrete pain, intended outcome, and disagreements
-between requirement sources. Include the triggering input, use case, or
-maintenance example.
-
-### 2. Solution and rationale
-
-Explain the mechanism and why it addresses the example. Include relevant
-alternatives, responsibilities, invariants, and the observed or expected
-benefits and costs. Keep the design brief proportional to the review depth.
-
-### 3. Implementation and evidence
-
-Use Markdown tables under **Quality**, **Spec**, and **Standards** with the
-columns **Item**, **Status**, **Evidence or verification limit**, and
-**Suggested change**. Give each quality dimension, acceptance criterion, and
-repository check its own row, including items with no findings. State the
-status in words in every row. Use the requester's language for column headings
-and status labels.
-
-| Status | Meaning |
-| ------ | ------- |
-| **Satisfied** | Evidence establishes that the criterion is met within the reviewed scope. |
-| **Partially satisfied** | Evidence establishes part of the criterion. Name the parts that still need verification. |
-| **Unsatisfied** | Evidence establishes a defect or a required condition that the change fails to meet. |
-| **Not verified** | Available evidence is insufficient to judge the criterion. Name the missing evidence and mark any source or behavior that could not be inspected as **Not reviewed** in the evidence column. |
-| **Not applicable** | The criterion does not apply to the reviewed change. Give the reason. |
-
-For each row, cite the source and revision of the evidence or name what is
-missing. Identify source inspection, actual CI execution, independent
-verification, or author-reported results as applicable. Explain the material
-impact and the relevant difference from the baseline. For each **Unsatisfied**
-row, give at least one actionable change and the behavior or condition it
-should restore. Link to the detailed finding when more context is needed.
-
-### 4. Findings and risks
-
-Include uncovered cases, introduced risks or costs, and worthwhile follow-ups.
-Order findings by severity. For Must-fix and Should-fix give a `file:line`,
-the evidence level, the triggering case or affected contract, and the impact.
-Tie each finding to behavior introduced or worsened by the reviewed diff.
-
-- **Must-fix** includes confirmed defects, security or hard-contract
-  violations, unresolved requirement gaps, and demonstrated budget breaches.
-  Show the failing condition, interleaving, violated rule, or measured breach.
-- **Should-fix** includes material test and doc gaps, avoidable coupling or
-  duplication with a concrete cost, and missing evidence for important claims.
-- **Consider** includes optional improvements and hypotheses with a named
-  verification gap.
-
-### 5. Merge recommendation
-
-Explain how the evidence and trade-offs justify the verdict.
-
-- **Approve** when the change meets the goals and contracts and the residual
-  costs and risks are acceptable. List applicable follow-ups.
-- **Request changes** for any confirmed Must-fix, unexplained scope mismatch,
-  or unresolved missing requirement. The first confirmed Must-fix settles the
-  recommendation. Continue through the full review scope, close gaps from the
-  [self-audit](#review-self-audit), and report all substantiated findings in one review.
-- **Needs discussion** when the method can work and a contested design choice,
-  deliberate scope reduction, or extra obligation needs agreement.
-
-### Review limits and appendices
-
-- **Review limits:** State the scope and pinned revisions, material coverage
-  or validation limits, and any opted-in reviewer or verification that could
-  not run. Distinguish a partial review from a completed review with known
-  evidence limits.
-- **A. Change breakdown:** Show the categories, totals, and applicable
-  size warnings from the [change breakdown instructions](references/repository-checks.md#change-breakdown).
-- **B. PTO-ISA pin:** Record the result specified by the
-  [pin check](references/repository-checks.md#pto-isa-pin).
-- **C. Independent reviewers:** When requested, record what ran or was skipped
-  and which findings were confirmed or dropped. Follow the
-  [synthesis instructions](references/independent-review.md#synthesize-the-results).
+review Goal. If work remains, give the confirmed findings and name the open
+items and the blocker.

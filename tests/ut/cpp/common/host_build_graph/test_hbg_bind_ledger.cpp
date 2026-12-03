@@ -612,7 +612,7 @@ int fake_acquire_sm_mirror(void *, uint32_t, size_t bytes, size_t alignment, voi
     *out = reinterpret_cast<void *>((raw + alignment - 1) & ~static_cast<uintptr_t>(alignment - 1));
     return 0;
 }
-int fake_acquire_run_image_staging(void *, uint32_t, size_t bytes, size_t alignment, void **out) {
+int fake_acquire_run_image_staging(void *, uint32_t, size_t bytes, size_t alignment, void **out, size_t) {
     // Grow-only and never re-seated once large enough, so an address handed to one
     // bind stays valid — the property the publication depends on.
     if (g_fake->image_staging.size() < bytes + alignment) g_fake->image_staging.assign(bytes + alignment, 0);
@@ -2912,7 +2912,7 @@ TEST_F(HbgBindLedgerTest, LaunchStagingOwnsPrerequisitesAndImageWithoutPrepareDe
     } staging;
     HostApiOps ops = fake_ops();
     const bool a5 = std::strcmp(get_platform(), "a5sim") == 0;
-    ops.launch_owns_execution_image = a5;
+    ops.launch_owns_execution_image = true;
     ops.stage_launch_metadata = [](void *ctx, uint32_t slot, const HostMetadataRegion *regions, size_t count) {
         EXPECT_EQ(slot, 0u);
         auto &state = *static_cast<Staging *>(ctx);
@@ -2948,9 +2948,24 @@ TEST_F(HbgBindLedgerTest, LaunchStagingOwnsPrerequisitesAndImageWithoutPrepareDe
         const auto *image_source = static_cast<const uint8_t *>(pending.source);
         const std::vector<uint8_t> image(image_source, image_source + pending.bytes);
         const size_t target_bytes = std::min(pending.bytes, pending.mutable_prefix_bytes);
-        ASSERT_EQ(target_bytes, pending.bytes);
-        EXPECT_TRUE(pending.image_references.empty());
-        if (a5) EXPECT_EQ(fake_.requested_arena_bytes, target_bytes);
+        if (a5) {
+            ASSERT_EQ(target_bytes, pending.bytes);
+            EXPECT_TRUE(pending.image_references.empty());
+            EXPECT_EQ(fake_.requested_arena_bytes, target_bytes);
+        } else {
+            ASSERT_LT(target_bytes, pending.bytes);
+            ASSERT_EQ(pending.image_references.size(), 1u);
+            const auto sm = reinterpret_cast<uintptr_t>(runtime.get_gm_sm_ptr());
+            const auto prefix = sm - reinterpret_cast<uintptr_t>(image_target);
+            EXPECT_EQ(target_bytes, prefix + sizeof(SharedMemoryHeader));
+            const auto &reference = pending.image_references.front();
+            EXPECT_EQ(
+                reference.device_field_address,
+                sm + offsetof(SharedMemoryHeader, tasks) + offsetof(SharedMemoryTaskHeader, initial_storage)
+            );
+            EXPECT_EQ(reference.image_offset, prefix + sizeof(SharedMemoryHeader));
+            EXPECT_LT(reference.image_offset, pending.bytes);
+        }
         expected.push_back({image_target, image, true, target_bytes});
         std::memset(image_target, 0xa5, target_bytes);
         const int copies = fake_.copy_count;

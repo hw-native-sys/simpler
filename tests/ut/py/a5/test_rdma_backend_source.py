@@ -43,12 +43,12 @@ def test_rdma_kernel_backend_exposes_deferred_adapter_contract() -> None:
     assert "TGET_ASYNC<pto::comm::DmaEngine::RDMA>" in backend
     assert "TPUT_ASYNC<pto::comm::DmaEngine::RDMA>" in backend
     assert "register_rdma_async_event" in backend
-    assert "COMPLETION_ENGINE_ROCE" in backend
-    assert "COMPLETION_TYPE_RDMA_EVENT_HANDLE" in backend
-    assert "event.handle," in backend
-    assert "COMPLETION_ENGINE_ROCE," in backend
-    assert "COMPLETION_TYPE_RDMA_EVENT_HANDLE," in backend
-    assert "reinterpret_cast<uint64_t>(workspace)" in backend
+    assert "rdma::event_token(event.handle, reinterpret_cast<uint64_t>(workspace))" in backend
+    token_source = (REPO_ROOT / "src/common/platform_comm/async/backends/rdma/completion.h").read_text(encoding="utf-8")
+    type_source = (REPO_ROOT / "src/common/platform_comm/async/types.h").read_text(encoding="utf-8")
+    assert "make_token(Backend::RDMA, CompletionType::RDMA_EVENT_HANDLE, event_handle, 0, workspace)" in token_source
+    assert "case Backend::RDMA:" in type_source
+    assert "return 1;" in type_source.split("case Backend::RDMA:", 1)[1].split("case ", 1)[0]
 
 
 def test_rdma_kernel_backend_uses_peer_mr_base_not_windows_in() -> None:
@@ -66,9 +66,8 @@ def test_rdma_completion_type_is_registered_in_async_wait() -> None:
 
     assert "#define COMPLETION_TYPE_RDMA_EVENT_HANDLE 3" in type_source
     assert "backend/rdma/rdma_completion_scheduler.h" in wait_source
-    assert "rdma_event_handle_poll_op" in wait_source
-    assert "rdma_event_handle_retire_op" in wait_source
-    assert "COMPLETION_TYPE_RDMA_EVENT_HANDLE = 3" in wait_source
+    assert "case COMPLETION_TYPE_RDMA_EVENT_HANDLE:" in wait_source
+    assert "pto2::rdma_backend::retire_rdma_event_handle(addr, backend_cookie)" in wait_source
 
 
 def test_a5_host_cmake_keeps_optional_rdma_provider() -> None:
@@ -113,17 +112,6 @@ def test_a5_comm_hccl_uses_mr1374_rdma_host_api_shape() -> None:
     assert "RdmaBackend::HNS_1825" not in source
 
 
-def test_kernel_compiler_forwards_rdma_workspace_macros_to_incore_builds() -> None:
-    source = KERNEL_COMPILER.read_text(encoding="utf-8")
-
-    assert '"SIMPLER_ENABLE_PTO_RDMA_WORKSPACE"' in source
-    assert '"-DPTO_RDMA_SUPPORTED"' in source
-    assert '"-DPTO_RDMA_BACKEND_HNS_1825_SUPPORTED"' in source
-    assert "cmd += self._incore_feature_defines()" in source
-    assert "_pto_isa_include_dirs" in source
-    assert '"pkg_inc"' in source
-
-
 def test_kernel_compiler_adds_ascend_device_headers_for_rdma_backend_headers() -> None:
     source = KERNEL_COMPILER.read_text(encoding="utf-8")
 
@@ -153,7 +141,9 @@ def test_rdma_scheduler_abi_matches_mr1374_workspace_and_hns1825_contexts() -> N
     assert "1u << cq_ctx.cqe" not in source
     assert "db_sw_addr" in source
     assert "is_hns1825_cqe_owner_ready" in source
-    assert "const uint32_t cq_ring = cq_ctx.depth;" in source
+    assert "cur_tail & (cq_ctx.depth - 1)" in source
+    poll_source = (REPO_ROOT / "src/common/platform_comm/async/backends/rdma/completion.h").read_text(encoding="utf-8")
+    assert "next_tail & (cq_depth - 1)" in poll_source
     assert "kHns1825CqeMaxGenNum" not in source
     assert "owner_id_qpn" in source
     assert "op_sr_wqebb" in source

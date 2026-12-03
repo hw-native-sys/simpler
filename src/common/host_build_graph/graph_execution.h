@@ -177,7 +177,7 @@ static_assert(
     "the sub-task array's alignment must subsume the execution header's"
 );
 
-// The outer GRAPH task's heap tail occupies
+// Each outer GRAPH task's private execution storage occupies
 // [GraphExecution][ChipTaskStorage x task_count][simpler::hbg::Tensor x tensor_arg_count]
 // [argument words][int32_t x (task_count + 1)][uint16_t x edge_count]
 // [std::atomic<ChipTaskState> x task_count].

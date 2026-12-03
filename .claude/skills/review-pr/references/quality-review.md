@@ -24,14 +24,17 @@ effects found during review. Existing issues matter only when the PR introduces
 or worsens them, or its stated goal requires addressing them.
 
 Use one evidence chain: **baseline pain → design change → quality effect →
-benefit/cost → evidence**. Feed these results into the solution explanation and
-combined assessment in report §§2–3, and weigh the trade-offs in §5. Shared
-evidence can support several dimensions without counting one gain repeatedly.
+benefit/cost → evidence**. Feed these results into the
+[report's benefits and costs](review-report.md#benefits-and-costs) and the
+review checklist, and weigh the trade-offs in the merge recommendation.
+Shared evidence can support several dimensions without counting one gain
+repeatedly.
 
 For a concern, connect **changed code → criterion → concrete impact → suggested
 action**. Distinguish repository requirements from design trade-offs and personal
 preferences. Do not force a rewrite or speculative abstraction just to satisfy a
-checklist. Route conclusions and findings into report §§2–4 as SKILL.md specifies.
+checklist. Include each substantiated finding in the
+[report's findings and risks](review-report.md#findings-and-risks).
 
 ### When an extension spreads a rule
 

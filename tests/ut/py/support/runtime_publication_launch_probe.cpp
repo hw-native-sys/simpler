@@ -19,6 +19,27 @@
 #include "device_runner.h"
 #include "common/support/native_run_execution_peer.h"
 
+// Model a real external metadata copy in transport/fault tests; the control
+// descriptor itself is delivered by RTS and never DMA'd.
+static int
+prepare_test_packet(KernelArgsHelper &helper, Runtime &runtime, MemoryAllocator &allocator, SlotPersistentArgs &slot) {
+    static uint64_t metadata_target;
+    const uint64_t value = 17;
+    if (slot.staged_launch_metadata.size() == 0 && !slot.staged_launch_metadata.has_execution_image()) {
+        const HostMetadataRegion region{&metadata_target, &value, sizeof(value)};
+        const int rc = slot.staged_launch_metadata.prepare(&region, 1);
+        if (rc != 0) return rc;
+    }
+    if (runtime.get_active_callable_id() < 0) runtime.set_active_callable_id(0);
+    if (helper.args.run_result_epoch == 0) helper.args.run_result_epoch = 1;
+    const int rc = helper.prepare_runtime_args(runtime, allocator, slot);
+    if (rc != 0) return rc;
+    const auto plan = runtime_launch_entry_args_plan(runtime);
+    return plan.supported ?
+               helper.prepare_entry_args({runtime.get_active_callable_id(), 1, plan.tensor_count, plan.scalar_count}) :
+               0;
+}
+
 // These process-local RTS symbols interpose the library calls. No device is
 // initialized; entering stream/event setup is observable and fails closed.
 static int device_ops = 0;
@@ -70,18 +91,18 @@ int main() {
     for (int arm = 0; arm != 4; ++arm) {
         auto prepared = std::make_unique<DeviceRunnerBase::PreparedExecution>(id, runtime, CallConfig{}, 0);
         if (arm) {
-            assert(prepared->kernel_args.prepare_runtime_args(runtime, allocator, slot) == 0);
+            assert(prepare_test_packet(prepared->kernel_args, runtime, allocator, slot) == 0);
             if (arm == 1) prepared->kernel_args.release_run_view();
             if (arm == 2) {
                 copy_error = -91;
                 LaunchProgressSink sink;
-                assert(prepared->kernel_args.publish_runtime_args(false, &stream_token, sink) == -91);
+                assert(prepared->kernel_args.publish_runtime_args(&stream_token, sink) == -91);
                 assert(sink.submitted());
                 copy_error = 0;
             }
             if (arm == 3) {
                 LaunchProgressSink sink;
-                assert(prepared->kernel_args.publish_runtime_args(false, &stream_token, sink) == 0);
+                assert(prepared->kernel_args.publish_runtime_args(&stream_token, sink) == 0);
                 assert(sink.submitted());
                 prepared->kernel_args.release_run_view();
             }

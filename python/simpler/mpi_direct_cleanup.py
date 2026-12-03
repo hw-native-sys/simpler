@@ -12,9 +12,11 @@ from __future__ import annotations
 
 import contextlib
 import json
+import select
 import socket
 import threading
 import time
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, replace
 
 from .mpi_direct_protocol import _gate_recv, _gate_send
@@ -86,9 +88,9 @@ class MpiDirectCleanupLedger:
     """Missing ranks and incomplete closes retain UNKNOWN; exit is never self-reported."""
 
     def __init__(self, topology: MpiDirectTopology, job_id: str, session_id: int) -> None:
-        self._reports = {0: MpiDirectCleanupReport(job_id, session_id, 0, None, "L4")}
+        self._reports = {0: MpiDirectCleanupReport(job_id, session_id, 0, None, f"L{topology.controller_level}")}
         self._reports.update(
-            (spec.rank, MpiDirectCleanupReport(job_id, session_id, spec.rank, spec.worker_id, "L3"))
+            (spec.rank, MpiDirectCleanupReport(job_id, session_id, spec.rank, spec.worker_id, f"L{spec.level}"))
             for spec in topology.executors
         )
         self._lock = threading.Lock()
@@ -96,6 +98,19 @@ class MpiDirectCleanupLedger:
     def snapshot(self) -> dict[int, MpiDirectCleanupReport]:
         with self._lock:
             return dict(self._reports)
+
+    def matches_rank(self, identity: object) -> bool:
+        if not isinstance(identity, dict) or set(identity) != {"job_id", "session_id", "rank"}:
+            return False
+        rank = identity["rank"]
+        with self._lock:
+            report = self._reports.get(rank) if type(rank) is int else None
+            return (
+                report is not None
+                and type(identity["session_id"]) is int
+                and identity["session_id"] == report.session_id
+                and identity["job_id"] == report.job_id
+            )
 
     def accept(self, payload: object) -> bool:
         report = _decode_cleanup_report(payload)
@@ -115,7 +130,7 @@ class MpiDirectCleanupLedger:
 
 
 class _CleanupReceiver:
-    def __init__(self, host: str, token: str, ledger: MpiDirectCleanupLedger) -> None:
+    def __init__(self, host: str, token: str, ledger: MpiDirectCleanupLedger, coordinate_failure: bool = False) -> None:
         self._token, self._ledger = token, ledger
         self._listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
         try:
@@ -127,6 +142,11 @@ class _CleanupReceiver:
             raise
         self.port = int(self._listener.getsockname()[1])
         self._stop = threading.Event()
+        self._coordinate_failure = coordinate_failure
+        self._failure: str | None = None
+        self._failure_lock = threading.Lock()
+        self._failure_pending = threading.Event()
+        self._watches: dict[int, socket.socket] = {}
         self._thread = threading.Thread(target=self._run, name="simpler-mpi-cleanup", daemon=True)
 
     def __enter__(self):
@@ -138,28 +158,81 @@ class _CleanupReceiver:
         self._thread.join(REPORT_TIMEOUT_S + 0.5)
         self._listener.close()
 
+    def wait_for_failure(self, timeout_s: float) -> bool:
+        return self._failure_pending.wait(timeout_s)
+
+    def request_failure(self, error: str) -> None:
+        with self._failure_lock:
+            if self._failure is None:
+                self._failure = error
+                self._failure_pending.set()
+
+    @property
+    def failure(self) -> str | None:
+        return self._failure
+
+    def _notify(self, peer: socket.socket) -> None:
+        with peer, contextlib.suppress(OSError):
+            peer.settimeout(REPORT_TIMEOUT_S)
+            _gate_send(peer, {"failure": self._failure})
+
+    def _handle_message(self, peer: socket.socket, deadline: float) -> bool:
+        message = _gate_recv(peer, deadline)
+        if message.get("token") != self._token:
+            return False
+        peer.settimeout(max(0.001, deadline - time.monotonic()))
+        if "report" in message:
+            self._ledger.accept(message["report"])
+            _gate_send(peer, {"accepted": True})
+            return False
+        if not self._coordinate_failure:
+            return False
+        identity = message.get("identity")
+        if not isinstance(identity, dict) or not self._ledger.matches_rank(identity):
+            return False
+        if "watch" in message and message["watch"] is True:
+            rank = identity["rank"]
+            if rank in self._watches:
+                return False
+            _gate_send(peer, {"accepted": True})
+            if self._failure is not None:
+                self._notify(peer)
+                return False
+            self._watches[rank] = peer
+            return True
+        error = message.get("failure")
+        if isinstance(error, str) and 0 < len(error.encode("utf-8")) <= MAX_FAILURE_BYTES:
+            self.request_failure(error)
+            _gate_send(peer, {"accepted": True})
+        return False
+
     def _run(self) -> None:
-        while not self._stop.is_set():
-            try:
-                peer, _address = self._listener.accept()
-            except socket.timeout:
-                continue
-            except OSError:
-                if self._stop.is_set() or self._listener.fileno() == -1:
-                    return
-                self._stop.wait(0.01)
-                continue
-            with peer:
+        try:
+            while not self._stop.is_set():
+                if self._failure is not None and self._watches:
+                    watches, self._watches = self._watches, {}
+                    for peer in watches.values():
+                        self._notify(peer)
                 try:
-                    deadline = time.monotonic() + REPORT_TIMEOUT_S
-                    message = _gate_recv(peer, deadline)
-                    if message.get("token") != self._token:
-                        continue
-                    self._ledger.accept(message["report"])
-                    peer.settimeout(max(0.001, deadline - time.monotonic()))
-                    _gate_send(peer, {"accepted": True})
-                except (OSError, ValueError, TypeError, KeyError, RecursionError):
+                    peer, _address = self._listener.accept()
+                except socket.timeout:
                     continue
+                except OSError:
+                    if self._stop.is_set() or self._listener.fileno() == -1:
+                        return
+                    self._stop.wait(0.01)
+                    continue
+                retained = False
+                try:
+                    retained = self._handle_message(peer, time.monotonic() + REPORT_TIMEOUT_S)
+                except (OSError, ValueError, TypeError, KeyError, RecursionError):
+                    pass
+                finally:
+                    if not retained:
+                        peer.close()
+        finally:
+            for peer in self._watches.values():
+                peer.close()
 
 
 class _RankCleanupReporter:
@@ -174,16 +247,22 @@ class _RankCleanupReporter:
         self._command = "not_observed"
 
     def _send(self, report: MpiDirectCleanupReport) -> bool:
+        return self._request({"report": report.to_dict()})
+
+    def _connect(self, peer: socket.socket, message: dict[str, object]) -> bool:
         if self._address is None:
             return False
         deadline = time.monotonic() + REPORT_TIMEOUT_S
+        peer.settimeout(REPORT_TIMEOUT_S)
+        peer.connect((self._address, self._port))
+        peer.settimeout(max(0.001, deadline - time.monotonic()))
+        _gate_send(peer, {"token": self._token, **message})
+        return _gate_recv(peer, deadline).get("accepted") is True
+
+    def _request(self, message: dict[str, object]) -> bool:
         try:
             with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as peer:
-                peer.settimeout(REPORT_TIMEOUT_S)
-                peer.connect((self._address, self._port))
-                peer.settimeout(max(0.001, deadline - time.monotonic()))
-                _gate_send(peer, {"token": self._token, "report": report.to_dict()})
-                return _gate_recv(peer, deadline).get("accepted") is True
+                return self._connect(peer, message)
         except (OSError, ValueError, ConnectionError):
             return False
 
@@ -201,6 +280,59 @@ class _RankCleanupReporter:
                 failures=tuple(failures[:MAX_FAILURES]),
             )
         )
+
+
+class _RankFailureDrain:
+    """Receive a job failure independently of MPI, including while the rank is blocked."""
+
+    def __init__(self, reporter: _RankCleanupReporter) -> None:
+        self._reporter = reporter
+        identity = reporter._identity  # noqa: SLF001 -- same authenticated cleanup channel
+        self._identity = {"job_id": identity.job_id, "session_id": identity.session_id, "rank": identity.rank}
+        self._peer: socket.socket | None = None
+        self._thread = threading.Thread(target=self._watch, name="simpler-mpi-failure", daemon=True)
+        self.requested = threading.Event()
+        self._on_failure: Callable[[], None] | None = None
+
+    def notify_progress_on_failure(self, callback: Callable[[], None]) -> None:
+        self._on_failure = callback
+        if self.requested.is_set():
+            callback()
+
+    def _signal_failure(self) -> None:
+        self.requested.set()
+        if self._on_failure is not None:
+            self._on_failure()
+
+    def start(self) -> None:
+        self._peer = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self._thread.start()
+
+    def _watch(self) -> None:
+        peer = self._peer
+        assert peer is not None
+        try:
+            if self._reporter._connect(peer, {"identity": self._identity, "watch": True}):  # noqa: SLF001
+                select.select([peer], [], [])
+                message = _gate_recv(peer, time.monotonic() + REPORT_TIMEOUT_S)
+                if isinstance(message.get("failure"), str):
+                    self._signal_failure()
+        except (OSError, ValueError):
+            pass
+
+    def request(self, error: BaseException) -> None:
+        if self._reporter._request(  # noqa: SLF001 -- same authenticated cleanup channel
+            {"identity": self._identity, "failure": cleanup_failure("L2 command loop", error)}
+        ):
+            self._signal_failure()
+
+    def close(self) -> None:
+        if self._peer is None:
+            return
+        with contextlib.suppress(OSError):
+            self._peer.shutdown(socket.SHUT_RDWR)
+        self._peer.close()
+        self._thread.join(REPORT_TIMEOUT_S)
 
 
 def _print_cleanup_reports(ledger: MpiDirectCleanupLedger) -> None:

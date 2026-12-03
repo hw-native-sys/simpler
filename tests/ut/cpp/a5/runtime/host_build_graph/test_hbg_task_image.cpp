@@ -17,6 +17,7 @@
 #include <memory>
 
 #include "image_pack.h"
+#include "scheduler/argument_metadata.h"
 #include "task_image_status.h"
 
 namespace {
@@ -131,11 +132,13 @@ TEST_F(CalendarTaskImage, ScalarsAndKernelArgumentsUseTheSameStorage) {
     auto *tensors = reinterpret_cast<simpler::hbg::Tensor *>(source() + from.tensor_pool);
     auto *scalars = reinterpret_cast<uint64_t *>(source() + from.scalar_pool);
     auto &first = *new (&handle.header->tasks.task_storage[0]) ChipTaskStorage{};
-    auto &empty = *new (&handle.header->tasks.task_storage[1]) ChipTaskStorage{};
+    auto &scalar_only = *new (&handle.header->tasks.task_storage[1]) ChipTaskStorage{};
     first.payload.tensor_count = 2;
     first.payload.scalar_count = 3;
     first.payload.bind_regions(tensors, scalars, nullptr);
-    empty.payload.bind_regions(nullptr, nullptr, nullptr);
+    scalar_only.payload.scalar_count = 1;
+    scalar_only.payload.bind_regions(nullptr, scalars + 8, nullptr);
+    scalars[8] = 93;
     scalars[0] = 17;
     scalars[1] = UINT64_MAX;
     scalars[2] = 0x123456789abcdef0ULL;
@@ -147,7 +150,7 @@ TEST_F(CalendarTaskImage, ScalarsAndKernelArgumentsUseTheSameStorage) {
             AddressSpace::DEVICE
         );
     }
-    const sm_layout::BindUsage usage{2, 0, 2, 8};
+    const sm_layout::BindUsage usage{2, 0, 2, 16};
     const auto layout = task_image::layout(source(), capacity, usage);
     auto packed = image(layout.end);
     constexpr uint64_t device_base = 0x10000000;
@@ -169,6 +172,30 @@ TEST_F(CalendarTaskImage, ScalarsAndKernelArgumentsUseTheSameStorage) {
     EXPECT_EQ(payload.scalar_data()[0], 93U);
     EXPECT_EQ(task_image::payload(packed.get(), layout, 1).scalar_data(), args[1].args);
     EXPECT_EQ(layout.end, layout.scalar_pool + 2 * sizeof(DispatchPayload));
+
+    constexpr uint64_t kernels[PLATFORM_CORES_PER_BLOCKDIM]{7, 0, 0};
+    for (uint32_t i = 0; i != 2; ++i) {
+        const auto &packed_payload = task_image::payload(packed.get(), layout, i);
+        const uint64_t argument_address = device_base + layout.scalar_pool + i * sizeof(DispatchPayload);
+        simpler::percounter::PercounterCounter counter{};
+        ASSERT_EQ(
+            simpler::percounter::percounter_prepare_argument_metadata(
+                counter, kernels, 1, argument_address, args[i], packed_payload.tensor_count, packed_payload.scalar_count
+            ),
+            SchedulerGraphResult::OK
+        );
+        EXPECT_EQ(counter.prefetch.argument_bytes, 64U);
+        if (i == 0) {
+            const auto descriptor_offset =
+                reinterpret_cast<uintptr_t>(packed_payload.tensor_data()) - reinterpret_cast<uintptr_t>(packed.get());
+            EXPECT_EQ(counter.arguments_address - counter.prefetch.tensor_distance, device_base + descriptor_offset);
+            EXPECT_EQ(counter.prefetch.tensor_bytes, 256U);
+        } else {
+            EXPECT_EQ(args[i].args[0], 93U);
+            EXPECT_EQ(counter.prefetch.tensor_distance, 0U);
+            EXPECT_EQ(counter.prefetch.tensor_bytes, 0U);
+        }
+    }
 }
 
 TEST_F(CalendarTaskImage, WideGraphBoundaryDoesNotConsumeAKernelVector) {
@@ -199,5 +226,31 @@ TEST_F(CalendarTaskImage, WideGraphBoundaryDoesNotConsumeAKernelVector) {
         EXPECT_EQ(boundary.scalar_data()[i], 100 + i);
     EXPECT_EQ(task_image::payload(packed.get(), layout, 1).scalar_data(), args[1].args);
     EXPECT_EQ(args[1].args[0], 100 + GRAPH_MAX_SCALAR_ARGS);
+}
+
+TEST_F(CalendarTaskImage, GraphOutputAddressesAndPrivateExecutionAddressesRebaseIndependently) {
+    constexpr uint64_t heap_base = 0x40000;
+    for (uint64_t i = 0; i < 2; ++i) {
+        auto &entry = *new (&handle.header->tasks.task_storage[i]) ChipTaskStorage{};
+        entry.slot.task_kind = TaskKind::GRAPH;
+        entry.task.packed_buffer_base = reinterpret_cast<void *>(HEAP_VIRTUAL_BASE + 4096);
+        entry.task.packed_buffer_end = reinterpret_cast<void *>(HEAP_VIRTUAL_BASE + 8192);
+        entry.task.graph_execution_address = HEAP_VIRTUAL_BASE + i * 1024;
+        entry.task.graph_execution_bytes = 1024;
+    }
+    const sm_layout::BindUsage usage{2, 0, 0, 0};
+    const auto layout = task_image::layout(source(), capacity, usage);
+    auto packed = image(layout.end);
+    ASSERT_EQ(
+        task_image::pack(source(), capacity, usage, {heap_base, 8192}, static_cast<char *>(packed.get()), 0x10000000),
+        layout.end
+    );
+    for (uint64_t i = 0; i < 2; ++i) {
+        const auto &task = task_image::task_at(packed.get(), layout, i).task;
+        EXPECT_EQ(task.packed_buffer_base, reinterpret_cast<void *>(heap_base + 4096));
+        EXPECT_EQ(task.packed_buffer_end, reinterpret_cast<void *>(heap_base + 8192));
+        EXPECT_EQ(task.graph_execution_address, heap_base + i * 1024);
+        EXPECT_EQ(task.graph_execution_bytes, 1024U);
+    }
 }
 }  // namespace

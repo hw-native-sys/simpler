@@ -31,6 +31,11 @@ public:
     virtual void submit_frame(const std::vector<uint8_t> &frame) = 0;
     virtual std::vector<uint8_t> wait_for_reply(remote_l3::FrameType frame_type, uint64_t sequence) = 0;
     virtual void submit_progress_frame(const std::vector<uint8_t> &frame) = 0;
+    virtual bool supports_deferred_progress() const { return false; }
+    virtual bool try_submit_progress_frame(const std::vector<uint8_t> &frame) {
+        submit_progress_frame(frame);
+        return true;
+    }
     virtual bool
     poll_progress_reply(remote_l3::FrameType frame_type, uint64_t sequence, std::vector<uint8_t> &reply) = 0;
     virtual bool supports_group_batch() const { return false; }
@@ -249,17 +254,29 @@ private:
     std::mutex command_mu_;
     std::condition_variable command_cv_;
 
+    struct HostWriteback {
+        uint8_t *destination;
+        size_t size;
+    };
+
     struct PendingTask {
         bool occupied{false};
         WorkerDispatch dispatch{};
         uint64_t sequence{0};
+        std::vector<uint8_t> payload;
+        std::vector<uint8_t> frame;
+        std::vector<HostWriteback> host_writebacks;
     } pending_task_;
+    bool control_active_{false};
     bool progress_stop_requested_{false};
     std::string progress_stop_reason_;
 
-    remote_l3::TaskPayloadWire build_task_payload(const TaskSlotState &slot, int32_t group_index) const;
+    remote_l3::TaskPayloadWire build_task_payload(
+        const TaskSlotState &slot, int32_t group_index, std::vector<HostWriteback> &host_writebacks
+    ) const;
     // The caller holds command_mu_; this mutates pending_task_ and wakes waiters.
     void finish_progress_command(uint64_t sequence);
+    bool try_post_pending_task();
     remote_l3::ControlReplyPayload run_control(
         remote_l3::ControlName control_name, const std::vector<uint8_t> &command_bytes, bool group_target = false
     );

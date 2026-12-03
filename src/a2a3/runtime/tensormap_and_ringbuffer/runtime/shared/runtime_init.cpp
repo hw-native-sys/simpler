@@ -615,7 +615,9 @@ RuntimeArenaLayout runtime_reserve_layout(
     }
     layout.offsets.orch = OrchestratorState::reserve_layout(arena, task_window_sizes_i32, dep_pool_capacities);
     layout.offsets.sched = SchedulerState::reserve_layout(arena, dep_pool_capacities);
+    [[maybe_unused]] const size_t bootstrap_offset = arena.reserve(sizeof(RuntimeArenaBootstrap), CHIP_ALIGN_SIZE);
     layout.offsets.off_runtime = arena.reserve(sizeof(RuntimeContext), CHIP_ALIGN_SIZE);
+    assert(bootstrap_offset + sizeof(RuntimeArenaBootstrap) == layout.offsets.off_runtime);
     layout.offsets.off_mailbox = arena.reserve(sizeof(AICoreCompletionMailbox), alignof(AICoreCompletionMailbox));
 
     layout.offsets.arena_size = arena.total_size();
@@ -666,6 +668,16 @@ RuntimeContext *runtime_init_data_from_layout(
     static_assert(std::is_trivially_destructible_v<AICoreCompletionMailbox>);
     ::new (arena.region_ptr(layout.offsets.off_mailbox)) AICoreCompletionMailbox{};
 
+    return rt;
+}
+
+RuntimeContext *runtime_rebuild_prebuilt_arena(DeviceArena &arena, const RuntimeArenaBootstrap &bootstrap, void *sm) {
+    const auto &layout = bootstrap.layout;
+    RuntimeContext *rt = runtime_init_data_from_layout(
+        arena, layout, MODE_EXECUTE, sm, layout.prepared.sm_bytes, reinterpret_cast<void *>(bootstrap.gm_heap_addr),
+        layout.sizing.heap_sizes
+    );
+    if (rt != nullptr) rt->prebuilt_layout = layout;
     return rt;
 }
 

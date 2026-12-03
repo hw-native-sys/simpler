@@ -4,25 +4,28 @@ These two-rank A5 TMR cases create a PER_PEER domain with
 `workspace_engines={"urma": UrmaConfig(jetties_per_aiv=J)}`. They compare
 `J=1` and `J=2` while retaining the provider's default queue depths.
 
-Each request is split into at most 256 MiB chunks. Chunk `i` uses jetty
-`i % J` in the resident AIV's private queue group. Every new request starts
-at jetty zero, so repeated small requests exercise only that queue.
+A workspace submission builds a fresh session. Each request starts at jetty
+zero and distributes its chunks of at most 256 MiB across the AIV's queue
+group in round-robin order. Reusing a native session preserves its position
+in that group across submissions.
 
-The transfer task records the resident sender, actual queue rows, SQ heads,
-submitted WQE counts and per-queue completion targets. A dependent observer
-reads the original sender's SQ/CQ tails after the transfer retires. The test
-checks actual submitted and completed counter deltas against the expected
-chunk distribution; an event naming several queues is not sufficient.
+The transfer task builds a native PTO session and records its `qpIdxBase`,
+actual queue rows, SQ heads, submitted WQE counts and per-queue completion
+targets. The `reused_small` case submits five one-chunk PUTs through that
+session. Three must use jetty zero and two must use jetty one. The other
+cases submit each request through the workspace. A dependent observer reads
+the same queues' SQ/CQ tails after the transfer retires. The test checks the
+posted and completed counter deltas for every queue.
 PUT cases read the peer's receive region back with a dependent GET. Every
 case compares the complete result and a downstream vector consumer's output.
-Input values differ between 256 MiB chunks and between logical senders.
+Input values differ between 256 MiB chunks and between logical data slots.
 
 ## Cases
 
 | Class | Coverage |
 | ----- | -------- |
 | `TestUrmaMultiJettyBoundaries` | GET/PUT, one/two jetties, 256 MiB minus 32 KiB, exactly 256 MiB, plus 32 KiB, and 512 MiB plus 32 KiB |
-| `TestUrmaMultiJettySmallRequests` | Multiple requests before task retirement, each restarting at jetty zero |
+| `TestUrmaMultiJettySmallRequests` | `small_get` and `small_put` restart at jetty zero for every request. `reused_small` checks round-robin progression across requests and a dependent GET readback. |
 | `TestUrmaMultiJettySenders` | Two simultaneous SPMD AIV owners with disjoint two-jetty groups |
 | `TestUrmaMultiJettyDepth` | Explicit SQ depth request of 1024; actual SQ/CQ capacities are recorded for both jetties |
 | `TestUrmaMultiJettyQueueWrap` | Repeated tasks cross the actual SQ/CQ capacity of jetty zero while jetty one stays unused |

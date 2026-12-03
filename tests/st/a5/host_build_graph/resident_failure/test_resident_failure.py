@@ -134,6 +134,8 @@ def _args(worker, buffers, values, blocks, mask, lane, stall_ms):
 
 def _capture(prefix):
     paths = list(prefix.rglob("chip_swimlane_records.json"))
+    if not paths:
+        raise FileNotFoundError(f"No chip swimlane records under {prefix}")
     assert len(paths) == 1, paths
     return paths[0], json.loads(paths[0].read_text())
 
@@ -162,7 +164,7 @@ def _check_successful_capture(raw):
     assert len(executed) == len(tasks) and executed <= retired
 
 
-def _check_output(values, capacity, blocks, mask, *, failed):
+def _check_output(values, capacity, blocks, mask, *, failed, successor_returned):
     records = values[0].view(capacity * 3 + 1, 16)
     expected = torch.zeros_like(records)
     for block in range(blocks):
@@ -176,7 +178,7 @@ def _check_output(values, capacity, blocks, mask, *, failed):
             expected[block * 3 + lane, 12:14] = row[12:14]
     torch.testing.assert_close(records, expected, rtol=0, atol=0)
     summary = torch.zeros_like(values[1])
-    if not failed:
+    if successor_returned:
         summary[0] = blocks * bin(mask).count("1")
     torch.testing.assert_close(values[1], summary, rtol=0, atol=0)
 
@@ -184,18 +186,28 @@ def _check_output(values, capacity, blocks, mask, *, failed):
 def _check_failed_capture(raw, root_id, blocks, mask, lane, *, nonreturning=False, stall_ms=_STALL_MS):
     events = raw["calendar_task_events"]["records"]
     returns = [row for row in events if row["kind"] == "kernel_end"]
-    assert all(row["task_id"] == root_id and row["block_count"] == blocks for row in returns), (
-        "a successor returned after the injected root timeout"
-    )
+    root_returns = [row for row in returns if row["task_id"] == root_id]
+    assert all(row["block_count"] == blocks for row in root_returns)
+    successors = [row for row in returns if row["task_id"] != root_id]
+    assert len(successors) <= 1
     stalled_lanes = {1, 2} if mask in (2, 4) else {lane}
-    stalled = [row for row in returns if row["block_index"] == 0 and row["cluster_lane"] in stalled_lanes]
+    stalled = [row for row in root_returns if row["block_index"] == 0 and row["cluster_lane"] in stalled_lanes]
     if nonreturning:
         assert not stalled, "the non-returning kernel produced a return record"
+        assert not successors, "the successor ran with an unfinished input"
     else:
         assert len(stalled) == 1, stalled
         (execution,) = stalled
         frequency = raw["metadata"]["clock_freq_hz"]
         assert execution["cycles"] - execution["kernel_start_cycles"] >= stall_ms * frequency // 1000
+        # Bounded returns can publish DONE before a lane reaches its next EXIT checkpoint.
+        if successors:
+            (successor,) = successors
+            assert successor["block_count"] == 1
+            assert len(root_returns) == blocks * bin(mask).count("1"), "successor ran with an unfinished input"
+            assert successor["kernel_start_cycles"] >= max(row["finish_cycles"] for row in root_returns), (
+                "successor started before its inputs finished"
+            )
     lifecycle = raw["aicpu_lifecycle_records"]
     assert {row["aicpu_thread_id"] for row in lifecycle} == {0, 1}
     observers = [row for row in lifecycle if row.get("observe_start_cycles")]
@@ -203,6 +215,7 @@ def _check_failed_capture(raw, root_id, blocks, mask, lane, *, nonreturning=Fals
         row["observe_end_cycles"] >= row["observe_start_cycles"] and row["sinks_observed_cycles"] == 0
         for row in observers
     )
+    return bool(successors)
 
 
 @pytest.mark.timeout(300)
@@ -401,6 +414,9 @@ def _owned_wait_release(raw, snapshot, native_error):
                 sdk = pending.pop(thread, None)
                 if not own:
                     continue
+                if row["op"] == "query" and row["owner"] == "0":
+                    require(sdk is None, "query consumed a raw wait")
+                    continue
                 bound = bindings.get(row["e"])
                 require(
                     bound is not None and all(bound.get(key) == value for key, value in identity.items()),
@@ -408,10 +424,13 @@ def _owned_wait_release(raw, snapshot, native_error):
                 )
                 require(sdk is not None and sdk["e"] == row["e"], "missing raw wait")
                 require(row["op"] == "wait" and sdk["fresh"] == "1" and sdk["status_valid"] == "0", "not a fresh wait")
+                require(bound["f"] == row["f"] and bound["role"] == row["role"], "foreign fence or role")
+                if sdk["rc"] == row["rc"] == "507047" and sdk["timeout_ms"] == "20":
+                    require(row["c"] == "0" and row["owner"] == "1", "invalid retryable wait")
+                    continue
                 require(
                     sdk["rc"] == row["rc"] == "0" and row["c"] == row["owner"] == "1", "pending or unowned boundary"
                 )
-                require(bound["f"] == row["f"] and bound["role"] == row["role"], "foreign fence or role")
                 role = int(row["role"])
                 require(role in (0, 1) and role not in completed, "duplicate boundary role")
                 cache = int(row["cache"])
@@ -487,7 +506,8 @@ def _retain_completion_proof(
         records = [
             line
             for line in raw.decode("utf-8", errors="replace").splitlines()
-            if any(
+            if not (" rc=507047 " in line and "name=chip.run.proof." in line)
+            and any(
                 marker in line
                 for marker in (
                     "name=chip.run.proof.",
@@ -520,7 +540,31 @@ def _retain_completion_proof(
     return row
 
 
-def _run_pass(  # noqa: PLR0912 -- one Worker owns healthy, failed, and cleanup paths
+def _confirm_abort_retained_buffers(artifacts, buffers, call, healthy_epoch):
+    evidence = _retain_completion_proof(artifacts, "after-abort", buffers, failed=False, call=call)
+    if not evidence["host_log_complete"]:
+        return None
+    log = (artifacts / evidence["log"]).read_text()
+    epochs = re.findall(
+        r"A5 Calendar run epoch (\d+): runtime error -100 \(SCHEDULER_TIMEOUT\), "
+        r"AICPU error 507018, AICore stream abort returned 0",
+        log,
+    )
+    if not epochs:
+        return None
+    assert len(epochs) == 1 and int(epochs[0]) > healthy_epoch, evidence
+    assert re.search(rf"name=chip.run.borrow_release .* ep={epochs[0]} .* proof=0 keep=1", log), evidence
+    return int(epochs[0])
+
+
+def _assert_resubmit_refused(worker, handle, args, config):
+    rejected_count = worker.scheduler_mode_publish_count
+    with pytest.raises(RuntimeError, match="poisoned|a prior run's ordered cleanup failed"):
+        worker.run(handle, args, config)
+    assert worker.scheduler_mode_publish_count == rejected_count
+
+
+def _run_pass(  # noqa: PLR0912, PLR0915 -- one Worker owns healthy, failed, and cleanup paths
     platform, device_id, artifacts, mask, lane, blocks, stall_ms, *, recovery, two_wave=False, native_graph=False
 ):
     """Drive one Worker over this case and return its evidence rows.
@@ -545,6 +589,7 @@ def _run_pass(  # noqa: PLR0912 -- one Worker owns healthy, failed, and cleanup 
     failed = False
     run_in_flight = False
     evidence = []
+    healthy_root = None
     proof_call = {
         "platform": platform,
         "device": int(device_id),
@@ -578,7 +623,9 @@ def _run_pass(  # noqa: PLR0912 -- one Worker owns healthy, failed, and cleanup 
                     codes = r"(-100|507(046|018|000))"
                 else:
                     codes = "-100" if platform.endswith("sim") else "507018"
-                with pytest.raises(RuntimeError, match=rf"finalize_native_run failed with code {codes}\b") as error:
+                with pytest.raises(
+                    RuntimeError, match=rf"(finalize_native_run|wait_native_run_completion) failed with code {codes}\b"
+                ) as error:
                     worker.run(handle, args, config)
             else:
                 worker.run(handle, args, config)
@@ -587,13 +634,46 @@ def _run_pass(  # noqa: PLR0912 -- one Worker owns healthy, failed, and cleanup 
             elapsed = time.monotonic() - started
             assert worker.scheduler_mode_publish_count > before
             assert worker.scheduler_runtime_mode == 5
-            path, raw = _capture(prefix)
+            try:
+                path, raw = _capture(prefix)
+            except FileNotFoundError:
+                if not failed or platform != "a5":
+                    raise
+                # An aborted core may leave its active profiling buffer unpublished.
+                # Verify the abort and retained borrows before close resets the device.
+                run_epoch = _confirm_abort_retained_buffers(artifacts, buffers, proof_call, evidence[-1]["run_epoch"])
+                if run_epoch is None:
+                    raise
+                _assert_resubmit_refused(worker, handle, args, config)
+                evidence.append(
+                    {
+                        "capture": None,
+                        "failed": True,
+                        "run_epoch": run_epoch,
+                        "output_verified": False,
+                        "native_error": str(error.value),
+                        "run_seconds": elapsed,
+                        "runtime_mode": worker.scheduler_runtime_mode,
+                        "resubmit_refused": True,
+                        "borrowed_buffers_kept": True,
+                    }
+                )
+                continue
             run_epoch = _check_calendar_capture(raw, native_graph)
             proof_call.update(capture=str(path), capture_run_epoch=run_epoch)
-            if not failed:
-                root_id, launched = _root_block_num(raw)
+            if failed:
+                assert run_epoch > evidence[-1]["run_epoch"]
+                assert healthy_root is not None
+                root_id, launched = healthy_root
+                successor_returned = _check_failed_capture(
+                    raw, root_id, launched, mask, lane, nonreturning=nonreturning, stall_ms=stall_ms
+                )
+            else:
+                healthy_root = _root_block_num(raw)
+                _, launched = healthy_root
                 assert blocks < 0 or launched == blocks
                 _check_two_wave_topology(raw, launched, mask, two_wave)
+                successor_returned = True
             # A STARS-killed op can poison device access; its D2H output is
             # not readable evidence. Host-exported failure records remain
             # mandatory and must not masquerade as a successful capture.
@@ -601,16 +681,11 @@ def _run_pass(  # noqa: PLR0912 -- one Worker owns healthy, failed, and cleanup 
                 assert len(buffers) == len(values)
                 for buffer, value in zip(buffers, values):
                     worker.copy_from(value, buffer)
-                _check_output(values, capacity, launched, mask, failed=failed)
+                _check_output(values, capacity, launched, mask, failed=failed, successor_returned=successor_returned)
             if failed:
-                assert run_epoch > evidence[-1]["run_epoch"]
-                _check_failed_capture(raw, root_id, launched, mask, lane, nonreturning=nonreturning, stall_ms=stall_ms)
                 if not nonreturning:
                     assert values[0].view(-1, 16)[lane, 0] == 1
-                rejected_count = worker.scheduler_mode_publish_count
-                with pytest.raises(RuntimeError, match="poisoned"):
-                    worker.run(handle, args, config)
-                assert worker.scheduler_mode_publish_count == rejected_count
+                _assert_resubmit_refused(worker, handle, args, config)
                 joined_sim = platform.endswith("sim") and not nonreturning
                 own_wait_complete = False
                 if not joined_sim:

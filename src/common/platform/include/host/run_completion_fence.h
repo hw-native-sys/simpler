@@ -11,18 +11,62 @@
 
 #pragma once
 
+#include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <functional>
 #include <mutex>
+#include <optional>
 #include <utility>
 
 #include "native_run_execution.h"
 #include "runtime_c_api.h"
 #include "common/host_span.h"
 #include "common/strace.h"
+
+/**
+ * A cooperative wait budgets one pending synchronization operation, not an
+ * entire run. Its owner resets it with the corresponding event's generation.
+ * The expiry check asks the SDK for the actual wait verdict with the smallest
+ * positive timeout; a query alone cannot report the blocking wait's error.
+ */
+class EventObservationBudget {
+public:
+    using Clock = std::chrono::steady_clock;
+    using TimePoint = Clock::time_point;
+
+    // The owner has established that its event is still incomplete. A
+    // blocking caller uses the full SDK wait; cooperative progress keeps
+    // this event's deadline and checks the actual SDK verdict at expiry.
+    template <typename Wait>
+    std::optional<int> wait_pending(int timeout_ms, std::optional<TimePoint> now, Wait &&wait) {
+        if (!now) return std::forward<Wait>(wait)(timeout_ms);
+        if (timeout_ms < 0) return std::nullopt;
+        if (!deadline_) deadline_ = *now + std::chrono::milliseconds(timeout_ms);
+        if (*now < *deadline_) return std::nullopt;
+        return std::forward<Wait>(wait)(1);
+    }
+
+    template <typename Wait>
+    std::optional<int> wait_slice(int timeout_ms, TimePoint now, int slice_ms, int timeout_rc, Wait &&wait) {
+        using Ms = std::chrono::milliseconds;
+        if (!deadline_) deadline_ = now + Ms(timeout_ms);
+        const auto remaining = std::chrono::ceil<Ms>(*deadline_ - now).count();
+        const bool expired = remaining <= 0;
+        const int budget_ms = expired ? 1 : static_cast<int>(std::min<int64_t>(slice_ms, remaining));
+        const int rc = wait(budget_ms);
+        if (!expired && rc == timeout_rc) return std::nullopt;
+        return rc;
+    }
+
+    void reset() noexcept { deadline_.reset(); }
+
+private:
+    std::optional<TimePoint> deadline_;
+};
 
 /**
  * One launched run's completion boundary on the two streams it submits to.
@@ -214,6 +258,7 @@ public:
         }
         target.recorded = true;
         target.complete = false;
+        target.observation_budget.reset();
         trace_record(role, target.event, stream);
         return 0;
     }
@@ -280,22 +325,27 @@ public:
      */
     int wait(const NativeRunIdentity &identity, int timeout_ms) {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (!owns(identity) || !fully_fenced()) return PTO_RUNTIME_ERR_INTERNAL;
-        // AICPU first, mirroring the whole-stream wait this replaces, so an
-        // op-timeout keeps surfacing on the same side.
-        const unsigned cached = cached_completion_mask();
-        for (StreamRole role : {StreamRole::Aicpu, StreamRole::Aicore}) {
-            Boundary &target = boundary(role);
-            if (target.complete) continue;
-            int rc = ops_.wait(target.event, timeout_ms);
-            trace_observation(role, "wait", rc, rc == 0, cached, true);
-            if (rc != 0) {
-                if (target.error == 0) target.error = rc;
-                return rc;
-            }
-            target.complete = true;
-        }
-        return 0;
+        return *wait_boundaries_locked(identity, timeout_ms, std::nullopt);
+    }
+
+    // Release the fence between SDK waits so an independent recovery observer
+    // can inspect the AICore boundary. Each event owns its deadline and asks
+    // the SDK for a final verdict when that deadline has elapsed.
+    std::optional<int> wait_slice(
+        const NativeRunIdentity &identity, int timeout_ms, int slice_ms, int timeout_rc,
+        EventObservationBudget::TimePoint now
+    ) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return wait_boundaries_locked(identity, timeout_ms, std::nullopt, WaitSlice{slice_ms, timeout_rc, now});
+    }
+
+    // Same ordered physical wait as wait(), but return pending instead of
+    // occupying the progress owner while the current event has time left.
+    std::optional<int>
+    progress_wait(const NativeRunIdentity &identity, int timeout_ms, EventObservationBudget::TimePoint now) {
+        std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
+        if (!lock.owns_lock()) return std::nullopt;
+        return wait_boundaries_locked(identity, timeout_ms, now);
     }
 
     /**
@@ -623,6 +673,7 @@ private:
         bool complete{false};
         // First query / wait / record failure seen on this boundary.
         int error{0};
+        EventObservationBudget observation_budget;
         unsigned pending_reservations{0};
         // Committed references, indexed by the stream holding the wait.
         std::array<unsigned, kWaiterCount> committed_waits{};
@@ -633,6 +684,7 @@ private:
             recorded = false;
             complete = false;
             error = 0;
+            observation_budget.reset();
         }
 
         unsigned committed_waits_total() const {
@@ -642,6 +694,52 @@ private:
             return total;
         }
     };
+
+    struct WaitSlice {
+        int ms;
+        int timeout_rc;
+        EventObservationBudget::TimePoint now;
+    };
+
+    std::optional<int> wait_boundaries_locked(
+        const NativeRunIdentity &identity, int timeout_ms, std::optional<EventObservationBudget::TimePoint> now,
+        std::optional<WaitSlice> slice = std::nullopt
+    ) {
+        if (!owns(identity) || !fully_fenced()) return PTO_RUNTIME_ERR_INTERNAL;
+        // AICPU first, with a separate wait budget for each boundary.
+        const unsigned cached = cached_completion_mask();
+        for (StreamRole role : {StreamRole::Aicpu, StreamRole::Aicore}) {
+            Boundary &target = boundary(role);
+            if (target.complete) continue;
+            int rc = 0;
+            bool complete = false;
+            if ((now || slice) && target.error != 0) return target.error;
+            if (now) {
+                rc = ops_.query(target.event, &complete);
+                if (rc != 0 || complete) trace_observation(role, "query", rc, complete, cached, true);
+            }
+            if (rc == 0 && !complete) {
+                auto wait = [&](int budget_ms) {
+                    const int wait_rc = ops_.wait(target.event, budget_ms);
+                    trace_observation(role, "wait", wait_rc, wait_rc == 0, cached, true);
+                    return wait_rc;
+                };
+                const auto step = slice ? target.observation_budget.wait_slice(
+                                              timeout_ms, slice->now, slice->ms, slice->timeout_rc, wait
+                                          ) :
+                                          target.observation_budget.wait_pending(timeout_ms, now, wait);
+                if (!step) return std::nullopt;
+                rc = *step;
+            }
+            if (rc != 0) {
+                if (target.error == 0) target.error = rc;
+                return rc;
+            }
+            target.complete = true;
+            if (slice && role == StreamRole::Aicpu && !boundary(StreamRole::Aicore).complete) return std::nullopt;
+        }
+        return 0;
+    }
 
     bool owns(const NativeRunIdentity &identity) const { return armed_ && identity_ == identity; }
 

@@ -44,6 +44,8 @@ constexpr int PLATFORM_CORES_PER_BLOCKDIM = 3;
 constexpr int PLATFORM_AIC_CORES_PER_BLOCKDIM = 1;
 constexpr int PLATFORM_AIV_CORES_PER_BLOCKDIM = 2;
 constexpr uint32_t PLATFORM_SSBUF_SIZE = 3 * 1024;
+// Bootstrap marker shared between the Host, AICPU and AICore.
+constexpr uint32_t SCHEDULER_RUNTIME_MODE_CALENDAR = 5;
 
 /**
  * Maximum AICPU scheduling threads
@@ -492,11 +494,10 @@ constexpr uint32_t REG_SPR_CTRL_OFFSET = 0x0;             // AICore internal CTR
 
 // Exit signal for AICore shutdown
 constexpr uint32_t AICORE_EXIT_SIGNAL = 0x7FFFFFF0;
-// A calendar lifecycle word advances to a new even START token on each launch.
-// EXIT sets the low bit. Async input visibility is sticky in the high bit.
+// A calendar lifecycle word advances the START generation in bits 1–30 on each launch.
+// EXIT sets the low bit.
 constexpr uint32_t AICORE_LIFECYCLE_EXIT_BIT = 1U;
-constexpr uint32_t AICORE_LIFECYCLE_ASYNC_INPUT_BIT = 1U << 31;
-constexpr uint32_t AICORE_LIFECYCLE_GENERATION_MASK = AICORE_LIFECYCLE_ASYNC_INPUT_BIT - 2U;
+constexpr uint32_t AICORE_LIFECYCLE_GENERATION_MASK = 0x7ffffffeU;
 
 // Physical core ID mask for get_coreid()
 constexpr uint32_t AICORE_COREID_MASK = 0x0FFF;

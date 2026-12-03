@@ -263,6 +263,7 @@ void Scheduler::notify_ready() {
 // =============================================================================
 
 void Scheduler::run() {
+    if (cfg_.transport_progress) cfg_.transport_progress->scheduler_started();
     uint64_t observed_wake_generation = 0;
 #if SIMPLER_HOST_STRACE
     // Iterations that neither drained nor dispatched, since the last iteration
@@ -280,7 +281,12 @@ void Scheduler::run() {
                 return !completion_queue_.empty() || wake_generation_ != observed_wake_generation;
             };
             if (!cfg_.manager->any_busy()) {
-                const auto stall_deadline = reservation_stall_deadline();
+                auto stall_deadline = reservation_stall_deadline();
+                if (cfg_.transport_progress) {
+                    // Local readiness wakes the CV directly. An idle MPI peer has no local wake source.
+                    const auto mpi_deadline = std::chrono::steady_clock::now() + std::chrono::microseconds(100);
+                    if (!stall_deadline || mpi_deadline < *stall_deadline) stall_deadline = mpi_deadline;
+                }
                 if (stall_deadline.has_value()) {
                     completion_cv_.wait_until(lk, *stall_deadline, ready);
                 } else {
@@ -300,10 +306,12 @@ void Scheduler::run() {
         const uint64_t dispatched_before = dispatched_total_.load(std::memory_order_relaxed);
 #endif
 
+        if (cfg_.transport_progress) cfg_.transport_progress->poll();
+
         // Hold loop_mu_ across the entire slot-touching body so quiescent
         // compaction cannot free TaskSlotStates while on_task_complete or
         // dispatch_ready is still reading them.
-        std::lock_guard<std::mutex> loop_lk(loop_mu_);
+        std::unique_lock<std::mutex> loop_lk(loop_mu_);
 
         cfg_.manager->progress();
 
@@ -365,7 +373,10 @@ void Scheduler::run() {
                 break;  // loop_lk released on scope exit before exiting run()
             }
         }
+        loop_lk.unlock();
+        if (cfg_.transport_progress) cfg_.transport_progress->post();
     }
+    if (cfg_.transport_progress) cfg_.transport_progress->scheduler_stopped();
 }
 
 // =============================================================================
@@ -572,6 +583,9 @@ void Scheduler::stage_preparable_run(RunId run_id) {
         WorkerThread *worker = cfg_.manager->get_worker_by_id(WorkerType::NEXT_LEVEL, worker_id);
         if (worker == nullptr || !worker->can_stage()) continue;
         if (cfg_.ready_next_level_queues->single_empty(worker_id, run_id)) continue;
+        // Tasks on this worker share their parent run's pipeline lease.
+        // Leave its next task ready until the staged dispatch gives back the slot.
+        if (worker->has_staged_run(run_id)) continue;
         if (cfg_.can_stage_run_on_worker_cb && !cfg_.can_stage_run_on_worker_cb(run_id, worker_id)) continue;
         TaskSlot slot;
         if (!cfg_.ready_next_level_queues->try_pop_single(worker_id, run_id, slot)) continue;

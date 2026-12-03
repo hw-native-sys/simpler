@@ -9,7 +9,6 @@
 """A5 host_build_graph calendar profiling."""
 
 from ..formatter import display, make_formatter, scope_key, task_id_fields
-from ..graph_lane import contribute_events
 from ..task_id import Space, TaskId
 from ..worker_lane import contribute_worker_lane_events, marker_task_ids
 from .phases import (
@@ -43,7 +42,6 @@ __all__ = [
     "Space",
     "TaskId",
     "canonical_sched_phase",
-    "contribute_events",
     "contribute_worker_lane_events",
     "display",
     "has_standalone_resolve",

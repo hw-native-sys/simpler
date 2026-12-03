@@ -149,7 +149,7 @@ extern "C" {
 WseRun *wse_create_run(
     const WseGraphDescriptor *, uint32_t cores, uint64_t epoch, const wse::SramRegion *, uint32_t region_count,
     const wse::SramAllocation *, uint32_t allocation_count, const WseCalendarBinding *sync, uint32_t swimlane_level,
-    char *error, size_t error_size, const wse::DmaPort *dma_ports = nullptr
+    char *error, size_t error_size, const wse::DmaPort *dma_ports = nullptr, wse::MemoryWindow global_memory = {}
 );
 uint64_t wse_runtime_used(const WseRun *, uint32_t core);
 const WseMemorySection *wse_memory_sections(const WseRun *, uint64_t *count);

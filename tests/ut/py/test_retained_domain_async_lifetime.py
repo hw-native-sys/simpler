@@ -1,0 +1,506 @@
+# Copyright (c) PyPTO Contributors.
+# This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+# CANN Open Software License Agreement Version 2.0 (the "License").
+# Please refer to the License for details. You may not use this file except in compliance with the License.
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+# INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+# See LICENSE in the root of the software repository for the full text of the License.
+# -----------------------------------------------------------------------------------------------------------
+
+from __future__ import annotations
+
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from multiprocessing.shared_memory import SharedMemory
+from types import SimpleNamespace
+from typing import cast
+from unittest.mock import Mock
+
+import pytest
+import simpler.worker as worker_mod
+from simpler.comm_domain import HostBufferMapping
+from simpler.task_interface import CommDomainHandle
+from simpler.worker import Worker
+
+
+@pytest.mark.parametrize("runtime", ["host_build_graph", "tensormap_and_ringbuffer"])
+@pytest.mark.parametrize("release_path", ["failed_predecessor", "queued_predecessor_release"])
+def test_retained_domain_release_preserves_later_registered_use(monkeypatch, runtime, release_path):
+    """An admitted overlapping use retains memory through its last user.
+
+    Register two uses directly to exercise the cleanup boundary independently of
+    concurrent admission; both runs may register while the predecessor is active.
+    No Worker is initialized and no native device operation is performed.
+    """
+    worker = Worker(level=3, platform="a2a3", runtime=runtime, device_ids=[0, 1], num_sub_workers=0)
+    domain = CommDomainHandle(
+        name="shared",
+        workers=(0, 1),
+        allocation_id=7,
+        retain_after_run=True,
+        _release_fn=lambda _handle: None,
+    )
+    first = worker_mod._RunResources()
+    successor = worker_mod._RunResources()
+    releases = []
+    monkeypatch.setattr(worker_mod, "_callback_frame_for", lambda _worker: object())
+    monkeypatch.setattr(worker, "_release_domain_now", lambda handle: releases.append(handle))
+    worker._worker = object()
+    worker._live_domains[domain.name] = domain
+    try:
+        for resources in (first, successor):
+            worker._building_run_resources = resources
+            worker._use_domain(domain)
+        worker._building_run_resources = None
+        assert first.live_domains[domain.name] is successor.live_domains[domain.name] is domain
+        first.domains_fenced = True
+        if release_path == "failed_predecessor":
+            worker._release_all_live_domains(first, include_retained=True)
+        else:
+            domain._released = True
+            worker._release_domain_handle(domain, first)
+            worker._execute_pending_domain_releases(first)
+        assert not domain.freed, "predecessor cleanup reclaimed a later registered user's domain"
+        assert releases == [], "backend reclamation ran before the successor's retirement"
+        worker._retire_run_domains(first)
+        assert not domain.freed
+        worker._retire_run_domains(successor)
+        assert domain.freed and releases == [domain]
+        worker._retire_run_domains(successor)
+        assert releases == [domain]
+    finally:
+        worker._worker = None
+        worker._building_run_resources = None
+        worker._live_domains.clear()
+
+
+@pytest.fixture(params=["host_build_graph", "tensormap_and_ringbuffer"])
+def retained_state(monkeypatch, request):
+    worker = Worker(level=3, platform="a2a3", runtime=request.param, device_ids=[0, 1], num_sub_workers=0)
+    domain = CommDomainHandle(
+        name="shared", workers=(0, 1), allocation_id=7, retain_after_run=True, _release_fn=lambda _handle: None
+    )
+    releases = []
+    worker._worker = object()
+    worker._live_domains[domain.name] = domain
+    monkeypatch.setattr(worker_mod, "_callback_frame_for", lambda _worker: object())
+    monkeypatch.setattr(worker, "_release_domain_now", lambda handle: releases.append(handle))
+    try:
+        yield worker, domain, releases
+    finally:
+        worker._worker = None
+        worker._building_run_resources = None
+        worker._live_domains.clear()
+
+
+def test_failed_retirement_still_frees_other_released_domain(retained_state, monkeypatch):
+    worker, first, releases = retained_state
+    second = CommDomainHandle(
+        name="second", workers=(0, 1), allocation_id=8, retain_after_run=True, _release_fn=lambda _: None
+    )
+    worker._live_domains[second.name] = second
+    producer = worker_mod._RunResources()
+    consumer = worker_mod._RunResources()
+    for resources in (producer, consumer):
+        worker._building_run_resources = resources
+        for domain in (first, second):
+            worker._use_domain(domain)
+    worker._building_run_resources = None
+    for domain in (first, second):
+        domain._released = True
+        worker._release_domain_handle(domain, producer)
+    worker._retire_run_domains(producer)
+    assert not releases and not worker._live_domains
+
+    def free(handle):
+        if handle is first:
+            raise RuntimeError("first domain release failed")
+        releases.append(handle)
+
+    monkeypatch.setattr(worker, "_release_domain_now", free)
+    with pytest.raises(RuntimeError, match="first domain release failed"):
+        worker._retire_run_domains(consumer)
+    assert releases == [second] and second.freed
+    assert not first.freed and not worker._cleanup_journal.empty
+    assert not consumer.retained_domain_uses and not first._run_uses and not second._run_uses
+
+
+@pytest.mark.parametrize("release_path", ["retired_handle", "failed_run_sweep"])
+def test_deferred_release_relinquishes_name_while_earlier_run_uses_window(retained_state, release_path):
+    worker, domain, releases = retained_state
+    earlier = worker_mod._RunResources()
+    later = worker_mod._RunResources()
+    for resources in (earlier, later):
+        worker._building_run_resources = resources
+        worker._use_domain(domain)
+    worker._building_run_resources = None
+    if release_path == "retired_handle":
+        worker._retire_run_domains(later)
+        domain.release()
+    else:
+        later.domains_fenced = True
+        worker._release_all_live_domains(later)
+        worker._retire_run_domains(later)
+    assert domain.released and not domain.freed and domain.name not in worker._live_domains
+    replacement = CommDomainHandle(
+        name=domain.name, workers=(0, 1), allocation_id=8, retain_after_run=True, _release_fn=lambda _: None
+    )
+    worker._live_domains[domain.name] = replacement
+    worker._retire_run_domains(earlier)
+    assert releases == [domain] and domain.freed
+    assert worker._live_domains[domain.name] is replacement
+
+
+@pytest.mark.parametrize("publication", ["handle_uses", "run_uses", "run_live"])
+@pytest.mark.parametrize("committed", [False, True])
+def test_interrupted_use_publication_leaves_no_retired_owner(retained_state, publication, committed):
+    worker, domain, releases = retained_state
+    resources = worker_mod._RunResources()
+
+    class InterruptedDict(dict):
+        armed = True
+
+        def __setitem__(self, key, value):
+            if self.armed:
+                self.armed = False
+                if committed:
+                    super().__setitem__(key, value)
+                raise KeyboardInterrupt("use publication")
+            super().__setitem__(key, value)
+
+    if publication == "handle_uses":
+        domain._run_uses = InterruptedDict()
+    elif publication == "run_uses":
+        resources.retained_domain_uses = InterruptedDict()
+    else:
+        resources.live_domains = InterruptedDict()
+    worker._building_run_resources = resources
+    with pytest.raises(KeyboardInterrupt, match="use publication"):
+        worker._use_domain(domain)
+    worker._building_run_resources = None
+    assert not resources.domains_fenced and releases == []
+    worker._retire_run_domains(resources)
+    assert resources.retained_domain_uses == {}
+    assert all(use is not resources for use in domain._run_uses.values()), "retired run leaked in the domain use ledger"
+    assert releases == [] and not domain.released
+
+
+@pytest.mark.parametrize("stop_fails", [False, True])
+def test_shared_window_waits_for_failed_runs_ccu_stop(retained_state, monkeypatch, native_host_memory, stop_fails):
+    worker, domain, _ = retained_state
+    entered = threading.Event()
+    resume = threading.Event()
+    released_ranks = []
+    stop_attempts = 0
+    native_closes = []
+
+    def control(_kind, rank, _command, payload, _timeout):
+        nonlocal stop_attempts
+        phase = worker_mod._CCU_DOMAIN_REQUEST.unpack(payload)[2]
+        if rank == 1 and phase == worker_mod._CCU_STOP_MISSIONS:
+            entered.set()
+            assert resume.wait(10)
+            stop_attempts += 1
+            if stop_fails and stop_attempts <= 2:
+                raise RuntimeError("CCU mission stop unconfirmed")
+        return payload
+
+    worker._worker = SimpleNamespace(
+        control_payload=control,
+        control_release_domain=lambda rank, _request: released_ranks.append(rank),
+        check_control_payloads_retired=lambda: None,
+        close=lambda: native_closes.append(True),
+    )
+    monkeypatch.setattr(worker, "_chip_shms", [Mock(buf=bytearray(worker_mod.MAILBOX_FRAME_SIZE)) for _ in range(2)])
+    monkeypatch.setattr(worker, "_release_domain_now", Worker._release_domain_now.__get__(worker))
+    worker._orch = SimpleNamespace(_release_run=lambda _: None)
+    first, second = worker_mod._RunResources(), worker_mod._RunResources()
+    for resources in (first, second):
+        worker._building_run_resources = resources
+        worker._use_domain(domain)
+    first.ccu_domains[domain.allocation_id] = domain
+    host_domain = None
+    mapping = None
+    if stop_fails:
+        host_domain = CommDomainHandle(
+            name="host", workers=(0, 1), allocation_id=8, retain_after_run=True, _release_fn=lambda _: None
+        )
+        owner = native_host_memory(size=64)
+        mapping = HostBufferMapping(owner.name, owner.size)
+        host_domain._host_mappings.append(mapping)
+        worker._live_domains[host_domain.name] = host_domain
+        worker._building_run_resources = first
+        worker._use_domain(host_domain)
+        host_domain.release()
+        worker._building_run_resources = second
+    domain.release()
+    worker._building_run_resources = None
+
+    producer = worker_mod.RunHandle(worker, 1, (domain,), first)
+    successor = worker_mod.RunHandle(worker, 2, (domain,), second)
+    worker._accepted_run_handles.update((producer, successor))
+    native_error = RuntimeError("producer task failed")
+
+    def wait(run_id, _timeout):
+        if run_id == 1:
+            raise native_error
+        return True
+
+    monkeypatch.setattr(worker, "_wait_run_handle", wait)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        producer_done = pool.submit(producer.wait)
+        try:
+            assert entered.wait(10)
+            successor.wait()
+            assert released_ranks == [] and not domain.freed
+        finally:
+            resume.set()
+        with pytest.raises(RuntimeError, match="producer task failed"):
+            producer_done.result(timeout=10)
+    if stop_fails:
+        assert not first.domains_fenced and not domain.freed and not released_ranks
+        assert domain._run_uses[id(first)] is first and producer in worker._abandoned_run_handles
+        assert host_domain is not None and mapping is not None
+        # There are no real chip children in this control-channel fixture.
+        with pytest.raises(RuntimeError, match="CCU mission stop unconfirmed"):
+            worker.close()
+        assert not native_closes and mapping._mmap is not None
+        assert domain._run_uses[id(first)] is first
+        assert host_domain._run_uses[id(first)] is first
+        close_mapping = mapping.close
+
+        def refuse_mapping_close():
+            raise BufferError("parent mapping close unconfirmed")
+
+        monkeypatch.setattr(mapping, "close", refuse_mapping_close)
+        with pytest.raises(BufferError, match="parent mapping close unconfirmed"):
+            worker.close()
+        assert native_closes == [True] and mapping._mmap is not None
+        assert host_domain._run_uses[id(first)] is first
+        monkeypatch.setattr(mapping, "close", close_mapping)
+        worker.close()
+        assert native_closes == [True] and not released_ranks
+        assert id(first) not in domain._run_uses and id(first) not in host_domain._run_uses
+        assert first.retained_domain_uses == {}
+        assert domain.freed and host_domain.freed
+        assert host_domain._host_mappings == [] and mapping._mmap is None
+    else:
+        assert domain.freed and sorted(released_ranks) == [0, 1]
+
+
+@pytest.mark.parametrize("wait_result", ["timeout", "context_refused"])
+def test_unknown_native_fence_retains_domain_until_confirmed_retry(retained_state, monkeypatch, wait_result):
+    worker, domain, releases = retained_state
+    resources = worker_mod._RunResources()
+    worker._building_run_resources = resources
+    worker._use_domain(domain)
+    worker._building_run_resources = None
+    domain._released = True
+    worker._release_domain_handle(domain, resources)
+    native_run_releases = []
+    worker._orch = SimpleNamespace(
+        _release_run=lambda run_id: native_run_releases.append(run_id), _run_done=lambda _run_id: False
+    )
+    handle = worker_mod.RunHandle(worker, 9, (domain,), resources)
+    worker._accepted_run_handles.add(handle)
+
+    def unknown_fence(_run_id, _timeout):
+        if wait_result == "context_refused":
+            raise worker_mod.ExecutionContextRefused("no native completion verdict")
+        return False
+
+    monkeypatch.setattr(worker, "_wait_run_handle", unknown_fence)
+    error_type = worker_mod.ExecutionContextRefused if wait_result == "context_refused" else TimeoutError
+    with pytest.raises(error_type):
+        handle.wait(0.01)
+    assert not handle.done and not resources.domains_fenced and not resources.retired
+    assert domain._run_uses[id(resources)] is resources
+    assert domain in resources.pending_release_domains
+    assert not domain.freed and releases == [] and native_run_releases == []
+    monkeypatch.setattr(worker, "_wait_run_handle", lambda _run_id, _timeout: True)
+    handle.wait(1)
+    handle.wait(1)
+    assert domain.freed and releases == [domain]
+    assert domain._run_uses == {} and resources.retained_domain_uses == {}
+    assert native_run_releases == [9]
+
+
+@pytest.mark.parametrize("runtime", ["host_build_graph", "tensormap_and_ringbuffer"])
+def test_close_waits_for_accepted_callback_before_domain_reclamation(monkeypatch, runtime):
+    worker = Worker(level=3, num_sub_workers=1, runtime=runtime)
+    domain = CommDomainHandle(
+        name="shared",
+        workers=(),
+        allocation_id=7,
+        retain_after_run=True,
+        _release_fn=lambda _handle: None,
+        _release_scope=worker._domain_release_scope,
+    )
+    entered = threading.Event()
+    resume = threading.Event()
+    releases = []
+    errors = []
+    saved = []
+    monkeypatch.setattr(worker, "_release_domain_now", lambda handle: releases.append(handle))
+
+    def build(_orch, _args, _cfg):
+        worker._use_domain(domain)
+        saved.append(worker._building_run_resources)
+        domain.release()
+        entered.set()
+        assert resume.wait(10)
+
+    def submit():
+        try:
+            worker.submit(build).wait(10)
+        except BaseException as exc:
+            errors.append(exc)
+
+    def release_after_close_claim():
+        try:
+            with worker._hierarchical_start_cv:
+                assert worker._hierarchical_start_cv.wait_for(
+                    lambda: worker._lifecycle is worker_mod._Lifecycle.CLOSED, timeout=10
+                )
+            assert not saved[0].domains_fenced and releases == [] and not domain.freed
+        except BaseException as exc:
+            errors.append(exc)
+        finally:
+            resume.set()
+
+    submitter = threading.Thread(target=submit, daemon=True)
+    observer = threading.Thread(target=release_after_close_claim, daemon=True)
+    try:
+        worker.init()
+        worker._live_domains[domain.name] = domain
+        submitter.start()
+        assert entered.wait(10)
+        observer.start()
+        worker.close()
+    finally:
+        resume.set()
+        if submitter.ident is not None:
+            submitter.join(10)
+        if observer.ident is not None:
+            observer.join(10)
+        worker.close()
+    assert not submitter.is_alive() and not observer.is_alive() and errors == []
+    assert domain.freed and releases == [domain]
+    assert domain._run_uses == {}
+
+
+def test_pure_retained_reuse_allows_preparation_but_release_keeps_cleanup_gate(retained_state):
+    worker, domain, _releases = retained_state
+    resources = worker_mod._RunResources()
+    worker._building_run_resources = resources
+    worker._use_domain(domain)
+    worker._building_run_resources = None
+    handle = worker_mod.RunHandle(worker, 21, (domain,), resources)
+    worker._accepted_run_handles.add(handle)
+    assert worker._cleanup_bearing_predecessor() is None, "pure retained reuse unnecessarily serializes preparation"
+    domain._released = True
+    worker._release_domain_handle(domain, resources)
+    assert worker._cleanup_bearing_predecessor() is handle
+
+
+@pytest.mark.parametrize("reason", ["existing_cleanup", "nonretained_domain"])
+def test_retained_reuse_does_not_erase_real_cleanup_debt(retained_state, reason):
+    worker, domain, _releases = retained_state
+    resources = worker_mod._RunResources()
+    if reason == "existing_cleanup":
+        resources.requires_ordered_cleanup = True
+    else:
+        domain.retain_after_run = False
+    worker._building_run_resources = resources
+    worker._use_domain(domain)
+    worker._building_run_resources = None
+    handle = worker_mod.RunHandle(worker, 22, (domain,), resources)
+    worker._accepted_run_handles.add(handle)
+    assert worker._cleanup_bearing_predecessor() is handle
+
+
+@pytest.mark.parametrize("runtime", ["host_build_graph", "tensormap_and_ringbuffer"])
+@pytest.mark.parametrize("release_fails", [False, True])
+def test_domain_release_control_round_precedes_successor_allocation(monkeypatch, runtime, release_fails):
+    """Different collective controls must occupy every chip in the same order."""
+
+    worker = Worker(level=3, platform="a2a3", runtime=runtime, device_ids=[0, 1], num_sub_workers=0)
+    entered = [threading.Event(), threading.Event()]
+    resume = threading.Event()
+    allocated = []
+    attempted = threading.Event()
+    errors_at_unlock = []
+
+    lock = worker._domain_control_mu
+
+    class ObservedLock:
+        def __enter__(self):
+            if not lock.acquire(blocking=False):
+                attempted.set()
+                lock.acquire()
+
+        def __exit__(self, *_exc):
+            errors_at_unlock.append(worker._comm_domain_error)
+            lock.release()
+
+    monkeypatch.setattr(worker, "_domain_control_mu", ObservedLock())
+
+    class Controls:
+        def control_release_domain(self, chip, _request):
+            entered[chip].set()
+            assert resume.wait(10)
+            if release_fails and chip == 0:
+                raise RuntimeError("rank zero release unconfirmed")
+
+        def control_alloc_domain(self, chip, _request, reply_name):
+            allocated.append(chip)
+            reply = SharedMemory(name=reply_name)
+            try:
+                buf = reply.buf
+                assert buf is not None
+                worker_mod._DOMAIN_REPLY_HEADER.pack_into(buf, 0, 1, 0xC0, 0x1000, 4096, 0)
+            finally:
+                reply.close()
+
+    worker._worker = Controls()
+    requests = {i: cast(SharedMemory, SimpleNamespace(name=f"request-{i}")) for i in range(2)}
+    resources = worker_mod._RunResources()
+    worker._building_run_resources = resources
+    monkeypatch.setattr(worker, "_ensure_comm_base", lambda: None)
+    try:
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            release = pool.submit(
+                worker._dispatch_control_domain,
+                workers=(0, 1),
+                request_shms=requests,
+                reply_shms=None,
+                op="release",
+                allocation_id=7,
+            )
+            try:
+                assert all(event.wait(10) for event in entered)
+                allocate = pool.submit(
+                    worker._allocate_domain, name="new", workers=(0, 1), window_size=4096, buffers=[]
+                )
+                assert attempted.wait(10)
+                assert not allocated
+            finally:
+                resume.set()
+            if release_fails:
+                with pytest.raises(RuntimeError, match="rank zero release unconfirmed") as failure:
+                    release.result(timeout=10)
+                with pytest.raises(RuntimeError, match="admission stopped") as refusal:
+                    allocate.result(timeout=10)
+                assert errors_at_unlock[0] is failure.value
+                assert refusal.value.__cause__ is failure.value is worker._comm_domain_error
+                assert not allocated and not worker._comm_domain_alloc_errors
+                assert "new" not in worker._live_domains and "new" not in resources.live_domains
+                assert not resources.requires_ordered_cleanup
+            else:
+                release.result(timeout=10)
+                assert allocate.result(timeout=10) is worker._live_domains["new"]
+                assert sorted(allocated) == [0, 1]
+    finally:
+        worker._worker = None
+        worker._building_run_resources = None
+        worker._live_domains.clear()

@@ -106,6 +106,12 @@ int simpler_wait_run(DeviceContextHandle ctx, RuntimeHandle runtime) { return PT
 
 int simpler_wait_run_completion(DeviceContextHandle ctx, RuntimeHandle runtime) { return PTO_RUNTIME_ERR_INTERNAL; }
 
+int simpler_progress_run_observation(DeviceContextHandle, RuntimeHandle, int *complete) {
+    if (complete == nullptr) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+    *complete = 0;
+    return PTO_RUNTIME_ERR_INTERNAL;
+}
+
 int simpler_finalize_run(DeviceContextHandle ctx, RuntimeHandle runtime) { return PTO_RUNTIME_ERR_INTERNAL; }
 int simpler_finalize_run_with_delivery(DeviceContextHandle ctx, RuntimeHandle runtime, int) {
     return simpler_finalize_run(ctx, runtime);

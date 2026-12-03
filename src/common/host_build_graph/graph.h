@@ -163,10 +163,9 @@ struct Graph {
     int32_t tensor_arg_count;
     int32_t scalar_arg_count;
     int32_t predicate_count;
-    // Bytes the GraphExecution header, sub-task array and sub-task
-    // argument pools need in the outer Graph task's heap tail. Invocation
-    // boundaries live in the outer task payload's compact argument-pool regions
-    // instead.
+    // Execution storage bytes for the scalar-argument layout, including the
+    // GraphExecution header, sub-task records, argument pools and dependencies.
+    // Invocation boundary values live in the outer task payload's argument pools.
     uint32_t execution_storage_bytes;
     uint32_t off_fanout_offsets;
     uint32_t off_fanout_indices;

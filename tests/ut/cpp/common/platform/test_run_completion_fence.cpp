@@ -302,6 +302,39 @@ TEST(RunCompletionFenceTest, WaitRunsBothBoundariesWithTheGivenTimeout) {
     EXPECT_EQ(fence.poll(kRunA), Completion::Complete);
 }
 
+TEST(RunCompletionFenceTest, CooperativeWaitBudgetsEachBoundaryIndependently) {
+    FakeDevice device;
+    RunCompletionFence fence(device.ops());
+    launch(fence, device, kRunA);
+    using namespace std::chrono_literals;
+    const EventObservationBudget::TimePoint start{};
+    EXPECT_FALSE(fence.progress_wait(kRunA, 100, start).has_value());
+    device.complete_next(device.aicpu_stream(), 2);
+    EXPECT_FALSE(fence.progress_wait(kRunA, 100, start + 90ms).has_value());
+    EXPECT_FALSE(fence.progress_wait(kRunA, 100, start + 101ms).has_value());
+    EXPECT_EQ(device.waits(), 0);
+    device.complete_next(device.aicore_stream(), 2);
+    EXPECT_EQ(fence.progress_wait(kRunA, 100, start + 150ms), std::optional<int>(0));
+    EXPECT_EQ(device.waits(), 0);
+    EXPECT_EQ(fence.poll(kRunA), RunCompletionFence::Completion::Complete);
+}
+
+TEST(RunCompletionFenceTest, CooperativeExpiryPreservesTheActualSdkVerdict) {
+    FakeDevice device;
+    RunCompletionFence fence(device.ops());
+    launch(fence, device, kRunA);
+    using namespace std::chrono_literals;
+    const EventObservationBudget::TimePoint start{};
+    EXPECT_FALSE(fence.progress_wait(kRunA, 100, start).has_value());
+    EXPECT_FALSE(fence.progress_wait(kRunA, 100, start + 99ms).has_value());
+    EXPECT_EQ(device.waits(), 0);
+    device.fail_next_waits(1);
+    EXPECT_EQ(fence.progress_wait(kRunA, 100, start + 100ms), std::optional<int>(507047));
+    EXPECT_EQ(device.waits(), 1);
+    EXPECT_EQ(device.last_wait_timeout_ms(), 1);
+    EXPECT_EQ(fence.poll(kRunA), RunCompletionFence::Completion::Error);
+}
+
 TEST(RunCompletionFenceTest, WaitReportsTheDeviceErrorAndKeepsIt) {
     FakeDevice device;
     RunCompletionFence fence(device.ops());
@@ -314,6 +347,35 @@ TEST(RunCompletionFenceTest, WaitReportsTheDeviceErrorAndKeepsIt) {
     EXPECT_EQ(fence.boundary_error(kRunA, StreamRole::Aicpu), 507047);
     EXPECT_EQ(fence.boundary_error(kRunA, StreamRole::Aicore), 0);
     EXPECT_EQ(fence.poll(kRunA), Completion::Error);
+}
+
+TEST(RunCompletionFenceTest, SlicedWaitGetsSdkVerdictAtExpiryAndBudgetsEachBoundary) {
+    constexpr int kEventSyncTimeout = 507047;
+    FakeDevice device;
+    RunCompletionFence fence(device.ops());
+    launch(fence, device, kRunA);
+    using namespace std::chrono_literals;
+    const EventObservationBudget::TimePoint start{};
+
+    device.fail_next_waits(1);
+    EXPECT_EQ(fence.wait_slice(kRunA, 100, 20, kEventSyncTimeout, start), std::nullopt);
+    EXPECT_EQ(fence.boundary_error(kRunA, StreamRole::Aicpu), 0);
+    EXPECT_EQ(device.last_wait_timeout_ms(), 20);
+
+    // The host resumes after the deadline. AICPU completed after the slice.
+    device.complete_next(device.aicpu_stream(), 2);
+    EXPECT_EQ(fence.wait_slice(kRunA, 100, 20, kEventSyncTimeout, start + 110ms), std::nullopt);
+    EXPECT_EQ(device.last_wait_timeout_ms(), 1);
+    device.fail_next_waits(1);
+    EXPECT_EQ(fence.wait_slice(kRunA, 100, 20, kEventSyncTimeout, start + 140ms), std::nullopt);
+    EXPECT_EQ(device.last_wait_timeout_ms(), 20);
+
+    // This deadline belongs to the AICore event and still takes an SDK verdict.
+    device.fail_next_waits(1);
+    EXPECT_EQ(fence.wait_slice(kRunA, 100, 20, kEventSyncTimeout, start + 240ms), kEventSyncTimeout);
+    EXPECT_EQ(device.last_wait_timeout_ms(), 1);
+    EXPECT_EQ(fence.boundary_error(kRunA, StreamRole::Aicpu), 0);
+    EXPECT_EQ(fence.boundary_error(kRunA, StreamRole::Aicore), kEventSyncTimeout);
 }
 
 TEST(RunCompletionFenceTest, QueryFailureIsAnErrorNotPending) {

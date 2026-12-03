@@ -43,6 +43,8 @@ from __future__ import annotations
 #
 # The AICPU resolution thread writes ``resolve_standalone``, which PHASE_ALIASES
 # folds into ``resolve`` for a report.
+MARKER_PHASES = frozenset({"graph_localize", "graph_queued", "graph_external_ready", "graph_publish", "graph_complete"})
+
 PHASES_BY_PRODUCER = {
     "aicpu": frozenset(
         {
@@ -57,7 +59,8 @@ PHASES_BY_PRODUCER = {
             "graph_prepare",
             "resolve_standalone",
         }
-    ),
+    )
+    | MARKER_PHASES,
     "aicore": frozenset(
         {
             "complete",
@@ -208,11 +211,6 @@ PHASE_COLORS = {
 # use. ``resolve_standalone`` is this runtime's Resolve, recorded distinctly because
 # it stands alone on a dedicated thread rather than nesting inside a Complete bar.
 PHASE_ALIASES = {"resolve_standalone": "resolve"}
-
-# Every phase this runtime records is drawn on the scheduler track, so none is
-# held back from the bar set derived from PHASE_COLORS. tmr's marker phases are
-# the case this exists for.
-MARKER_PHASES = frozenset()
 
 # What a scheduler-overhead report calls each of this runtime's phases. Longer
 # than PHASE_DISPLAY_NAMES because a report row has to say what the phase did,

@@ -13,6 +13,7 @@
 
 #include <cstddef>
 #include <mutex>
+#include <optional>
 #include <utility>
 #include <vector>
 
@@ -176,48 +177,14 @@ public:
         const NativeRunIdentity &boundary_owner, bool boundaries_complete, int timeout_ms, bool wait_for_proofs = true
     ) {
         std::lock_guard<std::mutex> lock(mutex_);
-        int first_rc = 0;
-        for (Entry &entry : entries_) {
-            if (!entry.occupied || entry.boundary_owner != boundary_owner) continue;
-            if (!entry.reference.committed()) continue;
-            if (entry.shape == Shape::Own) {
-                if (!boundaries_complete) continue;
-                // The stream the proof is about comes from the token because
-                // the table is the token's holder, not a caller passing a role
-                // alongside it: an `Own` wait sits in the run's own AICPU
-                // stream, whose boundary is one of the two just observed.
-                int rc = entry.fence->release_wait_reference(entry.reference, entry.reference.waiter());
-                if (rc != 0) {
-                    if (first_rc == 0) first_rc = rc;
-                    continue;
-                }
-                clear(entry);
-                continue;
-            }
-            if (!entry.proof_recorded) continue;
-            bool complete = false;
-            int rc = ops_.query(entry.proof_event, &complete);
-            if (rc != 0) {
-                if (first_rc == 0) first_rc = rc;
-                continue;
-            }
-            if (!complete && boundaries_complete && wait_for_proofs) {
-                rc = ops_.wait(entry.proof_event, timeout_ms);
-                if (rc != 0) {
-                    if (first_rc == 0) first_rc = rc;
-                    continue;
-                }
-                complete = true;
-            }
-            if (!complete) continue;
-            rc = entry.fence->release_wait_reference(entry.reference, entry.reference.waiter());
-            if (rc != 0) {
-                if (first_rc == 0) first_rc = rc;
-                continue;
-            }
-            clear(entry);
-        }
-        return first_rc;
+        return *discharge_locked(boundary_owner, boundaries_complete, timeout_ms, wait_for_proofs, std::nullopt);
+    }
+
+    std::optional<int>
+    progress_discharge(const NativeRunIdentity &boundary_owner, int timeout_ms, EventObservationBudget::TimePoint now) {
+        std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
+        if (!lock.owns_lock()) return std::nullopt;
+        return discharge_locked(boundary_owner, true, timeout_ms, true, now);
     }
 
     /**
@@ -322,7 +289,62 @@ private:
         void *proof_event{nullptr};
         bool proof_recorded{false};
         bool occupied{false};
+        EventObservationBudget observation_budget;
     };
+
+    std::optional<int> discharge_locked(
+        const NativeRunIdentity &boundary_owner, bool boundaries_complete, int timeout_ms, bool wait_for_proofs,
+        std::optional<EventObservationBudget::TimePoint> now
+    ) {
+        int first_rc = 0;
+        for (Entry &entry : entries_) {
+            if (!entry.occupied || entry.boundary_owner != boundary_owner) continue;
+            if (!entry.reference.committed()) continue;
+            if (entry.shape == Shape::Own) {
+                if (!boundaries_complete) continue;
+                // The stream the proof is about comes from the token because
+                // the table is the token's holder, not a caller passing a role
+                // alongside it: an `Own` wait sits in the run's own AICPU
+                // stream, whose boundary is one of the two just observed.
+                int rc = entry.fence->release_wait_reference(entry.reference, entry.reference.waiter());
+                if (rc != 0) {
+                    if (first_rc == 0) first_rc = rc;
+                    continue;
+                }
+                clear(entry);
+                continue;
+            }
+            if (!entry.proof_recorded) continue;
+            bool complete = false;
+            int rc = ops_.query(entry.proof_event, &complete);
+            if (rc != 0) {
+                if (first_rc == 0) first_rc = rc;
+                continue;
+            }
+            if (!complete && boundaries_complete && wait_for_proofs) {
+                const auto step = entry.observation_budget.wait_pending(timeout_ms, now, [&](int budget_ms) {
+                    return ops_.wait(entry.proof_event, budget_ms);
+                });
+                // A later proof gets its own budget only when the current
+                // synchronization has answered. Preserve any earlier error.
+                if (!step) return first_rc == 0 ? std::nullopt : std::optional<int>(first_rc);
+                rc = *step;
+                if (rc != 0) {
+                    if (first_rc == 0) first_rc = rc;
+                    continue;
+                }
+                complete = true;
+            }
+            if (!complete) continue;
+            rc = entry.fence->release_wait_reference(entry.reference, entry.reference.waiter());
+            if (rc != 0) {
+                if (first_rc == 0) first_rc = rc;
+                continue;
+            }
+            clear(entry);
+        }
+        return first_rc;
+    }
 
     /** Keep the reused proof event; drop everything that belonged to one wait. */
     static void clear(Entry &entry) {
@@ -332,6 +354,7 @@ private:
         entry.fence = nullptr;
         entry.proof_recorded = false;
         entry.occupied = false;
+        entry.observation_budget.reset();
     }
 
     Entry *find(Shape shape, const NativeRunIdentity &waiter) {

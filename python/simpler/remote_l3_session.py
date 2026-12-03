@@ -69,7 +69,10 @@ from .global_comm_domain import (
     resolve_global_comm_capability,
 )
 from .remote_l3_protocol import (
+    HELLO_FEATURE_REMOTE_CHIP,
+    HOST_INLINE_WRITEBACK,
     HOST_TCP_TRANSPORT_PROFILE,
+    MAX_INLINE_PAYLOAD_BYTES,
     PROTOCOL_VERSION,
     CallableKind,
     ChipCallableBlobLocation,
@@ -363,12 +366,19 @@ def _prepare_register_callable(
         digest, _target, target_callable = _validate_python_import_command(command_payload)
         return digest, command.callable_kind, command.target_registry, target_callable
     if command.target_registry == RemoteRegistryTarget.INNER_L3_WORKER:
+        if int(manifest.get("remote_worker_level", 3)) != 3:
+            raise ValueError("INNER_L3_WORKER requires an L3 session")
         if command.callable_kind == CallableKind.PYTHON_IMPORT:
             digest, target, _target_callable = _validate_python_import_command(command_payload)
             return digest, command.callable_kind, command.target_registry, target
         if command.callable_kind == CallableKind.CHIP_CALLABLE:
             digest, callable_obj = _prepare_inner_chip_callable(command_payload, manifest)
             return digest, command.callable_kind, command.target_registry, callable_obj
+    if command.target_registry == RemoteRegistryTarget.REMOTE_CHIP_WORKER:
+        if int(manifest.get("remote_worker_level", 3)) != 2:
+            raise ValueError("REMOTE_CHIP_WORKER requires an L2 session")
+        digest, callable_obj = _prepare_inner_chip_callable(command_payload, manifest)
+        return digest, command.callable_kind, command.target_registry, callable_obj
     raise ValueError("unsupported remote callable target/kind combination")
 
 
@@ -473,6 +483,8 @@ def _install_manifest_inner_registry(
     manifest: dict[str, Any],
     inner_worker: Worker,
 ) -> dict[tuple[CallableKind, bytes], CallableHandle]:
+    if inner_worker.level == 2:
+        return {}
     entries = manifest.get("inner_l3_worker", [])
     if entries is None:
         return {}
@@ -587,6 +599,7 @@ def _materialize_task_args(
     worker_id: int,
     *,
     mint_inline_buffer: Callable[[int], Buffer],
+    host_writebacks: list[Buffer] | None = None,
 ) -> tuple[TaskArgs, list[Buffer]]:
     """The wire ``TaskArgs`` a remote TASK's orchestration function receives.
 
@@ -602,6 +615,7 @@ def _materialize_task_args(
         raise ValueError("remote TASK descriptor count does not match tensor count")
     task_args = TaskArgs()
     inline_backings: list[Buffer] = []
+    writeback_size = 0
 
     try:
         for tensor, sidecar in zip(args.tensors, args.remote_desc):
@@ -616,8 +630,15 @@ def _materialize_task_args(
             if tensor.byte_offset + desc.nbytes > tensor.buffer.nbytes:
                 raise ValueError("remote TASK descriptor view range exceeds the wire backing")
             if desc.address_space == RemoteAddressSpace.HOST_INLINE:
+                writeback = desc.flags == HOST_INLINE_WRITEBACK
+                if writeback:
+                    writeback_size += desc.nbytes
+                    if host_writebacks is None or writeback_size > MAX_INLINE_PAYLOAD_BYTES:
+                        raise ValueError("invalid Host writeback for remote TASK")
                 backing, byte_offset = _materialize_inline_payload(args, desc, mint_inline_buffer)
                 inline_backings.append(backing)
+                if writeback and host_writebacks is not None:
+                    host_writebacks.append(backing)
             else:
                 backing, byte_offset = _resolve_session_backing(desc, buffers, worker_id, placeholder=tensor.buffer)
             if int(tensor.byte_offset) != int(byte_offset):
@@ -659,6 +680,7 @@ def _materialize_inline_payload(
         raise ValueError("HOST_INLINE payload range exceeds inline arena")
     backing = mint_inline_buffer(len(payload))
     ctypes.memmove(backing.base, payload, len(payload))
+    backing.access = AccessMode.READWRITE if desc.flags == HOST_INLINE_WRITEBACK else AccessMode.READ
     return backing, 0
 
 
@@ -709,6 +731,7 @@ def _run_command_loop(  # noqa: PLR0912, PLR0915
     prepared_dispatcher: dict[bytes, Callable[..., Any]] = {}
     prepared_inner: dict[tuple[CallableKind, bytes], Any] = {}
     inner_handles: dict[tuple[CallableKind, bytes], CallableHandle] = dict(manifest_inner_handles or {})
+    chip_handle_stacks = {key: [handle] for key, handle in inner_handles.items()} if inner_worker.level == 2 else {}
     next_buffer_id = 1
     next_export_id = 1
     next_import_id = 1
@@ -753,6 +776,8 @@ def _run_command_loop(  # noqa: PLR0912, PLR0915
         cache never sees two different backings arrive under one identity.
         """
         nonlocal next_buffer_id
+        if inner_worker.level == 2:
+            return inner_worker.create_buffer(max(1, int(nbytes)))
         buffer_id = next_buffer_id
         next_buffer_id += 1
         return create_host_shared_buffer(
@@ -767,7 +792,7 @@ def _run_command_loop(  # noqa: PLR0912, PLR0915
         worker_id=worker_id,
         protocol_version=PROTOCOL_VERSION,
         comm_profile=str(manifest.get("comm_profile", GLOBAL_DOMAIN_PROFILE_SIM)),
-        feature_flags=0,
+        feature_flags=HELLO_FEATURE_REMOTE_CHIP if inner_worker.level == 2 else 0,
         ready_state=ReadyState.READY,
     )
     send_frame(conn, FrameHeader(FrameType.HELLO, session_id, worker_id, 0), encode_hello(hello))
@@ -800,7 +825,10 @@ def _run_command_loop(  # noqa: PLR0912, PLR0915
                             if digest not in prepared_dispatcher:
                                 raise KeyError("COMMIT_REGISTER_CALLABLE digest was not prepared")
                             dispatch_registry[digest] = prepared_dispatcher.pop(digest)
-                        elif registry == RemoteRegistryTarget.INNER_L3_WORKER:
+                        elif registry in (
+                            RemoteRegistryTarget.INNER_L3_WORKER,
+                            RemoteRegistryTarget.REMOTE_CHIP_WORKER,
+                        ):
                             key = (kind, digest)
                             if key not in prepared_inner:
                                 raise KeyError("COMMIT_REGISTER_CALLABLE inner digest was not prepared")
@@ -808,16 +836,20 @@ def _run_command_loop(  # noqa: PLR0912, PLR0915
                             if kind == CallableKind.PYTHON_IMPORT:
                                 handle = inner_worker._register_child_python_import(target, digest=digest)  # noqa: SLF001
                             elif kind == CallableKind.CHIP_CALLABLE:
-                                handle = inner_worker._register_child_chip(  # noqa: SLF001
-                                    target,
-                                    digest=digest,
-                                    publish_handle=True,
+                                handle = (
+                                    inner_worker.register(target)
+                                    if inner_worker.level == 2
+                                    else inner_worker._register_child_chip(  # noqa: SLF001
+                                        target, digest=digest, publish_handle=True
+                                    )
                                 )
                                 if handle is None:
                                     raise RuntimeError("INNER_L3_WORKER CHIP_CALLABLE install did not publish a handle")
                             else:
                                 raise ValueError("COMMIT_REGISTER_CALLABLE unsupported inner callable kind")
                             inner_handles[key] = handle
+                            if inner_worker.level == 2:
+                                chip_handle_stacks.setdefault(key, []).append(handle)
                             _publish_inner_handle(digest, handle)
                         else:
                             raise ValueError("COMMIT_REGISTER_CALLABLE target/kind mismatch")
@@ -828,7 +860,10 @@ def _run_command_loop(  # noqa: PLR0912, PLR0915
                         digest, kind, registry = _decode_digest_command(control.command_bytes)
                         if registry == RemoteRegistryTarget.REMOTE_TASK_DISPATCHER:
                             prepared_dispatcher.pop(digest, None)
-                        elif registry == RemoteRegistryTarget.INNER_L3_WORKER:
+                        elif registry in (
+                            RemoteRegistryTarget.INNER_L3_WORKER,
+                            RemoteRegistryTarget.REMOTE_CHIP_WORKER,
+                        ):
                             prepared_inner.pop((kind, digest), None)
                         _control_reply(
                             conn, manifest, header.sequence, control.control_name, control.control_version, 0, ""
@@ -840,13 +875,28 @@ def _run_command_loop(  # noqa: PLR0912, PLR0915
                                 raise ValueError("UNREGISTER_CALLABLE target/kind mismatch")
                             prepared_dispatcher.pop(digest, None)
                             dispatch_registry.pop(digest, None)
-                        elif registry == RemoteRegistryTarget.INNER_L3_WORKER:
+                        elif registry in (
+                            RemoteRegistryTarget.INNER_L3_WORKER,
+                            RemoteRegistryTarget.REMOTE_CHIP_WORKER,
+                        ):
                             key = (kind, digest)
                             prepared_inner.pop(key, None)
-                            handle = inner_handles.pop(key, None)
-                            if handle is not None:
-                                inner_worker.unregister(handle)
-                                _unpublish_inner_handle(digest)
+                            if inner_worker.level == 2:
+                                handles = chip_handle_stacks.get(key, [])
+                                if handles:
+                                    inner_worker.unregister(handles[-1])
+                                    handles.pop()
+                                if handles:
+                                    inner_handles[key] = handles[-1]
+                                else:
+                                    chip_handle_stacks.pop(key, None)
+                                    inner_handles.pop(key, None)
+                                    _unpublish_inner_handle(digest)
+                            else:
+                                handle = inner_handles.pop(key, None)
+                                if handle is not None:
+                                    inner_worker.unregister(handle)
+                                    _unpublish_inner_handle(digest)
                         else:
                             raise ValueError("UNREGISTER_CALLABLE target/kind mismatch")
                         _control_reply(
@@ -854,6 +904,13 @@ def _run_command_loop(  # noqa: PLR0912, PLR0915
                         )
                     elif control.control_name == ControlName.PREPARE_CALLABLE:
                         digest, kind, registry = _decode_digest_command(control.command_bytes)
+                        if registry == RemoteRegistryTarget.REMOTE_CHIP_WORKER:
+                            if inner_worker.level != 2 or (kind, digest) not in inner_handles:
+                                raise KeyError("PREPARE_CALLABLE names an unregistered CHIP callable")
+                            _control_reply(
+                                conn, manifest, header.sequence, control.control_name, control.control_version, 0, ""
+                            )
+                            continue
                         if (
                             registry != RemoteRegistryTarget.REMOTE_TASK_DISPATCHER
                             or kind != CallableKind.PYTHON_IMPORT
@@ -1273,27 +1330,55 @@ def _run_command_loop(  # noqa: PLR0912, PLR0915
                 send_frame(conn, FrameHeader(FrameType.COMPLETION, session_id, worker_id, header.sequence), payload)
                 continue
 
+            terminate_endpoint = False
             try:
                 task = decode_task_payload(frame.payload)
-                orch_fn = dispatch_registry.get(task.callable_digest)
+                orch_fn = (
+                    inner_handles.get((CallableKind.CHIP_CALLABLE, task.callable_digest))
+                    if inner_worker.level == 2
+                    else dispatch_registry.get(task.callable_digest)
+                )
                 if orch_fn is None:
                     raise KeyError(f"remote TASK dispatcher has no callable hashid {task.callable_digest.hex()}")
+                host_writebacks: list[Buffer] = []
                 task_args, inline_backings = _materialize_task_args(
-                    task.args, buffers, worker_id, mint_inline_buffer=mint_session_buffer
+                    task.args,
+                    buffers,
+                    worker_id,
+                    mint_inline_buffer=mint_session_buffer,
+                    host_writebacks=host_writebacks if inner_worker.level == 2 else None,
                 )
+                retain_inline_backings = False
                 try:
                     task.config.output_prefix = _level_capture_prefix(task.config.output_prefix, inner_worker)
+                    terminate_endpoint = inner_worker.level == 2
                     inner_worker.run(orch_fn, task_args, task.config)
                     # Hook-owned invocation state can outlive the Python graph
                     # callback. Retire it only after Worker.run drains the DAG;
                     # a failed/uncertain run retains it until worker shutdown.
                     if task_completed is not None:
                         task_completed()
+                    host_writeback = b"".join(
+                        ctypes.string_at(backing.base, backing.nbytes) for backing in host_writebacks
+                    )
+                except BaseException:
+                    if terminate_endpoint:
+                        retain_inline_backings = True
+                        inner_worker._close_framework()  # noqa: SLF001
+                    raise
                 finally:
-                    for backing in inline_backings:
-                        backing.close()
-                payload = encode_completion(header.sequence, 0, "")
+                    if not retain_inline_backings:
+                        for backing in inline_backings:
+                            if inner_worker.level == 2:
+                                inner_worker.release_buffer(backing)
+                            else:
+                                backing.close()
+                payload = encode_completion(header.sequence, 0, "", host_writeback)
             except BaseException as exc:  # noqa: BLE001
+                # A failure after entering the L2 runtime belongs to the MPI
+                # rank failure drain. A rejected descriptor leaves the L2 live.
+                if terminate_endpoint:
+                    raise
                 payload = encode_completion(
                     header.sequence,
                     1,

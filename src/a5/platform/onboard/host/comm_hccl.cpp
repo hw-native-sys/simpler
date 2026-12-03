@@ -23,9 +23,9 @@
  */
 
 #include "platform_comm/comm.h"
+#include "platform_comm/domain_allocation_views.h"
 #include "platform_comm/comm_context.h"
 #include "platform_comm/comm_domain_onboard.h"
-#include "platform_comm/urma_workspace_layout.h"
 #include "platform_comm/ccu/ccu_domain_owner.h"
 #include "ccu_domain_backend_hcomm.h"
 #include "task_interface/ccu_module_package.h"
@@ -107,6 +107,7 @@ struct DomainPeerWindow {
 };
 
 struct DomainHostPeerWindow {
+    uint64_t device_base = 0;
     void *host = nullptr;
     bool registered = false;
 };
@@ -143,7 +144,7 @@ struct DomainAllocation {
     bool host_registered = false;
     bool initialized = false;
     bool cleanup_failed = false;
-    CommWorkspaceConfig workspace_config{1, 0, COMM_CCU_MODE_SCHED};
+    CommWorkspaceConfig workspace_config{1, 0, COMM_CCU_MODE_SCHED, 1, 0, {}};
     uint32_t urma_aiv_count = pto::comm::urma::kUrmaAutoAivCount;
     CcuCallableRegistration *ccu = nullptr;
     std::shared_ptr<simpler::ccu::HcommDomainChannels> ccu_channels;
@@ -998,9 +999,7 @@ static int init_urma_workspace(
         LOG_ERROR("[comm rank %d] URMA GetWorkspaceSize rejected configuration", h->rank);
         return COMM_DOMAIN_URMA_INIT_FAILED;
     }
-    const uint64_t allocation_size = simpler::urma::sender_view_offset(workspace_size, alloc.urma_aiv_count);
-    if (allocation_size == UINT64_MAX ||
-        aclrtMalloc(&alloc.urma_workspace_addr, allocation_size, ACL_MEM_MALLOC_HUGE_FIRST) != ACL_SUCCESS) {
+    if (aclrtMalloc(&alloc.urma_workspace_addr, workspace_size, ACL_MEM_MALLOC_HUGE_FIRST) != ACL_SUCCESS) {
         return COMM_DOMAIN_URMA_INIT_FAILED;
     }
     pto::comm::Workspace workspace{};
@@ -1022,11 +1021,6 @@ static int init_urma_workspace(
     if (workspace.addr != alloc.urma_workspace_addr || workspace.bytes == 0 || workspace.bytes > workspace_size) {
         LOG_ERROR("[comm rank %d] URMA manager returned an invalid workspace descriptor", h->rank);
         return COMM_DOMAIN_URMA_WORKSPACE_INVALID;
-    }
-    const uint64_t views_offset = simpler::urma::sender_view_offset(workspace.bytes, 0);
-    const uint64_t views_size = allocation_size - views_offset;
-    if (aclrtMemset(static_cast<uint8_t *>(workspace.addr) + views_offset, views_size, 0, views_size) != ACL_SUCCESS) {
-        return COMM_DOMAIN_URMA_INIT_FAILED;
     }
     return 0;
 } catch (const std::exception &e) {
@@ -2202,7 +2196,8 @@ static int import_host_peer_window(
         LOG_ERROR("[comm rank %d] Host peer %u device address failed: %d", h->rank, peer, static_cast<int>(status));
         return -1;
     }
-    device_base = reinterpret_cast<uint64_t>(device);
+    window.device_base = reinterpret_cast<uint64_t>(device);
+    device_base = window.device_base;
     return 0;
 }
 
@@ -2328,7 +2323,10 @@ static int allocate_domain_windows(
         return COMM_DOMAIN_URMA_CONFIG_INVALID;
     }
     const CommWorkspaceConfig config =
-        workspace_config ? *workspace_config : CommWorkspaceConfig{1, 0, COMM_CCU_MODE_SCHED};
+        workspace_config ? *workspace_config : CommWorkspaceConfig{1, 0, COMM_CCU_MODE_SCHED, 1, 0, {}};
+    if (config.rdma_qp_num > 1 || config.rdma_base_port != 0 || config.rdma_local_ip[0] != '\0') {
+        return COMM_DOMAIN_WORKSPACE_UNSUPPORTED;
+    }
     if (config.ccu_mode > COMM_CCU_MODE_SCHED) {
         LOG_ERROR("[comm rank %d] alloc_domain: invalid CCU mode %u", h->rank, config.ccu_mode);
         return -1;
@@ -2429,6 +2427,32 @@ static int allocate_domain_windows(
     if (h) h->cleanup_failed = true;
     publish_host_cleanup_failure(h);
     return COMM_RECLAMATION_UNCONFIRMED;
+}
+
+extern "C" int comm_query_domain_allocation(
+    CommHandle h, uint64_t allocation_id, CommAllocationSpan *spans, size_t capacity, size_t *count_out
+) try {
+    if (count_out == nullptr) return -1;
+    *count_out = 0;
+    if (h == nullptr) return -1;
+    const auto found = h->domain_allocations.find(allocation_id);
+    if (found == h->domain_allocations.end() || !found->second) return -1;
+    const auto &owner = *found->second;
+    if (owner.device_ctx == nullptr || !owner.initialized || owner.cleanup_failed || h->cleanup_failed) return -1;
+    std::vector<CommAllocationSpan> views;
+    views.reserve(owner.peer_windows.size() + owner.host_peer_windows.size() + 2);
+    views.push_back({reinterpret_cast<uint64_t>(owner.device_ctx), sizeof(CommContext)});
+    views.push_back({reinterpret_cast<uint64_t>(owner.local_buf), owner.mapping_size});
+    for (const auto &peer : owner.peer_windows) {
+        views.push_back({reinterpret_cast<uint64_t>(peer.address), owner.mapping_size});
+    }
+    for (const auto &peer : owner.host_peer_windows) {
+        if (peer.registered) views.push_back({peer.device_base, owner.mapping_size});
+    }
+    return simpler::comm::publish_domain_allocation_views(views, spans, capacity, count_out);
+} catch (...) {
+    if (count_out != nullptr) *count_out = 0;
+    return -1;
 }
 
 extern "C" int comm_alloc_domain_windows(

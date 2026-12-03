@@ -791,6 +791,30 @@ TEST_F(OrchestratorFixture, OutputAndOutputExistingAreInsertOnly) {
     }
 }
 
+TEST_F(OrchestratorFixture, ReleasingOneRunDoesNotWaitForCompactionWhileAnotherIsOpen) {
+    orch.close_run_submission(run_id);
+    orch.wait_run(run_id);
+    const RunId next = orch.begin_run();
+    std::mutex scheduler_mutex;
+    orch.set_scheduler_loop_mutex(&scheduler_mutex);
+    std::unique_lock<std::mutex> held(scheduler_mutex);
+    std::promise<void> entered;
+    auto started = entered.get_future();
+    auto release = std::async(std::launch::async, [&]() {
+        entered.set_value();
+        orch.release_run(run_id);
+    });
+    started.wait();
+    const auto state = release.wait_for(std::chrono::milliseconds(250));
+    held.unlock();
+    release.get();
+    EXPECT_EQ(state, std::future_status::ready);
+    orch.close_run_submission(next);
+    orch.wait_run(next);
+    orch.release_run(next);
+    orch.set_scheduler_loop_mutex(nullptr);
+}
+
 TEST_F(OrchestratorFixture, EmptyRunCompletesWhenSubmissionCloses) {
     EXPECT_FALSE(orch.run_done(run_id));
     orch.close_run_submission(run_id);

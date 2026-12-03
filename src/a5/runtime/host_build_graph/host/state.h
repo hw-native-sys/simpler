@@ -508,9 +508,10 @@ inline int publish_calendar_state(
         const uint32_t tensors = static_cast<uint32_t>(payload.tensor_count);
         const uint32_t scalars = static_cast<uint32_t>(payload.scalar_count);
         uint64_t arguments_address = 0;
-        const void *arguments =
-            reinterpret_cast<const uint8_t *>(uploaded_sm) + device_segments.scalar_pool + id * sizeof(DispatchPayload);
-        if (!image_address(arguments, sizeof(DispatchPayload), arguments_address)) return PTO_RUNTIME_ERR_INTERNAL;
+        const auto *arguments = reinterpret_cast<const DispatchPayload *>(
+            reinterpret_cast<const uint8_t *>(uploaded_sm) + device_segments.scalar_pool
+        );
+        if (!image_address(&arguments[id], sizeof(DispatchPayload), arguments_address)) return PTO_RUNTIME_ERR_INTERNAL;
         if (input.has_predicate &&
             !image_address(&payload.predicate, sizeof(payload.predicate), counters[id].predicate_address))
             return PTO_RUNTIME_ERR_INTERNAL;
@@ -521,7 +522,7 @@ inline int publish_calendar_state(
                     runtime->get_function_bin_addr(task_metadata[id].kernel_ids[lane]), address_space
                 );
         const auto prepared = percounter_prepare_argument_metadata(
-            counters[id], functions, input.active_mask, arguments_address, tensors, scalars
+            counters[id], functions, input.active_mask, arguments_address, arguments[id], tensors, scalars
         );
         if (prepared != SchedulerGraphResult::OK) {
             LOG_ERROR(
@@ -613,6 +614,16 @@ inline int publish_calendar_state(
         SCHEDULER_RUNTIME_MODE_CALENDAR, device_base + layout.control_offset, lifecycle_notify,
         device_base + layout.control_offset + offsetof(PercounterControl, rejected_exit)
     );
+    const bool has_idle_tail = calendar.range_worker_end[0] < cluster_count ||
+                               calendar.range_worker_end[1] < static_cast<uint32_t>(worker_count);
+    if (has_idle_tail && layout.profiling_level == 0 && dump_offset == 0 && !api->pmu_enabled() &&
+        !calendar.has_task_timing && std::none_of(range_inputs.begin(), range_inputs.end(), [](const auto &input) {
+            return input.sample;
+        })) {
+        // An all-empty calendar encodes zero and uses the full worker path.
+        runtime->dev.scheduler_bootstrap.calendar_worker_limits =
+            calendar.range_worker_end[0] | (calendar.range_worker_end[1] << 16);
+    }
     if (api != nullptr) api->record_scheduler_runtime_mode(SCHEDULER_RUNTIME_MODE_CALENDAR);
     runtime->add_pending_metadata(
         device_state, host_base, static_cast<size_t>(layout.upload_size), HostPhaseKind::Count, {}

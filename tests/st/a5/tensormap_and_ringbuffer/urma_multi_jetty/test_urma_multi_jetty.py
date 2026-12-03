@@ -56,7 +56,7 @@ def multi_jetty_orch(orch, callables, task_args, config):
         for name in ("out", "result", "records", "observations"):
             args.add_tensor(_rehosted_ref_for(task_args, getattr(task_args, name)), TensorArgType.OUTPUT_EXISTING)
         args.add_scalar(domain.device_context(0, workspace_engines=("urma",)))
-        for name in ("elems", "slots", "waves", "repeats", "put"):
+        for name in ("elems", "slots", "waves", "repeats", "put", "reuse_session"):
             args.add_scalar(getattr(task_args, name))
         orch.submit_next_level(callables.multi_jetty, args, config, worker=0)
 
@@ -95,14 +95,14 @@ class _UrmaMultiJetty(SceneTestCase):
                 "orchestration": {
                     "source": "kernels/orchestration/multi_jetty_orch.cpp",
                     "function_name": "aicpu_orchestration_entry",
-                    "signature": [D.IN, D.IN, D.OUT, D.OUT, D.OUT, D.OUT] + [D.IN] * 6,
+                    "signature": [D.IN, D.IN, D.OUT, D.OUT, D.OUT, D.OUT] + [D.IN] * 7,
                 },
                 "incores": [
                     {
                         "func_id": 0,
                         "source": "kernels/aiv/kernel_transfer.cpp",
                         "core_type": "aiv",
-                        "signature": [D.IN, D.IN, D.OUT, D.OUT] + [D.IN] * 5,
+                        "signature": [D.IN, D.IN, D.OUT, D.OUT] + [D.IN] * 6,
                     },
                     {
                         "func_id": 1,
@@ -127,10 +127,10 @@ class _UrmaMultiJetty(SceneTestCase):
         phases = params["waves"] + params["put"]
         pattern = torch.arange(TILE_ELEMS, dtype=torch.float32).remainder_(251).add_(10)
         source = pattern.repeat(slots, elems // TILE_ELEMS)
-        for sender in range(slots):
-            source[sender].add_(10000 * sender)
+        for slot in range(slots):
+            source[slot].add_(10000 * slot)
             for chunk, offset in enumerate(range(0, elems, CHUNK_ELEMS)):
-                source[sender, offset : offset + CHUNK_ELEMS].add_(1000 * chunk)
+                source[slot, offset : offset + CHUNK_ELEMS].add_(1000 * chunk)
         return TaskArgsBuilder(
             TensorArg("source", source.flatten()),
             TensorArg("out", torch.zeros(slots * elems)),
@@ -139,6 +139,7 @@ class _UrmaMultiJetty(SceneTestCase):
             TensorArg("observations", torch.zeros(phases * slots * OBSERVATION_WORDS, dtype=torch.int64)),
             *(Scalar(key, params[key]) for key in ("elems", "slots", "waves", "repeats", "put", "jetties")),
             Scalar("sq_depth", params.get("sq_depth", 0)),
+            Scalar("reuse_session", int(params.get("reuse_session", False))),
         )
 
     def compute_golden(self, args, params):
@@ -166,18 +167,19 @@ class _UrmaMultiJetty(SceneTestCase):
         durations = []
         first_rows = []
         for phase in range(phases):
-            assert len(set(records[phase, :, 1].tolist())) == slots, "SPMD senders share a queue owner"
             phase_rows = set()
+            repeats = params["repeats"] if phase < waves else 1
+            sessions = 1 if params.get("reuse_session") else repeats
+            rounds, remainder = divmod(chunks * repeats // sessions, jetties)
             for logical in range(slots):
                 record = records[phase, logical]
                 observed = observations[phase, logical]
-                repeats = params["repeats"] if phase < waves else 1
                 assert int(record[5]) == chunks * repeats, "wrong number of per-chunk completion targets"
                 assert int(record[14]) == logical
                 assert int(record[3]) == 1
-                sender = int(record[1])
+                qp_idx_base = int(record[1])
                 rows_per_peer = int(record[4])
-                assert 0 <= sender * jetties < rows_per_peer
+                assert 0 <= qp_idx_base <= rows_per_peer - jetties
                 queues = record[HEADER_WORDS:].reshape(MAX_JETTIES, QUEUE_WORDS)
                 tails = observed[2 : 2 + MAX_JETTIES * 2].reshape(MAX_JETTIES, 2)
                 for jetty in range(jetties):
@@ -185,10 +187,10 @@ class _UrmaMultiJetty(SceneTestCase):
                     row = int(queue[0])
                     if params.get("sq_depth", 0):
                         assert int(queue[1]) >= params["sq_depth"], "SQ capacity is below the requested depth"
-                    assert row == rows_per_peer + sender * jetties + jetty
+                    assert row == rows_per_peer + qp_idx_base + jetty
                     assert row not in phase_rows, "distinct AIV queue groups overlap"
                     phase_rows.add(row)
-                    required = (chunks // jetties + int(jetty < chunks % jetties)) * repeats
+                    required = (rounds + int(jetty < remainder)) * sessions
                     posted_bb = (int(queue[7]) - int(queue[3])) & COUNTER_MASK
                     posted_cqe = (int(queue[8]) - int(queue[5])) & COUNTER_MASK
                     assert posted_bb == posted_cqe == required, (
@@ -216,7 +218,7 @@ class _UrmaMultiJetty(SceneTestCase):
                     if phase == 0:
                         first_rows.append(
                             {
-                                "sender": sender,
+                                "qp_idx_base": qp_idx_base,
                                 "row": row,
                                 "posted_bb": posted_bb,
                                 "posted_cqe": posted_cqe,
@@ -292,8 +294,9 @@ class TestUrmaMultiJettyBoundaries(_UrmaMultiJetty):
 @scene_test(level=3, runtime="tensormap_and_ringbuffer")
 class TestUrmaMultiJettySmallRequests(_UrmaMultiJetty):
     CASES = [
-        _case(f"small_{'put' if put else 'get'}", elems=TILE_ELEMS, put=put, repeats=16, waves=4, manual=True)
-        for put in (0, 1)
+        _case("small_get", elems=TILE_ELEMS, repeats=16, waves=4, manual=True),
+        _case("small_put", elems=TILE_ELEMS, put=1, repeats=16, waves=4, manual=True),
+        _case("reused_small", elems=TILE_ELEMS, put=1, repeats=5, waves=1, reuse_session=True, manual=True),
     ]
 
 

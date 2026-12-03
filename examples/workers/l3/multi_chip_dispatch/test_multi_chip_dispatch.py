@@ -9,15 +9,21 @@
 """Hardware ST for examples/workers/l3/multi_chip_dispatch."""
 
 import ctypes
+import importlib.util
 import os
+import shutil
 import struct
 import subprocess
 import sys
 from pathlib import Path
 
+import _task_interface
 import pytest
+from simpler.mpi_direct_supervisor import _detect_launcher_family
 from simpler.task_interface import CallConfig, DataType, TaskArgs, TensorArgType, _bind_host_log_session_directory
 from simpler.worker import Worker
+
+from simpler_setup.torch_interop import make_tensor_arg
 
 from .main import N_COLS, N_ROWS, build_chip_callable
 
@@ -124,3 +130,86 @@ def _check_exec_heap_slices(st_platform, st_device_ids):
     for pid in pids:
         with pytest.raises(ChildProcessError):
             os.waitpid(pid, os.WNOHANG)
+
+
+_MPI_DISPATCH_SKIP = "standalone Direct MPI requires Linux, native MPICH and mpi4py"
+
+
+@pytest.mark.platforms(["a2a3sim", "a2a3"])
+@pytest.mark.coverage_skip(platforms=["a2a3"], reason=_MPI_DISPATCH_SKIP)
+@pytest.mark.runtime("tensormap_and_ringbuffer")
+@pytest.mark.device_count(1)
+def test_direct_mpi_chip_dispatch(st_platform, st_device_ids):
+    mpirun = shutil.which("mpirun")
+    if (
+        sys.platform != "linux"
+        or mpirun is None
+        or not hasattr(_task_interface, "_MpiDirectProgress")
+        or importlib.util.find_spec("mpi4py") is None
+        or _detect_launcher_family(mpirun) != "mpich"
+    ):
+        pytest.skip(_MPI_DISPATCH_SKIP)
+    script = (
+        "import sys\n"
+        "from examples.workers.l3.multi_chip_dispatch.test_multi_chip_dispatch import _check_direct_mpi_chip_dispatch\n"
+        "_check_direct_mpi_chip_dispatch(sys.argv[1], int(sys.argv[2]))"
+    )
+    subprocess.run(
+        [sys.executable, "-c", script, st_platform, str(st_device_ids[0])],
+        cwd=Path(__file__).resolve().parents[4],
+        check=True,
+        timeout=120,
+    )
+
+
+def _check_direct_mpi_chip_dispatch(platform, device_id):
+    import torch  # noqa: PLC0415 -- the example configures the process before loading torch
+
+    shape = (N_ROWS, N_COLS)
+    lhs = torch.full(shape, 2.0).share_memory_()
+    rhs = torch.full(shape, 5.0).share_memory_()
+    out = torch.full(shape, -77.0).share_memory_()
+    oversized = torch.empty(1024 * 1024 // lhs.element_size() + 1)
+    worker = Worker(
+        level=3,
+        platform=platform,
+        runtime="tensormap_and_ringbuffer",
+        controller_host="127.0.0.1",
+        device_ids=[device_id],
+    )
+    chip = build_chip_callable(platform)
+    first = worker.register(chip)
+    second = worker.register(chip)
+
+    def run(handle, left, right, expected, tag=TensorArgType.INPUT):
+        out.fill_(-77)
+
+        def graph(orch, _args, config):
+            task = TaskArgs()
+            task.add_tensor(make_tensor_arg(worker, left), tag)
+            task.add_tensor(make_tensor_arg(worker, right), tag)
+            task.add_tensor(make_tensor_arg(worker, out))
+            orch.submit_next_level(handle, task, config, worker=0)
+
+        worker.run(graph)
+        torch.testing.assert_close(out, torch.full_like(out, expected), rtol=0, atol=0)
+
+    try:
+        worker.init()
+        run(first, lhs, rhs, 7)
+        run(first, lhs, lhs, 4, tag=TensorArgType.NO_DEP)
+        worker.unregister(first)
+        run(second, lhs, rhs, 7)
+
+        def reject(orch, _args, config):
+            task = TaskArgs()
+            task.add_tensor(make_tensor_arg(worker, oversized), TensorArgType.INPUT)
+            orch.submit_next_level(second, task, config, worker=0)
+
+        with pytest.raises(ValueError, match="exceeds the inline byte limit"):
+            worker.run(reject)
+        run(second, lhs, rhs, 7)
+        worker.unregister(second)
+        run(worker.register(chip), lhs, rhs, 7)
+    finally:
+        worker.close()

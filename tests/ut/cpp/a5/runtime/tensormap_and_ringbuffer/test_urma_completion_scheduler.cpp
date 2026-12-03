@@ -25,7 +25,13 @@ namespace {
 using pto::comm::urma::UrmaCqCtx;
 using pto::comm::urma::UrmaInfo;
 using pto::comm::urma::UrmaWQCtx;
-using pto2::urma_backend::poll_urma_event_handle;
+
+CompletionPollResult poll_urma_event(uint32_t row, uint32_t target_bb, uint32_t target_cqe, uint64_t workspace) {
+    simpler::comm::async::HostAtomicIo io;
+    return simpler::comm::async::urma::poll(
+        simpler::comm::async::urma::event_token(row, target_bb, target_cqe, workspace), io
+    );
+}
 
 constexpr uint32_t kRows = 8;
 constexpr uint32_t kDepth = 8;
@@ -78,14 +84,14 @@ struct WorkspaceFixture {
     }
 
     CompletionPollResult poll(uint32_t row, uint32_t target_bb, uint32_t target_cqe) {
-        return poll_urma_event_handle(((static_cast<uint64_t>(row) << 32) | target_bb), addr(), target_cqe);
+        return poll_urma_event(row, target_bb, target_cqe, addr());
     }
 };
 
 }  // namespace
 
 TEST(A5UrmaCompletionScheduler, NullWorkspaceFailsEvenForZeroTarget) {
-    const auto result = poll_urma_event_handle(0, 0, 0);
+    const auto result = poll_urma_event(0, 0, 0, 0);
     EXPECT_EQ(result.state, CompletionPollState::FAILED);
     EXPECT_EQ(result.error_code, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
 }

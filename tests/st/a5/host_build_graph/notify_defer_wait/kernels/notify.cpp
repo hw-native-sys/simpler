@@ -65,8 +65,19 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t *args) {
             send_notification(remote(comm, counters, peer) + comm->rankId * 32, 1, pto::comm::NotifyOp::AtomicAdd);
         }
     } else if (role == 2) {
-        for (uint32_t peer = 0; peer < comm->rankNum; ++peer)
+        constexpr uint32_t kElementsPerCacheLine = 64 / sizeof(float);
+        for (uint32_t peer = 0; peer < comm->rankNum; ++peer) {
+            const uint32_t offset = peer * count;
+            if (peer == comm->rankId) {
+                for (uint32_t index = 0; index < count; ++index)
+                    result[offset + index] = -17.0F;
+                continue;
+            }
+            for (uint32_t index = 0; index < count; index += kElementsPerCacheLine)
+                dcci(mailbox + offset + index, SINGLE_CACHE_LINE);
+            dsb((mem_dsb_t)0);
             for (uint32_t index = 0; index < count; ++index)
-                result[peer * count + index] = peer == comm->rankId ? -17.0F : mailbox[peer * count + index] + 1.0F;
+                result[offset + index] = mailbox[offset + index] + 1.0F;
+        }
     }
 }
