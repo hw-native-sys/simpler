@@ -343,7 +343,7 @@ void SchedulerContext::dispatch_shape(
     if (!cores.has_value()) return;
 
     while (cores.has_value() && !stop_dispatch) {
-        int want = cores.count();
+        int want = (priority == MixPriority::ReadySync) ? 1 : cores.count();
         CapturedReadySlot batch[CoreTracker::MAX_CLUSTERS * 3];
         int got = pop_ready_tasks_batch(disp_queues, shape, thread_idx, batch, want);
         if (got == 0) break;
@@ -439,13 +439,16 @@ void SchedulerContext::dispatch_shape(
                     }
                 }
                 if (!selected_mix_clusters.has_value()) {
-                    if (!requeue_ready_tasks(
-                            thread_idx, disp_queues[static_cast<int32_t>(shape)], &batch[bi], 1, shape
-                        )) {
-                        stop_dispatch = true;
-                        return;
+                    if (is_pending || !slot_state->task_attrs.requires_sync_start() ||
+                        slot_state->logical_block_num <= tracker.get_cluster_count()) {
+                        if (!requeue_ready_tasks(
+                                thread_idx, disp_queues[static_cast<int32_t>(shape)], &batch[bi], 1, shape
+                            )) {
+                            stop_dispatch = true;
+                            return;
+                        }
+                        continue;
                     }
-                    continue;
                 }
             }
 
@@ -478,7 +481,7 @@ void SchedulerContext::dispatch_shape(
                         }
                         continue;
                     }
-                    if (!enter_drain_mode(slot_state, slot_state->logical_block_num)) {
+                    if (!enter_ready_drain(thread_idx, slot_state, slot_state->logical_block_num)) {
                         if (!requeue_ready_tasks(
                                 thread_idx, disp_queues[static_cast<int32_t>(shape)], &batch[bi], 1, shape
                             )) {
@@ -609,25 +612,38 @@ void SchedulerContext::dispatch_ready_tasks(
     LaneMask observed = LaneMask::none();
 
     // Tier 0: ready sync_start cohorts take cores before any regular ready task
-    // (sync_start > MIX > C/V within the normal source). Same order and machinery,
-    // fed from ready_sync_queues; an oversized cohort arms the stop-the-world drain
-    // (stop_dispatch), which also short-circuits the regular tier below.
-    run_staging_order(
-        thread_idx, pmu_active,
-        [&](ResourceShape shape, CoreTracker::DispatchPhase phase) {
-            dispatch_shape(
-                thread_idx, sched_->ready_sync_queues, shape, phase, tracker, stop_dispatch, made_progress, try_pushed,
-                MixPriority::ReadySync, observed
-            );
-            return stop_dispatch;
-        },
-        [&] {
-            return unreserved_mix_lanes(MixPriority::ReadySync, observed);
+    // (sync_start > MIX > C/V within the normal source). Sync_start only dispatches
+    // onto idle running slots, so skipping Phase::PENDING avoids fruitless pop/requeue.
+    // Run Tier 0 before the free-slot fast exit so wide MIX sync_start tasks can
+    // still enter READY_SS_GATE while all cores are running prior work.
+    if (sched_->ready_sync_queues[static_cast<int>(ResourceShape::MIX)].size() != 0 ||
+        sched_->ready_sync_queues[static_cast<int>(ResourceShape::AIC)].size() != 0 ||
+        sched_->ready_sync_queues[static_cast<int>(ResourceShape::AIV)].size() != 0) {
+        using Phase = CoreTracker::DispatchPhase;
+        static constexpr ResourceShape order[2][2] = {
+            {ResourceShape::AIC, ResourceShape::AIV},
+            {ResourceShape::AIV, ResourceShape::AIC},
+        };
+        dispatch_shape(
+            thread_idx, sched_->ready_sync_queues, ResourceShape::MIX, Phase::IDLE, tracker, stop_dispatch,
+            made_progress, try_pushed, MixPriority::ReadySync, observed
+        );
+        if (!stop_dispatch) {
+            for (ResourceShape shape : order[thread_idx & 1]) {
+                dispatch_shape(
+                    thread_idx, sched_->ready_sync_queues, shape, Phase::IDLE, tracker, stop_dispatch, made_progress,
+                    try_pushed, MixPriority::ReadySync, observed
+                );
+                if (stop_dispatch) break;
+            }
         }
-    );
-    if (stop_dispatch) return;
+        if (stop_dispatch) return;
+    }
 
-    // Tier 1: regular ready work.
+    // Fast local exit for regular ready work: every owned core has running + pending occupied.
+    if (!tracker.has_any_free_slot()) return;
+
+    // Tier 1: regular ready work (keep ChipReadyQueue enqueue/dequeue cache-line split intact).
     run_staging_order(
         thread_idx, pmu_active,
         [&](ResourceShape shape, CoreTracker::DispatchPhase phase) {
@@ -861,6 +877,13 @@ int32_t SchedulerContext::try_early_dispatch(
     //     regular ready_queues) strictly precedes early — there is no real ready task
     //     to delay only when every normal queue is drained.
     if (pmu_active || !tracker.has_any_free_slot()) return 0;
+    if (sched_->early_sync_start_queue.size() == 0 &&
+        sched_->early_dispatch_queues[static_cast<int>(ResourceShape::MIX)].size() == 0 &&
+        sched_->early_dispatch_queues[static_cast<int>(ResourceShape::AIC)].size() == 0 &&
+        sched_->early_dispatch_queues[static_cast<int>(ResourceShape::AIV)].size() == 0) {
+        return 0;
+    }
+    if (drain_state_.sync_start_pending.load(std::memory_order_acquire) != 0) return 0;
     for (int s = 0; s < NUM_RESOURCE_SHAPES; s++) {
         if (sched_->ready_sync_queues[s].size() > 0 || sched_->ready_queues[s].size() > 0) return 0;
     }
@@ -1216,7 +1239,14 @@ int32_t SchedulerContext::resolve_and_dispatch(Runtime *runtime, int32_t thread_
         bool try_pushed = false;
 
         // Phase 2 drain check
-        if (drain_state_.sync_start_pending.load(std::memory_order_acquire) != 0) {
+        if (int32_t gate = drain_state_.sync_start_pending.load(std::memory_order_acquire); gate != 0) {
+            if (gate == READY_SS_GATE) {
+                if (service_ready_sync_wave(thread_idx) > 0) {
+                    made_progress = true;
+                    try_pushed = true;
+                }
+                goto iter_tail;
+            }
 #if SIMPLER_DFX
             // The drain is otherwise a swimlane blind spot: the `continue` below skips
             // every phase record, and handle_drain_mode is uninstrumented. Time it here so
@@ -1242,183 +1272,188 @@ int32_t SchedulerContext::resolve_and_dispatch(Runtime *runtime, int32_t thread_
             continue;
         }
 
-        // Phase 3: Drain dummy ready queue (S0/S1/S2).
-        //
-        // Dependency-only tasks bypass AICore dispatch: they go through the
-        // scheduler so fanin/fanout edges stay consistent, but completion is
-        // signalled inline here. The ready queue is MPMC, and the fanout path
-        // uses per-slot locks/atomics, so multiple scheduler threads can share
-        // the dependency-only resolve work.
-        if (thread_idx < PLATFORM_MAX_AICPU_THREADS - 1) {
-            constexpr int DUMMY_DRAIN_BATCH = 8;
-            ChipTaskSlotState *dummy_batch[DUMMY_DRAIN_BATCH];
-            int dummy_got = sched_->dummy_ready_queue.pop_batch(dummy_batch, DUMMY_DRAIN_BATCH);
-#if SIMPLER_DFX
-            // Dummy outer phase: covers all dependency-only items popped this
-            // iter. Per-item identity markers are emitted to a SEPARATE lane
-            // (Worker View AICPU_N) by the converter, so they do not nest under
-            // this bar. Resolve emits below DO land on the sched lane and nest
-            // under this Dummy outer by time containment.
-            uint64_t dummy_outer_t0 =
-                (dummy_got > 0 && chip_swimlane_level_ >= ChipSwimlaneLevel::SCHED_PHASES) ? get_sys_cnt_aicpu() : 0;
-#endif
-            for (int di = 0; di < dummy_got; di++) {
-                ChipTaskSlotState &dummy_slot = *dummy_batch[di];
+        {  // Scope Phase 3/4/4b locals so READY_SS_GATE can jump cleanly to iter_tail.
 
-                // ----- Resolve work: walk this dummy's consumer list. ------
-                // Same 1 µs filter as the main-path Resolve emit suppresses
-                // dummies whose consumer release runs sub-microsecond.
+            // Phase 3: Drain dummy ready queue (S0/S1/S2).
+            //
+            // Dependency-only tasks bypass AICore dispatch: they go through the
+            // scheduler so fanin/fanout edges stay consistent, but completion is
+            // signalled inline here. The ready queue is MPMC, and the fanout path
+            // uses per-slot locks/atomics, so multiple scheduler threads can share
+            // the dependency-only resolve work.
+            if (thread_idx < PLATFORM_MAX_AICPU_THREADS - 1) {
+                constexpr int DUMMY_DRAIN_BATCH = 8;
+                ChipTaskSlotState *dummy_batch[DUMMY_DRAIN_BATCH];
+                int dummy_got = sched_->dummy_ready_queue.pop_batch(dummy_batch, DUMMY_DRAIN_BATCH);
 #if SIMPLER_DFX
-                uint64_t dummy_resolve_t0 =
-                    (chip_swimlane_level_ >= ChipSwimlaneLevel::SCHED_PHASES) ? get_sys_cnt_aicpu() : 0;
+                // Dummy outer phase: covers all dependency-only items popped this
+                // iter. Per-item identity markers are emitted to a SEPARATE lane
+                // (Worker View AICPU_N) by the converter, so they do not nest under
+                // this bar. Resolve emits below DO land on the sched lane and nest
+                // under this Dummy outer by time containment.
+                uint64_t dummy_outer_t0 = (dummy_got > 0 && chip_swimlane_level_ >= ChipSwimlaneLevel::SCHED_PHASES) ?
+                                              get_sys_cnt_aicpu() :
+                                              0;
 #endif
-                // [[maybe_unused]] silences -Werror=unused-but-set-variable on
-                // the profiling-flags-smoke build path where SIMPLER_DFX is
-                // OFF and the Resolve emit below is excluded.
-                [[maybe_unused]] uint32_t dummy_consumers = 0;
+                for (int di = 0; di < dummy_got; di++) {
+                    ChipTaskSlotState &dummy_slot = *dummy_batch[di];
+
+                    // ----- Resolve work: walk this dummy's consumer list. ------
+                    // Same 1 µs filter as the main-path Resolve emit suppresses
+                    // dummies whose consumer release runs sub-microsecond.
+#if SIMPLER_DFX
+                    uint64_t dummy_resolve_t0 =
+                        (chip_swimlane_level_ >= ChipSwimlaneLevel::SCHED_PHASES) ? get_sys_cnt_aicpu() : 0;
+#endif
+                    // [[maybe_unused]] silences -Werror=unused-but-set-variable on
+                    // the profiling-flags-smoke build path where SIMPLER_DFX is
+                    // OFF and the Resolve emit below is excluded.
+                    [[maybe_unused]] uint32_t dummy_consumers = 0;
 #if SIMPLER_SCHED_PROFILING
-                dummy_consumers = sched_->on_task_complete(dummy_slot, thread_idx).fanout_edges;
+                    dummy_consumers = sched_->on_task_complete(dummy_slot, thread_idx).fanout_edges;
 #else
-                dummy_consumers = sched_->on_task_complete(dummy_slot);
+                    dummy_consumers = sched_->on_task_complete(dummy_slot);
 #endif
 #if SIMPLER_DFX
-                if (dummy_resolve_t0 != 0) {
-                    uint64_t dummy_resolve_t1 = get_sys_cnt_aicpu();
-                    constexpr uint64_t RESOLVE_EMIT_MIN_CYCLES = PLATFORM_PROF_SYS_CNT_FREQ / 1'000'000;  // 1 µs
-                    if (dummy_resolve_t1 - dummy_resolve_t0 >= RESOLVE_EMIT_MIN_CYCLES) {
-                        chip_swimlane_aicpu_record_sched_phase(
-                            thread_idx, SchedPhaseKind::Resolve, dummy_resolve_t0, dummy_resolve_t1,
-                            sched_chip_swimlane_[thread_idx].sched_loop_count, dummy_consumers
-                        );
+                    if (dummy_resolve_t0 != 0) {
+                        uint64_t dummy_resolve_t1 = get_sys_cnt_aicpu();
+                        constexpr uint64_t RESOLVE_EMIT_MIN_CYCLES = PLATFORM_PROF_SYS_CNT_FREQ / 1'000'000;  // 1 µs
+                        if (dummy_resolve_t1 - dummy_resolve_t0 >= RESOLVE_EMIT_MIN_CYCLES) {
+                            chip_swimlane_aicpu_record_sched_phase(
+                                thread_idx, SchedPhaseKind::Resolve, dummy_resolve_t0, dummy_resolve_t1,
+                                sched_chip_swimlane_[thread_idx].sched_loop_count, dummy_consumers
+                            );
+                        }
+                        if (dummy_slot.task_attrs.has_predicate()) {
+                            chip_swimlane_aicpu_record_task_phase(
+                                thread_idx, SchedPhaseKind::PredicatedSkip, dummy_resolve_t0, dummy_resolve_t0,
+                                sched_chip_swimlane_[thread_idx].sched_loop_count, dummy_slot.task->task_id
+                            );
+                        } else {
+                            chip_swimlane_aicpu_record_task_phase(
+                                thread_idx, SchedPhaseKind::DummyTask, dummy_resolve_t0, dummy_resolve_t0,
+                                sched_chip_swimlane_[thread_idx].sched_loop_count, dummy_slot.task->task_id
+                            );
+                        }
                     }
-                    if (dummy_slot.task_attrs.has_predicate()) {
-                        chip_swimlane_aicpu_record_task_phase(
-                            thread_idx, SchedPhaseKind::PredicatedSkip, dummy_resolve_t0, dummy_resolve_t0,
-                            sched_chip_swimlane_[thread_idx].sched_loop_count, dummy_slot.task->task_id
-                        );
-                    } else {
-                        chip_swimlane_aicpu_record_task_phase(
-                            thread_idx, SchedPhaseKind::DummyTask, dummy_resolve_t0, dummy_resolve_t0,
-                            sched_chip_swimlane_[thread_idx].sched_loop_count, dummy_slot.task->task_id
-                        );
+#endif
+                    // Dependency-only completions have no dispatched subtasks to retire
+                    // and no fanout pre-conditions beyond their own producers; release
+                    // self-reference so the slot can reach CONSUMED once all consumers drain.
+                    deferred_release_slot_states[deferred_release_count++] = &dummy_slot;
+                    if (deferred_release_count >= DEFERRED_RELEASE_CAP) {
+                        while (deferred_release_count > 0) {
+#if SIMPLER_SCHED_PROFILING
+                            (void)sched_->on_task_release(
+                                *deferred_release_slot_states[--deferred_release_count], thread_idx
+                            );
+#else
+                            sched_->on_task_release(*deferred_release_slot_states[--deferred_release_count]);
+#endif
+                        }
                     }
+                    int32_t prev = completed_tasks_.fetch_add(1, std::memory_order_relaxed);
+                    last_progress_count = prev + 1;
+                    cur_thread_completed++;
+                }
+                if (dummy_got > 0) {
+                    made_progress = true;
+                }
+#if SIMPLER_DFX
+                // Emit Dummy outer over the whole dummy_drain pass. Span starts at
+                // dummy_outer_t0 (captured after pop_batch) and ends at "now".
+                // tasks_processed = dummy_got. Advancing _t0_phase here makes the
+                // following Dispatch / EarlyDispatch / second-Complete bars start
+                // at this end.
+                if (dummy_outer_t0 != 0) {
+                    uint64_t dummy_outer_t1 = get_sys_cnt_aicpu();
+                    int16_t phase_end_shared[CHIP_SWIMLANE_NUM_QUEUE_SHAPES];
+                    capture_phase_end_fresh(phase_end_shared);
+                    chip_swimlane_aicpu_record_sched_phase(
+                        thread_idx, SchedPhaseKind::Dummy, dummy_outer_t0, dummy_outer_t1,
+                        chip_swimlane.sched_loop_count, static_cast<uint32_t>(dummy_got), /*pop_hit=*/0,
+                        /*pop_miss=*/0, phase_start_shared, phase_end_shared
+                    );
+                    for (int s = 0; s < CHIP_SWIMLANE_NUM_QUEUE_SHAPES; s++)
+                        phase_start_shared[s] = phase_end_shared[s];
+                    _t0_phase = dummy_outer_t1;
+                    // We do NOT re-sync _t0/_t1 — the dummy span will be absorbed
+                    // into the next CYCLE_COUNT_LAP accumulator. The phase-model
+                    // anchor (_t0_phase) is the authoritative source for bar spans
+                    // on the swimlane; the cycle accumulators are coarse aggregates.
                 }
 #endif
-                // Dependency-only completions have no dispatched subtasks to retire
-                // and no fanout pre-conditions beyond their own producers; release
-                // self-reference so the slot can reach CONSUMED once all consumers drain.
-                deferred_release_slot_states[deferred_release_count++] = &dummy_slot;
-                if (deferred_release_count >= DEFERRED_RELEASE_CAP) {
-                    while (deferred_release_count > 0) {
-#if SIMPLER_SCHED_PROFILING
-                        (void)sched_->on_task_release(
-                            *deferred_release_slot_states[--deferred_release_count], thread_idx
-                        );
-#else
-                        sched_->on_task_release(*deferred_release_slot_states[--deferred_release_count]);
-#endif
-                    }
-                }
-                int32_t prev = completed_tasks_.fetch_add(1, std::memory_order_relaxed);
-                last_progress_count = prev + 1;
-                cur_thread_completed++;
             }
-            if (dummy_got > 0) {
-                made_progress = true;
-            }
+
+            // Phase 4: MIX-strict-priority dispatch with phase-split and
+            // cross-thread idle gating. See dispatch_ready_tasks for the policy.
 #if SIMPLER_DFX
-            // Emit Dummy outer over the whole dummy_drain pass. Span starts at
-            // dummy_outer_t0 (captured after pop_batch) and ends at "now".
-            // tasks_processed = dummy_got. Advancing _t0_phase here makes the
-            // following Dispatch / EarlyDispatch / second-Complete bars start
-            // at this end.
-            if (dummy_outer_t0 != 0) {
-                uint64_t dummy_outer_t1 = get_sys_cnt_aicpu();
+            uint64_t dispatch_t0 = (chip_swimlane_level_ >= ChipSwimlaneLevel::SCHED_PHASES) ? get_sys_cnt_aicpu() : 0;
+#endif
+            dispatch_ready_tasks(thread_idx, tracker, pmu_active, made_progress, try_pushed);
+#if SIMPLER_DFX
+            // Emit Dispatch IMMEDIATELY after dispatch_ready_tasks so its span
+            // covers the actual publish work — not the trailing second-poll /
+            // early-dispatch time. (Pre-redesign the Dispatch emit lived at iter
+            // end with span extending past the second poll, which made finish_time
+            // events from the second poll fall under the Dispatch bar rather than
+            // a Complete bar of their own — confusing for trace consumers.)
+            if (dispatch_t0 != 0 && chip_swimlane.phase_dispatch_count > 0) {
+                uint64_t dispatch_t1 = get_sys_cnt_aicpu();
+                uint64_t pop_hit_delta = chip_swimlane.pop_hit - chip_swimlane.pop_hit_at_last_emit;
+                uint64_t pop_miss_delta = chip_swimlane.pop_miss - chip_swimlane.pop_miss_at_last_emit;
+                debug_assert(pop_hit_delta < (1ULL << 32));
+                debug_assert(pop_miss_delta < (1ULL << 32));
                 int16_t phase_end_shared[CHIP_SWIMLANE_NUM_QUEUE_SHAPES];
-                capture_phase_end_fresh(phase_end_shared);
+                capture_phase_end(phase_end_shared);
                 chip_swimlane_aicpu_record_sched_phase(
-                    thread_idx, SchedPhaseKind::Dummy, dummy_outer_t0, dummy_outer_t1, chip_swimlane.sched_loop_count,
-                    static_cast<uint32_t>(dummy_got), /*pop_hit=*/0,
-                    /*pop_miss=*/0, phase_start_shared, phase_end_shared
+                    thread_idx, SchedPhaseKind::Dispatch, _t0_phase, dispatch_t1, chip_swimlane.sched_loop_count,
+                    chip_swimlane.phase_dispatch_count, static_cast<uint32_t>(pop_hit_delta),
+                    static_cast<uint32_t>(pop_miss_delta), phase_start_shared, phase_end_shared
                 );
-                for (int s = 0; s < CHIP_SWIMLANE_NUM_QUEUE_SHAPES; s++)
+                for (int s = 0; s < CHIP_SWIMLANE_NUM_QUEUE_SHAPES; s++) {
                     phase_start_shared[s] = phase_end_shared[s];
-                _t0_phase = dummy_outer_t1;
-                // We do NOT re-sync _t0/_t1 — the dummy span will be absorbed
-                // into the next CYCLE_COUNT_LAP accumulator. The phase-model
-                // anchor (_t0_phase) is the authoritative source for bar spans
-                // on the swimlane; the cycle accumulators are coarse aggregates.
+                }
+                _t0_phase = dispatch_t1;
+                chip_swimlane.phase_dispatch_count = 0;
+                chip_swimlane.pop_hit_at_last_emit = chip_swimlane.pop_hit;
+                chip_swimlane.pop_miss_at_last_emit = chip_swimlane.pop_miss;
             }
 #endif
-        }
 
-        // Phase 4: MIX-strict-priority dispatch with phase-split and
-        // cross-thread idle gating. See dispatch_ready_tasks for the policy.
+            // Phase 4b: early-dispatch onto spare cores, mirroring the Phase 4 call
+            // shape. try_early_dispatch owns its own gating (off-PMU, this
+            // thread has a spare slot, no normal ready work queued) and updates
+            // made_progress / try_pushed, so this is a single unconditional call — it
+            // returns 0 without staging when gated out.
 #if SIMPLER_DFX
-        uint64_t dispatch_t0 = (chip_swimlane_level_ >= ChipSwimlaneLevel::SCHED_PHASES) ? get_sys_cnt_aicpu() : 0;
+            bool early_dispatch_record = chip_swimlane_level_ >= ChipSwimlaneLevel::SCHED_PHASES;
+            uint64_t early_dispatch_t0 = early_dispatch_record ? get_sys_cnt_aicpu() : 0;
 #endif
-        dispatch_ready_tasks(thread_idx, tracker, pmu_active, made_progress, try_pushed);
+            [[maybe_unused]] int32_t staged_count =
+                try_early_dispatch(thread_idx, tracker, pmu_active, made_progress, try_pushed);
 #if SIMPLER_DFX
-        // Emit Dispatch IMMEDIATELY after dispatch_ready_tasks so its span
-        // covers the actual publish work — not the trailing second-poll /
-        // early-dispatch time. (Pre-redesign the Dispatch emit lived at iter
-        // end with span extending past the second poll, which made finish_time
-        // events from the second poll fall under the Dispatch bar rather than
-        // a Complete bar of their own — confusing for trace consumers.)
-        if (dispatch_t0 != 0 && chip_swimlane.phase_dispatch_count > 0) {
-            uint64_t dispatch_t1 = get_sys_cnt_aicpu();
-            uint64_t pop_hit_delta = chip_swimlane.pop_hit - chip_swimlane.pop_hit_at_last_emit;
-            uint64_t pop_miss_delta = chip_swimlane.pop_miss - chip_swimlane.pop_miss_at_last_emit;
-            debug_assert(pop_hit_delta < (1ULL << 32));
-            debug_assert(pop_miss_delta < (1ULL << 32));
-            int16_t phase_end_shared[CHIP_SWIMLANE_NUM_QUEUE_SHAPES];
-            capture_phase_end(phase_end_shared);
-            chip_swimlane_aicpu_record_sched_phase(
-                thread_idx, SchedPhaseKind::Dispatch, _t0_phase, dispatch_t1, chip_swimlane.sched_loop_count,
-                chip_swimlane.phase_dispatch_count, static_cast<uint32_t>(pop_hit_delta),
-                static_cast<uint32_t>(pop_miss_delta), phase_start_shared, phase_end_shared
-            );
-            for (int s = 0; s < CHIP_SWIMLANE_NUM_QUEUE_SHAPES; s++) {
-                phase_start_shared[s] = phase_end_shared[s];
+            // Emit an EarlyDispatch bar so a staging-dominated iteration is attributed
+            // to early-dispatch rather than disappearing into a blank gap.
+            if (early_dispatch_record && staged_count > 0) {
+                uint64_t early_dispatch_t1 = get_sys_cnt_aicpu();
+                chip_swimlane_aicpu_record_sched_phase(
+                    thread_idx, SchedPhaseKind::EarlyDispatch, early_dispatch_t0, early_dispatch_t1,
+                    sched_chip_swimlane_[thread_idx].sched_loop_count, static_cast<uint32_t>(staged_count)
+                );
+                // prepare_block_for_dispatch bumped phase_dispatch_count while staging;
+                // those blocks belong to this EarlyDispatch bar, so clear the counter
+                // before it leaks into the next Dispatch bar.
+                sched_chip_swimlane_[thread_idx].phase_dispatch_count = 0;
+                // Advance _t0_phase so the next phase bar starts at the EarlyDispatch
+                // end, not before it (otherwise their spans overlap and the
+                // outer-phase mutual-exclusion breaks).
+                _t0_phase = early_dispatch_t1;
             }
-            _t0_phase = dispatch_t1;
-            chip_swimlane.phase_dispatch_count = 0;
-            chip_swimlane.pop_hit_at_last_emit = chip_swimlane.pop_hit;
-            chip_swimlane.pop_miss_at_last_emit = chip_swimlane.pop_miss;
-        }
 #endif
+        }  // End Phase 3/4/4b scope
 
-        // Phase 4b: early-dispatch onto spare cores, mirroring the Phase 4 call
-        // shape. try_early_dispatch owns its own gating (off-PMU, this
-        // thread has a spare slot, no normal ready work queued) and updates
-        // made_progress / try_pushed, so this is a single unconditional call — it
-        // returns 0 without staging when gated out.
-#if SIMPLER_DFX
-        bool early_dispatch_record = chip_swimlane_level_ >= ChipSwimlaneLevel::SCHED_PHASES;
-        uint64_t early_dispatch_t0 = early_dispatch_record ? get_sys_cnt_aicpu() : 0;
-#endif
-        [[maybe_unused]] int32_t staged_count =
-            try_early_dispatch(thread_idx, tracker, pmu_active, made_progress, try_pushed);
-#if SIMPLER_DFX
-        // Emit an EarlyDispatch bar so a staging-dominated iteration is attributed
-        // to early-dispatch rather than disappearing into a blank gap.
-        if (early_dispatch_record && staged_count > 0) {
-            uint64_t early_dispatch_t1 = get_sys_cnt_aicpu();
-            chip_swimlane_aicpu_record_sched_phase(
-                thread_idx, SchedPhaseKind::EarlyDispatch, early_dispatch_t0, early_dispatch_t1,
-                sched_chip_swimlane_[thread_idx].sched_loop_count, static_cast<uint32_t>(staged_count)
-            );
-            // prepare_block_for_dispatch bumped phase_dispatch_count while staging;
-            // those blocks belong to this EarlyDispatch bar, so clear the counter
-            // before it leaks into the next Dispatch bar.
-            sched_chip_swimlane_[thread_idx].phase_dispatch_count = 0;
-            // Advance _t0_phase so the next phase bar starts at the EarlyDispatch
-            // end, not before it (otherwise their spans overlap and the
-            // outer-phase mutual-exclusion breaks).
-            _t0_phase = early_dispatch_t1;
-        }
-#endif
-
+    iter_tail:
 #if SIMPLER_DFX
         // Cycle-counter LAP for the iter tail. Dispatch's emit moved earlier
         // (see Phase 4 above) so this branch only routes the time accumulator.

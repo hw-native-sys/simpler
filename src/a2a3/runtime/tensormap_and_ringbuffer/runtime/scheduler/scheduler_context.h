@@ -60,6 +60,7 @@ struct KernelErrorCleanup {
  */
 class SchedulerContext {
     friend class MixAdmissionTestPeer;
+    friend class UnifiedReadyWaveTestPeer;
 
 public:
     // =========================================================================
@@ -478,6 +479,48 @@ private:
         bool &made_progress, ChipTaskSlotState *deferred_release_slot_states[], int32_t &deferred_release_count
     );
 
+    enum class ReadyWaveState : uint8_t { Idle, Collecting, Publishing, Fallback };
+    // Positive block counts select the legacy/gated capacity drain; logical_block_num fits in int16_t.
+    static constexpr int32_t READY_SS_GATE = INT32_MAX;
+    static constexpr uint64_t READY_WAVE_OFFER_COMMITTED = uint64_t{1} << 63;
+    static constexpr uint64_t READY_WAVE_OFFER_FALLBACK = uint64_t{1} << 62;
+    static constexpr int32_t READY_WAVE_OFFER_BITS = 8;
+    static constexpr uint64_t READY_WAVE_OFFER_MASK = (uint64_t{1} << READY_WAVE_OFFER_BITS) - 1;
+    static constexpr int32_t READY_WAVE_IDLE_SPIN_LIMIT = 256;
+    static_assert(MAX_AICPU_THREADS <= 7, "64-bit offer word fits up to 7 owners plus 2 status bits");
+    static_assert(CoreTracker::MAX_CORE_PER_THREAD <= 255, "8-bit owner offer slot holds per-owner core count");
+
+    struct alignas(64) ReadyWaveDesc {
+        uint64_t gen{0};
+        int32_t block_num{0};
+        ResourceShape shape{ResourceShape::MIX};
+        LaneMask lanes{};
+        int32_t slice_first[MAX_AICPU_THREADS]{};
+        int32_t slice_count[MAX_AICPU_THREADS]{};
+        std::atomic<uint64_t> offer{0};
+        std::atomic<int32_t> remaining{0};
+        std::atomic<ReadyWaveState> state{ReadyWaveState::Idle};
+    };
+    struct alignas(64) ReadyWaveLocal {
+        uint64_t gen{0};
+        uint64_t published_gen{0};
+        uint64_t gated_checked_gen{0};
+        int32_t offered{0};
+        CoreTracker::BitStates frozen_slots{};
+    };
+    ReadyWaveDesc ready_wave_{};
+    ReadyWaveLocal ready_wave_local_[MAX_AICPU_THREADS]{};
+
+    __attribute__((visibility("hidden"))) CoreTracker::BitStates
+    compute_local_ready_slots(int32_t owner, ResourceShape shape, LaneMask lanes) const;
+    __attribute__((visibility("hidden"))) bool has_local_gated_work(int32_t owner) const;
+    __attribute__((visibility("hidden"))) bool
+    enter_ready_drain(int32_t owner, ChipTaskSlotState *slot_state, int32_t block_num);
+    __attribute__((visibility("hidden"))) int32_t publish_ready_wave_slice(
+        int32_t owner, ChipTaskSlotState &slot, ResourceShape shape, int32_t first, int32_t count,
+        CoreTracker::BitStates slots
+    );
+    __attribute__((noinline, visibility("hidden"))) int32_t service_ready_sync_wave(int32_t owner);
     bool enter_drain_mode(ChipTaskSlotState *slot_state, int32_t block_num);
     int32_t count_global_available(ResourceShape shape, LaneMask lanes, bool include_pending = false);
     struct SyncStartStageResult {
