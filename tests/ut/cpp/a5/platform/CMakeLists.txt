@@ -127,4 +127,10 @@ a5_platform_case(test_ccu_completion.cpp)
 
 a5_platform_case(test_ccu_device_submission.cpp)
 
+# URMA submit.h includes PTO URMA request types.
+simpler_ut_includes(a5 tensormap_and_ringbuffer host _async_backend_pto)
+get_property(_pto_root GLOBAL PROPERTY SIMPLER_UT_PTO_ISA_ROOT)
+a5_platform_case(test_async_backends.cpp
+    INCLUDES "${_pto_root}/include" "${_pto_root}/pkg_inc")
+
 simpler_ut_glob_cases(a5_platform_case)

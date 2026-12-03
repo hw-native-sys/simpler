@@ -162,7 +162,7 @@ pto::comm::AsyncEvent post_urma_segment(
 );
 }  // namespace simpler::urma
 
-#include "platform_comm/urma/urma_request.h"
+#include "platform_comm/async/backends/urma/submit.h"
 #include "backend/urma/urma_completion_kernel.h"
 #include "platform_comm/async/io.h"
 #include "scheduler/scheduler_context.h"

@@ -343,8 +343,6 @@ class KernelCompiler:
             str(self.project_root / "src" / "common" / "platform" / "include"),
             str(self.project_root / "src" / "common"),
         ]
-        if self.platform in ("a5", "a5sim"):
-            include_dirs.append(str(self.project_root / "src" / "a5" / "runtime"))
         if self.platform in ("a2a3", "a2a3sim", "a5", "a5sim"):
             arch = self.platform.removesuffix("sim")
             include_dirs.append(str(self.project_root / "src" / arch / "platform" / "include"))

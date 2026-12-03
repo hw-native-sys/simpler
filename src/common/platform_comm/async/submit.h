@@ -15,5 +15,5 @@
 #include "platform_comm/async/writer.h"
 
 // counter::submit_request is imported into this namespace by its header.
-// SDMA, URMA, and RDMA join the same overload set from their own headers
-// because those headers depend on backend intrinsics.
+// Architecture-specific backends (SDMA, URMA, RDMA, CCU) join the same
+// overload set from their own headers.

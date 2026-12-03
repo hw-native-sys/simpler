@@ -11,7 +11,7 @@
 
 #pragma once
 
-// Included from urma/urma_request.h after the descriptors and tensor helpers.
+#include "platform_comm/urma/urma_request.h"
 #include "platform_comm/async/backends/urma/completion.h"
 #include "platform_comm/async/writer.h"
 
@@ -183,6 +183,11 @@ submit_segmented_request(Runtime &runtime, UrmaSegmentedRequest<Remote, Local> d
     return runtime.register_target({session.contextGm, row, event.urmaTargetBbPerJetty[0], event.urmaTargetCqe});
 }
 #endif
+
+template <typename Runtime, typename Event, typename Session>
+inline __aicore__ bool register_urma_async_event(
+    Runtime &runtime, const Event &event, const Session &session, __gm__ uint8_t *workspace, uint32_t peer
+);
 
 template <typename Runtime, typename DstTensor, typename SrcTensor, typename Session>
 inline __aicore__ bool

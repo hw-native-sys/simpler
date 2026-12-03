@@ -16,6 +16,10 @@
 
 #include <gtest/gtest.h>
 
+#define __CPU_SIM 1
+#include "platform_comm/async/backends/urma/submit.h"
+#undef __CPU_SIM
+
 #include "platform_comm/async/arch_backends.h"
 #include "platform_comm/async/backends/ccu/submit.h"
 #include "platform_comm/async/backends/rdma/submit.h"

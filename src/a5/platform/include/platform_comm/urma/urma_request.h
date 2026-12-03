@@ -145,11 +145,6 @@ struct CompletionTarget {
     uint32_t target_cqe;
 };
 
-template <typename Runtime, typename Event, typename Session>
-inline __aicore__ bool register_urma_async_event(
-    Runtime &runtime, const Event &event, const Session &session, __gm__ uint8_t *workspace, uint32_t peer
-);
-
 using pto::comm::urma::UrmaCqCtx;
 using pto::comm::urma::UrmaInfo;
 using pto::comm::urma::UrmaLayout;
@@ -239,5 +234,3 @@ inline __aicore__ auto make_tensor_slice(TensorT &tensor, uint64_t elem_offset, 
 #endif
 
 }  // namespace simpler::urma
-
-#include "platform_comm/async/backends/urma/submit.h"
