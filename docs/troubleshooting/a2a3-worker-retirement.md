@@ -136,10 +136,11 @@ This patch does not introduce a new reset operation or recovery policy.
 ### Requests during handshake
 
 Retirement also covers a fatal exit while another thread is still publishing
-its cores. Each scheduler core has two atomic bits, `READY` and `REQUESTED`,
-reset by the boot leader before handshake. `REQUESTED` is retained even when
-the core has no published execution state yet; testing `reg_addr == 0` before
-recording `REQUESTED` and skipping that core would lose the request.
+its cores. Each scheduler core has two atomic claim bits, `READY` and
+`REQUESTED`. The boot leader resets the per-core retirement state before
+handshake. `REQUESTED` is retained even when the core has no published execution
+state yet. Skipping a core with `reg_addr == 0` before recording `REQUESTED`
+would lose the request.
 
 READY is published after core ownership and payload initialization complete,
 matching the A5 TMR initialization boundary. TMR's barrier-free path publishes
@@ -149,10 +150,16 @@ handshake publishers have joined. Opening a window and storing `CoreExecState`
 alone do not publish READY. The normal dispatch loop does not read these bits.
 
 Both READY and REQUESTED use `__atomic_fetch_or` with acquire-release ordering
-on a `uint8_t` array, as in A5 TMR. The boot leader clears that array before
-releasing any handshake thread. Whichever atomic operation adds the second bit
-owns retirement; the request path acquires the publisher's initialized state.
+on a `uint8_t` array, as in A5 TMR. Whichever atomic operation adds the second
+claim bit owns retirement. The request path acquires the publisher's initialized
+state.
 Duplicate requests and normal/emergency overlap cannot elect another owner.
+
+In A2/A3 TMR, the retirement owner clears the startup report for each
+successfully released core and completes the report writebacks in one batch.
+After the batch completes, the owner publishes `READY | REQUESTED | RELEASED`
+with a release store for each successful core. The cancellation drain reads
+`RELEASED` with acquire ordering before counting that core as retired.
 
 Initialization failure must also publish the successfully opened windows.
 The serial initializer does so after joining every handshake, before emergency
