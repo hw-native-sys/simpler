@@ -23,12 +23,12 @@
 #include "runtime_c_api.h"
 
 /**
- * The one AICPU + AICore stream pair every run submits on.
+ * One owned AICPU + AICore stream pair, shared or leased exclusively.
  *
- * A stream is an ordered queue, so one pair carries every run. The pair is not
- * indexed by pipeline slot: a slot exists for resources that *preparation*
- * mutates, and preparing a run writes nothing to a stream — only launch
- * submits.
+ * A stream is an ordered queue. A pair can carry successive runs, or a
+ * runner can lease it to one call through result observation. In either
+ * case the pair is not indexed by pipeline slot: a slot exists for resources
+ * that *preparation* mutates, while only launch submits to a stream.
  *
  * The two streams must stay distinct. The AICPU Run kernel spins in the
  * handshake waiting for the AICore workers, so serializing both onto one queue
@@ -294,6 +294,13 @@ public:
     size_t live_owner_count() const {
         std::lock_guard<std::mutex> lock(mutex_);
         return owner_count_;
+    }
+
+    // Physical retirement alone does not release a stream-wide observer.
+    // An exclusive user may reuse this pair only after the last such lease ends.
+    bool exclusive_available() const {
+        std::lock_guard<std::mutex> lock(mutex_);
+        return owner_count_ == 0 && lease_.use_count() == 1 && retired_.empty();
     }
 
     /**

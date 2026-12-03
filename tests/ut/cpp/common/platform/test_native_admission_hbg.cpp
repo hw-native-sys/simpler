@@ -31,6 +31,66 @@ extern "C" int actual_binding_release_rc();
 #endif
 
 namespace native_admission_test {
+TEST_F(NativeAdmissionTest, ExternalImageIsCopiedAfterOwnedPacketStaging) {
+    Runner runner;
+    unsigned char external[64]{};
+    unsigned char target[64]{};
+    HostMetadataRegion region{target, external, sizeof(external), true};
+    auto &metadata = runner.result_storage().args.staged_launch_metadata;
+    ASSERT_EQ(runner.stage_launch_metadata(0, &region, 1), 0);
+    EXPECT_NE(metadata.execution_image().host_source, external);
+
+    void *owned = nullptr;
+    ASSERT_EQ(runner.acquire_run_image_staging(0, 64, 64, &owned, 1), 0);
+    region.host_source = owned;
+    ASSERT_EQ(runner.stage_launch_metadata(0, &region, 1), 0);
+    EXPECT_EQ(metadata.execution_image().host_source, owned);
+    EXPECT_NE(metadata.execution_image_owner(), nullptr);
+
+    std::memset(external, 0x39, sizeof(external));
+    region.host_source = external;
+    ASSERT_EQ(runner.stage_launch_metadata(0, &region, 1), 0);
+    EXPECT_EQ(metadata.execution_image_owner(), nullptr);
+    EXPECT_NE(metadata.execution_image().host_source, external);
+    std::memset(external, 0x76, sizeof(external));
+    const auto *snapshot = static_cast<const unsigned char *>(metadata.execution_image().host_source);
+    for (size_t i = 0; i < sizeof(external); ++i)
+        EXPECT_EQ(snapshot[i], 0x39);
+    ASSERT_EQ(runner.stage_launch_metadata(0, nullptr, 0), 0);
+    EXPECT_FALSE(metadata.has_execution_image());
+    EXPECT_EQ(runner.stage_launch_metadata(0, nullptr, 1), PTO_RUNTIME_ERR_INVALID_ARGUMENT);
+}
+
+TEST_F(NativeAdmissionTest, RetainedImageIsCopiedAfterSlotAcquiresAnotherPacket) {
+    Runner runner;
+    unsigned char target[64]{};
+    void *source = nullptr;
+    ASSERT_EQ(runner.acquire_run_image_staging(0, 64, 64, &source, 1), 0);
+    std::memset(source, 0x49, 64);
+    HostMetadataRegion region{target, source, 64, true};
+    ASSERT_EQ(runner.stage_launch_metadata(0, &region, 1), 0);
+    auto &metadata = runner.result_storage().args.staged_launch_metadata;
+    auto retained = metadata.execution_image_owner();
+
+    void *next = nullptr;
+    ASSERT_EQ(runner.acquire_run_image_staging(0, 64, 64, &next, 1), 0);
+    ASSERT_NE(next, source);
+    std::memset(next, 0x76, 64);
+    ASSERT_EQ(runner.stage_launch_metadata(0, &region, 1), 0);
+    EXPECT_EQ(metadata.execution_image_owner(), nullptr);
+    EXPECT_NE(metadata.execution_image().host_source, source);
+    retained.reset();
+    const auto *snapshot = static_cast<const unsigned char *>(metadata.execution_image().host_source);
+    for (size_t i = 0; i < 64; ++i)
+        EXPECT_EQ(snapshot[i], 0x49);
+
+    region.host_source = static_cast<unsigned char *>(next) + 8;
+    region.bytes = 32;
+    ASSERT_EQ(runner.stage_launch_metadata(0, &region, 1), 0);
+    EXPECT_EQ(metadata.execution_image_owner(), nullptr);
+    EXPECT_NE(metadata.execution_image().host_source, region.host_source);
+}
+
 namespace {
 class HeapLeaseRunner : public Runner {
 public:
@@ -774,7 +834,8 @@ TEST_F(NativeAdmissionTest, CapturedHbgImageUsesRtsSnapshotThroughRepeatedReplay
     EXPECT_EQ(synchronous_images, 0) << "the image must be staged without a synchronous device copy";
     const auto *source = static_cast<const uint8_t *>(publication->source);
     const std::vector<uint8_t> expected(source, source + publication->bytes);
-    std::memset(const_cast<void *>(publication->source), 0xe7, publication->bytes);
+    // The owned prepared image is sealed; subsequent writers must reacquire
+    // staging rather than modifying this const source before RTS consumes it.
     void *const working_arena = publication->device_target;
     publication.reset();
     int caller;
@@ -791,7 +852,7 @@ TEST_F(NativeAdmissionTest, CapturedHbgImageUsesRtsSnapshotThroughRepeatedReplay
         return copy.destination == working_arena;
     })) << "RTS owns the H2D of the launch packet";
     ASSERT_EQ(control().aicpu_argument_copies.size(), 1u);
-    const auto &packet = control().aicpu_argument_copies.front();
+    const auto packet = control().aicpu_argument_copies.front();
     ASSERT_GE(packet.size(), sizeof(KernelArgs));
     KernelArgs header{};
     std::memcpy(&header, packet.data(), sizeof(header));
@@ -808,6 +869,22 @@ TEST_F(NativeAdmissionTest, CapturedHbgImageUsesRtsSnapshotThroughRepeatedReplay
     control().recording_active = false;
     EXPECT_FALSE(backing.expired());
     EXPECT_FALSE(shared_resource.expired());
+    // A later preparation on the same slot must neither replace the recorded
+    // RTS snapshot nor overwrite the first preparation's sealed source.
+    Attempt successor(runner, 0, 9991);
+    successor.caller_owned = true;
+    successor.args.tensor(0).address_space = AddressSpace::DEVICE;
+    successor.args.tensor(0).transfer = TensorTransfer::NONE;
+    ASSERT_EQ(successor.prepare(), 0);
+    const auto *next_state = static_cast<NativeRunContext<DeviceRunnerBase> *>(successor.storage);
+    auto next_publication = next_state->runtime->prepared_publication();
+    ASSERT_NE(next_publication, nullptr);
+    if (image.reference_count != 0) {
+        EXPECT_NE(next_publication->source, source);
+        EXPECT_EQ(std::memcmp(source, expected.data(), expected.size()), 0);
+    }
+    ASSERT_EQ(simpler_finalize_run(&runner, successor.storage), 0);
+    next_publication.reset();
     for (const auto &copy : control().deferred_copies)
         std::memcpy(copy.destination, copy.source, copy.bytes);
     // The transport stub records raw bytes in a vector. Replay from an aligned RTS allocation.

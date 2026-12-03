@@ -256,6 +256,41 @@ TEST(HbgSmCompaction, RestoresMixedTaskRecordsAndReadsArgumentPoolsFromTheLaunch
 
 // The point of the restack: the whole image is one range, and it is far smaller
 // than the mirror it came from.
+TEST(HbgSmCompaction, ResetRangePreservesOtherPartitionsAndImmutableImage) {
+    Mirror mirror;
+    mirror.storage()[1].slot.initial_task_state = CHIP_TASK_COMPLETED;
+    Compacted snapshot(mirror);
+    const auto segments = snapshot.off();
+    AlignedImage workspace(segments.fanin_pool, 0xA5);
+    SharedMemoryTaskHeader tasks{};
+    tasks.task_storage = reinterpret_cast<ChipTaskStorage *>(workspace.base() + segments.storage);
+    tasks.task_states = reinterpret_cast<std::atomic<ChipTaskState> *>(workspace.base() + segments.task_states);
+    tasks.total_tasks = SUBMITTED;
+    tasks.initial_storage = snapshot.storage;
+    std::vector<char> original(snapshot.image.base(), snapshot.image.base() + snapshot.bytes);
+    for (int replay = 0; replay < 2; ++replay) {
+        for (int id = 0; id < tasks.total_tasks; ++id) {
+            tasks.task_states[id].store(CHIP_TASK_PUBLISHED);
+        }
+        tasks.reset_execution_state_range(1, 3, tasks.initial_storage);
+        EXPECT_EQ(tasks.task_states[0].load(), CHIP_TASK_PUBLISHED);
+        EXPECT_EQ(tasks.task_states[1].load(), CHIP_TASK_COMPLETED);
+        EXPECT_EQ(tasks.task_states[2].load(), CHIP_TASK_PENDING);
+        EXPECT_EQ(tasks.task_states[3].load(), CHIP_TASK_PUBLISHED);
+        tasks.reset_execution_state_range(3, 3, tasks.initial_storage);
+        EXPECT_EQ(tasks.task_states[3].load(), CHIP_TASK_PUBLISHED);
+        tasks.reset_execution_state_range(3, 5, tasks.initial_storage);
+        tasks.reset_execution_state_range(0, 1, tasks.initial_storage);
+        for (int id = 0; id < tasks.total_tasks; ++id) {
+            EXPECT_EQ(tasks.task_states[id].load(), id == 1 ? CHIP_TASK_COMPLETED : CHIP_TASK_PENDING);
+            EXPECT_EQ(tasks.task_storage[id].slot.next_block_idx.load(), 0);
+            EXPECT_EQ(&tasks.task_storage[id].payload.argument_source(), &snapshot.storage[id].payload);
+            tasks.task_storage[id].slot.next_block_idx.store(17);
+        }
+    }
+    EXPECT_EQ(std::memcmp(original.data(), snapshot.image.base(), snapshot.bytes), 0);
+}
+
 TEST(HbgSmCompaction, ShipsOnlyTheLivePrefix) {
     Mirror mirror;
     Compacted compacted(mirror);

@@ -42,7 +42,6 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
-#include <thread>
 #include <unordered_map>
 #include <vector>
 
@@ -368,6 +367,8 @@ void ChipWorker::init(
         peer_cancel_fn_ = module->optional<decltype(&simpler_bind_peer_cancel)>("simpler_bind_peer_cancel");
         wait_run_fn_ = module->required<SimplerNativeRunFn>("simpler_wait_run");
         wait_run_completion_fn_ = module->required<SimplerNativeRunFn>("simpler_wait_run_completion");
+        progress_run_observation_fn_ =
+            module->required<decltype(progress_run_observation_fn_)>("simpler_progress_run_observation");
         finalize_run_fn_ = module->required<SimplerFinalizeRunFn>("simpler_finalize_run_with_delivery");
         // A backend without stream observation cannot accept this private owner
         // transfer. It never falls back to ordinary strong finalization.
@@ -1000,6 +1001,7 @@ void ChipWorker::clear_runtime_binding(bool release_device_reservation) {
     peer_cancel_fn_ = nullptr;
     wait_run_fn_ = nullptr;
     wait_run_completion_fn_ = nullptr;
+    progress_run_observation_fn_ = nullptr;
     finalize_run_fn_ = nullptr;
     transfer_completed_run_fn_ = nullptr;
     observe_framework_submissions_fn_ = nullptr;
@@ -1995,7 +1997,13 @@ void ChipWorker::bind_peer_cancel(const ChipWorkerNativeRun &run, const int32_t 
         throw std::runtime_error("bind_peer_cancel failed with code " + std::to_string(rc));
 }
 
-bool ChipWorker::poll_native_run(const ChipWorkerNativeRun &run) {
+bool ChipWorker::poll_native_run(const ChipWorkerNativeRun &run) { return poll_native_run_impl(run, false); }
+
+bool ChipWorker::progress_native_run_observation(const ChipWorkerNativeRun &run) {
+    return poll_native_run_impl(run, true);
+}
+
+bool ChipWorker::poll_native_run_impl(const ChipWorkerNativeRun &run, bool observation_requested) {
     validate_execution_process();
     void *storage = nullptr;
     NativeRunOpLease held;
@@ -2010,7 +2018,21 @@ bool ChipWorker::poll_native_run(const ChipWorkerNativeRun &run) {
     int rc = SIMPLER_NATIVE_RUN_POLL_ERROR;
     std::exception_ptr failure;
     try {
-        rc = poll_run_fn_(device_ctx_, storage);
+        if (observation_requested) {
+            int complete = 0;
+            const int observation_rc = progress_run_observation_fn_(device_ctx_, storage, &complete);
+            if (observation_rc != 0) {
+                throw std::runtime_error(
+                    "progress_run_observation failed with code " + std::to_string(observation_rc) + " " +
+                    format_native_run_identity(run)
+                );
+            }
+            if (complete != 0 && complete != 1)
+                throw std::runtime_error("invalid native completion observation result");
+            rc = complete ? SIMPLER_NATIVE_RUN_POLL_COMPLETE : SIMPLER_NATIVE_RUN_POLL_NOT_READY;
+        } else {
+            rc = poll_run_fn_(device_ctx_, storage);
+        }
     } catch (...) {
         failure = std::current_exception();
     }

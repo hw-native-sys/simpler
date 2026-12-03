@@ -44,6 +44,7 @@
 #include "common/launch_entry_args.h"
 
 inline constexpr bool PLATFORM_SUPPORTS_LIVE_ENTRY_CACHE = false;
+inline constexpr bool PLATFORM_SUPPORTS_ORDERED_TMR_ARENA_REUSE = false;
 
 // Forward declarations
 class Runtime;

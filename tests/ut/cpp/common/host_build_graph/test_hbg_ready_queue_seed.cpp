@@ -514,10 +514,14 @@ TEST(HbgReadyQueueSeed, DirtyDeviceRebindPreservesThePopulatedGraphAndExternalIn
         // queued work and a held async lock; the others model allocator bytes.
         if (round != 1) std::memset(arena.base(), 0xA5 + round, layout.off_copied_begin);
         runtime_wire_arena_pointers(arena, layout, runtime);
-        std::memset(runtime->sm_handle, 0, sizeof(*runtime->sm_handle));
+        // Rejected attachment leaves the pooled handle untouched; a valid retry
+        // establishes every member without relying on its previous contents.
+        ASSERT_FALSE(runtime->sm_handle->attach_populated(sm, sm_bytes, task_capacity, 0, sm_bytes));
         ASSERT_TRUE(runtime->sm_handle->attach_populated(sm, sm_bytes, task_capacity, task_capacity, sm_bytes));
         ASSERT_EQ(runtime->sm_handle->sm_base, static_cast<void *>(sm));
         ASSERT_EQ(runtime->sm_handle->sm_size, sm_bytes);
+        ASSERT_EQ(runtime->sm_handle->header, host_handle.header);
+        ASSERT_FALSE(runtime->sm_handle->is_owner);
         auto &scheduler = *runtime->scheduler;
         ASSERT_TRUE(scheduler.init_data_from_layout(layout.sched, arena, sm));
         ASSERT_EQ(scheduler.task_view.tasks, &tasks);

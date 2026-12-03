@@ -229,6 +229,7 @@ public:
     ProgressException progress_exception{ProgressException::None};
     bool exception_before_proof{false};
     int progress_exception_calls{0};
+    int retire_execution_calls{0};
     void install_throwing_boundary_leaf() {
         RunCompletionFence::DeviceEventOps ops;
         ops.create = [](void **event) {
@@ -311,6 +312,7 @@ public:
     }
     int poll_execution(const ActiveExecution &active) override { return poll_run_fence(*active.prepared); }
     int retire_completed_execution(ActiveExecution &active) override {
+        ++retire_execution_calls;
         auto &prepared = *active.prepared;
         if (!prepared.resources_owned && prepared.physical_complete) return SIMPLER_NATIVE_RUN_POLL_COMPLETE;
         const int completion = poll_run_fence(prepared);
@@ -351,6 +353,24 @@ private:
     }
     int cpu_stream_{0};
     int core_stream_{0};
+};
+// Inject the stream-pair try-lock result at the retirement leaf, after the
+// real cooperative observer has recorded physical completion.
+class GatedRetirementRunner : public FencedCompletionRunner {
+public:
+    bool release_retirement{false};
+    int pending_retirements{0};
+
+    int retire_completed_execution(ActiveExecution &active) override {
+        auto &prepared = *active.prepared;
+        if (prepared.pipeline_slot == 0 && !release_retirement) {
+            EXPECT_TRUE(prepared.physical_complete);
+            EXPECT_TRUE(prepared.resources_owned);
+            ++pending_retirements;
+            return SIMPLER_NATIVE_RUN_POLL_NOT_READY;
+        }
+        return FencedCompletionRunner::retire_completed_execution(active);
+    }
 };
 }  // namespace
 
@@ -1467,6 +1487,199 @@ TEST_F(NativeAdmissionTest, UnmanagedWorkspaceKeepsPendingHostOutputsAcrossSlotR
         EXPECT_EQ(control().d2h_calls, calls.size() - index);
         EXPECT_EQ(control().observed_streams.size(), 2 * (calls.size() - index));
     }
+}
+
+TEST_F(NativeAdmissionTest, CooperativeObservationDoesNotRetireUntilPhysicalProof) {
+    FencedCompletionRunner runner;
+    Attempt call(runner, 0, 10);
+    ASSERT_EQ(call.prepare(), 0);
+    ASSERT_EQ(simpler_launch_run(&runner, call.storage), 0);
+    int complete = 1;
+    EXPECT_EQ(simpler_progress_run_observation(&runner, call.storage, nullptr), PTO_RUNTIME_ERR_INVALID_ARGUMENT);
+    control().events_complete = false;
+    ASSERT_EQ(simpler_progress_run_observation(&runner, call.storage, &complete), 0);
+    EXPECT_EQ(complete, 0);
+    EXPECT_FALSE(call.empty());
+    control().events_complete = true;
+    ASSERT_EQ(simpler_progress_run_observation(&runner, call.storage, &complete), 0);
+    EXPECT_EQ(complete, 1);
+    ASSERT_EQ(simpler_wait_run(&runner, call.storage), 0);
+    ASSERT_EQ(simpler_finalize_run(&runner, call.storage), 0);
+    EXPECT_TRUE(call.empty());
+}
+
+TEST_F(NativeAdmissionTest, CooperativeObservationKeepsProofWhileRetirementIsPending) {
+    GatedRetirementRunner runner;
+    ASSERT_TRUE(runner.set_run_resource_grant(2));
+    runner.use_inout_argument();
+    Attempt first(runner, 0, 10);
+    Attempt second(runner, 1, 20);
+    ASSERT_EQ(first.prepare(), 0);
+    auto *state = static_cast<NativeRunContext<DeviceRunnerBase> *>(first.storage);
+    const std::weak_ptr<const PreparedRunResources> backing = state->prepared_execution->prepared_resources;
+    ASSERT_EQ(simpler_launch_run(&runner, first.storage), 0);
+    ASSERT_EQ(second.prepare(), 0);
+    const size_t reservations = runner.reservations();
+    const auto output = std::find_if(control().uploads.begin(), control().uploads.end(), [&](const auto &row) {
+        return row.second == first.bytes.data();
+    });
+    ASSERT_NE(output, control().uploads.end());
+    std::memset(output->first, 0x42, first.bytes.size());
+
+    // The device and queued waits have completed. Only the retirement
+    // operation is held, as when the next prepare reclaims a stream pair.
+    control().events_complete = true;
+    int complete = 1;
+    EXPECT_EQ(simpler_progress_run_observation(&runner, first.storage, &complete), 0);
+    EXPECT_EQ(complete, 0);
+    EXPECT_EQ(runner.pending_retirements, 1);
+    EXPECT_EQ(runner.retire_execution_calls, 0);
+    EXPECT_TRUE(state->active_execution->prepared->physical_complete);
+    EXPECT_TRUE(state->active_execution->prepared->resources_owned);
+    EXPECT_FALSE(state->execution_retired);
+    EXPECT_FALSE(backing.expired());
+    EXPECT_EQ(runner.reservations(), reservations);
+    EXPECT_EQ(control().d2h_calls, 0u);
+    EXPECT_EQ(first.bytes, std::vector<uint8_t>(first.bytes.size(), 0x71));
+
+    runner.release_retirement = true;
+    ASSERT_EQ(simpler_progress_run_observation(&runner, first.storage, &complete), 0);
+    EXPECT_EQ(complete, 1);
+    EXPECT_EQ(runner.retire_execution_calls, 1);
+    ASSERT_EQ(simpler_launch_run(&runner, second.storage), 0);
+    ASSERT_EQ(simpler_wait_run(&runner, first.storage), 0);
+    ASSERT_EQ(simpler_finalize_run(&runner, first.storage), 0);
+    EXPECT_EQ(first.bytes, std::vector<uint8_t>(first.bytes.size(), 0x42));
+    EXPECT_EQ(control().d2h_calls, 1u);
+    ASSERT_EQ(simpler_wait_run_completion(&runner, second.storage), 0);
+    ASSERT_EQ(simpler_wait_run(&runner, second.storage), 0);
+    ASSERT_EQ(simpler_finalize_run(&runner, second.storage), 0);
+    EXPECT_TRUE(first.empty());
+    EXPECT_TRUE(second.empty());
+    EXPECT_EQ(runner.reservations(), 0u);
+}
+
+TEST_F(NativeAdmissionTest, CooperativeRetirementPendingDoesNotPoisonProgramLane) {
+    GatedRetirementRunner runner;
+    ASSERT_TRUE(runner.set_run_resource_grant(2));
+    runner.use_inout_argument();
+    ChipWorker worker;
+    bind_program_lane(worker, runner);
+    worker.progress_run_observation_fn_ = simpler_progress_run_observation;
+    {
+        ChipRunLane lane(worker);
+        CallConfig config{};
+        config.aicpu_thread_num = 2;
+        for (int ring = 0; ring != RUNTIME_ENV_RING_COUNT; ++ring) {
+            config.runtime_env.ring_task_window[ring] = 4;
+            config.runtime_env.ring_heap[ring] = test_heap_capacity();
+            config.runtime_env.ring_dep_pool[ring] = 4;
+        }
+        std::array<std::vector<uint8_t>, 3> host{
+            std::vector<uint8_t>(64, 0x71), std::vector<uint8_t>(64, 0x71), std::vector<uint8_t>(64, 0x71)
+        };
+        auto submit = [&](size_t index, uint32_t slot, uint64_t id) {
+            ChipTensor tensor;
+            const uint32_t shape[] = {static_cast<uint32_t>(host[index].size())};
+            tensor.init_external(host[index].data(), host[index].size(), shape, 1, DataType::UINT8, AddressSpace::HOST);
+            ChipStorageTaskArgs args;
+            args.add_tensor(tensor);
+            return lane.submit(1, args, config, PipelineSlotLease{slot, 0, id}, id, id);
+        };
+        auto set_result = [&](size_t index, uint8_t result) {
+            const auto upload = std::find_if(control().uploads.begin(), control().uploads.end(), [&](const auto &row) {
+                return row.second == host[index].data();
+            });
+            EXPECT_NE(upload, control().uploads.end());
+            if (upload != control().uploads.end()) std::memset(upload->first, result, host[index].size());
+        };
+
+        control().events_complete = false;
+        ChipRun first = submit(0, 0, 1);
+        ChipRun second = submit(1, 1, 2);
+        EXPECT_TRUE(first.launched());
+        set_result(0, 0x42);
+        control().events_complete = true;
+        // Real ChipWorker -> C API -> gated retirement leaf: a pending result
+        // must keep the lane live and must not deliver a HOST output.
+        EXPECT_FALSE(first.progress_observation());
+        EXPECT_FALSE(first.lane_poisoned());
+        EXPECT_FALSE(first.execution_ended());
+        EXPECT_EQ(runner.pending_retirements, 1);
+        EXPECT_EQ(host[0], std::vector<uint8_t>(host[0].size(), 0x71));
+        runner.release_retirement = true;
+        EXPECT_TRUE(first.progress_observation());
+        EXPECT_TRUE(first.execution_ended());
+        EXPECT_NO_THROW(EXPECT_TRUE(first.wait_until(ChipRun::Deadline::max())));
+        EXPECT_EQ(host[0], std::vector<uint8_t>(host[0].size(), 0x42));
+        EXPECT_TRUE(second.launched());
+        set_result(1, 0x53);
+        EXPECT_TRUE(second.progress_observation());
+        EXPECT_NO_THROW(EXPECT_TRUE(second.wait_until(ChipRun::Deadline::max())));
+        EXPECT_EQ(host[1], std::vector<uint8_t>(host[1].size(), 0x53));
+        EXPECT_FALSE(second.lane_poisoned());
+        ChipRun third = submit(2, 0, 3);
+        set_result(2, 0x64);
+        EXPECT_TRUE(third.progress_observation());
+        EXPECT_NO_THROW(EXPECT_TRUE(third.wait_until(ChipRun::Deadline::max())));
+        EXPECT_EQ(host[2], std::vector<uint8_t>(host[2].size(), 0x64));
+        EXPECT_FALSE(third.lane_poisoned());
+        EXPECT_NO_THROW(lane.close());
+    }
+    worker.initialized_ = false;
+    worker.device_ctx_ = nullptr;
+}
+
+// Physical proof and its native resource retirement have one owner.
+TEST_F(NativeAdmissionTest, CompletionObservationRetiresExecutionExactlyOnce) {
+    for (bool cooperative : {false, true}) {
+        FencedCompletionRunner runner;
+        Attempt call(runner, 0, 10);
+        ASSERT_EQ(call.prepare(), 0);
+        ASSERT_EQ(simpler_launch_run(&runner, call.storage), 0);
+        int complete = 0;
+        if (cooperative) {
+            control().events_complete = false;
+            ASSERT_EQ(simpler_progress_run_observation(&runner, call.storage, &complete), 0);
+            EXPECT_EQ(complete, 0);
+            EXPECT_EQ(runner.retire_execution_calls, 0);
+            control().events_complete = true;
+            ASSERT_EQ(simpler_progress_run_observation(&runner, call.storage, &complete), 0);
+            EXPECT_EQ(complete, 1);
+        } else {
+            ASSERT_EQ(simpler_wait_run_completion(&runner, call.storage), 0);
+        }
+        EXPECT_EQ(runner.retire_execution_calls, 1);
+        ASSERT_EQ(simpler_wait_run_completion(&runner, call.storage), 0);
+        EXPECT_EQ(runner.retire_execution_calls, 1);
+        ASSERT_EQ(simpler_wait_run(&runner, call.storage), 0);
+        ASSERT_EQ(simpler_finalize_run(&runner, call.storage), 0);
+        EXPECT_TRUE(call.empty());
+    }
+}
+
+TEST_F(NativeAdmissionTest, CooperativeObservationReportsSdkExpiryWithoutClaimingLastUse) {
+    EXPECT_EXIT(
+        {
+            class ConfiguredRunner : public FencedCompletionRunner {
+            public:
+                ConfiguredRunner() { timeout_config_.stream_sync_timeout_ms = 0; }
+            } runner;
+            Attempt call(runner, 0, 10);
+            if (call.prepare() != 0 || simpler_launch_run(&runner, call.storage) != 0) std::_Exit(1);
+            control().events_complete = false;
+            control().event_wait_rc = 507047;
+            int complete = 1;
+            if (simpler_progress_run_observation(&runner, call.storage, &complete) != 507047 || complete != 0)
+                std::_Exit(2);
+            const auto *state = static_cast<NativeRunContext<DeviceRunnerBase> *>(call.storage);
+            if (state->physical_complete || state->execution_retired || call.empty() || !runner.holds_epoch(10))
+                std::_Exit(3);
+            if (!control().observed_streams.empty() || control().d2h_calls != 0) std::_Exit(4);
+            std::_Exit(0);
+        },
+        ::testing::ExitedWithCode(0), ""
+    );
 }
 
 TEST_F(NativeAdmissionTest, FinalizeTimeoutLeavesTheOutcomeAndOutputForRetry) {
@@ -5773,6 +5986,43 @@ TEST_F(NativeAdmissionTest, ActiveNativeOwnerKeepsArenaPublicationOrdered) {
     EXPECT_EQ(control().uploads.size(), uploads);
     EXPECT_EQ(runner.result_storage().args.staged_launch_metadata.size(), source.size());
     EXPECT_EQ(target.front(), 0);
+    runner.release_native_run(&owner);
+    runner.release_native_run_reservation(&owner);
+}
+
+TEST_F(NativeAdmissionTest, JoinedA3TmrPrepareKeepsInitializedArenaResident) {
+    if constexpr (!PLATFORM_SUPPORTS_ORDERED_TMR_ARENA_REUSE ||
+                  std::string_view(SIMPLER_RUNTIME_NAME) != "tensormap_and_ringbuffer")
+        GTEST_SKIP() << "A3 TMR Program only";
+    Runner runner;
+    ASSERT_EQ(runner.execution_mode_latch().latch(SIMPLER_MODE_PROGRAM), 0);
+    std::array<uint8_t, 64> source{}, target{};
+    source.fill(19);
+    cache_arena_region(runner, target.data(), source.data(), source.size());
+    const auto image = cached_arena_region(runner);
+    runner.configure_arena_initialization(0, true);
+    ASSERT_EQ(runner.stage_launch_metadata(0, &image, 1, nullptr), 0);
+    ASSERT_EQ(target, source);
+    int owner = 0;
+    LaunchPermit permit;
+    NativeRunIdentity identity{90, 90, 90, 0};
+    ASSERT_TRUE(runner.try_reserve_native_run(&owner, 0, 0, true));
+    ASSERT_TRUE(runner.try_acquire_native_run(&owner, identity, &permit));
+    int successor = 0;
+    ASSERT_TRUE(runner.try_reserve_native_run(&successor, 1, 0, true));
+    runner.configure_arena_initialization(1, true);
+    target.fill(31);
+    const auto uploads = control().uploads.size();
+    ASSERT_EQ(runner.stage_launch_metadata(1, &image, 1, nullptr), 0);
+    EXPECT_EQ(control().uploads.size(), uploads);
+    EXPECT_EQ(target.front(), 31);
+    EXPECT_EQ(runner.result_storage(1).args.staged_launch_metadata.size(), 0u);
+    runner.invalidate_arena_initialization();
+    ASSERT_EQ(runner.stage_launch_metadata(1, &image, 1, nullptr), 0);
+    EXPECT_EQ(runner.result_storage(1).args.staged_launch_metadata.size(), source.size());
+    EXPECT_EQ(control().uploads.size(), uploads);
+    EXPECT_EQ(target.front(), 31);
+    runner.release_native_run_reservation(&successor);
     runner.release_native_run(&owner);
     runner.release_native_run_reservation(&owner);
 }

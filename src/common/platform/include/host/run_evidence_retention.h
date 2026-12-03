@@ -44,6 +44,7 @@
 
 #include <algorithm>
 #include <cstdint>
+#include <optional>
 #include <vector>
 
 #include "host/run_completion_fence.h"
@@ -114,7 +115,7 @@ private:
 /** What a drain's bounded wait observed, and the rc the caller still owes. */
 struct RunBoundaryWait {
     RunCompletionFence::Completion completion{RunCompletionFence::Completion::Pending};
-    /** The fence's own rc. Zero for an `Unfenced` run, which the fence does not decide. */
+    /** The fence's own rc. A blocking `Unfenced` result leaves fallback to the caller. */
     int rc{0};
 };
 
@@ -127,20 +128,27 @@ struct RunBoundaryWait {
  * it survives whatever the fallback then does to the streams.
  *
  * A fenced run's completion is the wait's own rc: zero is both boundaries
- * complete, and any other value is a boundary the fence could not decide.
+ * complete unless cooperative progress returned Pending; any other value is
+ * a boundary the fence could not decide. Cooperative progress keeps the
+ * actual refusal for Unfenced, rather than supplying the blocking fallback.
  */
 inline RunBoundaryWait wait_and_retain_run_boundaries(
-    RunCompletionFence &fence, RunBoundaryLedger &ledger, const NativeRunIdentity &identity, int timeout_ms
+    RunCompletionFence &fence, RunBoundaryLedger &ledger, const NativeRunIdentity &identity, int timeout_ms,
+    std::optional<EventObservationBudget::TimePoint> now = std::nullopt
 ) {
-    if (!fence.fenced(identity)) {
-        ledger.note(identity, RunCompletionFence::Completion::Unfenced);
-        return {RunCompletionFence::Completion::Unfenced, 0};
+    using Completion = RunCompletionFence::Completion;
+    if (!now && !fence.fenced(identity)) {
+        ledger.note(identity, Completion::Unfenced);
+        return {Completion::Unfenced, 0};
     }
-    const int rc = fence.wait(identity, timeout_ms);
-    const RunCompletionFence::Completion completion =
-        rc == 0 ? RunCompletionFence::Completion::Complete : RunCompletionFence::Completion::Error;
+    const std::optional<int> rc =
+        now ? fence.progress_wait(identity, timeout_ms, *now) : std::optional<int>(fence.wait(identity, timeout_ms));
+    Completion completion = !rc ? Completion::Pending : *rc == 0 ? Completion::Complete : Completion::Error;
+    // Cooperative progress cannot supply fallback quiescence; retain its
+    // actual refusal and the independent fact that the run is unfenced.
+    if (now && rc && *rc != 0 && !fence.fenced(identity)) completion = Completion::Unfenced;
     ledger.note(identity, completion);
-    return {completion, rc};
+    return {completion, rc.value_or(0)};
 }
 
 /** Query this run's boundaries without waiting, and retain what that observed. */

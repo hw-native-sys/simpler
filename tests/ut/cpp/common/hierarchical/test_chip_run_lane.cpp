@@ -127,6 +127,8 @@ std::unordered_map<void *, uint64_t> g_caller_owned_loans;
 std::vector<bool> g_reject_first_prepare;
 size_t g_poll_count{0};
 size_t g_completion_wait_count{0};
+std::vector<uint32_t> g_observation_slots;
+int g_observation_rc{0};
 int g_completion_wait_rc{0};
 std::vector<uint32_t> g_polled_slots;
 std::vector<uint32_t> g_completion_waited_slots;
@@ -251,6 +253,8 @@ void prime_worker(ChipWorker &worker, size_t depth = 2) {
     g_reject_first_prepare.assign(depth, {});
     g_poll_count = 0;
     g_completion_wait_count = 0;
+    g_observation_slots.clear();
+    g_observation_rc = 0;
     g_completion_wait_rc = 0;
     g_polled_slots.clear();
     g_completion_waited_slots.clear();
@@ -278,6 +282,12 @@ void prime_worker(ChipWorker &worker, size_t depth = 2) {
     worker.poll_run_fn_ = poll_run;
     worker.wait_run_fn_ = wait_run;
     worker.wait_run_completion_fn_ = wait_run_completion;
+    worker.progress_run_observation_fn_ = [](void *, void *runtime, int *complete) {
+        const uint32_t slot = slot_of(runtime);
+        g_observation_slots.push_back(slot);
+        *complete = g_complete[slot];
+        return g_observation_rc;
+    };
     worker.finalize_run_fn_ = finalize_run;
     worker.supports_concurrent_native_prepare_fn_ = supports_successor;
 }
@@ -728,6 +738,85 @@ TEST(ChipRunLaneTest, OwnsFifoPreparationAndLaunch) {
     g_complete[1] = true;
     EXPECT_TRUE(second.done());
     lane.close();
+    worker.finalize();
+}
+
+TEST(ChipRunLaneTest, UnactivatedSuccessorObservationDoesNotStartThePredecessorsWait) {
+    ChipWorker worker;
+    prime_worker(worker);
+    ChipRunLane lane(worker);
+    ChipRun first = submit(lane, 101, 0);
+    ChipRun second = submit(lane, 102, 1, false);
+    EXPECT_FALSE(second.progress_observation());
+    EXPECT_TRUE(g_observation_slots.empty());
+    EXPECT_FALSE(second.launched());
+    g_complete[0] = true;
+    EXPECT_TRUE(first.done());
+    EXPECT_TRUE(first.wait_until(ChipRun::Deadline::max()));
+    second.activate();
+    EXPECT_FALSE(second.progress_observation());
+    EXPECT_EQ(g_observation_slots, (std::vector<uint32_t>{1}));
+    g_complete[1] = true;
+    EXPECT_TRUE(second.progress_observation());
+    EXPECT_TRUE(second.wait_until(ChipRun::Deadline::max()));
+    lane.close();
+    worker.finalize();
+}
+
+TEST(ChipRunLaneTest, CooperativeObservationOnlyAdvancesTheExecutingHead) {
+    ChipWorker worker;
+    prime_worker(worker);
+    ChipRunLane lane(worker);
+    ChipRun first = submit(lane, 101, 0);
+    EXPECT_FALSE(first.progress_observation());
+    EXPECT_EQ(g_observation_slots, (std::vector<uint32_t>{0}));
+    ChipRun second = submit(lane, 102, 1);
+    for (int i = 0; i < 3; ++i) {
+        EXPECT_FALSE(first.progress_observation());
+        EXPECT_FALSE(second.progress_observation());
+    }
+    ASSERT_FALSE(g_observation_slots.empty());
+    EXPECT_TRUE(std::all_of(g_observation_slots.begin(), g_observation_slots.end(), [](uint32_t slot) {
+        return slot == 0;
+    }));
+    EXPECT_EQ(g_completion_wait_count, 0U);
+    EXPECT_EQ(g_events, (std::vector<std::string>{"prepare0", "launch0", "prepare1"}));
+
+    g_complete[0] = true;
+    EXPECT_TRUE(first.progress_observation());
+    EXPECT_TRUE(first.execution_ended());
+    EXPECT_FALSE(second.progress_observation());
+    EXPECT_EQ(g_observation_slots.back(), 1U);
+    EXPECT_EQ(g_completion_wait_count, 0U);
+
+    g_complete[1] = true;
+    EXPECT_TRUE(second.progress_observation());
+    EXPECT_TRUE(first.wait_until(ChipRun::Deadline::max()));
+    EXPECT_TRUE(second.wait_until(ChipRun::Deadline::max()));
+    lane.close();
+    worker.finalize();
+}
+
+TEST(ChipRunLaneTest, CooperativeObservationExpiryPoisonsWithoutClaimingPhysicalEnd) {
+    ChipWorker worker;
+    prime_worker(worker);
+    g_observation_rc = 507047;
+    ChipRunLane lane(worker);
+    ChipRun run = submit(lane, 101, 0);
+    EXPECT_TRUE(run.progress_observation());
+    EXPECT_FALSE(run.execution_ended());
+    EXPECT_TRUE(run.lane_poisoned());
+    EXPECT_EQ(g_observation_slots, (std::vector<uint32_t>{0}));
+    EXPECT_EQ(g_completion_wait_count, 0U);
+    EXPECT_EQ(g_events, (std::vector<std::string>{"prepare0", "launch0", "wait0", "finalize0"}));
+    try {
+        (void)run.wait_until(ChipRun::Deadline::max());
+        FAIL() << "expected the observation failure";
+    } catch (const std::runtime_error &error) {
+        EXPECT_NE(std::string(error.what()).find("507047"), std::string::npos);
+    }
+    EXPECT_EQ(g_observation_slots, (std::vector<uint32_t>{0}));
+    EXPECT_THROW(lane.close(), std::runtime_error);
     worker.finalize();
 }
 

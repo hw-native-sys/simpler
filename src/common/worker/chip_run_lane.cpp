@@ -84,6 +84,9 @@ struct ChipRunState {
     uint64_t credit_blocked_generation{0};
     bool credit_deadline_set{false};
     std::chrono::steady_clock::time_point credit_deadline{};
+    // The requested observer of the executing head stays active until
+    // retirement. The runtime owns the actual synchronization deadlines.
+    bool observation_started{false};
     // Every device span this run names is covered by a caller allocation of
     // this device context, and this run holds the borrow over each. Set once at
     // admission and cleared at release, so it answers "may this run join".
@@ -1005,7 +1008,7 @@ struct ChipRunLaneState {
         }
     }
 
-    bool progress(const std::shared_ptr<ChipRunState> &target) {
+    bool progress(const std::shared_ptr<ChipRunState> &target, bool observation_requested = false) {
         if (target->owner == ChipRunOwner::FrameworkObserver && target->error != nullptr)
             std::rethrow_exception(target->error);
         if (target->phase == ChipRunState::Phase::TERMINAL || target->phase == ChipRunState::Phase::ENDED) return true;
@@ -1014,7 +1017,7 @@ struct ChipRunLaneState {
         const auto front = execution_at(0);
         if (!front) throw std::runtime_error("chip run lane lost a nonterminal execution");
         if (front != target) {
-            (void)progress(front);
+            (void)progress(front, observation_requested);
             if (target->phase == ChipRunState::Phase::TERMINAL || target->phase == ChipRunState::Phase::ENDED)
                 return true;
             if (execution_at(0) != target) return false;
@@ -1040,10 +1043,24 @@ struct ChipRunLaneState {
         }
         if (target->phase != ChipRunState::Phase::LAUNCHED) return false;
 
+        target->observation_started = target->observation_started || observation_requested;
         try {
-            if (!worker->poll_native_run(target->native_run)) return false;
+            const bool complete = target->observation_started ?
+                                      worker->progress_native_run_observation(target->native_run) :
+                                      worker->poll_native_run(target->native_run);
+            if (!complete) return false;
         } catch (...) {
             const std::exception_ptr poll_error = std::current_exception();
+            if (target->observation_started) {
+                // Observation failure is not a last-use proof. Preserve the
+                // runtime verdict and suppress HOST delivery before cleanup.
+                if (target->error == nullptr) target->error = poll_error;
+                poison_with(target, target->error);
+                if (target->owner == ChipRunOwner::FrameworkObserver) std::rethrow_exception(target->error);
+                finish(target);
+                launch_ready_prefix();
+                return true;
+            }
             if (target->owner == ChipRunOwner::FrameworkObserver) {
                 if (target->error == nullptr) target->error = poll_error;
                 poison_with(target, target->error);
@@ -1283,6 +1300,14 @@ bool ChipRun::done() {
     std::lock_guard<std::mutex> lk(lane_->mu);
     if (run_->owner == ChipRunOwner::Caller) return run_->native_context_destroyed && run_->caller_last_use_proven;
     return lane_->progress(run_);
+}
+
+bool ChipRun::progress_observation() {
+    if (!lane_ || !run_) throw std::runtime_error("empty ChipRun handle");
+    lane_->validate_process();
+    std::lock_guard<std::mutex> lock(lane_->mu);
+    if (run_->owner != ChipRunOwner::Lane) throw std::logic_error("cooperative observation requires lane ownership");
+    return lane_->progress(run_, run_->crossed_launch_fence);
 }
 
 bool ChipRun::retire_framework(bool wait_for_own_completion, Deadline deadline) {
