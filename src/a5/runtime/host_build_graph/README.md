@@ -36,6 +36,12 @@ lane in the phase following a Graph waits for that Graph's shell to reach
 logical completion, even when the submitted DAG has no dependency between the
 two invocations.
 
+The Host assigns these serial invocations the same packed output address range.
+The range's capacity is the maximum `Graph::required_heap` in the run. Each
+shell carries that range and its own execution storage address. AICPU can prepare
+later bindings while kernels in an earlier Graph are using the packed outputs.
+Tensors passed through a Graph boundary retain their caller's storage.
+
 For kernels inside a Graph, every deferred wait (`defer_wait`) must settle
 within that invocation. A deferred wait must never depend on a later Graph
 invocation making progress. Express dependencies between Graph invocations as

@@ -280,9 +280,7 @@ private:
     size_t bytes_{0};
 };
 
-// One outer GRAPH task's heap allocation and payload, laid out as
-// graph_submit_definition sizes them. Device localization constructs the
-// execution in the heap tail and reads invocation boundaries from the payload.
+// One outer GRAPH task's packed outputs, execution storage, and boundary payload.
 //
 // The boundary regions are sized by what graph_submit_outer reserves — one
 // simpler::hbg::Tensor slot per boundary tensor, and the ARG_POOL_ALIGN-rounded scalar
@@ -315,6 +313,11 @@ public:
         storage_ = std::make_unique<AlignedStorage>(heap_bytes_ + execution_bytes, fill);
         storage_entry_.task.packed_buffer_base = base();
         storage_entry_.task.packed_buffer_end = end();
+        if (argument_storage == GraphArgumentStorage::KERNEL_ARGUMENTS) {
+            storage_entry_.task.packed_buffer_end = execution();
+            storage_entry_.task.graph_execution_address = reinterpret_cast<uint64_t>(execution());
+            storage_entry_.task.graph_execution_bytes = execution_bytes;
+        }
         storage_entry_.slot.task_kind = TaskKind::GRAPH;
         storage_entry_.payload.bind_regions(boundary_tensors_.data(), boundary_scalars_.data(), nullptr);
     }
@@ -322,6 +325,11 @@ public:
     uint8_t *base() const { return storage_->bytes(); }
     uint8_t *end() const { return storage_->bytes() + storage_->size(); }
     void *execution() const { return base() + heap_bytes_; }
+
+    void bind_packed_outputs(const AlignedStorage &outputs) {
+        storage_entry_.task.packed_buffer_base = outputs.bytes();
+        storage_entry_.task.packed_buffer_end = outputs.bytes() + outputs.size();
+    }
 
     // The tensor region past the boundary. Production reserves one slot per boundary
     // tensor, so a write anywhere beyond them lands in another task's arguments on a real

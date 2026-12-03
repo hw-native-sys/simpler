@@ -342,6 +342,8 @@ bool graph_submit_outer(
     std::fill(std::begin(task.kernel_id), std::end(task.kernel_id), INVALID_KERNEL_ID);
     task.packed_buffer_base = allocation.packed_base;
     task.packed_buffer_end = allocation.packed_end;
+    task.graph_execution_address = 0;
+    task.graph_execution_bytes = 0;
     graph_reset_outer_payload(payload);
     payload.tensor_count = args.tensor_count();
     payload.scalar_count = args.scalar_count();
@@ -466,8 +468,9 @@ bool graph_submit_definition(
         );
         return false;
     }
+    const uint64_t reservation = state->separate_execution_storage ? execution_bytes : owned_heap;
     return graph_submit_outer(
-        orch, state, definition->graph_key, static_cast<int32_t>(owned_heap), false, args, calendar_hint, submitted_id
+        orch, state, definition->graph_key, static_cast<int32_t>(reservation), false, args, calendar_hint, submitted_id
     );
 }
 
@@ -499,7 +502,8 @@ bool graph_finalize_pending_submissions(OrchestratorState *orch, GraphHostState 
         }
         void *packed_base = nullptr;
         void *packed_end = nullptr;
-        if (!orch->task_allocator.reserve_deferred_heap(static_cast<int32_t>(owned_heap), &packed_base, &packed_end)) {
+        const uint64_t reservation = state->separate_execution_storage ? execution_bytes : owned_heap;
+        if (!orch->task_allocator.reserve_deferred_heap(static_cast<int32_t>(reservation), &packed_base, &packed_end)) {
             if (failed_key != nullptr) *failed_key = pending.graph_key;
             return false;
         }

@@ -14,6 +14,14 @@ import torch
 from simpler.task_interface import ArgDirection as D
 
 from simpler_setup import SceneTestCase, TaskArgsBuilder, TensorArg, scene_test
+from simpler_setup.scene_test import compile_chip_callable_spec
+from simpler_setup.tools.hbg.bind_phases import parse_binds
+
+
+@pytest.fixture(scope="class")
+def st_worker(_isolated_l2_worker):
+    """Keep the fixed heap capacity in a context dedicated to this workload."""
+    return _isolated_l2_worker
 
 
 @pytest.mark.scheduler_mode("calendar")
@@ -64,6 +72,12 @@ class TestGraphExecutionHostBuildGraphA5(SceneTestCase):
         },
     ]
 
+    def _build_config(self, config_dict, **kwargs):
+        # The seed, largest Graph, and all execution arguments fit in 448 KiB.
+        # The separate output ranges for all three Graphs exceed it.
+        config = {"runtime_env": {"ring_heap": 448 * 1024}, **config_dict}
+        return super()._build_config(config, **kwargs)
+
     def generate_args(self, params):
         shape = params["shape"]
         return TaskArgsBuilder(
@@ -83,6 +97,40 @@ class TestGraphExecutionHostBuildGraphA5(SceneTestCase):
     @pytest.mark.platforms(["a5sim"])
     def test_repeated_aicore_so_load(self, st_platform, st_worker):
         self._run_and_validate_l2(st_worker, self.build_callable(st_platform), self.CASES[1], rounds=180)
+
+
+@pytest.mark.platforms(["a5sim"])
+@pytest.mark.runtime("host_build_graph")
+@pytest.mark.device_count(1)
+def test_failed_graph_bind_keeps_orchestration_trace(
+    st_platform, st_device_ids, monkeypatch, capfd, drain_host_log, tmp_path
+):
+    monkeypatch.setenv("SIMPLER_HBG_BIND_BREAKDOWN_ENABLE", "1")
+    workload = TestGraphExecutionHostBuildGraphA5()
+    spec = workload.CALLABLE
+    # Only Graph children use the multiply kernel. Its missing registration
+    # leaves orchestration intact and rejects the Definition during bind.
+    invalid = {**spec, "incores": [kernel for kernel in spec["incores"] if kernel["func_id"] != 2]}
+    callable_obj = compile_chip_callable_spec(
+        invalid, st_platform, "host_build_graph", (__name__, "unregistered_graph_child", st_platform)
+    )
+    worker = workload._create_worker(st_platform, int(st_device_ids[0]))
+    try:
+        with pytest.raises(RuntimeError):
+            workload._run_and_validate_l2(worker, callable_obj, workload.CASES[1], skip_golden=True)
+        log = drain_host_log(capfd)
+    finally:
+        worker.close()
+
+    assert "Graph child has an unregistered callable" in log, log
+    path = tmp_path / "failed-bind.log"
+    path.write_text(log, encoding="utf-8")
+    binds = parse_binds([path])
+    assert len(binds) == 1, log
+    assert "graph_pack" in binds[0], log
+    orch_spans = [line for line in log.splitlines() if " name=chip.run.bind.host_orch " in line]
+    assert len(orch_spans) == 1, log
+    assert "heap_used=" not in orch_spans[0]
 
 
 if __name__ == "__main__":
