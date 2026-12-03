@@ -97,7 +97,7 @@ def test_l2_task_rejection_or_terminal_failure(monkeypatch, fatal):
     )
     received = []
     replies = []
-    worker = Mock(level=2)
+    worker = Mock(level=2, _global_node_domains={})
     if fatal:
         worker.run.side_effect = RuntimeError("device execution failed")
 

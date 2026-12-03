@@ -117,6 +117,7 @@ public:
     void submit_progress_frame(const std::vector<uint8_t> &frame) override;
     bool supports_deferred_progress() const override { return deferred_progress_; }
     bool try_submit_progress_frame(const std::vector<uint8_t> &frame) override;
+    bool try_submit_peer_cancel(const std::vector<uint8_t> &frame) override;
     bool poll_progress_reply(remote_l3::FrameType frame_type, uint64_t sequence, std::vector<uint8_t> &reply) override;
     void shutdown() override;
 

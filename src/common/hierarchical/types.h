@@ -310,14 +310,23 @@ struct RemoteTensorSidecar {
     RemoteTensorDesc desc{};
 };
 
+struct DomainContextBinding {
+    std::array<uint8_t, 8> owner_instance_id{};
+    uint64_t domain_id{0};
+    uint64_t generation{0};
+    uint32_t domain_rank{0};
+    uint32_t scalar_index{0};
+};
+
 struct RemoteTaskArgsSidecar {
     std::vector<RemoteTensorSidecar> tensors;
     std::vector<uint8_t> inline_payload;
+    std::vector<DomainContextBinding> domain_contexts;
     // Local CHIP signature for Direct MPI staging. Dependency tags stay on TaskArgs.
     std::vector<ArgDirection> host_directions;
 
     bool empty() const {
-        if (!inline_payload.empty()) return false;
+        if (!inline_payload.empty() || !domain_contexts.empty()) return false;
         for (const auto &tensor : tensors) {
             if (tensor.present) return false;
         }
@@ -327,6 +336,7 @@ struct RemoteTaskArgsSidecar {
     void clear() {
         tensors.clear();
         inline_payload.clear();
+        domain_contexts.clear();
         host_directions.clear();
     }
 };

@@ -1118,7 +1118,7 @@ SubmitResult Orchestrator::submit_next_level(
     std::vector<std::vector<int32_t>> worker_id_sets;
     if (!eligible_worker_ids.empty()) worker_id_sets = {eligible_worker_ids};
     std::vector<RemoteTaskArgsSidecar> sidecars;
-    if (!remote_sidecar.tensors.empty() || !remote_sidecar.inline_payload.empty()) sidecars = {remote_sidecar};
+    if (!remote_sidecar.tensors.empty() || !remote_sidecar.empty()) sidecars = {remote_sidecar};
     return submit_impl(
         WorkerType::NEXT_LEVEL, callable, config, {args}, std::move(target_worker_ids), std::move(worker_id_sets),
         std::move(sidecars)

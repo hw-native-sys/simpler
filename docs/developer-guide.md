@@ -333,3 +333,12 @@ registration owns; a run references those vectors' own addresses.
 - **Full Python API** via nanobind with torch integration
 - **Modular design** enables parallel component development
 - **Runtime linking** via binary loading
+
+### Communication context ABI query
+
+`simpler.task_interface.COMM_CONTEXT_ABI` exposes the native tuple
+`(sizeof(CommContext), offsetof(rankId), offsetof(windowsIn), offsetof(windowsOut))`.
+Artifact loaders can compare it with the layout embedded by their compiler
+before preparing workers. Rebuild the native extension and its consumers
+together when these values change. The query describes the compiled layout;
+it does not initialize devices or create a session.

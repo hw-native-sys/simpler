@@ -31,6 +31,7 @@ def worker():
             target=SimpleNamespace(ccu_module_count=1), eligible_worker_ids=(0, 2)
         ),
         _use_domain=lambda domain: None,
+        _check_domain_request=Worker._check_domain_request,
         _record_touched_identities=lambda args: None,
         _enroll_domain_uses=lambda resources: None,
         _control_admission=lambda api: nullcontext(),
@@ -161,6 +162,21 @@ def test_run_set_does_not_discard_when_stop_is_unconfirmed():
         run.finish()
     assert calls == [1, 3, 9]
     assert run.started
+
+
+def test_uncached_registration_requires_the_request_before_native_control():
+    owner = worker()
+    dom = domain()
+    dom._request_required = True
+    attempts = []
+    owner._register_domain_ccu = lambda *args: attempts.append(args) or 10
+    target = cast(CallableHandle, SimpleNamespace(digest=b"a" * 32))
+
+    with pytest.raises(RuntimeError, match="requires domain.request"):
+        Worker._get_or_register_domain_ccu(cast(Worker, owner), dom, target, ccu_id=0, worker=0)
+
+    assert not attempts
+    assert not dom._ccu_registrations
 
 
 def test_concurrent_registration_publishes_one_complete_handle():

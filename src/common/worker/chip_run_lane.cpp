@@ -45,6 +45,7 @@ struct ChipRunState {
     NativeRunProvenance provenance{};
     volatile int32_t *accepted_state{nullptr};
     const int32_t *peer_cancel_request{nullptr};
+    std::shared_ptr<ChipRunCancelFlag> owned_peer_cancel;
     int32_t accepted_value{0};
     ChipWorkerNativeRun native_run{};
     void *caller_stream{nullptr};
@@ -1703,7 +1704,8 @@ ChipRun ChipRunLane::submit(
 
 ChipRun ChipRunLane::submit(
     int32_t callable_id, const ChipStorageTaskArgs &args, const CallConfig &config, volatile int32_t *accepted_state,
-    int32_t accepted_value, void *caller_stream, ChipRun *prepared_out, ChipRunOwner owner
+    int32_t accepted_value, void *caller_stream, ChipRun *prepared_out, ChipRunOwner owner,
+    std::shared_ptr<ChipRunCancelFlag> peer_cancel
 ) {
     state_->validate_process();
     std::unique_lock<std::mutex> lk(state_->mu);
@@ -1771,6 +1773,8 @@ ChipRun ChipRunLane::submit(
     run->owner = owner;
     run->pipeline_leased = false;
     run->activated = true;
+    run->owned_peer_cancel = std::move(peer_cancel);
+    if (run->owned_peer_cancel) run->peer_cancel_request = &run->owned_peer_cancel->requested;
     state_->fifo.push_back(run);
     if (prepared_out != nullptr) *prepared_out = ChipRun(state_, run);
     try {

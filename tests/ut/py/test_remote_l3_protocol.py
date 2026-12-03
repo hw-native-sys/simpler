@@ -21,6 +21,7 @@ from simpler.remote_l3_protocol import (
     RemoteRegistryTarget,
     decode_export_buffer_result,
     decode_register_callable_command,
+    decode_remote_task_args,
     decode_task_payload,
     encode_completion,
     encode_control_reply,
@@ -38,7 +39,7 @@ def _oversized_multibyte_error_message():
 def test_task_payload_decode_preserves_scope_stats_config():
     prefix = b"/tmp/remote-scope"
     config = struct.pack("<iiiiii", 5, 0, 0, 0, 0, 1) + struct.pack("<I", len(prefix)) + prefix
-    args = struct.pack("<III", 0, 0, 0)
+    args = struct.pack("<IIII", 0, 0, 0, 0)
     wire = (b"\xab" * 32) + config + args
 
     payload = decode_task_payload(wire)
@@ -46,6 +47,35 @@ def test_task_payload_decode_preserves_scope_stats_config():
     assert payload.config.aicpu_thread_num == 5
     assert payload.config.enable_scope_stats is True
     assert payload.config.output_prefix == prefix.decode()
+
+
+@pytest.mark.parametrize("fault", [None, "owner", "rank", "index", "placeholder"])
+def test_domain_context_wire_binds_a_scalar_on_the_target(fault):
+    from simpler.remote_l3_session import _materialize_task_args  # noqa: PLC0415
+
+    owner = bytes(8) if fault == "owner" else b"owner123"
+    raw = (
+        struct.pack("<IIQI", 0, 1, int(fault == "placeholder"), 1)
+        + struct.pack("<8sQQII", owner, 7, 2, 64 if fault == "rank" else 1, int(fault == "index"))
+        + struct.pack("<I", 0)
+    )
+    if fault is not None:
+        with pytest.raises(ValueError, match="domain"):
+            decode_remote_task_args(raw)
+        return
+    decoded = decode_remote_task_args(raw)
+    binding = decoded.domain_contexts[0]
+    assert (binding.owner_instance_id, binding.domain_id, binding.generation, binding.domain_rank) == (owner, 7, 2, 1)
+    with pytest.raises(ValueError, match="resolver"):
+        _materialize_task_args(decoded, {}, 3, mint_inline_buffer=lambda _n: pytest.fail("unexpected allocation"))
+    args, inline = _materialize_task_args(
+        decoded,
+        {},
+        3,
+        mint_inline_buffer=lambda _n: pytest.fail("unexpected allocation"),
+        resolve_domain_context=lambda _binding: 0x12340000,
+    )
+    assert args.scalar(0) == 0x12340000 and decoded.scalars == (0,) and inline == []
 
 
 @pytest.mark.parametrize(

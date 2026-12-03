@@ -196,6 +196,18 @@ inline RemoteTaskArgsSidecar parse_remote_task_args_sidecar(nb::handle obj) {
         sidecar.tensors.push_back(parse_remote_tensor_sidecar(item));
     }
     sidecar.inline_payload = bytes_to_u8_vector(obj.attr("inline_payload"), "remote sidecar inline_payload");
+    for (nb::handle item : nb::borrow<nb::iterable>(obj.attr("domain_contexts"))) {
+        DomainContextBinding binding{};
+        auto owner = bytes_to_u8_vector(item.attr("owner_instance_id"), "domain context owner");
+        if (owner.size() != binding.owner_instance_id.size())
+            throw nb::value_error("domain context owner must contain eight bytes");
+        std::memcpy(binding.owner_instance_id.data(), owner.data(), owner.size());
+        binding.domain_id = nb::cast<uint64_t>(item.attr("domain_id"));
+        binding.generation = nb::cast<uint64_t>(item.attr("generation"));
+        binding.domain_rank = nb::cast<uint32_t>(item.attr("domain_rank"));
+        binding.scalar_index = nb::cast<uint32_t>(item.attr("scalar_index"));
+        sidecar.domain_contexts.push_back(binding);
+    }
     for (nb::handle item : nb::borrow<nb::iterable>(obj.attr("host_directions"))) {
         sidecar.host_directions.push_back(nb::cast<ArgDirection>(item));
     }

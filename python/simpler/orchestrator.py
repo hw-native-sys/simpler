@@ -38,6 +38,7 @@ import contextlib
 import operator
 import threading
 from collections.abc import Callable, Iterator, Sequence
+from dataclasses import replace
 from typing import Any, cast
 
 from _task_interface import _Orchestrator as _COrchestrator  # pyright: ignore[reportMissingImports]
@@ -124,7 +125,7 @@ def _with_mpi_host_directions(
 ) -> _RemoteTaskArgsSidecar:
     sig_count = chip.sig_count
     directions = tuple(chip.sig(i) if i < sig_count else ArgDirection.SCALAR for i in range(args.tensor_count()))
-    return _RemoteTaskArgsSidecar(sidecar.tensors, sidecar.inline_payload, directions)
+    return replace(sidecar, host_directions=directions)
 
 
 def _reject_remote_sidecar_args(args: object, *, kind: str) -> None:
@@ -368,6 +369,10 @@ class Orchestrator:
         if target_namespace != "REMOTE_TASK_DISPATCHER" and self._worker is not None:
             self._worker._require_local_next_level_target(cpp_worker_id, api="submit_next_level")
         c_args, explicit_remote_sidecar = _split_next_level_args(args)
+        if self._worker is not None:
+            c_args, explicit_remote_sidecar = self._worker._bind_domain_contexts(
+                c_args, explicit_remote_sidecar, cpp_worker_id
+            )
         if target_namespace == "REMOTE_TASK_DISPATCHER" or remote_chip:
             if remote_chip:
                 eligible_worker_ids = (cpp_worker_id,)
@@ -406,10 +411,7 @@ class Orchestrator:
             final_worker_ids = _remote_data_eligible_worker_ids(remote_sidecar, eligible_worker_ids)
             if worker is not None:
                 worker._adopt_remote_sidecar_refs((remote_sidecar,))
-                if needs_prov:
-                    worker._record_touched_identities_locked(c_args)
-                else:
-                    worker._record_touched_identities(c_args)
+                worker._record_touched_identities(c_args, provenance_locked=needs_prov)
             _admit_task_submission(self._worker)
             return self._o.submit_next_level(
                 digest, kind, target_namespace, c_args, cfg, cpp_worker_id, final_worker_ids, remote_sidecar
@@ -436,6 +438,12 @@ class Orchestrator:
         a mapping from every submitted worker id to its own sequence (possibly empty).
         Only listed missions launch; algorithm participation is the caller's responsibility.
         Returns one opaque ``TaskHandle`` for the group DAG node.
+
+        Device-side push/notify peers belong in the same Run and should be
+        submitted as one group with disjoint member buffers. Per-card blocking
+        Runs can strand a waiter before its producer is admitted. Peer writes
+        are not inferred from local tensor tags; device signals and completion
+        tokens establish the cross-card payload dependencies.
         """
         _check_domain_initializer_context(self._worker, "Orchestrator.submit_next_level_group")
         cfg = config if config is not None else CallConfig()
@@ -482,8 +490,10 @@ class Orchestrator:
         c_args_list = []
         explicit_remote_sidecars = []
         has_explicit_remote_sidecar = False
-        for args in args_list:
+        for args, target_id in zip(args_list, worker_ids):
             c_args, sidecar = _split_next_level_args(args)
+            if self._worker is not None:
+                c_args, sidecar = self._worker._bind_domain_contexts(c_args, sidecar, target_id)
             c_args_list.append(c_args)
             explicit_remote_sidecars.append(sidecar)
             has_explicit_remote_sidecar = has_explicit_remote_sidecar or sidecar is not None
@@ -561,10 +571,7 @@ class Orchestrator:
                 worker._adopt_remote_sidecar_refs(remote_sidecars)
             if worker is not None:
                 for c_args in c_args_list:
-                    if member_checks:
-                        worker._record_touched_identities_locked(c_args)
-                    else:
-                        worker._record_touched_identities(c_args)
+                    worker._record_touched_identities(c_args, provenance_locked=bool(member_checks))
             _admit_task_submission(self._worker)
             return self._o.submit_next_level_group(
                 digest, kind, target_namespace, c_args_list, cfg, worker_ids, worker_id_sets, remote_sidecars
@@ -838,7 +845,7 @@ class Orchestrator:
         handle._require_live()
         absolute = self._global_copy_range(handle, buffer=buffer, offset=offset, nbytes=size)
         handle.member(rank)
-        if not handle.workers and not handle.borrowed:
+        if handle._global and not handle.borrowed:
             if writing:
                 self._worker._copy_to_global_domain(handle, rank, data, absolute)
                 return None
