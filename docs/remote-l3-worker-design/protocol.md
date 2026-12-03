@@ -18,9 +18,9 @@ versioned frame header:
 ```text
 FrameHeader:
   magic = "SLR3"
-  version = 1
+  version = 5
   frame_type =
-    HELLO | TASK | CONTROL | CONTROL_REPLY | COMPLETION | HEALTH | SHUTDOWN
+    HELLO | TASK | CONTROL | CONTROL_REPLY | COMPLETION | HEALTH | SHUTDOWN | PEER_CANCEL
   session_id
   worker_id
   sequence
@@ -131,13 +131,13 @@ frames.
 ```text
 callable_hash_digest: uint8[32]
 config: CallConfigWire v1
-args: RemoteTaskArgsWire v1
+args: RemoteTaskArgsWire
 ```
 
 The TASK payload has exactly these top-level fields: callable digest,
 `CallConfigWire`, and `RemoteTaskArgsWire`. `RemoteTaskArgsWire` then carries
-the argument tensors, remote tensor descriptors, scalars, and optional inline
-bytes.
+the argument tensors, remote tensor descriptors, scalars, domain context
+bindings, and optional inline bytes.
 
 TASK frames carry the raw digest from the submitted parent-facing
 `CallableHandle.hashid`. Parent-side dependency inference has already consumed
@@ -155,7 +155,7 @@ encoded frame through `RemoteL3Transport`. The simulation session runner
 resolves the digest in its dispatcher registry, materializes the sidecar
 descriptors, and calls `inner_worker.run()`.
 
-`RemoteTaskArgsWire v1` contains:
+`RemoteTaskArgsWire` in SLR3 v5 contains:
 
 ```text
 tensor_count: uint32
@@ -163,8 +163,41 @@ scalar_count: uint32
 tensors: TensorWire[tensor_count]
 remote_desc: OptionalRemoteTensorDescWire[tensor_count]
 scalars: uint64[scalar_count]
+domain_count: uint32
+domain_contexts: DomainContextBindingWire[domain_count]
 inline_payload_bytes_len: uint32
 inline_payload_bytes: uint8[inline_payload_bytes_len]
+```
+
+Each domain context binding occupies 32 bytes. Integer fields use little-endian
+encoding.
+
+```text
+owner_instance_id: uint8[8]
+domain_id: uint64
+generation: uint64
+domain_rank: uint32
+scalar_index: uint32
+```
+
+`domain_count` is present even when there are zero bindings and cannot exceed
+`scalar_count`. Each binding requires a non-zero owner identity, domain ID, and
+generation. `domain_rank` is in `[0, 64)`. Every `scalar_index` must fall within
+the scalar array, must occur once at most, and must reference a zero scalar. The
+target L2 resolves that placeholder to its device-local communication context.
+
+For an unbound scalar `7` with no inline bytes, the bytes following the scalar
+array are `00 00 00 00` for `domain_count` and `00 00 00 00` for the inline
+length. To bind a single zero scalar, the same tail decodes as follows.
+
+```text
+01 00 00 00              domain_count = 1
+01 02 03 04 05 06 07 08  owner_instance_id
+09 00 00 00 00 00 00 00  domain_id = 9
+02 00 00 00 00 00 00 00  generation = 2
+01 00 00 00              domain_rank = 1
+00 00 00 00              scalar_index = 0
+00 00 00 00              inline_payload_bytes_len = 0
 ```
 
 `TensorWire` is the wire `Tensor` of `src/common/task_interface/buffer.h`: the
@@ -724,6 +757,13 @@ frames serialize with that TASK and are not applied concurrently with
 `inner_worker.run()`. This keeps callable registry visibility, buffer release,
 import release, and domain lifetime consistent with the local one-mailbox
 model.
+
+A Direct MPI controller can send a header-only `PEER_CANCEL` with the in-flight
+L2 task's sequence on the command request tag. The executor forwards the
+request to its native run and replies through the task's ordinary
+`COMPLETION`. Completion or a cancellation request alone carries no Fabric
+reclamation proof. A global domain owner releases its window only after
+every participant confirms unmap.
 
 `HEALTH` frames are not state-changing command-lane requests. The parent uses a
 separate health lane, RDMA completion health signal, or transport-native

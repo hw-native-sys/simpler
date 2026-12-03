@@ -40,7 +40,7 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t *args) {
 #endif
 #else
     if (comm->rankId == 0) {
-        if (mode == 3) {
+        if (mode == 3 || mode == 4) {
             while (true) {
                 pto2::detail::defer_flush_range(signals + kSignalWords, sizeof(uint32_t));
                 if (signals[kSignalWords] == 1) break;
@@ -54,6 +54,12 @@ extern "C" __aicore__ void kernel_entry(__gm__ int64_t *args) {
         // The peer cannot signal before registration and the requested injection.
         send_notification(peer + kSignalWords, 1, pto::comm::NotifyOp::Set);
     } else {
+        if (mode == 4) {
+            // Publish the deferred wait before allowing the peer to fail.
+            save_expected_notification_counter(ctx, signals, 1);
+            send_notification(peer + kSignalWords, 1, pto::comm::NotifyOp::Set);
+            return;
+        }
         if (mode == 3) {
             send_notification(peer + kSignalWords, 1, pto::comm::NotifyOp::Set);
             while (!kernel_cancel_requested(ctx)) {}

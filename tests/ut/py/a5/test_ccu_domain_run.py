@@ -124,7 +124,11 @@ def test_ccu_collective_drains_all_ranks_after_start_interruption(monkeypatch):
 
 
 def test_use_domain_only_records_keepalive_without_launch():
-    worker: Any = SimpleNamespace(level=3, _building_run_resources=worker_mod._RunResources())
+    worker: Any = SimpleNamespace(
+        level=3,
+        _building_run_resources=worker_mod._RunResources(),
+        _check_domain_request=Worker._check_domain_request,
+    )
     worker._release_domain_handle = lambda *_: None
     domain = _domain()
     with _callback_run(1, worker):

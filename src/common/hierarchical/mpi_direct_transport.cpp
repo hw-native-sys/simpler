@@ -393,6 +393,12 @@ bool MpiDirectTransport::try_submit_progress_frame(const std::vector<uint8_t> &f
     return true;
 }
 
+bool MpiDirectTransport::try_submit_peer_cancel(const std::vector<uint8_t> &frame) {
+    // Use the task's tag so MPI preserves their ordering at the receiving rank.
+    // The task keeps its own completion sequence and deadline.
+    return hub_->enqueue(worker_id_, MpiDirectTag::COMMAND_REQUEST, frame, 0.0);
+}
+
 bool MpiDirectTransport::poll_progress_reply(
     remote_l3::FrameType frame_type, uint64_t sequence, std::vector<uint8_t> &reply
 ) {

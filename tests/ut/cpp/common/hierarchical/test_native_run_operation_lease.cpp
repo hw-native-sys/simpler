@@ -1100,6 +1100,9 @@ TEST(NativeRunOperationLeaseTest, PoisonedLaneRefusesDeviceTeardownWithLiveCommu
         worker.finalize_device_fn_ = stub_finalize_device;
         worker.comm_release_domain_windows_fn_ = stub_release_domain;
         worker.comm_global_domain_release_fn_ = stub_release_global_domain;
+        worker.comm_global_domain_unmap_fn_ = [](uint64_t) {
+            return 0;
+        };
         worker.comm_destroy_fn_ = stub_destroy_comm;
         static int comm_placeholder = 0;
         const uint64_t comm = reinterpret_cast<uint64_t>(&comm_placeholder);
@@ -1123,6 +1126,12 @@ TEST(NativeRunOperationLeaseTest, PoisonedLaneRefusesDeviceTeardownWithLiveCommu
         std::memcpy(&tag, worker.runtime_bufs_[0].data(), sizeof(tag));
         EXPECT_EQ(tag, 0u);
         if (!failed) {
+            EXPECT_THROW(worker.finalize(), std::runtime_error);
+            EXPECT_EQ(g_device_finalize_calls, 0);
+            EXPECT_EQ(g_comm_free_calls, 0);
+            EXPECT_THROW(worker.comm_global_domain_release(7), std::runtime_error);
+            EXPECT_NO_THROW(worker.comm_global_domain_unmap(7));
+            EXPECT_NO_THROW(worker.comm_global_domain_release(7));
             EXPECT_NO_THROW(worker.finalize());
             EXPECT_EQ(g_comm_free_calls, 2);
             EXPECT_EQ(g_device_finalize_calls, 1);
@@ -1134,6 +1143,7 @@ TEST(NativeRunOperationLeaseTest, PoisonedLaneRefusesDeviceTeardownWithLiveCommu
         const auto expect_refused = [&] {
             EXPECT_THROW(worker.comm_release_domain_windows(comm, 1, 2, 0), std::runtime_error);
             EXPECT_THROW(worker.comm_global_domain_release(7), std::runtime_error);
+            EXPECT_THROW(worker.comm_global_domain_unmap(7), std::runtime_error);
             EXPECT_THROW(worker.comm_destroy(comm), std::runtime_error);
             EXPECT_THROW(worker.comm_destroy_all(), std::runtime_error);
             EXPECT_EQ(g_comm_free_calls, 0);

@@ -179,9 +179,13 @@ def _build_command(  # noqa: PLR0913 -- launcher construction mirrors the comple
     startup_port: int,
     first_rank: int = 0,
 ) -> list[str]:
+    # Hydra changes directories before executing the rank wrapper. Its explicit
+    # wrapper selects the actual working directory on each host.
+    rank_directory = ["-wdir", "/"] if first_rank and python_executable is not None else []
     return [
         mpirun_path,
         *_family_launcher_args(topology, launcher_family, hostfile_path, first_rank),
+        *rank_directory,
         *topology.launcher_args,
         "-np",
         str(topology.world_size - first_rank),
@@ -546,10 +550,15 @@ def main(argv: list[str] | None = None) -> int:
     )
 
 
-def _run_external_controller(fd: int, topology_path: str, session_id: int) -> int:
+def _run_external_controller(fd: int, topology_path: str, session_id: int, python_executable: str) -> int:
     with socket.socket(fileno=fd) as control:
         try:
-            return run_supervisor(topology_path, "", external_controller=(control, session_id))
+            return run_supervisor(
+                topology_path,
+                "",
+                python_executable=python_executable or None,
+                external_controller=(control, session_id),
+            )
         except Exception as exc:  # noqa: BLE001 -- forward the supervisor error over the private socket
             with contextlib.suppress(OSError):
                 control.settimeout(0.25)
@@ -560,5 +569,5 @@ def _run_external_controller(fd: int, topology_path: str, session_id: int) -> in
 
 if __name__ == "__main__":
     if sys.argv[1:2] == ["--external-controller"]:
-        raise SystemExit(_run_external_controller(int(sys.argv[2]), sys.argv[3], int(sys.argv[4])))
+        raise SystemExit(_run_external_controller(int(sys.argv[2]), sys.argv[3], int(sys.argv[4]), sys.argv[5]))
     raise SystemExit(main())

@@ -82,6 +82,13 @@ public:
     using Base::tensor_count;
     using Base::tensor_data;
 
+    TaskArgs with_scalar_values(std::vector<uint64_t> values) const {
+        if (values.size() != scalars_.size()) throw std::invalid_argument("TaskArgs scalar count must match");
+        TaskArgs result = *this;
+        result.scalars_ = std::move(values);
+        return result;
+    }
+
     void add_tensor(const Tensor &t, TensorArgType tag = TensorArgType::INPUT) {
         add_tensor(t, tag, legacy_tensor_transfer(static_cast<AddressSpace>(t.buffer.address_space)));
     }

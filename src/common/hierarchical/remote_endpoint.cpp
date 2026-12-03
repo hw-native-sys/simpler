@@ -1272,6 +1272,7 @@ remote_l3::TaskPayloadWire RemoteL3Endpoint::build_task_payload(
         );
     }
     payload.args.inline_payload = sidecar.inline_payload;
+    payload.args.domain_contexts = sidecar.domain_contexts;
     payload.args.tensors.reserve(static_cast<size_t>(a.tensor_count()));
     payload.args.remote_desc.reserve(static_cast<size_t>(a.tensor_count()));
 
@@ -1372,6 +1373,7 @@ void RemoteL3Endpoint::submit_progress(Ring *ring, const WorkerDispatch &dispatc
         if (pending_task_.occupied) throw std::runtime_error("RemoteL3Endpoint: task lane is occupied");
         pending_task_.occupied = true;
         pending_task_.dispatch = dispatch;
+        pending_task_.run_id = slot->run_id;
         pending_task_.payload = std::move(payload);
         pending_task_.host_writebacks = std::move(host_writebacks);
         (void)try_post_pending_task();
@@ -1427,6 +1429,12 @@ bool RemoteL3Endpoint::poll_progress(WorkerEndpointProgress &progress) {
     try {
         if (transport_->supports_deferred_progress() && !try_post_pending_task()) return false;
         const uint64_t sequence = pending_task_.sequence;
+        if (pending_task_.peer_cancel_requested && !pending_task_.peer_cancel_sent) {
+            const remote_l3::FrameHeader cancel{
+                remote_l3::FrameType::PEER_CANCEL, session_id_, caps_.worker_id, sequence
+            };
+            pending_task_.peer_cancel_sent = transport_->try_submit_peer_cancel(remote_l3::encode_frame(cancel, {}));
+        }
         std::vector<uint8_t> reply_bytes;
         if (!transport_->poll_progress_reply(remote_l3::FrameType::COMPLETION, sequence, reply_bytes)) return false;
         auto reply = remote_l3::decode_frame(reply_bytes);
@@ -1456,6 +1464,13 @@ bool RemoteL3Endpoint::poll_progress(WorkerEndpointProgress &progress) {
     }
     finish_progress_command(pending_task_.sequence);
     return true;
+}
+
+void RemoteL3Endpoint::request_peer_cancel(RunId run_id) {
+    std::lock_guard<std::mutex> lock(command_mu_);
+    if (caps_.kind == WorkerEndpointKind::REMOTE_L2 && pending_task_.occupied && pending_task_.run_id == run_id) {
+        pending_task_.peer_cancel_requested = true;
+    }
 }
 
 void RemoteL3Endpoint::request_progress_stop() noexcept {

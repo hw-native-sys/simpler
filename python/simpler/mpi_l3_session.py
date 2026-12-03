@@ -129,6 +129,7 @@ class MpiGlobalDomainExchange:
             inner_worker._release_global_domain_node(  # noqa: SLF001
                 release_command,
                 suppress_errors=True,
+                unmap_only=True,
             )
 
         try:

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import atexit
 import json
+import os
 import secrets
 import socket
 import subprocess
@@ -82,12 +83,22 @@ def _init_singleton_mpi(mpi) -> None:
 
 class _WorkerMpiLaunch:
     def __init__(
-        self, config: dict[str, Any], controller_host: str, remote_devices: Mapping[str, Sequence[int]]
+        self,
+        config: dict[str, Any],
+        controller_host: str,
+        remote_devices: Mapping[str, Sequence[int]],
+        *,
+        python_executable: str | None = None,
     ) -> None:
         if config.get("num_sub_workers", 0):
             raise ValueError("an automatically launched MPI Worker cannot have local subworkers")
         if not isinstance(remote_devices, Mapping):
             raise TypeError("remote_devices must map IPv4 addresses to lists of device IDs")
+        if python_executable is not None and (
+            not isinstance(python_executable, str) or not os.path.isabs(python_executable)
+        ):
+            raise ValueError("mpi_python_executable must be an absolute path on every MPI host")
+        self._python_executable = python_executable
         host = str(IPv4Address(controller_host))
         platform = config.get("platform", "a2a3")
         runtime = config.get("runtime", "tensormap_and_ringbuffer")
@@ -149,6 +160,7 @@ class _WorkerMpiLaunch:
                     str(child.fileno()),
                     f"/proc/self/fd/{deployment.fileno()}",
                     str(self.session_id),
+                    self._python_executable or "",
                 ],
                 pass_fds=(child.fileno(), deployment.fileno()),
                 start_new_session=True,

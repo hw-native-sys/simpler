@@ -33,6 +33,12 @@ enum class ChipRunPreparationDisposition : int32_t {
 
 enum class ChipRunOwner { Lane, FrameworkObserver, Caller };
 
+struct ChipRunCancelFlag {
+    int32_t requested{0};
+
+    void request() { __atomic_store_n(&requested, 1, __ATOMIC_RELEASE); }
+};
+
 class ChipRun {
 public:
     using Clock = std::chrono::steady_clock;
@@ -106,7 +112,8 @@ public:
     ChipRun submit(
         int32_t callable_id, const ChipStorageTaskArgs &args, const CallConfig &config,
         volatile int32_t *accepted_state = nullptr, int32_t accepted_value = 0, void *caller_stream = nullptr,
-        ChipRun *prepared_out = nullptr, ChipRunOwner owner = ChipRunOwner::Lane
+        ChipRun *prepared_out = nullptr, ChipRunOwner owner = ChipRunOwner::Lane,
+        std::shared_ptr<ChipRunCancelFlag> peer_cancel = nullptr
     );
 
     void drain();
