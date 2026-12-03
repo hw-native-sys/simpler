@@ -36,6 +36,32 @@ std::vector<TaskInput> cube_tasks(const std::vector<std::vector<int32_t>> &fanin
     return tasks;
 }
 
+TEST(CalendarPhases, TimingTagsDoNotSelectPeerWaits) {
+    const std::vector<std::vector<int32_t>> fanins(4);
+    auto tasks = cube_tasks(fanins);
+    for (int i = 0; i < 4; ++i)
+        tasks[i].timing_slot = (1 << i) - 1;
+    std::vector<CalendarPhase> phases;
+    ASSERT_TRUE(plan_calendar_phases(tasks, {}, &phases));
+    auto plan = std::make_shared<CalendarPlan>();
+    ASSERT_TRUE(build_static_calendar(phases[0].tasks, 1, {}, plan.get()));
+    RangeCalendarImage image;
+    ASSERT_TRUE(build_range_calendar({{&phases[0], plan, false}}, {}, tasks.size(), 1, &image, nullptr, false));
+    ASSERT_TRUE(image.has_task_timing);
+    const auto header = image.load<CalendarRangeHeader>(0);
+    const auto range = image.load<CalendarRange>(header.range_offset);
+    ASSERT_EQ(range.row_count, tasks.size());
+    constexpr uint16_t peer_flags =
+        CALENDAR_EXEC_PEER | CALENDAR_EXEC_SPMD_WAIT | CALENDAR_EXEC_SPMD_SEND | CALENDAR_EXEC_PACED_WAIT;
+    for (uint32_t i = 0; i < range.row_count; ++i) {
+        const auto row = image.load<CalendarExecutionRow>(range.rows_offset + i * sizeof(CalendarExecutionRow));
+        EXPECT_EQ(row.flags & peer_flags, 0U);
+        const auto dispatch = image.load<CalendarDispatch>(range.binding_offset + row.dispatch_offset);
+        const auto extra = image.load<CalendarExecutionExtra>(range.binding_offset + dispatch.extra_offset);
+        EXPECT_EQ(extra.timing_slot, tasks[extra.task_id].timing_slot);
+    }
+}
+
 TEST(CalendarPhases, PeerDiamondPreservesBothOriginalJoinWaits) {
     const std::vector<std::vector<int32_t>> fanins{{}, {0}, {0}, {1, 2}};
     auto tasks = cube_tasks(fanins);
@@ -79,6 +105,7 @@ TEST(CalendarPhases, PeerDiamondPreservesBothOriginalJoinWaits) {
 
     const auto join = image.load<CalendarPeerExtra>(image.extras[3].offset);
     ASSERT_EQ(join.input_count, 2U);
+    EXPECT_EQ(join.execution.timing_slot, TASK_TIMING_SLOT_NONE);
     const auto bound_waits = [](const RangeCalendarImage &bound, uint32_t task) {
         const auto header = bound.load<CalendarRangeHeader>(0);
         const auto range = bound.load<CalendarRange>(header.range_offset);

@@ -27,6 +27,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
 #include "common/device_phase.h"
 #include "common/platform_config.h"
@@ -127,14 +128,6 @@ enum : uint16_t {
     CALENDAR_EXEC_PACED_WAIT = 1 << 13,
 };
 
-inline constexpr uint32_t CALENDAR_TASK_TIMING_SHIFT = 10;
-inline constexpr uint16_t CALENDAR_TASK_TIMING_MASK = 0x1f;
-static_assert(NUM_TASK_TIMING_SLOTS <= CALENDAR_TASK_TIMING_MASK);
-
-inline constexpr uint16_t calendar_task_timing_flag(int32_t slot) {
-    return static_cast<uint16_t>((slot + 1) << CALENDAR_TASK_TIMING_SHIFT);
-}
-
 struct alignas(16) CalendarExecutionRow {
     uint32_t dispatch_offset;
     uint32_t mix_delta;  // Join delta, helper begin, or a follower's input owner ordinal.
@@ -164,6 +157,7 @@ struct CalendarExecutionExtra {
     uint32_t task_id;
     uint32_t local_task_id;
     int32_t shell_task_id;
+    int32_t timing_slot{TASK_TIMING_SLOT_NONE};
     uint64_t shell_add_cmd;
     uint64_t predicate_address;
     CalendarArgumentPrefetch prefetch;
@@ -249,9 +243,14 @@ static_assert(sizeof(CalendarExecutionRow) == 16);
 static_assert(sizeof(CalendarDispatch) == 32);
 static_assert(sizeof(CalendarArgumentPrefetch) == 8);
 static_assert(sizeof(CalendarExecutionExtra) == 40);
+static_assert(
+    std::is_trivially_copyable_v<CalendarExecutionExtra> && std::is_standard_layout_v<CalendarExecutionExtra>
+);
 static_assert(sizeof(CalendarPeerExtra) == 48 && offsetof(CalendarPeerExtra, execution) == 0);
+static_assert(std::is_trivially_copyable_v<CalendarPeerExtra> && std::is_standard_layout_v<CalendarPeerExtra>);
 static_assert(sizeof(CalendarPeerEndpoint) == 16 && sizeof(CalendarPeerSend) == 8);
 static_assert(sizeof(CalendarWait) == 16);
 static_assert(sizeof(CalendarSpmdPeerExtra) == 80 && offsetof(CalendarSpmdPeerExtra, execution) == 0);
+static_assert(std::is_trivially_copyable_v<CalendarSpmdPeerExtra> && std::is_standard_layout_v<CalendarSpmdPeerExtra>);
 
 }  // namespace simpler::percounter

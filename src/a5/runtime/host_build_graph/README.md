@@ -152,7 +152,8 @@ The scheduler waits for dependency completion and orders kernel entry after
 observing DONE. A MIX leader can use the barrier before its SSBUF release to
 order its own entry. Its followers order their own release observations at
 entry. For unpredicated rows, the scheduler validates the callable and resolves
-the optional timing slot during binding, before waiting for task inputs.
+the optional timing slot from the dispatch metadata during binding, before
+waiting for task inputs.
 A kernel that may read cached data written asynchronously must
 invalidate every affected cache line that it may read and wait for that
 maintenance to finish before its first such read. A kernel that knows the input

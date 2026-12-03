@@ -197,10 +197,6 @@ inline bool decode_template(
                 if (result.joins[row.local_join].leader_lane != lane) wait_count = 0;
             }
             uint16_t flags = static_cast<uint16_t>(role);
-            if (input.timing_slot >= 0 && input.timing_slot < NUM_TASK_TIMING_SLOTS) {
-                flags |= calendar_task_timing_flag(input.timing_slot);
-                image.has_task_timing = true;
-            }
             if (input.sync_start) flags |= CALENDAR_EXEC_SYNC_START;
             if (input.has_predicate) flags |= CALENDAR_EXEC_PREDICATE;
             if (input.active_mask == 0) flags |= CALENDAR_EXEC_CONTROL;
@@ -748,10 +744,13 @@ inline bool build_range_calendar(
                      physical_task(producer, phase, body_base), 0}
                 );
             }
+            const int32_t slot = task_input.timing_slot;
+            const bool timed = !task_input.inline_completed && slot >= 0 && slot < NUM_TASK_TIMING_SLOTS;
+            image.has_task_timing |= timed;
+            const auto prefetch =
+                graph == nullptr ? CalendarArgumentPrefetch{} : graph->tasks[phase.task_ids[task]].prefetch;
             const CalendarExecutionExtra extra{
-                global, phase.task_ids[task],
-                shell,  0,
-                0,      graph == nullptr ? CalendarArgumentPrefetch{} : graph->tasks[phase.task_ids[task]].prefetch
+                global, phase.task_ids[task], shell, timed ? slot : TASK_TIMING_SLOT_NONE, 0, 0, prefetch
             };
             const uint32_t extra_offset =
                 emit_execution_extra(image, extra, peer_tasks.empty() ? nullptr : &peer_tasks[task]);
