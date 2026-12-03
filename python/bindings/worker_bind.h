@@ -45,6 +45,9 @@
 #include "types.h"
 #include "worker.h"
 #include "worker_manager.h"
+#ifdef SIMPLER_NATIVE_MPI
+#include "mpi_direct_progress.h"
+#endif
 
 namespace nb = nanobind;
 
@@ -111,6 +114,7 @@ inline TargetNamespace parse_target_namespace(const std::string &target_namespac
 inline remote_l3::RemoteRegistryTarget parse_remote_registry_target(const std::string &target_registry) {
     if (target_registry == "REMOTE_TASK_DISPATCHER") return remote_l3::RemoteRegistryTarget::REMOTE_TASK_DISPATCHER;
     if (target_registry == "INNER_L3_WORKER") return remote_l3::RemoteRegistryTarget::INNER_L3_WORKER;
+    if (target_registry == "REMOTE_CHIP_WORKER") return remote_l3::RemoteRegistryTarget::REMOTE_CHIP_WORKER;
     throw std::invalid_argument("unsupported remote registry target: " + target_registry);
 }
 
@@ -192,6 +196,9 @@ inline RemoteTaskArgsSidecar parse_remote_task_args_sidecar(nb::handle obj) {
         sidecar.tensors.push_back(parse_remote_tensor_sidecar(item));
     }
     sidecar.inline_payload = bytes_to_u8_vector(obj.attr("inline_payload"), "remote sidecar inline_payload");
+    for (nb::handle item : nb::borrow<nb::iterable>(obj.attr("host_directions"))) {
+        sidecar.host_directions.push_back(nb::cast<ArgDirection>(item));
+    }
     return sidecar;
 }
 
@@ -339,6 +346,17 @@ inline void bind_worker(nb::module_ &m) {
         .def_prop_ro("terminal", &MpiDirectTransportHub::terminal)
         .def_prop_ro("all_routes_shutdown", &MpiDirectTransportHub::all_routes_shutdown)
         .def_prop_ro("terminal_error", &MpiDirectTransportHub::terminal_error);
+
+#ifdef SIMPLER_NATIVE_MPI
+    nb::class_<MpiDirectProgress>(m, "_MpiDirectProgress")
+        .def(nb::init<std::shared_ptr<MpiDirectTransportHub>, int, size_t, double>())
+        .def_static("library_version", &MpiDirectProgress::library_version)
+        .def("disable_job_abort", &MpiDirectProgress::disable_job_abort)
+        .def("bootstrap", &MpiDirectProgress::bootstrap, nb::call_guard<nb::gil_scoped_release>())
+        .def("drain", &MpiDirectProgress::drain, nb::call_guard<nb::gil_scoped_release>())
+        .def("fail", &MpiDirectProgress::fail, nb::call_guard<nb::gil_scoped_release>())
+        .def("request_scheduler_abort", &MpiDirectProgress::request_scheduler_abort);
+#endif
 
     // --- WorkerType ---
     nb::enum_<WorkerType>(m, "WorkerType").value("NEXT_LEVEL", WorkerType::NEXT_LEVEL).value("SUB", WorkerType::SUB);
@@ -675,18 +693,28 @@ inline void bind_worker(nb::module_ &m) {
         .def(
             "add_remote_l3_mpi",
             [](Worker &self, int32_t worker_id, uint64_t session_id, const std::string &transport_name,
-               const std::shared_ptr<MpiDirectTransportHub> &hub, double attach_timeout_s, double runtime_timeout_s) {
+               const std::shared_ptr<MpiDirectTransportHub> &hub, double attach_timeout_s, double runtime_timeout_s,
+               int32_t remote_worker_level) {
                 nb::gil_scoped_release release;
-                self.add_remote_l3_mpi(worker_id, session_id, transport_name, hub, attach_timeout_s, runtime_timeout_s);
+                self.add_remote_l3_mpi(
+                    worker_id, session_id, transport_name, hub, attach_timeout_s, runtime_timeout_s, remote_worker_level
+                );
             },
             nb::arg("worker_id"), nb::arg("session_id"), nb::arg("transport_name"), nb::arg("hub"),
-            nb::arg("attach_timeout_s") = 30.0, nb::arg("runtime_timeout_s") = 30.0,
-            "Register a directed MPI-backed REMOTE_L3 endpoint after HELLO READY."
+            nb::arg("attach_timeout_s") = 30.0, nb::arg("runtime_timeout_s") = 30.0, nb::arg("remote_worker_level") = 3,
+            "Register a directed MPI-backed L2 or L3 endpoint after HELLO READY."
         )
 
-        // Python lifecycle admission and init-owner affinity are enforced by
-        // Worker before native init/close. Both release the GIL: close may wait
-        // for outbound credit supplied by a Python transport progress thread.
+#ifdef SIMPLER_NATIVE_MPI
+        .def(
+            "set_mpi_direct_progress",
+            [](Worker &self, const std::shared_ptr<MpiDirectProgress> &progress) {
+                self.set_transport_progress(progress);
+            }
+        )
+#endif
+        // Python lifecycle admission and init-owner affinity are enforced by Worker.
+        // Release the GIL while starting and joining the native Scheduler.
         .def("init", &Worker::init, nb::call_guard<nb::gil_scoped_release>(), "Start the Scheduler thread.")
         .def("close", &Worker::close, nb::call_guard<nb::gil_scoped_release>(), "Stop the Scheduler thread.")
 

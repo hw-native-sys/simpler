@@ -23,6 +23,7 @@
 
 #include "common/host_span_names.h"
 #include "common/host_span_scope.h"
+#include "remote_wire.h"
 #include "worker_manager.h"
 
 void Orchestrator::init(
@@ -1524,10 +1525,22 @@ void Orchestrator::validate_remote_sidecars(
     for (size_t g = 0; g < args_list.size(); ++g) {
         const TaskArgs &args = args_list[g];
         const RemoteTaskArgsSidecar &sidecar = remote_sidecars[g];
+        if (sidecar.inline_payload.size() > remote_l3::MAX_INLINE_PAYLOAD_BYTES) {
+            throw std::invalid_argument("Orchestrator: Host tensor staging exceeds the inline byte limit");
+        }
         if (sidecar.empty() && args.tensor_count() == 0) continue;
+        if (sidecar.empty() && manager_ != nullptr && !eligible_worker_ids[g].empty()) {
+            const bool local_only =
+                std::all_of(eligible_worker_ids[g].begin(), eligible_worker_ids[g].end(), [this](int32_t worker_id) {
+                    const auto *worker = manager_->get_worker_by_id(WorkerType::NEXT_LEVEL, worker_id);
+                    return worker != nullptr && !worker->caps().remote;
+                });
+            if (local_only) continue;
+        }
         if (sidecar.tensors.size() != static_cast<size_t>(args.tensor_count())) {
             throw std::invalid_argument("Orchestrator: remote sidecar tensor count does not match TaskArgs");
         }
+        bool stages_host = false;
         for (int32_t worker_id : eligible_worker_ids[g]) {
             if (manager_ == nullptr) continue;
             WorkerThread *wt = manager_->get_worker_by_id(WorkerType::NEXT_LEVEL, worker_id);
@@ -1553,6 +1566,17 @@ void Orchestrator::validate_remote_sidecars(
                 throw std::invalid_argument("Orchestrator: remote tensor metadata must not carry a local backing");
             }
             if (!tensor_sidecar.present && has_local_backing) {
+                // MPI L2 builds the wire backing at dispatch time. Keep the local
+                // descriptor here so the dependency graph uses the original identity.
+                const auto &targets = eligible_worker_ids[g];
+                if (is_fork_host_buffer(ref.buffer) && manager_ != nullptr && !targets.empty() &&
+                    std::all_of(targets.begin(), targets.end(), [this](int32_t id) {
+                        return manager_->get_worker_by_id(WorkerType::NEXT_LEVEL, id)->caps().kind ==
+                               WorkerEndpointKind::REMOTE_L2;
+                    })) {
+                    stages_host = true;
+                    continue;
+                }
                 throw std::invalid_argument("Orchestrator: remote tensor uses a local backing without sidecar");
             }
             if (args.tag(i) == TensorArgType::OUTPUT && !has_local_backing && !tensor_sidecar.present) {
@@ -1581,6 +1605,7 @@ void Orchestrator::validate_remote_sidecars(
                 }
             }
         }
+        if (stages_host) (void)remote_l3::plan_host_staging(args, sidecar);
     }
 }
 
