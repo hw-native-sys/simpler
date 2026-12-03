@@ -974,11 +974,10 @@ inline __aicore__ bool percounter_send_spmd_return_hint(
     const uint32_t count = peer.target_count;
     const uint32_t sequence = peer.token_begin + PLATFORM_CORES_PER_BLOCKDIM * block + role;
     percounter_order_credit_before_dmb();
-    if (count > 1) {
-        // Ordinary returns may broadcast once the cohort reaches its DONE threshold.
-        // A returning deferred member can still prompt subscribers to service its registration.
-        if (!deferred) {
-            const uint64_t command = peer.completion.read_cmd;
+    // A pruned multicast retains its whole-task threshold even with a single remaining subscriber.
+    if (!deferred) {
+        const uint64_t command = peer.completion.read_cmd;
+        if (count > 1 || command != 0) {
             const uint64_t tag = command & CALENDAR_WAIT_TAG_MASK;
             const uint64_t address = command & ~CALENDAR_WAIT_TAG_MASK;
             const uint32_t target = peer.completion.target & CALENDAR_COUNT_MASK;
@@ -987,8 +986,9 @@ inline __aicore__ bool percounter_send_spmd_return_hint(
             auto *counter = reinterpret_cast<__gm__ volatile uint32_t *>(address);
             if ((percounter_soc_sram_read(*counter) & CALENDAR_COUNT_MASK) < target) return true;
         }
-        return percounter_send_prepared_fanout(cfg, image, bytes, peer.fanout_offset, count, sequence, entry);
     }
+    if (count > 1)
+        return percounter_send_prepared_fanout(cfg, image, bytes, peer.fanout_offset, count, sequence, entry);
     const uint32_t worker = peer.single_worker;
     if (count != 1 || cfg.peer_endpoints == nullptr || worker >= cfg.cluster_count * PLATFORM_CORES_PER_BLOCKDIM)
         return false;
