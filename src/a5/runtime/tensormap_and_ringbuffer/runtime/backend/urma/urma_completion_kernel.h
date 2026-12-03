@@ -18,7 +18,7 @@
 #include "intrinsic.h"
 #include "completion_token.h"
 #include "runtime_status.h"
-#include "urma/urma_request.h"
+#include "platform_comm/urma/urma_request.h"
 
 #if defined(__CPU_SIM)
 inline __aicore__ AsyncCtx get_async_ctx(__gm__ int64_t *args) {

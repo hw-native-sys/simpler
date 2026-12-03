@@ -44,7 +44,9 @@ def test_rdma_kernel_backend_exposes_deferred_adapter_contract() -> None:
     assert "TPUT_ASYNC<pto::comm::DmaEngine::RDMA>" in backend
     assert "register_rdma_async_event" in backend
     assert "rdma::event_token(event.handle, reinterpret_cast<uint64_t>(workspace))" in backend
-    token_source = (REPO_ROOT / "src/common/platform_comm/async/backends/rdma/completion.h").read_text(encoding="utf-8")
+    token_source = (REPO_ROOT / "src/a5/platform/include/platform_comm/async/backends/rdma/completion.h").read_text(
+        encoding="utf-8"
+    )
     type_source = (REPO_ROOT / "src/common/platform_comm/async/types.h").read_text(encoding="utf-8")
     assert "make_token(Backend::RDMA, CompletionType::RDMA_EVENT_HANDLE, event_handle, 0, workspace)" in token_source
     assert "case Backend::RDMA:" in type_source
@@ -144,7 +146,9 @@ def test_rdma_scheduler_abi_matches_mr1374_workspace_and_hns1825_contexts() -> N
     assert "db_sw_addr" in source
     assert "is_hns1825_cqe_owner_ready" in source
     assert "cur_tail & (cq_ctx.depth - 1)" in source
-    poll_source = (REPO_ROOT / "src/common/platform_comm/async/backends/rdma/completion.h").read_text(encoding="utf-8")
+    poll_source = (REPO_ROOT / "src/a5/platform/include/platform_comm/async/backends/rdma/completion.h").read_text(
+        encoding="utf-8"
+    )
     assert "next_tail & (cq_depth - 1)" in poll_source
     assert "kHns1825CqeMaxGenNum" not in source
     assert "owner_id_qpn" in source

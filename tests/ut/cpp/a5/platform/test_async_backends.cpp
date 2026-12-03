@@ -10,6 +10,7 @@
  */
 
 #include <cstdint>
+#include <functional>
 #include <utility>
 #include <vector>
 
@@ -17,6 +18,7 @@
 
 #include "platform_comm/async/arch_backends.h"
 #include "platform_comm/async/backends/ccu/submit.h"
+#include "platform_comm/async/backends/rdma/submit.h"
 #include "platform_comm/ccu/ccu_native_abi.h"
 
 namespace {
@@ -99,6 +101,18 @@ struct FakeWriter {
         return ok;
     }
     void publish() { ++publish_count; }
+};
+
+struct QuietWriter : FakeWriter {
+    bool reserve(uint32_t, CompletionReservation &reservation) {
+        reservation = {};
+        return false;
+    }
+};
+
+struct RdmaFakeEvent {
+    uint64_t handle{0x11};
+    uint32_t engine{1};
 };
 
 }  // namespace
@@ -187,4 +201,172 @@ TEST(AsyncProtocol, UnifiedEntryDispatchesTheCcuMission) {
     ASSERT_EQ(writer.tokens.size(), 1u);
     EXPECT_EQ(writer.tokens[0].engine, 3u);
     EXPECT_EQ(writer.tokens[0].completion_type, static_cast<int32_t>(CompletionType::CCU));
+}
+
+TEST(AsyncProtocol, UrmaAndRdmaRejectAnUnusableToken) {
+    FakeIo io;
+    const auto urma = simpler::comm::async::urma::event_token(1, 2, 3, 0);
+    EXPECT_EQ(simpler::comm::async::urma::poll(urma, io).state, CompletionPollState::FAILED);
+    EXPECT_EQ(
+        simpler::comm::async::rdma::poll(simpler::comm::async::rdma::event_token(0, 0), io).state,
+        CompletionPollState::READY
+    );
+    const auto bad = simpler::comm::async::rdma::event_token((uint64_t{0xffffffffu} << 32) | 1u, 0x200);
+    EXPECT_EQ(simpler::comm::async::rdma::poll(bad, io).state, CompletionPollState::FAILED);
+    CompletionToken unknown;
+    unknown.completion_type = 99;
+    PollEnv env;
+    const auto unknown_result = simpler::comm::async::poll_completion(unknown, io, env);
+    EXPECT_EQ(unknown_result.state, CompletionPollState::FAILED);
+    EXPECT_EQ(unknown_result.error_code, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
+}
+
+TEST(AsyncProtocol, RdmaReportsTheFailingCqeBeforeTheTailMoves) {
+    using simpler::comm::async::rdma::kCqBuf;
+    using simpler::comm::async::rdma::kCqCqeSize;
+    using simpler::comm::async::rdma::kCqDbSw;
+    using simpler::comm::async::rdma::kCqDepth;
+    using simpler::comm::async::rdma::kCqTail;
+    using simpler::comm::async::rdma::kOpcodeError;
+    using simpler::comm::async::rdma::kOpcodeShift;
+
+    constexpr uint64_t kWorkspace = 0x1000;
+    constexpr uint64_t kSq = 0x2000;
+    constexpr uint64_t kScq = 0x3000;
+    constexpr uint64_t kCqBufAddr = 0x4000;
+    constexpr uint64_t kTailAddr = 0x5000;
+    constexpr uint64_t kDbSwAddr = 0x5100;
+    constexpr uint32_t kDepth = 4;
+    constexpr uint32_t kCqeSize = 32;
+
+    FakeIo io;
+    io.write(kWorkspace + simpler::comm::async::rdma::kInfoMagic, simpler::comm::async::rdma::kWorkspaceMagic);
+    io.write(kWorkspace + simpler::comm::async::rdma::kInfoVersion, simpler::comm::async::rdma::kWorkspaceVersion);
+    io.write(kWorkspace + simpler::comm::async::rdma::kInfoBackend, simpler::comm::async::rdma::kBackendHns1825);
+    io.write(kWorkspace + simpler::comm::async::rdma::kInfoQpNum, 1);
+    io.write(kWorkspace + simpler::comm::async::rdma::kInfoRankCount, 1);
+    io.write(kWorkspace + simpler::comm::async::rdma::kInfoSq, kSq);
+    io.write(kWorkspace + simpler::comm::async::rdma::kInfoScq, kScq);
+    io.write(kScq + kCqBuf, kCqBufAddr);
+    io.write(kScq + kCqCqeSize, kCqeSize);
+    io.write(kScq + kCqDepth, kDepth);
+    io.write(kScq + kCqTail, kTailAddr);
+    io.write(kScq + kCqDbSw, kDbSwAddr);
+    io.write(kTailAddr, 0);
+    // Slot 0 holds an owner-ready error CQE; the poll must report it before the
+    // tail passes it and the CQE becomes unreachable. At tail 0 the owner bit
+    // reads ready when it is clear.
+    io.write(kCqBufAddr, 0x37u);
+    io.write(kCqBufAddr + 4, kOpcodeError << kOpcodeShift);
+
+    struct Capture {
+        int calls{0};
+        uint64_t cqe{0};
+        uint32_t tail{0};
+        uint32_t tail_when_called{0};
+        const FakeIo *io{nullptr};
+
+        void operator()(const CompletionToken &, uint64_t failing_cqe, uint32_t failing_tail, uint32_t) {
+            ++calls;
+            cqe = failing_cqe;
+            tail = failing_tail;
+            tail_when_called = io->load_u32(kTailAddr);
+        }
+    };
+    Capture capture;
+    capture.io = &io;
+
+    struct CaptureEnv {
+        std::reference_wrapper<Capture> on_cqe_error;
+    };
+    CaptureEnv hook{std::ref(capture)};
+
+    const auto token = simpler::comm::async::rdma::event_token(1u, kWorkspace);
+    const auto result = simpler::comm::async::poll_completion(token, io, hook);
+    EXPECT_EQ(result.state, CompletionPollState::FAILED);
+    EXPECT_EQ(result.error_code, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
+    EXPECT_EQ(capture.calls, 1);
+    EXPECT_EQ(capture.cqe, kCqBufAddr);
+    EXPECT_EQ(capture.tail, 0u);
+    EXPECT_EQ(capture.tail_when_called, 0u);
+    EXPECT_EQ(io.load_u32(kTailAddr), 1u);
+}
+
+TEST(AsyncProtocol, RdmaLeavesTheHookIdleOnPendingAndReadyPolls) {
+    struct Counter {
+        int calls{0};
+        void operator()(const CompletionToken &, uint64_t, uint32_t, uint32_t) { ++calls; }
+    };
+    Counter counter;
+    FakeIo io;
+    const auto ready = simpler::comm::async::rdma::event_token(0, 0);
+    EXPECT_EQ(simpler::comm::async::rdma::poll(ready, io, std::ref(counter)).state, CompletionPollState::READY);
+    const auto invalid = simpler::comm::async::rdma::event_token((uint64_t{0xffffffffu} << 32) | 1u, 0x200);
+    EXPECT_EQ(simpler::comm::async::rdma::poll(invalid, io, std::ref(counter)).state, CompletionPollState::FAILED);
+    EXPECT_EQ(counter.calls, 0);
+}
+
+TEST(AsyncProtocol, RdmaSubmitRegistersTheEventHandle) {
+    using simpler::comm::async::rdma::submit_request;
+    FakeWriter writer;
+    RdmaFakeEvent event;
+    const auto accepted = submit_request(writer, event, 0x800, 1u);
+    EXPECT_EQ(accepted.state, SubmitState::ACCEPTED);
+    EXPECT_EQ(writer.fail_count, 0);
+    EXPECT_EQ(writer.publish_count, 1);
+    ASSERT_EQ(writer.tokens.size(), 1u);
+    EXPECT_EQ(writer.tokens[0].addr, event.handle);
+    EXPECT_EQ(writer.tokens[0].backend_cookie, 0x800u);
+    EXPECT_EQ(writer.tokens[0].engine, 1u);
+    EXPECT_EQ(writer.tokens[0].completion_type, static_cast<int32_t>(CompletionType::RDMA_EVENT_HANDLE));
+    EXPECT_EQ(writer.tokens[0].expected_value, 0u);
+
+    writer = {};
+    event.handle = 0;
+    const auto synchronous = simpler::comm::async::submit_request(writer, event, 0x800, 1u);
+    EXPECT_EQ(synchronous.state, SubmitState::COMPLETED_SYNCHRONOUSLY);
+    EXPECT_EQ(writer.fail_count, 0);
+    EXPECT_EQ(writer.publish_count, 1);
+    EXPECT_TRUE(writer.tokens.empty());
+
+    writer = {};
+    event.handle = 0x11;
+    event.engine = 0;
+    const auto wrong_engine = simpler::comm::async::submit_request(writer, event, 0x800, 1u);
+    EXPECT_EQ(wrong_engine.state, SubmitState::REJECTED);
+    EXPECT_EQ(wrong_engine.error_code, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
+    EXPECT_EQ(writer.fail_count, 1);
+    EXPECT_EQ(writer.publish_count, 1);
+    EXPECT_TRUE(writer.tokens.empty());
+
+    writer = {};
+    event.engine = 1;
+    const auto missing_workspace = simpler::comm::async::submit_request(writer, event, 0, 1u);
+    EXPECT_EQ(missing_workspace.state, SubmitState::REJECTED);
+    EXPECT_EQ(missing_workspace.error_code, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
+
+    QuietWriter quiet;
+    const auto no_room = simpler::comm::async::submit_request(quiet, event, 0x800, 1u);
+    EXPECT_EQ(no_room.state, SubmitState::REJECTED);
+    EXPECT_EQ(no_room.error_code, SIMPLER_ERROR_ASYNC_REGISTRATION_FAILED);
+    EXPECT_EQ(no_room.registered_count, 0u);
+    EXPECT_EQ(quiet.fail_count, 1);
+    EXPECT_EQ(quiet.publish_count, 1);
+
+    writer = {};
+    writer.commit_limit = 0;
+    const auto commit_failed = simpler::comm::async::submit_request(writer, event, 0x800, 1u);
+    EXPECT_EQ(commit_failed.state, SubmitState::REJECTED);
+    EXPECT_EQ(commit_failed.registered_count, 0u);
+    EXPECT_EQ(commit_failed.error_code, SIMPLER_ERROR_ASYNC_REGISTRATION_FAILED);
+    EXPECT_EQ(writer.publish_count, 1);
+
+    writer = {};
+    writer.finish_fails = true;
+    const auto finish_failed = simpler::comm::async::submit_request(writer, event, 0x800, 1u);
+    EXPECT_EQ(finish_failed.state, SubmitState::PARTIAL_FAILURE);
+    EXPECT_EQ(finish_failed.registered_count, 1u);
+    EXPECT_EQ(writer.fail_count, 1);
+    EXPECT_EQ(writer.publish_count, 1);
+    EXPECT_EQ(writer.tokens.size(), 1u);
 }
