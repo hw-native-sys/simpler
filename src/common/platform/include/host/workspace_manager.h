@@ -25,8 +25,8 @@
 
 /**
  * One budget and one ownership ledger for the workspace regions of a device
- * runtime context: the per-slot retained temporary staging buffer and the three
- * pooled arena regions (GM heap, GM shared memory, prebuilt runtime arena).
+ * runtime context: HOST argument staging and the pooled arena regions (GM heap,
+ * GM shared memory, prebuilt runtime arena).
  *
  * Off unless a caller configures a finite budget. While off, every consumer
  * allocates exactly as it did before and this class holds nothing.
@@ -50,8 +50,9 @@
  *
  *   - the **current backing** of a region is the address that region is
  *     published at right now. It belongs to the device context, not to any run,
- *     so it survives every run retiring and is never taken away to fund another
- *     region's growth. It is released when the context tears down.
+ *     so it survives run retirement. A region that publishes an address
+ *     outside the ledger must detach before its idle backing can fund another
+ *     region's growth.
  *   - a **run reference** is one executing run's claim on a block, identified by
  *     its run epoch. Only these decide whether a close must wait.
  *
@@ -86,6 +87,8 @@ public:
         ExecScratch = 0,
         /** The per-slot retained temporary buffer: host argument staging. */
         HostStaging = 1,
+        /** Read-only inputs whose final consumer is device execution. */
+        ExecutionInput = 2,
     };
 
     /**
@@ -117,6 +120,9 @@ public:
 
     /** The key naming one pipeline slot's staging buffer. */
     static RegionKey staging_region(uint32_t pipeline_slot) { return RegionKey{Domain::HostStaging, pipeline_slot}; }
+    static RegionKey execution_input_region(uint32_t pipeline_slot) {
+        return RegionKey{Domain::ExecutionInput, pipeline_slot};
+    }
 
     /** How a block's last-consumer state stands right now. */
     enum class BlockState : uint32_t {
@@ -452,6 +458,32 @@ public:
         return true;
     }
 
+    // The cache has no address published outside this ledger. An idle block
+    // can be offered to a new prepare irrespective of its previous slot.
+    void *reuse_execution_input(uint64_t epoch, size_t bytes) {
+        std::scoped_lock lk(mu_);
+        if (!enabled_ || degraded_ || admission_ == Admission::Closed) return nullptr;
+        for (Block &block : blocks_) {
+            if (block.region.domain == Domain::ExecutionInput && block.bytes >= bytes && idle_backing_locked(block) &&
+                add_ref(block, epoch, max_block_refs()))
+                return block.base;
+        }
+        return nullptr;
+    }
+
+    // Called only when a parked prepare is abandoned without submission.
+    void abort_execution_input(uint64_t epoch) {
+        std::scoped_lock lk(mu_);
+        for (Block &block : blocks_)
+            if (block.region.domain == Domain::ExecutionInput) drop_ref(block, epoch);
+    }
+
+    void detach_idle_execution_inputs() {
+        std::scoped_lock lk(mu_);
+        for (Block &block : blocks_)
+            if (block.region.domain == Domain::ExecutionInput && idle_backing_locked(block)) block.current = false;
+    }
+
     /** Whether `base` is a block this manager owns. */
     bool owns(void *base) const {
         std::scoped_lock lk(mu_);
@@ -595,7 +627,10 @@ public:
             }
         }
         for (Block &block : blocks_) {
-            if (block.region.domain == Domain::ExecScratch) drop_ref(block, run_epoch);
+            if (block.region.domain == Domain::ExecScratch ||
+                (block.region.domain == Domain::ExecutionInput && retained->second.drain_proved)) {
+                drop_ref(block, run_epoch);
+            }
         }
         return true;
     }
@@ -1315,7 +1350,9 @@ private:
         if (!has_limit_ || reserved_bytes_ + bytes <= limit_bytes_) return true;
         for (Block &b : blocks_) {
             if (reserved_bytes_ + bytes <= limit_bytes_) break;
-            if (!reclaimable_locked(b)) continue;
+            const bool idle_input = b.region.domain == Domain::ExecutionInput && idle_backing_locked(b);
+            if (!reclaimable_locked(b) && !idle_input) continue;
+            if (idle_input) b.current = false;
             apply_release_locked(b);
         }
         return reserved_bytes_ + bytes <= limit_bytes_;

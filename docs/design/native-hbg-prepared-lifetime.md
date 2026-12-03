@@ -22,12 +22,19 @@ A completed execution is not authorization to destroy a model's backing.
 | Shared state and scheduler resources | Simpler retains the shared AICPU/AICore backing, each workspace lease, and scheduler notification and counter owners until the last use. Both device roles receive the same shared addresses. |
 | HBG GM heap | Preparation retains a fixed heap lease through its last use, including external model uses. |
 | Internal streams, fences and caller-order events | Actual stream generation and event storage survive their recording/execution/wait references. |
-| Program input staging | Owned by the Program run through observation and cleanup. |
+| Program tensor staging | Writable HOST staging stays with the run through observation and cleanup. In mixed HOST calls on A2/A3 onboard HBG with diagnostics disabled, read-only input staging has a separate workspace reference that ends at proved execution retirement. |
 
 Host orchestration scratch and draft mirrors can be reused after extraction has
 ended their readers. RTS launch snapshots and the Simpler-owned sources of
 recorded DMA carry their respective replay lifetimes. Borrowed device addresses
 in either carrier refer to separately retained backing.
+
+The read-only input cache is owned by the workspace ledger. A parked prepare
+keeps its input reference with the saved graph until preparation resumes or is
+abandoned. A proved execution retirement lets another prepare reuse the input
+while the original output is still pending. Under memory pressure the ledger
+can evict an idle input block. Capture and diagnostics retain their existing
+resource contracts.
 
 Host snapshots and pinned DMA sources retain their per-run contents. The writable
 HBG arena and ordinary A5 scheduler storage can serve multiple retained runs at

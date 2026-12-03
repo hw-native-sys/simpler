@@ -70,10 +70,7 @@ public:
 
     // Preserve a managed resource wait or exhaustion for the prepare caller.
     int begin_status(const HostApi *api, size_t required) {
-        offset_ = 0;
-        base_ = nullptr;
-        capacity_ = 0;
-
+        begin_buffer(nullptr, 0);
         void *raw = nullptr;
         size_t size = 0;
         api->get_retained_temp_buffer(&raw, &size);
@@ -89,10 +86,15 @@ public:
                 return rc;
             }
         }
-        if (raw == nullptr) {
-            return 0;  // nothing retained, and this run needs nothing
-        }
+        begin_buffer(raw, size);
+        return 0;
+    }
 
+    void begin_buffer(void *raw, size_t size) {
+        offset_ = 0;
+        base_ = nullptr;
+        capacity_ = 0;
+        if (raw == nullptr) return;
         // Align inside the allocation rather than trusting the backend to have
         // aligned it. The slot keeps `raw` — that is the pointer device_free
         // must get — and the aligned base is re-derived on every begin().
@@ -103,7 +105,6 @@ public:
             base_ = reinterpret_cast<void *>(base_addr);
             capacity_ = size - head;
         }
-        return 0;
     }
 
     /**

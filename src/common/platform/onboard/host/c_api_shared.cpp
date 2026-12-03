@@ -184,6 +184,7 @@ void runtime_collect_completion_feedback_impl(const Runtime *runtime, const Host
  */
 int release_run_bindings_impl(Runtime *runtime, const HostApi *api);
 extern "C" int set_run_ccu_workspace_impl(Runtime *, uint64_t) __attribute__((weak));
+extern "C" bool runtime_supports_execution_input_staging_impl() __attribute__((weak));
 __attribute__((weak)) int concurrent_native_prepare_supported_impl(void) { return 0; }
 /**
  * Whether this runtime publishes a device-teardown report.
@@ -360,6 +361,14 @@ acquire_retained_temp(void *runner_ctx, uint32_t pipeline_slot, size_t bytes, vo
     try {
         return static_cast<DeviceRunnerBase *>(runner_ctx)
             ->acquire_retained_temp(pipeline_slot, bytes, addr_out, size_out);
+    } catch (...) {
+        return PTO_RUNTIME_ERR_INTERNAL;
+    }
+}
+
+static int acquire_execution_input(void *runner_ctx, uint32_t slot, size_t bytes, void **out) {
+    try {
+        return static_cast<DeviceRunnerBase *>(runner_ctx)->acquire_execution_input(slot, bytes, out);
     } catch (...) {
         return PTO_RUNTIME_ERR_INTERNAL;
     }
@@ -725,6 +734,7 @@ static const HostApiOps g_host_api_ops = {
     .launch_owns_execution_image = true,
     .stage_owned_references = stage_owned_references,
     .acquire_callable_calendar_cache = acquire_callable_calendar_cache,
+    .acquire_execution_input = acquire_execution_input,
 };
 
 /* ===========================================================================
@@ -2008,6 +2018,11 @@ static int prepare_native_run(
         state =
             new (runtime) OnboardNativeRunContext(runner, *config, trace_hid, resolved, &g_host_api_ops, region_banks);
         state->caller_prepared = independent_preparation;
+        if (runtime_supports_execution_input_staging_impl != nullptr &&
+            runtime_supports_execution_input_staging_impl() && !runner->execution_mode_latch().is_kernel() &&
+            !independent_preparation && runner->workspace_enabled() && !config->diagnostics_any()) {
+            state->host_api.enable_execution_input_staging();
+        }
         state->framework_transfer_eligible = args != nullptr && runner->execution_mode_latch().is_kernel() &&
                                              !independent_preparation && !DfxRunConfig::from(*config).diagnostics_any();
         if (state->framework_transfer_eligible) {
@@ -2079,7 +2094,8 @@ static int prepare_native_run(
         // with no indication of it at all unless a later growth happened to
         // refuse. The cleanup path releases whatever this prepare had taken.
         const int reclaim_rc = runner->reclaim_workspace_obsolete(
-            state->descriptor.pipeline_slot, static_cast<const ChipStorageTaskArgs *>(args)
+            state->descriptor.pipeline_slot, static_cast<const ChipStorageTaskArgs *>(args), callable_id,
+            state->host_api.execution_input_staging_available()
         );
         if (reclaim_rc != 0) return cleanup_failed_prepare(state, reclaim_rc, thread_attached);
         const int storage_rc = runner->prepare_run_storage(state->descriptor.pipeline_slot);
