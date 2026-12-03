@@ -11,6 +11,7 @@
 
 #include "remote_wire.h"
 
+#include <algorithm>
 #include <cstring>
 #include <limits>
 #include <stdexcept>
@@ -124,6 +125,7 @@ bool valid_frame_type(uint32_t v) {
     case FrameType::COMPLETION:
     case FrameType::HEALTH:
     case FrameType::SHUTDOWN:
+    case FrameType::PEER_CANCEL:
         return true;
     }
     return false;
@@ -146,6 +148,7 @@ bool valid_control_name(uint32_t v) {
     case ControlName::COMM_INIT:
     case ControlName::ALLOC_DOMAIN:
     case ControlName::RELEASE_DOMAIN:
+    case ControlName::UNMAP_DOMAIN:
     case ControlName::COPY_TO_DOMAIN:
     case ControlName::COPY_FROM_DOMAIN:
         return true;
@@ -512,9 +515,32 @@ RemoteTensorDesc decode_remote_tensor_desc(const uint8_t *data, size_t size, siz
     return desc;
 }
 
+static void validate_domain_contexts(const RemoteTaskArgsWire &args) {
+    ensure(args.domain_contexts.size() <= args.scalars.size(), "remote_wire: too many domain contexts");
+    std::vector<bool> seen(args.scalars.size(), false);
+    for (const auto &binding : args.domain_contexts) {
+        ensure(binding.domain_id != 0 && binding.generation != 0, "remote_wire: invalid domain identity");
+        ensure(
+            std::any_of(
+                binding.owner_instance_id.begin(), binding.owner_instance_id.end(),
+                [](uint8_t byte) {
+                    return byte != 0;
+                }
+            ),
+            "remote_wire: invalid domain owner"
+        );
+        ensure(binding.domain_rank < 64, "remote_wire: invalid domain rank");
+        ensure(binding.scalar_index < args.scalars.size(), "remote_wire: invalid domain scalar index");
+        ensure(!seen[binding.scalar_index], "remote_wire: duplicate domain scalar index");
+        ensure(args.scalars[binding.scalar_index] == 0, "remote_wire: domain scalar must be an unbound placeholder");
+        seen[binding.scalar_index] = true;
+    }
+}
+
 std::vector<uint8_t> encode_remote_task_args(const RemoteTaskArgsWire &args) {
     ensure(args.tensors.size() <= MAX_TENSORS, "remote_wire: tensor count exceeds maximum");
     ensure(args.scalars.size() <= MAX_SCALARS, "remote_wire: scalar count exceeds maximum");
+    validate_domain_contexts(args);
     ensure(args.inline_payload.size() <= MAX_INLINE_PAYLOAD_BYTES, "remote_wire: inline payload exceeds maximum");
     ensure(
         args.remote_desc.empty() || args.remote_desc.size() == args.tensors.size(),
@@ -528,7 +554,7 @@ std::vector<uint8_t> encode_remote_task_args(const RemoteTaskArgsWire &args) {
         ensure(
             args.transfers[i] ==
                 legacy_tensor_transfer(static_cast<AddressSpace>(args.tensors[i].buffer.address_space)),
-            "remote_wire: tensor transfer cannot be represented by protocol version 4"
+            "remote_wire: tensor transfer cannot be represented by the remote protocol"
         );
     }
     std::vector<uint8_t> out;
@@ -550,6 +576,14 @@ std::vector<uint8_t> encode_remote_task_args(const RemoteTaskArgsWire &args) {
     }
     for (uint64_t scalar : args.scalars)
         put_u64(out, scalar);
+    put_u32(out, static_cast<uint32_t>(args.domain_contexts.size()));
+    for (const auto &binding : args.domain_contexts) {
+        put_bytes(out, binding.owner_instance_id.data(), binding.owner_instance_id.size());
+        put_u64(out, binding.domain_id);
+        put_u64(out, binding.generation);
+        put_u32(out, binding.domain_rank);
+        put_u32(out, binding.scalar_index);
+    }
     put_u32(out, static_cast<uint32_t>(args.inline_payload.size()));
     put_bytes(out, args.inline_payload.data(), args.inline_payload.size());
     return out;
@@ -580,6 +614,22 @@ RemoteTaskArgsWire decode_remote_task_args(const uint8_t *data, size_t size) {
     args.scalars.reserve(scalar_count);
     for (uint32_t i = 0; i < scalar_count; ++i)
         args.scalars.push_back(get_u64(data, size, offset));
+
+    const uint32_t domain_count = get_u32(data, size, offset);
+    ensure(domain_count <= scalar_count, "remote_wire: too many domain contexts");
+    args.domain_contexts.reserve(domain_count);
+    for (uint32_t i = 0; i < domain_count; ++i) {
+        DomainContextBinding binding{};
+        ensure_available(size, offset, binding.owner_instance_id.size(), "domain owner");
+        std::memcpy(binding.owner_instance_id.data(), data + offset, binding.owner_instance_id.size());
+        offset += binding.owner_instance_id.size();
+        binding.domain_id = get_u64(data, size, offset);
+        binding.generation = get_u64(data, size, offset);
+        binding.domain_rank = get_u32(data, size, offset);
+        binding.scalar_index = get_u32(data, size, offset);
+        args.domain_contexts.push_back(binding);
+    }
+    validate_domain_contexts(args);
 
     uint32_t inline_len = get_u32(data, size, offset);
     ensure(inline_len <= MAX_INLINE_PAYLOAD_BYTES, "remote_wire: inline payload exceeds maximum");

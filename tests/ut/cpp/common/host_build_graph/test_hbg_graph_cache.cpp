@@ -1332,3 +1332,90 @@ TEST(GraphImageSection, ExecutionSurvivesTheLocalizersPackage) {
     );
     EXPECT_EQ(execution->materialized_tasks, execution->task_count);
 }
+
+TEST(GraphExecutionPipeline, ShellDefersTopologyAndPreservesEarlyReadiness) {
+    const auto definition = make_test_definition(0x1234, 0x1000);
+    const TestDefinitionObject object(definition);
+    OuterHeap heap(definition, 0xAA);
+    auto *execution = heap.initialize_execution(object, 0x2000, 17, true);
+    ASSERT_NE(execution, nullptr);
+    EXPECT_EQ(execution->published_tasks.load(), 0);
+    EXPECT_EQ(execution->constructed_tasks, 0);
+    EXPECT_EQ(
+        graph_execution_materialize_slice(*execution->outer_slot, *execution, heap.image(), 1),
+        GraphMaterializeResult::INVALID
+    );
+    graph_execution_signal_external_ready(*execution);
+    ASSERT_TRUE(graph_execution_prepare_topology(*execution, heap.image()));
+    EXPECT_TRUE(graph_execution_external_ready(*execution));
+    EXPECT_EQ(execution->published_tasks.load(), 0);
+    EXPECT_EQ(execution->fanin_offsets[2], 1);
+    EXPECT_EQ(
+        graph_execution_materialize_slice(*execution->outer_slot, *execution, heap.image(), 2),
+        GraphMaterializeResult::MATERIALIZED
+    );
+    EXPECT_TRUE(graph_execution_external_ready(*execution));
+}
+
+TEST(GraphExecutionPipeline, MalformedTopologyNeverMakesTasksVisible) {
+    const auto definition =
+        make_test_definition(0x1234, 0x1000, 1, TestRoot::ORDINARY, TestEdDefect::CANDIDATE_ON_ROOT);
+    const TestDefinitionObject object(definition);
+    OuterHeap heap(definition, 0xAA);
+    auto *execution = heap.initialize_execution(object, 0x2000, 17, true);
+    ASSERT_NE(execution, nullptr);
+    graph_execution_signal_external_ready(*execution);
+    EXPECT_FALSE(graph_execution_prepare_topology(*execution, heap.image()));
+    EXPECT_EQ(
+        graph_execution_materialize_slice(*execution->outer_slot, *execution, heap.image(), 1),
+        GraphMaterializeResult::INVALID
+    );
+    EXPECT_EQ(execution->published_tasks.load(), 0);
+    EXPECT_EQ(execution->constructed_tasks, 0);
+}
+
+TEST(GraphExecutionPipeline, ReplayClearsTopologyAndExternalReadinessPerInvocation) {
+    const auto definition = make_test_definition(0x1234, 0x1000);
+    const TestDefinitionObject object(definition);
+    for (auto storage : {GraphArgumentStorage::SCALARS, GraphArgumentStorage::KERNEL_ARGUMENTS}) {
+        OuterHeap heap(definition, 0xAA, storage);
+        auto *execution = heap.initialize_execution(object, 0x2000, 17, true);
+        ASSERT_NE(execution, nullptr);
+        ASSERT_TRUE(graph_execution_prepare_topology(*execution, heap.image()));
+        graph_execution_signal_external_ready(*execution);
+        graph_execution_mark_completed(*execution);
+        execution->retired_tasks.store(execution->task_count);
+        auto *next = heap.initialize_execution(object, 0x3000, 23, true);
+        ASSERT_EQ(next, execution);
+        EXPECT_FALSE(graph_execution_external_ready(*next));
+        EXPECT_FALSE(next->topology_prepared);
+        EXPECT_EQ(next->published_tasks.load(), 0);
+        ASSERT_TRUE(graph_execution_prepare_topology(*next, heap.image()));
+        ASSERT_EQ(
+            graph_execution_materialize_slice(*next->outer_slot, *next, heap.image(), 2),
+            GraphMaterializeResult::MATERIALIZED
+        );
+        EXPECT_EQ(next->task_at(0).payload.scalar_data()[0], 23U);
+        EXPECT_EQ(next->task_at(0).payload.tensor_data()[0].buffer.addr, 0x3000U);
+    }
+}
+
+TEST(GraphExecutionPipeline, IndependentSlotsPrepareWithoutSharingReadinessOrTopology) {
+    const auto definition = make_test_definition(0x1234, 0x1000);
+    const TestDefinitionObject object(definition);
+    OuterHeap first(definition, 0xAA), second(definition, 0xBB);
+    auto *a = first.initialize_execution(object, 0x2000, 17, true);
+    auto *b = second.initialize_execution(object, 0x3000, 23, true);
+    ASSERT_NE(a, nullptr);
+    ASSERT_NE(b, nullptr);
+    ASSERT_NE(a, b);
+    graph_execution_signal_external_ready(*a);
+    ASSERT_TRUE(graph_execution_prepare_topology(*b, second.image()));
+    EXPECT_FALSE(a->topology_prepared);
+    EXPECT_FALSE(graph_execution_external_ready(*b));
+    ASSERT_TRUE(graph_execution_prepare_topology(*a, first.image()));
+    EXPECT_TRUE(graph_execution_external_ready(*a));
+    EXPECT_NE(a->fanin_offsets, b->fanin_offsets);
+    EXPECT_EQ(a->published_tasks.load(), 0);
+    EXPECT_EQ(b->published_tasks.load(), 0);
+}

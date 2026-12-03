@@ -56,6 +56,7 @@ class _MpiDirectCleanupError(RuntimeError):
 class _CommandLoopOptions(TypedDict, total=False):
     cleanup_errors: list[BaseException]
     task_completed: Callable[[], None] | None
+    run_task: Callable[[Any, Any, Any, Any, int], None]
 
 
 def _launcher_rank() -> int:
@@ -190,9 +191,9 @@ def _pre_mpi_gate(
             continue
 
 
-def _receive_frame(MPI, world, source: int):
+def _receive_frame(MPI, world, source: int, tag: int | None = None):
     status = MPI.Status()
-    message = world.improbe(source=source, tag=MPI.ANY_TAG, status=status)
+    message = world.improbe(source=source, tag=MPI.ANY_TAG if tag is None else tag, status=status)
     if message is None:
         return None
     count = int(status.Get_count(MPI.BYTE))
@@ -476,6 +477,7 @@ class _ExecutorFrameSocket:
         self.shutdown_observed = False
         self._shutdown_frame: bytes | None = None
         self._failure = failure
+        self._task_sequence = 0
 
     def _send(self, data: bytes, tag: int) -> None:
         with self._mpi_mu:
@@ -526,8 +528,53 @@ class _ExecutorFrameSocket:
         if frame.header.frame_type == FrameType.HELLO:
             self._start_health()
 
-    def _receive_message(self) -> bytes:
+    def _decode_request(self, tag, frame):
         from .remote_l3_protocol import FrameType, decode_frame  # noqa: PLC0415
+
+        decoded = decode_frame(frame)
+        expected_tag = LIFECYCLE_TAG if decoded.header.frame_type == FrameType.SHUTDOWN else COMMAND_REQUEST_TAG
+        if tag != expected_tag:
+            raise RuntimeError("controller MPI tag does not match SLR3 request type")
+        if decoded.header.session_id != self._session_id or decoded.header.worker_id != self._spec.worker_id:
+            raise RuntimeError("controller SLR3 frame identity mismatch")
+        if decoded.header.frame_type == FrameType.PEER_CANCEL and (
+            not decoded.header.sequence or decoded.header.flags or decoded.payload
+        ):
+            raise RuntimeError("invalid MPI peer cancellation")
+        return decoded
+
+    def _peer_cancel_requested(self, sequence: int) -> bool:
+        from .remote_l3_protocol import FrameType  # noqa: PLC0415
+
+        if self._failure is not None and self._failure.requested.is_set():
+            return True
+        with self._mpi_mu:
+            received = _receive_frame(self._MPI, self._world, self._spec.parent_rank, COMMAND_REQUEST_TAG)
+        if received is None:
+            return False
+        status, frame = received
+        decoded = self._decode_request(int(status.Get_tag()), frame)
+        if decoded.header.frame_type != FrameType.PEER_CANCEL or decoded.header.sequence > sequence:
+            raise RuntimeError("unexpected MPI command while an L2 task is running")
+        return decoded.header.sequence == sequence
+
+    def run_l2_task(self, worker, target, args, config, sequence: int) -> None:
+        cancellation_received = self._peer_cancel_requested(sequence)
+        run, request_cancel = worker._submit_cancellable_l2(  # noqa: SLF001 -- the L2 owns admission and flag binding
+            target, args, config, cancel_requested=cancellation_received
+        )
+        while not cancellation_received:
+            try:
+                run.wait(timeout=0.005)
+                return
+            except TimeoutError:
+                cancellation_received = self._peer_cancel_requested(sequence)
+                if cancellation_received:
+                    request_cancel()
+        run.wait()
+
+    def _receive_message(self) -> bytes:
+        from .remote_l3_protocol import FrameType  # noqa: PLC0415
 
         while True:
             if self._failure is not None and self._failure.requested.is_set():
@@ -539,13 +586,14 @@ class _ExecutorFrameSocket:
             if received is None:
                 continue
             status, frame = received
-            tag = int(status.Get_tag())
-            decoded = decode_frame(frame)
-            expected_tag = LIFECYCLE_TAG if decoded.header.frame_type == FrameType.SHUTDOWN else COMMAND_REQUEST_TAG
-            if tag != expected_tag:
-                raise RuntimeError("controller MPI tag does not match SLR3 request type")
-            if decoded.header.session_id != self._session_id or decoded.header.worker_id != self._spec.worker_id:
-                raise RuntimeError("controller SLR3 frame identity mismatch")
+            decoded = self._decode_request(int(status.Get_tag()), frame)
+            if decoded.header.frame_type == FrameType.PEER_CANCEL:
+                if decoded.header.sequence > self._task_sequence:
+                    raise RuntimeError("MPI peer cancellation did not name an admitted task")
+                # The device may have completed before the cancellation arrived.
+                continue
+            if decoded.header.frame_type == FrameType.TASK:
+                self._task_sequence = decoded.header.sequence
             if decoded.header.frame_type == FrameType.SHUTDOWN:
                 self.shutdown_observed = True
                 self._shutdown_frame = frame
@@ -661,6 +709,8 @@ def _run_executor(  # noqa: PLR0912 -- command, device, and transport outcomes a
         kwargs: _CommandLoopOptions = {"cleanup_errors": cleanup_errors}
         if hook_state is not None:
             kwargs["task_completed"] = getattr(hook_state, "task_completed", None)
+        if spec.level == 2 and spec.platform in ("a2a3", "a2a3sim") and spec.runtime == "tensormap_and_ringbuffer":
+            kwargs["run_task"] = channel.run_l2_task
         _run_command_loop(cast(socket.socket, channel), manifest, worker, inner_handles, dispatch_registry, **kwargs)
     except BaseException as exc:  # noqa: BLE001
         fatal_error = exc

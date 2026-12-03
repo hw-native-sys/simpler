@@ -452,20 +452,27 @@ int comm_global_domain_prepare(
  *
  * descriptors must contain exactly one entry
  * for every dense domain rank.
- * The returned context and all imported mappings remain live until
- *
- * comm_global_domain_release().
+ * The returned context and imported mappings remain live until
+ * comm_global_domain_unmap(). The local owner window survives that operation.
  */
 int comm_global_domain_import(
     uint64_t domain_id, const CommGlobalDomainDescriptor *descriptors, size_t descriptor_count, uint64_t *device_ctx_out
 );
 
 /**
- * Release a prepared or imported Global CommDomain. This is local teardown.
- * The L4 owner is responsible for
- * draining all rank tasks before fanout.
+ * Release the local owner window after this rank has unmapped its imports.
+ * The coordinator must confirm all rank tasks are quiescent and every rank's
+ * unmap has succeeded before invoking release on any rank.
  */
 int comm_global_domain_release(uint64_t domain_id);
+
+/**
+ * Revoke this rank's peer imports while retaining its owner window.
+ *
+ * The caller must confirm that tasks using the domain have stopped before
+ * invoking unmap. Owner release requires successful unmap on every rank.
+ */
+int comm_global_domain_unmap(uint64_t domain_id);
 
 /**
  * Synchronize all ranks.

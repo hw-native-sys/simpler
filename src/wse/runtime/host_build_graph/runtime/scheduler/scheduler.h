@@ -84,8 +84,6 @@ struct SchedulerState {
 
     ChipReadyQueue dummy_ready_queue;
 
-    ChipReadyQueue graph_prepare_queue;
-
     alignas(64) AsyncWaitList async_wait_list;
 
 #if SIMPLER_SCHED_PROFILING

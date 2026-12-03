@@ -1241,7 +1241,7 @@ class TestRemoteL3SessionTaskArgsMaterialization:
 
         prefix = b"/tmp/remote-scope"
         config = struct.pack("<iiiiii", 5, 0, 0, 0, 0, 1) + struct.pack("<I", len(prefix)) + prefix
-        args = struct.pack("<III", 0, 0, 0)
+        args = struct.pack("<IIII", 0, 0, 0, 0)
         wire = (b"\xab" * 32) + config + args
 
         payload = decode_task_payload(wire)
@@ -1864,3 +1864,13 @@ class TestAddRefAccessSubset:
             assert args.tensor_count() == 3
         finally:
             h.close()
+
+
+def test_comm_context_abi_matches_python_layout():
+    context = task_interface_module._CommContextStruct
+    assert tuple(task_interface_module.COMM_CONTEXT_ABI) == (
+        ctypes.sizeof(context),
+        context.rankId.offset,
+        context.windowsIn.offset,
+        context.windowsOut.offset,
+    )

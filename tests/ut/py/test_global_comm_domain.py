@@ -82,6 +82,7 @@ from simpler.global_comm_domain import (
 from simpler.global_comm_domain import (
     _adapter_profile_id as _domain_adapter_profile_id,
 )
+from simpler.remote_l3_protocol import ControlName
 
 from tests.ut.py.test_worker.test_comm_endpoints import (
     FROZEN_ADAPTER_KIND_LE_U32,
@@ -502,6 +503,10 @@ def _install_global_domain_failure_injector(monkeypatch, worker, *, fail_phase, 
                 )
             )
 
+        if control_name in (ControlName.UNMAP_DOMAIN, ControlName.RELEASE_DOMAIN):
+            decode_release_command(payload)
+            calls.append((control_name, worker_id))
+            return b""
         assert control_name is ControlName.ALLOC_DOMAIN
         command = decode_domain_command(payload)
         calls.append((command.phase, worker_id))
@@ -601,8 +606,10 @@ def test_global_domain_transaction_aborts_all_prepared_nodes_after_phase_failure
                 retain_after_run=False,
             )
 
-        abort_nodes = [node_id for phase, node_id in calls if phase is GlobalDomainPhase.ABORT]
-        assert abort_nodes == list(node_ids)
+        teardown = [(phase, node) for phase, node in calls if isinstance(phase, ControlName)]
+        assert teardown == [
+            (phase, node) for phase in (ControlName.UNMAP_DOMAIN, ControlName.RELEASE_DOMAIN) for node in node_ids
+        ]
         assert worker._live_global_domains == {}
         assert resources.live_global_domains == {}
     finally:
@@ -656,7 +663,8 @@ def test_invalid_commit_records_abort_without_publishing(monkeypatch, corruption
                 buffers=[CommBufferSpec("payload", "uint8", 32, 64)],
                 retain_after_run=False,
             )
-        assert [node for phase, node in calls if phase is GlobalDomainPhase.ABORT] == list(nodes)
+        assert [node for phase, node in calls if phase is ControlName.UNMAP_DOMAIN] == list(nodes)
+        assert [node for phase, node in calls if phase is ControlName.RELEASE_DOMAIN] == list(nodes)
         assert worker._live_global_domains == resources.live_global_domains == {} and len(worker._child_alloc) == 0
     finally:
         _close_failure_injection_worker(worker, resources)
@@ -702,7 +710,8 @@ def test_post_commit_publication_failure_aborts_all_members(monkeypatch, fault):
                 retain_after_run=True,
             )
         assert [node for phase, node in calls if phase is GlobalDomainPhase.COMMIT] == list(nodes)
-        assert [node for phase, node in calls if phase is GlobalDomainPhase.ABORT] == list(nodes)
+        assert [node for phase, node in calls if phase is ControlName.UNMAP_DOMAIN] == list(nodes)
+        assert [node for phase, node in calls if phase is ControlName.RELEASE_DOMAIN] == list(nodes)
         assert worker._live_global_domains == resources.live_global_domains == {} and len(worker._child_alloc) == 0
     finally:
         _close_failure_injection_worker(worker, resources)
@@ -823,7 +832,8 @@ def test_attachment_adapter_pair_survives_a_wire_round_trip_with_and_without_an_
     assert decode_domain_command(encode_domain_command(command)).attachments == cross_host
 
 
-def test_global_domain_abort_failure_preserves_primary_error_and_poisons_admission(monkeypatch):
+@pytest.mark.parametrize("failed_index", (0, 1))
+def test_global_domain_abort_failure_preserves_primary_error_and_poisons_admission(monkeypatch, failed_index):
     from simpler.remote_l3_protocol import ControlName  # noqa: PLC0415
     from simpler.task_interface import CommBufferSpec  # noqa: PLC0415
 
@@ -837,11 +847,9 @@ def test_global_domain_abort_failure_preserves_primary_error_and_poisons_admissi
     original_control = worker._global_domain_control
 
     def fail_first_abort(worker_id, control_name, payload):
-        if ControlName(control_name) is ControlName.ALLOC_DOMAIN:
-            command = decode_domain_command(payload)
-            if command.phase is GlobalDomainPhase.ABORT and worker_id == node_ids[0]:
-                calls.append((command.phase, worker_id))
-                raise RuntimeError("injected ABORT failure")
+        if ControlName(control_name) is ControlName.UNMAP_DOMAIN and worker_id == node_ids[failed_index]:
+            calls.append((ControlName.UNMAP_DOMAIN, worker_id))
+            raise RuntimeError("injected UNMAP failure")
         return original_control(worker_id, control_name, payload)
 
     monkeypatch.setattr(worker, "_global_domain_control", fail_first_abort)
@@ -855,17 +863,14 @@ def test_global_domain_abort_failure_preserves_primary_error_and_poisons_admissi
                 retain_after_run=False,
             )
 
-        abort_nodes = [node_id for phase, node_id in calls if phase is GlobalDomainPhase.ABORT]
+        abort_nodes = [node_id for phase, node_id in calls if phase is ControlName.UNMAP_DOMAIN]
         assert abort_nodes == list(node_ids)
-        # A failed ABORT leg leaves backend windows that nothing tracks: the
-        # domain is never registered, so no run fence and no close() sweep can
-        # reach it. Refusing further work is the only remaining boundary.
+        assert not any(phase is ControlName.RELEASE_DOMAIN for phase, _node in calls)
         leaked = worker._ordered_cleanup_error
         assert leaked is not None
         assert "abort-failure-injection" in str(leaked)
-        assert f"node worker {node_ids[0]}" in str(leaked)
         assert isinstance(leaked.__cause__, RuntimeError)
-        assert "injected ABORT failure" in str(leaked.__cause__)
+        assert "injected UNMAP failure" in str(leaked.__cause__)
         assert worker._live_global_domains == {}
         assert resources.live_global_domains == {}
     finally:
@@ -879,6 +884,7 @@ def test_mixed_local_remote_import_failure_rolls_back_local_node(monkeypatch):
         CTRL_GLOBAL_DOMAIN_IMPORT,
         CTRL_GLOBAL_DOMAIN_PREPARE,
         CTRL_GLOBAL_DOMAIN_RELEASE,
+        CTRL_GLOBAL_DOMAIN_UNMAP,
         LOCAL_DOMAIN_MAGIC,
         LOCAL_IMPORT_REPLY,
         LOCAL_IMPORT_REQUEST,
@@ -935,6 +941,8 @@ def test_mixed_local_remote_import_failure_rolls_back_local_node(monkeypatch):
                     0x1000,
                     4096,
                 )
+            if control == CTRL_GLOBAL_DOMAIN_UNMAP:
+                return b""
             assert control == CTRL_GLOBAL_DOMAIN_RELEASE
             released_local_workers.append(worker_id)
             return b""
@@ -991,6 +999,9 @@ def test_mixed_local_remote_import_failure_rolls_back_local_node(monkeypatch):
                 )
             )
 
+        if control_name in (ControlName.UNMAP_DOMAIN, ControlName.RELEASE_DOMAIN):
+            calls.append(("remote", control_name))
+            return b""
         command = decode_domain_command(payload)
         calls.append(("remote", command.phase))
         if command.phase is GlobalDomainPhase.PREPARE_EXPORT:
@@ -1020,8 +1031,12 @@ def test_mixed_local_remote_import_failure_rolls_back_local_node(monkeypatch):
 
         assert released_local_workers == [0]
         assert local._global_node_domains == {}
-        assert ("local", GlobalDomainPhase.ABORT) in calls
-        assert ("remote", GlobalDomainPhase.ABORT) in calls
+        assert calls[-4:] == [
+            ("local", ControlName.UNMAP_DOMAIN),
+            ("remote", ControlName.UNMAP_DOMAIN),
+            ("local", ControlName.RELEASE_DOMAIN),
+            ("remote", ControlName.RELEASE_DOMAIN),
+        ]
         assert parent._live_global_domains == {}
         assert resources.live_global_domains == {}
     finally:
@@ -1030,6 +1045,48 @@ def test_mixed_local_remote_import_failure_rolls_back_local_node(monkeypatch):
         local._global_node_domains.clear()
         local._worker = None
         parent.close()
+
+
+def test_global_domain_unmap_failure_on_remote_node(monkeypatch):
+    from simpler.global_comm_domain import GlobalDomainReleaseCommand  # noqa: PLC0415
+    from simpler.remote_l3_protocol import ControlName  # noqa: PLC0415
+    from simpler.worker import Worker  # noqa: PLC0415
+
+    worker = Worker(level=3, num_sub_workers=0)
+    calls = []
+
+    def control(worker_id, control_name, _payload):
+        calls.append((worker_id, control_name))
+        if worker_id == 1:
+            raise TimeoutError("remote command reply timed out")
+        return b""
+
+    monkeypatch.setattr(worker, "_global_domain_control", control)
+    try:
+        with pytest.raises(RuntimeError, match="UNMAP_DOMAIN failed"):
+            worker._reclaim_global_domain_nodes(GlobalDomainReleaseCommand(1, 1), (0, 1), None)
+        assert calls == [(0, ControlName.UNMAP_DOMAIN), (1, ControlName.UNMAP_DOMAIN)]
+    finally:
+        worker.close()
+
+
+def test_l2_global_domain_unmap_refuses_unsettled_run():
+    from simpler.worker import RunHandle, Worker, _GlobalNodeDomainState  # noqa: PLC0415
+
+    worker = Worker(level=2, platform="a2a3sim", device_id=0)
+    _, imported = _local_node_domain_commands()
+    command = GlobalDomainReleaseCommand(imported.domain_id, imported.generation)
+    state = _GlobalNodeDomainState(command=imported, phase=GlobalDomainPhase.COMMIT)
+    worker._global_node_domains[command.domain_id] = state
+    worker._abandoned_run_handles.append(RunHandle(worker, 1, ()))
+    try:
+        with pytest.raises(RuntimeError, match="confirmed quiescence"):
+            worker._release_global_domain_node(command, unmap_only=True)
+        assert state.phase is GlobalDomainPhase.COMMIT
+    finally:
+        worker._abandoned_run_handles.clear()
+        worker._global_node_domains.clear()
+        worker.close()
 
 
 def test_allocate_global_domain_rejects_unsupported_capability_before_control(monkeypatch):
@@ -1207,8 +1264,8 @@ def test_global_domain_release_uses_allocation_run_after_graph_build(monkeypatch
         release_nodes = []
 
         def release_control(worker_id, control_name, _payload):
-            assert ControlName(control_name) is ControlName.RELEASE_DOMAIN
-            release_nodes.append(worker_id)
+            assert ControlName(control_name) in (ControlName.UNMAP_DOMAIN, ControlName.RELEASE_DOMAIN)
+            release_nodes.append((ControlName(control_name), worker_id))
             return b""
 
         monkeypatch.setattr(worker, "_global_domain_control", release_control)
@@ -1220,7 +1277,9 @@ def test_global_domain_release_uses_allocation_run_after_graph_build(monkeypatch
         assert not handle.freed
 
         worker._execute_pending_global_domain_releases(resources)
-        assert release_nodes == list(node_ids)
+        assert release_nodes == [
+            (phase, node) for phase in (ControlName.UNMAP_DOMAIN, ControlName.RELEASE_DOMAIN) for node in node_ids
+        ]
         assert resources.pending_release_global_domains == []
         assert handle.freed
     finally:
@@ -1257,7 +1316,33 @@ def _local_node_domain_commands():
     return prepare, imported
 
 
-def test_node_import_failure_rolls_back_partial_local_ranks_and_uses_configured_timeout():
+def test_local_global_domain_public_buffer_does_not_mutate_registered_owner(monkeypatch):
+    from simpler.worker import Worker  # noqa: PLC0415
+
+    worker = Worker(level=3, device_ids=(0, 1))
+    _, imported = _local_node_domain_commands()
+    backings = tuple(
+        wrap_vmm_window(0x1000 + rank * 0x1000, 64, b"localbuf", rank + 1, owner_worker_id=rank) for rank in (0, 1)
+    )
+    for backing in backings:
+        worker._record_device_alloc(backing)
+    reply = encode_domain_buffer_refs(tuple((buffer_reference(backing).to_descriptor(), 0, 0) for backing in backings))
+    monkeypatch.setattr(worker, "_global_domain_control", lambda *_: reply)
+
+    try:
+        command = replace(imported, phase=GlobalDomainPhase.COMMIT)
+        public = worker._commit_global_domain_buffers(command, (0,))[0]["payload"]
+        public.owner_worker_id = 1
+        snapshot = worker._child_alloc.get(public.identity)
+        assert snapshot is not None and snapshot.owner_worker_id == 0
+        assert snapshot.base == public.base
+    finally:
+        for backing in backings:
+            worker._drop_device_alloc(backing.identity)
+        worker.close()
+
+
+def test_node_import_failure_retains_partial_local_ranks_for_coordinator_rollback():
     from simpler.worker import (  # noqa: PLC0415
         CTRL_GLOBAL_DOMAIN_IMPORT,
         CTRL_GLOBAL_DOMAIN_RELEASE,
@@ -1299,9 +1384,10 @@ def test_node_import_failure_rolls_back_partial_local_ranks_and_uses_configured_
         with pytest.raises(RuntimeError, match="second local import failed"):
             worker._import_global_domain_node(imported, 0)
 
-        assert release_workers == [0, 1]
-        assert worker._global_node_domains == {}
-        assert timeouts == [7.25, 7.25, 7.25, 7.25]
+        assert release_workers == []
+        assert worker._global_node_domains[prepare.domain_id] is state
+        assert state.phase is GlobalDomainPhase.ABORT
+        assert timeouts == [7.25, 7.25]
     finally:
         worker._global_node_domains.clear()
         worker._worker = None
@@ -1867,8 +1953,8 @@ def test_mpi_global_domain_prepare_failure_releases_before_collective():
         def _prepare_global_domain_node(_command, _worker_id):
             raise RuntimeError("injected prepare failure")
 
-        def _release_global_domain_node(self, _command, *, suppress_errors):
-            assert suppress_errors
+        def _release_global_domain_node(self, _command, *, suppress_errors, unmap_only):
+            assert suppress_errors and unmap_only
             self.released = True
 
     command = GlobalDomainCommand(

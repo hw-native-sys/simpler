@@ -38,6 +38,7 @@ public:
     }
     virtual bool
     poll_progress_reply(remote_l3::FrameType frame_type, uint64_t sequence, std::vector<uint8_t> &reply) = 0;
+    virtual bool try_submit_peer_cancel(const std::vector<uint8_t> &) { return true; }
     virtual bool supports_group_batch() const { return false; }
     virtual void submit_group_progress_frame(
         const std::vector<uint8_t> &frame, uint64_t task_slot, int32_t group_index, int32_t group_size
@@ -214,6 +215,7 @@ public:
     void request_progress_stop() noexcept override;
     void report_progress_error(const std::string &reason) noexcept override;
     bool report_submission_error(const WorkerDispatch &dispatch, const std::string &reason) noexcept override;
+    void request_peer_cancel(RunId run_id) override;
     void shutdown_child() override;
     void control_prepare(const uint8_t *digest) override;
     void control_remote_prepare_register(
@@ -261,7 +263,10 @@ private:
 
     struct PendingTask {
         bool occupied{false};
+        bool peer_cancel_requested{false};
+        bool peer_cancel_sent{false};
         WorkerDispatch dispatch{};
+        RunId run_id{INVALID_RUN_ID};
         uint64_t sequence{0};
         std::vector<uint8_t> payload;
         std::vector<uint8_t> frame;

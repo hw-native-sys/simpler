@@ -15,6 +15,7 @@ import os
 import shutil
 import signal
 import socket
+import struct
 import subprocess
 import sys
 import threading
@@ -140,6 +141,43 @@ def test_l4_topology_rejects_explicit_l2_grandchild():
     data["executor_ranks"].append({**first, "rank": 3, "worker_id": 2, "level": 2, "parent_rank": 1, "device_ids": [1]})
     with pytest.raises(ValueError, match="standalone"):
         MpiDirectTopology.from_dict(data)
+
+
+def test_fabric_ranks_distinguish_same_device_id_on_two_hosts():
+    topology = MpiDirectTopology.from_dict(
+        {
+            "controller_level": 3,
+            "controller_host": "host-a",
+            "controller_platform": "a2a3",
+            "controller_comm_profile": "a3-fabric-v1",
+            "executor_ranks": [
+                {
+                    "rank": 1,
+                    "worker_id": 0,
+                    "host": "host-a",
+                    "level": 2,
+                    "platform": "a2a3",
+                    "comm_profile": "a3-fabric-v1",
+                    "device_ids": [4],
+                },
+                {
+                    "rank": 2,
+                    "worker_id": 1,
+                    "host": "host-b",
+                    "level": 2,
+                    "platform": "a2a3",
+                    "comm_profile": "a3-fabric-v1",
+                    "device_ids": [4],
+                },
+            ],
+        }
+    )
+    assert [spec.global_device_ranks for spec in topology.executors] == [(0,), (1,)]
+    worker = runtime_mod._create_rank_worker(topology, None)
+    worker._configure_mpi_direct(topology, 27, Mock(), start_progress=Mock())
+    config = worker._domain_config((0, 1), 4096, (), True)
+    assert config.members == (0, 1)
+    assert [(device, rank) for _, _, device, rank, _, _ in config.topology[1]] == [(4, 0), (4, 1)]
 
 
 @pytest.mark.parametrize("controller_host", ["localhost", "127.0.0.1", "::1"])
@@ -336,6 +374,27 @@ def test_supervisor_inline_manifest_command_adds_pre_mpi_gate():
     assert "--topology" not in command
     assert command[-4:] == ["--startup-host", "host-a", "--startup-port", "4567"]
     assert "token" not in command
+
+
+@pytest.mark.parametrize("python_executable", [None, "/opt/simpler-rank-python"])
+def test_external_controller_rank_wrapper_starts_in_a_common_directory(python_executable):
+    topology = MpiDirectTopology.from_dict(_topology_dict(second_host="host-b"))
+    command = _build_command(
+        topology,
+        mpirun_path="mpiexec",
+        controller="",
+        launcher_family="mpich",
+        hostfile_path="/tmp/hosts",
+        manifest_json="encoded-manifest",
+        python_executable=python_executable,
+        startup_port=4567,
+        first_rank=1,
+    )
+    if python_executable is None:
+        assert "-wdir" not in command
+    else:
+        assert command[command.index("-wdir") + 1] == "/"
+        assert command[command.index("-np") + 2] == python_executable
 
 
 def test_startup_token_is_exported_without_appearing_in_launcher_args(monkeypatch):
@@ -571,6 +630,44 @@ def test_worker_waits_for_supervisor_cleanup_after_admitting_devices(admitted):
         assert 0 < timeout <= launch.topology.session_timeout_s
     else:
         assert timeout is None
+
+
+def test_standalone_worker_forwards_rank_python_to_supervisor(monkeypatch):
+    rank_python = "/opt/simpler-rank-python"
+    worker = Worker(level=3, controller_host="127.0.0.1", device_ids=[0], mpi_python_executable=rank_python)
+    launch = worker._owned_mpi_launch
+    assert launch is not None
+    launched = Mock()
+    monkeypatch.setattr(worker_launch_mod.subprocess, "Popen", launched)
+    try:
+        with launch._spawn():
+            argv = launched.call_args.args[0]
+            assert argv[0] == sys.executable
+            assert argv[-1] == rank_python
+    finally:
+        launch._proc = None
+        worker.close()
+
+
+def test_l2_submission_requests_pending_cancel_before_launch(monkeypatch):
+    import _task_interface  # noqa: PLC0415
+
+    worker = Worker(level=2, platform="a2a3sim", device_id=0)
+    flag = Mock()
+    calls = Mock()
+    calls.attach_mock(flag.request, "cancel")
+    lease = Mock(return_value=nullcontext())
+    monkeypatch.setattr(_task_interface, "_ChipRunCancelFlag", lambda: flag)
+    monkeypatch.setattr(worker, "_operation_lease", lease)
+    monkeypatch.setattr(worker, "_submit_locked", calls.submit)
+    try:
+        run, request_cancel = worker._submit_cancellable_l2("callable", None, None, cancel_requested=True)
+        assert run is calls.submit.return_value
+        assert request_cancel is flag.request
+        lease.assert_called_once_with("submit")
+        assert calls.mock_calls == [call.cancel(), call.submit("callable", None, None, peer_cancel=flag)]
+    finally:
+        worker.close()
 
 
 def test_worker_mpi_native_wait_has_a_deadline():
@@ -911,6 +1008,22 @@ def test_executor_preserves_fatal_loop_error_and_still_reports_close_result(monk
         runtime_mod._run_executor(None, None, topology, 1, topology.executors[0], worker, reporter)
     assert len(reporter.finish.call_args.args[0]) == 1
     assert "release failed" in reporter.finish.call_args.args[0][0]
+
+
+def test_executor_discards_late_peer_cancel_before_domain_cleanup(monkeypatch):
+    from simpler.remote_l3_protocol import ControlName, FrameHeader, FrameType, encode_frame  # noqa: PLC0415
+
+    topology = MpiDirectTopology.from_dict(_topology_dict())
+    channel = runtime_mod._ExecutorFrameSocket(None, None, topology.executors[0], 1, 1.0)
+    status = SimpleNamespace(Get_tag=lambda: runtime_mod.COMMAND_REQUEST_TAG)
+    task = encode_frame(FrameHeader(FrameType.TASK, 1, 0, 7), b"")
+    cancel = encode_frame(FrameHeader(FrameType.PEER_CANCEL, 1, 0, 7), b"")
+    control = encode_frame(FrameHeader(FrameType.CONTROL, 1, 0, 8), struct.pack("<III", ControlName.UNMAP_DOMAIN, 1, 0))
+    received = iter((task, cancel, control))
+    monkeypatch.setattr(runtime_mod, "_receive_frame", lambda *_args: (status, next(received)))
+
+    assert channel._receive_message() == task
+    assert channel._receive_message() == control
 
 
 @pytest.mark.parametrize("bad_identity", [False, True])

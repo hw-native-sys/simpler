@@ -2685,6 +2685,7 @@ std::vector<uint8_t> WorkerManager::control_remote_domain(
     case remote_l3::ControlName::COMM_INIT:
     case remote_l3::ControlName::ALLOC_DOMAIN:
     case remote_l3::ControlName::RELEASE_DOMAIN:
+    case remote_l3::ControlName::UNMAP_DOMAIN:
     case remote_l3::ControlName::COPY_TO_DOMAIN:
     case remote_l3::ControlName::COPY_FROM_DOMAIN:
         return wt->control_remote_domain(control_name, command_bytes, group_target);

@@ -105,7 +105,7 @@ from .remote_l3_protocol import (
     read_frame,
     send_frame,
 )
-from .task_interface import ChipCallable, TaskArgs, get_element_size
+from .task_interface import CallConfig, ChipCallable, TaskArgs, get_element_size
 from .worker import Worker, _level_capture_prefix, _NoBufferConsumerError
 
 sys.modules.setdefault("simpler.remote_l3_session", sys.modules[__name__])
@@ -593,6 +593,17 @@ def _import_wire_buffer(export_desc: Any, shm_name: str, base: int) -> Buffer:
     )
 
 
+def _resolve_task_scalars(args: RemoteTaskArgsWire, resolve_domain_context: Callable[[Any], int] | None) -> list[int]:
+    scalars = list(args.scalars)
+    for binding in args.domain_contexts:
+        if resolve_domain_context is None:
+            raise ValueError("domain context arguments require a target L2 resolver")
+        if binding.scalar_index >= len(scalars) or scalars[binding.scalar_index] != 0:
+            raise ValueError("domain context scalar is not an unbound placeholder")
+        scalars[binding.scalar_index] = resolve_domain_context(binding)
+    return scalars
+
+
 def _materialize_task_args(
     args: RemoteTaskArgsWire,
     buffers: dict[tuple[int, ...], _RemoteBufferEntry],
@@ -600,6 +611,7 @@ def _materialize_task_args(
     *,
     mint_inline_buffer: Callable[[int], Buffer],
     host_writebacks: list[Buffer] | None = None,
+    resolve_domain_context: Callable[[Any], int] | None = None,
 ) -> tuple[TaskArgs, list[Buffer]]:
     """The wire ``TaskArgs`` a remote TASK's orchestration function receives.
 
@@ -616,6 +628,7 @@ def _materialize_task_args(
     task_args = TaskArgs()
     inline_backings: list[Buffer] = []
     writeback_size = 0
+    scalars = _resolve_task_scalars(args, resolve_domain_context)
 
     try:
         for tensor, sidecar in zip(args.tensors, args.remote_desc):
@@ -653,7 +666,7 @@ def _materialize_task_args(
             backing.close()
         raise
 
-    for scalar in args.scalars:
+    for scalar in scalars:
         task_args.add_scalar(int(scalar))
     return task_args, inline_backings
 
@@ -719,6 +732,7 @@ def _run_command_loop(  # noqa: PLR0912, PLR0915
     task_completed: Callable[[], None] | None = None,
     *,
     cleanup_errors: list[BaseException] | None = None,
+    run_task: Callable[[Worker, CallableHandle, TaskArgs, CallConfig, int], None] | None = None,
 ) -> None:
     """Collect release errors separately when the caller supplies a cleanup ledger.
 
@@ -797,6 +811,7 @@ def _run_command_loop(  # noqa: PLR0912, PLR0915
     )
     send_frame(conn, FrameHeader(FrameType.HELLO, session_id, worker_id, 0), encode_hello(hello))
 
+    task_admission_closed = False
     try:
         while True:
             frame = read_frame(conn)
@@ -808,6 +823,11 @@ def _run_command_loop(  # noqa: PLR0912, PLR0915
             if header.frame_type == FrameType.CONTROL:
                 try:
                     control = decode_control(frame.payload)
+                    if task_admission_closed and control.control_name not in (
+                        ControlName.UNMAP_DOMAIN,
+                        ControlName.RELEASE_DOMAIN,
+                    ):
+                        raise RuntimeError("remote L2 accepts only global domain cleanup after a task failure")
                     if control.control_name == ControlName.PREPARE_REGISTER_CALLABLE:
                         digest, kind, registry, target = _prepare_register_callable(control.command_bytes, manifest)
                         if registry == RemoteRegistryTarget.REMOTE_TASK_DISPATCHER:
@@ -1246,7 +1266,7 @@ def _run_command_loop(  # noqa: PLR0912, PLR0915
                             revoke_domain_buffers(command.domain_id, command.generation)
                             inner_worker._release_global_domain_node(  # noqa: SLF001
                                 GlobalDomainReleaseCommand(command.domain_id, command.generation),
-                                suppress_errors=True,
+                                unmap_only=True,
                             )
                             _control_reply(
                                 conn,
@@ -1259,10 +1279,12 @@ def _run_command_loop(  # noqa: PLR0912, PLR0915
                             )
                         else:
                             raise ValueError("ALLOC_DOMAIN phase is not supported")
-                    elif control.control_name == ControlName.RELEASE_DOMAIN:
+                    elif control.control_name in (ControlName.UNMAP_DOMAIN, ControlName.RELEASE_DOMAIN):
                         command = decode_release_command(control.command_bytes)
                         revoke_domain_buffers(command.domain_id, command.generation)
-                        inner_worker._release_global_domain_node(command)  # noqa: SLF001
+                        inner_worker._release_global_domain_node(  # noqa: SLF001
+                            command, unmap_only=control.control_name == ControlName.UNMAP_DOMAIN
+                        )
                         _control_reply(
                             conn,
                             manifest,
@@ -1332,6 +1354,8 @@ def _run_command_loop(  # noqa: PLR0912, PLR0915
 
             terminate_endpoint = False
             try:
+                if task_admission_closed:
+                    raise RuntimeError("remote L2 task admission is closed after a task failure")
                 task = decode_task_payload(frame.payload)
                 orch_fn = (
                     inner_handles.get((CallableKind.CHIP_CALLABLE, task.callable_digest))
@@ -1347,12 +1371,18 @@ def _run_command_loop(  # noqa: PLR0912, PLR0915
                     worker_id,
                     mint_inline_buffer=mint_session_buffer,
                     host_writebacks=host_writebacks if inner_worker.level == 2 else None,
+                    resolve_domain_context=lambda binding: inner_worker._resolve_domain_context_scalar(  # noqa: SLF001
+                        binding, worker_id
+                    ),
                 )
                 retain_inline_backings = False
                 try:
                     task.config.output_prefix = _level_capture_prefix(task.config.output_prefix, inner_worker)
                     terminate_endpoint = inner_worker.level == 2
-                    inner_worker.run(orch_fn, task_args, task.config)
+                    if run_task is not None and isinstance(orch_fn, CallableHandle):
+                        run_task(inner_worker, orch_fn, task_args, task.config, header.sequence)
+                    else:
+                        inner_worker.run(orch_fn, task_args, task.config)
                     # Hook-owned invocation state can outlive the Python graph
                     # callback. Retire it only after Worker.run drains the DAG;
                     # a failed/uncertain run retains it until worker shutdown.
@@ -1364,7 +1394,13 @@ def _run_command_loop(  # noqa: PLR0912, PLR0915
                 except BaseException:
                     if terminate_endpoint:
                         retain_inline_backings = True
-                        inner_worker._close_framework()  # noqa: SLF001
+                        if inner_worker._global_node_domains:  # noqa: SLF001
+                            # Leave the command loop available for coordinated
+                            # unmap and release while refusing further tasks.
+                            task_admission_closed = True
+                            terminate_endpoint = False
+                        else:
+                            inner_worker._close_framework()  # noqa: SLF001
                     raise
                 finally:
                     if not retain_inline_backings:

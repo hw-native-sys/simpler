@@ -1385,9 +1385,9 @@ TEST(RemoteEndpoint, TransferRequestReachesTheV4GateBeforeAnyFrameIsSent) {
         if (transfer == TensorTransfer::NONE) {
             try {
                 endpoint.submit_progress(&ring, dispatch);
-                ADD_FAILURE() << "v4 must not erase an explicit HOST/NONE request";
+                ADD_FAILURE() << "remote encoding must not erase an explicit HOST/NONE request";
             } catch (const std::runtime_error &error) {
-                EXPECT_NE(std::string(error.what()).find("protocol version 4"), std::string::npos);
+                EXPECT_NE(std::string(error.what()).find("remote protocol"), std::string::npos);
             }
             EXPECT_TRUE(transport->last_frame.empty());
         } else {

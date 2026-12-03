@@ -23,10 +23,8 @@
 
 namespace remote_l3 {
 
-// 4: `BufferDescriptor.nbytes` is the whole backing extent and a `Tensor` may carry a non-zero
-// `byte_offset`. Version 3 interprets those fields differently even though the wire layout is
-// identical, so the frame header rejects a peer that would decode the wrong semantics.
-static constexpr uint32_t PROTOCOL_VERSION = 4;
+// Tasks carry explicit domain identities for target-side context scalar binding.
+static constexpr uint32_t PROTOCOL_VERSION = 5;
 inline constexpr size_t FRAME_HEADER_BYTES = 40;
 static constexpr uint32_t MAX_FRAME_PAYLOAD_BYTES = 16U * 1024U * 1024U;
 static constexpr uint32_t MAX_STRING_BYTES = 1024U;
@@ -59,6 +57,7 @@ enum class FrameType : uint32_t {
     COMPLETION = 5,
     HEALTH = 6,
     SHUTDOWN = 7,
+    PEER_CANCEL = 11,
 };
 
 enum class ControlName : uint32_t {
@@ -79,6 +78,7 @@ enum class ControlName : uint32_t {
     RELEASE_DOMAIN = 15,
     COPY_TO_DOMAIN = 16,
     COPY_FROM_DOMAIN = 17,
+    UNMAP_DOMAIN = 31,
 };
 
 enum class ReadyState : uint32_t {
@@ -125,12 +125,13 @@ struct HelloPayload {
 
 struct RemoteTaskArgsWire {
     std::vector<Tensor> tensors;
-    // Host-side requests are checked before v4 encoding. Empty means legacy location defaults;
+    // Host-side requests are checked before encoding. Empty means location defaults;
     // this vector adds no bytes to the protocol, which cannot represent other requests.
     std::vector<TensorTransfer> transfers;
     std::vector<RemoteTensorSidecar> remote_desc;
     std::vector<uint64_t> scalars;
     std::vector<uint8_t> inline_payload;
+    std::vector<DomainContextBinding> domain_contexts;
 };
 
 struct TaskPayloadWire {

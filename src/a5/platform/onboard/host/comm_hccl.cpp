@@ -3068,6 +3068,11 @@ extern "C" int comm_global_domain_release(uint64_t) {
     return -1;
 }
 
+extern "C" int comm_global_domain_unmap(uint64_t) {
+    LOG_ERROR("[comm] Global CommDomain is not supported by the a5 backend");
+    return -1;
+}
+
 extern "C" int comm_destroy(CommHandle h) try {
     if (!h) return -1;
 

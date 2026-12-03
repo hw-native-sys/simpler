@@ -709,9 +709,10 @@ private:
     // TASK_TIMING_SLOT_NONE leaves it untagged.
     int32_t task_timing_slot_{TASK_TIMING_SLOT_NONE};
 
-#if SIMPLER_DFX
+    // These argument objects cross orchestration/runtime SO boundaries, whose
+    // DFX settings may differ. Keep following fields and derived scalar origins
+    // at the same offsets; only diagnostic operations are conditional.
     DumpArgSelection dump_arg_selection_;
-#endif
 
     // Caller-owned dependency array; lifetime must extend through submit.
     const TaskId *explicit_deps_{nullptr};

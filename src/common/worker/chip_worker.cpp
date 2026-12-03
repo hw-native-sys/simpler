@@ -527,6 +527,7 @@ void ChipWorker::init(
         comm_global_domain_prepare_fn_ = module->required<CommGlobalDomainPrepareFn>("comm_global_domain_prepare");
         comm_global_domain_import_fn_ = module->required<CommGlobalDomainImportFn>("comm_global_domain_import");
         comm_global_domain_release_fn_ = module->required<CommGlobalDomainReleaseFn>("comm_global_domain_release");
+        comm_global_domain_unmap_fn_ = module->required<CommGlobalDomainReleaseFn>("comm_global_domain_unmap");
         comm_barrier_fn_ = module->required<CommBarrierFn>("comm_barrier");
         comm_destroy_fn_ = module->required<CommDestroyFn>("comm_destroy");
         kernel_supported_fn = module->required<KernelSupportedFn>("simpler_kernel_mode_supported");
@@ -942,15 +943,14 @@ void ChipWorker::finalize() {
         // Live SDK receive threads can still use that context after a failed run.
         retain_unconfirmed_comm_cleanup();
     }
+    if (!global_domain_ids_.empty()) {
+        throw std::runtime_error(
+            "ChipWorker::finalize: global domains require coordinated peer unmap and owner release"
+        );
+    }
     require_comm_cleanup_confirmed();
     if (!comm_reclamation_unconfirmed_) {
         // Release windows while the host runtime and device context are alive.
-        if (comm_global_domain_release_fn_ != nullptr) {
-            for (uint64_t domain_id : global_domain_ids_) {
-                comm_global_domain_release_fn_(domain_id);
-            }
-        }
-        global_domain_ids_.clear();
         clear_comm_sessions();
     }
 
@@ -1105,6 +1105,7 @@ void ChipWorker::clear_runtime_binding(bool release_device_reservation) {
     comm_global_domain_prepare_fn_ = nullptr;
     comm_global_domain_import_fn_ = nullptr;
     comm_global_domain_release_fn_ = nullptr;
+    comm_global_domain_unmap_fn_ = nullptr;
     comm_barrier_fn_ = nullptr;
     comm_destroy_fn_ = nullptr;
     set_retain_runs_fn_ = nullptr;
@@ -1558,12 +1559,13 @@ ChipRun ChipWorker::submit_chip_run(
 
 ChipRun ChipWorker::submit_chip_run(
     int32_t callable_id, const ChipStorageTaskArgs &args, const CallConfig &config, volatile int32_t *accepted_state,
-    int32_t accepted_value, void *caller_stream, ChipRun *prepared_out, bool framework_owned
+    int32_t accepted_value, void *caller_stream, ChipRun *prepared_out, bool framework_owned,
+    std::shared_ptr<ChipRunCancelFlag> peer_cancel
 ) {
     if (run_lane_ == nullptr) throw std::runtime_error("ChipWorker run lane is not initialized");
     return run_lane_->submit(
         callable_id, args, config, accepted_state, accepted_value, caller_stream, prepared_out,
-        framework_owned ? ChipRunOwner::FrameworkObserver : ChipRunOwner::Lane
+        framework_owned ? ChipRunOwner::FrameworkObserver : ChipRunOwner::Lane, std::move(peer_cancel)
     );
 }
 
@@ -3510,7 +3512,7 @@ std::tuple<std::vector<uint8_t>, uint64_t, size_t> ChipWorker::comm_global_domai
     if (comm_global_domain_prepare_fn_ == nullptr) {
         throw std::runtime_error("comm_global_domain_prepare is not supported by this runtime");
     }
-    auto [tracked, inserted] = global_domain_ids_.insert(domain_id);
+    const bool inserted = global_domain_ids_.insert(domain_id).second;
     if (!inserted) {
         throw std::runtime_error("comm_global_domain_prepare received a duplicate domain_id");
     }
@@ -3520,12 +3522,11 @@ std::tuple<std::vector<uint8_t>, uint64_t, size_t> ChipWorker::comm_global_domai
         domain_id, domain_rank, rank_count, window_size, profile, &descriptor, &local_window_base
     );
     if (rc != 0) {
-        global_domain_ids_.erase(tracked);
         throw std::runtime_error("comm_global_domain_prepare failed with code " + std::to_string(rc));
     }
     if (local_window_base == 0 || descriptor.mapping_size == 0) {
-        comm_global_domain_release_fn_(domain_id);
-        global_domain_ids_.erase(domain_id);
+        comm_global_domain_unmap(domain_id);
+        comm_global_domain_release(domain_id);
         throw std::runtime_error("comm_global_domain_prepare returned an invalid window");
     }
     const auto *begin = reinterpret_cast<const uint8_t *>(&descriptor);
@@ -3535,6 +3536,8 @@ std::tuple<std::vector<uint8_t>, uint64_t, size_t> ChipWorker::comm_global_domai
 
 uint64_t ChipWorker::comm_global_domain_import(uint64_t domain_id, const std::vector<uint8_t> &descriptors) {
     require_comm_cleanup_confirmed();
+    if (unmapped_global_domain_ids_.count(domain_id) != 0)
+        throw std::runtime_error("cannot import a closing Global CommDomain");
     if (comm_global_domain_import_fn_ == nullptr) {
         throw std::runtime_error("comm_global_domain_import is not supported by this runtime");
     }
@@ -3557,6 +3560,8 @@ uint64_t ChipWorker::comm_global_domain_import(uint64_t domain_id, const std::ve
 
 void ChipWorker::comm_global_domain_release(uint64_t domain_id) {
     require_comm_reclamation_safe();
+    if (global_domain_ids_.count(domain_id) != 0 && unmapped_global_domain_ids_.count(domain_id) == 0)
+        throw std::runtime_error("Global CommDomain owner release requires peer unmap confirmation");
     if (comm_global_domain_release_fn_ == nullptr) {
         throw std::runtime_error("comm_global_domain_release is not supported by this runtime");
     }
@@ -3565,6 +3570,16 @@ void ChipWorker::comm_global_domain_release(uint64_t domain_id) {
         throw std::runtime_error("comm_global_domain_release failed with code " + std::to_string(rc));
     }
     global_domain_ids_.erase(domain_id);
+    unmapped_global_domain_ids_.erase(domain_id);
+}
+
+void ChipWorker::comm_global_domain_unmap(uint64_t domain_id) {
+    require_comm_reclamation_safe();
+    if (comm_global_domain_unmap_fn_ == nullptr)
+        throw std::runtime_error("comm_global_domain_unmap is not supported by this runtime");
+    const int rc = comm_global_domain_unmap_fn_(domain_id);
+    if (rc != 0) throw std::runtime_error("comm_global_domain_unmap failed with code " + std::to_string(rc));
+    if (global_domain_ids_.count(domain_id) != 0) unmapped_global_domain_ids_.insert(domain_id);
 }
 
 void ChipWorker::comm_barrier(uint64_t comm_handle) {

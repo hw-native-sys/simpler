@@ -1069,6 +1069,13 @@ int32_t SchedulerContext::run_resolution_thread(Runtime *runtime, int32_t thread
         int32_t published_task_count = 0;
         if (check_exit_conditions(thread_idx, header, runtime, published_task_count) == LoopAction::BREAK_LOOP) break;
 
+        const int32_t intake_progress = has_pending_intake(thread_idx) ? intake_tasks(thread_idx) : 0;
+        if (intake_progress < 0) {
+            stop_failed_scheduler(runtime);
+            break;
+        }
+        if (intake_progress > 0) last_progress_ts = get_sys_cnt_aicpu();
+
         int32_t resolved_this_pass = 0;
         bool resolved_any = false;
 #if SIMPLER_DFX
@@ -1445,6 +1452,13 @@ int32_t SchedulerContext::resolve_and_dispatch(Runtime *runtime, int32_t thread_
             }
         }
 #endif
+
+        const int32_t intake_progress = has_pending_intake(thread_idx) ? intake_tasks(thread_idx) : 0;
+        if (intake_progress < 0) {
+            stop_failed_scheduler(runtime);
+            break;
+        }
+        made_progress = intake_progress > 0 || made_progress;
 
         bool try_pushed = false;
 
