@@ -183,8 +183,8 @@ class DelegatedAllocateRequest:
     counter_backend_kind: BackendKind = BackendKind.VMM_SHAREABLE
     payload_consumer_adapter_kind: AdapterKind = AdapterKind.OWNER_DELEGATED_COPY
     payload_consumer_adapter_profile: AdapterProfile = AdapterProfile.HOST_VMM_COPY
-    counter_consumer_adapter_kind: AdapterKind = AdapterKind.OWNER_DELEGATED_COPY
-    counter_consumer_adapter_profile: AdapterProfile = AdapterProfile.HOST_VMM_COPY
+    counter_consumer_adapter_kind: AdapterKind = AdapterKind.DIRECT_MAP
+    counter_consumer_adapter_profile: AdapterProfile = AdapterProfile.HOST_SVM_MAP
 
     @property
     def spec(self) -> RegionAllocationSpec:
@@ -785,20 +785,20 @@ def _require_first_shape_fields(request: DelegatedAllocateRequest) -> None:
             RegionControlErrorKind.INVALID_FIELD_VALUE,
             "PAYLOAD consumer_adapter_kind must be OWNER_DELEGATED_COPY",
         )
-    if request.counter_consumer_adapter_kind is not AdapterKind.OWNER_DELEGATED_COPY:
+    if request.counter_consumer_adapter_kind is not AdapterKind.DIRECT_MAP:
         raise RegionControlError(
             RegionControlErrorKind.INVALID_FIELD_VALUE,
-            "COUNTER consumer_adapter_kind must be OWNER_DELEGATED_COPY",
+            "COUNTER consumer_adapter_kind must be DIRECT_MAP",
         )
     if request.payload_consumer_adapter_profile is not AdapterProfile.HOST_VMM_COPY:
         raise RegionControlError(
             RegionControlErrorKind.INVALID_FIELD_VALUE,
             "PAYLOAD consumer_adapter_profile must be HOST_VMM_COPY",
         )
-    if request.counter_consumer_adapter_profile is not AdapterProfile.HOST_VMM_COPY:
+    if request.counter_consumer_adapter_profile is not AdapterProfile.HOST_SVM_MAP:
         raise RegionControlError(
             RegionControlErrorKind.INVALID_FIELD_VALUE,
-            "COUNTER consumer_adapter_profile must be HOST_VMM_COPY",
+            "COUNTER consumer_adapter_profile must be HOST_SVM_MAP",
         )
 
 
