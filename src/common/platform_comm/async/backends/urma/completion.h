@@ -109,4 +109,17 @@ inline __aicore__ CompletionPollResult poll(const CompletionToken &token, Io &io
     return poll_ready();
 }
 
+struct Backend {
+    static constexpr CompletionType kType = CompletionType::URMA_EVENT_HANDLE;
+
+    template <typename Io, typename Env>
+    static __aicore__ CompletionPollResult poll(const CompletionToken &token, Io &io, Env &env) {
+        (void)env;
+        return urma::poll(token, io);
+    }
+
+    template <typename Env>
+    static __aicore__ void retire(const CompletionToken &, Env &) {}
+};
+
 }  // namespace simpler::comm::async::urma

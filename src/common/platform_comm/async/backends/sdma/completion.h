@@ -113,4 +113,17 @@ inline __aicore__ SubmitResult commit_event_records(
     return {SubmitState::ACCEPTED, SIMPLER_ERROR_NONE, 1, registered};
 }
 
+struct Backend {
+    static constexpr CompletionType kType = CompletionType::SDMA_EVENT_RECORD;
+
+    template <typename Io, typename Env>
+    static __aicore__ CompletionPollResult poll(const CompletionToken &token, Io &io, Env &env) {
+        (void)env;
+        return sdma::poll(token, io);
+    }
+
+    template <typename Env>
+    static __aicore__ void retire(const CompletionToken &, Env &) {}
+};
+
 }  // namespace simpler::comm::async::sdma

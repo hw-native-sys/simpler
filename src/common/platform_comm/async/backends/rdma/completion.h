@@ -134,4 +134,17 @@ poll(const CompletionToken &token, Io &io, OnCqeError on_cqe_error = OnCqeError{
     return has_reached(next_tail, target_head) ? poll_ready() : poll_pending();
 }
 
+struct Backend {
+    static constexpr CompletionType kType = CompletionType::RDMA_EVENT_HANDLE;
+
+    // Env must provide on_cqe_error(token, cqe, tail, cq_depth).
+    template <typename Io, typename Env>
+    static __aicore__ CompletionPollResult poll(const CompletionToken &token, Io &io, Env &env) {
+        return rdma::poll(token, io, env.on_cqe_error);
+    }
+
+    template <typename Env>
+    static __aicore__ void retire(const CompletionToken &, Env &) {}
+};
+
 }  // namespace simpler::comm::async::rdma
