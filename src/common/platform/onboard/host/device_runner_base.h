@@ -485,6 +485,7 @@ public:
     int free_tensor(void *dev_ptr);
     int copy_to_device(void *dev_ptr, const void *host_ptr, std::size_t bytes);
     void configure_arena_initialization(uint32_t slot, bool enabled);
+    int revalidate_reused_arena(uint32_t slot);
     void invalidate_arena_initialization() { prebuilt_runtime_arena_cache_.forget_initialization(); }
     int stage_launch_metadata(
         uint32_t pipeline_slot, const HostMetadataRegion *regions, size_t count,

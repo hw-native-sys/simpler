@@ -13,6 +13,8 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstdio>
+#include <cstring>
+#include <functional>
 #include <new>
 #include <limits>
 #include <array>
@@ -23,6 +25,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 #include "aicpu/scope_stats_collector_aicpu.h"
 #include "aicpu/chip_swimlane_collector_aicpu.h"
 #include "aicpu/device_run_result_base_aicpu.h"
@@ -5924,23 +5927,204 @@ void cache_arena_region(Runner &runner, void *target, const void *source, size_t
 }
 }  // namespace
 
+namespace {
+size_t arena_upload_count(const void *target) {
+    return std::count_if(control().uploads.begin(), control().uploads.end(), [target](const auto &upload) {
+        return upload.first == target;
+    });
+}
+
+class ArenaRefreshRunner : public FencedCompletionRunner {
+public:
+    ArenaRefreshRunner() :
+        FencedCompletionRunner(false) {}
+
+    std::function<void()> at_submission;
+
+    LaunchTransactionResult launch_execution_impl(PreparedExecution &prepared, LaunchPermit permit) override {
+        if (at_submission) at_submission();
+        return FencedCompletionRunner::launch_execution_impl(prepared, std::move(permit));
+    }
+};
+}  // namespace
+
 TEST_F(NativeAdmissionTest, ProgramPreparationInitializesArenaWithoutManualOptIn) {
+    if (primary_entry_points() != nullptr) GTEST_SKIP() << "requires TMR device orchestration";
     Runner runner;
     ASSERT_EQ(runner.execution_mode_latch().latch(SIMPLER_MODE_PROGRAM), 0);
-    std::array<uint8_t, 64> source{}, target{};
-    source.fill(19);
-    for (uint64_t epoch = 1; epoch <= 2; ++epoch) {
-        Attempt attempt(runner, 0, epoch);
-        ASSERT_EQ(attempt.prepare(), 0);
-        cache_arena_region(runner, target.data(), source.data(), source.size());
-        const auto image = cached_arena_region(runner);
-        ASSERT_EQ(runner.stage_launch_metadata(0, &image, 1, nullptr), 0);
-        EXPECT_EQ(target, source);
-        EXPECT_EQ(runner.result_storage().args.staged_launch_metadata.size(), 0u);
-        ASSERT_EQ(simpler_finalize_run(&runner, attempt.storage), 0);
-        target.fill(0);
-    }
+    Attempt first(runner, 0, 1);
+    ASSERT_EQ(first.prepare(), 0);
+    const void *arena = runner.acquire_pooled_runtime_arena(0);
+    ASSERT_NE(arena, nullptr);
+    ASSERT_EQ(arena_upload_count(arena), 1u);
+    ASSERT_EQ(runner.result_storage().args.staged_launch_metadata.size(), 0u);
+    ASSERT_EQ(simpler_finalize_run(&runner, first.storage), 0);
+
+    Attempt second(runner, 0, 2);
+    ASSERT_EQ(second.prepare(), 0);
+    EXPECT_EQ(runner.acquire_pooled_runtime_arena(0), arena);
+    EXPECT_EQ(arena_upload_count(arena), 1u);
+    EXPECT_EQ(runner.result_storage().args.staged_launch_metadata.size(), 0u);
+    ASSERT_EQ(simpler_finalize_run(&runner, second.storage), 0);
 }
+
+TEST_F(NativeAdmissionTest, RetiredProgramRunWithLateSuccessKeepsArenaReuse) {
+    if (primary_entry_points() != nullptr) GTEST_SKIP() << "requires TMR device orchestration";
+    FencedCompletionRunner runner(false);
+    ASSERT_EQ(runner.execution_mode_latch().latch(SIMPLER_MODE_PROGRAM), 0);
+    Attempt first(runner, 0, 1);
+    ASSERT_EQ(first.prepare(), 0);
+    const void *arena = runner.acquire_pooled_runtime_arena(0);
+    ASSERT_NE(arena, nullptr);
+    ASSERT_EQ(arena_upload_count(arena), 1u);
+    ASSERT_EQ(simpler_launch_run(&runner, first.storage), 0);
+    ASSERT_EQ(simpler_poll_run(&runner, first.storage), SIMPLER_NATIVE_RUN_POLL_COMPLETE);
+    ASSERT_EQ(runner.native_run_claim_count(), 0u);
+
+    Attempt second(runner, 0, 2);
+    ASSERT_EQ(second.prepare(), 0);
+    ASSERT_EQ(runner.acquire_pooled_runtime_arena(0), arena);
+    EXPECT_EQ(arena_upload_count(arena), 1u);
+    ASSERT_EQ(simpler_finalize_run(&runner, first.storage), 0);
+    ASSERT_EQ(simpler_launch_run(&runner, second.storage), 0);
+    EXPECT_EQ(arena_upload_count(arena), 1u);
+    ASSERT_EQ(simpler_finalize_run(&runner, second.storage), 0);
+}
+
+TEST_F(NativeAdmissionTest, RetiredProgramRunWithLateErrorReinitializesAlreadyPreparedSuccessor) {
+    if (primary_entry_points() != nullptr) GTEST_SKIP() << "requires TMR device orchestration";
+    ArenaRefreshRunner runner;
+    ASSERT_EQ(runner.execution_mode_latch().latch(SIMPLER_MODE_PROGRAM), 0);
+    Attempt first(runner, 0, 1);
+    ASSERT_EQ(first.prepare(), 0);
+    void *arena = runner.acquire_pooled_runtime_arena(0);
+    ASSERT_NE(arena, nullptr);
+    ASSERT_EQ(arena_upload_count(arena), 1u);
+    const auto image_bytes = runner.bank_region_size(0, 2);
+    ASSERT_GT(image_bytes, 0u);
+    std::vector<uint8_t> initial_image(image_bytes);
+    std::memcpy(initial_image.data(), arena, image_bytes);
+    ASSERT_EQ(simpler_launch_run(&runner, first.storage), 0);
+    ASSERT_EQ(simpler_poll_run(&runner, first.storage), SIMPLER_NATIVE_RUN_POLL_COMPLETE);
+    ASSERT_EQ(runner.native_run_claim_count(), 0u);
+
+    Attempt second(runner, 0, 2);
+    ASSERT_EQ(second.prepare(), 0);
+    ASSERT_EQ(runner.acquire_pooled_runtime_arena(0), arena);
+    EXPECT_EQ(arena_upload_count(arena), 1u);
+    control().stream_sync_rc = -735;
+    EXPECT_EQ(simpler_wait_run(&runner, first.storage), -735);
+    control().stream_sync_rc = 0;
+    ASSERT_TRUE(runner.accepts_new_run());
+    std::memset(arena, 0xA5, image_bytes);
+    ASSERT_NE(std::memcmp(arena, initial_image.data(), image_bytes), 0);
+    bool image_checked = false;
+    runner.at_submission = [&] {
+        EXPECT_EQ(std::memcmp(arena, initial_image.data(), image_bytes), 0)
+            << "the complete arena image must be restored before submission";
+        image_checked = true;
+    };
+    ASSERT_EQ(simpler_launch_run(&runner, second.storage), 0);
+    EXPECT_TRUE(image_checked);
+    EXPECT_EQ(arena_upload_count(arena), 2u) << "a revoked initialization must be refreshed before launch";
+    EXPECT_EQ(simpler_finalize_run(&runner, first.storage), -735);
+    ASSERT_EQ(simpler_wait_run(&runner, second.storage), 0);
+    ASSERT_EQ(simpler_finalize_run(&runner, second.storage), 0);
+
+    Attempt third(runner, 0, 3);
+    ASSERT_EQ(third.prepare(), 0);
+    EXPECT_EQ(runner.acquire_pooled_runtime_arena(0), arena);
+    EXPECT_EQ(arena_upload_count(arena), 3u);
+    ASSERT_EQ(simpler_finalize_run(&runner, third.storage), 0);
+    Attempt fourth(runner, 0, 4);
+    ASSERT_EQ(fourth.prepare(), 0);
+    EXPECT_EQ(runner.acquire_pooled_runtime_arena(0), arena);
+    EXPECT_EQ(arena_upload_count(arena), 3u);
+    ASSERT_EQ(simpler_finalize_run(&runner, fourth.storage), 0);
+}
+
+namespace {
+enum class ArenaCacheReplacement { None, DifferentSize, SameSize };
+
+struct ArenaLaunchRefusal {
+    int rc;
+    const char *name;
+    ArenaCacheReplacement replacement{ArenaCacheReplacement::None};
+};
+
+class ArenaLaunchRefusalTest : public NativeAdmissionTest,
+                               public ::testing::WithParamInterface<ArenaLaunchRefusal> {};
+}  // namespace
+
+TEST_P(ArenaLaunchRefusalTest, RefusesBeforeSubmissionAndAllowsFreshPrepare) {
+    if (primary_entry_points() != nullptr) GTEST_SKIP() << "requires TMR device orchestration";
+    ArenaRefreshRunner runner;
+    const int expected_error = GetParam().rc;
+    ASSERT_EQ(runner.execution_mode_latch().latch(SIMPLER_MODE_PROGRAM), 0);
+    Attempt first(runner, 0, 1);
+    ASSERT_EQ(first.prepare(), 0);
+    void *arena = runner.acquire_pooled_runtime_arena(0);
+    ASSERT_NE(arena, nullptr);
+    ASSERT_EQ(simpler_launch_run(&runner, first.storage), 0);
+    ASSERT_EQ(simpler_poll_run(&runner, first.storage), SIMPLER_NATIVE_RUN_POLL_COMPLETE);
+    Attempt second(runner, 0, 2);
+    ASSERT_EQ(second.prepare(), 0);
+    ASSERT_EQ(runner.acquire_pooled_runtime_arena(0), arena);
+    ASSERT_EQ(arena_upload_count(arena), 1u);
+    control().stream_sync_rc = -735;
+    EXPECT_EQ(simpler_wait_run(&runner, first.storage), -735);
+    control().stream_sync_rc = 0;
+    ASSERT_EQ(simpler_finalize_run(&runner, first.storage), -735);
+    const auto image_bytes = runner.bank_region_size(0, 2);
+    ASSERT_GT(image_bytes, 1u);
+    const auto replacement = GetParam().replacement;
+    const bool replaced = replacement != ArenaCacheReplacement::None;
+    if (replaced) {
+        const auto replacement_bytes = replacement == ArenaCacheReplacement::SameSize ? image_bytes : image_bytes - 1;
+        const std::vector<uint8_t> other_image(replacement_bytes, 0xA5);
+        // Replace the cache entry while keeping the target address unchanged.
+        cache_arena_region(runner, arena, other_image.data(), other_image.size());
+    } else {
+        control().copy_rc = expected_error;
+        control().copy_error_bytes = image_bytes;
+    }
+    runner.at_submission = [] {
+        ADD_FAILURE() << "launch refusal must precede user submission";
+    };
+    EXPECT_EQ(simpler_launch_run(&runner, second.storage), expected_error);
+    control().copy_rc = 0;
+    control().copy_error_bytes = 0;
+    EXPECT_EQ(arena_upload_count(arena), replaced ? 1u : 2u);
+    const auto *state = static_cast<const NativeRunContext<DeviceRunnerBase> *>(second.storage);
+    EXPECT_TRUE(state->launch_not_started_proven);
+    EXPECT_EQ(state->active_execution, nullptr);
+    EXPECT_EQ(simpler_wait_run(&runner, second.storage), expected_error);
+    EXPECT_EQ(simpler_finalize_run(&runner, second.storage), 0);
+    EXPECT_TRUE(second.consume_release());
+    const auto uploads = arena_upload_count(arena);
+    Attempt third(runner, 0, 3);
+    ASSERT_EQ(third.prepare(), 0);
+    EXPECT_EQ(runner.acquire_pooled_runtime_arena(0), arena);
+    EXPECT_EQ(arena_upload_count(arena), uploads + 1);
+    runner.at_submission = {};
+    ASSERT_EQ(simpler_launch_run(&runner, third.storage), 0);
+    ASSERT_EQ(simpler_finalize_run(&runner, third.storage), 0);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    ReusedProgramArena, ArenaLaunchRefusalTest,
+    ::testing::Values(
+        ArenaLaunchRefusal{-42, "CopyError"},
+        ArenaLaunchRefusal{ACL_ERROR_RT_CAPTURE_MODE_NOT_SUPPORT, "CaptureRefusal"},
+        ArenaLaunchRefusal{
+            PTO_RUNTIME_ERR_INVALID_STATE, "CacheIdentityMismatch", ArenaCacheReplacement::DifferentSize
+        },
+        ArenaLaunchRefusal{PTO_RUNTIME_ERR_INVALID_STATE, "SameSizeReplacement", ArenaCacheReplacement::SameSize}
+    ),
+    [](const ::testing::TestParamInfo<ArenaLaunchRefusal> &info) {
+        return info.param.name;
+    }
+);
 
 TEST_F(NativeAdmissionTest, ArenaInitializationIsReusableBeforeAnyUserExecution) {
     Runner runner;
@@ -6083,6 +6267,14 @@ TEST_F(NativeAdmissionTest, JoinedA3TmrPrepareKeepsInitializedArenaResident) {
     EXPECT_EQ(target.front(), 31);
     EXPECT_EQ(runner.result_storage(1).args.staged_launch_metadata.size(), 0u);
     runner.invalidate_arena_initialization();
+    const NativeRunIdentity successor_identity{91, 91, 91, 1};
+    const NativeRunJoin join{&owner, identity};
+    LaunchPermit successor_permit;
+    ASSERT_TRUE(runner.try_acquire_native_run(&successor, successor_identity, &successor_permit, &join));
+    EXPECT_EQ(runner.revalidate_reused_arena(1), 0);
+    EXPECT_EQ(control().uploads.size(), uploads);
+    runner.release_native_run(&successor);
+
     ASSERT_EQ(runner.stage_launch_metadata(1, &image, 1, nullptr), 0);
     EXPECT_EQ(runner.result_storage(1).args.staged_launch_metadata.size(), source.size());
     EXPECT_EQ(control().uploads.size(), uploads);
