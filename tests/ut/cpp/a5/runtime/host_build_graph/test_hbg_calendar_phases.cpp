@@ -62,6 +62,26 @@ TEST(CalendarPhases, TimingTagsDoNotSelectPeerWaits) {
     }
 }
 
+TEST(CalendarPhases, OmitsBindingsForInputsAlreadyObservedOnTheLane) {
+    const std::vector<std::vector<int32_t>> fanins{{}, {0}, {0}};
+    const auto tasks = cube_tasks(fanins);
+    std::vector<CalendarPhase> phases;
+    ASSERT_TRUE(plan_calendar_phases(tasks, {}, &phases));
+    auto plan = std::make_shared<CalendarPlan>();
+    ASSERT_TRUE(build_static_calendar(phases[0].tasks, 1, {}, plan.get()));
+    RangeCalendarImage image;
+    ASSERT_TRUE(build_range_calendar({{&phases[0], plan, false}}, {}, tasks.size(), 1, &image, nullptr, false));
+    const auto header = image.load<CalendarRangeHeader>(0);
+    const auto range = image.load<CalendarRange>(header.range_offset);
+    ASSERT_EQ(range.row_count, 3U);
+    const auto first = image.load<CalendarExecutionRow>(range.rows_offset + sizeof(CalendarExecutionRow));
+    const auto later = image.load<CalendarExecutionRow>(range.rows_offset + 2 * sizeof(CalendarExecutionRow));
+    ASSERT_EQ(first.wait_count, 1U);
+    ASSERT_EQ(later.wait_count, 0U);
+    EXPECT_NE(image.load<CalendarDispatch>(range.binding_offset + first.dispatch_offset).waits_offset, 0U);
+    EXPECT_EQ(image.load<CalendarDispatch>(range.binding_offset + later.dispatch_offset).waits_offset, 0U);
+}
+
 TEST(CalendarPhases, PeerDiamondPreservesBothOriginalJoinWaits) {
     const std::vector<std::vector<int32_t>> fanins{{}, {0}, {0}, {1, 2}};
     auto tasks = cube_tasks(fanins);
@@ -883,6 +903,34 @@ TEST(CalendarPhases, SharesAivInputsWithAClusterSibling) {
     ASSERT_TRUE(plan_layout(4, 8, &layout, 1, 0, {}, 0, 0, image.uses_cluster_input_share));
     EXPECT_TRUE(layout.requires_mix_init);
     EXPECT_EQ(layout.mix_task_count, 0U);
+
+    struct Tables {
+        PercounterControl control{};
+        std::array<PercounterCounter, 4> counters{};
+    } tables;
+    layout.control_offset = offsetof(Tables, control);
+    layout.counters_offset = offsetof(Tables, counters);
+    std::vector<uint64_t> notifications(header.notify_slots_count);
+    for (size_t i = 0; i < notifications.size(); ++i)
+        notifications[i] = 0x1000 + i * 32;
+    ASSERT_TRUE(bind_range_calendar(image, 0, layout, &tables, notifications));
+
+    const std::array producer_ids{phases[0].task_ids[0], later.task_ids[0]};
+    for (uint32_t phase = 0; phase < producer_ids.size(); ++phase) {
+        SCOPED_TRACE(phase);
+        const uint32_t binding_offset = aiv_range(2, phase).binding_offset;
+        const auto dispatch = image.load<CalendarDispatch>(binding_offset + follower.dispatch_offset);
+        ASSERT_NE(dispatch.waits_offset, 0U);
+        const auto wait = image.load<CalendarWait>(binding_offset + dispatch.waits_offset);
+        const uint32_t producer_id = producer_ids[phase];
+        const auto &producer = tables.counters[producer_id];
+        ASSERT_NE(producer.completion_notify_address, 0U);
+        ASSERT_NE(producer.calendar_defer_bit, 0U);
+        EXPECT_EQ(wait.read_cmd, producer.completion_notify_address | CALENDAR_WAIT_DEFER);
+        EXPECT_EQ(wait.target & CALENDAR_COUNT_MASK, producer.completion_notify_target);
+        EXPECT_EQ(static_cast<uint8_t>(wait.target >> 24), __builtin_ctz(producer.calendar_defer_bit));
+        EXPECT_EQ(wait.target >> 32, producer_id);
+    }
 }
 
 TEST(CalendarPhases, SharesOnlyOrdinarySummaryFollowers) {

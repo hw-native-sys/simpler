@@ -719,30 +719,31 @@ inline bool build_range_calendar(
                 image.sync_widths[domain] =
                     std::max(image.sync_widths[domain], static_cast<uint64_t>(task_input.block_num));
             }
-            const auto &producers = input.plan->waits.task_fanins[task];
-            const bool fanin = input.plan->waits.summarized_fanins[task];
-            const uint32_t group = fused_consumers.empty() ? UINT32_MAX : fused_consumers[task];
-            const uint32_t wait_offset = image.allocate<CalendarWait>(producers.size() + fanin);
-            if (!producers.empty() && wait_offset == 0) return false;
-            if (group != UINT32_MAX) {
-                image.waits.push_back({wait_offset, RangeCalendarImage::WaitKind::FUSED_FANIN, group, 0});
-            } else if (fanin) {
-                image.waits.push_back(
-                    {wait_offset, RangeCalendarImage::WaitKind::FANIN, image.fanin_slot_count++,
-                     static_cast<uint32_t>(producers.size())}
-                );
-            }
-            for (size_t i = 0; i < producers.size(); ++i) {
-                const int32_t producer = producers[i];
-                if (producer < 0 || static_cast<uint32_t>(producer) >= task) return false;
-                // No execution row reads the input bindings of an unobserved task.
-                if (!tmpl.polls_task_fanins[task] && !fused_producers.empty() && fused_producers[producer]) continue;
+            uint32_t wait_offset = 0;
+            if (tmpl.polls_task_fanins[task]) {
+                const auto &producers = input.plan->waits.task_fanins[task];
+                const bool fanin = input.plan->waits.summarized_fanins[task];
+                const uint32_t group = fused_consumers.empty() ? UINT32_MAX : fused_consumers[task];
+                wait_offset = image.allocate<CalendarWait>(producers.size() + fanin);
+                if (wait_offset == 0) return false;
+                if (group != UINT32_MAX) {
+                    image.waits.push_back({wait_offset, RangeCalendarImage::WaitKind::FUSED_FANIN, group, 0});
+                } else if (fanin) {
+                    image.waits.push_back(
+                        {wait_offset, RangeCalendarImage::WaitKind::FANIN, image.fanin_slot_count++,
+                         static_cast<uint32_t>(producers.size())}
+                    );
+                }
                 const auto kind = group != UINT32_MAX ? RangeCalendarImage::WaitKind::FUSED_PRODUCER :
                                                         RangeCalendarImage::WaitKind::COMPLETION;
-                image.waits.push_back(
-                    {static_cast<uint32_t>(wait_offset + (i + fanin) * sizeof(CalendarWait)), kind,
-                     physical_task(producer, phase, body_base), 0}
-                );
+                for (size_t i = 0; i < producers.size(); ++i) {
+                    const int32_t producer = producers[i];
+                    if (producer < 0 || static_cast<uint32_t>(producer) >= task) return false;
+                    image.waits.push_back(
+                        {static_cast<uint32_t>(wait_offset + (i + fanin) * sizeof(CalendarWait)), kind,
+                         physical_task(producer, phase, body_base), 0}
+                    );
+                }
             }
             const int32_t slot = task_input.timing_slot;
             const bool timed = !task_input.inline_completed && slot >= 0 && slot < NUM_TASK_TIMING_SLOTS;

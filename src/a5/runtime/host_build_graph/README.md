@@ -179,6 +179,8 @@ synchronized SPMD retain their per-block entry protocol and dependency checks.
 
 The Host can omit a wait when the calendar proves that the lane has already
 observed the required completion, including through a retained dependency.
+The Host emits input descriptors only for tasks with at least one row that
+reads them.
 Within a cluster, eligible consumer blocks can share an input-ready observation
 through SSBUF. The lane assigned to service a deferred producer continues to
 poll it directly.
