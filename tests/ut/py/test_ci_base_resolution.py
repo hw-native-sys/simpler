@@ -19,6 +19,20 @@ import yaml
 _ROOT = Path(__file__).resolve().parents[3]
 
 
+@pytest.mark.parametrize(
+    "field, expression",
+    [
+        ("repository", "${{ github.event.pull_request.head.repo.full_name }}"),
+        ("ref", "${{ github.event.pull_request.head.sha }}"),
+        ("base_repository", "${{ github.event.pull_request.base.repo.full_name }}"),
+        ("base_sha", "${{ github.event.pull_request.base.sha }}"),
+    ],
+)
+def test_pr_lint_pins_the_same_fork_revision_as_change_detection(field, expression):
+    jobs = yaml.load((_ROOT / ".github/workflows/ci.yml").read_text(), Loader=yaml.BaseLoader)["jobs"]
+    assert jobs["pre-commit"]["with"].get(field) == jobs["detect-changes"]["with"][field] == expression
+
+
 def _git(repo, *args, env=None):
     return subprocess.run(["git", *args], cwd=repo, env=env, text=True, capture_output=True, check=True).stdout.strip()
 
