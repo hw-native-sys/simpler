@@ -28,4 +28,7 @@ extern "C" uint64_t get_platform_run_result_epoch();
 // Raw legacy 0/0 is accepted, but a nonzero base requires a nonzero epoch.
 extern "C" int32_t aicpu_begin_native_invocation(int32_t callbacks, uint64_t region_base, uint64_t run_epoch);
 extern "C" bool aicpu_accept_runtime_terminal(RunTerminalSelection selection, const void *payload, size_t bytes);
+// A cold runtime may retain a success-only epoch in its own sampling storage.
+// The closing platform callback publishes it only after every callback has returned.
+extern "C" void aicpu_request_success_epoch(uint64_t *target);
 extern "C" int32_t aicpu_finish_native_invocation(int32_t callback_index, int32_t status);

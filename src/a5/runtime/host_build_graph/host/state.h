@@ -541,6 +541,8 @@ inline bool publish_calendar_state(
     }
     {
         auto *control = region_at<PercounterControl>(host_base, layout.control_offset);
+        control->calendar_sample_epoch = calendar_header.sample_index_offset != 0 ? api->run_epoch() : 0;
+        control->calendar_sample_completed_epoch = 0;
         control->calendar_offset = calendar_offset - layout.control_offset;
         control->image_bytes = allocation_size;
         if (dump_offset != 0) {
@@ -592,19 +594,27 @@ inline bool publish_calendar_state(
             fusion_counts[3], fusion_counts[4]
         );
         if (calendar_header.sample_index_offset != 0) {
-            runtime->on_pending_execution_complete(
-                [training = std::move(training), offsets = std::move(calendar.sample_offsets),
-                 timings_base = device_base + calendar_offset](const HostApi &run_api) {
-                    for (size_t p = 0; p < training.size(); ++p) {
-                        if (training[p] == nullptr) continue;
-                        try {
-                            training[p]->finish(run_api, reinterpret_cast<const void *>(timings_base + offsets[p]));
-                        } catch (const std::exception &error) {
-                            LOG_WARN("A5 calendar: could not retain schedule: %s", error.what());
-                        }
+            runtime->on_pending_execution_complete([training = std::move(training),
+                                                    offsets = std::move(calendar.sample_offsets),
+                                                    timings_base = device_base + calendar_offset,
+                                                    completed =
+                                                        device_base + layout.control_offset +
+                                                        offsetof(PercounterControl, calendar_sample_completed_epoch),
+                                                    expected = control->calendar_sample_epoch](const HostApi &run_api) {
+                uint64_t epoch = 0;
+                if (expected == 0 ||
+                    run_api.copy_from_device(&epoch, reinterpret_cast<const void *>(completed), sizeof(epoch)) != 0 ||
+                    epoch != expected)
+                    return;
+                for (size_t p = 0; p < training.size(); ++p) {
+                    if (training[p] == nullptr) continue;
+                    try {
+                        training[p]->finish(run_api, reinterpret_cast<const void *>(timings_base + offsets[p]));
+                    } catch (const std::exception &error) {
+                        LOG_WARN("A5 calendar: could not retain schedule: %s", error.what());
                     }
                 }
-            );
+            });
         }
     }
     retain_profile_state(runtime, api, device_state, layout, folded, inline_completed_task_ids);

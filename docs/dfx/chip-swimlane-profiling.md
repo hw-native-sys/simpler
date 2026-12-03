@@ -181,7 +181,12 @@ dependency sources from the same logical graph.
 
 Chip Swimlane covers actual execution, including Graph instances that do not
 contribute any online PGO samples. Online PGO uses its separate start, end,
-defer register and defer completion timing slots. The AICore Scheduler track
+defer register and defer completion timing slots. On A5, eager Kernel calls
+can train a calendar with all diagnostics disabled. On a cache miss, the
+final AICPU callback confirms the run epoch in the calendar's sample storage
+after all callbacks succeed. The host checks the epoch and timing rows before
+caching the plan. Later calls with the same key reuse the plan.
+The AICore Scheduler track
 at L3/L4 explains scalar scheduling work. The Worker View carries kernel
 execution. Check capture status for bounded-buffer drops before attributing
 missing events to the scheduler. Measure L2 inflation with mean AICore wall
