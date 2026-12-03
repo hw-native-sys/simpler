@@ -52,6 +52,9 @@ from .comm_endpoints import (
     UnsupportedRegionPlan,
     parse_endpoint_path,
 )
+from .comm_endpoints import (
+    RegionPartKind as PlannedRegionPartKind,
+)
 from .comm_provider import (
     ProviderReleaseStatus,
     RegionAllocationError,
@@ -1133,11 +1136,11 @@ def materialize_region_instance(ctx: MaterializationContext) -> RegionInstance: 
                     ctx.plan.payload, instance.provider, instance.consumer, instance._payload_attachment
                 ),
             )
+            counter_mapping = instance._counter_attachment.native_lease
             instance._counter_part = CounterPart(
                 RegionPartSpan(offset=0, nbytes=int(spec.counter.logical_bytes)),
-                _select_host_vmm_copy_access(
-                    ctx.plan.counter, instance.provider, instance.consumer, instance._counter_attachment
-                ),
+                None,
+                handle=getattr(counter_mapping, "handle", counter_mapping),
             )
             instance._payload_local_view = outcome.payload_view
             instance._counter_local_view = outcome.counter_view
@@ -1370,7 +1373,7 @@ def _validate_part(part: RegionPartPlan, provider: EndpointRecord, consumer: End
             "Part attachments must match exactly the provider and host consumer",
         )
     _validate_provider_attachment(attachments[provider.identity])
-    _validate_consumer_attachment(attachments[consumer.identity])
+    _validate_consumer_attachment(attachments[consumer.identity], part.part)
 
 
 def _validate_provider_attachment(attachment: MemberAttachmentPlan) -> None:
@@ -1385,13 +1388,18 @@ def _validate_provider_attachment(attachment: MemberAttachmentPlan) -> None:
         )
 
 
-def _validate_consumer_attachment(attachment: MemberAttachmentPlan) -> None:
+def _validate_consumer_attachment(attachment: MemberAttachmentPlan, part: PlannedRegionPartKind) -> None:
+    expected_kind, expected_profile = (
+        (AdapterKind.DIRECT_MAP, AdapterProfile.HOST_SVM_MAP)
+        if part is PlannedRegionPartKind.COUNTER
+        else (AdapterKind.OWNER_DELEGATED_COPY, AdapterProfile.HOST_VMM_COPY)
+    )
     if (
         attachment.role is not AttachmentRole.CONSUMER
-        or attachment.adapter_kind is not AdapterKind.OWNER_DELEGATED_COPY
-        or attachment.adapter_profile is not AdapterProfile.HOST_VMM_COPY
+        or attachment.adapter_kind is not expected_kind
+        or attachment.adapter_profile is not expected_profile
     ):
         raise MaterializationRefusal(
             RefusalReason.UNSUPPORTED_ATTACHMENT,
-            "Host consumer attachment must use OWNER_DELEGATED_COPY/HOST_VMM_COPY",
+            f"Host {part.value} attachment must use {expected_kind.value}/{expected_profile.value}",
         )

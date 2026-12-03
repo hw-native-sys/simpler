@@ -687,7 +687,7 @@ def test_default_provider_missing_for_empty_members():
     assert not plan.attempted_adapters
 
 
-def test_device_backend_default_host_consumer_uses_copy_for_payload_and_counter():
+def test_device_backend_host_uses_copy_for_payload_and_mapping_for_counter():
     worker = _l3(device_ids=[0])
     members = [ce.at("L3", ce.HOST_CPU), ce.at("L3/L2[0]", ce.DEVICE_AICORE)]
     plan = _plan(worker, members)
@@ -716,8 +716,8 @@ def test_device_backend_default_host_consumer_uses_copy_for_payload_and_counter(
     assert payload_by_member[host.identity].adapter_profile is ce.AdapterProfile.HOST_VMM_COPY
 
     counter_host = _attachments_by_member(plan.counter)[host.identity]
-    assert counter_host.adapter_kind is ce.AdapterKind.OWNER_DELEGATED_COPY
-    assert counter_host.adapter_profile is ce.AdapterProfile.HOST_VMM_COPY
+    assert counter_host.adapter_kind is ce.AdapterKind.DIRECT_MAP
+    assert counter_host.adapter_profile is ce.AdapterProfile.HOST_SVM_MAP
 
 
 def test_host_direct_map_is_never_offered_over_a_vmm_backing():
