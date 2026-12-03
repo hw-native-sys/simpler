@@ -14,13 +14,14 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "task_interface/ccu_build_identity.h"
+
 #ifdef __cplusplus
 #include <type_traits>
 extern "C" {
 #endif
 
 #define SIMPLER_CCU_MODULE_MANIFEST_SYMBOL "simpler_ccu_module_manifest"
-#define SIMPLER_CCU_BUILD_ID_SIZE 32U
 #define SIMPLER_CCU_ABI_VERSION 2U
 #define SIMPLER_CCU_EVENT_MASK 1ULL
 #define SIMPLER_CCU_REGISTRATION_ARGUMENT_COUNT 1U

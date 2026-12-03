@@ -16,6 +16,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -33,7 +34,7 @@
 #include "../task_interface/task_args.h"
 #include "host/chip_swimlane_runs.h"
 #include "callable_artifacts.h"
-#include "platform_comm/ccu/ccu_native_module.h"
+#include "task_interface/ccu_build_identity.h"
 #include "native_run_storage_tag.h"
 #include "run_resource_arena.h"
 #include "runtime_c_api.h"

@@ -41,6 +41,10 @@ def sdk_files(tmp_path, monkeypatch):
             project / "src/common" / toolchain._CCU_ABI_HEADER,
             (environment.PROJECT_ROOT / "src/common" / toolchain._CCU_ABI_HEADER).read_bytes(),
         ),
+        (
+            project / "src/common/task_interface/ccu_build_identity.h",
+            (environment.PROJECT_ROOT / "src/common/task_interface/ccu_build_identity.h").read_bytes(),
+        ),
         (project / "pto_isa.pin", b"a" * 40),
         (isa / "include/pto/pto-inst.hpp", b"pinned ISA"),
         *(

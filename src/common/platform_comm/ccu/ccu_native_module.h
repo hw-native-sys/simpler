@@ -11,7 +11,6 @@
 
 #pragma once
 
-#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <map>
@@ -22,15 +21,9 @@
 #include <vector>
 
 #include "ccu_native_abi.h"
+#include "task_interface/ccu_build_identity.h"
 
 namespace simpler::ccu {
-
-using BuildIdentity = std::array<uint8_t, SIMPLER_CCU_BUILD_ID_SIZE>;
-
-struct ExpectedBuildIdentity {
-    BuildIdentity sdk;
-    BuildIdentity pto_isa;
-};
 
 struct NativeKernelDefinition {
     SimplerCcuKernelRecord record{};
