@@ -16,7 +16,7 @@
 
 #include "aicpu/platform_regs.h"
 #include "completion_token.h"
-#include "platform_comm/async/backends/urma/completion.h"
+#include "comm/async/backends/urma/completion.h"
 #include "platform_comm/async/io.h"
 #include "runtime_status.h"
 #include <pto/comm/async/urma/urma_types.hpp>

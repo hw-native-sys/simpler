@@ -17,7 +17,7 @@
 #include "aicore_completion_mailbox.h"
 #include "common/unified_log.h"
 #include "completion_token.h"
-#include "platform_comm/async/backends/rdma/completion.h"
+#include "comm/async/backends/rdma/completion.h"
 #include "platform_comm/async/io.h"
 #include "runtime_status.h"
 

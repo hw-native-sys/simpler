@@ -11,13 +11,16 @@
 
 #pragma once
 
+#include "comm/async/backends/ccu/completion.h"
 #include "platform_comm/async/backends/counter/completion.h"
-#include "platform_comm/async/backends/sdma/completion.h"
+#include "comm/async/backends/rdma/completion.h"
+#include "comm/async/backends/sdma/completion.h"
+#include "comm/async/backends/urma/completion.h"
 #include "platform_comm/async/dispatch.h"
 
 namespace simpler::comm::async {
 
-using ArchCompletionBackends = BackendList<counter::Backend, sdma::Backend>;
+using ArchCompletionBackends = BackendList<counter::Backend, sdma::Backend, urma::Backend, rdma::Backend, ccu::Backend>;
 
 template <typename Io, typename Env = NoPollEnv>
 inline __aicore__ CompletionPollResult poll_completion(const CompletionToken &token, Io &io, Env &&env = Env{}) {

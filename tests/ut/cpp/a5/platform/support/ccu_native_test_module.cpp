@@ -13,7 +13,7 @@
 #include <cstdint>
 #include <cstring>
 
-#include "platform_comm/ccu/ccu_native_abi.h"
+#include "comm/ccu/ccu_native_abi.h"
 
 extern "C" int simpler_ccu_test_manifest_variant;
 

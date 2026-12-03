@@ -22,7 +22,7 @@
 #include "host_build_graph/constants.h"
 #include "host_build_graph/completion_token.h"
 #include "host_build_graph/runtime_status.h"
-#include "platform_comm/ccu/ccu_device_submission.h"
+#include "comm/ccu/ccu_device_submission.h"
 #include "platform_comm/comm_context.h"
 
 #ifndef __aicore__
@@ -130,7 +130,7 @@ inline __aicore__ bool register_completion_condition(AsyncCtx &ctx, const Comple
     return ctx.resident_enabled == 1 && pto2::resident::register_completion_condition(ctx.resident, token);
 }
 
-#include "platform_comm/async/backends/ccu/submit.h"
+#include "comm/async/backends/ccu/submit.h"
 #include "platform_comm/async/backends/counter/submit.h"
 #include "platform_comm/async/hbg_writer.h"
 

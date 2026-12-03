@@ -11,7 +11,7 @@
 
 #pragma once
 
-#include "platform_comm/async/backends/ccu/completion.h"
+#include "comm/async/backends/ccu/completion.h"
 #include "platform_comm/async/writer.h"
 
 namespace simpler::comm::async {

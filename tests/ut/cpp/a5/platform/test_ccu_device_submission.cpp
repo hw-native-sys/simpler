@@ -10,8 +10,8 @@
  */
 
 #include <gtest/gtest.h>
-#include "platform_comm/ccu/ccu_device_submission.h"
-#include "platform_comm/ccu/ccu_ready.h"
+#include "comm/ccu/ccu_device_submission.h"
+#include "comm/ccu/ccu_ready.h"
 namespace {
 TEST(CcuDeviceSubmission, ResolvesOwnerWindowCredentialsAndPositionalScalars) {
     CommCcuWindow windows[]{{0x1000, 1024, 17, 4, 0}, {0x8000, 2048, 29, 2, 0}};

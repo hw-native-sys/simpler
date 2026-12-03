@@ -11,7 +11,7 @@
 
 #include <gtest/gtest.h>
 
-#include "platform_comm/ccu/ccu_domain_owner.h"
+#include "comm/ccu/ccu_domain_owner.h"
 
 namespace {
 using simpler::ccu::DomainCcuOwner;

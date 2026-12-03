@@ -17,7 +17,7 @@
 #include <utility>
 #include <vector>
 
-#include "platform_comm/ccu/ccu_domain_registration.h"
+#include "comm/ccu/ccu_domain_registration.h"
 
 namespace {
 using simpler::ccu::DomainRegistrationError;

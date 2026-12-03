@@ -19,7 +19,7 @@
 #include "intrinsic.h"
 #include "aicore_completion_mailbox_types.h"
 #include "completion_token.h"
-#include "platform_comm/ccu/ccu_device_submission.h"
+#include "comm/ccu/ccu_device_submission.h"
 #include "platform_comm/comm_context.h"
 #include "runtime_status.h"
 
@@ -140,7 +140,7 @@ inline __aicore__ bool register_completion_condition(AsyncCtx &ctx, const Comple
     return true;
 }
 
-#include "platform_comm/async/backends/ccu/submit.h"
+#include "comm/async/backends/ccu/submit.h"
 #include "platform_comm/async/backends/counter/submit.h"
 #include "platform_comm/async/slab_writer.h"
 

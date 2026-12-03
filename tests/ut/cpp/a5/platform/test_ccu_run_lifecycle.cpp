@@ -11,7 +11,7 @@
 
 #include <gtest/gtest.h>
 #include <map>
-#include "platform_comm/ccu/ccu_run_lifecycle.h"
+#include "comm/ccu/ccu_run_lifecycle.h"
 
 namespace {
 using namespace simpler::ccu;

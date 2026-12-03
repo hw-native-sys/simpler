@@ -20,7 +20,7 @@
 #include "host_build_graph/completion_token.h"
 #include "host_build_graph/runtime_status.h"
 #include "host_build_graph/runtime_types.h"
-#include "platform_comm/async/arch_backends.h"
+#include "comm/async/arch_backends.h"
 #include "platform_comm/async/io.h"
 
 struct SchedulerState;

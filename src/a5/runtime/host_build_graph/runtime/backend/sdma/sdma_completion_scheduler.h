@@ -15,5 +15,5 @@
 
 #include "host_build_graph/completion_token.h"
 #include "host_build_graph/runtime_status.h"
-#include "platform_comm/async/backends/sdma/completion.h"
+#include "comm/async/backends/sdma/completion.h"
 #include "platform_comm/async/io.h"

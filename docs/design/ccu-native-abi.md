@@ -3,7 +3,7 @@
 A `ChipCallable` packages native HCOMM CCU definitions alongside its AIV
 functions. The module owns the communication algorithm and request control flow;
 the runtime owns registration, per-execution parameters, Events and completion.
-The C/POD interface is in `src/a5/platform/include/platform_comm/ccu/ccu_native_abi.h`.
+The C/POD interface is in `src/a5/platform/include/comm/ccu/ccu_native_abi.h`.
 Modules, bindings, runtime libraries and device kernels must be rebuilt together.
 
 ## Building a Host module

@@ -20,7 +20,7 @@
 #include "intrinsic.h"
 #include "aicore_completion_mailbox.h"
 #include "completion_token.h"
-#include "platform_comm/async/arch_backends.h"
+#include "comm/async/arch_backends.h"
 #include "platform_comm/async/io.h"
 #include "runtime_types.h"
 #include "common/unified_log.h"

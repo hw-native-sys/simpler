@@ -10,8 +10,8 @@
  */
 
 #include <gtest/gtest.h>
-#include "platform_comm/ccu/ccu_completion.h"
-#include "platform_comm/ccu/ccu_ready.h"
+#include "comm/ccu/ccu_completion.h"
+#include "comm/ccu/ccu_ready.h"
 namespace {
 using namespace simpler::ccu;
 TEST(CcuCompletion, ClearsDoneBeforePublishingCompletionAndSupportsReuse) {

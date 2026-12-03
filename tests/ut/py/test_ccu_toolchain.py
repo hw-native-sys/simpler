@@ -341,7 +341,7 @@ def test_compile_ccu_concurrent_modules_round_trip(native_toolchain_files, tmp_p
     source.write_text(
         "#include <array>\n"
         '#include "ccu_manifest_identity.h"\n'
-        '#include "platform_comm/ccu/ccu_native_abi.h"\n'
+        '#include "comm/ccu/ccu_native_abi.h"\n'
         '#include "helper.h"\n'
         'extern "C" const uint8_t *module_sdk_id() { return simpler::ccu::sdk_build_id; }\n'
         'extern "C" const uint8_t *module_isa_id() { return simpler::ccu::pto_isa_build_id; }\n'
@@ -495,9 +495,7 @@ def test_compile_ccu_relative_flags_use_caller_directory(
     config_dir = tmp_path / "config" if use_extra_include_dir else tmp_path
     config_dir.mkdir(exist_ok=True)
     (config_dir / "config.h").write_text(
-        '#include "ccu_manifest_identity.h"\n'
-        '#include "platform_comm/ccu/ccu_native_abi.h"\n'
-        "#define CONFIGURED_VALUE 37\n"
+        '#include "ccu_manifest_identity.h"\n#include "comm/ccu/ccu_native_abi.h"\n#define CONFIGURED_VALUE 37\n'
     )
     include_dirs = ["config"] if use_extra_include_dir else []
     source_dir = tmp_path / "sources"

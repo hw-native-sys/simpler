@@ -121,8 +121,8 @@ AsyncEvent TPUT_ASYNC(Dst &, Src &, AsyncSession &) {
 }  // namespace comm
 }  // namespace pto
 
-#include "platform_comm/async/backends/sdma/completion.h"
-#include "platform_comm/async/backends/sdma/submit.h"
+#include "comm/async/backends/sdma/completion.h"
+#include "comm/async/backends/sdma/submit.h"
 
 namespace {
 

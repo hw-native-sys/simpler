@@ -9,7 +9,7 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 
-#include "platform_comm/ccu/ccu_domain_owner.h"
+#include "comm/ccu/ccu_domain_owner.h"
 
 #include <stdexcept>
 #include <utility>

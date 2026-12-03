@@ -13,7 +13,7 @@
 #include <atomic>
 #include <cstdint>
 #include "ccu_native_abi.h"
-#include "platform_comm/async/backends/ccu/completion.h"
+#include "comm/async/backends/ccu/completion.h"
 
 namespace simpler::ccu {
 enum class CompletionPollState : uint8_t { pending, ready, failed, protocol_error };

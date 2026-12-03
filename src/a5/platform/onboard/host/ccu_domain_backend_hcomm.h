@@ -19,7 +19,7 @@
 
 #include "hccl/hccl_comm.h"
 #include "ccu_run_lifecycle_hcomm.h"
-#include "platform_comm/ccu/ccu_domain_owner.h"
+#include "comm/ccu/ccu_domain_owner.h"
 #include "platform_comm/comm.h"
 
 namespace simpler::ccu {

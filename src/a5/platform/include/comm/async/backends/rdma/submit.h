@@ -15,7 +15,7 @@
 #define __gm__
 #endif
 
-#include "platform_comm/async/backends/rdma/completion.h"
+#include "comm/async/backends/rdma/completion.h"
 #include "platform_comm/async/writer.h"
 
 #if defined(PTO_RDMA_SUPPORTED)

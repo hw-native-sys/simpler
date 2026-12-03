@@ -18,13 +18,13 @@
 #include <gtest/gtest.h>
 
 #define __CPU_SIM 1
-#include "platform_comm/async/backends/urma/submit.h"
+#include "comm/async/backends/urma/submit.h"
 #undef __CPU_SIM
 
-#include "platform_comm/async/arch_backends.h"
-#include "platform_comm/async/backends/ccu/submit.h"
-#include "platform_comm/async/backends/rdma/submit.h"
-#include "platform_comm/ccu/ccu_native_abi.h"
+#include "comm/async/arch_backends.h"
+#include "comm/async/backends/ccu/submit.h"
+#include "comm/async/backends/rdma/submit.h"
+#include "comm/ccu/ccu_native_abi.h"
 
 // The include guards keep the PTO instruction headers from contributing device
 // intrinsics. The stand-in below is the session and post surface submit calls.
@@ -115,8 +115,8 @@ AsyncEvent TPUT_ASYNC(Dst &, Src &, AsyncSession &) {
 }  // namespace comm
 }  // namespace pto
 
-#include "platform_comm/async/backends/sdma/completion.h"
-#include "platform_comm/async/backends/sdma/submit.h"
+#include "comm/async/backends/sdma/completion.h"
+#include "comm/async/backends/sdma/submit.h"
 
 namespace {
 

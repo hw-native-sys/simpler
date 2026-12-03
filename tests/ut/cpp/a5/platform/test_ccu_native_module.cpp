@@ -20,7 +20,7 @@
 #include <string>
 #include <vector>
 
-#include "platform_comm/ccu/ccu_native_module.h"
+#include "comm/ccu/ccu_native_module.h"
 #include "task_interface/ccu_module_package.h"
 
 extern "C" int simpler_ccu_test_kernel_a(const SimplerCcuRegistrationBinding *);

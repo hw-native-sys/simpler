@@ -11,8 +11,8 @@
 
 #pragma once
 
-#include "platform_comm/urma/urma_request.h"
-#include "platform_comm/async/backends/urma/completion.h"
+#include "comm/urma/urma_request.h"
+#include "comm/async/backends/urma/completion.h"
 #include "platform_comm/async/writer.h"
 
 namespace simpler::urma {

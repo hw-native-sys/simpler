@@ -21,7 +21,7 @@
 // production test hook or an alternative teardown implementation.
 // NOLINTNEXTLINE(bugprone-suspicious-include)
 #include "aicpu/aicpu_executor.cpp"
-#include "platform_comm/async/backends/sdma/completion.h"
+#include "comm/async/backends/sdma/completion.h"
 #include "platform_comm/async/io.h"
 
 namespace {

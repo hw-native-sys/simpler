@@ -11,7 +11,7 @@
 
 #pragma once
 
-#include "platform_comm/ccu/ccu_native_abi.h"
+#include "comm/ccu/ccu_native_abi.h"
 #include "platform_comm/async/completion_token.h"
 
 namespace simpler::comm::async::ccu {

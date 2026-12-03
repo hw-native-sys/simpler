@@ -342,7 +342,7 @@ class Aarch64GxxToolchain(Toolchain):
         ]
 
 
-_CCU_ABI_HEADER = "platform_comm/ccu/ccu_native_abi.h"
+_CCU_ABI_HEADER = "comm/ccu/ccu_native_abi.h"
 _CCU_SDK_HEADERS = (
     "include/acl/acl.h",
     "include/hcomm/ccu/ccu_res.h",
