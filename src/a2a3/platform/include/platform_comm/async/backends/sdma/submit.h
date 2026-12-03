@@ -33,36 +33,32 @@ struct Request {
     Scratch scratch;
     __gm__ uint8_t *workspace{nullptr};
     uint32_t sync_id{0};
-    TputCompletion tput_completion{TputCompletion::ASYNC_POST};
 };
 
 template <typename Dst, typename Src, typename Scratch>
 inline __aicore__ Request<Dst, Src, Scratch>
 tget(const Dst &dst, const Src &src, const Scratch &scratch, __gm__ uint8_t *workspace, uint32_t sync_id = 0) {
-    return Request<Dst, Src, Scratch>{Operation::TGET,           dst, src, scratch, workspace, sync_id,
-                                      TputCompletion::ASYNC_POST};
+    return Request<Dst, Src, Scratch>{Operation::TGET, dst, src, scratch, workspace, sync_id};
 }
 
 template <typename Dst, typename Src, typename Scratch>
-inline __aicore__ Request<Dst, Src, Scratch> tput(
-    const Dst &dst, const Src &src, const Scratch &scratch, __gm__ uint8_t *workspace, uint32_t sync_id = 0,
-    TputCompletion tput_completion = TputCompletion::ASYNC_POST
-) {
-    return Request<Dst, Src, Scratch>{Operation::TPUT, dst, src, scratch, workspace, sync_id, tput_completion};
+inline __aicore__ Request<Dst, Src, Scratch>
+tput(const Dst &dst, const Src &src, const Scratch &scratch, __gm__ uint8_t *workspace, uint32_t sync_id = 0) {
+    return Request<Dst, Src, Scratch>{Operation::TPUT, dst, src, scratch, workspace, sync_id};
 }
 
 inline __aicore__ bool is_post_done_record(pto::comm::CompletionKind kind) {
     return kind == pto::comm::CompletionKind::SDMA_POST_DONE;
 }
 
-// Deferred SDMA submit: reserve completion capacity, post, then commit the
-// post-done records exported by PTO-ISA. A zero-element transfer does not post.
-// A synchronous TPUT copies inline and needs no completion record, so it posts
-// before reserving and only reserves if the SDK unexpectedly returns a handle.
+// Deferred SDMA submit: reserve completion capacity, post the transfer to the
+// queue, then commit the post-done records exported by PTO-ISA. A zero-element
+// transfer does not post. TPUT and TGET both post; a zero handle means the
+// queue rejected the post.
 template <typename Writer, typename Dst, typename Src, typename Scratch>
 inline __aicore__ SubmitResult submit_request(
     Writer &writer, Operation operation, Dst &dst, Src &src, Scratch &scratch, __gm__ uint8_t *workspace,
-    uint32_t sync_id, TputCompletion tput_completion = TputCompletion::ASYNC_POST
+    uint32_t sync_id
 ) {
     if (writer.error_code() != SIMPLER_ERROR_NONE) {
         publish(writer);
@@ -85,10 +81,8 @@ inline __aicore__ SubmitResult submit_request(
         return {SubmitState::REJECTED, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID, 0, 0};
     }
 
-    const bool synchronous_tput = operation == Operation::TPUT && tput_completion == TputCompletion::SYNCHRONOUS;
-
     CompletionReservation reservation{};
-    if (!synchronous_tput && !reserve(writer, session.cfg.sdma.queueNum, reservation)) {
+    if (!reserve(writer, session.cfg.sdma.queueNum, reservation)) {
         const int32_t error =
             writer.error_code() != SIMPLER_ERROR_NONE ? writer.error_code() : SIMPLER_ERROR_ASYNC_WAIT_OVERFLOW;
         publish(writer);
@@ -98,34 +92,18 @@ inline __aicore__ SubmitResult submit_request(
     pto::comm::AsyncEvent event = operation == Operation::TGET ? pto::comm::TGET_ASYNC(dst, src, session) :
                                                                  pto::comm::TPUT_ASYNC(dst, src, session);
 
-    if (synchronous_tput) {
-        if (!event.postFailed && event.handle == 0) {
-            publish(writer);
-            return {SubmitState::COMPLETED_SYNCHRONOUSLY, SIMPLER_ERROR_NONE, 1, 0};
-        }
-        // The copy already ran, so capacity is only needed for the records the
-        // SDK unexpectedly exported.
-        if (!reserve(writer, session.cfg.sdma.queueNum, reservation)) {
-            const int32_t error =
-                writer.error_code() != SIMPLER_ERROR_NONE ? writer.error_code() : SIMPLER_ERROR_ASYNC_WAIT_OVERFLOW;
-            publish(writer);
-            return {SubmitState::REJECTED, error, 1, 0};
-        }
-    }
-
     return commit_event_records(
         writer, reservation, event, session, static_cast<uint32_t>(pto::comm::DmaEngine::SDMA),
         pto::comm::kCompletionRecordCountError, is_post_done_record
     );
 }
 
-// The seven-argument submit_request remains the implementation. This overload
+// The operation-typed submit_request remains the implementation. This overload
 // is the request-typed entry.
 template <typename Writer, typename Dst, typename Src, typename Scratch>
 inline __aicore__ SubmitResult submit_request(Writer &writer, Request<Dst, Src, Scratch> request) {
     return submit_request(
-        writer, request.operation, request.dst, request.src, request.scratch, request.workspace, request.sync_id,
-        request.tput_completion
+        writer, request.operation, request.dst, request.src, request.scratch, request.workspace, request.sync_id
     );
 }
 

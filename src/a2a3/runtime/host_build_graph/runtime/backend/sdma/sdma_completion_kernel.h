@@ -100,10 +100,7 @@ send_request_entry(AsyncCtx &ctx, SdmaRequestDescriptor<DstTensor, SrcTensor, Sc
     simpler::comm::async::SlabCompletionWriter<AsyncCtx> writer{ctx};
     const auto request =
         desc.op == SdmaOp::TPUT ?
-            simpler::comm::async::sdma::tput(
-                desc.dst, desc.src, desc.scratch, desc.workspace, desc.sync_id,
-                simpler::comm::async::sdma::TputCompletion::ASYNC_POST
-            ) :
+            simpler::comm::async::sdma::tput(desc.dst, desc.src, desc.scratch, desc.workspace, desc.sync_id) :
             simpler::comm::async::sdma::tget(desc.dst, desc.src, desc.scratch, desc.workspace, desc.sync_id);
     const auto result = simpler::comm::async::submit_request(writer, request);
     return !result.failed();

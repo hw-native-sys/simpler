@@ -152,10 +152,7 @@ send_request_entry(AsyncCtx &ctx, SdmaRequestDescriptor<DstTensor, SrcTensor, Sc
     // must not be held back by resident-group condition capacity.
     const auto request =
         desc.op == SdmaOp::TPUT ?
-            simpler::comm::async::sdma::tput(
-                desc.dst, desc.src, desc.scratch, desc.workspace, desc.sync_id,
-                simpler::comm::async::sdma::TputCompletion::SYNCHRONOUS
-            ) :
+            simpler::comm::async::sdma::tput(desc.dst, desc.src, desc.scratch, desc.workspace, desc.sync_id) :
             simpler::comm::async::sdma::tget(desc.dst, desc.src, desc.scratch, desc.workspace, desc.sync_id);
     const auto result = simpler::comm::async::submit_request(writer, request);
     const bool registered = !result.failed();

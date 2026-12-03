@@ -21,15 +21,6 @@ enum class Operation : uint8_t {
     TPUT = 1,
 };
 
-// How PTO-ISA completes a TPUT on the calling platform. A2/A3 posts the
-// transfer to a queue, so a zero handle there means the post was rejected. The
-// A5 SDMA path copies inline through the MTE fallback and always reports handle
-// zero without producing a completion record.
-enum class TputCompletion : uint8_t {
-    ASYNC_POST = 0,
-    SYNCHRONOUS = 1,
-};
-
 template <typename Io>
 inline __aicore__ CompletionPollResult poll(const CompletionToken &token, Io &io) {
     if (token.addr == 0 || token.backend_cookie == 0) return poll_failed(SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
@@ -45,9 +36,8 @@ inline __aicore__ CompletionToken post_done_token(uint64_t record_addr, uint64_t
 // CompletionRecordCount returns when the event cannot be decoded. `is_post_done`
 // accepts a record kind that names a post-done record.
 //
-// Every event reaching here was expected to post asynchronous work, so a zero
-// handle means the queue rejected it. submit_request answers a synchronous
-// TPUT before calling this helper.
+// TPUT and TGET both post to the queue. A zero handle means the queue rejected
+// the post.
 template <typename Writer, typename Event, typename Session, typename IsPostDone>
 inline __aicore__ SubmitResult commit_event_records(
     Writer &writer, CompletionReservation &reservation, const Event &event, const Session &session,
