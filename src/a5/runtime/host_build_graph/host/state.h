@@ -506,9 +506,10 @@ inline bool publish_calendar_state(
         const uint32_t tensors = static_cast<uint32_t>(payload.tensor_count);
         const uint32_t scalars = static_cast<uint32_t>(payload.scalar_count);
         uint64_t arguments_address = 0;
-        const void *arguments =
-            reinterpret_cast<const uint8_t *>(uploaded_sm) + device_segments.scalar_pool + id * sizeof(DispatchPayload);
-        if (!image_address(arguments, sizeof(DispatchPayload), arguments_address)) return false;
+        const auto *arguments = reinterpret_cast<const DispatchPayload *>(
+            reinterpret_cast<const uint8_t *>(uploaded_sm) + device_segments.scalar_pool
+        );
+        if (!image_address(&arguments[id], sizeof(DispatchPayload), arguments_address)) return false;
         if (input.has_predicate &&
             !image_address(&payload.predicate, sizeof(payload.predicate), counters[id].predicate_address))
             return false;
@@ -519,7 +520,7 @@ inline bool publish_calendar_state(
                     runtime->get_function_bin_addr(task_metadata[id].kernel_ids[lane]), address_space
                 );
         const auto prepared = percounter_prepare_argument_metadata(
-            counters[id], functions, input.active_mask, arguments_address, tensors, scalars
+            counters[id], functions, input.active_mask, arguments_address, arguments[id], tensors, scalars
         );
         if (prepared != SchedulerGraphResult::OK) {
             LOG_ERROR(

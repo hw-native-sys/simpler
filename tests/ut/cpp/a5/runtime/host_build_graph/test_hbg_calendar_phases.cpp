@@ -16,6 +16,7 @@
 #include <cstring>
 #include <vector>
 
+#include "../../../common/host_build_graph/hbg_graph_image_test_support.h"
 #include "aicpu/peer_fanout.h"
 #include "host/calendar_cache.h"
 #include "host/calendar_event_score.h"
@@ -1327,11 +1328,40 @@ TEST(CalendarPhases, RejectsInconsistentGraphsAndPreservesThePreviousResult) {
     EXPECT_EQ(phases[0].task_ids, (std::vector<uint32_t>{0}));
 }
 
+TEST(CalendarPhases, GraphPrefetchMatchesMaterializedArgumentAddresses) {
+    const auto definition = make_test_definition(0x1234, 0x1000);
+    const TestDefinitionObject object(definition);
+    const auto view = object.view();
+    GraphImageValue decoded{};
+    ASSERT_TRUE(graph_definition_decode_framed(view, object.image_offset(), &decoded));
+    HostGraphTemplate graph;
+    ASSERT_EQ(read_graph_template(view, decoded, 3, &graph).status, TemplateStatus::OK);
+
+    OuterHeap heap(definition, 0, GraphArgumentStorage::KERNEL_ARGUMENTS);
+    auto *execution = heap.initialize_execution(object, 0x2000, 17);
+    ASSERT_NE(execution, nullptr);
+    ASSERT_EQ(
+        graph_execution_materialize_slice(*execution->outer_slot, *execution, heap.image(), 2),
+        GraphMaterializeResult::MATERIALIZED
+    );
+    ASSERT_EQ(graph.tasks.size(), 2U);
+    for (int32_t i = 0; i != 2; ++i) {
+        const auto &prefetch = graph.tasks[i].prefetch;
+        const auto args = reinterpret_cast<uintptr_t>(execution->kernel_arguments(i));
+        const auto tensors = reinterpret_cast<uintptr_t>(execution->task_at(i).payload.tensor_data());
+        EXPECT_EQ(args - prefetch.tensor_distance, tensors);
+        EXPECT_EQ(prefetch.argument_bytes, 64U);
+        EXPECT_EQ(prefetch.tensor_bytes, 128U);
+    }
+}
+
 TEST(CalendarPhases, SharesGraphRowsAndRelocatesBindingsPerInvocation) {
     constexpr uint32_t count = 17;
     HostGraphTemplate body;
     std::vector<BodyTaskShape> shapes(count, {1, false, false, 1, 1});
     shapes[0] = {3, false, false, 1, 2, {11, 12, UINT16_MAX}};
+    shapes[0].prefetch = calendar_argument_prefetch(3, 6, 8192);
+    shapes[1].prefetch = calendar_argument_prefetch(MAX_TENSOR_ARGS, MAX_SCALAR_ARGS, 65536);
     std::vector<int32_t> offsets(count + 1, 0);
     std::vector<int32_t> fanin;
     for (uint32_t task = 1; task < count; ++task) {
@@ -1389,6 +1419,22 @@ TEST(CalendarPhases, SharesGraphRowsAndRelocatesBindingsPerInvocation) {
     const auto range = [&](uint32_t i) {
         return image.load<CalendarRange>(header.range_offset + i * sizeof(CalendarRange));
     };
+    for (const auto &[base, bindings] :
+         {std::pair{first_graph, range(1).binding_offset}, std::pair{second_graph, range(3).binding_offset}}) {
+        const auto prefetch = [&](uint32_t task) {
+            const auto dispatch = image.load<CalendarDispatch>(patch(task).dispatch_offsets[0]);
+            return image.load<CalendarExecutionExtra>(bindings + dispatch.extra_offset).prefetch;
+        };
+        const auto first = prefetch(base);
+        EXPECT_EQ(first.tensor_distance, 8192U);
+        EXPECT_EQ(first.argument_bytes, 128U);
+        EXPECT_EQ(first.tensor_bytes, 384U);
+        const auto second = prefetch(base + 1);
+        EXPECT_EQ(second.argument_bytes, 384U);
+        EXPECT_EQ(second.tensor_bytes, 4096U);
+        EXPECT_EQ(prefetch(base + 2).argument_bytes, 0U);
+        EXPECT_EQ(prefetch(base + 2).tensor_bytes, 0U);
+    }
     EXPECT_EQ(range(1).rows_offset, range(3).rows_offset);
     EXPECT_EQ(range(2).rows_offset, range(4).rows_offset);
     EXPECT_NE(range(1).binding_offset, range(3).binding_offset);

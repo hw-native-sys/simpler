@@ -19,6 +19,7 @@
 #include "aicore/pmu_collector_aicore.h"
 #include "common/device_phase.h"
 #include "common/platform_config.h"
+#include "host_build_graph/tensor.h"
 #include "async_completion_types.h"
 #include "scheduler/async_completion.h"
 #include "dispatch_payload.h"
@@ -296,6 +297,16 @@ inline __aicore__ bool percounter_prepare_kernel_call(
         );
         return false;
     }
+#if defined(__CCE_AICORE__)
+    const uint32_t argument_bytes = extra.prefetch.argument_bytes;
+    for (uint32_t offset = 0; offset < argument_bytes; offset += CALENDAR_PREFETCH_LINE_BYTES)
+        dc_preload(payload->args, offset);
+    const uint32_t tensor_bytes = extra.prefetch.tensor_bytes;
+    auto *tensors =
+        reinterpret_cast<__gm__ uint64_t *>(reinterpret_cast<uint64_t>(payload->args) - extra.prefetch.tensor_distance);
+    for (uint32_t offset = 0; offset < tensor_bytes; offset += sizeof(simpler::hbg::Tensor))
+        dc_preload(tensors, offset);
+#endif
     call.kernel = reinterpret_cast<PercounterKernelFunc>(function);
     call.arguments = reinterpret_cast<__gm__ int64_t *>(payload->args);
     if (__builtin_expect(cfg.task_timing_slots != nullptr, false)) {

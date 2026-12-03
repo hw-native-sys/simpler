@@ -152,12 +152,21 @@ struct alignas(32) CalendarDispatch {
     uint32_t extra_offset;
 };
 
+inline constexpr uint32_t CALENDAR_PREFETCH_LINE_BYTES = 64;
+
+struct CalendarArgumentPrefetch {
+    uint32_t tensor_distance;  // Backward byte offset from the argument vector to the first descriptor.
+    uint16_t argument_bytes;
+    uint16_t tensor_bytes;
+};
+
 struct CalendarExecutionExtra {
     uint32_t task_id;
     uint32_t local_task_id;
     int32_t shell_task_id;
     uint64_t shell_add_cmd;
     uint64_t predicate_address;
+    CalendarArgumentPrefetch prefetch;
 };
 
 // Only a selected dispatch has this larger extra. Worker numbers and ordinals
@@ -238,10 +247,11 @@ static_assert(sizeof(CalendarRangeHeader) == 40 && sizeof(CalendarPeerFanout) ==
 static_assert(sizeof(CalendarRange) == 64);
 static_assert(sizeof(CalendarExecutionRow) == 16);
 static_assert(sizeof(CalendarDispatch) == 32);
-static_assert(sizeof(CalendarExecutionExtra) == 32);
-static_assert(sizeof(CalendarPeerExtra) == 40 && offsetof(CalendarPeerExtra, execution) == 0);
+static_assert(sizeof(CalendarArgumentPrefetch) == 8);
+static_assert(sizeof(CalendarExecutionExtra) == 40);
+static_assert(sizeof(CalendarPeerExtra) == 48 && offsetof(CalendarPeerExtra, execution) == 0);
 static_assert(sizeof(CalendarPeerEndpoint) == 16 && sizeof(CalendarPeerSend) == 8);
 static_assert(sizeof(CalendarWait) == 16);
-static_assert(sizeof(CalendarSpmdPeerExtra) == 64 && offsetof(CalendarSpmdPeerExtra, execution) == 0);
+static_assert(sizeof(CalendarSpmdPeerExtra) == 80 && offsetof(CalendarSpmdPeerExtra, execution) == 0);
 
 }  // namespace simpler::percounter
