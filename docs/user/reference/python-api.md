@@ -110,13 +110,42 @@ run until graph destruction and checked cleanup. See the
 | `malloc(size) -> Buffer` | L2 only; allocates on this worker's chip |
 | `alloc_child_tensor(worker_id, shapes, dtype) -> Buffer` | Allocates on an L3 worker's chip child; use `Tensor(handle, shapes=shapes, dtype=dtype)` to name a task argument |
 | `free(handle)` | Releases a device `Buffer` returned by either allocation method |
-| `copy_to(dst, src, *, dst_offset=0, src_offset=0, nbytes=None)` | H2D; `dst` is a device `Buffer`, `src` a host `Buffer` from `create_buffer` (at L2, also any torch tensor or writable buffer). `nbytes` defaults to the rest of the host side after `src_offset`, so `copy_to(dst, src)` transfers the whole host backing |
+| `copy_to(dst, src, *, dst_offset=0, src_offset=0, nbytes=None)` | H2D; `dst` is a device `Buffer`, `src` a host `Buffer` from `create_buffer` or `register_upload_tensor` (at L2, also any torch tensor or writable buffer). `nbytes` defaults to the rest of the host side after `src_offset`, so `copy_to(dst, src)` transfers the whole host backing |
 | `copy_from(dst, src, *, dst_offset=0, src_offset=0, nbytes=None)` | D2H; `dst` is the host `Buffer` (at L2, also any writable buffer). Same defaulting, measured from `dst_offset` on the host side |
 | `create_buffer(nbytes) -> Buffer` / `Buffer.close()` | Shared host backing this Worker owns; build a view over `handle.shm.buf`, name it on the wire with `Tensor(handle, shapes=shapes, dtype=dtype)` |
+| `register_upload_tensor(tensor) -> Buffer` | Register a nonempty, contiguous shared CPU tensor on a root L3 before its chip workers fork. Synchronous H2D offsets are relative to this view |
 | `Buffer.host_view()` | CPU view of the local Host backing. Release the view and its derivatives before closing the backing |
 | `release_buffer(buffer)` | Release Worker-owned storage after accepted uses retire. For a mapped Host Buffer, this also releases its cached registration |
 | `Buffer.shm.buf` | CPU bytes of shared Host storage. Host-source domain buffers expose the whole rank window; select slices with `domain.buffer_range(name)`. Device-source HBM buffers have `shm=None` |
 | `remote_malloc` / `remote_free` / `remote_copy_to` / `remote_copy_from` / `remote_export` / `remote_import` / `remote_release_import` | L4 only |
+
+Use CPU weights backed by PyTorch's `file_descriptor` sharing strategy or by
+`torch.from_file(..., shared=True)`. On PyTorch 2.3 and 2.4, registering a file
+mapping requires a readable Linux `/proc/self/maps` to verify the sharing mode.
+Registration rejects private file mappings,
+PyTorch's reference-counted `file_system` shared memory and packed sub-byte
+quantized tensors. Keep the backing file and storage at their registered size
+and sharing mode until release. Keep the original upload handle. Drop any other
+tensor or storage aliases **before** `init()` to let the Worker reclaim the
+last mapping after the upload. Each view registered on the same storage has
+its own handle and must be released separately.
+
+```python
+source = worker.register_upload_tensor(weights)
+del weights
+worker.init()
+device_weights = worker.alloc_child_tensor(0, (source.nbytes,), DataType.UINT8)
+worker.copy_to(device_weights, source)
+worker.release_buffer(source)
+```
+
+For an upload handle, a successful `release_buffer(source)` confirms that the
+parent and every chip child have dropped their registered reference, including
+chips that never copied the source. If a chip fails to acknowledge release,
+the call raises and the source is closed to further copies. Retry with the
+same handle. If a chip has stopped responding permanently, `Worker.close()`
+tears down its process. After a successful live release, resident device
+weights remain available.
 
 A partial update names the **whole allocation plus an offset** — `copy_to(dev, src,
 dst_offset=32, nbytes=16)`. A handle rebuilt at `base + 32` is not an interior view of that

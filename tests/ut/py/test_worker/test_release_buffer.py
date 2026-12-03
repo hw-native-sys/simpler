@@ -21,13 +21,18 @@ own independent check in ``release_buffer``.
 
 from __future__ import annotations
 
+import os
+import sys
 import threading
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
 from _task_interface import DataType, TensorArgType
-from simpler.buffer import AccessMode, create_host_shared_buffer, mint_owner_instance_id, wrap_device_malloc
+from simpler.buffer import AccessMode, create_host_shared_buffer, mint_owner_instance_id, re_export, wrap_device_malloc
 from simpler.orchestrator import Orchestrator
 from simpler.task_interface import CallConfig, TaskArgs
 from simpler.worker import RunHandle, Worker, _RunResources
@@ -486,3 +491,192 @@ class TestReleaseBufferImportBroadcast:
             buf = w.create_buffer(64)
             w.release_buffer(buf)
         assert "reported errors" not in capsys.readouterr().err
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="checks each fork child's Linux shared-memory mapping")
+def test_release_inherited_upload_while_chip_workers_remain_live(monkeypatch):
+    torch = pytest.importorskip("torch")
+    with fake_chip_l3(monkeypatch, device_ids=(0, 1), num_sub_workers=1, init=False) as worker:
+        weights = torch.arange(24, dtype=torch.uint8).share_memory_()[3:19]
+        source = worker.register_upload_tensor(weights)
+        ptr = weights.data_ptr()
+        for line in Path("/proc/self/maps").read_text().splitlines():
+            bounds, _, _, device, inode, *_ = line.split()
+            start, stop = (int(addr, 16) for addr in bounds.split("-"))
+            if start <= ptr < stop:
+                break
+        else:
+            pytest.fail("shared weight mapping missing in the parent")
+        assert int(inode) != 0
+        del weights
+        other = worker.register_upload_tensor(torch.full((8,), 99, dtype=torch.uint8).share_memory_())
+        stale = re_export(source.to_descriptor())
+        worker.init()
+        pids = [os.getpid(), *worker._chip_pids]
+        assert len(pids) == 3
+
+        def has_mapping(pid):
+            entries = Path(f"/proc/{pid}/maps").read_text().splitlines()
+            return any(entry.split()[3:5] == [device, inode] for entry in entries)
+
+        assert all(has_mapping(pid) for pid in pids)
+        assert not has_mapping(worker._sub_pids[0])
+        resident = worker.alloc_child_tensor(0, (8,), DataType.UINT8)
+        worker.copy_to(resident, source, src_offset=4, nbytes=8)
+        worker.release_buffer(source)
+        # The second chip inherited the storage without ever importing or uploading it.
+        assert not any(has_mapping(pid) for pid in pids)
+        worker.release_buffer(source)
+        with pytest.raises(ValueError, match="unknown or released"):
+            worker.copy_to(resident, stale, nbytes=8)
+        result = worker.create_buffer(8)
+        worker.copy_from(result, resident)
+        with result.host_view() as view:
+            assert bytes(view) == bytes(range(7, 15))
+        worker.copy_to(resident, other)
+        worker.copy_from(result, resident)
+        with result.host_view() as view:
+            assert bytes(view) == bytes([99]) * 8
+        worker.release_buffer(other)
+        worker.release_buffer(result)
+        worker.free(resident)
+
+
+def test_upload_registration_uses_shared_contiguous_storage_before_init(monkeypatch, shared_upload_tensor):
+    torch = pytest.importorskip("torch")
+    with fake_chip_l3(monkeypatch, init=False) as worker:
+        with pytest.raises(ValueError, match="shared CPU"):
+            worker.register_upload_tensor(torch.zeros(8))
+        bank = shared_upload_tensor(8)
+        with pytest.raises(ValueError, match="nonempty contiguous"):
+            worker.register_upload_tensor(bank[::2])
+        with pytest.raises(ValueError, match="nonempty contiguous"):
+            worker.register_upload_tensor(bank[:0])
+        source = worker.register_upload_tensor(bank)
+        with pytest.raises(ValueError, match="only valid as a copy_to source"):
+            source.tensor((1,), DataType.UINT8)
+        worker.release_buffer(source)
+        assert source.closed
+        assert bank.sum().item() == 0
+        worker.init()
+        with pytest.raises(RuntimeError, match=r"before init\(\)"):
+            worker.register_upload_tensor(bank)
+
+
+def test_close_retires_upload_registered_without_starting_workers(shared_upload_tensor):
+    worker = Worker(level=3, device_ids=[0], platform="a2a3sim", runtime="tensormap_and_ringbuffer")
+    source = worker.register_upload_tensor(shared_upload_tensor(8))
+    worker.close()
+    assert source.closed
+
+
+@pytest.mark.parametrize("error_reply", [False, True], ids=["missing-reply", "explicit-error"])
+def test_upload_release_retries_only_unconfirmed_chips(monkeypatch, shared_upload_tensor, error_reply):
+    with fake_chip_l3(monkeypatch, device_ids=(0, 1), init=False) as worker:
+        source = worker.register_upload_tensor(shared_upload_tensor(8))
+        stale = re_export(source.to_descriptor())
+        worker.init()
+        resident = worker.alloc_child_tensor(1, (8,), DataType.UINT8)
+
+        def partial_release(worker_types, command, *, digest):
+            (chip_type,) = worker_types
+            assert worker._worker is not None
+            confirmed = worker._worker.control_digest_only(chip_type, 0, command, digest, timeout_s=5)
+            assert confirmed.ok
+            results = [confirmed]
+            if error_reply:
+                results.append(SimpleNamespace(worker_type="NEXT_LEVEL", worker_id=1, ok=False, error_message="busy"))
+            return results
+
+        monkeypatch.setattr(worker, "_broadcast_py_control_results", partial_release)
+        with pytest.raises(RuntimeError, match=r"release unconfirmed on chips \[1\]"):
+            worker.release_buffer(source)
+        with pytest.raises(ValueError, match="unknown or released"):
+            worker.copy_to(resident, stale, nbytes=8)
+        # Only chip 1 still owes a reply. A second broadcast would get the same partial result.
+        with monkeypatch.context() as patch:
+            native = MagicMock(wraps=worker._worker)
+            patch.setattr(worker, "_worker", native)
+            worker.release_buffer(source)
+            worker.release_buffer(source)
+            assert [call.args[1] for call in native.control_digest_only.call_args_list] == [1]
+        worker.free(resident)
+
+
+@pytest.mark.parametrize("initialized", [False, True], ids=["before-fork", "after-fork"])
+def test_upload_release_requires_the_registered_owner_handle(monkeypatch, shared_upload_tensor, initialized):
+    with fake_chip_l3(monkeypatch, init=False) as worker:
+        source = worker.register_upload_tensor(shared_upload_tensor(8))
+        if initialized:
+            worker.init()
+        with pytest.raises(ValueError, match="registered upload handle"):
+            worker.release_buffer(re_export(source.to_descriptor()))
+        with pytest.raises(ValueError, match="different worker"):
+            _l3().release_buffer(source)
+        with closing(
+            create_host_shared_buffer(source.nbytes, mint_owner_instance_id(), source.identity.buffer_id)
+        ) as foreign:
+            forwarded = re_export(source.to_descriptor())
+            forwarded.backend_kind = foreign.backend_kind
+            forwarded.body = foreign.body
+            with pytest.raises(ValueError, match="registered upload handle"):
+                worker.release_buffer(forwarded)
+            if initialized:
+                resident = worker.alloc_child_tensor(0, (source.nbytes,), DataType.UINT8)
+                with pytest.raises(ValueError, match="descriptor differs"):
+                    worker.copy_to(resident, forwarded)
+                worker.copy_to(resident, foreign)
+                worker.copy_to(resident, source)
+                worker.free(resident)
+            worker.release_buffer(foreign)
+        assert not source.closed
+        worker.release_buffer(source)
+        worker.release_buffer(source)
+        assert source.closed
+
+
+def test_upload_copy_cannot_widen_or_switch_registered_views(monkeypatch, shared_upload_tensor):
+    with fake_chip_l3(monkeypatch, init=False) as worker:
+        bank = shared_upload_tensor(16)
+        source = worker.register_upload_tensor(bank[:8])
+        other = worker.register_upload_tensor(bank[8:])
+        del bank
+        source.nbytes = 16
+        worker.init()
+        resident = worker.alloc_child_tensor(0, (16,), DataType.UINT8)
+        with pytest.raises(ValueError, match="descriptor differs"):
+            worker.copy_to(resident, source)
+        source.nbytes = 8
+        source.identity = other.identity
+        with pytest.raises(ValueError, match="descriptor differs"):
+            worker.copy_to(resident, source)
+        worker.release_buffer(source)
+        worker.copy_to(resident, other)
+        worker.release_buffer(other)
+        worker.free(resident)
+
+
+def test_worker_close_drains_upload_release_acknowledgements(monkeypatch, shared_upload_tensor):
+    with fake_chip_l3(monkeypatch, init=False) as worker:
+        source = worker.register_upload_tensor(shared_upload_tensor(8))
+        worker.init()
+        entered_broadcast = threading.Event()
+        close_draining = threading.Event()
+        broadcast = worker._broadcast_py_control_results
+        monkeypatch.setattr(
+            worker, "_hierarchical_start_cv", ObservedCondition(worker._hierarchical_start_cv, close_draining)
+        )
+
+        def blocking_release(*args, **kwargs):
+            entered_broadcast.set()
+            assert close_draining.wait(timeout=5)
+            return broadcast(*args, **kwargs)
+
+        monkeypatch.setattr(worker, "_broadcast_py_control_results", blocking_release)
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            release = executor.submit(worker.release_buffer, source)
+            assert entered_broadcast.wait(timeout=5)
+            worker.close()
+            release.result(timeout=5)
+        with pytest.raises(RuntimeError, match="READY"):
+            worker.release_buffer(source)

@@ -34,6 +34,18 @@ _PYTHON_UT = Path(__file__).resolve().parent
 _ONBOARD = {platform for platform, (_, target) in PLATFORM_MAP.items() if target == "onboard"}
 
 
+@pytest.fixture
+def shared_upload_tensor(tmp_path):
+    torch = pytest.importorskip("torch")
+    if torch.__version__ < "2.5" and sys.platform != "linux":
+        pytest.skip("file-backed uploads on PyTorch below 2.5 require Linux mapping permissions")
+
+    def make_tensor(size):
+        return torch.from_file(str(tmp_path / "weights"), shared=True, size=size, dtype=torch.uint8)
+
+    return make_tensor
+
+
 def _case_arches(item, directories):
     if directories and directories[0] in ARCHS:
         return {directories[0]}

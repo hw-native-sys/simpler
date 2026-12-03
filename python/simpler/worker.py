@@ -137,6 +137,7 @@ from .buffer import (
     ImportRegistry,
     LocalEndpointBufferIdentityAllocator,
     _DeviceBufferSource,
+    _ForkUploadBuffer,
     _wrap_heap_allocation,
     buffer_reference,
     capabilities_for_adapter,
@@ -3589,6 +3590,7 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
     fork_inherited: bool = True,
     expected_parent_pid: int | None = None,
     shared_heap_files: tuple[tuple[bytes, int, tuple[int, ...]], ...] = (),
+    fork_uploads: dict[CanonicalIdentity, _ForkUploadBuffer] | None = None,
 ) -> None:
     """Chip-process handlers for `_run_mailbox_loop`.
 
@@ -3617,6 +3619,7 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
     if provider_region_store is None:
         raise RuntimeError(f"chip_process dev={device_id}: ProviderRegionStore is required before INIT_READY")
     provider_transaction_table = ProviderTransactionTable()
+    fork_uploads = {} if fork_uploads is None else fork_uploads
     import_registry = ImportRegistry(
         ImportContext(
             deployment=DEVICE_AICPU,
@@ -3752,7 +3755,13 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                 # advanced. `_read_control_copy_request` has already bounded both spans.
                 dst_desc, src_desc, n, dst_off, src_off = _read_control_copy_request(mailbox_addr)
                 dst = _copy_span_base(import_registry.materialize(dst_desc).base, dst_off)
-                src = _copy_span_base(import_registry.materialize(src_desc).base, src_off)
+                if sub_cmd == _CTRL_COPY_TO and src_desc.backend_kind == BackendKind.FORK_UPLOAD:
+                    upload = fork_uploads.get(src_desc.identity)
+                    if upload is None:
+                        raise ValueError("copy_to: inherited upload storage is unknown or released")
+                    src = _copy_span_base(upload.copy_source(src_desc), src_off)
+                else:
+                    src = _copy_span_base(import_registry.materialize(src_desc).base, src_off)
                 if sub_cmd == _CTRL_COPY_TO:
                     cw.copy_to(dst, src, n)
                 else:
@@ -3972,7 +3981,12 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                     cw.flush_diagnostics(min(int(timeout_ms), _MAX_FLUSH_TIMEOUT_MS))
                 _DFX_FLUSH_REPORT.pack_into(buf, _CTRL_OFF_RESULT, 0, 0, 0, 0)
             elif sub_cmd == _CTRL_IMPORT_RELEASE:
-                import_registry.unregister(_unpack_identity_wire(_read_control_digest(buf)))
+                identity = _unpack_identity_wire(_read_control_digest(buf))
+                import_registry.unregister(identity)
+                upload = fork_uploads.get(identity)
+                if upload is not None:
+                    upload.close()
+                    del fork_uploads[identity]
             elif sub_cmd == CTRL_GLOBAL_DOMAIN_PREPARE:
                 _handle_ctrl_global_domain_prepare(cw, buf, global_domain_store)
             elif sub_cmd == CTRL_GLOBAL_DOMAIN_IMPORT:
@@ -4757,6 +4771,7 @@ def _chip_process_loop(  # noqa: PLR0913 -- chip-child entry receives binaries, 
     expected_parent_pid: int | None = None,
     shared_heap_files: tuple[tuple[bytes, int, tuple[int, ...]], ...] = (),
     device_group: tuple[str, Sequence[int]] | None = None,
+    fork_uploads: dict[CanonicalIdentity, _ForkUploadBuffer] | None = None,
 ) -> None:
     """Run in the chip child and load host_runtime.so in its own address space.
 
@@ -4895,6 +4910,7 @@ def _chip_process_loop(  # noqa: PLR0913 -- chip-child entry receives binaries, 
             fork_inherited=fork_inherited,
             expected_parent_pid=expected_parent_pid,
             shared_heap_files=shared_heap_files,
+            fork_uploads=fork_uploads,
         )
     finally:
         # After the teardown, whether or not it raised: the C++ side captured
@@ -6159,6 +6175,7 @@ def _forked_child_main(buf: memoryview, label: str, setup, serve, make_group_lea
         prev_term = signal.signal(signal.SIGTERM, _on_cancel)
         try:
             try:
+                _ForkUploadBuffer.discard_unowned_after_fork()
                 ctx = setup()
                 # setup may recursively fork a complete lower-level subtree.
                 # Starting here keeps every C++ writer behind the final fork.
@@ -9861,6 +9878,8 @@ class Worker:
                 raise RuntimeError("Child worker must be NEW (not started/failed/closed) before add_worker()")
             if worker._topology_parent is not None:
                 raise RuntimeError("Child worker is already attached to another parent")
+            if worker._registered_fork_uploads():
+                raise ValueError("registered upload tensors require a root L3; release them before add_worker()")
             worker_id = self._allocate_next_level_worker_id()
             worker._topology_parent = self
             worker._topology_worker_id = worker_id
@@ -10257,6 +10276,13 @@ class Worker:
             and bool(self._config.get("device_ids"))
         )
 
+    def _registered_fork_uploads(self) -> dict[CanonicalIdentity, _ForkUploadBuffer]:
+        return {
+            buffer.registered_descriptor.identity: buffer
+            for buffer in self._buffers.values()
+            if isinstance(buffer, _ForkUploadBuffer) and not buffer.closed
+        }
+
     def _init_hierarchical(self) -> None:
         device_ids = self._config.get("device_ids", [])
         n_sub = self._config.get("num_sub_workers", 0)
@@ -10337,6 +10363,8 @@ class Worker:
             self._next_level_shms.append(shm)
 
         self._exec_chip = self._uses_exec_chip()
+        if (self._exec_chip or not self._is_startup_root) and self._registered_fork_uploads():
+            raise ValueError("registered upload tensors require local forked chip workers on a root L3")
         if not self._exec_chip:
             self._worker = _Worker(self.level) if heap_ring_size is None else _Worker(self.level, int(heap_ring_size))
             return
@@ -10525,6 +10553,8 @@ class Worker:
         self._startup_ready_pids = set()
         self._startup_group_leader_pids = set()
 
+        fork_uploads = self._registered_fork_uploads()
+
         # Fork SubWorker processes (MUST be before any C++ threads)
         for i in range(n_sub):
             pid = os.fork()
@@ -10587,6 +10617,7 @@ class Worker:
                     # mailbox IDLE, so publish INIT_FAILED for a bounded parent
                     # error.
                     try:
+                        _ForkUploadBuffer.discard_unowned_after_fork(fork_uploads)
                         _chip_process_loop(
                             buf,
                             self._l3_bins,
@@ -10615,6 +10646,7 @@ class Worker:
                             collect_across_runs=bool(self._config.get("collect_across_runs", False)),
                             pipeline_depth_request=chip_pipeline_depth_request,
                             automatic_admission=self._automatic_admission_requested,
+                            fork_uploads=fork_uploads,
                         )
                     except BaseException as e:  # noqa: BLE001
                         import traceback as _tb  # noqa: PLC0415
@@ -14783,6 +14815,8 @@ class Worker:
         if not isinstance(obj, Buffer):
             addr, nbytes = host_ptr_nbytes(obj)
             return None, addr, nbytes
+        if writing and (isinstance(obj, _ForkUploadBuffer) or obj.backend_kind == BackendKind.FORK_UPLOAD):
+            raise ValueError(f"Worker.{api}: a registered upload is only valid as a copy_to source")
         if obj.address_space != AddressSpace.HOST:
             raise ValueError(f"Worker.{api}: the host side must be a HOST handle, got {obj.address_space.name}")
         needed = AccessMode.WRITE if writing else AccessMode.READ
@@ -14795,13 +14829,13 @@ class Worker:
     def _require_buffer_host_side(self, host: Buffer | None, api: str) -> Buffer:
         """The host ``Buffer`` a child resolves for an L3+ control-plane copy.
 
-        A forked child reaches host memory only through a backing its ``ImportRegistry`` can
-        materialize, so at L3+ the host end of a copy is a handle, never bare memory.
+        The child resolves the host handle against a shared backing or a registered upload.
         """
         if host is None:
+            sources = " or register_upload_tensor" if api == "copy_to" and self.level == 3 else ""
             raise TypeError(
-                f"Worker.{api}: an L{self.level} host side must be a Buffer from create_buffer "
-                "(write the payload into buffer.shm.buf); raw host memory is L2-only"
+                f"Worker.{api}: an L{self.level} host side must be a Buffer from create_buffer{sources}; "
+                "raw host memory is L2-only"
             )
         return host
 
@@ -14816,9 +14850,9 @@ class Worker:
     ) -> None:
         """H2D: copy ``nbytes`` from ``src_offset`` in host ``src`` to ``dst_offset`` in device ``dst``.
 
-        ``src`` is a host ``Buffer``; the chip child resolves both handles through its
-        ``ImportRegistry`` and reads the host backing directly. At L2 the chip worker shares this
-        process, so a torch tensor or any writable buffer works too.
+        The chip child reads a shared host ``Buffer`` or the tensor view registered with
+        ``register_upload_tensor``. At L2 the chip worker shares this process, so a torch
+        tensor or any writable buffer works too.
 
         ``nbytes`` defaults to the rest of the host side after ``src_offset``, so a plain
         ``copy_to(dst, src)`` still transfers the whole host backing. An offset names a range of the
@@ -14829,6 +14863,12 @@ class Worker:
             dst_offset = dst._relative_offset(dst_offset)
             dst = dst._window
         host, src_addr, host_nbytes = self._host_side_of_copy(src, writing=False, api="copy_to")
+        if (
+            self.level == 2
+            and host is not None
+            and (isinstance(host, _ForkUploadBuffer) or host.backend_kind == BackendKind.FORK_UPLOAD)
+        ):
+            raise ValueError("copy_to: inherited upload storage requires its forked L3 owner")
         dst_offset, src_offset, nbytes = self._copy_extent(
             host_nbytes, dst_offset, src_offset, nbytes, host_side="src", api="copy_to"
         )
@@ -14845,11 +14885,8 @@ class Worker:
             # This worker's lock spans authorization and the native call. `free` and a CommDomain
             # release both take it before revoking an allocation on this chip, so neither can retire
             # the identity in between; `_clear_child_prov` does not, and needs not -- close drains
-            # every leased op before teardown reaches it. The device end is the only end authorized:
-            # it names memory behind a chip boundary, so only owner-side state knows whether that
-            # identity still resolves to a live allocation. A host end is either a Buffer the child
-            # materializes for itself (L3+) or memory already mapped in this process (L2), and the
-            # second is reachable by the caller with or without this API.
+            # every leased op before teardown reaches it. Registered upload sources also
+            # require a live owner entry and the exact descriptor captured before fork.
             with self._child_prov_worker_lock(wid):
                 with self._child_prov_lock:
                     registered = self._require_device_capability_locked(
@@ -14867,10 +14904,23 @@ class Worker:
                 else:
                     assert self._worker is not None
                     assert host is not None
+                    descriptor = host.to_descriptor()
+                    upload = self._lookup_fork_upload(descriptor.identity)
+                    if (
+                        upload is not None
+                        or isinstance(host, _ForkUploadBuffer)
+                        or descriptor.backend_kind == BackendKind.FORK_UPLOAD
+                    ):
+                        if upload is None or upload.closed or upload._pending_release is not None:
+                            raise ValueError("copy_to: inherited upload storage is unknown or released")
+                        if (isinstance(host, _ForkUploadBuffer) and host is not upload) or (
+                            upload.registered_descriptor != descriptor
+                        ):
+                            raise ValueError("copy_to: inherited upload descriptor differs from registration")
                     self._worker.copy_to(
                         wid,
                         registered.to_descriptor(),
-                        host.to_descriptor(),
+                        descriptor,
                         nbytes,
                         dst_offset,
                         src_offset,
@@ -14946,8 +14996,31 @@ class Worker:
                     )
 
     # ------------------------------------------------------------------
-    # Post-fork zero-copy host buffers
+    # Shared host buffers
     # ------------------------------------------------------------------
+
+    def register_upload_tensor(self, tensor) -> Buffer:
+        """Retain a contiguous shared CPU tensor for H2D on a local forked L3.
+
+        Register before init(), and drop other tensor/storage aliases before fork if
+        release_buffer() should reclaim the backing while the chip workers remain live.
+        copy_to() offsets are relative to the registered tensor view.
+        """
+        if self.level != 3 or not self._config.get("device_ids"):
+            raise ValueError("register_upload_tensor requires an L3 with local chip workers")
+        with self._hierarchical_start_cv:
+            if self._lifecycle is not _Lifecycle.NEW or self._topology_parent is not None:
+                raise RuntimeError("register_upload_tensor requires a root L3 before init()")
+            if self._uses_exec_chip():
+                raise ValueError("register_upload_tensor requires forked chip workers; this L3 uses exec")
+            if getattr(getattr(tensor, "device", None), "type", None) != "cpu" or not tensor.is_shared():
+                raise ValueError("register_upload_tensor requires a shared CPU tensor")
+            if not tensor.is_contiguous() or tensor.numel() == 0:
+                raise ValueError("register_upload_tensor requires a nonempty contiguous tensor")
+            buffer = _ForkUploadBuffer(self._burn_buffer_identity(), tensor)
+            with self._registry_lock:
+                self._buffers[int(buffer.identity.buffer_id)] = buffer
+            return buffer
 
     def create_buffer(self, nbytes: int) -> Buffer:
         """Allocate ordinary shared Host storage owned by this Worker."""
@@ -15176,9 +15249,66 @@ class Worker:
             self._chip_import_registry.close()
             self._chip_import_registry = None
 
+    def _lookup_fork_upload(self, identity: CanonicalIdentity) -> _ForkUploadBuffer | None:
+        with self._registry_lock:
+            owner = self._buffers.get(int(identity.buffer_id))
+            if isinstance(owner, _ForkUploadBuffer) and owner.registered_descriptor.identity == identity:
+                return owner
+        return None
+
+    def _retire_fork_upload(self, buffer: _ForkUploadBuffer, *, initialized: bool) -> None:
+        identity = buffer.registered_descriptor.identity
+        buffer_id = int(identity.buffer_id)
+        if bytes(identity.owner_instance_id) != self._owner_instance_id:
+            raise ValueError("release_buffer: inherited upload storage belongs to a different worker")
+        with buffer._host_lock:
+            with self._registry_lock:
+                owner = self._buffers.get(buffer_id)
+                if owner is None and buffer.closed:
+                    return
+                if owner is not buffer:
+                    raise ValueError("release_buffer requires the registered upload handle")
+            buffer.close()
+            self._reexport_by_source.pop(identity, None)
+            if initialized:
+                # SUBs dropped the mapping before reporting startup readiness. Every
+                # chip inherited it, including chips that never received a copy_to.
+                assert self._worker is not None
+                digest = _pack_identity_wire(identity)
+                if buffer._pending_release is None:
+                    buffer._pending_release = set(range(len(self._chip_shms)))
+                    results = self._broadcast_py_control_results(
+                        [WorkerType.NEXT_LEVEL], _CTRL_IMPORT_RELEASE, digest=digest
+                    )
+                else:
+                    results = [
+                        self._worker.control_digest_only(
+                            WorkerType.NEXT_LEVEL,
+                            wid,
+                            _CTRL_IMPORT_RELEASE,
+                            digest,
+                            timeout_s=self._py_control_timeout_s,
+                        )
+                        for wid in sorted(buffer._pending_release)
+                    ]
+                for result in results:
+                    if result.ok and result.worker_type == "NEXT_LEVEL":
+                        buffer._pending_release.discard(result.worker_id)
+                if buffer._pending_release:
+                    errors = self._control_errors(results)
+                    detail = errors[0] if errors else "missing release acknowledgement"
+                    pending = sorted(buffer._pending_release)
+                    raise RuntimeError(f"release_buffer: upload release unconfirmed on chips {pending}: {detail}")
+            with self._registry_lock:
+                del self._buffers[buffer_id]
+
     def release_buffer(self, buffer: Buffer) -> None:
         """Close + unlink one owner Buffer, drop its registry entry, and tell every descendant to
         drop its own cached import for the identity.
+
+        For a registered upload, success means every chip confirmed retirement. A
+        failed or missing acknowledgement seals the source against further copies.
+        Retry with the same handle to collect the outstanding acknowledgements.
 
         Rejects outright if any currently in-flight L3+ run (not yet past ``_cleanup_published``)
         sent this identity as a NEXT_LEVEL or SUB Tensor arg, or any in-flight L2 direct-chip run
@@ -15218,6 +15348,17 @@ class Worker:
         collide with a registry key, and evicting the live entry it names would strand that
         backing."""
         _check_domain_initializer_context(self, "Worker.release_buffer")
+        if isinstance(buffer, _ForkUploadBuffer):
+            with self._hierarchical_start_cv:
+                if self._lifecycle is _Lifecycle.NEW:
+                    self._retire_fork_upload(buffer, initialized=False)
+                    return
+            with self._operation_lease("release_buffer", allow_continuation=True):
+                self._retire_fork_upload(buffer, initialized=True)
+            return
+        identity = buffer.identity
+        if buffer.backend_kind == BackendKind.FORK_UPLOAD or self._lookup_fork_upload(identity) is not None:
+            raise ValueError("release_buffer requires the registered upload handle")
         if not buffer.closed:
             # Exclusive, not shared: `shared()` would already exclude admission and so
             # satisfy the "never mid-callback" argument above, but this keeps the
@@ -15225,24 +15366,22 @@ class Worker:
             # is not on a hot path, so there is nothing to win by weakening it.
             with self._submit_mu.exclusive(), self._hierarchical_start_cv:
                 for handle in self._accepted_run_handles:
-                    if not handle._cleanup_published and buffer.identity in handle._resources.touched_identities:
-                        raise RuntimeError(f"release_buffer: {buffer.identity} is still referenced by an in-flight run")
+                    if not handle._cleanup_published and identity in handle._resources.touched_identities:
+                        raise RuntimeError(f"release_buffer: {identity} is still referenced by an in-flight run")
                 for handle in self._abandoned_run_handles:
-                    if buffer.identity in handle._resources.touched_identities:
+                    if identity in handle._resources.touched_identities:
                         raise RuntimeError(
-                            f"release_buffer: {buffer.identity} is still referenced by an abandoned run "
+                            f"release_buffer: {identity} is still referenced by an abandoned run "
                             f"whose native teardown has not completed"
                         )
             with self._registry_lock:
                 for touched in self._chip_run_touched_identities.values():
-                    if buffer.identity in touched:
-                        raise RuntimeError(
-                            f"release_buffer: {buffer.identity} is still referenced by an in-flight L2 run"
-                        )
+                    if identity in touched:
+                        raise RuntimeError(f"release_buffer: {identity} is still referenced by an in-flight L2 run")
         buffer.close()
-        self._release_import_recursive(buffer.identity)
+        self._release_import_recursive(identity)
         with self._registry_lock:
-            buffer_id = int(buffer.identity.buffer_id)
+            buffer_id = int(identity.buffer_id)
             if self._buffers.get(buffer_id) is buffer:
                 del self._buffers[buffer_id]
 
@@ -16527,6 +16666,7 @@ class Worker:
         return (
             self._has_native_tree()
             or self._comm_generation is not None
+            or bool(self._buffers)
             or bool(self._sub_pids or self._chip_pids or self._next_level_pids)
             or bool(self._sub_shms or self._chip_shms or self._next_level_shms)
             or any(group.process is not None or group.ready_dir is not None for group in self._mpi_l3_groups)
@@ -16557,6 +16697,8 @@ class Worker:
         n_instances = len(self._region_instance_registry._instances)
         if n_instances:
             parts.append(f"{n_instances} region instance(s)")
+        if self._buffers:
+            parts.append(f"{len(self._buffers)} owner buffer(s)")
         if self._live_domains:
             parts.append(f"{len(self._live_domains)} comm domain(s)")
         if self._live_global_domains:

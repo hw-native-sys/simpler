@@ -482,6 +482,103 @@ class Buffer:
             self.shm = None
 
 
+def _is_shared_upload_file(storage, torch_version: str) -> bool:
+    from torch.torch_version import TorchVersion  # noqa: PLC0415
+
+    if storage.filename is None:
+        return False
+    if TorchVersion(torch_version) >= "2.5":
+        return True
+    # PyTorch 2.3 and 2.4 report a filename for MAP_PRIVATE as well as MAP_SHARED.
+    address = storage.data_ptr()
+    try:
+        with open("/proc/self/maps", "rb") as maps:
+            for entry in maps:
+                bounds, permissions, _ = entry.split(maxsplit=2)
+                start, end = (int(part, 16) for part in bounds.split(b"-"))
+                if start <= address < end:
+                    return permissions.endswith(b"s")
+    except OSError as exc:
+        raise ValueError(
+            "register_upload_tensor requires a shared CPU mapping; verifying a file mapping with "
+            "PyTorch below 2.5 requires readable /proc/self/maps"
+        ) from exc
+    return False
+
+
+class _ForkUploadBuffer(Buffer):
+    """One process-local retention of a shared Torch storage across a worker fork."""
+
+    _live: weakref.WeakValueDictionary[int, _ForkUploadBuffer] = weakref.WeakValueDictionary()
+
+    def __init__(self, identity: CanonicalIdentity, tensor) -> None:
+        import torch  # noqa: PLC0415
+
+        if tensor.dtype in (torch.quint4x2, torch.quint2x4):
+            raise ValueError("register_upload_tensor requires byte-addressable elements, got a packed quantized tensor")
+        storage = tensor.untyped_storage()
+        # is_shared() includes private file mappings and torch_shm_manager allocations.
+        # Only shared files and FD-backed allocations can be dropped independently after fork.
+        try:
+            fd = storage._get_shared_fd()
+        except RuntimeError as exc:
+            raise ValueError(
+                "register_upload_tensor requires file_descriptor storage or torch.from_file(shared=True); "
+                "file_system storage uses a process refcount"
+            ) from exc
+        if fd < 0 and not _is_shared_upload_file(storage, torch.__version__):
+            raise ValueError("register_upload_tensor requires a shared CPU mapping; use torch.from_file(shared=True)")
+        self._offset = int(tensor.data_ptr()) - int(storage.data_ptr())
+        nbytes = int(tensor.numel()) * int(tensor.element_size())
+        if self._offset < 0 or self._offset + nbytes > storage.nbytes():
+            raise ValueError("register_upload_tensor: tensor view exceeds its storage")
+        super().__init__(
+            identity=identity,
+            address_space=AddressSpace.HOST,
+            access=AccessMode.READ,
+            backend_kind=BackendKind.FORK_UPLOAD,
+            nbytes=nbytes,
+            owner_worker_path_id=intern_worker_path("L3"),
+        )
+        self._registered_descriptor = self.to_descriptor()
+        self._storage = storage
+        self._pending_release: set[int] | None = None
+        self._live[id(self)] = self
+
+    @classmethod
+    def discard_unowned_after_fork(cls, keep: dict[CanonicalIdentity, _ForkUploadBuffer] | None = None) -> None:
+        # Fork inherits every root's uploads. Only chips of the registering
+        # root can receive a copy or release for them.
+        for upload in list(cls._live.values()):
+            if keep is None or keep.get(upload.registered_descriptor.identity) is not upload:
+                upload.close()
+
+    @property
+    def registered_descriptor(self) -> BufferDescriptor:
+        return self._registered_descriptor
+
+    def __copy__(self):
+        raise TypeError("a registered upload handle cannot be copied")
+
+    def __deepcopy__(self, memo):
+        raise TypeError("a registered upload handle cannot be copied")
+
+    def copy_source(self, descriptor: BufferDescriptor) -> int:
+        storage = self._storage
+        if storage is None or self.closed or self.registered_descriptor != descriptor:
+            raise ValueError("copy_to: inherited upload storage is closed or its descriptor differs")
+        if self._offset + descriptor.nbytes > storage.nbytes():
+            raise ValueError("copy_to: inherited upload storage has shrunk")
+        return int(storage.data_ptr()) + self._offset
+
+    def close(self) -> None:
+        # A child may inherit the parent handle while another thread holds its lock.
+        # The only local resource to retire is this process's reference to the storage.
+        self.closed = True
+        self._storage = None
+        self._live.pop(id(self), None)
+
+
 @contextmanager
 def _owned_host_release(buffer_ref):
     buffer = buffer_ref()
