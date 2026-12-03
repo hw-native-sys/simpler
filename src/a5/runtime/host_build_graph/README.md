@@ -213,7 +213,8 @@ wait events, including the follower's periodic DONE probe, fused producer
 counts, completion and lane retirement. The evaluator predicts completion
 from the latest ready block in a cooperative cohort and uses the measured
 remaining duration from its latest kernel entry. The worker caches the calendar
-with the smallest estimated end time in memory.
+with the smallest estimated end time in memory. The cache retains the placement
+tables for use during binding and scoring.
 
 A repeated Graph in the same submission samples its last matching invocation.
 

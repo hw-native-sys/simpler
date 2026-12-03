@@ -121,44 +121,31 @@ struct RangeCalendarImage {
 namespace range_calendar_detail {
 
 struct Template {
-    CalendarHeader header;
-    std::vector<uint32_t> indexes;
-    std::vector<CalendarRow> rows;
-    std::vector<CalendarLocalJoin> joins;
     std::vector<std::array<uint32_t, 3>> binding_indexes;
     std::vector<bool> polls_task_fanins;
     uint32_t binding_count{0};
     uint32_t rows_offset{0};
-    uint32_t joins_offset{0};
 };
 
-inline bool decode_template(
+inline bool emit_template(
     RangeCalendarImage &image, const CalendarPhase &phase, const CalendarPlan &plan, const HostGraphTemplate *graph,
     uint32_t clusters, Template &result
 ) {
-    if (plan.bytes.size() < sizeof(result.header)) return false;
-    std::memcpy(&result.header, plan.bytes.data(), sizeof(result.header));
-    const auto &header = result.header;
-    if (header.worker_count != clusters * 3 || header.row_count == 0 ||
-        !calendar_detail::read_table(plan, header.index_offset, header.worker_count + 1, &result.indexes) ||
-        !calendar_detail::read_table(plan, header.row_offset, header.row_count, &result.rows) ||
-        !calendar_detail::read_table(plan, header.join_offset, header.join_count, &result.joins))
-        return false;
-
-    result.rows_offset = image.allocate<CalendarExecutionRow>(header.row_count);
-    result.joins_offset = image.allocate<CalendarLocalJoin>(result.joins.size());
-    if (result.rows_offset == 0 || (!result.joins.empty() && result.joins_offset == 0) || result.indexes.front() != 0 ||
-        result.indexes.back() != header.row_count)
-        return false;
-    if (!result.joins.empty())
-        std::memcpy(
-            image.bytes.data() + result.joins_offset, result.joins.data(),
-            result.joins.size() * sizeof(CalendarLocalJoin)
-        );
+    const uint32_t workers = clusters * PLATFORM_CORES_PER_BLOCKDIM;
+    const auto &rows = plan.rows;
+    const auto &joins = plan.joins;
+    const auto &indices = plan.indices;
+    if (!calendar_detail::valid_calendar_indices(plan, workers)) return false;
+    result.rows_offset = image.allocate<CalendarExecutionRow>(rows.size());
+    const uint32_t joins_offset = image.allocate<CalendarLocalJoin>(joins.size());
+    if (result.rows_offset == 0 || (!joins.empty() && joins_offset == 0)) return false;
+    if (!joins.empty())
+        std::memcpy(image.bytes.data() + joins_offset, joins.data(), joins.size() * sizeof(CalendarLocalJoin));
 
     const auto &waits = plan.waits;
-    if (waits.row_waits.size() != header.row_count || waits.row_input_owners.size() != header.row_count ||
-        waits.task_fanins.size() != phase.tasks.size())
+    if (waits.row_waits.size() != rows.size() || waits.row_input_owners.size() != rows.size() ||
+        waits.row_assignments.size() != rows.size() || waits.task_fanins.size() != phase.tasks.size() ||
+        waits.summarized_fanins.size() != phase.tasks.size())
         return false;
     result.binding_indexes.resize(phase.tasks.size());
     result.polls_task_fanins.resize(phase.tasks.size());
@@ -175,13 +162,12 @@ inline bool decode_template(
                 result.binding_indexes[task][role] = result.binding_count++;
         }
     }
-    for (uint32_t worker = 0; worker < header.worker_count; ++worker) {
-        const uint32_t begin = result.indexes[worker];
-        const uint32_t end = result.indexes[worker + 1];
-        if (begin > end || end > header.row_count) return false;
-        const uint32_t lane = worker < clusters ? 0 : 1 + (worker - clusters) % 2;
+    for (uint32_t worker = 0; worker < workers; ++worker) {
+        const uint32_t begin = indices[worker];
+        const uint32_t end = indices[worker + 1];
+        const uint32_t lane = calendar_detail::worker_lane(clusters, worker);
         for (uint32_t i = begin; i < end; ++i) {
-            const auto &row = result.rows[i];
+            const auto &row = rows[i];
             const uint32_t task = static_cast<uint32_t>(percounter_order_task_id(row.entry));
             if (task >= phase.tasks.size()) return false;
             const auto &input = phase.tasks[task];
@@ -192,9 +178,9 @@ inline bool decode_template(
             uint32_t mix_delta = 0;
             uint16_t wait_count = waits.row_waits[i] ? static_cast<uint16_t>(waits.task_fanins[task].size()) : 0;
             if (row.local_join != CALENDAR_NO_JOIN) {
-                if (row.local_join >= result.joins.size()) return false;
-                mix_delta = result.joins_offset + row.local_join * sizeof(CalendarLocalJoin) - offset;
-                if (result.joins[row.local_join].leader_lane != lane) wait_count = 0;
+                if (row.local_join >= joins.size()) return false;
+                mix_delta = joins_offset + row.local_join * sizeof(CalendarLocalJoin) - offset;
+                if (joins[row.local_join].leader_lane != lane) wait_count = 0;
             }
             uint16_t flags = static_cast<uint16_t>(role);
             if (input.sync_start) flags |= CALENDAR_EXEC_SYNC_START;
@@ -211,13 +197,12 @@ inline bool decode_template(
                 const bool summary = (flags & CALENDAR_EXEC_FANIN) != 0;
                 if (lane == 0 || input.is_mix || input.sync_start || input.has_predicate || input.active_mask == 0 ||
                     row.local_join != CALENDAR_NO_JOIN || (!summary && wait_count != 1) ||
-                    (summary && owner != i && wait_count != 0) || owner >= header.row_count ||
-                    waits.row_input_owners[owner] != owner ||
-                    percounter_order_task_id(result.rows[owner].entry) != task)
+                    (summary && owner != i && wait_count != 0) || owner >= rows.size() ||
+                    waits.row_input_owners[owner] != owner || percounter_order_task_id(rows[owner].entry) != task)
                     return false;
                 const uint32_t owner_worker = owner == i ? worker : (lane == 1 ? worker + 1 : worker - 1);
-                const uint32_t owner_begin = result.indexes[owner_worker];
-                if (owner < owner_begin || owner >= result.indexes[owner_worker + 1]) return false;
+                const uint32_t owner_begin = indices[owner_worker];
+                if (owner < owner_begin || owner >= indices[owner_worker + 1]) return false;
                 if (owner == i) {
                     // A summary helper keeps its assignment's begin in mix_delta.
                     flags |= CALENDAR_EXEC_INPUT_OWNER;
@@ -343,15 +328,17 @@ struct VectorMixHandoff {
 };
 
 inline void plan_spmd_notifications(
-    const CalendarPhase &phase, const CalendarWaitPlan &waits, const Template &tmpl,
+    const CalendarPhase &phase, const CalendarPlan &plan, const Template &tmpl,
     std::vector<CalendarPeerEndpoint> &endpoints, std::vector<PeerTask> &peers, RangeCalendarImage &image,
     bool enable_peer_hints
 ) {
     // A wait must already carry a whole-task completion proof. Keep the original
     // counter and the MIX/sync_start rendezvous; only its polling mechanism changes.
+    const auto &waits = plan.waits;
     const size_t tasks = peers.size();
+    const uint32_t workers = static_cast<uint32_t>(plan.indices.size() - 1);
     constexpr int32_t paced_only = -2;
-    const uint32_t clusters = tmpl.header.worker_count / PLATFORM_CORES_PER_BLOCKDIM;
+    const uint32_t clusters = workers / PLATFORM_CORES_PER_BLOCKDIM;
     std::vector<int32_t> producer_for(tasks, -1);
     std::vector<VectorMixHandoff> handoffs;
     bool has_narrow_handoff = false;
@@ -373,7 +360,7 @@ inline void plan_spmd_notifications(
         producer_for[task] = source;
         if (enable_peer_hints && to.active_mask == 7U && static_cast<uint32_t>(to.block_num) == clusters) {
             const bool all_vectors = !from.is_mix && from.core_type_index == 1 &&
-                                     static_cast<uint32_t>(from.block_num) == tmpl.header.worker_count - clusters;
+                                     static_cast<uint32_t>(from.block_num) == workers - clusters;
             const bool narrow_mix = from.is_mix && from.block_num == 1 &&
                                     (from.active_mask == 3U || from.active_mask == 5U) && clusters > 2;
             if (all_vectors || narrow_mix) {
@@ -392,18 +379,18 @@ inline void plan_spmd_notifications(
             }
         }
         // Count distinct vector workers whose next row is the corresponding MIX follower.
-        for (uint32_t worker = clusters; worker < tmpl.header.worker_count; ++worker) {
-            const uint32_t end = tmpl.indexes[worker + 1];
-            for (uint32_t i = tmpl.indexes[worker]; i < end; ++i) {
-                auto &handoff = handoffs[percounter_order_task_id(tmpl.rows[i].entry)];
+        for (uint32_t worker = clusters; worker < workers; ++worker) {
+            const uint32_t end = plan.indices[worker + 1];
+            for (uint32_t i = plan.indices[worker]; i < end; ++i) {
+                auto &handoff = handoffs[percounter_order_task_id(plan.rows[i].entry)];
                 if (handoff.consumer == UINT32_MAX || handoff.last_worker == worker) continue;
                 handoff.last_worker = worker;
                 if (handoff.narrow_source)
                     handoff.source_cluster = (worker - clusters) / (PLATFORM_CORES_PER_BLOCKDIM - 1);
                 if (i + 1 == end) continue;
-                const auto &next = tmpl.rows[i + 1];
+                const auto &next = plan.rows[i + 1];
                 if (percounter_order_task_id(next.entry) == handoff.consumer && next.local_join != CALENDAR_NO_JOIN &&
-                    tmpl.joins[next.local_join].leader_lane == 0)
+                    plan.joins[next.local_join].leader_lane == 0)
                     ++handoff.follower_count;
             }
         }
@@ -411,15 +398,15 @@ inline void plan_spmd_notifications(
         // placements with repeated blocks remain on their existing protocol.
         for (uint32_t worker = 0; has_narrow_handoff && worker < clusters; ++worker) {
             if (endpoints[worker].input_count != 0) continue;
-            const uint32_t first = tmpl.indexes[worker];
-            for (uint32_t i = first; i < tmpl.indexes[worker + 1]; ++i) {
-                const auto &original = tmpl.rows[i];
+            const uint32_t first = plan.indices[worker];
+            for (uint32_t i = first; i < plan.indices[worker + 1]; ++i) {
+                const auto &original = plan.rows[i];
                 const size_t consumer = percounter_order_task_id(original.entry);
                 const int32_t source = producer_for[consumer];
                 if (source < 0) continue;
                 auto &handoff = handoffs[source];
                 if (!handoff.narrow_source || handoff.consumer != consumer || original.local_join == CALENDAR_NO_JOIN ||
-                    tmpl.joins[original.local_join].leader_lane != 0 || worker == handoff.source_cluster)
+                    plan.joins[original.local_join].leader_lane != 0 || worker == handoff.source_cluster)
                     continue;
                 const auto row = image.load<CalendarExecutionRow>(tmpl.rows_offset + i * sizeof(CalendarExecutionRow));
                 if (row.wait_count != 1 || (row.flags & (CALENDAR_EXEC_FANIN | CALENDAR_EXEC_INPUT_OWNER |
@@ -434,7 +421,7 @@ inline void plan_spmd_notifications(
                 if (handoff.follower_count == 1 && handoff.remote_leaders.count() == clusters - 1) {
                     producer_for[handoff.consumer] = paced_only;
                 }
-            } else if (handoff.follower_count == tmpl.header.worker_count - clusters) {
+            } else if (handoff.follower_count == workers - clusters) {
                 producer_for[handoff.consumer] = paced_only;
             }
         }
@@ -445,8 +432,8 @@ inline void plan_spmd_notifications(
     for (size_t worker = 0; worker < endpoints.size(); ++worker) {
         // A worker reserved for a single row uses that row's assigned tokens.
         if (endpoints[worker].input_count != 0) continue;
-        for (uint32_t i = tmpl.indexes[worker]; i < tmpl.indexes[worker + 1]; ++i) {
-            const auto task = static_cast<size_t>(percounter_order_task_id(tmpl.rows[i].entry));
+        for (uint32_t i = plan.indices[worker]; i < plan.indices[worker + 1]; ++i) {
+            const auto task = static_cast<size_t>(percounter_order_task_id(plan.rows[i].entry));
             const int32_t source = producer_for[task];
             if (source == -1) continue;
             const uint32_t offset = tmpl.rows_offset + i * sizeof(CalendarExecutionRow);
@@ -464,7 +451,7 @@ inline void plan_spmd_notifications(
             if (producer.first_spmd_receiver == UINT32_MAX) producer.first_spmd_receiver = worker;
             else if (producer.first_spmd_receiver != worker) producer.multiple_spmd_receivers = true;
             // An adjacent receiver observes whole-task completion directly.
-            if (i > tmpl.indexes[worker] && percounter_order_task_id(tmpl.rows[i - 1].entry) == source) {
+            if (i > plan.indices[worker] && percounter_order_task_id(plan.rows[i - 1].entry) == source) {
                 row.flags |= CALENDAR_EXEC_PACED_WAIT;
                 image.store(offset, row);
                 continue;
@@ -488,15 +475,16 @@ inline void plan_spmd_notifications(
 }
 
 inline std::vector<PeerTask> plan_peer_notifications(
-    const CalendarPhase &phase, const CalendarWaitPlan &waits, const Template &tmpl, RangeCalendarImage &image,
+    const CalendarPhase &phase, const CalendarPlan &plan, const Template &tmpl, RangeCalendarImage &image,
     bool enable_peer_hints
 ) {
+    const auto &waits = plan.waits;
     const size_t tasks = phase.tasks.size();
-    const size_t workers = tmpl.indexes.size() - 1;
+    const size_t workers = plan.indices.size() - 1;
     std::vector<uint32_t> owner(tasks, UINT32_MAX), row(tasks);
     for (uint32_t worker = 0; worker < workers; ++worker) {
-        for (uint32_t i = tmpl.indexes[worker]; i < tmpl.indexes[worker + 1]; ++i) {
-            const auto id = static_cast<size_t>(percounter_order_task_id(tmpl.rows[i].entry));
+        for (uint32_t i = plan.indices[worker]; i < plan.indices[worker + 1]; ++i) {
+            const auto id = static_cast<size_t>(percounter_order_task_id(plan.rows[i].entry));
             const auto &task = phase.tasks[id];
             if (task.is_mix || task.sync_start || task.has_predicate || task.block_num != 1 ||
                 task.subtask_count != 1 || task.active_mask == 0)
@@ -539,7 +527,7 @@ inline std::vector<PeerTask> plan_peer_notifications(
         for (uint32_t i = 0; i < inputs.size(); ++i)
             if (has_vector_sender(inputs[i])) result[inputs[i]].sends.push_back({worker, i});
     }
-    plan_spmd_notifications(phase, waits, tmpl, endpoints, result, image, enable_peer_hints);
+    plan_spmd_notifications(phase, plan, tmpl, endpoints, result, image, enable_peer_hints);
     if (!enable_peer_hints) return {};
 
     const auto suppress_redundant_local_hint = [&](size_t task, size_t cluster, size_t next) {
@@ -549,17 +537,17 @@ inline std::vector<PeerTask> plan_peer_notifications(
         if (!source.is_mix || !source.sync_start || source.block_num <= 1 || targets.size() != 1 ||
             targets[0] != cluster)
             return false;
-        const auto &row = tmpl.rows[next];
-        if (row.local_join == CALENDAR_NO_JOIN || tmpl.joins[row.local_join].leader_lane != 0) return false;
+        const auto &row = plan.rows[next];
+        if (row.local_join == CALENDAR_NO_JOIN || plan.joins[row.local_join].leader_lane != 0) return false;
         const auto &dependencies = waits.task_fanins[percounter_order_task_id(row.entry)];
         return dependencies.size() == 1 && dependencies[0] == static_cast<int32_t>(task);
     };
     const size_t clusters = workers / PLATFORM_CORES_PER_BLOCKDIM;
     for (size_t worker = clusters; worker < workers; ++worker) {
         const size_t cluster = (worker - clusters) / (PLATFORM_CORES_PER_BLOCKDIM - 1);
-        const size_t end = tmpl.indexes[worker + 1];
-        for (size_t i = tmpl.indexes[worker]; i < end; ++i) {
-            const auto task = percounter_order_task_id(tmpl.rows[i].entry);
+        const size_t end = plan.indices[worker + 1];
+        for (size_t i = plan.indices[worker]; i < end; ++i) {
+            const auto task = percounter_order_task_id(plan.rows[i].entry);
             if (result[task].spmd_targets.empty()) continue;
             const uint32_t offset = tmpl.rows_offset + i * sizeof(CalendarExecutionRow);
             auto execution = image.load<CalendarExecutionRow>(offset);
@@ -658,6 +646,7 @@ inline bool build_range_calendar(
         const auto &input = inputs[p];
         if (input.phase == nullptr || input.plan == nullptr) return false;
         const auto &phase = *input.phase;
+        const auto &plan = *input.plan;
         const auto *invocation = phase.invocation < 0 ? nullptr : &graphs.invocations[phase.invocation];
         const auto *graph = invocation == nullptr ? nullptr : &graphs.templates[invocation->template_index];
         const int32_t shell = invocation == nullptr ? -1 : static_cast<int32_t>(invocation->shell_task_id);
@@ -665,14 +654,14 @@ inline bool build_range_calendar(
         const uint32_t base = graph == nullptr ? 0 : body_base[phase.invocation];
         auto [entry, inserted] = templates.try_emplace(input.plan.get());
         auto &tmpl = entry->second;
-        if (inserted && !decode_template(image, phase, *input.plan, graph, clusters, tmpl)) return false;
+        if (inserted && !emit_template(image, phase, plan, graph, clusters, tmpl)) return false;
 
         std::vector<uint32_t> fused_consumers;
         std::vector<bool> fused_producers;
         std::vector<PeerTask> peer_tasks;
         if (inputs.size() == 1 && graphs.invocation_count == 0) {
-            materialize_fused_fanins(phase, input.plan->waits, image, fused_consumers, fused_producers);
-            peer_tasks = plan_peer_notifications(phase, input.plan->waits, tmpl, image, enable_peer_hints);
+            materialize_fused_fanins(phase, plan.waits, image, fused_consumers, fused_producers);
+            peer_tasks = plan_peer_notifications(phase, plan, tmpl, image, enable_peer_hints);
             if (!prepare_peer_fanouts(image, peer_tasks)) return false;
             if ((image.peer_single_waits || image.peer_double_waits || image.peer_spmd_edges) &&
                 !image.peer_endpoints_offset)
@@ -687,7 +676,7 @@ inline bool build_range_calendar(
         std::vector<bool> polled(phase.tasks.size(), false);
         for (size_t task = 0; task < phase.tasks.size(); ++task) {
             if (!tmpl.polls_task_fanins[task]) continue;
-            for (int32_t predecessor : input.plan->waits.task_fanins[task]) {
+            for (int32_t predecessor : plan.waits.task_fanins[task]) {
                 if (predecessor < 0 || static_cast<size_t>(predecessor) >= polled.size()) return false;
                 polled[predecessor] = true;
             }
@@ -721,8 +710,8 @@ inline bool build_range_calendar(
             }
             uint32_t wait_offset = 0;
             if (tmpl.polls_task_fanins[task]) {
-                const auto &producers = input.plan->waits.task_fanins[task];
-                const bool fanin = input.plan->waits.summarized_fanins[task];
+                const auto &producers = plan.waits.task_fanins[task];
+                const bool fanin = plan.waits.summarized_fanins[task];
                 const uint32_t group = fused_consumers.empty() ? UINT32_MAX : fused_consumers[task];
                 wait_offset = image.allocate<CalendarWait>(producers.size() + fanin);
                 if (wait_offset == 0) return false;
@@ -773,17 +762,17 @@ inline bool build_range_calendar(
             if (graph != nullptr) image.store(patch_offset + global * sizeof(CalendarDispatchPatch), patch);
         }
 
-        const uint32_t samples = input.sample ? image.allocate<CalendarTiming>(tmpl.header.row_count) : 0;
+        const uint32_t samples = input.sample ? image.allocate<CalendarTiming>(plan.rows.size()) : 0;
         if (input.sample && samples == 0) return false;
         image.sample_offsets.push_back(samples);
 
-        const uint32_t pmu = pmu_outer_tasks == nullptr ? 0 : image.allocate<CalendarPmuCell>(tmpl.header.row_count);
+        const uint32_t pmu = pmu_outer_tasks == nullptr ? 0 : image.allocate<CalendarPmuCell>(plan.rows.size());
         if (pmu_outer_tasks != nullptr) {
             if (pmu == 0) return false;
-            for (uint32_t i = 0; i < tmpl.header.row_count; ++i) {
+            for (uint32_t i = 0; i < plan.rows.size(); ++i) {
                 const auto row = image.load<CalendarExecutionRow>(tmpl.rows_offset + i * sizeof(CalendarExecutionRow));
                 if ((row.flags & CALENDAR_EXEC_CONTROL) != 0) continue;
-                const auto task = static_cast<uint32_t>(percounter_order_task_id(tmpl.rows[i].entry));
+                const auto task = static_cast<uint32_t>(percounter_order_task_id(plan.rows[i].entry));
                 const uint32_t role = row.flags & CALENDAR_EXEC_ROLE_MASK;
                 const auto kernel_id = graph == nullptr ? pmu_outer_tasks[phase.task_ids[task]].kernel_ids[role] :
                                                           graph->tasks[phase.task_ids[task]].kernel_ids[role];
@@ -806,19 +795,19 @@ inline bool build_range_calendar(
         // Other workers can finish their ranges while this one settles the records.
         uint32_t exit_worker = 0;
         if (!exit_tasks.empty()) {
-            while (exit_worker < workers && tmpl.indexes[exit_worker] == tmpl.indexes[exit_worker + 1])
+            while (exit_worker < workers && plan.indices[exit_worker] == plan.indices[exit_worker + 1])
                 ++exit_worker;
             if (exit_worker == workers) return false;
         }
 
         uint32_t longest = 0;
         for (uint32_t worker = 0; worker < workers; ++worker) {
-            const uint32_t first = tmpl.indexes[worker];
-            const uint32_t last = tmpl.indexes[worker + 1];
+            const uint32_t first = plan.indices[worker];
+            const uint32_t last = plan.indices[worker + 1];
             longest = std::max(longest, last - first);
             uint32_t need = 0;
             const auto required = [&](uint32_t row) {
-                const uint32_t task = static_cast<uint32_t>(percounter_order_task_id(tmpl.rows[row].entry));
+                const uint32_t task = static_cast<uint32_t>(percounter_order_task_id(plan.rows[row].entry));
                 return std::min(
                     static_cast<uint32_t>(phase.tasks.size()),
                     (task / PERCOUNTER_GRAPH_SLICE_TASKS + 1) * PERCOUNTER_GRAPH_SLICE_TASKS

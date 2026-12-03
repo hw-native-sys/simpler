@@ -163,7 +163,7 @@ TEST(CalendarPhases, CubeFanoutKeepsPacedPollingWithoutDmbEndpoints) {
     std::vector<CalendarPhase> phases;
     ASSERT_TRUE(plan_calendar_phases(tasks, {}, &phases));
     auto plan = std::make_shared<CalendarPlan>();
-    ASSERT_TRUE(calendar_detail::pack(placement, phases[0].tasks, tasks.size(), 0, plan.get()));
+    ASSERT_TRUE(calendar_detail::pack(placement, phases[0].tasks, tasks.size(), plan.get()));
     for (const bool hints : {false, true}) {
         RangeCalendarImage image;
         ASSERT_TRUE(
@@ -197,7 +197,7 @@ TEST(CalendarPhases, TwoCubePublishersKeepIndividualCompletionWaits) {
         for (uint32_t i = 0; i < tasks.size(); ++i)
             placement.workers[i].push_back({{percounter_order_entry(i, 0, 1), CALENDAR_NO_JOIN, 0}, i});
         auto plan = std::make_shared<CalendarPlan>();
-        ASSERT_TRUE(calendar_detail::pack(placement, phases[0].tasks, tasks.size(), 0, plan.get()));
+        ASSERT_TRUE(calendar_detail::pack(placement, phases[0].tasks, tasks.size(), plan.get()));
         ASSERT_EQ(plan->waits.task_fanins[2], fanins[2]);
 
         RangeCalendarImage image;
@@ -427,7 +427,7 @@ std::shared_ptr<CalendarPlan> place_mix_blocks(
         }
     }
     auto plan = std::make_shared<CalendarPlan>();
-    if (!calendar_detail::pack(placement, phase.tasks, shape.row_count, 0, plan.get())) return nullptr;
+    if (!calendar_detail::pack(placement, phase.tasks, shape.row_count, plan.get())) return nullptr;
     return plan;
 }
 
@@ -1112,7 +1112,7 @@ TEST(CalendarPhases, ControlRetirementProofIsScopedToTheActualLane) {
             calendar_detail::append_block(&state, 1, tasks[id], shape.tasks[id], id, 0, {0, mask, 0}, id, {});
         }
         CalendarPlan plan;
-        ASSERT_TRUE(calendar_detail::pack(state, tasks, shape.row_count, 0, &plan));
+        ASSERT_TRUE(calendar_detail::pack(state, tasks, shape.row_count, &plan));
         EXPECT_TRUE(plan.waits.task_fanins[controls].empty());
         EXPECT_EQ(plan.waits.task_fanins[controls + 1], (std::vector<int32_t>{0}));
     }
@@ -1136,12 +1136,11 @@ TEST(CalendarPhases, BackfillPreservesTheSelectedCubeGroupAgainstMix) {
         tasks, 1, costs, &plan, CalendarBlockOrder::SUBMISSION, 10, CalendarPriority::LONGEST_ROW, true
     ));
     calendar_detail::Shape shape;
-    calendar_detail::CalendarLayout layout;
     ASSERT_TRUE(calendar_detail::describe(tasks, 1, costs, &shape));
-    ASSERT_TRUE(calendar_detail::read_calendar_layout(tasks, 1, shape, plan, layout));
-    ASSERT_GE(layout.indices[1], 2U);
-    EXPECT_EQ(percounter_order_task_id(layout.rows[0].entry), 3);
-    EXPECT_EQ(percounter_order_task_id(layout.rows[1].entry), 2);
+    ASSERT_TRUE(calendar_detail::validate_calendar_layout(tasks, 1, shape, plan));
+    ASSERT_GE(plan.indices[1], 2U);
+    EXPECT_EQ(percounter_order_task_id(plan.rows[0].entry), 3);
+    EXPECT_EQ(percounter_order_task_id(plan.rows[1].entry), 2);
 }
 
 TEST(CalendarEvents, ScoresTheWaitProtocolOfEachPlacement) {
@@ -1164,7 +1163,7 @@ TEST(CalendarEvents, ScoresTheWaitProtocolOfEachPlacement) {
         append(1, 0, 1);
         append(2, 0, 0);
         append(2, 1, second_consumer_cluster);
-        return calendar_detail::pack(state, tasks, shape.row_count, 0, plan);
+        return calendar_detail::pack(state, tasks, shape.row_count, plan);
     };
 
     CalendarPlan summarized;
@@ -1228,12 +1227,12 @@ TEST(CalendarEvents, ChargesDirectProbesInWaitListOrder) {
     costs.direct_observe_cycles = 3;
     CalendarPlan plan;
     uint64_t cycles = 0;
-    ASSERT_TRUE(calendar_detail::pack(state, tasks, shape.row_count, 0, &plan));
+    ASSERT_TRUE(calendar_detail::pack(state, tasks, shape.row_count, &plan));
     ASSERT_TRUE(evaluate_calendar_events(tasks, 3, plan, row_costs, costs, &cycles));
     EXPECT_EQ(cycles, 14U);
     const int32_t reversed[] = {1, 0};
     tasks[2].fanin_ids = reversed;
-    ASSERT_TRUE(calendar_detail::pack(state, tasks, shape.row_count, 0, &plan));
+    ASSERT_TRUE(calendar_detail::pack(state, tasks, shape.row_count, &plan));
     ASSERT_TRUE(evaluate_calendar_events(tasks, 3, plan, row_costs, costs, &cycles));
     EXPECT_EQ(cycles, 17U);
 }
@@ -1260,7 +1259,7 @@ TEST(CalendarEvents, AHelperServicesReleasedCreditsSerially) {
         calendar_detail::append_block(&state, 2, tasks[4], shape.tasks[4], 4, block, {block, 1, 0}, 0, row_costs);
     }
     CalendarPlan plan;
-    ASSERT_TRUE(calendar_detail::pack(state, tasks, shape.row_count, 0, &plan));
+    ASSERT_TRUE(calendar_detail::pack(state, tasks, shape.row_count, &plan));
     ASSERT_TRUE(plan.waits.summarized_fanins[4]);
 
     CalendarEventCosts costs;
@@ -1296,7 +1295,7 @@ TEST(CalendarEvents, JoinsLocalMixRolesBeforeTheStartCohort) {
     append(2, 0, 0);
     append(2, 1, 1);
     CalendarPlan plan;
-    ASSERT_TRUE(calendar_detail::pack(state, tasks, shape.row_count, 0, &plan));
+    ASSERT_TRUE(calendar_detail::pack(state, tasks, shape.row_count, &plan));
 
     CalendarEventCosts costs;
     costs.row_prepare_cycles = 1;
@@ -1314,13 +1313,8 @@ TEST(CalendarEvents, RejectsALaneOrderThatInvertsAnExecutionDependency) {
     const auto tasks = cube_tasks(fanins);
     CalendarPlan plan;
     ASSERT_TRUE(build_static_calendar(tasks, 1, {}, &plan));
-    CalendarHeader header{};
-    std::memcpy(&header, plan.bytes.data(), sizeof(header));
-    ASSERT_EQ(header.row_count, 2U);
-    CalendarRow rows[2]{};
-    std::memcpy(rows, plan.bytes.data() + header.row_offset, sizeof(rows));
-    std::swap(rows[0], rows[1]);
-    std::memcpy(plan.bytes.data() + header.row_offset, rows, sizeof(rows));
+    ASSERT_EQ(plan.rows.size(), 2U);
+    std::swap(plan.rows[0], plan.rows[1]);
     std::swap(plan.logical_row_by_packed[0], plan.logical_row_by_packed[1]);
     plan.waits.row_waits = {true, false};
 

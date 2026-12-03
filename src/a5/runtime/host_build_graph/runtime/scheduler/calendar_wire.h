@@ -38,22 +38,6 @@ inline constexpr uint32_t CALENDAR_NO_JOIN = UINT32_MAX;
 inline constexpr uint32_t CALENDAR_NO_INPUT_OWNER = UINT32_MAX;
 inline constexpr uint32_t CALENDAR_COUNT_MASK = 0x00ff'ffff;
 
-// Offsets are relative to the start of this immutable image in GM.
-struct CalendarHeader {
-    uint32_t worker_count;
-    uint32_t row_count;
-    uint32_t join_count;
-    uint32_t index_offset;
-    uint32_t row_offset;
-    uint32_t join_offset;
-};
-
-struct CalendarRow {
-    uint64_t entry;
-    uint32_t local_join;
-    uint32_t reserved;
-};
-
 struct CalendarLocalJoin {
     uint32_t arrive[3];  // One-based ordinal on the corresponding cluster lane, zero if absent.
     uint32_t leader_lane;
@@ -67,8 +51,6 @@ struct alignas(64) CalendarTiming {
     alignas(64) uint64_t defer_completion;
 };
 
-static_assert(sizeof(CalendarHeader) == 24);
-static_assert(sizeof(CalendarRow) == 16);
 static_assert(sizeof(CalendarLocalJoin) == 16);
 static_assert(sizeof(CalendarTiming) == 128);
 

@@ -1083,21 +1083,15 @@ TEST(PercounterCalendar, SyncMixReservesDistinctClustersAndWaitsForWholePredeces
     const std::vector<CalendarRowCost> durations{{5, 0}, {2, 0}, {3, 0}, {4, 0}, {7, 0}, {2, 0}};
     ASSERT_TRUE(build_static_calendar(inputs, 2, durations, &plan));
 
-    CalendarHeader header{};
-    std::memcpy(&header, plan.bytes.data(), sizeof(header));
-    ASSERT_EQ(header.worker_count, 6);
-    ASSERT_EQ(header.row_count, 6);
-    EXPECT_EQ(header.join_count, 2);
-    std::array<uint32_t, 7> indices{};
-    std::array<CalendarRow, 6> rows{};
-    ASSERT_LE(header.index_offset + sizeof(indices), plan.bytes.size());
-    ASSERT_LE(header.row_offset + sizeof(rows), plan.bytes.size());
-    std::memcpy(indices.data(), plan.bytes.data() + header.index_offset, sizeof(indices));
-    std::memcpy(rows.data(), plan.bytes.data() + header.row_offset, sizeof(rows));
+    const auto &indices = plan.indices;
+    const auto &rows = plan.rows;
+    ASSERT_EQ(indices.size(), 7U);
+    ASSERT_EQ(rows.size(), 6U);
+    EXPECT_EQ(plan.joins.size(), 2U);
     ASSERT_TRUE(std::is_sorted(indices.begin(), indices.end()));
     ASSERT_EQ(indices.back(), rows.size());
     std::array<int32_t, 2> cubes{-1, -1}, vectors{-1, -1};
-    for (uint32_t worker = 0; worker < header.worker_count; ++worker) {
+    for (uint32_t worker = 0; worker + 1 < indices.size(); ++worker) {
         for (uint32_t i = indices[worker]; i < indices[worker + 1]; ++i) {
             const auto entry = rows[i].entry;
             if (percounter_order_task_id(entry) != 1) continue;
@@ -1213,7 +1207,6 @@ TEST(PercounterCalendar, MeasuredPriorityAdvancesCubeThatUnblocksVector) {
     ASSERT_TRUE(evaluate_static_calendar(inputs, 1, measured, durations, &measured_cycles));
     EXPECT_EQ(measured_cycles, 17);  // Vector overlaps the shorter Cube task.
     EXPECT_EQ(measured.logical_row_by_packed.front(), 1);
-    EXPECT_EQ(measured.predicted_cycles, measured_cycles);
 
     constexpr uint64_t one_us_cycles = 1000;
     ASSERT_TRUE(evaluate_static_calendar(inputs, 1, cold, durations, &cold_cycles, one_us_cycles));
