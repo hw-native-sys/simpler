@@ -235,6 +235,7 @@ from .comm_region import (
     project_region_allocation_spec,
     validate_single_owner_region_shape,
 )
+from .device_memory import DynamicDeviceMemory, FixedDeviceMemory
 from .global_comm_domain import (
     CTRL_GLOBAL_DOMAIN_COPY_FROM,
     CTRL_GLOBAL_DOMAIN_COPY_TO,
@@ -14410,6 +14411,34 @@ class Worker:
         if worker_id < 0 or worker_id >= len(self._chip_shms):
             raise IndexError(f"worker_id {worker_id} out of range (have {len(self._chip_shms)} chips)")
 
+    def device_memory(self, *, worker_id: int | None = None) -> DynamicDeviceMemory | FixedDeviceMemory:
+        """Select the memory operations supported by an initialized chip.
+
+        An L2 Worker owns chip 0. An L3 Worker requires the logical child rank
+        in its device list, independently of the child's physical device ID.
+        """
+        with self._operation_lease("device_memory"):
+            if self.level not in (2, 3):
+                raise NotImplementedError("device_memory requires an L2 or L3 chip owner")
+            if worker_id is None:
+                if self.level == 3:
+                    raise TypeError("L3 device_memory requires an explicit worker_id")
+                worker_id = 0
+            if isinstance(worker_id, bool):
+                raise TypeError("worker_id must be an integer chip rank")
+            rank = operator.index(worker_id)
+            self._check_device_memory_rank(rank)
+            if self._has_fixed_memory_windows(rank):
+                return FixedDeviceMemory(self, rank)
+            return DynamicDeviceMemory(self, rank)
+
+    def _check_device_memory_rank(self, worker_id: int) -> None:
+        if self.level == 2:
+            if worker_id != 0:
+                raise IndexError("L2 has only chip worker 0")
+        else:
+            self._check_chip_worker_id(worker_id)
+
     def _has_fixed_memory_windows(self, worker_id: int) -> bool:
         if self.level == 2:
             return getattr(self._chip_worker, "has_fixed_memory_windows", False) is True
@@ -14439,12 +14468,15 @@ class Worker:
     def get_base_addr(
         self, memory: str | None = None, *, coreid: int | None = None, worker_id: int = 0
     ) -> FixedMemoryAddress:
-        """Return the start of an initialized WSE memory window.
+        """Return the start of an initialized fixed memory window.
 
         Specify a Core ID for local application SRAM or `memory="global"` for
         configured global memory. At L3, `worker_id` selects the chip. Adding
         a byte offset produces an address usable with copy_to, copy_from and tensor().
         """
+        return self._get_fixed_memory_address(worker_id, memory, coreid)
+
+    def _get_fixed_memory_address(self, worker_id: int, memory: str | None, coreid: int | None) -> FixedMemoryAddress:
         if memory is None:
             memory = "local" if coreid is not None else "global"
         if memory == "local" and coreid is not None:
@@ -14457,13 +14489,9 @@ class Worker:
             raise ValueError('specify memory="local" with coreid, or memory="global" without coreid')
         worker_id = operator.index(worker_id)
         with self._operation_lease("get_base_addr"), self._device_control_admission("get_base_addr"):
-            if self.level == 2:
-                if worker_id != 0:
-                    raise IndexError("L2 has only chip worker 0")
-            elif self.level == 3:
-                self._check_chip_worker_id(worker_id)
-            else:
+            if self.level not in (2, 3):
                 raise NotImplementedError("get_base_addr requires an L2 or L3 chip owner")
+            self._check_device_memory_rank(worker_id)
             if not self._has_fixed_memory_windows(worker_id):
                 raise NotImplementedError("chip runtime does not expose fixed memory windows")
             with self._child_prov_worker_lock(worker_id):
@@ -14473,7 +14501,7 @@ class Worker:
                 if window is None:
                     base, nbytes = self._query_fixed_memory_window(worker_id, core)
                     if not base or not nbytes:
-                        raise ValueError(f"WSE {memory} memory window is unavailable")
+                        raise ValueError(f"{memory} memory window is unavailable")
                     identity = self._burn_buffer_identity()
                     window = wrap_vmm_window(
                         base,
@@ -14501,31 +14529,7 @@ class Worker:
         """
         if self.level != 2:
             raise TypeError("worker.malloc is L2-only; at L3+ use worker.alloc_child_tensor(worker_id, ...)")
-        with self._operation_lease("malloc"):
-            if self._has_fixed_memory_windows(0):
-                raise NotImplementedError("WSE uses fixed memory windows; use get_base_addr instead of malloc")
-            assert self._chip_worker is not None
-            # Burned before native malloc. A failed malloc leaves that id unused.
-            identity = self._burn_buffer_identity()
-            # L2 is a single chip; worker_id is meaningless there, so the provenance is keyed
-            # on the canonical worker 0.
-            with self._child_prov_lock:
-                ptr = (
-                    self._allocate_exportable(identity, int(size), 0)
-                    if exportable
-                    else int(self._chip_worker.malloc(int(size)))
-                )
-                handle = wrap_device_malloc(
-                    ptr,
-                    int(size),
-                    bytes(identity.owner_instance_id),
-                    int(identity.buffer_id),
-                    f"L{self.level}",
-                    generation=int(identity.generation),
-                    owner_worker_id=0,
-                )
-                self._record_device_alloc(handle)
-        return handle
+        return self._malloc_device_buffer(0, size, exportable=exportable, api="malloc")
 
     def alloc_child_tensor(self, worker_id: int, shapes: tuple[int, ...], dtype, *, exportable: bool = False) -> Buffer:
         """Allocate device memory on next-level ``worker_id`` sized for ``shapes`` × ``dtype``; returns a
@@ -14542,33 +14546,32 @@ class Worker:
         for s in shapes:
             nbytes *= int(s)
         self._check_chip_worker_id(int(worker_id))
-        assert self._worker is not None
-        # The lease is re-entrant, so calling this inside the orch fn (the run already holds it) nests
-        # safely, and calling it outside a run acquires it fresh. Identity is burned before the
-        # device-operation lock and native malloc, so exhaustion allocates nothing.
-        with (
-            self._operation_lease("alloc_child_tensor"),
-            self._device_control_admission("alloc_child_tensor"),
-        ):
-            if self._has_fixed_memory_windows(int(worker_id)):
-                raise NotImplementedError(
-                    "chip uses fixed memory windows; use get_base_addr instead of alloc_child_tensor"
-                )
+        return self._malloc_device_buffer(int(worker_id), nbytes, exportable=exportable, api="alloc_child_tensor")
+
+    def _malloc_device_buffer(self, worker_id: int, size: int, *, exportable: bool, api: str) -> Buffer:
+        with self._operation_lease(api), self._device_control_admission(api):
+            self._check_device_memory_rank(worker_id)
+            if self._has_fixed_memory_windows(worker_id):
+                raise NotImplementedError(f"chip uses fixed memory windows; use get_base_addr instead of {api}")
             identity = self._burn_buffer_identity()
-            with self._child_prov_worker_lock(int(worker_id)):
-                ptr = (
-                    self._allocate_exportable(identity, int(nbytes), int(worker_id))
-                    if exportable
-                    else int(self._worker.malloc(int(worker_id), int(nbytes)))
-                )
+            nbytes = int(size)
+            with self._child_prov_worker_lock(worker_id):
+                if exportable:
+                    ptr = self._allocate_exportable(identity, nbytes, worker_id)
+                elif self.level == 2:
+                    assert self._chip_worker is not None
+                    ptr = int(self._chip_worker.malloc(nbytes))
+                else:
+                    assert self._worker is not None
+                    ptr = int(self._worker.malloc(worker_id, nbytes))
                 handle = wrap_device_malloc(
                     ptr,
-                    int(nbytes),
+                    nbytes,
                     bytes(identity.owner_instance_id),
                     int(identity.buffer_id),
                     f"L{self.level}",
                     generation=int(identity.generation),
-                    owner_worker_id=int(worker_id),
+                    owner_worker_id=worker_id,
                 )
                 with self._child_prov_lock:
                     self._record_device_alloc(handle)
@@ -14771,22 +14774,29 @@ class Worker:
         Failed VMM cleanup revokes use but retains a private cleanup target. Retry free with
         the same Buffer identity, or close the Worker; do not submit/copy/export it again.
         """
+        self._free_device_buffer(handle)
+
+    def _free_device_buffer(self, handle: Buffer | FixedMemoryAddress, worker_id: int | None = None) -> None:
         if isinstance(handle, FixedMemoryAddress):
             raise NotImplementedError("fixed memory windows belong to the Worker and cannot be freed")
         if handle._source_registration is not None:
             raise ValueError("Worker.free: borrowed storage is released by its allocator, never Worker.free")
         self._refuse_free_while_in_flight(handle)
-        if self.level != 2 and not self._chip_shms:
+        if worker_id is None and self.level != 2 and not self._chip_shms:
             self._check_chip_worker_id(0)
-        # Lock selection comes from the private registration snapshot. A caller may mutate the
-        # public handle, but cannot redirect a free to another chip.
-        allocation = self._vmm_buffers.get(handle.identity)
-        cleanup = allocation.cleanup if allocation is not None else None
-        wid = cleanup.owner_worker_id if cleanup is not None else self._device_worker_for(handle.identity, api="free")
-        if self.level != 2:
-            self._check_chip_worker_id(wid)
-        with self._operation_lease("free"), self._device_control_admission("free"):
-            with self._child_prov_worker_lock(wid):
+        with self._operation_lease("free"):
+            # Lock selection comes from the private registration snapshot. A caller may mutate the
+            # public handle, but cannot redirect a free to another chip.
+            allocation = self._vmm_buffers.get(handle.identity)
+            cleanup = allocation.cleanup if allocation is not None else None
+            wid = (
+                cleanup.owner_worker_id if cleanup is not None else self._device_worker_for(handle.identity, api="free")
+            )
+            if worker_id is not None and wid != worker_id:
+                raise ValueError(f"free: buffer belongs to worker_id {wid}, selected worker_id {worker_id}")
+            if self.level != 2:
+                self._check_chip_worker_id(wid)
+            with self._device_control_admission("free"), self._child_prov_worker_lock(wid):
                 # L2 submission publishes its accepted identities under this same chip lock.
                 # The earlier fast refusal may precede that publication.
                 if self.level == 2:
@@ -15281,8 +15291,12 @@ class Worker:
         """
         _check_domain_initializer_context(self, "Worker.alloc_shared_tensor")
         assert self._orch is not None, "alloc_shared_tensor requires an L3+ orchestration context"
+        return self._alloc_heap_tensor(self._orch, shapes, dtype)
+
+    def _alloc_heap_tensor(self, orch: Orchestrator, shapes: Sequence[int], dtype) -> Buffer:
+        dimensions = [int(s) for s in shapes]
         identity = self._burn_buffer_identity()
-        va, descriptor = self._orch._o._alloc_shared_buffer(list(int(s) for s in shapes), dtype, identity)
+        va, descriptor = orch._o._alloc_shared_buffer(dimensions, dtype, identity)
         return _wrap_heap_allocation(int(va), descriptor, identity, f"L{self.level}")
 
     def make_tensor_arg(self, tensor, shapes: tuple[int, ...], dtype: int, *, strides: tuple[int, ...] | None = None):

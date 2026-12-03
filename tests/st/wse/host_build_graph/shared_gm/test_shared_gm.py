@@ -87,9 +87,10 @@ def run_case(output, devices, platform="wsesim"):
     read = worker.register(build_reader(platform))
     try:
         worker.init()
-        kv = [worker.get_base_addr(memory="global", worker_id=i) + KV_OFFSET for i in range(2)]
+        memory = [worker.device_memory(worker_id=rank) for rank in range(2)]
+        kv = [chip.get_base_addr(memory="global") + KV_OFFSET for chip in memory]
         assert kv[0].identity != kv[1].identity
-        local = [worker.get_base_addr(coreid=2, worker_id=i) for i in range(2)]
+        local = [chip.get_base_addr(coreid=2) for chip in memory]
         result_words = WORDS if shared else 2 * WORDS
         staging = worker.create_buffer(result_words * 4)
         config = CallConfig()
@@ -198,8 +199,9 @@ def test_read_requires_mapped_gm_range(st_platform, missing_domain):
     with make_worker(st_platform, [width]) as worker:
         reader = worker.register(build_reader(st_platform))
         worker.init()
-        home = worker.get_base_addr(memory="global", worker_id=0)
-        local = worker.get_base_addr(coreid=2, worker_id=0)
+        memory = worker.device_memory(worker_id=0)
+        home = memory.get_base_addr(memory="global")
+        local = memory.get_base_addr(coreid=2)
         domain, offset = (0, KV_OFFSET) if missing_domain else (1, home.nbytes - 4)
         with pytest.raises(RuntimeError, match=r"RunPreparationRefused: prepare_native_run failed with code -5\b"):
             submit_kernel(worker, 0, reader, home, WORDS, local, WORDS, CallConfig(), domain, offset)
@@ -214,11 +216,11 @@ def test_shared_domain_is_private_to_each_worker(st_platform):
         for worker, pattern in ((first, b"one!"), (second, b"two!")):
             host = worker.create_buffer(4)
             host.shm.buf[:] = pattern
-            worker.copy_to(worker.get_base_addr(memory="global", worker_id=0) + KV_OFFSET, host)
+            worker.copy_to(worker.device_memory(worker_id=0).get_base_addr(memory="global") + KV_OFFSET, host)
             staged.append((worker, host, pattern))
         for worker, host, expected in staged:
             host.shm.buf[:] = bytes(4)
-            worker.copy_from(host, worker.get_base_addr(memory="global", worker_id=1) + KV_OFFSET)
+            worker.copy_from(host, worker.device_memory(worker_id=1).get_base_addr(memory="global") + KV_OFFSET)
             assert bytes(host.shm.buf) == expected
             worker.release_buffer(host)
 
@@ -237,7 +239,7 @@ def test_overlapping_fork_does_not_retain_another_workers_gm(monkeypatch, st_pla
         with make_worker(st_platform, [0]) as first:
             monkeypatch.setattr(os, "fork", fork_with_other_worker_ready)
             first.init()
-            gm = first.get_base_addr(memory="global", worker_id=0)
+            gm = first.device_memory(worker_id=0).get_base_addr(memory="global")
             gm_identity = mapped_file_identity(first._chip_pids[0], gm.base)
 
         for entry in Path(f"/proc/{other._chip_pids[0]}/fd").iterdir():
@@ -296,7 +298,7 @@ def test_startup_failure_releases_domains(tmp_path, monkeypatch, st_platform, fa
         fresh.init()
         assert not list(tmp_path.iterdir())
         for rank in (0, 1):
-            assert fresh.get_base_addr(memory="global", worker_id=rank).nbytes > 0
+            assert fresh.device_memory(worker_id=rank).get_base_addr(memory="global").nbytes > 0
 
 
 if __name__ == "__main__":

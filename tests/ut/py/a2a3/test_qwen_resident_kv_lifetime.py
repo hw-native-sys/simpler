@@ -49,7 +49,8 @@ def resident_upload(monkeypatch):
         if dst_offset is not None:
             uploads.append((device, dst_offset, staging.tensor.flatten().tolist()))
 
-    worker = SimpleNamespace(alloc_child_tensor=lambda *_args: object(), copy_to=copy_to)
+    memory = SimpleNamespace(malloc=lambda _nbytes: object())
+    worker = SimpleNamespace(device_memory=lambda *, worker_id: memory, copy_to=copy_to)
 
     def allocate(**kwargs):
         devices = {}

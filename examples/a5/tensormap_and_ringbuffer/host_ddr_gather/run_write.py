@@ -40,8 +40,9 @@ def run(device=0, runtime="tensormap_and_ringbuffer"):
     try:
         worker.init()
         handle = worker.register(compiled)
-        source = worker.malloc(512)
-        worker.copy_to(source, np.full((1, 256), 0x3F80, dtype=np.uint16))  # BF16 1.0
+        ones = np.full((1, 256), 0x3F80, dtype=np.uint16)  # BF16 1.0
+        source = worker.device_memory().malloc(ones.nbytes)
+        worker.copy_to(source, ones)
         buffer = worker.create_buffer(4096)
         output = buffer.tensor((1, 256), DataType.FLOAT32, byte_offset=512)
         update = buffer.tensor((256,), DataType.FLOAT32, byte_offset=2048)

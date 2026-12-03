@@ -36,8 +36,9 @@ def run_case(output, *, remote=False, early=False, repeat=False, platform="wsesi
     worker.init()
     try:
         args = TaskArgs()
-        data = worker.get_base_addr(coreid=2)
-        result = worker.get_base_addr(coreid=consumer) + 64
+        memory = worker.device_memory()
+        data = memory.get_base_addr(coreid=2)
+        result = memory.get_base_addr(coreid=consumer) + 64
         for location in (data, result):
             args.add_tensor(location.tensor(shapes=(1,), dtype=DataType.UINT32), TensorArgType.INOUT)
         args.add_scalar(int(remote))

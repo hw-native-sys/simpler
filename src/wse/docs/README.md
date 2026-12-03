@@ -48,8 +48,9 @@ a 256 KiB runtime reservation. Change this build input and rebuild to use anothe
 fixed device model. Configuration is not changed through Python during execution.
 
 Worker initialization maps local SRAM, the GM domain shared by four Device IDs,
-and the two synchronization regions on each Device. The host gets data addresses with
-`worker.get_base_addr(coreid=...)` or `worker.get_base_addr(memory="global")`.
+and the two synchronization regions on each Device. At L2 the Host selects the initialized Device with
+`memory = worker.device_memory()`, then queries `memory.get_base_addr(coreid=...)`
+or `memory.get_base_addr(memory="global")`. At L3 the selector requires a child rank.
 A kernel obtains its synchronization region from its execution context with
 `get_kernel_sync_region(args)`. See [device memory layout and ownership](sram.md).
 

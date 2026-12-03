@@ -197,19 +197,20 @@ def test_pe_calendar_matches_kernel_identity_and_waits(tmp_path, st_platform, st
     worker = Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=st_device_ids[0])
     worker.init()
     try:
+        memory = worker.device_memory()
         handle = worker.register(kernel)
         args = TaskArgs()
         # Separate SRAM windows ensure only the two explicit dependencies are present.
         outputs = [torch.full((4, 4), -1, dtype=torch.int64) for _ in range(4)]
         for owner, output in enumerate(outputs):
-            address = worker.get_base_addr(coreid=owner)
+            address = memory.get_base_addr(coreid=owner)
             worker.copy_to(address, output)
             args.add_tensor(address.tensor(shapes=(4, 4), dtype=DataType.INT64), TensorArgType.OUTPUT_EXISTING)
         config = CallConfig()
         config.output_prefix = str(tmp_path)
         worker.run(handle, args, config)
         for owner, output in enumerate(outputs):
-            worker.copy_from(output, worker.get_base_addr(coreid=owner))
+            worker.copy_from(output, memory.get_base_addr(coreid=owner))
     finally:
         worker.close()
 

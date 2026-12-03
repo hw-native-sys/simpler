@@ -40,7 +40,7 @@ class Window:
 
 def layout_view(worker, size, *, core=0, memory="local", alignment=64):
     layout = _LAYOUTS.setdefault(worker, Layout())
-    local = worker.get_base_addr(memory=memory, coreid=core if memory == "local" else None)
+    local = worker.device_memory().get_base_addr(memory=memory, coreid=core if memory == "local" else None)
     key = (memory, core if memory == "local" else None)
     offset = (layout.cursors.get(key, 0) + alignment - 1) & -alignment
     assert offset + size <= local.nbytes, "test layout exceeds fixed memory window"

@@ -38,8 +38,6 @@ from simpler.worker import Worker
 from standalone_adapter import StandaloneDecodeAdapter
 from weights import iter_kernel_weights, rope_tables
 
-from simpler_setup.torch_interop import torch_dtype_to_datatype
-
 LOGIT_RELATIVE_L2_MAX = 0.05
 COSINE_MIN = 0.999
 
@@ -113,8 +111,10 @@ def load_kv_reference(root, reference_digest):
 
 
 def allocate_resident(worker, devices, hosts, fixture, model, *, shared_devices=None, layer_cache=None, host_staged=()):
+    memory = worker.device_memory(worker_id=0)
+
     def upload(name, tensor):
-        device = worker.alloc_child_tensor(0, tuple(tensor.shape), torch_dtype_to_datatype(tensor.dtype).value)
+        device = memory.malloc(tensor.nbytes)
         devices[name] = device
         staging = _host_buffer(worker, tensor)
         try:
@@ -133,7 +133,7 @@ def allocate_resident(worker, devices, hosts, fixture, model, *, shared_devices=
         devices.update(shared_devices)
     kv_shape = (LAYERS * fixture.num_pages * HEADS * PAGE, HEAD_DIM)
     for name in ("k_cache", "v_cache"):
-        devices[name] = worker.alloc_child_tensor(0, kv_shape, torch_dtype_to_datatype(torch.bfloat16).value)
+        devices[name] = memory.malloc(math.prod(kv_shape) * torch.bfloat16.itemsize)
     for layer in range(LAYERS):
         if layer_cache is None:
             values = fixture.layer(layer)
@@ -163,7 +163,7 @@ def allocate_resident(worker, devices, hosts, fixture, model, *, shared_devices=
     ):
         hosts[name] = _host_buffer(worker, torch.zeros(shape, dtype=dtype))
         if name not in host_staged:
-            devices[name] = worker.alloc_child_tensor(0, shape, torch_dtype_to_datatype(dtype).value)
+            devices[name] = memory.malloc(math.prod(shape) * dtype.itemsize)
             worker.copy_to(devices[name], hosts[name])
 
 

@@ -139,9 +139,10 @@ def _run(worker: Worker, chip_handle: CallableHandle):
 
     # --- 2. Allocate device buffers + H2D copy ---
     # malloc returns a DEVICE_MALLOC Buffer. copy_to takes (dst_handle, host_tensor).
-    a_h = worker.malloc(NBYTES)
-    b_h = worker.malloc(NBYTES)
-    out_h = worker.malloc(NBYTES)
+    memory = worker.device_memory()
+    a_h = memory.malloc(NBYTES)
+    b_h = memory.malloc(NBYTES)
+    out_h = memory.malloc(NBYTES)
     worker.copy_to(a_h, host_a)
     worker.copy_to(b_h, host_b)
 
@@ -163,9 +164,9 @@ def _run(worker: Worker, chip_handle: CallableHandle):
     worker.copy_from(host_out, out_h)
 
     # --- 6. Free device buffers. Order doesn't matter, but leaking is bad. ---
-    worker.free(a_h)
-    worker.free(b_h)
-    worker.free(out_h)
+    memory.free(a_h)
+    memory.free(b_h)
+    memory.free(out_h)
 
     max_diff = float(torch.max(torch.abs(host_out - expected)))
     print(f"[vector_add] max |host_out - expected| = {max_diff:.3e}")
