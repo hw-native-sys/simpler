@@ -42,7 +42,6 @@
 #include "common/runtime_shared_state.h"
 #include "common/launch_entry_args.h"
 
-inline constexpr bool PLATFORM_SUPPORTS_LIVE_ENTRY_CACHE = true;
 inline constexpr bool PLATFORM_SUPPORTS_ORDERED_TMR_ARENA_REUSE = true;
 
 // Forward declarations
@@ -97,12 +96,8 @@ extern "C" {
 struct KernelArgs {
     // Offset-locked front: the front-less launch protocol and the device
     // entries require runtime_args @ 0 and regs @ 8 (see static_asserts below).
-    union {
-        // External descriptor when runtime_descriptor_bytes is zero.
-        __may_used_by_aicore__ Runtime *runtime_args{nullptr};
-        // Inline packet's optional HBG image. Both fields are zero for TMR.
-        LaunchImageSection image_section;
-    };
+    // Simulation's direct descriptor pointer. Onboard carries its control in RTS.
+    __may_used_by_aicore__ Runtime *runtime_args{nullptr};
     uint64_t regs{0};  // Per-core register base address array (platform-specific)
     // Remaining 64-bit fields. Grouped before the 32-bit tail so the struct
     // needs no interior alignment padding — every uint64_t lands on its natural
@@ -169,29 +164,10 @@ struct KernelArgs {
     // 32-bit tail.
     uint32_t enable_profiling_flag{0};  // Profiling umbrella bitmask; dump_args|chip_swimlane|pmu|dep_gen|scope_stats
 
-    // How this run's entry arguments reached the AICPU, restated from the
-    // descriptor so the device can reject a pair that disagrees.
-    // `entry_args_offset` is where the entry region starts inside this launch
-    // package, `LAUNCH_ENVELOPE_HEADER_BYTES` when the launch route carries the
-    // values and 0 when it does not. The region itself is raw bytes appended
-    // after this header — tensor descriptors then scalars — and is not part of
-    // this struct: `argsSize` is what tells RTS how far past it to copy.
-    uint32_t entry_args_offset{0};
-    uint32_t entry_tensor_count{0};
-    uint32_t entry_scalar_count{0};
-    uint32_t entry_args_source{static_cast<uint32_t>(EntryArgsSource::Descriptor)};
-    // Where this run's Graph Definition section sits inside this launch
-    // package, how long it is, and which carrier delivered it. The section is
-    // the whole of the run's packed Definition bytes; a Graph task names its
-    // own object by an offset inside it. `argsSize` is what tells RTS how far to
-    // copy, so the section is part of the package rather than a pointer into
-    // storage the runtime would have to own. Zero and `GraphSectionSource::None`
-    // for every run that submits no Graph task, and for every runtime other
-    // than host_build_graph.
-    uint32_t graph_section_offset{0};
-    uint32_t graph_section_bytes{0};
-    uint32_t graph_section_source{static_cast<uint32_t>(GraphSectionSource::None)};
-    uint32_t entry_cache_maintenance{static_cast<uint32_t>(EntryCacheMaintenance::Full)};
+    // Keep the common 192-byte header span; runtime-specific information
+    // is carried only by DeviceRuntimeLaunchDesc.
+    uint32_t reserved[8]{};
+
     uint32_t runtime_descriptor_bytes{0};
     RuntimeDescriptorSection runtime_section{};
 };
@@ -199,8 +175,7 @@ struct KernelArgs {
 static_assert(offsetof(KernelArgs, runtime_args) == 0, "KernelArgs::runtime_args offset drift");
 static_assert(offsetof(KernelArgs, regs) == 8, "KernelArgs::regs offset drift");
 
-// These assertions pin the launch header ABI. Optional sections and the Kernel
-// runtime descriptor follow this header within the RTS-owned argument package.
+// These assertions pin the common RTS launch header ABI.
 static_assert(offsetof(KernelArgs, chip_swimlane_data_base) == 32, "KernelArgs::chip_swimlane_data_base offset drift");
 static_assert(
     offsetof(KernelArgs, chip_swimlane_run_terminal_bank) == 40,
@@ -212,11 +187,6 @@ static_assert(
 static_assert(
     offsetof(KernelArgs, args_dump_run_terminal_bank) == 112, "KernelArgs::args_dump_run_terminal_bank offset drift"
 );
-// Where the 32-bit tail's Graph triple begins. `sizeof` alone cannot see a
-// reorder inside that tail, because every member of it is the same width: the
-// eighteen 8-byte fields end at 144; the Graph triple starts at 164.
-static_assert(offsetof(KernelArgs, graph_section_offset) == 164, "KernelArgs::graph_section_offset offset drift");
-static_assert(offsetof(KernelArgs, entry_cache_maintenance) == 176, "entry cache policy offset drift");
 static_assert(offsetof(KernelArgs, runtime_section) == 184, "runtime descriptor section offset drift");
 static_assert(sizeof(KernelArgs) == 192, "KernelArgs launch-payload size drift");
 static_assert(alignof(KernelArgs) == 8, "KernelArgs launch-payload alignment drift");
@@ -327,6 +297,8 @@ struct RegisterCallableArgs {
     char device_orch_func_name[INIT_ARGS_MAX_ORCH_SYMBOL_NAME]{};    // entry symbol
     char device_orch_config_name[INIT_ARGS_MAX_ORCH_SYMBOL_NAME]{};  // config symbol
     uint64_t residency_generation{0};
+    // Exact registered arity, or both TMR_UNCONSTRAINED_ENTRY_COUNT for
+    // Program. The launch descriptor always carries actual invocation counts.
     uint32_t tensor_count{0};
     uint32_t scalar_count{0};
 };

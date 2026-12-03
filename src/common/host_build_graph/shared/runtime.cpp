@@ -44,6 +44,8 @@ Runtime::Runtime() {
     dev.host_total_tasks = 0;
     dev.graph_section_base = 0;
     dev.graph_section_bytes = 0;
+    dev.graph_section_offset = 0;
+    dev.image_section = {};
     dev.graph_section_source = static_cast<uint32_t>(GraphSectionSource::None);
     dev.sm_image_bytes = 0;
     dev.gm_sm_ptr_ = nullptr;

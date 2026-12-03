@@ -9,20 +9,10 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 /**
- * Where one run's entry arguments reach the AICPU, and the vocabulary both ends
- * of that choice speak.
- *
- * The descriptor route publishes the values inside the run's
- * `Runtime` descriptor, which the host copies with one `rtMemcpy`. The launch
- * route appends them to the AICPU launch arguments, which RTS copies as part of
- * the launch it is already making. The same `EntryArgsSource` value is written
- * into both the descriptor and the launch header, so the device can reject a
- * pair that does not agree rather than decode whichever it happens to read.
- * Borrowed TMR eager calls use a framed kernel invocation on the launch route;
- * its registered occupancy and run binding are checked before consumption.
- *
- * Shared by the host that selects the route, the platform AICPU entry that
- * forwards the launch header, and the runtime that decodes it.
+ * Entry arguments for TMR and Graph Definition bytes for HBG.
+ * Onboard RTS delivery uses KernelArgs, the runtime descriptor, then the
+ * runtime-specific tail. The descriptor owns the counts and section ranges.
+ * Simulation can still consume its own resident Runtime/HostSnapshot.
  */
 
 #pragma once
@@ -31,17 +21,10 @@
 #include <cstdint>
 #include <type_traits>
 
-enum class EntryCacheMaintenance : uint32_t { Full = 0, FullFreshen = 1, Live = 2 };
-
-inline constexpr bool valid_entry_cache_maintenance(uint32_t policy) {
-    return policy <= static_cast<uint32_t>(EntryCacheMaintenance::Live);
-}
-
 /** The carrier and format of this run's entry-argument values. */
 enum class EntryArgsSource : uint32_t {
-    Descriptor = 0,        // inside the published Runtime descriptor
-    LaunchEnvelope = 1,    // appended to the AICPU launch arguments, copied by RTS
-    KernelInvocation = 2,  // validated kernel packet in the RTS launch package
+    Descriptor = 0,     // resident Runtime entry storage (simulation)
+    RuntimeLaunch = 2,  // compact tensor/scalar tail after an RTS-owned Runtime descriptor
 };
 
 /**
@@ -59,22 +42,18 @@ enum class EntryArgsSource : uint32_t {
  */
 enum class GraphSectionSource : uint32_t {
     None = 0,            // this run submitted no Graph task
-    LaunchEnvelope = 1,  // appended to the AICPU launch arguments, copied by RTS
+    LaunchEnvelope = 1,  // Graph Definition appended to the onboard RTS packet
     HostSnapshot = 2,    // a run-owned host snapshot, simulation only
 };
 
-/**
- * Byte offset of the entry payload inside an AICPU launch package.
- *
- * One value for every architecture, so the payload's own offset is not a
- * per-arch quantity a decoder has to look up: it is a cache line multiple at or
- * above every arch's `sizeof(KernelArgs)` (each arch static_asserts its own
- * header fits). Cache-line aligned because the payload leads with tensor
- * descriptors whose type is 64-byte aligned — the copy target is what carries
- * that alignment, but keeping the source's offset aligned too means the two
- * agree whenever the launch base does.
- */
+/** Fixed cache-line-multiple header span and control-prefix offset. */
 inline constexpr size_t LAUNCH_ENVELOPE_HEADER_BYTES = 192;
+
+// The descriptor is at a fixed offset in every RTS-owned runtime packet.
+// The runtime-specific bytes follow its cache-line-aligned prefix.
+inline constexpr size_t runtime_launch_payload_offset(size_t descriptor_bytes) {
+    return (LAUNCH_ENVELOPE_HEADER_BYTES + descriptor_bytes + 63) & ~size_t(63);
+}
 
 // Byte ranges in the RTS-owned launch packet. Offsets are relative to KernelArgs.
 struct LaunchImageSection {
@@ -118,37 +97,9 @@ inline constexpr uint64_t hbg_execution_image_offset(uint64_t descriptor_end) {
 }
 
 /**
- * Host bytes a persistent argument block keeps of the descriptor prefix its
- * launch route last published onto it.
- *
- * A cap, not a layout: a runtime that uses the launch route asserts its own
- * prefix fits, and one without a launch route never reads the storage. Fixed
- * and trivially copyable on purpose — recording a prefix after the copy that
- * put it on the device has to allocate nothing and throw nothing, or a
- * successful publication could be followed by a failure with no state to
- * report it in.
- */
-inline constexpr size_t LAUNCH_ROUTE_PREFIX_CACHE_BYTES = 256;
-
-/**
- * What the host needs to route one run's entry arguments, captured once per run
- * from the descriptor snapshot that publication will consume.
- *
- * Every field is a byte offset or count read at prepare time. The launch side
- * works from this and from the snapshot alone — never from the caller's
- * `Runtime`, which a successor's prepare may already have moved on.
- *
- * `supported == false` is the whole answer for a runtime that has no launch
- * route (`host_build_graph`): every other field stays zero and the descriptor
- * route is the only one its host code takes.
- *
- * `counts_valid == false` is a different answer and must not be folded into the
- * first one. It says this runtime does have a launch route but the counts it
- * read are outside capacity, which is a corrupted descriptor rather than a
- * routing decision — publishing those counts would hand a consumer that trusts
- * them a length it must not believe. A caller that sees it fails the run before
- * anything is copied. A runtime with no launch route examines no counts and
- * reports them valid.
+ * TMR entry counts and snapshot offsets. HBG has no device-orchestration
+ * entry tensors/scalars and reports supported=false. Both runtimes use the
+ * same RTS transport. Invalid counts are rejected before allocation.
  */
 struct LaunchEntryArgsPlan {
     bool supported{false};
@@ -159,15 +110,10 @@ struct LaunchEntryArgsPlan {
     // source — which publication patches in place. They sit inside every
     // publication length, including the shortest.
     size_t control_offset{0};
+    size_t generation_offset{0};
     // Where the values sit inside the descriptor snapshot. Two offsets because
     // the descriptor's storage keeps its arrays at fixed capacity, so the filled
     // parts are not adjacent there; the launch package packs them back to back.
     size_t tensor_offset{0};
     size_t scalar_offset{0};
-    // Bytes the launch package's entry region occupies: the tensors this run
-    // filled, then its scalars.
-    size_t payload_bytes{0};
-    // Descriptor bytes a publication sends when the launch route carries the
-    // values: everything ahead of the entry storage, and nothing of it.
-    size_t descriptor_bytes_when_launched{0};
 };

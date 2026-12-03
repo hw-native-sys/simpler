@@ -34,12 +34,34 @@
 #include "common/support/native_run_execution_peer.h"
 #include "support/calendar_notification_lease.h"
 #include "device_runner.h"
+#include "aicpu/runtime_launch_view.h"
 #include "shared_memory.h"
 #include "common/host_span.h"
 #include "common/device_phase.h"
 #include "common/host_log_state.h"
 #include "common/log_level.h"
 #include "host_log.h"
+
+// Model a real external metadata copy in transport/fault tests; the control
+// descriptor itself is delivered by RTS and never DMA'd.
+static int
+prepare_test_packet(KernelArgsHelper &helper, Runtime &runtime, MemoryAllocator &allocator, SlotPersistentArgs &slot) {
+    static uint64_t metadata_target;
+    const uint64_t value = 17;
+    if (slot.staged_launch_metadata.size() == 0 && !slot.staged_launch_metadata.has_execution_image()) {
+        const HostMetadataRegion region{&metadata_target, &value, sizeof(value)};
+        const int rc = slot.staged_launch_metadata.prepare(&region, 1);
+        if (rc != 0) return rc;
+    }
+    if (runtime.get_active_callable_id() < 0) runtime.set_active_callable_id(0);
+    if (helper.args.run_result_epoch == 0) helper.args.run_result_epoch = 1;
+    const int rc = helper.prepare_runtime_args(runtime, allocator, slot);
+    if (rc != 0) return rc;
+    const auto plan = runtime_launch_entry_args_plan(runtime);
+    return plan.supported ?
+               helper.prepare_entry_args({runtime.get_active_callable_id(), 1, plan.tensor_count, plan.scalar_count}) :
+               0;
+}
 
 static bool fail_bindings_release;
 static int copyback_calls;
@@ -737,8 +759,10 @@ int host::LoadAicpuOp::LaunchBuiltInOp(rtStream_t stream, void *args, size_t byt
     if (capture && capture_kernel_packet) {
         assert(bytes >= sizeof(KernelArgs));
         const auto &header = *static_cast<const KernelArgs *>(args);
-        assert(header.entry_args_source == static_cast<uint32_t>(EntryArgsSource::KernelInvocation));
-        assert(header.entry_tensor_count == 1 && header.entry_scalar_count == 0);
+        RuntimeLaunchView view;
+        assert(view.bind(header) != nullptr);
+        assert(view.entry_args().source == static_cast<uint32_t>(EntryArgsSource::RuntimeLaunch));
+        assert(view.entry_args().tensor_count == 1 && view.entry_args().scalar_count == 0);
     }
     const int rc = step("cpu", stream);
     if (rc == 0 && observation_probe) {
@@ -941,7 +965,7 @@ static void check(int fault, bool capturing) {
     NativeRunIdentity id{1, 1, 1, 0};
     auto prepared = std::make_unique<DeviceRunnerBase::PreparedExecution>(id, runtime, CallConfig{}, 0);
     prepared->caller_stream = caller;
-    assert(prepared->kernel_args.prepare_runtime_args(runtime, allocator, slot) == 0);
+    assert(prepare_test_packet(prepared->kernel_args, runtime, allocator, slot) == 0);
     assert(simpler_validate_execution_context(nullptr) == PTO_RUNTIME_ERR_INVALID_ARGUMENT);
     assert(simpler_validate_execution_context(&runner) == 0);
     auto outcome = runner.launch_execution(std::move(prepared), NativeRunExecutionTestPeer::mint(id));
@@ -1006,7 +1030,7 @@ check_joined_callers(void *first_caller, void *second_caller, bool fail_proof = 
     auto first = std::make_unique<DeviceRunnerBase::PreparedExecution>(first_id, first_runtime, CallConfig{}, 0);
     first->caller_stream = first_caller;
     first->joinable_boundary = true;
-    assert(first->kernel_args.prepare_runtime_args(first_runtime, allocator, first_slot) == 0);
+    assert(prepare_test_packet(first->kernel_args, first_runtime, allocator, first_slot) == 0);
     auto preceding = runner.launch_execution(std::move(first), NativeRunExecutionTestPeer::mint(first_id));
     assert(preceding.rc == 0 && preceding.active != nullptr);
     void *whole_done = runner.whole_event(first_id);
@@ -1015,7 +1039,7 @@ check_joined_callers(void *first_caller, void *second_caller, bool fail_proof = 
     second->caller_stream = second_caller;
     second->joinable_boundary = true;
     second->join = NativeRunJoin{preceding.active->prepared.get(), first_id};
-    assert(second->kernel_args.prepare_runtime_args(second_runtime, allocator, second_slot) == 0);
+    assert(prepare_test_packet(second->kernel_args, second_runtime, allocator, second_slot) == 0);
     assert(image_target == 0);
     submits = 0;
     trace.clear();
@@ -1059,11 +1083,8 @@ check_joined_callers(void *first_caller, void *second_caller, bool fail_proof = 
     } else {
         assert(following.rc == 0 && following.progress == LaunchProgress::Complete);
         assert(trace[2] == "publish" && stream_trace[2] == streams.aicpu);
-        const size_t fork_index = image_publication ? 4 : 3;
-        if (image_publication) {
-            assert(trace[3] == "publish" && stream_trace[3] == streams.aicpu);
-            assert(image_target == 37);
-        }
+        const size_t fork_index = 3;
+        if (image_publication) assert(image_target == 37);
         assert(trace[fork_index] == "record" && stream_trace[fork_index] == streams.aicpu);
         assert(trace[fork_index + 1] == "wait" && stream_trace[fork_index + 1] == streams.aicore);
         assert(event_trace[fork_index] == event_trace[fork_index + 1]);
@@ -1139,7 +1160,7 @@ public:
             for (const auto &lease : runtime.tensor_leases())
                 if (lease.needs_copy_back) observation_outputs.emplace_back(lease.dev_ptr, lease.size);
         }
-        return rc == 0 ? (*out)->kernel_args.prepare_runtime_args(runtime, mem_alloc_, slot_persistent_args(slot)) : rc;
+        return rc == 0 ? prepare_test_packet((*out)->kernel_args, runtime, mem_alloc_, slot_persistent_args(slot)) : rc;
     }
 };
 
@@ -1633,8 +1654,8 @@ static void check_original_core_observation(uint32_t mode, bool stream_fails, bo
             first_record = reinterpret_cast<void *>(prepared->kernel_args.args.run_result_data_base);
         }
         assert(
-            prepared->kernel_args.prepare_runtime_args(
-                runtime, runner.allocator(), runner.slot_persistent_args(identity.pipeline_slot)
+            prepare_test_packet(
+                prepared->kernel_args, runtime, runner.allocator(), runner.slot_persistent_args(identity.pipeline_slot)
             ) == 0
         );
         return runner.launch_execution(std::move(prepared), NativeRunExecutionTestPeer::mint(identity));
@@ -1673,7 +1694,7 @@ static void check_original_core_observation(uint32_t mode, bool stream_fails, bo
     }
     const auto successor_allocations = live_allocations;
     const auto *successor_owner = second.active->prepared.get();
-    void *successor_args = second.active->prepared->kernel_args.args.runtime_args;
+    void *successor_args = second.active->prepared->kernel_args.shared_state();
     const int resets_before_observation = force_resets;
     const int drains_before_observation = device_drains;
     assert(runner.can_accept_run());
@@ -1695,11 +1716,11 @@ static void check_original_core_observation(uint32_t mode, bool stream_fails, bo
         assert(force_resets == resets_before_observation);
         assert(second.active->prepared.get() == successor_owner);
         assert(second.active->prepared->resources_owned && !second.active->prepared->physical_complete);
-        assert(second.active->prepared->kernel_args.args.runtime_args == successor_args);
+        assert(second.active->prepared->kernel_args.shared_state() == successor_args);
         assert(live_allocations == successor_allocations);
         assert((observed_streams == std::vector<void *>{original.aicpu, original.aicore}));
-        // TMR's reused slot already holds the identical launch-route prefix.
-        const int publications = runtime_launch_entry_args_plan(first_runtime).supported ? 1 : 2;
+        // Each successor publishes its own explicit test metadata, with no descriptor DMA.
+        const int publications = 2;
         assert(copies == reads_after_launch + publications + 1);  // Successor publications and private read.
         const auto own_proof = current_proof_records();
         assert(std::any_of(own_proof.begin(), own_proof.end(), [](const auto &line) {
@@ -1725,7 +1746,7 @@ static void check_original_core_observation(uint32_t mode, bool stream_fails, bo
         );
     } else {
         assert((observed_streams == std::vector<void *>{original.aicpu, original.aicore}));
-        assert(copies == reads_after_launch + 1);  // Only the second runtime descriptor publication.
+        assert(copies == reads_after_launch + 1);  // Only the second run's metadata publication.
     }
     sync_error = 0;
     sync_error_stream = nullptr;
@@ -1760,7 +1781,7 @@ static void check_metadata_publication(int fault, bool drain_fails = false) {
     NativeRunIdentity id{1, 1, 1, 0};
     auto prepared = std::make_unique<DeviceRunnerBase::PreparedExecution>(id, runtime, CallConfig{}, 0);
     prepared->caller_stream = caller;
-    assert(prepared->kernel_args.prepare_runtime_args(runtime, allocator, slot) == 0);
+    assert(prepare_test_packet(prepared->kernel_args, runtime, allocator, slot) == 0);
     assert(target == 0 && copies == 0);
     auto outcome = runner.launch_execution(std::move(prepared), NativeRunExecutionTestPeer::mint(id));
     assert(syncs == 0);
@@ -1775,16 +1796,16 @@ static void check_metadata_publication(int fault, bool drain_fails = false) {
         assert(outcome.rc == 0 && outcome.progress == LaunchProgress::Complete);
         assert(target == 37);
         assert(
-            (trace == std::vector<std::string>{
-                          "publish", "publish", "record", "wait", "record", "core", "record", "cpu", "wait", "record",
-                          "record", "record"
-                      })
+            (trace ==
+             std::vector<std::string>{
+                 "publish", "record", "wait", "record", "core", "record", "cpu", "wait", "record", "record", "record"
+             })
         );
         const auto streams = outcome.active->prepared->streams;
-        for (size_t i : {0u, 1u, 2u})
+        for (size_t i : {0u, 1u})
             assert(stream_trace[i] == streams.aicpu);
-        assert(stream_trace[3] == streams.aicore);
-        assert(event_trace[2] == event_trace[3] && event_trace[2] != nullptr);
+        assert(stream_trace[2] == streams.aicore);
+        assert(event_trace[1] == event_trace[2] && event_trace[1] != nullptr);
     }
     // A5's production backend is linked into this probe so its private runtime
     // exporter can be observed without replacing the drain's readiness check.
@@ -1826,15 +1847,15 @@ static void check_level_publication(bool entry_route) {
         assert(runtime.dev.dump_args_level == static_cast<uint32_t>(dump_level));
         assert(runtime.dev.chip_swimlane_level == static_cast<uint32_t>(level));
         KernelArgsHelper helper;
-        assert(helper.prepare_runtime_args(runtime, runner.allocator(), slot) == 0);
+        assert(prepare_test_packet(helper, runtime, runner.allocator(), slot) == 0);
         runtime.dev.chip_swimlane_level = 99;
         runtime.dev.pmu_event_type = 99;
         runtime.dev.dump_args_level = 99;
         LaunchProgressSink sink;
-        assert(helper.publish_runtime_args(entry_route, caller, sink) == 0);
+        assert(helper.publish_runtime_args(caller, sink) == 0);
         assert(sink.submitted());
         uint32_t published;
-        const auto *device = reinterpret_cast<const std::byte *>(slot.runtime_args);
+        const auto *device = reinterpret_cast<const std::byte *>(helper.runtime_launch_data());
         std::memcpy(&published, device + offsetof(DeviceRuntimeLaunchDesc, chip_swimlane_level), sizeof(published));
         assert(published == static_cast<uint32_t>(level));
         std::memcpy(&published, device + offsetof(DeviceRuntimeLaunchDesc, pmu_event_type), sizeof(published));
@@ -1846,12 +1867,12 @@ static void check_level_publication(bool entry_route) {
     runner.prepare_diagnostics(runtime, 0, 2);
     assert(runtime.dev.pmu_event_type == 4);
     KernelArgsHelper overridden;
-    assert(overridden.prepare_runtime_args(runtime, runner.allocator(), slot) == 0);
+    assert(prepare_test_packet(overridden, runtime, runner.allocator(), slot) == 0);
     assert(setenv("SIMPLER_PMU_EVENT_TYPE", "1", 1) == 0);
     LaunchProgressSink sink;
-    assert(overridden.publish_runtime_args(entry_route, caller, sink) == 0);
+    assert(overridden.publish_runtime_args(caller, sink) == 0);
     uint32_t published;
-    const auto *device = reinterpret_cast<const std::byte *>(slot.runtime_args);
+    const auto *device = reinterpret_cast<const std::byte *>(overridden.runtime_launch_data());
     std::memcpy(&published, device + offsetof(DeviceRuntimeLaunchDesc, pmu_event_type), sizeof(published));
     assert(published == 4);
     unsetenv("SIMPLER_PMU_EVENT_TYPE");
@@ -1930,7 +1951,7 @@ static void check_result_publication(bool has_caller, int failure_step) {
     assert(runner.read_device_run_result(0, id.run_epoch) == 0);
     assert(runner.device_run_result_read_status(0, id.run_epoch) == RunRecordRead::Ok);
     assert(runner.device_run_terminal(0, id.run_epoch).state == DeviceRunTerminalState::Undecided);
-    assert(prepared->kernel_args.prepare_runtime_args(runtime, runner.allocator(), slot) == 0);
+    assert(prepare_test_packet(prepared->kernel_args, runtime, runner.allocator(), slot) == 0);
     auto outcome = runner.launch_execution(std::move(prepared), NativeRunExecutionTestPeer::mint(id));
     assert(syncs == 0);
     if (failure_step != 0) {
@@ -2005,7 +2026,7 @@ static void check_timing_publication(int fault) {
     assert(slot.staged_launch_metadata.size() == sizeof(scheduler_source) + bytes);
     std::memset(timing_target, 0xa5, bytes);
     assert(copies == 0 && !runner.timing_armed());
-    assert(prepared->kernel_args.prepare_runtime_args(runtime, runner.allocator(), slot) == 0);
+    assert(prepare_test_packet(prepared->kernel_args, runtime, runner.allocator(), slot) == 0);
     auto outcome = runner.launch_execution(std::move(prepared), NativeRunExecutionTestPeer::mint(id));
     assert(syncs == 0);
     if (fault) {
@@ -2017,8 +2038,8 @@ static void check_timing_publication(int fault) {
         assert(outcome.rc == 0 && outcome.progress == LaunchProgress::Complete);
         assert(runner.timing_armed());
         assert(scheduler_target == scheduler_source);
-        assert(trace[0] == "publish" && trace[1] == "publish" && trace[2] == "publish");
-        for (int i : {0, 1, 2})
+        assert(trace[0] == "publish" && trace[1] == "publish");
+        for (int i : {0, 1})
             assert(stream_trace[i] == outcome.active->prepared->streams.aicpu);
         // The DMA reader outlives the per-run host snapshot, with no intervening wait.
         outcome.active->prepared->kernel_args.release_run_view();
@@ -2446,7 +2467,7 @@ static void check_retained_submission_storage(bool grow) {
     assert(old->caller_order->prepare_resources() == 0);
     assert(runner.ensure_device_run_result_region(id, prepared->kernel_args, requested_native_result()) == 0);
     assert(runner.ensure_device_wall_buffer(0, prepared->kernel_args) == 0);
-    assert(prepared->kernel_args.prepare_runtime_args(runtime, runner.allocator(), old->args) == 0);
+    assert(prepare_test_packet(prepared->kernel_args, runtime, runner.allocator(), old->args) == 0);
     std::memset(old->args.runtime_upload_source, 0x5a, old->args.runtime_upload_bytes);
     assert(runner.retain_prepared_run_resources(*prepared, 0) == 0);
     auto retained = prepared->prepared_resources;
@@ -2456,7 +2477,7 @@ static void check_retained_submission_storage(bool grow) {
           WorkspaceManager::RunFact::BindingsReleased, WorkspaceManager::RunFact::ContextDestroyed})
         runner.note_workspace_run_fact(id, fact);
     void *old_source = old->args.runtime_upload_source;
-    void *old_device = old->args.runtime_args;
+    void *old_device = old->args.shared_state;
     void *old_result = runner.result_region_ptr(1);
     const auto old_source_bytes = old->args.runtime_upload_bytes;
     std::weak_ptr<PreparedSubmissionStorage> old_weak = old;
@@ -2473,9 +2494,9 @@ static void check_retained_submission_storage(bool grow) {
     assert(
         runner.ensure_device_run_result_region(NativeRunIdentity{2, 1, 2, 0}, next_args, requested_native_result()) == 0
     );
-    assert(next_args.prepare_runtime_args(runtime, runner.allocator(), current->args) == 0);
+    assert(prepare_test_packet(next_args, runtime, runner.allocator(), current->args) == 0);
     assert(current->args.runtime_upload_source != old_source);
-    assert(current->args.runtime_args != old_device);
+    assert(current->args.shared_state != old_device);
     assert(next_args.args.run_result_data_base != reinterpret_cast<uint64_t>(old_result));
     for (size_t i = 0; i < old_source_bytes; ++i)
         assert(static_cast<unsigned char *>(old_source)[i] == 0x5a);
@@ -2753,15 +2774,13 @@ int main(int argc, char **argv) {
     check_timing_prepare_refusal();
     check_timing_publication(0);
     check_timing_publication(2);
-    check_timing_publication(3);
+    check_timing_publication(1);
     check_metadata_publication(0);
     check_metadata_publication(1);  // Metadata enqueue failure.
-    check_metadata_publication(2);  // Descriptor enqueue after accepted metadata.
 
     if (std::strcmp(get_platform(), "a5") == 0) {
         check_metadata_publication(0, true);
         check_metadata_publication(1, true);
-        check_metadata_publication(2, true);
     }
     check_arena_growth(SIMPLER_MODE_PROGRAM);
     check_arena_growth(SIMPLER_MODE_KERNEL);

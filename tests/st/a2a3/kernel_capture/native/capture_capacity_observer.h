@@ -19,6 +19,8 @@ struct LaunchCounts {
 };
 LaunchCounts launch_counts();
 bool last_launch_has_inline_runtime();
+void gate_next_inline_cpu_launch(void *notify);
+bool inline_cpu_launch_gate_queued();
 uint64_t last_runtime_image_address();
 uint64_t last_rts_execution_image_bytes();
 }  // namespace simpler::capture_test
