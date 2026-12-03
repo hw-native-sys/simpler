@@ -36,7 +36,8 @@ else()
 endif()
 
 # Build complete source list: kernel.cpp + CUSTOM_SOURCE_DIRS
-set(ALL_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/kernel.cpp")
+set(ALL_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/kernel.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../../../../common/platform/onboard/aicore/incore_state.cpp")
 if(DEFINED CUSTOM_SOURCE_DIRS)
     foreach(SRC_DIR ${CUSTOM_SOURCE_DIRS})
         file(GLOB_RECURSE DIR_SOURCES CONFIGURE_DEPENDS "${SRC_DIR}/*.cpp" "${SRC_DIR}/*.c")

@@ -10,6 +10,7 @@
  */
 
 #include "aicore/aicore.h"
+#include "aicore/incore_state.h"
 #include "aicore/aicore_profiling_state.h"
 #include "aicore/chip_swimlane_collector_aicore.h"
 #include "aicore/pmu_collector_aicore.h"
@@ -33,12 +34,14 @@ typedef void (*UnifiedKernelFunc)(__gm__ int64_t *);
  *
  * @param payload Pointer to DispatchPayload in global memory
  */
-__aicore__ __attribute__((always_inline)) static void execute_task(__gm__ DispatchPayload *payload) {
+__aicore__ __attribute__((always_inline)) static void
+execute_task(__gm__ DispatchPayload *payload, CoreType core_type) {
     if (payload == nullptr || payload->function_bin_addr == 0) {
         return;
     }
 
     UnifiedKernelFunc kernel = (UnifiedKernelFunc)payload->function_bin_addr;
+    init_incore_state(core_type == CoreType::AIV);
     kernel(reinterpret_cast<__gm__ int64_t *>(payload->args));
     OUT_OF_ORDER_STORE_BARRIER();
 }
@@ -245,7 +248,7 @@ __aicore__ __attribute__((weak)) void aicore_execute(__gm__ Runtime *runtime, in
 
             uint64_t start_time = chip_swimlane_enabled ? get_sys_cnt_aicore() : 0;
 
-            execute_task(exec_payload);
+            execute_task(exec_payload, core_type);
 
             // Keep start_time -> end_time scoped to AICore execution.
             uint64_t end_time = chip_swimlane_enabled ? get_sys_cnt_aicore() : 0;
