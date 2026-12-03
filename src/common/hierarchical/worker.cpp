@@ -210,14 +210,26 @@ void Worker::add_mpi_group_mailbox(
 
 void Worker::add_remote_l3_mpi(
     int32_t worker_id, uint64_t session_id, const std::string &transport_name,
-    const std::shared_ptr<MpiDirectTransportHub> &hub, double attach_timeout_s, double runtime_timeout_s
+    const std::shared_ptr<MpiDirectTransportHub> &hub, double attach_timeout_s, double runtime_timeout_s,
+    int32_t remote_worker_level
 ) {
     if (initialized_) throw std::runtime_error("Worker: add_remote_l3_mpi after init");
-    auto transport = std::make_unique<MpiDirectTransport>(hub, worker_id, attach_timeout_s, runtime_timeout_s);
-    transport->expect_hello_ready();
-    manager_.add_next_level_endpoint(
-        std::make_unique<RemoteL3Endpoint>(worker_id, session_id, transport_name, std::move(transport))
+    if (remote_worker_level != 2 && remote_worker_level != 3) {
+        throw std::invalid_argument("MPI executor must be an L2 or L3 worker");
+    }
+    const auto kind = remote_worker_level == 2 ? WorkerEndpointKind::REMOTE_L2 : WorkerEndpointKind::REMOTE_L3;
+    auto transport = std::make_unique<MpiDirectTransport>(
+        hub, worker_id, attach_timeout_s, runtime_timeout_s, remote_worker_level == 2
     );
+    transport->expect_hello_ready(remote_worker_level == 2);
+    manager_.add_next_level_endpoint(
+        std::make_unique<RemoteL3Endpoint>(worker_id, session_id, transport_name, std::move(transport), kind)
+    );
+}
+
+void Worker::set_transport_progress(std::shared_ptr<SchedulerTransportProgress> progress) {
+    if (initialized_ || transport_progress_) throw std::logic_error("Worker: transport progress already configured");
+    transport_progress_ = std::move(progress);
 }
 
 void Worker::init() {
@@ -266,6 +278,7 @@ void Worker::init() {
     cfg.ready_sub_queue = &ready_sub_queue_;
     cfg.ready_next_level_queues = &ready_next_level_queues_;
     cfg.manager = &manager_;
+    cfg.transport_progress = transport_progress_;
     cfg.enqueue_ready_cb = [this](TaskSlot slot) {
         orchestrator_.enqueue_ready(slot);
     };

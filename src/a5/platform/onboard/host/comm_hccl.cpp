@@ -23,6 +23,7 @@
  */
 
 #include "platform_comm/comm.h"
+#include "platform_comm/domain_allocation_views.h"
 #include "platform_comm/comm_context.h"
 #include "platform_comm/comm_domain_onboard.h"
 #include "platform_comm/ccu/ccu_domain_owner.h"
@@ -106,6 +107,7 @@ struct DomainPeerWindow {
 };
 
 struct DomainHostPeerWindow {
+    uint64_t device_base = 0;
     void *host = nullptr;
     bool registered = false;
 };
@@ -2194,7 +2196,8 @@ static int import_host_peer_window(
         LOG_ERROR("[comm rank %d] Host peer %u device address failed: %d", h->rank, peer, static_cast<int>(status));
         return -1;
     }
-    device_base = reinterpret_cast<uint64_t>(device);
+    window.device_base = reinterpret_cast<uint64_t>(device);
+    device_base = window.device_base;
     return 0;
 }
 
@@ -2424,6 +2427,32 @@ static int allocate_domain_windows(
     if (h) h->cleanup_failed = true;
     publish_host_cleanup_failure(h);
     return COMM_RECLAMATION_UNCONFIRMED;
+}
+
+extern "C" int comm_query_domain_allocation(
+    CommHandle h, uint64_t allocation_id, CommAllocationSpan *spans, size_t capacity, size_t *count_out
+) try {
+    if (count_out == nullptr) return -1;
+    *count_out = 0;
+    if (h == nullptr) return -1;
+    const auto found = h->domain_allocations.find(allocation_id);
+    if (found == h->domain_allocations.end() || !found->second) return -1;
+    const auto &owner = *found->second;
+    if (owner.device_ctx == nullptr || !owner.initialized || owner.cleanup_failed || h->cleanup_failed) return -1;
+    std::vector<CommAllocationSpan> views;
+    views.reserve(owner.peer_windows.size() + owner.host_peer_windows.size() + 2);
+    views.push_back({reinterpret_cast<uint64_t>(owner.device_ctx), sizeof(CommContext)});
+    views.push_back({reinterpret_cast<uint64_t>(owner.local_buf), owner.mapping_size});
+    for (const auto &peer : owner.peer_windows) {
+        views.push_back({reinterpret_cast<uint64_t>(peer.address), owner.mapping_size});
+    }
+    for (const auto &peer : owner.host_peer_windows) {
+        if (peer.registered) views.push_back({peer.device_base, owner.mapping_size});
+    }
+    return simpler::comm::publish_domain_allocation_views(views, spans, capacity, count_out);
+} catch (...) {
+    if (count_out != nullptr) *count_out = 0;
+    return -1;
 }
 
 extern "C" int comm_alloc_domain_windows(

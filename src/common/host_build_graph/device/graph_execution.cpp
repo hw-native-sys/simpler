@@ -331,16 +331,15 @@ bool graph_predicate_resolve(
 GraphExecution *graph_execution_localize(
     ChipTaskSlotState &outer_slot, const GraphImageView &image, GraphArgumentStorage argument_storage
 ) {
-    if (outer_slot.task_kind != TaskKind::GRAPH || outer_slot.to_descriptor().packed_buffer_base == nullptr ||
-        outer_slot.to_descriptor().packed_buffer_end == nullptr) {
-        return nullptr;
-    }
+    if (outer_slot.task_kind != TaskKind::GRAPH) return nullptr;
+    const auto &task = outer_slot.to_descriptor();
+    if (task.packed_buffer_base == nullptr || task.packed_buffer_end == nullptr) return nullptr;
 
     // The descriptor names the Definition by its offset inside this run's
     // section; the bytes are reached through the caller's own view of that
     // section and never through an address any other thread could hold.
     GraphImageValue object{};
-    if (!graph_definition_decode_framed(image, outer_slot.to_descriptor().graph_definition_offset, &object)) {
+    if (!graph_definition_decode_framed(image, task.graph_definition_offset, &object)) {
         return nullptr;
     }
     const Graph &definition = object.definition;
@@ -353,8 +352,9 @@ GraphExecution *graph_execution_localize(
         return nullptr;
     }
 
-    const uintptr_t outer_base = reinterpret_cast<uintptr_t>(outer_slot.to_descriptor().packed_buffer_base);
-    const uintptr_t outer_end = reinterpret_cast<uintptr_t>(outer_slot.to_descriptor().packed_buffer_end);
+    const uintptr_t outer_base = reinterpret_cast<uintptr_t>(task.packed_buffer_base);
+    const uintptr_t outer_end = reinterpret_cast<uintptr_t>(task.packed_buffer_end);
+    if (outer_end < outer_base || definition.required_heap > outer_end - outer_base) return nullptr;
     GraphExecutionStorageLayout recorded_layout{}, execution_layout{};
     if (!graph_execution_storage_layout(
             definition.task_count, definition.tensor_arg_count, definition.scalar_arg_count, definition.edge_count,
@@ -366,16 +366,24 @@ GraphExecution *graph_execution_localize(
             &execution_layout, argument_storage
         ))
         return nullptr;
-    const size_t execution_bytes = argument_storage == GraphArgumentStorage::SCALARS ?
-                                       definition.execution_storage_bytes :
-                                       execution_layout.total_bytes;
-    if (outer_end < outer_base || definition.required_heap > UINTPTR_MAX - outer_base ||
-        execution_bytes > outer_end - outer_base ||
-        definition.required_heap > outer_end - outer_base - execution_bytes) {
-        return nullptr;
+    uintptr_t execution_address;
+    size_t execution_bytes;
+    if (argument_storage == GraphArgumentStorage::KERNEL_ARGUMENTS) {
+        execution_address = task.graph_execution_address;
+        const uint64_t capacity = task.graph_execution_bytes;
+        if (execution_address == 0 || capacity > UINTPTR_MAX - execution_address ||
+            execution_layout.total_bytes > capacity ||
+            (outer_base != outer_end && execution_address < outer_end && outer_base < execution_address + capacity)) {
+            return nullptr;
+        }
+        execution_bytes = execution_layout.total_bytes;
+    } else {
+        execution_address = outer_base + definition.required_heap;
+        execution_bytes = definition.execution_storage_bytes;
+        if (execution_bytes > outer_end - execution_address) return nullptr;
     }
     GraphExecution *execution = acquire_execution_storage(
-        outer_base + definition.required_heap, execution_bytes, definition.task_count, definition.tensor_arg_count,
+        execution_address, execution_bytes, definition.task_count, definition.tensor_arg_count,
         definition.scalar_arg_count, definition.edge_count, argument_storage
     );
     if (execution == nullptr) return nullptr;
@@ -441,7 +449,7 @@ GraphMaterializeResult graph_execution_materialize_slice(
 
     const int32_t first = execution.materialized_tasks;
     const int32_t last = std::min(execution.task_count, first + max_tasks);
-    const uintptr_t outer_base = reinterpret_cast<uintptr_t>(outer_slot.to_descriptor().packed_buffer_base);
+    const uintptr_t outer_base = execution.heap_base;
     // stage_graph_roots_early is the only path that gives a body root a staging
     // claim, and it runs only when the shell itself is released early, so under
     // a shell the host did not qualify no root can ever be staged. The shell's

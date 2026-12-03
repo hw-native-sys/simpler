@@ -313,6 +313,8 @@ struct RemoteTensorSidecar {
 struct RemoteTaskArgsSidecar {
     std::vector<RemoteTensorSidecar> tensors;
     std::vector<uint8_t> inline_payload;
+    // Local CHIP signature for Direct MPI staging. Dependency tags stay on TaskArgs.
+    std::vector<ArgDirection> host_directions;
 
     bool empty() const {
         if (!inline_payload.empty()) return false;
@@ -325,6 +327,7 @@ struct RemoteTaskArgsSidecar {
     void clear() {
         tensors.clear();
         inline_payload.clear();
+        host_directions.clear();
     }
 };
 

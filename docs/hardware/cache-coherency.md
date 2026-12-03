@@ -401,13 +401,14 @@ clarified coherence contract; the a2a3 descriptor maintenance stays.
 ## The "SDMA → AICPU" path: a2a3 is conservative, a5 is coherent
 
 SDMA is a separate device-side DMA engine. On a2a3 it writes GM but is
-not known to snoop AICPU's data cache. Current a2a3 runtime code (see
-`src/a2a3/runtime/tensormap_and_ringbuffer/runtime/backend/sdma/sdma_completion_scheduler.h`
-and the SDMA-engine async-wait completion path in
-`runtime/async_wait.h` / `runtime/scheduler/scheduler.h`)
-**does** invalidate before reading SDMA-written counters and records,
-on the conservative assumption that SDMA is not in AICPU's coherency
-domain.
+not known to snoop AICPU's data cache. Both a2a3 runtimes invalidate the
+post-done record's cache line in `CompletionCondition::test()`, before
+`poll_completion`, and only for `SDMA_EVENT_RECORD`
+(`src/a2a3/runtime/tensormap_and_ringbuffer/runtime/async_wait.h` and
+`src/a2a3/runtime/host_build_graph/runtime/async_wait.h`).
+SDMA-written counters are still invalidated on the async-wait poll path
+in each runtime's `runtime/scheduler/scheduler.h`. This is the
+conservative assumption that SDMA is not in AICPU's coherency domain.
 
 On a5, SDMA writes are coherent with AICPU reads, so the matching a5
 SDMA completion helpers do not invalidate or flush cache lines. The same

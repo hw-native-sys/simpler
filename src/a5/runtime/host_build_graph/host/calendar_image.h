@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bitset>
 #include <cstddef>
 #include <cstring>
 #include <limits>
@@ -93,6 +94,7 @@ struct RangeCalendarImage {
     uint32_t fanin_slot_count{0};
     bool uses_cluster_input_share{false};
     bool has_task_timing{false};
+    std::array<uint32_t, 2> range_worker_end{};
 
     template <class T>
     uint32_t allocate(size_t count) {
@@ -305,6 +307,8 @@ struct PeerTask {
     std::vector<Send> sends;
     uint16_t input_count{0};
     std::vector<uint32_t> spmd_targets;
+    uint32_t first_spmd_receiver{UINT32_MAX};
+    bool multiple_spmd_receivers{false};
     uint32_t token_begin{0};
     uint32_t fanout_offset{0};
 };
@@ -338,6 +342,9 @@ struct VectorMixHandoff {
     uint32_t consumer{UINT32_MAX};
     uint32_t last_worker{UINT32_MAX};
     uint32_t follower_count{0};
+    bool narrow_source{false};
+    uint32_t source_cluster{UINT32_MAX};
+    std::bitset<PLATFORM_MAX_BLOCKDIM> remote_leaders;
 };
 
 inline void plan_spmd_notifications(
@@ -352,6 +359,7 @@ inline void plan_spmd_notifications(
     const uint32_t clusters = tmpl.header.worker_count / PLATFORM_CORES_PER_BLOCKDIM;
     std::vector<int32_t> producer_for(tasks, -1);
     std::vector<VectorMixHandoff> handoffs;
+    bool has_narrow_handoff = false;
     const auto available = [&](size_t task) {
         const auto &shape = phase.tasks[task];
         return shape.active_mask != 0 && !shape.has_predicate && peers[task].input_count == 0 &&
@@ -368,11 +376,17 @@ inline void plan_spmd_notifications(
         const auto &to = phase.tasks[task];
         if (from.block_num == 1 && from.subtask_count == 1 && to.block_num == 1 && to.subtask_count == 1) continue;
         producer_for[task] = source;
-        if (enable_peer_hints && to.active_mask == 7U && static_cast<uint32_t>(to.block_num) == clusters &&
-            !from.is_mix && from.core_type_index == 1 &&
-            static_cast<uint32_t>(from.block_num) == tmpl.header.worker_count - clusters) {
-            if (handoffs.empty()) handoffs.resize(tasks);
-            handoffs[source].consumer = task;
+        if (enable_peer_hints && to.active_mask == 7U && static_cast<uint32_t>(to.block_num) == clusters) {
+            const bool all_vectors = !from.is_mix && from.core_type_index == 1 &&
+                                     static_cast<uint32_t>(from.block_num) == tmpl.header.worker_count - clusters;
+            const bool narrow_mix = from.is_mix && from.block_num == 1 &&
+                                    (from.active_mask == 3U || from.active_mask == 5U) && clusters > 2;
+            if (all_vectors || narrow_mix) {
+                if (handoffs.empty()) handoffs.resize(tasks);
+                handoffs[source].consumer = task;
+                handoffs[source].narrow_source = narrow_mix;
+                has_narrow_handoff |= narrow_mix;
+            }
         }
     }
     if (!handoffs.empty()) {
@@ -389,6 +403,8 @@ inline void plan_spmd_notifications(
                 auto &handoff = handoffs[percounter_order_task_id(tmpl.rows[i].entry)];
                 if (handoff.consumer == UINT32_MAX || handoff.last_worker == worker) continue;
                 handoff.last_worker = worker;
+                if (handoff.narrow_source)
+                    handoff.source_cluster = (worker - clusters) / (PLATFORM_CORES_PER_BLOCKDIM - 1);
                 if (i + 1 == end) continue;
                 const auto &next = tmpl.rows[i + 1];
                 if (percounter_order_task_id(next.entry) == handoff.consumer && next.local_join != CALENDAR_NO_JOIN &&
@@ -396,9 +412,36 @@ inline void plan_spmd_notifications(
                     ++handoff.follower_count;
             }
         }
+        // Only redirect a complete remote fanout. Reserved point-to-point endpoints and
+        // placements with repeated blocks remain on their existing protocol.
+        for (uint32_t worker = 0; has_narrow_handoff && worker < clusters; ++worker) {
+            if (endpoints[worker].input_count != 0) continue;
+            const uint32_t first = tmpl.indexes[worker];
+            for (uint32_t i = first; i < tmpl.indexes[worker + 1]; ++i) {
+                const auto &original = tmpl.rows[i];
+                const size_t consumer = percounter_order_task_id(original.entry);
+                const int32_t source = producer_for[consumer];
+                if (source < 0) continue;
+                auto &handoff = handoffs[source];
+                if (!handoff.narrow_source || handoff.consumer != consumer || original.local_join == CALENDAR_NO_JOIN ||
+                    tmpl.joins[original.local_join].leader_lane != 0 || worker == handoff.source_cluster)
+                    continue;
+                const auto row = image.load<CalendarExecutionRow>(tmpl.rows_offset + i * sizeof(CalendarExecutionRow));
+                if (row.wait_count != 1 || (row.flags & (CALENDAR_EXEC_FANIN | CALENDAR_EXEC_INPUT_OWNER |
+                                                         CALENDAR_EXEC_INPUT_FOLLOWER | CALENDAR_EXEC_PEER)))
+                    continue;
+                handoff.remote_leaders.set(worker);
+            }
+        }
         for (const auto &handoff : handoffs) {
-            if (handoff.consumer != UINT32_MAX && handoff.follower_count == tmpl.header.worker_count - clusters)
+            if (handoff.consumer == UINT32_MAX) continue;
+            if (handoff.narrow_source) {
+                if (handoff.follower_count == 1 && handoff.remote_leaders.count() == clusters - 1) {
+                    producer_for[handoff.consumer] = paced_only;
+                }
+            } else if (handoff.follower_count == tmpl.header.worker_count - clusters) {
                 producer_for[handoff.consumer] = paced_only;
+            }
         }
     }
 
@@ -422,6 +465,15 @@ inline void plan_spmd_notifications(
                 continue;
             }
             auto &producer = peers[source];
+            // Keep the whole-task send threshold when pruning a multicast to a single target.
+            if (producer.first_spmd_receiver == UINT32_MAX) producer.first_spmd_receiver = worker;
+            else if (producer.first_spmd_receiver != worker) producer.multiple_spmd_receivers = true;
+            // An adjacent receiver observes whole-task completion directly.
+            if (i > tmpl.indexes[worker] && percounter_order_task_id(tmpl.rows[i - 1].entry) == source) {
+                row.flags |= CALENDAR_EXEC_PACED_WAIT;
+                image.store(offset, row);
+                continue;
+            }
             if (producer.spmd_targets.empty()) {
                 const uint64_t width = uint64_t{PLATFORM_CORES_PER_BLOCKDIM} * phase.tasks[source].block_num;
                 if (next_token + width - 1 > UINT32_MAX) continue;
@@ -551,7 +603,7 @@ emit_execution_extra(RangeCalendarImage &image, const CalendarExecutionExtra &ex
                         execution, {}, peer->spmd_targets.front(), count, peer->token_begin, peer->fanout_offset
                     }
         );
-        if (count > 1) {
+        if (peer->multiple_spmd_receivers) {
             image.waits.push_back(
                 {static_cast<uint32_t>(offset + offsetof(CalendarSpmdPeerExtra, completion)),
                  RangeCalendarImage::WaitKind::COMPLETION, execution.task_id, 0}
@@ -826,6 +878,7 @@ inline bool build_range_calendar(
     uint32_t index = 0;
     for (uint32_t worker = 0; worker < workers; ++worker) {
         image.store(worker_offset + worker * sizeof(uint32_t), index);
+        if (!ranges[worker].empty()) image.range_worker_end[worker < clusters ? 0 : 1] = worker + 1;
         for (const auto &record : ranges[worker]) {
             const auto offset = static_cast<uint32_t>(ranges_offset + index * sizeof(CalendarRange));
             image.store(offset, record.range);

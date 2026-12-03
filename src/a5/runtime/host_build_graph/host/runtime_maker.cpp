@@ -299,19 +299,16 @@ static BindPhaseMark bind_phase_begin() {
 
 static void record_bind_phase(
     HostPhaseKind kind, const BindPhaseMark &mark, const char *attrs = "", uint64_t payload = 0,
-    const BindPhaseMark *end = nullptr
+    const BindPhaseMark *end_mark = nullptr
 ) {
     const int64_t start_ns = mark.start_ns;
+    const BindPhaseMark end = end_mark == nullptr ? bind_phase_begin() : *end_mark;
+    const uint64_t end_ns = static_cast<uint64_t>(end.start_ns);
     if (!host_phase_breakdown_enabled()) {
-        host_phase_record_bind(
-            static_cast<uint32_t>(kind), static_cast<uint64_t>(start_ns), attrs, payload,
-            end == nullptr ? 0 : static_cast<uint64_t>(end->start_ns)
-        );
+        host_phase_record_bind(static_cast<uint32_t>(kind), static_cast<uint64_t>(start_ns), attrs, payload, end_ns);
         return;
     }
-    const BindPhaseMark finish = end == nullptr ? bind_phase_begin() : *end;
-    const BindKernelCounters &now = finish.counters;
-    const int64_t end_ns = finish.start_ns;
+    const BindKernelCounters &now = end.counters;
     auto since = [](uint64_t current, uint64_t mark) {
         return current >= mark ? current - mark : 0;
     };
@@ -338,8 +335,7 @@ static void record_bind_phase(
         with_counters[sizeof(with_counters) - 2] = '~';
     }
     host_phase_record_bind(
-        static_cast<uint32_t>(kind), static_cast<uint64_t>(start_ns), with_counters, payload,
-        static_cast<uint64_t>(end_ns)
+        static_cast<uint32_t>(kind), static_cast<uint64_t>(start_ns), with_counters, payload, end_ns
     );
 }
 
@@ -518,7 +514,7 @@ struct HostOrchEntryPoints {
 using GraphCalendarHints = std::map<int32_t, simpler::hbg::GraphCalendarHint>;
 
 bool bind_graph_definitions(
-    Runtime *runtime, const HostApi *api, GraphHostState &graph_state, int32_t total_tasks,
+    Runtime *runtime, const HostApi *api, GraphHostState &graph_state, int32_t total_tasks, TaskAllocator &allocator,
     GraphCalendarHints &calendar_hints
 ) {
     std::vector<bool> bound_invocations;
@@ -622,6 +618,9 @@ bool bind_graph_definitions(
         }
     }
 
+    std::vector<TaskDescriptor *> graph_tasks;
+    graph_tasks.reserve(count);
+    uint64_t max_required_heap = 0;
     for (size_t index = 0; index < count; ++index) {
         std::optional<GraphHostUpload> upload = graph_host_upload(graph_state, index);
         if (!upload.has_value() || upload->outer_slot == nullptr || upload->outer_slot->task_kind != TaskKind::GRAPH) {
@@ -648,26 +647,22 @@ bool bind_graph_definitions(
             LOG_ERROR("host-orch: invalid Graph Definition for task");
             return false;
         }
-        const uintptr_t outer_base =
-            reinterpret_cast<uintptr_t>(upload->outer_slot->to_descriptor().packed_buffer_base);
-        const uintptr_t outer_end = reinterpret_cast<uintptr_t>(upload->outer_slot->to_descriptor().packed_buffer_end);
-        if (outer_end < outer_base || definition->required_heap > UINTPTR_MAX - outer_base ||
-            storage_bytes > outer_end - outer_base ||
-            definition->required_heap > outer_end - outer_base - storage_bytes) {
-            LOG_ERROR("host-orch: Graph runtime storage does not fit its outer task heap");
+        auto &task = upload->outer_slot->to_descriptor();
+        const uintptr_t storage_addr = reinterpret_cast<uintptr_t>(task.packed_buffer_base);
+        const uintptr_t storage_end = reinterpret_cast<uintptr_t>(task.packed_buffer_end);
+        if (storage_addr < HEAP_VIRTUAL_BASE || storage_addr % alignof(ChipTaskStorage) != 0 ||
+            storage_end < storage_addr || storage_bytes > storage_end - storage_addr) {
+            LOG_ERROR("host-orch: invalid Graph execution storage");
             return false;
         }
-        const uintptr_t storage_addr = outer_base + definition->required_heap;
-        if (storage_addr % 64 != 0) {
-            LOG_ERROR("host-orch: Graph runtime storage address is misaligned");
-            return false;
-        }
+        task.graph_execution_address = storage_addr;
+        task.graph_execution_bytes = storage_end - storage_addr;
         // Protocol source capture names the original Definition by its section
         // offset. The device uses the native node map and instance bindings.
-        upload->outer_slot->to_descriptor().graph_definition_offset =
+        task.graph_definition_offset =
             static_cast<uint32_t>(object_it->second.object_offset + sizeof(GraphImageHeader));
         upload->outer_slot->graph_context = nullptr;
-        const TaskId shell_id = upload->outer_slot->to_descriptor().task_id;
+        const TaskId shell_id = task.task_id;
         if (!shell_id.is_global() || shell_id.local_id() < 0 || shell_id.local_id() >= total_tasks ||
             bound_invocations[static_cast<size_t>(shell_id.local_id())]) {
             LOG_ERROR("host-orch: invalid or duplicate Graph shell identity");
@@ -675,6 +670,25 @@ bool bind_graph_definitions(
         }
         bound_invocations[static_cast<size_t>(shell_id.local_id())] = true;
         if (upload->calendar_hint) calendar_hints.emplace(shell_id.local_id(), *upload->calendar_hint);
+        max_required_heap = std::max(max_required_heap, definition->required_heap);
+        graph_tasks.push_back(&task);
+    }
+    if (graph_tasks.empty()) return true;
+
+    // A Calendar phase begins after the preceding Graph has completed all its
+    // accesses to its packed outputs. Each shell carries its own address range.
+    const uint64_t top = allocator.heap_used_bytes();
+    const uint64_t padding = max_required_heap == 0 ? 0 : CHIP_ALIGN_UP(top, PACKED_OUTPUT_ALIGN) - top;
+    void *base = nullptr;
+    void *end = nullptr;
+    if (max_required_heap > static_cast<uint64_t>(INT32_MAX) - padding ||
+        !allocator.reserve_deferred_heap(static_cast<int32_t>(padding + max_required_heap), &base, &end)) {
+        LOG_ERROR("host-orch: could not reserve %" PRIu64 " bytes for Graph packed outputs", max_required_heap);
+        return false;
+    }
+    for (TaskDescriptor *task : graph_tasks) {
+        task->packed_buffer_base = static_cast<char *>(base) + padding;
+        task->packed_buffer_end = end;
     }
     return true;
 }
@@ -908,6 +922,7 @@ int32_t commit_host_plan(Runtime *runtime, const HostApi *api, HostPreparePlan &
         CHIP_ALIGN_SIZE <= DeviceArena::kDefaultBaseAlign,
         "a sub-task's storage alignment must be covered by the heap region's base alignment"
     );
+    static_assert(DeviceArena::kDefaultBaseAlign % PACKED_OUTPUT_ALIGN == 0);
     always_assert(reinterpret_cast<uint64_t>(gm_heap) % DeviceArena::kDefaultBaseAlign == 0);
     const sm_layout::HeapRebase heap_rebase{reinterpret_cast<uint64_t>(gm_heap), heap_bytes};
 
@@ -1026,11 +1041,12 @@ int32_t run_host_orchestration(
     }
 
     GraphHostStatePtr graph_state = make_graph_host_state(definition_arena);
-    if (graph_state) graph_state->execution_storage_bytes = task_image::graph_storage_bytes;
     if (!graph_state) {
         LOG_ERROR("host-orch: failed to allocate Graph host state");
         return PTO_RUNTIME_ERR_INTERNAL;
     }
+    graph_state->separate_execution_storage = true;
+    graph_state->execution_storage_bytes = task_image::graph_storage_bytes;
     GraphHostStateBinding graph_binding(orchestrator, graph_state.get());
 
     // Install the ops table (host s_runtime_ops) and latch this run's cluster
@@ -1122,8 +1138,26 @@ int32_t run_host_orchestration(
     }
 
     const int32_t total_tasks = orchestrator.task_allocator.active_count();
-    // The heap attributes describe the finished plan. The span ends before Graph Definition binding.
-    const BindPhaseMark orch_done = bind_phase_begin();
+    const BindPhaseMark orch_end = bind_phase_begin();
+    simpler::hbg::HeapPlanStats heap_stats;
+    std::optional<uint64_t> required_heap;
+    // The interval ends at orchestration completion. The final heap demand is
+    // available only after Graph output binding and alignment succeed.
+    RAIIScopeGuard record_host_orch([&]() {
+        char attrs[kBindAttrsCapacity];
+        if (required_heap.has_value()) {
+            snprintf(
+                attrs, sizeof(attrs),
+                "tasks=%" PRId32 " heap_used=%" PRIu64 " heap_raw=%" PRIu64 " heap_planned=%" PRIu64
+                " war_edges=%" PRIu32 " sm_mirror=%" PRIu64,
+                total_tasks, *required_heap, heap_stats.raw_heap_bytes, heap_stats.planned_heap_bytes,
+                heap_stats.war_edges_added, sm_size
+            );
+        } else {
+            snprintf(attrs, sizeof(attrs), "tasks=%" PRId32 " sm_mirror=%" PRIu64, total_tasks, sm_size);
+        }
+        record_bind_phase(HostPhaseKind::BindHostOrch, orch_phase, attrs, 0, &orch_end);
+    });
 
     // total_tasks sizes the bounded per-segment H2D copies below; a value outside
     // [0, task_capacity] would make those copies read/write out of bounds.
@@ -1132,27 +1166,18 @@ int32_t run_host_orchestration(
         return PTO_RUNTIME_ERR_INTERNAL;
     }
 
-    if (!bind_graph_definitions(runtime, api, *graph_state, total_tasks, plan.calendar_hints)) {
+    if (!bind_graph_definitions(
+            runtime, api, *graph_state, total_tasks, orchestrator.task_allocator, plan.calendar_hints
+        )) {
         return PTO_RUNTIME_ERR_INTERNAL;
     }
 
-    simpler::hbg::HeapPlanStats heap_stats;
     if (!simpler::hbg::plan_and_rewrite_host_heap(
             orchestrator, total_tasks, {heap_capacity, /*respect_early_dispatch=*/false}, &heap_stats
         )) {
         LOG_ERROR("host-orch: failed to plan the tensor heap");
         return PTO_RUNTIME_ERR_INTERNAL;
     }
-    {
-        char attrs[kBindAttrsCapacity];
-        snprintf(
-            attrs, sizeof(attrs),
-            "tasks=%" PRId32 " heap_raw=%" PRIu64 " heap_planned=%" PRIu64 " war_edges=%" PRIu32 " sm_mirror=%" PRIu64,
-            total_tasks, heap_stats.raw_heap_bytes, heap_stats.planned_heap_bytes, heap_stats.war_edges_added, sm_size
-        );
-        record_bind_phase(HostPhaseKind::BindHostOrch, orch_phase, attrs, 0, &orch_done);
-    }
-
     host_phase_trace_note_submitted(static_cast<uint64_t>(total_tasks));
 
     // The count travels inside the header the restack copies wholesale, which is
@@ -1188,7 +1213,7 @@ int32_t run_host_orchestration(
     // Orchestration determines the required span. Bind checks it against the
     // configured fixed capacity before committing any device heap or image.
     // The runtime arena contains only the compact shared-memory image.
-    // Each outer Graph heap includes the selected runtime's invocation backing.
+    // Graph shells name their packed outputs and invocation backing separately.
     // A graph whose every output is caller-owned allocates nothing, but its tasks
     // still carry the window's base as their zero-length packed buffer, so the
     // region has to exist for that address to be rebasable. Asking for 0 would
@@ -1201,6 +1226,7 @@ int32_t run_host_orchestration(
     const uint64_t heap_bytes = CHIP_ALIGN_UP(
         std::max<uint64_t>(heap_stats.planned_heap_bytes, CHIP_ALIGN_SIZE), DeviceArena::kDefaultBaseAlign
     );
+    required_heap = heap_bytes;
     plan.host_sm = host_sm;
     plan.sm_size = sm_size;
     plan.task_capacity = task_capacity;

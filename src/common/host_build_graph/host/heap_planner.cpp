@@ -493,6 +493,8 @@ bool plan_and_rewrite_host_heap(
 
     // Collect per-task fanins, early-dispatch flags, and owned heap buffers.
     std::vector<HeapBuffer> buffers;
+    // A5 binds each Graph's execution state separately and shares one packed-output region among shells.
+    std::map<uint64_t, uint64_t> graph_output_ranges;
     std::vector<std::vector<int32_t>> fanins(static_cast<size_t>(total_tasks));
     std::vector<uint8_t> ed_flags(static_cast<size_t>(total_tasks), 0);
     std::vector<bool> is_completed(static_cast<size_t>(total_tasks), false);
@@ -521,12 +523,28 @@ bool plan_and_rewrite_host_heap(
 
         const uint64_t base = reinterpret_cast<uint64_t>(desc.packed_buffer_base);
         const uint64_t end = reinterpret_cast<uint64_t>(desc.packed_buffer_end);
+        if (slot.task_kind == TaskKind::GRAPH && desc.graph_execution_bytes != 0) {
+            const uint64_t address = desc.graph_execution_address;
+            if (address < HEAP_VIRTUAL_BASE || address > HEAP_VIRTUAL_BASE + raw_heap_bytes ||
+                desc.graph_execution_bytes > HEAP_VIRTUAL_BASE + raw_heap_bytes - address)
+                return false;
+            HeapBuffer execution{};
+            execution.vaddr = address;
+            execution.vsize = desc.graph_execution_bytes;
+            execution.pinned = true;
+            buffers.push_back(std::move(execution));
+        }
         if (end < base) return false;
         if (end == base) continue;
         if (base < HEAP_VIRTUAL_BASE || end > HEAP_VIRTUAL_BASE + MAX_HEAP_CAPACITY) return false;
 
         const size_t before = buffers.size();
         if (slot.task_kind == TaskKind::GRAPH) {
+            auto [range, inserted] = graph_output_ranges.emplace(base, end);
+            if (!inserted) {
+                if (range->second != end || desc.graph_execution_bytes == 0) return false;
+                continue;
+            }
             HeapBuffer buf{};
             buf.vaddr = base;
             buf.vsize = end - base;
@@ -841,6 +859,22 @@ bool plan_and_rewrite_host_heap(
             payload.predicate.addr = HEAP_VIRTUAL_BASE + buf->new_offset + (payload.predicate.addr - buf->vaddr);
         }
 
+        if (storage.slot.task_kind == TaskKind::GRAPH) {
+            if (desc.graph_execution_bytes != 0) {
+                const auto *execution = find_heap_buffer(buffers, desc.graph_execution_address);
+                always_assert(execution != nullptr);
+                desc.graph_execution_address = HEAP_VIRTUAL_BASE + execution->new_offset;
+            }
+            const uint64_t base = reinterpret_cast<uint64_t>(desc.packed_buffer_base);
+            const uint64_t end = reinterpret_cast<uint64_t>(desc.packed_buffer_end);
+            if (end > base) {
+                const auto *output = find_heap_buffer(buffers, base);
+                always_assert(output != nullptr);
+                desc.packed_buffer_base = reinterpret_cast<void *>(HEAP_VIRTUAL_BASE + output->new_offset);
+                desc.packed_buffer_end = static_cast<char *>(desc.packed_buffer_base) + (end - base);
+                continue;
+            }
+        }
         if (task_buffer_count[i] == 1) {
             const auto &buf = buffers[task_single_buffer_idx[i]];
             if (buf.aligned_size > 0) {

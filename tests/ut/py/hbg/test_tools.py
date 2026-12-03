@@ -16,7 +16,7 @@ from _task_ids import hbg_param as _param
 from _task_ids import hbg_sub_task as _sub_task
 
 from simpler_setup.tools import hbg
-from simpler_setup.tools.hbg import graph_lane
+from simpler_setup.tools.hbg.graph_scheduler import collect_instances
 
 
 def test_display_names_the_space_it_decodes():
@@ -102,35 +102,21 @@ def test_make_formatter_falls_back_to_str_for_a_value_that_is_not_an_integer():
     assert fmt("not-a-number") == "not-a-number"
 
 
-def test_sub_task_decode_answers_no_for_every_id_that_is_not_one():
-    """Filtering a mixed stream must answer "not mine" rather than raise.
-
-    The lane collector runs this over every task row and scheduler record in the
-    capture, most of which are not sub-tasks. A GLOBAL or PARAM id, and anything
-    that is not a number at all, has to fall through quietly.
-    """
-    assert graph_lane._decode_sub_task_id(_sub_task(3, 5)) == (3, 5)
-    assert graph_lane._decode_sub_task_id(_global(3)) is None
-    assert graph_lane._decode_sub_task_id(_param(3)) is None
-    assert graph_lane._decode_sub_task_id("not-a-number") is None
+def _row(identity):
+    return dict(task_id=identity, run_epoch=1, start_time_us=2, end_time_us=3)
 
 
-def test_sub_task_decode_reads_the_space_not_the_bits_below_it():
-    """A value in the low half never reaches the space field, whatever it holds.
-
-    The decode has to read the field it names and no other: every value below bit 32
-    is a local id, so none of them can make an id look like a sub-task.
-    """
-    for high in range(256):
-        assert graph_lane._decode_sub_task_id((high << 32) | 4) is None
+def test_graph_collector_filters_foreign_and_non_numeric_task_ids():
+    groups = collect_instances([_row(x) for x in [_sub_task(3, 5), _global(3), _param(3), "not-a-number"]], [])
+    assert len(groups) == 1
+    assert groups[0]["outer"] == 3
+    assert len(groups[0]["rows"]) == 1
 
 
-def test_sub_task_decode_reports_a_corrupt_space_rather_than_filtering_it_out():
-    """Another space answers "not a sub-task"; a space no mint produces is a corrupt record.
+def test_graph_collector_reads_the_task_id_space():
+    assert collect_instances([_row((high << 32) | 4) for high in range(256)], []) == []
 
-    The filter needs the first answer and gets it, because only the field's undecodable
-    value raises -- and that value means the same thing here as anywhere else this
-    runtime's id is read.
-    """
+
+def test_graph_collector_rejects_corrupt_task_id_space():
     with pytest.raises(ValueError, match="id space"):
-        graph_lane._decode_sub_task_id((1 << 64) - 1)
+        collect_instances([_row((1 << 64) - 1)], [])

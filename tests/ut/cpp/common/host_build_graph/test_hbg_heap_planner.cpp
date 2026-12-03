@@ -320,6 +320,43 @@ TEST_F(HbgHeapPlannerTest, DeferredHeapGraphTaskSortsAndPinsCorrectly) {
     EXPECT_GE(addr(first), g_end);
 }
 
+TEST_F(HbgHeapPlannerTest, GraphShellsShareOutputsAndKeepSeparateExecutionState) {
+    auto prefix = produce();
+    CoreTaskArgs args;
+    auto first = submit(args);
+    auto second = submit(args);
+    void *output_base = nullptr;
+    void *output_end = nullptr;
+    ASSERT_TRUE(orch.task_allocator.reserve_deferred_heap(2 * kBufferBytes, &output_base, &output_end));
+    for (auto id : {first.task_id(), second.task_id()}) {
+        auto &storage = entry(id);
+        void *begin = nullptr;
+        void *end = nullptr;
+        ASSERT_TRUE(orch.task_allocator.reserve_deferred_heap(kBufferBytes, &begin, &end));
+        storage.slot.task_kind = TaskKind::GRAPH;
+        storage.task.graph_execution_address = reinterpret_cast<uint64_t>(begin);
+        storage.task.graph_execution_bytes = kBufferBytes;
+        storage.task.packed_buffer_base = output_base;
+        storage.task.packed_buffer_end = output_end;
+    }
+
+    HeapPlanStats stats{};
+    ASSERT_TRUE(plan(stats));
+    const auto &a = entry(first.task_id()).task;
+    const auto &b = entry(second.task_id()).task;
+    EXPECT_EQ(a.packed_buffer_base, b.packed_buffer_base);
+    EXPECT_EQ(a.packed_buffer_end, b.packed_buffer_end);
+    const auto graph_end = reinterpret_cast<uint64_t>(a.packed_buffer_end);
+    EXPECT_EQ(graph_end - reinterpret_cast<uint64_t>(a.packed_buffer_base), 2 * kBufferBytes);
+    EXPECT_GE(a.graph_execution_address, graph_end);
+    EXPECT_GE(b.graph_execution_address, graph_end);
+    EXPECT_NE(a.graph_execution_address, b.graph_execution_address);
+    EXPECT_GE(addr(prefix), graph_end);
+    EXPECT_NE(addr(prefix), a.graph_execution_address);
+    EXPECT_NE(addr(prefix), b.graph_execution_address);
+    EXPECT_EQ(stats.buffer_count, 4u);
+}
+
 TEST_F(HbgHeapPlannerTest, ZeroOutputTaskNormalizedForRebaseAfterShrink) {
     auto t0 = produce();
     auto t1 = produce({t0.task_id()});

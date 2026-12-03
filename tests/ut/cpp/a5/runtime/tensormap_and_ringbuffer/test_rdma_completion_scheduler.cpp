@@ -21,9 +21,13 @@ using pto2::rdma_backend::Hns1825Cqe;
 using pto2::rdma_backend::is_hns1825_cqe_owner_ready;
 using pto2::rdma_backend::is_rdma_error_handle;
 using pto2::rdma_backend::kCqeBytes;
-using pto2::rdma_backend::poll_rdma_event_handle;
 using pto2::rdma_backend::RdmaCqCtx;
 using pto2::rdma_backend::RdmaWqCtx;
+
+CompletionPollResult poll_rdma_event(uint64_t event_handle, uint64_t workspace_addr) {
+    simpler::comm::async::HostAtomicIo io;
+    return simpler::comm::async::rdma::poll(simpler::comm::async::rdma::event_token(event_handle, workspace_addr), io);
+}
 
 constexpr uint32_t kTestCqDepth = 1024;
 
@@ -108,19 +112,19 @@ TEST(A5RdmaCompletionScheduler, ErrorHandleIsDetected) {
 }
 
 TEST(A5RdmaCompletionScheduler, ZeroHandleIsReady) {
-    auto result = poll_rdma_event_handle(0, 0);
+    auto result = poll_rdma_event(0, 0);
     EXPECT_EQ(result.state, CompletionPollState::READY);
     EXPECT_EQ(result.error_code, SIMPLER_ERROR_NONE);
 }
 
 TEST(A5RdmaCompletionScheduler, ErrorHandleFails) {
-    auto result = poll_rdma_event_handle(encode_rdma_event_handle(0xffffffffu, 9), 0);
+    auto result = poll_rdma_event(encode_rdma_event_handle(0xffffffffu, 9), 0);
     EXPECT_EQ(result.state, CompletionPollState::FAILED);
     EXPECT_EQ(result.error_code, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
 }
 
 TEST(A5RdmaCompletionScheduler, NullWorkspaceFails) {
-    auto result = poll_rdma_event_handle(encode_rdma_event_handle(1, 1), 0);
+    auto result = poll_rdma_event(encode_rdma_event_handle(1, 1), 0);
     EXPECT_EQ(result.state, CompletionPollState::FAILED);
     EXPECT_EQ(result.error_code, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
 }
@@ -136,14 +140,14 @@ TEST(A5RdmaCompletionScheduler, InvalidWorkspaceMagicFails) {
     SchedulerWorkspaceFixture fixture;
     fixture.ws.info.magic = 0;
 
-    auto result = poll_rdma_event_handle(encode_rdma_event_handle(1, 1), fixture.addr());
+    auto result = poll_rdma_event(encode_rdma_event_handle(1, 1), fixture.addr());
     EXPECT_EQ(result.state, CompletionPollState::FAILED);
     EXPECT_EQ(result.error_code, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
 }
 
 TEST(A5RdmaCompletionScheduler, InvalidRankFails) {
     SchedulerWorkspaceFixture fixture;
-    auto result = poll_rdma_event_handle(encode_rdma_event_handle(3, 1), fixture.addr());
+    auto result = poll_rdma_event(encode_rdma_event_handle(3, 1), fixture.addr());
     EXPECT_EQ(result.state, CompletionPollState::FAILED);
     EXPECT_EQ(result.error_code, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
 }
@@ -152,7 +156,7 @@ TEST(A5RdmaCompletionScheduler, TailAlreadyAtTargetIsReady) {
     SchedulerWorkspaceFixture fixture;
     fixture.ws.cq_tail[1] = 7;
 
-    auto result = poll_rdma_event_handle(encode_rdma_event_handle(1, 7), fixture.addr());
+    auto result = poll_rdma_event(encode_rdma_event_handle(1, 7), fixture.addr());
     EXPECT_EQ(result.state, CompletionPollState::READY);
     EXPECT_EQ(result.error_code, SIMPLER_ERROR_NONE);
     EXPECT_EQ(fixture.ws.cq_sw_doorbell[1], 0u);
@@ -163,7 +167,7 @@ TEST(A5RdmaCompletionScheduler, OwnerNotReadyReturnsPending) {
     SchedulerWorkspaceFixture fixture;
     encode_test_pending_cqe(fixture.ws.scq_entries[1][0], 0);
 
-    auto result = poll_rdma_event_handle(encode_rdma_event_handle(1, 1), fixture.addr());
+    auto result = poll_rdma_event(encode_rdma_event_handle(1, 1), fixture.addr());
     EXPECT_EQ(result.state, CompletionPollState::PENDING);
     EXPECT_EQ(result.error_code, SIMPLER_ERROR_NONE);
     EXPECT_EQ(fixture.ws.cq_tail[1], 0u);
@@ -175,7 +179,7 @@ TEST(A5RdmaCompletionScheduler, InvalidOpcodeReturnsPending) {
     SchedulerWorkspaceFixture fixture;
     encode_test_invalid_cqe(fixture.ws.scq_entries[1][0], 0);
 
-    auto result = poll_rdma_event_handle(encode_rdma_event_handle(1, 1), fixture.addr());
+    auto result = poll_rdma_event(encode_rdma_event_handle(1, 1), fixture.addr());
     EXPECT_EQ(result.state, CompletionPollState::PENDING);
     EXPECT_EQ(result.error_code, SIMPLER_ERROR_NONE);
     EXPECT_EQ(fixture.ws.cq_tail[1], 0u);
@@ -187,7 +191,7 @@ TEST(A5RdmaCompletionScheduler, ReadyCqeAdvancesCqDoorbellAndSqTail) {
     SchedulerWorkspaceFixture fixture;
     encode_test_cqe(fixture.ws.scq_entries[1][0], 0, false);
 
-    auto result = poll_rdma_event_handle(encode_rdma_event_handle(1, 1), fixture.addr());
+    auto result = poll_rdma_event(encode_rdma_event_handle(1, 1), fixture.addr());
     EXPECT_EQ(result.state, CompletionPollState::READY);
     EXPECT_EQ(result.error_code, SIMPLER_ERROR_NONE);
     EXPECT_EQ(fixture.ws.cq_tail[1], 1u);
@@ -201,7 +205,7 @@ TEST(A5RdmaCompletionScheduler, ReadyCqeAfterWrapAdvancesCqDoorbellAndSqTail) {
     fixture.ws.sq_tail[1] = kTestCqDepth;
     encode_test_cqe(fixture.ws.scq_entries[1][0], kTestCqDepth, false);
 
-    auto result = poll_rdma_event_handle(encode_rdma_event_handle(1, kTestCqDepth + 1), fixture.addr());
+    auto result = poll_rdma_event(encode_rdma_event_handle(1, kTestCqDepth + 1), fixture.addr());
     EXPECT_EQ(result.state, CompletionPollState::READY);
     EXPECT_EQ(result.error_code, SIMPLER_ERROR_NONE);
     EXPECT_EQ(fixture.ws.cq_tail[1], kTestCqDepth + 1);
@@ -213,7 +217,7 @@ TEST(A5RdmaCompletionScheduler, CqeErrorFailsAfterRetiringCqe) {
     SchedulerWorkspaceFixture fixture;
     encode_test_cqe(fixture.ws.scq_entries[1][0], 0, true);
 
-    auto result = poll_rdma_event_handle(encode_rdma_event_handle(1, 1), fixture.addr());
+    auto result = poll_rdma_event(encode_rdma_event_handle(1, 1), fixture.addr());
     EXPECT_EQ(result.state, CompletionPollState::FAILED);
     EXPECT_EQ(result.error_code, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
     EXPECT_EQ(fixture.ws.cq_tail[1], 1u);
@@ -230,7 +234,7 @@ TEST(A5RdmaCompletionScheduler, RepeatedPollKeepsSqTailAlignedAcrossWrap) {
     encode_test_cqe(fixture.ws.scq_entries[1][1], 1, false);
     encode_test_cqe(fixture.ws.scq_entries[1][2], 2, false);
 
-    auto result = poll_rdma_event_handle(encode_rdma_event_handle(1, 3), fixture.addr());
+    auto result = poll_rdma_event(encode_rdma_event_handle(1, 3), fixture.addr());
     EXPECT_EQ(result.state, CompletionPollState::READY);
     EXPECT_EQ(fixture.ws.cq_tail[1], 3u);
     EXPECT_EQ(fixture.ws.sq_tail[1], 3u);
@@ -241,7 +245,7 @@ TEST(A5RdmaCompletionScheduler, RepeatedPollKeepsSqTailAlignedAcrossWrap) {
     encode_test_cqe(fixture.ws.scq_entries[1][kTestCqDepth - 1], kTestCqDepth - 1, false);
     encode_test_cqe(fixture.ws.scq_entries[1][0], kTestCqDepth, false);
 
-    result = poll_rdma_event_handle(encode_rdma_event_handle(1, kTestCqDepth + 1), fixture.addr());
+    result = poll_rdma_event(encode_rdma_event_handle(1, kTestCqDepth + 1), fixture.addr());
     EXPECT_EQ(result.state, CompletionPollState::READY);
     EXPECT_EQ(fixture.ws.cq_tail[1], kTestCqDepth + 1);
     EXPECT_EQ(fixture.ws.sq_tail[1], kTestCqDepth + 1);

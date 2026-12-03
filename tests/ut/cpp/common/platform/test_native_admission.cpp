@@ -26,6 +26,7 @@
 #include "aicpu/scope_stats_collector_aicpu.h"
 #include "aicpu/chip_swimlane_collector_aicpu.h"
 #include "aicpu/device_run_result_base_aicpu.h"
+#include "aicpu/runtime_launch_view.h"
 #include "aicpu_topology_probe.h"
 #include "context_preparation.h"
 #include "callable.h"
@@ -169,7 +170,8 @@ public:
     }
     ~TimeoutEnvironment() {
         for (size_t i = 0; i < names_.size(); ++i) {
-            if (saved_[i]) setenv(names_[i], saved_[i]->c_str(), 1);
+            const auto &saved = saved_[i];
+            if (saved.has_value()) setenv(names_[i], saved.value().c_str(), 1);
             else unsetenv(names_[i]);
         }
     }
@@ -3467,136 +3469,6 @@ TEST_F(NativeAdmissionTest, FrameworkBindingDebtDeduplicatesAndDoesNotHideAnothe
     EXPECT_FALSE(runner.native_runs_outstanding());
 }
 
-TEST_F(NativeAdmissionTest, EntryCacheQualificationRequiresObservedSuccessAndCurrentPublication) {
-    class CacheRunner : public Runner {
-    public:
-        bool run_case(
-            uint64_t epoch, bool fenced, bool matching_record, bool poll_only, uint32_t slot_index,
-            bool fail_sync = false, bool resources_owned = true, int replacement = 0
-        ) {
-            Runtime runtime;
-            CallConfig config;
-            NativeRunIdentity identity{epoch, 3, epoch, slot_index};
-            PreparedExecution prepared(identity, runtime, config, slot_index);
-            static int streams[2];
-            prepared.streams = {&streams[0], &streams[1]};
-            prepared.resources_owned = resources_owned;
-            auto &slot = slot_persistent_args(slot_index);
-            EXPECT_EQ(ensure_device_run_result_region(identity, prepared.kernel_args, prepared.dfx), 0);
-            EXPECT_EQ(prepared.kernel_args.prepare_runtime_args(runtime, mem_alloc_, slot), 0);
-            LaunchProgressSink sink;
-            EXPECT_EQ(prepared.kernel_args.publish_runtime_args(true, &streams[0], sink), 0);
-            run_result_storage_.at(epoch).initialized = true;
-            auto *record = reinterpret_cast<DeviceRunResultRegion *>(prepared.kernel_args.args.run_result_data_base);
-            *record = {};
-            record->published = matching_record ? epoch : epoch + 1;
-            record->verdict = static_cast<uint32_t>(DeviceRunVerdict::Ok);
-            EXPECT_EQ(arm_run_fence(prepared), 0);
-            if (fenced) {
-                auto &fence = run_fence(slot_index);
-                for (auto role : {RunCompletionFence::StreamRole::Aicpu, RunCompletionFence::StreamRole::Aicore}) {
-                    fence.note_kernel_submitted(identity, role);
-                    EXPECT_EQ(fence.record(identity, role, &streams[0]), 0);
-                }
-            }
-            KernelArgsHelper next;
-            std::shared_ptr<PreparedSubmissionStorage> retained_submission;
-            if (!resources_owned) {
-                EXPECT_EQ(poll_run_fence(prepared), SIMPLER_NATIVE_RUN_POLL_COMPLETE);
-                prepared.physical_complete = true;
-                prepared.kernel_args.release_run_view();
-                EXPECT_FALSE(slot.entry_cache_qualification.eligible());
-                if (replacement == 3) EXPECT_EQ(release_slot_persistent_args(slot, mem_alloc_), 0);
-                if (replacement == 4) {
-                    retire_run_fence(prepared);
-                    retained_submission = submission_storage_[slot_index];
-                    EXPECT_EQ(prepare_run_storage(slot_index), 0);
-                    EXPECT_NE(submission_storage_[slot_index], retained_submission);
-                }
-                if (replacement != 0) {
-                    auto &next_slot = slot_persistent_args(slot_index);
-                    next.set_entry_cache_epoch(epoch + 1000);
-                    EXPECT_EQ(next.prepare_runtime_args(runtime, mem_alloc_, next_slot), 0);
-                    if (retained_submission) EXPECT_NE(next_slot.runtime_args, slot.runtime_args);
-                    if (replacement != 1) {
-                        EXPECT_EQ(next.publish_runtime_args(true, &streams[0], sink), 0);
-                    }
-                }
-            }
-            if (fail_sync) control().stream_sync_rc = -81;
-            if (poll_only) EXPECT_EQ(poll_run_fence(prepared), SIMPLER_NATIVE_RUN_POLL_COMPLETE);
-            else EXPECT_EQ(wait_run_fence(prepared), fail_sync ? -81 : 0);
-            control().stream_sync_rc = 0;
-            const bool eligible = slot_persistent_args(slot_index).entry_cache_qualification.eligible();
-            if (retained_submission) EXPECT_FALSE(slot.entry_cache_qualification.eligible());
-            retire_run_fence(prepared);
-            return eligible;
-        }
-    } runner;
-    EXPECT_EQ(
-        runner.run_case(101, true, true, false, 0),
-        PLATFORM_SUPPORTS_LIVE_ENTRY_CACHE && runtime_launch_entry_args_plan(Runtime{}).supported
-    );
-    EXPECT_FALSE(runner.run_case(102, true, true, true, 0));
-    EXPECT_EQ(
-        runner.run_case(103, true, false, false, 0),
-        PLATFORM_SUPPORTS_LIVE_ENTRY_CACHE && runtime_launch_entry_args_plan(Runtime{}).supported
-    );
-    EXPECT_EQ(
-        runner.run_case(104, false, true, false, 0),
-        PLATFORM_SUPPORTS_LIVE_ENTRY_CACHE && runtime_launch_entry_args_plan(Runtime{}).supported
-    );
-    EXPECT_FALSE(runner.run_case(105, true, true, true, 1));
-    EXPECT_FALSE(runner.run_case(106, true, true, false, 0, true));
-    EXPECT_EQ(
-        runner.run_case(107, true, true, false, 0, false, false),
-        PLATFORM_SUPPORTS_LIVE_ENTRY_CACHE && runtime_launch_entry_args_plan(Runtime{}).supported
-    );
-    EXPECT_FALSE(runner.run_case(108, true, true, false, 0, false, false, 1));
-    EXPECT_FALSE(runner.run_case(109, true, true, false, 0, false, false, 2));
-    EXPECT_FALSE(runner.run_case(110, true, true, false, 0, false, false, 3));
-    EXPECT_FALSE(runner.run_case(111, true, true, false, 0, false, false, 4));
-}
-
-TEST_F(NativeAdmissionTest, LateCacheObservationSerializesWithStoragePublication) {
-    class CacheRunner : public Runner {
-    public:
-        std::unique_lock<std::mutex> lock_storage() { return std::unique_lock<std::mutex>(prepared_storage_mutex_); }
-        int observe() {
-            Runtime runtime;
-            CallConfig config;
-            NativeRunIdentity identity{201, 3, 201, 0};
-            PreparedExecution prepared(identity, runtime, config, 0);
-            static int streams[2];
-            prepared.streams = {&streams[0], &streams[1]};
-            prepared.resources_owned = false;
-            prepared.physical_complete = true;
-            return wait_run_fence(prepared);
-        }
-    } runner;
-    std::promise<void> synchronized;
-    auto sync_completed = synchronized.get_future();
-    std::atomic<unsigned> sync_calls{0};
-    control().stream_sync_hook = [&] {
-        if (sync_calls.fetch_add(1) == 1) synchronized.set_value();
-    };
-    auto storage_lock = runner.lock_storage();
-    auto observed = std::async(std::launch::async, [&] {
-        return runner.observe();
-    });
-    // RTS synchronization completes without the storage lock. The subsequent
-    // allocation lookup shares the prepare/detach publication critical section.
-    const auto sync_status = sync_completed.wait_for(std::chrono::seconds(1));
-    const auto receipt_status = observed.wait_for(std::chrono::milliseconds(100));
-    storage_lock.unlock();
-    const int rc = observed.get();
-    control().stream_sync_hook = {};
-    EXPECT_EQ(sync_status, std::future_status::ready);
-    EXPECT_EQ(receipt_status, std::future_status::timeout);
-    EXPECT_EQ(sync_calls.load(), 2u);
-    EXPECT_EQ(rc, 0);
-}
-
 TEST_F(NativeAdmissionTest, ColdResultCopyFailureRetainsAllocationForInitializationRetry) {
     Runner runner;
     control().copy_rc = -73;
@@ -3924,6 +3796,60 @@ TEST_F(NativeAdmissionTest, UnsupportedCaptureDiagnosticsRefuseBeforePoolMutatio
         EXPECT_EQ(runner.arm_calls, 0);
         EXPECT_EQ(runner.reservations(), 0u);
     }
+}
+
+TEST_F(NativeAdmissionTest, NativeDomainViewsShareLoansAndProducerFencesWithCallerStorage) {
+    Runner runner;
+    void *caller = runner.allocate_caller_buffer(64);
+    ASSERT_NE(caller, nullptr);
+    const CallerDeviceBuffers::Span views[] = {{0x10000, 0x1000}, {0x20000, 0x100}};
+    const CallerBufferSpan wire_views[] = {{0x10000, 0x1000}, {0x20000, 0x100}};
+    ASSERT_EQ(device_register_domain_owner_ctx(&runner, 7, 11, wire_views, 2), 0);
+    EXPECT_EQ(runner.caller_buffer_count(), 1u);
+    const CallerDeviceBuffers::Span used[] = {{reinterpret_cast<uint64_t>(caller), 64}, views[0], views[1]};
+    EXPECT_TRUE(runner.borrow_caller_buffers(23, used, 3));
+    EXPECT_TRUE(runner.declare_caller_buffer_writes(23, views, 1));
+    EXPECT_TRUE(runner.caller_buffer_written_by_other_run(24, 0x10000, 1));
+    EXPECT_FALSE(runner.caller_buffer_written_by_other_run(24, 0x20000, 1));
+    EXPECT_NE(runner.free_caller_buffer(caller), 0);
+    EXPECT_NE(device_begin_domain_release_ctx(&runner, 7, 11), 0);
+    EXPECT_THROW(runner.borrow_caller_buffers(24, views, 2), std::runtime_error);
+    runner.release_caller_buffers(23, false);
+    EXPECT_EQ(device_begin_domain_release_ctx(&runner, 7, 11), 0);
+    EXPECT_EQ(device_finish_domain_release_ctx(&runner, 7, 11, 1), 0);
+    EXPECT_EQ(runner.free_caller_buffer(caller), 0);
+}
+
+TEST_F(NativeAdmissionTest, NativeDomainSessionCloseChecksLoansAndClearsAllGrants) {
+    Runner runner;
+    const CallerBufferSpan views[] = {{0x10000, 0x1000}};
+    ASSERT_EQ(device_register_domain_owner_ctx(&runner, 7, 11, views, 1), 0);
+    ASSERT_EQ(device_domain_owner_registered_ctx(&runner, 7, 11), 1);
+    EXPECT_EQ(device_domain_owner_registered_ctx(&runner, 7, 12), 0);
+    const CallerDeviceBuffers::Span loan[] = {{0x10000, 64}};
+    ASSERT_TRUE(runner.borrow_caller_buffers(23, loan, 1));
+    EXPECT_NE(device_begin_domain_session_release_ctx(&runner, 7), 0);
+    EXPECT_THROW(runner.borrow_caller_buffers(24, loan, 1), std::runtime_error);
+    runner.release_caller_buffers(23, false);
+    ASSERT_EQ(device_begin_domain_session_release_ctx(&runner, 7), 0);
+    EXPECT_NE(device_begin_domain_release_ctx(&runner, 7, 11), 0);
+    ASSERT_EQ(device_finish_domain_session_release_ctx(&runner, 7, 1), 0);
+    EXPECT_EQ(device_domain_owner_registered_ctx(&runner, 7, 11), 0);
+    EXPECT_FALSE(runner.borrow_caller_buffers(24, loan, 1));
+    runner.release_caller_buffers(24, false);
+}
+
+TEST_F(NativeAdmissionTest, NativeDomainSessionFailureRetainsRevokedViews) {
+    Runner runner;
+    const CallerBufferSpan views[] = {{0x10000, 0x1000}};
+    ASSERT_EQ(device_register_domain_owner_ctx(&runner, 7, 11, views, 1), 0);
+    ASSERT_EQ(device_begin_domain_session_release_ctx(&runner, 7), 0);
+    ASSERT_EQ(device_finish_domain_session_release_ctx(&runner, 7, 0), 0);
+    EXPECT_EQ(device_domain_owner_registered_ctx(&runner, 7, 11), 1);
+    EXPECT_NE(device_begin_domain_session_release_ctx(&runner, 7), 0);
+    const CallerDeviceBuffers::Span loan[] = {{0x10000, 64}};
+    EXPECT_THROW(runner.borrow_caller_buffers(24, loan, 1), std::runtime_error);
+    EXPECT_LT(device_domain_owner_registered_ctx(nullptr, 7, 11), 0);
 }
 
 }  // namespace native_admission_test
@@ -4333,9 +4259,10 @@ TEST_F(NativeAdmissionTest, ProgramRefusesCallerOwnedPreparation) {
 
 class ColdKernelRunner : public PmuCaptureRunner {
 public:
+    void set_test_signature(std::vector<ArgDirection> signature) { callables_.at(1).signature = std::move(signature); }
     int reserve_metadata(uint32_t slot, size_t bytes) {
         Runtime runtime;
-        return reserve_slot_runtime_args(runtime, mem_alloc_, slot_persistent_args(slot), bytes, /*launch_owned=*/true);
+        return reserve_slot_runtime_args(runtime, mem_alloc_, slot_persistent_args(slot), bytes);
     }
     ColdKernelRunner() {
         device_id_ = -1;
@@ -4408,15 +4335,11 @@ TEST_F(NativeAdmissionTest, KernelInitialSharedStateReservationPrecedesTheFirstA
     );
     for (uint32_t slot = 0; slot < 3; ++slot) {
         const auto &args = runner.result_storage(slot).args;
-        EXPECT_EQ(args.runtime_args, nullptr);
         EXPECT_NE(args.shared_state, nullptr);
-        EXPECT_EQ(args.runtime_bytes, 0u);
         EXPECT_EQ(args.runtime_upload_source, nullptr);
         EXPECT_EQ(args.runtime_upload_bytes, 0u);
         EXPECT_TRUE(args.workers_initialized);
         EXPECT_EQ(uploads_to(args.shared_state), 1u);
-        EXPECT_EQ(args.published_prefix_bytes, 0u);
-        EXPECT_EQ(uploads_to(args.runtime_args), 0u);
     }
     const auto initial_shared_state = runner.result_storage().args.shared_state;
     const auto allocations = static_cast<size_t>(std::count_if(
@@ -4439,7 +4362,6 @@ TEST_F(NativeAdmissionTest, KernelInitialSharedStateReservationPrecedesTheFirstA
     ASSERT_EQ(attempt.prepare(), 0);
     auto &owner = runner.result_storage().args;
     EXPECT_EQ(owner.shared_state, initial_shared_state);
-    EXPECT_EQ(owner.runtime_args, nullptr);
     EXPECT_EQ(
         static_cast<size_t>(std::count_if(
             control().allocated_device_blocks.begin(), control().allocated_device_blocks.end(),
@@ -4460,7 +4382,6 @@ TEST_F(NativeAdmissionTest, KernelInitialSharedStateReservationPrecedesTheFirstA
     EXPECT_TRUE(owner.workers_initialized);
     EXPECT_EQ(control().capture_mode_exchanges, 0u);
     EXPECT_EQ(uploads_to(owner.shared_state), 1u);
-    EXPECT_EQ(uploads_to(owner.runtime_args), 0u);
     auto *state = static_cast<NativeRunContext<DeviceRunnerBase> *>(attempt.storage);
     const std::weak_ptr<const PreparedRunResources> backing = state->prepared_execution->prepared_resources;
     ASSERT_EQ(simpler_submit_run_on_stream(&runner, attempt.storage, &caller), 0);
@@ -4474,26 +4395,93 @@ TEST_F(NativeAdmissionTest, KernelInitialSharedStateReservationPrecedesTheFirstA
     cleanup.dismiss();
 }
 
-TEST_F(NativeAdmissionTest, ProgramRuntimeReservationRemainsLazyUntilPrepare) {
+TEST_F(NativeAdmissionTest, ProgramReservesSharedStateButNeverAnExternalDescriptor) {
     ColdKernelRunner runner;
     control().loader_start_rc = 0;
     const uint8_t binary = 1;
     ASSERT_EQ(simpler_init(&runner, 0, &binary, 1, &binary, 1, &binary, 1, nullptr, 0, nullptr, 0), 0);
-    EXPECT_EQ(runner.result_storage().args.runtime_args, nullptr);
     EXPECT_EQ(runner.result_storage().args.runtime_upload_source, nullptr);
     EXPECT_EQ(control().host_allocations, 0u);
     Attempt attempt(runner, 0, 10101);
     ASSERT_EQ(attempt.prepare(), 0);
     EXPECT_NE(runner.result_storage().args.shared_state, nullptr);
-    if (std::string_view(SIMPLER_RUNTIME_NAME) == "host_build_graph") {
-        EXPECT_EQ(runner.result_storage().args.runtime_args, nullptr);
-    } else {
-        EXPECT_NE(runner.result_storage().args.runtime_args, nullptr);
-        EXPECT_NE(runner.result_storage().args.runtime_upload_source, nullptr);
+    // A5 HBG may require a pinned calendar metadata source. It does not hold
+    // a Runtime descriptor, and the descriptor itself is exclusively RTS-owned.
+    ASSERT_EQ(simpler_launch_run(&runner, attempt.storage), 0);
+    const auto *state = static_cast<const NativeRunContext<DeviceRunnerBase> *>(attempt.storage);
+    auto &helper = state->active_execution->prepared->kernel_args;
+    const auto *header = static_cast<const KernelArgs *>(helper.launch_payload());
+    ASSERT_NE(header, nullptr);
+    EXPECT_EQ(header->runtime_section.descriptor_offset, LAUNCH_ENVELOPE_HEADER_BYTES);
+    EXPECT_EQ(header->runtime_section.packet_bytes, helper.launch_payload_bytes());
+    RuntimeLaunchView view;
+    ASSERT_NE(view.bind(*header), nullptr);
+    if (std::string_view(SIMPLER_RUNTIME_NAME) == "tensormap_and_ringbuffer") {
+        ASSERT_EQ(view.entry_args().tensor_count, 1u);
+        ChipTensor tensor{};
+        std::memcpy(
+            &tensor, reinterpret_cast<const unsigned char *>(header) + view.entry_args().offset, sizeof(tensor)
+        );
+        EXPECT_EQ(tensor.address_space, AddressSpace::DEVICE);
+        EXPECT_NE(tensor.buffer.addr, reinterpret_cast<uint64_t>(attempt.bytes.data()));
+        EXPECT_NE(tensor.buffer.addr, 0u);
+        EXPECT_EQ(tensor.buffer.size, attempt.bytes.size());
     }
     ASSERT_EQ(simpler_finalize_run(&runner, attempt.storage), 0);
     EXPECT_EQ(runner.finalize(), 0);
     EXPECT_EQ(control().live_host_allocations, 0u);
+}
+
+TEST_F(NativeAdmissionTest, ProgramEntryCountsComeFromBindingNotRegisteredSignature) {
+    if (std::string_view(SIMPLER_RUNTIME_NAME) != "tensormap_and_ringbuffer") GTEST_SKIP();
+    for (bool with_tensor : {false, true}) {
+        SCOPED_TRACE(with_tensor);
+        ColdKernelRunner runner;
+        runner.set_test_signature(
+            with_tensor ? std::vector<ArgDirection>{ArgDirection::IN} : std::vector<ArgDirection>{}
+        );
+        control().loader_start_rc = 0;
+        const uint8_t binary = 1;
+        ASSERT_EQ(simpler_init(&runner, 0, &binary, 1, &binary, 1, &binary, 1, nullptr, 0, nullptr, 0), 0);
+        Attempt attempt(runner, 0, 10102);
+        if (!with_tensor) attempt.args.clear();
+        const int scalars = with_tensor ? 10 : 14;
+        for (int i = 0; i < scalars; ++i)
+            attempt.args.add_scalar(100u + i);
+        ASSERT_EQ(attempt.prepare(), 0);
+        ASSERT_EQ(simpler_launch_run(&runner, attempt.storage), 0);
+        const auto *state = static_cast<const NativeRunContext<DeviceRunnerBase> *>(attempt.storage);
+        auto &helper = state->active_execution->prepared->kernel_args;
+        const auto *header = static_cast<const KernelArgs *>(helper.launch_payload());
+        ASSERT_NE(header, nullptr);
+        RuntimeLaunchView view;
+        ASSERT_NE(view.bind(*header), nullptr);
+        ASSERT_EQ(view.entry_args().tensor_count, with_tensor ? 1u : 0u);
+        ASSERT_EQ(view.entry_args().scalar_count, static_cast<uint32_t>(scalars));
+        auto *payload = reinterpret_cast<const unsigned char *>(header) + view.entry_args().offset;
+        for (int i = 0; i < scalars; ++i) {
+            uint64_t scalar{};
+            std::memcpy(&scalar, payload + (with_tensor ? sizeof(ChipTensor) : 0) + i * sizeof(scalar), sizeof(scalar));
+            EXPECT_EQ(scalar, 100u + i);
+        }
+        ASSERT_EQ(simpler_finalize_run(&runner, attempt.storage), 0);
+        EXPECT_EQ(runner.finalize(), 0);
+    }
+}
+
+TEST_F(NativeAdmissionTest, KernelEmptySignatureStillRejectsUndeclaredScalars) {
+    if (std::string_view(SIMPLER_RUNTIME_NAME) != "tensormap_and_ringbuffer") GTEST_SKIP();
+    ColdKernelRunner runner;
+    runner.set_test_signature({});
+    ASSERT_EQ(initialize_cold_kernel_runner(runner, 1), 0);
+    ASSERT_EQ(runner.kernel_execution_state().mark_ready_enqueued(), 0);
+    Attempt attempt(runner, 0, 10103);
+    attempt.caller_owned = true;
+    attempt.args.clear();
+    attempt.args.add_scalar(100);
+    EXPECT_EQ(attempt.prepare(), PTO_RUNTIME_ERR_INVALID_ARGUMENT);
+    if (!attempt.empty()) EXPECT_TRUE(attempt.consume_release());
+    EXPECT_EQ(runner.finalize(), 0);
 }
 
 TEST_F(NativeAdmissionTest, KernelRuntimeAllocationFailureRetainsEarlierGrantedBackingForCheckedClose) {
@@ -4540,8 +4528,6 @@ TEST_F(NativeAdmissionTest, KernelMetadataAllocationFailurePreservesSharedStateF
     control().host_alloc_rc = -762;
     EXPECT_EQ(runner.reserve_metadata(0, 128), -762);
     EXPECT_EQ(owner.shared_state, retained);
-    EXPECT_EQ(owner.runtime_args, nullptr);
-    EXPECT_EQ(owner.runtime_bytes, 0u);
     EXPECT_EQ(owner.runtime_upload_source, nullptr);
     EXPECT_TRUE(owner.workers_initialized);
     control().host_alloc_rc = 0;
@@ -4571,7 +4557,6 @@ TEST_F(NativeAdmissionTest, KernelPinnedMetadataFreeFailureRetainsTheSameSourceF
     EXPECT_EQ(runner.finalize(), -764);
     EXPECT_EQ(owner.runtime_upload_source, retained);
     EXPECT_EQ(owner.runtime_upload_bytes, bytes);
-    EXPECT_EQ(owner.runtime_args, nullptr);
     EXPECT_EQ(control().live_host_allocations, 1u);
     control().selected_host_free_rc = 0;
     EXPECT_EQ(runner.finalize(), 0);
@@ -4750,7 +4735,6 @@ TEST_F(NativeAdmissionTest, KernelInitConsumesOnlyMandatorySharedStateBytes) {
     EXPECT_EQ(initialize_cold_kernel_runner(runner, 2), 0);
     for (uint32_t slot = 0; slot < 2; ++slot) {
         EXPECT_NE(runner.result_storage(slot).args.shared_state, nullptr);
-        EXPECT_EQ(runner.result_storage(slot).args.runtime_args, nullptr);
         EXPECT_EQ(runner.result_region(slot).device_ptr, nullptr);
     }
     EXPECT_EQ(control().bytes, mandatory_bytes);
@@ -4901,7 +4885,6 @@ TEST_F(NativeAdmissionTest, KernelInitWithoutDiagnosticsDoesNotAllocateResultSto
     ASSERT_EQ(initialize_cold_kernel_runner(runner, 2), 0);
     for (uint32_t slot = 0; slot < 2; ++slot) {
         EXPECT_NE(runner.result_storage(slot).args.shared_state, nullptr);
-        EXPECT_EQ(runner.result_storage(slot).args.runtime_args, nullptr);
         EXPECT_EQ(runner.result_region(slot).device_ptr, nullptr);
     }
     EXPECT_NE(runner.kernel_execution_state().phase(), KernelContextPhase::Poisoned);

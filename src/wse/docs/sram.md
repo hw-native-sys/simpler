@@ -13,12 +13,23 @@ A Core's block starts after the **full capacities** of preceding Cores.
 Applications query each window so their layouts also work on platforms that
 map the windows at different device addresses.
 
-Four consecutive Device IDs share one GM domain in a local L3 Worker.
+The WSE spec sets `hardware.devices_per_gm_domain` to four. In a local L3
+Worker, each consecutive group of four Device IDs shares one GM domain.
 Devices 0–3 address domain 0, Devices 4–7 address domain 1, and so on.
-The grouping uses physical simulation Device IDs even when only a subset
-participates. The spec sets the capacity of **one domain** with
+An L3 Worker may start any subset in any order. Each domain belongs to that
+Worker. Its lowest participating Device ID accounts for the full GM capacity
+in `committed_device_memory`. The spec sets the capacity of **one domain** with
 `hardware.global_memory_bytes`. Zero disables its window. Each standalone L2
 Worker and each new L3 Worker initializes its own storage.
+
+During local L3 startup the parent creates a private directory and passes its
+path and the physical Device list to each child. After fork, the WSE runtime
+uses its compiled spec to open the backing for its domain. The parent removes
+the directory after all children have attached. Their mappings remain valid
+until their native contexts are destroyed, including across device
+finalization and reinitialization on the same context. A child that cannot
+attach fails Worker initialization and reports its Device and the reason.
+
 Host copies can populate both local and global windows. Moving data from
 global memory to a Core during execution requires a separate transfer.
 
@@ -56,8 +67,9 @@ finally:
 `get_base_addr(memory="local", coreid=0)`. Global memory takes no Core ID. When global memory is disabled, querying it reports that
 the window is unavailable.
 
-At L3, query GM through each participating child. For a Worker configured
-with `device_ids=[0, 1]`, these addresses refer to the same bytes:
+At L3, `worker_id` indexes the configured list. For `device_ids=[3, 1]`,
+child 0 is Device 3 and child 1 is Device 1. Both addresses refer to the same
+KV bytes in domain 0, and Device 1 accounts for its capacity.
 
 ```python
 kv_offset = 4096

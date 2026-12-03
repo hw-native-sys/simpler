@@ -1000,7 +1000,6 @@ platform_case(test_chip_swimlane_aicore.cpp PER_ARCH PER_RUNTIME BARE
 file(GLOB NATIVE_ADMISSION_SHARED_HOST CONFIGURE_DEPENDS
     ${SIMPLER_COMMON_PLATFORM_DIR}/shared/host/*.cpp)
 set(NATIVE_ADMISSION_SOURCES
-    ${CMAKE_CURRENT_SOURCE_DIR}/test_entry_cache_qualification.cpp
     ${SIMPLER_SRC}/common/worker/chip_run_lane.cpp
     ${SIMPLER_SRC}/common/worker/chip_worker.cpp
     ${SIMPLER_SRC}/common/worker/native_submission_state.cpp
@@ -1112,12 +1111,19 @@ set_target_properties(test_aicore_pmu_lease PROPERTIES ENABLE_EXPORTS ON)
 # measurement: a case listed here that does open one of those trees is a
 # reported gap, not a silent single build.
 # ---------------------------------------------------------------------------
+platform_single_case(test_domain_allocation_views.cpp
+    SOURCES ${SIMPLER_SRC}/common/platform_comm/comm_sim.cpp)
+if(UNIX AND NOT APPLE)
+    target_link_libraries(test_domain_allocation_views PRIVATE rt)
+endif()
+
 simpler_ut_cases(platform_single_case
     test_acl_hal_device.cpp
     test_arena_replacement_transaction.cpp
     test_auto_admission.cpp
     test_caller_device_buffers.cpp
     test_native_invocation_completion.cpp
+    test_device_buffer_owners.cpp
     test_context_lifecycle.cpp
     test_device_fault_monitor.cpp
     test_device_health_state.cpp

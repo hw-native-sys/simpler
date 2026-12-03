@@ -61,6 +61,9 @@ public:
     int device;
     void *input = nullptr;
     aclrtContext owner = nullptr;
+    void *ordered_input = nullptr;
+    void *ordered_poison = nullptr;
+    void *ordered_output = nullptr;
 
     CaptureFixture(int argc, char **argv, size_t model_count = 3) :
         models(model_count),
@@ -85,6 +88,11 @@ public:
         check(aclrtCreateContext(&owner, device), "caller-context");
         check(aclrtCreateStream(&caller), "caller-stream");
         check(aclrtMalloc(&input, bytes, ACL_MEM_MALLOC_HUGE_FIRST), "input");
+        if (tmr) {
+            check(aclrtMallocHost(&ordered_input, bytes), "ordered-input-host");
+            check(aclrtMallocHost(&ordered_poison, bytes), "ordered-poison-host");
+            check(aclrtMallocHost(&ordered_output, bytes), "ordered-output-host");
+        }
         context = create_device_context();
         require(context != nullptr, "context");
         check(simpler_set_workspace_budget_ctx(context, workspace_budget), "finite-workspace-budget");
@@ -126,8 +134,7 @@ public:
             values[i] = round * 100 + static_cast<int32_t>(i);
         check(aclrtMemcpy(input, bytes, values.data(), bytes, ACL_MEMCPY_HOST_TO_DEVICE), "seed-input");
     }
-    void verify(const Model &model, int round) {
-        const auto values = output(model);
+    void verify_values(const Model &model, int round, const Values &values) {
         bool correct = true;
         for (size_t i = 0; i < values.size(); ++i) {
             const auto expected =
@@ -138,6 +145,35 @@ public:
             }
         }
         require(correct, "full-values-and-view-guards");
+    }
+    void verify(const Model &model, int round) { verify_values(model, round, output(model)); }
+
+    // The copies use caller-owned pinned storage. No synchronization is allowed
+    // between these input operations, the TMR submission and the output read.
+    void enqueue_ordered_inputs(const Model &model, int round) {
+        require(tmr && ordered_input && ordered_poison && ordered_output, "ordered-tmr-buffers");
+        Values values{}, poison_values{};
+        for (size_t i = 0; i < values.size(); ++i)
+            values[i] = round * 100 + static_cast<int32_t>(i);
+        poison_values.fill(-999);
+        std::memcpy(ordered_input, values.data(), bytes);
+        std::memcpy(ordered_poison, poison_values.data(), bytes);
+        std::memcpy(ordered_output, poison_values.data(), bytes);
+        check(aclrtMemcpyAsync(input, bytes, ordered_input, bytes, ACL_MEMCPY_HOST_TO_DEVICE, caller), "ordered-input");
+        check(
+            aclrtMemcpyAsync(model.output, bytes, ordered_poison, bytes, ACL_MEMCPY_HOST_TO_DEVICE, caller),
+            "ordered-poison"
+        );
+    }
+    void complete_ordered_output(const Model &model, int round) {
+        check(
+            aclrtMemcpyAsync(ordered_output, bytes, model.output, bytes, ACL_MEMCPY_DEVICE_TO_HOST, caller),
+            "ordered-output"
+        );
+        check(aclrtSynchronizeStreamWithTimeout(caller, 10000), "ordered-complete");
+        Values values{};
+        std::memcpy(values.data(), ordered_output, bytes);
+        verify_values(model, round, values);
     }
     int prepare(Model &model, uint64_t workspace_bytes = 0) {
         require(model.model == nullptr && model.run == nullptr, "prepare-unused-run");
@@ -184,11 +220,17 @@ public:
         unchanged(model);
     }
     void replay(Model &model, int round) {
-        seed(round);
-        poison(model);
-        check(aclmdlRIExecuteAsync(model.model, caller), "replay-enqueue");
-        check(aclrtSynchronizeStreamWithTimeout(caller, 10000), "replay-complete");
-        verify(model, round);
+        if (tmr) {
+            enqueue_ordered_inputs(model, round);
+            check(aclmdlRIExecuteAsync(model.model, caller), "replay-enqueue");
+            complete_ordered_output(model, round);
+        } else {
+            seed(round);
+            poison(model);
+            check(aclmdlRIExecuteAsync(model.model, caller), "replay-enqueue");
+            check(aclrtSynchronizeStreamWithTimeout(caller, 10000), "replay-complete");
+            verify(model, round);
+        }
     }
     void release(Model &model) {
         check(aclmdlRIDestroy(model.model), "destroy-model");
@@ -223,6 +265,11 @@ public:
         for (const auto &model : models)
             check(aclrtFree(model.output), "free-output");
         check(aclrtFree(input), "free-input");
+        if (tmr) {
+            check(aclrtFreeHost(ordered_input), "ordered-input-free");
+            check(aclrtFreeHost(ordered_poison), "ordered-poison-free");
+            check(aclrtFreeHost(ordered_output), "ordered-output-free");
+        }
         check(aclrtDestroyStream(caller), "destroy-stream");
         check(aclrtDestroyContext(owner), "destroy-context");
         check(aclrtResetDevice(device), "reset-device");

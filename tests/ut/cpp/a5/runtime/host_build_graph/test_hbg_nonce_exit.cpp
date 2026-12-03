@@ -24,7 +24,9 @@
 #include "aicpu/device_time.h"
 #include "aicpu/platform_regs.h"
 #include "common/memory_barrier.h"
+#include "dispatch_payload.h"
 #include "runtime.h"
+#include "scheduler/calendar_wire.h"
 #include "scheduler/scheduler_types.h"
 #include "scheduler/scheduler_graph.h"
 #include "scheduler/wire_types.h"
@@ -33,6 +35,8 @@ void aicore_execute(Runtime *runtime, int block_idx, CoreType core_type);
 
 namespace {
 alignas(64) std::array<uint8_t, SIM_REG_TOTAL_SIZE> registers{};
+alignas(64) std::array<uint8_t, PLATFORM_SSBUF_SIZE> ssbuf{};
+unsigned ssbuf_lookups = 0;
 uint64_t report_epoch = 0;
 
 template <typename Predicate>
@@ -114,6 +118,99 @@ void check_exit(uint64_t epoch, CoreType type, uint32_t old_cond, ControlBase ba
         std::_Exit(17);
     std::_Exit(0);
 }
+
+void check_calendar_worker(int worker_id, CoreType type, bool assigned) {
+    using namespace simpler::percounter;
+    constexpr int clusters = 2;
+    constexpr int workers = clusters * PLATFORM_CORES_PER_BLOCKDIM;
+    struct Calendar {
+        CalendarRangeHeader header;
+        uint32_t indices[workers + 1];
+        CalendarRange ranges[2];
+        CalendarExecutionRow row;
+        CalendarDispatch dispatch;
+        CalendarExecutionExtra extra;
+    };
+    struct Image {
+        PercounterControl control;
+        pto2::resident::AsyncGroupData groups[workers];
+        Calendar calendar;
+    } image{};
+    auto &control = image.control;
+    control.cluster_count = clusters;
+    control.aiv_per_cluster = PLATFORM_AIV_CORES_PER_BLOCKDIM;
+    control.async_groups_offset = offsetof(Image, groups);
+    control.calendar_offset = offsetof(Image, calendar);
+    control.image_bytes = sizeof(image);
+    auto &calendar = image.calendar;
+    calendar.header = {workers, offsetof(Calendar, indices), offsetof(Calendar, ranges), 2};
+    // Workers 0 (AIC) and 3 (AIV) each execute a single row.
+    for (int i = 1; i <= workers; ++i)
+        calendar.indices[i] = i <= 3 ? 1 : 2;
+    for (auto &range : calendar.ranges) {
+        range.rows_offset = offsetof(Calendar, row);
+        range.row_count = 1;
+        range.binding_offset = offsetof(Calendar, dispatch);
+    }
+    calendar.row.block_count = 1;
+    DispatchPayload arguments{};
+    auto kernel = +[](int64_t *args) {
+        __atomic_fetch_add(args, INT64_C(1), __ATOMIC_RELEASE);
+    };
+    calendar.dispatch.kernel_entry = reinterpret_cast<uint64_t>(kernel);
+    calendar.dispatch.args_address = reinterpret_cast<uint64_t>(&arguments);
+    calendar.dispatch.extra_offset = offsetof(Calendar, extra) - offsetof(Calendar, dispatch);
+    calendar.extra.shell_task_id = -1;
+
+    auto runtime = std::make_unique<Runtime>();
+    runtime->set_worker_count(workers);
+    alignas(32) uint32_t lifecycle = 0;
+    runtime->publish_scheduler_bootstrap(
+        SCHEDULER_RUNTIME_MODE_CALENDAR, reinterpret_cast<uint64_t>(&control), reinterpret_cast<uint64_t>(&lifecycle),
+        reinterpret_cast<uint64_t>(control.rejected_exit)
+    );
+    // Exclusive global worker indices: AIC 0 and AIV 3 are the last assigned workers.
+    runtime->dev.scheduler_bootstrap.calendar_worker_limits = (4U << 16) | 1U;
+    const uint64_t address = reinterpret_cast<uint64_t>(registers.data());
+    write_reg(address, RegId::COND, AICORE_EXIT_NONCE_0);
+    report_epoch = 42;
+    std::thread worker([&] {
+        aicore_execute(runtime.get(), worker_id, type);
+    });
+    if (!wait_until(
+            [&] {
+                return aicore_report_accepted(&runtime->get_workers()[worker_id], report_epoch);
+            },
+            std::chrono::seconds(2)
+        ))
+        std::_Exit(20);
+    publish_aicore_lifecycle_word(&lifecycle, 2);
+    if (!wait_until(
+            [&] {
+                return read_reg(address, RegId::COND) == AICORE_IDLE_VALUE;
+            },
+            std::chrono::seconds(2)
+        ))
+        std::_Exit(21);
+    if (assigned && !wait_until(
+                        [&] {
+                            return __atomic_load_n(&arguments.args[0], __ATOMIC_ACQUIRE) == 1;
+                        },
+                        std::chrono::seconds(2)
+                    ))
+        std::_Exit(22);
+    publish_aicore_lifecycle_word(&lifecycle, 2 | AICORE_LIFECYCLE_EXIT_BIT);
+    auto &gate = runtime->get_teardown_gates()[worker_id];
+    const AicoreExitTarget target{address, &gate, false};
+    if (platform_retire_aicore_group(&target, 1, platform_aicore_exit_deadline()) != 0) std::_Exit(23);
+    worker.join();
+    if (gate.post_close_release != AICORE_POST_CLOSE_RELEASE || read_reg(address, RegId::COND) != gate.exit_request)
+        std::_Exit(24);
+    if (control.lane_error != 0 || arguments.args[0] != static_cast<uint64_t>(assigned) ||
+        (ssbuf_lookups > 0) != assigned)
+        std::_Exit(25);
+    std::_Exit(0);
+}
 }  // namespace
 
 Runtime::Runtime() :
@@ -126,7 +223,10 @@ Runtime::Runtime() :
 
 volatile uint8_t *sim_get_reg_base() { return registers.data(); }
 uint32_t sim_get_physical_core_id() { return 0; }
-uint64_t platform_ssbuf_hardware_base_address() { return 0; }
+uint64_t platform_ssbuf_hardware_base_address() {
+    ++ssbuf_lookups;
+    return reinterpret_cast<uint64_t>(ssbuf.data());
+}
 uint32_t get_aicore_profiling_flag() { return 0; }
 ChipSwimlaneActiveHead *get_chip_swimlane_aicore_head() { return nullptr; }
 PmuAicoreRing *get_aicore_pmu_ring() { return nullptr; }
@@ -143,4 +243,11 @@ TEST(HbgNonceExitDeathTest, CalendarBeforeReadyWaitsForCurrentExit) {
 TEST(HbgNonceExitDeathTest, MissingOrMisalignedControlStillAcknowledgesCurrentExit) {
     for (auto base : {ControlBase::ABSENT, ControlBase::MISALIGNED})
         EXPECT_EXIT(check_exit(42, CoreType::AIC, AICORE_EXIT_NONCE_0, base), testing::ExitedWithCode(0), "");
+}
+
+TEST(HbgNonceExitDeathTest, CalendarWorkerLimitsPreserveExecutionAndRetirement) {
+    EXPECT_EXIT(check_calendar_worker(0, CoreType::AIC, true), testing::ExitedWithCode(0), "");
+    EXPECT_EXIT(check_calendar_worker(1, CoreType::AIC, false), testing::ExitedWithCode(0), "");
+    EXPECT_EXIT(check_calendar_worker(3, CoreType::AIV, true), testing::ExitedWithCode(0), "");
+    EXPECT_EXIT(check_calendar_worker(4, CoreType::AIV, false), testing::ExitedWithCode(0), "");
 }

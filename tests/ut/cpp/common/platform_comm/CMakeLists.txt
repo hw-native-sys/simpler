@@ -6,19 +6,14 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""This runtime contributes no lane of its own to the trace.
+#
+# Tests for src/common/platform_comm/. Header-only async protocol tests compile
+# against src/common and do not need a runtime tree.
 
-The Graph Execution lane hbg draws has no counterpart here: a modular task's body,
-its Scheduler-side expansion, and sub-task ids naming a parent are all concepts
-tensormap_and_ringbuffer does not have. This is a real answer to the contract, not
-a placeholder -- everything tmr puts on the timeline is already drawn by the common
-converter from records both runtimes emit.
-"""
+macro(platform_comm_case src)
+    simpler_ut_plain_case(${src}
+        INCLUDES ${SIMPLER_SRC}/common
+        LABEL no_hardware ${ARGN})
+endmacro()
 
-from __future__ import annotations
-
-
-def contribute_events(tasks, scheduler_phases, ctx):
-    """Nothing: see the module docstring for why tmr has no lane to add."""
-    del tasks, scheduler_phases, ctx
-    return []
+simpler_ut_glob_cases(platform_comm_case)

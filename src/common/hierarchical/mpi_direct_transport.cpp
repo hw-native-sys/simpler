@@ -125,11 +125,11 @@ void MpiDirectTransportHub::cancel_route(int32_t worker_id, const std::string &m
     cv_.notify_all();
 }
 
-void MpiDirectTransportHub::enqueue(
+bool MpiDirectTransportHub::enqueue(
     int32_t worker_id, MpiDirectTag tag, const std::vector<uint8_t> &frame, double timeout_s
 ) {
-    if (!(timeout_s > 0.0) || !std::isfinite(timeout_s)) {
-        throw std::invalid_argument("MpiDirectTransportHub: timeout must be positive and finite");
+    if (timeout_s < 0.0 || !std::isfinite(timeout_s)) {
+        throw std::invalid_argument("MpiDirectTransportHub: timeout must be finite and non-negative");
     }
     if (frame.size() > remote_l3::FRAME_HEADER_BYTES + remote_l3::MAX_FRAME_PAYLOAD_BYTES) {
         throw std::invalid_argument("MpiDirectTransportHub: frame exceeds maximum");
@@ -138,8 +138,16 @@ void MpiDirectTransportHub::enqueue(
     std::unique_lock<std::mutex> lk(mu_);
     auto route_it = routes_by_worker_.find(worker_id);
     if (route_it == routes_by_worker_.end()) throw std::invalid_argument("MpiDirectTransportHub: unknown worker id");
-    while (frame.size() > max_pending_frame_bytes_ - pending_frame_bytes_) {
+    const bool lifecycle = tag == MpiDirectTag::LIFECYCLE;
+    const bool reserve_shutdown = lifecycle && scheduler_progress_;
+    if (reserve_shutdown && (frame.size() != remote_l3::FRAME_HEADER_BYTES || route_it->second.shutdown_enqueued)) {
+        throw std::logic_error("MpiDirectTransportHub: invalid shutdown reservation");
+    }
+    // Shutdown owns one header per route, even when task and control traffic exhaust their budget.
+    while (!reserve_shutdown && (pending_frame_bytes_ >= max_pending_frame_bytes_ ||
+                                 frame.size() > max_pending_frame_bytes_ - pending_frame_bytes_)) {
         throw_if_route_terminal_locked(route_it->second);
+        if (timeout_s == 0.0) return false;
         if (cv_.wait_until(lk, deadline) == std::cv_status::timeout) {
             raise_locked("timed out waiting for outbound frame credit");
         }
@@ -152,8 +160,9 @@ void MpiDirectTransportHub::enqueue(
     outbound.frame = frame;
     pending_frame_bytes_ += frame.size();
     outbound_.push_back(std::move(outbound));
-    if (tag == MpiDirectTag::LIFECYCLE) route_it->second.shutdown_enqueued = true;
+    if (lifecycle) route_it->second.shutdown_enqueued = true;
     cv_.notify_all();
+    return true;
 }
 
 std::optional<MpiDirectOutboundFrame> MpiDirectTransportHub::poll_outbound(double timeout_s) {
@@ -271,7 +280,7 @@ std::optional<std::vector<uint8_t>> MpiDirectTransportHub::receive(
     return frame;
 }
 
-void MpiDirectTransportHub::expect_hello_ready(int32_t worker_id, double timeout_s) {
+void MpiDirectTransportHub::expect_hello_ready(int32_t worker_id, double timeout_s, bool remote_chip) {
     auto bytes = *receive(worker_id, remote_l3::FrameType::HELLO, 0, timeout_s);
     auto frame = remote_l3::decode_frame(bytes);
     auto hello = remote_l3::decode_hello(frame.payload.data(), frame.payload.size());
@@ -279,7 +288,8 @@ void MpiDirectTransportHub::expect_hello_ready(int32_t worker_id, double timeout
     Route &route = routes_by_worker_.at(worker_id);
     throw_if_route_terminal_locked(route);
     if (hello.session_id != route.session_id || hello.worker_id != worker_id ||
-        hello.ready_state != remote_l3::ReadyState::READY || hello.comm_profile != route.comm_profile) {
+        hello.ready_state != remote_l3::ReadyState::READY || hello.comm_profile != route.comm_profile ||
+        ((hello.feature_flags & remote_l3::HELLO_FEATURE_REMOTE_CHIP) != 0) != remote_chip) {
         raise_locked("HELLO READY does not match manifest route");
     }
 }
@@ -319,12 +329,14 @@ std::string MpiDirectTransportHub::terminal_error() const {
 }
 
 MpiDirectTransport::MpiDirectTransport(
-    std::shared_ptr<MpiDirectTransportHub> hub, int32_t worker_id, double attach_timeout_s, double runtime_timeout_s
+    std::shared_ptr<MpiDirectTransportHub> hub, int32_t worker_id, double attach_timeout_s, double runtime_timeout_s,
+    bool deferred_progress
 ) :
     hub_(std::move(hub)),
     worker_id_(worker_id),
     attach_timeout_s_(attach_timeout_s),
-    runtime_timeout_s_(runtime_timeout_s) {
+    runtime_timeout_s_(runtime_timeout_s),
+    deferred_progress_(deferred_progress) {
     if (!hub_) throw std::invalid_argument("MpiDirectTransport: null hub");
     if (worker_id_ < 0) throw std::invalid_argument("MpiDirectTransport: worker id must be non-negative");
     if (!(attach_timeout_s_ > 0.0) || !std::isfinite(attach_timeout_s_)) {
@@ -335,7 +347,9 @@ MpiDirectTransport::MpiDirectTransport(
     }
 }
 
-void MpiDirectTransport::expect_hello_ready() { hub_->expect_hello_ready(worker_id_, attach_timeout_s_); }
+void MpiDirectTransport::expect_hello_ready(bool remote_chip) {
+    hub_->expect_hello_ready(worker_id_, attach_timeout_s_, remote_chip);
+}
 
 void MpiDirectTransport::submit_frame(const std::vector<uint8_t> &frame) {
     if (closed_.load(std::memory_order_acquire)) throw std::runtime_error("MpiDirectTransport: closed");
@@ -358,6 +372,25 @@ void MpiDirectTransport::submit_progress_frame(const std::vector<uint8_t> &frame
     submit_frame(frame);
     progress_deadline_ = deadline_from_now(runtime_timeout_s_);
     progress_active_.store(true, std::memory_order_release);
+}
+
+bool MpiDirectTransport::try_submit_progress_frame(const std::vector<uint8_t> &frame) {
+    if (closed_.load(std::memory_order_acquire)) throw std::runtime_error("MpiDirectTransport: closed");
+    if (progress_active_.load(std::memory_order_acquire)) {
+        throw std::logic_error("MpiDirectTransport: progress command is active");
+    }
+    if (credit_deadline_ && std::chrono::steady_clock::now() >= *credit_deadline_) {
+        hub_->fail("MpiDirectTransport: send credit timed out");
+        throw std::runtime_error("MpiDirectTransport: send credit timed out");
+    }
+    if (!hub_->enqueue(worker_id_, MpiDirectTag::COMMAND_REQUEST, frame, 0.0)) {
+        if (!credit_deadline_) credit_deadline_ = deadline_from_now(runtime_timeout_s_);
+        return false;
+    }
+    credit_deadline_.reset();
+    progress_deadline_ = deadline_from_now(runtime_timeout_s_);
+    progress_active_.store(true, std::memory_order_release);
+    return true;
 }
 
 bool MpiDirectTransport::poll_progress_reply(

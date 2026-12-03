@@ -479,6 +479,14 @@ is the span used after lifetime-based reuse, and `war_edges=` counts added task
 dependencies. The configured heap capacity governs the reserved device region.
 WSE reports bump usage as `heap_used=`.
 
+**`heap_used=` on `host_orch` tracks the run's GM heap demand.** On A5 it includes
+the final aligned Graph output allocation and reports the byte count used for
+capacity validation. The timestamp and counters cover orchestration alone.
+If A5 orchestration completes and the bind stops before the layout is ready,
+`host_orch` still records the interval and omits `heap_used=`.
+The `heap=` value on A5 `static_arena` reports the configured capacity reserved
+by the context. Use `heap_used=` to compare the memory demand of different layouts.
+
 ## Traps
 
 | Trap | Symptom | What to do |

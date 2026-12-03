@@ -1213,6 +1213,7 @@ def test_borrowed_session_commit_and_revocation(monkeypatch, scenario):
         return (borrowed,)
 
     inner = SimpleNamespace(
+        level=3,
         _commit_global_domain_node=commit,
         _release_global_domain_node=lambda _command, **_kwargs: releases.append(_command),
     )

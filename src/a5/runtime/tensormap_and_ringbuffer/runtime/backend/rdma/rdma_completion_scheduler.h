@@ -17,6 +17,8 @@
 #include "aicore_completion_mailbox.h"
 #include "common/unified_log.h"
 #include "completion_token.h"
+#include "platform_comm/async/backends/rdma/completion.h"
+#include "platform_comm/async/io.h"
 #include "runtime_status.h"
 
 namespace pto2::rdma_backend {
@@ -319,132 +321,6 @@ inline void update_tail_info(const RdmaCqCtx &cq_ctx, const RdmaWqCtx &wq_ctx, u
     }
 }
 
-inline CompletionPollResult poll_rdma_event_handle(uint64_t event_handle, uint64_t workspace_addr) {
-    if (event_handle == 0) {
-        return {CompletionPollState::READY, SIMPLER_ERROR_NONE};
-    }
-    if (is_rdma_error_handle(event_handle) || workspace_addr == 0) {
-        LOG_ERROR(
-            "RDMA completion invalid: bad handle/workspace handle=0x%llx workspace=0x%llx is_error=%u",
-            static_cast<unsigned long long>(event_handle), static_cast<unsigned long long>(workspace_addr),
-            static_cast<unsigned>(is_rdma_error_handle(event_handle))
-        );
-        return {CompletionPollState::FAILED, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID};
-    }
-
-    uint32_t dest_rank = 0;
-    uint32_t target_head = 0;
-    decode_rdma_event_handle(event_handle, dest_rank, target_head);
-    if (target_head == 0) {
-        return {CompletionPollState::READY, SIMPLER_ERROR_NONE};
-    }
-
-    auto *info = reinterpret_cast<volatile RdmaInfo *>(static_cast<uintptr_t>(workspace_addr));
-    const uint32_t magic = __atomic_load_n(&info->magic, __ATOMIC_ACQUIRE);
-    const uint32_t version = __atomic_load_n(&info->version, __ATOMIC_ACQUIRE);
-    const uint32_t backend = __atomic_load_n(&info->backend, __ATOMIC_ACQUIRE);
-    const uint32_t qp_num = __atomic_load_n(&info->qp_num, __ATOMIC_ACQUIRE);
-    const uint32_t rank_count = __atomic_load_n(&info->rank_count, __ATOMIC_ACQUIRE);
-    const uint64_t sq_ptr = __atomic_load_n(&info->sq_ptr, __ATOMIC_ACQUIRE);
-    const uint64_t scq_ptr = __atomic_load_n(&info->scq_ptr, __ATOMIC_ACQUIRE);
-    if (magic != kRdmaWorkspaceMagic || version != kRdmaWorkspaceVersion || backend != kRdmaBackendHns1825 ||
-        qp_num == 0 || dest_rank >= rank_count || sq_ptr == 0 || scq_ptr == 0) {
-        LOG_ERROR(
-            "RDMA completion invalid: workspace metadata handle=0x%llx workspace=0x%llx dest_rank=%u target_head=%u "
-            "magic=0x%x version=%u backend=%u qp_num=%u rank_count=%u sq=0x%llx scq=0x%llx",
-            static_cast<unsigned long long>(event_handle), static_cast<unsigned long long>(workspace_addr), dest_rank,
-            target_head, magic, version, backend, qp_num, rank_count, static_cast<unsigned long long>(sq_ptr),
-            static_cast<unsigned long long>(scq_ptr)
-        );
-        return {CompletionPollState::FAILED, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID};
-    }
-
-    const uint64_t ctx_index = static_cast<uint64_t>(dest_rank) * qp_num;
-    auto *cq_entry = reinterpret_cast<volatile RdmaCqCtx *>(
-        static_cast<uintptr_t>(scq_ptr + ctx_index * static_cast<uint64_t>(sizeof(RdmaCqCtx)))
-    );
-    auto *wq_entry = reinterpret_cast<volatile RdmaWqCtx *>(
-        static_cast<uintptr_t>(sq_ptr + ctx_index * static_cast<uint64_t>(sizeof(RdmaWqCtx)))
-    );
-
-    RdmaCqCtx cq_ctx{};
-    cq_ctx.buf_addr = __atomic_load_n(&cq_entry->buf_addr, __ATOMIC_ACQUIRE);
-    cq_ctx.cqe_size = __atomic_load_n(&cq_entry->cqe_size, __ATOMIC_ACQUIRE);
-    cq_ctx.depth = __atomic_load_n(&cq_entry->depth, __ATOMIC_ACQUIRE);
-    cq_ctx.tail_addr = __atomic_load_n(&cq_entry->tail_addr, __ATOMIC_ACQUIRE);
-    cq_ctx.db_addr = __atomic_load_n(&cq_entry->db_addr, __ATOMIC_ACQUIRE);
-    cq_ctx.db_sw_addr = __atomic_load_n(&cq_entry->db_sw_addr, __ATOMIC_ACQUIRE);
-
-    RdmaWqCtx wq_ctx{};
-    wq_ctx.tail_addr = __atomic_load_n(&wq_entry->tail_addr, __ATOMIC_ACQUIRE);
-    const uint32_t cqe_size = cq_ctx.cqe_size == 0 ? kCqeBytes : cq_ctx.cqe_size;
-    const uint32_t cq_ring = cq_ctx.depth;
-    if (cqe_size < sizeof(Hns1825Cqe) || cqe_size > kCqeBytes || cq_ctx.buf_addr == 0 || cq_ctx.tail_addr == 0 ||
-        cq_ctx.db_sw_addr == 0 || !is_power_of_two(cq_ring)) {
-        LOG_ERROR(
-            "RDMA completion invalid: cq context handle=0x%llx workspace=0x%llx dest_rank=%u target_head=%u "
-            "cqe_size=%u depth=%u cq_ring=%u cq_buf=0x%llx cq_tail=0x%llx cq_db_sw=0x%llx sq_tail=0x%llx",
-            static_cast<unsigned long long>(event_handle), static_cast<unsigned long long>(workspace_addr), dest_rank,
-            target_head, cqe_size, cq_ctx.depth, cq_ring, static_cast<unsigned long long>(cq_ctx.buf_addr),
-            static_cast<unsigned long long>(cq_ctx.tail_addr), static_cast<unsigned long long>(cq_ctx.db_sw_addr),
-            static_cast<unsigned long long>(wq_ctx.tail_addr)
-        );
-        return {CompletionPollState::FAILED, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID};
-    }
-
-    uint32_t cur_tail = load_device_u32(cq_ctx.tail_addr);
-    if (has_reached(cur_tail, target_head)) {
-        return {CompletionPollState::READY, SIMPLER_ERROR_NONE};
-    }
-
-    uint32_t next_tail = cur_tail;
-    while (!has_reached(next_tail, target_head)) {
-        const uint64_t cqe_addr =
-            cq_ctx.buf_addr + static_cast<uint64_t>(cqe_size) * static_cast<uint64_t>(next_tail & (cq_ring - 1));
-        auto *cqe = reinterpret_cast<volatile Hns1825Cqe *>(static_cast<uintptr_t>(cqe_addr));
-        const uint32_t owner_id_qpn = __atomic_load_n(&cqe->owner_id_qpn, __ATOMIC_ACQUIRE);
-        const uint32_t op_sr_wqebb = __atomic_load_n(&cqe->op_sr_wqebb, __ATOMIC_ACQUIRE);
-        constexpr uint32_t kOwnerShift = 31;
-        constexpr uint32_t kCqeOpcodeShift = 27;
-        constexpr uint32_t kCqeOpcodeMask = 0x1f;
-        constexpr uint32_t kCqeOptypeError = 0x1e;
-        constexpr uint32_t kCqeOptypeInvalid = 0x1f;
-        const uint32_t cqe_type = (op_sr_wqebb >> kCqeOpcodeShift) & kCqeOpcodeMask;
-        const bool owner = (owner_id_qpn & (1u << kOwnerShift)) != 0;
-        if (cqe_type == kCqeOptypeInvalid || !is_hns1825_cqe_owner_ready(owner, next_tail, cq_ring)) {
-            break;
-        }
-
-        if (cqe_type == kCqeOptypeError) {
-            const uint8_t syndrome = __atomic_load_n(&cqe->syndrome, __ATOMIC_ACQUIRE);
-            const uint32_t byte_cnt = __atomic_load_n(&cqe->byte_cnt, __ATOMIC_ACQUIRE);
-            const uint32_t imm_data = __atomic_load_n(&cqe->imm_data, __ATOMIC_ACQUIRE);
-            const uint32_t wqe_num = __atomic_load_n(&cqe->wqe_num, __ATOMIC_ACQUIRE);
-            const uint32_t vlan_queue_index = __atomic_load_n(&cqe->vlan_queue_index, __ATOMIC_ACQUIRE);
-            LOG_ERROR(
-                "RDMA completion invalid: CQE error handle=0x%llx workspace=0x%llx dest_rank=%u target_head=%u "
-                "cur_tail=%u next_tail=%u cqe_addr=0x%llx owner_id_qpn=0x%x op_sr_wqebb=0x%x "
-                "byte_cnt=0x%x imm_data=0x%x wqe_num=0x%x vlan_queue_index=0x%x syndrome=0x%x",
-                static_cast<unsigned long long>(event_handle), static_cast<unsigned long long>(workspace_addr),
-                dest_rank, target_head, cur_tail, next_tail, static_cast<unsigned long long>(cqe_addr), owner_id_qpn,
-                op_sr_wqebb, byte_cnt, imm_data, wqe_num, vlan_queue_index, static_cast<unsigned>(syndrome)
-            );
-            ++next_tail;
-            update_tail_info(cq_ctx, wq_ctx, next_tail);
-            return {CompletionPollState::FAILED, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID};
-        }
-        next_tail++;
-    }
-
-    if (next_tail != cur_tail) {
-        update_tail_info(cq_ctx, wq_ctx, next_tail);
-    }
-    return {
-        has_reached(next_tail, target_head) ? CompletionPollState::READY : CompletionPollState::PENDING,
-        SIMPLER_ERROR_NONE
-    };
-}
-
 inline void
 log_rdma_event_handle_snapshot(uint64_t event_handle, uint64_t workspace_addr, int32_t entry_idx, int32_t cond_idx) {
     uint32_t dest_rank = 0;
@@ -503,6 +379,31 @@ log_rdma_event_handle_snapshot(uint64_t event_handle, uint64_t workspace_addr, i
         }
     }
 }
+
+// Error hook for the shared poll. The scanned prefix is drained as soon as the
+// tail advances, so the failing CQE has to be reported from inside the poll.
+struct LogFailedCqe {
+    void operator()(
+        const simpler::comm::async::CompletionToken &token, uint64_t cqe_addr, uint32_t tail, uint32_t cq_depth
+    ) const {
+        uint32_t dest_rank = 0;
+        uint32_t target_head = 0;
+        decode_rdma_event_handle(token.addr, dest_rank, target_head);
+        auto *cqe = reinterpret_cast<volatile Hns1825Cqe *>(static_cast<uintptr_t>(cqe_addr));
+        LOG_ERROR(
+            "RDMA completion invalid: CQE error handle=0x%llx workspace=0x%llx dest_rank=%u target_head=%u "
+            "tail=%u slot=%u cqe=0x%llx owner_id_qpn=0x%x op_sr_wqebb=0x%x byte_cnt=0x%x imm_data=0x%x wqe_num=0x%x "
+            "vlan_queue_index=0x%x syndrome=0x%x",
+            static_cast<unsigned long long>(token.addr), static_cast<unsigned long long>(token.backend_cookie),
+            dest_rank, target_head, tail, cq_depth == 0 ? tail : tail & (cq_depth - 1),
+            static_cast<unsigned long long>(cqe_addr), __atomic_load_n(&cqe->owner_id_qpn, __ATOMIC_ACQUIRE),
+            __atomic_load_n(&cqe->op_sr_wqebb, __ATOMIC_ACQUIRE), __atomic_load_n(&cqe->byte_cnt, __ATOMIC_ACQUIRE),
+            __atomic_load_n(&cqe->imm_data, __ATOMIC_ACQUIRE), __atomic_load_n(&cqe->wqe_num, __ATOMIC_ACQUIRE),
+            __atomic_load_n(&cqe->vlan_queue_index, __ATOMIC_ACQUIRE),
+            static_cast<unsigned>(__atomic_load_n(&cqe->syndrome, __ATOMIC_ACQUIRE))
+        );
+    }
+};
 
 inline void retire_rdma_event_handle(uint64_t /*event_handle*/, uint64_t /*workspace_addr*/) {}
 

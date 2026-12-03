@@ -70,28 +70,18 @@ protected:
         return copy;
     }
 
-    int prepare_kernel() {
+    int prepare() {
         runtime.set_active_callable_id(3);
         helper.args.run_result_epoch = 19;
-        const int rc = helper.prepare_runtime_args(runtime, allocator, slot, true);
+        const int rc = helper.prepare_runtime_args(runtime, allocator, slot);
         if (rc != 0) return rc;
         const auto plan = runtime_launch_entry_args_plan(runtime);
-        return plan.supported ? helper.prepare_kernel_invocation({3, 7, plan.tensor_count, plan.scalar_count}) : 0;
+        return plan.supported ? helper.prepare_entry_args({3, 7, plan.tensor_count, plan.scalar_count}) : 0;
     }
-
-    int prepare() { return helper.prepare_runtime_args(runtime, allocator, slot); }
-    int publish(bool permitted) { return helper.publish_runtime_args(permitted, this, rts.sink); }
-
-    // One prepare+publish, with the launch route permitted or not.
-    int run_once(bool permitted) {
+    int publish() { return helper.publish_runtime_args(this, rts.sink); }
+    int run_once() {
         const int rc = prepare();
-        if (rc != 0) return rc;
-        return publish(permitted);
-    }
-
-    // The published descriptor, as the device would read it.
-    const DeviceRuntimeLaunchDesc &device_descriptor() const {
-        return *reinterpret_cast<const DeviceRuntimeLaunchDesc *>(slot.runtime_args);
+        return rc != 0 ? rc : publish();
     }
 
     MemoryAllocator allocator;

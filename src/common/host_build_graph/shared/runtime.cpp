@@ -28,7 +28,7 @@ Runtime::Runtime() {
     std::memset(host_shared_state_.workers, 0, sizeof(host_shared_state_.workers));
     dev.shared_state_addr = reinterpret_cast<uint64_t>(&host_shared_state_);
     dev.scheduler_bootstrap.runtime_mode = 0;
-    dev.scheduler_bootstrap.reserved_ = 0;
+    dev.scheduler_bootstrap.calendar_worker_limits = 0;
     dev.scheduler_bootstrap.worker_context_base = 0;
     dev.scheduler_bootstrap.lifecycle_notify_address = 0;
     dev.scheduler_bootstrap.rejected_exit_address = 0;
@@ -44,6 +44,8 @@ Runtime::Runtime() {
     dev.host_total_tasks = 0;
     dev.graph_section_base = 0;
     dev.graph_section_bytes = 0;
+    dev.graph_section_offset = 0;
+    dev.image_section = {};
     dev.graph_section_source = static_cast<uint32_t>(GraphSectionSource::None);
     dev.sm_image_bytes = 0;
     dev.gm_sm_ptr_ = nullptr;

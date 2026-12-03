@@ -234,6 +234,8 @@ Rules:
   inside `inline_payload_bytes_len`, and `inline_payload_len` must equal
   `nbytes`. Remote handle fields (`owner_worker_id`, `buffer_id`,
   `remote_addr`, `rkey_or_token`, `generation`) are reserved and must be zero.
+  `flags=1` (`HOST_INLINE_WRITEBACK`) requests a Host writeback on successful
+  completion. Direct MPI sets this flag for staged `OUT` and `INOUT` arguments.
 - For non-`HOST_INLINE` descriptors, `inline_payload_len` must be zero.
 - A tensor owned by endpoint 3 cannot be submitted to endpoint 5 unless the
   parent has first created an imported peer handle through `IMPORT_BUFFER`.
@@ -251,14 +253,23 @@ sequence
 error_code
 error_message_len
 error_message bytes
+host_writeback bytes (success only)
 ```
 
 Rules:
 
 - `sequence` must match the request being waited on.
 - `error_code=0` means task success.
+- The fixed header is 16 bytes: little-endian `uint64` sequence, `int32` error
+  code, and `uint32` error-message length. A successful reply may append Host
+  writeback bytes after the message. The tail concatenates the views marked
+  `HOST_INLINE_WRITEBACK` in the original TASK tensor order. There is no
+  separate tail length field. The receiver requires exactly the sum of those
+  views' `nbytes`, bounded by the 1 MiB inline limit, before copying any output.
+  An empty success reply is 16 bytes. A success with an empty message and a
+  four-byte writeback is 20 bytes.
 - Non-zero error means task failure. The parent marks the slot failed/poisoned
-  and does not dispatch downstream consumers.
+  and does not dispatch downstream consumers. Error replies carry no writeback.
 - `error_message` is bounded UTF-8. It should include remote host,
   `worker_id`, callable hashid, and `sequence`.
 - If health expires or the process exits, the parent fabricates an endpoint

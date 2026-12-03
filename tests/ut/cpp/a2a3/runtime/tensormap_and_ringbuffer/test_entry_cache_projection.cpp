@@ -13,6 +13,8 @@
 #include "aicpu/platform_entry_args.h"
 #include "aicpu/device_run_result_base_aicpu.h"
 #include "runtime.h"
+#include "task_interface/task_args.h"
+#include <cstring>
 
 extern "C" int simpler_aicpu_exec(void *);
 namespace {
@@ -27,28 +29,31 @@ extern "C" int aicpu_execute(Runtime *) {
     EXPECT_TRUE(aicpu_accept_runtime_terminal({DeviceRunVerdict::Ok, 0, DeviceRunCodeSource::None}, nullptr, 0));
     return 0;
 }
-TEST(EntryCacheProjection, ActualKernelEntryPreservesEveryPolicy) {
+TEST(EntryCacheProjection, ActualKernelEntryProjectsCompactArgumentsFromControl) {
     Runtime runtime;
     runtime.set_aicpu_allowed_cpu_count(1);
     runtime.set_aicpu_launch_count(1);
+    runtime.dev.entry_args_source_ = static_cast<uint32_t>(EntryArgsSource::RuntimeLaunch);
+    runtime.dev.entry_tensor_count_ = 4;
+    runtime.dev.entry_scalar_count_ = 2;
+    runtime.dev.callable_generation_ = 7;
+    constexpr size_t offset = runtime_launch_payload_offset(RUNTIME_LAUNCH_DESCRIPTOR_BYTES);
+    alignas(64) unsigned char packet[offset + 4 * sizeof(ChipTensor) + 2 * sizeof(uint64_t)]{};
     KernelArgs args{};
-    args.runtime_args = &runtime;
-    args.entry_args_source = static_cast<uint32_t>(EntryArgsSource::LaunchEnvelope);
-    args.entry_args_offset = LAUNCH_ENVELOPE_HEADER_BYTES;
-    args.entry_tensor_count = 4;
-    args.entry_scalar_count = 2;
-    for (auto policy : {EntryCacheMaintenance::Full, EntryCacheMaintenance::FullFreshen, EntryCacheMaintenance::Live}) {
-        args.entry_cache_maintenance = static_cast<uint32_t>(policy);
-        const int before = calls;
-        const int resets_before = resets;
-        ASSERT_EQ(simpler_aicpu_exec(&args), 0);
-        ASSERT_EQ(calls, before + 1);
-        EXPECT_EQ(resets, resets_before + 1);
-        EXPECT_EQ(received.args_base, &args);
-        EXPECT_EQ(received.cache_maintenance, args.entry_cache_maintenance);
-        EXPECT_EQ(received.offset, args.entry_args_offset);
-        EXPECT_EQ(received.tensor_count, 4u);
-        EXPECT_EQ(received.scalar_count, 2u);
-    }
+    args.runtime_descriptor_bytes = RUNTIME_LAUNCH_DESCRIPTOR_BYTES;
+    args.runtime_section = {LAUNCH_ENVELOPE_HEADER_BYTES, sizeof(packet)};
+    args.run_result_epoch = 19;
+    std::memcpy(packet, &args, sizeof(args));
+    std::memcpy(packet + LAUNCH_ENVELOPE_HEADER_BYTES, &runtime.dev, RUNTIME_LAUNCH_DESCRIPTOR_BYTES);
+    const int before = calls;
+    const int resets_before = resets;
+    ASSERT_EQ(simpler_aicpu_exec(packet), 0);
+    ASSERT_EQ(calls, before + 1);
+    EXPECT_EQ(resets, resets_before + 1);
+    EXPECT_EQ(received.args_base, packet);
+    EXPECT_EQ(received.offset, offset);
+    EXPECT_EQ(received.tensor_count, 4u);
+    EXPECT_EQ(received.scalar_count, 2u);
+    EXPECT_EQ(received.source, static_cast<uint32_t>(EntryArgsSource::RuntimeLaunch));
     set_platform_entry_args(0, {});
 }

@@ -92,9 +92,6 @@ def test_host_runtime_exports_required_pipeline_symbols(arch: str, variant: str,
     "headers",
     [
         ("execution_mode.h",),
-        ("kernel_invocation_header.h",),
-        ("execution_mode.h", "kernel_invocation_header.h"),
-        ("kernel_invocation_header.h", "execution_mode.h"),
     ],
 )
 def test_execution_mode_headers_are_self_contained(language: str, standard: str, compiler_name: str, headers: tuple):

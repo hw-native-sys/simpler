@@ -1273,8 +1273,21 @@ void SchedulerContext::classify_partition(int32_t thread_idx, int32_t nthreads, 
         }
         ChipTaskSlotState &slot = tasks.get_slot_state_by_task_id(id);
         if (slot.task_kind == TaskKind::GRAPH) {
-            if (graph_execution_localize(slot, image) == nullptr) slot.graph_context = nullptr;
+#if SIMPLER_DFX
+            const uint64_t localize_start = SchedulerState::graph_trace_start();
+#endif
+            const auto *execution = graph_execution_localize(slot, image);
+            if (execution == nullptr) slot.graph_context = nullptr;
+#if SIMPLER_DFX
+            SchedulerState::graph_trace_record(
+                thread_idx, SchedPhaseKind::GraphLocalize, localize_start, slot.to_descriptor().task_id,
+                execution == nullptr ? 0 : static_cast<uint32_t>(execution->task_count)
+            );
+#endif
             if (!sched_->push_graph_prepare(&slot, slot.to_descriptor().task_id, thread_idx)) return;
+#if SIMPLER_DFX
+            SchedulerState::graph_trace_point(thread_idx, SchedPhaseKind::GraphQueued, slot.to_descriptor().task_id);
+#endif
         }
         int32_t state = sched_->classify_fanin_state(&slot);
         if (state < 0) {

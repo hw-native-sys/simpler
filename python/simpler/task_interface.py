@@ -321,12 +321,13 @@ _REMOTE_BUFFER_EXPORT_TOKEN = object()
 
 
 class RemoteBufferHandle:
-    """A reference to memory on a remote L3 worker.
+    """A reference to memory on a remote worker.
 
     Returned by ``Worker.remote_malloc`` (an *owner* handle) or by
     ``Worker.remote_import`` (an *imported* handle, told apart by
     ``is_imported``). The two are not interchangeable: owner handles are freed
     with ``remote_free``, imported ones with ``remote_release_import``.
+    A Direct MPI L2 handle belongs to the creating Worker and its MPI session.
 
     ``RemoteTensorRef.host_inline`` produces a third form, with
     ``address_space`` of ``HOST_INLINE``: it carries its bytes in the message
@@ -355,6 +356,7 @@ class RemoteBufferHandle:
         "_import_ref_tokens",
         "_owner_handle_ref",
         "_owner_import_ref_token",
+        "_session_owner",
     )
 
     def __init__(  # noqa: PLR0913
@@ -375,6 +377,7 @@ class RemoteBufferHandle:
         released: bool = False,
         owner_handle_ref: RemoteBufferHandle | None = None,
         owner_import_ref_token: object | None = None,
+        session_owner: tuple[bytes, int] | None = None,
         _internal_token: object | None = None,
     ) -> None:
         address_space = RemoteAddressSpace(int(address_space))
@@ -398,6 +401,7 @@ class RemoteBufferHandle:
         self._import_ref_tokens: set[object] = set()
         self._owner_handle_ref = owner_handle_ref
         self._owner_import_ref_token = owner_import_ref_token
+        self._session_owner = session_owner
 
         if self._worker_id < 0:
             raise ValueError("RemoteBufferHandle.worker_id must be non-negative")
@@ -434,6 +438,7 @@ class RemoteBufferHandle:
         rkey_or_token: int = 0,
         ub_ldst_va: int = 0,
         released: bool = False,
+        session_owner: tuple[bytes, int] | None = None,
     ) -> RemoteBufferHandle:
         return cls(
             worker_id=worker_id,
@@ -449,6 +454,7 @@ class RemoteBufferHandle:
             ub_ldst_va=ub_ldst_va,
             access_flags=3,
             released=released,
+            session_owner=session_owner,
             _internal_token=_REMOTE_BUFFER_HANDLE_TOKEN,
         )
 
@@ -471,6 +477,7 @@ class RemoteBufferHandle:
         released: bool = False,
         owner_handle_ref: RemoteBufferHandle | None = None,
         owner_import_ref_token: object | None = None,
+        session_owner: tuple[bytes, int] | None = None,
     ) -> RemoteBufferHandle:
         return cls(
             worker_id=worker_id,
@@ -488,6 +495,7 @@ class RemoteBufferHandle:
             released=released,
             owner_handle_ref=owner_handle_ref,
             owner_import_ref_token=owner_import_ref_token,
+            session_owner=session_owner,
             _internal_token=_REMOTE_BUFFER_HANDLE_TOKEN,
         )
 
@@ -780,6 +788,7 @@ class _RemoteTensorSidecar:
 class _RemoteTaskArgsSidecar:
     tensors: tuple[_RemoteTensorSidecar | None, ...] = ()
     inline_payload: bytes = b""
+    host_directions: tuple[ArgDirection, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -1167,6 +1176,8 @@ class CommDomainHandle:
         "_initialization_failed",
         "_domain_ranks",
         "_release_fn",
+        "_run_use_lock",
+        "_run_uses",
         "_release_scope",
         "_use_fn",
         "_released",
@@ -1229,6 +1240,8 @@ class CommDomainHandle:
         self._domain_ranks = (
             {worker: rank for rank, worker in enumerate(self.workers)} if _domain_ranks is None else dict(_domain_ranks)
         )
+        self._run_use_lock = threading.RLock()
+        self._run_uses: dict[int, Any] = {}
         self._release_fn = _release_fn
         self._release_scope = _release_scope
         self._use_fn = _use_fn
@@ -1581,7 +1594,6 @@ def _initialize_chip_runtime(  # noqa: PLR0913 -- explicit binary, workspace and
     manage_workspace: bool = False,
     requested_pipeline_depth: int = 0,
     borrowed_context_generation: int | None = None,
-    global_memory_backing: tuple[int, bool] | None = None,
 ) -> None:
     """Bind one native chip runtime from binary paths and initialize its host logger.
 
@@ -1592,8 +1604,6 @@ def _initialize_chip_runtime(  # noqa: PLR0913 -- explicit binary, workspace and
     sim_context_path = getattr(bins, "sim_context_path", None)
     sdma_warmup_path = getattr(bins, "sdma_warmup_path", None)
     init_options = {}
-    if global_memory_backing is not None:
-        init_options["global_memory_backing"] = global_memory_backing
     if borrowed_context_generation is not None:
         init_options["borrowed_context_generation"] = borrowed_context_generation
         # Borrowed bootstrap takes no Program-owned SDMA warmup ELF.

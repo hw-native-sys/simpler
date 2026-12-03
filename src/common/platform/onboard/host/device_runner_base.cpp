@@ -1517,11 +1517,9 @@ int DeviceRunnerBase::acquire_run_image_staging(
     if (image_reference_count != 0 && alignment <= HBG_IMAGE_ALIGNMENT) {
         if (pipeline_slot >= submission_storage_.size()) return -1;
         const size_t graph_bytes = submission_storage_[pipeline_slot]->args.graph_section_bytes;
-        const size_t prefix_bytes = graph_bytes == 0 ? sizeof(KernelArgs) : LAUNCH_ENVELOPE_HEADER_BYTES + graph_bytes;
         RuntimeImagePacketLayout layout{};
         if (!RuntimeImagePacketLayout::make(
-                prefix_bytes, RUNTIME_LAUNCH_DESCRIPTOR_BYTES, alignof(DeviceRuntimeLaunchDesc), bytes,
-                image_reference_count, layout
+                RUNTIME_LAUNCH_DESCRIPTOR_BYTES, graph_bytes, bytes, image_reference_count, layout
             ))
             return -1;
         void *base = nullptr;
@@ -2285,7 +2283,7 @@ int DeviceRunnerBase::init_kernel_context(int device_id) {
     }
     // Reserve each slot and initialize its private workers before recording.
     for (auto &storage : submission_storage_) {
-        rc = reserve_slot_runtime_args(kernel_runtime_, mem_alloc_, storage->args, 0, /*launch_owned=*/true);
+        rc = reserve_slot_runtime_args(kernel_runtime_, mem_alloc_, storage->args, 0);
         if (rc != 0) return rc;
     }
     return prepare_spare_submission_storage(control_stream);
@@ -2815,6 +2813,20 @@ int DeviceRunnerBase::launch_device_register(int32_t callable_id) {
     return register_callable_on_device(callable_id, control_stream);
 }
 
+// Existing registration counts describe the signature constraint, not
+// necessarily the number of values that a Program invocation supplies.
+static simpler::tmr::EntryCallableIdentity callable_entry_identity(
+    int32_t callable_id, uint64_t generation, const std::vector<ArgDirection> &signature, bool strict
+) {
+    if (!strict) return {callable_id, generation, TMR_UNCONSTRAINED_ENTRY_COUNT, TMR_UNCONSTRAINED_ENTRY_COUNT};
+    uint32_t tensors = 0, scalars = 0;
+    for (const auto direction : signature) {
+        if (direction == ArgDirection::SCALAR) ++scalars;
+        else ++tensors;
+    }
+    return {callable_id, generation, tensors, scalars};
+}
+
 int DeviceRunnerBase::register_callable_on_device(int32_t callable_id, rtStream_t control_stream) {
     auto it = callables_.find(callable_id);
     if (it == callables_.end()) {
@@ -2835,10 +2847,11 @@ int DeviceRunnerBase::register_callable_on_device(int32_t callable_id, rtStream_
     reg_args.dev_orch_so_addr = state.dev_orch_so_addr;
     reg_args.dev_orch_so_size = state.dev_orch_so_size;
     reg_args.residency_generation = state.residency_generation;
-    for (const auto direction : state.signature) {
-        if (direction == ArgDirection::SCALAR) ++reg_args.scalar_count;
-        else ++reg_args.tensor_count;
-    }
+    const auto identity = callable_entry_identity(
+        callable_id, state.residency_generation, state.signature, execution_mode_latch_.is_kernel()
+    );
+    reg_args.tensor_count = identity.tensor_count;
+    reg_args.scalar_count = identity.scalar_count;
     snprintf(reg_args.device_orch_func_name, sizeof(reg_args.device_orch_func_name), "%s", state.func_name.c_str());
     snprintf(
         reg_args.device_orch_config_name, sizeof(reg_args.device_orch_config_name), "%s", state.config_name.c_str()
@@ -3875,11 +3888,8 @@ int DeviceRunnerBase::launch_aicore_kernel(rtStream_t stream, const KernelArgsHe
     fill_arch_launch_args(packet.args, helper.args);
     rtArgsEx_t rt_args{};
     rt_args.args = &packet;
-    rt_args.argsSize = sizeof(packet.args);
-    if (helper.uses_rts_runtime_args()) {
-        if (!helper.read_aicore_descriptor(packet.descriptor)) return PTO_RUNTIME_ERR_INTERNAL;
-        rt_args.argsSize = sizeof(packet);
-    }
+    if (!helper.read_aicore_descriptor(packet.descriptor)) return PTO_RUNTIME_ERR_INTERNAL;
+    rt_args.argsSize = sizeof(packet);
 
     rtTaskCfgInfo_t cfg = {};
     cfg.schemMode = RT_SCHEM_MODE_BATCH;
@@ -4352,7 +4362,6 @@ int DeviceRunnerBase::prepare_caller_submission(void *owner, PreparedExecution &
     prepared.caller_owns_submission = true;
     if (prepared.kernel_args.args.run_result_data_base != 0)
         set_result_retain_evidence(prepared.identity.run_epoch, prepared.pipeline_slot);
-    prepared.prepared_resources->submission_->args.published_prefix_bytes = 0;
     return 0;
 }
 
@@ -4381,10 +4390,7 @@ int DeviceRunnerBase::finish_caller_submission(ActiveExecution &active) {
 
 int DeviceRunnerBase::queue_run_entry(PreparedExecution &prepared, LaunchProgressSink &sink) {
     return submission_storage_[prepared.pipeline_slot]->caller_order->fork(prepared.identity, sink, [&] {
-        const int rc = publish_for_launch(
-            prepared.kernel_args, prepared.streams.aicpu, sink, prepared.caller_owns_submission,
-            execution_mode_latch().is_kernel()
-        );
+        const int rc = publish_for_launch(prepared.kernel_args, prepared.streams.aicpu, sink);
         if (rc == 0 && prepared.kernel_args.args.run_result_data_base != 0) {
             std::lock_guard<std::mutex> lock(run_result_mu_);
             run_result_storage_.at(prepared.identity.run_epoch).initialized = true;
@@ -4991,14 +4997,6 @@ int DeviceRunnerBase::wait_run_fence(PreparedExecution &prepared) {
             run_boundaries_observed_.observed(prepared.identity)
         );
     }
-    // Retirement releases the run view before a caller observes success. Match
-    // the allocation's last publication epoch instead of retaining that view;
-    // a new prepare or free invalidates the old observer's qualification.
-    if (rc == 0 && !execution_mode_latch_.is_kernel()) {
-        std::lock_guard<std::mutex> storage_lock(prepared_storage_mutex_);
-        slot_persistent_args(prepared.pipeline_slot)
-            .entry_cache_qualification.observe_success(prepared.identity.run_epoch);
-    }
     if (rc != 0) (void)read_device_run_result(prepared.pipeline_slot, prepared.identity.run_epoch);
     return rc;
 }
@@ -5486,24 +5484,20 @@ void DeviceRunnerBase::read_device_wall_ns(uint32_t pipeline_slot) {
 int DeviceRunnerBase::init_runtime_args_with_metadata(
     Runtime &runtime, KernelArgsHelper &kernel_args, SlotPersistentArgs &slot
 ) {
-    int rc = kernel_args.prepare_runtime_args(runtime, mem_alloc_, slot, execution_mode_latch_.is_kernel());
+    int rc = kernel_args.prepare_runtime_args(runtime, mem_alloc_, slot);
     if (rc != 0) {
         LOG_ERROR("prepare_runtime_args failed: %d", rc);
         return rc;
     }
-    if (execution_mode_latch_.is_kernel() && runtime_launch_entry_args_plan(runtime).supported) {
+    if (runtime_launch_entry_args_plan(runtime).supported) {
         const int32_t callable_id = runtime.get_active_callable_id();
         const auto registered = callables_.find(callable_id);
         if (registered == callables_.end()) return PTO_RUNTIME_ERR_INVALID_STATE;
-        uint32_t tensors = 0;
-        uint32_t scalars = 0;
-        for (const auto direction : registered->second.signature) {
-            if (direction == ArgDirection::SCALAR) ++scalars;
-            else ++tensors;
-        }
-        rc = kernel_args.prepare_kernel_invocation(
-            {callable_id, registered->second.residency_generation, tensors, scalars}
+        const auto identity = callable_entry_identity(
+            callable_id, registered->second.residency_generation, registered->second.signature,
+            execution_mode_latch_.is_kernel()
         );
+        rc = kernel_args.prepare_entry_args(identity);
         if (rc != 0) return rc;
     }
     // Both runtimes publish on the bound AICPU stream inside the launch

@@ -857,11 +857,15 @@ TEST_F(NativeAdmissionTest, CapturedHbgImageUsesRtsSnapshotThroughRepeatedReplay
     KernelArgs header{};
     std::memcpy(&header, packet.data(), sizeof(header));
     ASSERT_EQ(header.runtime_section.packet_bytes, packet.size());
-    const auto offset = header.image_section.offset;
+    DeviceRuntimeLaunchDesc desc{};
+    ASSERT_EQ(header.runtime_section.descriptor_offset, LAUNCH_ENVELOPE_HEADER_BYTES);
+    ASSERT_GE(packet.size(), header.runtime_section.descriptor_offset + sizeof(desc));
+    std::memcpy(&desc, packet.data() + header.runtime_section.descriptor_offset, sizeof(desc));
+    const auto offset = desc.image_section.offset;
     ASSERT_LE(offset, packet.size());
-    ASSERT_LE(header.image_section.bytes, packet.size() - offset);
+    ASSERT_LE(desc.image_section.bytes, packet.size() - offset);
     EXPECT_EQ((offset + sizeof(HbgExecutionImage)) % 64, 0u);
-    ASSERT_GE(header.image_section.bytes, sizeof(HbgExecutionImage) + expected.size());
+    ASSERT_GE(desc.image_section.bytes, sizeof(HbgExecutionImage) + expected.size());
     HbgExecutionImage image{};
     std::memcpy(&image, packet.data() + offset, sizeof(image));
     ASSERT_EQ(image.working_address, reinterpret_cast<uint64_t>(working_arena));
@@ -901,7 +905,7 @@ TEST_F(NativeAdmissionTest, CapturedHbgImageUsesRtsSnapshotThroughRepeatedReplay
         std::memset(working_arena, 0xa5, image.mutable_prefix_bytes);
         ASSERT_EQ(
             restore_hbg_execution_image(
-                image_packet, header.image_section.bytes, [](const void *, size_t) {}, [](const void *, size_t) {}
+                image_packet, desc.image_section.bytes, [](const void *, size_t) {}, [](const void *, size_t) {}
             ),
             0
         );
@@ -1098,7 +1102,7 @@ TEST_F(NativeAdmissionTest, HbgPrerequisitesAndRtsImageAreDeliveredFromOwnedSnap
     int caller;
     LaunchProgressSink sink;
     control().defer_async_copies = true;
-    ASSERT_EQ(publish_for_launch(helper, &caller, sink, true), 0);
+    ASSERT_EQ(publish_for_launch(helper, &caller, sink), 0);
     ASSERT_EQ(control().deferred_copies.size(), 2u);
     EXPECT_EQ(control().deferred_copies[0].destination, first_target.data());
     EXPECT_EQ(control().deferred_copies[1].destination, second_target.data());
@@ -1111,7 +1115,9 @@ TEST_F(NativeAdmissionTest, HbgPrerequisitesAndRtsImageAreDeliveredFromOwnedSnap
     EXPECT_EQ(second_target, expected_second);
     const auto *packet = static_cast<const unsigned char *>(helper.launch_payload());
     ASSERT_NE(packet, nullptr);
-    const auto &section = helper.args.image_section;
+    DeviceRuntimeLaunchDesc desc{};
+    std::memcpy(&desc, packet + helper.args.runtime_section.descriptor_offset, sizeof(desc));
+    const auto section = desc.image_section;
     ASSERT_LE(section.offset, helper.launch_payload_bytes());
     ASSERT_LE(section.bytes, helper.launch_payload_bytes() - section.offset);
     const auto *image = packet + section.offset;

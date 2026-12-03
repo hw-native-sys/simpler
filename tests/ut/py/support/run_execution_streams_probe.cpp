@@ -18,6 +18,27 @@
 #include "common/support/native_run_execution_peer.h"
 #include "device_runner.h"
 
+// Model a real external metadata copy in transport/fault tests; the control
+// descriptor itself is delivered by RTS and never DMA'd.
+static int
+prepare_test_packet(KernelArgsHelper &helper, Runtime &runtime, MemoryAllocator &allocator, SlotPersistentArgs &slot) {
+    static uint64_t metadata_target;
+    const uint64_t value = 17;
+    if (slot.staged_launch_metadata.size() == 0 && !slot.staged_launch_metadata.has_execution_image()) {
+        const HostMetadataRegion region{&metadata_target, &value, sizeof(value)};
+        const int rc = slot.staged_launch_metadata.prepare(&region, 1);
+        if (rc != 0) return rc;
+    }
+    if (runtime.get_active_callable_id() < 0) runtime.set_active_callable_id(0);
+    if (helper.args.run_result_epoch == 0) helper.args.run_result_epoch = 1;
+    const int rc = helper.prepare_runtime_args(runtime, allocator, slot);
+    if (rc != 0) return rc;
+    const auto plan = runtime_launch_entry_args_plan(runtime);
+    return plan.supported ?
+               helper.prepare_entry_args({runtime.get_active_callable_id(), 1, plan.tensor_count, plan.scalar_count}) :
+               0;
+}
+
 static int device_syncs = 0;
 extern "C" aclError aclrtSynchronizeDeviceWithTimeout(int32_t) {
     ++device_syncs;
@@ -127,7 +148,7 @@ static void check_execution_streams() {
     assert(runner.poll_run_fence(*prepared) == SIMPLER_NATIVE_RUN_POLL_ERROR);
     assert(runner.wait_run_fence(*prepared) == PTO_RUNTIME_ERR_INVALID_STATE);
     assert(queried.empty() && synchronized.empty());
-    assert(prepared->kernel_args.prepare_runtime_args(runtime, allocator, slot) == 0);
+    assert(prepare_test_packet(prepared->kernel_args, runtime, allocator, slot) == 0);
     // Arming fails before descriptor publication or kernel submission. The
     // returned owner retains its unpublished snapshot and bound stream pair.
     event_error = -777;
@@ -150,7 +171,7 @@ static void check_execution_streams() {
     runner.mark_run_streams_stale();
     SlotPersistentArgs successor_slot;
     auto successor = std::make_unique<DeviceRunnerBase::PreparedExecution>(id, runtime, CallConfig{}, 0);
-    assert(successor->kernel_args.prepare_runtime_args(runtime, allocator, successor_slot) == 0);
+    assert(prepare_test_packet(successor->kernel_args, runtime, allocator, successor_slot) == 0);
     auto successor_outcome = runner.launch_execution(std::move(successor), NativeRunExecutionTestPeer::mint(id));
     assert(successor_outcome.rc == -777);
     assert(successor_outcome.prepared != nullptr);
@@ -204,8 +225,8 @@ static void check_cleanup_wait_failure(SimplerExecutionMode mode, int failing_si
     prepared.streams = {&stream_tokens[4], &stream_tokens[5]};
     prepared.resources_owned = true;
     auto &slot = runner.slot_persistent_args(0);
-    assert(prepared.kernel_args.prepare_runtime_args(runtime, runner.allocator(), slot) == 0);
-    void *allocation = slot.runtime_args;
+    assert(prepare_test_packet(prepared.kernel_args, runtime, runner.allocator(), slot) == 0);
+    void *allocation = slot.shared_state;
     void *upload_source = slot.runtime_upload_source;
     assert(allocation != nullptr);
     events_created = 0;
@@ -236,10 +257,10 @@ static void check_cleanup_wait_failure(SimplerExecutionMode mode, int failing_si
     if (poisoned) {
         // Quarantine clears reusable slot bookkeeping, not the live allocation
         // or the completion fence still named by the committed stream wait.
-        assert(slot.runtime_args == nullptr && slot.runtime_bytes == 0);
+        assert(slot.shared_state == nullptr);
         assert(!prepared.aicore_retirement_attempted);
     } else {
-        assert(slot.runtime_args == allocation);
+        assert(slot.shared_state == allocation);
         assert(release_slot_persistent_args(slot, runner.allocator()) == 0);
     }
     if (already_poisoned) {

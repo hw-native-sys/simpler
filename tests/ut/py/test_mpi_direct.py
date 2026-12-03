@@ -9,6 +9,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import json
 import os
 import shutil
@@ -28,6 +29,7 @@ import pytest
 import simpler.mpi_direct_runtime as runtime_mod
 import simpler.mpi_direct_supervisor as supervisor_mod
 from simpler import mpi_direct_protocol as protocol_mod
+from simpler import mpi_direct_worker_launch as worker_launch_mod
 from simpler import remote_l3_session
 from simpler.mpi_direct_cleanup import MpiDirectCleanupLedger, MpiDirectCleanupReport
 from simpler.mpi_direct_protocol import MPI_DIRECT_STARTUP_TOKEN_ENV, MpiDirectTag
@@ -42,7 +44,9 @@ from simpler.mpi_direct_supervisor import (
     _startup_gate,
 )
 from simpler.mpi_direct_topology import MpiDirectTopology, load_runtime_manifest_data
-from simpler.worker import Worker
+from simpler.mpi_direct_worker_launch import _timed_mpi_call
+from simpler.task_interface import DataType, RemoteAddressSpace, RemoteTensorRef, TaskArgs, _remote_sidecar_for
+from simpler.worker import Worker, _Lifecycle
 
 
 def _topology_dict(*, second_host: str = "host-a") -> dict:
@@ -110,6 +114,31 @@ def test_topology_requires_dense_rank_and_worker_mapping():
     data = _topology_dict()
     data["executor_ranks"] = list(reversed(data["executor_ranks"]))
     with pytest.raises(ValueError, match="ranks must be dense and ordered"):
+        MpiDirectTopology.from_dict(data)
+
+
+def test_standalone_l3_keeps_all_l2_placements_in_mpi():
+    from simpler.mpi_direct_topology import build_l3_mpi_topology  # noqa: PLC0415
+
+    for local, remote, hosts in (
+        ((4, 5), [], ("127.0.0.1", "127.0.0.1")),
+        ((), [("192.0.2.2", (4, 5))], ("192.0.2.2", "192.0.2.2")),
+        ((4,), [("192.0.2.2", (4,))], ("192.0.2.1", "192.0.2.2")),
+        ((), [("192.0.2.2", (4,)), ("192.0.2.3", (4,))], ("192.0.2.2", "192.0.2.3")),
+    ):
+        l3_host = "192.0.2.1" if remote else "127.0.0.1"
+        data = build_l3_mpi_topology(l3_host, local, remote, platform="a2a3sim", comm_profile="sim")
+        topology = MpiDirectTopology.from_dict(data)
+        assert [(spec.rank, spec.worker_id, spec.level) for spec in topology.executors] == [(1, 0, 2), (2, 1, 2)]
+        assert tuple(spec.host for spec in topology.executors) == hosts
+        assert load_runtime_manifest_data(topology.runtime_manifest(27)) == (topology, 27)
+
+
+def test_l4_topology_rejects_explicit_l2_grandchild():
+    data = _topology_dict()
+    first = data["executor_ranks"][0]
+    data["executor_ranks"].append({**first, "rank": 3, "worker_id": 2, "level": 2, "parent_rank": 1, "device_ids": [1]})
+    with pytest.raises(ValueError, match="standalone"):
         MpiDirectTopology.from_dict(data)
 
 
@@ -350,6 +379,216 @@ def test_pre_mpi_gate_releases_all_ready_ranks(invalid_peer):
     assert all(not thread.is_alive() for thread in threads)
 
 
+@pytest.mark.parametrize("external_controller", [False, True])
+def test_standalone_startup_timeout_drains_ready_rank(external_controller, monkeypatch):
+    data = _topology_dict()
+    data.update(
+        controller_level=3,
+        controller_platform="a2a3sim",
+        startup_timeout_s=30.0,
+        session_timeout_s=1.0,
+        heartbeat_interval_s=0.1,
+    )
+    for executor in data["executor_ranks"]:
+        executor["level"] = 2
+    topology = MpiDirectTopology.from_dict(data)
+    ready_rank = int(external_controller)
+    rolled_back = threading.Event()
+    rollback_acknowledged = threading.Event()
+    rejected: list[str] = []
+    ready_received = False
+    expired = False
+
+    def receive(peer, deadline):
+        nonlocal ready_received
+        message = protocol_mod._gate_recv(peer, deadline)
+        if message.get("state") == "ready" and message.get("rank") == ready_rank:
+            ready_received = True
+        return message
+
+    def send(peer, message):
+        protocol_mod._gate_send(peer, message)
+        if message.get("state") == "cleaned":
+            rollback_acknowledged.set()
+
+    def monotonic():
+        nonlocal expired
+        now = time.monotonic()
+        if ready_received and not expired:
+            expired = True
+            return now + topology.startup_timeout_s
+        return now
+
+    monkeypatch.setattr(supervisor_mod, "_gate_recv", receive)
+    monkeypatch.setattr(supervisor_mod, "time", SimpleNamespace(monotonic=monotonic))
+    monkeypatch.setattr(runtime_mod, "_gate_send", send)
+
+    def cleanup() -> bool:
+        rolled_back.set()
+        return True
+
+    def rank(port: int) -> None:
+        try:
+            _pre_mpi_gate("127.0.0.1", port, "token", ready_rank, 30.0, cleanup=cleanup)
+        except RuntimeError as exc:
+            rejected.append(str(exc))
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(topology.world_size)
+        peer = threading.Thread(target=rank, args=(int(listener.getsockname()[1]),))
+        peer.start()
+        process = Mock(poll=Mock(return_value=None))
+        control, application = socket.socketpair()
+        external = (control, {}) if external_controller else None
+        with control, application, pytest.raises(TimeoutError):
+            _startup_gate(topology, "token", listener, process, external=external)
+        peer.join(3.0)
+
+    assert ready_received and expired
+    assert rolled_back.is_set() and rollback_acknowledged.is_set()
+    missing = [2] if external_controller else [1, 2]
+    assert rejected == [f"MPI startup gate timed out waiting for all ranks: ready=[{ready_rank}], missing={missing}"]
+
+
+@pytest.mark.parametrize("outcome", ["committed", "uncommitted", "partial_admission"])
+def test_external_controller_gate_admits_l2_only_after_join_confirmation(outcome, monkeypatch):
+    topology = MpiDirectTopology.from_dict(_topology_dict())
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(topology.world_size)
+        port = int(listener.getsockname()[1])
+        control, application = socket.socketpair()
+        ports = {}
+        join_entered = [threading.Event() for _ in range(topology.world_size)]
+        admitted: list[int] = []
+        rejected: list[int] = []
+        published = 0
+
+        def send(peer, message):
+            nonlocal published
+            if message.get("state") == "initialize_l2":
+                published += 1
+                if outcome == "partial_admission" and published == 2:
+                    raise BrokenPipeError("rank disconnected during admission")
+            _gate_send(peer, message)
+
+        monkeypatch.setattr(supervisor_mod, "_gate_send", send)
+
+        def enter(rank: int) -> None:
+            def join(mpi_port: str) -> None:
+                ports[rank] = mpi_port
+                join_entered[rank].set()
+
+            try:
+                _pre_mpi_gate("127.0.0.1", port, "token", rank, 3.0, join=join)
+            except (OSError, RuntimeError):
+                rejected.append(rank)
+            else:
+                admitted.append(rank)
+
+        def launch() -> None:
+            with application:
+                assert protocol_mod._gate_recv(application, time.monotonic() + 3.0)["state"] == "prepared"
+                _gate_send(application, {"mpi_port": "join-port"})
+                assert all(entered.wait(2.0) for entered in join_entered[1:])
+                assert not admitted
+                if outcome != "uncommitted":
+                    _gate_send(application, {"state": "joined"})
+
+        threads = [threading.Thread(target=enter, args=(rank,)) for rank in range(1, topology.world_size)]
+        threads.append(threading.Thread(target=launch))
+        for thread in threads:
+            thread.start()
+        error = {"uncommitted": ConnectionError, "partial_admission": supervisor_mod._DeviceAdmissionFailure}.get(
+            outcome
+        )
+        with control, nullcontext() if error is None else pytest.raises(error):
+            _startup_gate(topology, "token", listener, Mock(poll=Mock(return_value=None)), external=(control, {}))
+        for thread in threads:
+            thread.join(3.0)
+        assert ports == {1: "join-port", 2: "join-port"}
+        assert sorted(admitted) == {"committed": [1, 2], "uncommitted": [], "partial_admission": [1]}[outcome]
+        assert sorted(rejected + admitted) == [1, 2]
+
+
+def test_worker_registers_external_targets_without_starting_mpi(monkeypatch):
+    launch = Mock(side_effect=AssertionError("Worker construction started a job"))
+    monkeypatch.setattr(subprocess, "Popen", launch)
+    worker = Worker(level=3, controller_host="192.0.2.10", device_ids=[4], remote_devices={"192.0.2.20": [6, 7]})
+    try:
+        specs = worker._mpi_direct_worker_specs
+        assert [(spec.worker_id, spec.host, spec.device_ids) for spec in specs] == [
+            (0, "192.0.2.10", (4,)),
+            (1, "192.0.2.20", (6,)),
+            (2, "192.0.2.20", (7,)),
+        ]
+    finally:
+        worker.close()
+    launch.assert_not_called()
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="automatic MPI launch requires Linux")
+def test_worker_init_rejects_open_mpi_before_starting_executors(monkeypatch):
+    mpi = SimpleNamespace(get_vendor=lambda: ("Open MPI", (5, 0, 0)))
+    monkeypatch.setattr(worker_launch_mod, "_import_mpi", lambda: mpi)
+
+    def reject_spawn(*args, **kwargs):
+        pytest.fail("automatic MPI launch started a supervisor for Open MPI")
+
+    monkeypatch.setattr(subprocess, "Popen", reject_spawn)
+    worker = Worker(level=3, controller_host="127.0.0.1", device_ids=[0])
+    try:
+        with pytest.raises(RuntimeError, match="requires MPICH"):
+            worker.init()
+    finally:
+        worker.close()
+
+
+@pytest.mark.parametrize("admitted", [False, True])
+def test_worker_waits_for_supervisor_cleanup_after_admitting_devices(admitted):
+    launch = worker_launch_mod._WorkerMpiLaunch({"device_ids": [0]}, "127.0.0.1", {})
+    reaped = threading.Event()
+    control_closed = threading.Event()
+    waits: list[float | None] = []
+
+    def wait(timeout=None):
+        assert control_closed.is_set()
+        waits.append(timeout)
+        reaped.set()
+        return 1
+
+    launch._admission_started = admitted
+    launch._proc = Mock(poll=lambda: 1 if reaped.is_set() else None, wait=wait)
+    launch._control = Mock(close=control_closed.set)
+    launch.close(startup_abort=True)
+
+    assert reaped.wait(2.0)
+    assert len(waits) == 1
+    timeout = waits[0]
+    if admitted:
+        assert timeout is not None
+        assert 0 < timeout <= launch.topology.session_timeout_s
+    else:
+        assert timeout is None
+
+
+def test_worker_mpi_native_wait_has_a_deadline():
+    unblock = threading.Event()
+    stopped = threading.Event()
+
+    def native_call() -> None:
+        unblock.wait()
+        stopped.set()
+
+    try:
+        with pytest.raises(TimeoutError, match="restart the application"):
+            _timed_mpi_call("MPI dynamic join", time.monotonic() + 0.2, native_call)
+    finally:
+        unblock.set()
+    assert stopped.wait(2.0)
+
+
 def test_pre_mpi_gate_sleeps_between_connection_retries(monkeypatch):
     now = [0.0]
     sleeps = []
@@ -532,6 +771,54 @@ def test_controller_attach_rejects_local_children(children):
     with pytest.raises(ValueError, match="local child workers"):
         context.attach(worker)
     assert not context._workers
+
+
+def test_mpi_l2_buffer_from_previous_session_cannot_access_reused_id():
+    def started_worker():
+        worker = Worker(level=3, platform="a2a3sim", controller_host="127.0.0.1", device_ids=[0])
+        backing = ctypes.c_uint64()
+        native = Mock(remote_malloc=Mock(return_value=(0, 1, 1, int(RemoteAddressSpace.REMOTE_DEVICE), 8, 0, 0, 0)))
+        native.remote_copy_to.side_effect = lambda _worker, _buffer, _gen, _offset, source, size, _capacity: (
+            ctypes.memmove(ctypes.addressof(backing), source, size)
+        )
+        native.remote_copy_from.side_effect = lambda target, _worker, _buffer, _gen, _offset, size, _capacity: (
+            ctypes.memmove(target, ctypes.addressof(backing), size)
+        )
+        worker._lifecycle = _Lifecycle.READY
+        worker._worker = native
+        return worker, native
+
+    first, _ = started_worker()
+    try:
+        stale = first.remote_malloc(worker=0, nbytes=8)
+    finally:
+        first._worker = None
+        first.close()
+
+    second, native = started_worker()
+    try:
+        current = second.remote_malloc(worker=0, nbytes=8)
+        assert (stale._buffer_id, stale._generation) == (current._buffer_id, current._generation) == (1, 1)
+        expected = ctypes.c_uint64(42)
+        result = ctypes.c_uint64()
+        second.remote_copy_to(current, expected, 8)
+        with pytest.raises(ValueError, match="different.*session"):
+            second.remote_copy_to(stale, ctypes.c_uint64(99), 8)
+        with pytest.raises(ValueError, match="different.*session"):
+            second.remote_copy_from(stale, result, 8)
+        with pytest.raises(ValueError, match="different.*session"):
+            second.remote_free(stale)
+        args = TaskArgs()
+        args.add_tensor(RemoteTensorRef(stale, shape=(8,), dtype=DataType.UINT8))
+        with pytest.raises(ValueError, match="different.*session"):
+            second._adopt_remote_sidecar_refs((_remote_sidecar_for(args),))
+        native.remote_free.assert_not_called()
+        second.remote_copy_from(current, result, 8)
+        assert result.value == 42
+        second.remote_free(current)
+    finally:
+        second._worker = None
+        second.close()
 
 
 def test_mpi_controller_rejects_local_worker_added_after_attach():
@@ -855,7 +1142,7 @@ def test_controller_preserves_original_error_when_teardown_also_fails(monkeypatc
     def controller(_context):
         raise ValueError("original controller failure")
 
-    monkeypatch.setattr(runtime_mod, "MpiDirectControllerContext", lambda *_args: Context())
+    monkeypatch.setattr(runtime_mod, "MpiDirectControllerContext", lambda *_args, **_kwargs: Context())
     monkeypatch.setattr(runtime_mod, "_load_controller", lambda _target: controller)
     with pytest.raises(ValueError, match="original controller failure"):
         runtime_mod._run_controller(None, None, MpiDirectTopology.from_dict(_topology_dict()), 1, "controller")
@@ -898,7 +1185,7 @@ def test_health_timeout_is_independent_of_native_command_timeout(
         worker._activate_mpi_direct_workers(time.monotonic() + 5)
         progress.assert_called_once_with(mpi, world, context._hub, health_timeout)
         assert native.add_remote_l3_mpi.call_count == len(topology.executors)
-        assert all(call.args[-1] == command_timeout for call in native.add_remote_l3_mpi.call_args_list)
+        assert all(call.args[-2:] == (command_timeout, 3) for call in native.add_remote_l3_mpi.call_args_list)
     finally:
         worker._worker = None
         worker.close()
