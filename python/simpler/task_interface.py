@@ -1590,7 +1590,6 @@ def _initialize_chip_runtime(  # noqa: PLR0913 -- explicit binary, workspace and
     manage_workspace: bool = False,
     requested_pipeline_depth: int = 0,
     borrowed_context_generation: int | None = None,
-    global_memory_backing: tuple[int, bool] | None = None,
 ) -> None:
     """Bind one native chip runtime from binary paths and initialize its host logger.
 
@@ -1601,8 +1600,6 @@ def _initialize_chip_runtime(  # noqa: PLR0913 -- explicit binary, workspace and
     sim_context_path = getattr(bins, "sim_context_path", None)
     sdma_warmup_path = getattr(bins, "sdma_warmup_path", None)
     init_options = {}
-    if global_memory_backing is not None:
-        init_options["global_memory_backing"] = global_memory_backing
     if borrowed_context_generation is not None:
         init_options["borrowed_context_generation"] = borrowed_context_generation
         # Borrowed bootstrap takes no Program-owned SDMA warmup ELF.

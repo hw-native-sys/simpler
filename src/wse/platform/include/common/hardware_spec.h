@@ -16,8 +16,6 @@ namespace wse {
 // Supported implementation limits, independent of the selected device's defaults.
 inline constexpr uint32_t MAX_CORE_COUNT = 64;
 inline constexpr uint32_t PE_PER_CORE = 4;
-inline constexpr uint32_t DEVICES_PER_GM_DOMAIN = 4;
-inline constexpr uint32_t global_memory_domain(uint32_t device_id) { return device_id / DEVICES_PER_GM_DOMAIN; }
 inline constexpr uint64_t SRAM_ALIGNMENT = 128;
 // Negative fixed-window selectors address chip-wide memory rather than a Core.
 inline constexpr int32_t GLOBAL_MEMORY = -1;

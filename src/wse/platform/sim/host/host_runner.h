@@ -252,6 +252,7 @@ public:
     int attach_current_thread(int device_id);
 
     virtual void *allocate_tensor(size_t bytes);
+    virtual void bind_group_memory(int32_t device_id) = 0;
     virtual void initialize_fixed_memory() = 0;
     virtual void *allocate_graph_storage(size_t bytes) { return allocate_tensor(bytes); }
     virtual void free_graph_storage(void *ptr) { free_tensor(ptr); }
@@ -382,6 +383,10 @@ public:
      */
     ExecutionModeLatch &execution_mode_latch() { return execution_mode_latch_; }
 
+    const char *initialization_error() const {
+        return initialization_error_.empty() ? nullptr : initialization_error_.c_str();
+    }
+    void set_initialization_error(const char *detail) { initialization_error_ = detail; }
     /** True only after simpler_init succeeds and before teardown begins. */
     bool program_initialized() const { return program_initialized_; }
     void set_program_initialized(bool initialized) { program_initialized_ = initialized; }
@@ -653,6 +658,7 @@ protected:
     // run latches it, and it never changes afterwards.
     ExecutionModeLatch execution_mode_latch_;
     bool program_initialized_{false};
+    std::string initialization_error_;
 
     // Executor binaries — populated once via set_executors() during simpler_init,
     // owned for the rest of the runner's lifetime.
