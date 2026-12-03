@@ -8,17 +8,16 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
  */
+
 #pragma once
 
 #include "aicpu/platform_regs.h"
 #include "common/memory_barrier.h"
-#include "completion_token.h"
-#include "comm/rdma/in_die_completion.h"
-#include "runtime_status.h"
+#include "constants.h"
 
 namespace simpler::rdma {
 
-struct InDieDeviceReader {
+struct InDieAicpuDevice {
     void write32(uint64_t address, uint32_t value) {
         cache_invalidate_range(reinterpret_cast<const void *>(address), sizeof(value));
         __atomic_store_n(reinterpret_cast<uint32_t *>(address), value, __ATOMIC_RELEASE);
@@ -41,16 +40,5 @@ struct InDieDeviceReader {
         return __atomic_load_n(reinterpret_cast<const uint64_t *>(static_cast<uintptr_t>(address)), __ATOMIC_ACQUIRE);
     }
 };
-
-inline CompletionPollResult
-poll_rdma_in_die_event(uint64_t handle, uint64_t workspace, uint64_t owner_epoch, InDieCompletionCursor &cursor) {
-    InDieDeviceReader reader;
-    const auto result = poll_in_die_completion(handle, workspace, owner_epoch, cursor, reader);
-    if (result.state == InDiePollState::Ready) return {CompletionPollState::READY, SIMPLER_ERROR_NONE};
-    if (result.state == InDiePollState::Pending) return {CompletionPollState::PENDING, SIMPLER_ERROR_NONE};
-    return {CompletionPollState::FAILED, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID};
-}
-
-inline void retire_rdma_in_die_event(InDieCompletionCursor &cursor) { cursor = {}; }
 
 }  // namespace simpler::rdma

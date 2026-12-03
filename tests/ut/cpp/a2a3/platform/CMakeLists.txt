@@ -54,4 +54,8 @@ get_property(_pto_root GLOBAL PROPERTY SIMPLER_UT_PTO_ISA_ROOT)
 a2a3_platform_case(test_async_backends.cpp
     INCLUDES "${_pto_root}/include" "${_pto_root}/pkg_inc")
 
+# In-die submit.h includes the pinned PTO RDMA request types.
+a2a3_platform_case(test_rdma_in_die_submit.cpp
+    INCLUDES "${_pto_root}/include" "${_pto_root}/pkg_inc")
+
 simpler_ut_glob_cases(a2a3_platform_case)

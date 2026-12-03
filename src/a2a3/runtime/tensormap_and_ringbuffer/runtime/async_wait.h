@@ -17,7 +17,8 @@
 #include <cstdint>
 
 #include "aicpu/platform_regs.h"
-#include "backend/rdma/rdma_completion_scheduler.h"
+#include "comm/rdma/in_die_aicpu_device.h"
+#include "comm/rdma/in_die_completion.h"
 #include "intrinsic.h"
 #include "aicore_completion_mailbox.h"
 #include "completion_token.h"
@@ -56,25 +57,24 @@ struct CompletionCondition {
     void retire();
 };
 
-// In-die RDMA progress is A2/A3-specific cursor state, so it stays here and
-// never reaches the shared dispatcher, whose type 4 is CCU.
-inline CompletionPollResult rdma_in_die_poll_op(const CompletionCondition &cond) {
-    if (cond.engine != ASYNC_ENGINE_ROCE || cond.expected_value != 0) {
-        return {CompletionPollState::FAILED, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID};
+struct TmrPollEnv {
+    const CompletionCondition &cond;
+    simpler::rdma::InDieAicpuDevice device{};
+
+    simpler::rdma::InDieCompletionCursor &in_die_cursor() const {
+        return cond.rdma_progress != nullptr ?
+                   cond.rdma_progress->cursor_for(cond.backend_cookie, static_cast<uint32_t>(cond.addr >> 32), 1) :
+                   cond.rdma_cursor;
     }
-    auto &cursor = cond.rdma_progress != nullptr ?
-                       cond.rdma_progress->cursor_for(cond.backend_cookie, static_cast<uint32_t>(cond.addr >> 32), 1) :
-                       cond.rdma_cursor;
-    return simpler::rdma::poll_rdma_in_die_event(
-        cond.addr, cond.backend_cookie, cond.rdma_progress != nullptr ? 1 : cond.owner_epoch, cursor
-    );
-}
+    uint64_t in_die_epoch() const { return cond.rdma_progress != nullptr ? 1 : cond.owner_epoch; }
+    simpler::rdma::InDieAicpuDevice &in_die_device() { return device; }
+    void in_die_retire() const { cond.rdma_cursor = {}; }
+};
 
 inline CompletionPollResult CompletionCondition::test() const {
     if (satisfied) {
         return {CompletionPollState::READY, SIMPLER_ERROR_NONE};
     }
-    if (completion_type == COMPLETION_TYPE_RDMA_IN_DIE_EVENT_HANDLE) return rdma_in_die_poll_op(*this);
     if (completion_type == COMPLETION_TYPE_COUNTER && counter_addr == nullptr) {
         return {CompletionPollState::FAILED, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID};
     }
@@ -91,22 +91,18 @@ inline CompletionPollResult CompletionCondition::test() const {
     token.engine = static_cast<uint32_t>(engine);
     token.completion_type = completion_type;
     token.backend_cookie = backend_cookie;
-    return simpler::comm::async::poll_completion(token, io);
+    return simpler::comm::async::poll_completion(token, io, TmrPollEnv{*this});
 }
 
 inline void CompletionCondition::retire() {
     if (retired) return;
-    if (completion_type == COMPLETION_TYPE_RDMA_IN_DIE_EVENT_HANDLE) {
-        simpler::rdma::retire_rdma_in_die_event(rdma_cursor);
-    } else {
-        simpler::comm::async::CompletionToken token;
-        token.addr = addr;
-        token.expected_value = expected_value;
-        token.engine = static_cast<uint32_t>(engine);
-        token.completion_type = completion_type;
-        token.backend_cookie = backend_cookie;
-        simpler::comm::async::retire_completion(token);
-    }
+    simpler::comm::async::CompletionToken token;
+    token.addr = addr;
+    token.expected_value = expected_value;
+    token.engine = static_cast<uint32_t>(engine);
+    token.completion_type = completion_type;
+    token.backend_cookie = backend_cookie;
+    simpler::comm::async::retire_completion(token, TmrPollEnv{*this});
     retired = true;
 }
 
