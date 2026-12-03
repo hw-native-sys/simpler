@@ -167,7 +167,6 @@ TEST(HbgReadyQueueSizing, DerivesCapacityForEachReachablePopulation) {
     EXPECT_EQ(capacities.ready[static_cast<int32_t>(ResourceShape::MIX)], 8);
     EXPECT_EQ(capacities.ready_sync[static_cast<int32_t>(ResourceShape::AIV)], 8);
     EXPECT_EQ(capacities.dummy, 16);
-    EXPECT_EQ(capacities.graph_prepare, 16);
 }
 
 TEST(HbgReadyQueueSizing, RejectsPopulationPastReservationLimit) {
@@ -213,7 +212,6 @@ TEST(HbgReadyQueueSizing, InitializesEveryLogicalQueueCapacityFromLayout) {
     layout.capacities.ready_sync[1] = 32;
     layout.capacities.ready_sync[2] = 64;
     layout.capacities.dummy = 128;
-    layout.capacities.graph_prepare = 512;
     SchedulerState scheduler{};
 
     ASSERT_TRUE(scheduler.init_data_from_layout(layout, scheduler_arena, sm_handle->header));
@@ -223,132 +221,6 @@ TEST(HbgReadyQueueSizing, InitializesEveryLogicalQueueCapacityFromLayout) {
         EXPECT_EQ(scheduler.ready_sync_queues[i].capacity, layout.capacities.ready_sync[i]);
     }
     EXPECT_EQ(scheduler.dummy_ready_queue.capacity, layout.capacities.dummy);
-    EXPECT_EQ(scheduler.graph_prepare_queue.capacity, layout.capacities.graph_prepare);
-}
-
-TEST(HbgReadyQueueSizing, DoublesRoundedGraphCapacityIncludingTheMinimum) {
-    for (uint64_t graphs : {0u, 1u, 2u, 3u, 31u, 32u, 33u, 40u, 16384u, 16385u, 32768u}) {
-        ReadyQueuePopulations populations{};
-        populations.graph_prepare = graphs;
-        populations.ready[0] = 3;
-        populations.ready_sync[1] = 9;
-        populations.dummy = 5;
-        ReadyQueueCapacities capacities{};
-        ASSERT_TRUE(populations.derive_capacities(&capacities));
-        uint64_t rounded = 2;
-        while (rounded < graphs)
-            rounded *= 2;
-        EXPECT_EQ(capacities.graph_prepare, 2 * rounded) << graphs;
-        EXPECT_EQ(capacities.ready[0], 4);
-        EXPECT_EQ(capacities.ready_sync[1], 16);
-        EXPECT_EQ(capacities.dummy, 8);
-        EXPECT_EQ(capacities.ready[1], 2);
-        EXPECT_EQ(capacities.ready_sync[0], 2);
-    }
-}
-
-TEST(HbgReadyQueueSizing, GraphHeadroomDoesNotRaisePopulationAcceptance) {
-    ReadyQueuePopulations populations{};
-    populations.graph_prepare = READY_QUEUE_CAPACITY_LIMIT;
-    for (int i = 0; i < NUM_RESOURCE_SHAPES; ++i)
-        populations.ready[i] = populations.ready_sync[i] = READY_QUEUE_CAPACITY_LIMIT;
-    populations.dummy = READY_QUEUE_CAPACITY_LIMIT;
-    ReadyQueueCapacities capacities{};
-    ASSERT_TRUE(populations.derive_capacities(&capacities));
-    EXPECT_EQ(capacities.graph_prepare, 2 * READY_QUEUE_CAPACITY_LIMIT);
-    populations.graph_prepare++;
-    EXPECT_EQ(derive_ready_queue_capacities(populations, &capacities), -SIMPLER_ERROR_READY_QUEUE_OVERFLOW);
-    populations.graph_prepare--;
-    for (int i = 0; i < NUM_RESOURCE_SHAPES; ++i) {
-        populations.ready[i]++;
-        EXPECT_FALSE(populations.derive_capacities(&capacities));
-        populations.ready[i]--;
-        populations.ready_sync[i]++;
-        EXPECT_FALSE(populations.derive_capacities(&capacities));
-        populations.ready_sync[i]--;
-    }
-    populations.dummy++;
-    EXPECT_FALSE(populations.derive_capacities(&capacities));
-}
-
-TEST(HbgReadyQueueSizing, DoubledQueueToleratesAReleaseWindowButCanStillWrap) {
-    ReadyQueuePopulations populations{};
-    populations.graph_prepare = 40;
-    ReadyQueueCapacities capacities{};
-    ASSERT_TRUE(populations.derive_capacities(&capacities));
-    EXPECT_EQ(capacities.graph_prepare, 128);
-    for (uint64_t attempts : {100u, 140u}) {
-        const uint64_t capacity = capacities.graph_prepare;
-        std::vector<ChipReadyQueueSlot> slots(capacity);
-        ChipReadyQueue queue{};
-        ready_queue_init_data_from_layout(&queue, capacity);
-        queue.slots = slots.data();
-        queue.seed_slots();
-        for (int i = 0; i < 40; ++i)
-            ASSERT_TRUE(queue.push(fake_slot_state(0)));
-        // A consumer owns ticket 0 but has not released its sequence yet.
-        queue.dequeue_pos.store(1, std::memory_order_relaxed);
-        uint64_t rejected_at = 0;
-        ChipTaskSlotState *pending = nullptr;
-        for (uint64_t ticket = 40; ticket < attempts; ++ticket) {
-            pending = queue.pop();
-            ASSERT_NE(pending, nullptr);
-            if (!queue.push(pending)) {
-                rejected_at = ticket;
-                break;
-            }
-            pending = nullptr;
-        }
-        EXPECT_EQ(rejected_at, attempts <= 128 ? 0 : 128);
-        slots[0].sequence.store(static_cast<int64_t>(capacity), std::memory_order_release);
-        if (pending != nullptr) ASSERT_TRUE(queue.push(pending));
-        int drained = 0;
-        while (queue.pop() != nullptr)
-            ++drained;
-        EXPECT_EQ(drained, 39);
-    }
-}
-TEST(HbgReadyQueueSizing, EnlargesOnlyGraphReservationAndSeedsOnlyLogicalSlots) {
-    DeviceArena arena;
-    const auto layout = SchedulerState::reserve_layout(arena);
-    const size_t slot_bytes = sizeof(ChipReadyQueueSlot);
-    for (int i = 0; i < NUM_RESOURCE_SHAPES; ++i) {
-        EXPECT_EQ(arena.region_size(layout.off_ready_queue_slots[i]), READY_QUEUE_CAPACITY_LIMIT * slot_bytes);
-        EXPECT_EQ(arena.region_size(layout.off_ready_sync_queue_slots[i]), READY_QUEUE_CAPACITY_LIMIT * slot_bytes);
-    }
-    for (int i = 0; i < NUM_RESOURCE_SHAPES; ++i)
-        EXPECT_EQ(
-            arena.region_size(layout.off_early_dispatch_queue_slots[i]), CHIP_EARLY_DISPATCH_QUEUE_SIZE * slot_bytes
-        );
-    EXPECT_EQ(arena.region_size(layout.off_early_sync_start_queue_slots), CHIP_EARLY_DISPATCH_QUEUE_SIZE * slot_bytes);
-    EXPECT_EQ(arena.region_size(layout.off_ed_publish_drain_queue_slots), CHIP_EARLY_DISPATCH_QUEUE_SIZE * slot_bytes);
-    EXPECT_EQ(arena.region_size(layout.off_dummy_ready_queue_slots), READY_QUEUE_CAPACITY_LIMIT * slot_bytes);
-    ASSERT_EQ(arena.region_size(layout.off_graph_prepare_queue_slots), (2 * READY_QUEUE_CAPACITY_LIMIT) * slot_bytes);
-    EXPECT_EQ(layout.off_graph_prepare_queue_slots % CHIP_ALIGN_SIZE, 0);
-    const size_t end = layout.off_graph_prepare_queue_slots + (2 * READY_QUEUE_CAPACITY_LIMIT) * slot_bytes;
-    const size_t following = arena.reserve(CHIP_ALIGN_SIZE, CHIP_ALIGN_SIZE);
-    EXPECT_GE(following, end);
-    ASSERT_NE(arena.commit(), nullptr);
-    auto *slots = static_cast<ChipReadyQueueSlot *>(arena.region_ptr(layout.off_graph_prepare_queue_slots));
-    std::memset(slots, 0xAA, (2 * READY_QUEUE_CAPACITY_LIMIT) * slot_bytes);
-    ChipReadyQueue queue{};
-    queue.slots = slots;
-    bool first_seed = true;
-    for (uint64_t capacity : {uint64_t{4}, uint64_t{32768}, (2 * READY_QUEUE_CAPACITY_LIMIT), uint64_t{4}}) {
-        ready_queue_init_data_from_layout(&queue, capacity);
-        queue.seed_slots();
-        EXPECT_EQ(queue.enqueue_pos.load(), 0);
-        EXPECT_EQ(queue.dequeue_pos.load(), 0);
-        EXPECT_EQ(slots[capacity - 1].sequence.load(), static_cast<int64_t>(capacity - 1));
-        EXPECT_TRUE(queue.push(fake_slot_state(0)));
-        EXPECT_EQ(queue.pop(), fake_slot_state(0));
-        if (first_seed) {
-            const auto *bytes = reinterpret_cast<const uint8_t *>(&slots[4]);
-            for (size_t i = 0; i < slot_bytes; ++i)
-                EXPECT_EQ(bytes[i], 0xAA);
-        }
-        first_seed = false;
-    }
 }
 
 TEST(HbgReadyQueueSizing, ColdHeaderInitializationReusesStorageWithoutTouchingDeviceOnlyState) {
@@ -372,11 +244,11 @@ TEST(HbgReadyQueueSizing, ColdHeaderInitializationReusesStorageWithoutTouchingDe
     }
 }
 
-TEST(HbgReadyQueueSizing, FullGraphSeedPreservesTheCopiedRuntimeAndSharedMemoryTail) {
+TEST(HbgReadyQueueSizing, ReadyQueueSeedPreservesTheCopiedRuntimeAndSharedMemoryTail) {
     DeviceArena arena;
     const auto layout = runtime_reserve_layout(arena, 2048);
     const size_t graph_end =
-        layout.sched.off_graph_prepare_queue_slots + (2 * READY_QUEUE_CAPACITY_LIMIT) * sizeof(ChipReadyQueueSlot);
+        layout.sched.off_dummy_ready_queue_slots + READY_QUEUE_CAPACITY_LIMIT * sizeof(ChipReadyQueueSlot);
     ASSERT_LE(graph_end, layout.off_copied_begin);
     EXPECT_EQ(layout.off_copied_begin, layout.off_runtime);
     EXPECT_EQ(layout.off_copied_end - layout.off_copied_begin, CHIP_ALIGN_UP(sizeof(RuntimeContext), CHIP_ALIGN_SIZE));
@@ -390,18 +262,16 @@ TEST(HbgReadyQueueSizing, FullGraphSeedPreservesTheCopiedRuntimeAndSharedMemoryT
     ASSERT_NE(runtime, nullptr);
     runtime_wire_arena_pointers(arena, layout, runtime);
     EXPECT_EQ(runtime->scheduler, arena.region_ptr(layout.off_scheduler));
-    EXPECT_EQ(
-        runtime->scheduler->graph_prepare_queue.slots, arena.region_ptr(layout.sched.off_graph_prepare_queue_slots)
-    );
+    EXPECT_EQ(runtime->scheduler->dummy_ready_queue.slots, arena.region_ptr(layout.sched.off_dummy_ready_queue_slots));
     auto *copied = static_cast<uint8_t *>(arena.region_ptr(layout.off_runtime));
     const size_t copied_bytes = layout.off_copied_end - layout.off_copied_begin;
     std::vector<uint8_t> snapshot(copied, copied + copied_bytes);
-    auto &queue = runtime->scheduler->graph_prepare_queue;
-    ready_queue_init_data_from_layout(&queue, (2 * READY_QUEUE_CAPACITY_LIMIT));
+    auto &queue = runtime->scheduler->dummy_ready_queue;
+    ready_queue_init_data_from_layout(&queue, READY_QUEUE_CAPACITY_LIMIT);
     queue.seed_slots();
     EXPECT_EQ(
-        queue.slots[(2 * READY_QUEUE_CAPACITY_LIMIT) - 1].sequence.load(),
-        static_cast<int64_t>((2 * READY_QUEUE_CAPACITY_LIMIT) - 1)
+        queue.slots[READY_QUEUE_CAPACITY_LIMIT - 1].sequence.load(),
+        static_cast<int64_t>(READY_QUEUE_CAPACITY_LIMIT - 1)
     );
     EXPECT_EQ(std::memcmp(copied, snapshot.data(), copied_bytes), 0);
     const auto *tail = static_cast<const uint8_t *>(arena.region_ptr(tail_offset));
@@ -416,7 +286,6 @@ TEST(HbgReadyQueueSizing, ReachablePopulationsSizeEachQueueRegion) {
         capacities.ready_sync[i] = 8;
     }
     capacities.dummy = 2;
-    capacities.graph_prepare = 4;
 
     DeviceArena limit_arena;
     const auto limit_layout = runtime_reserve_layout(limit_arena, 2048);
@@ -429,14 +298,12 @@ TEST(HbgReadyQueueSizing, ReachablePopulationsSizeEachQueueRegion) {
     EXPECT_EQ(layout.sched.capacities.ready[0], capacities.ready[0]);
     EXPECT_EQ(layout.sched.capacities.ready_sync[0], capacities.ready_sync[0]);
     EXPECT_EQ(layout.sched.capacities.dummy, capacities.dummy);
-    EXPECT_EQ(layout.sched.capacities.graph_prepare, capacities.graph_prepare);
     const size_t slot_bytes = sizeof(ChipReadyQueueSlot);
     for (int i = 0; i < NUM_RESOURCE_SHAPES; ++i) {
         EXPECT_EQ(arena.region_size(layout.sched.off_ready_queue_slots[i]), capacities.ready[i] * slot_bytes);
         EXPECT_EQ(arena.region_size(layout.sched.off_ready_sync_queue_slots[i]), capacities.ready_sync[i] * slot_bytes);
     }
     EXPECT_EQ(arena.region_size(layout.sched.off_dummy_ready_queue_slots), capacities.dummy * slot_bytes);
-    EXPECT_EQ(arena.region_size(layout.sched.off_graph_prepare_queue_slots), capacities.graph_prepare * slot_bytes);
     EXPECT_LT(layout.arena_size, limit_layout.arena_size);
 
     ASSERT_NE(arena.commit(), nullptr);
@@ -461,7 +328,6 @@ TEST(HbgReadyQueueSeed, DirtyDeviceRebindPreservesThePopulatedGraphAndExternalIn
         layout.sched.capacities.ready_sync[shape] = CAPACITY;
     }
     layout.sched.capacities.dummy = CAPACITY;
-    layout.sched.capacities.graph_prepare = CAPACITY;
     const size_t sm_bytes = SharedMemoryHandle::calculate_size(task_capacity);
     const size_t sm_offset = arena.reserve(sm_bytes, CHIP_ALIGN_SIZE);
     ASSERT_NE(arena.commit(), nullptr);
@@ -556,7 +422,6 @@ TEST(HbgReadyQueueSeed, DirtyDeviceRebindPreservesThePopulatedGraphAndExternalIn
             queues.push_back(&scheduler.early_dispatch_queues[resource]);
         }
         queues.push_back(&scheduler.dummy_ready_queue);
-        queues.push_back(&scheduler.graph_prepare_queue);
         queues.push_back(&scheduler.early_sync_start_queue);
         queues.push_back(&scheduler.ed_publish_drain_queue);
         for (size_t index = 0; index < queues.size(); ++index) {

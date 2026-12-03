@@ -16,6 +16,7 @@
 #include <memory>
 #include <mutex>
 #include <thread>
+#include <vector>
 #include "runtime.h"
 #include "callable.h"
 #include "scheduler/scheduler_context.h"
@@ -29,6 +30,10 @@ bool released = false;
 GraphMaterializeResult injected = GraphMaterializeResult::MATERIALIZED;
 std::atomic<int> slices{0};
 bool zero_progress = false;
+bool topology_valid = true;
+GraphExecution *shell_execution = nullptr;
+bool hold_shell = false;
+std::vector<int> shell_order;
 std::atomic<bool> controlled_clock{false};
 std::atomic<uint64_t> clock_ticks{0};
 std::atomic<int> clock_reads{0};
@@ -53,6 +58,24 @@ uint64_t read_reg(uint64_t, RegId) { return 0; }
 void reg_store_release(volatile uint32_t *, uint32_t) { ++published_registers; }
 PlatformEntryArgs get_platform_entry_args(int) { return {}; }
 int platform_aicpu_affinity_thread_idx() { return 4; }
+GraphExecution *
+graph_execution_initialize_shell(ChipTaskSlotState &slot, const GraphImageView &, GraphArgumentStorage) {
+    if (hold_shell) {
+        std::unique_lock<std::mutex> lock(gate_mutex);
+        entered = true;
+        gate_cv.notify_all();
+        gate_cv.wait(lock, [] {
+            return released;
+        });
+    }
+    shell_order.push_back(slot.to_descriptor().task_id.local_id());
+    slot.graph_context.store(shell_execution, std::memory_order_release);
+    return shell_execution;
+}
+bool graph_execution_prepare_topology(GraphExecution &execution, const GraphImageView &) {
+    execution.topology_prepared = topology_valid;
+    return topology_valid;
+}
 GraphMaterializeResult graph_execution_materialize_slice(
     ChipTaskSlotState &, GraphExecution &execution, const GraphImageView &, int, int *made
 ) {
@@ -81,7 +104,10 @@ public:
         c.materializer_.reset(true);
         c.completed_.store(false);
         c.sp_queues_[0].init(4);
+        for (int t = 0; t < 5; ++t)
+            c.intake_[t] = {t, t};
     }
+    static void set_total(SchedulerContext &c, int count) { c.total_tasks_ = count; }
     static void completed_tasks(SchedulerContext &c, int count) { c.completed_tasks_.store(count); }
     static LoopAction check_exit(SchedulerContext &c, SharedMemoryHeader &h, Runtime &r) {
         int count = 0;
@@ -115,16 +141,20 @@ public:
     static void free(SchedulerContext &c) { c.sp_queues_[0].destroy(); }
 };
 
-class GraphMaterializerTest : public testing::Test {
+class GraphMaterializerTest : public testing::Test,
+                              public testing::WithParamInterface<bool> {
 protected:
     std::unique_ptr<SchedulerContext> context = std::make_unique<SchedulerContext>();
     std::unique_ptr<SchedulerState> scheduler = std::make_unique<SchedulerState>();
     Runtime runtime{};
     SharedMemoryHeader header{};
-    ChipReadyQueueSlot prepare_slots[2]{}, dummy_slots[2]{};
-    ChipTaskStorage outer{}, body{}, ordinary{};
+    ChipReadyQueueSlot ready_slots[2]{}, dummy_slots[2]{};
+    ChipTaskStorage host_tasks[2]{}, body{};
+    ChipTaskStorage &outer = host_tasks[1];
+    ChipTaskStorage &ordinary = host_tasks[0];
     GraphExecution execution{};
     int32_t offsets[2]{};
+    int32_t predecessor{0};
     std::atomic<ChipTaskState> task_states[2]{};
     int result = 0;
     std::thread m;
@@ -136,18 +166,24 @@ protected:
         released = false;
         slices = 0;
         zero_progress = false;
+        topology_valid = true;
+        shell_execution = &execution;
+        hold_shell = false;
+        shell_order.clear();
+        header.tasks.task_storage = host_tasks;
+        header.tasks.total_tasks = 2;
         injected = GraphMaterializeResult::MATERIALIZED;
         header.tasks.task_states = task_states;
         scheduler->sm_header = &header;
         scheduler->task_view.tasks = &header.tasks;
-        auto &q = scheduler->graph_prepare_queue;
-        q.slots = prepare_slots;
-        q.capacity = 2;
-        q.mask = 1;
         for (int i = 0; i < 2; ++i) {
-            prepare_slots[i].sequence.store(i);
             dummy_slots[i].sequence.store(i);
+            ready_slots[i].sequence.store(i);
         }
+        auto &ready = scheduler->ready_queues[static_cast<int>(ResourceShape::AIC)];
+        ready.slots = ready_slots;
+        ready.capacity = 2;
+        ready.mask = 1;
         scheduler->dummy_ready_queue.slots = dummy_slots;
         scheduler->dummy_ready_queue.capacity = 2;
         scheduler->dummy_ready_queue.mask = 1;
@@ -161,7 +197,6 @@ protected:
         body.slot.graph_context = &execution;
         ordinary.task.task_id = TaskId::make_global(0);
         ordinary.slot.task_kind = TaskKind::KERNEL;
-        ASSERT_TRUE(scheduler->push_graph_prepare(&outer.slot, outer.task.task_id, 4));
         SchedulerContextTestPeer::bind(*context, *scheduler);
     }
     void start() {
@@ -175,7 +210,7 @@ protected:
     }
     void release() {
         {
-            std::lock_guard<std::mutex> lock(gate_mutex);
+            std::scoped_lock lock(gate_mutex);
             released = true;
         }
         gate_cv.notify_all();
@@ -250,6 +285,17 @@ TEST_F(GraphMaterializerTest, InvalidPrepareFails) {
     EXPECT_NE(header.sched_error_code.load(), SIMPLER_ERROR_NONE);
 }
 
+TEST_F(GraphMaterializerTest, InvalidTopologyFailsBeforeAnySlice) {
+    topology_valid = false;
+    result = context->run_materialization_thread(&runtime, 4);
+    EXPECT_EQ(header.sched_error_code.load(), SIMPLER_ERROR_INVALID_ARGS);
+    EXPECT_LT(result, 0);
+    EXPECT_EQ(slices.load(), 0);
+    EXPECT_EQ(execution.published_tasks.load(), 0);
+    EXPECT_FALSE(execution.topology_prepared);
+    EXPECT_TRUE(SchedulerContextTestPeer::done(*context));
+}
+
 TEST_F(GraphMaterializerTest, CompletedTasksWaitForPublicationTail) {
     start();
     SchedulerContextTestPeer::completed_tasks(*context, 2);
@@ -313,3 +359,108 @@ TEST_F(GraphMaterializerTest, SchedulerStagesOrdinaryKernelWhileMaterializerIsHe
     release();
     m.join();
 }
+
+TEST_F(GraphMaterializerTest, UnpreparedGraphDoesNotBlockLaterOrdinaryTaskInTheSameStride) {
+    std::array<ChipTaskStorage, 5> tasks{};
+    std::array<std::atomic<ChipTaskState>, 5> states{};
+    for (auto &state : states)
+        state.store(CHIP_TASK_COMPLETED);
+    states[0].store(CHIP_TASK_PENDING);
+    states[4].store(CHIP_TASK_PENDING);
+    tasks[0].slot.task_kind = TaskKind::GRAPH;
+    tasks[0].task.task_id = TaskId::make_global(0);
+    tasks[4].slot.task_kind = TaskKind::KERNEL;
+    tasks[4].slot.active_mask = LaneMask::aic();
+    tasks[4].task.task_id = TaskId::make_global(4);
+    header.tasks.task_storage = tasks.data();
+    header.tasks.task_states = states.data();
+    header.tasks.total_tasks = 5;
+    SchedulerContextTestPeer::set_total(*context, 5);
+    EXPECT_EQ(context->intake_tasks(0), 2);
+    EXPECT_EQ(tasks[0].slot.graph_context.load(), nullptr);
+    EXPECT_EQ(scheduler->ready_queues[static_cast<int>(ResourceShape::AIC)].pop(), &tasks[4].slot);
+    // Other P/S partitions have not entered intake, and this owner's next pass
+    // must not classify its ordinary task a second time.
+    EXPECT_EQ(context->intake_tasks(0), 0);
+    EXPECT_EQ(scheduler->ready_queues[static_cast<int>(ResourceShape::AIC)].pop(), nullptr);
+}
+
+TEST_F(GraphMaterializerTest, DiscoveryFollowsHostOrder) {
+    ChipTaskStorage tasks[3]{};
+    std::atomic<ChipTaskState> states[3]{};
+    header.tasks.task_storage = tasks;
+    header.tasks.task_states = states;
+    for (int i : {0, 2}) {
+        tasks[i].slot.task_kind = TaskKind::GRAPH;
+        tasks[i].task.task_id = TaskId::make_global(i);
+        tasks[i].slot.graph_context = &execution;
+    }
+    SchedulerContextTestPeer::set_total(*context, 3);
+    released = true;
+    EXPECT_EQ(context->run_materialization_thread(&runtime, 4), 2);
+    EXPECT_EQ(shell_order, (std::vector<int>{0, 2}));
+}
+
+TEST_P(GraphMaterializerTest, BootstrapReadinessAndPublicationRouteRootExactlyOnce) {
+    const bool complete_before_shell = GetParam();
+    outer.slot.graph_context = nullptr;
+    outer.payload.bind_regions(nullptr, nullptr, &predecessor);
+    outer.payload.fanin_count = 1;
+    ordinary.slot.active_mask = body.slot.active_mask = LaneMask::aic();
+    ordinary.slot.logical_block_num = body.slot.logical_block_num = 1;
+    ordinary.task.kernel_id[0] = body.task.kernel_id[0] = 0;
+    EXPECT_EQ(context->intake_tasks(0), 1);
+    EXPECT_EQ(context->intake_tasks(1), 1);
+    EXPECT_EQ(outer.slot.graph_context.load(), nullptr);
+    hold_shell = true;
+    start();
+    EXPECT_EQ(outer.slot.graph_context.load(), nullptr);
+    if (!complete_before_shell) {
+        release();
+        m.join();
+        EXPECT_EQ(execution.published_tasks.load(), 1);
+        EXPECT_FALSE(graph_execution_external_ready(execution));
+    }
+    ChipTaskSlotState *ready[2]{};
+    ASSERT_EQ(scheduler->get_ready_tasks_batch(scheduler->ready_queues, ResourceShape::AIC, ready, 2), 1);
+    ASSERT_EQ(ready[0], &ordinary.slot);
+    CoreCallable callable{};
+    callable.set_resolved_addr(0x1000);
+    uint64_t table[] = {reinterpret_cast<uint64_t>(&callable)};
+    published_registers = 0;
+    EXPECT_TRUE(SchedulerContextTestPeer::dispatch(*context, ordinary.slot, table));
+    SchedulerContextTestPeer::finish_task(*context, &ordinary.slot);
+    std::thread resolver([&] {
+        context->run_resolution_thread(&runtime, 3);
+    });
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    while (!header.tasks.is_completed(0) && std::chrono::steady_clock::now() < deadline) {}
+    EXPECT_TRUE(header.tasks.is_completed(0));
+    EXPECT_EQ(published_registers.load(), 1);
+    if (complete_before_shell) {
+        while (!outer.slot.graph_ready_latch.load() && std::chrono::steady_clock::now() < deadline) {}
+        EXPECT_EQ(outer.slot.graph_context.load(), nullptr);
+        EXPECT_TRUE(outer.slot.graph_ready_latch.load());
+        release();
+        m.join();
+    }
+    EXPECT_EQ(execution.admitted_tasks.load(), 0);
+    EXPECT_EQ(context->intake_tasks(1), 1);
+    EXPECT_EQ(context->intake_tasks(1), 0);
+    while (execution.route_cursor.load() != 1 && std::chrono::steady_clock::now() < deadline) {}
+    EXPECT_EQ(execution.route_cursor.load(), 1);
+    EXPECT_EQ(scheduler->signal_graph_external_ready(outer.slot, 0), 0);
+    int root_count = 0;
+    // Claiming the route cursor precedes publication into the ready queue.
+    while (root_count == 0 && std::chrono::steady_clock::now() < deadline)
+        root_count = scheduler->get_ready_tasks_batch(scheduler->ready_queues, ResourceShape::AIC, ready, 2);
+    EXPECT_EQ(root_count, 1);
+    EXPECT_EQ(ready[0], &body.slot);
+    if (root_count == 1 && ready[0] == &body.slot)
+        EXPECT_TRUE(SchedulerContextTestPeer::dispatch(*context, *ready[0], table));
+    EXPECT_EQ(published_registers.load(), 2);
+    EXPECT_EQ(scheduler->get_ready_tasks_batch(scheduler->ready_queues, ResourceShape::AIC, ready, 2), 0);
+    SchedulerContextTestPeer::stop(*context);
+    resolver.join();
+}
+INSTANTIATE_TEST_SUITE_P(CompletionOrder, GraphMaterializerTest, testing::Bool());

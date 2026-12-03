@@ -244,3 +244,14 @@ def test_a_malformed_document_is_still_expressible_by_mutating_the_result():
 
     with pytest.raises(ValueError, match="aicore_tasks\\[0\\] must contain .*columns"):
         sc._decode_perf_data(document)
+
+
+@pytest.mark.parametrize("phase", ["graph_shell_init", "graph_topology_init"])
+def test_graph_initialization_phases_are_aicpu_scheduler_records(phase):
+    document = Capture(runtime=HBG_RUNTIME, level=3).sched_phase(phase=phase, start=100, end=200).build()
+    decoded = sc._decode_perf_data(document)
+    assert decoded["scheduler_records"][0][0]["phase"] == phase
+    with pytest.raises(ValueError, match="does not record"):
+        Capture(runtime=TMR_RUNTIME, level=3).sched_phase(phase=phase, start=100, end=200)
+    with pytest.raises(ValueError, match="does not record"):
+        Capture(runtime=HBG_RUNTIME, level=3).aicore_sched_phase(phase=phase, start=100, end=200)
