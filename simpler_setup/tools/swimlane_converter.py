@@ -3292,7 +3292,7 @@ def generate_chrome_trace_json(  # noqa: PLR0912, PLR0913, PLR0915
                 # Complete/Dispatch and every HBG P-thread phase carry live
                 # shared-queue snapshots. Other runtime phases zero-fill them.
                 phase_has_live_depths = phase in ("complete", "dispatch") or (
-                    is_resolution_thread and phase in ("resolve", "async_poll", "dummy")
+                    is_resolution_thread and phase in runtime.RESOLUTION_PHASES
                 )
                 if not phase_has_live_depths:
                     continue

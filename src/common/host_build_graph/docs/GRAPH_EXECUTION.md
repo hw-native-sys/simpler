@@ -667,9 +667,9 @@ indexed by the task's own `tensor_offset` / `scalar_offset`, so its arguments oc
 same span in the pool as in the Definition's arg table. The payload still carries no
 fanin region: sub-task dependencies come from the fanin CSR, so such a task's
 `fanin_count` stays 0 and its fanin delta unbound. That CSR is the execution's own
-by-value copy of the Definition's, taken at localize — the two regions after the scalar
-pool, rows of `task_count + 1` then `edge_count` indices — because the image it is read
-from is the localizing thread's launch arguments and no peer may address those.
+by-value copy of the Definition's. During topology initialization the calling thread
+copies `task_count + 1` row offsets and `edge_count` indices from its launch arguments
+into the two regions after the scalar pool so other threads can read them.
 
 The Host computes the execution-storage size before allocating it. It records
 the Definition's position in the run's section as the outer
@@ -802,7 +802,8 @@ dependency wiring remains an Orchestrator responsibility:
 - materialization builds each sub-task's runnable state from the Definition,
   moving each Tensor's buffer onto this invocation's argument or onto the graph
   heap this execution was given;
-- materialization registers each non-root on one producer selected from its
+- on A2/A3, the Graph's S owner admits each prepared non-root by checking its
+  dependencies. If any are pending, it registers the task on one producer selected from its
   saved fanin CSR, scanning the row from its tail so the bet lands on the
   producer likeliest to complete last. A row holds the consumer's deduplicated
   operand order, so the tail is exactly the deepest producer only on an

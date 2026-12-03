@@ -52,7 +52,7 @@ that loads directly in Perfetto. For the scheduler-overhead deep-dive, capture
   Within a runtime the vocabulary splits again by producer, because a stream is
   written by one: `host_build_graph`'s `bootstrap` / `state_probe` /
   `idle` come only from its AICore scheduler,
-  `graph_prepare` / `resolve_standalone` / `dummy` / `early_dispatch` / `drain` /
+  `graph_prepare` / `resolution_intake` / `resolve_standalone` / `dummy` / `early_dispatch` / `drain` /
   `async_poll` only from its AICPU one, and `complete` / `dispatch` from either.
   `tensormap_and_ringbuffer` has one producer, so every phase of its own is its
   AICPU scheduler's. The split is stated in each runtime's `PHASES_BY_PRODUCER`
@@ -62,7 +62,7 @@ that loads directly in Perfetto. For the scheduler-overhead deep-dive, capture
   `async_poll` / `dispatch` / `dummy` / `early_dispatch` / `drain`; `graph_prepare`
   is `host_build_graph`'s alone and `release` is `tensormap_and_ringbuffer`'s.
   In `tensormap_and_ringbuffer`, `resolve` is nested within `complete` or
-  `dummy`; in `host_build_graph`, `resolve_standalone`, `async_poll`, and
+  `dummy`; in `host_build_graph`, `resolution_intake`, `resolve_standalone`, `async_poll`, and
   `dummy` are standalone, mutually exclusive phases on the dedicated P
   thread. The converter renders `resolve_standalone` as `resolve` on that P
   thread's main scheduler lane; TMR's nested `resolve` uses a sibling
@@ -556,7 +556,7 @@ position, and keep the parallel `scheduler_streams` metadata list aligned to it.
 | `phase` | Lowercase phase name. Scheduler: see the table below. Orchestrator: `orch_submit` — one record per `submit_task()` / `alloc_tensors()` call spanning its full `[start, end]` window. |
 | `loop_iter` (scheduler) / `submit_idx` (orchestrator) | Iteration / submit-call counter for the producing thread |
 | `tasks_processed` (scheduler) | Number of tasks or blocks handled by the phase; `dummy_task` and `predicated_skip` record one task |
-| `task_id` | Full runtime task id on orchestrator records, A5 HBG AICore Scheduler task phases, and scheduler `dummy_task` / `predicated_skip`, `graph_shell_init`, `graph_topology_init` and `graph_prepare` records |
+| `task_id` | Full runtime task id on orchestrator records, A5 HBG AICore Scheduler task phases, scheduler `dummy_task` / `predicated_skip`, Graph lifecycle records and `graph_prepare` |
 | `pop_hit` / `pop_miss` (dispatch only) | Ready-queue pop deltas since the previous dispatch emit |
 
 The raw scheduler record has a phase-tagged union, and which member a phase
@@ -566,18 +566,22 @@ answering `sched_phase_carries_task_id()` stores a whole `TaskId`, and one
 answering neither stores zero. Both predicates live in that runtime's
 `sched_phase_kind.h`. Today that makes `dispatch` the pop-counter phase on both
 sides, `dummy_task` and `predicated_skip` the task-naming ones under
-`tensormap_and_ringbuffer` — each naming the task retired — and `graph_shell_init`, `graph_topology_init` and `graph_prepare`
+`tensormap_and_ringbuffer` — each naming the task retired — and the Graph lifecycle and `graph_prepare` records
 the ones under `host_build_graph`, each naming the outer GRAPH task. The union sits
 ahead of the record's 32-bit fields so its 8-byte alignment does not pad the
 record past its 64-byte line. The Host collector writes that handle's `raw`
 straight into the `task_id` JSON field.
 
-A2/A3 Graph discovery and both initialization phases run on M after the
-classification barrier releases P/S. Shell/topology time is M execution work,
-not scheduler bootstrap. Each thread's idle gaps start at its first execution
-record; the pre-execution classification join is excluded. Independent P/S
-records can precede M's first shell record. Body task visibility remains gated
-by external readiness and the validated published prefix.
+Once all A2/A3 threads finish resetting shared task state, M discovers Graphs
+in Host order, initializes each shell and validates its topology. P/S start
+classifying outer tasks independently and can emit records before M's first
+Graph Init record. M publishes prepared task prefixes. Each Graph's S owner registers
+dependencies and publishes the admitted prefix. A root can run once it is in
+that prefix and its external dependencies are ready.
+
+The overhead report starts gap accounting at each thread's first execution
+record. On P, `resolution_intake` measures the time spent classifying a batch
+of outer task slots.
 
 Scheduler phase taxonomy — three role classes share one `phase`
 field but render differently in Perfetto:
@@ -593,21 +597,20 @@ field but render differently in Perfetto:
 | `dummy` | outer | sched | `dummy_ready_queue` entries handled this iter (explicit dummies and false-predicate tasks) |
 | `early_dispatch` | outer | sched | blocks staged by speculative early-dispatch this pass |
 | `drain` | outer | sched | blocks staged by this thread's global sync-start drain pass |
-| `graph_shell_init` | M initialization | sched | zero; invocation header, storage pointers and boundary bindings initialized during Host-order discovery |
-| `graph_topology_init` | materializer initialization | sched | invocation task count; M copied and validated the topology during Host-order discovery |
+| `graph_localize` (Graph Init) | M initialization | sched | number of tasks in the Graph; covers shell initialization through topology validation |
 | `graph_prepare` | outer | sched | Graph Definition nodes expanded this pass |
 | `resolve` | inner (TMR) | TMR sched sub-lane | consumers visited after completion |
+| `resolution_intake` | P-thread outer (HBG) | HBG P sched lane | outer task slots examined in this intake pass |
 | `resolve_standalone` | P-thread outer (HBG); rendered as `resolve` | HBG P sched lane | completed SPSC slots |
 | `drain_prepare` | inner | sched, nested in `drain` | subtasks prepared for global sync-start publication |
 | `drain_publish` | inner | sched, nested in `drain` | subtasks published during global sync-start staging |
 | `dummy_task` | separate-lane | Worker View AICPU_N (pid=4) | one dummy entering `on_task_complete()`; full identity is in `task_id` |
 | `predicated_skip` | separate-lane | Worker View AICPU_N (pid=4) | one real task retired inline after its dispatch predicate evaluated false; full identity is in `task_id` |
 
-On A2/A3, the `graph_localize` lifecycle observation spans M's shell and topology
-initialization for the same outer invocation. Its duration includes the two
-initialization phase records; these spans are not additive. External readiness
-latched before shell publication is opened and observed by M, while a later
-readiness signal is opened and observed by P. Host-order discovery has no
+On A2/A3, the overhead report counts one Graph Init interval per initialized
+invocation as work on M. When M consumes
+readiness latched before shell publication, M records the gate opening.
+Otherwise the P or S thread that opens the gate records it. Host-order discovery has no
 materialization queue or queue-wait observation.
 
 Fanin/fanout wiring is not a scheduler phase: it runs on the

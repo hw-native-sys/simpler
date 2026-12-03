@@ -246,8 +246,8 @@ def test_a_malformed_document_is_still_expressible_by_mutating_the_result():
         sc._decode_perf_data(document)
 
 
-@pytest.mark.parametrize("phase", ["graph_shell_init", "graph_topology_init"])
-def test_graph_initialization_phases_are_aicpu_scheduler_records(phase):
+def test_graph_init_is_an_aicpu_scheduler_record():
+    phase = "graph_localize"
     document = Capture(runtime=HBG_RUNTIME, level=3).sched_phase(phase=phase, start=100, end=200).build()
     decoded = sc._decode_perf_data(document)
     assert decoded["scheduler_records"][0][0]["phase"] == phase

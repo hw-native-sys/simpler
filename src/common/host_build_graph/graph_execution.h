@@ -188,8 +188,8 @@ static_assert(
 // keep each payload and its relative argument references in the same allocation.
 //
 // The two regions after them are this execution's own copy of the Definition's fanin
-// CSR, rows then indices, filled by value at localize because the image they come from
-// is the localizing thread's launch arguments and no peer may address it. A sub-task
+// CSR, rows then indices. Topology initialization copies them because only the
+// calling thread can read the image in its launch arguments. A sub-task
 // payload still carries no fanin region of its own: its dependencies are those rows, so
 // its fanin_count stays 0 and its fanin delta unbound.
 struct GraphExecutionStorageLayout {
@@ -252,8 +252,8 @@ inline bool graph_execution_storage_bytes(
 // after its owner returned. `graph_image_view.h` holds the view and its decoders.
 struct GraphImageView;
 
-// A3 bootstrap publishes headers before M copies and validates topology.
-// Preparation owns this execution until its first task prefix is published.
+// On A2/A3, M initializes and publishes the shell, then copies and validates
+// its topology before publishing the first prepared task prefix.
 GraphExecution *graph_execution_initialize_shell(
     ChipTaskSlotState &outer_slot, const GraphImageView &image,
     GraphArgumentStorage argument_storage = GraphArgumentStorage::SCALARS
