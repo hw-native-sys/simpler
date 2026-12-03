@@ -1584,7 +1584,7 @@ void DeviceRunnerBase::get_graph_staging(uint32_t pipeline_slot, void **addr, si
 
 int DeviceRunnerBase::acquire_scheduler_state_storage(
     uint32_t pipeline_slot, size_t bytes, size_t alignment, void **device_out, void **host_out,
-    SchedulerStorageKind kind
+    SchedulerStorageKind kind, std::shared_ptr<void> *sample_owner
 ) {
     if (device_out != nullptr) *device_out = nullptr;
     if (host_out != nullptr) *host_out = nullptr;
@@ -1597,15 +1597,20 @@ int DeviceRunnerBase::acquire_scheduler_state_storage(
         return -1;
     }
 
+    const bool own_sample = sample_owner != nullptr;
+    if (own_sample) {
+        std::unique_lock<std::mutex> lock(calendar_feedback_mutex_, std::try_to_lock);
+        if (!lock || !can_start_calendar_feedback_locked()) return -1;
+    }
     std::lock_guard<std::mutex> storage_lock(prepared_storage_mutex_);
     auto &slot = scheduler_state_storage_[pipeline_slot];
     auto &bind = kind == SchedulerStorageKind::Profiling ? slot.profiling : slot.execution;
     void *host = nullptr;
     if (device_out == nullptr || host_out == nullptr || bind.host.acquire(bytes, alignment, &host) != 0) return -1;
     std::shared_ptr<RetainedSchedulerStorage> reported_storage;
-    auto &storage = kind == SchedulerStorageKind::Profiling ? reported_storage : shared_scheduler_state_;
-    if (kind == SchedulerStorageKind::Profiling)
-        retired_prepared_schedulers_.reserve(retired_prepared_schedulers_.size() + 1);
+    const bool private_generation = own_sample || kind == SchedulerStorageKind::Profiling;
+    auto &storage = private_generation ? reported_storage : shared_scheduler_state_;
+    if (private_generation) retired_prepared_schedulers_.reserve(retired_prepared_schedulers_.size() + 1);
     const RetainedSchedulerStorage::Status status = PreparedRunResources::acquire_scheduler(
         storage, retired_prepared_schedulers_, bytes, alignment,
         [this](size_t raw_bytes) -> void * {
@@ -1621,7 +1626,8 @@ int DeviceRunnerBase::acquire_scheduler_state_storage(
         device_out
     );
     if (status == RetainedSchedulerStorage::Status::Ok) {
-        if (kind == SchedulerStorageKind::Profiling) retired_prepared_schedulers_.push_back(storage);
+        if (private_generation) retired_prepared_schedulers_.push_back(storage);
+        if (own_sample) *sample_owner = storage;
         bind.device = storage;
         *host_out = host;
         // A failed free leaves the superseded block tracked until teardown.
@@ -1636,6 +1642,42 @@ int DeviceRunnerBase::acquire_scheduler_state_storage(
         alignment, static_cast<uint32_t>(status)
     );
     return -1;
+}
+
+bool DeviceRunnerBase::can_start_calendar_feedback_locked() const {
+    return can_accept_run() && (!calendar_feedback_.valid() ||
+                                calendar_feedback_.wait_for(std::chrono::seconds(0)) == std::future_status::ready);
+}
+
+// One optional training job per runner. A second cold key can retry on its next miss.
+void DeviceRunnerBase::submit_calendar_feedback(std::function<void()> feedback) {
+    std::unique_lock<std::mutex> lock(calendar_feedback_mutex_, std::try_to_lock);
+    if (!lock || !can_start_calendar_feedback_locked()) return;
+    aclrtContext context = nullptr;
+    const int rc = aclrtGetCurrentContext(&context);
+    if (rc != ACL_SUCCESS || context == nullptr) {
+        LOG_WARN("A5 calendar: could not get feedback context: %d", rc);
+        return;
+    }
+    calendar_feedback_ = std::async(std::launch::async, [context, feedback = std::move(feedback)]() mutable {
+        // Drop the sample storage as soon as the job ends, even if no further cold call observes the future.
+        auto work = std::move(feedback);
+        const int rc = aclrtSetCurrentContext(context);
+        if (rc != ACL_SUCCESS) {
+            LOG_WARN("A5 calendar: could not enter feedback context: %d", rc);
+            return;
+        }
+        try {
+            work();
+        } catch (const std::exception &error) {
+            LOG_WARN("A5 calendar: feedback failed: %s", error.what());
+        }
+    });
+}
+
+void DeviceRunnerBase::drain_calendar_feedback() {
+    std::lock_guard<std::mutex> lock(calendar_feedback_mutex_);
+    if (calendar_feedback_.valid()) calendar_feedback_.wait();
 }
 
 int DeviceRunnerBase::release_scheduler_state_storage() {
@@ -2245,6 +2287,9 @@ int DeviceRunnerBase::finalize() {
     if (device_id_ == -1) return finalize_unbound();
     const int rc = validate_current_context();
     if (rc != 0) return rc;
+    // A feedback job borrows the framework context. Join before an arch teardown
+    // can abandon a poisoned context or release its storage. Poll never joins.
+    drain_calendar_feedback();
     return finalize_impl();
 }
 

@@ -279,7 +279,21 @@ issue are shown as DAG references. L3/L4 records additional Scalar functions.
 
 Chip Swimlane covers actual execution, including Graph instances that do not
 contribute any online PGO samples. Online PGO uses its separate start, end,
-defer register and defer completion timing slots. The AICore Scheduler track
+defer register and defer completion timing slots. On A5, eager Kernel calls
+can train a calendar with all diagnostics disabled. On a cache miss, the
+final AICPU callback confirms the run epoch in the calendar's sample storage
+after all callbacks succeed. For an unprofiled eager Kernel, a background job
+reads the epoch and timing rows from that run's retained scheduler storage and
+trains the plan. Calls submitted while training is pending can use the initial
+plan. Later calls hit the stored plan. The runner reserves ordinary execution
+storage before attempting a private sample. If the feedback job is busy or the
+private allocation fails, the call uses the reserved storage and a later call
+can train the same key. Diagnostic eager calls train synchronously in ordinary
+storage. Caller-owned capture nodes reuse execution storage and can use an
+already trained plan. After a device fault, polling reports the
+fault while the sample retains its storage. Runner teardown waits for the
+reader before resetting its context.
+The AICore Scheduler track
 at L3/L4 explains scalar scheduling work. The Worker View carries kernel
 execution. Check capture status for bounded-buffer drops before attributing
 missing events to the scheduler. Measure inflation as the L2 mean AICore wall

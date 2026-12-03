@@ -138,8 +138,8 @@ int publish_run_image_impl(Runtime *runtime, const HostApi *api);
 int copy_in_run_inputs_impl(const Runtime *runtime, const HostApi *api);
 int copy_back_run_outputs_impl(const Runtime *runtime, const HostApi *api, int execution_rc, int launched);
 int release_run_bindings_impl(Runtime *runtime, const HostApi *api);
-bool runtime_has_completion_feedback_impl(const Runtime *runtime) __attribute__((weak));
-void runtime_collect_completion_feedback_impl(const Runtime *runtime, const HostApi *api) __attribute__((weak));
+const std::function<void(const HostApi &)> *runtime_completion_feedback_impl(const Runtime *runtime)
+    __attribute__((weak));
 /**
  * Whether this runtime has a producer that reads a task's arguments at that
  * task's own boundaries.
@@ -1385,16 +1385,16 @@ int simpler_launch_run(DeviceContextHandle ctx, RuntimeHandle runtime) {
 
 static void collect_completion_feedback(SimNativeRunContext *state) {
     if (!state->physical_complete || state->completion_rc != 0 || state->completion_feedback_attempted ||
-        state->runtime == nullptr || runtime_has_completion_feedback_impl == nullptr ||
-        runtime_collect_completion_feedback_impl == nullptr ||
-        !runtime_has_completion_feedback_impl(state->runtime.get()))
+        state->runtime == nullptr || runtime_completion_feedback_impl == nullptr)
         return;
+    const auto *feedback = runtime_completion_feedback_impl(state->runtime.get());
+    if (feedback == nullptr) return;
     state->completion_feedback_attempted = true;
     const auto slot = state->descriptor.pipeline_slot;
     const auto epoch = state->descriptor.run_epoch;
     try {
         if (state->runner->device_run_terminal(slot, epoch).state == DeviceRunTerminalState::Succeeded)
-            runtime_collect_completion_feedback_impl(state->runtime.get(), &state->host_api);
+            (*feedback)(state->host_api);
     } catch (...) {
         LOG_WARN("Completion feedback could not be collected (%s)", state->trace_attrs);
     }

@@ -170,6 +170,16 @@ int rtKernelLaunchWithHandleV2(void *, uint64_t, uint32_t, rtArgsEx_t *, void *,
 }
 const char *aclGetRecentErrMsg() { return "native admission CPU transport"; }
 int aclFinalize() { return 0; }
+static int default_context;
+static thread_local aclrtContext current_context = &default_context;
+int aclrtGetCurrentContext(aclrtContext *out) {
+    *out = current_context;
+    return 0;
+}
+int aclrtSetCurrentContext(aclrtContext context) {
+    current_context = context;
+    return 0;
+}
 int aclrtGetMemInfo(int, size_t *free, size_t *total) {
     *free = *total = 1ULL << 30;
     return 0;
@@ -304,9 +314,7 @@ KernelContextOps make_onboard_kernel_context_ops() {
             return 0;
         },
         [](void *, void **context) noexcept {
-            static int token;
-            *context = &token;
-            return 0;
+            return aclrtGetCurrentContext(context);
         },
         [](void *, void **stream) noexcept {
             return rtStreamCreate(stream, 0);

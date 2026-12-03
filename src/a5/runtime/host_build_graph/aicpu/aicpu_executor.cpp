@@ -447,7 +447,15 @@ int32_t AicpuExecutor::snapshot_run_terminal(Runtime *runtime, bool cores_retire
     // participant error whatever the audited-path answer is, which is why the
     // read stays and only the verdict is withheld.
     const bool normal_path = cores_retired && normal_path_claims_.load(std::memory_order_acquire) == aicpu_thread_num_;
-    terminal_publisher_.take(run_terminal_select(normal_path, header_status, terminal_), nullptr, 0);
+    const auto selection = run_terminal_select(normal_path, header_status, terminal_);
+    if (selection.verdict == DeviceRunVerdict::Ok) {
+        auto *control = simpler::percounter::percounter_control(runtime);
+        if (control != nullptr && control->calendar_sample_epoch != 0 &&
+            control->calendar_sample_epoch == get_platform_run_result_epoch()) {
+            aicpu_request_success_epoch(&control->calendar_sample_completed_epoch);
+        }
+    }
+    terminal_publisher_.take(selection, nullptr, 0);
     return header_status;
 }
 

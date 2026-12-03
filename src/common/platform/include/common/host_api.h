@@ -35,6 +35,7 @@ struct RegionBanks {
 };
 
 enum class SchedulerStorageKind { Execution, Profiling };
+enum class CalendarFeedbackMode { Synchronous, Background, Disabled };
 
 using HostCalendarCacheFactory = std::shared_ptr<void> (*)();
 
@@ -314,6 +315,10 @@ struct HostApiOps {
     std::shared_ptr<void> (*acquire_callable_calendar_cache)(
         void *runner_ctx, int32_t callable_id, HostCalendarCacheFactory factory
     ) = nullptr;
+    // A cold eager sample needs its own device generation through background readback.
+    int (*acquire_calendar_sample_storage)(
+        void *, uint32_t, size_t, size_t, void **, void **, std::shared_ptr<void> *
+    ) = nullptr;
 };
 
 /**
@@ -329,6 +334,7 @@ public:
     );
 
     bool launch_owns_execution_image() const { return ops_->launch_owns_execution_image; }
+    CalendarFeedbackMode calendar_feedback_mode() const { return calendar_feedback_mode_; }
     bool can_split_staging() const { return acquire_split_staging_ != nullptr; }
 
     // This preparation owns the input until the execution proof or cancellation.
@@ -365,7 +371,8 @@ public:
     // prewarm callers without a run retain the runner-query fallback.
     HostApi(
         void *runner_ctx, uint32_t pipeline_slot, RegionBanks banks, uint64_t run_epoch, const HostApiOps *ops,
-        std::optional<DiagnosticConfig> diagnostics = std::nullopt, AcquireSplitStaging split_staging = nullptr
+        std::optional<DiagnosticConfig> diagnostics = std::nullopt, AcquireSplitStaging split_staging = nullptr,
+        CalendarFeedbackMode feedback_mode = CalendarFeedbackMode::Synchronous
     ) noexcept :
         runner_ctx_(runner_ctx),
         pipeline_slot_(pipeline_slot),
@@ -373,7 +380,8 @@ public:
         run_epoch_(run_epoch),
         ops_(ops),
         diagnostics_(diagnostics),
-        acquire_split_staging_(split_staging) {}
+        acquire_split_staging_(split_staging),
+        calendar_feedback_mode_(feedback_mode) {}
 
     // Compatibility constructor for callers whose regions share one bank.
     HostApi(
@@ -459,6 +467,14 @@ public:
         }
         return ops_->acquire_scheduler_state_storage(
             runner_ctx_, pipeline_slot_, bytes, alignment, device_out, host_out, kind
+        );
+    }
+    int acquire_calendar_sample_storage(
+        size_t bytes, size_t alignment, void **device, void **host, std::shared_ptr<void> &owner
+    ) const {
+        if (ops_->acquire_calendar_sample_storage == nullptr) return -1;
+        return ops_->acquire_calendar_sample_storage(
+            runner_ctx_, pipeline_slot_, bytes, alignment, device, host, &owner
         );
     }
     std::shared_ptr<void> get_orchestration_scratch() const {
@@ -663,4 +679,5 @@ private:
     const HostApiOps *ops_{nullptr};
     std::optional<DiagnosticConfig> diagnostics_;
     AcquireSplitStaging acquire_split_staging_;
+    CalendarFeedbackMode calendar_feedback_mode_;
 };

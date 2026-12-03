@@ -3637,6 +3637,41 @@ TEST_F(NativeAdmissionTest, EscapingDrainExceptionStopsAdmissionAndPreservesReso
     }
 }
 
+TEST_F(NativeAdmissionTest, L0RetirementFaultReturnsWhilePredecessorFeedbackIsHeld) {
+    std::promise<void> entered;
+    std::promise<void> release;
+    class FaultRunner : public FencedCompletionRunner {
+    public:
+        int retire_completed_execution(ActiveExecution &active) override {
+            const int rc = FencedCompletionRunner::retire_completed_execution(active);
+            if (rc != SIMPLER_NATIVE_RUN_POLL_COMPLETE || !active.prepared->config.enable_core_swimlane) return rc;
+            mark_device_unusable(SIMPLER_RUNTIME_ERR_CORE_SWIMLANE_INITIALIZATION);
+            stop_shared_collectors_for_device_failure();
+            return SIMPLER_RUNTIME_ERR_CORE_SWIMLANE_INITIALIZATION;
+        }
+    } runner;
+    Attempt successor(runner, 0, 20);
+    successor.config.enable_core_swimlane = true;
+    ASSERT_EQ(successor.prepare(), 0);
+    ASSERT_EQ(simpler_launch_run(&runner, successor.storage), 0);
+    auto gate = release.get_future().share();
+    runner.submit_calendar_feedback([&entered, gate] {
+        entered.set_value();
+        gate.wait();
+    });
+    auto started = entered.get_future().wait_for(std::chrono::seconds(3));
+    if (started != std::future_status::ready) release.set_value();
+    ASSERT_EQ(started, std::future_status::ready);
+    auto poll = std::async(std::launch::async, [&] {
+        return simpler_poll_run(&runner, successor.storage);
+    });
+    const auto status = poll.wait_for(std::chrono::seconds(3));
+    release.set_value();
+    EXPECT_EQ(status, std::future_status::ready);
+    EXPECT_EQ(poll.get(), SIMPLER_RUNTIME_ERR_CORE_SWIMLANE_INITIALIZATION);
+    EXPECT_FALSE(runner.accepts_new_run());
+}
+
 TEST_F(NativeAdmissionTest, L0SetupFailureIsDeliveredAfterBusinessOutputAndPreservesGraphErrors) {
     FencedCompletionRunner runner;
     runner.use_inout_argument();

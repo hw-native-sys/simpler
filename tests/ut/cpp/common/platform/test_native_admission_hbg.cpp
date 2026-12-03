@@ -983,6 +983,32 @@ TEST_F(NativeAdmissionTest, CapturePreparationAcquiresHeapAndSchedulerStorage) {
     ASSERT_EQ(simpler_finalize_run(&runner, attempt.storage), 0);
 }
 
+TEST_F(NativeAdmissionTest, TwoColdCallerNodesRetainOneSchedulerAddress) {
+    if (std::strcmp(get_platform(), "a5sim") != 0) GTEST_SKIP() << "A5 calendar scheduler";
+    HbgImageCaptureRunner runner;
+    ASSERT_EQ(runner.initialize_kernel(), 0);
+    Attempt first(runner, 0, 7004, 16);
+    Attempt second(runner, 1, 7005, 32);
+    int stream;
+    uint64_t scheduler_address = 0;
+    for (auto *node : {&first, &second}) {
+        node->caller_owned = true;
+        node->args.tensor(0).address_space = AddressSpace::DEVICE;
+        node->args.tensor(0).transfer = TensorTransfer::NONE;
+        ASSERT_EQ(node->prepare(), 0);
+        const auto &state = *static_cast<NativeRunContext<DeviceRunnerBase> *>(node->storage);
+        EXPECT_EQ(state.host_api.calendar_feedback_mode(), CalendarFeedbackMode::Disabled);
+        const auto &rt = *state.runtime;
+        ASSERT_NE(rt.dev.scheduler_bootstrap.worker_context_base, 0u);
+        if (node == &first) scheduler_address = rt.dev.scheduler_bootstrap.worker_context_base;
+        EXPECT_EQ(rt.dev.scheduler_bootstrap.worker_context_base, scheduler_address);
+        EXPECT_FALSE(rt.prepared_publication()->on_execution_complete);
+        ASSERT_EQ(simpler_submit_run_on_stream(&runner, node->storage, &stream), 0);
+    }
+    EXPECT_EQ(simpler_finalize_run(&runner, second.storage), 0);
+    EXPECT_EQ(simpler_finalize_run(&runner, first.storage), 0);
+}
+
 TEST_F(NativeAdmissionTest, RetainedCaptureHeapSurvivesEagerPrepareTrimAndFailedRelease) {
     HbgImageCaptureRunner runner;
     ASSERT_EQ(runner.initialize_kernel(), 0);

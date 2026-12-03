@@ -96,17 +96,23 @@ def _compile(runtime, platform="a2a3"):
     return compile_chip_callable_spec(spec, platform, runtime, f"framework-kernel-{platform}-{runtime}")
 
 
+def _frame_args(buffers, shape):
+    from simpler.task_interface import DataType, TaskArgs, Tensor, TensorArgType  # noqa: PLC0415
+
+    args = TaskArgs()
+    for buffer, direction in zip(buffers, (TensorArgType.INPUT, TensorArgType.INPUT, TensorArgType.OUTPUT_EXISTING)):
+        args.add_tensor(Tensor(buffer, shapes=shape, dtype=DataType.FLOAT32), direction)
+    return args
+
+
 def _prepare_frames(torch, worker, handle, stream, raw_stream, calls):
     from simpler.buffer import Buffer  # noqa: PLC0415
-    from simpler.task_interface import DataType, TaskArgs, Tensor, TensorArgType  # noqa: PLC0415
 
     frames, weak_tensors = [], []
     for index in range(calls):
         tensors = tuple(torch.empty(SHAPE, device="npu") for _ in range(3))
-        args, buffers = TaskArgs(), []
-        for tensor, direction in zip(
-            tensors, (TensorArgType.INPUT, TensorArgType.INPUT, TensorArgType.OUTPUT_EXISTING)
-        ):
+        buffers = []
+        for tensor in tensors:
             tensor.record_stream(stream)
             buffer = Buffer.wrap(
                 address=tensor.data_ptr(),
@@ -114,14 +120,13 @@ def _prepare_frames(torch, worker, handle, stream, raw_stream, calls):
                 location=worker.device_location,
             )
             buffers.append(buffer)
-            args.add_tensor(Tensor(buffer, shapes=SHAPE, dtype=DataType.FLOAT32), direction)
             weak_tensors.append(weakref.ref(tensor))
         result = torch.empty(SHAPE, device="npu")
         result.record_stream(stream)
         frames.append(
             {
                 "index": index,
-                "args": args,
+                "args": _frame_args(buffers, SHAPE),
                 "buffers": buffers,
                 "tensors": tensors,
                 "stream": stream,

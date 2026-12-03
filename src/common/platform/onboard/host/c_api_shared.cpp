@@ -176,8 +176,8 @@ int copy_in_run_inputs_impl(const Runtime *runtime, const HostApi *api);
  * that a failing prepare does not have to mutate what it was about to publish.
  */
 int copy_back_run_outputs_impl(const Runtime *runtime, const HostApi *api, int execution_rc, int launched);
-bool runtime_has_completion_feedback_impl(const Runtime *runtime) __attribute__((weak));
-void runtime_collect_completion_feedback_impl(const Runtime *runtime, const HostApi *api) __attribute__((weak));
+const std::function<void(const HostApi &)> *runtime_completion_feedback_impl(const Runtime *runtime)
+    __attribute__((weak));
 /**
  * End the tensor bindings the bind recorded, releasing each the way its
  * provenance requires.
@@ -386,6 +386,21 @@ static int acquire_scheduler_state_storage(
     try {
         return static_cast<DeviceRunnerBase *>(runner_ctx)
             ->acquire_scheduler_state_storage(pipeline_slot, bytes, alignment, device_out, host_out, kind);
+    } catch (...) {
+        return -1;
+    }
+}
+
+static int acquire_calendar_sample_storage(
+    void *runner_ctx, uint32_t slot, size_t bytes, size_t alignment, void **device, void **host,
+    std::shared_ptr<void> *owner
+) {
+    if (runner_ctx == nullptr) return -1;
+    try {
+        return static_cast<DeviceRunnerBase *>(runner_ctx)
+            ->acquire_scheduler_state_storage(
+                slot, bytes, alignment, device, host, SchedulerStorageKind::Execution, owner
+            );
     } catch (...) {
         return -1;
     }
@@ -739,6 +754,7 @@ static const HostApiOps g_host_api_ops = {
     .launch_owns_execution_image = true,
     .stage_owned_references = stage_owned_references,
     .acquire_callable_calendar_cache = acquire_callable_calendar_cache,
+    .acquire_calendar_sample_storage = acquire_calendar_sample_storage,
 };
 
 /* ===========================================================================
@@ -2027,9 +2043,13 @@ static int prepare_native_run(
                                                     runner->workspace_enabled() && !config->diagnostics_any() ?
                                                 runtime_retained_host_staging_bytes_impl :
                                                 nullptr;
+        auto feedback_mode = CalendarFeedbackMode::Synchronous;
+        if (independent_preparation) feedback_mode = CalendarFeedbackMode::Disabled;
+        else if (runner->execution_mode_latch().is_kernel() && !config->diagnostics_any())
+            feedback_mode = CalendarFeedbackMode::Background;
         state = new (runtime) OnboardNativeRunContext(
             runner, *config, trace_hid, resolved, &g_host_api_ops, region_banks,
-            retained_staging_bytes != nullptr ? acquire_split_staging : nullptr
+            retained_staging_bytes != nullptr ? acquire_split_staging : nullptr, feedback_mode
         );
         state->caller_prepared = independent_preparation;
         state->framework_transfer_eligible = args != nullptr && runner->execution_mode_latch().is_kernel() &&
@@ -2652,16 +2672,26 @@ static int launch_prepared_run(OnboardNativeRunContext *state, const NativeRunJo
 
 static void collect_completion_feedback(OnboardNativeRunContext *state) {
     if (state->completion_feedback_attempted || state->runtime == nullptr ||
-        runtime_has_completion_feedback_impl == nullptr || runtime_collect_completion_feedback_impl == nullptr ||
-        !runtime_has_completion_feedback_impl(state->runtime.get()))
+        runtime_completion_feedback_impl == nullptr)
         return;
+    const auto *feedback = runtime_completion_feedback_impl(state->runtime.get());
+    if (feedback == nullptr) return;
     state->completion_feedback_attempted = true;
     const auto slot = state->descriptor.pipeline_slot;
     const auto epoch = state->descriptor.run_epoch;
-    if (state->runner->read_device_run_result(slot, epoch) != 0 ||
-        state->runner->device_run_terminal(slot, epoch).state != DeviceRunTerminalState::Succeeded)
+    if (state->host_api.calendar_feedback_mode() == CalendarFeedbackMode::Background) {
+        try {
+            state->runner->submit_calendar_feedback([work = *feedback, api = state->host_api] {
+                work(api);
+            });
+        } catch (const std::exception &error) {
+            LOG_WARN("A5 calendar: could not schedule feedback: %s", error.what());
+        }
         return;
-    runtime_collect_completion_feedback_impl(state->runtime.get(), &state->host_api);
+    }
+    if (state->runner->read_device_run_result(slot, epoch) == 0 &&
+        state->runner->device_run_terminal(slot, epoch).state == DeviceRunTerminalState::Succeeded)
+        (*feedback)(state->host_api);
 }
 
 static int retire_completed_native_run(OnboardNativeRunContext *state, bool after_blocking_wait = false) {
