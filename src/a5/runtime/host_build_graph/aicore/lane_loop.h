@@ -44,8 +44,6 @@ namespace {
 
 typedef void (*PercounterKernelFunc)(__gm__ int64_t *);
 
-/** How often a spinning lane looks at the lifecycle notification and the error word. */
-inline constexpr uint32_t PERCOUNTER_SPIN_CHECK_INTERVAL = 64;
 // The lifecycle word is shared by all lanes, including ones idle for the entire graph.
 inline constexpr uint64_t PERCOUNTER_EXIT_POLL_CYCLES = 16 * (PLATFORM_PROF_SYS_CNT_FREQ / 1000000);  // 16 us
 
@@ -69,7 +67,6 @@ struct LaneConfig {
     mutable const __gm__ CalendarPeerEndpoint *peer_endpoints{nullptr};
     mutable bool peer_dmb_source_in_use{false};
     __gm__ volatile uint32_t *lifecycle_notify;
-    mutable uint64_t last_exit_poll{0};
     __gm__ PercounterControl *control;
     bool args_dump_enabled{false};
     uint64_t pmu_reg_base{0};
@@ -184,19 +181,11 @@ percounter_fail(const LaneConfig &cfg, SchedulerGraphResult result, int64_t task
         percounter_gm_store(cfg.control->lane_error_claim, uint64_t{2});
 }
 
-inline __aicore__ bool percounter_exit_signalled(const LaneConfig &cfg, uint64_t now) {
-    if (now - cfg.last_exit_poll < PERCOUNTER_EXIT_POLL_CYCLES) return false;
-    cfg.last_exit_poll = now;
+inline __aicore__ bool percounter_exit_signalled(const LaneConfig &cfg, uint64_t &last_poll) {
+    const uint64_t now = get_sys_cnt_aicore();
+    if (now - last_poll < PERCOUNTER_EXIT_POLL_CYCLES) return false;
+    last_poll = now;
     return (percounter_soc_sram_read(*cfg.lifecycle_notify) & AICORE_LIFECYCLE_EXIT_BIT) != 0;
-}
-
-inline __aicore__ bool percounter_exit_signalled(const LaneConfig &cfg) {
-    return percounter_exit_signalled(cfg, get_sys_cnt_aicore());
-}
-
-/** True when the lane should stop: EXIT is signalled or some lane has failed. */
-inline __aicore__ bool percounter_should_stop(const LaneConfig &cfg, bool check_exit = true) {
-    return percounter_gm_read(cfg.control->lane_error) != 0 || (check_exit && percounter_exit_signalled(cfg));
 }
 
 inline __aicore__ __gm__ pto2::resident::AsyncGroupData *percounter_init_async_record(
@@ -437,7 +426,6 @@ inline __aicore__ AicoreWorkWindow run_percounter_lane(
 
     LaneConfig cfg{};
     cfg.lifecycle_notify = lifecycle_notify;
-    cfg.last_exit_poll = get_sys_cnt_aicore();
     PercounterScalarTrace scalar{};
     PercounterScalarBinding scalar_binding;
     uint32_t task_count = 0;

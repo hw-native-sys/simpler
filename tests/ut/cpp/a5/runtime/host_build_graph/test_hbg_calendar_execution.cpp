@@ -391,15 +391,15 @@ TEST_F(CalendarDeferTest, GraphPhaseWaitProtectsReusedPackedOutput) {
     std::memcpy(calendar, image.bytes.data(), bytes);
     const auto execute_next = [&] {
         return percounter_calendar_execute_range(
-            producer, static_cast<const uint8_t *>(calendar), bytes, next_range, 0, 1, 1, 0
+            producer, static_cast<const uint8_t *>(calendar), bytes, next_range, 0, 1, 0
         );
     };
 
-    // Stop at an unsatisfied range wait. Ready rows can run until their next checkpoint.
-    tables.control.lane_error = static_cast<uint64_t>(SchedulerGraphResult::TIMEOUT);
+    // Interrupt the simulated wait while the first Graph still owns the output.
+    lifecycle = AICORE_LIFECYCLE_EXIT_BIT;
     EXPECT_FALSE(execute_next());
     EXPECT_EQ(packed_output, 17);
-    tables.control.lane_error = 0;
+    lifecycle = 0;
 
     // The external signal releases the only remaining sink in the first Graph.
     signal = 1;
@@ -466,15 +466,13 @@ TEST_F(CalendarDeferTest, PeerWaitSeparatesExitCancellationFromInvalidMetadata) 
     range.row_count = 1;
     range.binding_offset = offsetof(Program, dispatch);
     const auto run = [&] {
-        // Offset 1 leaves EXIT detection to the pending input wait.
         return percounter_calendar_execute_range(
-            producer, reinterpret_cast<const uint8_t *>(&program), sizeof(program), range, 0, 1, 0, 0
+            producer, reinterpret_cast<const uint8_t *>(&program), sizeof(program), range, 0, 0, 0
         );
     };
 
     lifecycle = AICORE_LIFECYCLE_EXIT_BIT;
     EXPECT_FALSE(run());
-    EXPECT_GT(producer.last_exit_poll, 0U);
     EXPECT_EQ(control.lane_error, 0U);
 
     endpoint.input_count = 1;
@@ -483,10 +481,10 @@ TEST_F(CalendarDeferTest, PeerWaitSeparatesExitCancellationFromInvalidMetadata) 
     EXPECT_EQ(control.lane_error_task, program.peer.execution.task_id + 1U);
 }
 
-TEST_F(CalendarDeferTest, WaitDetectsExitWhenAnInputBecomesReadyBetweenPolls) {
-    producer.last_exit_poll = 0;
+TEST_F(CalendarDeferTest, WaitAcceptsAnInputThatBecomesReadyBeforeTheNextExitPoll) {
     bool waiting = false;
-    EXPECT_FALSE(percounter_calendar_wait(producer, [&] {
+    control.lane_error = static_cast<uint64_t>(SchedulerGraphResult::TIMEOUT);
+    EXPECT_TRUE(percounter_calendar_wait(producer, [&] {
         if (!waiting) {
             waiting = true;
             return false;
@@ -494,7 +492,29 @@ TEST_F(CalendarDeferTest, WaitDetectsExitWhenAnInputBecomesReadyBetweenPolls) {
         lifecycle = AICORE_LIFECYCLE_EXIT_BIT;
         return true;
     }));
-    EXPECT_EQ(control.lane_error, 0U);
+    EXPECT_EQ(control.lane_error, static_cast<uint64_t>(SchedulerGraphResult::TIMEOUT));
+}
+
+TEST_F(CalendarDeferTest, RunWideExitAbandonsDeferredCompletionWithoutPublishingCredits) {
+    seal(sample);
+    const auto address = reinterpret_cast<uint64_t>(&done);
+    uint64_t cursor = 0;
+    ASSERT_EQ(
+        percounter_calendar_poll_completion(producer, address | CALENDAR_WAIT_DEFER, wait.target, &cursor),
+        CompletionPollState::PENDING
+    );
+    const uint64_t owner = percounter_gm_read(groups[0].calendar_defer_owner);
+    ASSERT_NE(owner, 0U);
+    LaneConfig peer = producer;
+    peer.cluster_lane = 1;
+
+    lifecycle = AICORE_LIFECYCLE_EXIT_BIT;
+    EXPECT_FALSE(percounter_calendar_wait_list(producer, &wait, 1));
+    EXPECT_FALSE(percounter_calendar_wait_list(peer, &wait, 1));
+    EXPECT_EQ(percounter_gm_read(groups[0].calendar_defer_owner), owner);
+    EXPECT_EQ(control.async_settled, 0U);
+    EXPECT_EQ(done, defer_bit);
+    EXPECT_EQ(shell_done, 0U);
 }
 
 TEST_F(CalendarDeferTest, RejectsInvalidCallableBeforeCheckingItsInputWait) {
@@ -520,17 +540,17 @@ TEST_F(CalendarDeferTest, RejectsInvalidCallableBeforeCheckingItsInputWait) {
     producer.bind_ssbuf(&cluster);
 
     EXPECT_FALSE(percounter_calendar_execute_range(
-        producer, reinterpret_cast<const uint8_t *>(&program), sizeof(program), range, 0, 0, 0, 0
+        producer, reinterpret_cast<const uint8_t *>(&program), sizeof(program), range, 0, 0, 0
     ));
     EXPECT_EQ(control.lane_error, static_cast<uint64_t>(SchedulerGraphResult::INVALID_CALLABLE));
     EXPECT_EQ(control.lane_error_task, 8U);
     EXPECT_EQ(done, 0U);
 }
 
-TEST_F(CalendarDeferTest, PrefailedLaneRunsReadyRowsUntilItsNextCheckpoint) {
+TEST_F(CalendarDeferTest, ReadyRowsCompleteWithoutSamplingExitOrPeerErrors) {
     struct Program {
         CalendarRangeHeader header;
-        CalendarExecutionRow rows[PERCOUNTER_SPIN_CHECK_INTERVAL + 1];
+        CalendarExecutionRow rows[65];
         CalendarDispatch dispatch;
         CalendarExecutionExtra extra;
     } program{};
@@ -550,15 +570,16 @@ TEST_F(CalendarDeferTest, PrefailedLaneRunsReadyRowsUntilItsNextCheckpoint) {
     PercounterSsbufRegion cluster{};
     producer.bind_ssbuf(&cluster);
     control.lane_error = static_cast<uint64_t>(SchedulerGraphResult::TIMEOUT);
+    lifecycle = AICORE_LIFECYCLE_EXIT_BIT;
 
-    EXPECT_FALSE(percounter_calendar_execute_range(
-        producer, reinterpret_cast<const uint8_t *>(&program), sizeof(program), range, 0, 0, 0, 0
+    EXPECT_TRUE(percounter_calendar_execute_range(
+        producer, reinterpret_cast<const uint8_t *>(&program), sizeof(program), range, 0, 0, 0
     ));
-    EXPECT_EQ(done, PERCOUNTER_SPIN_CHECK_INTERVAL);
+    EXPECT_EQ(done, std::size(program.rows));
     EXPECT_EQ(control.lane_error, static_cast<uint64_t>(SchedulerGraphResult::TIMEOUT));
 }
 
-TEST_F(CalendarDeferTest, ExitDuringOrdinaryKernelStopsAtTheNextRowCheckpoint) {
+TEST_F(CalendarDeferTest, ExitDuringOrdinaryKernelAllowsReadyRowsToPublishTiming) {
     struct Program {
         CalendarRangeHeader header;
         CalendarExecutionRow rows[2];
@@ -567,10 +588,8 @@ TEST_F(CalendarDeferTest, ExitDuringOrdinaryKernelStopsAtTheNextRowCheckpoint) {
     } program{};
     DispatchPayload arguments{};
     arguments.args[0] = reinterpret_cast<int64_t>(&lifecycle);
-    arguments.args[1] = reinterpret_cast<int64_t>(&producer.last_exit_poll);
     const PercounterKernelFunc kernel = [](int64_t *args) {
         *reinterpret_cast<uint32_t *>(args[0]) = AICORE_LIFECYCLE_EXIT_BIT;
-        *reinterpret_cast<uint64_t *>(args[1]) = 0;
     };
     program.rows[0].block_count = 1;
     program.rows[1] = program.rows[0];
@@ -593,20 +612,19 @@ TEST_F(CalendarDeferTest, ExitDuringOrdinaryKernelStopsAtTheNextRowCheckpoint) {
     producer.profile_task_count = &count;
     producer.task_records = records.data();
 
-    EXPECT_FALSE(percounter_calendar_execute_range(
-        producer, reinterpret_cast<const uint8_t *>(&program), sizeof(program), range, 0,
-        PERCOUNTER_SPIN_CHECK_INTERVAL - 1, 0, 0
+    EXPECT_TRUE(percounter_calendar_execute_range(
+        producer, reinterpret_cast<const uint8_t *>(&program), sizeof(program), range, 0, 0, 0
     ));
     EXPECT_EQ(lifecycle, AICORE_LIFECYCLE_EXIT_BIT);
     EXPECT_EQ(control.lane_error, 0U);
-    EXPECT_EQ(done, 1U);
-    ASSERT_EQ(count, 1U);
-    EXPECT_EQ(records[0].start, producer.work_window.start_cycle);
-    EXPECT_EQ(records[0].finish, producer.work_window.end_cycle);
-    EXPECT_GT(records[0].finish, records[0].start);
+    EXPECT_EQ(done, 2U);
+    ASSERT_EQ(count, 2U);
+    EXPECT_EQ(records.front().start, producer.work_window.start_cycle);
+    EXPECT_EQ(records.back().finish, producer.work_window.end_cycle);
+    EXPECT_GT(records.back().finish, records.front().start);
 }
 
-TEST_F(CalendarDeferTest, ExitDuringPmuCollectionSuppressesTaskAndShellCredits) {
+TEST_F(CalendarDeferTest, ExitDuringPmuCollectionAllowsTaskAndShellCredits) {
     struct Program {
         CalendarRangeHeader header;
         CalendarExecutionRow row;
@@ -620,11 +638,7 @@ TEST_F(CalendarDeferTest, ExitDuringPmuCollectionSuppressesTaskAndShellCredits) 
     producer.pmu_reg_base = reinterpret_cast<uint64_t>(pmu_regs.data());
     producer.lifecycle_notify = &program.pmu.counters[0];
     DispatchPayload arguments{};
-    arguments.args[0] = reinterpret_cast<int64_t>(&producer.last_exit_poll);
-    const PercounterKernelFunc kernel = [](int64_t *args) {
-        // A poll is due on kernel return, independently of the host clock speed.
-        *reinterpret_cast<uint64_t *>(args[0]) = 0;
-    };
+    const PercounterKernelFunc kernel = [](int64_t *) {};
     program.row.block_count = 1;
     program.row.flags = CALENDAR_EXEC_SINK;
     program.dispatch.kernel_entry = reinterpret_cast<uint64_t>(kernel);
@@ -639,14 +653,14 @@ TEST_F(CalendarDeferTest, ExitDuringPmuCollectionSuppressesTaskAndShellCredits) 
     range.pmu_offset = offsetof(Program, pmu);
     PercounterSsbufRegion cluster{};
     producer.bind_ssbuf(&cluster);
-    EXPECT_FALSE(percounter_calendar_execute_range(
-        producer, reinterpret_cast<const uint8_t *>(&program), sizeof(program), range, 0, 0, 0, 0
+    EXPECT_TRUE(percounter_calendar_execute_range(
+        producer, reinterpret_cast<const uint8_t *>(&program), sizeof(program), range, 0, 0, 0
     ));
     EXPECT_EQ(program.pmu.publication, CalendarPmuPublication::Executed);
     EXPECT_EQ(*producer.lifecycle_notify, AICORE_LIFECYCLE_EXIT_BIT);
     EXPECT_EQ(control.lane_error, 0U);
-    EXPECT_EQ(done, 0U);
-    EXPECT_EQ(shell_done, 0U);
+    EXPECT_EQ(done, 1U);
+    EXPECT_EQ(shell_done, 1U);
 }
 
 TEST_F(CalendarDeferTest, SinglePeerWaitRequiresItsBoundCompletionEvenWithAMatchingOldToken) {
@@ -678,7 +692,7 @@ TEST_F(CalendarDeferTest, SinglePeerWaitRequiresItsBoundCompletionEvenWithAMatch
     range.binding_offset = offsetof(Program, dispatch);
     const auto run = [&] {
         return percounter_calendar_execute_range(
-            producer, reinterpret_cast<const uint8_t *>(&program), sizeof(program), range, 0, 1, 0, 0
+            producer, reinterpret_cast<const uint8_t *>(&program), sizeof(program), range, 0, 0, 0
         );
     };
 
@@ -758,7 +772,6 @@ TEST_F(CalendarDeferTest, SpmdCompletionWaitKeepsLocalGateAndDmbFallback) {
     done = 0;
     write_reg(RegId::DATA_MAIN_BASE, endpoint.token_base);
     lifecycle = AICORE_LIFECYCLE_EXIT_BIT;
-    producer.last_exit_poll = 0;
     EXPECT_FALSE(percounter_wait_spmd_input<true>(producer, &wait, 1, 0, 0, local_ready));
     EXPECT_EQ(control.lane_error, 0U);
 }
@@ -804,14 +817,9 @@ TEST_F(CalendarDeferTest, SharesADeferredCompletionOnlyAfterTheOwnerHasObservedI
         range.binding_offset = offsetof(Program, binding);
         range.sequence_base = phase_base;
         return percounter_calendar_execute_range(
-            lane, reinterpret_cast<const uint8_t *>(&program), sizeof(program), range, 0, 1, 0, lane.cluster_lane
+            lane, reinterpret_cast<const uint8_t *>(&program), sizeof(program), range, 0, 0, lane.cluster_lane
         );
     };
-    percounter_gm_store(control.lane_error, uint64_t{1});
-    EXPECT_FALSE(run(follower, 1));
-    EXPECT_EQ(arguments.args[0], 0U);
-    percounter_gm_store(control.lane_error, uint64_t{0});
-
     // Only the owner may service the defer. It must be able to reach the
     // kernel even though the follower has not entered this phase.
     bool owner_ok = false;
@@ -829,7 +837,7 @@ TEST_F(CalendarDeferTest, SharesADeferredCompletionOnlyAfterTheOwnerHasObservedI
     while (percounter_ssbuf_load_field(&cluster.mix.release[1]) != token && std::chrono::steady_clock::now() < deadline)
         std::this_thread::yield();
     if (percounter_ssbuf_load_field(&cluster.mix.release[1]) != token)
-        percounter_gm_store(control.lane_error, uint64_t{1});
+        percounter_gm_store(lifecycle, AICORE_LIFECYCLE_EXIT_BIT);
     first.join();
     EXPECT_TRUE(owner_ok);
     EXPECT_EQ(done, defer_bit | 1);
@@ -879,9 +887,9 @@ TEST_F(CalendarDeferTest, SummaryFollowersCanUseTheCounterWithoutAnOwnerToken) {
     for (const auto &header : {summary, fused}) {
         // A sticky defer bit and one credit never satisfy a two-credit input gate.
         done = defer_bit | 1;
-        control.lane_error = 1;
+        lifecycle = AICORE_LIFECYCLE_EXIT_BIT;
         EXPECT_FALSE(percounter_calendar_wait_cluster_input<true>(follower, header, 1, 0));
-        control.lane_error = 0;
+        lifecycle = 0;
         done = defer_bit | 2;
         EXPECT_TRUE(percounter_calendar_wait_cluster_input<true>(follower, header, 1, 0));
         EXPECT_EQ(percounter_ssbuf_load_field(&cluster.mix.release[1]), 0U);
@@ -938,13 +946,13 @@ TEST_F(CalendarDeferTest, ASharedFusedOwnerKeepsItsOwnDeferredHelperAndRangeOrdi
         range.sequence_base = phase_base;
         range.phase_row_offset = phase_offset;
         return percounter_calendar_execute_range(
-            lane, reinterpret_cast<const uint8_t *>(&program), sizeof(program), range, 0, 1, 0, lane.cluster_lane
+            lane, reinterpret_cast<const uint8_t *>(&program), sizeof(program), range, 0, 0, lane.cluster_lane
         );
     };
-    percounter_gm_store(control.lane_error, uint64_t{1});
+    lifecycle = AICORE_LIFECYCLE_EXIT_BIT;
     EXPECT_FALSE(run(follower, 1, 2));
     EXPECT_EQ(arguments.args[0], 0U);
-    percounter_gm_store(control.lane_error, uint64_t{0});
+    lifecycle = 0;
 
     bool owner_ok = false;
     std::thread first([&] {
@@ -961,7 +969,7 @@ TEST_F(CalendarDeferTest, ASharedFusedOwnerKeepsItsOwnDeferredHelperAndRangeOrdi
     while (percounter_ssbuf_load_field(&cluster.mix.release[1]) != token && std::chrono::steady_clock::now() < deadline)
         std::this_thread::yield();
     if (percounter_ssbuf_load_field(&cluster.mix.release[1]) != token)
-        percounter_gm_store(control.lane_error, uint64_t{1});
+        percounter_gm_store(lifecycle, AICORE_LIFECYCLE_EXIT_BIT);
     first.join();
 
     EXPECT_TRUE(owner_ok);

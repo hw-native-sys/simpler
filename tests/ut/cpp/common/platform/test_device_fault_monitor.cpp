@@ -635,6 +635,28 @@ TEST(DeviceFaultNoticeCursorTest, EachNoticeIsDeliveredExactlyOnce) {
     EXPECT_EQ(seen[0].device_id, 3u);
 }
 
+TEST(DeviceTaskFaultWatchTest, RetainsOnlyNewErrorsForTheExactTask) {
+    FakeDriver driver;
+    DeviceFaultMonitor monitor(driver.ops());
+    constexpr DeviceFaultNotice fault{0, 61, 28, 507018, 0};
+    monitor.report(fault);
+    DeviceTaskFaultWatch watch;
+    watch.start(monitor);
+    watch.bind(fault);
+    monitor.report({1, 61, 28, 507018, 0});
+    monitor.report({0, 60, 28, 507018, 0});
+    monitor.report({0, 61, 0, 507018, 0});
+    monitor.report({0, 61, 29, 507018, 0});
+    monitor.report({0, 61, 28, 507017, 0});
+    EXPECT_EQ(watch.poll(monitor), 0);
+    monitor.report(fault);
+    EXPECT_EQ(watch.poll(monitor), 507018);
+    EXPECT_EQ(watch.poll(monitor), 507018);
+    watch.start(monitor);
+    watch.bind(fault);
+    EXPECT_EQ(watch.poll(monitor), 0);
+}
+
 TEST(DeviceFaultNoticeCursorTest, OverwrittenNoticesAreCountedAsLostAndSkipped) {
     FakeDriver driver;
     DeviceFaultMonitor monitor(driver.ops());
@@ -742,4 +764,20 @@ TEST(DeviceFaultMonitorTest, AChildDoesNotInheritTheParentsNoticesAcrossARealFor
     DeviceFaultNotice out;
     EXPECT_EQ(monitor.read_notice(0, &out), DeviceFaultNoticeRead::Ok);
     EXPECT_EQ(monitor.sequence(), 1u);
+}
+
+TEST(DeviceTaskFaultWatchTest, MatchesZeroTaskIdOnlyAfterBinding) {
+    DeviceFaultMonitor monitor({});
+    DeviceTaskFaultWatch watch;
+    watch.start(monitor);
+    constexpr DeviceFaultNotice task{2, 40, 0, 507018, 0};
+    monitor.report(task);
+    EXPECT_EQ(watch.poll(monitor), 0);
+
+    watch.start(monitor);
+    watch.bind(task);
+    monitor.report({2, 40, 1, 507018, 0});
+    EXPECT_EQ(watch.poll(monitor), 0);
+    monitor.report(task);
+    EXPECT_EQ(watch.poll(monitor), task.error_code);
 }

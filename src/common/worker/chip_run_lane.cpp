@@ -1297,7 +1297,8 @@ ChipRun::ChipRun(std::shared_ptr<ChipRunLaneState> lane, std::shared_ptr<ChipRun
 bool ChipRun::done() {
     if (lane_ == nullptr || run_ == nullptr) throw std::runtime_error("empty ChipRun handle");
     lane_->validate_process();
-    std::lock_guard<std::mutex> lk(lane_->mu);
+    std::unique_lock<std::mutex> lk(lane_->mu, std::try_to_lock);
+    if (!lk.owns_lock()) return false;
     if (run_->owner == ChipRunOwner::Caller) return run_->native_context_destroyed && run_->caller_last_use_proven;
     return lane_->progress(run_);
 }

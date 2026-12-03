@@ -82,6 +82,7 @@
 #include <cstdint>
 #include <functional>
 #include <mutex>
+#include <optional>
 #include <utility>
 
 /** One notification, as the driver delivered it. */
@@ -496,6 +497,33 @@ public:
 private:
     uint64_t position_{0};
     uint64_t dropped_seen_{0};
+};
+
+/** Keep an exact task's fault available while its run result is undecided. */
+class DeviceTaskFaultWatch {
+public:
+    void start(const DeviceFaultMonitor &monitor) {
+        cursor_.skip_to_current(monitor);
+        task_.reset();
+        pending_error_ = 0;
+    }
+
+    void bind(DeviceFaultNotice task) { task_ = task; }
+
+    int poll(const DeviceFaultMonitor &monitor) {
+        if (pending_error_ != 0 || !task_.has_value()) return pending_error_;
+        cursor_.consume(monitor, [this](const DeviceFaultNotice &notice) {
+            if (notice.device_id == task_->device_id && notice.stream_id == task_->stream_id &&
+                notice.task_id == task_->task_id && notice.error_code == task_->error_code)
+                pending_error_ = static_cast<int>(notice.error_code);
+        });
+        return pending_error_;
+    }
+
+private:
+    DeviceFaultNoticeCursor cursor_;
+    std::optional<DeviceFaultNotice> task_;
+    int pending_error_{0};
 };
 
 /**

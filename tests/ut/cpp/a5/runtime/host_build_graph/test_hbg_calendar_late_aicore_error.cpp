@@ -11,8 +11,8 @@
 // What a5 host_build_graph's resident executor publishes when the AICore claims
 // its error late.
 //
-// The AICore's exit-wait watchdog claims `lane_error` after the
-// supervisor's last look at it, then acknowledges exit normally — so the
+// A lane claims `lane_error` after the supervisor stops watching, then
+// acknowledges exit normally. The
 // AICPU's shutdown succeeds, every participant's rc is zero, every participant
 // claims the audited path, and the shared header is the only place that error
 // can still land.
@@ -61,8 +61,8 @@ protected:
 
     std::atomic<int32_t> &header() { return header_storage.sched_error_code; }
 
-    /** What the AICore's exit-wait watchdog does after the supervisor stopped looking. */
-    bool exit_wait_watchdog_fires() {
+    /** Model a lane reporting its timeout after the supervisor stopped watching. */
+    bool report_late_lane_timeout() {
         if (run_control.lane_error != 0) return false;
         run_control.lane_error = static_cast<uint64_t>(SchedulerGraphResult::TIMEOUT);
         return true;
@@ -88,7 +88,7 @@ protected:
 // The case the fold exists for. Without it the finalizer reads a clean header
 // and publishes Ok for a run the AICore recorded a timeout against.
 TEST_F(CalendarFinalizer, AnErrorClaimedAfterTheSupervisorsReadStillDecidesTheRun) {
-    ASSERT_TRUE(exit_wait_watchdog_fires());
+    ASSERT_TRUE(report_late_lane_timeout());
     ASSERT_EQ(header().load(), SIMPLER_ERROR_NONE) << "nothing has folded it yet";
 
     const DeviceRunTerminal terminal = finalize_and_publish();
@@ -112,7 +112,7 @@ TEST_F(CalendarFinalizer, ACleanControlPublishesTheSuccessItClaimed) {
 // cannot relabel the failure the run actually had.
 TEST_F(CalendarFinalizer, AnEarlierHeaderErrorKeepsPrecedence) {
     header().store(SIMPLER_ERROR_INVALID_ARGS);
-    ASSERT_TRUE(exit_wait_watchdog_fires());
+    ASSERT_TRUE(report_late_lane_timeout());
 
     const DeviceRunTerminal terminal = finalize_and_publish();
 

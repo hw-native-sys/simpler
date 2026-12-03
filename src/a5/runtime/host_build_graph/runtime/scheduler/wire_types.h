@@ -34,9 +34,6 @@
 #include "scheduler/calendar_wire.h"
 #include "scheduler/scheduler_types.h"
 
-// Bootstrap marker shared between Host, AICPU and AICore.
-constexpr uint32_t SCHEDULER_RUNTIME_MODE_CALENDAR = 5;
-
 namespace simpler::percounter {
 
 struct PercounterMixSignal {
@@ -241,7 +238,7 @@ static_assert(
 );
 static_assert(
     offsetof(PercounterControl, lane_error) / 128 != offsetof(PercounterControl, async_registered) / 128,
-    "lane_error is read every task; it must not share a line with the counts lanes increment"
+    "the supervisor's error word must not share a line with the counts lanes increment"
 );
 static_assert(std::is_trivially_copyable_v<PercounterControl> && std::is_standard_layout_v<PercounterControl>);
 

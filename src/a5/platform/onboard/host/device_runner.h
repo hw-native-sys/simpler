@@ -41,6 +41,7 @@
 #include "prepare_callable_common.h"
 #include "runtime_c_api.h"
 #include "utils/device_arena.h"
+#include "calendar_fault_recovery.h"
 #include "device_runner_base.h"     // common DeviceRunnerBase
 #include "device_runner_helpers.h"  // common KernelArgsHelper
 #include "common/kernel_args.h"
@@ -109,6 +110,8 @@ public:
     ) override;
     void abandon_prepared_execution(PreparedExecution &prepared) noexcept override;
     int poll_execution(const ActiveExecution &active) override;
+    int wait_execution_proofs(ActiveExecution &active) override;
+    std::optional<int> progress_execution_proofs(ActiveExecution &active) override;
     int retire_completed_execution(ActiveExecution &active) override;
     DrainOutcome drain_execution(ActiveExecution &active) override;
     bool can_accept_run() const override { return !device_unusable_.load(std::memory_order_acquire); }
@@ -203,6 +206,14 @@ public:
     int destroy_comm_stream(void *stream);
 
 private:
+    int run_stream_abort_error(const PreparedExecution &prepared) const;
+    using FaultClock = std::chrono::steady_clock;
+    bool arm_calendar_fault(PreparedExecution &prepared, DeviceFaultMonitor &monitor, DeviceTaskFaultWatch notice);
+    bool retire_calendar_fault(PreparedExecution &prepared, bool blocking);
+    bool calendar_fault_pending(const PreparedExecution &prepared, bool sdk_error = false);
+    CalendarFaultRecovery::Outcome recover_calendar_fault(const CalendarFaultRecovery::Run &fault, int failure);
+    int settle_calendar_fault(PreparedExecution &prepared, int sdk_rc);
+    int wait_with_aicpu_fault_watch(PreparedExecution &prepared);
     static std::shared_ptr<SchedulerNotificationStorage>
     make_scheduler_notification_storage(void *context, SchedulerNotificationPurpose purpose);
     SchedulerNotificationCache scheduler_notifications_;
@@ -261,6 +272,12 @@ private:
     // recovery. See launch_execution() and recover_device_or_mark_unusable().
     // Admission and recovery execute on different host threads.
     std::atomic<bool> device_unusable_{false};
+    // Stream abort discards pending AICore work for every run joined on this pair.
+    std::atomic<int> calendar_stream_abort_rc_{0};
+    std::atomic<bool> skip_next_fatal_drain_{false};
+    CalendarFaultRecovery calendar_faults_;
+    // Order kernel enqueue against abort on the owned AICore stream.
+    std::mutex calendar_submit_mu_;
 
     // Where each run-resource set is in its run, and which run that is. Per set
     // rather than per runner: with two runs launched a predecessor reaching

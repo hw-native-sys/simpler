@@ -1015,6 +1015,42 @@ TEST(ChipRunLaneTest, DirectGenerationDoesNotConsumeTheFirstPipelineLease) {
     worker.finalize();
 }
 
+TEST(ChipRunLaneTest, DoneReturnsPendingWhileAnotherObserverHoldsTheLane) {
+    ChipWorker worker;
+    prime_worker(worker);
+    ChipRunLane lane(worker);
+    ChipRun run = lane.submit(1, ChipStorageTaskArgs{}, CallConfig{});
+    {
+        std::lock_guard<std::mutex> lock(g_wait_mu);
+        g_release_wait = false;
+    }
+    auto waiter = std::async(std::launch::async, [&] {
+        return run.wait_until(ChipRun::Deadline::max());
+    });
+    bool entered;
+    {
+        std::unique_lock<std::mutex> lock(g_wait_mu);
+        entered = g_wait_cv.wait_for(lock, std::chrono::seconds(5), [] {
+            return g_wait_entered;
+        });
+    }
+    auto poller = std::async(std::launch::async, [&] {
+        return run.done();
+    });
+    const auto polled = poller.wait_for(std::chrono::seconds(5));
+    {
+        std::lock_guard<std::mutex> lock(g_wait_mu);
+        g_release_wait = true;
+    }
+    g_wait_cv.notify_all();
+
+    EXPECT_TRUE(entered);
+    EXPECT_EQ(polled, std::future_status::ready);
+    EXPECT_FALSE(poller.get());
+    EXPECT_TRUE(waiter.get());
+    EXPECT_TRUE(run.done());
+}
+
 TEST(ChipRunLaneTest, DirectCapacityTwoPreparesSuccessorAndBackpressuresThird) {
     ChipWorker worker;
     prime_worker(worker);
