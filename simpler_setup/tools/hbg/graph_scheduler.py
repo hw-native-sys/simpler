@@ -18,7 +18,8 @@ from typing import Any
 from .phases import MARKER_PHASES
 from .task_id import Space, TaskId
 
-PHASES = MARKER_PHASES | {"graph_prepare"}
+INITIALIZATION_PHASES = frozenset({"graph_shell_init", "graph_topology_init"})
+PHASES = MARKER_PHASES | INITIALIZATION_PHASES | {"graph_prepare"}
 COLORS = (
     "rail_animation",
     "good",
@@ -46,7 +47,7 @@ def collect_instances(tasks, scheduler_phases):
                 continue
             group = instances[(record["run_epoch"], outer.local_id())]
             group["phases"][record["phase"]].append(dict(record, scheduler_thread=thread))
-            if record["phase"] in {"graph_prepare", "graph_publish"}:
+            if record["phase"] in INITIALIZATION_PHASES | {"graph_localize", "graph_prepare", "graph_publish"}:
                 group["prepare_actors"].add(thread)
             if record["phase"] in {"graph_complete", "graph_external_ready"}:
                 group["completion_actors"].add(thread)
@@ -85,7 +86,11 @@ def _group_args(group):
     ready = p["graph_external_ready"]
     execution = group.get("execution")
     prepared = group.get("preparation")
-    preparation_start = min([prepared[0]] + [r["start_time_us"] for r in localize]) if prepared else None
+    initialization = localize + [r for kind in INITIALIZATION_PHASES for r in p[kind]]
+    initialization_start = min((r["start_time_us"] for r in initialization), default=None)
+    initialization_end = max((r["end_time_us"] for r in initialization), default=None)
+    preparation_starts = [r["start_time_us"] for r in initialization] + ([prepared[0]] if prepared else [])
+    preparation_start = min(preparation_starts, default=None)
     finish = p["graph_complete"]
     return dict(
         dependencies_ready_us=ready[0]["start_time_us"] if ready else None,
@@ -105,6 +110,8 @@ def _group_args(group):
         ),
         first_prepare_us=prepared[0] if prepared else None,
         first_preparation_us=preparation_start,
+        initialization_start_us=initialization_start,
+        initialization_end_us=initialization_end,
         run_epoch=group["epoch"],
         outer_task_id=group["outer"],
         graph_index=group["index"],
@@ -189,7 +196,7 @@ def integrate_graph_scheduler(
         if not (
             e.get("pid") == 2
             and e.get("ph") == "X"
-            and e.get("args", {}).get("phase") in {"graph_prepare", "graph_publish"}
+            and e.get("args", {}).get("phase") in INITIALIZATION_PHASES | {"graph_prepare", "graph_publish"}
         )
     ]
     context_ids = _preparation_bursts(groups)
@@ -197,6 +204,8 @@ def integrate_graph_scheduler(
     summaries = []
     labels = {
         "graph_localize": ("localize", "Graph Init", "cq_build_running"),
+        "graph_shell_init": ("shell_init", "Shell Init", "cq_build_running"),
+        "graph_topology_init": ("topology_init", "Topology Init", "cq_build_attempt_runnable"),
         "graph_complete": ("completion", "Graph Finish", "good"),
         "graph_external_ready": ("release", "Dependencies Ready", "rail_response"),
     }
@@ -230,6 +239,17 @@ def integrate_graph_scheduler(
                 )
                 if stage == "release":
                     args["interval_meaning"] = "marker recording interval; gate processing duration unavailable"
+                if stage == "localize":
+                    children = [
+                        r
+                        for kind in INITIALIZATION_PHASES
+                        for r in group["phases"][kind]
+                        if r["scheduler_thread"] == thread
+                    ]
+                    args["recorded_localize_duration_us"] = end - start
+                    args["interval_meaning"] = "initialization envelope; Shell Init and Topology Init are not additive"
+                    start = min([start] + [r["start_time_us"] for r in children])
+                    end = max([end] + [r["end_time_us"] for r in children])
                 if end < start or (end == start and stage != "release"):
                     continue
                 tid = tid_for_thread(thread)

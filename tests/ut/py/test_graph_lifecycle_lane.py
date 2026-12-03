@@ -14,6 +14,39 @@ from _task_ids import hbg_sub_task
 from simpler_setup.tools import swimlane_converter as sc
 
 
+def test_initialization_details_share_graph_identity_and_enclose_recorded_intervals():
+    phases = [
+        [],
+        [],
+        [],
+        [],
+        [
+            sched_record(phase="graph_shell_init", task_id=24, start=10, end=10.5, tasks_processed=0, run_epoch=7),
+            sched_record(phase="graph_topology_init", task_id=24, start=10.6, end=14, tasks_processed=229, run_epoch=7),
+            sched_record(phase="graph_localize", task_id=24, start=10, end=13.9, tasks_processed=229, run_epoch=7),
+            sched_record(phase="graph_prepare", task_id=24, start=15, end=20, tasks_processed=4, run_epoch=7),
+        ],
+    ]
+    trace = sc.generate_chrome_trace_json([], None, scheduler_phases=phases, runtime_name="host_build_graph")
+    init = [
+        e for e in trace["traceEvents"] if e.get("args", {}).get("stage") in {"localize", "shell_init", "topology_init"}
+    ]
+    assert {e["name"] for e in init} == {
+        "G0 / t24 Graph Init",
+        "G0 / t24 Shell Init",
+        "G0 / t24 Topology Init",
+    }
+    assert all(e["tid"] == 30040 and e["args"]["run_epoch"] == 7 and e["args"]["outer_task_id"] == 24 for e in init)
+    parent = next(e for e in init if e["args"]["stage"] == "localize")
+    assert parent["ts"] == 10 and parent["dur"] == 4
+    assert parent["args"]["recorded_localize_duration_us"] == 3.9000000000000004
+    assert "not additive" in parent["args"]["interval_meaning"]
+    children = {e["args"]["phase"]: (e["ts"], e["dur"]) for e in init if e["args"]["stage"] != "localize"}
+    assert children == {"graph_shell_init": (10, 0.5), "graph_topology_init": (10.6, 3.4000000000000004)}
+    assert not any(e.get("name", "").startswith("graph_shell_init(") for e in trace["traceEvents"])
+    assert any(e.get("args", {}).get("name") == "Sched_4 / M: Graph preparation" for e in trace["traceEvents"])
+
+
 def test_converter_places_lifecycle_on_existing_scheduler_with_or_without_host():
     phases = [
         [],

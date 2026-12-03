@@ -56,6 +56,7 @@ from simpler_setup.tools._runtime_dispatch import (
 )
 from simpler_setup.tools.hbg.calendar import scheduler_view as calendar_scheduler_view
 from simpler_setup.tools.hbg.graph_scheduler import integrate_graph_scheduler
+from simpler_setup.tools.hbg.phases import scheduler_role_label
 from simpler_setup.tools.hbg.resource_view import capture_context
 from simpler_setup.tools.strace_timing import (
     _PIPELINE_IDENTITY_FIELDS,
@@ -2764,22 +2765,6 @@ def generate_chrome_trace_json(  # noqa: PLR0912, PLR0913, PLR0915
         max(scheduler_thread_indices) + 1 if scheduler_thread_indices else len(scheduler_phases or [])
     )
     orchestrator_thread_base = scheduler_thread_count
-    aicpu_worker_thread_count = scheduler_thread_count + len(orchestrator_phases or [])
-
-    # core_to_thread and non-empty phase pools carry runtime scheduler indices;
-    # phase arrays may also contain trailing empty capacity slots. Orchestrator
-    # pools are ordinal-only and occupy the dedicated threads after schedulers.
-    for thread_idx in range(aicpu_worker_thread_count):
-        events.append(
-            {
-                "args": {"name": f"AICPU_{thread_idx}"},
-                "cat": "__metadata",
-                "name": "thread_name",
-                "ph": "M",
-                "pid": 4,
-                "tid": AICPU_TID_BASE + thread_idx,
-            }
-        )
 
     def worker_flow_endpoint(row):
         event_id_key = row.get("event_id")
@@ -3146,6 +3131,10 @@ def generate_chrome_trace_json(  # noqa: PLR0912, PLR0913, PLR0915
             if is_aicore_scheduler:
                 display_id = worker_id if worker_id is not None else scheduler_id
                 lane_name = f"Scheduler_{display_id}"
+            elif runtime_name == HBG_RUNTIME:
+                label = scheduler_role_label(thread_records, assigned_thread_indices, thread_idx, nested_resolve_ids)
+                if label:
+                    lane_name += " / " + label
             events.append(
                 {
                     "args": {"name": lane_name},
@@ -3475,7 +3464,7 @@ def generate_chrome_trace_json(  # noqa: PLR0912, PLR0913, PLR0915
                 # deps.json identifies submitted tasks independently of the
                 # timing buffers. Runtime records provide the fallback for
                 # captures without task metadata.
-                if phase == "orch_submit" and task_id >= 0:
+                if orchestrator_source != "host" and phase == "orch_submit" and task_id >= 0:
                     if deps_kernel_map is not None and task_id in deps_kernel_map:
                         is_dummy = task_id in deps_dummy_task_ids
                         is_regular = not is_dummy
@@ -4122,6 +4111,23 @@ def generate_chrome_trace_json(  # noqa: PLR0912, PLR0913, PLR0915
                 r["task_id"] for r in calendar_task_events["records"] if r["block_count"] > 1 or r.get("mix")
             )
         _group_l2_spmd_kernels(events, color_tasks, task_display)
+
+    worker_marker_tracks = {
+        e["tid"]
+        for e in events
+        if e.get("pid") == 4 and e.get("ph") in {"X", "i"} and e.get("tid", 0) >= AICPU_TID_BASE
+    }
+    for tid in sorted(worker_marker_tracks):
+        events.append(
+            dict(
+                ph="M",
+                cat="__metadata",
+                pid=4,
+                tid=tid,
+                name="thread_name",
+                args=dict(name=f"AICPU_{tid - AICPU_TID_BASE}"),
+            )
+        )
 
     trace: dict[str, object] = {"traceEvents": events}
     metadata = dict(timeline_metadata) if timeline_metadata else {}
