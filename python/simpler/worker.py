@@ -5422,6 +5422,10 @@ class _StartupCancelled(BaseException):
     handlers. Root-thread cancellation uses ``InitCancelled`` instead."""
 
 
+class _DomainAdmissionStopped(RuntimeError):
+    """The allocation was refused before any rank received a request."""
+
+
 class InitCancelled(RuntimeError):
     """Raised from ``Worker.init()`` when a concurrent ``close()`` cancelled the
     startup epoch before it committed READY.
@@ -5448,6 +5452,8 @@ class _RunResources:
     ccu_domains: dict[int, CommDomainHandle] = field(default_factory=dict)
     ccu_bindings: dict[tuple[int, bytes], bytes] = field(default_factory=dict)
     pending_release_domains: list[CommDomainHandle] = field(default_factory=list)
+    retained_domain_uses: dict[int, CommDomainHandle] = field(default_factory=dict)
+    domains_fenced: bool = False
     live_global_domains: dict[str, GlobalCommDomainHandle] = field(default_factory=dict)
     pending_release_global_domains: list[GlobalCommDomainHandle] = field(default_factory=list)
     worker_chip_orch_comm_host_buffers: dict[int, int] = field(default_factory=dict)
@@ -6578,6 +6584,9 @@ class Worker:
         # before the first one finishes would let close() tear the mailboxes
         # down under an in-flight release.
         self._domain_free_mu = threading.Lock()
+        # One collective control round must finish on every chip before the next.
+        # This gate covers RPC fanout only; retained preparation remains concurrent.
+        self._domain_control_mu = threading.Lock()
         self._domain_free_results: dict[int, BaseException | None] = {}
         self._global_domain_free_mu = threading.Lock()
         self._global_domain_free_results: dict[int, BaseException | None] = {}
@@ -11712,10 +11721,19 @@ class Worker:
         if handle.released:
             raise RuntimeError(f"domain {handle.name!r} is already released")
         local = self.level == 3
+        if local and handle.retain_after_run:
+            with handle._run_use_lock:
+                if handle.released:
+                    raise RuntimeError(f"domain {handle.name!r} is already released")
+                # The run owns the retirement path before the domain publishes
+                # its use; interruption cannot strand a domain-only reference.
+                resources.retained_domain_uses[handle.allocation_id] = handle
+                handle._run_uses[id(resources)] = resources
         with resources.domain_lock:
             table = resources.live_domains if local else resources.live_global_domains
             table[handle.name] = handle
-            resources.requires_ordered_cleanup = True
+            if not (local and handle.retain_after_run):
+                resources.requires_ordered_cleanup = True
         release = self._release_domain_handle if local else self._release_global_domain_handle
         handle._release_fn = lambda released, owner=resources: release(released, owner)
 
@@ -12023,6 +12041,12 @@ class Worker:
             self._use_domain(handle)
             return handle
 
+    def _check_domain_allocation_admission(self) -> None:
+        with self._alloc_id_lock:
+            error = self._comm_domain_error or next(iter(self._comm_domain_alloc_errors.values()), None)
+            if error is not None:
+                raise _DomainAdmissionStopped("communication domain admission stopped after backend failure") from error
+
     def _allocate_domain(  # noqa: PLR0912, PLR0915 -- input validation, admission and publication share one ordered transaction
         self,
         *,
@@ -12047,10 +12071,7 @@ class Worker:
         # triggers HCCL RootInfo handshake + EnablePeerAccess on every chip.
         # Cheap enough to do once per Worker; defers cost from init() (which
         # used to pre-bootstrap) to the first DAG that actually needs comm.
-        with self._alloc_id_lock:
-            error = self._comm_domain_error or next(iter(self._comm_domain_alloc_errors.values()), None)
-            if error is not None:
-                raise RuntimeError("communication domain admission stopped after backend failure") from error
+        self._check_domain_allocation_admission()
         self._ensure_comm_base()
 
         with self._alloc_id_lock:
@@ -12209,22 +12230,26 @@ class Worker:
                             buffers=named_buffers,
                         )
                     handle.contexts = contexts
+                except _DomainAdmissionStopped:
+                    dispatch_started = False
+                    raise
                 finally:
-                    if any(_domain_reply_ownership(reply_shms[w]) == 0 for w in workers):
-                        with self._alloc_id_lock:
-                            if self._comm_domain_error is None:
-                                self._comm_domain_error = RuntimeError("allocation ownership reply is unconfirmed")
-                    committed = tuple(w for w in workers if _domain_reply_committed(reply_shms.get(w)))
-                    handle.workers = committed
-                    if not committed:
-                        if all(_domain_reply_ownership(reply_shms[w]) == _DOMAIN_REPLY_REJECTED for w in workers):
+                    if dispatch_started:
+                        if any(_domain_reply_ownership(reply_shms[w]) == 0 for w in workers):
                             with self._alloc_id_lock:
-                                self._comm_domain_alloc_errors.pop(allocation_id, None)
-                        if self._live_domains.get(name) is handle:
-                            self._live_domains.pop(name)
-                        if resources.live_domains.get(name) is handle:
-                            resources.live_domains.pop(name)
-                        resources.requires_ordered_cleanup = previous_ordered_cleanup
+                                if self._comm_domain_error is None:
+                                    self._comm_domain_error = RuntimeError("allocation ownership reply is unconfirmed")
+                        committed = tuple(w for w in workers if _domain_reply_committed(reply_shms.get(w)))
+                        handle.workers = committed
+                        if not committed:
+                            if all(_domain_reply_ownership(reply_shms[w]) == _DOMAIN_REPLY_REJECTED for w in workers):
+                                with self._alloc_id_lock:
+                                    self._comm_domain_alloc_errors.pop(allocation_id, None)
+                            if self._live_domains.get(name) is handle:
+                                self._live_domains.pop(name)
+                            if resources.live_domains.get(name) is handle:
+                                resources.live_domains.pop(name)
+                            resources.requires_ordered_cleanup = previous_ordered_cleanup
             except BaseException:  # noqa: BLE001
                 if handle is not None and not dispatch_started:
                     if self._live_domains.get(name) is handle:
@@ -12269,8 +12294,8 @@ class Worker:
         memory through execution; the queue is drained by
         ``_execute_pending_domain_releases`` once the owning run's fence fires.
 
-        ``resources`` belongs to the latest accepted use. A retired run has
-        no remaining device use, so its release executes synchronously.
+        ``resources`` belongs to the latest accepted use. After it retires,
+        reclamation still waits for any earlier consumer with an outstanding fence.
         """
         if self._worker is None:
             return
@@ -12291,11 +12316,8 @@ class Worker:
                 if self._live_domains.get(handle.name) is handle:
                     self._live_domains.pop(handle.name)
                 return
-        # Deferral exists so tasks that captured this domain still see live
-        # memory; the owning run's fence has passed, so there is nothing left
-        # to defer behind. Keep both live registries as the durable owner while
-        # the backend call runs; exact-once free removes the global entry only
-        # after it commits, and the run entry is retired below.
+        # An earlier consumer can still own the storage after this run retires.
+        # Its retained-use record keeps the handle reachable after name removal.
         try:
             self._free_domain_after_fence(handle)
         except BaseException:
@@ -12315,20 +12337,41 @@ class Worker:
         retirement and frees itself.
         """
         with resources.domain_lock:
+            resources.domains_fenced = True
             resources.retired = True
             stragglers = list(resources.pending_release_domains)
             global_stragglers = list(resources.pending_release_global_domains)
             resources.live_global_domains.clear()
             resources.live_domains.clear()
-        self._drain_pending_domain_snapshot(resources, stragglers)
-        self._drain_pending_global_domain_snapshot(resources, global_stragglers)
+
+        def retire_use(handle: CommDomainHandle) -> None:
+            try:
+                if handle.released:
+                    self._free_domain_after_fence(handle)
+            except BaseException:
+                self._defer_domain_retirement(handle)
+                raise
+            finally:
+                with handle._run_use_lock:
+                    handle._run_uses.pop(id(resources), None)
+                resources.retained_domain_uses.pop(handle.allocation_id, None)
+
+        _raise_first(
+            lambda drain: drain(),
+            (
+                lambda: self._drain_pending_domain_snapshot(resources, stragglers),
+                lambda: self._drain_pending_global_domain_snapshot(resources, global_stragglers),
+                lambda: _raise_first(retire_use, list(resources.retained_domain_uses.values())),
+            ),
+        )
 
     def _drain_pending_domain_snapshot(self, resources: _RunResources, pending: list[CommDomainHandle]) -> None:
         """Free a snapshot while each source-queue claim stays durable."""
 
         def _release(handle: CommDomainHandle) -> None:
             try:
-                self._free_domain_after_fence(handle)
+                if self._free_domain_after_fence(handle) is False:
+                    return
             except BaseException:
                 self._defer_domain_retirement(handle)
                 raise
@@ -12387,7 +12430,7 @@ class Worker:
             if table.get(handle.name) is handle:
                 table.pop(handle.name)
 
-    def _free_domain_after_fence(self, handle: CommDomainHandle) -> None:
+    def _free_domain_after_fence(self, handle: CommDomainHandle) -> bool:
         """Back-end free for a handle whose owning run has retired.
 
         Tolerates a handle the end-of-run sweep already freed: the sweep works
@@ -12400,23 +12443,38 @@ class Worker:
         state nobody can describe.
         """
         if handle.freed:
-            return
+            return True
         seal_host_mappings(handle._host_mappings)
+        try:
+            allocation_id = (
+                handle.allocation_id if self.level == 3 else self._global_domain_provenance_id(handle.domain_id)
+            )
+            self._drop_domain_allocs(allocation_id)
+        except BaseException:
+            self._defer_domain_retirement(handle)
+            raise
+        with handle._run_use_lock:
+            if any(not use.domains_fenced for use in handle._run_uses.values()):
+                return False
+        # Release has revoked new use. Backend reclamation takes provenance
+        # locks, so it cannot run while holding the per-domain use lock.
+        return self._free_domain_without_active_uses(handle)
+
+    def _free_domain_without_active_uses(self, handle: CommDomainHandle) -> bool:
+        if handle.freed:
+            return True
         try:
             results = self._domain_free_results if self.level == 3 else self._global_domain_free_results
             key = handle.allocation_id if self.level == 3 else handle.domain_id
             if self._worker is None and results.get(key, False) is not None:
                 raise RuntimeError(f"domain {handle.name!r}: window reclamation is unconfirmed")
-            allocation_id = (
-                handle.allocation_id if self.level == 3 else self._global_domain_provenance_id(handle.domain_id)
-            )
-            self._drop_domain_allocs(allocation_id)
             release = self._release_domain_now if self.level == 3 else self._release_global_domain_now
             release(handle)
         except BaseException:
             self._defer_domain_retirement(handle)
             raise
         handle._freed = True  # noqa: SLF001 -- runtime owns this transition
+        return True
 
     def _execute_pending_domain_releases(self, resources: _RunResources) -> None:
         """Drive CTRL_RELEASE_DOMAIN for every queued handle.  Must run
@@ -12579,20 +12637,25 @@ class Worker:
             except BaseException as e:  # noqa: BLE001
                 errors[chip_idx] = e
 
-        _start_and_join_threads(workers, dispatch, name_prefix=f"{op}_domain_chip_")
-
-        if errors:
-            first = next(iter(errors.items()))
-            error = RuntimeError(
-                f"{op}_domain(allocation_id={allocation_id}) failed on "
-                f"{len(errors)}/{len(workers)} chips; first error chip={first[0]}: {first[1]}"
-            )
-            with self._alloc_id_lock:
-                if op == "alloc":
-                    self._comm_domain_alloc_errors[allocation_id] = error
-                elif self._comm_domain_error is None:
-                    self._comm_domain_error = error
-            raise error
+        with self._domain_control_mu:
+            if op == "alloc":
+                self._check_domain_allocation_admission()
+            try:
+                _start_and_join_threads(workers, dispatch, name_prefix=f"{op}_domain_chip_")
+                if errors:
+                    first = next(iter(errors.items()))
+                    raise RuntimeError(
+                        f"{op}_domain(allocation_id={allocation_id}) failed on "
+                        f"{len(errors)}/{len(workers)} chips; first error chip={first[0]}: {first[1]}"
+                    )
+            except BaseException as error:
+                # Publish the result before the next collective can pass admission.
+                with self._alloc_id_lock:
+                    if op == "alloc":
+                        self._comm_domain_alloc_errors[allocation_id] = error
+                    elif self._comm_domain_error is None:
+                        self._comm_domain_error = error
+                raise
 
     @staticmethod
     def _global_domain_command_identity(command: GlobalDomainCommand) -> tuple[Any, ...]:
@@ -13617,6 +13680,8 @@ class Worker:
                 self._defer_domain_retirement(handle)
                 if resources is not None:
                     raise
+            if self._live_domains.get(handle.name) is handle:
+                self._live_domains.pop(handle.name)
             if live_domains.get(handle.name) is handle:
                 live_domains.pop(handle.name)
 
@@ -14043,6 +14108,19 @@ class Worker:
         if resources is None:
             return
         resources.touched_identities.update(self._identities_in_args(args))
+
+    def _record_touched_identities_locked(self, args: Any) -> None:
+        """Register cached domain uses before native submit; provenance is held."""
+        self._record_touched_identities(args)
+        resources = self._building_run_resources
+        if resources is None or self.level != 3:
+            return
+        for handle in tuple(self._live_domains.values()):
+            if resources.live_domains.get(handle.name) is handle:
+                continue
+            identities = self._domain_members.get(handle.allocation_id, ())
+            if not resources.touched_identities.isdisjoint(identities):
+                self._use_domain(handle)
 
     def _child_prov_check_dispatch_locked(self, args: Any, target_worker_id: int, *, api: str) -> None:
         """Validate device args against the worker they are dispatched to.
@@ -16214,6 +16292,9 @@ class Worker:
                 self._publish_abandoned_run(handle, native_error)
                 return native_error
 
+            # Another run may reclaim a shared window as soon as this flag is visible.
+            resources.domains_fenced = True
+
             def _poison_endpoint() -> None:
                 if native_error is not None:
                     if self._poison_spsc_queue_from_endpoint_error(native_error, resources):
@@ -17432,8 +17513,37 @@ class Worker:
 
         self._vmm_buffers.clear()
 
+    def _retire_abandoned_domain_uses(self) -> None:
+        """Settle retained domains whose native tree has been torn down."""
+
+        def retire_run(run: RunHandle) -> None:
+            resources = run._resources
+
+            def retire_domain(handle: CommDomainHandle) -> None:
+                # A revoked name may have made this domain unreachable to the
+                # pre-teardown sweep. The native tree owned the device windows.
+                # The parent still owns its mappings and the two use records.
+                _raise_first(lambda mapping: mapping.close(), handle._host_mappings)
+                handle._host_mappings.clear()
+                with handle._run_use_lock:
+                    handle._released = True
+                    handle._freed = True
+                    handle._release_fn = None
+                    handle._run_uses.pop(id(resources), None)
+                    resources.retained_domain_uses.pop(handle.allocation_id, None)
+
+            _raise_first(retire_domain, list(resources.retained_domain_uses.values()))
+
+        _raise_first(retire_run, self._abandoned_run_handles)
+
     def _teardown_ready_tree(self) -> None:
         self._teardown_worker_tree(startup_abort=False)
+        if self._abandoned_run_handles:
+            key = ("domain-keepalive", "abandoned run domains")
+            self._cleanup_journal.add_once(*key, self._retire_abandoned_domain_uses)
+            error = self._cleanup_journal.drive({key})
+            if error is not None:
+                raise error
 
     def __enter__(self) -> Worker:
         return self

@@ -3593,6 +3593,70 @@ TEST_F(ProgressSchedulerFixture, PreparedSuccessorStagesEveryEligibleWorker) {
     orchestrator.release_run(second_run);
 }
 
+struct SameSlotStagingSchedulerFixture : public ProgressSchedulerFixture {
+    std::vector<uint32_t> endpoint_capacities() const override { return {2, 3}; }
+};
+
+TEST_F(SameSlotStagingSchedulerFixture, StagesOnlyOneTaskPerWorkerForEachSuccessorRun) {
+    const RunId first_run = orchestrator.begin_run();
+    orchestrator.submit_next_level(C(25), single_tensor_args(0x2500, TensorArgType::OUTPUT), config, 0);
+    orchestrator.close_run_submission(first_run);
+    ASSERT_TRUE(endpoint0->wait_submitted(1));
+    const auto predecessor = endpoint0->submitted().front();
+
+    const RunId next_run = orchestrator.begin_run();
+    const auto worker0 =
+        orchestrator.submit_next_level(C(26), single_tensor_args(0x2600, TensorArgType::OUTPUT), config, 0);
+    const auto worker1_first =
+        orchestrator.submit_next_level(C(27), single_tensor_args(0x2700, TensorArgType::OUTPUT), config, 1);
+    const auto worker1_second =
+        orchestrator.submit_next_level(C(28), single_tensor_args(0x2800, TensorArgType::OUTPUT), config, 1);
+    orchestrator.close_run_submission(next_run);
+    ASSERT_TRUE(endpoint0->wait_submitted(2));
+    ASSERT_TRUE(endpoint1->wait_submitted(1));
+    const auto staged0 = endpoint0->submitted()[1];
+    const auto staged1 = endpoint1->submitted().front();
+    ASSERT_TRUE(staged0.prepare_only);
+    ASSERT_TRUE(staged1.prepare_only);
+    EXPECT_EQ(staged0.task_slot, worker0.task_slot);
+    EXPECT_EQ(staged1.task_slot, worker1_first.task_slot);
+
+    // Force another scan while rank 1 still owns this run's staged slot.
+    // Its endpoint has spare transport capacity, but the next task shares
+    // the same pipeline lease. The task has to stay in the ready queue.
+    uint64_t before;
+    {
+        std::scoped_lock lock(scheduler.loop_mutex());
+        before = preparable_run_query_count.load();
+        scheduler.notify_ready();
+    }
+    ASSERT_TRUE(wait_for_preparable_scan(before));
+    EXPECT_EQ(endpoint1->submitted().size(), 1u);
+    EXPECT_EQ(allocator.slot_state(worker1_second.task_slot)->state.load(), TaskState::READY);
+
+    endpoint0->emit_staged(staged0, MailboxPreparationDisposition::NATIVE_PREPARED);
+    endpoint1->emit_staged(staged1, MailboxPreparationDisposition::NATIVE_PREPARED);
+    endpoint0->emit(WorkerProgressKind::ACCEPTED, predecessor);
+    endpoint0->emit(WorkerProgressKind::COMPLETED, predecessor);
+    ASSERT_TRUE(endpoint0->wait_activated(next_run));
+    ASSERT_TRUE(endpoint1->wait_activated(next_run));
+    endpoint0->emit(WorkerProgressKind::ACCEPTED, staged0);
+    endpoint0->emit(WorkerProgressKind::COMPLETED, staged0);
+    endpoint1->emit(WorkerProgressKind::ACCEPTED, staged1);
+    endpoint1->emit(WorkerProgressKind::COMPLETED, staged1);
+
+    ASSERT_TRUE(endpoint1->wait_submitted(2));
+    const auto remaining = endpoint1->submitted()[1];
+    EXPECT_EQ(remaining.task_slot, worker1_second.task_slot);
+    EXPECT_FALSE(remaining.prepare_only);
+    endpoint1->emit(WorkerProgressKind::ACCEPTED, remaining);
+    endpoint1->emit(WorkerProgressKind::COMPLETED, remaining);
+    ASSERT_TRUE(orchestrator.wait_run_for(first_run, 3.0));
+    ASSERT_TRUE(orchestrator.wait_run_for(next_run, 3.0));
+    orchestrator.release_run(first_run);
+    orchestrator.release_run(next_run);
+}
+
 TEST_F(PartialStagingProgressSchedulerFixture, UnstageableWorkerDoesNotBlockLaterEligibleWorker) {
     DeterministicProgressEndpoint *endpoint2 = endpoints[2];
     const RunId first_run = orchestrator.begin_run();
