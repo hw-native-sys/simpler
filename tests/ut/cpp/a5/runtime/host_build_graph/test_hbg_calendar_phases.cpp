@@ -501,6 +501,20 @@ void check_mix_leader_handoff(const std::vector<uint32_t> &consumer_clusters) {
             const bool pruned_multicast = consumer_clusters.size() > 1;
             EXPECT_EQ(sender.completion.read_cmd, pruned_multicast ? completion.read_cmd : 0U);
             EXPECT_EQ(sender.completion.target, pruned_multicast ? completion.target : 0U);
+            if (pruned_multicast) {
+                RangeCalendarImage rebuilt;
+                ASSERT_TRUE(build_range_calendar({{&phases[0], plan, false}}, {}, tasks.size(), clusters, &rebuilt));
+                Tables rebound;
+                for (auto &slot : slots)
+                    slot += 0x1000;
+                ASSERT_TRUE(bind_range_calendar(rebuilt, 0, layout, &rebound, slots));
+                const auto new_completion = range_completion_wait(rebound.counters[0], 0);
+                const auto new_sender = rebuilt.load<CalendarSpmdPeerExtra>(rebuilt.extras[0].offset);
+                EXPECT_EQ(new_sender.target_count, 1U);
+                EXPECT_NE(new_completion.read_cmd, completion.read_cmd);
+                EXPECT_EQ(new_sender.completion.read_cmd, new_completion.read_cmd);
+                EXPECT_EQ(new_sender.completion.target, new_completion.target);
+            }
         }
         uint32_t consumer_rows = 0;
         for (uint32_t i = 0; i < header.range_count; ++i) {
@@ -551,24 +565,45 @@ TEST(CalendarPhases, NonadjacentMixLeaderKeepsItsSingleTargetDmb) { check_mix_le
 TEST(CalendarPhases, PruningToOneMixLeaderKeepsTheMulticastDoneThreshold) { check_mix_leader_handoff({0, 1}); }
 
 TEST(CalendarPhases, SharedFanoutRebindsAddressesAndHandlesDifferentInitialTokens) {
+    constexpr uint32_t clusters = 3;
+    const std::vector<std::vector<int32_t>> fanins{{}, {}, {}, {0}, {1}, {2}};
+    auto tasks = cube_tasks(fanins);
+    calendar_detail::PlacementState placement;
+    placement.workers.resize(clusters * PLATFORM_CORES_PER_BLOCKDIM);
+    for (uint32_t task = 0; task < tasks.size(); ++task) {
+        tasks[task].block_num = 2;
+        if (task < 3) {
+            tasks[task].active_mask = 2;
+            tasks[task].core_type_index = 1;
+        }
+        const uint32_t first = task < 3 ? 3 : task == 4 ? 1 : 0;
+        const uint32_t second = task < 3 ? 4 : 2;
+        placement.workers[first].push_back({{percounter_order_entry(task, 0, 2), CALENDAR_NO_JOIN}, 2 * task});
+        placement.workers[second].push_back({{percounter_order_entry(task, 1, 2), CALENDAR_NO_JOIN}, 2 * task + 1});
+    }
+    std::vector<CalendarPhase> phases;
+    ASSERT_TRUE(plan_calendar_phases(tasks, {}, &phases));
+    auto plan = std::make_shared<CalendarPlan>();
+    ASSERT_TRUE(calendar_detail::pack(placement, phases[0].tasks, 12, plan.get()));
+    const std::vector<RangeCalendarInput> inputs{{&phases[0], plan, false}};
     RangeCalendarImage image;
-    image.bytes.resize(sizeof(CalendarRangeHeader));
-    std::vector<range_calendar_detail::PeerTask> peers(3);
-    peers[0].spmd_targets = {0, 2};
-    peers[1].spmd_targets = {1, 2};
-    peers[2].spmd_targets = {0, 2};
-    ASSERT_TRUE(range_calendar_detail::prepare_peer_fanouts(image, peers));
-    EXPECT_EQ(peers[0].fanout_offset, peers[2].fanout_offset);
-    EXPECT_NE(peers[0].fanout_offset, peers[1].fanout_offset);
+    const auto build = [&](RangeCalendarImage &target) {
+        return build_range_calendar(inputs, {}, tasks.size(), clusters, &target);
+    };
+    const auto fanout_offset = [](const RangeCalendarImage &target, uint32_t sender) {
+        return target.load<CalendarSpmdPeerExtra>(target.extras[sender].offset).fanout_offset;
+    };
+    ASSERT_TRUE(build(image));
+    const auto offset = fanout_offset(image, 0);
+    ASSERT_NE(offset, 0U);
+    EXPECT_EQ(offset, fanout_offset(image, 2));
+    EXPECT_NE(offset, fanout_offset(image, 1));
     auto *calendar = reinterpret_cast<CalendarRangeHeader *>(image.bytes.data());
-    calendar->peer_fanouts_offset = image.peer_fanouts_offset;
-    calendar->worker_count = 3;
-    CalendarPeerEndpoint endpoints[] = {
+    CalendarPeerEndpoint endpoints[clusters * PLATFORM_CORES_PER_BLOCKDIM] = {
         {0x100, UINT32_MAX, CALENDAR_PEER_SPMD_ENDPOINT},
         {0x200, UINT32_MAX, CALENDAR_PEER_SPMD_ENDPOINT},
         {0x300, UINT32_MAX, CALENDAR_PEER_SPMD_ENDPOINT}
     };
-    const auto offset = peers[0].fanout_offset;
     const auto addresses = static_cast<uint32_t>(offset + sizeof(CalendarPeerFanout));
     ASSERT_TRUE(percounter_bind_peer_fanouts(*calendar, image.bytes.size(), endpoints));
     EXPECT_EQ(image.load<CalendarPeerFanout>(offset).common_token_base, uint64_t{UINT32_MAX});
@@ -580,6 +615,13 @@ TEST(CalendarPhases, SharedFanoutRebindsAddressesAndHandlesDifferentInitialToken
     EXPECT_EQ(image.load<CalendarPeerFanout>(offset).common_token_base, UINT64_MAX);
     EXPECT_EQ(image.load<uint64_t>(addresses + sizeof(uint64_t)), 0x400U);
     EXPECT_EQ(image.load<uint32_t>(addresses + 2 * sizeof(uint64_t) + sizeof(uint32_t)), 17U);
+    RangeCalendarImage rebuilt;
+    ASSERT_TRUE(build(rebuilt));
+    const auto rebuilt_offset = fanout_offset(rebuilt, 0);
+    ASSERT_NE(rebuilt_offset, 0U);
+    EXPECT_EQ(rebuilt_offset, fanout_offset(rebuilt, 2));
+    EXPECT_NE(rebuilt_offset, fanout_offset(rebuilt, 1));
+    EXPECT_EQ(rebuilt.load<uint64_t>(rebuilt_offset + sizeof(CalendarPeerFanout) + sizeof(uint64_t)), 0U);
     endpoints[2].input_count = 0;
     EXPECT_FALSE(percounter_bind_peer_fanouts(*calendar, image.bytes.size(), endpoints));
 }

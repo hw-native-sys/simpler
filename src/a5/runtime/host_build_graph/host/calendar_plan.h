@@ -17,6 +17,7 @@
 #include <cstdint>
 #include <iterator>
 #include <map>
+#include <memory>
 #include <queue>
 #include <set>
 #include <utility>
@@ -27,6 +28,10 @@
 #include "scheduler/calendar_wire.h"
 
 namespace simpler::percounter {
+
+namespace range_calendar_detail {
+struct CalendarPeerPlan;
+}
 
 struct CalendarRowCost {
     uint64_t occupancy_cycles{1};
@@ -42,6 +47,8 @@ struct CalendarPlan {
     // Stable sample indices are grouped by task, block and logical role.
     std::vector<uint32_t> logical_row_by_packed;
     range_calendar_detail::CalendarWaitPlan waits;
+    // Shared between binds. Each hint mode caches its own address-independent plan.
+    mutable std::array<std::shared_ptr<const range_calendar_detail::CalendarPeerPlan>, 2> peer_plans;
 };
 
 namespace calendar_detail {
