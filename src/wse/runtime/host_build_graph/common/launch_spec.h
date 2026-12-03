@@ -35,4 +35,5 @@ struct WseLaunchSpec {
 struct WseOrchOps : OrchOps {
     void *launch_state;
     TaskOutputTensors (*submit_wse)(OrchContext *, int32_t, const CoreTaskArgs &, const WseLaunchSpec &);
+    simpler::hbg::Tensor (*global_tensor)(OrchContext *, uint32_t, uint64_t, const uint32_t *, uint32_t, DataType);
 };

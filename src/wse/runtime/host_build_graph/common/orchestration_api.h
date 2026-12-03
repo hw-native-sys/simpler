@@ -18,4 +18,11 @@ rt_submit_wse_task(int32_t kernel_id, const CoreTaskArgs &args, const WseLaunchS
     if (ctx->ops->is_fatal(ctx)) return {};
     return static_cast<const WseOrchOps *>(ctx->ops)->submit_wse(ctx, kernel_id, args, launch);
 }
+// Resolve a contiguous GM range in the address space of the Device executing this orchestration.
+static inline simpler::hbg::Tensor
+rt_global_tensor(uint32_t domain_id, uint64_t byte_offset, const uint32_t *shape, uint32_t ndims, DataType dtype) {
+    auto *ctx = current_orch_context();
+    if (ctx->ops->is_fatal(ctx)) return {};
+    return static_cast<const WseOrchOps *>(ctx->ops)->global_tensor(ctx, domain_id, byte_offset, shape, ndims, dtype);
+}
 static inline int32_t rt_available_core_count() { return rt_available_cluster_count(); }

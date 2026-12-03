@@ -511,9 +511,9 @@
         if (a.footprint_bytes !== undefined) return a.instruction;
         return (a.instruction === "scalar" ? "Scalar " : "CPU ELF ") + a.op;
       }
-      const windowName = (k) => (k === "global" ? "Global memory" : k === "sync" ? "Chip synchronization SRAM" : k === "host" ? "Host" : "Core " + k.slice(5));
+      const windowName = (k) => (k === "global" ? "Global memory" : k === "sync" ? "Chip synchronization SRAM" : k === "host" ? "Host" : k.startsWith("GM ") ? k : "Core " + k.slice(5));
       const issuer = (a) =>
-        a.actor === "host" ? "Host" : "Core " + a.core + (a.actor === "dma" ? " · DMA (PE " + a.pe + ")" : " · PE " + a.pe);
+        a.actor === "host" ? "Host" : (a.device_id === undefined ? "" : "Device " + a.device_id + " / ") + "Core " + a.core + (a.actor === "dma" ? " · DMA (PE " + a.pe + ")" : " · PE " + a.pe);
       const names = (a) => {
         const parts = a.regions.map((i) => regions[i].name);
         if (a.unannotated) parts.push("Unannotated " + a.unannotated + " B");
