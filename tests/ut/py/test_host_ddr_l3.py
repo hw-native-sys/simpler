@@ -279,6 +279,25 @@ def test_duplicate_release_is_idempotent_and_retired_backing_refuses_tasks(group
         group.children[0].acquire(2, args)
 
 
+def test_quarantined_run_keeps_host_backing_until_children_retire(group):
+    args = args_for(group.native)
+    accept(group, args, run_id=7)
+    group.state.fail_reply.add((_Action.RECOVER, 1))
+    with pytest.raises(RuntimeError, match="RECOVER failed"):
+        group.parent.close_all(terminal=True, retained_runs={7})
+    assert group.parent.holds_resources
+    with pytest.raises(RuntimeError, match="in-flight"):
+        group.table.close()
+    group.state.fail_reply.clear()
+    group.parent.close_all(terminal=True, retained_runs={7})
+    group.parent.require_closed()
+    with pytest.raises(RuntimeError, match="in-flight"):
+        group.table.close()
+    group.parent.release(7)
+    group.table.close()
+    assert group.table.closed
+
+
 def test_terminal_recovery_reply_loss_retries_without_repeating_native_drain(group):
     args = args_for(group.native)
     accept(group, args, ranks=(0,))

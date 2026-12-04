@@ -134,7 +134,7 @@ extern "C" int build_kernel_pipeline_contract_impl(const CallConfig *config, Pip
 
 extern "C" int concurrent_native_prepare_supported_impl(void) {
     // Each prepare assembles its own host image.
-    return 1;
+    return PTO_NATIVE_PREPARE_CONCURRENT;
 }
 
 extern "C" int

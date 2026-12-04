@@ -70,6 +70,10 @@ static inline const char *error_name(int32_t code) {
         return "ASYNC_REGISTRATION_FAILED";
     case SIMPLER_ERROR_READY_QUEUE_OVERFLOW:
         return "READY_QUEUE_OVERFLOW";
+#ifdef SIMPLER_ERROR_PEER_RUN_FAILED
+    case SIMPLER_ERROR_PEER_RUN_FAILED:
+        return "PEER_RUN_FAILED";
+#endif
 #ifdef SIMPLER_ERROR_KERNEL_INVALID_OUTPUT
     case SIMPLER_ERROR_KERNEL_INVALID_OUTPUT:
         return "KERNEL_INVALID_OUTPUT";
@@ -93,6 +97,10 @@ static inline const char *error_desc(int32_t code) {
         return "an AICore kernel rejected an index outside its valid range";
     case SIMPLER_ERROR_KERNEL_NON_FINITE_VALUE:
         return "an AICore kernel rejected a non-finite value";
+#endif
+#ifdef SIMPLER_ERROR_PEER_RUN_FAILED
+    case SIMPLER_ERROR_PEER_RUN_FAILED:
+        return "this run was cancelled because a peer failed";
 #endif
     case SIMPLER_ERROR_NONE:
         return "no error";
@@ -150,6 +158,10 @@ static inline const char *error_desc(int32_t code) {
 // What to do next about a latched SIMPLER_ERROR_* code. Empty string for an uncovered code.
 static inline const char *error_hint(int32_t code) {
     switch (code) {
+#ifdef SIMPLER_ERROR_PEER_RUN_FAILED
+    case SIMPLER_ERROR_PEER_RUN_FAILED:
+        return "inspect the originating rank's first failure before retrying the group";
+#endif
 #ifdef SIMPLER_ERROR_KERNEL_INVALID_OUTPUT
     case SIMPLER_ERROR_KERNEL_INVALID_OUTPUT:
     case SIMPLER_ERROR_KERNEL_INDEX_OUT_OF_RANGE:

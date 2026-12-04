@@ -621,6 +621,16 @@ public:
         return observation_runs_.emplace(epoch, record).second;
     }
 
+    /** Drop an unsubmitted attempt's references, keeping input named by a saved graph. */
+    void release_unsubmitted_attempt_refs(uint64_t run_epoch, bool keep_execution_input) {
+        std::scoped_lock lk(mu_);
+        if (!enabled_) return;
+        for (Block &block : blocks_) {
+            if (keep_execution_input && block.region.domain == Domain::ExecutionInput) continue;
+            drop_ref(block, run_epoch);
+        }
+    }
+
     /** End execution references while preserving the call's host IO reader. */
     bool retire_execution(uint32_t slot, uint64_t run_epoch) {
         std::scoped_lock lk(mu_);

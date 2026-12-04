@@ -116,7 +116,7 @@ extern "C" const PipelineContract *get_pipeline_contract(void) {
     return &contract;
 }
 
-extern "C" int concurrent_native_prepare_supported_impl(void) { return 1; }
+extern "C" int concurrent_native_prepare_supported_impl(void) { return PTO_NATIVE_PREPARE_CONCURRENT; }
 
 extern "C" int set_run_ccu_workspace_impl(Runtime *runtime, uint64_t address) {
     runtime->dev.ccu_workspace_addr = address;

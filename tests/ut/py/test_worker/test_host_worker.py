@@ -4153,6 +4153,10 @@ class TestRunHandle:
                 events.append("wait")
                 raise RuntimeError("native graph failure")
 
+            def _run_cancel_cleanup_failed(self, run_id):
+                assert run_id == 1
+                return False
+
             def _release_run(self, run_id):
                 assert run_id == 1
                 events.append("release")
@@ -4272,6 +4276,51 @@ class TestRunHandle:
         worker.close()
         assert events[-1] == "close"
         assert not worker._abandoned_run_handles
+
+    def test_unsettled_graph_cancellation_retains_host_mappings_until_tree_exit(self, monkeypatch):
+        worker, events = self._submission_failure_worker(failures=2)
+        active_runs: set[int] = set()
+        assert worker._worker is not None
+        monkeypatch.setattr(
+            worker._worker, "stop_dispatch_for_close", lambda: events.append("stop_dispatch"), raising=False
+        )
+
+        class FakeHostMappings:
+            def acquire(self, run_id, _args, _worker_id=None):
+                active_runs.add(run_id)
+                events.append(f"acquire:{run_id}")
+
+            def close_all(self, *, terminal=False, retained_runs=()):
+                assert terminal
+                if active_runs - set(retained_runs):
+                    raise RuntimeError("Host Buffer has in-flight or unproven uses; wait before release")
+                events.append(f"close_all:{tuple(sorted(retained_runs))}")
+
+            def require_closed(self):
+                events.append("require_closed")
+
+            def release(self, run_id):
+                active_runs.discard(run_id)
+                events.append(f"release_host:{run_id}")
+
+        worker._host_group_mappings = cast(Any, FakeHostMappings())
+        monkeypatch.setattr(worker, "_release_all_buffers", lambda: events.append("release_buffers"))
+
+        def bad_graph(*_args):
+            raise ValueError("bad graph")
+
+        with pytest.raises(ValueError, match="bad graph"):
+            worker._submit_l3_locked(bad_graph, None, cast(Any, object()))
+
+        (abandoned,) = worker._abandoned_run_handles
+        assert abandoned._resources.retained_host_run_id == 1
+
+        worker.close()
+        assert abandoned._resources.retained_host_run_id is None
+        assert not active_runs
+        assert not worker._abandoned_run_handles
+        assert events.index("close_all:(1,)") < events.index("close") < events.index("release_host:1")
+        assert events.index("release_host:1") < events.index("release_buffers")
 
     def test_unsettled_graph_cancellation_publishes_through_a_cv_enter_interrupt(self):
         publication_interrupt = KeyboardInterrupt("cancellation publication")
@@ -5532,6 +5581,8 @@ class TestRunHandle:
         retained_handles = InterruptingHandleList()
 
         class InterruptingRetainedHandle:
+            _release_retained_inputs = None
+
             def __init__(self):
                 self.value = object()
                 self.interrupted = False
@@ -7476,7 +7527,8 @@ class TestUnreclaimedDeviceStateIsNeverSilent:
                     raise first_interrupt
                 raise KeyboardInterrupt(f"keepalive interruption {self.interruptions_remaining}")
 
-        retained = SimpleNamespace(_keepalive=object())
+        released = []
+        retained = SimpleNamespace(_keepalive=object(), _release_retained_inputs=lambda: released.append(True))
         handles = InterruptingHandleList(retained)
         cursor = worker_mod._AbandonedRunKeepaliveCursor(cast(Any, handles))
 
@@ -7484,6 +7536,7 @@ class TestUnreclaimedDeviceStateIsNeverSilent:
 
         assert cursor.first_error is first_interrupt
         assert retained._keepalive is None
+        assert released == [True]
         assert not handles
 
     def test_domain_fanout_cancels_and_retries_an_ambiguously_launched_thread(self, monkeypatch):
@@ -8699,6 +8752,9 @@ class TestUnreclaimedDeviceStateIsNeverSilent:
 
 
 class _StubOrch:
+    def _run_cancel_cleanup_failed(self, run_id: int) -> bool:
+        return False
+
     def _release_run(self, run_id: int) -> None:
         pass
 

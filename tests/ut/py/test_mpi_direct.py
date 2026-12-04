@@ -985,7 +985,7 @@ def test_executor_reports_release_failures_before_returning_nonzero(monkeypatch,
     worker = Mock(close=Mock(side_effect=RuntimeError("worker release failed")))
     monkeypatch.setattr(runtime_mod, "_ExecutorFrameSocket", lambda *_args: channel)
 
-    def loop(*_args, cleanup_errors):
+    def loop(*_args, cleanup_errors, cancellation):
         if loop_release_fails:
             cleanup_errors.append(RuntimeError("buffer release failed"))
 
@@ -1024,6 +1024,43 @@ def test_executor_discards_late_peer_cancel_before_domain_cleanup(monkeypatch):
 
     assert channel._receive_message() == task
     assert channel._receive_message() == control
+
+
+def test_executor_drains_queued_cancels_during_task_before_first_heartbeat(monkeypatch):
+    from simpler.remote_l3_protocol import FrameHeader, FrameType, encode_frame  # noqa: PLC0415
+
+    topology = MpiDirectTopology.from_dict(_topology_dict())
+    cancel, done = Mock(), threading.Event()
+    channel = runtime_mod._ExecutorFrameSocket(None, None, topology.executors[0], 1, 60.0, cancellation=cancel)
+    task = encode_frame(FrameHeader(FrameType.TASK, 1, 0, 7), b"")
+    pending = [encode_frame(FrameHeader(FrameType.CANCEL_TASK, 1, 0, n), b"") for n in (6, 7)]
+    received = []
+    waits = Mock(wraps=channel._health_activity.wait)
+    monkeypatch.setattr(channel._health_activity, "wait", waits)
+
+    def receive(_mpi, _world, _source, tag=None):
+        if tag is None:
+            return SimpleNamespace(Get_tag=lambda: runtime_mod.COMMAND_REQUEST_TAG), task
+        return (None, pending.pop(0)) if pending else None
+
+    def accept(frame, session, worker):
+        received.append((frame.header.sequence, waits.call_count))
+        if frame.header.sequence == 7:
+            done.set()
+
+    monkeypatch.setattr(runtime_mod, "_receive_frame", receive)
+    cancel.accept_frame.side_effect = accept
+    send = Mock()
+    monkeypatch.setattr(channel, "_send", send)
+    channel._start_health()
+    try:
+        assert channel._receive_message() == task
+        assert done.wait(2)
+        assert [n for n, _ in received] == [6, 7]
+        assert received[0][1] == received[1][1]
+        send.assert_not_called()
+    finally:
+        channel.close()
 
 
 @pytest.mark.parametrize("bad_identity", [False, True])

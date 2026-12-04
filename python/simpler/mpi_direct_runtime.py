@@ -25,6 +25,7 @@ import traceback
 from pathlib import Path
 from typing import Any, Callable, TypedDict, cast
 
+from ._parent_cancel import SessionCancellation
 from .mpi_direct_bootstrap import receive_startup
 from .mpi_direct_cleanup import MpiDirectCleanupReport, _RankCleanupReporter, _RankFailureDrain, cleanup_failure
 from .mpi_direct_protocol import (
@@ -54,6 +55,7 @@ class _MpiDirectCleanupError(RuntimeError):
 
 
 class _CommandLoopOptions(TypedDict, total=False):
+    cancellation: SessionCancellation | None
     cleanup_errors: list[BaseException]
     task_completed: Callable[[], None] | None
     run_task: Callable[[Any, Any, Any, Any, int], None]
@@ -459,6 +461,7 @@ class _ExecutorFrameSocket:
         session_id: int,
         heartbeat_interval_s: float,
         reporter: _RankCleanupReporter | None = None,
+        cancellation: SessionCancellation | None = None,
         *,
         failure: _RankFailureDrain | None = None,
     ) -> None:
@@ -470,9 +473,12 @@ class _ExecutorFrameSocket:
         self._mpi_mu = threading.Lock()
         self._receive_buffer = bytearray()
         self._health_stop = threading.Event()
+        self._health_activity = threading.Condition()
+        self._task_active = False
         self._health_thread: threading.Thread | None = None
         self._health_error: BaseException | None = None
         self._health_sequence = 0
+        self.cancellation = cancellation
         self._cleanup_reporter = reporter
         self.shutdown_observed = False
         self._shutdown_frame: bytes | None = None
@@ -491,21 +497,37 @@ class _ExecutorFrameSocket:
         self._health_thread.start()
 
     def _health_loop(self) -> None:
-        from .remote_l3_protocol import FrameHeader, FrameType, encode_frame  # noqa: PLC0415
+        from .remote_l3_protocol import FrameHeader, FrameType, decode_frame, encode_frame  # noqa: PLC0415
 
         try:
-            while not self._health_stop.wait(self._heartbeat_interval_s):
-                self._health_sequence += 1
-                frame = encode_frame(
-                    FrameHeader(
-                        FrameType.HEALTH,
-                        self._session_id,
-                        self._spec.worker_id,
-                        self._health_sequence,
-                    ),
-                    b"",
-                )
-                self._send(frame, HEALTH_TAG)
+            next_heartbeat = time.monotonic() + self._heartbeat_interval_s
+            while True:
+                with self._health_activity:
+                    remaining = max(0.0, next_heartbeat - time.monotonic())
+                    # While the command thread is in a TASK it cannot receive
+                    # cancellation. Poll that lane independently of heartbeat TX.
+                    if self._task_active:
+                        remaining = min(remaining, 0.005)
+                    if not self._health_stop.is_set():
+                        self._health_activity.wait(remaining)
+                    if self._health_stop.is_set():
+                        return
+                if time.monotonic() >= next_heartbeat:
+                    self._health_sequence += 1
+                    frame = encode_frame(
+                        FrameHeader(FrameType.HEALTH, self._session_id, self._spec.worker_id, self._health_sequence),
+                        b"",
+                    )
+                    self._send(frame, HEALTH_TAG)
+                    next_heartbeat = time.monotonic() + self._heartbeat_interval_s
+                if self.cancellation is None:
+                    continue
+                while not self._health_stop.is_set():
+                    with self._mpi_mu:
+                        received = _receive_frame(self._MPI, self._world, self._spec.parent_rank, HEALTH_TAG)
+                    if received is None:
+                        break
+                    self.cancellation.accept_frame(decode_frame(received[1]), self._session_id, self._spec.worker_id)
         except BaseException as exc:  # noqa: BLE001
             self._health_error = exc
 
@@ -527,6 +549,9 @@ class _ExecutorFrameSocket:
         self._send(raw, tag)
         if frame.header.frame_type == FrameType.HELLO:
             self._start_health()
+        elif frame.header.frame_type == FrameType.COMPLETION:
+            with self._health_activity:
+                self._task_active = False
 
     def _decode_request(self, tag, frame):
         from .remote_l3_protocol import FrameType, decode_frame  # noqa: PLC0415
@@ -574,7 +599,7 @@ class _ExecutorFrameSocket:
         run.wait()
 
     def _receive_message(self) -> bytes:
-        from .remote_l3_protocol import FrameType  # noqa: PLC0415
+        from .remote_l3_protocol import FrameType, decode_frame  # noqa: PLC0415
 
         while True:
             if self._failure is not None and self._failure.requested.is_set():
@@ -586,7 +611,11 @@ class _ExecutorFrameSocket:
             if received is None:
                 continue
             status, frame = received
-            decoded = self._decode_request(int(status.Get_tag()), frame)
+            tag = int(status.Get_tag())
+            if tag == HEALTH_TAG and self.cancellation is not None:
+                self.cancellation.accept_frame(decode_frame(frame), self._session_id, self._spec.worker_id)
+                continue
+            decoded = self._decode_request(tag, frame)
             if decoded.header.frame_type == FrameType.PEER_CANCEL:
                 if decoded.header.sequence > self._task_sequence:
                     raise RuntimeError("MPI peer cancellation did not name an admitted task")
@@ -594,6 +623,10 @@ class _ExecutorFrameSocket:
                 continue
             if decoded.header.frame_type == FrameType.TASK:
                 self._task_sequence = decoded.header.sequence
+                if self.cancellation is not None:
+                    with self._health_activity:
+                        self._task_active = True
+                        self._health_activity.notify()
             if decoded.header.frame_type == FrameType.SHUTDOWN:
                 self.shutdown_observed = True
                 self._shutdown_frame = frame
@@ -611,7 +644,9 @@ class _ExecutorFrameSocket:
         return result
 
     def close(self) -> None:
-        self._health_stop.set()
+        with self._health_activity:
+            self._health_stop.set()
+            self._health_activity.notify()
         if self._health_thread is not None:
             self._health_thread.join(self._heartbeat_interval_s + 1.0)
             if self._health_thread.is_alive():
@@ -688,8 +723,11 @@ def _run_executor(  # noqa: PLR0912 -- command, device, and transport outcomes a
 ) -> int:
     from .remote_l3_session import _run_command_loop  # noqa: PLC0415
 
+    cancellation = SessionCancellation() if spec.level == 3 else None
     options = {"failure": failure} if failure is not None else {}
-    channel = _ExecutorFrameSocket(MPI, world, spec, session_id, topology.heartbeat_interval_s, reporter, **options)
+    channel = _ExecutorFrameSocket(
+        MPI, world, spec, session_id, topology.heartbeat_interval_s, reporter, cancellation, **options
+    )
     siblings = topology.children_of(spec.parent_rank)
     manifest = {
         **spec.to_dict(),
@@ -706,7 +744,7 @@ def _run_executor(  # noqa: PLR0912 -- command, device, and transport outcomes a
     cleanup_errors: list[BaseException] = []
     fatal_error: BaseException | None = None
     try:
-        kwargs: _CommandLoopOptions = {"cleanup_errors": cleanup_errors}
+        kwargs: _CommandLoopOptions = {"cleanup_errors": cleanup_errors, "cancellation": cancellation}
         if hook_state is not None:
             kwargs["task_completed"] = getattr(hook_state, "task_completed", None)
         if spec.level == 2 and spec.platform in ("a2a3", "a2a3sim") and spec.runtime == "tensormap_and_ringbuffer":

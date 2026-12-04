@@ -500,6 +500,10 @@ bool DeviceRunnerBase::set_run_resource_grant(size_t granted) {
     if (prepared_storage_in_use()) return false;
     if (granted == 0) return false;
     if (granted == granted_run_resource_sets_) return true;
+    if (std::any_of(prepare_plans_.begin(), prepare_plans_.end(), [](const auto &plan) {
+            return plan != nullptr;
+        }))
+        return false;
     // Kernel initialization creates device handles in these exact slot owners.
     // Replacing the grant afterward would drop those owners without checked close.
     if (execution_mode_latch().is_kernel() && kernel_exec_state_.phase() != KernelContextPhase::New) return false;
@@ -942,7 +946,8 @@ GrowthAttempt DeviceRunnerBase::grow_with_one_retry(
         .attempt_with_one_retry(requesting_slot, rollback_before_retry, attempt, ctx);
 }
 
-void DeviceRunnerBase::adopt_run_plan_attempt(uint32_t pipeline_slot, std::uint64_t run_epoch) {
+void DeviceRunnerBase::adopt_run_plan_attempt(uint32_t pipeline_slot, std::uint64_t run_epoch, bool retain_fixed_plan) {
+    if (retain_fixed_plan) auto_admission_.ensure_plan_slots(granted_run_resource_sets_);
     const uint64_t saved_graph_epoch = auto_admission_.adopt_plan_attempt(pipeline_slot, run_epoch);
     if (saved_graph_epoch != 0 && saved_graph_epoch != run_epoch) {
         workspace_.transfer_execution_input_reference(saved_graph_epoch, run_epoch);
@@ -950,40 +955,33 @@ void DeviceRunnerBase::adopt_run_plan_attempt(uint32_t pipeline_slot, std::uint6
 }
 
 void DeviceRunnerBase::release_plan_epoch_refs(uint32_t pipeline_slot, std::uint64_t run_epoch) {
-    if (!auto_admission_.enabled()) return;
     if (pipeline_slot >= temporary_storage_.size()) return;
-    // Everything this attempt took under its own identity goes back, because
-    // the retry takes its own: a block's reference table is finite, so one
-    // reference per attempt on a block only one of them will ever use would
-    // eventually refuse a plan the resources were there for.
-    rollback_workspace_claims();
-    const AutoAdmissionState::SlotPlan plan = auto_admission_.plan(pipeline_slot);
-    if (plan.holds_input_staging && temporary_storage_[pipeline_slot]->base != nullptr) {
-        (void)workspace_.release_ref(temporary_storage_[pipeline_slot]->base, run_epoch);
-    }
-    if (!plan.plan_stamped) workspace_.abort_execution_input(run_epoch);
+    const bool automatic = auto_admission_.enabled();
+    const bool has_saved_graph = get_prepare_plan(pipeline_slot) != nullptr;
+    if (!automatic && !has_saved_graph) return;
+    if (automatic) rollback_workspace_claims();
+    // The retry reacquires the attempt's arenas and retained staging. A saved
+    // graph still needs the separate read-only input backing baked into it.
+    workspace_.release_unsubmitted_attempt_refs(run_epoch, has_saved_graph);
     auto_admission_.note_epoch_refs_released(pipeline_slot);
 }
 
 void DeviceRunnerBase::note_run_resources_proven(uint32_t pipeline_slot, std::uint64_t run_epoch) {
-    if (!auto_admission_.enabled()) return;
-    const AutoAdmissionState::SlotPlan plan = auto_admission_.plan(pipeline_slot);
-    if (plan.epoch == run_epoch) auto_admission_.release_growth_token(pipeline_slot);
-    RunResourceCost cost;
-    if (const RunResourceCost *recorded = run_resource_costs_.find(pipeline_slot); recorded != nullptr)
-        cost = *recorded;
-    auto_admission_.note_proven(pipeline_slot, cost);
-    // The claims are the run's own references now; nothing is given back.
-    commit_workspace_claims();
+    if (auto_admission_.enabled()) {
+        const AutoAdmissionState::SlotPlan plan = auto_admission_.plan(pipeline_slot);
+        if (plan.epoch == run_epoch) auto_admission_.release_growth_token(pipeline_slot);
+        RunResourceCost cost;
+        if (const RunResourceCost *recorded = run_resource_costs_.find(pipeline_slot); recorded != nullptr)
+            cost = *recorded;
+        auto_admission_.note_proven(pipeline_slot, cost);
+        // The claims are the run's own references now.
+        commit_workspace_claims();
+    }
     prepare_plans_[pipeline_slot].reset();
     auto_admission_.end_plan(pipeline_slot);
 }
 
 int DeviceRunnerBase::abort_run_plan(uint32_t pipeline_slot, std::uint64_t run_epoch) {
-    if (!auto_admission_.enabled()) {
-        release_heap_lease(pipeline_slot);
-        return 0;
-    }
     if (pipeline_slot >= temporary_storage_.size()) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
     const AutoAdmissionState::SlotPlan plan = auto_admission_.plan(pipeline_slot);
     // Already gone, or taken over by a later run: nothing of this epoch's is
@@ -6540,6 +6538,21 @@ bool DeviceRunnerBase::owns_native_run_observation(const void *owner) const {
     std::lock_guard<std::mutex> lock(native_run_mu_);
     return native_run_observations_.find(NativeRunObservation{NativeRunObservation::Kind::RunOwner, owner, {}}) !=
            native_run_observations_.end();
+}
+
+bool DeviceRunnerBase::has_retirable_predecessor(uint32_t preparing_slot) const {
+    std::lock_guard<std::mutex> lock(native_run_mu_);
+    for (const auto &reservation : native_run_reservations_) {
+        if (!reservation.owner || reservation.pipeline_slot != preparing_slot || reservation.independent_preparation)
+            continue;
+        // An ended eager run retains its observation until result collection. Capture and
+        // caller-owned leases have no retirement that the eager lane can drive.
+        return std::any_of(native_run_observations_.begin(), native_run_observations_.end(), [&](const auto &row) {
+            return row.kind == NativeRunObservation::Kind::RunOwner && !row.caller_owned &&
+                   row.owner != reservation.owner;
+        });
+    }
+    return false;
 }
 
 bool DeviceRunnerBase::native_runs_outstanding(bool include_caller_owners) const {

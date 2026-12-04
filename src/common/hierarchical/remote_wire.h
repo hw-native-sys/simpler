@@ -57,6 +57,7 @@ enum class FrameType : uint32_t {
     COMPLETION = 5,
     HEALTH = 6,
     SHUTDOWN = 7,
+    CANCEL_TASK = 8,
     PEER_CANCEL = 11,
 };
 
@@ -99,6 +100,7 @@ inline constexpr uint32_t FRAME_FLAG_GROUP_TARGET = 0x1;
 // Every defined flag bit; a frame carrying any other bit is rejected.
 inline constexpr uint32_t FRAME_FLAGS_KNOWN = FRAME_FLAG_GROUP_TARGET;
 inline constexpr uint64_t HELLO_FEATURE_REMOTE_CHIP = 1ULL << 0;
+inline constexpr uint64_t FEATURE_TASK_CANCEL = 1ULL << 1;
 
 struct FrameHeader {
     FrameType frame_type{FrameType::HELLO};
@@ -187,6 +189,7 @@ struct ReleaseImportRequest {
 };
 
 std::vector<uint8_t> encode_frame(const FrameHeader &header, const std::vector<uint8_t> &payload);
+FrameHeader decode_frame_header(const uint8_t *data, size_t size);
 DecodedFrame decode_frame(const uint8_t *data, size_t size);
 DecodedFrame decode_frame(const std::vector<uint8_t> &data);
 
