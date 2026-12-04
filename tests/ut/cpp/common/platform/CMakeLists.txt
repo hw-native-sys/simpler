@@ -37,6 +37,22 @@ macro(platform_cases)
     simpler_ut_cases(platform_case ${ARGV})
 endmacro()
 
+# The device linker combines the cube and vector compilations into one mixed image.
+platform_case(test_incore_state.cpp PER_ARCH
+    SOURCES ${SIMPLER_COMMON_PLATFORM_DIR}/onboard/aicore/incore_state.cpp
+            ${CMAKE_CURRENT_SOURCE_DIR}/support/incore_state/vector.cpp
+    INCLUDES ${SIMPLER_COMMON_PLATFORM_DIR}
+    DEFINES __CCE_AICORE__=1)
+foreach(arch a2a3 a5)
+    set(target test_${arch}_incore_state)
+    target_include_directories(${target} BEFORE PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/support/incore_state)
+    if(arch STREQUAL "a2a3")
+        target_compile_definitions(${target} PRIVATE __NPU_ARCH__=2201)
+    else()
+        target_compile_definitions(${target} PRIVATE __NPU_ARCH__=3510)
+    endif()
+endforeach()
+
 # Hand a PMU case the arch discriminator it needs, for every runtime the case
 # was built against. a5 declares write_reg out-of-line with a 64-bit value
 # where a2a3 has it inline, and the headers carry no arch macro to tell them
@@ -1230,6 +1246,20 @@ else()
 endif()
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+platform_case(test_incore_dispatch.cpp PER_ARCH PER_RUNTIME
+    INCLUDES_BEFORE ${CMAKE_CURRENT_SOURCE_DIR}/support/incore_dispatch
+    INCLUDES ${SIMPLER_SRC}/@arch@/runtime/@runtime@/aicore
+        ${SIMPLER_SRC}/@arch@/runtime/@runtime@/runtime
+        ${SIMPLER_SRC}/@arch@/runtime/@runtime@/common
+        ${SIMPLER_SRC}/@arch@/platform/sim/aicore)
+target_compile_definitions(test_a5_hbg_incore_dispatch PRIVATE TEST_CALENDAR_DISPATCH=1)
+foreach(arch a2a3 a5)
+    foreach(tag hbg tmr)
+        target_compile_options(test_${arch}_${tag}_incore_dispatch PRIVATE -ffunction-sections -fdata-sections)
+        target_link_options(test_${arch}_${tag}_incore_dispatch PRIVATE -Wl,--gc-sections)
+    endforeach()
+endforeach()
+
 platform_case(test_abort_aicore_startup.cpp PER_ARCH PER_RUNTIME
     SOURCES
         ${SIMPLER_SRC}/common/platform/shared/aicpu/device_run_result_base_aicpu.cpp
@@ -1262,6 +1292,7 @@ foreach(arch a2a3 a5)
     endforeach()
 endforeach()
 else()
+    simpler_ut_exclude_case(test_incore_dispatch.cpp)
     simpler_ut_exclude_case(test_abort_aicore_startup.cpp)
 endif()
 

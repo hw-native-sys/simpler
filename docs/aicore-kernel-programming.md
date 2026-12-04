@@ -9,8 +9,8 @@ For the broader picture see
 kernels sit in the L0–L6 layering),
 [task-flow.md](task-flow.md) (end-to-end task data flow), and
 [chip-level-arch.md](chip-level-arch.md) (Host / AICPU / AICore tiers).
-The kernel-author contract for the `host_build_graph` runtime is not
-covered here; this guide is `tensormap_and_ringbuffer`-specific.
+The SPMD argument layout below is specific to `tensormap_and_ringbuffer`.
+The register-state contract also applies to `host_build_graph`.
 
 ---
 
@@ -42,6 +42,19 @@ The constants live in
 [`src/{a2a3,a5}/runtime/tensormap_and_ringbuffer/common/intrinsic.h`](../src/a2a3/runtime/tensormap_and_ringbuffer/common/intrinsic.h);
 treat them as private to the runtime and always go through the
 accessor functions defined in that header.
+
+### Register state at incore entry
+
+On A2/A3 and A5 hardware, both TMR and HBG initialize registers before each
+callable. An AIV starts in Normal mode with a full vector mask. A callable
+that needs Count mode switches to it and writes the element count.
+An AIC starts with zero padding and, on A2/A3, the full L1 range for 3D
+loads. On A5, the GM-to-L1 (AIC) and GM-to/from-UB (AIV) copy loops start
+with one inner and one outer iteration. Atomic accumulation starts disabled
+on both core types. A5 preserves the active PMU enable bit (`CTRL[0]`) and
+the floating-point saturation policy (`CTRL[48]`). It sets bits 60 and 3
+to their SDK defaults of one, clears the remaining writable CTRL bits,
+and resets `ST_ATOMIC_CFG` to `0x24` with accumulation disabled.
 
 ### Reporting invalid kernel data (A2/A3 TMR)
 

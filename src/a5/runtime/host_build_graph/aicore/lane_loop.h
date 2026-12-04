@@ -16,6 +16,7 @@
 #pragma once
 
 #include "aicore/aicore.h"
+#include "aicore/incore_state.h"
 #include "aicore/pmu_collector_aicore.h"
 #include "common/device_phase.h"
 #include "common/platform_config.h"
@@ -345,6 +346,7 @@ inline __aicore__ bool percounter_run_task(
     if constexpr (profile_compiled) {
         if (cfg.scalar != nullptr) ++cfg.scalar->depth;
     }
+    init_incore_state(cfg.cluster_lane != 0);
     call.kernel(call.arguments);
     const uint64_t kernel_end = timing_enabled || slot != nullptr ? get_sys_cnt_aicore() : 0;
     if (pmu != nullptr) pmu_aicore_end();
