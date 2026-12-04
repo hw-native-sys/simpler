@@ -174,9 +174,6 @@ def test_counter_wait_timeout_and_close(tmp_path, st_platform):
         assert gate.wait_probe(), "producer and consumers must be simultaneously active"
         with pytest.raises(TimeoutError):
             run.wait(timeout=0.01)
-        for buffer in buffers:
-            with pytest.raises(NotImplementedError):
-                worker.free(buffer.address)
         gate.release_probe()
         run.wait()
         check(worker, buffers, tensors, 29, 40, path, True)

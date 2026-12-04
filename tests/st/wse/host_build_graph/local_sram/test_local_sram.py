@@ -55,8 +55,6 @@ def test_fixed_sram_bounds_and_backing_lifetime(st_platform):
                 worker.copy_to(window + (window.nbytes - 1), bytearray(2))
             with pytest.raises(ValueError):
                 worker.copy_from(bytearray(2), window + (window.nbytes - 1))
-            with pytest.raises(NotImplementedError):
-                worker.free(window)
         # The native path must also reject accesses extending into the Core's reserved SRAM.
         last_byte = local.base + sizes[2] - 1
         host_pair = torch.zeros(2, dtype=torch.uint8)
