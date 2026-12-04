@@ -424,19 +424,22 @@ smokes retain their existing Per-PR and Daily coverage, with dependency capture,
 chip swimlane, PMU and args-dump enabled. SDMA and SDMA fault-recovery steps
 also retain their existing coverage.
 
-A sweep's budget follows what it selects, so `manual_mode` is not the only
-input a Daily caller sets. The A2/A3 Daily main sweep allows 30 minutes for
-pytest and 40 minutes for its device task. The 90-minute job also includes
-setup, queueing, SDMA and DFX. Per-PR uses 20 minutes for pytest.
+The A2/A3 and A5 Daily scene and framework jobs and the A5 Daily model job
+use the following fixed limits for their main tests.
 
-`_st-npu-a5.yml` takes `session_timeout_seconds`
-(default 1200, sizing the Per-PR sweep) and derives the `task-submit`
-execution and queue limits from it; the Daily caller raises it, because
-`include` selects a corpus the default never sized. `job_timeout_minutes` has
-to stay above the queue limit that implies. A sweep that outgrows its budget
-does not fail on the case at fault: the session timeout fires on whatever was
-still running and reports that one, so read the `HUNG` group rather than the
-assertion.
+| Limit | Duration | Setting |
+| ----- | -------- | ------- |
+| Main pytest session | 2 hours | `--pto-session-timeout 7200` |
+| Main device task execution | 2 hours 30 minutes | `task-submit --max-time 9000` |
+| Client wait from submission, including queueing and execution | 2 hours 45 minutes | `task-submit --timeout 9900` |
+| Entire GitHub Actions job | 3 hours | `timeout-minutes: 180` |
+
+These timers overlap. Setup, queueing, sequential steps and report uploads
+share the job's three hours. SDMA, SDMA fault-recovery and DFX smokes use
+the same Daily client wait, with 600 seconds per pytest session and 1800
+seconds per device task. The Per-PR main scene sweeps allow 20 minutes for
+pytest. When a pytest session times out, its `HUNG` group lists the cases
+still running. The separate A2/A3 Network1 job has a 60-minute limit.
 
 For platform-specific pruning, the same `manual` value accepts a platform list,
 for example `"manual": ["a2a3sim", "a5sim"]`; standalone tests use
@@ -701,8 +704,9 @@ actual qualification requires their source-bound passing execution receipts.
 Both architectures prepare the bridge, native probe, destroy shim and consumer
 kernel cache before acquiring four physical devices. Preparation uses the installed
 wheel's `PYTHONPATH`, and the device task reuses those artifacts with one pytest
-process per device. The framework job timeout is 60 minutes on A5 and 45 minutes
-on A2/A3, including preparation and queue wait.
+process per device. The framework job allows three hours in Daily on both platforms.
+Per-PR allows 60 minutes on A5 and 45 minutes on A2/A3, including preparation
+and queue wait.
 The shared consumers and tests live in `examples/workers/l2/framework_kernel/`
 and `tests/st/worker/framework_kernel/`. The two scenario labels remain separate
 coverage groups so passing ordinary submission cannot qualify graph replay.
@@ -808,9 +812,9 @@ after close. Its distinct refusal summary cannot count as verified payloads;
 the required per-task capture remains unimplemented under
 [#2666](https://github.com/hw-native-sys/simpler/issues/2666). Refusal tests do not
 deliver that capability. All combinations
-enter the same dynamic plan without a workflow case list. The client wait is bounded at 15 minutes,
-including queueing; the execution watchdog is also 15 minutes. Individual
-subprocess timeouts do not reserve additional aggregate execution time.
+enter the same dynamic plan without a workflow case list. For Per-PR framework jobs,
+the client waits up to 35 minutes including queueing, and device execution is limited
+to 20 minutes. Daily uses the main-test limits listed above.
 
 Pre-admission recovery consumers check stale Buffer registration and wrong
 caller context refusals. Each refusal is followed by healthy work on the same

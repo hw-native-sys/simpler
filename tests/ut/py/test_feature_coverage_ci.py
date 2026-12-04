@@ -307,6 +307,18 @@ def test_environment_callers_keep_trigger_and_device_contracts():
         assert all("capture" not in key for key in callers)
 
 
+def test_daily_onboard_timeouts():
+    jobs = yaml.load((ROOT / ".github/workflows/daily.yml").read_text(), Loader=yaml.BaseLoader)["jobs"]
+    main_limits = {
+        "session_timeout_seconds": "7200",
+        "device_timeout_seconds": "9000",
+        "client_timeout_seconds": "9900",
+        "job_timeout_minutes": "180",
+    }
+    for name in ("st-onboard-a2a3", "st-onboard-a5", "st-framework-a2a3", "st-framework-a5", "st-model-onboard-a5"):
+        assert main_limits.items() <= jobs[name]["with"].items(), name
+
+
 def test_report_requires_both_a2a3_sdma_receipts(execution, tmp_path):
     result, plan, _ = execution(
         SOURCE,
@@ -374,6 +386,9 @@ def test_framework_report_is_strict_and_empty_is_not_verified(tmp_path, empty):
 def test_default_workflow_commands_preserve_partition_and_receipt_path(
     tmp_path, platform, step_name, filename, partition, coverage_partition, manual
 ):
+    caller = "daily" if manual == "include" else "ci"
+    jobs = yaml.load((ROOT / f".github/workflows/{caller}.yml").read_text(), Loader=yaml.BaseLoader)["jobs"]
+    inputs = jobs[f"st-onboard-{platform}"]["with"]
     workflow = yaml.load((ROOT / f".github/workflows/_st-npu-{platform}.yml").read_text(), Loader=yaml.BaseLoader)
     step = next(s for s in workflow["jobs"]["run"]["steps"] if s["name"] == step_name)
     binary = tmp_path / "bin"
@@ -386,7 +401,8 @@ def test_default_workflow_commands_preserve_partition_and_receipt_path(
     python.chmod(0o755)
     task = binary / "task-submit"
     task.write_text(
-        f"#!{sys.executable}\nimport os,subprocess,sys\n"
+        f"#!{sys.executable}\nimport json,os,subprocess,sys\n"
+        "with open(os.environ['TASK_LOG'], 'w') as out: json.dump(sys.argv[1:], out)\n"
         "subprocess.run(['bash','-e','-c',sys.argv[sys.argv.index('--run')+1]], "
         "env={**os.environ,'TASK_DEVICE':'3,5'},check=True)\n"
     )
@@ -403,12 +419,20 @@ def test_default_workflow_commands_preserve_partition_and_receipt_path(
             "PATH": f"{binary}:{os.environ['PATH']}",
             "MANUAL_MODE": manual,
             "DEVICE_NUM": "2",
-            "SESSION_TIMEOUT_S": "1200",
+            "SESSION_TIMEOUT_S": inputs.get("session_timeout_seconds", "1200"),
+            "CLIENT_TIMEOUT_S": inputs.get("client_timeout_seconds", ""),
+            "DEVICE_TIMEOUT_S": inputs.get("device_timeout_seconds", ""),
+            "TASK_LOG": str(tmp_path / "task.json"),
             "COMMAND_LOG": str(log),
         },
     )
     assert result.returncode == 0, result.stdout + result.stderr
     args = json.loads(log.read_text())
+    task_args = json.loads((tmp_path / "task.json").read_text())
+    per_pr_wait = "3300" if platform == "a5" and filename == "main" else "1800"
+    assert task_args[task_args.index("--timeout") + 1] == ("9900" if caller == "daily" else per_pr_wait)
+    device_limit = task_args[task_args.index("--max-time") + 1]
+    session_limit = args[args.index("--pto-session-timeout") + 1]
     assert args[:4] == ["-m", "pytest", "examples", "tests/st"]
     assert args[args.index("--platform") + 1] == platform
     assert args[args.index("--device") + 1] == "3,5"
@@ -418,7 +442,9 @@ def test_default_workflow_commands_preserve_partition_and_receipt_path(
     if partition:
         assert args[args.index("-m", 2) + 1] == partition
     if filename == "main":
+        assert (session_limit, device_limit) == (("7200", "9000") if caller == "daily" else ("1200", "1800"))
         assert args[args.index("--manual") + 1] == manual
         assert args[args.index("--exclude-level") + 1] == "4"
     else:
+        assert (session_limit, device_limit) == ("600", "1800")
         assert "--manual" not in args and "--exclude-level" not in args
