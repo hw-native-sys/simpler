@@ -126,6 +126,20 @@ review and mergeability under the applicable branch rules. If evidence is missin
 the next action is to obtain it or hand off that verification; do not ask the user
 to approve merging subject to checks the agent has not yet performed.
 
+Before posting a merge request in any channel, check CI on the exact reviewed
+head. Include pending and failed jobs by name. A running rerun can coexist
+with older completed checks of the same name. Use the read-only checker:
+
+```bash
+python3 .claude/skills/maintainer/scripts/check_merge_ci.py \
+  --repo "$repo_slug" --pr "$pr_number" --head "$reviewed_head"
+```
+
+Exit 0 confirms CI has settled. Evaluate skipped checks for applicability, review
+and branch rules separately. On exit 1 or 2, report the outstanding check or
+evidence gap and its next trigger. An authorized, explicit CI exception needs
+its own recorded scope and decision.
+
 ### Persistent action table and user interaction
 
 Maintain one table throughout the selected maintenance scope, including items that
@@ -180,8 +194,9 @@ the evidence for changed or pending work rather than reassessing every item from
    pending user reply is not a reason to preserve an incorrect judgment.
 2. **Recompute membership and compare.** Paginate the full selected scope, applying
    its relationship and target-branch rules, including newly linked older items.
-   Reconcile previously tracked items that no longer appear, including merge/close
-   and scope-exit events; absence from a partial page is not proof of removal.
+   Compare every saved active PR action with the current open membership, including
+   PRs last mentioned before the reporting window. Use the
+   [PR ledger check](#check-the-pr-ledger) on deployments with compatible ledgers.
    Compare membership and change signals against the action table: new items,
    edited discussion, assignments, links, Draft transitions, heads, reviews and checks.
    A timestamp-only delta query is not a substitute for membership discovery.
@@ -196,16 +211,25 @@ the evidence for changed or pending work rather than reassessing every item from
    change signal is unavailable or unreliable, fetch the evidence or mark it unknown.
 4. **Reconcile actions.** Apply the judgment table to refreshed evidence and relevant
    prior actions; preserve unchanged judgments unless scope, rules or authority changed.
-   Record their current head and evidence; a repeated event may already be handled,
-   while an edited comment with the same ID may need reconsideration. If discovery
-   was partial or failed, keep that uncertainty and do not advance past unseen work.
+   Record the current head and evidence. Check whether a repeated event has already
+   been handled and whether an edited comment changes a previous decision.
+   For a confirmed merge, closure or scope exit, archive the superseded handoff with
+   its evidence and retire its draft, review, CI and merge reminders wherever they
+   are active. Keep independent post-merge verification and linked Issue actions
+   under their own actors and wake conditions. Keep uncertain entries, suspend
+   their reminders and record the evidence gap.
 5. **Route the next justified action** using the workflows below. Reuse fetched
    context and authorization; child workflows do not broaden scope or start a new
    maintenance loop. A downstream instruction to update another Issue still needs
    that Issue to be within this invocation's write scope.
 6. **Verify and checkpoint.** Reread affected remote state after writes. Update the
-   action table with actual results, decisions, next actor and wake condition. Do
-   not report Ready from old-head checks or acceptance from execution status alone.
+   action table with actual results, decisions, next actor and wake condition.
+   Reread each retired handoff in the archive and verify its terminal evidence
+   and any remaining follow-through. Check the active ledgers again before sending
+   a completion report or advancing the successful-pass checkpoint. The reporting
+   window identifies new events to announce. A previously reported merge can still
+   require local cleanup without another review request or merge announcement.
+   Verify readiness and acceptance against the applicable evidence for the current head.
 
 | Work needed | Workflow |
 | ----------- | -------- |
@@ -225,6 +249,55 @@ change. Recompute membership for all 49, then refresh those two PRs plus any oth
 pending work in the selected scope. Reuse the 47 unchanged evidence records. Update
 the same table and report only a new actionable finding, decision or meaningful
 completion; neither repeat the inventory nor re-propose existing pending decisions.
+
+### Check the PR ledger
+
+For a repository pass over one base branch with active PR sections in
+`action-table.md`, `watchlist.md` and an `active_pr_wakes` map in
+`checkpoint.json`, run the bundled read-only check from the repository root.
+Use the ledger and repository selected by the maintenance agreement. Supply a
+fresh checkout with the target branch when verifying delivery on that branch.
+At entry the launcher copies the three ledger files into a separate directory
+for this run, before the agent can write or send. Use that directory as
+`baseline_dir` throughout the pass, including a retry after partial writes.
+Keep the original snapshot until the final check succeeds.
+
+```bash
+python3 .claude/skills/maintainer/scripts/reconcile_prs.py \
+  --ledger "$ledger_dir" --repo "$repo_slug" --base "$base_branch" --checkout "$checkout_dir"
+```
+
+Run the command above during membership discovery before handoffs. Limit edits
+to the active records and reminders identified for reconciliation. Preserve
+read-only other-base sections and their history, including on a PR retarget.
+Inspect free-text pending reminders separately.
+If a reminder covers several PRs or an independent validation, retain the
+remaining work and its owner when retiring the completed part.
+For each stale entry, use the reported PR state, target and evidence to archive
+the handoff, then retire its old reminders. The archive entry must identify the
+PR, its prior handoff, the observed terminal state or new base, and its evidence.
+For a merge, verify that the recorded commit is on the agreed target.
+
+Before sending the report or advancing the pass checkpoint, reread the saved
+files and run the check against the entry snapshot.
+
+```bash
+python3 .claude/skills/maintainer/scripts/reconcile_prs.py \
+  --ledger "$ledger_dir" --repo "$repo_slug" --base "$base_branch" --checkout "$checkout_dir" \
+  --baseline "$baseline_dir"
+```
+
+If the comparison finds collateral edits, restore the affected rows or reminder
+clauses from the snapshot, preserving other verified work, then rerun the check.
+For a completed or reassigned reminder, record its outcome and evidence in
+the PR disposition. Use structured `outcome` and `evidence` fields for
+free-form text in any language, and `kind: post_merge` for independent validation.
+Exit 0 means the checked records pass. Exit 1 requires reconciliation. Exit 2
+means coverage is incomplete. Record the gap and preserve the affected
+checkpoint until verified.
+Scheduled callers use the same check and exit status as interactive passes.
+For other ledger formats or scopes, compare the corresponding active records
+and verify the saved outcome using the same rules.
 
 ## Resume and recurring use
 
