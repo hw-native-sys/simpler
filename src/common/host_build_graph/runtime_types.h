@@ -317,6 +317,10 @@ static_assert(
  */
 inline constexpr uint8_t ED_FLAG_CANDIDATE = simpler::hbg::recorded_dispatch::candidate;
 inline constexpr uint8_t ED_FLAG_TRACKED = simpler::hbg::recorded_dispatch::tracked;
+// Per-invocation outer Graph hint; never part of a recorded sub-task verdict.
+inline constexpr uint8_t ED_FLAG_GRAPH_PRESTAGE = 1u << 2;
+inline constexpr uint8_t ED_FLAG_GRAPH_FRONTIER = simpler::hbg::recorded_dispatch::frontier;
+inline constexpr uint8_t ED_FLAG_GRAPH_PRESTAGE_PRODUCER = 1u << 4;
 
 // Publish-list drain batch bound: waiters one Phase 4b pass rescans before
 // the remainder goes back to the pending-drain queue, so one huge-fanout
@@ -702,14 +706,13 @@ struct alignas(64) ChipTaskSlotState {
 
     // Early-dispatch verdicts. A GLOBAL task's are decided by the host
     // orchestrator once its fanin region is final, and a sub-task's are
-    // replayed from its Definition at materialization, which also decides
-    // whether a root is stageable. Both writers are single-owner and both
-    // precede the slot becoming schedulable, so these are plain writes; every
-    // reader past that point only loads them.
+    // replayed from its Definition at materialization, which also applies
+    // per-invocation root eligibility and placement tracking. The host or M
+    // owns these writes until the slot becomes schedulable.
     //   ED_FLAG_CANDIDATE  every producer carries allow_early_resolve, no
     //                      dispatch predicate, dispatchable shape, fanin >= 1
-    //   ED_FLAG_TRACKED    at least one candidate names this task as a producer,
-    //                      so its publication state must be recorded
+    //   ED_FLAG_TRACKED    a consumer needs this task's placement state, either
+    //                      as a direct input or as part of its predecessor Graph
     uint8_t ed_flags{0};
 
     ChipTaskState initial_task_state{CHIP_TASK_PENDING};  // Host-established state, immutable during execution

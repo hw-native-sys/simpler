@@ -810,6 +810,8 @@ TEST(GraphExecutionReplay, RootStagingVerdictWithholdsCandidate) {
         {"shell the host did not qualify", TestRoot::ORDINARY, 0},
         {"predicated root", TestRoot::PREDICATED, ED_FLAG_CANDIDATE},
         {"dummy root", TestRoot::DUMMY, ED_FLAG_CANDIDATE},
+        {"predicated prestage root", TestRoot::PREDICATED, ED_FLAG_GRAPH_PRESTAGE},
+        {"dummy prestage root", TestRoot::DUMMY, ED_FLAG_GRAPH_PRESTAGE},
     };
 
     for (const Case &test_case : cases) {
@@ -838,6 +840,22 @@ TEST(GraphExecutionReplay, RootStagingVerdictWithholdsCandidate) {
         );
         EXPECT_EQ(execution->task_at(0).slot.ed_flags & ED_FLAG_CANDIDATE, 0);
     }
+}
+
+TEST(GraphExecutionReplay, ExplicitPrestageHintQualifiesRootWithoutChangingReadiness) {
+    const auto definition = make_test_definition(0x1234, 0x1000);
+    const TestDefinitionObject object(definition);
+    OuterHeap heap(definition);
+    GraphExecution *execution = heap.initialize_execution(object, 0x2000, 17);
+    ASSERT_NE(execution, nullptr);
+    auto &shell = *execution->outer_slot;
+    shell.ed_flags = ED_FLAG_GRAPH_PRESTAGE;
+    ASSERT_EQ(
+        graph_execution_materialize_slice(shell, *execution, heap.image(), 2), GraphMaterializeResult::MATERIALIZED
+    );
+    EXPECT_NE(execution->task_at(0).slot.ed_flags & ED_FLAG_CANDIDATE, 0);
+    EXPECT_FALSE(graph_execution_external_ready(*execution));
+    EXPECT_FALSE(execution->is_completed(0));
 }
 
 // ED_FLAG_CANDIDATE stopped being inert once materialization began replaying it
@@ -1418,4 +1436,64 @@ TEST(GraphExecutionPipeline, IndependentSlotsPrepareWithoutSharingReadinessOrTop
     EXPECT_NE(a->fanin_offsets, b->fanin_offsets);
     EXPECT_EQ(a->published_tasks.load(), 0);
     EXPECT_EQ(b->published_tasks.load(), 0);
+}
+
+TEST(GraphExecutionPipeline, PrestageHintResetDoesNotLeakIntoNextInvocation) {
+    GraphTaskArgs args;
+    EXPECT_FALSE(args.prestage_roots());
+    args.set_prestage_roots();
+    args.add_scalar(17);
+    EXPECT_TRUE(args.prestage_roots());
+    args.reset();
+    EXPECT_FALSE(args.prestage_roots());
+    EXPECT_EQ(args.scalar_count(), 0);
+}
+
+TEST(GraphExecutionPipeline, FrontierWithoutCandidateIsRejectedBeforePublication) {
+    auto definition = make_test_definition(0x1234, 0x1000);
+    auto *graph = reinterpret_cast<Graph *>(definition.data());
+    auto *tasks = reinterpret_cast<SubTaskDefinition *>(definition.data() + graph->off_sub_tasks);
+    tasks[1].ed_flags = ED_FLAG_GRAPH_FRONTIER;
+    const TestDefinitionObject object(definition);
+    OuterHeap heap(definition);
+    EXPECT_EQ(heap.initialize_execution(object, 0x2000, 17), nullptr);
+}
+
+TEST(GraphExecutionPipeline, UnhintedExecutionDoesNotTrackUnusedTerminalFrontiers) {
+    auto image = make_test_definition(0x1234, 0x1000);
+    auto *definition = reinterpret_cast<Graph *>(image.data());
+    auto *tasks = reinterpret_cast<SubTaskDefinition *>(image.data() + definition->off_sub_tasks);
+    tasks[1].ed_flags = ED_FLAG_CANDIDATE | ED_FLAG_TRACKED | ED_FLAG_GRAPH_FRONTIER;
+    const TestDefinitionObject object(image);
+    OuterHeap heap(image);
+    auto *execution = heap.initialize_execution(object, 0x2000, 17);
+    ASSERT_NE(execution, nullptr);
+    auto &shell = *execution->outer_slot;
+    ASSERT_EQ(
+        graph_execution_materialize_slice(shell, *execution, heap.image(), 2), GraphMaterializeResult::MATERIALIZED
+    );
+    EXPECT_EQ(execution->task_at(1).slot.ed_flags & (ED_FLAG_GRAPH_FRONTIER | ED_FLAG_TRACKED), 0);
+    EXPECT_NE(execution->task_at(1).slot.ed_flags & ED_FLAG_CANDIDATE, 0);
+    EXPECT_EQ(execution->task_at(0).slot.ed_flags & ED_FLAG_TRACKED, 0);
+}
+
+TEST(GraphExecutionPipeline, RequestedProducerTracksEveryKernelPlacement) {
+    auto image = make_test_definition(0x1234, 0x1000);
+    auto *definition = reinterpret_cast<Graph *>(image.data());
+    auto *tasks = reinterpret_cast<SubTaskDefinition *>(image.data() + definition->off_sub_tasks);
+    tasks[1].ed_flags = ED_FLAG_CANDIDATE | ED_FLAG_TRACKED | ED_FLAG_GRAPH_FRONTIER;
+    const TestDefinitionObject object(image);
+    OuterHeap heap(image);
+    auto *execution = heap.initialize_execution(object, 0x2000, 17);
+    ASSERT_NE(execution, nullptr);
+    auto &shell = *execution->outer_slot;
+    shell.ed_flags |= ED_FLAG_GRAPH_PRESTAGE_PRODUCER;
+    ASSERT_EQ(
+        graph_execution_materialize_slice(shell, *execution, heap.image(), 2), GraphMaterializeResult::MATERIALIZED
+    );
+    EXPECT_EQ(
+        execution->task_at(1).slot.ed_flags & (ED_FLAG_GRAPH_FRONTIER | ED_FLAG_TRACKED),
+        ED_FLAG_GRAPH_FRONTIER | ED_FLAG_TRACKED
+    );
+    EXPECT_EQ(execution->task_at(0).slot.ed_flags, ED_FLAG_TRACKED);
 }

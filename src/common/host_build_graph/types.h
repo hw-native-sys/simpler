@@ -964,10 +964,16 @@ inline constexpr int32_t GRAPH_MAX_SCALAR_ARGS = 64;
  * fixed-size.
  *
  * A type of its own rather than an alias of Arg, because generating a parameter list is
- * something only a Graph does: the one method below writes the slot arrays directly,
- * which is why they are protected rather than private.
+ * something only a Graph does. The boundary also owns its invocation's root-preparation hint.
  */
 struct GraphTaskArgs : InheritableArg<GRAPH_MAX_TENSOR_ARGS, GRAPH_MAX_SCALAR_ARGS> {
+    void set_prestage_roots(bool enabled = true) { prestage_roots_ = enabled; }
+    bool prestage_roots() const { return prestage_roots_; }
+    void reset() {
+        InheritableArg<GRAPH_MAX_TENSOR_ARGS, GRAPH_MAX_SCALAR_ARGS>::reset();
+        prestage_roots_ = false;
+    }
+
     /**
      * Existing tensors only: a Graph boundary cannot take a runtime-allocated output.
      *
@@ -1017,6 +1023,9 @@ struct GraphTaskArgs : InheritableArg<GRAPH_MAX_TENSOR_ARGS, GRAPH_MAX_SCALAR_AR
         }
         scalar_count_ = count;
     }
+
+private:
+    bool prestage_roots_{false};
 };
 
 // ChipTaskArgs — chip-level entry-arg holding the orchestration entry's

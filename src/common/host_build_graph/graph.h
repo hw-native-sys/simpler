@@ -91,7 +91,7 @@ struct SubTaskDefinition {
     int32_t kernel_id[SUBTASK_SLOT_COUNT];
     LaneMask active_mask;
     uint8_t task_attrs;
-    // Early-dispatch verdicts (ED_FLAG_CANDIDATE / ED_FLAG_TRACKED), decided once
+    // Early-dispatch candidate, tracked-producer and terminal-frontier flags, decided once
     // per recorded shape rather than per execution: a body's structure is fixed by
     // its Definition, so every execution of it qualifies the same tasks. Carries
     // the same meaning as ChipTaskSlotState::ed_flags, against the Definition's

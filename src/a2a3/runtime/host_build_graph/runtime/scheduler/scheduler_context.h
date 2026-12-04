@@ -241,10 +241,12 @@ private:
     struct TaskIntake {
         int32_t next_host_task{0};
         int32_t next_graph_task{0};
+        GraphExecution *prestage_head{nullptr};
+        GraphExecution *prestage_tail{nullptr};
     };
     TaskIntake intake_[MAX_AICPU_THREADS];
     bool has_pending_intake(int32_t thread_idx) const {
-        return intake_[thread_idx].next_host_task < total_tasks_ ||
+        return intake_[thread_idx].prestage_head != nullptr || intake_[thread_idx].next_host_task < total_tasks_ ||
                (thread_plan_.has_graphs && thread_idx < thread_plan_.scheduler_count() &&
                 intake_[thread_idx].next_graph_task < total_tasks_);
     }

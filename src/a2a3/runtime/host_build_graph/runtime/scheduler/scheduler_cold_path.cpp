@@ -1283,6 +1283,17 @@ int32_t SchedulerContext::intake_tasks(int32_t thread_idx) {
         ++progress;
     }
     if (!thread_plan_.has_graphs || thread_idx == thread_plan_.resolution_thread()) return progress;
+    // One round-robin retry per pass bounds added work and never runs on P.
+    if (auto *pending = cursor.prestage_head) {
+        cursor.prestage_head = pending->prestage_next;
+        if (cursor.prestage_head == nullptr) cursor.prestage_tail = nullptr;
+        pending->prestage_next = nullptr;
+        if (!sched_->service_graph_prestage(*pending)) {
+            if (cursor.prestage_tail) cursor.prestage_tail->prestage_next = pending;
+            else cursor.prestage_head = pending;
+            cursor.prestage_tail = pending;
+        }
+    }
     const int32_t graph_stride = thread_plan_.scheduler_count();
     for (int32_t n = 0; n < GRAPH_MATERIALIZE_SLICE_TASKS && cursor.next_graph_task < total_tasks_; ++n) {
         const int32_t id = cursor.next_graph_task;
@@ -1301,6 +1312,11 @@ int32_t SchedulerContext::intake_tasks(int32_t thread_idx) {
             if (sched_->sm_header->sched_error_code.load(std::memory_order_acquire) != SIMPLER_ERROR_NONE) return -1;
             progress += end - admitted;
             if (end < execution->task_count) break;
+            if (execution->prestage_previous != nullptr) {
+                if (cursor.prestage_tail) cursor.prestage_tail->prestage_next = execution;
+                else cursor.prestage_head = execution;
+                cursor.prestage_tail = execution;
+            }
         } else if (admitted < execution->task_count) {
             break;
         }
