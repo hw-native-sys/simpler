@@ -745,6 +745,47 @@ def kernel_symbol_runtime(tmp_path_factory):
     return build
 
 
+@pytest.mark.skipif(sys.platform != "linux", reason="uses LD_PRELOAD to interpose C++ allocations")
+def test_leased_submit_translates_unadmitted_allocation_failure(tmp_path, kernel_symbol_runtime):
+    source = Path(__file__).resolve().parents[1] / "cpp/support/chip_run_allocation_fault.cpp"
+    library = tmp_path / "libchip_run_allocation_fault.so"
+    subprocess.run(["c++", "-std=c++17", "-shared", "-fPIC", str(source), "-o", str(library)], check=True)
+    program = """
+import ctypes, os, sys
+import _task_interface as native
+
+arm = ctypes.CDLL(sys.argv[1]).fail_chip_run_allocation_after
+arm.argtypes = [ctypes.c_int]
+arm.restype = None
+worker = native._ChipWorker()
+worker.init(sys.argv[2], os.devnull, os.devnull, "", 0)
+args, config = native.ChipStorageTaskArgs(), native.CallConfig()
+submit = worker._submit_chip_run_materialized
+try:
+    for fail_after in (0, 1):
+        arm(fail_after)
+        try:
+            submit(0, args, config, 0, 2, 17, 41, 0, 1, False)
+        except MemoryError as exc:
+            assert type(exc) is native._UnadmittedAllocationError, type(exc)
+        else:
+            raise AssertionError("leased submission unexpectedly succeeded")
+finally:
+    arm(-1)
+    worker.finalize()
+"""
+    preload = os.pathsep.join(filter(None, (str(library), os.environ.get("LD_PRELOAD"))))
+    result = subprocess.run(
+        [sys.executable, "-c", program, str(library), str(kernel_symbol_runtime())],
+        env=dict(os.environ, LD_PRELOAD=preload),
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
 @pytest.fixture(params=[1, 2], ids=["serial-grant1", "staged-grant2"])
 def semantic_terminal_owner(monkeypatch, kernel_symbol_runtime, request):
     """Real forked child and native lane; only the runtime transport is a CPU DSO."""
