@@ -24,7 +24,8 @@
 namespace remote_l3 {
 
 // Tasks carry explicit domain identities for target-side context scalar binding.
-static constexpr uint32_t PROTOCOL_VERSION = 5;
+// CallConfig includes enable_l0_swimlane before enable_dump_args.
+static constexpr uint32_t PROTOCOL_VERSION = 6;
 inline constexpr size_t FRAME_HEADER_BYTES = 40;
 static constexpr uint32_t MAX_FRAME_PAYLOAD_BYTES = 16U * 1024U * 1024U;
 static constexpr uint32_t MAX_STRING_BYTES = 1024U;

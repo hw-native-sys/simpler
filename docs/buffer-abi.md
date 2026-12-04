@@ -230,7 +230,8 @@ so a host-only write changes only the host backing; it does not update the separ
 device argument. To read a prior device result on the host, wait and explicitly
 copy it before submitting the next call. The caller retains host backing through
 completion; argument registration does not transfer its ownership.
- Remote protocol v4
+
+Remote protocol v6
 represents only legacy location defaults: its encoder rejects other per-call
 requests before emitting a payload instead of silently dropping them.
 Tensor/ChipTensor sizes remain 144/72 bytes; the internal ChipTensor carrier uses

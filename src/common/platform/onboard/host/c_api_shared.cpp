@@ -2432,6 +2432,9 @@ int simpler_launch_run_joined(DeviceContextHandle ctx, RuntimeHandle runtime, Ru
     // nothing: the run is still Prepared and still launchable once it reaches
     // the front. Only a malformed request is an error.
     if (joined_native_launch_supported_impl() == 0) return PTO_RUNTIME_ERR_UNSUPPORTED;
+    // Host-side L0 channels must be armed before device submission. A queued
+    // predecessor wait cannot order this device-wide operation.
+    if (state->config.enable_l0_swimlane || ahead->config.enable_l0_swimlane) return PTO_RUNTIME_ERR_UNSUPPORTED;
     if (!state->runner->ready_to_join_launch()) {
         LOG_INFO(
             "simpler_launch_run_joined: the runner cannot order a run behind another right now (%s)", state->trace_attrs

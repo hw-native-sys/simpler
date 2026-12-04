@@ -28,7 +28,8 @@ from .remote_l3_limits import FRAME_HEADER_BYTES, MAX_FRAME_PAYLOAD_BYTES
 from .task_interface import MAX_TENSOR_DIMS, CallConfig, DataType
 
 # Tasks carry explicit domain identities for target-side context scalar binding.
-PROTOCOL_VERSION = 5
+# CallConfig includes enable_l0_swimlane before enable_dump_args.
+PROTOCOL_VERSION = 6
 MAX_STRING_BYTES = 1024
 MAX_ERROR_BYTES = 4096
 MAX_TENSORS = 4096
@@ -455,6 +456,7 @@ def decode_call_config(reader: _Reader) -> CallConfig:
     cfg = CallConfig()
     cfg.aicpu_thread_num = reader.i32()
     cfg.enable_chip_swimlane = reader.i32()
+    cfg.enable_l0_swimlane = bool(reader.i32())
     cfg.enable_dump_args = reader.i32()
     cfg.enable_pmu = reader.i32()
     cfg.enable_dep_gen = bool(reader.i32())

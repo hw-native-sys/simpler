@@ -18,6 +18,7 @@
 #include <thread>
 
 #include "aicpu/device_run_result_base_aicpu.h"
+#include "common/l0_profiling.h"
 #include "runtime.h"
 #include "scheduler/scheduler_context.h"
 
@@ -32,7 +33,15 @@ bool diagnostic_registers = false;
 uint64_t diagnostic_cond = 0;
 uint64_t diagnostic_dmb = 0;
 int diagnostic_reads = 0;
+int snapshots = 0;
+std::array<int, kCores> snapshot_types{};
 }  // namespace
+
+extern "C" void simpler_aicpu_l0_snapshot() { ++snapshots; }
+void l0_live_capture_note_core_type(uint32_t physical_id, bool is_aic) {
+    ASSERT_LT(physical_id, snapshot_types.size());
+    snapshot_types[physical_id] = is_aic;
+}
 
 uint64_t platform_aicore_exit_deadline() { return ++deadlines; }
 uint64_t read_reg(uint64_t address, RegId reg) {
@@ -117,6 +126,8 @@ protected:
         silent_core = false;
         diagnostic_registers = false;
         diagnostic_reads = 0;
+        snapshots = 0;
+        snapshot_types.fill(-1);
         for (auto &count : retirements)
             count.store(0);
         runtime->dev.worker_count = kCores;
@@ -245,6 +256,57 @@ TEST_F(SchedulerRetirement, EmergencyBeforeInitializationRetiresLateCores) {
     expect_once();
     EXPECT_EQ(context->shutdown(0), 0);
     EXPECT_EQ(context->shutdown(1), 0);
+    expect_once();
+}
+
+TEST_F(SchedulerRetirement, FailedEmergencyRetirementBlocksTerminalSnapshot) {
+    SchedulerRetirementTestPeer::open_cores(*context);
+    context->assign_own_clusters(0);
+    context->assign_own_clusters(1);
+    silent_core = true;
+
+    context->abort_and_shutdown(runtime.get());
+
+    EXPECT_EQ(context->shutdown(0), 0);
+    EXPECT_EQ(context->shutdown(1), 0);
+    EXPECT_FALSE(context->snapshot_retired_l0_cores(*runtime));
+    EXPECT_EQ(snapshots, 0);
+    expect_once();
+}
+
+TEST_F(SchedulerRetirement, RetirementProofRequiresEveryCoreAcknowledgement) {
+    SchedulerRetirementTestPeer::open_cores(*context);
+    context->assign_own_clusters(0);
+    context->assign_own_clusters(1);
+    for (int i = 0; i < kCores; ++i) {
+        runtime->get_workers()[i].physical_core_id = kCores - 1 - i;
+        runtime->get_workers()[i].core_type = i % 3 == 0 ? CoreType::AIC : CoreType::AIV;
+    }
+    EXPECT_FALSE(context->snapshot_retired_l0_cores(*runtime));
+    ASSERT_EQ(context->shutdown(0), 0);
+    EXPECT_FALSE(context->snapshot_retired_l0_cores(*runtime));
+    ASSERT_EQ(context->shutdown(1), 0);
+    EXPECT_EQ(snapshots, 0);
+    EXPECT_TRUE(context->snapshot_retired_l0_cores(*runtime));
+    EXPECT_EQ(snapshots, 1);
+    EXPECT_EQ(snapshot_types, (std::array<int, kCores>{0, 0, 1, 0, 0, 1}));
+
+    context->deinit();
+    ASSERT_EQ(context->pre_handshake_init(runtime.get(), 3, 2, 0), 0);
+    EXPECT_FALSE(context->snapshot_retired_l0_cores(*runtime));
+    ASSERT_EQ(context->shutdown(0), 0);
+    EXPECT_FALSE(context->snapshot_retired_l0_cores(*runtime));
+}
+
+TEST_F(SchedulerRetirement, OrdinaryShutdownDoesNotTouchSampler) {
+    SchedulerRetirementTestPeer::open_cores(*context);
+    context->assign_own_clusters(0);
+    context->assign_own_clusters(1);
+
+    EXPECT_EQ(context->shutdown(0), 0);
+    EXPECT_EQ(context->shutdown(1), 0);
+    EXPECT_EQ(snapshots, 0);
+    EXPECT_EQ(snapshot_types, (std::array<int, kCores>{-1, -1, -1, -1, -1, -1}));
     expect_once();
 }
 

@@ -1470,7 +1470,7 @@ TEST(MpiGroupMailboxTransport, GroupProgressSubmitAndPollRoundTrip) {
     EXPECT_EQ(mailbox_state(mailbox, OFF_REQUEST_STATE), static_cast<int32_t>(RequestState::IDLE));
 }
 
-TEST(RemoteEndpoint, TransferRequestReachesTheV4GateBeforeAnyFrameIsSent) {
+TEST(RemoteEndpoint, ValidatesTensorTransferBeforeSendingAFrame) {
     for (TensorTransfer transfer : {TensorTransfer::NONE, TensorTransfer::H2D}) {
         SCOPED_TRACE(static_cast<int>(transfer));
         Ring ring;
@@ -1497,7 +1497,10 @@ TEST(RemoteEndpoint, TransferRequestReachesTheV4GateBeforeAnyFrameIsSent) {
                 endpoint.submit_progress(&ring, dispatch);
                 ADD_FAILURE() << "remote encoding must not erase an explicit HOST/NONE request";
             } catch (const std::runtime_error &error) {
-                EXPECT_NE(std::string(error.what()).find("remote protocol"), std::string::npos);
+                EXPECT_NE(
+                    std::string(error.what()).find("protocol version " + std::to_string(remote_l3::PROTOCOL_VERSION)),
+                    std::string::npos
+                );
             }
             EXPECT_TRUE(transport->last_frame.empty());
         } else {

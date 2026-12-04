@@ -4396,7 +4396,7 @@ int DeviceRunnerBase::validate_caller_stream(rtStream_t caller) {
 bool DeviceRunnerBase::caller_diagnostics_supported(const PreparedExecution &prepared) const {
     const auto &dfx = prepared.dfx;
     if (!dfx.diagnostics_any()) return true;
-    if (dfx.dep_gen_enabled || dfx.output_prefix.empty()) return false;
+    if (dfx.l0_swimlane_enabled() || dfx.dep_gen_enabled || dfx.output_prefix.empty()) return false;
     if (dfx.chip_swimlane_enabled())
         return supports_caller_swimlane() && !dfx.dump_args_enabled() && !dfx.pmu_enabled && !dfx.scope_stats_enabled;
     if (dfx.dump_args_enabled()) return supports_caller_args_dump() && !dfx.pmu_enabled && !dfx.scope_stats_enabled;
@@ -4449,9 +4449,11 @@ int DeviceRunnerBase::finish_caller_submission(ActiveExecution &active) {
     return retire_rc;
 }
 
-int DeviceRunnerBase::queue_run_entry(PreparedExecution &prepared, LaunchProgressSink &sink) {
+int DeviceRunnerBase::queue_run_entry(
+    PreparedExecution &prepared, LaunchProgressSink &sink, std::function<int()> after_publish
+) {
     return submission_storage_[prepared.pipeline_slot]->caller_order->fork(prepared.identity, sink, [&] {
-        const int rc = publish_for_launch(prepared.kernel_args, prepared.streams.aicpu, sink);
+        int rc = publish_for_launch(prepared.kernel_args, prepared.streams.aicpu, sink);
         if (rc == 0 && prepared.kernel_args.args.run_result_data_base != 0) {
             std::lock_guard<std::mutex> lock(run_result_mu_);
             run_result_storage_.at(prepared.identity.run_epoch).initialized = true;
@@ -4459,6 +4461,7 @@ int DeviceRunnerBase::queue_run_entry(PreparedExecution &prepared, LaunchProgres
         if (rc == 0 && prepared.kernel_args.args.device_wall_data_base != 0) {
             device_timing_armed_[prepared.pipeline_slot] = true;
         }
+        if (rc == 0 && after_publish) rc = after_publish();
         return rc;
     });
 }
@@ -5011,6 +5014,7 @@ std::optional<int> DeviceRunnerBase::progress_execution_proofs(ActiveExecution &
 std::optional<int> DeviceRunnerBase::advance_execution_proofs(ActiveExecution &active, bool cooperative) {
     if (active.prepared == nullptr) return PTO_RUNTIME_ERR_INVALID_STATE;
     PreparedExecution &prepared = *active.prepared;
+    if (prepared.retirement_device_rc != 0) return prepared.retirement_device_rc;
     const int timeout_ms = timeout_config_.stream_sync_timeout_ms;
     if (!prepared.physical_complete) {
         const RunBoundaryWait observed = wait_and_retain_run_boundaries(
@@ -5612,6 +5616,10 @@ bool DeviceRunnerBase::can_join_diagnostic_run(const PreparedExecution &succ, co
 bool DeviceRunnerBase::classify_joined_diagnostic_run(
     const PreparedExecution &succ, const PreparedExecution &pred, const char **declined_by
 ) const {
+    if (succ.config.enable_l0_swimlane || pred.config.enable_l0_swimlane) {
+        *declined_by = "L0 capture requires an exclusive launch";
+        return false;
+    }
     // Configuration first, as one verdict: execution mode, agreeing settings
     // across all five device owners, and two distinct pipeline slots. Deciding
     // it there keeps the resource reads below off a pair its settings have
