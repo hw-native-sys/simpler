@@ -37,18 +37,18 @@ inline bool graph_argument_layout_child(
            (!predicate || reserve(64, predicate_offset));
 }
 
-inline bool graph_native_argument_storage_bytes(const Graph &definition, uint64_t *bytes) {
-    if (bytes == nullptr || definition.task_count <= 0 || definition.task_count > SUB_TASK_MAX_NUM ||
-        definition.off_sub_tasks > definition.total_bytes ||
-        static_cast<uint64_t>(definition.task_count) >
-            (definition.total_bytes - definition.off_sub_tasks) / sizeof(SubTaskDefinition))
+inline bool graph_native_argument_storage_bytes(const Graph &recorded_graph, uint64_t *bytes) {
+    if (bytes == nullptr || recorded_graph.task_count <= 0 || recorded_graph.task_count > SUB_TASK_MAX_NUM ||
+        recorded_graph.off_sub_tasks > recorded_graph.total_bytes ||
+        static_cast<uint64_t>(recorded_graph.task_count) >
+            (recorded_graph.total_bytes - recorded_graph.off_sub_tasks) / sizeof(GraphSubTask))
         return false;
     uint64_t cursor = 0;
-    for (int32_t i = 0; i < definition.task_count; ++i) {
-        SubTaskDefinition task{};
+    for (int32_t i = 0; i < recorded_graph.task_count; ++i) {
+        GraphSubTask task{};
         std::memcpy(
             &task,
-            reinterpret_cast<const uint8_t *>(&definition) + definition.off_sub_tasks +
+            reinterpret_cast<const uint8_t *>(&recorded_graph) + recorded_graph.off_sub_tasks +
                 static_cast<uint64_t>(i) * sizeof(task),
             sizeof(task)
         );

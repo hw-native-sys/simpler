@@ -30,7 +30,7 @@ PHASE_LABELS = {
     "generated_args": "Generate Arguments",
     "record_handoff": "Recorder Handoff",
     "record_sub_task": "Record Subtask",
-    "build_definition": "Build Definition",
+    "build_graph_image": "Build Graph Image",
     "graph_commit": "Commit Graph",
     "recording_wait": "Wait Recorder",
     "graph_pack": "Graph Pack",
@@ -228,7 +228,7 @@ def _present(event, role):
             "graph_begin": "cq_build_running",
             "graph_submit": "rail_response",
             "submit_task": "rail_response",
-            "build_definition": "cq_build_passed",
+            "build_graph_image": "cq_build_passed",
             "graph_pack": "cq_build_attempt_runnable",
             "arena_h2d": "good",
         }.get(args.get("phase"), event["cname"])

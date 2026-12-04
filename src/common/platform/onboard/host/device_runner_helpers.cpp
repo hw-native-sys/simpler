@@ -154,7 +154,7 @@ int KernelArgsHelper::prepare_runtime_args(
     slot_ = &slot;
     plan_ = plan;
     // Captured with the snapshot: the length this run's descriptor names for its
-    // Definition section, which the publication compares against what the bind
+    // Graph section, which the publication compares against what the bind
     // staged on the slot.
     graph_section_bytes_ = runtime_graph_section_bytes(host_runtime);
     launch_metadata_ = std::move(slot.staged_launch_metadata);

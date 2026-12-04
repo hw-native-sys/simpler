@@ -14,22 +14,22 @@
 #include "native_graph_plan.h"
 #include "common/host_build_graph/hbg_graph_image_test_support.h"
 
-TEST(WseGraphDefinitionFlags, AcceptsRecordedTerminalPublicationFrontier) {
-    auto image = make_test_definition(0x1234, 0x1000);
-    auto *definition = reinterpret_cast<Graph *>(image.data());
-    auto *tasks = reinterpret_cast<SubTaskDefinition *>(image.data() + definition->off_sub_tasks);
+TEST(WseGraphImageFlags, AcceptsRecordedTerminalPublicationFrontier) {
+    auto image = make_test_graph_image(0x1234, 0x1000);
+    auto *recorded_graph = reinterpret_cast<Graph *>(image.data());
+    auto *tasks = reinterpret_cast<GraphSubTask *>(image.data() + recorded_graph->off_sub_tasks);
     tasks[1].ed_flags = ED_FLAG_CANDIDATE | ED_FLAG_TRACKED | ED_FLAG_GRAPH_FRONTIER;
     NativeGraphPlan plan;
     std::string error;
-    EXPECT_TRUE(native_graph_plan_definition(image.data(), image.size(), 0x1234, &plan, &error)) << error;
+    EXPECT_TRUE(native_graph_plan_template(image.data(), image.size(), 0x1234, &plan, &error)) << error;
 }
 
-TEST(WseGraphDefinitionFlags, RejectsFrontierWithoutCandidate) {
-    auto image = make_test_definition(0x1234, 0x1000);
-    auto *definition = reinterpret_cast<Graph *>(image.data());
-    auto *tasks = reinterpret_cast<SubTaskDefinition *>(image.data() + definition->off_sub_tasks);
+TEST(WseGraphImageFlags, RejectsFrontierWithoutCandidate) {
+    auto image = make_test_graph_image(0x1234, 0x1000);
+    auto *recorded_graph = reinterpret_cast<Graph *>(image.data());
+    auto *tasks = reinterpret_cast<GraphSubTask *>(image.data() + recorded_graph->off_sub_tasks);
     tasks[1].ed_flags = ED_FLAG_GRAPH_FRONTIER;
     NativeGraphPlan plan;
     std::string error;
-    EXPECT_FALSE(native_graph_plan_definition(image.data(), image.size(), 0x1234, &plan, &error));
+    EXPECT_FALSE(native_graph_plan_template(image.data(), image.size(), 0x1234, &plan, &error));
 }

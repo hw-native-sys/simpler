@@ -313,12 +313,12 @@ static int publish_graph_section(
     }
 }
 
-static void get_graph_definition_staging(void *runner_ctx, uint32_t pipeline_slot, void **addr, size_t *size) {
+static void get_graph_staging(void *runner_ctx, uint32_t pipeline_slot, void **addr, size_t *size) {
     if (addr != nullptr) *addr = nullptr;
     if (size != nullptr) *size = 0;
     if (runner_ctx == nullptr) return;
     try {
-        static_cast<SimDeviceRunnerBase *>(runner_ctx)->get_graph_definition_staging(pipeline_slot, addr, size);
+        static_cast<SimDeviceRunnerBase *>(runner_ctx)->get_graph_staging(pipeline_slot, addr, size);
     } catch (...) {}
 }
 
@@ -583,7 +583,7 @@ static const HostApiOps g_host_api_ops = {
     .acquire_retained_temp = acquire_retained_temp,
     .acquire_graph_staging = acquire_graph_staging,
     .publish_graph_section = publish_graph_section,
-    .get_graph_definition_staging = get_graph_definition_staging,
+    .get_graph_staging = get_graph_staging,
     .acquire_scheduler_state_storage = acquire_scheduler_state_storage,
     .record_scheduler_runtime_mode = record_scheduler_runtime_mode,
     .acquire_sm_mirror = acquire_sm_mirror,

@@ -153,7 +153,7 @@ size_t runtime_device_initialized_prefix_size(const Runtime &) { return Runtime:
 size_t runtime_device_extent_size(const Runtime &) { return Runtime::device_extent_bytes(); }
 
 // Tensor arguments use the descriptor route, published on the launch stream.
-// Graph Definitions have their own launch-envelope section, independent of this plan.
+// recorded Graphs have their own launch-envelope section, independent of this plan.
 LaunchEntryArgsPlan runtime_launch_entry_args_plan(const Runtime &) { return LaunchEntryArgsPlan{}; }
 
 uint32_t runtime_graph_section_bytes(const Runtime &rt) { return rt.get_graph_section_bytes(); }

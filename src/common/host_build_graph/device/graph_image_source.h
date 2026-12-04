@@ -18,7 +18,7 @@
 #include "runtime.h"
 
 /**
- * This thread's view of the run's Graph Definition section.
+ * This thread's view of the run's recorded Graph section.
  *
  * Built where a reader is about to use it and never stored: a launch package
  * belongs to the thread that entered with it, and the completion gate is a
@@ -33,7 +33,7 @@
  * accepts the other's source, so a stale view is refused rather than decoded.
  *
  * An invalid view is the answer for a run with no Graph section at all, and its
- * caller reports the Definition as unreadable through the path it already has.
+ * caller reports the Graph as unreadable through the path it already has.
  */
 inline GraphImageView graph_image_view_for_reader(const Runtime &runtime) {
     GraphImageView view{};

@@ -44,7 +44,7 @@ namespace simpler::hbg {
 class TaskId {
 public:
     // A default-constructed handle is the invalid sentinel. The task table and the
-    // Definition image are allocated as arrays, so a default-constructible slot is
+    // Graph image are allocated as arrays, so a default-constructible slot is
     // required, and a slot no factory has filled yet must not read as a live task --
     // zero would, being a legitimate GLOBAL/local-0 mint.
     //
@@ -173,7 +173,7 @@ public:
     // is_global() first.
     //
     // A SUB_TASK's low field is its index within one modular task's body, so it is NOT
-    // unique across the modular tasks that replay one Definition — two of them hold the
+    // unique across the modular tasks that replay one Graph — two of them hold the
     // same low field for their respective first sub-task. Identity comparisons must use
     // the whole encoded word, which the parent field keeps distinct.
     constexpr int32_t local_id() const { return static_cast<int32_t>(raw_ & 0xFFFFFFFFu); }

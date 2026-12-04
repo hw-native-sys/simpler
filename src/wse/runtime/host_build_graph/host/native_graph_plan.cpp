@@ -33,11 +33,11 @@ struct Region {
 };
 
 template <typename T>
-bool section(const Graph &def, uint32_t offset, int32_t count, std::vector<Region> &regions) {
+bool section(const Graph &graph, uint32_t offset, int32_t count, std::vector<Region> &regions) {
     if (count < 0) return false;
     if (count == 0) return offset == 0;
-    if (offset < sizeof(Graph) || offset % alignof(T) != 0 || offset > def.total_bytes ||
-        static_cast<uint64_t>(count) > (def.total_bytes - offset) / sizeof(T))
+    if (offset < sizeof(Graph) || offset % alignof(T) != 0 || offset > graph.total_bytes ||
+        static_cast<uint64_t>(count) > (graph.total_bytes - offset) / sizeof(T))
         return false;
     regions.push_back({offset, offset + static_cast<uint64_t>(count) * sizeof(T)});
     return true;
@@ -50,118 +50,118 @@ T element(const std::vector<std::byte> &image, uint32_t offset, uint32_t index) 
     return value;
 }
 
-bool tensor_record_valid(const simpler::hbg::TensorData &tensor, const Graph &def, int32_t consumer) {
+bool tensor_record_valid(const simpler::hbg::TensorData &tensor, const Graph &graph, int32_t consumer) {
     const TaskId owner = tensor.owner_task_id;
     if (tensor.ndims == 0 || tensor.ndims > MAX_TENSOR_DIMS ||
         (tensor.address_space != AddressSpace::HOST && tensor.address_space != AddressSpace::DEVICE))
         return false;
     if (owner.space() == TaskId::Space::PARAM) {
-        return owner.local_id() >= 0 && owner.local_id() < def.boundary_tensor_count &&
+        return owner.local_id() >= 0 && owner.local_id() < graph.boundary_tensor_count &&
                owner == TaskId::make_param(owner.local_id()) && tensor.buffer.addr == 0;
     }
     return owner.space() == TaskId::Space::SUB_TASK && owner.local_id() >= 0 && owner.local_id() <= consumer &&
-           tensor.buffer.addr <= def.required_heap && tensor.buffer.size <= def.required_heap - tensor.buffer.addr;
+           tensor.buffer.addr <= graph.required_heap && tensor.buffer.size <= graph.required_heap - tensor.buffer.addr;
 }
 }  // namespace
 
-bool native_graph_plan_definition(
+bool native_graph_plan_template(
     const void *image, size_t bytes, uint64_t graph_key, NativeGraphPlan *out, std::string *error
 ) {
     if (out == nullptr || image == nullptr || bytes < sizeof(Graph) || bytes > UINT32_MAX)
-        return fail(error, "invalid Definition extent");
+        return fail(error, "invalid Graph extent");
     NativeGraphPlan next;
-    std::memcpy(&next.definition, image, sizeof(Graph));
-    const auto &def = next.definition;
-    if (def.total_bytes != bytes || def.graph_key != graph_key || def.task_count <= 0 ||
-        def.task_count > SUB_TASK_MAX_NUM || def.edge_count < 0 ||
-        def.edge_count > def.task_count * (def.task_count - 1) / 2 || def.root_count <= 0 ||
-        def.root_count > def.task_count || def.boundary_tensor_count < 0 ||
-        def.boundary_tensor_count > GRAPH_MAX_TENSOR_ARGS || def.boundary_scalar_count < 0 ||
-        def.boundary_scalar_count > GRAPH_MAX_SCALAR_ARGS || def.tensor_arg_count < 0 ||
-        def.tensor_arg_count > def.task_count * MAX_TENSOR_ARGS || def.scalar_arg_count < 0 ||
-        def.scalar_arg_count > def.task_count * MAX_SCALAR_ARGS || def.predicate_count < 0 ||
-        def.predicate_count > def.task_count || def.required_heap % CHIP_ALIGN_SIZE != 0)
-        return fail(error, "invalid Definition header counts");
+    std::memcpy(&next.graph, image, sizeof(Graph));
+    const auto &graph = next.graph;
+    if (graph.total_bytes != bytes || graph.graph_key != graph_key || graph.task_count <= 0 ||
+        graph.task_count > SUB_TASK_MAX_NUM || graph.edge_count < 0 ||
+        graph.edge_count > graph.task_count * (graph.task_count - 1) / 2 || graph.root_count <= 0 ||
+        graph.root_count > graph.task_count || graph.boundary_tensor_count < 0 ||
+        graph.boundary_tensor_count > GRAPH_MAX_TENSOR_ARGS || graph.boundary_scalar_count < 0 ||
+        graph.boundary_scalar_count > GRAPH_MAX_SCALAR_ARGS || graph.tensor_arg_count < 0 ||
+        graph.tensor_arg_count > graph.task_count * MAX_TENSOR_ARGS || graph.scalar_arg_count < 0 ||
+        graph.scalar_arg_count > graph.task_count * MAX_SCALAR_ARGS || graph.predicate_count < 0 ||
+        graph.predicate_count > graph.task_count || graph.required_heap % CHIP_ALIGN_SIZE != 0)
+        return fail(error, "invalid Graph header counts");
     GraphExecutionStorageLayout legacy{};
     if (!graph_execution_storage_layout(
-            def.task_count, def.tensor_arg_count, def.scalar_arg_count, def.edge_count, &legacy
+            graph.task_count, graph.tensor_arg_count, graph.scalar_arg_count, graph.edge_count, &legacy
         ) ||
-        legacy.total_bytes != def.execution_storage_bytes)
+        legacy.total_bytes != graph.execution_storage_bytes)
         return fail(error, "invalid reserved execution storage");
     std::vector<Region> regions;
-    if (!section<int32_t>(def, def.off_fanout_offsets, def.task_count + 1, regions) ||
-        !section<uint16_t>(def, def.off_fanout_indices, def.edge_count, regions) ||
-        !section<int32_t>(def, def.off_fanin_offsets, def.task_count + 1, regions) ||
-        !section<uint16_t>(def, def.off_fanin_indices, def.edge_count, regions) ||
-        !section<uint16_t>(def, def.off_root_indices, def.root_count, regions) ||
-        !section<uint64_t>(def, def.off_sub_task_offsets, def.task_count, regions) ||
-        !section<SubTaskDefinition>(def, def.off_sub_tasks, def.task_count, regions) ||
-        !section<simpler::hbg::TensorData>(def, def.off_tensors, def.tensor_arg_count, regions) ||
-        !section<uint64_t>(def, def.off_scalars, def.scalar_arg_count, regions) ||
-        !section<GraphScalarInheritance>(def, def.off_scalar_inheritance, def.scalar_arg_count, regions) ||
-        !section<GraphPredicate>(def, def.off_predicates, def.predicate_count, regions))
-        return fail(error, "invalid Definition section extent or alignment");
+    if (!section<int32_t>(graph, graph.off_fanout_offsets, graph.task_count + 1, regions) ||
+        !section<uint16_t>(graph, graph.off_fanout_indices, graph.edge_count, regions) ||
+        !section<int32_t>(graph, graph.off_fanin_offsets, graph.task_count + 1, regions) ||
+        !section<uint16_t>(graph, graph.off_fanin_indices, graph.edge_count, regions) ||
+        !section<uint16_t>(graph, graph.off_root_indices, graph.root_count, regions) ||
+        !section<uint64_t>(graph, graph.off_sub_task_offsets, graph.task_count, regions) ||
+        !section<GraphSubTask>(graph, graph.off_sub_tasks, graph.task_count, regions) ||
+        !section<simpler::hbg::TensorData>(graph, graph.off_tensors, graph.tensor_arg_count, regions) ||
+        !section<uint64_t>(graph, graph.off_scalars, graph.scalar_arg_count, regions) ||
+        !section<GraphScalarInheritance>(graph, graph.off_scalar_inheritance, graph.scalar_arg_count, regions) ||
+        !section<GraphPredicate>(graph, graph.off_predicates, graph.predicate_count, regions))
+        return fail(error, "invalid Graph section extent or alignment");
     std::sort(regions.begin(), regions.end(), [](const auto &a, const auto &b) {
         return a.begin < b.begin;
     });
     for (size_t i = 1; i < regions.size(); ++i)
-        if (regions[i].begin < regions[i - 1].end) return fail(error, "overlapping Definition sections");
+        if (regions[i].begin < regions[i - 1].end) return fail(error, "overlapping Graph sections");
     next.image.resize(bytes);
     std::memcpy(next.image.data(), image, bytes);
     const auto in = [&](int32_t i) {
-        return element<int32_t>(next.image, def.off_fanin_offsets, i);
+        return element<int32_t>(next.image, graph.off_fanin_offsets, i);
     };
     const auto out_row = [&](int32_t i) {
-        return element<int32_t>(next.image, def.off_fanout_offsets, i);
+        return element<int32_t>(next.image, graph.off_fanout_offsets, i);
     };
-    if (in(0) != 0 || out_row(0) != 0 || in(def.task_count) != def.edge_count ||
-        out_row(def.task_count) != def.edge_count)
+    if (in(0) != 0 || out_row(0) != 0 || in(graph.task_count) != graph.edge_count ||
+        out_row(graph.task_count) != graph.edge_count)
         return fail(error, "invalid CSR endpoints");
     // A transpose built from fanin is compared with each fanout row using stamps.
     // This detects duplicates and asymmetric edge sets in O(nodes + edges).
-    std::vector<std::vector<uint16_t>> transpose(static_cast<size_t>(def.task_count));
-    std::vector<int32_t> seen(static_cast<size_t>(def.task_count), -1);
+    std::vector<std::vector<uint16_t>> transpose(static_cast<size_t>(graph.task_count));
+    std::vector<int32_t> seen(static_cast<size_t>(graph.task_count), -1);
     std::vector<uint16_t> roots;
-    for (int32_t consumer = 0; consumer < def.task_count; ++consumer) {
+    for (int32_t consumer = 0; consumer < graph.task_count; ++consumer) {
         const auto begin = in(consumer), end = in(consumer + 1);
-        if (begin < 0 || begin > end || end > def.edge_count) return fail(error, "invalid fanin CSR row");
+        if (begin < 0 || begin > end || end > graph.edge_count) return fail(error, "invalid fanin CSR row");
         if (begin == end) roots.push_back(static_cast<uint16_t>(consumer));
         for (int32_t j = begin; j < end; ++j) {
-            const auto producer = element<uint16_t>(next.image, def.off_fanin_indices, j);
+            const auto producer = element<uint16_t>(next.image, graph.off_fanin_indices, j);
             if (producer >= consumer || seen[producer] == consumer)
                 return fail(error, "duplicate or nonpreceding fanin");
             seen[producer] = consumer;
             transpose[producer].push_back(static_cast<uint16_t>(consumer));
         }
     }
-    if (roots.size() != static_cast<size_t>(def.root_count)) return fail(error, "incomplete root set");
+    if (roots.size() != static_cast<size_t>(graph.root_count)) return fail(error, "incomplete root set");
     std::fill(seen.begin(), seen.end(), -1);
-    for (int32_t i = 0; i < def.root_count; ++i) {
-        const auto root = element<uint16_t>(next.image, def.off_root_indices, i);
-        if (root >= def.task_count || in(root) != in(root + 1) || seen[root] != -1)
+    for (int32_t i = 0; i < graph.root_count; ++i) {
+        const auto root = element<uint16_t>(next.image, graph.off_root_indices, i);
+        if (root >= graph.task_count || in(root) != in(root + 1) || seen[root] != -1)
             return fail(error, "invalid or duplicate root");
         seen[root] = 0;
     }
     std::fill(seen.begin(), seen.end(), -1);
-    for (int32_t producer = 0; producer < def.task_count; ++producer) {
+    for (int32_t producer = 0; producer < graph.task_count; ++producer) {
         const auto begin = out_row(producer), end = out_row(producer + 1);
-        if (begin < 0 || begin > end || end > def.edge_count ||
+        if (begin < 0 || begin > end || end > graph.edge_count ||
             static_cast<size_t>(end - begin) != transpose[producer].size())
             return fail(error, "inconsistent fanout CSR row");
         if (begin == end) next.sinks.push_back(static_cast<uint16_t>(producer));
         for (auto consumer : transpose[producer])
             seen[consumer] = producer;
         for (int32_t j = begin; j < end; ++j) {
-            const auto consumer = element<uint16_t>(next.image, def.off_fanout_indices, j);
-            if (consumer <= producer || consumer >= def.task_count || seen[consumer] != producer)
+            const auto consumer = element<uint16_t>(next.image, graph.off_fanout_indices, j);
+            if (consumer <= producer || consumer >= graph.task_count || seen[consumer] != producer)
                 return fail(error, "duplicate or asymmetric fanout");
             seen[consumer] = -1;
         }
     }
 
-    next.children.resize(static_cast<size_t>(def.task_count));
-    for (int32_t i = 0; i < def.task_count; ++i) {
-        const auto task = element<SubTaskDefinition>(next.image, def.off_sub_tasks, i);
+    next.children.resize(static_cast<size_t>(graph.task_count));
+    for (int32_t i = 0; i < graph.task_count; ++i) {
+        const auto task = element<GraphSubTask>(next.image, graph.off_sub_tasks, i);
         const TaskAttrs attrs(task.task_attrs);
         const auto mask = task.active_mask;
         const auto active = static_cast<uint32_t>(mask.count());
@@ -169,12 +169,12 @@ bool native_graph_plan_definition(
             (task.ed_flags & ~simpler::hbg::recorded_dispatch::known_flags) != 0 || task.logical_block_num <= 0 ||
             task.tensor_count < 0 || task.tensor_count > MAX_TENSOR_ARGS || task.scalar_count < 0 ||
             task.scalar_count > MAX_SCALAR_ARGS || task.tensor_offset < 0 ||
-            task.tensor_offset > def.tensor_arg_count ||
-            task.tensor_count > def.tensor_arg_count - task.tensor_offset || task.scalar_offset < 0 ||
-            task.scalar_offset > def.scalar_arg_count ||
-            task.scalar_count > def.scalar_arg_count - task.scalar_offset || task.total_output_size < 0 ||
+            task.tensor_offset > graph.tensor_arg_count ||
+            task.tensor_count > graph.tensor_arg_count - task.tensor_offset || task.scalar_offset < 0 ||
+            task.scalar_offset > graph.scalar_arg_count ||
+            task.scalar_count > graph.scalar_arg_count - task.scalar_offset || task.total_output_size < 0 ||
             task.total_required_subtasks != task.logical_block_num * active ||
-            attrs.has_predicate() != (task.predicate_slot != 0) || task.predicate_slot > def.predicate_count ||
+            attrs.has_predicate() != (task.predicate_slot != 0) || task.predicate_slot > graph.predicate_count ||
             (attrs.has_predicate() && (active != 1 || task.logical_block_num != 1)) ||
             (attrs.requires_sync_start() && task.logical_block_num == 1) ||
             (active == 0 && (task.logical_block_num != 1 || attrs.has_predicate() || attrs.requires_sync_start())) ||
@@ -183,9 +183,10 @@ bool native_graph_plan_definition(
         if ((task.ed_flags & ED_FLAG_GRAPH_FRONTIER) != 0 &&
             ((task.ed_flags & ED_FLAG_CANDIDATE) == 0 || out_row(i) != out_row(i + 1)))
             return fail(error, "invalid Graph publication frontier");
-        const auto offset = element<uint64_t>(next.image, def.off_sub_task_offsets, i);
+        const auto offset = element<uint64_t>(next.image, graph.off_sub_task_offsets, i);
         const uint64_t output_bytes = static_cast<uint64_t>(task.total_output_size);
-        if (offset % CHIP_ALIGN_SIZE != 0 || offset > def.required_heap || output_bytes > def.required_heap - offset)
+        if (offset % CHIP_ALIGN_SIZE != 0 || offset > graph.required_heap ||
+            output_bytes > graph.required_heap - offset)
             return fail(error, "invalid child heap extent");
         auto &child = next.children[i];
         child.predicate_offset = SCHEDULER_NATIVE_NO_PREDICATE;
@@ -216,20 +217,21 @@ bool native_graph_plan_definition(
             (attrs.has_predicate() && !scheduler_layout_reserve(&next.args_bytes, 64, 64, &child.predicate_offset)))
             return fail(error, "native argument layout overflow");
         for (int32_t j = 0; j < task.tensor_count; ++j) {
-            const auto tensor = element<simpler::hbg::TensorData>(next.image, def.off_tensors, task.tensor_offset + j);
-            if (!tensor_record_valid(tensor, def, i)) return fail(error, "invalid tensor relocation");
+            const auto tensor =
+                element<simpler::hbg::TensorData>(next.image, graph.off_tensors, task.tensor_offset + j);
+            if (!tensor_record_valid(tensor, graph, i)) return fail(error, "invalid tensor relocation");
         }
         for (int32_t j = 0; j < task.scalar_count; ++j) {
             const auto ref =
-                element<GraphScalarInheritance>(next.image, def.off_scalar_inheritance, task.scalar_offset + j);
-            if (!ref.valid() || (ref.inherited() && ref.boundary_index() >= def.boundary_scalar_count))
+                element<GraphScalarInheritance>(next.image, graph.off_scalar_inheritance, task.scalar_offset + j);
+            if (!ref.valid() || (ref.inherited() && ref.boundary_index() >= graph.boundary_scalar_count))
                 return fail(error, "invalid inherited scalar index");
         }
         if (attrs.has_predicate()) {
-            const auto predicate = element<GraphPredicate>(next.image, def.off_predicates, task.predicate_slot - 1);
+            const auto predicate = element<GraphPredicate>(next.image, graph.off_predicates, task.predicate_slot - 1);
             const auto owner = predicate.operand.owner_task_id;
             const auto width = get_element_size(predicate.operand.dtype);
-            if (!tensor_record_valid(predicate.operand, def, i) ||
+            if (!tensor_record_valid(predicate.operand, graph, i) ||
                 (owner.space() == TaskId::Space::SUB_TASK && owner.local_id() == i) || predicate.op < 1 ||
                 predicate.op > 6 || predicate.elem_size != width ||
                 (width != 1 && width != 2 && width != 4 && width != 8) ||
@@ -240,24 +242,24 @@ bool native_graph_plan_definition(
                 return fail(error, "invalid child predicate");
         }
     }
-    if (next.args_bytes > def.execution_storage_bytes) next.resident_supported = false;
+    if (next.args_bytes > graph.execution_storage_bytes) next.resident_supported = false;
     if (error != nullptr) error->clear();
     *out = std::move(next);
     return true;
 }
 
 bool native_graph_plan_nodes(
-    const std::vector<uint32_t> &definition_indices, NativeGraphHostPlan *plan, std::string *error
+    const std::vector<uint32_t> &template_indices, NativeGraphHostPlan *plan, std::string *error
 ) {
-    if (plan == nullptr || definition_indices.size() > static_cast<size_t>(TaskId::GLOBAL_TASK_MAX_NUM))
+    if (plan == nullptr || template_indices.size() > static_cast<size_t>(TaskId::GLOBAL_TASK_MAX_NUM))
         return fail(error, "invalid top-level task count");
-    uint64_t nodes = definition_indices.size();
-    for (auto index : definition_indices) {
+    uint64_t nodes = template_indices.size();
+    for (auto index : template_indices) {
         if (index == SCHEDULER_NATIVE_NO_INSTANCE) continue;
-        if (index >= plan->definitions.size()) return fail(error, "unknown Definition index");
-        const auto count = plan->definitions[index].definition.task_count;
+        if (index >= plan->templates.size()) return fail(error, "unknown Graph template index");
+        const auto count = plan->templates[index].graph.task_count;
         if (count <= 0 || count > SUB_TASK_MAX_NUM ||
-            plan->definitions[index].children.size() != static_cast<size_t>(count) ||
+            plan->templates[index].children.size() != static_cast<size_t>(count) ||
             nodes > INT32_MAX - static_cast<uint64_t>(count) - 1)
             return fail(error, "expanded node count overflow");
         nodes += count + 1;
@@ -266,28 +268,28 @@ bool native_graph_plan_nodes(
     std::vector<int64_t> completion_refs;
     std::vector<SchedulerGraphInstance> instances;
     bindings.reserve(static_cast<size_t>(nodes));
-    completion_refs.reserve(definition_indices.size());
-    for (uint32_t id = 0; id < definition_indices.size(); ++id) {
-        const auto index = definition_indices[id];
+    completion_refs.reserve(template_indices.size());
+    for (uint32_t id = 0; id < template_indices.size(); ++id) {
+        const auto index = template_indices[id];
         if (index == SCHEDULER_NATIVE_NO_INSTANCE) {
             completion_refs.push_back(static_cast<int64_t>(bindings.size()));
             bindings.push_back({id, SCHEDULER_NATIVE_NO_INSTANCE, SchedulerNodeKind::TOP_KERNEL, {}});
             continue;
         }
-        const auto &definition = plan->definitions[index];
+        const auto &graph_plan = plan->templates[index];
         SchedulerGraphInstance instance{};
-        instance.definition_index = index;
+        instance.template_index = index;
         instance.original_shell_id = id;
         instance.enter_ref = static_cast<uint32_t>(bindings.size());
         instance.child_begin = instance.enter_ref + 1;
-        instance.child_count = static_cast<uint32_t>(definition.definition.task_count);
+        instance.child_count = static_cast<uint32_t>(graph_plan.graph.task_count);
         instance.exit_ref = instance.child_begin + instance.child_count;
-        instance.boundary_tensor_count = static_cast<uint32_t>(definition.definition.boundary_tensor_count);
-        instance.boundary_scalar_count = static_cast<uint32_t>(definition.definition.boundary_scalar_count);
+        instance.boundary_tensor_count = static_cast<uint32_t>(graph_plan.graph.boundary_tensor_count);
+        instance.boundary_scalar_count = static_cast<uint32_t>(graph_plan.graph.boundary_scalar_count);
         const auto invocation = static_cast<uint32_t>(instances.size());
         bindings.push_back({id, invocation, SchedulerNodeKind::GRAPH_ENTER, {}});
         for (uint32_t child = 0; child < instance.child_count; ++child) {
-            const auto kind = definition.children[child].metadata.active_mask.is_empty() ?
+            const auto kind = graph_plan.children[child].metadata.active_mask.is_empty() ?
                                   SchedulerNodeKind::CONTROL_DUMMY :
                                   SchedulerNodeKind::CHILD_KERNEL;
             bindings.push_back({child, invocation, kind, {}});
@@ -306,7 +308,7 @@ bool native_graph_plan_nodes(
 bool native_graph_plan_readonly_image(
     const NativeGraphHostPlan &plan, NativeGraphReadonlyImage *out, std::string *error
 ) {
-    if (out == nullptr || plan.definitions.empty() || plan.instances.empty() || plan.bindings.empty() ||
+    if (out == nullptr || plan.templates.empty() || plan.instances.empty() || plan.bindings.empty() ||
         plan.bindings.size() > INT32_MAX || plan.completion_refs.size() > TaskId::GLOBAL_TASK_MAX_NUM)
         return fail(error, "invalid native image population");
     NativeGraphReadonlyImage next;
@@ -315,7 +317,7 @@ bool native_graph_plan_readonly_image(
     header.header_bytes = sizeof(header);
     header.node_count = plan.bindings.size();
     header.original_task_count = plan.completion_refs.size();
-    header.definition_count = plan.definitions.size();
+    header.template_count = plan.templates.size();
     header.instance_count = plan.instances.size();
     uint64_t cursor = SCHEDULER_STATE_ALIGNMENT;
     auto reserve = [&](uint64_t count, uint64_t stride, uint64_t alignment, uint64_t *offset) {
@@ -329,7 +331,7 @@ bool native_graph_plan_readonly_image(
         ) ||
         !reserve(header.original_task_count, sizeof(int64_t), alignof(int64_t), &header.completion_refs_offset) ||
         !reserve(
-            header.definition_count, sizeof(SchedulerGraphTemplate), alignof(SchedulerGraphTemplate),
+            header.template_count, sizeof(SchedulerGraphTemplate), alignof(SchedulerGraphTemplate),
             &header.templates_offset
         ) ||
         !reserve(
@@ -337,32 +339,32 @@ bool native_graph_plan_readonly_image(
             &header.instances_offset
         ))
         return fail(error, "native readonly image overflow");
-    std::vector<SchedulerGraphTemplate> templates(plan.definitions.size());
-    for (size_t i = 0; i < plan.definitions.size(); ++i) {
-        const auto &source = plan.definitions[i];
-        const auto &def = source.definition;
-        if (def.total_bytes != source.image.size() || source.children.size() != static_cast<size_t>(def.task_count) ||
-            source.sinks.empty())
-            return fail(error, "incomplete Definition plan");
+    std::vector<SchedulerGraphTemplate> templates(plan.templates.size());
+    for (size_t i = 0; i < plan.templates.size(); ++i) {
+        const auto &source = plan.templates[i];
+        const auto &graph = source.graph;
+        if (graph.total_bytes != source.image.size() ||
+            source.children.size() != static_cast<size_t>(graph.task_count) || source.sinks.empty())
+            return fail(error, "incomplete Graph plan");
         auto &entry = templates[i];
-        entry.definition_bytes = source.image.size();
-        entry.task_count = def.task_count;
-        entry.edge_count = def.edge_count;
+        entry.graph_image_bytes = source.image.size();
+        entry.task_count = graph.task_count;
+        entry.edge_count = graph.edge_count;
         entry.sink_count = source.sinks.size();
         entry.args_bytes = source.args_bytes;
         entry.execution_count = source.execution_count;
-        entry.required_heap = def.required_heap;
-        entry.legacy_execution_storage_bytes = def.execution_storage_bytes;
-        entry.graph_key = def.graph_key;
-        if (!reserve(entry.definition_bytes, 1, GRAPH_DEFINITION_OBJECT_ALIGN, &entry.definition_offset) ||
+        entry.required_heap = graph.required_heap;
+        entry.legacy_execution_storage_bytes = graph.execution_storage_bytes;
+        entry.graph_key = graph.graph_key;
+        if (!reserve(entry.graph_image_bytes, 1, GRAPH_IMAGE_OBJECT_ALIGN, &entry.graph_image_offset) ||
             !reserve(
                 entry.task_count, sizeof(SchedulerGraphChildPlan), alignof(SchedulerGraphChildPlan),
                 &entry.child_plans_offset
             ) ||
             !reserve(entry.sink_count, sizeof(uint16_t), alignof(uint16_t), &entry.sinks_offset))
-            return fail(error, "native Definition image overflow");
-        entry.fanin_offsets_offset = entry.definition_offset + def.off_fanin_offsets;
-        entry.fanin_indices_offset = def.edge_count == 0 ? 0 : entry.definition_offset + def.off_fanin_indices;
+            return fail(error, "native Graph image overflow");
+        entry.fanin_offsets_offset = entry.graph_image_offset + graph.off_fanin_offsets;
+        entry.fanin_indices_offset = graph.edge_count == 0 ? 0 : entry.graph_image_offset + graph.off_fanin_indices;
     }
     if (!scheduler_layout_checked_align(cursor, SCHEDULER_STATE_ALIGNMENT, &header.readonly_end_offset) ||
         header.readonly_end_offset > std::numeric_limits<size_t>::max())
@@ -382,9 +384,9 @@ bool native_graph_plan_readonly_image(
     copy(header.templates_offset, templates);
     copy(header.instances_offset, plan.instances);
     for (size_t i = 0; i < templates.size(); ++i) {
-        copy(templates[i].definition_offset, plan.definitions[i].image);
-        copy(templates[i].child_plans_offset, plan.definitions[i].children);
-        copy(templates[i].sinks_offset, plan.definitions[i].sinks);
+        copy(templates[i].graph_image_offset, plan.templates[i].image);
+        copy(templates[i].child_plans_offset, plan.templates[i].children);
+        copy(templates[i].sinks_offset, plan.templates[i].sinks);
     }
     if (error != nullptr) error->clear();
     *out = std::move(next);

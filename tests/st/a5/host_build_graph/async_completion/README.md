@@ -25,7 +25,7 @@ there is no synchronous fallback or expected-failure marker.
 | `test_dependency_completion.py` | Ordinary fanin in both completion orders; two-block AIC, AIV and MIX masks 3/5/6/7; last computation versus last condition; a two-block sync-start MIX task. |
 | `test_waiter_progress.py` | C-1/C/C+1 independent waiters, with the publisher submitted later. C comes from `rt_available_aiv_count()`. A bounded AIC rescue makes a blocking implementation fail without leaving an unbounded kernel spin. |
 | `test_consumer_visibility.py` | Every candidate AIC first reads the old payload. After the AIV publishes new data and the dependency completes, the synchronous AIC consumer invalidates the affected lines and verifies the new value. |
-| `test_run_reuse.py` | Two invocations of the same single-level Graph definition with different bindings, including consumers outside Graph EXIT; retained notification windows across increasing and repeated epochs. |
+| `test_run_reuse.py` | Two invocations of the same single-level Graph with different bindings, including consumers outside Graph EXIT; retained notification windows across increasing and repeated epochs. |
 | `test_pending_close.py` | Close drains an accepted unfinished run; a never-satisfied condition reports a scheduler error and cannot run its consumer. Both negative/lifecycle cases first require a successful async probe. |
 
 The numerical oracle derives expected executions from the input task graph.

@@ -30,7 +30,7 @@
 #define SIMPLER_ERROR_SCOPE_TASKS_OVERFLOW 10  // Raised by tensormap_and_ringbuffer
 #define SIMPLER_ERROR_TENSORMAP_OVERFLOW 11    // tensormap cannot register another output
 // A submission needs more of a fixed capacity than the run has: task slots, heap bytes,
-// the compact argument pools, or the Definition cache.
+// the compact argument pools, or the Graph cache.
 #define SIMPLER_ERROR_SUBMIT_CAPACITY_EXCEEDED 12
 
 // Scheduler errors (100+), including capacity checks performed during bind.

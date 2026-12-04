@@ -138,7 +138,7 @@ void graph_body(const GraphTaskArgs &args, const BodyConfig &config) {
     CoreTaskArgs waiter;
     tensors(waiter, args);
     // Forward parameter handles: reading an instance's values while recording would
-    // freeze them into the shared Graph definition and invalidate this isolation test.
+    // freeze them into the recorded Graph and invalidate this isolation test.
     waiter.add_scalar(args.scalar(1), p.conditions, p.expected, args.scalar(0), p.tail_ms);
     const TaskId waited = rt_submit_aiv_task(1, waiter).task_id();
     // This publication waits for the Graph's own kernel to register. It must execute in this range.

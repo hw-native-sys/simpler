@@ -497,7 +497,7 @@ int DeviceRunner::prepare_execution(
     // default directly. Publish the effective count so AICPU init and DFX
     // setup match the launch gate.
     const auto plan = simpler::a2a3::HbgThreadPlan::resolve(
-        launch_aicpu_num, PLATFORM_MAX_AICPU_THREADS, runtime.has_graph_definitions()
+        launch_aicpu_num, PLATFORM_MAX_AICPU_THREADS, runtime.has_recorded_graphs()
     );
     if (!plan.valid()) {
         LOG_ERROR("Invalid active AICPU thread plan");
@@ -1091,7 +1091,7 @@ int DeviceRunner::finalize() {
     release_callable_state();
 
     unload_executor_binaries();
-    release_graph_definition_staging();
+    release_graph_staging();
     release_sm_mirrors();
     release_run_image_stagings();
 

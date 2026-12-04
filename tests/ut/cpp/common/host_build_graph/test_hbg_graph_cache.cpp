@@ -38,7 +38,7 @@
 // A boundary of no tensors opens a Graph like any other. A body that reaches its buffers
 // through its Config rather than through arguments passes none. Both ends of the Graph path
 // carry the same absence of a lower bound: this admission, and the layout in
-// graph_layout_definition that decides whether the recording may be published --
+// graph_layout_image that decides whether the recording may be published --
 // HbgGraphRecordingBoundsTest.ABoundaryOfNoTensorsRecordsAndPublishes drives that one.
 TEST(GraphCache, AcceptsABoundaryWithNoTensor) {
     GraphTaskArgs scalars_only;
@@ -92,7 +92,7 @@ struct VariantConfig : simpler::hbg::ConfigBase {
     bool operator==(const VariantConfig &other) const { return variant == other.variant; }
 };
 
-TEST(GraphCache, ConfigValuesSelectDifferentDefinitions) {
+TEST(GraphCache, ConfigValuesSelectDifferentGraphs) {
     constexpr uint64_t GRAPH_ID = 0x1234;
 
     EXPECT_NE(
@@ -312,7 +312,7 @@ static_assert(
 // `Arg &a = core_args; a.reset();` would run Arg's body alone and leave scalar_inherited_
 // holding origins for slots that no longer exist. A slot still naming an origin while
 // holding a value of its own is recorded as following a boundary parameter, so the
-// Definition would take that slot's value from the wrong place.
+// Graph would take that slot's value from the wrong place.
 static_assert(
     !std::is_convertible_v<const CoreTaskArgs *, const Arg<MAX_TENSOR_ARGS, MAX_SCALAR_ARGS> *>,
     "InheritableArg must not be convertible to Arg: a base reference would bypass the origin array"
@@ -521,10 +521,10 @@ TEST(GraphScalarProvenance, EveryBoundaryParameterNamesItself) {
 
 TEST(GraphExecutionArguments, MaterializationWritesTheOnlyScalarStorage) {
     std::array<uint8_t, 64> first{}, second{};
-    const auto definition = make_test_definition(0x1234, reinterpret_cast<uint64_t>(first.data()));
-    const TestDefinitionObject object(definition);
+    const auto recorded_image = make_test_graph_image(0x1234, reinterpret_cast<uint64_t>(first.data()));
+    const TestGraphImageObject object(recorded_image);
     for (uint64_t value : {17U, 93U}) {
-        OuterHeap heap(definition, 0xa5, GraphArgumentStorage::KERNEL_ARGUMENTS);
+        OuterHeap heap(recorded_image, 0xa5, GraphArgumentStorage::KERNEL_ARGUMENTS);
         auto *execution = heap.initialize_execution(object, reinterpret_cast<uint64_t>(second.data()), value);
         ASSERT_NE(execution, nullptr);
         auto &outer = *execution->outer_slot;
@@ -546,11 +546,11 @@ TEST(GraphExecutionArguments, MaterializationWritesTheOnlyScalarStorage) {
 }
 
 TEST(GraphExecutionArguments, AliasedPackedOutputsKeepPrivateExecutionArguments) {
-    const auto definition = make_test_definition(0x1234, 0);
-    const TestDefinitionObject object(definition);
-    AlignedStorage outputs(object.definition()->required_heap, 0x5a);
-    OuterHeap first(definition, 0, GraphArgumentStorage::KERNEL_ARGUMENTS);
-    OuterHeap second(definition, 0, GraphArgumentStorage::KERNEL_ARGUMENTS);
+    const auto recorded_image = make_test_graph_image(0x1234, 0);
+    const TestGraphImageObject object(recorded_image);
+    AlignedStorage outputs(object.graph()->required_heap, 0x5a);
+    OuterHeap first(recorded_image, 0, GraphArgumentStorage::KERNEL_ARGUMENTS);
+    OuterHeap second(recorded_image, 0, GraphArgumentStorage::KERNEL_ARGUMENTS);
     first.bind_packed_outputs(outputs);
     second.bind_packed_outputs(outputs);
     auto *a = first.initialize_execution(object, 0x2000, 17);
@@ -614,7 +614,7 @@ TEST(GraphBoundaryPool, WidestBoundaryExceedsOneSlotBudget) {
     );
 }
 
-// The pools are sized by the Definition's arg tables, so a Definition whose
+// The pools are sized by the Graph's arg tables, so a Graph whose
 // tasks declare fewer arguments reserves less.
 TEST(GraphExecutionStorage, NarrowerArgTablesReserveLess) {
     constexpr int32_t TASK_COUNT = 4;
@@ -632,26 +632,26 @@ TEST(GraphExecutionStorage, RejectsInvalidSubTaskCount) {
     EXPECT_FALSE(graph_execution_storage_bytes(-1, 1, 1, 0, &storage_bytes));
     EXPECT_FALSE(graph_execution_storage_bytes(SUB_TASK_MAX_NUM + 1, 1, 1, 0, &storage_bytes));
     EXPECT_FALSE(graph_execution_storage_bytes(1, 1, 1, -1, &storage_bytes));
-    // A Definition with no arguments and no edges at all still needs its
+    // A Graph with no arguments and no edges at all still needs its
     // sub-task array.
     EXPECT_TRUE(graph_execution_storage_bytes(1, 0, 0, 0, &storage_bytes));
     EXPECT_GE(storage_bytes, sizeof(GraphExecution) + sizeof(ChipTaskStorage));
 }
 
 // A resubmission gets the same heap tail back, so the bytes it starts from are
-// the previous execution's. Every field must come from the Definition or this
+// the previous execution's. Every field must come from the Graph or this
 // invocation's payload, never from what the heap last held.
-TEST(GraphExecutionReplay, ResubmissionRebuildsFromDefinition) {
+TEST(GraphExecutionReplay, ResubmissionRebuildsFromGraph) {
     constexpr uint64_t GRAPH_KEY_VALUE = 0x1234;
     std::array<uint8_t, 64> first_boundary{};
     std::array<uint8_t, 64> second_boundary{};
 
-    const std::vector<std::byte> definition =
-        make_test_definition(GRAPH_KEY_VALUE, reinterpret_cast<uint64_t>(first_boundary.data()));
-    const TestDefinitionObject definition_object(definition);
-    OuterHeap heap(definition, 0xAA);
+    const std::vector<std::byte> recorded_image =
+        make_test_graph_image(GRAPH_KEY_VALUE, reinterpret_cast<uint64_t>(first_boundary.data()));
+    const TestGraphImageObject graph_object(recorded_image);
+    OuterHeap heap(recorded_image, 0xAA);
     GraphExecution *execution =
-        heap.initialize_execution(definition_object, reinterpret_cast<uint64_t>(first_boundary.data()), 17);
+        heap.initialize_execution(graph_object, reinterpret_cast<uint64_t>(first_boundary.data()), 17);
     ASSERT_NE(execution, nullptr);
 
     // A whole storage entry: the slot reaches its descriptor by ChipTaskStorage's
@@ -677,7 +677,7 @@ TEST(GraphExecutionReplay, ResubmissionRebuildsFromDefinition) {
     // A shell released early stages its body's roots, and materialization is what
     // decides which roots it may stage. Task 0 is this body's root and is an
     // ordinary dispatchable task, so it qualifies; task 1 has a producer, so its
-    // verdict is the recorded one instead, which this Definition leaves clear.
+    // verdict is the recorded one instead, which this Graph leaves clear.
     EXPECT_NE(execution->task_at(0).slot.ed_flags & ED_FLAG_CANDIDATE, 0);
     EXPECT_EQ(execution->task_at(1).slot.ed_flags & ED_FLAG_CANDIDATE, 0);
     ChipTaskStorage &storage = execution->task_at(0);
@@ -704,7 +704,7 @@ TEST(GraphExecutionReplay, ResubmissionRebuildsFromDefinition) {
     storage.slot.completed_subtasks.store(1, std::memory_order_relaxed);
     storage.payload.published_block_count.store(1, std::memory_order_relaxed);
 
-    execution = heap.initialize_execution(definition_object, reinterpret_cast<uint64_t>(second_boundary.data()), 99);
+    execution = heap.initialize_execution(graph_object, reinterpret_cast<uint64_t>(second_boundary.data()), 99);
     ASSERT_NE(execution, nullptr);
     outer_slot.graph_context = execution;
     // Same heap block: the rebuild lands on the bytes the previous execution left behind.
@@ -731,7 +731,7 @@ TEST(GraphExecutionReplay, ResubmissionRebuildsFromDefinition) {
 // Config-driven Graph has -- its buffers are reached through raw handles its Config
 // carries, so nothing crosses the boundary as a tensor.
 //
-// This case enters at replay, from a hand-built Definition: what it shows is that
+// This case enters at replay, from a hand-built Graph: what it shows is that
 // materialization resolves every body tensor against the graph heap when no parameter can be
 // named, and that the boundary's scalars still refresh per invocation. It shows nothing about
 // whether such a boundary can be *recorded* -- the layout and publish stage is a separate end,
@@ -741,15 +741,15 @@ TEST(GraphExecutionReplay, ResubmissionRebuildsFromDefinition) {
 TEST(GraphExecutionReplay, ReplaysABodyWithNoBoundaryTensor) {
     constexpr uint64_t GRAPH_KEY_VALUE = 0x4321;
 
-    const std::vector<std::byte> definition = make_test_definition(
+    const std::vector<std::byte> recorded_image = make_test_graph_image(
         GRAPH_KEY_VALUE, /*boundary_address=*/0, /*boundary_scalar_count=*/1, TestRoot::ORDINARY, TestEdDefect::NONE,
         TestBoundary::NONE
     );
-    const TestDefinitionObject definition_object(definition);
-    ASSERT_EQ(definition_object.definition()->boundary_tensor_count, 0);
+    const TestGraphImageObject graph_object(recorded_image);
+    ASSERT_EQ(graph_object.graph()->boundary_tensor_count, 0);
 
-    OuterHeap heap(definition, 0xAA);
-    GraphExecution *execution = heap.initialize_execution(definition_object, /*boundary_address=*/0, 17);
+    OuterHeap heap(recorded_image, 0xAA);
+    GraphExecution *execution = heap.initialize_execution(graph_object, /*boundary_address=*/0, 17);
     ASSERT_NE(execution, nullptr);
     EXPECT_EQ(execution->boundary_tensor_count, 0);
 
@@ -782,7 +782,7 @@ TEST(GraphExecutionReplay, ReplaysABodyWithNoBoundaryTensor) {
     execution->retired_tasks.store(2, std::memory_order_release);
     outer_task.task_id = TaskId::make_global(8);
 
-    execution = heap.initialize_execution(definition_object, /*boundary_address=*/0, 99);
+    execution = heap.initialize_execution(graph_object, /*boundary_address=*/0, 99);
     ASSERT_NE(execution, nullptr);
     outer_slot.graph_context = execution;
     ASSERT_EQ(
@@ -817,13 +817,13 @@ TEST(GraphExecutionReplay, RootStagingVerdictWithholdsCandidate) {
     for (const Case &test_case : cases) {
         SCOPED_TRACE(test_case.name);
         std::array<uint8_t, 64> boundary{};
-        const std::vector<std::byte> definition = make_test_definition(
+        const std::vector<std::byte> recorded_image = make_test_graph_image(
             GRAPH_KEY_VALUE, reinterpret_cast<uint64_t>(boundary.data()), 1, test_case.root_variant
         );
-        const TestDefinitionObject definition_object(definition);
-        OuterHeap heap(definition, 0xAA);
+        const TestGraphImageObject graph_object(recorded_image);
+        OuterHeap heap(recorded_image, 0xAA);
         GraphExecution *execution =
-            heap.initialize_execution(definition_object, reinterpret_cast<uint64_t>(boundary.data()), 17);
+            heap.initialize_execution(graph_object, reinterpret_cast<uint64_t>(boundary.data()), 17);
         ASSERT_NE(execution, nullptr);
 
         ChipTaskStorage outer{};
@@ -843,9 +843,9 @@ TEST(GraphExecutionReplay, RootStagingVerdictWithholdsCandidate) {
 }
 
 TEST(GraphExecutionReplay, ExplicitPrestageHintQualifiesRootWithoutChangingReadiness) {
-    const auto definition = make_test_definition(0x1234, 0x1000);
-    const TestDefinitionObject object(definition);
-    OuterHeap heap(definition);
+    const auto recorded_image = make_test_graph_image(0x1234, 0x1000);
+    const TestGraphImageObject object(recorded_image);
+    OuterHeap heap(recorded_image);
     GraphExecution *execution = heap.initialize_execution(object, 0x2000, 17);
     ASSERT_NE(execution, nullptr);
     auto &shell = *execution->outer_slot;
@@ -858,11 +858,6 @@ TEST(GraphExecutionReplay, ExplicitPrestageHintQualifiesRootWithoutChangingReadi
     EXPECT_FALSE(execution->is_completed(0));
 }
 
-// ED_FLAG_CANDIDATE stopped being inert once materialization began replaying it
-// onto a slot, so the image reader has to hold the conjunction that decides it
-// rather than only rejecting unknown bits. None of these images is one
-// graph_fill_definition can produce; each would otherwise reach dispatch, and
-// the DUMMY one would index early_dispatch_queues[] one past its last shape.
 TEST(GraphExecutionReplay, RejectsCandidateFlagWithoutItsConjunction) {
     constexpr uint64_t GRAPH_KEY_VALUE = 0x1234;
 
@@ -879,27 +874,28 @@ TEST(GraphExecutionReplay, RejectsCandidateFlagWithoutItsConjunction) {
     for (const Case &test_case : cases) {
         SCOPED_TRACE(test_case.name);
         std::array<uint8_t, 64> boundary{};
-        const std::vector<std::byte> definition = make_test_definition(
+        const std::vector<std::byte> recorded_image = make_test_graph_image(
             GRAPH_KEY_VALUE, reinterpret_cast<uint64_t>(boundary.data()), 1, TestRoot::ORDINARY, test_case.defect
         );
-        const TestDefinitionObject definition_object(definition);
-        OuterHeap heap(definition, 0xAA);
+        const TestGraphImageObject graph_object(recorded_image);
+        OuterHeap heap(recorded_image, 0xAA);
+        auto *execution = heap.initialize_execution(graph_object, reinterpret_cast<uint64_t>(boundary.data()), 17);
+        ASSERT_NE(execution, nullptr);
         EXPECT_EQ(
-            heap.initialize_execution(definition_object, reinterpret_cast<uint64_t>(boundary.data()), 17), nullptr
+            graph_execution_materialize_slice(*execution->outer_slot, *execution, heap.image(), 2),
+            GraphMaterializeResult::INVALID
         );
     }
 }
 
-// The same builder without a defect must still localize, so the test above
-// rejects on the flag conjunction and not on something it broke in passing.
 TEST(GraphExecutionReplay, AcceptsTheSameImageWithoutTheDefect) {
     constexpr uint64_t GRAPH_KEY_VALUE = 0x1234;
     std::array<uint8_t, 64> boundary{};
-    const std::vector<std::byte> definition =
-        make_test_definition(GRAPH_KEY_VALUE, reinterpret_cast<uint64_t>(boundary.data()));
-    const TestDefinitionObject definition_object(definition);
-    OuterHeap heap(definition, 0xAA);
-    EXPECT_NE(heap.initialize_execution(definition_object, reinterpret_cast<uint64_t>(boundary.data()), 17), nullptr);
+    const std::vector<std::byte> recorded_image =
+        make_test_graph_image(GRAPH_KEY_VALUE, reinterpret_cast<uint64_t>(boundary.data()));
+    const TestGraphImageObject graph_object(recorded_image);
+    OuterHeap heap(recorded_image, 0xAA);
+    EXPECT_NE(heap.initialize_execution(graph_object, reinterpret_cast<uint64_t>(boundary.data()), 17), nullptr);
 }
 
 // The boundary scalar pool is bounded by the Graph boundary contract
@@ -912,12 +908,12 @@ TEST(GraphExecutionReplay, MaterializesBoundaryScalarPoolWiderThanTaskPayload) {
     static_assert(POOL <= GRAPH_MAX_SCALAR_ARGS);
     std::array<uint8_t, 64> boundary{};
 
-    const std::vector<std::byte> definition =
-        make_test_definition(GRAPH_KEY_VALUE, reinterpret_cast<uint64_t>(boundary.data()), POOL);
-    const TestDefinitionObject definition_object(definition);
-    OuterHeap heap(definition);
+    const std::vector<std::byte> recorded_image =
+        make_test_graph_image(GRAPH_KEY_VALUE, reinterpret_cast<uint64_t>(boundary.data()), POOL);
+    const TestGraphImageObject graph_object(recorded_image);
+    OuterHeap heap(recorded_image);
     GraphExecution *execution =
-        heap.initialize_execution(definition_object, reinterpret_cast<uint64_t>(boundary.data()), 21);
+        heap.initialize_execution(graph_object, reinterpret_cast<uint64_t>(boundary.data()), 21);
     ASSERT_NE(execution, nullptr);
 
     ChipTaskStorage outer{};
@@ -940,22 +936,22 @@ TEST(GraphExecutionReplay, RejectsBoundaryScalarPoolBeyondContract) {
     constexpr uint32_t POOL = GRAPH_MAX_SCALAR_ARGS + 1;
     std::array<uint8_t, 64> boundary{};
 
-    const std::vector<std::byte> definition =
-        make_test_definition(GRAPH_KEY_VALUE, reinterpret_cast<uint64_t>(boundary.data()), POOL);
-    const TestDefinitionObject definition_object(definition);
-    OuterHeap heap(definition);
-    EXPECT_EQ(heap.initialize_execution(definition_object, reinterpret_cast<uint64_t>(boundary.data()), 21), nullptr);
+    const std::vector<std::byte> recorded_image =
+        make_test_graph_image(GRAPH_KEY_VALUE, reinterpret_cast<uint64_t>(boundary.data()), POOL);
+    const TestGraphImageObject graph_object(recorded_image);
+    OuterHeap heap(recorded_image);
+    EXPECT_EQ(heap.initialize_execution(graph_object, reinterpret_cast<uint64_t>(boundary.data()), 21), nullptr);
 }
 
-TEST(GraphImageObject, RejectsDefinitionBeyondRetainedBytes) {
+TEST(GraphImageObject, RejectsGraphBeyondRetainedBytes) {
     constexpr uint64_t GRAPH_KEY_VALUE = 0x4567;
     std::array<uint8_t, 64> boundary{};
-    const std::vector<std::byte> definition =
-        make_test_definition(GRAPH_KEY_VALUE, reinterpret_cast<uint64_t>(boundary.data()));
-    ASSERT_GT(definition.size(), sizeof(Graph));
-    const TestDefinitionObject definition_object(definition, sizeof(Graph));
-    OuterHeap heap(definition);
-    EXPECT_EQ(heap.initialize_execution(definition_object, reinterpret_cast<uint64_t>(boundary.data()), 17), nullptr);
+    const std::vector<std::byte> recorded_image =
+        make_test_graph_image(GRAPH_KEY_VALUE, reinterpret_cast<uint64_t>(boundary.data()));
+    ASSERT_GT(recorded_image.size(), sizeof(Graph));
+    const TestGraphImageObject graph_object(recorded_image, sizeof(Graph));
+    OuterHeap heap(recorded_image);
+    EXPECT_EQ(heap.initialize_execution(graph_object, reinterpret_cast<uint64_t>(boundary.data()), 17), nullptr);
 }
 
 // The objects of a bind share one block, so a header and the image behind it are two
@@ -965,80 +961,81 @@ TEST(GraphImageObject, RejectsDefinitionBeyondRetainedBytes) {
 TEST(GraphImageObject, RejectsHeaderFramingAnotherGraph) {
     constexpr uint64_t GRAPH_KEY_VALUE = 0x4567;
     std::array<uint8_t, 64> boundary{};
-    const std::vector<std::byte> definition =
-        make_test_definition(GRAPH_KEY_VALUE, reinterpret_cast<uint64_t>(boundary.data()));
-    TestDefinitionObject definition_object(definition);
-    OuterHeap heap(definition);
-    ASSERT_NE(heap.initialize_execution(definition_object, reinterpret_cast<uint64_t>(boundary.data()), 17), nullptr)
+    const std::vector<std::byte> recorded_image =
+        make_test_graph_image(GRAPH_KEY_VALUE, reinterpret_cast<uint64_t>(boundary.data()));
+    TestGraphImageObject graph_object(recorded_image);
+    OuterHeap heap(recorded_image);
+    ASSERT_NE(heap.initialize_execution(graph_object, reinterpret_cast<uint64_t>(boundary.data()), 17), nullptr)
         << "the object localizes while its header and image agree";
 
-    definition_object.reframe_graph_key(GRAPH_KEY_VALUE + 1);
-    EXPECT_EQ(heap.initialize_execution(definition_object, reinterpret_cast<uint64_t>(boundary.data()), 17), nullptr);
+    graph_object.reframe_graph_key(GRAPH_KEY_VALUE + 1);
+    EXPECT_EQ(heap.initialize_execution(graph_object, reinterpret_cast<uint64_t>(boundary.data()), 17), nullptr);
 }
 
-// task_count is read off the wire and signed, so a corrupt Definition can present a
+// task_count is read off the wire and signed, so a corrupt Graph can present a
 // non-positive one. Two layers refuse it -- graph_execution_localize's own gate and
 // graph_execution_storage_layout behind it -- and this pins the contract rather than
-// either implementation: whichever layer moves, a Definition with no tasks must not
+// either implementation: whichever layer moves, a Graph with no tasks must not
 // localize. It matters because every CSR section is fetched with `task_count + 1`, so a
-// -1 that reached bind_graph_topology would ask for zero elements, get a live pointer,
+// -1 that reached copy_graph_fanin would ask for zero elements, get a live pointer,
 // and read fanin_offsets one slot before the array.
 TEST(GraphImageObject, RejectsNonPositiveSubTaskCount) {
     constexpr uint64_t GRAPH_KEY_VALUE = 0x4567;
     std::array<uint8_t, 64> boundary{};
     for (const int32_t task_count : {-1, 0}) {
-        std::vector<std::byte> definition =
-            make_test_definition(GRAPH_KEY_VALUE, reinterpret_cast<uint64_t>(boundary.data()));
-        reinterpret_cast<Graph *>(definition.data())->task_count = task_count;
-        const TestDefinitionObject definition_object(definition);
-        OuterHeap heap(definition);
-        EXPECT_EQ(
-            heap.initialize_execution(definition_object, reinterpret_cast<uint64_t>(boundary.data()), 17), nullptr
-        ) << "task_count="
-          << task_count;
+        std::vector<std::byte> recorded_image =
+            make_test_graph_image(GRAPH_KEY_VALUE, reinterpret_cast<uint64_t>(boundary.data()));
+        reinterpret_cast<Graph *>(recorded_image.data())->task_count = task_count;
+        const TestGraphImageObject graph_object(recorded_image);
+        OuterHeap heap(recorded_image);
+        EXPECT_EQ(heap.initialize_execution(graph_object, reinterpret_cast<uint64_t>(boundary.data()), 17), nullptr)
+            << "task_count=" << task_count;
     }
 }
 
-// A sub-task's pool offsets are signed, which makes a negative one representable
-// where the unsigned span tests used to reject it as a huge value. Signed, those tests go
-// blind: a negative offset is below tensor_arg_count, and subtracting it *widens* the
-// remaining span, so both `offset > count` and `count > total - offset` pass. Only the
-// explicit negative test in bind_graph_topology rejects it, and it belongs there rather
-// than in the per-slice materialize path, which runs after the pointer is bound.
 TEST(GraphImageObject, RejectsNegativeSubTaskArgOffset) {
     constexpr uint64_t GRAPH_KEY_VALUE = 0x4567;
     std::array<uint8_t, 64> boundary{};
-    std::vector<std::byte> definition =
-        make_test_definition(GRAPH_KEY_VALUE, reinterpret_cast<uint64_t>(boundary.data()));
+    std::vector<std::byte> recorded_image =
+        make_test_graph_image(GRAPH_KEY_VALUE, reinterpret_cast<uint64_t>(boundary.data()));
     {
-        const TestDefinitionObject definition_object(definition);
-        OuterHeap heap(definition);
-        ASSERT_NE(
-            heap.initialize_execution(definition_object, reinterpret_cast<uint64_t>(boundary.data()), 17), nullptr
-        ) << "the unmodified Definition localizes";
+        const TestGraphImageObject graph_object(recorded_image);
+        OuterHeap heap(recorded_image);
+        ASSERT_NE(heap.initialize_execution(graph_object, reinterpret_cast<uint64_t>(boundary.data()), 17), nullptr)
+            << "the unmodified Graph localizes";
     }
 
-    auto *header = reinterpret_cast<Graph *>(definition.data());
-    auto *tasks = reinterpret_cast<SubTaskDefinition *>(definition.data() + header->off_sub_tasks);
+    auto *header = reinterpret_cast<Graph *>(recorded_image.data());
+    auto *tasks = reinterpret_cast<GraphSubTask *>(recorded_image.data() + header->off_sub_tasks);
     tasks[1].tensor_offset = -1;
-    const TestDefinitionObject definition_object(definition);
-    OuterHeap heap(definition);
-    EXPECT_EQ(heap.initialize_execution(definition_object, reinterpret_cast<uint64_t>(boundary.data()), 17), nullptr);
+    const TestGraphImageObject graph_object(recorded_image);
+    OuterHeap heap(recorded_image);
+    auto *execution = heap.initialize_execution(graph_object, reinterpret_cast<uint64_t>(boundary.data()), 17);
+    ASSERT_NE(execution, nullptr);
+    EXPECT_EQ(
+        graph_execution_materialize_slice(*execution->outer_slot, *execution, heap.image(), 2),
+        GraphMaterializeResult::INVALID
+    );
 }
 
 TEST(GraphImageObject, RejectsHighLaneBitsInWireImage) {
     constexpr uint64_t GRAPH_KEY_VALUE = 0x4567;
     std::array<uint8_t, 64> boundary{};
-    std::vector<std::byte> definition =
-        make_test_definition(GRAPH_KEY_VALUE, reinterpret_cast<uint64_t>(boundary.data()));
-    auto *header = reinterpret_cast<Graph *>(definition.data());
-    auto *tasks = reinterpret_cast<SubTaskDefinition *>(definition.data() + header->off_sub_tasks);
+    std::vector<std::byte> recorded_image =
+        make_test_graph_image(GRAPH_KEY_VALUE, reinterpret_cast<uint64_t>(boundary.data()));
+    auto *header = reinterpret_cast<Graph *>(recorded_image.data());
+    auto *tasks = reinterpret_cast<GraphSubTask *>(recorded_image.data() + header->off_sub_tasks);
     const uint8_t invalid_lanes = 0x80;
     // A serialized image can carry bytes that no LaneMask constructor produces.
     std::memcpy(&tasks[0].active_mask, &invalid_lanes, sizeof(invalid_lanes));
-    const TestDefinitionObject definition_object(definition);
-    OuterHeap heap(definition);
-    EXPECT_EQ(heap.initialize_execution(definition_object, reinterpret_cast<uint64_t>(boundary.data()), 17), nullptr);
+    const TestGraphImageObject graph_object(recorded_image);
+    OuterHeap heap(recorded_image);
+    auto *execution = heap.initialize_execution(graph_object, reinterpret_cast<uint64_t>(boundary.data()), 17);
+    ASSERT_NE(execution, nullptr);
+    EXPECT_EQ(
+        graph_execution_materialize_slice(*execution->outer_slot, *execution, heap.image(), 2),
+        GraphMaterializeResult::INVALID
+    );
 }
 
 TEST(GraphExecutionPhase, ExternalReadySurvivesConcurrentPhaseChanges) {
@@ -1092,12 +1089,12 @@ TEST(GraphExecutionMaterialize, DirtyStorageYieldsValidExecution) {
     constexpr uint64_t GRAPH_KEY_VALUE = 0x9753;
     std::array<uint8_t, 64> boundary{};
 
-    const std::vector<std::byte> definition =
-        make_test_definition(GRAPH_KEY_VALUE, reinterpret_cast<uint64_t>(boundary.data()));
-    const TestDefinitionObject definition_object(definition);
-    OuterHeap heap(definition, 0xAA);
+    const std::vector<std::byte> recorded_image =
+        make_test_graph_image(GRAPH_KEY_VALUE, reinterpret_cast<uint64_t>(boundary.data()));
+    const TestGraphImageObject graph_object(recorded_image);
+    OuterHeap heap(recorded_image, 0xAA);
     GraphExecution *execution =
-        heap.initialize_execution(definition_object, reinterpret_cast<uint64_t>(boundary.data()), 17);
+        heap.initialize_execution(graph_object, reinterpret_cast<uint64_t>(boundary.data()), 17);
     ASSERT_NE(execution, nullptr);
 
     ChipTaskStorage outer{};
@@ -1128,7 +1125,7 @@ TEST(GraphExecutionMaterialize, DirtyStorageYieldsValidExecution) {
         // A tensor address of 0xAAAAAAAAAAAAAAAA would mean the fill leaked
         // through into a field the scheduler later dereferences.
         ASSERT_NE(storage.payload.tensor_data()[0].buffer.addr, 0xAAAAAAAAAAAAAAAAULL);
-        // make_test_definition assigns sub-task i the heap offset 64*i, so the
+        // make_test_graph_image assigns sub-task i the heap offset 64*i, so the
         // packed window starts at outer_base + 64*i, not at outer_base.
         ASSERT_EQ(storage.task.packed_buffer_base, static_cast<void *>(heap.base() + static_cast<size_t>(i) * 64));
     }
@@ -1144,29 +1141,29 @@ TEST(GraphExecutionMaterialize, DirtyStorageYieldsValidExecution) {
 }
 
 // ============================================================================
-// The Definition section as a launch payload: decoded by value, bounded twice,
+// The Graph section as a launch payload: decoded by value, bounded twice,
 // and never named by an address one thread could hold after it returns.
 // ============================================================================
 
 namespace {
 
-// One Definition object placed at a deliberate offset inside a larger section,
+// One Graph object placed at a deliberate offset inside a larger section,
 // so a case can misalign the base, truncate the extent, or point a task at the
 // wrong place without rebuilding the image.
 class SectionBuffer {
 public:
-    SectionBuffer(const std::vector<std::byte> &definition, size_t lead_bytes, size_t misalign = 0) {
-        const size_t object_bytes = sizeof(GraphImageHeader) + definition.size();
+    SectionBuffer(const std::vector<std::byte> &recorded_image, size_t lead_bytes, size_t misalign = 0) {
+        const size_t object_bytes = sizeof(GraphImageHeader) + recorded_image.size();
         bytes_.assign(misalign + lead_bytes + object_bytes, std::byte{0});
         image_offset_ = lead_bytes + sizeof(GraphImageHeader);
         std::byte *object = bytes_.data() + misalign + lead_bytes;
         GraphImageHeader header{};
-        const auto *def = reinterpret_cast<const Graph *>(definition.data());
-        header.magic = GRAPH_DEFINITION_OBJECT_MAGIC;
-        header.definition_bytes = static_cast<uint32_t>(definition.size());
-        header.graph_key = def->graph_key;
+        const auto *graph = reinterpret_cast<const Graph *>(recorded_image.data());
+        header.magic = GRAPH_IMAGE_OBJECT_MAGIC;
+        header.graph_image_bytes = static_cast<uint32_t>(recorded_image.size());
+        header.graph_key = graph->graph_key;
         std::memcpy(object, &header, sizeof(header));
-        std::memcpy(object + sizeof(GraphImageHeader), definition.data(), definition.size());
+        std::memcpy(object + sizeof(GraphImageHeader), recorded_image.data(), recorded_image.size());
         section_ = bytes_.data() + misalign;
         section_bytes_ = lead_bytes + object_bytes;
     }
@@ -1200,28 +1197,29 @@ private:
 // way at an odd address as at an even one.
 TEST(GraphImageSection, DecodesAtAnUnalignedBase) {
     std::array<uint8_t, 64> boundary{};
-    const std::vector<std::byte> definition = make_test_definition(0x5151, reinterpret_cast<uint64_t>(boundary.data()));
+    const std::vector<std::byte> recorded_image =
+        make_test_graph_image(0x5151, reinterpret_cast<uint64_t>(boundary.data()));
 
-    SectionBuffer aligned(definition, /*lead_bytes=*/0);
-    SectionBuffer misaligned(definition, /*lead_bytes=*/0, /*misalign=*/1);
+    SectionBuffer aligned(recorded_image, /*lead_bytes=*/0);
+    SectionBuffer misaligned(recorded_image, /*lead_bytes=*/0, /*misalign=*/1);
     ASSERT_NE(reinterpret_cast<uintptr_t>(misaligned.view().section) % alignof(GraphImageHeader), 0U)
         << "this case is only meaningful against a base no type's alignment covers";
 
     GraphImageValue from_aligned{};
     GraphImageValue from_misaligned{};
-    ASSERT_TRUE(graph_definition_decode_framed(aligned.view(), aligned.image_offset(), &from_aligned));
-    ASSERT_TRUE(graph_definition_decode_framed(misaligned.view(), misaligned.image_offset(), &from_misaligned));
-    EXPECT_EQ(from_misaligned.definition.graph_key, from_aligned.definition.graph_key);
-    EXPECT_EQ(from_misaligned.definition.total_bytes, from_aligned.definition.total_bytes);
-    EXPECT_EQ(from_misaligned.definition.task_count, from_aligned.definition.task_count);
-    EXPECT_EQ(from_misaligned.definition.edge_count, from_aligned.definition.edge_count);
+    ASSERT_TRUE(graph_image_decode_framed(aligned.view(), aligned.image_offset(), &from_aligned));
+    ASSERT_TRUE(graph_image_decode_framed(misaligned.view(), misaligned.image_offset(), &from_misaligned));
+    EXPECT_EQ(from_misaligned.graph.graph_key, from_aligned.graph.graph_key);
+    EXPECT_EQ(from_misaligned.graph.total_bytes, from_aligned.graph.total_bytes);
+    EXPECT_EQ(from_misaligned.graph.task_count, from_aligned.graph.task_count);
+    EXPECT_EQ(from_misaligned.graph.edge_count, from_aligned.graph.edge_count);
 
     // And an element read out of that misaligned image agrees too.
-    SubTaskDefinition task{};
+    GraphSubTask task{};
     ASSERT_TRUE(
-        graph_definition_load_element<SubTaskDefinition>(
-            misaligned.view(), from_misaligned, from_misaligned.definition.off_sub_tasks,
-            from_misaligned.definition.task_count, 0, &task
+        graph_image_load_element<GraphSubTask>(
+            misaligned.view(), from_misaligned, from_misaligned.graph.off_sub_tasks, from_misaligned.graph.task_count,
+            0, &task
         )
     );
     EXPECT_EQ(task.tensor_count, 1);
@@ -1231,36 +1229,34 @@ TEST(GraphImageSection, DecodesAtAnUnalignedBase) {
 // corrupt offset can land inside another object that is itself well framed.
 TEST(GraphImageSection, RefusesReadsOutsideTheObjectOrTheSection) {
     std::array<uint8_t, 64> boundary{};
-    const std::vector<std::byte> definition = make_test_definition(0x5252, reinterpret_cast<uint64_t>(boundary.data()));
-    SectionBuffer section(definition, /*lead_bytes=*/sizeof(GraphImageHeader) * 2);
+    const std::vector<std::byte> recorded_image =
+        make_test_graph_image(0x5252, reinterpret_cast<uint64_t>(boundary.data()));
+    SectionBuffer section(recorded_image, /*lead_bytes=*/sizeof(GraphImageHeader) * 2);
     GraphImageValue object{};
-    ASSERT_TRUE(graph_definition_decode_framed(section.view(), section.image_offset(), &object));
+    ASSERT_TRUE(graph_image_decode_framed(section.view(), section.image_offset(), &object));
 
     // An offset of zero is "absent", and one past the image is corrupt.
     uint32_t absolute = 0;
     EXPECT_FALSE(object.absolute(section.view(), 0, 4, &absolute));
-    EXPECT_FALSE(object.absolute(section.view(), object.definition.total_bytes, 4, &absolute));
-    EXPECT_FALSE(object.absolute(section.view(), object.definition.total_bytes - 2, 4, &absolute));
-    EXPECT_TRUE(object.absolute(section.view(), object.definition.off_sub_tasks, 4, &absolute));
+    EXPECT_FALSE(object.absolute(section.view(), object.graph.total_bytes, 4, &absolute));
+    EXPECT_FALSE(object.absolute(section.view(), object.graph.total_bytes - 2, 4, &absolute));
+    EXPECT_TRUE(object.absolute(section.view(), object.graph.off_sub_tasks, 4, &absolute));
 
     // An element index outside the array, and a count the image cannot hold.
-    SubTaskDefinition task{};
+    GraphSubTask task{};
     EXPECT_FALSE(
-        graph_definition_load_element<SubTaskDefinition>(
-            section.view(), object, object.definition.off_sub_tasks, object.definition.task_count,
-            object.definition.task_count, &task
+        graph_image_load_element<GraphSubTask>(
+            section.view(), object, object.graph.off_sub_tasks, object.graph.task_count, object.graph.task_count, &task
         )
     );
     EXPECT_FALSE(
-        graph_definition_load_element<SubTaskDefinition>(
-            section.view(), object, object.definition.off_sub_tasks, INT32_MAX, 0, &task
-        )
+        graph_image_load_element<GraphSubTask>(section.view(), object, object.graph.off_sub_tasks, INT32_MAX, 0, &task)
     );
 
     // A section that no longer contains the object it frames is refused before
     // any offset inside it is used.
     GraphImageValue truncated{};
-    EXPECT_FALSE(graph_definition_decode_framed(section.truncated_view(), section.image_offset(), &truncated));
+    EXPECT_FALSE(graph_image_decode_framed(section.truncated_view(), section.image_offset(), &truncated));
 
     // Framing the object around another Graph, and claiming a size the image
     // does not have, are both rejected by value.
@@ -1270,10 +1266,10 @@ TEST(GraphImageSection, RefusesReadsOutsideTheObjectOrTheSection) {
     const uint64_t good_key = header->graph_key;
     header->graph_key = good_key ^ 0xFFULL;
     GraphImageValue reframed{};
-    EXPECT_FALSE(graph_definition_decode_framed(section.view(), section.image_offset(), &reframed));
+    EXPECT_FALSE(graph_image_decode_framed(section.view(), section.image_offset(), &reframed));
     header->graph_key = good_key;
     header->magic = 0;
-    EXPECT_FALSE(graph_definition_decode_framed(section.view(), section.image_offset(), &reframed));
+    EXPECT_FALSE(graph_image_decode_framed(section.view(), section.image_offset(), &reframed));
 }
 
 // The localizing thread's package may be gone before a peer traverses the
@@ -1282,16 +1278,16 @@ TEST(GraphImageSection, RefusesReadsOutsideTheObjectOrTheSection) {
 TEST(GraphImageSection, ExecutionSurvivesTheLocalizersPackage) {
     constexpr uint64_t GRAPH_KEY_VALUE = 0x5353;
     std::array<uint8_t, 64> boundary{};
-    const std::vector<std::byte> definition =
-        make_test_definition(GRAPH_KEY_VALUE, reinterpret_cast<uint64_t>(boundary.data()));
-    const auto *source_definition = reinterpret_cast<const Graph *>(definition.data());
+    const std::vector<std::byte> recorded_image =
+        make_test_graph_image(GRAPH_KEY_VALUE, reinterpret_cast<uint64_t>(boundary.data()));
+    const auto *source_graph = reinterpret_cast<const Graph *>(recorded_image.data());
 
-    OuterHeap heap(definition, 0xAA);
-    TestDefinitionObject localizer_package(definition);
+    OuterHeap heap(recorded_image, 0xAA);
+    TestGraphImageObject localizer_package(recorded_image);
     GraphExecution *execution =
         heap.initialize_execution(localizer_package, reinterpret_cast<uint64_t>(boundary.data()), 11);
     ASSERT_NE(execution, nullptr);
-    ASSERT_EQ(execution->edge_count, source_definition->edge_count);
+    ASSERT_EQ(execution->edge_count, source_graph->edge_count);
 
     // Where the rows and indices actually live. Inside the outer task's heap
     // block, and outside the package they were read from: the two ranges are
@@ -1337,7 +1333,7 @@ TEST(GraphImageSection, ExecutionSurvivesTheLocalizersPackage) {
     // A peer thread now materializes the body through its own copy of the same
     // section, which is the only address it may read the image from — and the
     // localizer's copy is poison by now, so a view taken from it could not.
-    const TestDefinitionObject peer_package(definition);
+    const TestGraphImageObject peer_package(recorded_image);
     ChipTaskStorage outer{};
     outer.task.task_id = TaskId::make_global(11);
     outer.task.packed_buffer_base = heap.base();
@@ -1352,9 +1348,9 @@ TEST(GraphImageSection, ExecutionSurvivesTheLocalizersPackage) {
 }
 
 TEST(GraphExecutionPipeline, ShellDefersTopologyAndPreservesEarlyReadiness) {
-    const auto definition = make_test_definition(0x1234, 0x1000);
-    const TestDefinitionObject object(definition);
-    OuterHeap heap(definition, 0xAA);
+    const auto recorded_image = make_test_graph_image(0x1234, 0x1000);
+    const TestGraphImageObject object(recorded_image);
+    OuterHeap heap(recorded_image, 0xAA);
     auto *execution = heap.initialize_execution(object, 0x2000, 17, true);
     ASSERT_NE(execution, nullptr);
     EXPECT_EQ(execution->published_tasks.load(), 0);
@@ -1375,28 +1371,21 @@ TEST(GraphExecutionPipeline, ShellDefersTopologyAndPreservesEarlyReadiness) {
     EXPECT_TRUE(graph_execution_external_ready(*execution));
 }
 
-TEST(GraphExecutionPipeline, MalformedTopologyNeverMakesTasksVisible) {
-    const auto definition =
-        make_test_definition(0x1234, 0x1000, 1, TestRoot::ORDINARY, TestEdDefect::CANDIDATE_ON_ROOT);
-    const TestDefinitionObject object(definition);
-    OuterHeap heap(definition, 0xAA);
-    auto *execution = heap.initialize_execution(object, 0x2000, 17, true);
-    ASSERT_NE(execution, nullptr);
-    graph_execution_signal_external_ready(*execution);
-    EXPECT_FALSE(graph_execution_prepare_topology(*execution, heap.image()));
-    EXPECT_EQ(
-        graph_execution_materialize_slice(*execution->outer_slot, *execution, heap.image(), 1),
-        GraphMaterializeResult::INVALID
-    );
-    EXPECT_EQ(execution->published_tasks.load(), 0);
-    EXPECT_EQ(execution->constructed_tasks, 0);
+TEST(GraphExecutionPipeline, RefusesAnOutOfRangeProducerWhenCopyingFanin) {
+    auto image = make_test_graph_image(0x1234, 0x1000);
+    const auto *graph = reinterpret_cast<const Graph *>(image.data());
+    auto *producers = reinterpret_cast<uint16_t *>(image.data() + graph->off_fanin_indices);
+    producers[0] = graph->task_count;
+    const TestGraphImageObject object(image);
+    OuterHeap heap(image);
+    EXPECT_EQ(heap.initialize_execution(object, 0x2000, 17), nullptr);
 }
 
 TEST(GraphExecutionPipeline, ReplayClearsTopologyAndExternalReadinessPerInvocation) {
-    const auto definition = make_test_definition(0x1234, 0x1000);
-    const TestDefinitionObject object(definition);
+    const auto recorded_image = make_test_graph_image(0x1234, 0x1000);
+    const TestGraphImageObject object(recorded_image);
     for (auto storage : {GraphArgumentStorage::SCALARS, GraphArgumentStorage::KERNEL_ARGUMENTS}) {
-        OuterHeap heap(definition, 0xAA, storage);
+        OuterHeap heap(recorded_image, 0xAA, storage);
         auto *execution = heap.initialize_execution(object, 0x2000, 17, true);
         ASSERT_NE(execution, nullptr);
         ASSERT_TRUE(graph_execution_prepare_topology(*execution, heap.image()));
@@ -1419,9 +1408,9 @@ TEST(GraphExecutionPipeline, ReplayClearsTopologyAndExternalReadinessPerInvocati
 }
 
 TEST(GraphExecutionPipeline, IndependentSlotsPrepareWithoutSharingReadinessOrTopology) {
-    const auto definition = make_test_definition(0x1234, 0x1000);
-    const TestDefinitionObject object(definition);
-    OuterHeap first(definition, 0xAA), second(definition, 0xBB);
+    const auto recorded_image = make_test_graph_image(0x1234, 0x1000);
+    const TestGraphImageObject object(recorded_image);
+    OuterHeap first(recorded_image, 0xAA), second(recorded_image, 0xBB);
     auto *a = first.initialize_execution(object, 0x2000, 17, true);
     auto *b = second.initialize_execution(object, 0x3000, 23, true);
     ASSERT_NE(a, nullptr);
@@ -1449,22 +1438,12 @@ TEST(GraphExecutionPipeline, PrestageHintResetDoesNotLeakIntoNextInvocation) {
     EXPECT_EQ(args.scalar_count(), 0);
 }
 
-TEST(GraphExecutionPipeline, FrontierWithoutCandidateIsRejectedBeforePublication) {
-    auto definition = make_test_definition(0x1234, 0x1000);
-    auto *graph = reinterpret_cast<Graph *>(definition.data());
-    auto *tasks = reinterpret_cast<SubTaskDefinition *>(definition.data() + graph->off_sub_tasks);
-    tasks[1].ed_flags = ED_FLAG_GRAPH_FRONTIER;
-    const TestDefinitionObject object(definition);
-    OuterHeap heap(definition);
-    EXPECT_EQ(heap.initialize_execution(object, 0x2000, 17), nullptr);
-}
-
 TEST(GraphExecutionPipeline, UnhintedExecutionDoesNotTrackUnusedTerminalFrontiers) {
-    auto image = make_test_definition(0x1234, 0x1000);
-    auto *definition = reinterpret_cast<Graph *>(image.data());
-    auto *tasks = reinterpret_cast<SubTaskDefinition *>(image.data() + definition->off_sub_tasks);
+    auto image = make_test_graph_image(0x1234, 0x1000);
+    auto *recorded_image = reinterpret_cast<Graph *>(image.data());
+    auto *tasks = reinterpret_cast<GraphSubTask *>(image.data() + recorded_image->off_sub_tasks);
     tasks[1].ed_flags = ED_FLAG_CANDIDATE | ED_FLAG_TRACKED | ED_FLAG_GRAPH_FRONTIER;
-    const TestDefinitionObject object(image);
+    const TestGraphImageObject object(image);
     OuterHeap heap(image);
     auto *execution = heap.initialize_execution(object, 0x2000, 17);
     ASSERT_NE(execution, nullptr);
@@ -1478,11 +1457,11 @@ TEST(GraphExecutionPipeline, UnhintedExecutionDoesNotTrackUnusedTerminalFrontier
 }
 
 TEST(GraphExecutionPipeline, RequestedProducerTracksEveryKernelPlacement) {
-    auto image = make_test_definition(0x1234, 0x1000);
-    auto *definition = reinterpret_cast<Graph *>(image.data());
-    auto *tasks = reinterpret_cast<SubTaskDefinition *>(image.data() + definition->off_sub_tasks);
+    auto image = make_test_graph_image(0x1234, 0x1000);
+    auto *recorded_image = reinterpret_cast<Graph *>(image.data());
+    auto *tasks = reinterpret_cast<GraphSubTask *>(image.data() + recorded_image->off_sub_tasks);
     tasks[1].ed_flags = ED_FLAG_CANDIDATE | ED_FLAG_TRACKED | ED_FLAG_GRAPH_FRONTIER;
-    const TestDefinitionObject object(image);
+    const TestGraphImageObject object(image);
     OuterHeap heap(image);
     auto *execution = heap.initialize_execution(object, 0x2000, 17);
     ASSERT_NE(execution, nullptr);

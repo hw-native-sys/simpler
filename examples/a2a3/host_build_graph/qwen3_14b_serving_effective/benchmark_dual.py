@@ -356,14 +356,14 @@ def main() -> int:
                 "applicable_to_hbg": False,
             },
             "artifact_generation": artifact_manifest["adapter"],
-            "graph_definition": {
+            "graph": {
                 key: artifact_manifest[key]
                 for key in (
-                    "graph_definition_count",
-                    "graph_definition_invocations_per_frame",
-                    "graph_definition_boundary_tensors",
-                    "graph_definition_boundary_scalars",
-                    "graph_definition_task_count_per_layer",
+                    "graph_count",
+                    "graph_invocations_per_frame",
+                    "graph_boundary_tensors",
+                    "graph_boundary_scalars",
+                    "graph_task_count_per_layer",
                 )
             },
             "kv_reuse": "decode positions are overwritten before attention reads them",

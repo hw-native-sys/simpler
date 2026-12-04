@@ -454,7 +454,7 @@ int DeviceRunner::prepare_execution(
             return PTO_RUNTIME_ERR_INTERNAL;
         }
         const auto &user_cpus = aicpu_topology_;
-        const bool has_graphs = runtime.has_graph_definitions();
+        const bool has_graphs = runtime.has_recorded_graphs();
         const int usable = static_cast<int>(user_cpus.size());
         const auto plan =
             has_graphs ?

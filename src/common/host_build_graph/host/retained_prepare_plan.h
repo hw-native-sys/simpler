@@ -21,7 +21,7 @@
 #include "utils/device_arena.h"
 
 // The callback's result belongs to the slot, while each commit attempt has a
-// fresh Runtime and HostApi. No attempt pointer is retained here. Definition
+// fresh Runtime and HostApi. No attempt pointer is retained here. Graph
 // sources and the SM mirror belong to the same exclusive slot; publication
 // storage and tensor leases move between this owner and the current attempt.
 struct RetainedHostPrepareState {

@@ -68,7 +68,7 @@ struct RecordedSubTask {
 
     // Restore the state a freshly recorded task has, in a slot the previous body left
     // behind. A reused slot that keeps any field of the previous body
-    // records a Definition that body never had, and predicate_index and dump_metadata are
+    // records a Graph that body never had, and predicate_index and dump_metadata are
     // written only on the paths that have one, so neither can be left to the fill.
     //
     // Field by field rather than `*this = RecordedSubTask{}`: the latter is immune to
@@ -96,7 +96,7 @@ struct RecordedSubTask {
 };
 
 // reset() above lists this struct's fields by hand, and a field it forgets is carried
-// from the previous body into the next recording -- silently, as a Definition that body
+// from the previous body into the next recording -- silently, as a Graph that body
 // never had. Adding a field changes this size, so the build stops here instead.
 static_assert(
     sizeof(RecordedSubTask) == 104, "RecordedSubTask gained or lost a field: extend reset() to match, then "
@@ -139,7 +139,7 @@ struct GraphBoundary {
     // What a later invocation of this key is checked against. The match path walks the
     // whole of it on every same-key submission, so it carries the compared fields directly
     // and each half is sized to the boundary, not to the cap. Held apart from `params`
-    // because a published Definition outlives this boundary and needs its own copy.
+    // because a published Graph outlives this boundary and needs its own copy.
     GraphBoundaryMatchInfo match_info;
     // Bytes the parameters occupy in the recording's space. A sub-task's outputs are
     // bumped from GRAPH_RECORD_BASE + this, so the two regions of one simulated heap do
@@ -200,7 +200,7 @@ struct GraphRecording {
     // i.e. who ALLOCATED the buffer, never who wrote it last. A body that
     // allocates once with alloc_tensors and then writes in place with add_inout
     // (the shape every generated orchestration uses) would therefore record an
-    // sub-task with no edge to its actual producer, and the Definition would replay
+    // sub-task with no edge to its actual producer, and the Graph would replay
     // a DAG the same body never had when submitted task by task.
     ChipTensorMap tensor_map{};
     // Set once both the hazard map and the tensor pool are up, and only then: the two
@@ -222,7 +222,7 @@ struct GraphRecording {
 
     // The entry's boundary this recording is bound to. graph_prepare binds it and
     // graph_end/graph_abort clears it, so every read below sits between those two points:
-    // a body only runs once graph_prepare has succeeded, and graph_layout_definition runs
+    // a body only runs once graph_prepare has succeeded, and graph_layout_image runs
     // before the unbind.
     const GraphBoundary &bound_boundary() const {
         debug_assert(boundary != nullptr && "a recording reads its boundary only while bound");
@@ -230,7 +230,7 @@ struct GraphRecording {
     }
 };
 
-// Entry capacity for one recorded body's hazard map. A Definition is capped at
+// Entry capacity for one recorded body's hazard map. A Graph is capped at
 // SUB_TASK_MAX_NUM tasks and each recorded task registers at most its INOUT/OUTPUT_EXISTING
 // args, so this bounds the worst realistic body while staying a small fraction of
 // the ordinary path's whole-orchestration pool (CHIP_TENSORMAP_POOL_SIZE). Exhausting
@@ -247,7 +247,7 @@ constexpr size_t GRAPH_RECORD_TENSOR_POOL_ELEMS =
     static_cast<size_t>(SUB_TASK_MAX_NUM) * static_cast<size_t>(CORE_MAX_TENSOR_ARGS);
 
 // The graph_local_id a recorded task's SUB_TASK id carries. A recorded task belongs
-// to no Graph task yet -- every shell replaying the Definition re-mints the id with
+// to no Graph task yet -- every shell replaying the Graph re-mints the id with
 // its own local id at materialize -- so record time names a task by its index alone,
 // and the id's low field is that index and nothing else. That is what keeps the
 // index inside the SUB_TASK_MAX_NUM task chains the recording's hazard map is
@@ -256,10 +256,10 @@ constexpr int32_t GRAPH_RECORD_NO_OWNING_GRAPH = 0;
 
 // Turn one task's scalar slots into wire source refs. A slot is BOUNDARY exactly when it
 // inherits a parameter of THIS recording's boundary, which the subtraction below both
-// converts to an index and proves; everything else is static Definition data.
+// converts to an index and proves; everything else is static Graph data.
 //
 // Recording is where this must happen: an origin is only valid while the body runs, and
-// the Definition it feeds has to be position-independent.
+// the Graph it feeds has to be position-independent.
 template <typename ArgT>
 void graph_classify_scalars(GraphRecording &recording, const ArgT &args, int32_t scalar_offset) {
     const GraphTaskArgs &params = recording.bound_boundary().params;
@@ -278,7 +278,7 @@ void graph_classify_scalars(GraphRecording &recording, const ArgT &args, int32_t
         const uintptr_t origin = reinterpret_cast<uintptr_t>(args.scalar_origin(i));
         if (origin < base || origin - base >= span || (origin - base) % sizeof(uint64_t) != 0) {
             // A parameter whose origin is not one of this boundary's own is static
-            // Definition data: the Definition's inheritance entries index this boundary
+            // Graph data: the Graph's inheritance entries index this boundary
             // alone, so no other slot can be refreshed on replay, and the value the handle
             // already carried into this slot is what the image should hold.
             // GRAPH_EXECUTION.md states this as part of the boundary-scalar contract.
@@ -337,8 +337,8 @@ size_t graph_recorder_storage_failures();
 
 bool graph_classify_tensor(const GraphRecording &recording, int32_t task_index, const simpler::hbg::Tensor &tensor);
 
-std::optional<Graph> graph_layout_definition(const GraphRecording &recording);
+std::optional<Graph> graph_layout_image(const GraphRecording &recording);
 
-bool graph_fill_definition(const GraphRecording &recording, Graph definition, std::byte *image);
+bool graph_pack_image(const GraphRecording &recording, Graph recorded_graph, std::byte *image);
 
-const Graph *graph_definition(const std::byte *data, size_t bytes);
+const Graph *graph_from_image(const std::byte *data, size_t bytes);

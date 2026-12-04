@@ -10,7 +10,7 @@
  */
 /**
  * The sub-task twin of the early-dispatch qualification contract. A body is
- * recorded once per shape, so its verdicts are decided at Definition build time
+ * recorded once per shape, so its verdicts are decided at Graph build time
  * rather than per submit:
  *
  *   ED_FLAG_CANDIDATE  every internal producer carries allow_early_resolve, no
@@ -46,7 +46,7 @@ protected:
     OrchestratorState orch{};
     GraphHostStatePtr graph_state;
     std::vector<char> gm_heap;
-    std::vector<std::byte> definition_staging;
+    std::vector<std::byte> graph_staging;
     std::vector<TensorCreateInfo> create_infos;
     std::array<uint32_t, 16> boundary_storage{};
 
@@ -61,12 +61,12 @@ protected:
 
         ASSERT_TRUE(orch.init(sm_handle->sm_base, gm_heap.data(), HEAP_BYTES, CHIP_DEFAULT_GRAPH_TASKS));
 
-        definition_staging.assign(STAGING_BYTES, std::byte{0});
+        graph_staging.assign(STAGING_BYTES, std::byte{0});
         GraphImageArena arena{};
-        arena.base = definition_staging.data();
-        arena.capacity = definition_staging.size();
+        arena.base = graph_staging.data();
+        arena.capacity = graph_staging.size();
         arena.object_prefix_bytes = sizeof(GraphImageHeader);
-        arena.object_align = GRAPH_DEFINITION_OBJECT_ALIGN;
+        arena.object_align = GRAPH_IMAGE_OBJECT_ALIGN;
         graph_state = make_graph_host_state(arena);
         ASSERT_NE(graph_state, nullptr);
         orch.graph_host_state = graph_state.get();
@@ -170,15 +170,13 @@ protected:
         return orch.sm_header->tasks.get_slot_state_by_task_id(id.local_id());
     }
 
-    const Graph *published_definition() {
-        const std::vector<GraphHostImage> published = graph_host_definitions(*graph_state);
+    const Graph *published_graph() {
+        const std::vector<GraphHostImage> published = graph_host_images(*graph_state);
         EXPECT_EQ(published.size(), 1u);
         if (published.empty()) return nullptr;
         const GraphHostImage &entry = published.front();
         EXPECT_NE(entry.object_offset, GRAPH_NO_OBJECT_OFFSET) << "the staging arena is sized to hold this image";
-        return reinterpret_cast<const Graph *>(
-            definition_staging.data() + entry.object_offset + sizeof(GraphImageHeader)
-        );
+        return reinterpret_cast<const Graph *>(graph_staging.data() + entry.object_offset + sizeof(GraphImageHeader));
     }
 };
 
@@ -194,18 +192,34 @@ TEST_F(HbgGraphEdQualificationTest, AllFlaggedProducersMakeCandidateAndSortItsRo
     ASSERT_TRUE(record_consumer(t1, t0).is_valid());
     ASSERT_TRUE(orch.graph_end());
 
-    const Graph *definition = published_definition();
-    ASSERT_NE(definition, nullptr);
-    ASSERT_EQ(definition->task_count, 3);
-    const auto *tasks = graph_definition_array<SubTaskDefinition>(*definition, definition->off_sub_tasks, 3);
-    const auto *fanin_offsets = graph_definition_array<int32_t>(*definition, definition->off_fanin_offsets, 4);
+    const Graph *recorded_graph = published_graph();
+    ASSERT_NE(recorded_graph, nullptr);
+    ASSERT_EQ(recorded_graph->task_count, 3);
+    const auto *tasks = graph_image_array<GraphSubTask>(*recorded_graph, recorded_graph->off_sub_tasks, 3);
+    const auto *fanin_offsets = graph_image_array<int32_t>(*recorded_graph, recorded_graph->off_fanin_offsets, 4);
     const auto *fanin_indices =
-        graph_definition_array<uint16_t>(*definition, definition->off_fanin_indices, definition->edge_count);
+        graph_image_array<uint16_t>(*recorded_graph, recorded_graph->off_fanin_indices, recorded_graph->edge_count);
     ASSERT_NE(tasks, nullptr);
     ASSERT_NE(fanin_offsets, nullptr);
     ASSERT_NE(fanin_indices, nullptr);
 
     EXPECT_NE(tasks[2].ed_flags & ED_FLAG_CANDIDATE, 0);
+    ASSERT_EQ(recorded_graph->root_count, 2);
+    ASSERT_EQ(recorded_graph->edge_count, 2);
+    const auto *roots = graph_image_array<uint16_t>(*recorded_graph, recorded_graph->off_root_indices, 2);
+    const auto *fanout = graph_image_array<int32_t>(*recorded_graph, recorded_graph->off_fanout_offsets, 4);
+    const auto *children = graph_image_array<uint16_t>(*recorded_graph, recorded_graph->off_fanout_indices, 2);
+    ASSERT_NE(roots, nullptr);
+    ASSERT_NE(fanout, nullptr);
+    ASSERT_NE(children, nullptr);
+    for (int32_t root = 0; root < 2; ++root) {
+        EXPECT_EQ(roots[root], root);
+        ASSERT_EQ(fanout[root], root);
+        EXPECT_EQ(children[root], 2);
+        EXPECT_EQ(tasks[root].ed_flags & ED_FLAG_GRAPH_FRONTIER, 0);
+    }
+    EXPECT_EQ(fanout[2], 2);
+    EXPECT_EQ(fanout[3], 2);
     EXPECT_NE(tasks[2].ed_flags & ED_FLAG_GRAPH_FRONTIER, 0);
     EXPECT_NE(tasks[2].ed_flags & ED_FLAG_TRACKED, 0);
     EXPECT_NE(tasks[0].ed_flags & ED_FLAG_TRACKED, 0);
@@ -231,13 +245,13 @@ TEST_F(HbgGraphEdQualificationTest, OneUnflaggedProducerDisqualifiesAndLeavesIts
     ASSERT_TRUE(record_consumer(t1, t0).is_valid());
     ASSERT_TRUE(orch.graph_end());
 
-    const Graph *definition = published_definition();
-    ASSERT_NE(definition, nullptr);
-    ASSERT_EQ(definition->task_count, 3);
-    const auto *tasks = graph_definition_array<SubTaskDefinition>(*definition, definition->off_sub_tasks, 3);
-    const auto *fanin_offsets = graph_definition_array<int32_t>(*definition, definition->off_fanin_offsets, 4);
+    const Graph *recorded_graph = published_graph();
+    ASSERT_NE(recorded_graph, nullptr);
+    ASSERT_EQ(recorded_graph->task_count, 3);
+    const auto *tasks = graph_image_array<GraphSubTask>(*recorded_graph, recorded_graph->off_sub_tasks, 3);
+    const auto *fanin_offsets = graph_image_array<int32_t>(*recorded_graph, recorded_graph->off_fanin_offsets, 4);
     const auto *fanin_indices =
-        graph_definition_array<uint16_t>(*definition, definition->off_fanin_indices, definition->edge_count);
+        graph_image_array<uint16_t>(*recorded_graph, recorded_graph->off_fanin_indices, recorded_graph->edge_count);
     ASSERT_NE(tasks, nullptr);
     ASSERT_NE(fanin_offsets, nullptr);
     ASSERT_NE(fanin_indices, nullptr);
@@ -268,11 +282,11 @@ TEST_F(HbgGraphEdQualificationTest, HiddenAllocProducerDoesNotDisqualifyItsConsu
     ASSERT_TRUE(record_consumer(flagged, allocated).is_valid());
     ASSERT_TRUE(orch.graph_end());
 
-    const Graph *definition = published_definition();
-    ASSERT_NE(definition, nullptr);
-    ASSERT_EQ(definition->task_count, 3);
-    const auto *tasks = graph_definition_array<SubTaskDefinition>(*definition, definition->off_sub_tasks, 3);
-    const auto *fanin_offsets = graph_definition_array<int32_t>(*definition, definition->off_fanin_offsets, 4);
+    const Graph *recorded_graph = published_graph();
+    ASSERT_NE(recorded_graph, nullptr);
+    ASSERT_EQ(recorded_graph->task_count, 3);
+    const auto *tasks = graph_image_array<GraphSubTask>(*recorded_graph, recorded_graph->off_sub_tasks, 3);
+    const auto *fanin_offsets = graph_image_array<int32_t>(*recorded_graph, recorded_graph->off_fanin_offsets, 4);
     ASSERT_NE(tasks, nullptr);
     ASSERT_NE(fanin_offsets, nullptr);
 

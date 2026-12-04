@@ -135,7 +135,7 @@ static inline const char *error_desc(int32_t code) {
         return "the tensormap could not reserve the entries required to register another task's outputs";
     case SIMPLER_ERROR_SUBMIT_CAPACITY_EXCEEDED:
         return "a submission needed more of a fixed capacity than the run has: task slots, heap "
-               "bytes, the compact argument pools, or the Definition cache";
+               "bytes, the compact argument pools, or the Graph cache";
     case SIMPLER_ERROR_SCHEDULER_TIMEOUT:
         return "the scheduler saw no forward progress within its timeout; the sub_class= line below "
                "carries the device-classified reason and locators";
@@ -206,7 +206,7 @@ static inline const char *error_hint(int32_t code) {
                "or shrink the graph; in a reclaiming runtime also inspect entry-reclaim progress";
     case SIMPLER_ERROR_SUBMIT_CAPACITY_EXCEEDED:
         return "read the preceding line for which capacity ran out. Task slots are a run-time knob: "
-               "raise runtime_env.ring_task_window. The Definition cache is not -- GRAPH_MAX_DEFINITIONS "
+               "raise runtime_env.ring_task_window. The Graph cache is not -- MAX_RECORDED_GRAPHS_PER_RUN "
                "is a compile-time constant (currently 16), so raising it means rebuilding the runtime; "
                "the preceding line lists the keys already held, and near-identical keys mean a Config "
                "field is varying when it should be fixed. Otherwise shrink the submitted boundary or its "

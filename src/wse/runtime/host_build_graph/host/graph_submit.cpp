@@ -90,7 +90,7 @@ void recycle_fallback_scratch(GraphHostState &state, GraphInflightRecording &ent
 bool graph_recording_reset(GraphRecording &recording, const GraphInflightRecording &entry) {
     // A body over SUB_TASK_MAX_NUM is abandoned, but it still grew every array to its real
     // size while it ran. Handing that to the next recording would retain storage for a
-    // Definition that can never be published, unbounded, for the process's life -- so an
+    // Graph that can never be published, unbounded, for the process's life -- so an
     // over-cap recording gives its storage back instead of passing it on. This is what
     // makes the bound documented on GraphRecording::task_count true rather than nominal.
     if (recording.tasks.size() > static_cast<size_t>(SUB_TASK_MAX_NUM)) {
@@ -130,11 +130,11 @@ namespace {
 
 // Which side an expectation came from. It reaches the log line only, so the two cases are
 // the two places a boundary can be compared against.
-enum class BoundaryExpectation : int32_t { CachedDefinition = 0, InFlightRecording = 1 };
+enum class BoundaryExpectation : int32_t { CachedGraph = 0, InFlightRecording = 1 };
 
 const char *boundary_expectation_name(BoundaryExpectation origin) {
     switch (origin) {
-    case BoundaryExpectation::CachedDefinition:
+    case BoundaryExpectation::CachedGraph:
         return "cached";
     case BoundaryExpectation::InFlightRecording:
         return "in-flight";
@@ -144,7 +144,7 @@ const char *boundary_expectation_name(BoundaryExpectation origin) {
 
 // One expectation, whatever side it came from: `origin` names that side for the log line,
 // and everything else about the check is identical. Written once rather than per caller so
-// that a cached Definition and an in-flight recording cannot drift into refusing different
+// that a cached Graph and an in-flight recording cannot drift into refusing different
 // boundaries.
 bool graph_require_boundary_match(
     OrchestratorState *orch, BoundaryExpectation origin, int32_t expected_tensor_count, int32_t expected_scalar_count,
@@ -198,8 +198,8 @@ bool graph_require_boundary_match(
 // parameters remain visible in diagnostic output.
 std::string graph_claimed_keys(const GraphHostState &state) {
     std::vector<std::pair<uint64_t, const char *>> claimed;
-    claimed.reserve(state.definitions.size() + state.inflight.size());
-    for (const auto &entry : state.definitions)
+    claimed.reserve(state.graphs.size() + state.inflight.size());
+    for (const auto &entry : state.graphs)
         claimed.emplace_back(entry.first, "published");
     for (const auto &entry : state.inflight)
         claimed.emplace_back(entry.first, "in-flight");
@@ -309,7 +309,7 @@ bool graph_submit_outer(
 
     // Graph boundaries use the same compact argument pools as ordinary tasks. The
     // outer payload carries the invocation data; graph_context only names the
-    // shared Definition until device initialization replaces it with GraphExecution.
+    // shared Graph until device initialization replaces it with GraphExecution.
     // The preflight bounds both spans, so these cursors stay inside their pools.
     payload.bind_regions(
         orch->tensor_pool + orch->tensor_pool_cursor, orch->scalar_pool + orch->scalar_pool_cursor,
@@ -414,40 +414,41 @@ bool graph_submit_outer(
     return true;
 }
 
-bool graph_submit_definition(
-    OrchestratorState *orch, GraphHostState *state, const Graph *definition, const GraphCacheRecord &record,
+bool graph_submit_recorded(
+    OrchestratorState *orch, GraphHostState *state, const Graph *recorded_graph, const GraphCacheRecord &record,
     const GraphTaskArgs &args, const std::optional<simpler::hbg::GraphCalendarHint> &calendar_hint, TaskId *submitted_id
 ) {
-    // A published Definition is this process's own product: a null one, a zero-byte
+    // A published Graph is this process's own product: a null one, a zero-byte
     // execution image, or a heap total that overflows cannot come from a recording this
     // runtime completed.
-    always_assert(definition != nullptr && "a cached Definition record carries a Definition");
-    always_assert(definition->execution_storage_bytes != 0 && "a published Definition has an execution image");
+    always_assert(recorded_graph != nullptr && "a cached Graph record carries a Graph");
+    always_assert(recorded_graph->execution_storage_bytes != 0 && "a published Graph has an execution image");
     always_assert(
-        definition->required_heap <= UINT64_MAX - definition->execution_storage_bytes &&
-        "a published Definition's heap total does not overflow"
+        recorded_graph->required_heap <= UINT64_MAX - recorded_graph->execution_storage_bytes &&
+        "a published Graph's heap total does not overflow"
     );
     if (!graph_require_boundary_match(
-            orch, BoundaryExpectation::CachedDefinition, definition->boundary_tensor_count,
-            definition->boundary_scalar_count, record.boundary_match_info.tensors.data(), args
+            orch, BoundaryExpectation::CachedGraph, recorded_graph->boundary_tensor_count,
+            recorded_graph->boundary_scalar_count, record.boundary_match_info.tensors.data(), args
         )) {
         return false;
     }
-    const uint64_t owned_heap = definition->required_heap + definition->execution_storage_bytes;
+    const uint64_t owned_heap = recorded_graph->required_heap + recorded_graph->execution_storage_bytes;
     if (owned_heap > static_cast<uint64_t>(INT32_MAX)) {
         orch->report_fatal(
             SIMPLER_ERROR_SUBMIT_CAPACITY_EXCEEDED, __FUNCTION__,
-            "[GraphExecution] Definition owns %llu heap bytes, beyond the %d a task slot can hold",
+            "[GraphExecution] Graph owns %llu heap bytes, beyond the %d a task slot can hold",
             static_cast<unsigned long long>(owned_heap), INT32_MAX
         );
         return false;
     }
     return graph_submit_outer(
-        orch, state, definition->graph_key, static_cast<int32_t>(owned_heap), false, args, calendar_hint, submitted_id
+        orch, state, recorded_graph->graph_key, static_cast<int32_t>(owned_heap), false, args, calendar_hint,
+        submitted_id
     );
 }
 
-bool graph_submit_pending_definition(
+bool graph_submit_pending(
     OrchestratorState *orch, GraphHostState *state, uint64_t graph_key, const GraphTaskArgs &args,
     const std::optional<simpler::hbg::GraphCalendarHint> &calendar_hint, TaskId *submitted_id
 ) {
@@ -457,17 +458,16 @@ bool graph_submit_pending_definition(
 bool graph_finalize_pending_submissions(OrchestratorState *orch, GraphHostState *state, uint64_t *failed_key) {
     for (GraphPendingUpload &pending : state->pending_uploads) {
         if (!pending.deferred_heap) continue;
-        auto definition_it = state->definitions.find(pending.graph_key);
-        const Graph *definition = definition_it == state->definitions.end() ?
-                                      nullptr :
-                                      graph_record_definition(*state, definition_it->second);
-        if (definition == nullptr || definition->execution_storage_bytes == 0 ||
-            definition->required_heap > UINT64_MAX - definition->execution_storage_bytes ||
+        auto graph_it = state->graphs.find(pending.graph_key);
+        const Graph *recorded_graph =
+            graph_it == state->graphs.end() ? nullptr : graph_from_cache_record(*state, graph_it->second);
+        if (recorded_graph == nullptr || recorded_graph->execution_storage_bytes == 0 ||
+            recorded_graph->required_heap > UINT64_MAX - recorded_graph->execution_storage_bytes ||
             pending.outer_slot == nullptr || pending.outer_slot->task_kind != TaskKind::GRAPH) {
             if (failed_key != nullptr) *failed_key = pending.graph_key;
             return false;
         }
-        const uint64_t owned_heap = definition->required_heap + definition->execution_storage_bytes;
+        const uint64_t owned_heap = recorded_graph->required_heap + recorded_graph->execution_storage_bytes;
         if (owned_heap > static_cast<uint64_t>(INT32_MAX)) {
             if (failed_key != nullptr) *failed_key = pending.graph_key;
             return false;
@@ -545,15 +545,15 @@ TaskOutputTensors wse::graph_record_submit_with_dependencies(
     task.kernel_ids[static_cast<int>(SubtaskSlot::AIV1)] = aiv1_kernel_id;
     task.active_mask = active_mask;
     // The recorded copy keeps the caller's early-resolve intent, which is the input
-    // graph_fill_definition qualifies this body's early dispatch against. The bit is
-    // cleared on the way into the Definition instead, so no sub-task reaches
+    // graph_pack_image qualifies this body's early dispatch against. The bit is
+    // cleared on the way into the Graph instead, so no sub-task reaches
     // the device carrying it.
     task.task_attrs = task_attrs;
     task.logical_block_num = args.launch_spec.block_num();
     // Mirror prepare_task's contract: block_num must be positive and the subtask
     // count must fit int16_t. An out-of-contract value marks asynchronous
     // recording unsupported and makes commit fail-fast, rather than baking a
-    // truncated or negative count into the cached Definition (which the device
+    // truncated or negative count into the cached Graph (which the device
     // would expand into a sub-task that never completes).
     const int32_t required_subtasks = static_cast<int32_t>(task.logical_block_num) * active_mask.count();
     if (task.logical_block_num <= 0 || required_subtasks > std::numeric_limits<int16_t>::max()) {
@@ -607,7 +607,7 @@ TaskOutputTensors wse::graph_record_submit_with_dependencies(
     task.scalar_count = args.scalar_count();
     // Resolved values, not slots: an inherited slot's word is a host pointer, and this is
     // the recording's working copy of what the task passed. What a BOUNDARY-sourced slot
-    // contributes to the Definition is overwritten with a placeholder at build time.
+    // contributes to the Graph is overwritten with a placeholder at build time.
     recording.scalars.resize(recording.scalars.size() + static_cast<size_t>(task.scalar_count));
     args.pack_scalars(recording.scalars.data() + task.scalar_offset);
 #if SIMPLER_DFX
@@ -616,7 +616,7 @@ TaskOutputTensors wse::graph_record_submit_with_dependencies(
     memcpy(task.dump_metadata.scalar_dtypes, args.scalar_dtypes(), args.scalar_count() * sizeof(uint8_t));
 #endif
 
-    // Classify each scalar's source: a slot holding its own value is static Definition
+    // Classify each scalar's source: a slot holding its own value is static Graph
     // data, while an inherited slot names a boundary parameter refreshed on every replay.
     recording.scalar_inheritance.resize(task.scalar_offset + task.scalar_count);
     graph_classify_scalars(recording, args, task.scalar_offset);
@@ -678,7 +678,7 @@ TaskOutputTensors wse::graph_record_submit_with_dependencies(
 
     // Use the ordinary hazard algorithm on the recording's TensorMap, including writes
     // to boundary views and buffers allocated by other tasks. External producers are ordered
-    // by the outer shell's boundary fanin, not by edges inside the Definition.
+    // by the outer shell's boundary fanin, not by edges inside the Graph.
     {
         DepInputs dep_inputs{
             tensor_count,
@@ -696,7 +696,7 @@ TaskOutputTensors wse::graph_record_submit_with_dependencies(
             recording.unsupported = true;
         } else if (recording.tensor_map.free_entries() < count_registrable_outputs(dep_inputs, manual_scope)) {
             // Recording one more task would assert inside new_entry(). Abandon the
-            // Definition instead, so the run fails by name at graph_commit rather
+            // Graph instead, so the run fails by name at graph_commit rather
             // than on a hard assert here.
             LOG_WARN(
                 "[GraphExecution] recording hazard map exhausted at sub-task %d (%d entries); Graph abandoned",
@@ -705,7 +705,7 @@ TaskOutputTensors wse::graph_record_submit_with_dependencies(
             recording.unsupported = true;
         } else {
             auto emit_inferred = [&add_fanin, task_index](TaskId producer) -> bool {
-                // Only local SUB_TASK producers form Definition edges. GLOBAL and PARAM producers
+                // Only local SUB_TASK producers form Graph edges. GLOBAL and PARAM producers
                 // are ordered through the outer shell; their low bits are not local task indices.
                 if (producer.space() != TaskId::Space::SUB_TASK) return true;
                 const int32_t producer_index = producer.local_id();
@@ -728,7 +728,7 @@ TaskOutputTensors wse::graph_record_submit_with_dependencies(
             // A dependency named off a boundary parameter -- the shape an orchestration
             // writes as set_dependencies({param.owner_task_id}). It orders the body behind
             // whatever produced that argument, and the outer shell already carries exactly
-            // that ordering through its own args, so the Definition needs no edge of its
+            // that ordering through its own args, so the Graph needs no edge of its
             // own. Admitted without one, like the GLOBAL case below.
             debug_assert(
                 dep.local_id() < recording.bound_boundary().params.tensor_count() &&
@@ -740,7 +740,7 @@ TaskOutputTensors wse::graph_record_submit_with_dependencies(
             // A body reaches a GLOBAL id only through a variable it did not receive: every
             // tensor it can name carries a PARAM owner, handled above. So this is the
             // explicit-dependency form of using something that never came through the
-            // boundary, and it is refused for the same reason -- the Definition has no edge
+            // boundary, and it is refused for the same reason -- the Graph has no edge
             // that could express it.
             LOG_WARN(
                 "[GraphExecution] sub-task %d depends on a task outside the Graph; order the body behind it by "
@@ -752,7 +752,7 @@ TaskOutputTensors wse::graph_record_submit_with_dependencies(
         }
         const int32_t dep_index = dep.local_id();
         if (dep_index >= task_index) {
-            // A task of this body that is not yet recorded: the Definition's edges are
+            // A task of this body that is not yet recorded: the Graph's edges are
             // acyclic by construction, so a forward reference cannot be expressed.
             recording.unsupported = true;
             continue;
@@ -813,16 +813,16 @@ GraphScopeResult OrchestratorState::graph_begin_inner(
 
     std::unique_lock<std::mutex> lock(state->recording_mutex);
 
-    // A published Definition is immutable, so the cache lookup comes first and
+    // A published Graph is immutable, so the cache lookup comes first and
     // answers regardless of what else is recording. Gating it on an idle recorder
-    // would make an already-built Definition wait for an unrelated one.
-    auto definition_it = state->definitions.find(graph_key);
-    if (definition_it != state->definitions.end()) {
+    // would make an already-built Graph wait for an unrelated one.
+    auto graph_it = state->graphs.find(graph_key);
+    if (graph_it != state->graphs.end()) {
         TaskId submitted = TaskId::invalid();
         ORCH_PHASE_START();
-        if (graph_submit_definition(
-                orch, state, graph_record_definition(*state, definition_it->second), definition_it->second, args,
-                calendar_hint, &submitted
+        if (graph_submit_recorded(
+                orch, state, graph_from_cache_record(*state, graph_it->second), graph_it->second, args, calendar_hint,
+                &submitted
             )) {
             result.task_id = submitted;
             ORCH_PHASE_END(HostPhaseKind::OrchGraphSubmit, TaskId::to_uint64(submitted));
@@ -839,7 +839,7 @@ GraphScopeResult OrchestratorState::graph_begin_inner(
     }
 
     // This key is already recording: publish another zero-heap shell against it.
-    // A recording that ended has its Definition in the cache, so reaching here
+    // A recording that ended has its Graph in the cache, so reaching here
     // with a spent status means the recording failed and this key is spent.
     auto inflight_it = state->inflight.find(graph_key);
     if (inflight_it != state->inflight.end()) {
@@ -864,7 +864,7 @@ GraphScopeResult OrchestratorState::graph_begin_inner(
         }
         TaskId submitted = TaskId::invalid();
         ORCH_PHASE_START();
-        if (graph_submit_pending_definition(orch, state, graph_key, args, calendar_hint, &submitted)) {
+        if (graph_submit_pending(orch, state, graph_key, args, calendar_hint, &submitted)) {
             result.task_id = submitted;
             ORCH_PHASE_END(HostPhaseKind::OrchGraphSubmit, TaskId::to_uint64(submitted));
 #if SIMPLER_DFX
@@ -879,16 +879,16 @@ GraphScopeResult OrchestratorState::graph_begin_inner(
         return result;
     }
 
-    if (state->claimed_definitions() >= GRAPH_MAX_DEFINITIONS) {
+    if (state->claimed_graph_count() >= MAX_RECORDED_GRAPHS_PER_RUN) {
         // The claimed keys travel with the count: the limit alone says a budget ran out, and
         // the list says whether it ran out on distinct Graphs or on one Graph whose Config
         // is not holding still.
         const std::string claimed = graph_claimed_keys(*state);
         orch->report_fatal(
             SIMPLER_ERROR_SUBMIT_CAPACITY_EXCEEDED, __FUNCTION__,
-            "[GraphExecution] Definition cache is full (%zu published, %zu in flight, limit %d); "
+            "[GraphExecution] Graph cache is full (%zu published, %zu in flight, limit %d); "
             "rejected key 0x%llx; claimed: %s",
-            state->definitions.size(), state->inflight.size(), GRAPH_MAX_DEFINITIONS,
+            state->graphs.size(), state->inflight.size(), MAX_RECORDED_GRAPHS_PER_RUN,
             static_cast<unsigned long long>(graph_key), claimed.c_str()
         );
         result.has_error = true;
@@ -960,7 +960,7 @@ GraphScopeResult OrchestratorState::graph_begin_inner(
 
     TaskId submitted = TaskId::invalid();
     ORCH_PHASE_START();
-    if (graph_submit_pending_definition(orch, state, graph_key, args, calendar_hint, &submitted)) {
+    if (graph_submit_pending(orch, state, graph_key, args, calendar_hint, &submitted)) {
         result.recording = true;
         result.recording_handle = entry_ptr;
         result.params = &entry_ptr->boundary.params;
@@ -1056,7 +1056,7 @@ bool OrchestratorState::graph_end() {
     GraphInflightRecording *entry = active_graph().entry;
     if (state == nullptr || recording == nullptr || entry == nullptr) return false;
 
-    // A fatal latched anywhere in the run ends this pass with no Definition, but the
+    // A fatal latched anywhere in the run ends this pass with no Graph, but the
     // entry still has to leave RECORDING: graph_commit's drain blocks until every
     // in-flight entry has, and nothing else transitions this one. Returning early
     // instead would park the entry — and this thread's recorder selectors — for
@@ -1067,9 +1067,9 @@ bool OrchestratorState::graph_end() {
     }
 
     ORCH_PHASE_START();
-    std::optional<Graph> layout = graph_layout_definition(*recording);
+    std::optional<Graph> layout = graph_layout_image(*recording);
     // The claim is what decides where this thread writes, so it precedes the fill
-    // and never moves the arena: a Definition the retained capacity cannot hold is
+    // and never moves the arena: a Graph the retained capacity cannot hold is
     // built in a buffer of its own and copied at upload instead, which keeps the
     // run correct while the next one's arena is sized for it.
     GraphCacheRecord record;
@@ -1084,16 +1084,16 @@ bool OrchestratorState::graph_end() {
             image = record.spill.data();
         }
     }
-    const bool built = layout.has_value() && graph_fill_definition(*recording, *layout, image);
+    const bool built = layout.has_value() && graph_pack_image(*recording, *layout, image);
     if (built) {
         // The boundary the reuse condition is checked against. Copied because the entry
-        // holding it is drained at graph_commit while the Definition stays in the cache.
+        // holding it is drained at graph_commit while the Graph stays in the cache.
         // The counts are not copied: they are in the image, where the device checks this
         // invocation's argument counts against them.
         record.boundary_match_info = recording->bound_boundary().match_info;
-        ORCH_PHASE_END_WITH_INDEX(HostPhaseKind::OrchBuildDefinition, recording->task_count, entry->submit_idx);
+        ORCH_PHASE_END_WITH_INDEX(HostPhaseKind::OrchBuildGraphImage, recording->task_count, entry->submit_idx);
     }
-    const Graph *header = built ? graph_record_definition(*state, record) : nullptr;
+    const Graph *header = built ? graph_from_cache_record(*state, record) : nullptr;
     if (header == nullptr) {
         debug_assert(false && "The recorded Graph contains a construct that Graph Execution does not support");
         LOG_WARN("%s", "[GraphExecution] asynchronous recording produced an unsupported Graph");
@@ -1113,7 +1113,7 @@ bool OrchestratorState::graph_end() {
         if (entry->status() != GraphRecordingStatus::RECORDING || entry->graph_key != header->graph_key) {
             entry->set_status(GraphRecordingStatus::FAILED);
         } else {
-            state->definitions.emplace(header->graph_key, std::move(record));
+            state->graphs.emplace(header->graph_key, std::move(record));
             entry->set_status(GraphRecordingStatus::READY);
         }
         ready = entry->status() == GraphRecordingStatus::READY;
@@ -1153,9 +1153,9 @@ void OrchestratorState::graph_commit_inner() {
     uint64_t failed_key = 0;
     bool failed = false;
     for (const auto &[key, entry] : drained) {
-        auto definition_it = state->definitions.find(key);
-        if (entry->status() == GraphRecordingStatus::READY && definition_it != state->definitions.end() &&
-            graph_record_definition(*state, definition_it->second) != nullptr) {
+        auto graph_it = state->graphs.find(key);
+        if (entry->status() == GraphRecordingStatus::READY && graph_it != state->graphs.end() &&
+            graph_from_cache_record(*state, graph_it->second) != nullptr) {
             continue;
         }
         if (!failed) failed_key = key;

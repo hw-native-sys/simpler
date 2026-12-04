@@ -41,8 +41,9 @@ Simpler runtime. The release has 25 external tensors, 32 registered in-core kern
 the valid vocabulary range `[0, 151936)`.
 
 `build_hbg_artifact.py` handles the older 39-41-kernel input and writes
-`hbg_artifact_manifest.json`, selecting the manifest-backed reader. That output
-uses a separate artifact contract and cannot substitute for this stage-0 bundle.
+`hbg_artifact_manifest.json` using the `simpler-hbg-pure-artifact-v2` manifest
+for the single- and dual-device benchmarks. To refresh a generated artifact, run
+the builder with the original decode source and a fresh `--output-dir`.
 
 The stage-0 release directory and its producer must be trusted: its
 `kernel_config.py` executes during inspection and its generated C++ sources

@@ -229,7 +229,7 @@ bool fake_graph_end(OrchContext *ctx) {
     fake.end_calls++;
     fake.submit_thread = std::this_thread::get_id();
     // Mirrors the real graph_end's contract: on a fatal it retires the entry itself
-    // and reports that no Definition was published.
+    // and reports that no Graph was published.
     fake.end_saw_fatal = fake.fatal.load(std::memory_order_acquire);
     return !fake.end_saw_fatal;
 }
@@ -358,7 +358,7 @@ TEST(HbgGraphAsyncSubmit, OwnerWaitCountsQueuedJobsAndExcludesRejectedJobs) {
     int running_owner = 0, queued_owner = 0, rejected_owner = 0;
     std::promise<void> release;
     auto released = release.get_future().share();
-    std::array<std::promise<void>, GRAPH_MAX_DEFINITIONS> entered;
+    std::array<std::promise<void>, MAX_RECORDED_GRAPHS_PER_RUN> entered;
     std::atomic<size_t> completed{0};
     for (auto &signal : entered) {
         EXPECT_TRUE(pool.start(
@@ -373,7 +373,7 @@ TEST(HbgGraphAsyncSubmit, OwnerWaitCountsQueuedJobsAndExcludesRejectedJobs) {
     for (auto &signal : entered) {
         EXPECT_EQ(signal.get_future().wait_for(kHandshakeTimeout), std::future_status::ready);
     }
-    for (size_t i = 0; i < GRAPH_MAX_DEFINITIONS; ++i) {
+    for (size_t i = 0; i < MAX_RECORDED_GRAPHS_PER_RUN; ++i) {
         EXPECT_TRUE(pool.start(
             args,
             [&](const GraphTaskArgs &) {
@@ -401,7 +401,7 @@ TEST(HbgGraphAsyncSubmit, OwnerWaitCountsQueuedJobsAndExcludesRejectedJobs) {
     pool.wait(&running_owner);
     EXPECT_EQ(rejected_status, std::future_status::ready);
     EXPECT_EQ(queued_status, std::future_status::timeout);
-    EXPECT_EQ(completed.load(), GRAPH_MAX_DEFINITIONS);
+    EXPECT_EQ(completed.load(), MAX_RECORDED_GRAPHS_PER_RUN);
 }
 
 TEST(HbgGraphAsyncSubmit, FourDistinctGraphMissesDoNotInsertAnIntermediateCommit) {
@@ -434,7 +434,7 @@ TEST(HbgGraphAsyncSubmit, FourDistinctGraphMissesDoNotInsertAnIntermediateCommit
 
     EXPECT_EQ(fake.begin_calls, 4);
     EXPECT_EQ(fake.prepare_calls, 4);
-    EXPECT_EQ(fake.four_prepare_overlaps, 4) << "all four recorders must enter before commit waits for any Definition";
+    EXPECT_EQ(fake.four_prepare_overlaps, 4) << "all four recorders must enter before commit waits for any Graph";
     EXPECT_EQ(fake.end_calls, 4);
     EXPECT_EQ(fake.commit_calls, 1) << "only the explicit final commit may wait for the recorder pool";
     EXPECT_EQ(body_calls, 4);
@@ -652,7 +652,7 @@ void default_graph_body(const GraphTaskArgs & /*args*/) {}
 }  // namespace
 
 // Submitting with a Config retains it, and framework_finish_orch releases it. Those two
-// together are what keeps the registry covering the same window as the host's Definition
+// together are what keeps the registry covering the same window as the host's Graph
 // cache, which lives and dies inside one bind.
 TEST(HbgGraphAsyncSubmit, SubmittingWithAConfigRetainsItUntilTheBindFinishes) {
     std::array<FakeBoundary, 4> boundaries;

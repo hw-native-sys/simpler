@@ -521,7 +521,7 @@ protected:
     // origin array does -- and this one is not virtual, so a call through an `Arg &` would
     // run this body alone and leave that state behind. A slot still naming an origin while
     // holding a value of its own is recorded as following a boundary parameter, so the
-    // Definition takes its value from the wrong place. `reset()` is the public spelling,
+    // Graph takes its value from the wrong place. `reset()` is the public spelling,
     // and each derived Arg overrides it to cover its own fields.
     void clear() {
         Base::clear();
@@ -725,7 +725,7 @@ private:
  * The difference from Arg is one array: where each slot's value came from. A slot that
  * names an origin is a parameter being forwarded -- a Graph boundary scalar passed through
  * to a sub-task -- and recording resolves that origin into a boundary parameter index
- * instead of freezing the value into the Definition.
+ * instead of freezing the value into the Graph.
  *
  * Which Args need it is decided by whether they can inherit at all, not by their position
  * in the hierarchy. A sub-task's arguments and a Graph's boundary both can; an orchestration
@@ -742,7 +742,7 @@ public:
     // every mutator here is non-virtual, so `Arg &a = args; a.reset();` would run Arg's body
     // alone and leave `scalar_inherited_` holding origins for slots that no longer exist. A
     // slot still naming an origin while holding a value of its own is recorded as following
-    // a boundary parameter, so the Definition takes its value from the wrong place.
+    // a boundary parameter, so the Graph takes its value from the wrong place.
     //
     // Four names are deliberately absent and defined below instead -- clear, reset,
     // add_scalar, add_scalars -- because each has to cover the origin array too. Arg::scalar
@@ -842,7 +842,7 @@ public:
     //
     // There is no value read. A slot here may follow a parameter the caller refreshes per
     // invocation, and a number taken out of one becomes ordinary host data: whatever the
-    // body computes from it is fixed in the Definition, and every later invocation replays
+    // body computes from it is fixed in the Graph, and every later invocation replays
     // that number instead of the one it passed. A Graph's fixed values belong in its Config,
     // which the body receives alongside these.
     //
@@ -977,7 +977,7 @@ struct GraphTaskArgs : InheritableArg<GRAPH_MAX_TENSOR_ARGS, GRAPH_MAX_SCALAR_AR
     /**
      * Existing tensors only: a Graph boundary cannot take a runtime-allocated output.
      *
-     * A Definition records the device addresses its body resolved against, so every
+     * A Graph records the device addresses its body resolved against, so every
      * boundary tensor must already own its buffer when the body is recorded and again on
      * every replay. A TensorCreateInfo names a buffer the runtime would allocate at
      * submit, which is a different address each time and none at record time.

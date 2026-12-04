@@ -145,7 +145,7 @@ correctness, prefer ACL or CANN ini.
 
 | You are doing… | Use |
 | -------------- | --- |
-| Configuring runtime `aicpu_thread_num` (per-case config) | **0 = auto** → 5 for HBG runs containing Graph Definitions (3S + 1P + 1M), 4 for non-Graph HBG and TMR; explicit Graph counts are `[3, 5]`, other runs `[2, 5]`. Graph requests must fit the probed usable AICPU pool; other runs cap the effective count to that pool |
+| Configuring runtime `aicpu_thread_num` (per-case config) | **0 = auto** → 5 for HBG runs containing Graphs (3S + 1P + 1M), 4 for non-Graph HBG and TMR; explicit Graph counts are `[3, 5]`, other runs `[2, 5]`. Graph requests must fit the probed usable AICPU pool; other runs cap the effective count to that pool |
 | Setting kernel `block_dim` for AICore launch | **user-accessible** (24 — runtime rejects > 24) |
 | Reading the spec sheet / product datasheet | **spec / user-accessible** (24 AIC, 6 AICPU) |
 | Asking "what is in silicon" | **HAL physical** (25 AIC, 8 AICPU slots) — 1 PG-disabled + 1 OS-reserved on AICPU; 1 PG-disabled on AICore |

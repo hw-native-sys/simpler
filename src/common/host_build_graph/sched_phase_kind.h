@@ -76,7 +76,7 @@ enum class SchedPhaseKind : uint8_t {
     GraphExternalReady = 212,  // First external dependency gate opening timestamp.
     GraphPublish = 213,        // M publishes the prepared prefix for the Graph's S owner.
     GraphComplete = 214,       // Graph completion and external consumer release interval.
-    GraphPrepare = 9,          // Bounded Graph Definition materialization slice.
+    GraphPrepare = 9,          // Bounded recorded Graph materialization slice.
                                // tasks_processed = sub-tasks patched.
     ResolutionIntake = 217,    // Outer task slots examined by P in this pass.
     ResolveStandalone = 10,    // Dedicated resolution-thread work.

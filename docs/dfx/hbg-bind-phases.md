@@ -2,7 +2,7 @@
 
 `host_build_graph` builds the whole task graph on the host before the device
 executes anything, so the host-side **`bind` stage** — argument copy-in,
-orchestration, the Graph Definition, and execution-image staging — is a first-class cost.
+orchestration, Graph image packing, and execution-image staging — is a first-class cost.
 The onboard launch owns image H2D enqueue after bind; that work is outside these
 bind segments, and enqueue duration does not measure device-copy completion.
 `bind` is the `chip.run.bind` `[STRACE]` span both runtimes emit; only this one
@@ -30,8 +30,8 @@ the `chip.run.bind` span:
 | ------- | -------------- |
 | `args` | copying readable caller tensors in H2D, into slices of the pipeline slot's retained temporary buffer, and exposing their existing host buffers to orchestration; pure outputs skip both. The buffer grows to the high-water packed size and is reused, so a steady-state workload allocates no device memory here |
 | `arena_build`, `static_arena`, `gm_heap`, `shared_mem`, `runtime_init` | arena layout, GM heap and shared-memory bring-up |
-| `host_orch` | orchestration and recording: every task submitted and every sub-task recorded; excludes the later Definition packing and Graph task binding in `bind_graph_definitions` |
-| `graph_pack` | assembling this run's Definition section in `bind_graph_definitions` — staging growth, header writes, spill copies. A2A3 Graph hands its section to the AICPU launch package; A5 retains an independent Host source snapshot and publishes a resident scheduler image later. This segment has no H2D of its own. Excludes Graph task binding. Absent when there is no Definition |
+| `host_orch` | orchestration and recording: every task submitted and every sub-task recorded; excludes the later Graph image packing and Graph task binding in `bind_recorded_graphs` |
+| `graph_pack` | assembling this run's Graph image section in `bind_recorded_graphs` — staging growth, header writes, spill copies. A2A3 Graph hands its section to the AICPU launch package; A5 retains an independent Host source snapshot and publishes a resident scheduler image later. This segment has no H2D of its own. Excludes Graph task binding. Absent when there is no Graph |
 | `image_stage` | snapshotting prerequisites and the compact execution image into run-owned host metadata. Onboard H2D queues during launch, outside this segment. Synchronous CPU transports copy in the same call; their timing is not the onboard staging cost |
 | `arena_h2d` | historical synchronous H2D of the arena's copied zone and shared-memory image; retained for old traces, not emitted by the current image-staging path |
 | `host_view_close` | dropping the explicit HOST/NONE access registrations after host orchestration and recorder completion; no mapping or device-copy fallback is performed. Historical `count`, `bytes`, and `devcopy` attributes are no longer emitted |
@@ -39,7 +39,7 @@ the `chip.run.bind` span:
 The parser's **control plane** label is the instrumented subtotal
 `host_orch + graph_pack + image_stage` for current logs (historical logs use
 `arena_h2d` instead), not the complete cost between "the
-caller's data is in place" and "the device can start". `bind_graph_definitions`
+caller's data is in place" and "the device can start". `bind_recorded_graphs`
 runs after the `BindHostOrch` span ends: its Graph task binding is outside all
 three segments, while its staging growth, header writes and spill copies are now
 inside `graph_pack`. The A5/A2A3 tensor heap planner and A5 resident scheduler
@@ -60,7 +60,7 @@ Both were removed from `HostPhaseKind`. The parser keeps `arena_h2d` for
 historical input and `image_stage` for current input; it reports absent segments.
 
 **The subtotal is a sum of measured costs, not an interval.** On a successful
-A2/A3 bind with Definitions, execution follows this order (unmarked work is
+A2/A3 bind with Graphs, execution follows this order (unmarked work is
 shown in brackets):
 
 ```text
@@ -85,9 +85,9 @@ artifact excludes it from the upload projection. A skipped-device timing run
 measures the host snapshot but does not execute the later image upload. Do not
 compare its segment or subtotal directly with a historical `arena_h2d` result.
 
-A5 native Graph includes the original Definitions, per-Definition plans and
-instance mappings in that scheduler image. It does not attach a Definition
-carrier to the AICPU launch package. Native planning and scheduler-image
+A5 Calendar builds schedule ranges on the Host and stages its scheduler image
+separately. The AICPU materializer reads the run's Graph images to bind each
+invocation's child arguments. Native planning and scheduler-image
 publication therefore remain outside `graph_pack`; that segment alone cannot
 measure the native Graph setup cost. The enclosing bind span and launch-side
 publication must be considered together.
@@ -120,7 +120,7 @@ device lock for the whole job (see
 | Entry point | standalone `main.py`, which owns its L2 `Worker` | standalone `main.py`, which owns its L3 `Worker` |
 | Devices | 1 | 2 (EP2/TP2) |
 | Host tasks (`host_orch tasks=`) | 47 | 129 |
-| Graph submissions (`graph_pack submissions=`/`defs=`) | 40, of 1 Definition | 86, of 8 Definitions |
+| Graph submissions (`graph_pack submissions=`/`graphs=`) | 40, of 1 Graph | 86, of 8 Graphs |
 | Graph boundary | 26 tensors | 118 tensors, 31 scalars |
 | First-run compile | seconds | **minutes** (369 kernel sources + an 11.6k-line orchestration) |
 | Parameters | device memory; valid fixture streamed once before all rounds | child memory, and `--skip-golden` leaves it uninitialized |
@@ -230,7 +230,7 @@ execution-image snapshot, not an executed H2D.
 Each span carries `ts` (a `CLOCK_MONOTONIC` timestamp), `dur`, `pid` and `inv`,
 plus the segment's own attributes — the six kernel counters on all of them, then
 `tasks=`, `heap_raw=`, `heap_planned=` and `heap_plan_us=` on A5/A2A3 `host_orch`,
-`defs=`, `bytes=`, `submissions=` and
+`graphs=`, `bytes=`, `submissions=` and
 `spilled=` on `graph_pack`, and `image_stage`'s itemized image snapshot. **A bind is one
 `(pid, inv)`**, so grouping needs no inference from order: `inv` is the run epoch
 the enclosing `chip.run.bind` allocated, and two ranks writing one stream cannot
@@ -238,17 +238,16 @@ be confused for each other. Sum the control-plane segments **within each bind**
 and take the minimum of those sums. Never sum minima taken across binds; that
 total belongs to no bind and can point the wrong way (see below).
 
-**`spilled=` should be 0 on every bind but the first.** It counts the Definition
-objects the recorders could not build inside the retained staging, which
-`bind_graph_definitions` copies into staging before publication. The count is
+**`spilled=` should be 0 on every bind but the first.** It counts the framed Graph images the recorders could not build inside the retained staging, which
+`bind_recorded_graphs` copies into staging before publication. The count is
 reported on `graph_pack`, and that host copy is inside its timing window.
 The first bind of a process has nothing retained and so spills all of them; a later bind that still spills means the run's
-Definitions outgrew the high-water mark the previous one left, and the copies are
+Graphs outgrew the high-water mark the previous one left, and the copies are
 back. It is not spelled `copied=` on purpose: on `image_stage` that name means a
 zone, not a count.
 
 **A segment's `bytes=` describes its named operation, not a total transfer
-counter.** `graph_pack` counts the Definition objects it packs. `image_stage`'s
+counter.** `graph_pack` counts the framed Graph images it packs. `image_stage`'s
 `bytes=` describes the main image, partitioned by `copied=` and `sm=`; prerequisite
 metadata can also be snapshotted in the interval but is not part of that image
 size. These are host-staged bytes, not completed H2D bytes. A Graph invocation's
@@ -324,11 +323,11 @@ across this boundary; measure launch publication and completion separately.
 
 **Check source coverage before comparing identically named segments.** This
 segment's scope has moved twice, and a log carries only the name. At #2353 the
-segment was called `graph_upload` and changed from Definition packing/binding
+segment was called `graph_upload` and changed from Graph image packing/binding
 plus H2D to just the publication copy, leaving packing outside `host_orch`,
 `graph_upload` and `arena_h2d` — it had not disappeared or moved into another
 one of those segments. This PR renames it `graph_pack` and brings that packing
-back inside it, while the H2D leaves entirely: the Definition bytes now ride the
+back inside it, while the H2D leaves entirely: the Graph image bytes now ride the
 AICPU launch arguments. So the segment has held three different scopes, and the
 parser, which matches names, can detect none of them. Across either boundary,
 neither the segment nor the reported control-plane total is a comparable
@@ -364,7 +363,7 @@ larger than most effects worth measuring. Alternate instead —
 `base, measure, base, measure` — which gives one minimum-of-sums per arm per
 repetition, and require the delta between them to **agree in sign across the
 repetitions**. A repetition that disagrees says the run was contended, not that
-the effect is small: on one dsv4 bind the Definition segment came out +0.46 ms against
+the effect is small: on one dsv4 bind the Graph segment came out +0.46 ms against
 −0.20 ms on the other three, and the same bind carried a run whose `sm_h2d` was
 5.93 ms against a 0.6 ms norm.
 
@@ -502,7 +501,7 @@ by the context. Use `heap_used=` to compare the memory demand of different layou
 | `--rounds 6` with `--enable-scope-stats` | no `outputs/<case>_<ts>/` artifacts, plus a `disabled: --rounds > 1` warning | one round for artifacts, many rounds for numbers |
 | Only `SIMPLER_HBG_BIND_BREAKDOWN_ENABLE` set for Recipe B | segment spans present, no `host_phase_records.jsonl` | the records are a separate switch: also export `SIMPLER_HBG_HOST_PHASE_RECORDS_ENABLE=1` |
 | Comparing a log with no `[stamp]` first line | the parser says so above the table | re-run it through the recipe; conditions cannot be recovered from memory |
-| Treating the parser total as the complete control plane | work outside the three segments looks like a host-side win | check the source coverage in both arms; the subtotal now includes Definition packing but still excludes Graph task binding, compact execution-image preparation and A5 scheduler work |
+| Treating the parser total as the complete control plane | work outside the three segments looks like a host-side win | check the source coverage in both arms; the subtotal now includes Graph image packing but still excludes Graph task binding, compact execution-image preparation and A5 scheduler work |
 | Subtracting timestamps for the control-plane subtotal | includes work outside the selected segments | sum the measured segments within each bind; they do not form a contiguous interval |
 | Summing per-segment minima by hand | a total no bind achieved; can invert the sign | read the tool's `total` row — the minimum of the per-bind sums |
 | `--rounds 1` for numbers | the tool refuses: every bind is a rank's warm-up | six rounds; `--keep-first` only to look at the cold bind deliberately |
@@ -560,7 +559,7 @@ meant to outlive it.
 that commit. Before the upload was restructured, `graph_upload`'s `bytes=` also
 counted the Graph submission block, `sm_h2d` was still a copy of its own, and
 `arena_h2d` was the copied zone alone. A run today has no `sm_h2d` kind at all,
-emits `graph_pack` rather than `graph_upload`, counts only the Definition objects
+emits `graph_pack` rather than `graph_upload`, counts only the framed Graph images
 in it, carries no submission block, and ships both remaining regions in
 `arena_h2d`. The segment name, the byte accounting and the timing boundaries have
 all changed, so no row here is comparable to a current reading of the

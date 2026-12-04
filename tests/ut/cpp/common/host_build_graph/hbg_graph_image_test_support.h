@@ -74,9 +74,7 @@ simpler::hbg::Tensor make_test_boundary(uint64_t address) {
 // that decision.
 enum class TestRoot { ORDINARY, PREDICATED, DUMMY };
 
-// Ways an image can carry ED_FLAG_CANDIDATE without the conjunction the recorder
-// decides it by. graph_fill_definition produces none of these; bind_graph_topology
-// is what has to say so.
+// Invalid early-dispatch candidates used to exercise the dispatch-slot bounds.
 enum class TestEdDefect { NONE, CANDIDATE_ON_ROOT, CANDIDATE_WITH_PREDICATE, CANDIDATE_ON_DUMMY };
 
 // Whether this body reaches its buffers through the boundary or entirely through its own
@@ -84,7 +82,7 @@ enum class TestEdDefect { NONE, CANDIDATE_ON_ROOT, CANDIDATE_WITH_PREDICATE, CAN
 // body tensor can name a parameter and the boundary carries scalars only.
 enum class TestBoundary { WITH_TENSOR, NONE };
 
-std::vector<std::byte> make_test_definition(
+std::vector<std::byte> make_test_graph_image(
     uint64_t graph_key, uint64_t boundary_address, uint32_t boundary_scalar_count = 1,
     TestRoot root_variant = TestRoot::ORDINARY, TestEdDefect ed_defect = TestEdDefect::NONE,
     TestBoundary boundary_variant = TestBoundary::WITH_TENSOR
@@ -97,8 +95,8 @@ std::vector<std::byte> make_test_definition(
     std::vector<uint16_t> fanout_indices{1};
     std::vector<uint16_t> roots{0};
     std::vector<uint64_t> sub_task_offsets{0, 64};
-    std::vector<SubTaskDefinition> tasks(2);
-    for (SubTaskDefinition &task : tasks) {
+    std::vector<GraphSubTask> tasks(2);
+    for (GraphSubTask &task : tasks) {
         std::fill(std::begin(task.kernel_id), std::end(task.kernel_id), INVALID_KERNEL_ID);
         task.kernel_id[0] = 42;
         task.active_mask = LaneMask::aic();
@@ -117,7 +115,7 @@ std::vector<std::byte> make_test_definition(
     std::vector<GraphPredicate> predicates;
     if (root_variant == TestRoot::PREDICATED) {
         // The attribute bit and the one-based slot are written together; a
-        // Definition where they disagree is rejected before the verdict is read.
+        // Graph where they disagree is rejected before the verdict is read.
         TaskAttrs root_attrs{};
         root_attrs.set_predicate();
         tasks[0].task_attrs = root_attrs.raw();
@@ -130,10 +128,7 @@ std::vector<std::byte> make_test_definition(
         predicate.op = static_cast<uint8_t>(PredicateOp::EQ);
         predicates.push_back(predicate);
     } else if (root_variant == TestRoot::DUMMY) {
-        // A dependency-only task: no core mask, and therefore no subtask to
-        // require and no kernel on any slot — bind_graph_topology pairs each
-        // mask bit with its slot's kernel id. active_mask is what
-        // ChipTaskSlotState::task_kind is read from.
+        // A dependency-only task has no active lane and no kernel to dispatch.
         tasks[0].active_mask = LaneMask::none();
         tasks[0].total_required_subtasks = 0;
         std::fill(std::begin(tasks[0].kernel_id), std::end(tasks[0].kernel_id), INVALID_KERNEL_ID);
@@ -179,63 +174,67 @@ std::vector<std::byte> make_test_definition(
         GraphScalarInheritance::self_value(),
     };
 
-    Graph definition{};
-    definition.graph_key = graph_key;
-    definition.required_heap = 128;
-    definition.task_count = 2;
-    definition.edge_count = 1;
-    definition.root_count = 1;
-    definition.boundary_tensor_count = boundary_variant == TestBoundary::WITH_TENSOR ? 1 : 0;
-    definition.boundary_scalar_count = boundary_scalar_count;
-    definition.tensor_arg_count = 2;
-    definition.scalar_arg_count = 2;
-    definition.off_fanin_offsets = append_section(image, fanin_offsets);
-    definition.off_fanin_indices = append_section(image, fanin_indices);
-    definition.off_fanout_offsets = append_section(image, fanout_offsets);
-    definition.off_fanout_indices = append_section(image, fanout_indices);
-    definition.off_root_indices = append_section(image, roots);
-    definition.off_sub_task_offsets = append_section(image, sub_task_offsets);
-    definition.off_sub_tasks = append_section(image, tasks);
-    definition.off_tensors = append_section(image, tensors);
-    definition.off_scalars = append_section(image, scalars);
-    definition.off_scalar_inheritance = append_section(image, scalar_inheritance);
+    Graph recorded_graph{};
+    recorded_graph.graph_key = graph_key;
+    recorded_graph.required_heap = 128;
+    recorded_graph.task_count = 2;
+    recorded_graph.edge_count = 1;
+    recorded_graph.root_count = 1;
+    recorded_graph.boundary_tensor_count = boundary_variant == TestBoundary::WITH_TENSOR ? 1 : 0;
+    recorded_graph.boundary_scalar_count = boundary_scalar_count;
+    recorded_graph.tensor_arg_count = 2;
+    recorded_graph.scalar_arg_count = 2;
+    recorded_graph.off_fanin_offsets = append_section(image, fanin_offsets);
+    recorded_graph.off_fanin_indices = append_section(image, fanin_indices);
+    recorded_graph.off_fanout_offsets = append_section(image, fanout_offsets);
+    recorded_graph.off_fanout_indices = append_section(image, fanout_indices);
+    recorded_graph.off_root_indices = append_section(image, roots);
+    recorded_graph.off_sub_task_offsets = append_section(image, sub_task_offsets);
+    recorded_graph.off_sub_tasks = append_section(image, tasks);
+    recorded_graph.off_tensors = append_section(image, tensors);
+    recorded_graph.off_scalars = append_section(image, scalars);
+    recorded_graph.off_scalar_inheritance = append_section(image, scalar_inheritance);
     if (!predicates.empty()) {
-        definition.predicate_count = static_cast<uint32_t>(predicates.size());
-        definition.off_predicates = append_section(image, predicates);
+        recorded_graph.predicate_count = static_cast<uint32_t>(predicates.size());
+        recorded_graph.off_predicates = append_section(image, predicates);
     }
     size_t execution_storage_bytes = 0;
     graph_execution_storage_bytes(
-        definition.task_count, definition.tensor_arg_count, definition.scalar_arg_count, definition.edge_count,
-        &execution_storage_bytes
+        recorded_graph.task_count, recorded_graph.tensor_arg_count, recorded_graph.scalar_arg_count,
+        recorded_graph.edge_count, &execution_storage_bytes
     );
-    definition.execution_storage_bytes = static_cast<uint32_t>(execution_storage_bytes);
-    definition.total_bytes = static_cast<uint32_t>(image.size());
-    std::memcpy(image.data(), &definition, sizeof(definition));
+    recorded_graph.execution_storage_bytes = static_cast<uint32_t>(execution_storage_bytes);
+    recorded_graph.total_bytes = static_cast<uint32_t>(image.size());
+    std::memcpy(image.data(), &recorded_graph, sizeof(recorded_graph));
     return image;
 }
 
-// A Definition device object exactly as bind_graph_definitions builds it:
-// [GraphImageHeader][Definition image].
-class TestDefinitionObject {
+// A Graph device object exactly as bind_recorded_graphs builds it:
+// [GraphImageHeader][Graph image].
+class TestGraphImageObject {
 public:
-    explicit TestDefinitionObject(const std::vector<std::byte> &definition, uint32_t retained_definition_bytes = 0) {
-        const size_t object_bytes = sizeof(GraphImageHeader) + definition.size();
+    explicit TestGraphImageObject(
+        const std::vector<std::byte> &recorded_graph, uint32_t retained_graph_image_bytes = 0
+    ) {
+        const size_t object_bytes = sizeof(GraphImageHeader) + recorded_graph.size();
         data_ = ::operator new(object_bytes, std::align_val_t(alignof(GraphImageHeader)));
         std::memset(data_, 0, object_bytes);
         auto *header = static_cast<GraphImageHeader *>(data_);
-        const auto *def = reinterpret_cast<const Graph *>(definition.data());
-        header->magic = GRAPH_DEFINITION_OBJECT_MAGIC;
-        header->definition_bytes =
-            retained_definition_bytes == 0 ? static_cast<uint32_t>(definition.size()) : retained_definition_bytes;
-        header->graph_key = def->graph_key;
-        std::memcpy(static_cast<uint8_t *>(data_) + sizeof(GraphImageHeader), definition.data(), definition.size());
+        const auto *graph = reinterpret_cast<const Graph *>(recorded_graph.data());
+        header->magic = GRAPH_IMAGE_OBJECT_MAGIC;
+        header->graph_image_bytes =
+            retained_graph_image_bytes == 0 ? static_cast<uint32_t>(recorded_graph.size()) : retained_graph_image_bytes;
+        header->graph_key = graph->graph_key;
+        std::memcpy(
+            static_cast<uint8_t *>(data_) + sizeof(GraphImageHeader), recorded_graph.data(), recorded_graph.size()
+        );
         object_bytes_ = object_bytes;
     }
 
-    ~TestDefinitionObject() { ::operator delete(data_, std::align_val_t(alignof(GraphImageHeader))); }
+    ~TestGraphImageObject() { ::operator delete(data_, std::align_val_t(alignof(GraphImageHeader))); }
 
     uint64_t address() const { return reinterpret_cast<uint64_t>(data_); }
-    // The object as a one-object Definition section, which is what a reader
+    // The object as a one-object Graph section, which is what a reader
     // decodes: the image starts one header in, and that offset is what a task
     // carries.
     GraphImageView view() const {
@@ -249,7 +248,7 @@ public:
     // still alive rather than inferring anything from a freed allocation.
     std::byte *mutable_section() { return static_cast<std::byte *>(data_); }
     size_t section_bytes() const { return object_bytes_; }
-    const Graph *definition() const {
+    const Graph *graph() const {
         return reinterpret_cast<const Graph *>(static_cast<const uint8_t *>(data_) + sizeof(GraphImageHeader));
     }
     // Frames the object around a Graph other than the one its image holds, which is
@@ -295,18 +294,18 @@ public:
         CHIP_ALIGN_UP(static_cast<size_t>(GRAPH_MAX_SCALAR_ARGS), ARG_POOL_ALIGN / sizeof(uint64_t));
 
     OuterHeap(
-        const std::vector<std::byte> &definition_image, uint8_t fill = 0,
+        const std::vector<std::byte> &graph_image, uint8_t fill = 0,
         GraphArgumentStorage argument_storage = GraphArgumentStorage::SCALARS
     ) :
         argument_storage_(argument_storage) {
-        const auto *definition = reinterpret_cast<const Graph *>(definition_image.data());
-        heap_bytes_ = static_cast<size_t>(definition->required_heap);
-        size_t execution_bytes = definition->execution_storage_bytes;
+        const auto *recorded_graph = reinterpret_cast<const Graph *>(graph_image.data());
+        heap_bytes_ = static_cast<size_t>(recorded_graph->required_heap);
+        size_t execution_bytes = recorded_graph->execution_storage_bytes;
         if (argument_storage == GraphArgumentStorage::KERNEL_ARGUMENTS) {
             GraphExecutionStorageLayout layout{};
             always_assert(graph_execution_storage_layout(
-                definition->task_count, definition->tensor_arg_count, definition->scalar_arg_count,
-                definition->edge_count, &layout, argument_storage
+                recorded_graph->task_count, recorded_graph->tensor_arg_count, recorded_graph->scalar_arg_count,
+                recorded_graph->edge_count, &layout, argument_storage
             ));
             execution_bytes = layout.total_bytes;
         }
@@ -342,29 +341,29 @@ public:
     }
 
     GraphExecution *initialize_execution(
-        const TestDefinitionObject &definition_object, uint64_t boundary_address, uint64_t boundary_scalar,
+        const TestGraphImageObject &graph_object, uint64_t boundary_address, uint64_t boundary_scalar,
         bool shell_only = false
     ) {
-        const Graph *definition = definition_object.definition();
-        if (static_cast<size_t>(definition->boundary_tensor_count) > TENSOR_SLOTS ||
-            definition->boundary_scalar_count > SCALAR_SPAN) {
+        const Graph *recorded_graph = graph_object.graph();
+        if (static_cast<size_t>(recorded_graph->boundary_tensor_count) > TENSOR_SLOTS ||
+            recorded_graph->boundary_scalar_count > SCALAR_SPAN) {
             return nullptr;
         }
         std::memset(boundary_tensors_.data(), 0, TENSOR_SLOTS * sizeof(simpler::hbg::Tensor));
-        // Only as many slots as the Definition counts. A boundary of none reserves no slot,
+        // Only as many slots as the Graph counts. A boundary of none reserves no slot,
         // so slot 0 is already the tail the cases below expect untouched.
-        if (definition->boundary_tensor_count > 0) {
+        if (recorded_graph->boundary_tensor_count > 0) {
             boundary_tensors_[0] = make_test_boundary(boundary_address);
         }
-        storage_entry_.payload.tensor_count = definition->boundary_tensor_count;
-        storage_entry_.payload.scalar_count = definition->boundary_scalar_count;
-        std::fill_n(boundary_scalars_.data(), definition->boundary_scalar_count, uint64_t{0});
-        if (definition->boundary_scalar_count != 0) {
-            boundary_scalars_[definition->boundary_scalar_count - 1] = boundary_scalar;
+        storage_entry_.payload.tensor_count = recorded_graph->boundary_tensor_count;
+        storage_entry_.payload.scalar_count = recorded_graph->boundary_scalar_count;
+        std::fill_n(boundary_scalars_.data(), recorded_graph->boundary_scalar_count, uint64_t{0});
+        if (recorded_graph->boundary_scalar_count != 0) {
+            boundary_scalars_[recorded_graph->boundary_scalar_count - 1] = boundary_scalar;
         }
         storage_entry_.slot.graph_context = nullptr;
-        storage_entry_.slot.to_descriptor().graph_definition_offset = TestDefinitionObject::image_offset();
-        image_ = definition_object.view();
+        storage_entry_.slot.to_descriptor().graph_image_offset = TestGraphImageObject::image_offset();
+        image_ = graph_object.view();
         return shell_only ? graph_execution_initialize_shell(storage_entry_.slot, image_, argument_storage_) :
                             graph_execution_localize(storage_entry_.slot, image_, argument_storage_);
     }

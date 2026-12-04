@@ -135,7 +135,7 @@ inline constexpr uint64_t MAX_HEAP_CAPACITY = 1ULL << 60;
 // is the finest granularity any recorded address takes, so a recorded address
 // keeps the alignment the real one had.
 //
-// Nothing in this space reaches a Definition: a parameter's recorded address is
+// Nothing in this space reaches a Graph: a parameter's recorded address is
 // dropped when the image is packed, and a body tensor's is stored relative to the
 // output region, so an image is readable knowing only the heap it binds to.
 inline constexpr uint64_t GRAPH_RECORD_BASE = PACKED_OUTPUT_ALIGN;
@@ -276,13 +276,13 @@ struct alignas(64) TaskDescriptor {
     void *packed_buffer_base;  // Start of packed buffer in GM Heap
     void *packed_buffer_end;   // End of packed buffer (for heap reclamation)
 
-    // Where this task's Graph Definition image starts inside the run's launch
-    // Definition section, for a GRAPH task; 0 for every other kind. An offset
+    // Where this task's recorded Graph image starts inside the run's launch
+    // Graph section, for a GRAPH task; 0 for every other kind. An offset
     // rather than an address because the section is the AICPU launch argument
     // package each reading thread receives its own copy of, so no address in it
     // is shared. Carved out of the pad below, so the descriptor's size and
     // `packed_buffer_base` offset are unchanged.
-    uint32_t graph_definition_offset;
+    uint32_t graph_image_offset;
 
     // Calendar Graphs keep execution storage separate from their packed outputs.
     uint64_t graph_execution_address;
@@ -378,7 +378,7 @@ struct TaskPayload {
     // named by its local id alone, so no per-edge indirection is stored. Scanned by
     // classify_fanin_state against the shared-memory task_states. Hard-capped at
     // CHIP_MAX_FANIN (no dep-pool spill). Unbound on a sub-task, whose
-    // dependencies live in the Definition's fanin CSR instead.
+    // dependencies live in the Graph's fanin CSR instead.
     simpler::hbg::SelfRelativePtr<simpler::hbg::Tensor> tensors;
     simpler::hbg::SelfRelativePtr<uint64_t> scalars;
     simpler::hbg::SelfRelativePtr<int32_t> fanin;
@@ -453,7 +453,7 @@ struct TaskPayload {
      * before prefetch() and init(), which dereference them.
      *
      * A sub-task passes nullptr for fanin: its dependencies come from the
-     * Definition's CSR, so the region does not exist and fanin_count stays 0.
+     * Graph's CSR, so the region does not exist and fanin_count stays 0.
      */
     void bind_regions(simpler::hbg::Tensor *tensor_region, uint64_t *scalar_region, int32_t *fanin_region) {
         image_arguments = nullptr;
@@ -631,8 +631,8 @@ struct alignas(64) ChipTaskSlotState {
     //   nullptr                        an ordinary task, in no Graph — and the
     //                                  outer Graph task too until shell initialization
     //                                  installs its execution, because the
-    //                                  Definition itself is named by the
-    //                                  descriptor's graph_definition_offset
+    //                                  Graph itself is named by the
+    //                                  descriptor's graph_image_offset
     //                                  rather than by any address
     //   != nullptr, task_kind == GRAPH the outer Graph task, pointing at its
     //                                  GraphExecution
@@ -670,7 +670,7 @@ struct alignas(64) ChipTaskSlotState {
     // suffices.
     //
     // The row it indexes is the payload's inline fanin region for a GLOBAL task
-    // and the Definition's fanin CSR row for a SUB_TASK one. The CSR row is
+    // and the Graph's fanin CSR row for a SUB_TASK one. The CSR row is
     // bounded by the sub-task cap rather than by CHIP_MAX_FANIN, which is
     // why neither cursor is a byte.
     uint16_t wake_scan_cursor{0xFFFF};
@@ -681,7 +681,7 @@ struct alignas(64) ChipTaskSlotState {
     // and every rescan resumes here — each row entry is loaded once per life.
     //
     // The row it indexes is the payload's inline fanin region for a GLOBAL task
-    // and the Definition's fanin CSR row for a SUB_TASK one, so it is bounded
+    // and the Graph's fanin CSR row for a SUB_TASK one, so it is bounded
     // by the wider of the two: append_fanin_or_fail hard-caps an inline row at
     // CHIP_MAX_FANIN, while a sub-task's row has no cap of its own and is
     // bounded only by the body's task count. That is why this is not a byte —
@@ -706,7 +706,7 @@ struct alignas(64) ChipTaskSlotState {
 
     // Early-dispatch verdicts. A GLOBAL task's are decided by the host
     // orchestrator once its fanin region is final, and a sub-task's are
-    // replayed from its Definition at materialization, which also applies
+    // replayed from its Graph at materialization, which also applies
     // per-invocation root eligibility and placement tracking. The host or M
     // owns these writes until the slot becomes schedulable.
     //   ED_FLAG_CANDIDATE  every producer carries allow_early_resolve, no

@@ -24,7 +24,7 @@ namespace simpler::hbg {
 /**
  * TensorData — every field a Tensor has (96B), and the form one travels in.
  *
- * A Definition image is built in a byte vector, which has nowhere to put a
+ * A Graph image is built in a byte vector, which has nowhere to put a
  * 64-byte-aligned element, so the image stores this instead: the same fields in the
  * same types, packed to 8-byte alignment. Tensor derives from it, so one field set
  * serves both forms and a tensor moves between them by base-class assignment.
@@ -116,7 +116,7 @@ struct TensorData {
 
 static_assert(
     std::is_trivially_copyable_v<TensorData> && std::is_standard_layout_v<TensorData>,
-    "a Definition image holds these as raw bytes"
+    "a Graph image holds these as raw bytes"
 );
 static_assert(sizeof(TensorData) == 96, "the wire layout is fixed: host and device read the same bytes");
 static_assert(MAX_TENSOR_DIMS <= UINT8_MAX, "a tensor's rank must fit the byte that records it");

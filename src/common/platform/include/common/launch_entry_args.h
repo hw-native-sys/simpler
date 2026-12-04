@@ -9,7 +9,7 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 /**
- * Entry arguments for TMR and Graph Definition bytes for HBG.
+ * Entry arguments for TMR and recorded Graph bytes for HBG.
  * Onboard RTS delivery uses KernelArgs, the runtime descriptor, then the
  * runtime-specific tail. The descriptor owns the counts and section ranges.
  * Simulation can still consume its own resident Runtime/HostSnapshot.
@@ -28,9 +28,9 @@ enum class EntryArgsSource : uint32_t {
 };
 
 /**
- * Which carrier delivered this run's Graph Definition section.
+ * Which carrier delivered this run's recorded Graph section.
  *
- * The section is the whole of the run's Definition bytes — every framed object,
+ * The section is the whole of the run's Graph bytes — every framed object,
  * as the bind packed them — and a task names its own object by an offset inside
  * it. `LaunchEnvelope` is the onboard carrier: the section is appended to the
  * AICPU launch arguments and RTS copies it, so each launched thread receives its
@@ -42,7 +42,7 @@ enum class EntryArgsSource : uint32_t {
  */
 enum class GraphSectionSource : uint32_t {
     None = 0,            // this run submitted no Graph task
-    LaunchEnvelope = 1,  // Graph Definition appended to the onboard RTS packet
+    LaunchEnvelope = 1,  // recorded Graph appended to the onboard RTS packet
     HostSnapshot = 2,    // a run-owned host snapshot, simulation only
 };
 

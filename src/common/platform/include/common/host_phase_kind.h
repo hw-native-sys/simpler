@@ -57,8 +57,8 @@ enum class HostPhaseKind : uint32_t {
     OrchSubmitTask,       // submit_task_common: one ordinary task
     OrchAllocTensors,     // prepare_task: one alloc_tensors slot
     OrchRecordSubTask,    // graph_record_submit_sub_task: one recorded sub-task
-    OrchGraphSubmit,      // graph_submit_definition: one outer GRAPH task
-    OrchBuildDefinition,  // graph_layout_definition + graph_fill_definition: one image
+    OrchGraphSubmit,      // graph_submit_recorded: one outer GRAPH task
+    OrchBuildGraphImage,  // graph_layout_image + graph_pack_image: one image
     OrchGraphBegin,       // graph_begin: the whole entry, OrchGraphSubmit nested inside
     OrchRecordingWait,    // graph_commit's wait for the last recorder to finish
     OrchGraphCommit,      // graph_commit: the wait plus back-patching every shell

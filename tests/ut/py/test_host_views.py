@@ -38,7 +38,7 @@ def source() -> dict[str, Any]:
             event(20, 22, "node.dispatch", 21, 1, run_id=7),
             event(30, 31, "chip.run.host_phase.host_orch", 23, 15, phase="host_orch", run_id=7),
             event(30, 31, "chip.run.host_phase.graph_submit", 25, 1, phase="graph_submit", run_id=7),
-            event(30, 32, "chip.run.host_phase.build_definition", 26, 4, phase="build_definition", run_id=7),
+            event(30, 32, "chip.run.host_phase.build_graph_image", 26, 4, phase="build_graph_image", run_id=7),
         ],
     )
 
@@ -280,19 +280,19 @@ def test_inline_graph_recording_preserves_main_role_and_dedicated_worker_attribu
             event(
                 30,
                 31,
-                "chip.run.bind.host_orch.build_definition",
+                "chip.run.bind.host_orch.build_graph_image",
                 2,
                 1,
-                phase="build_definition",
+                phase="build_graph_image",
                 host_phase_thread="host_main",
             ),
             event(
                 30,
                 32,
-                "chip.run.bind.host_orch.build_definition",
+                "chip.run.bind.host_orch.build_graph_image",
                 4,
                 1,
-                phase="build_definition",
+                phase="build_graph_image",
                 host_phase_thread="graph_record_worker",
             ),
         ],

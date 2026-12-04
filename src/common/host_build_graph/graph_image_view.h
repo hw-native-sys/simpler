@@ -19,7 +19,7 @@
 #include "graph_execution.h"
 
 /**
- * One reading thread's view of the Graph Definition section, decoded by value.
+ * One reading thread's view of the recorded Graph section, decoded by value.
  *
  * The section is the tail of this run's AICPU launch package, which RTS copies,
  * or — in simulation, where there is no launch package — the run-owned host
@@ -38,7 +38,7 @@
  *     builds its own and resolves the offsets shared state carries.
  *
  * Every read is bounded twice: against the section, and against the framed
- * Definition the offset claims to be inside. A field that points into a
+ * Graph the offset claims to be inside. A field that points into a
  * different valid object in the same section is as invalid as one pointing
  * past the end.
  */
@@ -59,49 +59,49 @@ struct GraphImageView {
     /** Copy one trivially-copyable value into an aligned local. */
     template <typename T>
     bool load(uint32_t offset, T *out) const {
-        static_assert(std::is_trivially_copyable_v<T>, "a Definition value must be memcpy-able");
+        static_assert(std::is_trivially_copyable_v<T>, "a Graph value must be memcpy-able");
         // The read length is a uint32_t, so the narrowing below has to be
         // lossless for the bounds `read` applies to it to be the ones this
         // value needs.
         constexpr size_t value_bytes = sizeof(T);
         static_assert(
             value_bytes == static_cast<size_t>(static_cast<uint32_t>(value_bytes)),
-            "a Definition value must fit the section's read length"
+            "a Graph value must fit the section's read length"
         );
         return read(offset, out, static_cast<uint32_t>(value_bytes));
     }
 };
 
 /**
- * One framed Definition object, decoded out of a section by value.
+ * One framed Graph object, decoded out of a section by value.
  *
- * `image_offset` is where the Definition image starts, which is what an outer
+ * `image_offset` is where the Graph image starts, which is what an outer
  * Graph task carries and what every section offset below is relative to. The
  * framing header sits immediately in front of it.
  */
 struct GraphImageValue {
     uint32_t image_offset{0};
-    Graph definition{};
+    Graph graph{};
 
-    bool valid() const { return image_offset != 0 && definition.total_bytes >= sizeof(Graph); }
+    bool valid() const { return image_offset != 0 && graph.total_bytes >= sizeof(Graph); }
 
     /** Absolute section offset of `offset_in_image`, checked against this object and the section. */
     bool absolute(const GraphImageView &view, uint32_t offset_in_image, uint32_t len, uint32_t *out) const {
         if (out == nullptr || !valid() || !view.valid() || len == 0) return false;
         // Inside the image: the header's own offsets are relative to the image
         // base, so a zero is "absent" and anything past total_bytes is corrupt.
-        if (offset_in_image == 0 || offset_in_image > definition.total_bytes) return false;
-        if (len > definition.total_bytes - offset_in_image) return false;
+        if (offset_in_image == 0 || offset_in_image > graph.total_bytes) return false;
+        if (len > graph.total_bytes - offset_in_image) return false;
         // And inside the section: the two bounds are independent, because a
         // corrupt offset can land inside another object that is itself framed.
-        if (image_offset > view.bytes || definition.total_bytes > view.bytes - image_offset) return false;
+        if (image_offset > view.bytes || graph.total_bytes > view.bytes - image_offset) return false;
         *out = image_offset + offset_in_image;
         return true;
     }
 };
 
 /**
- * Decode and validate one framed Definition.
+ * Decode and validate one framed Graph.
  *
  * This replaces the pointer-returning framing check for a section that must not
  * be dereferenced: the header and the image are copied into locals first and
@@ -109,22 +109,22 @@ struct GraphImageValue {
  * object is one of ours, it is the size the packing recorded, and it holds the
  * Graph the caller named.
  */
-inline bool graph_definition_decode_framed(const GraphImageView &view, uint32_t image_offset, GraphImageValue *out) {
+inline bool graph_image_decode_framed(const GraphImageView &view, uint32_t image_offset, GraphImageValue *out) {
     if (out == nullptr || !view.valid()) return false;
     if (image_offset < sizeof(GraphImageHeader)) return false;
     GraphImageHeader header{};
     if (!view.load(image_offset - static_cast<uint32_t>(sizeof(GraphImageHeader)), &header)) return false;
-    if (header.magic != GRAPH_DEFINITION_OBJECT_MAGIC) return false;
-    if (header.definition_bytes < sizeof(Graph)) return false;
-    Graph definition{};
-    if (!view.load(image_offset, &definition)) return false;
-    if (definition.total_bytes != header.definition_bytes) return false;
-    if (definition.graph_key != header.graph_key) return false;
+    if (header.magic != GRAPH_IMAGE_OBJECT_MAGIC) return false;
+    if (header.graph_image_bytes < sizeof(Graph)) return false;
+    Graph graph{};
+    if (!view.load(image_offset, &graph)) return false;
+    if (graph.total_bytes != header.graph_image_bytes) return false;
+    if (graph.graph_key != header.graph_key) return false;
     // The whole image has to be inside the section before any of its offsets is
     // used, so a truncated package is rejected here rather than per section.
-    if (image_offset > view.bytes || definition.total_bytes > view.bytes - image_offset) return false;
+    if (image_offset > view.bytes || graph.total_bytes > view.bytes - image_offset) return false;
     out->image_offset = image_offset;
-    out->definition = definition;
+    out->graph = graph;
     return true;
 }
 
@@ -136,18 +136,18 @@ inline bool graph_definition_decode_framed(const GraphImageView &view, uint32_t 
  * against the array, the image and the section before a byte is read.
  */
 template <typename T>
-inline bool graph_definition_load_element(
+inline bool graph_image_load_element(
     const GraphImageView &view, const GraphImageValue &object, uint32_t offset_in_image, int32_t count, int32_t index,
     T *out
 ) {
-    static_assert(std::is_trivially_copyable_v<T>, "a Definition array element must be memcpy-able");
+    static_assert(std::is_trivially_copyable_v<T>, "a Graph array element must be memcpy-able");
     if (out == nullptr || count <= 0 || index < 0 || index >= count) return false;
     // Element extent first, so the multiplication cannot wrap before the bound
     // that would have caught it: total_bytes is a uint32 and sizeof(T) a small
     // constant, so 64-bit arithmetic covers every representable array.
     const uint64_t array_bytes = static_cast<uint64_t>(count) * sizeof(T);
     const uint64_t element_offset = static_cast<uint64_t>(offset_in_image) + static_cast<uint64_t>(index) * sizeof(T);
-    if (array_bytes > object.definition.total_bytes) return false;
+    if (array_bytes > object.graph.total_bytes) return false;
     if (element_offset + sizeof(T) > static_cast<uint64_t>(offset_in_image) + array_bytes) return false;
     if (element_offset > UINT32_MAX) return false;
     uint32_t absolute = 0;
@@ -165,10 +165,10 @@ inline bool graph_definition_load_element(
  * the caller's; this only bounds the source.
  */
 template <typename T>
-inline bool graph_definition_copy_array(
+inline bool graph_image_copy_array(
     const GraphImageView &view, const GraphImageValue &object, uint32_t offset_in_image, int32_t count, T *dst
 ) {
-    static_assert(std::is_trivially_copyable_v<T>, "a Definition array element must be memcpy-able");
+    static_assert(std::is_trivially_copyable_v<T>, "a Graph array element must be memcpy-able");
     if (dst == nullptr || count < 0) return false;
     if (count == 0) return true;
     const uint64_t array_bytes = static_cast<uint64_t>(count) * sizeof(T);

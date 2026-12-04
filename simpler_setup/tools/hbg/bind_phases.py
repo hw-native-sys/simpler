@@ -12,7 +12,7 @@
 Reads the log a `SIMPLER_HBG_BIND_BREAKDOWN_ENABLE=1 --rounds N` run leaves
 behind and reports each bind segment's minimum, median and maximum across the
 warm binds, plus the subtotal historically labelled "control plane". `graph_pack`
-covers Definition packing; Graph task binding, compact execution-image
+covers Graph image packing; Graph task binding, compact execution-image
 preparation and A5 scheduler work still have no segment, so this sum is not the
 whole interval. Matching segment names across commits does not establish
 matching coverage: this segment was `graph_upload` before, with a scope that
@@ -53,7 +53,7 @@ TORCH_AUTOLOAD_LINE = re.compile(
 
 # Instrumented subtotal, not the full interval before device execution.
 # Graph task binding, compact execution-image preparation and A5 scheduler work
-# have no segment in this sum; Definition packing is inside `graph_pack`.
+# have no segment in this sum; Graph image packing is inside `graph_pack`.
 # `image_stage` is a host snapshot; historical `arena_h2d` measured synchronous
 # image copying. Keep both names distinct rather than equating their costs.
 # `args` is a per-byte staging cost. `host_view_close` remains excluded for

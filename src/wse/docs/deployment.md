@@ -80,7 +80,7 @@ a later Block's Tensor is not lost by looking only at the first Block's argument
 
 ## Graph recording and replay
 
-Native Graph definitions preserve Block placement, per-Block Tensor bindings,
+Native Graphs preserve Block placement, per-Block Tensor bindings,
 dynamic scalar origins and predicates. Rebinding changes addresses and values
 through the Graph boundary; it does not change the fixed device model. Cached
 Graph bindings must remain valid for the selected task layout.

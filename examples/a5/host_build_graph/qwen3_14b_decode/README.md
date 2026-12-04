@@ -7,7 +7,7 @@ changes only the runtime and orchestration source, reusing the 37 incore
 sources, streaming fixture, and golden implementation.
 
 The orchestration submits a short preparation prefix, records the first decoder
-layer as a Graph, replays the cached definition for layers 1 through 39, and
+layer as a Graph, replays the cached Graph for layers 1 through 39, and
 then copies the final hidden state to the output. Each replay binds the current
 layer's weights, KV-cache view, hidden state, and scratch addresses.
 

@@ -22,6 +22,8 @@ import shutil
 from enum import Enum
 from pathlib import Path
 
+_MANIFEST_SCHEMA = "simpler-hbg-pure-artifact-v2"
+
 
 def _parse_args(argv=None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
@@ -78,10 +80,10 @@ def _write_callable_spec(config_path: Path, root: Path) -> str:
 
 def verify_hbg_artifact(root: Path) -> dict:
     manifest = json.loads((root / "hbg_artifact_manifest.json").read_text(encoding="utf-8"))
-    if manifest.get("schema") != "simpler-hbg-pure-artifact-v1" or manifest.get("runtime") != "host_build_graph":
-        raise ValueError("unsupported HBG artifact manifest")
-    if not 0 < int(manifest["graph_definition_task_count_per_layer"]) < 1024:
-        raise ValueError("HBG Definition task count exceeds the supported contract")
+    if manifest.get("schema") != _MANIFEST_SCHEMA or manifest.get("runtime") != "host_build_graph":
+        raise ValueError("unsupported HBG artifact manifest; regenerate the artifact with build_hbg_artifact.py")
+    if not 0 < int(manifest["graph_task_count_per_layer"]) < 1024:
+        raise ValueError("HBG Graph task count exceeds the supported contract")
     child = root / "next_levels" / "decode_fwd"
     paths = {
         "distributed_meta_sha256": root / "distributed_meta.json",
@@ -252,10 +254,10 @@ def _brace_end(source: str, open_brace: int) -> int:
     raise RuntimeError("unterminated generated C++ block")
 
 
-def _definition_task_count(source: str) -> int:
-    start = source.find("static void decode_layer_definition")
+def _graph_task_count(source: str) -> int:
+    start = source.find("static void decode_layer_graph")
     if start < 0:
-        raise RuntimeError("cannot locate emitted layer Definition")
+        raise RuntimeError("cannot locate emitted layer Graph")
     open_brace = source.find("{", start)
     end = _brace_end(source, open_brace)
     body = source[start : end + 1]
@@ -375,8 +377,8 @@ def _move_layer_allocations_to_scratch(body: str) -> str:
     return body
 
 
-def _outline_per_layer_definitions(orchestration_path: Path) -> int:
-    """Outline the generated layer loop into bounded HBG Definitions."""
+def _outline_per_layer_graphs(orchestration_path: Path) -> int:
+    """Outline the generated layer loop into bounded HBG Graphs."""
     source = orchestration_path.read_text(encoding="utf-8")
     loop_match = re.search(
         r"for \(int64_t (?P<layer>layer_idx_inline\d+) = 0; (?P=layer) < 40; (?P=layer) \+= 1\) \{",
@@ -464,7 +466,7 @@ def _outline_per_layer_definitions(orchestration_path: Path) -> int:
         count=1,
     )
     if layer_index in layer_body:
-        raise RuntimeError("per-layer Definition retains host-side layer-index computation")
+        raise RuntimeError("per-layer Graph retains host-side layer-index computation")
     carry_start = re.search(rf"^[ \t]*TaskTensor {re.escape(cur.split('__')[0])}__ssa_v8 =", layer_body, re.MULTILINE)
     if carry_start is None:
         raise RuntimeError("cannot locate generated layer carry assignments")
@@ -507,7 +509,7 @@ def _outline_per_layer_definitions(orchestration_path: Path) -> int:
         "bf16_scratch",
         "fp32_scratch",
     )
-    definition = [
+    graph_function = [
         "class ScratchArena {",
         "public:",
         "    explicit ScratchArena(const TaskTensor& storage) : storage_(storage) {}",
@@ -531,12 +533,12 @@ def _outline_per_layer_definitions(orchestration_path: Path) -> int:
         "    uint64_t cursor_{0};",
         "};",
         "",
-        "static void decode_layer_definition(const GraphTaskArgs& orch_args) {",
+        "static void decode_layer_graph(const GraphTaskArgs& orch_args) {",
     ]
-    definition.extend(
+    graph_function.extend(
         f"    const TaskTensor& {name} = orch_args.tensor({index}).ref();" for index, name in enumerate(boundary_names)
     )
-    definition.extend(
+    graph_function.extend(
         [
             f"    int64_t {chunk_row0} = 0;",
             f"    int64_t {chunk_rows} = 16;",
@@ -635,7 +637,7 @@ def _outline_per_layer_definitions(orchestration_path: Path) -> int:
             "                        layer_args.add_inout(ffts_workspace);",
             "                        layer_args.add_inout(hbg_bf16_scratch);",
             "                        layer_args.add_inout(hbg_fp32_scratch);",
-            "                        GraphSubmitResult hbg_layer_result = rt_submit_graph(+decode_layer_definition, layer_args);",
+            "                        GraphSubmitResult hbg_layer_result = rt_submit_graph(+decode_layer_graph, layer_args);",
             f"                        TaskTensor hbg_layer_output = {layer_hidden};",
             "                        hbg_layer_output.owner_task_id = hbg_layer_result.task_id;",
             f"                        TaskTensor hbg_normed_output = {next_normed};",
@@ -650,8 +652,8 @@ def _outline_per_layer_definitions(orchestration_path: Path) -> int:
     entry_marker = '__attribute__((visibility("default")))\nvoid aicpu_orchestration_entry'
     entry_index = source.find(entry_marker)
     if entry_index < 0:
-        raise RuntimeError("cannot locate generated entry for layer Definition insertion")
-    source = source[:entry_index] + "\n".join(definition) + source[entry_index:]
+        raise RuntimeError("cannot locate generated entry for layer Graph insertion")
+    source = source[:entry_index] + "\n".join(graph_function) + source[entry_index:]
     orchestration_path.write_text(source, encoding="utf-8")
     return 1
 
@@ -667,8 +669,7 @@ def _adapt_child_callable(output_dir: Path, external_argument_count: int) -> dic
         raise RuntimeError("expected exactly one generated TMR child runtime binding")
     config_path.write_text(config.replace(old_runtime, new_runtime), encoding="utf-8")
     orchestration_path = child / "orchestration" / "decode_fwd.cpp"
-    definition_count = _outline_per_layer_definitions(orchestration_path)
-    definition_record_replay = True
+    graph_count = _outline_per_layer_graphs(orchestration_path)
     _add_sample_dependency(orchestration_path)
     _normalize_tensor_type(orchestration_path)
     for kernel_path in sorted((child / "kernels").rglob("*.cpp")):
@@ -676,12 +677,12 @@ def _adapt_child_callable(output_dir: Path, external_argument_count: int) -> dic
 
     return {
         "child_runtime": "host_build_graph",
-        "graph_definition_record_replay": definition_record_replay,
-        "graph_definition_boundary_tensors": 28,
-        "graph_definition_count": definition_count,
-        "graph_definition_invocations_per_frame": 40,
-        "graph_definition_boundary_scalars": 0,
-        "graph_definition_task_count_per_layer": _definition_task_count(orchestration_path.read_text(encoding="utf-8")),
+        "graph_record_replay": True,
+        "graph_boundary_tensors": 28,
+        "graph_count": graph_count,
+        "graph_invocations_per_frame": 40,
+        "graph_boundary_scalars": 0,
+        "graph_task_count_per_layer": _graph_task_count(orchestration_path.read_text(encoding="utf-8")),
         "adapter": f"qwen3-14b-{external_argument_count}-arg-per-layer-hbg-v1",
         "tensor_abi": "native HBG Tensor",
     }
@@ -746,7 +747,7 @@ def main(argv=None) -> int:
         raise RuntimeError("failed to restore frozen in-core binaries after HBG assembly")
 
     manifest = {
-        "schema": "simpler-hbg-pure-artifact-v1",
+        "schema": _MANIFEST_SCHEMA,
         "runtime": "host_build_graph",
         "platform": args.platform,
         "device_id": args.device_id,

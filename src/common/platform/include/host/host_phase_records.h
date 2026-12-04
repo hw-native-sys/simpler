@@ -37,7 +37,7 @@
  * HostApi carries only the once-per-pass arm and finish.
  *
  * Every producer thread of a pass writes concurrently — a Graph workload records
- * one thread per concurrent Definition alongside the submitting thread — so the
+ * one thread per concurrent Graph alongside the submitting thread — so the
  * pool is a flat array of slots claimed by one atomic increment, not a rotating
  * active buffer. See `host_phase_pool_append` for what that replaced and why.
  */
@@ -48,7 +48,7 @@
  * A producer claims a whole buffer and fills it alone, so its records are
  * contiguous and no cache line is ever shared with another producer's record.
  * That is the whole design: the producers are independent — each records its own
- * Definition and counts only its own operations — so nothing about a record needs
+ * Graph and counts only its own operations — so nothing about a record needs
  * coordination, and the per-record path has no shared write at all.
  *
  * `generation` invalidates a producer's cached buffer when a new pass is armed;

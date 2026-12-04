@@ -18,11 +18,12 @@
 
 TEST(GraphExecutionReplay, PublishedTaskCompletesBeforeRemainingTasksMaterialize) {
     std::array<uint8_t, 64> boundary{};
-    const std::vector<std::byte> definition = make_test_definition(0x1234, reinterpret_cast<uint64_t>(boundary.data()));
-    const TestDefinitionObject definition_object(definition);
-    OuterHeap heap(definition, 0xAA);
+    const std::vector<std::byte> recorded_graph =
+        make_test_graph_image(0x1234, reinterpret_cast<uint64_t>(boundary.data()));
+    const TestGraphImageObject graph_object(recorded_graph);
+    OuterHeap heap(recorded_graph, 0xAA);
     GraphExecution *execution =
-        heap.initialize_execution(definition_object, reinterpret_cast<uint64_t>(boundary.data()), 17);
+        heap.initialize_execution(graph_object, reinterpret_cast<uint64_t>(boundary.data()), 17);
     ASSERT_NE(execution, nullptr);
     ChipTaskStorage *const tasks = execution->task_storage;
     ASSERT_NE(tasks, nullptr);
@@ -141,8 +142,7 @@ TEST(GraphExecutionPhase, ShellReadinessOpensTheGateInsteadOfQueueing) {
 TEST(GraphExecutionErrors, InvalidSubTaskCompletionIsReported) {
     SchedulerState scheduler{};
     ChipTaskSlotState slot{};
-    // Membership without a usable execution: graph_context names one, but neither its
-    // definition nor its sub-task array was ever bound.
+    // The slot names an execution whose Graph image and sub-tasks were never bound.
     GraphExecution execution{};
     slot.graph_context = &execution;
 
@@ -158,8 +158,8 @@ TEST(GraphExecutionProgress, SubTaskResolutionIsNotAHostCompletion) {
     std::atomic<ChipTaskState> states[1]{};
     GraphExecution execution{};
     // Any non-zero offset: the completion path only asks whether this execution
-    // names a Definition, not what is at that offset.
-    execution.definition_offset = sizeof(GraphImageHeader);
+    // names a Graph, not what is at that offset.
+    execution.graph_image_offset = sizeof(GraphImageHeader);
     execution.task_storage = &task;
     execution.task_states = states;
     execution.task_count = 1;

@@ -682,7 +682,7 @@ The events are runner-owned per pipeline slot rather than created per run.
 `aclrtResetEvent`, so one pair can serve every run a slot hosts; creating and
 destroying a pair per run would add four device calls to every dispatch and buy
 nothing. This is the same arrangement as the slot's `SlotPersistentArgs` device
-blocks and its retained graph-definition block.
+blocks and its retained Graph image block.
 
 What keeps that safe is that the *facts* are not slot-scoped. Every read and
 mutation on the fence carries the run's `NativeRunIdentity`, so a poller holding

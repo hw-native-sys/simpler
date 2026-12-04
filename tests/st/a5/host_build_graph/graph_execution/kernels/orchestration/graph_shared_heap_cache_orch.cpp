@@ -50,7 +50,7 @@ void body(const GraphTaskArgs &args, const Config &config) {
     }
 
     // Invocation 2: two unordered internal buffers (no internal overlap inside this
-    // Definition). Size-descending compaction moves the larger buffer to offset 0
+    // Graph). Size-descending compaction moves the larger buffer to offset 0
     // (reusing Invocation 1's shared packed-output address) and puts the smaller
     // buffer after it. Both are written via vector DMA, then the sole sink reads
     // them via scalar GM loads on the same AIV lane 0.

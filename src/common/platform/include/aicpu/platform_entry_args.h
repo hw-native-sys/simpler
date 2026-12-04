@@ -54,7 +54,7 @@
 
 /**
  * One thread's view of its launch package: the entry region, and the Graph
- * Definition section when this run carries one.
+ * Graph section when this run carries one.
  *
  * The two regions are named the same way and for the same reason — a base kept
  * apart from an offset the runtime checks before it forms an address — and both

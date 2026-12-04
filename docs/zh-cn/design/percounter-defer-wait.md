@@ -95,7 +95,7 @@ lane 自身不判断整图完成：拥有 pending 的 lane 继续留在 checkpoi
 登记错误、非法 token、条件溢出沿现有错误通道返回，不能发布为成功。
 异常终止不代表外部通信引擎已经完成；通信资源仍遵守平台的 teardown 证明。
 
-Graph Definition 的设备载体由 percounter 自己的 bind 发布：真机使用 launch envelope，
+Graph 的设备载体由 percounter 自己的 bind 发布：真机使用 launch envelope，
 模拟器使用本次 run 的快照。HBG 的 native Graph 路径不承担 percounter 的 AICPU 物化职责。
 
 ## 验收

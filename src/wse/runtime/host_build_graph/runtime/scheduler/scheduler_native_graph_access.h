@@ -37,8 +37,8 @@ inline __aicore__ __gm__ const SchedulerNativeGraphHeader *scheduler_native_head
         header->flags != 0 || header->reserved != 0 || header->image_bytes != bytes || header->node_count != nodes ||
         nodes == 0 || nodes > INT32_MAX || header->original_task_count != original_tasks || original_tasks == 0 ||
         original_tasks > TaskId::GLOBAL_TASK_MAX_NUM || header->instance_count == 0 ||
-        header->instance_count > original_tasks || header->definition_count == 0 ||
-        header->definition_count > header->instance_count || header->run_epoch == 0 ||
+        header->instance_count > original_tasks || header->template_count == 0 ||
+        header->template_count > header->instance_count || header->run_epoch == 0 ||
         header->readonly_end_offset > bytes || header->readonly_end_offset % SCHEDULER_STATE_ALIGNMENT != 0 ||
         header->control_inbox_count != 0)
         return nullptr;
@@ -50,7 +50,7 @@ inline __aicore__ __gm__ const SchedulerNativeGraphHeader *scheduler_native_head
             end, header->completion_refs_offset, original_tasks, sizeof(int64_t), alignof(int64_t)
         ) ||
         !scheduler_native_region_valid(
-            end, header->templates_offset, header->definition_count, sizeof(SchedulerGraphTemplate),
+            end, header->templates_offset, header->template_count, sizeof(SchedulerGraphTemplate),
             alignof(SchedulerGraphTemplate)
         ) ||
         !scheduler_native_region_valid(
@@ -61,8 +61,7 @@ inline __aicore__ __gm__ const SchedulerNativeGraphHeader *scheduler_native_head
     if (header->bindings_offset < offset + sizeof(SchedulerNativeGraphHeader) ||
         header->completion_refs_offset < header->bindings_offset + nodes * sizeof(SchedulerNodeBinding) ||
         header->templates_offset < header->completion_refs_offset + original_tasks * sizeof(int64_t) ||
-        header->instances_offset <
-            header->templates_offset + header->definition_count * sizeof(SchedulerGraphTemplate) ||
+        header->instances_offset < header->templates_offset + header->template_count * sizeof(SchedulerGraphTemplate) ||
         header->control_inboxes_offset < end)
         return nullptr;
     return header;
@@ -70,17 +69,17 @@ inline __aicore__ __gm__ const SchedulerNativeGraphHeader *scheduler_native_head
 
 inline __aicore__ __gm__ const SchedulerGraphTemplate *
 scheduler_native_template_checked(uint64_t base, __gm__ const SchedulerNativeGraphHeader &header, uint32_t index) {
-    if (index >= header.definition_count) return nullptr;
+    if (index >= header.template_count) return nullptr;
     auto *entry = reinterpret_cast<__gm__ const SchedulerGraphTemplate *>(base + header.templates_offset) + index;
     const uint64_t end = header.readonly_end_offset;
     if (entry->reserved[0] != 0 || entry->reserved[1] != 0 || entry->task_count == 0 ||
         entry->task_count > SUB_TASK_MAX_NUM || entry->edge_count > entry->task_count * (entry->task_count - 1) / 2 ||
-        entry->sink_count == 0 || entry->sink_count > entry->task_count || entry->definition_bytes < sizeof(Graph) ||
-        entry->definition_bytes > UINT32_MAX || entry->args_bytes % 64 != 0 ||
+        entry->sink_count == 0 || entry->sink_count > entry->task_count || entry->graph_image_bytes < sizeof(Graph) ||
+        entry->graph_image_bytes > UINT32_MAX || entry->args_bytes % 64 != 0 ||
         entry->args_bytes > entry->legacy_execution_storage_bytes ||
-        entry->definition_offset < header.instances_offset + header.instance_count * sizeof(SchedulerGraphInstance) ||
+        entry->graph_image_offset < header.instances_offset + header.instance_count * sizeof(SchedulerGraphInstance) ||
         !scheduler_native_region_valid(
-            end, entry->definition_offset, entry->definition_bytes, 1, GRAPH_DEFINITION_OBJECT_ALIGN
+            end, entry->graph_image_offset, entry->graph_image_bytes, 1, GRAPH_IMAGE_OBJECT_ALIGN
         ) ||
         !scheduler_native_region_valid(
             end, entry->child_plans_offset, entry->task_count, sizeof(SchedulerGraphChildPlan),
@@ -89,26 +88,29 @@ scheduler_native_template_checked(uint64_t base, __gm__ const SchedulerNativeGra
         !scheduler_native_region_valid(
             end, entry->sinks_offset, entry->sink_count, sizeof(uint16_t), alignof(uint16_t)
         ) ||
-        entry->child_plans_offset < entry->definition_offset + entry->definition_bytes ||
+        entry->child_plans_offset < entry->graph_image_offset + entry->graph_image_bytes ||
         entry->sinks_offset < entry->child_plans_offset + entry->task_count * sizeof(SchedulerGraphChildPlan))
         return nullptr;
-    auto *def = reinterpret_cast<__gm__ const Graph *>(base + entry->definition_offset);
-    if (def->total_bytes != entry->definition_bytes || def->task_count <= 0 || def->edge_count < 0 ||
-        static_cast<uint64_t>(def->task_count) != entry->task_count ||
-        static_cast<uint64_t>(def->edge_count) != entry->edge_count || def->graph_key != entry->graph_key ||
-        def->required_heap != entry->required_heap ||
-        def->execution_storage_bytes != entry->legacy_execution_storage_bytes ||
-        def->off_fanin_offsets < sizeof(Graph) || (entry->edge_count != 0 && def->off_fanin_indices < sizeof(Graph)) ||
-        entry->fanin_offsets_offset != entry->definition_offset + def->off_fanin_offsets ||
+    auto *recorded_graph = reinterpret_cast<__gm__ const Graph *>(base + entry->graph_image_offset);
+    if (recorded_graph->total_bytes != entry->graph_image_bytes || recorded_graph->task_count <= 0 ||
+        recorded_graph->edge_count < 0 || static_cast<uint64_t>(recorded_graph->task_count) != entry->task_count ||
+        static_cast<uint64_t>(recorded_graph->edge_count) != entry->edge_count ||
+        recorded_graph->graph_key != entry->graph_key || recorded_graph->required_heap != entry->required_heap ||
+        recorded_graph->execution_storage_bytes != entry->legacy_execution_storage_bytes ||
+        recorded_graph->off_fanin_offsets < sizeof(Graph) ||
+        (entry->edge_count != 0 && recorded_graph->off_fanin_indices < sizeof(Graph)) ||
+        entry->fanin_offsets_offset != entry->graph_image_offset + recorded_graph->off_fanin_offsets ||
         !scheduler_native_region_valid(
-            entry->definition_bytes, def->off_fanin_offsets, entry->task_count + 1, sizeof(int32_t), alignof(int32_t)
+            entry->graph_image_bytes, recorded_graph->off_fanin_offsets, entry->task_count + 1, sizeof(int32_t),
+            alignof(int32_t)
         ) ||
-        (entry->edge_count == 0 ? (entry->fanin_indices_offset != 0 || def->off_fanin_indices != 0) :
-                                  (entry->fanin_indices_offset != entry->definition_offset + def->off_fanin_indices ||
-                                   !scheduler_native_region_valid(
-                                       entry->definition_bytes, def->off_fanin_indices, entry->edge_count,
-                                       sizeof(uint16_t), alignof(uint16_t)
-                                   ))))
+        (entry->edge_count == 0 ?
+             (entry->fanin_indices_offset != 0 || recorded_graph->off_fanin_indices != 0) :
+             (entry->fanin_indices_offset != entry->graph_image_offset + recorded_graph->off_fanin_indices ||
+              !scheduler_native_region_valid(
+                  entry->graph_image_bytes, recorded_graph->off_fanin_indices, entry->edge_count, sizeof(uint16_t),
+                  alignof(uint16_t)
+              ))))
         return nullptr;
     return entry;
 }
@@ -117,7 +119,7 @@ inline __aicore__ __gm__ const SchedulerGraphInstance *
 scheduler_native_instance_checked(uint64_t base, __gm__ const SchedulerNativeGraphHeader &header, uint32_t index) {
     if (index >= header.instance_count) return nullptr;
     auto *instance = reinterpret_cast<__gm__ const SchedulerGraphInstance *>(base + header.instances_offset) + index;
-    if (instance->definition_index >= header.definition_count ||
+    if (instance->template_index >= header.template_count ||
         instance->original_shell_id >= header.original_task_count || instance->child_count == 0 ||
         instance->child_count > SUB_TASK_MAX_NUM ||
         static_cast<uint64_t>(instance->enter_ref) + 1 != instance->child_begin ||

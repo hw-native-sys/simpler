@@ -21,10 +21,10 @@
 #include "host_build_graph/submit_types.h"
 #include "scheduler/scheduler_native_graph.h"
 
-// Owns the immutable recording bytes. Nothing refers to GraphHostState or its
-// staging arena, so prepare retry and park/resume may retain this value safely.
+// One scheduler template owns its recorded Graph image and derived child plans
+// across prepare retries and park/resume.
 struct NativeGraphPlan {
-    Graph definition{};
+    Graph graph{};
     std::vector<std::byte> image;
     std::vector<SchedulerGraphChildPlan> children;
     std::vector<uint16_t> sinks;
@@ -35,25 +35,23 @@ struct NativeGraphPlan {
 
 // Invalid input leaves out unchanged. Legal shapes not currently supported by
 // the resident executor still receive full validation before fallback is chosen.
-bool native_graph_plan_definition(
+bool native_graph_plan_template(
     const void *image, size_t bytes, uint64_t graph_key, NativeGraphPlan *out, std::string *error
 );
 
 struct NativeGraphHostPlan {
     std::vector<std::byte> legacy_section;
-    std::vector<NativeGraphPlan> definitions;
+    std::vector<NativeGraphPlan> templates;
     std::vector<SchedulerNodeBinding> bindings;
     std::vector<int64_t> completion_refs;
     std::vector<SchedulerGraphInstance> instances;
 };
 
-// definition_indices uses UINT32_MAX for a non-Graph top-level task. The
+// template_indices uses UINT32_MAX for a non-Graph top-level task. The
 // resulting instances contain indices only; commit supplies actual GM addresses.
 bool native_graph_plan_nodes(
-    const std::vector<uint32_t> &definition_indices, NativeGraphHostPlan *plan, std::string *error
+    const std::vector<uint32_t> &template_indices, NativeGraphHostPlan *plan, std::string *error
 );
-
-// Validate device-wide barriers even when the whole run needs the legacy path.
 
 struct NativeGraphReadonlyImage {
     // Host and PE graph access use the same alignment checks on the immutable image.

@@ -961,7 +961,7 @@ int32_t SchedulerContext::pre_handshake_init(Runtime *runtime, int32_t aicpu_thr
     retirement_error_.store(0, std::memory_order_relaxed);
 
     // Wire thread configuration that handshake/assign need to read.
-    thread_plan_ = {aicpu_thread_num, runtime->has_graph_definitions()};
+    thread_plan_ = {aicpu_thread_num, runtime->has_recorded_graphs()};
     materializer_.reset(thread_plan_.has_graphs);
     regs_ = regs_base;
 

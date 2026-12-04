@@ -17,7 +17,7 @@ and ships the built SM image to the device, which boots scheduler-only.
 ``kernels/orchestration/decode_fwd_graph.cpp`` is that case's orchestration
 with the runtime untouched, recast as a Graph: the whole forward pass is cut
 into Graph blocks covering all 43 layers, so the host records eight
-Definitions and submits 129 tasks itself, the rest being built on the recording
+Graphs and submits 129 tasks itself, the rest being built on the recording
 threads. The ten ``recv_count_out`` reads that drove the MoE per-expert tile
 loops (a task-produced tensor, unreadable while the host builds the graph) are
 now dispatch predicates the scheduler evaluates on device. Tensor initialization

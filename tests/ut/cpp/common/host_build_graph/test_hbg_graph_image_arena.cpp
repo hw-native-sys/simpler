@@ -9,7 +9,7 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 /**
- * A recording builds its Definition image directly into the arena the bind hands
+ * A recording builds its Graph image directly into the arena the bind hands
  * the host state — the retained host staging its objects are uploaded from — so
  * the upload ships what the recorders wrote instead of copying it. Two properties
  * make that safe, and each is invisible from the scene tests, which pass either
@@ -37,7 +37,7 @@
 #include "host_build_graph/shared_memory.h"
 #include "utils/device_arena.h"
 
-class HbgGraphDefinitionArenaTest : public ::testing::Test {
+class HbgGraphImageArenaTest : public ::testing::Test {
 protected:
     DeviceArena sm_arena;
     SharedMemoryHandle *sm_handle = nullptr;
@@ -71,13 +71,13 @@ protected:
         arena.base = capacity == 0 ? nullptr : staging.data();
         arena.capacity = capacity;
         arena.object_prefix_bytes = sizeof(GraphImageHeader);
-        arena.object_align = GRAPH_DEFINITION_OBJECT_ALIGN;
+        arena.object_align = GRAPH_IMAGE_OBJECT_ALIGN;
         graph_state = make_graph_host_state(arena);
         ASSERT_NE(graph_state, nullptr);
         orch.graph_host_state = graph_state.get();
     }
 
-    const Graph *definition_image(const GraphHostImage &entry) const {
+    const Graph *graph_image(const GraphHostImage &entry) const {
         const std::byte *image =
             entry.spill != nullptr ? entry.spill : arena.base + entry.object_offset + arena.object_prefix_bytes;
         return reinterpret_cast<const Graph *>(image);
@@ -85,7 +85,7 @@ protected:
 
     // Record one Graph of `task_count` chained tasks under `graph_key`. The chain
     // makes the image's size a function of the count, so two keys recorded with
-    // different counts cannot come out byte-identical and share one Definition.
+    // different counts cannot come out byte-identical and share one Graph.
     void record_graph(uint64_t graph_key, int task_count, const simpler::hbg::Tensor &boundary, const uint32_t *shape) {
         GraphTaskArgs boundary_args;
         boundary_args.add_input(boundary);
@@ -110,7 +110,7 @@ protected:
     }
 };
 
-TEST_F(HbgGraphDefinitionArenaTest, ObjectsAreBuiltInTheArenaAtAlignedDisjointOffsets) {
+TEST_F(HbgGraphImageArenaTest, ObjectsAreBuiltInTheArenaAtAlignedDisjointOffsets) {
     bind_arena(256 * 1024);
 
     std::array<uint32_t, 16> storage{};
@@ -123,56 +123,55 @@ TEST_F(HbgGraphDefinitionArenaTest, ObjectsAreBuiltInTheArenaAtAlignedDisjointOf
     orch.graph_commit();
     ASSERT_FALSE(orch.is_fatal());
 
-    const std::vector<GraphHostImage> definitions = graph_host_definitions(*graph_state);
-    ASSERT_EQ(definitions.size(), 2u);
+    const std::vector<GraphHostImage> graphs = graph_host_images(*graph_state);
+    ASSERT_EQ(graphs.size(), 2u);
 
     const size_t used = graph_host_arena_used(*graph_state);
     EXPECT_LE(used, arena.capacity);
     size_t claimed_total = 0;
-    for (const GraphHostImage &entry : definitions) {
+    for (const GraphHostImage &entry : graphs) {
         EXPECT_EQ(entry.spill, nullptr) << "an arena this size has room for every object";
         ASSERT_NE(entry.object_offset, GRAPH_NO_OBJECT_OFFSET);
-        EXPECT_EQ(entry.object_offset % GRAPH_DEFINITION_OBJECT_ALIGN, 0u);
+        EXPECT_EQ(entry.object_offset % GRAPH_IMAGE_OBJECT_ALIGN, 0u);
         const size_t object_bytes = arena.object_prefix_bytes + entry.bytes;
-        const size_t claimed =
-            (object_bytes + GRAPH_DEFINITION_OBJECT_ALIGN - 1) & ~(GRAPH_DEFINITION_OBJECT_ALIGN - 1);
+        const size_t claimed = (object_bytes + GRAPH_IMAGE_OBJECT_ALIGN - 1) & ~(GRAPH_IMAGE_OBJECT_ALIGN - 1);
         claimed_total += claimed;
         EXPECT_LE(entry.object_offset + claimed, used) << "the claimed prefix must cover every object in it";
-        const Graph *image = definition_image(entry);
+        const Graph *image = graph_image(entry);
         EXPECT_EQ(image->graph_key, entry.graph_key);
         EXPECT_EQ(image->total_bytes, entry.bytes);
         EXPECT_GT(image->task_count, 0u) << "the object holds a filled image, not just claimed bytes";
-        EXPECT_EQ(reinterpret_cast<uintptr_t>(image) % GRAPH_DEFINITION_OBJECT_ALIGN, 0u)
+        EXPECT_EQ(reinterpret_cast<uintptr_t>(image) % GRAPH_IMAGE_OBJECT_ALIGN, 0u)
             << "the image base carries the alignment its section offsets assume";
     }
     EXPECT_EQ(claimed_total, used) << "the prefix is exactly the objects, so the upload ships no unclaimed bytes";
 
     // Distinct offsets alone would pass if two objects overlapped, so pin the
     // disjointness the shared block depends on.
-    const GraphHostImage &first = definitions[0];
-    const GraphHostImage &second = definitions[1];
+    const GraphHostImage &first = graphs[0];
+    const GraphHostImage &second = graphs[1];
     const size_t first_end = first.object_offset + arena.object_prefix_bytes + first.bytes;
     const size_t second_end = second.object_offset + arena.object_prefix_bytes + second.bytes;
     EXPECT_TRUE(first_end <= second.object_offset || second_end <= first.object_offset)
         << "two objects must not share arena bytes";
 
-    // Every shell resolves to exactly one published Definition, by the only name it
+    // Every shell resolves to exactly one published Graph, by the only name it
     // carries: an upload record that matched two entries, or none, would have the
     // upload validate a different image than the one the task was submitted against.
     for (size_t i = 0; i < graph_host_upload_count(*graph_state); ++i) {
         const std::optional<GraphHostUpload> upload = graph_host_upload(*graph_state, i);
         ASSERT_TRUE(upload.has_value());
         size_t matches = 0;
-        for (const GraphHostImage &entry : definitions) {
+        for (const GraphHostImage &entry : graphs) {
             if (entry.graph_key != upload->graph_key) continue;
-            EXPECT_EQ(definition_image(entry)->total_bytes, entry.bytes) << "shell " << i;
+            EXPECT_EQ(graph_image(entry)->total_bytes, entry.bytes) << "shell " << i;
             matches++;
         }
-        EXPECT_EQ(matches, 1u) << "shell " << i << " must name exactly one published Definition";
+        EXPECT_EQ(matches, 1u) << "shell " << i << " must name exactly one published Graph";
     }
 }
 
-TEST_F(HbgGraphDefinitionArenaTest, AnArenaWithNoRoomSpillsAndStillPublishesTheImage) {
+TEST_F(HbgGraphImageArenaTest, AnArenaWithNoRoomSpillsAndStillPublishesTheImage) {
     // What the first bind of a process sees: the platform has retained nothing yet.
     bind_arena(0);
 
@@ -185,14 +184,14 @@ TEST_F(HbgGraphDefinitionArenaTest, AnArenaWithNoRoomSpillsAndStillPublishesTheI
     orch.graph_commit();
     ASSERT_FALSE(orch.is_fatal()) << "outgrowing the arena must cost a copy, not the run";
 
-    const std::vector<GraphHostImage> definitions = graph_host_definitions(*graph_state);
-    ASSERT_EQ(definitions.size(), 1u);
-    const GraphHostImage &entry = definitions[0];
+    const std::vector<GraphHostImage> graphs = graph_host_images(*graph_state);
+    ASSERT_EQ(graphs.size(), 1u);
+    const GraphHostImage &entry = graphs[0];
     ASSERT_NE(entry.spill, nullptr);
     EXPECT_EQ(entry.object_offset, GRAPH_NO_OBJECT_OFFSET);
     EXPECT_EQ(graph_host_arena_used(*graph_state), 0u) << "nothing was claimed, so the upload ships no prefix";
 
-    const Graph *image = definition_image(entry);
+    const Graph *image = graph_image(entry);
     EXPECT_EQ(image->graph_key, entry.graph_key);
     EXPECT_EQ(image->total_bytes, entry.bytes);
     EXPECT_GT(image->task_count, 0u) << "the spill holds a filled image, not just sized bytes";
@@ -202,8 +201,8 @@ TEST_F(HbgGraphDefinitionArenaTest, AnArenaWithNoRoomSpillsAndStillPublishesTheI
     EXPECT_EQ(upload->graph_key, image->graph_key);
 }
 
-TEST_F(HbgGraphDefinitionArenaTest, AnArenaTooSmallForAnObjectSpillsIt) {
-    // Big enough to be a real region and far too small for any image: a Definition
+TEST_F(HbgGraphImageArenaTest, AnArenaTooSmallForAnObjectSpillsIt) {
+    // Big enough to be a real region and far too small for any image: a Graph
     // carries its sections past the header, so no recording fits in this.
     bind_arena(sizeof(Graph));
 
@@ -216,11 +215,11 @@ TEST_F(HbgGraphDefinitionArenaTest, AnArenaTooSmallForAnObjectSpillsIt) {
     orch.graph_commit();
     ASSERT_FALSE(orch.is_fatal());
 
-    const std::vector<GraphHostImage> definitions = graph_host_definitions(*graph_state);
-    ASSERT_EQ(definitions.size(), 1u);
-    EXPECT_NE(definitions[0].spill, nullptr);
-    EXPECT_EQ(definitions[0].object_offset, GRAPH_NO_OBJECT_OFFSET);
+    const std::vector<GraphHostImage> graphs = graph_host_images(*graph_state);
+    ASSERT_EQ(graphs.size(), 1u);
+    EXPECT_NE(graphs[0].spill, nullptr);
+    EXPECT_EQ(graphs[0].object_offset, GRAPH_NO_OBJECT_OFFSET);
     EXPECT_EQ(graph_host_arena_used(*graph_state), 0u)
         << "a failed claim must leave the cursor where it was, so a later object still fits";
-    EXPECT_EQ(definition_image(definitions[0])->total_bytes, definitions[0].bytes);
+    EXPECT_EQ(graph_image(graphs[0])->total_bytes, graphs[0].bytes);
 }

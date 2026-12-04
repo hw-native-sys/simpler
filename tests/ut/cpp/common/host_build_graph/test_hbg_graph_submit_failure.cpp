@@ -37,10 +37,10 @@ protected:
     OrchestratorState orch{};
     GraphHostStatePtr graph_state;
     std::vector<char> gm_heap;
-    // The Definition objects are built in here, as a bind's retained staging.
+    // The Graph objects are built in here, as a bind's retained staging.
     // vector<std::byte>::data() is aligned for any fundamental type, which is what
     // an object base has to carry.
-    std::vector<std::byte> definition_staging;
+    std::vector<std::byte> graph_staging;
     GraphImageArena arena{};
 
     // A Graph task's heap allocation covers its tasks' packed outputs *and* the
@@ -53,7 +53,7 @@ protected:
 
     // Where an entry's image is: in the arena at the offset it claimed, or in the
     // buffer it spilled to.
-    const Graph *definition_image(const GraphHostImage &entry) const {
+    const Graph *graph_image(const GraphHostImage &entry) const {
         const std::byte *image =
             entry.spill != nullptr ? entry.spill : arena.base + entry.object_offset + arena.object_prefix_bytes;
         return reinterpret_cast<const Graph *>(image);
@@ -66,11 +66,11 @@ protected:
 
         ASSERT_TRUE(orch.init(sm_handle->sm_base, gm_heap.data(), HEAP_BYTES, CHIP_DEFAULT_GRAPH_TASKS));
 
-        definition_staging.assign(STAGING_BYTES, std::byte{0});
-        arena.base = definition_staging.data();
-        arena.capacity = definition_staging.size();
+        graph_staging.assign(STAGING_BYTES, std::byte{0});
+        arena.base = graph_staging.data();
+        arena.capacity = graph_staging.size();
         arena.object_prefix_bytes = sizeof(GraphImageHeader);
-        arena.object_align = GRAPH_DEFINITION_OBJECT_ALIGN;
+        arena.object_align = GRAPH_IMAGE_OBJECT_ALIGN;
         graph_state = make_graph_host_state(arena);
         ASSERT_NE(graph_state, nullptr);
         orch.graph_host_state = graph_state.get();
@@ -129,18 +129,18 @@ TEST_F(HbgGraphSubmitFailureTest, InFlightGraphInvocationsReserveHeapOnlyAtCommi
     EXPECT_EQ(first_upload->graph_key, 0x1715u);
     EXPECT_EQ(second_upload->graph_key, first_upload->graph_key) << "both shells replay one Graph";
     // Distinct bases alone would still pass if finalization handed out a wrong
-    // extent, so pin the length the Definition asks for and the disjointness two
+    // extent, so pin the length the Graph asks for and the disjointness two
     // shells of one Graph must have.
     const auto *first_base = static_cast<const char *>(first_upload->outer_slot->to_descriptor().packed_buffer_base);
     const auto *first_end = static_cast<const char *>(first_upload->outer_slot->to_descriptor().packed_buffer_end);
     const auto *second_base = static_cast<const char *>(second_upload->outer_slot->to_descriptor().packed_buffer_base);
     const auto *second_end = static_cast<const char *>(second_upload->outer_slot->to_descriptor().packed_buffer_end);
-    const std::vector<GraphHostImage> definitions = graph_host_definitions(*graph_state);
-    ASSERT_EQ(definitions.size(), 1u);
-    ASSERT_EQ(definitions[0].graph_key, first_upload->graph_key);
-    const Graph *definition = definition_image(definitions[0]);
+    const std::vector<GraphHostImage> graphs = graph_host_images(*graph_state);
+    ASSERT_EQ(graphs.size(), 1u);
+    ASSERT_EQ(graphs[0].graph_key, first_upload->graph_key);
+    const Graph *recorded_graph = graph_image(graphs[0]);
     const uint64_t expected_extent =
-        CHIP_ALIGN_UP(definition->required_heap + definition->execution_storage_bytes, CHIP_ALIGN_SIZE);
+        CHIP_ALIGN_UP(recorded_graph->required_heap + recorded_graph->execution_storage_bytes, CHIP_ALIGN_SIZE);
     EXPECT_EQ(static_cast<uint64_t>(first_end - first_base), expected_extent);
     EXPECT_EQ(static_cast<uint64_t>(second_end - second_base), expected_extent);
     EXPECT_TRUE(first_end <= second_base || second_end <= first_base) << "two shells must not share heap bytes";
@@ -245,11 +245,11 @@ TEST_F(HbgGraphSubmitFailureTest, WorkerRecordsWhileMainThreadSubmitsSameHashShe
     ASSERT_FALSE(orch.is_fatal());
     ASSERT_EQ(graph_host_upload_count(*graph_state), 3u);
 
-    const std::vector<GraphHostImage> definitions = graph_host_definitions(*graph_state);
-    ASSERT_EQ(definitions.size(), 1u);
-    const Graph *definition = definition_image(definitions[0]);
+    const std::vector<GraphHostImage> graphs = graph_host_images(*graph_state);
+    ASSERT_EQ(graphs.size(), 1u);
+    const Graph *recorded_graph = graph_image(graphs[0]);
     const uint64_t expected_extent =
-        CHIP_ALIGN_UP(definition->required_heap + definition->execution_storage_bytes, CHIP_ALIGN_SIZE);
+        CHIP_ALIGN_UP(recorded_graph->required_heap + recorded_graph->execution_storage_bytes, CHIP_ALIGN_SIZE);
 
     std::vector<std::pair<const char *, const char *>> ranges;
     for (size_t i = 0; i < 3; ++i) {
@@ -257,7 +257,7 @@ TEST_F(HbgGraphSubmitFailureTest, WorkerRecordsWhileMainThreadSubmitsSameHashShe
         if (!upload.has_value()) {
             FAIL() << "upload must exist";
         }
-        EXPECT_EQ(upload->graph_key, definition->graph_key) << "shell " << i;
+        EXPECT_EQ(upload->graph_key, recorded_graph->graph_key) << "shell " << i;
         const auto *base = static_cast<const char *>(upload->outer_slot->to_descriptor().packed_buffer_base);
         const auto *end = static_cast<const char *>(upload->outer_slot->to_descriptor().packed_buffer_end);
         EXPECT_EQ(static_cast<uint64_t>(end - base), expected_extent) << "shell " << i;
@@ -300,7 +300,7 @@ TEST_F(HbgGraphSubmitFailureTest, AbortedRecordingLatchesFatalAtCommit) {
     ASSERT_FALSE(orch.is_fatal()) << "Abort alone must not latch; the shell is still finalizable in principle";
 
     orch.graph_commit();
-    EXPECT_TRUE(orch.is_fatal()) << "A shell whose Definition never arrived cannot be completed";
+    EXPECT_TRUE(orch.is_fatal()) << "A shell whose Graph never arrived cannot be completed";
 }
 
 // A recording worker reaches report_fatal for anything the recording cannot answer
@@ -365,7 +365,7 @@ TEST_F(HbgGraphSubmitFailureTest, AFatalDuringRecordingRetiresTheEntryAndFreesTh
     worker.join();
 
     ASSERT_TRUE(first_prepare_ok);
-    EXPECT_FALSE(first_end_ok) << "a fatal publishes no Definition, so end must decline";
+    EXPECT_FALSE(first_end_ok) << "a fatal publishes no Graph, so end must decline";
     EXPECT_TRUE(second_prepare_ok) << "graph_end must release the recorder thread_locals it bound";
     EXPECT_FALSE(second_end_ok);
     EXPECT_TRUE(retired_entry_refuses_prepare) << "a fatal must leave the entry out of RECORDING";
@@ -377,7 +377,7 @@ TEST_F(HbgGraphSubmitFailureTest, AFatalDuringRecordingRetiresTheEntryAndFreesTh
     EXPECT_TRUE(orch.is_fatal());
     EXPECT_EQ(orch.fatal_code.load(std::memory_order_acquire), SIMPLER_ERROR_EXPLICIT_ORCH_FATAL)
         << "first-writer-wins: commit's own SIMPLER_ERROR_INVALID_ARGS must not displace the body's code";
-    EXPECT_EQ(graph_host_definitions(*graph_state).size(), 0u) << "no Definition may be published";
+    EXPECT_EQ(graph_host_images(*graph_state).size(), 0u) << "no Graph may be published";
 }
 
 // The ordinary path reports SIMPLER_ERROR_INVALID_ARGS for an auto scope opened
@@ -412,7 +412,7 @@ TEST_F(HbgGraphSubmitFailureTest, AutoScopeNestedInManualScopeRefusesTheRecordin
     EXPECT_THROW(orch.graph_end(), AssertionError) << "an auto scope inside a manual one must not publish";
     orch.graph_abort(graph.recording_handle);
     orch.graph_commit();
-    EXPECT_TRUE(orch.is_fatal()) << "a shell whose Definition never arrived cannot be completed";
+    EXPECT_TRUE(orch.is_fatal()) << "a shell whose Graph never arrived cannot be completed";
 }
 
 // A Graph body may allocate. The allocation records as a kernel-less sub-task,
@@ -479,7 +479,7 @@ TEST_F(HbgGraphSubmitFailureTest, ABoundaryPresentingOneAddressAtTwoSizesFailsTh
 
 // A body may only use what came through its boundary, or what one of its own tasks
 // produced. A tensor that entered any other way -- a global, or an upstream task's
-// output the caller never declared as a parameter -- has no place in a Definition:
+// output the caller never declared as a parameter -- has no place in a Graph:
 // replay would rebind it against whatever the boundary holds that time, so it is
 // refused and the recording abandoned.
 //
@@ -512,18 +512,18 @@ TEST_F(HbgGraphSubmitFailureTest, ATensorThatSkippedTheBoundaryIsRefused) {
     EXPECT_THROW(orch.graph_end(), AssertionError) << "a tensor that skipped the boundary must not publish";
     orch.graph_abort(graph.recording_handle);
     orch.graph_commit();
-    EXPECT_TRUE(orch.is_fatal()) << "a shell whose Definition never arrived cannot be completed";
+    EXPECT_TRUE(orch.is_fatal()) << "a shell whose Graph never arrived cannot be completed";
 }
 
 // A parameter's view origin is the one field of the boundary contract that may move. Every
 // recorded tensor stores its own origin relative to the parameter it came from, so replay
 // adds this invocation's origin and the whole body follows the parameter -- which is what
-// lets a sliding-window caller keep one Definition instead of recording per slice.
+// lets a sliding-window caller keep one Graph instead of recording per slice.
 //
-// Reuse alone would not prove that: a Definition recorded against origin 0 and replayed
+// Reuse alone would not prove that: a Graph recorded against origin 0 and replayed
 // against origin 0 reuses too. What has to reach the device is the *new* origin, so the
 // outer payload is read for it.
-TEST_F(HbgGraphSubmitFailureTest, ASlidingBoundaryOriginKeepsReusingItsDefinition) {
+TEST_F(HbgGraphSubmitFailureTest, ASlidingBoundaryOriginKeepsReusingItsGraph) {
     std::array<uint32_t, 16> storage{};
     uint32_t shape[] = {static_cast<uint32_t>(storage.size())};
     simpler::hbg::Tensor base = simpler::hbg::make_tensor_external(storage.data(), shape, 1);
@@ -557,7 +557,7 @@ TEST_F(HbgGraphSubmitFailureTest, ASlidingBoundaryOriginKeepsReusingItsDefinitio
 
     // The boundary the device rebinds against is this invocation's argument, held in the
     // outer task's own tensor pool. Its origin is what a recorded tensor's relative origin
-    // is added to, so a Definition reused under a slid argument is only correct while this
+    // is added to, so a Graph reused under a slid argument is only correct while this
     // carries the slid value rather than the recorded one.
     const ChipTaskStorage *slots = sm_handle->header->tasks.task_storage;
     ASSERT_NE(slots, nullptr);
@@ -568,12 +568,12 @@ TEST_F(HbgGraphSubmitFailureTest, ASlidingBoundaryOriginKeepsReusingItsDefinitio
 
 // What a partition's members may not do is slide against each other. Recording inferred
 // the body's WAR/WAW edges from where their views sat in the buffer they share, and those
-// edges are fixed in the Definition, so the distance between two members is part of the
+// edges are fixed in the Graph, so the distance between two members is part of the
 // reuse condition even though neither member's absolute origin is.
 //
 // Both sides of the rule are one test: the uniform slide has to still reuse, or the
 // refusal below would be explained by the slide rather than by the differential.
-TEST_F(HbgGraphSubmitFailureTest, PartitionMembersSlidingAgainstEachOtherDoNotReuseTheDefinition) {
+TEST_F(HbgGraphSubmitFailureTest, PartitionMembersSlidingAgainstEachOtherDoNotReuseTheGraph) {
     std::array<uint32_t, 16> storage{};
     uint32_t shape[] = {static_cast<uint32_t>(storage.size())};
     simpler::hbg::Tensor base = simpler::hbg::make_tensor_external(storage.data(), shape, 1);
@@ -613,14 +613,14 @@ TEST_F(HbgGraphSubmitFailureTest, PartitionMembersSlidingAgainstEachOtherDoNotRe
     EXPECT_FALSE(uniform.has_error) << "a uniform slide of the whole partition is reusable";
     EXPECT_TRUE(uniform.task_id.is_valid());
 
-    // Only the second member moved, so the distance is 8 where the Definition's edges were
+    // Only the second member moved, so the distance is 8 where the Graph's edges were
     // inferred from 4. The arrangement check refuses it, and a refused boundary is a
     // contract violation rather than a reason to replay the body.
     GraphTaskArgs differential_args;
     differential_args.add_inout(differential_first);
     differential_args.add_input(differential_second);
     const GraphScopeResult differential = orch.graph_begin(0x1725, differential_args);
-    EXPECT_TRUE(differential.has_error) << "a differential slide changes the overlap geometry the Definition baked in";
+    EXPECT_TRUE(differential.has_error) << "a differential slide changes the overlap geometry the Graph baked in";
     EXPECT_FALSE(differential.recording);
     EXPECT_EQ(graph_host_upload_count(*graph_state), uploads_after_recording + 1)
         << "only the uniform slide got a shell; the refused one submitted nothing";
@@ -703,7 +703,7 @@ TEST_F(HbgGraphSubmitFailureTest, CachedGraphUsesFinalTaskWindowSlot) {
     EXPECT_EQ(orch.fatal_code.load(std::memory_order_acquire), SIMPLER_ERROR_NONE);
 }
 
-// The constructs a predicate can present that no Definition can express. Each is
+// The constructs a predicate can present that no Graph can express. Each is
 // discovered while recording, after the outer shell is already in the task
 // sequence, so the contract is the one AbortedRecordingLatchesFatalAtCommit
 // states: the recording cannot be published and the commit latches a fatal.
@@ -744,7 +744,7 @@ protected:
         EXPECT_THROW(orch.graph_end(), AssertionError) << "an unrecordable predicate must not publish";
         orch.graph_abort(graph.recording_handle);
         orch.graph_commit();
-        EXPECT_TRUE(orch.is_fatal()) << "a shell whose Definition never arrived cannot be completed";
+        EXPECT_TRUE(orch.is_fatal()) << "a shell whose Graph never arrived cannot be completed";
     }
 
     static CoreTaskPredicate predicate_on(const simpler::hbg::Tensor &operand, uint32_t index) {
@@ -780,7 +780,7 @@ TEST_F(HbgGraphPredicateRejectionTest, OperandOnAnUnclassifiableTensorAbortsTheR
 
 // A kernel-less sub-task never dispatches, so submit_dummy_task and alloc_tensors
 // drop the caller's predicate exactly as they do on the ordinary path. Recording
-// must drop it too: a task whose Definition claimed a predicate its own attribute
+// must drop it too: a task whose Graph claimed a predicate its own attribute
 // denies is rejected by materialize, on the device, for a value the scheduler was
 // never going to read.
 TEST_F(HbgGraphPredicateRejectionTest, PredicateOnAKernellessSubTaskIsNotRecorded) {
@@ -810,7 +810,7 @@ TEST_F(HbgGraphPredicateRejectionTest, PredicateOnAKernellessSubTaskIsNotRecorde
     EXPECT_FALSE(orch.is_fatal());
 }
 
-// Distinct Graph keys record concurrently. A Definition the run has not seen
+// Distinct Graph keys record concurrently. A Graph the run has not seen
 // before must open its own recording even while another is in flight — the
 // alternative is that it is turned away, replays nothing for the rest of the run,
 // and every occurrence of it submits its whole body as ordinary tasks.
@@ -860,19 +860,19 @@ TEST_F(HbgGraphSubmitFailureTest, ASecondKeyRecordsAlongsideTheFirst) {
     EXPECT_FALSE(orch.is_fatal());
 
     const GraphScopeResult replay_a = orch.graph_begin(0x1901, args_a);
-    EXPECT_FALSE(replay_a.has_error) << "the first key's Definition must be cached";
+    EXPECT_FALSE(replay_a.has_error) << "the first key's Graph must be cached";
     EXPECT_FALSE(replay_a.recording);
     const GraphScopeResult replay_b = orch.graph_begin(0x1902, args_b);
-    EXPECT_FALSE(replay_b.has_error) << "the second key's Definition must be cached";
+    EXPECT_FALSE(replay_b.has_error) << "the second key's Graph must be cached";
     EXPECT_FALSE(replay_b.recording);
 }
 
 // Recording completion order belongs to the worker pool; heap reservation order
-// belongs to the main-thread program. Finalizing one Definition at a time walks
+// belongs to the main-thread program. Finalizing one Graph at a time walks
 // an unordered key map and makes the heap layout depend on hash iteration, so
 // finish these four recordings in reverse and require commit to preserve the
 // original shell order.
-TEST_F(HbgGraphSubmitFailureTest, ConcurrentDefinitionsFinalizeInSubmissionOrder) {
+TEST_F(HbgGraphSubmitFailureTest, ConcurrentGraphsFinalizeInSubmissionOrder) {
     constexpr std::array<uint64_t, 4> graph_keys{0, UINT64_MAX, 0x1912, 0x1913};
     constexpr size_t kGraphCount = graph_keys.size();
     std::array<uint32_t, 16> storage{};
@@ -921,9 +921,9 @@ TEST_F(HbgGraphSubmitFailureTest, ConcurrentDefinitionsFinalizeInSubmissionOrder
     }
 }
 
-// A published Definition is immutable, so replaying it needs nothing from an
+// A published Graph is immutable, so replaying it needs nothing from an
 // unrelated recording. Gating the cache lookup on an idle recorder made an
-// already-built Graph wait for a Definition it has no relationship with.
+// already-built Graph wait for a Graph it has no relationship with.
 TEST_F(HbgGraphSubmitFailureTest, ACachedGraphReplaysWhileAnotherKeyRecords) {
     std::array<uint32_t, 16> storage_a{};
     std::array<uint32_t, 16> storage_b{};
@@ -1029,7 +1029,7 @@ TEST_F(HbgGraphSubmitFailureTest, AnOrdinaryAllocationInterleavesWithADeferredSh
 // the task would be marked unsupported and the whole Graph would silently drop to
 // the ordinary path.
 //
-// The Definition describes a tensor that came from a parameter by its shape,
+// The Graph describes a tensor that came from a parameter by its shape,
 // strides, buffer size and provenance, and never by an address -- a parameter's is
 // dropped, because replay takes the buffer from the invocation's own argument. So
 // the same body over a heap-resident boundary must record that tensor exactly as
@@ -1049,7 +1049,7 @@ TEST_F(HbgGraphSubmitFailureTest, RecordsAGraphWhoseBoundaryLivesInTheHeapWindow
     const uint64_t nbytes = storage.size() * sizeof(uint32_t);
 
     auto record_with = [&](void *boundary_addr, uint64_t graph_key) -> std::optional<BoundaryRecording> {
-        const size_t definitions_before = graph_host_definitions(*graph_state).size();
+        const size_t graphs_before = graph_host_images(*graph_state).size();
         const size_t uploads_before = graph_host_upload_count(*graph_state);
         simpler::hbg::Tensor boundary = simpler::hbg::make_tensor_external(boundary_addr, shape, 1);
         GraphTaskArgs boundary_args;
@@ -1069,14 +1069,14 @@ TEST_F(HbgGraphSubmitFailureTest, RecordsAGraphWhoseBoundaryLivesInTheHeapWindow
         orch.graph_commit();
         EXPECT_FALSE(orch.is_fatal());
 
-        // Each call uses its own graph_key, so it publishes exactly one Definition
+        // Each call uses its own graph_key, so it publishes exactly one Graph
         // and appends exactly one upload. That upload names this call's graph_key,
-        // which is how the Definition is selected: graph_host_definitions walks an
+        // which is how the Graph is selected: graph_host_images walks an
         // unordered_map, so the order of `entries` says nothing about which call published which.
-        const std::vector<GraphHostImage> definitions = graph_host_definitions(*graph_state);
-        if (definitions.size() != definitions_before + 1) {
-            ADD_FAILURE() << "graph_key " << graph_key << " published " << (definitions.size() - definitions_before)
-                          << " Definitions, expected 1";
+        const std::vector<GraphHostImage> graphs = graph_host_images(*graph_state);
+        if (graphs.size() != graphs_before + 1) {
+            ADD_FAILURE() << "graph_key " << graph_key << " published " << (graphs.size() - graphs_before)
+                          << " Graphs, expected 1";
             return std::nullopt;
         }
         if (graph_host_upload_count(*graph_state) != uploads_before + 1) {
@@ -1090,33 +1090,33 @@ TEST_F(HbgGraphSubmitFailureTest, RecordsAGraphWhoseBoundaryLivesInTheHeapWindow
             return std::nullopt;
         }
         const GraphHostImage *published = nullptr;
-        for (const GraphHostImage &entry : definitions) {
+        for (const GraphHostImage &entry : graphs) {
             if (entry.graph_key == upload->graph_key) {
                 published = &entry;
                 break;
             }
         }
         if (published == nullptr) {
-            ADD_FAILURE() << "graph_key " << graph_key << " published no Definition under its own graph_key";
+            ADD_FAILURE() << "graph_key " << graph_key << " published no Graph under its own graph_key";
             return std::nullopt;
         }
-        const Graph *def = definition_image(*published);
-        if (def->boundary_tensor_count != 1 || def->tensor_arg_count != 2) {
-            ADD_FAILURE() << "graph_key " << graph_key << " recorded " << def->boundary_tensor_count
-                          << " boundaries and " << def->tensor_arg_count << " tensor args, expected 1 and 2";
+        const Graph *recorded_graph = graph_image(*published);
+        if (recorded_graph->boundary_tensor_count != 1 || recorded_graph->tensor_arg_count != 2) {
+            ADD_FAILURE() << "graph_key " << graph_key << " recorded " << recorded_graph->boundary_tensor_count
+                          << " boundaries and " << recorded_graph->tensor_arg_count << " tensor args, expected 1 and 2";
             return std::nullopt;
         }
-        // off_tensors is an offset into the Definition image, whose base is what
-        // definition_image resolves to. The body's one task takes the parameter first and
+        // off_tensors is an offset into the Graph image, whose base is what
+        // graph_image resolves to. The body's one task takes the parameter first and
         // its own output second, so entry 0 is the tensor under test.
         const auto *tensors = reinterpret_cast<const simpler::hbg::TensorData *>(
-            reinterpret_cast<const std::byte *>(def) + def->off_tensors
+            reinterpret_cast<const std::byte *>(recorded_graph) + recorded_graph->off_tensors
         );
         if (tensors[0].owner_task_id.space() != TaskId::Space::PARAM) {
             ADD_FAILURE() << "graph_key " << graph_key << " did not record its first tensor arg as a parameter";
             return std::nullopt;
         }
-        return BoundaryRecording{def->graph_key, tensors[0]};
+        return BoundaryRecording{recorded_graph->graph_key, tensors[0]};
     };
 
     orch.begin_scope();
@@ -1129,8 +1129,8 @@ TEST_F(HbgGraphSubmitFailureTest, RecordsAGraphWhoseBoundaryLivesInTheHeapWindow
         FAIL() << "caller_recording must exist";
     }
 
-    // Two distinct Definitions, so the comparison below is between two recordings
-    // rather than one Definition against itself.
+    // Two distinct Graphs, so the comparison below is between two recordings
+    // rather than one Graph against itself.
     EXPECT_NE(heap_recording->graph_key, caller_recording->graph_key);
     // Field-wise rather than byte-wise: a Tensor writes only the shape and stride slots its
     // ndims covers, so the trailing ones hold whatever the view before it left there.
@@ -1194,39 +1194,39 @@ TEST_F(HbgGraphSubmitFailureTest, AHiddenAllocTaskLeavesItsDispatchPredicateDefi
     EXPECT_EQ(storage[slot].payload.predicate.addr, 0u);
 }
 
-TEST(HbgGraphDefinitionClaims, PublishedAndRetainedInflightKeyClaimsOneDefinition) {
+TEST(HbgRecordedGraphClaims, PublishedAndRetainedInflightKeyClaimsOneGraph) {
     GraphHostState state(GraphImageArena{});
     state.inflight.emplace(17, std::make_unique<GraphInflightRecording>());
-    EXPECT_EQ(state.claimed_definitions(), 1u);
-    state.definitions.try_emplace(17);
-    EXPECT_EQ(state.claimed_definitions(), 1u);
+    EXPECT_EQ(state.claimed_graph_count(), 1u);
+    state.graphs.try_emplace(17);
+    EXPECT_EQ(state.claimed_graph_count(), 1u);
     state.inflight.clear();
-    EXPECT_EQ(state.claimed_definitions(), 1u);
+    EXPECT_EQ(state.claimed_graph_count(), 1u);
 }
 
-TEST(HbgGraphDefinitionClaims, MixedPublishedAndUnpublishedKeysPreserveSixteenDefinitionLimit) {
+TEST(HbgRecordedGraphClaims, MixedPublishedAndUnpublishedKeysPreserveSixteenGraphLimit) {
     GraphHostState state(GraphImageArena{});
     for (uint64_t key = 0; key < 11; ++key) {
-        state.definitions.try_emplace(key);
+        state.graphs.try_emplace(key);
         state.inflight.emplace(key, std::make_unique<GraphInflightRecording>());
     }
-    EXPECT_EQ(state.claimed_definitions(), 11u);
-    for (uint64_t key = 11; key < GRAPH_MAX_DEFINITIONS; ++key) {
+    EXPECT_EQ(state.claimed_graph_count(), 11u);
+    for (uint64_t key = 11; key < MAX_RECORDED_GRAPHS_PER_RUN; ++key) {
         state.inflight.emplace(key, std::make_unique<GraphInflightRecording>());
     }
-    EXPECT_EQ(state.claimed_definitions(), GRAPH_MAX_DEFINITIONS);
-    state.inflight.emplace(GRAPH_MAX_DEFINITIONS, std::make_unique<GraphInflightRecording>());
-    EXPECT_EQ(state.claimed_definitions(), GRAPH_MAX_DEFINITIONS + 1);
+    EXPECT_EQ(state.claimed_graph_count(), MAX_RECORDED_GRAPHS_PER_RUN);
+    state.inflight.emplace(MAX_RECORDED_GRAPHS_PER_RUN, std::make_unique<GraphInflightRecording>());
+    EXPECT_EQ(state.claimed_graph_count(), MAX_RECORDED_GRAPHS_PER_RUN + 1);
 }
 
-TEST_F(HbgGraphSubmitFailureTest, PublishedRetainedKeysAdmitSixteenthDefinitionOnly) {
+TEST_F(HbgGraphSubmitFailureTest, PublishedRetainedKeysAdmitSixteenthGraphOnly) {
     std::array<uint32_t, 16> storage{};
     uint32_t shape[] = {static_cast<uint32_t>(storage.size())};
     auto boundary = simpler::hbg::make_tensor_external(storage.data(), shape, 1);
     GraphTaskArgs args;
     args.add_input(boundary);
     orch.begin_scope();
-    for (uint64_t key = 1; key <= GRAPH_MAX_DEFINITIONS; ++key) {
+    for (uint64_t key = 1; key <= MAX_RECORDED_GRAPHS_PER_RUN; ++key) {
         const auto graph = orch.graph_begin(key, args);
         ASSERT_FALSE(graph.has_error) << key;
         ASSERT_TRUE(graph.recording) << key;
@@ -1236,12 +1236,12 @@ TEST_F(HbgGraphSubmitFailureTest, PublishedRetainedKeysAdmitSixteenthDefinitionO
         task_args.add_input(graph.params->tensor(0).ref());
         ASSERT_TRUE(orch.submit_dummy_task(task_args).task_id().is_valid());
         ASSERT_TRUE(orch.graph_end());
-        EXPECT_EQ(graph_state->claimed_definitions(), key);
-        EXPECT_EQ(graph_state->definitions.size(), key);
+        EXPECT_EQ(graph_state->claimed_graph_count(), key);
+        EXPECT_EQ(graph_state->graphs.size(), key);
         EXPECT_EQ(graph_state->inflight.size(), key);
     }
-    const auto rejected = orch.graph_begin(GRAPH_MAX_DEFINITIONS + 1, args);
+    const auto rejected = orch.graph_begin(MAX_RECORDED_GRAPHS_PER_RUN + 1, args);
     EXPECT_TRUE(rejected.has_error);
     EXPECT_FALSE(rejected.task_id.is_valid());
-    EXPECT_EQ(graph_state->claimed_definitions(), GRAPH_MAX_DEFINITIONS);
+    EXPECT_EQ(graph_state->claimed_graph_count(), MAX_RECORDED_GRAPHS_PER_RUN);
 }

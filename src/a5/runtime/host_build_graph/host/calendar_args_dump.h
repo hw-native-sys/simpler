@@ -83,12 +83,12 @@ inline bool plan_calendar_args_dump(
         const int32_t shell = static_cast<int32_t>(invocation.shell_task_id);
         const auto &outer = host_sm.header->tasks.storage_at(shell);
         GraphImageValue value{};
-        if (!graph_definition_decode_framed(view, outer.task.graph_definition_offset, &value)) return false;
-        const auto &definition = value.definition;
-        for (int32_t id = 0; id < definition.task_count; ++id) {
-            SubTaskDefinition child{};
-            if (!graph_definition_load_element(
-                    view, value, definition.off_sub_tasks, definition.task_count, id, &child
+        if (!graph_image_decode_framed(view, outer.task.graph_image_offset, &value)) return false;
+        const auto &recorded_graph = value.graph;
+        for (int32_t id = 0; id < recorded_graph.task_count; ++id) {
+            GraphSubTask child{};
+            if (!graph_image_load_element(
+                    view, value, recorded_graph.off_sub_tasks, recorded_graph.task_count, id, &child
                 ))
                 return false;
             if (child.active_mask.is_empty()) continue;
@@ -104,7 +104,7 @@ inline bool plan_calendar_args_dump(
             if (!append_calendar_args_dump_task(*plan, level, task, child.tensor_count, child.scalar_count))
                 return false;
         }
-        body_base += definition.task_count;
+        body_base += recorded_graph.task_count;
     }
     return scheduler_args_dump_plan_layout(
         body_base, plan->tasks.size(), runtime->get_worker_count(), !plan->tasks.empty(), &plan->layout

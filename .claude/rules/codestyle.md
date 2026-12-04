@@ -97,7 +97,7 @@
 
    The host↔device boundary is the sole exception, and it goes the other
    way: anything copied to the device, placed in shared memory, or uploaded
-   (task descriptors, graph/definition images, ring/SM structs) must use **C
+   (task descriptors, Graph images, ring/SM structs) must use **C
    data types in POD, contiguous storage** — trivially `memcpy`-able and
    position-independent. **Intra-image references must be offsets or indices
    from a block base, never raw pointers**: a wire struct has to survive a

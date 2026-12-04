@@ -52,7 +52,7 @@ inline void log_unsupported(int32_t total_tasks, const char *reason, int64_t tas
     );
 }
 
-struct GraphCalendarDefinition {
+struct CalendarGraphImage {
     const std::byte *image;
     uint32_t bytes;
     CalendarKey exact{};
@@ -62,7 +62,7 @@ struct GraphCalendarDefinition {
 /** The bind's Graph templates and invocations, gathered from the task table. */
 struct GraphInputs {
     std::vector<HostGraphTemplate> templates;
-    std::vector<GraphCalendarDefinition> definitions;
+    std::vector<CalendarGraphImage> graphs;
     std::vector<GraphInvocationInput> invocations;
     GraphLayoutInput layout{};
     uint64_t body_blocks{0};
@@ -71,11 +71,11 @@ struct GraphInputs {
 };
 
 /**
- * Build one template per Definition the GRAPH tasks name, reading the bind's
- * Definition staging block, and one invocation per GRAPH task.
+ * Build one template per Graph the GRAPH tasks name, reading the bind's
+ * Graph staging block, and one invocation per GRAPH task.
  *
  * Returns the status of the first template that failed, which is MALFORMED for
- * a Definition upstream would refuse and UNSUPPORTED for a body percounter does
+ * a Graph upstream would refuse and UNSUPPORTED for a body percounter does
  * not run. `failed_task_id` is then the GRAPH task that named it.
  */
 inline TemplateResult gather_graph_inputs(
@@ -84,7 +84,7 @@ inline TemplateResult gather_graph_inputs(
 ) {
     // Read on the first GRAPH task: a graph without one has no staging block.
     GraphImageView view{};
-    std::map<uint32_t, uint32_t> template_of_definition;
+    std::map<uint32_t, uint32_t> template_by_image_offset;
     std::unordered_map<uint64_t, uint64_t> shared_output_high_water;
     for (int64_t task_id = 0; task_id < total_tasks; ++task_id) {
         ChipTaskSlotState &slot = host_sm_handle.header->tasks.get_slot_state_by_task_id(task_id);
@@ -92,28 +92,28 @@ inline TemplateResult gather_graph_inputs(
         if (!view.valid()) {
             void *staging = nullptr;
             size_t staging_bytes = 0;
-            api->get_graph_definition_staging(&staging, &staging_bytes);
+            api->get_graph_staging(&staging, &staging_bytes);
             if (staging == nullptr || staging_bytes > UINT32_MAX) {
                 *failed_task_id = task_id;
-                return TemplateResult{TemplateStatus::MALFORMED, "the Definition staging block is unavailable", -1};
+                return TemplateResult{TemplateStatus::MALFORMED, "the Graph staging block is unavailable", -1};
             }
             view = GraphImageView{static_cast<const std::byte *>(staging), static_cast<uint32_t>(staging_bytes)};
         }
-        const uint32_t definition_offset = slot.to_descriptor().graph_definition_offset;
-        auto found = template_of_definition.find(definition_offset);
-        if (found == template_of_definition.end()) {
-            GraphImageValue definition{};
-            if (!graph_definition_decode_framed(view, definition_offset, &definition)) {
+        const uint32_t graph_image_offset = slot.to_descriptor().graph_image_offset;
+        auto found = template_by_image_offset.find(graph_image_offset);
+        if (found == template_by_image_offset.end()) {
+            GraphImageValue recorded_graph{};
+            if (!graph_image_decode_framed(view, graph_image_offset, &recorded_graph)) {
                 *failed_task_id = task_id;
-                return TemplateResult{TemplateStatus::MALFORMED, "the Definition framing is invalid", -1};
+                return TemplateResult{TemplateStatus::MALFORMED, "the Graph framing is invalid", -1};
             }
             HostGraphTemplate tmpl{};
-            const TemplateResult built = read_graph_template(view, definition, worker_count, &tmpl);
+            const TemplateResult built = read_graph_template(view, recorded_graph, worker_count, &tmpl);
             if (built.status != TemplateStatus::OK) {
                 *failed_task_id = task_id;
                 return built;
             }
-            for (int32_t i = 0; i < definition.definition.task_count; ++i) {
+            for (int32_t i = 0; i < recorded_graph.graph.task_count; ++i) {
                 const auto &task = tmpl.tasks[static_cast<size_t>(i)];
                 *failed_task_id = task_id;
                 for (uint32_t lane = 0; lane < PLATFORM_CORES_PER_BLOCKDIM; ++lane) {
@@ -122,12 +122,12 @@ inline TemplateResult gather_graph_inputs(
                         return TemplateResult{TemplateStatus::MALFORMED, "a body kernel is unregistered", i};
                 }
             }
-            out->definitions.push_back({view.section + definition_offset, definition.definition.total_bytes});
+            out->graphs.push_back({view.section + graph_image_offset, recorded_graph.graph.total_bytes});
             out->section = view.section;
-            out->section_bytes = std::max(out->section_bytes, definition_offset + definition.definition.total_bytes);
+            out->section_bytes = std::max(out->section_bytes, graph_image_offset + recorded_graph.graph.total_bytes);
             out->layout.templates_bytes += sizeof(PercounterGraphTemplate);
             out->templates.push_back(std::move(tmpl));
-            found = template_of_definition.emplace(definition_offset, out->templates.size() - 1).first;
+            found = template_by_image_offset.emplace(graph_image_offset, out->templates.size() - 1).first;
         }
         const HostGraphTemplate &tmpl = out->templates[found->second];
         const auto &desc = slot.to_descriptor();
@@ -351,28 +351,29 @@ inline int publish_calendar_state(
                 }
             } else {
                 const auto &invocation = graph.invocations[phase.invocation];
-                auto &definition = graph.definitions[invocation.template_index];
+                auto &recorded_graph = graph.graphs[invocation.template_index];
                 const auto hint = calendar_hints.find(static_cast<int32_t>(invocation.shell_task_id));
                 if (hint != calendar_hints.end() && hint->second.calendar_hash.has_value()) {
                     const auto calendar_hash = *hint->second.calendar_hash;
-                    if (definition.signature.empty())
-                        definition.signature =
+                    if (recorded_graph.signature.empty())
+                        recorded_graph.signature =
                             make_graph_calendar_signature(graph.templates[invocation.template_index], cluster_count);
-                    key = make_bucket_graph_calendar_key(hint->second.graph_id, calendar_hash, definition.signature);
+                    key =
+                        make_bucket_graph_calendar_key(hint->second.graph_id, calendar_hash, recorded_graph.signature);
                 } else {
-                    if (definition.exact.empty()) {
-                        definition.exact.resize((definition.bytes + sizeof(uint64_t) - 1) / sizeof(uint64_t));
-                        std::memcpy(definition.exact.data(), definition.image, definition.bytes);
-                        definition.exact.front() = 0;  // The Definition starts with its bind-local graph_key.
+                    if (recorded_graph.exact.empty()) {
+                        recorded_graph.exact.resize((recorded_graph.bytes + sizeof(uint64_t) - 1) / sizeof(uint64_t));
+                        std::memcpy(recorded_graph.exact.data(), recorded_graph.image, recorded_graph.bytes);
+                        recorded_graph.exact.front() = 0;  // The Graph image starts with its bind-local graph_key.
                     }
                     const auto &payload =
                         host_sm_handle.header->tasks.get_slot_state_by_task_id(invocation.shell_task_id).to_payload();
                     key = {
                         static_cast<uint64_t>(CalendarKeyKind::GRAPH_ARGS), static_cast<uint64_t>(worker_count),
-                        definition.exact.size(), static_cast<uint64_t>(payload.scalar_count),
+                        recorded_graph.exact.size(), static_cast<uint64_t>(payload.scalar_count),
                         static_cast<uint64_t>(payload.tensor_count)
                     };
-                    key.insert(key.end(), definition.exact.begin(), definition.exact.end());
+                    key.insert(key.end(), recorded_graph.exact.begin(), recorded_graph.exact.end());
                     append_calendar_argument_key(
                         key, payload.scalar_count, payload.tensor_count,
                         [&](int32_t i) {
@@ -551,7 +552,7 @@ inline int publish_calendar_state(
         uint32_t source = 0;
         uint64_t base = 0;
         if (api->publish_graph_section(graph.section, graph.section_bytes, &source, &base) != 0) {
-            LOG_ERROR("A5 HBG calendar: failed to publish %u Graph Definition bytes", graph.section_bytes);
+            LOG_ERROR("A5 HBG calendar: failed to publish %u recorded Graph bytes", graph.section_bytes);
             return PTO_RUNTIME_ERR_INTERNAL;
         }
         runtime->publish_graph_section(static_cast<GraphSectionSource>(source), base, graph.section_bytes);

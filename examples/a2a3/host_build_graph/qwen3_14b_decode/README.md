@@ -15,7 +15,7 @@ short ordinary suffix:
 ```text
 paged-attention tiling + input preparation
   -> layer 0: record decoder DAG off the ring, submit one GRAPH task
-  -> layers 1..39: reuse the cached Definition, submit one GRAPH task each
+  -> layers 1..39: reuse the cached Graph, submit one GRAPH task each
   -> copy final hidden state to output
 ```
 

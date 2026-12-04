@@ -280,7 +280,7 @@ TEST(GraphBoundaryTensorCondition, AShapeThatMovedIsRefused) {
     EXPECT_FALSE(graph_boundary_tensor_matches(recorded.match[0], reshaped, TensorArgType::INPUT));
 }
 
-// The tag is the parameter's direction, which the Definition's dataflow is recorded
+// The tag is the parameter's direction, which the Graph's dataflow is recorded
 // against: the same buffer presented as an output is not the same parameter.
 TEST(GraphBoundaryTensorCondition, ATagThatMovedIsRefused) {
     simpler::hbg::Tensor recorded_tensor = make_boundary_tensor(0x60000);
@@ -330,7 +330,7 @@ TEST(GraphBoundaryArrangementCondition, AUniformSlideOfOnePartitionMatches) {
 }
 
 // A differential slide does not survive: the body's WAR/WAW edges were inferred from where
-// the two views sat in the shared buffer, and those edges are fixed in the Definition.
+// the two views sat in the shared buffer, and those edges are fixed in the Graph.
 TEST(GraphBoundaryArrangementCondition, ADifferentialSlideIsRefused) {
     simpler::hbg::Tensor first = make_boundary_tensor(0x80000, 64, 0);
     simpler::hbg::Tensor second = make_boundary_tensor(0x80000, 64, 8);
