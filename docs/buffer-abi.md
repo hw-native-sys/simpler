@@ -326,12 +326,8 @@ physical GM each query their own handle for that GM.
 a top-level A5 `tensormap_and_ringbuffer` L3 Worker starts chip children in
 new interpreters and uses explicit shared inputs. Managed intermediates use
 `SHARED_FD_SLICE` for these children, and `FORK_SHM` for forked chip children.
+`orch.alloc` and `worker.alloc_shared_tensor` share the HeapRing allocator.
 `orch.alloc` also registers the intermediate as an orchestration queue payload.
-
-Existing callers may continue using `worker.malloc`, `worker.alloc_child_tensor`,
-`worker.free` and `worker.get_base_addr`. The existing
-`worker.alloc_shared_tensor` entry uses the same HeapRing allocator and retains
-its original queue registration behavior.
 
 ## Naming a view
 
@@ -481,7 +477,7 @@ gates, or keys on it.
 | `FORK_SHM` | the same VA, no map | exactly 8 bytes, a non-zero u64 LE base | a pre-fork `MAP_SHARED` host buffer (e.g. `share_memory_()`), writable from the child |
 | `FORK_COW` | the same VA, no map | exactly 8 bytes, a non-zero u64 LE base | a pre-fork plain host buffer: copy-on-write, so **READ only** |
 | `VMM_WINDOW` | the device VA of the window carved by `allocate_domain`, no map | exactly 8 bytes, a non-zero u64 LE base | communication-domain window / buffer |
-| `DEVICE_MALLOC` | the device pointer, no map (chip-local) | exactly 8 bytes, a non-zero u64 LE base | `alloc_child_tensor` |
+| `DEVICE_MALLOC` | the device pointer, no map (chip-local) | exactly 8 bytes, a non-zero u64 LE base | `memory.malloc` or `orch.alloc_child_tensor` |
 | `REMOTE_SIDECAR` | (P2) resolved via the remote transport | empty | an arg to a remote L3; the descriptor rides in the sidecar |
 
 **The body rule is enforced, not advisory.** `backend_kind` is what selects how a
@@ -544,7 +540,7 @@ verified in `a2a3sim` and onboard `a2a3`. The remote **receive** side is a later
 phase (P2).
 
 Buffer lifecycle robustness is partly in place, and which guarantee applies
-depends on the API that releases the storage. `Worker.free` is atomic with a
+depends on the API that releases the storage. `DynamicDeviceMemory.free` is atomic with a
 direct L2 submission's accepted-use registration — see
 [Direct L2 invocation binding](#direct-l2-invocation-binding). `release_buffer`
 and deferred physical free are still P2.
@@ -562,7 +558,7 @@ descriptor on the target chip, including its identity and generation. A cached
 import does not authorize a revoked allocation. Rejection precedes import and
 native submission.
 
-Validation and in-flight identity registration share the chip lock `Worker.free`
+Validation and in-flight identity registration share the chip lock `DynamicDeviceMemory.free`
 holds across its own revoke, which makes the two orderings exhaustive: a
 submission that registers first makes a later free refuse, and a free that
 revokes first makes the submission reject. The reservation then protects
@@ -642,7 +638,7 @@ from the existing Buffer rather than wrapping its address again.
 `source.close()` refuses in-flight use and revokes an idle registration under
 the same source lock that reserves submissions. Cached consumer metadata
 cannot revive it. Rewrapping a released address mints a different identity.
-`Worker.free` never frees source storage. Worker copy operations currently
+`DynamicDeviceMemory.free` never frees source storage. Worker copy operations currently
 accept owned buffers only; use the external allocator's IO for source storage.
 
 The caller guarantees the actual device, capacity, address stability and

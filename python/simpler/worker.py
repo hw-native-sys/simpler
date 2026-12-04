@@ -816,6 +816,9 @@ def _sleep(seconds: float) -> None:
     time.sleep(seconds)
 
 
+# Native allocation takes size_t; the L3 mailbox and BufferDescriptor carry uint64.
+_MAX_DEVICE_BYTES = min(ctypes.c_size_t(-1).value, (1 << 64) - 1)
+
 # Bounded re-check interval for a close() joiner waiting on an in-flight
 # _CloseAttempt. A joiner normally wakes immediately on the completing thread's
 # notify_all(); the timeout is a backstop so that if that notify is skipped (an
@@ -14481,17 +14484,6 @@ class Worker:
             raise RuntimeError(f"unknown fixed memory window query status {status}")
         return base, nbytes
 
-    def get_base_addr(
-        self, memory: str | None = None, *, coreid: int | None = None, worker_id: int = 0
-    ) -> FixedMemoryAddress:
-        """Return the start of an initialized fixed memory window.
-
-        Specify a Core ID for local application SRAM or `memory="global"` for
-        configured global memory. At L3, `worker_id` selects the chip. Adding
-        a byte offset produces an address usable with copy_to, copy_from and tensor().
-        """
-        return self._get_fixed_memory_address(worker_id, memory, coreid)
-
     def _get_fixed_memory_address(self, worker_id: int, memory: str | None, coreid: int | None) -> FixedMemoryAddress:
         if memory is None:
             memory = "local" if coreid is not None else "global"
@@ -14504,7 +14496,8 @@ class Worker:
         else:
             raise ValueError('specify memory="local" with coreid, or memory="global" without coreid')
         worker_id = operator.index(worker_id)
-        with self._operation_lease("get_base_addr"), self._device_control_admission("get_base_addr"):
+        api = "device_memory().get_base_addr"
+        with self._operation_lease(api), self._device_control_admission(api):
             if self.level not in (2, 3):
                 raise NotImplementedError("get_base_addr requires an L2 or L3 chip owner")
             self._check_device_memory_rank(worker_id)
@@ -14533,44 +14526,20 @@ class Worker:
                         self._fixed_windows[key] = window
         return FixedMemoryAddress(window)
 
-    def malloc(self, size: int, *, exportable: bool = False) -> Buffer:
-        """Allocate device memory on this L2 worker's own chip; returns a DEVICE_MALLOC ``Buffer``.
-
-        Name a task arg with ``handle.tensor(shapes, dtype)`` and release with ``worker.free(handle)``. L3+
-        allocates child device memory with ``alloc_child_tensor(worker_id, ...)`` instead — a Worker is
-        the only allocator, the Orchestrator never allocates.
-
-        exportable=True opts into onboard VMM storage. Its source allocation remains owned here;
-        every external consumer lease must retire before free() or close().
-        """
-        if self.level != 2:
-            raise TypeError("worker.malloc is L2-only; at L3+ use worker.alloc_child_tensor(worker_id, ...)")
-        return self._malloc_device_buffer(0, size, exportable=exportable, api="malloc")
-
-    def alloc_child_tensor(self, worker_id: int, shapes: tuple[int, ...], dtype, *, exportable: bool = False) -> Buffer:
-        """Allocate device memory on next-level ``worker_id`` sized for ``shapes`` × ``dtype``; returns a
-        DEVICE_MALLOC ``Buffer`` (successor of ``orch.malloc`` + ``child_memory``).
-
-        Called from within an orchestration fn (capture the Worker in the closure). The pointer is
-        private to ``worker_id``; name the arg with ``handle.tensor(shapes, dtype)``, dispatch it only to
-        that worker, and load host data with ``copy_to``. Not auto-freed at end-of-task.
-
-        exportable=True opts into onboard VMM storage for a same-host external consumer. The
-        controller retains this Worker until all consumer mappings and export leases retire.
-        """
-        nbytes = get_element_size(dtype)
-        for s in shapes:
-            nbytes *= int(s)
-        self._check_chip_worker_id(int(worker_id))
-        return self._malloc_device_buffer(int(worker_id), nbytes, exportable=exportable, api="alloc_child_tensor")
-
-    def _malloc_device_buffer(self, worker_id: int, size: int, *, exportable: bool, api: str) -> Buffer:
+    def _malloc_device_buffer(self, worker_id: int, nbytes: int, *, exportable: bool) -> Buffer:
+        if isinstance(nbytes, bool):
+            raise TypeError("nbytes must be an integer byte count")
+        nbytes = operator.index(nbytes)
+        if nbytes < 0:
+            raise ValueError("nbytes must be nonnegative")
+        if nbytes > _MAX_DEVICE_BYTES:
+            raise OverflowError("nbytes exceeds the device allocation byte-count range")
+        api = "device_memory().malloc"
         with self._operation_lease(api), self._device_control_admission(api):
             self._check_device_memory_rank(worker_id)
             if self._has_fixed_memory_windows(worker_id):
-                raise NotImplementedError(f"chip uses fixed memory windows; use get_base_addr instead of {api}")
+                raise NotImplementedError("chip uses fixed memory windows; use the selected memory's get_base_addr()")
             identity = self._burn_buffer_identity()
-            nbytes = int(size)
             with self._child_prov_worker_lock(worker_id):
                 if exportable:
                     ptr = self._allocate_exportable(identity, nbytes, worker_id)
@@ -14755,11 +14724,11 @@ class Worker:
             with self._hierarchical_start_cv:
                 for run_handle in self._accepted_run_handles:
                     if not run_handle._cleanup_published and identity in run_handle._resources.touched_identities:
-                        raise RuntimeError(f"Worker.free: {identity} is still referenced by an in-flight run")
+                        raise RuntimeError(f"free: {identity} is still referenced by an in-flight run")
                 for run_handle in self._abandoned_run_handles:
                     if identity in run_handle._resources.touched_identities:
                         raise RuntimeError(
-                            f"Worker.free: {identity} is still referenced by an abandoned run whose native "
+                            f"free: {identity} is still referenced by an abandoned run whose native "
                             f"teardown has not completed"
                         )
 
@@ -14774,45 +14743,29 @@ class Worker:
         with self._registry_lock:
             for touched in self._chip_run_touched_identities.values():
                 if identity in touched:
-                    raise RuntimeError(f"Worker.free: {identity} is still referenced by an in-flight L2 run")
-
-    def free(self, handle: Buffer | FixedMemoryAddress) -> None:
-        """Free a device ``Buffer`` allocated by ``malloc`` / ``alloc_child_tensor``.
-
-        Refuses while any in-flight run still names this allocation, on the same terms as
-        :meth:`release_buffer` and for the same reason: a dispatched task may still read or write
-        those bytes, and with a successor's work enqueued early a predecessor's completion no
-        longer bounds how long that stays true. The chip child refuses independently — it owns the
-        address space and knows when the last consumer finished — so this is the early, cheap half
-        of one rule, not the whole of it.
-
-        The operation lease is re-entrant, so an in-run ``orch.free`` that delegates here nests safely.
-        Failed VMM cleanup revokes use but retains a private cleanup target. Retry free with
-        the same Buffer identity, or close the Worker; do not submit/copy/export it again.
-        """
-        self._free_device_buffer(handle)
+                    raise RuntimeError(f"free: {identity} is still referenced by an in-flight L2 run")
 
     def _free_device_buffer(self, handle: Buffer | FixedMemoryAddress, worker_id: int | None = None) -> None:
+        """Release through the registered owner. VMM cleanup failures can retry with the same handle."""
         if isinstance(handle, FixedMemoryAddress):
             raise NotImplementedError("fixed memory windows belong to the Worker and cannot be freed")
         if handle._source_registration is not None:
-            raise ValueError("Worker.free: borrowed storage is released by its allocator, never Worker.free")
+            raise ValueError("free: borrowed storage is released by its allocator")
         self._refuse_free_while_in_flight(handle)
         if worker_id is None and self.level != 2 and not self._chip_shms:
             self._check_chip_worker_id(0)
-        with self._operation_lease("free"):
+        api = "device_memory().free"
+        with self._operation_lease(api):
             # Lock selection comes from the private registration snapshot. A caller may mutate the
             # public handle, but cannot redirect a free to another chip.
             allocation = self._vmm_buffers.get(handle.identity)
             cleanup = allocation.cleanup if allocation is not None else None
-            wid = (
-                cleanup.owner_worker_id if cleanup is not None else self._device_worker_for(handle.identity, api="free")
-            )
+            wid = cleanup.owner_worker_id if cleanup is not None else self._device_worker_for(handle.identity, api=api)
             if worker_id is not None and wid != worker_id:
                 raise ValueError(f"free: buffer belongs to worker_id {wid}, selected worker_id {worker_id}")
             if self.level != 2:
                 self._check_chip_worker_id(wid)
-            with self._device_control_admission("free"), self._child_prov_worker_lock(wid):
+            with self._device_control_admission(api), self._child_prov_worker_lock(wid):
                 # L2 submission publishes its accepted identities under this same chip lock.
                 # The earlier fast refusal may precede that publication.
                 if self.level == 2:
@@ -14829,7 +14782,7 @@ class Worker:
                             raise ValueError("free: descriptor differs from retired allocation")
                         registered = cleanup
                     else:
-                        registered = self._require_freeable(handle, api="free")
+                        registered = self._require_freeable(handle, api=api)
                         self.check_exports_retired(registered)
                         if allocation is not None:
                             self._vmm_buffers[handle.identity] = replace(allocation, cleanup=registered)
@@ -15856,7 +15809,7 @@ class Worker:
     def _control_reservation(self, api: str):
         """Reserve this worker for one command that belongs to no run.
 
-        A public `Worker.malloc/free/copy_*/remote_*` outside a graph callback
+        A device memory, copy, or remote control operation outside a graph callback
         never becomes a task, so the whole-run FIFO cannot order it against one:
         against a live run it can copy into a buffer that run is reading, or
         free one it still holds. It is ordered only by being alone.

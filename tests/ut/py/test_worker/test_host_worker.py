@@ -6550,7 +6550,7 @@ class TestDirectControlOrdering:
         """Wire a worker that can reach a child: a native Worker to drive the call and a
         native Orchestrator to assert the whole-run fence on.
 
-        `alloc_child_tensor` range-checks `worker_id` against `_chip_shms` and takes an
+        `device_memory` range-checks `worker_id` against `_chip_shms` and takes an
         operation lease, so the worker must look like a READY L3 with one chip.
         """
         from unittest.mock import MagicMock  # noqa: PLC0415
@@ -6571,7 +6571,7 @@ class TestDirectControlOrdering:
 
     @staticmethod
     def _alloc(worker):
-        return worker.alloc_child_tensor(0, (16,), DataType.FLOAT32)
+        return worker.device_memory(worker_id=0).malloc(64)
 
     @pytest.mark.parametrize("admission_fails", [False, True])
     def test_control_inside_a_run_passes_admission_before_malloc(self, admission_fails):
@@ -6757,7 +6757,7 @@ class TestDirectControlOrdering:
         b_handle = RunHandle(worker_b, 1, (), worker_mod._RunResources())
         worker_b._accepted_run_handles.add(b_handle)
 
-        with worker_a._control_reservation("Worker.malloc"):
+        with worker_a._control_reservation("malloc"):
             with pytest.raises(RuntimeError, match="still in flight"):
                 self._alloc(worker_b)
 
@@ -6768,17 +6768,14 @@ class TestDirectControlOrdering:
         finds the parent's frame rather than falling through to a reservation
         the parent's own open callback would deadlock on.
         """
-        parent = Worker(level=4, num_sub_workers=0)
-        parent._worker = cast(Any, object())
+        parent, _, native_parent = TestRemoteControlOrdering._worker()
         child = Worker(level=3, num_sub_workers=0)
-        child._worker = cast(Any, object())
-        orch_parent, native_parent = self._orch(parent)
-        orch_child, native_child = self._orch(child)
+        _, native_child = self._orch(child)
 
         with orch_mod._callback_run(5, parent):
             with orch_mod._callback_run(9, child):
                 self._alloc(child)
-                self._alloc(parent)
+                parent.remote_malloc(worker=0, nbytes=4)
         native_child.await_run_admission.assert_called_once_with(9)
         native_parent.await_run_admission.assert_called_once_with(5)
 
@@ -6873,7 +6870,7 @@ class TestDirectControlOrdering:
     def test_every_worker_device_entry_point_takes_the_fence(self):
         """The Worker is the single choke point for device control.
 
-        `alloc_child_tensor` / `free` / `copy_to` reach a child outside any TaskSlot,
+        `malloc` / `free` / `copy_to` reach a child outside any TaskSlot,
         so each one issued inside a run must wait for that run to hold the FIFO head.
         """
         from simpler.buffer import create_host_shared_buffer, mint_owner_instance_id  # noqa: PLC0415
@@ -6890,7 +6887,7 @@ class TestDirectControlOrdering:
                 worker.copy_to(handle, host)
                 assert native.await_run_admission.call_count == 2
 
-                worker.free(handle)
+                worker.device_memory(worker_id=0).free(handle)
                 assert native.await_run_admission.call_count == 3
             assert native.await_run_admission.call_args_list == [call(7), call(7), call(7)]
         finally:
@@ -8747,7 +8744,7 @@ class TestUnreclaimedDeviceStateIsNeverSilent:
         with pytest.raises(RuntimeError, match="no further work is admitted"):
             worker._require_no_ordered_cleanup_failure("submit")
         with pytest.raises(RuntimeError, match="no further work is admitted"):
-            with worker._control_reservation("Worker.malloc"):
+            with worker._control_reservation("malloc"):
                 pass
 
 
@@ -9162,7 +9159,7 @@ class TestChipChildCopyHandles:
         # comes back byte-for-byte proves both ends resolved on the side that owns them.
         payload = bytes(range(64))
         with fake_chip_l3(monkeypatch) as hw:
-            device = hw.alloc_child_tensor(0, (64,), DataType.UINT8)
+            device = hw.device_memory(worker_id=0).malloc(64)
             src = hw.create_buffer(64)
             dst = hw.create_buffer(64)
             src_shm, dst_shm = src.shm, dst.shm

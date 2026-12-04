@@ -48,10 +48,11 @@ class TestCommittedDeviceMemory:
         worker = _make_l2_worker()
         try:
             worker.init()
+            memory = worker.device_memory()
             with pytest.raises(ValueError, match="onboard ChipWorker"):
-                worker.device_memory().malloc(256, exportable=True)
-            ordinary = worker.malloc(256)
-            worker.free(ordinary)
+                memory.malloc(256, exportable=True)
+            ordinary = memory.malloc(256)
+            memory.free(ordinary)
         finally:
             worker.close()
 
@@ -63,11 +64,6 @@ class TestCommittedDeviceMemory:
             baseline = worker.committed_device_memory()
             assert isinstance(baseline, int)
             assert baseline >= 0  # arenas lazily committed on sim (>=0); device path verified in serving (43.44 GB)
-
-            with pytest.raises(NotImplementedError):
-                worker.get_base_addr(coreid=0)
-            with pytest.raises(NotImplementedError):
-                worker.get_base_addr(memory="global")
 
             memory = worker.device_memory()
             assert not hasattr(memory, "get_base_addr")

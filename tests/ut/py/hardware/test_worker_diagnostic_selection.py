@@ -116,9 +116,10 @@ def _run(arch, runtime, device, borrowed, root, diagnostic):
         handle = worker.register(_callable(arch, runtime))
         worker.init(borrowed_context_generation=77 if borrowed else None)
         assert lib.aclrtCreateStream(ctypes.byref(stream)) == 0
+        memory = worker.device_memory()
         count = 128 * 128
         for _ in range(3):
-            buffers.append(worker.malloc(count * 4))
+            buffers.append(memory.malloc(count * 4))
         worker.copy_to(buffers[0], array.array("f", [2.0]) * count)
         worker.copy_to(buffers[1], array.array("f", [3.0]) * count)
         args = TaskArgs()
@@ -168,9 +169,8 @@ def _run(arch, runtime, device, borrowed, root, diagnostic):
         # The caller stream may still hold a wait after the kernel boundaries.
         if stream.value:
             assert lib.aclrtSynchronizeStreamWithTimeout(stream, 60000) == 0
-        if worker is not None:
-            for backing in buffers:
-                worker.free(backing)
+        for backing in buffers:
+            memory.free(backing)
         if stream.value:
             assert lib.aclrtDestroyStream(stream) == 0
         if worker is not None:

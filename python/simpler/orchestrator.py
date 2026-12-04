@@ -64,6 +64,7 @@ from .task_interface import (
     _remote_sidecar_for,
     _RemoteTaskArgsSidecar,
     _validate_remote_sidecar_access,
+    get_element_size,
 )
 from .workspace_config import WorkspaceEngines
 
@@ -994,22 +995,25 @@ class Orchestrator:
         with self._control_admission("device_memory_info"):
             return self._o.device_memory_info(int(worker_id))
 
-    # A Worker is the only allocator. The Orchestrator exposes thin wrappers that delegate to the
-    # bound Worker's implementation so an orchestration fn can allocate / copy / free without reaching
-    # for the Worker — each forwards to the Worker's no-lease in-run path (the run already holds it).
-
     def alloc_child_tensor(self, worker_id: int, shapes: tuple[int, ...], dtype: DataType) -> Buffer:
-        """Allocate device memory on next-level ``worker_id`` sized for ``shapes`` × ``dtype``; returns a
-        DEVICE_MALLOC ``Buffer``. Delegates to ``Worker.alloc_child_tensor``."""
+        """Allocate a caller-owned device buffer for a tensor on a next-level chip."""
         if self._worker is None:
             raise RuntimeError("orch.alloc_child_tensor requires a Worker context")
-        return self._worker.alloc_child_tensor(int(worker_id), tuple(shapes), dtype)
+        rank = int(worker_id)
+        nbytes = get_element_size(dtype)
+        for extent in shapes:
+            dim = int(extent)
+            if dim < 0:
+                raise ValueError("tensor dimensions must be nonnegative")
+            nbytes *= dim
+        self._worker._check_chip_worker_id(rank)
+        return self._worker._malloc_device_buffer(rank, nbytes, exportable=False)
 
     def free(self, handle: Buffer) -> None:
-        """Free a device ``Buffer`` (from ``alloc_child_tensor``). Delegates to ``Worker.free``."""
+        """Release a device buffer through the chip that allocated it."""
         if self._worker is None:
             raise RuntimeError("orch.free requires a Worker context")
-        self._worker.free(handle)
+        self._worker._free_device_buffer(handle)
 
     def copy_to(self, dst: Buffer, src, *, dst_offset: int = 0, src_offset: int = 0, nbytes: int | None = None) -> None:
         """H2D: copy ``nbytes`` from ``src_offset`` in host ``src`` to ``dst_offset`` in device

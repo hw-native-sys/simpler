@@ -151,10 +151,9 @@ buffer lives on the runner and is freed once in `finalize`. The uniform host-run
 requires the retained-buffer callbacks on every backend; bind has no
 per-tensor allocation fallback.
 
-Public device-memory APIs keep their original semantics. `device_malloc_ctx`,
-`device_free_ctx`, `Worker.malloc()`, and `Worker.free()` still allocate and
-free caller-owned device memory directly; the retained buffer only affects
-TRB's internal temporary tensor staging.
+The selected device memory's `malloc` and `free` allocate and release caller-owned
+device buffers through `device_malloc_ctx` and `device_free_ctx`. TRB uses the
+retained buffer for internal temporary tensor staging.
 
 ---
 

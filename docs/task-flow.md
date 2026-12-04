@@ -641,7 +641,7 @@ retained temporary buffer owned per pipeline slot, instead of a per-run `device_
 `device_free()` pair. This is always on — an internal allocation
 optimization with no user-facing switch. It is not serialized in task mailboxes
 and does not change `TaskArgs`, `CallConfig`, child-memory tensors, or public
-`Worker.malloc()` / `Worker.free()` semantics.
+device memory allocation and release semantics.
 
 On each bind the host runtime sizes the retained buffer from the run's
 non-child tensors, growing it (free old + malloc new) only when a run needs

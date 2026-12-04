@@ -322,23 +322,23 @@ def _ready_l3() -> Worker:
     return worker
 
 
-def test_alloc_child_tensor_exhaustion_does_not_malloc():
+def test_exhausted_child_buffer_identity_skips_native_malloc():
     worker = _ready_l3()
     native = _CountingMalloc()
     worker._worker = native  # type: ignore[assignment]
     worker._buffer_identity_allocator._next_buffer_id = 1 << 64
     with pytest.raises(BufferIdentityExhaustedError):
-        worker.alloc_child_tensor(0, (4,), 0)
+        worker.device_memory(worker_id=0).malloc(16)
     assert native.calls == 0
     assert len(worker._child_alloc) == 0
 
 
-def test_alloc_child_tensor_malloc_failure_consumes_the_burned_id():
+def test_child_malloc_failure_consumes_the_burned_id():
     worker = _ready_l3()
     native = _CountingMalloc(fail=True)
     worker._worker = native  # type: ignore[assignment]
     with pytest.raises(RuntimeError, match="native malloc failed"):
-        worker.alloc_child_tensor(0, (4,), 0)
+        worker.device_memory(worker_id=0).malloc(16)
     assert native.calls == 1
     assert len(worker._child_alloc) == 0
     nxt = worker._burn_buffer_identity()

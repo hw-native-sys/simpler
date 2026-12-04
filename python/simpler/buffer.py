@@ -788,13 +788,10 @@ def wrap_vmm_window(
     access: AccessMode = AccessMode.READWRITE,
     owner_worker_id: int = 0,
 ) -> Buffer:
-    """Wrap a domain-window-carved device VA as a ``VMM_WINDOW`` ``Buffer``.
+    """Wrap an address in a comm-domain or fixed device window as a ``VMM_WINDOW`` buffer.
 
-    A comm domain's per-rank window is device memory carved by ``allocate_domain``; each named buffer
-    slice is one such backing. The backend body is the device VA (u64 LE); the consumer materializes to
-    that VA with no mapping. The VA is valid only on the chip that owns the window, so a tensor over this
-    buffer must be dispatched only to that chip (``owner_worker_id``). Unlike ``DEVICE_MALLOC`` it is
-    not freed by ``worker.free`` — the domain owns its lifetime and reclaims it at ``release_domain``.
+    The owner rank selects the chip that resolves a tensor backed by this device VA. A comm domain
+    reclaims its slices at ``release_domain``. The Worker closes its fixed device windows on teardown.
     """
     identity = CanonicalIdentity(owner_instance_id, buffer_id, generation)
     return Buffer(
