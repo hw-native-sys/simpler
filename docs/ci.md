@@ -387,6 +387,14 @@ A5 onboard PRs retain the slot-1 shape for each timeout mode, both block
 counts for bounded failures, all three failed-lane positions for the
 nonreturning watchdog, and both lane capacities for two-wave ticket claims.
 Daily covers the full mask and failed-lane matrix.
+
+A5 onboard Per-PR selects four two-device communication cases. TMR and HBG
+each run a CCU window transfer. TMR runs a Device-source URMA peer fetch.
+Its Host-source case registers a two-rank URMA domain, checks each rank's
+mapped window and device context, and releases the domain. Daily runs the
+full CCU and URMA matrix. The four Host-source peer gather variants skip
+if either device connects to the Host over PCIe.
+
 The A5 HBG and TMR early-enqueue suites run in Daily. To run either directory
 locally on A5 hardware, pass `--manual include` to pytest.
 The A2/A3 onboard Per-PR main sweep keeps small paged-attention and batch-attention
