@@ -299,8 +299,7 @@ inline __aicore__ bool percounter_prepare_kernel_call(
     call.kernel = reinterpret_cast<PercounterKernelFunc>(function);
     call.arguments = reinterpret_cast<__gm__ int64_t *>(payload->args);
     if (__builtin_expect(cfg.task_timing_slots != nullptr, false)) {
-        const int32_t timing_slot =
-            static_cast<int32_t>((row_flags >> CALENDAR_TASK_TIMING_SHIFT) & CALENDAR_TASK_TIMING_MASK) - 1;
+        const int32_t timing_slot = extra.timing_slot;
         if (timing_slot >= 0 && timing_slot < NUM_TASK_TIMING_SLOTS)
             call.timing_slot = cfg.task_timing_slots + timing_slot;
     }

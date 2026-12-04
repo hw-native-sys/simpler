@@ -194,7 +194,7 @@ def test_graph_marker_vocabulary_matches_cpp_wire_names():
     names = dict(re.findall(r'case SchedPhaseKind::(Graph\w+):\s*return "(graph_\w+)";', source))
     assert set(kinds) == set(names)
     assert len(set(kinds.values())) == len(kinds)
-    assert set(names.values()) == MARKER_PHASES | {"graph_prepare", "graph_shell_init", "graph_topology_init"}
+    assert set(names.values()) == MARKER_PHASES | {"graph_prepare"}
 
 
 def test_same_epoch_from_another_host_cannot_replace_alignment_invocation():

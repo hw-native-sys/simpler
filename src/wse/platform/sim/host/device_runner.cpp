@@ -174,8 +174,9 @@ void DeviceRunner::initialize_fixed_memory() {
         dma_engines_.reserve(cores);
         for (uint32_t core = 0; core < cores; ++core)
             windows.push_back(sram_.window(core));
+        const auto home_gm = sram_.window(wse::GLOBAL_MEMORY);
         for (uint32_t core = 0; core < cores; ++core)
-            dma_engines_.push_back(std::make_unique<wse::DmaEngine>(core, windows));
+            dma_engines_.push_back(std::make_unique<wse::DmaEngine>(core, windows, home_gm));
         const auto backing = sram_.global_memory_backing();
         wse_memory_open(device_id_, backing.domain_id, backing.file_device, backing.file_inode);
         for (int32_t core = wse::GLOBAL_MEMORY; core < static_cast<int32_t>(sram_.core_count()); ++core) {
@@ -339,6 +340,7 @@ int DeviceRunner::prepare_execution(
         destroy_run_(run->state);
     });
     run->dma_trace.sync_base = sync.base;
+    run->dma_trace.gm_domain_id = sram_.global_memory_backing().domain_id;
     run->dma_trace.swimlane = config.enable_chip_swimlane != 0;
     wse::DmaObserver observer;
     if (run->dma_trace.swimlane || std::getenv("SIMPLER_WSE_MEMORY_CAPTURE_ID"))

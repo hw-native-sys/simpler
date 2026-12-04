@@ -36,6 +36,52 @@ std::vector<TaskInput> cube_tasks(const std::vector<std::vector<int32_t>> &fanin
     return tasks;
 }
 
+TEST(CalendarPhases, TimingTagsDoNotSelectPeerWaits) {
+    const std::vector<std::vector<int32_t>> fanins(4);
+    auto tasks = cube_tasks(fanins);
+    for (int i = 0; i < 4; ++i)
+        tasks[i].timing_slot = (1 << i) - 1;
+    std::vector<CalendarPhase> phases;
+    ASSERT_TRUE(plan_calendar_phases(tasks, {}, &phases));
+    auto plan = std::make_shared<CalendarPlan>();
+    ASSERT_TRUE(build_static_calendar(phases[0].tasks, 1, {}, plan.get()));
+    RangeCalendarImage image;
+    ASSERT_TRUE(build_range_calendar({{&phases[0], plan, false}}, {}, tasks.size(), 1, &image, nullptr, false));
+    ASSERT_TRUE(image.has_task_timing);
+    const auto header = image.load<CalendarRangeHeader>(0);
+    const auto range = image.load<CalendarRange>(header.range_offset);
+    ASSERT_EQ(range.row_count, tasks.size());
+    constexpr uint16_t peer_flags =
+        CALENDAR_EXEC_PEER | CALENDAR_EXEC_SPMD_WAIT | CALENDAR_EXEC_SPMD_SEND | CALENDAR_EXEC_PACED_WAIT;
+    for (uint32_t i = 0; i < range.row_count; ++i) {
+        const auto row = image.load<CalendarExecutionRow>(range.rows_offset + i * sizeof(CalendarExecutionRow));
+        EXPECT_EQ(row.flags & peer_flags, 0U);
+        const auto dispatch = image.load<CalendarDispatch>(range.binding_offset + row.dispatch_offset);
+        const auto extra = image.load<CalendarExecutionExtra>(range.binding_offset + dispatch.extra_offset);
+        EXPECT_EQ(extra.timing_slot, tasks[extra.task_id].timing_slot);
+    }
+}
+
+TEST(CalendarPhases, OmitsBindingsForInputsAlreadyObservedOnTheLane) {
+    const std::vector<std::vector<int32_t>> fanins{{}, {0}, {0}};
+    const auto tasks = cube_tasks(fanins);
+    std::vector<CalendarPhase> phases;
+    ASSERT_TRUE(plan_calendar_phases(tasks, {}, &phases));
+    auto plan = std::make_shared<CalendarPlan>();
+    ASSERT_TRUE(build_static_calendar(phases[0].tasks, 1, {}, plan.get()));
+    RangeCalendarImage image;
+    ASSERT_TRUE(build_range_calendar({{&phases[0], plan, false}}, {}, tasks.size(), 1, &image, nullptr, false));
+    const auto header = image.load<CalendarRangeHeader>(0);
+    const auto range = image.load<CalendarRange>(header.range_offset);
+    ASSERT_EQ(range.row_count, 3U);
+    const auto first = image.load<CalendarExecutionRow>(range.rows_offset + sizeof(CalendarExecutionRow));
+    const auto later = image.load<CalendarExecutionRow>(range.rows_offset + 2 * sizeof(CalendarExecutionRow));
+    ASSERT_EQ(first.wait_count, 1U);
+    ASSERT_EQ(later.wait_count, 0U);
+    EXPECT_NE(image.load<CalendarDispatch>(range.binding_offset + first.dispatch_offset).waits_offset, 0U);
+    EXPECT_EQ(image.load<CalendarDispatch>(range.binding_offset + later.dispatch_offset).waits_offset, 0U);
+}
+
 TEST(CalendarPhases, PeerDiamondPreservesBothOriginalJoinWaits) {
     const std::vector<std::vector<int32_t>> fanins{{}, {0}, {0}, {1, 2}};
     auto tasks = cube_tasks(fanins);
@@ -79,6 +125,7 @@ TEST(CalendarPhases, PeerDiamondPreservesBothOriginalJoinWaits) {
 
     const auto join = image.load<CalendarPeerExtra>(image.extras[3].offset);
     ASSERT_EQ(join.input_count, 2U);
+    EXPECT_EQ(join.execution.timing_slot, TASK_TIMING_SLOT_NONE);
     const auto bound_waits = [](const RangeCalendarImage &bound, uint32_t task) {
         const auto header = bound.load<CalendarRangeHeader>(0);
         const auto range = bound.load<CalendarRange>(header.range_offset);
@@ -116,7 +163,7 @@ TEST(CalendarPhases, CubeFanoutKeepsPacedPollingWithoutDmbEndpoints) {
     std::vector<CalendarPhase> phases;
     ASSERT_TRUE(plan_calendar_phases(tasks, {}, &phases));
     auto plan = std::make_shared<CalendarPlan>();
-    ASSERT_TRUE(calendar_detail::pack(placement, phases[0].tasks, tasks.size(), 0, plan.get()));
+    ASSERT_TRUE(calendar_detail::pack(placement, phases[0].tasks, tasks.size(), plan.get()));
     for (const bool hints : {false, true}) {
         RangeCalendarImage image;
         ASSERT_TRUE(
@@ -150,7 +197,7 @@ TEST(CalendarPhases, TwoCubePublishersKeepIndividualCompletionWaits) {
         for (uint32_t i = 0; i < tasks.size(); ++i)
             placement.workers[i].push_back({{percounter_order_entry(i, 0, 1), CALENDAR_NO_JOIN, 0}, i});
         auto plan = std::make_shared<CalendarPlan>();
-        ASSERT_TRUE(calendar_detail::pack(placement, phases[0].tasks, tasks.size(), 0, plan.get()));
+        ASSERT_TRUE(calendar_detail::pack(placement, phases[0].tasks, tasks.size(), plan.get()));
         ASSERT_EQ(plan->waits.task_fanins[2], fanins[2]);
 
         RangeCalendarImage image;
@@ -380,7 +427,7 @@ std::shared_ptr<CalendarPlan> place_mix_blocks(
         }
     }
     auto plan = std::make_shared<CalendarPlan>();
-    if (!calendar_detail::pack(placement, phase.tasks, shape.row_count, 0, plan.get())) return nullptr;
+    if (!calendar_detail::pack(placement, phase.tasks, shape.row_count, plan.get())) return nullptr;
     return plan;
 }
 
@@ -454,6 +501,20 @@ void check_mix_leader_handoff(const std::vector<uint32_t> &consumer_clusters) {
             const bool pruned_multicast = consumer_clusters.size() > 1;
             EXPECT_EQ(sender.completion.read_cmd, pruned_multicast ? completion.read_cmd : 0U);
             EXPECT_EQ(sender.completion.target, pruned_multicast ? completion.target : 0U);
+            if (pruned_multicast) {
+                RangeCalendarImage rebuilt;
+                ASSERT_TRUE(build_range_calendar({{&phases[0], plan, false}}, {}, tasks.size(), clusters, &rebuilt));
+                Tables rebound;
+                for (auto &slot : slots)
+                    slot += 0x1000;
+                ASSERT_TRUE(bind_range_calendar(rebuilt, 0, layout, &rebound, slots));
+                const auto new_completion = range_completion_wait(rebound.counters[0], 0);
+                const auto new_sender = rebuilt.load<CalendarSpmdPeerExtra>(rebuilt.extras[0].offset);
+                EXPECT_EQ(new_sender.target_count, 1U);
+                EXPECT_NE(new_completion.read_cmd, completion.read_cmd);
+                EXPECT_EQ(new_sender.completion.read_cmd, new_completion.read_cmd);
+                EXPECT_EQ(new_sender.completion.target, new_completion.target);
+            }
         }
         uint32_t consumer_rows = 0;
         for (uint32_t i = 0; i < header.range_count; ++i) {
@@ -504,24 +565,45 @@ TEST(CalendarPhases, NonadjacentMixLeaderKeepsItsSingleTargetDmb) { check_mix_le
 TEST(CalendarPhases, PruningToOneMixLeaderKeepsTheMulticastDoneThreshold) { check_mix_leader_handoff({0, 1}); }
 
 TEST(CalendarPhases, SharedFanoutRebindsAddressesAndHandlesDifferentInitialTokens) {
+    constexpr uint32_t clusters = 3;
+    const std::vector<std::vector<int32_t>> fanins{{}, {}, {}, {0}, {1}, {2}};
+    auto tasks = cube_tasks(fanins);
+    calendar_detail::PlacementState placement;
+    placement.workers.resize(clusters * PLATFORM_CORES_PER_BLOCKDIM);
+    for (uint32_t task = 0; task < tasks.size(); ++task) {
+        tasks[task].block_num = 2;
+        if (task < 3) {
+            tasks[task].active_mask = 2;
+            tasks[task].core_type_index = 1;
+        }
+        const uint32_t first = task < 3 ? 3 : task == 4 ? 1 : 0;
+        const uint32_t second = task < 3 ? 4 : 2;
+        placement.workers[first].push_back({{percounter_order_entry(task, 0, 2), CALENDAR_NO_JOIN}, 2 * task});
+        placement.workers[second].push_back({{percounter_order_entry(task, 1, 2), CALENDAR_NO_JOIN}, 2 * task + 1});
+    }
+    std::vector<CalendarPhase> phases;
+    ASSERT_TRUE(plan_calendar_phases(tasks, {}, &phases));
+    auto plan = std::make_shared<CalendarPlan>();
+    ASSERT_TRUE(calendar_detail::pack(placement, phases[0].tasks, 12, plan.get()));
+    const std::vector<RangeCalendarInput> inputs{{&phases[0], plan, false}};
     RangeCalendarImage image;
-    image.bytes.resize(sizeof(CalendarRangeHeader));
-    std::vector<range_calendar_detail::PeerTask> peers(3);
-    peers[0].spmd_targets = {0, 2};
-    peers[1].spmd_targets = {1, 2};
-    peers[2].spmd_targets = {0, 2};
-    ASSERT_TRUE(range_calendar_detail::prepare_peer_fanouts(image, peers));
-    EXPECT_EQ(peers[0].fanout_offset, peers[2].fanout_offset);
-    EXPECT_NE(peers[0].fanout_offset, peers[1].fanout_offset);
+    const auto build = [&](RangeCalendarImage &target) {
+        return build_range_calendar(inputs, {}, tasks.size(), clusters, &target);
+    };
+    const auto fanout_offset = [](const RangeCalendarImage &target, uint32_t sender) {
+        return target.load<CalendarSpmdPeerExtra>(target.extras[sender].offset).fanout_offset;
+    };
+    ASSERT_TRUE(build(image));
+    const auto offset = fanout_offset(image, 0);
+    ASSERT_NE(offset, 0U);
+    EXPECT_EQ(offset, fanout_offset(image, 2));
+    EXPECT_NE(offset, fanout_offset(image, 1));
     auto *calendar = reinterpret_cast<CalendarRangeHeader *>(image.bytes.data());
-    calendar->peer_fanouts_offset = image.peer_fanouts_offset;
-    calendar->worker_count = 3;
-    CalendarPeerEndpoint endpoints[] = {
+    CalendarPeerEndpoint endpoints[clusters * PLATFORM_CORES_PER_BLOCKDIM] = {
         {0x100, UINT32_MAX, CALENDAR_PEER_SPMD_ENDPOINT},
         {0x200, UINT32_MAX, CALENDAR_PEER_SPMD_ENDPOINT},
         {0x300, UINT32_MAX, CALENDAR_PEER_SPMD_ENDPOINT}
     };
-    const auto offset = peers[0].fanout_offset;
     const auto addresses = static_cast<uint32_t>(offset + sizeof(CalendarPeerFanout));
     ASSERT_TRUE(percounter_bind_peer_fanouts(*calendar, image.bytes.size(), endpoints));
     EXPECT_EQ(image.load<CalendarPeerFanout>(offset).common_token_base, uint64_t{UINT32_MAX});
@@ -533,6 +615,13 @@ TEST(CalendarPhases, SharedFanoutRebindsAddressesAndHandlesDifferentInitialToken
     EXPECT_EQ(image.load<CalendarPeerFanout>(offset).common_token_base, UINT64_MAX);
     EXPECT_EQ(image.load<uint64_t>(addresses + sizeof(uint64_t)), 0x400U);
     EXPECT_EQ(image.load<uint32_t>(addresses + 2 * sizeof(uint64_t) + sizeof(uint32_t)), 17U);
+    RangeCalendarImage rebuilt;
+    ASSERT_TRUE(build(rebuilt));
+    const auto rebuilt_offset = fanout_offset(rebuilt, 0);
+    ASSERT_NE(rebuilt_offset, 0U);
+    EXPECT_EQ(rebuilt_offset, fanout_offset(rebuilt, 2));
+    EXPECT_NE(rebuilt_offset, fanout_offset(rebuilt, 1));
+    EXPECT_EQ(rebuilt.load<uint64_t>(rebuilt_offset + sizeof(CalendarPeerFanout) + sizeof(uint64_t)), 0U);
     endpoints[2].input_count = 0;
     EXPECT_FALSE(percounter_bind_peer_fanouts(*calendar, image.bytes.size(), endpoints));
 }
@@ -856,6 +945,34 @@ TEST(CalendarPhases, SharesAivInputsWithAClusterSibling) {
     ASSERT_TRUE(plan_layout(4, 8, &layout, 1, 0, {}, 0, 0, image.uses_cluster_input_share));
     EXPECT_TRUE(layout.requires_mix_init);
     EXPECT_EQ(layout.mix_task_count, 0U);
+
+    struct Tables {
+        PercounterControl control{};
+        std::array<PercounterCounter, 4> counters{};
+    } tables;
+    layout.control_offset = offsetof(Tables, control);
+    layout.counters_offset = offsetof(Tables, counters);
+    std::vector<uint64_t> notifications(header.notify_slots_count);
+    for (size_t i = 0; i < notifications.size(); ++i)
+        notifications[i] = 0x1000 + i * 32;
+    ASSERT_TRUE(bind_range_calendar(image, 0, layout, &tables, notifications));
+
+    const std::array producer_ids{phases[0].task_ids[0], later.task_ids[0]};
+    for (uint32_t phase = 0; phase < producer_ids.size(); ++phase) {
+        SCOPED_TRACE(phase);
+        const uint32_t binding_offset = aiv_range(2, phase).binding_offset;
+        const auto dispatch = image.load<CalendarDispatch>(binding_offset + follower.dispatch_offset);
+        ASSERT_NE(dispatch.waits_offset, 0U);
+        const auto wait = image.load<CalendarWait>(binding_offset + dispatch.waits_offset);
+        const uint32_t producer_id = producer_ids[phase];
+        const auto &producer = tables.counters[producer_id];
+        ASSERT_NE(producer.completion_notify_address, 0U);
+        ASSERT_NE(producer.calendar_defer_bit, 0U);
+        EXPECT_EQ(wait.read_cmd, producer.completion_notify_address | CALENDAR_WAIT_DEFER);
+        EXPECT_EQ(wait.target & CALENDAR_COUNT_MASK, producer.completion_notify_target);
+        EXPECT_EQ(static_cast<uint8_t>(wait.target >> 24), __builtin_ctz(producer.calendar_defer_bit));
+        EXPECT_EQ(wait.target >> 32, producer_id);
+    }
 }
 
 TEST(CalendarPhases, SharesOnlyOrdinarySummaryFollowers) {
@@ -1037,7 +1154,7 @@ TEST(CalendarPhases, ControlRetirementProofIsScopedToTheActualLane) {
             calendar_detail::append_block(&state, 1, tasks[id], shape.tasks[id], id, 0, {0, mask, 0}, id, {});
         }
         CalendarPlan plan;
-        ASSERT_TRUE(calendar_detail::pack(state, tasks, shape.row_count, 0, &plan));
+        ASSERT_TRUE(calendar_detail::pack(state, tasks, shape.row_count, &plan));
         EXPECT_TRUE(plan.waits.task_fanins[controls].empty());
         EXPECT_EQ(plan.waits.task_fanins[controls + 1], (std::vector<int32_t>{0}));
     }
@@ -1061,12 +1178,11 @@ TEST(CalendarPhases, BackfillPreservesTheSelectedCubeGroupAgainstMix) {
         tasks, 1, costs, &plan, CalendarBlockOrder::SUBMISSION, 10, CalendarPriority::LONGEST_ROW, true
     ));
     calendar_detail::Shape shape;
-    calendar_detail::CalendarLayout layout;
     ASSERT_TRUE(calendar_detail::describe(tasks, 1, costs, &shape));
-    ASSERT_TRUE(calendar_detail::read_calendar_layout(tasks, 1, shape, plan, layout));
-    ASSERT_GE(layout.indices[1], 2U);
-    EXPECT_EQ(percounter_order_task_id(layout.rows[0].entry), 3);
-    EXPECT_EQ(percounter_order_task_id(layout.rows[1].entry), 2);
+    ASSERT_TRUE(calendar_detail::validate_calendar_layout(tasks, 1, shape, plan));
+    ASSERT_GE(plan.indices[1], 2U);
+    EXPECT_EQ(percounter_order_task_id(plan.rows[0].entry), 3);
+    EXPECT_EQ(percounter_order_task_id(plan.rows[1].entry), 2);
 }
 
 TEST(CalendarEvents, ScoresTheWaitProtocolOfEachPlacement) {
@@ -1089,7 +1205,7 @@ TEST(CalendarEvents, ScoresTheWaitProtocolOfEachPlacement) {
         append(1, 0, 1);
         append(2, 0, 0);
         append(2, 1, second_consumer_cluster);
-        return calendar_detail::pack(state, tasks, shape.row_count, 0, plan);
+        return calendar_detail::pack(state, tasks, shape.row_count, plan);
     };
 
     CalendarPlan summarized;
@@ -1153,12 +1269,12 @@ TEST(CalendarEvents, ChargesDirectProbesInWaitListOrder) {
     costs.direct_observe_cycles = 3;
     CalendarPlan plan;
     uint64_t cycles = 0;
-    ASSERT_TRUE(calendar_detail::pack(state, tasks, shape.row_count, 0, &plan));
+    ASSERT_TRUE(calendar_detail::pack(state, tasks, shape.row_count, &plan));
     ASSERT_TRUE(evaluate_calendar_events(tasks, 3, plan, row_costs, costs, &cycles));
     EXPECT_EQ(cycles, 14U);
     const int32_t reversed[] = {1, 0};
     tasks[2].fanin_ids = reversed;
-    ASSERT_TRUE(calendar_detail::pack(state, tasks, shape.row_count, 0, &plan));
+    ASSERT_TRUE(calendar_detail::pack(state, tasks, shape.row_count, &plan));
     ASSERT_TRUE(evaluate_calendar_events(tasks, 3, plan, row_costs, costs, &cycles));
     EXPECT_EQ(cycles, 17U);
 }
@@ -1185,7 +1301,7 @@ TEST(CalendarEvents, AHelperServicesReleasedCreditsSerially) {
         calendar_detail::append_block(&state, 2, tasks[4], shape.tasks[4], 4, block, {block, 1, 0}, 0, row_costs);
     }
     CalendarPlan plan;
-    ASSERT_TRUE(calendar_detail::pack(state, tasks, shape.row_count, 0, &plan));
+    ASSERT_TRUE(calendar_detail::pack(state, tasks, shape.row_count, &plan));
     ASSERT_TRUE(plan.waits.summarized_fanins[4]);
 
     CalendarEventCosts costs;
@@ -1221,7 +1337,7 @@ TEST(CalendarEvents, JoinsLocalMixRolesBeforeTheStartCohort) {
     append(2, 0, 0);
     append(2, 1, 1);
     CalendarPlan plan;
-    ASSERT_TRUE(calendar_detail::pack(state, tasks, shape.row_count, 0, &plan));
+    ASSERT_TRUE(calendar_detail::pack(state, tasks, shape.row_count, &plan));
 
     CalendarEventCosts costs;
     costs.row_prepare_cycles = 1;
@@ -1239,13 +1355,8 @@ TEST(CalendarEvents, RejectsALaneOrderThatInvertsAnExecutionDependency) {
     const auto tasks = cube_tasks(fanins);
     CalendarPlan plan;
     ASSERT_TRUE(build_static_calendar(tasks, 1, {}, &plan));
-    CalendarHeader header{};
-    std::memcpy(&header, plan.bytes.data(), sizeof(header));
-    ASSERT_EQ(header.row_count, 2U);
-    CalendarRow rows[2]{};
-    std::memcpy(rows, plan.bytes.data() + header.row_offset, sizeof(rows));
-    std::swap(rows[0], rows[1]);
-    std::memcpy(plan.bytes.data() + header.row_offset, rows, sizeof(rows));
+    ASSERT_EQ(plan.rows.size(), 2U);
+    std::swap(plan.rows[0], plan.rows[1]);
     std::swap(plan.logical_row_by_packed[0], plan.logical_row_by_packed[1]);
     plan.waits.row_waits = {true, false};
 
