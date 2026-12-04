@@ -83,7 +83,8 @@ def _hung_executor_after_release(socket_path, record):
 @pytest.mark.skipif(not Path("/proc").is_dir(), reason="Linux process and POSIX-shm ownership")
 def test_timeout_after_release_stops_a_stuck_executor_and_its_descendant(tmp_path, monkeypatch):
     record = tmp_path / "owner.json"
-    socket_path = str(tmp_path / "stage.sock")
+    # Linux abstract addresses also work under long runner work directories.
+    socket_path = "\0dfx-stage-" + uuid.uuid4().hex
     polls = 0
 
     with socket.socket(socket.AF_UNIX) as listener:

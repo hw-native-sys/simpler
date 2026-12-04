@@ -18,7 +18,7 @@ What matters here is the line that is *not* dropped. Three populations are
 retained unconditionally, and each for its own reason: anything that is not a
 native record, because tracebacks and assertion diffs are what the group exists
 to show; any record above ``TIMING``, because a fault report is what a reader
-came for and the spool file is in a runner directory no artifact collects; and
+needs to see immediately; and
 everything at all when the spool failed, because the console is then the only
 copy of the stream there is.
 """
@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import importlib.util
 from pathlib import Path
+from types import SimpleNamespace
 
 _ROOT = Path(__file__).resolve().parents[3]
 
@@ -77,9 +78,7 @@ def test_nothing_is_dropped_when_the_stream_was_not_preserved():
 def test_a_fault_record_survives_a_burst_that_follows_it():
     # The sequence that made the level matter: one ERROR, then enough TIMING
     # spans to exceed the budget. Dropping oldest-first by record alone would
-    # take the ERROR, and the spool file lives in the runner's temporary
-    # directory that no artifact on this workflow collects -- so a reviewer
-    # could not retrieve what the console dropped.
+    # take the ERROR out of the console summary.
     cf = _load_root_conftest()
     fault = _record(0, "ERROR")
     warning = _record(1, "WARN")
@@ -129,26 +128,33 @@ def test_an_empty_body_renders_empty():
     assert cf._bounded_child_output("", "/tmp/whole.log") == ""
 
 
-def test_the_spool_keeps_the_stream_verbatim(tmp_path, monkeypatch):
+def test_ci_spool_without_junit_uses_the_runner_artifact_directory(tmp_path, monkeypatch):
     cf = _load_root_conftest()
-    monkeypatch.setattr(cf.tempfile, "gettempdir", lambda: str(tmp_path))
+    monkeypatch.setenv("RUNNER_TEMP", str(tmp_path))
+    directory = cf._scene_diagnostics_dir(SimpleNamespace(getoption=lambda *_args, **_kwargs: None))
+    log = cf._spool_child_output("failed-test", "original error", directory)
+    assert Path(log).is_relative_to(tmp_path / "scene-diagnostics")
+    assert Path(log).read_text() == "original error"
+
+
+def test_the_spool_keeps_the_stream_verbatim(tmp_path):
+    cf = _load_root_conftest()
     body = "\n".join(_record(i) for i in range(5)) + "\n"
 
-    spooled = cf._spool_child_output("tests/st/a2a3/x.py::TestA::test_b", body)
+    spooled = cf._spool_child_output("tests/st/a2a3/x.py::TestA::test_b", body, tmp_path)
 
     assert spooled is not None
     assert Path(spooled).read_text() == body, "the file is what makes the console view safe to bound"
 
 
-def test_two_nodeids_sharing_a_long_prefix_get_their_own_files(tmp_path, monkeypatch):
+def test_two_nodeids_sharing_a_long_prefix_get_their_own_files(tmp_path):
     # The readable part of the name is truncated, so identity rests on the
     # digest of the whole nodeid rather than on what survives truncation.
     cf = _load_root_conftest()
-    monkeypatch.setattr(cf.tempfile, "gettempdir", lambda: str(tmp_path))
     shared = "tests/st/a2a3/host_build_graph/early_enqueue/test_early_enqueue.py::" + "A" * 120
 
-    first = cf._spool_child_output(shared + "::test_one", "first")
-    second = cf._spool_child_output(shared + "::test_two", "second")
+    first = cf._spool_child_output(shared + "::test_one", "first", tmp_path)
+    second = cf._spool_child_output(shared + "::test_two", "second", tmp_path)
 
     assert first != second
     assert Path(first).read_text() == "first"
@@ -161,8 +167,7 @@ def test_an_unspoolable_output_reports_and_renders_anyway(tmp_path, monkeypatch,
     def refuse(*_args, **_kwargs):
         raise PermissionError(13, "Permission denied")
 
-    monkeypatch.setattr(cf.tempfile, "gettempdir", lambda: str(tmp_path))
     monkeypatch.setattr(cf.Path, "mkdir", refuse)
 
-    assert cf._spool_child_output("case", "body") is None
+    assert cf._spool_child_output("case", "body", tmp_path) is None
     assert "[OUTPUT SPOOL ERROR]" in capsys.readouterr().out

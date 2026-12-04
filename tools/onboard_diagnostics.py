@@ -63,11 +63,17 @@ def sample_occupancy(destination, stop):
 
 
 @contextlib.contextmanager
-def capture_case():
+def capture_case(directory: Path):
     started = time.time()
-    output = Path(tempfile.mkdtemp(prefix="simpler-onboard-evidence-"))
-    ascend = output / "ascend"
-    ascend.mkdir()
+    try:
+        directory.mkdir(parents=True, exist_ok=True)
+        output = Path(tempfile.mkdtemp(prefix="simpler-onboard-evidence-", dir=directory))
+        ascend = output / "ascend"
+        ascend.mkdir()
+    except OSError as error:
+        print(f"[EVIDENCE COLLECTION ERROR] {directory}: {error}", flush=True)
+        yield
+        return
     previous = os.environ.get("ASCEND_PROCESS_LOG_PATH")
     os.environ["ASCEND_PROCESS_LOG_PATH"] = str(ascend)
     stop = threading.Event()
