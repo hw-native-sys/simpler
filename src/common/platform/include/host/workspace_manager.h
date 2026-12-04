@@ -578,6 +578,12 @@ public:
         return observation_runs_.emplace(epoch, record).second;
     }
 
+    /** Drop an unsubmitted prepare attempt's references without retiring its saved plan. */
+    void release_unsubmitted_attempt_refs(uint64_t run_epoch) {
+        std::scoped_lock lk(mu_);
+        if (enabled_) drop_run_refs(run_epoch);
+    }
+
     /** End execution references while preserving the call's host IO reader. */
     bool retire_execution(uint32_t slot, uint64_t run_epoch) {
         std::scoped_lock lk(mu_);

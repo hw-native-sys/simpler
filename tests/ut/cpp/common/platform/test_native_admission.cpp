@@ -9,6 +9,7 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 /** Real onboard workspace adapters and native prepare ownership over CPU transport. */
+#include "support/scheduler_notification_cache_fixture.h"
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
@@ -2222,6 +2223,21 @@ TEST_F(NativeAdmissionTest, BorrowedDeviceDoesNotConfigureTheGlobalOperatorTimeo
     EXPECT_EQ(runner.timeouts().actual_op_execute_timeout_us, 0u);
 }
 
+TEST_F(NativeAdmissionTest, OnlyAnotherEagerResultCanSupplyCalendarQuotaOnRetirement) {
+    Runner runner;
+    int prior, current;
+    for (bool caller_owned : {false, true}) {
+        ASSERT_TRUE(runner.try_reserve_native_run(&prior, 0, arena_bank(0), true, caller_owned));
+        runner.release_native_run_reservation(&prior);
+        ASSERT_TRUE(runner.try_reserve_native_run(&current, 1, arena_bank(1), true));
+        EXPECT_EQ(runner.has_retirable_predecessor(1), !caller_owned);
+        runner.release_native_run_observation(&prior);
+        EXPECT_FALSE(runner.has_retirable_predecessor(1));
+        runner.release_native_run_reservation(&current);
+        runner.release_native_run_observation(&current);
+    }
+}
+
 TEST_F(NativeAdmissionTest, RegistrationRefusesWhileANativeRunIsOutstanding) {
     Runner runner;
     ASSERT_EQ(runner.execution_mode_latch().latch(SIMPLER_MODE_KERNEL), 0);
@@ -3137,11 +3153,85 @@ TEST_F(NativeAdmissionTest, ParkResultFreeFailureEndsThePlanInsteadOfReportingWa
     runner.retire(0, 10);
 }
 
+TEST_F(NativeAdmissionTest, CalendarRetriesAndCancelsTheSavedGraphUnderOnePoolQuota) {
+    const auto platform = std::string_view(SIMPLER_PLATFORM_NAME);
+    if ((platform != "a5" && platform != "a5sim") || std::string_view(SIMPLER_RUNTIME_NAME) != "host_build_graph")
+        GTEST_SKIP() << "A5 HBG calendar counter quota";
+
+    class QuotaRunner : public Runner {
+    public:
+        QuotaRunner() :
+            Runner(true, AdmissionMode::FixedGrant) {}
+        scheduler_notification_test::Fixture notifications;
+        int acquire_scheduler_notifications(
+            uint32_t slot, SchedulerNotificationPurpose purpose, size_t count, SchedulerDoneNotifications *out
+        ) override {
+            if (purpose != SchedulerNotificationPurpose::CALENDAR_COUNTER)
+                return Runner::acquire_scheduler_notifications(slot, purpose, count, out);
+            return notifications.acquire(*out, count, purpose, slot, has_retirable_predecessor(slot));
+        }
+    };
+    for (const auto &[automatic, cancel] :
+         {std::pair{false, false}, std::pair{false, true}, std::pair{true, false}, std::pair{true, true}}) {
+        SCOPED_TRACE(automatic);
+        SCOPED_TRACE(cancel);
+        QuotaRunner runner;
+        ASSERT_TRUE(runner.set_run_resource_grant(2));
+        if (automatic) runner.enable_automatic_admission();
+        ASSERT_EQ(runner.automatic_admission_enabled(), automatic);
+        const int baseline = callbacks;
+        Attempt first(runner, 0, 10), next(runner, 1, 20);
+        first.args.tensor(0).address_space = AddressSpace::DEVICE;
+        first.args.tensor(0).transfer = TensorTransfer::NONE;
+        ASSERT_EQ(first.prepare(), 0);
+        ASSERT_GT(runner.notifications.counts.allocated, 0u);
+        runner.notifications.counts.capacity_limit = runner.notifications.counts.allocated;
+        ASSERT_EQ(simpler_launch_run(&runner, first.storage), 0);
+        ASSERT_EQ(next.prepare(), SIMPLER_RUNTIME_ERR_RESOURCE_WAIT);
+        ASSERT_TRUE(next.empty());
+        ASSERT_NE(runner.get_prepare_plan(1), nullptr);
+        EXPECT_FALSE(runner.holds_epoch(20));
+        EXPECT_EQ(callbacks, baseline + 2);
+        EXPECT_EQ(runner.launch_calls, 1);
+        next.descriptor.run_epoch = 21;
+        ASSERT_EQ(next.prepare(), SIMPLER_RUNTIME_ERR_RESOURCE_WAIT);
+        EXPECT_EQ(callbacks, baseline + 2);
+        EXPECT_FALSE(runner.holds_epoch(21));
+        ASSERT_EQ(simpler_abort_run_plan_ctx(&runner, 1, 20), 0);
+        ASSERT_NE(runner.get_prepare_plan(1), nullptr);
+        if (cancel) {
+            ASSERT_EQ(simpler_abort_run_plan_ctx(&runner, 1, 21), 0);
+            EXPECT_EQ(runner.get_prepare_plan(1), nullptr);
+        }
+        ASSERT_EQ(simpler_finalize_run(&runner, first.storage), 0);
+        next.descriptor.run_epoch = 22;
+        ASSERT_EQ(next.prepare(), 0);
+        EXPECT_EQ(callbacks, baseline + (cancel ? 3 : 2));
+        EXPECT_EQ(runner.get_prepare_plan(1), nullptr);
+        ASSERT_EQ(simpler_launch_run(&runner, next.storage), 0);
+        EXPECT_EQ(runner.launch_calls, 2);
+        ASSERT_EQ(simpler_finalize_run(&runner, next.storage), 0);
+        EXPECT_EQ(runner.notifications.cache.release(), 0);
+        ASSERT_EQ(finalize_device(&runner), 0);
+    }
+}
+
+TEST_F(NativeAdmissionTest, NativePrepareModeReflectsDeviceArgumentAccess) {
+    Runner runner;
+    const bool hbg = std::string_view(SIMPLER_RUNTIME_NAME) == "host_build_graph";
+    const auto platform = std::string_view(SIMPLER_PLATFORM_NAME);
+    const bool a5 = platform == "a5" || platform == "a5sim";
+    const int expected = a5 && hbg ? PTO_NATIVE_PREPARE_DEVICE_ADDRESS_ONLY : PTO_NATIVE_PREPARE_CONCURRENT;
+    EXPECT_EQ(supports_concurrent_native_prepare_ctx(&runner), expected);
+    EXPECT_EQ(supports_concurrent_native_prepare_ctx(nullptr), PTO_NATIVE_PREPARE_UNAVAILABLE);
+}
+
 TEST_F(NativeAdmissionTest, ShippedArenaTopologiesAreServiceable) {
     Runner runner;
     Attempt attempt(runner, 0, 1);
     const bool hbg = std::string_view(SIMPLER_RUNTIME_NAME) == "host_build_graph";
-    const bool a5 = std::string_view(SIMPLER_PLATFORM_NAME) == "a5sim";
+    const auto platform = std::string_view(SIMPLER_PLATFORM_NAME);
+    const bool a5 = platform == "a5" || platform == "a5sim";
     const PipelineContract *program = get_pipeline_contract();
     ASSERT_NE(program, nullptr);
     EXPECT_TRUE(is_valid_pipeline_contract(program));

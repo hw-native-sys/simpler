@@ -121,8 +121,8 @@ public:
      * Turn automatic admission on for `granted` slots, once.
      *
      * Off until a context asks: an explicitly configured context, a borrowed
-     * one and a simulated one all leave this holding nothing, and every query
-     * below answers as it did before.
+     * one and a simulated one can keep automatic growth disabled. Fixed-grant
+     * A5 calendar preparation can still retain an in-progress plan.
      */
     void configure(size_t granted) {
         std::scoped_lock lk(mu_);
@@ -131,6 +131,12 @@ public:
         proven_.assign(granted, false);
         proven_cost_.assign(granted, RunResourceCost{});
         enabled_ = true;
+    }
+
+    // Fixed grants need the same attempt ownership without growth or admission proofs.
+    void ensure_plan_slots(size_t granted) {
+        std::scoped_lock lk(mu_);
+        if (granted > plans_.size()) plans_.resize(granted);
     }
 
     bool enabled() const {

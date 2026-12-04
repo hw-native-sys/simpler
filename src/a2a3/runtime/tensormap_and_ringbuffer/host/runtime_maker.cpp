@@ -117,7 +117,7 @@ extern "C" const PipelineContract *get_pipeline_contract(void) {
     return &contract;
 }
 
-extern "C" int concurrent_native_prepare_supported_impl(void) { return 1; }
+extern "C" int concurrent_native_prepare_supported_impl(void) { return PTO_NATIVE_PREPARE_CONCURRENT; }
 
 extern "C" int peer_cancel_supported_impl(void) { return 1; }
 
