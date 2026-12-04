@@ -82,6 +82,56 @@ TEST(CalendarPhases, OmitsBindingsForInputsAlreadyObservedOnTheLane) {
     EXPECT_EQ(image.load<CalendarDispatch>(range.binding_offset + later.dispatch_offset).waits_offset, 0U);
 }
 
+TEST(CalendarPhases, ImageAndEventScoringRejectMismatchedWaitTableDimensions) {
+    const std::vector<std::vector<int32_t>> fanins{{}, {0}};
+    const auto tasks = cube_tasks(fanins);
+    std::vector<CalendarPhase> phases;
+    ASSERT_TRUE(plan_calendar_phases(tasks, {}, &phases));
+    const auto &phase = phases.front();
+    auto plan = std::make_shared<CalendarPlan>();
+    ASSERT_TRUE(build_static_calendar(phase.tasks, 1, {}, plan.get()));
+    RangeCalendarImage image;
+    ASSERT_TRUE(build_range_calendar({{&phase, plan, false}}, {}, tasks.size(), 1, &image));
+    uint64_t cycles = 0;
+    ASSERT_TRUE(evaluate_calendar_events(phase.tasks, 1, *plan, {}, {}, &cycles));
+
+    using range_calendar_detail::CalendarWaitPlan;
+    const auto expect_rejected = [&](const char *name, auto member) {
+        SCOPED_TRACE(name);
+        auto malformed = std::make_shared<CalendarPlan>(*plan);
+        (malformed->waits.*member).clear();
+        RangeCalendarImage rejected;
+        EXPECT_FALSE(build_range_calendar({{&phase, malformed, false}}, {}, tasks.size(), 1, &rejected));
+        EXPECT_FALSE(evaluate_calendar_events(phase.tasks, 1, *malformed, {}, {}, &cycles));
+    };
+    expect_rejected("row_waits", &CalendarWaitPlan::row_waits);
+    expect_rejected("row_assignments", &CalendarWaitPlan::row_assignments);
+    expect_rejected("row_input_owners", &CalendarWaitPlan::row_input_owners);
+    expect_rejected("task_fanins", &CalendarWaitPlan::task_fanins);
+    expect_rejected("summarized_fanins", &CalendarWaitPlan::summarized_fanins);
+}
+
+TEST(CalendarPhases, RejectsMismatchedWaitTablesBeforeExtendingImage) {
+    std::vector<TaskInput> tasks(1);
+    tasks[0].is_mix = true;
+    tasks[0].active_mask = 3;
+    tasks[0].subtask_count = 2;
+    std::vector<CalendarPhase> phases;
+    ASSERT_TRUE(plan_calendar_phases(tasks, {}, &phases));
+    ASSERT_EQ(phases.size(), 1U);
+    const auto &phase = phases.front();
+    CalendarPlan plan;
+    ASSERT_TRUE(build_static_calendar(phase.tasks, 1, {}, &plan));
+    ASSERT_FALSE(plan.joins.empty());
+    plan.waits.row_waits.clear();
+
+    RangeCalendarImage image;
+    image.bytes.resize(sizeof(CalendarRangeHeader));
+    range_calendar_detail::Template result;
+    EXPECT_FALSE(range_calendar_detail::emit_template(image, phase, plan, nullptr, 1, result));
+    EXPECT_EQ(image.bytes.size(), sizeof(CalendarRangeHeader));
+}
+
 TEST(CalendarPhases, PeerDiamondPreservesBothOriginalJoinWaits) {
     const std::vector<std::vector<int32_t>> fanins{{}, {0}, {0}, {1, 2}};
     auto tasks = cube_tasks(fanins);
