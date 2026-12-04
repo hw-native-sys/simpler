@@ -11321,6 +11321,7 @@ class Worker:
                 int(shareable_handle),
                 int(mapping_bytes),
                 self._owner_id,
+                selected is RegionPartKind.COUNTER,
             )
         raise RuntimeError("create_worker_chip_region: unsupported import backend")
 

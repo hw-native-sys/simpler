@@ -41,9 +41,9 @@ def _install_lifecycle_spies(monkeypatch) -> list[tuple]:
     original_close = comm_region._worker_host_mapped_region_close
     original_release = Worker._dispatch_delegated_release
 
-    def spy_import(device_id, shareable_handle, mapping_bytes, owner_token):
-        handle = original_import(device_id, shareable_handle, mapping_bytes, owner_token)
-        events.append(("import", int(handle), int(shareable_handle), int(mapping_bytes)))
+    def spy_import(device_id, shareable_handle, mapping_bytes, owner_token, map_counters):
+        handle = original_import(device_id, shareable_handle, mapping_bytes, owner_token, map_counters)
+        events.append(("import", int(handle), int(shareable_handle), int(mapping_bytes), map_counters))
         return handle
 
     def spy_close(handle):
@@ -66,12 +66,14 @@ def _install_lifecycle_spies(monkeypatch) -> list[tuple]:
     return events
 
 
-def _assert_independent_handles(imports: list[tuple[int, int, int]]) -> None:
+def _assert_independent_handles(imports: list[tuple[int, int, int, bool]]) -> None:
     assert len(imports) == 2
-    first_handle, first_shareable, first_bytes = imports[0]
-    second_handle, second_shareable, second_bytes = imports[1]
+    first_handle, first_shareable, first_bytes, payload_mapped = imports[0]
+    second_handle, second_shareable, second_bytes, counter_mapped = imports[1]
     assert first_handle != second_handle
     assert first_shareable != second_shareable
+    assert payload_mapped is False
+    assert counter_mapped is True
     # Import order is PAYLOAD then COUNTER. mapping_bytes covers each logical
     # span plus VMM granularity and need not equal the requested sizes.
     assert first_bytes >= _PAYLOAD_BYTES
