@@ -444,7 +444,7 @@ public:
     void set_retained_temp_buffer(uint32_t pipeline_slot, void *addr, size_t size);
     int acquire_graph_staging(uint32_t pipeline_slot, size_t bytes, size_t alignment, void **staging_out);
     /**
-     * Take this run's packed Definition section into its run-owned snapshot.
+     * Take this run's packed Graph section into its run-owned snapshot.
      *
      * Simulation has no launch package and no RTS to copy one: the device side
      * is called in-process with the `Runtime`, so the section is delivered as a
@@ -458,7 +458,7 @@ public:
     int publish_graph_section(
         uint32_t pipeline_slot, const void *bytes, size_t length, uint32_t *source_out, uint64_t *base_out
     );
-    void get_graph_definition_staging(uint32_t pipeline_slot, void **addr, size_t *size);
+    void get_graph_staging(uint32_t pipeline_slot, void **addr, size_t *size);
     /**
      * Hand one pipeline slot its retained scheduler-state storage, both sides.
      *
@@ -968,7 +968,7 @@ protected:
     // Bulk-free the shared callable / chip-callable / orch-SO state. Subclass
     // finalize() calls this before mem_alloc_.finalize(). Idempotent.
     void release_callable_state();
-    void release_graph_definition_staging();
+    void release_graph_staging();
 
     /**
      * Release every slot's retained scheduler-state storage.
@@ -1015,17 +1015,17 @@ protected:
     CallerDeviceBuffers caller_device_buffers_;
     RunResourceSlots<void *> retained_temp_addrs_;
     RunResourceSlots<size_t> retained_temp_sizes_;
-    // One pipeline slot's Graph Definition bytes: `staging` is what the
+    // One pipeline slot's recorded Graph bytes: `staging` is what the
     // recorders build their objects into, grow-only and content-preserving, and
     // `snapshot` is the copy a published run reads. Two buffers rather than one
     // because the device side reads the snapshot in this same process: a later
     // bind growing the staging must not move bytes a run still names. No device
-    // member — simulation allocates no device Definition block either.
+    // member — simulation allocates no device Graph block either.
     struct RetainedGraphStaging {
         std::vector<std::byte> bytes;
         std::vector<std::byte> snapshot;
     };
-    RunResourceSlots<RetainedGraphStaging> graph_definition_staging_;
+    RunResourceSlots<RetainedGraphStaging> graph_staging_;
     // Scheduler-state storage, one retained pair per pipeline slot — see
     // HostApi acquire_scheduler_state_storage and
     // utils/retained_scheduler_storage.h, which holds the grow, alignment and
@@ -1103,7 +1103,7 @@ protected:
     struct RunResourceStaging {
         RunResourceSlots<void *>::Storage retained_temp_addrs;
         RunResourceSlots<size_t>::Storage retained_temp_sizes;
-        RunResourceSlots<RetainedGraphStaging>::Storage graph_definition_staging;
+        RunResourceSlots<RetainedGraphStaging>::Storage graph_staging;
         RunResourceSlots<RetainedSchedulerStorage>::Storage scheduler_state_storage;
         RunResourceSlots<std::shared_ptr<void>>::Storage orchestration_scratch;
         RunResourceSlots<RetainedSmMirror>::Storage sm_mirrors;

@@ -99,7 +99,7 @@ struct SlotPersistentArgs {
     // Host-only staging. RTS copies the valid extent at launch.
     std::vector<std::byte> launch_package;
 
-    // Length of the Graph Definition section this slot's current bind staged
+    // Length of the recorded Graph section this slot's current bind staged
     // into `launch_package`, or 0 when it staged none. Consumed by the
     // publication that stamps it onto the run's `KernelArgs`, which is what
     // keeps a value staged for one run from reaching the next: the bytes stay
@@ -109,7 +109,7 @@ struct SlotPersistentArgs {
 };
 
 /**
- * Take one run's packed Graph Definition section into its slot's launch package.
+ * Take one run's packed recorded Graph section into its slot's launch package.
  *
  * Host copy only: the section becomes the tail of the AICPU launch arguments,
  * which RTS copies with the launch, so no device block is allocated, uploaded or
@@ -300,7 +300,7 @@ private:
     // this run's. The launch side works from this and the snapshot alone.
     LaunchEntryArgsPlan plan_{};
     bool entry_args_prepared_{false};
-    // The Definition-section length this run's descriptor names, captured with
+    // The Graph-section length this run's descriptor names, captured with
     // the snapshot. The publication stamps the section only when the slot's
     // staged length agrees with it, so a length a failed prepare left staged
     // cannot be adopted by the next run on this slot.

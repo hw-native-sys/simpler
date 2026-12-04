@@ -65,7 +65,7 @@ TEST(HbgTaskId, OnlyASubTaskCarriesAParent) {
 }
 
 // A sub-task's low field is its index within one body, so it is NOT unique across the
-// modular tasks that replay one Definition. Identity therefore has to compare the whole
+// modular tasks that replay one Graph. Identity therefore has to compare the whole
 // handle, which the parent keeps distinct — the scheduler and the recording maps rely
 // on this.
 TEST(HbgTaskId, TwoBodiesFirstSubTasksShareALocalIdAndDifferAsHandles) {

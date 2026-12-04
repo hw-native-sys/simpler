@@ -23,7 +23,7 @@
 #include "host_build_graph/host/graph_recording.h"
 
 // The GraphHostState container itself: its lifetime, and the reads the host performs on a
-// finished one -- what to upload, how much arena to ship, which Definitions it holds.
+// finished one -- what to upload, how much arena to ship, which Graphs it holds.
 //
 // Nothing here records or submits. The Graph submit path in host/graph_submit.cpp is a
 // caller of these, which is what keeps the container readable without it.
@@ -34,12 +34,12 @@ GraphHostStatePtr make_graph_host_state(const GraphImageArena &arena) {
 
 void GraphHostStateDeleter::operator()(GraphHostState *state) const noexcept { delete state; }
 
-const Graph *graph_record_definition(const GraphHostState &state, const GraphCacheRecord &record) {
+const Graph *graph_from_cache_record(const GraphHostState &state, const GraphCacheRecord &record) {
     if (record.object_offset == GRAPH_NO_OBJECT_OFFSET) {
-        return graph_definition(record.spill.data(), record.spill.size());
+        return graph_from_image(record.spill.data(), record.spill.size());
     }
     if (state.arena.base == nullptr) return nullptr;
-    return graph_definition(state.image_at(record.object_offset), record.bytes);
+    return graph_from_image(state.image_at(record.object_offset), record.bytes);
 }
 
 size_t graph_host_upload_count(const GraphHostState &state) { return state.pending_uploads.size(); }
@@ -53,11 +53,11 @@ std::optional<GraphHostUpload> graph_host_upload(GraphHostState &state, size_t i
 
 size_t graph_host_arena_used(const GraphHostState &state) { return state.arena_cursor.load(std::memory_order_acquire); }
 
-std::vector<GraphHostImage> graph_host_definitions(GraphHostState &state) {
+std::vector<GraphHostImage> graph_host_images(GraphHostState &state) {
     std::vector<GraphHostImage> list;
-    list.reserve(state.definitions.size());
-    for (const auto &[key, record] : state.definitions) {
-        if (graph_record_definition(state, record) == nullptr) continue;
+    list.reserve(state.graphs.size());
+    for (const auto &[key, record] : state.graphs) {
+        if (graph_from_cache_record(state, record) == nullptr) continue;
         const bool spilled = record.object_offset == GRAPH_NO_OBJECT_OFFSET;
         list.push_back(
             GraphHostImage{

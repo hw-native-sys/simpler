@@ -69,7 +69,7 @@ struct GraphExecution {
     // M release-publishes constructed task storage. One S owns admission of
     // each Graph, registers dependencies, then publishes its admitted prefix.
     // P may route roots only below that second prefix. All cursors reset with
-    // this execution, including cached-definition replay.
+    // this execution, including replay of a cached Graph.
     std::atomic<int32_t> published_tasks{0};
     std::atomic<int32_t> admitted_tasks{0};
     std::atomic<int32_t> route_cursor{0};
@@ -99,17 +99,17 @@ struct GraphExecution {
     // read-mostly — each byte is written once per execution at completion —
     // so concurrent scanners share those lines rather than contend for them.
     std::atomic<ChipTaskState> *task_states{nullptr};
-    // Argument storage belongs to this execution. Tensor spans use Definition
+    // Argument storage belongs to this execution. Tensor spans use Graph
     // offsets. Scalar-only storage uses scalar_offset; kernel-vector storage
     // gives each task GRAPH_KERNEL_ARGUMENT_WORDS words and aliases its Scalar
     // span to the vector's tail.
     simpler::hbg::Tensor *task_tensor_pool{nullptr};
     uint64_t *task_argument_pool{nullptr};
-    // Where this execution's Definition image starts inside the launch section,
+    // Where this execution's Graph image starts inside the launch section,
     // not a pointer into it. The section belongs to whichever thread's launch
     // arguments carried it, and that thread may return while a peer is still
     // reading, so every reader resolves this offset against its own view.
-    uint32_t definition_offset{0};
+    uint32_t graph_image_offset{0};
     // The fanin CSR, copied by value into this execution's own storage tail.
     // The dependency rows are read on every fanin scan, producer lookup, wait
     // registration and completion, so they are the one part of the image the
@@ -189,11 +189,11 @@ static_assert(
 // [argument words][int32_t x (task_count + 1)][uint16_t x edge_count]
 // [std::atomic<ChipTaskState> x task_count].
 //
-// Tensor spans follow Definition tensor_offset. The selected runtime uses either
+// Tensor spans follow Graph tensor_offset. The selected runtime uses either
 // scalar_arg_count words or a fixed kernel vector per body task. Both layouts
 // keep each payload and its relative argument references in the same allocation.
 //
-// The two regions after them are this execution's own copy of the Definition's fanin
+// The two regions after them are this execution's own copy of the Graph's fanin
 // CSR, rows then indices. Topology initialization copies them because only the
 // calling thread can read the image in its launch arguments. A sub-task
 // payload still carries no fanin region of its own: its dependencies are those rows, so
@@ -252,14 +252,14 @@ inline bool graph_execution_storage_bytes(
     return true;
 }
 
-// Both take the calling thread's own view of the Definition section: the bytes
+// Both take the calling thread's own view of the Graph section: the bytes
 // live in that thread's launch arguments (or, in simulation, in the run-owned
 // host snapshot), and no view is ever stored where another thread could read it
 // after its owner returned. `graph_image_view.h` holds the view and its decoders.
 struct GraphImageView;
 
-// On A2/A3, M initializes and publishes the shell, then copies and validates
-// its topology before publishing the first prepared task prefix.
+// On A2/A3, M initializes and publishes the shell, then copies the recorded fanin
+// into the execution before publishing the first prepared task prefix.
 GraphExecution *graph_execution_initialize_shell(
     ChipTaskSlotState &outer_slot, const GraphImageView &image,
     GraphArgumentStorage argument_storage = GraphArgumentStorage::SCALARS

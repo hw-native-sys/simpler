@@ -23,7 +23,7 @@ observed later through the run's stream pair and the completion/finalize path.
 
 `rtKernelLaunch` copies its argument struct; it does not snapshot the memory
 that struct points at. A run's device segment reads a `Runtime` image, graph
-definitions, task arguments, staging and DFX regions that live in device
+images, task arguments, staging and DFX regions that live in device
 memory. The host writes some of those regions while preparing a run. If the
 next run prepared into the same bytes, the device could still be reading the
 previous run's content.

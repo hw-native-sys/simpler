@@ -27,7 +27,7 @@
 
 // The device side of a body's fanin CSR row. The scheduler reads only the CSR
 // pair and the slots it indexes, so a topology can be stated directly here
-// rather than materialized from a Definition.
+// rather than materialized from a Graph.
 class HbgGraphWakeScanTest : public ::testing::Test {
 protected:
     DeviceArena sm_arena;

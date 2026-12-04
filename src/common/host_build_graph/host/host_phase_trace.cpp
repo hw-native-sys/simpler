@@ -47,7 +47,7 @@ namespace {
 
 // One producer's counters and in-flight claim, on its own cache lines.
 //
-// The producers of a bind are independent -- each records its own Definition and
+// The producers of a bind are independent -- each records its own Graph and
 // counts only its own operations -- so nothing here is shared, and the per-record
 // path performs no atomic read-modify-write at all. Sharing them cost the emitting
 // thread about 0.8 us per record at eight producers, purely in cache-line
@@ -76,7 +76,7 @@ struct alignas(64) ProducerLane {
 };
 
 // One lane per thread that can record: the submitting thread plus one per
-// concurrently-recorded Definition, so the ceiling is GRAPH_MAX_DEFINITIONS + 1 =
+// concurrently-recorded Graph, so the ceiling is MAX_RECORDED_GRAPHS_PER_RUN + 1 =
 // 17. Matches the pool's buffer count, which is sized the same way, so a producer
 // that got a buffer also has a lane and neither denial is reachable in a sized
 // run.

@@ -101,8 +101,8 @@ manifest's `bin_file` is `null`, and every `bin_size` is `0`.
 `hybrid` deliberately inherits `partial`'s selector semantics; it does not add
 a second mask. `tensormap_and_ringbuffer` registers selection metadata in its
 AICPU per-task table. `host_build_graph` embeds the same mask, ambiguity flags,
-and scalar dtypes in each H2D task image, including cached sub-task
-definitions. The device collector consumes either source identically.
+and scalar dtypes in each H2D task image, including sub-tasks in cached Graphs.
+The device collector consumes either source identically.
 
 ```bash
 # Standalone runner
@@ -189,7 +189,7 @@ gate permit direct slot retirement.
 
 The runtime answers `args_dump_capture_supported_impl = 1`. A5 HBG uses
 resident scheduling with or without argument dumping. Invalid shapes or
-Definition layouts fail preparation under the same input contract; a dump flag
+Graph image layouts fail preparation under the same input contract; a dump flag
 does not select a different execution path.
 
 The copy service uses the existing bounded metadata buffers and payload arena.

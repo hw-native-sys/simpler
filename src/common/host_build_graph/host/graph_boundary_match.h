@@ -58,10 +58,10 @@ static_assert(sizeof(GraphBoundaryTensorMatch) == 64, "one parameter's compariso
 
 // Everything a later submission on one Graph key is checked against.
 //
-// Only the tensors. A boundary scalar is refreshed on every replay -- the Definition's
+// Only the tensors. A boundary scalar is refreshed on every replay -- the Graph's
 // scalar source refs index this boundary and the outer task's payload carries that
 // invocation's values -- so what one held at record time binds nothing and comparing it
-// would refuse a Definition that is still valid. A Graph's fixed values are in its Config,
+// would refuse a Graph that is still valid. A Graph's fixed values are in its Config,
 // which is compared where it is submitted.
 struct GraphBoundaryMatchInfo {
     std::vector<GraphBoundaryTensorMatch> tensors;
@@ -221,7 +221,7 @@ inline bool graph_boundary_tensor_matches(
 //
 // Two things are checked together because they are one property. A partition's members
 // share a buffer, and the body's WAR/WAW edges were inferred from where their views sat
-// in it; those edges are fixed in the Definition, so the arrangement has to come back.
+// in it; those edges are fixed in the Graph, so the arrangement has to come back.
 // What may change is where the partition as a whole sits: every recorded tensor is rebuilt
 // against the origin of the parameter it came from, so a uniform slide moves them all with
 // it and the distances survive. A differential slide does not, which is what the offset

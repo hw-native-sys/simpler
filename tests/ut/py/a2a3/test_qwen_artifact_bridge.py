@@ -95,11 +95,11 @@ def artifact(tmp_path):
     callable_spec_path = tmp_path / "callable_spec.json"
     callable_spec_path.write_text(json.dumps(callable_spec))
     manifest = {
-        "schema": "simpler-hbg-pure-artifact-v1",
+        "schema": "simpler-hbg-pure-artifact-v2",
         "runtime": "host_build_graph",
         "platform": "a2a3",
         "external_argument_count": 25,
-        "graph_definition_task_count_per_layer": 277,
+        "graph_task_count_per_layer": 277,
         "distributed_meta_sha256": _digest(tmp_path / "distributed_meta.json"),
         "callable_spec_sha256": _digest(callable_spec_path),
         "orchestration_cpp_sha256": _digest(child / "orchestration/decode_fwd.cpp"),

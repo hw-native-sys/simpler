@@ -500,54 +500,54 @@ struct HostOrchEntryPoints {
 // an index from its own block. The bytes the host wrote are therefore the bytes
 // the device schedules, with no on-device or pre-copy pointer fixup.
 
-// What the Definition pass copied to the device: the distinct objects, the bytes
+// What the Graph pass copied to the device: the distinct objects, the bytes
 // of the one block holding them (inter-object alignment padding included), and how
 // many of them the recorders could not build in the block, so that this pass had to
 // copy them in. The object count is smaller than the run's Graph task count, which exceeds it
-// by the replay factor — one Definition serves every task with its key.
-struct DefinitionUploads {
+// by the replay factor — one Graph serves every task with its key.
+struct GraphImageUploads {
     size_t count;
     uint64_t bytes;
     size_t spilled;
 };
 
-// Prepare the run's Definition objects and bind every outer Graph task to the one
+// Prepare the run's Graph objects and bind every outer Graph task to the one
 // with its key. The recorders built most or all of them in place in the block's
-// host staging, each as [GraphImageHeader][Definition image] at the offset it
+// host staging, each as [GraphImageHeader][Graph image] at the offset it
 // claimed, so this pass writes the headers, copies in whatever did not fit, and
 // records the used prefix for synchronous publication. Device initial classify
 // replaces each task's graph_context with an execution constructed in its own heap.
-bool bind_graph_definitions(
-    Runtime *runtime, const HostApi *api, GraphHostState &graph_state, DefinitionUploads *uploads,
+bool bind_recorded_graphs(
+    Runtime *runtime, const HostApi *api, GraphHostState &graph_state, GraphImageUploads *uploads,
     ReadyQueuePopulations *ready_queue_populations
 ) {
-    *uploads = DefinitionUploads{};
+    *uploads = GraphImageUploads{};
     const size_t count = graph_host_upload_count(graph_state);
-    std::vector<GraphHostImage> definitions = graph_host_definitions(graph_state);
+    std::vector<GraphHostImage> graphs = graph_host_images(graph_state);
     const auto align_up = [](size_t value) {
-        return (value + GRAPH_DEFINITION_OBJECT_ALIGN - 1) & ~(GRAPH_DEFINITION_OBJECT_ALIGN - 1);
+        return (value + GRAPH_IMAGE_OBJECT_ALIGN - 1) & ~(GRAPH_IMAGE_OBJECT_ALIGN - 1);
     };
-    struct PackedDefinition {
+    struct PackedGraphImage {
         size_t object_offset;   // of the object's header, from the block base
-        size_t image_bytes;     // the Definition image alone
+        size_t image_bytes;     // the Graph image without its framing header
         const std::byte *copy;  // the image to copy in, or nullptr when built in place
         ReadyQueuePopulations ready_queue_populations;
         bool populations_ready{false};
     };
-    std::unordered_map<uint64_t, PackedDefinition> packed;
+    std::unordered_map<uint64_t, PackedGraphImage> packed;
     // Objects the recorders built already occupy the arena's used prefix at the
     // offsets they claimed, so the block starts out that long and the rest are
     // appended past them.
     size_t block_bytes = graph_host_arena_used(graph_state);
-    for (const GraphHostImage &entry : definitions) {
+    for (const GraphHostImage &entry : graphs) {
         if (entry.bytes < sizeof(Graph)) continue;
         if (entry.spill == nullptr) {
-            packed.emplace(entry.graph_key, PackedDefinition{entry.object_offset, entry.bytes, nullptr, {}, false});
+            packed.emplace(entry.graph_key, PackedGraphImage{entry.object_offset, entry.bytes, nullptr, {}, false});
             continue;
         }
         const size_t object_offset = block_bytes;
         block_bytes += align_up(sizeof(GraphImageHeader) + entry.bytes);
-        packed.emplace(entry.graph_key, PackedDefinition{object_offset, entry.bytes, entry.spill, {}, false});
+        packed.emplace(entry.graph_key, PackedGraphImage{object_offset, entry.bytes, entry.spill, {}, false});
         uploads->spilled++;
     }
 
@@ -563,9 +563,9 @@ bool bind_graph_definitions(
         // offsets above name positions rather than addresses, so a block that moves
         // here costs nothing. Nothing is recording by now, which is what makes the
         // move safe at all.
-        if (api->acquire_graph_staging(block_bytes, GRAPH_DEFINITION_OBJECT_ALIGN, &staging_addr) != 0) {
+        if (api->acquire_graph_staging(block_bytes, GRAPH_IMAGE_OBJECT_ALIGN, &staging_addr) != 0) {
             LOG_ERROR(
-                "host-orch: failed to retain %zu bytes for %zu Graph Definition object(s)", block_bytes, packed.size()
+                "host-orch: failed to retain %zu bytes for %zu recorded Graph object(s)", block_bytes, packed.size()
             );
             return false;
         }
@@ -577,11 +577,11 @@ bool bind_graph_definitions(
             // Built value-initialized and copied over the whole header, so every byte
             // of the object's framing — padding included — is defined by this write
             // rather than by what the retained staging held before it.
-            const auto *definition = reinterpret_cast<const Graph *>(image);
+            const auto *recorded_graph = reinterpret_cast<const Graph *>(image);
             GraphImageHeader framing{};
-            framing.magic = GRAPH_DEFINITION_OBJECT_MAGIC;
-            framing.graph_key = definition->graph_key;
-            framing.definition_bytes = definition->total_bytes;
+            framing.magic = GRAPH_IMAGE_OBJECT_MAGIC;
+            framing.graph_key = recorded_graph->graph_key;
+            framing.graph_image_bytes = recorded_graph->total_bytes;
             std::memcpy(base, &framing, sizeof(framing));
             const size_t object_bytes = sizeof(GraphImageHeader) + object.image_bytes;
             const size_t padded = align_up(object_bytes);
@@ -596,7 +596,7 @@ bool bind_graph_definitions(
         uint32_t section_source = static_cast<uint32_t>(GraphSectionSource::None);
         uint64_t section_base = 0;
         if (api->publish_graph_section(staging, block_bytes, &section_source, &section_base) != 0) {
-            LOG_ERROR("host-orch: failed to carry %zu Definition byte(s) to the device", block_bytes);
+            LOG_ERROR("host-orch: failed to carry %zu Graph byte(s) to the device", block_bytes);
             return false;
         }
         // Which carrier delivered it is the platform's answer, not this bind's:
@@ -607,8 +607,8 @@ bool bind_graph_definitions(
         );
         char attrs[kBindAttrsCapacity];
         snprintf(
-            attrs, sizeof(attrs), "defs=%zu bytes=%zu submissions=%zu spilled=%zu", uploads->count, block_bytes, count,
-            uploads->spilled
+            attrs, sizeof(attrs), "graphs=%zu bytes=%zu submissions=%zu spilled=%zu", uploads->count, block_bytes,
+            count, uploads->spilled
         );
         // Packing, not an upload: the phase measures assembling the section and
         // taking it into the launch package, and the transfer it used to name is
@@ -624,70 +624,70 @@ bool bind_graph_definitions(
         }
         auto object_it = packed.find(upload->graph_key);
         if (object_it == packed.end() || staging == nullptr) {
-            LOG_ERROR("host-orch: Graph task has no matching prepared Definition object");
+            LOG_ERROR("host-orch: Graph task has no matching prepared Graph object");
             return false;
         }
         // Validate the prepared bytes that publication will copy to the device.
-        const auto *definition =
+        const auto *recorded_graph =
             reinterpret_cast<const Graph *>(staging + object_it->second.object_offset + sizeof(GraphImageHeader));
-        if (definition->total_bytes != object_it->second.image_bytes) {
-            LOG_ERROR("host-orch: Graph task has no matching prepared Definition object");
+        if (recorded_graph->total_bytes != object_it->second.image_bytes) {
+            LOG_ERROR("host-orch: Graph task has no matching prepared Graph object");
             return false;
         }
         GraphExecutionStorageLayout storage_layout{};
-        if (definition->task_count <= 0 || definition->task_count > SUB_TASK_MAX_NUM ||
-            definition->graph_key != upload->graph_key ||
+        if (recorded_graph->task_count <= 0 || recorded_graph->task_count > SUB_TASK_MAX_NUM ||
+            recorded_graph->graph_key != upload->graph_key ||
             !graph_execution_storage_layout(
-                definition->task_count, definition->tensor_arg_count, definition->scalar_arg_count,
-                definition->edge_count, &storage_layout
+                recorded_graph->task_count, recorded_graph->tensor_arg_count, recorded_graph->scalar_arg_count,
+                recorded_graph->edge_count, &storage_layout
             ) ||
-            storage_layout.total_bytes != definition->execution_storage_bytes ||
-            upload->outer_slot->to_payload().tensor_count != definition->boundary_tensor_count ||
-            upload->outer_slot->to_payload().scalar_count != definition->boundary_scalar_count) {
-            LOG_ERROR("host-orch: invalid Graph Definition for task");
+            storage_layout.total_bytes != recorded_graph->execution_storage_bytes ||
+            upload->outer_slot->to_payload().tensor_count != recorded_graph->boundary_tensor_count ||
+            upload->outer_slot->to_payload().scalar_count != recorded_graph->boundary_scalar_count) {
+            LOG_ERROR("host-orch: invalid recorded Graph for task");
             return false;
         }
         const uintptr_t outer_base =
             reinterpret_cast<uintptr_t>(upload->outer_slot->to_descriptor().packed_buffer_base);
         const uintptr_t outer_end = reinterpret_cast<uintptr_t>(upload->outer_slot->to_descriptor().packed_buffer_end);
-        if (outer_end < outer_base || definition->required_heap > UINTPTR_MAX - outer_base ||
+        if (outer_end < outer_base || recorded_graph->required_heap > UINTPTR_MAX - outer_base ||
             storage_layout.total_bytes > outer_end - outer_base ||
-            definition->required_heap > outer_end - outer_base - storage_layout.total_bytes) {
+            recorded_graph->required_heap > outer_end - outer_base - storage_layout.total_bytes) {
             LOG_ERROR("host-orch: Graph runtime storage does not fit its outer task heap");
             return false;
         }
-        const uintptr_t storage_addr = outer_base + definition->required_heap;
+        const uintptr_t storage_addr = outer_base + recorded_graph->required_heap;
         if (storage_addr % alignof(ChipTaskStorage) != 0) {
             LOG_ERROR("host-orch: Graph runtime storage address is misaligned");
             return false;
         }
-        PackedDefinition &packed_definition = object_it->second;
-        if (!packed_definition.populations_ready) {
-            const SubTaskDefinition *tasks = graph_definition_array<SubTaskDefinition>(
-                *definition, definition->off_sub_tasks, definition->task_count
+        PackedGraphImage &packed_graph = object_it->second;
+        if (!packed_graph.populations_ready) {
+            const GraphSubTask *tasks = graph_image_array<GraphSubTask>(
+                *recorded_graph, recorded_graph->off_sub_tasks, recorded_graph->task_count
             );
             if (tasks == nullptr) {
-                LOG_ERROR("host-orch: invalid Graph Definition sub-task array");
+                LOG_ERROR("host-orch: invalid recorded Graph sub-task array");
                 return false;
             }
-            for (int32_t i = 0; i < definition->task_count; ++i) {
+            for (int32_t i = 0; i < recorded_graph->task_count; ++i) {
                 // Sizing takes the kind materialize will give this task. add_task
                 // singles out GRAPH and routes everything else by shape, and a Graph
                 // body member is never the shell, so the shape decides. Derived here
                 // the same way the device derives it, so the two cannot drift.
                 const LaneMask mask(tasks[i].active_mask);
-                packed_definition.ready_queue_populations.add_task(
+                packed_graph.ready_queue_populations.add_task(
                     mask, TaskAttrs(tasks[i].task_attrs), mask.is_empty() ? TaskKind::DUMMY : TaskKind::KERNEL
                 );
             }
-            packed_definition.populations_ready = true;
+            packed_graph.populations_ready = true;
         }
-        ready_queue_populations->add(packed_definition.ready_queue_populations);
-        // The Definition is named by its position in this run's section, not by an
+        ready_queue_populations->add(packed_graph.ready_queue_populations);
+        // The Graph is named by its position in this run's section, not by an
         // address: the bytes reach the device as the tail of each AICPU thread's
         // own launch arguments, so no address in them is shared. graph_context
         // stays null until the device installs this task's execution.
-        upload->outer_slot->to_descriptor().graph_definition_offset =
+        upload->outer_slot->to_descriptor().graph_image_offset =
             static_cast<uint32_t>(object_it->second.object_offset + sizeof(GraphImageHeader));
         upload->outer_slot->graph_context = nullptr;
     }
@@ -761,7 +761,7 @@ int32_t commit_host_plan(Runtime *runtime, const HostApi *api, HostPreparePlan &
     always_assert(
         reinterpret_cast<uint64_t>(gm_heap) < HEAP_VIRTUAL_BASE && "device memory reaches into the virtual heap window"
     );
-    // The alignment bind_graph_definitions checked on the virtual base — a Graph
+    // The alignment bind_recorded_graphs checked on the virtual base — a Graph
     // task's runtime storage must land on alignof(ChipTaskStorage) — carries to
     // the real base only while the two are congruent: both are aligned to
     // kDefaultBaseAlign, and that covers the storage's own requirement.
@@ -889,26 +889,26 @@ int32_t run_host_orchestration(
         return PTO_RUNTIME_ERR_INTERNAL;
     }
 
-    // The recorders build their Definition objects straight into the retained
+    // The recorders build their Graph objects straight into the retained
     // staging block, so it is claimed before orchestration starts and at whatever
     // capacity the previous bind left behind — the run's real total is not known
     // until every recording has ended. What does not fit is built in its own
     // buffer and copied by the upload, which then grows the block, so the arena
     // reaches a run's high-water mark within one bind of needing it.
-    GraphImageArena definition_arena{};
-    definition_arena.object_prefix_bytes = sizeof(GraphImageHeader);
-    definition_arena.object_align = GRAPH_DEFINITION_OBJECT_ALIGN;
+    GraphImageArena graph_image_arena{};
+    graph_image_arena.object_prefix_bytes = sizeof(GraphImageHeader);
+    graph_image_arena.object_align = GRAPH_IMAGE_OBJECT_ALIGN;
     {
         void *staging = nullptr;
         size_t staging_bytes = 0;
-        api->get_graph_definition_staging(&staging, &staging_bytes);
-        if (staging != nullptr && reinterpret_cast<uintptr_t>(staging) % definition_arena.object_align == 0) {
-            definition_arena.base = static_cast<std::byte *>(staging);
-            definition_arena.capacity = staging_bytes;
+        api->get_graph_staging(&staging, &staging_bytes);
+        if (staging != nullptr && reinterpret_cast<uintptr_t>(staging) % graph_image_arena.object_align == 0) {
+            graph_image_arena.base = static_cast<std::byte *>(staging);
+            graph_image_arena.capacity = staging_bytes;
         }
     }
 
-    GraphHostStatePtr graph_state = make_graph_host_state(definition_arena);
+    GraphHostStatePtr graph_state = make_graph_host_state(graph_image_arena);
     if (!graph_state) {
         LOG_ERROR("host-orch: failed to allocate Graph host state");
         return PTO_RUNTIME_ERR_INTERNAL;
@@ -1006,7 +1006,7 @@ int32_t run_host_orchestration(
     }
 
     const int32_t total_tasks = orchestrator.task_allocator.active_count();
-    // The heap attributes describe the finished plan. The span ends before Graph Definition binding.
+    // The heap attributes describe the finished plan. The span ends before recorded Graph binding.
     const BindPhaseMark orch_done = bind_phase_begin();
 
     // total_tasks sizes the bounded per-segment H2D copies below; a value outside
@@ -1019,10 +1019,10 @@ int32_t run_host_orchestration(
     // Submission already classified each slot while its fields were hot.
     ReadyQueuePopulations ready_queue_populations = orchestrator.ready_queue_populations;
 
-    // Bind Graph tasks to retained Definition addresses. The slot holds the
+    // Bind Graph tasks to retained Graph addresses. The slot holds the
     // prepared source until synchronous publication consumes it.
-    DefinitionUploads definition_uploads{};
-    if (!bind_graph_definitions(runtime, api, *graph_state, &definition_uploads, &ready_queue_populations)) {
+    GraphImageUploads graph_uploads{};
+    if (!bind_recorded_graphs(runtime, api, *graph_state, &graph_uploads, &ready_queue_populations)) {
         return PTO_RUNTIME_ERR_INTERNAL;
     }
 

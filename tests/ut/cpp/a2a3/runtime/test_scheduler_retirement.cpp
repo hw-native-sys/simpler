@@ -492,7 +492,7 @@ TEST_P(HbgWakeStop, FailedFirstWaiterLeavesSecondWaiterUnrouted) {
     GraphExecution graph{};
     int32_t offsets[] = {0, 0, 1, 2};
     graph.fanin_offsets = offsets;
-    graph.definition_offset = GRAPH_DEFINITION_OBJECT_ALIGN;
+    graph.graph_image_offset = GRAPH_IMAGE_OBJECT_ALIGN;
     graph.task_storage = tasks.data();
     graph.task_states = states.data();
     graph.task_count = 3;
@@ -616,13 +616,13 @@ TEST_P(HbgMailboxStop, BlockedFinExitsWhenAnotherSchedulerStopsTheRun) {
 INSTANTIATE_TEST_SUITE_P(FullMailbox, HbgMailboxStop, testing::Values(MSG_KIND_CONDITION, MSG_KIND_TASK_NORMAL_DONE));
 
 TEST_F(HbgDispatchFailure, GraphBodyReadyOverflowStopsBeforeDispatchingQueuedTask) {
-    auto definition = make_test_definition(42, 0, 1, TestRoot::ORDINARY, TestEdDefect::NONE, TestBoundary::NONE);
-    TestDefinitionObject image(definition);
+    auto recorded_image = make_test_graph_image(42, 0, 1, TestRoot::ORDINARY, TestEdDefect::NONE, TestBoundary::NONE);
+    TestGraphImageObject image(recorded_image);
     const auto view = image.view();
     runtime->publish_graph_section(
         GraphSectionSource::HostSnapshot, reinterpret_cast<uint64_t>(view.section), view.bytes
     );
-    OuterHeap heap(definition);
+    OuterHeap heap(recorded_image);
     ChipTaskStorage graph{};
     std::atomic<ChipTaskState> state{};
     attach_tasks(1);
@@ -634,7 +634,7 @@ TEST_F(HbgDispatchFailure, GraphBodyReadyOverflowStopsBeforeDispatchingQueuedTas
     graph.payload.bind_regions(nullptr, &boundary_scalar, nullptr);
     graph.slot.task_kind = TaskKind::GRAPH;
     graph.task.task_id = TaskId::make_global(0);
-    graph.task.graph_definition_offset = image.image_offset();
+    graph.task.graph_image_offset = image.image_offset();
     graph.task.packed_buffer_base = heap.base();
     graph.task.packed_buffer_end = heap.end();
     header.tasks.reset_task_state(0);
@@ -907,9 +907,9 @@ TEST_F(SchedulerRetirement, GraphShellFailureStopsSchedulersAndPublishesHeaderEr
     context->bind_runtime(&rt_context);
     context->on_graph_attached(&rt_context, 0, 3);
     // Each graph has independent execution storage; M rejects the first shell.
-    auto definition = make_test_definition(42, 0, 0, TestRoot::ORDINARY, TestEdDefect::NONE, TestBoundary::NONE);
-    TestDefinitionObject image(definition);
-    std::array<OuterHeap, 3> heaps{OuterHeap(definition), OuterHeap(definition), OuterHeap(definition)};
+    auto recorded_image = make_test_graph_image(42, 0, 0, TestRoot::ORDINARY, TestEdDefect::NONE, TestBoundary::NONE);
+    TestGraphImageObject image(recorded_image);
+    std::array<OuterHeap, 3> heaps{OuterHeap(recorded_image), OuterHeap(recorded_image), OuterHeap(recorded_image)};
     std::array<ChipTaskStorage, 3> graphs{};
     std::array<std::atomic<ChipTaskState>, 3> states{};
     header.tasks.total_tasks = 3;
@@ -921,7 +921,7 @@ TEST_F(SchedulerRetirement, GraphShellFailureStopsSchedulersAndPublishesHeaderEr
         auto &graph = graphs[i];
         graph.slot.task_kind = TaskKind::GRAPH;
         graph.task.task_id = TaskId::make_global(i);
-        graph.task.graph_definition_offset = image.image_offset();
+        graph.task.graph_image_offset = image.image_offset();
         graph.task.packed_buffer_base = heaps[i].base();
         graph.task.packed_buffer_end = heaps[i].end();
         header.tasks.reset_task_state(i);

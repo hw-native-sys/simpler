@@ -309,7 +309,7 @@ def _native_links(bars, link):
                 "full native identity and recorded completion observer",
             )
         handoff = unique(events, "record_handoff")
-        recorder = [e for e in events if e["args"].get("phase") in {"record_sub_task", "build_definition"}]
+        recorder = [e for e in events if e["args"].get("phase") in {"record_sub_task", "build_graph_image"}]
         if handoff is not None and recorder and len({e["tid"] for e in recorder}) == 1:
             link(
                 handoff,
@@ -317,10 +317,10 @@ def _native_links(bars, link):
                 "recorder handoff",
                 "single recorded handoff and active recorder in this native invocation",
             )
-        definition = unique(events, "build_definition")
+        built_image = unique(events, "build_graph_image")
         wait = unique(events, "recording_wait")
-        if definition is not None and wait is not None and definition["ts"] + definition["dur"] <= wait["ts"]:
-            link(definition, wait, "recorder join", "single definition completion before recorded recorder wait")
+        if built_image is not None and wait is not None and built_image["ts"] + built_image["dur"] <= wait["ts"]:
+            link(built_image, wait, "recorder join", "Graph image built before the recorder wait")
 
 
 def _flow_events(bars, links):

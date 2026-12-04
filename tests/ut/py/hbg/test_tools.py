@@ -23,7 +23,7 @@ def test_display_names_the_space_it_decodes():
     """Each id space gets its own label shape.
 
     A SUB_TASK label has to carry the parent too: the low field is only an index
-    within one body, so two modular tasks replaying one Definition hold the same low
+    within one body, so two modular tasks replaying one Graph hold the same low
     field for their respective first sub-task.
     """
     assert hbg.display(_global(12)) == "t12"

@@ -109,8 +109,8 @@ struct HostApiOps {
     int (*acquire_retained_temp)(
         void *runner_ctx, uint32_t pipeline_slot, size_t bytes, void **addr_out, size_t *size_out
     );
-    // Runner-owned Graph Definition storage: one device block per pipeline slot
-    // holding every Definition object of a run end to end, plus the host block
+    // Runner-owned recorded Graph storage: one device block per pipeline slot
+    // holding every Graph object of a run end to end, plus the host block
     // the caller assembles them in before the single H2D that ships them.
     // `staging_out` receives the host block, `device_out` the device one; the
     // caller owns the layout inside both and the offsets it hands to the device
@@ -118,7 +118,7 @@ struct HostApiOps {
     // capacity reuses it, a larger one replaces it, both are released at Worker
     // finalization. `alignment` must be a power of two and the returned base
     // carries it, so a recorder may build its objects straight into the block at
-    // the offsets it claims. Host memory only: a Definition's bytes reach the
+    // the offsets it claims. Host memory only: a Graph's bytes reach the
     // device inside the run's AICPU launch package, so nothing here allocates,
     // uploads or frees device storage. Growth preserves the bytes already in
     // the block, because the recorders' objects are already in its prefix by
@@ -128,13 +128,13 @@ struct HostApiOps {
     int (*acquire_graph_staging)(
         void *runner_ctx, uint32_t pipeline_slot, size_t bytes, size_t alignment, void **staging_out
     );
-    // Take this run's packed Definition section into whatever carrier this
+    // Take this run's packed Graph section into whatever carrier this
     // platform delivers it by, and report which one that is. Onboard it is the
     // AICPU launch package RTS copies with the launch, and `base_out` is 0
     // because that section's address is each reading thread's own; in simulation
     // it is a run-owned host snapshot whose address `base_out` returns. No
     // device allocation, upload or free is involved on either, and no runtime
-    // keeps a device copy of a Definition. Returns 0 on success; a length the
+    // keeps a device copy of a Graph. Returns 0 on success; a length the
     // carrier cannot represent is refused here, before any submission.
     int (*publish_graph_section)(
         void *runner_ctx, uint32_t pipeline_slot, const void *bytes, size_t length, uint32_t *source_out,
@@ -142,10 +142,10 @@ struct HostApiOps {
     );
     // The retained host staging block as it stands, without allocating or growing:
     // {nullptr, 0} until a run has acquired one. A bind reads it before
-    // orchestration so its recorders can build their Definition objects straight
+    // orchestration so its recorders can build their Graph objects straight
     // into it — the run's total is not known until every recording has ended, so
     // the capacity on offer is whatever the previous bind left behind.
-    void (*get_graph_definition_staging)(void *runner_ctx, uint32_t pipeline_slot, void **addr, size_t *size);
+    void (*get_graph_staging)(void *runner_ctx, uint32_t pipeline_slot, void **addr, size_t *size);
     // The bind builds scheduler state at host_out for publication to device_out.
     // Both bases satisfy alignment and cover bytes. Onboard retains slot-local
     // host staging and selects shared device scratch for serialized execution,
@@ -429,13 +429,13 @@ public:
         if (ops_->publish_graph_section == nullptr) return -1;
         return ops_->publish_graph_section(runner_ctx_, pipeline_slot_, bytes, length, source_out, base_out);
     }
-    void get_graph_definition_staging(void **addr, size_t *size) const {
-        if (ops_->get_graph_definition_staging == nullptr) {
+    void get_graph_staging(void **addr, size_t *size) const {
+        if (ops_->get_graph_staging == nullptr) {
             if (addr != nullptr) *addr = nullptr;
             if (size != nullptr) *size = 0;
             return;
         }
-        ops_->get_graph_definition_staging(runner_ctx_, pipeline_slot_, addr, size);
+        ops_->get_graph_staging(runner_ctx_, pipeline_slot_, addr, size);
     }
     int acquire_scheduler_state_storage(size_t bytes, size_t alignment, void **device_out, void **host_out) const {
         if (ops_->acquire_scheduler_state_storage == nullptr) {

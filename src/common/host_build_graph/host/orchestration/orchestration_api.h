@@ -113,11 +113,11 @@ static inline void rt_graph_commit();
 // An ordinary submission depends on nothing a recording produces. The outer
 // Graph shell entered the task sequence and registered its TensorMap producers
 // at graph_begin, so fanin against it is already correct; the recording only
-// builds the Definition image, and the deferred heap block a shell still needs is
+// builds the Graph image, and the deferred heap block a shell still needs is
 // an independent bump allocation that orchestration completion reserves. So none
 // of the three wrappers below joins the recorders — a barrier here stalls the
 // submitting thread for the rest of every recording in flight, which on the
-// four-Definition DeepSeek-V4 decode was a third of the orchestration window.
+// four-Graph DeepSeek-V4 decode was a third of the orchestration window.
 static inline TaskOutputTensors alloc_tensors(const CoreTaskArgs &args) {
     OrchContext *ctx = current_orch_context();
     if (ctx->ops->is_fatal(ctx)) {
@@ -243,13 +243,13 @@ static inline void rt_graph_abort(void *recording_handle) {
     if (ctx->ops->graph_abort != nullptr) ctx->ops->graph_abort(ctx, recording_handle);
 }
 
-// Finish the recording pass and publish its Definition. The calling thread
+// Finish the recording pass and publish its Graph. The calling thread
 // finalizes the already-submitted outer Graph shells in rt_graph_commit.
 //
 // No is_fatal() short-circuit: a prepared recording has to leave RECORDING even when
 // the run has already failed, or graph_commit's drain never completes. graph_end
 // retires the entry it bound on every path that has one — published, unsupported,
-// key-mismatched, or fatal — so `false` here means "no Definition", never "the entry
+// key-mismatched, or fatal — so `false` here means "no Graph", never "the entry
 // is still yours to retire". That is why no caller pairs this with an abort.
 //
 // The null-op guard is defensive only: hbg's ops table always carries graph_end
@@ -488,7 +488,7 @@ static inline GraphSubmitResult rt_submit_graph_impl(
     // the body quietly: the caller declared a Graph and gets told why it is not one.
     //
     // Invocation predecessors order the outer shell and do not participate in
-    // the Definition's boundary shape or Config key. graph_begin consumes them
+    // the Graph's boundary shape or Config key. graph_begin consumes them
     // before the caller's borrowed dependency storage can go out of scope.
     if (!rt_graph_args_cacheable(args)) {
         rt_report_fatal(
@@ -685,9 +685,9 @@ static inline GraphSubmitResult rt_submit_graph(
 
 // Release what this .so holds for the bind that just ended. The host calls it once per bind,
 // after the orchestration entry returns, so anything retained here covers the same window as
-// the host's Definition cache -- which is a local of run_host_orchestration and dies with it.
+// the host's Graph cache -- which is a local of run_host_orchestration and dies with it.
 //
-// The bind-local Config keys share the lifetime of the host Definition cache.
+// The bind-local Config keys share the lifetime of the host Graph cache.
 // Callable Config identities, when used, stay alive with this library.
 //
 // `used` because this is an inline definition nothing inside the .so calls: the host reaches

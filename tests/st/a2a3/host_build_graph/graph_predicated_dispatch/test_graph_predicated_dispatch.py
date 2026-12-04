@@ -11,7 +11,7 @@
 
 One fixed Graph body holds three predicated tasks, one per operand source
 (boundary tensor, Graph-internal tensor, view of a boundary tensor). The body is
-invoked four times: invocation 0 records the Definition, the rest replay it as
+invoked four times: invocation 0 records the Graph, the rest replay it as
 outer Graph tasks.
 
 Each invocation supplies its own gate buffer and its own gate scalar:

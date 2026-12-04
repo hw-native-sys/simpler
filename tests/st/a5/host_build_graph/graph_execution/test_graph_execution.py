@@ -7,7 +7,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""Graph Execution replays dynamic tensor and scalar bindings across config-keyed definitions."""
+"""Graph Execution replays dynamic tensor and scalar bindings across config-keyed Graphs."""
 
 import pytest
 import torch
@@ -109,7 +109,7 @@ def test_failed_graph_bind_keeps_orchestration_trace(
     workload = TestGraphExecutionHostBuildGraphA5()
     spec = workload.CALLABLE
     # Only Graph children use the multiply kernel. Its missing registration
-    # leaves orchestration intact and rejects the Definition during bind.
+    # leaves orchestration intact and rejects the Graph during bind.
     invalid = {**spec, "incores": [kernel for kernel in spec["incores"] if kernel["func_id"] != 2]}
     callable_obj = compile_chip_callable_spec(
         invalid, st_platform, "host_build_graph", (__name__, "unregistered_graph_child", st_platform)

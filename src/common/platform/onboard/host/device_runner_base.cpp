@@ -430,7 +430,7 @@ DeviceRunnerBase::RunResourceStaging DeviceRunnerBase::build_run_resources(size_
         RunResourceSlots<std::shared_ptr<PreparedRunResources::TemporaryStorage>>::build(granted);
     for (auto &storage : staged.temporary_storage)
         storage = std::make_shared<PreparedRunResources::TemporaryStorage>();
-    staged.graph_definition_staging = RunResourceSlots<RetainedGraphStaging>::build(granted);
+    staged.graph_staging = RunResourceSlots<RetainedGraphStaging>::build(granted);
     staged.scheduler_state_storage = RunResourceSlots<SchedulerBindStorage>::build(granted);
     staged.orchestration_scratch = RunResourceSlots<std::shared_ptr<void>>::build(granted);
     staged.prepare_plans = RunResourceSlots<std::shared_ptr<void>>::build(granted);
@@ -473,7 +473,7 @@ void DeviceRunnerBase::commit_run_resources(size_t granted, RunResourceStaging &
     native_run_reservations_.commit(std::move(staged.native_run_reservations));
     active_native_runs_.commit(std::move(staged.active_native_runs));
     temporary_storage_.commit(std::move(staged.temporary_storage));
-    graph_definition_staging_.commit(std::move(staged.graph_definition_staging));
+    graph_staging_.commit(std::move(staged.graph_staging));
     scheduler_state_storage_.commit(std::move(staged.scheduler_state_storage));
     orchestration_scratch_.commit(std::move(staged.orchestration_scratch));
     prepare_plans_.commit(std::move(staged.prepare_plans));
@@ -1008,7 +1008,7 @@ int DeviceRunnerBase::abort_run_plan(uint32_t pipeline_slot, std::uint64_t run_e
         // The slot's saved host plan is grow-only storage the next occupant
         // reuses, so it is not freed here; what must not survive is the claim
         // that it describes a usable run.
-        invalidate_graph_definition_staging(pipeline_slot);
+        invalidate_graph_staging(pipeline_slot);
     }
     auto_admission_.end_plan(pipeline_slot);
     return 0;
@@ -1345,15 +1345,14 @@ int DeviceRunnerBase::acquire_graph_staging(
 ) {
     if (staging_out == nullptr) return -1;
     *staging_out = nullptr;
-    if (pipeline_slot >= graph_definition_staging_.size() || bytes == 0 || alignment == 0 ||
-        (alignment & (alignment - 1)) != 0) {
+    if (pipeline_slot >= graph_staging_.size() || bytes == 0 || alignment == 0 || (alignment & (alignment - 1)) != 0) {
         return -1;
     }
     // A byte vector's storage is aligned for every type with fundamental
-    // alignment, which is what a Definition section asks for
-    // (GRAPH_DEFINITION_OBJECT_ALIGN); a request past that has no home here.
+    // alignment, which is what a Graph section asks for
+    // (GRAPH_IMAGE_OBJECT_ALIGN); a request past that has no home here.
     if (alignment > alignof(std::max_align_t)) return -1;
-    std::vector<std::byte> &staging = graph_definition_staging_[pipeline_slot].bytes;
+    std::vector<std::byte> &staging = graph_staging_[pipeline_slot].bytes;
     // Grow-only and content-preserving: the recorders have already built their
     // objects into this block's prefix at the offsets they claimed, and this
     // call is where the bind extends it to cover the ones it has to copy in.
@@ -1463,11 +1462,11 @@ int DeviceRunnerBase::publish_graph_section(
     return 0;
 }
 
-void DeviceRunnerBase::get_graph_definition_staging(uint32_t pipeline_slot, void **addr, size_t *size) {
+void DeviceRunnerBase::get_graph_staging(uint32_t pipeline_slot, void **addr, size_t *size) {
     if (addr != nullptr) *addr = nullptr;
     if (size != nullptr) *size = 0;
-    if (pipeline_slot >= graph_definition_staging_.size()) return;
-    std::vector<std::byte> &staging = graph_definition_staging_[pipeline_slot].bytes;
+    if (pipeline_slot >= graph_staging_.size()) return;
+    std::vector<std::byte> &staging = graph_staging_[pipeline_slot].bytes;
     if (staging.empty()) return;
     if (addr != nullptr) *addr = staging.data();
     if (size != nullptr) *size = staging.size();
@@ -1601,8 +1600,8 @@ void DeviceRunnerBase::release_sm_mirrors() {
     }
 }
 
-void DeviceRunnerBase::release_graph_definition_staging() {
-    for (RetainedGraphStaging &staging : graph_definition_staging_) {
+void DeviceRunnerBase::release_graph_staging() {
+    for (RetainedGraphStaging &staging : graph_staging_) {
         staging.bytes.clear();
         staging.bytes.shrink_to_fit();
     }
@@ -3724,7 +3723,7 @@ int DeviceRunnerBase::finalize_common_impl(bool abandon_device_resources) {
     // invalidated device allocations, not these pages.
     release_sm_mirrors();
     release_run_image_stagings();
-    release_graph_definition_staging();
+    release_graph_staging();
 
     // Host observations retire independently of the retained device targets.
     // Their backing is released with submission storage below.
@@ -6389,12 +6388,12 @@ bool DeviceRunnerBase::native_run_is_live(std::uint64_t run_epoch) const {
     return false;
 }
 
-void DeviceRunnerBase::invalidate_graph_definition_staging(uint32_t pipeline_slot) {
-    if (pipeline_slot >= graph_definition_staging_.size()) return;
+void DeviceRunnerBase::invalidate_graph_staging(uint32_t pipeline_slot) {
+    if (pipeline_slot >= graph_staging_.size()) return;
     // The bytes stay: the block is grow-only storage the slot's next occupant
     // reuses, and a bind writes every object it ships. What is withdrawn is the
     // claim that they describe a run ready to continue.
-    graph_definition_staging_[pipeline_slot].bytes.clear();
+    graph_staging_[pipeline_slot].bytes.clear();
 }
 
 bool DeviceRunnerBase::native_run_owned_by(const void *owner) const {

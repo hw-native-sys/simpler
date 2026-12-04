@@ -67,11 +67,11 @@ inline uint64_t config_hash(const Fields &...fields) {
  * A Graph's construction parameters: the values its body reads as fixed data, as opposed to
  * the boundary scalars it forwards per invocation.
  *
- * A Config decides which Definition a submission reaches. Its hash selects a registry
+ * A Config decides which Graph a submission reaches. Its hash selects a registry
  * bucket; the Graph identity, Config type, and operator== select an entry within it.
  * Configs equal under operator== must return the same hash.
  * Each distinct identity receives a unique key for the host cache, so a hash collision
- * records another Definition rather than replaying the wrong one or rejecting the run.
+ * records another Graph rather than replaying the wrong one or rejecting the run.
  *
  * A Config derives from ConfigBase and declares two ordinary member functions:
  *
@@ -152,7 +152,7 @@ using GraphConfigRegistry = std::unordered_multimap<uint64_t, RetainedGraphConfi
 
 // Digest buckets may contain different Graph ids, Config types, or Config values.
 // Entries are only inserted during a bind and cleared together after recorder jobs
-// finish, matching the lifetime of the host Definition cache.
+// finish, matching the lifetime of the host Graph cache.
 inline GraphConfigRegistry &config_registry() {
     static GraphConfigRegistry registry;
     return registry;
@@ -191,7 +191,7 @@ intern_graph_config(GraphConfigRegistry &registry, uint64_t digest, uint64_t gra
     return id;
 }
 
-// The Definition key is a bind-local ordinal. When requested, also return an
+// The Graph key is a bind-local ordinal. When requested, also return an
 // independently interned identity in the Callable's library.
 template <typename ConfigT>
 [[nodiscard]] inline uint64_t retain_config(uint64_t graph_id, const ConfigT &config, uint64_t *config_id = nullptr) {

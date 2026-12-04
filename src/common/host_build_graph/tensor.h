@@ -65,7 +65,7 @@ namespace simpler::hbg {
  * Layout: cache line 1 holds hot-path fields (buffer, owner_task_id,
  * start_offset, version, ndims, dtype, flags, shapes); cache line 2 holds
  * stride + cached extent_elem. The fields themselves live in TensorData, which is
- * the same set packed to 96 bytes for the Definition image; Tensor adds only the
+ * the same set packed to 96 bytes for the Graph image; Tensor adds only the
  * alignment that puts the hot set in one line.
  *
  * Construction:

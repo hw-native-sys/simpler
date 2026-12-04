@@ -95,7 +95,7 @@ def _metadata(pid, tid, label, order):
 
 
 def _thread_role(phases, name):
-    if name == "hbg-recorder" or phases & {"record_sub_task", "build_definition"}:
+    if name == "hbg-recorder" or phases & {"record_sub_task", "build_graph_image"}:
         return "Graph recorder"
     if "host_orch" in phases:
         return "HBG bind / orchestration"
@@ -146,7 +146,7 @@ def host_orch_events(passes, origin_ns):
                 ]
                 if len(enclosing) == 1:
                     graph_key = enclosing[0]["detail"]
-            if record["phase"] == "build_definition" and record.get("submit_index") is not None:
+            if record["phase"] == "build_graph_image" and record.get("submit_index") is not None:
                 origins = [r for r in submits if r.get("submit_index") == record["submit_index"]]
                 if len(origins) == 1:
                     enclosing = [

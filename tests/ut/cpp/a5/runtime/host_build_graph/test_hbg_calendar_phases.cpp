@@ -1476,6 +1476,19 @@ TEST(CalendarPhases, ReportsInvalidWorkerTopology) {
     EXPECT_STREQ(result.reason, "invalid worker topology");
 }
 
+TEST(CalendarPhases, PredicatedGraphChildRequiresOneBlockOnOneLane) {
+    HostGraphTemplate body;
+    const int32_t offsets[] = {0, 0};
+    const BodyTaskShape single{1, false, true, 1, 1};
+    EXPECT_EQ(build_graph_template(&single, 1, offsets, nullptr, 0, 6, &body).status, TemplateStatus::OK);
+    const BodyTaskShape cooperative[] = {{3, false, true, 1, 2}, {1, false, true, 2, 2}};
+    for (const auto &shape : cooperative) {
+        const auto result = build_graph_template(&shape, 1, offsets, nullptr, 0, 6, &body);
+        EXPECT_EQ(result.status, TemplateStatus::UNSUPPORTED);
+        EXPECT_EQ(result.body_index, 0);
+    }
+}
+
 TEST(CalendarPhases, RejectsInconsistentGraphsAndPreservesThePreviousResult) {
     HostGraphTemplate body;
     const BodyTaskShape shapes[] = {{1, false, false, 1, 1}};
@@ -1507,15 +1520,15 @@ TEST(CalendarPhases, RejectsInconsistentGraphsAndPreservesThePreviousResult) {
 }
 
 TEST(CalendarPhases, GraphPrefetchMatchesMaterializedArgumentAddresses) {
-    const auto definition = make_test_definition(0x1234, 0x1000);
-    const TestDefinitionObject object(definition);
+    const auto recorded_graph = make_test_graph_image(0x1234, 0x1000);
+    const TestGraphImageObject object(recorded_graph);
     const auto view = object.view();
     GraphImageValue decoded{};
-    ASSERT_TRUE(graph_definition_decode_framed(view, object.image_offset(), &decoded));
+    ASSERT_TRUE(graph_image_decode_framed(view, object.image_offset(), &decoded));
     HostGraphTemplate graph;
     ASSERT_EQ(read_graph_template(view, decoded, 3, &graph).status, TemplateStatus::OK);
 
-    OuterHeap heap(definition, 0, GraphArgumentStorage::KERNEL_ARGUMENTS);
+    OuterHeap heap(recorded_graph, 0, GraphArgumentStorage::KERNEL_ARGUMENTS);
     auto *execution = heap.initialize_execution(object, 0x2000, 17);
     ASSERT_NE(execution, nullptr);
     ASSERT_EQ(

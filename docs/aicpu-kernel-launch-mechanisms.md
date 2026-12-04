@@ -195,7 +195,7 @@ entry. Both paths independently check the delivered descriptor's counts and
 argument bounds. This does not introduce any additional launch section or
 change the callable signature used for Program IO binding. The existing run epoch in the
 platform header identifies the invocation, without an additional invocation
-header or binding. HBG's Graph Definition and execution image ranges are
+header or binding. HBG's recorded Graph image and execution image ranges are
 packet-relative fields of its descriptor. The execution image length includes
 its header, snapshot and reference table.
 
@@ -227,7 +227,7 @@ control address. The RTS entry has no independent allocation-length or pointer
 provenance information.
 
 The TMR entry tail carries tensor descriptors and scalar values, not tensor
-storage. HBG Graph Definitions keep their per-reader launch-envelope view.
+storage. Each HBG reader uses its own launch-envelope view of the Graph images.
 In onboard HBG Program and Kernel modes, the packed initial execution image is
 a separate section of the same packet. The native AICPU entry checks the
 section bounds before restoration. A3 restores the mutable prefix to the working

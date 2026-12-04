@@ -26,14 +26,14 @@
 
 struct ChipTaskSlotState;
 
-inline constexpr size_t GRAPH_MAX_DEFINITIONS = 16;
+inline constexpr size_t MAX_RECORDED_GRAPHS_PER_RUN = 16;
 
-// The host block a run builds its Definition objects into. An object is
+// The host block a run builds its Graph objects into. An object is
 // [prefix][image]: the upload owner declares how much room it fills ahead of
 // every image and the alignment every object base carries, so a recorder writes
 // only the image and never needs to know what the prefix holds. Objects are
 // packed from the base by a bump cursor and padded to `object_align`. The
-// platform retains the block across binds, so a run whose Definitions fit
+// platform retains the block across binds, so a run whose Graphs fit
 // `capacity` acquires no host memory for them at all.
 struct GraphImageArena {
     std::byte *base{nullptr};
@@ -42,7 +42,7 @@ struct GraphImageArena {
     size_t object_align{1};
 };
 
-// A Definition the arena had no room for. It carries its own image and the
+// A Graph the arena had no room for. It carries its own image and the
 // upload copies it into the object it assigns, which is what makes a bind
 // correct — never merely slower — when it outgrows the retained capacity.
 inline constexpr size_t GRAPH_NO_OBJECT_OFFSET = static_cast<size_t>(-1);
@@ -53,8 +53,8 @@ struct GraphHostUpload {
     std::optional<simpler::hbg::GraphCalendarHint> calendar_hint;
 };
 
-// The run's distinct Definition images (already deduplicated by the host-side
-// Definition cache), for upload as shared device objects ahead of submissions.
+// The run's distinct Graph images (already deduplicated by the host-side
+// Graph cache), for upload as shared device objects ahead of submissions.
 // `object_offset` locates the object in the arena rather than naming its address,
 // so the arena may be reallocated — preserving its content — between publication
 // and upload. It is GRAPH_NO_OBJECT_OFFSET exactly when `spill` is set, which is
@@ -75,7 +75,7 @@ struct GraphPendingUpload {
 
 enum class GraphRecordingStatus : uint8_t { RECORDING = 0, READY = 1, FAILED = 2 };
 
-// One Definition being recorded. Entries are keyed by Graph key and held by
+// One Graph being recorded. Entries are keyed by Graph key and held by
 // unique_ptr, so a rehash of the owning map never moves one: the recording
 // thread is handed this address at graph_begin and dereferences it without
 // taking recording_mutex.
@@ -99,7 +99,7 @@ struct GraphInflightRecording {
     void set_status(GraphRecordingStatus next) { recording_status.store(next, std::memory_order_release); }
 };
 
-// One published Definition image. It lives in the run's arena at `object_offset`
+// One published Graph image. It lives in the run's arena at `object_offset`
 // — an offset, not an address, so the arena can be reallocated between
 // publication and upload — unless the arena had no room, in which case `spill`
 // holds the image and `object_offset` is GRAPH_NO_OBJECT_OFFSET.
@@ -108,7 +108,7 @@ struct GraphCacheRecord {
     size_t object_offset{GRAPH_NO_OBJECT_OFFSET};
     size_t bytes{0};
     std::vector<std::byte> spill;
-    // The boundary this Definition was recorded against, reduced to what a later
+    // The boundary this Graph was recorded against, reduced to what a later
     // invocation is checked against. Never reaches the device: materialize takes the
     // boundary from the outer task's own payload, which carries that invocation's
     // arguments.
@@ -122,19 +122,19 @@ struct GraphCacheRecord {
 
 struct GraphHostState {
     bool separate_execution_storage{false};
-    bool (*execution_storage_bytes)(const Graph &, uint64_t *) = [](const Graph &definition, uint64_t *bytes) {
-        *bytes = definition.execution_storage_bytes;
+    bool (*execution_storage_bytes)(const Graph &, uint64_t *) = [](const Graph &recorded_graph, uint64_t *bytes) {
+        *bytes = recorded_graph.execution_storage_bytes;
         return *bytes != 0;
     };
 
     // Synchronous callers lease independent scratch; retired entries return it here.
-    std::array<std::unique_ptr<GraphRecording>, GRAPH_MAX_DEFINITIONS> fallback_scratch_cache;
+    std::array<std::unique_ptr<GraphRecording>, MAX_RECORDED_GRAPHS_PER_RUN> fallback_scratch_cache;
     explicit GraphHostState(const GraphImageArena &arena) :
         arena(arena) {}
 
-    // Definitions are keyed by graph_key in this run's cache. Separate runs own
+    // Graphs are keyed by graph_key in this run's cache. Separate runs own
     // independent caches, so orchestration callable identity is not part of the key.
-    std::unordered_map<uint64_t, GraphCacheRecord> definitions;
+    std::unordered_map<uint64_t, GraphCacheRecord> graphs;
     // Recordings in flight, at most one per Graph key. Several record at once,
     // each on its own thread; graph_commit drains and finalizes all of them.
     std::unordered_map<uint64_t, std::unique_ptr<GraphInflightRecording>> inflight;
@@ -177,10 +177,10 @@ struct GraphHostState {
 
     // Distinct admitted keys, including unpublished recordings. Published
     // entries remain in inflight until graph_commit drains their owners.
-    size_t claimed_definitions() const {
-        size_t claimed = definitions.size();
+    size_t claimed_graph_count() const {
+        size_t claimed = graphs.size();
         for (const auto &entry : inflight) {
-            if (definitions.find(entry.first) == definitions.end()) ++claimed;
+            if (graphs.find(entry.first) == graphs.end()) ++claimed;
         }
         return claimed;
     }
@@ -202,11 +202,11 @@ GraphHostStatePtr make_graph_host_state(const GraphImageArena &arena);
 
 // Where a published record's image is: in the arena at its object offset, or in
 // the buffer it spilled to.
-const Graph *graph_record_definition(const GraphHostState &state, const GraphCacheRecord &record);
+const Graph *graph_from_cache_record(const GraphHostState &state, const GraphCacheRecord &record);
 
 size_t graph_host_upload_count(const GraphHostState &state);
 // Arena bytes this run has claimed: the prefix its objects occupy, and so the
 // length of the region an upload must ship for the objects built in place.
 size_t graph_host_arena_used(const GraphHostState &state);
 std::optional<GraphHostUpload> graph_host_upload(GraphHostState &state, size_t index);
-std::vector<GraphHostImage> graph_host_definitions(GraphHostState &state);
+std::vector<GraphHostImage> graph_host_images(GraphHostState &state);

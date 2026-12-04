@@ -37,11 +37,11 @@ TEST_F(LaunchEntryArgs, AnAbsentLaunchRouteIsNotAnInvalidCount) {
     EXPECT_EQ(prepare(), 0) << "nothing here fails a prepare";
 }
 
-TEST_F(LaunchEntryArgs, RuntimeDescriptorPrecedesGraphDefinitionInTheSamePackage) {
-    std::array<unsigned char, 128> definition{};
-    definition.fill(0x3b);
-    runtime.publish_graph_section(GraphSectionSource::LaunchEnvelope, 0, definition.size());
-    ASSERT_EQ(stage_graph_section(slot, definition.data(), definition.size()), 0);
+TEST_F(LaunchEntryArgs, RuntimeDescriptorPrecedesGraphImageInTheSamePackage) {
+    std::array<unsigned char, 128> graph_image{};
+    graph_image.fill(0x3b);
+    runtime.publish_graph_section(GraphSectionSource::LaunchEnvelope, 0, graph_image.size());
+    ASSERT_EQ(stage_graph_section(slot, graph_image.data(), graph_image.size()), 0);
     ASSERT_EQ(helper.prepare_runtime_args(runtime, allocator, slot), 0);
     ASSERT_EQ(helper.publish_runtime_args(this, rts.sink), 0);
     auto copied = copy_launch();
@@ -53,14 +53,14 @@ TEST_F(LaunchEntryArgs, RuntimeDescriptorPrecedesGraphDefinitionInTheSamePackage
     EXPECT_EQ(view.execution_image(), nullptr);
     const auto *desc = &local->dev;
     EXPECT_EQ(desc->graph_section_base, 0U);
-    EXPECT_EQ(desc->graph_section_bytes, definition.size());
+    EXPECT_EQ(desc->graph_section_bytes, graph_image.size());
     EXPECT_EQ(desc->graph_section_source, static_cast<uint32_t>(GraphSectionSource::LaunchEnvelope));
-    EXPECT_EQ(std::memcmp(bytes + desc->graph_section_offset, definition.data(), definition.size()), 0);
+    EXPECT_EQ(std::memcmp(bytes + desc->graph_section_offset, graph_image.data(), graph_image.size()), 0);
     EXPECT_EQ(header.runtime_section.descriptor_offset, LAUNCH_ENVELOPE_HEADER_BYTES);
     EXPECT_EQ(desc->graph_section_offset, runtime_launch_payload_offset(header.runtime_descriptor_bytes));
     EXPECT_EQ(desc->shared_state_addr, reinterpret_cast<uint64_t>(slot.shared_state));
     EXPECT_EQ(rts.copies, 0);
-    definition.fill(0);
+    graph_image.fill(0);
     EXPECT_EQ(bytes[desc->graph_section_offset], 0x3b);
 }
 
@@ -108,7 +108,7 @@ TEST_F(LaunchEntryArgs, KernelExecutionImageTravelsInRtsStorageAndRestoresTheWor
     }
 }
 
-TEST_F(LaunchEntryArgs, ProgramDeliversDescriptorAndExecutionImageAlongsideGraphDefinition) {
+TEST_F(LaunchEntryArgs, ProgramDeliversDescriptorAndExecutionImageAlongsideGraphImage) {
     const std::array<unsigned char, 64> initial{0xfe, 0x11};
     alignas(64) std::array<unsigned char, initial.size()> working{};
     uint64_t tensor_address = 0;
@@ -117,9 +117,9 @@ TEST_F(LaunchEntryArgs, ProgramDeliversDescriptorAndExecutionImageAlongsideGraph
     ASSERT_EQ(slot.staged_launch_metadata.prepare(&image, 1, true), 0);
     ref.image_offset = 0;
     working.fill(0x55);
-    const std::array<unsigned char, 32> definition{0x42};
-    runtime.publish_graph_section(GraphSectionSource::LaunchEnvelope, 0, definition.size());
-    ASSERT_EQ(stage_graph_section(slot, definition.data(), definition.size()), 0);
+    const std::array<unsigned char, 32> graph_image{0x42};
+    runtime.publish_graph_section(GraphSectionSource::LaunchEnvelope, 0, graph_image.size());
+    ASSERT_EQ(stage_graph_section(slot, graph_image.data(), graph_image.size()), 0);
     ASSERT_EQ(run_once(), 0);
     EXPECT_EQ(slot.runtime_upload_source, nullptr);
     EXPECT_EQ(rts.copies, 0);
@@ -129,11 +129,11 @@ TEST_F(LaunchEntryArgs, ProgramDeliversDescriptorAndExecutionImageAlongsideGraph
     ASSERT_NE(view.bind(*static_cast<const KernelArgs *>(package.data())), nullptr);
     ASSERT_NE(view.execution_image(), nullptr);
     ASSERT_EQ(header.runtime_descriptor_bytes, RUNTIME_LAUNCH_DESCRIPTOR_BYTES);
-    ASSERT_EQ(view.entry_args().graph_bytes, definition.size());
+    ASSERT_EQ(view.entry_args().graph_bytes, graph_image.size());
     EXPECT_EQ(
         std::memcmp(
-            static_cast<const unsigned char *>(package.data()) + view.entry_args().graph_offset, definition.data(),
-            definition.size()
+            static_cast<const unsigned char *>(package.data()) + view.entry_args().graph_offset, graph_image.data(),
+            graph_image.size()
         ),
         0
     );
@@ -203,9 +203,9 @@ TEST_F(LaunchEntryArgs, HbgPacketRejectsOverlappingAndTruncatedSectionsBeforeRep
 }
 
 TEST_F(LaunchEntryArgs, GraphLengthMismatchRefusesPublication) {
-    std::array<unsigned char, 32> definition{};
-    runtime.publish_graph_section(GraphSectionSource::LaunchEnvelope, 0, definition.size());
-    ASSERT_EQ(stage_graph_section(slot, definition.data(), definition.size() / 2), 0);
+    std::array<unsigned char, 32> graph_image{};
+    runtime.publish_graph_section(GraphSectionSource::LaunchEnvelope, 0, graph_image.size());
+    ASSERT_EQ(stage_graph_section(slot, graph_image.data(), graph_image.size() / 2), 0);
     ASSERT_EQ(prepare(), 0);
     EXPECT_NE(publish(), 0);
     EXPECT_FALSE(helper.runtime_args_published());
@@ -327,11 +327,11 @@ TEST_F(LaunchEntryArgs, FinalPacketRetainsTheCompactedImageWithoutRelocation) {
             HbgImageReference ref{reinterpret_cast<uint64_t>(working.data() + 8), 32};
             const HostMetadataRegion region{working.data(), source, 64, true, 16, &ref, 1};
             ASSERT_EQ(slot.staged_launch_metadata.prepare(&region, 1, true, nullptr, owner), 0);
-            std::array<unsigned char, 32> definition{};
-            definition.fill(0x3b);
+            std::array<unsigned char, 32> graph_image{};
+            graph_image.fill(0x3b);
             if (graph_bytes != 0) {
                 runtime.publish_graph_section(GraphSectionSource::LaunchEnvelope, 0, graph_bytes);
-                ASSERT_EQ(stage_graph_section(slot, definition.data(), graph_bytes), 0);
+                ASSERT_EQ(stage_graph_section(slot, graph_image.data(), graph_bytes), 0);
             } else runtime.publish_graph_section(GraphSectionSource::None, 0, 0);
             ASSERT_EQ(run_once(), 0);
             if (mismatch) EXPECT_NE(helper.launch_payload(), base);
@@ -352,7 +352,7 @@ TEST_F(LaunchEntryArgs, FinalPacketRetainsTheCompactedImageWithoutRelocation) {
                 EXPECT_EQ(
                     std::memcmp(
                         static_cast<const std::byte *>(package.data()) + descriptor->graph_section_offset,
-                        definition.data(), graph_bytes
+                        graph_image.data(), graph_bytes
                     ),
                     0
                 );

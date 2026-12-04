@@ -50,7 +50,7 @@ class TestGraphNativeTopology(SceneTestCase):
             ("fanin_1023", 1024, 1, 1, ["a5sim"]),
             ("dummy_chain", 1024, 2, 1, ["a5sim", "a5"]),
             ("dummy_only", 1024, 3, 1, ["a5sim"]),
-            ("shared_definition", 33, 0, 3, []),
+            ("shared_graph", 33, 0, 3, []),
         )
     ]
 

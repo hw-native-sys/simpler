@@ -194,15 +194,15 @@ constexpr int PLATFORM_PROF_ORCH_BUFFERS_PER_THREAD = 8;
  * here would allocate 4 MB to hold 11 KB.
  *
  * A bind has one producer per thread that records: the submitting thread plus one
- * per concurrently-recorded Graph Definition. Each claims whole buffers and fills
+ * per concurrently recorded Graph. Each claims whole buffers and fills
  * them alone, so `PLATFORM_HOST_PHASE_BUFFERS` must exceed the producer count or
  * a producer is denied a buffer and its records are dropped. The recorder pool
- * caps itself at GRAPH_MAX_DEFINITIONS (16) threads, so 17 producers is the
+ * caps itself at MAX_RECORDED_GRAPHS_PER_RUN (16) threads, so 17 producers is the
  * ceiling; the buffer count is above that so a producer whose first buffer fills
  * can chain another.
  *
  * Per-buffer capacity is what a producer holds before chaining, not what a bind
- * needs: the widest observed single producer is a 1-Definition workload's lone
+ * needs: the widest observed single producer is a 1-Graph workload's lone
  * recorder at ~1900 records, which chains four 512-record buffers.
  */
 constexpr int PLATFORM_HOST_PHASE_RECORDS_PER_BUFFER = 512;

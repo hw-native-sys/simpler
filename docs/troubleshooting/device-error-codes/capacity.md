@@ -67,11 +67,11 @@ capacities ran out:
   sub-task outputs.
 - **The compact argument pools.** A boundary draws more tensor or scalar pool entries
   than the single task slot it occupies is worth. Reduce its parameter count.
-- **The owned heap request.** The bytes one Definition owns exceed `INT32_MAX`. Split
+- **The owned heap request.** The bytes one Graph owns exceed `INT32_MAX`. Split
   the body.
-- **The Definition cache.** The per-worker `GRAPH_MAX_DEFINITIONS` limit was reached.
+- **The Graph cache.** This run reached `MAX_RECORDED_GRAPHS_PER_RUN`.
   Published and unpublished recordings reserve distinct keys; a key present in both
-  tables reserves one entry. Submit fewer distinct Definitions, or raise the constant.
+  tables reserves one entry. Submit fewer distinct Graphs, or raise the constant.
 
 The runtime's own `error hint:` line already names the knob for the code it
 latched; this table is for when you have `scope_stats` output and want to read the

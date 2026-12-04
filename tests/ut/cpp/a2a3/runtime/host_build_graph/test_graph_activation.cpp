@@ -145,10 +145,10 @@ TEST_F(GraphActivationTest, CompleteTaskAcceptsCompletionBeforeMaterialized) {
         task[0].slot.total_required_subtasks = 1;
 
         GraphExecution exec{};
-        // Any nonzero offset stands for "bound to a Definition": this path reads
+        // Any nonzero offset stands for "bound to a Graph": this path reads
         // the value only to separate a localized execution from a zeroed one, and
         // decodes nothing from the section.
-        exec.definition_offset = static_cast<uint32_t>(GRAPH_DEFINITION_OBJECT_ALIGN);
+        exec.graph_image_offset = static_cast<uint32_t>(GRAPH_IMAGE_OBJECT_ALIGN);
         exec.task_storage = task.get();
         exec.task_states = states.get();
         exec.task_count = 1;
@@ -176,7 +176,7 @@ TEST_F(GraphActivationTest, CompleteTaskTakesTheOrdinaryPathForTheOuterGraphTask
     // the body's task-index bound and fail there instead of retiring as a task of
     // the run.
     GraphExecution execution{};
-    execution.definition_offset = static_cast<uint32_t>(GRAPH_DEFINITION_OBJECT_ALIGN);
+    execution.graph_image_offset = static_cast<uint32_t>(GRAPH_IMAGE_OBJECT_ALIGN);
     graph_execution_set_phase(execution, GraphExecutionPhase::MATERIALIZED);
     // A whole storage entry, not a bare slot state: a slot reaches its descriptor by
     // ChipTaskStorage's layout, so one on its own would resolve outside itself.
@@ -290,10 +290,10 @@ TEST_F(GraphRootRoutingTest, ConcurrentFinalPublicationAndReadinessRouteEveryRoo
 }
 
 TEST_F(GraphActivationTest, ShellReadinessCannotRouteUnpreparedTasks) {
-    const auto definition = make_test_definition(0x1234, 0x1000);
-    const TestDefinitionObject object(definition);
+    const auto recorded_image = make_test_graph_image(0x1234, 0x1000);
+    const TestGraphImageObject object(recorded_image);
     for (bool early_ready : {false, true}) {
-        OuterHeap heap(definition, 0xAA);
+        OuterHeap heap(recorded_image, 0xAA);
         auto *execution = heap.initialize_execution(object, 0x2000, 17, true);
         ASSERT_NE(execution, nullptr);
         auto &outer = *execution->outer_slot;

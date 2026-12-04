@@ -1348,7 +1348,7 @@ struct SchedulerState {
         SharedMemoryTaskHeader &tasks = *task_view.tasks;
         // The two cohorts differ in where the row lives and where the states do,
         // and in nothing else: a GLOBAL candidate scans its payload's inline
-        // fanin against the task header, a SUB_TASK one scans its Definition's
+        // fanin against the task header, a SUB_TASK one scans its Graph's
         // CSR row against its execution. Both rows are sorted by producer index
         // for a candidate, so the cursor means the same thing either way.
         GraphExecution *execution = sub_task_execution_of(c);
@@ -1505,7 +1505,7 @@ struct SchedulerState {
     // What the tail names depends on the row. A row holds the consumer's
     // deduplicated operand order, which is a declaration order and carries no
     // relation to producer depth. Only an early-dispatch candidate's row is
-    // sorted by producer index (graph_fill_definition), and a producer is
+    // sorted by producer index (graph_pack_image), and a producer is
     // emitted before its consumers, so there the tail is the deepest producer
     // and the bet is exact. On an unsorted row the tail is the last-declared
     // operand and the scan is a heuristic, no worse-founded than picking the
@@ -1665,7 +1665,7 @@ struct SchedulerState {
     }
 #endif
 
-    // `image` is the calling thread's own view of this run's Definition section;
+    // `image` is the calling thread's own view of this run's Graph section;
     // it is passed down rather than held here, because a view names the launch
     // arguments of one thread and this context is shared by all of them.
     GraphMaterializeResult prepare_graph_task(
@@ -1763,7 +1763,7 @@ struct SchedulerState {
         // execution, and the shell case has already returned.
         GraphExecution *execution =
             static_cast<GraphExecution *>(slot_state.graph_context.load(std::memory_order_acquire));
-        if (execution->definition_offset == 0 || execution->task_storage == nullptr) {
+        if (execution->graph_image_offset == 0 || execution->task_storage == nullptr) {
             outcome.error_code = SIMPLER_ERROR_INVALID_ARGS;
             return outcome;
         }

@@ -959,7 +959,7 @@ _BIND_PHASE_NAMES = frozenset(
 # set accepts neither. An unknown phase name is silently attributed to host_main
 # rather than rejected, so a log from either era draws its recorder work on the
 # main lane -- re-capture rather than read an old log through this tool.
-_RECORD_WORKER_PHASE_NAMES = frozenset({"record_sub_task", "build_definition"})
+_RECORD_WORKER_PHASE_NAMES = frozenset({"record_sub_task", "build_graph_image"})
 
 
 def host_record_spans(spans, passes):

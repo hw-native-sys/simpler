@@ -939,7 +939,7 @@ TaskOutputTensors OrchestratorState::alloc_tensors(const CoreTaskArgs &args) {
     // A Graph body may allocate. The allocation records as a kernel-less sub-task
     // — the same shape submit_dummy_task records — and replay reserves the
     // intermediate heap for every sub-task anyway, so the outputs land at
-    // addresses the replayed Definition derives for itself.
+    // addresses the replayed Graph derives for itself.
     //
     // An allocation is transparent to early-dispatch qualification inside a body
     // exactly as it is at top level: its output is ready at creation, so it must

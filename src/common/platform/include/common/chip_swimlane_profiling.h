@@ -799,7 +799,7 @@ inline bool host_phase_kind_is_device_upload(HostPhaseKind kind) { return kind =
  * column in the breakdown; the rest print their count and total alone.
  */
 inline bool host_phase_kind_detail_is_quantity(HostPhaseKind kind) {
-    return kind == HostPhaseKind::OrchBuildDefinition || kind == HostPhaseKind::OrchRecordingWait;
+    return kind == HostPhaseKind::OrchBuildGraphImage || kind == HostPhaseKind::OrchRecordingWait;
 }
 
 inline const char *host_phase_kind_name(HostPhaseKind kind) {
@@ -834,8 +834,8 @@ inline const char *host_phase_kind_name(HostPhaseKind kind) {
         return "record_sub_task";
     case HostPhaseKind::OrchGraphSubmit:
         return "graph_submit";
-    case HostPhaseKind::OrchBuildDefinition:
-        return "build_definition";
+    case HostPhaseKind::OrchBuildGraphImage:
+        return "build_graph_image";
     case HostPhaseKind::OrchGraphBegin:
         return "graph_begin";
     case HostPhaseKind::OrchRecordingWait:

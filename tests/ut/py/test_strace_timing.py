@@ -1005,7 +1005,7 @@ def test_host_record_spans_keep_legacy_recording_on_main_lane():
             "inv": 5,
             "records": [
                 {"phase": "record_sub_task", "start_ns": 1_000, "end_ns": 1_080, "detail": 4},
-                {"phase": "build_definition", "start_ns": 1_100, "end_ns": 1_180, "detail": 4},
+                {"phase": "build_graph_image", "start_ns": 1_100, "end_ns": 1_180, "detail": 4},
                 {"phase": "graph_submit", "start_ns": 1_200, "end_ns": 1_250, "detail": 77},
             ],
         }

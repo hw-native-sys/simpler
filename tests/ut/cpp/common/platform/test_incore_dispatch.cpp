@@ -53,7 +53,10 @@ TEST(IncoreDispatch, InitializesEachCallableForItsPhysicalCore) {
         for (int dispatch = 0; dispatch < 2; ++dispatch) {
             payload.args[0] = -1;
 #ifdef TEST_CALENDAR_DISPATCH
-            ASSERT_TRUE(percounter_run_task(cfg, call, nullptr, 0, nullptr, nullptr, false, true, [] {}));
+            ASSERT_TRUE(percounter_run_task(
+                cfg, call, nullptr, 0, nullptr, nullptr, /*timing_enabled=*/false, /*inputs_ordered=*/true,
+                /*observe_cache=*/false, [] {}
+            ));
 #else
             execute_task(&payload, lane == 0 ? CoreType::AIC : CoreType::AIV);
 #endif

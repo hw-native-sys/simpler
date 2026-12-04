@@ -592,9 +592,9 @@ public:
     void get_retained_temp_buffer(uint32_t pipeline_slot, void **addr, std::size_t *size);
     void set_retained_temp_buffer(uint32_t pipeline_slot, void *addr, std::size_t size);
     int acquire_graph_staging(uint32_t pipeline_slot, std::size_t bytes, std::size_t alignment, void **staging_out);
-    void get_graph_definition_staging(uint32_t pipeline_slot, void **addr, std::size_t *size);
+    void get_graph_staging(uint32_t pipeline_slot, void **addr, std::size_t *size);
     /**
-     * Take this run's packed Definition section into the slot's launch package.
+     * Take this run's packed Graph section into the slot's launch package.
      *
      * The bytes are copied into the package the AICPU launch carries, and the
      * run's `KernelArgs` is stamped with the section's offset, length and
@@ -2395,7 +2395,7 @@ protected:
     /** Whether any run holding the native execution claim is this epoch. */
     bool native_run_is_live(std::uint64_t run_epoch) const;
     /** Withdraw a slot's saved graph plan without freeing its storage. */
-    void invalidate_graph_definition_staging(uint32_t pipeline_slot);
+    void invalidate_graph_staging(uint32_t pipeline_slot);
 
     /**
      * Configure STARS op execution timeout (once per DeviceRunner lifetime).
@@ -2945,7 +2945,7 @@ protected:
     int finalize_common();
     int recover_failed_close(int rc);
 
-    void release_graph_definition_staging();
+    void release_graph_staging();
 
     // After retired generations have drained, release the current shared block.
     int release_scheduler_state_storage();
@@ -3245,17 +3245,17 @@ protected:
     RunResourceSlots<std::shared_ptr<PreparedRunResources::TemporaryStorage>> temporary_storage_;
     std::vector<std::shared_ptr<PreparedRunResources::TemporaryStorage>> retired_temporary_storage_;
     int detach_retained_temporary(uint32_t slot);
-    // One pipeline slot's Graph Definition staging: host bytes the recorders
+    // One pipeline slot's recorded Graph staging: host bytes the recorders
     // build their objects into and the bind packs into the run's AICPU launch
     // package. Grow-only and content-preserving, because a bind knows the run's
     // total only after every recording has already written its own object into
     // the prefix. No device member: the packed bytes reach the device inside the
-    // launch arguments RTS copies, so this slot owns no device Definition block
+    // launch arguments RTS copies, so this slot owns no device Graph block
     // to grow, publish or release.
     struct RetainedGraphStaging {
         std::vector<std::byte> bytes;
     };
-    RunResourceSlots<RetainedGraphStaging> graph_definition_staging_;
+    RunResourceSlots<RetainedGraphStaging> graph_staging_;
     struct SchedulerBindStorage {
         AlignedImageStorage host;
         // Holds the chosen generation across bind until the prepared run takes it.
@@ -3356,7 +3356,7 @@ protected:
         RunResourceSlots<NativeRunReservation>::Storage native_run_reservations;
         RunResourceSlots<NativeRunClaim>::Storage active_native_runs;
         RunResourceSlots<std::shared_ptr<PreparedRunResources::TemporaryStorage>>::Storage temporary_storage;
-        RunResourceSlots<RetainedGraphStaging>::Storage graph_definition_staging;
+        RunResourceSlots<RetainedGraphStaging>::Storage graph_staging;
         RunResourceSlots<SchedulerBindStorage>::Storage scheduler_state_storage;
         RunResourceSlots<std::shared_ptr<void>>::Storage orchestration_scratch;
         RunResourceSlots<std::shared_ptr<void>>::Storage prepare_plans;

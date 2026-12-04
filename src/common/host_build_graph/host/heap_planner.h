@@ -63,7 +63,7 @@ bool append_heap_buffers(
 HeapBuffer *find_heap_buffer(std::vector<HeapBuffer> &buffers, uint64_t addr);
 const HeapBuffer *find_heap_buffer(const std::vector<HeapBuffer> &buffers, uint64_t addr);
 
-// Pack Graph Definition internal buffers using exact DAG completion order without
+// Pack recorded Graph internal buffers using exact DAG completion order without
 // adding any dependencies. Respects early-dispatch verdicts carried in ed_flags.
 // Keep the original live buffer offsets when placement exhausts its check budget
 // or would grow the heap.

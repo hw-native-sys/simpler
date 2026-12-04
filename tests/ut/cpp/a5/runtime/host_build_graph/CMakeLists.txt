@@ -42,9 +42,6 @@ a5_hbg_case(test_hbg_calendar_phases.cpp NO_OBJS LINK a5_ut_support TIMEOUT 20
     SOURCES ${SIMPLER_SRC}/common/host_build_graph/device/graph_execution.cpp
     INCLUDES ${A5_HBG_DIR})
 
-a5_hbg_case(test_hbg_graph_validation.cpp
-    SOURCES ${A5_HBG_DIR}/host/graph_validation.cpp)
-
 a5_hbg_case(test_hbg_scheduler_contracts.cpp
     INCLUDES ${A5_HBG_DIR}/aicpu)
 

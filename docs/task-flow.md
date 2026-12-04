@@ -365,7 +365,7 @@ retry policy; invalid requests, bookkeeping failures and a degraded ledger fail
 without waiting for a consumer.
 
 For host-built graphs, the slot owns the completed host plan while parked:
-its task-image sources, Definition publication, tensor leases and captured
+its task-image sources, Graph image publication, tensor leases and captured
 dependency graph survive destruction of each preparation attempt. Full-arena
 runtimes also retain their host arena; A5 HBG retains the compact task image
 and resident scheduler plan without a common arena header. A retry references the

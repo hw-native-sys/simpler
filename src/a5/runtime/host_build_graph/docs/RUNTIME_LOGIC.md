@@ -3,8 +3,8 @@
 ## Bind and execute
 
 1. The worker registers the callable and loads its host orchestration library.
-2. Bind runs orchestration, resolves task dependencies and validates recorded
-   Graphs. The Host assigns the task blocks to physical lanes and packs
+2. Bind runs orchestration and resolves task dependencies. The Host reads each
+   recorded Graph through its bounded image view and binds the registered kernels. The Host assigns the task blocks to physical lanes and packs
    calendar ranges, kernel bindings and dependency targets. The graph image
    preserves each top-level task's identity and keeps its argument pools.
 3. Bind leases SoC SRAM slots and publishes the image and its bootstrap
@@ -29,7 +29,7 @@ capacity, completion and defer details.
 
 | Storage | Run data |
 | ------- | -------- |
-| GM | Graph definitions, compact task and argument image, per-lane calendar and binding tables, Graph prefix watermarks, deferred registrations, sampled timing and diagnostic buffers |
+| GM | Graph images, compact task and argument image, per-lane calendar and binding tables, Graph prefix watermarks, deferred registrations, sampled timing and diagnostic buffers |
 | SSBUF | Per-cluster rendezvous, current block context and the lane's defer marker |
 | SoC SRAM | DONE, START and range counters, including sticky defer bits |
 | SPR | Core launch and acknowledged exit |

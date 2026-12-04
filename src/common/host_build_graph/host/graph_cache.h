@@ -46,7 +46,7 @@ struct GraphScopeResult {
     TaskId task_id{TaskId::invalid()};
     // The recording this call opened, non-null exactly when `recording` is set.
     // The recording thread hands it back to graph_prepare so binding needs no
-    // lookup: several Definitions record at once, and finding one by key would
+    // lookup: several Graphs record at once, and finding one by key would
     // mean traversing the in-flight map under its mutex on a path whose whole
     // purpose is to not contend with the submitting thread.
     void *recording_handle{nullptr};
@@ -101,9 +101,9 @@ constexpr uint64_t graph_const_hash_impl(const char *s, uint64_t h) {
 // Compile-time FNV-1a of a name, for the rt_submit_graph overload that takes an
 // explicit identity instead of deriving one from the Graph function's address.
 //
-// The Definition cache belongs to one orchestration run and uses graph_key directly.
+// The Graph cache belongs to one orchestration run and uses graph_key directly.
 // The explicit form drops the Graph function pointer from that identity, so two
-// distinct Graph functions given one key share a single recorded Definition.
+// distinct Graph functions given one key share a single recorded Graph.
 //
 // That is the same sentence as its hazard, and the hazard is silent. Two functions
 // that are not the same Graph, given one key within one orchestration callable,
@@ -120,7 +120,7 @@ constexpr uint64_t GRAPH_KEY(const char *s) { return graph_const_hash_impl(s, 14
 //
 // A boundary of no tensors is one of them — the shape a Config-driven Graph has, where the body
 // reaches its buffers through handles its Config carries. Admitting it here is only half of that:
-// `graph_layout_definition` decides whether the recording may be published, and it carries the
+// `graph_layout_image` decides whether the recording may be published, and it carries the
 // same absence of a lower bound. The two have to agree, because a boundary admitted here and
 // refused there records a whole body and then fails at `graph_end` instead of at the submission
 // that named it.

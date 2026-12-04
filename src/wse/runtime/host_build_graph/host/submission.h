@@ -28,7 +28,7 @@ struct WseKernelLaunch {
 };
 struct WseLaunchRecords {
     std::unordered_map<uint32_t, WseKernelLaunch> ordinary;
-    std::unordered_map<uint64_t, std::unordered_map<uint32_t, WseKernelLaunch>> definitions;
+    std::unordered_map<uint64_t, std::unordered_map<uint32_t, WseKernelLaunch>> graphs;
 };
 struct WseLaunchState {
     explicit WseLaunchState(const std::vector<wse::GlobalMemoryWindow> &windows) :

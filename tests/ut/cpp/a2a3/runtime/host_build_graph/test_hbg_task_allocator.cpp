@@ -244,8 +244,8 @@ TEST_F(HbgTaskAllocatorTest, LatchedFatalShortCircuitsAlloc) {
 // Deferred heap reservation
 // =============================================================================
 
-// An outer Graph shell is submitted before its Definition exists, so its heap
-// block is carved afterwards. Nothing is reclaimed during a run, so a block
+// An outer Graph shell is submitted before its body finishes recording,
+// so its heap block is carved afterwards. Nothing is reclaimed during a run, so a block
 // handed out after later tasks already took theirs is still sound.
 TEST_F(HbgTaskAllocatorTest, ReserveDeferredHeapCarvesAfterLaterAllocations) {
     ASSERT_FALSE(allocator.alloc(0).failed());

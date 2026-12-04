@@ -244,7 +244,7 @@ __attribute__((visibility("default"))) void aicpu_orchestration_entry(const Chip
                 graph_args.add_inout(bf16_scratch);
                 graph_args.add_inout(fp32_scratch);
 
-                auto layer_definition = [](const GraphTaskArgs &args) {
+                auto layer_graph = [](const GraphTaskArgs &args) {
                     const simpler::hbg::Tensor &cur__rv_v7 = args.tensor(0).ref();
                     const simpler::hbg::Tensor &normed__rv_v5 = args.tensor(1).ref();
                     const simpler::hbg::Tensor &next_hidden = args.tensor(2).ref();
@@ -2064,7 +2064,7 @@ __attribute__((visibility("default"))) void aicpu_orchestration_entry(const Chip
                     params_t34.set_dependencies(params_t34_deps, params_t34_deps_count);
                     rt_submit_aiv_task(35, params_t34);
                 };
-                rt_submit_graph(+layer_definition, graph_args);
+                rt_submit_graph(+layer_graph, graph_args);
                 simpler::hbg::Tensor cur__ssa_v8 = next_hidden;
                 simpler::hbg::Tensor normed__ssa_v6 = next_normed;
                 cur__rv_v7 = cur__ssa_v8;

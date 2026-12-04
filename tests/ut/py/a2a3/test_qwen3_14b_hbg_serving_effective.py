@@ -208,16 +208,23 @@ def test_artifact_builder_normalizes_generated_tensor_type(tmp_path: Path) -> No
     assert source.read_text(encoding="utf-8") == "Tensor input; const Tensor& output = input;\n"
 
 
-def test_artifact_builder_counts_emitted_definition_tasks() -> None:
+def test_artifact_builder_counts_emitted_graph_tasks() -> None:
     source = """
-static void decode_layer_definition(const GraphTaskArgs& args) {
+static void decode_layer_graph(const GraphTaskArgs& args) {
   rt_submit_aiv_task(1, params);
   for (int64_t i = 0; i < 2; ++i) {
     rt_submit_aic_task(2, params);
   }
 }
 """
-    assert artifact_builder._definition_task_count(source) == 3
+    assert artifact_builder._graph_task_count(source) == 3
+
+
+def test_artifact_preflight_requests_rebuild_for_an_old_manifest(tmp_path: Path) -> None:
+    manifest = {"schema": "simpler-hbg-pure-artifact-v1", "runtime": "host_build_graph"}
+    (tmp_path / "hbg_artifact_manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+    with pytest.raises(ValueError, match="regenerate the artifact with build_hbg_artifact.py"):
+        artifact_builder.verify_hbg_artifact(tmp_path)
 
 
 @pytest.mark.parametrize("tamper", [None, "metadata", "cpp", "so", "bin"])
@@ -238,9 +245,9 @@ def test_artifact_preflight_checks_frozen_files(tmp_path: Path, tamper: str | No
     callable_spec = tmp_path / "callable_spec.json"
     callable_spec.write_text("{}", encoding="utf-8")
     manifest = {
-        "schema": "simpler-hbg-pure-artifact-v1",
+        "schema": "simpler-hbg-pure-artifact-v2",
         "runtime": "host_build_graph",
-        "graph_definition_task_count_per_layer": 277,
+        "graph_task_count_per_layer": 277,
         "distributed_meta_sha256": artifact_builder._sha256(paths["metadata"]),
         "callable_spec_sha256": artifact_builder._sha256(callable_spec),
         "orchestration_cpp_sha256": artifact_builder._sha256(paths["cpp"]),

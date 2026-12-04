@@ -176,7 +176,7 @@ TaskOutputTensors submit(OrchContext *ctx, int32_t kernel, const CoreTaskArgs &a
         const auto result = wse::submit_placed_task(&orch, kernel, args, dependencies);
         if (orch.is_fatal() || !result.task_id().is_valid() || (recording && recording->unsupported)) return result;
         std::lock_guard lock(state.launches_mutex);
-        auto &dest = recording ? state.launches.definitions[recording->graph_key] : state.launches.ordinary;
+        auto &dest = recording ? state.launches.graphs[recording->graph_key] : state.launches.ordinary;
         dest.emplace(result.task_id().local_id(), std::move(captured));
         return result;
     } catch (const std::exception &error) {

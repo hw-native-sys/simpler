@@ -598,7 +598,7 @@ field but render differently in Perfetto:
 | `early_dispatch` | outer | sched | blocks staged by speculative early-dispatch this pass |
 | `drain` | outer | sched | blocks staged by this thread's global sync-start drain pass |
 | `graph_localize` (Graph Init) | M initialization | sched | number of tasks in the Graph; covers shell initialization through topology validation |
-| `graph_prepare` | outer | sched | Graph Definition nodes expanded this pass |
+| `graph_prepare` | outer | sched | Recorded Graph sub-tasks materialized this pass |
 | `resolve` | inner (TMR) | TMR sched sub-lane | consumers visited after completion |
 | `resolution_intake` | P-thread outer (HBG) | HBG P sched lane | outer task slots examined in this intake pass |
 | `resolve_standalone` | P-thread outer (HBG); rendered as `resolve` | HBG P sched lane | completed SPSC slots |

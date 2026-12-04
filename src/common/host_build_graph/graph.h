@@ -21,14 +21,14 @@
 
 inline constexpr int32_t SUB_TASK_MAX_NUM = 1024;
 
-// Every type a Definition section holds is copied across the host-device boundary, so all
+// Every type a Graph section holds is copied across the host-device boundary, so all
 // of them are pointer-free, fixed-width and position-independent: a reference is an offset
 // from its owning header, never an address.
 //
 // A tensor travels as simpler::hbg::TensorData, the 96-byte base simpler::hbg::Tensor
 // derives from -- see its declaration for why the image cannot hold the aligned form.
 
-// Where one sub-task scalar slot takes its value from: the Definition's own
+// Where one sub-task scalar slot takes its value from: the Graph's own
 // scalars[] entry, or the boundary parameter named by boundary_index(). It is the wire
 // form of the two things recording knows about a slot -- whether it inherits, and which
 // parameter it inherits -- so inherited() is the same predicate as Arg::scalar_inherited.
@@ -67,7 +67,7 @@ private:
 };
 
 // Wire representation of a sub-task's dispatch predicate. The operand's absolute GM
-// address is not replay-invariant, so the Definition names the tensor the
+// address is not replay-invariant, so the Graph names the tensor the
 // operand element sits in plus its element offset within that tensor;
 // materialize rebinds the tensor for the execution and resolves the pair into
 // the address the scheduler reads at the dispatch point.
@@ -87,28 +87,28 @@ struct GraphPredicate {
 
 inline constexpr uint8_t GRAPH_SUBTASK_OBSERVE_CACHE = 1u;
 
-struct SubTaskDefinition {
+struct GraphSubTask {
     int32_t kernel_id[SUBTASK_SLOT_COUNT];
     LaneMask active_mask;
     uint8_t task_attrs;
     // Early-dispatch candidate, tracked-producer and terminal-frontier flags, decided once
     // per recorded shape rather than per execution: a body's structure is fixed by
-    // its Definition, so every execution of it qualifies the same tasks. Carries
-    // the same meaning as ChipTaskSlotState::ed_flags, against the Definition's
+    // its Graph, so every execution of it qualifies the same tasks. Carries
+    // the same meaning as ChipTaskSlotState::ed_flags, against the Graph's
     // fanin CSR instead of a payload fanin region.
     uint8_t ed_flags;
     uint8_t heap_flags;  // GRAPH_SUBTASK_OBSERVE_CACHE when this task touches reused Graph heap storage.
     int16_t logical_block_num;
     int16_t total_required_subtasks;
-    // One-based index into the Definition's predicate array; 0 means the task
-    // carries no dispatch predicate. Biased so that a zeroed SubTaskDefinition
+    // One-based index into the Graph's predicate array; 0 means the task
+    // carries no dispatch predicate. Biased so that a zeroed GraphSubTask
     // is a valid predicate-free task. Predicated tasks are rare, so the
     // predicates live in their own array rather than inline.
     uint16_t predicate_slot;
     int32_t tensor_count;
     int32_t scalar_count;
     int32_t total_output_size;
-    // Element indices into the Definition's argument pools, not byte offsets: each
+    // Element indices into the Graph's argument pools, not byte offsets: each
     // pairs with the count above it to form [offset, offset + count), so it carries
     // that count's type.
     int32_t tensor_offset;
@@ -116,17 +116,17 @@ struct SubTaskDefinition {
     ArgsDumpTaskMetadata dump_metadata;
 };
 
-inline constexpr uint64_t GRAPH_DEFINITION_OBJECT_MAGIC = 0x4752415048455844ULL;
+inline constexpr uint64_t GRAPH_IMAGE_OBJECT_MAGIC = 0x4752415048455844ULL;
 
-// Every Definition object is [GraphImageHeader][Definition image], aligned to
-// this and padded to a multiple of it. A Definition section is reached as an offset
+// Every Graph object is [GraphImageHeader][Graph image], aligned to
+// this and padded to a multiple of it. A Graph section is reached as an offset
 // from the image base, and the widest one may ask for max_align_t, so this is what
 // an image base has to carry; the header in front preserves it because its own size
 // is a multiple of it. Both the recorder that claims room for an object and the
 // upload that packs them share the value.
-inline constexpr size_t GRAPH_DEFINITION_OBJECT_ALIGN = alignof(std::max_align_t);
+inline constexpr size_t GRAPH_IMAGE_OBJECT_ALIGN = alignof(std::max_align_t);
 
-// Header prefixing each device-resident Definition object. The definition buffer
+// Header prefixing each device-resident Graph object. The buffer
 // uploaded by the host is [GraphImageHeader][Graph image], and these
 // three fields are the framing the device checks before it reads a section offset
 // out of the image: the object is one of ours, it is the size the upload recorded,
@@ -135,15 +135,15 @@ inline constexpr size_t GRAPH_DEFINITION_OBJECT_ALIGN = alignof(std::max_align_t
 // alignas, not a pad field: the image starts immediately behind the header and its
 // sections are offsets from that base, so the header's own size has to be a multiple
 // of the object alignment.
-struct alignas(GRAPH_DEFINITION_OBJECT_ALIGN) GraphImageHeader {
+struct alignas(GRAPH_IMAGE_OBJECT_ALIGN) GraphImageHeader {
     uint64_t magic;
     uint64_t graph_key;
-    uint32_t definition_bytes;
+    uint32_t graph_image_bytes;
 };
 
 static_assert(std::is_trivially_copyable_v<GraphImageHeader>);
 static_assert(std::is_standard_layout_v<GraphImageHeader>);
-static_assert(sizeof(GraphImageHeader) % GRAPH_DEFINITION_OBJECT_ALIGN == 0);
+static_assert(sizeof(GraphImageHeader) % GRAPH_IMAGE_OBJECT_ALIGN == 0);
 
 struct Graph {
     uint64_t graph_key;
@@ -193,7 +193,7 @@ struct Graph {
     //                   argument's origin
     //
     // Geometry, dtype and flags travel absolute, because graph_require_boundary_match pins
-    // those equal before a Definition may be reused.
+    // those equal before a Graph may be reused.
     //
     // So start_offset here does not mean what it means on the boundary tensors this is
     // matched against: there it is the caller's own origin, here an offset from it. A
@@ -211,14 +211,14 @@ struct Graph {
 static_assert(std::is_trivially_copyable_v<GraphScalarInheritance>);
 static_assert(std::is_standard_layout_v<GraphScalarInheritance>);
 static_assert(sizeof(GraphScalarInheritance) == 4, "the image's scalar section assumes this layout");
-static_assert(std::is_trivially_copyable_v<SubTaskDefinition>);
-static_assert(std::is_standard_layout_v<SubTaskDefinition>);
-// graph_fill_definition assigns this struct field by field, so its interior padding
+static_assert(std::is_trivially_copyable_v<GraphSubTask>);
+static_assert(std::is_standard_layout_v<GraphSubTask>);
+// graph_pack_image assigns this struct field by field, so its interior padding
 // is the one part of the sub-task section no writer reaches. Nothing reads it
 // either, but pinning the size makes a new field's padding cost visible in the diff
 // that adds it rather than silently.
-static_assert(sizeof(SubTaskDefinition) == 80, "a SubTaskDefinition field changed the wire layout");
-static_assert(offsetof(SubTaskDefinition, active_mask) == 12);
+static_assert(sizeof(GraphSubTask) == 80, "a GraphSubTask field changed the wire layout");
+static_assert(offsetof(GraphSubTask, active_mask) == 12);
 static_assert(std::is_trivially_copyable_v<GraphPredicate>);
 static_assert(std::is_standard_layout_v<GraphPredicate>);
 static_assert(std::is_trivially_copyable_v<Graph>);
@@ -231,25 +231,25 @@ static_assert(std::is_standard_layout_v<Graph>);
 // type that asked for more would make every one of those stores undefined, with
 // no diagnostic.
 static_assert(
-    alignof(SubTaskDefinition) <= alignof(std::max_align_t) &&
+    alignof(GraphSubTask) <= alignof(std::max_align_t) &&
         alignof(simpler::hbg::TensorData) <= alignof(std::max_align_t) &&
         alignof(GraphScalarInheritance) <= alignof(std::max_align_t) &&
         alignof(GraphPredicate) <= alignof(std::max_align_t),
-    "a Definition section type must not be over-aligned: its storage is a byte vector"
+    "a Graph section type must not be over-aligned: its storage is a byte vector"
 );
 
 // A section's length is the same int32 every counting field of the header carries.
 // A negative one is rejected outright rather than left to wrap through the size_t
 // comparison, so a corrupt header cannot widen a section by either route.
 template <typename T>
-inline const T *graph_definition_array(const Graph &definition, uint32_t offset, int32_t count) {
-    if (count < 0 || offset == 0 || offset > definition.total_bytes || offset % alignof(T) != 0) return nullptr;
-    const size_t remaining = static_cast<size_t>(definition.total_bytes - offset);
+inline const T *graph_image_array(const Graph &recorded_graph, uint32_t offset, int32_t count) {
+    if (count < 0 || offset == 0 || offset > recorded_graph.total_bytes || offset % alignof(T) != 0) return nullptr;
+    const size_t remaining = static_cast<size_t>(recorded_graph.total_bytes - offset);
     if (static_cast<size_t>(count) > remaining / sizeof(T)) return nullptr;
-    return reinterpret_cast<const T *>(reinterpret_cast<const uint8_t *>(&definition) + offset);
+    return reinterpret_cast<const T *>(reinterpret_cast<const uint8_t *>(&recorded_graph) + offset);
 }
 
 template <typename T>
-inline const T *graph_definition_ptr(const Graph &definition, uint32_t offset) {
-    return graph_definition_array<T>(definition, offset, 1);
+inline const T *graph_image_ptr(const Graph &recorded_graph, uint32_t offset) {
+    return graph_image_array<T>(recorded_graph, offset, 1);
 }

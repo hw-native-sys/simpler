@@ -37,9 +37,9 @@ protected:
     OrchestratorState orch{};
     GraphHostStatePtr graph_state;
     std::vector<char> gm_heap;
-    // Stands in for a bind's retained staging: the Definition objects are built
+    // Stands in for a bind's retained staging: the Graph objects are built
     // in here rather than in a buffer of their own.
-    std::vector<std::byte> definition_staging;
+    std::vector<std::byte> graph_staging;
 
     static constexpr size_t HEAP_BYTES = 64 * 1024;
     static constexpr size_t STAGING_BYTES = 256 * 1024;
@@ -52,12 +52,12 @@ protected:
         void *heap = reinterpret_cast<void *>((reinterpret_cast<uintptr_t>(gm_heap.data()) + 63) & ~uintptr_t{63});
         ASSERT_TRUE(orch.init(sm_handle->sm_base, heap, HEAP_BYTES, CHIP_DEFAULT_GRAPH_TASKS));
 
-        definition_staging.assign(STAGING_BYTES, std::byte{0});
+        graph_staging.assign(STAGING_BYTES, std::byte{0});
         GraphImageArena arena{};
-        arena.base = definition_staging.data();
-        arena.capacity = definition_staging.size();
+        arena.base = graph_staging.data();
+        arena.capacity = graph_staging.size();
         arena.object_prefix_bytes = sizeof(GraphImageHeader);
-        arena.object_align = GRAPH_DEFINITION_OBJECT_ALIGN;
+        arena.object_align = GRAPH_IMAGE_OBJECT_ALIGN;
         graph_state = make_graph_host_state(arena);
         ASSERT_NE(graph_state, nullptr);
         orch.graph_host_state = graph_state.get();
@@ -149,21 +149,21 @@ TEST_F(HbgSlotClaimTest, GraphOuterTaskClaimsAPoisonedSlot) {
     ASSERT_FALSE(orch.is_fatal());
     auto &tasks = sm_handle->header->tasks;
     tasks.total_tasks = 1;
-    const auto &record = graph_state->definitions.at(0x51ADC1A1);
-    const auto *definition = graph_record_definition(*graph_state, record);
-    ASSERT_NE(definition, nullptr);
+    const auto &record = graph_state->graphs.at(0x51ADC1A1);
+    const auto *recorded_graph = graph_from_cache_record(*graph_state, record);
+    ASSERT_NE(recorded_graph, nullptr);
     GraphImageHeader framing{};
-    framing.magic = GRAPH_DEFINITION_OBJECT_MAGIC;
-    framing.graph_key = definition->graph_key;
-    framing.definition_bytes = definition->total_bytes;
-    std::vector<std::byte> section(sizeof(framing) + definition->total_bytes);
+    framing.magic = GRAPH_IMAGE_OBJECT_MAGIC;
+    framing.graph_key = recorded_graph->graph_key;
+    framing.graph_image_bytes = recorded_graph->total_bytes;
+    std::vector<std::byte> section(sizeof(framing) + recorded_graph->total_bytes);
     std::memcpy(section.data(), &framing, sizeof(framing));
-    std::memcpy(section.data() + sizeof(framing), definition, definition->total_bytes);
-    outer.to_descriptor().graph_definition_offset = sizeof(framing);
+    std::memcpy(section.data() + sizeof(framing), recorded_graph, recorded_graph->total_bytes);
+    outer.to_descriptor().graph_image_offset = sizeof(framing);
     GraphImageView image{};
     image.section = section.data();
     image.bytes = static_cast<uint32_t>(section.size());
-    const auto definition_offset = outer.to_descriptor().graph_definition_offset;
+    const auto graph_image_offset = outer.to_descriptor().graph_image_offset;
     for (int round = 0; round < 3; ++round) {
         auto &header = *sm_handle->header;
         header.sched_error_bitmap.store(1U << round);
@@ -175,7 +175,7 @@ TEST_F(HbgSlotClaimTest, GraphOuterTaskClaimsAPoisonedSlot) {
         EXPECT_EQ(header.sched_error_thread.load(), -1);
         EXPECT_EQ(outer.graph_context, nullptr);
         EXPECT_EQ(outer.task_kind, TaskKind::GRAPH);
-        EXPECT_EQ(outer.to_descriptor().graph_definition_offset, definition_offset);
+        EXPECT_EQ(outer.to_descriptor().graph_image_offset, graph_image_offset);
         auto *execution = graph_execution_localize(outer, image);
         ASSERT_NE(execution, nullptr);
         int32_t materialized = 0;

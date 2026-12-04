@@ -47,7 +47,7 @@ bool graph_tensor_from_boundary(
 
 // Stand the recording's hazard map up on its own allocation. Failure is
 // reported to the caller, which abandons the recording rather than producing a
-// Definition with inferred edges missing.
+// Graph with inferred edges missing.
 bool graph_recording_init_tensor_map(GraphRecording &recording) {
     return recording.tensor_map.init(CHIP_TENSORMAP_NUM_BUCKETS, GRAPH_RECORD_TENSORMAP_POOL_SIZE, SUB_TASK_MAX_NUM);
 }
@@ -61,7 +61,7 @@ bool graph_recording_init_tensor_map(GraphRecording &recording) {
 // worker; whichever wakes takes the next job). So the assignment is not stable across
 // binds: a thread that recorded a narrow body first extends its slots and reallocates
 // every array the first time a wider one lands on it, on whatever bind that happens to
-// be. Measured on dsv4, whose eight Definitions differ in size, a warm bind still created
+// be. Measured on dsv4, whose eight Graphs differ in size, a warm bind still created
 // 1336 of the 1679 `tasks` slots that body needed. Standing everything up at the cap makes a
 // thread's storage independent of the order it saw bodies in.
 //
@@ -74,7 +74,7 @@ bool graph_recording_init_tensor_map(GraphRecording &recording) {
 // internal_fanins is the one array left growing, and the reason is the size it grows to
 // rather than the bound it could reach. It has no per-sub-task cap: CHIP_MAX_FANIN
 // bounds a global task's inline fanin, but a sub-task's producers travel in the
-// Definition's own CSR, which the scheduler reads directly, so the only limits are uint16
+// Graph's own CSR, which the scheduler reads directly, so the only limits are uint16
 // producer indices and each producer being an earlier task of the same body — a structural
 // 1024 x 1023 / 2 edges, 4.2 MB.
 // What decides whether growth costs anything is not that bound but whether a reallocation
@@ -152,14 +152,14 @@ T *graph_image_section(std::byte *image, uint32_t offset) {
     return offset == 0 ? nullptr : reinterpret_cast<T *>(image + offset);
 }
 
-// The Definition stores relative tensor addresses. Collect all execution users
+// The Graph stores relative tensor addresses. Collect all execution users
 // before changing those addresses, including tensors used only by a predicate.
 bool compact_graph_heap(
-    const GraphRecording &recording, Graph &definition, SubTaskDefinition *tasks, uint64_t *sub_task_offsets,
+    const GraphRecording &recording, Graph &recorded_graph, GraphSubTask *tasks, uint64_t *sub_task_offsets,
     simpler::hbg::TensorData *tensors, GraphPredicate *predicates
 ) {
     using simpler::hbg::HeapBuffer;
-    if (definition.required_heap == 0) return true;
+    if (recorded_graph.required_heap == 0) return true;
 
     const auto count = recording.task_count;
     std::vector<HeapBuffer> buffers;
@@ -245,7 +245,7 @@ bool compact_graph_heap(
     for (size_t i = 0; i < task_observe_cache.size(); ++i) {
         if (task_observe_cache[i]) tasks[i].heap_flags |= GRAPH_SUBTASK_OBSERVE_CACHE;
     }
-    definition.required_heap = CHIP_ALIGN_UP(peak, CHIP_ALIGN_SIZE);
+    recorded_graph.required_heap = CHIP_ALIGN_UP(peak, CHIP_ALIGN_SIZE);
     return true;
 }
 
@@ -257,7 +257,7 @@ bool compact_graph_heap(
 // rewritten on that path, so the boundary still holds the caller's own addresses and owners.
 //
 // This is what closes the recording: after it, no address or provenance the caller owns is
-// reachable from the body, so a Definition recorded from it is a faithful relocatable
+// reachable from the body, so a Graph recorded from it is a faithful relocatable
 // image. The caller's real addresses reach the device through the outer shell's own
 // arguments instead.
 //
@@ -342,7 +342,7 @@ bool graph_classify_tensor(const GraphRecording &recording, int32_t task_index, 
     // space starts just above zero, and a real device address is 48-bit, so the two
     // overlap: an object that entered the body without passing through the boundary can
     // hold an address inside the parameter region, and an address test would attribute it
-    // to a parameter and bake a Definition that rebinds it to someone else's buffer.
+    // to a parameter and bake a Graph that rebinds it to someone else's buffer.
     // owner_task_id is stamped by this recording -- PARAM on the boundary tensors, SUB_TASK
     // on what the body produced -- and views propagate it, so it answers the question the
     // address cannot.
@@ -365,7 +365,7 @@ bool graph_classify_tensor(const GraphRecording &recording, int32_t task_index, 
     if (producer_index < 0 || producer_index > task_index) {
         LOG_WARN(
             "[GraphExecution] sub-task %d uses a tensor (addr=0x%llx) owned by task %d, which it cannot depend "
-            "on: a Definition's edges run from tasks already recorded",
+            "on: a Graph's edges run from tasks already recorded",
             task_index, static_cast<unsigned long long>(tensor_addr), producer_index
         );
         return false;
@@ -389,7 +389,7 @@ bool graph_classify_tensor(const GraphRecording &recording, int32_t task_index, 
 // settled without writing any of it so the destination can be claimed at the
 // exact size. required_heap comes from the fill, which is the pass that walks the
 // tasks in order.
-std::optional<Graph> graph_layout_definition(const GraphRecording &recording) {
+std::optional<Graph> graph_layout_image(const GraphRecording &recording) {
     // The boundary's tensor count is bounded above by the fixed boundary and not at all below.
     // GRAPH_MAX_TENSOR_ARGS is the cap `GraphTaskArgs` is sized to, so this states the same
     // contract `rt_graph_args_cacheable` admits a submission under; the two have to agree,
@@ -422,7 +422,7 @@ std::optional<Graph> graph_layout_definition(const GraphRecording &recording) {
         const RecordedSubTask &source = recording.tasks[i];
         // Negative first, so every count and offset below is a valid length by the time
         // it is compared and each remaining-span subtraction is non-negative. The
-        // running-total tests bound each accumulator at the width its Definition field
+        // running-total tests bound each accumulator at the width its Graph field
         // carries rather than at the accumulator's own.
         if (source.tensor_count < 0 || source.scalar_count < 0 || source.fanin_count < 0 || source.scalar_offset < 0 ||
             source.fanin_offset < 0 || source.tensor_count > INT32_MAX - total_tensors ||
@@ -441,80 +441,81 @@ std::optional<Graph> graph_layout_definition(const GraphRecording &recording) {
     }
     if (predicate_count > UINT16_MAX) return std::nullopt;
 
-    Graph definition{};
-    definition.graph_key = recording.graph_key;
-    definition.task_count = recording.task_count;
-    definition.edge_count = total_fanins;
-    definition.root_count = root_count;
-    definition.boundary_tensor_count = recording.bound_boundary().params.tensor_count();
-    definition.boundary_scalar_count = recording.bound_boundary().params.scalar_count();
-    definition.tensor_arg_count = total_tensors;
-    definition.scalar_arg_count = total_scalars;
-    definition.predicate_count = predicate_count;
+    Graph recorded_graph{};
+    recorded_graph.graph_key = recording.graph_key;
+    recorded_graph.task_count = recording.task_count;
+    recorded_graph.edge_count = total_fanins;
+    recorded_graph.root_count = root_count;
+    recorded_graph.boundary_tensor_count = recording.bound_boundary().params.tensor_count();
+    recorded_graph.boundary_scalar_count = recording.bound_boundary().params.scalar_count();
+    recorded_graph.tensor_arg_count = total_tensors;
+    recorded_graph.scalar_arg_count = total_scalars;
+    recorded_graph.predicate_count = predicate_count;
     size_t execution_storage_bytes = 0;
     // Each invocation keeps a copy of the fanin CSR in its execution storage.
     if (!graph_execution_storage_bytes(
-            definition.task_count, definition.tensor_arg_count, definition.scalar_arg_count, definition.edge_count,
-            &execution_storage_bytes
+            recorded_graph.task_count, recorded_graph.tensor_arg_count, recorded_graph.scalar_arg_count,
+            recorded_graph.edge_count, &execution_storage_bytes
         ) ||
         execution_storage_bytes > UINT32_MAX) {
         return std::nullopt;
     }
-    definition.execution_storage_bytes = static_cast<uint32_t>(execution_storage_bytes);
+    recorded_graph.execution_storage_bytes = static_cast<uint32_t>(execution_storage_bytes);
 
     size_t image_bytes = sizeof(Graph);
-    if (!graph_layout_section<int32_t>(recording.task_count + 1, &image_bytes, &definition.off_fanout_offsets) ||
-        !graph_layout_section<uint16_t>(total_fanins, &image_bytes, &definition.off_fanout_indices) ||
-        !graph_layout_section<int32_t>(recording.task_count + 1, &image_bytes, &definition.off_fanin_offsets) ||
-        !graph_layout_section<uint16_t>(total_fanins, &image_bytes, &definition.off_fanin_indices) ||
-        !graph_layout_section<uint16_t>(root_count, &image_bytes, &definition.off_root_indices) ||
-        !graph_layout_section<uint64_t>(recording.task_count, &image_bytes, &definition.off_sub_task_offsets) ||
-        !graph_layout_section<SubTaskDefinition>(recording.task_count, &image_bytes, &definition.off_sub_tasks) ||
-        !graph_layout_section<simpler::hbg::TensorData>(total_tensors, &image_bytes, &definition.off_tensors) ||
-        !graph_layout_section<uint64_t>(total_scalars, &image_bytes, &definition.off_scalars) ||
+    if (!graph_layout_section<int32_t>(recording.task_count + 1, &image_bytes, &recorded_graph.off_fanout_offsets) ||
+        !graph_layout_section<uint16_t>(total_fanins, &image_bytes, &recorded_graph.off_fanout_indices) ||
+        !graph_layout_section<int32_t>(recording.task_count + 1, &image_bytes, &recorded_graph.off_fanin_offsets) ||
+        !graph_layout_section<uint16_t>(total_fanins, &image_bytes, &recorded_graph.off_fanin_indices) ||
+        !graph_layout_section<uint16_t>(root_count, &image_bytes, &recorded_graph.off_root_indices) ||
+        !graph_layout_section<uint64_t>(recording.task_count, &image_bytes, &recorded_graph.off_sub_task_offsets) ||
+        !graph_layout_section<GraphSubTask>(recording.task_count, &image_bytes, &recorded_graph.off_sub_tasks) ||
+        !graph_layout_section<simpler::hbg::TensorData>(total_tensors, &image_bytes, &recorded_graph.off_tensors) ||
+        !graph_layout_section<uint64_t>(total_scalars, &image_bytes, &recorded_graph.off_scalars) ||
         !graph_layout_section<GraphScalarInheritance>(
-            total_scalars, &image_bytes, &definition.off_scalar_inheritance
+            total_scalars, &image_bytes, &recorded_graph.off_scalar_inheritance
         ) ||
-        !graph_layout_section<GraphPredicate>(predicate_count, &image_bytes, &definition.off_predicates)) {
+        !graph_layout_section<GraphPredicate>(predicate_count, &image_bytes, &recorded_graph.off_predicates)) {
         return std::nullopt;
     }
-    definition.total_bytes = static_cast<uint32_t>(image_bytes);
-    return definition;
+    recorded_graph.total_bytes = static_cast<uint32_t>(image_bytes);
+    return recorded_graph;
 }
 
-// Write the image of `recording` at `image`, which must be graph_layout_definition's
-// total_bytes and aligned for every section type it laid out. `definition` is that
+// Write the image of `recording` at `image`, which must be graph_layout_image's
+// total_bytes and aligned for every section type it laid out. `recorded_graph` is that
 // layout; the fill settles required_heap and writes the header.
 //
 // Every section is written in full here, so the destination's prior content does not
 // reach the device — with one exception, `fanout_offsets`, which is accumulated
 // rather than assigned and is therefore zeroed below before its first increment.
 // Two kinds of byte are written by nobody and read by nobody: the alignment slack
-// between sections, and `SubTaskDefinition`'s interior padding, which the
+// between sections, and `GraphSubTask`'s interior padding, which the
 // per-field assignment below cannot reach and a static_assert on that struct's
 // size pins against further growth.
-bool graph_fill_definition(const GraphRecording &recording, Graph definition, std::byte *image) {
+bool graph_pack_image(const GraphRecording &recording, Graph recorded_graph, std::byte *image) {
     if (image == nullptr) return false;
     always_assert(
-        reinterpret_cast<uintptr_t>(image) % GRAPH_DEFINITION_OBJECT_ALIGN == 0 &&
-        "a Definition image base must carry the alignment its section offsets assume"
+        reinterpret_cast<uintptr_t>(image) % GRAPH_IMAGE_OBJECT_ALIGN == 0 &&
+        "a Graph image base must carry the alignment its section offsets assume"
     );
-    const size_t total_tensors = definition.tensor_arg_count;
-    const size_t total_scalars = definition.scalar_arg_count;
-    const size_t total_fanins = definition.edge_count;
-    const size_t root_count = definition.root_count;
-    const size_t predicate_count = definition.predicate_count;
-    auto *fanout_offsets = graph_image_section<int32_t>(image, definition.off_fanout_offsets);
-    auto *fanout_indices = graph_image_section<uint16_t>(image, definition.off_fanout_indices);
-    auto *fanin_offsets = graph_image_section<int32_t>(image, definition.off_fanin_offsets);
-    auto *fanin_indices = graph_image_section<uint16_t>(image, definition.off_fanin_indices);
-    auto *roots = graph_image_section<uint16_t>(image, definition.off_root_indices);
-    auto *sub_task_offsets = graph_image_section<uint64_t>(image, definition.off_sub_task_offsets);
-    auto *tasks = graph_image_section<SubTaskDefinition>(image, definition.off_sub_tasks);
-    auto *tensors = graph_image_section<simpler::hbg::TensorData>(image, definition.off_tensors);
-    auto *scalars = graph_image_section<uint64_t>(image, definition.off_scalars);
-    auto *scalar_inheritance = graph_image_section<GraphScalarInheritance>(image, definition.off_scalar_inheritance);
-    auto *predicates = graph_image_section<GraphPredicate>(image, definition.off_predicates);
+    const size_t total_tensors = recorded_graph.tensor_arg_count;
+    const size_t total_scalars = recorded_graph.scalar_arg_count;
+    const size_t total_fanins = recorded_graph.edge_count;
+    const size_t root_count = recorded_graph.root_count;
+    const size_t predicate_count = recorded_graph.predicate_count;
+    auto *fanout_offsets = graph_image_section<int32_t>(image, recorded_graph.off_fanout_offsets);
+    auto *fanout_indices = graph_image_section<uint16_t>(image, recorded_graph.off_fanout_indices);
+    auto *fanin_offsets = graph_image_section<int32_t>(image, recorded_graph.off_fanin_offsets);
+    auto *fanin_indices = graph_image_section<uint16_t>(image, recorded_graph.off_fanin_indices);
+    auto *roots = graph_image_section<uint16_t>(image, recorded_graph.off_root_indices);
+    auto *sub_task_offsets = graph_image_section<uint64_t>(image, recorded_graph.off_sub_task_offsets);
+    auto *tasks = graph_image_section<GraphSubTask>(image, recorded_graph.off_sub_tasks);
+    auto *tensors = graph_image_section<simpler::hbg::TensorData>(image, recorded_graph.off_tensors);
+    auto *scalars = graph_image_section<uint64_t>(image, recorded_graph.off_scalars);
+    auto *scalar_inheritance =
+        graph_image_section<GraphScalarInheritance>(image, recorded_graph.off_scalar_inheritance);
+    auto *predicates = graph_image_section<GraphPredicate>(image, recorded_graph.off_predicates);
     uint64_t required_heap = 0;
     size_t tensor_cursor = 0;
     size_t scalar_cursor = 0;
@@ -538,7 +539,7 @@ bool graph_fill_definition(const GraphRecording &recording, Graph definition, st
 
         if (source.fanin_count == 0) roots[root_cursor++] = static_cast<uint16_t>(i);
         // Early-dispatch qualification, carrying the top-level submit path's
-        // conjunction over to the Definition's own data. An internal fanin of at
+        // conjunction over to the Graph's own data. An internal fanin of at
         // least one excludes a body root, whose real gate is the outer shell's
         // activation rather than this CSR. A body records once per shape and every
         // execution replays it, so the verdict costs nothing per invocation.
@@ -572,7 +573,7 @@ bool graph_fill_definition(const GraphRecording &recording, Graph definition, st
             }
         }
 
-        SubTaskDefinition &task = tasks[i];
+        GraphSubTask &task = tasks[i];
         std::copy(source.kernel_ids.begin(), source.kernel_ids.end(), std::begin(task.kernel_id));
         task.active_mask = source.active_mask;
         // The recorded attrs carry the caller's early-resolve intent, which the
@@ -623,7 +624,7 @@ bool graph_fill_definition(const GraphRecording &recording, Graph definition, st
                 return false;
             }
             scalar_inheritance[scalar_cursor] = inheritance;
-            // An inherited slot's Definition value is a placeholder: materialize overwrites
+            // An inherited slot's Graph value is a placeholder: materialize overwrites
             // it from the invocation's own boundary.
             scalars[scalar_cursor++] =
                 inheritance.inherited() ? 0 : recording.scalars[source.scalar_offset + scalar_index];
@@ -633,8 +634,8 @@ bool graph_fill_definition(const GraphRecording &recording, Graph definition, st
         root_cursor != root_count || predicate_cursor != predicate_count) {
         return false;
     }
-    definition.required_heap = required_heap;
-    if (!compact_graph_heap(recording, definition, tasks, sub_task_offsets, tensors, predicates)) return false;
+    recorded_graph.required_heap = required_heap;
+    if (!compact_graph_heap(recording, recorded_graph, tasks, sub_task_offsets, tensors, predicates)) return false;
     for (int32_t i = 0; i < recording.task_count; ++i)
         fanout_offsets[i + 1] += fanout_offsets[i];
     for (int32_t i = 0; i < recording.task_count; ++i) {
@@ -653,17 +654,17 @@ bool graph_fill_definition(const GraphRecording &recording, Graph definition, st
     for (int32_t i = 0; i < boundary_params.tensor_count(); ++i) {
         if (boundary_params.tensor(i).ref().ndims > MAX_TENSOR_DIMS) return false;
     }
-    std::memcpy(image, &definition, sizeof(definition));
+    std::memcpy(image, &recorded_graph, sizeof(recorded_graph));
     return true;
 }
 
-// The image at `data`, once it is a Definition of exactly `bytes`. Rejects a
+// The image at `data`, once it is a Graph of exactly `bytes`. Rejects a
 // region whose own total_bytes disagrees, which is what makes a record's
 // bookkeeping and the bytes it points at one fact rather than two.
-const Graph *graph_definition(const std::byte *data, size_t bytes) {
+const Graph *graph_from_image(const std::byte *data, size_t bytes) {
     if (data == nullptr || bytes < sizeof(Graph)) return nullptr;
-    const auto *definition = reinterpret_cast<const Graph *>(data);
-    return definition->total_bytes == bytes ? definition : nullptr;
+    const auto *recorded_graph = reinterpret_cast<const Graph *>(data);
+    return recorded_graph->total_bytes == bytes ? recorded_graph : nullptr;
 }
 
 // Counted rather than returned across the .so boundary: the orch .so's prewarm entry has

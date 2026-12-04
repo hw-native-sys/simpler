@@ -31,12 +31,12 @@ through `GraphTaskArgs`, positionally) and the host records it once per identity
 instead of submitting the pass's ~15600 tasks individually. The runtime is
 untouched.
 
-Eight Definitions cover all 43 layers:
+Eight Graphs cover all 43 layers:
 
 - `csa_attn_block` (50 sub-tasks) / `csa_moe_block` (32) and `hca_attn_block` (35) /
   `hca_moe_block` (31) — the decoder loop's two alternating layer shapes, layers
   2..41, plus layer 42 replaying `csa_attn_block` and `hca_moe_block`.
-  `csa_moe_block` records two Definitions: its routing kernel is `route_hash_1`
+  `csa_moe_block` records two Graphs: its routing kernel is `route_hash_1`
   at layer 2 and `route_sort` from layer 4 on, and a body is recorded once per
   key, so the predicate is a Graph config value rather than a host-side `if` the
   first recorded layer would settle for every replay.
@@ -44,7 +44,7 @@ Eight Definitions cover all 43 layers:
   and 1. Their sub-tasks are pairwise alpha-equivalent, so layer 1 replays what layer
   0 recorded.
 - `hash_moe_l0_block` (31) / `hash_moe_l1_block` (31) — the peeled MoE scopes.
-  These cannot share a Definition: `dispatch_wait` folds the MoE epoch in as a
+  These cannot share a Graph: `dispatch_wait` folds the MoE epoch in as a
   constant (32 at layer 0, 64 at layer 1) where the loop's variants take it as a
   scalar.
 
@@ -89,9 +89,9 @@ Like the TMR case this one has no golden: no full-network torch reference exists
 upstream either, and component-level goldens live with the standalone kernels in
 pypto-lib.
 
-## Status: the host records the Definitions and the device replays them
+## Status: the host records the Graphs and the device replays them
 
-With the Graph form the host records the eight Definitions and boots with **129
+With the Graph form the host records the eight Graphs and boots with **129
 submissions from the submitting thread**, two orders of magnitude below
 submitting every task individually — this is measured, on both ranks. The device
 replays all of them and both ranks reach `outcome=0`.
@@ -107,8 +107,8 @@ down:
    `INTERNAL` — which names whichever sub-task's packed window holds the bytes, i.e.
    the allocator — plus explicit `set_dependencies`. Every write-then-read
    through an `alloc_tensors` buffer or a boundary view was therefore unordered,
-   and a Definition replayed a DAG the body does not have when its tasks are
-   submitted individually. Measured on the pre-split single-Definition form of
+   and a Graph replayed a DAG the body does not have when its tasks are
+   submitted individually. Measured on the pre-split single-Graph form of
    this body: 1348 edges against the 2143 the ordinary path computes for the same
    tasks, 543 of 561 comparable sub-tasks short. On device that ran
    `csa_slots_build_valid_qk_plan` before the `topk` that fills its input, so
@@ -124,7 +124,7 @@ down:
    `route_hash_1` / `route_sort` choice described above.
 
 The `sched_error_code=5 INVALID_ARGS` this section used to report came from a
-fourth, separate defect: `bind_graph_topology` bounded the Graph *boundary*
+fourth, separate defect: the runtime bounded the Graph *boundary*
 scalar count by `MAX_SCALAR_ARGS`, the per-AICore-task cap (16), rather than the
 `GRAPH_MAX_SCALAR_ARGS` (64) the recorder's boundary is built with. Cutting the
 pass into blocks brought every boundary under 16 and hid it; it is fixed in the
@@ -214,6 +214,6 @@ Kernels, parameter table and orchestration come from the TMR case; see its
 network shape, regeneration steps and cost. One orchestration file is specific
 to this case: `kernels/orchestration/decode_fwd_graph.cpp`, the TMR
 orchestration carrying the rewrite in the table above and recast as a Graph —
-the forward pass is cut into the eight Definitions listed above, each layer's
+the forward pass is cut into the eight Graphs listed above, each layer's
 task set forming a Graph body whose per-layer views, scales and indices cross
 the boundary positionally.

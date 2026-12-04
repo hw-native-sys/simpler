@@ -20,7 +20,7 @@ Two models run over the same WAIT graph:
 - **Full reduction** (upper bound): exact transitive reachability on the whole
   DAG. An edge ``p -> t`` is redundant when ``p`` reaches ``t`` through any
   other WAIT path of length >= 2. This is what a host-resident full-DAG
-  reducer (e.g. the hbg Definition pass) could remove.
+  reducer (e.g. the hbg Graph pass) could remove.
 - **Online bitmap** (the runtime algorithm): a faithful mirror of
   ``reduce_wait_edges`` — per-task frozen ``R[t]`` bitmap over the last BL
   submissions, two-pass ``direct``/``via`` fold, ``d > BL`` window misses kept

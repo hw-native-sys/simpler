@@ -147,7 +147,7 @@ WseHostRunner::RunResourceStaging WseHostRunner::build_run_resources(size_t gran
     RunResourceStaging staged;
     staged.retained_temp_addrs = RunResourceSlots<void *>::build(granted);
     staged.retained_temp_sizes = RunResourceSlots<size_t>::build(granted);
-    staged.graph_definition_staging = RunResourceSlots<RetainedGraphStaging>::build(granted);
+    staged.graph_staging = RunResourceSlots<RetainedGraphStaging>::build(granted);
     staged.scheduler_state_storage = RunResourceSlots<RetainedSchedulerStorage>::build(granted);
     staged.orchestration_scratch = RunResourceSlots<std::shared_ptr<void>>::build(granted);
     staged.sm_mirrors = RunResourceSlots<RetainedSmMirror>::build(granted);
@@ -167,7 +167,7 @@ WseHostRunner::RunResourceStaging WseHostRunner::build_run_resources(size_t gran
 void WseHostRunner::commit_run_resources(size_t granted, RunResourceStaging &&staged) noexcept {
     retained_temp_addrs_.commit(std::move(staged.retained_temp_addrs));
     retained_temp_sizes_.commit(std::move(staged.retained_temp_sizes));
-    graph_definition_staging_.commit(std::move(staged.graph_definition_staging));
+    graph_staging_.commit(std::move(staged.graph_staging));
     scheduler_state_storage_.commit(std::move(staged.scheduler_state_storage));
     orchestration_scratch_.commit(std::move(staged.orchestration_scratch));
     sm_mirrors_.commit(std::move(staged.sm_mirrors));
@@ -550,14 +550,13 @@ void WseHostRunner::set_retained_temp_buffer(uint32_t pipeline_slot, void *addr,
 int WseHostRunner::acquire_graph_staging(uint32_t pipeline_slot, size_t bytes, size_t alignment, void **staging_out) {
     if (staging_out == nullptr) return -1;
     *staging_out = nullptr;
-    if (pipeline_slot >= graph_definition_staging_.size() || bytes == 0 || alignment == 0 ||
-        (alignment & (alignment - 1)) != 0) {
+    if (pipeline_slot >= graph_staging_.size() || bytes == 0 || alignment == 0 || (alignment & (alignment - 1)) != 0) {
         return -1;
     }
     // A byte vector's storage is aligned for every type with fundamental
-    // alignment, which is what a Definition section asks for.
+    // alignment, which is what a Graph section asks for.
     if (alignment > alignof(std::max_align_t)) return -1;
-    std::vector<std::byte> &staging = graph_definition_staging_[pipeline_slot].bytes;
+    std::vector<std::byte> &staging = graph_staging_[pipeline_slot].bytes;
     // Grow-only and content-preserving: the recorders' objects are already in
     // this block's prefix at the offsets they claimed.
     if (staging.size() < bytes) staging.resize(bytes);
@@ -571,9 +570,9 @@ int WseHostRunner::publish_graph_section(
     if (source_out != nullptr) *source_out = static_cast<uint32_t>(GraphSectionSource::None);
     if (base_out != nullptr) *base_out = 0;
     if (bytes == nullptr || length == 0) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
-    if (pipeline_slot >= graph_definition_staging_.size()) return PTO_RUNTIME_ERR_INTERNAL;
+    if (pipeline_slot >= graph_staging_.size()) return PTO_RUNTIME_ERR_INTERNAL;
     if (length > UINT32_MAX) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
-    std::vector<std::byte> &snapshot = graph_definition_staging_[pipeline_slot].snapshot;
+    std::vector<std::byte> &snapshot = graph_staging_[pipeline_slot].snapshot;
     if (snapshot.size() < length) snapshot.resize(length);
     std::memcpy(snapshot.data(), bytes, length);
     if (source_out != nullptr) *source_out = static_cast<uint32_t>(GraphSectionSource::HostSnapshot);
@@ -581,11 +580,11 @@ int WseHostRunner::publish_graph_section(
     return 0;
 }
 
-void WseHostRunner::get_graph_definition_staging(uint32_t pipeline_slot, void **addr, size_t *size) {
+void WseHostRunner::get_graph_staging(uint32_t pipeline_slot, void **addr, size_t *size) {
     if (addr != nullptr) *addr = nullptr;
     if (size != nullptr) *size = 0;
-    if (pipeline_slot >= graph_definition_staging_.size()) return;
-    std::vector<std::byte> &staging = graph_definition_staging_[pipeline_slot].bytes;
+    if (pipeline_slot >= graph_staging_.size()) return;
+    std::vector<std::byte> &staging = graph_staging_[pipeline_slot].bytes;
     if (staging.empty()) return;
     if (addr != nullptr) *addr = staging.data();
     if (size != nullptr) *size = staging.size();
@@ -662,8 +661,8 @@ void WseHostRunner::release_sm_mirrors() {
     }
 }
 
-void WseHostRunner::release_graph_definition_staging() {
-    for (RetainedGraphStaging &staging : graph_definition_staging_) {
+void WseHostRunner::release_graph_staging() {
+    for (RetainedGraphStaging &staging : graph_staging_) {
         staging.bytes.clear();
         staging.bytes.shrink_to_fit();
         staging.snapshot.clear();
