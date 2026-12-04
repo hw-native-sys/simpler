@@ -149,6 +149,37 @@ TEST(WorkspaceManager, ReuseNeedsBothCapacityAndNoRemainingConsumer) {
     EXPECT_EQ(backend.acquire_calls, 2);  // nothing new was allocated
 }
 
+TEST(WorkspaceManager, ExecutionInputCanBeReusedBeforeOutputsAreObserved) {
+    FakeBackend backend;
+    WorkspaceManager manager;
+    ASSERT_TRUE(manager.configure(backend.ops()));
+    ASSERT_TRUE(manager.set_limit(12 * 1024));
+    const auto input_region = WorkspaceManager::execution_input_region(0);
+    void *input = manager.acquire(input_region, 1, 4096);
+    ASSERT_NE(input, nullptr);
+    manager.note_published(input_region, input);
+    void *output = manager.acquire(WorkspaceManager::staging_region(0), 1, 1024);
+    ASSERT_NE(output, nullptr);
+
+    manager.note_run_fact(0, 1, WorkspaceManager::RunFact::Launched);
+    ASSERT_TRUE(manager.preserve_run_record(0, 1));
+    ASSERT_TRUE(manager.retire_execution(0, 1));
+    EXPECT_EQ(manager.reuse_execution_input(2, 4096), nullptr);
+    manager.note_run_fact(0, 1, WorkspaceManager::RunFact::DrainProvedComplete);
+    ASSERT_TRUE(manager.retire_execution(0, 1));
+    EXPECT_EQ(manager.reuse_execution_input(2, 4096), input);
+    EXPECT_EQ(manager.block_state(output), WorkspaceManager::BlockState::Referenced);
+
+    // Only an idle input can fund a larger request, and cancelling the
+    // unsubmitted prepare does not change the earlier output's ownership.
+    const auto other = WorkspaceManager::arena_region(1, WorkspaceManager::ArenaRegion::GmHeap);
+    EXPECT_EQ(manager.acquire(other, 3, 10 * 1024), nullptr);
+    manager.abort_execution_input(2);
+    EXPECT_NE(manager.acquire(other, 3, 10 * 1024), nullptr);
+    EXPECT_FALSE(manager.owns(input));
+    EXPECT_EQ(manager.block_state(output), WorkspaceManager::BlockState::Referenced);
+}
+
 TEST(WorkspaceManager, ADrainThatDidNotProveCompletionDoesNotRetire) {
     FakeBackend backend;
     WorkspaceManager m;

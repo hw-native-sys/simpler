@@ -38,6 +38,7 @@
 #include "native_run_context.h"
 #include "host/raii_scope_guard.h"
 #include "host/kernel_pipeline_contract.h"
+#include "utils/retained_temp_bump.h"
 #include "worker/pipeline_contract.h"
 #include "acl/acl.h"
 #define private public
@@ -262,6 +263,7 @@ public:
     }
     void use_input_argument() { callables_.at(1).signature = {ArgDirection::IN}; }
     void use_inout_argument() { callables_.at(1).signature = {ArgDirection::INOUT}; }
+    void use_separate_input_output_arguments() { callables_.at(1).signature = {ArgDirection::IN, ArgDirection::OUT}; }
     std::array<void *, 2> boundary_events(const NativeRunIdentity &identity) const {
         return {
             submission_storage_[identity.pipeline_slot]->fence->boundary_event(
@@ -1537,6 +1539,75 @@ TEST_F(NativeAdmissionTest, ReusedExecutionSlotsPreserveSixUnobservedProgramOutp
         EXPECT_EQ(control().d2h_calls, calls.size() - index);
         EXPECT_EQ(control().observed_streams.size(), 2 * (calls.size() - index));
     }
+}
+
+TEST_F(NativeAdmissionTest, HbgReusesCompletedInputsWithUnobservedOutputs) {
+    if (std::string_view(SIMPLER_PLATFORM_NAME) != "a2a3sim" ||
+        std::string_view(SIMPLER_RUNTIME_NAME) != "host_build_graph") {
+        GTEST_SKIP() << "the A2/A3 onboard HBG host path is exercised over CPU transport";
+    }
+    FencedCompletionRunner runner;
+    runner.use_separate_input_output_arguments();
+    constexpr size_t input_bytes = 4 * 1024 * 1024;
+    constexpr uint32_t output_bytes = 4096;
+    struct Call {
+        Call(FencedCompletionRunner &runner, uint64_t epoch) :
+            attempt(runner, 0, epoch, input_bytes),
+            output(output_bytes, 0) {
+            ChipTensor tensor;
+            const uint32_t shape[] = {output_bytes};
+            tensor.init_external(output.data(), output.size(), shape, 1, DataType::UINT8, AddressSpace::HOST);
+            attempt.args.add_tensor(tensor);
+        }
+        Attempt attempt;
+        std::vector<uint8_t> output;
+    };
+    {
+        Call failed(runner, 1);
+        control().copy_rc = -761;
+        control().copy_error_bytes = input_bytes;
+        const int rc = failed.attempt.prepare();
+        control().copy_rc = 0;
+        control().copy_error_bytes = 0;
+        ASSERT_NE(rc, 0);
+        EXPECT_EQ(callbacks, 0);
+        EXPECT_TRUE(failed.attempt.consume_release());
+        EXPECT_FALSE(runner.holds_epoch(1));
+    }
+    std::vector<std::unique_ptr<Call>> calls;
+    std::vector<void *> outputs;
+    void *input = nullptr;
+    size_t first_charge = 0;
+    for (size_t index = 0; index != 4; ++index) {
+        auto call = std::make_unique<Call>(runner, index + 2);
+        auto *storage = call->attempt.storage;
+        calls.push_back(std::move(call));
+        ASSERT_EQ(calls.back()->attempt.prepare(), 0);
+        auto *state = static_cast<NativeRunContext<DeviceRunnerBase> *>(storage);
+        const auto &leases = state->runtime->tensor_leases();
+        ASSERT_GE(leases.size(), 2u);
+        ASSERT_FALSE(leases[0].needs_copy_back);
+        ASSERT_TRUE(leases[1].needs_copy_back);
+        if (index == 0) {
+            input = leases[0].dev_ptr;
+            first_charge = runner.charged();
+        }
+        EXPECT_EQ(leases[0].dev_ptr, input);
+        void *output = leases[1].dev_ptr;
+        EXPECT_EQ(std::find(outputs.begin(), outputs.end(), output), outputs.end());
+        outputs.push_back(output);
+        EXPECT_LE(runner.charged(), first_charge + index * (output_bytes + 1023));
+        ASSERT_EQ(simpler_launch_run(&runner, storage), 0);
+        std::memset(output, static_cast<int>(0x41 + index), output_bytes);
+        ASSERT_EQ(simpler_wait_run_completion(&runner, storage), 0);
+        EXPECT_EQ(control().d2h_calls, 0u);
+    }
+    for (size_t remaining = calls.size(); remaining > 0; --remaining) {
+        auto &call = *calls[remaining - 1];
+        ASSERT_EQ(simpler_finalize_run(&runner, call.attempt.storage), 0);
+        EXPECT_EQ(call.output, std::vector<uint8_t>(output_bytes, 0x40 + remaining));
+    }
+    EXPECT_EQ(control().d2h_calls, calls.size());
 }
 
 TEST_F(NativeAdmissionTest, UnmanagedWorkspaceKeepsPendingHostOutputsAcrossSlotReuse) {
@@ -3279,6 +3350,49 @@ TEST_F(NativeAdmissionTest, NativePrepareParksAndDestroysTheAttemptBeforeAnEarly
     EXPECT_EQ(runner.plan(1).epoch, 0u);
     EXPECT_FALSE(runner.plan(1).holds_token);
     runner.retire(0, 10);
+}
+
+TEST_F(NativeAdmissionTest, ParkedHbgPrepareKeepsInputOnlyForASavedGraph) {
+    if (std::string_view(SIMPLER_PLATFORM_NAME) != "a2a3sim" ||
+        std::string_view(SIMPLER_RUNTIME_NAME) != "host_build_graph") {
+        GTEST_SKIP() << "the A2/A3 onboard HBG host path is exercised over CPU transport";
+    }
+    for (bool save_graph : {false, true}) {
+        SCOPED_TRACE(save_graph);
+        FencedCompletionRunner runner;
+        runner.use_separate_input_output_arguments();
+        ASSERT_EQ(staging(runner, 0, 10, 20 * kUnit), 0);
+        launched(runner, 0, 10);
+        constexpr uint32_t input_bytes = 8 * kUnit;
+        uint8_t output[4 * kUnit]{};
+        Attempt candidate(runner, 1, 20, input_bytes);
+        ChipTensor tensor;
+        const uint32_t shape[] = {sizeof(output)};
+        tensor.init_external(output, sizeof(output), shape, 1, DataType::UINT8, AddressSpace::HOST);
+        candidate.args.add_tensor(tensor);
+        const int prior_callbacks = callbacks;
+        // Leave room for input staging. Let the output fit only when the bind
+        // should reach the callback and save the graph before parking.
+        control().ceiling = control().bytes + RetainedTempBump::allocation_bytes(input_bytes) +
+                            (save_graph ? RetainedTempBump::allocation_bytes(sizeof(output)) : 0);
+        ASSERT_EQ(candidate.prepare(), SIMPLER_RUNTIME_ERR_RESOURCE_WAIT);
+        EXPECT_EQ(callbacks, prior_callbacks + (save_graph ? 1 : 0));
+        EXPECT_EQ(runner.plan(1).plan_stamped, save_graph);
+        EXPECT_EQ(runner.holds_epoch(20), save_graph);
+        EXPECT_TRUE(runner.holds_epoch(10));
+        EXPECT_TRUE(candidate.empty());
+        runner.retire(0, 10);
+        control().ceiling = std::numeric_limits<size_t>::max();
+        candidate.descriptor.run_epoch = 21;
+        ASSERT_EQ(candidate.prepare(), 0);
+        EXPECT_EQ(callbacks, prior_callbacks + 1);
+        EXPECT_FALSE(runner.holds_epoch(20));
+        EXPECT_TRUE(runner.holds_epoch(21));
+        ASSERT_EQ(simpler_launch_run(&runner, candidate.storage), 0);
+        ASSERT_EQ(simpler_wait_run_completion(&runner, candidate.storage), 0);
+        ASSERT_EQ(simpler_finalize_run(&runner, candidate.storage), 0);
+        EXPECT_FALSE(runner.holds_epoch(21));
+    }
 }
 
 TEST_F(NativeAdmissionTest, NativePrepareResumesAfterItsLaunchedConsumerRetires) {

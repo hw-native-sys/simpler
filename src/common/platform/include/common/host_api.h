@@ -314,6 +314,7 @@ struct HostApiOps {
     std::shared_ptr<void> (*acquire_callable_calendar_cache)(
         void *runner_ctx, int32_t callable_id, HostCalendarCacheFactory factory
     ) = nullptr;
+    int (*acquire_execution_input)(void *runner_ctx, uint32_t slot, size_t bytes, void **out) = nullptr;
 };
 
 /**
@@ -325,6 +326,15 @@ struct HostApiOps {
 struct HostApi {
 public:
     bool launch_owns_execution_image() const { return ops_->launch_owns_execution_image; }
+    bool execution_input_staging_available() const { return execution_input_staging_available_; }
+    void enable_execution_input_staging() {
+        execution_input_staging_available_ = ops_->acquire_execution_input != nullptr;
+    }
+
+    // This preparation owns the input until the execution proof or cancellation.
+    int acquire_execution_input(size_t bytes, void **out) const {
+        return ops_->acquire_execution_input(runner_ctx_, pipeline_slot_, bytes, out);
+    }
 
     int stage_launch_metadata(const HostMetadataRegion *regions, size_t count) const {
         if (ops_->stage_launch_metadata != nullptr)
@@ -648,4 +658,5 @@ private:
     uint64_t run_epoch_{0};
     const HostApiOps *ops_{nullptr};
     std::optional<DiagnosticConfig> diagnostics_;
+    bool execution_input_staging_available_{false};
 };

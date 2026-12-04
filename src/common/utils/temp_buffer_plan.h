@@ -52,3 +52,31 @@ inline size_t packed_temp_bytes(const ChipStorageTaskArgs *orch_args) {
     }
     return required;
 }
+
+inline bool is_read_only_staging_arg(const ArgDirection *signature, size_t count, size_t index) {
+    return signature != nullptr && index < count && signature[index] == ArgDirection::IN;
+}
+
+struct HostStagingPlan {
+    size_t execution_input_bytes{0};
+    size_t retained_bytes{0};
+};
+
+// Split only mixed calls. A call without outputs already has no deferred
+// readback to hold its input staging.
+inline HostStagingPlan plan_host_staging(
+    const ChipStorageTaskArgs *args, const ArgDirection *signature, size_t signature_count, bool allow_split
+) {
+    if (!allow_split) return {0, packed_temp_bytes(args)};
+    HostStagingPlan plan;
+    for (int i = 0; i < args->tensor_count(); ++i) {
+        const size_t bytes = packed_tensor_staging_bytes(args->tensor(i));
+        if (is_read_only_staging_arg(signature, signature_count, i)) {
+            plan.execution_input_bytes += bytes;
+        } else {
+            plan.retained_bytes += bytes;
+        }
+    }
+    if (plan.retained_bytes == 0) return {0, plan.execution_input_bytes};
+    return plan;
+}

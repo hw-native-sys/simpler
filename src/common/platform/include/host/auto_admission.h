@@ -307,13 +307,17 @@ public:
     /**
      * The caller has exclusively reserved this slot for a retry. Adopt its
      * existing plan before any fallible preparation, so even an attach failure
-     * can abort by the new exact epoch. A fresh slot must stay plan-free.
+     * can abort by the new exact epoch. Return the prior epoch of a saved graph
+     * so the caller can transfer its input backing. A fresh slot stays plan-free.
      */
-    void adopt_plan_attempt(uint32_t slot, uint64_t epoch) {
+    uint64_t adopt_plan_attempt(uint32_t slot, uint64_t epoch) {
         std::scoped_lock lk(mu_);
-        if (slot >= plans_.size() || plans_[slot].phase == Phase::None) return;
-        plans_[slot].epoch = epoch;
+        if (slot >= plans_.size() || plans_[slot].phase == Phase::None) return 0;
+        SlotPlan &plan = plans_[slot];
+        const uint64_t saved_graph_epoch = plan.plan_stamped ? plan.epoch : 0;
+        plan.epoch = epoch;
         if (token_owner_ == slot) token_epoch_ = epoch;
+        return saved_graph_epoch;
     }
 
     void set_phase(uint32_t slot, Phase phase) {
