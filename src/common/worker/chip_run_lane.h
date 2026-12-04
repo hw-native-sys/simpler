@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <exception>
 #include <memory>
+#include <new>
 #include <functional>
 #include <utility>
 
@@ -25,6 +26,12 @@
 class ChipWorker;
 struct ChipRunLaneState;
 struct ChipRunState;
+
+// A leased submission failed to allocate before the FIFO acquired it. No device borrow or preparation began.
+class UnadmittedAllocationError : public std::bad_alloc {
+public:
+    const char *what() const noexcept override { return "chip run admission allocation failed before device borrow"; }
+};
 
 enum class ChipRunPreparationDisposition : int32_t {
     VALIDATED_ONLY = 1,
