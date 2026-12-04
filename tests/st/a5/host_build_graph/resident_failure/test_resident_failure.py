@@ -601,9 +601,10 @@ def _run_pass(  # noqa: PLR0912, PLR0915 -- one Worker owns healthy, failed, and
     try:
         handle = worker.register(callable_obj)
         worker.init()
+        memory = worker.device_memory()
         values = [torch.zeros(size, dtype=torch.int64) for size in ((capacity * 3 + 1) * 16, 16)]
         for value in values:
-            buffers.append(worker.malloc(value.nbytes))
+            buffers.append(memory.malloc(value.nbytes))
         for duration in (0,) if recovery else (0, stall_ms):
             args = _args(worker, buffers, values, blocks, mask, lane, duration)
             prefix = artifacts / ("recovered" if recovery else "failed" if duration else "healthy")
@@ -703,7 +704,7 @@ def _run_pass(  # noqa: PLR0912, PLR0915 -- one Worker owns healthy, failed, and
                     )
                 if joined_sim or own_wait_complete:
                     while buffers:
-                        worker.free(buffers[-1])
+                        memory.free(buffers[-1])
                         buffers.pop()
                     run_in_flight = False
                 else:
@@ -727,7 +728,7 @@ def _run_pass(  # noqa: PLR0912, PLR0915 -- one Worker owns healthy, failed, and
         try:
             if not failed and not run_in_flight:
                 for buffer in buffers:
-                    worker.free(buffer)
+                    memory.free(buffer)
         finally:
             _retain_completion_proof(artifacts, "before-close", buffers, failed=failed, call=proof_call)
             closing = time.monotonic()

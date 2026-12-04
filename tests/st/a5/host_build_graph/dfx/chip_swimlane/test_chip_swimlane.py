@@ -63,11 +63,12 @@ def test_l1_rotates_and_reuses_buffers(st_platform, st_device_ids, tmp_path):
     try:
         handle = worker.register(build_callable(st_platform))
         worker.init()
+        memory = worker.device_memory()
         host = torch.zeros(EXECUTIONS * STRIDE, dtype=torch.float32)
         golden = torch.zeros_like(host)
         golden[::STRIDE] = torch.arange(BLOCKS, dtype=torch.float32).repeat(TASKS)
         golden[1::STRIDE] = BLOCKS
-        buffer = worker.malloc(host.nbytes)
+        buffer = memory.malloc(host.nbytes)
         try:
             args = TaskArgs()
             args.add_tensor(buffer.tensor(shapes=(EXECUTIONS * STRIDE,), dtype=DataType.FLOAT32), TensorArgType.INOUT)
@@ -104,7 +105,7 @@ def test_l1_rotates_and_reuses_buffers(st_platform, st_device_ids, tmp_path):
                 assert len(current_epochs) == 1 and not epochs.intersection(current_epochs)
                 epochs.update(current_epochs)
         finally:
-            worker.free(buffer)
+            memory.free(buffer)
     finally:
         worker.close()
 
@@ -147,11 +148,12 @@ def test_profile_levels(st_platform, st_device_ids, tmp_path, levels):
     try:
         handle = worker.register(build_callable(st_platform))
         worker.init()
+        memory = worker.device_memory()
         host = torch.zeros(blocks * TASKS * STRIDE, dtype=torch.float32)
         golden = torch.zeros_like(host)
         golden[::STRIDE] = torch.arange(blocks, dtype=torch.float32).repeat(TASKS)
         golden[1::STRIDE] = blocks
-        buffer = worker.malloc(host.nbytes)
+        buffer = memory.malloc(host.nbytes)
         try:
             args = TaskArgs()
             args.add_tensor(buffer.tensor(shapes=(host.numel(),), dtype=DataType.FLOAT32), TensorArgType.INOUT)
@@ -282,6 +284,6 @@ def test_profile_levels(st_platform, st_device_ids, tmp_path, levels):
                     assert milestones["row_begin"] == milestones["local_retired"] == blocks * TASKS
                 assert bool(raw.get("host_orchestrator_phases")) == (level == 4)
         finally:
-            worker.free(buffer)
+            memory.free(buffer)
     finally:
         worker.close()

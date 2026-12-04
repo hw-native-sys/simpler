@@ -92,8 +92,9 @@ def _run(worker, handle, block_num, gate_value):
     slots = BLOCK_NUM * FLOATS_PER_CACHE_LINE
     host_out = torch.full((slots,), UNWRITTEN, dtype=torch.float32)
     host_gate = torch.zeros((1,), dtype=torch.int32)
-    out_buffer = worker.malloc(host_out.nbytes)
-    gate_buffer = worker.malloc(host_gate.nbytes)
+    memory = worker.device_memory()
+    out_buffer = memory.malloc(host_out.nbytes)
+    gate_buffer = memory.malloc(host_gate.nbytes)
     try:
         worker.copy_to(out_buffer, host_out)
         worker.copy_to(gate_buffer, host_gate)
@@ -108,7 +109,7 @@ def _run(worker, handle, block_num, gate_value):
     finally:
         for buffer in (out_buffer, gate_buffer):
             try:
-                worker.free(buffer)
+                memory.free(buffer)
             except Exception:  # noqa: BLE001
                 pass
 

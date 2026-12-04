@@ -1453,7 +1453,7 @@ class TestDeviceResultChain(_EarlyEnqueueBase):
                intermediate is read back separately afterwards. Composition is the only way the
                final value can be right, which is what makes this a chain rather than three runs
                that happened to agree.
-    on device  ``y`` and ``z`` are ``alloc_child_tensor`` allocations, and the only host transfers
+    on device  ``y`` and ``z`` are allocated on child rank 0, and the only host transfers
                the case makes are the initial copy-in and the closing read-back. Nothing in the
                chain round-trips, because there is no call that would.
     enqueued   a named pair's successor completed its native submission while the identified
@@ -1464,7 +1464,7 @@ class TestDeviceResultChain(_EarlyEnqueueBase):
                device tensor outright, whatever its owner.
     refilled   three runs pass through two pipeline slots with no ``wait`` between submissions, so
                the third is admitted by a retirement rather than by the caller draining anything.
-    held       while a run naming ``y`` is in flight, ``Worker.free(y)`` is refused; once the
+    held       while a run naming ``y`` is in flight, ``memory.free(y)`` is refused; once the
                chain is finished the same address releases cleanly. That pair is the borrow: the
                caller keeps the right to release, and only *now* is unsafe.
 
@@ -1520,7 +1520,8 @@ class TestDeviceResultChain(_EarlyEnqueueBase):
 
         # The caller provides every intermediate up front, which is what lets the chain pass
         # addresses: no allocation happens between submissions.
-        intermediates = [worker.alloc_child_tensor(0, (_SIZE,), DataType.FLOAT32) for _ in range(3)]
+        memory = worker.device_memory(worker_id=0)
+        intermediates = [memory.malloc(x_buffer.nbytes) for _ in range(3)]
         y, z, w = intermediates
         # The runs have to be *sampled* into `case_runs`: the parent holds no path from a
         # submitted handle to the dispatch id the scheduler gave it, so a record's ends can only
@@ -1553,7 +1554,7 @@ class TestDeviceResultChain(_EarlyEnqueueBase):
             # any wait, which is the only point at which the window is open.
             _wait_for_one_launched_frame(worker, timeout=30.0)
             with pytest.raises(RuntimeError, match="still referenced by an in-flight"):
-                worker.free(y)
+                memory.free(y)
 
             for handle in handles:
                 handle.wait()
@@ -1572,7 +1573,7 @@ class TestDeviceResultChain(_EarlyEnqueueBase):
 
             # The same address releases cleanly now, which is what shows the refusal above was
             # a window rather than a hold the caller can never discharge.
-            worker.free(y)
+            memory.free(y)
             intermediates[0] = None
 
             records: list[dict] = []
@@ -1604,7 +1605,7 @@ class TestDeviceResultChain(_EarlyEnqueueBase):
         finally:
             stop.set()
             sampler.join(timeout=5.0)
-            _release_chain_buffers(worker, handles, intermediates)
+            _release_chain_buffers(memory, handles, intermediates)
 
 
 @scene_test(level=3, runtime="host_build_graph")
@@ -2076,7 +2077,7 @@ def _published_artifacts(output_prefix):
     return artifacts, found_paths
 
 
-def _release_chain_buffers(worker, handles, intermediates):
+def _release_chain_buffers(memory, handles, intermediates):
     """Drain the runs, then release what is left, without replacing the caller's failure.
 
     Freeing straight away is what a device chain must not do on an early exit: a run may still be
@@ -2095,7 +2096,7 @@ def _release_chain_buffers(worker, handles, intermediates):
         if handle is None:
             continue
         try:
-            worker.free(handle)
+            memory.free(handle)
         except Exception as error:  # noqa: BLE001 -- same
             print(f"[device-chain cleanup] intermediate {index} could not be released: {error}")
 

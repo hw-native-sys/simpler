@@ -82,7 +82,8 @@ def _build_callable(platform):
 def _run(worker, handle, sync_start, block_num=TOO_WIDE):
     slots = TOO_WIDE * FLOATS_PER_CACHE_LINE
     host_out = torch.full((slots,), -1.0, dtype=torch.float32)
-    buffer = worker.malloc(host_out.nbytes)
+    memory = worker.device_memory()
+    buffer = memory.malloc(host_out.nbytes)
     try:
         worker.copy_to(buffer, host_out)
         args = TaskArgs()
@@ -94,7 +95,7 @@ def _run(worker, handle, sync_start, block_num=TOO_WIDE):
         return host_out
     finally:
         try:
-            worker.free(buffer)
+            memory.free(buffer)
         except Exception:  # noqa: BLE001
             pass
 

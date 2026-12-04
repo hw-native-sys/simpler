@@ -123,7 +123,8 @@ def _find_swimlane_records(output_prefix: Path) -> Path:
 
 def _run(worker, handle, occupy_count, output_prefix=None):
     host_out = torch.full((TOTAL_SLOTS * FLOATS_PER_CACHE_LINE,), UNWRITTEN, dtype=torch.float32)
-    buffer = worker.malloc(host_out.nbytes)
+    memory = worker.device_memory()
+    buffer = memory.malloc(host_out.nbytes)
     try:
         worker.copy_to(buffer, host_out)
         args = TaskArgs()
@@ -143,7 +144,7 @@ def _run(worker, handle, occupy_count, output_prefix=None):
         return host_out
     finally:
         try:
-            worker.free(buffer)
+            memory.free(buffer)
         except Exception:  # noqa: BLE001
             pass
 

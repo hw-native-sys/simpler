@@ -119,13 +119,14 @@ def _calendar_worker(platform, device_id):
     buffers = []
     try:
         worker.init()
+        memory = worker.device_memory()
         for _ in range(3):
-            buffers.append(worker.malloc(_OUT_ELEMENTS * 4))
+            buffers.append(memory.malloc(_OUT_ELEMENTS * 4))
         yield worker, buffers
     finally:
         try:
             for buffer in buffers:
-                worker.free(buffer)
+                memory.free(buffer)
         finally:
             worker.close()
 

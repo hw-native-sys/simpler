@@ -87,7 +87,10 @@ class _FakeWorker:
     def init(self) -> None:
         self.events.append("init")
 
-    def malloc(self, nbytes: int) -> _FakeBuffer:
+    def device_memory(self):
+        return SimpleNamespace(malloc=self._malloc, free=self._free)
+
+    def _malloc(self, nbytes: int) -> _FakeBuffer:
         buffer = _FakeBuffer(len(self.allocations))
         self.allocations.append((nbytes, buffer))
         self.events.append("malloc")
@@ -104,7 +107,7 @@ class _FakeWorker:
     def copy_from(self, actual, buffer) -> None:
         self.copy_from_count += 1
 
-    def free(self, buffer) -> None:
+    def _free(self, buffer) -> None:
         self.events.append(f"free:{buffer.index}")
 
     def close(self) -> None:

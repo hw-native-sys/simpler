@@ -196,11 +196,12 @@ def test_cohort_blocks_land_on_distinct_clusters(st_platform, st_device_ids, tmp
     try:
         handle = worker.register(_build_callable(st_platform))
         worker.init()
+        memory = worker.device_memory()
 
         lanes = blocks * LANES_PER_BLOCK
         slots = 2 * lanes * FLOATS_PER_CACHE_LINE
         host_out = torch.full((slots,), -1.0, dtype=torch.float32)
-        buffer = worker.malloc(host_out.nbytes)
+        buffer = memory.malloc(host_out.nbytes)
         worker.copy_to(buffer, host_out)
 
         args = TaskArgs()
@@ -256,7 +257,7 @@ def test_cohort_blocks_land_on_distinct_clusters(st_platform, st_device_ids, tmp
         # bury whatever actually failed. Closing the worker releases it.
         if buffer is not None:
             try:
-                worker.free(buffer)
+                memory.free(buffer)
             except Exception:  # noqa: BLE001
                 pass
         worker.close()

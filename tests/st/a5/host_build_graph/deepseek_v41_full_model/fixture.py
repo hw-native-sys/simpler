@@ -128,7 +128,7 @@ class Fixture:
         _repeat_bytes(scratch[: min(rank_bytes, chunk_size)], pattern)
         handles = []
         for rank in range(RANKS):
-            handle = worker.alloc_child_tensor(rank, shape, dtype)
+            handle = worker.device_memory(worker_id=rank).malloc(rank_bytes)
             handles.append(handle)
             for offset in range(0, rank_bytes, chunk_size):
                 extent = min(chunk_size, rank_bytes - offset)

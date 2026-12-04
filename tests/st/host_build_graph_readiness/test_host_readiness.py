@@ -85,8 +85,9 @@ def test_completed_producer_supplies_native_host_access(st_platform, st_device_i
         host_control = torch.zeros(_SIZE)
         device = None
         if storage == "child":
-            device = worker.malloc(control.nbytes)
-            cleanup.callback(worker.free, device)
+            memory = worker.device_memory()
+            device = memory.malloc(control.nbytes)
+            cleanup.callback(memory.free, device)
             worker.copy_to(device, control)
             control_arg = device.tensor((_SIZE,), DataType.FLOAT32)
         elif storage == "source":

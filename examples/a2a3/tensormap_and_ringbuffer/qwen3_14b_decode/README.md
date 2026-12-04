@@ -178,7 +178,7 @@ reference at `RTOL=5e-2 / ATOL=1e-1`.
 
 ## Memory and round behavior
 
-All 20 entry tensors are allocated once with `Worker.malloc`. In
+All 20 entry tensors are allocated once through `worker.device_memory()`. In
 `--skip-golden` benchmark mode, the 19 inputs are generated and uploaded one at
 a time, so the host never retains the complete 38 GiB fixture. The flag still
 uploads valid model weights, KV cache, and paging metadata; it skips only the

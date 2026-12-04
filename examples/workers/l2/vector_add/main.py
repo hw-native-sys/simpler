@@ -16,7 +16,7 @@ Pipeline (what the @scene_test framework normally does for you):
            ▼                              ▼
     CoreCallable.build(kernel bytes)   ChipCallable.build(orch bytes + children)
                                           │
-    host arrays ──[worker.malloc + copy_to]──►  device buffers
+    host arrays ──[memory.malloc + copy_to]──►  device buffers
                                           │
                                           ▼
                     chip_handle = worker.register(chip_callable)  # before init()
