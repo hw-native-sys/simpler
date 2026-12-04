@@ -43,7 +43,7 @@ def run_case(output, platform="wsesim", device_id=0):
         windows = {}
         for region in json.loads(annotations.read_text())["regions"]:
             name = region["name"]
-            window = worker.get_base_addr(coreid=region["core_id"]) + region["offset"]
+            window = worker.device_memory().get_base_addr(coreid=region["core_id"]) + region["offset"]
             elements = region["bytes"] // weights.itemsize
             assert region["bytes"] <= window.nbytes
             windows[name] = window

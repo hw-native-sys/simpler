@@ -63,6 +63,7 @@ class CallArgumentSnapshot;
 
 class ChipRun;
 class ChipRunLane;
+struct ChipRunCancelFlag;
 class RuntimeModule;
 struct ChipRunLaneState;
 
@@ -312,7 +313,8 @@ public:
     ChipRun submit_chip_run(
         int32_t callable_id, const ChipStorageTaskArgs &args, const CallConfig &config,
         volatile int32_t *accepted_state = nullptr, int32_t accepted_value = 0, void *caller_stream = nullptr,
-        ChipRun *prepared_out = nullptr, bool framework_owned = false
+        ChipRun *prepared_out = nullptr, bool framework_owned = false,
+        std::shared_ptr<ChipRunCancelFlag> peer_cancel = nullptr
     );
     // Keep out and the stream through the last execution, including when
     // submission fails after preparation. Then call out.finalize_after_last_use().
@@ -520,6 +522,7 @@ public:
     );
     uint64_t comm_global_domain_import(uint64_t domain_id, const std::vector<uint8_t> &descriptors);
     void comm_global_domain_release(uint64_t domain_id);
+    void comm_global_domain_unmap(uint64_t domain_id);
     void comm_barrier(uint64_t comm_handle);
     void comm_destroy(uint64_t comm_handle);
     void comm_destroy_all();
@@ -529,6 +532,7 @@ public:
     std::optional<ExecutionEnvironment> execution_environment() const { return execution_environment_; }
     unsigned pipeline_depth() const { return pipeline_contract_.pipeline_depth; }
     size_t runtime_slot_count() const { return runtime_bufs_.size(); }
+    int native_prepare_mode() const;
     bool supports_concurrent_native_prepare() const;
 
     /**
@@ -920,6 +924,7 @@ private:
     CommGlobalDomainPrepareFn comm_global_domain_prepare_fn_ = nullptr;
     CommGlobalDomainImportFn comm_global_domain_import_fn_ = nullptr;
     CommGlobalDomainReleaseFn comm_global_domain_release_fn_ = nullptr;
+    CommGlobalDomainReleaseFn comm_global_domain_unmap_fn_ = nullptr;
     CommBarrierFn comm_barrier_fn_ = nullptr;
     CommDestroyFn comm_destroy_fn_ = nullptr;
     KernelSupportedFn kernel_supported_fn_ = nullptr;
@@ -930,6 +935,7 @@ private:
     std::vector<CommSession> comm_sessions_;
     std::unordered_map<uint64_t, size_t> comm_session_index_;
     std::unordered_set<uint64_t> global_domain_ids_;
+    std::unordered_set<uint64_t> unmapped_global_domain_ids_;
     uint64_t base_comm_handle_ = 0;
     // Only matching, confirmed stream stop retires a launched CCU generation.
     std::set<std::tuple<uint64_t, uint64_t, uint64_t>> unstopped_ccu_runs_;

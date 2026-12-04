@@ -117,13 +117,21 @@ void Scheduler::start(const Config &cfg) {
     }
     dispatch_round_count_.store(0, std::memory_order_relaxed);
     reservation_stall_episode_.reset();
-    stop_requested_.store(false, std::memory_order_relaxed);
+    dispatch_mode_.store(DispatchMode::RUNNING, std::memory_order_relaxed);
     running_.store(true, std::memory_order_release);
     sched_thread_ = std::thread(&Scheduler::run, this);
 }
 
+void Scheduler::stop_dispatch_for_close() {
+    // Finish any queue-to-endpoint handoff. Keep progressing existing work
+    // and control replies until the owner has recovered child Host mappings.
+    std::lock_guard<std::mutex> lk(loop_mu_);
+    auto expected = DispatchMode::RUNNING;
+    dispatch_mode_.compare_exchange_strong(expected, DispatchMode::CONTROL_ONLY, std::memory_order_release);
+}
+
 void Scheduler::request_stop() {
-    stop_requested_.store(true, std::memory_order_release);
+    dispatch_mode_.store(DispatchMode::STOPPING, std::memory_order_release);
     if (running_.load(std::memory_order_acquire)) cfg_.manager->stop_workers();
     {
         std::lock_guard<std::mutex> lk(completion_mu_);
@@ -335,7 +343,9 @@ void Scheduler::run() {
 
         // Phase 2: dispatch ready tasks. Once teardown publishes stop, the
         // existing endpoint-owned work drains but no new slot enters a worker.
-        if (!stop_requested_.load(std::memory_order_acquire)) dispatch_ready(wake_advanced || drained != 0);
+        if (dispatch_mode_.load(std::memory_order_acquire) == DispatchMode::RUNNING) {
+            dispatch_ready(wake_advanced || drained != 0);
+        }
 
 #if SIMPLER_HOST_STRACE
         const uint64_t dispatched = dispatched_total_.load(std::memory_order_relaxed) - dispatched_before;
@@ -357,7 +367,7 @@ void Scheduler::run() {
 #endif
 
         // Exit when stop requested and all workers idle
-        if (stop_requested_.load(std::memory_order_acquire)) {
+        if (dispatch_mode_.load(std::memory_order_acquire) == DispatchMode::STOPPING) {
             if (!cfg_.manager->any_busy()) {
                 // Final drain
                 while (true) {

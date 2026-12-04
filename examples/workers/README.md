@@ -32,7 +32,7 @@ workers/
     vector_add/             # One AIV kernel, TaskArgs, golden check
   l3/                       # Multi-chip examples (host-level DAG)
     multi_chip_dispatch/    # Worker(level=3) + orchestration + SubWorker
-    child_memory/           # orch.malloc + child_memory=True, weight reuse across tasks
+    child_memory/           # one rank-local device allocation reused across tasks
     device_copy_offset/     # copy_to/copy_from with offsets across the fork, no kernels
   l4/                       # Multi-machine examples (one L3 here, one over TCP or mpirun)
     vector_add_mixed_l3/    # Worker(level=4) + add_remote_worker, golden checked on both sides

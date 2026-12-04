@@ -43,7 +43,7 @@ from __future__ import annotations
 #
 # The AICPU resolution thread writes ``resolve_standalone``, which PHASE_ALIASES
 # folds into ``resolve`` for a report.
-MARKER_PHASES = frozenset({"graph_localize", "graph_queued", "graph_external_ready", "graph_publish", "graph_complete"})
+MARKER_PHASES = frozenset({"graph_localize", "graph_external_ready", "graph_publish", "graph_complete"})
 
 PHASES_BY_PRODUCER = {
     "aicpu": frozenset(
@@ -58,6 +58,7 @@ PHASES_BY_PRODUCER = {
             "async_poll",
             "graph_prepare",
             "resolve_standalone",
+            "resolution_intake",
         }
     )
     | MARKER_PHASES,
@@ -200,6 +201,7 @@ PHASE_COLORS = {
     "drain_publish": "cq_build_attempt_passed",  # inner: MMIO write_reg per subtask (the cohort launch)
     "graph_prepare": "rail_animation",  # bounded Scheduler-side Definition expansion
     # Standalone on this runtime's dedicated P thread.
+    "resolution_intake": "cq_build_running",
     "resolve": "vsync_highlight_color",  # on_task_complete: walk consumer list
     # AICore scheduler's own loop.
     "bootstrap": "rail_animation",
@@ -229,7 +231,9 @@ PHASE_REPORT_LABELS = {
     "early_dispatch": "EarlyDispatch (speculative staging)",
     "drain": "Drain (sync-start staging)",
     "state_probe": "StateProbe (Scheduler-local Dispatch Slot / Ready state)",
+    "graph_localize": "Graph Init",
     "graph_prepare": "GraphPrepare (Definition expansion)",
+    "resolution_intake": "ResolutionIntake (outer task classification)",
     "resolve": "Resolve (completion/dependency resolution)",
 }
 
@@ -254,7 +258,9 @@ OUTER_PHASES = (
     "dummy",
     "early_dispatch",
     "drain",
+    "graph_localize",
     "graph_prepare",
+    "resolution_intake",
 )
 
 # Phases that make a thread a scheduler, and phases that make it a resolution
@@ -271,7 +277,7 @@ WORK_PHASES = frozenset(
         "graph_prepare",
     }
 )
-RESOLUTION_PHASES = frozenset({"resolve", "async_poll", "dummy"})
+RESOLUTION_PHASES = frozenset({"resolution_intake", "resolve", "async_poll", "dummy"})
 
 
 def canonical_sched_phase(phase: str) -> str:
@@ -329,6 +335,8 @@ def scheduler_thread_role(records, assigned_thread_indices, thread_idx, nested_r
     is_resolution_thread = (
         has_resolution_work
         and not has_scheduler_work
-        and (has_standalone_resolve(records, nested_resolve_ids) or is_unassigned_thread)
+        and (
+            "resolution_intake" in phases or has_standalone_resolve(records, nested_resolve_ids) or is_unassigned_thread
+        )
     )
     return "resolution" if is_resolution_thread else "scheduler"

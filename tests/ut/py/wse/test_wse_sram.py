@@ -70,7 +70,7 @@ int main() {
     subprocess.run([str(binary)], check=True, timeout=20)
 
 
-@pytest.mark.parametrize("global_bytes", [0, 4096])
+@pytest.mark.parametrize("global_bytes", [0, 4097])
 def test_sram_native_contracts(tmp_path, global_bytes):
     compiler = KernelCompiler("wsesim")
     root = compiler.project_root
@@ -96,6 +96,7 @@ def test_sram_native_contracts(tmp_path, global_bytes):
 #include <cassert>
 #include <cstring>
 #include <filesystem>
+#include <unistd.h>
 #include <stdexcept>
 #include <limits>
 template <class F> void rejected(F f) {
@@ -103,10 +104,10 @@ template <class F> void rejected(F f) {
 }
 void check_group_memory(const char *directory) {
     // The test chip puts devices 3 and 4 in domain 1. The default four-wide chip splits them.
-    const std::vector<int32_t> devices{4, 2, 3};
+    const std::vector<int32_t> devices{4, 21, 3};
     wse::SramStorage reader({directory, devices, 4});
     wse::SramStorage writer({directory, devices, 3});
-    wse::SramStorage separate({directory, devices, 2});
+    wse::SramStorage separate({directory, devices, 21});
     rejected([&] { reader.bind_group_memory(3); });
     rejected([&] { wse::SramStorage({directory, {2, 3}, 4}).bind_group_memory(4); });
     rejected([&] { wse::SramStorage({directory, {4, 4}, 4}).bind_group_memory(4); });
@@ -114,15 +115,22 @@ void check_group_memory(const char *directory) {
     reader.initialize(4);
     writer.bind_group_memory(3);
     writer.initialize(3);
-    separate.bind_group_memory(2);
-    separate.initialize(2);
+    separate.bind_group_memory(21);
+    separate.initialize(21);
 
     const auto shared = reader.global_memory_backing();
     assert(shared.domain_id == 1 && !shared.charge_capacity);
     const auto owner = writer.global_memory_backing();
     assert(owner.domain_id == 1 && owner.charge_capacity && owner.file_inode == shared.file_inode);
     const auto other = separate.global_memory_backing();
-    assert(other.domain_id == 0 && other.charge_capacity && other.file_inode != shared.file_inode);
+    assert(other.domain_id == 7 && other.charge_capacity && other.file_inode == shared.file_inode);
+    const auto windows = reader.global_memory_windows();
+    assert(windows.size() == 2 && windows[0].domain_id == 1 && windows[1].domain_id == 7);
+    assert(windows[0].file_offset == 0 && windows[0].window.base == reader.window(wse::GLOBAL_MEMORY).base);
+    const auto page = static_cast<size_t>(sysconf(_SC_PAGESIZE));
+    const auto stride = (wse::DEFAULT_GLOBAL_MEMORY_BYTES + page - 1) / page * page;
+    assert(windows[1].file_offset == stride);
+    assert(separate.global_memory_windows()[1].window.base == separate.window(wse::GLOBAL_MEMORY).base);
     const auto charged = reader.committed_bytes();
     assert(writer.committed_bytes() == charged + wse::DEFAULT_GLOBAL_MEMORY_BYTES);
 
@@ -130,10 +138,21 @@ void check_group_memory(const char *directory) {
     if (writer_window.bytes) {
         std::memcpy(reinterpret_cast<void *>(writer_window.base), "KV17", 4);
         assert(std::memcmp(reinterpret_cast<void *>(reader.window(wse::GLOBAL_MEMORY).base), "KV17", 4) == 0);
-        assert(std::memcmp(reinterpret_cast<void *>(separate.window(wse::GLOBAL_MEMORY).base), "KV17", 4) != 0);
+        const auto peer = reinterpret_cast<void *>(windows[1].window.base);
+        assert(std::memcmp(peer, "KV17", 4) != 0);
+        std::memcpy(peer, "PEER", 4);
+        assert(std::memcmp(reinterpret_cast<void *>(separate.window(wse::GLOBAL_MEMORY).base), "PEER", 4) == 0);
+        rejected([&] { reader.check_application(windows[1].window.base, 1); });
+        reader.check_application(windows[0].window.base, wse::DEFAULT_GLOBAL_MEMORY_BYTES);
+        rejected([&] { reader.check_application(windows[0].window.base + windows[0].window.bytes - 1, 2); });
     }
+    const auto file = std::filesystem::directory_iterator(directory)->path();
+    assert(std::filesystem::file_size(file) == 2 * stride);
+    std::filesystem::resize_file(file, 2 * stride + 1);
+    rejected([&] { wse::SramStorage({directory, devices, 4}).bind_group_memory(4); });
     std::filesystem::remove_all(directory);
     reader.clear();
+    assert(reader.global_memory_windows().empty());
     reader.bind_group_memory(4);
     reader.initialize(4);
     assert(reader.global_memory_backing().file_inode == shared.file_inode);
@@ -141,6 +160,8 @@ void check_group_memory(const char *directory) {
     if (writer_window.bytes) {
         const auto base = reader.window(wse::GLOBAL_MEMORY).base;
         assert(std::memcmp(reinterpret_cast<void *>(base), "KV17", 4) == 0);
+        const auto peer = reader.global_memory_windows()[1].window.base;
+        assert(std::memcmp(reinterpret_cast<void *>(peer), "PEER", 4) == 0);
     }
 }
 

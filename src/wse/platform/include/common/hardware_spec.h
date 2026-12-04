@@ -25,6 +25,12 @@ struct MemoryWindow {
     uint64_t base;
     uint64_t bytes;
 };
+// One physical GM domain mapped into the calling device's address space.
+struct GlobalMemoryWindow {
+    uint32_t domain_id;
+    MemoryWindow window;
+    uint64_t file_offset;
+};
 struct SramRegion {
     uint64_t base;
     uint64_t capacity;

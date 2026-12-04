@@ -70,9 +70,7 @@ def run(devices=(0, 1), *, staged=False, output_prefix=""):
                 (np.full(128, 127, np.uint8), DataType.FP8E8M0),
                 (np.zeros((128, 64), np.float32), DataType.FLOAT32),
             ]
-            rank_buffers.append(
-                [(device_array(worker, rank, array, dtype), array.shape, dtype) for array, dtype in data]
-            )
+            rank_buffers.append([(device_array(worker, rank, array), array.shape, dtype) for array, dtype in data])
         for round_id in range(2):
             with table.host_view() as memory:
                 host = np.ndarray((4097, 64), np.uint8, buffer=memory)

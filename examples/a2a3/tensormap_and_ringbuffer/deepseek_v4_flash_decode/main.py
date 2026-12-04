@@ -31,7 +31,7 @@ across both dies, drives the comm-window protocol to completion, and terminates
 cleanly.
 
 **The parameters live in child memory.** Each of the 78 per-rank parameters is
-one ``Worker.alloc_child_tensor`` buffer on its own rank, allocated once before
+one device buffer on its own rank, allocated once before
 the first round and reused by every round: the runtime passes a device-resident
 tensor through without malloc, H2D staging or copy-back. What goes into those
 buffers is the one knob: by default the harvest's fixture is streamed in one
@@ -60,6 +60,7 @@ See README.md for provenance pins and the regeneration recipe.
 from __future__ import annotations
 
 import argparse
+import math
 import sys
 from pathlib import Path
 
@@ -73,6 +74,7 @@ from simpler.task_interface import (
     TaskArgs,
     TensorArgType,
     TensorTransfer,
+    get_element_size,
 )
 from simpler.worker import Worker
 
@@ -655,10 +657,9 @@ def _allocate_params(worker: Worker, n_ranks: int) -> dict[str, Buffer]:
         if step[0] != "param":
             continue
         spec = PARAM_SPEC_BY_NAME[step[1]]
+        nbytes = math.prod(spec.shape) * get_element_size(getattr(DataType, spec.dtype))
         for rank in range(n_ranks):
-            buffers[f"{spec.name}_r{rank}"] = worker.alloc_child_tensor(
-                worker_id=rank, shapes=spec.shape, dtype=getattr(DataType, spec.dtype)
-            )
+            buffers[f"{spec.name}_r{rank}"] = worker.device_memory(worker_id=rank).malloc(nbytes)
     return buffers
 
 

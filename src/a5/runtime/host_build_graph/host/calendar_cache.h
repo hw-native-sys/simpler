@@ -242,7 +242,9 @@ inline CalendarKey make_calendar_key(
 }
 
 inline uint64_t calendar_plan_id(const CalendarPlan &plan) {
-    return calendar_fingerprint(plan.bytes.data(), plan.bytes.size());
+    const uint64_t indices = calendar_fingerprint(plan.indices.data(), plan.indices.size() * sizeof(uint32_t));
+    const uint64_t rows = graph_hash_bytes(indices, plan.rows.data(), plan.rows.size() * sizeof(CalendarRow));
+    return graph_hash_bytes(rows, plan.joins.data(), plan.joins.size() * sizeof(CalendarLocalJoin));
 }
 
 inline std::optional<CalendarRowCost> calendar_sample_cost(const CalendarTiming &sample, uint64_t cohort_entry) {
@@ -301,15 +303,14 @@ struct CalendarTraining {
 
     void finish(const std::vector<CalendarTiming> &records) {
         const auto &order = baseline->logical_row_by_packed;
-        calendar_detail::CalendarLayout layout;
         std::vector<uint64_t> cohort_entries;
         if (std::any_of(tasks.begin(), tasks.end(), [](const auto &task) {
                 return task.sync_start;
             })) {
             calendar_detail::Shape shape;
             if (!calendar_detail::describe(tasks, cluster_count, {}, &shape) ||
-                !calendar_detail::read_calendar_layout(tasks, cluster_count, shape, *baseline, layout) ||
-                layout.rows.size() != records.size()) {
+                !calendar_detail::validate_calendar_layout(tasks, cluster_count, shape, *baseline) ||
+                baseline->rows.size() != records.size()) {
                 LOG_WARN("A5 calendar: could not identify sampled cohort rows");
                 return;
             }
@@ -317,7 +318,7 @@ struct CalendarTraining {
             // Replay a cohort from its latest entry. Early blocks can do work
             // and wait for their peers before that point.
             for (size_t i = 0; i < records.size(); ++i) {
-                const auto task = percounter_order_task_id(layout.rows[i].entry);
+                const auto task = percounter_order_task_id(baseline->rows[i].entry);
                 if (tasks[task].sync_start) cohort_entries[task] = std::max(cohort_entries[task], records[i].start);
             }
         }
@@ -325,7 +326,7 @@ struct CalendarTraining {
         size_t deferred_rows = 0;
         for (size_t i = 0; i < order.size(); ++i) {
             const uint64_t cohort_entry =
-                cohort_entries.empty() ? 0 : cohort_entries[percounter_order_task_id(layout.rows[i].entry)];
+                cohort_entries.empty() ? 0 : cohort_entries[percounter_order_task_id(baseline->rows[i].entry)];
             const auto cost = calendar_sample_cost(records[i], cohort_entry);
             if (!cost || order[i] >= costs.size() || costs[order[i]].occupancy_cycles != 0) {
                 LOG_WARN("A5 calendar: incomplete or invalid sample at row=%zu", i);
@@ -405,7 +406,14 @@ struct CalendarTraining {
         );
         const auto id = calendar_plan_id(*selected);
         const auto rows = static_cast<uint32_t>(selected->logical_row_by_packed.size());
-        const auto changed = static_cast<unsigned>(selected->bytes != baseline->bytes);
+        const auto same_table = [](const auto &a, const auto &b) {
+            return a.size() == b.size() && (a.empty() || std::memcmp(a.data(), b.data(), a.size() * sizeof(a[0])) == 0);
+        };
+        const auto changed = static_cast<unsigned>(
+            selected != baseline &&
+            (selected->indices != baseline->indices || !same_table(selected->rows, baseline->rows) ||
+             !same_table(selected->joins, baseline->joins))
+        );
         if (report_ideal) {
             report_ideal_candidates(ideal_candidates, costs, training_start);
         }

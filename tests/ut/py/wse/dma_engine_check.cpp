@@ -29,13 +29,18 @@ void must_reject(Action action) {
 int main() {
     using namespace wse;
     std::array<uint8_t, 32> src{}, dst{};
+    std::array<uint8_t, 64> gm{};
     dst.fill(0xff);
     for (size_t i = 0; i < src.size(); ++i)
         src[i] = i;
+    for (size_t i = 0; i < gm.size(); ++i)
+        gm[i] = 100 + i;
     const uint64_t from = reinterpret_cast<uint64_t>(src.data());
     const uint64_t to = reinterpret_cast<uint64_t>(dst.data());
     const std::vector<MemoryWindow> windows{{from, src.size()}, {to, dst.size()}};
-    DmaEngine engine(1, windows);
+    // Adjacent 32-byte home and peer domains share one host mapping.
+    const MemoryWindow home_gm{reinterpret_cast<uint64_t>(gm.data()), gm.size() / 2};
+    DmaEngine engine(1, windows, home_gm);
     auto port = engine.port();
     DmaDescriptor slots[DmaSlotsPerCore]{};
     DmaCompletionWord done[DmaSlotsPerCore]{};
@@ -118,17 +123,35 @@ int main() {
     engine.unbind();
     engine.unbind();
 
-    engine.bind(slots, done, {notify, sizeof(notices)});
-    const auto reused = port.submit(port.engine, 2, a);
+    engine.bind(slots, done, {notify, sizeof(notices)}, [&](const DmaTraceEntry &e) {
+        assert(e.src_core == GLOBAL_MEMORY && e.src_offset == 12 && e.dst_offset == 0);
+    });
+    auto prefetch = a;
+    prefetch.src = home_gm.base + 12;  // The last strided row ends at the home domain's last byte.
+    invalid = prefetch;
+    ++invalid.src;
+    must_reject([&] {
+        port.submit(port.engine, 2, invalid);
+    });
+    invalid.src = home_gm.base + home_gm.bytes;
+    must_reject([&] {
+        port.submit(port.engine, 2, invalid);
+    });
+    const auto reused = port.submit(port.engine, 2, prefetch);
     assert(reused.slot == first.slot && reused.id != first.id);
     must_reject([&] {
         port.test(port.engine, first);
     });
-    DmaEngine other(1, windows);
+    DmaEngine other(1, windows, {});
     auto other_port = other.port();
     must_reject([&] {
         other_port.test(other_port.engine, reused);
     });
     engine.unbind();
     assert(done[reused.slot] == reused.id);
+    for (size_t row = 0; row < prefetch.rows; ++row) {
+        for (size_t i = 0; i < prefetch.row_bytes; ++i)
+            assert(dst[row * prefetch.dst_stride_bytes + i] == gm[12 + row * prefetch.src_stride_bytes + i]);
+        assert(dst[row * prefetch.dst_stride_bytes + 4] == 0xff && dst[row * prefetch.dst_stride_bytes + 5] == 0xff);
+    }
 }

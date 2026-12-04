@@ -27,10 +27,8 @@ from .buffer import (
 from .remote_l3_limits import FRAME_HEADER_BYTES, MAX_FRAME_PAYLOAD_BYTES
 from .task_interface import MAX_TENSOR_DIMS, CallConfig, DataType
 
-# 4: ``BufferDescriptor.nbytes`` is the whole backing extent and a ``Tensor`` may carry a
-# non-zero ``byte_offset``. Version 3 interprets those fields differently even though the wire
-# layout is identical, so the frame header rejects a peer that would decode the wrong semantics.
-PROTOCOL_VERSION = 4
+# Tasks carry explicit domain identities for target-side context scalar binding.
+PROTOCOL_VERSION = 5
 MAX_STRING_BYTES = 1024
 MAX_ERROR_BYTES = 4096
 MAX_TENSORS = 4096
@@ -56,6 +54,7 @@ FRAME_FLAG_GROUP_TARGET = 0x1
 # Every defined flag bit; a frame carrying any other bit is rejected.
 FRAME_FLAGS_KNOWN = FRAME_FLAG_GROUP_TARGET
 HELLO_FEATURE_REMOTE_CHIP = 1 << 0
+FEATURE_TASK_CANCEL = 1 << 1
 MAGIC = b"SLR3"
 
 
@@ -67,6 +66,8 @@ class FrameType(enum.IntEnum):
     COMPLETION = 5
     HEALTH = 6
     SHUTDOWN = 7
+    CANCEL_TASK = 8
+    PEER_CANCEL = 11
 
 
 class ControlName(enum.IntEnum):
@@ -87,6 +88,7 @@ class ControlName(enum.IntEnum):
     RELEASE_DOMAIN = 15
     COPY_TO_DOMAIN = 16
     COPY_FROM_DOMAIN = 17
+    UNMAP_DOMAIN = 31
 
 
 class RemoteRegistryTarget(enum.IntEnum):
@@ -166,11 +168,21 @@ class RemoteTensorSidecar:
 
 
 @dataclass(frozen=True)
+class DomainContextBinding:
+    owner_instance_id: bytes
+    domain_id: int
+    generation: int
+    domain_rank: int
+    scalar_index: int
+
+
+@dataclass(frozen=True)
 class RemoteTaskArgsWire:
     tensors: tuple[Tensor, ...]
     remote_desc: tuple[RemoteTensorSidecar, ...]
     scalars: tuple[int, ...]
     inline_payload: bytes
+    domain_contexts: tuple[DomainContextBinding, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -556,6 +568,22 @@ def decode_remote_task_args(data: bytes) -> RemoteTaskArgsWire:
             else RemoteTensorSidecar(True, decode_remote_tensor_desc(reader))
         )
     scalars = tuple(reader.u64() for _ in range(scalar_count))
+    domain_count = reader.u32()
+    if domain_count > scalar_count:
+        raise ValueError("remote_wire: too many domain contexts")
+    domains = tuple(
+        DomainContextBinding(reader.raw(8, "domain owner"), reader.u64(), reader.u64(), reader.u32(), reader.u32())
+        for _ in range(domain_count)
+    )
+    indices = set()
+    for binding in domains:
+        if not any(binding.owner_instance_id) or binding.domain_id == 0 or binding.generation == 0:
+            raise ValueError("remote_wire: invalid domain identity")
+        if binding.domain_rank >= 64 or binding.scalar_index >= scalar_count or binding.scalar_index in indices:
+            raise ValueError("remote_wire: invalid or duplicate domain scalar index/rank")
+        if scalars[binding.scalar_index] != 0:
+            raise ValueError("remote_wire: domain scalar must be an unbound placeholder")
+        indices.add(binding.scalar_index)
     inline_len = reader.u32()
     if inline_len > MAX_INLINE_PAYLOAD_BYTES:
         raise ValueError("remote_wire: inline payload exceeds maximum")
@@ -565,7 +593,7 @@ def decode_remote_task_args(data: bytes) -> RemoteTaskArgsWire:
         if sidecar.present:
             assert sidecar.desc is not None
             _validate_desc(sidecar.desc, len(inline_payload))
-    return RemoteTaskArgsWire(tensors, tuple(sidecars), scalars, inline_payload)
+    return RemoteTaskArgsWire(tensors, tuple(sidecars), scalars, inline_payload, domains)
 
 
 def decode_task_payload(data: bytes) -> TaskPayloadWire:

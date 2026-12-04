@@ -8,13 +8,28 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
  */
+#include <pto/pto-inst.hpp>
+#include <wse/pipe_sync.h>
 #include "tensor.h"
 
+namespace {
+constexpr uint32_t WORDS = 1024;
+using Page = pto::GlobalTensor<int32_t, pto::Shape<1, 1, 1, 1, WORDS>, pto::Stride<WORDS, WORDS, WORDS, WORDS, 1>>;
+
+int32_t *data(const Tensor &tensor) { return reinterpret_cast<int32_t *>(tensor.buffer.addr) + tensor.start_offset; }
+}  // namespace
+
 extern "C" void kernel_entry(int64_t *args) {
-    const auto &input = *reinterpret_cast<const Tensor *>(args[0]);
-    const auto &output = *reinterpret_cast<const Tensor *>(args[1]);
-    const auto *kv = reinterpret_cast<const int32_t *>(input.buffer.addr) + input.start_offset;
-    auto *result = reinterpret_cast<int32_t *>(output.buffer.addr) + output.start_offset;
-    for (uint32_t i = 0; i < input.shapes[0]; ++i)
-        result[i] = kv[i] + 1;
+    const auto &output = *reinterpret_cast<const Tensor *>(args[2]);
+    pto::Tile<pto::TileType::Vec, int32_t, 1, WORDS> page;
+    pto::TASSIGN(page, 0);
+    for (uint32_t i = 0; i < output.shapes[0] / WORDS; ++i) {
+        const auto &input = *reinterpret_cast<const Tensor *>(args[i]);
+        Page source(data(input)), destination(data(output) + i * WORDS);
+        pto::TLOAD(page, source);
+        set_flag(PIPE_MTE2, PIPE_MTE3, EVENT_ID0);
+        wait_flag(PIPE_MTE2, PIPE_MTE3, EVENT_ID0);
+        pto::TSTORE(destination, page);
+        pipe_sync();
+    }
 }

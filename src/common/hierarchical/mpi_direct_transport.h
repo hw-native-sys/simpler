@@ -78,6 +78,7 @@ private:
         std::chrono::steady_clock::time_point last_health{};
         std::string terminal_error;
         bool shutdown_enqueued{false};
+        bool accepts_cancel{false};
     };
 
     void cancel_route(int32_t worker_id, const std::string &message);
@@ -117,6 +118,8 @@ public:
     void submit_progress_frame(const std::vector<uint8_t> &frame) override;
     bool supports_deferred_progress() const override { return deferred_progress_; }
     bool try_submit_progress_frame(const std::vector<uint8_t> &frame) override;
+    bool try_submit_peer_cancel(const std::vector<uint8_t> &frame) override;
+    void request_task_cancel(const remote_l3::FrameHeader &header) override;
     bool poll_progress_reply(remote_l3::FrameType frame_type, uint64_t sequence, std::vector<uint8_t> &reply) override;
     void shutdown() override;
 
@@ -128,6 +131,7 @@ private:
     bool deferred_progress_{false};
     std::chrono::steady_clock::time_point progress_deadline_{};
     std::optional<std::chrono::steady_clock::time_point> credit_deadline_;
+    std::vector<uint8_t> deferred_cancel_;
     std::atomic<bool> progress_active_{false};
     std::atomic<bool> closed_{false};
 };

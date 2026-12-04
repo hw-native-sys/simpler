@@ -65,19 +65,20 @@ struct GraphExecution {
     std::atomic<uint8_t> materialize_busy{0};
     std::atomic<int32_t> remaining_tasks{0};
     std::atomic<int32_t> retired_tasks{0};
-    // Incremental activation: tasks in [0, published_tasks) are fully
-    // materialized and registered, so a route pass may consider them. route_cursor
-    // is the next such task index a route pass will claim; roots below it have
-    // been pushed to the ready queue exactly once. Both advance monotonically and
-    // reset per (re)submission.
+    // M release-publishes constructed task storage. One S owns admission of
+    // each Graph, registers dependencies, then publishes its admitted prefix.
+    // P may route roots only below that second prefix. All cursors reset with
+    // this execution, including cached-definition replay.
     std::atomic<int32_t> published_tasks{0};
+    std::atomic<int32_t> admitted_tasks{0};
     std::atomic<int32_t> route_cursor{0};
     int32_t task_count{0};
     int32_t materialized_tasks{0};
     int32_t constructed_tasks{0};
     int32_t consumed_tensor_args{0};
+    bool topology_prepared{false};
     ChipTaskSlotState *outer_slot{nullptr};
-    // Immutable after localization; published_tasks bounds access to constructed entries.
+    // Shell pointers stay fixed; published_tasks bounds access to constructed entries.
     ChipTaskStorage *task_storage{nullptr};
     // Polling-progress state, one ChipTaskState byte per sub-task, in the
     // storage tail. Carries the same PENDING -> PUBLISHED -> COMPLETED meaning
@@ -187,8 +188,8 @@ static_assert(
 // keep each payload and its relative argument references in the same allocation.
 //
 // The two regions after them are this execution's own copy of the Definition's fanin
-// CSR, rows then indices, filled by value at localize because the image they come from
-// is the localizing thread's launch arguments and no peer may address it. A sub-task
+// CSR, rows then indices. Topology initialization copies them because only the
+// calling thread can read the image in its launch arguments. A sub-task
 // payload still carries no fanin region of its own: its dependencies are those rows, so
 // its fanin_count stays 0 and its fanin delta unbound.
 struct GraphExecutionStorageLayout {
@@ -251,6 +252,13 @@ inline bool graph_execution_storage_bytes(
 // after its owner returned. `graph_image_view.h` holds the view and its decoders.
 struct GraphImageView;
 
+// On A2/A3, M initializes and publishes the shell, then copies and validates
+// its topology before publishing the first prepared task prefix.
+GraphExecution *graph_execution_initialize_shell(
+    ChipTaskSlotState &outer_slot, const GraphImageView &image,
+    GraphArgumentStorage argument_storage = GraphArgumentStorage::SCALARS
+);
+bool graph_execution_prepare_topology(GraphExecution &execution, const GraphImageView &image);
 GraphExecution *graph_execution_localize(
     ChipTaskSlotState &outer_slot, const GraphImageView &image,
     GraphArgumentStorage argument_storage = GraphArgumentStorage::SCALARS
@@ -260,16 +268,13 @@ GraphMaterializeResult graph_execution_materialize_slice(
     int32_t *tasks_materialized = nullptr
 );
 
-// An outer GRAPH slot's graph_context is null until graph_execution_localize puts the
-// execution there — the task names its Definition by descriptor offset, not by a
-// context pointer — so this cast is only valid after that call. What makes it safe is
-// the boot sequence, not this slot: every
-// AICPU thread localizes a disjoint slice of the task window in classify_partition and
-// all of them barrier before runtime_init_ready_ is published, so no dispatch — and
-// therefore no caller of this function — observes an unlocalized GRAPH slot. A slot
-// whose localization failed carries nullptr.
+// M release-publishes the shell after initializing its execution header. A caller
+// may arrive before that publication; nullptr is valid and external readiness
+// must remain latched in the outer slot until M consumes it.
 inline GraphExecution *graph_execution_from_outer_slot(ChipTaskSlotState &slot) {
-    return slot.task_kind == TaskKind::GRAPH ? static_cast<GraphExecution *>(slot.graph_context) : nullptr;
+    return slot.task_kind == TaskKind::GRAPH ?
+               static_cast<GraphExecution *>(slot.graph_context.load(std::memory_order_acquire)) :
+               nullptr;
 }
 
 inline GraphExecutionPhase

@@ -153,6 +153,7 @@ def main() -> int:
     host_buffers = {}
     device_buffers = {}
     try:
+        memory = worker.device_memory(worker_id=0)
         # L3 create_buffer values are host-visible shared memory. The generated Qwen
         # artifact consumes device addresses, so allocate one child-device buffer per
         # ABI argument and transfer the initial values before the first dispatch.
@@ -170,7 +171,7 @@ def main() -> int:
                 name = spec["name"].split("__ssa_", 1)[0]
                 dtype = _dtype(spec["dtype"])
                 shape = _shape(name, spec["shape"], pages=pages)
-                device = orch.alloc_child_tensor(0, shape, torch_dtype_to_datatype(dtype).value)
+                device = memory.malloc(math.prod(shape) * dtype.itemsize)
                 orch.copy_to(device, host_buffers[name])
                 device_buffers[name] = device
 
@@ -209,7 +210,7 @@ def main() -> int:
         # release is best effort so a poisoned device does not mask the root failure.
         for device in reversed(list(device_buffers.values())):
             try:
-                worker.free(device)
+                memory.free(device)
             except Exception:
                 pass
         worker.close()

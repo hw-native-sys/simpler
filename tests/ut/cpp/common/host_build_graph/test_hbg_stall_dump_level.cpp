@@ -36,7 +36,7 @@ int SchedulerContext::prepare_block_for_dispatch(
 // tests — only the link needs them. Weak, so a target that does link a real
 // implementation keeps it. The target supplies its retirement entry separately.
 GraphExecution *__attribute__((weak))
-graph_execution_localize(ChipTaskSlotState &, const GraphImageView &, GraphArgumentStorage) {
+graph_execution_initialize_shell(ChipTaskSlotState &, const GraphImageView &, GraphArgumentStorage) {
     return nullptr;
 }
 

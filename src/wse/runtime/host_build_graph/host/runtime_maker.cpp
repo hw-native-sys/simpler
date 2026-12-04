@@ -140,7 +140,7 @@ extern "C" int build_kernel_pipeline_contract_impl(const CallConfig *config, Pip
 extern "C" int concurrent_native_prepare_supported_impl(void) {
     // HBG can materialize a complete graph into the lease-selected unpublished
     // arena bank.
-    return 1;
+    return PTO_NATIVE_PREPARE_CONCURRENT;
 }
 
 extern "C" int joined_native_launch_supported_impl(void) {
@@ -1030,7 +1030,8 @@ int32_t commit_host_plan(Runtime *runtime, const HostApi *api, HostPreparePlan &
 int32_t run_host_orchestration(
     Runtime *runtime, const HostApi *api, HostTensorAccessor &tensor_access, RuntimeContext *rt,
     DeviceArena &host_arena, const RuntimeArenaLayout &layout, uint64_t sm_size, uint64_t task_capacity,
-    void *host_orch_func_ptr, const ChipTaskArgs &orch_l2, HostPreparePlan &plan
+    void *host_orch_func_ptr, const ChipTaskArgs &orch_l2, HostPreparePlan &plan,
+    const std::vector<wse::GlobalMemoryWindow> &global_windows
 ) {
     // The dep_gen graph belongs to the orchestration that is about to run.
     dep_gen_host_graph_begin_capture();
@@ -1063,7 +1064,7 @@ int32_t run_host_orchestration(
     }
     auto &storage = *static_cast<OrchestrationScratch *>(scratch.get());
     OrchestratorState orchestrator{};
-    WseLaunchState launch_state;
+    WseLaunchState launch_state(global_windows);
     storage.swap_storage(orchestrator);
     OrchContext orch_ctx{};
     orch_ctx.orchestrator = &orchestrator;
@@ -1424,7 +1425,7 @@ extern "C" bool runtime_uses_callable_entry_table_impl() { return true; }
 extern "C" int bind_callable_to_runtime_impl(
     Runtime *runtime, const HostApi *api, const ChipStorageTaskArgs *orch_args, void *host_orch_func_ptr,
     const ArgDirection *signature, int sig_count, const uint64_t *ring_task_window, const uint64_t *ring_heap,
-    [[maybe_unused]] const uint64_t *ring_dep_pool  // polling has no dep_pool; kept for ABI stability
+    [[maybe_unused]] const uint64_t *ring_dep_pool, const std::vector<wse::GlobalMemoryWindow> &global_windows
 ) {
     if (runtime == nullptr) {
         LOG_ERROR("Runtime pointer is null");
@@ -1602,7 +1603,7 @@ extern "C" int bind_callable_to_runtime_impl(
 
     const BindPhaseMark arena_build_phase = bind_phase_begin();
     auto plan = std::make_shared<HostPreparePlan>();
-    plan->staging_bytes = required_temp_bytes == 0 ? 0 : required_temp_bytes + RetainedTempBump::kAlignment - 1;
+    plan->staging_bytes = RetainedTempBump::allocation_bytes(required_temp_bytes);
     size_t staging_capacity = 0;
     api->get_retained_temp_buffer(&plan->staging_backing, &staging_capacity);
     DeviceArena &host_arena = plan->host_arena;
@@ -1658,7 +1659,7 @@ extern "C" int bind_callable_to_runtime_impl(
         orch_l2.create_from_entry_storage(runtime->get_orch_args());
         int32_t total_tasks = run_host_orchestration(
             runtime, api, tensor_access, rt, host_arena, layout, sm_size, task_capacity, host_orch_func_ptr, orch_l2,
-            *plan
+            *plan, global_windows
         );
         const BindPhaseMark view_close_phase = bind_phase_begin();
         tensor_access.close();

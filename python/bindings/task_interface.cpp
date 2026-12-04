@@ -63,6 +63,7 @@
 #include "callable_protocol.h"
 #include "chip_run_lane.h"
 #include "chip_worker.h"
+#include "comm_context.h"
 #include "host/caller_device_buffers.h"
 #include "host/raii_scope_guard.h"
 #include "native_submission_bind.h"
@@ -2232,6 +2233,10 @@ NB_MODULE(_task_interface, m) {
 
     // --- Constants ---
     m.attr("MAX_TENSOR_DIMS") = MAX_TENSOR_DIMS;
+    m.attr("COMM_CONTEXT_ABI") = nb::make_tuple(
+        sizeof(CommContext), offsetof(CommContext, rankId), offsetof(CommContext, windowsIn),
+        offsetof(CommContext, windowsOut)
+    );
     m.attr("MAX_REGISTERED_CALLABLE_IDS") = MAX_REGISTERED_CALLABLE_IDS;
     m.attr("RUNTIME_ENV_RING_COUNT") = RUNTIME_ENV_RING_COUNT;
 #if SIMPLER_HOST_STRACE
@@ -2942,6 +2947,7 @@ NB_MODULE(_task_interface, m) {
     // --- TaskArgs (unified vector-backed builder with per-tensor TensorArgType tags) ---
     nb::class_<TaskArgs>(m, "TaskArgs", nb::is_weak_referenceable())
         .def(nb::init<>())
+        .def("_with_scalar_values", &TaskArgs::with_scalar_values, nb::arg("values"))
         .def(
             "with_ccu_bindings",
             [](const TaskArgs &self, nb::list entries) {
@@ -3782,6 +3788,10 @@ NB_MODULE(_task_interface, m) {
         .value("VALIDATED_ONLY", ChipRunPreparationDisposition::VALIDATED_ONLY)
         .value("NATIVE_PREPARED", ChipRunPreparationDisposition::NATIVE_PREPARED);
 
+    nb::class_<ChipRunCancelFlag>(m, "_ChipRunCancelFlag")
+        .def(nb::init<>())
+        .def("request", &ChipRunCancelFlag::request);
+
     nb::class_<ChipRun>(m, "_ChipRun")
         .def("done", &ChipRun::done)
         .def("_progress_observation", &ChipRun::progress_observation, nb::call_guard<nb::gil_scoped_release>())
@@ -4019,13 +4029,14 @@ NB_MODULE(_task_interface, m) {
         .def(
             "_submit_chip_run_direct",
             [](ChipWorker &self, int32_t callable_id, const ChipStorageTaskArgs &args, const CallConfig &config,
-               uintptr_t caller_stream) {
+               uintptr_t caller_stream, std::shared_ptr<ChipRunCancelFlag> peer_cancel) {
                 return self.submit_chip_run(
-                    callable_id, args, config, nullptr, 0, reinterpret_cast<void *>(caller_stream)
+                    callable_id, args, config, nullptr, 0, reinterpret_cast<void *>(caller_stream), nullptr, false,
+                    std::move(peer_cancel)
                 );
             },
             nb::arg("callable_id"), nb::arg("args"), nb::arg("config"), nb::kw_only(), nb::arg("caller_stream") = 0,
-            nb::call_guard<nb::gil_scoped_release>(),
+            nb::arg("peer_cancel").none() = nb::none(), nb::call_guard<nb::gil_scoped_release>(),
             "Submit materialized task args to the chip native-run lane without a pipeline lease and return the live "
             "run. The lane follows the runtime PipelineContract: compatible runs admit one active plus one prepared "
             "successor; otherwise this call drains its predecessor before admitting. With caller_stream, "
@@ -4536,7 +4547,11 @@ NB_MODULE(_task_interface, m) {
         )
         .def(
             "comm_global_domain_release", &ChipWorker::comm_global_domain_release, nb::arg("domain_id"),
-            "Release a prepared or imported Global CommDomain."
+            "Release the owner window after the coordinator confirms unmap on every participating rank."
+        )
+        .def(
+            "comm_global_domain_unmap", &ChipWorker::comm_global_domain_unmap, nb::arg("domain_id"),
+            "Revoke peer imports after tasks using the domain have stopped, retaining the owner window."
         )
         .def("comm_barrier", &ChipWorker::comm_barrier, nb::arg("comm_handle"), "Synchronize all ranks.")
         .def(

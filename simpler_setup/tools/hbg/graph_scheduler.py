@@ -85,18 +85,7 @@ def _group_args(group):
     ready = p["graph_external_ready"]
     execution = group.get("execution")
     prepared = group.get("preparation")
-    queued_records = p["graph_queued"]
-    preparation_start = prepared[0] if prepared else None
-    if queued_records and prepared:
-        queued_at = queued_records[0]["start_time_us"]
-        preparation_start = min(
-            [prepared[0]] + [r["start_time_us"] for r in localize if r["start_time_us"] >= queued_at]
-        )
-    queued = (
-        (queued_records[0]["start_time_us"], preparation_start)
-        if queued_records and preparation_start is not None and queued_records[0]["start_time_us"] <= preparation_start
-        else None
-    )
+    preparation_start = min([prepared[0]] + [r["start_time_us"] for r in localize]) if prepared else None
     finish = p["graph_complete"]
     return dict(
         dependencies_ready_us=ready[0]["start_time_us"] if ready else None,
@@ -114,10 +103,8 @@ def _group_args(group):
         completion_handoff_us=(
             p["graph_complete"][0]["start_time_us"] - execution[1] if p["graph_complete"] and execution else None
         ),
-        queue_wait_start_us=queued[0] if queued else None,
         first_prepare_us=prepared[0] if prepared else None,
         first_preparation_us=preparation_start,
-        queue_wait_us=queued[1] - queued[0] if queued else None,
         run_epoch=group["epoch"],
         outer_task_id=group["outer"],
         graph_index=group["index"],

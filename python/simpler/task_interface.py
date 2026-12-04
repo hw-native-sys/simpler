@@ -52,6 +52,7 @@ if TYPE_CHECKING:
 
 import _task_interface as _ti_module  # pyright: ignore[reportMissingImports]
 from _task_interface import (  # pyright: ignore[reportMissingImports]
+    COMM_CONTEXT_ABI,
     MAILBOX_ARGS_CAPACITY,
     MAILBOX_ERROR_MSG_SIZE,
     MAILBOX_FRAME_SIZE,
@@ -234,6 +235,7 @@ _assert_bindings_match_source_tree()
 from .global_comm_domain import GlobalDomainAttachment, GlobalDomainBuffer, GlobalDomainMember  # noqa: E402
 
 __all__ = [
+    "COMM_CONTEXT_ABI",
     "DataType",
     "DeviceMemoryInfo",
     "ExecutionContextRefused",
@@ -785,9 +787,20 @@ class _RemoteTensorSidecar:
 
 
 @dataclass(frozen=True)
+class _DomainContextBinding:
+    owner_instance_id: bytes
+    domain_id: int
+    generation: int
+    domain_rank: int
+    scalar_index: int
+    domain: CommDomainHandle
+
+
+@dataclass(frozen=True)
 class _RemoteTaskArgsSidecar:
     tensors: tuple[_RemoteTensorSidecar | None, ...] = ()
     inline_payload: bytes = b""
+    domain_contexts: tuple[_DomainContextBinding, ...] = ()
     host_directions: tuple[ArgDirection, ...] = ()
 
 
@@ -858,6 +871,7 @@ class RemoteTensorRef:
 class _RemoteTaskArgsStorage:
     sidecars: list[_RemoteTensorSidecar | None]
     inline_payload: bytearray
+    domain_contexts: list[_DomainContextBinding]
 
 
 _TASK_ARGS_ADD_TENSOR = TaskArgs.add_tensor
@@ -905,7 +919,7 @@ def _storage_for_remote_task_args(args: TaskArgs) -> _RemoteTaskArgsStorage:
     with _REMOTE_TASK_ARGS_STORAGE_LOCK:
         storage = _REMOTE_TASK_ARGS_STORAGE.get(args)
         if storage is None:
-            storage = _RemoteTaskArgsStorage([], bytearray())
+            storage = _RemoteTaskArgsStorage([], bytearray(), [])
             _REMOTE_TASK_ARGS_STORAGE[args] = storage
         while len(storage.sidecars) < args.tensor_count():
             storage.sidecars.append(None)
@@ -952,6 +966,23 @@ def _task_args_clear(self: TaskArgs) -> None:
         _REMOTE_TASK_ARGS_STORAGE.pop(self, None)
 
 
+def _task_args_add_domain_context(self: TaskArgs, domain: CommDomainHandle, rank: int) -> None:
+    """Append a domain context scalar, resolved on the target chip at submission."""
+    if not isinstance(domain, CommDomainHandle):
+        raise TypeError("add_domain_context requires a CommDomainHandle")
+    domain._require_ready()
+    if isinstance(rank, bool) or not isinstance(rank, int) or not 0 <= rank < len(domain.members):
+        raise ValueError("domain context rank is outside the domain")
+    ref = domain.ref
+    binding = _DomainContextBinding(
+        ref.owner_instance_id, ref.domain_id, ref.generation, rank, self.scalar_count(), domain
+    )
+    storage = _storage_for_remote_task_args(self)
+    self.add_scalar(0)
+    storage.domain_contexts.append(binding)
+
+
+TaskArgs.add_domain_context = _task_args_add_domain_context
 TaskArgs.add_tensor = _task_args_add_tensor
 TaskArgs.clear = _task_args_clear
 
@@ -977,7 +1008,7 @@ def _remote_sidecar_for(args: TaskArgs) -> _RemoteTaskArgsSidecar | None:
             _REMOTE_TASK_ARGS_STORAGE.pop(args, None)
             return None
         tensors = tuple(storage.sidecars) + (None,) * missing
-        return _RemoteTaskArgsSidecar(tensors, bytes(storage.inline_payload))
+        return _RemoteTaskArgsSidecar(tensors, bytes(storage.inline_payload), tuple(storage.domain_contexts))
 
 
 def _remote_access_label(flags: int) -> str:
@@ -1170,6 +1201,7 @@ class CommDomainHandle:
         "workers",
         "contexts",
         "allocation_id",
+        "_global",
         "_domain_size",
         "_allocation_pending",
         "_initializing",
@@ -1198,6 +1230,11 @@ class CommDomainHandle:
         "_ccu_registrations",
         "_ccu_registration_lock",
         "_ccu_registration_failed",
+        "_request_scope",
+        "_request_lock",
+        "_request_owner",
+        "_request_required",
+        "_request_error",
     )
 
     def __init__(  # noqa: PLR0913 -- preserve the L3 and legacy L4 constructor keywords
@@ -1230,9 +1267,15 @@ class CommDomainHandle:
         self._ccu_registrations = {}
         self._ccu_registration_lock = threading.RLock()
         self._ccu_registration_failed = False
+        self._request_scope = None
+        self._request_lock = threading.RLock()
+        self._request_owner = None
+        self._request_required = False
+        self._request_error = None
         self.workers = tuple(workers)
         self.contexts: dict[int, ChipDomainContext] = dict(contexts or {})
         self.allocation_id = int(allocation_id)
+        self._global = domain_id is not None
         self._allocation_pending = False
         self._initializing = False
         self._initialization_failed = False
@@ -1257,6 +1300,21 @@ class CommDomainHandle:
         self._freed = False
         self._ref = ref
         self.requested_window_size = self.mapping_size if requested_window_size is None else int(requested_window_size)
+
+    def request(self) -> contextlib.AbstractContextManager:
+        """Exclusively own a retained domain across copies and multiple Runs.
+
+        Enter outside an orchestration callback, on the thread driving those
+        Runs. Exit waits for this domain's accepted Runs, including on a body
+        exception. Concurrent and nested requests fail immediately. After the
+        first request, further data access requires a request scope.
+        """
+        self._require_ready()
+        if self.borrowed or self._request_scope is None:
+            raise RuntimeError("domain requests require the creating Worker")
+        if not self.retain_after_run:
+            raise RuntimeError("domain requests require retain_after_run=True")
+        return self._request_scope(self)
 
     def get_or_register_ccu(self, callable_handle: CallableHandle, *, ccu_id: int, worker: int):
         """Register a kernel on a domain member without launching it.

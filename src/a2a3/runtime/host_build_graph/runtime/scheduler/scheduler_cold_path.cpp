@@ -1204,10 +1204,13 @@ void SchedulerContext::bind_runtime(RuntimeContext *rt) {
 // image is attached; latches total_tasks_, sizes the per-S queues to it, and
 // folds inline-completed tasks. classify_ready_ is released after this call and
 // is what publishes total_tasks_ to the peer threads, which acquire it before
-// classify_partition reads the count.
+// incremental intake reads the count.
 // =============================================================================
 void SchedulerContext::on_graph_attached(RuntimeContext *rt, [[maybe_unused]] int32_t thread_idx, int32_t total_tasks) {
     total_tasks_ = total_tasks;
+    for (int32_t t = 0; t < thread_plan_.active_count; ++t) {
+        intake_[t] = {t, t};
+    }
 
     // Allocate the per-S CompletedTaskQueues here on the boot leader, before it
     // releases runtime_init_ready_ — no scheduler thread can push until then.
@@ -1232,11 +1235,8 @@ void SchedulerContext::on_graph_attached(RuntimeContext *rt, [[maybe_unused]] in
 #endif
     }
 
-    // The polling initial classify (seed the ready queues + wake lists for the
-    // whole graph) runs AFTER this, partitioned across all AICPU threads in
-    // classify_partition() — see AicpuExecutor::run. It is kept out of this
-    // leader-only setup so the O(total_tasks) scan is not serial on one thread
-    // while the others idle-wait for runtime_init_ready_.
+    // After parallel task reset, P/S intake disjoint outer-task strides while
+    // M independently discovers Graphs and publishes prepared task prefixes.
 
 #if SIMPLER_DFX
     // Write the core-to-thread mapping so the profiling data reflects the
@@ -1252,59 +1252,59 @@ void SchedulerContext::on_graph_attached(RuntimeContext *rt, [[maybe_unused]] in
 #endif
 }
 
-// Polling initial classify (device boot), partitioned across all AICPU threads.
-// Each thread classifies its contiguous slice of the submitted-task range
-// exactly once. Graph tasks additionally enter the materialization queue;
-// their external fanin follows the same ready/wake classification as any other
-// outer task.
-void SchedulerContext::classify_partition(int32_t thread_idx, int32_t nthreads, const GraphImageView &image) {
-    if (completed_.load(std::memory_order_acquire) || sched_->task_view.tasks == nullptr) {
-        return;
-    }
-    SharedMemoryTaskHeader &tasks = *sched_->task_view.tasks;
-    const int32_t submitted = total_tasks_;
-    // Disjoint contiguous slices covering [0, submitted): thread t owns
-    // [submitted*t/nthreads, submitted*(t+1)/nthreads). int64 math avoids overflow.
-    const int32_t lo = static_cast<int32_t>((static_cast<int64_t>(submitted) * thread_idx) / nthreads);
-    const int32_t hi = static_cast<int32_t>((static_cast<int64_t>(submitted) * (thread_idx + 1)) / nthreads);
-    for (int32_t id = lo; id < hi; id++) {
-        if (tasks.is_completed(id)) {
-            continue;  // completed on the host (hidden alloc); nothing to dispatch
+// P/S classify disjoint strides of outer tasks while dispatch is already live.
+void SchedulerContext::classify_task(int32_t id, int32_t thread_idx) {
+    auto &tasks = *sched_->task_view.tasks;
+    if (tasks.is_completed(id)) return;
+    auto &slot = tasks.get_slot_state_by_task_id(id);
+    const int32_t state = sched_->classify_fanin_state(&slot);
+    if (state < 0) {
+        sched_->push_ready_routed(&slot, thread_idx);
+    } else {
+        const int32_t producer = slot.to_payload().fanin_data()[state];
+        if (!sched_->register_wake(&tasks.get_slot_state_by_task_id(producer), &slot, thread_idx)) return;
+        if ((slot.ed_flags & ED_FLAG_CANDIDATE) != 0 && sched_->register_on_ed_publish_list(slot)) {
+            sched_->enqueue_early_dispatch_candidate(slot);
         }
+    }
+}
+
+int32_t SchedulerContext::intake_tasks(int32_t thread_idx) {
+    if (completed_.load(std::memory_order_acquire) || sched_->task_view.tasks == nullptr) return 0;
+    auto &cursor = intake_[thread_idx];
+    auto &tasks = *sched_->task_view.tasks;
+    const int32_t host_stride = thread_plan_.scheduler_count() + 1;
+    int32_t progress = 0;
+    for (int32_t n = 0; n < GRAPH_MATERIALIZE_SLICE_TASKS && cursor.next_host_task < total_tasks_; ++n) {
+        const int32_t id = cursor.next_host_task;
+        cursor.next_host_task += host_stride;
+        classify_task(id, thread_idx);
+        if (sched_->sm_header->sched_error_code.load(std::memory_order_acquire) != SIMPLER_ERROR_NONE) return -1;
+        ++progress;
+    }
+    if (!thread_plan_.has_graphs || thread_idx == thread_plan_.resolution_thread()) return progress;
+    const int32_t graph_stride = thread_plan_.scheduler_count();
+    for (int32_t n = 0; n < GRAPH_MATERIALIZE_SLICE_TASKS && cursor.next_graph_task < total_tasks_; ++n) {
+        const int32_t id = cursor.next_graph_task;
         ChipTaskSlotState &slot = tasks.get_slot_state_by_task_id(id);
-        if (slot.task_kind == TaskKind::GRAPH) {
-#if SIMPLER_DFX
-            const uint64_t localize_start = SchedulerState::graph_trace_start();
-#endif
-            const auto *execution = graph_execution_localize(slot, image);
-            if (execution == nullptr) slot.graph_context = nullptr;
-#if SIMPLER_DFX
-            SchedulerState::graph_trace_record(
-                thread_idx, SchedPhaseKind::GraphLocalize, localize_start, slot.to_descriptor().task_id,
-                execution == nullptr ? 0 : static_cast<uint32_t>(execution->task_count)
-            );
-#endif
-            if (!sched_->push_graph_prepare(&slot, slot.to_descriptor().task_id, thread_idx)) return;
-#if SIMPLER_DFX
-            SchedulerState::graph_trace_point(thread_idx, SchedPhaseKind::GraphQueued, slot.to_descriptor().task_id);
-#endif
+        if (slot.task_kind != TaskKind::GRAPH || tasks.is_completed(id)) {
+            cursor.next_graph_task += graph_stride;
+            continue;
         }
-        int32_t state = sched_->classify_fanin_state(&slot);
-        if (state < 0) {
-            if (!sched_->push_ready_routed(&slot, thread_idx)) return;
-        } else {
-            int32_t prod_local = slot.to_payload().fanin_data()[state];
-            if (!sched_->register_wake(&tasks.get_slot_state_by_task_id(prod_local), &slot, thread_idx)) return;
-            // A not-yet-ready candidate also enters the publish list, hung on
-            // its latest-submitted unpublished producer — or, when every
-            // producer is already published at intake (pre-completed fanin),
-            // goes straight to the ED queue. An already-ready task never does:
-            // there is nothing left to pre-stage ahead of.
-            if ((slot.ed_flags & ED_FLAG_CANDIDATE) != 0) {
-                if (sched_->register_on_ed_publish_list(slot)) {
-                    sched_->enqueue_early_dispatch_candidate(slot);
-                }
-            }
+        GraphExecution *execution = graph_execution_from_outer_slot(slot);
+        if (execution == nullptr) break;
+        const int32_t published = execution->published_tasks.load(std::memory_order_acquire);
+        const int32_t admitted = execution->admitted_tasks.load(std::memory_order_relaxed);
+        if (published > admitted) {
+            const int32_t end = std::min(published, admitted + GRAPH_MATERIALIZE_SLICE_TASKS);
+            sched_->admit_graph_tasks(*execution, admitted, end, thread_idx);
+            if (sched_->sm_header->sched_error_code.load(std::memory_order_acquire) != SIMPLER_ERROR_NONE) return -1;
+            progress += end - admitted;
+            if (end < execution->task_count) break;
+        } else if (admitted < execution->task_count) {
+            break;
         }
+        cursor.next_graph_task += graph_stride;
     }
+    return progress;
 }

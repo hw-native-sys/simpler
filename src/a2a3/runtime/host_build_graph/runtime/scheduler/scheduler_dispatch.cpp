@@ -1069,6 +1069,34 @@ int32_t SchedulerContext::run_resolution_thread(Runtime *runtime, int32_t thread
         int32_t published_task_count = 0;
         if (check_exit_conditions(thread_idx, header, runtime, published_task_count) == LoopAction::BREAK_LOOP) break;
 
+        if (has_pending_intake(thread_idx)) {
+#if SIMPLER_DFX
+            uint64_t intake_start = 0;
+            int16_t intake_shared_at_start[CHIP_SWIMLANE_NUM_QUEUE_SHAPES];
+            if (record_sched_phases) {
+                if (async_poll_phase.active()) flush_async_poll(get_sys_cnt_aicpu());
+                capture_shared_ready_depth(sched_, intake_shared_at_start);
+                intake_start = get_sys_cnt_aicpu();
+            }
+#endif
+            const int32_t intake_progress = intake_tasks(thread_idx);
+            if (intake_progress < 0) {
+                stop_failed_scheduler(runtime);
+                break;
+            }
+            if (intake_progress > 0) {
+                last_progress_ts = get_sys_cnt_aicpu();
+#if SIMPLER_DFX
+                if (record_sched_phases) {
+                    record_p_phase(
+                        SchedPhaseKind::ResolutionIntake, intake_start, last_progress_ts,
+                        static_cast<uint32_t>(intake_progress), intake_shared_at_start
+                    );
+                }
+#endif
+            }
+        }
+
         int32_t resolved_this_pass = 0;
         bool resolved_any = false;
 #if SIMPLER_DFX
@@ -1445,6 +1473,13 @@ int32_t SchedulerContext::resolve_and_dispatch(Runtime *runtime, int32_t thread_
             }
         }
 #endif
+
+        const int32_t intake_progress = has_pending_intake(thread_idx) ? intake_tasks(thread_idx) : 0;
+        if (intake_progress < 0) {
+            stop_failed_scheduler(runtime);
+            break;
+        }
+        made_progress = intake_progress > 0 || made_progress;
 
         bool try_pushed = false;
 

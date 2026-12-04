@@ -192,6 +192,7 @@ int comm_global_domain_import(
 }
 
 int comm_global_domain_release(uint64_t domain_id) { return PTO_RUNTIME_ERR_INTERNAL; }
+int comm_global_domain_unmap(uint64_t domain_id) { return PTO_RUNTIME_ERR_INTERNAL; }
 
 int comm_barrier(CommHandle h) { return PTO_RUNTIME_ERR_INTERNAL; }
 

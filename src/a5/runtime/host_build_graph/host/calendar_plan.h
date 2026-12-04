@@ -15,9 +15,9 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
 #include <iterator>
 #include <map>
+#include <memory>
 #include <queue>
 #include <set>
 #include <utility>
@@ -29,6 +29,10 @@
 
 namespace simpler::percounter {
 
+namespace range_calendar_detail {
+struct CalendarPeerPlan;
+}
+
 struct CalendarRowCost {
     uint64_t occupancy_cycles{1};
     uint64_t defer_tail_cycles{0};
@@ -37,11 +41,14 @@ struct CalendarRowCost {
 };
 
 struct CalendarPlan {
-    std::vector<std::byte> bytes;
+    std::vector<uint32_t> indices;
+    std::vector<CalendarRow> rows;
+    std::vector<CalendarLocalJoin> joins;
     // Stable sample indices are grouped by task, block and logical role.
     std::vector<uint32_t> logical_row_by_packed;
     range_calendar_detail::CalendarWaitPlan waits;
-    uint64_t predicted_cycles{0};
+    // Shared between binds. Each hint mode caches its own address-independent plan.
+    mutable std::array<std::shared_ptr<const range_calendar_detail::CalendarPeerPlan>, 2> peer_plans;
 };
 
 namespace calendar_detail {
@@ -284,95 +291,53 @@ inline uint64_t append_block(
     return last;
 }
 
-inline bool pack(
-    const PlacementState &state, const std::vector<TaskInput> &tasks, uint32_t row_count, uint64_t predicted,
-    CalendarPlan *out
-) {
-    const uint32_t workers = static_cast<uint32_t>(state.workers.size());
-    const uint64_t index_offset = sizeof(CalendarHeader);
-    constexpr auto alignment = alignof(CalendarRow);
-    const uint64_t index_end = index_offset + (workers + 1U) * sizeof(uint32_t);
-    const uint64_t row_offset = (index_end + alignment - 1) & ~(alignment - 1);
-    const uint64_t join_offset = row_offset + static_cast<uint64_t>(row_count) * sizeof(CalendarRow);
-    const uint64_t bytes = join_offset + state.joins.size() * sizeof(CalendarLocalJoin);
-    if (bytes > UINT32_MAX) return false;
+inline bool
+pack(const PlacementState &state, const std::vector<TaskInput> &tasks, uint32_t row_count, CalendarPlan *out) {
+    if (uint64_t{row_count} * sizeof(CalendarExecutionRow) + state.joins.size() * sizeof(CalendarLocalJoin) >
+        UINT32_MAX)
+        return false;
 
     CalendarPlan result;
-    result.bytes.resize(static_cast<size_t>(bytes));
     result.logical_row_by_packed.reserve(row_count);
-    result.predicted_cycles = predicted;
-    CalendarHeader header{
-        workers,
-        row_count,
-        static_cast<uint32_t>(state.joins.size()),
-        static_cast<uint32_t>(index_offset),
-        static_cast<uint32_t>(row_offset),
-        static_cast<uint32_t>(join_offset)
-    };
-    auto *base = result.bytes.data();
-    std::memcpy(base, &header, sizeof(header));
-    std::vector<CalendarRow> rows;
-    std::vector<uint32_t> indexes;
-    rows.reserve(row_count);
-    indexes.reserve(workers + 1);
+    result.rows.reserve(row_count);
+    result.indices.reserve(state.workers.size() + 1);
     for (const auto &lane : state.workers) {
-        indexes.push_back(static_cast<uint32_t>(rows.size()));
+        result.indices.push_back(static_cast<uint32_t>(result.rows.size()));
         for (const auto &row : lane) {
-            rows.push_back(row.row);
+            result.rows.push_back(row.row);
             result.logical_row_by_packed.push_back(row.logical);
         }
     }
-    if (rows.size() != row_count) return false;
-    indexes.push_back(row_count);
-    if (!range_calendar_detail::plan_calendar_waits(tasks, rows, indexes, state.joins.size(), result.waits))
+    if (result.rows.size() != row_count) return false;
+    result.indices.push_back(row_count);
+    if (!range_calendar_detail::plan_calendar_waits(
+            tasks, result.rows, result.indices, state.joins.size(), result.waits
+        ))
         return false;
-    std::memcpy(base + index_offset, indexes.data(), indexes.size() * sizeof(uint32_t));
-    std::memcpy(base + row_offset, rows.data(), rows.size() * sizeof(CalendarRow));
-    if (!state.joins.empty())
-        std::memcpy(base + join_offset, state.joins.data(), state.joins.size() * sizeof(CalendarLocalJoin));
+    result.joins = state.joins;
     *out = std::move(result);
     return true;
 }
 
-template <class T>
-inline bool read_table(const CalendarPlan &plan, uint32_t offset, uint32_t count, std::vector<T> *out) {
-    const uint64_t table_bytes = static_cast<uint64_t>(count) * sizeof(T);
-    if (offset > plan.bytes.size() || table_bytes > plan.bytes.size() - offset) return false;
-    out->resize(count);
-    if (count != 0) std::memcpy(out->data(), plan.bytes.data() + offset, table_bytes);
-    return true;
+inline bool valid_calendar_indices(const CalendarPlan &plan, uint32_t workers) {
+    return plan.indices.size() == workers + 1 && !plan.rows.empty() && plan.indices.front() == 0 &&
+           plan.indices.back() == plan.rows.size() && std::is_sorted(plan.indices.begin(), plan.indices.end());
 }
 
-struct CalendarLayout {
-    CalendarHeader header{};
-    std::vector<uint32_t> indices;
-    std::vector<CalendarRow> rows;
-    std::vector<CalendarLocalJoin> joins;
-};
-
-inline bool read_calendar_layout(
-    const std::vector<TaskInput> &tasks, uint32_t cluster_count, const Shape &shape, const CalendarPlan &plan,
-    CalendarLayout &layout
+inline bool validate_calendar_layout(
+    const std::vector<TaskInput> &tasks, uint32_t cluster_count, const Shape &shape, const CalendarPlan &plan
 ) {
-    if (plan.bytes.size() < sizeof(CalendarHeader) || plan.logical_row_by_packed.size() != shape.row_count)
-        return false;
-    auto &header = layout.header;
-    auto &indices = layout.indices;
-    auto &rows = layout.rows;
-    auto &joins = layout.joins;
-    std::memcpy(&header, plan.bytes.data(), sizeof(header));
-    if (header.worker_count != cluster_count * lane_count || header.row_count != shape.row_count ||
-        header.join_count > header.row_count)
-        return false;
-    if (!read_table(plan, header.index_offset, header.worker_count + 1, &indices) ||
-        !read_table(plan, header.row_offset, header.row_count, &rows) ||
-        !read_table(plan, header.join_offset, header.join_count, &joins) || indices.front() != 0 ||
-        indices.back() != header.row_count || !std::is_sorted(indices.begin(), indices.end()))
+    const auto &indices = plan.indices;
+    const auto &rows = plan.rows;
+    const auto &joins = plan.joins;
+    const uint32_t workers = cluster_count * lane_count;
+    if (!valid_calendar_indices(plan, workers) || rows.size() != shape.row_count || joins.size() > rows.size() ||
+        plan.logical_row_by_packed.size() != rows.size())
         return false;
 
     std::vector<bool> seen(shape.row_count, false);
     uint32_t joined_rows = 0;
-    for (uint32_t worker = 0; worker < header.worker_count; ++worker) {
+    for (uint32_t worker = 0; worker < workers; ++worker) {
         const uint32_t lane = worker_lane(cluster_count, worker);
         const uint32_t cluster = worker_cluster(cluster_count, worker);
         for (uint32_t i = indices[worker]; i < indices[worker + 1]; ++i) {
@@ -410,7 +375,7 @@ inline bool read_calendar_layout(
             }
         }
     }
-    if (header.join_count > joined_rows || std::any_of(seen.begin(), seen.end(), [](bool v) {
+    if (joins.size() > joined_rows || std::any_of(seen.begin(), seen.end(), [](bool v) {
             return !v;
         }))
         return false;
@@ -548,9 +513,7 @@ inline bool build_static_calendar(
         const uint32_t width = task.sync_start ? static_cast<uint32_t>(task.block_num) : 1;
         ready[{shape.tasks[id].role_mask, width}].future.push({id, data_ready[id], priority[id]});
     };
-    uint64_t predicted = 0;
     const auto release_successors = [&](uint32_t id) {
-        predicted = std::max(predicted, task_complete[id]);
         for (uint32_t successor : successors[id]) {
             data_ready[successor] = std::max(data_ready[successor], task_complete[id]);
             if (--prerequisites[successor] == 0) add_ready(successor);
@@ -668,7 +631,7 @@ inline bool build_static_calendar(
         if (reserved_done) release_successors(reserved.id);
     }
 
-    return pack(state, tasks, shape.row_count, predicted, out);
+    return pack(state, tasks, shape.row_count, out);
 }
 
 // Replay one candidate. A dependent launch pays the gap after both its inputs and
@@ -679,9 +642,8 @@ inline bool evaluate_static_calendar(
 ) {
     using namespace calendar_detail;
     Shape shape;
-    CalendarLayout layout;
     if (predicted_cycles == nullptr || !describe(tasks, cluster_count, costs, &shape) ||
-        !read_calendar_layout(tasks, cluster_count, shape, plan, layout))
+        !validate_calendar_layout(tasks, cluster_count, shape, plan))
         return false;
 
     const size_t graph_nodes = static_cast<size_t>(shape.group_count) + tasks.size();
@@ -702,11 +664,11 @@ inline bool evaluate_static_calendar(
             }
         }
     }
-    for (uint32_t worker = 0; worker < layout.header.worker_count; ++worker) {
+    for (uint32_t worker = 0; worker < cluster_count * lane_count; ++worker) {
         size_t prev_group = graph_nodes;
         uint64_t prev_occupancy = 0;
-        for (uint32_t i = layout.indices[worker]; i < layout.indices[worker + 1]; ++i) {
-            const auto &row = layout.rows[i];
+        for (uint32_t i = plan.indices[worker]; i < plan.indices[worker + 1]; ++i) {
+            const auto &row = plan.rows[i];
             const auto id = static_cast<uint32_t>(percounter_order_task_id(row.entry));
             const auto block = static_cast<uint32_t>(percounter_order_block_idx(row.entry));
             const size_t group = shape.tasks[id].first_group + (tasks[id].sync_start ? 0 : block);

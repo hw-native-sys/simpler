@@ -684,6 +684,114 @@ def test_retained_domain_serial_access_and_run_registration(domain_worker):
     assert domain.freed
 
 
+def test_domain_request_spans_runs_and_copies(domain_worker):
+    worker, members = domain_worker
+    domain = _retained(worker, members)
+    orch = worker._orch
+    assert orch is not None
+    with domain.request() as current:
+        assert current is domain
+        with pytest.raises(RuntimeError, match="nested"):
+            with domain.request():
+                pytest.fail("nested request was admitted")
+        orch.copy_to_domain(domain, 0, b"request", buffer="payload")
+        for _ in range(2):
+            worker.run(lambda current, _args, _cfg: current.get_domain(domain.ref))
+        assert orch.copy_from_domain(domain, 0, 7, buffer="payload") == b"request"
+    with pytest.raises(RuntimeError, match="requires domain.request"):
+        orch.copy_to_domain(domain, 0, b"outside", buffer="payload")
+    assert orch.get_domain(domain.ref) is domain
+    with domain.request():
+        assert orch.copy_from_domain(domain, 0, 7, buffer="payload") == b"request"
+    domain.release()
+    assert domain.freed
+
+
+def test_domain_request_rejects_another_thread_and_cached_tensor_use(domain_worker):
+    worker, members = domain_worker
+    domain = _retained(worker, members)
+    cached_args = _tensor_args(domain)
+    refusals = []
+
+    def competing_request():
+        try:
+            with domain.request():
+                refusals.append("unexpected request admission")
+        except RuntimeError as error:
+            refusals.append(str(error))
+        try:
+            worker._use_domains_for_identities(set(cached_args.identities()))
+        except RuntimeError as error:
+            refusals.append(str(error))
+
+    with domain.request():
+        thread = threading.Thread(target=competing_request)
+        thread.start()
+        thread.join(10)
+        assert not thread.is_alive()
+        assert len(refusals) == 2
+        assert all("another active request" in message for message in refusals)
+    domain.release()
+
+
+@pytest.mark.parametrize("body_error", (False, True, "interrupted_wait"))
+def test_domain_request_exit_keeps_ownership_until_related_run_wait(domain_worker, body_error):
+    worker, members = domain_worker
+    domain = _retained(worker, members)
+    waiting, finish = threading.Event(), threading.Event()
+    results = []
+
+    class PendingRun:
+        _resources = worker_mod._RunResources(request_domains={domain})
+        interrupted = False
+
+        def wait(self):
+            if body_error == "interrupted_wait" and not self.interrupted:
+                self.interrupted = True
+                raise KeyboardInterrupt
+            waiting.set()
+            assert finish.wait(10)
+            with worker._hierarchical_start_cv:
+                worker._accepted_run_handles.remove(self)
+
+    pending = PendingRun()
+
+    def request():
+        try:
+            with domain.request():
+                with worker._hierarchical_start_cv:
+                    worker._accepted_run_handles.add(pending)
+                if body_error is True:
+                    raise LookupError("request body failed")
+        except BaseException as error:
+            results.append(error)
+
+    thread = threading.Thread(target=request)
+    thread.start()
+    try:
+        assert waiting.wait(10)
+        with pytest.raises(RuntimeError, match="another active request"):
+            with domain.request():
+                pytest.fail("successor admitted before request's Run completed")
+    finally:
+        finish.set()
+        thread.join(10)
+    assert not thread.is_alive()
+    assert len(results) == int(bool(body_error))
+    if body_error == "interrupted_wait":
+        assert isinstance(results[0], KeyboardInterrupt)
+        assert pending not in worker._accepted_run_handles
+        with pytest.raises(RuntimeError, match="request cleanup is unconfirmed"):
+            with domain.request():
+                pytest.fail("interrupted request was reused")
+        return
+    if body_error is True:
+        assert isinstance(results[0], LookupError)
+    with domain.request():
+        pass
+    domain.release()
+
+
 def test_accepted_callback_can_release_while_close_drains(domain_worker):
     worker, members = domain_worker
     saved = []
@@ -1361,15 +1469,27 @@ def test_checked_device_context_validates_live_domain_and_scalar_use(domain_work
 
     worker.run(allocate)
     handle = saved[0]
+    cached_args = TaskArgs()
+    cached_args.add_scalar(17)
+    cached_args.add_domain_context(handle, 0)
 
     def reuse(_orch, _args, _cfg):
         handle.device_context(handle.workers[0], workspace_engines=("urma",))
+        sidecar = worker_mod._remote_sidecar_for(cached_args)
+        bound, remaining = worker._bind_domain_contexts(cached_args, sidecar, handle.workers[0])
+        assert remaining is None and bound.scalar(0) == 17
+        assert bound.scalar(1) == handle.local_context(0).device_ctx
+        assert cached_args.scalar(1) == 0
+        with pytest.raises(ValueError, match="target chip"):
+            worker._bind_domain_contexts(cached_args, sidecar, handle.workers[1])
         resources = worker._building_run_resources
         table = resources.live_domains if worker.level == 3 else resources.live_global_domains
         assert table[handle.name] is handle
 
     worker.run(reuse)
     handle.release()
+    with pytest.raises(ValueError, match="stale or foreign"):
+        worker._bind_domain_contexts(cached_args, worker_mod._remote_sidecar_for(cached_args), handle.workers[0])
     with pytest.raises(RuntimeError, match="released"):
         handle.device_context(handle.workers[0], workspace_engines=("urma",))
 

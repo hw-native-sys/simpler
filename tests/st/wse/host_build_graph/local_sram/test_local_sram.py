@@ -31,12 +31,13 @@ def test_fixed_sram_bounds_and_backing_lifetime(st_platform):
     worker = Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=0)
     worker.init()
     try:
-        local = worker.get_base_addr(coreid=2)
-        assert worker.get_base_addr(memory="local", coreid=2).base == local.base
-        assert worker.get_base_addr(coreid=3).base == local.base + capacities[2]
-        global_mem = worker.get_base_addr(memory="global")
+        memory = worker.device_memory()
+        local = memory.get_base_addr(coreid=2)
+        assert memory.get_base_addr(memory="local", coreid=2).base == local.base
+        assert memory.get_base_addr(coreid=3).base == local.base + capacities[2]
+        global_mem = memory.get_base_addr(memory="global")
         assert global_mem.nbytes == global_bytes
-        windows = (local, worker.get_base_addr(coreid=6), global_mem)
+        windows = (local, memory.get_base_addr(coreid=6), global_mem)
         for value, window in enumerate(windows, 1):
             worker.copy_to(window + 128, bytearray([value]))
         for value, window in enumerate(windows, 1):
@@ -64,13 +65,13 @@ def test_fixed_sram_bounds_and_backing_lifetime(st_platform):
         with pytest.raises(RuntimeError):
             worker._chip_worker.copy_from(host_pair.data_ptr(), last_byte, 2)
         with pytest.raises(ValueError):
-            worker.get_base_addr(memory="local")
+            memory.get_base_addr(memory="local")
         with pytest.raises(ValueError):
-            worker.get_base_addr(memory="global", coreid=0)
+            memory.get_base_addr(memory="global", coreid=0)
         with pytest.raises(ValueError):
-            worker.get_base_addr(memory="unknown")
+            memory.get_base_addr(memory="unknown")
         with pytest.raises((ValueError, IndexError)):
-            worker.get_base_addr(coreid=len(capacities))
+            memory.get_base_addr(coreid=len(capacities))
     finally:
         worker.close()
     with pytest.raises((ValueError, RuntimeError)):

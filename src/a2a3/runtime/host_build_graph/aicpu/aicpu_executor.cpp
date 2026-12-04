@@ -73,13 +73,9 @@ struct AicpuExecutor {
     std::atomic<int32_t> hs_arrived_{0};
     std::atomic<int32_t> hs_thread_seq_{0};
 
-    // Parallel-boot-classify coordination (see AicpuExecutor::run). classify_ready_
-    // is published by the boot leader once its leader-only orchestration setup is
-    // visible; classify_arrived_ is the barrier counting threads that finished
-    // their slice of the initial classify. reset_arrived_ separates task-state
-    // initialization from classification. All are reset between invocations.
+    // The boot leader publishes shared setup before parallel task reset.
+    // Every reset must finish before M publishes or P/S classify any task.
     std::atomic<bool> classify_ready_{false};
-    std::atomic<int32_t> classify_arrived_{0};
     std::atomic<int32_t> reset_arrived_{0};
 
     int32_t aicpu_thread_num_{0};
@@ -340,13 +336,12 @@ int32_t AicpuExecutor::run(Runtime *runtime) {
         }
 
         // Publish "leader setup done" (SM attached, task count latched, queues
-        // allocated). Threads initialize their task slices, rendezvous, then classify.
-        // runtime_init_ready_ remains false until all classification completes.
+        // allocated). Task reset joins before independent intake and preparation.
         classify_ready_.store(true, std::memory_order_release);
     }
 
     // Leader setup precedes parallel task reset. All task states precede parallel
-    // classification; all ready sets and wake lists precede dispatch.
+    // classification and Graph preparation; ready queues are populated during execution.
     while (!classify_ready_.load(std::memory_order_acquire)) {
         SPIN_WAIT_HINT();
     }
@@ -362,16 +357,7 @@ int32_t AicpuExecutor::run(Runtime *runtime) {
     while (reset_arrived_.load(std::memory_order_acquire) < aicpu_thread_num_) {
         SPIN_WAIT_HINT();
     }
-    if (!sched_ctx_.is_completed() && rt != nullptr) {
-        // This thread's own view of the Definition section, built here and passed
-        // down: a launch package belongs to the thread that entered with it.
-        sched_ctx_.classify_partition(thread_idx, aicpu_thread_num_, graph_image_view_for_reader(*runtime));
-    }
-    classify_arrived_.fetch_add(1, std::memory_order_acq_rel);
     if (thread_idx == aicpu_thread_num_ - 1) {
-        while (classify_arrived_.load(std::memory_order_acquire) < aicpu_thread_num_) {
-            SPIN_WAIT_HINT();
-        }
         runtime_init_ready_.store(true, std::memory_order_release);
     } else {
         while (!runtime_init_ready_.load(std::memory_order_acquire)) {
@@ -485,7 +471,6 @@ void AicpuExecutor::reset_entry_state() {
     hs_arrived_.store(0, std::memory_order_release);
     hs_thread_seq_.store(0, std::memory_order_release);
     classify_ready_.store(false, std::memory_order_release);
-    classify_arrived_.store(0, std::memory_order_release);
     reset_arrived_.store(0, std::memory_order_release);
     thread_idx_.store(0, std::memory_order_release);
 }

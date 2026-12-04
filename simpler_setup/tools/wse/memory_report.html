@@ -505,15 +505,15 @@
       function operation(a) {
         if (a.actor === "dma") {
           const endpoint = a.op === "read" ? "source read" : "destination write";
-          return `DMA #${a.request_id} · Core ${a.src_core} → Core ${a.core} · ${endpoint}`;
+          return `DMA #${a.request_id} · ${windowName(dmaCopy(a).read.window)} → Core ${a.core} · ${endpoint}`;
         }
         if (a.actor === "host") return a.op === "write" ? "worker.copy_to()" : "worker.copy_from()";
         if (a.footprint_bytes !== undefined) return a.instruction;
         return (a.instruction === "scalar" ? "Scalar " : "CPU ELF ") + a.op;
       }
-      const windowName = (k) => (k === "global" ? "Global memory" : k === "sync" ? "Chip synchronization SRAM" : k === "host" ? "Host" : "Core " + k.slice(5));
+      const windowName = (k) => (k === "global" ? "Global memory" : k === "sync" ? "Chip synchronization SRAM" : k === "host" ? "Host" : k.startsWith("GM ") ? k : "Core " + k.slice(5));
       const issuer = (a) =>
-        a.actor === "host" ? "Host" : "Core " + a.core + (a.actor === "dma" ? " · DMA (PE " + a.pe + ")" : " · PE " + a.pe);
+        a.actor === "host" ? "Host" : (a.device_id === undefined ? "" : "Device " + a.device_id + " / ") + "Core " + a.core + (a.actor === "dma" ? " · DMA (PE " + a.pe + ")" : " · PE " + a.pe);
       const names = (a) => {
         const parts = a.regions.map((i) => regions[i].name);
         if (a.unannotated) parts.push("Unannotated " + a.unannotated + " B");
@@ -994,9 +994,13 @@
         const jump = $("jump");
         jump.replaceChildren(new Option("Choose an access", ""), new Option("Initial placement", 0));
         const seen = new Set();
+        const shownDma = new Set();
         for (const [i, a] of accesses.entries()) {
           if (!(path === "all" || path === a.path || (path === "sram" && ["local", "remote"].includes(a.path)))) continue;
-          if (a.actor === "dma" && a.op === "write" && path !== "local") continue;
+          if (a.actor === "dma") {
+            if (shownDma.has(a.dma_event_index)) continue;
+            shownDma.add(a.dma_event_index);
+          }
           const label = paths[a.path] + " · " + operation(a) + (a.footprint_bytes === undefined ? "" : " · " + a.op);
           if (!seen.has(label)) {
             jump.add(new Option("#" + (i + 1) + " · " + label, steps.length));

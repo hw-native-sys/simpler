@@ -31,6 +31,9 @@ struct WseLaunchRecords {
     std::unordered_map<uint64_t, std::unordered_map<uint32_t, WseKernelLaunch>> definitions;
 };
 struct WseLaunchState {
+    explicit WseLaunchState(const std::vector<wse::GlobalMemoryWindow> &windows) :
+        global_windows(windows) {}
+    const std::vector<wse::GlobalMemoryWindow> &global_windows;
     std::mutex launches_mutex;
     WseLaunchRecords launches;
 };

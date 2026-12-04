@@ -697,11 +697,19 @@ class TestSubtreeCancellation:
     """
 
     def test_stuck_midinit_subtree_killpg_reaps_grandchild(self, monkeypatch):
-        import simpler.worker as worker_mod  # noqa: PLC0415
-
         # Shrink the cooperative-cleanup grace so the stuck survivor hits the
         # killpg backstop quickly.
         monkeypatch.setattr(worker_mod, "_ROLLBACK_GRACEFUL_TIMEOUT_S", 1.0)
+
+        grandchild_forked = Event()
+        startup_timeout_s = 1.0
+
+        def startup_clock():
+            # The startup deadline expires only after the intended subtree
+            # exists. Cleanup then uses the real monotonic clock.
+            return startup_timeout_s + time.monotonic() if grandchild_forked.is_set() else 0.0
+
+        monkeypatch.setattr(worker_mod, "_monotonic", startup_clock)
 
         gshm = SharedMemory(create=True, size=8)
         gbuf = gshm.buf
@@ -717,11 +725,12 @@ class TestSubtreeCancellation:
                         time.sleep(3600)
                     except BaseException:  # noqa: BLE001, PERF203
                         pass
-            struct.pack_into("q", _gbuf, 0, pid)
             # Swallow the cooperative cancel so this subtree becomes a stuck
             # survivor only killpg can reap.
             while True:
                 try:
+                    struct.pack_into("q", _gbuf, 0, pid)
+                    grandchild_forked.set()
                     time.sleep(3600)
                 except BaseException:  # noqa: BLE001, PERF203
                     pass
@@ -729,7 +738,7 @@ class TestSubtreeCancellation:
         l3 = _l3_child()
         l3.init = _fork_grandchild_then_ignore_cancel  # noqa: SLF001
 
-        w4 = Worker(level=4, num_sub_workers=0, startup_timeout_s=1.0)
+        w4 = Worker(level=4, num_sub_workers=0, startup_timeout_s=startup_timeout_s)
         w4.register(_trivial_orch)
         w4.add_worker(l3)
         try:
@@ -737,6 +746,7 @@ class TestSubtreeCancellation:
                 with pytest.raises(RuntimeError, match="deadline"):
                     w4.init()
 
+            assert grandchild_forked.is_set(), "startup deadline fired before the subtree existed"
             gpid = struct.unpack_from("q", gbuf, 0)[0]
             assert gpid > 0, "grandchild was never forked"
             # killpg reaped the whole process group: the grandchild is gone.

@@ -26,17 +26,37 @@ int32_t GraphMaterializer::run(SchedulerContext &scheduler, Runtime *runtime, in
     chip_swimlane.reset();
     chip_swimlane.chip_swimlane_enabled = scheduler.chip_swimlane_level_ != ChipSwimlaneLevel::DISABLED;
 #endif
-    // All tagged entries are localized and queued before runtime_init_ready_.
-    // M alone owns each popped Graph until its final publication returns.
-    while (scheduler.check_latched_sched_error(thread_idx, header, runtime) != LoopAction::BREAK_LOOP) {
-        TaskId identity = TaskId::invalid();
-        ChipTaskSlotState *slot = scheduler.sched_->graph_prepare_queue.pop_tagged(&identity);
-        if (slot == nullptr) break;
-        if (slot->task_kind != TaskKind::GRAPH || slot->to_descriptor().task_id != identity) {
+    // Discovery belongs to M, after P/S are released. Never collect the whole
+    // Graph list on a bootstrap leader before unrelated ready kernels can run.
+    auto &tasks = *scheduler.sched_->task_view.tasks;
+    for (int32_t id = 0; id < scheduler.total_tasks_; ++id) {
+        if (scheduler.check_latched_sched_error(thread_idx, header, runtime) == LoopAction::BREAK_LOOP) break;
+        if (tasks.is_completed(id)) continue;
+        ChipTaskSlotState *slot = &tasks.get_slot_state_by_task_id(id);
+        if (slot->task_kind != TaskKind::GRAPH) continue;
+#if SIMPLER_DFX
+        const TaskId identity = slot->to_descriptor().task_id;
+        const uint64_t init_start =
+            scheduler.chip_swimlane_level_ >= ChipSwimlaneLevel::SCHED_PHASES ? get_sys_cnt_aicpu() : 0;
+#endif
+        GraphExecution *execution = scheduler.sched_->initialize_graph_shell(*slot, image, thread_idx);
+        if (execution == nullptr) {
             scheduler.fail_scheduler(runtime, thread_idx, SIMPLER_ERROR_INVALID_ARGS);
             result_code = -1;
             break;
         }
+        if (!graph_execution_prepare_topology(*execution, image)) {
+            scheduler.fail_scheduler(runtime, thread_idx, SIMPLER_ERROR_INVALID_ARGS);
+            result_code = -1;
+            break;
+        }
+#if SIMPLER_DFX
+        SchedulerState::graph_trace_record(
+            thread_idx, SchedPhaseKind::GraphLocalize, init_start, identity,
+            static_cast<uint32_t>(execution->task_count)
+        );
+#endif
+        progress_.fetch_add(1, std::memory_order_release);
         while (scheduler.check_latched_sched_error(thread_idx, header, runtime) != LoopAction::BREAK_LOOP) {
 #if SIMPLER_DFX
             uint64_t start =

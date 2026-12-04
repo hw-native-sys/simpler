@@ -34,8 +34,9 @@ def run_case(output, platform="wsesim", device_id=0):
     worker = Worker(level=2, platform=platform, runtime="host_build_graph", device_id=device_id)
     worker.init()
     try:
-        source = worker.get_base_addr(coreid=2)
-        destination = worker.get_base_addr(coreid=6)
+        memory = worker.device_memory()
+        source = memory.get_base_addr(coreid=2)
+        destination = memory.get_base_addr(coreid=6)
         consumed = destination + 512
         args = TaskArgs()
         for window, size, direction in (

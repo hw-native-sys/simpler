@@ -124,6 +124,9 @@ public:
         orchestrator_.configure_pipeline_depth(depth, pending_depth, launch_depth, initial_admission_depth);
     }
 
+    // Stop new dispatches while keeping child control endpoints available for terminal recovery.
+    void stop_dispatch_for_close() { scheduler_.stop_dispatch_for_close(); }
+
     // Shut down the Scheduler thread and release resources.
     void close();
 

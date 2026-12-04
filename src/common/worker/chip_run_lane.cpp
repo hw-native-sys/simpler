@@ -45,6 +45,7 @@ struct ChipRunState {
     NativeRunProvenance provenance{};
     volatile int32_t *accepted_state{nullptr};
     const int32_t *peer_cancel_request{nullptr};
+    std::shared_ptr<ChipRunCancelFlag> owned_peer_cancel;
     int32_t accepted_value{0};
     ChipWorkerNativeRun native_run{};
     void *caller_stream{nullptr};
@@ -355,19 +356,15 @@ struct ChipRunLaneState {
      * host-orchestration phase state is held per pipeline slot, and everything
      * it hands to the resident collector is published under this claim.
      *
-     * The predecessor's shape does. A successor's preparation runs its own host
-     * graph build, which may read the bytes of a device argument, and what keeps
-     * that read off bytes this run has not produced is this run's declaration of
-     * what it produces — which covers only spans whose owner it could prove. A
-     * predecessor holding no borrow over every device span it names has no such
-     * proof, so it carries no preparation either: its successor prepares at the
-     * front, after it has retired. That is the same condition `joinable_shape`
-     * puts on the launch, applied to the earlier boundary.
+     * When preparation can inspect application DEVICE values, every predecessor
+     * span needs a borrow so its pending writes can be tracked. A backend that
+     * only binds their addresses can prepare behind the same FIFO head.
      */
     bool permits_native_successor(const ChipRunState &predecessor) const {
-        if (!worker->supports_concurrent_native_prepare()) return false;
         if (predecessor.phase != ChipRunState::Phase::LAUNCHED) return false;
-        return joinable_shape(predecessor);
+        const int mode = worker->native_prepare_mode();
+        if (mode <= PTO_NATIVE_PREPARE_UNAVAILABLE) return false;
+        return mode == PTO_NATIVE_PREPARE_DEVICE_ADDRESS_ONLY || joinable_shape(predecessor);
     }
 
     void prepare(const std::shared_ptr<ChipRunState> &run) {
@@ -394,9 +391,10 @@ struct ChipRunLaneState {
      * discharges whatever this identity did establish, which after a throw here is nothing.
      *
      * No direction is recorded — `ChipStorageTaskArgs` carries no tag — so the borrow says only
-     * that this run may reach those bytes, which is what a release has to respect either way. A
-     * run whose spans do not all resolve still holds the known allocations and stays on the
-     * serial path. Unknown external storage retains the caller's lifetime obligation.
+     * that this run may reach those bytes, which is what a release has to respect either way.
+     * Incomplete coverage preserves the borrows on known allocations and prevents joined launch.
+     * The caller owns the lifetime of external storage. An address-only backend can prepare a
+     * successor while such a predecessor is running.
      *
      * The span is the tensor's `nbytes()`, while the runtime's bind names `buffer.size` for the
      * same tensor. Both resolve to the containing allocation, so they agree on every question
@@ -803,9 +801,9 @@ struct ChipRunLaneState {
      * caller's. What brings it inside the scope is the borrow: a run holds one
      * over the caller allocation covering every device span it names, so the
      * caller's release is refused for as long as the device may still reach
-     * those bytes. Joined launch requires full coverage: unresolved spans keep
-     * the run on the serial path, with their lifetime guaranteed by the caller.
-     * Known allocations remain borrowed even when coverage is incomplete.
+     * those bytes. Joined launch requires full coverage for each run.
+     * The caller guarantees the lifetime of unresolved spans, and known
+     * allocations remain borrowed when coverage is incomplete.
      */
     static bool joinable_shape(const ChipRunState &run) {
         for (int32_t i = 0; i < run.args.tensor_count(); ++i) {
@@ -1704,7 +1702,8 @@ ChipRun ChipRunLane::submit(
 
 ChipRun ChipRunLane::submit(
     int32_t callable_id, const ChipStorageTaskArgs &args, const CallConfig &config, volatile int32_t *accepted_state,
-    int32_t accepted_value, void *caller_stream, ChipRun *prepared_out, ChipRunOwner owner
+    int32_t accepted_value, void *caller_stream, ChipRun *prepared_out, ChipRunOwner owner,
+    std::shared_ptr<ChipRunCancelFlag> peer_cancel
 ) {
     state_->validate_process();
     std::unique_lock<std::mutex> lk(state_->mu);
@@ -1772,6 +1771,8 @@ ChipRun ChipRunLane::submit(
     run->owner = owner;
     run->pipeline_leased = false;
     run->activated = true;
+    run->owned_peer_cancel = std::move(peer_cancel);
+    if (run->owned_peer_cancel) run->peer_cancel_request = &run->owned_peer_cancel->requested;
     state_->fifo.push_back(run);
     if (prepared_out != nullptr) *prepared_out = ChipRun(state_, run);
     try {

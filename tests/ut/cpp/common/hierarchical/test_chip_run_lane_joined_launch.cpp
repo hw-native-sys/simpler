@@ -34,6 +34,7 @@
 #include <utility>
 #include <vector>
 
+#include "../../support/scheduler_notification_cache_fixture.h"
 #include "call_config.h"
 #include "host/caller_device_buffers.h"
 #include "run_resource_arena.h"
@@ -1088,6 +1089,119 @@ TEST(ChipRunLaneJoinedLaunchTest, AThrowingJoinedLaunchPoisonsUnobservedRunsAndK
 // does when taking the reference fails.
 // ---------------------------------------------------------------------------
 
+struct CalendarQuotaBackend : scheduler_notification_test::Fixture {
+    std::unordered_map<void *, SchedulerDoneNotifications> leases;
+    std::vector<uint64_t> launches;
+    std::unordered_map<void *, uint64_t> run_ids;
+    std::vector<int> bind_results;
+
+    void install(ChipWorker &worker, size_t quota) {
+        prime_worker(worker);
+        counts.capacity_limit = quota;
+        worker.device_ctx_ = this;
+        worker.destroy_device_context_fn_ = [](void *ctx) {
+            EXPECT_EQ(static_cast<CalendarQuotaBackend *>(ctx)->cache.release(), 0);
+        };
+        worker.supports_concurrent_native_prepare_fn_ = [](void *) -> int {
+            return PTO_NATIVE_PREPARE_DEVICE_ADDRESS_ONLY;
+        };
+        worker.prepare_run_fn_ = [](void *ctx, void *runtime, int32_t id, const void *args, const CallConfig *config,
+                                    const NativeRunDescriptor *desc) {
+            prepare_run(ctx, runtime, id, args, config, desc);
+            auto &backend = *static_cast<CalendarQuotaBackend *>(ctx);
+            backend.run_ids[runtime] = desc->run_id;
+            int rc = backend.acquire(
+                backend.leases[runtime], 1, SchedulerNotificationPurpose::CALENDAR_COUNTER, desc->pipeline_slot
+            );
+            backend.bind_results.push_back(rc);
+            return rc;
+        };
+        worker.launch_run_fn_ = [](void *ctx, void *runtime) {
+            auto &backend = *static_cast<CalendarQuotaBackend *>(ctx);
+            backend.launches.push_back(backend.run_ids.at(runtime));
+            return launch_run(ctx, runtime);
+        };
+        worker.finalize_run_fn_ = [](void *ctx, void *runtime, int status) {
+            static_cast<CalendarQuotaBackend *>(ctx)->leases.erase(runtime);
+            return finalize_run(ctx, runtime, status);
+        };
+    }
+};
+
+TEST(ChipRunLaneCallerBuffersTest, AddressOnlySuccessorRetriesCalendarQuotaWaitInLaunchOrder) {
+    CalendarQuotaBackend backend;
+    ChipWorker worker;
+    backend.install(worker, 1);
+    ChipRunLane lane(worker);
+    ChipRun first = submit(lane, 101, 0, true, device_args());
+    ChipRun second = submit(lane, 102, 1, false, host_args());
+    ASSERT_EQ(backend.bind_results, (std::vector<int>{0, SIMPLER_RUNTIME_ERR_RESOURCE_WAIT}));
+    second.activate();
+    EXPECT_FALSE(second.launched());
+    g_complete[0] = true;
+    ASSERT_TRUE(first.wait_until(ChipRun::Deadline::max()));
+    ASSERT_TRUE(second.wait_until(ChipRun::Deadline::max()));
+    EXPECT_EQ(backend.bind_results.back(), 0);
+    EXPECT_EQ(backend.launches, (std::vector<uint64_t>{101, 102}));
+    lane.close();
+    worker.finalize();
+}
+
+TEST(ChipRunLaneCallerBuffersTest, AddressOnlySuccessorReclaimsCollectedCalendarPoolAndLaunchesInOrder) {
+    CalendarQuotaBackend backend;
+    ChipWorker worker;
+    backend.install(worker, 2);
+    ChipRunLane lane(worker);
+    ChipRun warm = submit(lane, 100, 0, true, device_args());
+    g_complete[0] = true;
+    ASSERT_TRUE(warm.done());
+    ChipRun first = submit(lane, 101, 0, true, device_args());
+    ASSERT_EQ(backend.counts.allocated, 2u);
+    ASSERT_TRUE(warm.wait_until(ChipRun::Deadline::max()));
+    ChipRun second = submit(lane, 102, 1, false, host_args());
+    EXPECT_EQ(backend.bind_results, (std::vector<int>{0, 0, 0}));
+    EXPECT_EQ(backend.counts.released, 1);
+    second.activate();
+    EXPECT_FALSE(second.launched());
+    g_complete[0] = true;
+    ASSERT_TRUE(first.wait_until(ChipRun::Deadline::max()));
+    ASSERT_TRUE(second.wait_until(ChipRun::Deadline::max()));
+    EXPECT_EQ(backend.launches, (std::vector<uint64_t>{100, 101, 102}));
+    lane.close();
+    worker.finalize();
+}
+
+TEST(ChipRunLaneCallerBuffersTest, AddressOnlyBackendPreparesWithoutBorrowButKeepsLaunchOrdered) {
+    for (bool successor_uses_device : {true, false}) {
+        SCOPED_TRACE(successor_uses_device ? "external DEVICE successor" : "HOST successor");
+        ChipWorker worker;
+        prime_worker(worker);
+        worker.supports_concurrent_native_prepare_fn_ = [](void *) -> int {
+            return PTO_NATIVE_PREPARE_DEVICE_ADDRESS_ONLY;
+        };
+        ChipRunLane lane(worker);
+
+        ChipRun first = submit(lane, 101, 0, true, device_args());
+        // The HOST case leaves the predecessor's external DEVICE span as the only join blocker.
+        const auto successor_args = successor_uses_device ? device_args() : host_args();
+        ChipRun second = submit(lane, 102, 1, false, successor_args);
+        EXPECT_EQ(second.preparation_disposition(), ChipRunPreparationDisposition::NATIVE_PREPARED);
+        second.activate();
+        EXPECT_FALSE(second.launched());
+        EXPECT_EQ(g_events, (Events{"prepare0", "launch0", "prepare1"}));
+
+        g_complete[0] = true;
+        EXPECT_TRUE(first.done());
+        EXPECT_TRUE(second.launched());
+        EXPECT_EQ(g_events, (Events{"prepare0", "launch0", "prepare1", "launch1"}));
+
+        g_complete[1] = true;
+        EXPECT_TRUE(second.done());
+        lane.close();
+        worker.finalize();
+    }
+}
+
 TEST(ChipRunLaneCallerBuffersTest, ABorrowedDeviceArgumentReachesTheDeviceEarly) {
     ChipWorker worker;
     prime_worker(worker);
@@ -1239,11 +1353,11 @@ TEST(ChipRunLaneCallerBuffersTest, AnUnprovenLastConsumerKeepsTheReference) {
     worker.finalize();
 }
 
-TEST(ChipRunLaneCallerBuffersTest, ARefusedPlanAbortKeepsTheWaitingRunsBorrow) {
+TEST(ChipRunLaneCallerBuffersTest, ARefusedFixedDepthPlanAbortKeepsTheWaitingRunsBorrow) {
     ChipWorker worker;
     prime_worker(worker);
     prime_caller_buffers(worker);
-    worker.automatic_admission_ = true;
+    ASSERT_FALSE(worker.automatic_admission_);
     unsigned aborts = 0;
     // The callback ABI has no capture, so the context owns the observed count.
     worker.device_ctx_ = &aborts;

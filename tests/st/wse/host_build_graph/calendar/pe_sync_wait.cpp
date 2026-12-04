@@ -112,7 +112,9 @@ int main(int argc, char **argv) {
     wse::HostCalendarSyncLayout layout{sync_region, words};
     auto binding = layout.binding();
     char error[256]{};
-    execution = wse_create_run(&d, core_count, 1, regions, core_count, nullptr, 0, &binding, 3, error, sizeof(error));
+    execution = wse_create_run_with_gm_windows(
+        &d, core_count, 1, regions, core_count, nullptr, 0, &binding, 3, error, sizeof(error)
+    );
     if (!execution) {
         std::fprintf(stderr, "%s\n", error);
         return 1;

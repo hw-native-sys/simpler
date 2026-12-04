@@ -187,6 +187,11 @@ libraries. Make those libraries discoverable by the dynamic loader on every
 host before importing Simpler, including in applications using mailbox.
 See [Building with MPI](../../../../docs/developer-guide.md#building-with-mpi).
 
+For hosts with different rank environments, set `mpi_python_executable` on the
+Worker to a wrapper present at the same absolute path on each host. Each copy
+of the wrapper sets the working directory, activates its host's environment,
+and forwards its arguments to the corresponding Python interpreter.
+
 Use the controller's reachable address for a multi-host deployment. Local
 cards come first in logical Worker order, followed by remote hosts and cards
 in the order provided. For a single host, use `controller_host="127.0.0.1"`

@@ -15,6 +15,7 @@
 #include "common/chip_swimlane_profiling.h"
 #include "common/unified_log.h"
 #include "scheduler_types.h"
+#include "tensormap_and_ringbuffer/cancelled_run_result.h"
 
 #include "scheduler/scheduler.h"
 
@@ -31,20 +32,6 @@
 class Runtime;
 struct Handshake;
 struct RuntimeContext;
-
-// Error-path retirement evidence. It does not authorize Host or Worker reuse.
-struct KernelErrorCleanup {
-    uint64_t run_epoch;
-    uint64_t task_token;
-    int32_t core_error;
-    int32_t async_error;
-    uint32_t source;
-    int32_t core;
-    uint32_t expected_cores;
-    uint32_t released_cores;
-    uint32_t drained_conditions;
-    uint32_t complete;
-};
 
 /**
  * SchedulerContext: owns all scheduler-side state and methods.
@@ -214,11 +201,14 @@ private:
     std::atomic<bool> fatal_shutdown_started_{false};
     // READY publishes completed initialization, or an opened window on startup
     // failure. REQUESTED retains an exit request before that publication. Only
-    // the operation adding the second bit owns the core's window and return gate.
+    // the operation adding the second claim bit owns the core's window and return gate.
+    // The claimant publishes RELEASED after the batch report writeback completes.
     // Indexed by core id and reset before handshake in each generation.
-    static constexpr uint8_t RETIREMENT_READY = 1;
-    static constexpr uint8_t RETIREMENT_REQUESTED = 2;
-    static constexpr uint8_t RETIREMENT_RELEASED = 4;
+    enum class RetirementBit : uint8_t { Ready, Requested, Released, Count };
+    static constexpr uint8_t RETIREMENT_READY = 1u << static_cast<uint8_t>(RetirementBit::Ready);
+    static constexpr uint8_t RETIREMENT_REQUESTED = 1u << static_cast<uint8_t>(RetirementBit::Requested);
+    static constexpr uint8_t RETIREMENT_RELEASED = 1u << static_cast<uint8_t>(RetirementBit::Released);
+    static constexpr uint8_t RETIREMENT_STATE_MASK = (1u << static_cast<uint8_t>(RetirementBit::Count)) - 1u;
     uint8_t retirement_state_[PLATFORM_MAX_CORES]{};
     std::atomic<int32_t> retirement_error_{0};
     // The active callable's registration-owned object-address table and the

@@ -114,7 +114,7 @@ class _SessionComm:
         self.statuses.append(value)
         if self.on_gate is not None:
             self.on_gate(len(self.statuses))
-        peer = (1, True, "")
+        peer = (1, True, value[2] if value[1] else "")
         if len(self.statuses) == self.failure_gate:
             peer = (1, False, "peer injected failure")
         return [value, peer]
@@ -535,6 +535,21 @@ def test_peer_failure_at_each_stage_blocks_ready_and_later_stages(session_harnes
     assert "worker_close" in state.events and state.mailbox.closed
 
 
+def test_mixed_task_protocol_fails_in_shared_startup_stage_before_hook(session_harness):
+    class OlderPeer(_SessionComm):
+        def allgather(self, value):
+            self.statuses.append(value)
+            return [value, (1, True, "")]
+
+    state = session_harness
+    comm = OlderPeer()
+    assert state.run(comm) == 1
+    assert not state.mailbox.ready
+    assert "init" not in state.events
+    assert "incompatible MPI group task coordination protocol" in state.mailbox.terminal_reason()
+    assert comm.statuses[-1][1] is False
+
+
 @pytest.mark.parametrize("stage", ["artifact", "registry", "hook", "init"])
 def test_local_startup_error_names_rank_and_stage_and_stops_before_ready(
     session_harness, hook_module, monkeypatch, tmp_path, stage
@@ -604,7 +619,8 @@ def test_wedged_processor_exits_rank_without_closing_live_hook_state(
         context.inner_worker.close = lambda: worker_closed.write_text("closed", encoding="utf-8")
         return HookState()
 
-    def stalled_processor(connection, *args):
+    def stalled_processor(connection, *args, cancellation):
+        assert cancellation is not None
         connection.sendall(encode_frame(FrameHeader(FrameType.HELLO, 11, 3, 0), b""))
         threading.Event().wait(10.0)
 

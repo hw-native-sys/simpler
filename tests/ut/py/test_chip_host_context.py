@@ -111,7 +111,7 @@ def pair() -> tuple[dict[str, Any], dict[str, Any]]:
         metadata=dict(
             timeline_origin_ns=1160000,
             split_view=dict(split, source_time_offset_us=160),
-            graph_scheduler=dict(instances=[dict(run_epoch=7, first_start_us=20, queue_wait_us=2)]),
+            graph_scheduler=dict(instances=[dict(run_epoch=7, first_start_us=20, preparation_to_execution_us=2)]),
         ),
     )
     return host, chip
@@ -127,7 +127,7 @@ def test_current_orch_selected_and_device_relative_timing_rebased_consistently()
     assert [(e["ts"], e["dur"]) for e in device] == [(40, 15), (60, 60)]
     assert device[0]["args"]["first_start_us"] == 60
     assert out["metadata"]["graph_scheduler"]["instances"][0]["first_start_us"] == 60
-    assert out["metadata"]["graph_scheduler"]["instances"][0]["queue_wait_us"] == 2
+    assert out["metadata"]["graph_scheduler"]["instances"][0]["preparation_to_execution_us"] == 2
     assert out["metadata"]["timeline_origin_ns"] == 1120000
     assert out["metadata"]["host_orch_context"]["launch_timestamp_us"] == 30
     assert out["metadata"]["split_view"]["source_time_offset_us"] == 120

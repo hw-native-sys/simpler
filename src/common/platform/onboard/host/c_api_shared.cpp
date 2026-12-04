@@ -184,7 +184,7 @@ void runtime_collect_completion_feedback_impl(const Runtime *runtime, const Host
  */
 int release_run_bindings_impl(Runtime *runtime, const HostApi *api);
 extern "C" int set_run_ccu_workspace_impl(Runtime *, uint64_t) __attribute__((weak));
-__attribute__((weak)) int concurrent_native_prepare_supported_impl(void) { return 0; }
+__attribute__((weak)) int concurrent_native_prepare_supported_impl(void) { return PTO_NATIVE_PREPARE_UNAVAILABLE; }
 /**
  * Whether this runtime publishes a device-teardown report.
  *
@@ -1567,7 +1567,7 @@ static void emit_native_run_runner_wall(OnboardNativeRunContext *state) {
 }
 
 int supports_concurrent_native_prepare_ctx(DeviceContextHandle ctx) {
-    return ctx != nullptr && concurrent_native_prepare_supported_impl() != 0 ? 1 : 0;
+    return ctx != nullptr ? concurrent_native_prepare_supported_impl() : PTO_NATIVE_PREPARE_UNAVAILABLE;
 }
 
 /**
@@ -2027,7 +2027,8 @@ static int prepare_native_run(
             static_cast<unsigned long long>(state->descriptor.generation),
             static_cast<unsigned long long>(state->descriptor.run_epoch)
         );
-        const bool allow_prepared_successor = concurrent_native_prepare_supported_impl() != 0;
+        const bool allow_prepared_successor =
+            supports_concurrent_native_prepare_ctx(ctx) > PTO_NATIVE_PREPARE_UNAVAILABLE;
         if (!runner->try_reserve_native_run(
                 state, state->descriptor.pipeline_slot, state->descriptor.arena_bank, allow_prepared_successor,
                 independent_preparation, state->identity()
@@ -2041,7 +2042,11 @@ static int prepare_native_run(
         // A retry owns the same slot but receives a fresh attempt identity.
         // Adopt before attach/reclaim/provision/bind can fail; exact-epoch
         // cleanup then settles the saved plan even if bind is never reached.
-        runner->adopt_run_plan_attempt(state->descriptor.pipeline_slot, state->descriptor.run_epoch);
+        runner->adopt_run_plan_attempt(
+            state->descriptor.pipeline_slot, state->descriptor.run_epoch,
+            !independent_preparation &&
+                supports_concurrent_native_prepare_ctx(ctx) == PTO_NATIVE_PREPARE_DEVICE_ADDRESS_ONLY
+        );
         // Names the run every workspace request inside this prepare belongs to:
         // the arena commits below and the retained-temp grow record their
         // references against this identity.
@@ -2078,7 +2083,9 @@ static int prepare_native_run(
         // fact, and a prepare that returned success would leave the caller
         // with no indication of it at all unless a later growth happened to
         // refuse. The cleanup path releases whatever this prepare had taken.
-        const int reclaim_rc = runner->reclaim_workspace_obsolete();
+        const int reclaim_rc = runner->reclaim_workspace_obsolete(
+            state->descriptor.pipeline_slot, static_cast<const ChipStorageTaskArgs *>(args)
+        );
         if (reclaim_rc != 0) return cleanup_failed_prepare(state, reclaim_rc, thread_attached);
         const int storage_rc = runner->prepare_run_storage(state->descriptor.pipeline_slot);
         if (storage_rc != 0) return cleanup_failed_prepare(state, storage_rc, thread_attached);
@@ -2536,6 +2543,10 @@ static int launch_prepared_run(OnboardNativeRunContext *state, const NativeRunJo
     LaunchProgress progress = LaunchProgress::NotStarted;
     try {
         rc = state->runner->enter_run_thread();
+        // Independent caller submissions retain their own prepared backing;
+        // their cache entry may already have been replaced by another node.
+        if (rc == 0 && !state->caller_prepared)
+            rc = state->runner->revalidate_reused_arena(state->descriptor.pipeline_slot);
         if (rc == 0) {
             state->launch_not_started_proven = false;
             DeviceRunnerBase::LaunchOutcome launch =

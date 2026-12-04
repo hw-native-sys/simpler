@@ -258,14 +258,13 @@ inline bool evaluate_calendar_events(
 ) {
     using namespace calendar_detail;
     Shape shape;
-    CalendarLayout layout;
     if (predicted_cycles == nullptr || !describe(tasks, cluster_count, row_costs, &shape) ||
-        !read_calendar_layout(tasks, cluster_count, shape, plan, layout))
+        !validate_calendar_layout(tasks, cluster_count, shape, plan))
         return false;
     const auto &waits = plan.waits;
     if (waits.task_fanins.size() != tasks.size() || waits.summarized_fanins.size() != tasks.size() ||
-        waits.row_waits.size() != layout.rows.size() || waits.row_assignments.size() != layout.rows.size() ||
-        waits.row_input_owners.size() != layout.rows.size())
+        waits.row_waits.size() != plan.rows.size() || waits.row_assignments.size() != plan.rows.size() ||
+        waits.row_input_owners.size() != plan.rows.size())
         return false;
 
     CalendarEventGraph graph(shape.row_count);
@@ -285,25 +284,25 @@ inline bool evaluate_calendar_events(
             return false;
     }
     std::vector<CalendarMixEvents> mix;
-    mix.reserve(layout.joins.size());
-    for (size_t i = 0; i < layout.joins.size(); ++i) {
+    mix.reserve(plan.joins.size());
+    for (size_t i = 0; i < plan.joins.size(); ++i) {
         mix.push_back({graph.add_event(), graph.add_event()});
     }
 
-    std::vector<size_t> input_releases(layout.rows.size(), initial);
+    std::vector<size_t> input_releases(plan.rows.size(), initial);
     const bool use_fusion = allow_fused_fanins && !waits.fused_fanin_credits.empty();
     std::vector<bool> has_defer(use_fusion ? tasks.size() : 0);
-    for (size_t i = 0; i < layout.rows.size(); ++i) {
+    for (size_t i = 0; i < plan.rows.size(); ++i) {
         if (waits.row_input_owners[i] == i) input_releases[i] = graph.add_event();
         if (use_fusion && row_cost(row_costs, plan.logical_row_by_packed[i]).defer_tail_cycles != 0)
-            has_defer[percounter_order_task_id(layout.rows[i].entry)] = true;
+            has_defer[percounter_order_task_id(plan.rows[i].entry)] = true;
     }
 
-    for (uint32_t worker = 0; worker < layout.header.worker_count; ++worker) {
+    for (uint32_t worker = 0; worker < cluster_count * lane_count; ++worker) {
         size_t previous_retire = initial;
         const uint32_t lane = worker_lane(cluster_count, worker);
-        for (uint32_t i = layout.indices[worker]; i < layout.indices[worker + 1]; ++i) {
-            const auto &row = layout.rows[i];
+        for (uint32_t i = plan.indices[worker]; i < plan.indices[worker + 1]; ++i) {
+            const auto &row = plan.rows[i];
             const auto id = static_cast<uint32_t>(percounter_order_task_id(row.entry));
             const auto &task = tasks[id];
             auto &events = task_events[id];
@@ -322,7 +321,7 @@ inline bool evaluate_calendar_events(
             previous_retire = retire;
 
             const bool is_mix = row.local_join != CALENDAR_NO_JOIN;
-            const bool leader = !is_mix || layout.joins[row.local_join].leader_lane == lane;
+            const bool leader = !is_mix || plan.joins[row.local_join].leader_lane == lane;
             const auto assignment = waits.row_assignments[i];
             if (assignment.count != 0 && (!waits.row_waits[i] || !waits.summarized_fanins[id])) return false;
 

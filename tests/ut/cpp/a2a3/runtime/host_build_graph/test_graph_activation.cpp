@@ -32,6 +32,7 @@
 #include "scheduler/scheduler.h"
 #include "host_build_graph/host/orchestrator.h"
 #include "host_build_graph/shared_memory.h"
+#include "common/host_build_graph/hbg_graph_image_test_support.h"
 
 class GraphActivationTest : public ::testing::Test {
 protected:
@@ -100,7 +101,7 @@ TEST_F(GraphActivationTest, WakeRoutesConsumerWhenProducerCompletedBeforeRegiste
     EXPECT_EQ(out[0], &tasks[1].slot);
 }
 
-// graph_incremental_publish routes a sub-task whose producers are all COMPLETED at
+// admit_graph_tasks routes a sub-task whose producers are all COMPLETED at
 // publish time, and wake-chains one with a still-pending producer so it
 // routes exactly once that producer completes and drains its wake list.
 TEST_F(GraphActivationTest, IncrementalPublishRoutesCompletedDepsAndWakeChainsPending) {
@@ -119,8 +120,8 @@ TEST_F(GraphActivationTest, IncrementalPublishRoutesCompletedDepsAndWakeChainsPe
     exec.fanin_offsets = fanin_offsets.data();
     exec.fanin_indices = fanin_indices.data();
 
-    sched.graph_incremental_publish(exec, 0, 4, 0);
-    EXPECT_EQ(exec.published_tasks.load(), 4);
+    sched.admit_graph_tasks(exec, 0, 4, 0);
+    EXPECT_EQ(exec.admitted_tasks.load(), 4);
 
     ChipTaskSlotState *out[4];
     ASSERT_EQ(sched.get_ready_tasks_batch(sched.ready_queues, ResourceShape::AIC, out, 4), 1)
@@ -235,32 +236,32 @@ protected:
 
 TEST_F(GraphRootRoutingTest, ExternalReadyFirstRoutesEachPublishedSlice) {
     EXPECT_EQ(sched.signal_graph_external_ready(shell, 0), 0);
-    sched.graph_incremental_publish(execution, 0, 2, 0);
+    sched.admit_graph_tasks(execution, 0, 2, 0);
     EXPECT_EQ(graph_execution_phase(execution), GraphExecutionPhase::SUBMITTED);
     EXPECT_EQ(execution.route_cursor.load(), 2);
     expect_routed_range(0, 2);
 
     graph_execution_set_phase(execution, GraphExecutionPhase::MATERIALIZED);
-    sched.graph_incremental_publish(execution, 2, TASK_COUNT, 0);
+    sched.admit_graph_tasks(execution, 2, TASK_COUNT, 0);
     expect_routed_range(2, TASK_COUNT);
     EXPECT_EQ(sched.signal_graph_external_ready(shell, 0), 0);
     expect_routed_range(0, 0);
 }
 
 TEST_F(GraphRootRoutingTest, PublishedRootsReleaseBeforeFullMaterialization) {
-    sched.graph_incremental_publish(execution, 0, 2, 0);
+    sched.admit_graph_tasks(execution, 0, 2, 0);
     expect_routed_range(0, 0);
     EXPECT_EQ(sched.signal_graph_external_ready(shell, 0), 2);
     EXPECT_EQ(graph_execution_phase(execution), GraphExecutionPhase::SUBMITTED);
     expect_routed_range(0, 2);
 
-    sched.graph_incremental_publish(execution, 2, TASK_COUNT, 0);
+    sched.admit_graph_tasks(execution, 2, TASK_COUNT, 0);
     expect_routed_range(2, TASK_COUNT);
 }
 
 TEST_F(GraphRootRoutingTest, MaterializedFirstWaitsForExternalReady) {
     graph_execution_set_phase(execution, GraphExecutionPhase::MATERIALIZED);
-    sched.graph_incremental_publish(execution, 0, TASK_COUNT, 0);
+    sched.admit_graph_tasks(execution, 0, TASK_COUNT, 0);
     EXPECT_EQ(execution.route_cursor.load(), 0);
     expect_routed_range(0, 0);
 
@@ -272,18 +273,55 @@ TEST_F(GraphRootRoutingTest, MaterializedFirstWaitsForExternalReady) {
 }
 
 TEST_F(GraphRootRoutingTest, ConcurrentFinalPublicationAndReadinessRouteEveryRootOnce) {
-    sched.graph_incremental_publish(execution, 0, 4, 0);
+    sched.admit_graph_tasks(execution, 0, 4, 0);
     expect_routed_range(0, 0);
     std::atomic<bool> start{false};
     std::thread publisher([&] {
         while (!start.load(std::memory_order_acquire))
             std::this_thread::yield();
         graph_execution_set_phase(execution, GraphExecutionPhase::MATERIALIZED);
-        sched.graph_incremental_publish(execution, 4, TASK_COUNT, 0);
+        sched.admit_graph_tasks(execution, 4, TASK_COUNT, 0);
     });
     start.store(true, std::memory_order_release);
     sched.signal_graph_external_ready(shell, 0);
     publisher.join();
     EXPECT_EQ(execution.route_cursor.load(), TASK_COUNT);
     expect_routed_range(0, TASK_COUNT);
+}
+
+TEST_F(GraphActivationTest, ShellReadinessCannotRouteUnpreparedTasks) {
+    const auto definition = make_test_definition(0x1234, 0x1000);
+    const TestDefinitionObject object(definition);
+    for (bool early_ready : {false, true}) {
+        OuterHeap heap(definition, 0xAA);
+        auto *execution = heap.initialize_execution(object, 0x2000, 17, true);
+        ASSERT_NE(execution, nullptr);
+        auto &outer = *execution->outer_slot;
+        outer.to_descriptor().task_id = TaskId::make_global(7);
+        if (early_ready) {
+            outer.graph_context = nullptr;
+            EXPECT_EQ(sched.signal_graph_external_ready(outer, 0), 0);
+            execution = sched.initialize_graph_shell(outer, heap.image(), 0);
+            ASSERT_NE(execution, nullptr);
+        }
+        ChipTaskSlotState *ready[2]{};
+        EXPECT_EQ(sched.graph_route_ready_roots(*execution, 0), 0);
+        ASSERT_TRUE(graph_execution_prepare_topology(*execution, heap.image()));
+        EXPECT_EQ(sched.graph_route_ready_roots(*execution, 0), 0);
+        ASSERT_EQ(sched.prepare_graph_task(outer, heap.image(), 0, 1), GraphMaterializeResult::PENDING);
+        sched.admit_graph_tasks(*execution, 0, 1, 0);
+        if (!early_ready) {
+            EXPECT_EQ(sched.get_ready_tasks_batch(sched.ready_queues, ResourceShape::AIC, ready, 2), 0);
+            EXPECT_EQ(sched.signal_graph_external_ready(outer, 0), 1);
+        }
+        EXPECT_EQ(sched.signal_graph_external_ready(outer, 0), 0);
+        ASSERT_EQ(sched.get_ready_tasks_batch(sched.ready_queues, ResourceShape::AIC, ready, 2), 1);
+        EXPECT_EQ(ready[0], &execution->task_at(0).slot);
+        EXPECT_EQ(sched.get_ready_tasks_batch(sched.ready_queues, ResourceShape::AIC, ready, 2), 0);
+        EXPECT_EQ(execution->published_tasks.load(), 1);
+        EXPECT_EQ(sched.prepare_graph_task(outer, heap.image(), 0, 1), GraphMaterializeResult::MATERIALIZED);
+        sched.admit_graph_tasks(*execution, 1, 2, 0);
+        EXPECT_EQ(execution->published_tasks.load(), 2);
+        EXPECT_EQ(sched.get_ready_tasks_batch(sched.ready_queues, ResourceShape::AIC, ready, 2), 0);
+    }
 }

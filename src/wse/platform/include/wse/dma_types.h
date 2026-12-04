@@ -34,7 +34,7 @@ struct DmaEvent {
 struct DmaDescriptor {
     DmaTransfer transfer;
     uint64_t id, row, byte_in_row;
-    uint32_t src_core;
+    int32_t src_core;  // GLOBAL_MEMORY for the submitting Device's home GM window.
 };
 using DmaCompletionWord = uint64_t;
 

@@ -23,6 +23,7 @@ from typing import Any
 # fail the import instead of silently degrading to plain struct reads.
 from _task_interface import (  # pyright: ignore[reportMissingImports]
     _mailbox_load_i32,
+    _mailbox_load_u64,
     _mailbox_store_i32,
     _mailbox_wait_i32,
 )
@@ -54,7 +55,11 @@ _OFF_ERROR_BYTES = 76
 # Header bytes [_OFF_RESERVED, MAILBOX_HEADER_BYTES) are reserved in protocol
 # version 1: the creator zeroes them and every attach path rejects non-zero
 # reserved bytes, so a future version can assign them.
-_OFF_RESERVED = 80
+_OFF_CANCEL_SEQUENCE = 80
+_OFF_FIRST_ERROR_BYTES = 88
+_OFF_LAUNCHER_EXIT_STATUS = 92
+_OFF_LAUNCHER_EXITED = 96
+_OFF_RESERVED = 100
 
 # Per-rank error messages are capped before serializing so the gathered JSON
 # stays parseable inside MAILBOX_ERROR_BYTES instead of being clipped into
@@ -268,6 +273,19 @@ class MpiGroupMailbox:
     def request_state(self) -> MailboxRequestState:
         return MailboxRequestState(self._load_i32(_OFF_REQUEST_STATE))
 
+    def cancel_requested(self, sequence: int) -> bool:
+        # The channel publishes one TASK batch at a time under a monotonically
+        # increasing sequence. A cancel for an older batch cannot match this one.
+        return int(_mailbox_load_u64(self._address + _OFF_CANCEL_SEQUENCE)) == sequence
+
+    def publish_first_error(self, sequence: int, error: MpiRankError) -> None:
+        self._validate_active_sequence(sequence)
+        # A failed command has no successful response payload. Keep its first
+        # diagnostic here while the error area remains available for final gather.
+        data = _encode_rank_errors((error,))
+        self._write_bytes(MAILBOX_RESPONSE_OFFSET, data)
+        self._store_i32(_OFF_FIRST_ERROR_BYTES, len(data))
+
     def manifest(self) -> dict[str, Any]:
         return {
             "name": self.name,
@@ -325,6 +343,7 @@ class MpiGroupMailbox:
         self._write_u32(_OFF_REQUEST_BYTES, len(data))
         self._write_u32(_OFF_RESPONSE_COUNT, 0)
         self._write_u32(_OFF_RESPONSE_BYTES, 0)
+        self._store_i32(_OFF_FIRST_ERROR_BYTES, 0)
         self._write_u32(_OFF_ERROR_BYTES, 0)
         ready_state = (
             MailboxRequestState.SHUTDOWN_READY
@@ -396,6 +415,8 @@ class MpiGroupMailbox:
         if self._read_u64(_OFF_SEQUENCE_ID) != int(sequence_id):
             raise MpiGroupError("MPI group mailbox result sequence does not match the request")
         state = self.request_state
+        if self._load_i32(_OFF_LAUNCHER_EXITED):
+            raise MpiGroupError(self.terminal_reason())
         if state is MailboxRequestState.TASK_DONE:
             response_bytes = self._read_u32(_OFF_RESPONSE_BYTES)
             response_count = self._read_u32(_OFF_RESPONSE_COUNT)
@@ -421,16 +442,49 @@ class MpiGroupMailbox:
             raise MpiGroupError(message)
         raise MpiGroupError(f"MPI group mailbox result is not ready (state={state.name})")
 
+    def launcher_exited(self, status: int) -> None:
+        if self.group_state in (MailboxGroupState.TERMINAL, MailboxGroupState.CLOSED):
+            return
+        # The launcher monitor owns these words. A reader may already be
+        # copying a published rank error; leave the request state and bytes intact.
+        self._store_i32(_OFF_LAUNCHER_EXIT_STATUS, status)
+        self._store_i32(_OFF_LAUNCHER_EXITED, 1)
+        self._store_i32(_OFF_GROUP_STATE, int(MailboxGroupState.TERMINAL))
+
     def mark_terminal(self, reason: str) -> None:
-        data = str(reason).encode("utf-8")[:MAILBOX_ERROR_BYTES]
+        if self.group_state is MailboxGroupState.TERMINAL:
+            return
+        state = self.request_state
+        if state is MailboxRequestState.TASK_FAILED:
+            self._store_i32(_OFF_GROUP_STATE, int(MailboxGroupState.TERMINAL))
+            return
+        data = str(reason).encode("utf-8")
+        if state is MailboxRequestState.TASK_ACCEPTED:
+            size = self._load_i32(_OFF_FIRST_ERROR_BYTES)
+            if 0 < size <= MAILBOX_ERROR_BYTES:
+                data = self._read_bytes(MAILBOX_RESPONSE_OFFSET, size) + b"; " + data
+        if len(data) > MAILBOX_ERROR_BYTES:
+            data = data[:MAILBOX_ERROR_BYTES].decode("utf-8", errors="ignore").encode("utf-8")
         self._write_bytes(MAILBOX_ERROR_OFFSET, data)
         self._write_u32(_OFF_ERROR_BYTES, len(data))
         self._store_i32(_OFF_GROUP_STATE, int(MailboxGroupState.TERMINAL))
         self._store_i32(_OFF_REQUEST_STATE, int(MailboxRequestState.TASK_FAILED))
 
     def terminal_reason(self) -> str:
-        error_bytes = min(self._read_u32(_OFF_ERROR_BYTES), MAILBOX_ERROR_BYTES)
-        return self._read_bytes(MAILBOX_ERROR_OFFSET, error_bytes).decode("utf-8", errors="replace")
+        exited = self._load_i32(_OFF_LAUNCHER_EXITED)
+        state = self.request_state
+        prior = b""
+        if not exited or state is MailboxRequestState.TASK_FAILED:
+            prior = self._read_bytes(MAILBOX_ERROR_OFFSET, min(self._read_u32(_OFF_ERROR_BYTES), MAILBOX_ERROR_BYTES))
+        elif state is MailboxRequestState.TASK_ACCEPTED:
+            size = self._load_i32(_OFF_FIRST_ERROR_BYTES)
+            if 0 < size <= MAILBOX_ERROR_BYTES:
+                prior = self._read_bytes(MAILBOX_RESPONSE_OFFSET, size)
+        reason = prior.decode("utf-8", errors="replace")
+        if exited:
+            status = self._load_i32(_OFF_LAUNCHER_EXIT_STATUS)
+            return (reason + "; " if reason else "") + f"mpirun exited unexpectedly with status {status}"
+        return reason
 
     def wait_request_state(self, expected: MailboxRequestState, *, timeout_s: float) -> None:
         """Block until the request word differs from ``expected``, a peer wakes
