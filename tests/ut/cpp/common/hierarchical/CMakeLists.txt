@@ -103,6 +103,7 @@ hierarchical_case(test_pipeline_contract_loader.cpp
         RUNTIME_LIBRARY_ROOT="${SIMPLER_REPO_ROOT}/build/lib")
 
 simpler_ut_glob_cases(hierarchical_case)
+target_sources(test_chip_run_lane_joined_launch PRIVATE ${CMAKE_SOURCE_DIR}/support/chip_run_allocation_fault.cpp)
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_link_options(test_device_execution_owners PRIVATE "LINKER:--wrap=pthread_atfork")

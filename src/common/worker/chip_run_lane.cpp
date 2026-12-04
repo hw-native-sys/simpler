@@ -1644,26 +1644,33 @@ ChipRun ChipRunLane::submit(
         dispatch_id < executing_front->dispatch_id) {
         throw RunPreparationRefused("chip run lane cannot reorder before an active dispatch");
     }
-    auto run = std::make_shared<ChipRunState>();
-    run->callable_id = callable_id;
-    run->args = args;
-    run->config = config;
-    run->lease = lease;
-    run->run_id = run_id;
-    run->dispatch_id = dispatch_id;
-    run->provenance = provenance;
-    run->accepted_state = accepted_state;
-    run->accepted_value = accepted_value;
-    run->pipeline_leased = true;
-    run->activated = activated;
-    state_->generations[lease.slot_id] = lease.generation;
-    auto position = std::upper_bound(
-        state_->fifo.begin(), state_->fifo.end(), dispatch_id,
-        [](uint64_t id, const std::shared_ptr<ChipRunState> &candidate) {
-            return id < candidate->dispatch_id;
-        }
-    );
-    state_->fifo.insert(position, run);
+    std::shared_ptr<ChipRunState> run;
+    try {
+        run = std::make_shared<ChipRunState>();
+        run->callable_id = callable_id;
+        run->args = args;
+        run->config = config;
+        run->lease = lease;
+        run->run_id = run_id;
+        run->dispatch_id = dispatch_id;
+        run->provenance = provenance;
+        run->accepted_state = accepted_state;
+        run->accepted_value = accepted_value;
+        run->pipeline_leased = true;
+        run->activated = activated;
+        state_->generations[lease.slot_id] = lease.generation;
+        auto position = std::upper_bound(
+            state_->fifo.begin(), state_->fifo.end(), dispatch_id,
+            [](uint64_t id, const std::shared_ptr<ChipRunState> &candidate) {
+                return id < candidate->dispatch_id;
+            }
+        );
+        state_->fifo.insert(position, run);
+    } catch (const std::bad_alloc &) {
+        // FIFO insertion has the strong exception guarantee. Only this pre-borrow refusal
+        // permits the submitting child to retire Host uses without a returned run handle.
+        throw UnadmittedAllocationError{};
+    }
 
     try {
         // Inside the unwind, and before anything can prepare or launch: from admission on, the
