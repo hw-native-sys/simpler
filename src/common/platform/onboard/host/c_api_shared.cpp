@@ -2623,8 +2623,11 @@ static void collect_completion_feedback(OnboardNativeRunContext *state) {
     state->completion_feedback_attempted = true;
     const auto slot = state->descriptor.pipeline_slot;
     const auto epoch = state->descriptor.run_epoch;
-    if (state->runner->read_device_run_result(slot, epoch) != 0 ||
-        state->runner->device_run_terminal(slot, epoch).state != DeviceRunTerminalState::Succeeded)
+    // Kernel eager can train without requesting a private result. The runtime
+    // verifies its own epoch-tagged sample before consuming feedback.
+    if (state->active_execution->prepared->kernel_args.args.run_result_data_base != 0 &&
+        (state->runner->read_device_run_result(slot, epoch) != 0 ||
+         state->runner->device_run_terminal(slot, epoch).state != DeviceRunTerminalState::Succeeded))
         return;
     runtime_collect_completion_feedback_impl(state->runtime.get(), &state->host_api);
 }
