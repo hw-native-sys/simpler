@@ -28,11 +28,6 @@ using pto::comm::urma::UrmaInfo;
 using pto::comm::urma::UrmaLayout;
 using pto::comm::urma::UrmaWQCtx;
 
-inline constexpr uint32_t kCqeBytes = 64;
-
-inline bool has_reached(uint32_t current, uint32_t target) { return static_cast<int32_t>(current - target) >= 0; }
-inline bool is_power_of_two(uint32_t value) { return value != 0 && (value & (value - 1u)) == 0; }
-
 inline uint32_t load_device_u32(uint64_t addr) {
     auto *ptr = reinterpret_cast<volatile uint32_t *>(static_cast<uintptr_t>(addr));
     return __atomic_load_n(ptr, __ATOMIC_ACQUIRE);

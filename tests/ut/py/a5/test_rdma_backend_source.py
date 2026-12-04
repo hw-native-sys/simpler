@@ -144,7 +144,7 @@ def test_rdma_scheduler_abi_matches_mr1374_workspace_and_hns1825_contexts() -> N
     assert "uint32_t cqe_size;" in source
     assert "1u << cq_ctx.cqe" not in source
     assert "db_sw_addr" in source
-    assert "is_hns1825_cqe_owner_ready" in source
+    assert "simpler::comm::async::rdma::owner_ready" in source
     assert "cur_tail & (cq_ctx.depth - 1)" in source
     poll_source = (REPO_ROOT / "src/a5/platform/include/comm/async/backends/rdma/completion.h").read_text(
         encoding="utf-8"
