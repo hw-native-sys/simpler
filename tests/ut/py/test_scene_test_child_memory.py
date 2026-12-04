@@ -10,6 +10,7 @@
 """Explicit L2 child memory has stable allocation and round semantics."""
 
 import sys
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -45,15 +46,15 @@ class FakeWorker:
         self.data = {}
         self.fail_copy = False
 
-    def malloc(self, size):
+    def device_memory(self):
+        return SimpleNamespace(malloc=self._malloc, free=self.freed.append)
+
+    def _malloc(self, size):
         from simpler.buffer import wrap_device_malloc
 
         buf = wrap_device_malloc(0x10000 + len(self.created) * 0x1000, size, self.owner, len(self.created) + 1, "L2")
         self.created.append(buf)
         return buf
-
-    def free(self, buf):
-        self.freed.append(buf)
 
     def copy_to(self, buf, host):
         if self.fail_copy:

@@ -136,7 +136,8 @@ def _run(platform, runtime, device, borrowed, host_controls, workspace_budget=No
             values[:] = [7] * 16
             assert lib.aclrtMemcpyAsync(allocation, nbytes, host, nbytes, 1, stream) == 0
         else:
-            state = owner.malloc(nbytes)
+            memory = owner.device_memory()
+            state = memory.malloc(nbytes)
             owner.copy_to(state, bytearray(struct.pack("16i", *([7] * 16))))
         view = Tensor(state, shapes=(16,), dtype=DataType.INT32)
         identity = state.identity
@@ -251,7 +252,7 @@ def _run(platform, runtime, device, borrowed, host_controls, workspace_budget=No
             if stream.value:
                 assert lib.aclrtDestroyStream(stream) == 0
         elif state is not None:
-            owner.free(state)
+            memory.free(state)
         owner.close()
 
 

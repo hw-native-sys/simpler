@@ -139,7 +139,7 @@ def test_free_rechecks_after_a_submission_wins_the_reservation(l2, monkeypatch):
 
     def free():
         try:
-            worker.free(buffer)
+            worker.device_memory().free(buffer)
         except BaseException as error:
             errors.append(error)
 
@@ -168,7 +168,7 @@ def test_binding_failure_releases_the_reservation(l2, monkeypatch):
     with pytest.raises(ValueError, match="cannot import"):
         worker._submit_l2_locked(3, arguments(buffer), CallConfig())
     assert not calls and not worker._chip_run_touched_identities
-    worker.free(buffer)
+    worker.device_memory().free(buffer)
     assert frees == [buffer.base]
 
 
@@ -178,9 +178,9 @@ def test_accepted_device_buffer_stays_live_through_finalization(l2):
     handle = worker._submit_l2_locked(3, arguments(buffer), CallConfig())
     assert calls[0].tensor(0).data == buffer.base
     with pytest.raises(RuntimeError, match="in-flight L2"):
-        worker.free(buffer)
+        worker.device_memory().free(buffer)
     worker._finalize_run_handle(handle, handle._run_id, None)
-    worker.free(buffer)
+    worker.device_memory().free(buffer)
     assert frees == [buffer.base]
 
 
@@ -227,7 +227,7 @@ def test_source_wrap_is_not_a_worker_registration(l2):
     with pytest.raises(RuntimeError, match="in-flight"):
         backing.close()
     with pytest.raises(ValueError, match="borrowed"):
-        worker.free(backing)
+        worker.device_memory().free(backing)
     worker._finalize_run_handle(handle, handle._run_id, None)
     backing.close()
     assert not frees

@@ -14,10 +14,9 @@ Buffer — which chip it lives on (``owner_worker_id``), how far it extends (``n
 done to it (``access``), and whether ``free`` or a domain release reclaims it (``backend_kind``).
 An address is the *result* of resolving an identity, never the key: a handle rebuilt from an address
 the caller happens to know names nothing, and a freed identity stays dead even after the allocator
-hands its address to a new allocation. Covers every real entry — ``Worker.malloc`` (L2),
-``Worker.alloc_child_tensor`` / ``copy_to`` / ``copy_from`` / ``free`` (L3, which ``orch.*``
-delegates to), ``submit_next_level`` / ``submit_next_level_group`` dispatch, and CommDomain carved
-buffers.
+hands its address to a new allocation. Covers selected-chip allocation and free, Worker copies,
+orchestration memory operations, ``submit_next_level`` / ``submit_next_level_group`` dispatch,
+and CommDomain carved buffers.
 """
 
 from __future__ import annotations
@@ -299,7 +298,7 @@ class TestDispatchResolution:
 
 
 # ----------------------------------------------------------------------------
-# Worker device memory — alloc_child_tensor / free / copy on a next-level worker
+# L3 device memory — allocate, free and copy on a selected child chip
 # (the Worker is the sole allocator; orch.* are thin delegates)
 # ----------------------------------------------------------------------------
 
@@ -307,29 +306,31 @@ class TestDispatchResolution:
 class TestChildDeviceMemoryOps:
     def test_alloc_child_records_then_free_clears(self):
         w, nw = _l3_ready(0x1000)
-        h = w.alloc_child_tensor(0, (64,), DataType.UINT8)
+        memory = w.device_memory(worker_id=0)
+        h = memory.malloc(64)
         assert h.base == 0x1000
         assert _is_live(w, 0x1000, 0)
-        w.free(h)
+        memory.free(h)
         nw.free.assert_called_once_with(0, 0x1000)
         assert not _is_live(w, 0x1000, 0)
 
     def test_mutating_public_handle_cannot_redirect_free(self):
         w, nw = _l3_ready(0x1000)
-        handle = w.alloc_child_tensor(0, (64,), DataType.UINT8)
+        memory = w.device_memory(worker_id=0)
+        handle = memory.malloc(64)
         handle.owner_worker_id = 1
         handle.base = 0xDEAD
         handle.body = (0xDEAD).to_bytes(8, "little")
         handle.nbytes = 1
         handle.access = AccessMode.READ
 
-        w.free(handle)
+        memory.free(handle)
 
         nw.free.assert_called_once_with(0, 0x1000)
 
     def test_mutating_public_handle_cannot_change_copy_execution_descriptor(self):
         w, nw = _l3_ready(0x2000)
-        handle = w.alloc_child_tensor(0, (64,), DataType.UINT8)
+        handle = w.device_memory(worker_id=0).malloc(64)
         handle.owner_worker_id = 1
         handle.base = 0xDEAD
         handle.body = (0xDEAD).to_bytes(8, "little")
@@ -344,9 +345,12 @@ class TestChildDeviceMemoryOps:
 
     def test_free_wrong_worker_rejected_without_native_free(self):
         w, nw = _l3_ready(0x1000)
-        w.alloc_child_tensor(1, (64,), DataType.UINT8)  # allocated on worker 1
+        handle = w.device_memory(worker_id=1).malloc(64)
+        memory = w.device_memory(worker_id=0)
+        with pytest.raises(ValueError, match="selected worker_id 0"):
+            memory.free(handle)
         with pytest.raises(ValueError, match="not a live device allocation"):
-            w.free(_dev_handle(0x1000, wid=0))  # freed on worker 0
+            memory.free(_dev_handle(0x1000, wid=0))
         nw.free.assert_not_called()
 
     def test_copy_to_rejects_a_stale_handle_whose_pointer_was_reused(self):
@@ -355,9 +359,10 @@ class TestChildDeviceMemoryOps:
         # not: buffer_id never repeats, so authorizing the copy on identity refuses the freed handle
         # while the new one still works. This is the ABA case the pointer guard cannot see.
         w, nw = _l3_ready(0x1000)
-        stale = w.alloc_child_tensor(0, (16,), DataType.FLOAT32)
-        w.free(stale)
-        fresh = w.alloc_child_tensor(0, (16,), DataType.FLOAT32)
+        memory = w.device_memory(worker_id=0)
+        stale = memory.malloc(64)
+        memory.free(stale)
+        fresh = memory.malloc(64)
         assert int(fresh.base) == int(stale.base)  # the device handed back the same VA
         assert fresh.identity != stale.identity
         nw.copy_to.reset_mock()
@@ -373,7 +378,7 @@ class TestChildDeviceMemoryOps:
         with pytest.raises(ValueError, match="not a live device allocation"):
             w.copy_to(_dev_handle(0x2000, wid=0), _HOSTSRC)
         nw.copy_to.assert_not_called()
-        h = w.alloc_child_tensor(0, (64,), DataType.UINT8)
+        h = w.device_memory(worker_id=0).malloc(64)
         w.copy_to(h, _HOSTSRC)
         nw.copy_to.assert_called_once()
 
@@ -381,7 +386,7 @@ class TestChildDeviceMemoryOps:
         # A partial update is expressed as a shorter transfer into the allocation the handle names
         # (issue #1537); the copy lands at its base.
         w, nw = _l3_ready(0x2000)
-        h = w.alloc_child_tensor(0, (64,), DataType.UINT8)
+        h = w.device_memory(worker_id=0).malloc(64)
         with _host_buf(16) as src:
             w.copy_to(h, src)
         nw.copy_to.assert_called_once()
@@ -393,7 +398,7 @@ class TestChildDeviceMemoryOps:
         # no allocation at all rather than resolving back to the one that contains it. A sub-range is
         # named by the allocation plus `dst_offset`, never by a handle built part-way into it.
         w, nw = _l3_ready(0x2000)
-        w.alloc_child_tensor(0, (64,), DataType.UINT8)
+        w.device_memory(worker_id=0).malloc(64)
         for probe in (0x2020, 0x2040):  # inside the allocation, and one past its end
             with _host_buf(2) as src, pytest.raises(ValueError, match="not a live device allocation"):
                 w.copy_to(_dev_handle(probe, wid=0), src)
@@ -404,7 +409,7 @@ class TestChildDeviceMemoryOps:
         # resolved -- the parent never advances an address on the child's behalf, because the
         # parent's mapping of that backing means nothing there.
         w, nw = _l3_ready(0x2000)
-        h = w.alloc_child_tensor(0, (64,), DataType.UINT8)
+        h = w.device_memory(worker_id=0).malloc(64)
         with _host_buf(64) as src:
             w.copy_to(h, src, dst_offset=32, src_offset=8, nbytes=16)
         (wid, dst_desc, _src_desc, size, dst_off, src_off) = nw.copy_to.call_args.args
@@ -415,7 +420,7 @@ class TestChildDeviceMemoryOps:
         # The bound is the registered handle's extent, and it covers offset + length together, so an
         # offset cannot walk a legal-looking length past the end.
         w, nw = _l3_ready(0x2000)
-        h = w.alloc_child_tensor(0, (64,), DataType.UINT8)
+        h = w.device_memory(worker_id=0).malloc(64)
         with _host_buf(64) as src:
             w.copy_to(h, src, dst_offset=48, nbytes=16)  # exactly reaches the end
             with pytest.raises(ValueError, match="exceeds the 64-byte backing"):
@@ -430,7 +435,7 @@ class TestChildDeviceMemoryOps:
         # The length has always come from the host side; an offset only moves where that side
         # starts, so the no-nbytes call still means "the whole host backing".
         w, nw = _l3_ready(0x2000)
-        h = w.alloc_child_tensor(0, (64,), DataType.UINT8)
+        h = w.device_memory(worker_id=0).malloc(64)
         with _host_buf(64) as src:
             w.copy_to(h, src, src_offset=16)
         assert nw.copy_to.call_args.args[3] == 48  # 64 - 16
@@ -467,7 +472,7 @@ class TestChildDeviceMemoryOps:
         # D2H carries the same span as H2D, with the device end on `src`: both offsets travel to the
         # child, and the descriptor still names the allocation's own base.
         w, nw = _l3_ready(0x3000)
-        h = w.alloc_child_tensor(0, (64,), DataType.UINT8)
+        h = w.device_memory(worker_id=0).malloc(64)
         with _host_buf(64) as dst:
             w.copy_from(dst, h, dst_offset=8, src_offset=32, nbytes=16)
         (wid, _dst_desc, src_desc, size, dst_off, src_off) = nw.copy_from.call_args.args
@@ -478,7 +483,7 @@ class TestChildDeviceMemoryOps:
         # The device end is bounded by the registered extent on this direction too, offset and
         # length together, and the host end by the host backing.
         w, nw = _l3_ready(0x3000)
-        h = w.alloc_child_tensor(0, (64,), DataType.UINT8)
+        h = w.device_memory(worker_id=0).malloc(64)
         with _host_buf(64) as dst:
             w.copy_from(dst, h, src_offset=48, nbytes=16)  # exactly reaches the end
             with pytest.raises(ValueError, match="exceeds the 64-byte backing"):
@@ -490,14 +495,20 @@ class TestChildDeviceMemoryOps:
         assert nw.copy_from.call_count == 1
 
     def test_orch_delegates_to_worker(self):
-        # orch.alloc_child_tensor / free are thin wrappers over the bound Worker.
-        w, nw = _l3_ready(0x1000)
-        o = Orchestrator(MagicMock(), w)
-        h = o.alloc_child_tensor(0, (64,), DataType.UINT8)
-        assert _is_live(w, 0x1000, 0)
-        o.free(h)
-        nw.free.assert_called_once_with(0, 0x1000)
-        assert not _is_live(w, 0x1000, 0)
+        worker, native = _l3_ready(0x1000)
+        orch = Orchestrator(MagicMock(), worker)
+        with pytest.raises(ValueError, match="nonnegative"):
+            orch.alloc_child_tensor(1, (-2, -3), DataType.FLOAT32)
+        with pytest.raises(OverflowError):
+            orch.alloc_child_tensor(1, (1 << 32, 1 << 32), DataType.FLOAT32)
+        native.malloc.assert_not_called()
+
+        handle = orch.alloc_child_tensor(1, (3, 5), DataType.FLOAT32)
+        native.malloc.assert_called_once_with(1, 60)
+        assert handle.nbytes == 60 and _is_live(worker, 0x1000, 1)
+        orch.free(handle)
+        native.free.assert_called_once_with(1, 0x1000)
+        assert not _is_live(worker, 0x1000, 1)
 
     def test_orch_without_worker_rejects_memory_ops(self):
         # A worker-less Orchestrator can't allocate/free/copy — the impl lives on the Worker.
@@ -679,7 +690,7 @@ class TestSubmitDispatchGuard:
 
 
 # ----------------------------------------------------------------------------
-# L2 Worker.malloc/free/copy path (direct to the single chip)
+# L2 device memory on the single chip
 # ----------------------------------------------------------------------------
 
 
@@ -694,29 +705,32 @@ class TestL2WorkerPath:
 
     def test_l2_malloc_records_and_free_clears(self):
         w, chip = self._l2()
-        h = w.malloc(64)
+        memory = w.device_memory()
+        h = memory.malloc(64)
         assert h.base == 0x2000
         assert _is_live(w, 0x2000, 0)
-        w.free(h)
+        memory.free(h)
         chip.free.assert_called_once_with(0x2000)
         assert not _is_live(w, 0x2000, 0)
 
     def test_l2_free_stale_rejected_without_native_free(self):
         w, chip = self._l2()
-        h = w.malloc(64)
-        w.free(h)
+        memory = w.device_memory()
+        h = memory.malloc(64)
+        memory.free(h)
         chip.free.reset_mock()
         with pytest.raises(ValueError, match="not a live device allocation"):
-            w.free(h)
+            memory.free(h)
         chip.free.assert_not_called()
 
     def test_l2_free_revokes_before_native_free(self):
         # L2 mirrors the L3 commit barrier: revoke before the native free.
         w, chip = self._l2()
-        h = w.malloc(64)
+        memory = w.device_memory()
+        h = memory.malloc(64)
         seen = {}
         chip.free.side_effect = lambda p: seen.__setitem__("live_at_native", _is_live(w, 0x2000, 0))
-        w.free(h)
+        memory.free(h)
         assert seen["live_at_native"] is False
 
     def test_l2_copy_to_requires_live_dst(self):
@@ -724,7 +738,7 @@ class TestL2WorkerPath:
         with pytest.raises(ValueError, match="not a live device allocation"):
             w.copy_to(_dev_handle(0x2000, wid=0), _HOSTSRC)
         chip.copy_to.assert_not_called()
-        h = w.malloc(64)
+        h = w.device_memory().malloc(64)
         w.copy_to(h, _HOSTSRC)
         chip.copy_to.assert_called_once()
 
@@ -732,7 +746,7 @@ class TestL2WorkerPath:
         # The single chip resolves an identity the same way L3 does: a shorter transfer into the
         # allocation is a partial update (issue #1537), an interior address names nothing.
         w, chip = self._l2()
-        h = w.malloc(64)  # chip.malloc returns 0x2000
+        h = w.device_memory().malloc(64)  # chip.malloc returns 0x2000
         w.copy_to(h, bytearray(16))
         chip.copy_to.assert_called_once()
         assert chip.copy_to.call_args.args[0] == 0x2000
@@ -745,7 +759,7 @@ class TestL2WorkerPath:
         # No fork here, so the Worker advances both bases itself -- but through the same helper the
         # chip child uses at L3+, so the two tiers cannot disagree on what an offset means.
         w, chip = self._l2()
-        h = w.malloc(64)  # chip.malloc returns 0x2000
+        h = w.device_memory().malloc(64)  # chip.malloc returns 0x2000
         src = bytearray(64)
         src_addr = host_ptr_nbytes(src)[0]
         w.copy_to(h, src, dst_offset=32, src_offset=8, nbytes=16)
@@ -754,7 +768,7 @@ class TestL2WorkerPath:
 
     def test_l2_copy_from_applies_both_offsets_in_process(self):
         w, chip = self._l2()
-        h = w.malloc(64)
+        h = w.device_memory().malloc(64)
         dst = bytearray(64)
         dst_addr = host_ptr_nbytes(dst)[0]
         w.copy_from(dst, h, dst_offset=8, src_offset=32, nbytes=16)
@@ -763,9 +777,10 @@ class TestL2WorkerPath:
 
     def test_l2_free_of_interior_pointer_rejected(self):
         w, chip = self._l2()
-        w.malloc(64)
+        memory = w.device_memory()
+        memory.malloc(64)
         with pytest.raises(ValueError, match="not a live device allocation"):
-            w.free(_dev_handle(0x2020, wid=0))
+            memory.free(_dev_handle(0x2020, wid=0))
         chip.free.assert_not_called()
 
 
@@ -781,7 +796,7 @@ class TestProvenanceTransactions:
         w, nw = _l3_ready()
         nw.malloc.side_effect = RuntimeError("device OOM")
         with pytest.raises(RuntimeError, match="device OOM"):
-            w.alloc_child_tensor(0, (64,), DataType.UINT8)
+            w.device_memory(worker_id=0).malloc(64)
         assert len(w._child_alloc) == 0
 
     def test_free_revokes_before_native_free(self):
@@ -789,10 +804,11 @@ class TestProvenanceTransactions:
         # free, so an async unwind after a successful free cannot leave a freed
         # address live.
         w, nw = _l3_ready(0x1000)
-        h = w.alloc_child_tensor(0, (64,), DataType.UINT8)
+        memory = w.device_memory(worker_id=0)
+        h = memory.malloc(64)
         seen = {}
         nw.free.side_effect = lambda wid, p: seen.__setitem__("live_at_native", _is_live(w, 0x1000, 0))
-        w.free(h)
+        memory.free(h)
         assert seen["live_at_native"] is False  # already revoked when native free runs
 
     def test_free_native_error_revokes_provenance_safe_first(self):
@@ -800,14 +816,15 @@ class TestProvenanceTransactions:
         # revoked, never re-authorized. No retry (the address is no longer a
         # live malloc base).
         w, nw = _l3_ready(0x1000)
-        h = w.alloc_child_tensor(0, (64,), DataType.UINT8)
+        memory = w.device_memory(worker_id=0)
+        h = memory.malloc(64)
         nw.free.side_effect = RuntimeError("free failed")
         with pytest.raises(RuntimeError, match="free failed"):
-            w.free(h)
+            memory.free(h)
         assert not _is_live(w, 0x1000, 0)  # revoked (terminal leak)
         nw.free.side_effect = None
         with pytest.raises(ValueError, match="not a live device allocation"):
-            w.free(h)
+            memory.free(h)
 
     def test_free_holds_lock_across_native_free(self):
         # Deterministic mutual-exclusion check, in the narrower form this exclusion
@@ -819,7 +836,8 @@ class TestProvenanceTransactions:
         # the table under `_child_prov_lock` finds this identity already gone,
         # or is about a different chip entirely.
         w, nw = _l3_ready(0x1000)
-        h = w.alloc_child_tensor(0, (64,), DataType.UINT8)
+        memory = w.device_memory(worker_id=0)
+        h = memory.malloc(64)
         seen = {}
 
         def _sf(wid, p):
@@ -835,7 +853,7 @@ class TestProvenanceTransactions:
             seen["revoke_committed"] = not _is_live(w, p, wid)
 
         nw.free.side_effect = _sf
-        w.free(h)
+        memory.free(h)
         assert seen["worker_lock_held"] is True
         assert seen["shared_lock_released"] is True
         assert seen["revoke_committed"] is True
@@ -860,7 +878,7 @@ class TestProvenanceTransactions:
         w._chip_worker = chip
         w._lifecycle = _Lifecycle.READY
         with pytest.raises(RuntimeError, match="device OOM"):
-            w.malloc(64)
+            w.device_memory().malloc(64)
         assert len(w._child_alloc) == 0
 
 
@@ -970,7 +988,7 @@ class TestCopyHandleValidation:
 
     def test_rejects_transfer_larger_than_the_backing(self):
         w, nw = _l3_ready(0x2000)
-        handle = w.alloc_child_tensor(0, (32,), DataType.UINT8)  # a 32-byte backing
+        handle = w.device_memory(worker_id=0).malloc(32)  # a 32-byte backing
         with pytest.raises(ValueError, match="exceeds the 32-byte backing"):
             w.copy_to(handle, _HOSTSRC)  # _HOSTSRC is 64 B
         nw.copy_to.assert_not_called()
@@ -992,7 +1010,7 @@ class TestCopyHandleValidation:
         # The owner's mapped address means nothing in the child, which resolves each descriptor
         # through its own ImportRegistry — so an L3 copy sends handles, never an address.
         w, nw = _l3_ready(0x2000)
-        h = w.alloc_child_tensor(0, (64,), DataType.UINT8)
+        h = w.device_memory(worker_id=0).malloc(64)
         w.copy_to(h, _HOSTSRC)
         (wid, dst_desc, src_desc, size, dst_off, src_off) = nw.copy_to.call_args.args
         assert (wid, size, dst_off, src_off) == (0, _HOSTSRC.nbytes, 0, 0)
@@ -1006,7 +1024,7 @@ class TestCopyHandleTransport:
 
     def test_shm_handle_src_carries_its_own_backing(self):
         w, nw = _l3_ready(0x2000)
-        h = w.alloc_child_tensor(0, (64,), DataType.UINT8)
+        h = w.device_memory(worker_id=0).malloc(64)
         host = create_host_shared_buffer(64, _OID, buffer_id=1)
         host_shm = host.shm
         assert host_shm is not None
@@ -1023,7 +1041,7 @@ class TestCopyHandleTransport:
         # Raw host memory has only an address, and an L3 copy runs in a forked child where that
         # address means nothing. There is no fallback that copies it somewhere reachable.
         w, nw = _l3_ready(0x2000)
-        h = w.alloc_child_tensor(0, (64,), DataType.UINT8)
+        h = w.device_memory(worker_id=0).malloc(64)
         with pytest.raises(TypeError, match="must be a Buffer from create_buffer"):
             w.copy_to(h, bytearray(64))
         with pytest.raises(TypeError, match="must be a Buffer from create_buffer"):
@@ -1033,13 +1051,13 @@ class TestCopyHandleTransport:
 
     def test_rejects_a_device_handle_on_the_host_side(self):
         w, _nw = _l3_ready(0x2000)
-        w.alloc_child_tensor(0, (64,), DataType.UINT8)
+        w.device_memory(worker_id=0).malloc(64)
         with pytest.raises(ValueError, match="host side must be a HOST handle"):
             w.copy_to(_dev_handle(0x2000, wid=0), _dev_handle(0x2000, wid=0))
 
     def test_rejects_writing_into_a_read_only_host_handle(self):
         w, _nw = _l3_ready(0x3000)
-        w.alloc_child_tensor(0, (64,), DataType.UINT8)
+        w.device_memory(worker_id=0).malloc(64)
         ro = create_host_shared_buffer(64, _OID, buffer_id=2, access=AccessMode.READ)
         try:
             with pytest.raises(ValueError, match="host backing grants READ"):

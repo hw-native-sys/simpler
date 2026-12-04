@@ -369,11 +369,11 @@ def test_hbg_control_refusal_traceback_does_not_pin_host_views(monkeypatch, wron
     )
     monkeypatch.setattr(module, "_RunTrace", lambda *_: None)
     monkeypatch.setattr(module, "_await_child_log_line", lambda *_: "require_host_tensor refused DEVICE")
+    memory = SimpleNamespace(malloc=lambda nbytes: torch.empty(nbytes // 4, dtype=torch.float32), free=lambda *_: None)
     worker = SimpleNamespace(
         create_buffer=create_buffer,
-        alloc_child_tensor=lambda _device, shape, _dtype: torch.empty(shape),
+        device_memory=lambda *, worker_id: memory,
         copy_from=copy_from,
-        free=lambda *_: None,
     )
     try:
         if wrong_output:

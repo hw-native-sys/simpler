@@ -150,6 +150,7 @@ def test_predicated_cooperative_task_is_refused(st_platform, st_device_ids, mask
     try:
         handle = worker.register(_build_callable(st_platform))
         worker.init()
+        memory = worker.device_memory()
 
         for host_value in (
             torch.full((ELEMS,), -1.0, dtype=torch.float32),
@@ -157,7 +158,7 @@ def test_predicated_cooperative_task_is_refused(st_platform, st_device_ids, mask
             torch.full((ELEMS,), -1.0, dtype=torch.float32),
             torch.full((ELEMS,), -1, dtype=torch.int32),
         ):
-            buffer = worker.malloc(host_value.nbytes)
+            buffer = memory.malloc(host_value.nbytes)
             worker.copy_to(buffer, host_value)
             buffers.append((buffer, host_value))
 
@@ -181,7 +182,7 @@ def test_predicated_cooperative_task_is_refused(st_platform, st_device_ids, mask
         ), log
     finally:
         for buffer, _ in buffers:
-            worker.free(buffer)
+            memory.free(buffer)
         worker.close()
 
 

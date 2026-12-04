@@ -115,9 +115,8 @@ The selected device determines which operations are available.
 | `DynamicDeviceMemory` (A2/A3, A5) | `buf = memory.malloc(nbytes)` | The caller releases the buffer with `memory.free(buf)` on the same Worker and rank. |
 | `FixedDeviceMemory` (WSE) | `base = memory.get_base_addr(coreid=2)` for Core 2 local application SRAM or `base = memory.get_base_addr(memory="global")` for GM | Worker initialization creates the windows. Use `base + byte_offset` within a window. Worker close ends the view's lifetime. |
 
-Both support the Worker's copy and Tensor interfaces. The existing L2
-`worker.malloc(size)`, L3 `worker.alloc_child_tensor(worker_id, shapes, dtype)`,
-`worker.free(handle)`, and `worker.get_base_addr(...)` entry points remain available.
+Use `worker.copy_to` and `worker.copy_from` with either kind of memory.
+Use `buf.tensor(shapes, dtype)` to describe a tensor within a device allocation.
 
 | Method | Notes |
 | ------ | ----- |
@@ -212,7 +211,8 @@ callable is a **Python orchestration function** `f(orch, args, cfg)`, where
 | `get_domain(name_or_ref)` / `release_domain(handle)` | Creator-local name lookup or borrowing by `CommDomainRef`; only the creator owns release |
 | `copy_to_domain(handle, rank, data, ...)` / `copy_from_domain(handle, rank, nbytes, ...)` | Synchronous bounded staging for Device-source domains before task submission. L3 requires declared slices. |
 | `alloc(shape, dtype) -> Buffer` | Allocates an orchestration intermediate on the shared heap and registers it for use as a message queue payload. The runtime reclaims it after its consumers and scope finish. |
-| `alloc_child_tensor(worker_id, shapes, dtype) -> Buffer` | Delegates allocation to the owning Worker; target chip memory is named by the returned handle |
+| `alloc_child_tensor(worker_id, shapes, dtype) -> Buffer` | Allocates a caller-owned buffer on the selected child chip. Release it with `orch.free(handle)`. |
+| `free(handle)` | Releases a device allocation through its registered chip owner after all accepted uses retire. |
 
 Onboard A2/A3 and A5 TMR L3 domains may select `memory_source=AddressSpace.HOST`.
 Each rank has a Host window. L3 accesses it with `buffer.shm.buf` and selects named
@@ -340,7 +340,7 @@ storage without consumer attachment. Submission performs that attachment.
 
 The caller owns the allocation and guarantees its real device, capacity and
 lifetime. `source.close()` revokes an idle registration without freeing memory;
-it refuses in-flight or unproven completion. `Worker.free` and Worker copy
+it refuses in-flight or unproven completion. `DynamicDeviceMemory.free` and Worker copy
 operations do not manage this external allocation. Use its allocator for IO
 and physical release. HOST and remote wrapping are outside this interface.
 The provider may use owned or borrowed RTS initialization; this does not transfer

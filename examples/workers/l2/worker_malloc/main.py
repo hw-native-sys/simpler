@@ -23,7 +23,7 @@ CANN device context is per-thread, so ``rtMalloc`` only succeeds on a thread
 that previously executed ``rtSetDevice``. ``Worker.init(...)`` is now the
 single point that performs that bind for the Python caller thread (folded
 down from the previous explicit ``ChipWorker::set_device``). If that path
-breaks, this example fails at the first ``worker.malloc`` with CANN error
+breaks, this example fails at the first ``memory.malloc`` with CANN error
 107002. ``vector_add`` happens to mask such a bug because its first malloc
 lands on the same thread that ``run()`` later attaches; this example doesn't
 ``run`` at all, so it's a focused regression check for the standalone alloc

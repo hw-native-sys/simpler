@@ -10,18 +10,12 @@
 
 from __future__ import annotations
 
-import ctypes
-import operator
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from .buffer import Buffer, FixedMemoryAddress
     from .worker import Worker
-
-
-# Native allocation takes size_t; the L3 mailbox and BufferDescriptor carry uint64.
-_MAX_DEVICE_BYTES = min(ctypes.c_size_t(-1).value, (1 << 64) - 1)
 
 
 @dataclass(frozen=True)
@@ -33,17 +27,13 @@ class DynamicDeviceMemory:
 
     def malloc(self, nbytes: int, *, exportable: bool = False) -> Buffer:
         """Allocate a nonnegative byte count. Exportable storage requires a supporting onboard platform."""
-        if isinstance(nbytes, bool):
-            raise TypeError("nbytes must be an integer byte count")
-        nbytes = operator.index(nbytes)
-        if nbytes < 0:
-            raise ValueError("nbytes must be nonnegative")
-        if nbytes > _MAX_DEVICE_BYTES:
-            raise OverflowError("nbytes exceeds the device allocation byte-count range")
-        return self._worker._malloc_device_buffer(self._worker_id, nbytes, exportable=exportable, api="malloc")
+        return self._worker._malloc_device_buffer(self._worker_id, nbytes, exportable=exportable)
 
     def free(self, handle: Buffer) -> None:
-        """Release a buffer allocated by this Worker on the selected chip."""
+        """Release a buffer on its owning chip after its users and export leases retire.
+
+        If VMM cleanup fails, retry with the same buffer or close the Worker.
+        """
         self._worker._free_device_buffer(handle, self._worker_id)
 
 

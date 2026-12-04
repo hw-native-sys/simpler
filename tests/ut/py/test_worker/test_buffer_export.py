@@ -12,7 +12,6 @@ from types import SimpleNamespace
 
 import pytest
 from simpler.buffer_export import BufferExportError
-from simpler.task_interface import DataType
 
 from ._harness import _FakeChipImpl, fake_chip_l3
 
@@ -36,12 +35,13 @@ def test_export_lease_lifetime_and_recovery(monkeypatch, failure):
             return original(worker, operation, *args, **kwargs)
 
         monkeypatch.setattr(owner, "_vmm_request", record_request)
-        root = owner.alloc_child_tensor(0, (512,), DataType.UINT8, exportable=True)
+        memory = owner.device_memory(worker_id=0)
+        root = memory.malloc(512, exportable=True)
         first, second = owner.export_buffer(root), owner.export_buffer(root)
         assert first.token != second.token and first.token >= 1 << 63
         owner.release_export(first)
         with pytest.raises(RuntimeError, match="external"):
-            owner.free(root)
+            memory.free(root)
         owner.release_export(second)
         request = owner._vmm_request
 
@@ -64,10 +64,10 @@ def test_export_lease_lifetime_and_recovery(monkeypatch, failure):
             with pytest.raises(TimeoutError):
                 owner.release_export(exported)
             with pytest.raises(RuntimeError, match="external"):
-                owner.free(root)
+                memory.free(root)
             with pytest.raises(RuntimeError, match="external"):
                 owner.close()
         operations.clear()
         owner.release_export(exported)
         assert operations == ([1, 2] if failure.startswith("retain") else [2])
-        owner.free(root)
+        memory.free(root)

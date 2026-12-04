@@ -728,7 +728,7 @@ def test_re_export_preserves_identity_same_backing_no_map():
 
 
 def test_device_malloc_wrap_materialize():
-    # A device pointer (from orch.malloc) wrapped as DEVICE_MALLOC: materializes to the pointer with
+    # A device pointer (from a device allocation) wrapped as DEVICE_MALLOC: materializes to the pointer with
     # no map, address_space DEVICE (-> a child_memory Tensor).
     oid = mint_owner_instance_id()
     h = wrap_device_malloc(0xDEAD0000, 4096, oid, buffer_id=3, owner_worker_path="L3")

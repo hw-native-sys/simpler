@@ -24,7 +24,6 @@ import pytest
 import simpler.worker as worker_module
 from simpler import buffer_export
 from simpler.buffer_export import BufferExportError
-from simpler.task_interface import DataType
 
 from ._harness import _FakeChipImpl, fake_chip_l3, install_fake_chip
 
@@ -69,24 +68,21 @@ def test_public_free_retries_cleanup_without_restoring_use(monkeypatch, level):
 
     monkeypatch.setattr(_FakeChipImpl, "free", fail_once)
     with _owner(monkeypatch, level) as owner:
-        root = (
-            owner.malloc(512, exportable=True)
-            if level == 2
-            else owner.alloc_child_tensor(0, (512,), DataType.UINT8, exportable=True)
-        )
+        memory = owner.device_memory(worker_id=0)
+        root = memory.malloc(512, exportable=True)
         with pytest.raises(RuntimeError, match="storage release failure"):
-            owner.free(root)
+            memory.free(root)
         with pytest.raises(ValueError, match="live"):
             owner.export_buffer(root)
         with pytest.raises(ValueError):
             owner.copy_to(root, bytearray(512))
         with pytest.raises(ValueError, match="retired"):
-            owner.free(replace(root, nbytes=256))
+            memory.free(replace(root, nbytes=256))
         # Neither mutable field can redirect the cleanup to another pointer/owner.
-        owner.free(replace(root, base=root.base + 4096, owner_worker_id=7))
+        memory.free(replace(root, base=root.base + 4096, owner_worker_id=7))
         assert attempts.value == 2
         with pytest.raises(ValueError, match="live"):
-            owner.free(root)
+            memory.free(root)
 
 
 @pytest.mark.parametrize("operation", [buffer_export._ControlOp.RETAIN, buffer_export._ControlOp.RELEASE])
@@ -119,7 +115,8 @@ def test_late_mailbox_reply_retires_the_original_lease(monkeypatch, operation, a
     _shareable_storage(monkeypatch)
     monkeypatch.setattr(buffer_export, "_handle_command", controlled)
     with fake_chip_l3(monkeypatch, device_ids=(0, 1)) as owner:
-        root = owner.alloc_child_tensor(0, (512,), DataType.UINT8, exportable=True)
+        memory = owner.device_memory(worker_id=0)
+        root = memory.malloc(512, exportable=True)
         exported = owner.export_buffer(root) if operation == buffer_export._ControlOp.RELEASE else None
         owner._py_control_timeout_s = 1.0
         armed.value = True
@@ -137,7 +134,7 @@ def test_late_mailbox_reply_retires_the_original_lease(monkeypatch, operation, a
             if exported is None:
                 exported = error.value.exported
             with pytest.raises(RuntimeError, match="external"):
-                owner.free(root)
+                memory.free(root)
             with pytest.raises(RuntimeError, match="external"):
                 owner.close()
             # An unrelated command must be rejected before overwriting the pending frame.
@@ -145,20 +142,21 @@ def test_late_mailbox_reply_retires_the_original_lease(monkeypatch, operation, a
             assert pending_view is not None
             frame = bytes(pending_view[: worker_module.MAILBOX_FRAME_SIZE])
             with pytest.raises(RuntimeError, match="timed-out|reconcile"):
-                owner.alloc_child_tensor(0, (64,), DataType.UINT8)
+                memory.malloc(64)
             assert bytes(pending_view[: worker_module.MAILBOX_FRAME_SIZE]) == frame
-            other = owner.alloc_child_tensor(1, (64,), DataType.UINT8)
-            owner.free(other)
+            other_memory = owner.device_memory(worker_id=1)
+            other = other_memory.malloc(64)
+            other_memory.free(other)
         finally:
             resume.set()
         assert acknowledged.wait(5)
         owner._py_control_timeout_s = 5
         owner.release_export(exported)
         assert calls[1:] == [1, 1], "reconciliation replayed an already-applied RETAIN or RELEASE"
-        owner.free(root)
+        memory.free(root)
         # The poisoned computation endpoint is never reopened for ordinary controls.
         with pytest.raises(RuntimeError, match="timed-out"):
-            owner.alloc_child_tensor(0, (64,), DataType.UINT8)
+            memory.malloc(64)
 
 
 def test_unreturned_allocation_keeps_payload_until_close_can_reconcile(monkeypatch):
@@ -178,7 +176,7 @@ def test_unreturned_allocation_keeps_payload_until_close_can_reconcile(monkeypat
         owner._py_control_timeout_s = 1.0
         try:
             with ThreadPoolExecutor(max_workers=1) as executor:
-                call = executor.submit(owner.alloc_child_tensor, 0, (512,), DataType.UINT8, exportable=True)
+                call = executor.submit(owner.device_memory(worker_id=0).malloc, 512, exportable=True)
                 assert entered.wait(5)
                 with pytest.raises(RuntimeError, match="timed out"):
                     call.result(timeout=5)
@@ -200,5 +198,5 @@ def test_owner_exit_does_not_fabricate_a_successful_allocation(monkeypatch):
     with fake_chip_l3(monkeypatch) as owner:
         owner._py_control_timeout_s = 1.0
         with pytest.raises(RuntimeError, match="child|timed out"):
-            owner.alloc_child_tensor(0, (512,), DataType.UINT8, exportable=True)
+            owner.device_memory(worker_id=0).malloc(512, exportable=True)
         owner.close()

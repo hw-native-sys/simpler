@@ -26,7 +26,6 @@ from multiprocessing.shared_memory import SharedMemory
 from pathlib import Path
 
 import pytest
-from _task_interface import DataType
 from simpler.buffer import mint_owner_instance_id, wrap_device_malloc
 from simpler.callable_identity import CallableHandle
 from simpler.task_interface import CallConfig, TaskArgs, TaskHandle
@@ -161,18 +160,13 @@ class TestL4Validation:
         # L4 has no chip mailboxes — device memory ops must be rejected rather than silently dispatch
         # CTRL_MALLOC/FREE/COPY to a next_level (L3 worker) child whose `_child_worker_loop` doesn't
         # recognise them and would return a garbage pointer from an uninitialised mailbox result slot.
-        # `malloc` is L2-only (TypeError); the child-device ops guard the worker id (IndexError).
         l3_child = Worker(level=3, num_sub_workers=0)
         w4 = Worker(level=4, num_sub_workers=0)
         w4.add_worker(l3_child)
         w4.init()
         try:
-            with pytest.raises(TypeError, match="L2-only"):
-                w4.malloc(1024)
-            with pytest.raises(IndexError, match="out of range"):
-                w4.alloc_child_tensor(0, (256,), DataType.FLOAT32)
-            with pytest.raises(IndexError, match="out of range"):
-                w4.free(_dev_handle(0xDEADBEEF, wid=0))
+            with pytest.raises(NotImplementedError, match="L2 or L3"):
+                w4.device_memory(worker_id=0)
             with pytest.raises(IndexError, match="out of range"):
                 w4.copy_to(_dev_handle(0xDEAD, wid=0), _HOSTBUF)
             with pytest.raises(IndexError, match="out of range"):

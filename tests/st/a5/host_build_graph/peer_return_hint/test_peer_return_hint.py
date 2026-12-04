@@ -53,11 +53,12 @@ def initialized_worker(platform, device, callable_):
     try:
         handle = worker.register(callable_)
         worker.init()
-        state = worker.malloc(array("i", [0] * WORDS).itemsize * WORDS)
+        memory = worker.device_memory()
+        state = memory.malloc(array("i", [0] * WORDS).itemsize * WORDS)
         try:
             yield worker, handle, state
         finally:
-            worker.free(state)
+            memory.free(state)
     finally:
         worker.close()
 

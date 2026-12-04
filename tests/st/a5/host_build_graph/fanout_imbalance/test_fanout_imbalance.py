@@ -162,9 +162,10 @@ def test_fanout_spread_is_wide(st_platform, st_device_ids, tmp_path):
     try:
         handle = worker.register(_build_callable(st_platform))
         worker.init()
+        memory = worker.device_memory()
 
         host_state = torch.zeros(count * 8, dtype=torch.int64)
-        buffer = worker.malloc(host_state.nbytes)
+        buffer = memory.malloc(host_state.nbytes)
         worker.copy_to(buffer, host_state)
 
         args = TaskArgs()
@@ -192,7 +193,7 @@ def test_fanout_spread_is_wide(st_platform, st_device_ids, tmp_path):
         # bury whatever actually failed. Closing the worker releases it.
         if buffer is not None:
             try:
-                worker.free(buffer)
+                memory.free(buffer)
             except RuntimeError:
                 pass
         worker.close()

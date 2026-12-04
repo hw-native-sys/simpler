@@ -284,15 +284,15 @@ def test_unexpected_healthy_failure_preserves_error_and_closes_worker(
         def init(self):
             pass
 
-        def malloc(self, size):
-            return object()
+        def device_memory(self):
+            return SimpleNamespace(malloc=lambda size: object(), free=self._free)
 
         scheduler_mode_publish_count = 0
 
         def run(self, *args):
             raise RuntimeError("unexpected healthy-pass timeout")
 
-        def free(self, buffer):
+        def _free(self, buffer):
             pytest.fail("failed run still borrows the buffer")
 
         def close(self):
@@ -478,7 +478,10 @@ def _check_fault_buffer_policy(
         def init(self):
             pass
 
-        def malloc(self, size):
+        def device_memory(self):
+            return SimpleNamespace(malloc=self._malloc, free=self._free)
+
+        def _malloc(self, size):
             if owned_wait_case is not None:
                 buffer = SimpleNamespace(identity=("controlled-owner", size), base=size * 4096, nbytes=size)
             else:
@@ -518,7 +521,7 @@ def _check_fault_buffer_policy(
             elif self.poisoned:
                 value[0] = 1
 
-        def free(self, buffer):
+        def _free(self, buffer):
             assert "failed-capture" in events and "poison-refusal" in events
             events.append("free")
             free_calls.append(buffer)

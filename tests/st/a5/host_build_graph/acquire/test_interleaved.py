@@ -63,10 +63,11 @@ def test_independent_interleaved(st_platform, st_device_ids, tmp_path, partial, 
     try:
         handle = worker.register(build_callable(st_platform))
         worker.init()
+        memory = worker.device_memory()
         host = torch.full((2 * MAX_LANES * STRIDE,), -1.0)
         args = TaskArgs()
         for _ in range(3):
-            buffer = worker.malloc(host.nbytes)
+            buffer = memory.malloc(host.nbytes)
             buffers.append(buffer)
             args.add_tensor(buffer.tensor(shapes=tuple(host.shape), dtype=DataType.FLOAT32), TensorArgType.INOUT)
         args.add_scalar(int(partial))
@@ -116,6 +117,6 @@ def test_independent_interleaved(st_platform, st_device_ids, tmp_path, partial, 
     finally:
         try:
             for buffer in buffers:
-                worker.free(buffer)
+                memory.free(buffer)
         finally:
             worker.close()

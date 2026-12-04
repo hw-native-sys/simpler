@@ -70,8 +70,9 @@ def test_full_width_interleaved(st_platform, st_device_ids, tmp_path, cohorts, a
     try:
         handle = worker.register(build_callable(st_platform))
         worker.init()
+        memory = worker.device_memory()
         host = torch.full((cohorts * 2 * MAX_LANES * STRIDE,), -1.0)
-        buffer = worker.malloc(host.nbytes)
+        buffer = memory.malloc(host.nbytes)
         try:
             args = TaskArgs()
             args.add_tensor(buffer.tensor(shapes=tuple(host.shape), dtype=DataType.FLOAT32), TensorArgType.INOUT)
@@ -108,7 +109,7 @@ def test_full_width_interleaved(st_platform, st_device_ids, tmp_path, cohorts, a
                     assert torch.equal(results, torch.arange(blocks, dtype=host.dtype).repeat_interleave(lanes))
                 assert_cohorts_were_coresident(output, expected, f"calendar {cohorts} cohorts, repeat {repeat}")
         finally:
-            worker.free(buffer)
+            memory.free(buffer)
     finally:
         worker.close()
 
@@ -121,10 +122,11 @@ def test_mask_cohorts(st_platform, st_device_ids, tmp_path, mask, partial, asser
     try:
         handle = worker.register(build_callable(st_platform, masks=True))
         worker.init()
+        memory = worker.device_memory()
         host = torch.full((2 * MAX_LANES * STRIDE,), -1.0)
         args = TaskArgs()
         for _ in range(3):
-            buffer = worker.malloc(host.nbytes)
+            buffer = memory.malloc(host.nbytes)
             buffers.append(buffer)
             args.add_tensor(buffer.tensor(shapes=tuple(host.shape), dtype=DataType.FLOAT32), TensorArgType.INOUT)
         args.add_scalar(mask)
@@ -160,7 +162,7 @@ def test_mask_cohorts(st_platform, st_device_ids, tmp_path, mask, partial, asser
     finally:
         try:
             for buffer in buffers:
-                worker.free(buffer)
+                memory.free(buffer)
         finally:
             worker.close()
 
@@ -197,11 +199,12 @@ def test_cohort_block_can_return_before_its_peer_enters(st_platform, st_device_i
     try:
         handle = worker.register(build_entry_order_callable(st_platform))
         worker.init()
+        memory = worker.device_memory()
         slow = torch.full((STRIDE,), -1.0)
         blocks = torch.full((MAX_LANES, STRIDE), -1.0)
-        slow_buffer = worker.malloc(slow.nbytes)
+        slow_buffer = memory.malloc(slow.nbytes)
         try:
-            block_buffer = worker.malloc(blocks.nbytes)
+            block_buffer = memory.malloc(blocks.nbytes)
             try:
                 worker.copy_to(slow_buffer, slow)
                 worker.copy_to(block_buffer, blocks)
@@ -220,9 +223,9 @@ def test_cohort_block_can_return_before_its_peer_enters(st_platform, st_device_i
                 worker.copy_from(slow, slow_buffer)
                 worker.copy_from(blocks, block_buffer)
             finally:
-                worker.free(block_buffer)
+                memory.free(block_buffer)
         finally:
-            worker.free(slow_buffer)
+            memory.free(slow_buffer)
 
         (capture,) = tmp_path.rglob("chip_swimlane_records.json")
         raw = json.loads(capture.read_text())

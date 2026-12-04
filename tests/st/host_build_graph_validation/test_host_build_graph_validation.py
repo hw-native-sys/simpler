@@ -109,9 +109,10 @@ def test_invalid_input_reports_code_five(st_platform, st_device_ids, case_name, 
     try:
         handle = worker.register(_build_callable(st_platform))
         worker.init()
+        memory = worker.device_memory()
 
         host_value = torch.zeros(1, dtype=torch.int32)
-        buffer = worker.malloc(host_value.nbytes)
+        buffer = memory.malloc(host_value.nbytes)
         worker.copy_to(buffer, host_value)
 
         args = TaskArgs()
@@ -133,5 +134,5 @@ def test_invalid_input_reports_code_five(st_platform, st_device_ids, case_name, 
         )
     finally:
         if buffer is not None:
-            worker.free(buffer)
+            memory.free(buffer)
         worker.close()

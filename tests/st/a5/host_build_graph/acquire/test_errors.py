@@ -52,9 +52,10 @@ def test_overwide_cohort_rejection_leaves_ordinary_run_usable(st_platform, st_de
     try:
         handle = worker.register(build_callable(st_platform))
         worker.init()
+        memory = worker.device_memory()
         blocks, stride = 64, 16
         host = torch.full((blocks * stride,), -1.0)
-        buffer = worker.malloc(host.nbytes)
+        buffer = memory.malloc(host.nbytes)
         worker.copy_to(buffer, host)
         for sync in [True, False]:
             args = TaskArgs()
@@ -80,6 +81,6 @@ def test_overwide_cohort_rejection_leaves_ordinary_run_usable(st_platform, st_de
     finally:
         try:
             if buffer is not None:
-                worker.free(buffer)
+                memory.free(buffer)
         finally:
             worker.close()

@@ -28,7 +28,6 @@ def test_example_cleanup_always_closes_and_preserves_original_error(example, clo
     cleanup_error = RuntimeError("completion unproven or unregister refused")
     worker = Mock()
     worker.release_buffer.side_effect = cleanup_error
-    worker.free.side_effect = cleanup_error
     if close_fails:
         worker.close.side_effect = cleanup_error
     # Keep the source finally block intact: only the hardware-dependent body is replaced.

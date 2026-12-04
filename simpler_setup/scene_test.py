@@ -33,7 +33,7 @@ from collections.abc import Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from enum import IntEnum
-from functools import cache
+from functools import cache, cached_property
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -632,6 +632,15 @@ class ChildMemoryTaskArgs:
         self.tensors = {}
         self.directions = {}
 
+    @cached_property
+    def _memory(self):
+        from simpler.device_memory import FixedDeviceMemory  # noqa: PLC0415
+
+        memory = self.worker.device_memory()
+        if isinstance(memory, FixedDeviceMemory):
+            raise NotImplementedError("child_memory requires dynamically allocated device memory")
+        return memory
+
     def add(self, name, host, direction):
         from simpler.task_interface import ArgDirection as D  # noqa: PLC0415
 
@@ -649,14 +658,14 @@ class ChildMemoryTaskArgs:
             # it on the ordinary host-memory path, so `build_args` callers must
             # reconcile their own argument list -- see the count check there.
             return
-        buf = self.worker.malloc(size)
+        buf = self._memory.malloc(size)
         try:
             if direction != D.OUT:
                 self.worker.copy_to(buf, host)
             tensor = buf.tensor(tuple(host.shape), int(torch_dtype_to_datatype(host.dtype).value))
         except BaseException:
             try:
-                self.worker.free(buf)
+                self._memory.free(buf)
             except Exception as exc:  # noqa: BLE001 -- preserve the construction failure
                 logger.warning("Child-memory tensor cleanup failed: %s", exc)
             raise
@@ -698,7 +707,7 @@ class ChildMemoryTaskArgs:
         while self.buffers:
             _, buf = self.buffers.popitem()
             try:
-                self.worker.free(buf)
+                self._memory.free(buf)
             except Exception as exc:  # noqa: BLE001 -- attempt all frees, preserve the test result
                 logger.warning("Child-memory tensor cleanup failed: %s", exc)
 

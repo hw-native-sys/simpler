@@ -69,10 +69,10 @@ def _make_args(worker, buffers, values, blocks, mask, sync_mode):
     return args
 
 
-def _close_worker(worker, buffers):
+def _close_worker(worker, memory, buffers):
     for buffer in buffers:
         try:
-            worker.free(buffer)
+            memory.free(buffer)
         except RuntimeError:
             # A failed run may retain its memory until close().
             pass
@@ -102,6 +102,7 @@ def _check_normalized_capture(path, mask):
 @pytest.mark.parametrize("mask", _mask_params())
 def test_single_block_sync_request_preserves_execution(st_platform, st_device_ids, mask, sync_probe):
     worker = Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=int(st_device_ids[0]))
+    memory = None
     buffers = []
     probe = sync_probe.TestHbgSpmdContract()
     output_root = Path(__file__).resolve().parents[5] / "outputs"
@@ -110,9 +111,10 @@ def test_single_block_sync_request_preserves_execution(st_platform, st_device_id
     try:
         handle = worker.register(probe.compile_chip_callable(st_platform))
         worker.init()
+        memory = worker.device_memory()
         values = [torch.zeros(elements, dtype=torch.int64) for elements in (2 * 4 * 16, 16)]
         for value in values:
-            buffers.append(worker.malloc(value.nbytes))
+            buffers.append(memory.malloc(value.nbytes))
         for iteration, sync_mode in enumerate((1, 0, 1)):
             params = {"blocks": 1, "mask": mask, "tasks": 2, "tail_delay": 0, "sync_mode": sync_mode}
             expected = SimpleNamespace(records=torch.zeros_like(values[0]), summary=torch.zeros_like(values[1]))
@@ -134,7 +136,7 @@ def test_single_block_sync_request_preserves_execution(st_platform, st_device_id
             assert len(captures) == 1, captures
             _check_normalized_capture(captures[0], mask)
     finally:
-        _close_worker(worker, buffers)
+        _close_worker(worker, memory, buffers)
 
 
 @pytest.mark.parametrize("mask", _mask_params())
@@ -142,17 +144,19 @@ def test_sync_start_excess_capacity_is_refused(st_platform, st_device_ids, mask,
     # The oversized shapes exceed every supported A5 topology, including 36 C / 72 V.
     blocks = 73 if mask in (2, 4) else 37
     worker = Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=int(st_device_ids[0]))
+    memory = None
     buffers = []
     try:
         handle = worker.register(sync_probe.TestHbgSpmdContract.compile_chip_callable(st_platform))
         worker.init()
+        memory = worker.device_memory()
         values = [torch.zeros(elements, dtype=torch.int64) for elements in (2 * (blocks * 3 + 1) * 16, 16)]
         for value in values:
-            buffers.append(worker.malloc(value.nbytes))
+            buffers.append(memory.malloc(value.nbytes))
         args = _make_args(worker, buffers, values, blocks, mask, 1)
         with pytest.raises(RuntimeError, match=r"prepare_native_run failed with code -7\b"):
             worker.run(handle, args, CallConfig())
         log = drain_host_log(capfd)
         assert "REQUIRE_SYNC_START_INVALID" in log, log
     finally:
-        _close_worker(worker, buffers)
+        _close_worker(worker, memory, buffers)

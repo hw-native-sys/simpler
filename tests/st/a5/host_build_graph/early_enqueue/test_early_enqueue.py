@@ -687,7 +687,7 @@ def _live_run_handles(worker):
 def _live_runs_naming(worker, identity):
     """The ``id()`` of every live run whose declared arguments name ``identity``.
 
-    The same scan ``Worker.free`` runs, over the same two collections and under the same lock, so
+    The same scan ``memory.free`` runs, over the same two collections and under the same lock, so
     a non-empty answer here entails the refusal rather than predicting it: a run is a borrower
     exactly while it is accepted with its cleanup unpublished, or abandoned.
 
@@ -1554,9 +1554,9 @@ class TestA5ThreeRunCapacity(_A5EarlyEnqueueBase):
                     intermediate is read back separately. Composition is the only way the last
                     value can be right, which is what makes this a chain rather than three runs
                     that happened to agree.
-        on device   ``y``, ``z`` and ``w`` are ``alloc_child_tensor`` allocations; the only host
+        on device   ``y``, ``z`` and ``w`` are allocated on child rank 0; the only host
                     transfers are the initial fill and the closing read-backs.
-        held        while a run naming ``y`` is in flight, ``Worker.free(y)`` is refused, and the
+        held        while a run naming ``y`` is in flight, ``memory.free(y)`` is refused, and the
                     same address releases cleanly once the chain has finished. That pair is the
                     borrow — the caller keeps the right to release, and only *now* is unsafe.
         backpressed a fourth submission, made from its own thread, was observed *parked in the
@@ -1586,7 +1586,8 @@ class TestA5ThreeRunCapacity(_A5EarlyEnqueueBase):
         readback_buffer, readback = self._tensor_from_host_buffer(worker, 0.0)
         # Every intermediate up front, which is what lets the chain pass addresses: no allocation
         # happens between submissions.
-        intermediates = [worker.alloc_child_tensor(0, (_SIZE,), DataType.FLOAT32) for _ in range(3)]
+        memory = worker.device_memory(worker_id=0)
+        intermediates = [memory.malloc(x_buffer.nbytes) for _ in range(3)]
         y, z, w = intermediates
         fourth_callback_ran = threading.Event()
         handles: list = []
@@ -1624,7 +1625,7 @@ class TestA5ThreeRunCapacity(_A5EarlyEnqueueBase):
                 # any wait, which is the only point at which that window is open.
                 _wait_for_one_launched_frame(frames, 30.0)
                 with pytest.raises(RuntimeError, match="still referenced by an in-flight"):
-                    worker.free(y)
+                    memory.free(y)
 
                 # The fourth submission is made from a thread because its graph callback is what
                 # must not begin: with three sets occupied, admission blocks before invoking it.
@@ -1699,11 +1700,11 @@ class TestA5ThreeRunCapacity(_A5EarlyEnqueueBase):
         # Only now, with every run drained and every intermediate read: the same address that was
         # refused above releases cleanly, which is what shows the refusal was a window rather than
         # a hold the caller can never discharge.
-        worker.free(y)
+        memory.free(y)
         intermediates[0] = None
         for leftover in intermediates:
             if leftover is not None:
-                worker.free(leftover)
+                memory.free(leftover)
 
         records: list[dict] = []
         # Restricted to the three runs seen holding the sets together, so the deferred fourth run
@@ -1775,7 +1776,7 @@ class TestA5ThreeRunCapacity(_A5EarlyEnqueueBase):
         intact    the predecessor completes on its own terms and its result is still correct, so
                   the refusal is the successor's alone.
         released  a refused preparation reached no device submission, so it discharges its caller
-                  references rather than keeping them — ``Worker.free`` on the very allocation it
+                  references rather than keeping them — ``memory.free`` on the very allocation it
                   named is accepted. That is the opposite of the in-flight refusal the device-chain
                   case above asserts, and the difference is exactly whether device work exists.
         accepted  the same bytes, copied to the host first, are a legal control tensor on the same
@@ -1796,7 +1797,8 @@ class TestA5ThreeRunCapacity(_A5EarlyEnqueueBase):
         # later read cannot overwrite the control value the accepted run is still naming.
         copied_control_buffer = self._tensor_from_host_buffer(worker, 0.0)[0]
         readback_buffer = self._tensor_from_host_buffer(worker, 0.0)[0]
-        intermediates = [worker.alloc_child_tensor(0, (_SIZE,), DataType.FLOAT32) for _ in range(3)]
+        memory = worker.device_memory(worker_id=0)
+        intermediates = [memory.malloc(x_buffer.nbytes) for _ in range(3)]
         y, z, w = intermediates
         expected_y = self._link(2.0, 0.5)
         expected_w = self._link(2.0, expected_y)
@@ -1883,11 +1885,11 @@ class TestA5ThreeRunCapacity(_A5EarlyEnqueueBase):
         # Only now, with every run of this case settled. The refused run named `z` and never
         # reached the device, so the caller's right to release it is not withheld: a refusal here
         # would mean a run that did no device work still held a borrow over the caller's pages.
-        worker.free(z)
+        memory.free(z)
         intermediates[1] = None
         for leftover in intermediates:
             if leftover is not None:
-                worker.free(leftover)
+                memory.free(leftover)
         shutil.rmtree(output_prefix, ignore_errors=True)
 
 
@@ -2257,11 +2259,11 @@ class TestA5WideDeviceResultChain(_A5EarlyEnqueueBase):
     consumed    each of the four consumers' own output equals `y`'s value composed with that
                 consumer's own control scalar. The four controls differ, so four correct and
                 *different* results can only come from four runs that each read the same `y`.
-    on device   `y` and every consumer output are `alloc_child_tensor` allocations; the only host
+    on device   `y` and every consumer output are allocated on child rank 0; the only host
                 transfers are the initial fill and the closing read-backs.
     borrowed    at the instant of the refusal, the Worker's own accepted-run registry is read and
                 every one of the four consumers is found still naming `y` — including the last one
-                — with its cleanup unpublished. That registry *is* what `Worker.free` scans, so the
+                — with its cleanup unpublished. That registry *is* what `memory.free` scans, so the
                 refusal that follows is entailed rather than raced for.
     discharged  once every run has been waited and every result read, the same address releases
                 cleanly. The borrow was a window, not a hold the caller can never discharge.
@@ -2327,8 +2329,9 @@ class TestA5WideDeviceResultChain(_A5EarlyEnqueueBase):
         readback_buffer, readback = self._tensor_from_host_buffer(st_worker, 0.0)
         # Every device allocation up front, which is what lets the submissions pass addresses: no
         # allocation happens between them.
-        shared = st_worker.alloc_child_tensor(0, (_SIZE,), DataType.FLOAT32)
-        outputs = [st_worker.alloc_child_tensor(0, (_SIZE,), DataType.FLOAT32) for _ in range(consumer_count)]
+        memory = st_worker.device_memory(worker_id=0)
+        shared = memory.malloc(x_buffer.nbytes)
+        outputs = [memory.malloc(x_buffer.nbytes) for _ in range(consumer_count)]
         allocations = [shared, *outputs]
         handles: list = []
         witness = None
@@ -2384,7 +2387,7 @@ class TestA5WideDeviceResultChain(_A5EarlyEnqueueBase):
             )
 
             try:
-                st_worker.free(shared)
+                memory.free(shared)
                 unexpected_release = True
             except RuntimeError as error:
                 assert "still referenced by an in-flight" in str(error), (
@@ -2400,7 +2403,7 @@ class TestA5WideDeviceResultChain(_A5EarlyEnqueueBase):
         assert not drain_failures, f"a run of this case did not finish: {drain_failures}; trace kept at {output_prefix}"
         # Reported after the drain, so an unexpected release is never left double-freed below.
         assert not unexpected_release, (
-            "Worker.free released a device result that four live runs still named; the allocations it was "
+            "memory.free released a device result that four live runs still named; the allocations it was "
             f"handed are gone, so nothing further is released here. Trace kept at {output_prefix}"
         )
         assert refusal_seen, "the in-flight release refusal was never reached, so the borrow window went untested"
@@ -2424,7 +2427,7 @@ class TestA5WideDeviceResultChain(_A5EarlyEnqueueBase):
         # releases cleanly, which is what shows the refusal was a window rather than a hold the
         # caller can never discharge.
         for leftover in allocations:
-            st_worker.free(leftover)
+            memory.free(leftover)
 
 
 @scene_test(level=3, runtime="host_build_graph")

@@ -462,7 +462,8 @@ class AutomaticAdmissionScene(SceneTestCase):
         host_input, _ = self.host(worker, 2.0)
         control, _ = self.host(worker, 0.5)
         readback, tensor = self.host(worker, 0.0)
-        device = [worker.alloc_child_tensor(0, (_SIZE,), DataType.FLOAT32) for _ in range(_ROUNDS + 2)]
+        memory = worker.device_memory(worker_id=0)
+        device = [memory.malloc(host_input.nbytes) for _ in range(_ROUNDS + 2)]
         handles = []
         try:
             worker.copy_to(device[0], host_input)
@@ -483,7 +484,7 @@ class AutomaticAdmissionScene(SceneTestCase):
                         "last DEVICE consumer",
                     )
                     with pytest.raises(RuntimeError, match="still referenced by an in-flight"):
-                        worker.free(device[_ROUNDS - 1])
+                        memory.free(device[_ROUNDS - 1])
                     for handle in handles:
                         handle.wait(_TIMEOUT)
                 finally:
@@ -501,7 +502,7 @@ class AutomaticAdmissionScene(SceneTestCase):
             for handle in handles:
                 handle.wait(_TIMEOUT)
             for buffer in device:
-                worker.free(buffer)
+                memory.free(buffer)
 
     def error_and_close(self, worker):
         buffers, tensors = self.group(worker, 19.0)

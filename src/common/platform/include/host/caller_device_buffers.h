@@ -25,7 +25,7 @@
  * The device allocations a caller minted here, and which runs are still using them.
  *
  * "Caller" is a distinction inside this device context, not a layer boundary: it means whoever
- * allocated through `device_malloc_ctx` — a `Worker.malloc` / `alloc_child_tensor` from above — as
+ * allocated through `device_malloc_ctx` (for example, via `DynamicDeviceMemory.malloc`), as
  * opposed to the regions this context mints for itself through `allocate_tensor`. Nothing here is
  * an L3-to-L2 protocol: no control command, no mailbox field, no change to the arguments' wire
  * form. Host-space tensors do not appear either, in any form: they are copied into a

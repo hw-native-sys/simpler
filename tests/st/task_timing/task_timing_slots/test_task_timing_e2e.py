@@ -118,13 +118,14 @@ def _drive(
     chip_handle = worker.register(chip_callable)
     worker.init()
     try:
+        memory = worker.device_memory()
         host_a = torch.full((N_ROWS, N_COLS), 1.0, dtype=torch.float32)
         host_b = torch.full((N_ROWS, N_COLS), 2.0, dtype=torch.float32)
         expected = host_a + b_multiplier * host_b
 
-        a_h = worker.malloc(NBYTES)
-        b_h = worker.malloc(NBYTES)
-        out_h = worker.malloc(NBYTES)
+        a_h = memory.malloc(NBYTES)
+        b_h = memory.malloc(NBYTES)
+        out_h = memory.malloc(NBYTES)
         worker.copy_to(a_h, host_a)
         worker.copy_to(b_h, host_b)
 
@@ -140,9 +141,9 @@ def _drive(
 
         host_out = torch.zeros(N_ROWS, N_COLS, dtype=torch.float32)
         worker.copy_from(host_out, out_h)
-        worker.free(a_h)
-        worker.free(b_h)
-        worker.free(out_h)
+        memory.free(a_h)
+        memory.free(b_h)
+        memory.free(out_h)
         assert torch.allclose(host_out, expected, rtol=1e-5, atol=1e-5), (
             f"{func_name} output diverged; max |expected - out| = "
             f"{float(torch.max(torch.abs(host_out - expected))):.3e}"
@@ -305,6 +306,7 @@ def test_mix_task_aggregates_across_subtasks(st_platform, st_device_ids, capfd, 
     chip_handle = worker.register(_build_mix_chip_callable(st_platform))
     worker.init()
     try:
+        memory = worker.device_memory()
         torch.manual_seed(42)
         A = torch.randn(_MATMUL_SIZE, _MATMUL_SIZE, dtype=torch.float32) * 0.01
         B = torch.randn(_MATMUL_SIZE, _MATMUL_SIZE, dtype=torch.float32) * 0.01
@@ -316,7 +318,7 @@ def test_mix_task_aggregates_across_subtasks(st_platform, st_device_ids, capfd, 
         gold_I = G * H
 
         nb = _TILE_ELEMS * 4
-        bufs = {n: worker.malloc(nb) for n in "ABCDEFGHI"}
+        bufs = {n: memory.malloc(nb) for n in "ABCDEFGHI"}
         for name, t in {"A": A.flatten(), "B": B.flatten(), "D": D, "E": E, "G": G, "H": H}.items():
             worker.copy_to(bufs[name], t.contiguous())
 
@@ -339,7 +341,7 @@ def test_mix_task_aggregates_across_subtasks(st_platform, st_device_ids, capfd, 
         worker.copy_from(out_F, bufs["F"])
         worker.copy_from(out_I, bufs["I"])
         for b in bufs.values():
-            worker.free(b)
+            memory.free(b)
         # The AIV0/AIV1 subtasks are element-wise (layout-agnostic): their correct
         # output proves both AIV subtasks of the mixed task executed. The AIC
         # matmul's numerical correctness (cube tile layout) is validated by the

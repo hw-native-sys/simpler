@@ -62,7 +62,7 @@ What is checked, for exactly the runs each case submitted:
   through    a caller's host output buffer still carries its own D2H bytes when it is read only
              after the successor has joined and both have retired — with the join for those exact
              two runs established, so a serial fallback cannot satisfy it.
-  owned      a caller's **device** allocation named by a live run is refused by ``Worker.free``
+  owned      a caller's **device** allocation named by a live run is refused by ``memory.free``
              and accepted once the chain retires, so the caller is still its owner afterwards;
              and a caller's **host** buffer an in-flight run named is refused by
              ``Worker.release_buffer`` on the same terms.
@@ -1547,7 +1547,7 @@ class TestA2a3TmrEarlyEnqueueLifetimes(_A2a3TmrEarlyEnqueueBase):
              started, and no fixed delay is asserted.
     owned    a caller device allocation this runtime passes straight through to the device
              (``copy_in_device_args`` forwards an ``is_device_memory()`` tensor unchanged) is
-             *borrowed* by the run that names it, so ``Worker.free`` is refused while that run is
+             *borrowed* by the run that names it, so ``memory.free`` is refused while that run is
              in flight and accepted once it retires. The allocation is still the caller's
              afterwards: the runtime adopts nothing. A caller host buffer an in-flight run named is
              refused by ``Worker.release_buffer`` on the same terms.
@@ -1678,10 +1678,11 @@ class TestA2a3TmrEarlyEnqueueLifetimes(_A2a3TmrEarlyEnqueueBase):
             pytest.skip("a2a3 TMR early enqueue is gated to the a2a3 onboard tensormap_and_ringbuffer route")
         handles: list = []
         failures: list = []
-        device_addend = st_worker.alloc_child_tensor(0, (_SIZE,), DataType.FLOAT32)
         # The device allocation's contents come from a host buffer the caller fills, through the
-        # public H2D entry. `copy_to` is the documented way to load an `alloc_child_tensor`.
+        # public H2D entry.
         addend_source, addend_tensor = self._tensor_from_host_buffer(st_worker, 3.0)
+        memory = st_worker.device_memory(worker_id=0)
+        device_addend = memory.malloc(addend_source.nbytes)
         st_worker.copy_to(device_addend, addend_source)
         first_a, first_a_tensor = self._tensor_from_host_buffer(st_worker, 2.0)
         first_out, first_out_tensor = self._tensor_from_host_buffer(st_worker, 0.0)
@@ -1707,7 +1708,7 @@ class TestA2a3TmrEarlyEnqueueLifetimes(_A2a3TmrEarlyEnqueueBase):
                     )
 
                     with pytest.raises(RuntimeError, match="still referenced by an in-flight"):
-                        st_worker.free(device_addend)
+                        memory.free(device_addend)
                     with pytest.raises(RuntimeError, match="still referenced by an in-flight"):
                         st_worker.release_buffer(first_a)
 
@@ -1725,7 +1726,7 @@ class TestA2a3TmrEarlyEnqueueLifetimes(_A2a3TmrEarlyEnqueueBase):
         # line fail instead, the allocation stays with the Worker's own teardown: it is the only
         # owner that knows the runs stopped, and freeing on a path where retirement is unknown is
         # the thing the refusal exists to prevent.
-        st_worker.free(device_addend)
+        memory.free(device_addend)
         st_worker.release_buffer(first_a)
 
         # Computed from the bytes the caller put in the device allocation, so the pass-through
