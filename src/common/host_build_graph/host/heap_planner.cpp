@@ -188,8 +188,7 @@ bool slot_conflicts(
 ) {
     if (cur_pinned || slot.has_pinned) return true;
     const auto it = std::lower_bound(
-        slot.members.begin(), slot.members.end(), lt_cur.min_user,
-        [](const SlotMember &m, int32_t min_user) {
+        slot.members.begin(), slot.members.end(), lt_cur.min_user, [](const SlotMember &m, int32_t min_user) {
             return m.max_user < min_user;
         }
     );
@@ -285,8 +284,7 @@ bool pack_pure_dag(
         } else {
             const int32_t max_user = lifetimes[idx].max_user;
             const auto pos = std::lower_bound(
-                slot.members.begin(), slot.members.end(), max_user,
-                [](const SlotMember &m, int32_t value) {
+                slot.members.begin(), slot.members.end(), max_user, [](const SlotMember &m, int32_t value) {
                     return m.max_user < value;
                 }
             );
