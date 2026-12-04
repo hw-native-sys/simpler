@@ -26,7 +26,6 @@ namespace pto2::rdma_backend {
 using simpler::comm::async::rdma::is_power_of_two;
 using simpler::comm::async::rdma::kBackendHns1825;
 using simpler::comm::async::rdma::kCqeBytes;
-using simpler::comm::async::rdma::kCqUpdateMask;
 using simpler::comm::async::rdma::kErrorRank;
 using simpler::comm::async::rdma::kHandleRankShift;
 using simpler::comm::async::rdma::kWorkspaceMagic;
@@ -128,8 +127,6 @@ inline void decode_rdma_event_handle(uint64_t handle, uint32_t &dest_rank, uint3
     dest_rank = static_cast<uint32_t>(handle >> kHandleRankShift);
     target_head = static_cast<uint32_t>(handle & 0xFFFFFFFFu);
 }
-
-inline uint32_t htobe32(uint32_t value) { return __builtin_bswap32(value); }
 
 inline uint32_t load_device_u32(uint64_t addr) {
     auto *ptr = reinterpret_cast<volatile uint32_t *>(static_cast<uintptr_t>(addr));
@@ -286,32 +283,6 @@ inline void log_rdma_cq_snapshot(
         static_cast<unsigned long long>(cq_ctx.db_sw_addr), static_cast<unsigned>(ctx_valid)
     );
     log_rdma_cqe_snapshot(queue_name, cq_ctx, cur_tail, cqe_size, entry_idx, cond_idx);
-}
-
-inline void store_device_u32(uint64_t addr, uint32_t value) {
-    auto *ptr = reinterpret_cast<volatile uint32_t *>(static_cast<uintptr_t>(addr));
-    __atomic_store_n(ptr, value, __ATOMIC_RELEASE);
-#if defined(__aarch64__)
-    __asm__ __volatile__("dsb sy" ::: "memory");
-#else
-    __atomic_thread_fence(__ATOMIC_SEQ_CST);
-#endif
-}
-
-inline void update_tail_info(const RdmaCqCtx &cq_ctx, const RdmaWqCtx &wq_ctx, uint32_t cur_tail) {
-    if (cq_ctx.tail_addr != 0) {
-        store_device_u32(cq_ctx.tail_addr, cur_tail);
-    }
-    if (cq_ctx.db_sw_addr != 0) {
-        store_device_u32(cq_ctx.db_sw_addr, htobe32(cur_tail & kCqUpdateMask));
-    }
-    // The SQ tail mirror holds the CQ consumer index (pto-isa RingCqDoorbell
-    // writes both mirrors from the same curTail). Advancing it here keeps the
-    // AICore post path's head-minus-tail drain check from seeing a stale
-    // near-full queue after the AICPU poller has already consumed completions.
-    if (wq_ctx.tail_addr != 0) {
-        store_device_u32(wq_ctx.tail_addr, cur_tail);
-    }
 }
 
 inline void

@@ -58,6 +58,10 @@ inline __aicore__ CompletionToken event_token(uint64_t event_handle, uint64_t wo
     return make_token(Backend::RDMA, CompletionType::RDMA_EVENT_HANDLE, event_handle, 0, workspace);
 }
 
+// The SQ tail mirror holds the CQ consumer index (pto-isa RingCqDoorbell writes
+// both mirrors from the same curTail). Advancing it keeps the AICore post path's
+// head-minus-tail drain check from seeing a stale near-full queue after the
+// AICPU poller has already consumed completions.
 template <typename Io>
 inline __aicore__ void update_tails(Io &io, uint64_t cq_tail, uint64_t cq_db_sw, uint64_t wq_tail, uint32_t next_tail) {
     if (cq_tail != 0) io.store_u32(cq_tail, next_tail);

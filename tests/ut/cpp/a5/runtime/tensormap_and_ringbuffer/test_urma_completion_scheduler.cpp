@@ -15,8 +15,9 @@
 #include <cstdint>
 #include <memory>
 
+#include <pto/comm/async/urma/urma_types.hpp>
+
 #include "async_wait.h"
-#include "backend/urma/urma_completion_scheduler.h"
 #include "scheduler/scheduler.h"
 #include "utils/device_arena.h"
 
