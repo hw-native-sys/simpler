@@ -49,3 +49,7 @@ Analysis CLIs that consume these outputs are documented in
 | -------- | -------------- |
 | [Log System](../logging.md) | Log levels and sinks — the host/device logging path, distinct from profiling collectors |
 | [troubleshooting/](../troubleshooting/README.md) | Device error codes and timeout defaults, for when a run fails rather than runs slowly |
+
+## Measurement reports
+
+- [Qwen Program async: main and PR #3369](reports/2026-12-02-qwen-program-async.md) — A3 TMR/HBG preparation overlap, device boundaries, and remaining TMR handoff costs.
