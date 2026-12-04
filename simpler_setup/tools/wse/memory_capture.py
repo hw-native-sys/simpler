@@ -103,7 +103,7 @@ class _Windows:
             "monotonic_ns": _uint(row, "monotonic_ns"),
         }
 
-    def dma(self, row, mode):
+    def dma(self, row, mode, home_domain):
         """Decode completed DMA payload using its two physical windows and row geometry."""
         self.check_live(row)
         rows, width, core = (_uint(row, k) for k in ("rows", "row_bytes", "issuer_core_id"))
@@ -113,9 +113,14 @@ class _Windows:
             address, stride = _uint(row, side), _uint(row, side + "_stride_bytes")
             extent = (rows - 1) * stride + width
             location = self.location(address, extent)
-            if location["memory"] != "local" or (location["core_id"] == core) != (op == "write"):
-                raise ValueError("DMA transfer must read remote and write local application SRAM")
-            if mode == "remote" and op == "write":
+            remote_core = location["memory"] == "local" and location["core_id"] != core
+            if op == "read":
+                home_gm = home_domain is not None and _window_id(location) == ("global", home_domain)
+                if not (remote_core or home_gm):
+                    raise ValueError("DMA source must be remote Core SRAM or home GM")
+            elif location.get("core_id") != core:
+                raise ValueError("DMA destination must be the issuing Core's application SRAM")
+            if mode == "remote" and not remote_core:
                 continue
             offset = location["offset"]
             ranges = (
@@ -408,7 +413,7 @@ def resolve_records(lines):  # noqa: PLR0912
                 kernel.accesses.append(windows.resolve(row))
                 host_records += 1
             elif kind == "dma":
-                operations = list(windows.dma(row, header["mode"]))
+                operations = list(windows.dma(row, header["mode"], header.get("gm_domain_id")))
                 kernel.accesses.extend(operations)
                 dma_records += 1
                 dma_accesses += len(operations)

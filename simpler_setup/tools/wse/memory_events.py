@@ -227,10 +227,15 @@ def _join_dma_completion(row, access, dma_ends, swimlane):
     event = swimlane["traceEvents"][event_index]
     args = event["args"]
     side = "src" if access["op"] == "read" else "dst"
+    if "src_gm_domain_id" in args:
+        source = f"GM {_integer(args, 'src_gm_domain_id')}"
+    else:
+        access["src_core"] = _integer(args, "src_core")
+        source = f"core-{access['src_core']}"
     if (
         round(event["ts"] * 1000) != access["stamp"]
         or args["pe_id"] != pe
-        or access["window"] != f"core-{args['src_core'] if access['op'] == 'read' else core}"
+        or access["window"] != (source if side == "src" else f"core-{core}")
         or (access["start"], access["rows"], access["row_bytes"], access["stride_bytes"], access["measured_bytes"])
         != (
             args[side + "_offset"],
@@ -241,7 +246,7 @@ def _join_dma_completion(row, access, dma_ends, swimlane):
         )
     ):
         raise ValueError("DMA memory record differs from its measured engine completion")
-    access.update(core=core, pe=pe, src_core=args["src_core"], dma_event_index=event_index)
+    access.update(core=core, pe=pe, dma_event_index=event_index)
 
 
 def _verify_dma_coverage(accesses, completions, mode):
@@ -335,7 +340,9 @@ def correlate_accesses(capture, swimlane, annotations=None):  # noqa: PLR0912
     dma_ends = {
         (e["args"]["core_id"], e["args"]["request_id"]): i
         for i, e in enumerate(swimlane["traceEvents"])
-        if e.get("cat") == "wse.dma" and e.get("args", {}).get("phase") == "complete"
+        if e.get("cat") == "wse.dma"
+        and e.get("args", {}).get("phase") == "complete"
+        and (mode == "all" or "src_core" in e["args"])
     }
     if dma_ends or "dma" in (capture.get("record_counts") or {}):
         counts["dma"] = 0

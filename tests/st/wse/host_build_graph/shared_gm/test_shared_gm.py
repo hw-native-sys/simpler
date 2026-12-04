@@ -45,22 +45,27 @@ def make_worker(platform, devices):
     return Worker(level=3, platform=platform, runtime="host_build_graph", device_ids=list(devices), num_sub_workers=0)
 
 
-def build_reader(platform):
+def build_reader(platform, kernel="read_kv.cpp"):
     return build_callable(
         platform,
         Path(__file__).parent / "kernels",
         "read_orch.cpp",
         [D.IN, D.OUT, D.SCALAR, D.SCALAR],
-        [("read_kv.cpp", [D.IN, D.IN, D.OUT])],
+        [(kernel, [D.IN, D.IN, D.OUT])],
     )
 
 
-def submit_kernel(worker, rank, handle, source, source_words, destination, result_words, config, *scalars):
+def kernel_args(source, source_words, destination, result_words, *scalars):
     args = TaskArgs()
     args.add_tensor(source.tensor(shapes=(source_words,), dtype=DataType.INT32), TensorArgType.INPUT)
     args.add_tensor(destination.tensor(shapes=(result_words,), dtype=DataType.INT32), TensorArgType.OUTPUT_EXISTING)
     for scalar in scalars:
         args.add_scalar(scalar)
+    return args
+
+
+def submit_kernel(worker, rank, handle, source, source_words, destination, result_words, config, *scalars):
+    args = kernel_args(source, source_words, destination, result_words, *scalars)
 
     def submit(orch, _args, _config):
         orch.submit_next_level(handle, args, config, worker=rank)
@@ -186,6 +191,83 @@ def verify_report(output, devices):
         }
 
 
+def run_dma_prefetch(output, platform="wsesim"):
+    output.mkdir(parents=True, exist_ok=True)
+    domain = 1
+    device = domain * hardware_spec()["devices_per_gm_domain"]
+    expected = array("i", (7001 + 3 * i for i in range(WORDS)))
+    with Worker(level=2, platform=platform, runtime="host_build_graph", device_id=device) as worker:
+        worker.init()
+        memory = worker.device_memory()
+        page = memory.get_base_addr(memory="global") + KV_OFFSET
+        local = memory.get_base_addr(coreid=2)
+        worker.copy_to(page, expected)
+        args = kernel_args(page, WORDS, local, 3 * WORDS, domain, KV_OFFSET)
+        config = CallConfig()
+        config.enable_chip_swimlane = 2
+        config.output_prefix = str(output)
+        worker.run(worker.register(build_reader(platform, "prefetch_kv.cpp")), args, config)
+        results = array("i", [0]) * (3 * WORDS)
+        worker.copy_from(results, local)
+        staged, direct, consumed = (results[i : i + WORDS] for i in range(0, len(results), WORDS))
+        assert staged == expected
+        assert direct == expected
+        assert consumed == direct
+
+    regions = [
+        {
+            "name": "KV page",
+            "kind": "kv_cache",
+            "memory": "global",
+            "gm_domain_id": domain,
+            "offset": KV_OFFSET,
+            "bytes": KV_BYTES,
+        },
+    ]
+    for i, name in enumerate(("DMA staging", "Direct TLOAD output", "Prefetched TLOAD output")):
+        regions.append(
+            {
+                "name": name,
+                "kind": "kv_cache",
+                "memory": "local",
+                "core_id": 2,
+                "offset": i * KV_BYTES,
+                "bytes": KV_BYTES,
+            }
+        )
+    (output / "memory_annotations.json").write_text(json.dumps({"regions": regions}, indent=2) + "\n")
+    raw = json.loads((output / "chip_swimlane_records.json").read_text())
+    phases = sorted(raw["dma_records"], key=lambda record: record["monotonic_ns"])
+    assert [r["phase"] for r in phases] == ["submit", "begin", "complete"]
+    request = phases[0]
+    assert (
+        request["core_id"],
+        request["pe_id"],
+        request["src_gm_domain_id"],
+        request["src_offset"],
+        request["dst_offset"],
+        request["rows"],
+        request["row_bytes"],
+    ) == (2, 2, domain, KV_OFFSET, 0, 1, KV_BYTES)
+
+
+def test_dma_prefetch_home_kv(tmp_path, st_platform):
+    run_dma_prefetch(tmp_path, st_platform)
+
+
+def test_dma_rejects_mapped_peer_kv(st_platform, capfd):
+    width = hardware_spec()["devices_per_gm_domain"]
+    with make_worker(st_platform, [width - 1, width]) as worker:
+        reader = worker.register(build_reader(st_platform, "prefetch_kv.cpp"))
+        worker.init()
+        memory = worker.device_memory(worker_id=1)
+        home = memory.get_base_addr(memory="global") + KV_OFFSET
+        local = memory.get_base_addr(coreid=2)
+        with pytest.raises(RuntimeError):
+            submit_kernel(worker, 1, reader, home, WORDS, local, 3 * WORDS, CallConfig(), 0, KV_OFFSET)
+        assert "DMA source must fit in home GM" in capfd.readouterr().err
+
+
 @pytest.mark.parametrize("same_domain", [True, False], ids=["reversed-shared-kv", "domain-boundary"])
 def test_kv_across_devices(tmp_path, same_domain, st_platform):
     width = hardware_spec()["devices_per_gm_domain"]
@@ -305,9 +387,13 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path)
     parser.add_argument("--devices", type=int, nargs=2, default=(0, 1))
-    parser.add_argument("--verify-report", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--verify-report", action="store_true")
+    mode.add_argument("--dma-prefetch", action="store_true", help="Compare home GM DMA against a direct TLOAD")
     options = parser.parse_args()
-    if options.verify_report:
+    if options.dma_prefetch:
+        run_dma_prefetch(options.output)
+    elif options.verify_report:
         verify_report(options.output, options.devices)
     else:
         run_case(options.output, options.devices)

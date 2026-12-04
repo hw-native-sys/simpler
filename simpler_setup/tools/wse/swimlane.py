@@ -216,13 +216,14 @@ def _dma_tracks(events, records, origin, cores, pes, dma_lanes):
             raise ValueError("DMA request changed issuer")
         tid = _pe_tid(1, cores, pes, core, pe) if phase == "submit" else dma_lanes[core]
         where = {"pid": 1, "tid": tid, "ts": (r["monotonic_ns"] - origin) / 1000}
+        source = f"GM {args['src_gm_domain_id']}" if "src_gm_domain_id" in args else f"Core {args['src_core']}"
         events.append(
             {
                 **where,
                 "ph": "i",
                 "s": "t",
                 "cat": "wse.dma",
-                "name": f"DMA {phase} · #{r['request_id']} · {args['bytes']} B",
+                "name": f"DMA {phase} · #{r['request_id']} · {source} → Core {core} · {args['bytes']} B",
                 "args": {**args, "phase": phase},
             }
         )

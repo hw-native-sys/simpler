@@ -111,7 +111,7 @@ Application copies cannot write the runtime reservation. Layouts that need
 object-level overlap checks must also track the offset and length of each
 object placed within a window.
 
-## Asynchronous remote reads
+## Asynchronous DMA reads into local SRAM
 
 At Worker initialization wsesim starts one DMA thread per configured Core.
 All four PEs submit to their Core's engine. Each PE owns two descriptor slots
@@ -120,9 +120,14 @@ in the Core's runtime reserve. The SRAM report lists each pool as
 in `sync_memory`. Engines sleep while idle and are joined before the Worker
 releases its memory.
 
-A kernel includes `wse/dma.h` and supplies pointers into one remote Core's
-application SRAM and its own local application SRAM. For example, this reads
-three 64-byte rows starting 256 bytes apart into three adjacent local rows.
+A kernel includes `wse/dma.h`. The source can be its Device's home GM or
+another Core's application SRAM on the same Device. The destination is the
+issuing Core's application SRAM. On Device 4, for example, a PE can prefetch
+a KV page from GM 1. A DMA request using mapped GM 0 as its source is rejected
+at submission. That page remains accessible to a direct `TLOAD`.
+
+This example reads three 64-byte rows starting 256 bytes apart into three
+adjacent local rows.
 
 ```cpp
 wse::DmaTransfer copy{dst, src, 3, 64, 256, 64};
@@ -151,6 +156,13 @@ exercises two PEs on Core 6 reading Core 2. Chip swimlane capture shows the
 submitting PE and the executing DMA. Memory capture records the transferred
 rows and the subsequent local Tile reads separately. These CPU timestamps
 describe the observed run; chip bandwidth and latency require a timing model.
+
+To capture a home-GM prefetch, run the [KV page scene](../../../tests/st/wse/host_build_graph/shared_gm/test_shared_gm.py)
+with `--dma-prefetch` under the [access capture launcher](#trace-application-memory-in-wsesim) in `--mode all`.
+Device 4, Core 2, PE 2 submits a 4 KiB DMA from GM 1 and issues a direct `TLOAD`
+of the same page. After `dma_wait`, it loads the staged page from local SRAM.
+The scene checks both outputs against the original KV values. In the report,
+the DMA and direct `TLOAD` each account for one 4 KiB GM read.
 
 ## Lifetime
 
@@ -248,7 +260,8 @@ python -m simpler_setup.tools.wse.memory_report "$run_dir"
 
 For DMA, the collector observes a completed engine request. Its source read and destination write
 share a request ID and completion timestamp. Row ranges exclude stride gaps, and transferred bytes
-include every row. The remote payload is counted once as a read; the destination write is local.
+include every row. A home-GM source contributes to its GM domain's read traffic. A source in
+another Core's SRAM contributes to remote reads. The destination write is local in both cases.
 The animation opens one step per DMA request and highlights the exact row ranges in both windows.
 For an example with two issuers and a strided request, run
 `tests.st.wse.host_build_graph.dma.test_dma_exchange` under the same launcher with `--sync`.
