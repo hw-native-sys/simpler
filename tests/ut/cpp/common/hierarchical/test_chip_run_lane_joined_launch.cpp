@@ -50,6 +50,8 @@
 
 #include <gtest/gtest.h>
 
+extern "C" void fail_chip_run_allocation_after(int count);
+
 namespace {
 
 std::unordered_map<void *, uint32_t> g_slots;
@@ -1330,6 +1332,38 @@ TEST(ChipRunLaneCallerBuffersTest, AnUnprovableDeviceArgumentStaysOnTheSerialPat
     EXPECT_EQ(g_released, (std::vector<std::pair<uint64_t, int>>{{1, 0}}));
     lane.close();
     worker.finalize();
+}
+
+TEST(ChipRunLaneCallerBuffersTest, AllocationFailureBeforeBorrowLeavesSlotUsable) {
+    for (int fail_after : {0, 1}) {
+        SCOPED_TRACE(fail_after);
+        ChipWorker worker;
+        prime_worker(worker);
+        prime_caller_buffers(worker);
+        ChipRunLane lane(worker);
+        const auto args = device_args();
+        const CallConfig config{};
+        fail_chip_run_allocation_after(fail_after);
+        try {
+            submit(lane, 102, 0, false, args, config);
+            fail_chip_run_allocation_after(-1);
+            FAIL() << "expected run admission allocation to fail";
+        } catch (const std::bad_alloc &error) {
+            fail_chip_run_allocation_after(-1);
+            EXPECT_NE(dynamic_cast<const UnadmittedAllocationError *>(&error), nullptr);
+        }
+        EXPECT_TRUE(g_borrowed.empty());
+        if (fail_after == 1) {
+            // The slot generation was recorded before the FIFO insertion failed.
+            EXPECT_THROW(submit(lane, 101, 0, false, args), RunPreparationRefused);
+        }
+        ChipRun retry = submit(lane, 103, 0, true, args);
+        EXPECT_TRUE(retry.launched());
+        g_complete[0] = true;
+        EXPECT_TRUE(retry.done());
+        lane.close();
+        worker.finalize();
+    }
 }
 
 TEST(ChipRunLaneCallerBuffersTest, AFailedBorrowLeavesNoQueuedRunBehind) {

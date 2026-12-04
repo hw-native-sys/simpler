@@ -2199,6 +2199,7 @@ NB_MODULE(_task_interface, m) {
     nb::exception<DeviceBufferInUse>(m, "_DeviceBufferInUse", PyExc_RuntimeError);
     nb::exception<ExecutionContextRefused>(m, "ExecutionContextRefused", PyExc_RuntimeError);
     nb::exception<CoreSwimlaneCaptureFailed>(m, "CoreSwimlaneCaptureFailed", PyExc_RuntimeError);
+    nb::exception<UnadmittedAllocationError>(m, "_UnadmittedAllocationError", PyExc_MemoryError);
     nb::exception<RunPreparationRefused>(m, "RunPreparationRefused", PyExc_RuntimeError);
     nb::exception<CommMarkerCleanupError>(m, "CommMarkerCleanupError", PyExc_RuntimeError);
 
