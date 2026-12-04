@@ -92,7 +92,7 @@ runs:
         (( left > 0 )) || exit 124
         printf 'export TASKQUEUE_TASK_ID=%q\nexport TASKQUEUE_INSIDE=%q\nexport TASK_DEVICE=%q\nexport NPU_LOCKED_DEVICE=%q\n' "\$TASKQUEUE_TASK_ID" "\${TASKQUEUE_INSIDE:-}" "\$TASK_DEVICE" "\${NPU_LOCKED_DEVICE:-}" > $(quote "$RUN_DIR/local-task.env")
         npu-smi info > $(quote "$RUN_DIR/pytest/local-task/before.log") 2>&1 || true
-        timeout --signal=TERM --kill-after=10s "\${left}s" python -m pytest $PYTEST_ARGS > $(quote "$RUN_DIR/pytest/local-task/work.log") 2>&1
+        timeout --signal=TERM --kill-after=10s "\${left}s" python -m pytest $PYTEST_ARGS --junitxml $(quote "$RUN_DIR/pytest/results.xml") > $(quote "$RUN_DIR/pytest/local-task/work.log") 2>&1
         TASK
         )
         printf -v local_command 'bash -lc %q' "$local_body"

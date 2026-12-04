@@ -47,29 +47,40 @@ def refusing_collection(monkeypatch):
     monkeypatch.setattr(onboard_diagnostics, "collect_evidence", refuse)
 
 
-def test_evidence_failure_does_not_reach_the_case(refusing_collection):
-    with capture_case():
-        pass
+def test_evidence_failure_does_not_reach_the_case(refusing_collection, tmp_path):
+    with capture_case(tmp_path):
+        evidence = Path(os.environ["ASCEND_PROCESS_LOG_PATH"]).parent
+        assert evidence.parent == tmp_path
+    assert (evidence / "occupancy.log").is_file()
 
 
-def test_evidence_failure_restores_the_log_path(monkeypatch, refusing_collection):
+def test_unavailable_directory_preserves_the_case_result(tmp_path, capsys):
+    occupied = tmp_path / "scene-diagnostics"
+    occupied.touch()
+    with pytest.raises(AssertionError, match="case failure"):
+        with capture_case(occupied):
+            raise AssertionError("case failure")
+    assert "[EVIDENCE COLLECTION ERROR]" in capsys.readouterr().out
+
+
+def test_evidence_failure_restores_the_log_path(monkeypatch, refusing_collection, tmp_path):
     monkeypatch.setenv("ASCEND_PROCESS_LOG_PATH", "/previously/set")
-    with capture_case():
+    with capture_case(tmp_path):
         assert os.environ["ASCEND_PROCESS_LOG_PATH"] != "/previously/set"
     assert os.environ["ASCEND_PROCESS_LOG_PATH"] == "/previously/set"
 
 
-def test_evidence_failure_removes_a_log_path_it_introduced(monkeypatch, refusing_collection):
+def test_evidence_failure_removes_a_log_path_it_introduced(monkeypatch, refusing_collection, tmp_path):
     monkeypatch.delenv("ASCEND_PROCESS_LOG_PATH", raising=False)
-    with capture_case():
+    with capture_case(tmp_path):
         assert "ASCEND_PROCESS_LOG_PATH" in os.environ
     assert "ASCEND_PROCESS_LOG_PATH" not in os.environ
 
 
-def test_the_cases_own_failure_is_the_one_that_propagates(refusing_collection):
+def test_the_cases_own_failure_is_the_one_that_propagates(refusing_collection, tmp_path):
     # The teardown's own error must not replace what the case was reporting.
     with pytest.raises(AssertionError, match="the case's own failure"):
-        with capture_case():
+        with capture_case(tmp_path):
             raise AssertionError("the case's own failure")
 
 

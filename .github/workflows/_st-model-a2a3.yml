@@ -30,7 +30,7 @@ jobs:
         uses: actions/checkout@v5
         with:
           repository: ${{ inputs.repository || github.repository }}
-          ref: ${{ inputs.ref || github.ref }}
+          ref: ${{ inputs.ref || github.sha }}
           persist-credentials: false
 
       - name: Set up environment
@@ -78,6 +78,7 @@ jobs:
       # Qwen fixture generation, CPU golden computation and comparison are
       # inside the allocation; the drivers also check the precompiled cache.
       - name: Run Qwen and DeepSeek pytest tests (a2a3)
+        id: models
         env:
           TORCH_DEVICE_BACKEND_AUTOLOAD: "0"
         run: |
@@ -90,4 +91,20 @@ jobs:
           )
           task-submit --env OMP_NUM_THREADS=16 --env MKL_NUM_THREADS=16 \
             --timeout 1800 --max-time 1800 --device auto --device-num 4 \
-            --run ".venv/bin/python -m pytest ${MODEL_TESTS[*]} -m 'not sdma' --platform a2a3 --exclude-level 4 --manual only --device \$TASK_DEVICE -v --require-pto-isa --pto-session-timeout 1200"
+            --run ".venv/bin/python -m pytest ${MODEL_TESTS[*]} -m 'not sdma' --platform a2a3 --exclude-level 4 --manual only --device \$TASK_DEVICE -v --require-pto-isa --pto-session-timeout 1200 --environment-receipts --junitxml outputs/a2a3-model/shards/controller.xml"
+
+      - name: Build model JUnit report (a2a3)
+        if: ${{ !cancelled() && (steps.models.outcome == 'success' || steps.models.outcome == 'failure') }}
+        run: |
+          .venv/bin/python -m simpler_setup.test_environments merge-junit \
+            outputs/a2a3-model/shards/controller.plan.results.json outputs/a2a3-model/results.xml
+
+      - name: Upload failed model diagnostics
+        if: failure() || cancelled()
+        continue-on-error: true
+        uses: ./.github/actions/upload-diagnostics
+        with:
+          name: a2a3-model-${{ github.run_id }}-${{ github.run_attempt }}
+          path: outputs/a2a3-model
+          if-no-files-found: ignore
+          retention-days: 7

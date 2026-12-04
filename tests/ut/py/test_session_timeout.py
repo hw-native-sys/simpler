@@ -437,6 +437,9 @@ def test_session_timeout_surfaces_forked_child_traceback(tmp_path):
 
 
         def test_forks_and_blocks():
+            print("before-the-hang", flush=True)
+            for index in range(300):
+                print(f"progress-{index}", flush=True)
             pid = os.fork()
             if pid == 0:
                 # Re-register in the child too; ``faulthandler.register``
@@ -479,7 +482,8 @@ def test_session_timeout_surfaces_forked_child_traceback(tmp_path):
         # subprocess timeout); the dump is triggered by the watcher once the
         # grandchild provably reaches the sentinel, so a loaded runner's slow
         # pytest startup cannot race it.
-        rc._install_session_timeout(60)
+        from pathlib import Path
+        rc._install_session_timeout(60, Path({str(tmp_path)!r}))
         os.environ["DEADLOCK_READY"] = {str(ready_path)!r}
 
         # ``-s`` (capture=no) is critical: pytest's default fd-capture
@@ -525,3 +529,7 @@ def test_session_timeout_surfaces_forked_child_traceback(tmp_path):
     # The actual fix: faulthandler from the grandchild reaches the HUNG body.
     # Look for the deadlock-sentinel frame in the traceback.
     assert "_grandchild_deadlock_sentinel" in combined, combined[-3000:]
+    (log,) = tmp_path.glob("simpler-scene-output-*/*.log")
+    contents = log.read_text()
+    assert "before-the-hang" in contents and "progress-299" in contents
+    assert "_grandchild_deadlock_sentinel" in contents

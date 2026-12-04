@@ -100,6 +100,7 @@ runs:
 
           echo "Starting $label on device $device"
           python -m pytest "$@" \
+            --junitxml "outputs/default-ci/dfx-smokes/$index/results.xml" \
             --platform "$platform" --device "$device" -p no:xdist \
             --pto-session-timeout 600 --require-pto-isa >"$log_file" 2>&1 &
           job_pids+=("$!")

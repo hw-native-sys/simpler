@@ -34,7 +34,7 @@ def test_a5_hardware_jobs_run_automatically_only_for_affected_changes():
     assert job["with"]["include_cann_examples"] == "true"
     onboard = ci["st-onboard-a5"]
     assert onboard["uses"] == "./.github/workflows/_st-npu-a5.yml"
-    assert onboard["with"]["ref"] == "${{ github.sha }}"
+    assert onboard["with"]["ref"] == "${{ needs.detect-changes.outputs.checkout_sha }}"
     assert json.loads(onboard["with"]["runs_on"]) == ["self-hosted", "a5"]
     assert onboard["with"]["include_dfx_smokes"] == "true"
     framework = ci["st-framework-a5"]

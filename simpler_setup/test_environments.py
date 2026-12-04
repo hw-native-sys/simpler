@@ -652,26 +652,37 @@ def update_direct_cache(session) -> None:
                 plugin.lastfailed.pop(cache_keys[nodeid], None)
 
 
+def _merge_junit(paths, destination):
+    """Keep each readable suite, including its failed cases and tracebacks."""
+    merged = ET.Element("testsuites")
+    unreadable = []
+    for path in paths:
+        try:
+            root = ET.parse(path).getroot()
+        except (OSError, ET.ParseError, LookupError) as error:
+            unreadable.append((path, error))
+            continue
+        merged.extend(list(root) if root.tag == "testsuites" else [root])
+    for key in ("tests", "failures", "errors", "skipped"):
+        merged.set(key, str(sum(int(suite.get(key, "0")) for suite in merged)))
+    ET.ElementTree(merged).write(destination, encoding="utf-8", xml_declaration=True)
+    return unreadable
+
+
 def finish_session(session) -> None:
     receipt = getattr(session, "_test_environment_receipt", None)
     if receipt is not None:
         try:
             direct_results = getattr(session, "_direct_environment_results", None)
             if direct_results is not None:
-                merged = ET.Element("testsuites")
-                for path, members in direct_results:
-                    try:
-                        root = ET.parse(path).getroot()
-                    except (OSError, ET.ParseError, LookupError) as error:
-                        session.exitstatus = 1
-                        print(
-                            f"TEST_ENVIRONMENT_SHARD_UNREADABLE {path}: {error}; cases={members}",
-                            file=sys.stderr,
-                            flush=True,
-                        )
-                        continue
-                    merged.extend(list(root) if root.tag == "testsuites" else [root])
-                ET.ElementTree(merged).write(receipt[1], encoding="utf-8", xml_declaration=True)
+                members_by_path = dict(direct_results)
+                for path, error in _merge_junit(members_by_path, receipt[1]):
+                    session.exitstatus = 1
+                    print(
+                        f"TEST_ENVIRONMENT_SHARD_UNREADABLE {path}: {error}; cases={members_by_path[path]}",
+                        file=sys.stderr,
+                        flush=True,
+                    )
             results = getattr(session.config, "_environment_results", None)
             if results is None:
                 verify_results(*receipt)
@@ -701,6 +712,14 @@ def main() -> None:
                 output.write(f"cann_env={script}\n")
     elif command == "preflight":
         print("TEST_ENVIRONMENT_TOOLCHAIN " + json.dumps(preflight(args[0], packages=False)), flush=True)
+    elif command == "merge-junit":
+        manifest, destination = map(Path, args)
+        results = json.loads(manifest.read_text())
+        if results["retries"]:
+            raise SystemExit("Cannot combine retry attempts into a single JUnit count")
+        unreadable = _merge_junit(results["files"], destination)
+        if unreadable:
+            raise SystemExit(f"Incomplete JUnit report: {unreadable}")
     elif command == "verify":
         verify_results(Path(args[0]), Path(args[1]))
     else:

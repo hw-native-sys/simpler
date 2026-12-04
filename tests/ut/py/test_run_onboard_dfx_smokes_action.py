@@ -137,6 +137,8 @@ def test_onboard_dfx_smokes_adapt_to_device_count_without_overlap(
     # A5 adds three selection modes for task-time HBG payloads and a Mix arm.
     expected_jobs = 10 if platform == "a5" else 6
     assert len(invocations) == expected_jobs
+    reports = {line.split("--junitxml ", 1)[1].split()[0] for line in invocations}
+    assert reports == {f"outputs/default-ci/dfx-smokes/{index}/results.xml" for index in range(expected_jobs)}
     assert all("--manual include" in invocation for invocation in invocations)
     counting_window = [invocation for invocation in invocations if "test_pmu_counting_window.py" in invocation]
     assert len(counting_window) == (1 if platform == "a2a3" else 0)

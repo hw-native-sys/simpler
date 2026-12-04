@@ -62,7 +62,7 @@ jobs:
         uses: actions/checkout@v5
         with:
           repository: ${{ inputs.repository || github.repository }}
-          ref: ${{ inputs.ref || github.ref }}
+          ref: ${{ inputs.ref || github.sha }}
           persist-credentials: false
 
       - name: Validate manual mode
@@ -128,28 +128,28 @@ jobs:
 
       - name: Run pytest scene tests (a2a3sim)
         run: |
-          .venv/bin/python -m pytest examples tests/st --platform a2a3sim --device 0-15 -v \
+          TMPDIR="$RUNNER_TEMP" .venv/bin/python -m pytest examples tests/st --platform a2a3sim --device 0-15 -v \
             --pto-session-timeout ${{ inputs.session_timeout_seconds }} --require-pto-isa \
             --manual "$MANUAL_MODE"
 
       - name: Run dep_gen smoke (a2a3sim)
         if: inputs.include_dfx_smokes
         run: |
-          .venv/bin/python -m pytest tests/st/a2a3/tensormap_and_ringbuffer/dfx/dep_gen/ \
+          TMPDIR="$RUNNER_TEMP" .venv/bin/python -m pytest tests/st/a2a3/tensormap_and_ringbuffer/dfx/dep_gen/ \
             --platform a2a3sim --device 0-15 -p no:xdist --pto-session-timeout ${{ inputs.session_timeout_seconds }} \
             --require-pto-isa --manual "${{ inputs.manual_mode == 'only' && 'only' || 'include' }}" --enable-dep-gen
 
       - name: Run dep_gen smoke (a2a3sim, host_build_graph)
         if: inputs.include_dfx_smokes
         run: |
-          .venv/bin/python -m pytest tests/st/a2a3/host_build_graph/dfx/dep_gen/ \
+          TMPDIR="$RUNNER_TEMP" .venv/bin/python -m pytest tests/st/a2a3/host_build_graph/dfx/dep_gen/ \
             --platform a2a3sim --device 0-15 -p no:xdist --pto-session-timeout ${{ inputs.session_timeout_seconds }} \
             --require-pto-isa --manual "${{ inputs.manual_mode == 'only' && 'only' || 'include' }}" --enable-dep-gen
 
       - name: Run chip_swimlane smoke (a2a3sim)
         if: inputs.include_dfx_smokes
         run: |
-          .venv/bin/python -m pytest tests/st/a2a3/tensormap_and_ringbuffer/dfx/chip_swimlane/ \
+          TMPDIR="$RUNNER_TEMP" .venv/bin/python -m pytest tests/st/a2a3/tensormap_and_ringbuffer/dfx/chip_swimlane/ \
             --platform a2a3sim --device 0-15 -p no:xdist --pto-session-timeout ${{ inputs.session_timeout_seconds }} \
             --require-pto-isa --manual "${{ inputs.manual_mode == 'only' && 'only' || 'include' }}" \
             --enable-chip-swimlane --enable-dep-gen
@@ -157,7 +157,7 @@ jobs:
       - name: Run chip_swimlane smoke (a2a3sim, host_build_graph)
         if: inputs.include_dfx_smokes
         run: |
-          .venv/bin/python -m pytest tests/st/a2a3/host_build_graph/dfx/chip_swimlane/ \
+          TMPDIR="$RUNNER_TEMP" .venv/bin/python -m pytest tests/st/a2a3/host_build_graph/dfx/chip_swimlane/ \
             --platform a2a3sim --device 0-15 -p no:xdist --pto-session-timeout ${{ inputs.session_timeout_seconds }} \
             --require-pto-isa --manual "${{ inputs.manual_mode == 'only' && 'only' || 'include' }}" \
             --enable-chip-swimlane 3
@@ -165,7 +165,7 @@ jobs:
       - name: Run PMU smoke (a2a3sim)
         if: inputs.include_dfx_smokes
         run: |
-          .venv/bin/python -m pytest tests/st/a2a3/tensormap_and_ringbuffer/dfx/pmu/test_pmu.py \
+          TMPDIR="$RUNNER_TEMP" .venv/bin/python -m pytest tests/st/a2a3/tensormap_and_ringbuffer/dfx/pmu/test_pmu.py \
             --platform a2a3sim --device 0-15 -p no:xdist --pto-session-timeout ${{ inputs.session_timeout_seconds }} \
             --require-pto-isa --manual "${{ inputs.manual_mode == 'only' && 'only' || 'include' }}" --enable-pmu 2
 
@@ -182,7 +182,7 @@ jobs:
       - name: Run args_dump smoke (a2a3sim, partial)
         if: inputs.include_dfx_smokes
         run: |
-          .venv/bin/python -m pytest tests/st/a2a3/tensormap_and_ringbuffer/dfx/args_dump/test_args_dump.py \
+          TMPDIR="$RUNNER_TEMP" .venv/bin/python -m pytest tests/st/a2a3/tensormap_and_ringbuffer/dfx/args_dump/test_args_dump.py \
             --platform a2a3sim --device 0-15 -p no:xdist --pto-session-timeout ${{ inputs.session_timeout_seconds }} \
             --require-pto-isa --manual "${{ inputs.manual_mode == 'only' && 'only' || 'include' }}" \
             --dump-args partial
@@ -190,7 +190,17 @@ jobs:
       - name: Run scope_stats smoke (a2a3sim)
         if: inputs.include_dfx_smokes
         run: |
-          .venv/bin/python -m pytest tests/st/a2a3/tensormap_and_ringbuffer/dfx/scope_stats/ \
+          TMPDIR="$RUNNER_TEMP" .venv/bin/python -m pytest tests/st/a2a3/tensormap_and_ringbuffer/dfx/scope_stats/ \
             --platform a2a3sim --device 0-15 -p no:xdist --pto-session-timeout ${{ inputs.session_timeout_seconds }} \
             --require-pto-isa --manual "${{ inputs.manual_mode == 'only' && 'only' || 'include' }}" \
             --enable-scope-stats
+
+      - name: Upload failed scene output
+        if: failure() || cancelled()
+        continue-on-error: true
+        uses: ./.github/actions/upload-diagnostics
+        with:
+          name: st-sim-a2a3-scene-output-${{ runner.os }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/scene-diagnostics
+          if-no-files-found: ignore
+          retention-days: 7
