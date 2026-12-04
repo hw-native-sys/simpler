@@ -782,9 +782,7 @@ public:
      * @return 0 when the slot holds no plan for this epoch afterwards
      */
     // Called only after native reservation proves exclusive ownership of slot.
-    void adopt_run_plan_attempt(uint32_t pipeline_slot, std::uint64_t run_epoch) {
-        auto_admission_.adopt_plan_attempt(pipeline_slot, run_epoch);
-    }
+    void adopt_run_plan_attempt(uint32_t pipeline_slot, std::uint64_t run_epoch);
     int abort_run_plan(uint32_t pipeline_slot, std::uint64_t run_epoch);
 
     /**

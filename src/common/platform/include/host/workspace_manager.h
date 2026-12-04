@@ -471,7 +471,18 @@ public:
         return nullptr;
     }
 
-    // Called only when a parked prepare is abandoned without submission.
+    // A saved graph carries its input address across prepare attempts.
+    void transfer_execution_input_reference(uint64_t from_epoch, uint64_t to_epoch) {
+        std::scoped_lock lk(mu_);
+        for (Block &block : blocks_) {
+            if (block.region.domain != Domain::ExecutionInput) continue;
+            auto end = block.refs.begin() + block.ref_count;
+            auto ref = std::find(block.refs.begin(), end, from_epoch);
+            if (ref != end) *ref = to_epoch;
+        }
+    }
+
+    // Called only for an unsubmitted attempt whose graph will not use its input.
     void abort_execution_input(uint64_t epoch) {
         std::scoped_lock lk(mu_);
         for (Block &block : blocks_)

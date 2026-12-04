@@ -30,8 +30,10 @@ recorded DMA carry their respective replay lifetimes. Borrowed device addresses
 in either carrier refer to separately retained backing.
 
 The read-only input cache is owned by the workspace ledger. A parked prepare
-keeps its input reference with the saved graph until preparation resumes or is
-abandoned. A proved execution retirement lets another prepare reuse the input
+returns input staging if it has yet to save a graph. A saved graph keeps its
+input backing through the retry, which takes over the input reference under its
+own epoch. Abandoning the saved graph returns the reference. A proved
+execution retirement lets another prepare reuse the input
 while the original output is still pending. Under memory pressure the ledger
 can evict an idle input block. Capture and diagnostics retain their existing
 resource contracts.

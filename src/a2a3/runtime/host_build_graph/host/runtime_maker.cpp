@@ -1382,14 +1382,16 @@ extern "C" int bind_callable_to_runtime_impl(
     const size_t direction_count = sig_count > 0 ? static_cast<size_t>(sig_count) : 0;
     const HostStagingPlan staging =
         plan_host_staging(orch_args, signature, direction_count, api->execution_input_staging_available());
-    if (const int rc = bump.begin_status(api, staging.retained_bytes); rc != 0) {
-        return rc;
-    }
+    // Acquiring the large input backing first avoids the throughput regression
+    // measured with output-first allocation on the A3 HOST attention workload.
     if (staging.execution_input_bytes != 0) {
         const size_t bytes = RetainedTempBump::allocation_bytes(staging.execution_input_bytes);
         void *input = nullptr;
         if (const int rc = api->acquire_execution_input(bytes, &input); rc != 0) return rc;
         execution_inputs.begin_buffer(input, bytes);
+    }
+    if (const int rc = bump.begin_status(api, staging.retained_bytes); rc != 0) {
+        return rc;
     }
     uint64_t h2d_bytes = 0;
     int h2d_tensors = 0;

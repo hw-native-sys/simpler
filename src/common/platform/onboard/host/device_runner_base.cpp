@@ -942,6 +942,13 @@ GrowthAttempt DeviceRunnerBase::grow_with_one_retry(
         .attempt_with_one_retry(requesting_slot, rollback_before_retry, attempt, ctx);
 }
 
+void DeviceRunnerBase::adopt_run_plan_attempt(uint32_t pipeline_slot, std::uint64_t run_epoch) {
+    const uint64_t saved_graph_epoch = auto_admission_.adopt_plan_attempt(pipeline_slot, run_epoch);
+    if (saved_graph_epoch != 0 && saved_graph_epoch != run_epoch) {
+        workspace_.transfer_execution_input_reference(saved_graph_epoch, run_epoch);
+    }
+}
+
 void DeviceRunnerBase::release_plan_epoch_refs(uint32_t pipeline_slot, std::uint64_t run_epoch) {
     if (!auto_admission_.enabled()) return;
     if (pipeline_slot >= temporary_storage_.size()) return;
@@ -954,6 +961,7 @@ void DeviceRunnerBase::release_plan_epoch_refs(uint32_t pipeline_slot, std::uint
     if (plan.holds_input_staging && temporary_storage_[pipeline_slot]->base != nullptr) {
         (void)workspace_.release_ref(temporary_storage_[pipeline_slot]->base, run_epoch);
     }
+    if (!plan.plan_stamped) workspace_.abort_execution_input(run_epoch);
     auto_admission_.note_epoch_refs_released(pipeline_slot);
 }
 
@@ -1002,9 +1010,9 @@ int DeviceRunnerBase::abort_run_plan(uint32_t pipeline_slot, std::uint64_t run_e
     }
     release_heap_lease(pipeline_slot);
     release_plan_epoch_refs(pipeline_slot, epoch);
-    workspace_.abort_execution_input(epoch);
     prepare_plans_[pipeline_slot].reset();
     if (plan.plan_stamped) {
+        workspace_.abort_execution_input(epoch);
         // The slot's saved host plan is grow-only storage the next occupant
         // reuses, so it is not freed here; what must not survive is the claim
         // that it describes a usable run.

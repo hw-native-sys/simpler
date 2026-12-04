@@ -1768,9 +1768,9 @@ static int cleanup_failed_prepare(
  * Deliberately not `cleanup_failed_prepare`: that path reports
  * `NoDeviceSubmission`, `CopybackReturned` and `BindingsReleased`, which
  * together retire the epoch and drop every reference it holds — correct for a
- * run that is over, and wrong for one that is going to continue, whose saved
- * plan and input staging are exactly what the retry needs. So no run fact is
- * reported here and the bindings this bind recorded are kept.
+ * run that is over, and wrong for one that is going to continue. A saved graph
+ * and its input backing must survive the wait. If the attempt reached no saved
+ * graph, its replacement will bind the inputs again.
  *
  * What is given up is what another plan could otherwise not have: the execution
  * claim and the native-run reservation. The growth permission stays with the
