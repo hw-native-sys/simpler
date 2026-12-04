@@ -20,6 +20,7 @@
 #include "common/unified_log.h"
 #include "host_build_graph/host/graph_cache.h"
 #include "host_build_graph/host/graph_host_state.h"
+#include "host_build_graph/host/heap_planner.h"
 
 namespace {
 
@@ -149,6 +150,103 @@ bool graph_layout_section(size_t count, size_t *cursor, uint32_t *offset) {
 template <typename T>
 T *graph_image_section(std::byte *image, uint32_t offset) {
     return offset == 0 ? nullptr : reinterpret_cast<T *>(image + offset);
+}
+
+// The Definition stores relative tensor addresses. Collect all execution users
+// before changing those addresses, including tensors used only by a predicate.
+bool compact_graph_heap(
+    const GraphRecording &recording, Graph &definition, SubTaskDefinition *tasks, uint64_t *sub_task_offsets,
+    simpler::hbg::TensorData *tensors, GraphPredicate *predicates
+) {
+    using simpler::hbg::HeapBuffer;
+    if (definition.required_heap == 0) return true;
+
+    const auto count = recording.task_count;
+    std::vector<HeapBuffer> buffers;
+    std::vector<size_t> buffer_rows(count + 1, 0);
+    std::vector<std::vector<int32_t>> fanins(count);
+    std::vector<uint8_t> ed_flags(count);
+    std::vector<bool> inline_alloc(count);
+    for (int32_t i = 0; i < count; ++i) {
+        const RecordedSubTask &source = recording.tasks[i];
+        inline_alloc[i] = source.active_mask.is_empty() && source.fanin_count == 0 && source.total_output_size > 0 &&
+                          source.task_attrs.allow_early_resolve();
+        auto first_fanin = recording.internal_fanins.begin() + source.fanin_offset;
+        fanins[i].assign(first_fanin, first_fanin + source.fanin_count);
+        ed_flags[i] = tasks[i].ed_flags;
+
+        if (source.total_output_size != 0) {
+            const uint64_t base = sub_task_offsets[i];
+            const uint64_t end = base + CHIP_ALIGN_UP(source.total_output_size, CHIP_ALIGN_SIZE);
+            std::vector<uint64_t> addresses;
+            for (int32_t j = 0; j < tasks[i].tensor_count; ++j) {
+                const auto &tensor = tensors[tasks[i].tensor_offset + j];
+                if (tensor.owner_task_id.space() == TaskId::Space::SUB_TASK && tensor.owner_task_id.local_id() == i &&
+                    tensor.buffer.addr >= base && tensor.buffer.addr < end) {
+                    addresses.push_back(tensor.buffer.addr);
+                }
+            }
+            const bool fallback = append_heap_buffers(buffers, base, end, std::move(addresses));
+            if (fallback && !inline_alloc[i]) buffers.back().users.push_back(i);
+        }
+        buffer_rows[i + 1] = buffers.size();
+    }
+
+    auto visit_operands = [&](auto &&visit) {
+        for (int32_t i = 0; i < count; ++i) {
+            for (int32_t j = 0; j < tasks[i].tensor_count; ++j) {
+                if (!visit(tensors[tasks[i].tensor_offset + j], i)) return false;
+            }
+            if (tasks[i].predicate_slot != 0 && !visit(predicates[tasks[i].predicate_slot - 1].operand, i))
+                return false;
+        }
+        return true;
+    };
+    if (!visit_operands([&](const simpler::hbg::TensorData &tensor, int32_t i) {
+            if (tensor.owner_task_id.space() == TaskId::Space::PARAM || tensor.buffer.size == 0) return true;
+            auto *buffer = find_heap_buffer(buffers, tensor.buffer.addr);
+            if (buffer == nullptr || tensor.buffer.size > buffer->vsize - (tensor.buffer.addr - buffer->vaddr))
+                return false;
+            if (!inline_alloc[i]) buffer->users.push_back(i);
+            return true;
+        })) {
+        return false;
+    }
+
+    uint64_t peak = 0;
+    std::vector<uint8_t> task_observe_cache;
+    if (!pack_graph_heap(buffers, fanins, ed_flags, peak, &task_observe_cache)) return false;
+
+    visit_operands([&](simpler::hbg::TensorData &tensor, int32_t) {
+        if (tensor.owner_task_id.space() == TaskId::Space::PARAM) return true;
+        if (tensor.buffer.size == 0) {
+            tensor.buffer.addr = 0;
+            return true;
+        }
+        const auto &buffer = *find_heap_buffer(buffers, tensor.buffer.addr);
+        tensor.buffer.addr = buffer.new_offset + (tensor.buffer.addr - buffer.vaddr);
+        // Only the allocation task describes an unused output. Its serialized
+        // handle has no physical span in the execution heap.
+        if (buffer.aligned_size == 0) {
+            tensor.buffer.addr = 0;
+            tensor.buffer.size = 0;
+        }
+        return true;
+    });
+
+    for (int32_t i = 0; i < count; ++i) {
+        const size_t first = buffer_rows[i];
+        const bool single_output = buffer_rows[i + 1] == first + 1;
+        const uint64_t size = single_output ? buffers[first].aligned_size : 0;
+        if (size > INT32_MAX) return false;
+        sub_task_offsets[i] = single_output ? buffers[first].new_offset : 0;
+        tasks[i].total_output_size = static_cast<int32_t>(size);
+    }
+    for (size_t i = 0; i < task_observe_cache.size(); ++i) {
+        if (task_observe_cache[i]) tasks[i].heap_flags |= GRAPH_SUBTASK_OBSERVE_CACHE;
+    }
+    definition.required_heap = CHIP_ALIGN_UP(peak, CHIP_ALIGN_SIZE);
+    return true;
 }
 
 }  // namespace
@@ -453,7 +551,7 @@ bool graph_fill_definition(const GraphRecording &recording, Graph definition, st
         const size_t row_begin = fanin_cursor;
         for (int32_t f = 0; f < source.fanin_count; ++f) {
             const int32_t producer = recording.internal_fanins[source.fanin_offset + f];
-            if (producer >= i) return false;
+            if (producer < 0 || producer >= i) return false;
             fanin_indices[fanin_cursor++] = static_cast<uint16_t>(producer);
             fanout_offsets[producer + 1]++;
             if (!recording.tasks[producer].task_attrs.allow_early_resolve()) ed_candidate = false;
@@ -487,7 +585,7 @@ bool graph_fill_definition(const GraphRecording &recording, Graph definition, st
         // verdict, and only a consumer recorded later can add ED_FLAG_TRACKED to
         // it, which happens after this write.
         task.ed_flags = ed_candidate ? ED_FLAG_CANDIDATE : 0;
-        task.reserved = 0;
+        task.heap_flags = 0;
         task.logical_block_num = source.logical_block_num;
         task.total_required_subtasks = source.total_required_subtasks;
         task.tensor_count = source.tensor_count;
@@ -537,6 +635,7 @@ bool graph_fill_definition(const GraphRecording &recording, Graph definition, st
         return false;
     }
     definition.required_heap = required_heap;
+    if (!compact_graph_heap(recording, definition, tasks, sub_task_offsets, tensors, predicates)) return false;
     for (int32_t i = 0; i < recording.task_count; ++i)
         fanout_offsets[i + 1] += fanout_offsets[i];
     std::vector<int32_t> cursors(fanout_offsets, fanout_offsets + recording.task_count);

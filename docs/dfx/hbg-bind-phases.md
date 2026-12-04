@@ -40,12 +40,12 @@ The parser's **control plane** label is the instrumented subtotal
 `host_orch + graph_pack + image_stage` for current logs (historical logs use
 `arena_h2d` instead), not the complete cost between "the
 caller's data is in place" and "the device can start". `bind_graph_definitions`
-runs after `BindHostOrch` is recorded: its Graph task binding is outside all
+runs after the `BindHostOrch` span ends: its Graph task binding is outside all
 three segments, while its staging growth, header writes and spill copies are now
-inside `graph_pack`. A5's resident
-scheduler preparation and publication also have no dedicated segment. These
-costs still exist; the subtotal does not measure them. The < 1 ms target for the
-complete control plane cannot be accepted from this subtotal alone.
+inside `graph_pack`. The A5/A2A3 tensor heap planner and A5 resident scheduler
+preparation and publication also have no dedicated segment. These costs still
+exist; the subtotal does not measure them. The < 1 ms target for the complete
+control plane cannot be accepted from this subtotal alone.
 
 `args` scales with caller tensor bytes and is excluded from the subtotal.
 `host_view_close` stays excluded for historical mapped-view logs, although the
@@ -229,7 +229,8 @@ execution-image snapshot, not an executed H2D.
 
 Each span carries `ts` (a `CLOCK_MONOTONIC` timestamp), `dur`, `pid` and `inv`,
 plus the segment's own attributes — the six kernel counters on all of them, then
-`tasks=` and `heap_used=` on `host_orch`, `defs=`, `bytes=`, `submissions=` and
+`tasks=`, `heap_raw=`, `heap_planned=` and `heap_plan_us=` on A5/A2A3 `host_orch`,
+`defs=`, `bytes=`, `submissions=` and
 `spilled=` on `graph_pack`, and `image_stage`'s itemized image snapshot. **A bind is one
 `(pid, inv)`**, so grouping needs no inference from order: `inv` is the run epoch
 the enclosing `chip.run.bind` allocated, and two ranks writing one stream cannot
@@ -472,6 +473,16 @@ median of 0.28 µs and a maximum of 54.49 µs, a 195× spread that a
 computation, tensormap registration, scope bookkeeping — are 22% of `host_orch`
 on qwen and 25–30% on dsv4, and they are the second-largest item inside it.
 Subtract the records' sum from the segment to see them.
+
+On A5 and A2A3, `heap_raw=` is the orchestration bump usage, `heap_planned=`
+is the span used after pure-DAG lifetime reuse (zero added task dependencies),
+and `heap_plan_us=` is the standalone planner duration measured outside the
+`host_orch` interval (also emitted on `host-orch: heap_plan` with `estimated_host_bytes=` and the fallback status).
+The memory estimate covers the ancestry matrix, additional ancestry rows, buffer
+records and lifetimes. It includes estimated work refused before allocation.
+Auxiliary containers and total process memory are outside this estimate.
+The configured heap capacity governs the reserved device region.
+WSE reports bump usage as `heap_used=`.
 
 **`heap_used=` on `host_orch` tracks the run's GM heap demand.** On A5 it includes
 the final aligned Graph output allocation and reports the byte count used for

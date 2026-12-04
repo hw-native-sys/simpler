@@ -36,6 +36,9 @@ struct BodyTaskShape {
     int32_t total_required_subtasks;
     std::array<int32_t, PLATFORM_CORES_PER_BLOCKDIM> kernel_ids{};
     int32_t timing_slot{TASK_TIMING_SLOT_NONE};
+    bool observe_cache{false};
+    bool reads_parameter{false};
+    uint64_t min_internal_offset{UINT64_MAX};
     CalendarArgumentPrefetch prefetch{};
 };
 
@@ -120,6 +123,9 @@ inline TemplateResult build_graph_template(
         task.block_num = static_cast<uint32_t>(shape.block_num);
         task.sync_start = shape.sync_start;
         task.has_predicate = shape.has_predicate;
+        task.observe_cache = shape.observe_cache;
+        task.reads_parameter = shape.reads_parameter;
+        task.min_internal_offset = shape.min_internal_offset;
         task.kernel_ids = shape.kernel_ids;
         task.prefetch = shape.prefetch;
         if (!dummy) task.timing_slot = shape.timing_slot;
@@ -160,9 +166,16 @@ inline TemplateResult read_graph_template(
             return TemplateResult{TemplateStatus::MALFORMED, "a body task does not decode", i};
         const TaskAttrs attrs(source.task_attrs);
         auto &shape = shapes[static_cast<size_t>(i)];
-        shape = BodyTaskShape{source.active_mask.raw(), attrs.requires_sync_start(),    attrs.has_predicate(),
-                              source.logical_block_num, source.total_required_subtasks, {},
-                              attrs.timing_slot()};
+        shape = BodyTaskShape{
+            source.active_mask.raw(),
+            attrs.requires_sync_start(),
+            attrs.has_predicate(),
+            source.logical_block_num,
+            source.total_required_subtasks,
+            {},
+            attrs.timing_slot(),
+            (source.heap_flags & GRAPH_SUBTASK_OBSERVE_CACHE) != 0
+        };
         if (source.tensor_count < 0 || source.tensor_count > MAX_TENSOR_ARGS || source.scalar_count < 0 ||
             source.scalar_count > MAX_SCALAR_ARGS || source.tensor_offset < 0 ||
             source.tensor_offset > definition.tensor_arg_count ||
@@ -178,6 +191,32 @@ inline TemplateResult read_graph_template(
         shape.prefetch =
             calendar_argument_prefetch(source.tensor_count, source.scalar_count, static_cast<uint32_t>(distance));
         std::copy_n(source.kernel_id, shape.kernel_ids.size(), shape.kernel_ids.begin());
+        const auto note_tensor = [&](const simpler::hbg::TensorData &tensor) {
+            if (tensor.owner_task_id.space() == TaskId::Space::PARAM) {
+                shape.reads_parameter = true;
+            } else if (tensor.owner_task_id.space() == TaskId::Space::SUB_TASK && tensor.buffer.size > 0) {
+                shape.min_internal_offset = std::min(shape.min_internal_offset, tensor.buffer.addr);
+            }
+        };
+        for (int32_t j = 0; j < source.tensor_count; ++j) {
+            simpler::hbg::TensorData tensor{};
+            if (!graph_definition_load_element<simpler::hbg::TensorData>(
+                    view, object, definition.off_tensors, definition.tensor_arg_count, source.tensor_offset + j, &tensor
+                ))
+                return TemplateResult{TemplateStatus::MALFORMED, "a body tensor does not decode", i};
+            note_tensor(tensor);
+        }
+        if (source.predicate_slot != 0) {
+            if (source.predicate_slot > definition.predicate_count)
+                return TemplateResult{TemplateStatus::MALFORMED, "a body predicate slot is out of range", i};
+            GraphPredicate predicate{};
+            if (!graph_definition_load_element<GraphPredicate>(
+                    view, object, definition.off_predicates, definition.predicate_count,
+                    static_cast<int32_t>(source.predicate_slot - 1), &predicate
+                ))
+                return TemplateResult{TemplateStatus::MALFORMED, "a body predicate does not decode", i};
+            note_tensor(predicate.operand);
+        }
     }
     std::vector<int32_t> rows(n + 1, 0);
     std::vector<uint16_t> wire_indices(static_cast<size_t>(definition.edge_count), 0);
@@ -190,9 +229,11 @@ inline TemplateResult read_graph_template(
          )))
         return TemplateResult{TemplateStatus::MALFORMED, "the fanin rows do not decode", -1};
     const std::vector<int32_t> indices(wire_indices.begin(), wire_indices.end());
-    return build_graph_template(
+    const TemplateResult built = build_graph_template(
         shapes.data(), definition.task_count, rows.data(), indices.data(), definition.edge_count, worker_count, out
     );
+    if (built.status == TemplateStatus::OK) out->required_heap = definition.required_heap;
+    return built;
 }
 
 }  // namespace simpler::percounter

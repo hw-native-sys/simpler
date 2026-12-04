@@ -74,6 +74,15 @@ def _build_callable(platform, entry="aicpu_orchestration_entry"):
             },
         ],
     }
+    if entry == "aicpu_orchestration_entry_heap_layout":
+        spec["incores"].append(
+            {
+                "func_id": 2,
+                "source": str(hbg / "spmd_multiblock_aic/kernels/aic/kernel_stamp_block.cpp"),
+                "core_type": "aic",
+                "signature": [D.OUT],
+            }
+        )
     return compile_chip_callable_spec(spec, platform, "host_build_graph", (__file__, platform, entry))
 
 
@@ -86,10 +95,12 @@ def _expected_output(blocks, invocation):
     return expected
 
 
-def _run(worker, handle, buffers, invocation, *, blocks=2, prefix=None, shape_blocks=False):
+def _run(worker, handle, buffers, invocation, *, blocks=2, prefix=None, shape_blocks=False, tensor_elements=None):
     sentinel = torch.full((_OUT_ELEMENTS,), -1.0, dtype=torch.float32)
     args = TaskArgs()
     shape = (blocks * 64,) if shape_blocks else sentinel.shape
+    if tensor_elements is not None:
+        shape = (tensor_elements,)
     for buffer in buffers:
         worker.copy_to(buffer, sentinel)
         args.add_tensor(buffer.tensor(shape, DataType.FLOAT32), TensorArgType.INOUT)
@@ -249,6 +260,29 @@ def test_graph_calendar_rejects_structure_change_for_equal_config(
     assert expect_events("graph_bucket", "HIT") == (eight,)
     _run(worker, handle, (out_a, prefix_out), _Invocation(mark=2), blocks=4, shape_blocks=True)
     assert expect_events("graph_bucket", "HIT") == (four,)
+
+
+def test_graph_calendar_reuses_bucket_only_for_equal_heap_observations(calendar_worker, st_platform, expect_events):
+    worker, (out_a, out_b, _) = calendar_worker
+    handle = worker.register(_build_callable(st_platform, entry="aicpu_orchestration_entry_heap_layout"))
+    args = (worker, handle, (out_a, out_b), _Invocation(mark=1))
+
+    _run(*args, tensor_elements=256)
+    miss, original = expect_events("graph_bucket", "MISS", "STORE")
+    assert miss == original
+
+    # Swapping which scratch buffer is largest flips the observation flags
+    # with the same Callable, Config and bucket.
+    _run(*args, tensor_elements=512)
+    miss, swapped = expect_events("graph_bucket", "MISS", "STORE")
+    assert miss == swapped != original
+
+    _run(*args, tensor_elements=448)
+    assert expect_events("graph_bucket", "HIT") == (swapped,)
+    # The larger scratch buffer changes size and shifts the other buffer,
+    # while the same task still reuses the prerequisite's heap offset.
+    _run(*args, tensor_elements=320)
+    assert expect_events("graph_bucket", "HIT") == (original,)
 
 
 def test_graph_calendar_samples_one_invocation_per_bucket(calendar_worker, st_platform, expect_events):

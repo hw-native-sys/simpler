@@ -76,6 +76,11 @@ make_bucket_graph_calendar_key(uint64_t graph_id, uint64_t calendar_hash, const 
     return key;
 }
 
+inline void append_graph_observation_key(CalendarKey &key, const std::vector<TaskInput> &tasks) {
+    for (const auto &task : tasks)
+        key.push_back(task.observe_cache);
+}
+
 inline uint64_t calendar_fingerprint(const void *data, size_t bytes) {
     return graph_hash_bytes(1469598103934665603ULL, data, bytes);
 }
@@ -230,7 +235,7 @@ inline CalendarKey make_calendar_key(
             key.end(),
             {task.active_mask, static_cast<uint64_t>(task.block_num), static_cast<uint64_t>(task.subtask_count),
              task.sync_start, task.inline_completed, static_cast<uint64_t>(task.fanin_count),
-             static_cast<uint64_t>(task.graph_invocation), task.has_predicate}
+             static_cast<uint64_t>(task.graph_invocation), task.has_predicate, task.observe_cache}
         );
         for (uint32_t lane = 0; lane < PLATFORM_CORES_PER_BLOCKDIM; ++lane) {
             if ((task.active_mask & (1U << lane)) != 0) key.push_back(metadata[id].kernel_ids[lane]);

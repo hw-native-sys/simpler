@@ -85,6 +85,8 @@ struct GraphPredicate {
     uint8_t reserved[6];
 };
 
+inline constexpr uint8_t GRAPH_SUBTASK_OBSERVE_CACHE = 1u;
+
 struct SubTaskDefinition {
     int32_t kernel_id[SUBTASK_SLOT_COUNT];
     LaneMask active_mask;
@@ -95,7 +97,7 @@ struct SubTaskDefinition {
     // the same meaning as ChipTaskSlotState::ed_flags, against the Definition's
     // fanin CSR instead of a payload fanin region.
     uint8_t ed_flags;
-    uint8_t reserved;
+    uint8_t heap_flags;  // GRAPH_SUBTASK_OBSERVE_CACHE when this task touches reused Graph heap storage.
     int16_t logical_block_num;
     int16_t total_required_subtasks;
     // One-based index into the Definition's predicate array; 0 means the task
