@@ -15,6 +15,7 @@ import json
 from pathlib import Path
 from typing import Any
 
+from .hbg.resource_view import host_orch_events
 from .trace_clock import shift_timestamp_details
 
 HOST_META = frozenset({"host_async", "host_orch", "host_threads", "host_run_lifetimes", "host_graph_entry"})
@@ -87,6 +88,54 @@ def _document(source, events, kind, pair_id) -> dict[str, Any]:
     return dict(displayTimeUnit=source.get("displayTimeUnit", "ns"), traceEvents=events, metadata=metadata)
 
 
+def _merge_host_detail(events, detail):
+    by_interval = {}
+    for index, event in enumerate(detail):
+        if event.get("ph") == "X":
+            key = round(event["ts"] * 1000), round(event["dur"] * 1000)
+            by_interval.setdefault(key, []).append(index)
+    used = set()
+    result = []
+    for event in events:
+        args = event.get("args", {})
+        phase = args.get("phase", args.get("source_event_name", event.get("name", "")))
+        phase = phase.removeprefix("chip.run.host_phase.")
+        candidates = []
+        if event.get("ph") == "X":
+            key = round(event["ts"] * 1000), round(event["dur"] * 1000)
+            for index in by_interval.get(key, []):
+                recorded = detail[index]["args"]
+                same_phase = phase == recorded["phase"]
+                if phase == "orch_submit":
+                    same_phase = recorded["phase"] in {"submit_task", "alloc_tensors", "graph_submit"} and (
+                        args.get("task_id") == recorded.get("detail")
+                    )
+                identities = ("os_pid", "os_tid", "host_invocation", "run_id", "run_epoch", "dispatch_id", "generation")
+                if same_phase and all(args[k] == recorded[k] for k in identities if k in args and k in recorded):
+                    candidates.append(index)
+        if len(candidates) == 1 and candidates[0] not in used:
+            index = candidates[0]
+            used.add(index)
+            # Keep the original track and flow anchors; enrich the matching interval.
+            event.update(name=detail[index]["name"], args={**args, **detail[index]["args"]})
+        result.append(event)
+    # Detail uses synthetic tracks too; allocate distinct display IDs on collision.
+    occupied = {e["tid"] for e in events if "tid" in e}
+    remaining_tracks = {e["tid"] for i, e in enumerate(detail) if i not in used and e.get("ph") == "X"}
+    mapping = {}
+    for tid in sorted(remaining_tracks):
+        target = tid
+        while target in occupied:
+            target += 1
+        mapping[tid] = target
+        occupied.add(target)
+    for index, event in enumerate(detail):
+        if index not in used and event["tid"] in remaining_tracks:
+            event["tid"] = mapping[event["tid"]]
+            result.append(event)
+    return result
+
+
 def split_trace_views(source):
     """Return standalone views with common pair identity and independent zero origins.
 
@@ -105,7 +154,13 @@ def split_trace_views(source):
     for chunk in json.JSONEncoder(sort_keys=True, separators=(",", ":")).iterencode(source):
         digest.update(chunk.encode())
     pair_id = digest.hexdigest()[:24]
-    host = _document(source, _view_events(source["traceEvents"], {1}), "HostTrace", pair_id)
+    host_events = _view_events(source["traceEvents"], {1})
+    passes = metadata.get("host_orch", {}).get("passes", [])
+    origin = metadata.get("timeline_origin_ns")
+    if passes and type(origin) is int and origin >= 0:
+        detail, _ = host_orch_events(passes, origin)
+        host_events = _merge_host_detail(host_events, detail)
+    host = _document(source, host_events, "HostTrace", pair_id)
     device = _document(source, _view_events(source["traceEvents"], {2, 3, 4, 6, 7}), "ChipSwimlane", pair_id)
     return host, device
 

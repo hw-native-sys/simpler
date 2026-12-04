@@ -70,9 +70,19 @@ def test_initialization_uses_recorded_thread_and_control_only_graph_retains_iden
     trace = integrate([[phase("graph_localize", 7, 1, 2, 3)], [], [phase("graph_complete", 7, 3, 4, 3)]])
     stages = {e["args"]["stage"]: e for e in trace["traceEvents"] if e.get("ph") == "X"}
     assert stages["localize"]["tid"] == 30000
-    assert stages["completion"]["tid"] == 30022
+    assert stages["completion"]["tid"] == 30002
     assert stages["completion"]["args"]["outer_task_id"] == 7
     assert stages["completion"]["args"]["physical_record_count"] == 0
+
+
+def test_initialization_precedes_preparation_and_has_no_queue_wait():
+    trace = integrate([[phase("graph_localize", 7, 1, 2, 3), phase("graph_prepare", 7, 5, 6, 3)]])
+    instance = trace["metadata"]["graph_scheduler"]["instances"][0]
+    assert instance["initialization_start_us"] == 1
+    assert instance["initialization_end_us"] == 2
+    assert instance["first_preparation_us"] == 1
+    assert instance["first_prepare_us"] == 5
+    assert "queue_wait_start_us" not in instance and "queue_wait_us" not in instance
 
 
 def test_cross_epoch_identity_and_execution_order_are_preserved_in_details():

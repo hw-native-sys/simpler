@@ -73,9 +73,109 @@ def test_device_lifecycle_track_is_not_classified_as_host():
     assert any(e.get("pid") == 6 and e["ts"] == 2 for e in device["traceEvents"])
 
 
+def test_host_view_uses_recorded_operations_and_real_thread_identity():
+    source = document()
+    source["metadata"]["host_orch"] = dict(
+        passes=[
+            dict(
+                pid=9,
+                inv=70,
+                threads=[dict(tid=11, name="main"), dict(tid=12, name="hbg-recorder")],
+                identity=dict(run_id=7, run_epoch=7),
+                records=[
+                    dict(phase="alloc_tensors", start_ns=1100000, end_ns=1102000, tid=11, detail=0),
+                    dict(phase="graph_submit", start_ns=1110000, end_ns=1113000, tid=11, detail=24),
+                    dict(phase="record_sub_task", start_ns=1111000, end_ns=1112000, tid=12, detail=3),
+                ],
+            )
+        ]
+    )
+    host, chip = split_trace_views(source)
+    work = [e for e in host["traceEvents"] if e.get("ph") == "X"]
+    assert [e["name"] for e in work] == [
+        "node.graph_build",
+        "chip.run.host_phase.graph_submit",
+        "alloc_tensors",
+        "graph_submit",
+        "record_sub_task",
+    ]
+    work = work[2:]
+    assert [(e["ts"], e["dur"]) for e in work] == [(0, 2), (10, 3), (11, 1)]
+    assert [e["args"]["os_tid"] for e in work] == [11, 11, 12]
+    assert all(e["args"]["os_pid"] == 9 and e["args"]["run_epoch"] == 7 for e in work)
+    assert not any(e.get("args", {}).get("os_pid") == 9 for e in chip["traceEvents"])
+    assert any(e.get("name") == "device" and e.get("ph") == "f" for e in chip["traceEvents"])
+
+
 @pytest.mark.parametrize("runtime,model", [("tensormap_and_ringbuffer", None), ("host_build_graph", "calendar")])
 def test_split_rejects_other_process_role_contracts(runtime, model):
     source = document()
     source["metadata"].update(runtime=runtime, scheduler_model=model)
     with pytest.raises(ValueError, match="A3 HBG"):
         split_trace_views(source)
+
+
+def test_host_pass_without_clock_origin_preserves_input_views():
+    source = document()
+    source["metadata"].pop("timeline_origin_ns")
+    source["metadata"]["host_orch"] = dict(
+        passes=[
+            dict(
+                pid=9, inv=70, records=[dict(phase="alloc_tensors", start_ns=1100000, end_ns=1102000, tid=11, detail=0)]
+            )
+        ]
+    )
+    host, chip = split_trace_views(source)
+    assert any(e.get("name") == "node.graph_build" for e in host["traceEvents"])
+    assert min(e["ts"] for e in chip["traceEvents"] if "ts" in e) == 0
+
+
+def test_matching_host_projection_is_replaced_once_and_unmatched_flows_survive():
+    source = document()
+    source["metadata"]["host_orch"] = dict(
+        passes=[
+            dict(
+                pid=9,
+                inv=70,
+                identity=dict(run_id=7),
+                records=[dict(phase="graph_submit", start_ns=1112000, end_ns=1115000, tid=11, detail=24)],
+            )
+        ]
+    )
+    source["traceEvents"].extend(
+        [
+            dict(ph="s", pid=1, tid=10, ts=105, id=90, name="host flow"),
+            dict(ph="f", pid=1, tid=10, ts=114, id=90, name="host flow"),
+            dict(ph="X", pid=1, tid=41, ts=120, dur=2, name="upload", args=dict(run_id=8)),
+            dict(ph="M", pid=1, tid=41, name="thread_name", args=dict(name="upload thread")),
+        ]
+    )
+    host, _ = split_trace_views(source)
+    work = [e for e in host["traceEvents"] if e.get("ph") == "X"]
+    assert [e["name"] for e in work] == ["node.graph_build", "graph_submit", "upload"]
+    assert work[1]["args"]["os_tid"] == 11
+    assert [e["ph"] for e in host["traceEvents"] if e.get("id") == 90] == ["s", "f"]
+    assert any(e.get("tid") == 41 and e.get("name") == "thread_name" for e in host["traceEvents"])
+
+
+def test_host_detail_does_not_replace_foreign_identity_or_reuse_an_input_track():
+    source = document()
+    source["traceEvents"][3]["args"].update(os_pid=99, run_id=8)
+    source["traceEvents"].append(dict(ph="X", pid=1, tid=100000, ts=120, dur=2, name="other", args={}))
+    source["metadata"]["host_orch"] = dict(
+        passes=[
+            dict(
+                pid=9,
+                inv=70,
+                identity=dict(run_id=7),
+                records=[dict(phase="graph_submit", start_ns=1112000, end_ns=1115000, tid=11, detail=24)],
+            )
+        ]
+    )
+    host, _ = split_trace_views(source)
+    work = [e for e in host["traceEvents"] if e.get("ph") == "X"]
+    original = next(e for e in work if e["name"] == "chip.run.host_phase.graph_submit")
+    detail = next(e for e in work if e["name"] == "graph_submit")
+    assert original["args"]["os_pid"] == 99 and original["args"]["run_id"] == 8
+    assert detail["args"]["os_pid"] == 9 and detail["tid"] != 100000
+    assert source["traceEvents"][3]["name"] == "chip.run.host_phase.graph_submit"
