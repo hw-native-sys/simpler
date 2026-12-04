@@ -78,9 +78,10 @@ In our orch `func_id=0` is the only value, so one child.
 ### 4. Allocate device memory, push inputs
 
 ```python
-dev_a   = worker.malloc(NBYTES)
-dev_b   = worker.malloc(NBYTES)
-dev_out = worker.malloc(NBYTES)
+memory = worker.device_memory()
+dev_a   = memory.malloc(NBYTES)
+dev_b   = memory.malloc(NBYTES)
+dev_out = memory.malloc(NBYTES)
 worker.copy_to(dev_a, host_a)
 worker.copy_to(dev_b, host_b)
 ```
@@ -107,7 +108,9 @@ completes.
 
 ```python
 worker.copy_from(host_out, dev_out)
-worker.free(dev_a); worker.free(dev_b); worker.free(dev_out)
+memory.free(dev_a)
+memory.free(dev_b)
+memory.free(dev_out)
 np.testing.assert_allclose(host_out, expected, rtol=1e-5, atol=1e-5)
 ```
 

@@ -141,7 +141,6 @@ TEST_F(HbgSubmitPoisonTest, EveryDeviceReadFieldIsWrittenOverPoison) {
         EXPECT_EQ(orch.ready_queue_populations.ready_sync[i], scanned.ready_sync[i]);
     }
     EXPECT_EQ(orch.ready_queue_populations.dummy, scanned.dummy);
-    EXPECT_EQ(orch.ready_queue_populations.graph_prepare, scanned.graph_prepare);
 
     // Every claimed slot's device-read fields must carry real values, not poison.
     for (int32_t local = 0; local < total; local++) {

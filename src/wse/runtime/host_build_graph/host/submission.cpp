@@ -17,6 +17,40 @@
 #include "host_build_graph/host/graph_submit.h"
 
 namespace {
+simpler::hbg::Tensor global_tensor(
+    OrchContext *ctx, uint32_t domain_id, uint64_t byte_offset, const uint32_t *shape, uint32_t ndims, DataType dtype
+) {
+    const auto &state = *static_cast<WseLaunchState *>(static_cast<const WseOrchOps *>(ctx->ops)->launch_state);
+    const auto width = get_element_size(dtype);
+    if (!shape || !ndims || ndims > MAX_TENSOR_DIMS || !width || byte_offset % width) {
+        ctx->orchestrator->report_fatal(
+            SIMPLER_ERROR_INVALID_ARGS, __func__, "invalid WSE GM tensor geometry or alignment"
+        );
+        return {};
+    }
+    uint64_t elements = 1;
+    for (uint32_t i = 0; i < ndims; ++i) {
+        // TensorData::refresh_row_major_derived accumulates the contiguous extent in uint32_t.
+        if (!shape[i] || elements > UINT32_MAX / shape[i]) {
+            ctx->orchestrator->report_fatal(SIMPLER_ERROR_INVALID_ARGS, __func__, "invalid WSE GM tensor shape");
+            return {};
+        }
+        elements *= shape[i];
+    }
+    for (const auto &mapping : state.global_windows) {
+        if (mapping.domain_id != domain_id) continue;
+        const auto &window = mapping.window;
+        if (byte_offset > window.bytes || elements * width > window.bytes - byte_offset) break;
+        return simpler::hbg::make_tensor_external(
+            reinterpret_cast<void *>(window.base + byte_offset), shape, ndims, dtype
+        );
+    }
+    ctx->orchestrator->report_fatal(
+        SIMPLER_ERROR_INVALID_ARGS, __func__, "GM %u has no mapped window covering this tensor", domain_id
+    );
+    return {};
+}
+
 TaskOutputTensors submit(OrchContext *ctx, int32_t kernel, const CoreTaskArgs &args, const WseLaunchSpec &launch) {
     auto &orch = *ctx->orchestrator;
     auto &state = *static_cast<WseLaunchState *>(static_cast<const WseOrchOps *>(ctx->ops)->launch_state);
@@ -154,6 +188,7 @@ TaskOutputTensors submit(OrchContext *ctx, int32_t kernel, const CoreTaskArgs &a
 
 void wse::bind_ops(OrchContext *ctx, WseOrchOps &ops, WseLaunchState &state) {
     static_cast<OrchOps &>(ops) = *ctx->ops;
+    ops.global_tensor = global_tensor;
     ops.submit_wse = submit;
     ops.launch_state = &state;
     ctx->ops = &ops;

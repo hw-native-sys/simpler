@@ -578,6 +578,12 @@ public:
         return observation_runs_.emplace(epoch, record).second;
     }
 
+    /** Drop an unsubmitted prepare attempt's references without retiring its saved plan. */
+    void release_unsubmitted_attempt_refs(uint64_t run_epoch) {
+        std::scoped_lock lk(mu_);
+        if (enabled_) drop_run_refs(run_epoch);
+    }
+
     /** End execution references while preserving the call's host IO reader. */
     bool retire_execution(uint32_t slot, uint64_t run_epoch) {
         std::scoped_lock lk(mu_);
@@ -732,7 +738,7 @@ public:
     }
 
     /**
-     * Release every obsolete generation whose consumers are all finished, and
+     * Release obsolete generations whose consumers are all finished, and
      * drop the ledger records of blocks that are fully and provably gone.
      *
      * Independent of any byte limit: a generation its region has replaced, with
@@ -741,17 +747,31 @@ public:
      * whatever its reference count: idle is not abandoned, and keeping it warm
      * is what lets the next same-sized call reuse it.
      *
+     * For a nonzero staging request, keep at most one idle obsolete block of
+     * the exact size in that slot, only if no idle current block covers it.
      * The caller must have this thread attached to the device, because the
      * backend release is a device call. Nothing here retries a failure.
      *
      * @return the last platform code from a failed release, or 0
      */
-    int reclaim_obsolete() {
+    int reclaim_obsolete(uint32_t staging_slot = 0, size_t staging_bytes = 0) {
         std::scoped_lock lk(mu_);
         if (!enabled_) return 0;
+        const auto region = staging_region(staging_slot);
+        if (staging_bytes != 0 && std::any_of(blocks_.begin(), blocks_.end(), [&](const Block &b) {
+                return b.region == region && b.bytes >= staging_bytes && idle_backing_locked(b);
+            })) {
+            staging_bytes = 0;
+        }
         int last_error = 0;
         for (Block &b : blocks_) {
             if (!reclaimable_locked(b)) continue;
+            // A prepare is about to ask acquire() for this exact staging block. Leave one
+            // eligible generation idle and charged; acquire() still checks every consumer.
+            if (staging_bytes != 0 && b.region == region && b.bytes == staging_bytes) {
+                staging_bytes = 0;
+                continue;
+            }
             const int rc = apply_release_locked(b);
             if (rc != 0) last_error = rc;
         }

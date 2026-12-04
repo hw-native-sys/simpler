@@ -1782,6 +1782,8 @@ void WorkerManager::request_peer_cancel(RunId run_id) {
     if (run_id == INVALID_RUN_ID) return;
     for (auto &worker : next_level_threads_)
         worker->request_peer_cancel(run_id);
+    for (auto &worker : sub_threads_)
+        worker->request_peer_cancel(run_id);
 }
 
 void WorkerManager::request_observation(RunId run_id) {
@@ -2685,6 +2687,7 @@ std::vector<uint8_t> WorkerManager::control_remote_domain(
     case remote_l3::ControlName::COMM_INIT:
     case remote_l3::ControlName::ALLOC_DOMAIN:
     case remote_l3::ControlName::RELEASE_DOMAIN:
+    case remote_l3::ControlName::UNMAP_DOMAIN:
     case remote_l3::ControlName::COPY_TO_DOMAIN:
     case remote_l3::ControlName::COPY_FROM_DOMAIN:
         return wt->control_remote_domain(control_name, command_bytes, group_target);

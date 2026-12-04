@@ -282,6 +282,7 @@ public:
     bool
     retire_run_workspace(uint32_t slot, uint64_t run_epoch, bool retain_host_outputs, void **retired_unmanaged_staging);
     bool native_runs_outstanding(bool include_caller_owners = true) const;
+    bool has_retirable_predecessor(uint32_t preparing_slot) const;
     struct RunStreams;
     // Only fresh callable additions may ignore already-retired observer debt.
     bool fresh_callable_addition_allowed() const;
@@ -485,6 +486,7 @@ public:
     int free_tensor(void *dev_ptr);
     int copy_to_device(void *dev_ptr, const void *host_ptr, std::size_t bytes);
     void configure_arena_initialization(uint32_t slot, bool enabled);
+    int revalidate_reused_arena(uint32_t slot);
     void invalidate_arena_initialization() { prebuilt_runtime_arena_cache_.forget_initialization(); }
     int stage_launch_metadata(
         uint32_t pipeline_slot, const HostMetadataRegion *regions, size_t count,
@@ -629,7 +631,7 @@ public:
         return slot < prepare_plans_.size() ? prepare_plans_[slot] : std::shared_ptr<void>{};
     }
     void set_prepare_plan(uint32_t slot, uint64_t epoch, std::shared_ptr<void> plan) {
-        if (!auto_admission_.enabled() || slot >= prepare_plans_.size()) return;
+        if (slot >= auto_admission_.slots() || slot >= prepare_plans_.size()) return;
         auto_admission_.begin_plan(slot, epoch, AutoAdmissionState::Phase::Planned);
         auto_admission_.note_plan_stamped(slot);
         prepare_plans_[slot] = std::move(plan);
@@ -702,13 +704,15 @@ public:
 
     /**
      * Release obsolete workspace generations whose consumers have all
-     * finished, and compact fully released ledger records.
+     * finished, and compact fully released ledger records. A nonzero staging
+     * request may retain one exact match if the slot lacks an idle block
+     * large enough for the next bind.
      *
      * The caller must have attached this thread to the device: the releases
      * are device calls. A no-op on an unmanaged context and when the ledger
      * has nothing reclaimable.
      */
-    int reclaim_workspace_obsolete();
+    int reclaim_workspace_obsolete(uint32_t staging_slot = 0, const ChipStorageTaskArgs *args = nullptr);
 
     /**
      * Fill one workspace report. False when this context is not managed.
@@ -776,7 +780,8 @@ public:
      * @return 0 when the slot holds no plan for this epoch afterwards
      */
     // Called only after native reservation proves exclusive ownership of slot.
-    void adopt_run_plan_attempt(uint32_t pipeline_slot, std::uint64_t run_epoch) {
+    void adopt_run_plan_attempt(uint32_t pipeline_slot, std::uint64_t run_epoch, bool retain_fixed_plan) {
+        if (retain_fixed_plan) auto_admission_.ensure_plan_slots(granted_run_resource_sets_);
         auto_admission_.adopt_plan_attempt(pipeline_slot, run_epoch);
     }
     int abort_run_plan(uint32_t pipeline_slot, std::uint64_t run_epoch);

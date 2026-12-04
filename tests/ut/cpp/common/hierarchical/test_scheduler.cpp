@@ -4303,6 +4303,28 @@ TEST_F(SchedulerFixture, AnIterationThatNeitherDrainedNorDispatchedEmitsNothing)
     EXPECT_EQ(sched.dispatched_total(), 0u);
 }
 
+TEST_F(SchedulerFixture, TerminalRecoveryDrainsTheActiveTaskWithoutDispatchingAnother) {
+    auto active = orch.submit_next_level(C(42), single_tensor_args(0xCAFE, TensorArgType::OUTPUT), cfg, 0);
+    mock_worker.wait_running();
+    auto fence = std::async(std::launch::async, [this] {
+        sched.stop_dispatch_for_close();
+    });
+    const bool fenced = fence.wait_for(std::chrono::seconds(2)) == std::future_status::ready;
+    if (!fenced) {
+        mock_worker.complete();
+        FAIL() << "dispatch fence waited for an active task that needs recovery";
+    }
+    fence.get();
+    auto pending = orch.submit_next_level(C(43), single_tensor_args(0xBEEF, TensorArgType::OUTPUT), cfg, 0);
+    mock_worker.complete();
+    wait_consumed(active.task_slot);
+    std::lock_guard<std::mutex> round(sched.loop_mutex());
+    EXPECT_TRUE(sched.running());
+    EXPECT_TRUE(manager.get_worker_by_id(WorkerType::NEXT_LEVEL, 0)->can_dispatch());
+    EXPECT_EQ(S(pending.task_slot).state.load(), TaskState::READY);
+    EXPECT_EQ(mock_worker.dispatched_count(), 1);
+}
+
 TEST_F(SchedulerFixture, IndependentTaskDispatchedAndConsumed) {
     auto args_a = single_tensor_args(0xCAFE, TensorArgType::OUTPUT);
     auto res = orch.submit_next_level(C(42), args_a, cfg, 0);

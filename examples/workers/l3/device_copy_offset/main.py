@@ -34,7 +34,6 @@ Run:
 import argparse
 import sys
 
-from simpler.task_interface import DataType
 from simpler.worker import Worker
 
 # Deliberately not a multiple of 4/8/64: an offset is a byte count, and a stride- or element-scaled
@@ -179,7 +178,8 @@ def run(platform: str, device_id: int) -> int:
         # in its own process, where a parent address means nothing.
         host_src = worker.create_buffer(NBYTES)
         host_dst = worker.create_buffer(NBYTES)
-        dev_h = worker.alloc_child_tensor(worker_id=0, shapes=(NBYTES,), dtype=DataType.UINT8)
+        memory = worker.device_memory(worker_id=0)
+        dev_h = memory.malloc(NBYTES)
         try:
             _check_h2d_offsets(worker, dev_h, host_src, host_dst)
             window = _check_d2h_offsets(worker, dev_h, host_dst)
@@ -187,7 +187,7 @@ def run(platform: str, device_id: int) -> int:
             assert window == want, f"D2H window mismatch — {_first_diff(window, want, SRC_OFFSET)}"
             _check_bounds_are_enforced(worker, dev_h, host_src)
         finally:
-            worker.free(dev_h)
+            memory.free(dev_h)
         print("[device_copy_offset] all offset checks PASSED")
     finally:
         for handle in (host_src, host_dst):

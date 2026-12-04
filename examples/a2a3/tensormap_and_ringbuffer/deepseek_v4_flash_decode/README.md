@@ -28,8 +28,8 @@ comm-window views, 1 shared counts vector) plus 13 scalars (rank id + 12
 
 ## Parameters live in child memory
 
-Every per-rank parameter is one `Worker.alloc_child_tensor` buffer on its own
-rank — device-resident, allocated once before the first round, reused by every
+Every per-rank parameter occupies one buffer from
+`worker.device_memory(worker_id=rank).malloc(nbytes)` — device-resident, allocated once before the first round, reused by every
 round. The runtime passes such a tensor through without malloc, H2D staging or
 copy-back (`runtime_maker.cpp`'s `is_device_memory()` branch), which is what
 keeps the measurable part of a run the network rather than 42.6 GiB per rank of
@@ -55,7 +55,7 @@ reaches the device without a host view. It is 8 bytes and always carries T.
 
 ### What "uninitialized" means for the index parameters
 
-Under `--skip-golden` a fresh `alloc_child_tensor` is not zeroed by anything:
+Under `--skip-golden` the program leaves a fresh device buffer uninitialized.
 `device_malloc_ctx` is a plain allocation. Measured on an a2a3 die, most of it
 reads back as zero (fresh HBM pages), but a recycled region does not — a 1 MiB
 probe came back with 15 non-zero bytes. So the parameters the device dereferences

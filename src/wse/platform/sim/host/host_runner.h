@@ -42,6 +42,7 @@
 #include "prepare_callable_common.h"
 #include "utils/device_arena.h"
 #include "utils/retained_scheduler_storage.h"
+#include "common/hardware_spec.h"
 #include "common/kernel_args.h"
 #include "common/device_phase.h"
 #include "common/device_run_result.h"
@@ -254,6 +255,7 @@ public:
     virtual void *allocate_tensor(size_t bytes);
     virtual void bind_group_memory(int32_t device_id) = 0;
     virtual void initialize_fixed_memory() = 0;
+    virtual std::vector<wse::GlobalMemoryWindow> global_memory_windows() const = 0;
     virtual void *allocate_graph_storage(size_t bytes) { return allocate_tensor(bytes); }
     virtual void free_graph_storage(void *ptr) { free_tensor(ptr); }
     /** Total physical device backing committed by this runner. */

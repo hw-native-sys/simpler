@@ -158,8 +158,9 @@ extern "C" int build_kernel_pipeline_contract_impl(const CallConfig *config, Pip
 }
 
 extern "C" int concurrent_native_prepare_supported_impl(void) {
-    // Each prepare assembles its own host image.
-    return 1;
+    // Each prepare binds DEVICE addresses into a fresh image. Host orchestration can
+    // access tensor values only through explicitly registered HOST/NONE arguments.
+    return PTO_NATIVE_PREPARE_DEVICE_ADDRESS_ONLY;
 }
 
 extern "C" int
@@ -719,7 +720,7 @@ void release_scheduler_state(Runtime *runtime) {
     }
 }
 
-bool create_scheduler_state(
+int create_scheduler_state(
     Runtime *runtime, const HostApi *api, SharedMemoryHandle &host_sm_handle, int32_t total_tasks,
     uint64_t task_window_size, const GraphCalendarHints &calendar_hints,
     const sm_layout::SegmentOffsets &device_segments, void *uploaded_sm, const std::vector<uint8_t> &task_observe_cache
@@ -729,13 +730,13 @@ bool create_scheduler_state(
         LOG_ERROR(
             "A5 HBG AICore scheduler: invalid graph size tasks=%d window=%" PRIu64, total_tasks, task_window_size
         );
-        return false;
+        return PTO_RUNTIME_ERR_INTERNAL;
     }
     const int32_t worker_count = runtime->get_worker_count();
     if (worker_count <= 0 || worker_count > static_cast<int32_t>(SCHEDULER_WORKER_CAPACITY) ||
         worker_count % PLATFORM_CORES_PER_BLOCKDIM != 0) {
         LOG_ERROR("A5 HBG AICore scheduler: invalid worker count %d for complete clusters", worker_count);
-        return false;
+        return PTO_RUNTIME_ERR_INTERNAL;
     }
     std::vector<int64_t> inline_completed_task_refs;
     std::vector<SchedulerTaskMetadata> task_metadata(static_cast<size_t>(total_tasks));
@@ -757,13 +758,13 @@ bool create_scheduler_state(
         if (packed.task.task_id != TaskId::make_global(task_ref) || payload.fanin_count < 0 ||
             payload.fanin_count > CHIP_MAX_FANIN || (payload.fanin_count > 0 && payload.fanin_data() == nullptr)) {
             LOG_ERROR("A5 HBG calendar: invalid task or fanin count at ref=%" PRId64, task_ref);
-            return false;
+            return PTO_RUNTIME_ERR_INTERNAL;
         }
         const auto *fanins = payload.fanin_data();
         for (int32_t i = 0; i < payload.fanin_count; ++i) {
             if (fanins[i] < 0 || fanins[i] >= task_ref || std::find(fanins, fanins + i, fanins[i]) != fanins + i) {
                 LOG_ERROR("A5 HBG calendar: invalid fanin at task ref=%" PRId64, task_ref);
-                return false;
+                return PTO_RUNTIME_ERR_INTERNAL;
             }
         }
         LaneMask active_mask = slot.active_mask;
@@ -777,7 +778,7 @@ bool create_scheduler_state(
             }
             if (!control_shape || completed) {
                 LOG_ERROR("A5 HBG calendar: invalid no-kernel task ref=%" PRId64, task_ref);
-                return false;
+                return PTO_RUNTIME_ERR_INTERNAL;
             }
             inline_dispatch_task = true;
             active_mask = LaneMask::aiv0();
@@ -788,7 +789,7 @@ bool create_scheduler_state(
                 "A5 HBG AICore scheduler: task ref=%" PRId64 " has invalid block_num=%d", task_ref,
                 slot.logical_block_num
             );
-            return false;
+            return PTO_RUNTIME_ERR_INTERNAL;
         }
         const uint32_t logical_block_num = static_cast<uint32_t>(slot.logical_block_num);
         uint32_t expected_subtasks = 0;
@@ -798,7 +799,7 @@ bool create_scheduler_state(
                 "A5 HBG AICore scheduler: task ref=%" PRId64 " block/subtask product exceeds the int16 task contract",
                 task_ref
             );
-            return false;
+            return PTO_RUNTIME_ERR_INTERNAL;
         }
         if ((!inline_dispatch_task && (!slot.active_mask.is_valid() ||
                                        static_cast<uint32_t>(slot.total_required_subtasks) != expected_subtasks)) ||
@@ -809,7 +810,7 @@ bool create_scheduler_state(
                 " has inconsistent shape/state or uses predicate/early-resolve",
                 task_ref
             );
-            return false;
+            return PTO_RUNTIME_ERR_INTERNAL;
         }
         for (uint32_t subtask_slot = 0; subtask_slot < 3; ++subtask_slot) {
             const bool enabled = slot.active_mask.has(static_cast<SubtaskSlot>(subtask_slot));
@@ -821,7 +822,7 @@ bool create_scheduler_state(
                     "A5 HBG AICore scheduler: task ref=%" PRId64 " kernel id %d has no registered callable", task_ref,
                     kernel_id
                 );
-                return false;
+                return PTO_RUNTIME_ERR_INTERNAL;
             }
         }
         const auto &predicate = payload.predicate;
@@ -829,11 +830,11 @@ bool create_scheduler_state(
                 predicate.addr, predicate.elem_size, static_cast<uint8_t>(predicate.op)
             )) {
             LOG_ERROR("A5 HBG AICore scheduler: task ref=%" PRId64 " has malformed predicate metadata", task_ref);
-            return false;
+            return PTO_RUNTIME_ERR_INTERNAL;
         }
         if (slot.task_attrs.requires_sync_start() && logical_block_num == 1) {
             LOG_ERROR("A5 HBG AICore scheduler: sync-start task ref=%" PRId64 " must have block_num > 1", task_ref);
-            return false;
+            return PTO_RUNTIME_ERR_INTERNAL;
         }
         SchedulerTaskMetadata &metadata = task_metadata[static_cast<size_t>(task_ref)];
         for (uint32_t subtask_slot = 0; subtask_slot < 3; ++subtask_slot) {
@@ -845,7 +846,8 @@ bool create_scheduler_state(
         ++classified;
     }
 
-    if (classified + inline_completed_task_refs.size() != static_cast<uint64_t>(total_tasks)) return false;
+    if (classified + inline_completed_task_refs.size() != static_cast<uint64_t>(total_tasks))
+        return PTO_RUNTIME_ERR_INTERNAL;
     return simpler::percounter::publish_calendar_state(
         runtime, api, host_sm_handle, total_tasks, task_metadata, inline_completed_task_refs, calendar_hints,
         device_segments, uploaded_sm, task_observe_cache
@@ -943,11 +945,12 @@ int32_t commit_host_plan(Runtime *runtime, const HostApi *api, HostPreparePlan &
         reinterpret_cast<uint64_t>(device_sm)
     );
     always_assert(compacted == image_bytes);
-    if (!create_scheduler_state(
+    if (const int rc = create_scheduler_state(
             runtime, api, host_sm_handle, total_tasks, task_capacity, plan.calendar_hints, device_segments, upload_base,
             plan.task_observe_cache
-        ))
-        return PTO_RUNTIME_ERR_INTERNAL;
+        );
+        rc != 0)
+        return rc;
 
     // Prepared, not published: `publish_run_image_impl` stages this write for
     // the launch-owned upload and records its host staging cost. The pool counters travel
@@ -1636,7 +1639,7 @@ extern "C" int bind_callable_to_runtime_impl(
 
     const uint64_t sm_size = SharedMemoryHandle::calculate_size(task_capacity);
     auto plan = std::make_shared<HostPreparePlan>();
-    plan->staging_bytes = required_temp_bytes == 0 ? 0 : required_temp_bytes + RetainedTempBump::kAlignment - 1;
+    plan->staging_bytes = RetainedTempBump::allocation_bytes(required_temp_bytes);
     size_t staging_capacity = 0;
     api->get_retained_temp_buffer(&plan->staging_backing, &staging_capacity);
     runtime->set_orch_args(device_args);

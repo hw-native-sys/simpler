@@ -44,8 +44,8 @@ GraphExecution *acquire_execution_storage(
     execution->argument_storage = argument_storage;
     // The execution's own fanin CSR. bind_graph_topology fills it out of the
     // reading thread's section and validates what it wrote; until then the rows
-    // are the storage's zeroes and no scan runs, because the slot's
-    // graph_context is not published before localize returns.
+    // remain uninitialized. Consumers acquire published_tasks before scanning;
+    // topology is validated before publishing the first task prefix.
     execution->fanin_offsets = reinterpret_cast<int32_t *>(base + layout.fanin_offsets_offset);
     execution->fanin_indices =
         edge_count == 0 ? nullptr : reinterpret_cast<uint16_t *>(base + layout.fanin_indices_offset);
@@ -328,7 +328,7 @@ bool graph_predicate_resolve(
 
 }  // namespace
 
-GraphExecution *graph_execution_localize(
+GraphExecution *graph_execution_initialize_shell(
     ChipTaskSlotState &outer_slot, const GraphImageView &image, GraphArgumentStorage argument_storage
 ) {
     if (outer_slot.task_kind != TaskKind::GRAPH) return nullptr;
@@ -397,12 +397,32 @@ GraphExecution *graph_execution_localize(
     execution->boundary_tensor_count = payload.tensor_count;
     execution->boundary_scalars = payload.scalar_data();
     execution->boundary_scalar_count = payload.scalar_count;
-    if (!bind_graph_topology(*execution, image, object)) {
+    outer_slot.graph_context.store(execution, std::memory_order_release);
+    return execution;
+}
+
+bool graph_execution_prepare_topology(GraphExecution &execution, const GraphImageView &image) {
+    if (execution.topology_prepared) return true;
+    GraphImageValue object{};
+    if (!graph_definition_decode_framed(image, execution.definition_offset, &object) ||
+        object.definition.task_count != execution.task_count || !bind_graph_topology(execution, image, object)) {
+        return false;
+    }
+    execution.topology_prepared = true;
+    return true;
+}
+
+GraphExecution *graph_execution_localize(
+    ChipTaskSlotState &outer_slot, const GraphImageView &image, GraphArgumentStorage argument_storage
+) {
+    GraphExecution *execution = graph_execution_initialize_shell(outer_slot, image, argument_storage);
+    if (execution == nullptr) return nullptr;
+    if (!graph_execution_prepare_topology(*execution, image)) {
         execution->retired_tasks.store(execution->task_count, std::memory_order_relaxed);
         graph_execution_mark_completed(*execution);
+        outer_slot.graph_context = nullptr;
         return nullptr;
     }
-    outer_slot.graph_context = execution;
     return execution;
 }
 
@@ -412,7 +432,8 @@ GraphMaterializeResult graph_execution_materialize_slice(
 ) {
     if (tasks_materialized != nullptr) *tasks_materialized = 0;
     if (outer_slot.task_kind != TaskKind::GRAPH || outer_slot.to_descriptor().packed_buffer_base == nullptr ||
-        max_tasks <= 0 || execution.definition_offset == 0 || execution.task_storage == nullptr) {
+        max_tasks <= 0 || execution.definition_offset == 0 || execution.task_storage == nullptr ||
+        !execution.topology_prepared) {
         return GraphMaterializeResult::INVALID;
     }
     // Decoded again here, from this thread's own view: a slice may run on a
@@ -521,7 +542,7 @@ GraphMaterializeResult graph_execution_materialize_slice(
                                     execution.fanin_offsets[i] == execution.fanin_offsets[i + 1] &&
                                     !slot.task_attrs.has_predicate() && slot.task_kind != TaskKind::DUMMY;
         if (root_stageable) slot.ed_flags |= ED_FLAG_CANDIDATE;
-        slot.graph_context = &execution;
+        slot.graph_context.store(&execution, std::memory_order_relaxed);
         payload.tensor_count = source.tensor_count;
         payload.scalar_count = source.scalar_count;
         payload.dump_metadata = source.dump_metadata;

@@ -20,7 +20,7 @@ def document() -> dict[str, Any]:
         metadata=dict(
             runtime="host_build_graph",
             timeline_origin_ns=1000000,
-            graph_scheduler=dict(instances=[dict(first_start_us=205, queue_wait_us=3)]),
+            graph_scheduler=dict(instances=[dict(first_start_us=205, preparation_to_execution_us=3)]),
             host_async=dict(runs=[dict(run_epoch=7, start_ns=1100000, end_ns=1400000)]),
         ),
         traceEvents=[
@@ -29,7 +29,13 @@ def document() -> dict[str, Any]:
             dict(ph="X", pid=1, tid=10, ts=100, dur=10, name="node.graph_build", args=dict(run_id=7)),
             dict(ph="X", pid=1, tid=10, ts=112, dur=3, name="chip.run.host_phase.graph_submit", args=dict(run_id=7)),
             dict(
-                ph="X", pid=2, tid=20, ts=200, dur=10, name="Graph Init", args=dict(first_start_us=205, queue_wait_us=3)
+                ph="X",
+                pid=2,
+                tid=20,
+                ts=200,
+                dur=10,
+                name="Graph Init",
+                args=dict(first_start_us=205, preparation_to_execution_us=3),
             ),
             dict(ph="i", s="t", pid=2, tid=21, ts=205, name="First Start", args=dict(run_epoch=7)),
             dict(ph="s", pid=1, tid=10, ts=110, id=1, name="cross"),
@@ -50,7 +56,7 @@ def test_split_rebases_each_view_and_removes_only_cross_view_flow():
     h = next(e for e in host["traceEvents"] if e.get("name") == "node.graph_build")
     d = next(e for e in device["traceEvents"] if e.get("ph") == "X")
     assert h["ts"] == 0 and h["dur"] == 10 and h["args"]["run_id"] == 7
-    assert d["ts"] == 0 and d["args"]["first_start_us"] == 5 and d["args"]["queue_wait_us"] == 3
+    assert d["ts"] == 0 and d["args"]["first_start_us"] == 5 and d["args"]["preparation_to_execution_us"] == 3
     assert device["metadata"]["graph_scheduler"]["instances"][0]["first_start_us"] == 5
     assert source["traceEvents"][4]["ts"] == 200
     assert host["metadata"]["host_async"]["runs"][0]["start_ns"] == 1100000

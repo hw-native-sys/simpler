@@ -264,7 +264,10 @@ int DeviceRunner::acquire_scheduler_notifications(
     aclrtContext context = nullptr;
     const auto rc = aclrtGetCurrentContext(&context);
     if (rc != ACL_SUCCESS) return rc;
-    return scheduler_notifications_.acquire(slot, purpose, context, count, make_scheduler_notification_storage, out);
+    const bool can_wait = purpose == SchedulerNotificationPurpose::CALENDAR_COUNTER && has_retirable_predecessor(slot);
+    return scheduler_notifications_.acquire(
+        slot, purpose, context, count, make_scheduler_notification_storage, out, can_wait
+    );
 }
 
 int DeviceRunner::release_arch_context_resources(bool abandon_device_resources) {

@@ -327,10 +327,31 @@ diagnostics on bank zero, a preparation with no active native run initializes th
 and records initialization on the cache entry. Matching initialized entries omit
 metadata staging, without requiring a completed user run. Cache invalidation or
 replacement clears that proof. Observed execution errors and ineligible or ordered
-publications revoke readiness. Only preparation certifies initialization; error
-observers only clear an atomic flag and never read mutable cache state. Capture
-refusal preserves ordinary publication.
-Other preparations snapshot the complete host image. Launch publishes that image on its AICPU stream
+publications revoke readiness. A lane-managed run that omitted a cached arena upload
+while no native run was active revalidates that image after acquiring its execution
+claim and before submission.
+The prepared run records the cache entry generation along with the image addresses
+and size. Replacement or invalidation advances the generation, including replacement
+that keeps the same addresses and size. Revoking readiness preserves the generation.
+If an earlier result observer revoked readiness, the launch synchronously initializes
+the same image again under its exclusive claim. An invalid identity or failed copy,
+including capture refusal during the refresh, refuses launch before any user work is
+submitted. The caller must finalize and prepare again. Capture refusal during prepare
+preserves ordinary publication. A fresh synchronous initialization does not depend
+on an earlier run's image. Independent caller-owned models retain their prepared
+backing contract.
+
+The claim keeps other executions out of the synchronous refresh. Result observers
+clear readiness atomically without taking the claim lock or reading mutable cache
+state. Launch revalidation handles revocations visible at its readiness check.
+An error first observed after that check falls outside this guarantee, even if
+the successor has yet to submit device work.
+
+An A3 TMR Program preparation can also reuse an initialized arena while its
+predecessor is still active. It uses the device-side recovery recipe at entry
+after the predecessor boundary and does not require an exclusive host refresh.
+Preparations that cannot use either reuse path or initialize synchronously
+snapshot the complete host image. Launch publishes that image on its AICPU stream
 after the predecessor's whole-operator boundary and before the run descriptor.
 An enqueued image is not evidence that a captured graph has executed. The default
 image is approximately 24.7 MB per run; the run retains a host snapshot and pinned

@@ -49,7 +49,7 @@ class TestCommittedDeviceMemory:
         try:
             worker.init()
             with pytest.raises(ValueError, match="onboard ChipWorker"):
-                worker.malloc(256, exportable=True)
+                worker.device_memory().malloc(256, exportable=True)
             ordinary = worker.malloc(256)
             worker.free(ordinary)
         finally:
@@ -69,8 +69,16 @@ class TestCommittedDeviceMemory:
             with pytest.raises(NotImplementedError):
                 worker.get_base_addr(memory="global")
 
+            memory = worker.device_memory()
+            assert not hasattr(memory, "get_base_addr")
+            empty = memory.malloc(nbytes=0)
+            assert empty.nbytes == 0
+            memory.free(empty)
+            for invalid, error in ((True, TypeError), (1.5, TypeError), (-1, ValueError), (1 << 100, OverflowError)):
+                with pytest.raises(error):
+                    memory.malloc(invalid)  # type: ignore[arg-type] -- invalid caller input
             size = 1 << 20  # 1 MiB
-            handle = worker.malloc(size)
+            handle = memory.malloc(size)
             assert handle.base != 0
             worker.copy_to(handle, bytearray(b"data"), dst_offset=4)
             out = bytearray(4)
@@ -81,11 +89,59 @@ class TestCommittedDeviceMemory:
             # grown by at least the malloc'd bytes on top of the init baseline.
             assert after_alloc >= baseline + size, (baseline, after_alloc, size)
 
-            worker.free(handle)
+            memory.free(handle)
             after_free = worker.committed_device_memory()
             assert after_free <= after_alloc - size, (after_alloc, after_free, size)
         finally:
             worker.close()
+
+        with pytest.raises(RuntimeError, match="READY"):
+            memory.malloc(1)
+
+    def test_l3_memory_is_bound_to_its_child_rank(self):
+        from simpler.worker import Worker
+
+        platform = "a2a3sim"
+        _sim_binaries(platform)
+        with (
+            Worker(
+                level=3, device_ids=[3, 1], num_sub_workers=0, platform=platform, runtime="tensormap_and_ringbuffer"
+            ) as worker,
+            _make_l2_worker(platform) as other,
+        ):
+            worker.init()
+            other.init()
+            with pytest.raises(TypeError, match="worker_id"):
+                worker.device_memory()
+            with pytest.raises(IndexError):
+                worker.device_memory(worker_id=3)
+
+            first = worker.device_memory(worker_id=0)
+            second = worker.device_memory(worker_id=1)
+            empty = second.malloc(nbytes=0)
+            assert empty.nbytes == 0
+            second.free(empty)
+            baseline = [worker.committed_device_memory(i) for i in (0, 1)]
+            handle = first.malloc(nbytes=13)
+            assert handle.nbytes == 13
+            assert worker.committed_device_memory(0) >= baseline[0] + 13
+            assert worker.committed_device_memory(1) == baseline[1]
+            with pytest.raises(ValueError):
+                second.free(handle)
+            with pytest.raises(ValueError):
+                other.device_memory().free(handle)
+            host = worker.create_buffer(4)
+            with host.host_view() as view:
+                view[:] = b"rank"
+                worker.copy_to(handle, host, dst_offset=9)
+                view[:] = bytes(4)
+                worker.copy_from(host, handle, src_offset=9)
+                assert bytes(view) == b"rank"
+            with pytest.raises(ValueError):
+                worker.copy_to(handle, host, dst_offset=10)
+            worker.release_buffer(host)
+            first.free(handle)
+            assert worker.committed_device_memory(0) == baseline[0]
 
     def test_l3_raises_not_implemented(self):
         from simpler.worker import Worker

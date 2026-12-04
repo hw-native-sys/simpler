@@ -16,10 +16,12 @@ prestarts the embedded L3 Worker, then exposes the Remote L3 command lane.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import ctypes
 import hashlib
 import importlib
 import json
+import logging
 import math
 import os
 import signal
@@ -30,9 +32,11 @@ import threading
 import time
 import traceback
 from dataclasses import dataclass
+from functools import partial
 from multiprocessing import shared_memory
 from typing import Any, Callable
 
+from ._parent_cancel import ParentTaskCancelled, SessionCancellation
 from .buffer import (
     AccessMode,
     AddressSpace,
@@ -68,7 +72,9 @@ from .global_comm_domain import (
     encode_domain_buffer_refs,
     resolve_global_comm_capability,
 )
+from .remote_l3_limits import FRAME_HEADER_BYTES
 from .remote_l3_protocol import (
+    FEATURE_TASK_CANCEL,
     HELLO_FEATURE_REMOTE_CHIP,
     HOST_INLINE_WRITEBACK,
     HOST_TCP_TRANSPORT_PROFILE,
@@ -90,6 +96,7 @@ from .remote_l3_protocol import (
     decode_control,
     decode_digest_callable_command,
     decode_export_buffer_request,
+    decode_frame,
     decode_import_buffer_request,
     decode_register_callable_command,
     decode_release_import_request,
@@ -105,7 +112,7 @@ from .remote_l3_protocol import (
     read_frame,
     send_frame,
 )
-from .task_interface import ChipCallable, TaskArgs, get_element_size
+from .task_interface import CallConfig, ChipCallable, TaskArgs, get_element_size
 from .worker import Worker, _level_capture_prefix, _NoBufferConsumerError
 
 sys.modules.setdefault("simpler.remote_l3_session", sys.modules[__name__])
@@ -273,15 +280,23 @@ def _startup_deadline(manifest: dict[str, Any]) -> float:
     return time.monotonic() + _startup_remaining_s(manifest)
 
 
-def _health_loop(sock: socket.socket, stop: threading.Event, session_id: int, worker_id: int) -> None:
+def _health_loop(
+    sock: socket.socket,
+    stop: threading.Event,
+    session_id: int,
+    worker_id: int,
+    cancellation: SessionCancellation | None = None,
+) -> None:
     conn: socket.socket | None = None
     sock.settimeout(0.2)
     try:
         sequence = 0
+        incoming = bytearray()
         while not stop.is_set():
             if conn is None:
                 try:
                     conn, _addr = sock.accept()
+                    incoming.clear()
                     conn.settimeout(0.2)
                 except socket.timeout:
                     continue
@@ -289,8 +304,20 @@ def _health_loop(sock: socket.socket, stop: threading.Event, session_id: int, wo
                 sequence += 1
                 header = FrameHeader(FrameType.HEALTH, session_id, worker_id, sequence)
                 conn.sendall(encode_frame(header, b""))
-                stop.wait(0.2)
-            except OSError:
+                if cancellation is None:
+                    stop.wait(0.2)
+                    continue
+                try:
+                    data = conn.recv(FRAME_HEADER_BYTES - len(incoming))
+                except socket.timeout:
+                    continue
+                if not data:
+                    raise ConnectionError("parent health lane closed")
+                incoming.extend(data)
+                if len(incoming) == FRAME_HEADER_BYTES:
+                    cancellation.accept_frame(decode_frame(bytes(incoming)), session_id, worker_id)
+                    incoming.clear()
+            except (OSError, ValueError):
                 try:
                     conn.close()
                 except OSError:
@@ -593,6 +620,32 @@ def _import_wire_buffer(export_desc: Any, shm_name: str, base: int) -> Buffer:
     )
 
 
+def _resolve_task_scalars(args: RemoteTaskArgsWire, resolve_domain_context: Callable[[Any], int] | None) -> list[int]:
+    scalars = list(args.scalars)
+    for binding in args.domain_contexts:
+        if resolve_domain_context is None:
+            raise ValueError("domain context arguments require a target L2 resolver")
+        if binding.scalar_index >= len(scalars) or scalars[binding.scalar_index] != 0:
+            raise ValueError("domain context scalar is not an unbound placeholder")
+        scalars[binding.scalar_index] = resolve_domain_context(binding)
+    return scalars
+
+
+def _close_inline_backings(backings: list[Buffer], release: Callable[[Buffer], None] | None = None) -> Exception | None:
+    first_error = None
+    for backing in backings:
+        try:
+            if release is None:
+                backing.close()
+            else:
+                release(backing)
+        except Exception as exc:  # noqa: BLE001 -- each backing has a separate lifetime.
+            logging.getLogger(__name__).exception("Failed to close a remote TASK inline buffer")
+            if first_error is None:
+                first_error = exc
+    return first_error
+
+
 def _materialize_task_args(
     args: RemoteTaskArgsWire,
     buffers: dict[tuple[int, ...], _RemoteBufferEntry],
@@ -600,6 +653,8 @@ def _materialize_task_args(
     *,
     mint_inline_buffer: Callable[[int], Buffer],
     host_writebacks: list[Buffer] | None = None,
+    resolve_domain_context: Callable[[Any], int] | None = None,
+    release_inline_buffer: Callable[[Buffer], None] | None = None,
 ) -> tuple[TaskArgs, list[Buffer]]:
     """The wire ``TaskArgs`` a remote TASK's orchestration function receives.
 
@@ -608,14 +663,14 @@ def _materialize_task_args(
     rebuilt over. Every element is therefore a ``Tensor`` over a backing this runner holds, so an
     orchestration function forwards its own args to a chip child exactly as one at any other level
     does. The returned ``Buffer`` list is the session-scoped backings minted for this task's
-    HOST_INLINE payloads; they live no longer than the run and the caller closes them once it
-    returns.
+    HOST_INLINE payloads. An abandoned Run retains its arguments until the Worker tree stops.
     """
     if len(args.remote_desc) != len(args.tensors):
         raise ValueError("remote TASK descriptor count does not match tensor count")
     task_args = TaskArgs()
     inline_backings: list[Buffer] = []
     writeback_size = 0
+    scalars = _resolve_task_scalars(args, resolve_domain_context)
 
     try:
         for tensor, sidecar in zip(args.tensors, args.remote_desc):
@@ -646,15 +701,14 @@ def _materialize_task_args(
             task_args.add_tensor(
                 backing.tensor(tensor.shapes, tensor.dtype, strides=tensor.strides, byte_offset=byte_offset)
             )
+        for scalar in scalars:
+            task_args.add_scalar(int(scalar))
     except BaseException:
         # A rejected arg leaves the caller no list to release, so the backings minted for the args
         # that did decode are released here.
-        for backing in inline_backings:
-            backing.close()
+        _close_inline_backings(inline_backings, release_inline_buffer)
         raise
 
-    for scalar in args.scalars:
-        task_args.add_scalar(int(scalar))
     return task_args, inline_backings
 
 
@@ -719,6 +773,8 @@ def _run_command_loop(  # noqa: PLR0912, PLR0915
     task_completed: Callable[[], None] | None = None,
     *,
     cleanup_errors: list[BaseException] | None = None,
+    run_task: Callable[[Worker, CallableHandle, TaskArgs, CallConfig, int], None] | None = None,
+    cancellation: SessionCancellation | None = None,
 ) -> None:
     """Collect release errors separately when the caller supplies a cleanup ledger.
 
@@ -787,16 +843,25 @@ def _run_command_loop(  # noqa: PLR0912, PLR0915
             owner_worker_path=f"remote/{worker_id}",
         )
 
+    release_inline_buffer = None
+    if inner_worker.level == 2:
+        # Direct chip execution has no inner orchestration Run to cancel.
+        cancellation = None
+        feature_flags = HELLO_FEATURE_REMOTE_CHIP
+        release_inline_buffer = inner_worker.release_buffer
+    else:
+        feature_flags = FEATURE_TASK_CANCEL if cancellation is not None else 0
     hello = HelloPayload(
         session_id=session_id,
         worker_id=worker_id,
         protocol_version=PROTOCOL_VERSION,
         comm_profile=str(manifest.get("comm_profile", GLOBAL_DOMAIN_PROFILE_SIM)),
-        feature_flags=HELLO_FEATURE_REMOTE_CHIP if inner_worker.level == 2 else 0,
+        feature_flags=feature_flags,
         ready_state=ReadyState.READY,
     )
     send_frame(conn, FrameHeader(FrameType.HELLO, session_id, worker_id, 0), encode_hello(hello))
 
+    task_admission_closed = False
     try:
         while True:
             frame = read_frame(conn)
@@ -808,6 +873,11 @@ def _run_command_loop(  # noqa: PLR0912, PLR0915
             if header.frame_type == FrameType.CONTROL:
                 try:
                     control = decode_control(frame.payload)
+                    if task_admission_closed and control.control_name not in (
+                        ControlName.UNMAP_DOMAIN,
+                        ControlName.RELEASE_DOMAIN,
+                    ):
+                        raise RuntimeError("remote L2 accepts only global domain cleanup after a task failure")
                     if control.control_name == ControlName.PREPARE_REGISTER_CALLABLE:
                         digest, kind, registry, target = _prepare_register_callable(control.command_bytes, manifest)
                         if registry == RemoteRegistryTarget.REMOTE_TASK_DISPATCHER:
@@ -1246,7 +1316,7 @@ def _run_command_loop(  # noqa: PLR0912, PLR0915
                             revoke_domain_buffers(command.domain_id, command.generation)
                             inner_worker._release_global_domain_node(  # noqa: SLF001
                                 GlobalDomainReleaseCommand(command.domain_id, command.generation),
-                                suppress_errors=True,
+                                unmap_only=True,
                             )
                             _control_reply(
                                 conn,
@@ -1259,10 +1329,12 @@ def _run_command_loop(  # noqa: PLR0912, PLR0915
                             )
                         else:
                             raise ValueError("ALLOC_DOMAIN phase is not supported")
-                    elif control.control_name == ControlName.RELEASE_DOMAIN:
+                    elif control.control_name in (ControlName.UNMAP_DOMAIN, ControlName.RELEASE_DOMAIN):
                         command = decode_release_command(control.command_bytes)
                         revoke_domain_buffers(command.domain_id, command.generation)
-                        inner_worker._release_global_domain_node(command)  # noqa: SLF001
+                        inner_worker._release_global_domain_node(  # noqa: SLF001
+                            command, unmap_only=control.control_name == ControlName.UNMAP_DOMAIN
+                        )
                         _control_reply(
                             conn,
                             manifest,
@@ -1332,6 +1404,8 @@ def _run_command_loop(  # noqa: PLR0912, PLR0915
 
             terminate_endpoint = False
             try:
+                if task_admission_closed:
+                    raise RuntimeError("remote L2 task admission is closed after a task failure")
                 task = decode_task_payload(frame.payload)
                 orch_fn = (
                     inner_handles.get((CallableKind.CHIP_CALLABLE, task.callable_digest))
@@ -1347,12 +1421,23 @@ def _run_command_loop(  # noqa: PLR0912, PLR0915
                     worker_id,
                     mint_inline_buffer=mint_session_buffer,
                     host_writebacks=host_writebacks if inner_worker.level == 2 else None,
+                    resolve_domain_context=lambda binding: inner_worker._resolve_domain_context_scalar(  # noqa: SLF001
+                        binding, worker_id
+                    ),
+                    release_inline_buffer=release_inline_buffer,
                 )
-                retain_inline_backings = False
                 try:
                     task.config.output_prefix = _level_capture_prefix(task.config.output_prefix, inner_worker)
-                    terminate_endpoint = inner_worker.level == 2
-                    inner_worker.run(orch_fn, task_args, task.config)
+                    with (
+                        cancellation.task(header.sequence, inner_worker)
+                        if cancellation is not None
+                        else contextlib.nullcontext()
+                    ):
+                        terminate_endpoint = inner_worker.level == 2
+                        if run_task is not None and isinstance(orch_fn, CallableHandle):
+                            run_task(inner_worker, orch_fn, task_args, task.config, header.sequence)
+                        else:
+                            inner_worker.run(orch_fn, task_args, task.config)
                     # Hook-owned invocation state can outlive the Python graph
                     # callback. Retire it only after Worker.run drains the DAG;
                     # a failed/uncertain run retains it until worker shutdown.
@@ -1363,17 +1448,27 @@ def _run_command_loop(  # noqa: PLR0912, PLR0915
                     )
                 except BaseException:
                     if terminate_endpoint:
-                        retain_inline_backings = True
-                        inner_worker._close_framework()  # noqa: SLF001
+                        if inner_worker._global_node_domains:  # noqa: SLF001
+                            # Leave the command loop available for coordinated
+                            # unmap and release while refusing further tasks.
+                            task_admission_closed = True
+                            terminate_endpoint = False
+                        else:
+                            inner_worker._close_framework()  # noqa: SLF001
+                    elif inline_backings:
+                        release = partial(_close_inline_backings, inline_backings, release_inline_buffer)
+                        if inner_worker.level == 2 or not inner_worker._defer_abandoned_input_release(
+                            task_args, release
+                        ):
+                            release()
                     raise
-                finally:
-                    if not retain_inline_backings:
-                        for backing in inline_backings:
-                            if inner_worker.level == 2:
-                                inner_worker.release_buffer(backing)
-                            else:
-                                backing.close()
+                if inline_backings:
+                    cleanup_error = _close_inline_backings(inline_backings, release_inline_buffer)
+                    if cleanup_error is not None:
+                        raise cleanup_error
                 payload = encode_completion(header.sequence, 0, "", host_writeback)
+            except ParentTaskCancelled as exc:
+                payload = encode_completion(header.sequence, 108, str(exc))
             except BaseException as exc:  # noqa: BLE001
                 # A failure after entering the L2 runtime belongs to the MPI
                 # rank failure drain. A rejected descriptor leaves the L2 live.
@@ -1422,6 +1517,7 @@ def run_session(
     command_sock: socket.socket | None = None
     health_sock: socket.socket | None = None
     stop_health = threading.Event()
+    cancellation = SessionCancellation()
     health_thread: threading.Thread | None = None
     ready_sent = False
 
@@ -1464,7 +1560,7 @@ def run_session(
         health_sock = _bind_listener(listen_host) if health_port == 0 else _bind_listener(listen_host, health_port)
         health_thread = threading.Thread(
             target=_health_loop,
-            args=(health_sock, stop_health, int(manifest["session_id"]), int(manifest["worker_id"])),
+            args=(health_sock, stop_health, int(manifest["session_id"]), int(manifest["worker_id"]), cancellation),
             daemon=True,
         )
         health_thread.start()
@@ -1505,6 +1601,7 @@ def run_session(
                 manifest_inner_handles,
                 manifest_dispatch_registry,
                 global_domain_prepare_import,
+                cancellation=cancellation,
             )
         return 0
     except BaseException as exc:  # noqa: BLE001

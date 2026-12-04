@@ -12,7 +12,7 @@ import struct
 import time
 from contextlib import suppress
 
-from simpler.task_interface import DataType
+GATE_BYTES = 256
 
 
 class DeviceGate:
@@ -26,15 +26,16 @@ class DeviceGate:
     def __init__(self, worker, worker_id):
         self.worker = worker
         self.worker_id = worker_id
-        self.device = worker.alloc_child_tensor(worker_id, (32,), DataType.INT64)
+        self.memory = worker.device_memory(worker_id=worker_id)
+        self.device = self.memory.malloc(GATE_BYTES)
         self.host = None
         try:
-            self.host = worker.create_buffer(256)
+            self.host = worker.create_buffer(GATE_BYTES)
             with self.host.shm.buf[:] as memory:
-                memory[:] = bytes(256)
-            worker.copy_to(self.device, self.host, nbytes=256)
+                memory[:] = bytes(GATE_BYTES)
+            worker.copy_to(self.device, self.host, nbytes=GATE_BYTES)
         except BaseException:
-            worker.free(self.device)
+            self.memory.free(self.device)
             if self.host is not None:
                 self.host.close()
             raise
@@ -69,7 +70,7 @@ class DeviceGate:
 
     def close(self):
         assert self.host is not None
-        self.worker.free(self.device)
+        self.memory.free(self.device)
         self.host.close()
 
 

@@ -179,6 +179,12 @@ receives as `const GraphTaskArgs &`. It is sized independently of
 crosses those two capacities without either naming the other: what
 `args.scalar(i)` hands out identifies a parameter, not the `Arg` holding it.
 
+`CoreTaskArgs` and `GraphTaskArgs` cross the orchestration/runtime shared-library
+boundary. Their object layouts, including scalar-origin offsets, are identical
+with `SIMPLER_DFX=0` and `SIMPLER_DFX=1`. Diagnostic operations may compile out,
+while the argument storage retains its extent so a replay still inherits the
+current invocation's scalar values.
+
 Boundary scalars are formal parameters. `args.scalar(i)` answers parameter `i`
 itself rather than its value, so forwarding it —
 `task_args.add_scalar(args.scalar(i))` — makes the destination slot follow that
@@ -672,10 +678,12 @@ The Host computes the execution-storage size before allocating it. It records
 the Definition's position in the run's section as the outer
 task's `graph_definition_offset` and compacts the outer payload's tensor/scalar
 regions with every other task's argument pools. The copied arena zone and
-compact shared-memory image travel in one H2D on A2/A3. During device preparation,
-the runtime constructs `GraphExecution` in the invocation's execution storage,
-binds it to the Definition that offset names and to the outer payload, and puts
-the execution pointer in the outer slot's `graph_context`. Sub-task storage
+compact shared-memory image travel in one H2D on A2/A3. During Host-order
+M discovery on A2/A3, the materializer constructs `GraphExecution` in the
+invocation's execution storage. Active A5 callers initialize their separate
+execution storage through the shared full-localization entry. Initialization
+binds the execution to the Definition that offset names and to the outer
+payload, then puts the execution pointer in the outer slot's `graph_context`. Sub-task storage
 remains untouched until bounded materialization begins.
 
 ## Scheduler flow
@@ -703,24 +711,35 @@ device block for them: the bind packs every object of the run into one Definitio
 **section** and appends it to the AICPU launch arguments, which RTS copies as
 part of the launch. A Graph task therefore names its Definition by
 `TaskDescriptor::graph_definition_offset`, an offset inside that section, and
-`graph_context` stays null until initial classification localizes the execution
+`graph_context` stays null until M initializes the execution shell
 in the outer heap.
 
 Each reading AICPU thread decodes the section through its **own** view of its
 launch arguments, by fixed-size copies into aligned locals: a launch package
 belongs to the thread that entered with it, and the completion gate is a
 last-one-out latch rather than a barrier, so no address in one thread's package
-may be shared with a peer. The one part of the image read on every dependency
-scan — the fanin CSR — is copied by value into the execution's own storage tail
-at localize, which is also why `Graph::execution_storage_bytes`
-includes the CSR's rows and indices. In simulation there is no launch package:
-the runner publishes a run-owned host snapshot instead, and the source word on
-the run's descriptor says which carrier delivered the section.
+may be shared with a peer. The fanin CSR is copied by value into the execution's own storage tail
+only when topology preparation runs. On A2/A3, all threads first reset their
+own task-state ranges and join the initialization barrier. M then walks the
+Host task list in submission order, initializing each shell, validating its
+topology and release-publishing bounded prepared prefixes. P/S independently
+classify disjoint outer-task strides in bounded batches during their execution
+loops. Classification has no all-thread join before dispatch.
 
-All AICPU threads classify disjoint slices of the completed task window behind
-one startup barrier. A Graph task enters preparation and external-fanin
-classification during that scan, so Graph execution is interleaved with other
-ready tasks at the same scheduling level once the Scheduler starts.
+Graph body intake is assigned by outer task id across S threads. Each owner
+acquires `published_tasks`, registers the next bounded range of dependencies,
+and release-publishes `admitted_tasks`. A not-yet-prepared Graph pauses only
+that owner's Graph intake cursor; ordinary-task intake and dispatch continue.
+M never registers wake lists or produces ready tasks. The shared
+full-localization entry composes shell and topology initialization for active
+A5 callers. `Graph::execution_storage_bytes` includes the CSR's rows and indices.
+In simulation the runner publishes a run-owned host snapshot rather than a
+thread launch package.
+
+External readiness may arrive before a shell exists. The per-slot atomic latch
+and shell-pointer publication preserve either ordering. Root routing and
+speculative root staging are restricted to the admitted prefix. This keeps a
+prepared-but-unadmitted root from holding cores before its release path exists.
 
 This design does not overlap orchestration and scheduling within one run.
 Prepared-successor pipelining can overlap preparation of run N+1 with device
@@ -730,11 +749,11 @@ inside a run.
 A Graph is placed in two independent control flows, which reach the runtime by
 different routes:
 
-- `graph_prepare_queue`: the dedicated, core-less materializer M consumes each
-  tagged Graph continuously, even while external fanin is pending. Each slice
+- Host-order discovery: the dedicated, core-less materializer M discovers and
+  consumes each Graph continuously, even while external fanin is pending. No
+  leader collects a Graph list ahead of execution. Each slice
   expands at most four sub-tasks, publishes its new range and checks stop/error
-  state. M finishes that Graph before taking the next queue item; unfinished
-  Graphs are not requeued. Core-owning S threads remain available for dispatch.
+  state. M finishes that Graph before discovering the next Graph. Core-owning S threads remain available for dispatch.
 - external fanin readiness: acted on inline by `push_ready_routed`, on the
   completion path, in the same call that releases an ordinary early-dispatch
   consumer. A shell occupies no core, so its readiness is a release rather than a
@@ -765,16 +784,17 @@ Each execution has three lifecycle phases, independent of external readiness:
 
 The phase and monotonic `external_ready` flag share one atomic control byte.
 Root routing requires external readiness and a root index below
-`published_tasks`; it does not wait for the `MATERIALIZED` phase.
-`route_cursor` assigns each published index to exactly one routing caller.
+`admitted_tasks`; it does not wait for the `MATERIALIZED` phase.
+`route_cursor` assigns each admitted index to exactly one routing caller.
 Non-roots become ready through their internal producers' completion paths.
 
 Both events try routing: the completion path signals external readiness, and
-each materialization slice publishes its new range.
+each S intake pass admits its newly prepared range.
 
 `materialize_busy` serializes materialization slices. The task-storage base is
 initialized during localization and remains immutable; `published_tasks`
-bounds root access to constructed and registered entries. Progress counters
+bounds access to constructed entries; `admitted_tasks` bounds routing and
+staging after dependency registration. Progress counters
 distinguish queued, partially materialized, and partially completed work
 without additional lifecycle phases.
 

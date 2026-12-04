@@ -30,6 +30,10 @@ def _uint(row, key):
     return value
 
 
+def _window_id(region):
+    return region["memory"], region.get("gm_domain_id", region.get("core_id"))
+
+
 class _Windows:
     def __init__(self):
         self.owner = None
@@ -43,7 +47,7 @@ class _Windows:
         core = row["core_id"]
         if self.closed or self.owner not in (None, owner):
             raise ValueError("capture requires one Worker memory context")
-        if type(core) is not int or core < -2 or core in self.cores or not length:
+        if type(core) is not int or core < -2 or not length:
             raise ValueError(f"invalid or duplicate window for core {core}")
         at = bisect_right(self.bases, base)
         if (at and self.bases[at - 1] + self.regions[at - 1]["bytes"] > base) or (
@@ -58,6 +62,10 @@ class _Windows:
             if public > length:
                 raise ValueError("invalid application synchronization SRAM extent")
             region["app_bytes"] = public
+        if core == -1 and "gm_domain_id" in row:
+            region.update(gm_domain_id=_uint(row, "gm_domain_id"), backing_offset=_uint(row, "backing_offset"))
+        if any(_window_id(other) == _window_id(region) for other in self.regions):
+            raise ValueError(f"duplicate Worker memory window {_window_id(region)}")
         self.owner = owner
         self.cores.add(core)
         self.bases.insert(at, base)
@@ -77,7 +85,12 @@ class _Windows:
             if offset + length > region["app_bytes"]:
                 raise ValueError("access overlaps private calendar synchronization SRAM")
             return {"memory": "sync", "offset": offset, "bytes": length}
-        return {**region, "offset": offset, "bytes": length}
+        location = {"memory": region["memory"], "offset": offset, "bytes": length}
+        if region["memory"] == "local":
+            location["core_id"] = region["core_id"]
+        elif "gm_domain_id" in region:
+            location["gm_domain_id"] = region["gm_domain_id"]
+        return location
 
     def resolve(self, row):
         self.check_live(row)
@@ -134,9 +147,7 @@ class _Windows:
         if not parts or sum(p["bytes"] for p in parts) != total or row.get("ranges", [row])[0]["addr"] != base:
             raise ValueError("Tile logical size or base disagrees with its ranges")
         for prev, cur in zip(parts, parts[1:]):
-            if (prev["memory"], prev.get("core_id")) != (cur["memory"], cur.get("core_id")) or prev["offset"] + prev[
-                "bytes"
-            ] > cur["offset"]:
+            if _window_id(prev) != _window_id(cur) or prev["offset"] + prev["bytes"] > cur["offset"]:
                 raise ValueError("Tile ranges overlap, are out of order, or cross a memory window")
         if parts[0]["memory"] == "sync":
             raise ValueError("synchronization traffic must be a sync record")
@@ -263,14 +274,14 @@ class _KernelRecords:
         declared = call.pop("declared", None)
         by_window = {}
         for operand in call.pop("operands", []):
-            key = operand["memory"], operand.get("core_id"), operand["op"]
+            key = (*_window_id(operand), operand["op"])
             by_window.setdefault(key, []).append({k: operand[k] for k in ("offset", "bytes", "monotonic_ns", "pc")})
         if self.mode == "all" and not row["groups"]:
             self.empty_calls.append(call)
         seen = set()
         for group in row["groups"]:
             part = self.windows.footprint(group)
-            key = part["memory"], part.get("core_id"), group["op"]
+            key = (*_window_id(part), group["op"])
             if key in seen or key[2] not in {"read", "write"}:
                 raise ValueError("duplicate or invalid PTO window/direction group")
             seen.add(key)
@@ -279,8 +290,7 @@ class _KernelRecords:
                 raise ValueError("invalid PTO footprint source")
             part.update(call, op=key[2], footprint_source=source)
             if declared is not None and key == (
-                declared["memory"],
-                declared.get("core_id"),
+                *_window_id(declared),
                 "read" if call["instruction"] == "TLOAD" else "write",
             ):
                 part["logical_bytes"] = declared["bytes"]
@@ -347,7 +357,7 @@ class _KernelRecords:
         if "op" not in tile:
             tile["operands"].append(event)
             return
-        if event["op"] != tile["op"] or event.get("core_id") != tile.get("core_id"):
+        if event["op"] != tile["op"] or _window_id(event) != _window_id(tile):
             raise ValueError("Tile operand has inconsistent direction or window")
         offset, size = event["offset"], event["bytes"]
         ranges = tile.get("ranges", [[tile["offset"], tile["bytes"]]])
@@ -358,11 +368,11 @@ class _KernelRecords:
         tile["operands"].append({k: event[k] for k in ("offset", "bytes", "monotonic_ns", "pc")})
 
 
-def _access_locality(access):
+def _access_locality(access, home_domain):
     if access["actor"] == "host":
         return "host"
     if access["memory"] == "global":
-        return "global"
+        return "remote" if access.get("gm_domain_id", home_domain) != home_domain else "global"
     return "local" if access["core_id"] == access["issuer_core_id"] else "remote"
 
 
@@ -429,7 +439,7 @@ def resolve_records(lines):  # noqa: PLR0912
     kernel.accesses.sort(key=lambda event: event["monotonic_ns"])
     remote_bytes = None if kernel.detail == "tile_only" else {"read": 0, "write": 0}
     for access in kernel.accesses:
-        locality = _access_locality(access)
+        locality = _access_locality(access, header.get("gm_domain_id"))
         access["locality"] = locality
         if header["mode"] == "remote" and locality != "remote":
             raise ValueError(f"unexpected {locality} access in remote capture")
@@ -465,6 +475,10 @@ def resolve_records(lines):  # noqa: PLR0912
     }
 
 
+def _gm_extent(window):
+    return tuple(_uint(window, key) for key in ("gm_domain_id", "backing_offset", "bytes"))
+
+
 def _verify_device_layouts(directory, devices):
     streams = {device["device_id"]: device for device in devices}
     for path in directory.rglob("wse_sram.json"):
@@ -474,7 +488,13 @@ def _verify_device_layouts(directory, devices):
             raise ValueError(f"missing memory capture for Device {device} in {path}")
         stream = streams[device]
         gm = layout["global_memory"]
-        capacity = next((w["bytes"] for w in stream["windows"] if w["memory"] == "global"), 0)
+        windows = [w for w in stream["windows"] if w["memory"] == "global"]
+        capacity = next(
+            (w["bytes"] for w in windows if w.get("gm_domain_id", stream["gm_domain_id"]) == stream["gm_domain_id"]), 0
+        )
+        if "global_memory_windows" in layout:
+            if sorted(map(_gm_extent, windows)) != sorted(map(_gm_extent, layout["global_memory_windows"])):
+                raise ValueError(f"captured GM windows differ from Device {device} layout")
         if stream["gm_domain_id"] != gm["gm_domain_id"] or capacity != gm["bytes"]:
             raise ValueError(f"captured GM domain or capacity differs from Device {device} layout")
 

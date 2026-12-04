@@ -241,6 +241,64 @@ TEST_F(HbgEdQualificationTest, PublishListDetectsAllPublished) {
     EXPECT_EQ(staged, &c_slot);
 }
 
+// Interrupt the registering thread immediately after the real CAS. The new
+// owner seals and rescans the detached node before registration resumes.
+template <typename AfterLink>
+struct PublishHeadHandoff {
+    std::atomic<ChipTaskSlotState *> &head;
+    AfterLink after_link;
+
+    ChipTaskSlotState *load(std::memory_order order) { return head.load(order); }
+    bool compare_exchange_weak(
+        ChipTaskSlotState *&expected, ChipTaskSlotState *desired, std::memory_order success, std::memory_order failure
+    ) {
+        const bool linked = head.compare_exchange_weak(expected, desired, success, failure);
+        if (linked) after_link();
+        return linked;
+    }
+};
+
+TEST_F(HbgEdQualificationTest, PublishHandoffCannotOverwriteTheNextOwnersScanCursor) {
+    const TaskId p1 = submit_producer(true);
+    const TaskId p2 = submit_producer(true);
+    const TaskId deps[] = {p1, p2};
+    const TaskId consumer = submit_consumer(deps, 2);
+    auto &tasks = sm_handle->header->tasks;
+    auto &candidate = tasks.get_slot_state_by_task_id(consumer.local_id());
+    auto &first = tasks.get_slot_state_by_task_id(p1.local_id());
+    auto &second = tasks.get_slot_state_by_task_id(p2.local_id());
+    // Poison the pre-registration cursor: a detached reader must observe the
+    // exact cursor published with its node, not an earlier task-state value.
+    candidate.ed_publish_scan_cursor = 0;
+    bool detached_at_cas = false;
+    auto handoff = [&] {
+        EXPECT_EQ(candidate.ed_publish_scan_cursor, 1);
+        publish_blocks(second, 1);
+        ChipTaskSlotState *detached = nullptr;
+        EXPECT_EQ(sched.ed_publish_drain_queue.pop_batch(&detached, 1), 1);
+        EXPECT_EQ(detached, &candidate);
+        detached_at_cas = detached == &candidate;
+        if (detached == &candidate) {
+            EXPECT_FALSE(sched.advance_ed_publish_scan(*detached));
+            EXPECT_EQ(first.ed_publish_list_head.load(std::memory_order_acquire), &candidate);
+            EXPECT_EQ(candidate.ed_publish_scan_cursor, 0);
+        }
+    };
+    PublishHeadHandoff<decltype(handoff)> head{second.ed_publish_list_head, handoff};
+    EXPECT_TRUE(SchedulerState::link_ed_publish_waiter(head, candidate, 1));
+    EXPECT_TRUE(detached_at_cas);
+    EXPECT_EQ(candidate.ed_publish_scan_cursor, 0);
+    publish_blocks(first, 1);
+    ChipTaskSlotState *detached = nullptr;
+    ASSERT_EQ(sched.ed_publish_drain_queue.pop_batch(&detached, 1), 1);
+    ASSERT_EQ(detached, &candidate);
+    EXPECT_TRUE(sched.advance_ed_publish_scan(*detached));
+    sched.enqueue_early_dispatch_candidate(*detached);
+    auto &queue = sched.early_dispatch_queues[static_cast<int32_t>(ResourceShape::AIV)];
+    EXPECT_EQ(queue.pop(), &candidate);
+    EXPECT_EQ(queue.pop(), nullptr);
+}
+
 // The publish event is two calls around the caller's MMIO token writes, and the
 // state byte belongs to the first: a scanner that meets the sentinel therefore
 // always reads the producer as published, never the reverse. The window between

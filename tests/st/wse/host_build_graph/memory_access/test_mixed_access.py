@@ -32,10 +32,11 @@ def run_case(output, platform="wsesim", device_id=0):
     worker = Worker(level=2, runtime="host_build_graph", platform=platform, device_id=device_id)
     worker.init()
     try:
-        indices = worker.get_base_addr(coreid=2) + 64
-        remote = worker.get_base_addr(coreid=6) + 128
-        local = worker.get_base_addr(coreid=2) + 256
-        global_output = worker.get_base_addr(memory="global") + 512
+        memory = worker.device_memory()
+        indices = memory.get_base_addr(coreid=2) + 64
+        remote = memory.get_base_addr(coreid=6) + 128
+        local = memory.get_base_addr(coreid=2) + 256
+        global_output = memory.get_base_addr(memory="global") + 512
         worker.copy_to(indices, array("I", INDICES))
         worker.copy_to(remote, array("f", [*range(1, 9), *([0] * 8), *range(20, 28)]))
         args = TaskArgs()

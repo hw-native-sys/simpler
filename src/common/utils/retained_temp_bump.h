@@ -53,6 +53,8 @@ public:
     // caller's packing loop.
     static size_t align_up(size_t v) { return (v + (kAlignment - 1)) & ~(kAlignment - 1); }
 
+    static size_t allocation_bytes(size_t packed) { return packed == 0 ? 0 : packed + kAlignment - 1; }
+
     /**
      * Grow the retained slot to `required` bytes if it is too small and reset
      * the slice cursor. The grow itself belongs to the platform, which decides
@@ -80,7 +82,7 @@ public:
             // The extra kAlignment - 1 is the headroom the base alignment below
             // may consume, so a buffer of this size yields `required` usable
             // bytes whatever address the backend returns.
-            const size_t wanted = required + kAlignment - 1;
+            const size_t wanted = allocation_bytes(required);
             // Acquiring also references warm storage for this attempt. The
             // platform grows only when the retained block is too small.
             if (const int rc = api->acquire_retained_temp(wanted, &raw, &size); rc != 0) {

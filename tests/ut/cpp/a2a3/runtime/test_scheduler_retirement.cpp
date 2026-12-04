@@ -11,11 +11,13 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdlib>
+#include <functional>
 #include <future>
 #include <memory>
 #include <mutex>
@@ -24,6 +26,7 @@
 #include "runtime.h"
 #include "scheduler/scheduler_context.h"
 #ifdef PTO_ASYNC_WAIT_H
+#include "aicpu/cache_maintenance.h"
 #include "runtime_core.h"
 #else
 #include "common/host_build_graph/hbg_graph_image_test_support.h"
@@ -47,6 +50,9 @@ bool pause_open = false;
 bool open_paused = false;
 bool resume_open = false;
 bool silent_first_core = false;
+#ifdef PTO_ASYNC_WAIT_H
+std::function<void(const void *const *, size_t, size_t)> on_report_flush;
+#endif
 std::shared_future<void> peer_dispatch_exits;
 #ifndef PTO_ASYNC_WAIT_H
 struct ExitProbe {
@@ -146,6 +152,14 @@ volatile uint32_t *get_reg_ptr(uint64_t address, RegId reg) {
 
 #ifdef PTO_ASYNC_WAIT_H
 void AsyncWaitList::log_diagnostics(AICoreCompletionMailbox *, const char *) {}
+
+namespace aicpu_cache_maintenance {
+void invalidate_range_impl(const void *, size_t) {}
+void flush_range_impl(const void *, size_t) {}
+void flush_ranges_impl(const void *const *reports, size_t count, size_t bytes_per_range) {
+    if (on_report_flush) on_report_flush(reports, count, bytes_per_range);
+}
+}  // namespace aicpu_cache_maintenance
 #endif
 
 void platform_init_aicore_regs(uint64_t address) {
@@ -301,6 +315,12 @@ public:
         context.core_trackers_[1].init(1);
         context.core_trackers_[1].set_cluster(0, 1, 4, 5);
     }
+#ifndef PTO_ASYNC_WAIT_H
+    static void enable_graphs(SchedulerContext &context) {
+        context.thread_plan_ = {4, true};
+        context.materializer_.reset(true);
+    }
+#endif
 };
 
 class SchedulerRetirement : public testing::Test {
@@ -389,8 +409,7 @@ protected:
     SchedulerState scheduler{};
     RuntimeContext rt{};
     ChipReadyQueueSlot ready_slots[NUM_RESOURCE_SHAPES][2]{}, sync_slots[NUM_RESOURCE_SHAPES][2]{};
-    ChipReadyQueueSlot early_slots[NUM_RESOURCE_SHAPES][2]{}, prepare_slots[2]{}, early_sync_slots[2]{},
-        dummy_slots[2]{};
+    ChipReadyQueueSlot early_slots[NUM_RESOURCE_SHAPES][2]{}, early_sync_slots[2]{}, dummy_slots[2]{};
 
     void SetUp() override {
         SchedulerRetirement::SetUp();
@@ -402,7 +421,6 @@ protected:
         scheduler.sm_header = &header;
         rt.scheduler = &scheduler;
         context->bind_runtime(&rt);
-        seed_two_slots(scheduler.graph_prepare_queue, prepare_slots);
         seed_two_slots(scheduler.early_sync_start_queue, early_sync_slots);
         seed_two_slots(scheduler.dummy_ready_queue, dummy_slots);
         for (int shape = 0; shape < NUM_RESOURCE_SHAPES; ++shape) {
@@ -620,9 +638,9 @@ TEST_F(HbgDispatchFailure, GraphBodyReadyOverflowStopsBeforeDispatchingQueuedTas
     graph.task.packed_buffer_base = heap.base();
     graph.task.packed_buffer_end = heap.end();
     header.tasks.reset_task_state(0);
-    context->classify_partition(0, 1, view);
-    ASSERT_NE(graph.slot.graph_context, nullptr);
-    ASSERT_EQ(scheduler.graph_prepare_queue.size(), 1u);
+    SchedulerContextTestPeer::enable_graphs(*context);
+    context->intake_tasks(0);
+    ASSERT_EQ(graph.slot.graph_context.load(), nullptr);
     ASSERT_EQ(header.sched_error_code.load(), SIMPLER_ERROR_NONE);
 
     // A second ready task still has blocks to dispatch when the Graph root finds the AIC queue full.
@@ -636,11 +654,12 @@ TEST_F(HbgDispatchFailure, GraphBodyReadyOverflowStopsBeforeDispatchingQueuedTas
     ASSERT_TRUE(queue.push(&waiting.slot));
     // A consumer has claimed the first cell but has not freed it. Dispatch can still take the second.
     queue.dequeue_pos.store(1);
-    EXPECT_EQ(context->run_materialization_thread(runtime.get(), 1), 0);
+    EXPECT_GT(context->run_materialization_thread(runtime.get(), 1), 0);
+    context->intake_tasks(0);
     EXPECT_EQ(context->resolve_and_dispatch(runtime.get(), 1), 0);
     EXPECT_EQ(header.sched_error_code.load(), SIMPLER_ERROR_READY_QUEUE_OVERFLOW);
-    EXPECT_EQ(header.sched_error_thread.load(), 1);
-    EXPECT_EQ(header.sched_error_bitmap.load(), 1u << 1);
+    EXPECT_EQ(header.sched_error_thread.load(), 0);
+    EXPECT_EQ(header.sched_error_bitmap.load(), 1u << 0);
     EXPECT_EQ(queue.dequeue_pos.load(), 1u);
     EXPECT_EQ(waiting.slot.next_block_idx.load(), 0);
     EXPECT_EQ(batches.load(), 1);
@@ -669,7 +688,7 @@ TEST_F(SchedulerRetirement, ClassifyPartitionReportsOrdinaryReadyQueueOverflowWi
         tasks[i].slot.active_mask = {true, false, false};
         tasks[i].task.task_id = TaskId::make_global(i);
         header.tasks.reset_task_state(i);
-        context->classify_partition(i, 3, {});
+        context->classify_task(i, i);
         if (i < 2) ASSERT_EQ(header.sched_error_code.load(), SIMPLER_ERROR_NONE);
     }
     EXPECT_EQ(queue.size(), 2u);
@@ -869,7 +888,7 @@ TEST_F(SchedulerRetirement, DeferredHandshakeRetirementFailureSurvivesSuccessful
     EXPECT_EQ(context->retirement_error(), 0);
 }
 
-TEST_F(SchedulerRetirement, GraphPrepareOverflowStopsSchedulersAndPublishesHeaderError) {
+TEST_F(SchedulerRetirement, GraphShellFailureStopsSchedulersAndPublishesHeaderError) {
     constexpr uint64_t epoch = 42;
     NativeInvocationResultStorage storage{};
     ASSERT_EQ(aicpu_begin_native_invocation(3, reinterpret_cast<uint64_t>(&storage), epoch), 0);
@@ -887,11 +906,7 @@ TEST_F(SchedulerRetirement, GraphPrepareOverflowStopsSchedulersAndPublishesHeade
     rt_context.scheduler = &scheduler;
     context->bind_runtime(&rt_context);
     context->on_graph_attached(&rt_context, 0, 3);
-    ChipReadyQueueSlot slots[2]{};
-    auto &queue = scheduler.graph_prepare_queue;
-    seed_two_slots(queue, slots);
-    // Each valid graph has its own execution storage. Clamp only the fixture's
-    // queue capacity, as a correct Host bind sizes it for all three graphs.
+    // Each graph has independent execution storage; M rejects the first shell.
     auto definition = make_test_definition(42, 0, 0, TestRoot::ORDINARY, TestEdDefect::NONE, TestBoundary::NONE);
     TestDefinitionObject image(definition);
     std::array<OuterHeap, 3> heaps{OuterHeap(definition), OuterHeap(definition), OuterHeap(definition)};
@@ -901,6 +916,7 @@ TEST_F(SchedulerRetirement, GraphPrepareOverflowStopsSchedulersAndPublishesHeade
     header.tasks.task_storage = graphs.data();
     header.tasks.task_states = states.data();
     scheduler.task_view.tasks = &header.tasks;
+    SchedulerContextTestPeer::enable_graphs(*context);
     for (int i = 0; i < 3; ++i) {
         auto &graph = graphs[i];
         graph.slot.task_kind = TaskKind::GRAPH;
@@ -909,14 +925,16 @@ TEST_F(SchedulerRetirement, GraphPrepareOverflowStopsSchedulersAndPublishesHeade
         graph.task.packed_buffer_base = heaps[i].base();
         graph.task.packed_buffer_end = heaps[i].end();
         header.tasks.reset_task_state(i);
-        context->classify_partition(i, 3, image.view());
-        ASSERT_NE(graph.slot.graph_context, nullptr);
-        if (i < 2) ASSERT_EQ(header.sched_error_code.load(), SIMPLER_ERROR_NONE);
+        context->classify_task(i, i);
+        ASSERT_EQ(graph.slot.graph_context.load(), nullptr);
+        ASSERT_EQ(header.sched_error_code.load(), SIMPLER_ERROR_NONE);
     }
-    ASSERT_EQ(queue.enqueue_pos.load(), 2u);
-    ASSERT_EQ(header.sched_error_code.load(), SIMPLER_ERROR_READY_QUEUE_OVERFLOW);
-    ASSERT_FALSE(context->is_completed());
-    ASSERT_EQ(batches.load(), 0);
+    // M rejects a malformed first shell; peers see its terminal header error.
+    graphs[0].task.packed_buffer_base = nullptr;
+    EXPECT_LT(context->run_materialization_thread(runtime.get(), 2), 0);
+    ASSERT_EQ(header.sched_error_code.load(), SIMPLER_ERROR_INVALID_ARGS);
+    ASSERT_TRUE(context->is_completed());
+    ASSERT_EQ(batches.load(), 1);
 
     // Release both dispatchers and the resolution thread on the same fatal header.
     std::array<int32_t, 3> counts{};
@@ -940,8 +958,7 @@ TEST_F(SchedulerRetirement, GraphPrepareOverflowStopsSchedulersAndPublishesHeade
     for (auto &worker : workers)
         worker.join();
     EXPECT_TRUE(context->is_completed());
-    EXPECT_EQ(queue.dequeue_pos.load(), 0u);
-    EXPECT_EQ(header.sched_error_code.load(), SIMPLER_ERROR_READY_QUEUE_OVERFLOW);
+    EXPECT_EQ(header.sched_error_code.load(), SIMPLER_ERROR_INVALID_ARGS);
     EXPECT_EQ(header.sched_error_thread.load(), 2);
     EXPECT_EQ(header.sched_error_bitmap.load(), 1u << 2);
     EXPECT_EQ(batches.load(), 1);
@@ -955,11 +972,11 @@ TEST_F(SchedulerRetirement, GraphPrepareOverflowStopsSchedulersAndPublishesHeade
     executor->handoff_run_terminal();
     EXPECT_EQ(aicpu_finish_native_invocation(0, counts[0]), 0);
     EXPECT_EQ(aicpu_finish_native_invocation(1, counts[1]), 0);
-    EXPECT_EQ(aicpu_finish_native_invocation(2, counts[2]), -SIMPLER_ERROR_READY_QUEUE_OVERFLOW);
+    EXPECT_EQ(aicpu_finish_native_invocation(2, counts[2]), -SIMPLER_ERROR_INVALID_ARGS);
     auto terminal = device_run_result_terminal(storage.result, epoch);
     EXPECT_EQ(terminal.state, DeviceRunTerminalState::Failed);
     EXPECT_EQ(terminal.source, DeviceRunCodeSource::Header);
-    EXPECT_EQ(terminal.code, -SIMPLER_ERROR_READY_QUEUE_OVERFLOW);
+    EXPECT_EQ(terminal.code, -SIMPLER_ERROR_INVALID_ARGS);
     EXPECT_EQ(device_run_result_terminal(storage.result, epoch + 1).state, DeviceRunTerminalState::Undecided);
 }
 #endif
@@ -1064,7 +1081,7 @@ TEST_F(SchedulerRetirement, RequestWhileWindowsOpenBeforeStatePublicationIsRetai
         EXPECT_EQ(batches.load(), 0);
     }
     {
-        std::lock_guard<std::mutex> lock(init_mutex);
+        std::scoped_lock lock(init_mutex);
         resume_open = true;
     }
     init_cv.notify_all();
@@ -1239,6 +1256,103 @@ TEST_F(SchedulerRetirement, CancelledDrainRequiresEveryCoreRelease) {
     EXPECT_EQ(result.source, 1u);
     EXPECT_EQ(result.core, 0);
     EXPECT_EQ(result.released_cores, kCores - 1);
+}
+
+class RetirementReportBatch : public SchedulerRetirement {
+protected:
+    std::array<int, kCores> flushed{};
+    int flushes = 0;
+
+    void observe_flush() {
+        on_report_flush = [this](const void *const *reports, size_t count, size_t bytes_per_range) {
+            ++flushes;
+            EXPECT_EQ(bytes_per_range, sizeof(Handshake));
+            for (size_t i = 0; i < count; ++i) {
+                const auto it = std::find(expected_reports.begin(), expected_reports.end(), reports[i]);
+                if (it == expected_reports.end()) {
+                    ADD_FAILURE() << "Unexpected retirement report";
+                    continue;
+                }
+                EXPECT_EQ((*it)->aicore_done, 0u);
+                EXPECT_EQ((*it)->aicpu_ready, 0u);
+                ++flushed[it - expected_reports.begin()];
+            }
+            KernelErrorCleanup result{};
+            context->drain_cancelled_run(UINT64_MAX, result);
+            EXPECT_EQ(result.released_cores, 0);
+        };
+    }
+
+    void TearDown() override { on_report_flush = nullptr; }
+};
+
+TEST_F(RetirementReportBatch, FlushesOnlySuccessfulUniqueReportsBeforeRelease) {
+    handshake();
+    silent_first_core = true;
+    observe_flush();
+
+    const int32_t ids[] = {0, 1, 1, 4};
+    EXPECT_EQ(SchedulerContextTestPeer::request(*context, runtime.get(), ids, 4), -1);
+    EXPECT_EQ(flushed, (std::array<int, kCores>{0, 1, 0, 0, 1, 0}));
+    EXPECT_EQ(flushes, 1);
+
+    KernelErrorCleanup result{};
+    context->drain_cancelled_run(UINT64_MAX, result);
+    EXPECT_EQ(result.released_cores, 2);
+    EXPECT_EQ(SchedulerContextTestPeer::request(*context, runtime.get(), ids, 4), 0);
+    EXPECT_EQ(flushes, 1);
+}
+
+TEST_F(RetirementReportBatch, AllFailedReportsSkipWritebackAndRelease) {
+    handshake();
+    silent_first_core = true;
+    observe_flush();
+
+    const int32_t ids[] = {0};
+    EXPECT_EQ(SchedulerContextTestPeer::request(*context, runtime.get(), ids, 1), -1);
+    EXPECT_EQ(flushes, 0);
+    KernelErrorCleanup result{};
+    context->drain_cancelled_run(UINT64_MAX, result);
+    EXPECT_EQ(result.released_cores, 0);
+}
+
+TEST_F(RetirementReportBatch, EmergencyRequestsDuringWritebackPreserveRelease) {
+    handshake();
+    std::promise<void> writeback_started;
+    std::promise<void> finish_writeback;
+    auto started = writeback_started.get_future();
+    auto resume = finish_writeback.get_future();
+    std::atomic<int> writebacks{0};
+    on_report_flush = [&](const void *const *, size_t count, size_t) {
+        if (writebacks.fetch_add(1) != 0) return;
+        EXPECT_EQ(count, kCores);
+        writeback_started.set_value();
+        resume.wait();
+    };
+
+    auto claimant = std::async(std::launch::async, [&] {
+        return request_all();
+    });
+    if (started.wait_for(std::chrono::seconds(3)) == std::future_status::ready) {
+        // The fatal sweep adds REQUESTED again while the claimant owns the reports.
+        emergency();
+        KernelErrorCleanup result{};
+        context->drain_cancelled_run(UINT64_MAX, result);
+        EXPECT_EQ(result.released_cores, 0);
+    } else {
+        ADD_FAILURE() << "The claimant did not reach report writeback";
+    }
+    finish_writeback.set_value();
+    EXPECT_EQ(claimant.get(), 0);
+
+    // A repeat request after publication must also preserve RELEASED.
+    EXPECT_EQ(request_all(), 0);
+    expect_once();
+    EXPECT_EQ(writebacks.load(), 1);
+    EXPECT_EQ(batches.load(), 1);
+    KernelErrorCleanup result{};
+    context->drain_cancelled_run(UINT64_MAX, result);
+    EXPECT_EQ(result.released_cores, kCores);
 }
 #endif
 

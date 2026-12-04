@@ -12,7 +12,6 @@ from typing import Any
 
 TIMESTAMP_FIELDS = frozenset(
     {
-        "queue_wait_start_us",
         "first_prepare_us",
         "first_preparation_us",
         "first_publish_us",

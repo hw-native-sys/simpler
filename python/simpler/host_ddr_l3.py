@@ -188,14 +188,14 @@ class ParentHostMappings:
         with self._lock:
             self._uses.pop(run_id, None)
 
-    def check_unused(self, identity):
+    def check_unused(self, identity, *, retained_runs=()):
         self._check_pid()
         with self._lock:
-            if any(identity in uses for uses in self._uses.values()):
+            if any(identity in uses for run, uses in self._uses.items() if run not in retained_runs):
                 raise RuntimeError("Host Buffer has in-flight or unproven uses; wait before release")
 
-    def _close_record(self, record, *, terminal=False):
-        self.check_unused(record.descriptor.identity)
+    def _close_record(self, record, *, terminal=False, retained_runs=()):
+        self.check_unused(record.descriptor.identity, retained_runs=retained_runs)
         record.closing = True
         if terminal:
             self._phase(record, _Action.RECOVER)
@@ -215,7 +215,9 @@ class ParentHostMappings:
             if record is not None:
                 self._close_record(record)
 
-    def close_all(self, *, terminal=False):
+    def close_all(self, *, terminal=False, retained_runs=()):
+        if retained_runs and not terminal:
+            raise ValueError("retained Host uses require terminal child recovery")
         self._check_pid()
         with self._lock:
             if not self._records:
@@ -224,7 +226,7 @@ class ParentHostMappings:
             errors = []
             for record in list(self._records.values()):
                 try:
-                    self._close_record(record, terminal=terminal)
+                    self._close_record(record, terminal=terminal, retained_runs=retained_runs)
                 except BaseException as error:  # noqa: BLE001
                     errors.append(error)
             if errors:

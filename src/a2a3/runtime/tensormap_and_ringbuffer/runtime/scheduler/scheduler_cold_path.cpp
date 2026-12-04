@@ -801,12 +801,26 @@ int32_t SchedulerContext::retire_claimed_cores(Runtime *runtime, const int32_t *
     // metadata before a unique retirement claimant can enter this helper.
     const uint64_t deadline = platform_aicore_exit_deadline();
     const int32_t rc = platform_retire_aicore_group(targets, count, deadline, released);
+    const void *reports[PLATFORM_MAX_CORES];
+    size_t report_count = 0;
     for (size_t i = 0; i < count; ++i) {
         if (!released[i]) continue;
         Handshake *report = &runtime->get_workers()[claimed_ids[i]];
         aicore_invalidate_retired_report(report);
-        cache_flush_range(report, sizeof(*report));
-        __atomic_fetch_or(&retirement_state_[claimed_ids[i]], RETIREMENT_RELEASED, __ATOMIC_RELEASE);
+        reports[report_count++] = report;
+    }
+    if (report_count != 0) {
+        // The cancellation drain relies on RELEASED only after cache writeback completes.
+        cache_flush_ranges(reports, report_count, sizeof(Handshake));
+
+        // Only the claimant sets RELEASED, with both claim bits already set.
+        // If a non-claimant can set another state bit, use fetch_or to preserve it.
+        constexpr uint8_t kReleasedState = RETIREMENT_READY | RETIREMENT_REQUESTED | RETIREMENT_RELEASED;
+        static_assert(kReleasedState == RETIREMENT_STATE_MASK, "Revisit the retirement release store for new bits");
+        for (size_t i = 0; i < count; ++i) {
+            if (!released[i]) continue;
+            __atomic_store_n(&retirement_state_[claimed_ids[i]], kReleasedState, __ATOMIC_RELEASE);
+        }
     }
     wmb();
     if (rc != 0) {
@@ -948,19 +962,19 @@ void SchedulerContext::drain_cancelled_run(uint64_t deadline, KernelErrorCleanup
             // FIN/exit stopped this slab's writer. Preserve scheduler-owned
             // suffix compaction: slab storage is already coherent on AICPU.
             const uint32_t count = slab.count;
+            const int32_t slab_error = kernel_validation::code(slab.error_code);
             const TaskId task = payload_per_core_[core][buffer].local_context.async_ctx.task_token;
             if (count > MAX_COMPLETIONS_PER_TASK || (count != 0 && !task.is_valid()) ||
-                (slab.error_code != 0 && !is_kernel_error(slab.error_code) &&
-                 !is_async_tracking_error(slab.error_code))) {
-                result.async_error = slab.error_code != 0 && !is_kernel_error(slab.error_code) ?
-                                         slab.error_code :
+                (slab_error != 0 && !is_kernel_error(slab_error) && !is_async_tracking_error(slab_error))) {
+                result.async_error = slab_error != 0 && !is_kernel_error(slab_error) ?
+                                         slab_error :
                                          SIMPLER_ERROR_ASYNC_REGISTRATION_FAILED;
                 result.source = 4;
                 result.core = core;
                 result.task_token = TaskId::to_uint64(task);
                 return;
             }
-            if (is_async_tracking_error(slab.error_code) && result.async_error == 0) {
+            if (is_async_tracking_error(slab_error) && result.async_error == 0) {
                 // The recorded prefix is still drainable. A failed registration
                 // or malformed SDK event may have omitted other identities, so
                 // retaining their owners remains mandatory after this prefix.

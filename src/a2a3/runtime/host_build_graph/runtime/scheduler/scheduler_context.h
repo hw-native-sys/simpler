@@ -167,12 +167,11 @@ public:
     // there is no orchestrator lifecycle to hook here: the event is the attach.
     void on_graph_attached(RuntimeContext *rt, int32_t thread_idx, int32_t total_tasks);
 
-    // Seed the ready queues + wake lists for the whole graph at boot. Called by
-    // every AICPU thread on a disjoint slice of the submitted-task range, after
-    // on_graph_attached and before runtime_init_ready_ (the caller barriers
-    // all threads between the two). Concurrency-safe: push_ready_routed and
-    // register_wake are the same lock-free primitives used during the run.
-    void classify_partition(int32_t thread_idx, int32_t nthreads, const GraphImageView &image);
+    // Each P/S owns a stride of outer tasks. Graph body intake is assigned
+    // across S alone, independently of M's Host-order publication cursor.
+    int32_t intake_tasks(int32_t thread_idx);
+
+    void classify_task(int32_t id, int32_t thread_idx);
 
     // Bind the RuntimeContext scheduler pointer.
     void bind_runtime(RuntimeContext *rt);
@@ -239,6 +238,16 @@ private:
 #endif
 
     // --- Task-execution tracking ---
+    struct TaskIntake {
+        int32_t next_host_task{0};
+        int32_t next_graph_task{0};
+    };
+    TaskIntake intake_[MAX_AICPU_THREADS];
+    bool has_pending_intake(int32_t thread_idx) const {
+        return intake_[thread_idx].next_host_task < total_tasks_ ||
+               (thread_plan_.has_graphs && thread_idx < thread_plan_.scheduler_count() &&
+                intake_[thread_idx].next_graph_task < total_tasks_);
+    }
     std::atomic<int32_t> completed_tasks_{0};
     int32_t total_tasks_{0};
     std::atomic<bool> completed_{false};

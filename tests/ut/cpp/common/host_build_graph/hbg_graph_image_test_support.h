@@ -342,7 +342,8 @@ public:
     }
 
     GraphExecution *initialize_execution(
-        const TestDefinitionObject &definition_object, uint64_t boundary_address, uint64_t boundary_scalar
+        const TestDefinitionObject &definition_object, uint64_t boundary_address, uint64_t boundary_scalar,
+        bool shell_only = false
     ) {
         const Graph *definition = definition_object.definition();
         if (static_cast<size_t>(definition->boundary_tensor_count) > TENSOR_SLOTS ||
@@ -364,7 +365,8 @@ public:
         storage_entry_.slot.graph_context = nullptr;
         storage_entry_.slot.to_descriptor().graph_definition_offset = TestDefinitionObject::image_offset();
         image_ = definition_object.view();
-        return graph_execution_localize(storage_entry_.slot, image_, argument_storage_);
+        return shell_only ? graph_execution_initialize_shell(storage_entry_.slot, image_, argument_storage_) :
+                            graph_execution_localize(storage_entry_.slot, image_, argument_storage_);
     }
 
     // The view the last initialize_execution built, so a case materializes

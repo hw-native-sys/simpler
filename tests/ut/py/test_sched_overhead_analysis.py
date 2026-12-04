@@ -623,3 +623,22 @@ def test_dag_stats_reach_a_thread_whose_stream_was_not_the_first_recorded(tmp_pa
     assert set(threads) == {1}, f"the recorded stream is thread 1, not a renumbered 0: {sorted(threads)}"
     assert threads[1]["fanout_edges"] == 1, "the edge was charged to a thread index that does not exist"
     assert threads[1]["fanin_edges"] == 1
+
+
+def test_materializer_shell_work_starts_its_own_execution_budget():
+    data = {
+        "runtime": "host_build_graph",
+        "scheduler_records": [
+            [
+                {"phase": "graph_shell_init", "start_time_us": 100, "end_time_us": 102, "loop_iter": 0},
+                {"phase": "graph_topology_init", "start_time_us": 102, "end_time_us": 105, "loop_iter": 0},
+                {"phase": "graph_prepare", "start_time_us": 105, "end_time_us": 108, "loop_iter": 1},
+            ]
+        ],
+    }
+    thread = parse_scheduler_from_json_phases(data)[0]
+    assert thread["idle_us"] == 0
+    assert thread["graph_shell_init_us"] == 2
+    assert thread["graph_topology_init_us"] == 3
+    assert thread["total_us"] == 8
+    assert _summarize_scheduler_loops({0: thread})["scheduler"]["avg_loop_us"] == 8

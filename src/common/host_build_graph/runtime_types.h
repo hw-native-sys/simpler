@@ -146,8 +146,6 @@ inline constexpr uint64_t GRAPH_RECORD_BASE = PACKED_OUTPUT_ALIGN;
 // Per-queue arena reservation ceiling. Bind configures each queue to the next
 // power of two covering the tasks that can reach it and rejects a larger graph.
 inline constexpr uint64_t READY_QUEUE_CAPACITY_LIMIT = 32768;
-// Graph preparation keeps one extra rounded population of recycling headroom.
-inline constexpr uint64_t GRAPH_PREPARE_QUEUE_CAPACITY_LIMIT = 2 * READY_QUEUE_CAPACITY_LIMIT;
 
 // Cross-thread early-dispatch work queue (power of two)
 #define CHIP_EARLY_DISPATCH_QUEUE_SIZE 64
@@ -627,7 +625,7 @@ struct alignas(64) ChipTaskSlotState {
     // decided by task_kind rather than by anything stored here:
     //
     //   nullptr                        an ordinary task, in no Graph — and the
-    //                                  outer Graph task too until localize
+    //                                  outer Graph task too until shell initialization
     //                                  installs its execution, because the
     //                                  Definition itself is named by the
     //                                  descriptor's graph_definition_offset
@@ -640,9 +638,10 @@ struct alignas(64) ChipTaskSlotState {
     // So every reader must test task_kind before casting, and complete_task
     // routes on exactly that pair: a null context or a GRAPH kind takes the
     // ordinary global fanout, anything else is counted against its Graph. A
-    // localize that fails leaves this nullptr (scheduler_cold_path.cpp), so the
+    // shell initialization that fails leaves this nullptr, so the
     // outer task cannot be mistaken for a sub-task.
-    void *graph_context{nullptr};
+    // M publishes the shell while completion may already be releasing its fanin.
+    std::atomic<void *> graph_context{nullptr};
 
     // Graph-only scheduling metadata, paired with graph_context above. Readiness
     // uses the shared intrusive wake-list fields; this local id identifies the task
@@ -714,8 +713,11 @@ struct alignas(64) ChipTaskSlotState {
     uint8_t ed_flags{0};
 
     ChipTaskState initial_task_state{CHIP_TASK_PENDING};  // Host-established state, immutable during execution
+    // Preserves external readiness until M publishes the shell. The two RMWs
+    // hand off through this latch so either P sees the shell or M sees readiness.
+    std::atomic<bool> graph_ready_latch{false};
     // Keeps the record at one cache line.
-    uint8_t reserved[2];
+    uint8_t reserved[1];
 
     int32_t claim_block_range(int32_t block_limit, int32_t max_count, int32_t &start) {
         int16_t current = next_block_idx.load(std::memory_order_relaxed);
@@ -755,7 +757,8 @@ struct alignas(64) ChipTaskSlotState {
         completed_subtasks.store(0, std::memory_order_relaxed);
         next_block_idx.store(0, std::memory_order_relaxed);
         sub_task_local_id = -1;
-        graph_context = nullptr;
+        graph_context.store(nullptr, std::memory_order_relaxed);
+        graph_ready_latch.store(false, std::memory_order_relaxed);
         ed_publish_scan_cursor = 0;
         wake_scan_cursor = 0xFFFF;
         ed_publish_list_head.store(nullptr, std::memory_order_relaxed);

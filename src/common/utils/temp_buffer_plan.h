@@ -16,6 +16,11 @@
 #include "task_args.h"
 #include "utils/retained_temp_bump.h"
 
+inline size_t packed_tensor_staging_bytes(const ChipTensor &tensor) {
+    if (tensor.transfer != TensorTransfer::H2D) return 0;
+    return RetainedTempBump::align_up(static_cast<size_t>(tensor.nbytes()));
+}
+
 /**
  * How many bytes of retained temporary buffer one run's device arguments need.
  *
@@ -43,11 +48,7 @@
 inline size_t packed_temp_bytes(const ChipStorageTaskArgs *orch_args) {
     size_t required = 0;
     for (int i = 0; i < orch_args->tensor_count(); i++) {
-        ChipTensor t = orch_args->tensor(i);
-        if (t.transfer != TensorTransfer::H2D || t.nbytes() == 0) {
-            continue;
-        }
-        required += RetainedTempBump::align_up(static_cast<size_t>(t.nbytes()));
+        required += packed_tensor_staging_bytes(orch_args->tensor(i));
     }
     return required;
 }

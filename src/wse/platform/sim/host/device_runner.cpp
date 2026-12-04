@@ -129,6 +129,10 @@ extern "C" __attribute__((visibility("default"), noinline)) void wse_memory_wind
                  : "r"(owner), "r"(core), "r"(address), "r"(bytes), "r"(application_bytes), "r"(dma_bytes)
                  : "memory");
 }
+extern "C" __attribute__((visibility("default"), noinline)) void
+wse_memory_gm_window(uint64_t owner, uint32_t domain, uint64_t base, uint64_t bytes, uint64_t file_offset) {
+    asm volatile("" : : "r"(owner), "r"(domain), "r"(base), "r"(bytes), "r"(file_offset) : "memory");
+}
 extern "C" __attribute__((visibility("default"), noinline)) void wse_memory_close(uint64_t owner) {
     asm volatile("" : : "r"(owner) : "memory");
 }
@@ -177,7 +181,11 @@ void DeviceRunner::initialize_fixed_memory() {
         for (int32_t core = wse::GLOBAL_MEMORY; core < static_cast<int32_t>(sram_.core_count()); ++core) {
             const auto window = sram_.window(core);
             if (window.bytes) caller_device_buffers_.record(reinterpret_cast<void *>(window.base), window.bytes);
-            if (window.bytes) wse_memory_window(owner, core, window.base, window.bytes, window.bytes, 0);
+            if (core >= 0 && window.bytes) wse_memory_window(owner, core, window.base, window.bytes, window.bytes, 0);
+        }
+        for (const auto &gm : sram_.global_memory_windows()) {
+            if (gm.window.bytes)
+                wse_memory_gm_window(owner, gm.domain_id, gm.window.base, gm.window.bytes, gm.file_offset);
         }
         if (sync.capacity)
             wse_memory_window(
@@ -266,7 +274,7 @@ int DeviceRunner::ensure_binaries_loaded() {
         unload_executor();
         return PTO_RUNTIME_ERR_INTERNAL;
     }
-    create_run_ = reinterpret_cast<decltype(create_run_)>(dlsym(aicore_so_handle_, "wse_create_run"));
+    create_run_ = reinterpret_cast<decltype(create_run_)>(dlsym(aicore_so_handle_, "wse_create_run_with_gm_windows"));
     destroy_run_ = reinterpret_cast<decltype(destroy_run_)>(dlsym(aicore_so_handle_, "wse_destroy_run"));
     execute_pe_ = reinterpret_cast<decltype(execute_pe_)>(dlsym(aicore_so_handle_, "wse_execute_pe"));
     run_events_ = reinterpret_cast<decltype(run_events_)>(dlsym(aicore_so_handle_, "wse_run_events"));
@@ -302,6 +310,7 @@ int DeviceRunner::prepare_execution(
     run->threads.reserve(prepared->num_aicore);
     const auto regions = sram_.regions();
     const auto allocations = sram_.allocations();
+    const auto global_windows = sram_.global_memory_windows();
     const auto sync = sram_.sync_region();
     const auto calendar = calendar_region(sync, sram_.core_count());
     wse::HostCalendarSyncLayout layout{calendar, run->words};
@@ -314,7 +323,7 @@ int DeviceRunner::prepare_execution(
     run->state = create_run_(
         descriptor, prepared->num_aicore / WSE_PE_PER_CORE, identity.run_epoch, regions.data(), regions.size(),
         allocations.data(), allocations.size(), &binding, config.enable_chip_swimlane, error, sizeof(error),
-        ports.data(), sram_.window(wse::GLOBAL_MEMORY)
+        ports.data(), global_windows.data(), global_windows.size()
     );
     if (!run->state) {
         if (config.output_prefix[0]) {
@@ -473,8 +482,15 @@ DrainOutcome DeviceRunner::drain_execution(ActiveExecution &active) {
         const auto sync = sram_.sync_region();
         const auto calendar = calendar_region(sync, sram_.core_count());
         memory << "],\"global_memory\":{\"base\":" << global.base << ",\"bytes\":" << global.bytes
-               << ",\"gm_domain_id\":" << sram_.global_memory_backing().domain_id
-               << "},\"sync_memory\":{\"base\":" << sync.base << ",\"bytes\":" << sync.capacity
+               << ",\"gm_domain_id\":" << sram_.global_memory_backing().domain_id << "},\"global_memory_windows\":[";
+        bool first_gm = true;
+        for (const auto &gm : sram_.global_memory_windows()) {
+            if (!gm.window.bytes) continue;
+            memory << (first_gm ? "" : ",") << "{\"gm_domain_id\":" << gm.domain_id << ",\"base\":" << gm.window.base
+                   << ",\"bytes\":" << gm.window.bytes << ",\"backing_offset\":" << gm.file_offset << "}";
+            first_gm = false;
+        }
+        memory << "],\"sync_memory\":{\"base\":" << sync.base << ",\"bytes\":" << sync.capacity
                << ",\"kernel_bytes\":" << sync.capacity - sync.reserve
                << ",\"calendar_offset\":" << sync.runtime_base - sync.base << ",\"calendar_bytes\":" << calendar.reserve
                << ",\"dma_offset\":" << calendar.capacity << ",\"dma_bytes_per_core\":" << DMA_WORD_BYTES

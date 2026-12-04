@@ -135,7 +135,7 @@ extern "C" int build_kernel_pipeline_contract_impl(const CallConfig *config, Pip
 
 extern "C" int concurrent_native_prepare_supported_impl(void) {
     // Each prepare assembles its own host image.
-    return 1;
+    return PTO_NATIVE_PREPARE_CONCURRENT;
 }
 
 extern "C" int
@@ -1527,7 +1527,7 @@ extern "C" int bind_callable_to_runtime_impl(
     uint64_t sm_size = SharedMemoryHandle::calculate_size(task_capacity);
 
     auto plan = std::make_shared<HostPreparePlan>();
-    plan->staging_bytes = required_temp_bytes == 0 ? 0 : required_temp_bytes + RetainedTempBump::kAlignment - 1;
+    plan->staging_bytes = RetainedTempBump::allocation_bytes(required_temp_bytes);
     size_t staging_capacity = 0;
     api->get_retained_temp_buffer(&plan->staging_backing, &staging_capacity);
     DeviceArena &host_arena = plan->host_arena;

@@ -156,12 +156,15 @@ struct RunState {
     // Explicit observation is a run-lifetime demand, including tasks not yet
     // dispatched when the waiter arrives. Publication reads it once per entry.
     std::atomic<bool> observation_requested{false};
+    std::atomic<bool> parent_cancel_requested{false};
+    std::mutex cancel_sweep_mu;
     mutable std::mutex completion_mu;
     std::condition_variable completion_cv;
     std::exception_ptr first_error;
     std::vector<TaskSlot> task_slots;
     bool submission_closed{false};
     bool submission_failed{false};
+    bool cancel_cleanup_failed{false};  // Protected by completion_mu. Resources remain owned until teardown.
     bool lease_released{false};
     // Protected by completion_mu. Physical ends release execution admission;
     // semantic active_tasks and IO references remain until normal delivery.
@@ -310,14 +313,23 @@ struct RemoteTensorSidecar {
     RemoteTensorDesc desc{};
 };
 
+struct DomainContextBinding {
+    std::array<uint8_t, 8> owner_instance_id{};
+    uint64_t domain_id{0};
+    uint64_t generation{0};
+    uint32_t domain_rank{0};
+    uint32_t scalar_index{0};
+};
+
 struct RemoteTaskArgsSidecar {
     std::vector<RemoteTensorSidecar> tensors;
     std::vector<uint8_t> inline_payload;
+    std::vector<DomainContextBinding> domain_contexts;
     // Local CHIP signature for Direct MPI staging. Dependency tags stay on TaskArgs.
     std::vector<ArgDirection> host_directions;
 
     bool empty() const {
-        if (!inline_payload.empty()) return false;
+        if (!inline_payload.empty() || !domain_contexts.empty()) return false;
         for (const auto &tensor : tensors) {
             if (tensor.present) return false;
         }
@@ -327,6 +339,7 @@ struct RemoteTaskArgsSidecar {
     void clear() {
         tensors.clear();
         inline_payload.clear();
+        domain_contexts.clear();
         host_directions.clear();
     }
 };

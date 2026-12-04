@@ -30,11 +30,12 @@ struct Window {
     uintptr_t owner, base, bytes;
     int32_t core;
     uintptr_t app_bytes, dma_bytes;
+    bool peer_gm{false};
 };
 enum class TileDetail { SEMANTIC, OPERANDS, TILE_ONLY };
 // Each map entry stores [begin, end); byte counts retain repeated accesses.
 struct Coverage {
-    int32_t core;
+    uintptr_t window_base;
     bool write;
     std::map<uintptr_t, uintptr_t> ranges;
     uint64_t measured{}, operands{};
@@ -58,11 +59,11 @@ struct Transfer {
     bool emitted{}, declared{};
     std::vector<Coverage> coverage;
 
-    Coverage &group(int32_t core, bool write) {
+    Coverage &group(uintptr_t base, bool write) {
         for (auto &g : coverage) {
-            if (g.core == core && g.write == write) return g;
+            if (g.window_base == base && g.write == write) return g;
         }
-        return coverage.emplace_back(Coverage{core, write, {}});
+        return coverage.emplace_back(Coverage{base, write, {}});
     }
 };
 struct Lane {
@@ -78,6 +79,7 @@ struct Session {
     std::string raw_path, capture_id, detail_name;
     bool remote_only, sync;
     TileDetail detail;
+    uint32_t home_domain{};
     uint64_t host_records{0}, pe_records{0}, tile_records{0}, sync_records{0}, dma_records{0};
 };
 Session *session;
@@ -133,6 +135,7 @@ void open_capture(void *wrap, void **) {
     session->output = dr_open_file(path.c_str(), DR_FILE_WRITE_REQUIRE_NEW | DR_FILE_CLOSE_ON_FORK);
     if (session->output == INVALID_FILE) fail("cannot exclusively create raw output");
     session->pid = pid;
+    session->home_domain = static_cast<uint32_t>(arg(wrap, 1));
     emit(
         "{\"kind\":\"capture\",\"version\":2,\"pid\":%d,\"device_id\":%d,\"gm_domain_id\":%d,"
         "\"backing_device\":%llu,\"backing_inode\":%llu,\"mode\":\"%s\",\"capture_id\":\"%s\",\"tile_detail\":\"%s\","
@@ -142,18 +145,8 @@ void open_capture(void *wrap, void **) {
         session->sync ? "true" : "false"
     );
 }
-void window(void *wrap, void **) {
-    Lock lock;
+void register_window(const Window &w) {
     if (session->output == INVALID_FILE || session->pid != dr_get_process_id()) fail("window outside capture");
-    const auto core = static_cast<int32_t>(arg(wrap, 1));
-    Window w{
-        arg(wrap, 0),
-        arg(wrap, 2),
-        arg(wrap, 3),
-        core,
-        core == -2 ? arg(wrap, 4) : arg(wrap, 3),
-        core == -2 ? arg(wrap, 5) : 0
-    };
     if (w.bytes > std::numeric_limits<uintptr_t>::max() - w.base) fail("memory window address overflow");
     if (w.app_bytes > w.bytes || w.dma_bytes > w.bytes - w.app_bytes) fail("invalid application window prefix");
     session->windows.push_back(w);
@@ -161,8 +154,22 @@ void window(void *wrap, void **) {
         "{\"kind\":\"window\",\"owner\":%llu,\"base\":%llu,\"bytes\":%llu,\"core_id\":%d", w.owner, w.base, w.bytes,
         w.core
     );
+}
+void window(void *wrap, void **) {
+    Lock lock;
+    const auto core = static_cast<int32_t>(arg(wrap, 1));
+    const auto bytes = arg(wrap, 3);
+    Window w{arg(wrap, 0), arg(wrap, 2), bytes, core, core == -2 ? arg(wrap, 4) : bytes, core == -2 ? arg(wrap, 5) : 0};
+    register_window(w);
     if (w.core == -2) emit(",\"app_bytes\":%llu", w.app_bytes);
     emit("}\n");
+}
+void gm_window(void *wrap, void **) {
+    Lock lock;
+    const auto domain = static_cast<uint32_t>(arg(wrap, 1));
+    const auto bytes = arg(wrap, 3);
+    register_window({arg(wrap, 0), arg(wrap, 2), bytes, -1, bytes, 0, domain != session->home_domain});
+    emit(",\"gm_domain_id\":%u,\"backing_offset\":%llu}\n", domain, arg(wrap, 4));
 }
 void close_window(void *wrap, void **) {
     Lock lock;
@@ -230,7 +237,8 @@ void leave(void *wrap, void *) {
     dr_thread_free(drwrap_get_drcontext(wrap), state, sizeof(Lane));
 }
 bool selected(const Window &w, const Lane &who) {
-    return w.core != -2 && (!session->remote_only || (w.core >= 0 && static_cast<uintptr_t>(w.core) != who.core));
+    return w.core != -2 &&
+           (!session->remote_only || w.peer_gm || (w.core >= 0 && static_cast<uintptr_t>(w.core) != who.core));
 }
 void emit_ranges(const std::map<uintptr_t, uintptr_t> &ranges) {
     bool first = true;
@@ -287,7 +295,7 @@ void tile_begin(void *wrap, void **) {
                 emit("]");
             }
             if (tile.declared) {
-                auto &g = tile.group(w.core, false);
+                auto &g = tile.group(w.base, false);
                 if (row_stride == row_bytes) g.include(address, rows * row_bytes);
                 else
                     for (uintptr_t r = 0; r < rows; ++r)
@@ -373,8 +381,9 @@ void module_load(void *, const module_data_t *module, bool) {
     };
     for (auto probe :
          {Probe{"wse_memory_open", open_capture, nullptr}, Probe{"wse_memory_window", window, nullptr},
-          Probe{"wse_memory_close", close_window, nullptr}, Probe{"wse_memory_copy", copy, nullptr},
-          Probe{"wse_memory_dma", dma_complete, nullptr}, Probe{"wse_invoke_pe_kernel", enter, leave}}) {
+          Probe{"wse_memory_gm_window", gm_window, nullptr}, Probe{"wse_memory_close", close_window, nullptr},
+          Probe{"wse_memory_copy", copy, nullptr}, Probe{"wse_memory_dma", dma_complete, nullptr},
+          Probe{"wse_invoke_pe_kernel", enter, leave}}) {
         auto *pc = reinterpret_cast<app_pc>(dr_get_proc_address(module->handle, probe.symbol));
         const bool required = probe.pre == enter ? has_executor : has_host;
         if (!pc && required) fail(probe.symbol);
@@ -404,7 +413,7 @@ void record(
             }
             if (sync && !session->sync) return;
             if (!sync && session->detail == TileDetail::TILE_ONLY && (!who.tile.opcode || who.tile.declared)) return;
-            if (!sync && session->remote_only && (w.core < 0 || static_cast<uintptr_t>(w.core) == who.core)) return;
+            if (!sync && !selected(w, who)) return;
             if (sync || (word && word->op != WordOp::LOAD && word->op != WordOp::STORE)) {
                 if (!word || word->op == WordOp::NONE) fail("unsupported synchronization word instruction", pc);
                 if (sync && ((bytes != 1 && bytes != 2 && bytes != 4 && bytes != 8) || address % bytes))
@@ -426,7 +435,7 @@ void record(
                     emit_pto_begin(who);
                     emit("}\n");
                 }
-                auto &g = tile.group(w.core, write);
+                auto &g = tile.group(w.base, write);
                 g.include(address, bytes);
                 g.measured += bytes;
                 ++g.operands;
