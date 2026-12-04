@@ -153,6 +153,7 @@ bool MpiDirectTransportHub::enqueue(
         }
     }
     throw_if_route_terminal_locked(route_it->second);
+    if (tag == MpiDirectTag::HEALTH && !route_it->second.accepts_cancel) return true;
     MpiDirectOutboundFrame outbound;
     outbound.ticket = next_ticket_++;
     outbound.target_rank = route_it->second.mpi_rank;
@@ -292,6 +293,7 @@ void MpiDirectTransportHub::expect_hello_ready(int32_t worker_id, double timeout
         ((hello.feature_flags & remote_l3::HELLO_FEATURE_REMOTE_CHIP) != 0) != remote_chip) {
         raise_locked("HELLO READY does not match manifest route");
     }
+    route.accepts_cancel = (hello.feature_flags & remote_l3::FEATURE_TASK_CANCEL) != 0;
 }
 
 size_t MpiDirectTransportHub::pending_frame_bytes() const {
@@ -368,6 +370,11 @@ std::vector<uint8_t> MpiDirectTransport::wait_for_reply(remote_l3::FrameType fra
     return *hub_->receive(worker_id_, frame_type, sequence, runtime_timeout_s_);
 }
 
+void MpiDirectTransport::request_task_cancel(const remote_l3::FrameHeader &header) {
+    auto frame = remote_l3::encode_frame(header, {});
+    if (!hub_->enqueue(worker_id_, MpiDirectTag::HEALTH, frame, 0.0)) deferred_cancel_ = std::move(frame);
+}
+
 void MpiDirectTransport::submit_progress_frame(const std::vector<uint8_t> &frame) {
     submit_frame(frame);
     progress_deadline_ = deadline_from_now(runtime_timeout_s_);
@@ -411,8 +418,11 @@ bool MpiDirectTransport::poll_progress_reply(
         hub_->fail("MpiDirectTransport: progress command timed out");
         throw std::runtime_error("MpiDirectTransport: progress command timed out");
     }
+    if (!deferred_cancel_.empty() && hub_->enqueue(worker_id_, MpiDirectTag::HEALTH, deferred_cancel_, 0.0))
+        deferred_cancel_.clear();
     auto result = hub_->receive(worker_id_, frame_type, sequence, 0.0);
     if (!result.has_value()) return false;
+    deferred_cancel_.clear();
     progress_active_.store(false, std::memory_order_release);
     reply = std::move(*result);
     return true;

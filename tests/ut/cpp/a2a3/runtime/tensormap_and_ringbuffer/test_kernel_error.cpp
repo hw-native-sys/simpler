@@ -100,6 +100,19 @@ TEST(KernelError, MissingContextAndInvalidCodeDoNotWrite) {
     EXPECT_EQ(slab.error_code, 0);
 }
 
+TEST(KernelError, MissingArgumentIndexKeepsTheCodeAndFirstError) {
+    DeferredCompletionSlab slab{};
+    auto context = AsyncCtx::make(TaskId::make(0, 1), &slab);
+    const KernelErrorDetail unknown{129280, 0, 129280, -1};
+    AsyncCtx missing{};
+    EXPECT_FALSE(report_kernel_error(missing, KernelErrorCode::INDEX_OUT_OF_RANGE, unknown));
+    EXPECT_FALSE(report_kernel_error(context, static_cast<KernelErrorCode>(0), unknown));
+    ASSERT_TRUE(report_kernel_error(context, KernelErrorCode::INDEX_OUT_OF_RANGE, unknown));
+    EXPECT_FALSE(report_kernel_error(context, KernelErrorCode::INVALID_OUTPUT, {7, 0, 1, 0}));
+    EXPECT_EQ(slab.error_code, 106);
+    EXPECT_EQ(slab.kernel_error_detail.value, 0);
+}
+
 TEST(KernelError, FailedBlockDoesNotCompleteOrReleaseConsumers) {
     auto context = std::make_unique<SchedulerContext>();
     auto scheduler = std::make_unique<SchedulerState>();
@@ -153,7 +166,9 @@ TEST(KernelError, ConcurrentBlocksPreserveFirstCode) {
         threads.emplace_back([&, i] {
             DeferredCompletionSlab slab{};
             auto ctx = AsyncCtx::make(task.task_id, &slab);
-            ASSERT_TRUE(report_kernel_error(ctx, static_cast<KernelErrorCode>(105 + i % 3)));
+            ASSERT_TRUE(
+                report_kernel_error(ctx, static_cast<KernelErrorCode>(105 + i % 3), {129280 + i, 0, 129280, i})
+            );
             SchedulerContextTestPeer::finish(*context, producer, i, i, slab);
         });
     }
@@ -161,6 +176,13 @@ TEST(KernelError, ConcurrentBlocksPreserveFirstCode) {
         thread.join();
     EXPECT_TRUE(is_kernel_error(header->sched_error_code.load()));
     EXPECT_TRUE(is_kernel_error(header->orch_error_code.load()));
+    const auto &failure = header->kernel_failure;
+    ASSERT_GE(failure.block, 0);
+    ASSERT_LT(failure.block, 8);
+    EXPECT_EQ(failure.code, header->orch_error_code.load());
+    EXPECT_EQ(failure.code, 105 + failure.block % 3);
+    EXPECT_EQ(failure.arg_index, failure.block);
+    EXPECT_EQ(failure.value, 129280 + failure.block);
     EXPECT_EQ(
         runtime_status_from_error_codes(header->orch_error_code.load(), header->sched_error_code.load()),
         -header->orch_error_code.load()

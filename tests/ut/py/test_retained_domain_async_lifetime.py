@@ -213,7 +213,7 @@ def test_shared_window_waits_for_failed_runs_ccu_stop(retained_state, monkeypatc
     )
     monkeypatch.setattr(worker, "_chip_shms", [Mock(buf=bytearray(worker_mod.MAILBOX_FRAME_SIZE)) for _ in range(2)])
     monkeypatch.setattr(worker, "_release_domain_now", Worker._release_domain_now.__get__(worker))
-    worker._orch = SimpleNamespace(_release_run=lambda _: None)
+    worker._orch = SimpleNamespace(_release_run=lambda _: None, _run_cancel_cleanup_failed=lambda _: False)
     first, second = worker_mod._RunResources(), worker_mod._RunResources()
     for resources in (first, second):
         worker._building_run_resources = resources
