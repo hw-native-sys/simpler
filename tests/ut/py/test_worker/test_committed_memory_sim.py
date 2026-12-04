@@ -105,7 +105,12 @@ class TestCommittedDeviceMemory:
         _sim_binaries(platform)
         with (
             Worker(
-                level=3, device_ids=[3, 1], num_sub_workers=0, platform=platform, runtime="tensormap_and_ringbuffer"
+                level=3,
+                l2_transport="mailbox",
+                device_ids=[3, 1],
+                num_sub_workers=0,
+                platform=platform,
+                runtime="tensormap_and_ringbuffer",
             ) as worker,
             _make_l2_worker(platform) as other,
         ):

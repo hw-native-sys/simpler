@@ -218,9 +218,9 @@ void Worker::add_remote_l3_mpi(
         throw std::invalid_argument("MPI executor must be an L2 or L3 worker");
     }
     const auto kind = remote_worker_level == 2 ? WorkerEndpointKind::REMOTE_L2 : WorkerEndpointKind::REMOTE_L3;
-    auto transport = std::make_unique<MpiDirectTransport>(
-        hub, worker_id, attach_timeout_s, runtime_timeout_s, remote_worker_level == 2
-    );
+    const bool deferred_progress = remote_worker_level == 2 || transport_progress_ != nullptr;
+    auto transport =
+        std::make_unique<MpiDirectTransport>(hub, worker_id, attach_timeout_s, runtime_timeout_s, deferred_progress);
     transport->expect_hello_ready(remote_worker_level == 2);
     manager_.add_next_level_endpoint(
         std::make_unique<RemoteL3Endpoint>(worker_id, session_id, transport_name, std::move(transport), kind)

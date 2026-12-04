@@ -57,6 +57,7 @@ def _make_worker(nranks: int):
     _ = bins
     return Worker(
         level=3,
+        l2_transport="mailbox",
         platform="a2a3sim",
         runtime="tensormap_and_ringbuffer",
         device_ids=list(range(nranks)),

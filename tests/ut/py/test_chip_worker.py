@@ -22,6 +22,7 @@ import threading
 import time
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 from _task_interface import CallConfig, RuntimeEnv, _ChipWorker  # pyright: ignore[reportMissingImports]
@@ -769,6 +770,7 @@ def semantic_terminal_owner(monkeypatch, kernel_symbol_runtime, request):
     depth = request.param
     worker = Worker(
         level=3,
+        l2_transport="mailbox",
         device_ids=[0],
         num_sub_workers=0,
         platform="a2a3sim",
@@ -825,6 +827,7 @@ def l3_progress_owner(monkeypatch, kernel_symbol_runtime, request):
     pipeline_depth, launch_depth = depths if isinstance(depths, tuple) else (2, depths)
     worker = Worker(
         level=3,
+        l2_transport="mailbox",
         device_ids=[0],
         num_sub_workers=0,
         platform="a2a3sim",
@@ -2125,12 +2128,13 @@ class TestPublicWorkerBorrowed:
             sdma_warmup_path=Path("/unread/sdma_warmup_kernel.o"),
         )
         monkeypatch.setattr(runtime_builder, "RuntimeBuilder", lambda *_: SimpleNamespace(get_binaries=lambda _: bins))
+        workspace_options: dict[str, Any] = {"workspace_budget_bytes": budget} if budget else {}
         worker = Worker(
             level=2,
             device_id=0,
             platform="a2a3",
             runtime="tensormap_and_ringbuffer",
-            **({"workspace_budget_bytes": budget} if budget else {}),
+            **workspace_options,
         )
         try:
             target = ChipCallable.build(

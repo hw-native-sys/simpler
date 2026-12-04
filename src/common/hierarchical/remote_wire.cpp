@@ -150,6 +150,8 @@ bool valid_control_name(uint32_t v) {
     case ControlName::ALLOC_DOMAIN:
     case ControlName::RELEASE_DOMAIN:
     case ControlName::UNMAP_DOMAIN:
+    case ControlName::DEVICE_MEMORY_INFO:
+    case ControlName::FLUSH_DIAGNOSTICS:
     case ControlName::COPY_TO_DOMAIN:
     case ControlName::COPY_FROM_DOMAIN:
         return true;

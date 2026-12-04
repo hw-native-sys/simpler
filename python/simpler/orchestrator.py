@@ -406,6 +406,7 @@ class Orchestrator:
                 remote_sidecar = worker._prepare_buffer_references(c_args, remote_sidecar, cpp_worker_id)
             if remote_chip:
                 assert worker is not None and remote_sidecar is not None
+                c_args = worker._bind_mpi_host_buffers(c_args)
                 chip = worker._resolve_handle(callable_handle, expected_namespace="LOCAL_CHIP").target
                 remote_sidecar = _with_mpi_host_directions(c_args, remote_sidecar, chip)
             final_worker_ids = _remote_data_eligible_worker_ids(remote_sidecar, eligible_worker_ids)
@@ -565,6 +566,7 @@ class Orchestrator:
                     chip = worker._resolve_handle(callable_handle, expected_namespace="LOCAL_CHIP").target
                     for index, remote_chip in enumerate(remote_chips):
                         if remote_chip:
+                            c_args_list[index] = worker._bind_mpi_host_buffers(c_args_list[index])
                             remote_sidecars[index] = _with_mpi_host_directions(
                                 c_args_list[index], remote_sidecars[index], chip
                             )

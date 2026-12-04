@@ -180,7 +180,9 @@ def test_the_two_callables_are_distinguishable():
 def test_dispatch_runs_the_named_callable(st_platform, st_device_ids, isolation_callables, sequence):
     """One worker serves several callables, including a callable dispatched again later."""
     device = int(st_device_ids[0])
-    worker = Worker(level=3, device_ids=[device], num_sub_workers=0, platform=st_platform, runtime=_RUNTIME)
+    worker = Worker(
+        l2_transport="mailbox", level=3, device_ids=[device], num_sub_workers=0, platform=st_platform, runtime=_RUNTIME
+    )
     # Guard from construction, not from init(): a register() or init() that raises
     # still owes teardown. init() "raises after a bounded rollback that reaps the
     # children it forked best-effort" and leaves the worker FAILED ("close this
@@ -224,7 +226,12 @@ def test_dispatch_runs_the_named_callable_fresh_worker_each(st_platform, st_devi
     sequence = ["X", "Y", "X"]
     for i, kind in enumerate(sequence):
         worker = Worker(
-            level=3, device_ids=[int(st_device_ids[0])], num_sub_workers=0, platform=st_platform, runtime=_RUNTIME
+            l2_transport="mailbox",
+            level=3,
+            device_ids=[int(st_device_ids[0])],
+            num_sub_workers=0,
+            platform=st_platform,
+            runtime=_RUNTIME,
         )
         a, b = _INPUTS[i % len(_INPUTS)]
         argset = _make_args(a, b)

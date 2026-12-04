@@ -139,6 +139,7 @@ from .buffer import (
     ImportRegistry,
     LocalEndpointBufferIdentityAllocator,
     _DeviceBufferSource,
+    _shm_base_addr,
     _wrap_heap_allocation,
     buffer_reference,
     capabilities_for_adapter,
@@ -261,6 +262,8 @@ from .global_comm_domain import (
     LOCAL_PREPARE_REPLY,
     LOCAL_PREPARE_REQUEST,
     LOCAL_RELEASE_REQUEST,
+    NESTED_GLOBAL_DOMAIN_CONTEXT,
+    NESTED_GLOBAL_DOMAIN_ID,
     GlobalCommInitCommand,
     GlobalDomainAttachment,
     GlobalDomainBuffer,
@@ -6343,8 +6346,9 @@ class Worker:
     """Unified worker for all hierarchy levels.
 
     level=2: wraps the C++ ChipWorker (one NPU device).
-    level=3: wraps the C++ Worker composite with ChipWorker×N + SubWorker×M,
-             auto-created in init() from device_ids and num_sub_workers.
+    level=3: starts L2 workers in init() from device_ids and optional device_ips.
+             Standalone A3 tensor-ring workers without Python subworkers default
+             to Direct MPI. Other configurations can use local mailbox children.
     level=4+: wraps the C++ Worker composite with Worker(level-1)×N as
               NEXT_LEVEL children + SubWorker×M. Children are added via
               add_worker() before init().
@@ -6353,11 +6357,22 @@ class Worker:
     def __init__(  # noqa: PLR0915 -- one constructor installs this Worker's level, registries, and owner state
         self,
         level: int,
+        *,
+        device_ips: Sequence[str | None] | None = None,
         **config,
     ) -> None:
         controller_host = config.pop("controller_host", None)
-        remote_devices = config.pop("remote_devices", None)
+        if "remote_devices" in config:
+            raise TypeError("Worker.remote_devices was removed; use device_ids and device_ips")
+        l2_transport = config.pop("l2_transport", None)
+        if l2_transport not in (None, "mailbox"):
+            raise ValueError("l2_transport must be 'mailbox' when overriding the L3 default")
         mpi_python_executable = config.pop("mpi_python_executable", None)
+        explicit_mpi = any(option is not None for option in (controller_host, device_ips, mpi_python_executable))
+        if level != 3 and (explicit_mpi or l2_transport is not None):
+            raise ValueError("L2 placement and transport options require an L3 Worker")
+        if explicit_mpi and l2_transport == "mailbox":
+            raise ValueError("L3 MPI placement options cannot be used with l2_transport='mailbox'")
         self.level = level
         self._delegated_control_path = _format_worker_path(int(level))
         self._delegated_session_fatal: BaseException | None = None
@@ -6677,27 +6692,49 @@ class Worker:
         self._host_group_mutex = threading.RLock()
         self._host_group_teardown_thread: int | None = None
         self._owned_mpi_launch: _WorkerMpiLaunch | None = None
-        if mpi_python_executable is not None and controller_host is None:
-            raise ValueError("mpi_python_executable requires a standalone L3 MPI deployment")
-        if controller_host is not None or remote_devices is not None:
-            if level != 3 or not isinstance(controller_host, str):
-                raise ValueError("controller_host and remote_devices require a standalone L3 Worker")
-            self._config.setdefault("startup_timeout_s", self._startup_timeout_s)
-            launch = _WorkerMpiLaunch(
-                self._config,
-                controller_host,
-                remote_devices if remote_devices is not None else {},
-                python_executable=mpi_python_executable,
+        self._use_default_l3_mpi = (
+            level == 3
+            and l2_transport is None
+            and bool(self._config.get("device_ids"))
+            and self._config.get("platform", "a2a3") in ("a2a3", "a2a3sim")
+            and self._config.get("runtime", "tensormap_and_ringbuffer") == "tensormap_and_ringbuffer"
+        )
+        if self._use_default_l3_mpi:
+            self._config.setdefault("platform", "a2a3")
+            self._config.setdefault("runtime", "tensormap_and_ringbuffer")
+        if explicit_mpi:
+            with self._hierarchical_start_cv:
+                self._configure_owned_mpi_locked(controller_host, device_ips, mpi_python_executable)
+
+    def _configure_owned_mpi_locked(
+        self,
+        controller_host: str | None = None,
+        device_ips: Sequence[str | None] | None = None,
+        python_executable: str | None = None,
+    ) -> None:
+        if self._pipeline_depth_request > _DEFAULT_PIPELINE_DEPTH_REQUEST:
+            raise ValueError(
+                f"Direct MPI supports pipeline_depth up to {_DEFAULT_PIPELINE_DEPTH_REQUEST}; "
+                f"got {self._pipeline_depth_request}"
             )
-            self._owned_mpi_launch = launch
-            self._global_cluster_id = launch.cluster_id
-            self._configure_mpi_direct(
+        config = self._config.copy()
+        config.setdefault("startup_timeout_s", self._startup_timeout_s)
+        launch = _WorkerMpiLaunch(config, controller_host, device_ips, python_executable=python_executable)
+        previous_config, self._config = self._config, config
+        try:
+            self._configure_mpi_direct_locked(
                 launch.topology,
                 launch.session_id,
                 launch.hub,
+                parent_rank=0,
                 start_progress=lambda: launch.start(self._startup_deadline),
                 job_failed=launch.failed,
             )
+        except BaseException:
+            self._config = previous_config
+            raise
+        self._owned_mpi_launch = launch
+        self._global_cluster_id = launch.cluster_id
 
     @property
     def _initialized(self) -> bool:
@@ -6838,32 +6875,46 @@ class Worker:
         job_failed: Callable[[], bool] | None = None,
     ) -> tuple[int, ...]:
         with self._hierarchical_start_cv:
-            if self._lifecycle is not _Lifecycle.NEW:
-                raise RuntimeError("Worker._configure_mpi_direct after init")
-            if self.level < 3:
-                raise TypeError("direct MPI children require a level >= 3 parent")
-            specs = topology.children_of(parent_rank)
-            if any(spec.level != self.level - 1 for spec in specs):
-                raise ValueError("direct MPI child level does not match the parent Worker")
-            if self.level == 3 and start_progress is None:
-                raise ValueError("a direct MPI L3 must configure its progress startup")
-            if self.level == 3 and self._config.get("device_ids"):
-                raise ValueError("a direct MPI L3 must launch all L2 devices as MPI executors")
-            if self.level >= 4:
-                self._check_mpi_controller_children()
-            first_id = max(self._next_level_worker_id_count, len(self._config.get("device_ids", ())))
-            expected_ids = tuple(range(first_id, first_id + len(specs)))
-            if self._mpi_direct_session is not None or tuple(spec.worker_id for spec in specs) != expected_ids:
-                raise ValueError("MPI direct worker ids must match dense NEXT_LEVEL allocation order")
-            for spec in specs:
-                MpiSessionView(self._delegated_control_path, session_id, 1, spec.rank, spec.worker_id, False)
-            self._next_level_worker_id_count = first_id
-            self._mpi_direct_worker_ids = [self._allocate_next_level_worker_id() for _ in specs]
-            self._mpi_direct_session = _MpiDirectSessionRuntime(
-                topology, session_id, hub, parent_rank, start_progress, job_failed
+            return self._configure_mpi_direct_locked(
+                topology, session_id, hub, parent_rank=parent_rank, start_progress=start_progress, job_failed=job_failed
             )
-            self._invalidate_endpoint_registry()
-            return tuple(self._mpi_direct_worker_ids)
+
+    def _configure_mpi_direct_locked(
+        self,
+        topology: MpiDirectTopology,
+        session_id: int,
+        hub: _MpiDirectTransportHub,
+        *,
+        parent_rank: int,
+        start_progress: Callable[[], Any] | None,
+        job_failed: Callable[[], bool] | None,
+    ) -> tuple[int, ...]:
+        if self._lifecycle is not _Lifecycle.NEW:
+            raise RuntimeError("Worker._configure_mpi_direct after init")
+        if self.level < 3:
+            raise TypeError("direct MPI children require a level >= 3 parent")
+        specs = topology.children_of(parent_rank)
+        if any(spec.level != self.level - 1 for spec in specs):
+            raise ValueError("direct MPI child level does not match the parent Worker")
+        if self.level == 3 and start_progress is None:
+            raise ValueError("a direct MPI L3 must configure its progress startup")
+        if self.level == 3 and self._config.get("device_ids"):
+            raise ValueError("a direct MPI L3 must launch all L2 devices as MPI executors")
+        if self.level >= 4:
+            self._check_mpi_controller_children()
+        first_id = max(self._next_level_worker_id_count, len(self._config.get("device_ids", ())))
+        expected_ids = tuple(range(first_id, first_id + len(specs)))
+        if self._mpi_direct_session is not None or tuple(spec.worker_id for spec in specs) != expected_ids:
+            raise ValueError("MPI direct worker ids must match dense NEXT_LEVEL allocation order")
+        for spec in specs:
+            MpiSessionView(self._delegated_control_path, session_id, 1, spec.rank, spec.worker_id, False)
+        self._next_level_worker_id_count = first_id
+        self._mpi_direct_worker_ids = [self._allocate_next_level_worker_id() for _ in specs]
+        self._mpi_direct_session = _MpiDirectSessionRuntime(
+            topology, session_id, hub, parent_rank, start_progress, job_failed
+        )
+        self._invalidate_endpoint_registry()
+        return tuple(self._mpi_direct_worker_ids)
 
     def _check_mpi_controller_children(self) -> None:
         if self._config.get("num_sub_workers", 0) or self._config.get("device_ids") or self._next_level_workers:
@@ -7111,13 +7162,15 @@ class Worker:
                 )
             )
         for spec in self._mpi_direct_worker_specs:
+            assert self._mpi_direct_session is not None
+            devices = self._mpi_direct_session.topology.device_members(spec)
             configs.append(
                 (
                     int(spec.worker_id),
-                    tuple(spec.device_ids),
+                    tuple(device for device, _, _ in devices),
                     spec.platform,
                     spec.comm_profile,
-                    tuple(spec.global_device_ranks),
+                    tuple(rank for _, _, rank in devices),
                     True,
                 )
             )
@@ -8695,9 +8748,11 @@ class Worker:
                 entries.append(_EndpointTopologyEntry(mpi_path, DEVICE_AICPU, mpi_node_identity, mpi_session=view))
                 continue
             entries.append(_EndpointTopologyEntry(mpi_path, HOST_CPU, mpi_node_identity, mpi_session=view))
-            self._append_device_endpoint_topology(
-                entries, mpi_path, spec.device_ids, mpi_node_identity, mpi_session=view
-            )
+            for index, (_, host, _) in enumerate(session.topology.device_members(spec)):
+                child_path = _format_worker_path(2, parent_path=mpi_path, index=index)
+                node_identity = _normalize_node_identity(host)
+                entries.append(_EndpointTopologyEntry(child_path, DEVICE_AICORE, node_identity, mpi_session=view))
+                entries.append(_EndpointTopologyEntry(child_path, DEVICE_AICPU, node_identity, mpi_session=view))
 
     def _append_device_endpoint_topology(
         self,
@@ -10073,8 +10128,6 @@ class Worker:
                 borrowed_context_generation, "borrowed_context_generation"
             )
         if prewarm_config is not None:
-            if self._owned_mpi_launch is not None:
-                raise ValueError("prewarm_config is not supported by a self-launched MPI Worker")
             prewarm_config.validate()
         if self._owned_mpi_launch is not None and self._topology_parent is not None:
             raise ValueError("a self-launched MPI Worker must be a standalone L3")
@@ -10097,6 +10150,11 @@ class Worker:
                 raise RuntimeError("Worker is closed; create a new Worker")
             if self._topology_parent is not None and _startup_deadline is None:
                 raise RuntimeError("Worker.init(): a Worker attached as a child is initialized by its parent")
+            if self._use_default_l3_mpi and self._mpi_direct_session is None and _startup_deadline is None:
+                self._configure_owned_mpi_locked()
+            if self._owned_mpi_launch is not None:
+                self._owned_mpi_launch.check_startup_capabilities()
+                self._owned_mpi_launch.set_prewarm_config(prewarm_config)
             # Reject an initial callable that can never run before any startup
             # resource is spent: a childless worker that accepted a callable
             # would otherwise come up READY yet inert. Held under the lifecycle
@@ -10400,7 +10458,7 @@ class Worker:
             self._next_level_shms.append(shm)
 
         self._exec_chip = self._uses_exec_chip()
-        if not self._exec_chip:
+        if not self._exec_chip and not (self._owned_mpi_launch is not None and n_sub):
             self._worker = _Worker(self.level) if heap_ring_size is None else _Worker(self.level, int(heap_ring_size))
             return
 
@@ -10538,7 +10596,9 @@ class Worker:
         # The default request, not the ceiling: a route with no local chip child never reaches a
         # grant, so this value is what its orchestrator is configured with. Raising the layout
         # ceiling must not hand such a route a capacity no child ever granted.
-        direct_chip_pipeline_depth = _DEFAULT_PIPELINE_DEPTH_REQUEST
+        direct_chip_pipeline_depth = (
+            self._pipeline_depth_request if self._owned_mpi_launch is not None else _DEFAULT_PIPELINE_DEPTH_REQUEST
+        )
         # Resolved here, before any fork: an explicit request this configuration cannot serve is
         # refused while nothing has been committed, rather than inside a child that has already
         # begun building pools.
@@ -10588,8 +10648,14 @@ class Worker:
         self._startup_ready_pids = set()
         self._startup_group_leader_pids = set()
 
-        # Fork SubWorker processes (MUST be before any C++ threads)
+        # An application may already have MPI and Scheduler threads from
+        # another Worker. Owned MPI Workers start their CPU children by exec.
         for i in range(n_sub):
+            if self._owned_mpi_launch is not None:
+                from .chip_process import launch_subworker  # noqa: PLC0415
+
+                launch_subworker(self, i, identity_snapshot, deadline)
+                continue
             pid = os.fork()
             if pid == 0:
                 buf = self._sub_shms[i].buf
@@ -12930,13 +12996,99 @@ class Worker:
         members = tuple(member for member in command.members if member.node_worker_id == node_worker_id)
         if not members:
             raise ValueError(f"Global CommDomain has no members on node worker {node_worker_id}")
-        local_count = 1 if self.level == 2 else len(self._config.get("device_ids", []))
+        local_count = (
+            1 if self.level == 2 else len(self._config.get("device_ids", ())) + len(self._mpi_direct_worker_specs)
+        )
         for member in members:
             if member.local_worker_id < 0 or member.local_worker_id >= local_count:
                 raise ValueError(
                     f"Global CommDomain local worker {member.local_worker_id} is outside [0, {local_count})"
                 )
         return members
+
+    @staticmethod
+    def _nested_global_domain_command(command: GlobalDomainCommand, member: GlobalDomainMember) -> GlobalDomainCommand:
+        # Only the target leaf's own member is addressable in its control
+        # session. Keep the complete domain-rank order and Fabric descriptors.
+        workers = tuple(
+            replace(
+                peer,
+                node_worker_id=member.local_worker_id if peer == member else member.local_worker_id + 1,
+                local_worker_id=0 if peer == member else peer.domain_rank,
+            )
+            for peer in command.members
+        )
+        return replace(command, domain_id=command.domain_id | NESTED_GLOBAL_DOMAIN_ID, members=workers, attachments=())
+
+    def _nested_global_domain_control(self, command: GlobalDomainCommand, member: GlobalDomainMember) -> bytes:
+        from .remote_l3_protocol import ControlName  # noqa: PLC0415
+
+        projected = self._nested_global_domain_command(command, member)
+        worker_id = member.local_worker_id
+        if command.phase is GlobalDomainPhase.PREPARE_EXPORT:
+            specs = self._mpi_direct_worker_specs
+            init = GlobalCommInitCommand(
+                cluster_id=self._global_cluster_id,
+                topology_hash=hashlib.sha256(repr(projected.members).encode()).hexdigest(),
+                profile=command.profile,
+                node_rank=worker_id,
+                node_count=len(specs),
+                members=projected.members,
+            )
+            result = decode_comm_init_result(
+                self._global_domain_control(worker_id, ControlName.COMM_INIT, encode_comm_init(init))
+            )
+            if (
+                result.profile != command.profile
+                or result.max_ranks < len(command.members)
+                or result.descriptor_bytes != GLOBAL_DOMAIN_DESCRIPTOR_BYTES
+                or result.local_device_count != 1
+            ):
+                raise RuntimeError("nested L2 Global CommDomain capability mismatch")
+        return self._global_domain_control(worker_id, ControlName.ALLOC_DOMAIN, encode_domain_command(projected))
+
+    def _import_nested_domain_member(
+        self, command: GlobalDomainCommand, member: GlobalDomainMember
+    ) -> ChipDomainContext:
+        device_ctx, local_base, mapping_size = NESTED_GLOBAL_DOMAIN_CONTEXT.unpack(
+            self._nested_global_domain_control(command, member)
+        )
+        if not device_ctx or not local_base or mapping_size != command.descriptors[member.domain_rank].mapping_size:
+            raise RuntimeError("nested L2 Global CommDomain import reply is invalid")
+        return ChipDomainContext(
+            name=command.name,
+            domain_rank=member.domain_rank,
+            domain_size=len(command.members),
+            device_ctx=device_ctx,
+            local_window_base=local_base,
+            actual_window_size=mapping_size,
+            buffers={},
+        )
+
+    def _commit_nested_domain_member(
+        self, command: GlobalDomainCommand, member: GlobalDomainMember, context: ChipDomainContext
+    ) -> None:
+        records = decode_domain_buffer_refs(self._nested_global_domain_control(command, member))
+        if len(records) != len(command.buffers):
+            raise RuntimeError("nested L2 Global CommDomain commit returned incomplete Buffer references")
+        with self._child_prov_lock:
+            for spec, (desc, reference_id, generation) in zip(command.buffers, records):
+                if (
+                    desc.address_space != AddressSpace.DEVICE
+                    or desc.backend_kind != BackendKind.REMOTE_SIDECAR
+                    or desc.access != AccessMode.READWRITE
+                    or desc.nbytes != spec.nbytes
+                    or not reference_id
+                    or generation != command.generation
+                ):
+                    raise RuntimeError("nested L2 Global CommDomain commit returned invalid Buffer reference")
+                buffer = buffer_reference(
+                    desc, owner_worker_id=member.local_worker_id, remote_ref=(reference_id, generation)
+                )
+                self._record_device_alloc(
+                    buffer, domain_allocation_id=self._global_domain_provenance_id(command.domain_id)
+                )
+                context.buffers[spec.name] = buffer
 
     def _global_chip_control(self, worker_id: int, control: int, payload: bytearray) -> bytes:
         if self.level != 2:
@@ -12988,6 +13140,13 @@ class Worker:
         capacity = max(LOCAL_PREPARE_REQUEST.size, LOCAL_PREPARE_REPLY.size + GLOBAL_DOMAIN_DESCRIPTOR_BYTES)
         try:
             for member in local_members:
+                if self.level == 3 and member.local_worker_id in self._mpi_direct_worker_ids:
+                    state.prepared_domain_ranks.add(member.domain_rank)
+                    descriptors = decode_descriptor_table(self._nested_global_domain_control(command, member))
+                    if len(descriptors) != 1 or descriptors[0].domain_rank != member.domain_rank:
+                        raise RuntimeError("nested L2 Global CommDomain prepare reply rank mismatch")
+                    state.descriptors[member.domain_rank] = descriptors[0]
+                    continue
                 payload = bytearray(capacity)
                 LOCAL_PREPARE_REQUEST.pack_into(
                     payload,
@@ -13059,6 +13218,9 @@ class Worker:
         capacity = max(request_size, LOCAL_IMPORT_REPLY.size)
         try:
             for member in local_members:
+                if self.level == 3 and member.local_worker_id in self._mpi_direct_worker_ids:
+                    state.contexts[member.local_worker_id] = self._import_nested_domain_member(command, member)
+                    continue
                 payload = bytearray(capacity)
                 LOCAL_IMPORT_REQUEST.pack_into(
                     payload,
@@ -13148,6 +13310,16 @@ class Worker:
         ):
             raise RuntimeError("Global CommDomain commit command conflicts with IMPORT")
         backings = []
+        if state.phase is GlobalDomainPhase.IMPORT and self.level == 3:
+            for member in command.members:
+                context = state.contexts.get(member.local_worker_id)
+                if (
+                    member.local_worker_id not in self._mpi_direct_worker_ids
+                    or context is None
+                    or context.domain_rank != member.domain_rank
+                ):
+                    continue
+                self._commit_nested_domain_member(command, member, context)
         with self._child_prov_lock:
             for member in command.members:
                 context = state.contexts.get(member.local_worker_id)
@@ -13170,6 +13342,8 @@ class Worker:
     def _release_global_domain_node(
         self, command: GlobalDomainReleaseCommand, *, suppress_errors: bool = False, unmap_only: bool = False
     ) -> None:
+        from .remote_l3_protocol import ControlName  # noqa: PLC0415
+
         state = self._global_node_domains.get(command.domain_id)
         if state is None:
             return
@@ -13197,6 +13371,16 @@ class Worker:
             member for member in state.command.members if member.domain_rank in state.prepared_domain_ranks
         )
         for member in local_members:
+            if self.level == 3 and member.local_worker_id in self._mpi_direct_worker_ids:
+                try:
+                    self._global_domain_control(
+                        member.local_worker_id,
+                        ControlName.UNMAP_DOMAIN if unmap_only else ControlName.RELEASE_DOMAIN,
+                        encode_release_command(replace(command, domain_id=command.domain_id | NESTED_GLOBAL_DOMAIN_ID)),
+                    )
+                except BaseException as exc:  # noqa: BLE001
+                    errors.append(exc)
+                continue
             payload = bytearray(LOCAL_RELEASE_REQUEST.size)
             LOCAL_RELEASE_REQUEST.pack_into(
                 payload,
@@ -13240,6 +13424,8 @@ class Worker:
         return state.view
 
     def _copy_global_domain_node(self, command: GlobalDomainCopyCommand, *, copy_to_device: bool) -> bytes:
+        from .remote_l3_protocol import ControlName  # noqa: PLC0415
+
         state = self._global_node_domains.get(command.domain_id)
         if (
             state is None
@@ -13253,6 +13439,15 @@ class Worker:
         context = state.contexts.get(member.local_worker_id)
         if context is None or context.domain_rank != member.domain_rank:
             raise RuntimeError("Global CommDomain copy rank is not local to this L3 node")
+        if self.level == 3 and member.local_worker_id in self._mpi_direct_worker_ids:
+            reply = self._global_domain_control(
+                member.local_worker_id,
+                ControlName.COPY_TO_DOMAIN if copy_to_device else ControlName.COPY_FROM_DOMAIN,
+                encode_copy_command(
+                    replace(command, domain_id=command.domain_id | NESTED_GLOBAL_DOMAIN_ID), include_data=copy_to_device
+                ),
+            )
+            return b"" if copy_to_device else decode_copy_result(reply)
         request_size = LOCAL_COPY_REQUEST.size + (command.nbytes if copy_to_device else 0)
         reply_size = LOCAL_COPY_REPLY.size + (command.nbytes if not copy_to_device else 0)
         payload = bytearray(max(request_size, reply_size))
@@ -14868,7 +15063,7 @@ class Worker:
         """Return the target device's ACL_HBM_MEM free/total byte snapshot.
 
         Level 2 queries the in-process chip worker. Level 3 routes by logical
-        *worker_id* to the matching forked chip child. Simulator backends do
+        *worker_id* to the matching chip child. Simulator backends do
         not synthesize device-wide memory and raise ``NotImplementedError``.
         """
         worker_id = int(worker_id)
@@ -14879,9 +15074,13 @@ class Worker:
                 assert self._chip_worker is not None
                 with self._child_prov_worker_lock(0), self._child_prov_lock:
                     return self._chip_worker.device_memory_info()
-            if not self._chip_shms:
-                raise NotImplementedError("device_memory_info requires at least one forked chip worker")
-            self._check_chip_worker_id(worker_id)
+            if self._mpi_direct_worker_ids and self.level == 3:
+                if not self._is_remote_chip(worker_id):
+                    raise IndexError(f"worker_id {worker_id} is not a Direct MPI chip worker")
+            else:
+                if not self._chip_shms:
+                    raise NotImplementedError("device_memory_info requires at least one chip worker")
+                self._check_chip_worker_id(worker_id)
             if str(self._config.get("platform", "")).endswith("sim"):
                 raise NotImplementedError("device_memory_info is not supported on simulator backends")
             assert self._orch is not None
@@ -14944,7 +15143,7 @@ class Worker:
         itself. The admission order is callback rejection, then the operation
         lease (so a concurrent ``close()`` drains this call instead of tearing
         the tree down under it), then the control reservation (so no run is
-        admitted while it runs), then each child's mailbox mutex.
+        admitted while it runs), then each child's control lane.
 
         ``timeout`` bounds the waits it is passed to and is re-checked before
         each child; it does **not** bound the untimed acquisitions — the two
@@ -14955,7 +15154,7 @@ class Worker:
         an earlier one fails, and the error names every collector that failed.
         """
         if self.level != 3:
-            raise RuntimeError("Worker.flush_diagnostics: only a level-3 worker with local chip children supports it")
+            raise RuntimeError("Worker.flush_diagnostics: only a level-3 worker with chip children supports it")
         if threading.get_ident() in self._run_finalization_depth:
             raise RuntimeError("Worker.flush_diagnostics: cannot be called from within run finalization")
         if _callback_frame_for(self) is not None:
@@ -14965,11 +15164,12 @@ class Worker:
             )
         deadline = None if timeout is None else _monotonic() + float(timeout)
         with self._operation_lease("flush_diagnostics"), self._control_reservation("flush_diagnostics"):
-            if not self._chip_shms:
-                raise NotImplementedError("flush_diagnostics requires at least one forked chip worker")
+            chip_ids = self._mpi_direct_worker_ids or range(len(self._chip_shms))
+            if not chip_ids:
+                raise NotImplementedError("flush_diagnostics requires at least one chip worker")
             assert self._orch is not None
             errors: list[str] = []
-            for worker_id in range(len(self._chip_shms)):
+            for worker_id in chip_ids:
                 remaining = -1.0 if deadline is None else max(0.0, deadline - _monotonic())
                 try:
                     self._orch.flush_diagnostics(worker_id, remaining)
@@ -15287,6 +15487,41 @@ class Worker:
                 self._building_run_resources.retained_host_run_id = frame.run_id
             mappings.acquire(frame.run_id, args, worker_id)
 
+    def _bind_mpi_host_buffers(self, args: TaskArgs) -> TaskArgs:
+        if not any(args.tensor(i).buffer.backend_kind == BackendKind.POSIX_SHM for i in range(args.tensor_count())):
+            return args
+        # C++ stages at dispatch and copies outputs back before completing the
+        # slot. Bind the local view here without changing its DAG identity.
+        bound = TaskArgs()
+        with self._registry_lock:
+            for index in range(args.tensor_count()):
+                tensor = args.tensor(index)
+                descriptor = tensor.buffer
+                if descriptor.backend_kind == BackendKind.POSIX_SHM:
+                    identity = descriptor.identity
+                    storage = self._buffers.get(int(identity.buffer_id))
+                    if (
+                        storage is None
+                        or storage.shm is None
+                        or storage.closed
+                        or storage.to_descriptor() != descriptor
+                    ):
+                        raise ValueError("Direct MPI Host tensor requires a live Buffer created by this Worker")
+                    alias = wrap_fork_inherited(
+                        _shm_base_addr(storage.shm),
+                        descriptor.nbytes,
+                        bytes(identity.owner_instance_id),
+                        int(identity.buffer_id),
+                        generation=int(identity.generation),
+                        access=descriptor.access,
+                        backend_kind=BackendKind.FORK_SHM,
+                    )
+                    tensor = alias.tensor(tensor.shapes, tensor.dtype, tensor.strides, tensor.byte_offset)
+                bound.add_tensor(tensor, args.tag(index), transfer=args.transfer(index))
+        for index in range(args.scalar_count()):
+            bound.add_scalar(args.scalar(index))
+        return bound
+
     def _close_host_group_mappings(self, retained_runs=()):
         if self._host_group_mappings is None:
             return
@@ -15401,12 +15636,10 @@ class Worker:
         return handle
 
     def _create_buffer_locked(self, nbytes: int) -> Buffer:
-        # An L3+ buffer is consumed by a forked child that lazily maps it, so a childless L3+ buffer
-        # can reach no consumer. Every kind of forked child counts: a next-level Worker child maps a
-        # POSIX_SHM backing by name exactly as a chip or sub child does, so an L4 whose only children
-        # are local L3 Workers can consume one. An L2 leaf has no children and materializes
-        # in-process, so it needs none.
-        if self.level >= 3 and not self._chip_shms and not self._sub_shms and not self._next_level_shms:
+        # Local children map the backing by name. Direct MPI L2s receive the
+        # Host tensor bytes at dispatch and return writes in the completion.
+        local_children = self._chip_shms or self._sub_shms or self._next_level_shms
+        if self.level >= 3 and not local_children and not (self.level == 3 and self._mpi_direct_worker_ids):
             raise _NoBufferConsumerError(
                 "create_buffer requires at least one forked chip, sub, or next-level child (this Worker has none)"
             )
@@ -17495,13 +17728,14 @@ class Worker:
         than given a fresh wait, and the refusal aggregates like any other
         failure.
         """
-        if self.level != 3 or not self._chip_shms or self._orch is None:
+        chip_ids = self._mpi_direct_worker_ids or range(len(self._chip_shms))
+        if self.level != 3 or not chip_ids or self._orch is None:
             return None
         if not bool(self._config.get("collect_across_runs", False)):
             return None
         deadline = _monotonic() + float(_ROLLBACK_GRACEFUL_TIMEOUT_S)
         errors: list[str] = []
-        for worker_id in range(len(self._chip_shms)):
+        for worker_id in chip_ids:
             remaining = max(0.0, deadline - _monotonic())
             try:
                 self._orch.flush_diagnostics(worker_id, remaining)

@@ -368,6 +368,29 @@ inline void bind_worker(nb::module_ &m) {
         .def("bootstrap", &MpiDirectProgress::bootstrap, nb::call_guard<nb::gil_scoped_release>())
         .def("drain", &MpiDirectProgress::drain, nb::call_guard<nb::gil_scoped_release>())
         .def("fail", &MpiDirectProgress::fail, nb::call_guard<nb::gil_scoped_release>())
+        .def("bind_parent", &MpiDirectProgress::bind_parent)
+        .def(
+            "send_to_parent",
+            [](MpiDirectProgress &progress, int tag, nb::bytes frame, double timeout_s) {
+                const auto *first = reinterpret_cast<const uint8_t *>(frame.c_str());
+                std::vector<uint8_t> bytes(first, first + frame.size());
+                nb::gil_scoped_release release;
+                progress.send_to_parent(tag, std::move(bytes), timeout_s);
+            }
+        )
+        .def(
+            "receive_from_parent",
+            [](MpiDirectProgress &progress, double timeout_s, bool health) -> nb::object {
+                std::optional<std::pair<int, std::vector<uint8_t>>> received;
+                {
+                    nb::gil_scoped_release release;
+                    received = progress.receive_from_parent(timeout_s, health);
+                }
+                if (!received) return nb::none();
+                const auto &[tag, frame] = *received;
+                return nb::make_tuple(tag, nb::bytes(reinterpret_cast<const char *>(frame.data()), frame.size()));
+            }
+        )
         .def("request_scheduler_abort", &MpiDirectProgress::request_scheduler_abort);
 #endif
 

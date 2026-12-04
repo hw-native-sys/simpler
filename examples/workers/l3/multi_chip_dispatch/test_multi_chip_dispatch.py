@@ -84,6 +84,7 @@ def _check_exec_heap_slices(st_platform, st_device_ids):
         runtime="tensormap_and_ringbuffer",
         device_ids=[int(device) for device in st_device_ids],
         num_sub_workers=1,
+        l2_transport="mailbox",
         heap_ring_size=512 * 1024,
     )
     chip_handle = worker.register(build_chip_callable(st_platform))
@@ -133,6 +134,84 @@ def _check_exec_heap_slices(st_platform, st_device_ids):
 
 
 _MPI_DISPATCH_SKIP = "standalone Direct MPI requires Linux, native MPICH and mpi4py"
+
+
+@pytest.mark.platforms(["a2a3sim"])
+@pytest.mark.runtime("tensormap_and_ringbuffer")
+@pytest.mark.device_count(2)
+def test_two_default_mpi_workers_run_independently(st_device_ids):
+    mpirun = shutil.which("mpirun")
+    if (
+        sys.platform != "linux"
+        or mpirun is None
+        or not hasattr(_task_interface, "_MpiDirectProgress")
+        or importlib.util.find_spec("mpi4py") is None
+        or _detect_launcher_family(mpirun) != "mpich"
+    ):
+        pytest.skip(_MPI_DISPATCH_SKIP)
+    script = (
+        "import sys\n"
+        "from examples.workers.l3.multi_chip_dispatch.test_multi_chip_dispatch import _check_two_mpi_workers\n"
+        "_check_two_mpi_workers(*(int(device) for device in sys.argv[1:]))"
+    )
+    subprocess.run([sys.executable, "-c", script, *map(str, st_device_ids)], check=True, timeout=150)
+
+
+def _check_two_mpi_workers(first_id, second_id):
+    workers = [
+        Worker(level=3, platform="a2a3sim", device_ids=[first_id], collect_across_runs=True),
+        Worker(level=3, platform="a2a3sim", device_ids=[second_id], num_sub_workers=1),
+    ]
+    shape = (N_ROWS, N_COLS)
+    payload = struct.Struct(f"<{N_ROWS * N_COLS}f")
+    expected_subworker_output = payload.pack(*([11.0] * (N_ROWS * N_COLS)))
+    chip = build_chip_callable("a2a3sim")
+
+    def verify_with_subworker(args):
+        assert bytes(args[0].buffer) == expected_subworker_output
+
+    def submit(worker, handle, values, verify=None):
+        def graph(orch, _args, config):
+            task = TaskArgs()
+            for index, buffer in enumerate(values):
+                access = TensorArgType.OUTPUT_EXISTING if index == 2 else TensorArgType.INPUT
+                task.add_tensor(buffer.tensor(shape, DataType.FLOAT32), access)
+            orch.submit_next_level(handle, task, config, worker=0)
+            if verify is not None:
+                check = TaskArgs()
+                check.add_tensor(values[-1].tensor(shape, DataType.FLOAT32), TensorArgType.INPUT)
+                orch.submit_sub(verify, check)
+
+        return worker.submit(graph)
+
+    try:
+        handles = [worker.register(chip) for worker in workers]
+        verify_handle = workers[1].register(verify_with_subworker)
+        workers[0].init()
+        workers[1].init(prewarm_config=CallConfig())
+        assert all(worker._mpi_direct_worker_ids == [0] and not worker._chip_pids for worker in workers)
+        launch = workers[0]._owned_mpi_launch
+        assert launch is not None and launch.topology.executors[0].collect_across_runs
+        buffers = []
+        for worker, rhs in zip(workers, (5.0, 9.0)):
+            values = [worker.create_buffer(payload.size) for _ in range(3)]
+            for buffer, value in zip(values, (2.0, rhs, 0.0)):
+                ctypes.memmove(buffer.base, payload.pack(*([value] * (N_ROWS * N_COLS))), payload.size)
+            buffers.append(values)
+        runs = [submit(worker, handle, values) for worker, handle, values in zip(workers, handles, buffers)]
+        for run in runs:
+            run.wait()
+        for values, expected in zip(buffers, (7.0, 11.0)):
+            assert payload.unpack(ctypes.string_at(values[-1].base, payload.size)) == (expected,) * (N_ROWS * N_COLS)
+        with pytest.raises(RuntimeError, match="no remaining budget"):
+            workers[0].flush_diagnostics(timeout=0)
+        workers[0].flush_diagnostics(timeout=5)
+        workers[0].close()
+        ctypes.memset(buffers[1][-1].base, 0, payload.size)
+        submit(workers[1], handles[1], buffers[1], verify_handle).wait()
+    finally:
+        for worker in reversed(workers):
+            worker.close()
 
 
 @pytest.mark.platforms(["a2a3sim", "a2a3"])
