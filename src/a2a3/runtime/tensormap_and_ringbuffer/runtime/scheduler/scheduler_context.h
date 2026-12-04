@@ -109,6 +109,22 @@ public:
     // Final consumers read this after every participant has joined. A zero
     // result alone does not prove that all cores or asynchronous work retired.
     int32_t retirement_error() const { return retirement_error_.load(std::memory_order_acquire); }
+    // True iff every RuntimeSharedState slot (workers + teardown_gates) was
+    // cleanly retired and clean-invalidated by its normal-path owner.
+    bool all_shared_state_clean_invalidated() const noexcept {
+        if (cores_total_num_ != RUNTIME_MAX_WORKER || fatal_shutdown_started_.load(std::memory_order_acquire) ||
+            handshake_failed_.load(std::memory_order_acquire) ||
+            retirement_error_.load(std::memory_order_acquire) != 0) {
+            return false;
+        }
+        for (int32_t i = 0; i < RUNTIME_MAX_WORKER; ++i) {
+            if ((__atomic_load_n(&retirement_state_[i], __ATOMIC_ACQUIRE) & RETIREMENT_STATE_MASK) !=
+                RETIREMENT_STATE_MASK) {
+                return false;
+            }
+        }
+        return true;
+    }
     // Only the last participant may call this, after all producers joined.
     void drain_cancelled_run(uint64_t deadline, KernelErrorCleanup &result);
 

@@ -96,16 +96,18 @@ int32_t platform_retire_aicore_group(
     // The unique retirement owner selects a value different from that actual
     // retained value, so only a response to this request can acknowledge exit.
     uint32_t exit_requests[PLATFORM_MAX_CORES];
+    bool wrote_exit_request = false;
     for (size_t i = 0; i < count; ++i) {
         if (targets[i].expected_epoch != 0) continue;
         const uint32_t old_cond = static_cast<uint32_t>(read_reg(targets[i].reg_addr, RegId::COND));
         const uint32_t request = old_cond == AICORE_EXIT_NONCE_0 ? AICORE_EXIT_NONCE_1 : AICORE_EXIT_NONCE_0;
         exit_requests[i] = request;
         __atomic_store_n(&targets[i].teardown->exit_request, request, __ATOMIC_RELAXED);
+        wrote_exit_request = true;
     }
     // The request is Normal memory and EXIT is posted Device memory. Publish
     // every request before any core can observe the EXIT that asks for it.
-    wmb();
+    if (wrote_exit_request) wmb();
 
     // Broadcast to the whole group before waiting on any member, so the cores
     // drain concurrently and a dead core's wait does not serialize behind the

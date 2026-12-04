@@ -22,6 +22,7 @@
 #include <memory>
 #include <mutex>
 #include <thread>
+#include <vector>
 
 #include "runtime.h"
 #include "scheduler/scheduler_context.h"
@@ -52,6 +53,7 @@ bool resume_open = false;
 bool silent_first_core = false;
 #ifdef PTO_ASYNC_WAIT_H
 std::function<void(const void *const *, size_t, size_t)> on_report_flush;
+std::function<void(const void *const *, size_t, size_t)> on_report_invalidate;
 #endif
 std::shared_future<void> peer_dispatch_exits;
 #ifndef PTO_ASYNC_WAIT_H
@@ -155,6 +157,9 @@ void AsyncWaitList::log_diagnostics(AICoreCompletionMailbox *, const char *) {}
 
 namespace aicpu_cache_maintenance {
 void invalidate_range_impl(const void *, size_t) {}
+void invalidate_ranges_impl(const void *const *reports, size_t count, size_t bytes_per_range) {
+    if (on_report_invalidate) on_report_invalidate(reports, count, bytes_per_range);
+}
 void flush_range_impl(const void *, size_t) {}
 void flush_ranges_impl(const void *const *reports, size_t count, size_t bytes_per_range) {
     if (on_report_flush) on_report_flush(reports, count, bytes_per_range);
@@ -1260,22 +1265,47 @@ TEST_F(SchedulerRetirement, CancelledDrainRequiresEveryCoreRelease) {
 
 class RetirementReportBatch : public SchedulerRetirement {
 protected:
-    std::array<int, kCores> flushed{};
+    std::array<int, kCores> invalidated{};
+    std::array<int, kCores> invalidated_gates{};
+    std::vector<const void *> invalidated_order;
+    int invalidations = 0;
     int flushes = 0;
 
-    void observe_flush() {
-        on_report_flush = [this](const void *const *reports, size_t count, size_t bytes_per_range) {
+    std::vector<const void *> expected_pair_order(const std::vector<int> &core_indices) const {
+        std::vector<const void *> expected;
+        for (int idx : core_indices) {
+            expected.push_back(expected_reports[idx]);
+            expected.push_back(&runtime->get_teardown_gates()[idx]);
+        }
+        return expected;
+    }
+
+    void observe_maintenance() {
+        on_report_flush = [this](const void *const *, size_t, size_t) {
             ++flushes;
+        };
+        on_report_invalidate = [this](const void *const *lines, size_t count, size_t bytes_per_range) {
+            ++invalidations;
             EXPECT_EQ(bytes_per_range, sizeof(Handshake));
+            const auto *gates = runtime->get_teardown_gates();
             for (size_t i = 0; i < count; ++i) {
-                const auto it = std::find(expected_reports.begin(), expected_reports.end(), reports[i]);
-                if (it == expected_reports.end()) {
-                    ADD_FAILURE() << "Unexpected retirement report";
+                invalidated_order.push_back(lines[i]);
+                const auto report_it = std::find(expected_reports.begin(), expected_reports.end(), lines[i]);
+                if (report_it != expected_reports.end()) {
+                    const int idx = static_cast<int>(report_it - expected_reports.begin());
+                    EXPECT_EQ((*report_it)->aicore_done, 0u);
+                    EXPECT_EQ((*report_it)->aicpu_ready, 0u);
+                    ++invalidated[idx];
                     continue;
                 }
-                EXPECT_EQ((*it)->aicore_done, 0u);
-                EXPECT_EQ((*it)->aicpu_ready, 0u);
-                ++flushed[it - expected_reports.begin()];
+                if (lines[i] >= gates && lines[i] < gates + kCores) {
+                    const int idx = static_cast<int>(static_cast<const AicoreTeardownControl *>(lines[i]) - gates);
+                    if (lines[i] == &gates[idx]) {
+                        ++invalidated_gates[idx];
+                        continue;
+                    }
+                }
+                ADD_FAILURE() << "Unexpected retirement maintenance line";
             }
             KernelErrorCleanup result{};
             context->drain_cancelled_run(UINT64_MAX, result);
@@ -1283,34 +1313,44 @@ protected:
         };
     }
 
-    void TearDown() override { on_report_flush = nullptr; }
+    void TearDown() override {
+        on_report_flush = nullptr;
+        on_report_invalidate = nullptr;
+    }
 };
 
-TEST_F(RetirementReportBatch, FlushesOnlySuccessfulUniqueReportsBeforeRelease) {
+TEST_F(RetirementReportBatch, InvalidatesOnlySuccessfulUniqueReportsBeforeRelease) {
     handshake();
     silent_first_core = true;
-    observe_flush();
+    observe_maintenance();
 
     const int32_t ids[] = {0, 1, 1, 4};
     EXPECT_EQ(SchedulerContextTestPeer::request(*context, runtime.get(), ids, 4), -1);
-    EXPECT_EQ(flushed, (std::array<int, kCores>{0, 1, 0, 0, 1, 0}));
-    EXPECT_EQ(flushes, 1);
+    EXPECT_EQ(invalidated, (std::array<int, kCores>{0, 1, 0, 0, 1, 0}));
+    EXPECT_EQ(invalidated_gates, (std::array<int, kCores>{0, 1, 0, 0, 1, 0}));
+    EXPECT_EQ(invalidated_order, expected_pair_order({1, 4}));
+    EXPECT_EQ(invalidations, 1);
+    EXPECT_EQ(flushes, 0);
+    EXPECT_FALSE(context->all_shared_state_clean_invalidated());
 
     KernelErrorCleanup result{};
     context->drain_cancelled_run(UINT64_MAX, result);
     EXPECT_EQ(result.released_cores, 2);
     EXPECT_EQ(SchedulerContextTestPeer::request(*context, runtime.get(), ids, 4), 0);
-    EXPECT_EQ(flushes, 1);
+    EXPECT_EQ(invalidations, 1);
+    EXPECT_EQ(flushes, 0);
 }
 
 TEST_F(RetirementReportBatch, AllFailedReportsSkipWritebackAndRelease) {
     handshake();
     silent_first_core = true;
-    observe_flush();
+    observe_maintenance();
 
     const int32_t ids[] = {0};
     EXPECT_EQ(SchedulerContextTestPeer::request(*context, runtime.get(), ids, 1), -1);
+    EXPECT_EQ(invalidations, 0);
     EXPECT_EQ(flushes, 0);
+    EXPECT_FALSE(context->all_shared_state_clean_invalidated());
     KernelErrorCleanup result{};
     context->drain_cancelled_run(UINT64_MAX, result);
     EXPECT_EQ(result.released_cores, 0);
@@ -1323,9 +1363,14 @@ TEST_F(RetirementReportBatch, EmergencyRequestsDuringWritebackPreserveRelease) {
     auto started = writeback_started.get_future();
     auto resume = finish_writeback.get_future();
     std::atomic<int> writebacks{0};
-    on_report_flush = [&](const void *const *, size_t count, size_t) {
+    on_report_flush = [&](const void *const *, size_t, size_t) {
+        ++flushes;
+    };
+    on_report_invalidate = [&](const void *const *lines, size_t count, size_t bytes_per_range) {
         if (writebacks.fetch_add(1) != 0) return;
-        EXPECT_EQ(count, kCores);
+        EXPECT_EQ(count, static_cast<size_t>(kCores * 2));
+        EXPECT_EQ(bytes_per_range, sizeof(Handshake));
+        invalidated_order.assign(lines, lines + count);
         writeback_started.set_value();
         resume.wait();
     };
@@ -1344,11 +1389,14 @@ TEST_F(RetirementReportBatch, EmergencyRequestsDuringWritebackPreserveRelease) {
     }
     finish_writeback.set_value();
     EXPECT_EQ(claimant.get(), 0);
+    EXPECT_FALSE(context->all_shared_state_clean_invalidated());
+    EXPECT_EQ(invalidated_order, expected_pair_order({0, 1, 2, 3, 4, 5}));
 
     // A repeat request after publication must also preserve RELEASED.
     EXPECT_EQ(request_all(), 0);
     expect_once();
     EXPECT_EQ(writebacks.load(), 1);
+    EXPECT_EQ(flushes, 0);
     EXPECT_EQ(batches.load(), 1);
     KernelErrorCleanup result{};
     context->drain_cancelled_run(UINT64_MAX, result);
