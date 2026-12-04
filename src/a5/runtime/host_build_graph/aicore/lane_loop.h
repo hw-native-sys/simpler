@@ -15,6 +15,8 @@
 
 #pragma once
 
+#include <type_traits>
+
 #include "aicore/aicore.h"
 #include "aicore/incore_state.h"
 #include "aicore/pmu_collector_aicore.h"
@@ -31,6 +33,7 @@
 #include "scheduler/scheduler_args_dump_tensor.h"
 #include "scheduler/scheduler_graph.h"
 #include "scheduler/gm.h"
+#include "scheduler/lane_error.h"
 #include "scheduler/image_read.h"
 #include "scheduler/ssbuf.h"
 #include "scheduler/soc_sram.h"
@@ -49,6 +52,7 @@ typedef void (*PercounterKernelFunc)(__gm__ int64_t *);
 inline constexpr uint64_t PERCOUNTER_EXIT_POLL_CYCLES = 16 * (PLATFORM_PROF_SYS_CNT_FREQ / 1000000);  // 16 us
 
 struct LaneConfig {
+    mutable bool defer_enabled{true};
     __gm__ ChipSwimlaneActiveHead *profile_head{nullptr};
     ChipSwimlaneAicoreLocalState *profile{nullptr};
     PercounterScalarTrace *scalar{nullptr};
@@ -67,6 +71,9 @@ struct LaneConfig {
     mutable __gm__ ChipSwimlaneAicoreTaskRecord *pending_stream_record{nullptr};
     mutable const __gm__ CalendarPeerEndpoint *peer_endpoints{nullptr};
     mutable bool peer_dmb_source_in_use{false};
+    const __gm__ CalendarBarrierKind *barrier_kinds{nullptr};
+    uint32_t barrier_count{0};
+    mutable uint32_t barrier_cursor{0};
     __gm__ volatile uint32_t *lifecycle_notify;
     __gm__ PercounterControl *control;
     bool args_dump_enabled{false};
@@ -173,13 +180,9 @@ inline __aicore__ __gm__ PercounterTaskEvent *percounter_record_task_event(
     return nullptr;
 }
 
-__attribute__((noinline, cold)) __aicore__ void
+inline __aicore__ void
 percounter_fail(const LaneConfig &cfg, SchedulerGraphResult result, int64_t task_id = -1, uint64_t detail = 0) {
-    if (percounter_gm_compare_exchange(cfg.control->lane_error_claim, uint64_t{0}, uint64_t{1}) != 0) return;
-    percounter_gm_store(cfg.control->lane_error_task, static_cast<uint64_t>(task_id + 1));
-    percounter_gm_store(cfg.control->lane_error_detail, detail);
-    if (percounter_gm_compare_exchange(cfg.control->lane_error, uint64_t{0}, static_cast<uint64_t>(result)) == 0)
-        percounter_gm_store(cfg.control->lane_error_claim, uint64_t{2});
+    percounter_publish_lane_error(cfg.control, result, task_id, detail);
 }
 
 inline __aicore__ bool percounter_exit_signalled(const LaneConfig &cfg, uint64_t &last_poll) {
@@ -310,11 +313,11 @@ inline __aicore__ bool percounter_prepare_kernel_call(
     return true;
 }
 
-template <typename OnReturn>
+template <typename AcquireInputs, typename OnReturn>
 inline __aicore__ bool percounter_run_task(
     const LaneConfig &cfg, const CalendarKernelCall &call, const __gm__ CalendarExecutionExtra *extra, uint64_t entry,
     __gm__ CalendarTiming *calendar_timing, __gm__ CalendarPmuCell *pmu, bool timing_enabled, bool inputs_ordered,
-    bool observe_cache, OnReturn &&on_return
+    bool observe_cache, AcquireInputs &&acquire_inputs, OnReturn &&on_return
 ) {
     ProfileScope profile_scope(cfg.scalar, ProfilePhase::Run, entry);
     const uint64_t receive_time = task_profile_compiled || timing_enabled ? get_sys_cnt_aicore() : 0;
@@ -322,11 +325,7 @@ inline __aicore__ bool percounter_run_task(
     // scalar data cache so scalar GM loads cannot hit stale lines from an earlier task.
     // Otherwise the MIX leader already ordered its dependencies before publishing release
     // and each other lane orders its own observation here.
-    if (__builtin_expect(observe_cache, false)) {
-        percounter_observe_data_cache(reinterpret_cast<__gm__ void *>(cfg.control));
-    } else if (!inputs_ordered) {
-        percounter_memory_barrier();
-    }
+    if (!observe_cache && !inputs_ordered) percounter_memory_barrier();
     __gm__ ChipSwimlaneAicoreTaskRecord *record = nullptr;
     if (cfg.profile != nullptr) {
         record = chip_swimlane_aicore_wait_task_record(cfg.profile_head, cfg.profile);
@@ -337,6 +336,9 @@ inline __aicore__ bool percounter_run_task(
     }
 
     percounter_release_dmb_source(cfg);
+    acquire_inputs();
+    if (__builtin_expect(observe_cache, false))
+        percounter_observe_data_cache(reinterpret_cast<__gm__ void *>(cfg.control));
     if (pmu != nullptr) pmu_aicore_begin();
     const bool first_kernel = cfg.work_window.start_cycle == 0;
     auto *slot = call.timing_slot;
@@ -401,6 +403,27 @@ inline __aicore__ void percounter_clear_mix_signal() {
 #include "calendar_args_dump.h"
 #include "calendar_loop.h"
 
+inline __aicore__ const __gm__ CalendarRangeHeader *
+percounter_lane_calendar(__gm__ PercounterControl *control, const PercounterLaneBinding &binding) {
+    const uint64_t offset = binding.calendar_offset;
+    if (offset < sizeof(PercounterControl) || offset % alignof(CalendarRangeHeader) != 0 ||
+        offset > binding.image_bytes || sizeof(CalendarRangeHeader) > binding.image_bytes - offset)
+        return nullptr;
+    return scheduler_state_at<CalendarRangeHeader>(control, offset);
+}
+
+inline __aicore__ void percounter_bind_lane_barriers(
+    LaneConfig &cfg, __gm__ PercounterControl *control, const PercounterLaneBinding &binding
+) {
+    const auto *calendar = percounter_lane_calendar(control, binding);
+    if (calendar == nullptr || calendar->barrier_count == 0) return;
+    cfg.barrier_kinds = percounter_calendar_table<CalendarBarrierKind>(
+        reinterpret_cast<const __gm__ uint8_t *>(calendar), binding.image_bytes - binding.calendar_offset,
+        calendar->barrier_kinds_offset, calendar->barrier_count
+    );
+    if (cfg.barrier_kinds != nullptr) cfg.barrier_count = calendar->barrier_count;
+}
+
 template <bool Empty = false>
 inline __aicore__ AicoreWorkWindow run_percounter_lane(
     __gm__ PercounterControl *control, int block_idx, CoreType core_type, __gm__ volatile uint32_t *lifecycle_notify,
@@ -426,6 +449,7 @@ inline __aicore__ AicoreWorkWindow run_percounter_lane(
     if constexpr (Empty) return {};
 
     LaneConfig cfg{};
+    percounter_bind_lane_barriers(cfg, control, binding);
     cfg.lifecycle_notify = lifecycle_notify;
     PercounterScalarTrace scalar{};
     PercounterScalarBinding scalar_binding;

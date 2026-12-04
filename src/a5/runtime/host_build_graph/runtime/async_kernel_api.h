@@ -24,6 +24,7 @@
 #include "host_build_graph/runtime_status.h"
 #include "platform_comm/ccu/ccu_device_submission.h"
 #include "platform_comm/comm_context.h"
+#include "scheduler/lane_error.h"
 
 #ifndef __aicore__
 #define __aicore__
@@ -91,34 +92,40 @@ inline __aicore__ void defer_flush(AsyncCtx &ctx) {
 }  // namespace pto2::detail
 
 inline __aicore__ AsyncCtx get_async_ctx(__gm__ int64_t *args) {
-    // Mark before validation: failed or unfinished registration still needs sealing.
-    simpler::percounter::percounter_current_context()->async_touched = 1;
     AsyncCtx ctx{};
     const GlobalContext global = load_global_context(args);
-    ctx.resident_enabled = global.async_present;
-    if (ctx.resident_enabled != 0) {
-        ctx.resident.image = reinterpret_cast<__gm__ uint8_t *>(global.async_image_address);
-        ctx.resident.image_bytes = global.async_image_bytes;
-        ctx.resident.run_epoch = global.async_run_epoch;
-        ctx.resident.group_offset = global.async_group_offset;
-        ctx.resident.group_index = global.async_group_index;
-        if (ctx.resident_enabled != 1 || global.async_output_capture_refused != 0) {
-            pto2::detail::defer_error(ctx, SIMPLER_ERROR_ASYNC_REGISTRATION_FAILED);
-            ctx.resident_enabled = UINT32_MAX;
-            return ctx;
+    if (global.async_present == 0) {
+        if (global.async_image_address != 0) {
+            simpler::percounter::percounter_publish_lane_error(
+                reinterpret_cast<__gm__ simpler::percounter::PercounterControl *>(global.async_image_address),
+                SchedulerGraphResult::ASYNC_REGISTRATION_FAILED
+            );
         }
-        if (!pto2::detail::resident_context_is_live(ctx)) {
-            (void)pto2::resident::detail::valid(ctx.resident);
-            return ctx;
-        }
-        auto *data = pto2::resident::detail::group(ctx.resident);
-        ctx.completion_count = &data->count;
-        ctx.completion_error_code = &data->error_code;
-        ctx.completion_entries =
-            reinterpret_cast<volatile __gm__ DeferredCompletionEntry *>(ctx.resident.image + data->entries_offset);
-        ctx.completion_capacity = data->capacity;
         return ctx;
     }
+    // Failed or unfinished registration still needs sealing.
+    simpler::percounter::percounter_current_context()->async_touched = 1;
+    ctx.resident_enabled = global.async_present;
+    ctx.resident.image = reinterpret_cast<__gm__ uint8_t *>(global.async_image_address);
+    ctx.resident.image_bytes = global.async_image_bytes;
+    ctx.resident.run_epoch = global.async_run_epoch;
+    ctx.resident.group_offset = global.async_group_offset;
+    ctx.resident.group_index = global.async_group_index;
+    if (ctx.resident_enabled != 1 || global.async_output_capture_refused != 0) {
+        pto2::detail::defer_error(ctx, SIMPLER_ERROR_ASYNC_REGISTRATION_FAILED);
+        ctx.resident_enabled = UINT32_MAX;
+        return ctx;
+    }
+    if (!pto2::detail::resident_context_is_live(ctx)) {
+        (void)pto2::resident::detail::valid(ctx.resident);
+        return ctx;
+    }
+    auto *data = pto2::resident::detail::group(ctx.resident);
+    ctx.completion_count = &data->count;
+    ctx.completion_error_code = &data->error_code;
+    ctx.completion_entries =
+        reinterpret_cast<volatile __gm__ DeferredCompletionEntry *>(ctx.resident.image + data->entries_offset);
+    ctx.completion_capacity = data->capacity;
     return ctx;
 }
 

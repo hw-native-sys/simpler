@@ -20,6 +20,7 @@ extern "C" __attribute__((visibility("default"))) void aicpu_orchestration_entry
     const auto deferred = args.scalar<int64_t>(0);
 
     CoreTaskArgs producer;
+    producer.launch_spec.set_may_defer(deferred != 0);
     producer.add_no_dep(state);
     producer.add_scalar(deferred);
     const auto produced = rt_submit_aiv_task(0, producer).task_id();

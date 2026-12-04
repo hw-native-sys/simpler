@@ -105,6 +105,7 @@ struct SubTaskDefinition {
     // is a valid predicate-free task. Predicated tasks are rare, so the
     // predicates live in their own array rather than inline.
     uint16_t predicate_slot;
+    uint8_t may_defer;
     int32_t tensor_count;
     int32_t scalar_count;
     int32_t total_output_size;

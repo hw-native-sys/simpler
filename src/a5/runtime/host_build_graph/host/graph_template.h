@@ -40,6 +40,7 @@ struct BodyTaskShape {
     bool reads_parameter{false};
     uint64_t min_internal_offset{UINT64_MAX};
     CalendarArgumentPrefetch prefetch{};
+    bool may_defer{false};
 };
 
 enum class TemplateStatus : uint8_t {
@@ -126,6 +127,7 @@ inline TemplateResult build_graph_template(
         task.observe_cache = shape.observe_cache;
         task.reads_parameter = shape.reads_parameter;
         task.min_internal_offset = shape.min_internal_offset;
+        task.may_defer = shape.may_defer;
         task.kernel_ids = shape.kernel_ids;
         task.prefetch = shape.prefetch;
         if (!dummy) task.timing_slot = shape.timing_slot;
@@ -176,6 +178,7 @@ inline TemplateResult read_graph_template(
             attrs.timing_slot(),
             (source.heap_flags & GRAPH_SUBTASK_OBSERVE_CACHE) != 0
         };
+        shape.may_defer = source.may_defer != 0;
         if (source.tensor_count < 0 || source.tensor_count > MAX_TENSOR_ARGS || source.scalar_count < 0 ||
             source.scalar_count > MAX_SCALAR_ARGS || source.tensor_offset < 0 ||
             source.tensor_offset > definition.tensor_arg_count ||

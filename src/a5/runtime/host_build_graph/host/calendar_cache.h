@@ -15,6 +15,13 @@
 #include <cinttypes>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
+#include <fstream>
+#include <string>
+#if __has_include(<acl/acl_rt.h>)
+#include <acl/acl_rt.h>
+#define HBG_HAS_ACL_CALENDAR_REPLAY 1
+#endif
 #include <map>
 #include <memory>
 #include <mutex>
@@ -58,7 +65,7 @@ inline CalendarKey make_graph_calendar_signature(const HostGraphTemplate &body, 
         const int32_t end = body.fanin_offsets[i + 1];
         key.insert(
             key.end(), {task.active_mask, task.block_num, task.subtask_total, task.sync_start, task.has_predicate,
-                        task.sink, static_cast<uint64_t>(end - begin)}
+                        task.sink, task.may_defer, static_cast<uint64_t>(end - begin)}
         );
         for (size_t lane = 0; lane < task.kernel_ids.size(); ++lane)
             if (task.active_mask & (1U << lane)) key.push_back(static_cast<uint64_t>(task.kernel_ids[lane]));
@@ -117,6 +124,7 @@ graph_structure_difference(const HostGraphTemplate &expected, const HostGraphTem
             {id, "sync_start", before.sync_start, after.sync_start},
             {id, "has_predicate", before.has_predicate, after.has_predicate},
             {id, "sink", before.sink, after.sink},
+            {id, "may_defer", before.may_defer, after.may_defer},
             {id, "fanin_count", static_cast<uint64_t>(expected_count), static_cast<uint64_t>(actual_count)},
         };
         for (const auto &field : fields)
@@ -138,6 +146,60 @@ graph_structure_difference(const HostGraphTemplate &expected, const HostGraphTem
         }
     }
     return std::nullopt;
+}
+
+inline std::string experiment_plan_path(const char *directory, uint64_t key) {
+#if defined(HBG_HAS_ACL_CALENDAR_REPLAY)
+    int32_t device = -1;
+    if (aclrtGetDevice(&device) != ACL_SUCCESS || device < 0) return {};
+    return std::string(directory) + "/calendar-" + std::to_string(device) + "-" + std::to_string(key) + ".bin";
+#else
+    (void)directory;
+    (void)key;
+    return {};
+#endif
+}
+
+inline bool save_experiment_plan(const char *directory, const CalendarKey &key, const CalendarPlan &plan) {
+    const uint64_t fingerprint = calendar_key_id(key);
+    const auto path = experiment_plan_path(directory, fingerprint);
+    if (path.empty()) return false;
+    std::ofstream file(path, std::ios::binary | std::ios::trunc);
+    const uint64_t sizes[]{fingerprint, plan.indices.size(), plan.rows.size(), plan.joins.size()};
+    const auto write_table = [&](const auto &table) {
+        file.write(reinterpret_cast<const char *>(table.data()), table.size() * sizeof(table[0]));
+    };
+    file.write(reinterpret_cast<const char *>(sizes), sizeof(sizes));
+    write_table(plan.indices);
+    write_table(plan.rows);
+    write_table(plan.joins);
+    write_table(plan.logical_row_by_packed);
+    file.close();
+    return static_cast<bool>(file);
+}
+
+inline std::shared_ptr<CalendarPlan> load_experiment_plan(
+    const char *directory, const CalendarKey &key, const std::vector<TaskInput> &tasks, uint32_t clusters
+) {
+    const uint64_t fingerprint = calendar_key_id(key);
+    std::ifstream file(experiment_plan_path(directory, fingerprint), std::ios::binary);
+    uint64_t sizes[4]{};
+    calendar_detail::Shape shape;
+    if (!file.read(reinterpret_cast<char *>(sizes), sizeof(sizes)) || sizes[0] != fingerprint ||
+        !calendar_detail::describe(tasks, clusters, {}, &shape) ||
+        sizes[1] != clusters * calendar_detail::lane_count + 1U || sizes[2] != shape.row_count || sizes[3] > sizes[2])
+        return {};
+    auto plan = std::make_shared<CalendarPlan>();
+    const auto read_table = [&](auto &table, size_t size) {
+        table.resize(size);
+        return static_cast<bool>(file.read(reinterpret_cast<char *>(table.data()), table.size() * sizeof(table[0])));
+    };
+    if (!read_table(plan->indices, sizes[1]) || !read_table(plan->rows, sizes[2]) ||
+        !read_table(plan->joins, sizes[3]) || !read_table(plan->logical_row_by_packed, sizes[2]) ||
+        !calendar_detail::validate_calendar_layout(tasks, clusters, shape, *plan) ||
+        !range_calendar_detail::plan_calendar_waits(tasks, plan->rows, plan->indices, plan->joins.size(), plan->waits))
+        return {};
+    return plan;
 }
 
 struct CalendarCache {
@@ -192,10 +254,10 @@ inline CalendarKey make_calendar_key(
     for (size_t id = 0; id < tasks.size(); ++id) {
         const auto &task = tasks[id];
         key.insert(
-            key.end(),
-            {task.active_mask, static_cast<uint64_t>(task.block_num), static_cast<uint64_t>(task.subtask_count),
-             task.sync_start, task.inline_completed, static_cast<uint64_t>(task.fanin_count),
-             static_cast<uint64_t>(task.graph_invocation), task.has_predicate, task.observe_cache}
+            key.end(), {task.active_mask, static_cast<uint64_t>(task.block_num),
+                        static_cast<uint64_t>(task.subtask_count), task.sync_start, task.inline_completed,
+                        static_cast<uint64_t>(task.fanin_count), static_cast<uint64_t>(task.graph_invocation),
+                        task.has_predicate, task.observe_cache, task.barrier_resources_available, task.may_defer}
         );
         for (uint32_t lane = 0; lane < PLATFORM_CORES_PER_BLOCKDIM; ++lane) {
             if ((task.active_mask & (1U << lane)) != 0) key.push_back(metadata[id].kernel_ids[lane]);
@@ -368,6 +430,12 @@ struct CalendarTraining {
                 .count()
         );
         const auto id = calendar_plan_id(*selected);
+        if (const char *directory = std::getenv("SIMPLER_TEST_SAVE_CALENDAR")) {
+            if (!save_experiment_plan(directory, key, *selected)) {
+                LOG_ERROR("A5 calendar experiment could not save plan=%016" PRIx64, id);
+                return;
+            }
+        }
         const auto rows = static_cast<uint32_t>(selected->logical_row_by_packed.size());
         const auto same_table = [](const auto &a, const auto &b) {
             return a.size() == b.size() && (a.empty() || std::memcmp(a.data(), b.data(), a.size() * sizeof(a[0])) == 0);

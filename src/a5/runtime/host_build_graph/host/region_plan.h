@@ -92,6 +92,7 @@ struct HostBodyTask {
     // Lowest internal Graph-heap byte offset accessed by this body task, or UINT64_MAX if none.
     uint64_t min_internal_offset{UINT64_MAX};
     CalendarArgumentPrefetch prefetch{};
+    bool may_defer{false};
 };
 
 struct HostGraphTemplate {
@@ -280,6 +281,8 @@ struct TaskInput {
     int32_t timing_slot{TASK_TIMING_SLOT_NONE};
     // Invalidate scalar L1 data cache before running because this task accesses reused heap memory.
     bool observe_cache{false};
+    bool barrier_resources_available{false};
+    bool may_defer{false};
 };
 
 // Fold only top-level joins with no payload, predicate or sync-start.

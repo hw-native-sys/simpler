@@ -719,8 +719,7 @@ struct alignas(64) ChipTaskSlotState {
     // Preserves external readiness until M publishes the shell. The two RMWs
     // hand off through this latch so either P sees the shell or M sees readiness.
     std::atomic<bool> graph_ready_latch{false};
-    // Keeps the record at one cache line.
-    uint8_t reserved[1];
+    bool may_defer{false};  // LaunchSpec allows deferred completion on at least one role.
 
     int32_t claim_block_range(int32_t block_limit, int32_t max_count, int32_t &start) {
         int16_t current = next_block_idx.load(std::memory_order_relaxed);
@@ -772,6 +771,7 @@ struct alignas(64) ChipTaskSlotState {
         reset_execution_state();
         task_kind = TaskKind::KERNEL;
         ed_flags = 0;
+        may_defer = false;
         initial_task_state = CHIP_TASK_PENDING;
         // Shape and attributes are assigned by the submitter; payload has its own initializer.
     }
@@ -832,6 +832,7 @@ struct alignas(64) ChipTaskStorage {
         slot.logical_block_num = initial.slot.logical_block_num;
         slot.active_mask = initial.slot.active_mask;
         slot.task_attrs = initial.slot.task_attrs;
+        slot.may_defer = initial.slot.may_defer;
         slot.task_kind = initial.slot.task_kind;
         slot.ed_flags = initial.slot.ed_flags;
         slot.initial_task_state = initial.slot.initial_task_state;

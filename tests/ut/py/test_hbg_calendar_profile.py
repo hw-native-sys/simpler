@@ -70,7 +70,8 @@ def test_nested_kernel_in_step_exports_without_double_counting(tmp_path, level, 
 
 
 @pytest.mark.parametrize("level", [2, 3, 4])
-def test_calendar_scheduler_tracks_preserve_role_and_defer_actor(tmp_path, level):
+@pytest.mark.parametrize("credit", [0, 1])
+def test_calendar_scheduler_tracks_preserve_role_and_defer_actor(tmp_path, level, credit):
     capture = Capture(
         runtime=HBG_RUNTIME,
         scheduler_model=CALENDAR_MODEL,
@@ -127,7 +128,7 @@ def test_calendar_scheduler_tracks_preserve_role_and_defer_actor(tmp_path, level
                 ("kernel_end", 62, 2, 0, 1, dict(dispatch_cycles=38, kernel_start_cycles=44, finish_cycles=64)),
                 ("defer_registered", 61, 0, 0, 0, dict(deferred_group=4)),
                 ("local_retired", 64, 0, 0, 0, {}),
-                ("completion_issue", 65, 2, 0, 1, dict(contribution=1)),
+                ("completion_issue", 65, 2, 0, 1, dict(contribution=credit)),
                 ("local_retired", 66, 2, 0, 1, {}),
                 ("defer_poll_begin", 70, 1, 1, 0, dict(deferred_group=4, source_worker_id=0)),
                 ("defer_signal_ready", 85, 1, 1, 0, dict(deferred_group=4, source_worker_id=0)),
@@ -172,6 +173,7 @@ def test_calendar_scheduler_tracks_preserve_role_and_defer_actor(tmp_path, level
     assert all("Kernel execution" not in e["name"] for e in scheduler)
     ready = [e for e in scheduler if e["ph"] == "i" and e["args"]["kind"] == "ready"]
     assert len({e["tid"] for e in ready}) == 2
+    assert sum(e["ph"] == "i" and e["args"]["kind"] == "completion_issue" for e in scheduler) == credit
     register = next(e for e in scheduler if e["ph"] == "i" and e["args"]["kind"] == "defer_registered")
     done = next(e for e in scheduler if e["ph"] == "i" and e["args"]["kind"] == "deferred_completion_issue")
     assert register["tid"] != done["tid"]

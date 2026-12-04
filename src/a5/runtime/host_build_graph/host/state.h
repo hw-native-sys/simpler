@@ -12,6 +12,9 @@
 
 #pragma once
 
+#include <cstdio>
+#include <cstdlib>
+
 #include <cinttypes>
 #include <cstddef>
 #include <cstdint>
@@ -255,6 +258,8 @@ inline int publish_calendar_state(
         } else if (!input.inline_completed) {
             input.sync_start = slot.task_attrs.requires_sync_start();
             input.has_predicate = slot.task_attrs.has_predicate();
+            input.may_defer = slot.may_defer;
+            input.barrier_resources_available = graph.invocations.empty();
             const uint8_t active_mask = task_metadata[t].active_mask.raw();
             const TaskPlacement placement = task_placement_from_active_mask(active_mask, &input.core_type_index);
             if (placement == TaskPlacement::UNSUPPORTED) {
@@ -396,6 +401,17 @@ inline int publish_calendar_state(
                 event.status = "HIT";
                 continue;
             }
+            if (const char *directory = std::getenv("SIMPLER_TEST_READ_CALENDAR")) {
+                auto loaded = load_experiment_plan(directory, key, phase.tasks, cluster_count);
+                if (!loaded) {
+                    LOG_ERROR("A5 calendar experiment could not replay key=%016" PRIx64, calendar_key_id(key));
+                    return false;
+                }
+                event.status = "REPLAY";
+                entry.plan = loaded;
+                cache->plans.try_emplace(key, std::move(loaded));
+                continue;
+            }
             if (const auto pending = cache->training.find(key); pending != cache->training.end()) {
                 entry.plan = pending->second.lock();
                 if (entry.plan) {
@@ -418,6 +434,10 @@ inline int publish_calendar_state(
             entry.sample = true;
             training[n] = sample;
             event.status = "MISS";
+        }
+        if (FILE *audit = range_calendar_detail::open_calendar_audit(); audit != nullptr) {
+            std::fprintf(audit, "RUN %" PRIu64 "\n", static_cast<uint64_t>(api->run_epoch()));
+            std::fclose(audit);
         }
         if (!build_range_calendar(
                 range_inputs, graph_plan, static_cast<uint32_t>(task_count), cluster_count, &calendar,
@@ -594,10 +614,38 @@ inline int publish_calendar_state(
             );
         }
         LOG_TIMING(
-            "A5 calendar: peer_single=%u peer_dual=%u peer_spmd_edges=%u peer_spmd_wait_rows=%u",
+            "A5 calendar: peer_single=%u peer_dual=%u peer_spmd_edges=%u peer_spmd_wait_rows=%u completion_barriers=%u "
+            "has_deferred_tasks=%u",
             calendar.peer_single_waits, calendar.peer_double_waits, calendar.peer_spmd_edges,
-            calendar.peer_spmd_wait_rows
+            calendar.peer_spmd_wait_rows, calendar.barrier_count, calendar_header.has_deferred_tasks
         );
+        const char *diagnostics = std::getenv("EP2_HANDOFF_DIR");
+        if (diagnostics != nullptr && calendar.barrier_count != 0) {
+            const std::string path = std::string(diagnostics) + "/handoff-" + std::to_string(getpid()) + ".log";
+            FILE *file = std::fopen(path.c_str(), "a");
+            if (file == nullptr) return false;
+            std::fprintf(
+                file, "EP2_PLAN pid=%d epoch=%" PRIu64 " barriers=%u\n", getpid(),
+                static_cast<uint64_t>(api->run_epoch()), calendar.barrier_count
+            );
+            std::map<uint32_t, uint32_t> source_by_wait;
+            for (const auto &wait : calendar.waits) {
+                if (wait.kind == RangeCalendarImage::WaitKind::BARRIER_DEFER ||
+                    wait.kind == RangeCalendarImage::WaitKind::COMPLETION)
+                    source_by_wait.emplace(wait.offset, wait.index);
+            }
+            for (const auto &patch : calendar.extras) {
+                const auto extra = calendar.load<CalendarExecutionExtra>(patch.offset);
+                if (extra.barrier_defer_wait_offset == 0) continue;
+                const auto source = source_by_wait.find(extra.barrier_defer_wait_offset);
+                if (source == source_by_wait.end()) continue;
+                std::fprintf(
+                    file, "EP2_HANDOFF pid=%d epoch=%" PRIu64 " source=%u target=%u\n", getpid(),
+                    static_cast<uint64_t>(api->run_epoch()), source->second, extra.task_id
+                );
+            }
+            if (std::fclose(file) != 0) return false;
+        }
         std::array<size_t, CALENDAR_FUSED_FANIN_MAX_PRODUCERS + 1> fusion_counts{};
         for (const auto &group : calendar.fused_fanins)
             ++fusion_counts[group.producer_count];

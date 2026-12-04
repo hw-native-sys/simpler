@@ -180,7 +180,13 @@ public:
     bool require_sync_start() const { return require_sync_start_; }
     void set_require_sync_start(bool v) { require_sync_start_ = v; }
 
+    // Covers every kernel role of this launch. A5 HBG can omit deferred
+    // completion handling when all roles are declared synchronous.
+    bool may_defer() const { return may_defer_; }
+    void set_may_defer(bool v) { may_defer_ = v; }
+
 private:
     int16_t block_num_{1};
     bool require_sync_start_{false};
+    bool may_defer_{false};
 };

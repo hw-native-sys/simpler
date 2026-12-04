@@ -154,7 +154,7 @@ bool validate_graph_image(const void *image, size_t bytes, uint64_t graph_key, s
         const TaskAttrs attrs(task.task_attrs);
         const auto mask = task.active_mask;
         const auto active = static_cast<uint32_t>(mask.count());
-        if (!mask.is_valid() || (task.heap_flags & ~GRAPH_SUBTASK_OBSERVE_CACHE) != 0 ||
+        if (!mask.is_valid() || (task.heap_flags & ~GRAPH_SUBTASK_OBSERVE_CACHE) != 0 || task.may_defer > 1 ||
             (task.ed_flags & ~simpler::hbg::recorded_dispatch::known_flags) != 0 || task.logical_block_num <= 0 ||
             task.tensor_count < 0 || task.tensor_count > MAX_TENSOR_ARGS || task.scalar_count < 0 ||
             task.scalar_count > MAX_SCALAR_ARGS || task.tensor_offset < 0 ||
