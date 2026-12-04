@@ -37,6 +37,7 @@
 #include "fixture.h"
 #include "native_run_context.h"
 #include "host/raii_scope_guard.h"
+#include "host/run_stream_pair.h"
 #include "host/kernel_pipeline_contract.h"
 #include "worker/pipeline_contract.h"
 #include "acl/acl.h"
@@ -361,23 +362,91 @@ private:
     int cpu_stream_{0};
     int core_stream_{0};
 };
-// Inject the stream-pair try-lock result at the retirement leaf, after the
-// real cooperative observer has recorded physical completion.
+// Hold the production stream-pair mutex in a concurrent query until the
+// test releases it. Both cooperative and blocking observers name the same owner.
 class GatedRetirementRunner : public FencedCompletionRunner {
 public:
-    bool release_retirement{false};
-    int pending_retirements{0};
+    GatedRetirementRunner() { EXPECT_EQ(pair_.ensure(), 0); }
+    ~GatedRetirementRunner() override { release_retirement(); }
 
-    int retire_completed_execution(ActiveExecution &active) override {
-        auto &prepared = *active.prepared;
-        if (prepared.pipeline_slot == 0 && !release_retirement) {
-            EXPECT_TRUE(prepared.physical_complete);
-            EXPECT_TRUE(prepared.resources_owned);
-            ++pending_retirements;
-            return SIMPLER_NATIVE_RUN_POLL_NOT_READY;
-        }
-        return FencedCompletionRunner::retire_completed_execution(active);
+    void release_retirement() {
+        if (!holder_.valid()) return;
+        if (!release_signaled_) release_.set_value();
+        holder_.get();
     }
+
+    bool gate_first_retirement{true};
+    bool release_on_wait{false};
+    int pending_retirements{0};
+    bool fail_diagnostics{false};
+    int diagnostic_calls{0};
+    RunStreamPair &pair() { return pair_; }
+    void set_lock_timeout_ms(int ms) { timeout_config_.stream_sync_timeout_ms = ms; }
+
+    LaunchTransactionResult launch_execution_impl(PreparedExecution &prepared, LaunchPermit permit) override {
+        auto result = FencedCompletionRunner::launch_execution_impl(prepared, std::move(permit));
+        if (result.progress == LaunchProgress::Complete) {
+            prepared.stream_owner = &pair_;
+            prepared.stream_lifetime = pair_.retain_aicore();
+            EXPECT_EQ(pair_.mark_submitted(&prepared), 0);
+        }
+        return result;
+    }
+    int poll_execution(const ActiveExecution &active) override { return poll_stream_pair_execution(active); }
+    int retire_completed_execution(ActiveExecution &active) override { return retire(active, false); }
+    int retire_execution_after_wait(ActiveExecution &active) override { return retire(active, true); }
+
+private:
+    int retire(ActiveExecution &active, bool after_wait) {
+        if (std::exchange(gate_first_retirement, false)) {
+            hold_pair(active.prepared.get());
+            if (after_wait && release_on_wait) {
+                EXPECT_EQ(poll_execution(active), SIMPLER_NATIVE_RUN_POLL_NOT_READY);
+                ++pending_retirements;
+                release_.set_value();
+                release_signaled_ = true;
+            }
+        }
+        const int rc = retire_stream_pair_execution(
+            active, after_wait,
+            [this](PreparedExecution &) {
+                ++diagnostic_calls;
+                if (std::exchange(fail_diagnostics, false)) throw std::bad_alloc();
+            },
+            [this](PreparedExecution &p) {
+                ++retire_execution_calls;
+                retire_run_fence(p);
+                p.resources_owned = false;
+            }
+        );
+        if (rc == SIMPLER_NATIVE_RUN_POLL_NOT_READY) ++pending_retirements;
+        return rc;
+    }
+
+    void hold_pair(const void *owner) {
+        std::promise<void> locked;
+        auto acquired = locked.get_future();
+        holder_ = std::async(std::launch::async, [this, owner, locked = std::move(locked)]() mutable {
+            pair_.poll(owner, [&](void *, void *) {
+                locked.set_value();
+                release_.get_future().wait();
+                return SIMPLER_NATIVE_RUN_POLL_NOT_READY;
+            });
+        });
+        acquired.get();
+    }
+    bool release_signaled_{false};
+    RunStreamPair pair_{
+        [this](void **out) {
+            *out = this;
+            return 0;
+        },
+        [](void *) {
+            return 0;
+        }
+    };
+    std::promise<void> release_;
+    std::future<void> holder_;
 };
 }  // namespace
 
@@ -1630,7 +1699,7 @@ TEST_F(NativeAdmissionTest, CooperativeObservationKeepsProofWhileRetirementIsPen
     EXPECT_EQ(control().d2h_calls, 0u);
     EXPECT_EQ(first.bytes, std::vector<uint8_t>(first.bytes.size(), 0x71));
 
-    runner.release_retirement = true;
+    runner.release_retirement();
     ASSERT_EQ(simpler_progress_run_observation(&runner, first.storage, &complete), 0);
     EXPECT_EQ(complete, 1);
     EXPECT_EQ(runner.retire_execution_calls, 1);
@@ -1647,13 +1716,86 @@ TEST_F(NativeAdmissionTest, CooperativeObservationKeepsProofWhileRetirementIsPen
     EXPECT_EQ(runner.reservations(), 0u);
 }
 
-TEST_F(NativeAdmissionTest, CooperativeRetirementPendingDoesNotPoisonProgramLane) {
+TEST_F(NativeAdmissionTest, CooperativeRetryCleansUpAfterBlockingRetirementAndJoinedOwner) {
+    GatedRetirementRunner runner;
+    runner.use_inout_argument();
+    Attempt call(runner, 0, 10);
+    ASSERT_EQ(call.prepare(), 0);
+    ASSERT_EQ(simpler_launch_run(&runner, call.storage), 0);
+    runner.gate_first_retirement = false;
+    int joined_owner = 0;
+    ASSERT_EQ(runner.pair().mark_submitted(&joined_owner), 0);
+    runner.fail_diagnostics = true;
+    ASSERT_EQ(simpler_wait_run_completion(&runner, call.storage), PTO_RUNTIME_ERR_INTERNAL);
+    EXPECT_EQ(runner.diagnostic_calls, 1);
+    EXPECT_EQ(runner.recovery_calls, 0);
+    EXPECT_EQ(runner.retire_execution_calls, 0);
+    EXPECT_TRUE(runner.holds_epoch(10));
+    EXPECT_EQ(control().d2h_calls, 0u);
+    ASSERT_EQ(runner.pair().live_owner_count(), 1u);
+    ASSERT_EQ(runner.pair().retire(RunStreamPair::CompletionStatus::Complete, &joined_owner), 0);
+    int complete = 0;
+    ASSERT_EQ(simpler_progress_run_observation(&runner, call.storage, &complete), 0);
+    EXPECT_EQ(complete, 1);
+    EXPECT_EQ(runner.diagnostic_calls, 2);
+    EXPECT_EQ(runner.retire_execution_calls, 1);
+    ASSERT_EQ(simpler_progress_run_observation(&runner, call.storage, &complete), 0);
+    EXPECT_EQ(runner.retire_execution_calls, 1);
+    EXPECT_EQ(runner.reservations(), 0u);
+    EXPECT_EQ(control().d2h_calls, 0u);
+    ASSERT_EQ(simpler_wait_run(&runner, call.storage), 0);
+    ASSERT_EQ(simpler_finalize_run(&runner, call.storage), 0);
+    EXPECT_EQ(control().d2h_calls, 1u);
+    EXPECT_FALSE(runner.holds_epoch(10));
+
+    Attempt next(runner, 0, 11);
+    ASSERT_EQ(next.prepare(), 0);
+    ASSERT_EQ(simpler_launch_run(&runner, next.storage), 0);
+    ASSERT_EQ(simpler_wait_run_completion(&runner, next.storage), 0);
+    ASSERT_EQ(simpler_wait_run(&runner, next.storage), 0);
+    ASSERT_EQ(simpler_finalize_run(&runner, next.storage), 0);
+    EXPECT_EQ(runner.retire_execution_calls, 2);
+    EXPECT_EQ(runner.recovery_calls, 0);
+}
+
+TEST_F(NativeAdmissionTest, BlockingRetirementLockTimeoutPreservesRunForRetry) {
+    GatedRetirementRunner runner;
+    Attempt call(runner, 0, 10);
+    ASSERT_EQ(call.prepare(), 0);
+    ASSERT_EQ(simpler_launch_run(&runner, call.storage), 0);
+    runner.set_lock_timeout_ms(25);
+    const auto start = std::chrono::steady_clock::now();
+    EXPECT_EQ(simpler_wait_run_completion(&runner, call.storage), PTO_RUNTIME_ERR_INTERNAL);
+    EXPECT_GE(std::chrono::steady_clock::now() - start, std::chrono::milliseconds(25));
+    EXPECT_EQ(runner.retire_execution_calls, 0);
+    EXPECT_EQ(control().d2h_calls, 0u);
+    EXPECT_TRUE(runner.holds_epoch(10));
+    runner.release_retirement();
+    ASSERT_EQ(simpler_wait_run_completion(&runner, call.storage), 0);
+    EXPECT_EQ(runner.retire_execution_calls, 1);
+    ASSERT_EQ(simpler_wait_run(&runner, call.storage), 0);
+    ASSERT_EQ(simpler_finalize_run(&runner, call.storage), 0);
+    EXPECT_EQ(runner.reservations(), 0u);
+}
+
+static void check_retirement_pending_program_lane(bool blocking) {
     GatedRetirementRunner runner;
     ASSERT_TRUE(runner.set_run_resource_grant(2));
     runner.use_inout_argument();
     ChipWorker worker;
     bind_program_lane(worker, runner);
     worker.progress_run_observation_fn_ = simpler_progress_run_observation;
+    if (blocking) {
+        // Keep the initial lane probe pending so wait_until enters the blocking C API.
+        worker.poll_run_fn_ = [](void *, void *) {
+            return static_cast<int>(SIMPLER_NATIVE_RUN_POLL_NOT_READY);
+        };
+        runner.release_on_wait = true;
+    }
+    auto reset_worker = RAIIScopeGuard([&]() {
+        worker.initialized_ = false;
+        worker.device_ctx_ = nullptr;
+    });
     {
         ChipRunLane lane(worker);
         CallConfig config{};
@@ -1688,17 +1830,18 @@ TEST_F(NativeAdmissionTest, CooperativeRetirementPendingDoesNotPoisonProgramLane
         EXPECT_TRUE(first.launched());
         set_result(0, 0x42);
         control().events_complete = true;
-        // Real ChipWorker -> C API -> gated retirement leaf: a pending result
-        // must keep the lane live and must not deliver a HOST output.
-        EXPECT_FALSE(first.progress_observation());
-        EXPECT_FALSE(first.lane_poisoned());
-        EXPECT_FALSE(first.execution_ended());
+        if (!blocking) {
+            EXPECT_FALSE(first.progress_observation());
+            EXPECT_FALSE(first.lane_poisoned());
+            EXPECT_FALSE(first.execution_ended());
+            EXPECT_EQ(runner.pending_retirements, 1);
+            EXPECT_EQ(host[0], std::vector<uint8_t>(host[0].size(), 0x71));
+            runner.release_retirement();
+            EXPECT_TRUE(first.progress_observation());
+            EXPECT_TRUE(first.execution_ended());
+        }
+        ASSERT_NO_THROW(ASSERT_TRUE(first.wait_until(ChipRun::Deadline::max())));
         EXPECT_EQ(runner.pending_retirements, 1);
-        EXPECT_EQ(host[0], std::vector<uint8_t>(host[0].size(), 0x71));
-        runner.release_retirement = true;
-        EXPECT_TRUE(first.progress_observation());
-        EXPECT_TRUE(first.execution_ended());
-        EXPECT_NO_THROW(EXPECT_TRUE(first.wait_until(ChipRun::Deadline::max())));
         EXPECT_EQ(host[0], std::vector<uint8_t>(host[0].size(), 0x42));
         EXPECT_TRUE(second.launched());
         set_result(1, 0x53);
@@ -1714,8 +1857,14 @@ TEST_F(NativeAdmissionTest, CooperativeRetirementPendingDoesNotPoisonProgramLane
         EXPECT_FALSE(third.lane_poisoned());
         EXPECT_NO_THROW(lane.close());
     }
-    worker.initialized_ = false;
-    worker.device_ctx_ = nullptr;
+}
+
+TEST_F(NativeAdmissionTest, CooperativeRetirementPendingDoesNotPoisonProgramLane) {
+    check_retirement_pending_program_lane(false);
+}
+
+TEST_F(NativeAdmissionTest, BlockingRetirementPendingDoesNotPoisonProgramLane) {
+    check_retirement_pending_program_lane(true);
 }
 
 // Physical proof and its native resource retirement have one owner.

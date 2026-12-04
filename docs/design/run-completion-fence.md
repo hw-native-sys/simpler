@@ -498,6 +498,11 @@ propagation on hardware.
 Physical retirement is separate: poll queries own completion and actual wait
 consumption, and the internal `simpler_wait_run_completion` blocks on those
 same events under the existing timeout when admission needs physical capacity.
+On A2/A3 the blocking observer then waits up to the configured stream timeout
+to retire the named stream-pair owner. A lock timeout retains the execution for
+a later attempt. Its stream lease and slot remain held through diagnostics.
+The active execution retains its own proof of stream-owner retirement so a
+later poll can resume cleanup even after a joined run retires on the pair.
 Neither operation synchronizes the whole streams or consumes a semantic result.
 An event/observer error without independent stop proof retains unknown debt.
 

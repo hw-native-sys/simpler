@@ -112,6 +112,7 @@ public:
     void abandon_prepared_execution(PreparedExecution &prepared) noexcept override;
     int poll_execution(const ActiveExecution &active) override;
     int retire_completed_execution(ActiveExecution &active) override;
+    int retire_execution_after_wait(ActiveExecution &active) override;
     DrainOutcome drain_execution(ActiveExecution &active) override;
     bool can_accept_run() const override { return !device_unusable_.load(std::memory_order_acquire); }
     // provision/abandon_native_run_resources keep the base no-op: preparation
@@ -290,6 +291,8 @@ protected:
     bool arch_run_resources_are_replaceable() const override { return run_streams_.grant_is_replaceable(); }
 
 private:
+    int retire_stream_execution(ActiveExecution &active, bool after_wait);
+    void collect_retirement_diagnostics(PreparedExecution &prepared);
     int create_run_stream(void **out);
     int ensure_run_streams();
     // Retires the run pair on behalf of `owner`, the PreparedExecution that

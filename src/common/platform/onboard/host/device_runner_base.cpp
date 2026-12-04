@@ -4976,6 +4976,24 @@ int DeviceRunnerBase::record_run_boundary(
     return rc;
 }
 
+int DeviceRunnerBase::poll_stream_pair_execution(const ActiveExecution &active) {
+    if (active.prepared == nullptr) return SIMPLER_NATIVE_RUN_POLL_ERROR;
+    const PreparedExecution &prepared = *active.prepared;
+    // The pair still gates the query: it owns the try-lock against a concurrent
+    // retirement, the per-owner submitter check, and that run's sticky terminal
+    // result. Completion uses the run's bound handles, including the no-boundary
+    // fallback inside poll_run_fence. A second run may have submitted on the
+    // same pair; the named owner's result belongs only to this run.
+    if (prepared.stream_owner == nullptr) return SIMPLER_NATIVE_RUN_POLL_ERROR;
+    return prepared.stream_owner->poll(
+        &prepared,
+        [this, &prepared](void *, void *) {
+            return poll_run_fence(prepared);
+        },
+        &active.stream_retirement
+    );
+}
+
 int DeviceRunnerBase::poll_run_fence(const PreparedExecution &prepared) {
     if (prepared.caller_stream != nullptr) {
         const auto completion = submission_storage_[prepared.pipeline_slot]->caller_order->poll(prepared.identity);

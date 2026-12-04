@@ -90,6 +90,33 @@ void run_once(RunStreamPair &pair, const void *owner) {
     ASSERT_EQ(pair.retire(CompletionStatus::Complete, owner), 0);
 }
 
+TEST(RunStreamPair, ProvenRetirementRemovesOnlyNamedOwnerAndRetainsObserverLease) {
+    FakeStreams fake;
+    auto pair = make_pair(fake);
+    ASSERT_EQ(pair.ensure(), 0);
+    auto lease = pair.retain();
+    ASSERT_EQ(pair.mark_submitted(kOwnerA), 0);
+    const std::chrono::milliseconds timeout(100);
+    RunStreamPair::RetirementReceipt first, second;
+    EXPECT_EQ(pair.retire_proven(kOwnerB, timeout, second), PTO_RUNTIME_ERR_INVALID_STATE);
+    ASSERT_EQ(pair.mark_submitted(kOwnerB), 0);
+    ASSERT_EQ(pair.retire_proven(kOwnerA, timeout, first), 0);
+    EXPECT_EQ(pair.live_owner_count(), 1u);
+    auto pending = [](void *, void *) {
+        return SIMPLER_NATIVE_RUN_POLL_NOT_READY;
+    };
+    EXPECT_EQ(pair.poll(kOwnerA, pending), SIMPLER_NATIVE_RUN_POLL_COMPLETE);
+    EXPECT_EQ(pair.poll(kOwnerB, pending), SIMPLER_NATIVE_RUN_POLL_NOT_READY);
+    ASSERT_EQ(pair.retire_proven(kOwnerB, timeout, second), 0);
+    EXPECT_EQ(pair.poll(kOwnerA, pending), SIMPLER_NATIVE_RUN_POLL_ERROR);
+    EXPECT_EQ(pair.poll(kOwnerA, pending, &second), SIMPLER_NATIVE_RUN_POLL_ERROR);
+    EXPECT_EQ(pair.poll(kOwnerA, pending, &first), SIMPLER_NATIVE_RUN_POLL_COMPLETE);
+    EXPECT_FALSE(pair.exclusive_available());
+    EXPECT_EQ(lease->aicore, pair.aicore());
+    lease.reset();
+    EXPECT_TRUE(pair.exclusive_available());
+}
+
 TEST(RunStreamPair, RetiredPairIsReusedWithoutCodePublication) {
     FakeStreams fake;
     RunStreamPair pair = make_pair(fake);

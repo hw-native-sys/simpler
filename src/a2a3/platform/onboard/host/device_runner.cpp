@@ -537,41 +537,31 @@ int DeviceRunner::prepare_execution(
     return 0;
 }
 
-int DeviceRunner::poll_execution(const ActiveExecution &active) {
-    if (active.prepared == nullptr) return SIMPLER_NATIVE_RUN_POLL_ERROR;
-    const PreparedExecution &prepared = *active.prepared;
-    // The pair still gates the query: it owns the try-lock against a concurrent
-    // retirement, the per-owner submitter check, and that run's sticky terminal
-    // result. Completion uses the run's bound handles, including the no-boundary
-    // fallback inside poll_run_fence. A second run may have submitted on the
-    // same pair; the named owner's result belongs only to this run.
-    if (prepared.stream_owner == nullptr) return SIMPLER_NATIVE_RUN_POLL_ERROR;
-    return prepared.stream_owner->poll(&prepared, [this, &prepared](void *, void *) {
-        return poll_run_fence(prepared);
-    });
+int DeviceRunner::poll_execution(const ActiveExecution &active) { return poll_stream_pair_execution(active); }
+
+int DeviceRunner::retire_completed_execution(ActiveExecution &active) { return retire_stream_execution(active, false); }
+
+int DeviceRunner::retire_execution_after_wait(ActiveExecution &active) { return retire_stream_execution(active, true); }
+
+int DeviceRunner::retire_stream_execution(ActiveExecution &active, bool after_wait) {
+    return retire_stream_pair_execution(
+        active, after_wait,
+        [this](PreparedExecution &prepared) {
+            collect_retirement_diagnostics(prepared);
+        },
+        [this](PreparedExecution &prepared) {
+            cleanup_execution(prepared, true);
+        }
+    );
 }
 
-int DeviceRunner::retire_completed_execution(ActiveExecution &active) {
-    if (active.prepared == nullptr) return SIMPLER_NATIVE_RUN_POLL_ERROR;
-    PreparedExecution &prepared = *active.prepared;
-    if (!prepared.resources_owned)
-        return prepared.physical_complete ? SIMPLER_NATIVE_RUN_POLL_COMPLETE : SIMPLER_NATIVE_RUN_POLL_ERROR;
-    const int poll_rc = poll_execution(active);
-    if (poll_rc != SIMPLER_NATIVE_RUN_POLL_COMPLETE) return poll_rc;
-    prepared.physical_complete = true;
-    const int wait_rc = poll_boundary_waits(prepared);
-    if (wait_rc != SIMPLER_NATIVE_RUN_POLL_COMPLETE) return wait_rc;
+void DeviceRunner::collect_retirement_diagnostics(PreparedExecution &prepared) {
     const int diagnostics_rc =
         teardown_shared_collectors_after_run(prepared.dfx, prepared.pipeline_slot, prepared.identity.run_epoch, true);
     prepared.retirement_diagnostics_rc = diagnostics_rc;
     read_device_wall_ns(prepared.pipeline_slot);
     emit_device_dep_gen_graph(prepared.dfx, prepared.identity.run_epoch, true, false);
     print_handshake_results(prepared.kernel_args, prepared.num_aicore);
-    prepared.aicore_retirement_attempted = true;
-    const int retire_rc = retire_run_aicore_stream(prepared, RunStreamPair::CompletionStatus::Complete);
-    if (retire_rc != 0) return SIMPLER_NATIVE_RUN_POLL_ERROR;
-    cleanup_execution(prepared, true);
-    return SIMPLER_NATIVE_RUN_POLL_COMPLETE;
 }
 
 DrainOutcome DeviceRunner::drain_execution(ActiveExecution &active) {

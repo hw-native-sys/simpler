@@ -1786,6 +1786,7 @@ public:
 
         std::unique_ptr<PreparedExecution> prepared;
         LaunchProgress progress{LaunchProgress::NotStarted};
+        RunStreamPair::RetirementReceipt stream_retirement;
     };
 
     /**
@@ -1971,6 +1972,8 @@ public:
     // Releases execution resources only after a nonblocking last-use proof.
     // The live call retains its original streams and result storage for wait.
     virtual int retire_completed_execution(ActiveExecution &active) { return poll_execution(active); }
+    // Called only after wait_execution_proofs succeeds.
+    virtual int retire_execution_after_wait(ActiveExecution &active) { return retire_completed_execution(active); }
     // Prove the own boundaries and named waits. The native run context owns
     // the subsequent execution and workspace retirement as one sequence.
     virtual int wait_execution_proofs(ActiveExecution &active);
@@ -2221,6 +2224,51 @@ public:
 protected:
     // No value means one physical synchronization still needs progress.
     std::optional<int> advance_execution_proofs(ActiveExecution &active, bool cooperative);
+
+    int poll_stream_pair_execution(const ActiveExecution &active);
+
+    template <typename Diagnose, typename Cleanup>
+    int retire_stream_pair_execution(ActiveExecution &active, bool after_wait, Diagnose diagnose, Cleanup cleanup) {
+        if (!active.prepared || (after_wait && !active.prepared->physical_complete))
+            return after_wait ? static_cast<int>(PTO_RUNTIME_ERR_INVALID_STATE) : SIMPLER_NATIVE_RUN_POLL_ERROR;
+        auto &prepared = *active.prepared;
+        if (!prepared.resources_owned)
+            return prepared.physical_complete ? SIMPLER_NATIVE_RUN_POLL_COMPLETE : SIMPLER_NATIVE_RUN_POLL_ERROR;
+        if (!prepared.stream_owner)
+            return after_wait ? static_cast<int>(PTO_RUNTIME_ERR_INVALID_STATE) : SIMPLER_NATIVE_RUN_POLL_ERROR;
+        if (after_wait) {
+            if (!prepared.aicore_retirement_attempted) {
+                const int rc = prepared.stream_owner->retire_proven(
+                    &prepared, std::chrono::milliseconds(timeout_config_.stream_sync_timeout_ms),
+                    active.stream_retirement
+                );
+                if (rc != 0) {
+                    LOG_ERROR(
+                        "Could not retire proven stream owner for epoch %llu: %d",
+                        static_cast<unsigned long long>(prepared.identity.run_epoch), rc
+                    );
+                    return rc;
+                }
+                prepared.aicore_retirement_attempted = true;
+            }
+            note_prepared_waits_consumed(prepared.identity);
+        } else {
+            const int poll_rc = poll_stream_pair_execution(active);
+            if (poll_rc != SIMPLER_NATIVE_RUN_POLL_COMPLETE) return poll_rc;
+            prepared.physical_complete = true;
+            const int wait_rc = poll_boundary_waits(prepared);
+            if (wait_rc != SIMPLER_NATIVE_RUN_POLL_COMPLETE) return wait_rc;
+        }
+        // The execution holds its slot and original lease while diagnostics can throw.
+        diagnose(prepared);
+        if (!prepared.aicore_retirement_attempted) {
+            const int rc = prepared.stream_owner->retire(RunStreamPair::CompletionStatus::Complete, &prepared);
+            if (rc != 0) return SIMPLER_NATIVE_RUN_POLL_ERROR;
+            prepared.aicore_retirement_attempted = true;
+        }
+        cleanup(prepared);
+        return SIMPLER_NATIVE_RUN_POLL_COMPLETE;
+    }
 
     // Architecture-specific bind used by attach_current_thread and teardown.
     virtual int bind_current_thread(int device_id);

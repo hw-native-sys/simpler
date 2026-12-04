@@ -12,6 +12,7 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <functional>
 #include <mutex>
@@ -68,6 +69,13 @@ public:
     using DestroyFn = std::function<int(void *stream)>;
     enum class CompletionStatus { Unproven, Complete };
 
+    // Kept by one active execution through cleanup. The pair mutex protects
+    // publication and lookup, including queries racing with retirement.
+    class RetirementReceipt {
+        friend class RunStreamPair;
+        const void *owner_{nullptr};
+    };
+
     RunStreamPair(CreateFn create, DestroyFn destroy) :
         create_(std::move(create)),
         destroy_(std::move(destroy)) {}
@@ -81,7 +89,7 @@ public:
      * recorded state alone.
      */
     int ensure() {
-        std::lock_guard<std::mutex> lock(mutex_);
+        std::lock_guard lock(mutex_);
         const int reclaim_rc = reclaim_locked();
         if (reclaim_rc != 0) return reclaim_rc;
         if (aicpu_ == nullptr) {
@@ -124,14 +132,14 @@ public:
 
     /** Mark the AICore stream stale after new AICore code is published. */
     void mark_stale() {
-        std::lock_guard<std::mutex> lock(mutex_);
+        std::lock_guard lock(mutex_);
         stale_ = true;
     }
 
     /** Make this run's submission visible to poll, in submission order. */
     int mark_submitted(const void *owner, void *core_stream = nullptr, void *borrowed_cpu = nullptr) {
         if (owner == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
-        std::lock_guard<std::mutex> lock(mutex_);
+        std::lock_guard lock(mutex_);
         if (borrowed_cpu == nullptr && (aicpu_ == nullptr || aicore_ == nullptr)) return PTO_RUNTIME_ERR_INTERNAL;
         if (borrowed_cpu != nullptr && core_stream == nullptr) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
         if (owner_count_ >= owners_.size()) return PTO_RUNTIME_ERR_INTERNAL;
@@ -163,11 +171,13 @@ public:
      * or one whose unproven retirement cleared its completion, answers ERROR.
      */
     template <typename QueryPairFn>
-    int poll(const void *owner, QueryPairFn &&query) {
-        std::unique_lock<std::mutex> lock(mutex_, std::try_to_lock);
+    int poll(const void *owner, QueryPairFn &&query, const RetirementReceipt *receipt = nullptr) {
+        std::unique_lock lock(mutex_, std::try_to_lock);
         if (!lock.owns_lock()) return SIMPLER_NATIVE_RUN_POLL_NOT_READY;
         OwnerSlot *slot = find_owner(owner);
         if (slot == nullptr) {
+            if (owner != nullptr && receipt != nullptr && receipt->owner_ == owner)
+                return SIMPLER_NATIVE_RUN_POLL_COMPLETE;
             const bool sticky = owner != nullptr && owner == last_retired_owner_ && last_retired_complete_;
             return sticky ? SIMPLER_NATIVE_RUN_POLL_COMPLETE : SIMPLER_NATIVE_RUN_POLL_ERROR;
         }
@@ -192,16 +202,14 @@ public:
      * submitted retires nothing.
      */
     int retire(CompletionStatus completion_status, const void *owner) {
-        std::lock_guard<std::mutex> lock(mutex_);
+        std::lock_guard lock(mutex_);
         if (owner == nullptr || find_owner(owner) == nullptr) return 0;
         // Publish the proven terminal state before destroying the handle. Poll
         // either finishes its in-flight query first or observes this result.
         // An error-path retirement clears a completion that raced ahead of a
         // later failing sync, so the sync error remains authoritative.
         const bool current_generation = find_owner(owner)->streams == lease_;
-        erase_owner(owner);
-        last_retired_owner_ = owner;
-        last_retired_complete_ = completion_status == CompletionStatus::Complete;
+        publish_retirement(owner, completion_status);
         if (completion_status == CompletionStatus::Complete || !current_generation) return 0;
         if (owner_count_ != 0) {
             stale_ = true;
@@ -219,9 +227,20 @@ public:
         return 0;
     }
 
+    // Caller has already proved both device boundaries and their queued waits.
+    // A lock timeout leaves the live owner and its original handles intact.
+    int retire_proven(const void *owner, std::chrono::milliseconds timeout, RetirementReceipt &receipt) {
+        std::unique_lock lock(mutex_, std::defer_lock);
+        if (!lock.try_lock_for(timeout)) return PTO_RUNTIME_ERR_INTERNAL;
+        if (find_owner(owner) == nullptr) return PTO_RUNTIME_ERR_INVALID_STATE;
+        publish_retirement(owner, CompletionStatus::Complete);
+        receipt.owner_ = owner;
+        return 0;
+    }
+
     /** Destroy both streams, keeping a handle whose destroy failed. */
     int destroy() {
-        std::lock_guard<std::mutex> lock(mutex_);
+        std::lock_guard lock(mutex_);
         if (lease_.use_count() > 1) return PTO_RUNTIME_ERR_INVALID_STATE;
         for (const auto &old : retired_)
             if (old.use_count() > 1) return PTO_RUNTIME_ERR_INVALID_STATE;
@@ -248,7 +267,7 @@ public:
 
     /** Forget both handles after a device reset without invoking destroy_. */
     void abandon() {
-        std::lock_guard<std::mutex> lock(mutex_);
+        std::lock_guard lock(mutex_);
         aicpu_ = nullptr;
         aicore_ = nullptr;
         lease_->aicpu = nullptr;
@@ -269,7 +288,7 @@ public:
     // The pair keeps ownership of the actual handle; the call keeps this
     // lifetime reference until its explicit observer no longer uses it.
     std::shared_ptr<void> retain_aicore() const {
-        std::lock_guard<std::mutex> lock(mutex_);
+        std::lock_guard lock(mutex_);
         return lease_;
     }
 
@@ -286,20 +305,20 @@ public:
      * being finished has to ask rather than assume the destroy succeeded.
      */
     bool retired() const {
-        std::lock_guard<std::mutex> lock(mutex_);
+        std::lock_guard lock(mutex_);
         return aicpu_ == nullptr && aicore_ == nullptr && retired_.empty();
     }
     size_t created_count() const { return created_count_.load(std::memory_order_relaxed); }
     /** How many runs have submitted on this pair and not yet retired. */
     size_t live_owner_count() const {
-        std::lock_guard<std::mutex> lock(mutex_);
+        std::lock_guard lock(mutex_);
         return owner_count_;
     }
 
     // Physical retirement alone does not release a stream-wide observer.
     // An exclusive user may reuse this pair only after the last such lease ends.
     bool exclusive_available() const {
-        std::lock_guard<std::mutex> lock(mutex_);
+        std::lock_guard lock(mutex_);
         return owner_count_ == 0 && lease_.use_count() == 1 && retired_.empty();
     }
 
@@ -312,17 +331,17 @@ public:
      * ordinary path instead of turning a fallback into a launch failure.
      */
     bool aicore_replacement_pending() const {
-        std::lock_guard<std::mutex> lock(mutex_);
+        std::lock_guard lock(mutex_);
         return stale_ || aicore_ == nullptr;
     }
 
     std::shared_ptr<const Lease> retain() {
-        std::lock_guard<std::mutex> lock(mutex_);
+        std::lock_guard lock(mutex_);
         if (aicpu_ == nullptr || aicore_ == nullptr) return {};
         return lease_;
     }
     int reclaim() {
-        std::lock_guard<std::mutex> lock(mutex_);
+        std::lock_guard lock(mutex_);
         return reclaim_locked();
     }
 
@@ -359,7 +378,10 @@ private:
         return nullptr;
     }
 
-    void erase_owner(const void *owner) {
+    void publish_retirement(const void *owner, CompletionStatus completion_status) {
+        last_retired_owner_ = owner;
+        last_retired_complete_ = completion_status == CompletionStatus::Complete;
+
         for (size_t i = 0; i < owner_count_; ++i) {
             if (owners_[i].owner != owner) continue;
             for (size_t j = i + 1; j < owner_count_; ++j)
@@ -370,7 +392,7 @@ private:
         }
     }
 
-    mutable std::mutex mutex_;
+    mutable std::timed_mutex mutex_;
     void *aicpu_{nullptr};
     void *aicore_{nullptr};
     // Runs that submitted and have not retired, in submission order. As many as
@@ -400,13 +422,13 @@ public:
      * run that holds it, so the table is settled before the first submission.
      */
     bool grant_is_replaceable() const {
-        std::lock_guard<std::mutex> lock(mutex_);
+        std::lock_guard lock(mutex_);
         return owner_count_ == 0;
     }
 
     /** Adopt a built table. Never throws, so a multi-owner grant cannot half-apply. */
     void commit(Storage &&built) noexcept {
-        std::lock_guard<std::mutex> lock(mutex_);
+        std::lock_guard lock(mutex_);
         owners_.swap(built);
     }
 
