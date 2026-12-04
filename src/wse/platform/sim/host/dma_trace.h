@@ -18,6 +18,7 @@ namespace wse {
 class DmaTrace {
 public:
     uint64_t sync_base{};
+    uint32_t gm_domain_id{};
     bool swimlane{};
     void observe(const DmaTraceEntry &entry) noexcept;
     bool write(std::ostream &out) const;

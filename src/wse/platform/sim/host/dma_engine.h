@@ -21,7 +21,8 @@ namespace wse {
 enum class DmaPhase { Submit, Begin, Complete };
 struct DmaTraceEntry {
     DmaPhase phase;
-    uint32_t core, pe, src_core;
+    uint32_t core, pe;
+    int32_t src_core;
     DmaEvent event;
     DmaTransfer transfer;
     uint64_t src_offset, dst_offset, timestamp_ns;
@@ -31,7 +32,7 @@ using DmaObserver = std::function<void(const DmaTraceEntry &)>;
 
 class DmaEngine {
 public:
-    DmaEngine(uint32_t core, const std::vector<MemoryWindow> &windows);
+    DmaEngine(uint32_t core, const std::vector<MemoryWindow> &windows, MemoryWindow home_gm);
     ~DmaEngine();
     DmaPort port();
     void bind(DmaDescriptor *slots, DmaCompletionWord *words, MemoryWindow app_sync, DmaObserver observer = {});
@@ -46,6 +47,7 @@ private:
     DmaTraceEntry record(DmaPhase phase, uint32_t slot) const;
     const uint32_t core_;
     const std::vector<MemoryWindow> windows_;
+    const MemoryWindow home_gm_;
     std::mutex mutex_;
     std::condition_variable changed_;
     bool accepting_ = false, stopping_ = false;
