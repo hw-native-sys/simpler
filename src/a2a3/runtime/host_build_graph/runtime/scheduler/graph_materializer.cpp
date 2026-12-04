@@ -36,7 +36,7 @@ int32_t GraphMaterializer::run(SchedulerContext &scheduler, Runtime *runtime, in
         if (slot->task_kind != TaskKind::GRAPH) continue;
 #if SIMPLER_DFX
         const TaskId identity = slot->to_descriptor().task_id;
-        const uint64_t shell_start =
+        const uint64_t init_start =
             scheduler.chip_swimlane_level_ >= ChipSwimlaneLevel::SCHED_PHASES ? get_sys_cnt_aicpu() : 0;
 #endif
         GraphExecution *execution = scheduler.sched_->initialize_graph_shell(*slot, image, thread_idx);
@@ -45,17 +45,6 @@ int32_t GraphMaterializer::run(SchedulerContext &scheduler, Runtime *runtime, in
             result_code = -1;
             break;
         }
-#if SIMPLER_DFX
-        if (shell_start != 0) {
-            chip_swimlane_aicpu_record_task_phase(
-                thread_idx, SchedPhaseKind::GraphShellInit, shell_start, get_sys_cnt_aicpu(), 0, identity, 0
-            );
-        }
-#endif
-#if SIMPLER_DFX
-        const uint64_t topology_start =
-            scheduler.chip_swimlane_level_ >= ChipSwimlaneLevel::SCHED_PHASES ? get_sys_cnt_aicpu() : 0;
-#endif
         if (!graph_execution_prepare_topology(*execution, image)) {
             scheduler.fail_scheduler(runtime, thread_idx, SIMPLER_ERROR_INVALID_ARGS);
             result_code = -1;
@@ -63,19 +52,11 @@ int32_t GraphMaterializer::run(SchedulerContext &scheduler, Runtime *runtime, in
         }
 #if SIMPLER_DFX
         SchedulerState::graph_trace_record(
-            thread_idx, SchedPhaseKind::GraphLocalize, shell_start, identity,
+            thread_idx, SchedPhaseKind::GraphLocalize, init_start, identity,
             static_cast<uint32_t>(execution->task_count)
         );
 #endif
         progress_.fetch_add(1, std::memory_order_release);
-#if SIMPLER_DFX
-        if (topology_start != 0) {
-            chip_swimlane_aicpu_record_task_phase(
-                thread_idx, SchedPhaseKind::GraphTopologyInit, topology_start, get_sys_cnt_aicpu(), 0, identity,
-                static_cast<uint32_t>(execution->task_count)
-            );
-        }
-#endif
         while (scheduler.check_latched_sched_error(thread_idx, header, runtime) != LoopAction::BREAK_LOOP) {
 #if SIMPLER_DFX
             uint64_t start =

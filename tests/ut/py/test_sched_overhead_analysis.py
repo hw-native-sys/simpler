@@ -351,6 +351,22 @@ def test_parse_scheduler_counts_hbg_p_thread_standalone_phases():
     assert threads[0]["phases_seen"] == {"resolve", "async_poll", "dummy", "idle"}
 
 
+def test_resolution_intake_counts_as_work_between_completion_records():
+    records = [
+        {"phase": "resolve_standalone", "start_time_us": 1, "end_time_us": 2, "loop_iter": 1},
+        {"phase": "resolution_intake", "start_time_us": 3, "end_time_us": 7, "loop_iter": 2},
+        {"phase": "resolve_standalone", "start_time_us": 7, "end_time_us": 8, "loop_iter": 2},
+    ]
+    thread = parse_scheduler_from_json_phases({"runtime": HBG_RUNTIME, "scheduler_records": [records]})[0]
+    assert thread["idle_us"] == 1
+    assert thread["resolution_intake_us"] == 4
+    assert thread["resolve_us"] == 2
+    assert thread["role"] == "resolution"
+
+    intake_only = parse_scheduler_from_json_phases({"runtime": HBG_RUNTIME, "scheduler_records": [[records[1]]]})[0]
+    assert intake_only["role"] == "resolution"
+
+
 def test_parse_scheduler_classifies_release_as_scheduler_work():
     data = {
         "runtime": TMR_RUNTIME,
@@ -625,20 +641,18 @@ def test_dag_stats_reach_a_thread_whose_stream_was_not_the_first_recorded(tmp_pa
     assert threads[1]["fanin_edges"] == 1
 
 
-def test_materializer_shell_work_starts_its_own_execution_budget():
+def test_materializer_graph_init_starts_its_own_execution_budget():
     data = {
         "runtime": "host_build_graph",
         "scheduler_records": [
             [
-                {"phase": "graph_shell_init", "start_time_us": 100, "end_time_us": 102, "loop_iter": 0},
-                {"phase": "graph_topology_init", "start_time_us": 102, "end_time_us": 105, "loop_iter": 0},
+                {"phase": "graph_localize", "start_time_us": 100, "end_time_us": 105, "loop_iter": 0},
                 {"phase": "graph_prepare", "start_time_us": 105, "end_time_us": 108, "loop_iter": 1},
             ]
         ],
     }
     thread = parse_scheduler_from_json_phases(data)[0]
     assert thread["idle_us"] == 0
-    assert thread["graph_shell_init_us"] == 2
-    assert thread["graph_topology_init_us"] == 3
+    assert thread["graph_localize_us"] == 5
     assert thread["total_us"] == 8
     assert _summarize_scheduler_loops({0: thread})["scheduler"]["avg_loop_us"] == 8

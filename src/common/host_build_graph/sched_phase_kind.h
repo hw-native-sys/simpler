@@ -47,7 +47,7 @@ namespace simpler::hbg {
  *   INNER (no anchor advance; Perfetto nests by containment): DrainPrepare and
  *   DrainPublish.
  *
- *   RESOLUTION-THREAD OUTER: ResolveStandalone, AsyncPoll and Dummy. This runtime hands
+ *   RESOLUTION-THREAD OUTER: ResolutionIntake, ResolveStandalone, AsyncPoll and Dummy. This runtime hands
  *   completed slots from Scheduler threads to a dedicated resolution thread, so these
  *   are standalone bars rather than nested ones.
  *
@@ -74,12 +74,11 @@ enum class SchedPhaseKind : uint8_t {
                                // tasks_processed = async subtasks completed.
     GraphLocalize = 210,       // Graph instance initialization; tasks_processed = logical task count.
     GraphExternalReady = 212,  // First external dependency gate opening timestamp.
-    GraphPublish = 213,        // Publish a materialized range and register dependencies.
+    GraphPublish = 213,        // M publishes the prepared prefix for the Graph's S owner.
     GraphComplete = 214,       // Graph completion and external consumer release interval.
-    GraphShellInit = 215,      // Establish invocation storage and boundary bindings.
-    GraphTopologyInit = 216,   // Copy and validate the invocation dependency topology.
     GraphPrepare = 9,          // Bounded Graph Definition materialization slice.
                                // tasks_processed = sub-tasks patched.
+    ResolutionIntake = 217,    // Outer task slots examined by P in this pass.
     ResolveStandalone = 10,    // Dedicated resolution-thread work.
                                // tasks_processed = completed SPSC slots.
     Bootstrap = 11,            // AICore scheduler bring-up.
@@ -213,12 +212,10 @@ constexpr const char *sched_phase_kind_name(SchedPhaseKind kind) {
         return "graph_publish";
     case SchedPhaseKind::GraphComplete:
         return "graph_complete";
-    case SchedPhaseKind::GraphShellInit:
-        return "graph_shell_init";
-    case SchedPhaseKind::GraphTopologyInit:
-        return "graph_topology_init";
     case SchedPhaseKind::GraphPrepare:
         return "graph_prepare";
+    case SchedPhaseKind::ResolutionIntake:
+        return "resolution_intake";
     case SchedPhaseKind::ResolveStandalone:
         return "resolve_standalone";
     case SchedPhaseKind::Bootstrap:
@@ -426,7 +423,6 @@ constexpr const char *sched_phase_kind_name(SchedPhaseKind kind) {
 // outer modular task. Other phases act on a batch and carry no task identity.
 constexpr bool sched_phase_carries_task_id(SchedPhaseKind kind) {
     return kind == SchedPhaseKind::GraphPrepare || kind == SchedPhaseKind::GraphLocalize ||
-           kind == SchedPhaseKind::GraphShellInit || kind == SchedPhaseKind::GraphTopologyInit ||
            kind == SchedPhaseKind::GraphExternalReady || kind == SchedPhaseKind::GraphPublish ||
            kind == SchedPhaseKind::GraphComplete;
 }
