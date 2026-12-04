@@ -86,7 +86,7 @@ inline void CompletionCondition::retire() {
     token.engine = static_cast<uint32_t>(engine);
     token.completion_type = completion_type;
     token.backend_cookie = backend_cookie;
-    simpler::comm::async::retire_completion(token);
+    simpler::comm::async::retire_completion(token, TmrPollEnv{});
     retired = true;
 }
 

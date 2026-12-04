@@ -20,13 +20,13 @@ namespace simpler::comm::async {
 
 using ArchCompletionBackends = BackendList<counter::Backend, sdma::Backend, rdma_in_die::Backend>;
 
-template <typename Io, typename Env = NoPollEnv>
-inline __aicore__ CompletionPollResult poll_completion(const CompletionToken &token, Io &io, Env &&env = Env{}) {
+template <typename Io, typename Env>
+inline __aicore__ CompletionPollResult poll_completion(const CompletionToken &token, Io &io, Env &&env) {
     return poll_in(ArchCompletionBackends{}, token, io, env);
 }
 
-template <typename Env = NoPollEnv>
-inline __aicore__ void retire_completion(const CompletionToken &token, Env &&env = Env{}) {
+template <typename Env>
+inline __aicore__ void retire_completion(const CompletionToken &token, Env &&env) {
     retire_in(ArchCompletionBackends{}, token, env);
 }
 
