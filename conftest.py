@@ -2315,6 +2315,7 @@ def st_worker(request, st_platform, device_pool, _l2_worker_pool, _l2_poisoned):
             cleanup.callback(device_pool.release, ids)
             w = Worker(
                 level=3,
+                l2_transport="mailbox",
                 device_ids=ids,
                 num_sub_workers=max_subs,
                 platform=st_platform,

@@ -47,6 +47,7 @@ from .buffer import (
     intern_worker_path,
     mint_owner_instance_id,
     remote_backing_identity,
+    wrap_fork_inherited,
 )
 from .callable_identity import (
     CallableHandle,
@@ -59,6 +60,8 @@ from .callable_identity import (
 )
 from .global_comm_domain import (
     GLOBAL_DOMAIN_PROFILE_SIM,
+    NESTED_GLOBAL_DOMAIN_CONTEXT,
+    NESTED_GLOBAL_DOMAIN_ID,
     GlobalDomainCommand,
     GlobalDomainPhase,
     GlobalDomainReleaseCommand,
@@ -204,11 +207,13 @@ class _RemoteBufferEntry:
             owner = self.owner
             if owner is None:
                 self.data.close()
+            # release_buffer() can raise (the Buffer is still referenced by an in-flight run):
+            # self.owner must stay set until it actually succeeds, or a retried close() would
+            # see owner=None and fall through to self.data.close() -- bypassing the in-flight
+            # guard entirely and leaving the owner's registry entry behind.
+            elif self.data.address_space == AddressSpace.DEVICE:
+                owner._free_device_buffer(self.data)
             else:
-                # release_buffer() can raise (the Buffer is still referenced by an in-flight run):
-                # self.owner must stay set until it actually succeeds, or a retried close() would
-                # see owner=None and fall through to self.data.close() -- bypassing the in-flight
-                # guard entirely and leaving the owner's registry entry behind.
                 owner.release_buffer(self.data)
             self.owner = None
             return
@@ -655,6 +660,7 @@ def _materialize_task_args(
     host_writebacks: list[Buffer] | None = None,
     resolve_domain_context: Callable[[Any], int] | None = None,
     release_inline_buffer: Callable[[Buffer], None] | None = None,
+    forward_mapped_host: bool = False,
 ) -> tuple[TaskArgs, list[Buffer]]:
     """The wire ``TaskArgs`` a remote TASK's orchestration function receives.
 
@@ -686,10 +692,9 @@ def _materialize_task_args(
                 raise ValueError("remote TASK descriptor view range exceeds the wire backing")
             if desc.address_space == RemoteAddressSpace.HOST_INLINE:
                 writeback = desc.flags == HOST_INLINE_WRITEBACK
-                if writeback:
-                    writeback_size += desc.nbytes
-                    if host_writebacks is None or writeback_size > MAX_INLINE_PAYLOAD_BYTES:
-                        raise ValueError("invalid Host writeback for remote TASK")
+                writeback_size += desc.nbytes * writeback
+                if writeback and (host_writebacks is None or writeback_size > MAX_INLINE_PAYLOAD_BYTES):
+                    raise ValueError("invalid Host writeback for remote TASK")
                 backing, byte_offset = _materialize_inline_payload(args, desc, mint_inline_buffer)
                 inline_backings.append(backing)
                 if writeback and host_writebacks is not None:
@@ -698,6 +703,9 @@ def _materialize_task_args(
                 backing, byte_offset = _resolve_session_backing(desc, buffers, worker_id, placeholder=tensor.buffer)
             if int(tensor.byte_offset) != int(byte_offset):
                 raise ValueError("remote TASK tensor byte_offset disagrees with its sidecar range")
+            if forward_mapped_host and backing.backend_kind == BackendKind.POSIX_SHM:
+                backing = _borrow_host_mapping_for_child(backing)
+                inline_backings.append(backing)
             task_args.add_tensor(
                 backing.tensor(tensor.shapes, tensor.dtype, strides=tensor.strides, byte_offset=byte_offset)
             )
@@ -710,6 +718,22 @@ def _materialize_task_args(
         raise
 
     return task_args, inline_backings
+
+
+def _borrow_host_mapping_for_child(backing: Buffer) -> Buffer:
+    # This L3 already holds a shared mapping. Expose its process-local VA to
+    # the L3 scheduler's inline staging, while the command loop retains the
+    # original mapping through the child task and output writeback.
+    identity = backing.identity
+    return wrap_fork_inherited(
+        backing.base,
+        backing.nbytes,
+        identity.owner_instance_id,
+        identity.buffer_id,
+        generation=identity.generation,
+        access=backing.access,
+        backend_kind=BackendKind.FORK_SHM,
+    )
 
 
 def _tensor_extent_bytes(tensor) -> int:
@@ -763,7 +787,7 @@ def _resolve_session_backing(
     return entry.wire_buffer(), int(desc.offset - entry.offset)
 
 
-def _run_command_loop(  # noqa: PLR0912, PLR0915
+def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
     conn: socket.socket,
     manifest: dict[str, Any],
     inner_worker: Worker,
@@ -775,6 +799,8 @@ def _run_command_loop(  # noqa: PLR0912, PLR0915
     cleanup_errors: list[BaseException] | None = None,
     run_task: Callable[[Worker, CallableHandle, TaskArgs, CallConfig, int], None] | None = None,
     cancellation: SessionCancellation | None = None,
+    forward_mapped_host: bool = False,
+    task_scope: Callable[[TaskArgs], contextlib.AbstractContextManager[Any]] | None = None,
 ) -> None:
     """Collect release errors separately when the caller supplies a cleanup ledger.
 
@@ -991,6 +1017,25 @@ def _run_command_loop(  # noqa: PLR0912, PLR0915
                         _control_reply(
                             conn, manifest, header.sequence, control.control_name, control.control_version, 0, ""
                         )
+                    elif control.control_name == ControlName.ALLOC_L2_DEVICE_BUFFER:
+                        if inner_worker.level != 2:
+                            raise ValueError("device allocation requires an L2 endpoint")
+                        (nbytes,) = struct.unpack("<Q", control.command_bytes)
+                        buf = inner_worker._malloc_device_buffer(0, nbytes, exportable=False)
+                        buffer_id = next_buffer_id
+                        next_buffer_id += 1
+                        generation = 1
+                        buffers[_buffer_key(buffer_id, generation)] = _RemoteBufferEntry(
+                            buf, nbytes, generation, RemoteAddressSpace.REMOTE_DEVICE, owner=inner_worker
+                        )
+                        _control_result_reply(
+                            conn,
+                            manifest,
+                            header.sequence,
+                            control.control_name,
+                            control.control_version,
+                            struct.pack("<QQ", buffer_id, generation),
+                        )
                     elif control.control_name == ControlName.ALLOC_REMOTE_BUFFER:
                         if len(control.command_bytes) != 8:
                             raise ValueError("ALLOC_REMOTE_BUFFER payload must be uint64 nbytes")
@@ -1079,7 +1124,10 @@ def _run_command_loop(  # noqa: PLR0912, PLR0915
                             raise ValueError("COPY_TO_REMOTE payload size mismatch")
                         if offset + size > entry.nbytes:
                             raise ValueError("COPY_TO_REMOTE range exceeds buffer")
-                        ctypes.memmove(entry.addr + offset, data, size)
+                        if isinstance(entry.data, Buffer) and entry.data.address_space == AddressSpace.DEVICE:
+                            inner_worker.copy_to(entry.data, bytearray(data), dst_offset=offset, nbytes=size)
+                        else:
+                            ctypes.memmove(entry.addr + offset, data, size)
                         _control_reply(
                             conn, manifest, header.sequence, control.control_name, control.control_version, 0, ""
                         )
@@ -1101,7 +1149,12 @@ def _run_command_loop(  # noqa: PLR0912, PLR0915
                             raise ValueError("COPY_FROM_REMOTE requires copy_from_domain for a borrowed device slice")
                         if offset + size > entry.nbytes:
                             raise ValueError("COPY_FROM_REMOTE range exceeds buffer")
-                        result = ctypes.string_at(entry.addr + offset, size)
+                        if isinstance(entry.data, Buffer) and entry.data.address_space == AddressSpace.DEVICE:
+                            host = bytearray(size)
+                            inner_worker.copy_from(host, entry.data, src_offset=offset, nbytes=size)
+                            result = bytes(host)
+                        else:
+                            result = ctypes.string_at(entry.addr + offset, size)
                         payload = encode_control_reply(
                             header.sequence, control.control_name, control.control_version, 0, "", result
                         )
@@ -1222,6 +1275,32 @@ def _run_command_loop(  # noqa: PLR0912, PLR0915
                         _control_reply(
                             conn, manifest, header.sequence, control.control_name, control.control_version, 0, ""
                         )
+                    elif control.control_name == ControlName.COMMITTED_DEVICE_MEMORY:
+                        if inner_worker.level != 2 or control.command_bytes:
+                            raise ValueError("committed_device_memory requires an L2 endpoint and no payload")
+                        result = struct.pack("<Q", inner_worker.committed_device_memory())
+                        _control_result_reply(
+                            conn, manifest, header.sequence, control.control_name, control.control_version, result
+                        )
+                    elif control.control_name in (ControlName.DEVICE_MEMORY_INFO, ControlName.FLUSH_DIAGNOSTICS):
+                        if inner_worker.level != 2:
+                            raise RuntimeError("chip diagnostics and memory queries require an L2 endpoint")
+                        cw = inner_worker._chip_worker  # noqa: SLF001 -- the command loop owns this L2
+                        assert cw is not None
+                        if control.control_name == ControlName.DEVICE_MEMORY_INFO:
+                            if control.command_bytes:
+                                raise ValueError("device_memory_info does not take a payload")
+                            info = inner_worker.device_memory_info()
+                            result = struct.pack("<QQ", info.free_bytes, info.total_bytes)
+                        else:
+                            (timeout_ms,) = struct.unpack("<Q", control.command_bytes)
+                            if not 0 < timeout_ms < 2**31:
+                                raise ValueError("flush_diagnostics requires a positive int32 timeout budget")
+                            cw.flush_diagnostics(timeout_ms)
+                            result = b""
+                        _control_result_reply(
+                            conn, manifest, header.sequence, control.control_name, control.control_version, result
+                        )
                     elif control.control_name == ControlName.COMM_INIT:
                         command = decode_comm_init(control.command_bytes)
                         manifest_profile = str(manifest.get("comm_profile", GLOBAL_DOMAIN_PROFILE_SIM))
@@ -1289,14 +1368,19 @@ def _run_command_loop(  # noqa: PLR0912, PLR0915
                             )
                         elif command.phase is GlobalDomainPhase.IMPORT:
                             inner_worker._import_global_domain_node(command, worker_id)  # noqa: SLF001
-                            _control_reply(
+                            result = b""
+                            if manifest.get("nested_mpi_chip") and command.domain_id & NESTED_GLOBAL_DOMAIN_ID:
+                                context = inner_worker._global_node_domains[command.domain_id].contexts[0]  # noqa: SLF001
+                                result = NESTED_GLOBAL_DOMAIN_CONTEXT.pack(
+                                    context.device_ctx, context.local_window_base, context.actual_window_size
+                                )
+                            _control_result_reply(
                                 conn,
                                 manifest,
                                 header.sequence,
                                 control.control_name,
                                 control.control_version,
-                                0,
-                                "",
+                                result,
                             )
                         elif command.phase is GlobalDomainPhase.COMMIT:
                             backings = inner_worker._commit_global_domain_node(command)  # noqa: SLF001
@@ -1425,6 +1509,7 @@ def _run_command_loop(  # noqa: PLR0912, PLR0915
                         binding, worker_id
                     ),
                     release_inline_buffer=release_inline_buffer,
+                    forward_mapped_host=forward_mapped_host,
                 )
                 try:
                     task.config.output_prefix = _level_capture_prefix(task.config.output_prefix, inner_worker)
@@ -1437,7 +1522,8 @@ def _run_command_loop(  # noqa: PLR0912, PLR0915
                         if run_task is not None and isinstance(orch_fn, CallableHandle):
                             run_task(inner_worker, orch_fn, task_args, task.config, header.sequence)
                         else:
-                            inner_worker.run(orch_fn, task_args, task.config)
+                            with task_scope(task_args) if task_scope is not None else contextlib.nullcontext():
+                                inner_worker.run(orch_fn, task_args, task.config)
                     # Hook-owned invocation state can outlive the Python graph
                     # callback. Retire it only after Worker.run drains the DAG;
                     # a failed/uncertain run retains it until worker shutdown.

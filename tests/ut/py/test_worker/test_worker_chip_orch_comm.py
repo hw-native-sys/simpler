@@ -1875,6 +1875,7 @@ def test_sim_worker_region_payload_roundtrip(platform):
 
     worker = Worker(
         level=3,
+        l2_transport="mailbox",
         device_ids=[0],
         platform=platform,
         runtime="tensormap_and_ringbuffer",
@@ -1910,6 +1911,7 @@ def test_sim_worker_counter_wait_timeout_does_not_poison_region_and_free_is_idem
 
     worker = Worker(
         level=3,
+        l2_transport="mailbox",
         device_ids=[0],
         platform=platform,
         runtime="tensormap_and_ringbuffer",
@@ -1955,6 +1957,7 @@ def test_sim_public_api_two_shm_objects_and_two_consecutive_lifecycles(platform,
 
     worker = Worker(
         level=3,
+        l2_transport="mailbox",
         device_ids=[0],
         platform=platform,
         runtime="tensormap_and_ringbuffer",

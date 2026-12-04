@@ -407,6 +407,7 @@ class Orchestrator:
                 remote_sidecar = worker._prepare_buffer_references(c_args, remote_sidecar, cpp_worker_id)
             if remote_chip:
                 assert worker is not None and remote_sidecar is not None
+                c_args = worker._bind_mpi_host_buffers(c_args)
                 chip = worker._resolve_handle(callable_handle, expected_namespace="LOCAL_CHIP").target
                 remote_sidecar = _with_mpi_host_directions(c_args, remote_sidecar, chip)
             final_worker_ids = _remote_data_eligible_worker_ids(remote_sidecar, eligible_worker_ids)
@@ -566,6 +567,7 @@ class Orchestrator:
                     chip = worker._resolve_handle(callable_handle, expected_namespace="LOCAL_CHIP").target
                     for index, remote_chip in enumerate(remote_chips):
                         if remote_chip:
+                            c_args_list[index] = worker._bind_mpi_host_buffers(c_args_list[index])
                             remote_sidecars[index] = _with_mpi_host_directions(
                                 c_args_list[index], remote_sidecars[index], chip
                             )
@@ -595,6 +597,7 @@ class Orchestrator:
         _reject_remote_sidecar_args(args, kind="orch.submit_sub")
         _reject_device_args(args, kind="orch.submit_sub")
         if self._worker is not None:
+            args = self._worker._bind_exec_subworker_buffers(args)
             self._worker._record_touched_identities(args)
         _admit_task_submission(self._worker)
         self._o.submit_sub(digest, kind, target_namespace, args)
@@ -611,6 +614,8 @@ class Orchestrator:
         for args in args_list:
             _reject_remote_sidecar_args(args, kind="orch.submit_sub_group")
             _reject_device_args(args, kind="orch.submit_sub_group")
+        if self._worker is not None:
+            args_list = [self._worker._bind_exec_subworker_buffers(args) for args in args_list]
         # Second pass, as in submit_next_level_group: a member rejected above means no member is
         # dispatched, and identities recorded for a group that never went out would refuse a
         # release of buffers no task ever received.
@@ -846,6 +851,8 @@ class Orchestrator:
         handle._require_live()
         absolute = self._global_copy_range(handle, buffer=buffer, offset=offset, nbytes=size)
         handle.member(rank)
+        if handle.borrowed and self._worker._mpi_direct_worker_ids:
+            return self._worker._copy_borrowed_domain(handle, rank, absolute, size, data if writing else None)
         if handle._global and not handle.borrowed:
             if writing:
                 self._worker._copy_to_global_domain(handle, rank, data, absolute)

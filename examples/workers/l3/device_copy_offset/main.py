@@ -166,6 +166,7 @@ def run(platform: str, device_id: int) -> int:
     print(f"[device_copy_offset] platform={platform} device={device_id}")
     worker = Worker(
         level=3,
+        l2_transport="mailbox",
         platform=platform,
         runtime="tensormap_and_ringbuffer",
         device_ids=[device_id],

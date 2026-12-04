@@ -155,6 +155,7 @@ def run_case(st_platform, st_device_ids, tmp_path, mode):
     configure_logging("error")
     worker = Worker(
         level=3,
+        l2_transport="mailbox",
         platform=st_platform,
         runtime=RUNTIME,
         device_ids=[int(d) for d in st_device_ids[:2]],

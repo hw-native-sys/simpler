@@ -94,6 +94,7 @@ def test_onboard_provider_region_host_two_lifecycles(st_platform, st_device_ids,
     events = _install_lifecycle_spies(monkeypatch)
     worker = Worker(
         level=3,
+        l2_transport="mailbox",
         device_ids=[int(st_device_ids[0])],
         num_sub_workers=0,
         platform=st_platform,

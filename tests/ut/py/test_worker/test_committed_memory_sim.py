@@ -94,14 +94,27 @@ class TestCommittedDeviceMemory:
         with pytest.raises(RuntimeError, match="READY"):
             memory.malloc(1)
 
-    def test_l3_memory_is_bound_to_its_child_rank(self):
+    @pytest.mark.parametrize("transport", ["mailbox", None], ids=["mailbox", "default-mpi"])
+    def test_l3_memory_is_bound_to_its_child_rank(self, transport):
+        from simpler.mpi_direct_worker_launch import _check_mpi_launch
         from simpler.worker import Worker
+
+        if transport is None:
+            try:
+                _check_mpi_launch()
+            except (RuntimeError, ImportError, OSError) as exc:
+                pytest.skip(f"Direct MPI launch unavailable: {exc}")
 
         platform = "a2a3sim"
         _sim_binaries(platform)
         with (
             Worker(
-                level=3, device_ids=[3, 1], num_sub_workers=0, platform=platform, runtime="tensormap_and_ringbuffer"
+                level=3,
+                l2_transport=transport,
+                device_ids=[3, 1],
+                num_sub_workers=0,
+                platform=platform,
+                runtime="tensormap_and_ringbuffer",
             ) as worker,
             _make_l2_worker(platform) as other,
         ):
