@@ -108,6 +108,7 @@ enum : uint16_t {
     CALENDAR_EXEC_SPMD_WAIT = 1 << 11,
     CALENDAR_EXEC_SPMD_SEND = 1 << 12,
     CALENDAR_EXEC_PACED_WAIT = 1 << 13,
+    CALENDAR_EXEC_OBSERVE_CACHE = 1 << 15,
 };
 
 struct alignas(16) CalendarExecutionRow {

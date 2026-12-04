@@ -63,6 +63,7 @@
 #include "host_build_graph/runtime_status.h"
 #include "host_build_graph/host/dep_gen_host_graph.h"
 #include "host_build_graph/graph_execution.h"
+#include "host_build_graph/host/heap_planner.h"
 #include "host_build_graph/host/host_tensor_access.h"
 #include "host_build_graph/host/retained_prepare_plan.h"
 #include "host_build_graph/host/graph_host_state.h"
@@ -284,20 +285,21 @@ static BindPhaseMark bind_phase_begin() {
     return mark;
 }
 
-static void
-record_bind_phase(HostPhaseKind kind, const BindPhaseMark &mark, const char *attrs = "", uint64_t payload = 0) {
+static void record_bind_phase(
+    HostPhaseKind kind, const BindPhaseMark &mark, const char *attrs = "", uint64_t payload = 0,
+    const BindPhaseMark *end = nullptr
+) {
     const int64_t start_ns = mark.start_ns;
     if (!host_phase_breakdown_enabled()) {
-        host_phase_record_bind(static_cast<uint32_t>(kind), static_cast<uint64_t>(start_ns), attrs, payload);
+        host_phase_record_bind(
+            static_cast<uint32_t>(kind), static_cast<uint64_t>(start_ns), attrs, payload,
+            end == nullptr ? 0 : static_cast<uint64_t>(end->start_ns)
+        );
         return;
     }
-    const BindKernelCounters now = bind_kernel_counters();
-    // Closes both spans at the same instant. The counters have to be read before the
-    // attribute string can be formatted, and the record path takes four early returns
-    // before it would reach a clock of its own, so leaving the end timestamp to it
-    // would let the duration cover work the counts do not. Both ends of the phase now
-    // read counters and then the clock, one call apart.
-    const int64_t end_ns = bind_now_ns();
+    const BindPhaseMark finish = end == nullptr ? bind_phase_begin() : *end;
+    const BindKernelCounters &now = finish.counters;
+    const int64_t end_ns = finish.start_ns;
     auto since = [](uint64_t current, uint64_t mark) {
         return current >= mark ? current - mark : 0;
     };
@@ -1004,16 +1006,8 @@ int32_t run_host_orchestration(
     }
 
     const int32_t total_tasks = orchestrator.task_allocator.active_count();
-    {
-        char attrs[kBindAttrsCapacity];
-        snprintf(
-            attrs, sizeof(attrs), "tasks=%" PRId32 " heap_used=%" PRIu64 " sm_mirror=%" PRIu64, total_tasks,
-            orchestrator.task_allocator.heap_used_bytes(), sm_size
-        );
-        record_bind_phase(HostPhaseKind::BindHostOrch, orch_phase, attrs);
-    }
-    // After the span closes: the reduction walks a few hundred records and emits
-    // five markers, which must not be charged to the bind it measures.
+    // The heap attributes describe the finished plan. The span ends before Graph Definition binding.
+    const BindPhaseMark orch_done = bind_phase_begin();
 
     // total_tasks sizes the bounded per-segment H2D copies below; a value outside
     // [0, task_capacity] would make those copies read/write out of bounds.
@@ -1030,6 +1024,24 @@ int32_t run_host_orchestration(
     DefinitionUploads definition_uploads{};
     if (!bind_graph_definitions(runtime, api, *graph_state, &definition_uploads, &ready_queue_populations)) {
         return PTO_RUNTIME_ERR_INTERNAL;
+    }
+
+    simpler::hbg::HeapPlanStats heap_stats;
+    if (!simpler::hbg::plan_and_rewrite_host_heap(
+            orchestrator, total_tasks, {/*respect_early_dispatch=*/true}, &heap_stats
+        )) {
+        LOG_ERROR("host-orch: failed to plan the tensor heap");
+        return PTO_RUNTIME_ERR_INTERNAL;
+    }
+    {
+        char attrs[kBindAttrsCapacity];
+        snprintf(
+            attrs, sizeof(attrs),
+            "tasks=%" PRId32 " heap_raw=%" PRIu64 " heap_planned=%" PRIu64 " heap_plan_us=%" PRIu64
+            " sm_mirror=%" PRIu64,
+            total_tasks, heap_stats.raw_heap_bytes, heap_stats.planned_heap_bytes, heap_stats.plan_ns / 1000u, sm_size
+        );
+        record_bind_phase(HostPhaseKind::BindHostOrch, orch_phase, attrs, 0, &orch_done);
     }
 
     ReadyQueueCapacities ready_queue_capacities{};
@@ -1082,8 +1094,7 @@ int32_t run_host_orchestration(
     // stays inside the region even when its width exceeds the bytes that buffer
     // asked for.
     const uint64_t heap_bytes = CHIP_ALIGN_UP(
-        std::max<uint64_t>(orchestrator.task_allocator.heap_used_bytes(), CHIP_ALIGN_SIZE),
-        DeviceArena::kDefaultBaseAlign
+        std::max<uint64_t>(heap_stats.planned_heap_bytes, CHIP_ALIGN_SIZE), DeviceArena::kDefaultBaseAlign
     );
     plan.host_sm = host_sm;
     plan.sm_size = sm_size;
@@ -1092,6 +1103,19 @@ int32_t run_host_orchestration(
     plan.image_bytes = image_bytes;
     plan.total_tasks = total_tasks;
     plan.bind_usage = bind_usage;
+    LOG_TIMING(
+        "host-orch: heap_plan tasks=%d buffers=%u reused=%u raw=%" PRIu64 " planned=%" PRIu64 " plan_us=%" PRIu64
+        " estimated_host_bytes=%" PRIu64 " fallback=%u",
+        total_tasks, heap_stats.buffer_count, heap_stats.reused_buffer_count, heap_stats.raw_heap_bytes,
+        heap_stats.planned_heap_bytes, heap_stats.plan_ns / 1000u, heap_stats.estimated_host_bytes,
+        heap_stats.fell_back_to_raw ? 1u : 0u
+    );
+    LOG_INFO(
+        "host-orch: submitted %d tasks on host heap_raw=%" PRIu64 " heap_planned=%" PRIu64 " plan_us=%" PRIu64
+        " estimated_host_bytes=%" PRIu64 " fallback=%u",
+        total_tasks, heap_stats.raw_heap_bytes, heap_stats.planned_heap_bytes, heap_stats.plan_ns / 1000u,
+        heap_stats.estimated_host_bytes, heap_stats.fell_back_to_raw ? 1u : 0u
+    );
     return total_tasks;
 }
 
@@ -1551,7 +1575,6 @@ extern "C" int bind_callable_to_runtime_impl(
             return total_tasks;
         }
         runtime->dev.host_total_tasks = total_tasks;
-        LOG_INFO("host-orch: submitted %d tasks on host", total_tasks);
     }
 
     // -------------------------------------------------------------------------

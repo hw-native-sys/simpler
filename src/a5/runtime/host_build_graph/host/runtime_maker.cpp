@@ -76,6 +76,7 @@
 #include "scheduler/scheduler_graph.h"
 #include "scheduler/scheduler_args_dump.h"
 #include "scheduler/scheduler_types.h"
+#include "host_build_graph/host/heap_planner.h"
 #include "host_build_graph/host/host_tensor_access.h"
 #include "host_build_graph/host/retained_prepare_plan.h"
 #include "host_build_graph/host/graph_host_state.h"
@@ -722,7 +723,7 @@ void release_scheduler_state(Runtime *runtime) {
 int create_scheduler_state(
     Runtime *runtime, const HostApi *api, SharedMemoryHandle &host_sm_handle, int32_t total_tasks,
     uint64_t task_window_size, const GraphCalendarHints &calendar_hints,
-    const sm_layout::SegmentOffsets &device_segments, void *uploaded_sm
+    const sm_layout::SegmentOffsets &device_segments, void *uploaded_sm, const std::vector<uint8_t> &task_observe_cache
 ) {
     release_scheduler_state(runtime);
     if (total_tasks < 0 || task_window_size == 0 || static_cast<uint64_t>(total_tasks) > task_window_size) {
@@ -849,12 +850,13 @@ int create_scheduler_state(
         return PTO_RUNTIME_ERR_INTERNAL;
     return simpler::percounter::publish_calendar_state(
         runtime, api, host_sm_handle, total_tasks, task_metadata, inline_completed_task_refs, calendar_hints,
-        device_segments, uploaded_sm
+        device_segments, uploaded_sm, task_observe_cache
     );
 }
 
 struct HostPreparePlan : RetainedHostPrepareState {
     GraphCalendarHints calendar_hints;
+    std::vector<uint8_t> task_observe_cache;
 };
 
 int32_t commit_host_plan(Runtime *runtime, const HostApi *api, HostPreparePlan &plan) {
@@ -944,7 +946,8 @@ int32_t commit_host_plan(Runtime *runtime, const HostApi *api, HostPreparePlan &
     );
     always_assert(compacted == image_bytes);
     if (const int rc = create_scheduler_state(
-            runtime, api, host_sm_handle, total_tasks, task_capacity, plan.calendar_hints, device_segments, upload_base
+            runtime, api, host_sm_handle, total_tasks, task_capacity, plan.calendar_hints, device_segments, upload_base,
+            plan.task_observe_cache
         );
         rc != 0)
         return rc;
@@ -1139,6 +1142,7 @@ int32_t run_host_orchestration(
 
     const int32_t total_tasks = orchestrator.task_allocator.active_count();
     const BindPhaseMark orch_end = bind_phase_begin();
+    simpler::hbg::HeapPlanStats heap_stats;
     std::optional<uint64_t> required_heap;
     // The interval ends at orchestration completion. The final heap demand is
     // available only after Graph output binding and alignment succeed.
@@ -1146,8 +1150,11 @@ int32_t run_host_orchestration(
         char attrs[kBindAttrsCapacity];
         if (required_heap.has_value()) {
             snprintf(
-                attrs, sizeof(attrs), "tasks=%" PRId32 " heap_used=%" PRIu64 " sm_mirror=%" PRIu64, total_tasks,
-                *required_heap, sm_size
+                attrs, sizeof(attrs),
+                "tasks=%" PRId32 " heap_used=%" PRIu64 " heap_raw=%" PRIu64 " heap_planned=%" PRIu64
+                " heap_plan_us=%" PRIu64 " sm_mirror=%" PRIu64,
+                total_tasks, *required_heap, heap_stats.raw_heap_bytes, heap_stats.planned_heap_bytes,
+                heap_stats.plan_ns / 1000u, sm_size
             );
         } else {
             snprintf(attrs, sizeof(attrs), "tasks=%" PRId32 " sm_mirror=%" PRIu64, total_tasks, sm_size);
@@ -1168,6 +1175,12 @@ int32_t run_host_orchestration(
         return PTO_RUNTIME_ERR_INTERNAL;
     }
 
+    if (!simpler::hbg::plan_and_rewrite_host_heap(
+            orchestrator, total_tasks, {/*respect_early_dispatch=*/false}, &heap_stats
+        )) {
+        LOG_ERROR("host-orch: failed to plan the tensor heap");
+        return PTO_RUNTIME_ERR_INTERNAL;
+    }
     host_phase_trace_note_submitted(static_cast<uint64_t>(total_tasks));
 
     // The count travels inside the header the restack copies wholesale, which is
@@ -1214,17 +1227,30 @@ int32_t run_host_orchestration(
     // stays inside the region even when its width exceeds the bytes that buffer
     // asked for.
     const uint64_t heap_bytes = CHIP_ALIGN_UP(
-        std::max<uint64_t>(orchestrator.task_allocator.heap_used_bytes(), CHIP_ALIGN_SIZE),
-        DeviceArena::kDefaultBaseAlign
+        std::max<uint64_t>(heap_stats.planned_heap_bytes, CHIP_ALIGN_SIZE), DeviceArena::kDefaultBaseAlign
     );
     required_heap = heap_bytes;
     plan.host_sm = host_sm;
     plan.sm_size = sm_size;
     plan.task_capacity = task_capacity;
     plan.heap_bytes = heap_bytes;
+    plan.task_observe_cache = std::move(heap_stats.task_observe_cache);
     plan.image_bytes = image_bytes;
     plan.total_tasks = total_tasks;
     plan.bind_usage = bind_usage;
+    LOG_TIMING(
+        "host-orch: heap_plan tasks=%d buffers=%u reused=%u raw=%" PRIu64 " planned=%" PRIu64 " plan_us=%" PRIu64
+        " estimated_host_bytes=%" PRIu64 " fallback=%u",
+        total_tasks, heap_stats.buffer_count, heap_stats.reused_buffer_count, heap_stats.raw_heap_bytes,
+        heap_stats.planned_heap_bytes, heap_stats.plan_ns / 1000u, heap_stats.estimated_host_bytes,
+        heap_stats.fell_back_to_raw ? 1u : 0u
+    );
+    LOG_INFO(
+        "host-orch: submitted %d tasks on host heap_raw=%" PRIu64 " heap_planned=%" PRIu64 " plan_us=%" PRIu64
+        " estimated_host_bytes=%" PRIu64 " fallback=%u",
+        total_tasks, heap_stats.raw_heap_bytes, heap_stats.planned_heap_bytes, heap_stats.plan_ns / 1000u,
+        heap_stats.estimated_host_bytes, heap_stats.fell_back_to_raw ? 1u : 0u
+    );
     return total_tasks;
 }
 
@@ -1640,7 +1666,6 @@ extern "C" int bind_callable_to_runtime_impl(
             return total_tasks;
         }
         runtime->dev.host_total_tasks = total_tasks;
-        LOG_INFO("host-orch: submitted %d tasks on host", total_tasks);
     }
 
     if (plan->heap_bytes > heap_capacity) {

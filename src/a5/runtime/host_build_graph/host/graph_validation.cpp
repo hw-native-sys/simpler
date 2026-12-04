@@ -76,7 +76,7 @@ bool validate_graph_image(const void *image, size_t bytes, uint64_t graph_key, s
         def.boundary_scalar_count > GRAPH_MAX_SCALAR_ARGS || def.tensor_arg_count < 0 ||
         def.tensor_arg_count > def.task_count * MAX_TENSOR_ARGS || def.scalar_arg_count < 0 ||
         def.scalar_arg_count > def.task_count * MAX_SCALAR_ARGS || def.predicate_count < 0 ||
-        def.predicate_count > def.task_count)
+        def.predicate_count > def.task_count || def.required_heap % CHIP_ALIGN_SIZE != 0)
         return fail(error, "invalid Definition header counts");
     std::vector<Region> regions;
     if (!section<int32_t>(def, def.off_fanout_offsets, def.task_count + 1, regions) ||
@@ -147,7 +147,6 @@ bool validate_graph_image(const void *image, size_t bytes, uint64_t graph_key, s
         }
     }
 
-    uint64_t required_heap = 0;
     int32_t tensor_cursor = 0;
     int32_t scalar_cursor = 0;
     for (int32_t i = 0; i < def.task_count; ++i) {
@@ -155,7 +154,7 @@ bool validate_graph_image(const void *image, size_t bytes, uint64_t graph_key, s
         const TaskAttrs attrs(task.task_attrs);
         const auto mask = task.active_mask;
         const auto active = static_cast<uint32_t>(mask.count());
-        if (!mask.is_valid() || task.reserved != 0 ||
+        if (!mask.is_valid() || (task.heap_flags & ~GRAPH_SUBTASK_OBSERVE_CACHE) != 0 ||
             (task.ed_flags &
              ~(simpler::hbg::recorded_dispatch::candidate | simpler::hbg::recorded_dispatch::tracked)) != 0 ||
             task.logical_block_num <= 0 || task.tensor_count < 0 || task.tensor_count > MAX_TENSOR_ARGS ||
@@ -177,11 +176,9 @@ bool validate_graph_image(const void *image, size_t bytes, uint64_t graph_key, s
         tensor_cursor += task.tensor_count;
         scalar_cursor += task.scalar_count;
         const auto offset = element<uint64_t>(source, def.off_sub_task_offsets, i);
-        const uint64_t output_bytes = CHIP_ALIGN_UP(static_cast<uint64_t>(task.total_output_size), CHIP_ALIGN_SIZE);
-        if (offset != required_heap || required_heap > def.required_heap ||
-            output_bytes > def.required_heap - required_heap)
+        const uint64_t output_bytes = static_cast<uint64_t>(task.total_output_size);
+        if (offset % CHIP_ALIGN_SIZE != 0 || offset > def.required_heap || output_bytes > def.required_heap - offset)
             return fail(error, "invalid child heap extent");
-        required_heap += output_bytes;
         for (int32_t slot = 0; slot < SUBTASK_SLOT_COUNT; ++slot) {
             const bool enabled = mask.has(static_cast<SubtaskSlot>(slot));
             if ((!enabled && task.kernel_id[slot] != INVALID_KERNEL_ID) ||
@@ -215,7 +212,6 @@ bool validate_graph_image(const void *image, size_t bytes, uint64_t graph_key, s
     }
     if (tensor_cursor != def.tensor_arg_count || scalar_cursor != def.scalar_arg_count)
         return fail(error, "incomplete child argument pool coverage");
-    if (required_heap != def.required_heap) return fail(error, "incomplete child heap coverage");
     if (error != nullptr) error->clear();
     return true;
 }

@@ -39,6 +39,31 @@ void graph_body(const GraphTaskArgs &args, const BlockCount &blocks) {
     rt_submit_aiv_task(1, mark);
 }
 
+void heap_layout_body(const GraphTaskArgs &args, const BlockCount &blocks) {
+    const uint32_t elements = args.tensor(0).ref().shapes[0];
+    const bool swap = elements >= 384;
+    const uint32_t first_shape[]{256};
+    const uint32_t left_shape[]{swap ? 1280u : 512u};
+    const uint32_t right_shape[]{swap ? elements * 2u : elements * 3u};
+    const TensorCreateInfo first_info(first_shape, 1, DataType::FLOAT32);
+    CoreTaskArgs first;
+    first.add_output(first_info);
+    const TaskId prerequisite = rt_submit_aic_task(2, first).task_id();
+
+    const TensorCreateInfo left_info(left_shape, 1, DataType::FLOAT32);
+    CoreTaskArgs left;
+    left.add_output(left_info);
+    left.set_dependencies(&prerequisite, 1);
+    rt_submit_aic_task(2, left);
+
+    const TensorCreateInfo right_info(right_shape, 1, DataType::FLOAT32);
+    CoreTaskArgs right;
+    right.add_output(right_info);
+    right.set_dependencies(&prerequisite, 1);
+    rt_submit_aic_task(2, right);
+    graph_body(args, blocks);
+}
+
 void submit_graph(uint64_t graph_id, const simpler::hbg::Tensor &out, BlockCount blocks, int64_t mark, int64_t bucket) {
     GraphTaskArgs graph;
     graph.add_inout(out);
@@ -70,6 +95,16 @@ __attribute__((visibility("default"))) void aicpu_orchestration_entry(const Chip
         submit_graph(prefix_graph_id, args.tensor(1).ref(), blocks, args.scalar<int64_t>(5), args.scalar<int64_t>(6));
     }
     submit_graph(graph_id, args.tensor(0).ref(), blocks, args.scalar<int64_t>(2), args.scalar<int64_t>(3));
+}
+
+__attribute__((visibility("default"))) void aicpu_orchestration_entry_heap_layout(const ChipTaskArgs &args) {
+    GraphTaskArgs graph;
+    graph.add_inout(args.tensor(0).ref());
+    graph.add_scalar(args.scalar<int64_t>(2));
+    rt_submit_graph(
+        args.scalar<uint64_t>(1), &heap_layout_body, graph, BlockCount{2},
+        simpler::hbg::GraphSubmitOptions{.calendar_hash = args.scalar<uint64_t>(3)}
+    );
 }
 
 __attribute__((visibility("default"))) void aicpu_orchestration_entry_alternate(const ChipTaskArgs &args) {

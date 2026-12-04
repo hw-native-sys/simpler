@@ -193,6 +193,7 @@ inline bool emit_template(
             uint16_t flags = static_cast<uint16_t>(role);
             if (input.sync_start) flags |= CALENDAR_EXEC_SYNC_START;
             if (input.has_predicate) flags |= CALENDAR_EXEC_PREDICATE;
+            if (input.observe_cache) flags |= CALENDAR_EXEC_OBSERVE_CACHE;
             if (input.active_mask == 0) flags |= CALENDAR_EXEC_CONTROL;
             if (wait_count != 0 && waits.summarized_fanins[task]) {
                 flags |= CALENDAR_EXEC_FANIN;

@@ -85,6 +85,7 @@ inline TemplateResult gather_graph_inputs(
     // Read on the first GRAPH task: a graph without one has no staging block.
     GraphImageView view{};
     std::map<uint32_t, uint32_t> template_of_definition;
+    std::unordered_map<uint64_t, uint64_t> shared_output_high_water;
     for (int64_t task_id = 0; task_id < total_tasks; ++task_id) {
         ChipTaskSlotState &slot = host_sm_handle.header->tasks.get_slot_state_by_task_id(task_id);
         if (slot.task_kind != TaskKind::GRAPH) continue;
@@ -129,9 +130,18 @@ inline TemplateResult gather_graph_inputs(
             found = template_of_definition.emplace(definition_offset, out->templates.size() - 1).first;
         }
         const HostGraphTemplate &tmpl = out->templates[found->second];
+        const auto &desc = slot.to_descriptor();
+        const uint64_t output_base = reinterpret_cast<uint64_t>(desc.packed_buffer_base);
+        const uint64_t output_end = reinterpret_cast<uint64_t>(desc.packed_buffer_end);
+        uint64_t shared_observe_bytes = 0;
+        if (output_end > output_base && tmpl.required_heap != 0) {
+            uint64_t &high_water = shared_output_high_water[output_base];
+            shared_observe_bytes = std::min(high_water, tmpl.required_heap);
+            high_water = std::max(high_water, tmpl.required_heap);
+        }
         TaskInput &input = (*inputs)[static_cast<size_t>(task_id)];
         input.graph_invocation = static_cast<int32_t>(out->invocations.size());
-        out->invocations.push_back(GraphInvocationInput{task_id, found->second});
+        out->invocations.push_back(GraphInvocationInput{task_id, found->second, shared_observe_bytes});
         out->layout.body_task_count += tmpl.tasks.size();
         out->body_blocks += tmpl.executable_blocks;
     }
@@ -188,7 +198,8 @@ inline int publish_calendar_state(
     Runtime *runtime, const HostApi *api, SharedMemoryHandle &host_sm_handle, int32_t total_tasks,
     const std::vector<SchedulerTaskMetadata> &task_metadata, const std::vector<int64_t> &inline_completed_task_ids,
     const std::map<int32_t, simpler::hbg::GraphCalendarHint> &calendar_hints,
-    const sm_layout::SegmentOffsets &device_segments, const void *uploaded_sm
+    const sm_layout::SegmentOffsets &device_segments, const void *uploaded_sm,
+    const std::vector<uint8_t> &task_observe_cache = {}
 ) {
     if (total_tasks < 0) return PTO_RUNTIME_ERR_INTERNAL;
     const bool enable_peer_hints = std::strcmp(get_platform(), "a5") == 0;
@@ -234,6 +245,7 @@ inline int publish_calendar_state(
         ChipTaskSlotState &slot = host_sm_handle.header->tasks.get_slot_state_by_task_id(task_id);
         TaskInput &input = inputs[t];
         input.inline_completed = inline_completed[t];
+        input.observe_cache = t < task_observe_cache.size() && task_observe_cache[t] != 0;
         if (input.graph_invocation >= 0) {
             const HostGraphTemplate &tmpl =
                 graph.templates[graph.invocations[static_cast<size_t>(input.graph_invocation)].template_index];
@@ -371,6 +383,9 @@ inline int publish_calendar_state(
                         }
                     );
                 }
+                // Calendar rows use the effective observation flags after both parameter
+                // binding and shared Graph output reuse have been accounted for.
+                append_graph_observation_key(key, phase.tasks);
             }
             auto &event = calendar_events[n];
             event.kind = static_cast<CalendarKeyKind>(key.front());

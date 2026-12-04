@@ -67,6 +67,12 @@ void reset_graph_payload(TaskPayload &payload) {
     payload.early_sync_drain_state.store(EARLY_SYNC_DRAIN_NONE, std::memory_order_relaxed);
 }
 
+bool graph_tensor_heap_extent_valid(const simpler::hbg::TensorData &tensor, uint64_t heap_bytes) {
+    if (tensor.owner_task_id.space() == TaskId::Space::PARAM) return tensor.buffer.addr == 0;
+    return tensor.owner_task_id.space() == TaskId::Space::SUB_TASK && tensor.buffer.addr <= heap_bytes &&
+           tensor.buffer.size <= heap_bytes - tensor.buffer.addr;
+}
+
 // Validate this Graph's topology and take the fanin CSR into the execution's own
 // storage.
 //
@@ -81,7 +87,9 @@ bool bind_graph_topology(GraphExecution &execution, const GraphImageView &image,
     // below is fetched with task_count or task_count + 1, so a wire value outside this
     // range overflows the increment before any bound check can see it.
     if (definition.task_count <= 0 || definition.task_count > SUB_TASK_MAX_NUM) return false;
-    if (definition.edge_count < 0 || definition.root_count < 0) return false;
+    if (definition.edge_count < 0 || definition.root_count < 0 || definition.required_heap % CHIP_ALIGN_SIZE != 0 ||
+        definition.predicate_count < 0 || definition.predicate_count > definition.task_count)
+        return false;
     // GRAPH_MAX_SCALAR_ARGS, not MAX_SCALAR_ARGS: this counts the scalars the
     // Graph BOUNDARY carries, which the recorder sizes with GraphTaskArgs and the
     // outer Graph payload hands it to GraphExecution, never through a sub-task
@@ -121,7 +129,6 @@ bool bind_graph_topology(GraphExecution &execution, const GraphImageView &image,
         return false;
     }
 
-    uint64_t required_heap = 0;
     for (int32_t i = 0; i < definition.task_count; ++i) {
         SubTaskDefinition task{};
         uint64_t sub_task_offset = 0;
@@ -133,8 +140,9 @@ bool bind_graph_topology(GraphExecution &execution, const GraphImageView &image,
             )) {
             return false;
         }
-        if (sub_task_offset != required_heap || task.total_output_size < 0 || task.tensor_count < 0 ||
-            task.tensor_count > MAX_TENSOR_ARGS || task.scalar_count < 0 || task.scalar_count > MAX_SCALAR_ARGS ||
+        if (sub_task_offset % CHIP_ALIGN_SIZE != 0 || sub_task_offset > definition.required_heap ||
+            task.total_output_size < 0 || task.tensor_count < 0 || task.tensor_count > MAX_TENSOR_ARGS ||
+            task.scalar_count < 0 || task.scalar_count > MAX_SCALAR_ARGS ||
             // Negative before the span tests, which cannot see it on their own: a
             // negative offset is below tensor_arg_count and *widens* the remaining
             // span it is subtracted from, so both comparisons below pass.
@@ -142,19 +150,33 @@ bool bind_graph_topology(GraphExecution &execution, const GraphImageView &image,
             task.tensor_count > definition.tensor_arg_count - task.tensor_offset ||
             task.scalar_offset > definition.scalar_arg_count ||
             task.scalar_count > definition.scalar_arg_count - task.scalar_offset || !task.active_mask.is_valid() ||
-            (task.ed_flags & ~(ED_FLAG_CANDIDATE | ED_FLAG_TRACKED)) != 0 || task.reserved != 0 ||
-            task.logical_block_num <= 0 || task.total_required_subtasks < 0) {
+            (task.ed_flags & ~(ED_FLAG_CANDIDATE | ED_FLAG_TRACKED)) != 0 ||
+            (task.heap_flags & ~GRAPH_SUBTASK_OBSERVE_CACHE) != 0 || task.logical_block_num <= 0 ||
+            task.total_required_subtasks < 0) {
             return false;
         }
         for (int32_t slot = 0; slot < SUBTASK_SLOT_COUNT; ++slot) {
             const bool active = task.active_mask.has(static_cast<SubtaskSlot>(slot));
             if (active != (task.kernel_id[slot] != INVALID_KERNEL_ID)) return false;
         }
-        const uint64_t output_bytes = CHIP_ALIGN_UP(static_cast<uint64_t>(task.total_output_size), CHIP_ALIGN_SIZE);
-        if (output_bytes > definition.required_heap - required_heap) return false;
-        required_heap += output_bytes;
+        if (static_cast<uint64_t>(task.total_output_size) > definition.required_heap - sub_task_offset) return false;
     }
-    if (required_heap != definition.required_heap) return false;
+    for (int32_t i = 0; i < definition.tensor_arg_count; ++i) {
+        simpler::hbg::TensorData tensor{};
+        if (!graph_definition_load_element<simpler::hbg::TensorData>(
+                image, object, definition.off_tensors, definition.tensor_arg_count, i, &tensor
+            ) ||
+            !graph_tensor_heap_extent_valid(tensor, definition.required_heap))
+            return false;
+    }
+    for (int32_t i = 0; i < definition.predicate_count; ++i) {
+        GraphPredicate predicate{};
+        if (!graph_definition_load_element<GraphPredicate>(
+                image, object, definition.off_predicates, definition.predicate_count, i, &predicate
+            ) ||
+            !graph_tensor_heap_extent_valid(predicate.operand, definition.required_heap))
+            return false;
+    }
 
     int32_t observed_roots = 0;
     for (int32_t consumer = 0; consumer < definition.task_count; ++consumer) {
@@ -477,7 +499,7 @@ GraphMaterializeResult graph_execution_materialize_slice(
             execution.materialize_busy.store(0, std::memory_order_release);
             return GraphMaterializeResult::INVALID;
         }
-        const uint64_t output_bytes = CHIP_ALIGN_UP(static_cast<uint64_t>(source.total_output_size), CHIP_ALIGN_SIZE);
+        const uint64_t output_bytes = static_cast<uint64_t>(source.total_output_size);
         for (int k = 0; k < SUBTASK_SLOT_COUNT; ++k)
             task.kernel_id[k] = source.kernel_id[k];
         task.packed_buffer_base = reinterpret_cast<void *>(outer_base + task_offset);

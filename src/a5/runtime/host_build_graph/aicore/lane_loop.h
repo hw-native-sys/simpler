@@ -313,13 +313,19 @@ template <typename OnReturn>
 inline __aicore__ bool percounter_run_task(
     const LaneConfig &cfg, const CalendarKernelCall &call, const __gm__ CalendarExecutionExtra *extra, uint64_t entry,
     __gm__ CalendarTiming *calendar_timing, __gm__ CalendarPmuCell *pmu, bool timing_enabled, bool inputs_ordered,
-    OnReturn &&on_return
+    bool observe_cache, OnReturn &&on_return
 ) {
     ProfileScope profile_scope(cfg.scalar, ProfilePhase::Run, entry);
     const uint64_t receive_time = task_profile_compiled || timing_enabled ? get_sys_cnt_aicore() : 0;
-    // The MIX leader already ordered its dependencies before publishing release.
-    // Each other lane orders its own observation here.
-    if (!inputs_ordered) percounter_memory_barrier();
+    // When this task touches reused heap storage, invalidate the core's non-coherent
+    // scalar data cache so scalar GM loads cannot hit stale lines from an earlier task.
+    // Otherwise the MIX leader already ordered its dependencies before publishing release
+    // and each other lane orders its own observation here.
+    if (__builtin_expect(observe_cache, false)) {
+        percounter_observe_data_cache(reinterpret_cast<__gm__ void *>(cfg.control));
+    } else if (!inputs_ordered) {
+        percounter_memory_barrier();
+    }
     __gm__ ChipSwimlaneAicoreTaskRecord *record = nullptr;
     if (cfg.profile != nullptr) {
         record = chip_swimlane_aicore_wait_task_record(cfg.profile_head, cfg.profile);
