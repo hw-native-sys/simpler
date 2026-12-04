@@ -477,8 +477,11 @@ Subtract the records' sum from the segment to see them.
 On A5 and A2A3, `heap_raw=` is the orchestration bump usage, `heap_planned=`
 is the span used after pure-DAG lifetime reuse (zero added task dependencies),
 and `heap_plan_us=` is the standalone planner duration measured outside the
-`host_orch` interval (also emitted on `host-orch: heap_plan` with host memory
-and fallback status). The configured heap capacity governs the reserved device region.
+`host_orch` interval (also emitted on `host-orch: heap_plan` with `estimated_host_bytes=` and the fallback status).
+The memory estimate covers the ancestry matrix, additional ancestry rows, buffer
+records and lifetimes. It includes estimated work refused before allocation.
+Auxiliary containers and total process memory are outside this estimate.
+The configured heap capacity governs the reserved device region.
 WSE reports bump usage as `heap_used=`.
 
 **`heap_used=` on `host_orch` tracks the run's GM heap demand.** On A5 it includes

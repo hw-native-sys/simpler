@@ -95,7 +95,7 @@ TEST_F(HbgHeapPlannerTest, SequentialChainUsesTwoBuffers) {
     EXPECT_EQ(stats.buffer_count, 4u);
     EXPECT_EQ(stats.reused_buffer_count, 2u);
     EXPECT_FALSE(stats.fell_back_to_raw);
-    EXPECT_GT(stats.peak_host_bytes, 0u);
+    EXPECT_GT(stats.estimated_host_bytes, 0u);
     EXPECT_NE(addr(first), addr(second, 1));
     EXPECT_EQ(addr(first), addr(third, 1));
     EXPECT_EQ(addr(second, 1), addr(fourth, 1));

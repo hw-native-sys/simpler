@@ -457,7 +457,7 @@ bool plan_and_rewrite_host_heap(
     if (options.max_host_bytes > 0 && graph_bytes > options.max_host_bytes) {
         if (stats != nullptr) {
             stats->planned_heap_bytes = raw_heap_bytes;
-            stats->peak_host_bytes = graph_bytes;
+            stats->estimated_host_bytes = graph_bytes;
             stats->fell_back_to_raw = true;
             finish_timing(stats);
         }
@@ -548,7 +548,7 @@ bool plan_and_rewrite_host_heap(
         if (stats != nullptr) {
             stats->planned_heap_bytes = raw_heap_bytes;
             stats->buffer_count = static_cast<uint32_t>(buffers.size());
-            stats->peak_host_bytes = host_bytes;
+            stats->estimated_host_bytes = host_bytes;
             stats->fell_back_to_raw = true;
             finish_timing(stats);
         }
@@ -602,7 +602,7 @@ bool plan_and_rewrite_host_heap(
         if (stats != nullptr) {
             stats->planned_heap_bytes = raw_heap_bytes;
             stats->buffer_count = static_cast<uint32_t>(buffers.size());
-            stats->peak_host_bytes = host_bytes;
+            stats->estimated_host_bytes = host_bytes;
             stats->fell_back_to_raw = true;
             finish_timing(stats);
         }
@@ -614,7 +614,7 @@ bool plan_and_rewrite_host_heap(
         if (stats != nullptr) {
             stats->planned_heap_bytes = raw_heap_bytes;
             stats->buffer_count = static_cast<uint32_t>(buffers.size());
-            stats->peak_host_bytes = host_bytes;
+            stats->estimated_host_bytes = host_bytes;
             stats->fell_back_to_raw = true;
             finish_timing(stats);
         }
@@ -702,7 +702,7 @@ bool plan_and_rewrite_host_heap(
         stats->planned_heap_bytes = planned_peak;
         stats->buffer_count = static_cast<uint32_t>(buffers.size());
         stats->reused_buffer_count = reused_count;
-        stats->peak_host_bytes = host_bytes;
+        stats->estimated_host_bytes = host_bytes;
         stats->fell_back_to_raw = fell_back_to_raw;
         stats->task_observe_cache = std::move(observed);
         finish_timing(stats);

@@ -383,10 +383,9 @@ inline int publish_calendar_state(
                         }
                     );
                 }
-                // The same Definition can bind a reused parameter or overlap a prior Graph
-                // invocation in the shared packed-output region.
-                key.push_back(inputs[invocation.shell_task_id].observe_cache);
-                key.push_back(invocation.shared_output_observe_bytes);
+                // Calendar rows use the effective observation flags after both parameter
+                // binding and shared Graph output reuse have been accounted for.
+                append_graph_observation_key(key, phase.tasks);
             }
             auto &event = calendar_events[n];
             event.kind = static_cast<CalendarKeyKind>(key.front());

@@ -33,7 +33,8 @@ struct HeapBuffer {
 
 struct HeapPlanOptions {
     bool respect_early_dispatch{false};
-    // Upper bounds on planner host memory and pairwise conflict scans. Zero disables the bound.
+    // Bounds on the estimate for the ancestry matrix, owned ancestry rows, buffer records and lifetimes,
+    // and on placement conflict checks. The memory estimate excludes auxiliary containers. Zero disables the bound.
     // Exceeding either bound falls back cleanly to the original bump layout.
     uint64_t max_host_bytes{kDefaultHeapPlannerMaxHostBytes};
     uint64_t max_conflict_checks{kDefaultHeapPlannerMaxConflictChecks};
@@ -45,7 +46,7 @@ struct HeapPlanStats {
     uint32_t buffer_count{0};
     uint32_t reused_buffer_count{0};
     uint64_t plan_ns{0};
-    uint64_t peak_host_bytes{0};
+    uint64_t estimated_host_bytes{0};  // Includes estimated space for work refused before allocation.
     bool fell_back_to_raw{false};
     // Per-task flag (1 = task accesses a heap buffer whose physical storage overlaps
     // a strictly-earlier buffer in the same run). Empty when no reuse occurred.

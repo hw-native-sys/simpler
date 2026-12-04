@@ -1326,7 +1326,7 @@ TEST(CalendarPhases, ObservesSharedGraphOutputOffsetsUsedByPriorInvocations) {
     std::vector<TaskInput> outer(2);
     outer[0].graph_invocation = 0;
     outer[1].graph_invocation = 1;
-    const GraphInvocationInput invocations[] = {{0, 0, 0}, {1, 0, 1024}};
+    GraphInvocationInput invocations[] = {{0, 0, 0}, {1, 0, 1024}};
     std::vector<CalendarPhase> phases;
     ASSERT_TRUE(plan_calendar_phases(outer, {&body, 1, invocations, 2}, &phases));
     ASSERT_EQ(phases.size(), 2U);
@@ -1339,7 +1339,21 @@ TEST(CalendarPhases, ObservesSharedGraphOutputOffsetsUsedByPriorInvocations) {
 
     HostGraphTemplate shifted = body;
     shifted.tasks[0].min_internal_offset = 512;
-    EXPECT_NE(make_graph_calendar_signature(body, 2), make_graph_calendar_signature(shifted, 2));
+    EXPECT_EQ(make_graph_calendar_signature(body, 2), make_graph_calendar_signature(shifted, 2));
+    const auto original = make_bucket_graph_calendar_key(1, 0, make_graph_calendar_signature(body, 2));
+    auto new_layout = original;
+    append_graph_observation_key(new_layout, phases[1].tasks);
+    auto same_observation = original;
+    invocations[1].shared_output_observe_bytes = 768;
+    ASSERT_TRUE(plan_calendar_phases(outer, {&shifted, 1, invocations, 2}, &phases));
+    append_graph_observation_key(same_observation, phases[1].tasks);
+    EXPECT_EQ(new_layout, same_observation);
+
+    auto changed_observation = original;
+    invocations[1].shared_output_observe_bytes = 512;
+    ASSERT_TRUE(plan_calendar_phases(outer, {&shifted, 1, invocations, 2}, &phases));
+    append_graph_observation_key(changed_observation, phases[1].tasks);
+    EXPECT_NE(new_layout, changed_observation);
 }
 
 TEST(CalendarPhases, ReportsInvalidWorkerTopology) {

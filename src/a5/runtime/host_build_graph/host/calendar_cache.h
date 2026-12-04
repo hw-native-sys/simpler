@@ -58,8 +58,7 @@ inline CalendarKey make_graph_calendar_signature(const HostGraphTemplate &body, 
         const int32_t end = body.fanin_offsets[i + 1];
         key.insert(
             key.end(), {task.active_mask, task.block_num, task.subtask_total, task.sync_start, task.has_predicate,
-                        task.observe_cache, task.reads_parameter, task.min_internal_offset, task.sink,
-                        static_cast<uint64_t>(end - begin)}
+                        task.sink, static_cast<uint64_t>(end - begin)}
         );
         for (size_t lane = 0; lane < task.kernel_ids.size(); ++lane)
             if (task.active_mask & (1U << lane)) key.push_back(static_cast<uint64_t>(task.kernel_ids[lane]));
@@ -73,6 +72,11 @@ make_bucket_graph_calendar_key(uint64_t graph_id, uint64_t calendar_hash, const 
     CalendarKey key{static_cast<uint64_t>(CalendarKeyKind::GRAPH_BUCKET), graph_id, calendar_hash};
     key.insert(key.end(), signature.begin(), signature.end());
     return key;
+}
+
+inline void append_graph_observation_key(CalendarKey &key, const std::vector<TaskInput> &tasks) {
+    for (const auto &task : tasks)
+        key.push_back(task.observe_cache);
 }
 
 inline uint64_t calendar_fingerprint(const void *data, size_t bytes) {
@@ -112,7 +116,6 @@ graph_structure_difference(const HostGraphTemplate &expected, const HostGraphTem
             {id, "subtask_total", before.subtask_total, after.subtask_total},
             {id, "sync_start", before.sync_start, after.sync_start},
             {id, "has_predicate", before.has_predicate, after.has_predicate},
-            {id, "observe_cache", before.observe_cache, after.observe_cache},
             {id, "sink", before.sink, after.sink},
             {id, "fanin_count", static_cast<uint64_t>(expected_count), static_cast<uint64_t>(actual_count)},
         };

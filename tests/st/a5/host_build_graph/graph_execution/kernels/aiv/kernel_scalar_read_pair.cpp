@@ -21,8 +21,6 @@
 
 #include "tensor.h"
 
-using namespace pto;
-
 #include "pipe_sync.h"
 
 #ifndef __gm__
@@ -50,19 +48,19 @@ extern "C" __aicore__ __attribute__((always_inline)) void kernel_entry(__gm__ in
 
     constexpr int kTRows = 128;
     constexpr int kTCols = 128;
-    using DynShapeDim5 = Shape<1, 1, 1, kTRows, kTCols>;
+    using DynShapeDim5 = pto::Shape<1, 1, 1, kTRows, kTCols>;
     using DynStridDim5 = pto::Stride<1, 1, 1, kTCols, 1>;
-    using GlobalData = GlobalTensor<float, DynShapeDim5, DynStridDim5>;
-    using TileData = Tile<TileType::Vec, float, kTRows, kTCols, BLayout::RowMajor, -1, -1>;
+    using GlobalData = pto::GlobalTensor<float, DynShapeDim5, DynStridDim5>;
+    using TileData = pto::Tile<pto::TileType::Vec, float, kTRows, kTCols, pto::BLayout::RowMajor, -1, -1>;
 
     TileData dstTile(kTRows, kTCols);
-    TASSIGN(dstTile, 0x0);
+    pto::TASSIGN(dstTile, 0x0);
     GlobalData dstGlobal(out);
 
-    TEXPANDS(dstTile, combined);
+    pto::TEXPANDS(dstTile, combined);
     set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
     wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
-    TSTORE(dstGlobal, dstTile);
+    pto::TSTORE(dstGlobal, dstTile);
 
     pipe_sync();
 }

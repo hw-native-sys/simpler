@@ -1240,16 +1240,16 @@ int32_t run_host_orchestration(
     plan.bind_usage = bind_usage;
     LOG_TIMING(
         "host-orch: heap_plan tasks=%d buffers=%u reused=%u raw=%" PRIu64 " planned=%" PRIu64 " plan_us=%" PRIu64
-        " host_bytes=%" PRIu64 " fallback=%u",
+        " estimated_host_bytes=%" PRIu64 " fallback=%u",
         total_tasks, heap_stats.buffer_count, heap_stats.reused_buffer_count, heap_stats.raw_heap_bytes,
-        heap_stats.planned_heap_bytes, heap_stats.plan_ns / 1000u, heap_stats.peak_host_bytes,
+        heap_stats.planned_heap_bytes, heap_stats.plan_ns / 1000u, heap_stats.estimated_host_bytes,
         heap_stats.fell_back_to_raw ? 1u : 0u
     );
     LOG_INFO(
         "host-orch: submitted %d tasks on host heap_raw=%" PRIu64 " heap_planned=%" PRIu64 " plan_us=%" PRIu64
-        " host_bytes=%" PRIu64 " fallback=%u",
+        " estimated_host_bytes=%" PRIu64 " fallback=%u",
         total_tasks, heap_stats.raw_heap_bytes, heap_stats.planned_heap_bytes, heap_stats.plan_ns / 1000u,
-        heap_stats.peak_host_bytes, heap_stats.fell_back_to_raw ? 1u : 0u
+        heap_stats.estimated_host_bytes, heap_stats.fell_back_to_raw ? 1u : 0u
     );
     return total_tasks;
 }
