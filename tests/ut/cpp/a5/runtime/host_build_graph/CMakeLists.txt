@@ -29,7 +29,8 @@ a5_hbg_case(test_hbg_task_image.cpp
 a5_hbg_case(test_hbg_ccu_completion.cpp NO_OBJS LINK a5_ut_support TIMEOUT 20
     SOURCES ${HBG_COMMON_SHARED_DIR}/runtime.cpp)
 
-a5_hbg_case(test_hbg_calendar_execution.cpp NO_OBJS TIMEOUT 20
+a5_hbg_case(test_hbg_calendar_execution.cpp NO_OBJS LINK a5_ut_support TIMEOUT 20
+    SOURCES ${SIMPLER_LOG_DIR}/host_log.cpp
     INCLUDES ${A5_HBG_DIR} ${A5_HBG_DIR}/aicore ${SIMPLER_SRC}/a5/platform/sim/aicore
     DEFINES __CPU_SIM)
 
