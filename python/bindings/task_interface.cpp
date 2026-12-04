@@ -4089,9 +4089,10 @@ NB_MODULE(_task_interface, m) {
         .def(
             "_probe_run_retention",
             [](ChipWorker &self, const ChipWorkerNativeRun &run, const ChipWorkerNativeRun &successor,
-               bool launch_successor, uint32_t boundary_timeout_ms, uint32_t successor_start_timeout_ms,
-               bool use_retained_sync) {
+               uint64_t successor_gate_addr, bool launch_successor, uint32_t boundary_timeout_ms,
+               uint32_t successor_start_timeout_ms, bool use_retained_sync) {
                 RunRetentionProbeConfig config{};
+                config.successor_gate_addr = successor_gate_addr;
                 config.launch_successor = launch_successor ? 1u : 0u;
                 config.boundary_timeout_ms = boundary_timeout_ms;
                 config.successor_start_timeout_ms = successor_start_timeout_ms;
@@ -4118,6 +4119,7 @@ NB_MODULE(_task_interface, m) {
                 out["execution_reason"] = report.execution_reason;
                 out["successor_completion_before_read"] = report.successor_completion_before_read;
                 out["successor_completion_after_read"] = report.successor_completion_after_read;
+                out["successor_gate_rc"] = report.successor_gate_rc;
                 out["successor_started"] = report.successor_started != 0;
                 out["boundary_wait_ns"] = report.boundary_wait_ns;
                 out["successor_start_ns"] = report.successor_start_ns;
@@ -4128,7 +4130,7 @@ NB_MODULE(_task_interface, m) {
                 out["successor_drain_ns"] = report.successor_drain_ns;
                 return out;
             },
-            nb::arg("run"), nb::arg("successor"), nb::arg("launch_successor") = true,
+            nb::arg("run"), nb::arg("successor"), nb::arg("successor_gate_addr"), nb::arg("launch_successor") = true,
             nb::arg("boundary_timeout_ms") = 0, nb::arg("successor_start_timeout_ms") = 0,
             nb::arg("use_retained_sync") = false,
             "Run #2267's late-read retention fixture over a launched predecessor and a prepared successor."

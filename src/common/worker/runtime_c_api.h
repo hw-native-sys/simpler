@@ -268,42 +268,28 @@ typedef struct NativeRunDescriptor {
 /**
  * What one late-read retention probe is asked to do.
  *
- * `launch_successor` 0 runs the same sequence with no successor at all, which
- * is the no-successor baseline the overlapped arms are compared against.
- *
- * `use_retained_sync` performs the whole-pair synchronize `wait_run_fence`
- * still appends, before reading the record. It is the control arm rather than
- * an option: with a successor in flight that call waits for it, so the
- * successor's completion boundary reads Complete afterwards where the candidate
- * leaves it Pending. Running both arms over one sequence is what makes the
- * Pending observation evidence instead of an assumption.
+ * A launched successor receives successor_gate_addr as its kernel argument.
+ * The test owns that device allocation through finalization. The kernel
+ * acknowledges entry and waits for the probe to release it. The control arm
+ * releases the gate before synchronizing the stream pair. The direct-read
+ * arm releases it after sampling completion on both sides of the read.
  */
 typedef struct RunRetentionProbeConfig {
     uint32_t launch_successor;
     uint32_t boundary_timeout_ms;
     uint32_t successor_start_timeout_ms;
     uint32_t use_retained_sync;
+    uint64_t successor_gate_addr;
 } RunRetentionProbeConfig;
 
 /**
  * What that probe observed. Every `_rc` is 0 on success; the first non-zero one
  * is the step the sequence stopped at, and the fields after it are unset.
  *
- * Durations are monotonic nanoseconds. `record_read_ns` is the measurement the
- * probe exists for: the time to read the predecessor's result while the
- * successor is still executing. It is reported beside
- * `successor_completion_before_read` / `_after_read` because a read that
- * silently waited for the successor and a read that did not are
- * indistinguishable from the duration alone — the successor having still been
- * Pending on both sides of the read is what makes the number mean anything.
- *
- * That reading is one-sided, and deliberately so. `Pending` after the read can
- * only mean the read did not wait. `Complete` after it has two causes — the read
- * waited, or the successor finished on its own — and **nothing here separates
- * them.** In particular `successor_drain_ns` does not: a drain costs time even
- * on an already-finished run, which the retained-sync arm measures directly, so
- * no threshold on it distinguishes "still had work" from "already done". It is
- * reported for comparison between arms, never as a per-sample verdict.
+ * Durations are diagnostic monotonic nanoseconds. The direct-read arm
+ * must observe Pending before and after reading the predecessor while the
+ * successor gate is held. The control must observe Complete after release
+ * and whole-pair synchronization.
  */
 typedef struct RunRetentionProbeReport {
     int32_t launch_rc;
@@ -319,7 +305,7 @@ typedef struct RunRetentionProbeReport {
     uint32_t successor_completion_before_read;
     uint32_t successor_completion_after_read;
     uint32_t successor_started;
-    uint32_t reserved;
+    int32_t successor_gate_rc;
     uint64_t boundary_wait_ns;
     uint64_t successor_start_ns;
     uint64_t record_read_ns;

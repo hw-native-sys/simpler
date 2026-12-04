@@ -17,7 +17,6 @@
 
 #include <chrono>
 #include <cstring>
-#include <vector>
 
 #include "common/unified_log.h"
 #include "host/raii_scope_guard.h"
@@ -41,26 +40,27 @@ void set_reason(RunRetentionProbeReport &report, const char *reason) {
     report.execution_reason[sizeof(report.execution_reason) - 1] = '\0';
 }
 
-/**
- * Whether a core published this unique eager run's startup report.
- * Retirement invalidates the handshake but retains its epoch, so even a short
- * successor remains observable after it exits. Completion is sampled separately;
- * this history alone does not prove the successor is still running. The probe
- * does not support replay identities shared by repeated model executions.
- */
-bool successor_has_started(const DeviceRunnerBase::PreparedExecution &prepared) {
-    const RuntimeSharedState *shared_state = prepared.kernel_args.shared_state();
-    if (shared_state == nullptr || prepared.num_aicore <= 0) return false;
-    const size_t count = static_cast<size_t>(prepared.num_aicore);
-    std::vector<Handshake> workers(count);
-    const size_t bytes = sizeof(Handshake) * count;
-    if (rtMemcpy(workers.data(), bytes, shared_state->workers, bytes, RT_MEMCPY_DEVICE_TO_HOST) != 0) {
-        return false;
+// The successor AIV kernel owns the status word. The host releases it on
+// a separate cache line so device status writeback cannot overwrite the release.
+constexpr size_t kReleaseOffset = 128;
+constexpr int64_t kEntered = 1;
+
+int read_gate_status(uint64_t gate_addr, int64_t &status) {
+    const int rc = rtMemcpy(
+        &status, sizeof(status), reinterpret_cast<const void *>(gate_addr), sizeof(status), RT_MEMCPY_DEVICE_TO_HOST
+    );
+    if (rc != 0) {
+        LOG_ERROR("run_retention_probe: reading the successor gate failed: %d", rc);
+        return rc;
     }
-    for (const Handshake &worker : workers) {
-        if (prepared.identity.run_epoch != 0 && worker.report_epoch == prepared.identity.run_epoch) return true;
+    if (status != 0 && status != kEntered) {
+        LOG_ERROR(
+            "run_retention_probe: unexpected successor gate status %lld (-1 means timeout)",
+            static_cast<long long>(status)
+        );
+        return PTO_RUNTIME_ERR_INTERNAL;
     }
-    return false;
+    return 0;
 }
 
 }  // namespace
@@ -75,7 +75,9 @@ int run_retention_probe(
         return PTO_RUNTIME_ERR_INTERNAL;
     }
     const bool want_successor = config.launch_successor != 0;
-    if (want_successor && prepared_successor == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
+    if (want_successor && (prepared_successor == nullptr || config.successor_gate_addr == 0)) {
+        return PTO_RUNTIME_ERR_INTERNAL;
+    }
 
     *report = RunRetentionProbeReport{};
     DeviceRunnerBase::PreparedExecution &prepared = *active.prepared;
@@ -86,9 +88,7 @@ int run_retention_probe(
         return PTO_RUNTIME_ERR_INTERNAL;
     }
 
-    // Step 1 — the predecessor's own two boundaries, and nothing else. This is
-    // Physical progress waits on these boundaries without sync_stream_pair;
-    // the explicit stream observer can also wait for a queued successor.
+    // Wait only for the predecessor's two boundaries.
     const int boundary_timeout_ms = config.boundary_timeout_ms != 0 ?
                                         static_cast<int>(config.boundary_timeout_ms) :
                                         RunRetentionProbePeer::stream_sync_timeout_ms(runner);
@@ -108,18 +108,25 @@ int run_retention_probe(
         return 0;
     }
 
-    // Everything below can stop early on a device failure, and every one of
-    // those exits owes the same two things: a launched successor has to be
-    // drained, or its diagnostics and device resources are never released, and
-    // the predecessor has to be made drainable again, or on a5 it is stranded by
-    // the successor having taken the runner's only poll slot.
+    bool gate_released = false;
+    auto release_gate = [&]() {
+        const int64_t release = 1;
+        const int rc = rtMemcpy(
+            reinterpret_cast<void *>(config.successor_gate_addr + kReleaseOffset), sizeof(release), &release,
+            sizeof(release), RT_MEMCPY_HOST_TO_DEVICE
+        );
+        if (rc != 0) {
+            LOG_ERROR("run_retention_probe: releasing the successor gate failed: %d", rc);
+            if (report->successor_gate_rc == 0) report->successor_gate_rc = rc;
+        }
+        gate_released = rc == 0;
+        return gate_released;
+    };
+
     auto teardown = RAIIScopeGuard([&]() {
         if (*active_successor_out != nullptr) {
-            // Timed for cross-arm comparison only. This is not evidence that the
-            // successor still had work: a drain costs time on an already-finished
-            // run too, which the retained-sync arm measures directly. What the
-            // two numbers together indicate is how much of the successor the
-            // synchronize had already absorbed.
+            // An early exit (including a partial launch) may leave the AIV waiting.
+            if (!gate_released) release_gate();
             const Clock::time_point drain_start = Clock::now();
             // The report carries one code for the successor, and it becomes
             // that run's `completion_rc`, so it takes the composed result:
@@ -132,6 +139,16 @@ int run_retention_probe(
             // lifecycle fact from this drain and a diagnostics ownership
             // failure is not evidence about the device.
             if (successor_drain_out != nullptr) *successor_drain_out = drain;
+            if (drain.physical_complete && report->successor_started && report->successor_gate_rc == 0) {
+                // Timeout is sticky, including the race between the last fence
+                // sample and the H2D release. Accept only an acknowledged run.
+                int64_t status = 0;
+                report->successor_gate_rc = read_gate_status(config.successor_gate_addr, status);
+                if (report->successor_gate_rc == 0 && status != kEntered) {
+                    LOG_ERROR("run_retention_probe: successor gate lost its entry acknowledgement");
+                    report->successor_gate_rc = PTO_RUNTIME_ERR_INTERNAL;
+                }
+            }
         }
         RunRetentionProbePeer::adopt_drain_ownership(runner, prepared);
     });
@@ -154,22 +171,32 @@ int run_retention_probe(
             return 0;
         }
 
-        // Step 4 — a launch call returning is not the successor executing. Wait
-        // for the device to say so itself before the measurement starts, or the
-        // read being fast would prove nothing about overlap.
+        if (successor->streams.aicpu != prepared.streams.aicpu ||
+            successor->streams.aicore != prepared.streams.aicore) {
+            LOG_ERROR("run_retention_probe: the runs must share both streams");
+            report->successor_start_rc = PTO_RUNTIME_ERR_INTERNAL;
+            return 0;
+        }
+
+        // The workload itself acknowledges entry and stays blocked until release.
         const uint64_t start_budget_ns =
             static_cast<uint64_t>(config.successor_start_timeout_ms != 0 ? config.successor_start_timeout_ms : 5000) *
             1000000ULL;
-        while (elapsed_ns(launch_start) < start_budget_ns) {
-            if (successor_has_started(*successor)) {
+        const Clock::time_point wait_start = Clock::now();
+        do {
+            int64_t status = 0;
+            report->successor_gate_rc = read_gate_status(config.successor_gate_addr, status);
+            if (report->successor_gate_rc != 0) break;
+            if (status == kEntered) {
                 report->successor_started = 1;
                 break;
             }
-        }
+        } while (elapsed_ns(wait_start) < start_budget_ns);
         report->successor_start_ns = elapsed_ns(launch_start);
+        if (report->successor_gate_rc != 0) return 0;
         if (report->successor_started == 0) {
             report->successor_start_rc = PTO_RUNTIME_ERR_INTERNAL;
-            LOG_ERROR("run_retention_probe: no AICore of the successor reported itself started");
+            LOG_ERROR("run_retention_probe: timed out waiting for the successor AIV to enter its gate");
             return 0;
         }
         report->successor_completion_before_read = static_cast<uint32_t>(
@@ -177,12 +204,10 @@ int run_retention_probe(
         );
     }
 
-    // The control arm uses the explicit stream observer. With a successor in
-    // flight it waits for that successor, while the diagnostic record read
-    // measures a separate operation. Running it here,
-    // against the same sequence, is what turns the Pending reading below into
-    // evidence.
+    // The control starts from the same held successor. Release it just before
+    // synchronizing, so the stream observer can finish.
     if (config.use_retained_sync != 0) {
+        if (want_successor && !release_gate()) return 0;
         const Clock::time_point sync_start = Clock::now();
         report->retained_sync_rc =
             RunRetentionProbePeer::sync_streams(runner, prepared.streams.aicpu, prepared.streams.aicore);
@@ -196,31 +221,26 @@ int run_retention_probe(
         }
     }
 
-    // Step 5 — the measurement. The predecessor's result, read while the
-    // successor is mid-execution.
+    // A cached result would bypass the device copy this test exercises.
+    if (RunRetentionProbePeer::result_read_status(runner, slot, epoch) != RunRecordRead::NotAttempted) {
+        LOG_ERROR("run_retention_probe: predecessor record was already read");
+        return PTO_RUNTIME_ERR_INTERNAL;
+    }
     const Clock::time_point read_start = Clock::now();
     runner.read_device_run_result(slot, epoch);
     report->record_read_ns = elapsed_ns(read_start);
 
     if (want_successor) {
-        // The one-sided observation. Pending here can only mean the read did not
-        // wait for the successor. Complete has two causes — the read waited, or
-        // the successor finished on its own — and nothing recorded here separates
-        // them, so a caller must treat it as inconclusive rather than as a
-        // verdict. See the report's own documentation.
         report->successor_completion_after_read = static_cast<uint32_t>(
             RunRetentionProbePeer::fence(runner, successor->pipeline_slot).poll(successor->identity)
         );
+        if (!gate_released && !release_gate()) return 0;
     }
 
     const Clock::time_point decide_start = Clock::now();
     RunOutcomeEvidence evidence;
     evidence.boundaries = RunCompletionFence::Completion::Complete;
-    // Reported, not assumed: a failed copy-back has to reach the rule as a failed
-    // read, so the rule takes its own read-failure path rather than inferring one
-    // from a record it was told was valid.
-    evidence.record_read =
-        RunRetentionProbePeer::result_read_ok(runner, slot, epoch) ? RunRecordRead::Ok : RunRecordRead::Failed;
+    evidence.record_read = RunRetentionProbePeer::result_read_status(runner, slot, epoch);
     evidence.terminal = runner.device_run_terminal(slot, epoch);
     const RunExecutionOutcome outcome = decide_run_execution(evidence);
     report->decision_ns = elapsed_ns(decide_start);

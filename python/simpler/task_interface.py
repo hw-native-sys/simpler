@@ -2174,6 +2174,7 @@ class ChipWorker:
         self,
         run,
         successor,
+        successor_gate_addr,
         launch_successor=True,
         boundary_timeout_ms=0,
         successor_start_timeout_ms=0,
@@ -2188,6 +2189,7 @@ class ChipWorker:
         return self._impl._probe_run_retention(
             run,
             successor,
+            int(successor_gate_addr),
             bool(launch_successor),
             int(boundary_timeout_ms),
             int(successor_start_timeout_ms),
