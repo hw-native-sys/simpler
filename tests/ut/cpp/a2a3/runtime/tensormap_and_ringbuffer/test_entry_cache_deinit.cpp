@@ -89,6 +89,28 @@ public:
             state.pending_reg_task_id = 19;
         }
     }
+    static void set_retirement_state(
+        SchedulerContext &context, int32_t core_count, uint8_t state_mask, int32_t error = 0,
+        int32_t incomplete_core = -1, uint8_t incomplete_mask = 0, bool fatal_shutdown = false,
+        bool handshake_failed = false
+    ) {
+        context.cores_total_num_ = core_count;
+        context.retirement_error_.store(error, std::memory_order_release);
+        context.fatal_shutdown_started_.store(fatal_shutdown, std::memory_order_release);
+        context.handshake_failed_.store(handshake_failed, std::memory_order_release);
+        for (int32_t i = 0; i < RUNTIME_MAX_WORKER; ++i) {
+            if (i < core_count) {
+                context.retirement_state_[i] = (i == incomplete_core) ? incomplete_mask : state_mask;
+            } else {
+                context.retirement_state_[i] = 0;
+            }
+        }
+    }
+    static uint8_t full_retirement_mask() { return SchedulerContext::RETIREMENT_STATE_MASK; }
+    static uint8_t claimed_without_release_mask() {
+        return SchedulerContext::RETIREMENT_READY | SchedulerContext::RETIREMENT_REQUESTED;
+    }
+    static uint8_t released_only_mask() { return SchedulerContext::RETIREMENT_RELEASED; }
     static void expect_entry_reset(const SchedulerContext &context) {
         for (const auto &state : context.core_exec_states_) {
             EXPECT_EQ(state.reg_addr, 0u);
@@ -101,6 +123,7 @@ public:
 };
 namespace aicpu_cache_maintenance {
 void invalidate_range_impl(const void *address, size_t bytes) { invalidations.emplace_back(address, bytes); }
+void invalidate_ranges_impl(const void *const *, size_t, size_t) {}
 void flush_range_impl(const void *, size_t) {}
 void flush_ranges_impl(const void *const *, size_t, size_t) {}
 }  // namespace aicpu_cache_maintenance
@@ -202,6 +225,122 @@ TEST(EntryCacheDeinit, OnboardControlIsLocalAndSimResidentDescriptorIsMaintained
         }
     }
     set_platform_entry_args(0, {});
+}
+
+TEST(EntryCacheDeinit, OnboardDeinitSkipsSharedStateInvalidationWhenAllSharedStateCleanInvalidated) {
+    Runtime runtime;
+    int32_t affinity_index = 0;
+    ASSERT_EQ(platform_aicpu_affinity_bind_thread(&affinity_index), 0);
+    auto unbind = RAIIScopeGuard([] {
+        platform_aicpu_affinity_bind_thread(nullptr);
+    });
+    auto clear_args = RAIIScopeGuard([] {
+        set_platform_entry_args(0, {});
+    });
+
+    PlatformEntryArgs onboard_view{};
+    onboard_view.source = static_cast<uint32_t>(EntryArgsSource::RuntimeLaunch);
+    onboard_view.runtime_descriptor_bytes = RUNTIME_LAUNCH_DESCRIPTOR_BYTES;
+    set_platform_entry_args(0, onboard_view);
+
+    AicpuExecutor executor;
+    SchedulerContextTestPeer::set_retirement_state(
+        executor.sched_ctx_, RUNTIME_MAX_WORKER, SchedulerContextTestPeer::full_retirement_mask()
+    );
+    EXPECT_TRUE(executor.sched_ctx_.all_shared_state_clean_invalidated());
+
+    invalidations.clear();
+    executor.deinit(&runtime);
+    EXPECT_TRUE(invalidations.empty());
+    EXPECT_EQ(executor.sched_ctx_.cores_total_num(), 0);
+    EXPECT_FALSE(executor.sched_ctx_.all_shared_state_clean_invalidated());
+}
+
+TEST(EntryCacheDeinit, DeinitRetainsSharedStateInvalidationOnIncompleteRetirementErrorOrSim) {
+    Runtime runtime;
+    int32_t affinity_index = 0;
+    ASSERT_EQ(platform_aicpu_affinity_bind_thread(&affinity_index), 0);
+    auto unbind = RAIIScopeGuard([] {
+        platform_aicpu_affinity_bind_thread(nullptr);
+    });
+    auto clear_args = RAIIScopeGuard([] {
+        set_platform_entry_args(0, {});
+    });
+
+    PlatformEntryArgs onboard_view{};
+    onboard_view.source = static_cast<uint32_t>(EntryArgsSource::RuntimeLaunch);
+    onboard_view.runtime_descriptor_bytes = RUNTIME_LAUNCH_DESCRIPTOR_BYTES;
+    set_platform_entry_args(0, onboard_view);
+
+    AicpuExecutor executor;
+    auto expect_full_shared_state_invalidation = [&] {
+        EXPECT_FALSE(executor.sched_ctx_.all_shared_state_clean_invalidated());
+        invalidations.clear();
+        executor.deinit(&runtime);
+        ASSERT_EQ(invalidations.size(), 1u);
+        EXPECT_EQ(invalidations[0].first, runtime.get_workers());
+        EXPECT_EQ(invalidations[0].second, sizeof(RuntimeSharedState));
+    };
+
+    // Sub-chip worker count retains full invalidation of unused RuntimeSharedState tail.
+    SchedulerContextTestPeer::set_retirement_state(
+        executor.sched_ctx_, 6, SchedulerContextTestPeer::full_retirement_mask()
+    );
+    expect_full_shared_state_invalidation();
+
+    // Fatal emergency shutdown retains full invalidation even if every worker released.
+    SchedulerContextTestPeer::set_retirement_state(
+        executor.sched_ctx_, RUNTIME_MAX_WORKER, SchedulerContextTestPeer::full_retirement_mask(), 0, -1, 0, true, false
+    );
+    expect_full_shared_state_invalidation();
+
+    // Handshake failure retains full invalidation even if every worker released.
+    SchedulerContextTestPeer::set_retirement_state(
+        executor.sched_ctx_, RUNTIME_MAX_WORKER, SchedulerContextTestPeer::full_retirement_mask(), 0, -1, 0, false, true
+    );
+    expect_full_shared_state_invalidation();
+
+    // Missing RETIREMENT_RELEASED on one worker.
+    SchedulerContextTestPeer::set_retirement_state(
+        executor.sched_ctx_, RUNTIME_MAX_WORKER, SchedulerContextTestPeer::full_retirement_mask(), 0, 1,
+        SchedulerContextTestPeer::claimed_without_release_mask()
+    );
+    expect_full_shared_state_invalidation();
+
+    // Missing READY/REQUESTED claim bits on one worker.
+    SchedulerContextTestPeer::set_retirement_state(
+        executor.sched_ctx_, RUNTIME_MAX_WORKER, SchedulerContextTestPeer::full_retirement_mask(), 0, 0,
+        SchedulerContextTestPeer::released_only_mask()
+    );
+    expect_full_shared_state_invalidation();
+
+    // Non-zero retirement error even when all worker states carry the full mask.
+    SchedulerContextTestPeer::set_retirement_state(
+        executor.sched_ctx_, RUNTIME_MAX_WORKER, SchedulerContextTestPeer::full_retirement_mask(), -1
+    );
+    expect_full_shared_state_invalidation();
+
+    // Out-of-bounds worker count guard.
+    SchedulerContextTestPeer::set_retirement_state(
+        executor.sched_ctx_, RUNTIME_MAX_WORKER + 1, SchedulerContextTestPeer::full_retirement_mask()
+    );
+    expect_full_shared_state_invalidation();
+
+    // Simulator path always retains both dev and RuntimeSharedState invalidations.
+    PlatformEntryArgs sim_view{};
+    sim_view.source = static_cast<uint32_t>(EntryArgsSource::Descriptor);
+    set_platform_entry_args(0, sim_view);
+    SchedulerContextTestPeer::set_retirement_state(
+        executor.sched_ctx_, RUNTIME_MAX_WORKER, SchedulerContextTestPeer::full_retirement_mask()
+    );
+    EXPECT_TRUE(executor.sched_ctx_.all_shared_state_clean_invalidated());
+    invalidations.clear();
+    executor.deinit(&runtime);
+    ASSERT_EQ(invalidations.size(), 2u);
+    EXPECT_EQ(invalidations[0].first, &runtime);
+    EXPECT_EQ(invalidations[0].second, sizeof(runtime.dev));
+    EXPECT_EQ(invalidations[1].first, runtime.get_workers());
+    EXPECT_EQ(invalidations[1].second, sizeof(RuntimeSharedState));
 }
 
 TEST(EntryCacheDeinit, AsyncSubmissionFailureDrainsPendingRecordsAndReturnsOriginalError) {

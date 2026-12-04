@@ -17,27 +17,26 @@ namespace aicpu_cache_maintenance __attribute__((visibility("hidden"))) {
 
 #if defined(__aarch64__)
 
-    void invalidate_range_impl(const void *addr, size_t size) {
-        if (size == 0) {
-            return;
-        }
+    template <typename Op>
+    static inline void for_each_cache_line(const void *addr, size_t size, Op op) {
         const size_t kCacheLineSize = 64;
         uintptr_t start = reinterpret_cast<uintptr_t>(addr) & ~(kCacheLineSize - 1);
         uintptr_t end = (reinterpret_cast<uintptr_t>(addr) + size + kCacheLineSize - 1) & ~(kCacheLineSize - 1);
         for (uintptr_t p = start; p < end; p += kCacheLineSize) {
-            __asm__ __volatile__("dc civac, %0" ::"r"(p) : "memory");
+            op(p);
         }
-        __asm__ __volatile__("dsb sy" ::: "memory");
-        __asm__ __volatile__("isb" ::: "memory");
+    }
+
+    static inline void clean_invalidate_cache_lines(const void *addr, size_t size) {
+        for_each_cache_line(addr, size, [](uintptr_t p) {
+            __asm__ __volatile__("dc civac, %0" ::"r"(p) : "memory");
+        });
     }
 
     static inline void clean_cache_lines(const void *addr, size_t size) {
-        const size_t kCacheLineSize = 64;
-        uintptr_t start = reinterpret_cast<uintptr_t>(addr) & ~(kCacheLineSize - 1);
-        uintptr_t end = (reinterpret_cast<uintptr_t>(addr) + size + kCacheLineSize - 1) & ~(kCacheLineSize - 1);
-        for (uintptr_t p = start; p < end; p += kCacheLineSize) {
+        for_each_cache_line(addr, size, [](uintptr_t p) {
             __asm__ __volatile__("dc cvac, %0" ::"r"(p) : "memory");
-        }
+        });
     }
 
     static inline void complete_writeback() {
@@ -45,17 +44,38 @@ namespace aicpu_cache_maintenance __attribute__((visibility("hidden"))) {
         __asm__ __volatile__("isb" ::: "memory");
     }
 
+    void invalidate_range_impl(const void *addr, size_t size) {
+        if (addr == nullptr || size == 0) return;
+        clean_invalidate_cache_lines(addr, size);
+        complete_writeback();
+    }
+
+    void invalidate_ranges_impl(const void *const *ranges, size_t count, size_t bytes_per_range) {
+        if (ranges == nullptr || count == 0 || bytes_per_range == 0) return;
+        bool maintained = false;
+        for (size_t i = 0; i < count; ++i) {
+            if (ranges[i] == nullptr) continue;
+            clean_invalidate_cache_lines(ranges[i], bytes_per_range);
+            maintained = true;
+        }
+        if (maintained) complete_writeback();
+    }
+
     void flush_range_impl(const void *addr, size_t size) {
-        if (size == 0) return;
+        if (addr == nullptr || size == 0) return;
         clean_cache_lines(addr, size);
         complete_writeback();
     }
 
     void flush_ranges_impl(const void *const *ranges, size_t count, size_t bytes_per_range) {
-        if (count == 0 || bytes_per_range == 0) return;
-        for (size_t i = 0; i < count; ++i)
+        if (ranges == nullptr || count == 0 || bytes_per_range == 0) return;
+        bool maintained = false;
+        for (size_t i = 0; i < count; ++i) {
+            if (ranges[i] == nullptr) continue;
             clean_cache_lines(ranges[i], bytes_per_range);
-        complete_writeback();
+            maintained = true;
+        }
+        if (maintained) complete_writeback();
     }
 
 #else
@@ -65,6 +85,8 @@ namespace aicpu_cache_maintenance __attribute__((visibility("hidden"))) {
     // AICPU-side cache maintenance the aarch64 path performs has no host-side
     // referent here, so both operations are inert.
     void invalidate_range_impl(const void * /* addr */, size_t /* size */) {}
+
+    void invalidate_ranges_impl(const void *const *, size_t, size_t) {}
 
     void flush_range_impl(const void * /* addr */, size_t /* size */) {}
 
