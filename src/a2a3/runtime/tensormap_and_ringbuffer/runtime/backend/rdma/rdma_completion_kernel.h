@@ -16,7 +16,7 @@
 #include <pto/pto-inst.hpp>
 
 #include "async_kernel_api.h"
-#include "comm/async/backends/rdma_in_die/submit.h"
+#include "comm/async/backends/rdma/submit.h"
 #include "platform_comm/comm_context.h"
 
 namespace simpler::rdma {
@@ -39,7 +39,7 @@ submit_checked(AsyncCtx &ctx, const RdmaTransferArgsV1 &request, Scratch &scratc
     if (*ctx.completion_error_code != SIMPLER_ERROR_NONE) return fail_request(ctx);
     simpler::comm::async::SlabCompletionWriter<AsyncCtx> writer{ctx};
     const auto result = simpler::comm::async::submit_request(
-        writer, simpler::comm::async::rdma_in_die::Request<Scratch>{request, scratch, sync_id, Put}
+        writer, simpler::comm::async::rdma::Request<Scratch>{request, scratch, sync_id, Put}
     );
     return result.state == simpler::comm::async::SubmitState::ACCEPTED;
 }

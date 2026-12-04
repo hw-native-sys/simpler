@@ -183,7 +183,7 @@ inline uint64_t PeerMrBaseAddr(__gm__ uint8_t *workspace, uint32_t peer) {
 }  // namespace rdma
 }  // namespace pto::comm
 
-#include "comm/async/backends/rdma_in_die/submit.h"
+#include "comm/async/backends/rdma/submit.h"
 #include "platform_comm/comm_context.h"
 #include "runtime_status/error_codes.h"
 
@@ -304,7 +304,7 @@ struct World {
     SubmitResult submit(ProtocolWriter &writer) {
         Scratch scratch;
         return simpler::comm::async::submit_request(
-            writer, simpler::comm::async::rdma_in_die::Request<Scratch>{args, scratch, 0, true}
+            writer, simpler::comm::async::rdma::Request<Scratch>{args, scratch, 0, true}
         );
     }
 };

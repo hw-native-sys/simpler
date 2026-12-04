@@ -24,9 +24,9 @@
 #include <pto/comm/async_common/async_event_impl.hpp>
 #include <pto/pto-inst.hpp>
 
-#include "comm/async/backends/rdma_in_die/completion.h"
-#include "comm/rdma/in_die_submission.h"
-#include "comm/rdma/rdma_request.h"
+#include "comm/async/backends/rdma/completion.h"
+#include "comm/async/backends/rdma/detail/submission.h"
+#include "comm/async/backends/rdma/detail/request.h"
 #include "platform_comm/async/writer.h"
 #include "platform_comm/comm_context.h"
 
@@ -67,7 +67,7 @@ struct InDieProducer {
 }  // namespace simpler::rdma
 
 namespace simpler::comm::async {
-namespace rdma_in_die {
+namespace rdma {
 
 template <typename Scratch>
 struct Request {
@@ -196,8 +196,8 @@ inline __aicore__ SubmitResult submit_request(Writer &writer, const Request<Scra
     return {SubmitState::ACCEPTED, SIMPLER_ERROR_NONE, 1, 1};
 }
 
-}  // namespace rdma_in_die
+}  // namespace rdma
 
-using rdma_in_die::submit_request;
+using rdma::submit_request;
 
 }  // namespace simpler::comm::async

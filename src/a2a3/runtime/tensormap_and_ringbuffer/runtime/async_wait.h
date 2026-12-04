@@ -17,8 +17,8 @@
 #include <cstdint>
 
 #include "aicpu/platform_regs.h"
-#include "comm/rdma/in_die_aicpu_device.h"
-#include "comm/rdma/in_die_completion.h"
+#include "comm/async/backends/rdma/detail/aicpu_device.h"
+#include "comm/async/backends/rdma/detail/cursor.h"
 #include "intrinsic.h"
 #include "aicore_completion_mailbox.h"
 #include "completion_token.h"

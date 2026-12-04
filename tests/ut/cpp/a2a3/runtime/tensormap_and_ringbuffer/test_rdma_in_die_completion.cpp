@@ -17,8 +17,8 @@
 #include <memory>
 #include <vector>
 
-#include "comm/rdma/in_die_completion.h"
-#include "comm/rdma/in_die_submission.h"
+#include "comm/async/backends/rdma/detail/cursor.h"
+#include "comm/async/backends/rdma/detail/submission.h"
 #include "orchestrator.h"
 #include "scheduler/scheduler.h"
 

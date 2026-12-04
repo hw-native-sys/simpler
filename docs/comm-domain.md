@@ -693,7 +693,7 @@ supply the domain workspace with each request or reuse a native
 `pto::comm::AsyncSession` built on the same AIV and workspace.
 
 The A5 common request layer
-(`src/a5/platform/include/comm/urma/urma_request.h`) checks
+(`src/a5/platform/include/comm/async/backends/urma/detail/request.h`) checks
 workspace layout, peer and queue bounds, splits tensor transfers into chunks
 and converts ISA events into workspace/queue-row/BB/CQE completion targets.
 Its runtime adapter checks and reserves completion capacity before the first post,

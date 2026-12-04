@@ -11,10 +11,10 @@
 
 #pragma once
 
-#include "comm/rdma/in_die_completion.h"
+#include "comm/async/backends/rdma/detail/cursor.h"
 #include "platform_comm/async/completion_token.h"
 
-namespace simpler::comm::async::rdma_in_die {
+namespace simpler::comm::async::rdma {
 
 inline __aicore__ CompletionToken event_token(uint64_t handle, uint64_t workspace) {
     return make_token(Backend::RDMA_IN_DIE, CompletionType::RDMA_IN_DIE_EVENT_HANDLE, handle, 0, workspace);
@@ -43,4 +43,4 @@ struct Backend {
     }
 };
 
-}  // namespace simpler::comm::async::rdma_in_die
+}  // namespace simpler::comm::async::rdma

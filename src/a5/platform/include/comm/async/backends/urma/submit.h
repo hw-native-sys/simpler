@@ -11,7 +11,7 @@
 
 #pragma once
 
-#include "comm/urma/urma_request.h"
+#include "comm/async/backends/urma/detail/request.h"
 #include "comm/async/backends/urma/completion.h"
 #include "platform_comm/async/writer.h"
 

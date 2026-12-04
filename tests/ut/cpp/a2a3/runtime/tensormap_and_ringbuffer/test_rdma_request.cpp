@@ -13,7 +13,7 @@
 #include <cstdint>
 #include <limits>
 
-#include "comm/rdma/rdma_request.h"
+#include "comm/async/backends/rdma/detail/request.h"
 
 TEST(A3RdmaRequest, RegisteredWindowBoundsUseSubtraction) {
     RdmaTransferArgsV1 request{0x1000, 1, 64, 128, 256, 0};
