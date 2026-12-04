@@ -121,6 +121,7 @@ inline bool build_graph_phase(
         task.has_predicate = src.has_predicate;
         task.observe_cache = src.observe_cache || (observe_parameters && src.reads_parameter) ||
                              src.min_internal_offset < shared_output_observe_bytes;
+        task.may_defer = src.may_defer;
         task.active_mask = mask;
         task.timing_slot = src.timing_slot;
         phase.task_ids.push_back(static_cast<uint32_t>(id));

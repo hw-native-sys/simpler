@@ -51,6 +51,17 @@ struct CalendarPlan {
     mutable std::array<std::shared_ptr<const range_calendar_detail::CalendarPeerPlan>, 2> peer_plans;
 };
 
+inline CalendarBarrierKind calendar_barrier_kind(const TaskInput &task, uint32_t clusters) {
+    if (!task.barrier_resources_available || task.has_predicate) return CalendarBarrierKind::None;
+    if (task.is_mix)
+        return task.active_mask == 7 && task.block_num == static_cast<int32_t>(clusters) ? CalendarBarrierKind::Mix :
+                                                                                           CalendarBarrierKind::None;
+    if (task.active_mask == 1 && task.block_num == static_cast<int32_t>(clusters)) return CalendarBarrierKind::Cube;
+    if (task.active_mask == 2 && task.block_num == static_cast<int32_t>(2 * clusters))
+        return CalendarBarrierKind::Vector;
+    return CalendarBarrierKind::None;
+}
+
 namespace calendar_detail {
 
 constexpr uint32_t lane_count = 3;
@@ -510,7 +521,9 @@ inline bool build_static_calendar(
     std::map<std::pair<uint32_t, uint32_t>, ReadyTasks> ready;
     const auto add_ready = [&](uint32_t id) {
         const auto &task = tasks[id];
-        const uint32_t width = task.sync_start ? static_cast<uint32_t>(task.block_num) : 1;
+        const bool reserve_wave =
+            task.sync_start || calendar_barrier_kind(task, cluster_count) != CalendarBarrierKind::None;
+        const uint32_t width = reserve_wave ? static_cast<uint32_t>(task.block_num) : 1;
         ready[{shape.tasks[id].role_mask, width}].future.push({id, data_ready[id], priority[id]});
     };
     const auto release_successors = [&](uint32_t id) {

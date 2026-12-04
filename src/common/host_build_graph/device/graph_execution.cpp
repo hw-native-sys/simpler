@@ -151,8 +151,8 @@ bool bind_graph_topology(GraphExecution &execution, const GraphImageView &image,
             task.scalar_offset > definition.scalar_arg_count ||
             task.scalar_count > definition.scalar_arg_count - task.scalar_offset || !task.active_mask.is_valid() ||
             (task.ed_flags & ~simpler::hbg::recorded_dispatch::known_flags) != 0 ||
-            (task.heap_flags & ~GRAPH_SUBTASK_OBSERVE_CACHE) != 0 || task.logical_block_num <= 0 ||
-            task.total_required_subtasks < 0) {
+            (task.heap_flags & ~GRAPH_SUBTASK_OBSERVE_CACHE) != 0 || task.may_defer > 1 ||
+            task.logical_block_num <= 0 || task.total_required_subtasks < 0) {
             return false;
         }
         for (int32_t slot = 0; slot < SUBTASK_SLOT_COUNT; ++slot) {
@@ -524,6 +524,7 @@ GraphMaterializeResult graph_execution_materialize_slice(
         execution.reset_task_state(i);
         slot.active_mask = source.active_mask;
         slot.task_attrs = TaskAttrs(source.task_attrs);
+        slot.may_defer = source.may_defer != 0;
         slot.ed_flags = source.ed_flags;
         // A hinted successor needs the last block placement of every kernel in this invocation.
         // Otherwise a terminal frontier has no internal consumer for its placement.

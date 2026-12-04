@@ -131,6 +131,7 @@ nav:
       - A5 AICPU core selection: design/a5-fg-pg-core-selection.en.md
       - A5 PGO 日历 DMB 通知: zh-cn/design/percounter-peer-dmb.md
       - A5 HBG Calendar 的 Graph heap 复用设计: zh-cn/design/a5-hbg-calendar-graph-heap-reuse.md
+      - A5 日历全核完成屏障: zh-cn/design/a5-hbg-calendar-full-wave-barrier.md
       - Local Host DDR access: design/a5-host-ddr.md
       - Run completion fences: design/run-completion-fence.md
       - Native framework submission: design/native-framework-submission.md

@@ -161,6 +161,38 @@ percounter_post_handshake_init(Runtime *runtime, AicoreLifecycle &lifecycle, uin
         return -1;
     auto *calendar = scheduler_state_at<CalendarRangeHeader>(control, offset);
     cache_invalidate_range(calendar, sizeof(*calendar));
+    if (calendar->barrier_count != 0) {
+        if (calendar->worker_count != static_cast<uint32_t>(aic_count) * PLATFORM_CORES_PER_BLOCKDIM) {
+            LOG_ERROR("A5 HBG calendar: completion barrier group differs from the launch topology");
+            return -1;
+        }
+        const uint64_t calendar_bytes = control->image_bytes - offset;
+        const uint64_t barrier_offset = calendar->barrier_kinds_offset;
+        const uint64_t barrier_bytes = uint64_t{calendar->barrier_count} * sizeof(CalendarBarrierKind);
+        if (barrier_offset < sizeof(*calendar) || barrier_offset % alignof(CalendarBarrierKind) != 0 ||
+            barrier_offset > calendar_bytes || barrier_bytes > calendar_bytes - barrier_offset) {
+            LOG_ERROR("A5 HBG calendar: invalid completion barrier table");
+            return -1;
+        }
+        const auto *kinds =
+            reinterpret_cast<const CalendarBarrierKind *>(reinterpret_cast<const uint8_t *>(calendar) + barrier_offset);
+        cache_invalidate_range(kinds, barrier_bytes);
+        for (uint32_t i = 0; i < calendar->barrier_count; ++i) {
+            if (kinds[i] != CalendarBarrierKind::Cube && kinds[i] != CalendarBarrierKind::Vector &&
+                kinds[i] != CalendarBarrierKind::Mix && kinds[i] != CalendarBarrierKind::CubeToMix &&
+                kinds[i] != CalendarBarrierKind::VectorToMix) {
+                LOG_ERROR("A5 HBG calendar: invalid barrier kind at %u", i);
+                return -1;
+            }
+        }
+        for (int32_t worker = 0; worker < lifecycle.core_count(); ++worker) {
+            const auto type = worker < aic_count ? CoreType::AIC : CoreType::AIV;
+            if (!lifecycle.core_reported(worker) || lifecycle.core_type(worker) != type) {
+                LOG_ERROR("A5 HBG calendar: invalid core %d in the completion barrier topology", worker);
+                return -1;
+            }
+        }
+    }
     if (!percounter_bind_peer_endpoints(*calendar, control->image_bytes - offset, aic_count, lifecycle)) {
         LOG_ERROR("A5 percounter: invalid peer DMB endpoint table");
         return -1;

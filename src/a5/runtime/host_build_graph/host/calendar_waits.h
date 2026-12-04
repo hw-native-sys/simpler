@@ -177,7 +177,8 @@ inline bool calendar_event_order(
 
 inline void plan_fused_fanin_credits(
     const std::vector<TaskInput> &tasks, const std::vector<std::vector<uint32_t>> &pollers,
-    const std::vector<size_t> &first_gate, size_t no_gate, CalendarWaitPlan &plan
+    const std::vector<size_t> &first_gate, size_t no_gate, CalendarWaitPlan &plan,
+    const std::vector<std::vector<int32_t>> &barrier_inputs
 ) {
     const size_t count = tasks.size();
     std::vector<bool> consumed(count);
@@ -193,6 +194,10 @@ inline void plan_fused_fanin_credits(
                 ++observers[producer];
         }
     }
+
+    for (const auto &inputs : barrier_inputs)
+        for (int32_t producer : inputs)
+            ++observers[producer];
 
     // Bound repeated walks over shared ancestors by the phase's edge count.
     uint64_t remaining = std::min(edges, UINT64_MAX / 16) * 16;
@@ -242,7 +247,7 @@ inline void plan_fused_fanin_credits(
 
 inline bool plan_calendar_waits(
     const std::vector<TaskInput> &tasks, const std::vector<CalendarRow> &rows, const std::vector<uint32_t> &indexes,
-    size_t join_count, CalendarWaitPlan &result
+    size_t join_count, CalendarWaitPlan &result, const std::vector<std::vector<int32_t>> &barrier_inputs = {}
 ) {
     const size_t row_count = rows.size();
     if (indexes.size() < 2 || indexes.front() != 0 || indexes.back() != row_count ||
@@ -260,6 +265,10 @@ inline bool plan_calendar_waits(
     if (!calendar_transitive_waits(tasks, covered)) return false;
     const CalendarWaitChains chains(tasks);
     const auto needs_done = [&](size_t task, size_t pred) {
+        if (!barrier_inputs.empty()) {
+            const auto &inputs = barrier_inputs[task];
+            if (std::find(inputs.begin(), inputs.end(), static_cast<int32_t>(pred)) != inputs.end()) return false;
+        }
         if (tasks[pred].inline_completed || chains.orders(task, pred)) return false;
         const size_t distance = task - pred;
         return distance > calendar_wait_reach_width || (covered[task] & (uint64_t{1} << (distance - 1))) == 0;
@@ -477,7 +486,7 @@ inline bool plan_calendar_waits(
             };
         }
     }
-    plan_fused_fanin_credits(tasks, pollers, first_gate, parents.size(), result);
+    plan_fused_fanin_credits(tasks, pollers, first_gate, parents.size(), result, barrier_inputs);
     // Calendar workers are the AIC lanes followed by adjacent pairs of AIV
     // lanes. A second block of the same ordinary task can acquire the first
     // block's DONE or fan-in observation through the cluster's release token.

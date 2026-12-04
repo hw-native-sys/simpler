@@ -29,6 +29,9 @@ Each block can enter after its own lane and dependencies are ready. The kernel
 handles any synchronization between blocks of the cohort.
 The kernel's output barrier precedes completion publication.
 
+For the full-wave hardware return barrier and independent deferred completion
+waits, see the [implementation design](../../../../docs/zh-cn/design/a5-hbg-calendar-full-wave-barrier.md).
+
 ### Graph boundaries
 
 Graph invocations in an A5 HBG run execute serially. The first range on each

@@ -585,6 +585,7 @@ bool graph_fill_definition(const GraphRecording &recording, Graph definition, st
         // frontier pass add their placement tracking flags after this write.
         task.ed_flags = ed_candidate ? ED_FLAG_CANDIDATE : 0;
         task.heap_flags = 0;
+        task.may_defer = source.may_defer;
         task.logical_block_num = source.logical_block_num;
         task.total_required_subtasks = source.total_required_subtasks;
         task.tensor_count = source.tensor_count;

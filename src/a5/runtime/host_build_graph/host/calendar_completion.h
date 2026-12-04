@@ -61,7 +61,7 @@ public:
                 if (pred < 0 || static_cast<uint32_t>(pred) >= task) return false;
             if (!fused_producers.empty() && fused_producers[task]) continue;
             const uint64_t credits = uint64_t{static_cast<uint32_t>(shape.block_num)} * shape.subtask_count;
-            const bool deferred = shape.active_mask != 0;
+            const bool deferred = shape.active_mask != 0 && shape.may_defer;
             const uint32_t slot = find_ancestor(phase, slots, visited, task, credits, deferred);
             const uint32_t global = body_base + phase.task_ids[task];
             if (!append(global, task, credits, deferred, slot)) return false;

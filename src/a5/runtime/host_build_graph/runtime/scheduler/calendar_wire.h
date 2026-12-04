@@ -38,9 +38,12 @@ inline constexpr uint32_t CALENDAR_NO_JOIN = UINT32_MAX;
 inline constexpr uint32_t CALENDAR_NO_INPUT_OWNER = UINT32_MAX;
 inline constexpr uint32_t CALENDAR_COUNT_MASK = 0x00ff'ffff;
 
+inline constexpr uint32_t CALENDAR_JOIN_LANE_MASK = 3;
+inline constexpr uint32_t CALENDAR_JOIN_RELEASE_ONLY = 1U << 31;
+
 struct CalendarLocalJoin {
-    uint32_t arrive[3];  // One-based ordinal on the corresponding cluster lane, zero if absent.
-    uint32_t leader_lane;
+    uint32_t arrive[3];    // One-based ordinal on the corresponding cluster lane, zero if absent.
+    uint32_t leader_lane;  // Lane ordinal and optional release-only flag.
 };
 
 // The producer writes the first line and the defer resolver writes the second.
@@ -65,6 +68,8 @@ struct alignas(64) CalendarPmuCell {
 
 static_assert(sizeof(CalendarPmuCell) == 64);
 
+enum class CalendarBarrierKind : uint32_t { None, Cube, Vector, Mix, CubeToMix, VectorToMix };
+
 // Per-core ranges reference shared logical rows and per-invocation bindings.
 struct CalendarRangeHeader {
     uint32_t worker_count;
@@ -77,6 +82,9 @@ struct CalendarRangeHeader {
     uint32_t notify_slots_count;
     uint32_t peer_endpoints_offset{0};  // One binding per logical worker when a peer edge exists.
     uint32_t peer_fanouts_offset{0};    // List of distinct SPMD multicast destination sets.
+    uint32_t barrier_kinds_offset{0};   // Barrier operations in DAG order, including cross-group handoffs.
+    uint32_t barrier_count{0};
+    uint32_t has_deferred_tasks{0};
 };
 
 struct alignas(32) CalendarRange {
@@ -108,7 +116,8 @@ enum : uint16_t {
     CALENDAR_EXEC_SPMD_WAIT = 1 << 11,
     CALENDAR_EXEC_SPMD_SEND = 1 << 12,
     CALENDAR_EXEC_PACED_WAIT = 1 << 13,
-    CALENDAR_EXEC_OBSERVE_CACHE = 1 << 15,
+    CALENDAR_EXEC_BARRIER_RECEIVE = 1 << 14,  // MIX entry on receiving lanes. Handoffs omit task timing.
+    CALENDAR_EXEC_COMPLETION_BARRIER = 1 << 15,
 };
 
 struct alignas(16) CalendarExecutionRow {
@@ -144,6 +153,10 @@ struct CalendarExecutionExtra {
     uint64_t shell_add_cmd;
     uint64_t predicate_address;
     CalendarArgumentPrefetch prefetch;
+    uint32_t barrier_defer_wait_offset{0};
+    uint32_t barrier_defer_wait_count{0};
+    uint32_t may_defer{0};
+    uint32_t observe_cache{0};
 };
 
 // Only a selected dispatch has this larger extra. Worker numbers and ordinals
@@ -220,20 +233,20 @@ struct CalendarDispatchPatch {
     uint32_t predicate_extra_offset;
 };
 
-static_assert(sizeof(CalendarRangeHeader) == 40 && sizeof(CalendarPeerFanout) == 16);
+static_assert(sizeof(CalendarRangeHeader) == 52 && sizeof(CalendarPeerFanout) == 16);
 static_assert(sizeof(CalendarRange) == 64);
 static_assert(sizeof(CalendarExecutionRow) == 16);
 static_assert(sizeof(CalendarDispatch) == 32);
 static_assert(sizeof(CalendarArgumentPrefetch) == 8);
-static_assert(sizeof(CalendarExecutionExtra) == 40);
+static_assert(sizeof(CalendarExecutionExtra) == 56);
 static_assert(
     std::is_trivially_copyable_v<CalendarExecutionExtra> && std::is_standard_layout_v<CalendarExecutionExtra>
 );
-static_assert(sizeof(CalendarPeerExtra) == 48 && offsetof(CalendarPeerExtra, execution) == 0);
+static_assert(sizeof(CalendarPeerExtra) == 64 && offsetof(CalendarPeerExtra, execution) == 0);
 static_assert(std::is_trivially_copyable_v<CalendarPeerExtra> && std::is_standard_layout_v<CalendarPeerExtra>);
 static_assert(sizeof(CalendarPeerEndpoint) == 16 && sizeof(CalendarPeerSend) == 8);
 static_assert(sizeof(CalendarWait) == 16);
-static_assert(sizeof(CalendarSpmdPeerExtra) == 80 && offsetof(CalendarSpmdPeerExtra, execution) == 0);
+static_assert(sizeof(CalendarSpmdPeerExtra) == 96 && offsetof(CalendarSpmdPeerExtra, execution) == 0);
 static_assert(std::is_trivially_copyable_v<CalendarSpmdPeerExtra> && std::is_standard_layout_v<CalendarSpmdPeerExtra>);
 
 }  // namespace simpler::percounter

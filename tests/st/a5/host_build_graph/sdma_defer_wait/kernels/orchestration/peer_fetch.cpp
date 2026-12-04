@@ -21,6 +21,7 @@ extern "C" __attribute__((visibility("default"))) void aicpu_orchestration_entry
     const auto &out = args.tensor(1).ref();
     const auto &result = args.tensor(2).ref();
     CoreTaskArgs producer;
+    producer.launch_spec.set_may_defer(true);
     producer.add_input(input);
     producer.add_output(out);
     producer.add_scalar(args.scalar<uint64_t>(0), args.scalar<uint64_t>(1), args.scalar<uint64_t>(2));

@@ -15,6 +15,7 @@ __attribute__((visibility("default"))) OrchestrationConfig aicpu_orchestration_c
 }
 __attribute__((visibility("default"))) void aicpu_orchestration_entry(const ChipTaskArgs &args) {
     CoreTaskArgs task;
+    task.launch_spec.set_may_defer(true);
     task.add_input(args.tensor(0).ref());
     task.add_inout(args.tensor(1).ref());
     task.add_scalar(args.scalar<uint64_t>(0), args.scalar<int64_t>(1), args.scalar<int64_t>(2));

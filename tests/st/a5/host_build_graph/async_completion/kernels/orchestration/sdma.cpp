@@ -20,7 +20,9 @@ __attribute__((visibility("default"))) void aicpu_orchestration_entry(const Chip
     for (int32_t i = 0; i < 4; ++i)
         task.add_no_dep(args.tensor(i).ref());
     task.add_scalar(args.scalar<int64_t>(0), args.scalar<int64_t>(1));
+    task.launch_spec.set_may_defer(true);
     const TaskId transfer = rt_submit_aiv_task(0, task).task_id();
+    task.launch_spec.set_may_defer(false);
     rt_submit_aiv_task(2, task);
     task.set_dependencies(&transfer, 1);
     rt_submit_aiv_task(1, task);

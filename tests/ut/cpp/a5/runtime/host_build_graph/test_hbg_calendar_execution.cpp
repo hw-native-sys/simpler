@@ -173,7 +173,7 @@ struct CalendarDeferTest : testing::Test {
     void seal(CalendarTiming &timing) {
         scratch.count = 1;
         bool deferred = false;
-        ASSERT_TRUE(percounter_calendar_seal(producer, &extra, true, &timing, 0, &deferred));
+        ASSERT_TRUE(percounter_calendar_seal(producer, &extra, true, &timing, 0, false, &deferred));
         ASSERT_TRUE(deferred);
     }
 };
@@ -253,7 +253,7 @@ TEST_F(CalendarDeferTest, CounterReadyAtSealDoesNotRegisterADefer) {
     signal = 1;
     scratch.count = 1;
     bool deferred = true;
-    ASSERT_TRUE(percounter_calendar_seal(producer, &extra, true, &sample, 0, &deferred));
+    ASSERT_TRUE(percounter_calendar_seal(producer, &extra, true, &sample, 0, false, &deferred));
     EXPECT_FALSE(deferred);
     EXPECT_EQ(scratch.count, 0U);
     EXPECT_EQ(lifecycle, 0U);
@@ -291,7 +291,8 @@ TEST_F(CalendarDeferTest, RegistrationSetsFlagWithoutReleasingTheTaskOrGraph) {
 }
 
 TEST_F(CalendarDeferTest, GraphPhaseWaitProtectsReusedPackedOutput) {
-    const BodyTaskShape shape{1, false, false, 1, 1};
+    BodyTaskShape shape{1, false, false, 1, 1};
+    shape.may_defer = true;
     const int32_t fanin_offsets[]{0, 0};
     HostGraphTemplate body;
     ASSERT_EQ(
@@ -370,7 +371,7 @@ TEST_F(CalendarDeferTest, GraphPhaseWaitProtectsReusedPackedOutput) {
     scratch.count = 1;
     bool deferred = false;
     ASSERT_TRUE(percounter_calendar_seal(
-        producer, &first_extra, true, &sample, percounter_order_entry(first_sink, 0, 1), &deferred
+        producer, &first_extra, true, &sample, percounter_order_entry(first_sink, 0, 1), false, &deferred
     ));
     ASSERT_TRUE(deferred);
     uint64_t cursor = 0;
@@ -717,6 +718,27 @@ TEST_F(CalendarDeferTest, SinglePeerWaitRequiresItsBoundCompletionEvenWithAMatch
     EXPECT_EQ(control.lane_error, static_cast<uint64_t>(SchedulerGraphResult::INVALID_ARGUMENTS));
 }
 
+TEST_F(CalendarDeferTest, WaveWaitRetainsSettlementForAnOutstandingCondition) {
+    scratch.count = 1;
+    bool deferred = false;
+    ASSERT_TRUE(percounter_calendar_seal(producer, &extra, true, &sample, 0, true, &deferred));
+    ASSERT_TRUE(deferred);
+    counter.calendar_barrier_sim_arrived = 1;
+    const CalendarWait wave_wait{CALENDAR_WAIT_GM_TARGET, 1};
+    lifecycle = AICORE_LIFECYCLE_EXIT_BIT;
+    bool pending = false;
+    EXPECT_FALSE(percounter_calendar_wait_wave_defer(producer, &wave_wait, pending));
+    EXPECT_TRUE(pending);
+    EXPECT_EQ(counter.calendar_barrier_defer_pending, 1U);
+    EXPECT_EQ(control.async_settled, 0U);
+
+    lifecycle = 0;
+    signal = 1;
+    ASSERT_TRUE(percounter_calendar_wait_wave_defer(producer, &wave_wait, pending));
+    EXPECT_EQ(counter.calendar_barrier_defer_pending, 0U);
+    EXPECT_EQ(control.async_settled, 1U);
+}
+
 TEST_F(CalendarDeferTest, PeerReturnHintDoesNotReplaceDeferredCompletion) {
     seal(sample);
     write_reg(RegId::DATA_MAIN_BASE, 2);
@@ -1023,7 +1045,7 @@ TEST(PercounterCalendar, FusedFaninsWaitForAllIndependentDeferredProducersInEver
                 CalendarExecutionExtra extra{};
                 extra.task_id = task;
                 bool deferred = false;
-                ASSERT_TRUE(percounter_calendar_seal(lane, &extra, false, &samples[task], 0, &deferred));
+                ASSERT_TRUE(percounter_calendar_seal(lane, &extra, false, &samples[task], 0, false, &deferred));
                 ASSERT_TRUE(deferred);
             }
             const uint32_t sticky_bits = ((1U << producers) - 1) << 24;

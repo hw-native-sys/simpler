@@ -48,6 +48,7 @@ struct RecordedSubTask {
     std::array<int32_t, SUBTASK_SLOT_COUNT> kernel_ids{};
     LaneMask active_mask{};
     TaskAttrs task_attrs{};
+    bool may_defer{false};
     int16_t logical_block_num{1};
     int16_t total_required_subtasks{0};
     size_t total_output_size{0};
@@ -80,6 +81,7 @@ struct RecordedSubTask {
         kernel_ids = {};
         active_mask = {};
         task_attrs = {};
+        may_defer = false;
         logical_block_num = 1;
         total_required_subtasks = 0;
         total_output_size = 0;
