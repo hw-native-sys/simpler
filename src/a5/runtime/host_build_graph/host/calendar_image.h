@@ -108,13 +108,14 @@ struct RangeCalendarImage {
 
     template <class T>
     void store(uint32_t offset, const T &value) {
+        static_assert(is_wire_type<T>);
         std::memcpy(bytes.data() + offset, &value, sizeof(T));
     }
 
     template <class Table>
     uint32_t append_table(const Table &table) {
         using T = typename Table::value_type;
-        static_assert(std::is_trivially_copyable_v<T> && std::is_standard_layout_v<T>);
+        static_assert(is_wire_type<T>);
         const uint32_t offset = allocate<T>(table.size());
         if (offset != 0) std::memcpy(bytes.data() + offset, table.data(), table.size() * sizeof(T));
         return offset;
@@ -122,10 +123,15 @@ struct RangeCalendarImage {
 
     template <class T>
     T load(uint32_t offset) const {
+        static_assert(is_wire_type<T>);
         T result;
         std::memcpy(&result, bytes.data() + offset, sizeof(T));
         return result;
     }
+
+private:
+    template <class T>
+    static constexpr bool is_wire_type = std::is_trivially_copyable_v<T> && std::is_standard_layout_v<T>;
 };
 
 namespace range_calendar_detail {
@@ -145,16 +151,13 @@ inline bool emit_template(
     const auto &rows = plan.rows;
     const auto &joins = plan.joins;
     const auto &indices = plan.indices;
+    const auto &waits = plan.waits;
     if (!calendar_detail::valid_calendar_indices(plan, workers)) return false;
+    if (!waits.has_dimensions(rows.size(), phase.tasks.size())) return false;
     result.rows_offset = image.allocate<CalendarExecutionRow>(rows.size());
     const uint32_t joins_offset = image.append_table(joins);
     if (result.rows_offset == 0 || (!joins.empty() && joins_offset == 0)) return false;
 
-    const auto &waits = plan.waits;
-    if (waits.row_waits.size() != rows.size() || waits.row_input_owners.size() != rows.size() ||
-        waits.row_assignments.size() != rows.size() || waits.task_fanins.size() != phase.tasks.size() ||
-        waits.summarized_fanins.size() != phase.tasks.size())
-        return false;
     result.binding_indexes.resize(phase.tasks.size());
     result.polls_task_fanins.resize(phase.tasks.size());
     for (size_t task = 0; task < phase.tasks.size(); ++task) {

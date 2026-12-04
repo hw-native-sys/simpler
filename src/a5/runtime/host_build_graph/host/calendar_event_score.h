@@ -262,10 +262,7 @@ inline bool evaluate_calendar_events(
         !validate_calendar_layout(tasks, cluster_count, shape, plan))
         return false;
     const auto &waits = plan.waits;
-    if (waits.task_fanins.size() != tasks.size() || waits.summarized_fanins.size() != tasks.size() ||
-        waits.row_waits.size() != plan.rows.size() || waits.row_assignments.size() != plan.rows.size() ||
-        waits.row_input_owners.size() != plan.rows.size())
-        return false;
+    if (!waits.has_dimensions(plan.rows.size(), tasks.size())) return false;
 
     CalendarEventGraph graph(shape.row_count);
     const size_t initial = graph.add_event();
