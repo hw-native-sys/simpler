@@ -216,17 +216,6 @@ bool compact_graph_heap(
     uint64_t peak = 0;
     std::vector<uint8_t> task_observe_cache;
     if (!pack_graph_heap(buffers, fanins, ed_flags, peak, &task_observe_cache)) return false;
-    if (peak > definition.required_heap) {
-        // Size-ordered placement can fragment the heap. Original offsets always
-        // fit, and still allow zero-byte outputs and split metadata.
-        task_observe_cache.clear();
-        peak = 0;
-        for (auto &buffer : buffers) {
-            if (buffer.aligned_size == 0) continue;
-            buffer.new_offset = buffer.vaddr;
-            peak = std::max(peak, buffer.new_offset + buffer.aligned_size);
-        }
-    }
 
     visit_operands([&](simpler::hbg::TensorData &tensor, int32_t) {
         if (tensor.owner_task_id.space() == TaskId::Space::PARAM) return true;

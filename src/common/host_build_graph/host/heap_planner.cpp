@@ -295,6 +295,16 @@ bool pack_pure_dag(
     return true;
 }
 
+uint64_t restore_original_offsets(std::vector<HeapBuffer> &buffers, uint64_t base) {
+    uint64_t peak = 0;
+    for (auto &buffer : buffers) {
+        if (buffer.aligned_size == 0) continue;
+        buffer.new_offset = buffer.vaddr - base;
+        peak = std::max(peak, buffer.new_offset + buffer.aligned_size);
+    }
+    return CHIP_ALIGN_UP(peak, CHIP_ALIGN_SIZE);
+}
+
 // Placement permits overlapping storage only for strictly ordered lifetimes.
 std::vector<uint8_t> cache_observation_tasks(
     const std::vector<HeapBuffer> &buffers, const std::vector<BufferLifetime> &lifetimes, size_t task_count,
@@ -384,7 +394,8 @@ const HeapBuffer *find_heap_buffer(const std::vector<HeapBuffer> &buffers, uint6
 
 bool pack_graph_heap(
     std::vector<HeapBuffer> &buffers, const std::vector<std::vector<int32_t>> &fanins,
-    const std::vector<uint8_t> &ed_flags, uint64_t &peak_out, std::vector<uint8_t> *task_observe_cache
+    const std::vector<uint8_t> &ed_flags, uint64_t &peak_out, std::vector<uint8_t> *task_observe_cache,
+    uint64_t max_conflict_checks
 ) {
     peak_out = 0;
     if (task_observe_cache != nullptr) task_observe_cache->clear();
@@ -403,8 +414,11 @@ bool pack_graph_heap(
         return false;
     }
 
-    if (!pack_pure_dag(buffers, lifetimes, order, PACKED_OUTPUT_ALIGN, /*max_conflict_checks=*/0, peak_out)) {
-        return false;
+    const uint64_t original_peak = restore_original_offsets(buffers, 0);
+    if (!pack_pure_dag(buffers, lifetimes, order, PACKED_OUTPUT_ALIGN, max_conflict_checks, peak_out) ||
+        peak_out > original_peak) {
+        peak_out = restore_original_offsets(buffers, 0);
+        return true;
     }
     if (task_observe_cache != nullptr) {
         *task_observe_cache = cache_observation_tasks(buffers, lifetimes, fanins.size());
@@ -625,13 +639,7 @@ bool plan_and_rewrite_host_heap(
     bool fell_back_to_raw = false;
     if (planned_peak > raw_heap_bytes) {
         fell_back_to_raw = true;
-        planned_peak = 0;
-        for (auto &buf : buffers) {
-            if (buf.aligned_size == 0) continue;
-            buf.new_offset = buf.vaddr - HEAP_VIRTUAL_BASE;
-            planned_peak = std::max(planned_peak, buf.new_offset + buf.aligned_size);
-        }
-        planned_peak = CHIP_ALIGN_UP(planned_peak, CHIP_ALIGN_SIZE);
+        planned_peak = restore_original_offsets(buffers, HEAP_VIRTUAL_BASE);
     }
 
     // Rewrite virtual heap addresses in place across task descriptors, tensors, and predicates.

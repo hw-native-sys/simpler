@@ -470,9 +470,11 @@ Definition's compacted output region `[0, required_heap)`. After recording,
 `compact_graph_heap` packs internal buffers by completion-lifetime order without
 adding dependencies: offsets may be reordered by size and non-overlapping
 lifetimes may share the same relative offset, while replay still adds only the
-committed heap base to every internal tensor offset. Everything else in the
-tensor is carried absolutely, because the boundary contract pins the fields a
-replay would otherwise have to supply.
+committed heap base to every internal tensor offset. Graph placement uses the
+same conflict-check budget as top-level planning. If placement exhausts the
+budget or grows the live heap span, it keeps the original relative offsets.
+Everything else in the tensor is carried absolutely, because the boundary
+contract pins the fields a replay would otherwise have to supply.
 
 ### First-miss host threading
 

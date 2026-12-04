@@ -422,6 +422,28 @@ TEST_F(HbgHeapPlannerTest, PackGraphHeapCompactsSequentialSubTasks) {
     EXPECT_EQ(buffers[2].new_offset, 0u);
 }
 
+TEST_F(HbgHeapPlannerTest, GraphHeapRestoresAllOffsetsWhenPlacementBudgetRunsOut) {
+    std::vector<simpler::hbg::HeapBuffer> buffers(3);
+    for (int i = 0; i < 3; ++i) {
+        buffers[i].vaddr = static_cast<uint64_t>(i) * kBufferBytes;
+        buffers[i].vsize = kBufferBytes;
+        buffers[i].users = {i};
+    }
+    const std::vector<std::vector<int32_t>> fanins{{}, {0}, {}};
+    const std::vector<uint8_t> ed_flags{0, 0, 0};
+    uint64_t peak = 0;
+    std::vector<uint8_t> observe;
+    ASSERT_TRUE(simpler::hbg::pack_graph_heap(buffers, fanins, ed_flags, peak, &observe));
+    ASSERT_EQ(buffers[0].new_offset, buffers[1].new_offset);
+    ASSERT_FALSE(observe.empty());
+
+    ASSERT_TRUE(simpler::hbg::pack_graph_heap(buffers, fanins, ed_flags, peak, &observe, /*max_conflict_checks=*/1));
+    EXPECT_EQ(peak, 3 * kBufferBytes);
+    for (const auto &buffer : buffers)
+        EXPECT_EQ(buffer.new_offset, buffer.vaddr);
+    EXPECT_TRUE(observe.empty());
+}
+
 TEST_F(HbgHeapPlannerTest, GraphHeapObservesTheLaterUserOfAnEarlierInlineAllocation) {
     // Allocation 0 has no execution access at its owner. Task 1 uses the
     // other buffer first, then task 2 uses the inline allocation's span.
