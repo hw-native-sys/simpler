@@ -36,7 +36,8 @@ def test_a5_hardware_jobs_run_automatically_only_for_affected_changes():
     assert onboard["uses"] == "./.github/workflows/_st-npu-a5.yml"
     assert onboard["with"]["ref"] == "${{ github.sha }}"
     assert json.loads(onboard["with"]["runs_on"]) == ["self-hosted", "a5"]
-    assert onboard["with"]["include_dfx_smokes"] == "true"
+    assert onboard["with"]["include_dfx_smokes"] == "false"
+    assert ci["st-sim-a5"]["with"]["include_dfx_smokes"] == "true"
     framework = ci["st-framework-a5"]
     assert framework["needs"] == ["detect-changes", "pre-commit"]
     assert framework["if"] == (
@@ -48,7 +49,9 @@ def test_a5_hardware_jobs_run_automatically_only_for_affected_changes():
         assert name in ci
     daily = _workflow("daily")["jobs"]
     assert "ut-a5" not in daily
-    assert "st-onboard-a5" in daily and "st-framework-a5" in daily
+    assert daily["st-onboard-a5"]["with"]["include_dfx_smokes"] == "true"
+    assert daily["st-sim-a5"]["with"]["include_dfx_smokes"] == "true"
+    assert "st-framework-a5" in daily
 
 
 def test_a5_test_scope_and_pinned_checkout_are_preserved():

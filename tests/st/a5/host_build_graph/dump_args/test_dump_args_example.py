@@ -84,6 +84,7 @@ class TestDumpArgsExampleA5(_ArgumentDumpScene):
         {
             "name": "default",
             "platforms": ["a5sim", "a5"],
+            "manual": ["a5"],
             "params": {},
         },
     ]
@@ -195,7 +196,7 @@ class TestEmptyArgumentDumpA5(_ArgumentDumpScene):
             }
         ],
     }
-    CASES = [{"name": "ranked_zero_extent", "platforms": ["a5sim", "a5"], "params": {}}]
+    CASES = [{"name": "ranked_zero_extent", "platforms": ["a5sim", "a5"], "manual": ["a5"], "params": {}}]
 
     def generate_args(self, params):
         return TaskArgsBuilder(
