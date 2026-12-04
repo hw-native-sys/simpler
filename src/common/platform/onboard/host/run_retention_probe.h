@@ -71,17 +71,9 @@ public:
         return runner.timeout_config_.stream_sync_timeout_ms;
     }
 
-    /**
-     * Whether this slot's cached result region holds a successful read of
-     * `run_epoch`'s record.
-     *
-     * The read entry point returns void, so nothing else tells the fixture
-     * whether the copy succeeded. Reporting it rather than assuming it is what
-     * lets the decision rule reach its own read-failure path, which is the path
-     * node E will depend on.
-     */
-    static bool result_read_ok(const DeviceRunnerBase &runner, uint32_t pipeline_slot, uint64_t run_epoch) {
-        return runner.device_run_result_read_status(pipeline_slot, run_epoch) == RunRecordRead::Ok;
+    static RunRecordRead
+    result_read_status(const DeviceRunnerBase &runner, uint32_t pipeline_slot, uint64_t run_epoch) {
+        return runner.device_run_result_read_status(pipeline_slot, run_epoch);
     }
 
     /**
@@ -121,6 +113,13 @@ public:
  * pipeline slot and not launched; it is taken by reference because the fixture
  * consumes it only when it actually launches, and a successor it does not
  * launch must go back to the caller still owned.
+ *
+ * The successor's AIV workload acknowledges entry at `config.successor_gate_addr`
+ * and waits for the host release at byte offset 128. Both arms sample its
+ * completion while it is held. The direct-read arm keeps it held until after
+ * the predecessor read and second sample. The control releases it immediately
+ * before the whole-stream synchronize. After drain the probe checks for a
+ * device-side gate timeout, which invalidates the observation in either arm.
  *
  * On return a launched successor has drained and `active_successor_out` holds
  * its execution state, so the caller can hand both runs to
