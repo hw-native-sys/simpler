@@ -152,7 +152,8 @@ The scheduler waits for dependency completion and orders kernel entry after
 observing DONE. A MIX leader can use the barrier before its SSBUF release to
 order its own entry. Its followers order their own release observations at
 entry. For unpredicated rows, the scheduler validates the callable and resolves
-the optional timing slot during binding, before waiting for task inputs.
+the optional timing slot from the dispatch metadata during binding, before
+waiting for task inputs.
 A kernel that may read cached data written asynchronously must
 invalidate every affected cache line that it may read and wait for that
 maintenance to finish before its first such read. A kernel that knows the input
@@ -178,6 +179,8 @@ synchronized SPMD retain their per-block entry protocol and dependency checks.
 
 The Host can omit a wait when the calendar proves that the lane has already
 observed the required completion, including through a retained dependency.
+The Host emits input descriptors only for tasks with at least one row that
+reads them.
 Within a cluster, eligible consumer blocks can share an input-ready observation
 through SSBUF. The lane assigned to service a deferred producer continues to
 poll it directly.
@@ -210,7 +213,9 @@ wait events, including the follower's periodic DONE probe, fused producer
 counts, completion and lane retirement. The evaluator predicts completion
 from the latest ready block in a cooperative cohort and uses the measured
 remaining duration from its latest kernel entry. The worker caches the calendar
-with the smallest estimated end time in memory.
+with the smallest estimated end time in memory. The cache retains the placement
+tables and, for a single ordinary phase, peer selections for each hint mode.
+Each bind still resolves addresses and counters for the current invocation.
 
 A repeated Graph in the same submission samples its last matching invocation.
 

@@ -22,7 +22,17 @@
 #include "region_plan.h"
 #include "scheduler/calendar_wire.h"
 
-namespace simpler::percounter::range_calendar_detail {
+namespace simpler::percounter {
+
+struct CalendarRow {
+    uint64_t entry;
+    uint32_t local_join;
+    uint32_t reserved{0};
+};
+
+static_assert(sizeof(CalendarRow) == 16);
+
+namespace range_calendar_detail {
 
 struct CalendarFaninAssignment {
     uint16_t begin{0};
@@ -511,4 +521,5 @@ inline bool plan_calendar_waits(
     return true;
 }
 
-}  // namespace simpler::percounter::range_calendar_detail
+}  // namespace range_calendar_detail
+}  // namespace simpler::percounter
