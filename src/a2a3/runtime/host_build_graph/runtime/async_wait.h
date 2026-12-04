@@ -14,13 +14,16 @@
 #include <atomic>
 #include <cstdint>
 
-#include "backend/sdma/sdma_completion_scheduler.h"
 #include "aicore_completion_mailbox.h"
 #include "aicore_completion_mailbox_types.h"
+#include "aicpu/cache_maintenance.h"
 #include "host_build_graph/completion_token.h"
 #include "host_build_graph/runtime_status.h"
 #include "host_build_graph/runtime_types.h"
-#include "platform_comm/async/completion.h"
+#include "comm/async/backends/sdma/completion.h"
+#include "platform_comm/async/backends/counter/completion.h"
+#include "platform_comm/async/dispatch.h"
+#include "platform_comm/async/io.h"
 
 struct SchedulerState;
 
@@ -49,15 +52,12 @@ struct CompletionCondition {
     void retire();
 };
 
+using HbgBackends =
+    simpler::comm::async::BackendList<simpler::comm::async::counter::Backend, simpler::comm::async::sdma::Backend>;
+
 inline CompletionPollResult CompletionCondition::test() const {
     if (satisfied) {
         return {CompletionPollState::READY, SIMPLER_ERROR_NONE};
-    }
-    // A2/A3 kernels only ever register counter and SDMA records. Reject any
-    // other type here: the shared dispatcher would hand it to a backend this
-    // runtime never posts to, and rdma::poll reports a zero handle as READY.
-    if (completion_type != COMPLETION_TYPE_COUNTER && completion_type != COMPLETION_TYPE_SDMA_EVENT_RECORD) {
-        return {CompletionPollState::FAILED, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID};
     }
     if (completion_type == COMPLETION_TYPE_COUNTER && counter_addr == nullptr) {
         return {CompletionPollState::FAILED, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID};
@@ -75,14 +75,20 @@ inline CompletionPollResult CompletionCondition::test() const {
     token.engine = static_cast<uint32_t>(engine);
     token.completion_type = completion_type;
     token.backend_cookie = backend_cookie;
-    return simpler::comm::async::poll_completion(token, io);
+    simpler::comm::async::NoPollEnv env;
+    return simpler::comm::async::poll_in(HbgBackends{}, token, io, env);
 }
 
 inline void CompletionCondition::retire() {
     if (retired) return;
-    if (completion_type == COMPLETION_TYPE_SDMA_EVENT_RECORD) {
-        retire_sdma_post_done_record(addr, backend_cookie);
-    }
+    simpler::comm::async::CompletionToken token;
+    token.addr = addr;
+    token.expected_value = expected_value;
+    token.engine = static_cast<uint32_t>(engine);
+    token.completion_type = completion_type;
+    token.backend_cookie = backend_cookie;
+    simpler::comm::async::NoPollEnv env;
+    simpler::comm::async::retire_in(HbgBackends{}, token, env);
     retired = true;
 }
 

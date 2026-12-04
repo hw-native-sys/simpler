@@ -17,7 +17,7 @@
 
 #include "acl/acl.h"
 #include "hccl/hccl_res.h"
-#include "platform_comm/ccu/ccu_run_lifecycle.h"
+#include "comm/ccu/ccu_run_lifecycle.h"
 
 namespace simpler::ccu {
 

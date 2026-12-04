@@ -39,7 +39,7 @@
 
 #include "common/run_terminal_accumulator.h"
 #include "common/unified_log.h"
-#include "platform_comm/ccu/ccu_ready.h"
+#include "comm/ccu/ccu_ready.h"
 
 // Register-based communication
 #include "aicpu/platform_aicpu_affinity.h"

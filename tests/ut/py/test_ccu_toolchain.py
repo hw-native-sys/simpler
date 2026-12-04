@@ -38,8 +38,12 @@ def sdk_files(tmp_path, monkeypatch):
     files = (
         *((sdk / header, header.encode()) for header in toolchain._CCU_SDK_HEADERS),
         (
-            project / "src/common" / toolchain._CCU_ABI_HEADER,
-            (environment.PROJECT_ROOT / "src/common" / toolchain._CCU_ABI_HEADER).read_bytes(),
+            project / "src/a5/platform/include" / toolchain._CCU_ABI_HEADER,
+            (environment.PROJECT_ROOT / "src/a5/platform/include" / toolchain._CCU_ABI_HEADER).read_bytes(),
+        ),
+        (
+            project / "src/common/task_interface/ccu_build_identity.h",
+            (environment.PROJECT_ROOT / "src/common/task_interface/ccu_build_identity.h").read_bytes(),
         ),
         (project / "pto_isa.pin", b"a" * 40),
         (isa / "include/pto/pto-inst.hpp", b"pinned ISA"),
@@ -115,6 +119,7 @@ def test_toolchain_config_and_manifest_header(toolchain_files):
     assert config["compile_flags"] == ("-fPIC", "-O3", "-g", "-std=c++17", "-fno-gnu-unique")
     assert config["link_flags"] == ("-shared",)
     assert config["include_dirs"] == (
+        str(project / "src/a5/platform/include"),
         str(project / "src/common"),
         str(sdk / "include"),
         str(sdk / "include/hccl"),
@@ -162,7 +167,7 @@ def test_toolchain_cache_identity_changes(toolchain_files):
         sdk / "lib64/libhcomm.so",
         sdk / "pkg_inc/hcomm/ccu/ccu_primitives_impl.h",
         nested,
-        project / "src/common" / toolchain._CCU_ABI_HEADER,
+        project / "src/a5/platform/include" / toolchain._CCU_ABI_HEADER,
         project / "pto_isa.pin",
     ):
         path.write_bytes(b"b" * 40 if path.name == "pto_isa.pin" else path.read_bytes() + b"changed")
@@ -328,7 +333,7 @@ def test_compile_ccu_concurrent_modules_round_trip(native_toolchain_files, tmp_p
     monkeypatch.setattr(toolchain, "PROJECT_ROOT", environment._resolve_project_root())
     monkeypatch.chdir(tmp_path)
     compiler = KernelCompiler("a5")
-    assert compiler.get_ccu_include_dirs()[0] == str(assets / "src/common")
+    assert compiler.get_ccu_include_dirs()[0] == str(assets / "src/a5/platform/include")
     includes = tmp_path / "user includes"
     includes.mkdir()
     (includes / "helper.h").write_text("int helper();\n")
@@ -336,7 +341,7 @@ def test_compile_ccu_concurrent_modules_round_trip(native_toolchain_files, tmp_p
     source.write_text(
         "#include <array>\n"
         '#include "ccu_manifest_identity.h"\n'
-        '#include "platform_comm/ccu/ccu_native_abi.h"\n'
+        '#include "comm/ccu/ccu_native_abi.h"\n'
         '#include "helper.h"\n'
         'extern "C" const uint8_t *module_sdk_id() { return simpler::ccu::sdk_build_id; }\n'
         'extern "C" const uint8_t *module_isa_id() { return simpler::ccu::pto_isa_build_id; }\n'
@@ -490,9 +495,7 @@ def test_compile_ccu_relative_flags_use_caller_directory(
     config_dir = tmp_path / "config" if use_extra_include_dir else tmp_path
     config_dir.mkdir(exist_ok=True)
     (config_dir / "config.h").write_text(
-        '#include "ccu_manifest_identity.h"\n'
-        '#include "platform_comm/ccu/ccu_native_abi.h"\n'
-        "#define CONFIGURED_VALUE 37\n"
+        '#include "ccu_manifest_identity.h"\n#include "comm/ccu/ccu_native_abi.h"\n#define CONFIGURED_VALUE 37\n'
     )
     include_dirs = ["config"] if use_extra_include_dir else []
     source_dir = tmp_path / "sources"

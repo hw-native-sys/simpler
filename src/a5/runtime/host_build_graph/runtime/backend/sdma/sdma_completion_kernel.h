@@ -19,7 +19,7 @@
 #include "async_kernel_api.h"
 #include "sdma_completion_registration.h"
 #include "sdma_submission_guard.h"
-#include "platform_comm/async/backends/sdma/submit.h"
+#include "comm/async/backends/sdma/submit.h"
 #include "host_build_graph/completion_types.h"
 #include "common/platform_config.h"
 #include "host_build_graph/runtime_status.h"
@@ -152,10 +152,7 @@ send_request_entry(AsyncCtx &ctx, SdmaRequestDescriptor<DstTensor, SrcTensor, Sc
     // must not be held back by resident-group condition capacity.
     const auto request =
         desc.op == SdmaOp::TPUT ?
-            simpler::comm::async::sdma::tput(
-                desc.dst, desc.src, desc.scratch, desc.workspace, desc.sync_id,
-                simpler::comm::async::sdma::TputCompletion::SYNCHRONOUS
-            ) :
+            simpler::comm::async::sdma::tput(desc.dst, desc.src, desc.scratch, desc.workspace, desc.sync_id) :
             simpler::comm::async::sdma::tget(desc.dst, desc.src, desc.scratch, desc.workspace, desc.sync_id);
     const auto result = simpler::comm::async::submit_request(writer, request);
     const bool registered = !result.failed();

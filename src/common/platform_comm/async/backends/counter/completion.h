@@ -39,4 +39,17 @@ inline __aicore__ CompletionPollResult poll(const CompletionToken &token, Io &io
     return sample >= token.expected_value ? poll_ready() : poll_pending();
 }
 
+struct Backend {
+    static constexpr CompletionType kType = CompletionType::COUNTER;
+
+    template <typename Io, typename Env>
+    static __aicore__ CompletionPollResult poll(const CompletionToken &token, Io &io, Env &env) {
+        (void)env;
+        return counter::poll(token, io);
+    }
+
+    template <typename Env>
+    static __aicore__ void retire(const CompletionToken &, Env &) {}
+};
+
 }  // namespace simpler::comm::async::counter

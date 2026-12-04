@@ -18,7 +18,7 @@
 
 #include "async_kernel_api.h"
 #include "aicore_completion_mailbox_types.h"
-#include "platform_comm/async/backends/sdma/submit.h"
+#include "comm/async/backends/sdma/submit.h"
 #include "runtime_status.h"
 
 #ifndef __aicore__
@@ -115,10 +115,7 @@ send_request_entry(AsyncCtx &ctx, SdmaRequestDescriptor<DstTensor, SrcTensor, Sc
     // must not be held back by completion-slab capacity.
     const auto request =
         desc.op == SdmaOp::TPUT ?
-            simpler::comm::async::sdma::tput(
-                desc.dst, desc.src, desc.scratch, desc.workspace, desc.sync_id,
-                simpler::comm::async::sdma::TputCompletion::SYNCHRONOUS
-            ) :
+            simpler::comm::async::sdma::tput(desc.dst, desc.src, desc.scratch, desc.workspace, desc.sync_id) :
             simpler::comm::async::sdma::tget(desc.dst, desc.src, desc.scratch, desc.workspace, desc.sync_id);
     const auto result = simpler::comm::async::submit_request(writer, request);
     return !result.failed();
