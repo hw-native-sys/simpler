@@ -77,7 +77,8 @@ inline bool valid_outer(const std::vector<TaskInput> &outer, const GraphPlanInpu
 }
 
 inline bool build_graph_phase(
-    const HostGraphTemplate &body, int32_t invocation, bool observe_parameters, std::vector<CalendarPhase> &phases
+    const HostGraphTemplate &body, int32_t invocation, bool observe_parameters, uint64_t shared_output_observe_bytes,
+    std::vector<CalendarPhase> &phases
 ) {
     const size_t count = body.tasks.size();
     if (count == 0 || count > INT32_MAX || body.fanin_indices.size() > INT32_MAX ||
@@ -118,7 +119,8 @@ inline bool build_graph_phase(
         task.subtask_count = subtasks;
         task.sync_start = sync;
         task.has_predicate = src.has_predicate;
-        task.observe_cache = src.observe_cache || (observe_parameters && src.reads_parameter);
+        task.observe_cache = src.observe_cache || (observe_parameters && src.reads_parameter) ||
+                             src.min_internal_offset < shared_output_observe_bytes;
         task.active_mask = mask;
         task.timing_slot = src.timing_slot;
         phase.task_ids.push_back(static_cast<uint32_t>(id));
@@ -192,7 +194,8 @@ inline bool plan_calendar_phases(
 
         const auto &invocation = graph.invocations[shell.graph_invocation];
         if (!build_graph_phase(
-                graph.templates[invocation.template_index], shell.graph_invocation, shell.observe_cache, phases
+                graph.templates[invocation.template_index], shell.graph_invocation, shell.observe_cache,
+                invocation.shared_output_observe_bytes, phases
             ))
             return false;
         scheduled[invocation.shell_task_id] = true;

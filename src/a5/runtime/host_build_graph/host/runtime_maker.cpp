@@ -961,7 +961,7 @@ int32_t commit_host_plan(Runtime *runtime, const HostApi *api, HostPreparePlan &
 
 int32_t run_host_orchestration(
     Runtime *runtime, const HostApi *api, HostTensorAccessor &tensor_access, uint64_t sm_size, uint64_t task_capacity,
-    uint64_t heap_capacity, void *host_orch_func_ptr, const ChipTaskArgs &orch_l2, HostPreparePlan &plan
+    void *host_orch_func_ptr, const ChipTaskArgs &orch_l2, HostPreparePlan &plan
 ) {
     // The dep_gen graph belongs to the orchestration that is about to run.
     dep_gen_host_graph_begin_capture();
@@ -1149,9 +1149,9 @@ int32_t run_host_orchestration(
             snprintf(
                 attrs, sizeof(attrs),
                 "tasks=%" PRId32 " heap_used=%" PRIu64 " heap_raw=%" PRIu64 " heap_planned=%" PRIu64
-                " war_edges=%" PRIu32 " sm_mirror=%" PRIu64,
+                " heap_plan_us=%" PRIu64 " sm_mirror=%" PRIu64,
                 total_tasks, *required_heap, heap_stats.raw_heap_bytes, heap_stats.planned_heap_bytes,
-                heap_stats.war_edges_added, sm_size
+                heap_stats.plan_ns / 1000u, sm_size
             );
         } else {
             snprintf(attrs, sizeof(attrs), "tasks=%" PRId32 " sm_mirror=%" PRIu64, total_tasks, sm_size);
@@ -1173,7 +1173,7 @@ int32_t run_host_orchestration(
     }
 
     if (!simpler::hbg::plan_and_rewrite_host_heap(
-            orchestrator, total_tasks, {heap_capacity, /*respect_early_dispatch=*/false}, &heap_stats
+            orchestrator, total_tasks, {/*respect_early_dispatch=*/false}, &heap_stats
         )) {
         LOG_ERROR("host-orch: failed to plan the tensor heap");
         return PTO_RUNTIME_ERR_INTERNAL;
@@ -1235,9 +1235,18 @@ int32_t run_host_orchestration(
     plan.image_bytes = image_bytes;
     plan.total_tasks = total_tasks;
     plan.bind_usage = bind_usage;
+    LOG_TIMING(
+        "host-orch: heap_plan tasks=%d buffers=%u reused=%u raw=%" PRIu64 " planned=%" PRIu64 " plan_us=%" PRIu64
+        " host_bytes=%" PRIu64 " fallback=%u",
+        total_tasks, heap_stats.buffer_count, heap_stats.reused_buffer_count, heap_stats.raw_heap_bytes,
+        heap_stats.planned_heap_bytes, heap_stats.plan_ns / 1000u, heap_stats.peak_host_bytes,
+        heap_stats.fell_back_to_raw ? 1u : 0u
+    );
     LOG_INFO(
-        "host-orch: submitted %d tasks on host heap_raw=%" PRIu64 " heap_planned=%" PRIu64 " war_edges=%" PRIu32,
-        total_tasks, heap_stats.raw_heap_bytes, heap_stats.planned_heap_bytes, heap_stats.war_edges_added
+        "host-orch: submitted %d tasks on host heap_raw=%" PRIu64 " heap_planned=%" PRIu64 " plan_us=%" PRIu64
+        " host_bytes=%" PRIu64 " fallback=%u",
+        total_tasks, heap_stats.raw_heap_bytes, heap_stats.planned_heap_bytes, heap_stats.plan_ns / 1000u,
+        heap_stats.peak_host_bytes, heap_stats.fell_back_to_raw ? 1u : 0u
     );
     return total_tasks;
 }
@@ -1644,7 +1653,7 @@ extern "C" int bind_callable_to_runtime_impl(
         ChipTaskArgs orch_l2;
         orch_l2.create_from_entry_storage(runtime->get_orch_args());
         int32_t total_tasks = run_host_orchestration(
-            runtime, api, tensor_access, sm_size, task_capacity, heap_capacity, host_orch_func_ptr, orch_l2, *plan
+            runtime, api, tensor_access, sm_size, task_capacity, host_orch_func_ptr, orch_l2, *plan
         );
         const BindPhaseMark view_close_phase = bind_phase_begin();
         tensor_access.close();

@@ -89,6 +89,8 @@ struct HostBodyTask {
     int32_t timing_slot{TASK_TIMING_SLOT_NONE};
     bool observe_cache{false};
     bool reads_parameter{false};
+    // Lowest internal Graph-heap byte offset accessed by this body task, or UINT64_MAX if none.
+    uint64_t min_internal_offset{UINT64_MAX};
     CalendarArgumentPrefetch prefetch{};
 };
 
@@ -96,6 +98,7 @@ struct HostGraphTemplate {
     std::vector<HostBodyTask> tasks;
     std::vector<int32_t> fanin_offsets;
     std::vector<int32_t> fanin_indices;
+    uint64_t required_heap{0};
     uint64_t sink_subtask_total{0};
     uint64_t executable_blocks{0};
     uint64_t mix_task_count{0};
@@ -105,6 +108,9 @@ struct HostGraphTemplate {
 struct GraphInvocationInput {
     int64_t shell_task_id;
     uint32_t template_index;
+    // Prefix of this Graph's internal heap [0, shared_output_observe_bytes) already used by
+    // an earlier Graph invocation sharing the same outer packed-output region in this run.
+    uint64_t shared_output_observe_bytes{0};
 };
 
 struct GraphPlanInput {

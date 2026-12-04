@@ -94,7 +94,8 @@ TEST_F(HbgHeapPlannerTest, SequentialChainUsesTwoBuffers) {
     EXPECT_EQ(stats.planned_heap_bytes, 2 * kBufferBytes);
     EXPECT_EQ(stats.buffer_count, 4u);
     EXPECT_EQ(stats.reused_buffer_count, 2u);
-    EXPECT_EQ(stats.war_edges_added, 0u);
+    EXPECT_FALSE(stats.fell_back_to_raw);
+    EXPECT_GT(stats.peak_host_bytes, 0u);
     EXPECT_NE(addr(first), addr(second, 1));
     EXPECT_EQ(addr(first), addr(third, 1));
     EXPECT_EQ(addr(second, 1), addr(fourth, 1));
@@ -237,13 +238,15 @@ TEST_F(HbgHeapPlannerTest, EarlyDispatchRetainsCompletionGuaranteesOfAncestorsOn
     entry(descendant.task_id()).slot.ed_flags |= ED_FLAG_CANDIDATE;
 
     HeapPlanStats stats{};
-    ASSERT_TRUE(plan(stats, {0, true}));
+    ASSERT_TRUE(plan(stats, {/*respect_early_dispatch=*/true}));
     EXPECT_EQ(stats.planned_heap_bytes, 2 * kBufferBytes);
     EXPECT_NE(addr(root), addr(early));
     EXPECT_EQ(addr(root), addr(descendant));
 }
 
-TEST_F(HbgHeapPlannerTest, TightBudgetAddsMinimumWarEdgesAndAllocatesAlignedFaninSlices) {
+TEST_F(HbgHeapPlannerTest, ParallelTasksNeverAddDependenciesOrAlias) {
+    // Independent tasks (including deferred-completion waiters and independent notifiers)
+    // must never receive synthetic WAR dependencies or share physical storage.
     auto first = produce();
     auto second = produce();
     auto third = produce();
@@ -253,41 +256,61 @@ TEST_F(HbgHeapPlannerTest, TightBudgetAddsMinimumWarEdgesAndAllocatesAlignedFani
     const auto old_cursor = orch.fanin_pool_cursor;
 
     HeapPlanStats stats{};
-    ASSERT_TRUE(plan(stats, {2 * kBufferBytes, true}));
+    ASSERT_TRUE(plan(stats, {/*respect_early_dispatch=*/true}));
     EXPECT_EQ(stats.raw_heap_bytes, 4 * kBufferBytes);
-    EXPECT_EQ(stats.planned_heap_bytes, 2 * kBufferBytes);
-    EXPECT_EQ(stats.war_edges_added, 2u);
-    EXPECT_EQ(addr(first), addr(third));
-    EXPECT_EQ(addr(third), addr(fourth));
-    EXPECT_NE(addr(first), addr(second));
-    EXPECT_EQ(orch.fanin_pool_cursor, old_cursor + 2 * ARG_POOL_ALIGN / sizeof(int32_t));
-    const auto &third_entry = entry(third.task_id());
-    const auto &fourth_entry = entry(fourth.task_id());
-    ASSERT_EQ(third_entry.payload.fanin_count, 1);
-    ASSERT_EQ(fourth_entry.payload.fanin_count, 1);
-    EXPECT_EQ(third_entry.payload.fanin_data()[0], first.task_id().local_id());
-    EXPECT_EQ(fourth_entry.payload.fanin_data()[0], third.task_id().local_id());
-    EXPECT_EQ(reinterpret_cast<uintptr_t>(third_entry.payload.fanin_data()) % ARG_POOL_ALIGN, 0u);
-    EXPECT_EQ(reinterpret_cast<uintptr_t>(fourth_entry.payload.fanin_data()) % ARG_POOL_ALIGN, 0u);
-    EXPECT_EQ(third_entry.slot.ed_flags & ED_FLAG_CANDIDATE, 0);
-    EXPECT_EQ(fourth_entry.slot.ed_flags & ED_FLAG_CANDIDATE, 0);
-}
-
-TEST_F(HbgHeapPlannerTest, SufficientBudgetPreservesParallelTasks) {
-    auto first = produce();
-    auto second = produce();
-    auto third = produce();
-    auto fourth = produce();
-
-    HeapPlanStats stats{};
-    ASSERT_TRUE(plan(stats, {4 * kBufferBytes, true}));
     EXPECT_EQ(stats.planned_heap_bytes, 4 * kBufferBytes);
-    EXPECT_EQ(stats.war_edges_added, 0u);
-    EXPECT_EQ(orch.fanin_pool_cursor, 0);
+    EXPECT_EQ(stats.reused_buffer_count, 0u);
+    EXPECT_EQ(orch.fanin_pool_cursor, old_cursor);
+    EXPECT_EQ(entry(third.task_id()).payload.fanin_count, 0);
+    EXPECT_EQ(entry(fourth.task_id()).payload.fanin_count, 0);
+    EXPECT_NE(entry(third.task_id()).slot.ed_flags & ED_FLAG_CANDIDATE, 0);
+    EXPECT_NE(entry(fourth.task_id()).slot.ed_flags & ED_FLAG_CANDIDATE, 0);
     EXPECT_EQ(addr(first), HEAP_VIRTUAL_BASE);
     EXPECT_EQ(addr(second), HEAP_VIRTUAL_BASE + kBufferBytes);
     EXPECT_EQ(addr(third), HEAP_VIRTUAL_BASE + 2 * kBufferBytes);
     EXPECT_EQ(addr(fourth), HEAP_VIRTUAL_BASE + 3 * kBufferBytes);
+}
+
+TEST_F(HbgHeapPlannerTest, HostMemoryCapFallsBackToRawLayout) {
+    auto first = produce();
+    auto second = produce({first.task_id()});
+    auto third = produce({second.task_id()});
+    const uint64_t raw0 = addr(first);
+    const uint64_t raw1 = addr(second);
+    const uint64_t raw2 = addr(third);
+
+    HeapPlanStats stats{};
+    HeapPlanOptions opts{};
+    opts.max_host_bytes = 1;  // Force immediate fallback before allocating CompAncGraph.
+    ASSERT_TRUE(plan(stats, opts));
+    EXPECT_TRUE(stats.fell_back_to_raw);
+    EXPECT_EQ(stats.planned_heap_bytes, stats.raw_heap_bytes);
+    EXPECT_EQ(stats.reused_buffer_count, 0u);
+    EXPECT_TRUE(stats.task_observe_cache.empty());
+    EXPECT_EQ(addr(first), raw0);
+    EXPECT_EQ(addr(second), raw1);
+    EXPECT_EQ(addr(third), raw2);
+}
+
+TEST_F(HbgHeapPlannerTest, ConflictCheckCapFallsBackToRawLayout) {
+    auto first = produce();
+    auto second = produce({first.task_id()});
+    auto third = produce({second.task_id()});
+    const uint64_t raw0 = addr(first);
+    const uint64_t raw1 = addr(second);
+    const uint64_t raw2 = addr(third);
+
+    HeapPlanStats stats{};
+    HeapPlanOptions opts{};
+    opts.max_conflict_checks = 1;  // 3 buffers need 0 + 1 + 2 = 3 pair checks.
+    ASSERT_TRUE(plan(stats, opts));
+    EXPECT_TRUE(stats.fell_back_to_raw);
+    EXPECT_EQ(stats.planned_heap_bytes, stats.raw_heap_bytes);
+    EXPECT_EQ(stats.reused_buffer_count, 0u);
+    EXPECT_TRUE(stats.task_observe_cache.empty());
+    EXPECT_EQ(addr(first), raw0);
+    EXPECT_EQ(addr(second), raw1);
+    EXPECT_EQ(addr(third), raw2);
 }
 
 TEST_F(HbgHeapPlannerTest, DeferredHeapGraphTaskSortsAndPinsCorrectly) {
@@ -448,44 +471,43 @@ TEST_F(HbgHeapPlannerTest, GraphHeapWaitsForAllReadersAcrossAncestryWords) {
     EXPECT_EQ(observe[next_writer], 1U);
 }
 
-TEST_F(HbgHeapPlannerTest, TightBudgetBackoffReusesLargeBuffersForSpanningBuffer) {
-    uint32_t large_shape[1]{1024};
-    TensorCreateInfo large_out{large_shape, 1, DataType::INT32};
-    constexpr uint64_t kLargeBytes = 4096;
+TEST_F(HbgHeapPlannerTest, MultiMinimalUsersIntersectsCompletionAncestors) {
+    // Inline-allocated buffer has two unordered readers (left, right), so common_comp_anc
+    // must intersect both readers' completion ancestors:
+    //   {r0, r1, r2} -> a -> left (reads shared), {r0, r1, r2} -> b -> right (reads shared).
+    // a and b reuse r0 and r1; shared reuses r2 (common ancestor of both left and right)
+    // and must NOT alias a or b (each precedes only one reader).
+    auto r0 = produce();
+    auto r1 = produce();
+    auto r2 = produce();
+    auto a = produce({r0.task_id(), r1.task_id(), r2.task_id()});
+    auto b = produce({r0.task_id(), r1.task_id(), r2.task_id()});
 
-    // Task 0 produces a small buffer read by task 5, spanning independent large tasks 1..4.
-    auto span_prod = produce();
-    const Tensor spanning = span_prod.get_ref(0);
+    CoreTaskArgs alloc_args;
+    alloc_args.add_output(output);
+    auto alloc = orch.alloc_tensors(alloc_args);
+    ASSERT_TRUE(alloc.task_id().is_valid());
+    const Tensor shared = alloc.get_ref(0);
 
-    CoreTaskArgs l1_args;
-    l1_args.add_output(large_out);
-    auto l1 = submit(l1_args);
+    CoreTaskArgs left_args;
+    left_args.add_input(shared);
+    TaskId dep_a = a.task_id();
+    left_args.set_dependencies(&dep_a, 1);
+    auto left = submit(left_args);
 
-    CoreTaskArgs l2_args;
-    l2_args.add_output(large_out);
-    auto l2 = submit(l2_args);
+    CoreTaskArgs right_args;
+    right_args.add_input(shared);
+    TaskId dep_b = b.task_id();
+    right_args.set_dependencies(&dep_b, 1);
+    auto right = submit(right_args);
 
-    CoreTaskArgs l3_args;
-    l3_args.add_output(large_out);
-    auto l3 = submit(l3_args);
-
-    CoreTaskArgs l4_args;
-    l4_args.add_output(large_out);
-    auto l4 = submit(l4_args);
-
-    CoreTaskArgs span_cons_args;
-    span_cons_args.add_input(spanning);
-    auto span_cons = submit(span_cons_args);
-
-    // Budget equals 4 * kLargeBytes: without backoff, l1..l4 consume [0, 4*kLargeBytes)
-    // and the spanning buffer (users {0, 5}) cannot WAR-order against them and overflows.
     HeapPlanStats stats{};
-    ASSERT_TRUE(plan(stats, {4 * kLargeBytes, false}));
-    EXPECT_EQ(stats.raw_heap_bytes, 4 * kLargeBytes + kBufferBytes);
-    EXPECT_LE(stats.planned_heap_bytes, 4 * kLargeBytes);
-    EXPECT_EQ(stats.war_edges_added, 1u);
-    EXPECT_EQ(addr(l1), addr(l4));
-    EXPECT_EQ(addr(span_prod), addr(span_cons));
+    ASSERT_TRUE(plan(stats));
+    EXPECT_EQ(stats.planned_heap_bytes, 3 * kBufferBytes);
+    EXPECT_EQ(addr(left), addr(right));
+    EXPECT_EQ(addr(left), addr(r2));
+    EXPECT_NE(addr(left), addr(a));
+    EXPECT_NE(addr(left), addr(b));
 }
 
 TEST_F(HbgHeapPlannerTest, ObserveCacheEmptyWhenNoReuseOccurs) {

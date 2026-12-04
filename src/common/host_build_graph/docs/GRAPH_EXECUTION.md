@@ -460,8 +460,11 @@ tensor to whichever parameter it happened to land on.
 saying where its storage comes from: its owner already says that, and only its
 buffer address has to move. A parameter's is dropped — replay takes the buffer
 from this invocation's argument — and a body tensor's is stored relative to the
-recording's output region, which is an exact affine image of the heap a replay
-commits, so replay adds that heap's base and nothing else. Everything else in the
+Definition's compacted output region `[0, required_heap)`. After recording,
+`compact_graph_heap` packs internal buffers by completion-lifetime order without
+adding dependencies: offsets may be reordered by size and non-overlapping
+lifetimes may share the same relative offset, while replay still adds only the
+committed heap base to every internal tensor offset. Everything else in the
 tensor is carried absolutely, because the boundary contract pins the fields a
 replay would otherwise have to supply.
 

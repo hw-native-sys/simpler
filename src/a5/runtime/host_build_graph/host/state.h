@@ -84,6 +84,7 @@ inline TemplateResult gather_graph_inputs(
     // Read on the first GRAPH task: a graph without one has no staging block.
     GraphImageView view{};
     std::map<uint32_t, uint32_t> template_of_definition;
+    std::unordered_map<uint64_t, uint64_t> shared_output_high_water;
     for (int64_t task_id = 0; task_id < total_tasks; ++task_id) {
         ChipTaskSlotState &slot = host_sm_handle.header->tasks.get_slot_state_by_task_id(task_id);
         if (slot.task_kind != TaskKind::GRAPH) continue;
@@ -128,9 +129,18 @@ inline TemplateResult gather_graph_inputs(
             found = template_of_definition.emplace(definition_offset, out->templates.size() - 1).first;
         }
         const HostGraphTemplate &tmpl = out->templates[found->second];
+        const auto &desc = slot.to_descriptor();
+        const uint64_t output_base = reinterpret_cast<uint64_t>(desc.packed_buffer_base);
+        const uint64_t output_end = reinterpret_cast<uint64_t>(desc.packed_buffer_end);
+        uint64_t shared_observe_bytes = 0;
+        if (output_end > output_base && tmpl.required_heap != 0) {
+            uint64_t &high_water = shared_output_high_water[output_base];
+            shared_observe_bytes = std::min(high_water, tmpl.required_heap);
+            high_water = std::max(high_water, tmpl.required_heap);
+        }
         TaskInput &input = (*inputs)[static_cast<size_t>(task_id)];
         input.graph_invocation = static_cast<int32_t>(out->invocations.size());
-        out->invocations.push_back(GraphInvocationInput{task_id, found->second});
+        out->invocations.push_back(GraphInvocationInput{task_id, found->second, shared_observe_bytes});
         out->layout.body_task_count += tmpl.tasks.size();
         out->body_blocks += tmpl.executable_blocks;
     }
@@ -372,8 +382,10 @@ inline bool publish_calendar_state(
                         }
                     );
                 }
-                // The same Definition can bind a reused or fresh parameter.
+                // The same Definition can bind a reused parameter or overlap a prior Graph
+                // invocation in the shared packed-output region.
                 key.push_back(inputs[invocation.shell_task_id].observe_cache);
+                key.push_back(invocation.shared_output_observe_bytes);
             }
             auto &event = calendar_events[n];
             event.kind = static_cast<CalendarKeyKind>(key.front());

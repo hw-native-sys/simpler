@@ -229,7 +229,7 @@ execution-image snapshot, not an executed H2D.
 
 Each span carries `ts` (a `CLOCK_MONOTONIC` timestamp), `dur`, `pid` and `inv`,
 plus the segment's own attributes — the six kernel counters on all of them, then
-`tasks=`, `heap_raw=`, `heap_planned=` and `war_edges=` on A5/A2A3 `host_orch`,
+`tasks=`, `heap_raw=`, `heap_planned=` and `heap_plan_us=` on A5/A2A3 `host_orch`,
 `defs=`, `bytes=`, `submissions=` and
 `spilled=` on `graph_pack`, and `image_stage`'s itemized image snapshot. **A bind is one
 `(pid, inv)`**, so grouping needs no inference from order: `inv` is the run epoch
@@ -475,8 +475,10 @@ on qwen and 25–30% on dsv4, and they are the second-largest item inside it.
 Subtract the records' sum from the segment to see them.
 
 On A5 and A2A3, `heap_raw=` is the orchestration bump usage, `heap_planned=`
-is the span used after lifetime-based reuse, and `war_edges=` counts added task
-dependencies. The configured heap capacity governs the reserved device region.
+is the span used after pure-DAG lifetime reuse (zero added task dependencies),
+and `heap_plan_us=` is the standalone planner duration measured outside the
+`host_orch` interval (also emitted on `host-orch: heap_plan` with host memory
+and fallback status). The configured heap capacity governs the reserved device region.
 WSE reports bump usage as `heap_used=`.
 
 **`heap_used=` on `host_orch` tracks the run's GM heap demand.** On A5 it includes

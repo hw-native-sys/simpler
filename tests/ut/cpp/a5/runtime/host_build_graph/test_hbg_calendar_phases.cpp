@@ -1314,6 +1314,34 @@ TEST(CalendarPhases, ObservesReusedParametersOnlyInTheInvocationThatBindsThem) {
     EXPECT_TRUE(phases[1].tasks[1].observe_cache);
 }
 
+TEST(CalendarPhases, ObservesSharedGraphOutputOffsetsUsedByPriorInvocations) {
+    HostGraphTemplate body;
+    BodyTaskShape shapes[] = {{2, false, false, 1, 1}, {2, false, false, 1, 1}, {2, false, false, 1, 1}};
+    shapes[0].min_internal_offset = 0;     // Reordered into offset 0 (< prior 1024)
+    shapes[1].min_internal_offset = 1024;  // Starts at 1024 (>= prior 1024)
+    // shapes[2] accesses no internal heap (min_internal_offset == UINT64_MAX)
+    const int32_t offsets[] = {0, 0, 0, 0};
+    ASSERT_EQ(build_graph_template(shapes, 3, offsets, nullptr, 0, 6, &body).status, TemplateStatus::OK);
+
+    std::vector<TaskInput> outer(2);
+    outer[0].graph_invocation = 0;
+    outer[1].graph_invocation = 1;
+    const GraphInvocationInput invocations[] = {{0, 0, 0}, {1, 0, 1024}};
+    std::vector<CalendarPhase> phases;
+    ASSERT_TRUE(plan_calendar_phases(outer, {&body, 1, invocations, 2}, &phases));
+    ASSERT_EQ(phases.size(), 2U);
+    EXPECT_FALSE(phases[0].tasks[0].observe_cache);
+    EXPECT_FALSE(phases[0].tasks[1].observe_cache);
+    EXPECT_FALSE(phases[0].tasks[2].observe_cache);
+    EXPECT_TRUE(phases[1].tasks[0].observe_cache);
+    EXPECT_FALSE(phases[1].tasks[1].observe_cache);
+    EXPECT_FALSE(phases[1].tasks[2].observe_cache);
+
+    HostGraphTemplate shifted = body;
+    shifted.tasks[0].min_internal_offset = 512;
+    EXPECT_NE(make_graph_calendar_signature(body, 2), make_graph_calendar_signature(shifted, 2));
+}
+
 TEST(CalendarPhases, ReportsInvalidWorkerTopology) {
     HostGraphTemplate body;
     const BodyTaskShape shape{1, false, false, 1, 1};

@@ -18,6 +18,9 @@ struct OrchestratorState;
 
 namespace simpler::hbg {
 
+inline constexpr uint64_t kDefaultHeapPlannerMaxHostBytes = 64ULL * 1024 * 1024;
+inline constexpr uint64_t kDefaultHeapPlannerMaxConflictChecks = 16ULL * 1000 * 1000;
+
 struct HeapBuffer {
     uint64_t vaddr{0};
     uint64_t vsize{0};
@@ -29,8 +32,11 @@ struct HeapBuffer {
 };
 
 struct HeapPlanOptions {
-    uint64_t heap_capacity{0};  // Best-effort byte target. Zero disables WAR backoff.
     bool respect_early_dispatch{false};
+    // Upper bounds on planner host memory and pairwise conflict scans. Zero disables the bound.
+    // Exceeding either bound falls back cleanly to the original bump layout.
+    uint64_t max_host_bytes{kDefaultHeapPlannerMaxHostBytes};
+    uint64_t max_conflict_checks{kDefaultHeapPlannerMaxConflictChecks};
 };
 
 struct HeapPlanStats {
@@ -38,7 +44,9 @@ struct HeapPlanStats {
     uint64_t planned_heap_bytes{0};
     uint32_t buffer_count{0};
     uint32_t reused_buffer_count{0};
-    uint32_t war_edges_added{0};
+    uint64_t plan_ns{0};
+    uint64_t peak_host_bytes{0};
+    bool fell_back_to_raw{false};
     // Per-task flag (1 = task accesses a heap buffer whose physical storage overlaps
     // a strictly-earlier buffer in the same run). Empty when no reuse occurred.
     std::vector<uint8_t> task_observe_cache;
@@ -61,11 +69,10 @@ bool pack_graph_heap(
     const std::vector<uint8_t> &ed_flags, uint64_t &peak_out, std::vector<uint8_t> *task_observe_cache = nullptr
 );
 
-// Perform exact tensor-heap lifetime analysis and physical offset reuse on a
-// finalized host-side HBG graph, rewriting virtual heap addresses in place before
-// image packing / compaction. When options.heap_capacity > 0 and pure-DAG reuse
-// still exceeds the target, heuristically tries legal WAR edges to reduce the
-// peak. A successful rewrite does not guarantee that the planned heap fits.
+// Perform exact pure-DAG tensor-heap lifetime analysis and physical offset reuse on a
+// finalized host-side HBG graph without adding any task dependencies, rewriting virtual
+// heap addresses in place before image packing / compaction. If planner resource bounds
+// are exceeded or packing would exceed raw bump usage, keeps the original bump layout.
 bool plan_and_rewrite_host_heap(
     OrchestratorState &orch, int32_t total_tasks, const HeapPlanOptions &options = {}, HeapPlanStats *stats = nullptr
 );
