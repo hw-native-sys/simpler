@@ -94,25 +94,42 @@ struct NativeRunContext {
     long long runner_trace_start_ns{0};
     uint64_t clock_log_offset{0};
     int completion_rc{-1};
+    int urma_scan_rc{0};
     bool result_observed{false};
     bool physical_complete{false};
+    bool chip_complete_waiting_for_urma{false};
+    std::atomic<bool> urma_drained_after_chip_stop{false};
+    std::optional<std::chrono::steady_clock::time_point> urma_observation_deadline;
+    bool urma_timeout_logged{false};
     bool execution_retired{false};
+    bool verdict_probe_succeeded{false};
     bool completion_feedback_attempted{false};
-    const int32_t *peer_cancel_request{nullptr};
+    std::atomic<const int32_t *> peer_cancel_request{nullptr};
+    int32_t detached_peer_cancel_word{0};
     bool peer_cancel_sent{false};
     std::optional<std::chrono::steady_clock::time_point> peer_cancel_observation_deadline;
 
     bool bind_peer_cancel(const int32_t *request) {
+        const int32_t *current = peer_cancel_request.load(std::memory_order_acquire);
         if (request == nullptr || phase.load(std::memory_order_acquire) != NativeRunPhase::Prepared ||
-            (peer_cancel_request != nullptr && peer_cancel_request != request))
+            (current != nullptr && current != request))
             return false;
-        peer_cancel_request = request;
+        peer_cancel_request.store(request, std::memory_order_release);
         return true;
     }
 
+    void detach_peer_cancel() noexcept {
+        const int32_t *current = peer_cancel_request.load(std::memory_order_acquire);
+        if (current == nullptr || current == &detached_peer_cancel_word) return;
+        const int32_t latched = __atomic_load_n(current, __ATOMIC_ACQUIRE);
+        __atomic_store_n(&detached_peer_cancel_word, latched, __ATOMIC_RELEASE);
+        peer_cancel_request.store(&detached_peer_cancel_word, std::memory_order_release);
+    }
+
     int poll_peer_cancel() {
-        if (peer_cancel_request == nullptr || peer_cancel_sent || execution_retired || active_execution == nullptr ||
-            __atomic_load_n(peer_cancel_request, __ATOMIC_ACQUIRE) == 0)
+        const int32_t *request = peer_cancel_request.load(std::memory_order_acquire);
+        if (request == nullptr || peer_cancel_sent || execution_retired || active_execution == nullptr ||
+            __atomic_load_n(request, __ATOMIC_ACQUIRE) == 0)
             return 0;
         const int rc = runner->request_peer_cancel(descriptor.pipeline_slot, descriptor.run_epoch);
         if (rc == 0) peer_cancel_sent = true;
@@ -120,15 +137,15 @@ struct NativeRunContext {
     }
 
     std::optional<int> poll_peer_cancel_progress() {
-        if (peer_cancel_request == nullptr ||
-            runner->poll_execution(*active_execution) != SIMPLER_NATIVE_RUN_POLL_NOT_READY)
+        const int32_t *request = peer_cancel_request.load(std::memory_order_acquire);
+        if (request == nullptr || runner->poll_execution(*active_execution) != SIMPLER_NATIVE_RUN_POLL_NOT_READY)
             return 0;
         const int rc = poll_peer_cancel();
         return rc == 0 ? std::nullopt : std::optional<int>(rc);
     }
 
     int await_peer_cancel_progress() {
-        if (peer_cancel_request != nullptr) {
+        if (peer_cancel_request.load(std::memory_order_acquire) != nullptr) {
             const int timeout_ms = runner->peer_cancel_wait_timeout_ms();
             const auto start = std::chrono::steady_clock::now();
             // Keep short completions fast, but let a healthy long-running kernel
@@ -229,8 +246,8 @@ struct NativeRunContext {
 template <typename Runner>
 void destroy_native_run_context(NativeRunContext<Runner> *context) {
     static_assert(sizeof(NativeRunContext<Runner>) >= kNativeRunPrepareReleaseBytes);
+    static_assert(sizeof(NativeRunContext<Runner>) >= kNativeRunLastUseProvedBytes);
     void *storage = context;
     context->~NativeRunContext<Runner>();
-    constexpr uint64_t kEmpty = 0;
-    std::memcpy(storage, &kEmpty, sizeof(kEmpty));
+    std::memset(storage, 0, kNativeRunLastUseProvedBytes);
 }

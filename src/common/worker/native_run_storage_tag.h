@@ -27,10 +27,19 @@ inline constexpr uint64_t kNativeRunContextMagic = UINT64_C(0x534d504c52554e31);
 
 // Host-only result in the destroyed carrier's storage; no device image changes.
 inline constexpr uint64_t kNativeRunPrepareReleasedMagic = UINT64_C(0x534d504c5052454c);  // "SMPLPREL"
+// Proved physical last-use + caller-binding release when error finalization destroys a launched carrier.
+// Keep word 0 zeroed so callers checking `tag == 0` still observe RunStorageTag::Destroyed.
+inline constexpr uint64_t kNativeRunLastUseProvedMagic = UINT64_C(0x534d504c4c555345);  // "SMPLLUSE"
 inline constexpr size_t kNativeRunPrepareReleaseBytes = 2 * sizeof(uint64_t);
+inline constexpr size_t kNativeRunLastUseProvedBytes = 3 * sizeof(uint64_t);
 
 inline void publish_released_preparation(void *storage, uint64_t run_epoch) noexcept {
     const std::array<uint64_t, 2> receipt{kNativeRunPrepareReleasedMagic, run_epoch};
+    std::memcpy(storage, receipt.data(), sizeof(receipt));
+}
+
+inline void publish_proved_last_use(void *storage, uint64_t run_epoch) noexcept {
+    const std::array<uint64_t, 3> receipt{0, kNativeRunLastUseProvedMagic, run_epoch};
     std::memcpy(storage, receipt.data(), sizeof(receipt));
 }
 
@@ -41,6 +50,15 @@ inline bool consume_released_preparation(void *storage, size_t bytes, uint64_t r
     std::array<uint64_t, 2> receipt{};
     std::memcpy(receipt.data(), storage, sizeof(receipt));
     if (receipt[0] != kNativeRunPrepareReleasedMagic || receipt[1] != run_epoch) return false;
+    std::memset(storage, 0, sizeof(receipt));
+    return true;
+}
+
+inline bool consume_proved_last_use(void *storage, size_t bytes, uint64_t run_epoch) noexcept {
+    if (storage == nullptr || bytes < kNativeRunLastUseProvedBytes) return false;
+    std::array<uint64_t, 3> receipt{};
+    std::memcpy(receipt.data(), storage, sizeof(receipt));
+    if (receipt[0] != 0 || receipt[1] != kNativeRunLastUseProvedMagic || receipt[2] != run_epoch) return false;
     std::memset(storage, 0, sizeof(receipt));
     return true;
 }

@@ -2093,3 +2093,89 @@ TEST(NativeRunOperationLeaseTest, CompletedExecutionErrorStaysComplete) {
         EXPECT_EQ(g_finalize_calls, 1);
     }
 }
+
+TEST(NativeRunOperationLeaseTest, DetachPeerCancelWaitsForReservedFinalizerAndDetachesIntactCarrier) {
+    struct CancelProbe {
+        std::atomic<const int32_t *> bound_ptr{nullptr};
+        int32_t detached_word{0};
+        std::atomic<int> detach_calls{0};
+        std::atomic<int> sampled_nonzero{0};
+    };
+    static CancelProbe *g_probe = nullptr;
+    CancelProbe probe;
+    g_probe = &probe;
+
+    ChipWorker worker;
+    prime(worker);
+    worker.peer_cancel_fn_ = [](void *, void *, const int32_t *request) -> int {
+        if (request == nullptr) {
+            const int32_t *cur = g_probe->bound_ptr.load(std::memory_order_acquire);
+            if (cur != nullptr && cur != &g_probe->detached_word) {
+                g_probe->detached_word = __atomic_load_n(cur, __ATOMIC_ACQUIRE);
+                g_probe->bound_ptr.store(&g_probe->detached_word, std::memory_order_release);
+            }
+            g_probe->detach_calls.fetch_add(1, std::memory_order_acq_rel);
+        } else {
+            g_probe->bound_ptr.store(request, std::memory_order_release);
+        }
+        return 0;
+    };
+    worker.wait_run_fn_ = [](void *ctx, void *runtime) -> int {
+        const int rc = wait_run(ctx, runtime);
+        const int32_t *ptr = g_probe->bound_ptr.load(std::memory_order_acquire);
+        if (ptr != nullptr && __atomic_load_n(ptr, __ATOMIC_ACQUIRE) != 0) {
+            g_probe->sampled_nonzero.fetch_add(1, std::memory_order_acq_rel);
+        }
+        return rc;
+    };
+
+    const auto run = prepare(worker, 0, 1);
+    int32_t mailbox_cancel_word = 0;
+    worker.bind_peer_cancel(run, &mailbox_cancel_word);
+    worker.launch_native_run(run);
+
+    g_wait_released = false;
+    g_wait_rc = SIMPLER_NATIVE_RUN_WAIT_INCOMPLETE;
+    g_poll_rc = SIMPLER_NATIVE_RUN_POLL_NOT_READY;
+    g_finalize_destroys = false;
+
+    std::thread finalizer([&] {
+        EXPECT_THROW(worker.finalize_native_run(run), std::runtime_error);
+    });
+    {
+        std::unique_lock<std::mutex> lk(g_mu);
+        ASSERT_TRUE(g_cv.wait_for(lk, std::chrono::seconds(2), [] {
+            return g_wait_entered;
+        }));
+    }
+
+    std::atomic<bool> detach_done{false};
+    std::thread detacher([&] {
+        worker.detach_peer_cancel(run);
+        detach_done.store(true, std::memory_order_release);
+    });
+    std::this_thread::sleep_for(std::chrono::milliseconds(15));
+    EXPECT_FALSE(detach_done.load(std::memory_order_acquire));
+
+    {
+        std::lock_guard<std::mutex> lk(g_mu);
+        g_wait_released = true;
+        g_cv.notify_all();
+    }
+    finalizer.join();
+    detacher.join();
+
+    EXPECT_TRUE(detach_done.load(std::memory_order_acquire));
+    EXPECT_EQ(probe.detach_calls.load(std::memory_order_acquire), 1);
+    EXPECT_EQ(probe.bound_ptr.load(std::memory_order_acquire), &probe.detached_word);
+
+    // Reuse the mailbox cancel word for a successor; retrying finalize must not observe 1.
+    __atomic_store_n(&mailbox_cancel_word, 1, __ATOMIC_RELEASE);
+    g_wait_rc = 0;
+    g_poll_rc = SIMPLER_NATIVE_RUN_POLL_COMPLETE;
+    g_finalize_rc = 0;
+    g_finalize_destroys = true;
+    EXPECT_NO_THROW(worker.finalize_native_run(run));
+    EXPECT_EQ(probe.sampled_nonzero.load(std::memory_order_acquire), 0);
+    g_probe = nullptr;
+}

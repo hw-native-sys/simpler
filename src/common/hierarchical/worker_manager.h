@@ -44,6 +44,7 @@
 
 #include "../task_interface/buffer.h"
 #include "../task_interface/call_config.h"
+#include "../worker/comm_teardown_error.h"
 #include "../worker/device_memory_info.h"
 #include "../worker/runtime_c_api.h"
 #include "remote_wire.h"
@@ -265,6 +266,7 @@ static constexpr size_t MAILBOX_SIZE = mailbox_size(MAILBOX_DEFAULT_GRANTED_SETS
 // frames use the same relative layout without sharing those bytes.
 static constexpr ptrdiff_t MAILBOX_OFF_STATE = 0;
 static constexpr ptrdiff_t MAILBOX_OFF_ERROR = 4;
+static constexpr int32_t MAILBOX_ERROR_DEFERRED = 2;
 static constexpr ptrdiff_t MAILBOX_OFF_CALLABLE = 8;  // also: control sub-command (uint64)
 static constexpr ptrdiff_t MAILBOX_OFF_CONFIG = 16;
 static constexpr ptrdiff_t MAILBOX_OFF_PIPELINE_LEASE =

@@ -84,6 +84,7 @@ import time
 import uuid
 import weakref
 from collections.abc import Callable, Iterable, Iterator, Sequence
+from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field, replace
 from multiprocessing import resource_tracker
 from multiprocessing.shared_memory import SharedMemory
@@ -305,6 +306,7 @@ from .startup_artifacts import StartupArtifactSpec
 from .startup_preparation import NodeStartupHook, normalize_startup_artifacts, normalize_startup_hooks
 from .task_interface import (
     MAILBOX_ARGS_CAPACITY,
+    MAILBOX_ERROR_DEFERRED,
     MAILBOX_ERROR_MSG_SIZE,
     MAILBOX_FRAME_SIZE,
     MAILBOX_OFF_ERROR_MSG,
@@ -326,10 +328,12 @@ from .task_interface import (
     ChipDomainContext,
     CommBufferSpec,
     CommDomainHandle,
+    CommTeardownDeferred,
     DeviceMemoryInfo,
     ExecutionContextRefused,
     GlobalCommDomainHandle,
     GlobalCommDomainView,
+    NativeRunWaitIncomplete,
     ProvenanceTable,
     RemoteAddressSpace,
     RemoteBufferExport,
@@ -474,6 +478,10 @@ _SHUTDOWN_REQUESTED = 1
 # In the reserved gap after the teardown report. Published once by the
 # parent after every chip has confirmed its missions stopped, for this mailbox lifetime.
 _OFF_CCU_PEERS_STOPPED = _OFF_SHUTDOWN - 4
+_OFF_DEFERRED_CLOSE_ACTIVE = _OFF_SHUTDOWN - 8
+_DEFERRED_CLOSE_CCU_PENDING = 1
+_DEFERRED_CLOSE_NON_CCU_CLOSING = 2
+_DEFERRED_CLOSE_FAILED = -1
 # The chip child's teardown observation. Like the shutdown word it is reserved
 # on every frame so a task-args blob can never reach it, and it is a record
 # rather than a state word because its fields only mean anything together.
@@ -1486,6 +1494,25 @@ def _raise_first(step, items) -> None:
                 first_error = exc
     if first_error is not None:
         raise first_error
+
+
+def _raise_cleanup_first(step, items) -> None:
+    """Apply ``step`` to every item; terminal cleanup failures outrank clean deferrals."""
+    first_terminal: BaseException | None = None
+    first_deferred: CommTeardownDeferred | None = None
+    for item in items:
+        try:
+            step(item)
+        except CommTeardownDeferred as exc:
+            if first_deferred is None:
+                first_deferred = exc
+        except BaseException as exc:  # noqa: BLE001
+            if first_terminal is None:
+                first_terminal = exc
+    if first_terminal is not None:
+        raise first_terminal
+    if first_deferred is not None:
+        raise first_deferred
 
 
 @dataclass
@@ -3646,6 +3673,7 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
     global_domain_store = _L2GlobalDomainStore()
     base_comm_handle = 0
     ccu_terminal_requested = False
+    ccu_owners_reclaimed = False
     diagnostic_capture_index = 0
     ccu_bindings = {}
     ccu_binding_acquisitions = {}
@@ -3699,9 +3727,11 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
         return code, msg
 
     def reclaim_stopped_ccu_owners() -> None:
+        nonlocal ccu_owners_reclaimed
         grant = _buffer_field_addr(buf, _OFF_CCU_PEERS_STOPPED)
         if ccu_terminal_requested and _mailbox_load_i32(grant):
             cw.reclaim_stopped_ccu_owners()
+            ccu_owners_reclaimed = True
             _mailbox_store_i32(grant, 0)
 
     def handle_control(  # noqa: PLR0912, PLR0915 -- one branch per control sub-command
@@ -4001,6 +4031,9 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                 )
             else:
                 raise RuntimeError(f"unknown control sub-command {int(sub_cmd)}")
+        except CommTeardownDeferred as e:
+            code = MAILBOX_ERROR_DEFERRED
+            msg = _format_exc(f"chip_process dev={device_id} ctrl={int(sub_cmd)}", e)
         except Exception as e:  # noqa: BLE001
             code = 1
             if sub_cmd in (_CTRL_REGISTER, _CTRL_UNREGISTER):
@@ -4064,7 +4097,7 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
     # entry its parent will never publish to.
     live_entry_count = max(1, int(granted_sets)) + MAILBOX_REQUEST_FRAMES
 
-    def run_staged_frame_loop() -> None:  # noqa: PLR0912, PLR0915 -- one progress owner drives control and every run
+    def run_staged_frame_loop(probe_workers: ThreadPoolExecutor) -> None:  # noqa: PLR0912, PLR0915 -- one progress owner
         nonlocal ccu_terminal_requested
         # Two pools, with different lifetimes. A request frame carries one
         # submission's bytes and goes back as soon as they are copied out; a
@@ -4102,6 +4135,7 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
             launched_published: bool = False
             ended_published: bool = False
             observation_requested: bool = False
+            verdict_probe: Future[bool] | None = None
             published_disposition: int = _DISPOSITION_NONE
             uses_ccu: bool = False
             ccu_binding: Any = None
@@ -4111,6 +4145,7 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
 
         staged_runs: dict[int, _StagedRun] = {}
         terminal_staged_runs: list[_StagedRun] = []
+        published_deferred_runs: list[_StagedRun] = []
 
         def task_frame_references_digest(digest: bytes) -> bool:
             # A live run's digest, from this side's own record of it: the frame
@@ -4119,6 +4154,9 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
             return any(staged.digest == digest for staged in staged_runs.values())
 
         def fail_run(staged: _StagedRun, message: str) -> None:
+            detach = getattr(staged.chip_run, "detach_peer_cancel", None)
+            if detach is not None:
+                detach()
             _write_entry_error(staged.entry_buf, 1, message)
             _mailbox_store_i32(staged.entry_addr + _OFF_ENTRY_STATE, _TASK_FAILED)
 
@@ -4351,7 +4389,7 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
             code = 0
             msg = ""
             try:
-                staged.chip_run._raise_if_failed()
+                staged.chip_run.wait()
                 if ccu_error is not None:
                     raise ccu_error
                 finish_ccu_run(staged)
@@ -4372,6 +4410,10 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                     code = 1
                     msg = _format_exc(f"chip_process dev={device_id}: task completion hook", e)
             code, msg = finish_task_logging(staged.config, code, msg)
+            if code != 0 and getattr(staged.chip_run, "_owner_recovery_required", False):
+                detach = getattr(staged.chip_run, "detach_peer_cancel", None)
+                if detach is not None:
+                    detach()
             # rc and text first, the terminal state last: from the instant the parent observes
             # that state it is the entry's sole accessor, so everything it will read has to be
             # in place before the store that hands it over. This is the child's final access.
@@ -4397,7 +4439,45 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
         liveness_countdown = _PARENT_LIVENESS_POLL_INTERVAL
         shutdown_message = f"chip_process dev={device_id}: task loop shut down"
         shutdown_addr = _buffer_field_addr(buf, _OFF_SHUTDOWN)
+        deferred_close_addr = _buffer_field_addr(buf, _OFF_DEFERRED_CLOSE_ACTIVE)
         ccu_control_requires_idle: bool | None = None
+        ccu_lane_reclaimed = False
+        ccu_proactive_reclaim_attempted = False
+        stop_progress = False
+        parent_exited = False
+
+        def reclaim_ccu_terminal_lane() -> None:
+            nonlocal ccu_lane_reclaimed, ccu_proactive_reclaim_attempted, shutdown_message
+            if ccu_lane_reclaimed:
+                return
+            ccu_proactive_reclaim_attempted = True
+            try:
+                reclaim_stopped_ccu_owners()
+            except Exception as exc:  # noqa: BLE001
+                shutdown_message += "; " + _format_exc("chip run lane close", exc)
+                _mailbox_store_i32(deferred_close_addr, _DEFERRED_CLOSE_FAILED)
+                return
+            if not ccu_owners_reclaimed:
+                return
+            # ChipWorker::reclaim_stopped_ccu_owners() already stops admission and drains
+            # the native run lane while suppressing the already-reported run error; close
+            # the Python-side lane hook best-effort so an expected lane-poison rethrow
+            # does not mark a proven CCU reclamation as failed.
+            try:
+                cw._stop_chip_run_lane_admission()  # noqa: SLF001 -- terminal child teardown
+                cw._close_chip_run_lane()  # noqa: SLF001 -- terminal child teardown
+            except Exception as close_exc:  # noqa: BLE001
+                shutdown_message += "; " + _format_exc("chip run lane close", close_exc)
+            ccu_lane_reclaimed = True
+            for staged in published_deferred_runs:
+                if not staged.ccu_started:
+                    discard_unlaunched_ccu(staged)
+                if import_registry.host_mappings is not None and not getattr(
+                    staged.chip_run, "_owner_recovery_required", False
+                ):
+                    import_registry.host_mappings.release(staged.identity)
+            published_deferred_runs.clear()
+            _mailbox_store_i32(deferred_close_addr, 0)
 
         def activate_pending_runs() -> bool:
             nonlocal shutdown_message
@@ -4432,15 +4512,75 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                     break
             return not broke_on_activation
 
+        pending_frame_runs: list[_StagedRun] = []
+        pending_invalid_header: str | None = None
+        protected_lock = threading.Lock()
+        protected_entries: set[tuple[int, int]] = set()
+
         def reject_terminal_frames():
             for frame_index in range(MAILBOX_REQUEST_FRAMES):
                 state = _mailbox_load_i32(frame_addrs[frame_index] + _OFF_STATE)
                 if state in (_TASK_READY, _PREPARE_READY, _ACTIVATE):
-                    staged = stage_request(frame_index, state)
+                    try:
+                        staged = stage_request(frame_index, state)
+                    except _RequestHeaderInvalid:
+                        continue
                     if staged is not None:
+                        with protected_lock:
+                            if (staged.index, staged.entry_generation) in protected_entries:
+                                continue
                         fail_run(staged, shutdown_message)
 
+        @contextlib.contextmanager
+        def service_live_frames():
+            nonlocal pending_invalid_header
+            probe_stop = threading.Event()
+
+            def _pump_frames() -> None:
+                nonlocal pending_invalid_header
+                pump_liveness = _PARENT_LIVENESS_POLL_INTERVAL
+                while not probe_stop.is_set():
+                    for frame_index in range(MAILBOX_REQUEST_FRAMES):
+                        frame_state = _mailbox_load_i32(frame_addrs[frame_index] + _OFF_STATE)
+                        if frame_state in (_TASK_READY, _PREPARE_READY, _ACTIVATE):
+                            try:
+                                staged_req = stage_request(frame_index, frame_state)
+                            except _RequestHeaderInvalid as header_error:
+                                pending_invalid_header = f"chip_process dev={device_id}: {header_error}"
+                                return
+                            if staged_req is not None:
+                                pending_frame_runs.append(staged_req)
+                    pump_liveness -= 1
+                    if pump_liveness <= 0:
+                        pump_liveness = _PARENT_LIVENESS_POLL_INTERVAL
+                        if os.getppid() != parent_pid:
+                            return
+
+            pump_thread = threading.Thread(target=_pump_frames, daemon=True)
+            pump_thread.start()
+            try:
+                yield
+            finally:
+                probe_stop.set()
+                pump_thread.join()
+
+        def publish_early_deferred_failure(staged: _StagedRun, message: str) -> None:
+            is_ccu = staged.ccu_started or staged.uses_ccu or staged.ccu_binding is not None
+            if is_ccu:
+                _mailbox_store_i32(deferred_close_addr, _DEFERRED_CLOSE_CCU_PENDING)
+                close_ccu_admission()
+                terminal_staged_runs.append(staged)
+            elif not ccu_terminal_requested:
+                _mailbox_store_i32(deferred_close_addr, _DEFERRED_CLOSE_NON_CCU_CLOSING)
+            _code, published_msg = finish_task_logging(staged.config, 1, message)
+            fail_run(staged, published_msg)
+            staged_runs.pop(staged.index, None)
+            published_deferred_runs.append(staged)
+
         def serve_terminal_host_cleanup():
+            nonlocal shutdown_message
+            if parent_exited:
+                return
             mappings = import_registry.host_mappings
             if (
                 not isinstance(mappings, ChildHostMappings)
@@ -4463,7 +4603,15 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                 CTRL_GLOBAL_DOMAIN_UNMAP,
                 _CTRL_DELEGATED_REGION,
             }
+            ccu_peers_stopped_addr = _buffer_field_addr(buf, _OFF_CCU_PEERS_STOPPED)
             while os.getppid() == parent_pid:
+                if (
+                    ccu_terminal_requested
+                    and bool(published_deferred_runs)
+                    and not ccu_proactive_reclaim_attempted
+                    and (bool(_mailbox_load_i32(ccu_peers_stopped_addr)) or ccu_owners_reclaimed)
+                ):
+                    reclaim_ccu_terminal_lane()
                 state = _mailbox_load_i32(state_addr)
                 if state == _SHUTDOWN or _mailbox_load_i32(shutdown_addr) == _SHUTDOWN_REQUESTED:
                     return
@@ -4518,7 +4666,11 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                             break
 
                 new_runs: list[_StagedRun] = []
-                invalid_header: str | None = None
+                if pending_frame_runs:
+                    new_runs.extend(pending_frame_runs)
+                    pending_frame_runs.clear()
+                invalid_header: str | None = pending_invalid_header
+                pending_invalid_header = None
                 for frame_index in range(MAILBOX_REQUEST_FRAMES):
                     frame_state = _mailbox_load_i32(frame_addrs[frame_index] + _OFF_STATE)
                     if frame_state in (_TASK_READY, _PREPARE_READY, _ACTIVATE):
@@ -4568,21 +4720,51 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                             staged.launched_published = True
                             continue
                         if staged.observation_requested:
-                            run_complete = bool(staged.chip_run._progress_observation())
+                            if staged.verdict_probe is not None:
+                                if not staged.verdict_probe.done():
+                                    continue
+                                staged.verdict_probe.result()
+                                staged.verdict_probe = None
+                            progress_observation = getattr(
+                                staged.chip_run,
+                                "_progress_observation_nonblocking",
+                                staged.chip_run._progress_observation,
+                            )
+                            run_complete = bool(progress_observation())
+                            if not run_complete and getattr(staged.chip_run, "_verdict_probe_pending", False):
+                                staged.verdict_probe = probe_workers.submit(staged.chip_run._probe_stopped_verdict)
+                                continue
                         else:
-                            run_complete = bool(staged.chip_run.done())
+                            poll_done = getattr(staged.chip_run, "_done_nonblocking", staged.chip_run.done)
+                            run_complete = bool(poll_done())
                         if not run_complete and staged.chip_run.launched and not staged.launched_published:
                             _mailbox_store_i32(staged.entry_addr + _OFF_ENTRY_STATE, _TASK_LAUNCHED)
                             staged.launched_published = True
                         if not run_complete:
                             continue
 
+                        if getattr(staged.chip_run, "_error_finish_deferred", False):
+                            try:
+                                staged.chip_run._raise_if_failed()
+                            except Exception as error:  # noqa: BLE001
+                                shutdown_message = _format_exc(f"chip_process dev={device_id}: chip run", error)
+                            if not getattr(staged.chip_run, "_generic_observation_error", False):
+                                publish_early_deferred_failure(staged, shutdown_message)
+                            stop_progress = True
+                            break
+
                         if not staged.chip_run._execution_ended:
                             # done() also includes cached terminal failures. Deliver
                             # those directly; a failed rollback is not physical END.
-                            code, msg = publish_completed_run(staged)
+                            with service_live_frames():
+                                code, msg = publish_completed_run(staged)
                             if code != 0 and (staged.chip_run.lane_poisoned or staged.ccu_started):
                                 shutdown_message = msg
+                                stop_progress = True
+                                break
+                            if pending_invalid_header is not None:
+                                shutdown_message = pending_invalid_header
+                                pending_invalid_header = None
                                 stop_progress = True
                                 break
                             continue
@@ -4590,7 +4772,8 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                             try:
                                 finish_ccu_run(staged)
                             except Exception as error:  # noqa: BLE001
-                                _, shutdown_message = publish_completed_run(staged, error)
+                                shutdown_message = _format_exc(f"chip_process dev={device_id}: CCU run finish", error)
+                                publish_early_deferred_failure(staged, shutdown_message)
                                 stop_progress = True
                                 break
                             # Physical retirement returns execution credit only. The entry,
@@ -4659,9 +4842,33 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                     try:
                         if _read_run_entry_identity(staged.entry_buf) != staged.identity:
                             raise RuntimeError("stale observation request identity")
-                        code, msg = publish_completed_run(staged)
+                        observe_ended_error = getattr(staged.chip_run, "_observe_ended_error", None)
+                        ended_failed = False
+                        if observe_ended_error is not None:
+                            with service_live_frames():
+                                ended_failed = bool(observe_ended_error())
+                        if ended_failed:
+                            try:
+                                staged.chip_run._raise_if_failed()
+                            except Exception as error:  # noqa: BLE001
+                                shutdown_message = _format_exc(f"chip_process dev={device_id}: chip run", error)
+                            publish_early_deferred_failure(staged, shutdown_message)
+                            stop_progress = True
+                            break
+                        if pending_invalid_header is not None:
+                            shutdown_message = pending_invalid_header
+                            pending_invalid_header = None
+                            stop_progress = True
+                            break
+                        with service_live_frames():
+                            code, msg = publish_completed_run(staged)
                         if code != 0 and (staged.chip_run.lane_poisoned or staged.ccu_started):
                             shutdown_message = msg
+                            stop_progress = True
+                            break
+                        if pending_invalid_header is not None:
+                            shutdown_message = pending_invalid_header
+                            pending_invalid_header = None
                             stop_progress = True
                             break
                     except Exception as e:  # noqa: BLE001
@@ -4674,9 +4881,19 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                 if liveness_countdown <= 0:
                     liveness_countdown = _PARENT_LIVENESS_POLL_INTERVAL
                     if os.getppid() != parent_pid:
+                        parent_exited = True
                         shutdown_message = f"chip_process dev={device_id}: parent exited"
                         break
         finally:
+            # Running probes hold native operation leases. Lane teardown drains those
+            # leases; an unstarted probe has no work to do once admission stops.
+            probe_workers.shutdown(wait=False, cancel_futures=True)
+            if pending_frame_runs:
+                for orphaned in pending_frame_runs:
+                    existing = staged_runs.get(orphaned.index)
+                    if existing is None or existing.entry_generation != orphaned.entry_generation:
+                        fail_run(orphaned, shutdown_message)
+                pending_frame_runs.clear()
             if ccu_terminal_requested or any(staged.ccu_binding is not None for staged in staged_runs.values()):
                 ccu_terminal_requested = True
                 # A local CCU failure can arrive before the parent checks producer completion.
@@ -4696,26 +4913,92 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                         _write_entry_error(entry_buf, 1, shutdown_message)
                         _mailbox_store_i32(entry_state_addr, _TASK_FAILED)
                 serve_terminal_host_cleanup()
-                reclaim_stopped_ccu_owners()
+                if not ccu_lane_reclaimed and not ccu_proactive_reclaim_attempted:
+                    reclaim_ccu_terminal_lane()
+            reject_stop: threading.Event | None = None
+            reject_thread: threading.Thread | None = None
             try:
-                cw._stop_chip_run_lane_admission()  # noqa: SLF001 -- terminal child teardown
-                cw._close_chip_run_lane()
-            except Exception as e:  # noqa: BLE001
-                shutdown_message += "; " + _format_exc("chip run lane close", e)
-            for staged in list(staged_runs.values()):
-                # Progressing one run can retire another before its entry is visited.
-                # Launched runs retain their own outcome after the lane is drained;
-                # unlaunched runs may only have been abandoned by close.
-                try:
+                if not ccu_terminal_requested:
+                    with protected_lock:
+                        protected_entries.update(
+                            (staged.index, staged.entry_generation) for staged in staged_runs.values()
+                        )
+                    reject_terminal_frames()
+                    if not parent_exited:
+                        reject_stop = threading.Event()
+
+                        def drain_terminal_frames() -> None:
+                            while not reject_stop.is_set() and os.getppid() == parent_pid:
+                                reject_terminal_frames()
+                                reject_stop.wait(_STARTUP_POLL_INTERVAL_S)
+
+                        reject_thread = threading.Thread(target=drain_terminal_frames, daemon=True)
+                        reject_thread.start()
+                    try:
+                        cw._stop_chip_run_lane_admission()  # noqa: SLF001 -- terminal child teardown
+                        for staged in list(staged_runs.values()):
+                            if not staged.chip_run.launched:
+                                try:
+                                    staged.chip_run.abandon()
+                                except Exception as abandon_err:  # noqa: BLE001
+                                    shutdown_message += "; " + _format_exc("chip run abandonment", abandon_err)
+                                discard_unlaunched_ccu(staged)
+                                if import_registry.host_mappings is not None and not getattr(
+                                    staged.chip_run, "_owner_recovery_required", False
+                                ):
+                                    import_registry.host_mappings.release(staged.identity)
+                                fail_run(staged, shutdown_message)
+                                with protected_lock:
+                                    protected_entries.discard((staged.index, staged.entry_generation))
+                                staged_runs.pop(staged.index, None)
+                        if published_deferred_runs:
+                            deferred_parent_run_ids = {s.identity[1] for s in published_deferred_runs}
+                            for staged in list(staged_runs.values()):
+                                if staged.identity[1] in deferred_parent_run_ids:
+                                    publish_early_deferred_failure(staged, shutdown_message)
+                                    with protected_lock:
+                                        protected_entries.discard((staged.index, staged.entry_generation))
+                        cw._close_chip_run_lane()  # noqa: SLF001 -- terminal child teardown
+                    except Exception as e:  # noqa: BLE001
+                        shutdown_message += "; " + _format_exc("chip run lane close", e)
+                for staged in published_deferred_runs:
                     if not staged.ccu_started:
                         discard_unlaunched_ccu(staged)
-                    if staged.chip_run.launched and staged.chip_run.done():
-                        publish_completed_run(staged)
+                    if (
+                        import_registry.host_mappings is not None
+                        and (not staged.ccu_started or ccu_lane_reclaimed)
+                        and not getattr(staged.chip_run, "_owner_recovery_required", False)
+                    ):
+                        import_registry.host_mappings.release(staged.identity)
+                if not ccu_terminal_requested or ccu_lane_reclaimed:
+                    published_deferred_runs.clear()
+                    _mailbox_store_i32(deferred_close_addr, 0)
+                for staged in list(staged_runs.values()):
+                    # Progressing one run can retire another before its entry is visited.
+                    # Launched runs retain their own outcome after the lane is drained;
+                    # unlaunched runs may only have been abandoned by close.
+                    try:
+                        if not staged.ccu_started:
+                            discard_unlaunched_ccu(staged)
+                        if staged.chip_run.launched and staged.chip_run.done():
+                            publish_completed_run(staged)
+                            with protected_lock:
+                                protected_entries.discard((staged.index, staged.entry_generation))
+                            continue
+                    except Exception as e:  # noqa: BLE001
+                        fail_run(staged, _format_exc(f"chip_process dev={device_id}: chip run completion", e))
+                        with protected_lock:
+                            protected_entries.discard((staged.index, staged.entry_generation))
+                        staged_runs.pop(staged.index, None)
                         continue
-                except Exception as e:  # noqa: BLE001
-                    fail_run(staged, _format_exc(f"chip_process dev={device_id}: chip run completion", e))
-                    continue
-                fail_run(staged, shutdown_message)
+                    fail_run(staged, shutdown_message)
+                    with protected_lock:
+                        protected_entries.discard((staged.index, staged.entry_generation))
+                    staged_runs.pop(staged.index, None)
+            finally:
+                if reject_stop is not None and reject_thread is not None:
+                    reject_stop.set()
+                    reject_thread.join()
             if isinstance(import_registry.host_mappings, ChildHostMappings):
                 # Keep frame handback ahead of terminal publication when the
                 # endpoint remains alive to serve coordinated Host cleanup.
@@ -4738,7 +5021,8 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                 frame_buf.release()
 
     try:
-        run_staged_frame_loop()
+        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="run-verdict") as probe_workers:
+            run_staged_frame_loop(probe_workers)
     finally:
         _teardown_chip_process_resources(import_registry, cw, global_domain_store, provider_region_store)
 
@@ -5320,6 +5604,10 @@ class CleanupJournal:
             return
         self.add(kind, identity, cleanup_fn)
 
+    def discard(self, kind: str, identity: str) -> None:
+        key = (kind, identity)
+        self._entries = [entry for entry in self._entries if (entry[0], entry[1]) != key]
+
     def extend(self, entries):
         self._entries.extend(entries)
 
@@ -5336,20 +5624,32 @@ class CleanupJournal:
 
     def drive(self, only: set[tuple[str, str]] | None = None):
         errors = []
-        remaining = []
-        for kind, identity, cleanup_fn in self._entries:
+        terminal_errors = []
+        deferred_errors = []
+        succeeded = []
+        for entry in list(self._entries):
+            kind, identity, cleanup_fn = entry
             if only is not None and (kind, identity) not in only:
-                remaining.append((kind, identity, cleanup_fn))
                 continue
             try:
                 cleanup_fn()
+            except CommTeardownDeferred as exc:
+                errors.append(exc)
+                deferred_errors.append(exc)
             except BaseException as exc:  # noqa: BLE001
                 errors.append(exc)
-                remaining.append((kind, identity, cleanup_fn))
-        self._entries = remaining
+                terminal_errors.append(exc)
+            else:
+                succeeded.append(entry)
+        if succeeded:
+            self._entries = [entry for entry in self._entries if not any(entry is done for done in succeeded)]
         if errors:
             self._errors.extend(errors)
-        return errors[0] if errors else None
+        if terminal_errors:
+            return terminal_errors[0]
+        if deferred_errors:
+            return deferred_errors[0]
+        return None
 
     def has_kind(self, kind: str) -> bool:
         return any(entry_kind == kind for entry_kind, _identity, _cleanup in self._entries)
@@ -5475,6 +5775,7 @@ class _RunResources:
     ccu_bindings: dict[tuple[int, bytes], bytes] = field(default_factory=dict)
     pending_release_domains: list[CommDomainHandle] = field(default_factory=list)
     retained_domain_uses: dict[int, CommDomainHandle] = field(default_factory=dict)
+    sweep_attempted_domain_ids: set[int] = field(default_factory=set)
     domains_fenced: bool = False
     live_global_domains: dict[str, GlobalCommDomainHandle] = field(default_factory=dict)
     pending_release_global_domains: list[GlobalCommDomainHandle] = field(default_factory=list)
@@ -5525,6 +5826,7 @@ class _RunFinalizationCursor:
     steps: tuple[tuple[str, Any], ...]
     next_step: int = 0
     cleanup_error: BaseException | None = None
+    deferred_error: CommTeardownDeferred | None = None
     boundary_error: BaseException | None = None
     incomplete: bool = False
 
@@ -5533,6 +5835,10 @@ class _RunFinalizationCursor:
         return self.next_step == len(self.steps)
 
     def _remember_cleanup_error(self, exc: BaseException) -> None:
+        if isinstance(exc, CommTeardownDeferred):
+            if self.deferred_error is None:
+                self.deferred_error = exc
+            return
         if self.cleanup_error is None:
             self.cleanup_error = exc
 
@@ -5632,6 +5938,7 @@ class RunHandle:
         self._error: BaseException | None = None
         self._finalization_error: BaseException | None = None
         self._finalization_abandoned = False
+        self._retained_l2_cleanup: tuple[int, Any] | None = None
         # Set only after this run's fence-owned cleanup has actually run. The
         # native fence firing is not the same event: it says the device is
         # drained, not that the CommDomain / L3-L2 / remote-slot teardown that
@@ -5655,6 +5962,7 @@ class RunHandle:
         handle._error = None
         handle._finalization_error = None
         handle._finalization_abandoned = False
+        handle._retained_l2_cleanup = None
         # Nothing was ever admitted, so there is no cleanup owing.
         handle._cleanup_published = True
         return handle
@@ -5752,7 +6060,7 @@ class RunHandle:
                     if not self._terminal:
                         self._error = effective_error
                         self._run_id = None
-                        if not self._finalization_abandoned:
+                        if not self._finalization_abandoned and self._retained_l2_cleanup is None:
                             self._keepalive = None
                         self._launch_accepted = True
                         self._terminal = True
@@ -5806,7 +6114,15 @@ class RunHandle:
             return self._recover_and_publish_terminal(error)
 
     def wait(self, timeout: float | None = None) -> None:  # noqa: PLR0912 -- one owner spans fence through publication
-        """Wait for completion, raising ``TimeoutError`` or the run's error."""
+        """Wait for completion, raising ``TimeoutError`` or the run's error.
+
+        For a direct L2 run, ``NativeRunWaitIncomplete`` is a ``TimeoutError``
+        that can occur when device execution has stopped and URMA completion
+        is still pending. The handle stays usable, and the run keeps its
+        argument references, Buffer uses, and communication domain. Call
+        ``wait()`` again on the same handle. A terminal execution error is
+        raised as the run's error.
+        """
         # One owner spans the native fence through finalization. An interruption
         # before finalization clears that election; one after finalization starts
         # never re-enters cleanup and conservatively abandons any unpublished
@@ -5814,12 +6130,16 @@ class RunHandle:
         # bounded re-checks when notification itself is interrupted.
         deadline = self._deadline(timeout)
         elected = False
+        election: object = False
+        joined_active = False
         finalization_started = False
         final_error: BaseException | None = None
         native_error: BaseException | None = None
         try:
+            retained: tuple[int, Any] | None = None
             with self._cv:
-                while not self._terminal and self._wait_in_progress:
+                while self._wait_in_progress:
+                    joined_active = True
                     remaining = None if deadline is None else deadline - _monotonic()
                     if remaining is not None and remaining <= 0:
                         raise TimeoutError("RunHandle.wait() timed out")
@@ -5828,13 +6148,31 @@ class RunHandle:
                     )
                     self._cv.wait(timeout=recheck)
                 if self._terminal:
-                    error = self._error
-                    if error is not None:
-                        raise error
-                    return
-                run_id = self._run_id
-                elected = True
-                self._wait_in_progress = True
+                    retained = None if joined_active else self._retained_l2_cleanup
+                    if retained is None:
+                        error = self._error
+                        if error is not None:
+                            raise error
+                        return
+                    run_id = None
+                    elected = True
+                    election = object()
+                    self._wait_in_progress = election
+                else:
+                    run_id = self._run_id
+                    elected = True
+                    election = object()
+                    self._wait_in_progress = election
+
+            if run_id is None:
+                assert retained is not None
+                remaining = None if deadline is None else max(0.0, deadline - _monotonic())
+                self._worker._retry_retained_l2_cleanup(self, retained, remaining)
+                self._clear_wait_owner(election)
+                error = self._error
+                if error is not None:
+                    raise error
+                return
 
             boundary_hook = getattr(self, "_wait_boundary_hook", None)
             if boundary_hook is not None:
@@ -5844,9 +6182,12 @@ class RunHandle:
             remaining = None if deadline is None else max(0.0, deadline - _monotonic())
             try:
                 completed = self._worker._wait_run_handle(run_id, remaining)
+            except NativeRunWaitIncomplete as exc:
+                # Expose the live handle so callers of Worker.run() can retry wait().
+                exc.handle = self
+                raise
             except ExecutionContextRefused:
-                # No native completion verdict exists; the elected waiter
-                # unwinds without retiring the run or its argument references.
+                # The next waiter can use the same run and its argument references.
                 raise
             except Exception as exc:  # native run failures are terminal
                 completed = True
@@ -5885,7 +6226,7 @@ class RunHandle:
             if not elected:
                 raise
             if not finalization_started:
-                self._clear_wait_owner()
+                self._clear_wait_owner(election)
                 raise
 
             preferred_error = native_error
@@ -11646,8 +11987,6 @@ class Worker:
                 raise ValueError("A5 Host-source MTE requires tensormap_and_ringbuffer or host_build_graph")
             if any(engine != "urma" for engine in config.workspace_engines):
                 raise ValueError("Host-source domains support only the URMA workspace")
-            if config.workspace_engines and runtime != "tensormap_and_ringbuffer":
-                raise ValueError("Host-source URMA requires the A5 tensormap_and_ringbuffer runtime")
         if config.workspace_engines:
             if self.level != 3:
                 raise ValueError("workspace_engines selection is supported only on L3 domains")
@@ -11666,8 +12005,11 @@ class Worker:
                 if platform == "a5" and (rdma.qp_num != 1 or rdma.base_port is not None or rdma.roce_ips):
                     raise ValueError("non-default RdmaConfig is supported only by A3 IN_DIE domains")
             if "urma" in config.workspace_engines:
-                if self._config.get("runtime") != "tensormap_and_ringbuffer":
-                    raise ValueError("URMA domain workspaces require the A5 tensormap_and_ringbuffer runtime")
+                runtime = self._config.get("runtime")
+                if runtime not in ("tensormap_and_ringbuffer", "host_build_graph"):
+                    raise ValueError(
+                        "URMA domain workspaces require the A5 tensormap_and_ringbuffer or host_build_graph runtime"
+                    )
                 if config.memory_source == AddressSpace.HOST and config.members != tuple(range(len(config.members))):
                     raise ValueError("Host-source URMA requires ranks in dense prefix order")
         return config
@@ -12492,6 +12834,9 @@ class Worker:
         # Its retained-use record keeps the handle reachable after name removal.
         try:
             self._free_domain_after_fence(handle)
+        except CommTeardownDeferred:
+            self._defer_retryable_domain_release(handle)
+            raise
         except BaseException:
             self._defer_domain_retirement(handle)
             raise
@@ -12516,10 +12861,20 @@ class Worker:
             resources.live_global_domains.clear()
             resources.live_domains.clear()
 
+        straggler_ids = {id(handle) for handle in stragglers}
+
         def retire_use(handle: CommDomainHandle) -> None:
             try:
-                if handle.released:
+                if (
+                    handle.released
+                    and id(handle) not in straggler_ids
+                    and id(handle) not in resources.sweep_attempted_domain_ids
+                ):
                     self._free_domain_after_fence(handle)
+            except CommTeardownDeferred:
+                resources.sweep_attempted_domain_ids.add(id(handle))
+                self._defer_retryable_domain_release(handle)
+                raise
             except BaseException:
                 self._defer_domain_retirement(handle)
                 raise
@@ -12528,12 +12883,12 @@ class Worker:
                     handle._run_uses.pop(id(resources), None)
                 resources.retained_domain_uses.pop(handle.allocation_id, None)
 
-        _raise_first(
+        _raise_cleanup_first(
             lambda drain: drain(),
             (
                 lambda: self._drain_pending_domain_snapshot(resources, stragglers),
                 lambda: self._drain_pending_global_domain_snapshot(resources, global_stragglers),
-                lambda: _raise_first(retire_use, list(resources.retained_domain_uses.values())),
+                lambda: _raise_cleanup_first(retire_use, list(resources.retained_domain_uses.values())),
             ),
         )
 
@@ -12544,6 +12899,15 @@ class Worker:
             try:
                 if self._free_domain_after_fence(handle) is False:
                     return
+            except CommTeardownDeferred:
+                resources.sweep_attempted_domain_ids.add(id(handle))
+                self._defer_retryable_domain_release(handle)
+                with resources.domain_lock:
+                    for index, candidate in enumerate(resources.pending_release_domains):
+                        if candidate is handle:
+                            del resources.pending_release_domains[index]
+                            break
+                raise
             except BaseException:
                 self._defer_domain_retirement(handle)
                 raise
@@ -12556,7 +12920,7 @@ class Worker:
                         del resources.pending_release_domains[index]
                         break
 
-        _raise_first(_release, pending)
+        _raise_cleanup_first(_release, pending)
 
     def _drain_pending_global_domain_snapshot(
         self,
@@ -12567,7 +12931,17 @@ class Worker:
 
         def _release(handle: GlobalCommDomainHandle) -> None:
             try:
-                self._free_global_domain_after_fence(handle)
+                if self._free_global_domain_after_fence(handle) is False:
+                    return
+            except CommTeardownDeferred:
+                resources.sweep_attempted_domain_ids.add(id(handle))
+                self._defer_retryable_domain_release(handle)
+                with resources.domain_lock:
+                    for index, candidate in enumerate(resources.pending_release_global_domains):
+                        if candidate is handle:
+                            del resources.pending_release_global_domains[index]
+                            break
+                raise
             except BaseException:
                 self._defer_domain_retirement(handle)
                 raise
@@ -12577,7 +12951,24 @@ class Worker:
                         del resources.pending_release_global_domains[index]
                         break
 
-        _raise_first(_release, pending)
+        _raise_cleanup_first(_release, pending)
+
+    def _defer_retryable_domain_release(self, handle: CommDomainHandle) -> None:
+        handle._mark_release_deferred()
+        local = not handle._global
+        allocation_id = handle.allocation_id if local else handle.domain_id
+
+        def retry() -> None:
+            if handle.freed:
+                return
+            freed = self._free_domain_after_fence(handle) if local else self._free_global_domain_after_fence(handle)
+            if freed or handle.freed:
+                table = self._live_domains if local else self._live_global_domains
+                if table.get(handle.name) is handle:
+                    table.pop(handle.name)
+
+        with self._hierarchical_start_cv:
+            self._cleanup_journal.add_once("domain-deferred", f"{local}:{allocation_id}", retry)
 
     def _defer_domain_retirement(self, handle: CommDomainHandle) -> None:
         local = not handle._global
@@ -12591,6 +12982,7 @@ class Worker:
                 raise RuntimeError(f"domain {handle.name!r}: window reclamation is unconfirmed")
 
         with self._hierarchical_start_cv:
+            self._cleanup_journal.discard("domain-deferred", f"{local}:{allocation_id}")
             self._cleanup_journal.add_once("domain-retirement", f"{local}:{allocation_id}", retire)
             if self._ordered_cleanup_error is None and (
                 allocation_id not in results or results[allocation_id] is not None
@@ -12632,6 +13024,74 @@ class Worker:
         # locks, so it cannot run while holding the per-domain use lock.
         return self._free_domain_without_active_uses(handle)
 
+    def _await_deferred_chip_closes(self, deadline: float | None = None) -> None:
+        if self.level != 3 or not self._chip_shms:
+            return
+        wait_deadline = _monotonic() + self._py_control_timeout_s
+        if deadline is not None:
+            wait_deadline = min(wait_deadline, deadline)
+        while _monotonic() < wait_deadline:
+            active = False
+            for shm in self._chip_shms:
+                if shm is not None and shm.buf is not None:
+                    if _mailbox_load_i32(_buffer_field_addr(shm.buf, _OFF_DEFERRED_CLOSE_ACTIVE)) > 0:
+                        active = True
+                        break
+            if not active:
+                return
+            _sleep(_STARTUP_POLL_INTERVAL_S)
+
+    def _domain_chip_deferred_close_state(self, handle: Any) -> int:
+        if not self._chip_shms:
+            return 0
+        if not getattr(handle, "_global", False):
+            chip_indices = tuple(int(idx) for idx in getattr(handle, "workers", ()))
+        elif self.level == 3:
+            chip_indices = tuple(int(member.local_worker_id) for member in getattr(handle, "members", ()))
+        else:
+            return 0
+        non_ccu_closing = False
+        ccu_pending = False
+        for chip_idx in chip_indices:
+            if 0 <= chip_idx < len(self._chip_shms):
+                shm = self._chip_shms[chip_idx]
+                if shm is not None and shm.buf is not None:
+                    state = _mailbox_load_i32(_buffer_field_addr(shm.buf, _OFF_DEFERRED_CLOSE_ACTIVE))
+                    if state < 0:
+                        return _DEFERRED_CLOSE_FAILED
+                    if state == _DEFERRED_CLOSE_NON_CCU_CLOSING:
+                        non_ccu_closing = True
+                    elif state > 0:
+                        ccu_pending = True
+        if non_ccu_closing:
+            return _DEFERRED_CLOSE_NON_CCU_CLOSING
+        if ccu_pending:
+            return _DEFERRED_CLOSE_CCU_PENDING
+        return 0
+
+    def _check_domain_chip_deferred_close(self, handle: Any, *, drop_local_allocs: bool = False) -> None:
+        deferred_state = self._domain_chip_deferred_close_state(handle)
+        if deferred_state == _DEFERRED_CLOSE_CCU_PENDING:
+            raise CommTeardownDeferred(
+                f"domain {handle.name!r}: release deferred while chip endpoint drains failed run"
+            )
+        if deferred_state == _DEFERRED_CLOSE_FAILED:
+            if drop_local_allocs:
+                self._drop_domain_allocs(handle.allocation_id)
+            raise RuntimeError(
+                f"domain {handle.name!r}: chip endpoint failed terminal reclamation; refusing collective release"
+            )
+        if deferred_state == _DEFERRED_CLOSE_NON_CCU_CLOSING:
+            members = (
+                getattr(handle, "members", ()) if getattr(handle, "_global", False) else getattr(handle, "workers", ())
+            )
+            if len(members) > 1:
+                if drop_local_allocs:
+                    self._drop_domain_allocs(handle.allocation_id)
+                raise RuntimeError(
+                    f"domain {handle.name!r}: chip endpoint failed terminal reclamation; refusing collective release"
+                )
+
     def _free_domain_without_active_uses(self, handle: CommDomainHandle) -> bool:
         if handle.freed:
             return True
@@ -12643,10 +13103,14 @@ class Worker:
                 raise RuntimeError(f"domain {handle.name!r}: window reclamation is unconfirmed")
             release = self._release_domain_now if local else self._release_global_domain_now
             release(handle)
+        except CommTeardownDeferred:
+            raise
         except BaseException:
             self._defer_domain_retirement(handle)
             raise
         handle._freed = True  # noqa: SLF001 -- runtime owns this transition
+        with self._hierarchical_start_cv:
+            self._cleanup_journal.discard("domain-deferred", f"{local}:{key}")
         return True
 
     def _execute_pending_domain_releases(self, resources: _RunResources) -> None:
@@ -12703,6 +13167,9 @@ class Worker:
                 self._domain_free_results[handle.allocation_id] = unpublished_outcome
                 try:
                     self._release_domain_claimed(handle)
+                except CommTeardownDeferred:
+                    self._domain_free_results.pop(handle.allocation_id, None)
+                    raise
                 except BaseException as exc:
                     self._domain_free_results[handle.allocation_id] = exc
                     raise
@@ -12724,6 +13191,7 @@ class Worker:
 
     def _release_domain_claimed(self, handle: CommDomainHandle) -> None:
         """Drive CTRL_RELEASE_DOMAIN. Caller holds this allocation's claim."""
+        self._check_domain_chip_deferred_close(handle, drop_local_allocs=True)
         workers = handle.workers
         # Release payload is just the fixed header — no rank_ids tail; the
         # backend looked them up from its own per-allocation record at
@@ -12816,11 +13284,29 @@ class Worker:
             try:
                 _start_and_join_threads(workers, dispatch, name_prefix=f"{op}_domain_chip_")
                 if errors:
-                    first = next(iter(errors.items()))
+                    if (
+                        op == "release"
+                        and len(errors) == len(workers)
+                        and all(isinstance(err, CommTeardownDeferred) for err in errors.values())
+                    ):
+                        first_err = next(iter(errors.values()))
+                        raise CommTeardownDeferred(
+                            f"{op}_domain(allocation_id={allocation_id}) deferred across "
+                            f"{len(errors)}/{len(workers)} chips: {first_err}"
+                        )
+                    ordered = sorted(errors.items())
+                    terminal_errors = [
+                        (chip_idx, err) for chip_idx, err in ordered if not isinstance(err, CommTeardownDeferred)
+                    ]
+                    primary_chip, primary_err = terminal_errors[0] if terminal_errors else ordered[0]
+                    details = "; ".join(f"chip={chip_idx}: {err}" for chip_idx, err in ordered)
                     raise RuntimeError(
                         f"{op}_domain(allocation_id={allocation_id}) failed on "
-                        f"{len(errors)}/{len(workers)} chips; first error chip={first[0]}: {first[1]}"
-                    )
+                        f"{len(errors)}/{len(workers)} chips; primary error chip={primary_chip}: {primary_err} "
+                        f"[{details}]"
+                    ) from primary_err
+            except CommTeardownDeferred:
+                raise
             except BaseException as error:
                 # Publish the result before the next collective can pass admission.
                 with self._alloc_id_lock:
@@ -13686,12 +14172,20 @@ class Worker:
                 return
         try:
             self._free_global_domain_after_fence(handle)
+        except CommTeardownDeferred:
+            self._defer_retryable_domain_release(handle)
+            raise
         except BaseException:
             self._defer_domain_retirement(handle)
             raise
+        with resources.domain_lock:
+            if resources.live_global_domains.get(handle.name) is handle:
+                resources.live_global_domains.pop(handle.name)
+            if self._live_global_domains.get(handle.name) is handle:
+                self._live_global_domains.pop(handle.name)
 
-    def _free_global_domain_after_fence(self, handle: GlobalCommDomainHandle) -> None:
-        self._free_domain_after_fence(handle)
+    def _free_global_domain_after_fence(self, handle: GlobalCommDomainHandle) -> bool:
+        return self._free_domain_after_fence(handle)
 
     def _release_global_domain_now(self, handle: GlobalCommDomainHandle) -> None:
         with self._global_domain_free_mu:
@@ -13708,6 +14202,9 @@ class Worker:
                 )
                 try:
                     self._release_global_domain_claimed(handle)
+                except CommTeardownDeferred:
+                    self._global_domain_free_results.pop(handle.domain_id, None)
+                    raise
                 except BaseException as exc:
                     self._global_domain_free_results[handle.domain_id] = exc
                     raise
@@ -13724,6 +14221,7 @@ class Worker:
                 raise RuntimeError("Global CommDomain release did not publish an outcome")
 
     def _release_global_domain_claimed(self, handle: GlobalCommDomainHandle) -> None:
+        self._check_domain_chip_deferred_close(handle)
         involved_nodes = tuple(dict.fromkeys(member.node_worker_id for member in handle.members))
         self._reclaim_global_domain_nodes(
             GlobalDomainReleaseCommand(handle.domain_id, handle.generation),
@@ -13771,17 +14269,25 @@ class Worker:
         def _release(handle: GlobalCommDomainHandle) -> None:
             if handle.retain_after_run and not handle.released and not include_retained:
                 return
-            handle._released = True  # noqa: SLF001 -- runtime owns this transition
+            if not handle.released:
+                handle._released = True  # noqa: SLF001 -- runtime owns this transition
             try:
                 self._free_global_domain_after_fence(handle)
+            except CommTeardownDeferred:
+                if resources is not None:
+                    resources.sweep_attempted_domain_ids.add(id(handle))
+                self._defer_retryable_domain_release(handle)
+                raise
             except BaseException:
                 self._defer_domain_retirement(handle)
                 if resources is not None:
                     raise
+            if self._live_global_domains.get(handle.name) is handle:
+                self._live_global_domains.pop(handle.name)
             if live_domains.get(handle.name) is handle:
                 live_domains.pop(handle.name)
 
-        _raise_first(_release, list(live_domains.values())[::-1])
+        _raise_cleanup_first(_release, list(live_domains.values())[::-1])
 
     def _copy_to_global_domain(
         self, handle: GlobalCommDomainHandle, domain_rank: int, data: bytes, offset: int
@@ -13855,6 +14361,11 @@ class Worker:
                 handle._released = True  # noqa: SLF001 -- runtime owns the transition
             try:
                 self._free_domain_after_fence(handle)
+            except CommTeardownDeferred:
+                if resources is not None:
+                    resources.sweep_attempted_domain_ids.add(id(handle))
+                self._defer_retryable_domain_release(handle)
+                raise
             except BaseException:
                 self._defer_domain_retirement(handle)
                 if resources is not None:
@@ -13864,7 +14375,7 @@ class Worker:
             if live_domains.get(handle.name) is handle:
                 live_domains.pop(handle.name)
 
-        _raise_first(_release, list(live_domains.values())[::-1])
+        _raise_cleanup_first(_release, list(live_domains.values())[::-1])
 
     # ------------------------------------------------------------------
     # memory management — forward to C++ Orchestrator, which holds
@@ -16444,6 +16955,35 @@ class Worker:
         assert self._orch is not None
         self._orch._wait_run_accepted(run_id)
 
+    def _retry_retained_l2_cleanup(self, handle: RunHandle, retained: tuple[int, Any], timeout: float | None) -> None:
+        run_id, chip_run = retained
+        if self._chip_worker is None:
+            handle._retained_l2_cleanup = None
+            return
+        try:
+            chip_run.wait(-1.0 if timeout is None else max(0.0, timeout))
+        except ExecutionContextRefused:
+            raise
+        except Exception:  # noqa: BLE001 -- cached handle._error stays authoritative
+            pass
+        if not chip_run._owner_recovery_required:
+            handle._retained_l2_cleanup = None
+            with self._registry_lock:
+                self._chip_run_touched_identities.pop(run_id, None)
+                self._chip_run_callable_ids.pop(run_id, None)
+            self._release_source_uses(run_id)
+            if isinstance(handle, PreparedSubmission):
+                self._retire_native_submission(handle)
+            with self._hierarchical_start_cv:
+                while handle in self._abandoned_run_handles:
+                    self._abandoned_run_handles.remove(handle)
+                handle._finalization_abandoned = False
+                handle._keepalive = None
+                if not self._abandoned_run_handles and self._ordered_cleanup_error is handle._finalization_error:
+                    self._ordered_cleanup_error = None
+        elif not getattr(chip_run, "_retryable_cleanup_retained", False):
+            handle._retained_l2_cleanup = None
+
     def _finalize_run_handle(
         self,
         handle: RunHandle,
@@ -16501,6 +17041,8 @@ class Worker:
                 if prepared:
                     self._retire_native_submission(handle)
             else:
+                if getattr(chip_run, "_retryable_cleanup_retained", False):
+                    handle._retained_l2_cleanup = (run_id, chip_run)
                 self._source_context_failed = True
             handle._cache_finalization_error(native_error)
             recovery_required = not safe and (prepared or chip_run.lane_poisoned)
@@ -16597,6 +17139,7 @@ class Worker:
                 cursor.incomplete = True
 
         cleanup_error = None if cursor is None else cursor.cleanup_error
+        deferred_error = None if cursor is None else cursor.deferred_error
         boundary_error = outer_error if cursor is None else cursor.boundary_error
         incomplete = cursor is None or cursor.incomplete or not cursor.exhausted
         abandonment_error: RuntimeError | None = None
@@ -16605,7 +17148,9 @@ class Worker:
                 "RunHandle finalization stopped at an ambiguous cleanup boundary; the run is retained until "
                 "whole-tree teardown and no further work is admitted"
             )
-            abandonment_error.__cause__ = boundary_error if boundary_error is not None else cleanup_error
+            abandonment_error.__cause__ = (
+                boundary_error if boundary_error is not None else (cleanup_error or deferred_error)
+            )
 
         # Poison/cleanup publication precedes accepted-set removal under the
         # same lifecycle lock. A successor therefore sees either the accepted
@@ -16619,8 +17164,10 @@ class Worker:
                     result = cleanup_error
                 elif boundary_error is not None:
                     result = boundary_error
-                else:
+                elif abandonment_error is not None:
                     result = abandonment_error
+                else:
+                    result = deferred_error
                 handle._cache_finalization_error(result)
                 with self._hierarchical_start_cv:
                     if incomplete:
@@ -17550,6 +18097,7 @@ class Worker:
                 raise control_error
 
         self._finish_ccu_terminal_cleanup()
+        self._await_deferred_chip_closes(deadline=deadline)
 
         if self.level == 2:
             close_drained_chip_runs = self._close_completion is not None and self._close_completion.draining_chip_runs
@@ -17646,6 +18194,12 @@ class Worker:
         # Register the whole pre-transport ownership set before driving it. The
         # journal attempts every independent action and removes only successful
         # entries. Any survivor fences the transport teardown below.
+        deferred_domain_err = self._cleanup_journal.drive_kinds({"domain-deferred"})
+        if deferred_domain_err is not None:
+            errors.append(deferred_domain_err)
+            if not startup_abort:
+                raise deferred_domain_err
+
         pre_transport_keys: set[tuple[str, str]] = set()
         for kind, identity, cleanup in (
             ("region", "all region instances", self._sweep_region_instances),

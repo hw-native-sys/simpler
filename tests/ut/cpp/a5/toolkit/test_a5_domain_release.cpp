@@ -11,11 +11,43 @@
 
 #include <gtest/gtest.h>
 
+#include <atomic>
+#include <chrono>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <memory>
+#include <new>
 #include <string>
+#include <system_error>
+#include <thread>
 #include <vector>
+
+#if defined(__SANITIZE_ADDRESS__)
+#define SIMPLER_TEST_HAS_ASAN 1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer)
+#define SIMPLER_TEST_HAS_ASAN 1
+#endif
+#endif
+
+#if !defined(SIMPLER_TEST_HAS_ASAN)
+namespace {
+thread_local bool g_fail_next_scan_alloc = false;
+}  // namespace
+
+void *operator new(std::size_t bytes) {
+    if (g_fail_next_scan_alloc) throw std::bad_alloc();
+    if (void *ptr = std::malloc(bytes == 0 ? 1 : bytes)) return ptr;
+    throw std::bad_alloc();
+}
+void *operator new[](std::size_t bytes) { return ::operator new(bytes); }
+void operator delete(void *ptr) noexcept { std::free(ptr); }
+void operator delete(void *ptr, std::size_t) noexcept { std::free(ptr); }
+void operator delete[](void *ptr) noexcept { std::free(ptr); }
+void operator delete[](void *ptr, std::size_t) noexcept { std::free(ptr); }
+#endif
 
 #include "a5/platform/onboard/host/comm_hccl.cpp"
 
@@ -48,6 +80,7 @@ aclError injected(int operation) {
 }
 }  // namespace
 
+extern "C" aclError aclrtSetCurrentContext(aclrtContext) { return ACL_SUCCESS; }
 extern "C" aclError aclrtUnmapMem(void *) { return injected(1); }
 extern "C" aclError aclrtReleaseMemAddress(void *) { return injected(2); }
 extern "C" aclError aclrtFreePhysical(aclrtDrvMemHandle) { return injected(3); }
@@ -174,4 +207,380 @@ TEST(A5DomainReleaseHelper, LocalAclAllocationPropagatesFreeStatus) {
         EXPECT_EQ(allocation.local_buf, failure > 0 ? &buffer : nullptr);
         EXPECT_EQ(allocation.own_handle, nullptr);
     }
+}
+
+namespace {
+class TwoRankRelease {
+public:
+    TwoRankRelease(
+        const char *name, uint64_t run_token, uint64_t allocation_id, std::chrono::milliseconds vote_timeout
+    ) :
+        directory_(std::filesystem::temp_directory_path() / name),
+        run_token_(run_token),
+        allocation_id_(allocation_id),
+        vote_timeout_(vote_timeout) {
+        std::filesystem::remove_all(directory_);
+        std::filesystem::create_directories(directory_);
+    }
+
+    std::unique_ptr<CommHandle_> make_handle(int rank) const {
+        auto handle = std::make_unique<CommHandle_>();
+        handle->rank = rank;
+        handle->nranks = 2;
+        handle->rootinfo_path = (directory_ / "root.bin").string();
+        handle->run_token = run_token_;
+        handle->teardown_vote_timeout_for_test = vote_timeout_;
+        auto allocation = std::make_shared<DomainAllocation>();
+        allocation->rank = rank;
+        allocation->nranks = 2;
+        allocation->initialized = true;
+        handle->domain_allocations.emplace(allocation_id_, std::move(allocation));
+        return handle;
+    }
+
+    void remove_markers() const { std::filesystem::remove_all(directory_); }
+
+private:
+    std::filesystem::path directory_;
+    uint64_t run_token_;
+    uint64_t allocation_id_;
+    std::chrono::milliseconds vote_timeout_;
+};
+
+template <typename CheckFn>
+UrmaRunLease make_test_urma_lease(
+    std::shared_ptr<HbgStoppedQueueScan> scan, const std::shared_ptr<DomainAllocation> &owner_alloc,
+    const std::shared_ptr<std::atomic<int>> &released, CheckFn check_fn
+) {
+    UrmaRunLease lease;
+    lease.stopped_scan = std::move(scan);
+    lease.domains.push_back(
+        UrmaDomainLease{
+            UrmaRunBinding{},
+            owner_alloc,
+            std::shared_ptr<void>(
+                owner_alloc.get(),
+                [released](void *) {
+                    released->fetch_add(1);
+                }
+            ),
+            check_fn,
+        }
+    );
+    return lease;
+}
+
+template <typename Fn0, typename Fn1>
+std::pair<int, int> run_two_rank(Fn0 &&fn0, Fn1 &&fn1) {
+    auto f0 = std::async(std::launch::async, std::forward<Fn0>(fn0));
+    auto f1 = std::async(std::launch::async, std::forward<Fn1>(fn1));
+    return {f0.get(), f1.get()};
+}
+}  // namespace
+
+TEST(A5DomainReleaseHelper, CoordinateTeardownVoteRejectsMissedRoundAndPropagatesFailure) {
+    TwoRankRelease release("simpler_ut_missed_vote_round", 17, 7, std::chrono::milliseconds(60));
+    auto h0 = release.make_handle(0);
+    auto h1 = release.make_handle(1);
+    EXPECT_EQ(comm_defer_domain_release_vote(h0.get(), 7, 2, 0), COMM_RECLAMATION_UNCONFIRMED);
+    EXPECT_TRUE(h0->cleanup_failed);
+    EXPECT_TRUE(std::filesystem::exists(host_cleanup_failure_path(h0.get())));
+    EXPECT_EQ(comm_release_domain_windows(h1.get(), 7, 2, 1), COMM_RECLAMATION_UNCONFIRMED);
+    release.remove_markers();
+}
+
+TEST(A5DomainReleaseHelper, CoordinateTeardownVoteRejectsSimultaneousFatalAndDeferredPair) {
+    TwoRankRelease release("simpler_ut_fatal_deferred_vote", 19, 9, std::chrono::milliseconds(500));
+    auto h0 = release.make_handle(0);
+    comm_publish_cleanup_failure(h0.get());
+
+    auto h1 = release.make_handle(1);
+    EXPECT_EQ(comm_defer_domain_release_vote(h1.get(), 9, 2, 1), COMM_RECLAMATION_UNCONFIRMED);
+    EXPECT_TRUE(h1->cleanup_failed);
+    release.remove_markers();
+}
+
+TEST(A5DomainReleaseHelper, CoordinateTeardownVoteConvergesAcrossTwoRanksAfterDeferral) {
+    TwoRankRelease release("simpler_ut_two_rank_vote_retry", 23, 5, std::chrono::milliseconds(1000));
+    auto h0 = release.make_handle(0);
+    auto h1 = release.make_handle(1);
+    const auto deferred = run_two_rank(
+        [&] {
+            return comm_defer_domain_release_vote(h0.get(), 5, 2, 0);
+        },
+        [&] {
+            return comm_release_domain_windows(h1.get(), 5, 2, 1);
+        }
+    );
+    EXPECT_EQ(deferred.first, COMM_DOMAIN_ADMISSION_STOPPED);
+    EXPECT_EQ(deferred.second, COMM_DOMAIN_ADMISSION_STOPPED);
+    EXPECT_EQ(h0->domain_allocations.at(5)->release_vote_attempt, 1u);
+    EXPECT_EQ(h1->domain_allocations.at(5)->release_vote_attempt, 1u);
+    const auto released = run_two_rank(
+        [&] {
+            return comm_release_domain_windows(h0.get(), 5, 2, 0);
+        },
+        [&] {
+            return comm_release_domain_windows(h1.get(), 5, 2, 1);
+        }
+    );
+    EXPECT_EQ(released.first, 0);
+    EXPECT_EQ(released.second, 0);
+    EXPECT_TRUE(h0->domain_allocations.empty());
+    EXPECT_TRUE(h1->domain_allocations.empty());
+    release.remove_markers();
+}
+
+TEST(A5DomainReleaseHelper, HbgStoppedQueueScanSurfacesPersistentThreadStartFailure) {
+    std::atomic<int> thread_attempts{0};
+    auto scan = std::make_shared<HbgStoppedQueueScan>(nullptr, [&](std::function<void()>) -> std::thread {
+        ++thread_attempts;
+        throw std::system_error(std::make_error_code(std::errc::resource_unavailable_try_again));
+    });
+    auto owner_alloc = std::make_shared<DomainAllocation>();
+    auto released = std::make_shared<std::atomic<int>>(0);
+    UrmaRunLease lease = make_test_urma_lease(
+        scan, owner_alloc, released, [](void *, UrmaQueueDrainProgress &, UrmaWait, const UrmaLaunchPermission &) {
+            ADD_FAILURE() << "drain callback should not run when thread factory fails";
+            return UrmaScanState::READY;
+        }
+    );
+
+    EXPECT_EQ(lease.check_stopped_queues_once(UrmaWait::poll()), UrmaScanState::PENDING);
+    EXPECT_EQ(thread_attempts.load(), 1);
+    EXPECT_EQ(lease.check_stopped_queues_once(UrmaWait::poll()), UrmaScanState::PENDING);
+    EXPECT_EQ(thread_attempts.load(), 2);
+    const auto pending = lease.last_pending_snapshot();
+    ASSERT_TRUE(pending.has_value() && pending->valid);
+    EXPECT_STREQ(pending->reason, "scan-thread-start-failed");
+    EXPECT_NE(lease.last_scan_error(), 0);
+    EXPECT_EQ(released->load(), 0);
+
+    // The 3rd consecutive start failure latches FAILED immediately with no backoff timer.
+    EXPECT_EQ(lease.check_stopped_queues(UrmaWait::for_ms(500)), UrmaScanState::FAILED);
+    EXPECT_EQ(thread_attempts.load(), 3);
+    EXPECT_NE(lease.last_scan_error(), 0);
+    EXPECT_EQ(released->load(), 0);
+
+    // Once latched FAILED, subsequent calls report FAILED without invoking ThreadFactory again.
+    EXPECT_EQ(lease.check_stopped_queues_once(UrmaWait::poll()), UrmaScanState::FAILED);
+    EXPECT_EQ(thread_attempts.load(), 3);
+    EXPECT_EQ(released->load(), 0);
+
+    lease = {};
+    scan.reset();
+    EXPECT_EQ(released->load(), 1);
+}
+
+namespace {
+struct ImmediateAdvanceState {
+    std::atomic<bool> ready{false};
+    std::atomic<int> calls{0};
+};
+ImmediateAdvanceState *g_immediate_advance_state = nullptr;
+
+UrmaScanState drain_immediate_advance_probe(void *, UrmaQueueDrainProgress &, UrmaWait, const UrmaLaunchPermission &) {
+    if (g_immediate_advance_state == nullptr) return UrmaScanState::FAILED;
+    g_immediate_advance_state->calls.fetch_add(1, std::memory_order_acq_rel);
+    return g_immediate_advance_state->ready.load(std::memory_order_acquire) ? UrmaScanState::READY :
+                                                                              UrmaScanState::PENDING;
+}
+}  // namespace
+
+TEST(A5DomainReleaseHelper, UrmaRunLeaseAdvancesImmediatelyAfterRepeatedPendingScans) {
+    ImmediateAdvanceState probe;
+    g_immediate_advance_state = &probe;
+    auto owner_alloc = std::make_shared<DomainAllocation>();
+    auto released = std::make_shared<std::atomic<int>>(0);
+    UrmaRunLease lease = make_test_urma_lease(nullptr, owner_alloc, released, drain_immediate_advance_probe);
+
+    for (int i = 0; i < 24; ++i) {
+        EXPECT_EQ(lease.check_stopped_queues_once(UrmaWait::poll()), UrmaScanState::PENDING);
+    }
+    EXPECT_EQ(probe.calls.load(), 24);
+    EXPECT_EQ(released->load(), 0);
+
+    probe.ready.store(true, std::memory_order_release);
+    EXPECT_EQ(lease.check_stopped_queues_once(UrmaWait::poll()), UrmaScanState::READY);
+    EXPECT_EQ(probe.calls.load(), 25);
+
+    lease = {};
+    g_immediate_advance_state = nullptr;
+    EXPECT_EQ(released->load(), 1);
+}
+
+#if !defined(SIMPLER_TEST_HAS_ASAN)
+TEST(A5DomainReleaseHelper, HbgStoppedQueueScanSurfacesPersistentAllocationFailure) {
+    auto scan = std::make_shared<HbgStoppedQueueScan>(nullptr);
+    auto owner_alloc = std::make_shared<DomainAllocation>();
+    auto released = std::make_shared<std::atomic<int>>(0);
+    UrmaRunLease lease = make_test_urma_lease(
+        scan, owner_alloc, released, [](void *, UrmaQueueDrainProgress &, UrmaWait, const UrmaLaunchPermission &) {
+            ADD_FAILURE() << "drain callback should not run when domain setup copy fails";
+            return UrmaScanState::READY;
+        }
+    );
+
+    g_fail_next_scan_alloc = true;
+    const UrmaScanState state = lease.check_stopped_queues(UrmaWait::for_ms(500));
+    g_fail_next_scan_alloc = false;
+    EXPECT_EQ(state, UrmaScanState::FAILED);
+    EXPECT_EQ(lease.last_scan_error(), ENOMEM);
+    const auto pending = lease.last_pending_snapshot();
+    ASSERT_TRUE(pending.has_value() && pending->valid);
+    EXPECT_NE(pending->reason, nullptr);
+    EXPECT_EQ(released->load(), 0);
+
+    lease = {};
+    scan.reset();
+    EXPECT_EQ(released->load(), 1);
+}
+#endif
+
+namespace {
+std::atomic<int> g_inner_drain_attempts{0};
+}  // namespace
+
+TEST(A5DomainReleaseHelper, StoppedQueueScanInnerDrainBadAllocRetentionAndReset) {
+    // Persistent bad_alloc across 3 attempts latches FAILED with ENOMEM.
+    {
+        g_inner_drain_attempts.store(0);
+        auto scan = std::make_shared<HbgStoppedQueueScan>(reinterpret_cast<aclrtContext>(0x1));
+        auto owner_alloc = std::make_shared<DomainAllocation>();
+        auto released = std::make_shared<std::atomic<int>>(0);
+        UrmaRunLease lease = make_test_urma_lease(
+            scan, owner_alloc, released,
+            [](void *, UrmaQueueDrainProgress &, UrmaWait, const UrmaLaunchPermission &) -> UrmaScanState {
+                g_inner_drain_attempts.fetch_add(1);
+                throw std::bad_alloc();
+            }
+        );
+
+        EXPECT_EQ(lease.check_stopped_queues_once(UrmaWait::for_ms(200)), UrmaScanState::PENDING);
+        EXPECT_EQ(lease.last_scan_error(), ENOMEM);
+        EXPECT_EQ(lease.check_stopped_queues_once(UrmaWait::for_ms(200)), UrmaScanState::PENDING);
+        EXPECT_EQ(lease.last_scan_error(), ENOMEM);
+        EXPECT_EQ(lease.check_stopped_queues_once(UrmaWait::for_ms(200)), UrmaScanState::FAILED);
+        EXPECT_EQ(lease.last_scan_error(), ENOMEM);
+        EXPECT_EQ(g_inner_drain_attempts.load(), 3);
+        EXPECT_EQ(released->load(), 0);
+
+        lease = {};
+        scan.reset();
+        EXPECT_TRUE(owner_alloc->urma_scan_abandoned.load());
+        EXPECT_EQ(released->load(), 1);
+    }
+
+    // A non-throwing FAILED after a transient bad_alloc clears the earlier ENOMEM.
+    {
+        g_inner_drain_attempts.store(0);
+        auto scan = std::make_shared<HbgStoppedQueueScan>(reinterpret_cast<aclrtContext>(0x1));
+        auto owner_alloc = std::make_shared<DomainAllocation>();
+        auto released = std::make_shared<std::atomic<int>>(0);
+        UrmaRunLease lease = make_test_urma_lease(
+            scan, owner_alloc, released,
+            [](void *, UrmaQueueDrainProgress &, UrmaWait, const UrmaLaunchPermission &) -> UrmaScanState {
+                if (g_inner_drain_attempts.fetch_add(1) == 0) throw std::bad_alloc();
+                return UrmaScanState::FAILED;
+            }
+        );
+
+        EXPECT_EQ(lease.check_stopped_queues_once(UrmaWait::for_ms(200)), UrmaScanState::PENDING);
+        EXPECT_EQ(lease.last_scan_error(), ENOMEM);
+        EXPECT_EQ(lease.check_stopped_queues_once(UrmaWait::for_ms(200)), UrmaScanState::FAILED);
+        EXPECT_EQ(lease.last_scan_error(), 0);
+        EXPECT_EQ(g_inner_drain_attempts.load(), 2);
+        EXPECT_EQ(released->load(), 0);
+
+        lease = {};
+        scan.reset();
+        EXPECT_TRUE(owner_alloc->urma_scan_abandoned.load());
+        EXPECT_EQ(released->load(), 1);
+    }
+}
+
+TEST(A5DomainReleaseHelper, PendingCcuAbortParticipatesInVoteAndRetriesCleanly) {
+    TwoRankRelease release("simpler_ut_ccu_abort_vote", 77, 5, std::chrono::milliseconds(1000));
+    auto h0 = release.make_handle(0);
+    auto h1 = release.make_handle(1);
+    h0->ccu_abort_pending_registrations.insert(1);
+    const auto first_release = run_two_rank(
+        [&] {
+            return comm_release_domain_windows(h0.get(), 5, 2, 0);
+        },
+        [&] {
+            return comm_release_domain_windows(h1.get(), 5, 2, 1);
+        }
+    );
+    EXPECT_EQ(first_release.first, COMM_RECLAMATION_UNCONFIRMED);
+    EXPECT_EQ(first_release.second, COMM_DOMAIN_ADMISSION_STOPPED);
+    EXPECT_FALSE(h0->cleanup_failed);
+    EXPECT_FALSE(h1->cleanup_failed);
+    EXPECT_FALSE(std::filesystem::exists(host_cleanup_failure_path(h0.get())));
+
+    const auto second_destroy = run_two_rank(
+        [&] {
+            return comm_destroy(h0.get());
+        },
+        [&] {
+            return comm_destroy(h1.get());
+        }
+    );
+    EXPECT_EQ(second_destroy.first, COMM_RECLAMATION_UNCONFIRMED);
+    EXPECT_EQ(second_destroy.second, COMM_DOMAIN_ADMISSION_STOPPED);
+    EXPECT_FALSE(h0->cleanup_failed);
+    EXPECT_FALSE(h1->cleanup_failed);
+    EXPECT_FALSE(std::filesystem::exists(host_cleanup_failure_path(h0.get())));
+
+    h0->ccu_abort_pending_registrations.clear();
+    const auto final_release = run_two_rank(
+        [&] {
+            return comm_release_domain_windows(h0.get(), 5, 2, 0);
+        },
+        [&] {
+            return comm_release_domain_windows(h1.get(), 5, 2, 1);
+        }
+    );
+    EXPECT_EQ(final_release.first, 0);
+    EXPECT_EQ(final_release.second, 0);
+    EXPECT_TRUE(h0->domain_allocations.empty());
+    EXPECT_TRUE(h1->domain_allocations.empty());
+    release.remove_markers();
+}
+
+TEST(A5DomainReleaseHelper, PrepareCcuRunRefusedAfterDeferredAllocationReleaseOrDestroy) {
+    CommHandle_ h{};
+    h.rank = 0;
+    h.nranks = 1;
+    auto alloc = std::make_shared<DomainAllocation>();
+    alloc->rank = 0;
+    alloc->nranks = 1;
+    alloc->initialized = true;
+    alloc->ccu_workspace_addr = reinterpret_cast<void *>(0x10000);
+    alloc->rank_ids = {0};
+    alloc->release_requested = true;
+    h.domain_allocations.emplace(7, alloc);
+
+    struct NoopCcuBackend final : simpler::ccu::DomainResourceBackend {
+        bool drained() const override { return true; }
+        bool close() override { return true; }
+    };
+    auto reg = std::make_unique<CcuCallableRegistration>();
+    reg->allocation_id = 7;
+    reg->ccu_id = 0;
+    reg->rank_ids = {0};
+    reg->owner = std::make_unique<simpler::ccu::DomainCcuOwner>(std::make_unique<NoopCcuBackend>());
+    h.ccu_registrations.emplace(1, std::move(reg));
+
+    uint64_t ids[] = {1};
+    uint64_t set_id = 0;
+    uint64_t workspace = 0;
+    EXPECT_EQ(comm_prepare_ccu_run_set(&h, ids, 1, 1, &set_id, &workspace), COMM_DOMAIN_ADMISSION_STOPPED);
+    EXPECT_EQ(comm_prepare_ccu_run(&h, 1, 1, 7, &workspace), COMM_DOMAIN_ADMISSION_STOPPED);
+
+    alloc->release_requested = false;
+    h.destroy_requested = true;
+    EXPECT_EQ(comm_prepare_ccu_run_set(&h, ids, 1, 1, &set_id, &workspace), COMM_DOMAIN_ADMISSION_STOPPED);
+    EXPECT_EQ(comm_prepare_ccu_run(&h, 1, 1, 7, &workspace), COMM_DOMAIN_ADMISSION_STOPPED);
+    h.ccu_registrations.clear();
 }

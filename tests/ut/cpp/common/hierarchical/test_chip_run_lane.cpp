@@ -2918,3 +2918,190 @@ TEST(ChipRunLaneTest, AclModelRetentionRefusesInactiveCaptureWithoutEmitting) {
     state->retire();
     worker->finalize();
 }
+
+TEST(ChipRunLaneTest, SurvivingHandleAfterRefusedLaneDestructionDoesNotDereferenceNullWorker) {
+    ChipWorker worker;
+    prime_worker(worker);
+    auto lane = std::make_unique<ChipRunLane>(worker);
+    ChipRun run = submit(*lane, 101, 0);
+    ASSERT_TRUE(run.launched());
+
+    int context = 0;
+    worker.device_ctx_ = &context;
+    worker.validate_execution_context_fn_ = validate_context;
+    g_context_rc = PTO_RUNTIME_ERR_INVALID_STATE;
+
+    lane.reset();
+
+    EXPECT_TRUE(run.done());
+    try {
+        (void)run.wait_until(ChipRun::Deadline::max());
+        FAIL() << "expected poisoned error from detached surviving handle";
+    } catch (const std::runtime_error &err) {
+        EXPECT_NE(std::string(err.what()).find("poisoned"), std::string::npos);
+        EXPECT_NE(std::string(err.what()).find("-1003"), std::string::npos);
+    }
+
+    g_context_rc = 0;
+    worker.cleanup_native_runs_noexcept();
+    worker.device_ctx_ = nullptr;
+    worker.finalize();
+}
+
+TEST(ChipRunLaneTest, CallerOwnedSurvivingHandleWakesAndRefusesAfterLaneDestruction) {
+    auto worker = std::make_shared<ChipWorker>();
+    prime_capture_worker(*worker);
+    ChipRun model;
+    worker->submit_caller_owned_run(1, device_args(), CallConfig{}, reinterpret_cast<void *>(1), model);
+    ASSERT_FALSE(model.done());
+
+    std::promise<void> waiter_started;
+    std::atomic<bool> waiter_exited{false};
+    std::string waiter_error;
+    std::thread waiter([&] {
+        waiter_started.set_value();
+        try {
+            (void)model.wait_until(ChipRun::Deadline::max());
+        } catch (const std::exception &err) {
+            waiter_error = err.what();
+        }
+        waiter_exited.store(true, std::memory_order_release);
+    });
+    waiter_started.get_future().wait();
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+    ASSERT_FALSE(waiter_exited.load(std::memory_order_acquire));
+
+    // Destroying the lane while a caller-owned run is in the FIFO refuses close() and detaches handles.
+    worker->run_lane_.reset();
+    waiter.join();
+
+    EXPECT_TRUE(waiter_exited.load(std::memory_order_acquire));
+    EXPECT_FALSE(waiter_error.empty());
+    EXPECT_THROW(model.finalize_after_last_use(), std::runtime_error);
+    EXPECT_FALSE(model.done());
+    EXPECT_TRUE(model.owner_recovery_required());
+
+    int ctx = 0;
+    worker->device_ctx_ = &ctx;
+    worker->cleanup_native_runs_noexcept();
+    worker->device_ctx_ = nullptr;
+    worker->finalize();
+}
+
+TEST(ChipRunLaneTest, FiniteWaitReturnsWhilePollErrorAndEndedFinalizersAreGated) {
+    struct FinalizeGate {
+        std::mutex mu;
+        std::condition_variable cv;
+        bool block{false};
+        bool entered{false};
+        bool released{false};
+    };
+    static FinalizeGate *g_gate = nullptr;
+    auto gated_finalize = [](void *ctx, void *runtime, int deliver) -> int {
+        if (g_gate != nullptr) {
+            std::unique_lock<std::mutex> lk(g_gate->mu);
+            if (g_gate->block) {
+                g_gate->entered = true;
+                g_gate->cv.notify_all();
+                g_gate->cv.wait(lk, [] {
+                    return g_gate->released;
+                });
+            }
+        }
+        return finalize_run(ctx, runtime, deliver);
+    };
+
+    // Case 1: Poll-error finalization is deferred on finite wait and unlocked on unbounded wait.
+    {
+        ChipWorker worker;
+        prime_worker(worker, 2);
+        FinalizeGate gate;
+        gate.block = true;
+        g_gate = &gate;
+        worker.finalize_run_fn_ = gated_finalize;
+        ChipRunLane lane(worker);
+
+        ChipRun first = submit(lane, 101, 0);
+        ChipRun second = submit(lane, 102, 1, true);
+        ASSERT_TRUE(first.launched());
+        g_poll_rc[0] = -77;
+
+        EXPECT_THROW((void)first.wait_until(ChipRun::Clock::now() + std::chrono::milliseconds(20)), std::runtime_error);
+        {
+            std::lock_guard<std::mutex> lk(gate.mu);
+            EXPECT_FALSE(gate.entered);
+        }
+
+        std::thread unbounded_waiter([&] {
+            EXPECT_THROW((void)first.wait_until(ChipRun::Deadline::max()), std::runtime_error);
+        });
+        {
+            std::unique_lock<std::mutex> lk(gate.mu);
+            ASSERT_TRUE(gate.cv.wait_for(lk, std::chrono::seconds(2), [&] {
+                return gate.entered;
+            }));
+        }
+
+        const auto start = ChipRun::Clock::now();
+        EXPECT_FALSE(second.wait_until(start + std::chrono::milliseconds(20)));
+        EXPECT_LT(ChipRun::Clock::now() - start, std::chrono::milliseconds(500));
+
+        {
+            std::lock_guard<std::mutex> lk(gate.mu);
+            gate.released = true;
+            gate.cv.notify_all();
+        }
+        unbounded_waiter.join();
+        g_gate = nullptr;
+        EXPECT_THROW(lane.close(), std::runtime_error);
+        worker.finalize();
+    }
+
+    // Case 2: Healthy ENDED finalization (HOST copyback) releases lane mutex so finite waiters stay bounded.
+    {
+        ChipWorker worker;
+        prime_worker(worker, 2);
+        FinalizeGate gate;
+        gate.block = true;
+        g_gate = &gate;
+        worker.finalize_run_fn_ = gated_finalize;
+        ChipRunLane lane(worker);
+
+        ChipRun first = submit(lane, 201, 0);
+        ChipRun second = submit(lane, 202, 1, true);
+        ASSERT_TRUE(first.launched());
+        g_complete[0] = true;
+        ASSERT_TRUE(first.done());
+
+        std::thread copyback_waiter([&] {
+            EXPECT_TRUE(first.wait_until(ChipRun::Deadline::max()));
+        });
+        {
+            std::unique_lock<std::mutex> lk(gate.mu);
+            ASSERT_TRUE(gate.cv.wait_for(lk, std::chrono::seconds(2), [&] {
+                return gate.entered;
+            }));
+        }
+
+        const auto t0 = ChipRun::Clock::now();
+        EXPECT_FALSE(first.wait_until(t0 + std::chrono::milliseconds(20)));
+        EXPECT_LT(ChipRun::Clock::now() - t0, std::chrono::milliseconds(500));
+
+        const auto t1 = ChipRun::Clock::now();
+        EXPECT_FALSE(second.wait_until(t1 + std::chrono::milliseconds(20)));
+        EXPECT_LT(ChipRun::Clock::now() - t1, std::chrono::milliseconds(500));
+
+        {
+            std::lock_guard<std::mutex> lk(gate.mu);
+            gate.released = true;
+            gate.block = false;
+            gate.cv.notify_all();
+        }
+        copyback_waiter.join();
+        g_complete[1] = true;
+        EXPECT_TRUE(second.wait_until(ChipRun::Deadline::max()));
+        g_gate = nullptr;
+        lane.close();
+        worker.finalize();
+    }
+}

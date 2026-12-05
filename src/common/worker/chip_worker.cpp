@@ -350,6 +350,10 @@ void ChipWorker::init(
             module->required<DeviceBorrowCallerBuffersCtxFn>("device_borrow_caller_buffers_ctx");
         device_release_caller_buffers_ctx_fn_ =
             module->required<DeviceReleaseCallerBuffersCtxFn>("device_release_caller_buffers_ctx");
+        device_retain_caller_buffers_retryable_ctx_fn_ =
+            module->optional<DeviceRetainCallerBuffersRetryableCtxFn>("device_retain_caller_buffers_retryable_ctx");
+        device_settle_retained_caller_buffers_ctx_fn_ =
+            module->optional<DeviceSettleRetainedCallerBuffersCtxFn>("device_settle_retained_caller_buffers_ctx");
         device_committed_memory_fn_ = module->required<GetCommittedDeviceMemoryFn>("committed_device_memory_ctx");
         device_memory_info_fn_ = module->required<GetDeviceMemoryInfoFn>("device_memory_info_ctx");
         get_fixed_memory_window_fn_ = module->optional<GetFixedMemoryWindowFn>("get_fixed_memory_window_ctx");
@@ -379,6 +383,7 @@ void ChipWorker::init(
         peer_cancel_fn_ = module->optional<decltype(&simpler_bind_peer_cancel)>("simpler_bind_peer_cancel");
         wait_run_fn_ = module->required<SimplerNativeRunFn>("simpler_wait_run");
         wait_run_completion_fn_ = module->required<SimplerNativeRunFn>("simpler_wait_run_completion");
+        collect_run_verdict_fn_ = module->optional<decltype(collect_run_verdict_fn_)>("simpler_collect_run_verdict");
         progress_run_observation_fn_ =
             module->required<decltype(progress_run_observation_fn_)>("simpler_progress_run_observation");
         finalize_run_fn_ = module->required<SimplerFinalizeRunFn>("simpler_finalize_run_with_delivery");
@@ -480,6 +485,7 @@ void ChipWorker::init(
         create_comm_stream_fn_ = module->required<CreateCommStreamFn>("create_comm_stream_ctx");
         destroy_comm_stream_fn_ = module->required<DestroyCommStreamFn>("destroy_comm_stream_ctx");
         comm_init_fn_ = module->required<CommInitFn>("comm_init");
+        bind_urma_comm_fn_ = module->optional<BindUrmaCommFn>("bind_urma_comm_ctx");
         comm_alloc_windows_fn_ = module->required<CommAllocWindowsFn>("comm_alloc_windows");
         comm_get_local_window_base_fn_ = module->required<CommGetLocalWindowBaseFn>("comm_get_local_window_base");
         comm_get_window_size_fn_ = module->required<CommGetWindowSizeFn>("comm_get_window_size");
@@ -516,6 +522,8 @@ void ChipWorker::init(
             module->optional<CommAllocHostDomainWindowsFn>("comm_alloc_host_domain_windows");
         comm_release_domain_windows_fn_ = module->required<CommReleaseDomainWindowsFn>("comm_release_domain_windows");
         comm_abort_domain_windows_fn_ = module->required<CommReleaseDomainWindowsFn>("comm_abort_domain_windows");
+        comm_defer_domain_release_vote_fn_ =
+            module->optional<CommReleaseDomainWindowsFn>("comm_defer_domain_release_vote");
         comm_register_domain_ccu_fn_ = module->optional<CommRegisterDomainCcuFn>("comm_register_domain_ccu");
         comm_prepare_ccu_run_set_fn_ = module->optional<CommPrepareCcuRunSetFn>("comm_prepare_ccu_run_set");
         comm_control_ccu_run_set_fn_ = module->optional<CommControlCcuRunSetFn>("comm_control_ccu_run_set");
@@ -530,6 +538,9 @@ void ChipWorker::init(
         comm_global_domain_unmap_fn_ = module->required<CommGlobalDomainReleaseFn>("comm_global_domain_unmap");
         comm_barrier_fn_ = module->required<CommBarrierFn>("comm_barrier");
         comm_destroy_fn_ = module->required<CommDestroyFn>("comm_destroy");
+        comm_defer_destroy_vote_fn_ = module->optional<CommDestroyFn>("comm_defer_destroy_vote");
+        comm_publish_cleanup_failure_fn_ =
+            module->optional<CommPublishCleanupFailureFn>("comm_publish_cleanup_failure");
         kernel_supported_fn = module->required<KernelSupportedFn>("simpler_kernel_mode_supported");
         kernel_init_fn = module->required<KernelInitFn>("simpler_kernel_mode_init");
         kernel_prepare_callable_fn = module->required<KernelPrepareCallableFn>("simpler_kernel_mode_prepare_callable");
@@ -941,6 +952,11 @@ void ChipWorker::finalize() {
     if (comm_reclamation_unconfirmed_ && (!comm_sessions_.empty() || !global_domain_ids_.empty())) {
         // Forced device reset also tears down the SDK communication context.
         // Live SDK receive threads can still use that context after a failed run.
+        if (comm_publish_cleanup_failure_fn_ != nullptr) {
+            for (const auto &session : comm_sessions_) {
+                if (session.handle != nullptr) comm_publish_cleanup_failure_fn_(session.handle);
+            }
+        }
         retain_unconfirmed_comm_cleanup();
     }
     if (!global_domain_ids_.empty()) {
@@ -1014,6 +1030,8 @@ void ChipWorker::clear_runtime_binding(bool release_device_reservation) {
     device_free_caller_buffer_ctx_fn_ = nullptr;
     device_borrow_caller_buffers_ctx_fn_ = nullptr;
     device_release_caller_buffers_ctx_fn_ = nullptr;
+    device_retain_caller_buffers_retryable_ctx_fn_ = nullptr;
+    device_settle_retained_caller_buffers_ctx_fn_ = nullptr;
     device_committed_memory_fn_ = nullptr;
     device_memory_info_fn_ = nullptr;
     get_fixed_memory_window_fn_ = nullptr;
@@ -1039,6 +1057,7 @@ void ChipWorker::clear_runtime_binding(bool release_device_reservation) {
     peer_cancel_fn_ = nullptr;
     wait_run_fn_ = nullptr;
     wait_run_completion_fn_ = nullptr;
+    collect_run_verdict_fn_ = nullptr;
     progress_run_observation_fn_ = nullptr;
     finalize_run_fn_ = nullptr;
     transfer_completed_run_fn_ = nullptr;
@@ -1079,6 +1098,7 @@ void ChipWorker::clear_runtime_binding(bool release_device_reservation) {
     create_comm_stream_fn_ = nullptr;
     destroy_comm_stream_fn_ = nullptr;
     comm_init_fn_ = nullptr;
+    bind_urma_comm_fn_ = nullptr;
     comm_alloc_windows_fn_ = nullptr;
     comm_get_local_window_base_fn_ = nullptr;
     comm_get_window_size_fn_ = nullptr;
@@ -1094,6 +1114,7 @@ void ChipWorker::clear_runtime_binding(bool release_device_reservation) {
     comm_alloc_host_domain_windows_fn_ = nullptr;
     comm_release_domain_windows_fn_ = nullptr;
     comm_abort_domain_windows_fn_ = nullptr;
+    comm_defer_domain_release_vote_fn_ = nullptr;
     comm_register_domain_ccu_fn_ = nullptr;
     comm_prepare_ccu_run_set_fn_ = nullptr;
     comm_control_ccu_run_set_fn_ = nullptr;
@@ -1108,6 +1129,8 @@ void ChipWorker::clear_runtime_binding(bool release_device_reservation) {
     comm_global_domain_unmap_fn_ = nullptr;
     comm_barrier_fn_ = nullptr;
     comm_destroy_fn_ = nullptr;
+    comm_defer_destroy_vote_fn_ = nullptr;
+    comm_publish_cleanup_failure_fn_ = nullptr;
     set_retain_runs_fn_ = nullptr;
     set_retained_epoch_limit_fn_ = nullptr;
     retained_epoch_limit_granted_ = simpler::dfx::runs::kMaxOpenEpochs;
@@ -1625,7 +1648,8 @@ void ChipWorker::fence_chip_run_lane_impl(bool require_peer_barrier) noexcept {
 }
 
 void ChipWorker::release_standalone_ccu_fence() noexcept {
-    if (ccu_terminal_peer_barrier_required_ || !communication_cleanup_confirmed() || !unstopped_ccu_runs_.empty())
+    if (ccu_terminal_peer_barrier_required_ || !communication_cleanup_confirmed() || !unstopped_ccu_runs_.empty() ||
+        !unconfirmed_ccu_runs_.empty())
         return;
     terminal_reclamation_fenced_ = false;
     if (run_lane_ != nullptr) run_lane_->release_terminal_fence();
@@ -1730,6 +1754,7 @@ bool ChipWorker::native_run_op_admits_phase(NativeRunOp op, NativeRunPhase phase
         return phase == NativeRunPhase::LAUNCHED || phase == NativeRunPhase::REAPED;
     case NativeRunOp::Finalize:
     case NativeRunOp::QueryCompletion:
+    case NativeRunOp::DetachPeerCancel:
         return phase == NativeRunPhase::PREPARED || phase == NativeRunPhase::LAUNCHED ||
                phase == NativeRunPhase::REAPED || phase == NativeRunPhase::CALLER_SUBMITTED;
     case NativeRunOp::Probe:
@@ -1747,7 +1772,8 @@ bool ChipWorker::native_run_op_admits_phase(NativeRunOp op, NativeRunPhase phase
 
 ChipWorker::NativeRunLease
 ChipWorker::inspect_native_run_locked(const ChipWorkerNativeRun &run, NativeRunOp op, NativeRunEntry **entry_out) {
-    if (((native_runs_closing_ || terminal_reclamation_fenced_) && op != NativeRunOp::QueryCompletion) ||
+    if (((native_runs_closing_ || terminal_reclamation_fenced_) && op != NativeRunOp::QueryCompletion &&
+         op != NativeRunOp::DetachPeerCancel) ||
         (ccu_admission_closed_ && (op == NativeRunOp::Launch || op == NativeRunOp::ProbeSuccessor)))
         return NativeRunLease::Reserved;
     const auto it = native_runs_.find(run.run_epoch);
@@ -1755,9 +1781,9 @@ ChipWorker::inspect_native_run_locked(const ChipWorkerNativeRun &run, NativeRunO
     NativeRunEntry &entry = *it->second;
     if (entry.destruction_unknown) return NativeRunLease::Stale;
     if (entry.lease_generation != run.generation || entry.slot_id != run.slot_id) return NativeRunLease::Stale;
+    if (entry_out != nullptr) *entry_out = &entry;
     if (entry.finalize_reserved) return NativeRunLease::Reserved;
     if (entry.ops_in_flight != 0) return NativeRunLease::Busy;
-    if (entry_out != nullptr) *entry_out = &entry;
     // Physical completion satisfies poll; wait also requires its stream verdict.
     if (entry.phase == NativeRunPhase::REAPED && (op == NativeRunOp::Poll || op == NativeRunOp::WaitCompletion)) {
         return NativeRunLease::AlreadyComplete;
@@ -1769,7 +1795,7 @@ ChipWorker::inspect_native_run_locked(const ChipWorkerNativeRun &run, NativeRunO
 
 ChipWorker::NativeRunLease ChipWorker::acquire_native_run_op(
     const ChipWorkerNativeRun &run, NativeRunOp op, void **storage_out, NativeRunPhase *phase_out,
-    NativeRunOpLease *lease_out
+    NativeRunOpLease *lease_out, std::optional<std::chrono::steady_clock::time_point> deadline
 ) {
     std::unique_lock<std::mutex> lk(native_run_mu_);
     for (;;) {
@@ -1778,7 +1804,20 @@ ChipWorker::NativeRunLease ChipWorker::acquire_native_run_op(
         // epoch is carried across the release.
         NativeRunEntry *entry = nullptr;
         const NativeRunLease result = inspect_native_run_locked(run, op, &entry);
-        if (result == NativeRunLease::Busy && op != NativeRunOp::Poll) {
+        const bool wait_for_finalize_release = result == NativeRunLease::Reserved &&
+                                               op == NativeRunOp::DetachPeerCancel && entry != nullptr &&
+                                               entry->finalize_reserved;
+        if ((result == NativeRunLease::Busy && op != NativeRunOp::Poll) || wait_for_finalize_release) {
+            if (deadline.has_value()) {
+                if (*deadline == std::chrono::steady_clock::time_point::min() ||
+                    std::chrono::steady_clock::now() >= *deadline) {
+                    return NativeRunLease::Busy;
+                }
+                if (native_run_ops_done_.wait_until(lk, *deadline) == std::cv_status::timeout) {
+                    return NativeRunLease::Busy;
+                }
+                continue;
+            }
             native_run_ops_done_.wait(lk);
             continue;
         }
@@ -2048,6 +2087,20 @@ void ChipWorker::bind_peer_cancel(const ChipWorkerNativeRun &run, const int32_t 
         throw std::runtime_error("bind_peer_cancel failed with code " + std::to_string(rc));
 }
 
+void ChipWorker::detach_peer_cancel(const ChipWorkerNativeRun &run) noexcept {
+    if (peer_cancel_fn_ == nullptr || run.run_epoch == 0) return;
+    try {
+        validate_execution_process();
+        void *storage = nullptr;
+        NativeRunOpLease held;
+        const NativeRunLease lease =
+            acquire_native_run_op(run, NativeRunOp::DetachPeerCancel, &storage, nullptr, &held);
+        if (lease != NativeRunLease::Acquired) return;
+        if (read_run_storage_tag(storage) != RunStorageTag::Canonical) return;
+        (void)peer_cancel_fn_(device_ctx_, storage, nullptr);
+    } catch (...) {}
+}
+
 bool ChipWorker::poll_native_run(const ChipWorkerNativeRun &run) { return poll_native_run_impl(run, false); }
 
 bool ChipWorker::progress_native_run_observation(const ChipWorkerNativeRun &run) {
@@ -2069,9 +2122,18 @@ bool ChipWorker::poll_native_run_impl(const ChipWorkerNativeRun &run, bool obser
     int rc = SIMPLER_NATIVE_RUN_POLL_ERROR;
     std::exception_ptr failure;
     try {
-        if (observation_requested) {
+        if (observation_requested && progress_run_observation_fn_ != nullptr) {
             int complete = 0;
             const int observation_rc = progress_run_observation_fn_(device_ctx_, storage, &complete);
+            if (observation_rc == SIMPLER_NATIVE_RUN_URMA_DRAIN_PENDING) {
+                throw NativeRunWaitIncomplete("native run completion wait incomplete; retry wait or finalize", true);
+            }
+            if (observation_rc == SIMPLER_NATIVE_RUN_POLL_ERROR) {
+                throw NativeRunObservationPollError(
+                    "progress_run_observation failed with code " + std::to_string(observation_rc) + " " +
+                    format_native_run_identity(run)
+                );
+            }
             if (observation_rc != 0) {
                 throw std::runtime_error(
                     "progress_run_observation failed with code " + std::to_string(observation_rc) + " " +
@@ -2091,11 +2153,11 @@ bool ChipWorker::poll_native_run_impl(const ChipWorkerNativeRun &run, bool obser
     if (failure == nullptr && rc == SIMPLER_NATIVE_RUN_POLL_COMPLETE) {
         note_native_run_completion(run.run_epoch, 0, false);
     } else if (failure == nullptr && rc != SIMPLER_NATIVE_RUN_POLL_NOT_READY) {
-        failure = std::make_exception_ptr(
-            std::runtime_error(
-                "poll_native_run failed with code " + std::to_string(rc) + " " + format_native_run_identity(run)
-            )
-        );
+        const std::string message =
+            "poll_native_run failed with code " + std::to_string(rc) + " " + format_native_run_identity(run);
+        failure = rc == SIMPLER_NATIVE_RUN_POLL_ERROR ?
+                      std::make_exception_ptr(NativeRunObservationPollError(message)) :
+                      std::make_exception_ptr(std::runtime_error(message));
     }
     if (failure != nullptr) std::rethrow_exception(failure);
     return rc == SIMPLER_NATIVE_RUN_POLL_COMPLETE;
@@ -2110,10 +2172,87 @@ void ChipWorker::wait_native_run_completion(const ChipWorkerNativeRun &run) {
     if (lease == NativeRunLease::AlreadyComplete) return;
     if (lease != NativeRunLease::Acquired) throw_native_run_lease_error(run, lease, "wait_native_run_completion");
     const int rc = wait_run_completion_fn_(device_ctx_, storage);
+    if (rc == SIMPLER_NATIVE_RUN_URMA_DRAIN_PENDING || rc == SIMPLER_NATIVE_RUN_WAIT_INCOMPLETE) {
+        throw NativeRunWaitIncomplete(
+            "native run completion wait incomplete; retry wait or finalize", rc == SIMPLER_NATIVE_RUN_URMA_DRAIN_PENDING
+        );
+    }
+    if (rc == SIMPLER_NATIVE_RUN_POLL_ERROR) {
+        throw NativeRunObservationPollError(
+            "wait_native_run_completion failed with code " + std::to_string(rc) + " " + format_native_run_identity(run)
+        );
+    }
     if (rc != 0) {
         throw std::runtime_error("wait_native_run_completion failed with code " + std::to_string(rc));
     }
     note_native_run_completion(run.run_epoch, 0, false);
+}
+
+NativeRunVerdictProbe ChipWorker::collect_native_run_verdict(
+    const ChipWorkerNativeRun &run, std::optional<std::chrono::steady_clock::time_point> deadline
+) {
+    validate_execution_process();
+    if (collect_run_verdict_fn_ == nullptr) return NativeRunVerdictProbe::Incomplete;
+    void *storage = nullptr;
+    NativeRunOpLease held;
+    const NativeRunLease lease = acquire_native_run_op(run, NativeRunOp::Wait, &storage, nullptr, &held, deadline);
+    if (lease == NativeRunLease::Acquired || lease == NativeRunLease::AlreadyComplete) validate_execution_context();
+    if (lease == NativeRunLease::AlreadyComplete) return NativeRunVerdictProbe::Complete;
+    if (lease == NativeRunLease::Busy && deadline.has_value()) return NativeRunVerdictProbe::Incomplete;
+    if (lease != NativeRunLease::Acquired) throw_native_run_lease_error(run, lease, "collect_native_run_verdict");
+    int timeout_ms = -1;
+    if (deadline.has_value()) {
+        if (*deadline == std::chrono::steady_clock::time_point::min()) {
+            timeout_ms = 0;
+        } else {
+            const auto now = std::chrono::steady_clock::now();
+            if (now >= *deadline) return NativeRunVerdictProbe::Incomplete;
+            const auto left = std::chrono::ceil<std::chrono::milliseconds>(*deadline - now).count();
+            timeout_ms = left <= 0 ? 0 : static_cast<int>(std::min<int64_t>(left, std::numeric_limits<int>::max()));
+        }
+    }
+    const int rc = collect_run_verdict_fn_(device_ctx_, storage, timeout_ms);
+    if (rc == SIMPLER_NATIVE_RUN_WAIT_INCOMPLETE) return NativeRunVerdictProbe::Incomplete;
+    if (rc == SIMPLER_NATIVE_RUN_URMA_DRAIN_PENDING) return NativeRunVerdictProbe::DrainPending;
+    if (rc == SIMPLER_NATIVE_RUN_POLL_ERROR) {
+        throw NativeRunObservationPollError(
+            "collect_native_run_verdict failed with code " + std::to_string(rc) + " " + format_native_run_identity(run)
+        );
+    }
+    if (rc != 0) {
+        note_native_run_result(run.run_epoch, rc);
+        throw std::runtime_error("collect_native_run_verdict failed with code " + std::to_string(rc));
+    }
+    note_native_run_result(run.run_epoch, 0);
+    return NativeRunVerdictProbe::Complete;
+}
+
+void ChipWorker::observe_ended_native_run(const ChipWorkerNativeRun &run) {
+    wait_native_run(run);
+    int pending_rc = 0;
+    {
+        std::lock_guard<std::mutex> lk(native_run_mu_);
+        const auto it = native_runs_.find(run.run_epoch);
+        if (it != native_runs_.end() && it->second->pending_rc_set) pending_rc = it->second->pending_rc;
+    }
+    if (pending_rc != 0) {
+        throw std::runtime_error(
+            "finalize_native_run failed with code " + std::to_string(pending_rc) + " " + format_native_run_identity(run)
+        );
+    }
+}
+
+bool ChipWorker::attach_native_run_borrow(uint64_t run_epoch, uint64_t borrow_id) noexcept {
+    if (run_epoch == 0 || borrow_id == 0) return false;
+    try {
+        std::lock_guard<std::mutex> lk(native_run_mu_);
+        const auto it = native_runs_.find(run_epoch);
+        if (it == native_runs_.end() || it->second->destruction_unknown) return false;
+        it->second->attached_borrow_id = borrow_id;
+        return true;
+    } catch (...) {
+        return false;
+    }
 }
 
 void ChipWorker::wait_native_run(const ChipWorkerNativeRun &run) {
@@ -2130,7 +2269,7 @@ void ChipWorker::wait_native_run(const ChipWorkerNativeRun &run) {
     try {
         wait_rc = wait_run_fn_(device_ctx_, storage);
         if (wait_rc == SIMPLER_NATIVE_RUN_WAIT_INCOMPLETE) {
-            throw std::runtime_error("native run wait incomplete; retry wait or finalize");
+            throw NativeRunWaitIncomplete("native run wait incomplete; retry wait or finalize", true);
         }
     } catch (...) {
         failure = std::current_exception();
@@ -2144,10 +2283,12 @@ void ChipWorker::wait_native_run(const ChipWorkerNativeRun &run) {
 void ChipWorker::finalize_native_run(const ChipWorkerNativeRun &run) { finalize_native_run_impl(run, nullptr); }
 
 void ChipWorker::finalize_native_run_impl(
-    const ChipWorkerNativeRun &run, bool *no_submission_released, bool deliver_outputs, bool *context_destroyed
+    const ChipWorkerNativeRun &run, bool *no_submission_released, bool deliver_outputs, bool *context_destroyed,
+    bool *last_use_proved
 ) {
     if (no_submission_released != nullptr) *no_submission_released = false;
     if (context_destroyed != nullptr) *context_destroyed = false;
+    if (last_use_proved != nullptr) *last_use_proved = false;
     validate_execution_process();
     const NativeRunFinalizeOutcome outcome =
         finalize_native_run_epoch(run.run_epoch, &run, FinalizeMode::Caller, deliver_outputs);
@@ -2155,6 +2296,10 @@ void ChipWorker::finalize_native_run_impl(
     if (no_submission_released != nullptr && outcome.captured == nullptr &&
         (outcome.fault == FinalizeFault::None || outcome.fault == FinalizeFault::Failed)) {
         *no_submission_released = outcome.no_submission_released;
+    }
+    if (last_use_proved != nullptr && outcome.captured == nullptr && outcome.context_destroyed &&
+        (outcome.fault == FinalizeFault::None || outcome.fault == FinalizeFault::Failed)) {
+        *last_use_proved = outcome.last_use_proved;
     }
     // The original exception outranks any reason this call could name for it: it is what actually
     // happened, and replacing it would discard the runtime's own account of the failure.
@@ -2179,6 +2324,13 @@ void ChipWorker::finalize_native_run_impl(
             "finalize_native_run left the run context in an unknown state " + format_native_run_identity(run)
         );
     case FinalizeFault::Failed:
+        if (outcome.rc == SIMPLER_NATIVE_RUN_WAIT_INCOMPLETE || outcome.rc == SIMPLER_NATIVE_RUN_URMA_DRAIN_PENDING) {
+            throw NativeRunWaitIncomplete(
+                "finalize_native_run incomplete with code " + std::to_string(outcome.rc) + " " +
+                    format_native_run_identity(run),
+                true
+            );
+        }
         throw std::runtime_error(
             "finalize_native_run failed with code " + std::to_string(outcome.rc) + " " + format_native_run_identity(run)
         );
@@ -2308,7 +2460,7 @@ ChipWorker::NativeRunFinalizeOutcome ChipWorker::finalize_native_run_epoch(
         try {
             wait_rc = wait_run_fn_(device_ctx_, storage);
             if (wait_rc == SIMPLER_NATIVE_RUN_WAIT_INCOMPLETE) {
-                throw std::runtime_error("native run wait incomplete; retry wait or finalize");
+                throw NativeRunWaitIncomplete("native run wait incomplete; retry wait or finalize", true);
             }
         } catch (...) {
             outcome.captured = std::current_exception();
@@ -2340,15 +2492,24 @@ ChipWorker::NativeRunFinalizeOutcome ChipWorker::finalize_native_run_epoch(
     // reads as a live context — so that case is isolated rather than offered for a retry.
     if (entered_finalize && outcome.captured == nullptr) {
         outcome.no_submission_released = consume_released_preparation(storage, storage_bytes, run_epoch);
+        if (!outcome.no_submission_released) {
+            outcome.last_use_proved = consume_proved_last_use(storage, storage_bytes, run_epoch);
+        }
     }
     const RunStorageTag tag = entered_finalize ? read_run_storage_tag(storage) : RunStorageTag::Canonical;
     const bool threw = outcome.captured != nullptr;
+    uint64_t borrow_to_release = 0;
+    bool borrow_safe_release = false;
     try {
         std::lock_guard<std::mutex> lk(native_run_mu_);
         const auto it = native_runs_.find(run_epoch);
         if (it != native_runs_.end()) {
             NativeRunEntry &entry = *it->second;
             if (tag == RunStorageTag::Destroyed && !threw) {
+                borrow_to_release = entry.attached_borrow_id;
+                entry.attached_borrow_id = 0;
+                borrow_safe_release =
+                    (finalize_rc == 0 && !persisted) || outcome.no_submission_released || outcome.last_use_proved;
                 auto &cache = runtime_bufs_[entry.slot_id];
                 if (cache.data() == nullptr) cache = std::move(entry.storage);
                 native_runs_.erase(it);
@@ -2367,6 +2528,9 @@ ChipWorker::NativeRunFinalizeOutcome ChipWorker::finalize_native_run_epoch(
                 // Everything else leaves teardown progress unknown, and teardown mode treats every
                 // non-destroyed outcome this way so a refused run cannot be attempted forever.
                 // Nothing further reaches this run and nothing it holds is recycled.
+                borrow_to_release = entry.attached_borrow_id;
+                entry.attached_borrow_id = 0;
+                borrow_safe_release = false;
                 entry.destruction_unknown = true;
                 entry.finalize_reserved = false;
                 if (!threw && finalize_rc == 0 && !persisted) {
@@ -2382,6 +2546,19 @@ ChipWorker::NativeRunFinalizeOutcome ChipWorker::finalize_native_run_epoch(
         // than offering it to a second teardown.
         if (!threw) outcome.captured = std::current_exception();
         return outcome;
+    }
+    if (borrow_to_release != 0) {
+        try {
+            if (device_settle_retained_caller_buffers_ctx_fn_ != nullptr) {
+                (void)device_settle_retained_caller_buffers_ctx_fn_(
+                    device_ctx_, borrow_to_release, run_epoch, borrow_safe_release ? 1 : 0
+                );
+            } else if (device_release_caller_buffers_ctx_fn_ != nullptr) {
+                (void)device_release_caller_buffers_ctx_fn_(
+                    device_ctx_, borrow_to_release, borrow_safe_release ? 0 : 1
+                );
+            }
+        } catch (...) {}
     }
 
     if (threw || outcome.fault != FinalizeFault::None) return outcome;
@@ -2489,8 +2666,33 @@ void ChipWorker::cleanup_native_runs_noexcept() noexcept {
 }
 
 size_t ChipWorker::abandon_unproven_native_run_storage() noexcept {
-    std::lock_guard<std::mutex> lk(native_run_mu_);
+    // Settle retained caller-buffer borrows one by one without heap allocation so low-memory
+    // teardown never throws from a noexcept abandonment path.
+    for (;;) {
+        uint64_t run_epoch = 0;
+        uint64_t borrow_id = 0;
+        {
+            std::lock_guard<std::mutex> lk(native_run_mu_);
+            for (const auto &entry : native_runs_) {
+                if (entry.second->attached_borrow_id != 0) {
+                    run_epoch = entry.first;
+                    borrow_id = entry.second->attached_borrow_id;
+                    entry.second->attached_borrow_id = 0;
+                    break;
+                }
+            }
+        }
+        if (borrow_id == 0) break;
+        try {
+            if (device_settle_retained_caller_buffers_ctx_fn_ != nullptr) {
+                (void)device_settle_retained_caller_buffers_ctx_fn_(device_ctx_, borrow_id, run_epoch, 0);
+            } else if (device_release_caller_buffers_ctx_fn_ != nullptr) {
+                (void)device_release_caller_buffers_ctx_fn_(device_ctx_, borrow_id, 1);
+            }
+        } catch (...) {}
+    }
     size_t abandoned = 0;
+    std::lock_guard<std::mutex> lk(native_run_mu_);
     for (const auto &entry : native_runs_) {
         const uint32_t slot = entry.second->slot_id;
         if (slot >= runtime_bufs_.size()) continue;
@@ -2688,12 +2890,69 @@ ChipWorker::CommSession *ChipWorker::create_comm_session(void *handle, void *str
 }
 
 int ChipWorker::destroy_comm_session(CommSession &session) {
-    if (comm_cleanup_unconfirmed_) return COMM_RECLAMATION_UNCONFIRMED;
+    if (has_irrecoverable_comm_failure()) {
+        if (session.handle != nullptr && comm_publish_cleanup_failure_fn_ != nullptr) {
+            comm_publish_cleanup_failure_fn_(session.handle);
+        }
+        return COMM_RECLAMATION_UNCONFIRMED;
+    }
     int rc = 0;
     const uint64_t session_id = reinterpret_cast<uint64_t>(session.handle);
-    const bool guarded = session.handle != nullptr && device_begin_domain_session_release_ctx_fn_ != nullptr;
-    if (guarded && device_begin_domain_session_release_ctx_fn_(device_ctx_, session_id) != 0) {
-        throw std::runtime_error("communication session is revoked or still in use");
+    const bool has_begin_guard = session.handle != nullptr && device_begin_domain_session_release_ctx_fn_ != nullptr;
+    bool guarded = has_begin_guard;
+    bool locally_deferred = has_retryable_comm_deferral();
+    if (guarded) {
+        const int begin_rc = device_begin_domain_session_release_ctx_fn_(device_ctx_, session_id);
+        if (begin_rc != 0) {
+            if (begin_rc == PTO_RUNTIME_ERR_INVALID_STATE && comm_defer_destroy_vote_fn_ != nullptr) {
+                locally_deferred = true;
+                guarded = false;
+            } else {
+                if (session.handle != nullptr && comm_publish_cleanup_failure_fn_ != nullptr) {
+                    comm_publish_cleanup_failure_fn_(session.handle);
+                }
+                throw std::runtime_error("communication session is revoked or still in use");
+            }
+        }
+    }
+    if (locally_deferred && comm_defer_destroy_vote_fn_ == nullptr) {
+        if (has_irrecoverable_comm_failure() && session.handle != nullptr &&
+            comm_publish_cleanup_failure_fn_ != nullptr) {
+            comm_publish_cleanup_failure_fn_(session.handle);
+        }
+        if (guarded) {
+            (void)device_finish_domain_session_release_ctx_fn_(
+                device_ctx_, session_id, SIMPLER_DOMAIN_RELEASE_UNCONFIRMED
+            );
+        }
+        throw std::runtime_error("communication resource reclamation is unconfirmed");
+    }
+    if (locally_deferred) {
+        if (session.handle == nullptr) return COMM_DOMAIN_ADMISSION_STOPPED;
+        try {
+            rc = comm_defer_destroy_vote_fn_(session.handle);
+        } catch (...) {
+            if (guarded) {
+                (void)device_finish_domain_session_release_ctx_fn_(
+                    device_ctx_, session_id, SIMPLER_DOMAIN_RELEASE_UNCONFIRMED
+                );
+            }
+            comm_reclamation_unconfirmed_ = true;
+            retain_unconfirmed_comm_cleanup();
+            throw;
+        }
+        if (guarded) {
+            const int outcome = rc == COMM_DOMAIN_ADMISSION_STOPPED ? SIMPLER_DOMAIN_RELEASE_DEFERRED :
+                                                                      SIMPLER_DOMAIN_RELEASE_UNCONFIRMED;
+            if (device_finish_domain_session_release_ctx_fn_(device_ctx_, session_id, outcome) != 0) {
+                rc = COMM_RECLAMATION_UNCONFIRMED;
+            }
+        }
+        if (rc == COMM_RECLAMATION_UNCONFIRMED) {
+            comm_reclamation_unconfirmed_ = true;
+            retain_unconfirmed_comm_cleanup();
+        }
+        return rc;
     }
     if (session.handle != nullptr && comm_destroy_fn_ != nullptr) {
         try {
@@ -2701,32 +2960,50 @@ int ChipWorker::destroy_comm_session(CommSession &session) {
         } catch (...) {
             comm_reclamation_unconfirmed_ = true;
             retain_unconfirmed_comm_cleanup();
-            if (guarded) (void)device_finish_domain_session_release_ctx_fn_(device_ctx_, session_id, 0);
+            if (guarded)
+                (void)device_finish_domain_session_release_ctx_fn_(
+                    device_ctx_, session_id, SIMPLER_DOMAIN_RELEASE_UNCONFIRMED
+                );
             throw;
         }
+        if (rc == COMM_DOMAIN_ADMISSION_STOPPED) {
+            if (!guarded || device_finish_domain_session_release_ctx_fn_(
+                                device_ctx_, session_id, SIMPLER_DOMAIN_RELEASE_DEFERRED
+                            ) == 0)
+                return rc;
+            comm_reclamation_unconfirmed_ = true;
+            retain_unconfirmed_comm_cleanup();
+            return COMM_RECLAMATION_UNCONFIRMED;
+        }
         if (rc == COMM_RECLAMATION_UNCONFIRMED) {
-            if (guarded) (void)device_finish_domain_session_release_ctx_fn_(device_ctx_, session_id, 0);
+            if (guarded)
+                (void)device_finish_domain_session_release_ctx_fn_(
+                    device_ctx_, session_id, SIMPLER_DOMAIN_RELEASE_UNCONFIRMED
+                );
             comm_reclamation_unconfirmed_ = true;
             retain_unconfirmed_comm_cleanup();
             return rc;
         }
     }
+    if (session.handle != nullptr && comm_destroy_fn_ != nullptr) {
+        if (reinterpret_cast<uint64_t>(session.handle) == base_comm_handle_) {
+            base_comm_handle_ = 0;
+        }
+        comm_session_index_.erase(reinterpret_cast<uint64_t>(session.handle));
+        session.handle = nullptr;
+        session.device_ctx = 0;
+        session.local_window_base = 0;
+        session.window_size = 0;
+    }
     if (guarded) {
-        const int settled = device_finish_domain_session_release_ctx_fn_(device_ctx_, session_id, rc == 0);
+        const int outcome = rc == 0 ? SIMPLER_DOMAIN_RELEASE_CONFIRMED : SIMPLER_DOMAIN_RELEASE_UNCONFIRMED;
+        const int settled = device_finish_domain_session_release_ctx_fn_(device_ctx_, session_id, outcome);
         if (rc != 0 || settled != 0) {
             comm_reclamation_unconfirmed_ = true;
             retain_unconfirmed_comm_cleanup();
             return COMM_RECLAMATION_UNCONFIRMED;
         }
     }
-    if (reinterpret_cast<uint64_t>(session.handle) == base_comm_handle_) {
-        base_comm_handle_ = 0;
-    }
-    comm_session_index_.erase(reinterpret_cast<uint64_t>(session.handle));
-    session.handle = nullptr;
-    session.device_ctx = 0;
-    session.local_window_base = 0;
-    session.window_size = 0;
     if (destroy_comm_stream_best_effort(session.stream, &rc) != 0) {
         retain_unconfirmed_comm_cleanup();
         return COMM_RECLAMATION_UNCONFIRMED;
@@ -2753,6 +3030,7 @@ uint64_t ChipWorker::create_base_comm(int rank, int nranks, const std::string &r
         if (destroy_comm_stream_best_effort(stream, &rc) != 0) retain_unconfirmed_comm_stream(stream);
         throw std::runtime_error("comm_init: duplicate comm handle");
     }
+    if (bind_urma_comm_fn_) bind_urma_comm_fn_(device_ctx_, handle);
     base_comm_handle_ = reinterpret_cast<uint64_t>(handle);
     return base_comm_handle_;
 }
@@ -2763,7 +3041,8 @@ void ChipWorker::clear_comm_sessions() {
         if (it->handle == nullptr && it->stream == nullptr) {
             continue;
         }
-        destroy_comm_session(*it);
+        if (destroy_comm_session(*it) == COMM_DOMAIN_ADMISSION_STOPPED)
+            throw CommTeardownDeferred("comm_destroy: a prepared Run still owns the domain");
         require_comm_cleanup_confirmed();
     }
     comm_sessions_.clear();
@@ -2852,11 +3131,25 @@ void ChipWorker::observe_native_ccu_producers() {
     }
 }
 
+bool ChipWorker::has_irrecoverable_comm_failure() const noexcept {
+    return comm_cleanup_unconfirmed_ || ccu_cleanup_unconfirmed_ || comm_reclamation_unconfirmed_ ||
+           (run_lane_ != nullptr && run_lane_->poisoned() && !ccu_terminal_reclaimed_ && !terminal_reclamation_fenced_);
+}
+
+bool ChipWorker::has_retryable_comm_deferral() const noexcept {
+    return unconfirmed_ccu_run_count_ != 0 || terminal_reclamation_fenced_ || unproven_native_run_count() != 0;
+}
+
+void ChipWorker::require_comm_reclamation_permanently_safe() const {
+    if (has_irrecoverable_comm_failure() || terminal_reclamation_fenced_ || unconfirmed_ccu_run_count_ != 0 ||
+        (run_lane_ != nullptr && run_lane_->poisoned() && !ccu_terminal_reclaimed_)) {
+        throw std::runtime_error("communication resource reclamation is unconfirmed");
+    }
+}
+
 void ChipWorker::require_comm_reclamation_safe() const {
-    require_comm_cleanup_confirmed();
-    if (terminal_reclamation_fenced_ || comm_reclamation_unconfirmed_ ||
-        (run_lane_ != nullptr && run_lane_->poisoned() && !ccu_terminal_reclaimed_) ||
-        unproven_native_run_count() != 0) {
+    require_comm_reclamation_permanently_safe();
+    if (unproven_native_run_count() != 0) {
         throw std::runtime_error("communication resource reclamation is unconfirmed");
     }
 }
@@ -3000,6 +3293,11 @@ bool ChipWorker::borrow_caller_device_spans(uint64_t borrow_id, const CallerDevi
 void ChipWorker::release_caller_device_borrow(uint64_t borrow_id, bool keep) noexcept {
     if (device_release_caller_buffers_ctx_fn_ == nullptr) return;
     device_release_caller_buffers_ctx_fn_(device_ctx_, borrow_id, keep ? 1 : 0);
+}
+
+void ChipWorker::retain_retryable_caller_device_borrow(uint64_t borrow_id, uint64_t run_epoch) noexcept {
+    if (device_retain_caller_buffers_retryable_ctx_fn_ == nullptr) return;
+    device_retain_caller_buffers_retryable_ctx_fn_(device_ctx_, borrow_id, run_epoch);
 }
 
 void ChipWorker::copy_to(uint64_t dst, uint64_t src, size_t size) {
@@ -3468,19 +3766,73 @@ void ChipWorker::comm_abort_domain_windows(
 void ChipWorker::release_domain_windows(
     uint64_t comm_handle, uint64_t allocation_id, size_t rank_count, uint32_t domain_rank, bool abort_initialization
 ) {
-    require_comm_reclamation_safe();
+    if (has_irrecoverable_comm_failure()) {
+        if (comm_handle != 0 && comm_publish_cleanup_failure_fn_ != nullptr) {
+            comm_publish_cleanup_failure_fn_(reinterpret_cast<void *>(comm_handle));
+        }
+        throw std::runtime_error("communication resource reclamation is unconfirmed");
+    }
+    if ((abort_initialization || comm_defer_domain_release_vote_fn_ == nullptr) && has_retryable_comm_deferral()) {
+        throw std::runtime_error("communication resource reclamation is unconfirmed");
+    }
     const auto release = abort_initialization ? comm_abort_domain_windows_fn_ : comm_release_domain_windows_fn_;
     const char *operation = abort_initialization ? "comm_abort_domain_windows" : "comm_release_domain_windows";
     if (release == nullptr) {
         throw std::runtime_error(std::string(operation) + " is not supported by this runtime");
     }
     bool enrolled = false;
+    bool locally_deferred = !abort_initialization && has_retryable_comm_deferral();
     if (device_domain_owner_registered_ctx_fn_ != nullptr) {
         const int registered = device_domain_owner_registered_ctx_fn_(device_ctx_, comm_handle, allocation_id);
         if (registered != 0 && registered != 1) throw std::runtime_error("comm allocation owner lookup failed");
         enrolled = registered == 1;
-        if (enrolled && device_begin_domain_release_ctx_fn_(device_ctx_, comm_handle, allocation_id) != 0)
-            throw std::runtime_error("comm allocation is revoked or still in use");
+        if (enrolled) {
+            const int begin_rc = device_begin_domain_release_ctx_fn_(device_ctx_, comm_handle, allocation_id);
+            if (begin_rc != 0) {
+                if (!abort_initialization && begin_rc == PTO_RUNTIME_ERR_INVALID_STATE &&
+                    comm_defer_domain_release_vote_fn_ != nullptr) {
+                    locally_deferred = true;
+                    enrolled = false;
+                } else {
+                    if (comm_handle != 0 && comm_publish_cleanup_failure_fn_ != nullptr) {
+                        comm_publish_cleanup_failure_fn_(reinterpret_cast<void *>(comm_handle));
+                    }
+                    throw std::runtime_error("comm allocation is revoked or still in use");
+                }
+            }
+        }
+    }
+    if (locally_deferred) {
+        int defer_rc = 0;
+        try {
+            defer_rc = comm_defer_domain_release_vote_fn_(
+                reinterpret_cast<void *>(comm_handle), allocation_id, rank_count, domain_rank
+            );
+        } catch (...) {
+            if (enrolled) {
+                (void)device_finish_domain_release_ctx_fn_(
+                    device_ctx_, comm_handle, allocation_id, SIMPLER_DOMAIN_RELEASE_UNCONFIRMED
+                );
+            }
+            comm_reclamation_unconfirmed_ = true;
+            retain_unconfirmed_comm_cleanup();
+            throw;
+        }
+        if (enrolled) {
+            const int outcome = defer_rc == COMM_DOMAIN_ADMISSION_STOPPED ? SIMPLER_DOMAIN_RELEASE_DEFERRED :
+                                                                            SIMPLER_DOMAIN_RELEASE_UNCONFIRMED;
+            if (device_finish_domain_release_ctx_fn_(device_ctx_, comm_handle, allocation_id, outcome) != 0) {
+                defer_rc = COMM_RECLAMATION_UNCONFIRMED;
+            }
+        }
+        if (defer_rc == COMM_RECLAMATION_UNCONFIRMED) {
+            comm_reclamation_unconfirmed_ = true;
+            retain_unconfirmed_comm_cleanup();
+        }
+        if (defer_rc == COMM_DOMAIN_ADMISSION_STOPPED) {
+            throw CommTeardownDeferred(std::string(operation) + " deferred while local use remains active");
+        }
+        throw std::runtime_error(std::string(operation) + " failed with code " + std::to_string(defer_rc));
     }
     int rc = 0;
     try {
@@ -3488,17 +3840,27 @@ void ChipWorker::release_domain_windows(
     } catch (...) {
         comm_reclamation_unconfirmed_ = true;
         retain_unconfirmed_comm_cleanup();
-        if (enrolled) (void)device_finish_domain_release_ctx_fn_(device_ctx_, comm_handle, allocation_id, 0);
+        if (enrolled)
+            (void)device_finish_domain_release_ctx_fn_(
+                device_ctx_, comm_handle, allocation_id, SIMPLER_DOMAIN_RELEASE_UNCONFIRMED
+            );
         throw;
     }
     if (rc == COMM_RECLAMATION_UNCONFIRMED) retain_unconfirmed_comm_cleanup();
     if (enrolled) {
-        const int settled = device_finish_domain_release_ctx_fn_(device_ctx_, comm_handle, allocation_id, rc == 0);
-        if (rc != 0 || settled != 0) {
+        const bool deferred = rc == COMM_DOMAIN_ADMISSION_STOPPED;
+        const int outcome = deferred ? SIMPLER_DOMAIN_RELEASE_DEFERRED :
+                            rc == 0  ? SIMPLER_DOMAIN_RELEASE_CONFIRMED :
+                                       SIMPLER_DOMAIN_RELEASE_UNCONFIRMED;
+        const int settled = device_finish_domain_release_ctx_fn_(device_ctx_, comm_handle, allocation_id, outcome);
+        if (settled != 0 || (rc != 0 && !deferred)) {
             comm_reclamation_unconfirmed_ = true;
             retain_unconfirmed_comm_cleanup();
             throw std::runtime_error("comm allocation release is unconfirmed");
         }
+    }
+    if (rc == COMM_DOMAIN_ADMISSION_STOPPED) {
+        throw CommTeardownDeferred(std::string(operation) + " deferred by collective teardown vote");
     }
     if (rc != 0) {
         throw std::runtime_error(std::string(operation) + " failed with code " + std::to_string(rc));
@@ -3591,14 +3953,26 @@ void ChipWorker::comm_barrier(uint64_t comm_handle) {
 }
 
 void ChipWorker::comm_destroy(uint64_t comm_handle) {
-    require_comm_reclamation_safe();
+    if (has_irrecoverable_comm_failure()) {
+        if (CommSession *live = find_comm_session(comm_handle);
+            live != nullptr && live->handle != nullptr && comm_publish_cleanup_failure_fn_ != nullptr) {
+            comm_publish_cleanup_failure_fn_(live->handle);
+        }
+        throw std::runtime_error("communication resource reclamation is unconfirmed");
+    }
+    if (comm_defer_destroy_vote_fn_ == nullptr && has_retryable_comm_deferral()) {
+        throw std::runtime_error("communication resource reclamation is unconfirmed");
+    }
     CommSession *session = find_comm_session(comm_handle);
     if (session == nullptr) {
         CommSession untracked;
         untracked.handle = reinterpret_cast<void *>(comm_handle);
         const int rc = destroy_comm_session(untracked);
-        if (rc == COMM_RECLAMATION_UNCONFIRMED) {
-            create_comm_session(reinterpret_cast<void *>(comm_handle), untracked.stream, false);
+        if (rc == COMM_DOMAIN_ADMISSION_STOPPED) {
+            throw CommTeardownDeferred("comm_destroy deferred while local use or peer activity remains active");
+        }
+        if (rc == COMM_RECLAMATION_UNCONFIRMED && (untracked.handle != nullptr || untracked.stream != nullptr)) {
+            create_comm_session(untracked.handle, untracked.stream, false);
         }
         if (rc != 0) {
             throw std::runtime_error("comm_destroy failed with code " + std::to_string(rc));
@@ -3611,6 +3985,9 @@ void ChipWorker::comm_destroy(uint64_t comm_handle) {
     }
 
     int rc = destroy_comm_session(*session);
+    if (rc == COMM_DOMAIN_ADMISSION_STOPPED) {
+        throw CommTeardownDeferred("comm_destroy deferred while local use or peer activity remains active");
+    }
     while (!comm_sessions_.empty() && comm_sessions_.back().handle == nullptr &&
            comm_sessions_.back().stream == nullptr) {
         comm_sessions_.pop_back();
@@ -3622,13 +3999,25 @@ void ChipWorker::comm_destroy(uint64_t comm_handle) {
 }
 
 void ChipWorker::comm_destroy_all() {
-    require_comm_reclamation_safe();
+    if (has_irrecoverable_comm_failure()) {
+        if (comm_publish_cleanup_failure_fn_ != nullptr) {
+            for (const auto &session : comm_sessions_) {
+                if (session.handle != nullptr) comm_publish_cleanup_failure_fn_(session.handle);
+            }
+        }
+        throw std::runtime_error("communication resource reclamation is unconfirmed");
+    }
+    if (comm_defer_destroy_vote_fn_ == nullptr && has_retryable_comm_deferral()) {
+        throw std::runtime_error("communication resource reclamation is unconfirmed");
+    }
     int first_rc = 0;
     for (auto it = comm_sessions_.rbegin(); it != comm_sessions_.rend(); ++it) {
         if (it->handle == nullptr && it->stream == nullptr) {
             continue;
         }
         int rc = destroy_comm_session(*it);
+        if (rc == COMM_DOMAIN_ADMISSION_STOPPED)
+            throw CommTeardownDeferred("comm_destroy_all: a prepared Run still owns the domain");
         if (rc == COMM_RECLAMATION_UNCONFIRMED) {
             throw std::runtime_error("comm_destroy_all: communication cleanup is unconfirmed");
         }

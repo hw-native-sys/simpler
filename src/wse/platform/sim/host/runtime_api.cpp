@@ -1236,6 +1236,7 @@ int simpler_wait_run_completion(DeviceContextHandle ctx, RuntimeHandle runtime) 
         } else if (state->runtime != nullptr) {
             const int release_rc = release_run_bindings_impl(state->runtime.get(), &state->host_api);
             if (release_rc != 0) return release_rc;
+            state->bindings_released = true;
             state->active_execution->prepared->runtime = nullptr;
             state->runtime.reset();
         }
@@ -1353,6 +1354,7 @@ static int finalize_native_run(DeviceContextHandle ctx, RuntimeHandle runtime, b
     emit_native_run_runner_wall(state);
 
     int validation_rc = PTO_RUNTIME_ERR_INTERNAL;
+    bool bindings_released = state->bindings_released;
     try {
         if (attach_rc == 0) {
             {
@@ -1374,6 +1376,10 @@ static int finalize_native_run(DeviceContextHandle ctx, RuntimeHandle runtime, b
                 // after output delivery or its refusal has ended that reader.
                 const int release_rc =
                     state->runtime != nullptr ? release_run_bindings_impl(state->runtime.get(), &state->host_api) : 0;
+                if (release_rc == 0) {
+                    state->bindings_released = true;
+                    bindings_released = true;
+                }
                 if (validation_rc == 0) validation_rc = release_rc;
             }
             if (launched && execution_rc == 0 && !state->execution_retired) emit_device_phase_markers(state->runner);
@@ -1393,11 +1399,16 @@ static int finalize_native_run(DeviceContextHandle ctx, RuntimeHandle runtime, b
         state->runner_claimed = false;
     }
     if (state->retired_host_staging != nullptr) state->runner->free_tensor(state->retired_host_staging);
+    const bool last_use_proved = launched && state->physical_complete && bindings_released;
     state->runner->release_run_result(state->descriptor.run_epoch);
+    static_assert(sizeof(SimNativeRunContext) >= kNativeRunLastUseProvedBytes);
+    void *storage = state;
     destroy_native_run_context(state);
+    std::memset(storage, 0, kNativeRunLastUseProvedBytes);
+    if (last_use_proved) publish_proved_last_use(storage, run_epoch);
     emit_native_run_host_wall(trace_inv, trace_hid, trace_start_ns);
     if (validation_rc != 0) return validation_rc;
-    if (no_submission && !launched) publish_released_preparation(state, run_epoch);
+    if (!last_use_proved && no_submission && !launched) publish_released_preparation(state, run_epoch);
     return launched ? execution_rc : 0;
 } catch (...) {
     return PTO_RUNTIME_ERR_INTERNAL;

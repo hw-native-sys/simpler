@@ -342,7 +342,9 @@ class KernelCompiler:
             str(self.project_root / "src" / "common"),
         ]
         if self.platform in ("a5", "a5sim"):
-            include_dirs.append(str(self.project_root / "src" / "a5" / "runtime"))
+            include_dirs.extend(
+                [str(self.platform_dir / "include"), str(self.platform_dir.parent / "runtime" / "common")]
+            )
         return include_dirs
 
     def _incore_feature_defines(self) -> list[str]:

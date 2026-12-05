@@ -54,6 +54,7 @@ import _task_interface as _ti_module  # pyright: ignore[reportMissingImports]
 from _task_interface import (  # pyright: ignore[reportMissingImports]
     COMM_CONTEXT_ABI,
     MAILBOX_ARGS_CAPACITY,
+    MAILBOX_ERROR_DEFERRED,
     MAILBOX_ERROR_MSG_SIZE,
     MAILBOX_FRAME_SIZE,
     MAILBOX_OFF_ERROR_MSG,
@@ -78,10 +79,12 @@ from _task_interface import (  # pyright: ignore[reportMissingImports]
     ChipCallable,
     ChipStorageTaskArgs,
     ChipTensor,
+    CommTeardownDeferred,
     CoreCallable,
     DataType,
     DeviceMemoryInfo,
     ExecutionContextRefused,
+    NativeRunWaitIncomplete,
     ProvenanceTable,
     RunPreparationRefused,
     RuntimeEnv,
@@ -239,7 +242,9 @@ __all__ = [
     "DataType",
     "DeviceMemoryInfo",
     "ExecutionContextRefused",
+    "NativeRunWaitIncomplete",
     "RunPreparationRefused",
+    "CommTeardownDeferred",
     "get_element_size",
     "get_dtype_name",
     "MAX_TENSOR_DIMS",
@@ -280,6 +285,7 @@ __all__ = [
     "MAILBOX_FRAME_SIZE",
     "MAILBOX_OFF_ERROR_MSG",
     "MAILBOX_ERROR_MSG_SIZE",
+    "MAILBOX_ERROR_DEFERRED",
     "MAILBOX_STATE_VALUES",
     "MAILBOX_PREPARATION_DISPOSITION_VALUES",
     "MAILBOX_ARGS_CAPACITY",
@@ -1166,6 +1172,16 @@ class ChipDomainContext:
 CommDomainMember = GlobalDomainMember
 
 
+class _DomainReleaseAttempt:
+    """One in-flight domain release attempt with its own immutable completion outcome."""
+
+    __slots__ = ("done", "outcome")
+
+    def __init__(self) -> None:
+        self.done = threading.Event()
+        self.outcome: BaseException | None = None
+
+
 class CommDomainHandle:
     """User-facing handle for one dynamically-allocated CommDomain.
 
@@ -1213,6 +1229,10 @@ class CommDomainHandle:
         "_release_scope",
         "_use_fn",
         "_released",
+        "_release_deferred",
+        "_release_state_cv",
+        "_active_release_attempt",
+        "_release_complete",
         "_freed",
         "members",
         "buffers",
@@ -1297,6 +1317,10 @@ class CommDomainHandle:
         self.attachments = tuple(attachments)
         self._config = None
         self._released = False
+        self._release_deferred = False
+        self._release_state_cv = threading.Condition()
+        self._active_release_attempt: _DomainReleaseAttempt | None = None
+        self._release_complete = False
         self._freed = False
         self._ref = ref
         self.requested_window_size = self.mapping_size if requested_window_size is None else int(requested_window_size)
@@ -1423,6 +1447,39 @@ class CommDomainHandle:
         """
         return self._freed
 
+    def _mark_release_deferred(self) -> None:
+        with self._release_state_cv:
+            self._release_complete = False
+            self._release_deferred = True
+
+    def _run_release_attempt(self, attempt: _DomainReleaseAttempt, prev_deferred: bool) -> None:
+        outcome: BaseException | None = None
+        entered_backend = False
+        try:
+            seal_host_mappings(self._host_mappings)
+            self._released = True
+            assert self._release_fn is not None
+            entered_backend = True
+            self._release_fn(self)
+        except BaseException as exc:  # noqa: BLE001
+            outcome = exc
+            raise
+        finally:
+            with self._release_state_cv:
+                attempt.outcome = outcome
+                if self._active_release_attempt is attempt:
+                    self._active_release_attempt = None
+                if outcome is None:
+                    self._release_complete = True
+                    self._release_deferred = False
+                elif isinstance(outcome, CommTeardownDeferred):
+                    self._release_complete = False
+                    self._release_deferred = True
+                else:
+                    self._release_complete = entered_backend
+                    self._release_deferred = prev_deferred if not entered_backend else False
+                attempt.done.set()
+
     def release(self) -> None:
         """Mark this handle for collective release.  Idempotent.
 
@@ -1444,15 +1501,34 @@ class CommDomainHandle:
             raise RuntimeError("cannot release a domain from its initializer")
         if self.borrowed:
             raise RuntimeError("borrowed domain handles cannot release their owner")
-        if self._released:
-            return
-        with self._release_scope(self):
-            if self._released:
+        while True:
+            with self._release_state_cv:
+                if self._release_complete and not self._release_deferred:
+                    return
+                active = self._active_release_attempt
+            if active is not None:
+                active.done.wait()
+                if active.outcome is not None:
+                    raise active.outcome
                 return
-            seal_host_mappings(self._host_mappings)
-            self._released = True
-            assert self._release_fn is not None
-            self._release_fn(self)
+            joined: _DomainReleaseAttempt | None = None
+            with self._release_scope(self):
+                with self._release_state_cv:
+                    if self._release_complete and not self._release_deferred:
+                        return
+                    if self._active_release_attempt is not None:
+                        joined = self._active_release_attempt
+                    else:
+                        attempt = _DomainReleaseAttempt()
+                        self._active_release_attempt = attempt
+                        prev_deferred = self._release_deferred
+                if joined is None:
+                    self._run_release_attempt(attempt, prev_deferred)
+                    return
+            joined.done.wait()
+            if joined.outcome is not None:
+                raise joined.outcome
+            return
 
     def __enter__(self) -> CommDomainHandle:
         if self.borrowed:
