@@ -14,7 +14,6 @@ import hashlib
 import json
 import os
 import struct
-import time
 from pathlib import Path
 
 import torch
@@ -151,6 +150,58 @@ def kv_offset(layer, group, kind, position):
     return ((((layer * KV_HEADS + group) * 2 + kind) * CONTEXT + position) * HEAD) * 2
 
 
+def memory_annotations(layout, restored_scratch_bytes):
+    regions = []
+
+    def add(location, name, kind, offset, size, *, from_host=False):
+        if size:
+            regions.append(
+                {**location, "name": name, "kind": kind, "offset": offset, "bytes": size, "host_origin": from_host}
+            )
+
+    scratch = []
+    cursor = layout["scratch_offset"]
+    for field in layout["scratch"]:
+        name, start = field["name"], field["offset"]
+        if start > cursor:
+            scratch.append(("Scratch padding", "runtime_sync", cursor, start))
+        kind = "activation"
+        if name == "kv_page":
+            kind = "kv_cache"
+        elif name in ("ffn_tiles", "gate_lengths", "gemv_alignment"):
+            kind = "runtime_sync"
+        cursor = start + field["bytes"]
+        scratch.append((name, kind, start, cursor))
+    for core in layout["cores"]:
+        local = {"memory": "local", "core_id": core["core_id"]}
+        cursor = core["metadata_bytes"]
+        add(local, "Weight index", "runtime_sync", 0, cursor, from_host=True)
+        for shard in core["weights"]:
+            offset = shard["offset"]
+            add(local, "Weight image padding", "runtime_sync", cursor, offset - cursor, from_host=True)
+            add(local, shard["name"], "weight", offset, shard["bytes"], from_host=True)
+            cursor = offset + shard["bytes"]
+        initialized_end = core["scratch_offset"] + restored_scratch_bytes
+        for name, kind, start, end in scratch:
+            # A single-layer snapshot can end in the middle of a scratch field.
+            split = min(end, max(start, initialized_end))
+            add(local, name, kind, start, split - start, from_host=True)
+            add(local, name, kind, split, end - split)
+    for layer in range(LAYERS):
+        for head in range(KV_HEADS):
+            for index, name in enumerate(("K", "V")):
+                add(
+                    {"memory": "global"},
+                    f"L{layer:02d} {name} head {head}",
+                    "kv_cache",
+                    kv_offset(layer, head, index, 0),
+                    CONTEXT * HEAD * 2,
+                    from_host=True,
+                )
+    add({"memory": "sync"}, "Qwen readiness words", "runtime_sync", layout["sync"]["offset"], layout["sync"]["bytes"])
+    return {"title": "Qwen3-1.7B decode", "regions": regions}
+
+
 def stage_range(layer):
     return (0 if layer == 0 else 1, len(PHASES) if layer == LAYERS - 1 else PHASES.index("O_FFN_DOWN") + 1)
 
@@ -275,30 +326,15 @@ def launch_calendar(worker, handle, windows, global_mem, plan, token_at_position
     config = CallConfig()
     config.output_prefix = str(target)
     config.enable_chip_swimlane = level
-    begin = time.monotonic_ns()
     worker.run(handle, args, config)
-    write_json(target / "host_time.json", {"begin_ns": begin, "end_ns": time.monotonic_ns()})
 
 
-def collect_logits(worker, root, windows, meta, *, readbacks=None):
+def collect_logits(worker, root, windows, meta):
     norm = scratch_data(worker, root, "normalized", torch.bfloat16, HIDDEN).float()
-    shards = []
-    for core, (window, weights) in enumerate(zip(windows, meta, strict=True)):
-        begin = time.monotonic_ns() if readbacks is not None else 0
-        shard = scratch_data(worker, window, "logits", torch.bfloat16, weights.vocab_count)
-        if readbacks is not None:
-            readbacks.append(
-                {
-                    "core_id": core,
-                    "offset": SCRATCH_OFFSET + Scratch.logits.offset,
-                    "bytes": shard.nbytes,
-                    "begin_ns": begin,
-                    "end_ns": time.monotonic_ns(),
-                    "token_begin": weights.vocab_first,
-                    "token_end": weights.vocab_first + weights.vocab_count,
-                }
-            )
-        shards.append(shard)
+    shards = [
+        scratch_data(worker, window, "logits", torch.bfloat16, weights.vocab_count)
+        for window, weights in zip(windows, meta, strict=True)
+    ]
     logits = torch.cat(shards).float()
     if logits.numel() != VOCAB:
         raise ValueError("vocabulary partition does not cover the output")
@@ -353,12 +389,10 @@ def run(options):
     out = options.out.resolve()
     out.mkdir(parents=True, exist_ok=True)
     # DynamoRIO opens its raw data file before starting the application.
-    existing = [p for p in out.rglob("*") if p.is_file() and p.name != "memory_access_records.jsonl"]
+    active_raw = out / "memory_access_records.jsonl" if os.environ.get("SIMPLER_WSE_MEMORY_CAPTURE_ID") else None
+    existing = [p for p in out.rglob("*") if p.is_file() and p != active_raw]
     if existing:
         raise ValueError(f"choose a new output directory: {existing[0]} already exists")
-    transfers = out / "transfers"
-    transfers.mkdir()
-    os.environ["QWEN_TRACE_DIR"] = str(transfers)
     token_tensor, position_tensor, token, position, previous_hidden, prefix = read_inputs(options)
     layers = list(range(LAYERS)) if options.layer is None else [options.layer]
     if options.stages is not None and options.layer is None:
@@ -386,22 +420,23 @@ def run(options):
         cache = torch.zeros((LAYERS, KV_HEADS, 2, CONTEXT, HEAD), dtype=torch.bfloat16)
         for kind, name in enumerate(("key", "value")):
             cache[:, :, kind, :position] = prefix[name].permute(0, 2, 1, 3)
-        kv_start = time.monotonic_ns()
         worker.copy_to(global_mem, cache)
         geometry["global_kv"].update(
             base=global_mem.base,
             window_bytes=global_mem.nbytes,
-            host_copy={"offset": 0, "bytes": cache.nbytes, "begin_ns": kv_start, "end_ns": time.monotonic_ns()},
+            host_copy={"offset": 0, "bytes": cache.nbytes},
         )
-        write_json(out / "layout.json", geometry)
         handle = worker.register(binary)
         state = load_file(str(options.state)) if options.state else None
         hidden_rows, keys, values = [], [], []
         norm, logits, greedy = None, None, None
-        readbacks = []
         plan = plan_calendar(layers, options.stages)
         down_words = down_placement_words(meta, layers)
         restore_layer(worker, windows, global_mem, plan[0], state, previous_hidden, token, position)
+        restored_bytes = SINGLE_LAYER_SCRATCH_BYTES if state is not None else 0
+        if previous_hidden is not None:
+            restored_bytes = previous_hidden.nbytes
+        write_json(out / "memory_annotations.json", memory_annotations(geometry, restored_bytes))
         launch_calendar(worker, handle, windows, global_mem, plan, (token, position), options.level, out, down_words)
         collect_ffn_tiles(worker, windows, meta, plan, out)
         trace = json.loads((out / "wse_sram.json").read_text())
@@ -442,9 +477,8 @@ def run(options):
                     str(options.save_state),
                 )
             if layer == LAYERS - 1 and (len(layers) > 1 or stop == len(PHASES)):
-                norm, logits, greedy = collect_logits(worker, root, windows, meta, readbacks=readbacks)
+                norm, logits, greedy = collect_logits(worker, root, windows, meta)
 
-        geometry["logits_readbacks"] = readbacks
         write_json(out / "layout.json", geometry)
 
         actual = {
@@ -462,7 +496,6 @@ def run(options):
             out / "manifest.json",
             {
                 "model": "Qwen3-1.7B",
-                "logits_readback_bytes": sum(copy["bytes"] for copy in readbacks),
                 "mode": options.mode,
                 "attention_output": "row_sharded",
                 "attention_residual": "lane_archive_pull",
@@ -491,7 +524,6 @@ def run(options):
                 "kv_page_rows": KV_PAGE_ROWS,
                 "attention_rms_last_publisher": len(layers) > 1,
                 "gate_up_early_compute": len(layers) > 1,
-                "gate_chunk_trace": len(layers) > 1,
                 "gate_columns": [list(meta[0].gate_partners[layer]) for layer in layers] if len(layers) > 1 else [],
                 "gate_column_split": GATE_COLUMN_SPLIT if len(layers) > 1 else 0,
                 "packed_gate_carry": len(layers) > 1,

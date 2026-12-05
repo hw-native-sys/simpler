@@ -9,9 +9,11 @@
 """Correlate measured WSE memory operands with physical execution and optional caller annotations."""
 
 import json
+from bisect import bisect_left, bisect_right
 from collections import defaultdict
+from itertools import accumulate
 
-from . import PTO_MEMORY_INSTRUCTIONS
+from . import PTO_MEMORY_INSTRUCTIONS, selected_tasks
 from .sync_events import append_kernel_sync, kernel_sync_evidence
 
 KINDS = {"weight", "kv_cache", "activation", "runtime_sync"}
@@ -58,6 +60,7 @@ def _swimlane_slices(swimlane):
         slices.append(
             {
                 "label": event["name"],
+                "task": key[0],
                 "core": args["core_id"],
                 "pe": args["pe_id"],
                 "start": round(event["ts"] * 1000),
@@ -69,6 +72,8 @@ def _swimlane_slices(swimlane):
 
 
 def _scope_coverage(capture, origin, indexed, slices, issues):
+    tasks = selected_tasks(capture)
+    expected = sum(not tasks or s["task"] in tasks for s in slices)
     matched = {}
     for row in capture["kernel_scopes"]:
         start = _integer(row, "begin_ns") - origin
@@ -76,6 +81,8 @@ def _scope_coverage(capture, origin, indexed, slices, issues):
         if end < start:
             raise ValueError("kernel capture scope ends before it begins")
         key = tuple(_integer(row, k) for k in ("task_id", "block_idx", "core_id", "pe_id"))
+        if tasks and key[0] not in tasks:
+            raise ValueError(f"unexpected kernel capture for unselected task {key[0]}")
         hits = [i for i in indexed[key] if slices[i]["start"] <= start and end <= slices[i]["end"]]
         if len(hits) != 1 or hits[0] in matched:
             issues.append(
@@ -83,23 +90,46 @@ def _scope_coverage(capture, origin, indexed, slices, issues):
             )
             continue
         matched[hits[0]] = start, end
-    missing = len(slices) - len(matched)
+    missing = expected - len(matched)
     if missing:
         issues.append(_diagnostic("error", f"Missing memory capture scopes for {missing} PE execution intervals."))
-    return matched
+    return matched, expected
 
 
 def _diagnostic(severity, message):
     return {"severity": severity, "message": message}
 
 
-def _unannotated_bytes(start, end, hits):
-    cursor, missing = start, 0
-    for region in sorted(hits, key=lambda r: r["start"]):
-        lo, hi = max(region["start"], start), min(region["end"], end)
-        missing += max(0, lo - cursor)
-        cursor = max(cursor, hi)
-    return missing + end - cursor
+class _WindowRegions:
+    def __init__(self, regions, ids):
+        self.intervals = sorted((regions[i]["start"], regions[i]["end"], i) for i in ids)
+        self.starts = [start for start, _, _ in self.intervals]
+        # A long annotation can extend past several shorter ones that start later.
+        self.max_ends = list(accumulate((end for _, end, _ in self.intervals), max))
+
+    def annotate(self, spans):
+        lo, hi = spans[0][0], spans[-1][1]
+        first = bisect_right(self.max_ends, lo)
+        stop = bisect_left(self.starts, hi, first)
+        if stop == first + 1:
+            start, end, region_id = self.intervals[first]
+            if start <= lo and hi <= end:
+                return [region_id], 0
+
+        matched = set()
+        missing = 0
+        for lo, hi in spans:
+            first = bisect_right(self.max_ends, lo, first, stop)
+            cursor = lo
+            for i in range(first, bisect_left(self.starts, hi, first, stop)):
+                start, end, region_id = self.intervals[i]
+                if end <= lo:
+                    continue
+                matched.add(region_id)
+                missing += max(0, start - cursor)
+                cursor = max(cursor, min(hi, end))
+            missing += hi - cursor
+        return sorted(matched), missing
 
 
 def _regions(annotations, windows, issues, home_domain):
@@ -130,7 +160,7 @@ def _regions(annotations, windows, issues, home_domain):
                 "host": row.get("host_origin") is True,
             }
         )
-    return groups, regions
+    return {window: _WindowRegions(regions, ids) for window, ids in groups.items()}, regions
 
 
 def _footprint(row):
@@ -262,19 +292,6 @@ def _verify_dma_coverage(accesses, completions, mode):
         raise ValueError("DMA access capture is missing a completed transfer operand")
 
 
-def _annotate_footprint(regions, window_regions, spans):
-    region_ids = [
-        i for i in window_regions if any(regions[i]["start"] < hi and lo < regions[i]["end"] for lo, hi in spans)
-    ]
-    unannotated = sum(
-        _unannotated_bytes(
-            lo, hi, (regions[i] for i in region_ids if regions[i]["start"] < hi and lo < regions[i]["end"])
-        )
-        for lo, hi in spans
-    )
-    return region_ids, unannotated
-
-
 def _empty_calls(capture, origin, indexed, scopes, issues):
     complete = True
     empty_calls = []
@@ -330,9 +347,12 @@ def correlate_accesses(capture, swimlane, annotations=None):  # noqa: PLR0912
     home_domain = capture.get("gm_domain_id") if "global" not in windows else None
     groups, regions = _regions(annotations, windows, issues, home_domain)
     origin, indexed, slices = _swimlane_slices(swimlane)
-    scopes = _scope_coverage(capture, origin, indexed, slices, issues)
-    complete = bool(scopes) and len(slices) == len(scopes) == len(capture["kernel_scopes"])
-    if not slices and not capture["kernel_scopes"]:
+    tasks = selected_tasks(capture)
+    scopes, required_scopes = _scope_coverage(capture, origin, indexed, slices, issues)
+    # A local L3 dispatch can execute only tasks outside the process-wide selection.
+    outside_selection = bool(tasks and not required_scopes)
+    complete = (bool(scopes) or outside_selection) and required_scopes == len(scopes) == len(capture["kernel_scopes"])
+    if not required_scopes and not capture["kernel_scopes"] and not outside_selection:
         issues.append(
             _diagnostic("error", "No PE execution interval establishes coverage. Remote traffic totals are unknown.")
         )
@@ -350,6 +370,7 @@ def correlate_accesses(capture, swimlane, annotations=None):  # noqa: PLR0912
     totals = {"read": 0, "write": 0}
     traffic = defaultdict(lambda: defaultdict(lambda: {"read": 0, "write": 0}))
     used = set(groups)
+    empty_regions = _WindowRegions([], [])
     for sequence, row in enumerate(capture["accesses"]):
         address = _window(row)
         spans = _footprint(row)
@@ -369,7 +390,7 @@ def correlate_accesses(capture, swimlane, annotations=None):  # noqa: PLR0912
             issues.append(_diagnostic("error", f"Record #{sequence + 1} exceeds window {address} at [{start}, {end})."))
         used.add(address)
         stamp = _integer(row, "monotonic_ns") - origin
-        region_ids, unannotated = _annotate_footprint(regions, groups[address], spans)
+        region_ids, unannotated = groups.get(address, empty_regions).annotate(spans)
         if annotated and unannotated:
             issues.append(
                 _diagnostic("warning", f"Record #{sequence + 1} has {unannotated} B outside the annotated ranges.")
@@ -453,10 +474,11 @@ def correlate_accesses(capture, swimlane, annotations=None):  # noqa: PLR0912
             )
         )
     accesses.sort(key=lambda a: a["stamp"])
+    # Application expectations describe the complete workload.
     expected = {
         op: _integer(annotations, f"expected_remote_{op}_bytes")
         for op in totals
-        if f"expected_remote_{op}_bytes" in annotations
+        if not tasks and f"expected_remote_{op}_bytes" in annotations
     }
     for op, count in expected.items():
         if complete and detail != "tile_only" and count != totals[op]:
@@ -466,16 +488,26 @@ def correlate_accesses(capture, swimlane, annotations=None):  # noqa: PLR0912
                 )
             )
     sync, protocols = kernel_sync_evidence(
-        capture, annotations, accesses, origin, indexed, scopes, lambda r: _window(r, home_domain), complete
+        capture,
+        annotations,
+        accesses,
+        origin,
+        indexed,
+        scopes,
+        lambda r: _window(r, home_domain),
+        complete and not tasks,
     )
     issues.extend(_diagnostic(p["status"], p["name"] + ": " + p["message"]) for p in protocols if p["status"] != "ok")
     return {
         "backend": capture.get("backend"),
+        **({"selected_tasks": sorted(tasks)} if tasks else {}),
         "sync_accesses": sync,
         "sync_protocols": protocols,
         "tile_detail": detail,
         "scope_count": len(scopes),
-        "measured_by_instruction": dict(traffic) if complete and detail != "tile_only" else None,
+        "measured_by_instruction": dict(traffic)
+        if complete and not outside_selection and detail != "tile_only"
+        else None,
         "empty_pto_calls": empty_calls,
         "complete": complete,
         "title": annotations.get("title", "WSE memory access report"),
@@ -488,7 +520,7 @@ def correlate_accesses(capture, swimlane, annotations=None):  # noqa: PLR0912
         "slices": slices,
         "issues": issues,
         "observed": totals,
-        "actual": totals if complete and detail != "tile_only" else None,
+        "actual": totals if complete and not outside_selection and detail != "tile_only" else None,
         "expected": expected,
     }
 
@@ -666,6 +698,8 @@ def append_memory_events(trace, capture, selection, annotations=None):
     append_kernel_sync(trace, joined)
     metadata["wse_memory"] = {"captured": captured, "displayed": selection, "remote_bytes": joined["actual"]}
     metadata["wse_memory"]["tile_detail"] = joined["tile_detail"]
+    if "selected_tasks" in joined:
+        metadata["wse_memory"].update(selected_tasks=joined["selected_tasks"], measured_pe_scopes=joined["scope_count"])
 
 
 def _dispatch_capture(capture, trace, device_id):

@@ -12,17 +12,11 @@ from .down_placement import DOWN_GROUP_CORES
 from .output_projection import QKV_COLUMN_CUTS, output_compute_ranks, qkv_input_span
 
 GATE_COLUMN_SPLIT = 888
-GATE_PART_DONE = 27
-DOWN_LOCAL_READY_SLOT = 1
-GATE_CARRY_READY = 28
-FFN_NORM_READY = 4
-FFN_SHARD_READY = 11
 CORES = 36
 PES = 4
 HIDDEN = 2048
 LANE_ROWS = HIDDEN // PES
 FFN_SPILL_BYTES = 12 * 65
-FFN_SPILL_TAG = 1 << 31
 DOWN_ROUND_STEP = 324
 
 
@@ -95,51 +89,6 @@ def gate_partners(layer, down_tail=(), attention_tail=()):
 
 def gate_columns(partner, cut):
     return (cut if partner < 0 else 0, cut if partner > 0 else HIDDEN)
-
-
-def gate_input_span(partner, cut, lane):
-    first, stop = gate_columns(partner, cut)
-    low = max(first, lane * LANE_ROWS)
-    high = min(stop, (lane + 1) * LANE_ROWS)
-    return (low, high) if low < high else None
-
-
-def down_residual_refetches(core, partners, cut, lane):
-    """Missing raw residual intervals keyed by the final Down issuer."""
-    partner = partners[core]
-    if not partner:
-        return {}
-    low, high = gate_columns(partner, cut)
-    rows = LANE_ROWS // PES
-    result = {}
-    for pe in range(PES):
-        first = lane * LANE_ROWS + pe * rows
-        stop = first + rows
-        begin, end = (max(first, high), stop) if partner > 0 else (first, min(stop, low))
-        if begin < end:
-            result[core, pe] = begin, end
-    return result
-
-
-def gate_carry_rows(layer, source, target):
-    boundaries = ffn_row_bounds(layer)
-    return boundaries[max(source, target) + 1] - boundaries[min(source, target)]
-
-
-def gate_carry_raw_sizes(rows):
-    blocks = rows // 32
-    return tuple(((blocks + PES - 1 - pe) // PES) * 128 for pe in range(PES))
-
-
-def gate_carry_fragments(word, rows, packed):
-    raw = gate_carry_raw_sizes(rows)
-    if not packed:
-        return raw if word == 1 else ()
-    if word >> (7 * PES) != 1:
-        return ()
-    minima = (2 + size * 11 // 16 for size in raw)
-    sizes = tuple(minimum + ((word >> (7 * pe)) & 0x7F) for pe, minimum in enumerate(minima))
-    return sizes if all(size <= limit for size, limit in zip(sizes, raw, strict=True)) else ()
 
 
 def down_group_cores(layer, group, down_tail=(), *, resident_placement=True):
@@ -217,22 +166,6 @@ def direct_ffn_packet(layer, cuts, partners, band, group):
     return None
 
 
-def collector_ffn_rows(layer, cuts, partners, logical, count):
-    bounds = ffn_row_bounds(layer)
-    begin, end = bounds[logical], bounds[logical + count]
-    band = logical // (CORES // PES)
-    retained = [
-        (max(begin, start // 32 * 32), min(end, (stop + 31) // 32 * 32))
-        for group, (start, stop) in enumerate(zip(cuts, cuts[1:]))
-        if start // 32 * 32 < end
-        and (stop + 31) // 32 * 32 > begin
-        and direct_ffn_packet(layer, cuts, partners, band, group) != logical
-    ]
-    if not retained:
-        return begin, begin
-    return retained[0][0], retained[-1][1]
-
-
 def local_ffn_rows(layer, partners, band, core, first, stop):
     partner = partners[core]
     if partner > 0 or core // (CORES // PES) != band:
@@ -294,23 +227,6 @@ def retained_down_prefix(
     return None
 
 
-def down_local_prefix(manifest, layer, group, core):
-    if not manifest.get("down_local_prefix"):
-        return None
-    band = core // (CORES // PES)
-    return retained_down_prefix(
-        layer,
-        group,
-        core,
-        manifest["down_column_cuts"][layer],
-        manifest["gate_columns"][layer],
-        manifest["ffn_collectors"][layer][band],
-        manifest["ffn_first_shards"][layer][band],
-        include_singletons=manifest.get("down_singleton_prefix", False),
-        include_segments=manifest.get("down_local_segments", False),
-    )
-
-
 def ffn_first_shards(layer, cuts, partners, collectors, down_tail):
     """Choose the first producer slot of a collector's sole packed range."""
     width = CORES // PES
@@ -343,10 +259,3 @@ def ffn_first_shards(layer, cuts, partners, collectors, down_tail):
                 rotations[band] = shard - start
                 baseline = saved
     return rotations
-
-
-def decode_ffn_spill(word):
-    if not word & FFN_SPILL_TAG:
-        return None
-    source, offset = divmod((word & ~FFN_SPILL_TAG) >> 12, 1 << 10)
-    return source, offset, word & ((1 << 12) - 1)

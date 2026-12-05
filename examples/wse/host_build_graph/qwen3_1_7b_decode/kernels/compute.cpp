@@ -12,13 +12,14 @@
 #include "gemv.h"
 #include "intrinsic.h"
 #include "hidden_packet.h"
-#include "qwen_trace.h"
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <stdexcept>
 #include <thread>
 #include <utility>
 
@@ -99,29 +100,8 @@ struct Run {
     const BF16 *weight(uint64_t off) const { return reinterpret_cast<const BF16 *>(base(core) + off); }
     unsigned group_core(unsigned index) const { return (root + index) % CORES; }
     unsigned leader() const { return group_core(group * 4); }
-    size_t offset(int owner, const void *address) const {
-        auto origin = owner < 0 ? reinterpret_cast<uintptr_t>(kv) : reinterpret_cast<uintptr_t>(base(owner));
-        return reinterpret_cast<uintptr_t>(address) - origin;
-    }
-    // Data-movement tracing uses the exact source and destination of each completed copy.
-    void move(int from, const void *src, int to, void *dst, size_t bytes) const {
-        if (src == dst) return;
-        if (from == to) {
-            std::memcpy(dst, src, bytes);
-            return;
-        }
-        const auto t = qwen_trace::begin();
-        std::memcpy(dst, src, bytes);
-        qwen_trace::transfer(t, layer, phase, core, pe, from, offset(from, src), to, offset(to, dst), bytes);
-    }
-    void pull(int from, const void *src, void *private_buffer, size_t bytes) const {
-        if (from == static_cast<int>(core)) {
-            std::memcpy(private_buffer, src, bytes);
-            return;
-        }
-        const auto t = qwen_trace::begin();
-        std::memcpy(private_buffer, src, bytes);
-        qwen_trace::transfer(t, layer, phase, core, pe, from, offset(from, src), core, UINT64_MAX, bytes);
+    static void copy(const void *src, void *dst, size_t bytes) {
+        if (src != dst) std::memcpy(dst, src, bytes);
     }
     BF16 *kv_row(bool value, unsigned index) const {
         return kv + ((((layer * 8 + group) * 2 + value) * CONTEXT + index) * HEAD);
@@ -129,28 +109,21 @@ struct Run {
     unsigned ready_slot(unsigned index) const { return slot_on(index, core); }
     void publish_ready(unsigned index) const {
         const unsigned slot = ready_slot(index) + pe;
-        const auto publish = qwen_trace::begin();
         __atomic_store_n(sync_ready + slot, 1u, __ATOMIC_RELEASE);
-        qwen_trace::sync(publish, layer, phase, core, pe, SYNC_READY_OFFSET + slot * sizeof(uint32_t), true, 1);
     }
     void wait_ready(unsigned index) const {
         const unsigned slot = ready_slot(index);
-        const auto start = qwen_trace::now_ns();
+        const auto start = std::chrono::steady_clock::now();
         for (unsigned p = 0; p < PES; ++p) {
-            const auto wait = qwen_trace::begin();
             unsigned spins = 0;
-            uint32_t observed;
-            while ((observed = __atomic_load_n(sync_ready + slot + p, __ATOMIC_ACQUIRE)) != 1u) {
+            while (__atomic_load_n(sync_ready + slot + p, __ATOMIC_ACQUIRE) != 1u) {
                 if (++spins % 1024 == 0) {
-                    if (qwen_trace::now_ns() - start > 60000000000ULL) {
+                    if (std::chrono::steady_clock::now() - start > std::chrono::seconds(60)) {
                         throw std::runtime_error("Qwen PE synchronization timed out");
                     }
                     std::this_thread::yield();
                 }
             }
-            qwen_trace::sync(
-                wait, layer, phase, core, pe, SYNC_READY_OFFSET + (slot + p) * sizeof(uint32_t), false, observed
-            );
         }
     }
     void rendezvous(unsigned index) const {
@@ -317,14 +290,14 @@ struct Run {
                     bytes = encode_embedding(s, src, records, packet);
                     mask = records;
                 }
-                move(core, packet, c, embedding_inbox(scratch(c)), bytes);
+                copy(packet, embedding_inbox(scratch(c)), bytes);
             }
             return;
         }
         const unsigned bytes = HIDDEN * sizeof(BF16);
         for (unsigned c = pe; c < CORES; c += PES) {
             if (mode && (c + CORES - root) % CORES >= QKV_CORES) continue;
-            move(core, src, c, scratch(c).hidden, bytes);
+            copy(src, scratch(c).hidden, bytes);
         }
     }
     void project(
@@ -342,9 +315,7 @@ struct Run {
         std::copy_n(s.gemv_store[pe], 32, out);
     }
     void store_ready(unsigned slot, unsigned value) const {
-        const auto t = qwen_trace::begin();
         __atomic_store_n(sync_ready + slot, value, __ATOMIC_RELEASE);
-        qwen_trace::sync(t, layer, phase, core, pe, SYNC_READY_OFFSET + slot * sizeof(uint32_t), true, value);
     }
     void clear_slot(unsigned slot) const { store_ready(slot, 0); }
     void clear_consumed(unsigned owner, unsigned index, unsigned producer_pe) const {
@@ -363,11 +334,9 @@ struct Run {
     }
     void prepare_rotary(Scratch &s) const {
         static_assert(sizeof(RotaryCoefficients) <= sizeof(Scratch::context_archive));
-        const auto begin = qwen_trace::begin();
         const auto coefficients = rotary_coefficients();
         // Context uses the stream archive in resident decode, leaving this scratch available.
         std::memcpy(s.context_archive, coefficients.data(), sizeof(coefficients));
-        qwen_trace::stage(begin, layer, QKV_ROTARY_PREPARE, core, pe);
     }
     void prepare_head(Scratch &s, unsigned projection, const BF16 *head) const {
         auto *prepared = s.prepared[projection];
@@ -386,7 +355,7 @@ struct Run {
         } else {
             std::copy_n(head, HEAD, prepared);
         }
-        if (projection >= 2) move(core, prepared, -1, kv_row(projection == 3, pos), HEAD * sizeof(BF16));
+        if (projection >= 2) copy(prepared, kv_row(projection == 3, pos), HEAD * sizeof(BF16));
     }
     static constexpr unsigned QKV_CARRY_VALUES = 2 * OUTPUT_ROWS_PER_PE;
     static constexpr unsigned QKV_CARRY_FRAGMENT_BYTES = QKV_CARRY_VALUES * sizeof(BF16);
@@ -414,7 +383,7 @@ struct Run {
             lengths |= uint32_t(s.qkv_fragment[member][0]) << (8 * member);
         auto *destination = scratch(target).gathered + carry_pair;
         if (lengths == QKV_CARRY_RAW) {
-            move(core, s.gathered + carry_pair, target, destination, PES * QKV_CARRY_FRAGMENT_BYTES);
+            copy(s.gathered + carry_pair, destination, PES * QKV_CARRY_FRAGMENT_BYTES);
         } else {
             auto *packet = s.hidden_packet[pe];
             unsigned offset = 0;
@@ -423,7 +392,7 @@ struct Run {
                 std::memcpy(packet + offset, qkv_carry_fragment(s, pair, member), size);
                 offset += size;
             }
-            move(core, packet, target, destination, offset);
+            copy(packet, destination, offset);
         }
         store_ready(slot_on(QKV_CARRY_READY, target), lengths);
     }
@@ -484,7 +453,6 @@ struct Run {
                 acquired |= acquire_projection_inputs(QKV_INPUT_READY, needed & ~acquired, true);
                 continue;
             }
-            const auto begin = qwen_trace::begin();
             unsigned boundary = 1;
             for (unsigned mask = batch; mask; mask &= mask - 1) {
                 const unsigned chunk = __builtin_ctz(mask), col = chunk * PROJECTION_ROUND_STEP - first;
@@ -494,7 +462,7 @@ struct Run {
                 std::fill_n(other, rows, 0.f);
                 projection.accumulate(col, std::min(col + PROJECTION_ROUND_STEP, width), boundary, {sum, other});
             }
-            qwen_trace::stage(begin, layer, QKV_CHUNK_COMPUTE + batch - 1, core, pe);
+
             pending &= ~batch;
         }
         const bool finish = first != 0;
@@ -541,7 +509,7 @@ struct Run {
     }
     void prepare(Scratch &s) const {
         const unsigned from = group_core(group * PES + pe);
-        move(from, scratch(from).qkv_fragment, core, s.gathered[pe], sizeof(s.gathered[pe]));
+        copy(scratch(from).qkv_fragment, s.gathered[pe], sizeof(s.gathered[pe]));
         rendezvous(6);
         BF16 head[HEAD];
         for (unsigned j = 0; j < PES; ++j)
@@ -552,7 +520,7 @@ struct Run {
     unsigned attention_end() const { return (pos + 1) * (pe + 1) / PES; }
     void prefetch_kv_prefix(Scratch &s, bool value) const {
         const unsigned first = attention_first(), end = std::min(attention_end(), pos);
-        if (first < end) move(-1, kv_row(value, first), core, s.kv_page[pe], (end - first) * HEAD * sizeof(BF16));
+        if (first < end) copy(kv_row(value, first), s.kv_page[pe], (end - first) * HEAD * sizeof(BF16));
     }
     template <typename Consume>
     void attention_rows(Scratch &s, bool value, bool prefetched, Consume consume) const {
@@ -563,7 +531,7 @@ struct Run {
             consume(row, page[row - first]);
         if (end > pos) {
             // The completed QKV task has appended this token.
-            move(-1, kv_row(value, pos), core, page[0], HEAD * sizeof(BF16));
+            copy(kv_row(value, pos), page[0], HEAD * sizeof(BF16));
             consume(pos, page[0]);
         }
     }
@@ -705,24 +673,23 @@ struct Run {
         return ((owner_layer * SYNC_ROLES + role) * CORES + owner) * PES;
     }
     bool publish_shard(unsigned slot, unsigned count) const {
-        const auto start = qwen_trace::begin();
         const uint32_t prior = __atomic_fetch_add(sync_ready + slot, 1u, __ATOMIC_ACQ_REL);
-        qwen_trace::sync(start, layer, phase, core, pe, SYNC_READY_OFFSET + slot * sizeof(uint32_t), true, prior + 1);
+
         if (prior >= count) throw std::logic_error("Qwen archive completion overflow");
         return prior + 1 == count;
     }
     uint32_t wait_shards(unsigned slot, unsigned count) const {
-        const auto start = qwen_trace::now_ns();
-        const auto trace = qwen_trace::begin();
+        const auto start = std::chrono::steady_clock::now();
         unsigned spins = 0;
         uint32_t value;
         while ((value = __atomic_load_n(sync_ready + slot, __ATOMIC_ACQUIRE)) < count) {
             if (++spins % 1024 == 0) {
-                if (qwen_trace::now_ns() - start > 60000000000ULL) throw std::runtime_error("Qwen archive timed out");
+                if (std::chrono::steady_clock::now() - start > std::chrono::seconds(60))
+                    throw std::runtime_error("Qwen archive timed out");
                 std::this_thread::yield();
             }
         }
-        qwen_trace::sync(trace, layer, phase, core, pe, SYNC_READY_OFFSET + slot * sizeof(uint32_t), false, value);
+
         return value;
     }
     static constexpr unsigned CONTEXT_HEAD_COLUMNS = 2 * HEAD;
@@ -778,7 +745,7 @@ struct Run {
     void pull_context_slice(Scratch &s, unsigned owner, unsigned column, unsigned offset, unsigned bytes) const {
         if (!bytes || bytes > 1 + Count * sizeof(BF16)) throw std::logic_error("Invalid Qwen Context slice length");
         auto *input = s.hidden_packet[pe];
-        move(owner, context_packets(scratch(owner)) + offset, core, input, bytes);
+        copy(context_packets(scratch(owner)) + offset, input, bytes);
         auto *output = s.output_column_input + pe * CONTEXT_HEAD_COLUMNS + column;
         if (hidden_packet::decode_stream<Count>(input, bytes, output) != bytes)
             throw std::logic_error("Invalid Qwen Context slice");
@@ -845,7 +812,7 @@ struct Run {
             auto *packet = s.hidden_packet[pe];
             auto *output = s.output_input + head * 2 * HEAD;
             constexpr unsigned stride = CONTEXT_ARCHIVE_BYTES_PER_BLOCK;
-            move(leader_core, source.context_archive, core, packet, blocks * stride);
+            copy(source.context_archive, packet, blocks * stride);
             for (unsigned i = 0; i < blocks; ++i) {
                 auto *rows = output + i * OUTPUT_ROWS_PER_PE;
                 const auto *packed = packet + i * stride;
@@ -853,7 +820,7 @@ struct Run {
                 if (!decoded) {
                     const unsigned h = i / (HEAD / OUTPUT_ROWS_PER_PE);
                     const unsigned row = i % (HEAD / OUTPUT_ROWS_PER_PE) * OUTPUT_ROWS_PER_PE;
-                    move(leader_core, source.context + h * HEAD + row, core, rows, OUTPUT_ROWS_PER_PE * sizeof(BF16));
+                    copy(source.context + h * HEAD + row, rows, OUTPUT_ROWS_PER_PE * sizeof(BF16));
                 }
             }
         }
@@ -959,7 +926,7 @@ struct Run {
         const unsigned first_row = first_pe * OUTPUT_CARRY_ROWS;
         const unsigned prefix = lengths[first_pe], bytes = prefix + lengths[first_pe + 1];
         if (!has_tail && bytes == OUTPUT_PAIR_BYTES) {
-            move(core, output_carry(s) + first_row, dst, output_carry(target) + first_row, bytes);
+            copy(output_carry(s) + first_row, output_carry(target) + first_row, bytes);
             store_ready(slot_on(OUTPUT_CARRY_READY, dst, pair), bytes);
         } else {
             auto *packet = s.hidden_packet[pe];
@@ -976,22 +943,20 @@ struct Run {
                 if (tail <= OUTPUT_TAIL_PREFIX_BYTES || tail > OUTPUT_TAIL_PREFIX_BYTES + OUTPUT_CARRY_BYTES)
                     throw std::logic_error("Invalid packed Qwen output residual");
                 std::memcpy(packet + bytes, s.output_tail_packet + sizeof(tail), tail);
-                move(core, packet, dst, target.output_tail_packet, bytes + tail);
+                copy(packet, target.output_tail_packet, bytes + tail);
                 const unsigned word =
                     bytes | (prefix << TAIL_CARRY_BITS) | (unsigned(tail) << (TAIL_CARRY_BITS + TAIL_FRAGMENT_BITS));
                 store_ready(slot_on(OUTPUT_CARRY_READY, dst, pair), word);
             } else {
-                move(core, packet, dst, packed_output_carry(target, first_row), bytes);
+                copy(packet, packed_output_carry(target, first_row), bytes);
                 store_ready(slot_on(OUTPUT_CARRY_READY, dst, pair), bytes | (prefix << CARRY_LENGTH_BITS));
             }
         }
         clear_slot(ready);
     }
-    void compute_output_chunks(
-        Scratch &s, unsigned width, unsigned first, const BF16 *input, float *partials, unsigned batch
-    ) const {
+    void
+    compute_output_chunks(unsigned width, unsigned first, const BF16 *input, float *partials, unsigned batch) const {
         constexpr unsigned rows = OUTPUT_CARRY_ROWS;
-        const auto begin = qwen_trace::begin();
         for (unsigned row = 0; row < rows; row += OUTPUT_ROWS_PER_PE) {
             gemv::Projection projection(weight(w.output) + (first + row) * width, input, width, nullptr);
             unsigned boundary = 1;
@@ -1002,7 +967,6 @@ struct Run {
                 projection.accumulate(col, std::min(col + PROJECTION_ROUND_STEP, width), boundary, sum);
             }
         }
-        qwen_trace::stage(begin, layer, OUTPUT_CHUNK_COMPUTE + batch - 1, core, pe);
     }
     void output_column_project(Scratch &s) const {
         constexpr unsigned rows = OUTPUT_CARRY_ROWS;
@@ -1029,15 +993,15 @@ struct Run {
         if (chunks == 1) {
             for (unsigned lane = 0; lane < lanes; ++lane)
                 wait_shards(ready + lane, 1);
-            compute_output_chunks(s, width, first, input, partials, 1);
+            compute_output_chunks(width, first, input, partials, 1);
         } else {
             wait_shards(ready + 1, 1);
             const unsigned edges = acquire_projection_inputs(OUTPUT_CONTEXT_READY, 0b101, true);
             const unsigned batch = (edges & 1) | (edges >> 1);
-            compute_output_chunks(s, width, first, input, partials, batch);
+            compute_output_chunks(width, first, input, partials, batch);
             if (batch != 0b11) {
                 wait_shards(ready + (batch == 1 ? 2 : 0), 1);
-                compute_output_chunks(s, width, first, input, partials, 0b11 ^ batch);
+                compute_output_chunks(width, first, input, partials, 0b11 ^ batch);
             }
         }
 
@@ -1083,7 +1047,7 @@ struct Run {
         const unsigned lane = output_start / (HIDDEN / PES);
         const unsigned target = attention_owner(layer, lane);
         auto &archive = scratch(target);
-        if (write_archive_rows(s, target, shard, output_start, archive.attention_archive, archive.attention_fallback))
+        if (write_archive_rows(s, shard, output_start, archive.attention_archive, archive.attention_fallback))
             publish_shard(attention_slot(lane), ATTENTION_LANE_SHARDS);
     }
     unsigned ffn_begin(unsigned c) const {
@@ -1202,7 +1166,7 @@ struct Run {
             std::memcpy(packet, &packed_size, sizeof(packed_size));
         }
         auto *archive = reinterpret_cast<uint8_t *>(&scratch(collector).ffn_archive);
-        move(core, packet, collector, archive + logical % FFN_COLLECTOR_WIDTH * FFN_SOURCE_SLOT_BYTES, bytes + header);
+        copy(packet, archive + logical % FFN_COLLECTOR_WIDTH * FFN_SOURCE_SLOT_BYTES, bytes + header);
     }
 
     static uint8_t *ffn_record(Scratch &s, unsigned producer, unsigned index) {
@@ -1343,7 +1307,7 @@ struct Run {
         const auto *packet = archive + offset;
         if (source != core) {
             auto *local = reinterpret_cast<uint8_t *>(&s.panel[pe]);
-            move(source, packet, core, local, bytes);
+            copy(packet, local, bytes);
             packet = local;
         }
         unsigned read = 0;
@@ -1379,10 +1343,10 @@ struct Run {
                 if (!hidden_packet::encode_ffn_archive(
                         s.ffn + i, packet + i / OUTPUT_ROWS_PER_PE * FFN_ARCHIVE_BYTES_PER_BLOCK
                     ))
-                    move(core, s.ffn + i, collector, target.ffn_input + begin + i, OUTPUT_ROWS_PER_PE * sizeof(BF16));
+                    copy(s.ffn + i, target.ffn_input + begin + i, OUTPUT_ROWS_PER_PE * sizeof(BF16));
             }
-            move(
-                core, packet, collector, target.ffn_archive[begin / OUTPUT_ROWS_PER_PE],
+            copy(
+                packet, target.ffn_archive[begin / OUTPUT_ROWS_PER_PE],
                 w.ffn_width / OUTPUT_ROWS_PER_PE * FFN_ARCHIVE_BYTES_PER_BLOCK
             );
         }
@@ -1400,15 +1364,15 @@ struct Run {
         const unsigned end = ffn_begin((pe + 1) * FFN_COLLECTOR_WIDTH);
         const auto &source = scratch(collector);
         auto *packet = s.hidden_packet[pe];
-        move(
-            collector, source.ffn_archive[begin / OUTPUT_ROWS_PER_PE], core, packet,
+        copy(
+            source.ffn_archive[begin / OUTPUT_ROWS_PER_PE], packet,
             (end - begin) / OUTPUT_ROWS_PER_PE * FFN_ARCHIVE_BYTES_PER_BLOCK
         );
         for (unsigned i = begin; i < end; i += OUTPUT_ROWS_PER_PE) {
             if (!hidden_packet::decode_ffn_archive(
                     packet + (i - begin) / OUTPUT_ROWS_PER_PE * FFN_ARCHIVE_BYTES_PER_BLOCK, s.ffn_input + i
                 ))
-                move(collector, source.ffn_input + i, core, s.ffn_input + i, OUTPUT_ROWS_PER_PE * sizeof(BF16));
+                copy(source.ffn_input + i, s.ffn_input + i, OUTPUT_ROWS_PER_PE * sizeof(BF16));
         }
         const auto round = [](float x) {
             return fp(bf(x));
@@ -1433,9 +1397,7 @@ struct Run {
         const unsigned lane = output_start / RESIDUAL_LANE_ROWS;
         const unsigned target = hidden_archive_core(layer, lane);
         auto &archive = scratch(target);
-        write_archive_rows(
-            s, target, shard, output_start, archive.hidden_archive[layer], archive.hidden_fallback[layer]
-        );
+        write_archive_rows(s, shard, output_start, archive.hidden_archive[layer], archive.hidden_fallback[layer]);
     }
     unsigned acquire_projection_inputs(unsigned role, unsigned missing, bool block) const {
         if (!missing) return 0;
@@ -1444,23 +1406,19 @@ struct Run {
             wait_shards(base + __builtin_ctz(missing), 1);
             return missing;
         }
-        const auto start = block ? qwen_trace::begin() : 0;
-        const auto timeout_start = block ? qwen_trace::now_ns() : 0;
+        const auto timeout_start = block ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
         unsigned spins = 0;
         while (true) {
             unsigned ready = 0;
             for (unsigned mask = missing; mask; mask &= mask - 1) {
                 const unsigned lane = __builtin_ctz(mask), slot = base + lane;
-                const auto probe = block && !ready ? start : qwen_trace::begin();
                 const auto observed = __atomic_load_n(sync_ready + slot, __ATOMIC_ACQUIRE);
                 if (!observed) continue;
-                qwen_trace::sync(
-                    probe, layer, phase, core, pe, SYNC_READY_OFFSET + slot * sizeof(uint32_t), false, observed
-                );
+
                 ready |= 1u << lane;
             }
             if (ready || !block) return ready;
-            if (++spins % 1024 == 0 && qwen_trace::now_ns() - timeout_start > 60000000000ULL)
+            if (++spins % 1024 == 0 && std::chrono::steady_clock::now() - timeout_start > std::chrono::seconds(60))
                 throw std::runtime_error("Qwen projection input timed out");
 #if defined(__aarch64__)
             __asm__ volatile("yield");
@@ -1474,7 +1432,6 @@ struct Run {
         float *partials, std::pair<unsigned, unsigned> prefix
     ) const {
         constexpr unsigned rows = RESIDUAL_LANE_ROWS / PES;
-        const auto begin = qwen_trace::begin();
         for (unsigned row = 0; row < rows; row += OUTPUT_ROWS_PER_PE) {
             gemv::Projection down(weight(w.down) + (first + row) * width, s.ffn_input + col0, width, boundaries);
             unsigned next_boundary = 1;
@@ -1500,7 +1457,6 @@ struct Run {
             }
         }
         // The stage record encodes the set of K blocks completed by this PE.
-        qwen_trace::stage(begin, layer, DOWN_CHUNK_COMPUTE + batch - 1, core, pe);
     }
     static constexpr unsigned DOWN_CARRY_BYTES = RESIDUAL_LANE_ROWS * sizeof(BF16);
     static constexpr unsigned DOWN_CARRY_FRAGMENT_BYTES = OUTPUT_CARRY_BYTES + 2;
@@ -1547,9 +1503,9 @@ struct Run {
                 std::memcpy(packet + offset, data, size);
                 offset += size;
             }
-            move(core, packet, target, down_carry_packet(destination), offset);
+            copy(packet, down_carry_packet(destination), offset);
         } else {
-            move(core, s.output_input, target, destination.output_input, DOWN_CARRY_BYTES);
+            copy(s.output_input, destination.output_input, DOWN_CARRY_BYTES);
         }
         store_ready(slot_on(DOWN_CARRY_READY, target), lengths);
         clear_slot(rows_done);
@@ -1579,7 +1535,6 @@ struct Run {
         auto *partials = temporary_partial_sums(s);
         if (prefix.first < prefix.second) {
             wait_shards(ready_slot(GATE_PART_DONE) + DOWN_LOCAL_READY_SLOT, 1);
-            const auto begin = qwen_trace::begin();
             const unsigned local_begin = prefix.first - col0, local_end = prefix.second - col0;
             const unsigned chunk = local_begin % DOWN_ROUND_STEP ? max_chunks : local_begin / DOWN_ROUND_STEP;
             const bool pair_output = gate_partner() != 0;
@@ -1595,7 +1550,7 @@ struct Run {
                 unsigned next_boundary = 1;
                 down.accumulate(local_begin - weight_first, local_end - weight_first, next_boundary, sum);
             }
-            qwen_trace::stage(begin, layer, DOWN_LOCAL_PREFIX_COMPUTE, core, pe);
+
             read_ffn_stream(s, ffn_collector(pe), column_group);
         }
         std::array<unsigned, max_chunks> inputs{};
@@ -1651,34 +1606,32 @@ struct Run {
         return (layer_root(layer_id) + lane * (QKV_CORES / PES) + HIDDEN_ARCHIVE_RANK) % CORES;
     }
     using ArchiveBlock = uint8_t[ARCHIVE_BYTES_PER_BLOCK];
-    bool write_archive_rows(
-        Scratch &s, unsigned target, const BF16 *rows, unsigned offset, ArchiveBlock *archive, BF16 *raw
-    ) const {
+    bool write_archive_rows(Scratch &s, const BF16 *rows, unsigned offset, ArchiveBlock *archive, BF16 *raw) const {
         if (!resident()) {
             auto *packet = s.output_packet[pe];
             if (!hidden_packet::encode_archive(rows, packet))
-                move(core, rows, target, raw + offset, OUTPUT_ROWS_PER_PE * sizeof(BF16));
+                copy(rows, raw + offset, OUTPUT_ROWS_PER_PE * sizeof(BF16));
         }
         const unsigned slot = ready_slot(OUTPUT_PACKET_READY);
         if (!publish_shard(slot, PES)) return false;
         const unsigned first = (offset / OUTPUT_ROWS_PER_CORE) * OUTPUT_ROWS_PER_CORE;
         if (resident()) {
-            move(core, s.output_shard, target, raw + first, sizeof(s.output_shard));
+            copy(s.output_shard, raw + first, sizeof(s.output_shard));
         } else {
-            move(core, s.output_packet, target, archive[first / OUTPUT_ROWS_PER_PE], sizeof(s.output_packet));
+            copy(s.output_packet, archive[first / OUTPUT_ROWS_PER_PE], sizeof(s.output_packet));
         }
         clear_slot(slot);
         return true;
     }
-    void read_archive_lane(Scratch &s, unsigned source, const ArchiveBlock *archive, const BF16 *raw, BF16 *out) const {
+    void read_archive_lane(Scratch &s, const ArchiveBlock *archive, const BF16 *raw, BF16 *out) const {
         constexpr unsigned lane = HIDDEN / PES;
         constexpr unsigned blocks = lane / OUTPUT_ROWS_PER_PE;
         auto *packet = s.hidden_packet[pe];
-        move(source, archive[pe * blocks], core, packet, blocks * ARCHIVE_BYTES_PER_BLOCK);
+        copy(archive[pe * blocks], packet, blocks * ARCHIVE_BYTES_PER_BLOCK);
         for (unsigned i = 0; i < blocks; ++i) {
             const unsigned offset = pe * lane + i * OUTPUT_ROWS_PER_PE;
             if (!hidden_packet::decode_archive(packet + i * ARCHIVE_BYTES_PER_BLOCK, out + offset))
-                move(source, raw + offset, core, out + offset, OUTPUT_ROWS_PER_PE * sizeof(BF16));
+                copy(raw + offset, out + offset, OUTPUT_ROWS_PER_PE * sizeof(BF16));
         }
     }
     static constexpr unsigned RESIDUAL_PACKED_BYTES = 1 + RESIDUAL_LANE_ROWS * sizeof(BF16);
@@ -1717,10 +1670,9 @@ struct Run {
     }
     float load_attention_partial(unsigned lane) const {
         const unsigned slot = attention_partial_slot(layer, lane);
-        const auto begin = qwen_trace::begin();
         const uint32_t word = __atomic_load_n(sync_ready + slot, __ATOMIC_ACQUIRE);
         if (!(word & RMS_READY)) throw std::logic_error("Attention RMS partial missing after the last arrival");
-        qwen_trace::sync(begin, layer, phase, core, pe, SYNC_READY_OFFSET + slot * sizeof(uint32_t), false, word);
+
         return decode_rms(word);
     }
     void publish_attention_partial(unsigned row_lane, float partial) const {
@@ -1766,7 +1718,7 @@ struct Run {
         if (!bytes || bytes > 1 + Columns * sizeof(BF16)) throw std::logic_error("Invalid Qwen packed residual size");
         if (source != core) {
             auto *packet = s.hidden_packet[pe];
-            move(source, data, core, packet, bytes);
+            copy(data, packet, bytes);
             data = packet;
         }
         if (hidden_packet::decode_stream<Columns>(data, bytes, out) != bytes)
@@ -1827,9 +1779,7 @@ struct Run {
     float receive_layer_hidden(Scratch &s, unsigned source_layer) const {
         const unsigned source = hidden_archive_core(source_layer, pe);
         const auto &archive = scratch(source);
-        read_archive_lane(
-            s, source, archive.hidden_archive[source_layer], archive.hidden_fallback[source_layer], s.hidden
-        );
+        read_archive_lane(s, archive.hidden_archive[source_layer], archive.hidden_fallback[source_layer], s.hidden);
         return local_rms_partial(s.hidden);
     }
     void project_qkv(Scratch &s, float partial) const {
@@ -1938,7 +1888,6 @@ struct Run {
         auto *partial = temporary_partial_sums(s);
         constexpr unsigned block = OUTPUT_ROWS_PER_PE, stride = PES * block;
         static_assert(2 * ((MAX_FFN + stride - 1) / stride) * block <= MAX_VOCAB / PES);
-        const auto begin = qwen_trace::begin();
         for (unsigned row = gate_up_first_row(); row < w.ffn_width; row += stride) {
             gemv::PairedProjection projection(
                 {weight(w.gate) + row * HIDDEN, weight(w.up) + row * HIDDEN}, s.normalized, HIDDEN, nullptr
@@ -1950,7 +1899,7 @@ struct Run {
             );
             partial += 2 * block;
         }
-        qwen_trace::stage(begin, layer, GATE_UP_EARLY_COMPUTE, core, pe);
+
         return temporary_partial_sums(s);
     }
     int gate_partner() const { return meta.gate_partners[layer][core]; }
@@ -1993,7 +1942,7 @@ struct Run {
                 );
             } else {
                 auto *packet = s.hidden_packet[pe];
-                move(source, source_packet, core, packet, first_bytes + last_bytes);
+                copy(source_packet, packet, first_bytes + last_bytes);
                 if (hidden_packet::decode_stream<GATE_LANE_PREFIX>(packet, first_bytes, out) != first_bytes ||
                     hidden_packet::decode_stream<RESIDUAL_LANE_ROWS - GATE_LANE_PREFIX>(
                         packet + first_bytes, last_bytes, out + GATE_LANE_PREFIX
@@ -2013,8 +1962,8 @@ struct Run {
         if (missing_begin >= missing_end) return;
         const unsigned source = attention_owner(layer, lane);
         wait_shards(attention_slot(lane), PROJECTION_CORES_PER_LANE + 1);
-        move(
-            source, scratch(source).attention_fallback + missing_begin, core, s.after_attention + missing_begin,
+        copy(
+            scratch(source).attention_fallback + missing_begin, s.after_attention + missing_begin,
             (missing_end - missing_begin) * sizeof(BF16)
         );
     }
@@ -2037,7 +1986,6 @@ struct Run {
         Scratch &s, unsigned col0, unsigned width, unsigned blocks, unsigned chunks, unsigned batch, float *partials
     ) const {
         constexpr unsigned rows = OUTPUT_ROWS_PER_PE;
-        const auto begin = qwen_trace::begin();
         for (unsigned block = pe; block < blocks; block += PES) {
             gemv::PairedProjection projection(
                 {weight(w.gate) + block * rows * width, weight(w.up) + block * rows * width}, s.normalized + col0,
@@ -2053,7 +2001,6 @@ struct Run {
                 projection.accumulate(col, std::min(col + PROJECTION_ROUND_STEP, width), boundary, {sum, up});
             }
         }
-        qwen_trace::stage(begin, layer, GATE_CHUNK_COMPUTE + batch - 1, core, pe);
     }
     static constexpr unsigned GATE_VALUES_PER_BLOCK = 2 * OUTPUT_ROWS_PER_PE;
     static unsigned gate_pe_values(unsigned blocks, unsigned member) {
@@ -2098,7 +2045,7 @@ struct Run {
             std::memcpy(s.gate_wire + offset, s.gate_carry + gate_pe_offset(blocks, member), size);
             offset += size;
         }
-        move(core, s.gate_wire, target, scratch(target).gate_wire, offset);
+        copy(s.gate_wire, scratch(target).gate_wire, offset);
         store_ready(slot_on(GATE_CARRY_READY, target), word);
     }
     void receive_gate_carry(Scratch &s, unsigned blocks) const {
@@ -2164,7 +2111,6 @@ struct Run {
             keep_end = local.second;
         }
         const unsigned first_row = ffn_begin(low_core);
-        const auto begin = qwen_trace::begin();
         auto *lane_carry = s.gate_carry + gate_pe_offset(blocks, pe);
         unsigned count = 0;
         for (unsigned block = pe; block < blocks; block += PES) {
@@ -2192,7 +2138,7 @@ struct Run {
             ++count;
         }
         if (!finish) pack_gate_carry(s, blocks);
-        qwen_trace::stage(begin, layer, GATE_CARRY_FOLD, core, pe);
+
         s.ffn_tiles[layer][pe] = count;
 
         const unsigned all = ready_slot(GATE_PART_DONE);
@@ -2286,11 +2232,11 @@ struct Run {
     Scratch::Candidate candidate_from(unsigned c) const {
         if (!resident()) {
             Scratch::Candidate candidate;
-            pull(c, &scratch(c).best, &candidate, sizeof(candidate));
+            std::memcpy(&candidate, &scratch(c).best, sizeof(candidate));
             return candidate;
         }
         uint8_t packet[CANDIDATE_BYTES];
-        pull(c, scratch(c).best_packet, packet, sizeof(packet));
+        std::memcpy(packet, scratch(c).best_packet, sizeof(packet));
         uint64_t packed = 0;
         for (unsigned i = 0; i < CANDIDATE_BYTES; ++i)
             packed |= uint64_t(packet[i]) << (i * 8);
@@ -2323,7 +2269,7 @@ struct Run {
             const unsigned source = attention_owner(layer, pe);
             const auto &archive = scratch(source);
             wait_shards(attention_slot(pe), ATTENTION_LANE_SHARDS);
-            read_archive_lane(s, source, archive.attention_archive, archive.attention_fallback, s.after_attention);
+            read_archive_lane(s, archive.attention_archive, archive.attention_fallback, s.after_attention);
             parallel_norm(s, s.after_attention, w.post_norm, 1, local_rms_partial(s.after_attention));
         }
         if (!gate_partner()) {

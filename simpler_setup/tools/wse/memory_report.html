@@ -117,6 +117,9 @@
       .controls {
         gap: 6px;
       }
+      .controls label, .controls select {
+        max-width: 100%;
+      }
       .controls output {
         min-width: 74px;
         font:
@@ -343,28 +346,58 @@
       #issues li.error {
         color: #8d2019;
       }
+      #sync-section[hidden],
+      #region-controls[hidden],
       #core-mode[hidden] {
         display: none;
       }
-      #cards {
+      .replay-layout, .event-info {
+        display: grid;
+        gap: 12px;
+        align-items: start;
+        min-width: 0;
+      }
+      @media (min-width: 1000px) {
+        .replay-layout { grid-template-columns: minmax(0, 2fr) minmax(260px, 1fr); }
+      }
+      #window-grid {
         position: relative;
+        display: grid;
+        grid-template-columns: repeat(auto-fit, minmax(min(86px, 100%), 1fr));
+        gap: 8px;
+        align-items: stretch;
       }
-      .transfer {
+      .window-node {
+        min-width: 0;
+        padding: 5px 6px 12px;
+        border: 1px solid var(--line);
+        border-radius: 5px;
+        font-size: 13px;
+        background: #f4f6f4;
+      }
+      .window-node.source { border: 2px dashed var(--focus); padding: 4px 5px 11px; }
+      .window-node.destination { border: 2px solid var(--focus); padding: 4px 5px 11px; background: #e4f1ea; }
+      .window-node.source.destination { border-style: double; }
+      #transfer-arrow {
         position: absolute;
-        border-radius: 50%;
-        width: 12px;
-        height: 12px;
+        inset: 0;
+        width: 100%;
+        height: 100%;
+        overflow: visible;
         pointer-events: none;
-        background: var(--tone);
-        outline: 2px solid white;
-        box-shadow: 0 0 0 3px var(--tone);
       }
+      #arrow-halo { stroke: white; stroke-width: 5; }
+      #arrow-line { stroke: var(--focus); stroke-width: 2; }
+      #arrowhead, #in-flight { fill: var(--focus); }
+      #in-flight { stroke: white; stroke-width: 1; }
     </style>
   </head>
   <body>
     <main>
       <header>
         <h1 id="title">WSE memory access report</h1>
+        <p id="capture-scope" hidden></p>
+        <p id="replay-scope" hidden></p>
         <div class="metrics" id="metrics"></div>
       </header>
       <section aria-labelledby="replay">
@@ -394,25 +427,45 @@
           </select></label>
           <label>Jump to <select id="jump" aria-label="Jump to first access by instruction and path"></select></label>
         </div>
-        <div id="story" aria-live="polite">
-          <div id="route"></div>
-          <code id="detail"></code>
+        <div class="replay-layout">
+          <div id="window-grid" role="group" aria-label="Memory windows">
+            {{WINDOW_GRID}}
+            <svg id="transfer-arrow" aria-hidden="true">
+              <defs><marker id="arrowhead" viewBox="0 0 8 8" refX="7" refY="4"
+                markerWidth="5" markerHeight="5" orient="auto"><path d="M0 0 L8 4 L0 8 Z" /></marker></defs>
+              <g id="arrow-route" visibility="hidden">
+                <path id="arrow-halo" /><path id="arrow-line" marker-end="url(#arrowhead)" />
+                <circle id="in-flight" r="3" />
+              </g>
+            </svg>
+          </div>
+          <div class="event-info">
+            <div id="story" aria-live="polite">
+              <div id="route">Initial placement</div>
+              <code id="detail"></code>
+            </div>
+            <div>
+              <div id="slice"></div>
+              <a href="{{SWIMLANE_LINK}}" download>Download Perfetto trace</a>
+            </div>
+            <details id="operands" hidden>
+              <summary>Measured CPU operands for this Tile</summary>
+              <pre class="mono scroll" id="operand-rows"></pre>
+            </details>
+          </div>
         </div>
         <label id="core-mode" hidden
           ><input id="all-cores" type="checkbox" /> Show all participating windows</label
         >
         <div class="cards" id="cards"></div>
         <p class="muted" id="coverage"></p>
-        <div id="slice"></div>
-        <details id="operands" hidden>
-          <summary>Measured CPU operands for this Tile</summary>
-          <pre class="mono scroll" id="operand-rows"></pre>
-        </details>
       </section>
       <details id="traffic-breakdown" hidden>
         <summary>Measured PE bytes by instruction and memory path</summary>
-        <table><thead><tr><th>Instruction</th><th>Path</th><th>Read / B</th><th>Write / B</th></tr></thead>
-          <tbody id="traffic-rows"></tbody></table>
+        <div class="scroll">
+          <table><thead><tr><th>Instruction</th><th>Path</th><th>Read / B</th><th>Write / B</th></tr></thead>
+            <tbody id="traffic-rows"></tbody></table>
+        </div>
       </details>
       <section aria-labelledby="journal">
         <div class="bar">
@@ -439,7 +492,13 @@
         </div>
       </section>
       <section aria-labelledby="placement">
-        <h2 id="placement">Placement and checks</h2>
+        <div class="bar">
+          <h2 id="placement">Placement and checks</h2>
+          <div class="controls" id="region-controls" hidden>
+            <button id="prev-regions">Previous page</button><button id="next-regions">Next page</button>
+            <small id="region-page"></small>
+          </div>
+        </div>
         <div id="issues"></div>
         <div class="scroll">
           <table>
@@ -515,7 +574,8 @@
       const issuer = (a) =>
         a.actor === "host" ? "Host" : (a.device_id === undefined ? "" : "Device " + a.device_id + " / ") + "Core " + a.core + (a.actor === "dma" ? " · DMA (PE " + a.pe + ")" : " · PE " + a.pe);
       const names = (a) => {
-        const parts = a.regions.map((i) => regions[i].name);
+        const parts = a.regions.slice(0, 4).map((i) => regions[i].name);
+        if (a.regions.length > 4) parts.push((a.regions.length - 4) + " more regions");
         if (a.unannotated) parts.push("Unannotated " + a.unannotated + " B");
         return parts.join(" / ");
       };
@@ -531,6 +591,19 @@
       for (const [k, label] of Object.entries(kinds)) $("legend").append(dot(label, k));
       $("title").textContent = data.title;
       document.title = data.title;
+      if (data.selected_tasks) {
+        $("capture-scope").hidden = false;
+        $("capture-scope").textContent = "Recorded PE task IDs: " + data.selected_tasks.join(", ")
+          + ". Host transfers cover this run. PE traffic totals cover the recorded tasks.";
+      }
+      if (data.replay_selection) {
+        const labels = { task_id: "Task", core_id: "Core", pe_id: "PE" };
+        const scope = Object.entries(data.replay_selection).map(([key, id]) => labels[key] + " " + id).join(" / ");
+        $("replay-scope").hidden = false;
+        $("replay-scope").textContent = "Replay: " + scope
+          + ". Placement shows writes from this selection and all recorded Host transfers. "
+          + "The synchronization table uses the same PE selection. Traffic totals and checks cover the entire recording.";
+      }
       for (const [k, label] of [
         ["read", "Remote reads"],
         ["write", "Remote writes"],
@@ -586,15 +659,37 @@
         $("sync-more").onclick = showSync;
         showSync();
       }
-      for (const r of regions)
-        textRow($("regions"), [
-          r.name,
-          dot(kinds[r.kind], r.kind),
-          windowName(r.window),
-          hex(r.start),
-          r.end - r.start + " B",
-          data.windows[r.window] === undefined ? "Unknown" : data.windows[r.window] + " B",
-        ]);
+      const windowRegions = new Map(), hostRegions = [], hostKinds = new Map();
+      for (const r of regions) {
+        if (!windowRegions.has(r.window)) windowRegions.set(r.window, []);
+        windowRegions.get(r.window).push(r);
+        if (r.host) {
+          hostRegions.push(r);
+          const group = hostKinds.get(r.kind) || { count: 0, bytes: 0 };
+          group.count++;
+          group.bytes += r.end - r.start;
+          hostKinds.set(r.kind, group);
+        }
+      }
+      const regionPageSize = 32;
+      let regionPage = 0;
+      function renderRegions() {
+        const pages = Math.max(1, Math.ceil(regions.length / regionPageSize));
+        $("region-controls").hidden = pages === 1;
+        $("prev-regions").disabled = regionPage === 0;
+        $("next-regions").disabled = regionPage + 1 === pages;
+        $("region-page").textContent = `${regionPage + 1} / ${pages}`;
+        const first = regionPage * regionPageSize;
+        $("regions").replaceChildren();
+        for (const r of regions.slice(first, first + regionPageSize))
+          textRow($("regions"), [
+            r.name, dot(kinds[r.kind], r.kind), windowName(r.window), hex(r.start),
+            r.end - r.start + " B", data.windows[r.window] === undefined ? "Unknown" : data.windows[r.window] + " B",
+          ]);
+      }
+      $("prev-regions").onclick = () => { regionPage--; renderRegions(); };
+      $("next-regions").onclick = () => { regionPage++; renderRegions(); };
+      renderRegions();
       const issues = data.issues;
       if (issues.length) {
         const details = node("details");
@@ -680,8 +775,8 @@
           track.append(segment);
         };
         for (const [begin, end] of written.get(key) || []) show(begin, end);
-        for (const r of regions) {
-          if (r.window !== key) continue;
+        for (const r of windowRegions.get(key) || []) {
+          if (r.end <= low || high <= r.start) continue;
           for (const [begin, end] of written.get(key) || [])
             show(Math.max(begin, r.start), Math.min(end, r.end), "", r.kind);
         }
@@ -695,26 +790,38 @@
       const coreKeys = data.used;
       $("core-mode").hidden = coreKeys.length <= 8;
       $("all-cores").onchange = () => renderCards(accesses[step - 1]);
-      function animateTransfer(board, from, to, kind) {
-        if (from === to || matchMedia("(prefers-reduced-motion: reduce)").matches) return;
-        const endpoints = [from, to].map((key) =>
-          board.querySelector('[data-window="' + key + '"] h3').getBoundingClientRect(),
-        );
-        const [start, end] = endpoints;
-        const origin = board.getBoundingClientRect();
-        const marker = paint(node("i", "transfer"), kind);
-        marker.setAttribute("aria-hidden", "true");
-        marker.style.left = start.left + start.width / 2 - origin.left - 6 + "px";
-        marker.style.top = start.bottom - origin.top + "px";
-        board.append(marker);
-        const dx = end.left + end.width / 2 - start.left - start.width / 2;
-        const dy = end.bottom - start.bottom;
-        const motion = marker.animate(
-          [{ transform: "translate(0,0)" }, { transform: `translate(${dx}px,${dy}px)` }],
-          { duration: 550 / Number($("speed").value), easing: "ease-in-out" },
-        );
-        motion.onfinish = () => marker.remove();
+      const windows = new Map([...$("window-grid").querySelectorAll("[data-key]")].map((n) => [n.dataset.key, n]));
+      function drawTransfer(a, animate) {
+        const dma = dmaCopy(a);
+        const pe = a?.actor === "host" ? "host" : "core-" + a?.core;
+        const from = dma ? dma.read.window : a?.op === "read" ? a.window : pe;
+        const to = dma ? dma.write.window : a?.op === "read" ? pe : a?.window;
+        const start = windows.get(from), end = windows.get(to);
+        for (const n of windows.values()) {
+          n.classList.toggle("source", n === start);
+          n.classList.toggle("destination", n === end);
+        }
+        const moving = $("in-flight");
+        for (const motion of moving.getAnimations()) motion.cancel();
+        const visible = start && end && start !== end;
+        $("arrow-route").setAttribute("visibility", visible ? "visible" : "hidden");
+        if (!visible) return;
+        const origin = $("window-grid").getBoundingClientRect();
+        const socket = (node) => {
+          const r = node.getBoundingClientRect();
+          return [r.left - origin.left + r.width / 2, r.bottom - origin.top - 5];
+        };
+        const [x, y] = socket(start), [u, v] = socket(end);
+        const d = `M ${x} ${y} L ${u} ${v}`;
+        $("arrow-halo").setAttribute("d", d);
+        $("arrow-line").setAttribute("d", d);
+        moving.setAttribute("cx", x);
+        moving.setAttribute("cy", y);
+        if (animate && !matchMedia("(prefers-reduced-motion: reduce)").matches)
+          moving.animate([{ transform: "translate(0,0)" }, { transform: `translate(${u-x}px,${v-y}px)` }],
+            { duration: 550 / Number($("speed").value), easing: "ease-in-out", fill: "forwards" });
       }
+      new ResizeObserver(() => drawTransfer(accesses[step - 1], false)).observe($("window-grid"));
       function renderCards(a) {
         const dma = dmaCopy(a);
         const target = dma?.write.window ?? a?.window,
@@ -728,6 +835,7 @@
             : focus
               ? coreKeys.slice(0, 8)
               : coreKeys;
+        const touchedRegions = new Set(a?.regions.map(i => regions[i]));
         for (const key of ["host", ...visible]) {
           const active = key === target || key === source;
           const c = node("article", "card" + (active ? " active" : ""));
@@ -747,11 +855,21 @@
           h.append(node("small", "role", role));
           c.append(h);
           if (key === "host") {
-            for (const r of regions.filter((r) => r.host)) {
+            const initial = hostRegions.length <= 12 ? hostRegions
+              : a?.actor === "host" ? [...touchedRegions].filter(r => r.host).slice(0, 12) : [];
+            if (initial.length < hostRegions.length) {
+              for (const [kind, group] of hostKinds) {
+                const n = paint(node("div", "object"), kind);
+                n.append(dot(kinds[kind], kind), node("small", "mono", group.count + " Host regions · " + group.bytes + " B"));
+                c.append(n);
+              }
+              c.append(node("small", "muted", "Individual ranges are listed in Placement and checks."));
+            }
+            for (const r of initial) {
               const n = paint(
                 node(
                   "div",
-                  "object" + (a?.actor === "host" && a.regions.some((i) => regions[i] === r) ? " current" : ""),
+                  "object" + (a?.actor === "host" && touchedRegions.has(r) ? " current" : ""),
                 ),
                 r.kind,
               );
@@ -790,13 +908,12 @@
                 c.append(node("div", "mono", footprint(selected)));
               }
             }
-            for (const [i, r] of regions.entries()) {
-              if (r.window !== key) continue;
+            for (const r of windowRegions.get(key) || []) {
               const count = segments.reduce(
                 (sum, [s, e]) => sum + Math.max(0, Math.min(e, r.end) - Math.max(s, r.start)),
                 0,
               );
-              const touched = selected?.regions.includes(i);
+              const touched = selected && (dma ? selected.regions.some(i => regions[i] === r) : touchedRegions.has(r));
               if (count || touched) c.append(object(r, count, Boolean(touched)));
             }
             if (selected && selected.regions.length === 0)
@@ -804,7 +921,7 @@
             if (data.windows[key] !== undefined)
               c.append(node("small", "muted", "Capacity: " + data.windows[key] + " B"));
           }
-          if (!c.querySelector(".object") && (key === "host" || !written.get(key)?.length))
+          if (!c.querySelector(".object") && (key === "host" ? !hostRegions.length : !written.get(key)?.length))
             c.append(
               node(
                 "div",
@@ -814,10 +931,7 @@
             );
           list.append(c);
         }
-        if (a) {
-          const direction = !dma && a.op === "read" ? [target, source] : [source, target];
-          animateTransfer(list, ...direction, regions[a.regions[0]]?.kind || "unknown");
-        }
+
       }
       function renderSlice(a) {
         const box = $("slice");
@@ -939,14 +1053,16 @@
           .join("\n") || "";
         if (follow) page = Math.floor(Math.max(0, position - 1) / pageSize);
         renderCards(a);
+        drawTransfer(a, true);
         renderSlice(a);
         renderRows();
       }
       const peAccesses = accesses.filter((a) => a.actor === "pe");
       const attributed = peAccesses.filter((a) => a.slice !== null).length;
+      const shown = data.replay_selection ? `Showing ${peAccesses.length} of ${data.captured_pe_accesses} captured PE accesses. ` : "";
       const backend = data.backend ? "Capture backend: " + data.backend + ". " : "";
       $("coverage").textContent =
-        `${backend}${coreKeys.length} participating windows out of ${Object.keys(data.windows).length}. ` +
+        `${backend}${shown}${coreKeys.length} participating windows out of ${Object.keys(data.windows).length}. ` +
         `Captured ${data.scope_count} / ${slices.length} PE intervals. Matched ${attributed} / ${peAccesses.length} PE accesses to the swimlane. ` +
         ({
           semantic: "PTO steps show one window and direction per call. Measured traffic counts repeated accesses as well as C++ accesses outside PTO scopes.",

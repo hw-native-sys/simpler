@@ -258,6 +258,27 @@ python -m simpler_setup.tools.wse.memory_report "$run_dir"
 | `merged_swimlane.json` | Open in Perfetto. Inspect PE instructions on the issuing kernel lane and DMA requests on the Core’s DMA lane. Swimlane and access records use the same capture ID and monotonic clock. |
 | `wse_memory_report.html` | Open locally. Filter replay by access path, adjust playback speed, and inspect the full window or zoom in on touched offsets. Earlier writes stay visible in the placement view. Compare measured remote traffic with declared expectations. |
 
+The single-device report opens with the Host and the captured memory windows in a fixed grid.
+Selecting a read or write draws an arrow in the direction the data moves. A local access
+highlights its Core. The adjacent event details show the issuing PE, byte ranges and matched
+kernel interval, with a link to the Perfetto trace from the same capture.
+
+For a large recording, export one PE's view with
+`python -m simpler_setup.tools.wse.memory_report "$run_dir" --task 1 --core 2 --pe 3 -o "$run_dir/task1-core2-pe3.html"`.
+The options select the displayed PE accesses and synchronization words after validation.
+Host transfers remain visible as deployment context. Placement shows writes from those
+displayed records. The capture-wide traffic totals, checks and original Perfetto trace
+remain available. Omit the selectors to replay all captured actors, including DMA.
+
+Pass `--task ID` to the **capture launcher** to record PE memory operands and synchronization
+for specific calendar tasks. Repeat the option to select multiple IDs. Task IDs belong to the
+submission's calendar and can repeat across submissions. In `--mode all`, Host transfers still
+cover the whole device run. The launcher rejects requested IDs that never execute. The
+`selected_tasks` field in the resolved capture and Perfetto memory metadata identifies the scope
+of measured traffic; the PE execution tracks retain the full calendar. Comparisons against
+whole-run expected byte counts and synchronization protocols require an unfiltered capture.
+Task-filtered capture rejects DMA completions because they do not carry a task ID.
+
 For DMA, the collector observes a completed engine request. Its source read and destination write
 share a request ID and completion timestamp. Row ranges exclude stride gaps, and transferred bytes
 include every row. A home-GM source contributes to its GM domain's read traffic. A source in

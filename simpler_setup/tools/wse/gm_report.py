@@ -14,6 +14,7 @@ from collections import defaultdict
 from html import escape
 from urllib.parse import quote
 
+from . import selected_tasks
 from .memory_events import KINDS, _footprint, _integer, _span
 
 
@@ -86,12 +87,15 @@ def _domains(devices):
 def summarize(capture, annotations):
     if capture["mode"] != "all" or capture["tile_detail"] == "tile_only":
         raise ValueError("measuring shared global memory requires an all-access capture with executed operands")
+    tasks = selected_tasks(capture)
     domains = _domains(capture["devices"])
     spans = defaultdict(set)
     traffic = defaultdict(lambda: {"read_bytes": 0, "write_bytes": 0})
     for stream in capture["devices"]:
         if stream.get("complete") is not True or stream["capture_id"] != capture["capture_id"]:
             raise ValueError("incomplete Device stream or mismatched capture ID")
+        if selected_tasks(stream) != tasks:
+            raise ValueError("Device stream and GM report have different task selections")
         device = stream["device_id"]
         for access in stream["accesses"]:
             if access["memory"] != "global":
@@ -107,7 +111,11 @@ def summarize(capture, annotations):
     for (domain, device, core, pe), tally in traffic.items():
         ranges = {op + "_ranges": _range_union(spans[domain, device, core, pe, op]) for op in ("read", "write")}
         domains[domain]["traffic"].append({"device_id": device, "core_id": core, "pe_id": pe, **tally, **ranges})
-    return {"capture_id": capture["capture_id"], "domains": [domains[d] for d in sorted(domains)]}
+    return {
+        "capture_id": capture["capture_id"],
+        **({"selected_tasks": sorted(tasks)} if tasks else {}),
+        "domains": [domains[d] for d in sorted(domains)],
+    }
 
 
 def write(summary, directory, destination):
@@ -136,6 +144,10 @@ def write(summary, directory, destination):
         body = "".join("<tr>" + "".join(f"<td>{escape(str(x))}</td>" for x in row) + "</tr>" for row in values)
         return f"<h2>{title}</h2><table><thead><tr>{cells}</tr></thead><tbody>{body}</tbody></table>"
 
+    scope = ""
+    if "selected_tasks" in summary:
+        ids = ", ".join(str(t) for t in summary["selected_tasks"])
+        scope = f"<p>Measured PE traffic covers task IDs {ids}. Host transfers cover the run.</p>"
     record_url = quote(os.path.relpath(directory / "memory_accesses.json", destination.parent))
     html = (
         '<!doctype html><html lang="en"><meta charset="utf-8"><title>Shared global memory</title>'
@@ -148,6 +160,7 @@ def write(summary, directory, destination):
             rows,
         )
         + table("Declared objects", ("Domain", "Name", "Data class", "Byte range", "Size (B)"), objects)
+        + scope
         + table(
             "Measured accesses",
             ("Target GM", "Issuing Device", "Issuer", "Access", "Measured (B)", "Touched byte ranges"),

@@ -17,7 +17,7 @@ import uuid
 from bisect import bisect_right
 from pathlib import Path
 
-from . import PTO_MEMORY_INSTRUCTIONS
+from . import PTO_MEMORY_INSTRUCTIONS, selected_tasks
 
 RAW = "memory_access_records.jsonl"
 RESOLVED = "memory_accesses.json"
@@ -403,16 +403,21 @@ def resolve_records(lines):  # noqa: PLR0912
                 detail = row["tile_detail"]
                 if detail not in ("semantic", "operands", "tile_only"):
                     raise ValueError("unknown Tile capture detail")
+                tasks = selected_tasks(row)
                 kernel = _KernelRecords(windows, detail, row["mode"])
                 header = row
             elif kind == "window":
                 windows.add(row)
             elif kind in ("pe_begin", "pe_end", "pe", "tile_begin", "tile_end", "pto_begin", "pto_end", "sync"):
+                if kind == "pe_begin" and tasks and _uint(row, "task_id") not in tasks:
+                    raise ValueError("kernel invocation outside selected tasks")
                 kernel.accept(row)
             elif kind == "host":
                 kernel.accesses.append(windows.resolve(row))
                 host_records += 1
             elif kind == "dma":
+                if tasks:
+                    raise ValueError("cannot attribute DMA completion to selected tasks")
                 operations = list(windows.dma(row, header["mode"], header.get("gm_domain_id")))
                 kernel.accesses.extend(operations)
                 dma_records += 1
@@ -465,6 +470,7 @@ def resolve_records(lines):  # noqa: PLR0912
             else {}
         ),
         "tile_detail": kernel.detail,
+        **({"selected_tasks": sorted(tasks)} if tasks else {}),
         "raw_record_counts": raw,
         "remote_bytes": remote_bytes,
         "version": header["version"],
@@ -519,14 +525,19 @@ def convert(directory):
             raise ValueError("repeated Device ID in chip process captures")
         _verify_device_layouts(directory, devices)
         first = devices[0]
-        settings = ("capture_id", "mode", "tile_detail")
-        if any(d[key] != first[key] for d in devices for key in settings):
+        settings = ("capture_id", "mode", "tile_detail", "selected_tasks")
+        if any(d.get(key) != first.get(key) for d in devices for key in settings):
             raise ValueError("chip process captures have different IDs or collection settings")
-        capture = {key: first[key] for key in settings}
+        capture = {key: first[key] for key in settings if key in first}
         capture["devices"] = devices
     else:
         with raw.open() as records:
             capture = resolve_records(records)
+    tasks = selected_tasks(capture)
+    if tasks:
+        observed = {s["task_id"] for d in capture.get("devices", [capture]) for s in d["kernel_scopes"]}
+        if missing := tasks - observed:
+            raise ValueError(f"selected task IDs did not execute: {sorted(missing)}")
     output = directory / RESOLVED
     stream = tempfile.NamedTemporaryFile("w", dir=directory, delete=False)
     temporary = Path(stream.name)
@@ -552,6 +563,9 @@ def main():
         choices=("semantic", "operands", "tile_only"),
         help="summarize measured PTO operands (default), retain individual operands, or collect only PTO footprints",
     )
+    parser.add_argument(
+        "--task", action="append", type=int, help="capture PE memory and sync for this task ID (repeatable)"
+    )
     parser.add_argument("--sync", action="store_true", help="capture executed synchronization SRAM word values")
     parser.add_argument("--drrun", default="drrun", help="DynamoRIO launcher")
     parser.add_argument("--client", type=Path, help="compiled WSE memory capture client")
@@ -572,6 +586,10 @@ def main():
         options = [str(raw), args.mode or "all", capture_id, args.tile_detail or "semantic"]
         if args.sync:
             options.append("sync")
+        if args.task:
+            if any(not 0 <= task < 2**32 for task in args.task):
+                parser.error("--task requires an unsigned 32-bit task ID")
+            options.extend(f"task={task}" for task in sorted(set(args.task)))
         env = {**os.environ, "SIMPLER_WSE_MEMORY_CAPTURE_ID": capture_id}
         # Keep generated blocks within DynamoRIO's size bound when both sides of a word instruction are instrumented.
         dbi = ["-max_bb_instrs", "48", "-disable_traces"] if args.sync else []
@@ -580,7 +598,7 @@ def main():
             env=env,
             check=True,
         )
-    elif args.mode or args.tile_detail or args.sync:
+    elif args.mode or args.tile_detail or args.sync or args.task:
         parser.error("capture options apply when launching a workload")
     print(convert(args.directory))
 
