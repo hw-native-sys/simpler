@@ -15,6 +15,7 @@ from bisect import bisect_right
 from collections import Counter, defaultdict
 from html import escape
 from pathlib import Path
+from urllib.parse import quote
 
 from simpler_setup.tools.wse.swimlane import convert_recorded_swimlane
 
@@ -124,6 +125,45 @@ def swimlane_for_replay(run, output, calendar):
     )
     standard.write_text(json.dumps(trace, separators=(",", ":")) + "\n")
     return standard, trace["metadata"]["timeline_origin_ns"]
+
+
+def initial_address_track(start, end, allocations):
+    parts = ['<div class="address-track">']
+    for low, high, label, color in allocations:
+        low, high = max(start, low), min(end, high)
+        if low < high:
+            left = 100 * (low - start) / (end - start)
+            width = 100 * (high - low) / (end - start)
+            parts.append(
+                f'<span class="allocation" title="{label} [{low:#x}, {high:#x})" '
+                f'style="left:{left:g}%;width:{width:g}%;background-color:var(--memory-{color})"></span>'
+            )
+    parts.append(f'</div><small class="address-scale"><code>{start:#x}</code><code>{end:#x}</code></small>')
+    return "".join(parts)
+
+
+def initial_core_cards(cores, physical_cores):
+    cards = []
+    for core_id, core in enumerate(cores):
+        capacity, reserve = physical_cores[core_id]
+        allocations = []
+        if core:
+            capacity = core["capacity"]
+            scratch_start = core["scratch_offset"]
+            scratch_end = scratch_start + core["scratch_bytes"]
+            allocations.append((scratch_start, scratch_end, "Scratch allocation", "activation"))
+        reserve_start = core["application_bytes"] if core else capacity - reserve
+        allocations.append((reserve_start, capacity, "Runtime reserve", "control"))
+        idle_class = "" if core else " idle"
+        idle_label = "" if core else "<small>Idle</small>"
+        full_track = initial_address_track(0, capacity, allocations)
+        scratch_track = initial_address_track(scratch_start, scratch_end, allocations) if core else ""
+        cards.append(
+            f'<div class="core{idle_class}" id="memory-{core_id + 4}">'
+            f'<div class="window-heading"><b>Core {core_id}</b>{idle_label}</div>'
+            f"{full_track}{scratch_track}</div>"
+        )
+    return "\n".join(cards)
 
 
 def build(run, output):
@@ -324,12 +364,16 @@ def build(run, output):
         scratch=layout["scratch"],
         summary=summary,
     )
-    template = Path(__file__).with_suffix(".html").read_text()
+    template = Path(__file__).with_suffix(".html").read_text(encoding="utf-8")
     payload = json.dumps(data, separators=(",", ":"), ensure_ascii=False, allow_nan=False).replace("<", r"\u003c")
     (output / "audit.json").write_text(json.dumps(summary, indent=2) + "\n")
-    html = template.replace("__DATA__", payload).replace(
-        "__TRACE_URL__", escape(os.path.relpath(standard, output), quote=True)
-    )
-    (output / "memory-replay.html").write_text(html)
+    replacements = {
+        "__DATA__": payload,
+        "__TRACE_URL__": escape(quote(os.path.relpath(standard, output)), quote=True),
+        "__CORE_CARDS__": initial_core_cards(cores, data["physical_cores"]),
+        "__TOPOLOGY__": f"{len(layout['cores'])} deployed cores / {cal.cores} simulated cores · {cal.pes} PEs per core",
+    }
+    html = re.sub(r"__DATA__|__TRACE_URL__|__CORE_CARDS__|__TOPOLOGY__", lambda match: replacements[match[0]], template)
+    (output / "memory-replay.html").write_text(html, encoding="utf-8")
     print(output.resolve() / "memory-replay.html")
     return summary
