@@ -80,6 +80,8 @@ enum class ControlName : uint32_t {
     COPY_TO_DOMAIN = 16,
     COPY_FROM_DOMAIN = 17,
     UNMAP_DOMAIN = 31,
+    DEVICE_MEMORY_INFO = 32,
+    FLUSH_DIAGNOSTICS = 33,
 };
 
 enum class ReadyState : uint32_t {

@@ -168,6 +168,7 @@ def test_rejected_collective_reads_the_inherited_native_process_sink(
 def _domain_worker(level):
     child = Worker(
         level=3,
+        l2_transport="mailbox",
         platform="a2a3sim",
         runtime="tensormap_and_ringbuffer",
         device_ids=[0, 1],
@@ -487,7 +488,14 @@ def test_missing_lookup(domain_worker):
 
 
 def test_post_allocation_failure_does_not_publish_an_incomplete_handle(monkeypatch):
-    worker = Worker(level=3, platform="a2a3sim", runtime="tensormap_and_ringbuffer", device_ids=[0], num_sub_workers=0)
+    worker = Worker(
+        l2_transport="mailbox",
+        level=3,
+        platform="a2a3sim",
+        runtime="tensormap_and_ringbuffer",
+        device_ids=[0],
+        num_sub_workers=0,
+    )
     try:
         worker.init()
 

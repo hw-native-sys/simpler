@@ -108,6 +108,7 @@ def run(platform: str, device_id: int) -> int:
     # task arg require the L3 Orchestrator to reach into the chip child via mailbox.
     worker = Worker(
         level=3,
+        l2_transport="mailbox",
         platform=platform,
         runtime="tensormap_and_ringbuffer",
         device_ids=[device_id],

@@ -852,6 +852,7 @@ def run(  # noqa: PLR0913 -- one knob per CLI flag
         print(f"[dsv4] HBG heap capacity per context={_RUNTIME_ENV[runtime]['ring_heap']} bytes", flush=True)
     worker = Worker(
         level=3,
+        l2_transport="mailbox",
         device_ids=device_ids,
         num_sub_workers=0,
         platform=platform,

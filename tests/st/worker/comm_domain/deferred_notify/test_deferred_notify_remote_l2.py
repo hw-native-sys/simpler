@@ -13,13 +13,16 @@ import json
 import os
 import shutil
 import time
+from contextlib import contextmanager
 
 import pytest
 import torch
-from simpler.mpi_direct_supervisor import _detect_launcher_family
+from simpler.mpi_direct_supervisor import _detect_launcher_family, run_supervisor
 from simpler.remote_l3_protocol import ControlName
+from simpler.remote_l3_session import get_inner_handle
+from simpler.startup_preparation import NodeStartupHook
 from simpler.task_interface import CallConfig, CommBufferSpec, DataType, TaskArgs, TensorArgType
-from simpler.worker import Worker
+from simpler.worker import RemoteCallable, Worker
 
 from simpler_setup import SceneTestLevel, scene_level
 from simpler_setup.torch_interop import make_tensor_arg
@@ -28,6 +31,7 @@ from tests.st.worker.comm_domain.failed_notify.test_failed_notify import build_c
 
 _RUNTIME = "tensormap_and_ringbuffer"
 _PROFILE = "a3-fabric-v1"
+_STANDALONE_MPI_SKIP = "standalone Direct MPI requires MPICH and mpi4py"
 
 
 @scene_level(SceneTestLevel.NETWORK1)
@@ -72,8 +76,8 @@ def _network_worker(platform, device_ids, peer, remote_device_ids):
         platform=platform,
         runtime=_RUNTIME,
         comm_profile=_PROFILE,
-        device_ids=device_ids,
-        remote_devices={remote_host: remote_device_ids},
+        device_ids=[*device_ids, *remote_device_ids],
+        device_ips=[None] * len(device_ids) + [remote_host] * len(remote_device_ids),
         mpi_python_executable=mpi_python,
         startup_timeout_s=peer.session_timeout_s,
         remote_session_timeout_s=peer.session_timeout_s,
@@ -89,7 +93,6 @@ def test_deferred_notify_producer_failure(st_platform, st_device_ids, tmp_path, 
     _require_standalone_mpi()
     worker = Worker(
         level=3,
-        controller_host="127.0.0.1",
         platform=st_platform,
         runtime=_RUNTIME,
         device_ids=st_device_ids,
@@ -120,10 +123,8 @@ def test_deferred_notify_remote_producer_failure(
 
 def _require_standalone_mpi():
     launcher = shutil.which("mpirun")
-    if launcher is None or importlib.util.find_spec("mpi4py") is None:
-        pytest.skip("mpirun and mpi4py are required for the standalone MPI Worker")
-    if _detect_launcher_family(launcher) != "mpich":
-        pytest.skip("standalone Worker.init() requires MPICH")
+    if launcher is None or importlib.util.find_spec("mpi4py") is None or _detect_launcher_family(launcher) != "mpich":
+        pytest.skip(_STANDALONE_MPI_SKIP)
 
 
 def _run_deferred_notify_failure(worker, platform, tmp_path, monkeypatch, capfd):
@@ -217,11 +218,18 @@ def _run_deferred_notify_failure(worker, platform, tmp_path, monkeypatch, capfd)
 
 def _run_deferred_notify(worker, targets, platform):
     scene = local_scene.TestDeferredNotifyDemo()
-    expected = scene.generate_args({})
-    scene.compute_golden(expected, {})
     chip = scene._compile_l3_callables(platform)["deferred_notify"]  # noqa: SLF001
     handle = worker.register(chip)
     worker.init()
+    with _deferred_notify_request(worker, targets, handle) as exchange:
+        worker.run(exchange)
+
+
+@contextmanager
+def _deferred_notify_request(worker, targets, handle):
+    scene = local_scene.TestDeferredNotifyDemo()
+    expected = scene.generate_args({})
+    scene.compute_golden(expected, {})
     elements = local_scene.N
     nbytes = elements * local_scene.DTYPE_NBYTES
     buffers = [CommBufferSpec(name, "float32", elements, nbytes) for name in ("partial", "mailbox", "result")]
@@ -276,8 +284,135 @@ def _run_deferred_notify(worker, targets, platform):
     domain = domains[0]
     try:
         with domain.request():
-            worker.run(exchange)
+            yield exchange
             worker.run(verify)
     finally:
         domain.release()
     assert domain.freed
+
+
+# The nested L3 command loop owns its hook and runs one request at a time.
+_nested_exchange = None
+
+
+class _NestedDeferredNotify:
+    def __init__(self, worker):
+        self.worker = worker
+
+    @contextmanager
+    def task_scope(self, args):
+        global _nested_exchange  # noqa: PLW0603 -- scoped bridge to the importable dispatcher
+        digest = b"".join(int(args.scalar(i)).to_bytes(8, "little") for i in range(4))
+        handle = get_inner_handle(digest.hex())
+        with _deferred_notify_request(self.worker, [0, 1], handle) as exchange:
+            _nested_exchange = exchange
+            try:
+                yield
+            finally:
+                _nested_exchange = None
+
+    def close(self):
+        assert _nested_exchange is None
+
+
+def _nested_hook(context):
+    return _NestedDeferredNotify(context.inner_worker)
+
+
+def _nested_orchestration(orch, args, config):
+    assert _nested_exchange is not None
+    _nested_exchange(orch, args, config)
+
+
+def _nested_controller(context):
+    (l3,) = context.topology.children_of(0)
+    assert len(context.topology.children_of(l3.rank)) == 2
+    worker = context.create_worker()
+    scene = local_scene.TestDeferredNotifyDemo()
+    chip = worker.register(scene._compile_l3_callables(l3.platform)["deferred_notify"])  # noqa: SLF001
+    dispatcher = worker.register(RemoteCallable(f"{__name__}:_nested_orchestration"), workers=[0])
+    args = TaskArgs()
+    digest = bytes(chip.digest)
+    for index in range(0, len(digest), 8):
+        args.add_scalar(int.from_bytes(digest[index : index + 8], "little"))
+    worker.init()
+
+    def submit(orch, task, config):
+        orch.submit_next_level(dispatcher, task, config, worker=0)
+
+    worker.run(submit, args)
+
+
+def _run_nested_deferred_notify(tmp_path, platform, host, devices, device_ips=None, python_executable=None):
+    _require_standalone_mpi()
+    topology = tmp_path / "nested-deferred-notify.json"
+    topology.write_text(
+        json.dumps(
+            {
+                "controller_host": host,
+                "executor_ranks": [
+                    {
+                        "rank": 1,
+                        "worker_id": 0,
+                        "host": host,
+                        "platform": platform,
+                        "runtime": _RUNTIME,
+                        "comm_profile": "sim" if platform.endswith("sim") else _PROFILE,
+                        "device_ids": list(devices),
+                        "device_ips": device_ips,
+                    }
+                ],
+            }
+        ),
+        encoding="utf-8",
+    )
+    reports = {}
+    assert (
+        run_supervisor(
+            str(topology),
+            f"{__name__}:_nested_controller",
+            launcher_family="mpich",
+            python_executable=python_executable,
+            startup_by_rank={1: {"startup_hook": NodeStartupHook(f"{__name__}:_nested_hook").to_manifest()}},
+            cleanup_reports=reports,
+        )
+        == 0
+    )
+    assert [(rank, reports[rank].role, reports[rank].cleanup) for rank in sorted(reports)] == [
+        (0, "L4", "succeeded"),
+        (1, "L3", "succeeded"),
+        (2, "L2", "succeeded"),
+        (3, "L2", "succeeded"),
+    ]
+
+
+@scene_level(SceneTestLevel.NODE)
+@pytest.mark.platforms(["a2a3sim", "a2a3"])
+@pytest.mark.coverage_skip(platforms=["a2a3"], reason=_STANDALONE_MPI_SKIP)
+@pytest.mark.runtime(_RUNTIME)
+@pytest.mark.device_count(2)
+def test_nested_deferred_notify(st_platform, st_device_ids, tmp_path):
+    _run_nested_deferred_notify(tmp_path, st_platform, "127.0.0.1", st_device_ids)
+
+
+@scene_level(SceneTestLevel.NETWORK1)
+@pytest.mark.platforms(["a2a3"])
+@pytest.mark.runtime(_RUNTIME)
+@pytest.mark.device_count(1)
+@pytest.mark.network1_remote_device_count(1)
+def test_nested_deferred_notify_remote(
+    st_platform,
+    st_device_ids,
+    st_network1_peer,
+    st_network1_remote_device_ids,
+    st_network1_logs,
+    tmp_path,
+):
+    host = os.environ.get("NETWORK1_LOCAL_IP")
+    python = os.environ.get("NETWORK1_MPI_PYTHON")
+    if not host or not python:
+        pytest.skip("NETWORK1_LOCAL_IP and NETWORK1_MPI_PYTHON are required")
+    peer = st_network1_peer.endpoint.rsplit(":", 1)[0]
+    _run_nested_deferred_notify(
+        tmp_path, st_platform, host, [*st_device_ids, *st_network1_remote_device_ids], [None, peer], python
+    )

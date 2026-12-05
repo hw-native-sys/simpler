@@ -255,6 +255,12 @@ class GlobalDomainCommand:
         return ()
 
 
+# A leaf can participate in domains owned by both its L3 and the root L4.
+# The L4 relay uses the upper half of the leaf's native allocation ID space.
+NESTED_GLOBAL_DOMAIN_ID = 1 << 63
+NESTED_GLOBAL_DOMAIN_CONTEXT = struct.Struct("<QQQ")
+
+
 @dataclass(frozen=True)
 class GlobalDomainReleaseCommand:
     domain_id: int

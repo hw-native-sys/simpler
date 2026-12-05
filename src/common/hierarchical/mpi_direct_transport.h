@@ -114,7 +114,9 @@ public:
 
     void expect_hello_ready(bool remote_chip = false);
     void submit_frame(const std::vector<uint8_t> &frame) override;
-    std::vector<uint8_t> wait_for_reply(remote_l3::FrameType frame_type, uint64_t sequence) override;
+    std::vector<uint8_t>
+    wait_for_reply(remote_l3::FrameType frame_type, uint64_t sequence, double timeout_s = -1.0) override;
+    double command_timeout_s() const override { return runtime_timeout_s_; }
     void submit_progress_frame(const std::vector<uint8_t> &frame) override;
     bool supports_deferred_progress() const override { return deferred_progress_; }
     bool try_submit_progress_frame(const std::vector<uint8_t> &frame) override;

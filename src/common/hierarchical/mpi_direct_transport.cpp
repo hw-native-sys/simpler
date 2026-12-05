@@ -362,12 +362,13 @@ void MpiDirectTransport::submit_frame(const std::vector<uint8_t> &frame) {
     hub_->enqueue(worker_id_, outbound_tag(decoded.header.frame_type), frame, runtime_timeout_s_);
 }
 
-std::vector<uint8_t> MpiDirectTransport::wait_for_reply(remote_l3::FrameType frame_type, uint64_t sequence) {
+std::vector<uint8_t>
+MpiDirectTransport::wait_for_reply(remote_l3::FrameType frame_type, uint64_t sequence, double timeout_s) {
     if (closed_.load(std::memory_order_acquire)) throw std::runtime_error("MpiDirectTransport: closed");
     if (progress_active_.load(std::memory_order_acquire)) {
         throw std::logic_error("MpiDirectTransport: progress command is active");
     }
-    return *hub_->receive(worker_id_, frame_type, sequence, runtime_timeout_s_);
+    return *hub_->receive(worker_id_, frame_type, sequence, timeout_s < 0.0 ? runtime_timeout_s_ : timeout_s);
 }
 
 void MpiDirectTransport::request_task_cancel(const remote_l3::FrameHeader &header) {

@@ -20,10 +20,11 @@ import sys
 import tempfile
 import threading
 import time
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Sequence
 from ipaddress import IPv4Address
 from typing import Any, TypeVar
 
+from .chip_process import _pack_config
 from .mpi_direct_cleanup import MpiDirectCleanupReport, _RankCleanupReporter, _RankFailureDrain, cleanup_failure
 from .mpi_direct_protocol import _gate_recv, _gate_send
 from .mpi_direct_runtime import (
@@ -34,13 +35,53 @@ from .mpi_direct_runtime import (
     _make_hub,
     _native_progress_type,
 )
-from .mpi_direct_topology import MpiDirectTopology, build_l3_mpi_topology
+from .mpi_direct_topology import MpiDirectTopology, _normalize_device_ips, build_l3_mpi_topology
 
 _T = TypeVar("_T")
 _mpi: Any = None
-_active = False
+_thread_multiple = False
+_mpi_lock = threading.Lock()
+_mpi_rendezvous_lock = threading.Lock()
+_active_sessions: set[int] = set()
 _restart_required = False
 _retained_progress: list[_L3SchedulerProgress] = []
+
+
+def _source_address(peer: str) -> str | None:
+    """Ask the kernel for the route's source address without sending a packet."""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+        try:
+            probe.connect((peer, 9))
+        except OSError:
+            return None
+        return str(probe.getsockname()[0])
+
+
+def _resolve_device_placement(
+    device_ids: Sequence[int], device_ips: Sequence[str | None] | None, controller_host: str | None
+) -> tuple[str, list[tuple[str, int]]]:
+    devices = tuple(device_ids)
+    if any(type(device) is not int or not 0 <= device < 2**31 for device in devices):
+        raise ValueError("device_ids must contain non-negative int32 values")
+    controller = str(IPv4Address(controller_host)) if controller_host is not None else None
+    addresses = _normalize_device_ips(device_ips, len(devices))
+    routes = {
+        ip: _source_address(ip)
+        for ip in dict.fromkeys(addresses)
+        if ip is not None and ip != controller and not IPv4Address(ip).is_loopback
+    }
+    peers = {ip: source for ip, source in routes.items() if ip != source}
+    if controller is None:
+        sources = set(peers.values())
+        if None in sources:
+            raise ValueError("cannot select a route to every remote host; set controller_host explicitly")
+        if len(sources) > 1:
+            raise ValueError("remote hosts use different local addresses; set controller_host explicitly")
+        controller = next(iter(sources), None) or "127.0.0.1"
+    placement = [
+        (ip if ip is not None and ip in peers else controller, device) for device, ip in zip(devices, addresses)
+    ]
+    return controller, placement
 
 
 def _timed_mpi_call(operation: str, deadline: float, call: Callable[[], _T]) -> _T:
@@ -69,37 +110,57 @@ def _timed_mpi_call(operation: str, deadline: float, call: Callable[[], _T]) -> 
 
 
 def _finalize_mpi() -> None:
-    if _mpi is not None and not _restart_required and not _active:
-        _mpi.Finalize()
+    with _mpi_lock:
+        if _mpi is not None and not _restart_required and not _active_sessions:
+            _mpi.Finalize()
 
 
 def _init_singleton_mpi(mpi) -> None:
-    global _mpi  # noqa: PLW0603 -- a process has one MPI singleton lifetime
+    global _mpi, _thread_multiple  # noqa: PLW0603 -- a process has one MPI singleton lifetime
     if _mpi is None:
-        _init_mpi(mpi, 0, 1)
+        _init_mpi(mpi, 0, 1, concurrent=True)
+        _thread_multiple = mpi.Query_thread() >= mpi.THREAD_MULTIPLE
         _mpi = mpi
         atexit.register(_finalize_mpi)
+
+
+def _check_mpi_launch():
+    if sys.platform != "linux":
+        raise RuntimeError("automatic MPI launch requires Linux with MPICH")
+    if _restart_required:
+        raise RuntimeError("restart the application before starting another MPI Worker")
+    if _mpi is None:
+        if threading.current_thread() is not threading.main_thread():
+            raise RuntimeError("initialize the first MPI Worker on the application main thread")
+        mpi = _import_mpi()
+        if mpi.get_vendor()[0] != "MPICH":
+            raise RuntimeError("automatic MPI launch from Worker.init() requires MPICH")
+        if _native_progress_type().library_version().strip() != mpi.Get_library_version().strip():
+            raise RuntimeError("Simpler and mpi4py must use the same MPI library for Direct MPI")
+        return mpi
+    if not _thread_multiple:
+        if _active_sessions:
+            raise RuntimeError("concurrent MPI Workers require MPICH with MPI_THREAD_MULTIPLE support")
+        if threading.current_thread() is not threading.main_thread():
+            raise RuntimeError("initializing an MPI Worker off the main thread requires MPI_THREAD_MULTIPLE")
+    return _mpi
 
 
 class _WorkerMpiLaunch:
     def __init__(
         self,
         config: dict[str, Any],
-        controller_host: str,
-        remote_devices: Mapping[str, Sequence[int]],
+        controller_host: str | None,
+        device_ips: Sequence[str | None] | None = None,
         *,
         python_executable: str | None = None,
     ) -> None:
-        if config.get("num_sub_workers", 0):
-            raise ValueError("an automatically launched MPI Worker cannot have local subworkers")
-        if not isinstance(remote_devices, Mapping):
-            raise TypeError("remote_devices must map IPv4 addresses to lists of device IDs")
         if python_executable is not None and (
             not isinstance(python_executable, str) or not os.path.isabs(python_executable)
         ):
             raise ValueError("mpi_python_executable must be an absolute path on every MPI host")
         self._python_executable = python_executable
-        host = str(IPv4Address(controller_host))
+        host, placement = _resolve_device_placement(config.get("device_ids", ()), device_ips, controller_host)
         platform = config.get("platform", "a2a3")
         runtime = config.get("runtime", "tensormap_and_ringbuffer")
         if platform not in ("a2a3", "a2a3sim"):
@@ -109,11 +170,11 @@ class _WorkerMpiLaunch:
             raise ValueError("Worker.comm_profile does not match the MPI deployment platform")
         deployment = build_l3_mpi_topology(
             host,
-            config.get("device_ids", ()),
-            [(str(IPv4Address(peer)), devices) for peer, devices in remote_devices.items()],
+            placement,
             platform=platform,
             runtime=runtime,
             comm_profile=profile,
+            global_device_ranks=tuple(config.get("global_device_ranks", ())),
         )
         if "startup_timeout_s" in config:
             deployment["startup_timeout_s"] = config["startup_timeout_s"]
@@ -122,11 +183,14 @@ class _WorkerMpiLaunch:
         if config.get("enable_sdma", False):
             for executor in deployment["executor_ranks"]:
                 executor["enable_sdma"] = True
+        if config.get("collect_across_runs", False):
+            for executor in deployment["executor_ranks"]:
+                executor["collect_across_runs"] = True
         self.topology = MpiDirectTopology.from_dict(deployment)
         self._deployment = deployment
         self.session_id = secrets.randbits(64) or 1
         self.hub = _make_hub(self.topology, 0, self.session_id)
-        config.update(platform=platform, runtime=runtime, comm_profile=profile, device_ids=())
+        config.update(platform=platform, runtime=runtime, comm_profile=profile, device_ids=(), global_device_ranks=())
         self.cluster_id = _cluster_id(self.session_id)
         self._proc: subprocess.Popen | None = None
         self._control: socket.socket | None = None
@@ -138,6 +202,14 @@ class _WorkerMpiLaunch:
         self._owns_mpi = False
         self._admission_started = False
         self._closed = False
+
+    def set_prewarm_config(self, config) -> None:
+        if config is not None:
+            self._deployment["prewarm_config"] = _pack_config(config)
+
+    def check_startup_capabilities(self) -> None:
+        with _mpi_lock:
+            _check_mpi_launch()
 
     def failed(self) -> bool:
         return (self._failure is not None and self._failure.requested.is_set()) or (
@@ -168,19 +240,12 @@ class _WorkerMpiLaunch:
         return control
 
     def start(self, deadline: float) -> _L3SchedulerProgress:
-        global _active, _restart_required  # noqa: PLW0603 -- the original process owns MPI calls
-        if sys.platform != "linux" or threading.current_thread() is not threading.main_thread():
-            raise RuntimeError("automatic MPI launch requires the Linux application main thread")
-        if _restart_required:
-            raise RuntimeError("restart the application before starting another MPI Worker")
-        if _active:
-            raise RuntimeError("the application already owns an active MPI Worker")
-        mpi = _import_mpi()
-        if mpi.get_vendor()[0] != "MPICH":
-            raise RuntimeError("automatic MPI launch from Worker.init() requires MPICH")
-        if _native_progress_type().library_version().strip() != mpi.Get_library_version().strip():
-            raise RuntimeError("Simpler and mpi4py must use the same MPI library for Direct MPI")
-        _active = self._owns_mpi = True
+        global _restart_required  # noqa: PLW0603 -- a timed-out native rendezvous can outlive this Worker
+        with _mpi_lock:
+            mpi = _check_mpi_launch()
+            _init_singleton_mpi(mpi)
+            _active_sessions.add(self.session_id)
+            self._owns_mpi = True
         control = self._spawn()
         identity = _gate_recv(control, deadline)
         if identity.get("state") != "prepared":
@@ -196,17 +261,21 @@ class _WorkerMpiLaunch:
         )
 
         def join():
-            name = mpi.Open_port()
+            with _mpi_rendezvous_lock:
+                rendezvous = mpi.COMM_SELF.Dup()
             try:
-                _gate_send(control, {"mpi_port": name})
-                intercomm = mpi.COMM_SELF.Accept(name, root=0)
-                return intercomm, intercomm.Merge(high=False)
+                rendezvous.Set_errhandler(mpi.ERRORS_RETURN)
+                name = mpi.Open_port()
+                try:
+                    _gate_send(control, {"mpi_port": name})
+                    intercomm = rendezvous.Accept(name, root=0)
+                    return intercomm, intercomm.Merge(high=False)
+                finally:
+                    mpi.Close_port(name)
             finally:
-                mpi.Close_port(name)
+                rendezvous.Free()
 
         try:
-            _init_singleton_mpi(mpi)
-            mpi.COMM_SELF.Set_errhandler(mpi.ERRORS_RETURN)
             control.settimeout(max(0.001, deadline - time.monotonic()))
             self._intercomm, self._world = _timed_mpi_call("MPI dynamic join", deadline, join)
             self._world.Set_errhandler(mpi.ERRORS_RETURN)
@@ -225,7 +294,8 @@ class _WorkerMpiLaunch:
             )
             return self._progress
         except BaseException:
-            _restart_required = True
+            with _mpi_lock:
+                _restart_required = True
             raise
 
     def _disconnect(self) -> None:
@@ -246,7 +316,7 @@ class _WorkerMpiLaunch:
             raise RuntimeError(f"MPI Worker supervisor exited with status {proc.returncode}")
 
     def close(self, *, startup_abort: bool) -> None:
-        global _active, _restart_required  # noqa: PLW0603 -- release the process MPI owner
+        global _restart_required  # noqa: PLW0603 -- prevent reusing a process with outstanding MPI operations
         if self._closed:
             return
         self._closed = True
@@ -254,8 +324,7 @@ class _WorkerMpiLaunch:
         if proc is None or control is None:
             if control is not None:
                 control.close()
-            if self._owns_mpi:
-                _active = False
+            self._release_mpi_session()
             return
         deadline = time.monotonic() + self.topology.session_timeout_s
         error: BaseException | None = None
@@ -264,8 +333,9 @@ class _WorkerMpiLaunch:
         except BaseException as exc:  # noqa: BLE001 -- release the supervisor and preserve the first cleanup error
             error = exc
             if progress is not None:
-                _restart_required = True
-                _retained_progress.append(progress)
+                with _mpi_lock:
+                    _restart_required = True
+                    _retained_progress.append(progress)
             if reporter is not None:
                 reporter.finish([cleanup_failure("MPI Worker close", exc)])
         finally:
@@ -281,7 +351,12 @@ class _WorkerMpiLaunch:
                         error = exc
             if proc.poll() is None:
                 threading.Thread(target=proc.wait, name="simpler-mpi-supervisor-reap", daemon=True).start()
-            if self._owns_mpi:
-                _active = False
+            self._release_mpi_session()
         if error is not None and not startup_abort:
             raise error
+
+    def _release_mpi_session(self) -> None:
+        if self._owns_mpi:
+            with _mpi_lock:
+                _active_sessions.discard(self.session_id)
+                self._owns_mpi = False

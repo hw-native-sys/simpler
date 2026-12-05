@@ -157,6 +157,7 @@ def test_a3_host_source_domain(  # noqa: PLR0912 -- covers supported and rejecte
     engines = ("sdma",) if sdma else ()
     worker = Worker(
         level=3,
+        l2_transport="mailbox",
         platform=st_platform,
         runtime=_RUNTIME,
         device_ids=list(st_device_ids[:2]),

@@ -112,6 +112,7 @@ def close_owned_workers(primary: BaseException | None, *workers: Any) -> None:
 def make_l3_worker(platform: str, device_id: int) -> tuple[Worker, Any]:
     worker = Worker(
         level=3,
+        l2_transport="mailbox",
         device_ids=[int(device_id)],
         num_sub_workers=0,
         platform=platform,

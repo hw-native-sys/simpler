@@ -95,6 +95,7 @@ def test_two_rank_allocate_release_round_trip(st_platform, st_device_ids, runtim
 
     worker = Worker(
         level=3,
+        l2_transport="mailbox",
         platform=st_platform,
         runtime=runtime,
         device_ids=device_ids,

@@ -83,6 +83,62 @@ def _spawn_file_actions(pass_fds: set[int], cleanup: contextlib.ExitStack) -> li
     return actions
 
 
+def launch_subworker(worker, index, snapshots, deadline: float) -> None:
+    """Start a CPU mailbox worker without inheriting active MPI threads."""
+    import cloudpickle  # noqa: PLC0415
+
+    entries = [entry for entry in snapshots if entry[4] == "LOCAL_PYTHON"]
+    tracker_fd = resource_tracker.getfd()
+    assert tracker_fd is not None
+    with tempfile.TemporaryFile() as bootstrap, contextlib.ExitStack() as cleanup:
+        cloudpickle.dump(
+            (worker._sub_shms[index].name, entries, worker._shared_heap_files, os.getpid(), deadline),
+            bootstrap,
+        )
+        bootstrap.seek(0)
+        bootstrap_fd = bootstrap.fileno()
+        heap_fds = {fd for _owner, _pid, fds in worker._shared_heap_files for fd in fds}
+        actions = _spawn_file_actions(heap_fds | {bootstrap_fd, tracker_fd}, cleanup)
+        command = [
+            sys.executable,
+            "-c",
+            "import sys\n"
+            "sys.path[:] = sys.argv[3:]\n"
+            "from simpler.chip_process import _subworker_main\n"
+            "_subworker_main(int(sys.argv[1]), int(sys.argv[2]))",
+            str(bootstrap_fd),
+            str(tracker_fd),
+            *(entry for entry in sys.path if isinstance(entry, str)),
+        ]
+        pid = os.posix_spawn(sys.executable, command, os.environ, file_actions=actions, setpgroup=0)
+        worker._sub_pids.append(pid)
+        worker._startup_group_leader_pids.add(pid)
+
+
+def _subworker_main(bootstrap_fd: int, tracker_fd: int) -> None:
+    import cloudpickle  # noqa: PLC0415
+
+    from .worker import _forked_child_main, _make_local_identity_tables, _sub_worker_loop  # noqa: PLC0415
+
+    resource_tracker._resource_tracker._fd = tracker_fd
+    with os.fdopen(bootstrap_fd, "rb") as bootstrap:
+        name, snapshots, heap_files, parent_pid, deadline = cloudpickle.load(bootstrap)
+    if os.getppid() != parent_pid or monotonic() >= deadline:
+        raise RuntimeError("SubWorker bootstrap: parent exited or startup deadline exceeded")
+    mailbox = SharedMemory(name=name)
+    buf = mailbox.buf
+    assert buf is not None
+
+    def setup():
+        return _make_local_identity_tables(
+            snapshots, callable_kind=("PYTHON_SERIALIZED", "PYTHON_IMPORT"), target_namespace="LOCAL_PYTHON"
+        )
+
+    _forked_child_main(
+        buf, "sub worker", setup, lambda tables: _sub_worker_loop(buf, *tables, shared_heap_files=heap_files)
+    )
+
+
 def launch_chip(worker, index, device_id, snapshots, log_level, requested_depth, deadline) -> int:
     """Pass owned bootstrap data and heap fds; never create a second child reaper."""
     from .comm_endpoints import DEVICE_AICORE, DEVICE_AICPU  # noqa: PLC0415

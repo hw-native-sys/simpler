@@ -287,7 +287,7 @@ def test_same_host_table_maps_to_two_a3_chips(st_device_ids):
     runtime = "tensormap_and_ringbuffer"
     shape = (128 * 128,)
     nbytes = shape[0] * np.dtype(np.float32).itemsize
-    worker = Worker(level=3, platform="a2a3", runtime=runtime, device_ids=st_device_ids)
+    worker = Worker(l2_transport="mailbox", level=3, platform="a2a3", runtime=runtime, device_ids=st_device_ids)
     entry = worker.register(_build_a3_map_vector_add(runtime))
     try:
         worker.init()
