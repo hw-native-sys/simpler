@@ -1295,6 +1295,48 @@ TEST_F(NativeAdmissionTest, SuccessfulObservationDoesNotRequireAPrivateTerminalP
     EXPECT_TRUE(active.empty());
 }
 
+TEST_F(NativeAdmissionTest, RepeatedReadOnlyHostInputReusesDeviceStaging) {
+    FencedCompletionRunner runner;
+    void *first_destination = nullptr;
+    for (uint64_t epoch : {1u, 2u}) {
+        SCOPED_TRACE(epoch);
+        Attempt input(runner, 0, epoch, 2048);
+        std::fill(input.bytes.begin(), input.bytes.end(), static_cast<uint8_t>(epoch));
+        const auto expected = input.bytes;
+        control().uploads.clear();
+        const auto streams_before = control().stream_create_calls;
+
+        ASSERT_EQ(input.prepare(), 0);
+        const auto &uploads = control().uploads;
+        const auto upload = std::find_if(uploads.begin(), uploads.end(), [&](const auto &copy) {
+            return copy.second == input.bytes.data();
+        });
+        ASSERT_NE(upload, uploads.end());
+        if (epoch == 1) {
+            first_destination = upload->first;
+            void *backing = nullptr;
+            size_t capacity = 0;
+            runner.get_retained_temp_buffer(0, &backing, &capacity);
+            ASSERT_NE(backing, nullptr);
+            const auto base = reinterpret_cast<uintptr_t>(backing);
+            const auto destination = reinterpret_cast<uintptr_t>(first_destination);
+            ASSERT_GE(destination, base);
+            ASSERT_LE(input.bytes.size(), capacity);
+            ASSERT_LE(destination - base, capacity - input.bytes.size());
+            control().selected_free = backing;
+        } else {
+            EXPECT_EQ(control().selected_free_attempts, 0u);
+            EXPECT_EQ(upload->first, first_destination);
+            EXPECT_EQ(control().stream_create_calls, streams_before);
+        }
+        std::fill(input.bytes.begin(), input.bytes.end(), 0);
+        EXPECT_EQ(std::memcmp(upload->first, expected.data(), expected.size()), 0);
+        ASSERT_EQ(simpler_launch_run(&runner, input.storage), 0);
+        ASSERT_EQ(simpler_wait_run(&runner, input.storage), 0);
+        ASSERT_EQ(simpler_finalize_run(&runner, input.storage), 0);
+    }
+}
+
 TEST_F(NativeAdmissionTest, ProgramOutputStaysPrivateUntilObservationAndCopyback) {
     FencedCompletionRunner runner;
     runner.use_inout_argument();
