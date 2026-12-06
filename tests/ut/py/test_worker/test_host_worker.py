@@ -9885,3 +9885,77 @@ def test_peer_cancel_before_activation_discards_unstarted_ccu(monkeypatch, peer_
         reclaim.assert_called_once_with()
     else:
         reclaim.assert_not_called()
+
+
+@pytest.mark.parametrize("same_parent_run", [True, False], ids=["same-parent", "other-parent"])
+def test_non_ccu_deferred_error_publishes_sibling_launched_dispatch_before_blocked_close(same_parent_run):
+    harness = _TwoFrameLoopHarness()
+    trigger_error = threading.Event()
+    close_entered = threading.Event()
+    release_close = threading.Event()
+
+    # Launch both dispatches on the lane (launch_depth >= 2 shape) and defer error
+    # finalization of dispatch 0 until _close_chip_run_lane drains the lane.
+    orig_launch_front = harness.cw._launch_front
+    orig_progress = harness.cw._progress
+    orig_close = harness.cw._close_chip_run_lane
+
+    def launch_all() -> None:
+        orig_launch_front()
+        for run in list(harness.cw._runs):
+            if run.activated and not run._launched and not run.terminal and not harness.cw._lane_poisoned:
+                if run.token is None:
+                    harness.cw._prepare(run)
+                harness.cw._launch_native_run(run.token)
+                run._launched = True
+
+    def progress_with_deferred_error(target: _FakeChipRun) -> bool:
+        if target.submission.slot_id == 0 and trigger_error.is_set():
+            if not target.terminal:
+                target.error = RuntimeError("507018")
+                target._error_finish_deferred = True  # type: ignore[attr-defined]
+                target._generic_observation_error = False  # type: ignore[attr-defined]
+                harness.cw._lane_poisoned = True
+                target.terminal = True
+            return True
+        return orig_progress(target)
+
+    def gated_close() -> None:
+        close_entered.set()
+        assert release_close.wait(5.0)
+        orig_close()
+
+    harness.cw._launch_front = launch_all  # type: ignore[method-assign]
+    harness.cw._progress = progress_with_deferred_error  # type: ignore[method-assign]
+    harness.cw._close_chip_run_lane = gated_close  # type: ignore[method-assign]
+
+    deferred_addr = harness.mailbox_addr + worker_mod._OFF_DEFERRED_CLOSE_ACTIVE
+    try:
+        harness.publish(0, 1)
+        harness.publish(1, 2)
+        if not same_parent_run:
+            struct.pack_into("=Q", harness.buf, harness._entry_offset(1) + worker_mod._OFF_ENTRY_RUN_ID, 6)
+        harness.start()
+        assert harness.cw.launched[0].wait(5.0)
+        assert harness.cw.launched[1].wait(5.0)
+
+        trigger_error.set()
+        assert close_entered.wait(5.0)
+        harness.wait_state(0, worker_mod._TASK_FAILED)
+        assert _mailbox_load_i32(deferred_addr) == worker_mod._DEFERRED_CLOSE_NON_CCU_CLOSING
+        if same_parent_run:
+            harness.wait_state(1, worker_mod._TASK_FAILED)
+        else:
+            assert _mailbox_load_i32(harness.state_addr(1)) not in (worker_mod._TASK_DONE, worker_mod._TASK_FAILED)
+
+        release_close.set()
+        deadline = time.monotonic() + 5.0
+        while _mailbox_load_i32(deferred_addr) != 0:
+            assert time.monotonic() < deadline
+            threading.Event().wait(0.002)
+        if not same_parent_run:
+            harness.wait_state(1, worker_mod._TASK_DONE)
+        harness.stop()
+    finally:
+        release_close.set()
+        harness.close()

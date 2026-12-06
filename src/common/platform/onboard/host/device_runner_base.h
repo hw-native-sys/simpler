@@ -42,6 +42,7 @@
 #include <runtime/rt.h>
 
 #include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -536,6 +537,11 @@ public:
     /** Drop `identity`'s borrow, or keep it for good when its last consumer is unproven. */
     void release_caller_buffers(uint64_t identity, bool keep);
 
+    /** Retain active borrows and declarations under a run epoch while teardown is pending. */
+    void retain_caller_buffers_retryable(uint64_t identity, uint64_t run_epoch);
+
+    /** Drop or permanently quarantine one epoch-bound borrow retention. */
+    void settle_retained_caller_buffers(uint64_t identity, uint64_t run_epoch, bool proven_done);
     bool register_domain_buffer_owner(
         uint64_t session, uint64_t allocation, const CallerDeviceBuffers::Span *spans, std::size_t count
     ) {
@@ -1707,8 +1713,15 @@ public:
             retirement_diagnostics_rc(other.retirement_diagnostics_rc),
             scheduler_runtime_mode(other.scheduler_runtime_mode),
             aicpu_fault_watch(std::exchange(other.aicpu_fault_watch, false)),
-            aicpu_fault_sdk_rc(other.aicpu_fault_sdk_rc) {}
+            stream_verdict_(other.stream_verdict_) {}
         PreparedExecution &operator=(PreparedExecution &&) = delete;
+
+        bool stream_verdict_settled() const noexcept { return stream_verdict_.has_value(); }
+        int stream_verdict_code() const noexcept { return stream_verdict_.value_or(0); }
+        int record_stream_verdict(int rc) noexcept {
+            if (stream_verdict_code() == 0) stream_verdict_ = rc;
+            return *stream_verdict_;
+        }
 
         NativeRunIdentity identity{};
         Runtime *runtime{nullptr};
@@ -1780,7 +1793,10 @@ public:
         int retirement_diagnostics_rc{0};
         uint32_t scheduler_runtime_mode{0};
         bool aicpu_fault_watch{false};
-        int aicpu_fault_sdk_rc{0};
+
+    private:
+        // Empty until the retained streams establish a verdict. Zero records a clean pair.
+        std::optional<int> stream_verdict_;
     };
 
     virtual int prepare_collector_storage(const Runtime &, PreparedExecution &) { return PTO_RUNTIME_ERR_UNSUPPORTED; }
@@ -1951,7 +1967,8 @@ public:
     int close_caller_diagnostics(PreparedExecution &prepared);
     int prepare_caller_submission(void *owner, PreparedExecution &prepared);
     void yield_caller_submission(void *owner, const NativeRunIdentity &identity);
-    int finish_caller_submission(ActiveExecution &active);
+    using StreamDeadline = std::optional<std::chrono::steady_clock::time_point>;
+    int finish_caller_submission(ActiveExecution &active, StreamDeadline deadline = std::nullopt);
     void release_caller_submission(void *owner) { caller_device_buffers_.release_reference(owner, false); }
     bool caller_diagnostics_supported(const PreparedExecution &prepared) const;
     virtual bool supports_caller_scope_stats() const { return false; }
@@ -1991,6 +2008,18 @@ public:
     // the subsequent execution and workspace retirement as one sequence.
     virtual int wait_execution_proofs(ActiveExecution &active);
     virtual std::optional<int> progress_execution_proofs(ActiveExecution &active);
+    // Read the verdict already published for this epoch without touching the SDK or advancing the run.
+    virtual std::optional<int> published_stream_verdict(const PreparedExecution &prepared) const noexcept {
+        if (!prepared.stream_verdict_settled()) return std::nullopt;
+        return prepared.stream_verdict_code();
+    }
+    // Nonblocking observation of a terminal execution error after boundaries
+    // complete. Never calls aclrtSynchronize* or blocking D2H copies.
+    virtual int query_execution_error_nonblocking(const ActiveExecution &active);
+    // Once boundaries have stopped, nullopt allows a full SDK wait on each
+    // stream. A minimum time point requests a nonblocking query only.
+    virtual int
+    observe_stopped_execution_verdict(ActiveExecution &active, StreamDeadline deadline, bool *probed = nullptr);
 
     /**
      * Observe the actual streams, publish any remaining DFX, and retire proved
@@ -2089,7 +2118,10 @@ public:
      * @param aicpu_num    Number of AICPU instances to launch
      * @return 0 on success, error code on failure
      */
-    int launch_aicpu_payload(rtStream_t stream, void *args, size_t args_size, const char *kernel_name, int aicpu_num);
+    int launch_aicpu_payload(
+        rtStream_t stream, void *args, size_t args_size, const char *kernel_name, int aicpu_num,
+        PreparedExecution *prepared = nullptr
+    );
 
     /**
      * Launch an AICore kernel using the binary registered during preparation.
@@ -2105,7 +2137,7 @@ public:
      * device-resident copy. The projection carries this run's final values, so
      * the call must follow collector arming.
      */
-    int launch_aicore_kernel(rtStream_t stream, const KernelArgsHelper &helper);
+    int launch_aicore_kernel(rtStream_t stream, PreparedExecution &prepared);
     int ensure_aicore_binary_registered();
 
     /**
@@ -2314,6 +2346,7 @@ protected:
     // base pointer safely.
     DeviceRunnerBase();
 
+    // Publish quarantine after fencing every in-progress enqueue. Admission takes the same lock.
     template <typename MarkUnusable>
     void revoke_urma_launches_and_mark(MarkUnusable mark) {
         std::lock_guard lock(urma_scans_mutex_);
@@ -2606,9 +2639,8 @@ protected:
      * kernel submission was accepted. Notes the submission first, so a record
      * failure cannot be mistaken for a kernel that never launched.
      */
-    int record_run_boundary(
-        const PreparedExecution &prepared, RunCompletionFence::StreamRole role, int32_t known_stream_id = -1
-    );
+    int
+    record_run_boundary(PreparedExecution &prepared, RunCompletionFence::StreamRole role, int32_t known_stream_id = -1);
 
     /**
      * Query this run's boundaries without waiting, as one of the
@@ -2626,11 +2658,12 @@ protected:
 
     /**
      * Observe this call's original stream pair under the resolved timeout.
+     * A retained stream verdict and independent last-use proof settle the wait.
      * A zero return proves stream quiescence and success of that observation;
      * a nonzero return alone proves neither. Private result data supplies only
      * optional error detail after a failed stream observation.
      */
-    int wait_run_fence(PreparedExecution &prepared);
+    int wait_run_fence(PreparedExecution &prepared, bool read_diagnostics = true);
 
     /**
      * Give up this run's arming. Idempotent and a no-op for a run that never
@@ -3543,6 +3576,7 @@ protected:
         DeviceRunResultRegion region{};
         RunRecordRead read{RunRecordRead::NotAttempted};
         int transfer_rc{0};
+        int release_error{0};
         bool initialized{false};
         bool retain_evidence{false};
         bool evidence_observed{false};
@@ -3621,6 +3655,7 @@ protected:
         bool initialized{false};
         bool retain_evidence{false};
         bool evidence_observed{false};
+        int release_error{0};
         NativeInvocationEvidence::Snapshot observed_evidence{};
     };
     ResultRegionSnapshot result_region_snapshot(uint64_t run_epoch, uint32_t pipeline_slot) const;
@@ -3635,6 +3670,9 @@ protected:
     void set_result_retain_evidence(uint64_t run_epoch, uint32_t pipeline_slot);
 
 private:
+    std::optional<int> sync_stream_with_deadline(rtStream_t stream, const char *role, StreamDeadline deadline);
+    // A disengaged result means the caller ran out of time to obtain a stream verdict.
+    std::optional<int> observe_stream_pair(rtStream_t aicpu_stream, rtStream_t aicore_stream, StreamDeadline deadline);
     int prepare_submission_slot_resources(uint32_t pipeline_slot);
     // Called under run_result_mu_; no-op when the epoch has no unread evidence.
     int read_result_evidence(RunResultStorage &storage);

@@ -751,11 +751,14 @@ extern "C" aclError aclmdlRICaptureGetInfo(aclrtStream, aclmdlRICaptureStatus *s
 // Kernel submission, recovery and scheduler-export leaves are test transports.
 // The production runner performs publication, arming, launch/drain decisions,
 // both callbacks, and every event/reference step.
-int DeviceRunnerBase::launch_aicore_kernel(rtStream_t stream, const KernelArgsHelper &) {
+int DeviceRunnerBase::launch_aicore_kernel(rtStream_t stream, PreparedExecution &prepared) {
     if (observation_probe) observation_core_stream = stream;
-    return step("core", stream);
+    const int rc = step("core", stream);
+    return rc != 0 ? prepared.record_stream_verdict(rc) : 0;
 }
-int host::LoadAicpuOp::LaunchBuiltInOp(rtStream_t stream, void *args, size_t bytes, int, const std::string &) {
+int host::LoadAicpuOp::LaunchBuiltInOp(
+    rtStream_t stream, void *args, size_t bytes, int, const std::string &, int *sdk_error
+) {
     if (capture && capture_kernel_packet) {
         assert(bytes >= sizeof(KernelArgs));
         const auto &header = *static_cast<const KernelArgs *>(args);
@@ -765,6 +768,7 @@ int host::LoadAicpuOp::LaunchBuiltInOp(rtStream_t stream, void *args, size_t byt
         assert(view.entry_args().tensor_count == 1 && view.entry_args().scalar_count == 0);
     }
     const int rc = step("cpu", stream);
+    if (sdk_error != nullptr) *sdk_error = rc;
     if (rc == 0 && observation_probe) {
         for (const auto &[address, bytes] : observation_outputs)
             std::memset(address, 0x42, bytes);

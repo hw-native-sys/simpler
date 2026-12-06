@@ -12,6 +12,7 @@
 #include <cstddef>
 #include <cstdint>
 using aclError = int;
+using aclrtContext = void *;
 using aclrtStream = void *;
 using aclrtEvent = void *;
 using aclmdlRI = void *;
@@ -21,6 +22,7 @@ constexpr int ACL_ERROR_NONE = 0;
 constexpr int ACL_ERROR_RT_MEMORY_ALLOCATION = 207001;
 constexpr int ACL_ERROR_RT_STREAM_SYNC_TIMEOUT = 507046;
 constexpr int ACL_ERROR_RT_EVENT_SYNC_TIMEOUT = 507047;
+constexpr int ACL_ERROR_RT_AICPU_EXCEPTION = 507018;
 constexpr uint32_t ACL_EVENT_SYNC = 1;
 constexpr uint32_t ACL_EVENT_TIME_LINE = 8;
 constexpr int ACL_RT_DEV_RES_CUBE_CORE = 0;
@@ -38,8 +40,20 @@ enum aclmdlRICaptureMode {
 };
 extern "C" {
 const char *aclGetRecentErrMsg();
+int aclInit(const char *);
 int aclFinalize();
+int aclFinalizeReference(const char *);
 int aclrtGetMemInfo(int, size_t *, size_t *);
+int aclrtSetDevice(int32_t);
+int aclrtResetDevice(int32_t);
+int aclrtResetDeviceForce(int32_t);
+int aclrtGetCurrentContext(aclrtContext *);
+int aclrtSetCurrentContext(aclrtContext);
+int aclrtGetThreadLastTaskId(uint32_t *);
+int aclrtCreateStream(aclrtStream *);
+int aclrtDestroyStream(aclrtStream);
+int aclrtStreamAbort(aclrtStream);
+int aclrtSynchronizeDeviceWithTimeout(int32_t);
 int aclrtCreateEventExWithFlag(aclrtEvent *, uint32_t);
 int aclrtDestroyEvent(aclrtEvent);
 int aclrtRecordEvent(aclrtEvent, aclrtStream);

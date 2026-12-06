@@ -15,6 +15,7 @@
 #include "worker/pipeline_contract.h"
 
 #include <algorithm>
+#include <chrono>
 #include <memory>
 #include <vector>
 
@@ -132,4 +133,32 @@ TEST(SimRegionBanks, PrepareRoutesEachRegionFromTheContract) {
         EXPECT_EQ(simpler_finalize_run(&runner, storage.handle()), 0);
     }
 }
+TEST(SimRegionBanks, ExpiredFinalizeRetryLeavesPreparationOwnedUntilAnotherAttempt) {
+    contract = {PTO_PIPELINE_CONTRACT_ABI_VERSION, 1, 2, {{PTO_PIPELINE_RUNTIME_IMAGE, PTO_PIPELINE_DELIVERED, 0}}};
+    PreparableRunner runner;
+    ASSERT_TRUE(runner.stand_up());
+    RuntimeStorage storage;
+    CallConfig config{};
+    NativeRunDescriptor descriptor{};
+    descriptor.run_epoch = 1;
+    ASSERT_EQ(simpler_prepare_run(&runner, storage.handle(), kCallableId, nullptr, &config, &descriptor), 0);
+
+    using Clock = std::chrono::steady_clock;
+    const auto deadline = [](Clock::time_point time) {
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(time.time_since_epoch()).count();
+    };
+    EXPECT_EQ(
+        simpler_retry_finalize_run(&runner, storage.handle(), deadline(Clock::now())),
+        SIMPLER_NATIVE_RUN_WAIT_INCOMPLETE
+    );
+    SimplerNativeRunState state{};
+    EXPECT_EQ(simpler_inspect_run_state(&runner, storage.handle(), &state), 0);
+    EXPECT_FALSE(state.last_use_proved);
+
+    EXPECT_EQ(
+        simpler_retry_finalize_run(&runner, storage.handle(), deadline(Clock::now() + std::chrono::seconds(5))), 0
+    );
+    EXPECT_EQ(simpler_inspect_run_state(&runner, storage.handle(), &state), PTO_RUNTIME_ERR_INVALID_STATE);
+}
+
 }  // namespace

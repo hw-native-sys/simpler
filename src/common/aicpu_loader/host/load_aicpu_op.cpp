@@ -549,7 +549,7 @@ int LoadAicpuOp::Init(const std::vector<std::string> &extra_symbols) {
 }
 
 int LoadAicpuOp::AicpuKernelLaunch(
-    rtFuncHandle func_handle, rtStream_t stream, void *args, size_t args_size, int aicpu_num
+    rtFuncHandle func_handle, rtStream_t stream, void *args, size_t args_size, int aicpu_num, int *sdk_launch_error
 ) {
     if (args == nullptr || args_size == 0 || args_size > UINT32_MAX) {
         LOG_ERROR("AicpuKernelLaunch: invalid arguments (args is null or args_size is 0)");
@@ -567,20 +567,22 @@ int LoadAicpuOp::AicpuKernelLaunch(
         rtsLaunchCpuKernel(func_handle, static_cast<uint32_t>(aicpu_num), stream, &kernelLaunchCfg, &cpu_args);
     if (rc != RT_ERROR_NONE) {
         LOG_ERROR("rtsLaunchCpuKernel failed: %d", rc);
+        if (sdk_launch_error != nullptr) *sdk_launch_error = rc;
         return rc;
     }
     return 0;
 }
 
 int LoadAicpuOp::LaunchBuiltInOp(
-    rtStream_t stream, void *args, size_t args_size, int aicpu_num, const std::string &func_name
+    rtStream_t stream, void *args, size_t args_size, int aicpu_num, const std::string &func_name, int *sdk_launch_error
 ) {
+    if (sdk_launch_error != nullptr) *sdk_launch_error = 0;
     auto it = func_handles_.find(func_name);
     if (it == func_handles_.end()) {
         LOG_ERROR("Function not found: %s", func_name.c_str());
         return PTO_RUNTIME_ERR_INTERNAL;
     }
-    return AicpuKernelLaunch(it->second, stream, args, args_size, aicpu_num);
+    return AicpuKernelLaunch(it->second, stream, args, args_size, aicpu_num, sdk_launch_error);
 }
 
 }  // namespace host

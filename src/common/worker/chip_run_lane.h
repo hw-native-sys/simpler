@@ -47,9 +47,20 @@ public:
     ChipRun() = default;
 
     bool done();
+    bool done_nonblocking();
     // Local mailbox owner: poll the executing prefix under a sticky completion
     // budget, without entering an unbounded wait while the device is healthy.
     bool progress_observation();
+    // Nonblocking mailbox observation: defer blocking recovery finalization to
+    // the lane close/wait path so other mailbox requests keep advancing.
+    bool progress_observation_nonblocking();
+    bool verdict_probe_pending() const;
+    // Collect the stopped run's verdict off the mailbox thread. Returns true
+    // for a deferred error or an already-ended run. The mailbox owner still
+    // advances execution and delivers the outcome.
+    bool probe_stopped_verdict();
+    bool observe_ended_error();
+    void raise_if_failed();
     bool retire_framework(bool wait_for_own_completion, Deadline deadline = Deadline::max());
     bool framework_transferred() const;
     bool wait_until(Deadline deadline);
@@ -59,10 +70,12 @@ public:
     // Keep the handle for a checked retry if finalization fails.
     void finalize_after_last_use();
     void bind_peer_cancel(const int32_t *request);
+    void detach_peer_cancel() noexcept;
 
     bool launched() const;
     // Physical END awaiting result observation, distinct from cached TERMINAL.
     bool execution_ended() const;
+    // A blocking wait on any handle in the lane waits on its front execution.
 
     /**
      * This run's diagnostic admission deadline, or a default-constructed
@@ -77,6 +90,9 @@ public:
     /** Bring this run's admission deadline forward, so a case need not wait. */
     void expire_credit_deadline_for_test();
     bool lane_poisoned() const;
+    bool error_finish_deferred() const;
+    bool generic_observation_error() const;
+    bool retryable_cleanup_retained() const;
     bool owner_recovery_required() const;
     ChipRunPreparationDisposition preparation_disposition() const;
 
@@ -141,9 +157,13 @@ public:
 
     void close(bool report_run_error = true);
     bool poisoned() const;
+    void set_verdict_probe_hook_for_test(std::function<void()> hook);
 
 private:
     friend class ChipWorker;
+    friend struct ChipRunLaneTestPeer;
+    void set_unlocked_worker_wait_hook_for_test(std::function<void()> hook);
+    void set_parked_wait_hook_for_test(std::function<void()> hook);
     void release_terminal_fence() noexcept;
     int32_t with_callable_addition(const std::function<int32_t()> &operation);
     std::pair<int, bool> observe_framework_submissions();

@@ -150,6 +150,7 @@ public:
             pipeline_slot(other.pipeline_slot),
             num_aicore(other.num_aicore),
             launch_aicpu_num(other.launch_aicpu_num),
+            physical_complete(other.physical_complete),
             artifact_identity(other.artifact_identity) {}
         PreparedExecution &operator=(PreparedExecution &&) = delete;
 
@@ -171,6 +172,7 @@ public:
         uint32_t pipeline_slot{UINT32_MAX};
         int num_aicore{0};
         int launch_aicpu_num{0};
+        bool physical_complete{false};
         /**
          * This run's whole published identity, copied from its descriptor.
          *
@@ -368,6 +370,8 @@ public:
 
     bool borrow_caller_buffers(uint64_t identity, const CallerDeviceBuffers::Span *spans, size_t count);
     void release_caller_buffers(uint64_t identity, bool keep);
+    void retain_caller_buffers_retryable(uint64_t identity, uint64_t run_epoch);
+    void settle_retained_caller_buffers(uint64_t identity, uint64_t run_epoch, bool proven_done);
 
     bool register_domain_buffer_owner(
         uint64_t session, uint64_t allocation, const CallerDeviceBuffers::Span *spans, std::size_t count

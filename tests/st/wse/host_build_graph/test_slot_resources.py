@@ -9,16 +9,73 @@
 """Two-slot carrier retention with explicit fixed-SRAM input and output views."""
 
 import time
+from pathlib import Path
 
 import pytest
 import torch
-from simpler.task_interface import CallConfig
+from simpler.task_interface import CallConfig, TaskArgs
 from simpler.worker import Worker
 
 from tests.st.wse.host_build_graph.fixed_sram_layout import release_view
+from tests.st.wse.host_build_graph.scene_helpers import build_callable
 from tests.st.wse.host_build_graph.vector_example.test_vector_example import build_vector, check_vector, vector_args
 
 pytestmark = [pytest.mark.platforms(["wsesim"]), pytest.mark.runtime("host_build_graph"), pytest.mark.device_count(1)]
+
+
+def test_abandon_prepared_slot_does_not_report_a_run_failure(st_platform):
+    worker = Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=0)
+    worker.init()
+    try:
+        chip = worker._chip_worker
+        kernels = Path(__file__).parent / "direct_launch" / "kernels"
+        handle = worker.register(build_callable(st_platform, kernels, "empty_orch.cpp", [], []))
+        callable_id = worker._resolve_handle(handle).slot_id
+        chip_args = worker._materialize_l2_args(TaskArgs())
+        prepared = chip._prepare_native_run_with_pipeline_lease(
+            callable_id, chip_args, config=CallConfig(), slot_id=0, generation=1
+        )
+        abandonment_error = None
+        try:
+            chip._finalize_native_run(prepared)
+        except RuntimeError as error:
+            abandonment_error = error
+
+        # Reuse the same lane and input after discarding the unlaunched carrier.
+        next_run = chip._prepare_native_run_with_pipeline_lease(
+            callable_id, chip_args, config=CallConfig(), slot_id=0, generation=2
+        )
+        chip._launch_native_run(next_run)
+        chip._wait_native_run(next_run)
+        chip._finalize_native_run(next_run)
+        worker.unregister(handle)
+        assert abandonment_error is None, str(abandonment_error)
+    finally:
+        worker.close()
+
+
+def test_abandon_unactivated_run_leaves_wse_lane_usable(st_platform):
+    worker = Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=0)
+    worker.init()
+    try:
+        chip = worker._chip_worker
+        kernels = Path(__file__).parent / "direct_launch" / "kernels"
+        handle = worker.register(build_callable(st_platform, kernels, "empty_orch.cpp", [], []))
+        callable_id = worker._resolve_handle(handle).slot_id
+        chip_args = worker._materialize_l2_args(TaskArgs())
+        pending = chip._submit_chip_run_materialized(callable_id, chip_args, CallConfig(), 0, 1, 1, 1, 0, 1, False)
+        # WSE does not advertise concurrent native preparation in its lane.
+        assert pending.preparation_disposition.name == "VALIDATED_ONLY"
+        assert not pending.launched
+        pending.abandon()
+        assert not pending.lane_poisoned
+
+        following = chip._submit_chip_run_materialized(callable_id, chip_args, CallConfig(), 0, 2, 2, 2, 0, 1, True)
+        assert following.wait(5)
+        assert following.launched
+        worker.unregister(handle)
+    finally:
+        worker.close()
 
 
 def test_two_slots_keep_distinct_carriers_and_fixed_outputs(st_platform):

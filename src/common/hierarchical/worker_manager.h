@@ -44,6 +44,7 @@
 
 #include "../task_interface/buffer.h"
 #include "../task_interface/call_config.h"
+#include "../worker/comm_teardown_error.h"
 #include "../worker/device_memory_info.h"
 #include "../worker/runtime_c_api.h"
 #include "remote_wire.h"
@@ -265,6 +266,7 @@ static constexpr size_t MAILBOX_SIZE = mailbox_size(MAILBOX_DEFAULT_GRANTED_SETS
 // frames use the same relative layout without sharing those bytes.
 static constexpr ptrdiff_t MAILBOX_OFF_STATE = 0;
 static constexpr ptrdiff_t MAILBOX_OFF_ERROR = 4;
+static constexpr int32_t MAILBOX_ERROR_DEFERRED = 2;
 static constexpr ptrdiff_t MAILBOX_OFF_CALLABLE = 8;  // also: control sub-command (uint64)
 static constexpr ptrdiff_t MAILBOX_OFF_CONFIG = 16;
 static constexpr ptrdiff_t MAILBOX_OFF_PIPELINE_LEASE =
@@ -304,8 +306,9 @@ static constexpr ptrdiff_t MAILBOX_OFF_FRAME_GENERATION = MAILBOX_OFF_ERROR_MSG 
 // matter what state word a concurrent control command leaves behind.
 static constexpr ptrdiff_t MAILBOX_OFF_SHUTDOWN = MAILBOX_OFF_ERROR_MSG - 80;
 static constexpr int32_t MAILBOX_SHUTDOWN_REQUESTED = 1;
-// Python reserves the preceding 32-bit word (MAILBOX_OFF_SHUTDOWN - 4) for
-// the parent to publish that all CCU peers have stopped.
+// Python reserves the preceding 8 bytes [MAILBOX_OFF_SHUTDOWN - 8, MAILBOX_OFF_SHUTDOWN):
+// MAILBOX_OFF_SHUTDOWN - 4 for _OFF_CCU_PEERS_STOPPED and MAILBOX_OFF_SHUTDOWN - 8
+// for _OFF_DEFERRED_CLOSE_ACTIVE.
 // The chip child's teardown observation, published once on the control frame
 // after its device teardown returns. Reserved on every frame for the same
 // reason the shutdown word is: a task-args blob must not be able to reach it.

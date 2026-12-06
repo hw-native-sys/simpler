@@ -152,7 +152,7 @@ TEST(NativeRunAcceptanceTest, CooperativePeerCancellationDoesNotBlockOrProveReti
     runner.timeout_ms = 0;
     EXPECT_EQ(context.progress_peer_cancel_observation(), std::optional<int>(SIMPLER_NATIVE_RUN_WAIT_INCOMPLETE));
     EXPECT_EQ(runner.drains, 0);
-    EXPECT_FALSE(context.physical_complete);
+    EXPECT_FALSE(context.last_use_proved);
     EXPECT_EQ(runner.requests, 1);
 }
 
