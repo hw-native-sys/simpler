@@ -719,6 +719,7 @@ private:
     using CreateCommStreamFn = void *(*)(void *);
     using DestroyCommStreamFn = int (*)(void *, void *);
     using CommInitFn = void *(*)(int, int, void *, const char *);
+    using BindUrmaCommFn = void (*)(DeviceContextHandle, void *);
     using CommAllocWindowsFn = int (*)(void *, size_t, uint64_t *);
     using CommGetLocalWindowBaseFn = int (*)(void *, uint64_t *);
     using CommGetWindowSizeFn = int (*)(void *, size_t *);
@@ -765,6 +766,11 @@ private:
     void release_domain_windows(
         uint64_t comm_handle, uint64_t allocation_id, size_t rank_count, uint32_t domain_rank, bool abort_initialization
     );
+    template <typename Begin, typename Vote, typename Release, typename Finish>
+    int run_comm_release(
+        void *handle, bool has_owner, bool can_vote, const char *invalid_owner, Begin begin, Vote vote, Release release,
+        Finish finish
+    );
     uint64_t create_base_comm(int rank, int nranks, const std::string &rootinfo_path);
     void clear_comm_sessions();
     void retain_unconfirmed_comm_cleanup() noexcept;
@@ -777,6 +783,9 @@ private:
     void observe_native_ccu_producers();
     void fence_chip_run_lane_impl(bool require_peer_barrier) noexcept;
     void release_standalone_ccu_fence() noexcept;
+    bool has_irrecoverable_comm_failure() const noexcept;
+    bool has_retryable_comm_deferral() const noexcept;
+    void require_comm_reclamation_permanently_safe() const;
     void require_comm_reclamation_safe() const;
 
     std::shared_ptr<RuntimeModule> runtime_module_;
@@ -898,6 +907,7 @@ private:
     CreateCommStreamFn create_comm_stream_fn_ = nullptr;
     DestroyCommStreamFn destroy_comm_stream_fn_ = nullptr;
     CommInitFn comm_init_fn_ = nullptr;
+    BindUrmaCommFn bind_urma_comm_fn_ = nullptr;
     CommAllocWindowsFn comm_alloc_windows_fn_ = nullptr;
     CommGetLocalWindowBaseFn comm_get_local_window_base_fn_ = nullptr;
     CommGetWindowSizeFn comm_get_window_size_fn_ = nullptr;
@@ -906,6 +916,7 @@ private:
     CommAllocHostDomainWindowsFn comm_alloc_host_domain_windows_fn_ = nullptr;
     CommReleaseDomainWindowsFn comm_release_domain_windows_fn_ = nullptr;
     CommReleaseDomainWindowsFn comm_abort_domain_windows_fn_ = nullptr;
+    CommReleaseDomainWindowsFn comm_defer_domain_release_vote_fn_ = nullptr;
     using CommRegisterDomainCcuFn = int (*)(
         void *, uint64_t, uint64_t, uint32_t, const void *, size_t, const uint8_t *, const uint8_t *, uint64_t *
     );
@@ -927,6 +938,9 @@ private:
     CommGlobalDomainReleaseFn comm_global_domain_unmap_fn_ = nullptr;
     CommBarrierFn comm_barrier_fn_ = nullptr;
     CommDestroyFn comm_destroy_fn_ = nullptr;
+    CommDestroyFn comm_defer_destroy_vote_fn_ = nullptr;
+    using CommPublishCleanupFailureFn = void (*)(void *);
+    CommPublishCleanupFailureFn comm_publish_cleanup_failure_fn_ = nullptr;
     KernelSupportedFn kernel_supported_fn_ = nullptr;
     KernelInitFn kernel_init_fn_ = nullptr;
     KernelPrepareCallableFn kernel_prepare_callable_fn_ = nullptr;

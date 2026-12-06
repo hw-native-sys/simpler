@@ -383,17 +383,24 @@ public:
         return caller_device_buffers_.begin_domain_session_release(session);
     }
 
-    bool finish_domain_session_release(uint64_t session, bool confirmed) {
-        return caller_device_buffers_.finish_domain_session_release(session, confirmed);
+    bool finish_domain_session_release(uint64_t session, int outcome) {
+        if (outcome == SIMPLER_DOMAIN_RELEASE_DEFERRED)
+            return caller_device_buffers_.defer_domain_session_release(session);
+        return caller_device_buffers_.finish_domain_session_release(
+            session, outcome == SIMPLER_DOMAIN_RELEASE_CONFIRMED
+        );
     }
 
     bool begin_domain_buffer_release(uint64_t session, uint64_t allocation) {
         return caller_device_buffers_.begin_domain_release(session, allocation);
     }
 
-    bool finish_domain_buffer_release(uint64_t session, uint64_t allocation, bool confirmed) {
-        return confirmed ? caller_device_buffers_.finish_domain_release(session, allocation) :
-                           caller_device_buffers_.mark_domain_release_unconfirmed(session, allocation);
+    bool finish_domain_buffer_release(uint64_t session, uint64_t allocation, int outcome) {
+        if (outcome == SIMPLER_DOMAIN_RELEASE_DEFERRED)
+            return caller_device_buffers_.defer_domain_release(session, allocation);
+        return outcome == SIMPLER_DOMAIN_RELEASE_CONFIRMED ?
+                   caller_device_buffers_.finish_domain_release(session, allocation) :
+                   caller_device_buffers_.mark_domain_release_unconfirmed(session, allocation);
     }
     /**
      * Declare which caller allocations `identity` produces; see host/caller_device_buffers.h.

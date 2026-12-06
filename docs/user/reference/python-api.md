@@ -214,7 +214,10 @@ callable is a **Python orchestration function** `f(orch, args, cfg)`, where
 | `alloc_child_tensor(worker_id, shapes, dtype) -> Buffer` | Allocates a caller-owned buffer on the selected child chip. Release it with `orch.free(handle)`. |
 | `free(handle)` | Releases a device allocation through its registered chip owner after all accepted uses retire. |
 
-Onboard A2/A3 and A5 TMR L3 domains may select `memory_source=AddressSpace.HOST`.
+Onboard A2/A3 and A5 L3 domains may select `memory_source=AddressSpace.HOST`.
+A5 supports synchronous Host-source MTE and an optional URMA workspace in
+`host_build_graph` and `tensormap_and_ringbuffer`. Cross-rank Host-source URMA
+has been verified on a UB Host–Device link. A5 HCCS validation is pending.
 Each rank has a Host window. L3 accesses it with `buffer.shm.buf` and selects named
 slices with `domain.buffer_range(name)`. Both allocation methods accept a synchronous
 `initializer(domain)` for new Host domains. See [A5 Host-source domains](../../a5-host-comm-domain.md)

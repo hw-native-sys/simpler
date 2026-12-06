@@ -412,7 +412,6 @@ public:
         std::scoped_lock lk(mu_);
         std::size_t count = 0;
         for (const auto &[base, entry] : allocations_) {
-            (void)base;
             if (entry.release_refused) ++count;
         }
         return count;
@@ -488,6 +487,16 @@ public:
         return true;
     }
 
+    /** A backend refusal before release drops the reservation and keeps all views revoked. */
+    bool defer_domain_release(uint64_t session, uint64_t allocation) {
+        std::scoped_lock lk(mu_);
+        if (domain_session_releases_.find(session) != domain_session_releases_.end()) return false;
+        const auto found = domain_owners_.find(std::make_pair(session, allocation));
+        if (found == domain_owners_.end() || found->second.state != DomainReleaseState::RELEASING) return false;
+        found->second.state = DomainReleaseState::REVOKED;
+        return true;
+    }
+
     /** Forget only an owner whose reserved platform release was confirmed successful. */
     bool finish_domain_release(uint64_t session, uint64_t allocation) {
         std::scoped_lock lk(mu_);
@@ -553,6 +562,21 @@ public:
         return true;
     }
 
+    /** A backend refusal before close drops the session reservation and keeps every view revoked. */
+    bool defer_domain_session_release(uint64_t session) {
+        std::scoped_lock lk(mu_);
+        const auto pending = domain_session_releases_.find(session);
+        if (pending == domain_session_releases_.end() || pending->second != DomainReleaseState::RELEASING) return false;
+        for (const auto &[key, owner] : domain_owners_) {
+            if (key.first == session && owner.state != DomainReleaseState::RELEASING) return false;
+        }
+        for (auto &[key, owner] : domain_owners_) {
+            if (key.first == session) owner.state = DomainReleaseState::REVOKED;
+        }
+        pending->second = DomainReleaseState::REVOKED;
+        return true;
+    }
+
     /** A failed/ambiguous backend close quarantines all grants without retry. */
     bool finish_domain_session_release(uint64_t session, bool confirmed) {
         std::scoped_lock lk(mu_);
@@ -588,26 +612,21 @@ public:
 private:
     void release_locked(Identity identity, bool keep) {
         const auto borrowed = borrows_.find(identity);
-        if (borrowed != borrows_.end()) {
-            if (keep) {
+        const auto written = writes_.find(identity);
+        if (keep) {
+            if (borrowed != borrows_.end()) {
                 for (const uint64_t base : borrowed->second.bases)
                     mark_release_refused(base);
             }
-            borrows_.erase(borrowed);
-        }
-        const auto written = writes_.find(identity);
-        if (written == writes_.end()) return;
-        if (keep) {
-            for (const uint64_t base : written->second.bases) {
-                // Both marks, for the same reason: a consumer that may still be writing these
-                // bytes may still be reading them too, so the pages cannot go back either. The
-                // borrow usually said that already — this reaches the allocation a run declared
-                // through a declaration even if no admission borrow was taken.
-                mark_write_unproven(base);
-                mark_release_refused(base);
+            if (written != writes_.end()) {
+                for (const uint64_t base : written->second.bases) {
+                    mark_write_unproven(base);
+                    mark_release_refused(base);
+                }
             }
         }
-        writes_.erase(written);
+        if (borrowed != borrows_.end()) borrows_.erase(borrowed);
+        if (written != writes_.end()) writes_.erase(written);
     }
 
     /** One registered extent, its owner kind and facts that can outlive every run. */

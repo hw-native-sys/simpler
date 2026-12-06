@@ -79,6 +79,10 @@ enum {
     SIMPLER_NATIVE_RUN_WAIT_INCOMPLETE = PTO_RUNTIME_ERR_BASE - 8,
     /* Host register/unregister succeeded, but restoring the caller context failed. */
     SIMPLER_HOST_DDR_CONTEXT_RESTORE_FAILED = PTO_RUNTIME_ERR_BASE - 9,
+    /* Chip execution ended and URMA queues still hold operands. */
+    SIMPLER_NATIVE_RUN_URMA_DRAIN_PENDING = PTO_RUNTIME_ERR_BASE - 10,
+    /* The stopped-queue scan failed. Queue and operand ownership stays unresolved. */
+    SIMPLER_NATIVE_RUN_URMA_DRAIN_FAILED = PTO_RUNTIME_ERR_BASE - 11,
 };
 
 /**

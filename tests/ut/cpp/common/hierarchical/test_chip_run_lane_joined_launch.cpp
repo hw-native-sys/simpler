@@ -1653,21 +1653,26 @@ protected:
             return static_cast<CallerDeviceBuffers *>(ctx)->begin_domain_release(s, a) ? 0 :
                                                                                          PTO_RUNTIME_ERR_INVALID_STATE;
         };
-        worker.device_finish_domain_release_ctx_fn_ = [](void *ctx, uint64_t s, uint64_t a, int confirmed) {
+        worker.device_finish_domain_release_ctx_fn_ = [](void *ctx, uint64_t s, uint64_t a, int outcome) {
             auto *owners = static_cast<CallerDeviceBuffers *>(ctx);
-            return (confirmed ? owners->finish_domain_release(s, a) : owners->mark_domain_release_unconfirmed(s, a)) ?
-                       0 :
-                       PTO_RUNTIME_ERR_INVALID_STATE;
+            const bool ok =
+                outcome == SIMPLER_DOMAIN_RELEASE_DEFERRED ?
+                    owners->defer_domain_release(s, a) :
+                    (outcome == SIMPLER_DOMAIN_RELEASE_CONFIRMED ? owners->finish_domain_release(s, a) :
+                                                                   owners->mark_domain_release_unconfirmed(s, a));
+            return ok ? 0 : PTO_RUNTIME_ERR_INVALID_STATE;
         };
         worker.device_begin_domain_session_release_ctx_fn_ = [](void *ctx, uint64_t s) {
             return static_cast<CallerDeviceBuffers *>(ctx)->begin_domain_session_release(s) ?
                        0 :
                        PTO_RUNTIME_ERR_INVALID_STATE;
         };
-        worker.device_finish_domain_session_release_ctx_fn_ = [](void *ctx, uint64_t s, int confirmed) {
-            return static_cast<CallerDeviceBuffers *>(ctx)->finish_domain_session_release(s, confirmed != 0) ?
-                       0 :
-                       PTO_RUNTIME_ERR_INVALID_STATE;
+        worker.device_finish_domain_session_release_ctx_fn_ = [](void *ctx, uint64_t s, int outcome) {
+            auto *owners = static_cast<CallerDeviceBuffers *>(ctx);
+            const bool ok = outcome == SIMPLER_DOMAIN_RELEASE_DEFERRED ?
+                                owners->defer_domain_session_release(s) :
+                                owners->finish_domain_session_release(s, outcome == SIMPLER_DOMAIN_RELEASE_CONFIRMED);
+            return ok ? 0 : PTO_RUNTIME_ERR_INVALID_STATE;
         };
         worker.comm_release_domain_windows_fn_ = [](void *, uint64_t, size_t, uint32_t) {
             ++g_domain_release_calls;
@@ -1745,8 +1750,7 @@ TEST_F(ChipWorkerDomainOwnersTest, FailedBackendCloseQuarantinesViews) {
     EXPECT_THROW(owners.borrow(23, &span, 1), std::runtime_error);
     EXPECT_TRUE(worker.comm_reclamation_unconfirmed_);
     EXPECT_TRUE(worker.comm_cleanup_unconfirmed_);
-    ASSERT_EQ(worker.comm_sessions_.size(), 1u);
-    EXPECT_EQ(reinterpret_cast<uint64_t>(worker.comm_sessions_.front().handle), session);
+    EXPECT_TRUE(worker.comm_sessions_.empty());
     EXPECT_THROW(worker.comm_destroy(session), std::runtime_error);
     EXPECT_EQ(g_domain_destroy_calls, 1);
 }
@@ -1796,5 +1800,100 @@ TEST_F(ChipWorkerDomainOwnersTest, ThrowingBackendReleaseQuarantinesDomain) {
     EXPECT_TRUE(worker.comm_cleanup_unconfirmed_);
     EXPECT_THROW(worker.comm_release_domain_windows(session, 11, 1, 0), std::runtime_error);
     EXPECT_EQ(g_domain_release_calls, 1);
+}
+
+TEST_F(ChipWorkerDomainOwnersTest, DeferredBackendReleaseKeepsRevokedViewsAndRetrySucceeds) {
+    grant();
+    g_domain_backend_rc = COMM_DOMAIN_ADMISSION_STOPPED;
+    EXPECT_THROW(worker.comm_release_domain_windows(session, 11, 1, 0), std::runtime_error);
+    EXPECT_EQ(g_domain_release_calls, 1);
+    EXPECT_FALSE(worker.comm_reclamation_unconfirmed_);
+    EXPECT_FALSE(worker.comm_cleanup_unconfirmed_);
+    EXPECT_TRUE(owners.has_domain_owner(session, 11));
+    const CallerDeviceBuffers::Span span{0xA000, 1};
+    EXPECT_THROW(owners.borrow(23, &span, 1), std::runtime_error);
+
+    g_domain_backend_rc = 0;
+    EXPECT_NO_THROW(worker.comm_release_domain_windows(session, 11, 1, 0));
+    EXPECT_EQ(g_domain_release_calls, 2);
+    EXPECT_FALSE(owners.has_domain_owner(session, 11));
+}
+
+TEST_F(ChipWorkerDomainOwnersTest, DeferredBackendSessionCloseKeepsSessionAndStreamIntactForRetry) {
+    grant();
+    int stream_marker = 0;
+    worker.create_comm_session(reinterpret_cast<void *>(session), &stream_marker, false);
+    g_domain_backend_rc = COMM_DOMAIN_ADMISSION_STOPPED;
+    EXPECT_THROW(worker.comm_destroy(session), std::runtime_error);
+    EXPECT_EQ(g_domain_destroy_calls, 1);
+    EXPECT_FALSE(worker.comm_reclamation_unconfirmed_);
+    EXPECT_FALSE(worker.comm_cleanup_unconfirmed_);
+    ASSERT_EQ(worker.comm_sessions_.size(), 1u);
+    EXPECT_EQ(reinterpret_cast<uint64_t>(worker.comm_sessions_.front().handle), session);
+    EXPECT_EQ(worker.comm_sessions_.front().stream, &stream_marker);
+    EXPECT_TRUE(owners.has_domain_owner(session, 11));
+
+    g_domain_backend_rc = 0;
+    EXPECT_NO_THROW(worker.comm_destroy(session));
+    EXPECT_EQ(g_domain_destroy_calls, 2);
+    EXPECT_TRUE(worker.comm_sessions_.empty());
+    EXPECT_FALSE(owners.has_domain_owner(session, 11));
+}
+
+TEST_F(ChipWorkerDomainOwnersTest, ActiveBorrowParticipatesInCollectiveDeferralVoteBeforeThrowing) {
+    grant();
+    int stream_marker = 0;
+    worker.create_comm_session(reinterpret_cast<void *>(session), &stream_marker, false);
+    static int release_votes = 0;
+    static int destroy_votes = 0;
+    release_votes = 0;
+    destroy_votes = 0;
+    worker.comm_defer_domain_release_vote_fn_ = [](void *, uint64_t, size_t, uint32_t) -> int {
+        ++release_votes;
+        return COMM_DOMAIN_ADMISSION_STOPPED;
+    };
+    worker.comm_defer_destroy_vote_fn_ = [](void *) -> int {
+        ++destroy_votes;
+        return COMM_DOMAIN_ADMISSION_STOPPED;
+    };
+
+    const CallerDeviceBuffers::Span span{0xA000, 1};
+    ASSERT_TRUE(owners.borrow(23, &span, 1));
+    EXPECT_THROW(worker.comm_release_domain_windows(session, 11, 1, 0), std::runtime_error);
+    EXPECT_EQ(release_votes, 1);
+    EXPECT_EQ(g_domain_release_calls, 0);
+    EXPECT_FALSE(worker.comm_cleanup_unconfirmed_);
+
+    owners.release(23, false);
+    EXPECT_NO_THROW(worker.comm_release_domain_windows(session, 11, 1, 0));
+    EXPECT_EQ(g_domain_release_calls, 1);
+
+    const CallerDeviceBuffers::Span span2{0xB000, 1};
+    const CallerDeviceBuffers::Span views2[] = {{0xB000, 128}};
+    ASSERT_TRUE(owners.register_domain_owner(session, 12, views2, 1));
+    ASSERT_TRUE(owners.borrow(24, &span2, 1));
+    EXPECT_THROW(worker.comm_destroy(session), std::runtime_error);
+    EXPECT_EQ(destroy_votes, 1);
+    EXPECT_EQ(g_domain_destroy_calls, 0);
+    EXPECT_FALSE(worker.comm_cleanup_unconfirmed_);
+
+    owners.release(24, false);
+    EXPECT_NO_THROW(worker.comm_destroy(session));
+    EXPECT_EQ(g_domain_destroy_calls, 1);
+    EXPECT_FALSE(owners.has_domain_owner(session, 12));
+}
+
+TEST_F(ChipWorkerDomainOwnersTest, BeginRefusalWithoutDeferralVotePublishesCleanupFailure) {
+    grant();
+    static int published_failures = 0;
+    published_failures = 0;
+    worker.comm_publish_cleanup_failure_fn_ = [](void *) {
+        ++published_failures;
+    };
+    const CallerDeviceBuffers::Span span{0xA000, 1};
+    ASSERT_TRUE(owners.borrow(23, &span, 1));
+    EXPECT_THROW(worker.comm_release_domain_windows(session, 11, 1, 0), std::runtime_error);
+    EXPECT_EQ(published_failures, 1);
+    owners.release(23, false);
 }
 }  // namespace

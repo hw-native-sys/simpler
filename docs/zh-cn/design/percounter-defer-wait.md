@@ -102,7 +102,8 @@ HBG 在 bind 时发布 Graph。AICPU 根据本次调用准备参数，日历 lan
 `tests/st/a5/host_build_graph/defer_wait_shapes` 验证普通/SPMD/MIX/cohort/Graph/谓词形状。
 `tests/st/a5/host_build_graph/async_completion` 验证 64 条条件的容量、Counter 通知和 SDMA 完成。
 URMA 设备侧单测验证发送者与队列行匹配，以及 CQ 结算时的回绕和错误处理。
-Host 当前发布空的 HBG URMA 绑定，实际 HBG Run 尚不开放 URMA 提交。
+Host 发布日历时将本次 Run 的 URMA 通信域写入绑定表，设备据此提交请求。没有 URMA 域时绑定表为空。
+Host 源 URMA 传输已在 DT 的 UB 链路验证，A5 HCCS 链路仍待实机验证。
 CPU 测试还验证末尾 defer 的退出门槛和 group 乱序结算。
 
 性能比较分别报告无 defer 的主线 percounter 与当前实现，以及含 defer 的对应工作负载。

@@ -480,6 +480,7 @@ void ChipWorker::init(
         create_comm_stream_fn_ = module->required<CreateCommStreamFn>("create_comm_stream_ctx");
         destroy_comm_stream_fn_ = module->required<DestroyCommStreamFn>("destroy_comm_stream_ctx");
         comm_init_fn_ = module->required<CommInitFn>("comm_init");
+        bind_urma_comm_fn_ = module->optional<BindUrmaCommFn>("bind_urma_comm_ctx");
         comm_alloc_windows_fn_ = module->required<CommAllocWindowsFn>("comm_alloc_windows");
         comm_get_local_window_base_fn_ = module->required<CommGetLocalWindowBaseFn>("comm_get_local_window_base");
         comm_get_window_size_fn_ = module->required<CommGetWindowSizeFn>("comm_get_window_size");
@@ -516,6 +517,8 @@ void ChipWorker::init(
             module->optional<CommAllocHostDomainWindowsFn>("comm_alloc_host_domain_windows");
         comm_release_domain_windows_fn_ = module->required<CommReleaseDomainWindowsFn>("comm_release_domain_windows");
         comm_abort_domain_windows_fn_ = module->required<CommReleaseDomainWindowsFn>("comm_abort_domain_windows");
+        comm_defer_domain_release_vote_fn_ =
+            module->optional<CommReleaseDomainWindowsFn>("comm_defer_domain_release_vote");
         comm_register_domain_ccu_fn_ = module->optional<CommRegisterDomainCcuFn>("comm_register_domain_ccu");
         comm_prepare_ccu_run_set_fn_ = module->optional<CommPrepareCcuRunSetFn>("comm_prepare_ccu_run_set");
         comm_control_ccu_run_set_fn_ = module->optional<CommControlCcuRunSetFn>("comm_control_ccu_run_set");
@@ -530,6 +533,9 @@ void ChipWorker::init(
         comm_global_domain_unmap_fn_ = module->required<CommGlobalDomainReleaseFn>("comm_global_domain_unmap");
         comm_barrier_fn_ = module->required<CommBarrierFn>("comm_barrier");
         comm_destroy_fn_ = module->required<CommDestroyFn>("comm_destroy");
+        comm_defer_destroy_vote_fn_ = module->optional<CommDestroyFn>("comm_defer_destroy_vote");
+        comm_publish_cleanup_failure_fn_ =
+            module->optional<CommPublishCleanupFailureFn>("comm_publish_cleanup_failure");
         kernel_supported_fn = module->required<KernelSupportedFn>("simpler_kernel_mode_supported");
         kernel_init_fn = module->required<KernelInitFn>("simpler_kernel_mode_init");
         kernel_prepare_callable_fn = module->required<KernelPrepareCallableFn>("simpler_kernel_mode_prepare_callable");
@@ -941,6 +947,11 @@ void ChipWorker::finalize() {
     if (comm_reclamation_unconfirmed_ && (!comm_sessions_.empty() || !global_domain_ids_.empty())) {
         // Forced device reset also tears down the SDK communication context.
         // Live SDK receive threads can still use that context after a failed run.
+        if (comm_publish_cleanup_failure_fn_ != nullptr) {
+            for (const auto &session : comm_sessions_) {
+                if (session.handle != nullptr) comm_publish_cleanup_failure_fn_(session.handle);
+            }
+        }
         retain_unconfirmed_comm_cleanup();
     }
     if (!global_domain_ids_.empty()) {
@@ -1079,6 +1090,7 @@ void ChipWorker::clear_runtime_binding(bool release_device_reservation) {
     create_comm_stream_fn_ = nullptr;
     destroy_comm_stream_fn_ = nullptr;
     comm_init_fn_ = nullptr;
+    bind_urma_comm_fn_ = nullptr;
     comm_alloc_windows_fn_ = nullptr;
     comm_get_local_window_base_fn_ = nullptr;
     comm_get_window_size_fn_ = nullptr;
@@ -1094,6 +1106,7 @@ void ChipWorker::clear_runtime_binding(bool release_device_reservation) {
     comm_alloc_host_domain_windows_fn_ = nullptr;
     comm_release_domain_windows_fn_ = nullptr;
     comm_abort_domain_windows_fn_ = nullptr;
+    comm_defer_domain_release_vote_fn_ = nullptr;
     comm_register_domain_ccu_fn_ = nullptr;
     comm_prepare_ccu_run_set_fn_ = nullptr;
     comm_control_ccu_run_set_fn_ = nullptr;
@@ -1108,6 +1121,8 @@ void ChipWorker::clear_runtime_binding(bool release_device_reservation) {
     comm_global_domain_unmap_fn_ = nullptr;
     comm_barrier_fn_ = nullptr;
     comm_destroy_fn_ = nullptr;
+    comm_defer_destroy_vote_fn_ = nullptr;
+    comm_publish_cleanup_failure_fn_ = nullptr;
     set_retain_runs_fn_ = nullptr;
     set_retained_epoch_limit_fn_ = nullptr;
     retained_epoch_limit_granted_ = simpler::dfx::runs::kMaxOpenEpochs;
@@ -2687,46 +2702,95 @@ ChipWorker::CommSession *ChipWorker::create_comm_session(void *handle, void *str
     return &comm_sessions_[index];
 }
 
+template <typename Begin, typename Vote, typename Release, typename Finish>
+int ChipWorker::run_comm_release(
+    void *handle, bool has_owner, bool can_vote, const char *invalid_owner, Begin begin, Vote vote, Release release,
+    Finish finish
+) {
+    bool deferred = has_retryable_comm_deferral();
+    if (deferred && !can_vote) {
+        if (handle != nullptr && comm_publish_cleanup_failure_fn_ != nullptr) {
+            comm_publish_cleanup_failure_fn_(handle);
+        }
+        throw std::runtime_error("communication resource reclamation is unconfirmed");
+    }
+    bool guarded = false;
+    if (has_owner) {
+        const int rc = begin();
+        if (rc == 0) {
+            guarded = true;
+        } else if (rc == PTO_RUNTIME_ERR_INVALID_STATE && can_vote) {
+            deferred = true;
+        } else {
+            if (handle != nullptr && comm_publish_cleanup_failure_fn_ != nullptr) {
+                comm_publish_cleanup_failure_fn_(handle);
+            }
+            throw std::runtime_error(invalid_owner);
+        }
+    }
+
+    int rc;
+    try {
+        rc = deferred ? vote() : release();
+    } catch (...) {
+        if (guarded) (void)finish(SIMPLER_DOMAIN_RELEASE_UNCONFIRMED);
+        comm_reclamation_unconfirmed_ = true;
+        retain_unconfirmed_comm_cleanup();
+        throw;
+    }
+    const bool retry = rc == COMM_DOMAIN_ADMISSION_STOPPED;
+    const int status = retry                ? SIMPLER_DOMAIN_RELEASE_DEFERRED :
+                       rc == 0 && !deferred ? SIMPLER_DOMAIN_RELEASE_CONFIRMED :
+                                              SIMPLER_DOMAIN_RELEASE_UNCONFIRMED;
+    const int settled = guarded ? finish(status) : 0;
+    if (settled != 0 || rc == COMM_RECLAMATION_UNCONFIRMED || (guarded && !deferred && rc != 0 && !retry)) {
+        comm_reclamation_unconfirmed_ = true;
+        retain_unconfirmed_comm_cleanup();
+        return COMM_RECLAMATION_UNCONFIRMED;
+    }
+    return rc;
+}
+
 int ChipWorker::destroy_comm_session(CommSession &session) {
-    if (comm_cleanup_unconfirmed_) return COMM_RECLAMATION_UNCONFIRMED;
-    int rc = 0;
+    if (has_irrecoverable_comm_failure()) {
+        if (session.handle != nullptr && comm_publish_cleanup_failure_fn_ != nullptr) {
+            comm_publish_cleanup_failure_fn_(session.handle);
+        }
+        return COMM_RECLAMATION_UNCONFIRMED;
+    }
     const uint64_t session_id = reinterpret_cast<uint64_t>(session.handle);
-    const bool guarded = session.handle != nullptr && device_begin_domain_session_release_ctx_fn_ != nullptr;
-    if (guarded && device_begin_domain_session_release_ctx_fn_(device_ctx_, session_id) != 0) {
-        throw std::runtime_error("communication session is revoked or still in use");
-    }
-    if (session.handle != nullptr && comm_destroy_fn_ != nullptr) {
-        try {
-            rc = comm_destroy_fn_(session.handle);
-        } catch (...) {
-            comm_reclamation_unconfirmed_ = true;
-            retain_unconfirmed_comm_cleanup();
-            if (guarded) (void)device_finish_domain_session_release_ctx_fn_(device_ctx_, session_id, 0);
-            throw;
+    bool consumed = false;
+    bool release_stream = false;
+    int rc = run_comm_release(
+        session.handle, session.handle != nullptr && device_begin_domain_session_release_ctx_fn_ != nullptr,
+        comm_defer_destroy_vote_fn_ != nullptr, "communication session is revoked or still in use",
+        [&] {
+            return device_begin_domain_session_release_ctx_fn_(device_ctx_, session_id);
+        },
+        [&]() -> int {
+            return session.handle == nullptr ? static_cast<int>(COMM_DOMAIN_ADMISSION_STOPPED) :
+                                               comm_defer_destroy_vote_fn_(session.handle);
+        },
+        [&] {
+            release_stream = true;
+            if (session.handle == nullptr || comm_destroy_fn_ == nullptr) return 0;
+            const int backend_rc = comm_destroy_fn_(session.handle);
+            consumed = backend_rc != COMM_DOMAIN_ADMISSION_STOPPED && backend_rc != COMM_RECLAMATION_UNCONFIRMED;
+            return backend_rc;
+        },
+        [&](int outcome) {
+            return device_finish_domain_session_release_ctx_fn_(device_ctx_, session_id, outcome);
         }
-        if (rc == COMM_RECLAMATION_UNCONFIRMED) {
-            if (guarded) (void)device_finish_domain_session_release_ctx_fn_(device_ctx_, session_id, 0);
-            comm_reclamation_unconfirmed_ = true;
-            retain_unconfirmed_comm_cleanup();
-            return rc;
-        }
+    );
+    if (consumed) {
+        if (session_id == base_comm_handle_) base_comm_handle_ = 0;
+        comm_session_index_.erase(session_id);
+        session.handle = nullptr;
+        session.device_ctx = 0;
+        session.local_window_base = 0;
+        session.window_size = 0;
     }
-    if (guarded) {
-        const int settled = device_finish_domain_session_release_ctx_fn_(device_ctx_, session_id, rc == 0);
-        if (rc != 0 || settled != 0) {
-            comm_reclamation_unconfirmed_ = true;
-            retain_unconfirmed_comm_cleanup();
-            return COMM_RECLAMATION_UNCONFIRMED;
-        }
-    }
-    if (reinterpret_cast<uint64_t>(session.handle) == base_comm_handle_) {
-        base_comm_handle_ = 0;
-    }
-    comm_session_index_.erase(reinterpret_cast<uint64_t>(session.handle));
-    session.handle = nullptr;
-    session.device_ctx = 0;
-    session.local_window_base = 0;
-    session.window_size = 0;
+    if (!release_stream || rc == COMM_DOMAIN_ADMISSION_STOPPED || rc == COMM_RECLAMATION_UNCONFIRMED) return rc;
     if (destroy_comm_stream_best_effort(session.stream, &rc) != 0) {
         retain_unconfirmed_comm_cleanup();
         return COMM_RECLAMATION_UNCONFIRMED;
@@ -2753,17 +2817,27 @@ uint64_t ChipWorker::create_base_comm(int rank, int nranks, const std::string &r
         if (destroy_comm_stream_best_effort(stream, &rc) != 0) retain_unconfirmed_comm_stream(stream);
         throw std::runtime_error("comm_init: duplicate comm handle");
     }
+    if (bind_urma_comm_fn_) bind_urma_comm_fn_(device_ctx_, handle);
     base_comm_handle_ = reinterpret_cast<uint64_t>(handle);
     return base_comm_handle_;
 }
 
 void ChipWorker::clear_comm_sessions() {
     require_comm_cleanup_confirmed();
+    if (comm_defer_destroy_vote_fn_ == nullptr && has_retryable_comm_deferral()) {
+        throw std::runtime_error("communication resource reclamation is unconfirmed");
+    }
     for (auto it = comm_sessions_.rbegin(); it != comm_sessions_.rend(); ++it) {
         if (it->handle == nullptr && it->stream == nullptr) {
             continue;
         }
-        destroy_comm_session(*it);
+        const int rc = destroy_comm_session(*it);
+        if (rc == COMM_DOMAIN_ADMISSION_STOPPED) {
+            throw std::runtime_error("comm_destroy deferred while local use or peer activity remains active");
+        }
+        if (rc == COMM_RECLAMATION_UNCONFIRMED) {
+            throw std::runtime_error("comm_destroy: communication cleanup is unconfirmed");
+        }
         require_comm_cleanup_confirmed();
     }
     comm_sessions_.clear();
@@ -2852,11 +2926,41 @@ void ChipWorker::observe_native_ccu_producers() {
     }
 }
 
+bool ChipWorker::has_irrecoverable_comm_failure() const noexcept {
+    if (comm_cleanup_unconfirmed_ || ccu_cleanup_unconfirmed_ || comm_reclamation_unconfirmed_) return true;
+    {
+        std::lock_guard<std::mutex> lock(native_run_mu_);
+        if (std::any_of(native_runs_.begin(), native_runs_.end(), [](const auto &item) {
+                return item.second->destruction_unknown;
+            })) {
+            return true;
+        }
+    }
+    // CCU mission stop does not establish destruction of retained native carriers.
+    if (terminal_reclamation_fenced_ || ccu_terminal_reclaimed_) return false;
+    // Local last use does not settle the collective transport after a non-CCU lane failure.
+    return run_lane_ != nullptr && run_lane_->poisoned();
+}
+
+bool ChipWorker::has_retryable_comm_deferral() const noexcept {
+    if (unconfirmed_ccu_run_count_ != 0 || terminal_reclamation_fenced_) return true;
+    std::lock_guard<std::mutex> lock(native_run_mu_);
+    // An intact carrier can still acquire last-use proof. A backend that
+    // lost a carrier's destruction state cannot participate in a retry vote.
+    return !native_runs_.empty() && std::none_of(native_runs_.begin(), native_runs_.end(), [](const auto &item) {
+        return item.second->destruction_unknown;
+    });
+}
+
+void ChipWorker::require_comm_reclamation_permanently_safe() const {
+    if (has_irrecoverable_comm_failure() || terminal_reclamation_fenced_ || unconfirmed_ccu_run_count_ != 0) {
+        throw std::runtime_error("communication resource reclamation is unconfirmed");
+    }
+}
+
 void ChipWorker::require_comm_reclamation_safe() const {
-    require_comm_cleanup_confirmed();
-    if (terminal_reclamation_fenced_ || comm_reclamation_unconfirmed_ ||
-        (run_lane_ != nullptr && run_lane_->poisoned() && !ccu_terminal_reclaimed_) ||
-        unproven_native_run_count() != 0) {
+    require_comm_reclamation_permanently_safe();
+    if (unproven_native_run_count() != 0) {
         throw std::runtime_error("communication resource reclamation is unconfirmed");
     }
 }
@@ -3468,37 +3572,48 @@ void ChipWorker::comm_abort_domain_windows(
 void ChipWorker::release_domain_windows(
     uint64_t comm_handle, uint64_t allocation_id, size_t rank_count, uint32_t domain_rank, bool abort_initialization
 ) {
-    require_comm_reclamation_safe();
+    if (has_irrecoverable_comm_failure()) {
+        if (comm_handle != 0 && comm_publish_cleanup_failure_fn_ != nullptr) {
+            comm_publish_cleanup_failure_fn_(reinterpret_cast<void *>(comm_handle));
+        }
+        throw std::runtime_error("communication resource reclamation is unconfirmed");
+    }
+    if ((abort_initialization || comm_defer_domain_release_vote_fn_ == nullptr) && has_retryable_comm_deferral()) {
+        if (comm_handle != 0 && comm_publish_cleanup_failure_fn_ != nullptr) {
+            comm_publish_cleanup_failure_fn_(reinterpret_cast<void *>(comm_handle));
+        }
+        throw std::runtime_error("communication resource reclamation is unconfirmed");
+    }
     const auto release = abort_initialization ? comm_abort_domain_windows_fn_ : comm_release_domain_windows_fn_;
     const char *operation = abort_initialization ? "comm_abort_domain_windows" : "comm_release_domain_windows";
     if (release == nullptr) {
         throw std::runtime_error(std::string(operation) + " is not supported by this runtime");
     }
+    auto *handle = reinterpret_cast<void *>(comm_handle);
     bool enrolled = false;
     if (device_domain_owner_registered_ctx_fn_ != nullptr) {
         const int registered = device_domain_owner_registered_ctx_fn_(device_ctx_, comm_handle, allocation_id);
         if (registered != 0 && registered != 1) throw std::runtime_error("comm allocation owner lookup failed");
         enrolled = registered == 1;
-        if (enrolled && device_begin_domain_release_ctx_fn_(device_ctx_, comm_handle, allocation_id) != 0)
-            throw std::runtime_error("comm allocation is revoked or still in use");
     }
-    int rc = 0;
-    try {
-        rc = release(reinterpret_cast<void *>(comm_handle), allocation_id, rank_count, domain_rank);
-    } catch (...) {
-        comm_reclamation_unconfirmed_ = true;
-        retain_unconfirmed_comm_cleanup();
-        if (enrolled) (void)device_finish_domain_release_ctx_fn_(device_ctx_, comm_handle, allocation_id, 0);
-        throw;
-    }
-    if (rc == COMM_RECLAMATION_UNCONFIRMED) retain_unconfirmed_comm_cleanup();
-    if (enrolled) {
-        const int settled = device_finish_domain_release_ctx_fn_(device_ctx_, comm_handle, allocation_id, rc == 0);
-        if (rc != 0 || settled != 0) {
-            comm_reclamation_unconfirmed_ = true;
-            retain_unconfirmed_comm_cleanup();
-            throw std::runtime_error("comm allocation release is unconfirmed");
+    const int rc = run_comm_release(
+        handle, enrolled, !abort_initialization && comm_defer_domain_release_vote_fn_ != nullptr,
+        "comm allocation is revoked or still in use",
+        [&] {
+            return device_begin_domain_release_ctx_fn_(device_ctx_, comm_handle, allocation_id);
+        },
+        [&] {
+            return comm_defer_domain_release_vote_fn_(handle, allocation_id, rank_count, domain_rank);
+        },
+        [&] {
+            return release(handle, allocation_id, rank_count, domain_rank);
+        },
+        [&](int outcome) {
+            return device_finish_domain_release_ctx_fn_(device_ctx_, comm_handle, allocation_id, outcome);
         }
+    );
+    if (rc == COMM_DOMAIN_ADMISSION_STOPPED) {
+        throw std::runtime_error(std::string(operation) + " deferred while local use or peer activity remains active");
     }
     if (rc != 0) {
         throw std::runtime_error(std::string(operation) + " failed with code " + std::to_string(rc));
@@ -3591,14 +3706,30 @@ void ChipWorker::comm_barrier(uint64_t comm_handle) {
 }
 
 void ChipWorker::comm_destroy(uint64_t comm_handle) {
-    require_comm_reclamation_safe();
+    if (has_irrecoverable_comm_failure()) {
+        if (CommSession *live = find_comm_session(comm_handle);
+            live != nullptr && live->handle != nullptr && comm_publish_cleanup_failure_fn_ != nullptr) {
+            comm_publish_cleanup_failure_fn_(live->handle);
+        }
+        throw std::runtime_error("communication resource reclamation is unconfirmed");
+    }
+    if (comm_defer_destroy_vote_fn_ == nullptr && has_retryable_comm_deferral()) {
+        if (CommSession *live = find_comm_session(comm_handle);
+            live != nullptr && live->handle != nullptr && comm_publish_cleanup_failure_fn_ != nullptr) {
+            comm_publish_cleanup_failure_fn_(live->handle);
+        }
+        throw std::runtime_error("communication resource reclamation is unconfirmed");
+    }
     CommSession *session = find_comm_session(comm_handle);
     if (session == nullptr) {
         CommSession untracked;
         untracked.handle = reinterpret_cast<void *>(comm_handle);
         const int rc = destroy_comm_session(untracked);
-        if (rc == COMM_RECLAMATION_UNCONFIRMED) {
-            create_comm_session(reinterpret_cast<void *>(comm_handle), untracked.stream, false);
+        if (rc == COMM_DOMAIN_ADMISSION_STOPPED) {
+            throw std::runtime_error("comm_destroy deferred while local use or peer activity remains active");
+        }
+        if (rc == COMM_RECLAMATION_UNCONFIRMED && (untracked.handle != nullptr || untracked.stream != nullptr)) {
+            create_comm_session(untracked.handle, untracked.stream, false);
         }
         if (rc != 0) {
             throw std::runtime_error("comm_destroy failed with code " + std::to_string(rc));
@@ -3611,6 +3742,9 @@ void ChipWorker::comm_destroy(uint64_t comm_handle) {
     }
 
     int rc = destroy_comm_session(*session);
+    if (rc == COMM_DOMAIN_ADMISSION_STOPPED) {
+        throw std::runtime_error("comm_destroy deferred while local use or peer activity remains active");
+    }
     while (!comm_sessions_.empty() && comm_sessions_.back().handle == nullptr &&
            comm_sessions_.back().stream == nullptr) {
         comm_sessions_.pop_back();
@@ -3622,13 +3756,31 @@ void ChipWorker::comm_destroy(uint64_t comm_handle) {
 }
 
 void ChipWorker::comm_destroy_all() {
-    require_comm_reclamation_safe();
+    if (has_irrecoverable_comm_failure()) {
+        if (comm_publish_cleanup_failure_fn_ != nullptr) {
+            for (const auto &session : comm_sessions_) {
+                if (session.handle != nullptr) comm_publish_cleanup_failure_fn_(session.handle);
+            }
+        }
+        throw std::runtime_error("communication resource reclamation is unconfirmed");
+    }
+    if (comm_defer_destroy_vote_fn_ == nullptr && has_retryable_comm_deferral()) {
+        if (comm_publish_cleanup_failure_fn_ != nullptr) {
+            for (const auto &session : comm_sessions_) {
+                if (session.handle != nullptr) comm_publish_cleanup_failure_fn_(session.handle);
+            }
+        }
+        throw std::runtime_error("communication resource reclamation is unconfirmed");
+    }
     int first_rc = 0;
     for (auto it = comm_sessions_.rbegin(); it != comm_sessions_.rend(); ++it) {
         if (it->handle == nullptr && it->stream == nullptr) {
             continue;
         }
         int rc = destroy_comm_session(*it);
+        if (rc == COMM_DOMAIN_ADMISSION_STOPPED) {
+            throw std::runtime_error("comm_destroy_all deferred while local use or peer activity remains active");
+        }
         if (rc == COMM_RECLAMATION_UNCONFIRMED) {
             throw std::runtime_error("comm_destroy_all: communication cleanup is unconfirmed");
         }
