@@ -34,7 +34,7 @@ a5_hbg_case(test_hbg_calendar_execution.cpp NO_OBJS TIMEOUT 20
     DEFINES __CPU_SIM)
 
 a5_hbg_case(test_hbg_calendar_scalar_memory.cpp NO_OBJS TIMEOUT 20
-    SOURCES scalar_memory_unprofiled.cpp
+    SOURCES scalar_memory_unprofiled.cpp test_urma_completion.cpp test_urma_requests.cpp
     INCLUDES ${SIMPLER_SRC}/a5/platform/sim/aicore
     DEFINES __CPU_SIM)
 
@@ -92,5 +92,9 @@ a5_hbg_case(test_hbg_calendar_late_aicore_error.cpp
         ${SIMPLER_SRC}/common/host_build_graph/device/graph_execution.cpp
     COMPILE_OPTIONS -ffunction-sections -fdata-sections
     LINK_OPTIONS ${_gc_link_option})
+
+a5_hbg_case(test_urma_requests_cube.cpp NO_OBJS TIMEOUT 20
+    INCLUDES ${SIMPLER_SRC}/a5/platform/sim/aicore
+    DEFINES __CPU_SIM __DAV_CUBE__)
 
 simpler_ut_glob_cases(a5_hbg_case)

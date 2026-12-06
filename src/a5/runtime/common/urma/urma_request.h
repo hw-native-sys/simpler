@@ -20,8 +20,11 @@
 #include <pto/comm/async/urma/urma_async_intrin.hpp>
 #include <pto/comm/pto_comm_inst.hpp>
 #endif
+#elif !defined(SIMPLER_URMA_TEST_STUBS)
+#include <pto/common/type.hpp>
 #endif
 #include <pto/comm/async/urma/urma_types.hpp>
+#include <pto/comm/dma_engine.hpp>
 
 #include "platform_comm/comm_context.h"
 
@@ -33,30 +36,9 @@
 #endif
 
 #if defined(__CPU_SIM)
-namespace pto {
-
-struct GlobalTensorDim {
-    static constexpr int DIM_0 = 0;
-    static constexpr int DIM_1 = 1;
-    static constexpr int DIM_2 = 2;
-    static constexpr int DIM_3 = 3;
-    static constexpr int DIM_4 = 4;
-};
-
-enum class Layout : uint8_t {
-    ND = 0,
-    DN = 1,
-};
-
-namespace comm {
+namespace pto::comm {
 struct AsyncSession;
-enum class DmaEngine : uint8_t {
-    SDMA = 0,
-    URMA = 1,
-};
-}  // namespace comm
-
-}  // namespace pto
+}  // namespace pto::comm
 #endif
 
 enum class UrmaOp : uint8_t {
@@ -217,13 +199,17 @@ inline __aicore__ bool can_access_submission_workspace([[maybe_unused]] __gm__ u
 #endif
 }
 
-inline __aicore__ bool valid_domain_workspace(const __gm__ CommWorkspace &urma) {
-    if (!can_access_submission_workspace(reinterpret_cast<__gm__ uint8_t *>(urma.addr)) ||
-        urma.addr % pto::comm::urma::kCacheLineSize != 0 || urma.size < sizeof(UrmaInfo)) {
+inline __aicore__ bool valid_domain_workspace(uint64_t address, uint64_t bytes) {
+    if (!can_access_submission_workspace(reinterpret_cast<__gm__ uint8_t *>(address)) ||
+        address % pto::comm::urma::kCacheLineSize != 0 || bytes < sizeof(UrmaInfo)) {
         return false;
     }
-    auto *info = reinterpret_cast<__gm__ const UrmaInfo *>(urma.addr);
+    const auto *info = reinterpret_cast<const __gm__ UrmaInfo *>(address);
     return info->gatherRuntimeBase != 0 && info->gatherRuntimeStride != 0;
+}
+
+inline __aicore__ bool valid_domain_workspace(const __gm__ CommWorkspace &urma) {
+    return valid_domain_workspace(urma.addr, urma.size);
 }
 
 template <typename TensorT>
