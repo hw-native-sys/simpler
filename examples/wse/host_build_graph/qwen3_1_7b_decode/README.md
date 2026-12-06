@@ -32,8 +32,7 @@ The embedding core divides the 32 QKV destinations among its four PEs.
 Each PE packs one BF16 lane and computes its RMS partial. Every packet
 carries the shared RMS scale and the columns used by the destination's QKV
 projection and final Output residual add. The lane crossing the QKV split
-at column 888 has two separately packed records. The replay lists the
-column ranges on each copy. The packet staging and inbox use the
+at column 888 has two separately packed records. The packet staging and inbox use the
 fixed-record archive space within each Core's scratch.
 
 Each KV head uses one pair of cores for Q0 and Q1 and one pair for K and V,
@@ -74,8 +73,7 @@ Single-layer diagnostics use row shards and the 53-byte Context records.
 
 In full decode, each Attention and Down residual owner packs and publishes
 its 512 BF16 values independently. The PE that writes the last shard of
-that lane packs the completed rows and publishes their byte count. The
-swimlane places the packing span on that PE. The Attention lane that publishes the
+that lane packs the completed rows and publishes their byte count. The Attention lane that publishes the
 last RMS partial combines the four partials in lane order, then publishes
 the scale before packing its residual. The Down residual scale is reduced
 by the lane 0 owner. Consumers copy and decode their lane before checking
@@ -100,8 +98,7 @@ the column range already held by the local Attention output owner.
 When its Attention output already lives on the same Core, the Gate/up
 PE copies the original BF16 rows from the residual buffer. Each PE
 computes its available K blocks into its slice of the temporary logits
-buffer. The swimlane labels the actual column ranges in each batch. The
-first core applies the shared BF16 rounding order to
+buffer. The first core applies the shared BF16 rounding order to
 its blocks. Each PE packs its own BF16 accumulators losslessly and
 keeps the original bytes when compression gives no savings. The last
 PE sends one packet with all four fragments and publishes their lengths
@@ -133,27 +130,22 @@ producer publishes it from per-layer scratch before uploading to the
 collector. The upload retains only the rows that overlap a collector-served
 range, including blocks shared at an unaligned Down cut. Down PEs consume
 these producer ranges after acquiring the published offset and length.
-The replay's **FFN producer slice** and **Trimmed FFN upload** jumps show both paths.
 
 When a Down core already produces the first or last records in a remote
 collector range, it reuses those rows and fetches the remaining records in one
 copy. Paired Gate/up writes the reused rows into the Down input buffer while
 packing the collector upload. Down decodes a fully local archive in place.
-The replay's **Local FFN rows reused** jump shows the reused row range and
-the number of packed bytes skipped by the remote read.
 For a collector with one packed range, the Host can start the packet at
 an interior producer boundary. The collector wraps the producer slot
 order in the same buffer. This places more locally produced rows at the
 packet edges, so each Down PE can still fetch its remaining rows in one
-copy. The **Reordered FFN packet** jump shows the first packed row and
-the local rows that the receiver skipped.
+copy.
 
 Every group contains four cores with 512 output rows each. The column boundaries
 fall on the 324-column rounding boundaries, and a packed input block that crosses
 a boundary can serve both neighboring groups. Each core fetches only the packed
 blocks it needs. Each PE computes ready K blocks while other inputs arrive.
-The swimlane shows which K blocks each PE computed and which work overlapped the
-remaining input traffic. The FP32 sums are ready before the PE acquires its BF16 carry.
+The FP32 sums are ready before the PE acquires its BF16 carry.
 When a Down K block starts with rows that Gate/up already retained on the
 same Core, the Host records the leading column range in the deployment
 metadata. The last Gate/up writer publishes readiness on that Core. Each
@@ -165,9 +157,6 @@ Down consumes the prefix directly from the raw Gate/up output buffer.
 If the local rows lie inside a K block, the PE can precompute one complete
 producer segment. It keeps that FP32 partial in the same vocabulary
 scratch and adds it at the segment's original position in the K block.
-**Down local prefix GEMV** and **Down local segment GEMV** show the
-precomputed column ranges in the application trace. **Down column GEMV**
-shows the remaining columns.
 The partial sums occupy disjoint spans of the vocabulary scratch. Each group's
 four PEs apply the original rounding sequence and pack their own carry fragments.
 The last PE sends the 512 BF16 rows to the next group in one copy. Receivers
@@ -205,8 +194,7 @@ decode. The output projection reuses its local residual rows. For the
 lane that crosses the QKV cut at column 888, the penultimate Output group
 already holds columns 888–1023. PE 3 packs them before waiting for its
 incoming carry. The group attaches them to the existing carry for PE 2
-and PE 3, which each restore their own rows at the destination. The replay
-reports the residual columns and measured suffix bytes on that copy.
+and PE 3, which each restore their own rows at the destination.
 Each Attention PE uses one 128-row Local SRAM buffer. The QKV task prefetches
 the K prefix before acquiring the QKV carry. Scoring uses the same pages.
 Each PE copies its contiguous prefix in one transfer. The new token waits for its own K or V
@@ -216,13 +204,10 @@ and denominator in token order. The scoring PEs record their slice maxima
 in a 32-byte field per Core. With alignment, this adds 64 bytes to the
 scratch allocation. Each softmax owner merges its head's four maxima
 before computing exponentials. The other two PEs prefetch their V prefixes as
-soon as their own scores are published. The replay's **V prefix prefetch**
-jump opens an observed read that began before the last score publication.
+soon as their own scores are published.
 Each PE converts a BF16
 K or V element to FP32 once for both query heads. The queries keep separate
-accumulators and their original reduction and rounding order. The replay
-identifies the token ranges of the measured pages and when K pages were
-read relative to query preparation. Vocabulary projection starts after the
+accumulators and their original reduction and rounding order. Vocabulary projection starts after the
 last layer's four Down Groups and produces one candidate per PE. Local Best reduces the
 four candidates on each core. After it retires, Greedy reads the 36 candidates
 on the layer-root core and resolves equal scores by token ID.
@@ -250,7 +235,6 @@ and attention heads. The packet uploader clears its word after copying.
 Down clears the attention residual words after all collector inputs are
 ready. Vocabulary clears the earlier layer words once the final input
 lanes are ready. The Host reads BF16 logits and widens them to FP32.
-**Logits readback** in the replay shows each copy's token and SRAM ranges.
 
 Token selection clears the final residual, the shared RMS
 scales and the candidate words after all vocabulary cores have published.
@@ -271,9 +255,10 @@ python -m examples.wse.host_build_graph.qwen3_1_7b_decode.reference generate \
   --checkpoint "$model" --output "$reference"
 ```
 
-Set `output` to a fresh directory. Each run compares all 28 layers' hidden
-states and KV appends, the final normalized hidden state, logits and greedy
-token. Its replay and swimlane use that run's observations.
+Set `output` to a fresh directory. Run both inputs and compare all 28 layers'
+hidden states and KV appends, final normalization, full logits and greedy token.
+The capacity audit checks weight placement, scratch ranges and KV allocation
+against the simulator specification.
 
 ```bash
 module=examples.wse.host_build_graph.qwen3_1_7b_decode
@@ -285,30 +270,76 @@ module=examples.wse.host_build_graph.qwen3_1_7b_decode
       --case "$case_name" --level 2 --out "$run"
     python -m "$module.reference" compare --reference "$reference/$case_name.safetensors" \
       --actual "$run/actual.safetensors" --output "$run/accuracy.json"
-    python -m simpler_setup.tools.swimlane_converter "$run/chip_swimlane_records.json" \
-      --func-names "$run/name_map_qwen.json" -o "$run/merged_swimlane.json"
-    python -m "$module.memory_replay" --run "$run" --output "$run-replay"
   done
+  python -m "$module.capacity_audit" --model "$model" --reference "$reference" \
+    --run "$output/primary" --spec src/wse/platform/config/default_simulation.json \
+    --output "$output/primary/capacity.json"
 )
 ```
 
-For a single-layer diagnostic, `--stages` treats `O_FFN_DOWN` as one stage.
-Use `--save-state` before that stage and `--state` to resume from it.
+## Inspect memory and PE execution
 
-Inspect the capacity of a complete run with the same fixture and simulator
-specification.
+Use the [WSE memory capture tools](../../../../src/wse/docs/sram.md#trace-application-memory-in-wsesim)
+on a Linux AArch64 host with the DynamoRIO SDK and an activated project environment.
+The same launch captures the PE calendar, memory operands and executed synchronization
+word values. Build the native client once.
 
 ```bash
-run="$output/primary"
-python -m "$module.capacity_audit" --model "$model" --reference "$reference" \
-  --run "$run" --spec src/wse/platform/config/default_simulation.json \
-  --output "$run/capacity.json"
+cmake -S src/wse/platform/sim/memory_trace -B build/wse-memory-client \
+  -DDynamoRIO_DIR="$DYNAMORIO_ROOT/cmake"
+cmake --build build/wse-memory-client
 ```
 
-- `phase_names.json` maps calendar task IDs to layer, stage and KV head. `calendar.json` records the assigned PEs and bound predecessor offsets.
-- `name_map_qwen.json` supplies task labels to the standard swimlane converter when swimlane capture is enabled.
-- `layout.json` describes deployed weights, activation and scratch intervals. `wse_sram.json` records the physical SRAM windows and runtime reserve usage.
-- `actual.safetensors` holds model outputs. `accuracy.json` compares them with the independent reference.
-- `transfers/` and `chip_swimlane_records.json` carry same-run timestamps for explicit copies, application synchronization and PE execution. The timing comparison shows whole kernel intervals and intervals with recorded application acquires subtracted. Both still include Host scheduling.
-  Application synchronization records retain their operation timestamps and are written by each PE at thread exit, before the Host reads the capture.
-- `memory-replay.html` replays Host placement, explicit copies and observed sync words against the actual Core/PE calendar. The replay links to the standard swimlane and produces `audit.json` with the same-run transfer and sync counts.
+For an initial capture, save layer 0's state after its embedding and QKV tasks,
+then record its Attention tasks. Inspect the reads of GM K/V and writes to
+PE-local KV pages. Set `run` to a new directory for each recording.
+
+```bash
+capture_tasks=()
+capture_decode() {
+  local run=$1
+  shift
+  python -m simpler_setup.tools.wse.memory_capture --mode all --sync "${capture_tasks[@]}" \
+    --drrun "$DYNAMORIO_ROOT/bin64/drrun" \
+    --client build/wse-memory-client/libwse_memory_trace.so "$run" -- \
+    "$VIRTUAL_ENV/bin/python" -m "$module.run" --model "$model" --reference "$reference" \
+    --case primary --level 2 --out "$run" "$@" || return
+  python -m simpler_setup.tools.swimlane_converter "$run/chip_swimlane_records.json" \
+    --func-names "$run/name_map_qwen.json" -o "$run/merged_swimlane.json" || return
+  python -m simpler_setup.tools.wse.memory_report "$run"
+}
+python -m "$module.run" --model "$model" --reference "$reference" --case primary \
+  --layer 0 --stages 0:2 --save-state "$output/attention-input.safetensors" --out "$output/prepare-attention"
+capture_decode "$output/layer0-attention" --layer 0 --stages 2:3 --state "$output/attention-input.safetensors"
+```
+
+For a complete 28-layer decode, select tasks 1 and 9 to measure QKV weight
+TLOADs and Attention accesses for layer 0, KV head 0. Use `phase_names.json`
+to identify other task IDs. The swimlane includes all kernel execution intervals.
+Remote byte totals and observed synchronization words cover the selected tasks;
+Host transfers cover the whole run.
+
+```bash
+capture_tasks=(--task 1 --task 9)
+capture_decode "$output/full-qkv-attention-head0"
+```
+
+An unfiltered `--mode all --sync` run reached the kernel's 60-second archive
+wait timeout after recording about 736 MiB. That partial recording cannot
+establish whole-model traffic. Use task selection to investigate additional
+operators. Durations in the instrumented swimlane include simulator execution,
+host scheduling and instrumentation overhead.
+
+Open `wse_memory_report.html` to replay Host copies and measured Local, Remote and GM
+accesses. Open `merged_swimlane.json` in Perfetto to inspect PE execution and its
+same-run memory and synchronization events. The converter uses the model's
+`name_map_qwen.json` for task, layer and head names. The capture directory contains:
+
+- `memory_annotations.json` declares exact byte ranges for BF16 weight shards, activation scratch, local and global KV, and runtime/synchronization data. Host-origin labels identify uploaded regions, including the initialized KV cache.
+- `memory_access_records.jsonl` contains the raw observations; `memory_accesses.json` contains the decoded memory accesses. These files can be processed again with the same public converter and report commands.
+- `layout.json` describes deployed addresses, weight slices and scratch fields. `wse_sram.json` records physical windows and runtime reserves.
+- `phase_names.json` maps task IDs to model stages. `calendar.json` records each PE's scheduled tasks and dependencies.
+- `actual.safetensors` contains model outputs. For a full decode the reference comparison produces `accuracy.json`.
+
+For a diagnostic starting mid-layer, run the preceding stages with `--save-state`
+and pass that snapshot to `--state` on the next run.

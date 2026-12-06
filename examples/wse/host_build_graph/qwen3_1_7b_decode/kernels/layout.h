@@ -95,19 +95,8 @@ enum Phase : uint32_t { EMBED, QKV, ATTENTION, O_FFN_DOWN, VOCAB, LOCAL_BEST, GR
 constexpr unsigned OUTPUT_PROJECTION = 1000;
 constexpr unsigned GATE_UP = 1001;
 constexpr unsigned DOWN = 1002;
-constexpr unsigned DOWN_LOCAL_COMPUTE = PHASE_COUNT;
-constexpr unsigned DOWN_CHUNK_COMPUTE = DOWN_LOCAL_COMPUTE + 1;
 constexpr unsigned MAX_DOWN_CHUNKS = 5;
-constexpr unsigned GATE_UP_EARLY_COMPUTE = DOWN_CHUNK_COMPUTE + (1u << MAX_DOWN_CHUNKS) - 1;
-constexpr unsigned OUTPUT_COLUMN_COMPUTE = GATE_UP_EARLY_COMPUTE + 1;
 constexpr unsigned QKV_CHUNKS = (HIDDEN + PROJECTION_ROUND_STEP - 1) / PROJECTION_ROUND_STEP;
-constexpr unsigned QKV_CHUNK_COMPUTE = OUTPUT_COLUMN_COMPUTE + 1;
-constexpr unsigned QKV_ROTARY_PREPARE = QKV_CHUNK_COMPUTE + (1u << QKV_CHUNKS) - 1;
-constexpr unsigned GATE_SLICE_COMPUTE = QKV_ROTARY_PREPARE + 1;
-constexpr unsigned GATE_CARRY_FOLD = GATE_SLICE_COMPUTE + 1;
-constexpr unsigned OUTPUT_CHUNK_COMPUTE = GATE_CARRY_FOLD + 1;
-constexpr unsigned GATE_CHUNK_COMPUTE = OUTPUT_CHUNK_COMPUTE + 3;
-constexpr unsigned DOWN_LOCAL_PREFIX_COMPUTE = GATE_CHUNK_COMPUTE + 15;
 
 // All offsets are bytes relative to the owning Core's local window.
 struct LayerWeights {

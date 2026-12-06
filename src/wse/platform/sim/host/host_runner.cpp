@@ -98,6 +98,11 @@ bool create_temp_so_file(const std::string &path_template, const uint8_t *data, 
 // WseHostRunner Implementation
 // =============================================================================
 
+// Binary tracers bind Tile probes only in PE kernels accepted by this runtime.
+extern "C" __attribute__((visibility("default"), noinline)) void wse_memory_register_kernel(const void *entry) {
+    asm volatile("" : : "r"(entry) : "memory");
+}
+
 bool WseHostRunner::try_acquire_native_run(
     const void *owner, const NativeRunIdentity &identity, WseLaunchPermit *permit
 ) {
@@ -1382,6 +1387,7 @@ uint64_t WseHostRunner::upload_chip_callable_buffer(const ChipCallable *callable
             return 0;
         }
 
+        wse_memory_register_kernel(func);
         auto register_hooks = reinterpret_cast<void (*)(void *, void *)>(dlsym(handle, "pto_sim_register_hooks"));
         if (register_hooks != nullptr) {
             register_hooks(

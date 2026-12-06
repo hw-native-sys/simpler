@@ -10,7 +10,6 @@
 
 import ctypes as ct
 import json
-import time
 from contextlib import ExitStack
 
 import torch
@@ -341,9 +340,7 @@ def upload_weights(worker, windows, model, initial_layer=0, *, head_owned_qkv=Fa
                 else:
                     t = data[:] if axis is None else (data[lo:hi] if axis == 0 else data[:, lo:hi])
                 image.narrow(0, shard["offset"], shard["bytes"]).copy_(t.contiguous().view(torch.uint8).flatten())
-            started = time.monotonic_ns()
             worker.copy_to(window, image)
-            finished = time.monotonic_ns()
             layout.append(
                 {
                     "core_id": core,
@@ -354,7 +351,7 @@ def upload_weights(worker, windows, model, initial_layer=0, *, head_owned_qkv=Fa
                     "base": window.base,
                     "weight_bytes": sum(shard["bytes"] for shard in shards),
                     "weight_shards": len(shards),
-                    "host_copy": {"offset": 0, "bytes": end, "begin_ns": started, "end_ns": finished},
+                    "host_copy": {"offset": 0, "bytes": end},
                     "scratch_offset": SCRATCH_OFFSET,
                     "scratch_bytes": SCRATCH_BYTES,
                 }
