@@ -19,6 +19,26 @@
 # derivation of it. Keeping it to one function is what makes a missing entry a
 # single-site fix instead of a sweep over every target.
 
+# Resolve the same pin for runtime cases and platform cases that include A5 device headers.
+function(simpler_ut_pto_root out_var)
+    get_property(_pto_root GLOBAL PROPERTY SIMPLER_UT_PTO_ISA_ROOT)
+    if(NOT _pto_root)
+        find_package(Python3 COMPONENTS Interpreter REQUIRED)
+        execute_process(
+            COMMAND "${Python3_EXECUTABLE}" -c
+                "from simpler_setup.pto_isa import ensure_pto_isa_root; print(ensure_pto_isa_root())"
+            WORKING_DIRECTORY "${SIMPLER_REPO_ROOT}"
+            OUTPUT_VARIABLE _pto_root
+            OUTPUT_STRIP_TRAILING_WHITESPACE
+            RESULT_VARIABLE _pto_result)
+        if(NOT _pto_result EQUAL 0)
+            message(FATAL_ERROR "Failed to resolve pinned PTO-ISA headers")
+        endif()
+        set_property(GLOBAL PROPERTY SIMPLER_UT_PTO_ISA_ROOT "${_pto_root}")
+    endif()
+    set(${out_var} "${_pto_root}" PARENT_SCOPE)
+endfunction()
+
 # Directories a target reaches regardless of which runtime it is compiled for.
 # `tier` is aicpu for targets that link AICPU-side sources (they need the sim
 # AICPU shims), host otherwise.
@@ -26,6 +46,10 @@ function(simpler_ut_common_includes arch tier out_var)
     set(_dirs "")
     if(arch)
         list(APPEND _dirs "${SIMPLER_SRC}/${arch}/platform/include")
+    endif()
+    if(arch STREQUAL "a5")
+        simpler_ut_pto_root(_pto_root)
+        list(APPEND _dirs "${_pto_root}/include" "${SIMPLER_SRC}/a5/runtime/common")
     endif()
     if(tier STREQUAL "aicpu")
         list(APPEND _dirs "${SIMPLER_SRC}/common/platform/sim/aicpu")
@@ -70,23 +94,10 @@ function(simpler_ut_includes arch runtime tier out_var)
         message(FATAL_ERROR "No such runtime tree: ${_rt}")
     endif()
     set(_dirs "${_rt}/orchestration")
-    if((arch STREQUAL "a2a3" OR arch STREQUAL "a5") AND runtime STREQUAL "tensormap_and_ringbuffer")
-        get_property(_pto_root GLOBAL PROPERTY SIMPLER_UT_PTO_ISA_ROOT)
-        if(NOT _pto_root)
-            find_package(Python3 COMPONENTS Interpreter REQUIRED)
-            execute_process(
-                COMMAND "${Python3_EXECUTABLE}" -c
-                    "from simpler_setup.pto_isa import ensure_pto_isa_root; print(ensure_pto_isa_root())"
-                WORKING_DIRECTORY "${SIMPLER_REPO_ROOT}"
-                OUTPUT_VARIABLE _pto_root
-                OUTPUT_STRIP_TRAILING_WHITESPACE
-                RESULT_VARIABLE _pto_result)
-            if(NOT _pto_result EQUAL 0)
-                message(FATAL_ERROR "Failed to resolve pinned PTO-ISA headers")
-            endif()
-            set_property(GLOBAL PROPERTY SIMPLER_UT_PTO_ISA_ROOT "${_pto_root}")
-        endif()
-        list(APPEND _dirs "${_pto_root}/include" "${_pto_root}/pkg_inc")
+    if((arch STREQUAL "a5" OR arch STREQUAL "a2a3") AND runtime STREQUAL "tensormap_and_ringbuffer")
+        simpler_ut_pto_root(_pto_root)
+        list(APPEND _dirs "${_pto_root}/include")
+        list(APPEND _dirs "${_pto_root}/pkg_inc")
     endif()
     # Host image packing is selected by the runtime's own include directory.
     if(IS_DIRECTORY "${_rt}/host/image")
@@ -97,9 +108,6 @@ function(simpler_ut_includes arch runtime tier out_var)
         list(APPEND _dirs "${_rt}/host")
     endif()
     list(APPEND _dirs "${_rt}/runtime" "${_rt}/common")
-    if(arch STREQUAL "a5")
-        list(APPEND _dirs "${SIMPLER_SRC}/a5/runtime")
-    endif()
 
     simpler_ut_common_includes("${arch}" "${tier}" _common)
     list(APPEND _dirs ${_common} "${SIMPLER_SRC}/common/${runtime}"
@@ -107,5 +115,6 @@ function(simpler_ut_includes arch runtime tier out_var)
          "${SIMPLER_SRC}/common/${runtime}/host/orchestration"
          "${SIMPLER_SRC}/common/${runtime}/host")
 
+    list(REMOVE_DUPLICATES _dirs)
     set(${out_var} "${_dirs}" PARENT_SCOPE)
 endfunction()

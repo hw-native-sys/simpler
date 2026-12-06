@@ -20,7 +20,7 @@
  * phase instrumentation, so what is one load for one of them is a traced
  * call for the other.
  *
- * Three properties of the formats are load-bearing here:
+ * Properties of the formats that matter to a calendar observer:
  *
  *   - COUNTER is an `int32_t` on the wire. A negative sample is below every
  *     supported threshold, so it reads as pending rather than as a large
@@ -31,12 +31,17 @@
  *     issue before the sample that justified it, and the line must read back
  *     clear afterwards: one that does not means a second observer holds the
  *     same event, which is malformed rather than merely pending.
+ *   - URMA tokens name a physical queue row and an SQ/CQ target pair.
+ *     The packed address can be zero after ring wrap. The Run binding and
+ *     sender identify the row before the observer reads the CQ.
  */
 
 #pragma once
 
 #include <cstdint>
 
+#include "backend/urma/urma_completion.h"
+#include "scheduler/wire_types.h"
 #include "host_build_graph/completion_types.h"
 #include "host_build_graph/completion_token.h"
 #include "platform_comm/ccu/ccu_native_abi.h"
@@ -73,7 +78,14 @@ static inline __aicore__ void percounter_ccu_event_clear(__gm__ uint64_t *event)
 }
 
 /** Whether a token names a condition this runtime knows how to read. */
-inline __aicore__ bool percounter_completion_token_valid(const CompletionToken &token) {
+inline __aicore__ bool percounter_completion_token_valid(
+    const CompletionToken &token, const __gm__ simpler::percounter::PercounterControl *control = nullptr,
+    uint32_t sender_plus_one = 0
+) {
+    if (token.engine == COMPLETION_ENGINE_URMA) {
+        const auto *domain = control ? simpler::percounter::find_urma_binding(*control, token.backend_cookie) : nullptr;
+        return domain && simpler::percounter::urma_token_valid(token, *domain, sender_plus_one);
+    }
     if (token.addr == 0) return false;
     if (token.engine == COMPLETION_ENGINE_CCU && token.completion_type == COMPLETION_TYPE_CCU)
         return token.addr % alignof(uint64_t) == 0 && token.expected_value == 0 &&
@@ -124,4 +136,16 @@ static inline __aicore__ CompletionPollResult percounter_poll_valid_completion(c
     }
     PercounterIo io;
     return simpler::comm::async::poll_completion(token, io);
+}
+
+static inline __aicore__ CompletionPollResult percounter_poll_valid_completion(
+    const CompletionToken &token, const __gm__ simpler::percounter::PercounterControl *control,
+    __gm__ simpler::percounter::PercounterAsyncCompletion &group
+) {
+    if (token.engine == COMPLETION_ENGINE_URMA) {
+        const auto *domain = control ? simpler::percounter::find_urma_binding(*control, token.backend_cookie) : nullptr;
+        if (!domain) return {CompletionPollState::FAILED, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID};
+        return simpler::percounter::poll_urma(token, *domain, percounter_gm_read(group.urma_sender_plus_one));
+    }
+    return percounter_poll_valid_completion(token);
 }
