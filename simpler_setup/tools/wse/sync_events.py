@@ -44,7 +44,7 @@ def _app_capacity(capture):
     return 0
 
 
-def _protocol_check(spec, capture, synced, accesses, origin, window_key):  # noqa: PLR0912
+def _protocol_check(spec, capture, synced, accesses, origin, window_key, dma_notifications):  # noqa: PLR0912
     name, offset, width, target = (spec[k] for k in ("name", "offset", "bytes", "target"))
     capacity = _app_capacity(capture)
     if (
@@ -106,6 +106,14 @@ def _protocol_check(spec, capture, synced, accesses, origin, window_key):  # noq
         if (r["task_id"], r["block_idx"]) == (first["task"], first["block"]) and r["end_ns"] <= origin + first["stamp"]
     ]
     if not observed:
+        if any(
+            _identity(r) == consumer
+            and r["op"] != "write"
+            and "observed" not in r
+            and r["end_ns"] <= origin + first["stamp"]
+            for _, r in exact
+        ):
+            return "warning", "A consumer access discarded its observed value before the protected read.", None
         return "error", "Protected data read before observing the target.", None
     acquired = [(i, r) for i, r in observed if r["order"] in ("acquire", "acq_rel")]
     if not acquired:
@@ -119,20 +127,30 @@ def _protocol_check(spec, capture, synced, accesses, origin, window_key):  # noq
     candidates = [
         (i, r) for i, r in writes_before if r.get("written") == target and r["offset"] == offset and r["bytes"] == width
     ]
+    for event in dma_notifications:
+        args = event["args"]
+        word = args["notify_offset"]
+        if (
+            word < offset + width
+            and offset < word + 4
+            and origin + round(event["ts"] * 1000) <= load["end_ns"]
+            and ((word, 4) != (offset, width) or args["notify_value"] == target)
+        ):
+            return "warning", "A DMA notification may also have supplied the observed value.", None
+    if target == 0:
+        return "warning", "The observed zero may have come from Worker initialization.", None
     if len(candidates) != 1:
         return "warning", "The observed value has no unique measured publication.", None
     store_index, store = candidates[0]
-    if _identity(store) != producer:
-        return "error", "The recorded publication came from a different PE.", None
-    if store["order"] not in ("release", "acq_rel"):
-        return "warning", "The producer wrote the value but ordering of the relaxed write is unknown.", None
     if any(
         i != store_index and ("written" not in r or (r["offset"], r["bytes"]) != (offset, width))
         for i, r in writes_before
     ):
         return "warning", "Another write may have supplied the same value.", None
-    if target == 0:
-        return "warning", "The observed zero may have come from Worker initialization.", None
+    if _identity(store) != producer:
+        return "error", "The recorded publication came from a different PE.", None
+    if store["order"] not in ("release", "acq_rel"):
+        return "warning", "The producer wrote the value but ordering of the relaxed write is unknown.", None
     before = [
         (lo, hi)
         for r, ranges in writes
@@ -154,6 +172,16 @@ def _protocol_check(spec, capture, synced, accesses, origin, window_key):  # noq
     ):
         return "warning", "Protected range may be overwritten before the last consumer read.", None
     if any(
+        r["actor"] == "dma"
+        and r["op"] == "write"
+        and r["window"] == key
+        and r["dma_begin_ns"] <= last_read_end
+        and first_write <= r["stamp"]
+        and any(lo < end and start < hi for lo, hi in r["ranges"])
+        for r in accesses
+    ):
+        return "warning", "A DMA write to the protected range overlapped the exchange.", None
+    if any(
         r["actor"] == "host"
         and r["op"] == "write"
         and r["window"] == key
@@ -170,7 +198,9 @@ def _protocol_check(spec, capture, synced, accesses, origin, window_key):  # noq
     )
 
 
-def kernel_sync_evidence(capture, annotations, accesses, origin, indexed, scopes, window_key, complete):
+def kernel_sync_evidence(
+    capture, annotations, accesses, origin, indexed, scopes, window_key, complete, dma_completions
+):
     records = capture.get("sync_accesses", [])
     capacity = _app_capacity(capture)
     for r in records:
@@ -181,6 +211,7 @@ def kernel_sync_evidence(capture, annotations, accesses, origin, indexed, scopes
         begin, end = r["monotonic_ns"] - origin, r["end_ns"] - origin
         if len([i for i in indexed[key] if i in scopes and scopes[i][0] <= begin <= end <= scopes[i][1]]) != 1:
             raise ValueError(f"synchronization access outside a unique measured PE invocation: {key}")
+    notifications = [event for event in dma_completions if "notify_offset" in event["args"]]
     results = []
     declarations = annotations.get("sync_protocols", [])
     if not isinstance(declarations, list):
@@ -191,7 +222,7 @@ def kernel_sync_evidence(capture, annotations, accesses, origin, indexed, scopes
         if not complete:
             status, detail, edge = "warning", "The data or PE interval capture is incomplete.", None
         elif "sync_accesses" in capture:
-            status, detail, edge = _protocol_check(spec, capture, records, accesses, origin, window_key)
+            status, detail, edge = _protocol_check(spec, capture, records, accesses, origin, window_key, notifications)
         else:
             status, detail, edge = "warning", "Kernel synchronization capture was disabled.", None
         results.append({"name": spec["name"], "status": status, "message": detail, "edge": edge})
@@ -225,7 +256,7 @@ def _dma_notifications(events, records, origin):
     prior, edges = set(), {}
     for i, r in enumerate(records):
         done = candidates.get(r["offset"])
-        if done is None or r["op"] != "read" or r["bytes"] != 4 or r["order"] != "acquire":
+        if done is None or r["op"] != "read" or r["bytes"] != 4 or r["order"] != "acquire" or "observed" not in r:
             continue
         key = (r["offset"], r["task_id"], r["block_idx"], *_identity(r))
         if r["observed"] != done["args"]["notify_value"]:
@@ -242,7 +273,7 @@ def append_kernel_sync(trace, joined):
     if not records or level < 2:
         return
     events, origin = trace["traceEvents"], trace["metadata"]["timeline_origin_ns"]
-    tracks = {lv: _track_map(events, lv) for lv in range(2, level + 1)}
+    tracks = {lv: _track_map(events, lv) for lv in range(2, min(level, 3) + 1)}
     edges = defaultdict(list)
     flow_id = max((e["id"] for e in events if isinstance(e.get("id"), int)), default=0)
     for check in checks:
@@ -260,7 +291,7 @@ def append_kernel_sync(trace, joined):
         repeat = r["op"] == "read" and last.get((core, pe)) == signature
         last[core, pe] = signature
         for lv, tids in tracks.items():
-            if lv == 2 and repeat and not edges[index]:
+            if lv == 2 and repeat and index not in edges:
                 continue
             args = {
                 k: str(v) if isinstance(v, int) and abs(v) >= 2**53 else v
@@ -284,7 +315,7 @@ def append_kernel_sync(trace, joined):
                     flow = {"id": flow_id, "cat": "flow", "name": "DMA notification observed"}
                     events.append({**flow, "ph": "s", "pid": source["pid"], "tid": source["tid"], "ts": source["ts"]})
                     events.append({**endpoint, **flow, "ph": "f", "bp": "e", "ts": (r["end_ns"] - origin) / 1000})
-                for flow in edges[index]:
+                for flow in edges.get(index, ()):
                     # Store and load instruction intervals can overlap on different PEs.
                     stamp = r["monotonic_ns"] if flow["ph"] == "s" else r["end_ns"]
                     events.append({**endpoint, **flow, "ts": (stamp - origin) / 1000})

@@ -30,7 +30,7 @@ Choose a fresh output directory for each run. Omit `--remote` to put both PEs on
 | -------- | --------------- |
 | `memory_accesses.json` | `sync_accesses` contains retired kernel instructions. `remote_bytes` counts data traffic between cores. |
 | `chip_swimlane_records.json` | `calendar_sync` contains synchronization-word operations performed by the calendar, including the role, address, width, target and observed or written value. |
-| `merged_swimlane.json` | Open in Perfetto. L1 shows execution order. L2 shows calendar synchronization, kernel word accesses with repeated polling compressed, and evidence-backed protocol links on the actual producer and consumer PE tracks. L3 shows each captured kernel access. |
+| `merged_swimlane.json` | Open in Perfetto. L1 shows execution order. L2 shows calendar synchronization, kernel word accesses with repeated polling compressed, and evidence-backed protocol links on the actual producer and consumer PE tracks. L3 shows each captured kernel access. Level 4 uses the same PE tracks and samples as level 3. |
 | `wse_memory_report.html` | Open locally to see the protocol verdict and inspect instruction values, offsets, widths and PEs alongside the captured data traffic. |
 
 ## Where the values come from
@@ -53,6 +53,8 @@ The caller can declare which word publishes which data interval. For the example
   }]
 }
 ```
+
+A task-filtered capture or a single dispatch extracted from a multi-Device capture provides partial evidence and yields a warning. DMA notifications that could have supplied the observed value also leave the source ambiguous. A DMA write to the protected range can overlap the exchange anywhere between its recorded engine begin and completion.
 
 The check covers one producer invocation and one consumer invocation, with one lifetime for the protected interval. It requires the all-access mode and measured data operands. If any protected access is grouped as a PTO memory instruction, add `--tile-detail operands`. The checker takes the union of the actual operand byte intervals, including holes and repeated addresses. A logical Tile footprint and an aggregate byte count leave coverage unresolved. A protocol link identifies the unique release that can explain a successful acquire of the declared value in this run.
 

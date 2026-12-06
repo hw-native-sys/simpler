@@ -324,11 +324,54 @@ capture_tasks=(--task 1 --task 9)
 capture_decode "$output/full-qkv-attention-head0"
 ```
 
-An unfiltered `--mode all --sync` run reached the kernel's 60-second archive
-wait timeout after recording about 736 MiB. That partial recording cannot
-establish whole-model traffic. Use task selection to investigate additional
-operators. Durations in the instrumented swimlane include simulator execution,
-host scheduling and instrumentation overhead.
+To measure inter-Core traffic for all 788 tasks, use a fresh output directory
+and omit the task selector. The following records the whole-model Remote
+accesses alongside the PE swimlane. The reference input exercises 12,281
+PE invocations. Sync polling is disabled in this example.
+
+```bash
+run="$output/full-remote"
+python -m simpler_setup.tools.wse.memory_capture --mode remote \
+  --drrun "$DYNAMORIO_ROOT/bin64/drrun" --client build/wse-memory-client/libwse_memory_trace.so \
+  "$run" -- "$VIRTUAL_ENV/bin/python" -m "$module.run" --model "$model" --reference "$reference" \
+  --case primary --level 2 --out "$run"
+python -m simpler_setup.tools.swimlane_converter "$run/chip_swimlane_records.json" \
+  --func-names "$run/name_map_qwen.json" --wse-memory remote -o "$run/merged_swimlane.json"
+python -m simpler_setup.tools.wse.memory_capture --decode summary "$run"
+```
+
+To measure **Local, Remote, GM and synchronization together** across all
+tasks, choose a fresh directory and use the streaming decoder. It validates
+the raw records and produces `memory_summary.json` with traffic by actor and
+path, the PE invocation count and the number of kernel synchronization accesses.
+
+```bash
+run="$output/full-memory-sync"
+python -m simpler_setup.tools.wse.memory_capture --mode all --sync --decode summary \
+  --drrun "$DYNAMORIO_ROOT/bin64/drrun" --client build/wse-memory-client/libwse_memory_trace.so \
+  "$run" -- "$VIRTUAL_ENV/bin/python" -m "$module.run" --model "$model" --reference "$reference" \
+  --case primary --level 2 --out "$run"
+```
+
+Every retired kernel poll produces a record. One full primary decode with
+synchronization enabled wrote 26.4 GB of raw data. Counts and recording size
+depend on polling and host scheduling. The streaming summary bounds decoder
+memory independently of the number of events.
+
+To inspect the exact QKV and Attention activity from that run, project tasks 1
+and 9 into a fresh directory. The projection keeps the original capture ID,
+the whole PE schedule and Host transfers. Its PE traffic and sync events cover
+only those tasks. Pass the original function-name map to the public exporter.
+
+```bash
+view="$output/full-memory-sync-t1-t9"
+python -m simpler_setup.tools.wse.memory_capture --task 1 --task 9 --output-dir "$view" "$run"
+python -m simpler_setup.tools.swimlane_converter "$view/chip_swimlane_records.json" \
+  --func-names "$run/name_map_qwen.json" -o "$view/merged_swimlane.json"
+python -m simpler_setup.tools.wse.memory_report "$view"
+```
+
+Durations and overlap describe the instrumented CPU simulation.
 
 Open `wse_memory_report.html` to replay Host copies and measured Local, Remote and GM
 accesses. Open `merged_swimlane.json` in Perfetto to inspect PE execution and its

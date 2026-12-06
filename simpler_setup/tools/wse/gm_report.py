@@ -14,7 +14,7 @@ from collections import defaultdict
 from html import escape
 from urllib.parse import quote
 
-from . import selected_tasks
+from . import event_tasks
 from .memory_events import KINDS, _footprint, _integer, _span
 
 
@@ -87,14 +87,19 @@ def _domains(devices):
 def summarize(capture, annotations):
     if capture["mode"] != "all" or capture["tile_detail"] == "tile_only":
         raise ValueError("measuring shared global memory requires an all-access capture with executed operands")
-    tasks = selected_tasks(capture)
+    tasks = event_tasks(capture)
     domains = _domains(capture["devices"])
     spans = defaultdict(set)
     traffic = defaultdict(lambda: {"read_bytes": 0, "write_bytes": 0})
+    if not capture["devices"]:
+        raise ValueError("shared GM report requires at least one Device")
+    sync_capture = capture.get("sync_capture", "sync_accesses" in capture["devices"][0])
     for stream in capture["devices"]:
+        if ("sync_accesses" in stream) != sync_capture:
+            raise ValueError("Device streams have different synchronization collection settings")
         if stream.get("complete") is not True or stream["capture_id"] != capture["capture_id"]:
             raise ValueError("incomplete Device stream or mismatched capture ID")
-        if selected_tasks(stream) != tasks:
+        if event_tasks(stream) != tasks or stream.get("selected_tasks") != capture.get("selected_tasks"):
             raise ValueError("Device stream and GM report have different task selections")
         device = stream["device_id"]
         for access in stream["accesses"]:
@@ -104,16 +109,20 @@ def summarize(capture, annotations):
             if target not in domains or device not in domains[target]["mapped_device_ids"]:
                 raise ValueError(f"Device {device} accessed unmapped GM {target}")
             core, pe = access.get("issuer_core_id"), access.get("pe_id")
-            tally = traffic[target, device, core, pe]
-            spans[target, device, core, pe, access["op"]].update(_footprint(access))
+            actor = access["actor"]
+            tally = traffic[target, device, actor, core, pe]
+            spans[target, device, actor, core, pe, access["op"]].update(_footprint(access))
             tally[access["op"] + "_bytes"] += access.get("measured_bytes", access["bytes"])
     _place_objects(domains, annotations)
-    for (domain, device, core, pe), tally in traffic.items():
-        ranges = {op + "_ranges": _range_union(spans[domain, device, core, pe, op]) for op in ("read", "write")}
-        domains[domain]["traffic"].append({"device_id": device, "core_id": core, "pe_id": pe, **tally, **ranges})
+    for (domain, device, actor, core, pe), tally in traffic.items():
+        ranges = {op + "_ranges": _range_union(spans[domain, device, actor, core, pe, op]) for op in ("read", "write")}
+        domains[domain]["traffic"].append(
+            {"device_id": device, "actor": actor, "core_id": core, "pe_id": pe, **tally, **ranges}
+        )
     return {
         "capture_id": capture["capture_id"],
-        **({"selected_tasks": sorted(tasks)} if tasks else {}),
+        "sync_capture": sync_capture,
+        **{k: capture[k] for k in ("selected_tasks", "projected_tasks") if k in capture},
         "domains": [domains[d] for d in sorted(domains)],
     }
 
@@ -132,7 +141,11 @@ def write(summary, directory, destination):
             offset, size = obj["offset"], obj["bytes"]
             objects.append((label, obj["name"], obj["kind"], f"[{offset:#x}, {offset + size:#x})", size))
         for entry in domain["traffic"]:
-            actor = "Host" if entry["core_id"] is None else f"Core {entry['core_id']} / PE {entry['pe_id']}"
+            actor = "Host"
+            if entry["actor"] == "pe":
+                actor = f"Core {entry['core_id']} / PE {entry['pe_id']}"
+            elif entry["actor"] == "dma":
+                actor = f"Core {entry['core_id']} DMA (requested by PE {entry['pe_id']})"
             for op in ("read", "write"):
                 ranges = entry[op + "_ranges"]
                 if ranges:
@@ -148,12 +161,19 @@ def write(summary, directory, destination):
     if "selected_tasks" in summary:
         ids = ", ".join(str(t) for t in summary["selected_tasks"])
         scope = f"<p>Measured PE traffic covers task IDs {ids}. Host transfers cover the run.</p>"
+    if "projected_tasks" in summary:
+        ids = ", ".join(str(t) for t in summary["projected_tasks"])
+        recorded = ", ".join(str(t) for t in summary["selected_tasks"]) if "selected_tasks" in summary else "all tasks"
+        scope = f"<p>Recorded PE scope: {recorded}. Exported PE task IDs: {ids}. Host transfers cover the run.</p>"
     record_url = quote(os.path.relpath(directory / "memory_accesses.json", destination.parent))
     html = (
         '<!doctype html><html lang="en"><meta charset="utf-8"><title>Shared global memory</title>'
         "<style>body{font:16px system-ui;color:#192f31;max-width:1000px;margin:3rem auto;padding:0 1rem}"
         "table{width:100%;border-collapse:collapse}td,th{text-align:left;padding:.6rem;border-bottom:1px solid #ccd8d2}"
         "h2{margin-top:2rem}</style><h1>Shared global memory</h1>"
+        + f"<p>Capture {escape(summary['capture_id'])} · Kernel sync collection "
+        + ("enabled" if summary["sync_capture"] else "disabled")
+        + "</p>"
         + table(
             "Physical capacity",
             ("Domain", "Home Devices", "Mapped by Devices", "Capacity (B)", "Declared range union (B)"),

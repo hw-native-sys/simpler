@@ -16,6 +16,7 @@ from pathlib import Path
 from urllib.parse import quote
 
 from . import gm_report
+from .memory_capture import RUN, SUMMARY
 from .memory_events import correlate_accesses
 
 
@@ -47,9 +48,7 @@ def _select_replay(report, capture, selection):
     accesses = report["accesses"]
     report["replay_selection"] = selection
     report["captured_pe_accesses"] = sum(a["actor"] == "pe" for a in accesses)
-    report["accesses"] = [
-        a for a in accesses if a["actor"] == "host" or (a["actor"] == "pe" and matches(a["task"], a["core"], a["pe"]))
-    ]
+    report["accesses"] = [a for a in accesses if a["actor"] == "host" or matches(a.get("task"), a["core"], a["pe"])]
     sync = report["sync_accesses"]
     visible = [i for i, a in enumerate(sync) if matches(a["task_id"], a["issuer_core_id"], a["pe_id"])]
     report["sync_accesses"] = [sync[i] for i in visible]
@@ -77,6 +76,8 @@ def write_report(directory, annotations=None, output=None, *, task=None, core=No
     destination = Path(output) if output else directory / f"wse_memory_report{suffix}.html"
     sources = [
         *inputs,
+        directory / RUN,
+        directory / SUMMARY,
         directory / "chip_swimlane_records.json",
         directory / "memory_access_records.jsonl",
         *directory.glob("memory_access_records.jsonl.*"),
