@@ -1156,10 +1156,11 @@ void complete_capacity_requests(
 TEST(ThreeRunCapacityEndpointTest, PhysicalEndFoldsMeasuredCapacityBeforeSemanticDelivery) {
     alignas(8) std::array<char, MAILBOX_SIZE> mailbox{};
     Worker worker(3, 1ULL << 20);
-    worker.configure_pipeline_depth(3, 0, 3, 1);
+    worker.configure_pipeline_depth(3, 0, 3);
     worker.add_next_level_worker(0, mailbox.data(), mailbox.size(), -1, 3);
     worker.init();
     Orchestrator &orch = worker.get_orchestrator();
+    orch.update_admissible_depth(1);
     const RunId first = orch.begin_run();
     CallableIdentity callable;
     callable.digest.fill(219);
@@ -1277,11 +1278,12 @@ TEST(ThreeRunCapacityEndpointTest, GroupCapacityWaitsForEveryPhysicalMemberAndCl
         alignas(8) std::array<char, MAILBOX_SIZE> first_mailbox{};
         alignas(8) std::array<char, MAILBOX_SIZE> second_mailbox{};
         Worker worker(3, 1ULL << 20);
-        worker.configure_pipeline_depth(3, 0, 3, 1);
+        worker.configure_pipeline_depth(3, 0, 3);
         worker.add_next_level_worker(0, first_mailbox.data(), first_mailbox.size(), -1, 3);
         worker.add_next_level_worker(1, second_mailbox.data(), second_mailbox.size(), -1, 3);
         worker.init();
         auto &orch = worker.get_orchestrator();
+        orch.update_admissible_depth(1);
         const RunId run = orch.begin_run();
         CallableIdentity callable;
         callable.digest.fill(223);

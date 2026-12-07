@@ -649,12 +649,8 @@ _UINT32_MAX = 2**32 - 1
 # the key existed, so an unconfigured Worker keeps today's capacity and commits no third set —
 # raising a runtime's published maximum must not move this.
 _DEFAULT_PIPELINE_DEPTH_REQUEST = 2
-# Run identities a self-sizing endpoint may ever name, from a 64 KiB budget on
-# the mailbox's run-state entry table. Internal and finite: an identity costs
-# one ~384 B table entry and no device memory, so the directory can be generous
-# while the capacity actually admitted starts at one and grows only as sets are
-# proved. Reaching the directory still backpressures — it is a safety ceiling,
-# not a claim that unbounded requests are accepted.
+# Each identity occupies a mailbox table entry. Its device storage is acquired
+# when a run prepares on the endpoint.
 _AUTOMATIC_IDENTITY_DIRECTORY_SETS = max(
     _DEFAULT_PIPELINE_DEPTH_REQUEST,
     (64 * 1024) // MAILBOX_RUN_ENTRY_STRIDE - MAILBOX_REQUEST_FRAMES,
@@ -10805,26 +10801,15 @@ class Worker:
         # descriptors. Register PROCESS-mode workers via the unified mailbox.
         dw = self._worker
         assert dw is not None
-        # `direct_chip_pipeline_depth` is the native pipeline-slot capability; `_pending_run_depth`
-        # is this Worker's logical admission bound, with 0 deriving it from the first;
-        # `_launch_depth` bounds how many of those runs may have device work launched at once, and
-        # cannot exceed the slot capability because a launched run holds its slot until it ends.
-        # Nor the run-resource grant at any chip endpoint. The fixed request-frame
-        # pool only carries hand-offs and does not limit live runs.
+        # Every direct chip must be able to serve a leased slot. An automatic
+        # Worker uses their common grant for its FIFO and launch window until
+        # the endpoints report the capacity measured during execution.
+        common_grant = min([direct_chip_pipeline_depth, *self._chip_run_resource_set_counts])
         if self._automatic_admission_requested:
-            # The startup grant sizes identities, not proven resources. Only one exploratory
-            # candidate is admissible until terminal reports establish the next capacity.
-            dw.configure_pipeline_depth(
-                direct_chip_pipeline_depth,
-                0,
-                min([direct_chip_pipeline_depth, *self._chip_run_resource_set_counts]),
-                initial_admission_depth=1,
-            )
+            dw.configure_pipeline_depth(common_grant, 0, common_grant)
         else:
             dw.configure_pipeline_depth(
-                direct_chip_pipeline_depth,
-                self._pending_run_depth,
-                min([self._launch_depth, direct_chip_pipeline_depth, *self._chip_run_resource_set_counts]),
+                direct_chip_pipeline_depth, self._pending_run_depth, min(self._launch_depth, common_grant)
             )
 
         # Register chip workers as NEXT_LEVEL (L3). The child pid lets the C++
@@ -15526,13 +15511,10 @@ class Worker:
         startup and uses an onboard a2a3/a5 host_build_graph or
         tensormap_and_ringbuffer backend automatically sizes admission when
         ``pipeline_depth``, ``pending_run_depth``, ``launch_depth`` and
-        ``workspace_budget_bytes`` are all omitted. Cold admission starts at
-        one run: a second submission blocks before its Python graph callback
-        until the first whole run physically retires. Endpoint resource proofs then allow
-        more runs to prepare and enqueue, subject to the conservative fold
-        across participating endpoints. Reclaiming storage can reduce that
-        capacity. The startup identity directory bounds the slots that can be
-        named; it does not reserve their device memory or establish admission.
+        ``workspace_budget_bytes`` are all omitted. The first batch uses the
+        smallest pipeline and run-resource grant across direct chips. Native
+        preparation acquires device storage for each run. As runs retire,
+        endpoint capacity reports adjust the window for subsequent submissions.
 
         Supplying any of those controls selects explicit behavior. The
         negotiated ``pipeline_depth`` bounds native slots; ``pending_run_depth``
@@ -15548,7 +15530,7 @@ class Worker:
         require runtime support and compatible runs for joined launch. Device
         execution remains ordered one whole operator at a time. A run must not
         depend on a later Python graph callback entering while admission is
-        full, including the automatic cold depth of one. Completion and cleanup
+        full. Completion and cleanup
         stay attached to each handle.
         """
         submit_options = {}
@@ -15981,11 +15963,8 @@ class Worker:
         An explicit request outside that scope is refused rather than quietly reduced — the caller
         is told at startup, before any set is committed.
 
-        With no explicit request this asks for the identity directory rather than the old fixed
-        default: the directory is what bounds how many runs can ever be *named*, and the capacity
-        actually admitted starts at one and grows only as the endpoints prove sets they can hold.
-        A named-but-unproven identity costs one table entry and no device memory, which is why the
-        two numbers are allowed to differ by this much.
+        Automatic admission requests the identity directory. The startup grant
+        bounds the first batch. Each run acquires its device resources at prepare.
         """
         if self._automatic_admission_requested:
             return _AUTOMATIC_IDENTITY_DIRECTORY_SETS

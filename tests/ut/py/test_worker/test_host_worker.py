@@ -786,21 +786,17 @@ def test_the_unobserved_completed_backlog_forwards_each_value_from_the_chip_work
 def test_start_hierarchical_passes_each_chip_its_published_resource_grant(monkeypatch, automatic, undersized):
     class FakeParentWorker:
         def __init__(self) -> None:
-            self.initial_admission_depths: list[int] = []
             self.configured_depths: list[int] = []
             self.configured_pending_depths: list[int] = []
             self.configured_launch_depths: list[int] = []
             self.next_level_calls: list[tuple[int, int, int, int]] = []
             self.initialized = False
 
-        def configure_pipeline_depth(
-            self, depth: int, pending_depth: int = 0, launch_depth: int = 1, initial_admission_depth: int = 0
-        ) -> None:
+        def configure_pipeline_depth(self, depth: int, pending_depth: int = 0, launch_depth: int = 1) -> None:
             # Three budgets: the negotiated native pipeline-slot depth, the
             # logical admission cap that defaults to deriving from it, and how
             # many of those runs may have device work launched at once.
             assert not self.initialized
-            self.initial_admission_depths.append(initial_admission_depth)
             self.configured_depths.append(int(depth))
             self.configured_pending_depths.append(int(pending_depth))
             self.configured_launch_depths.append(int(launch_depth))
@@ -829,7 +825,7 @@ def test_start_hierarchical_passes_each_chip_its_published_resource_grant(monkey
     )
     directory = worker_mod._AUTOMATIC_IDENTITY_DIRECTORY_SETS
     depths = (directory, directory) if automatic else ((2, 1) if undersized else (2, 2))
-    grants = (directory, directory) if automatic else (2, 1)
+    grants = (4, 3) if automatic else (2, 1)
     # _init_hierarchical resolves this before creating mailboxes; this fixture
     # enters _start_hierarchical directly after replacing those resources.
     worker._mailbox_granted_sets = worker._requested_chip_pipeline_depth()
@@ -884,12 +880,9 @@ def test_start_hierarchical_passes_each_chip_its_published_resource_grant(monkey
             shm.close()
             shm.unlink()
 
-    assert fake_parent.configured_depths == [min(depths)]
-    assert fake_parent.initial_admission_depths == [1 if automatic else 0]
+    assert fake_parent.configured_depths == [3 if automatic else min(depths)]
     assert fake_parent.configured_pending_depths == [0]
-    # One launched run: the default launch depth, and no more than the grant the narrower child
-    # published could hold anyway.
-    assert fake_parent.configured_launch_depths == [directory if automatic else 1]
+    assert fake_parent.configured_launch_depths == [3 if automatic else 1]
     assert [call[2:] for call in fake_parent.next_level_calls] == list(zip((12001, 12002), grants))
     # Each registration carries the extent of the region this process actually mapped, not the one
     # the grant it publishes would imply: the C++ side checks the second against the first, so a
@@ -917,10 +910,8 @@ def test_start_hierarchical_seeds_the_logger_when_the_process_owns_no_chips(monk
             self.sub_workers: list[int] = []
             self.configured = None
 
-        def configure_pipeline_depth(
-            self, depth: int, pending_depth: int = 0, launch_depth: int = 1, initial_admission_depth: int = 0
-        ) -> None:
-            self.configured = (depth, pending_depth, launch_depth, initial_admission_depth)
+        def configure_pipeline_depth(self, depth: int, pending_depth: int = 0, launch_depth: int = 1) -> None:
+            self.configured = (depth, pending_depth, launch_depth)
 
         def _map_mailbox(self, fd: int, extent: int) -> int:
             shm = next(shm for shm in worker._sub_shms if shm._fd == fd)
@@ -974,7 +965,7 @@ def test_start_hierarchical_seeds_the_logger_when_the_process_owns_no_chips(monk
 
     assert worker._worker is not None
     assert worker._worker.initialized
-    assert worker._worker.configured == (worker_mod._DEFAULT_PIPELINE_DEPTH_REQUEST, 0, 1, 0)
+    assert worker._worker.configured == (worker_mod._DEFAULT_PIPELINE_DEPTH_REQUEST, 0, 1)
     assert worker._worker.sub_workers == [13001]
     assert startup_events[0] == ("log", 60, True)
     assert startup_events[1:] == [("fork",), ("writer",)]

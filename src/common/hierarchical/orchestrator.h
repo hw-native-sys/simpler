@@ -168,18 +168,15 @@ public:
      * (`pending_depth`).
      *
      * The two are separate budgets. `depth` bounds a device resource: the
-     * leases handed to the active run and to the first eligible preparable
-     * successor. `pending_depth` bounds only the count of entries in the
+     * leases handed to the active run and its eligible preparable successors.
+     * `pending_depth` bounds only the count of entries in the
      * admission FIFO, which is host bookkeeping — it is not a byte budget, and
      * it does not bound terminal runs whose `RunState` a caller has not yet
      * released.
      *
-     * `initial_admission_depth` narrows the initial usable prefix without
-     * reducing the identity directory; zero uses all of `depth`. Automatic
-     * admission starts at one until endpoint reports prove further capacity.
-     * `pending_depth == 0` follows that usable prefix. A
-     * positive value below `depth` is legal and simply leaves the successor
-     * role unfillable, because that role needs a second FIFO entry to exist.
+     * Admission uses the negotiated grant until a retiring run reports the
+     * capacity of its endpoints. With `pending_depth == 0` the FIFO follows
+     * the current admission limit. A positive value sets a fixed FIFO bound.
      *
      * `launch_depth` bounds how many runs may have their device work launched
      * at once. One — the default — is the serial behaviour: a successor's work
@@ -189,9 +186,7 @@ public:
      * still executing. It cannot exceed `depth`, since a launched run holds a
      * pipeline lease through its physical execution.
      */
-    void configure_pipeline_depth(
-        uint32_t depth, uint32_t pending_depth = 0, uint32_t launch_depth = 1, uint32_t initial_admission_depth = 0
-    );
+    void configure_pipeline_depth(uint32_t depth, uint32_t pending_depth = 0, uint32_t launch_depth = 1);
 
     /**
      * Narrow or widen what future admissions may take, from what the workers
@@ -399,8 +394,8 @@ private:
     // What each endpoint last reported it can hold, by worker id. Folded by
     // `min` at whole-run retirement: one lease names a slot on every endpoint,
     // so the tightest endpoint is what the context can actually admit. An
-    // endpoint that has never reported is absent and constrains nothing, which
-    // is safe because the depth starts at one and only a fold moves it.
+    // endpoint without a report is absent from the fold. The arena grant
+    // bounds the resulting admission depth.
     std::unordered_map<int32_t, uint32_t> endpoint_capacity_;
     // How many runs may have their device work launched at once. One is the
     // serial behaviour, and at one nothing below authorizes an early launch.

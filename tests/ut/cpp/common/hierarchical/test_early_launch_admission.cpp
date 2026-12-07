@@ -277,24 +277,24 @@ TEST(EarlyLaunchAdmission, LaunchDepthIsBoundedByTheAdmissionDepth) {
 
 }  // namespace
 
-TEST(EarlyLaunchAdmission, AutomaticStartupWaitsForProofThenEnqueuesACompatibleSuccessor) {
+TEST(EarlyLaunchAdmission, GrantedCapacityAdmitsSuccessorsBeforeTheFirstRunRetires) {
     EarlyLaunchHarness h(8, 8);
-    h.orch.configure_pipeline_depth(8, 0, 8, 1);
-    EXPECT_EQ(h.orch.admissible_depth(), 1u);
+    h.orch.configure_pipeline_depth(8, 0, 8);
+    EXPECT_EQ(h.orch.admissible_depth(), 8u);
     const auto first = h.build_closed_run(101);
     h.accept(first);
     auto next = std::async(std::launch::async, [&h] {
         return h.orch.begin_run();
     });
-    EXPECT_EQ(next.wait_for(std::chrono::milliseconds(20)), std::future_status::timeout);
-    h.orch.note_endpoint_capacity(0, 2);
-    EXPECT_EQ(h.orch.admissible_depth(), 1u) << "a sample alone cannot widen a live run";
-    h.complete(first);
     const auto ready = next.wait_for(std::chrono::seconds(2));
     EXPECT_EQ(ready, std::future_status::ready);
     if (ready != std::future_status::ready) h.orch.update_admissible_depth(8);
     const EarlyLaunchHarness::Run second{next.get(), h.submit_one(102)};
     h.orch.close_run_submission(second.id);
+    EXPECT_EQ(h.orch.early_launch_run_id(), second.id);
+    h.orch.note_endpoint_capacity(0, 2);
+    EXPECT_EQ(h.orch.admissible_depth(), 8u) << "capacity reports take effect at retirement";
+    h.complete(first);
     EXPECT_EQ(h.orch.admissible_depth(), 2u);
     const auto third = h.build_closed_run(103);
     h.accept(second);
