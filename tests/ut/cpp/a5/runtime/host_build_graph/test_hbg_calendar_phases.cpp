@@ -2387,6 +2387,159 @@ TEST(CalendarPhases, GraphPrefetchMatchesMaterializedArgumentAddresses) {
     }
 }
 
+void expect_bound_graph_sink_commands(
+    RangeCalendarImage &image, int32_t shell, std::initializer_list<uint32_t> sinks, bool shares_counter
+) {
+    struct Tables {
+        PercounterControl control{};
+        std::array<PercounterCounter, 4> counters{};
+        PercounterGraphInvocation invocation{};
+    } tables;
+    ASSERT_LE(image.completion.tasks.size(), tables.counters.size());
+    tables.invocation.shell_task_id = shell;
+    PercounterLayout layout{};
+    layout.task_count = static_cast<uint32_t>(image.completion.tasks.size());
+    layout.counters_offset = offsetof(Tables, counters);
+    layout.graph_invocations_offset = offsetof(Tables, invocation);
+    layout.graph_invocation_count = 1;
+    std::vector<uint64_t> slots(image.load<CalendarRangeHeader>(0).notify_slots_count);
+    for (size_t i = 0; i < slots.size(); ++i)
+        slots[i] = 0x1000 + i * 32;
+    ASSERT_TRUE(bind_range_calendar(image, 0, layout, &tables, slots));
+    const auto shell_command = a5_soc_sram_add_address(tables.counters[shell].completion_notify_address);
+    ASSERT_NE(shell_command, 0U);
+    for (uint32_t sink : sinks) {
+        bool found = false;
+        for (const auto &patch : image.extras) {
+            if (patch.global_task != sink || patch.shell != shell) continue;
+            found = true;
+            EXPECT_EQ(
+                image.load<CalendarExecutionExtra>(patch.offset).shell_add_cmd, shares_counter ? 0U : shell_command
+            );
+        }
+        EXPECT_TRUE(found) << "Missing bound command for Graph sink " << sink;
+    }
+}
+
+TEST(CalendarPhases, MixFollowersKeepTheirGraphWatermarkAndUseTheCubePhaseGate) {
+    HostGraphTemplate body;
+    BodyTaskShape shape{7, false, false, 1, 3};
+    const int32_t offsets[]{0, 0};
+
+    const GraphInvocationInput invocation{1, 0};
+    const GraphPlanInput graphs{&body, 1, &invocation, 1};
+    const std::vector<std::vector<int32_t>> fanins{{}, {0}, {1}};
+    auto outer = cube_tasks(fanins);
+    outer[1].graph_invocation = 0;
+    outer[2].active_mask = 7;
+    outer[2].is_mix = true;
+    outer[2].subtask_count = 3;
+    for (bool predicate : {false, true}) {
+        shape.may_defer = predicate;
+        ASSERT_EQ(build_graph_template(&shape, 1, offsets, nullptr, 0, 3, &body).status, TemplateStatus::OK);
+        outer[2].has_predicate = predicate;
+        std::vector<CalendarPhase> phases;
+        ASSERT_TRUE(plan_calendar_phases(outer, graphs, &phases));
+        ASSERT_EQ(phases.size(), 3U);
+        std::vector<RangeCalendarInput> inputs;
+        for (auto &phase : phases) {
+            auto plan = std::make_shared<CalendarPlan>();
+            ASSERT_TRUE(build_static_calendar(phase.tasks, 1, {}, plan.get()));
+            inputs.push_back({&phase, std::move(plan), false});
+        }
+        RangeCalendarImage image;
+        ASSERT_TRUE(build_range_calendar(inputs, graphs, outer.size(), 1, &image));
+        using Kind = RangeCalendarImage::WaitKind;
+        const auto header = image.load<CalendarRangeHeader>(0);
+        const auto range = [&](uint32_t index) {
+            return image.load<CalendarRange>(header.range_offset + index * sizeof(CalendarRange));
+        };
+        for (uint32_t worker = 0; worker < 3; ++worker) {
+            SCOPED_TRACE(worker);
+            const auto begin = image.load<uint32_t>(header.worker_index_offset + worker * sizeof(uint32_t));
+            const auto end = image.load<uint32_t>(header.worker_index_offset + (worker + 1) * sizeof(uint32_t));
+            ASSERT_EQ(end - begin, worker == 0 ? 3U : 2U);
+            const auto graph_range = range(begin + (worker == 0 ? 1 : 0));
+            const auto exit_range = range(end - 1);
+            EXPECT_EQ(graph_range.graph_shell_id, 1U);
+            EXPECT_EQ(graph_range.entry_wait_count, worker == 0 ? 2U : 1U);
+            EXPECT_EQ(exit_range.entry_wait_count, (worker == 0 || predicate) ? 1U : 0U);
+            const auto has_wait = [&](uint32_t offset, Kind kind, uint32_t index, uint64_t target) {
+                return std::any_of(image.waits.begin(), image.waits.end(), [&](const auto &wait) {
+                    return wait.offset == offset && wait.kind == kind && wait.index == index && wait.target == target;
+                });
+            };
+            if (worker == 0) EXPECT_TRUE(has_wait(graph_range.entry_wait_offset, Kind::PHASE_END, 0, 0));
+            EXPECT_TRUE(has_wait(
+                graph_range.entry_wait_offset + (worker == 0 ? sizeof(CalendarWait) : 0), Kind::MATERIALIZED, 1, 1
+            ));
+            if (exit_range.entry_wait_count != 0)
+                EXPECT_TRUE(has_wait(exit_range.entry_wait_offset, Kind::PHASE_END, 1, 0));
+        }
+        const auto &shell = image.completion.tasks[1];
+        const auto &sink = image.completion.tasks[outer.size()];
+        EXPECT_EQ(shell.slot, sink.slot);
+        EXPECT_EQ(shell.target, sink.target);
+        EXPECT_EQ(shell.defer_bit, 0U);
+        EXPECT_EQ(sink.defer_bit != 0, shape.may_defer);
+        expect_bound_graph_sink_commands(image, 1, {static_cast<uint32_t>(outer.size())}, true);
+    }
+}
+
+TEST(CalendarPhases, VectorKeepsItsGraphGateWhenCubeStartsWithAnotherTask) {
+    HostGraphTemplate body;
+    const BodyTaskShape shape{1, false, false, 1, 1};
+    const int32_t offsets[]{0, 0};
+    ASSERT_EQ(build_graph_template(&shape, 1, offsets, nullptr, 0, 3, &body).status, TemplateStatus::OK);
+    const GraphInvocationInput invocation{0, 0};
+    const GraphPlanInput graphs{&body, 1, &invocation, 1};
+    const std::vector<std::vector<int32_t>> fanins{{}, {0}, {1}};
+    auto outer = cube_tasks(fanins);
+    outer.front().graph_invocation = 0;
+    outer.back().active_mask = 7;
+    outer.back().is_mix = true;
+    outer.back().subtask_count = 3;
+    std::vector<CalendarPhase> phases;
+    ASSERT_TRUE(plan_calendar_phases(outer, graphs, &phases));
+    std::vector<RangeCalendarInput> inputs;
+    for (auto &phase : phases) {
+        auto plan = std::make_shared<CalendarPlan>();
+        ASSERT_TRUE(build_static_calendar(phase.tasks, 1, {}, plan.get()));
+        inputs.push_back({&phase, std::move(plan), false});
+    }
+    RangeCalendarImage image;
+    ASSERT_TRUE(build_range_calendar(inputs, graphs, outer.size(), 1, &image));
+    const auto direct = std::count_if(image.waits.begin(), image.waits.end(), [](const auto &wait) {
+        return wait.kind == RangeCalendarImage::WaitKind::PHASE_END && wait.index == 0;
+    });
+    EXPECT_EQ(direct, 3);
+}
+
+TEST(CalendarPhases, MultiSinkGraphKeepsAnIndependentShellCounter) {
+    HostGraphTemplate body;
+    const BodyTaskShape shapes[]{{1, false, false, 1, 1}, {2, false, false, 1, 1}};
+    const int32_t offsets[]{0, 0, 0};
+    ASSERT_EQ(build_graph_template(shapes, 2, offsets, nullptr, 0, 3, &body).status, TemplateStatus::OK);
+    const GraphInvocationInput invocation{0, 0};
+    const GraphPlanInput graphs{&body, 1, &invocation, 1};
+    const std::vector<std::vector<int32_t>> fanins(1);
+    auto outer = cube_tasks(fanins);
+    outer.front().graph_invocation = 0;
+    std::vector<CalendarPhase> phases;
+    ASSERT_TRUE(plan_calendar_phases(outer, graphs, &phases));
+    ASSERT_EQ(phases.size(), 1U);
+    auto plan = std::make_shared<CalendarPlan>();
+    ASSERT_TRUE(build_static_calendar(phases.front().tasks, 1, {}, plan.get()));
+    RangeCalendarImage image;
+    ASSERT_TRUE(build_range_calendar({{&phases.front(), plan, false}}, graphs, outer.size(), 1, &image));
+    ASSERT_EQ(image.completion.tasks.size(), 3U);
+    const auto &shell = image.completion.tasks[0];
+    EXPECT_NE(shell.slot, image.completion.tasks[1].slot);
+    EXPECT_NE(shell.slot, image.completion.tasks[2].slot);
+    EXPECT_EQ(shell.target, 2U);
+    expect_bound_graph_sink_commands(image, 0, {1, 2}, false);
+}
+
 TEST(CalendarPhases, SharesGraphRowsAndRelocatesBindingsPerInvocation) {
     constexpr uint32_t count = 17;
     HostGraphTemplate body;

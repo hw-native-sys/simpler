@@ -41,7 +41,7 @@ public:
 
     bool append_phase(
         const CalendarPhase &phase, uint32_t body_base, uint32_t shell, uint64_t sink_credits,
-        const std::vector<bool> &fused_producers
+        const std::vector<bool> &fused_producers, uint32_t single_sink = UINT32_MAX
     ) {
         if (phase.tasks.empty() || phase.task_ids.size() != phase.tasks.size() ||
             phase.fanins.size() != phase.tasks.size() ||
@@ -49,7 +49,9 @@ public:
             return false;
         available_.resize(chains_.size());
         std::iota(available_.begin(), available_.end(), uint32_t{0});
-        if (shell != UINT32_MAX && !append(shell, UINT32_MAX, sink_credits, false, UINT32_MAX)) return false;
+        if (shell != UINT32_MAX && single_sink == UINT32_MAX &&
+            !append(shell, UINT32_MAX, sink_credits, false, UINT32_MAX))
+            return false;
 
         std::vector<uint32_t> slots(phase.tasks.size(), UINT32_MAX);
         std::vector<uint32_t> visited(phase.tasks.size(), UINT32_MAX);
@@ -66,6 +68,16 @@ public:
             const uint32_t global = body_base + phase.task_ids[task];
             if (!append(global, task, credits, deferred, slot)) return false;
             slots[task] = plan_.tasks[global].slot;
+        }
+        if (single_sink != UINT32_MAX) {
+            if (single_sink >= phase.tasks.size() || shell >= plan_.tasks.size() ||
+                plan_.tasks[shell].slot != UINT32_MAX)
+                return false;
+            const auto &counter = plan_.tasks[body_base + phase.task_ids[single_sink]];
+            if (counter.slot == UINT32_MAX) return false;
+            // Deferred registrations belong to the body task and keep their
+            // existing polling owner. The shell only observes the settled count.
+            plan_.tasks[shell] = {counter.slot, counter.target, 0};
         }
         plan_.slot_count = static_cast<uint32_t>(chains_.size());
         return true;

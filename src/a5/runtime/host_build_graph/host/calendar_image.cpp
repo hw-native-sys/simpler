@@ -35,6 +35,21 @@ uint32_t physical_task(uint32_t local, const CalendarPhase &phase, const std::ve
     return phase.invocation < 0 ? phase.task_ids[local] : body_base[phase.invocation] + phase.task_ids[local];
 }
 
+// A Vector lane's first MIX block waits for its Cube leader's release.
+bool first_mix_row_waits_for_cube(
+    const CalendarPhase &phase, const CalendarPlan &plan, uint32_t clusters, uint32_t worker, uint32_t first
+) {
+    if (worker < clusters) return false;
+    const auto &follower = plan.rows[first];
+    const auto join = follower.local_join;
+    if (join == CALENDAR_NO_JOIN || join >= plan.joins.size() || plan.joins[join].leader_lane != 0) return false;
+    const auto cube = (worker - clusters) / 2;
+    if (plan.indices[cube] == plan.indices[cube + 1]) return false;
+    const auto &leader = plan.rows[plan.indices[cube]];
+    const auto &task = phase.tasks[percounter_order_task_id(follower.entry)];
+    return leader.local_join == join && leader.entry == follower.entry && task.is_mix && !task.has_predicate;
+}
+
 uint32_t sole_sink(const CalendarPhase &phase) {
     std::vector<bool> consumed(phase.tasks.size(), false);
     for (const auto &row : phase.fanins)
@@ -206,8 +221,20 @@ bool build_range_calendar(
                 }
             }
         }
+        // A sole exit issues its completion credit only on return or deferred settlement.
+        uint32_t single_sink = UINT32_MAX;
+        if (graph != nullptr) {
+            const auto sink = sole_sink(phase);
+            if (sink != UINT32_MAX && graph->tasks[phase.task_ids[sink]].sink) {
+                const auto &task = phase.tasks[sink];
+                if (task.block_num > 0 && task.subtask_count > 0 &&
+                    uint64_t{static_cast<uint32_t>(task.block_num)} * task.subtask_count == graph->sink_subtask_total)
+                    single_sink = sink;
+            }
+        }
         if (!chains.append_phase(
-                phase, base, static_cast<uint32_t>(shell), graph == nullptr ? 0 : graph->sink_subtask_total, no_counter
+                phase, base, static_cast<uint32_t>(shell), graph == nullptr ? 0 : graph->sink_subtask_total, no_counter,
+                single_sink
             ))
             return false;
 
@@ -390,7 +417,12 @@ bool build_range_calendar(
                 uint32_t limit = begin + 1;
                 while (limit < last && (invocation == nullptr || required(limit) <= need))
                     ++limit;
-                const bool previous_phase = begin == first && p != 0;
+                const bool phase_start = begin == first && p != 0;
+                const bool graph_boundary =
+                    phase_start && (invocation != nullptr || inputs[p - 1].phase->invocation >= 0);
+                const bool previous_phase =
+                    phase_start &&
+                    !(graph_boundary && first_mix_row_waits_for_cube(phase, plan, clusters, worker, first));
                 const uint32_t num_waits = previous_phase + (invocation != nullptr);
                 const uint32_t wait_offset = image.allocate<CalendarWait>(num_waits);
                 if (num_waits != 0 && wait_offset == 0) return false;

@@ -31,10 +31,12 @@ The kernel's output barrier precedes completion publication.
 
 ### Graph boundaries
 
-Graph invocations in an A5 HBG run execute serially. The first range on each
-lane in the phase following a Graph waits for that Graph's shell to reach
-logical completion, even when the submitted DAG has no dependency between the
-two invocations.
+Graph invocations in an A5 HBG run execute serially. The phase after a Graph
+waits for its shell to reach logical completion. At either Graph boundary, a
+Vector lane can use the existing SSBUF release when its first row and the Cube
+leader's first row belong to the same unconditional MIX block and join. The
+Cube leader still waits for the previous phase. Every Graph lane checks its own
+materialization watermark before reading the corresponding bindings.
 
 The Host assigns these serial invocations the same packed output address range.
 The range's capacity is the maximum `Graph::required_heap` in the run. Each
@@ -146,7 +148,10 @@ a task that may defer.
    registration records in GM and can claim any unowned record with a CAS.
 3. The owner alone polls the signals in that record. Once all of them are
    satisfied, it issues one DONE ADD for the producing block and role. If the
-   producer is a Graph sink, the owner also issues its shell credit.
+   producer is a Graph sink with an independent shell counter, the owner also
+   issues its shell credit. A unique sink whose credit target matches the
+   shell's shares its DONE counter with the shell. For both synchronous return
+   and deferred settlement, its DONE ADD also completes the shell.
 4. The remaining successors observe the DONE threshold and can proceed. A
    phase exit services registrations for tasks without a polling successor in
    that phase.
