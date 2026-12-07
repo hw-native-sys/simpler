@@ -16,6 +16,7 @@ import logging
 import re
 import subprocess
 import sys
+import time
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -124,6 +125,27 @@ def _expect_events(log, kind, *actions):
     return tuple(key for _, _, key in observed)
 
 
+def _wait_for_events(read_log, kind, *actions):
+    # The log writer can drain before background training publishes STORE.
+    deadline = time.monotonic() + 5
+    log = read_log()
+    while len(_EVENT.findall(log)) < len(actions) and time.monotonic() < deadline:
+        time.sleep(0.01)
+        log += read_log()
+    keys = _expect_events(log, kind, *actions)
+    if "STORE" in actions:
+        assert keys[actions.index("STORE")] == keys[actions.index("MISS")], log
+    return keys
+
+
+@pytest.fixture
+def expect_events(capfd, drain_host_log):
+    def expect(kind, *actions):
+        return _wait_for_events(lambda: drain_host_log(capfd), kind, *actions)
+
+    return expect
+
+
 @contextmanager
 def _calendar_worker(platform, device_id):
     worker = Worker(level=2, platform=platform, runtime="host_build_graph", device_id=device_id)
@@ -149,7 +171,7 @@ def calendar_worker(st_platform, st_device_ids, caplog):
         yield resources
 
 
-def test_graph_calendar_reuses_plan_across_runs(calendar_worker, st_platform, capfd, drain_host_log):
+def test_graph_calendar_reuses_plan_across_runs(calendar_worker, st_platform, expect_events):
     worker, (out_a, out_b, prefix_out) = calendar_worker
     target = _build_callable(st_platform)
     handle = worker.register(target)
@@ -157,62 +179,64 @@ def test_graph_calendar_reuses_plan_across_runs(calendar_worker, st_platform, ca
     assert handle.digest != alternate.digest
 
     _run(worker, handle, (out_a, prefix_out), _Invocation(mark=1))
-    first, stored = _expect_events(drain_host_log(capfd), "graph_bucket", "MISS", "STORE")
+    first, stored = expect_events("graph_bucket", "MISS", "STORE")
     assert first == stored
 
     _run(worker, handle, (out_b, prefix_out), _Invocation(mark=2))
-    assert _expect_events(drain_host_log(capfd), "graph_bucket", "HIT") == (stored,)
+    assert expect_events("graph_bucket", "HIT") == (stored,)
 
     _run(worker, handle, (out_b, prefix_out), _Invocation(mark=3, bucket=77))
-    other_bucket, stored_bucket = _expect_events(drain_host_log(capfd), "graph_bucket", "MISS", "STORE")
+    other_bucket, stored_bucket = expect_events("graph_bucket", "MISS", "STORE")
     assert other_bucket == stored_bucket != stored
 
     _run(worker, handle, (out_b, prefix_out), _Invocation(mark=3), blocks=4)
-    other_shape, stored_shape = _expect_events(drain_host_log(capfd), "graph_bucket", "MISS", "STORE")
+    other_shape, stored_shape = expect_events("graph_bucket", "MISS", "STORE")
     assert other_shape == stored_shape != stored
 
     _run(worker, handle, (out_a, prefix_out), _Invocation(mark=4), prefix=_Invocation(mark=5, graph=_OTHER_GRAPH))
-    other_graph, hit, stored_graph = _expect_events(drain_host_log(capfd), "graph_bucket", "MISS", "HIT", "STORE")
+    other_graph, hit, stored_graph = expect_events("graph_bucket", "MISS", "HIT", "STORE")
     assert other_graph == stored_graph != stored
     assert hit == stored
 
     _run(worker, handle, (out_b, prefix_out), _Invocation(mark=6), blocks=4)
-    assert _expect_events(drain_host_log(capfd), "graph_bucket", "HIT") == (stored_shape,)
+    assert expect_events("graph_bucket", "HIT") == (stored_shape,)
 
     _run(worker, alternate, (out_a, prefix_out), _Invocation(mark=4))
-    miss, store = _expect_events(drain_host_log(capfd), "graph_bucket", "MISS", "STORE")
+    miss, store = expect_events("graph_bucket", "MISS", "STORE")
     assert miss == store
 
     worker.unregister(handle)
     handle = worker.register(target)
     _run(worker, handle, (out_a, prefix_out), _Invocation(mark=4))
-    assert _expect_events(drain_host_log(capfd), "graph_bucket", "MISS", "STORE") == (stored, stored)
+    assert expect_events("graph_bucket", "MISS", "STORE") == (stored, stored)
 
 
-def test_graph_calendar_keeps_exact_argument_lookup(calendar_worker, st_platform, capfd, drain_host_log):
+def test_graph_calendar_keeps_exact_argument_lookup(calendar_worker, st_platform, expect_events):
     worker, (out_a, out_b, prefix_out) = calendar_worker
     handle = worker.register(_build_callable(st_platform))
 
     _run(worker, handle, (out_a, prefix_out), _Invocation(mark=1, bucket=None))
-    first, stored = _expect_events(drain_host_log(capfd), "graph_args", "MISS", "STORE")
+    first, stored = expect_events("graph_args", "MISS", "STORE")
     assert first == stored
 
     _run(worker, handle, (out_b, prefix_out), _Invocation(mark=2, bucket=None))
-    second, stored_second = _expect_events(drain_host_log(capfd), "graph_args", "MISS", "STORE")
+    second, stored_second = expect_events("graph_args", "MISS", "STORE")
     assert second == stored_second != stored
 
     _run(worker, handle, (out_b, prefix_out), _Invocation(mark=1))
-    _expect_events(drain_host_log(capfd), "graph_bucket", "MISS", "STORE")
+    expect_events("graph_bucket", "MISS", "STORE")
 
     _run(worker, handle, (out_b, prefix_out), _Invocation(mark=1, bucket=None))
-    assert _expect_events(drain_host_log(capfd), "graph_args", "HIT") == (stored,)
+    assert expect_events("graph_args", "HIT") == (stored,)
 
 
-def test_graph_calendar_rejects_structure_change_for_equal_config(calendar_worker, st_platform, capfd, drain_host_log):
+def test_graph_calendar_rejects_structure_change_for_equal_config(
+    calendar_worker, st_platform, capfd, drain_host_log, expect_events
+):
     worker, (out_a, out_b, prefix_out) = calendar_worker
     handle = worker.register(_build_callable(st_platform))
     _run(worker, handle, (out_a, prefix_out), _Invocation(mark=1), blocks=4, shape_blocks=True)
-    _, four = _expect_events(drain_host_log(capfd), "graph_bucket", "MISS", "STORE")
+    _, four = expect_events("graph_bucket", "MISS", "STORE")
 
     for bucket in (0, 77, None):
         prefix = _Invocation(mark=1, graph=_OTHER_GRAPH) if bucket == 77 else None
@@ -231,54 +255,52 @@ def test_graph_calendar_rejects_structure_change_for_equal_config(calendar_worke
         assert not _EVENT.search(log), log
 
     _run(worker, handle, (out_b, prefix_out), _Invocation(mark=1), blocks=8)
-    miss, eight = _expect_events(drain_host_log(capfd), "graph_bucket", "MISS", "STORE")
+    miss, eight = expect_events("graph_bucket", "MISS", "STORE")
     assert miss == eight != four
     _run(worker, handle, (out_b, prefix_out), _Invocation(mark=2), blocks=8)
-    assert _expect_events(drain_host_log(capfd), "graph_bucket", "HIT") == (eight,)
+    assert expect_events("graph_bucket", "HIT") == (eight,)
     _run(worker, handle, (out_a, prefix_out), _Invocation(mark=2), blocks=4, shape_blocks=True)
-    assert _expect_events(drain_host_log(capfd), "graph_bucket", "HIT") == (four,)
+    assert expect_events("graph_bucket", "HIT") == (four,)
 
 
-def test_graph_calendar_reuses_bucket_only_for_equal_heap_observations(
-    calendar_worker, st_platform, capfd, drain_host_log
-):
+def test_graph_calendar_reuses_bucket_only_for_equal_heap_observations(calendar_worker, st_platform, expect_events):
     worker, (out_a, out_b, _) = calendar_worker
     handle = worker.register(_build_callable(st_platform, entry="aicpu_orchestration_entry_heap_layout"))
     args = (worker, handle, (out_a, out_b), _Invocation(mark=1))
 
     _run(*args, tensor_elements=256)
-    miss, original = _expect_events(drain_host_log(capfd), "graph_bucket", "MISS", "STORE")
+    miss, original = expect_events("graph_bucket", "MISS", "STORE")
     assert miss == original
 
     # Swapping which scratch buffer is largest flips the observation flags
     # with the same Callable, Config and bucket.
     _run(*args, tensor_elements=512)
-    miss, swapped = _expect_events(drain_host_log(capfd), "graph_bucket", "MISS", "STORE")
+    miss, swapped = expect_events("graph_bucket", "MISS", "STORE")
     assert miss == swapped != original
 
     _run(*args, tensor_elements=448)
-    assert _expect_events(drain_host_log(capfd), "graph_bucket", "HIT") == (swapped,)
+    assert expect_events("graph_bucket", "HIT") == (swapped,)
     # The larger scratch buffer changes size and shifts the other buffer,
     # while the same task still reuses the prerequisite's heap offset.
     _run(*args, tensor_elements=320)
-    assert _expect_events(drain_host_log(capfd), "graph_bucket", "HIT") == (original,)
+    assert expect_events("graph_bucket", "HIT") == (original,)
 
 
-def test_graph_calendar_samples_one_invocation_per_bucket(calendar_worker, st_platform, capfd, drain_host_log):
+def test_graph_calendar_samples_one_invocation_per_bucket(calendar_worker, st_platform, expect_events):
     worker, (out_a, out_b, prefix_out) = calendar_worker
     handle = worker.register(_build_callable(st_platform))
 
     _run(worker, handle, (out_a, prefix_out), _Invocation(mark=1), prefix=_Invocation(mark=2))
-    reused, miss, stored = _expect_events(drain_host_log(capfd), "graph_bucket", "REUSE", "MISS", "STORE")
+    reused, miss, stored = expect_events("graph_bucket", "REUSE", "MISS", "STORE")
     assert reused == miss == stored
 
     _run(worker, handle, (out_b, prefix_out), _Invocation(mark=3, bucket=42), prefix=_Invocation(mark=4))
-    hit, miss, stored_other = _expect_events(drain_host_log(capfd), "graph_bucket", "HIT", "MISS", "STORE")
+    hit, miss, stored_other = expect_events("graph_bucket", "HIT", "MISS", "STORE")
     assert hit == stored
     assert miss == stored_other != stored
 
 
-def _exercise_retry_after_publish_failure(library, device_id):
+def _exercise_retry_after_publish_failure(library, device_id, stderr_path):
     fault = ctypes.CDLL(library, mode=ctypes.RTLD_GLOBAL)
     fault.arm_calendar_publish_fault.argtypes = []
     fault.arm_calendar_publish_fault.restype = None
@@ -292,7 +314,15 @@ def _exercise_retry_after_publish_failure(library, device_id):
         assert _flush_host_log()
         print(_RETRY_MARKER, file=sys.stderr, flush=True)
 
-        _run(worker, handle, (out_a, prefix_out), _Invocation(mark=2))
+        with Path(stderr_path).open() as retry_log:
+            retry_log.seek(0, 2)
+
+            def read_retry_log():
+                assert _flush_host_log()
+                return retry_log.read()
+
+            _run(worker, handle, (out_a, prefix_out), _Invocation(mark=2))
+            _wait_for_events(read_retry_log, "graph_bucket", "MISS", "STORE")
         _run(worker, handle, (out_b, prefix_out), _Invocation(mark=3))
         assert _flush_host_log()
 
@@ -310,20 +340,24 @@ def test_graph_calendar_retries_after_failed_bind(st_device_ids, tmp_path):
         timeout=60,
     )
     # The interposer must be loaded before the simulator runtime and stay local to this test process.
-    result = subprocess.run(
-        [sys.executable, str(Path(__file__).resolve()), str(library), str(st_device_ids[0])],
-        check=False,
-        capture_output=True,
-        text=True,
-        timeout=120,
-    )
-    assert result.returncode == 0, result.stdout + result.stderr
-    failed, marker, retried = result.stderr.partition(_RETRY_MARKER)
-    assert marker, result.stderr
+    stderr_path = tmp_path / "retry.stderr"
+    with stderr_path.open("w") as stderr:
+        result = subprocess.run(
+            [sys.executable, str(Path(__file__).resolve()), str(library), str(st_device_ids[0]), str(stderr_path)],
+            check=False,
+            stdout=subprocess.PIPE,
+            stderr=stderr,
+            text=True,
+            timeout=120,
+        )
+    log = stderr_path.read_text()
+    assert result.returncode == 0, result.stdout + log
+    failed, marker, retried = log.partition(_RETRY_MARKER)
+    assert marker, log
     assert "publishing this run's image failed" in failed, failed
     (miss,) = _expect_events(failed, "graph_bucket", "MISS")
     assert _expect_events(retried, "graph_bucket", "MISS", "STORE", "HIT") == (miss, miss, miss)
 
 
 if __name__ == "__main__":
-    _exercise_retry_after_publish_failure(sys.argv[1], int(sys.argv[2]))
+    _exercise_retry_after_publish_failure(sys.argv[1], int(sys.argv[2]), sys.argv[3])
