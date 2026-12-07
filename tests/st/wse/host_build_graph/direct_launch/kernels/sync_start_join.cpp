@@ -16,5 +16,6 @@ extern "C" void kernel_entry(int64_t *args) {
         return reinterpret_cast<float *>(tensor.buffer.addr) + tensor.start_offset;
     };
     auto *members = data(args[1]);
-    *data(args[2]) = *data(args[0]) + members[0] + members[1] + members[2] + members[3];
+    const auto row_width = reinterpret_cast<const Tensor *>(args[1])->shapes[0] / 4;
+    *data(args[2]) = *data(args[0]) + members[0] + members[row_width] + members[2 * row_width] + members[3 * row_width];
 }

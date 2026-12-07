@@ -14,7 +14,6 @@
 
 #include <pto/pto-inst.hpp>
 #include <wse/dma.h>
-#include <wse/pipe_sync.h>
 #include "intrinsic.h"
 #include "tensor.h"
 
@@ -40,19 +39,14 @@ float *data(int64_t arg) {
 
 template <int Rows, int Stride>
 void consume(float *src, float *out) {
-    using Shape = pto::Shape<1, 1, 1, Rows, 16>;
-    using Src = pto::GlobalTensor<float, Shape, pto::Stride<Rows * Stride, Rows * Stride, Rows * Stride, Stride, 1>>;
-    using Dst = pto::GlobalTensor<float, Shape, pto::Stride<Rows * 16, Rows * 16, Rows * 16, 16, 1>>;
-    using Tile = pto::Tile<pto::TileType::Vec, float, Rows, 16, pto::BLayout::RowMajor, Rows, 16>;
+    using Src = pto::global_tensor<const float, pto::RowMajor<Rows, 16, Stride>>;
+    using Dst = pto::global_tensor<float, pto::RowMajor<Rows, 16>>;
+    using Tile = pto::Tile<pto::Location::Vec, float, Rows, 16>;
     Src source(src);
     Dst destination(out);
     Tile values;
-    pto::TASSIGN(values, 0);
     pto::TLOAD(values, source);
-    set_flag(PIPE_MTE2, PIPE_MTE3, EVENT_ID0);
-    wait_flag(PIPE_MTE2, PIPE_MTE3, EVENT_ID0);
     pto::TSTORE(destination, values);
-    pipe_sync();
 }
 }  // namespace
 

@@ -15,54 +15,36 @@
 #include <array>
 #include <cstring>
 namespace qwen::gemv {
-constexpr unsigned TILE_COUNT = 8;
-constexpr unsigned L1_BYTES = 2 * (32 * 128 + 128 * 16) * sizeof(BF16);
-constexpr unsigned LEFT_BYTES = 32 * 128 * sizeof(BF16);
-constexpr unsigned RIGHT_BYTES = 128 * 16 * sizeof(BF16);
-constexpr unsigned ACC_SLOT_BYTES = 32 * 16 * sizeof(float);
-constexpr unsigned ACC_BYTES = 2 * ACC_SLOT_BYTES;
-static_assert(PES * TILE_COUNT <= 256 && PES * (L1_BYTES + LEFT_BYTES + RIGHT_BYTES + ACC_BYTES) <= 2 * (1 << 20));
-static_assert(L1_BYTES <= 512 * 1024 && LEFT_BYTES <= 64 * 1024 && RIGHT_BYTES <= 64 * 1024 && ACC_BYTES <= 256 * 1024);
-using Acc = pto::TileAcc<float, 32, 16, 32, 1>;
+using WeightTile = pto::CubeTileM32<__bf16, 32, 128, 32, pto::DYNAMIC>;
+using InputTile = pto::CubeTileN8<__bf16, 128, 1, pto::DYNAMIC, 1>;
+using Acc = pto::CubeAccumulatorM32<float, 32, 1>;
+using InputView = pto::global_tensor<const __bf16, pto::RowMajor<pto::DYNAMIC, pto::DYNAMIC>>;
+using OutputView = pto::global_tensor<float, pto::RowMajor<32, 1>>;
 
-inline void assign_acc(Acc &acc, unsigned slot) { pto::TASSIGN(acc, slot * ACC_SLOT_BYTES); }
+// Paired projections keep two accumulators and use one distinct source for TMATMUL_ACC.
+constexpr unsigned ACC_SLOTS = 3;
+constexpr unsigned TILE_COUNT = 2 + ACC_SLOTS;
+constexpr unsigned TILE_BYTES = WeightTile::StorageBytes + InputTile::StorageBytes + ACC_SLOTS * Acc::StorageBytes;
+static_assert(PES * TILE_COUNT <= 256 && PES * TILE_BYTES <= 2 * (1 << 20));
 
 template <unsigned Outputs>
 inline void update(
     const std::array<const BF16 *, Outputs> &weights, const BF16 *x, unsigned column, unsigned leading, unsigned k,
-    unsigned index, bool fresh, std::array<Acc, Outputs> &acc
+    bool fresh, std::array<Acc, Outputs> &acc
 ) {
-    using namespace pto;
-    using B = bfloat16_t;
-    static_assert(!std::is_same_v<B, _Float16>, "The WSE Qwen kernel requires native BF16 in PTO CPU simulation");
-    using W = Tile<TileType::Mat, B, 32, 128, BLayout::ColMajor, 32, DYNAMIC, SLayout::RowMajor, 512>;
-    using X = Tile<TileType::Mat, B, 128, 16, BLayout::ColMajor, DYNAMIC, 1, SLayout::RowMajor, 512>;
-    using Left = TileLeft<B, 32, 128, 32, DYNAMIC>;
-    using Right = TileRight<B, 128, 16, DYNAMIC, 1>;
-    using WS = Shape<1, 1, 1, 32, DYNAMIC>;
-    using XS = Shape<1, 1, 1, DYNAMIC, 1>;
-    using WStride = Stride<1, 1, 1, DYNAMIC, 1>;
-    using WSrc = GlobalTensor<B, WS, WStride>;
-    using XSrc = GlobalTensor<B, XS, Stride<1, 1, 1, 1, 1>>;
-    XSrc source_x(reinterpret_cast<B *>(const_cast<BF16 *>(x)), XS(k));
-    W wm(k);
-    X xm(k);
-    Left left(k);
-    Right right(k);
-    const unsigned slot = index % 2;
-    TASSIGN(wm, slot * 8192);
-    TASSIGN(xm, 16384 + slot * 4096);
-    TASSIGN(left, 0);
-    TASSIGN(right, 0);
-    TLOAD(xm, source_x);
-    TMOV(right, xm);
+    InputTile input(k);
+    WeightTile weight(k);
+    InputView source_x(reinterpret_cast<const __bf16 *>(x), k, 1, 1);
+    pto::TLOAD(input, source_x);
     for (unsigned output = 0; output < Outputs; ++output) {
-        const auto *w = weights[output] + column;
-        WSrc source_w(reinterpret_cast<B *>(const_cast<BF16 *>(w)), WS(k), WStride(leading));
-        TLOAD(wm, source_w);
-        TMOV(left, wm);
-        if (fresh) TMATMUL(acc[output], left, right);
-        else TMATMUL_ACC(acc[output], acc[output], left, right);
+        InputView source_w(reinterpret_cast<const __bf16 *>(weights[output] + column), 32, k, leading);
+        pto::TLOAD(weight, source_w);
+        if (fresh) {
+            pto::TMATMUL(acc[output], weight, input);
+        } else {
+            auto previous = acc[output];
+            pto::TMATMUL_ACC(acc[output], previous, weight, input);
+        }
     }
 }
 
@@ -73,16 +55,13 @@ struct ProjectionGroup {
     unsigned columns;
     const unsigned *boundaries;
     std::array<Acc, Outputs> acc;
-    unsigned index{};
 
     ProjectionGroup(const std::array<const BF16 *, Outputs> &w, const BF16 *x, unsigned k, const unsigned *cuts) :
         weights(w),
         input(x),
         columns(k),
         boundaries(cuts) {
-        static_assert(Outputs <= ACC_BYTES / ACC_SLOT_BYTES);
-        for (unsigned slot = 0; slot < Outputs; ++slot)
-            assign_acc(acc[slot], slot);
+        static_assert(Outputs == 1 || Outputs == 2);
     }
 
     ProjectionGroup(const BF16 *w, const BF16 *x, unsigned k, const unsigned *cuts) :
@@ -96,14 +75,18 @@ struct ProjectionGroup {
             ++next_boundary;
         for (unsigned first_column = begin; first_column < end;) {
             const unsigned last_column = boundaries ? std::min(end, boundaries[next_boundary]) : end;
-            for (unsigned offset = first_column; offset < last_column; offset += 128, ++index)
+            for (unsigned offset = first_column; offset < last_column; offset += 128)
                 update<Outputs>(
-                    weights, input + offset, offset, columns, std::min(128u, last_column - offset), index,
+                    weights, input + offset, offset, columns, std::min(128u, last_column - offset),
                     offset == first_column, acc
                 );
-            for (unsigned output = 0; output < Outputs; ++output)
+            for (unsigned output = 0; output < Outputs; ++output) {
+                float values[32];
+                OutputView destination(values);
+                pto::TSTORE(destination, acc[output]);
                 for (unsigned n = 0; n < 32; ++n)
-                    sums[output][n] += acc[output].GetElement(n, 0);
+                    sums[output][n] += values[n];
+            }
             if (boundaries && last_column == boundaries[next_boundary]) ++next_boundary;
             first_column = last_column;
         }
@@ -122,13 +105,12 @@ struct ProjectionGroup {
             float sum[32]{};
             if (prepared && begin == prepared_col) std::copy_n(prepared, 32, sum);
             else accumulate(begin, std::min(columns, begin + step), next_boundary, sum);
-            for (unsigned n = 0; n < 32; ++n) {
+            for (unsigned n = 0; n < 32; ++n)
                 prior[n] = round(prior[n] + sum[n]);
-                acc[0].SetElement(n, 0, prior[n]);
-            }
         }
-        pto::GlobalTensor<float, pto::Shape<1, 1, 1, 32, 1>, pto::Stride<32, 32, 32, 1, 1>> dst(result);
-        pto::TSTORE(dst, acc[0]);
+        OutputView rounded(prior), destination(result);
+        pto::TLOAD(acc[0], rounded);
+        pto::TSTORE(destination, acc[0]);
     }
 };
 

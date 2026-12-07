@@ -328,8 +328,10 @@ def checkpoint(root, reference, layout, manifest):
     }
 
 
-def kernel_layout(layout, manifest):
+def kernel_layout(layout, manifest, sources):
     kernels = Path(__file__).parent / "kernels"
+    gemv_hash = digest(kernels / "gemv.h")
+    require(sources.get("gemv.h") == gemv_hash, "Use the gemv.h recorded in this run to audit its Tile allocation")
     fields = [f["name"] for f in layout["scratch"] if not f["name"].endswith("_alignment")]
     require(all(re.fullmatch(r"[a-z_][a-z_0-9]*", f) for f in fields), "Unexpected scratch field")
     metadata_end = "offsetof(Metadata, down_prefixes)"
@@ -351,27 +353,12 @@ def kernel_layout(layout, manifest):
         "sync_bytes": "SYNC_BYTES",
         "pes": "PES",
         "tile_count": "gemv::TILE_COUNT",
-        "Mat": "gemv::L1_BYTES",
-        "Left": "gemv::LEFT_BYTES",
-        "Right": "gemv::RIGHT_BYTES",
-        "Acc": "gemv::ACC_BYTES",
-        "acc_slot_bytes": "gemv::ACC_SLOT_BYTES",
+        "tile_bytes": "gemv::TILE_BYTES",
+        "weight_tile_bytes": "gemv::WeightTile::StorageBytes",
+        "input_tile_bytes": "gemv::InputTile::StorageBytes",
+        "acc_tile_bytes": "gemv::Acc::StorageBytes",
+        "acc_slots": "gemv::ACC_SLOTS",
     }
-    # Compile the addresses used by the case's actual TASSIGN calls for both ping-pong slots.
-    # Unrecognized addressing expressions fail the audit instead of using an estimated offset.
-    assignments = re.findall(r"\bTASSIGN\(\s*(\w+)\s*,\s*([^;)]+)\);", (kernels / "gemv.h").read_text())
-    require(
-        len(assignments) == 5 and {tile for tile, _ in assignments} == {"wm", "xm", "left", "right", "acc"},
-        "Unexpected GEMV Tile assignments",
-    )
-    for tile, expression in assignments:
-        require(re.fullmatch(r"(?:ACC_SLOT_BYTES|slot|[+*0-9\s])+", expression), "Unknown Tile addressing expression")
-        slots = range(2) if tile in ("wm", "xm", "acc") else range(1)
-        for slot in slots:
-            expression_at_slot = re.sub(r"\bslot\b", str(slot), expression)
-            expressions[f"{tile}{slot}"] = expression_at_slot.replace("ACC_SLOT_BYTES", "gemv::ACC_SLOT_BYTES")
-    expressions["w_bytes"] = "sizeof(Scratch::Panel::weights)"
-    expressions["x_bytes"] = "sizeof(Scratch::Panel::input)"
     for name in fields:
         expressions[name + "_offset"] = f"offsetof(Scratch, {name}) + SCRATCH_OFFSET"
         expressions[name + "_bytes"] = f"sizeof(Scratch::{name})"
@@ -396,35 +383,27 @@ def kernel_layout(layout, manifest):
     require(layout["scratch_offset"] == abi["scratch_offset"], "Scratch base differs from kernel")
     require((layout["sync"]["offset"], layout["sync"]["bytes"]) == (0, abi["sync_bytes"]), "Kernel sync ABI")
 
-    def span(address, width, name):
-        return (abi[address], abi[address] + abi[width], name)
-
-    banks = {
-        "Mat": [
-            span("wm0", "w_bytes", "W0"),
-            span("wm1", "w_bytes", "W1"),
-            span("xm0", "x_bytes", "X0"),
-            span("xm1", "x_bytes", "X1"),
-        ],
-        "Left": [span("left0", "Left", "A")],
-        "Right": [span("right0", "Right", "B")],
-        "Acc": [span("acc0", "acc_slot_bytes", "C0"), span("acc1", "acc_slot_bytes", "C1")],
+    # LINX allocates private Tiles by size code. The paired projection keeps both outputs live
+    # alongside the separate source operand required by its accumulating matrix instruction.
+    tiles = {
+        "weight_m32": {"slots": 1, "bytes_per_slot": abi["weight_tile_bytes"]},
+        "input_n8": {"slots": 1, "bytes_per_slot": abi["input_tile_bytes"]},
+        "accumulator_m32": {"slots": abi["acc_slots"], "bytes_per_slot": abi["acc_tile_bytes"]},
     }
-    for bank, spans in banks.items():
-        require(intervals(spans, 0, abi[bank], bank) == abi[bank], f"PTO bank use: {bank}")
-    count = sum(map(len, banks.values()))
-    total = sum(abi[b] for b in banks)
-    require(count == abi["tile_count"], "PTO tile count")
+    count = sum(t["slots"] for t in tiles.values())
+    total = sum(t["slots"] * t["bytes_per_slot"] for t in tiles.values())
+    require((count, total) == (abi["tile_count"], abi["tile_bytes"]), "LINX projection Tile allocation")
     pes = abi["pes"]
+    require(count * pes <= 256 and total * pes <= 2 << 20, "PTO Tile limit per Core")
     return abi, {
-        "banks_per_pe": banks,
+        "tiles_per_pe": tiles,
         "slots_per_pe": count,
         "bytes_per_pe": total,
         "slots_per_core": count * pes,
         "bytes_per_core": total * pes,
         "slot_limit_per_core": 256,
         "byte_limit_per_core": 2 << 20,
-        "gemv_header_sha256": digest(kernels / "gemv.h"),
+        "gemv_header_sha256": gemv_hash,
     }
 
 
@@ -589,7 +568,7 @@ def audit(run, model, reference, spec):
     config = read(spec)
     hw = config["hardware"]
     reserve = config["runtime"]["sram_reserve_bytes_per_core"]
-    abi, tiles = kernel_layout(layout, manifest)
+    abi, tiles = kernel_layout(layout, manifest, read(run / "images.json")["sources"])
     cores = core_placement(layout, abi, hw, reserve)
     prove = checkpoint(model, reference, layout, manifest)
     kv = layout["global_kv"]

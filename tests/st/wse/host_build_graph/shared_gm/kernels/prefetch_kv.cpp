@@ -10,12 +10,11 @@
  */
 #include <pto/pto-inst.hpp>
 #include <wse/dma.h>
-#include <wse/pipe_sync.h>
 #include "tensor.h"
 
 namespace {
 constexpr uint32_t WORDS = 1024;
-using Page = pto::GlobalTensor<int32_t, pto::Shape<1, 1, 1, 1, WORDS>, pto::Stride<WORDS, WORDS, WORDS, WORDS, 1>>;
+using Page = pto::global_tensor<int32_t, pto::RowMajor<1, WORDS>>;
 
 int32_t *data(int64_t arg) {
     const auto &tensor = *reinterpret_cast<const Tensor *>(arg);
@@ -23,14 +22,10 @@ int32_t *data(int64_t arg) {
 }
 
 void copy_page(int32_t *src, int32_t *dst) {
-    pto::Tile<pto::TileType::Vec, int32_t, 1, WORDS> tile;
-    pto::TASSIGN(tile, 0);
+    pto::Tile<pto::Location::Vec, int32_t, 1, WORDS> tile;
     Page source(src), destination(dst);
     pto::TLOAD(tile, source);
-    set_flag(PIPE_MTE2, PIPE_MTE3, EVENT_ID0);
-    wait_flag(PIPE_MTE2, PIPE_MTE3, EVENT_ID0);
     pto::TSTORE(destination, tile);
-    pipe_sync();
 }
 }  // namespace
 

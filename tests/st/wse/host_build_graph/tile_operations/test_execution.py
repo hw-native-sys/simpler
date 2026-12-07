@@ -6,7 +6,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""Observe Block/Thread progress and operation sharing within a Kernel Block."""
+"""Check independent WSE PE execution with native LINX matrix tiles."""
 
 import ctypes
 import json
@@ -93,7 +93,7 @@ def prepare(worker, tensors):
 @pytest.mark.parametrize(
     "cores,blocks", [(40, 1), (40, 5), (40, 39), (40, 40), (40, 159), (0, 160), (40, 161), (0, 323)]
 )
-def test_temporary_operations_keep_independent_blocks(tmp_path, st_platform, cores, blocks):
+def test_linx_matmul_keeps_independent_blocks(tmp_path, st_platform, cores, blocks):
     worker = Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=0)
     try:
         worker.init()

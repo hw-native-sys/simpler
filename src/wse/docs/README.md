@@ -35,9 +35,8 @@ uses `simpler_setup.environment.PROJECT_ROOT` to locate them.
 
 WSE kernel callers explicitly pass `core_type=""`; a homogeneous PE has no
 AIC/AIV compiler-role macro. The common compiler forwards this value unchanged.
-The kernel ELF declares `wsesim` as its simulator family and uses A5 CPU
-instruction semantics. The cache key includes the compiler inputs and the
-headers included by each kernel.
+The kernel ELF declares `wsesim` as its simulator family and uses PTO-ISA's
+LINX CPU instruction set. The cache key includes compiler flags and kernel headers.
 
 ## Device configuration and memory
 
@@ -97,13 +96,13 @@ views. Tests cover predicates, cross-Core access, counter publication and Graph 
 
 ## Operations and diagnostics
 
-The temporary operation backend lives in `platform/sim/operations`, with public
-WSE headers in `platform/include/wse`. It provides per-PE FP32 Tile operations. Kernel synchronization uses ordinary loads, stores and atomics on application sync SRAM.
-
-The current PTO-ISA pin and A5 CPU instruction semantics remain in use for the
-compatible PTO kernels. The temporary WSE operations are not a complete native
-Linx backend. PTO-ISA #418 is an operation-level integration reference, not a
-replacement for WSE scheduling, SRAM ownership or Worker lifetime management.
+Compile SS kernels with `KernelCompiler("wsesim")` and include `<pto/pto-inst.hpp>` for LINX instructions.
+The loader checks the platform marker and the LINX entry before accepting a prebuilt ELF.
+Rebuild older WSE kernel images with the pinned PTO-ISA headers.
+The entry binds LINX's PE index to the physical PE running the calendar row.
+Private Tile arithmetic and memory instructions execute on that thread. Use WSE
+synchronization SRAM for communication between PEs. LINX Core4 collectives and
+SharedTile are outside this backend's supported scope.
 
 With `CallConfig.output_prefix`, WSE emits `calendar.json`, `wse_events.jsonl`
 and `wse_sram.json`. Read `pes[core][pe]` in `calendar.json` to see the ordered
@@ -182,16 +181,6 @@ WSE compiles the A5 PMU, profiling-copy and compiler-info sources into its own
 runtime. Its headers also reference shared argument and mailbox definitions.
 Include dependencies and the runtime source stamp invalidate caches when shared
 inputs change.
-
-WSE predicate scenes reuse four A5 kernel fixtures. The WSE orchestration supplies
-the execution Core for each task.
-A5-only changes deliberately do not select the independent WSE scene job,
-including changes to reused sources. For changes to A5 product sources,
-`packaging-matrix` and `ut` build WSE through their default installation, covering
-compilation and interface coupling. These build checks cannot detect behavior-only
-changes in reused sources or validate WSE use of A5 predicate fixtures.
-Such changes still need targeted WSE scene validation; test-only fixture changes do
-not select those product-build jobs.
 
 The WSE backend exports `requires_aicpu_executor()` with a zero result. A backend
 without this optional query retains the existing mandatory AICPU path.
