@@ -233,7 +233,11 @@ placements. The evaluator replays lane and wait events, including periodic
 DONE probes, fused producer counts, completion and lane retirement. It uses
 the latest ready block and the measured duration from the latest kernel entry
 of each cooperative cohort. The worker caches the placement with the smallest
-estimated end time. For single-phase calendars it also keeps the
+estimated end time, with two exceptions for unified Graph plans: a candidate
+must predict at least a 2% improvement over the cold baseline to replace it,
+and a cold sample containing a stalled row (>= 1 ms occupancy or defer tail)
+caches the cold baseline directly without evaluating candidates. For
+single-phase calendars it also keeps the
 emitted execution rows, wait plan, and peer notification topology. The cache
 key includes the task timing slots and peer notification mode. Each bind
 resolves addresses and counters for the current invocation.

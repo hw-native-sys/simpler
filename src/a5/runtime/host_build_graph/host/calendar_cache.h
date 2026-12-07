@@ -62,8 +62,9 @@ inline CalendarKey make_graph_calendar_signature(const HostGraphTemplate &body, 
         const int32_t begin = body.fanin_offsets[i];
         const int32_t end = body.fanin_offsets[i + 1];
         key.insert(
-            key.end(), {task.active_mask, task.block_num, task.subtask_total, task.sync_start, task.has_predicate,
-                        task.sink, task.may_defer, static_cast<uint64_t>(end - begin)}
+            key.end(),
+            {task.active_mask, task.block_num, task.subtask_total, task.sync_start, task.has_predicate, task.sink,
+             task.may_defer, static_cast<uint64_t>(task.timing_slot), static_cast<uint64_t>(end - begin)}
         );
         for (size_t lane = 0; lane < task.kernel_ids.size(); ++lane)
             if (task.active_mask & (1U << lane)) key.push_back(static_cast<uint64_t>(task.kernel_ids[lane]));

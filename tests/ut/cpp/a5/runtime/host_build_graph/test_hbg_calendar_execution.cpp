@@ -95,6 +95,9 @@ TEST(GraphCalendarCache, BucketKeysDistinguishGraphAndSchedulingShape) {
     changed.tasks[1].subtask_total = 4;
     EXPECT_NE(signature, make_graph_calendar_signature(changed, 4));
     changed = body;
+    changed.tasks[1].timing_slot = 0;
+    EXPECT_NE(signature, make_graph_calendar_signature(changed, 4));
+    changed = body;
     changed.fanin_offsets = {0, 0, 0};
     changed.fanin_indices.clear();
     changed.tasks[0].sink = true;

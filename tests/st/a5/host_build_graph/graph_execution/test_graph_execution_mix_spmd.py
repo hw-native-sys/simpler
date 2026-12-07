@@ -115,9 +115,7 @@ class TestGraphExecutionMixSpmdHostBuildGraphA5(SceneTestCase):
         data = read_perf_data(captures[0])
         assert data["scheduler_model"] == CALENDAR_MODEL
         published_shells = {
-            event["graph_shell_id"]
-            for event in data["aicpu_lifecycle_records"]
-            if "watermark" in event
+            event["graph_shell_id"] for event in data["aicpu_lifecycle_records"] if "watermark" in event
         }
         assert len(published_shells) == 3
         cohorts = defaultdict(list)
