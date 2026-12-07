@@ -60,9 +60,10 @@ inline void percounter_graph_prepare_init(PercounterControl *control) {
         percounter_region<uint8_t>(control, control->graph_invocations_offset),
         static_cast<size_t>(invocation_count) * sizeof(PercounterGraphInvocation)
     );
-    cache_invalidate_range(
-        percounter_region<uint8_t>(control, control->graph_prepare_offset), sizeof(PercounterGraphPrepare)
-    );
+    auto *prepare = percounter_region<PercounterGraphPrepare>(control, control->graph_prepare_offset);
+    cache_invalidate_range(prepare, sizeof(*prepare));
+    __atomic_store_n(&prepare->bindings_published, uint64_t{0}, __ATOMIC_RELEASE);
+    cache_flush_range(&prepare->bindings_published, sizeof(prepare->bindings_published));
     const auto *invocations = percounter_region<PercounterGraphInvocation>(control, control->graph_invocations_offset);
     for (uint64_t k = 0; k < invocation_count; ++k) {
         const auto *tmpl = percounter_region<PercounterGraphTemplate>(control, invocations[k].template_offset);
@@ -229,8 +230,12 @@ inline void percounter_prepare_graphs(Runtime *runtime, PercounterControl *contr
             return;
         }
         if (!percounter_prepare_invocation(control, prepare, rank, view, thread_idx)) return;
-        if (__atomic_add_fetch(&prepare->prepared, uint64_t{1}, __ATOMIC_ACQ_REL) == invocation_count)
+        if (__atomic_add_fetch(&prepare->prepared, uint64_t{1}, __ATOMIC_ACQ_REL) == invocation_count) {
             __atomic_store_n(&prepare->prepared_cycles, get_sys_cnt_aicpu(), __ATOMIC_RELEASE);
+            wmb();
+            __atomic_store_n(&prepare->bindings_published, uint64_t{1}, __ATOMIC_RELEASE);
+            cache_flush_range(&prepare->bindings_published, sizeof(prepare->bindings_published));
+        }
     }
 }
 

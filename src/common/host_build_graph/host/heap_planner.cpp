@@ -466,7 +466,7 @@ bool plan_and_rewrite_host_heap(
 
     // Collect per-task fanins, early-dispatch flags, and owned heap buffers.
     std::vector<HeapBuffer> buffers;
-    // A5 binds each Graph's execution state separately and shares one packed-output region among shells.
+    // A5 binds Graph execution state separately from packed outputs.
     std::map<uint64_t, uint64_t> graph_output_ranges;
     std::vector<std::vector<int32_t>> fanins(static_cast<size_t>(total_tasks));
     std::vector<uint8_t> ed_flags(static_cast<size_t>(total_tasks), 0);
@@ -621,9 +621,42 @@ bool plan_and_rewrite_host_heap(
         return true;
     }
 
+    const HeapBuffer *shared_graph_output = nullptr;
+    if (options.heap_capacity != 0 && planned_peak > options.heap_capacity && graph_output_ranges.size() > 1) {
+        size_t shared_index = buffers.size();
+        for (size_t idx : order) {
+            const auto &buffer = buffers[idx];
+            if (graph_output_ranges.find(buffer.vaddr) != graph_output_ranges.end() &&
+                (shared_index == buffers.size() || buffer.vsize > buffers[shared_index].vsize)) {
+                shared_index = idx;
+            }
+        }
+        always_assert(shared_index < buffers.size());
+        // Keep the virtual ranges for address lookup but place only the largest
+        // pinned output buffer. Every original range maps into that physical span.
+        order.erase(
+            std::remove_if(
+                order.begin(), order.end(),
+                [&](size_t idx) {
+                    return idx != shared_index &&
+                           graph_output_ranges.find(buffers[idx].vaddr) != graph_output_ranges.end();
+                }
+            ),
+            order.end()
+        );
+        if (!pack_pure_dag(buffers, lifetimes, order, PACKED_OUTPUT_ALIGN, options.max_conflict_checks, planned_peak)) {
+            return false;
+        }
+        shared_graph_output = &buffers[shared_index];
+        for (const auto &range : graph_output_ranges) {
+            find_heap_buffer(buffers, range.first)->new_offset = shared_graph_output->new_offset;
+        }
+    }
+
     // Monotonicity guard: never exceed the raw bump allocation.
     bool fell_back_to_raw = false;
     if (planned_peak > raw_heap_bytes) {
+        shared_graph_output = nullptr;
         fell_back_to_raw = true;
         planned_peak = restore_original_offsets(buffers, HEAP_VIRTUAL_BASE);
     }
@@ -669,7 +702,8 @@ bool plan_and_rewrite_host_heap(
                 const auto *output = find_heap_buffer(buffers, base);
                 always_assert(output != nullptr);
                 desc.packed_buffer_base = reinterpret_cast<void *>(HEAP_VIRTUAL_BASE + output->new_offset);
-                desc.packed_buffer_end = static_cast<char *>(desc.packed_buffer_base) + (end - base);
+                const uint64_t bytes = shared_graph_output != nullptr ? shared_graph_output->vsize : end - base;
+                desc.packed_buffer_end = static_cast<char *>(desc.packed_buffer_base) + bytes;
                 continue;
             }
         }

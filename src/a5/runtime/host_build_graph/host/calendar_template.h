@@ -28,6 +28,12 @@ struct RangeCalendarImage;
 
 namespace range_calendar_detail {
 
+inline uint32_t materialized_task_count(uint32_t body_task, uint32_t body_size) {
+    return static_cast<uint32_t>(std::min<uint64_t>(
+        body_size, (uint64_t{body_task} / PERCOUNTER_GRAPH_SLICE_TASKS + 1) * PERCOUNTER_GRAPH_SLICE_TASKS
+    ));
+}
+
 struct RangeCalendarTemplate {
     uint32_t worker_count{0};
     std::vector<uint32_t> indexes;
@@ -44,6 +50,7 @@ struct RangeCalendarTemplate {
     CalendarWaitPlan barrier_waits;
     uint32_t binding_count{0};
     uint32_t rows_offset{0};
+    uint32_t graph_row_gates_offset{0};
 
     bool has_entry(size_t task) const { return !entry_kinds.empty() && entry_kinds[task] != CalendarBarrierKind::None; }
 };

@@ -72,6 +72,7 @@ struct LaneConfig {
     mutable const __gm__ CalendarPeerEndpoint *peer_endpoints{nullptr};
     mutable bool peer_dmb_source_in_use{false};
     uint32_t barrier_count{0};
+    mutable bool graph_bindings_published{false};
     __gm__ volatile uint32_t *lifecycle_notify;
     __gm__ PercounterControl *control;
     bool args_dump_enabled{false};

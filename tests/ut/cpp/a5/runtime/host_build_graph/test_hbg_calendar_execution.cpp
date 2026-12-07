@@ -10,10 +10,35 @@
  */
 
 #include "inner_kernel.h"
+#undef SPIN_WAIT_HINT
 #include "runtime_types.h"
+#include "scheduler/profiling_record.h"
+
+namespace simpler::percounter {
+namespace {
+template <>
+struct ProfileCompilation<> {
+    static constexpr bool enabled = true;
+};
+}  // namespace
+}  // namespace simpler::percounter
+
+#include <functional>
+
+namespace {
+thread_local std::function<void()> calendar_poll_hook;
+void calendar_test_poll() {
+    if (calendar_poll_hook) calendar_poll_hook();
+    else SPIN_WAIT_HINT();
+}
+}  // namespace
+
+#undef SPIN_WAIT_HINT
+#define SPIN_WAIT_HINT() calendar_test_poll()
 
 uint64_t get_aicore_report_epoch();
 #include "lane_loop.h"
+#undef SPIN_WAIT_HINT
 #include "backend/sdma/sdma_submission_guard.h"
 #include "calendar_cache.h"
 #include "calendar_plan.h"
@@ -74,6 +99,40 @@ TEST(GraphCalendarCache, BucketKeysDistinguishGraphAndSchedulingShape) {
     changed.fanin_indices.clear();
     changed.tasks[0].sink = true;
     EXPECT_NE(signature, make_graph_calendar_signature(changed, 4));
+}
+
+TEST(GraphCalendarCache, ArgumentKeysIgnoreBindingAddressesAndUnusedTensorDimensions) {
+    TaskPayload args{};
+    simpler::hbg::Tensor tensors[2]{};
+    uint64_t scalar = 7;
+    args.bind_regions(tensors, &scalar, nullptr);
+    args.scalar_count = 1;
+    args.tensor_count = 2;
+    for (auto &tensor : tensors) {
+        tensor.buffer = {0x1000, 1024};
+        tensor.ndims = 1;
+        tensor.shapes[0] = 16;
+        tensor.strides[0] = 1;
+    }
+    tensors[1].start_offset = 16;
+    const CalendarKey signature{4, 1};
+    const auto key = make_argument_graph_calendar_key(5, signature, args);
+
+    for (auto &tensor : tensors) {
+        tensor.buffer.addr = 0x2000;
+        tensor.start_offset += 32;
+        tensor.shapes[1] = 42;
+        tensor.strides[1] = 42;
+    }
+    EXPECT_EQ(key, make_argument_graph_calendar_key(5, signature, args));
+    EXPECT_NE(key, make_argument_graph_calendar_key(6, signature, args));
+    EXPECT_NE(key, make_argument_graph_calendar_key(5, {4, 2}, args));
+
+    ++scalar;
+    EXPECT_NE(key, make_argument_graph_calendar_key(5, signature, args));
+    --scalar;
+    tensors[1].buffer.addr = 0x3000;
+    EXPECT_NE(key, make_argument_graph_calendar_key(5, signature, args));
 }
 
 TEST(GraphCalendarCache, InterruptedTrainingReleasesItsOwnKeyForRetry) {
@@ -179,6 +238,161 @@ struct CalendarDeferTest : testing::Test {
         ASSERT_TRUE(deferred);
     }
 };
+
+struct CalendarGraphRowTest : CalendarDeferTest {
+    struct GraphState {
+        PercounterControl control{};
+        PercounterGraphPrepare prepare{};
+        PercounterGraphInvocation invocations[2]{};
+    } state;
+    struct Program {
+        CalendarRangeHeader header{};
+        CalendarExecutionRow row{};
+        CalendarGraphRowGate gates[2]{};
+        CalendarDispatch dispatch{};
+        CalendarExecutionExtra extra{};
+    } program;
+    CalendarRange range{};
+    PercounterSsbufRegion cluster{};
+    DispatchPayload arguments{};
+    SchedulerDispatchPredicate predicate{};
+    int64_t calls{0};
+
+    CalendarGraphRowTest() {
+        state.control.graph_prepare_offset = offsetof(GraphState, prepare);
+        state.control.graph_invocations_offset = offsetof(GraphState, invocations);
+        state.control.graph_invocation_count = 2;
+        state.invocations[0].calendar_ready = 2;
+        state.invocations[1].shell_task_id = 3;
+        producer.control = &state.control;
+        producer.bind_ssbuf(&cluster);
+        program.header.graph_row_gates_offset = offsetof(Program, gates);
+        program.header.graph_row_gates_count = 2;
+        program.gates[1] = {1, 2};
+        program.row.dispatch_and_barriers = CALENDAR_EXEC_GRAPH_BODY;
+        program.row.block_count = 1;
+        program.extra.shell_task_id = 3;
+        range.rows_offset = offsetof(Program, row);
+        range.row_count = 1;
+        range.binding_offset = offsetof(Program, dispatch);
+        range.graph_row_gate_index = 1;
+        range.graph_shell_id = UINT32_MAX;
+    }
+
+    void materialize() {
+        const PercounterKernelFunc kernel = [](int64_t *args) {
+            ++*reinterpret_cast<int64_t *>(args[0]);
+        };
+        arguments.args[0] = reinterpret_cast<int64_t>(&calls);
+        program.dispatch.kernel_entry = reinterpret_cast<uint64_t>(kernel);
+        program.dispatch.args_address = reinterpret_cast<uint64_t>(&arguments);
+        program.dispatch.done_add_cmd = percounter_soc_sram_add_address(reinterpret_cast<uint64_t>(&done));
+        program.dispatch.extra_offset = offsetof(Program, extra) - offsetof(Program, dispatch);
+        program.extra.predicate_address = reinterpret_cast<uint64_t>(&predicate);
+    }
+
+    bool execute() {
+        return percounter_calendar_execute_range<true, true>(
+            producer, reinterpret_cast<const uint8_t *>(&program), sizeof(program), range, 0, 5, 0
+        );
+    }
+
+    void TearDown() override { calendar_poll_hook = {}; }
+};
+
+TEST_F(CalendarGraphRowTest, WaitsForTheSliceBeforeResolvingDispatchAndPredicate) {
+    program.row.flags |= CALENDAR_EXEC_PREDICATE;
+    std::array<PercounterTaskEvent, 16> events{};
+    producer.task_events = events.data();
+    producer.task_event_capacity = events.size();
+    unsigned polls = 0;
+    // Each callback runs after a failed readiness check. Release the required
+    // prefix only after the lane also observes the insufficient watermark.
+    calendar_poll_hook = [&] {
+        EXPECT_EQ(calls, 0);
+        EXPECT_EQ(done, 0U);
+        if (++polls == 1) {
+            __atomic_store_n(&state.invocations[1].calendar_ready, uint64_t{1}, __ATOMIC_RELEASE);
+        } else {
+            materialize();
+            __atomic_store_n(&state.invocations[1].calendar_ready, uint64_t{2}, __ATOMIC_RELEASE);
+        }
+    };
+    ASSERT_TRUE(execute()) << state.control.lane_error;
+    EXPECT_EQ(polls, 2U);
+    EXPECT_EQ(calls, 1);
+    EXPECT_EQ(done, 1U);
+    EXPECT_FALSE(producer.graph_bindings_published);
+    const auto end = events.begin() + producer.task_event_count;
+    const auto observed = std::find_if(events.begin(), end, [](const auto &event) {
+        return event.kind == PercounterTaskEventKind::GraphReadyObserved;
+    });
+    ASSERT_NE(observed, end);
+    EXPECT_EQ(observed->entry, (uint64_t{3} << 32) | 5);
+    EXPECT_EQ(observed->detail, 2U);
+}
+
+TEST_F(CalendarGraphRowTest, AllBindingsPublishedBypassesTheSliceTable) {
+    materialize();
+    program.header.graph_row_gates_offset = 0;
+    program.header.graph_row_gates_count = 0;
+    state.prepare.bindings_published = 1;
+    EXPECT_TRUE(execute()) << state.control.lane_error;
+    EXPECT_TRUE(producer.graph_bindings_published);
+    EXPECT_EQ(calls, 1);
+    // Subsequent rows on the lane use the latched observation.
+    state.prepare.bindings_published = 0;
+    EXPECT_TRUE(execute()) << state.control.lane_error;
+    EXPECT_EQ(calls, 2);
+    EXPECT_EQ(done, 2U);
+}
+
+TEST_F(CalendarGraphRowTest, GlobalPublicationAlsoReleasesAnAlreadyWaitingRow) {
+    unsigned polls = 0;
+    calendar_poll_hook = [&] {
+        ++polls;
+        materialize();
+        __atomic_store_n(&state.prepare.bindings_published, uint64_t{1}, __ATOMIC_RELEASE);
+    };
+    ASSERT_TRUE(execute()) << state.control.lane_error;
+    EXPECT_EQ(polls, 1U);
+    EXPECT_TRUE(producer.graph_bindings_published);
+    EXPECT_EQ(calls, 1);
+    EXPECT_EQ(done, 1U);
+}
+
+TEST_F(CalendarGraphRowTest, SingleSinkPublishesCompletionInsideKernelReturn) {
+    materialize();
+    state.prepare.bindings_published = 1;
+    program.row.flags |= CALENDAR_EXEC_SINK;
+    PercounterProfileBuffer buffer{};
+    PercounterScalarTrace trace{};
+    std::array<uint64_t, 256> records{};
+    trace.records = records.data();
+    trace.buffer = &buffer;
+    trace.window_start = percounter_scalar_clock();
+    producer.scalar = &trace;
+    ASSERT_TRUE(execute()) << state.control.lane_error;
+    EXPECT_EQ(calls, 1);
+    EXPECT_EQ(done, 1U);
+    EXPECT_EQ(shell_done, 0U);
+
+    // Scope records are emitted at scope exit. Completion must occur before
+    // the enclosing Run scope, so the lane publishes before bookkeeping.
+    std::vector<ProfilePhase> phases;
+    uint32_t cursor = 0;
+    while (cursor < trace.storage_words) {
+        SchedulerScalarRecord record{};
+        ASSERT_TRUE(
+            percounter_decode_scalar_storage(records.data(), trace.storage_words, cursor, trace.window_start, record)
+        );
+        phases.push_back(static_cast<ProfilePhase>(record.kind & 0xffffU));
+    }
+    const auto complete = std::find(phases.begin(), phases.end(), ProfilePhase::Complete);
+    const auto run = std::find(phases.begin(), phases.end(), ProfilePhase::Run);
+    ASSERT_NE(run, phases.end());
+    EXPECT_LT(complete, run);
+}
 
 TEST(CalendarLifecycle, EarlyAndLateWorkersAcknowledgeOnlyTheirOwnRejectedExitAcrossWrap) {
     PercounterControl control{};
@@ -1116,7 +1330,11 @@ TEST(PercounterCalendar, SeparatesCoreOccupancyFromDeferredTail) {
     EXPECT_EQ(deferred->occupancy_cycles, 8U);
     EXPECT_EQ(deferred->defer_tail_cycles, 11U);
     EXPECT_FALSE(calendar_sample_cost({100, 104, 108, 0}, 0).has_value());
-    EXPECT_FALSE(calendar_sample_cost({100, 104, 108, 105}, 0).has_value());
+    const auto skewed = calendar_sample_cost({100, 104, 108, 105}, 0);
+    ASSERT_TRUE(skewed.has_value());
+    EXPECT_EQ(skewed->occupancy_cycles, 8U);
+    EXPECT_EQ(skewed->defer_tail_cycles, 0U);
+    EXPECT_FALSE(calendar_sample_cost({100, 104, 99, 105}, 0).has_value());
 }
 
 TEST(PercounterCalendar, SyncMixReservesDistinctClustersAndWaitsForWholePredecessor) {

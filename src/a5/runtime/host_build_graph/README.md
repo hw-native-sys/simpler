@@ -2,8 +2,8 @@
 
 The Host places each kernel block and role on an AICore and uploads a calendar
 for each physical lane. A lane executes its rows in order. Ordinary tasks and
-Graph invocations can appear in the same submission. The Host partitions the
-outer DAG by dependency and uses a separate range for each Graph body.
+Graph invocations can appear in the same submission. The Host expands Graph
+bodies into the outer DAG and schedules the resulting tasks in one phase.
 
 ## Image and execution
 
@@ -14,12 +14,12 @@ outer DAG by dependency and uses a separate range for each Graph body.
 | SoC SRAM | Run-wide START and EXIT, logical DONE counts, defer indicators, and range tail arrivals. |
 | SPR | Each core acknowledges quiescence through its own COND nonce. |
 
-Several invocations can share the placement of a Graph body. Each invocation
-has its own argument bindings and completion targets. A lane waits for the
-required prefix of bindings before reading a body range. At a range end, it
-checks the exit dependencies assigned by the Host before publishing its tail
-arrival. A Graph shell receives completion credits from its body's sinks and
-publishes completion only when all those credits have arrived.
+Each Graph invocation has its own argument bindings and completion targets.
+Before reading a Graph row's dispatch, a lane waits for its materialized
+binding prefix or observes that all bindings have been published. At a range
+end, the designated lane settles outstanding work assigned by the Host.
+A Graph shell aliases a sole sink's completion target when eligible. For
+multiple sinks, each sink contributes to a separate shell completion target.
 
 Within a range, a lane checks the dependencies attached to its row and calls the
 bound kernel with the block index and block count in its invocation context.
@@ -31,13 +31,17 @@ The kernel's output barrier precedes completion publication.
 
 ### Graph boundaries
 
-Graph invocations in an A5 HBG run execute serially. The first range on each
-lane in the phase following a Graph waits for that Graph's shell to reach
-logical completion, even when the submitted DAG has no dependency between the
-two invocations.
+Graph entry tasks inherit the shell's incoming dependencies. A consumer of a
+Graph shell depends on all of the Graph's sink tasks. Invocations that reuse a
+packed output address also depend on all sinks of the previous invocation
+using that address, including deferred work. Independent tasks can proceed
+according to their DAG edges and lane availability.
 
-The Host assigns these serial invocations the same packed output address range.
-The range's capacity is the maximum `Graph::required_heap` in the run. Each
+When physical heap capacity permits, the Host assigns non-empty Graph
+invocations disjoint packed output ranges so independent Graphs need neither
+artificial serialization nor cross-Graph cache invalidation. When capacity is
+tight, the Host coalesces them onto one shared packed output range of capacity
+`max(Graph::required_heap)`. Each
 shell carries that range and its own execution storage address. AICPU can prepare
 later bindings while kernels in an earlier Graph are using the packed outputs.
 Tensors passed through a Graph boundary retain their caller's storage.
@@ -47,7 +51,7 @@ within that invocation. A deferred wait must never depend on a later Graph
 invocation making progress. Express dependencies between Graph invocations as
 explicit DAG edges.
 If an independent ordinary task produces the signal on the same device, make it
-a predecessor of the Graph so the Host schedules it in an earlier range.
+a predecessor of the Graph so its completion gates the Graph entry tasks.
 If that task must first observe the defer registration inside the Graph, put it
 inside the same Graph so both operations can execute before the shell completes.
 Place a task that publishes a deferred condition before any same-lane task that
@@ -56,10 +60,10 @@ waits for that condition and express the constraint in the submitted ordering.
 ### Peer DMB return hints
 
 On A5 onboard, the planner can attach DMB return hints to existing waits in
-a single ordinary top-level phase. Selection uses the DAG, placement and
+a single phase, including a phase with Graph body tasks. Selection uses the DAG, placement and
 available AIV senders. A hint does not change the counted dependencies, MIX
-rendezvous or `sync_start` resource rules. Graph and predicated execution use
-the ordinary calendar wait.
+rendezvous or `sync_start` resource rules. Predicated execution uses the
+ordinary calendar wait.
 
 After the kernel's output fence, the producer publishes either a SoC SRAM DONE
 credit or its actual defer registration. Selected AIV rows then write a token
@@ -203,8 +207,8 @@ Within a cluster, eligible consumer blocks can share an input-ready observation
 through SSBUF. The lane assigned to service a deferred producer continues to
 poll it directly.
 
-A single ordinary phase without Graph invocations can fuse the DONE counts of
-independent producers that have one common remaining consumer. Each producer
+A single phase can fuse the DONE counts of independent producers that have
+one common remaining consumer. Graph sinks keep their own completion counts. Each producer
 keeps its own defer bit and a lane that can service its registrations. The
 consumer waits for the combined count. Wide groups use a bounded,
 cluster-dependent interval between unsuccessful reads to reduce contention
@@ -229,12 +233,16 @@ placements. The evaluator replays lane and wait events, including periodic
 DONE probes, fused producer counts, completion and lane retirement. It uses
 the latest ready block and the measured duration from the latest kernel entry
 of each cooperative cohort. The worker caches the placement with the smallest
-estimated end time. For an ordinary single-phase submission it also keeps the
+estimated end time. For single-phase calendars it also keeps the
 emitted execution rows, wait plan, and peer notification topology. The cache
 key includes the task timing slots and peer notification mode. Each bind
 resolves addresses and counters for the current invocation.
 
-A repeated Graph in the same submission samples its last matching invocation.
+A unified plan samples ordinary tasks and all Graph body tasks together. Its
+cache key includes the outer signature, each invocation's key, effective cache
+observation flags and the lowered dependencies. Graph-only plans take their
+argument identity from the invocation keys, so explicit buckets can share a
+plan across argument values.
 
 A Graph submission can supply `GraphSubmitOptions::calendar_hash` to share an
 online PGO plan across argument values. The Worker scopes each bucket to a
@@ -252,7 +260,7 @@ reports the first structural difference against the previously recorded body.
 The check applies to both explicit buckets and the exact argument path.
 
 Calendar cache diagnostics label each `MISS`, `REUSE`, `HIT` and `STORE`
-as `kind=graph_bucket`, `kind=graph_args` or `kind=outer`. The `key` field
+as `kind=unified_graph`, `kind=outer`, `kind=graph_bucket` or `kind=graph_args`. The `key` field
 identifies the lookup key in logs. A successful `STORE` records one trained
 plan, and `REUSE` denotes an in-flight initial plan.
 

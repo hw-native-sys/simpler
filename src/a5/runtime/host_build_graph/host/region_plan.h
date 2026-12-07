@@ -99,11 +99,14 @@ struct HostGraphTemplate {
     uint64_t executable_blocks{0};
     uint64_t mix_task_count{0};
     uint64_t defer_rows{0};
+    uint64_t required_heap{0};
 };
 
 struct GraphInvocationInput {
     int64_t shell_task_id;
     uint32_t template_index;
+    uint64_t packed_buffer_base{0};
+    uint64_t required_heap{0};
 };
 
 struct GraphPlanInput {
@@ -273,6 +276,7 @@ struct TaskInput {
     int32_t timing_slot{TASK_TIMING_SLOT_NONE};
     bool barrier_resources_available{false};
     bool may_defer{false};
+    bool graph_sink{false};
 };
 
 // Fold only top-level joins with no payload, predicate or sync-start.

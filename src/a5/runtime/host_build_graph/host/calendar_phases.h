@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -36,6 +37,11 @@ struct CalendarPhase {
     // Each TaskInput points into its row. Moving the phase transfers ownership
     // without relocating these buffers.
     std::vector<std::vector<int32_t>> fanins;
+    bool unified_graph{false};
+    std::vector<int32_t> task_invocations;
+    std::vector<int32_t> task_shells;
+    std::vector<uint8_t> task_is_sink;
+    std::vector<uint32_t> graph_sole_sinks;
 };
 
 namespace calendar_phase_detail {
@@ -201,6 +207,105 @@ inline bool plan_calendar_phases(
     }
     append_ordinary_phase(outer, std::move(tail), local_ids, phases);
     *out = std::move(phases);
+    return true;
+}
+
+inline bool
+plan_unified_calendar_phase(const std::vector<TaskInput> &outer, const GraphPlanInput &graph, CalendarPhase *out) {
+    using namespace calendar_phase_detail;
+    if (out == nullptr || !valid_outer(outer, graph)) return false;
+
+    CalendarPhase phase;
+    phase.unified_graph = true;
+    phase.graph_sole_sinks.resize(graph.invocation_count, UINT32_MAX);
+    std::vector<int32_t> outer_local_ids(outer.size(), -1);
+    std::vector<std::vector<int32_t>> graph_sinks(graph.invocation_count);
+    std::unordered_map<uint64_t, int32_t> last_heap_graph_by_base;
+    const auto normalize = [](std::vector<int32_t> &row) {
+        std::sort(row.begin(), row.end());
+        row.erase(std::unique(row.begin(), row.end()), row.end());
+    };
+    for (uint32_t id = 0; id < outer.size(); ++id) {
+        const auto &task = outer[id];
+        if (task.inline_completed) continue;
+
+        std::vector<int32_t> incoming;
+        for (int32_t edge = 0; edge < task.fanin_count; ++edge) {
+            const int32_t pred = task.fanin_ids[edge];
+            const int32_t graph_pred = outer[pred].graph_invocation;
+            if (graph_pred >= 0) {
+                const auto &sinks = graph_sinks[graph_pred];
+                incoming.insert(incoming.end(), sinks.begin(), sinks.end());
+            } else if (outer_local_ids[pred] >= 0) {
+                incoming.push_back(outer_local_ids[pred]);
+            }
+        }
+
+        const int32_t rank = task.graph_invocation;
+        const auto base = static_cast<int32_t>(phase.tasks.size());
+        if (rank < 0) {
+            if (base == INT32_MAX) return false;
+            normalize(incoming);
+            outer_local_ids[id] = base;
+            phase.task_ids.push_back(id);
+            phase.tasks.push_back(task);
+            phase.fanins.push_back(std::move(incoming));
+            phase.task_invocations.push_back(-1);
+            phase.task_shells.push_back(-1);
+            phase.task_is_sink.push_back(0);
+            continue;
+        }
+
+        const auto &invocation = graph.invocations[rank];
+        const auto &body = graph.templates[invocation.template_index];
+        std::vector<CalendarPhase> body_phases;
+        if (body.tasks.size() > static_cast<size_t>(INT32_MAX - base) || !build_graph_phase(body, rank, body_phases))
+            return false;
+        auto &lowered = body_phases.front();
+
+        // A shared heap can be overwritten only after all previous sink work settles.
+        if (invocation.packed_buffer_base != 0 && invocation.required_heap != 0) {
+            auto [previous, inserted] = last_heap_graph_by_base.try_emplace(invocation.packed_buffer_base, rank);
+            if (!inserted) {
+                const auto &sinks = graph_sinks[previous->second];
+                incoming.insert(incoming.end(), sinks.begin(), sinks.end());
+                previous->second = rank;
+            }
+        }
+        normalize(incoming);
+        std::vector<bool> consumed(lowered.tasks.size(), false);
+        for (int32_t pred : body.fanin_indices)
+            consumed[pred] = true;
+
+        auto &sinks = graph_sinks[rank];
+        for (size_t local = 0; local < lowered.tasks.size(); ++local) {
+            auto &fanins = lowered.fanins[local];
+            if (fanins.empty()) {
+                fanins = incoming;
+            } else {
+                for (int32_t &pred : fanins)
+                    pred += base;
+                normalize(fanins);
+            }
+            const bool sink = !consumed[local];
+            if (sink != body.tasks[local].sink) return false;
+            if (sink) sinks.push_back(base + static_cast<int32_t>(local));
+            lowered.tasks[local].graph_sink = sink;
+            phase.task_is_sink.push_back(sink);
+        }
+        if (sinks.size() == 1 && body.tasks[sinks.front() - base].subtask_total == body.sink_subtask_total)
+            phase.graph_sole_sinks[rank] = sinks.front();
+
+        phase.task_ids.insert(phase.task_ids.end(), lowered.task_ids.begin(), lowered.task_ids.end());
+        phase.tasks.insert(phase.tasks.end(), lowered.tasks.begin(), lowered.tasks.end());
+        for (auto &fanins : lowered.fanins)
+            phase.fanins.push_back(std::move(fanins));
+        phase.task_invocations.insert(phase.task_invocations.end(), lowered.tasks.size(), rank);
+        phase.task_shells.insert(phase.task_shells.end(), lowered.tasks.size(), static_cast<int32_t>(id));
+    }
+
+    bind_fanins(phase);
+    *out = std::move(phase);
     return true;
 }
 

@@ -1183,6 +1183,52 @@ __attribute__((noinline, cold)) __aicore__ CalendarDispatchDecision percounter_d
     return skip_kernel ? CalendarDispatchDecision::Skip : CalendarDispatchDecision::Run;
 }
 
+__attribute__((noinline, cold)) inline __aicore__ bool percounter_calendar_wait_graph_row(
+    const LaneConfig &cfg, const __gm__ uint8_t *image, uint64_t bytes, uint64_t gate_index, uint32_t range_index
+) {
+    auto *prepare = scheduler_state_at<PercounterGraphPrepare>(cfg.control, cfg.control->graph_prepare_offset);
+    if (percounter_gm_read(prepare->bindings_published) != 0) {
+        percounter_memory_barrier();
+        cfg.graph_bindings_published = true;
+        return true;
+    }
+
+    const auto *header = reinterpret_cast<const __gm__ CalendarRangeHeader *>(image);
+    const uint32_t gate_count = header->graph_row_gates_count;
+    const auto *gates =
+        percounter_calendar_table<CalendarGraphRowGate>(image, bytes, header->graph_row_gates_offset, gate_count);
+    if (gates == nullptr || gate_index >= gate_count) {
+        percounter_fail(cfg, SchedulerGraphResult::INVALID_ARGUMENTS);
+        return false;
+    }
+    const uint32_t rank = gates[gate_index].invocation_rank;
+    const uint32_t need = gates[gate_index].need;
+    if (rank >= cfg.control->graph_invocation_count || need == 0) {
+        percounter_fail(cfg, SchedulerGraphResult::INVALID_ARGUMENTS);
+        return false;
+    }
+    auto *invocations =
+        scheduler_state_at<PercounterGraphInvocation>(cfg.control, cfg.control->graph_invocations_offset);
+    if (!percounter_calendar_wait(cfg, [&]() __aicore__ {
+            if (percounter_gm_read(prepare->bindings_published) != 0) {
+                cfg.graph_bindings_published = true;
+                return true;
+            }
+            return percounter_gm_read(invocations[rank].calendar_ready) >= need;
+        }))
+        return false;
+    percounter_memory_barrier();
+    if constexpr (task_profile_compiled) {
+        if (cfg.task_events != nullptr) {
+            const uint64_t range_key = (invocations[rank].shell_task_id << 32) | range_index;
+            percounter_record_task_event(
+                cfg, PercounterTaskEventKind::GraphReadyObserved, range_key, percounter_task_event_clock(cfg), need
+            );
+        }
+    }
+    return true;
+}
+
 template <bool CheckDefer, bool RecordDiagnostics, bool PeerNotifications = true, bool PlainCalls = false>
 inline __aicore__ bool percounter_calendar_execute_range(
     const LaneConfig &cfg, const __gm__ uint8_t *image, uint64_t bytes, const __gm__ CalendarRange &range,
@@ -1266,6 +1312,9 @@ inline __aicore__ bool percounter_calendar_execute_range(
     bool successor_arguments_prefetched = false;
     for (uint32_t i = 0; i < row_count; ++i) {
         const bool has_successor = i + 1 < row_count;
+        const bool successor_published =
+            has_successor && (PlainCalls || cfg.graph_bindings_published ||
+                              ((rows + i + 1)->dispatch_and_barriers & CALENDAR_EXEC_GRAPH_BODY) == 0);
         const uint64_t row_begin = percounter_task_event_clock(cfg);
         const auto *row = rows + i;
         const uint16_t flags = call_prepared ? next_metadata.flags : row->flags;
@@ -1302,6 +1351,26 @@ inline __aicore__ bool percounter_calendar_execute_range(
         const bool special_dispatch = control_row || has_predicate || args_dump;
         const uint32_t dispatch_and_barriers =
             call_prepared ? next_metadata.dispatch_and_barriers : row->dispatch_and_barriers;
+        // Materializers own the dispatch and predicate cache lines until publication.
+        if (__builtin_expect(
+                (dispatch_and_barriers & CALENDAR_EXEC_GRAPH_BODY) != 0 && !cfg.graph_bindings_published, false
+            )) {
+            // Keep the gate's memory operations inside the ResolveRow interval.
+            if constexpr (profile_compiled) {
+                if (cfg.scalar != nullptr) ++cfg.scalar->depth;
+            }
+            const bool ready = percounter_calendar_wait_graph_row(
+                cfg, image, bytes, uint64_t{range.graph_row_gate_index} + i, range_index
+            );
+            if constexpr (profile_compiled) {
+                if (cfg.scalar != nullptr) {
+                    --cfg.scalar->depth;
+                    if (!ready)
+                        cfg.scalar->append_function(ProfilePhase::ResolveRow, row_begin, percounter_scalar_clock());
+                }
+            }
+            if (!ready) return false;
+        }
         const auto *dispatch = call_prepared ? next_binding :
                                                reinterpret_cast<const __gm__ CalendarDispatch *>(
                                                    binding + calendar_dispatch_offset(dispatch_and_barriers)
@@ -1349,7 +1418,7 @@ inline __aicore__ bool percounter_calendar_execute_range(
 #if defined(__CCE_AICORE__) && __NPU_ARCH__ == 3510
         // A completion barrier already advances binding of the next row.
         // Otherwise overlap its instruction fetch with this row's wait and call.
-        if (!has_barrier && !special_dispatch && !task_timing && has_successor) {
+        if (!has_barrier && !special_dispatch && !task_timing && successor_published) {
             const auto *next = row + 1;
             constexpr uint16_t synchronized = CALENDAR_EXEC_SYNC_START | CALENDAR_EXEC_BARRIER_RECEIVE;
             constexpr uint16_t non_call = CALENDAR_EXEC_CONTROL | CALENDAR_EXEC_PREDICATE;
@@ -1382,7 +1451,7 @@ inline __aicore__ bool percounter_calendar_execute_range(
         // The cube handoff flag already proves the next row can use the MIX release.
         const bool prefetch_across_barrier =
             cube ? PlainCalls && (dispatch_and_barriers & CALENDAR_CUBE_LATE_RELEASE) != 0 : has_barrier || task_timing;
-        if (prefetch_across_barrier && !special_dispatch && has_successor) {
+        if (prefetch_across_barrier && !special_dispatch && successor_published) {
             const auto *next = row + 1;
             constexpr uint16_t sync_row = CALENDAR_EXEC_SYNC_START | CALENDAR_EXEC_BARRIER_RECEIVE;
             constexpr uint16_t non_call = CALENDAR_EXEC_CONTROL | CALENDAR_EXEC_PREDICATE;
@@ -1545,7 +1614,7 @@ inline __aicore__ bool percounter_calendar_execute_range(
                     }
                 }
 #endif
-                if (!async_touched && !capture && measurement == nullptr && !sink) {
+                if (!async_touched && !capture && measurement == nullptr && (!sink || extra->shell_add_cmd == 0)) {
                     publish_completion();
                     credited = true;
                 }
@@ -1603,7 +1672,7 @@ inline __aicore__ bool percounter_calendar_execute_range(
             // Keep the handoff to any other core type on the critical path.
             const bool can_prepare = kind == CalendarBarrierKind::Cube || kind == CalendarBarrierKind::Vector ||
                                      kind == CalendarBarrierKind::Mix;
-            if (can_prepare && has_successor && !args_dump) {
+            if (can_prepare && successor_published && !args_dump) {
                 const auto *next = row + 1;
                 const uint16_t next_flags = next->flags;
                 if (PlainCalls || (next_flags & (CALENDAR_EXEC_CONTROL | CALENDAR_EXEC_PREDICATE)) == 0) {
@@ -1653,7 +1722,7 @@ inline __aicore__ bool percounter_calendar_execute_range(
             if (!pending_mix_release) percounter_wait_calendar_barrier(kind);
         }
 #if !defined(__CPU_SIM)
-        if (cfg.barrier_count != 0 && !task_timing && !args_dump && has_successor &&
+        if (cfg.barrier_count != 0 && !task_timing && !args_dump && successor_published &&
             ((call_prepared ? next_metadata.flags : (rows + i + 1)->flags) & CALENDAR_EXEC_BARRIER_RECEIVE) != 0) {
             const uint32_t tagged =
                 call_prepared ? next_metadata.dispatch_and_barriers : (rows + i + 1)->dispatch_and_barriers;

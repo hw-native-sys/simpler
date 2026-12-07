@@ -31,6 +31,7 @@
 #include "common/unified_log.h"
 #include "host_build_graph/host/graph_cache.h"
 #include "host_build_graph/runtime.h"
+#include "host_build_graph/runtime_types.h"
 #include "host_log.h"
 #include "scheduler/calendar_wire.h"
 
@@ -38,7 +39,7 @@ namespace simpler::percounter {
 
 using CalendarKey = std::vector<uint64_t>;
 
-enum class CalendarKeyKind : uint64_t { OUTER, GRAPH_ARGS, GRAPH_BUCKET };
+enum class CalendarKeyKind : uint64_t { OUTER, GRAPH_ARGS, GRAPH_BUCKET, UNIFIED_GRAPH };
 
 inline const char *calendar_key_kind_name(CalendarKeyKind kind) {
     switch (kind) {
@@ -48,6 +49,8 @@ inline const char *calendar_key_kind_name(CalendarKeyKind kind) {
         return "graph_args";
     case CalendarKeyKind::GRAPH_BUCKET:
         return "graph_bucket";
+    case CalendarKeyKind::UNIFIED_GRAPH:
+        return "unified_graph";
     }
     return "unknown";
 }
@@ -170,24 +173,49 @@ append_calendar_argument_key(CalendarKey &key, int32_t scalars, int32_t tensors,
     }
 }
 
+inline CalendarKey
+make_argument_graph_calendar_key(uint64_t config_id, const CalendarKey &signature, const TaskPayload &args) {
+    // The Callable's Config identifies fixed body values. The signature and
+    // boundary arguments encode replay properties without Graph image padding or offsets.
+    CalendarKey key{
+        static_cast<uint64_t>(CalendarKeyKind::GRAPH_ARGS), config_id, signature.size(),
+        static_cast<uint64_t>(args.scalar_count), static_cast<uint64_t>(args.tensor_count)
+    };
+    key.insert(key.end(), signature.begin(), signature.end());
+    append_calendar_argument_key(
+        key, args.scalar_count, args.tensor_count,
+        [&](int32_t i) {
+            return args.scalar_data()[i];
+        },
+        [&](int32_t i) -> const auto & {
+            return args.tensor_data()[i];
+        }
+    );
+    return key;
+}
+
 inline CalendarKey make_calendar_key(
     const Runtime &runtime, const std::vector<TaskInput> &tasks, const std::vector<SchedulerTaskMetadata> &metadata,
-    bool enable_peer_hints
+    bool enable_peer_hints, bool include_orch_args = true
 ) {
     const auto &args = runtime.get_orch_args();
     CalendarKey key{
-        static_cast<uint64_t>(runtime.get_worker_count()), static_cast<uint64_t>(args.scalar_count()),
-        static_cast<uint64_t>(args.tensor_count()), static_cast<uint64_t>(tasks.size()), enable_peer_hints
+        static_cast<uint64_t>(runtime.get_worker_count()), static_cast<uint64_t>(tasks.size()), enable_peer_hints,
+        include_orch_args
     };
-    append_calendar_argument_key(
-        key, args.scalar_count(), args.tensor_count(),
-        [&](int32_t i) {
-            return args.scalar(i);
-        },
-        [&](int32_t i) -> const auto & {
-            return args.tensor(i);
-        }
-    );
+    if (include_orch_args) {
+        key.push_back(args.scalar_count());
+        key.push_back(args.tensor_count());
+        append_calendar_argument_key(
+            key, args.scalar_count(), args.tensor_count(),
+            [&](int32_t i) {
+                return args.scalar(i);
+            },
+            [&](int32_t i) -> const auto & {
+                return args.tensor(i);
+            }
+        );
+    }
     for (size_t id = 0; id < tasks.size(); ++id) {
         const auto &task = tasks[id];
         key.insert(
@@ -217,12 +245,13 @@ inline std::optional<CalendarRowCost> calendar_sample_cost(const CalendarTiming 
         (sample.defer_register == 0) != (sample.defer_completion == 0))
         return std::nullopt;
     const uint64_t release = std::max(sample.end, sample.defer_register);
-    if (sample.defer_register != 0 && (sample.defer_register < sample.start || sample.defer_completion < release))
-        return std::nullopt;
+    if (sample.defer_register != 0 && sample.defer_register < sample.start) return std::nullopt;
     const uint64_t start = std::max(sample.start, cohort_entry);
+    const uint64_t wait_start = std::max(release, start);
+    // The resolver can run on a different core with a slightly earlier clock.
     return CalendarRowCost{
         release > start ? release - start : 1,
-        sample.defer_completion - std::min(sample.defer_completion, std::max(release, start))
+        sample.defer_completion > wait_start ? sample.defer_completion - wait_start : 0
     };
 }
 
@@ -244,8 +273,15 @@ struct CalendarTraining {
         cache->training.erase(key);
     }
 
-    void copy_tasks(const std::vector<TaskInput> &source) {
-        tasks = source;
+    std::vector<uint32_t> task_ids;
+    std::vector<int32_t> task_invocations;
+    std::vector<uint32_t> graph_sole_sinks;
+
+    void copy_phase(const CalendarPhase &phase) {
+        task_ids = phase.task_ids;
+        task_invocations = phase.task_invocations;
+        graph_sole_sinks = phase.graph_sole_sinks;
+        tasks = phase.tasks;
         size_t edge_count = 0;
         for (const auto &task : tasks)
             edge_count += static_cast<size_t>(task.fanin_count);
@@ -266,10 +302,12 @@ struct CalendarTraining {
         phase.allow_cross_group_handoffs = allow_cross_group_handoffs;
         phase.tasks = tasks;
         phase.fanins.resize(tasks.size());
-        phase.task_ids.reserve(tasks.size());
+        phase.task_ids = task_ids;
+        phase.task_invocations = task_invocations;
+        phase.graph_sole_sinks = graph_sole_sinks;
+        phase.unified_graph = !task_invocations.empty();
         for (uint32_t id = 0; id < tasks.size(); ++id) {
             const auto &task = tasks[id];
-            phase.task_ids.push_back(id);
             if (task.fanin_count == 0) continue;
             phase.fanins[id].assign(task.fanin_ids, task.fanin_ids + task.fanin_count);
         }
@@ -304,6 +342,10 @@ struct CalendarTraining {
             }
         }
         std::vector<CalendarRowCost> costs(order.size(), CalendarRowCost{0, 0});
+        const bool unified_graph = key.front() == static_cast<uint64_t>(CalendarKeyKind::UNIFIED_GRAPH);
+        // A single cold run cannot distinguish a long collective from peer startup skew.
+        constexpr uint64_t collective_stall_cycles = PLATFORM_PROF_SYS_CNT_FREQ / 1000;
+        bool stalled_sample = false;
         size_t deferred_rows = 0;
         for (size_t i = 0; i < order.size(); ++i) {
             const uint64_t cohort_entry =
@@ -314,7 +356,20 @@ struct CalendarTraining {
                 return;
             }
             costs[order[i]] = *cost;
+            stalled_sample |= unified_graph && (cost->occupancy_cycles >= collective_stall_cycles ||
+                                                cost->defer_tail_cycles >= collective_stall_cycles);
             deferred_rows += records[i].defer_register != 0;
+        }
+        if (stalled_sample) {
+            const std::lock_guard<std::mutex> lock(cache->mutex);
+            if (cache->plans.try_emplace(key, baseline).second) {
+                LOG_INFO(
+                    "A5 calendar: STORE plan=%016" PRIx64 " rows=%zu changed=0 pid=%d deferred_rows=%zu "
+                    "variant=cold reason=sample_stall kind=unified_graph key=%016" PRIx64,
+                    calendar_plan_id(*baseline), order.size(), getpid(), deferred_rows, calendar_key_id(key)
+                );
+            }
+            return;
         }
         constexpr CalendarEventCosts event_costs{
             .row_prepare_cycles = 55,
@@ -393,7 +448,9 @@ struct CalendarTraining {
             if (!score(*candidate, &predicted, &prepared)) return;
             LOG_INFO("A5 calendar: TRIAL variant=%s cycles=%" PRIu64 " pid=%d", name, predicted, getpid());
             if (report_ideal) ideal_candidates.emplace_back(name, candidate);
-            if (predicted >= selected_cycles) return;
+            // Require a 2% improvement over the cold unified placement.
+            if (predicted >= selected_cycles || (unified_graph && baseline_cycles - predicted < baseline_cycles / 50))
+                return;
             selected_candidate = candidate;
             if (score_protocol) selected_preparation = std::make_shared<PreparedOrdinaryCalendar>(std::move(prepared));
             selected_cycles = predicted;

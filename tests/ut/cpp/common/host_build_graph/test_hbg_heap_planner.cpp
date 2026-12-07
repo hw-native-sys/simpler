@@ -226,6 +226,61 @@ TEST_F(HbgHeapPlannerTest, GraphBufferIsPinnedForTheWholeRun) {
     EXPECT_GE(addr(first), graph_end);
 }
 
+class HbgGraphHeapCapacityTest : public HbgHeapPlannerTest,
+                                 public ::testing::WithParamInterface<bool> {};
+
+TEST_P(HbgGraphHeapCapacityTest, PacksGraphOutputsWithinCapacity) {
+    constexpr uint64_t kKiB = 1024;
+    constexpr uint64_t kFirstOutputBytes = 160 * kKiB;
+    constexpr uint64_t kSecondOutputBytes = 192 * kKiB;
+    constexpr uint64_t kExecutionBytes = 64 * kKiB;
+    auto first = produce();
+    auto second = produce();
+    auto &first_entry = entry(first.task_id());
+    auto &second_entry = entry(second.task_id());
+    for (auto *graph : {&first_entry, &second_entry}) {
+        graph->slot.task_kind = TaskKind::GRAPH;
+        graph->payload.tensor_count = 0;
+        void *base = nullptr;
+        void *end = nullptr;
+        ASSERT_TRUE(orch.task_allocator.reserve_deferred_heap(kExecutionBytes, &base, &end));
+        graph->task.graph_execution_address = reinterpret_cast<uint64_t>(base);
+        graph->task.graph_execution_bytes = kExecutionBytes;
+    }
+    ASSERT_TRUE(orch.task_allocator.reserve_deferred_heap(
+        kFirstOutputBytes, &first_entry.task.packed_buffer_base, &first_entry.task.packed_buffer_end
+    ));
+    ASSERT_TRUE(orch.task_allocator.reserve_deferred_heap(
+        kSecondOutputBytes, &second_entry.task.packed_buffer_base, &second_entry.task.packed_buffer_end
+    ));
+
+    const bool tight_heap = GetParam();
+    HeapPlanOptions options;
+    options.heap_capacity = tight_heap ? 448 * kKiB : 256 * 1024 * kKiB;
+    HeapPlanStats stats;
+    ASSERT_TRUE(plan(stats, options));
+    EXPECT_FALSE(stats.fell_back_to_raw);
+    EXPECT_LE(stats.planned_heap_bytes, options.heap_capacity);
+    EXPECT_NE(first_entry.task.graph_execution_address, second_entry.task.graph_execution_address);
+    const uint64_t first_base = reinterpret_cast<uint64_t>(first_entry.task.packed_buffer_base);
+    const uint64_t first_end = reinterpret_cast<uint64_t>(first_entry.task.packed_buffer_end);
+    const uint64_t second_base = reinterpret_cast<uint64_t>(second_entry.task.packed_buffer_base);
+    const uint64_t second_end = reinterpret_cast<uint64_t>(second_entry.task.packed_buffer_end);
+    EXPECT_EQ(first_base % PACKED_OUTPUT_ALIGN, 0u);
+    EXPECT_EQ(second_base % PACKED_OUTPUT_ALIGN, 0u);
+    EXPECT_EQ(second_end - second_base, kSecondOutputBytes);
+    if (tight_heap) {
+        EXPECT_EQ(first_base, second_base);
+        EXPECT_EQ(first_end, second_end);
+        EXPECT_LT(options.heap_capacity, stats.raw_heap_bytes);
+    } else {
+        EXPECT_EQ(first_end - first_base, kFirstOutputBytes);
+        EXPECT_TRUE(first_end <= second_base || second_end <= first_base);
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(DisjointAndShared, HbgGraphHeapCapacityTest, ::testing::Bool());
+
 TEST_F(HbgHeapPlannerTest, EarlyDispatchRetainsCompletionGuaranteesOfAncestorsOnly) {
     auto root = produce();
     auto early = produce({root.task_id()});
