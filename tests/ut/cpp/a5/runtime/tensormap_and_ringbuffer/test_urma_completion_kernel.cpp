@@ -597,15 +597,13 @@ protected:
 
     void SetUp() override {
         total_wait_calls = 0;
+        TestEvent outcome = event;
+        --outcome.urmaTargetBbPerJetty[0];
+        --outcome.urmaTargetCqePerJetty[0];
         for (uint32_t chunk = 0; chunk < 3; ++chunk) {
-            TestEvent outcome = event;
-            outcome.handle += chunk;
-            outcome.urmaJettyBase = 2 + chunk % 2;
-            outcome.urmaJettyCount = 1;
-            for (uint32_t jetty = 0; jetty < 2; ++jetty) {
-                outcome.urmaTargetBbPerJetty[jetty] += chunk;
-                outcome.urmaTargetCqePerJetty[jetty] += chunk;
-            }
+            const uint32_t slot = chunk % 2;
+            ++outcome.urmaTargetBbPerJetty[slot];
+            ++outcome.urmaTargetCqePerJetty[slot];
             script.events.push_back(outcome);
         }
         active_script = &script;
@@ -928,8 +926,8 @@ TEST_P(A5UrmaChunkedSubmission, SecondChunkPartialFailureRetainsTargetsAndBlocks
     ASSERT_EQ(slab.count, 2u);
     EXPECT_EQ(slab.entries[0].addr, (uint64_t{6} << 32) | 4);
     EXPECT_EQ(slab.entries[0].expected_value, 3u);
-    EXPECT_EQ(slab.entries[1].addr, (uint64_t{7} << 32) | 5);
-    EXPECT_EQ(slab.entries[1].expected_value, 4u);
+    EXPECT_EQ(slab.entries[1].addr, (uint64_t{7} << 32) | 10);
+    EXPECT_EQ(slab.entries[1].expected_value, 8u);
     for (uint32_t i = 0; i < slab.count; ++i)
         EXPECT_EQ(slab.entries[i].backend_cookie, reinterpret_cast<uint64_t>(workspace()));
     EXPECT_EQ(slab.error_code, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
@@ -1025,8 +1023,8 @@ TEST_P(A5UrmaChunkedSubmission, IndependentRuntimeReceivesExactQueueTargets) {
     for (uint32_t i = 0; i < 3; ++i) {
         EXPECT_EQ(adapter.targets[i].workspace, workspace());
         EXPECT_EQ(adapter.targets[i].queue_row, 6 + i % 2);
-        EXPECT_EQ(adapter.targets[i].target_bb, script.events[i].urmaTargetBbPerJetty[0]);
-        EXPECT_EQ(adapter.targets[i].target_cqe, script.events[i].urmaTargetCqePerJetty[0]);
+        EXPECT_EQ(adapter.targets[i].target_bb, script.events[i].urmaTargetBbPerJetty[i % 2]);
+        EXPECT_EQ(adapter.targets[i].target_cqe, script.events[i].urmaTargetCqePerJetty[i % 2]);
     }
 }
 
@@ -1046,8 +1044,8 @@ TEST_P(A5UrmaChunkedSubmission, PartialFailureFinishesReservationWithSubmittedPr
     EXPECT_FALSE(submit_with(adapter));
     ASSERT_EQ(script.submissions.size(), 2u);
     ASSERT_EQ(adapter.targets.size(), 2u);
-    EXPECT_EQ(adapter.targets[1].target_bb, script.events[1].urmaTargetBbPerJetty[0]);
-    EXPECT_EQ(adapter.targets[1].target_cqe, script.events[1].urmaTargetCqePerJetty[0]);
+    EXPECT_EQ(adapter.targets[1].target_bb, script.events[1].urmaTargetBbPerJetty[1]);
+    EXPECT_EQ(adapter.targets[1].target_cqe, script.events[1].urmaTargetCqePerJetty[1]);
     EXPECT_EQ(adapter.finishes, 1u);
     EXPECT_EQ(adapter.error, simpler::urma::RequestError::INVALID);
     EXPECT_EQ(total_wait_calls, 0u);
@@ -1061,10 +1059,8 @@ protected:
     PostScript script;
     AsyncSession bound_session{};
     std::array<uint8_t, 32> local{}, remote{};
-    pto::comm::ScatterSegment get_dst{local.data(), 32};
-    pto::comm::ScatterSource get_src{remote.data(), 1, 1};
-    pto::comm::GatherDestination put_dst{remote.data(), 1, 1};
     pto::comm::GatherSegment put_src{local.data(), 32};
+    uint32_t gather_peer{1};
 
     void SetUp() override {
         active_script = &script;
@@ -1082,16 +1078,11 @@ protected:
     void TearDown() override { active_script = nullptr; }
 
     template <typename Binding>
-    bool submit_with(Binding &binding, uint32_t dst_count = 1, uint32_t src_count = 1) {
-        if (GetParam() == UrmaOp::TGET) {
-            return send_request_entry(ctx, UrmaTget(&get_dst, dst_count, &get_src, src_count), binding);
-        }
-        return send_request_entry(ctx, UrmaTput(&put_dst, dst_count, &put_src, src_count), binding);
+    bool submit_with(Binding &binding, uint32_t segment_count = 1) {
+        return send_request_entry(ctx, UrmaTput(remote.data(), &put_src, segment_count, gather_peer), binding);
     }
 
-    bool submit(uint32_t dst_count = 1, uint32_t src_count = 1) {
-        return submit_with(bound_session, dst_count, src_count);
-    }
+    bool submit(uint32_t segment_count = 1) { return submit_with(bound_session, segment_count); }
 
     bool submit_tensor(uint32_t peer, uint64_t elements = 8, AsyncSession *bound = nullptr) {
         using Shape = pto::Shape<1, 1, 1, 1, pto::DYNAMIC>;
@@ -1108,16 +1099,11 @@ protected:
 
 TEST_P(A5UrmaDescriptorSubmission, PostsWithCallerSessionAndRegistersEndProgress) {
     ASSERT_TRUE(submit());
-    EXPECT_EQ(script.descriptor_op, GetParam());
     EXPECT_EQ(script.descriptor_session, &bound_session);
-    EXPECT_EQ(
-        script.descriptor_dst,
-        GetParam() == UrmaOp::TGET ? static_cast<const void *>(&get_dst) : static_cast<const void *>(&put_dst)
-    );
-    EXPECT_EQ(
-        script.descriptor_src,
-        GetParam() == UrmaOp::TGET ? static_cast<const void *>(&get_src) : static_cast<const void *>(&put_src)
-    );
+    EXPECT_EQ(script.descriptor_dst, remote.data());
+    EXPECT_EQ(script.descriptor_src, &put_src);
+    EXPECT_EQ(script.descriptor_segment_count, 1u);
+    EXPECT_EQ(script.descriptor_peer, gather_peer);
     ASSERT_EQ(slab.count, 1u);
     EXPECT_EQ(slab.entries[0].addr, (uint64_t{7} << 32) | 12);
     EXPECT_EQ(slab.entries[0].expected_value, 11u);
@@ -1147,7 +1133,7 @@ TEST_P(A5UrmaDescriptorSubmission, BuildsSessionForDescriptorRequest) {
     const auto domain = managed_workspace();
 
     ASSERT_TRUE(submit_with(domain));
-    EXPECT_EQ(script.descriptor_op, GetParam());
+    EXPECT_EQ(script.descriptor_peer, gather_peer);
     EXPECT_EQ(script.descriptor_workspace, workspace());
     ASSERT_EQ(slab.count, 1u);
     EXPECT_EQ(slab.entries[0].addr, (uint64_t{6} << 32) | 12);
@@ -1175,14 +1161,16 @@ TEST_P(A5UrmaDescriptorSubmission, ReusesSessionAcrossTensorAndDescriptorRequest
 
     ASSERT_TRUE(submit_tensor(0, elements, &bound_session));
     ASSERT_EQ(script.submissions.size(), 2u);
-    EXPECT_EQ(script.submissions[0].jetty_base, 3u);
-    EXPECT_EQ(script.submissions[1].jetty_base, 2u);
+    EXPECT_EQ(script.submissions[0].active_slot, 1u);
+    EXPECT_EQ(script.submissions[1].active_slot, 0u);
     for (const auto &post : script.submissions) {
         EXPECT_EQ(post.put, GetParam() == UrmaOp::TPUT);
         EXPECT_EQ(post.workspace, workspace());
         EXPECT_EQ(post.peer, 0u);
-        EXPECT_EQ(post.jetty_count, 1u);
+        EXPECT_EQ(post.jetty_base, 2u);
+        EXPECT_EQ(post.jetty_count, 2u);
     }
+    EXPECT_EQ(script.last_validated_peer, 0u);
     EXPECT_EQ(bound_session.qpIdxBase, 2u);
     EXPECT_EQ(bound_session.cfg.urma.qpCount, 2u);
     EXPECT_EQ(bound_session.destRankId, 1u);
@@ -1224,6 +1212,10 @@ TEST_P(A5UrmaDescriptorSubmission, PreflightsThreeJettyGroupAcrossSequenceWrap) 
     ASSERT_EQ(script.submissions.size(), 2u);
     EXPECT_EQ(script.submissions[0].jetty_base, 0u);
     EXPECT_EQ(script.submissions[1].jetty_base, 0u);
+    EXPECT_EQ(script.submissions[0].jetty_count, 3u);
+    EXPECT_EQ(script.submissions[1].jetty_count, 3u);
+    EXPECT_EQ(script.submissions[0].active_slot, 0u);
+    EXPECT_EQ(script.submissions[1].active_slot, 0u);
     EXPECT_EQ(bound_session.rt.urma.nextWqeSeq, 1u);
     EXPECT_EQ(bound_session.cfg.urma.qpCount, 3u);
     ASSERT_EQ(slab.count, 2u);
@@ -1231,14 +1223,16 @@ TEST_P(A5UrmaDescriptorSubmission, PreflightsThreeJettyGroupAcrossSequenceWrap) 
     EXPECT_EQ(slab.entries[1].addr, 16u);
 }
 
-TEST_P(A5UrmaDescriptorSubmission, RestoresSessionAfterTensorPostFails) {
+TEST_P(A5UrmaDescriptorSubmission, PreservesSessionAfterTensorPostFails) {
     script.events[0].postFailed = true;
     script.events[0].handle = 0;
     script.events[0].urmaJettyCount = 0;
 
     EXPECT_FALSE(submit_tensor(0, 8, &bound_session));
     ASSERT_EQ(script.submissions.size(), 1u);
-    EXPECT_EQ(script.submissions[0].jetty_base, 3u);
+    EXPECT_EQ(script.submissions[0].jetty_base, 2u);
+    EXPECT_EQ(script.submissions[0].jetty_count, 2u);
+    EXPECT_EQ(script.submissions[0].active_slot, 1u);
     EXPECT_EQ(script.submissions[0].peer, 0u);
     EXPECT_EQ(bound_session.qpIdxBase, 2u);
     EXPECT_EQ(bound_session.cfg.urma.qpCount, 2u);
@@ -1287,7 +1281,7 @@ TEST_P(A5UrmaDescriptorSubmission, DescriptorPeerOverridesSessionDefault) {
 
         for (uint32_t peer : {0u, 1u}) {
             SCOPED_TRACE(peer);
-            get_src.peer = put_dst.peer = peer;
+            gather_peer = peer;
             auto &outcome = script.events[0];
             outcome.handle = (uint64_t{1} << 32) | (peer + 1);
             outcome.urmaJettyBase = 2 + peer;  // The second submission uses the next jetty.
@@ -1296,6 +1290,8 @@ TEST_P(A5UrmaDescriptorSubmission, DescriptorPeerOverridesSessionDefault) {
             sq_head.fill(sq[row].depth);
             sq_head[row] = 0;
             ASSERT_TRUE(submit());
+            EXPECT_EQ(script.last_validated_peer, peer);
+            EXPECT_EQ(script.descriptor_peer, peer);
             EXPECT_EQ(bound_session.destRankId, default_peer);
             ASSERT_EQ(slab.count, peer + 1);
             const auto &entry = slab.entries[peer];
@@ -1308,7 +1304,7 @@ TEST_P(A5UrmaDescriptorSubmission, DescriptorPeerOverridesSessionDefault) {
 
 TEST_P(A5UrmaDescriptorSubmission, OutOfDomainDescriptorPeerIsRejectedBeforePosting) {
     ASSERT_TRUE(BuildAsyncSession<DmaEngine::URMA>(workspace(), bound_session));
-    get_src.peer = put_dst.peer = info.rankCount;
+    gather_peer = info.rankCount;
     EXPECT_FALSE(submit());
     EXPECT_EQ(script.descriptor_session, nullptr);
     EXPECT_EQ(slab.count, 0u);
@@ -1326,8 +1322,7 @@ TEST_P(A5UrmaDescriptorSubmission, LiveSessionsRegisterCompletionsAgainstTheirOw
         outcome.urmaTargetCqePerJetty[0] = cqe - 1;
         outcome.urmaTargetCqe = cqe;
         outcome.urmaTargetBbPerJetty[0] = cqe;
-        if (GetParam() == UrmaOp::TGET) return send_request_entry(ctx, UrmaTget(&get_dst, 1, &get_src, 1), bound);
-        return send_request_entry(ctx, UrmaTput(&put_dst, 1, &put_src, 1), bound);
+        return submit_with(bound);
     };
 
     // The second domain is active between two posts on the first caller session.
@@ -1388,8 +1383,26 @@ TEST_P(A5UrmaDescriptorSubmission, FullCompletionSlabRejectsBeforePosting) {
     EXPECT_EQ(slab.error_code, SIMPLER_ERROR_ASYNC_REGISTRATION_FAILED);
 }
 
-TEST_P(A5UrmaDescriptorSubmission, RejectsMultipleDescriptorsBeforePosting) {
-    EXPECT_FALSE(submit(2, 1));
+TEST_P(A5UrmaDescriptorSubmission, RejectsMultipleGatherSegmentsBeforePosting) {
+    EXPECT_FALSE(submit(2));
+    EXPECT_EQ(script.descriptor_session, nullptr);
+    EXPECT_EQ(slab.count, 0u);
+    EXPECT_EQ(slab.error_code, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
+}
+
+TEST_P(A5UrmaDescriptorSubmission, GatherRequestRejectsOversizedSegmentAndPendingStageBeforePosting) {
+    const uint32_t length = put_src.length;
+    put_src.length = pto::comm::urma::kUrmaMaxWqeTransferBytes + 1;
+    EXPECT_FALSE(submit());
+    EXPECT_EQ(script.descriptor_session, nullptr);
+    EXPECT_EQ(slab.count, 0u);
+    EXPECT_EQ(slab.error_code, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
+
+    put_src.length = length;
+    slab.error_code = SIMPLER_ERROR_NONE;
+    script.has_pending_stage = true;
+    EXPECT_FALSE(submit());
+    EXPECT_EQ(script.last_validated_peer, gather_peer);
     EXPECT_EQ(script.descriptor_session, nullptr);
     EXPECT_EQ(slab.count, 0u);
     EXPECT_EQ(slab.error_code, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);

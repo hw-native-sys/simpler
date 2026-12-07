@@ -182,7 +182,7 @@ TEST_P(HbgUrmaRequest, QueueTargetsShareTheGroupWithAnEarlierCounterCondition) {
     expect_target(2, row + 1, 1, 1);
 }
 
-TEST_P(HbgUrmaRequest, SegmentedRequestRejectsMissingGatherRuntime) {
+TEST_P(HbgUrmaRequest, GatherRequestRejectsMissingGatherRuntime) {
     using namespace pto::comm;
     const auto gather_base = queues.info.gatherRuntimeBase;
     const auto gather_stride = queues.info.gatherRuntimeStride;
@@ -191,22 +191,13 @@ TEST_P(HbgUrmaRequest, SegmentedRequestRejectsMissingGatherRuntime) {
         queues.info.gatherRuntimeBase = missing_base ? 0 : gather_base;
         queues.info.gatherRuntimeStride = missing_base ? gather_stride : 0;
         const auto heads = queues.sq_head;
-        if (GetParam() == UrmaOp::TPUT) {
-            GatherDestination remote{remote_data, 1, 1};
-            GatherSegment local{local_data, 32};
-            EXPECT_FALSE(send_request_entry(ctx, UrmaTput(&remote, 1, &local, 1), domain));
-        } else {
-            ScatterSource remote{remote_data, 1, 1};
-            ScatterSegment local{local_data, 32};
-            pto::comm::AsyncSession session;
-            ASSERT_TRUE(make_session(session, 1));
-            EXPECT_FALSE(send_request_entry(ctx, UrmaTget(&local, 1, &remote, 1), session));
-        }
+        GatherSegment local{local_data, 32};
+        EXPECT_FALSE(send_request_entry(ctx, UrmaTput(remote_data, &local, 1, 1), domain));
         EXPECT_EQ(image.group.error_code, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
         EXPECT_EQ(image.group.count, 0u);
         EXPECT_EQ(image.group.reservation_limit, 0u);
         EXPECT_EQ(queues.sq_head, heads);
-        EXPECT_TRUE(script.submissions.empty());
+        EXPECT_EQ(script.descriptor_session, nullptr);
         image.group.error_code = SIMPLER_ERROR_NONE;
     }
 }
@@ -261,9 +252,12 @@ TEST_P(HbgUrmaRequest, PartialSubmissionPreservesEveryReturnedTargetBeforeReport
     script.post_from_queue = false;
     TestEvent first{}, second{};
     first.urmaJettyBase = 0;
-    first.urmaJettyCount = 1;
-    second.urmaJettyBase = 1;
-    second.urmaJettyCount = 1;
+    first.urmaJettyCount = 2;
+    first.urmaTargetBbPerJetty[0] = 7;
+    first.urmaTargetCqePerJetty[0] = 5;
+    second = first;
+    second.urmaTargetBbPerJetty[1] = 8;
+    second.urmaTargetCqePerJetty[1] = 6;
     second.postFailed = true;
     script.events = {first, second};
     EXPECT_FALSE(send(3 * limit, domain));
@@ -272,10 +266,30 @@ TEST_P(HbgUrmaRequest, PartialSubmissionPreservesEveryReturnedTargetBeforeReport
     EXPECT_EQ(image.group.reservation_limit, 0u);
     EXPECT_EQ(script.submissions.size(), 2u);
     expect_target(0, row, first.urmaTargetBbPerJetty[0], first.urmaTargetCqePerJetty[0]);
-    expect_target(1, row + 1, second.urmaTargetBbPerJetty[0], second.urmaTargetCqePerJetty[0]);
+    expect_target(1, row + 1, second.urmaTargetBbPerJetty[1], second.urmaTargetCqePerJetty[1]);
 }
 
-TEST_P(HbgUrmaRequest, SingleGatherOrScatterUsesTheInlineEndCqeAndFinishesItsReservation) {
+TEST_P(HbgUrmaRequest, PerPeerTensorRequestKeepsFullSessionGroupAndRegistersActiveSlotOnly) {
+    pto::comm::AsyncSession session;
+    ASSERT_TRUE(make_session(session));
+    session.rt.urma.nextWqeSeq = 1;
+    queues.sq_head[row] = queues.sq[row].submittedWqeCount = 7;
+    queues.sq_head[row + 1] = queues.sq[row + 1].submittedWqeCount = 5;
+
+    ASSERT_TRUE(send(32, domain, &session));
+    ASSERT_EQ(script.submissions.size(), 1u);
+    const auto &post = script.submissions.front();
+    EXPECT_EQ(post.jetty_base, 0u);
+    EXPECT_EQ(post.jetty_count, 2u);
+    EXPECT_EQ(post.active_slot, 1u);
+    EXPECT_EQ(script.last_validated_peer, 1u);
+    EXPECT_EQ(queues.sq_head[row], 7u);
+    EXPECT_EQ(session.rt.urma.nextWqeSeq, 2u);
+    ASSERT_EQ(image.group.count, 1u);
+    expect_target(0, row + 1, 6, 6);
+}
+
+TEST_P(HbgUrmaRequest, SingleGatherUsesTheInlineEndCqeAndFinishesItsReservation) {
     using namespace pto::comm;
     TestEvent event{};
     event.urmaJettyCount = urma::kUrmaGatherInlineEvent;
@@ -285,17 +299,12 @@ TEST_P(HbgUrmaRequest, SingleGatherOrScatterUsesTheInlineEndCqeAndFinishesItsRes
     event.urmaTargetBbPerJetty[0] = 19;
     script.events.push_back(event);
     uint8_t remote_data[32]{}, local_data[32]{};
-    if (GetParam() == UrmaOp::TPUT) {
-        GatherDestination remote{remote_data, 1, 1};
-        GatherSegment local{local_data, 32};
-        ASSERT_TRUE(send_request_entry(ctx, UrmaTput(&remote, 1, &local, 1), domain));
-    } else {
-        ScatterSource remote{remote_data, 1, 1};
-        ScatterSegment local{local_data, 32};
-        pto::comm::AsyncSession session;
-        ASSERT_TRUE(make_session(session, 1));
-        ASSERT_TRUE(send_request_entry(ctx, UrmaTget(&local, 1, &remote, 1), session));
-    }
+    GatherSegment local{local_data, 32};
+    ASSERT_TRUE(send_request_entry(ctx, UrmaTput(remote_data, &local, 1, 1), domain));
+    EXPECT_EQ(script.descriptor_dst, remote_data);
+    EXPECT_EQ(script.descriptor_src, &local);
+    EXPECT_EQ(script.descriptor_segment_count, 1u);
+    EXPECT_EQ(script.last_validated_peer, 1u);
     ASSERT_EQ(image.group.count, 1u);
     EXPECT_EQ(image.group.reservation_limit, 0u);
     expect_target(0, row, 19, 12);
@@ -330,7 +339,7 @@ TEST_P(HbgUrmaRequest, HardwareDoorbellOnSecondQueuePreventsPostingOnFirstQueue)
     EXPECT_EQ(queues.sq_head[row + 1], 0u);
 }
 
-TEST_P(HbgUrmaRequest, SegmentedRequestRejectsHardwareDoorbellBeforePosting) {
+TEST_P(HbgUrmaRequest, GatherRequestRejectsHardwareDoorbellBeforePosting) {
     using namespace pto::comm;
     queues.cq[row].dbMode = urma::UrmaDbMode::HW_DB;
     TestEvent event{};
@@ -341,22 +350,27 @@ TEST_P(HbgUrmaRequest, SegmentedRequestRejectsHardwareDoorbellBeforePosting) {
     event.urmaTargetBbPerJetty[0] = 1;
     script.events.push_back(event);
     uint8_t remote_data[32]{}, local_data[32]{};
-    if (GetParam() == UrmaOp::TPUT) {
-        GatherDestination remote{remote_data, 1, 1};
-        GatherSegment local{local_data, 32};
-        EXPECT_FALSE(send_request_entry(ctx, UrmaTput(&remote, 1, &local, 1), domain));
-    } else {
-        ScatterSource remote{remote_data, 1, 1};
-        ScatterSegment local{local_data, 32};
-        pto::comm::AsyncSession session;
-        ASSERT_TRUE(make_session(session, 1));
-        EXPECT_FALSE(send_request_entry(ctx, UrmaTget(&local, 1, &remote, 1), session));
-    }
+    GatherSegment local{local_data, 32};
+    EXPECT_FALSE(send_request_entry(ctx, UrmaTput(remote_data, &local, 1, 1), domain));
     EXPECT_EQ(image.group.error_code, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
     EXPECT_EQ(image.group.count, 0u);
     EXPECT_EQ(image.group.reservation_limit, 0u);
-    EXPECT_TRUE(script.submissions.empty());
+    EXPECT_EQ(script.descriptor_session, nullptr);
     EXPECT_EQ(queues.sq_head[row], 0u);
+}
+
+TEST_P(HbgUrmaRequest, GatherRequestRejectsZeroAndOversizedSegmentBeforePosting) {
+    uint8_t remote{}, local{};
+    for (const uint32_t length : {0u, static_cast<uint32_t>(limit + 1)}) {
+        SCOPED_TRACE(length);
+        pto::comm::GatherSegment segment{&local, length};
+        EXPECT_FALSE(send_request_entry(ctx, UrmaTput(&remote, &segment, 1, 1), domain));
+        EXPECT_EQ(script.descriptor_session, nullptr);
+        EXPECT_EQ(image.group.count, 0u);
+        EXPECT_EQ(image.group.reservation_limit, 0u);
+        EXPECT_EQ(image.group.error_code, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
+        image.group.error_code = SIMPLER_ERROR_NONE;
+    }
 }
 
 TEST_P(HbgUrmaRequest, FullSecondQueuePreventsPostingOnFirstQueue) {
