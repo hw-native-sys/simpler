@@ -243,6 +243,35 @@ def test_exec_chip_loop_keeps_bootstrap_parent_identity(monkeypatch):
     regions.sweep.assert_called_once_with()
 
 
+@hard_timeout(TEST_WALL_BUDGET_S)
+def test_chip_main_loop_first_iteration_shutdown_closes_lane():
+    from simpler import worker as module  # noqa: PLC0415
+
+    chip = Mock(spec_set=["_stop_chip_run_lane_admission", "_close_chip_run_lane"])
+    regions = Mock()
+    regions.sweep.return_value = ()
+    with memoryview(bytearray(module.mailbox_size(1))) as view:
+        module._mailbox_store_i32(module._buffer_field_addr(view, module._OFF_STATE), module._SHUTDOWN)
+        module._run_chip_main_loop(
+            chip,
+            view,
+            module._buffer_field_addr(view, 0),
+            module._buffer_field_addr(view, module._OFF_STATE),
+            0,
+            {},
+            {},
+            {},
+            module.mint_owner_instance_id(),
+            chip_platform="a5sim",
+            provider_region_store=regions,
+            fork_inherited=False,
+        )
+    chip._stop_chip_run_lane_admission.assert_called_once_with()
+    chip._close_chip_run_lane.assert_called_once_with()
+    chip.assert_has_calls([call._stop_chip_run_lane_admission(), call._close_chip_run_lane()])
+    regions.sweep.assert_called_once_with()
+
+
 @pytest.mark.parametrize(
     ("platform", "runtime", "exec_chip"),
     [

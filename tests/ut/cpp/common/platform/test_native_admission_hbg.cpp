@@ -17,6 +17,7 @@
 #include "kernel_platform_ops.h"
 #include "host/raii_scope_guard.h"
 #include "host_build_graph/host/dep_gen_host_graph.h"
+#include "platform_comm/comm.h"
 
 extern "C" int args_dump_capture_supported_impl(void);
 extern "C" int publish_run_image_impl(Runtime *, const HostApi *);
@@ -29,6 +30,21 @@ extern "C" int binding_release_call_count();
 extern "C" int actual_publication_rc();
 extern "C" int actual_binding_release_rc();
 #endif
+
+namespace {
+struct UrmaAcquireProbe {
+    int backend_rc;
+    int calls = 0;
+};
+}  // namespace
+
+extern "C" int acquire_hbg_urma_run(void *handle, const uint64_t *scalars, int32_t count, UrmaRunLease *) {
+    auto &probe = *static_cast<UrmaAcquireProbe *>(handle);
+    EXPECT_EQ(count, 1);
+    EXPECT_NE(scalars, nullptr);
+    ++probe.calls;
+    return probe.backend_rc;
+}
 
 namespace native_admission_test {
 TEST_F(NativeAdmissionTest, ExternalImageIsCopiedAfterOwnedPacketStaging) {
@@ -525,6 +541,225 @@ TEST_F(NativeAdmissionTest, RealHbgCallbackAndOwnedInputsSurviveNativeParkExactl
     EXPECT_TRUE(candidate.empty());
 }
 
+TEST_F(NativeAdmissionTest, UrmaAcquireRefusalsUseHostPrepareCodesAndReleaseCarrier) {
+    struct Case {
+        int backend_rc;
+        bool overlap;
+        int prepare_rc;
+    };
+    for (const auto &c : {
+             Case{COMM_DOMAIN_ADMISSION_STOPPED, false, PTO_RUNTIME_ERR_INVALID_STATE},
+             Case{COMM_DOMAIN_ADMISSION_STOPPED, true, PTO_RUNTIME_ERR_PREPARED_INCOMPATIBLE},
+             Case{COMM_DOMAIN_URMA_CONFIG_INVALID, false, PTO_RUNTIME_ERR_INTERNAL},
+         }) {
+        SCOPED_TRACE(c.prepare_rc);
+        Runner runner;
+        UrmaAcquireProbe probe{c.backend_rc};
+        runner.urma_comm_context()->handle.store(&probe);
+        Attempt predecessor(runner, 0, 20);
+        if (c.overlap) {
+            ASSERT_EQ(predecessor.prepare(), 0);
+            ASSERT_EQ(simpler_launch_run(&runner, predecessor.storage), 0);
+            ASSERT_TRUE(runner.native_run_active());
+        }
+
+        Attempt refused(runner, 1, 21);
+        refused.args.tensor(0).address_space = AddressSpace::DEVICE;
+        refused.args.tensor(0).transfer = TensorTransfer::NONE;
+        refused.args.add_scalar(uint64_t{0x10000});
+        EXPECT_EQ(refused.prepare(), c.prepare_rc);
+        EXPECT_EQ(probe.calls, 1);
+        EXPECT_TRUE(refused.consume_release());
+
+        if (c.overlap) {
+            EXPECT_EQ(simpler_wait_run(&runner, predecessor.storage), 0);
+            EXPECT_EQ(simpler_finalize_run(&runner, predecessor.storage), 0);
+        }
+    }
+}
+
+TEST_F(NativeAdmissionTest, LiveOrdinaryRunStillQueriesTheChipBoundary) {
+    Runner runner;
+    Attempt run(runner, 0, 20);
+    ASSERT_EQ(run.prepare(), 0);
+    ASSERT_EQ(simpler_launch_run(&runner, run.storage), 0);
+    auto &state = *static_cast<NativeRunContext<DeviceRunnerBase> *>(run.storage);
+    auto &prepared = *state.active_execution->prepared;
+    ASSERT_TRUE(state.host_api.urma.domains.empty());
+    prepared.resources_owned = true;
+    prepared.physical_complete = true;
+    EXPECT_EQ(simpler_query_run_completion(&runner, run.storage), SIMPLER_NATIVE_RUN_POLL_NOT_READY);
+    EXPECT_EQ(simpler_finalize_run(&runner, run.storage), 0);
+}
+
+TEST_F(NativeAdmissionTest, ChipBoundaryQueryDoesNotAdvanceTheUrmaDrain) {
+    class QueryRunner final : public Runner {
+    public:
+        bool chip_stopped = false;
+        int queries = 0;
+
+        int poll_execution(const ActiveExecution &) override {
+            ++queries;
+            return chip_stopped ? SIMPLER_NATIVE_RUN_POLL_COMPLETE : SIMPLER_NATIVE_RUN_POLL_NOT_READY;
+        }
+    };
+    class QueueProbe final : public UrmaStoppedQueueScan {
+    public:
+        int scans = 0;
+        bool retired = false;
+
+        UrmaScanState
+        check_once(const std::vector<UrmaDomainLease> &, UrmaWait, const UrmaLaunchPermission &) override {
+            ++scans;
+            return UrmaScanState::READY;
+        }
+        void retire() override { retired = true; }
+    };
+
+    QueryRunner runner;
+    Attempt run(runner, 0, 20);
+    ASSERT_EQ(run.prepare(), 0);
+    ASSERT_EQ(simpler_launch_run(&runner, run.storage), 0);
+    auto &carrier = *static_cast<NativeRunContext<DeviceRunnerBase> *>(run.storage);
+    auto &prepared = *carrier.active_execution->prepared;
+    prepared.resources_owned = true;
+    auto scan = std::make_shared<QueueProbe>();
+    carrier.host_api.urma.stopped_scan = scan;
+    auto owner = std::make_shared<int>(1);
+    const std::weak_ptr<void> held = owner;
+    carrier.host_api.urma.domains.push_back({{}, owner, std::move(owner)});
+
+    EXPECT_EQ(simpler_query_run_completion(&runner, run.storage), SIMPLER_NATIVE_RUN_POLL_NOT_READY);
+    runner.chip_stopped = true;
+    EXPECT_EQ(simpler_query_run_completion(&runner, run.storage), SIMPLER_NATIVE_RUN_POLL_COMPLETE);
+    EXPECT_EQ(runner.queries, 2);
+
+    prepared.physical_complete = true;
+    runner.chip_stopped = false;
+    EXPECT_EQ(simpler_query_run_completion(&runner, run.storage), SIMPLER_NATIVE_RUN_POLL_COMPLETE);
+    EXPECT_EQ(runner.queries, 2);
+
+    // The runner still has to observe the borrowed tail after chip completion.
+    prepared.caller_stream = &runner;
+    EXPECT_EQ(simpler_query_run_completion(&runner, run.storage), SIMPLER_NATIVE_RUN_POLL_NOT_READY);
+    EXPECT_EQ(runner.queries, 3);
+    runner.chip_stopped = true;
+    EXPECT_EQ(simpler_query_run_completion(&runner, run.storage), SIMPLER_NATIVE_RUN_POLL_COMPLETE);
+    EXPECT_EQ(runner.queries, 4);
+
+    prepared.caller_stream = nullptr;
+    prepared.resources_owned = false;
+    EXPECT_EQ(simpler_query_run_completion(&runner, run.storage), SIMPLER_NATIVE_RUN_POLL_COMPLETE);
+    EXPECT_EQ(runner.queries, 4);
+    EXPECT_FALSE(carrier.last_use_proved);
+    EXPECT_TRUE(carrier.host_api.urma.needs_drain());
+    EXPECT_FALSE(held.expired());
+    EXPECT_EQ(scan->scans, 0);
+    EXPECT_FALSE(scan->retired);
+
+    EXPECT_EQ(simpler_finalize_run(&runner, run.storage), 0);
+    EXPECT_EQ(scan->scans, 1);
+    EXPECT_TRUE(scan->retired);
+    EXPECT_TRUE(held.expired());
+}
+
+TEST_F(NativeAdmissionTest, KnownUrmaRunErrorIsObservableBeforeLastUse) {
+    class QueueScan final : public UrmaStoppedQueueScan {
+    public:
+        UrmaScanState state{UrmaScanState::PENDING};
+        std::vector<bool> blocking_modes;
+        bool retired{false};
+
+        UrmaScanState
+        check_once(const std::vector<UrmaDomainLease> &, UrmaWait mode, const UrmaLaunchPermission &) override {
+            blocking_modes.push_back(mode.blocking());
+            // A blocked control launch returns PENDING to the caller without spending another scan budget.
+            return state == UrmaScanState::PENDING && mode.blocking() ? UrmaScanState::LAUNCH_BLOCKED : state;
+        }
+        void retire() override { retired = true; }
+    };
+    class StoppedRunner final : public Runner {
+    public:
+        int stream_rc{0};
+
+        DrainOutcome drain_execution(ActiveExecution &active) override {
+            const auto drained = Runner::drain_execution(active);
+            if (!drained.physical_complete) return drained;
+            active.prepared->physical_complete = true;
+            active.prepared->record_stream_verdict(stream_rc);
+            return DrainOutcome::device_error(stream_rc, true);
+        }
+    };
+    struct Case {
+        int stream_rc;
+        UrmaScanState first_scan;
+        int result;
+    };
+    uint64_t epoch = 20;
+    for (const auto &scenario : {
+             Case{-4371, UrmaScanState::PENDING, -4371},
+             Case{-4371, UrmaScanState::FAILED, -4371},
+             Case{0, UrmaScanState::FAILED, SIMPLER_NATIVE_RUN_URMA_DRAIN_FAILED},
+             Case{0, UrmaScanState::PENDING, SIMPLER_NATIVE_RUN_WAIT_INCOMPLETE},
+         }) {
+        SCOPED_TRACE(scenario.result);
+        StoppedRunner runner;
+        Attempt run(runner, 0, epoch++);
+        ASSERT_EQ(run.prepare(), 0);
+        ASSERT_EQ(simpler_launch_run(&runner, run.storage), 0);
+        auto &carrier = *static_cast<NativeRunContext<DeviceRunnerBase> *>(run.storage);
+        auto scan = std::make_shared<QueueScan>();
+        scan->state = scenario.first_scan;
+        carrier.host_api.urma.stopped_scan = scan;
+        auto owner = std::make_shared<int>(1);
+        const std::weak_ptr<void> held = owner;
+        carrier.host_api.urma.domains.push_back({{}, owner, std::move(owner)});
+        runner.stream_rc = scenario.stream_rc;
+
+        EXPECT_EQ(simpler_wait_run(&runner, run.storage), scenario.result);
+        EXPECT_TRUE(carrier.chip_stopped());
+        EXPECT_FALSE(carrier.last_use_proved);
+        EXPECT_EQ(scan->blocking_modes, (std::vector<bool>{scenario.stream_rc == 0}));
+        scan->state = UrmaScanState::PENDING;
+        EXPECT_EQ(simpler_finalize_run(&runner, run.storage), scenario.result);
+        EXPECT_FALSE(run.empty());
+        EXPECT_FALSE(held.expired());
+        EXPECT_FALSE(scan->retired);
+        EXPECT_EQ(
+            scan->blocking_modes,
+            (std::vector<bool>{scenario.stream_rc == 0, scenario.result == SIMPLER_NATIVE_RUN_WAIT_INCOMPLETE})
+        );
+
+        scan->state = UrmaScanState::READY;
+        const int terminal_rc = scenario.result == SIMPLER_NATIVE_RUN_WAIT_INCOMPLETE ? 0 : scenario.result;
+        EXPECT_EQ(simpler_finalize_run(&runner, run.storage), terminal_rc);
+        EXPECT_TRUE(run.empty());
+        EXPECT_TRUE(held.expired());
+        EXPECT_TRUE(scan->retired);
+        EXPECT_EQ(runner.drain_calls, 1);
+    }
+}
+
+TEST_F(NativeAdmissionTest, SimplerWaitRunIsIdempotentWhenLaunchNotStartedWithUrmaDomains) {
+    Runner runner;
+    Attempt run(runner, 0, 30);
+    ASSERT_EQ(run.prepare(), 0);
+    auto &carrier = *static_cast<NativeRunContext<DeviceRunnerBase> *>(run.storage);
+    carrier.phase.store(NativeRunPhase::Running, std::memory_order_release);
+    carrier.launch_not_started_proven = true;
+    carrier.verdict.code = 0;
+    auto owner = std::make_shared<int>(1);
+    carrier.host_api.urma.domains.push_back({{}, owner, owner});
+    ASSERT_TRUE(carrier.host_api.urma.needs_drain());
+
+    EXPECT_EQ(simpler_wait_run(&runner, run.storage), 0);
+    EXPECT_EQ(simpler_wait_run(&runner, run.storage), 0);
+    EXPECT_EQ(simpler_finalize_run(&runner, run.storage), 0);
+    EXPECT_TRUE(run.consume_release());
+    EXPECT_FALSE(run.consume_release());
+    EXPECT_TRUE(run.empty());
+}
+
 TEST_F(NativeAdmissionTest, RealHbgCallbackSurvivesNativeParkAndAicpuSubmissionFailureExactlyOnce) {
     auto owned_runner = make_fenced_completion_runner(-88);
     Runner &runner = *owned_runner;
@@ -686,7 +921,7 @@ public:
                 auto &args = prepared.kernel_args;
                 const int launch_rc = launch_aicpu_payload(
                     prepared.streams.aicpu, args.launch_payload(), args.launch_payload_bytes(),
-                    host::KernelNames::RunName, 1
+                    host::KernelNames::RunName, 1, &prepared
                 );
                 if (launch_rc != 0) return launch_rc;
                 sink.mark_submitted();
@@ -802,6 +1037,11 @@ TEST_F(NativeAdmissionTest, CallerOwnedPartialSubmissionRetainsItsClaimUntilBoth
     };
     int caller;
     EXPECT_EQ(simpler_submit_run_on_stream(&runner, run.storage, &caller), -4871);
+    SimplerNativeRunState recorded{};
+    ASSERT_EQ(simpler_inspect_run_state(&runner, run.storage, &recorded), 0);
+    EXPECT_EQ(recorded.verdict_origin, SIMPLER_RUN_VERDICT_EXECUTION_STREAM);
+    EXPECT_EQ(recorded.verdict_code, -4871);
+    EXPECT_FALSE(recorded.last_use_proved);
     EXPECT_EQ(runner.native_run_claim_count(), 1u);
     control().stream_sync_rc = -4872;
     EXPECT_EQ(simpler_finalize_run(&runner, run.storage), -4872);

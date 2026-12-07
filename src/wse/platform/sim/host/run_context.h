@@ -102,6 +102,7 @@ struct NativeRunContext {
     bool failure_reported{false};
     int copyback_rc{0};
     bool bindings_released{false};
+    int context_refusal_code{0};
     bool runner_resources_owned{false};
     bool runner_reserved{false};
     bool runner_claimed{false};

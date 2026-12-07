@@ -81,6 +81,7 @@ class DeviceRunner : public DeviceRunnerBase {
     // instead is the single-run poll slot, which a successor's launch takes
     // over and no path restores.
     friend class RunRetentionProbePeer;
+    friend class CalendarFaultTestPeer;
 
 public:
     bool supports_caller_pmu() const override { return SIMPLER_DFX != 0; }
@@ -112,6 +113,11 @@ public:
     int poll_execution(const ActiveExecution &active) override;
     int wait_execution_proofs(ActiveExecution &active) override;
     std::optional<int> progress_execution_proofs(ActiveExecution &active) override;
+    std::optional<int> published_stream_verdict(const PreparedExecution &prepared) const noexcept override;
+    int query_execution_error_nonblocking(const ActiveExecution &active) override;
+    int observe_stopped_execution_verdict(
+        ActiveExecution &active, StreamDeadline deadline, bool *probed = nullptr
+    ) override;
     int retire_completed_execution(ActiveExecution &active) override;
     DrainOutcome drain_execution(ActiveExecution &active) override;
     bool can_accept_run() const override { return !device_unusable_.load(std::memory_order_acquire); }
@@ -206,13 +212,14 @@ public:
     int destroy_comm_stream(void *stream);
 
 private:
-    int run_stream_abort_error(const PreparedExecution &prepared) const;
+    int run_stream_abort_error(PreparedExecution &prepared) const;
+    int calendar_abort_error(const PreparedExecution &prepared, bool include_joined_runs) const noexcept;
     using FaultClock = std::chrono::steady_clock;
     bool arm_calendar_fault(PreparedExecution &prepared, DeviceFaultMonitor &monitor, DeviceTaskFaultWatch notice);
     bool retire_calendar_fault(PreparedExecution &prepared, bool blocking);
     bool calendar_fault_pending(const PreparedExecution &prepared, bool sdk_error = false);
     CalendarFaultRecovery::Outcome recover_calendar_fault(const CalendarFaultRecovery::Run &fault, int failure);
-    int settle_calendar_fault(PreparedExecution &prepared, int sdk_rc);
+    void settle_calendar_fault(PreparedExecution &prepared, int sdk_rc);
     int wait_with_aicpu_fault_watch(PreparedExecution &prepared);
     static std::shared_ptr<SchedulerNotificationStorage>
     make_scheduler_notification_storage(void *context, SchedulerNotificationPurpose purpose);
@@ -273,12 +280,15 @@ private:
     // Admission and recovery execute on different host threads.
     std::atomic<bool> device_unusable_{false};
     // Stream abort discards pending AICore work for every run joined on this pair.
+    // The recovery worker publishes one abort per generation. A nonzero rc publishes its epoch.
+    std::atomic<uint64_t> calendar_stream_abort_epoch_{0};
     std::atomic<int> calendar_stream_abort_rc_{0};
     std::atomic<bool> skip_next_fatal_drain_{false};
     CalendarFaultRecovery calendar_faults_;
     // Order kernel enqueue against abort on the owned AICore stream.
     std::mutex calendar_submit_mu_;
 
+protected:
     // Where each run-resource set is in its run, and which run that is. Per set
     // rather than per runner: with two runs launched a predecessor reaching
     // `Drained` says nothing about a successor still executing. See
@@ -286,7 +296,6 @@ private:
     // check relies on.
     RunProgressSlots run_progress_;
 
-protected:
     /** The progress table holds one slot per run-resource set. */
     ArchRunResourceStaging build_arch_run_resources(size_t granted) override {
         ArchRunResourceStaging staged;

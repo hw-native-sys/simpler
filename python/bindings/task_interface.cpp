@@ -2198,7 +2198,9 @@ NB_MODULE(_task_interface, m) {
 
     nb::exception<DeviceBufferInUse>(m, "_DeviceBufferInUse", PyExc_RuntimeError);
     nb::exception<ExecutionContextRefused>(m, "ExecutionContextRefused", PyExc_RuntimeError);
+    nb::exception<NativeRunWaitIncomplete>(m, "NativeRunWaitIncomplete", PyExc_TimeoutError);
     nb::exception<RunPreparationRefused>(m, "RunPreparationRefused", PyExc_RuntimeError);
+    nb::exception<CommTeardownDeferred>(m, "CommTeardownDeferred", PyExc_RuntimeError);
 
     // --- DataType enum ---
     nb::enum_<DataType>(m, "DataType")
@@ -3811,8 +3813,16 @@ NB_MODULE(_task_interface, m) {
         .def("request", &ChipRunCancelFlag::request);
 
     nb::class_<ChipRun>(m, "_ChipRun")
-        .def("done", &ChipRun::done)
+        .def("done", &ChipRun::done, nb::call_guard<nb::gil_scoped_release>())
+        .def("_done_nonblocking", &ChipRun::done_nonblocking, nb::call_guard<nb::gil_scoped_release>())
         .def("_progress_observation", &ChipRun::progress_observation, nb::call_guard<nb::gil_scoped_release>())
+        .def(
+            "_progress_observation_nonblocking", &ChipRun::progress_observation_nonblocking,
+            nb::call_guard<nb::gil_scoped_release>()
+        )
+        .def_prop_ro("_verdict_probe_pending", &ChipRun::verdict_probe_pending)
+        .def("_probe_stopped_verdict", &ChipRun::probe_stopped_verdict, nb::call_guard<nb::gil_scoped_release>())
+        .def("_observe_ended_error", &ChipRun::observe_ended_error, nb::call_guard<nb::gil_scoped_release>())
         .def("activate", &ChipRun::activate)
         .def(
             "bind_peer_cancel",
@@ -3820,6 +3830,7 @@ NB_MODULE(_task_interface, m) {
                 self.bind_peer_cancel(reinterpret_cast<const int32_t *>(address));
             }
         )
+        .def("detach_peer_cancel", &ChipRun::detach_peer_cancel, nb::call_guard<nb::gil_scoped_release>())
         .def("abandon", &ChipRun::abandon, nb::call_guard<nb::gil_scoped_release>())
         .def_prop_ro("launched", &ChipRun::launched)
         .def_prop_ro("_execution_ended", &ChipRun::execution_ended)
@@ -3852,14 +3863,10 @@ NB_MODULE(_task_interface, m) {
             "device rather than polling, as does one past the clock's range. Rejects NaN. Returns whether the run "
             "reached terminal; raises the run's error."
         )
-        .def(
-            "_raise_if_failed",
-            [](ChipRun &self) {
-                if (!self.done()) throw std::logic_error("ChipRun is not terminal");
-                (void)self.wait_until(ChipRun::Deadline::max());
-            },
-            nb::call_guard<nb::gil_scoped_release>()
-        );
+        .def_prop_ro("_error_finish_deferred", &ChipRun::error_finish_deferred)
+        .def_prop_ro("_generic_observation_error", &ChipRun::generic_observation_error)
+        .def_prop_ro("_retryable_cleanup_retained", &ChipRun::retryable_cleanup_retained)
+        .def("_raise_if_failed", &ChipRun::raise_if_failed, nb::call_guard<nb::gil_scoped_release>());
 
     // --- ChipWorker ---
     bind_native_submission(m);

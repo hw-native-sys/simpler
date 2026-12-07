@@ -1047,16 +1047,20 @@ set(NATIVE_ADMISSION_INCLUDES
     ${SIMPLER_COMMON_PLATFORM_DIR}/sim/sim_context
     ${SIMPLER_SRC}/common/log
     ${SIMPLER_SRC}/common/worker)
+set(HBG_NATIVE_ADMISSION_SOURCES
+    ${NATIVE_ADMISSION_SOURCES}
+    ${CMAKE_SOURCE_DIR}/support/native_admission/hbg_preparation.cpp
+    ${SIMPLER_SRC}/@arch@/runtime/host_build_graph/host/runtime_maker.cpp
+    ${_hbg_orch_host_sources}
+    ${HBG_HOST_DIR}/dep_gen_host_graph.cpp
+    ${HBG_HOST_DIR}/host_phase_trace.cpp
+    ${HBG_SHARED_RUNTIME_SOURCES}
+    ${SIMPLER_COMMON_PLATFORM_DIR}/shared/aicpu/args_dump_aicpu.cpp)
+set(A5_HBG_NATIVE_ADMISSION_SOURCES
+    ${SIMPLER_SRC}/a5/runtime/host_build_graph/host/profiling.cpp)
 hbg_case(test_native_admission.cpp
-    SOURCES ${NATIVE_ADMISSION_SOURCES}
-        ${CMAKE_SOURCE_DIR}/support/native_admission/hbg_preparation.cpp
-        ${CMAKE_CURRENT_SOURCE_DIR}/test_native_admission_hbg.cpp
-        ${SIMPLER_SRC}/@arch@/runtime/host_build_graph/host/runtime_maker.cpp
-        ${_hbg_orch_host_sources}
-        ${HBG_HOST_DIR}/dep_gen_host_graph.cpp
-        ${HBG_HOST_DIR}/host_phase_trace.cpp
-        ${HBG_SHARED_RUNTIME_SOURCES}
-        ${SIMPLER_COMMON_PLATFORM_DIR}/shared/aicpu/args_dump_aicpu.cpp
+    SOURCES ${HBG_NATIVE_ADMISSION_SOURCES} test_native_admission_hbg.cpp
+    A5_SOURCES ${A5_HBG_NATIVE_ADMISSION_SOURCES}
     INCLUDES_BEFORE ${NATIVE_ADMISSION_INCLUDES}
     DEFINES SIMPLER_RUNTIME_NAME="host_build_graph"
     LINK @arch@_ut_support ${CMAKE_DL_LIBS})
@@ -1069,10 +1073,6 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
             "-Wl,--wrap=publish_run_image_impl" "-Wl,--wrap=release_run_bindings_impl")
     endforeach()
 endif()
-if(TARGET test_a5_hbg_native_admission)
-    target_sources(test_a5_hbg_native_admission PRIVATE
-        ${SIMPLER_SRC}/a5/runtime/host_build_graph/host/profiling.cpp)
-endif()
 tmr_case(test_native_admission.cpp
     SOURCES ${NATIVE_ADMISSION_SOURCES}
         ${CMAKE_SOURCE_DIR}/support/native_admission/tmr_preparation.cpp
@@ -1081,6 +1081,18 @@ tmr_case(test_native_admission.cpp
     INCLUDES_BEFORE ${NATIVE_ADMISSION_INCLUDES}
     DEFINES SIMPLER_RUNTIME_NAME="tensormap_and_ringbuffer"
     LINK @arch@_ut_support ${CMAKE_DL_LIBS})
+
+foreach(_urma_native_case IN ITEMS test_urma_native_run.cpp test_native_run_verdict_and_wait.cpp)
+    hbg_case(${_urma_native_case} ARCHS a5 TIMEOUT 30
+        SOURCES ${HBG_NATIVE_ADMISSION_SOURCES} ${A5_HBG_NATIVE_ADMISSION_SOURCES}
+            ${SIMPLER_SRC}/a5/platform/onboard/host/device_runner.cpp
+            ${CMAKE_SOURCE_DIR}/a5/runtime/host_build_graph/urma_fault_kernel.cpp
+        INCLUDES_BEFORE ${NATIVE_ADMISSION_INCLUDES}
+        INCLUDES ${SIMPLER_SRC}/a5/runtime/host_build_graph/aicore ${SIMPLER_SRC}/a5/runtime/host_build_graph/aicpu
+            ${SIMPLER_SRC}/a5/platform/sim/aicore
+        DEFINES SIMPLER_RUNTIME_NAME="host_build_graph" CONTEXT_ARCH_A5=1
+        LINK a5_ut_support ${CMAKE_DL_LIBS})
+endforeach()
 
 add_library(native_observation_orch MODULE
     ${CMAKE_SOURCE_DIR}/support/native_admission/framework_observation_orch.cpp)
@@ -1251,6 +1263,8 @@ platform_case(test_incore_dispatch.cpp PER_ARCH PER_RUNTIME
         ${SIMPLER_SRC}/@arch@/runtime/@runtime@/runtime
         ${SIMPLER_SRC}/@arch@/runtime/@runtime@/common
         ${SIMPLER_SRC}/@arch@/platform/sim/aicore)
+simpler_ut_includes(a5 host_build_graph host a5_hbg_incore_dispatch_includes)
+target_include_directories(test_a5_hbg_incore_dispatch PRIVATE ${a5_hbg_incore_dispatch_includes})
 target_compile_definitions(test_a5_hbg_incore_dispatch PRIVATE TEST_CALENDAR_DISPATCH=1)
 foreach(arch a2a3 a5)
     foreach(tag hbg tmr)
@@ -1276,6 +1290,8 @@ foreach(arch a2a3 a5)
         simpler_runtime_from_tag("${tag}" runtime)
         set(aicore_dir ${SIMPLER_SRC}/${arch}/runtime/${runtime}/aicore)
         if(arch STREQUAL "a5" AND tag STREQUAL "hbg")
+            simpler_ut_includes(${arch} ${runtime} host aicore_includes)
+            target_include_directories(test_a5_hbg_abort_aicore_startup PRIVATE ${aicore_includes})
             target_sources(test_a5_hbg_abort_aicore_startup PRIVATE
                 ${aicore_dir}/entry.cpp
                 ${aicore_dir}/unprofiled.cpp

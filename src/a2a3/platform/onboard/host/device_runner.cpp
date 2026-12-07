@@ -922,7 +922,7 @@ LaunchTransactionResult DeviceRunner::launch_run(PreparedExecution &prepared, La
                 (void)mark_run_boundary(RunBoundaryMarks::Position::AicoreStart, prepared.identity, streams.aicore);
 
             LOG_INFO("=== launch_aicore_kernel ===");
-            int launch_rc = launch_aicore_kernel(streams.aicore, prepared.kernel_args);
+            int launch_rc = launch_aicore_kernel(streams.aicore, prepared);
             if (launch_rc != 0) {
                 LOG_ERROR("launch_aicore_kernel failed: %d", launch_rc);
                 if (!prepared.caller_owns_submission) recover_device_or_mark_unusable(launch_rc);
@@ -939,7 +939,7 @@ LaunchTransactionResult DeviceRunner::launch_run(PreparedExecution &prepared, La
             STRACE_HOST_SPAN_AT("chip.run.runner_run.aicpu_launch", STRACE_NOW_NS(), 0, 2);
             int launch_rc = launch_aicpu_payload(
                 streams.aicpu, prepared.kernel_args.launch_payload(), prepared.kernel_args.launch_payload_bytes(),
-                host::KernelNames::RunName, aicpu_launch_n
+                host::KernelNames::RunName, aicpu_launch_n, &prepared
             );
             if (launch_rc != 0) {
                 LOG_ERROR("launch_aicpu_payload (main) failed: %d", launch_rc);
@@ -986,17 +986,17 @@ LaunchTransactionResult DeviceRunner::launch_run(PreparedExecution &prepared, La
 }
 
 int DeviceRunner::queue_own_boundary_wait(PreparedExecution &prepared, rtStream_t aicpu_stream, void *core_done) {
-    if (prepared.caller_owns_submission) return aclrtStreamWaitEvent(static_cast<aclrtStream>(aicpu_stream), core_done);
     const aclError wait_rc = aclrtStreamWaitEvent(static_cast<aclrtStream>(aicpu_stream), core_done);
     // The API documents no guarantee that a failure means the wait was not
     // queued, so the reference is committed either way: a revoked reservation
     // would let this run's own boundary events be destroyed while its stream may
     // still name one.
-    int commit_rc = commit_boundary_wait(QueuedStreamWaits::Shape::Own, prepared);
+    const int commit_rc =
+        prepared.caller_owns_submission ? 0 : commit_boundary_wait(QueuedStreamWaits::Shape::Own, prepared);
     if (wait_rc != ACL_SUCCESS) {
         LOG_ERROR("aclrtStreamWaitEvent (own AICore boundary) failed: %d", static_cast<int>(wait_rc));
         ACL_LOG_ERROR_DETAIL(wait_rc);
-        return static_cast<int>(wait_rc);
+        return prepared.record_stream_verdict(wait_rc);
     }
     return commit_rc;
 }
@@ -1020,7 +1020,7 @@ int DeviceRunner::queue_cross_run_wait(
     if (wait_rc != ACL_SUCCESS) {
         LOG_ERROR("aclrtStreamWaitEvent (predecessor whole-operator boundary) failed: %d", static_cast<int>(wait_rc));
         ACL_LOG_ERROR_DETAIL(wait_rc);
-        return static_cast<int>(wait_rc);
+        return prepared.record_stream_verdict(wait_rc);
     }
     if (commit_rc != 0) return commit_rc;
     // Recorded immediately behind the wait, so it completes when the wait is
@@ -1036,7 +1036,7 @@ int DeviceRunner::reap_run(PreparedExecution &prepared, int *diagnostics_rc) {
     }
     const DfxRunConfig &dfx = prepared.dfx;
     const uint32_t pipeline_slot = prepared.pipeline_slot;
-    int rc = wait_run_fence(prepared);
+    const int rc = wait_run_fence(prepared);
     if (rc != 0) {
         log_run_failure(prepared, rc);
         // The fence wait surfaces the AICore op-timeout (STARS-reaped op ->

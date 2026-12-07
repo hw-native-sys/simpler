@@ -103,7 +103,7 @@ thread_local const NativeRunContext<SimDeviceRunnerBase> *trace_retirement_fault
 
 void *operator new(std::size_t bytes) {
     if (sample_trace_allocation && trace_allocation_bytes == 0) trace_allocation_bytes = bytes;
-    if (trace_retirement_fault_owner != nullptr && trace_retirement_fault_owner->physical_complete &&
+    if (trace_retirement_fault_owner != nullptr && trace_retirement_fault_owner->last_use_proved &&
         trace_retirement_fault_owner->runner_claimed && bytes == trace_allocation_bytes) {
         trace_retirement_fault_owner = nullptr;
         ++trace_allocation_failures;
@@ -394,20 +394,10 @@ struct PreparedRun {
     }
 
     NativeRunPhase phase() const { return state()->phase.load(std::memory_order_acquire); }
-    int completion_rc() const { return state()->completion_rc; }
+    int verdict_code() const { return state()->verdict.code; }
     /** What the caller's sink holds, read as a value rather than as storage. */
     int32_t acceptance() const { return accepted; }
 };
-
-/**
- * The value `completion_rc` carries before any phase writes one.
- *
- * Not zero: `NativeRunContext` initializes it to -1 so that "no result yet" is
- * distinguishable from "completed with 0". A capacity refusal must leave this
- * sentinel exactly as prepare left it, which is a different claim from leaving
- * it at some benign value.
- */
-constexpr int kNoCompletionYet = -1;
 
 }  // namespace
 
@@ -424,7 +414,9 @@ TEST(DiagnosticCapacityRefusalPhaseTest, ARefusedRunLaunchesOnceCapacityReturns)
     EXPECT_EQ(simpler_query_run_completion(&run.runner, run.storage.handle()), SIMPLER_NATIVE_RUN_POLL_COMPLETE);
     EXPECT_EQ(run.phase(), NativeRunPhase::Prepared)
         << "a refusal that submitted nothing latched a phase the next launch refuses";
-    EXPECT_EQ(run.completion_rc(), kNoCompletionYet) << "a run that never started carries a completion code";
+    EXPECT_EQ(run.state()->verdict.origin, VerdictOrigin::None);
+    EXPECT_FALSE(run.state()->verdict.stream_settled);
+    EXPECT_FALSE(run.state()->execution_drain_finished);
     EXPECT_EQ(run.acceptance(), kUnaccepted) << "a run that submitted nothing was published to its caller as accepted";
 
     // Capacity comes back, and the *same* carrier launches. Under the defect
@@ -434,7 +426,7 @@ TEST(DiagnosticCapacityRefusalPhaseTest, ARefusedRunLaunchesOnceCapacityReturns)
     EXPECT_EQ(run.launch(), 0) << "the retry was refused rather than launched";
     EXPECT_EQ(run.runner.launch_calls, 2) << "the retry never reached the runner";
     EXPECT_EQ(run.phase(), NativeRunPhase::Running);
-    EXPECT_EQ(run.completion_rc(), 0);
+    EXPECT_EQ(run.verdict_code(), 0);
     // The retry's permit was re-minted and consumed by the transaction, which
     // only a matching receipt could have come out of — and only that receipt
     // publishes acceptance.
@@ -473,7 +465,7 @@ TEST(DiagnosticCapacityRefusalPhaseTest, ASubmissionThatMayHaveReachedTheDeviceI
     const int rc = run.launch();
     EXPECT_EQ(rc, SIMPLER_RUNTIME_ERR_DIAGNOSTIC_CAPACITY_FULL);
     EXPECT_NE(run.phase(), NativeRunPhase::Prepared) << "a partial submission was left launchable again";
-    EXPECT_EQ(run.completion_rc(), rc) << "a run that may own device work carries no completion code";
+    EXPECT_EQ(run.verdict_code(), rc) << "a run that may own device work carries no completion code";
     EXPECT_EQ(run.acceptance(), kUnaccepted) << "a transaction that minted no receipt published an acceptance";
 
     EXPECT_NE(run.finalize(), 0) << "a partial submission retired as though it had succeeded";
@@ -489,7 +481,8 @@ TEST(DiagnosticCapacityRefusalPhaseTest, RepeatedRefusalsLeaveTheCarrierLaunchab
     for (int attempt = 0; attempt < 4; attempt++) {
         EXPECT_EQ(run.launch(), SIMPLER_RUNTIME_ERR_DIAGNOSTIC_CAPACITY_FULL) << "attempt " << attempt;
         EXPECT_EQ(run.phase(), NativeRunPhase::Prepared) << "attempt " << attempt;
-        EXPECT_EQ(run.completion_rc(), kNoCompletionYet) << "attempt " << attempt;
+        EXPECT_EQ(run.state()->verdict.origin, VerdictOrigin::None) << "attempt " << attempt;
+        EXPECT_FALSE(run.state()->execution_drain_finished);
     }
     run.runner.refuse_for_capacity = false;
     EXPECT_EQ(run.launch(), 0);
@@ -559,11 +552,11 @@ TEST(DiagnosticCapacityRefusalPhaseTest, PhysicalProgressExceptionsPreserveTheUn
                 EXPECT_EQ(run.runner.progress_exception_calls, 1);
                 EXPECT_EQ(run.state()->runtime.get(), runtime_owner);
                 EXPECT_EQ(run.state()->active_execution.get(), execution_owner);
-                EXPECT_FALSE(run.state()->physical_complete);
+                EXPECT_FALSE(run.state()->last_use_proved);
                 EXPECT_FALSE(run.state()->execution_retired);
-                EXPECT_FALSE(run.state()->result_observed);
+                EXPECT_FALSE(run.state()->execution_drain_finished);
                 EXPECT_EQ(run.phase(), NativeRunPhase::Running);
-                EXPECT_EQ(run.completion_rc(), 0);
+                EXPECT_EQ(run.verdict_code(), 0);
                 EXPECT_TRUE(run.runner.claim_held_by(run.storage.handle()));
                 EXPECT_TRUE(run.runner.active_for_drain);
                 EXPECT_EQ(run.runner.drain_calls, poll_fault ? 0 : 1);
@@ -574,7 +567,7 @@ TEST(DiagnosticCapacityRefusalPhaseTest, PhysicalProgressExceptionsPreserveTheUn
                 );
                 if (blocking) ASSERT_EQ(simpler_wait_run_completion(&run.runner, run.storage.handle()), 0);
                 else ASSERT_EQ(simpler_poll_run(&run.runner, run.storage.handle()), SIMPLER_NATIVE_RUN_POLL_COMPLETE);
-                EXPECT_TRUE(run.state()->physical_complete);
+                EXPECT_TRUE(run.state()->last_use_proved);
                 EXPECT_TRUE(run.state()->execution_retired);
                 EXPECT_FALSE(run.runner.claim_held_by(run.storage.handle()));
                 EXPECT_FALSE(run.runner.active_for_drain);
@@ -651,7 +644,7 @@ TEST(DiagnosticCapacityRefusalPhaseTest, TraceAllocationFailureKeepsStagingAndRe
                 const int expected_rc = blocking ? static_cast<int>(PTO_RUNTIME_ERR_INTERNAL) :
                                                    static_cast<int>(SIMPLER_NATIVE_RUN_POLL_ERROR);
                 bool ok = !escaped && injected && rc == expected_rc && retained_result && staging_owned &&
-                          run.state()->physical_complete && run.runner.claim_held_by(run.storage.handle()) &&
+                          run.state()->last_use_proved && run.runner.claim_held_by(run.storage.handle()) &&
                           run.state()->runtime.get() == runtime_owner &&
                           run.state()->active_execution.get() == execution_owner &&
                           std::all_of(output.begin(), output.end(), [](unsigned char value) {
@@ -715,17 +708,17 @@ TEST(DiagnosticCapacityRefusalPhaseTest, ResultRetentionAllocationFailureRetries
         EXPECT_EQ(rc, PTO_RUNTIME_ERR_INTERNAL);
         EXPECT_EQ(run.runner.drain_calls, 1);
         EXPECT_EQ(run.runner.empty_drain_calls, 0);
-        EXPECT_TRUE(run.state()->physical_complete);
+        EXPECT_TRUE(run.state()->last_use_proved);
         EXPECT_FALSE(run.state()->execution_retired);
         EXPECT_EQ(run.phase(), NativeRunPhase::Running);
         EXPECT_EQ(run.state()->runtime.get(), runtime_owner);
         EXPECT_EQ(run.state()->active_execution.get(), active_owner);
         EXPECT_TRUE(run.runner.claim_held_by(run.storage.handle()));
-        EXPECT_EQ(run.completion_rc(), 0);
+        EXPECT_EQ(run.verdict_code(), 0);
         std::fprintf(
             stderr, "SIM_RETENTION entry=%s consumed=%d escaped=%d rc=%d drains=%d physical=%d retired=%d\n",
             blocking ? "wait_completion" : "poll", consumed, escaped, rc, run.runner.drain_calls,
-            run.state()->physical_complete, run.state()->execution_retired
+            run.state()->last_use_proved, run.state()->execution_retired
         );
         if (blocking) EXPECT_EQ(simpler_wait_run_completion(&run.runner, run.storage.handle()), 0);
         else EXPECT_EQ(simpler_poll_run(&run.runner, run.storage.handle()), SIMPLER_NATIVE_RUN_POLL_COMPLETE);
@@ -763,9 +756,9 @@ TEST(DiagnosticCapacityRefusalPhaseTest, ObserversReuseConsumedDrainAndKeepItsBu
             ASSERT_EQ(run.launch(), 0);
             run.runner.fail_result_retention = true;
             ASSERT_EQ(simpler_poll_run(&run.runner, run.storage.handle()), SIMPLER_NATIVE_RUN_POLL_ERROR);
-            ASSERT_TRUE(run.state()->physical_complete);
+            ASSERT_TRUE(run.state()->last_use_proved);
             EXPECT_FALSE(run.state()->execution_retired);
-            EXPECT_EQ(run.completion_rc(), business_rc);
+            EXPECT_EQ(run.verdict_code(), business_rc);
             if (!finalize_directly) {
                 EXPECT_EQ(simpler_wait_run(&run.runner, run.storage.handle()), business_rc);
                 EXPECT_EQ(simpler_poll_run(&run.runner, run.storage.handle()), SIMPLER_NATIVE_RUN_POLL_COMPLETE);
@@ -791,7 +784,7 @@ TEST(DiagnosticCapacityRefusalPhaseTest, StrongWaitThenPollStillFinishesExecutio
     ASSERT_EQ(run.launch(), 0);
     ASSERT_EQ(simpler_wait_run(&run.runner, run.storage.handle()), 0);
     ASSERT_EQ(run.phase(), NativeRunPhase::Complete);
-    EXPECT_TRUE(run.state()->physical_complete);
+    EXPECT_TRUE(run.state()->last_use_proved);
     EXPECT_FALSE(run.state()->execution_retired);
     EXPECT_TRUE(run.runner.claim_held_by(run.storage.handle()));
     ASSERT_EQ(simpler_poll_run(&run.runner, run.storage.handle()), SIMPLER_NATIVE_RUN_POLL_COMPLETE);
@@ -981,7 +974,7 @@ TEST(DiagnosticCapacityRefusalPhaseTest, ClockExportFollowsItsRootAfterSlotReuse
     ASSERT_TRUE(run.runner.host_clock_alignment_log_required(0));
     ASSERT_EQ(run.launch(), 0);
     ASSERT_EQ(simpler_wait_run_completion(&run.runner, run.storage.handle()), 0);
-    EXPECT_EQ(run.completion_rc(), 0);
+    EXPECT_EQ(run.verdict_code(), 0);
     EXPECT_EQ(runner_records(), 1u);
     const auto target = directory / ("host_clock_alignment." + std::to_string(getpid()) + ".log");
     EXPECT_FALSE(std::filesystem::exists(target));
@@ -1039,7 +1032,7 @@ void check_sim_finalize_prefix_allocation_failure(bool launched, bool delivery_e
         ASSERT_EQ(run.launch(), 0);
     }
     const auto phase = run.phase();
-    const auto completion = run.completion_rc();
+    const auto completion = run.verdict_code();
     const auto acceptance = run.acceptance();
     const auto *prepared_owner = run.state()->prepared_execution.get();
     const auto *active_owner = run.state()->active_execution.get();
@@ -1075,7 +1068,7 @@ void check_sim_finalize_prefix_allocation_failure(bool launched, bool delivery_e
     ASSERT_EQ(run.state()->magic, NativeRunContext<SimDeviceRunnerBase>::kMagic);
     EXPECT_EQ(std::memcmp(carrier.data(), run.storage.handle(), carrier.size()), 0);
     EXPECT_EQ(run.phase(), phase);
-    EXPECT_EQ(run.completion_rc(), completion);
+    EXPECT_EQ(run.verdict_code(), completion);
     EXPECT_EQ(run.acceptance(), acceptance);
     EXPECT_EQ(run.state()->prepared_execution.get(), prepared_owner);
     EXPECT_EQ(run.state()->active_execution.get(), active_owner);
@@ -1127,8 +1120,8 @@ TEST(SimRunBindingFailure, WaitFailureKeepsTheRunDrainable) {
     const int rc = simpler_wait_run(&run.runner, run.storage.handle());
     reject_device_binding = false;
     EXPECT_EQ(rc, SIMPLER_NATIVE_RUN_WAIT_INCOMPLETE);
-    EXPECT_FALSE(run.state()->result_observed);
-    EXPECT_FALSE(run.state()->physical_complete);
+    EXPECT_FALSE(run.state()->execution_drain_finished);
+    EXPECT_FALSE(run.state()->last_use_proved);
     EXPECT_EQ(run.phase(), NativeRunPhase::Running);
     EXPECT_EQ(run.runner.drain_calls, 0);
     EXPECT_TRUE(run.runner.claim_held_by(run.storage.handle()));

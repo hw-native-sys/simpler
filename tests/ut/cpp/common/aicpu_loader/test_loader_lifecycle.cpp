@@ -470,11 +470,20 @@ TEST_F(LoadOwnership, InvalidPacketSizeFailsBeforeRtsSubmission) {
     ASSERT_EQ(Init(loader), 0);
     uint64_t payload = 0;
     const int launches = state.launches;
-    EXPECT_NE(loader.LaunchBuiltInOp(nullptr, &payload, 0, 1, host::KernelNames::RunName), 0);
+    int sdk_error = 1;
+    EXPECT_NE(loader.LaunchBuiltInOp(nullptr, &payload, 0, 1, host::KernelNames::RunName, &sdk_error), 0);
+    EXPECT_EQ(sdk_error, 0);
     EXPECT_NE(
         loader.LaunchBuiltInOp(nullptr, &payload, static_cast<size_t>(UINT32_MAX) + 1, 1, host::KernelNames::RunName), 0
     );
     EXPECT_EQ(state.launches, launches);
+    state.launch_error = 507018;
+    EXPECT_EQ(
+        loader.LaunchBuiltInOp(nullptr, &payload, sizeof(payload), 1, host::KernelNames::RunName, &sdk_error), 507018
+    );
+    EXPECT_EQ(sdk_error, 507018);
+    EXPECT_EQ(state.launches, launches + 1);
+    state.launch_error = 0;
     EXPECT_EQ(Finalize(loader), 0);
 }
 }  // namespace

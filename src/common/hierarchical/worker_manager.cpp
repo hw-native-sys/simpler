@@ -1912,6 +1912,9 @@ void LocalMailboxEndpoint::wait_control_done(const char *op_name, double timeout
     if (err != 0) {
         std::string msg = read_error_msg(mbox());
         write_mailbox_state(MailboxState::IDLE);
+        if (err == MAILBOX_ERROR_DEFERRED) {
+            throw CommTeardownDeferred(std::string(op_name) + " deferred on child: " + msg);
+        }
         throw std::runtime_error(std::string(op_name) + " failed on child: " + msg);
     }
     write_mailbox_state(MailboxState::IDLE);

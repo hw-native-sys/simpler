@@ -81,6 +81,7 @@ struct LaneConfig {
     int32_t cluster_lane;
     uint32_t cluster_count;
     uint32_t aiv_per_cluster;
+    uint32_t urma_sender_plus_one;
     PERCOUNTER_SSBUF PercounterSsbufRegion *ssbuf;
     PERCOUNTER_SSBUF PercounterInvocationContext *lane_context;
 
@@ -474,6 +475,13 @@ inline __aicore__ AicoreWorkWindow run_percounter_lane(
     cfg.cluster_lane = coordinate.cluster_lane;
     cfg.cluster_count = static_cast<uint32_t>(cluster_count);
     cfg.aiv_per_cluster = static_cast<uint32_t>(aiv_per_cluster);
+    if (control->urma.count != 0 && !is_aic) {
+#if defined(__CCE_AICORE__) && defined(__DAV_VEC__)
+        cfg.urma_sender_plus_one = static_cast<uint32_t>(get_block_idx() * get_subblockdim() + get_subblockid()) + 1;
+#else
+        cfg.urma_sender_plus_one = cfg.cluster_index * cfg.aiv_per_cluster + cfg.cluster_lane;
+#endif
+    }
 
     // Lane setup precedes the first calendar range.
     dsb((mem_dsb_t)0);

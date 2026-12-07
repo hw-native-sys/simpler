@@ -95,15 +95,15 @@ lane 自身不判断整图完成：拥有 pending 的 lane 继续留在 checkpoi
 登记错误、非法 token、条件溢出沿现有错误通道返回，不能发布为成功。
 异常终止不代表外部通信引擎已经完成；通信资源仍遵守平台的 teardown 证明。
 
-Graph 的设备载体由 percounter 自己的 bind 发布：真机使用 launch envelope，
-模拟器使用本次 run 的快照。HBG 的 native Graph 路径不承担 percounter 的 AICPU 物化职责。
+HBG 在 bind 时发布 Graph。AICPU 根据本次调用准备参数，日历 lane 执行已就绪的 Graph 行。
 
 ## 验收
 
-`tests/st/a5/percounter/defer_wait` 覆盖普通/SPMD/MIX/cohort/Graph/谓词形状、
-超过原固定槽数的等待任务，以及 notifier 排在满候选窗口之后的情况。
-该 runtime 不参加默认构建；这些 scene 用例需显式构建 percounter，并使用 `--manual include`。
-共享形状测试以输入参数分别验证 HBG 的 64 条条件和 percounter 的 4 条条件。
+`tests/st/a5/host_build_graph/defer_wait_shapes` 验证普通/SPMD/MIX/cohort/Graph/谓词形状。
+`tests/st/a5/host_build_graph/async_completion` 验证 64 条条件的容量、Counter 通知和 SDMA 完成。
+URMA 设备侧单测验证发送者与队列行匹配，以及 CQ 结算时的回绕和错误处理。
+Host 发布日历时将本次 Run 的 URMA 通信域写入绑定表，设备据此提交请求。没有 URMA 域时绑定表为空。
+Host 源 URMA 传输已在 DT 的 UB 链路验证，A5 HCCS 链路仍待实机验证。
 CPU 测试还验证末尾 defer 的退出门槛和 group 乱序结算。
 
 性能比较分别报告无 defer 的主线 percounter 与当前实现，以及含 defer 的对应工作负载。

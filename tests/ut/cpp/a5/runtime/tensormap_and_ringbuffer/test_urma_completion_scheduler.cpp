@@ -15,6 +15,7 @@
 #include <cstdint>
 #include <memory>
 
+#include "../urma_queue_fixture.h"
 #include "async_wait.h"
 #include "backend/urma/urma_completion_scheduler.h"
 #include "scheduler/scheduler.h"
@@ -33,56 +34,11 @@ CompletionPollResult poll_urma_event(uint32_t row, uint32_t target_bb, uint32_t 
     );
 }
 
-constexpr uint32_t kRows = 8;
-constexpr uint32_t kDepth = 8;
-constexpr uint32_t kCqeWords = 16;
+using simpler::test::kDepth;
+using simpler::test::kRows;
+using simpler::test::TestCqe;
 
-struct alignas(64) TestCqe {
-    std::array<uint32_t, kCqeWords> words{};
-};
-
-struct WorkspaceFixture {
-    UrmaInfo info{};
-    std::array<UrmaWQCtx, kRows> sq{};
-    std::array<UrmaCqCtx, kRows> cq{};
-    std::array<uint32_t, kRows> sq_head{};
-    std::array<uint32_t, kRows> sq_tail{};
-    std::array<uint32_t, kRows> sq_doorbell{};
-    std::array<uint32_t, kRows> cq_tail{};
-    std::array<uint32_t, kRows> cq_doorbell{};
-    std::array<std::array<TestCqe, kDepth>, kRows> entries{};
-
-    WorkspaceFixture() {
-        info.rowsPerPeer = 4;
-        info.rankCount = 2;
-        info.sqPtr = reinterpret_cast<uint64_t>(sq.data());
-        info.scqPtr = reinterpret_cast<uint64_t>(cq.data());
-        info.layout = static_cast<decltype(info.layout)>(0);
-        info.jettyCount = kRows;
-        info.jettiesPerCore = 2;
-        for (uint32_t row = 0; row < kRows; ++row) {
-            sq[row].bufAddr = reinterpret_cast<uint64_t>(entries[row].data());
-            sq[row].wqeShiftSize = 6;
-            sq[row].depth = kDepth;
-            sq[row].headAddr = reinterpret_cast<uint64_t>(&sq_head[row]);
-            sq[row].tailAddr = reinterpret_cast<uint64_t>(&sq_tail[row]);
-            sq[row].dbAddr = reinterpret_cast<uint64_t>(&sq_doorbell[row]);
-            cq[row].bufAddr = reinterpret_cast<uint64_t>(entries[row].data());
-            cq[row].cqeShiftSize = 6;
-            cq[row].depth = kDepth;
-            cq[row].tailAddr = reinterpret_cast<uint64_t>(&cq_tail[row]);
-            cq[row].dbAddr = reinterpret_cast<uint64_t>(&cq_doorbell[row]);
-        }
-    }
-
-    uint64_t addr() { return reinterpret_cast<uint64_t>(&info); }
-
-    void set_cqe(uint32_t row, uint32_t sequence, bool ready, uint32_t status = 0, uint32_t substatus = 0) {
-        const uint32_t lap_owner = (sequence / kDepth) & 1u;
-        const uint32_t owner = ready ? lap_owner ^ 1u : lap_owner;
-        entries[row][sequence & (kDepth - 1)].words[0] = (owner << 2) | (substatus << 16) | (status << 24);
-    }
-
+struct WorkspaceFixture : simpler::test::UrmaQueueFixture {
     CompletionPollResult poll(uint32_t row, uint32_t target_bb, uint32_t target_cqe) {
         return poll_urma_event(row, target_bb, target_cqe, addr());
     }
@@ -132,8 +88,8 @@ TEST(A5UrmaCompletionScheduler, MissingSqTailFails) {
 
 TEST(A5UrmaCompletionScheduler, IndependentBbAndCqeTargetsArePublished) {
     WorkspaceFixture fixture;
-    fixture.set_cqe(0, 0, true);
-    fixture.set_cqe(0, 1, true);
+    fixture.set_cqe(0, 0, true, 0, 0, 1);
+    fixture.set_cqe(0, 1, true, 0, 0, 4);
 
     EXPECT_EQ(fixture.poll(0, 5, 2).state, CompletionPollState::READY);
     EXPECT_EQ(fixture.sq_tail[0], 5u);
@@ -143,8 +99,8 @@ TEST(A5UrmaCompletionScheduler, IndependentBbAndCqeTargetsArePublished) {
 
 TEST(A5UrmaCompletionScheduler, GenericCompletionConditionForwardsCqeTarget) {
     WorkspaceFixture fixture;
-    fixture.set_cqe(6, 0, true);
-    fixture.set_cqe(6, 1, true);
+    fixture.set_cqe(6, 0, true, 0, 0, 1);
+    fixture.set_cqe(6, 1, true, 0, 0, 4);
     CompletionCondition condition{};
     condition.addr = ((static_cast<uint64_t>(6) << 32) | 5);
     condition.backend_cookie = fixture.addr();
@@ -156,14 +112,81 @@ TEST(A5UrmaCompletionScheduler, GenericCompletionConditionForwardsCqeTarget) {
     EXPECT_EQ(fixture.cq_tail[6], 2u);
 }
 
-TEST(A5UrmaCompletionScheduler, CqeWatermarkAloneDoesNotCompleteBbTarget) {
+TEST(A5UrmaCompletionScheduler, RejectsCqeTargetWithoutItsBbTarget) {
     WorkspaceFixture fixture;
     fixture.cq_tail[0] = 2;
+    fixture.cq_doorbell[0] = 2;
     fixture.sq_tail[0] = 4;
 
-    EXPECT_EQ(fixture.poll(0, 5, 2).state, CompletionPollState::PENDING);
+    EXPECT_EQ(fixture.poll(0, 5, 2).state, CompletionPollState::FAILED);
     EXPECT_EQ(fixture.cq_tail[0], 2u);
+    EXPECT_EQ(fixture.cq_doorbell[0], 2u);
     EXPECT_EQ(fixture.sq_tail[0], 4u);
+}
+
+TEST(A5UrmaCompletionScheduler, RejectsMalformedRetiredTargetsWithoutWriting) {
+    WorkspaceFixture fixture;
+    fixture.cq_tail[0] = 2;
+    fixture.cq_doorbell[0] = 2;
+    fixture.sq_tail[0] = 5;
+
+    EXPECT_EQ(fixture.poll(0, 4, 2).state, CompletionPollState::FAILED);
+    EXPECT_EQ(fixture.poll(0, 4, 0).state, CompletionPollState::FAILED);
+    EXPECT_EQ(fixture.cq_tail[0], 2u);
+    EXPECT_EQ(fixture.cq_doorbell[0], 2u);
+    EXPECT_EQ(fixture.sq_tail[0], 5u);
+}
+
+TEST(A5UrmaCompletionScheduler, AcceptsRetiredPrefixAcrossCounterWrapAndBeyondQueueDepth) {
+    WorkspaceFixture fixture;
+    fixture.cq_tail[0] = 2;
+    fixture.cq_doorbell[0] = 2;
+    fixture.sq_tail[0] = 5;
+
+    EXPECT_EQ(fixture.poll(0, 5, 2).state, CompletionPollState::READY);
+    EXPECT_EQ(fixture.poll(0, 2, 1).state, CompletionPollState::READY);
+    const uint32_t old_cqe = 2u - (kDepth + 1u);
+    const uint32_t old_bb = 5u - (kDepth + 4u);
+    EXPECT_EQ(fixture.poll(0, old_bb, old_cqe).state, CompletionPollState::READY);
+    EXPECT_EQ(fixture.cq_tail[0], 2u);
+    EXPECT_EQ(fixture.cq_doorbell[0], 2u);
+    EXPECT_EQ(fixture.sq_tail[0], 5u);
+}
+
+TEST(A5UrmaCompletionScheduler, RejectsBbTargetsNotProvedByTheCqePrefix) {
+    struct Target {
+        uint32_t bb, cqe, entry_idx;
+    };
+    for (const auto target : {Target{2, 1, 0}, Target{2, 1, 2}, Target{3, 2, 0}}) {
+        WorkspaceFixture fixture;
+        fixture.set_cqe(0, 0, true, 0, 0, target.entry_idx);
+        if (target.cqe == 2) fixture.set_cqe(0, 1, true);
+        EXPECT_EQ(fixture.poll(0, target.bb, target.cqe).state, CompletionPollState::FAILED);
+        EXPECT_EQ(fixture.cq_tail[0], 0u);
+        EXPECT_EQ(fixture.cq_doorbell[0], 0u);
+        EXPECT_EQ(fixture.sq_tail[0], 0u);
+    }
+}
+
+TEST(A5UrmaCompletionScheduler, RejectsHardwareDoorbellWithoutPublishing) {
+    WorkspaceFixture fixture;
+    fixture.cq[0].dbMode = pto::comm::urma::UrmaDbMode::HW_DB;
+    fixture.set_cqe(0, 0, true);
+    EXPECT_EQ(fixture.poll(0, 1, 1).state, CompletionPollState::FAILED);
+    EXPECT_EQ(fixture.cq_tail[0], 0u);
+    EXPECT_EQ(fixture.cq_doorbell[0], 0u);
+    EXPECT_EQ(fixture.sq_tail[0], 0u);
+}
+
+TEST(A5UrmaCompletionScheduler, RejectsMisalignedCqeBufferWithoutPublishing) {
+    WorkspaceFixture fixture;
+    fixture.set_cqe(0, 0, true);
+    fixture.cq[0].bufAddr += sizeof(uint32_t);
+    fixture.entries[0][0].words[1] = 1u << 2;
+    EXPECT_EQ(fixture.poll(0, 1, 1).state, CompletionPollState::FAILED);
+    EXPECT_EQ(fixture.cq_tail[0], 0u);
+    EXPECT_EQ(fixture.cq_doorbell[0], 0u);
+    EXPECT_EQ(fixture.sq_tail[0], 0u);
 }
 
 TEST(A5UrmaCompletionScheduler, PendingPrefixPublishesNoPartialTargets) {
@@ -176,7 +199,7 @@ TEST(A5UrmaCompletionScheduler, PendingPrefixPublishesNoPartialTargets) {
     EXPECT_EQ(fixture.sq_tail[0], 0u);
     EXPECT_EQ(fixture.cq_doorbell[0], 0u);
 
-    fixture.set_cqe(0, 1, true);
+    fixture.set_cqe(0, 1, true, 0, 0, 2);
     EXPECT_EQ(fixture.poll(0, 3, 2).state, CompletionPollState::READY);
     EXPECT_EQ(fixture.cq_tail[0], 2u);
     EXPECT_EQ(fixture.sq_tail[0], 3u);
@@ -234,7 +257,7 @@ TEST(A5UrmaCompletionScheduler, IndependentTargetsCrossCounterWrap) {
     WorkspaceFixture fixture;
     fixture.cq_tail[0] = UINT32_MAX;
     fixture.sq_tail[0] = UINT32_MAX;
-    fixture.set_cqe(0, UINT32_MAX, true);
+    fixture.set_cqe(0, UINT32_MAX, true, 0, 0, 0);
 
     EXPECT_EQ(fixture.poll(0, 1, 0).state, CompletionPollState::READY);
     EXPECT_EQ(fixture.cq_tail[0], 0u);
@@ -249,10 +272,16 @@ TEST(A5UrmaCompletionScheduler, OwnerPhaseChangesAcrossRingWrap) {
     fixture.set_cqe(0, kDepth, false);
 
     EXPECT_EQ(fixture.poll(0, kDepth + 1, kDepth + 1).state, CompletionPollState::PENDING);
-    fixture.set_cqe(0, kDepth, true);
+    fixture.set_cqe(0, kDepth, true, 0, 0, kDepth);
+    EXPECT_EQ(fixture.poll(0, kDepth + 2, kDepth + 1).state, CompletionPollState::FAILED);
+    EXPECT_EQ(fixture.cq_tail[0], kDepth - 1);
+    EXPECT_EQ(fixture.sq_tail[0], kDepth - 1);
+    EXPECT_EQ(fixture.cq_doorbell[0], 0u);
+
     EXPECT_EQ(fixture.poll(0, kDepth + 1, kDepth + 1).state, CompletionPollState::READY);
     EXPECT_EQ(fixture.cq_tail[0], kDepth + 1);
     EXPECT_EQ(fixture.sq_tail[0], kDepth + 1);
+    EXPECT_EQ(fixture.cq_doorbell[0], kDepth + 1);
 }
 
 TEST(A5UrmaCompletionScheduler, DelayedObservationSurvivesCqeSlotReuse) {
@@ -270,8 +299,10 @@ TEST(A5UrmaCompletionScheduler, DelayedObservationSurvivesCqeSlotReuse) {
 
 TEST(A5UrmaCompletionScheduler, NewerEventCanRetireBeforeOlderEventIsObserved) {
     WorkspaceFixture fixture;
-    for (uint32_t sequence = 0; sequence < 4; ++sequence)
-        fixture.set_cqe(0, sequence, true);
+    fixture.set_cqe(0, 0, true, 0, 0, 1);
+    fixture.set_cqe(0, 1, true, 0, 0, 2);
+    fixture.set_cqe(0, 2, true, 0, 0, 3);
+    fixture.set_cqe(0, 3, true, 0, 0, 5);
 
     EXPECT_EQ(fixture.poll(0, 6, 4).state, CompletionPollState::READY);
     EXPECT_EQ(fixture.poll(0, 2, 1).state, CompletionPollState::READY);

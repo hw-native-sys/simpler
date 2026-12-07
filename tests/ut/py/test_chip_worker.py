@@ -8,6 +8,7 @@
 # -----------------------------------------------------------------------------------------------------------
 """Tests for CallConfig and ChipWorker state machine."""
 
+import contextlib
 import ctypes
 import json
 import logging
@@ -240,6 +241,12 @@ def kernel_symbol_runtime(tmp_path_factory):
         progress=False,
         shared_storage=False,
         comm_admission=False,
+        pipeline_depth=None,
+        framework=False,
+        retryable_retention=False,
+        comm_lifecycle=False,
+        host_map=False,
+        peer_cancel=False,
     ):
         nonlocal next_library_id
         key = (
@@ -258,6 +265,12 @@ def kernel_symbol_runtime(tmp_path_factory):
             progress,
             shared_storage,
             comm_admission,
+            pipeline_depth,
+            framework,
+            retryable_retention,
+            comm_lifecycle,
+            host_map,
+            peer_cancel,
         )
         # Fault scripts retain their consumed failure budget in the loaded DSO.
         if finalize_failures == 0 and not init_gate and key in cache:
@@ -267,12 +280,13 @@ def kernel_symbol_runtime(tmp_path_factory):
         sentinels = source.with_suffix(".sentinels.cpp")
         library = source.with_suffix(".so")
         size = (
-            "0" if early_failure == "size" else ("sizeof(NativeRunDescriptor) + 24" if progress else "sizeof(uint64_t)")
+            "0" if early_failure == "size" else ("sizeof(NativeRunDescriptor) + 48" if progress else "sizeof(uint64_t)")
         )
         alignment = "3 * alignof(uint64_t)" if early_failure == "alignment" else "alignof(uint64_t)"
         releasable = (
             "0" if early_failure == "grant_cleanup" else "(context->initialized == 0 || context->cleanup_proven)"
         )
+        contract_depth = (2 if progress else 1) if pipeline_depth is None else pipeline_depth
         source.write_text(
             '#include "runtime_c_api.h"\n'
             "#include <cstdlib>\n"
@@ -321,7 +335,7 @@ def kernel_symbol_runtime(tmp_path_factory):
             '    ~Scratch() { --live_scratch; record("scratch-destroyed"); }\n'
             "};\n"
             "struct Context { uint64_t initialized = 0, workspace_limit = 0; std::shared_ptr<void> scratch; "
-            "bool cleanup_proven = false; };\n"
+            "bool cleanup_proven = false; int device = -1; };\n"
             "struct ContextLeakCheck {\n"
             "    ~ContextLeakCheck() {\n"
             "        if (live_contexts != 0 || live_scratch != 0) std::abort();\n"
@@ -363,16 +377,17 @@ def kernel_symbol_runtime(tmp_path_factory):
             f"size_t get_runtime_alignment() {{ return {alignment}; }}\n"
             "const PipelineContract *get_pipeline_contract() {\n"
             "    static const PipelineContract contract{PTO_PIPELINE_CONTRACT_ABI_VERSION, 2, "
-            f"{2 if progress else 1}, {{\n"
+            f"{contract_depth}, {{\n"
             "        {PTO_PIPELINE_AICPU_STREAM, PTO_PIPELINE_EXEC_HANDLE, 0},\n"
             "        {PTO_PIPELINE_AICORE_STREAM, PTO_PIPELINE_EXEC_HANDLE, 0}}};\n"
             "    return &contract;\n"
             "}\n"
-            "int simpler_init(DeviceContextHandle ctx, int, const uint8_t *, size_t, const uint8_t *, size_t,\n"
+            "int simpler_init(DeviceContextHandle ctx, int device, const uint8_t *, size_t, const uint8_t *, size_t,\n"
             "                 const uint8_t *, size_t, const CallConfig *, int, const void *, uint64_t) {\n"
             "    auto *context = static_cast<Context *>(ctx);\n"
             "    ++program_inits; enter_init();\n"
             "    context->initialized = 1;\n"
+            "    context->device = device;\n"
             "    context->scratch = std::make_shared<Scratch>();\n"
             f"    return {init_result};\n"
             "}\n"
@@ -407,7 +422,8 @@ def kernel_symbol_runtime(tmp_path_factory):
         if borrowed:
             with source.open("a", encoding="utf-8") as output:
                 output.write(
-                    "int simpler_kernel_mode_init(DeviceContextHandle ctx, int, const uint8_t *, size_t, "
+                    ('extern "C" int test_progress_get(int index);\n' if progress else "")
+                    + "int simpler_kernel_mode_init(DeviceContextHandle ctx, int, const uint8_t *, size_t, "
                     "const uint8_t *, size_t, const uint8_t *, size_t, const CallConfig *cfg, uint64_t generation) {\n"
                     "    auto *context = static_cast<Context *>(ctx);\n"
                     "    enter_init();\n"
@@ -415,7 +431,17 @@ def kernel_symbol_runtime(tmp_path_factory):
                     f"    ++borrowed_inits; context->initialized = {0 if init_result == -1001 else 2};\n"
                     f"    return {init_result};\n"
                     "}\n"
-                    "int simpler_validate_execution_context(DeviceContextHandle) { return validation; }\n"
+                    "int simpler_validate_execution_context(DeviceContextHandle ctx) {\n"
+                    + (
+                        "    const int device = static_cast<Context *>(ctx)->device;\n"
+                        "    if (device >= 0 && device < 2) {\n"
+                        "        if (const int rc = test_progress_get(89 + device)) return rc;\n"
+                        "    }\n"
+                        if progress
+                        else ""
+                    )
+                    + "    return validation;\n"
+                    "}\n"
                     "static int registrations = 0, unregistrations = 0;\n"
                     'extern "C" int test_registrations() { return registrations; }\n'
                     'extern "C" int test_unregistrations() { return unregistrations; }\n'
@@ -428,8 +454,12 @@ def kernel_symbol_runtime(tmp_path_factory):
                     "static int caller_validation = 0;\n"
                     'extern "C" void test_caller_validation(int rc) { caller_validation = rc; }\n'
                     "int simpler_validate_caller_stream(DeviceContextHandle, void *) { return caller_validation; }\n"
-                    "int simpler_launch_run_on_stream(DeviceContextHandle, RuntimeHandle, void *, RuntimeHandle) "
-                    "{ std::abort(); }\n"
+                    + (
+                        "int simpler_launch_run_on_stream(DeviceContextHandle, RuntimeHandle, void *, RuntimeHandle) "
+                        "{ std::abort(); }\n"
+                        if not progress
+                        else ""
+                    )
                 )
 
         memory_symbols = {
@@ -453,15 +483,18 @@ def kernel_symbol_runtime(tmp_path_factory):
             with source.open("a", encoding="utf-8") as output:
                 output.write(
                     "#include <cstring>\n"
-                    "static int memory_calls = 0, allocated = 0;\n"
+                    "static int memory_calls = 0, allocated = 0, device_free_calls = 0;\n"
                     "static unsigned char backing[64][64];\n"
                     'extern "C" int test_memory_calls() { return memory_calls; }\n'
+                    'extern "C" int test_device_free_calls() { return device_free_calls; }\n'
                     "void *device_malloc_ctx(DeviceContextHandle, size_t bytes) {\n"
                     "    ++memory_calls; if (bytes > 64 || allocated == 64) std::abort();\n"
                     "    return backing[allocated++];\n"
                     "}\n"
-                    "void device_free_ctx(DeviceContextHandle, void *) { ++memory_calls; }\n"
-                    "int device_free_caller_buffer_ctx(DeviceContextHandle, void *) { ++memory_calls; return 0; }\n"
+                    "void device_free_ctx(DeviceContextHandle, void *) { ++memory_calls; ++device_free_calls; }\n"
+                    "int device_free_caller_buffer_ctx(DeviceContextHandle, void *) {\n"
+                    "    ++memory_calls; ++device_free_calls; return 0;\n"
+                    "}\n"
                     "int copy_to_device_ctx(DeviceContextHandle, void *dst, const void *src, size_t bytes) {\n"
                     "    ++memory_calls; std::memcpy(dst, src, bytes); return 0;\n"
                     "}\n"
@@ -477,12 +510,16 @@ def kernel_symbol_runtime(tmp_path_factory):
                 )
 
         progress_symbols = {
+            "committed_device_memory_ctx",
             "simpler_prepare_run",
             "simpler_launch_run",
             "simpler_launch_run_joined",
+            "simpler_validate_caller_stream",
+            "simpler_launch_run_on_stream",
             "simpler_poll_run",
             "simpler_wait_run",
             "simpler_wait_run_completion",
+            "simpler_collect_run_verdict",
             "simpler_progress_run_observation",
             "simpler_finalize_run",
             "simpler_finalize_run_with_delivery",
@@ -494,24 +531,93 @@ def kernel_symbol_runtime(tmp_path_factory):
             "device_borrow_caller_buffers_ctx",
             "device_release_caller_buffers_ctx",
         }
+        if retryable_retention:
+            progress_symbols |= {
+                "device_retain_caller_buffers_retryable_ctx",
+                "device_settle_retained_caller_buffers_ctx",
+            }
+        if host_map:
+            progress_symbols |= {
+                "host_ddr_map_ctx",
+                "host_ddr_unmap_ctx",
+            }
+        if peer_cancel:
+            progress_symbols |= {
+                "simpler_bind_peer_cancel",
+            }
+        if comm_lifecycle:
+            progress_symbols |= {
+                "simpler_query_run_completion",
+            }
         if progress:
             with source.open("a", encoding="utf-8") as output:
+                if not borrowed:
+                    output.write("int simpler_validate_caller_stream(DeviceContextHandle, void *) { return 0; }\n")
                 output.write(
                     textwrap.dedent(r"""
+                    #include "native_run_storage_tag.h"
+                    #include "native_submission.h"
                     #include <sys/mman.h>
                     #include <unistd.h>
                     #include <new>
                     #include <thread>
                     // Shared lock-free words survive the real Worker's fork on both
                     // supported host OSes, without a process-shared pthread extension.
-                    struct SharedProgress { int values[46]; };
+                    constexpr int LATE_GET_VALUE = 46;
+                    constexpr int URMA_DRAIN_PROBES = 47;
+                    constexpr int VERDICT_GATE_ENABLED = 48;
+                    constexpr int VERDICT_GATE_ENTERED = 49;
+                    constexpr int VERDICT_GATE_RELEASE = 50;
+                    constexpr int VERDICT_GATE_RC = 51;
+                    constexpr int FINALIZE_ORDINAL2_GATE = 52;
+                    constexpr int FINALIZE_ORDINAL2_ENTERED = 53;
+                    constexpr int FINALIZE_ORDINAL2_RELEASE = 54;
+                    constexpr int JOINED_LAUNCH_RC = 55;
+                    constexpr int PROVE_LAST_USE_ON_ERROR_FINALIZE = 56;
+                    constexpr int FINALIZE_ORDINAL1_GATE_ON_CALL = 57;
+                    constexpr int FINALIZE_ORDINAL1_ENTERED = 58;
+                    constexpr int FINALIZE_ORDINAL1_RELEASE = 59;
+                    constexpr int RETRYABLE_RETAINS = 60;
+                    constexpr int RETRYABLE_SETTLES_PROVEN = 61;
+                    constexpr int ORDINAL1_FINALIZE_CALLS = 62;
+                    constexpr int PROVEN_BORROW_RELEASES = 64;
+                    constexpr int HOST_DDR_MAPS = 65;
+                    constexpr int HOST_DDR_UNMAPS = 66;
+                    constexpr int DOMAIN_ALLOC_CALLS = 67;
+                    constexpr int DOMAIN_RELEASE_CALLS = 68;
+                    constexpr int CCU_STOP_CALLS = 69;
+                    constexpr int PEER_CANCEL_OBSERVED = 70;
+                    constexpr int GENERIC_POLL_ONCE_ORDINAL1 = 71;
+                    constexpr int WAIT_INCOMPLETE_ONCE_ORDINAL1 = 72;
+                    constexpr int VERDICT_POLL_ERROR_ORDINAL1 = 73;
+                    constexpr int VERDICT_PROBE_CALLS = 74;
+                    constexpr int CCU_FINISH_RC = 75;
+                    constexpr int CCU_RECLAIM_RC = 76;
+                    constexpr int VERDICT_POLL_ERROR_ALLOW = 77;
+                    constexpr int COMMITTED_DEVICE_MEMORY = 78;
+                    constexpr int VERDICT_GATE_SETTLED = 79;
+                    constexpr int VERDICT_GATE_RETURNS = 80;
+                    constexpr int STREAM_SYNC_TIMEOUT_MS = 81;
+                    constexpr int STREAM_SYNC_BUDGET_MS = 82;
+                    constexpr int DIAGNOSTIC_RC = 83;
+                    constexpr int DIAGNOSTIC_READS = 84;
+                    constexpr int DIAGNOSTIC_RELEASE = 85;
+                    constexpr int ORDINAL1_FINALIZE_RETURNS = 86;
+                    constexpr int OBSERVED_DIAGNOSTIC_RC = 87;
+                    constexpr int FAILED_CQE_OBSERVATIONS = 88;
+                    constexpr int STREAM_SYNC_TIMEOUT_RC = 507046;
+                    constexpr int ALLOW_CONTEXT_REFUSAL_BORROW = 91;
+                    constexpr int DOMAIN_RELEASE_RANK_0 = 92;
+                    struct SharedProgress { int values[94]; };
                     static_assert(__atomic_always_lock_free(sizeof(int), nullptr));
                     static SharedProgress *progress;
+                    static uint32_t *late_get_output;
                     extern "C" int test_progress_init() {
                         void *memory = mmap(nullptr, sizeof(SharedProgress), PROT_READ | PROT_WRITE,
                             MAP_SHARED | MAP_ANONYMOUS, -1, 0);
                         if (memory == MAP_FAILED) return -1;
                         progress = new (memory) SharedProgress{};
+                        late_get_output = nullptr;
                         return 0;
                     }
                     extern "C" void test_progress_set(int index, int value) {
@@ -528,6 +634,13 @@ def kernel_symbol_runtime(tmp_path_factory):
                     extern "C" int test_progress_get(int index) {
                         return __atomic_load_n(&progress->values[index], __ATOMIC_ACQUIRE);
                     }
+                    size_t committed_device_memory_ctx(DeviceContextHandle) {
+                        return test_progress_get(COMMITTED_DEVICE_MEMORY);
+                    }
+                    extern "C" void test_delay_get(int peer_value) {
+                        test_progress_set(LATE_GET_VALUE, peer_value);
+                        test_progress_set(32, SIMPLER_NATIVE_RUN_URMA_DRAIN_PENDING);
+                    }
                     extern "C" int test_progress_wait(int index, int target, int milliseconds) {
                         const auto deadline = std::chrono::steady_clock::now()
                             + std::chrono::milliseconds(milliseconds);
@@ -537,14 +650,21 @@ def kernel_symbol_runtime(tmp_path_factory):
                         }
                         return 1;
                     }
+                    extern "C" int test_invoke_native_submission(void *api_ptr) {
+                        auto *api = static_cast<SimplerNativeSubmission *>(api_ptr);
+                        char msg[256]{};
+                        return api->submit(api->context, msg, sizeof(msg));
+                    }
                     struct ProgressRun {
                         uint64_t magic;
                         NativeRunDescriptor descriptor;
                         int ordinal;
                         int observed_rc = 0;
                         bool observation_started = false;
+                        std::atomic<const int32_t *> peer_cancel_ptr{nullptr};
+                        int32_t detached_cancel_word = 0;
                     };
-                    static_assert(sizeof(ProgressRun) <= sizeof(NativeRunDescriptor) + 24);
+                    static_assert(sizeof(ProgressRun) <= sizeof(NativeRunDescriptor) + 48);
                     int simpler_prepare_run(DeviceContextHandle, RuntimeHandle storage, int32_t,
                                             const void *, const CallConfig *, const NativeRunDescriptor *descriptor) {
                         auto *run = new (storage) ProgressRun{UINT64_C(0x534d504c52554e31), *descriptor, increment(0)};
@@ -565,18 +685,87 @@ def kernel_symbol_runtime(tmp_path_factory):
                         increment(1);
                         return 0;
                     }
+                    int simpler_launch_run_on_stream(
+                        DeviceContextHandle ctx, RuntimeHandle storage, void *, RuntimeHandle predecessor) {
+                        if (predecessor != nullptr) {
+                            if (const int joined_rc = test_progress_get(JOINED_LAUNCH_RC)) return joined_rc;
+                        }
+                        return simpler_launch_run(ctx, storage);
+                    }
                     int simpler_launch_run_joined(DeviceContextHandle ctx, RuntimeHandle storage, RuntimeHandle) {
                         increment(40);
+                        if (const int joined_rc = test_progress_get(JOINED_LAUNCH_RC)) return joined_rc;
                         return simpler_launch_run(ctx, storage);
+                    }
+                    int simpler_collect_run_verdict(DeviceContextHandle, RuntimeHandle storage, int timeout_ms) {
+                        auto *run = static_cast<ProgressRun *>(storage);
+                        const int verdict_call = increment(VERDICT_PROBE_CALLS);
+                        if (run->ordinal == 1) {
+                            const int poll_err_mode = test_progress_get(VERDICT_POLL_ERROR_ORDINAL1);
+                            if (poll_err_mode != 0) {
+                                if (poll_err_mode == 2) {
+                                    if (!test_progress_wait(VERDICT_POLL_ERROR_ALLOW, verdict_call, 10000)) return -96;
+                                }
+                                return SIMPLER_NATIVE_RUN_POLL_ERROR;
+                            }
+                        }
+                        if (run->ordinal == 1 &&
+                            __atomic_exchange_n(
+                                &progress->values[WAIT_INCOMPLETE_ONCE_ORDINAL1], 0, __ATOMIC_ACQ_REL)) {
+                            return SIMPLER_NATIVE_RUN_WAIT_INCOMPLETE;
+                        }
+                        if (run->ordinal == 1 && timeout_ms != 0 && test_progress_get(VERDICT_GATE_ENABLED)) {
+                            int runtime_budget = test_progress_get(STREAM_SYNC_TIMEOUT_MS);
+                            if (runtime_budget == 0) runtime_budget = 6000;
+                            const bool caller_capped = timeout_ms > 0 && timeout_ms < runtime_budget;
+                            test_progress_set(STREAM_SYNC_BUDGET_MS, caller_capped ? timeout_ms : runtime_budget);
+                            test_progress_set(VERDICT_GATE_ENTERED, 1);
+                            const int wait_budget = caller_capped ? timeout_ms : 10000;
+                            const bool signaled = test_progress_wait(VERDICT_GATE_RELEASE, 1, wait_budget);
+                            increment(VERDICT_GATE_RETURNS);
+                            if (!signaled) {
+                                return caller_capped ? SIMPLER_NATIVE_RUN_WAIT_INCOMPLETE : -93;
+                            }
+                            // The expiry signal drives the simulated SDK clock after the
+                            // mailbox response. A caller-capped expiry stays retryable.
+                            if (test_progress_get(VERDICT_GATE_RELEASE) == 2) {
+                                return caller_capped ? SIMPLER_NATIVE_RUN_WAIT_INCOMPLETE : STREAM_SYNC_TIMEOUT_RC;
+                            }
+                            test_progress_set(VERDICT_GATE_SETTLED, 1);
+                            if (const int rc = test_progress_get(VERDICT_GATE_RC)) return rc;
+                            return SIMPLER_NATIVE_RUN_URMA_DRAIN_PENDING;
+                        }
+                        if (run->ordinal == 1) {
+                            if (const int verdict = test_progress_get(39)) return verdict;
+                        }
+                        return (test_progress_get(3) || test_progress_get(8 + run->ordinal) > 0)
+                            ? 0
+                            : SIMPLER_NATIVE_RUN_URMA_DRAIN_PENDING;
                     }
                     int simpler_poll_run(DeviceContextHandle, RuntimeHandle storage) {
                         auto *run = static_cast<ProgressRun *>(storage);
+                        if (const int32_t *cancel = run->peer_cancel_ptr.load(std::memory_order_acquire);
+                            cancel != nullptr && __atomic_load_n(cancel, __ATOMIC_ACQUIRE) != 0) {
+                            increment(PEER_CANCEL_OBSERVED);
+                        }
+                        if (run->ordinal == 1 &&
+                            __atomic_exchange_n(&progress->values[GENERIC_POLL_ONCE_ORDINAL1], 0, __ATOMIC_ACQ_REL)) {
+                            return SIMPLER_NATIVE_RUN_POLL_ERROR;
+                        }
                         if (run->ordinal == 1 && test_progress_get(29) && test_progress_get(9)) {
                             test_progress_set(30, 1);
                             if (!test_progress_wait(31, 1, 10000)) return -92;
                         }
-                        const bool complete = test_progress_get(3) || test_progress_get(8 + run->ordinal);
-                        if (complete) increment(37);
+                        const int completion = test_progress_get(8 + run->ordinal);
+                        if (completion < 0) return SIMPLER_NATIVE_RUN_POLL_ERROR;
+                        const bool complete = test_progress_get(3) || completion;
+                        if (complete) {
+                            if (late_get_output) {
+                                *late_get_output = static_cast<uint32_t>(test_progress_get(LATE_GET_VALUE));
+                                late_get_output = nullptr;
+                            }
+                            increment(37);
+                        }
                         return complete ? SIMPLER_NATIVE_RUN_POLL_COMPLETE : SIMPLER_NATIVE_RUN_POLL_NOT_READY;
                     }
                     int simpler_progress_run_observation(
@@ -588,12 +777,26 @@ def kernel_symbol_runtime(tmp_path_factory):
                             run->observation_started = true;
                             increment(38);
                         }
+                        const bool drain_pending = test_progress_get(32) == SIMPLER_NATIVE_RUN_URMA_DRAIN_PENDING;
+                        const int completion = test_progress_get(8 + run->ordinal);
+                        if (drain_pending && completion < 0) {
+                            if (completion == SIMPLER_NATIVE_RUN_URMA_DRAIN_FAILED) increment(FAILED_CQE_OBSERVATIONS);
+                            return completion;
+                        }
                         const int rc = simpler_poll_run(ctx, storage);
                         if (rc == SIMPLER_NATIVE_RUN_POLL_COMPLETE) {
                             *complete = 1;
                             return 0;
                         }
                         if (rc != SIMPLER_NATIVE_RUN_POLL_NOT_READY) return rc;
+                        if (run->ordinal == 1 && test_progress_get(39) == SIMPLER_NATIVE_RUN_URMA_DRAIN_PENDING) {
+                            increment(URMA_DRAIN_PROBES);
+                            return SIMPLER_NATIVE_RUN_URMA_DRAIN_PENDING;
+                        }
+                        if (drain_pending) {
+                            increment(URMA_DRAIN_PROBES);
+                            return 0;
+                        }
                         return run->ordinal == 1 ? test_progress_get(39) : 0;
                     }
                     int simpler_wait_run_completion(DeviceContextHandle, RuntimeHandle storage) {
@@ -627,39 +830,158 @@ def kernel_symbol_runtime(tmp_path_factory):
                     }
                     int simpler_finalize_run_with_delivery(
                         DeviceContextHandle, RuntimeHandle storage, int deliver_outputs) {
+                        const auto *run = static_cast<const ProgressRun *>(storage);
+                        auto sample_cancel = [&] {
+                            if (const int32_t *cancel = run->peer_cancel_ptr.load(std::memory_order_acquire);
+                                cancel != nullptr && __atomic_load_n(cancel, __ATOMIC_ACQUIRE) != 0) {
+                                increment(PEER_CANCEL_OBSERVED);
+                            }
+                        };
+                        sample_cancel();
+                        if (run->ordinal == 1) {
+                            const int call_no = increment(ORDINAL1_FINALIZE_CALLS);
+                            const int gate_call = test_progress_get(FINALIZE_ORDINAL1_GATE_ON_CALL);
+                            if (gate_call > 0 && call_no == gate_call) {
+                                test_progress_set(FINALIZE_ORDINAL1_ENTERED, 1);
+                                if (!test_progress_wait(FINALIZE_ORDINAL1_RELEASE, 1, 10000)) return -95;
+                            }
+                            if (const int detail = test_progress_get(DIAGNOSTIC_RC)) {
+                                if (!test_progress_wait(3, 1, 10000)) return -95;
+                                increment(DIAGNOSTIC_READS);
+                                if (!test_progress_wait(DIAGNOSTIC_RELEASE, 1, 10000)) return -97;
+                                test_progress_set(OBSERVED_DIAGNOSTIC_RC, detail);
+                            }
+                        }
+                        if (run->ordinal == 2 && test_progress_get(FINALIZE_ORDINAL2_GATE)) {
+                            test_progress_set(FINALIZE_ORDINAL2_ENTERED, 1);
+                            if (!test_progress_wait(FINALIZE_ORDINAL2_RELEASE, 1, 10000)) return -94;
+                        }
+                        sample_cancel();
                         increment(4);
                         if (const int error = test_progress_get(33)) return error;
                         // Model call-owned Program result delivery at this C ABI leaf.
                         // These are CPU outputs, not a claim about device DMA.
-                        const auto *run = static_cast<const ProgressRun *>(storage);
                         if (deliver_outputs && run->observed_rc == 0)
                             test_progress_set(20 + run->ordinal, 1000 + run->ordinal);
-                        *static_cast<uint64_t *>(storage) = 0;
+                        if (test_progress_get(PROVE_LAST_USE_ON_ERROR_FINALIZE)) {
+                            publish_proved_last_use(storage, run->descriptor.run_epoch);
+                        } else {
+                            *static_cast<uint64_t *>(storage) = 0;
+                        }
                         increment(45);
+                        if (run->ordinal == 1) increment(ORDINAL1_FINALIZE_RETURNS);
                         --live_progress_runs;
                         return 0;
                     }
                     int simpler_finalize_run(DeviceContextHandle ctx, RuntimeHandle storage) {
                         return simpler_finalize_run_with_delivery(ctx, storage, 1);
                     }
-                    int device_borrow_caller_buffers_ctx(DeviceContextHandle, const CallerBufferSpan *,
+                    int device_borrow_caller_buffers_ctx(DeviceContextHandle, const CallerBufferSpan *spans,
                                                         uint32_t count, uint64_t) {
-                        if (count != 0 && !test_progress_get(32) && !test_progress_get(18) && !test_progress_get(3))
+                        if (count && test_progress_get(32) == SIMPLER_NATIVE_RUN_URMA_DRAIN_PENDING) {
+                            if (count != 1 || spans[0].bytes != sizeof(uint32_t)) std::abort();
+                            late_get_output = reinterpret_cast<uint32_t *>(spans[0].addr);
+                        }
+                        if (count && !test_progress_get(32) && !test_progress_get(18) && !test_progress_get(3) &&
+                            !test_progress_get(CCU_FINISH_RC) && !test_progress_get(VERDICT_GATE_RC) &&
+                            !test_progress_get(ALLOW_CONTEXT_REFUSAL_BORROW))
                             std::abort();
                         test_progress_set(36, static_cast<int>(count));
                         return 0;
                     }
                     void device_release_caller_buffers_ctx(DeviceContextHandle, uint64_t, int keep) {
-                        if (keep && !test_progress_get(32)) std::abort();
+                        if (keep && !test_progress_get(32) && !test_progress_get(33)) std::abort();
                         test_progress_set(35, keep);
                         if (keep) increment(43);
+                        else increment(PROVEN_BORROW_RELEASES);
                     }
                     int supports_concurrent_native_prepare_ctx(DeviceContextHandle) { return 1; }
                     int supports_joined_native_launch_ctx(DeviceContextHandle) { return 1; }
-                    size_t get_run_stream_set_create_count(DeviceContextHandle) { return 2; }
                     size_t get_aicpu_dlopen_count(DeviceContextHandle) { return 0; }
                     size_t get_host_dlopen_count(DeviceContextHandle) { return 0; }
                     """)
+                    + f"size_t get_run_stream_set_create_count(DeviceContextHandle) {{ return {contract_depth}; }}\n"
+                    + (
+                        textwrap.dedent("""
+                        int simpler_transfer_completed_kernel_run(DeviceContextHandle ctx, RuntimeHandle storage) {
+                            return simpler_finalize_run_with_delivery(ctx, storage, 0);
+                        }
+                        int simpler_observe_framework_submissions(DeviceContextHandle, int *all_observed) {
+                            if (all_observed != nullptr) *all_observed = 1;
+                            return 0;
+                        }
+                        """)
+                        if framework
+                        else ""
+                    )
+                    + (
+                        textwrap.dedent("""
+                        void device_retain_caller_buffers_retryable_ctx(
+                            DeviceContextHandle, uint64_t, uint64_t) {
+                            increment(RETRYABLE_RETAINS);
+                        }
+                        void device_settle_retained_caller_buffers_ctx(
+                            DeviceContextHandle, uint64_t, uint64_t, int proven_done) {
+                            if (proven_done) increment(RETRYABLE_SETTLES_PROVEN);
+                        }
+                        """)
+                        if retryable_retention
+                        else ""
+                    )
+                    + (
+                        textwrap.dedent("""
+                        extern "C" int host_ddr_map_ctx(
+                            DeviceContextHandle, int, uint64_t host, uint64_t, uint64_t *mapped, unsigned *registered) {
+                            increment(HOST_DDR_MAPS);
+                            *mapped = host;
+                            *registered = 1;
+                            return 0;
+                        }
+                        extern "C" int host_ddr_unmap_ctx(DeviceContextHandle, int, uint64_t) {
+                            increment(HOST_DDR_UNMAPS);
+                            return 0;
+                        }
+                        """)
+                        if host_map
+                        else ""
+                    )
+                    + (
+                        textwrap.dedent("""
+                        int simpler_bind_peer_cancel(
+                            DeviceContextHandle, RuntimeHandle storage, const int32_t *request) {
+                            if (storage == nullptr) return PTO_RUNTIME_ERR_INVALID_STATE;
+                            if (*static_cast<const uint64_t *>(storage) != UINT64_C(0x534d504c52554e31))
+                                return PTO_RUNTIME_ERR_INVALID_STATE;
+                            auto *run = static_cast<ProgressRun *>(storage);
+                            if (request == nullptr) {
+                                const int32_t *cur = run->peer_cancel_ptr.load(std::memory_order_acquire);
+                                if (cur != nullptr && cur != &run->detached_cancel_word) {
+                                    __atomic_store_n(&run->detached_cancel_word,
+                                        __atomic_load_n(cur, __ATOMIC_ACQUIRE), __ATOMIC_RELEASE);
+                                    run->peer_cancel_ptr.store(&run->detached_cancel_word, std::memory_order_release);
+                                }
+                                return 0;
+                            }
+                            run->peer_cancel_ptr.store(request, std::memory_order_release);
+                            return 0;
+                        }
+                        """)
+                        if peer_cancel
+                        else ""
+                    )
+                    + (
+                        textwrap.dedent("""
+                        int simpler_query_run_completion(DeviceContextHandle, RuntimeHandle storage) {
+                            auto *run = static_cast<ProgressRun *>(storage);
+                            return (test_progress_get(3) || test_progress_get(8 + run->ordinal) > 0 ||
+                                    (run->ordinal == 1 && test_progress_get(39) > 0))
+                                ? SIMPLER_NATIVE_RUN_POLL_COMPLETE
+                                : SIMPLER_NATIVE_RUN_POLL_NOT_READY;
+                        }
+                        """)
+                        if comm_lifecycle
+                        else ""
+                    )
                 )
 
         if shared_storage:
@@ -677,6 +999,19 @@ def kernel_symbol_runtime(tmp_path_factory):
             "comm_release_domain_windows",
             "comm_alloc_domain_windows",
             "comm_destroy",
+        }
+        comm_lifecycle_symbols = comm_symbols | {
+            "comm_abort_domain_windows",
+            "comm_barrier",
+            "comm_global_domain_prepare",
+            "comm_global_domain_import",
+            "comm_global_domain_release",
+            "comm_global_domain_unmap",
+            "comm_register_ccu_callable",
+            "comm_register_domain_ccu",
+            "comm_prepare_ccu_run_set",
+            "comm_control_ccu_run_set",
+            "comm_release_ccu_registration",
         }
         if comm_admission:
             with source.open("a", encoding="utf-8") as output:
@@ -700,6 +1035,77 @@ def kernel_symbol_runtime(tmp_path_factory):
                     extern "C" int comm_destroy(CommHandle) { record("comm-destroyed"); return 0; }
                 """)
                 )
+        elif comm_lifecycle:
+            with source.open("a", encoding="utf-8") as output:
+                output.write(
+                    textwrap.dedent("""
+                    #include "../platform_comm/comm.h"
+                    extern "C" int ensure_acl_ready_ctx(void *, int) { return 0; }
+                    extern "C" void *create_comm_stream_ctx(void *) { return reinterpret_cast<void *>(2); }
+                    extern "C" int destroy_comm_stream_ctx(void *, void *) { return 0; }
+                    extern "C" CommHandle comm_init(int rank, int, void *, const char *) {
+                        return reinterpret_cast<CommHandle>(static_cast<uintptr_t>(rank + 1));
+                    }
+                    extern "C" int comm_alloc_domain_windows(
+                        CommHandle, uint64_t allocation_id, const uint32_t *, size_t, uint32_t, size_t window_size,
+                        uint32_t, uint64_t *ctx_out, uint64_t *base_out, size_t *size_out,
+                        const CommWorkspaceConfig *) {
+                        increment(DOMAIN_ALLOC_CALLS);
+                        *ctx_out = 0x1000 + allocation_id;
+                        *base_out = reinterpret_cast<uint64_t>(backing[allocated++ % 64]);
+                        *size_out = window_size;
+                        return 0;
+                    }
+                    extern "C" int comm_release_domain_windows(CommHandle handle, uint64_t, size_t, uint32_t) {
+                        increment(DOMAIN_RELEASE_CALLS);
+                        const auto owner = reinterpret_cast<uintptr_t>(handle);
+                        if (owner >= 1 && owner <= 2) increment(DOMAIN_RELEASE_RANK_0 + owner - 1);
+                        return 0;
+                    }
+                    extern "C" int comm_abort_domain_windows(CommHandle, uint64_t, size_t, uint32_t) { return 0; }
+                    extern "C" int comm_barrier(CommHandle) { return 0; }
+                    extern "C" int comm_destroy(CommHandle) { return 0; }
+                    extern "C" int comm_global_domain_prepare(
+                        uint64_t, uint32_t, uint32_t, size_t, uint32_t, CommGlobalDomainDescriptor *, uint64_t *) {
+                        return -1;
+                    }
+                    extern "C" int comm_global_domain_import(
+                        uint64_t, const CommGlobalDomainDescriptor *, size_t, uint64_t *) {
+                        return -1;
+                    }
+                    extern "C" int comm_global_domain_release(uint64_t) { return 0; }
+                    extern "C" int comm_global_domain_unmap(uint64_t) { return 0; }
+                    extern "C" int comm_register_ccu_callable(
+                        CommHandle, uint32_t, uint64_t, const uint32_t *, size_t, uint32_t, const void *, size_t,
+                        const uint8_t *, const uint8_t *, uint64_t *reg_out) {
+                        *reg_out = 1;
+                        return 0;
+                    }
+                    extern "C" int comm_register_domain_ccu(
+                        CommHandle, uint64_t, uint64_t, uint32_t, const void *, size_t, const uint8_t *,
+                        const uint8_t *, uint64_t *reg_out) {
+                        *reg_out = 1;
+                        return 0;
+                    }
+                    extern "C" int comm_prepare_ccu_run_set(
+                        CommHandle, const uint64_t *, size_t, uint64_t, uint64_t *id_out, uint64_t *ws_out) {
+                        *id_out = 1;
+                        *ws_out = 0x2000;
+                        return 0;
+                    }
+                    extern "C" int comm_control_ccu_run_set(CommHandle, uint64_t, uint32_t op) {
+                        if (op == 3) {
+                            if (const int rc = test_progress_get(CCU_FINISH_RC)) return rc;
+                        }
+                        if (op == 4) increment(CCU_STOP_CALLS);
+                        if (op == 7) {
+                            if (const int rc = test_progress_get(CCU_RECLAIM_RC)) return rc;
+                        }
+                        return 0;
+                    }
+                    extern "C" int comm_release_ccu_registration(CommHandle, uint64_t) { return 0; }
+                """)
+                )
 
         # These symbols are only resolved during init; any invocation is a test failure.
         # A separate TU keeps the sentinels independent of the C ABI parameter lists.
@@ -711,6 +1117,7 @@ def kernel_symbol_runtime(tmp_path_factory):
                 for symbol in (*unused_symbols, *_KERNEL_LIFECYCLE_SYMBOLS)
                 if symbol not in missing
                 and not (comm_admission and symbol in comm_symbols)
+                and not (comm_lifecycle and symbol in comm_lifecycle_symbols)
                 and not (memory and symbol in memory_symbols)
                 and not (progress and symbol in progress_symbols)
                 and not (
@@ -751,22 +1158,8 @@ def semantic_terminal_owner(monkeypatch, kernel_symbol_runtime, request):
     """Real forked child and native lane; only the runtime transport is a CPU DSO."""
     import simpler.worker as worker_module  # noqa: PLC0415
 
-    from simpler_setup.runtime_builder import RuntimeBuilder  # noqa: PLC0415
-
     monkeypatch.setattr(logging.getLogger("simpler"), "level", logging.WARNING)
-    runtime = kernel_symbol_runtime(borrowed=True, memory=True, progress=True)
-    control = ctypes.CDLL(str(runtime))
-    control.test_progress_init.argtypes = []
-    control.test_progress_init.restype = ctypes.c_int
-    control.test_progress_set.argtypes = [ctypes.c_int, ctypes.c_int]
-    control.test_progress_set.restype = None
-    control.test_progress_wait.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int]
-    control.test_progress_wait.restype = ctypes.c_int
-    control.test_progress_get.argtypes = [ctypes.c_int]
-    control.test_progress_get.restype = ctypes.c_int
-    assert control.test_progress_init() == 0
-    bins = SimpleNamespace(host_path=runtime, aicpu_path=os.devnull, aicore_path=os.devnull)
-    monkeypatch.setattr(RuntimeBuilder, "get_binaries", lambda *_: bins)
+    control = _progress_control(monkeypatch, kernel_symbol_runtime)
     depth = request.param
     worker = Worker(
         level=3,
@@ -808,23 +1201,19 @@ def semantic_terminal_owner(monkeypatch, kernel_symbol_runtime, request):
         worker.close()
 
 
+_URMA_DRAIN_PROBES = 47
+
+
 @pytest.fixture
 def l3_progress_owner(monkeypatch, kernel_symbol_runtime, request):
     """Real local parent/child with only the runtime transport replaced by CPU leaves."""
-    from simpler_setup.runtime_builder import RuntimeBuilder  # noqa: PLC0415
-
     monkeypatch.setattr(logging.getLogger("simpler"), "level", logging.WARNING)
-    runtime = kernel_symbol_runtime(borrowed=True, memory=True, progress=True)
-    control = ctypes.CDLL(str(runtime))
-    control.test_progress_set.argtypes = [ctypes.c_int, ctypes.c_int]
-    control.test_progress_set.restype = None
-    control.test_progress_wait.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int]
-    control.test_progress_get.argtypes = [ctypes.c_int]
-    assert control.test_progress_init() == 0
-    bins = SimpleNamespace(host_path=runtime, aicpu_path=os.devnull, aicore_path=os.devnull)
-    monkeypatch.setattr(RuntimeBuilder, "get_binaries", lambda *_: bins)
-    depths = getattr(request, "param", 2)
-    pipeline_depth, launch_depth = depths if isinstance(depths, tuple) else (2, depths)
+    case = getattr(request, "param", 2)
+    has_operand = case in ("operand", "operand-and-output")
+    pipeline_depth, launch_depth = case if isinstance(case, tuple) else (2, 1 if has_operand else case)
+    control = _progress_control(
+        monkeypatch, kernel_symbol_runtime, pipeline_depth=pipeline_depth if pipeline_depth > 2 else None
+    )
     worker = Worker(
         level=3,
         l2_transport="mailbox",
@@ -835,7 +1224,10 @@ def l3_progress_owner(monkeypatch, kernel_symbol_runtime, request):
         pipeline_depth=pipeline_depth,
         launch_depth=launch_depth,
     )
-    target = ChipCallable.build(signature=[], func_name="physical_delivery", binary=b"\0", children=[])
+    signature = [ArgDirection.IN] if has_operand else []
+    if case == "operand-and-output":
+        signature.append(ArgDirection.OUT)
+    target = ChipCallable.build(signature=signature, func_name="physical_delivery", binary=b"\0", children=[])
     handle = worker.register(target)
     worker.init()
     try:
@@ -843,6 +1235,149 @@ def l3_progress_owner(monkeypatch, kernel_symbol_runtime, request):
     finally:
         control.test_progress_set(3, 1)
         worker.close()
+
+
+def _use_runtime_binaries(monkeypatch, binaries):
+    """Install a fake builder without initializing a CANN runtime compiler."""
+    from simpler_setup import runtime_builder  # noqa: PLC0415
+
+    builder = SimpleNamespace(get_binaries=lambda *args, **kwargs: binaries)
+    monkeypatch.setattr(runtime_builder, "RuntimeBuilder", lambda *args, **kwargs: builder)
+
+
+def _bind_progress_control(runtime):
+    control = ctypes.CDLL(str(runtime))
+    control.test_progress_init.argtypes = []
+    control.test_progress_init.restype = ctypes.c_int
+    control.test_progress_set.argtypes = [ctypes.c_int, ctypes.c_int]
+    control.test_progress_set.restype = None
+    control.test_progress_wait.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int]
+    control.test_progress_wait.restype = ctypes.c_int
+    control.test_progress_get.argtypes = [ctypes.c_int]
+    control.test_progress_get.restype = ctypes.c_int
+    assert control.test_progress_init() == 0
+    return control
+
+
+def _progress_control(monkeypatch, kernel_symbol_runtime, **options):
+    runtime = kernel_symbol_runtime(borrowed=True, memory=True, progress=True, **options)
+    control = _bind_progress_control(runtime)
+    _use_runtime_binaries(
+        monkeypatch, SimpleNamespace(host_path=runtime, aicpu_path=os.devnull, aicore_path=os.devnull)
+    )
+    return control
+
+
+def _l2_get_worker(monkeypatch, kernel_symbol_runtime):
+    control = _progress_control(monkeypatch, kernel_symbol_runtime)
+    worker = Worker(level=2, device_id=0, platform="a2a3sim", runtime="tensormap_and_ringbuffer")
+    target = worker.register(
+        ChipCallable.build(signature=[ArgDirection.OUT], func_name="get", binary=b"\0", children=[])
+    )
+    worker.init()
+    return worker, control, target
+
+
+def _progress_output(worker, words):
+    buffer = Buffer.wrap(address=ctypes.addressof(words) + 4, nbytes=4, location=worker.device_location)
+    args = TaskArgs()
+    args.add_tensor(Tensor(buffer, shapes=(1,), dtype=DataType.INT32), TensorArgType.OUTPUT)
+    return buffer, args
+
+
+class _MailboxProbe:
+    """Shared-memory mailbox observer for L3 progress and frame-ack tests."""
+
+    def __init__(self, worker, *, pipeline_depth: int = 2, chip_index: int = 0):
+        from simpler import worker as worker_module  # noqa: PLC0415
+        from simpler.task_interface import (  # noqa: PLC0415
+            MAILBOX_FRAME_SIZE,
+            MAILBOX_REQUEST_FRAMES,
+            MAILBOX_RUN_ENTRY_STRIDE,
+            MAILBOX_RUN_ENTRY_TABLE_OFFSET,
+            mailbox_run_entry_count,
+        )
+
+        shared = worker._chip_shms[chip_index].buf  # noqa: SLF001 -- inspect shared mailbox directly
+        assert shared is not None
+        self._wm = worker_module
+        self._base = ctypes.addressof(ctypes.c_char.from_buffer(shared))
+        self._entry_count = mailbox_run_entry_count(pipeline_depth)
+        self._table_off = MAILBOX_RUN_ENTRY_TABLE_OFFSET
+        self._stride = MAILBOX_RUN_ENTRY_STRIDE
+        self._frame_size = MAILBOX_FRAME_SIZE
+        self._frame_count = MAILBOX_REQUEST_FRAMES
+
+    def _entry_addr(self, index: int, field_offset: int) -> int:
+        return self._base + self._table_off + index * self._stride + field_offset
+
+    def entry_generations(self) -> list[int]:
+        return [
+            self._wm._mailbox_load_u64(self._entry_addr(i, self._wm._OFF_ENTRY_GENERATION))
+            for i in range(self._entry_count)
+        ]
+
+    def consumed_generations(self) -> list[int]:
+        return [
+            self._wm._mailbox_load_u64(self._entry_addr(i, self._wm._OFF_ENTRY_FRAME_CONSUMED_GENERATION))
+            for i in range(self._entry_count)
+        ]
+
+    def frame_state_addrs(self) -> list[int]:
+        return [self._base + (1 + i) * self._frame_size + self._wm._OFF_STATE for i in range(self._frame_count)]
+
+    def frame_states(self) -> list[int]:
+        return [self._wm._mailbox_load_i32(addr) for addr in self.frame_state_addrs()]
+
+    def request_word_addrs(self) -> list[int]:
+        return [self._entry_addr(i, self._wm._OFF_ENTRY_OBSERVATION_REQUESTED) for i in range(self._entry_count)]
+
+    def deferred_close(self) -> int:
+        return self._wm._mailbox_load_i32(self._base + self._wm._OFF_DEFERRED_CLOSE_ACTIVE)
+
+    def entry_cancel_addr(self, index: int = 0) -> int:
+        return self._entry_addr(index, self._wm._OFF_ENTRY_PEER_CANCEL_REQUESTED)
+
+    def all_frames_idle(self, states: list[int] | None = None) -> bool:
+        current = self.frame_states() if states is None else states
+        return all(state == self._wm._IDLE for state in current)
+
+    def wait_for_word(self, addresses: list[int], expected: int, timeout: float = 5.0) -> None:
+        deadline = time.monotonic() + timeout
+        while not any(self._wm._mailbox_load_i32(addr) == expected for addr in addresses):
+            assert time.monotonic() < deadline
+            threading.Event().wait(0.001)
+
+    def wait_until(self, predicate, *, timeout: float = 5.0, sleep_s: float = 0.001, fail_msg) -> None:
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            if predicate():
+                return
+            if sleep_s > 0:
+                threading.Event().wait(sleep_s)
+        pytest.fail(fail_msg())
+
+
+def _delivery_waiter(run, results, *, daemon=None):
+    def observe():
+        try:
+            run.wait(timeout=10)
+            results.append("delivered")
+        except BaseException as error:  # noqa: BLE001 -- surface thread failures to the test
+            results.append(error)
+
+    return threading.Thread(target=observe, daemon=daemon)
+
+
+def _committed_memory_query(worker, replies):
+    def query():
+        try:
+            # The endpoint waits for CONTROL_DONE before returning this read-only result.
+            replies.append(worker._orch._o.committed_device_memory(0))
+        except BaseException as error:  # noqa: BLE001 -- surfaced in the test thread
+            replies.append(error)
+
+    return threading.Thread(target=query, daemon=True)
 
 
 def _submit_progress_call(worker, handle):
@@ -1000,6 +1535,8 @@ class TestChipWorkerKernelSymbols:
             "simpler_kernel_mode_supported",
             "simpler_execution_environment_releasable_ctx",
             "simpler_get_init_error_ctx",
+            "simpler_run",
+            "simpler_prepare_run",
             "simpler_finalize_run_with_delivery",
         ),
     )
@@ -1108,20 +1645,16 @@ class TestWorkerNativeChip:
             if second is not None:
                 second.wait(timeout=10)
 
-    def test_l3_late_successor_stages_while_predecessor_observation_is_pending(self, l3_progress_owner):
+    @pytest.mark.parametrize("urma_drain", [False, True], ids=["running", "urma-drain-pending"])
+    def test_l3_late_successor_stages_while_predecessor_observation_is_pending(self, l3_progress_owner, urma_drain):
         worker, control, handle = l3_progress_owner
+        if urma_drain:
+            control.test_delay_get(0)
         first = _submit_progress_call(worker, handle)
         assert control.test_progress_wait(1, 1, 5000)
         results = []
 
-        def wait_first():
-            try:
-                first.wait(timeout=10)
-                results.append("delivered")
-            except BaseException as error:
-                results.append(error)
-
-        waiter = threading.Thread(target=wait_first)
+        waiter = _delivery_waiter(first, results)
         waiter.start()
         second = None
         try:
@@ -1129,6 +1662,8 @@ class TestWorkerNativeChip:
             while not (control.test_progress_get(38) or control.test_progress_get(6)):
                 assert time.monotonic() < deadline, "A never entered native observation"
                 threading.Event().wait(0.001)
+            if urma_drain:
+                assert control.test_progress_wait(_URMA_DRAIN_PROBES, 1, 1000)
             # This frame does not exist until AFTER the request has entered
             # native observation. The old pre-wait mailbox rescan cannot see it.
             second = _submit_progress_call(worker, handle)
@@ -1353,7 +1888,13 @@ class TestWorkerNativeChip:
         wrapper = ast.FunctionDef(
             name="exercise",
             args=ast.arguments(posonlyargs=[], args=[], kwonlyargs=[], kw_defaults=[], defaults=[]),
-            body=[ast.parse('shutdown_message = ""').body[0], discard, activation, observation],
+            body=[
+                ast.parse('shutdown_message = ""').body[0],
+                ast.parse("pending_invalid_header = None").body[0],
+                discard,
+                activation,
+                observation,
+            ],
             decorator_list=[],
         )
 
@@ -1378,6 +1919,8 @@ class TestWorkerNativeChip:
             "_read_run_entry_identity": lambda buf: a.identity if buf == b"a" else (),
             "fail_run": fail,
             "publish_completed_run": publish,
+            "service_live_frames": contextlib.nullcontext,
+            "pending_invalid_header": None,
             **{
                 name: getattr(worker_module, name)
                 for name in ("_ACTIVATE", "_OFF_ENTRY_STATE", "_OFF_ENTRY_OBSERVATION_REQUESTED")
@@ -1458,14 +2001,7 @@ class TestWorkerNativeChip:
         assert control.test_progress_wait(1, 1, 5000)
         result = []
 
-        def wait():
-            try:
-                run.wait(timeout=10)
-                result.append("delivered")
-            except BaseException as error:
-                result.append(error)
-
-        waiter = threading.Thread(target=wait)
+        waiter = _delivery_waiter(run, result)
         waiter.start()
         try:
             assert control.test_progress_wait(38, 1, 5000), "explicit wait never armed the native completion budget"
@@ -1486,14 +2022,7 @@ class TestWorkerNativeChip:
         assert control.test_progress_wait(1, 1, 5000)
         result = []
 
-        def wait():
-            try:
-                run.wait(timeout=10)
-                result.append("delivered")
-            except BaseException as error:
-                result.append(error)
-
-        waiter = threading.Thread(target=wait)
+        waiter = _delivery_waiter(run, result)
         waiter.start()
         try:
             assert control.test_progress_wait(38, 1, 5000)
@@ -1502,7 +2031,12 @@ class TestWorkerNativeChip:
             # the native error/cleanup path, with no output delivery.
             assert control.test_progress_wait(2, 1, 5000)
             assert control.test_progress_get(37) == control.test_progress_get(6) == 0
-            assert not run.done
+            # Confirmed observation error reaches the parent before teardown
+            # finishes while native finalization stays blocked on last-use proof.
+            waiter.join(5)
+            assert not waiter.is_alive()
+            assert run.done
+            assert control.test_progress_get(4) == 0
             assert control.test_progress_get(38) == 1
         finally:
             control.test_progress_set(3, 1)
@@ -1510,6 +2044,7 @@ class TestWorkerNativeChip:
         assert not waiter.is_alive()
         assert len(result) == 1 and isinstance(result[0], RuntimeError)
         assert "progress_run_observation failed with code 507047" in str(result[0])
+        assert control.test_progress_wait(4, 1, 5000)
         assert control.test_progress_get(4) == 1
         assert control.test_progress_get(21) == 0
 
@@ -1522,14 +2057,7 @@ class TestWorkerNativeChip:
         assert control.test_progress_wait(1, 1, 5000)
         results = []
 
-        def wait_first():
-            try:
-                first.wait(timeout=10)
-                results.append("delivered")
-            except BaseException as error:
-                results.append(error)
-
-        waiter = threading.Thread(target=wait_first)
+        waiter = _delivery_waiter(first, results)
         waiter.start()
         second = None
         try:
@@ -1580,6 +2108,507 @@ class TestWorkerNativeChip:
             control.test_progress_set(3, 1)
             waiter.join(10)
             assert not waiter.is_alive()
+
+    @pytest.mark.parametrize("l3_progress_owner", ["operand"], indirect=True)
+    def test_l3_ordinary_native_wait_timeout_reaches_parent(self, l3_progress_owner):
+        worker, control, handle = l3_progress_owner
+        operand = worker.device_memory(worker_id=0).malloc(4)
+        args = TaskArgs()
+        args.add_tensor(operand.tensor((1,), DataType.INT32), TensorArgType.INPUT)
+        control.test_progress_set(32, -1008)  # Any cleanup wait still lacks a last-use proof.
+        run = worker.submit(lambda orch, _args, cfg: orch.submit_next_level(handle, args, cfg, worker=0))
+        assert control.test_progress_wait(1, 1, 5000)
+        assert control.test_progress_get(5) != os.getpid()
+        assert control.test_progress_get(36) == 1
+
+        ended = threading.Event()
+        result = []
+
+        def wait():
+            try:
+                run.wait()
+            except BaseException as error:
+                result.append(error)
+            finally:
+                ended.set()
+
+        waiter = threading.Thread(target=wait, daemon=True)
+        waiter.start()
+        try:
+            assert control.test_progress_wait(38, 1, 5000)
+            control.test_progress_set(41, 1)  # Strong cleanup cannot prove completion either.
+            control.test_progress_set(16, 1)
+            control.test_progress_set(39, -1008)
+            assert ended.wait(3), "parent wait did not return after the native chip timeout"
+            assert len(result) == 1 and isinstance(result[0], RuntimeError), result
+            assert "progress_run_observation failed with code -1008" in str(result[0])
+            assert control.test_progress_get(6) == 0
+            assert control.test_progress_get(37) == 0, "no physical completion receipt"
+            assert control.test_progress_get(45) == 0, "native carrier still holds the live execution"
+            assert control.test_progress_wait(43, 1, 5000), "native borrows must be retained without proof of last use"
+            assert control.test_progress_get(35) == 1, "device operand must be retained"
+        finally:
+            control.test_progress_set(3, 1)
+            waiter.join(5)
+        assert not waiter.is_alive()
+
+    @pytest.mark.parametrize("bad_cqe", [False, True], ids=["late-cqe", "error-cqe"])
+    def test_l3_observation_retries_pending_urma_on_lane_front(self, l3_progress_owner, bad_cqe):
+        worker, control, handle = l3_progress_owner
+        control.test_delay_get(0)
+        first = _submit_progress_call(worker, handle)
+        second = _submit_progress_call(worker, handle)
+        assert control.test_progress_wait(1, 2, 5000)
+
+        # Waiting on B drives the native FIFO's front, A. The parent's request
+        # for each handle remains published after its own short timeout.
+        with pytest.raises(TimeoutError):
+            second.wait(timeout=0.1)
+        assert control.test_progress_wait(_URMA_DRAIN_PROBES, 1, 5000)
+        assert control.test_progress_get(38) == 1
+        with pytest.raises(TimeoutError):
+            first.wait(timeout=0.1)
+
+        pending_probes = control.test_progress_get(_URMA_DRAIN_PROBES)
+        assert control.test_progress_wait(_URMA_DRAIN_PROBES, pending_probes + 5, 5000)
+        assert control.test_progress_get(2) == control.test_progress_get(6) == control.test_progress_get(37) == 0
+        assert not first.done and not second.done
+        assert control.test_progress_get(4) == 0
+
+        control.test_progress_set(16, 1)  # Allow semantic observation of A.
+        control.test_progress_set(9, 1)  # Deliver A's delayed completion.
+        assert control.test_progress_wait(38, 2, 5000), "B must start its own cooperative observation once A retires"
+        first.wait(timeout=5)
+        assert control.test_progress_get(21) == 1001
+        if bad_cqe:
+            control.test_progress_set(18, -735)  # Native execution status observed for the error CQE.
+            control.test_progress_set(10, -735)
+            with pytest.raises(RuntimeError, match="-735"):
+                second.wait(timeout=5)
+            assert control.test_progress_get(22) == 0
+        else:
+            control.test_progress_set(10, 1)
+            second.wait(timeout=5)
+            assert control.test_progress_get(22) == 1002
+            assert control.test_progress_get(6) == 0
+            assert control.test_progress_get(4) == 2
+
+    @pytest.mark.parametrize("via_run", [False, True], ids=["submit-wait", "synchronous-run"])
+    def test_l2_retryable_native_wait_keeps_get_output(self, monkeypatch, kernel_symbol_runtime, via_run):
+        worker, control, target = _l2_get_worker(monkeypatch, kernel_symbol_runtime)
+        words = (ctypes.c_uint32 * 3)(11, 0, 22)
+        output, args = _progress_output(worker, words)
+        try:
+            control.test_delay_get(701)
+            from simpler.task_interface import NativeRunWaitIncomplete  # noqa: PLC0415
+
+            with pytest.raises(TimeoutError) as raised:
+                if via_run:
+                    worker.run(target, args)
+                else:
+                    run = worker.submit(target, args)
+                    run.wait()  # No Python deadline: the timeout comes from the native C ABI.
+            assert type(raised.value) is NativeRunWaitIncomplete
+            pending = raised.value.handle if via_run else run
+            assert not pending.done and control.test_progress_get(4) == 0
+            if via_run:
+                assert control.test_progress_get(1) == 1
+            with pytest.raises(RuntimeError, match="in-flight"):
+                output.close()
+            assert list(words) == [11, 0, 22]
+            control.test_progress_set(16, 1)
+            control.test_progress_set(9, 1)
+            pending.wait()
+            assert pending.done and list(words) == [11, 701, 22]
+
+            if via_run:
+                assert control.test_progress_get(1) == 1
+                assert control.test_progress_get(4) == 1
+            else:
+                control.test_delay_get(834)
+                next_run = worker.submit(target, args)
+                control.test_progress_set(10, 1)
+                next_run.wait()
+                assert list(words) == [11, 834, 22]
+                assert control.test_progress_get(4) == 2
+            output.close()
+            assert output.closed
+        finally:
+            control.test_progress_set(32, 0)
+            control.test_progress_set(3, 1)
+            worker.close()
+            output.close()
+
+    @pytest.mark.parametrize("second_rc", [0, 507018], ids=["healthy-recovers", "failed-delivers-error"])
+    def test_l2_ended_wait_incomplete_retries_and_delivers_output(self, monkeypatch, kernel_symbol_runtime, second_rc):
+        from simpler.task_interface import NativeRunWaitIncomplete  # noqa: PLC0415
+
+        worker, control, target = _l2_get_worker(monkeypatch, kernel_symbol_runtime)
+        words = (ctypes.c_uint32 * 3)(11, 0, 22)
+        output, args = _progress_output(worker, words)
+        try:
+            control.test_progress_set(9, 1)
+            control.test_progress_set(16, 1)
+            control.test_progress_set(12, 1)
+            control.test_progress_set(18, -1008)  # SIMPLER_NATIVE_RUN_WAIT_INCOMPLETE
+            run = worker.submit(target, args)
+            with pytest.raises(NativeRunWaitIncomplete) as raised:
+                run.wait()
+            assert raised.value.handle is run
+            assert run.done and not run._terminal
+            assert control.test_progress_get(4) == 0
+            assert control.test_progress_get(21) == 0
+            with pytest.raises(RuntimeError, match="in-flight"):
+                output.close()
+
+            if second_rc != 0:
+                control.test_progress_set(18, second_rc)
+                with pytest.raises(RuntimeError, match=str(second_rc)):
+                    run.wait()
+                assert run._terminal
+                assert control.test_progress_get(21) == 0
+                assert control.test_progress_get(4) == 1
+            else:
+                run.wait()
+                assert run.done and run._terminal
+                assert control.test_progress_get(21) == 1001
+                assert control.test_progress_get(4) == 1
+                output.close()
+                assert output.closed
+        finally:
+            control.test_progress_set(18, 0)
+            control.test_progress_set(12, 0)
+            control.test_progress_set(32, 0)
+            control.test_progress_set(3, 1)
+            worker.close()
+            output.close()
+
+    @pytest.mark.parametrize("terminal_error", [False, True], ids=["wait-incomplete", "terminal-error"])
+    def test_l2_pre_admission_failure_keeps_successor_buffer_closeable(
+        self, monkeypatch, kernel_symbol_runtime, terminal_error
+    ):
+        from simpler.task_interface import NativeRunWaitIncomplete, RunPreparationRefused  # noqa: PLC0415
+
+        worker, control, target = _l2_get_worker(monkeypatch, kernel_symbol_runtime)
+        words = (ctypes.c_uint32 * 3)(11, 0, 22)
+        other_words = (ctypes.c_uint32 * 3)(33, 0, 44)
+        third_words = (ctypes.c_uint32 * 3)(55, 0, 66)
+        output, args = _progress_output(worker, words)
+        other_buf = None
+        third_buf = None
+        try:
+            if terminal_error:
+                control.test_progress_set(18, 507018)
+                first = worker.submit(target, args)
+                control.test_progress_set(16, 1)
+                control.test_progress_set(9, 1)
+                with pytest.raises(RuntimeError, match="507018"):
+                    first.wait()
+            else:
+                control.test_delay_get(701)
+                run = worker.submit(target, args)
+                with pytest.raises(NativeRunWaitIncomplete):
+                    run.wait()
+                second_run = worker.submit(target, args)
+
+            other_buf, other_args = _progress_output(worker, other_words)
+            with pytest.raises(RunPreparationRefused):
+                worker.submit(target, other_args)
+
+            other_buf.close()
+            assert other_buf.closed
+            if not terminal_error:
+                third_buf = Buffer.wrap(
+                    address=ctypes.addressof(third_words) + 4, nbytes=4, location=worker.device_location
+                )
+                third_buf.close()
+                assert third_buf.closed
+
+                control.test_progress_set(16, 1)
+                control.test_progress_set(9, 1)
+                control.test_progress_set(10, 1)
+                run.wait()
+                assert run.done and list(words) == [11, 701, 22]
+                second_run.wait()
+                assert second_run.done
+                assert control.test_progress_get(4) == 2
+                output.close()
+                assert output.closed
+        finally:
+            control.test_progress_set(18, 0)
+            control.test_progress_set(32, 0)
+            control.test_progress_set(3, 1)
+            worker.close()
+            output.close()
+            if other_buf is not None:
+                other_buf.close()
+            if third_buf is not None:
+                third_buf.close()
+
+    def test_l2_framework_predecessor_error_during_caller_stream_submit_keeps_buffer_closeable(
+        self, monkeypatch, kernel_symbol_runtime
+    ):
+        from simpler.task_interface import RunPreparationRefused  # noqa: PLC0415
+
+        runtime = kernel_symbol_runtime(borrowed=True, memory=True, progress=True, framework=True)
+        control = ctypes.CDLL(str(runtime))
+        assert control.test_progress_init() == 0
+        control.test_invoke_native_submission.argtypes = [ctypes.c_void_p]
+        control.test_invoke_native_submission.restype = ctypes.c_int
+        ctypes.pythonapi.PyCapsule_GetPointer.argtypes = [ctypes.py_object, ctypes.c_char_p]
+        ctypes.pythonapi.PyCapsule_GetPointer.restype = ctypes.c_void_p
+        bins = SimpleNamespace(
+            host_path=runtime,
+            aicpu_path=os.devnull,
+            aicore_path=os.devnull,
+            sdma_warmup_path=Path("/unread/sdma_warmup_kernel.o"),
+        )
+        _use_runtime_binaries(monkeypatch, bins)
+        worker = Worker(level=2, device_id=0, platform="a2a3", runtime="tensormap_and_ringbuffer")
+        target = worker.register(
+            ChipCallable.build(signature=[ArgDirection.OUT], func_name="get", binary=b"\0", children=[])
+        )
+        worker.init(borrowed_context_generation=77)
+        words = (ctypes.c_uint32 * 3)(11, 0, 22)
+        other_words = (ctypes.c_uint32 * 3)(33, 0, 44)
+        output, args = _progress_output(worker, words)
+        other_buf = None
+        first_handle = None
+        try:
+            control.test_progress_set(18, 507018)
+            first_handle = worker.prepare_submission(target, args, caller_stream=0x1234)
+            assert worker._chip_worker is not None  # noqa: SLF001 -- initialized above
+            env = worker._chip_worker._execution_environment  # noqa: SLF001 -- test framework claim identity
+            assert env[4]
+            stream_owner = SimpleNamespace(raw=0x1234)
+            first_handle._claim_framework_observation(
+                stream_owner, (env[2], env[3], 0, 0x1234), lambda: stream_owner.raw
+            )
+            capsule = first_handle.native_handle
+            api_ptr = ctypes.pythonapi.PyCapsule_GetPointer(capsule, b"simpler.NativeSubmission")
+            assert control.test_invoke_native_submission(api_ptr) == 0
+
+            control.test_progress_set(55, -1001)  # PTO_RUNTIME_ERR_UNSUPPORTED refuses joined launch
+            control.test_progress_set(32, 507018)
+            other_buf, other_args = _progress_output(worker, other_words)
+            with pytest.raises(RunPreparationRefused, match="507018"):
+                worker.submit(target, other_args, caller_stream=0x1234)
+
+            assert not worker._source_context_failed
+            other_buf.close()
+            assert other_buf.closed
+        finally:
+            control.test_progress_set(55, 0)
+            control.test_progress_set(18, 0)
+            control.test_progress_set(32, 0)
+            control.test_progress_set(3, 1)
+            if first_handle is not None and not first_handle._terminal:
+                try:
+                    first_handle.cancel()
+                except Exception:  # noqa: BLE001
+                    pass
+                try:
+                    first_handle._retire_framework(wait_for_own_completion=True)
+                except Exception:  # noqa: BLE001
+                    pass
+            worker.close()
+            output.close()
+            if other_buf is not None:
+                other_buf.close()
+
+    @pytest.mark.parametrize("borrowed", [False, True], ids=["owned", "borrowed"])
+    def test_l2_late_cqe_reclaims_caller_buffer_on_repeat_wait(self, monkeypatch, kernel_symbol_runtime, borrowed):
+        runtime = kernel_symbol_runtime(borrowed=True, memory=True, progress=True, retryable_retention=True)
+        control = ctypes.CDLL(str(runtime))
+        control.test_progress_init.argtypes = []
+        control.test_progress_init.restype = ctypes.c_int
+        control.test_progress_set.argtypes = [ctypes.c_int, ctypes.c_int]
+        control.test_progress_set.restype = None
+        control.test_progress_get.argtypes = [ctypes.c_int]
+        control.test_progress_get.restype = ctypes.c_int
+        control.test_device_free_calls.argtypes = []
+        control.test_device_free_calls.restype = ctypes.c_int
+        assert control.test_progress_init() == 0
+        free_calls_before = control.test_device_free_calls()
+        bins = SimpleNamespace(host_path=runtime, aicpu_path=os.devnull, aicore_path=os.devnull)
+        _use_runtime_binaries(monkeypatch, bins)
+        worker = Worker(
+            level=2, device_id=0, platform="a2a3" if borrowed else "a2a3sim", runtime="tensormap_and_ringbuffer"
+        )
+        target = worker.register(
+            ChipCallable.build(
+                signature=[ArgDirection.OUT, ArgDirection.OUT], func_name="get_late_cqe", binary=b"\0", children=[]
+            )
+        )
+        worker.init(borrowed_context_generation=77 if borrowed else None)
+        words = (ctypes.c_uint32 * 3)(11, 0, 22)
+        output = Buffer.wrap(address=ctypes.addressof(words) + 4, nbytes=4, location=worker.device_location)
+        memory = worker.device_memory()
+        dev_buf = memory.malloc(4)
+        args = TaskArgs()
+        args.add_tensor(Tensor(output, shapes=(1,), dtype=DataType.INT32), TensorArgType.OUTPUT)
+        args.add_tensor(Tensor(dev_buf, shapes=(1,), dtype=DataType.INT32), TensorArgType.OUTPUT)
+        freed_dev = False
+        try:
+            control.test_progress_set(56, 1)  # PROVE_LAST_USE_ON_ERROR_FINALIZE
+            control.test_progress_set(18, 507018)
+            control.test_progress_set(32, 507018)
+            control.test_progress_set(33, -1010)
+            control.test_progress_set(16, 1)
+            run = worker.submit(target, args, caller_stream=0x1234 if borrowed else None)
+            with pytest.raises(RuntimeError, match="507018"):
+                run.wait()
+
+            assert control.test_progress_get(60) == 1
+            assert control.test_progress_get(61) == 0
+            assert control.test_device_free_calls() == free_calls_before
+            with pytest.raises(RuntimeError, match="in-flight"):
+                output.close()
+            with pytest.raises(RuntimeError, match="in-flight"):
+                memory.free(dev_buf)
+
+            if borrowed:
+                retained = run._retained_chip_cleanup
+                assert retained is not None
+                control.test_validation(-88)
+                try:
+                    for timeout in (0.0, None):
+                        with pytest.raises(ExecutionContextRefused, match="-88"):
+                            run.wait(timeout=timeout)
+                finally:
+                    control.test_validation(0)
+                assert run._retained_chip_cleanup is retained
+                assert control.test_progress_get(61) == 0
+
+            # CQE / drain proof arrives after the first error wait.
+            control.test_progress_set(33, 0)
+            with pytest.raises(RuntimeError, match="507018"):
+                run.wait()
+
+            assert control.test_progress_get(61) == 1
+            output.close()
+            assert output.closed
+            memory.free(dev_buf)
+            freed_dev = True
+            assert control.test_device_free_calls() == free_calls_before + 1
+        finally:
+            control.test_progress_set(32, 0)
+            control.test_progress_set(33, 0)
+            control.test_progress_set(3, 1)
+            if not freed_dev:
+                try:
+                    memory.free(dev_buf)
+                except Exception:  # noqa: BLE001
+                    pass
+            worker.close()
+            output.close()
+
+    def test_run_handle_retained_wait_owner_identity_blocks_third_waiter_across_double_clear(self, monkeypatch):
+        from simpler import worker as worker_module  # noqa: PLC0415
+
+        first_cleared = threading.Event()
+        second_entered = threading.Event()
+        allow_first_reenter_clear = threading.Event()
+        first_finished = threading.Event()
+        release_second = threading.Event()
+        third_checkpoint = threading.Event()
+        third_wait_owner = None
+        active_cleanups = 0
+        max_concurrent_cleanups = 0
+        calls_lock = threading.Lock()
+        call_count = 0
+
+        def fake_retry(_handle, _retained, _remaining):
+            nonlocal active_cleanups, max_concurrent_cleanups, call_count
+            with calls_lock:
+                call_count += 1
+                my_call = call_count
+                active_cleanups += 1
+                max_concurrent_cleanups = max(max_concurrent_cleanups, active_cleanups)
+            try:
+                if my_call == 2:
+                    second_entered.set()
+                    assert release_second.wait(5.0)
+                elif my_call == 3:
+                    third_checkpoint.set()
+            finally:
+                with calls_lock:
+                    active_cleanups -= 1
+
+        fake_worker = SimpleNamespace(_retry_retained_chip_cleanup=fake_retry)
+        handle = worker_module.RunHandle(fake_worker, run_id=1, keepalive=())  # type: ignore[arg-type]
+        handle._terminal = True
+        handle._error = RuntimeError("cached native failure")
+        handle._retained_chip_cleanup = SimpleNamespace()
+
+        orig_clear = handle._clear_wait_owner
+        first_tid: list[int] = []
+        first_clears = 0
+
+        def instrumented_clear(owner):
+            nonlocal first_clears
+            if first_tid and threading.get_ident() == first_tid[0]:
+                first_clears += 1
+                if first_clears == 1:
+                    orig_clear(owner)
+                    first_cleared.set()
+                    assert allow_first_reenter_clear.wait(5.0)
+                    return
+            orig_clear(owner)
+
+        handle._clear_wait_owner = instrumented_clear  # type: ignore[method-assign]
+
+        original_wait = handle._cv.wait
+
+        def observe_third_wait(timeout=None):
+            nonlocal third_wait_owner
+            third_wait_owner = handle._wait_in_progress
+            third_checkpoint.set()
+            return original_wait(timeout)
+
+        def run_waiter(record_tid: bool, on_done: threading.Event | None = None):
+            if record_tid:
+                first_tid.append(threading.get_ident())
+            try:
+                handle.wait(timeout=5.0)
+            except RuntimeError:
+                pass
+            finally:
+                if on_done is not None:
+                    on_done.set()
+
+        third_finished = threading.Event()
+        w1 = threading.Thread(target=run_waiter, args=(True, first_finished), daemon=True)
+        w2 = threading.Thread(target=run_waiter, args=(False, None), daemon=True)
+        w3 = threading.Thread(target=run_waiter, args=(False, third_finished), daemon=True)
+        w1.start()
+        try:
+            assert first_cleared.wait(5.0)
+            w2.start()
+            assert second_entered.wait(5.0)
+            with handle._cv:
+                second_owner = handle._wait_in_progress
+                assert second_owner
+            # Let waiter 1 execute its exception-handler second clear while waiter 2 owns cleanup.
+            allow_first_reenter_clear.set()
+            assert first_finished.wait(5.0)
+            monkeypatch.setattr(handle._cv, "wait", observe_third_wait)
+            w3.start()
+            assert third_checkpoint.wait(5.0), "third waiter did not reach the condition wait or cleanup"
+            with handle._cv:
+                assert third_wait_owner is second_owner, "first waiter's second clear evicted second waiter's election"
+                assert handle._wait_in_progress is second_owner
+                assert not third_finished.is_set()
+        finally:
+            allow_first_reenter_clear.set()
+            release_second.set()
+            for waiter in (w1, w2, w3):
+                if waiter.ident is not None:
+                    waiter.join(5.0)
+        assert not w1.is_alive() and not w2.is_alive() and not w3.is_alive()
+        assert third_finished.is_set()
+        assert max_concurrent_cleanups == 1
+        assert call_count == 2
 
     @pytest.mark.parametrize("semantic_terminal_owner", [2], indirect=True, ids=["staged-grant2"])
     def test_refill_launches_before_a_predecessor_strong_observer(self, semantic_terminal_owner):
@@ -1672,6 +2701,8 @@ class TestWorkerNativeChip:
             run.wait(timeout=5)
             run.wait(timeout=5)
         assert run.done
+        if observed_rc:
+            assert control.test_progress_wait(4, 1, 5000)
         assert control.test_progress_get(2) == control.test_progress_get(4) == 1
         assert control.test_progress_get(21) == (0 if observed_rc else 1001)
         worker.close()
@@ -1741,8 +2772,6 @@ class TestWorkerNativeChip:
     def test_l2_early_completion_error_keeps_owner_cleanup_reachable(
         self, monkeypatch, kernel_symbol_runtime, carrier_destroyed, owner_refusal
     ):
-        from simpler_setup.runtime_builder import RuntimeBuilder  # noqa: PLC0415
-
         runtime = kernel_symbol_runtime(
             borrowed=True, memory=True, progress=True, workspace=True, finalize_failures=int(owner_refusal)
         )
@@ -1752,7 +2781,7 @@ class TestWorkerNativeChip:
         control.test_progress_get.argtypes = [ctypes.c_int]
         assert control.test_progress_init() == 0
         bins = SimpleNamespace(host_path=runtime, aicpu_path=os.devnull, aicore_path=os.devnull)
-        monkeypatch.setattr(RuntimeBuilder, "get_binaries", lambda *_: bins)
+        _use_runtime_binaries(monkeypatch, bins)
         worker = Worker(level=2, device_id=0, platform="a2a3sim", runtime="tensormap_and_ringbuffer")
         target = worker.register(
             ChipCallable.build(signature=[ArgDirection.IN], func_name="early_error", binary=b"\0", children=[])
@@ -1842,8 +2871,6 @@ class TestWorkerNativeChip:
     def test_l2_returned_error_distinguishes_cleanup_from_admission_poison(
         self, monkeypatch, kernel_symbol_runtime, business_error, carrier_destroyed
     ):
-        from simpler_setup.runtime_builder import RuntimeBuilder  # noqa: PLC0415
-
         runtime = kernel_symbol_runtime(
             borrowed=True, memory=True, progress=True, workspace=True, finalize_failures=int(not carrier_destroyed)
         )
@@ -1852,7 +2879,7 @@ class TestWorkerNativeChip:
         control.test_progress_get.argtypes = [ctypes.c_int]
         assert control.test_progress_init() == 0
         bins = SimpleNamespace(host_path=runtime, aicpu_path=os.devnull, aicore_path=os.devnull)
-        monkeypatch.setattr(RuntimeBuilder, "get_binaries", lambda *_: bins)
+        _use_runtime_binaries(monkeypatch, bins)
         worker = Worker(level=2, device_id=0, platform="a2a3sim", runtime="host_build_graph")
         target = worker.register(
             ChipCallable.build(signature=[ArgDirection.IN], func_name="returned_error", binary=b"\0", children=[])
@@ -2013,8 +3040,6 @@ class TestWorkerNativeChip:
     def test_direct_worker_owns_native_chip_without_public_wrapper(self, monkeypatch, kernel_symbol_runtime):
         import simpler.worker as worker_module  # noqa: PLC0415
 
-        from simpler_setup.runtime_builder import RuntimeBuilder  # noqa: PLC0415
-
         runtime = kernel_symbol_runtime(borrowed=True, memory=True)
         observer = ctypes.CDLL(str(runtime))
         registered, unregistered, closed = (
@@ -2023,7 +3048,7 @@ class TestWorkerNativeChip:
             observer.test_closes(),
         )
         bins = SimpleNamespace(host_path=runtime, aicpu_path=os.devnull, aicore_path=os.devnull)
-        monkeypatch.setattr(RuntimeBuilder, "get_binaries", lambda *_: bins)
+        _use_runtime_binaries(monkeypatch, bins)
 
         def refuse_wrapper():
             pytest.fail("direct L2 must not construct the public ChipWorker wrapper")

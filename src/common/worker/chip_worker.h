@@ -16,6 +16,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <exception>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -33,6 +34,7 @@
 #include "../task_interface/task_args.h"
 #include "host/chip_swimlane_runs.h"
 #include "callable_artifacts.h"
+#include "comm_teardown_error.h"
 #include "platform_comm/ccu/ccu_native_module.h"
 #include "native_run_storage_tag.h"
 #include "run_resource_arena.h"
@@ -73,6 +75,43 @@ class ExecutionContextRefused : public std::runtime_error {
 public:
     using std::runtime_error::runtime_error;
 };
+
+// Execution or post-stop URMA drain has not yet settled within the current observation step.
+class NativeRunWaitIncomplete : public std::runtime_error {
+public:
+    explicit NativeRunWaitIncomplete(const std::string &what_arg, bool chip_stopped = true) :
+        std::runtime_error(what_arg),
+        chip_stopped_(chip_stopped) {}
+
+    bool chip_stopped() const noexcept { return chip_stopped_; }
+
+private:
+    bool chip_stopped_{true};
+};
+
+// Generic poll-level observation failure before finalization retrieves the specific runtime error.
+class NativeRunObservationPollError : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
+
+// A verdict published for the run's epoch, distinct from a failed host operation.
+class NativeRunVerdictError : public std::runtime_error {
+public:
+    NativeRunVerdictError(int status, SimplerRunVerdictOrigin origin, const std::string &message) :
+        std::runtime_error(message),
+        status(status),
+        origin(origin) {}
+    const int status;
+    const SimplerRunVerdictOrigin origin;
+};
+
+inline bool native_run_diagnostics_await_stream(const SimplerNativeRunState &state) noexcept {
+    return state.verdict_origin == SIMPLER_RUN_VERDICT_DIAGNOSTICS && !state.stream_settled;
+}
+
+// DrainPending proves the stopped stream verdict. Complete also proves the run result.
+enum class NativeRunVerdictProbe { Incomplete, DrainPending, Complete };
 
 // This invocation enqueued no operator kernel, and its native input bindings and
 // preparation resources have all been released. It supplies no verdict about
@@ -248,6 +287,7 @@ public:
     );
     bool poll_native_run(const ChipWorkerNativeRun &run);
     void bind_peer_cancel(const ChipWorkerNativeRun &run, const int32_t *request);
+    void detach_peer_cancel(const ChipWorkerNativeRun &run) noexcept;
     void wait_native_run(const ChipWorkerNativeRun &run);
     void finalize_native_run(const ChipWorkerNativeRun &run);
 
@@ -453,6 +493,11 @@ public:
     /// Drop `borrow_id`'s reference. `keep` retains it for the process's
     /// remaining life, for a run whose last device consumer is unproven.
     void release_caller_device_borrow(uint64_t borrow_id, bool keep) noexcept;
+    bool has_retryable_caller_buffer_retention() const noexcept {
+        return device_retain_caller_buffers_retryable_ctx_fn_ != nullptr &&
+               device_settle_retained_caller_buffers_ctx_fn_ != nullptr;
+    }
+    void retain_retryable_caller_device_borrow(uint64_t borrow_id, uint64_t run_epoch) noexcept;
 
     /// Distributed communication primitives (optional — only available when
     /// the bound runtime exports comm_*).  Wraps the backend-neutral C API
@@ -673,6 +718,8 @@ private:
     using DeviceFreeCallerBufferCtxFn = decltype(&device_free_caller_buffer_ctx);
     using DeviceBorrowCallerBuffersCtxFn = decltype(&device_borrow_caller_buffers_ctx);
     using DeviceReleaseCallerBuffersCtxFn = decltype(&device_release_caller_buffers_ctx);
+    using DeviceRetainCallerBuffersRetryableCtxFn = decltype(&device_retain_caller_buffers_retryable_ctx);
+    using DeviceSettleRetainedCallerBuffersCtxFn = decltype(&device_settle_retained_caller_buffers_ctx);
     using DeviceRegisterDomainOwnerCtxFn = decltype(&device_register_domain_owner_ctx);
     using DeviceDomainOwnerRegisteredCtxFn = decltype(&device_domain_owner_registered_ctx);
     using DeviceBeginDomainReleaseCtxFn = decltype(&device_begin_domain_release_ctx);
@@ -724,6 +771,7 @@ private:
     using EnsureAclReadyFn = int (*)(void *, int);
     using CreateCommStreamFn = void *(*)(void *);
     using DestroyCommStreamFn = int (*)(void *, void *);
+    using BindUrmaCommFn = void (*)(DeviceContextHandle, void *);
     using CommInitFn = void *(*)(int, int, void *, const char *);
     using CommAllocWindowsFn = int (*)(void *, size_t, uint64_t *);
     using CommGetLocalWindowBaseFn = int (*)(void *, uint64_t *);
@@ -771,6 +819,11 @@ private:
     void release_domain_windows(
         uint64_t comm_handle, uint64_t allocation_id, size_t rank_count, uint32_t domain_rank, bool abort_initialization
     );
+    template <typename Begin, typename Vote, typename Release, typename Finish>
+    int run_comm_release(
+        void *handle, bool has_owner, bool can_vote, const char *invalid_owner, Begin begin, Vote vote, Release release,
+        Finish finish
+    );
     uint64_t create_base_comm(int rank, int nranks, const std::string &rootinfo_path);
     void clear_comm_sessions();
     void retain_unconfirmed_comm_cleanup() noexcept;
@@ -783,6 +836,9 @@ private:
     void observe_native_ccu_producers();
     void fence_chip_run_lane_impl(bool require_peer_barrier) noexcept;
     void release_standalone_ccu_fence() noexcept;
+    bool has_irrecoverable_comm_failure() const noexcept;
+    bool has_retryable_comm_deferral() const noexcept;
+    void require_comm_reclamation_permanently_safe() const;
     void require_comm_reclamation_safe() const;
 
     std::shared_ptr<RuntimeModule> runtime_module_;
@@ -792,6 +848,8 @@ private:
     DeviceFreeCallerBufferCtxFn device_free_caller_buffer_ctx_fn_ = nullptr;
     DeviceBorrowCallerBuffersCtxFn device_borrow_caller_buffers_ctx_fn_ = nullptr;
     DeviceReleaseCallerBuffersCtxFn device_release_caller_buffers_ctx_fn_ = nullptr;
+    DeviceRetainCallerBuffersRetryableCtxFn device_retain_caller_buffers_retryable_ctx_fn_ = nullptr;
+    DeviceSettleRetainedCallerBuffersCtxFn device_settle_retained_caller_buffers_ctx_fn_ = nullptr;
     DeviceRegisterDomainOwnerCtxFn device_register_domain_owner_ctx_fn_ = nullptr;
     DeviceDomainOwnerRegisteredCtxFn device_domain_owner_registered_ctx_fn_ = nullptr;
     DeviceBeginDomainReleaseCtxFn device_begin_domain_release_ctx_fn_ = nullptr;
@@ -824,12 +882,15 @@ private:
     CallerStreamSubmitFn submit_run_on_stream_fn_ = nullptr;
     SimplerJoinedLaunchFn launch_run_joined_fn_ = nullptr;
     SimplerNativeRunFn poll_run_fn_ = nullptr;
+    decltype(&simpler_inspect_run_state) inspect_run_state_fn_ = nullptr;
     SimplerNativeRunFn query_run_completion_fn_ = nullptr;
     decltype(&simpler_bind_peer_cancel) peer_cancel_fn_ = nullptr;
     SimplerNativeRunFn wait_run_fn_ = nullptr;
     SimplerNativeRunFn wait_run_completion_fn_ = nullptr;
+    decltype(&simpler_collect_run_verdict) collect_run_verdict_fn_ = nullptr;
     decltype(&simpler_progress_run_observation) progress_run_observation_fn_ = nullptr;
     SimplerFinalizeRunFn finalize_run_fn_ = nullptr;
+    decltype(&simpler_retry_finalize_run) retry_finalize_run_fn_ = nullptr;
     SimplerNativeRunFn transfer_completed_run_fn_ = nullptr;
     ObserveFrameworkSubmissionsFn observe_framework_submissions_fn_ = nullptr;
     SimplerProbeRunRetentionFn probe_run_retention_fn_ = nullptr;
@@ -904,6 +965,7 @@ private:
     CreateCommStreamFn create_comm_stream_fn_ = nullptr;
     DestroyCommStreamFn destroy_comm_stream_fn_ = nullptr;
     CommInitFn comm_init_fn_ = nullptr;
+    BindUrmaCommFn bind_urma_comm_fn_ = nullptr;
     CommAllocWindowsFn comm_alloc_windows_fn_ = nullptr;
     CommGetLocalWindowBaseFn comm_get_local_window_base_fn_ = nullptr;
     CommGetWindowSizeFn comm_get_window_size_fn_ = nullptr;
@@ -912,6 +974,7 @@ private:
     CommAllocHostDomainWindowsFn comm_alloc_host_domain_windows_fn_ = nullptr;
     CommReleaseDomainWindowsFn comm_release_domain_windows_fn_ = nullptr;
     CommReleaseDomainWindowsFn comm_abort_domain_windows_fn_ = nullptr;
+    CommReleaseDomainWindowsFn comm_defer_domain_release_vote_fn_ = nullptr;
     using CommRegisterDomainCcuFn = int (*)(
         void *, uint64_t, uint64_t, uint32_t, const void *, size_t, const uint8_t *, const uint8_t *, uint64_t *
     );
@@ -933,6 +996,9 @@ private:
     CommGlobalDomainReleaseFn comm_global_domain_unmap_fn_ = nullptr;
     CommBarrierFn comm_barrier_fn_ = nullptr;
     CommDestroyFn comm_destroy_fn_ = nullptr;
+    CommDestroyFn comm_defer_destroy_vote_fn_ = nullptr;
+    using CommPublishCleanupFailureFn = void (*)(void *);
+    CommPublishCleanupFailureFn comm_publish_cleanup_failure_fn_ = nullptr;
     KernelSupportedFn kernel_supported_fn_ = nullptr;
     KernelInitFn kernel_init_fn_ = nullptr;
     KernelPrepareCallableFn kernel_prepare_callable_fn_ = nullptr;
@@ -1012,9 +1078,7 @@ private:
     /**
      * One live native run, owned by this worker and keyed by its own epoch.
      *
-     * `phase` is what the run's execution established, `finalize_reserved` is which caller owns its
-     * finalization, and `pending_rc` is the error a later finalize must report; they are separate
-     * fields because one of them overwriting another is exactly what this must not permit.
+     * `phase` gates native operations. `finalize_reserved` selects the caller that owns teardown.
      * `ops_in_flight` is zero or one, so at most one operation is inside the runtime for one run.
      * The entry outlives the carrier object the runtime places in that run's storage.
      */
@@ -1032,11 +1096,12 @@ private:
         bool launch_attempted{false};
         // Physical stop observed without retiring the runtime's execution owners.
         bool producer_stop_confirmed{false};
-        /** First writer wins: an established error is never replaced by a later one. */
-        int pending_rc{0};
-        bool pending_rc_set{false};
-        bool result_observed{false};
+        // WSE and contract runtimes expose the wait return without an inspector. Avoid repeating
+        // their strong wait and retain its first error for finalize.
+        int fallback_first_error{0};
+        bool fallback_wait_observed{false};
         bool permits_prepared_successor{false};
+        uint64_t attached_borrow_id{0};
     };
     /** What the storage tag says after a finalize that reached the C entry. */
     enum class RunStorageTag : uint8_t { Destroyed, Canonical, Noncanonical };
@@ -1044,6 +1109,7 @@ private:
     enum class NativeRunOp : uint8_t {
         Launch,
         BindPeerCancel,
+        DetachPeerCancel,
         Poll,
         QueryCompletion,
         WaitCompletion,
@@ -1067,9 +1133,20 @@ private:
         bool pipeline_leased, NativeRunProvenance provenance, SimplerPrepareRunFn prepare
     );
     void submit_native_run_to_caller(const ChipWorkerNativeRun &run, void *caller_stream);
-    bool progress_native_run_observation(const ChipWorkerNativeRun &run);
-    bool poll_native_run_impl(const ChipWorkerNativeRun &run, bool observation_requested);
+    SimplerNativeRunState inspect_native_run_state(void *storage) const;
+    bool poll_native_run_impl(
+        const ChipWorkerNativeRun &run, bool observation_requested, SimplerNativeRunState *state = nullptr
+    );
+    void wait_native_run_impl(const ChipWorkerNativeRun &run, bool report_error);
     void wait_native_run_completion(const ChipWorkerNativeRun &run);
+    bool has_collect_run_verdict() const noexcept { return collect_run_verdict_fn_ != nullptr; }
+    NativeRunVerdictProbe collect_native_run_verdict(
+        const ChipWorkerNativeRun &run, std::optional<std::chrono::steady_clock::time_point> deadline = std::nullopt
+    );
+    NativeRunVerdictProbe
+    collect_native_run_verdict_held(const ChipWorkerNativeRun &run, void *storage, int timeout_ms);
+    void observe_ended_native_run(const ChipWorkerNativeRun &run);
+    bool attach_native_run_borrow(uint64_t run_epoch, uint64_t borrow_id) noexcept;
     void cleanup_native_runs_noexcept() noexcept;
     std::exception_ptr stop_and_cleanup_native_runs();
     void clear_runtime_binding(bool release_device_reservation = true);
@@ -1116,6 +1193,7 @@ private:
     void validate_execution_process() const;
     /** Signalled whenever an operation lease is released or a run entry is removed. */
     std::condition_variable native_run_ops_done_;
+    std::function<void()> before_native_run_op_wait_for_test_;
 
     /**
      * Take the exclusive operation lease for `run`, or report why not.
@@ -1161,7 +1239,7 @@ private:
     };
     NativeRunLease acquire_native_run_op(
         const ChipWorkerNativeRun &run, NativeRunOp op, void **storage_out, NativeRunPhase *phase_out,
-        NativeRunOpLease *lease_out
+        NativeRunOpLease *lease_out, std::optional<std::chrono::steady_clock::time_point> deadline = std::nullopt
     );
     /** Whether a lease refused only because another operation holds it waits, or reports it now. */
     enum class LeaseWait : uint8_t { Block, Immediate };
@@ -1227,14 +1305,19 @@ private:
     struct NativeRunFinalizeOutcome {
         FinalizeFault fault{FinalizeFault::None};
         int rc{0};
+        SimplerRunVerdictOrigin verdict_origin{SIMPLER_RUN_VERDICT_NONE};
         bool no_submission_released{false};
+        bool last_use_proved{false};
         bool context_destroyed{false};
+        bool deadline_expired{false};
         std::exception_ptr captured;
     };
     // Cleanup facts survive a persisted run error; its code establishes neither.
     void finalize_native_run_impl(
         const ChipWorkerNativeRun &run, bool *no_submission_released, bool deliver_outputs = true,
-        bool *context_destroyed = nullptr
+        bool *context_destroyed = nullptr, bool *last_use_proved = nullptr,
+        std::optional<std::chrono::steady_clock::time_point> deadline = std::nullopt, bool retry_cleanup = false,
+        bool *deadline_expired = nullptr
     );
     /**
      * Finalize one run and report what it established.
@@ -1244,7 +1327,8 @@ private:
      * the run by epoch alone, which is what teardown has.
      */
     NativeRunFinalizeOutcome finalize_native_run_epoch(
-        uint64_t run_epoch, const ChipWorkerNativeRun *token, FinalizeMode mode, bool deliver_outputs = true
+        uint64_t run_epoch, const ChipWorkerNativeRun *token, FinalizeMode mode, bool deliver_outputs = true,
+        std::optional<std::chrono::steady_clock::time_point> deadline = std::nullopt, bool retry_cleanup = false
     ) noexcept;
     /** Give back a finalization reservation that could not be used; never throws. */
     void clear_finalize_reservation_noexcept(uint64_t run_epoch) noexcept;

@@ -37,6 +37,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <limits>
 #include <memory>
 #include <new>
 #include <optional>
@@ -617,6 +618,14 @@ bool DeviceRunnerBase::borrow_caller_buffers(
 
 void DeviceRunnerBase::release_caller_buffers(uint64_t identity, bool keep) {
     caller_device_buffers_.release(identity, keep);
+}
+
+void DeviceRunnerBase::retain_caller_buffers_retryable(uint64_t identity, uint64_t run_epoch) {
+    caller_device_buffers_.retain_retryable(identity, run_epoch);
+}
+
+void DeviceRunnerBase::settle_retained_caller_buffers(uint64_t identity, uint64_t run_epoch, bool proven_done) {
+    caller_device_buffers_.settle_retryable(identity, run_epoch, proven_done);
 }
 
 bool DeviceRunnerBase::retire_caller_buffer_carrier(const void *owner, const NativeRunIdentity &identity) {
@@ -2121,8 +2130,31 @@ int DeviceRunnerBase::recover_failed_close(int rc) {
         return rc;
     }
     mark_device_unusable(rc);
-    const int recovery_rc = finalize_impl();
+    const int recovery_rc = finalize_after_urma_scans();
     return recovery_rc != 0 ? recovery_rc : rc;
+}
+
+UrmaLaunchPermission
+DeviceRunnerBase::acquire_urma_launch_permission(uint64_t generation, const std::shared_ptr<UrmaScanThread> &scan) {
+    std::lock_guard lock(urma_scans_mutex_);
+    if (!can_accept_run() || generation != device_health_.generation()) return {};
+    if (!urma_launch_gate_) urma_launch_gate_ = std::make_shared<UrmaLaunchGate>();
+    if (!urma_launch_gate_->open()) return {};
+    if (scan) urma_launch_gate_->track(scan);
+    return urma_launch_gate_;
+}
+
+void DeviceRunnerBase::stop_urma_scans() {
+    std::shared_ptr<UrmaLaunchGate> gate;
+    {
+        std::lock_guard lock(urma_scans_mutex_);
+        gate = urma_launch_gate_;
+        if (!gate) return;
+        gate->revoke();
+    }
+    gate->stop_scans();
+    std::lock_guard lock(urma_scans_mutex_);
+    if (urma_launch_gate_ == gate) urma_launch_gate_.reset();
 }
 
 int DeviceRunnerBase::finalize() {
@@ -2134,6 +2166,11 @@ int DeviceRunnerBase::finalize() {
     if (device_id_ == -1) return finalize_unbound();
     const int rc = validate_current_context();
     if (rc != 0) return rc;
+    return finalize_after_urma_scans();
+}
+
+int DeviceRunnerBase::finalize_after_urma_scans() {
+    stop_urma_scans();
     return finalize_impl();
 }
 
@@ -3433,13 +3470,16 @@ void DeviceRunnerBase::publish_host_phase_records_to_swimlane(uint32_t pipeline_
 // =============================================================================
 
 int DeviceRunnerBase::launch_aicpu_payload(
-    rtStream_t stream, void *args, size_t args_size, const char *kernel_name, int aicpu_num
+    rtStream_t stream, void *args, size_t args_size, const char *kernel_name, int aicpu_num, PreparedExecution *prepared
 ) {
     // For the run entry, kernel_name is host::KernelNames::RunName — the runtime
     // SO's actual exported symbol (simpler_aicpu_exec). LaunchBuiltInOp
     // dispatches via rtsLaunchCpuKernel on the cached rtFuncHandle resolved by
     // LoadAicpuOp::Init at first-time bootstrap.
-    return load_aicpu_op_.LaunchBuiltInOp(stream, args, args_size, aicpu_num, kernel_name);
+    int sdk_error = 0;
+    const int rc = load_aicpu_op_.LaunchBuiltInOp(stream, args, args_size, aicpu_num, kernel_name, &sdk_error);
+    if (prepared != nullptr && sdk_error != 0) prepared->record_stream_verdict(sdk_error);
+    return rc;
 }
 
 int DeviceRunnerBase::finalize_common() { return finalize_common_impl(false); }
@@ -3917,7 +3957,8 @@ int DeviceRunnerBase::ensure_aicore_binary_registered() {
     return 0;
 }
 
-int DeviceRunnerBase::launch_aicore_kernel(rtStream_t stream, const KernelArgsHelper &helper) {
+int DeviceRunnerBase::launch_aicore_kernel(rtStream_t stream, PreparedExecution &prepared) {
+    const auto &helper = prepared.kernel_args;
     const int registration_rc = ensure_aicore_binary_registered();
     if (registration_rc != 0) return registration_rc;
     // `AicoreLaunchArgs` is the host-side image of the entry's parameter list
@@ -3939,7 +3980,7 @@ int DeviceRunnerBase::launch_aicore_kernel(rtStream_t stream, const KernelArgsHe
     if (rc != RT_ERROR_NONE) {
         LOG_ERROR("rtKernelLaunchWithHandleV2 failed: %d", rc);
         ACL_LOG_ERROR_DETAIL(rc);
-        return rc;
+        return prepared.record_stream_verdict(rc);
     }
 
     return rc;
@@ -4141,6 +4182,7 @@ DeviceRunnerBase::result_region_snapshot(uint64_t run_epoch, uint32_t pipeline_s
     snapshot.initialized = it->second.initialized;
     snapshot.retain_evidence = it->second.retain_evidence;
     snapshot.evidence_observed = it->second.evidence_observed;
+    snapshot.release_error = it->second.release_error;
     snapshot.observed_evidence = it->second.observed_evidence;
     return snapshot;
 }
@@ -4170,6 +4212,7 @@ int DeviceRunnerBase::read_result_evidence(RunResultStorage &storage) {
     last_observed_result_region_.initialized = storage.initialized;
     last_observed_result_region_.retain_evidence = storage.retain_evidence;
     last_observed_result_region_.evidence_observed = true;
+    last_observed_result_region_.release_error = storage.release_error;
     last_observed_result_region_.observed_evidence = storage.observed_evidence;
     if (storage.observed_evidence.kind != NativeInvocationEvidence::Kind::None) {
         LOG_ERROR(
@@ -4187,13 +4230,26 @@ int DeviceRunnerBase::finish_result_release(RunResultStorage &storage) {
     // before the pool reuses or frees the allocation. A failed read keeps the
     // epoch and its region for the caller's retry.
     const int evidence_rc = read_result_evidence(storage);
-    if (evidence_rc != 0) return evidence_rc;
+    if (evidence_rc != 0) {
+        storage.release_error = evidence_rc;
+        return evidence_rc;
+    }
     // A poisoned driver admits no per-resource free. The context retains the
     // region until its verified reset or terminal quarantine path.
     if (!can_accept_run()) return 0;
     // Cache ordinary sequential results. A diagnostic window finishes its own allocation.
     const int rc = reported_pool_.release(storage.lease, true, !storage.retain_evidence);
-    if (rc != 0) return rc;
+    if (rc != 0) {
+        storage.release_error = rc;
+        last_observed_result_region_.found = true;
+        last_observed_result_region_.device_ptr = storage.lease.device_ptr;
+        last_observed_result_region_.initialized = storage.initialized;
+        last_observed_result_region_.retain_evidence = storage.retain_evidence;
+        last_observed_result_region_.evidence_observed = storage.evidence_observed;
+        last_observed_result_region_.release_error = rc;
+        last_observed_result_region_.observed_evidence = storage.observed_evidence;
+        return rc;
+    }
     run_result_storage_.erase(storage.lease.run_epoch);
     return 0;
 }
@@ -4324,40 +4380,44 @@ void DeviceRunnerBase::activate_launch_shape(const Runtime &runtime) {
 }
 
 int DeviceRunnerBase::sync_stream_pair(rtStream_t aicpu_stream, rtStream_t aicore_stream) {
-    LOG_INFO("=== aclrtSynchronizeStreamWithTimeout AICPU stream ===");
-    int rc = aclrtSynchronizeStreamWithTimeout(aicpu_stream, timeout_config_.stream_sync_timeout_ms);
-    trace_stream_return("AICPU", aicpu_stream, rc, timeout_config_.stream_sync_timeout_ms);
-    if (rc == ACL_ERROR_RT_STREAM_SYNC_TIMEOUT) {
-        LOG_ERROR(
-            "Stream sync timeout: stream=AICPU timeout_ms=%d device_id=%d block_dim=%d",
-            timeout_config_.stream_sync_timeout_ms, device_id_, block_dim_
-        );
-        ACL_LOG_ERROR_DETAIL(rc);
-        return rc;
-    }
-    if (rc != 0) {
-        LOG_ERROR("aclrtSynchronizeStreamWithTimeout (AICPU) failed: %d", rc);
-        ACL_LOG_ERROR_DETAIL(rc);
-        return rc;
-    }
+    return observe_stream_pair(aicpu_stream, aicore_stream, std::nullopt).value();
+}
 
-    LOG_INFO("=== aclrtSynchronizeStreamWithTimeout AICore stream ===");
-    rc = aclrtSynchronizeStreamWithTimeout(aicore_stream, timeout_config_.stream_sync_timeout_ms);
-    trace_stream_return("AICore", aicore_stream, rc, timeout_config_.stream_sync_timeout_ms);
-    if (rc == ACL_ERROR_RT_STREAM_SYNC_TIMEOUT) {
-        LOG_ERROR(
-            "Stream sync timeout: stream=AICore timeout_ms=%d device_id=%d block_dim=%d",
-            timeout_config_.stream_sync_timeout_ms, device_id_, block_dim_
+std::optional<int>
+DeviceRunnerBase::sync_stream_with_deadline(rtStream_t stream, const char *role, StreamDeadline deadline) {
+    LOG_INFO("=== aclrtSynchronizeStreamWithTimeout %s stream ===", role);
+    int sdk_timeout_ms = timeout_config_.stream_sync_timeout_ms;
+    bool caller_capped = false;
+    if (deadline) {
+        const auto now = std::chrono::steady_clock::now();
+        if (now >= *deadline) return std::nullopt;
+        const int64_t remaining_ms = std::min<int64_t>(
+            std::chrono::ceil<std::chrono::milliseconds>(*deadline - now).count(), std::numeric_limits<int>::max()
         );
-        ACL_LOG_ERROR_DETAIL(rc);
-        return rc;
+        caller_capped = sdk_timeout_ms < 0 || remaining_ms < sdk_timeout_ms;
+        if (caller_capped) sdk_timeout_ms = static_cast<int>(remaining_ms);
     }
-    if (rc != 0) {
-        LOG_ERROR("aclrtSynchronizeStreamWithTimeout (AICore) failed: %d", rc);
-        ACL_LOG_ERROR_DETAIL(rc);
-        return rc;
+    const int rc = aclrtSynchronizeStreamWithTimeout(stream, sdk_timeout_ms);
+    trace_stream_return(role, stream, rc, sdk_timeout_ms);
+    if (rc == 0) return 0;
+    if (rc == ACL_ERROR_RT_STREAM_SYNC_TIMEOUT) {
+        if (caller_capped) return std::nullopt;
+        LOG_ERROR(
+            "Stream sync timeout: stream=%s timeout_ms=%d device_id=%d block_dim=%d", role, sdk_timeout_ms, device_id_,
+            block_dim_
+        );
+    } else {
+        LOG_ERROR("aclrtSynchronizeStreamWithTimeout (%s) failed: %d", role, rc);
     }
-    return 0;
+    ACL_LOG_ERROR_DETAIL(rc);
+    return rc;
+}
+
+std::optional<int>
+DeviceRunnerBase::observe_stream_pair(rtStream_t aicpu_stream, rtStream_t aicore_stream, StreamDeadline deadline) {
+    const auto aicpu_rc = sync_stream_with_deadline(aicpu_stream, "AICPU", deadline);
+    if (!aicpu_rc || *aicpu_rc != 0) return aicpu_rc;
+    return sync_stream_with_deadline(aicore_stream, "AICore", deadline);
 }
 
 namespace {
@@ -4434,13 +4494,14 @@ void DeviceRunnerBase::yield_caller_submission(void *owner, const NativeRunIdent
     release_native_run_reservation(owner);
 }
 
-int DeviceRunnerBase::finish_caller_submission(ActiveExecution &active) {
+int DeviceRunnerBase::finish_caller_submission(ActiveExecution &active, StreamDeadline deadline) {
     const auto &prepared = *active.prepared;
-    const int rc =
+    const std::optional<int> sync_rc =
         active.progress == LaunchProgress::Partial ?
-            sync_stream_pair(prepared.streams.aicpu, prepared.streams.aicore) :
-            aclrtSynchronizeStreamWithTimeout(prepared.caller_stream, timeout_config_.stream_sync_timeout_ms);
-    if (rc != 0) return rc;
+            observe_stream_pair(prepared.streams.aicpu, prepared.streams.aicore, deadline) :
+            sync_stream_with_deadline(prepared.caller_stream, "Caller", deadline);
+    if (!sync_rc) return SIMPLER_NATIVE_RUN_WAIT_INCOMPLETE;
+    if (*sync_rc != 0) return *sync_rc;
     auto &storage = *prepared.prepared_resources->submission_;
     int retire_rc = storage.caller_order->end_external_use(prepared.identity);
     if (retire_rc == 0) retire_rc = storage.caller_order->retire(prepared.identity);
@@ -4636,7 +4697,7 @@ int DeviceRunnerBase::prepare_caller_diagnostics(PreparedExecution &prepared) {
                 host.records.finished() ? &host.records : nullptr, &refusal
             ))
             return refusal == simpler::dfx::runs::AdmissionRefusal::Capacity ?
-                       SIMPLER_RUNTIME_ERR_DIAGNOSTIC_CAPACITY_FULL :
+                       static_cast<int>(SIMPLER_RUNTIME_ERR_DIAGNOSTIC_CAPACITY_FULL) :
                        PTO_RUNTIME_ERR_INTERNAL;
         prepared.kernel_args.args.chip_swimlane_run_terminal_bank = 0;
         prepared.kernel_args.args.enable_profiling_flag |= SIMPLER_DFX_FLAG_SWIMLANE_RECORDED_WINDOW;
@@ -4934,7 +4995,7 @@ int DeviceRunnerBase::arm_run_fence(const PreparedExecution &prepared) {
 }
 
 int DeviceRunnerBase::record_run_boundary(
-    const PreparedExecution &prepared, RunCompletionFence::StreamRole role, int32_t known_stream_id
+    PreparedExecution &prepared, RunCompletionFence::StreamRole role, int32_t known_stream_id
 ) {
     const rtStream_t stream =
         role == RunCompletionFence::StreamRole::Aicpu ? prepared.streams.aicpu : prepared.streams.aicore;
@@ -4966,6 +5027,8 @@ int DeviceRunnerBase::record_run_boundary(
     fence.note_kernel_submitted(prepared.identity, role);
     int rc = fence.record(prepared.identity, role, stream);
     if (rc != 0) {
+        if (const int sdk_error = fence.boundary_error(prepared.identity, role); sdk_error != 0)
+            prepared.record_stream_verdict(sdk_error);
         LOG_ERROR(
             "record_run_boundary: %s boundary of slot %u was not recorded: %d; this run holds submitted work no "
             "fence covers",
@@ -5026,6 +5089,44 @@ std::optional<int> DeviceRunnerBase::progress_execution_proofs(ActiveExecution &
     return advance_execution_proofs(active, true);
 }
 
+int DeviceRunnerBase::query_execution_error_nonblocking(const ActiveExecution &active) {
+    if (active.prepared == nullptr) return 0;
+    PreparedExecution &prepared = *active.prepared;
+    if (const auto verdict = published_stream_verdict(prepared)) return prepared.record_stream_verdict(*verdict);
+    if (!prepared.physical_complete || !prepared.streams.ready()) return 0;
+    const int stream_rc = query_stream_pair_error(prepared.streams.aicpu, prepared.streams.aicore);
+    return stream_rc != 0 ? prepared.record_stream_verdict(stream_rc) : 0;
+}
+
+int DeviceRunnerBase::observe_stopped_execution_verdict(
+    ActiveExecution &active, StreamDeadline deadline, bool *probed
+) {
+    if (probed != nullptr) *probed = false;
+    if (active.prepared == nullptr) return 0;
+    PreparedExecution &prepared = *active.prepared;
+    if (const auto verdict = published_stream_verdict(prepared)) {
+        if (probed != nullptr) *probed = true;
+        return prepared.record_stream_verdict(*verdict);
+    }
+    if (!prepared.physical_complete || !prepared.streams.ready()) return 0;
+    const bool poll = deadline == std::chrono::steady_clock::time_point::min();
+    if (deadline && !poll && std::chrono::steady_clock::now() >= *deadline) return 0;
+    const int nonblocking = query_execution_error_nonblocking(active);
+    if (nonblocking != 0) {
+        if (probed != nullptr) *probed = true;
+        return nonblocking;
+    }
+    if (poll) return 0;
+    if (!deadline) {
+        if (probed != nullptr) *probed = true;
+        return wait_run_fence(prepared, /*read_diagnostics=*/false);
+    }
+    const auto rc = observe_stream_pair(prepared.streams.aicpu, prepared.streams.aicore, deadline);
+    if (!rc) return 0;
+    if (probed != nullptr) *probed = true;
+    return prepared.record_stream_verdict(*rc);
+}
+
 std::optional<int> DeviceRunnerBase::advance_execution_proofs(ActiveExecution &active, bool cooperative) {
     if (active.prepared == nullptr) return PTO_RUNTIME_ERR_INVALID_STATE;
     PreparedExecution &prepared = *active.prepared;
@@ -5055,14 +5156,19 @@ std::optional<int> DeviceRunnerBase::advance_execution_proofs(ActiveExecution &a
     return 0;
 }
 
-int DeviceRunnerBase::wait_run_fence(PreparedExecution &prepared) {
-    if (!prepared.streams.ready()) return PTO_RUNTIME_ERR_INVALID_STATE;
+int DeviceRunnerBase::wait_run_fence(PreparedExecution &prepared, bool read_diagnostics) {
     const bool cached_physical = prepared.physical_complete;
+    const auto published = published_stream_verdict(prepared);
+    if (published) prepared.record_stream_verdict(*published);
+    const bool needs_stream_wait = !cached_physical || !published;
+    if (needs_stream_wait && !prepared.streams.ready()) return PTO_RUNTIME_ERR_INVALID_STATE;
     trace_observation_start(prepared.identity, prepared.streams.aicpu, prepared.streams.aicore);
-    // These are the actual handles selected for this call, not today's runner
-    // pair. A late explicit observer deliberately has stream-wide scope.
-    const int rc = sync_stream_pair(prepared.streams.aicpu, prepared.streams.aicore);
-    if (rc == 0) prepared.physical_complete = true;
+    if (needs_stream_wait) {
+        const int stream_rc = sync_stream_pair(prepared.streams.aicpu, prepared.streams.aicore);
+        if (stream_rc == 0) prepared.physical_complete = true;
+        prepared.record_stream_verdict(stream_rc);
+    }
+    const int rc = prepared.stream_verdict_code();
     // A nonzero stream result is not last-use proof. Preserve an independent
     // event proof already acquired by automatic progress, or query it now.
     bool polled = false;
@@ -5078,7 +5184,7 @@ int DeviceRunnerBase::wait_run_fence(PreparedExecution &prepared) {
             run_boundaries_observed_.observed(prepared.identity)
         );
     }
-    if (rc != 0) (void)read_device_run_result(prepared.pipeline_slot, prepared.identity.run_epoch);
+    if (rc != 0 && read_diagnostics) (void)read_device_run_result(prepared.pipeline_slot, prepared.identity.run_epoch);
     return rc;
 }
 

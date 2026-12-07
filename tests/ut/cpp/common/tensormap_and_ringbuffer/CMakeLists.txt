@@ -70,7 +70,7 @@ add_library(a5_tmr_objs OBJECT
     ${CMAKE_SOURCE_DIR}/support/device_time_stub.cpp
 )
 simpler_ut_includes(a5 tensormap_and_ringbuffer aicpu _a5_tmr_inc)
-target_include_directories(a5_tmr_objs PUBLIC ${_a5_tmr_inc} ${SIMPLER_SRC}/a5/runtime)
+target_include_directories(a5_tmr_objs PUBLIC ${_a5_tmr_inc} ${SIMPLER_SRC}/a5/runtime/common)
 target_link_libraries(a5_tmr_objs PUBLIC a5_ut_support)
 
 #

@@ -575,6 +575,14 @@ void SimDeviceRunnerBase::release_caller_buffers(uint64_t identity, bool keep) {
     caller_device_buffers_.release(identity, keep);
 }
 
+void SimDeviceRunnerBase::retain_caller_buffers_retryable(uint64_t identity, uint64_t run_epoch) {
+    caller_device_buffers_.retain_retryable(identity, run_epoch);
+}
+
+void SimDeviceRunnerBase::settle_retained_caller_buffers(uint64_t identity, uint64_t run_epoch, bool proven_done) {
+    caller_device_buffers_.settle_retryable(identity, run_epoch, proven_done);
+}
+
 void SimDeviceRunnerBase::free_tensor(void *dev_ptr) {
     if (dev_ptr != nullptr) {
         mem_alloc_.free(dev_ptr);

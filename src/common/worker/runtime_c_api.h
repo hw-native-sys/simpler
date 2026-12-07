@@ -596,14 +596,20 @@ int device_domain_owner_registered_ctx(DeviceContextHandle ctx, uint64_t session
 /** Reserve all enrolled session owners atomically before an implicit backend close. */
 int device_begin_domain_session_release_ctx(DeviceContextHandle ctx, uint64_t session);
 
-/** Confirm the backend close, or quarantine all its enrolled owners. */
-int device_finish_domain_session_release_ctx(DeviceContextHandle ctx, uint64_t session, int confirmed);
+enum {
+    SIMPLER_DOMAIN_RELEASE_UNCONFIRMED = 0,
+    SIMPLER_DOMAIN_RELEASE_CONFIRMED = 1,
+    SIMPLER_DOMAIN_RELEASE_DEFERRED = 2,  // Backend proved it did not start release. Keep revoked views for retry.
+};
+
+/** Settle a reserved backend close using a SIMPLER_DOMAIN_RELEASE_* result. */
+int device_finish_domain_session_release_ctx(DeviceContextHandle ctx, uint64_t session, int outcome);
 
 /** Revoke new loans and reserve one platform release; refuses while any consumer remains. */
 int device_begin_domain_release_ctx(DeviceContextHandle ctx, uint64_t session, uint64_t allocation);
 
-/** Confirm a successful release, or quarantine an ambiguous result without authorizing a retry. */
-int device_finish_domain_release_ctx(DeviceContextHandle ctx, uint64_t session, uint64_t allocation, int confirmed);
+/** Settle a reserved allocation release using a SIMPLER_DOMAIN_RELEASE_* result. */
+int device_finish_domain_release_ctx(DeviceContextHandle ctx, uint64_t session, uint64_t allocation, int outcome);
 
 /**
  * Drop `borrow_id`'s reference, or keep it for the process's remaining life.
@@ -613,6 +619,24 @@ int device_finish_domain_release_ctx(DeviceContextHandle ctx, uint64_t session, 
  * beyond the reach of any release rather than merely delayed.
  */
 void device_release_caller_buffers_ctx(DeviceContextHandle ctx, uint64_t borrow_id, int keep);
+
+/**
+ * Retain `borrow_id`'s active borrows and write declarations under a specific
+ * `run_epoch` while a native run context could not yet finish finalization.
+ * Duplicate retention calls for the same identity/epoch do not promote earlier
+ * or later records. Permanent `device_release_caller_buffers_ctx(..., keep=1)`
+ * quarantine cannot be undone by this interface.
+ */
+void device_retain_caller_buffers_retryable_ctx(DeviceContextHandle ctx, uint64_t borrow_id, uint64_t run_epoch);
+
+/**
+ * Settle a retryable epoch-bound retention created by
+ * `device_retain_caller_buffers_retryable_ctx`: nonzero `proven_done` drops it;
+ * zero promotes its recorded allocations to permanent process-lifetime quarantine.
+ */
+void device_settle_retained_caller_buffers_ctx(
+    DeviceContextHandle ctx, uint64_t borrow_id, uint64_t run_epoch, int proven_done
+);
 
 /**
  * Total device HBM (bytes) currently committed by this device context's
@@ -1041,7 +1065,16 @@ int simpler_register_callable_v2(
  * platform release-stores the acceptance value only after the real
  * kernel-launch marker; the sink is not retained after this blocking call.
  *
- * @return 0 on success, negative on error (no prep state, NULL ctx/config, etc.).
+ * Wait and finalization share one configured stream-sync timeout for the
+ * post-stop URMA queue drain. Ordinary SDK synchronization retains its
+ * configured timeout per stream.
+ *
+ * Onboard, SIMPLER_NATIVE_RUN_WAIT_INCOMPLETE means the run still owns its
+ * carrier. Keep the same context, runtime storage and operands alive and
+ * complete it through simpler_wait_run() or simpler_finalize_run().
+ *
+ * @return 0 on success, SIMPLER_NATIVE_RUN_WAIT_INCOMPLETE for an incomplete
+ * observation, or the runtime or SDK error code.
  */
 int simpler_run(
     DeviceContextHandle ctx, RuntimeHandle runtime, int32_t callable_id, const void *args, const CallConfig *config,
@@ -1212,25 +1245,55 @@ int simpler_launch_run_joined(DeviceContextHandle ctx, RuntimeHandle runtime, Ru
  */
 int simpler_poll_run(DeviceContextHandle ctx, RuntimeHandle runtime);
 
-/** Optional terminal preflight. Observe physical completion without retiring execution or releasing run storage. */
+typedef enum SimplerRunVerdictOrigin {
+    SIMPLER_RUN_VERDICT_NONE = 0,
+    SIMPLER_RUN_VERDICT_DIAGNOSTICS = 1,
+    SIMPLER_RUN_VERDICT_OFFCHIP_ENGINE = 2,
+    SIMPLER_RUN_VERDICT_EXECUTION_STREAM = 3
+} SimplerRunVerdictOrigin;
+
+typedef struct SimplerNativeRunState {
+    uint8_t chip_stopped;
+    uint8_t last_use_proved;
+    uint8_t verdict_origin;
+    uint8_t stream_settled;
+    int32_t verdict_code;
+    /* Device binding rejected the operation just attempted. It can be retried on this carrier. */
+    int32_t context_refusal_code;
+} SimplerNativeRunState;
+
+/** Read facts already recorded for this live carrier without advancing execution, attaching a
+ * device context or making SDK calls. The caller serializes inspection with other carrier
+ * operations and holds storage alive. A verdict does not authorize resource release. */
+int simpler_inspect_run_state(DeviceContextHandle ctx, RuntimeHandle runtime, SimplerNativeRunState *out);
+
+/** Optional terminal preflight for producer stop. Observes the chip boundary
+ * without advancing off-chip queues, retiring execution or releasing storage.
+ * Collective resources still require their own retirement proof. */
 int simpler_query_run_completion(DeviceContextHandle ctx, RuntimeHandle runtime);
-/** Bind a parent-owned cancellation word before launch. The word must remain
- * mapped until this native run is finalized; only its parent publishes 0 -> 1.
- * Unsupported backends leave the run unchanged. */
+/** Bind a parent-owned cancellation word before launch, or pass nullptr to
+ * detach it cleanly before the caller unmaps the word. The word must remain
+ * mapped until detached or this native run is finalized; only its parent
+ * publishes 0 -> 1. Unsupported backends leave the run unchanged. */
 int simpler_bind_peer_cancel(DeviceContextHandle ctx, RuntimeHandle runtime, const int32_t *request);
 
 /**
  * Internal blocking physical progress under the runtime's existing timeout.
  * Zero proves own boundaries and queued-wait consumption, and retires execution
  * resources. Never synchronizes whole streams or reads the private result.
- * An error retains unresolved debt and does not prove device stop.
+ * SIMPLER_NATIVE_RUN_WAIT_INCOMPLETE reports an execution wait that has yet to
+ * prove completion. SIMPLER_NATIVE_RUN_URMA_DRAIN_PENDING means this run's
+ * chip execution has ended and its URMA queues still need to drain.
+ * Outstanding resources stay owned until their last use is proved.
  */
 int simpler_wait_run_completion(DeviceContextHandle ctx, RuntimeHandle runtime);
 
 /**
  * Cooperatively advance a requested physical completion wait. Zero with
  * *complete == 0 keeps the run live; zero with *complete == 1 proves owned
- * retirement. Nonzero preserves the actual wait error without proving stop.
+ * retirement. SIMPLER_NATIVE_RUN_URMA_DRAIN_PENDING signals a stopped chip
+ * with an outstanding engine drain. Other nonzero results report the wait
+ * error to the observer. An ordinary pending tick uses zero and *complete == 0.
  * The runtime owns the same per-synchronization budgets as its blocking wait.
  * Healthy pending work does not block the progress owner; expiry may perform
  * the SDK's bounded final check. The semantic observer is still separate.
@@ -1238,9 +1301,28 @@ int simpler_wait_run_completion(DeviceContextHandle ctx, RuntimeHandle runtime);
 int simpler_progress_run_observation(DeviceContextHandle ctx, RuntimeHandle runtime, int *complete);
 
 /**
+ * Collect the stopped stream-pair verdict for an execution without retrying or
+ * mutating physical queue ownership.
+ * `timeout_ms == 0` performs non-blocking queries only (never synchronizes
+ * streams or copies device results). With `timeout_ms < 0`, each stream gets
+ * the configured SDK timeout. A positive caller budget spans both streams:
+ * each SDK call gets at most the remaining budget and its configured timeout.
+ * Expiry of the caller's budget leaves the run retryable. Error diagnostics
+ * are collected separately from this probe.
+ * Returns SIMPLER_NATIVE_RUN_WAIT_INCOMPLETE when chip execution has not
+ * stopped yet or when a non-negative caller budget expires before stream
+ * synchronization settles, SIMPLER_NATIVE_RUN_URMA_DRAIN_PENDING when chip
+ * execution has stopped and streams settled clean while URMA drain remains
+ * pending, 0 when execution is physically retired with a clean verdict, or the
+ * stream/scan error code.
+ */
+int simpler_collect_run_verdict(DeviceContextHandle ctx, RuntimeHandle runtime, int timeout_ms);
+
+/**
  * Observe the actual run streams once; may include later queued work.
  * For a valid launched run, SIMPLER_NATIVE_RUN_WAIT_INCOMPLETE means the
- * operation failed before observation; retain the run for retry. Every other
+ * stream observation or outstanding engine completion is still pending; retain
+ * the run for retry. Retrying preserves an already observed stream result. Every other
  * return records the observer result, not proof of physical completion; use
  * poll or wait_run_completion to establish that separate fact.
  * The reserved incomplete code is never a terminal run result. Host consumers
@@ -1257,6 +1339,9 @@ int simpler_wait_run(DeviceContextHandle ctx, RuntimeHandle runtime);
  * ActiveExecution alone does not. The original launch error remains observable.
  * Onboard binding-cleanup failure keeps the carrier live for a finalize retry;
  * returned copyback is not repeated and the carrier cannot be launched again.
+ * Caller-owned finalization can return WAIT_INCOMPLETE after its stream has
+ * stopped while a transfer is pending. A retry checks outstanding transfers
+ * without synchronizing subsequent work on the caller's stream.
  */
 int simpler_finalize_run(DeviceContextHandle ctx, RuntimeHandle runtime);
 
@@ -1268,6 +1353,13 @@ int simpler_finalize_run(DeviceContextHandle ctx, RuntimeHandle runtime);
  * caller. This operation is required before a worker accepts any run.
  */
 int simpler_finalize_run_with_delivery(DeviceContextHandle ctx, RuntimeHandle runtime, int deliver_outputs);
+
+/**
+ * Finish a retained run using the caller's steady-clock deadline for device
+ * proof and queue waits. Once the proofs are available, resource release can
+ * enter synchronous SDK calls that do not have a cancellation API.
+ */
+int simpler_retry_finalize_run(DeviceContextHandle ctx, RuntimeHandle runtime, int64_t deadline_ns);
 
 // Internal same-build framework owner operations. Transfer requires independently
 // retired eager DEVICE/NONE work without requested diagnostics/model references.

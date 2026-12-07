@@ -169,6 +169,19 @@ A single predecessor can have multiple registrations when different blocks or
 roles defer. Each registration has its own owner and can contain up to 64
 signals.
 
+During Host publication, the calendar fills `PercounterControl::urma` with the
+run's URMA domain bindings. The table is empty when the run has no URMA domains.
+
+The sending AIV reserves every target of a URMA request before posting its
+first WQE. Each target identifies the domain, the physical queue row, and the
+cumulative SQ basic-block and CQ entry counts. For `PER_PEER`, the row is
+`peer * rows_per_peer + session.qpIdxBase + jetty`. The calendar
+saves the submitting AIV with the group, so a successor on another core can
+check exactly those rows. Observers take a per-row claim while checking CQEs
+and advancing the SQ tail, CQ tail and CQ doorbell. A later target may retire
+first. When the earlier observer finds its target already reached, it leaves
+the queue counters in place and publishes its own completion credit.
+
 For an independent multi-block consumer with multiple predecessors, the Host
 can assign the dependency checks to distinct consumer lanes. Each assigned lane
 must be able to reach the consumer's wait without relying on other consumer rows

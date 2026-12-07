@@ -20,6 +20,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <unordered_map>
 #include <unordered_set>
 
@@ -32,8 +33,13 @@ Control &control() {
 namespace {
 std::unordered_map<void *, size_t> allocations;
 std::unordered_set<void *> streams;
+std::mutex copy_mu;
 }  // namespace
 namespace native_admission_transport {
+void set_d2h_hook(std::function<int(const void *, uint64_t)> hook) {
+    std::lock_guard<std::mutex> lk(copy_mu);
+    control().d2h_hook = std::move(hook);
+}
 void release_provider_state() {
     for (auto &entry : allocations)
         std::free(entry.first);
@@ -41,6 +47,10 @@ void release_provider_state() {
     for (void *stream : streams)
         std::free(stream);
     streams.clear();
+    {
+        std::lock_guard<std::mutex> lk(copy_mu);
+        control().d2h_hook = {};
+    }
     control().bytes = 0;
 }
 }  // namespace native_admission_transport
@@ -113,20 +123,36 @@ int rtMemcpyAsync(void *dst, uint64_t capacity, const void *src, uint64_t bytes,
     return rtMemcpy(dst, capacity, src, bytes, kind);
 }
 int rtMemcpy(void *dst, uint64_t capacity, const void *src, uint64_t bytes, rtMemcpyKind_t kind) {
-    if (kind == RT_MEMCPY_DEVICE_TO_HOST) {
-        ++native_admission_transport::control().d2h_calls;
-        native_admission_transport::control().downloads.push_back(src);
-        native_admission_transport::control().d2h_bytes += bytes;
+    std::function<int(const void *, uint64_t)> d2h_hook;
+    int copy_rc = 0;
+    uint64_t copy_error_bytes = 0;
+    {
+        std::lock_guard<std::mutex> lk(copy_mu);
+        auto &c = native_admission_transport::control();
+        if (kind == RT_MEMCPY_DEVICE_TO_HOST) {
+            ++c.d2h_calls;
+            c.downloads.push_back(src);
+            c.d2h_bytes += bytes;
+            d2h_hook = c.d2h_hook;
+        }
+        if (kind == RT_MEMCPY_HOST_TO_DEVICE) c.uploads.emplace_back(dst, src);
+        copy_rc = c.copy_rc;
+        copy_error_bytes = c.copy_error_bytes;
     }
-    if (kind == RT_MEMCPY_HOST_TO_DEVICE) native_admission_transport::control().uploads.emplace_back(dst, src);
-    const auto &control = native_admission_transport::control();
-    if (control.copy_rc != 0 && (control.copy_error_bytes == 0 || control.copy_error_bytes == bytes))
-        return control.copy_rc;
+    if (d2h_hook) {
+        const int hook_rc = d2h_hook(src, bytes);
+        if (hook_rc != 0) return hook_rc;
+    }
+    if (copy_rc != 0 && (copy_error_bytes == 0 || copy_error_bytes == bytes)) return copy_rc;
     if (bytes > capacity || (bytes && (!dst || !src))) return -2;
     std::memcpy(dst, src, bytes);
     return 0;
 }
-int rtSetDevice(int32_t) { return native_admission_transport::control().attach_rc; }
+int rtSetDevice(int32_t) {
+    auto &c = native_admission_transport::control();
+    if (c.attach_hook) c.attach_hook();
+    return c.attach_rc;
+}
 int rtDeviceReset(int32_t) {
     auto &c = native_admission_transport::control();
     c.retired = true;
@@ -149,7 +175,11 @@ int rtStreamDestroy(rtStream_t p) {
     std::free(p);
     return 0;
 }
-int rtStreamQuery(rtStream_t) { return 0; }
+int rtStreamQuery(rtStream_t stream) {
+    auto &c = native_admission_transport::control();
+    if (c.stream_query_hook) return c.stream_query_hook(stream);
+    return c.stream_query_rc;
+}
 int rtStreamSynchronize(rtStream_t stream) {
     auto &control = native_admission_transport::control();
     control.observed_streams.push_back(stream);
@@ -168,8 +198,39 @@ int rtUnregisterAllKernel(void *p) {
 int rtKernelLaunchWithHandleV2(void *, uint64_t, uint32_t, rtArgsEx_t *, void *, rtStream_t, rtTaskCfgInfo_t *) {
     return -1;
 }
+int rtCtxGetCurrent(rtContext_t *context) {
+    static int dummy_context;
+    if (context != nullptr) *context = &dummy_context;
+    return 0;
+}
+int rtCtxSetCurrent(rtContext_t context) {
+    const auto &hook = native_admission_transport::control().set_context_hook;
+    return hook ? hook(context) : 0;
+}
 const char *aclGetRecentErrMsg() { return "native admission CPU transport"; }
+int aclInit(const char *) { return 0; }
 int aclFinalize() { return 0; }
+int aclFinalizeReference(const char *) { return 0; }
+int aclrtSetDevice(int32_t) { return native_admission_transport::control().attach_rc; }
+int aclrtResetDevice(int32_t) { return 0; }
+int aclrtResetDeviceForce(int32_t) {
+    ++native_admission_transport::control().reset_device_force_calls;
+    return 0;
+}
+int aclrtGetCurrentContext(aclrtContext *context) { return rtCtxGetCurrent(context); }
+int aclrtSetCurrentContext(aclrtContext) { return 0; }
+int aclrtGetThreadLastTaskId(uint32_t *task_id) {
+    if (task_id != nullptr) *task_id = 1;
+    return 0;
+}
+int aclrtCreateStream(aclrtStream *stream) { return rtStreamCreate(stream, 0); }
+int aclrtDestroyStream(aclrtStream stream) { return rtStreamDestroy(stream); }
+int aclrtStreamAbort(aclrtStream) { return 0; }
+int aclrtSynchronizeDeviceWithTimeout(int32_t) {
+    auto &c = native_admission_transport::control();
+    ++c.device_sync_calls;
+    return c.device_sync_rc;
+}
 int aclrtGetMemInfo(int, size_t *free, size_t *total) {
     *free = *total = 1ULL << 30;
     return 0;
@@ -207,7 +268,10 @@ int aclrtEventGetTimestamp(aclrtEvent, uint64_t *out) {
 }
 int aclrtStreamWaitEvent(aclrtStream, aclrtEvent) { return 0; }
 int aclrtSynchronizeStream(aclrtStream stream) { return rtStreamSynchronize(stream); }
-int aclrtSynchronizeStreamWithTimeout(aclrtStream stream, int32_t) { return rtStreamSynchronize(stream); }
+int aclrtSynchronizeStreamWithTimeout(aclrtStream stream, int32_t timeout_ms) {
+    native_admission_transport::control().stream_sync_timeouts.push_back(timeout_ms);
+    return rtStreamSynchronize(stream);
+}
 int aclrtGetStreamResLimit(aclrtStream, int, uint32_t *out) {
     *out = 1;
     return 0;
@@ -269,7 +333,10 @@ int LoadAicpuOp::BootstrapDispatcher(const void *, size_t, const void *, size_t,
 int LoadAicpuOp::Init(const std::vector<std::string> &) {
     return native_admission_transport::control().loader_start_rc;
 }
-int LoadAicpuOp::LaunchBuiltInOp(rtStream_t stream, void *args, size_t bytes, int, const std::string &name) {
+int LoadAicpuOp::LaunchBuiltInOp(
+    rtStream_t stream, void *args, size_t bytes, int, const std::string &name, int *sdk_error
+) {
+    if (sdk_error != nullptr) *sdk_error = 0;
     auto &c = native_admission_transport::control();
     if (name == KernelNames::RunName) {
         if (args == nullptr) return -1;
@@ -277,7 +344,11 @@ int LoadAicpuOp::LaunchBuiltInOp(rtStream_t stream, void *args, size_t bytes, in
         std::memcpy(copy.data(), args, bytes);
         args = copy.data();
     }
-    if (c.aicpu_payload) return c.aicpu_payload(stream, args, bytes, name);
+    if (c.aicpu_payload) {
+        const int rc = c.aicpu_payload(stream, args, bytes, name);
+        if (sdk_error != nullptr) *sdk_error = rc;
+        return rc;
+    }
     if (name != KernelNames::RegisterCallableName) return c.loader_start_rc;
     if (!c.allow_registration || bytes != sizeof(RegisterCallableArgs)) return -1;
     c.registered_ids.push_back(static_cast<RegisterCallableArgs *>(args)->active_callable_id);
@@ -325,11 +396,11 @@ KernelContextOps make_onboard_kernel_context_ops() {
 
 // The late-read hardware probe needs real stream-pair ownership. This transport
 // cannot retire that ownership; native admission/close uses the real base runner.
-int RunRetentionProbePeer::retire_predecessor_ownership(DeviceRunnerBase &, PreparedExecution &) {
+__attribute__((weak)) int RunRetentionProbePeer::retire_predecessor_ownership(DeviceRunnerBase &, PreparedExecution &) {
     return PTO_RUNTIME_ERR_UNSUPPORTED;
 }
 
-void RunRetentionProbePeer::adopt_drain_ownership(DeviceRunnerBase &, const PreparedExecution &) {
+__attribute__((weak)) void RunRetentionProbePeer::adopt_drain_ownership(DeviceRunnerBase &, const PreparedExecution &) {
     std::fputs("native admission CPU transport cannot adopt hardware drain ownership\n", stderr);
     std::abort();
 }

@@ -73,12 +73,15 @@ enum {
        remains whose retirement could supply them: either none ever held any, or
        this plan has already waited for every one that did. Terminal. */
     SIMPLER_RUNTIME_ERR_RESOURCE_UNAVAILABLE = PTO_RUNTIME_ERR_BASE - 7,
-    /* Reserved for simpler_wait_run: this wait did not observe the result.
-       The run remains live and may be waited/finalized again. Never store this
-       operation result as the execution's terminal error. */
+    /* A bounded wait or finalize still has outstanding work. Keep the run
+       live for retry and preserve its execution result. */
     SIMPLER_NATIVE_RUN_WAIT_INCOMPLETE = PTO_RUNTIME_ERR_BASE - 8,
     /* Host register/unregister succeeded, but restoring the caller context failed. */
     SIMPLER_HOST_DDR_CONTEXT_RESTORE_FAILED = PTO_RUNTIME_ERR_BASE - 9,
+    /* Chip execution ended and URMA queues still hold operands. */
+    SIMPLER_NATIVE_RUN_URMA_DRAIN_PENDING = PTO_RUNTIME_ERR_BASE - 10,
+    /* The stopped-queue scan failed. Queue and operand ownership stays unresolved. */
+    SIMPLER_NATIVE_RUN_URMA_DRAIN_FAILED = PTO_RUNTIME_ERR_BASE - 11,
 };
 
 /**

@@ -27,6 +27,34 @@
 #include "runtime_c_api.h"
 #include "runtime.h"
 
+enum class VerdictOrigin : uint8_t {
+    None = SIMPLER_RUN_VERDICT_NONE,
+    Diagnostics = SIMPLER_RUN_VERDICT_DIAGNOSTICS,
+    OffchipEngine = SIMPLER_RUN_VERDICT_OFFCHIP_ENGINE,
+    ExecutionStream = SIMPLER_RUN_VERDICT_EXECUTION_STREAM,
+};
+
+struct RunVerdict {
+    int32_t code{0};
+    VerdictOrigin origin{VerdictOrigin::None};
+    bool stream_settled{false};
+
+    bool has_error() const noexcept { return code != 0; }
+    // A diagnostic can still be superseded by the outstanding stream observation.
+    int observable_code(int otherwise = 0) const noexcept {
+        return has_error() && (origin != VerdictOrigin::Diagnostics || stream_settled) ? code : otherwise;
+    }
+    void record_stream_clean() noexcept { stream_settled = true; }
+    void record_error(int32_t rc, VerdictOrigin source) noexcept {
+        if (rc == 0) return;
+        if (source == VerdictOrigin::ExecutionStream) stream_settled = true;
+        if (source > origin) {
+            origin = source;
+            code = rc;
+        }
+    }
+};
+
 /**
  * The single placement-owned carrier for one progressable native lifecycle.
  * It captures immutable selection, identity, acceptance, configuration, and
@@ -93,26 +121,41 @@ struct NativeRunContext {
     long long trace_start_ns{0};
     long long runner_trace_start_ns{0};
     uint64_t clock_log_offset{0};
-    int completion_rc{-1};
-    bool result_observed{false};
-    bool physical_complete{false};
+    RunVerdict verdict;
+    int32_t context_refusal_code{0};
+    // The backend drain or caller-submission fence returned a final status. It must not run twice.
+    bool execution_drain_finished{false};
+    bool last_use_proved{false};
+    std::optional<std::chrono::steady_clock::time_point> urma_observation_deadline;
+    bool urma_timeout_logged{false};
     bool execution_retired{false};
     bool completion_feedback_attempted{false};
-    const int32_t *peer_cancel_request{nullptr};
+    std::atomic<const int32_t *> peer_cancel_request{nullptr};
+    int32_t detached_peer_cancel_word{0};
     bool peer_cancel_sent{false};
     std::optional<std::chrono::steady_clock::time_point> peer_cancel_observation_deadline;
 
     bool bind_peer_cancel(const int32_t *request) {
+        const int32_t *current = peer_cancel_request.load(std::memory_order_acquire);
         if (request == nullptr || phase.load(std::memory_order_acquire) != NativeRunPhase::Prepared ||
-            (peer_cancel_request != nullptr && peer_cancel_request != request))
+            (current != nullptr && current != request))
             return false;
-        peer_cancel_request = request;
+        peer_cancel_request.store(request, std::memory_order_release);
         return true;
     }
 
+    void detach_peer_cancel() noexcept {
+        const int32_t *current = peer_cancel_request.load(std::memory_order_acquire);
+        if (current == nullptr || current == &detached_peer_cancel_word) return;
+        const int32_t latched = __atomic_load_n(current, __ATOMIC_ACQUIRE);
+        __atomic_store_n(&detached_peer_cancel_word, latched, __ATOMIC_RELEASE);
+        peer_cancel_request.store(&detached_peer_cancel_word, std::memory_order_release);
+    }
+
     int poll_peer_cancel() {
-        if (peer_cancel_request == nullptr || peer_cancel_sent || execution_retired || active_execution == nullptr ||
-            __atomic_load_n(peer_cancel_request, __ATOMIC_ACQUIRE) == 0)
+        const int32_t *request = peer_cancel_request.load(std::memory_order_acquire);
+        if (request == nullptr || peer_cancel_sent || execution_retired || active_execution == nullptr ||
+            __atomic_load_n(request, __ATOMIC_ACQUIRE) == 0)
             return 0;
         const int rc = runner->request_peer_cancel(descriptor.pipeline_slot, descriptor.run_epoch);
         if (rc == 0) peer_cancel_sent = true;
@@ -120,15 +163,15 @@ struct NativeRunContext {
     }
 
     std::optional<int> poll_peer_cancel_progress() {
-        if (peer_cancel_request == nullptr ||
-            runner->poll_execution(*active_execution) != SIMPLER_NATIVE_RUN_POLL_NOT_READY)
+        const int32_t *request = peer_cancel_request.load(std::memory_order_acquire);
+        if (request == nullptr || runner->poll_execution(*active_execution) != SIMPLER_NATIVE_RUN_POLL_NOT_READY)
             return 0;
         const int rc = poll_peer_cancel();
         return rc == 0 ? std::nullopt : std::optional<int>(rc);
     }
 
     int await_peer_cancel_progress() {
-        if (peer_cancel_request != nullptr) {
+        if (peer_cancel_request.load(std::memory_order_acquire) != nullptr) {
             const int timeout_ms = runner->peer_cancel_wait_timeout_ms();
             const auto start = std::chrono::steady_clock::now();
             // Keep short completions fast, but let a healthy long-running kernel
@@ -162,7 +205,11 @@ struct NativeRunContext {
 
     DrainOutcome drain_with_peer_cancel() {
         const int rc = await_peer_cancel_progress();
-        return rc == 0 ? runner->drain_execution(*active_execution) : DrainOutcome::device_error(rc);
+        if (rc != 0) return DrainOutcome::device_error(rc);
+        const auto drain = runner->drain_execution(*active_execution);
+        if (drain.device_rc != SIMPLER_NATIVE_RUN_WAIT_INCOMPLETE || drain.physical_complete)
+            execution_drain_finished = true;
+        return drain;
     }
     // Captured while the actual arguments exist, before physical retirement
     // releases their Runtime. HOST views never acquire this entitlement.
@@ -191,6 +238,30 @@ struct NativeRunContext {
     bool runner_resources_owned{false};
     bool runner_reserved{false};
     bool runner_claimed{false};
+
+    bool needs_execution_drain() const noexcept {
+        // Physical retirement and a clean stream already discharge the normal drain. A failed
+        // stream still needs its strong owner to read diagnostics and run device recovery.
+        const bool clean_retirement =
+            execution_retired && verdict.stream_settled && verdict.origin != VerdictOrigin::ExecutionStream;
+        return !execution_drain_finished && !clean_retirement;
+    }
+
+    bool chip_stopped() const noexcept {
+        return execution_retired || last_use_proved ||
+               (active_execution && active_execution->prepared && active_execution->prepared->physical_complete);
+    }
+
+    SimplerNativeRunState snapshot(const RunVerdict &observed) const noexcept {
+        return {
+            static_cast<uint8_t>(chip_stopped()),
+            static_cast<uint8_t>(last_use_proved && bindings_released),
+            static_cast<uint8_t>(observed.origin),
+            static_cast<uint8_t>(observed.stream_settled),
+            observed.code,
+            context_refusal_code
+        };
+    }
 
     NativeRunIdentity identity() const {
         return NativeRunIdentity{
@@ -229,8 +300,9 @@ struct NativeRunContext {
 template <typename Runner>
 void destroy_native_run_context(NativeRunContext<Runner> *context) {
     static_assert(sizeof(NativeRunContext<Runner>) >= kNativeRunPrepareReleaseBytes);
+    constexpr size_t receipt_bytes = kNativeRunLastUseProvedBytes + sizeof(NativeRunVerdictReceipt);
+    static_assert(sizeof(NativeRunContext<Runner>) >= receipt_bytes);
     void *storage = context;
     context->~NativeRunContext<Runner>();
-    constexpr uint64_t kEmpty = 0;
-    std::memcpy(storage, &kEmpty, sizeof(kEmpty));
+    std::memset(storage, 0, receipt_bytes);
 }

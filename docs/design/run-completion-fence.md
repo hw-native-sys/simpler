@@ -78,6 +78,29 @@ it does not observe SDK success or deliver Program outputs. A later explicit
 wait can still observe subsequent work queued on shared streams. A3 Program
 early enqueue instead leases an exclusive stream pair through observation.
 
+The runner owns the SDK observation for the stream pair selected by that run.
+It distinguishes an unobserved pair from a pair already observed clean. Once
+the chip has stopped, cleanup reuses either a clean result or the first stream
+error. The run's state snapshot also reflects an abort the runner has already
+published for that epoch, even before the first physical poll.
+
+The native carrier owns the run result and records its source. A confirmed
+execution error takes precedence over a stopped-queue failure, which in turn
+takes precedence over a diagnostic failure. The first error from the same
+source is retained. A later successful queue scan proves that the off-chip
+engine has finished accessing the buffers. It permits reclamation while the
+previously recorded error continues to suppress successful Host output.
+A refusal to use the current context affects that attempt and can be retried.
+A caller deadline or a failed cancellation write can end a wait before it
+observes the streams. Physical retirement still leaves that observation due.
+
+The Worker reads these facts under the run's operation lease. If finalization
+destroys a launched carrier with proved last use, its epoch-tagged release
+receipt conveys the final verdict. The lane uses the chip-stop fact to start
+a bounded explicit observation even with a joined successor in flight. The
+mailbox schedules its background observer separately. A Python handle that has
+already published an exception retains it while cleanup continues.
+
 The pipeline depth therefore bounds concurrent *execution*, not the worker's
 host footprint: a retired call leaves the depth while keeping its carrier and
 staging, so the retained set grows with the number of results a caller has not
@@ -522,6 +545,21 @@ explicit observer waits, so it does not promise an immediately nonblocking
 `wait`. It neither delivers Program outputs nor proves physical
 reclamation is safe on a failed/abandoned host future. Program host-readable
 publication follows explicit observation and successful required tensor copyback.
+When a stopped run is waiting for URMA completions, a successful stream probe
+remains valid after the last CQE arrives. A finite `wait(timeout)` uses its
+remaining budget for any stream verdict still outstanding. If its budget
+expires first, the caller can wait again on the same handle. Once last use is proved, cleanup can
+enter synchronous SDK calls that the caller's deadline cannot cancel. After
+a run reports an error, an explicit retry can use that deadline to consume
+an earlier queue scan and collect a fresh result. Worker close makes one
+short, bounded reconciliation of a stopped failed run before isolating
+its resources when the proof is still missing. This proves local resource
+reclamation. A poisoned non-CCU lane leaves collective windows in doubt
+even when local bindings and borrows are released. CCU has its own
+confirmed collective stop before reclamation.
+For a blocking `simpler_run`, the URMA queue-drain timeout starts at the first
+queue check after chip stop. Wait and finalization share that deadline. Each
+ordinary SDK stream synchronization keeps its own configured timeout.
 Hierarchical L3 `done` remains result-terminal rather than this L2 physical-progress query.
 The chip child is the single owner of mailbox admission and native lane progress.
 A parent's observation request is sticky, not a command to block the child:
@@ -534,14 +572,22 @@ one Event's time is not charged to the next. Repeated polls do not renew a
 pending operation's budget. At expiry, the runtime queries the actual Event
 wait verdict with a bounded positive SDK wait; it does not fabricate an SDK
 error or assert physical END. Ordinary pending progress is nonblocking.
+While a stopped run awaits URMA retirement, the child assigns its stream
+observation to a background worker. The runtime applies its configured stream
+timeout to that observation. Mailbox polls leave it in flight and continue
+servicing control requests and task frames. The child publishes a confirmed
+SDK error to the parent before collecting optional device diagnostics.
+The run retains its communication resources and its epoch's result backing
+until their last use is established.
 When observation fails, the lane retains the runtime error, poisons admission
 and enters the existing native error/finalization path without Program output
 delivery. Failed cleanup retains its native ownership.
 Physical END returns execution credit; the strong observer still establishes
 the semantic result and completes required output delivery before terminal publication.
-The hierarchical Program child calls `ChipRun._raise_if_failed()` before sending
-its completion message; that result-delivery step can synchronize streams. It is
-separate from native physical progress and is not a Kernel progression gate.
+The hierarchical Program child calls `staged.chip_run.wait()` to deliver the
+result after physical progress. A confirmed stream error can take the early
+publication path through `ChipRun._raise_if_failed()` before this finalization.
+A retryable incomplete wait leaves the mailbox entry live.
 Borrowed streams remain live through explicit wait or close.
 
 Exceptional close keeps unknown owners until the owned Program reset and all

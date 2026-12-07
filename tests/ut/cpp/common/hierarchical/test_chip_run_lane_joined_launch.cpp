@@ -9,236 +9,7 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 
-/**
- * The lane launching a *ready prefix* rather than only its front.
- *
- * The front is the oldest launched run, not the only one: everything behind it
- * that is activated, natively prepared and in scope follows it onto the device
- * while it is still executing. These tests pin the scope the lane enforces —
- * host-space tensors, exclusive diagnostics, no live communication or exported
- * device resource — the silent fallback when a backend declines, and that a
- * second launched run does not let a successor be reported finished ahead of
- * the run it was ordered behind.
- */
-
-#include <algorithm>
-#include <array>
-#include <cstddef>
-#include <cstdint>
-#include <cstdio>
-#include <cstdlib>
-#include <map>
-#include <new>
-#include <string>
-#include <unordered_map>
-#include <utility>
-#include <vector>
-
-#include "../../support/scheduler_notification_cache_fixture.h"
-#include "call_config.h"
-#include "host/caller_device_buffers.h"
-#include "run_resource_arena.h"
-#include "runtime_c_api.h"
-#include "task_args.h"
-#include "tensor.h"
-#include "types.h"
-
-#define private public
-#include "chip_worker.h"
-#undef private
-#include "chip_run_lane.h"
-
-#include <gtest/gtest.h>
-
-namespace {
-
-std::unordered_map<void *, uint32_t> g_slots;
-std::array<bool, 2> g_complete{};
-int g_wait_rc{0};
-int g_completion_rc{0};
-std::array<int, 2> g_launch_rc{};
-std::array<int, 2> g_prepare_rc{};
-std::array<uint64_t, 2> g_prepare_epochs{};
-std::array<bool, 2> g_joinable_boundary_requested{};
-int g_joined_rc{0};
-bool g_joined_throws{false};
-bool g_supports_joined{true};
-// The backend's diagnostic answer, and what it was asked about. Recorded so a
-// case can tell "the lane never asked" apart from "the backend said no".
-bool g_supports_joined_diagnostic{true};
-int g_diagnostic_queries{0};
-std::vector<std::pair<uint32_t, uint32_t>> g_diagnostic_pairs;
-std::vector<std::string> g_events;
-
-uint32_t slot_of(void *runtime) { return g_slots.at(runtime); }
-
-int prepare_run(
-    void *, void *runtime, int32_t, const void *, const CallConfig *, const NativeRunDescriptor *descriptor
-) {
-    g_slots[runtime] = descriptor->pipeline_slot;
-    g_complete[descriptor->pipeline_slot] = false;
-    g_prepare_epochs[descriptor->pipeline_slot] = descriptor->run_epoch;
-    g_joinable_boundary_requested[descriptor->pipeline_slot] = descriptor->joinable_boundary != 0;
-    g_events.push_back("prepare" + std::to_string(descriptor->pipeline_slot));
-    return g_prepare_rc[descriptor->pipeline_slot];
-}
-
-int launch_run(void *, void *runtime) {
-    const uint32_t slot = slot_of(runtime);
-    g_events.push_back("launch" + std::to_string(slot));
-    return g_launch_rc[slot];
-}
-
-int launch_run_joined(void *, void *runtime, void *predecessor) {
-    const uint32_t slot = slot_of(runtime);
-    g_events.push_back("joined" + std::to_string(slot) + "behind" + std::to_string(slot_of(predecessor)));
-    if (g_joined_throws) throw std::runtime_error("joined launch threw");
-    return g_joined_rc;
-}
-
-int poll_run(void *, void *runtime) {
-    const uint32_t slot = slot_of(runtime);
-    return g_complete[slot] ? SIMPLER_NATIVE_RUN_POLL_COMPLETE : SIMPLER_NATIVE_RUN_POLL_NOT_READY;
-}
-
-int wait_run(void *, void *runtime) {
-    const uint32_t slot = slot_of(runtime);
-    g_events.push_back("wait" + std::to_string(slot));
-    if (g_wait_rc != 0) return g_wait_rc;
-    g_complete[slot] = true;
-    return 0;
-}
-
-int g_finalize_rc{0};
-
-int wait_run_completion(void *, void *runtime) {
-    if (g_completion_rc != 0) return g_completion_rc;
-    g_complete[slot_of(runtime)] = true;
-    return 0;
-}
-
-int finalize_run(void *, void *runtime, int) {
-    g_events.push_back("finalize" + std::to_string(slot_of(runtime)));
-    return g_finalize_rc;
-}
-
-int supports_successor(void *) { return 1; }
-int supports_joined(void *) { return g_supports_joined ? 1 : 0; }
-int supports_joined_diagnostic(void *, void *successor, void *predecessor) {
-    g_diagnostic_queries++;
-    g_diagnostic_pairs.emplace_back(slot_of(successor), slot_of(predecessor));
-    return g_supports_joined_diagnostic ? 1 : 0;
-}
-
-void prime_worker(ChipWorker &worker, unsigned launch_depth = 2) {
-    g_slots.clear();
-    g_complete = {};
-    g_wait_rc = 0;
-    g_completion_rc = 0;
-    g_launch_rc = {};
-    g_prepare_rc = {};
-    g_prepare_epochs = {};
-    g_joinable_boundary_requested = {};
-    g_joined_rc = 0;
-    g_joined_throws = false;
-    g_supports_joined = true;
-    g_supports_joined_diagnostic = true;
-    g_diagnostic_queries = 0;
-    g_diagnostic_pairs.clear();
-    g_finalize_rc = 0;
-    g_events.clear();
-    worker.launch_depth_ = launch_depth;
-    worker.initialized_ = true;
-    worker.pipeline_contract_ = {PTO_PIPELINE_CONTRACT_ABI_VERSION, 0, 2, {}};
-    // One generation per granted set, as `init` sizes it: an unsized filter has no entry for
-    // slot 0, and `is_admissible` refuses a lease outside it, so every preparation would be
-    // refused as stale before reaching the stubs below.
-    worker.pipeline_generations_.resize(2);
-    worker.runtime_bufs_.emplace_back(64, alignof(std::max_align_t), nullptr);
-    worker.runtime_bufs_.emplace_back(64, alignof(std::max_align_t), nullptr);
-    worker.prepare_run_fn_ = prepare_run;
-    worker.launch_run_fn_ = launch_run;
-    worker.launch_run_joined_fn_ = launch_run_joined;
-    worker.poll_run_fn_ = poll_run;
-    worker.wait_run_fn_ = wait_run;
-    worker.wait_run_completion_fn_ = wait_run_completion;
-    worker.finalize_run_fn_ = finalize_run;
-    worker.supports_concurrent_native_prepare_fn_ = supports_successor;
-    worker.supports_joined_native_launch_fn_ = supports_joined;
-    worker.supports_joined_diagnostic_launch_fn_ = supports_joined_diagnostic;
-}
-
-/** One host-space tensor, which is what keeps a run inside the joined scope. */
-ChipStorageTaskArgs host_args() {
-    ChipStorageTaskArgs args{};
-    ChipTensor t{};
-    const uint32_t shape = 1;
-    t.init_external(reinterpret_cast<void *>(0x1000), 1, &shape, 1, DataType::UINT8, AddressSpace::HOST);
-    args.add_tensor(t);
-    return args;
-}
-
-/** The same, in the caller's own device address space. */
-ChipStorageTaskArgs device_args() {
-    ChipStorageTaskArgs args{};
-    ChipTensor t{};
-    const uint32_t shape = 1;
-    t.init_external(reinterpret_cast<void *>(0x2000), 1, &shape, 1, DataType::UINT8, AddressSpace::DEVICE);
-    args.add_tensor(t);
-    return args;
-}
-
-ChipRun submit(
-    ChipRunLane &lane, uint64_t run_id, uint32_t slot, bool activate, const ChipStorageTaskArgs &args,
-    const CallConfig &config = CallConfig{}
-) {
-    return lane.submit(1, args, config, PipelineSlotLease{slot, 0, run_id}, run_id, run_id, nullptr, 0, activate);
-}
-
-// The caller-device-buffer hooks, for the runs whose arguments name one. A lane only borrows when
-// the runtime publishes them, which is why every case above leaves them unset and keeps its
-// device-tensor runs off the joined path.
-int g_borrow_rc{0};
-bool g_borrow_throws{false};
-std::vector<uint64_t> g_borrowed;
-std::vector<std::pair<uint64_t, int>> g_released;
-
-int borrow_caller_buffers(void *, const CallerBufferSpan *, uint32_t count, uint64_t borrow_id) {
-    if (g_borrow_throws) throw std::bad_alloc();
-    if (g_borrow_rc != 0) return g_borrow_rc;
-    (void)count;
-    g_borrowed.push_back(borrow_id);
-    return 0;
-}
-
-void release_caller_buffers(void *, uint64_t borrow_id, int keep) { g_released.emplace_back(borrow_id, keep); }
-
-void prime_caller_buffers(ChipWorker &worker) {
-    g_borrow_rc = 0;
-    g_borrow_throws = false;
-    g_borrowed.clear();
-    g_released.clear();
-    worker.device_borrow_caller_buffers_ctx_fn_ = borrow_caller_buffers;
-    worker.device_release_caller_buffers_ctx_fn_ = release_caller_buffers;
-}
-
-int g_caller_validation_rc{0};
-std::vector<void *> g_caller_streams;
-
-int validate_caller_stream(void *, void *) { return g_caller_validation_rc; }
-int launch_on_stream(void *ctx, void *runtime, void *stream, void *predecessor) {
-    g_caller_streams.push_back(stream);
-    return predecessor == nullptr ? launch_run(ctx, runtime) : launch_run_joined(ctx, runtime, predecessor);
-}
-
-void prime_caller_streams(ChipWorker &worker) {
-    g_caller_validation_rc = 0;
-    g_caller_streams.clear();
-    worker.validate_caller_stream_fn_ = validate_caller_stream;
-    worker.launch_run_on_stream_fn_ = launch_on_stream;
-}
-
-using Events = std::vector<std::string>;
+#include "chip_run_lane_joined_launch_test_support.h"
 
 TEST(ChipRunLaneJoinedLaunchTest, DistinctDispatchesOfOneParentRunShareTheLane) {
     ChipWorker worker;
@@ -348,6 +119,92 @@ TEST(ChipRunLaneJoinedLaunchTest, CallerSubmitWaitsForDepthOnePredecessorBeforeR
     EXPECT_EQ(g_events, (Events{"prepare0", "launch0", "prepare1", "launch1"}));
     EXPECT_EQ(g_caller_streams, (std::vector<void *>{&caller}));
     lane.close();
+}
+
+struct CallerSubmitBuffers {
+    CallerDeviceBuffers owners;
+    int free_calls{0};
+
+    void install(ChipWorker &worker) {
+        owners.record(reinterpret_cast<void *>(0x2000), 16);
+        owners.record(reinterpret_cast<void *>(0x4000), 16);
+        worker.device_ctx_ = this;
+        worker.device_free_caller_buffer_ctx_fn_ = [](void *ctx, void *ptr) -> int {
+            auto &buffers = *static_cast<CallerSubmitBuffers *>(ctx);
+            const bool freed = buffers.owners.forget_if_unborrowed(ptr, [&] {
+                ++buffers.free_calls;
+                return true;
+            });
+            return freed ? 0 : static_cast<int>(PTO_RUNTIME_ERR_INVALID_STATE);
+        };
+        worker.device_borrow_caller_buffers_ctx_fn_ = [](void *ctx, const CallerBufferSpan *spans, uint32_t count,
+                                                         uint64_t borrow_id) {
+            std::vector<CallerDeviceBuffers::Span> views;
+            views.reserve(count);
+            for (uint32_t i = 0; i < count; ++i)
+                views.push_back({spans[i].addr, spans[i].bytes});
+            g_borrowed.push_back(borrow_id);
+            return static_cast<CallerSubmitBuffers *>(ctx)->owners.borrow(borrow_id, views.data(), views.size()) ?
+                       0 :
+                       PTO_RUNTIME_ERR_INVALID_STATE;
+        };
+        worker.device_release_caller_buffers_ctx_fn_ = release;
+    }
+
+    static void release(void *ctx, uint64_t borrow_id, int keep) {
+        static_cast<CallerSubmitBuffers *>(ctx)->owners.release(borrow_id, keep != 0);
+    }
+};
+
+TEST(ChipRunLaneJoinedLaunchTest, CallerSubmitRollsBackSuccessorWhenPredecessorDrainIsIncomplete) {
+    CallerSubmitBuffers buffers;
+    ChipWorker worker;
+    prime_worker(worker, 1);
+    buffers.install(worker);
+    worker.device_release_caller_buffers_ctx_fn_ = [](void *ctx, uint64_t borrow_id, int keep) {
+        g_released.emplace_back(borrow_id, keep);
+        CallerSubmitBuffers::release(ctx, borrow_id, keep);
+    };
+    prime_caller_streams(worker);
+    ChipRunLane lane(worker);
+    int caller;
+    ChipRun first = lane.submit(1, device_args(0x2000), CallConfig{});
+    ASSERT_EQ(g_borrowed.size(), 1u);
+    g_borrowed.clear();
+    g_released.clear();
+    g_completion_rc = SIMPLER_NATIVE_RUN_URMA_DRAIN_PENDING;
+    EXPECT_THROW((void)lane.submit(1, device_args(0x4000), CallConfig{}, nullptr, 0, &caller), RunPreparationRefused);
+    EXPECT_FALSE(lane.poisoned());
+    EXPECT_EQ(g_events, (Events{"prepare0", "launch0", "prepare1", "finalize1"}));
+    EXPECT_TRUE(g_caller_streams.empty());
+    ASSERT_EQ(g_borrowed.size(), 1u);
+    EXPECT_EQ(g_released, (std::vector<std::pair<uint64_t, int>>{{g_borrowed[0], 0}}));
+    EXPECT_FALSE(buffers.owners.borrowed(reinterpret_cast<void *>(0x4000)));
+    EXPECT_TRUE(buffers.owners.borrowed(reinterpret_cast<void *>(0x2000)));
+    EXPECT_NO_THROW(worker.free(0x4000));
+    EXPECT_EQ(buffers.free_calls, 1);
+    EXPECT_TRUE(buffers.owners.borrowed(reinterpret_cast<void *>(0x2000)));
+
+    g_completion_rc = 0;
+    g_complete[0] = true;
+    EXPECT_TRUE(first.done());
+    EXPECT_TRUE(first.wait_until(ChipRun::Deadline::max()));
+    EXPECT_EQ(g_events, (Events{"prepare0", "launch0", "prepare1", "finalize1", "wait0", "finalize0"}));
+    EXPECT_TRUE(g_caller_streams.empty());
+    EXPECT_FALSE(buffers.owners.borrowed(reinterpret_cast<void *>(0x2000)));
+
+    ChipRun retried = lane.submit(1, device_args(0x2000), CallConfig{}, nullptr, 0, &caller);
+    EXPECT_TRUE(retried.launched());
+    EXPECT_EQ(
+        g_events, (Events{"prepare0", "launch0", "prepare1", "finalize1", "wait0", "finalize0", "prepare0", "launch0"})
+    );
+    EXPECT_EQ(g_caller_streams, (std::vector<void *>{&caller}));
+    g_complete[0] = true;
+    EXPECT_TRUE(retried.wait_until(ChipRun::Deadline::max()));
+    EXPECT_FALSE(buffers.owners.borrowed(reinterpret_cast<void *>(0x2000)));
+    lane.close();
+    worker.device_ctx_ = nullptr;
+    worker.initialized_ = false;
 }
 
 TEST(ChipRunLaneJoinedLaunchTest, DeclinedCallerJoinKeepsItsStreamForOrdinaryLaunch) {
@@ -1133,6 +990,10 @@ struct CalendarQuotaBackend : scheduler_notification_test::Fixture {
             int rc = backend.acquire(
                 backend.leases[runtime], 1, SchedulerNotificationPurpose::CALENDAR_COUNTER, desc->pipeline_slot
             );
+            if (rc != 0) {
+                const uint64_t destroyed = 0;
+                std::memcpy(runtime, &destroyed, sizeof(destroyed));
+            }
             backend.bind_results.push_back(rc);
             return rc;
         };
@@ -1370,6 +1231,9 @@ TEST(ChipRunLaneCallerBuffersTest, AnUnprovenLastConsumerKeepsTheReference) {
 
     g_finalize_rc = 0;
     EXPECT_THROW(lane.close(), std::runtime_error);
+    int teardown_ctx = 0;
+    worker.device_ctx_ = &teardown_ctx;
+    worker.destroy_device_context_fn_ = [](void *) {};
     worker.finalize();
 }
 
@@ -1467,7 +1331,8 @@ TEST(ChipRunLaneCallerBuffersTest, MixedExternalOutputCannotDropOwnedInputOnUnpr
                 EXPECT_NO_THROW(worker.free(0x2000));
                 EXPECT_NO_THROW(lane.close());
             }
-            worker.device_ctx_ = nullptr;
+            g_finalize_rc = 0;
+            worker.destroy_device_context_fn_ = [](void *) {};
             worker.finalize();
         }
     }
@@ -1579,7 +1444,86 @@ TEST(ChipRunLaneCallerBuffersTest, StreamErrorReleasesCallerBorrowOnlyWithIndepe
     }
 }
 
-}  // namespace
+TEST(ChipRunLaneCallerBuffersTest, CooperativeDrainTimeoutLetsStreamFailureWinAndRetainsBorrow) {
+    EXPECT_EXIT(
+        ([&] {
+            struct Owner {
+                CallerDeviceBuffers buffers;
+                std::vector<std::pair<uint64_t, int>> releases;
+                size_t successful_frees{0};
+                int observation_rc{SIMPLER_NATIVE_RUN_URMA_DRAIN_PENDING};
+            } owner;
+            owner.buffers.record(reinterpret_cast<void *>(0x2000), 1);
+            ChipWorker worker;
+            prime_worker(worker);
+            worker.device_ctx_ = &owner;
+            worker.progress_run_observation_fn_ = [](void *ctx, void *, int *complete) -> int {
+                *complete = 0;
+                return static_cast<Owner *>(ctx)->observation_rc;
+            };
+            worker.device_borrow_caller_buffers_ctx_fn_ = [](void *ctx, const CallerBufferSpan *spans, uint32_t count,
+                                                             uint64_t id) {
+                std::vector<CallerDeviceBuffers::Span> held;
+                for (uint32_t i = 0; i < count; ++i)
+                    held.push_back({spans[i].addr, spans[i].bytes});
+                return static_cast<Owner *>(ctx)->buffers.borrow(id, held.data(), held.size()) ?
+                           0 :
+                           PTO_RUNTIME_ERR_INVALID_STATE;
+            };
+            worker.device_release_caller_buffers_ctx_fn_ = [](void *ctx, uint64_t id, int keep) {
+                auto &state = *static_cast<Owner *>(ctx);
+                state.releases.emplace_back(id, keep);
+                state.buffers.release(id, keep != 0);
+            };
+            worker.device_free_caller_buffer_ctx_fn_ = [](void *ctx, void *ptr) -> int {
+                auto &state = *static_cast<Owner *>(ctx);
+                if (!state.buffers.forget_if_unborrowed(ptr)) return PTO_RUNTIME_ERR_INVALID_STATE;
+                ++state.successful_frees;
+                return 0;
+            };
+            ChipRunLane lane(worker);
+            ChipRun run = submit(lane, 101, 0, true, device_args());
+            if (!run.launched()) std::_Exit(1);
+            g_complete[0] = true;
+            if (run.progress_observation()) std::_Exit(2);
+            if (run.done() || run.lane_poisoned()) std::_Exit(12);
+            if (std::count(g_events.begin(), g_events.end(), "finalize0") != 0) std::_Exit(13);
+            ChipRun second = submit(lane, 102, 1, false, ChipStorageTaskArgs{});
+            if (second.done()) std::_Exit(14);
+            owner.observation_rc = 507018;
+            g_wait_rc = 507018;
+            g_finalize_rc = 507018;
+            g_completion_rc = 507018;
+            if (!run.progress_observation()) std::_Exit(15);
+            if (!run.done() || !run.lane_poisoned()) std::_Exit(3);
+            if (std::count(g_events.begin(), g_events.end(), "finalize0") != 1) std::_Exit(4);
+            try {
+                (void)run.wait_until(ChipRunLane::Deadline::max());
+                std::_Exit(5);
+            } catch (const std::runtime_error &error) {
+                if (std::string(error.what()).find("507018") == std::string::npos) std::_Exit(6);
+            }
+            try {
+                worker.free(0x2000);
+                std::_Exit(7);
+            } catch (const std::runtime_error &error) {
+                if (std::string(error.what()).find("still in use by a submitted run") == std::string::npos)
+                    std::_Exit(8);
+            }
+            if (owner.successful_frees != 0 ||
+                owner.releases != (std::vector<std::pair<uint64_t, int>>{{1, 1}, {2, 1}}))
+                std::_Exit(9);
+            try {
+                lane.close();
+                std::_Exit(10);
+            } catch (const std::runtime_error &error) {
+                if (std::string(error.what()).find("507018") == std::string::npos) std::_Exit(11);
+            }
+            std::_Exit(0);
+        }()),
+        ::testing::ExitedWithCode(0), ""
+    );
+}
 
 TEST(ChipRunLaneJoinedLaunchTest, MissingOrStalePrepareReleaseKeepsItsBorrow) {
     for (const bool stale : {false, true}) {
@@ -1627,194 +1571,439 @@ TEST(ChipRunLaneCallerBuffersTest, ANativeBorrowFailureIsNotAnUnknownExternalSpa
     worker.finalize();
 }
 
-namespace {
-int g_domain_release_calls;
-int g_domain_destroy_calls;
-int g_domain_backend_rc;
-class ChipWorkerDomainOwnersTest : public ::testing::Test {
-protected:
-    CallerDeviceBuffers owners;
+TEST(ChipRunLaneJoinedLaunchTest, FrameworkPredecessorFailureDuringCallerSubmitRefusesWithoutPoisoningRollback) {
+    CallerSubmitBuffers buffers;
     ChipWorker worker;
-    static constexpr uint64_t session = 7;
-    void SetUp() override {
-        g_domain_release_calls = g_domain_destroy_calls = g_domain_backend_rc = 0;
-        prime_worker(worker);
-        worker.device_ctx_ = &owners;
-        worker.comm_alloc_domain_windows_fn_ = [](void *, uint64_t, const uint32_t *, size_t, uint32_t, size_t,
-                                                  uint32_t, uint64_t *ctx, uint64_t *base, size_t *size,
-                                                  const CommWorkspaceConfig *) {
-            *ctx = 0x8000;
-            *base = 0xA000;
-            *size = 4096;
-            return 0;
-        };
-        worker.comm_query_domain_allocation_fn_ = [](CommHandle, uint64_t, CommAllocationSpan *spans, size_t capacity,
-                                                     size_t *count) {
-            *count = 2;
-            if (spans == nullptr && capacity == 0) return 0;
-            if (capacity < 2) return -1;
-            spans[0] = {0x8000, 128};
-            spans[1] = {0xA000, 4096};
-            return 0;
-        };
-        worker.device_register_domain_owner_ctx_fn_ = [](void *ctx, uint64_t s, uint64_t a,
-                                                         const CallerBufferSpan *spans, uint32_t count) {
-            std::vector<CallerDeviceBuffers::Span> views;
-            for (uint32_t i = 0; i < count; ++i)
-                views.push_back({spans[i].addr, spans[i].bytes});
-            return static_cast<CallerDeviceBuffers *>(ctx)->register_domain_owner(s, a, views.data(), views.size()) ?
-                       0 :
-                       PTO_RUNTIME_ERR_INVALID_STATE;
-        };
-        worker.device_domain_owner_registered_ctx_fn_ = [](void *ctx, uint64_t s, uint64_t a) {
-            return static_cast<CallerDeviceBuffers *>(ctx)->has_domain_owner(s, a) ? 1 : 0;
-        };
-        worker.device_begin_domain_release_ctx_fn_ = [](void *ctx, uint64_t s, uint64_t a) {
-            return static_cast<CallerDeviceBuffers *>(ctx)->begin_domain_release(s, a) ? 0 :
-                                                                                         PTO_RUNTIME_ERR_INVALID_STATE;
-        };
-        worker.device_finish_domain_release_ctx_fn_ = [](void *ctx, uint64_t s, uint64_t a, int confirmed) {
-            auto *owners = static_cast<CallerDeviceBuffers *>(ctx);
-            return (confirmed ? owners->finish_domain_release(s, a) : owners->mark_domain_release_unconfirmed(s, a)) ?
-                       0 :
-                       PTO_RUNTIME_ERR_INVALID_STATE;
-        };
-        worker.device_begin_domain_session_release_ctx_fn_ = [](void *ctx, uint64_t s) {
-            return static_cast<CallerDeviceBuffers *>(ctx)->begin_domain_session_release(s) ?
-                       0 :
-                       PTO_RUNTIME_ERR_INVALID_STATE;
-        };
-        worker.device_finish_domain_session_release_ctx_fn_ = [](void *ctx, uint64_t s, int confirmed) {
-            return static_cast<CallerDeviceBuffers *>(ctx)->finish_domain_session_release(s, confirmed != 0) ?
-                       0 :
-                       PTO_RUNTIME_ERR_INVALID_STATE;
-        };
-        worker.comm_release_domain_windows_fn_ = [](void *, uint64_t, size_t, uint32_t) {
-            ++g_domain_release_calls;
-            return g_domain_backend_rc;
-        };
-        worker.comm_destroy_fn_ = [](void *) {
-            ++g_domain_destroy_calls;
-            return g_domain_backend_rc;
-        };
+    prime_worker(worker, 1);
+    buffers.install(worker);
+    prime_caller_streams(worker);
+    ChipRunLane lane(worker);
+    int caller = 0;
+    ChipRun first = lane.submit(
+        1, device_args(0x2000), CallConfig{}, nullptr, 0, &caller, nullptr, ChipRunOwner::FrameworkObserver
+    );
+    ASSERT_TRUE(first.launched());
+    g_completion_rc = 507018;
+    try {
+        (void)lane.submit(1, device_args(0x4000), CallConfig{}, nullptr, 0, &caller);
+        ADD_FAILURE() << "expected RunPreparationRefused wrapping predecessor error";
+    } catch (const RunPreparationRefused &refused) {
+        EXPECT_NE(std::string(refused.what()).find("507018"), std::string::npos);
     }
-    void TearDown() override {
-        worker.comm_sessions_.clear();
-        worker.comm_session_index_.clear();
-        worker.device_ctx_ = nullptr;
-        worker.initialized_ = false;
-    }
-    void allocate() { worker.comm_alloc_domain_windows(session, 11, {0}, 0, 4096, 0); }
-    void grant() {
-        const CallerDeviceBuffers::Span spans[] = {{0x8000, 128}, {0xA000, 4096}};
-        ASSERT_TRUE(owners.register_domain_owner(session, 11, spans, 2));
-    }
-};
+    EXPECT_FALSE(buffers.owners.borrowed(reinterpret_cast<void *>(0x4000)));
+    EXPECT_NO_THROW(worker.free(0x4000));
+    EXPECT_EQ(buffers.free_calls, 1);
 
-TEST_F(ChipWorkerDomainOwnersTest, AllocationEnrollsBackendAttestedViews) {
-    allocate();
-    EXPECT_TRUE(owners.has_domain_owner(session, 11));
-    EXPECT_TRUE(owners.resolve(0x8000, 128, nullptr));
-    EXPECT_TRUE(owners.resolve(0xA000, 4096, nullptr));
-    EXPECT_EQ(owners.caller_allocation_count(), 0u);
+    g_complete[0] = true;
+    EXPECT_THROW((void)first.retire_framework(true), std::runtime_error);
+    lane.close(false);
+    worker.device_ctx_ = nullptr;
+    worker.initialized_ = false;
 }
 
-TEST_F(ChipWorkerDomainOwnersTest, LoanWithoutNativeTokenStillBlocksExplicitRelease) {
-    grant();
-    const CallerDeviceBuffers::Span span{0xA000, 1};
-    ASSERT_TRUE(owners.borrow(23, &span, 1));
-    EXPECT_THROW(worker.comm_release_domain_windows(session, 11, 1, 0), std::runtime_error);
-    EXPECT_EQ(g_domain_release_calls, 0);
-    owners.release(23, false);
-    EXPECT_NO_THROW(worker.comm_release_domain_windows(session, 11, 1, 0));
-    EXPECT_EQ(g_domain_release_calls, 1);
-    EXPECT_FALSE(owners.has_domain_owner(session, 11));
-}
-
-TEST_F(ChipWorkerDomainOwnersTest, ImplicitSessionCloseRevokesAndForgetsEnrolledViews) {
-    grant();
-    worker.create_comm_session(reinterpret_cast<void *>(session), nullptr, false);
-    const CallerDeviceBuffers::Span span{0xA000, 1};
-    ASSERT_TRUE(owners.borrow(23, &span, 1));
-    EXPECT_THROW(worker.comm_destroy(session), std::runtime_error);
-    EXPECT_EQ(g_domain_destroy_calls, 0);
-    owners.release(23, false);
-    EXPECT_NO_THROW(worker.comm_destroy(session));
-    EXPECT_EQ(g_domain_destroy_calls, 1);
-    EXPECT_FALSE(owners.has_domain_owner(session, 11));
-}
-
-TEST_F(ChipWorkerDomainOwnersTest, FailedBackendReleaseCannotBeRetriedOrReminted) {
-    grant();
-    g_domain_backend_rc = -77;
-    EXPECT_THROW(worker.comm_release_domain_windows(session, 11, 1, 0), std::runtime_error);
-    EXPECT_EQ(g_domain_release_calls, 1);
-    EXPECT_THROW(worker.comm_release_domain_windows(session, 11, 1, 0), std::runtime_error);
-    EXPECT_EQ(g_domain_release_calls, 1);
-    const CallerDeviceBuffers::Span span{0xA000, 1};
-    EXPECT_THROW(owners.borrow(23, &span, 1), std::runtime_error);
-}
-
-TEST_F(ChipWorkerDomainOwnersTest, FailedBackendCloseQuarantinesViews) {
-    grant();
-    worker.create_comm_session(reinterpret_cast<void *>(session), nullptr, false);
-    g_domain_backend_rc = -77;
-    EXPECT_THROW(worker.comm_destroy(session), std::runtime_error);
-    EXPECT_EQ(g_domain_destroy_calls, 1);
-    const CallerDeviceBuffers::Span span{0xA000, 1};
-    EXPECT_THROW(owners.borrow(23, &span, 1), std::runtime_error);
-    EXPECT_TRUE(worker.comm_reclamation_unconfirmed_);
-    EXPECT_TRUE(worker.comm_cleanup_unconfirmed_);
-    ASSERT_EQ(worker.comm_sessions_.size(), 1u);
-    EXPECT_EQ(reinterpret_cast<uint64_t>(worker.comm_sessions_.front().handle), session);
-    EXPECT_THROW(worker.comm_destroy(session), std::runtime_error);
-    EXPECT_EQ(g_domain_destroy_calls, 1);
-}
-
-TEST_F(ChipWorkerDomainOwnersTest, UnenrolledLegacyDomainKeepsItsOriginalReleasePath) {
-    EXPECT_NO_THROW(worker.comm_release_domain_windows(session, 11, 1, 0));
-    EXPECT_EQ(g_domain_release_calls, 1);
-}
-
-TEST_F(ChipWorkerDomainOwnersTest, ThrowingBackendCloseQuarantinesSession) {
-    grant();
-    worker.create_comm_session(reinterpret_cast<void *>(session), nullptr, false);
-    worker.comm_destroy_fn_ = [](void *) -> int {
-        ++g_domain_destroy_calls;
-        throw std::runtime_error("backend close raised after partial cleanup");
+TEST(ChipRunLaneJoinedLaunchTest, FiniteWaitCollectsStoppedFrontVerdictWithJoinedSuccessor) {
+    ChipWorker worker;
+    prime_worker(worker);
+    bool chip_stopped = false;
+    worker.device_ctx_ = &chip_stopped;
+    worker.progress_run_observation_fn_ = [](void *ctx, void *runtime, int *complete) {
+        *complete = 0;
+        EXPECT_EQ(slot_of(runtime), 0u);
+        return *static_cast<bool *>(ctx) ? static_cast<int>(SIMPLER_NATIVE_RUN_URMA_DRAIN_PENDING) : 0;
     };
-    EXPECT_THROW(worker.comm_destroy(session), std::runtime_error);
-    EXPECT_TRUE(worker.comm_reclamation_unconfirmed_);
-    EXPECT_TRUE(worker.comm_cleanup_unconfirmed_);
-    ASSERT_EQ(worker.comm_sessions_.size(), 1u);
-    EXPECT_EQ(reinterpret_cast<uint64_t>(worker.comm_sessions_.front().handle), session);
-    EXPECT_THROW(worker.comm_destroy(session), std::runtime_error);
-    EXPECT_EQ(g_domain_destroy_calls, 1);
+    worker.collect_run_verdict_fn_ = [](void *, void *runtime, int budget) {
+        EXPECT_EQ(slot_of(runtime), 0u);
+        EXPECT_GT(budget, 0);
+        g_events.push_back("collect0");
+        return 507018;
+    };
+    ChipRunLane lane(worker);
+    ChipRun first = submit(lane, 101, 0, true, host_args());
+    ChipRun second = submit(lane, 102, 1, false, host_args());
+    second.activate();
+    ASSERT_TRUE(first.launched());
+    ASSERT_TRUE(second.launched());
+    ASSERT_FALSE(first.progress_observation_nonblocking());
+    chip_stopped = true;
+    ASSERT_FALSE(first.progress_observation_nonblocking());
+    EXPECT_FALSE(first.verdict_probe_pending());
+    try {
+        (void)first.wait_until(ChipRun::Clock::now() + std::chrono::milliseconds(100));
+        ADD_FAILURE() << "finite wait missed the stopped front's stream verdict";
+    } catch (const std::runtime_error &err) {
+        EXPECT_NE(std::string(err.what()).find("507018"), std::string::npos);
+    }
+    EXPECT_EQ(std::count(g_events.begin(), g_events.end(), "collect0"), 1);
+    lane.close(false);
+    worker.device_ctx_ = nullptr;
 }
 
-TEST_F(ChipWorkerDomainOwnersTest, InitializationAbortRetiresPublishedOwnerGrants) {
-    grant();
-    worker.comm_abort_domain_windows_fn_ = [](void *, uint64_t, size_t, uint32_t) {
-        ++g_domain_release_calls;
+TEST(ChipRunLaneJoinedLaunchTest, ReleasedPreparationFinalizationDoesNotPoisonLane) {
+    ChipWorker worker;
+    prime_worker(worker);
+    worker.finalize_run_fn_ = [](void *, void *runtime, int) {
+        publish_released_preparation(runtime, g_prepare_epochs[slot_of(runtime)]);
+        return -899;
+    };
+    ChipRunLane lane(worker);
+    auto run = lane.submit(1, host_args(), CallConfig{});
+    g_complete[0] = true;
+    EXPECT_THROW((void)run.wait_until(ChipRun::Deadline::max()), RunPreparationRefused);
+    EXPECT_FALSE(lane.poisoned());
+    lane.close();
+    worker.initialized_ = false;
+}
+
+TEST(ChipRunLaneJoinedLaunchTest, FinalizeReportsCarrierVerdictAcrossRetentionAndDestruction) {
+    for (bool destroyed : {false, true}) {
+        for (bool stream_failed : {false, true}) {
+            SCOPED_TRACE(::testing::Message() << destroyed << "/" << stream_failed);
+            ChipWorker worker;
+            prime_worker(worker);
+            struct Observation {
+                SimplerNativeRunState state;
+                bool destroy;
+                bool fail_stream;
+            } observed{
+                {1, 0, SIMPLER_RUN_VERDICT_OFFCHIP_ENGINE, 0, SIMPLER_NATIVE_RUN_URMA_DRAIN_FAILED},
+                destroyed,
+                stream_failed
+            };
+            worker.device_ctx_ = &observed;
+            worker.inspect_run_state_fn_ = [](void *ctx, void *runtime, SimplerNativeRunState *out) {
+                uint64_t tag{};
+                std::memcpy(&tag, runtime, sizeof(tag));
+                EXPECT_EQ(tag, kNativeRunContextMagic);
+                *out = static_cast<Observation *>(ctx)->state;
+                return 0;
+            };
+            worker.poll_run_fn_ = [](void *, void *) {
+                return static_cast<int>(SIMPLER_NATIVE_RUN_POLL_ERROR);
+            };
+            worker.finalize_run_fn_ = [](void *ctx, void *runtime, int deliver) {
+                auto &obs = *static_cast<Observation *>(ctx);
+                EXPECT_EQ(deliver, 0);
+                if (obs.fail_stream) {
+                    obs.state.stream_settled = 1;
+                    obs.state.verdict_origin = SIMPLER_RUN_VERDICT_EXECUTION_STREAM;
+                    obs.state.verdict_code = 507018;
+                }
+                if (obs.destroy) {
+                    obs.state.last_use_proved = 1;
+                    publish_proved_last_use(runtime, g_prepare_epochs[slot_of(runtime)], &obs.state);
+                }
+                return obs.destroy ? 0 : 107002;
+            };
+            ChipRunLane lane(worker);
+            auto run = lane.submit(1, host_args(), CallConfig{});
+            ASSERT_TRUE(run.done_nonblocking());
+            try {
+                (void)run.wait_until(ChipRun::Deadline::max());
+                ADD_FAILURE() << "lost the run verdict";
+            } catch (const std::runtime_error &err) {
+                const std::string message = err.what();
+                EXPECT_NE(
+                    message.find(std::to_string(stream_failed ? 507018 : SIMPLER_NATIVE_RUN_URMA_DRAIN_FAILED)),
+                    std::string::npos
+                );
+                EXPECT_EQ(message.find("107002"), std::string::npos);
+            }
+            EXPECT_EQ(worker.native_runs_.empty(), destroyed);
+            lane.close(false);
+            worker.device_ctx_ = nullptr;
+            worker.initialized_ = false;
+        }
+    }
+}
+
+TEST(ChipRunLaneJoinedLaunchTest, FiniteWaitOnlyCollectsVerdictAfterExecutionStops) {
+    int polls = 0;
+    ChipWorker worker;
+    prime_worker(worker, 1);
+    worker.device_ctx_ = &polls;
+    worker.destroy_device_context_fn_ = [](void *) {};
+    worker.poll_run_fn_ = [](void *ctx, void *runtime) -> int {
+        g_complete[slot_of(runtime)] = ++*static_cast<int *>(ctx) == 3;
+        return poll_run(ctx, runtime);
+    };
+    worker.collect_run_verdict_fn_ = [](void *, void *runtime, int) -> int {
+        EXPECT_TRUE(g_complete[slot_of(runtime)]);
+        return g_complete[slot_of(runtime)] ? 0 : SIMPLER_NATIVE_RUN_WAIT_INCOMPLETE;
+    };
+    ChipRunLane lane(worker);
+    ChipRun run = lane.submit(1, host_args(), CallConfig{});
+    EXPECT_TRUE(run.wait_until(ChipRun::Clock::now() + std::chrono::seconds(2)));
+    EXPECT_EQ(polls, 3);
+    lane.close();
+    worker.device_ctx_ = nullptr;
+}
+
+TEST(ChipRunLaneJoinedLaunchTest, RetiredDiagnosticsAwaitTheStrongStreamVerdict) {
+    using namespace std::chrono_literals;
+    enum class Observer { Finite, Cooperative, AlreadyEnded };
+    for (const auto observer : {Observer::Finite, Observer::Cooperative, Observer::AlreadyEnded}) {
+        for (const int stream_error : {0, 507018}) {
+            SCOPED_TRACE(::testing::Message() << static_cast<int>(observer) << "/" << stream_error);
+            struct Verdict {
+                SimplerNativeRunState state;
+                int stream_error;
+                bool ready{false};
+                int collects{0};
+            } verdict{{}, stream_error};
+            ChipWorker worker;
+            prime_worker(worker, 1);
+            worker.device_ctx_ = &verdict;
+            worker.inspect_run_state_fn_ = [](void *ctx, void *, SimplerNativeRunState *out) {
+                *out = static_cast<Verdict *>(ctx)->state;
+                return 0;
+            };
+            worker.progress_run_observation_fn_ = [](void *, void *, int *complete) {
+                *complete = 1;
+                return 0;
+            };
+            worker.collect_run_verdict_fn_ = [](void *ctx, void *, int) {
+                auto &verdict = *static_cast<Verdict *>(ctx);
+                ++verdict.collects;
+                if (!verdict.ready) return static_cast<int>(SIMPLER_NATIVE_RUN_WAIT_INCOMPLETE);
+                verdict.state.stream_settled = 1;
+                if (verdict.stream_error) {
+                    verdict.state.verdict_origin = SIMPLER_RUN_VERDICT_EXECUTION_STREAM;
+                    verdict.state.verdict_code = verdict.stream_error;
+                }
+                return static_cast<int>(verdict.state.verdict_code);
+            };
+            ChipRunLane lane(worker);
+            auto run = lane.submit(1, host_args(), CallConfig{});
+            g_complete[0] = true;
+            verdict.state = {1, 1, SIMPLER_RUN_VERDICT_DIAGNOSTICS, 0, -77, 0};
+            if (observer == Observer::Cooperative) {
+                ASSERT_FALSE(run.progress_observation_nonblocking());
+                ASSERT_TRUE(run.verdict_probe_pending());
+                ASSERT_FALSE(run.probe_stopped_verdict());
+            } else if (observer == Observer::AlreadyEnded) {
+                ASSERT_TRUE(run.done());
+                EXPECT_THROW(run.observe_ended_error(), NativeRunWaitIncomplete);
+            } else {
+                ASSERT_FALSE(run.wait_until(ChipRun::Clock::now() + 20ms));
+            }
+            EXPECT_GT(verdict.collects, 0);
+            EXPECT_FALSE(lane.poisoned());
+            EXPECT_FALSE(run.error_finish_deferred());
+            verdict.ready = true;
+            if (observer == Observer::Cooperative) {
+                ASSERT_FALSE(run.progress_observation_nonblocking());
+                ASSERT_TRUE(run.verdict_probe_pending());
+                ASSERT_TRUE(run.probe_stopped_verdict());
+            } else if (observer == Observer::AlreadyEnded) {
+                ASSERT_TRUE(run.observe_ended_error());
+            }
+            try {
+                (void)run.wait_until(ChipRun::Clock::now() + 1s);
+                ADD_FAILURE() << "missing terminal verdict";
+            } catch (const std::runtime_error &error) {
+                EXPECT_NE(std::string(error.what()).find(stream_error ? "507018" : "-77"), std::string::npos);
+            }
+            lane.close(false);
+            worker.device_ctx_ = nullptr;
+        }
+    }
+}
+
+TEST(ChipRunLaneJoinedLaunchTest, OwnedFinalizeContextRefusalKeepsTheEndedRunRetryable) {
+    struct Context {
+        SimplerNativeRunState state{1, 1, SIMPLER_RUN_VERDICT_NONE, 1, 0, 0};
+        bool refuse{true};
+        int destroyed{0};
+    } ctx;
+    ChipWorker worker;
+    prime_worker(worker, 1);
+    worker.device_ctx_ = &ctx;
+    worker.inspect_run_state_fn_ = [](void *ctx, void *, SimplerNativeRunState *out) {
+        *out = static_cast<Context *>(ctx)->state;
         return 0;
     };
-    EXPECT_NO_THROW(worker.comm_abort_domain_windows(session, 11, 1, 0));
-    EXPECT_EQ(g_domain_release_calls, 1);
-    EXPECT_FALSE(owners.has_domain_owner(session, 11));
-    const CallerDeviceBuffers::Span spans[] = {{0x8000, 128}, {0xA000, 4096}};
-    EXPECT_TRUE(owners.register_domain_owner(session, 12, spans, 2));
+    worker.finalize_run_fn_ = [](void *ctx, void *runtime, int deliver) {
+        auto &owner = *static_cast<Context *>(ctx);
+        owner.state.context_refusal_code = owner.refuse ? 107002 : 0;
+        if (owner.refuse) return 107002;
+        ++owner.destroyed;
+        return finalize_run(ctx, runtime, deliver);
+    };
+    ChipRunLane lane(worker);
+    auto run = lane.submit(1, host_args(), CallConfig{});
+    g_complete[0] = true;
+    EXPECT_THROW((void)run.wait_until(ChipRun::Clock::now() + std::chrono::seconds(1)), ExecutionContextRefused);
+    EXPECT_FALSE(lane.poisoned());
+    EXPECT_EQ(worker.native_runs_.size(), 1u);
+    EXPECT_EQ(ctx.destroyed, 0);
+    ctx.refuse = false;
+    EXPECT_TRUE(run.wait_until(ChipRun::Deadline::max()));
+    EXPECT_TRUE(worker.native_runs_.empty());
+    EXPECT_EQ(ctx.destroyed, 1);
+    lane.close();
+    worker.device_ctx_ = nullptr;
 }
 
-TEST_F(ChipWorkerDomainOwnersTest, ThrowingBackendReleaseQuarantinesDomain) {
-    grant();
-    worker.comm_release_domain_windows_fn_ = [](void *, uint64_t, size_t, uint32_t) -> int {
-        ++g_domain_release_calls;
-        throw std::runtime_error("backend release raised after partial cleanup");
+TEST(ChipRunLaneJoinedLaunchTest, OwnedObservationRefusalPreservesTheNativeOperationLease) {
+    struct Context {
+        SimplerNativeRunState state{};
+        int bind_rc{107002};
+        int attempts{0};
+        int enter() {
+            ++attempts;
+            state.context_refusal_code = bind_rc;
+            return bind_rc;
+        }
+    } ctx;
+    ChipWorker worker;
+    prime_worker(worker, 1);
+    worker.device_ctx_ = &ctx;
+    worker.inspect_run_state_fn_ = [](void *ctx, void *, SimplerNativeRunState *out) {
+        *out = static_cast<Context *>(ctx)->state;
+        return 0;
     };
-    EXPECT_THROW(worker.comm_release_domain_windows(session, 11, 1, 0), std::runtime_error);
-    EXPECT_TRUE(worker.comm_reclamation_unconfirmed_);
-    EXPECT_TRUE(worker.comm_cleanup_unconfirmed_);
-    EXPECT_THROW(worker.comm_release_domain_windows(session, 11, 1, 0), std::runtime_error);
-    EXPECT_EQ(g_domain_release_calls, 1);
+    worker.wait_run_fn_ = worker.wait_run_completion_fn_ = [](void *ctx, void *) {
+        return static_cast<Context *>(ctx)->enter();
+    };
+    worker.collect_run_verdict_fn_ = [](void *ctx, void *, int) {
+        return static_cast<Context *>(ctx)->enter();
+    };
+    const auto args = host_args();
+    const auto run = worker.prepare_native_run(1, &args, CallConfig{}, PipelineSlotLease{0, 0, 1});
+    worker.launch_native_run(run);
+    EXPECT_THROW(worker.wait_native_run_completion(run), ExecutionContextRefused);
+    EXPECT_THROW(worker.collect_native_run_verdict(run), ExecutionContextRefused);
+    EXPECT_THROW(worker.wait_native_run(run), ExecutionContextRefused);
+    EXPECT_THROW(worker.finalize_native_run(run), ExecutionContextRefused);
+    EXPECT_EQ(ctx.attempts, 4);
+    ASSERT_EQ(worker.native_runs_.size(), 1u);
+    EXPECT_EQ(worker.native_runs_.at(run.run_epoch)->ops_in_flight, 0u);
+    EXPECT_FALSE(worker.native_runs_.at(run.run_epoch)->finalize_reserved);
+    ctx.bind_rc = 0;
+    EXPECT_NO_THROW(worker.finalize_native_run(run));
+    EXPECT_TRUE(worker.native_runs_.empty());
+    worker.device_ctx_ = nullptr;
 }
-}  // namespace
+
+TEST(ChipRunLaneJoinedLaunchTest, RefusedVerdictObservationKeepsTheRunRetryable) {
+    for (const bool finite_wait : {false, true}) {
+        SCOPED_TRACE(finite_wait);
+        int context_rc = 0;
+        ChipWorker worker;
+        prime_worker(worker, 1);
+        worker.device_ctx_ = &context_rc;
+        worker.destroy_device_context_fn_ = [](void *) {};
+        worker.validate_execution_context_fn_ = [](void *ctx) {
+            return *static_cast<int *>(ctx);
+        };
+        worker.progress_run_observation_fn_ = [](void *, void *runtime, int *complete) -> int {
+            *complete = g_complete[slot_of(runtime)];
+            return *complete ? 0 : SIMPLER_NATIVE_RUN_URMA_DRAIN_PENDING;
+        };
+        worker.collect_run_verdict_fn_ = [](void *, void *runtime, int) -> int {
+            return g_complete[slot_of(runtime)] ? 0 : SIMPLER_NATIVE_RUN_URMA_DRAIN_PENDING;
+        };
+        ChipRunLane lane(worker);
+        ChipRun run = lane.submit(1, host_args(), CallConfig{});
+        ASSERT_FALSE(run.progress_observation());
+        ASSERT_TRUE(run.verdict_probe_pending());
+        lane.set_verdict_probe_hook_for_test([&] {
+            context_rc = PTO_RUNTIME_ERR_INVALID_STATE;
+        });
+        if (finite_wait) {
+            EXPECT_THROW(
+                (void)run.wait_until(ChipRun::Clock::now() + std::chrono::seconds(2)), ExecutionContextRefused
+            );
+        } else {
+            EXPECT_THROW((void)run.probe_stopped_verdict(), ExecutionContextRefused);
+        }
+        EXPECT_FALSE(lane.poisoned());
+        EXPECT_TRUE(run.verdict_probe_pending());
+        context_rc = 0;
+        lane.set_verdict_probe_hook_for_test({});
+        EXPECT_FALSE(run.probe_stopped_verdict());
+        g_complete[0] = true;
+        EXPECT_TRUE(run.done());
+        context_rc = PTO_RUNTIME_ERR_INVALID_STATE;
+        EXPECT_THROW((void)run.observe_ended_error(), ExecutionContextRefused);
+        EXPECT_FALSE(lane.poisoned());
+        context_rc = 0;
+        EXPECT_FALSE(run.observe_ended_error());
+        EXPECT_TRUE(run.wait_until(ChipRun::Deadline::max()));
+        lane.close();
+        worker.device_ctx_ = nullptr;
+    }
+}
+
+TEST(ChipRunLaneJoinedLaunchTest, UnlockedVerdictProbeJoinsLaneCloseBeforeWorkerDestruction) {
+    auto worker = std::make_unique<ChipWorker>();
+    prime_worker(*worker, 1);
+    worker->progress_run_observation_fn_ = [](DeviceContextHandle, RuntimeHandle, int *complete) -> int {
+        *complete = 0;
+        return SIMPLER_NATIVE_RUN_URMA_DRAIN_PENDING;
+    };
+    struct ProbeGate {
+        std::promise<void> entered;
+        std::shared_future<void> release;
+        std::atomic<int> collect_calls{0};
+    };
+    static ProbeGate *g_gate = nullptr;
+    std::promise<void> release_promise;
+    ProbeGate gate{std::promise<void>{}, release_promise.get_future().share(), 0};
+    g_gate = &gate;
+    worker->collect_run_verdict_fn_ = [](DeviceContextHandle, RuntimeHandle, int) -> int {
+        ++g_gate->collect_calls;
+        return 0;
+    };
+
+    std::promise<void> close_waiting;
+    auto close_waiting_future = close_waiting.get_future();
+    auto lane = std::make_unique<ChipRunLane>(*worker);
+    ChipRunLaneTestPeer::set_unlocked_worker_wait_hook(*lane, [&close_waiting] {
+        close_waiting.set_value();
+    });
+    lane->set_verdict_probe_hook_for_test([] {
+        g_gate->entered.set_value();
+        g_gate->release.wait();
+    });
+
+    ChipRun run = lane->submit(1, host_args(), CallConfig{});
+    ASSERT_TRUE(run.launched());
+    EXPECT_FALSE(run.progress_observation());
+    ASSERT_TRUE(run.verdict_probe_pending());
+
+    auto entered_future = gate.entered.get_future();
+    std::atomic<bool> probe_result{true};
+    std::thread probe_thread([&] {
+        probe_result.store(run.probe_stopped_verdict());
+    });
+    if (entered_future.wait_for(std::chrono::seconds(5)) != std::future_status::ready) {
+        release_promise.set_value();
+        probe_thread.join();
+        FAIL() << "verdict probe did not reach its gate";
+    }
+
+    std::atomic<bool> teardown_done{false};
+    std::thread teardown_thread([&] {
+        lane->close(false);
+        lane.reset();
+        worker->initialized_ = false;
+        worker.reset();
+        teardown_done.store(true);
+    });
+    if (close_waiting_future.wait_for(std::chrono::seconds(5)) == std::future_status::ready) {
+        EXPECT_TRUE(run.verdict_probe_pending());
+        EXPECT_FALSE(teardown_done.load());
+        EXPECT_THROW((void)lane->submit(1, host_args(), CallConfig{}), RunPreparationRefused);
+    } else {
+        ADD_FAILURE() << "teardown did not wait for the active verdict probe";
+    }
+
+    release_promise.set_value();
+    probe_thread.join();
+    teardown_thread.join();
+    EXPECT_TRUE(teardown_done.load());
+    EXPECT_FALSE(probe_result.load());
+    EXPECT_EQ(gate.collect_calls.load(), 1);
+    g_gate = nullptr;
+}

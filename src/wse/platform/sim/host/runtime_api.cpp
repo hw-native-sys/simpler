@@ -12,6 +12,7 @@
 // DeviceRunner creation and ACL stubs live in runtime_c_api.cpp.
 
 #include "host/host_dependency_capture_scope.h"
+#include <chrono>
 #include <optional>
 #include "runtime_c_api.h"
 
@@ -49,7 +50,12 @@ using SimNativeRunContext = wse::NativeRunContext<WseHostRunner>;
 using wse::destroy_native_run_context;
 // Phase entry points validate raw caller storage before beginning object
 // lifetime, so the on-storage magic must remain the leading bytes.
+// The carrier is compiler-laid-out Host storage. Inspect its leading tag
+// before entering the lifetime of the non-standard-layout C++ object.
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Winvalid-offsetof"
 static_assert(__builtin_offsetof(SimNativeRunContext, magic) == 0, "native-run magic must lead runtime storage");
+#pragma GCC diagnostic pop
 
 // Forward-declared rather than including the host_build_graph header, whose
 // types belong to that runtime .so. Each platform .so carries weak `false` /
@@ -1156,6 +1162,35 @@ int simpler_launch_run(DeviceContextHandle ctx, RuntimeHandle runtime) {
     return 0;
 }
 
+static SimplerNativeRunState snapshot_run_state(const SimNativeRunContext &state) {
+    // Preparation does not settle a result. A real launch failure records its
+    // code before publishing Running or Complete.
+    const bool prepared = state.phase.load(std::memory_order_acquire) == NativeRunPhase::Prepared;
+    const int verdict = prepared ? 0 : state.completion_rc;
+    return {
+        static_cast<uint8_t>(state.physical_complete),
+        static_cast<uint8_t>(state.physical_complete && state.bindings_released),
+        static_cast<uint8_t>(verdict == 0 ? SIMPLER_RUN_VERDICT_NONE : SIMPLER_RUN_VERDICT_DIAGNOSTICS),
+        static_cast<uint8_t>(state.result_observed),
+        verdict,
+        state.context_refusal_code
+    };
+}
+
+int simpler_inspect_run_state(DeviceContextHandle ctx, RuntimeHandle runtime, SimplerNativeRunState *out) {
+    if (out == nullptr) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
+    const auto *state = native_run_context(ctx, runtime, "simpler_inspect_run_state");
+    if (state == nullptr) return PTO_RUNTIME_ERR_INVALID_STATE;
+    *out = snapshot_run_state(*state);
+    return 0;
+}
+
+static SimNativeRunContext *begin_run_operation(DeviceContextHandle ctx, RuntimeHandle runtime, const char *name) {
+    auto *state = native_run_context(ctx, runtime, name);
+    if (state != nullptr) state->context_refusal_code = 0;
+    return state;
+}
+
 int simpler_poll_run(DeviceContextHandle ctx, RuntimeHandle runtime) {
     int complete = 0;
     const int rc = simpler_progress_run_observation(ctx, runtime, &complete);
@@ -1167,7 +1202,7 @@ int simpler_progress_run_observation(DeviceContextHandle ctx, RuntimeHandle runt
     if (complete == nullptr) return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
     *complete = 0;
     try {
-        SimNativeRunContext *state = native_run_context(ctx, runtime, "simpler_progress_run_observation");
+        SimNativeRunContext *state = begin_run_operation(ctx, runtime, "simpler_progress_run_observation");
         if (state == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
         const NativeRunPhase phase = state->phase.load(std::memory_order_acquire);
         if (phase == NativeRunPhase::Prepared) return PTO_RUNTIME_ERR_INVALID_STATE;
@@ -1192,12 +1227,13 @@ int simpler_progress_run_observation(DeviceContextHandle ctx, RuntimeHandle runt
 
 int simpler_wait_run_completion(DeviceContextHandle ctx, RuntimeHandle runtime) {
     try {
-        SimNativeRunContext *state = native_run_context(ctx, runtime, "simpler_wait_run_completion");
+        SimNativeRunContext *state = begin_run_operation(ctx, runtime, "simpler_wait_run_completion");
         if (state == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
         if (state->execution_retired) return 0;
         if (state->phase.load(std::memory_order_acquire) == NativeRunPhase::Prepared)
             return PTO_RUNTIME_ERR_INVALID_STATE;
         const int attach_rc = state->runner->attach_current_thread(state->runner->device_id());
+        state->context_refusal_code = attach_rc;
         if (attach_rc != 0) return attach_rc;
         if (state->active_execution == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
         if (!state->physical_complete) {
@@ -1236,6 +1272,7 @@ int simpler_wait_run_completion(DeviceContextHandle ctx, RuntimeHandle runtime) 
         } else if (state->runtime != nullptr) {
             const int release_rc = release_run_bindings_impl(state->runtime.get(), &state->host_api);
             if (release_rc != 0) return release_rc;
+            state->bindings_released = true;
             state->active_execution->prepared->runtime = nullptr;
             state->runtime.reset();
         }
@@ -1252,11 +1289,14 @@ int simpler_wait_run_completion(DeviceContextHandle ctx, RuntimeHandle runtime) 
 }
 
 int simpler_wait_run(DeviceContextHandle ctx, RuntimeHandle runtime) {
-    SimNativeRunContext *state = native_run_context(ctx, runtime, "simpler_wait_run");
+    SimNativeRunContext *state = begin_run_operation(ctx, runtime, "simpler_wait_run");
     if (state == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
     NativeRunPhase phase = state->phase.load(std::memory_order_acquire);
     if (phase == NativeRunPhase::Prepared) return PTO_RUNTIME_ERR_INTERNAL;
-    if (phase == NativeRunPhase::Complete) return state->completion_rc;
+    if (phase == NativeRunPhase::Complete) {
+        state->result_observed = true;
+        return state->completion_rc;
+    }
     if (state->physical_complete) {
         state->result_observed = true;
         return state->completion_rc;
@@ -1271,6 +1311,7 @@ int simpler_wait_run(DeviceContextHandle ctx, RuntimeHandle runtime) {
     } catch (...) {
         attach_rc = PTO_RUNTIME_ERR_INTERNAL;
     }
+    state->context_refusal_code = attach_rc;
     if (attach_rc != 0) {
         // No drain has occurred: the carrier and execution claim remain retryable.
         LOG_ERROR("simpler_wait_run: attach_current_thread failed: %d (%s)", attach_rc, state->trace_attrs);
@@ -1297,7 +1338,7 @@ int simpler_wait_run(DeviceContextHandle ctx, RuntimeHandle runtime) {
 }
 
 static int finalize_native_run(DeviceContextHandle ctx, RuntimeHandle runtime, bool deliver_outputs) try {
-    SimNativeRunContext *state = native_run_context(ctx, runtime, "simpler_finalize_run");
+    SimNativeRunContext *state = begin_run_operation(ctx, runtime, "simpler_finalize_run");
     if (state == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
     NativeRunPhase phase = state->phase.load(std::memory_order_acquire);
     const uint64_t trace_inv = state->trace_inv;
@@ -1324,6 +1365,7 @@ static int finalize_native_run(DeviceContextHandle ctx, RuntimeHandle runtime, b
     } catch (...) {
         attach_rc = PTO_RUNTIME_ERR_INTERNAL;
     }
+    state->context_refusal_code = attach_rc;
     if (attach_rc != 0) {
         LOG_ERROR("simpler_finalize_run: attach_current_thread failed: %d (%s)", attach_rc, state->trace_attrs);
         // The canonical carrier tag keeps the caller's resources retained for
@@ -1353,6 +1395,7 @@ static int finalize_native_run(DeviceContextHandle ctx, RuntimeHandle runtime, b
     emit_native_run_runner_wall(state);
 
     int validation_rc = PTO_RUNTIME_ERR_INTERNAL;
+    bool bindings_released = state->bindings_released;
     try {
         if (attach_rc == 0) {
             {
@@ -1374,6 +1417,10 @@ static int finalize_native_run(DeviceContextHandle ctx, RuntimeHandle runtime, b
                 // after output delivery or its refusal has ended that reader.
                 const int release_rc =
                     state->runtime != nullptr ? release_run_bindings_impl(state->runtime.get(), &state->host_api) : 0;
+                if (release_rc == 0) {
+                    state->bindings_released = true;
+                    bindings_released = true;
+                }
                 if (validation_rc == 0) validation_rc = release_rc;
             }
             if (launched && execution_rc == 0 && !state->execution_retired) emit_device_phase_markers(state->runner);
@@ -1393,12 +1440,23 @@ static int finalize_native_run(DeviceContextHandle ctx, RuntimeHandle runtime, b
         state->runner_claimed = false;
     }
     if (state->retired_host_staging != nullptr) state->runner->free_tensor(state->retired_host_staging);
+    const bool last_use_proved = launched && state->physical_complete && bindings_released;
     state->runner->release_run_result(state->descriptor.run_epoch);
+    static_assert(sizeof(SimNativeRunContext) >= kNativeRunLastUseProvedBytes + sizeof(NativeRunVerdictReceipt));
+    auto terminal = snapshot_run_state(*state);
+    terminal.stream_settled = true;
+    if (terminal.verdict_code == 0 && validation_rc != 0) {
+        terminal.verdict_code = validation_rc;
+        terminal.verdict_origin = SIMPLER_RUN_VERDICT_DIAGNOSTICS;
+    }
+    void *storage = state;
     destroy_native_run_context(state);
+    std::memset(storage, 0, kNativeRunLastUseProvedBytes);
+    if (last_use_proved) publish_proved_last_use(storage, run_epoch, &terminal);
     emit_native_run_host_wall(trace_inv, trace_hid, trace_start_ns);
-    if (validation_rc != 0) return validation_rc;
-    if (no_submission && !launched) publish_released_preparation(state, run_epoch);
-    return launched ? execution_rc : 0;
+    if (validation_rc == 0 && !last_use_proved && no_submission && !launched)
+        publish_released_preparation(state, run_epoch);
+    return launched ? terminal.verdict_code : validation_rc;
 } catch (...) {
     return PTO_RUNTIME_ERR_INTERNAL;
 }
@@ -1410,6 +1468,23 @@ int simpler_finalize_run_with_delivery(DeviceContextHandle ctx, RuntimeHandle ru
 
 int simpler_finalize_run(DeviceContextHandle ctx, RuntimeHandle runtime) {
     return simpler_finalize_run_with_delivery(ctx, runtime, 1);
+}
+
+int simpler_retry_finalize_run(DeviceContextHandle ctx, RuntimeHandle runtime, int64_t deadline_ns) {
+    const auto expired = [&] {
+        const auto now = std::chrono::steady_clock::now().time_since_epoch();
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(now).count() >= deadline_ns;
+    };
+    auto *state = begin_run_operation(ctx, runtime, "simpler_retry_finalize_run");
+    if (state == nullptr) return PTO_RUNTIME_ERR_INVALID_STATE;
+    if (expired()) return SIMPLER_NATIVE_RUN_WAIT_INCOMPLETE;
+    if (state->active_execution && !state->physical_complete) {
+        int complete = 0;
+        const int rc = simpler_progress_run_observation(ctx, runtime, &complete);
+        if (rc != 0) return rc;
+        if (complete == 0 || expired()) return SIMPLER_NATIVE_RUN_WAIT_INCOMPLETE;
+    }
+    return finalize_native_run(ctx, runtime, false);
 }
 
 int simpler_run(
