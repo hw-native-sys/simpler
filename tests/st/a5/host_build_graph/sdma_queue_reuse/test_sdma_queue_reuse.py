@@ -6,7 +6,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""Two AIV lanes share each default SDK queue through 66+2 retained submissions."""
+"""Two AIV lanes share each HBG cluster queue through 66+2 retained submissions."""
 
 import json
 import warnings
@@ -186,7 +186,7 @@ class QueueReuseRunner:
             for name, value in (("source", source[rank]), ("destination", received)):
                 self.worker.copy_from(self.staging[rank][name], domain[rank].buffers[name])
                 torch.testing.assert_close(read(self.staging[rank][name], value), value, rtol=0, atol=0)
-            assert len(queues) == lanes // 2, "default queues must pair the two AIV lanes of every cluster"
+            assert len(queues) == lanes // 2, "each HBG cluster queue must pair its two AIV lanes"
             if self.last[rank] is not None:
                 assert queues.keys() == self.last[rank].keys(), "retained queue record addresses changed"
             current = {}

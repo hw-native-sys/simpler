@@ -53,6 +53,7 @@ struct Scratch {};
 alignas(128) uint8_t records[4096]{};
 alignas(128) uint8_t wait_scratch[128]{};
 int submissions = 0;
+int session_builds = 0;
 uint32_t queues = 2;
 bool post_failed = false;
 bool empty = false;
@@ -97,9 +98,11 @@ pto::comm::AsyncEvent post() {
 // Only the SDK's session creation and physical submission are replaced. The
 // runtime adapter and the SDK event/record interpretation remain real.
 namespace pto::comm {
-bool BuildAsyncSession(sdk_boundary::Scratch &, uint8_t *, AsyncSession &session, uint32_t) {
+bool BuildAsyncSession(sdk_boundary::Scratch &, uint8_t *workspace, AsyncSession &session, uint32_t) {
+    ++sdk_boundary::session_builds;
     session.engine = DmaEngine::SDMA;
     session.valid = true;
+    session.contextGm = workspace;
     session.cfg.sdma.queueNum = 2;
     session.rt.sdma.postDoneBase = sdk_boundary::missing_records ? nullptr : sdk_boundary::records;
     completion_records = sdk_boundary::records;
@@ -125,6 +128,14 @@ AsyncEvent TPUT_ASYNC(sdk_boundary::Tensor &dst, sdk_boundary::Tensor &src, Asyn
 
 #include "backend/sdma/sdma_completion_kernel.h"
 
+struct CountingWriter : simpler::comm::async::SlabCompletionWriter<AsyncCtx> {
+    uint32_t reservation_calls = 0;
+    bool reserve(uint32_t limit, simpler::comm::async::CompletionReservation &reservation) {
+        ++reservation_calls;
+        return SlabCompletionWriter::reserve(limit, reservation);
+    }
+};
+
 int main(int argc, char **argv) {
     assert(argc == 3);
     const std::string scenario = argv[1];
@@ -135,6 +146,46 @@ int main(int argc, char **argv) {
     context.completion_error_code = &slab.error_code;
     context.completion_entries = slab.entries;
     context.completion_capacity = MAX_COMPLETIONS_PER_TASK;
+    if (scenario.starts_with("caller_session_")) {
+        namespace async = simpler::comm::async;
+        auto request = async::sdma::tget(
+            sdk_boundary::Tensor{}, sdk_boundary::Tensor{}, sdk_boundary::Scratch{}, sdk_boundary::workspace
+        );
+        if (std::atoi(argv[2]) != 0) request.operation = async::sdma::Operation::TPUT;
+        pto::comm::AsyncSession session{};
+        assert(pto::comm::BuildAsyncSession(request.scratch, request.workspace, session, 0));
+        const bool valid = scenario == "caller_session_ok";
+        const bool empty = scenario == "caller_session_empty";
+        const bool prior_error = scenario == "caller_session_prior_error";
+        if (scenario == "caller_session_invalid") session.valid = false;
+        if (scenario == "caller_session_wrong_engine") session.engine = pto::comm::DmaEngine::URMA;
+        if (scenario == "caller_session_no_queues") session.cfg.sdma.queueNum = 0;
+        if (scenario == "caller_session_null_workspace" || prior_error) request.workspace = nullptr;
+        if (scenario == "caller_session_null_workspace") session.contextGm = nullptr;
+        alignas(128) uint8_t other_workspace[128]{};
+        if (scenario == "caller_session_wrong_workspace" || scenario == "caller_session_empty_wrong_workspace") {
+            request.workspace = other_workspace;
+        }
+        sdk_boundary::empty_tensor = empty || scenario == "caller_session_empty_wrong_workspace";
+        if (prior_error) slab.error_code = SIMPLER_ERROR_ASYNC_WAIT_OVERFLOW;
+        CountingWriter writer{{context}};
+        const auto result = async::submit_request(writer, request, session);
+        assert(sdk_boundary::session_builds == 1);
+        const auto expected_state = empty ? async::SubmitState::COMPLETED_SYNCHRONOUSLY :
+                                    valid ? async::SubmitState::ACCEPTED :
+                                            async::SubmitState::REJECTED;
+        assert(result.state == expected_state);
+        const auto error = prior_error ? SIMPLER_ERROR_ASYNC_WAIT_OVERFLOW : SIMPLER_ERROR_ASYNC_COMPLETION_INVALID;
+        assert(
+            result.error_code == (valid || empty ? SIMPLER_ERROR_NONE : error) && slab.error_code == result.error_code
+        );
+        assert(writer.reservation_calls == (valid ? 1u : 0u) && sdk_boundary::submissions == (valid ? 1 : 0));
+        assert(slab.count == (valid ? 2u : 0u) && result.registered_count == slab.count);
+        for (uint32_t i = 0; i < slab.count; ++i) {
+            assert(slab.entries[i].addr != 0 && slab.entries[i].backend_cookie == 7);
+        }
+        return 0;
+    }
     if (scenario == "pending_then_full" || scenario == "pending_then_rejected" ||
         scenario == "pending_then_failed_records") {
         auto request = SdmaTget(sdk_boundary::Tensor{}, sdk_boundary::Tensor{}, sdk_boundary::Scratch{}, nullptr);

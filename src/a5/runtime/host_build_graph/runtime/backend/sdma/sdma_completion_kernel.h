@@ -37,6 +37,8 @@ inline constexpr uint32_t SDMA_SCRATCH_ALIGNMENT = pto::comm::sdma::UB_ALIGN_SIZ
 
 namespace pto2::detail {
 
+inline __aicore__ uint32_t sdma_cluster_channel_group() { return static_cast<uint32_t>(get_block_idx()); }
+
 namespace {
 
 class SdmaSubmissionScope {
@@ -46,7 +48,7 @@ public:
     SdmaSubmissionScope &operator=(const SdmaSubmissionScope &) = delete;
 
     inline __aicore__ bool acquire(AsyncCtx &ctx) {
-        guard_ = resident::sdma_submission_guard(ctx.resident, static_cast<uint32_t>(get_block_idx()));
+        guard_ = resident::sdma_submission_guard(ctx.resident, sdma_cluster_channel_group());
         if (guard_ == nullptr) return false;
         const uint64_t start = get_sys_cnt();
         constexpr uint64_t timeout = UINT64_C(5) * PLATFORM_PROF_SYS_CNT_FREQ;
@@ -145,9 +147,10 @@ send_request_entry(AsyncCtx &ctx, SdmaRequestDescriptor<DstTensor, SrcTensor, Sc
         return false;
     }
     if (source_bytes == 0) return true;
+    simpler::comm::async::HbgCompletionWriter<AsyncCtx> writer{ctx};
+    if (writer.error_code() != SIMPLER_ERROR_NONE) return false;
     pto2::detail::SdmaSubmissionScope submission;
     if (!submission.acquire(ctx)) return false;
-    simpler::comm::async::HbgCompletionWriter<AsyncCtx> writer{ctx};
     // A5 SDMA TPUT copies through the MTE fallback and returns no record, so it
     // must not be held back by resident-group condition capacity.
     const auto request =
@@ -157,8 +160,17 @@ send_request_entry(AsyncCtx &ctx, SdmaRequestDescriptor<DstTensor, SrcTensor, Sc
                 simpler::comm::async::sdma::TputCompletion::SYNCHRONOUS
             ) :
             simpler::comm::async::sdma::tget(desc.dst, desc.src, desc.scratch, desc.workspace, desc.sync_id);
-    const auto result = simpler::comm::async::submit_request(writer, request);
-    const bool registered = !result.failed();
+    pto::comm::AsyncSession session;
+    const bool session_ok = pto::comm::BuildAsyncSession(
+        desc.scratch, desc.workspace, session, desc.sync_id, {pto::comm::sdma::kDefaultSdmaBlockBytes, 0, 1},
+        pto2::detail::sdma_cluster_channel_group()
+    );
+    bool registered = false;
+    if (session_ok) {
+        registered = !simpler::comm::async::submit_request(writer, request, session).failed();
+    } else {
+        pto2::detail::defer_error(ctx, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
+    }
     if (!submission.release(registered, desc.workspace)) {
         pto2::detail::defer_error(ctx, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
         return false;
