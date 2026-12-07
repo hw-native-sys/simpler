@@ -55,31 +55,33 @@ inline __aicore__ bool is_post_done_record(pto::comm::CompletionKind kind) {
     return kind == pto::comm::CompletionKind::SDMA_POST_DONE;
 }
 
-// Deferred SDMA submit: reserve completion capacity, post, then commit the
-// post-done records exported by PTO-ISA. A zero-element transfer does not post.
-// A synchronous TPUT copies inline and needs no completion record, so it posts
-// before reserving and only reserves if the SDK unexpectedly returns a handle.
-template <typename Writer, typename Dst, typename Src, typename Scratch>
-inline __aicore__ SubmitResult submit_request(
-    Writer &writer, Operation operation, Dst &dst, Src &src, Scratch &scratch, __gm__ uint8_t *workspace,
-    uint32_t sync_id, TputCompletion tput_completion = TputCompletion::ASYNC_POST
-) {
-    if (writer.error_code() != SIMPLER_ERROR_NONE) {
-        publish(writer);
-        return {SubmitState::REJECTED, writer.error_code(), 0, 0};
-    }
-    if (operation != Operation::TGET && operation != Operation::TPUT) {
-        fail(writer, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
-        publish(writer);
-        return {SubmitState::REJECTED, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID, 0, 0};
-    }
-    if (src.GetShape(static_cast<int>(pto::GlobalTensorDim::DIM_4)) == 0) {
-        publish(writer);
-        return {SubmitState::COMPLETED_SYNCHRONOUSLY, SIMPLER_ERROR_NONE, 0, 0};
-    }
+namespace detail {
 
-    pto::comm::AsyncSession session;
-    if (!pto::comm::BuildAsyncSession(scratch, workspace, session, sync_id) || session.cfg.sdma.queueNum == 0) {
+template <typename Writer, typename Src>
+inline __aicore__ bool
+needs_submission(Writer &writer, Operation operation, Src &src, bool workspace_matches, SubmitResult &result) {
+    const auto error = writer.error_code();
+    if (error != SIMPLER_ERROR_NONE) {
+        result = {SubmitState::REJECTED, error, 0, 0};
+    } else if ((operation != Operation::TGET && operation != Operation::TPUT) || !workspace_matches) {
+        fail(writer, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
+        result = {SubmitState::REJECTED, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID, 0, 0};
+    } else if (src.GetShape(static_cast<int>(pto::GlobalTensorDim::DIM_4)) == 0) {
+        result = {SubmitState::COMPLETED_SYNCHRONOUSLY, SIMPLER_ERROR_NONE, 0, 0};
+    } else {
+        return true;
+    }
+    publish(writer);
+    return false;
+}
+
+// A synchronous TPUT copies inline. It only needs completion space if the SDK returns a handle.
+template <typename Writer, typename Dst, typename Src>
+inline __aicore__ SubmitResult submit_with_session(
+    Writer &writer, Operation operation, Dst &dst, Src &src, pto::comm::AsyncSession &session,
+    TputCompletion tput_completion
+) {
+    if (!session.valid || session.engine != pto::comm::DmaEngine::SDMA || session.cfg.sdma.queueNum == 0) {
         fail(writer, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
         publish(writer);
         return {SubmitState::REJECTED, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID, 0, 0};
@@ -119,8 +121,34 @@ inline __aicore__ SubmitResult submit_request(
     );
 }
 
-// The seven-argument submit_request remains the implementation. This overload
-// is the request-typed entry.
+}  // namespace detail
+
+template <typename Writer, typename Dst, typename Src, typename Scratch>
+inline __aicore__ SubmitResult submit_request(
+    Writer &writer, Operation operation, Dst &dst, Src &src, Scratch &scratch, __gm__ uint8_t *workspace,
+    uint32_t sync_id, TputCompletion tput_completion = TputCompletion::ASYNC_POST
+) {
+    SubmitResult result;
+    if (!detail::needs_submission(writer, operation, src, true, result)) return result;
+    pto::comm::AsyncSession session;
+    if (!pto::comm::BuildAsyncSession(scratch, workspace, session, sync_id)) session.valid = false;
+    return detail::submit_with_session(writer, operation, dst, src, session, tput_completion);
+}
+
+// Building a session snapshots its queues' post IDs. Own those queues exclusively from construction
+// through completion registration, with this session as their only submitter. Build a fresh session
+// after releasing ownership or posting to the same queues through another session.
+template <typename Writer, typename Dst, typename Src, typename Scratch>
+inline __aicore__ SubmitResult
+submit_request(Writer &writer, Request<Dst, Src, Scratch> request, pto::comm::AsyncSession &session) {
+    SubmitResult result;
+    const bool workspace_matches = request.workspace != nullptr && session.contextGm == request.workspace;
+    if (!detail::needs_submission(writer, request.operation, request.src, workspace_matches, result)) return result;
+    return detail::submit_with_session(
+        writer, request.operation, request.dst, request.src, session, request.tput_completion
+    );
+}
+
 template <typename Writer, typename Dst, typename Src, typename Scratch>
 inline __aicore__ SubmitResult submit_request(Writer &writer, Request<Dst, Src, Scratch> request) {
     return submit_request(

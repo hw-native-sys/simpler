@@ -1,8 +1,8 @@
 # Shared SDMA queue wrap and retained-run reuse
 
-Real peer TGET validation on A5 HBG covers two/four ranks with diagnostics disabled/enabled. It uses existing Worker and CommDomain ownership and the default SDK queue configuration, without new Host APIs or fixed physical cores.
+Real peer TGET validation on A5 HBG covers two/four ranks with diagnostics disabled/enabled. It uses existing Worker and CommDomain ownership and one SDMA queue per physical cluster.
 
-A sync-start producer spans `rt_available_aiv_count()` AIV blocks. The two AIV lanes in each physical cluster share its default SDK queue. Each execution stays below the default capacity of 64 conditions.
+A sync-start producer spans `rt_available_aiv_count()` AIV blocks. HBG explicitly selects the cluster's channel group for both AIV lanes. Each execution stays below the default capacity of 64 conditions.
 
 1. Each AIV submits 33 transfers, producing 66 submissions per physical queue and crossing its 64 internal slots.
 2. The next run retains the same communication domain and submits once per AIV: two more consecutive post IDs per queue.

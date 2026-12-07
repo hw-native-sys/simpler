@@ -24,7 +24,9 @@ SDMA adapter 保持现有调用接口。提交前检查形状、字节数和明�
 
 A5 SDK 的 TPUT 使用同步 MTE 回退，搬运完成后合法返回 SDMA 类型的零 handle。adapter 依据实际操作类型接受该结果，将本次预留按零条条件结束，不查询完成记录、不发布 CHECK。`postFailed`、错误引擎和既有首错仍必须失败；不能将 TPUT 的零 handle 规则推广到 TGET，也不能把同步回退表述为异步 SDMA PUT。
 
-SDK 默认以物理 `get_block_idx()` 选择 channel group，同一 cluster 的两个 AIV 共享该值。resident 为每个实际 cluster 保存一个提交互斥字；现有布局按 64B DCache 行分隔，后续须按 128B L2 侧竞争单元隔离，所有 task 和 Graph 实例共享这组 run 内状态。取得互斥权后才构造 session，完成提交、SDK postId/SQ 状态持久化及条件登记后交权。不同 cluster 可以并行，同 cluster 的不同 workspace 保守串行提交。
+固定版 SDK 按物理 AIV 自动选组，组号为 `get_block_idx() * get_subblockdim() + get_subblockid()`。A5 HBG 显式用物理 cluster 编号 `get_block_idx()` 选择提交锁和 channel group，让同一 cluster 的两个 AIV 共享一条队列。resident 为每个实际 cluster 保存一个提交互斥字。现有布局按 64B DCache 行分隔，后续须按 128B L2 侧竞争单元隔离，所有 task 和 Graph 实例共享这组 run 内状态。
+
+构造 SDMA session 时，SDK 会从工作区读取该队列已提交的 post ID。调用方先取得队列独占权，再构造 session，仅用这个 session 提交，完成提交、SDK postId/SQ 状态持久化和条件登记后交权。再次取得所有权，或通过另一个 session 向同一队列提交后，须重建 session 以读取最新序号。不同 cluster 可以并行，同 cluster 的不同 workspace 保守串行提交。
 
 基础 adapter 使用 SDK 默认的单队列 session；一次非空 TGET 导出一条公共完成记录，同一物理执行可通过多次请求登记多条记录。直接改变共享 workspace 的队列分组不属于该提交互斥保证：多队列 session 必须按实际物理队列的重叠范围保护提交，并保持 workspace 的分组一致，不能仅沿用每 cluster 一个互斥字就宣称支持。
 
