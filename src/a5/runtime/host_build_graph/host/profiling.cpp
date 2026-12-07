@@ -229,7 +229,9 @@ bool export_profile(const ProfileOwner &owner) {
             header.event_committed > header.event_capacity)
             throw std::runtime_error("invalid percounter task event header");
         dropped_events += header.event_dropped;
-        for (const auto &event : read_records<PercounterTaskEvent>(owner, event_offset, header.event_committed)) {
+        const auto events = read_records<PercounterTaskEvent>(owner, event_offset, header.event_committed);
+        for (auto position = events.cbegin(); position != events.cend(); ++position) {
+            const auto &event = *position;
             if (event.kind == PercounterTaskEventKind::RangeEnterBegin ||
                 event.kind == PercounterTaskEventKind::GraphReadyObserved ||
                 event.kind == PercounterTaskEventKind::RangeEntered) {
@@ -259,6 +261,13 @@ bool export_profile(const ProfileOwner &owner) {
             emit_task_event(worker, event);
             if (event.kind == PercounterTaskEventKind::RowBegin && event.detail != 0) {
                 if (event.detail < event.cycles) throw std::runtime_error("invalid percounter ready timestamp");
+                // Rows without an explicit input event carry readiness in RowBegin.
+                const auto next = std::find_if(position + 1, events.cend(), [&](const auto &candidate) {
+                    return candidate.kind == PercounterTaskEventKind::RowBegin ||
+                           (candidate.kind == PercounterTaskEventKind::InputsReady && candidate.entry == event.entry);
+                });
+                if (next == events.cend() || next->kind != PercounterTaskEventKind::InputsReady)
+                    emit_task_event(worker, {event.detail, event.entry, 0, PercounterTaskEventKind::InputsReady, 0});
                 emit_task_event(worker, {event.detail, event.entry, 0, PercounterTaskEventKind::Ready, 0});
             }
         }

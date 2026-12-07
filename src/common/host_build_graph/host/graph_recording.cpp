@@ -214,8 +214,7 @@ bool compact_graph_heap(
     }
 
     uint64_t peak = 0;
-    std::vector<uint8_t> task_observe_cache;
-    if (!pack_graph_heap(buffers, fanins, ed_flags, peak, &task_observe_cache)) return false;
+    if (!pack_graph_heap(buffers, fanins, ed_flags, peak)) return false;
 
     visit_operands([&](simpler::hbg::TensorData &tensor, int32_t) {
         if (tensor.owner_task_id.space() == TaskId::Space::PARAM) return true;
@@ -241,9 +240,6 @@ bool compact_graph_heap(
         if (size > INT32_MAX) return false;
         sub_task_offsets[i] = single_output ? buffers[first].new_offset : 0;
         tasks[i].total_output_size = static_cast<int32_t>(size);
-    }
-    for (size_t i = 0; i < task_observe_cache.size(); ++i) {
-        if (task_observe_cache[i]) tasks[i].heap_flags |= GRAPH_SUBTASK_OBSERVE_CACHE;
     }
     recorded_graph.required_heap = CHIP_ALIGN_UP(peak, CHIP_ALIGN_SIZE);
     return true;
@@ -585,7 +581,8 @@ bool graph_pack_image(const GraphRecording &recording, Graph recorded_graph, std
         // Reset any previous body's verdict. Later consumers and the terminal
         // frontier pass add their placement tracking flags after this write.
         task.ed_flags = ed_candidate ? ED_FLAG_CANDIDATE : 0;
-        task.heap_flags = 0;
+        task.reserved = 0;
+        task.may_defer = source.may_defer;
         task.logical_block_num = source.logical_block_num;
         task.total_required_subtasks = source.total_required_subtasks;
         task.tensor_count = source.tensor_count;

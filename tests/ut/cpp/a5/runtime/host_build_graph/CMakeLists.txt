@@ -14,8 +14,6 @@ macro(a5_hbg_case src)
     hbg_case(${src} ARCHS a5 ${ARGN})
 endmacro()
 
-set(A5_HBG_DIR ${SIMPLER_SRC}/a5/runtime/host_build_graph)
-
 a5_hbg_case(test_hbg_args_dump_service.cpp
     INCLUDES ${A5_HBG_DIR}/aicpu
     SOURCES
@@ -30,6 +28,7 @@ a5_hbg_case(test_hbg_ccu_completion.cpp NO_OBJS LINK a5_ut_support TIMEOUT 20
     SOURCES ${HBG_COMMON_SHARED_DIR}/runtime.cpp)
 
 a5_hbg_case(test_hbg_calendar_execution.cpp NO_OBJS TIMEOUT 20
+    SOURCES ${A5_HBG_CALENDAR_SOURCES}
     INCLUDES ${A5_HBG_DIR} ${A5_HBG_DIR}/aicore ${SIMPLER_SRC}/a5/platform/sim/aicore
     DEFINES __CPU_SIM)
 
@@ -39,7 +38,7 @@ a5_hbg_case(test_hbg_calendar_scalar_memory.cpp NO_OBJS TIMEOUT 20
     DEFINES __CPU_SIM)
 
 a5_hbg_case(test_hbg_calendar_phases.cpp NO_OBJS LINK a5_ut_support TIMEOUT 20
-    SOURCES ${SIMPLER_SRC}/common/host_build_graph/device/graph_execution.cpp
+    SOURCES ${A5_HBG_CALENDAR_SOURCES} ${SIMPLER_SRC}/common/host_build_graph/device/graph_execution.cpp
     INCLUDES ${A5_HBG_DIR})
 
 a5_hbg_case(test_hbg_scheduler_contracts.cpp

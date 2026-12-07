@@ -1183,6 +1183,7 @@ TEST_F(HbgBindLedgerTest, TaskImagePublicationMatchesTheDeviceArenaContract) {
         const auto *control = calendar_control(runtime);
         ASSERT_NE(control, nullptr);
         EXPECT_EQ(control->graph_invocation_count, entry == recording_orch_entry ? 1u : 0u);
+        EXPECT_EQ(control->async_completion_capacity, 0u);
 #endif
         ASSERT_EQ(publish_run_image_impl(&runtime, &api_), 0);
         if (!resident) {

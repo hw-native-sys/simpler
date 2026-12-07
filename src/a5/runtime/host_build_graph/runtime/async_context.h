@@ -14,6 +14,7 @@
 #include "intrinsic.h"
 #include "async_condition_writer.h"
 #include "host_build_graph/constants.h"
+#include "scheduler/lane_error.h"
 
 #ifndef __aicore__
 #define __aicore__
@@ -81,11 +82,20 @@ inline __aicore__ void defer_flush(AsyncCtx &ctx) {
 }  // namespace pto2::detail
 
 inline __aicore__ AsyncCtx get_async_ctx(__gm__ int64_t *args) {
-    // Mark before validation: failed or unfinished registration still needs sealing.
-    auto *invocation = simpler::percounter::percounter_current_context();
-    invocation->async_touched = 1;
     AsyncCtx ctx{};
     const GlobalContext global = load_global_context(args);
+    if (global.async_present == 0) {
+        if (global.async_image_address != 0) {
+            simpler::percounter::percounter_publish_lane_error(
+                reinterpret_cast<__gm__ simpler::percounter::PercounterControl *>(global.async_image_address),
+                SchedulerGraphResult::ASYNC_REGISTRATION_FAILED
+            );
+        }
+        return ctx;
+    }
+    // Failed or unfinished registration still needs sealing.
+    auto *invocation = simpler::percounter::percounter_current_context();
+    invocation->async_touched = 1;
     ctx.resident_enabled = global.async_present;
     if (ctx.resident_enabled != 0) {
         ctx.resident.image = reinterpret_cast<__gm__ uint8_t *>(global.async_image_address);

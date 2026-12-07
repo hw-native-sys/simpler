@@ -14,6 +14,7 @@ namespace {
 void depends(CoreTaskArgs &task, const TaskId &dependency) { task.set_dependencies(&dependency, 1); }
 TaskId wait(const ChipTaskArgs &args, uint32_t signal, TaskId dependency) {
     CoreTaskArgs task;
+    task.launch_spec.set_may_defer(true);
     task.add_no_dep(args.tensor(signal).ref());
     task.add_scalar(args.scalar<int64_t>(1), args.scalar<int64_t>(2), args.scalar<int64_t>(3));
     depends(task, dependency);

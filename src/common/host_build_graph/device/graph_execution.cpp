@@ -391,6 +391,7 @@ GraphMaterializeResult graph_execution_materialize_slice(
         execution.reset_task_state(i);
         slot.active_mask = source.active_mask;
         slot.task_attrs = TaskAttrs(source.task_attrs);
+        slot.may_defer = source.may_defer != 0;
         slot.ed_flags = source.ed_flags;
         // A hinted successor needs the last block placement of every kernel in this invocation.
         // Otherwise a terminal frontier has no internal consumer for its placement.

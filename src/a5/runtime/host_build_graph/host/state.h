@@ -22,6 +22,7 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
+#include <unistd.h>
 
 #include "common/host_api.h"
 #include "runtime_status/error_codes.h"
@@ -85,7 +86,6 @@ inline TemplateResult gather_graph_inputs(
     // Read on the first GRAPH task: a graph without one has no staging block.
     GraphImageView view{};
     std::map<uint32_t, uint32_t> template_by_image_offset;
-    std::unordered_map<uint64_t, uint64_t> shared_output_high_water;
     for (int64_t task_id = 0; task_id < total_tasks; ++task_id) {
         ChipTaskSlotState &slot = host_sm_handle.header->tasks.get_slot_state_by_task_id(task_id);
         if (slot.task_kind != TaskKind::GRAPH) continue;
@@ -130,18 +130,9 @@ inline TemplateResult gather_graph_inputs(
             found = template_by_image_offset.emplace(graph_image_offset, out->templates.size() - 1).first;
         }
         const HostGraphTemplate &tmpl = out->templates[found->second];
-        const auto &desc = slot.to_descriptor();
-        const uint64_t output_base = reinterpret_cast<uint64_t>(desc.packed_buffer_base);
-        const uint64_t output_end = reinterpret_cast<uint64_t>(desc.packed_buffer_end);
-        uint64_t shared_observe_bytes = 0;
-        if (output_end > output_base && tmpl.required_heap != 0) {
-            uint64_t &high_water = shared_output_high_water[output_base];
-            shared_observe_bytes = std::min(high_water, tmpl.required_heap);
-            high_water = std::max(high_water, tmpl.required_heap);
-        }
         TaskInput &input = (*inputs)[static_cast<size_t>(task_id)];
         input.graph_invocation = static_cast<int32_t>(out->invocations.size());
-        out->invocations.push_back(GraphInvocationInput{task_id, found->second, shared_observe_bytes});
+        out->invocations.push_back(GraphInvocationInput{task_id, found->second});
         out->layout.body_task_count += tmpl.tasks.size();
         out->body_blocks += tmpl.executable_blocks;
     }
@@ -214,11 +205,9 @@ inline int publish_calendar_state(
     Runtime *runtime, const HostApi *api, SharedMemoryHandle &host_sm_handle, int32_t total_tasks,
     const std::vector<SchedulerTaskMetadata> &task_metadata, const std::vector<int64_t> &inline_completed_task_ids,
     const std::map<int32_t, simpler::hbg::GraphCalendarHint> &calendar_hints,
-    const sm_layout::SegmentOffsets &device_segments, const void *uploaded_sm,
-    const std::vector<uint8_t> &task_observe_cache = {}
+    const sm_layout::SegmentOffsets &device_segments, const void *uploaded_sm, bool enable_peer_hints
 ) {
     if (total_tasks < 0) return PTO_RUNTIME_ERR_INTERNAL;
-    const bool enable_peer_hints = std::strcmp(get_platform(), "a5") == 0;
     const size_t task_count = static_cast<size_t>(total_tasks);
     std::vector<bool> inline_completed(task_count, false);
     for (int64_t id : inline_completed_task_ids)
@@ -261,7 +250,6 @@ inline int publish_calendar_state(
         ChipTaskSlotState &slot = host_sm_handle.header->tasks.get_slot_state_by_task_id(task_id);
         TaskInput &input = inputs[t];
         input.inline_completed = inline_completed[t];
-        input.observe_cache = t < task_observe_cache.size() && task_observe_cache[t] != 0;
         if (input.graph_invocation >= 0) {
             const HostGraphTemplate &tmpl =
                 graph.templates[graph.invocations[static_cast<size_t>(input.graph_invocation)].template_index];
@@ -271,6 +259,8 @@ inline int publish_calendar_state(
         } else if (!input.inline_completed) {
             input.sync_start = slot.task_attrs.requires_sync_start();
             input.has_predicate = slot.task_attrs.has_predicate();
+            input.may_defer = slot.may_defer;
+            input.barrier_resources_available = graph.invocations.empty();
             const uint8_t active_mask = task_metadata[t].active_mask.raw();
             const TaskPlacement placement = task_placement_from_active_mask(active_mask, &input.core_type_index);
             if (placement == TaskPlacement::UNSUPPORTED) {
@@ -282,7 +272,7 @@ inline int publish_calendar_state(
             input.block_num = slot.logical_block_num;
             input.is_mix = placement == TaskPlacement::MIX;
             input.subtask_count = __builtin_popcount(active_mask);
-            if (input.active_mask != 0)
+            if (input.may_defer && input.active_mask != 0)
                 defer_rows += uint64_t{static_cast<uint32_t>(input.block_num)} * input.subtask_count;
             mix_task_count += input.is_mix;
             block_total += static_cast<uint64_t>(input.block_num);
@@ -327,6 +317,9 @@ inline int publish_calendar_state(
         LOG_ERROR("A5 calendar: unsupported task graph or worker topology");
         return PTO_RUNTIME_ERR_INTERNAL;
     }
+    const bool simulated = std::strcmp(get_platform(), "a5sim") == 0;
+    for (auto &phase : phases)
+        phase.allow_cross_group_handoffs = !simulated;
     {
         auto cache = std::static_pointer_cast<CalendarCache>(
             api->acquire_callable_calendar_cache(runtime->get_active_callable_id(), make_calendar_cache)
@@ -354,7 +347,7 @@ inline int publish_calendar_state(
             CalendarKey key;
             if (phase.invocation < 0) {
                 if (!outer_signature_id) {
-                    auto signature = make_calendar_key(*runtime, inputs, task_metadata);
+                    auto signature = make_calendar_key(*runtime, inputs, task_metadata, enable_peer_hints);
                     const std::lock_guard<std::mutex> lock(cache->mutex);
                     auto &signatures = cache->outer_signatures;
                     outer_signature_id = signatures.try_emplace(std::move(signature), signatures.size()).first->second;
@@ -400,9 +393,6 @@ inline int publish_calendar_state(
                         }
                     );
                 }
-                // Calendar rows use the effective observation flags after both parameter
-                // binding and shared Graph output reuse have been accounted for.
-                append_graph_observation_key(key, phase.tasks);
             }
             auto &event = calendar_events[n];
             event.kind = static_cast<CalendarKeyKind>(key.front());
@@ -421,12 +411,24 @@ inline int publish_calendar_state(
                 }
             }
             auto initial = std::make_shared<CalendarPlan>();
-            if (!build_static_calendar(phase.tasks, cluster_count, {}, initial.get())) break;
+            const bool whole_calendar = range_inputs.size() == 1 && graph_plan.invocation_count == 0;
+            if (!build_static_calendar(
+                    phase.tasks, cluster_count, {}, initial.get(), {.stable_mix_blocks = whole_calendar}
+                ))
+                break;
+            if (whole_calendar) {
+                using namespace range_calendar_detail;
+                auto prepared = std::make_shared<PreparedOrdinaryCalendar>();
+                if (!prepare_ordinary_calendar(phase, *initial, cluster_count, *prepared, enable_peer_hints)) break;
+                initial->prepared = std::move(prepared);
+            }
             const auto sample = std::make_shared<CalendarTraining>();
             sample->cache = cache;
             sample->baseline = initial;
             sample->cluster_count = cluster_count;
-            sample->allow_fused_fanins = range_inputs.size() == 1 && graph_plan.invocation_count == 0;
+            sample->allow_fused_fanins = whole_calendar;
+            sample->allow_cross_group_handoffs = phase.allow_cross_group_handoffs;
+            sample->enable_peer_hints = enable_peer_hints;
             sample->key = std::move(key);
             sample->copy_tasks(phase.tasks);
             cache->training.insert_or_assign(sample->key, initial);
@@ -516,8 +518,7 @@ inline int publish_calendar_state(
     }
 
     if (task_count != 0 && uploaded_sm == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
-    const auto address_space = std::strcmp(get_platform(), "a5sim") == 0 ? SchedulerCallableAddressSpace::HOST :
-                                                                           SchedulerCallableAddressSpace::DEVICE;
+    const auto address_space = simulated ? SchedulerCallableAddressSpace::HOST : SchedulerCallableAddressSpace::DEVICE;
     const uint64_t host_image = reinterpret_cast<uint64_t>(uploaded_sm);
     const uint64_t device_image = reinterpret_cast<uint64_t>(runtime->get_gm_sm_ptr());
     const auto image_address = [&](const void *address, uint64_t bytes, uint64_t &device_address) {
@@ -611,9 +612,10 @@ inline int publish_calendar_state(
             );
         }
         LOG_TIMING(
-            "A5 calendar: peer_single=%u peer_dual=%u peer_spmd_edges=%u peer_spmd_wait_rows=%u",
+            "A5 calendar: peer_single=%u peer_dual=%u peer_spmd_edges=%u peer_spmd_wait_rows=%u completion_barriers=%u "
+            "has_deferred_tasks=%u",
             calendar.peer_single_waits, calendar.peer_double_waits, calendar.peer_spmd_edges,
-            calendar.peer_spmd_wait_rows
+            calendar.peer_spmd_wait_rows, calendar.barrier_count, calendar_header.has_deferred_tasks
         );
         std::array<size_t, CALENDAR_FUSED_FANIN_MAX_PRODUCERS + 1> fusion_counts{};
         for (const auto &group : calendar.fused_fanins)

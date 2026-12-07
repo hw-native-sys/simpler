@@ -239,9 +239,7 @@ def test_graph_calendar_rejects_structure_change_for_equal_config(calendar_worke
     assert _expect_events(drain_host_log(capfd), "graph_bucket", "HIT") == (four,)
 
 
-def test_graph_calendar_reuses_bucket_only_for_equal_heap_observations(
-    calendar_worker, st_platform, capfd, drain_host_log
-):
+def test_graph_calendar_reuses_bucket_across_heap_offsets(calendar_worker, st_platform, capfd, drain_host_log):
     worker, (out_a, out_b, _) = calendar_worker
     handle = worker.register(_build_callable(st_platform, entry="aicpu_orchestration_entry_heap_layout"))
     args = (worker, handle, (out_a, out_b), _Invocation(mark=1))
@@ -250,16 +248,12 @@ def test_graph_calendar_reuses_bucket_only_for_equal_heap_observations(
     miss, original = _expect_events(drain_host_log(capfd), "graph_bucket", "MISS", "STORE")
     assert miss == original
 
-    # Swapping which scratch buffer is largest flips the observation flags
-    # with the same Callable, Config and bucket.
+    # Swapping which scratch buffer is largest changes the offsets.
     _run(*args, tensor_elements=512)
-    miss, swapped = _expect_events(drain_host_log(capfd), "graph_bucket", "MISS", "STORE")
-    assert miss == swapped != original
+    assert _expect_events(drain_host_log(capfd), "graph_bucket", "HIT") == (original,)
 
     _run(*args, tensor_elements=448)
-    assert _expect_events(drain_host_log(capfd), "graph_bucket", "HIT") == (swapped,)
-    # The larger scratch buffer changes size and shifts the other buffer,
-    # while the same task still reuses the prerequisite's heap offset.
+    assert _expect_events(drain_host_log(capfd), "graph_bucket", "HIT") == (original,)
     _run(*args, tensor_elements=320)
     assert _expect_events(drain_host_log(capfd), "graph_bucket", "HIT") == (original,)
 

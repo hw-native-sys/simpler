@@ -251,7 +251,7 @@ TEST_F(HbgGraphRecordingBoundsTest, ABoundaryOfNoTensorsRecordsAndPublishes) {
     EXPECT_EQ(recorded_graph->task_count, 1u);
 }
 
-TEST_F(HbgGraphRecordingBoundsTest, PublishesTheHeapObservationFlagsInTheGraph) {
+TEST_F(HbgGraphRecordingBoundsTest, PublishesReusedHeapOffsetsInTheGraph) {
     orch.begin_scope();
     GraphTaskArgs boundary;
     const auto graph = orch.graph_begin(0x20E50A12, boundary);
@@ -276,6 +276,7 @@ TEST_F(HbgGraphRecordingBoundsTest, PublishesTheHeapObservationFlagsInTheGraph) 
     CoreTaskArgs last_args;
     last_args.add_input(middle.get_ref(0));
     last_args.add_output(output);
+    last_args.add_output(output);
     ASSERT_TRUE(orch.submit_task(kernel, last_args).task_id().is_valid());
     ASSERT_TRUE(orch.graph_end());
 
@@ -284,10 +285,9 @@ TEST_F(HbgGraphRecordingBoundsTest, PublishesTheHeapObservationFlagsInTheGraph) 
     const auto *base = graph_staging.data() + images.front().object_offset + sizeof(GraphImageHeader);
     const auto &recorded_graph = *reinterpret_cast<const Graph *>(base);
     ASSERT_EQ(recorded_graph.task_count, 3U);
-    const auto *tasks = reinterpret_cast<const GraphSubTask *>(base + recorded_graph.off_sub_tasks);
-    EXPECT_EQ(tasks[0].heap_flags, 0U);
-    EXPECT_EQ(tasks[1].heap_flags, 0U);
-    EXPECT_EQ(tasks[2].heap_flags, GRAPH_SUBTASK_OBSERVE_CACHE);
+    const auto *offsets = reinterpret_cast<const uint64_t *>(base + recorded_graph.off_sub_task_offsets);
+    EXPECT_EQ(offsets[0], offsets[2]);
+    EXPECT_NE(offsets[0], offsets[1]);
 }
 
 // A manual-scope producer has no tensor-map output edge. The Graph shell must

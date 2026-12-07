@@ -55,9 +55,17 @@ set(A2A3_RUNTIME_DIR ${SIMPLER_SRC}/a2a3/runtime/tensormap_and_ringbuffer/runtim
 set(TMR_SHARED_HOST_DIR ${SIMPLER_SRC}/common/tensormap_and_ringbuffer/host)
 set(A5_RUNTIME_DIR ${SIMPLER_SRC}/a5/runtime/tensormap_and_ringbuffer/runtime)
 set(HBG_RUNTIME_DIR ${SIMPLER_SRC}/a2a3/runtime/host_build_graph/runtime)
-set(A5_HBG_RUNTIME_DIR ${SIMPLER_SRC}/a5/runtime/host_build_graph/runtime)
+set(A5_HBG_DIR ${SIMPLER_SRC}/a5/runtime/host_build_graph)
+set(A5_HBG_RUNTIME_DIR ${A5_HBG_DIR}/runtime)
 set(HBG_COMMON_SHARED_DIR ${SIMPLER_SRC}/common/host_build_graph/shared)
 set(HBG_HOST_DIR ${SIMPLER_SRC}/common/host_build_graph/host)
+set(A5_HBG_CALENDAR_SOURCES
+    ${A5_HBG_DIR}/host/calendar_barriers.cpp
+    ${A5_HBG_DIR}/host/calendar_bind.cpp
+    ${A5_HBG_DIR}/host/calendar_image.cpp
+    ${A5_HBG_DIR}/host/calendar_peer.cpp
+    ${A5_HBG_DIR}/host/calendar_protocol_score.cpp
+    ${A5_HBG_DIR}/host/calendar_template.cpp)
 # The hbg source lists are globs of the directories src/common/host_build_graph
 # partitions by which runtime target compiles them: shared/ is built by both the
 # host and the device target, host/ only by the host one. Linking a file a given

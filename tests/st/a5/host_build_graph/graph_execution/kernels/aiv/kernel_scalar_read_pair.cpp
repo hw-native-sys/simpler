@@ -12,8 +12,8 @@
  * Scalar-read probe kernel for cross-Graph shared-heap D-cache coherence.
  *
  * Reads src0[0] and src1[0] through the AIV scalar data cache (ordinary GM
- * scalar loads) and writes src0[0] + 100.0f * src1[0] to the output tile via
- * vector MTE3 store.
+ * scalar loads) after invalidating the two input lines, then writes
+ * src0[0] + 100.0f * src1[0] to the output tile via vector MTE3 store.
  */
 
 #include <cstdint>
@@ -36,14 +36,17 @@ extern "C" __aicore__ __attribute__((always_inline)) void kernel_entry(__gm__ in
     __gm__ Tensor *src1_tensor = reinterpret_cast<__gm__ Tensor *>(args[1]);
     __gm__ Tensor *out_tensor = reinterpret_cast<__gm__ Tensor *>(args[2]);
 
-    __gm__ const float *src0 =
-        reinterpret_cast<__gm__ const float *>(src0_tensor->buffer.addr) + src0_tensor->start_offset;
-    __gm__ const float *src1 =
-        reinterpret_cast<__gm__ const float *>(src1_tensor->buffer.addr) + src1_tensor->start_offset;
+    __gm__ float *src0 = reinterpret_cast<__gm__ float *>(src0_tensor->buffer.addr) + src0_tensor->start_offset;
+    __gm__ float *src1 = reinterpret_cast<__gm__ float *>(src1_tensor->buffer.addr) + src1_tensor->start_offset;
     __gm__ float *out = reinterpret_cast<__gm__ float *>(out_tensor->buffer.addr) + out_tensor->start_offset;
 
-    const float v0 = src0[0];
-    const float v1 = src1[0];
+#if defined(__CCE_AICORE__)
+    dcci(src0, SINGLE_CACHE_LINE);
+    dcci(src1, SINGLE_CACHE_LINE);
+    dsb(DSB_DDR);
+#endif
+    const float v0 = *reinterpret_cast<volatile const __gm__ float *>(src0);
+    const float v1 = *reinterpret_cast<volatile const __gm__ float *>(src1);
     const float combined = v0 + 100.0f * v1;
 
     constexpr int kTRows = 128;

@@ -177,7 +177,10 @@ its logical completion remains pending. The trace names the producer on
 the polling core's first poll, signal observation, and deferred DONE
 issue. At L2, DAG arrows from `deps.json` reach every visible consumer
 execution. The **Read row and wait for inputs** slice shows the recorded
-dependency sources from the same logical graph.
+dependency sources from the same logical graph. Rows that enter without a
+local rendezvous or an input wait still record row entry. Checking an
+already-settled deferred condition after a completion barrier does not create
+an input wait slice.
 
 Chip Swimlane covers actual execution, including Graph instances that do not
 contribute any online PGO samples. Online PGO uses its separate start, end,

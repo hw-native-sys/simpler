@@ -21,6 +21,7 @@ struct Config : simpler::hbg::ConfigBase {
 };
 TaskId wait(const View &signal, const TaskId *dependency) {
     CoreTaskArgs args;
+    args.launch_spec.set_may_defer(true);
     args.add_no_dep(signal);
     if (dependency != nullptr) args.set_dependencies(dependency, 1);
     return rt_submit_aiv_task(2, args).task_id();

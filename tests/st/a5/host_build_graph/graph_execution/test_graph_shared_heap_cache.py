@@ -7,7 +7,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""Serial Graph invocations sharing packed output storage observe fresh scalar reads."""
+"""Cached scalar reads observe the writes to reused packed Graph storage."""
 
 import pytest
 import torch
@@ -50,10 +50,10 @@ class TestGraphSharedHeapCache(SceneTestCase):
         )
 
     def compute_golden(self, args, params):
-        # Invocation 1: buf0 = 2.0 + 5.0 = 7.0 -> 7.0 + 100.0 * 7.0 = 707.0
+        # Invocation 1 observes 7.0 at offset 0 in both inputs.
         args.out0[:] = 707.0
         # Invocation 2: large_buf (reordered to offset 0) = 2.0 + 20.0 = 22.0,
-        # small_buf = 2.0 + 1.0 = 3.0 -> 22.0 + 100.0 * 3.0 = 322.0
+        # small_buf = 2.0 + 1.0 = 3.0.
         args.out1[:] = 322.0
 
 

@@ -131,10 +131,13 @@ through teardown until all discovered cores acknowledge their fresh COND nonces.
 
 One SoC SRAM word holds a 24-bit completion count and up to eight sticky defer
 bits. Tasks can share the count when the Host can prove their completions advance
-in order. Each executable task has its own defer bit within the slot.
+in order. A task that may defer uses its own sticky defer bit within
+the slot. The Host reserves a GM completion record for each block and role of
+a task that may defer.
 
 1. After the output barrier, an execution with no registered signal issues a
-   DONE ADD in SoC SRAM. The scheduler can take this path after observing
+   DONE ADD in SoC SRAM. A barrier-only row publishes completion through its
+   hardware barrier. The scheduler can take the DONE ADD path after observing
    that a single monotonic counter wait is already satisfied. A pending
    deferred execution publishes one record in GM and sets its task's defer bit
    in SoC SRAM.
@@ -151,14 +154,16 @@ in order. Each executable task has its own defer bit within the slot.
 The scheduler waits for dependency completion and orders kernel entry after
 observing DONE. A MIX leader can use the barrier before its SSBUF release to
 order its own entry. Its followers order their own release observations at
-entry. For unpredicated rows, the scheduler validates the callable and resolves
-the optional timing slot from the dispatch metadata during binding, before
-waiting for task inputs.
-A kernel that may read cached data written asynchronously must
-invalidate every affected cache line that it may read and wait for that
-maintenance to finish before its first such read. A kernel that knows the input
-range can use `DCCI SINGLE_CACHE_LINE` for those lines, followed by a `DSB`.
-This applies to synchronous consumers and to inputs that reuse a GM address.
+entry. A5sim orders handoffs between different core groups using its software
+barriers, DONE waits, and local MIX joins. For unpredicated rows, the scheduler
+validates the callable and resolves the optional timing slot from the dispatch
+metadata during binding, before waiting for task inputs.
+Each kernel is responsible for the cache lines it reads through cached scalar
+loads. Before reading data written by another execution agent, the kernel must
+invalidate the affected lines and wait for that maintenance to finish. This
+includes data at a reused GM address. A kernel that knows the input range can
+use `DCCI SINGLE_CACHE_LINE` for those lines, followed by a `DSB`. The scheduler
+maintains the cache for its own control data reads.
 
 Each lane's invocation context contains an SSBUF marker for access to its
 registration scratch. The kernel sets the marker before validating the deferred
@@ -216,19 +221,18 @@ and execution shapes. Sampled rows record kernel start, output barrier
 completion, defer registration and defer settlement. These samples distinguish
 physical lane occupancy from logical completion.
 
-The Host scores the sampled placement and three bounded candidate calendars.
-It considers block submission order, longer-output blocks with wait-aware
-priority, and a variant that can fill an idle interval with ready work from the
-same resource class. The backfill must preserve the selected task's estimated
-start and placements. The planner commits both groups before considering
-overlapping resource classes. The evaluator replays each placement's lane and
-wait events, including the follower's periodic DONE probe, fused producer
-counts, completion and lane retirement. The evaluator predicts completion
-from the latest ready block in a cooperative cohort and uses the measured
-remaining duration from its latest kernel entry. The worker caches the calendar
-with the smallest estimated end time in memory. The cache retains the placement
-tables and, for a single ordinary phase, peer selections for each hint mode.
-Each bind still resolves addresses and counters for the current invocation.
+The Host scores the sampled placement and up to nine candidate calendars. The
+candidates cover submission order, wait-aware priority, backfill, and vector
+placement variants. Backfill can fill an idle interval with ready work of the
+same resource class while preserving the selected task's estimated start and
+placements. The evaluator replays lane and wait events, including periodic
+DONE probes, fused producer counts, completion and lane retirement. It uses
+the latest ready block and the measured duration from the latest kernel entry
+of each cooperative cohort. The worker caches the placement with the smallest
+estimated end time. For an ordinary single-phase submission it also keeps the
+emitted execution rows, wait plan, and peer notification topology. The cache
+key includes the task timing slots and peer notification mode. Each bind
+resolves addresses and counters for the current invocation.
 
 A repeated Graph in the same submission samples its last matching invocation.
 

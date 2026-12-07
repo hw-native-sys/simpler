@@ -189,7 +189,8 @@ def _validate_task_event(row):
                 raise ValueError("invalid calendar deferred producer")
     if row["kind"] in ("completion_issue", "deferred_completion_issue"):
         contribution = row.get("contribution")
-        if type(contribution) is not int or contribution != 1:
+        allowed = (0, 1) if row["kind"] == "completion_issue" else (1,)
+        if type(contribution) is not int or contribution not in allowed:
             raise ValueError("invalid calendar completion contribution")
 
 
@@ -209,6 +210,7 @@ def decode_capture(section, to_us):
                 **({"kernel_start_us": to_us(row["kernel_start_cycles"])} if row["kind"] == "kernel_end" else {}),
             }
             for row in section["records"]
+            if row["kind"] != "completion_issue" or row["contribution"] != 0
         ],
     }
 

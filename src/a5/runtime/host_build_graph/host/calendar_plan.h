@@ -17,9 +17,10 @@
 #include <cstdint>
 #include <iterator>
 #include <map>
-#include <memory>
+#include <optional>
 #include <queue>
 #include <set>
+#include <memory>
 #include <utility>
 #include <vector>
 
@@ -30,7 +31,7 @@
 namespace simpler::percounter {
 
 namespace range_calendar_detail {
-struct CalendarPeerPlan;
+struct PreparedOrdinaryCalendar;
 }
 
 struct CalendarRowCost {
@@ -47,9 +48,19 @@ struct CalendarPlan {
     // Stable sample indices are grouped by task, block and logical role.
     std::vector<uint32_t> logical_row_by_packed;
     range_calendar_detail::CalendarWaitPlan waits;
-    // Shared between binds. Each hint mode caches its own address-independent plan.
-    mutable std::array<std::shared_ptr<const range_calendar_detail::CalendarPeerPlan>, 2> peer_plans;
+    std::shared_ptr<const range_calendar_detail::PreparedOrdinaryCalendar> prepared;
 };
+
+inline CalendarBarrierKind calendar_barrier_kind(const TaskInput &task, uint32_t clusters) {
+    if (!task.barrier_resources_available || task.has_predicate) return CalendarBarrierKind::None;
+    if (task.is_mix)
+        return task.active_mask == 7 && task.block_num == static_cast<int32_t>(clusters) ? CalendarBarrierKind::Mix :
+                                                                                           CalendarBarrierKind::None;
+    if (task.active_mask == 1 && task.block_num == static_cast<int32_t>(clusters)) return CalendarBarrierKind::Cube;
+    if (task.active_mask == 2 && task.block_num == static_cast<int32_t>(2 * clusters))
+        return CalendarBarrierKind::Vector;
+    return CalendarBarrierKind::None;
+}
 
 namespace calendar_detail {
 
@@ -383,15 +394,20 @@ inline bool validate_calendar_layout(
     return true;
 }
 
-struct Edge {
-    size_t successor;
-    uint64_t lag;
-};
-
 }  // namespace calendar_detail
 
 enum class CalendarBlockOrder { SUBMISSION, LONGEST_OUTPUT_FIRST };
 enum class CalendarPriority { LONGEST_ROW, WORK_AND_WAIT };
+
+struct CalendarPlacementOptions {
+    CalendarBlockOrder block_order{CalendarBlockOrder::SUBMISSION};
+    uint64_t priority_window_cycles{0};
+    CalendarPriority ranking{CalendarPriority::LONGEST_ROW};
+    bool fill_wait_gaps{false};
+    uint32_t independent_vector_batches{1};
+    uint64_t side_branch_window{0};
+    bool stable_mix_blocks{false};
+};
 
 struct CalendarPriorityCosts {
     uint64_t row_cycles{0};
@@ -437,8 +453,7 @@ inline bool calendar_placement_costs(
 
 inline bool build_static_calendar(
     const std::vector<TaskInput> &tasks, uint32_t cluster_count, const std::vector<CalendarRowCost> &costs,
-    CalendarPlan *out, CalendarBlockOrder order = CalendarBlockOrder::SUBMISSION, uint64_t priority_window_cycles = 0,
-    CalendarPriority ranking = CalendarPriority::LONGEST_ROW, bool fill_wait_gaps = false
+    CalendarPlan *out, const CalendarPlacementOptions &options = {}
 ) {
     using namespace calendar_detail;
     Shape shape;
@@ -466,7 +481,7 @@ inline bool build_static_calendar(
                 priority[id] = std::max(priority[id], priority[child]);
             const auto &s = shape.tasks[id];
             uint64_t duration = s.longest_output_latency;
-            if (ranking == CalendarPriority::WORK_AND_WAIT && s.role_count != 0) {
+            if (options.ranking == CalendarPriority::WORK_AND_WAIT && s.role_count != 0) {
                 const auto &task = tasks[id];
                 const uint32_t capacity = (s.role_mask == 2U || s.role_mask == 4U) ? 2U * cluster_count : cluster_count;
                 for (uint32_t role = 0; role < s.role_count; ++role) {
@@ -483,8 +498,35 @@ inline bool build_static_calendar(
         }
     }
 
+    std::vector<uint64_t> slack(tasks.size(), 0);
+    if (options.side_branch_window != 0 && !costs.empty()) {
+        // The dependency estimates and placement remain bounded even if each
+        // task uses the full window. Placement can change without adding device waits.
+        uint64_t serialized_cycles = 0;
+        for (const auto &cost : costs)
+            serialized_cycles += cost.output_latency();
+        if (options.side_branch_window > (UINT64_MAX - serialized_cycles) / tasks.size()) return false;
+
+        std::vector<uint64_t> finish(tasks.size(), 0);
+        for (uint32_t id = 0; id < tasks.size(); ++id) {
+            finish[id] += shape.tasks[id].longest_output_latency;
+            for (const auto next : successors[id])
+                finish[next] = std::max(finish[next], finish[id]);
+        }
+        for (uint32_t id = 0; id < tasks.size(); ++id) {
+            if (successors[id].size() != 1 || tasks[id].has_predicate || tasks[id].may_defer) continue;
+            const auto &child = tasks[successors[id].front()];
+            uint64_t latest_input = finish[id];
+            for (int32_t edge = 0; edge < child.fanin_count; ++edge)
+                latest_input = std::max(latest_input, finish[child.fanin_ids[edge]]);
+            const auto margin = latest_input - finish[id];
+            // Keep the extra delay bounded and leave at least half of the estimated slack untouched.
+            if (margin / 2 >= options.side_branch_window) slack[id] = options.side_branch_window;
+        }
+    }
+
     std::vector<std::vector<std::pair<uint64_t, uint32_t>>> block_order;
-    if (!costs.empty() && order == CalendarBlockOrder::LONGEST_OUTPUT_FIRST) {
+    if (!costs.empty() && options.block_order == CalendarBlockOrder::LONGEST_OUTPUT_FIRST) {
         block_order.resize(tasks.size());
         for (uint32_t id = 0; id < tasks.size(); ++id) {
             const auto &task = tasks[id];
@@ -510,8 +552,16 @@ inline bool build_static_calendar(
     std::map<std::pair<uint32_t, uint32_t>, ReadyTasks> ready;
     const auto add_ready = [&](uint32_t id) {
         const auto &task = tasks[id];
-        const uint32_t width = task.sync_start ? static_cast<uint32_t>(task.block_num) : 1;
-        ready[{shape.tasks[id].role_mask, width}].future.push({id, data_ready[id], priority[id]});
+        const auto kind = calendar_barrier_kind(task, cluster_count);
+        const auto blocks = static_cast<uint32_t>(task.block_num);
+        uint32_t width = task.sync_start || kind != CalendarBarrierKind::None ? blocks : 1U;
+        // Independent vector blocks retain their logical block numbers. The
+        // image builder derives whole-wave barriers from the resulting layout.
+        if (options.independent_vector_batches > 1 && kind == CalendarBarrierKind::Vector && !task.sync_start &&
+            !task.has_predicate && !task.may_defer && blocks % options.independent_vector_batches == 0) {
+            width = blocks / options.independent_vector_batches;
+        }
+        ready[{shape.tasks[id].role_mask, width}].future.push({id, data_ready[id] + slack[id], priority[id]});
     };
     const auto release_successors = [&](uint32_t id) {
         for (uint32_t successor : successors[id]) {
@@ -544,7 +594,7 @@ inline bool build_static_calendar(
             // Lane availability only advances. A priority window can admit a
             // near-ready task while the dependency still limits its start.
             const uint64_t ready_through =
-                resource_ready + std::min(priority_window_cycles, UINT64_MAX - resource_ready);
+                resource_ready + std::min(options.priority_window_cycles, UINT64_MAX - resource_ready);
             while (!queue.future.empty() && queue.future.top().data_ready <= ready_through) {
                 queue.available.push(queue.future.top());
                 queue.future.pop();
@@ -555,7 +605,7 @@ inline bool build_static_calendar(
             candidates.push_back({group, candidate, earliest});
         }
         for (const auto &candidate : candidates) {
-            if (candidate.earliest - earliest_any > priority_window_cycles) continue;
+            if (candidate.earliest - earliest_any > options.priority_window_cycles) continue;
             if (picked == ready.end() || LowerPriority{}(selected, candidate.task)) {
                 start = candidate.earliest;
                 picked = candidate.group;
@@ -568,7 +618,7 @@ inline bool build_static_calendar(
         const uint64_t reserved_start = start;
         bool backfilled = false;
         const uint64_t free_at = choices.ready_at(mask, width);
-        if (fill_wait_gaps && start > free_at && !queue.available.empty()) {
+        if (options.fill_wait_gaps && start > free_at && !queue.available.empty()) {
             // Inspect a bounded number of the same placement class. They can
             // run before the selected task if all its lanes still meet the
             // original start time.
@@ -605,9 +655,15 @@ inline bool build_static_calendar(
         const auto place = [&](uint32_t id, uint64_t tick) {
             auto choice = choices.begin(mask);
             const bool reorder = !block_order.empty() && !block_order[id].empty();
+            const auto &task = tasks[id];
+            // A full MIX cohort owns one block per cluster. Charge the
+            // logical block that will actually run when updating availability.
+            const bool fixed = options.stable_mix_blocks && task.is_mix && task.sync_start && !task.has_predicate &&
+                               !task.may_defer && task.active_mask == 7 &&
+                               task.block_num == static_cast<int32_t>(cluster_count);
             for (uint32_t i = 0; i < width; ++i, ++choice) {
                 const uint32_t index = next_block[id]++;
-                const uint32_t block = reorder ? block_order[id][index].second : index;
+                const uint32_t block = fixed ? choice->cluster : (reorder ? block_order[id][index].second : index);
                 const uint64_t complete =
                     append_block(&state, cluster_count, tasks[id], shape.tasks[id], id, block, *choice, tick, costs);
                 task_complete[id] = std::max(task_complete[id], complete);
@@ -634,72 +690,14 @@ inline bool build_static_calendar(
     return pack(state, tasks, shape.row_count, out);
 }
 
-// Replay one candidate. A dependent launch pays the gap after both its inputs and
-// lanes are ready. The initial wave starts at zero, as in AICore wall timing.
-inline bool evaluate_static_calendar(
+struct CalendarReplay {
+    uint64_t zero_cycles{0};
+    uint64_t gap_cycles{0};
+};
+
+std::optional<CalendarReplay> evaluate_static_calendar(
     const std::vector<TaskInput> &tasks, uint32_t cluster_count, const CalendarPlan &plan,
-    const std::vector<CalendarRowCost> &costs, uint64_t *predicted_cycles, uint64_t launch_gap_cycles = 0
-) {
-    using namespace calendar_detail;
-    Shape shape;
-    if (predicted_cycles == nullptr || !describe(tasks, cluster_count, costs, &shape) ||
-        !validate_calendar_layout(tasks, cluster_count, shape, plan))
-        return false;
-
-    const size_t graph_nodes = static_cast<size_t>(shape.group_count) + tasks.size();
-    std::vector<std::vector<Edge>> next(graph_nodes);
-    std::vector<size_t> pending(graph_nodes, 0);
-    const auto edge = [&](size_t src, size_t dst, uint64_t lag) {
-        next[src].push_back({dst, lag});
-        ++pending[dst];
-    };
-    for (size_t id = 0; id < tasks.size(); ++id) {
-        const auto &task = tasks[id];
-        if (task.inline_completed) continue;
-        const auto &s = shape.tasks[id];
-        for (uint32_t g = s.first_group; g < s.first_group + s.group_count; ++g) {
-            for (int32_t i = 0; i < task.fanin_count; ++i) {
-                const auto predecessor = static_cast<size_t>(task.fanin_ids[i]);
-                if (!tasks[predecessor].inline_completed) edge(shape.group_count + predecessor, g, launch_gap_cycles);
-            }
-        }
-    }
-    for (uint32_t worker = 0; worker < cluster_count * lane_count; ++worker) {
-        size_t prev_group = graph_nodes;
-        uint64_t prev_occupancy = 0;
-        for (uint32_t i = plan.indices[worker]; i < plan.indices[worker + 1]; ++i) {
-            const auto &row = plan.rows[i];
-            const auto id = static_cast<uint32_t>(percounter_order_task_id(row.entry));
-            const auto block = static_cast<uint32_t>(percounter_order_block_idx(row.entry));
-            const size_t group = shape.tasks[id].first_group + (tasks[id].sync_start ? 0 : block);
-            const auto cost = row_cost(costs, plan.logical_row_by_packed[i]);
-            if (prev_group != graph_nodes) {
-                if (launch_gap_cycles > UINT64_MAX - prev_occupancy) return false;
-                edge(prev_group, group, prev_occupancy + launch_gap_cycles);
-            }
-            edge(group, shape.group_count + static_cast<size_t>(id), cost.output_latency());
-            prev_group = group;
-            prev_occupancy = cost.occupancy_cycles;
-        }
-    }
-
-    std::vector<size_t> ready;
-    for (size_t node = 0; node < graph_nodes; ++node)
-        if (pending[node] == 0) ready.push_back(node);
-    std::vector<uint64_t> starts(graph_nodes, 0);
-    uint64_t last = 0;
-    for (size_t cursor = 0; cursor < ready.size(); ++cursor) {
-        const size_t node = ready[cursor];
-        last = std::max(last, starts[node]);
-        for (const auto &arc : next[node]) {
-            if (arc.lag > UINT64_MAX - starts[node]) return false;
-            starts[arc.successor] = std::max(starts[arc.successor], starts[node] + arc.lag);
-            if (--pending[arc.successor] == 0) ready.push_back(arc.successor);
-        }
-    }
-    if (ready.size() != graph_nodes) return false;
-    *predicted_cycles = last;
-    return true;
-}
+    const std::vector<CalendarRowCost> &costs, uint64_t launch_gap_cycles = 0
+);
 
 }  // namespace simpler::percounter

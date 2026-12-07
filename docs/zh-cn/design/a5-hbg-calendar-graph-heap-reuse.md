@@ -16,7 +16,7 @@ Graph recording 将子任务的私有张量打包为相对偏移。`required_hea
 2. 所有 Graph 就绪后，`bind_recorded_graphs` 遍历 Graph，校验每个实例的执行存储，并取 `max(required_heap)`。最大值非零时，正常 GM heap 的下一个地址按 `PACKED_OUTPUT_ALIGN`（1024 B）对齐，预留该大小并填入每个 Graph 的 `packed_buffer_base/end`。最大值为零时，各实例得到空区间。没有 Graph 时跳过这一步。 [Host 绑定](../../../src/a5/runtime/host_build_graph/host/runtime_maker.cpp)
 3. 镜像打包对每个 Graph 的业务数据地址和执行存储地址分别重定位。AICPU 从同一个 descriptor 读取两段地址，校验区间并用实例执行存储准备参数。子任务的私有张量和 packed buffer 都基于 `GraphExecution::heap_base`。A2/A3 按本运行时的连续块布局定位。 [A5 镜像打包](../../../src/a5/runtime/host_build_graph/host/image/image_pack.h) · [设备绑定](../../../src/common/host_build_graph/device/graph_execution.cpp)
 
-Graph phase 的 shell 在全部 sink 逻辑完成后发布完成。下一 Graph 的入口等待覆盖这条 phase 边界，即使两个 shell 没有显式 DAG 边。登记的异步访问随对应逻辑完成结算，后续实例可以覆盖相同地址。AICPU 提前准备参数时写入各自的执行存储，kernel 通过 phase 等待后才访问私有张量。未来允许 Graph 并行时，Host 可以为执行区间重叠的实例填写不同地址。 [Graph phase 排序](../../../src/a5/runtime/host_build_graph/host/calendar_phases.h) · [phase 等待构造](../../../src/a5/runtime/host_build_graph/host/calendar_image.h)
+Graph phase 的 shell 在全部 sink 逻辑完成后发布完成。下一 Graph 的入口等待覆盖这条 phase 边界，即使两个 shell 没有显式 DAG 边。登记的异步访问随对应逻辑完成结算，后续实例可以覆盖相同地址。AICPU 提前准备参数时写入各自的执行存储，kernel 通过 phase 等待后才访问私有张量。未来允许 Graph 并行时，Host 可以为执行区间重叠的实例填写不同地址。 [Graph phase 排序](../../../src/a5/runtime/host_build_graph/host/calendar_phases.h) · [phase 等待构造](../../../src/a5/runtime/host_build_graph/host/calendar_image.cpp)
 
 ## 容量和验证
 

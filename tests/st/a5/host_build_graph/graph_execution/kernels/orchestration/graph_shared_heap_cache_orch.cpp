@@ -32,8 +32,7 @@ void body(const GraphTaskArgs &args, const Config &config) {
     const TensorCreateInfo large_info(large_shape, 1, DataType::FLOAT32);
 
     if (config.variant == 0) {
-        // Invocation 1: write one internal buffer at offset 0 via vector DMA, then
-        // scalar-read offset 0 on AIV lane 0 so its scalar L1 D-cache retains the line.
+        // Invocation 1 writes one internal buffer at offset 0, then reads it twice.
         CoreTaskArgs write_args;
         write_args.add_input(args.tensor(0).ref());
         write_args.add_output(small_info);
@@ -52,8 +51,7 @@ void body(const GraphTaskArgs &args, const Config &config) {
     // Invocation 2: two unordered internal buffers (no internal overlap inside this
     // Graph). Size-descending compaction moves the larger buffer to offset 0
     // (reusing Invocation 1's shared packed-output address) and puts the smaller
-    // buffer after it. Both are written via vector DMA, then the sole sink reads
-    // them via scalar GM loads on the same AIV lane 0.
+    // buffer after it. The sink reads both buffers after their producers finish.
     CoreTaskArgs small_args;
     small_args.add_input(args.tensor(0).ref());
     small_args.add_output(small_info);

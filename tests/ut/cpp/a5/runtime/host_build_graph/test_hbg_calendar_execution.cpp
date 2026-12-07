@@ -33,6 +33,8 @@ uint64_t get_aicore_report_epoch();
 namespace {
 using namespace simpler::percounter;
 
+constexpr auto execute_profiled_range = percounter_calendar_execute_range<true, true>;
+
 alignas(64) std::array<uint8_t, 4096> registers{};
 alignas(64) std::array<uint8_t, PLATFORM_SSBUF_SIZE> startup_ssbuf{};
 
@@ -173,7 +175,7 @@ struct CalendarDeferTest : testing::Test {
     void seal(CalendarTiming &timing) {
         scratch.count = 1;
         bool deferred = false;
-        ASSERT_TRUE(percounter_calendar_seal(producer, &extra, true, &timing, 0, &deferred));
+        ASSERT_TRUE(percounter_calendar_seal(producer, &extra, true, &timing, 0, false, &deferred));
         ASSERT_TRUE(deferred);
     }
 };
@@ -253,7 +255,7 @@ TEST_F(CalendarDeferTest, CounterReadyAtSealDoesNotRegisterADefer) {
     signal = 1;
     scratch.count = 1;
     bool deferred = true;
-    ASSERT_TRUE(percounter_calendar_seal(producer, &extra, true, &sample, 0, &deferred));
+    ASSERT_TRUE(percounter_calendar_seal(producer, &extra, true, &sample, 0, false, &deferred));
     EXPECT_FALSE(deferred);
     EXPECT_EQ(scratch.count, 0U);
     EXPECT_EQ(lifecycle, 0U);
@@ -291,7 +293,8 @@ TEST_F(CalendarDeferTest, RegistrationSetsFlagWithoutReleasingTheTaskOrGraph) {
 }
 
 TEST_F(CalendarDeferTest, GraphPhaseWaitProtectsReusedPackedOutput) {
-    const BodyTaskShape shape{1, false, false, 1, 1};
+    BodyTaskShape shape{1, false, false, 1, 1};
+    shape.may_defer = true;
     const int32_t fanin_offsets[]{0, 0};
     HostGraphTemplate body;
     ASSERT_EQ(
@@ -370,7 +373,7 @@ TEST_F(CalendarDeferTest, GraphPhaseWaitProtectsReusedPackedOutput) {
     scratch.count = 1;
     bool deferred = false;
     ASSERT_TRUE(percounter_calendar_seal(
-        producer, &first_extra, true, &sample, percounter_order_entry(first_sink, 0, 1), &deferred
+        producer, &first_extra, true, &sample, percounter_order_entry(first_sink, 0, 1), false, &deferred
     ));
     ASSERT_TRUE(deferred);
     uint64_t cursor = 0;
@@ -390,9 +393,7 @@ TEST_F(CalendarDeferTest, GraphPhaseWaitProtectsReusedPackedOutput) {
     ASSERT_NE(std::align(alignof(CalendarDispatch), bytes, calendar, capacity), nullptr);
     std::memcpy(calendar, image.bytes.data(), bytes);
     const auto execute_next = [&] {
-        return percounter_calendar_execute_range(
-            producer, static_cast<const uint8_t *>(calendar), bytes, next_range, 0, 1, 0
-        );
+        return execute_profiled_range(producer, static_cast<const uint8_t *>(calendar), bytes, next_range, 0, 1, 0);
     };
 
     // Interrupt the simulated wait while the first Graph still owns the output.
@@ -466,7 +467,7 @@ TEST_F(CalendarDeferTest, PeerWaitSeparatesExitCancellationFromInvalidMetadata) 
     range.row_count = 1;
     range.binding_offset = offsetof(Program, dispatch);
     const auto run = [&] {
-        return percounter_calendar_execute_range(
+        return execute_profiled_range(
             producer, reinterpret_cast<const uint8_t *>(&program), sizeof(program), range, 0, 0, 0
         );
     };
@@ -539,9 +540,9 @@ TEST_F(CalendarDeferTest, RejectsInvalidCallableBeforeCheckingItsInputWait) {
     PercounterSsbufRegion cluster{};
     producer.bind_ssbuf(&cluster);
 
-    EXPECT_FALSE(percounter_calendar_execute_range(
-        producer, reinterpret_cast<const uint8_t *>(&program), sizeof(program), range, 0, 0, 0
-    ));
+    EXPECT_FALSE(
+        execute_profiled_range(producer, reinterpret_cast<const uint8_t *>(&program), sizeof(program), range, 0, 0, 0)
+    );
     EXPECT_EQ(control.lane_error, static_cast<uint64_t>(SchedulerGraphResult::INVALID_CALLABLE));
     EXPECT_EQ(control.lane_error_task, 8U);
     EXPECT_EQ(done, 0U);
@@ -572,10 +573,36 @@ TEST_F(CalendarDeferTest, ReadyRowsCompleteWithoutSamplingExitOrPeerErrors) {
     control.lane_error = static_cast<uint64_t>(SchedulerGraphResult::TIMEOUT);
     lifecycle = AICORE_LIFECYCLE_EXIT_BIT;
 
-    EXPECT_TRUE(percounter_calendar_execute_range(
-        producer, reinterpret_cast<const uint8_t *>(&program), sizeof(program), range, 0, 0, 0
-    ));
+    EXPECT_TRUE(
+        execute_profiled_range(producer, reinterpret_cast<const uint8_t *>(&program), sizeof(program), range, 0, 0, 0)
+    );
     EXPECT_EQ(done, std::size(program.rows));
+    EXPECT_EQ(control.lane_error, static_cast<uint64_t>(SchedulerGraphResult::TIMEOUT));
+
+    done = 0;
+    producer.work_window = {};
+    bool observed_intermediate_end = false;
+    uint64_t last_kernel_cycle = 0;
+    arguments.args[0] = reinterpret_cast<int64_t>(&producer.work_window);
+    arguments.args[1] = reinterpret_cast<int64_t>(&observed_intermediate_end);
+    arguments.args[2] = reinterpret_cast<int64_t>(&last_kernel_cycle);
+    const PercounterKernelFunc observe_window = [](int64_t *args) {
+        const auto &window = *reinterpret_cast<const AicoreWorkWindow *>(args[0]);
+        auto &observed = *reinterpret_cast<bool *>(args[1]);
+        observed = observed || window.end_cycle != 0;
+        *reinterpret_cast<uint64_t *>(args[2]) = get_sys_cnt_aicore();
+    };
+    program.dispatch.kernel_entry = reinterpret_cast<uint64_t>(observe_window);
+    range.flags = CALENDAR_RANGE_PLAIN_CALLS;
+    constexpr auto execute_plain_range = percounter_calendar_execute_range<false, false, false, true>;
+    ASSERT_TRUE(
+        execute_plain_range(producer, reinterpret_cast<const uint8_t *>(&program), sizeof(program), range, 0, 0, 0)
+    );
+    EXPECT_EQ(done, std::size(program.rows));
+    EXPECT_FALSE(observed_intermediate_end);
+    EXPECT_GT(producer.work_window.start_cycle, 0U);
+    EXPECT_LE(producer.work_window.start_cycle, last_kernel_cycle);
+    EXPECT_GE(producer.work_window.end_cycle, last_kernel_cycle);
     EXPECT_EQ(control.lane_error, static_cast<uint64_t>(SchedulerGraphResult::TIMEOUT));
 }
 
@@ -612,9 +639,9 @@ TEST_F(CalendarDeferTest, ExitDuringOrdinaryKernelAllowsReadyRowsToPublishTiming
     producer.profile_task_count = &count;
     producer.task_records = records.data();
 
-    EXPECT_TRUE(percounter_calendar_execute_range(
-        producer, reinterpret_cast<const uint8_t *>(&program), sizeof(program), range, 0, 0, 0
-    ));
+    EXPECT_TRUE(
+        execute_profiled_range(producer, reinterpret_cast<const uint8_t *>(&program), sizeof(program), range, 0, 0, 0)
+    );
     EXPECT_EQ(lifecycle, AICORE_LIFECYCLE_EXIT_BIT);
     EXPECT_EQ(control.lane_error, 0U);
     EXPECT_EQ(done, 2U);
@@ -653,9 +680,9 @@ TEST_F(CalendarDeferTest, ExitDuringPmuCollectionAllowsTaskAndShellCredits) {
     range.pmu_offset = offsetof(Program, pmu);
     PercounterSsbufRegion cluster{};
     producer.bind_ssbuf(&cluster);
-    EXPECT_TRUE(percounter_calendar_execute_range(
-        producer, reinterpret_cast<const uint8_t *>(&program), sizeof(program), range, 0, 0, 0
-    ));
+    EXPECT_TRUE(
+        execute_profiled_range(producer, reinterpret_cast<const uint8_t *>(&program), sizeof(program), range, 0, 0, 0)
+    );
     EXPECT_EQ(program.pmu.publication, CalendarPmuPublication::Executed);
     EXPECT_EQ(*producer.lifecycle_notify, AICORE_LIFECYCLE_EXIT_BIT);
     EXPECT_EQ(control.lane_error, 0U);
@@ -691,7 +718,7 @@ TEST_F(CalendarDeferTest, SinglePeerWaitRequiresItsBoundCompletionEvenWithAMatch
     range.row_count = 1;
     range.binding_offset = offsetof(Program, dispatch);
     const auto run = [&] {
-        return percounter_calendar_execute_range(
+        return execute_profiled_range(
             producer, reinterpret_cast<const uint8_t *>(&program), sizeof(program), range, 0, 0, 0
         );
     };
@@ -715,6 +742,27 @@ TEST_F(CalendarDeferTest, SinglePeerWaitRequiresItsBoundCompletionEvenWithAMatch
     EXPECT_FALSE(run());
     EXPECT_EQ(arguments.args[0], 1);
     EXPECT_EQ(control.lane_error, static_cast<uint64_t>(SchedulerGraphResult::INVALID_ARGUMENTS));
+}
+
+TEST_F(CalendarDeferTest, WaveWaitRetainsSettlementForAnOutstandingCondition) {
+    scratch.count = 1;
+    bool deferred = false;
+    ASSERT_TRUE(percounter_calendar_seal(producer, &extra, true, &sample, 0, true, &deferred));
+    ASSERT_TRUE(deferred);
+    counter.calendar_barrier_sim_arrived = 1;
+    const CalendarWait wave_wait{CALENDAR_WAIT_GM_TARGET, 1};
+    lifecycle = AICORE_LIFECYCLE_EXIT_BIT;
+    bool pending = false;
+    EXPECT_FALSE(percounter_calendar_wait_wave_defer(producer, &wave_wait, pending));
+    EXPECT_TRUE(pending);
+    EXPECT_EQ(counter.calendar_barrier_defer_pending, 1U);
+    EXPECT_EQ(control.async_settled, 0U);
+
+    lifecycle = 0;
+    signal = 1;
+    ASSERT_TRUE(percounter_calendar_wait_wave_defer(producer, &wave_wait, pending));
+    EXPECT_EQ(counter.calendar_barrier_defer_pending, 0U);
+    EXPECT_EQ(control.async_settled, 1U);
 }
 
 TEST_F(CalendarDeferTest, PeerReturnHintDoesNotReplaceDeferredCompletion) {
@@ -816,7 +864,7 @@ TEST_F(CalendarDeferTest, SharesADeferredCompletionOnlyAfterTheOwnerHasObservedI
         range.row_count = 1;
         range.binding_offset = offsetof(Program, binding);
         range.sequence_base = phase_base;
-        return percounter_calendar_execute_range(
+        return execute_profiled_range(
             lane, reinterpret_cast<const uint8_t *>(&program), sizeof(program), range, 0, 0, lane.cluster_lane
         );
     };
@@ -945,7 +993,7 @@ TEST_F(CalendarDeferTest, ASharedFusedOwnerKeepsItsOwnDeferredHelperAndRangeOrdi
         range.binding_offset = offsetof(Program, binding);
         range.sequence_base = phase_base;
         range.phase_row_offset = phase_offset;
-        return percounter_calendar_execute_range(
+        return execute_profiled_range(
             lane, reinterpret_cast<const uint8_t *>(&program), sizeof(program), range, 0, 0, lane.cluster_lane
         );
     };
@@ -1023,7 +1071,7 @@ TEST(PercounterCalendar, FusedFaninsWaitForAllIndependentDeferredProducersInEver
                 CalendarExecutionExtra extra{};
                 extra.task_id = task;
                 bool deferred = false;
-                ASSERT_TRUE(percounter_calendar_seal(lane, &extra, false, &samples[task], 0, &deferred));
+                ASSERT_TRUE(percounter_calendar_seal(lane, &extra, false, &samples[task], 0, false, &deferred));
                 ASSERT_TRUE(deferred);
             }
             const uint32_t sticky_bits = ((1U << producers) - 1) << 24;
@@ -1113,9 +1161,9 @@ TEST(PercounterCalendar, SyncMixReservesDistinctClustersAndWaitsForWholePredeces
     EXPECT_NE(cubes[0], cubes[1]);
     EXPECT_EQ(cubes, vectors);
 
-    uint64_t replay = 0;
-    ASSERT_TRUE(evaluate_static_calendar(inputs, 2, plan, durations, &replay));
-    EXPECT_EQ(replay, 14);  // Predecessor 5, slowest co-starting role 7, successor 2.
+    const auto replay = evaluate_static_calendar(inputs, 2, plan, durations);
+    ASSERT_TRUE(replay);
+    EXPECT_EQ(replay->zero_cycles, 14);  // Predecessor 5, slowest co-starting role 7, successor 2.
 }
 
 TEST(PercounterCalendar, PriorityWindowReservesCubeForAReadyChain) {
@@ -1129,14 +1177,14 @@ TEST(PercounterCalendar, PriorityWindowReservesCubeForAReadyChain) {
     CalendarPlan earliest;
     CalendarPlan windowed;
     ASSERT_TRUE(build_static_calendar(inputs, 1, costs, &earliest));
-    ASSERT_TRUE(build_static_calendar(inputs, 1, costs, &windowed, CalendarBlockOrder::SUBMISSION, 3));
+    ASSERT_TRUE(build_static_calendar(inputs, 1, costs, &windowed, {.priority_window_cycles = 3}));
 
-    uint64_t earliest_cycles = 0;
-    uint64_t windowed_cycles = 0;
-    ASSERT_TRUE(evaluate_static_calendar(inputs, 1, earliest, costs, &earliest_cycles));
-    ASSERT_TRUE(evaluate_static_calendar(inputs, 1, windowed, costs, &windowed_cycles));
-    EXPECT_EQ(earliest_cycles, 12U);
-    EXPECT_EQ(windowed_cycles, 9U);
+    const auto earliest_replay = evaluate_static_calendar(inputs, 1, earliest, costs);
+    const auto windowed_replay = evaluate_static_calendar(inputs, 1, windowed, costs);
+    ASSERT_TRUE(earliest_replay);
+    ASSERT_TRUE(windowed_replay);
+    EXPECT_EQ(earliest_replay->zero_cycles, 12U);
+    EXPECT_EQ(windowed_replay->zero_cycles, 9U);
 }
 
 TEST(PercounterCalendar, BackfillsTheGapBeforeACubeInputBecomesReady) {
@@ -1149,17 +1197,17 @@ TEST(PercounterCalendar, BackfillsTheGapBeforeACubeInputBecomesReady) {
     const std::vector<CalendarRowCost> costs{{2}, {2}, {5}, {5}, {1}};
     CalendarPlan windowed;
     CalendarPlan filled;
-    ASSERT_TRUE(build_static_calendar(inputs, 1, costs, &windowed, CalendarBlockOrder::SUBMISSION, 3));
-    ASSERT_TRUE(build_static_calendar(
-        inputs, 1, costs, &filled, CalendarBlockOrder::SUBMISSION, 3, CalendarPriority::LONGEST_ROW, true
-    ));
+    ASSERT_TRUE(build_static_calendar(inputs, 1, costs, &windowed, {.priority_window_cycles = 3}));
+    ASSERT_TRUE(
+        build_static_calendar(inputs, 1, costs, &filled, {.priority_window_cycles = 3, .fill_wait_gaps = true})
+    );
 
-    uint64_t windowed_cycles = 0;
-    uint64_t filled_cycles = 0;
-    ASSERT_TRUE(evaluate_static_calendar(inputs, 1, windowed, costs, &windowed_cycles));
-    ASSERT_TRUE(evaluate_static_calendar(inputs, 1, filled, costs, &filled_cycles));
-    EXPECT_EQ(windowed_cycles, 10U);
-    EXPECT_EQ(filled_cycles, 9U);
+    const auto windowed_replay = evaluate_static_calendar(inputs, 1, windowed, costs);
+    const auto filled_replay = evaluate_static_calendar(inputs, 1, filled, costs);
+    ASSERT_TRUE(windowed_replay);
+    ASSERT_TRUE(filled_replay);
+    EXPECT_EQ(windowed_replay->zero_cycles, 10U);
+    EXPECT_EQ(filled_replay->zero_cycles, 9U);
 }
 
 TEST(PercounterCalendar, WholeTaskWorkMovesBlocksAheadOfIndependentCube) {
@@ -1171,16 +1219,14 @@ TEST(PercounterCalendar, WholeTaskWorkMovesBlocksAheadOfIndependentCube) {
     CalendarPlan longest_row;
     CalendarPlan whole_task;
     ASSERT_TRUE(build_static_calendar(inputs, 1, costs, &longest_row));
-    ASSERT_TRUE(build_static_calendar(
-        inputs, 1, costs, &whole_task, CalendarBlockOrder::SUBMISSION, 0, CalendarPriority::WORK_AND_WAIT
-    ));
+    ASSERT_TRUE(build_static_calendar(inputs, 1, costs, &whole_task, {.ranking = CalendarPriority::WORK_AND_WAIT}));
 
-    uint64_t longest_row_cycles = 0;
-    uint64_t whole_task_cycles = 0;
-    ASSERT_TRUE(evaluate_static_calendar(inputs, 1, longest_row, costs, &longest_row_cycles));
-    ASSERT_TRUE(evaluate_static_calendar(inputs, 1, whole_task, costs, &whole_task_cycles));
-    EXPECT_EQ(longest_row_cycles, 15U);
-    EXPECT_EQ(whole_task_cycles, 14U);
+    const auto longest_row_replay = evaluate_static_calendar(inputs, 1, longest_row, costs);
+    const auto whole_task_replay = evaluate_static_calendar(inputs, 1, whole_task, costs);
+    ASSERT_TRUE(longest_row_replay);
+    ASSERT_TRUE(whole_task_replay);
+    EXPECT_EQ(longest_row_replay->zero_cycles, 15U);
+    EXPECT_EQ(whole_task_replay->zero_cycles, 14U);
 }
 
 TEST(PercounterCalendar, RejectsSyncMixWiderThanAvailableClusters) {
@@ -1197,22 +1243,19 @@ TEST(PercounterCalendar, MeasuredPriorityAdvancesCubeThatUnblocksVector) {
     CalendarPlan cold;
     const std::vector<CalendarRowCost> durations{{5, 0}, {7, 0}, {10, 0}};
     ASSERT_TRUE(build_static_calendar(inputs, 1, {}, &cold));
-    uint64_t cold_cycles = 0;
-    ASSERT_TRUE(evaluate_static_calendar(inputs, 1, cold, durations, &cold_cycles));
-    EXPECT_EQ(cold_cycles, 22);  // Cold Cube order runs both tasks before Vector can start.
-
     CalendarPlan measured;
     ASSERT_TRUE(build_static_calendar(inputs, 1, durations, &measured));
-    uint64_t measured_cycles = 0;
-    ASSERT_TRUE(evaluate_static_calendar(inputs, 1, measured, durations, &measured_cycles));
-    EXPECT_EQ(measured_cycles, 17);  // Vector overlaps the shorter Cube task.
     EXPECT_EQ(measured.logical_row_by_packed.front(), 1);
 
     constexpr uint64_t one_us_cycles = 1000;
-    ASSERT_TRUE(evaluate_static_calendar(inputs, 1, cold, durations, &cold_cycles, one_us_cycles));
-    ASSERT_TRUE(evaluate_static_calendar(inputs, 1, measured, durations, &measured_cycles, one_us_cycles));
-    EXPECT_EQ(cold_cycles, 2022U);      // Cube handoff followed by the Vector dependency.
-    EXPECT_EQ(measured_cycles, 1017U);  // The Cube and Vector successors can overlap.
+    const auto cold_replay = evaluate_static_calendar(inputs, 1, cold, durations, one_us_cycles);
+    const auto measured_replay = evaluate_static_calendar(inputs, 1, measured, durations, one_us_cycles);
+    ASSERT_TRUE(cold_replay);
+    ASSERT_TRUE(measured_replay);
+    EXPECT_EQ(cold_replay->zero_cycles, 22U);
+    EXPECT_EQ(measured_replay->zero_cycles, 17U);
+    EXPECT_EQ(cold_replay->gap_cycles, 2022U);      // Cube handoff followed by the Vector dependency.
+    EXPECT_EQ(measured_replay->gap_cycles, 1017U);  // The Cube and Vector successors can overlap.
 }
 
 }  // namespace

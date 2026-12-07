@@ -24,7 +24,9 @@
 #include <vector>
 #include <unistd.h>
 
-#include "calendar_event_score.h"
+#include "calendar_phases.h"
+#include "calendar_protocol_score.h"
+#include "calendar_template.h"
 #include "common/host_api.h"
 #include "common/unified_log.h"
 #include "host_build_graph/host/graph_cache.h"
@@ -58,7 +60,7 @@ inline CalendarKey make_graph_calendar_signature(const HostGraphTemplate &body, 
         const int32_t end = body.fanin_offsets[i + 1];
         key.insert(
             key.end(), {task.active_mask, task.block_num, task.subtask_total, task.sync_start, task.has_predicate,
-                        task.sink, static_cast<uint64_t>(end - begin)}
+                        task.sink, task.may_defer, static_cast<uint64_t>(end - begin)}
         );
         for (size_t lane = 0; lane < task.kernel_ids.size(); ++lane)
             if (task.active_mask & (1U << lane)) key.push_back(static_cast<uint64_t>(task.kernel_ids[lane]));
@@ -72,11 +74,6 @@ make_bucket_graph_calendar_key(uint64_t graph_id, uint64_t calendar_hash, const 
     CalendarKey key{static_cast<uint64_t>(CalendarKeyKind::GRAPH_BUCKET), graph_id, calendar_hash};
     key.insert(key.end(), signature.begin(), signature.end());
     return key;
-}
-
-inline void append_graph_observation_key(CalendarKey &key, const std::vector<TaskInput> &tasks) {
-    for (const auto &task : tasks)
-        key.push_back(task.observe_cache);
 }
 
 inline uint64_t calendar_fingerprint(const void *data, size_t bytes) {
@@ -117,6 +114,7 @@ graph_structure_difference(const HostGraphTemplate &expected, const HostGraphTem
             {id, "sync_start", before.sync_start, after.sync_start},
             {id, "has_predicate", before.has_predicate, after.has_predicate},
             {id, "sink", before.sink, after.sink},
+            {id, "may_defer", before.may_defer, after.may_defer},
             {id, "fanin_count", static_cast<uint64_t>(expected_count), static_cast<uint64_t>(actual_count)},
         };
         for (const auto &field : fields)
@@ -173,12 +171,13 @@ append_calendar_argument_key(CalendarKey &key, int32_t scalars, int32_t tensors,
 }
 
 inline CalendarKey make_calendar_key(
-    const Runtime &runtime, const std::vector<TaskInput> &tasks, const std::vector<SchedulerTaskMetadata> &metadata
+    const Runtime &runtime, const std::vector<TaskInput> &tasks, const std::vector<SchedulerTaskMetadata> &metadata,
+    bool enable_peer_hints
 ) {
     const auto &args = runtime.get_orch_args();
     CalendarKey key{
         static_cast<uint64_t>(runtime.get_worker_count()), static_cast<uint64_t>(args.scalar_count()),
-        static_cast<uint64_t>(args.tensor_count()), static_cast<uint64_t>(tasks.size())
+        static_cast<uint64_t>(args.tensor_count()), static_cast<uint64_t>(tasks.size()), enable_peer_hints
     };
     append_calendar_argument_key(
         key, args.scalar_count(), args.tensor_count(),
@@ -195,7 +194,8 @@ inline CalendarKey make_calendar_key(
             key.end(),
             {task.active_mask, static_cast<uint64_t>(task.block_num), static_cast<uint64_t>(task.subtask_count),
              task.sync_start, task.inline_completed, static_cast<uint64_t>(task.fanin_count),
-             static_cast<uint64_t>(task.graph_invocation), task.has_predicate, task.observe_cache}
+             static_cast<uint64_t>(task.graph_invocation), task.has_predicate, task.barrier_resources_available,
+             task.may_defer, static_cast<uint64_t>(task.timing_slot)}
         );
         for (uint32_t lane = 0; lane < PLATFORM_CORES_PER_BLOCKDIM; ++lane) {
             if ((task.active_mask & (1U << lane)) != 0) key.push_back(metadata[id].kernel_ids[lane]);
@@ -235,6 +235,8 @@ struct CalendarTraining {
     std::vector<int32_t> fanin;
     bool owns_training{false};
     bool allow_fused_fanins{false};
+    bool allow_cross_group_handoffs{true};
+    bool enable_peer_hints{false};
 
     ~CalendarTraining() {
         if (!owns_training) return;
@@ -257,6 +259,22 @@ struct CalendarTraining {
             fanin.insert(fanin.end(), task.fanin_ids, task.fanin_ids + task.fanin_count);
             task.fanin_ids = fanin.data() + begin;
         }
+    }
+
+    CalendarPhase event_phase() const {
+        CalendarPhase phase;
+        phase.allow_cross_group_handoffs = allow_cross_group_handoffs;
+        phase.tasks = tasks;
+        phase.fanins.resize(tasks.size());
+        phase.task_ids.reserve(tasks.size());
+        for (uint32_t id = 0; id < tasks.size(); ++id) {
+            const auto &task = tasks[id];
+            phase.task_ids.push_back(id);
+            if (task.fanin_count == 0) continue;
+            phase.fanins[id].assign(task.fanin_ids, task.fanin_ids + task.fanin_count);
+        }
+        calendar_phase_detail::bind_fanins(phase);
+        return phase;
     }
 
     void finish(const HostApi &api, const void *device_timings) {
@@ -306,27 +324,50 @@ struct CalendarTraining {
             .entry_cycles = 249,
             .done_publish_cycles = 46,
             .retire_after_occupancy_cycles = 59,
+            .barrier_entry_cycles = 200,
+            .barrier_exit_cycles = 200,
         };
         uint64_t baseline_cycles = 0;
         const auto training_start = std::chrono::steady_clock::now();
-        if (!evaluate_calendar_events(
-                tasks, cluster_count, *baseline, costs, event_costs, &baseline_cycles, allow_fused_fanins
-            )) {
+        const bool score_protocol = allow_fused_fanins;
+        const auto phase = score_protocol ? event_phase() : CalendarPhase{};
+        using namespace range_calendar_detail;
+        const auto score = [&](const CalendarPlan &plan, uint64_t *cycles, const PreparedOrdinaryCalendar *prepared) {
+            if (score_protocol)
+                return evaluate_calendar_protocol(
+                    phase, cluster_count, plan, costs, event_costs, cycles, true, prepared
+                );
+            return evaluate_calendar_events(tasks, cluster_count, plan, costs, event_costs, cycles);
+        };
+        if (!score(*baseline, &baseline_cycles, nullptr)) {
             LOG_WARN("A5 calendar: could not evaluate the sampled placement");
             return;
         }
 
         struct Variant {
             const char *name;
-            CalendarBlockOrder order;
-            uint64_t priority_window_cycles;
-            bool charge_waits;
-            bool backfill;
+            CalendarPlacementOptions placement;
+        };
+        constexpr uint64_t side_branch_window = PLATFORM_PROF_SYS_CNT_FREQ / 5000;
+        constexpr auto ranked = [](uint64_t window = 0, bool backfill = false, uint32_t vector_batches = 1) {
+            return CalendarPlacementOptions{
+                .block_order = CalendarBlockOrder::LONGEST_OUTPUT_FIRST,
+                .priority_window_cycles = window,
+                .ranking = CalendarPriority::WORK_AND_WAIT,
+                .fill_wait_gaps = backfill,
+                .independent_vector_batches = vector_batches,
+            };
         };
         constexpr Variant variants[] = {
-            {"submission", CalendarBlockOrder::SUBMISSION, 0, false, false},
-            {"wait_aware", CalendarBlockOrder::LONGEST_OUTPUT_FIRST, 0, true, false},
-            {"backfill", CalendarBlockOrder::LONGEST_OUTPUT_FIRST, 20000, true, true},
+            {"submission", {}},
+            {"wait_aware", ranked()},
+            {"backfill", ranked(20000, true)},
+            {"vector_2", ranked(20000, true, 2)},
+            {"vector_4", ranked(20000, true, 4)},
+            {"vector_8", ranked(20000, true, 8)},
+            {"vector_16", ranked(20000, true, 16)},
+            {"vector_4_early", ranked(0, false, 4)},
+            {"vector_8_early", ranked(0, false, 8)},
         };
         std::vector<CalendarRowCost> planning_costs;
         constexpr CalendarPriorityCosts placement_costs{
@@ -336,33 +377,39 @@ struct CalendarTraining {
             .credit_cycles = event_costs.direct_observe_cycles * 3 / 2,
         };
         if (!calendar_placement_costs(tasks, cluster_count, costs, placement_costs, &planning_costs)) return;
-        auto selected = baseline;
+        std::shared_ptr<CalendarPlan> selected_candidate;
+        std::shared_ptr<PreparedOrdinaryCalendar> selected_preparation;
         uint64_t selected_cycles = baseline_cycles;
         const char *selected_variant = "cold";
         const bool report_ideal = HostLogger::get_instance().is_enabled(simpler::log::LogLevel::DEBUG);
         std::vector<std::pair<const char *, std::shared_ptr<const CalendarPlan>>> ideal_candidates;
         if (report_ideal) ideal_candidates.emplace_back(selected_variant, baseline);
+        const auto consider = [&](const char *name, const std::shared_ptr<CalendarPlan> &candidate) {
+            PreparedOrdinaryCalendar prepared;
+            if (score_protocol &&
+                !prepare_ordinary_calendar(phase, *candidate, cluster_count, prepared, enable_peer_hints))
+                return;
+            uint64_t predicted = 0;
+            if (!score(*candidate, &predicted, &prepared)) return;
+            LOG_INFO("A5 calendar: TRIAL variant=%s cycles=%" PRIu64 " pid=%d", name, predicted, getpid());
+            if (report_ideal) ideal_candidates.emplace_back(name, candidate);
+            if (predicted >= selected_cycles) return;
+            selected_candidate = candidate;
+            if (score_protocol) selected_preparation = std::make_shared<PreparedOrdinaryCalendar>(std::move(prepared));
+            selected_cycles = predicted;
+            selected_variant = name;
+        };
         for (const auto &variant : variants) {
             auto candidate = std::make_shared<CalendarPlan>();
-            uint64_t predicted = 0;
-            const auto &weights = variant.charge_waits ? planning_costs : costs;
-            const auto rank = variant.charge_waits ? CalendarPriority::WORK_AND_WAIT : CalendarPriority::LONGEST_ROW;
-            if (!build_static_calendar(
-                    tasks, cluster_count, weights, candidate.get(), variant.order, variant.priority_window_cycles, rank,
-                    variant.backfill
-                ) ||
-                !evaluate_calendar_events(
-                    tasks, cluster_count, *candidate, costs, event_costs, &predicted, allow_fused_fanins
-                )) {
-                continue;
-            }
-            LOG_INFO("A5 calendar: TRIAL variant=%s cycles=%" PRIu64 " pid=%d", variant.name, predicted, getpid());
-            if (report_ideal) ideal_candidates.emplace_back(variant.name, candidate);
-            if (predicted >= selected_cycles) continue;
-            selected = std::move(candidate);
-            selected_cycles = predicted;
-            selected_variant = variant.name;
+            auto options = variant.placement;
+            options.side_branch_window = score_protocol ? side_branch_window : 0;
+            options.stable_mix_blocks = score_protocol;
+            const auto &weights = options.ranking == CalendarPriority::WORK_AND_WAIT ? planning_costs : costs;
+            if (!build_static_calendar(tasks, cluster_count, weights, candidate.get(), options)) continue;
+            consider(variant.name, candidate);
         }
+        if (selected_preparation) selected_candidate->prepared = std::move(selected_preparation);
+        auto selected = selected_candidate ? std::move(selected_candidate) : baseline;
         const auto training_us = static_cast<uint64_t>(
             std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - training_start)
                 .count()
@@ -406,15 +453,14 @@ struct CalendarTraining {
         const char *zero_variant = nullptr;
         const char *one_us_variant = nullptr;
         for (const auto &[variant, plan] : candidates) {
-            uint64_t zero = 0;
-            uint64_t gap = 0;
-            if (!evaluate_static_calendar(tasks, cluster_count, *plan, costs, &zero) ||
-                !evaluate_static_calendar(tasks, cluster_count, *plan, costs, &gap, one_us)) {
+            const auto replay = evaluate_static_calendar(tasks, cluster_count, *plan, costs, one_us);
+            if (!replay) {
                 LOG_WARN(
                     "A5 calendar: ideal replay failed for variant=%s pid=%d key=%016" PRIx64, variant, getpid(), key_id
                 );
                 return;
             }
+            const auto [zero, gap] = *replay;
             LOG_DEBUG(
                 "A5 calendar: IDEAL_TRIAL pid=%d key=%016" PRIx64 " iteration=%" PRIu64 " variant=%s plan=%016" PRIx64
                 " zero_cycles=%" PRIu64 " one_us_cycles=%" PRIu64,

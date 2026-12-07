@@ -47,6 +47,7 @@ void submit_shape(const simpler::hbg::Tensor &out, const ShapeConfig &config) {
         config.mask & 4 ? 1 : INVALID_KERNEL_ID,
     };
     CoreTaskArgs waiter;
+    waiter.launch_spec.set_may_defer(true);
     waiter.add_no_dep(state, out);
     waiter.add_scalar(1, config.mask, config.blocks, config.mode == 3 ? 1 : 0, config.condition_capacity);
     waiter.set_dependencies(&init, 1);

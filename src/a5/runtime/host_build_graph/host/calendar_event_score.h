@@ -32,6 +32,22 @@ struct CalendarEventCosts {
     uint64_t retire_after_occupancy_cycles{0};
     // Estimated cost of an SSBUF polling iteration between fallback probes.
     uint64_t input_follower_poll_cycles{1};
+    uint64_t barrier_entry_cycles{0};
+    uint64_t barrier_exit_cycles{0};
+};
+
+struct CalendarRowProtocol {
+    bool entry_barrier{false};
+    bool exit_barrier{false};
+    bool late_exit_acquire{false};
+    int32_t handoff_source{-1};
+};
+
+struct CalendarEventLayout {
+    const std::vector<CalendarRow> &rows;
+    const std::vector<CalendarLocalJoin> &joins;
+    const range_calendar_detail::CalendarWaitPlan &waits;
+    const std::vector<CalendarRowProtocol> &protocol;
 };
 
 namespace calendar_detail {
@@ -182,6 +198,9 @@ struct CalendarTaskEvents {
     size_t all_dependencies;
     size_t wait_gate;
     size_t cohort_start;
+    size_t output;
+    size_t entry_barrier;
+    size_t exit_barrier;
     uint64_t direct_observe_cycles{0};
     std::vector<bool> assigned{};
     size_t helper_count{0};
@@ -202,7 +221,7 @@ inline bool wire_calendar_task(
     for (int32_t i = 0; i < task.fanin_count; ++i) {
         const auto pred = static_cast<size_t>(task.fanin_ids[i]);
         if (tasks[pred].inline_completed) continue;
-        graph.link(task_events[pred].done, events.all_dependencies);
+        graph.link(task_events[pred].output, events.all_dependencies);
         if (kept < waits.size() && waits[kept] == task.fanin_ids[i]) ++kept;
     }
     if (kept != waits.size()) return false;
@@ -248,29 +267,30 @@ inline bool wire_calendar_helper(
     return true;
 }
 
-}  // namespace calendar_detail
-
-// Replays a fixed placement through its last task DONE or lane retirement.
-inline bool evaluate_calendar_events(
+// Replays a validated placement through its last task DONE or lane retirement.
+inline bool replay_calendar_events(
     const std::vector<TaskInput> &tasks, uint32_t cluster_count, const CalendarPlan &plan,
-    const std::vector<CalendarRowCost> &row_costs, const CalendarEventCosts &costs, uint64_t *predicted_cycles,
-    bool allow_fused_fanins = false
+    const std::vector<CalendarRowCost> &row_costs, const Shape &shape, const CalendarEventCosts &costs,
+    uint64_t &predicted_cycles, bool allow_fused_fanins, const CalendarEventLayout *execution
 ) {
-    using namespace calendar_detail;
-    Shape shape;
-    if (predicted_cycles == nullptr || !describe(tasks, cluster_count, row_costs, &shape) ||
-        !validate_calendar_layout(tasks, cluster_count, shape, plan))
+    const auto &rows = execution == nullptr ? plan.rows : execution->rows;
+    const auto &joins = execution == nullptr ? plan.joins : execution->joins;
+    const auto &waits = execution == nullptr ? plan.waits : execution->waits;
+    if (execution != nullptr && (rows.size() != plan.rows.size() || execution->protocol.size() != rows.size()))
         return false;
-    const auto &waits = plan.waits;
-    if (!waits.has_dimensions(plan.rows.size(), tasks.size())) return false;
+    if (!waits.has_dimensions(rows.size(), tasks.size())) return false;
 
     CalendarEventGraph graph(shape.row_count);
     const size_t initial = graph.add_event();
     std::vector<CalendarTaskEvents> task_events;
     task_events.reserve(tasks.size());
     for (const auto &task : tasks) {
+        const auto done = graph.add_event();
+        const bool physical = execution != nullptr;
         task_events.push_back(
-            {graph.add_event(), graph.add_event(), graph.add_event(), task.sync_start ? graph.add_event() : initial}
+            {done, graph.add_event(), graph.add_event(), task.sync_start ? graph.add_event() : initial,
+             physical ? graph.add_event() : done, physical ? graph.add_event() : initial,
+             physical ? graph.add_event() : initial}
         );
     }
     for (size_t id = 0; id < tasks.size(); ++id) {
@@ -281,8 +301,8 @@ inline bool evaluate_calendar_events(
             return false;
     }
     std::vector<CalendarMixEvents> mix;
-    mix.reserve(plan.joins.size());
-    for (size_t i = 0; i < plan.joins.size(); ++i) {
+    mix.reserve(joins.size());
+    for (size_t i = 0; i < joins.size(); ++i) {
         mix.push_back({graph.add_event(), graph.add_event()});
     }
 
@@ -297,9 +317,13 @@ inline bool evaluate_calendar_events(
 
     for (uint32_t worker = 0; worker < cluster_count * lane_count; ++worker) {
         size_t previous_retire = initial;
+        size_t pending_exit = initial;
         const uint32_t lane = worker_lane(cluster_count, worker);
         for (uint32_t i = plan.indices[worker]; i < plan.indices[worker + 1]; ++i) {
-            const auto &row = plan.rows[i];
+            const auto &row = rows[i];
+            if (row.entry != plan.rows[i].entry ||
+                (row.local_join != CALENDAR_NO_JOIN && row.local_join >= joins.size()))
+                return false;
             const auto id = static_cast<uint32_t>(percounter_order_task_id(row.entry));
             const auto &task = tasks[id];
             auto &events = task_events[id];
@@ -313,12 +337,36 @@ inline bool evaluate_calendar_events(
             graph.link(ready, entry, costs.entry_cycles);
             graph.link(entry, occupancy_end, row_duration.occupancy_cycles);
             graph.link(occupancy_end, retire, costs.retire_after_occupancy_cycles);
-            if (costs.done_publish_cycles > UINT64_MAX - row_duration.defer_tail_cycles) return false;
-            graph.link(occupancy_end, events.done, row_duration.defer_tail_cycles + costs.done_publish_cycles);
+            size_t protocol_gate = initial;
+            if (execution != nullptr) {
+                const auto &signals = execution->protocol[i];
+                if (signals.entry_barrier) {
+                    graph.link(previous_retire, events.entry_barrier);
+                    protocol_gate = events.entry_barrier;
+                } else if (signals.handoff_source >= 0) {
+                    const auto source = static_cast<uint32_t>(signals.handoff_source);
+                    if (source >= id) return false;
+                    protocol_gate = task_events[source].exit_barrier;
+                }
+                graph.link(protocol_gate, ready, protocol_gate == initial ? 0 : costs.barrier_entry_cycles);
+                graph.link(pending_exit, ready);
+                pending_exit = initial;
+                if (signals.exit_barrier) {
+                    graph.link(occupancy_end, events.exit_barrier, costs.barrier_exit_cycles);
+                    if (signals.late_exit_acquire) pending_exit = events.exit_barrier;
+                    else graph.link(events.exit_barrier, retire);
+                }
+                graph.link(occupancy_end, events.output, row_duration.defer_tail_cycles);
+                graph.link(events.output, events.done, costs.done_publish_cycles);
+            } else {
+                if (costs.done_publish_cycles > UINT64_MAX - row_duration.defer_tail_cycles) return false;
+                graph.link(occupancy_end, events.done, row_duration.defer_tail_cycles + costs.done_publish_cycles);
+            }
             previous_retire = retire;
 
             const bool is_mix = row.local_join != CALENDAR_NO_JOIN;
-            const bool leader = !is_mix || plan.joins[row.local_join].leader_lane == lane;
+            const uint32_t leader_flags = is_mix ? joins[row.local_join].leader_lane : 0;
+            const bool leader = !is_mix || (leader_flags & CALENDAR_JOIN_LANE_MASK) == lane;
             const auto assignment = waits.row_assignments[i];
             if (assignment.count != 0 && (!waits.row_waits[i] || !waits.summarized_fanins[id])) return false;
 
@@ -340,13 +388,16 @@ inline bool evaluate_calendar_events(
             size_t arrive_at_inputs = arrival;
             if (is_mix) {
                 const auto &join = mix[row.local_join];
-                graph.link(arrival, join.arrivals, costs.mix_arrival_cycles);
+                if (leader || (leader_flags & CALENDAR_JOIN_RELEASE_ONLY) == 0)
+                    graph.link(arrival, join.arrivals, costs.mix_arrival_cycles);
+                else graph.link(arrival, ready);
                 graph.link(join.release, ready, leader ? 0 : costs.mix_follower_observe_cycles);
                 if (!leader) continue;
                 arrive_at_inputs = join.arrivals;
             }
             const size_t inputs_ready = graph.add_event();
             graph.link(events.all_dependencies, inputs_ready);
+            if (protocol_gate != initial) graph.link(protocol_gate, arrive_at_inputs, costs.barrier_entry_cycles);
             if (!waits.row_waits[i]) {
                 graph.link(arrive_at_inputs, inputs_ready);
             } else if (waits.summarized_fanins[id]) {
@@ -388,7 +439,23 @@ inline bool evaluate_calendar_events(
                                         )))
             return false;
     }
-    return graph.replay(costs, *predicted_cycles);
+    return graph.replay(costs, predicted_cycles);
+}
+
+}  // namespace calendar_detail
+
+inline bool evaluate_calendar_events(
+    const std::vector<TaskInput> &tasks, uint32_t cluster_count, const CalendarPlan &plan,
+    const std::vector<CalendarRowCost> &row_costs, const CalendarEventCosts &costs, uint64_t *predicted_cycles,
+    bool allow_fused_fanins = false
+) {
+    calendar_detail::Shape shape;
+    if (predicted_cycles == nullptr || !calendar_detail::describe(tasks, cluster_count, row_costs, &shape) ||
+        !calendar_detail::validate_calendar_layout(tasks, cluster_count, shape, plan))
+        return false;
+    return calendar_detail::replay_calendar_events(
+        tasks, cluster_count, plan, row_costs, shape, costs, *predicted_cycles, allow_fused_fanins, nullptr
+    );
 }
 
 }  // namespace simpler::percounter

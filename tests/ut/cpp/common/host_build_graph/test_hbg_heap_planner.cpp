@@ -286,7 +286,6 @@ TEST_F(HbgHeapPlannerTest, HostMemoryCapFallsBackToRawLayout) {
     EXPECT_TRUE(stats.fell_back_to_raw);
     EXPECT_EQ(stats.planned_heap_bytes, stats.raw_heap_bytes);
     EXPECT_EQ(stats.reused_buffer_count, 0u);
-    EXPECT_TRUE(stats.task_observe_cache.empty());
     EXPECT_EQ(addr(first), raw0);
     EXPECT_EQ(addr(second), raw1);
     EXPECT_EQ(addr(third), raw2);
@@ -307,7 +306,6 @@ TEST_F(HbgHeapPlannerTest, ConflictCheckCapFallsBackToRawLayout) {
     EXPECT_TRUE(stats.fell_back_to_raw);
     EXPECT_EQ(stats.planned_heap_bytes, stats.raw_heap_bytes);
     EXPECT_EQ(stats.reused_buffer_count, 0u);
-    EXPECT_TRUE(stats.task_observe_cache.empty());
     EXPECT_EQ(addr(first), raw0);
     EXPECT_EQ(addr(second), raw1);
     EXPECT_EQ(addr(third), raw2);
@@ -432,19 +430,16 @@ TEST_F(HbgHeapPlannerTest, GraphHeapRestoresAllOffsetsWhenPlacementBudgetRunsOut
     const std::vector<std::vector<int32_t>> fanins{{}, {0}, {}};
     const std::vector<uint8_t> ed_flags{0, 0, 0};
     uint64_t peak = 0;
-    std::vector<uint8_t> observe;
-    ASSERT_TRUE(simpler::hbg::pack_graph_heap(buffers, fanins, ed_flags, peak, &observe));
+    ASSERT_TRUE(simpler::hbg::pack_graph_heap(buffers, fanins, ed_flags, peak));
     ASSERT_EQ(buffers[0].new_offset, buffers[1].new_offset);
-    ASSERT_FALSE(observe.empty());
 
-    ASSERT_TRUE(simpler::hbg::pack_graph_heap(buffers, fanins, ed_flags, peak, &observe, /*max_conflict_checks=*/1));
+    ASSERT_TRUE(simpler::hbg::pack_graph_heap(buffers, fanins, ed_flags, peak, /*max_conflict_checks=*/1));
     EXPECT_EQ(peak, 3 * kBufferBytes);
     for (const auto &buffer : buffers)
         EXPECT_EQ(buffer.new_offset, buffer.vaddr);
-    EXPECT_TRUE(observe.empty());
 }
 
-TEST_F(HbgHeapPlannerTest, GraphHeapObservesTheLaterUserOfAnEarlierInlineAllocation) {
+TEST_F(HbgHeapPlannerTest, GraphHeapPacksInlineAllocationsUsingExecutionLifetimes) {
     // Allocation 0 has no execution access at its owner. Task 1 uses the
     // other buffer first, then task 2 uses the inline allocation's span.
     std::vector<simpler::hbg::HeapBuffer> buffers(2);
@@ -458,11 +453,9 @@ TEST_F(HbgHeapPlannerTest, GraphHeapObservesTheLaterUserOfAnEarlierInlineAllocat
     buffers[1].users = {1};
     const std::vector<std::vector<int32_t>> fanins{{}, {}, {1}};
     uint64_t peak = 0;
-    std::vector<uint8_t> observe;
-    ASSERT_TRUE(simpler::hbg::pack_graph_heap(buffers, fanins, {0, 0, 0}, peak, &observe));
+    ASSERT_TRUE(simpler::hbg::pack_graph_heap(buffers, fanins, {0, 0, 0}, peak));
     EXPECT_EQ(peak, kBufferBytes);
     EXPECT_EQ(buffers[0].new_offset, buffers[1].new_offset);
-    EXPECT_EQ(observe, (std::vector<uint8_t>{0, 0, 1}));
 }
 
 TEST_F(HbgHeapPlannerTest, GraphHeapWaitsForAllReadersAcrossAncestryWords) {
@@ -481,16 +474,12 @@ TEST_F(HbgHeapPlannerTest, GraphHeapWaitsForAllReadersAcrossAncestryWords) {
 
     const std::vector<uint8_t> ed_flags(fanins.size(), 0);
     uint64_t peak = 0;
-    std::vector<uint8_t> observe;
-    ASSERT_TRUE(simpler::hbg::pack_graph_heap(buffers, fanins, ed_flags, peak, &observe));
+    ASSERT_TRUE(simpler::hbg::pack_graph_heap(buffers, fanins, ed_flags, peak));
     EXPECT_EQ(peak, 2 * kBufferBytes);
-    EXPECT_TRUE(observe.empty());
 
     fanins[next_writer].push_back(next_writer - 1);
-    ASSERT_TRUE(simpler::hbg::pack_graph_heap(buffers, fanins, ed_flags, peak, &observe));
+    ASSERT_TRUE(simpler::hbg::pack_graph_heap(buffers, fanins, ed_flags, peak));
     EXPECT_EQ(peak, kBufferBytes);
-    ASSERT_EQ(observe.size(), fanins.size());
-    EXPECT_EQ(observe[next_writer], 1U);
 }
 
 TEST_F(HbgHeapPlannerTest, MultiMinimalUsersIntersectsCompletionAncestors) {
@@ -532,7 +521,7 @@ TEST_F(HbgHeapPlannerTest, MultiMinimalUsersIntersectsCompletionAncestors) {
     EXPECT_NE(addr(left), addr(b));
 }
 
-TEST_F(HbgHeapPlannerTest, ObserveCacheEmptyWhenNoReuseOccurs) {
+TEST_F(HbgHeapPlannerTest, CountsNoReuseForUnorderedBuffers) {
     auto t0 = produce();
     auto t1 = produce();
     (void)t0;
@@ -540,10 +529,9 @@ TEST_F(HbgHeapPlannerTest, ObserveCacheEmptyWhenNoReuseOccurs) {
     HeapPlanStats stats{};
     ASSERT_TRUE(plan(stats));
     EXPECT_EQ(stats.reused_buffer_count, 0u);
-    EXPECT_TRUE(stats.task_observe_cache.empty());
 }
 
-TEST_F(HbgHeapPlannerTest, ObserveCacheMarksOnlyUsersOfReusedBuffers) {
+TEST_F(HbgHeapPlannerTest, CountsReusedBuffersInATaskChain) {
     // T0 writes b0 -> T1 reads b0, writes b1 -> T2 reads b1, writes b2 (reuses b0) -> T3 reads b2.
     auto t0 = produce();
     CoreTaskArgs t1_args;
@@ -563,11 +551,7 @@ TEST_F(HbgHeapPlannerTest, ObserveCacheMarksOnlyUsersOfReusedBuffers) {
     ASSERT_TRUE(plan(stats));
     EXPECT_EQ(stats.planned_heap_bytes, 2 * kBufferBytes);
     EXPECT_EQ(addr(t0), addr(t2, 1));
-    ASSERT_EQ(stats.task_observe_cache.size(), 4u);
-    EXPECT_EQ(stats.task_observe_cache[0], 0u);
-    EXPECT_EQ(stats.task_observe_cache[1], 0u);
-    EXPECT_EQ(stats.task_observe_cache[2], 1u);
-    EXPECT_EQ(stats.task_observe_cache[3], 1u);
+    EXPECT_EQ(stats.reused_buffer_count, 1u);
 }
 
 }  // namespace

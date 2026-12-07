@@ -71,6 +71,7 @@ void core_args(
 template <typename Context, typename Tag>
 TaskId submit_producer(const Tensors &views, const ShapeConfig &config, Context context, Tag tag) {
     CoreTaskArgs producer;
+    producer.launch_spec.set_may_defer(true);
     core_args(producer, views, config, context, tag, 0);
     launch(producer, config);
     return rt_submit_task(kernels(config.mask), producer).task_id();
@@ -82,6 +83,7 @@ void submit_late_notifications(const Tensors &all, const ShapeConfig &config, Co
     TaskId preceding;
     for (int role = 0; role < 4; ++role) {
         CoreTaskArgs task;
+        task.launch_spec.set_may_defer(role == 0 || role == 2);
         core_args(task, all, config, context, tag, role);
         if (preceding.is_valid()) task.set_dependencies(&preceding, 1);
         preceding = rt_submit_aiv_task(2, task).task_id();

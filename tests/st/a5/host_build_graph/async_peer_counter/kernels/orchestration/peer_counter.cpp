@@ -46,6 +46,7 @@ void add_diagnostic(TaskViews &task, const ChipTaskArgs &args, uint32_t row) {
 
 void submit_source(const ChipTaskArgs &args, int64_t context, int64_t epoch, int64_t tag, int64_t pressure) {
     TaskViews waiter;
+    waiter.args.launch_spec.set_may_defer(true);
     add_view(waiter, args, 4, kSignalWords);
     add_view(waiter, args, 3, kReadyWords);
     add_diagnostic(waiter, args, 2 * kMaxRows + 2);
@@ -77,6 +78,7 @@ void submit_receiver(const ChipTaskArgs &args, int64_t context, int64_t epoch, i
     std::array<TaskId, kMaxRows> waiting;
     for (uint32_t row = 0; row < static_cast<uint32_t>(rows); ++row) {
         TaskViews waiter;
+        waiter.args.launch_spec.set_may_defer(true);
         add_view(waiter, args, 2, kSignalWords, row * kSignalWords);
         add_view(waiter, args, 1, kDataWords, row * kRowWords);
         add_diagnostic(waiter, args, row);
