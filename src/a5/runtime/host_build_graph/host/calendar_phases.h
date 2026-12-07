@@ -30,6 +30,7 @@ struct CalendarPhase {
 
     // Ordinary phases carry outer task IDs; Graph phases carry body task IDs.
     int32_t invocation{-1};
+    bool allow_cross_group_handoffs{true};
     std::vector<uint32_t> task_ids;
     std::vector<TaskInput> tasks;
     // Each TaskInput points into its row. Moving the phase transfers ownership
@@ -76,10 +77,7 @@ inline bool valid_outer(const std::vector<TaskInput> &outer, const GraphPlanInpu
     return true;
 }
 
-inline bool build_graph_phase(
-    const HostGraphTemplate &body, int32_t invocation, bool observe_parameters, uint64_t shared_output_observe_bytes,
-    std::vector<CalendarPhase> &phases
-) {
+inline bool build_graph_phase(const HostGraphTemplate &body, int32_t invocation, std::vector<CalendarPhase> &phases) {
     const size_t count = body.tasks.size();
     if (count == 0 || count > INT32_MAX || body.fanin_indices.size() > INT32_MAX ||
         body.fanin_offsets.size() != count + 1 || body.fanin_offsets.front() != 0 ||
@@ -119,8 +117,7 @@ inline bool build_graph_phase(
         task.subtask_count = subtasks;
         task.sync_start = sync;
         task.has_predicate = src.has_predicate;
-        task.observe_cache = src.observe_cache || (observe_parameters && src.reads_parameter) ||
-                             src.min_internal_offset < shared_output_observe_bytes;
+        task.may_defer = src.may_defer;
         task.active_mask = mask;
         task.timing_slot = src.timing_slot;
         phase.task_ids.push_back(static_cast<uint32_t>(id));
@@ -193,10 +190,7 @@ inline bool plan_calendar_phases(
         append_ordinary_phase(outer, std::move(ancestors), local_ids, phases);
 
         const auto &invocation = graph.invocations[shell.graph_invocation];
-        if (!build_graph_phase(
-                graph.templates[invocation.template_index], shell.graph_invocation, shell.observe_cache,
-                invocation.shared_output_observe_bytes, phases
-            ))
+        if (!build_graph_phase(graph.templates[invocation.template_index], shell.graph_invocation, phases))
             return false;
         scheduled[invocation.shell_task_id] = true;
     }

@@ -720,7 +720,7 @@ void release_scheduler_state(Runtime *runtime) {
 int create_scheduler_state(
     Runtime *runtime, const HostApi *api, SharedMemoryHandle &host_sm_handle, int32_t total_tasks,
     uint64_t task_window_size, const GraphCalendarHints &calendar_hints,
-    const sm_layout::SegmentOffsets &device_segments, void *uploaded_sm, const std::vector<uint8_t> &task_observe_cache
+    const sm_layout::SegmentOffsets &device_segments, void *uploaded_sm, bool enable_peer_hints
 ) {
     release_scheduler_state(runtime);
     if (total_tasks < 0 || task_window_size == 0 || static_cast<uint64_t>(total_tasks) > task_window_size) {
@@ -847,14 +847,25 @@ int create_scheduler_state(
         return PTO_RUNTIME_ERR_INTERNAL;
     return simpler::percounter::publish_calendar_state(
         runtime, api, host_sm_handle, total_tasks, task_metadata, inline_completed_task_refs, calendar_hints,
-        device_segments, uploaded_sm, task_observe_cache
+        device_segments, uploaded_sm, enable_peer_hints
     );
 }
 
 struct HostPreparePlan : RetainedHostPrepareState {
     GraphCalendarHints calendar_hints;
-    std::vector<uint8_t> task_observe_cache;
+    bool enable_peer_hints{false};
 };
+
+bool has_synchronous_full_mix_wave(const OrchestratorState &orch, int32_t total_tasks, int32_t clusters) {
+    bool has_full_wave = false;
+    for (int32_t task = 0; task < total_tasks; ++task) {
+        const auto &slot = orch.sm_header->tasks.storage_at(task).slot;
+        if (slot.task_kind == TaskKind::GRAPH || slot.may_defer || slot.task_attrs.has_predicate()) return false;
+        if (slot.logical_block_num == clusters && slot.active_mask.raw() == 7 && slot.task_attrs.requires_sync_start())
+            has_full_wave = true;
+    }
+    return has_full_wave;
+}
 
 int32_t commit_host_plan(Runtime *runtime, const HostApi *api, HostPreparePlan &plan) {
     void *host_sm = plan.host_sm;
@@ -944,7 +955,7 @@ int32_t commit_host_plan(Runtime *runtime, const HostApi *api, HostPreparePlan &
     always_assert(compacted == image_bytes);
     if (const int rc = create_scheduler_state(
             runtime, api, host_sm_handle, total_tasks, task_capacity, plan.calendar_hints, device_segments, upload_base,
-            plan.task_observe_cache
+            plan.enable_peer_hints
         );
         rc != 0)
         return rc;
@@ -1172,6 +1183,9 @@ int32_t run_host_orchestration(
         return PTO_RUNTIME_ERR_INTERNAL;
     }
 
+    const bool on_a5 = std::strcmp(get_platform(), "a5") == 0;
+    const bool use_full_wave_path = on_a5 && has_synchronous_full_mix_wave(orchestrator, total_tasks, block_dim);
+    plan.enable_peer_hints = on_a5 && !use_full_wave_path;
     if (!simpler::hbg::plan_and_rewrite_host_heap(
             orchestrator, total_tasks, {/*respect_early_dispatch=*/false}, &heap_stats
         )) {
@@ -1231,7 +1245,6 @@ int32_t run_host_orchestration(
     plan.sm_size = sm_size;
     plan.task_capacity = task_capacity;
     plan.heap_bytes = heap_bytes;
-    plan.task_observe_cache = std::move(heap_stats.task_observe_cache);
     plan.image_bytes = image_bytes;
     plan.total_tasks = total_tasks;
     plan.bind_usage = bind_usage;

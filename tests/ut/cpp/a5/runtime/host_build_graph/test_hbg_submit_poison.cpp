@@ -177,6 +177,17 @@ TEST_F(HbgSubmitPoisonTest, EveryDeviceReadFieldIsWrittenOverPoison) {
     EXPECT_EQ(cons_pl.fanin_data()[0], root.task_id().local_id());
 }
 
+TEST(HbgLaunchSpecAbi, TailPaddingDoesNotAffectSyncStart) {
+    LaunchSpec spec;
+    spec.set_require_sync_start(true);
+    auto *storage = reinterpret_cast<unsigned char *>(&spec);
+    storage[sizeof(spec) - 1] = 0xa5;
+    EXPECT_TRUE(spec.require_sync_start());
+    spec.set_require_sync_start(false);
+    EXPECT_FALSE(spec.require_sync_start());
+    EXPECT_EQ(storage[sizeof(spec) - 1], 0xa5);
+}
+
 class HbgSubmitLaunchSpecTest : public HbgSubmitPoisonTest,
                                 public ::testing::WithParamInterface<std::tuple<int, int, bool>> {};
 

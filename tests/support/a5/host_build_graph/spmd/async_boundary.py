@@ -24,6 +24,7 @@ _ASYNC_COMPLETE = 0xC34
 
 @scene_test(level=2, runtime="host_build_graph")
 class TestHbgAsyncBoundary(_spmd.TestHbgSpmdContract):
+    MAY_DEFER = True
     CALLABLE = copy.deepcopy(_spmd.TestHbgSpmdContract.CALLABLE)
     for _kernel in CALLABLE["incores"]:
         if _kernel["func_id"] < 3:

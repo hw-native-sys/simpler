@@ -14,7 +14,7 @@
 #include "orchestration_api.h"
 
 extern "C" __attribute__((visibility("default"))) OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &) {
-    return OrchestrationConfig{.expected_arg_count = 7};
+    return OrchestrationConfig{.expected_arg_count = 8};
 }
 
 extern "C" __attribute__((visibility("default"))) void aicpu_orchestration_entry(const ChipTaskArgs &orch_args) {
@@ -23,6 +23,7 @@ extern "C" __attribute__((visibility("default"))) void aicpu_orchestration_entry
     const auto tasks = static_cast<uint32_t>(orch_args.scalar<int64_t>(2));
     const auto delay = orch_args.scalar<int64_t>(3);
     const auto sync_mode = orch_args.scalar<int64_t>(4);
+    const bool may_defer = orch_args.scalar<int64_t>(5) != 0;
     const uint32_t shape[1] = {(static_cast<uint32_t>(blocks) * 3 + 1) * 16};
     MixedKernels kernels;
     kernels.aic_kernel_id = (mask & 1U) ? 0 : INVALID_KERNEL_ID;
@@ -40,6 +41,7 @@ extern "C" __attribute__((visibility("default"))) void aicpu_orchestration_entry
         args.add_scalar(sync_mode);
         args.launch_spec.set_block_num(blocks);
         args.launch_spec.set_require_sync_start(sync_mode != 0);
+        args.launch_spec.set_may_defer(may_defer);
         rt_submit_task(kernels, args);
     }
     CoreTaskArgs verify;

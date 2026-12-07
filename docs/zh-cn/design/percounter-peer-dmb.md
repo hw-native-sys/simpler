@@ -9,7 +9,7 @@ DMB 提醒让后继在前驱的某个物理执行返回后提前检查依赖。�
 - 启用 MIX 或簇内共享输入就绪时，V0 在向 AICPU 报到前清空本簇的 SSBUF 到达和放行序号。AICPU 收齐有效报到后发布 START。
 - 每条 lane 在报到前绑定 Host 写入的静态日历和计数器地址，并初始化自己的 GM 异步登记区。进入执行范围前仍需观察到 START，以读取 AICPU 发布的拓扑和端点。
 - 只有一个 AIC 前驱的候选行保留入场查数和 300 SYS_CNT 周期复查，无需读 DMB。DMB 开关两侧的候选接收行使用相同的周期复查、DONE 槽和前驱条件。对照实验通过独立构建切换提醒。
-  [日历生成](../../../src/a5/runtime/host_build_graph/host/calendar_image.h) · [启动绑定](../../../src/a5/runtime/host_build_graph/aicpu/supervisor.h)
+  [Host 提醒规划](../../../src/a5/runtime/host_build_graph/host/calendar_peer.cpp) · [启动绑定](../../../src/a5/runtime/host_build_graph/aicpu/supervisor.h)
 
 ## AICore 执行
 

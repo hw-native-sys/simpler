@@ -78,8 +78,9 @@ inline bool collect_calendar_pmu_records(Runtime *runtime, int32_t thread_idx, u
                     continue;
                 }
                 const uint64_t binding = range.binding_offset;
-                const auto *dispatch =
-                    calendar_pmu_table<CalendarDispatch>(image, bytes, binding + row.dispatch_offset, 1);
+                const auto *dispatch = calendar_pmu_table<CalendarDispatch>(
+                    image, bytes, binding + calendar_dispatch_offset(row.dispatch_and_barriers), 1
+                );
                 if (dispatch == nullptr) return false;
                 const auto *extra =
                     calendar_pmu_table<CalendarExecutionExtra>(image, bytes, binding + dispatch->extra_offset, 1);

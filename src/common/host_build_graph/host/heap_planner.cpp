@@ -306,10 +306,7 @@ uint64_t restore_original_offsets(std::vector<HeapBuffer> &buffers, uint64_t bas
 }
 
 // Placement permits overlapping storage only for strictly ordered lifetimes.
-std::vector<uint8_t> cache_observation_tasks(
-    const std::vector<HeapBuffer> &buffers, const std::vector<BufferLifetime> &lifetimes, size_t task_count,
-    uint32_t *reused_count_out = nullptr
-) {
+uint32_t count_reused_buffers(const std::vector<HeapBuffer> &buffers, const std::vector<BufferLifetime> &lifetimes) {
     std::vector<size_t> order;
     order.reserve(buffers.size());
     for (size_t i = 0; i < buffers.size(); ++i) {
@@ -321,7 +318,6 @@ std::vector<uint8_t> cache_observation_tasks(
 
     // The union of physical intervals previously used, in first-use order.
     std::map<uint64_t, uint64_t> earlier_spans;
-    std::vector<uint8_t> observed;
     uint32_t reused = 0;
     for (size_t i : order) {
         const auto &buffer = buffers[i];
@@ -331,9 +327,6 @@ std::vector<uint8_t> cache_observation_tasks(
         if (span != earlier_spans.begin() && std::prev(span)->second > begin) --span;
         if (span != earlier_spans.end() && span->first < end) {
             ++reused;
-            if (observed.empty()) observed.resize(task_count, 0);
-            for (int32_t user : buffer.users)
-                observed[static_cast<size_t>(user)] = 1;
             begin = std::min(begin, span->first);
             do {
                 end = std::max(end, span->second);
@@ -342,8 +335,7 @@ std::vector<uint8_t> cache_observation_tasks(
         }
         earlier_spans.emplace_hint(span, begin, end);
     }
-    if (reused_count_out != nullptr) *reused_count_out = reused;
-    return observed;
+    return reused;
 }
 
 }  // namespace
@@ -394,11 +386,9 @@ const HeapBuffer *find_heap_buffer(const std::vector<HeapBuffer> &buffers, uint6
 
 bool pack_graph_heap(
     std::vector<HeapBuffer> &buffers, const std::vector<std::vector<int32_t>> &fanins,
-    const std::vector<uint8_t> &ed_flags, uint64_t &peak_out, std::vector<uint8_t> *task_observe_cache,
-    uint64_t max_conflict_checks
+    const std::vector<uint8_t> &ed_flags, uint64_t &peak_out, uint64_t max_conflict_checks
 ) {
     peak_out = 0;
-    if (task_observe_cache != nullptr) task_observe_cache->clear();
     if (buffers.empty()) return true;
     if (fanins.size() != ed_flags.size()) return false;
 
@@ -418,10 +408,6 @@ bool pack_graph_heap(
     if (!pack_pure_dag(buffers, lifetimes, order, PACKED_OUTPUT_ALIGN, max_conflict_checks, peak_out) ||
         peak_out > original_peak) {
         peak_out = restore_original_offsets(buffers, 0);
-        return true;
-    }
-    if (task_observe_cache != nullptr) {
-        *task_observe_cache = cache_observation_tasks(buffers, lifetimes, fanins.size());
     }
     return true;
 }
@@ -700,19 +686,12 @@ bool plan_and_rewrite_host_heap(
         desc.packed_buffer_end = reinterpret_cast<void *>(HEAP_VIRTUAL_BASE);
     }
 
-    uint32_t reused_count = 0;
-    std::vector<uint8_t> observed;
-    if (!fell_back_to_raw) {
-        observed = cache_observation_tasks(buffers, lifetimes, static_cast<size_t>(total_tasks), &reused_count);
-    }
-
     if (stats != nullptr) {
         stats->planned_heap_bytes = planned_peak;
         stats->buffer_count = static_cast<uint32_t>(buffers.size());
-        stats->reused_buffer_count = reused_count;
+        stats->reused_buffer_count = fell_back_to_raw ? 0 : count_reused_buffers(buffers, lifetimes);
         stats->estimated_host_bytes = host_bytes;
         stats->fell_back_to_raw = fell_back_to_raw;
-        stats->task_observe_cache = std::move(observed);
         finish_timing(stats);
     }
     return true;

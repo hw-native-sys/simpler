@@ -219,6 +219,18 @@ unchanged. See [L2 Cache Bypass](l2-cache-bypass.md) for the native CANN
 delivery path, why it cannot configure a text-only incore payload, and the
 remaining PTOAS handoff.
 
+### Enabling deferred completion on A5 HBG
+
+Use `args.launch_spec.set_may_defer(true)` for a task that can call
+`get_async_ctx` to register deferred completion. A MIX launch must enable
+the option if any participating role can register it. The default is `false`.
+
+With the declaration set to `false`, the calendar skips checking for
+deferred completion from that producer. Consumers still wait on their
+other inputs, including any deferred completion from other producers.
+Calling `get_async_ctx` without enabling deferred completion reports
+`SIMPLER_ERROR_ASYNC_REGISTRATION_FAILED`.
+
 ### Logical vs physical block_dim
 
 `get_block_num(args)` returns the **logical** block count baked into

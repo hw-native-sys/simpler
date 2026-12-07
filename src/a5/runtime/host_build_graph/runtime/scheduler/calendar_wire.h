@@ -38,9 +38,12 @@ inline constexpr uint32_t CALENDAR_NO_JOIN = UINT32_MAX;
 inline constexpr uint32_t CALENDAR_NO_INPUT_OWNER = UINT32_MAX;
 inline constexpr uint32_t CALENDAR_COUNT_MASK = 0x00ff'ffff;
 
+inline constexpr uint32_t CALENDAR_JOIN_LANE_MASK = 3;
+inline constexpr uint32_t CALENDAR_JOIN_RELEASE_ONLY = 1U << 31;
+
 struct CalendarLocalJoin {
-    uint32_t arrive[3];  // One-based ordinal on the corresponding cluster lane, zero if absent.
-    uint32_t leader_lane;
+    uint32_t arrive[3];    // One-based ordinal on the corresponding cluster lane, zero if absent.
+    uint32_t leader_lane;  // Lane ordinal and optional release-only flag.
 };
 
 // The producer writes the first line and the defer resolver writes the second.
@@ -65,6 +68,14 @@ struct alignas(64) CalendarPmuCell {
 
 static_assert(sizeof(CalendarPmuCell) == 64);
 
+enum class CalendarBarrierKind : uint32_t { None, Cube, Vector, Mix, CubeToMix, VectorToMix };
+
+inline constexpr bool calendar_barrier_participant(CalendarBarrierKind kind, bool cube) {
+    return kind == CalendarBarrierKind::Mix || kind == CalendarBarrierKind::CubeToMix ||
+           kind == CalendarBarrierKind::VectorToMix ||
+           kind == (cube ? CalendarBarrierKind::Cube : CalendarBarrierKind::Vector);
+}
+
 // Per-core ranges reference shared logical rows and per-invocation bindings.
 struct CalendarRangeHeader {
     uint32_t worker_count;
@@ -77,6 +88,9 @@ struct CalendarRangeHeader {
     uint32_t notify_slots_count;
     uint32_t peer_endpoints_offset{0};  // One binding per logical worker when a peer edge exists.
     uint32_t peer_fanouts_offset{0};    // List of distinct SPMD multicast destination sets.
+    uint32_t barrier_kinds_offset{0};   // Barrier operations in DAG order, including cross-group handoffs.
+    uint32_t barrier_count{0};
+    uint32_t has_deferred_tasks{0};
 };
 
 struct alignas(32) CalendarRange {
@@ -92,7 +106,10 @@ struct alignas(32) CalendarRange {
     uint32_t graph_shell_id;
     uint32_t phase_row_offset;  // Rows on this worker before this range, within this phase.
     uint32_t pmu_offset;        // Optional, per invocation, one cell per packed row.
+    uint32_t flags;
 };
+
+inline constexpr uint32_t CALENDAR_RANGE_PLAIN_CALLS = 1U << 0;
 
 enum : uint16_t {
     CALENDAR_EXEC_ROLE_MASK = 3,
@@ -108,24 +125,21 @@ enum : uint16_t {
     CALENDAR_EXEC_SPMD_WAIT = 1 << 11,
     CALENDAR_EXEC_SPMD_SEND = 1 << 12,
     CALENDAR_EXEC_PACED_WAIT = 1 << 13,
-    CALENDAR_EXEC_OBSERVE_CACHE = 1 << 15,
+    CALENDAR_EXEC_BARRIER_RECEIVE = 1 << 14,  // MIX entry on receiving lanes. Handoffs omit task timing.
+    CALENDAR_EXEC_COMPLETION_BARRIER = 1 << 15,
 };
 
+inline constexpr uint16_t CALENDAR_EXEC_SEPARATE_INPUT = CALENDAR_EXEC_BARRIER_RECEIVE | CALENDAR_EXEC_INPUT_OWNER |
+                                                         CALENDAR_EXEC_INPUT_FOLLOWER | CALENDAR_EXEC_FANIN |
+                                                         CALENDAR_EXEC_PEER | CALENDAR_EXEC_SPMD_WAIT;
+
 struct alignas(16) CalendarExecutionRow {
-    uint32_t dispatch_offset;
-    uint32_t mix_delta;  // Join delta, helper begin, or a follower's input owner ordinal.
+    uint32_t dispatch_and_barriers;  // The aligned binding offset also carries the barrier kinds and release flag.
+    uint32_t mix_delta;              // Join delta, helper begin, or a follower's input owner ordinal.
     uint16_t block_index;
     uint16_t block_count;
     uint16_t wait_count;
     uint16_t flags;
-};
-
-struct alignas(32) CalendarDispatch {
-    uint64_t kernel_entry;
-    uint64_t args_address;
-    uint64_t done_add_cmd;
-    uint32_t waits_offset;
-    uint32_t extra_offset;
 };
 
 inline constexpr uint32_t CALENDAR_PREFETCH_LINE_BYTES = 64;
@@ -136,6 +150,57 @@ struct CalendarArgumentPrefetch {
     uint16_t tensor_bytes;
 };
 
+inline constexpr uint64_t calendar_argument_prefetch_word(CalendarArgumentPrefetch prefetch) {
+    return uint64_t{prefetch.tensor_distance} | (uint64_t{prefetch.argument_bytes} << 32) |
+           (uint64_t{prefetch.tensor_bytes} << 48);
+}
+
+#if defined(__CCE_AICORE__)
+__aicore__
+#endif
+    inline constexpr CalendarArgumentPrefetch calendar_decode_argument_prefetch(uint64_t word) {
+    return {static_cast<uint32_t>(word), static_cast<uint16_t>(word >> 32), static_cast<uint16_t>(word >> 48)};
+}
+
+struct alignas(16) CalendarWait {
+    uint64_t read_cmd;
+    uint64_t target;
+};
+
+struct alignas(CALENDAR_PREFETCH_LINE_BYTES) CalendarDispatch {
+    uint64_t kernel_entry;
+    uint64_t args_address;
+    uint64_t done_add_cmd;
+    uint32_t waits_offset;
+    uint32_t extra_offset;
+    uint64_t prefetch_word{0};
+    CalendarWait inline_wait{};
+};
+
+inline constexpr uint32_t CALENDAR_BARRIER_TAG_MASK = 3;
+inline constexpr uint32_t CALENDAR_BARRIER_EXIT_SHIFT = 2;
+// A MIX producer has a same-range successor whose only pending input is this release.
+inline constexpr uint32_t CALENDAR_CUBE_LATE_RELEASE = 1U << 4;
+inline constexpr uint32_t CALENDAR_DISPATCH_OFFSET_MASK = ~(static_cast<uint32_t>(alignof(CalendarDispatch)) - 1);
+static_assert((CALENDAR_DISPATCH_OFFSET_MASK & CALENDAR_CUBE_LATE_RELEASE) == 0);
+
+#if defined(__CCE_AICORE__)
+__aicore__
+#endif
+    inline constexpr uint32_t calendar_dispatch_offset(uint32_t packed) {
+    return packed & CALENDAR_DISPATCH_OFFSET_MASK;
+}
+
+#if defined(__CCE_AICORE__)
+__aicore__
+#endif
+    inline constexpr CalendarBarrierKind calendar_decode_barrier(uint32_t tag, bool cube, bool entry) {
+    if (tag == 1) return CalendarBarrierKind::Mix;
+    if (tag == 2) return cube ? CalendarBarrierKind::Cube : CalendarBarrierKind::Vector;
+    if (tag == 3) return cube == entry ? CalendarBarrierKind::VectorToMix : CalendarBarrierKind::CubeToMix;
+    return CalendarBarrierKind::None;
+}
+
 struct CalendarExecutionExtra {
     uint32_t task_id;
     uint32_t local_task_id;
@@ -143,7 +208,9 @@ struct CalendarExecutionExtra {
     int32_t timing_slot{TASK_TIMING_SLOT_NONE};
     uint64_t shell_add_cmd;
     uint64_t predicate_address;
-    CalendarArgumentPrefetch prefetch;
+    uint32_t barrier_defer_wait_offset{0};
+    uint32_t barrier_defer_wait_count{0};
+    uint32_t may_defer{0};
 };
 
 // Only a selected dispatch has this larger extra. Worker numbers and ordinals
@@ -201,11 +268,6 @@ inline constexpr uint32_t CALENDAR_FUSED_FANIN_MAX_PRODUCERS = 4;
 inline constexpr uint32_t CALENDAR_FOLLOWER_DONE_INTERVAL = 64;
 inline constexpr uint32_t CALENDAR_FOLLOWER_FANIN_INTERVAL = 2 * CALENDAR_FOLLOWER_DONE_INTERVAL;
 
-struct alignas(16) CalendarWait {
-    uint64_t read_cmd;
-    uint64_t target;
-};
-
 struct CalendarSpmdPeerExtra {
     CalendarExecutionExtra execution;
     CalendarWait completion;
@@ -220,16 +282,19 @@ struct CalendarDispatchPatch {
     uint32_t predicate_extra_offset;
 };
 
-static_assert(sizeof(CalendarRangeHeader) == 40 && sizeof(CalendarPeerFanout) == 16);
+static_assert(sizeof(CalendarRangeHeader) == 52 && sizeof(CalendarPeerFanout) == 16);
+static_assert(std::is_trivially_copyable_v<CalendarRangeHeader> && std::is_standard_layout_v<CalendarRangeHeader>);
 static_assert(sizeof(CalendarRange) == 64);
 static_assert(sizeof(CalendarExecutionRow) == 16);
-static_assert(sizeof(CalendarDispatch) == 32);
+static_assert(std::is_trivially_copyable_v<CalendarExecutionRow> && std::is_standard_layout_v<CalendarExecutionRow>);
+static_assert(sizeof(CalendarDispatch) == CALENDAR_PREFETCH_LINE_BYTES);
+static_assert(std::is_trivially_copyable_v<CalendarDispatch> && std::is_standard_layout_v<CalendarDispatch>);
 static_assert(sizeof(CalendarArgumentPrefetch) == 8);
-static_assert(sizeof(CalendarExecutionExtra) == 40);
+static_assert(sizeof(CalendarExecutionExtra) == 48);
 static_assert(
     std::is_trivially_copyable_v<CalendarExecutionExtra> && std::is_standard_layout_v<CalendarExecutionExtra>
 );
-static_assert(sizeof(CalendarPeerExtra) == 48 && offsetof(CalendarPeerExtra, execution) == 0);
+static_assert(sizeof(CalendarPeerExtra) == 56 && offsetof(CalendarPeerExtra, execution) == 0);
 static_assert(std::is_trivially_copyable_v<CalendarPeerExtra> && std::is_standard_layout_v<CalendarPeerExtra>);
 static_assert(sizeof(CalendarPeerEndpoint) == 16 && sizeof(CalendarPeerSend) == 8);
 static_assert(sizeof(CalendarWait) == 16);

@@ -48,9 +48,6 @@ struct HeapPlanStats {
     uint64_t plan_ns{0};
     uint64_t estimated_host_bytes{0};  // Includes estimated space for work refused before allocation.
     bool fell_back_to_raw{false};
-    // Per-task flag (1 = task accesses a heap buffer whose physical storage overlaps
-    // a strictly-earlier buffer in the same run). Empty when no reuse occurred.
-    std::vector<uint8_t> task_observe_cache;
 };
 
 // Split a contiguous allocation range [base, end) into per-tensor buffers at the
@@ -69,7 +66,7 @@ const HeapBuffer *find_heap_buffer(const std::vector<HeapBuffer> &buffers, uint6
 // or would grow the heap.
 bool pack_graph_heap(
     std::vector<HeapBuffer> &buffers, const std::vector<std::vector<int32_t>> &fanins,
-    const std::vector<uint8_t> &ed_flags, uint64_t &peak_out, std::vector<uint8_t> *task_observe_cache = nullptr,
+    const std::vector<uint8_t> &ed_flags, uint64_t &peak_out,
     uint64_t max_conflict_checks = kDefaultHeapPlannerMaxConflictChecks
 );
 

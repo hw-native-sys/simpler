@@ -66,6 +66,9 @@ struct alignas(128) PercounterCounter {
     uint64_t arguments_address;
     uint64_t predicate_address;
     CalendarArgumentPrefetch prefetch;
+    uint64_t calendar_barrier_defer_pending;
+    uint64_t calendar_barrier_sim_arrived;
+    uint64_t calendar_barrier_sim_entered;
 };
 static_assert(sizeof(PercounterCounter) == 128);
 

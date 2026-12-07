@@ -40,6 +40,7 @@ def require_fresh_calendar(worker, previous_count):
 class TestHbgSpmdContract(SceneTestCase):
     RTOL = 0
     ATOL = 0
+    MAY_DEFER = False
 
     CALLABLE = {
         "orchestration": {
@@ -108,6 +109,7 @@ class TestHbgSpmdContract(SceneTestCase):
             Scalar("tasks", params["tasks"]),
             Scalar("tail_delay", params["tail_delay"]),
             Scalar("sync_mode", params.get("sync_mode", 0)),
+            Scalar("may_defer", int(self.MAY_DEFER)),
         )
 
     def compute_golden(self, args, params):

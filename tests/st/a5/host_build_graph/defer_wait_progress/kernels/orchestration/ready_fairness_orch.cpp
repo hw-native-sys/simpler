@@ -24,11 +24,13 @@ extern "C" __attribute__((visibility("default"))) void aicpu_orchestration_entry
     always_assert(chain_width != 0);
     const auto &out = args.tensor(0).ref();
     CoreTaskArgs waiter_args;
+    waiter_args.launch_spec.set_may_defer(true);
     waiter_args.add_no_dep(out);
     waiter_args.add_scalar(0, 0, chain_width);
     const TaskId waiter = rt_submit_aic_task(1, waiter_args).task_id();
     always_assert(waiter.local_id() == 0);
     CoreTaskArgs started_args;
+    started_args.launch_spec.set_may_defer(true);
     started_args.add_no_dep(out);
     started_args.add_scalar(3, 0, chain_width);
     const TaskId started = rt_submit_aiv_task(0, started_args).task_id();
@@ -37,6 +39,7 @@ extern "C" __attribute__((visibility("default"))) void aicpu_orchestration_entry
     std::vector<TaskId> tails(chain_width, started);
     for (uint32_t index = 0; index < count; ++index) {
         CoreTaskArgs work;
+        work.launch_spec.set_may_defer(index == 0);
         work.add_no_dep(out);
         work.add_scalar(1, index, chain_width);
         const uint32_t chain = index % chain_width;

@@ -64,7 +64,7 @@ static inline __aicore__ void percounter_observe_cache_line(volatile __gm__ void
     percounter_observe_cache_line(const_cast<__gm__ void *>(address));
 }
 
-/** Invalidate the whole data cache at a run boundary. */
+/** Invalidate the whole data cache and order subsequent reads. */
 static inline __aicore__ void percounter_observe_data_cache(__gm__ void *address) {
     simpler::percounter::percounter_scalar_memory_issue(
         simpler::percounter::ProfilePhase::DcciEntire, 1, [=]() __aicore__ {
@@ -151,9 +151,10 @@ percounter_gm_store(__gm__ volatile int64_t &value, int64_t desired, int order =
     );
 }
 
+template <bool Observe = true>
 static inline __aicore__ void
 percounter_gm_store(__gm__ volatile uint64_t &value, uint64_t desired, int order = __ATOMIC_RELEASE) {
-    simpler::percounter::percounter_scalar_memory_issue(
+    simpler::percounter::percounter_scalar_memory_issue<Observe>(
         simpler::percounter::ProfilePhase::AtomicStoreIssue, 1, [=, &value]() __aicore__ {
 #if defined(__CCE_AICORE__)
             (void)order;
@@ -227,11 +228,12 @@ static inline __aicore__ int64_t percounter_gm_compare_exchange(
     );
 }
 
+template <bool Observe = true>
 static inline __aicore__ uint64_t percounter_gm_compare_exchange(
     __gm__ volatile uint64_t &value, uint64_t expected, uint64_t desired, int success_order = __ATOMIC_ACQ_REL,
     int failure_order = __ATOMIC_ACQUIRE
 ) {
-    return simpler::percounter::percounter_scalar_memory_result(
+    return simpler::percounter::percounter_scalar_memory_result<Observe>(
         simpler::percounter::ProfilePhase::AtomicCas, [=, &value]() __aicore__ {
 #if defined(__CCE_AICORE__)
             (void)success_order;

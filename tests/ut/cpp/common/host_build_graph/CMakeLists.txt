@@ -185,7 +185,8 @@ hbg_case(test_hbg_bind_ledger.cpp
 if(TARGET test_a5_hbg_bind_ledger)
     target_link_libraries(test_a5_hbg_bind_ledger PRIVATE ${CMAKE_DL_LIBS})
     target_sources(test_a5_hbg_bind_ledger PRIVATE
-        ${SIMPLER_SRC}/a5/runtime/host_build_graph/host/profiling.cpp)
+        ${A5_HBG_CALENDAR_SOURCES}
+        ${A5_HBG_DIR}/host/profiling.cpp)
 endif()
 
 # Which maker states the caller device buffers a run produces. a2a3's does; a5's makes no such

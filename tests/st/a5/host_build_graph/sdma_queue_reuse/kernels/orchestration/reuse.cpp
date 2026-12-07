@@ -26,7 +26,9 @@ extern "C" __attribute__((visibility("default"))) void aicpu_orchestration_entry
     task.add_scalar(args.scalar<uint64_t>(0), args.scalar<uint64_t>(1), posts, lanes);
     task.launch_spec.set_block_num(lanes);
     task.launch_spec.set_require_sync_start(true);
+    task.launch_spec.set_may_defer(true);
     const TaskId submitted = rt_submit_aiv_task(0, task).task_id();
+    task.launch_spec.set_may_defer(false);
     task.set_dependencies(&submitted, 1);
     task.launch_spec.set_require_sync_start(false);
     (void)rt_submit_aiv_task(1, task);

@@ -127,18 +127,18 @@ percounter_scalar_memory_result_runtime(ProfilePhase kind, Operation operation) 
     return percounter_scalar_observed_result(trace, kind, operation);
 }
 
-template <typename Operation>
+template <bool Observe = true, typename Operation>
 static inline __aicore__ __attribute__((always_inline)) void percounter_scalar_memory_issue(
     [[maybe_unused]] ProfilePhase kind, [[maybe_unused]] uint32_t calls, Operation operation
 ) {
-    if constexpr (profile_compiled) percounter_scalar_memory_issue_runtime(kind, calls, operation);
+    if constexpr (profile_compiled && Observe) percounter_scalar_memory_issue_runtime(kind, calls, operation);
     else operation();
 }
 
-template <typename Operation>
+template <bool Observe = true, typename Operation>
 static inline __aicore__ __attribute__((always_inline)) auto
 percounter_scalar_memory_result([[maybe_unused]] ProfilePhase kind, Operation operation) {
-    if constexpr (profile_compiled) return percounter_scalar_memory_result_runtime(kind, operation);
+    if constexpr (profile_compiled && Observe) return percounter_scalar_memory_result_runtime(kind, operation);
     else return operation();
 }
 
