@@ -348,7 +348,7 @@ public:
             retire_run_fence(prepared);
             prepared.resources_owned = false;
         }
-        return DrainOutcome{rc, 0, prepared.physical_complete};
+        return DrainOutcome{rc, drain_result.diagnostics_rc, prepared.physical_complete};
     }
 
 private:
@@ -1237,6 +1237,50 @@ TEST_F(NativeAdmissionTest, SkippedDeviceRunCanFinalizeAndReuseItsSlot) {
         },
         ::testing::ExitedWithCode(0), ""
     );
+}
+
+TEST_F(NativeAdmissionTest, DirectJoinedLaunchChecksDiagnosticsOnEitherRun) {
+    class JoinRunner : public Runner {
+    public:
+        using Runner::note_whole_operator_boundary;
+    };
+    enum class Diagnostic { Off, L0, Pmu };
+    const auto configure = [](CallConfig &config, Diagnostic channel) {
+        config.enable_l0_swimlane = channel == Diagnostic::L0;
+        config.enable_pmu = channel == Diagnostic::Pmu;
+    };
+    for (const auto &[before, after] :
+         {std::pair{Diagnostic::Off, Diagnostic::Off}, std::pair{Diagnostic::L0, Diagnostic::Off},
+          std::pair{Diagnostic::Off, Diagnostic::L0}, std::pair{Diagnostic::L0, Diagnostic::L0},
+          std::pair{Diagnostic::Pmu, Diagnostic::Off}, std::pair{Diagnostic::Off, Diagnostic::Pmu},
+          std::pair{Diagnostic::Pmu, Diagnostic::Pmu}, std::pair{Diagnostic::L0, Diagnostic::Pmu}}) {
+        SCOPED_TRACE(
+            ::testing::Message() << "predecessor=" << static_cast<int>(before)
+                                 << ", successor=" << static_cast<int>(after)
+        );
+        JoinRunner runner;
+        if (!supports_joined_native_launch_ctx(&runner)) GTEST_SKIP() << "runtime has no joined launch";
+        Attempt pred(runner, 0, 10), succ(runner, 1, 20);
+        configure(pred.config, before);
+        configure(succ.config, after);
+        pred.descriptor.joinable_boundary = 1;
+        ASSERT_EQ(pred.prepare(), 0);
+        ASSERT_EQ(simpler_launch_run(&runner, pred.storage), 0);
+        ASSERT_EQ(succ.prepare(), 0);
+        auto *pred_state = static_cast<NativeRunContext<DeviceRunnerBase> *>(pred.storage);
+        runner.note_whole_operator_boundary(*pred_state->active_execution->prepared);
+        EXPECT_EQ(supports_joined_diagnostic_launch_ctx(&runner, succ.storage, pred.storage), 0);
+        if (before == Diagnostic::Off && after == Diagnostic::Off) {
+            EXPECT_EQ(simpler_launch_run_joined(&runner, succ.storage, pred.storage), 0);
+            EXPECT_EQ(runner.launch_calls, 2);
+            continue;
+        }
+        EXPECT_EQ(simpler_launch_run_joined(&runner, succ.storage, pred.storage), PTO_RUNTIME_ERR_UNSUPPORTED);
+        EXPECT_EQ(runner.launch_calls, 1);
+        ASSERT_EQ(simpler_finalize_run(&runner, pred.storage), 0);
+        ASSERT_EQ(simpler_launch_run(&runner, succ.storage), 0);
+        EXPECT_EQ(runner.launch_calls, 2);
+    }
 }
 
 TEST_F(NativeAdmissionTest, SuccessfulExplicitObservationDoesNotReadThePrivateResult) {
@@ -2998,6 +3042,34 @@ TEST_F(NativeAdmissionTest, EscapingDrainExceptionStopsAdmissionAndPreservesReso
             },
             ::testing::ExitedWithCode(0), ""
         );
+    }
+}
+
+TEST_F(NativeAdmissionTest, L0SetupFailureIsDeliveredAfterBusinessOutputAndPreservesGraphErrors) {
+    FencedCompletionRunner runner;
+    runner.use_inout_argument();
+    int epoch = 10;
+    for (const int graph_rc : {0, -100}) {
+        Attempt active(runner, 0, epoch++);
+        runner.published_error = graph_rc;
+        runner.drain_result = DrainOutcome::device_complete(SIMPLER_RUNTIME_ERR_L0_INITIALIZATION);
+        ASSERT_EQ(active.prepare(), 0);
+        auto upload = std::find_if(control().uploads.rbegin(), control().uploads.rend(), [&](const auto &item) {
+            return item.second == active.bytes.data();
+        });
+        ASSERT_NE(upload, control().uploads.rend());
+        void *output_backing = upload->first;
+        ASSERT_EQ(simpler_launch_run(&runner, active.storage), 0);
+        std::memset(output_backing, 0x42, active.bytes.size());
+        ASSERT_EQ(simpler_poll_run(&runner, active.storage), SIMPLER_NATIVE_RUN_POLL_COMPLETE);
+        control().stream_sync_rc = graph_rc;
+        ASSERT_EQ(simpler_wait_run(&runner, active.storage), graph_rc);
+        EXPECT_EQ(
+            simpler_finalize_run(&runner, active.storage), graph_rc ? graph_rc : SIMPLER_RUNTIME_ERR_L0_INITIALIZATION
+        );
+        if (graph_rc == 0) EXPECT_EQ(active.bytes, std::vector<uint8_t>(active.bytes.size(), 0x42));
+        EXPECT_TRUE(active.empty());
+        if (graph_rc == 0) EXPECT_TRUE(runner.accepts_new_run());
     }
 }
 
@@ -6046,8 +6118,8 @@ public:
 TEST_F(NativeAdmissionTest, MixedCaptureDiagnosticsRefuseBeforeAnySharedPoolMutation) {
     const bool args_dump_supported = args_dump_capture_supported_impl() != 0;
     unsigned checked = 0;
-    for (unsigned selection = 1; selection < 16; ++selection) {
-        if ((selection & (selection - 1)) == 0) continue;
+    for (unsigned selection = 1; selection < 32; ++selection) {
+        if ((selection & (selection - 1)) == 0 && (selection & 16) == 0) continue;
         if (!args_dump_supported && (selection & 4) != 0) continue;
         ++checked;
         SCOPED_TRACE(selection);
@@ -6059,6 +6131,7 @@ TEST_F(NativeAdmissionTest, MixedCaptureDiagnosticsRefuseBeforeAnySharedPoolMuta
         attempt.config.enable_pmu = (selection & 2) != 0 ? 2 : 0;
         attempt.config.enable_dump_args = (selection & 4) != 0 ? static_cast<int>(DumpArgsLevel::FULL) : 0;
         attempt.config.enable_chip_swimlane = (selection & 8) != 0 ? 4 : 0;
+        attempt.config.enable_l0_swimlane = (selection & 16) != 0;
         std::strcpy(attempt.config.output_prefix, "unused-mixed-diagnostic-refusal");
         const auto pmu_starts = control().pmu_start_calls;
         EXPECT_EQ(attempt.prepare(), PTO_RUNTIME_ERR_UNSUPPORTED);
@@ -6067,7 +6140,7 @@ TEST_F(NativeAdmissionTest, MixedCaptureDiagnosticsRefuseBeforeAnySharedPoolMuta
         EXPECT_EQ(control().pmu_start_calls, pmu_starts);
     }
     RecordProperty("mixed_selections_checked", checked);
-    EXPECT_EQ(checked, args_dump_supported ? 11u : 4u);
+    EXPECT_EQ(checked, args_dump_supported ? 27u : 12u);
 }
 }  // namespace native_admission_test
 

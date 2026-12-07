@@ -1941,6 +1941,10 @@ static int prepare_native_run(
         return PTO_RUNTIME_ERR_INTERNAL;
     }
     DeviceRunnerBase *runner = static_cast<DeviceRunnerBase *>(ctx);
+    if (config->enable_l0_swimlane) {
+        const int rc = runner->validate_l0_ring_size(config->l0_ring_size_mib);
+        if (rc != 0) return rc;
+    }
     const int context_rc = runner->validate_current_context();
     if (context_rc != 0) return context_rc;
     if (runner->execution_mode_latch().is_kernel()) {
@@ -2437,6 +2441,11 @@ int simpler_launch_run_joined(DeviceContextHandle ctx, RuntimeHandle runtime, Ru
     // nothing: the run is still Prepared and still launchable once it reaches
     // the front. Only a malformed request is an error.
     if (joined_native_launch_supported_impl() == 0) return PTO_RUNTIME_ERR_UNSUPPORTED;
+    // Direct native callers share the lane's diagnostic pair and collector-capacity checks.
+    if ((state->config.diagnostics_any() || ahead->config.diagnostics_any()) &&
+        !supports_joined_diagnostic_launch_ctx(ctx, runtime, predecessor)) {
+        return PTO_RUNTIME_ERR_UNSUPPORTED;
+    }
     if (!state->runner->ready_to_join_launch()) {
         LOG_INFO(
             "simpler_launch_run_joined: the runner cannot order a run behind another right now (%s)", state->trace_attrs
@@ -2818,7 +2827,12 @@ int simpler_wait_run(DeviceContextHandle ctx, RuntimeHandle runtime) {
     if (drain.device_rc == SIMPLER_NATIVE_RUN_WAIT_INCOMPLETE && !drain.physical_complete)
         return SIMPLER_NATIVE_RUN_WAIT_INCOMPLETE;
     if (!drain.physical_complete) quarantine_undrained_run(*state->runner, drain.device_rc);
-    if (state->completion_rc == 0) state->completion_rc = drain.combined();
+    // Defer L0 setup and publication errors until graph validation, output delivery and cleanup finish.
+    if (drain.physical_complete && drain.device_rc == 0 && is_l0_capture_error(drain.diagnostics_rc)) {
+        state->l0_capture_rc = drain.diagnostics_rc;
+    } else if (state->completion_rc == 0) {
+        state->completion_rc = drain.combined();
+    }
     if (state->completion_rc != 0) state->runner->invalidate_arena_initialization();
     state->result_observed = true;
     state->physical_complete = state->physical_complete || drain.physical_complete;
@@ -3208,6 +3222,7 @@ static int finalize_native_run(
         state->runner->free_tensor(state->retired_host_staging);
         state->retired_host_staging = nullptr;
     }
+    const int l0_capture_rc = state->l0_capture_rc;
     state->runner->release_native_run_observation(state);
     destroy_native_run_context(state);
     emit_native_run_host_wall(trace_inv, trace_hid, trace_start_ns, trace_attrs);
@@ -3222,6 +3237,7 @@ static int finalize_native_run(
     // caller learns of it.
     if (reclaim_rc != 0) return reclaim_rc;
     if (result_release_rc != 0) return result_release_rc;
+    if (l0_capture_rc != 0) return l0_capture_rc;
     if (no_submission && !launched) publish_released_preparation(state, run_epoch);
     return (launched || caller_owned) ? execution_rc : 0;
 } catch (...) {

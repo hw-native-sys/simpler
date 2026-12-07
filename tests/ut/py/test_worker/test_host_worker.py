@@ -815,6 +815,7 @@ def test_start_hierarchical_passes_each_chip_its_published_resource_grant(monkey
         def get_orchestrator(self):
             return object()
 
+    depth_options: dict[str, Any] = {} if automatic else {"pipeline_depth": 2}
     worker = Worker(
         level=3,
         device_ids=[0, 1],
@@ -822,7 +823,7 @@ def test_start_hierarchical_passes_each_chip_its_published_resource_grant(monkey
         platform="a2a3",
         runtime="host_build_graph",
         device_ips=None,
-        **({} if automatic else {"pipeline_depth": 2}),
+        **depth_options,
     )
     directory = worker_mod._AUTOMATIC_IDENTITY_DIRECTORY_SETS
     depths = (directory, directory) if automatic else ((2, 1) if undersized else (2, 2))
@@ -1448,7 +1449,7 @@ class _TwoFrameLoopHarness:
     def admissible_sets(self, index: int) -> int:
         return _mailbox_load_i32(self.mailbox_addr + self._entry_offset(index) + worker_mod._OFF_ENTRY_ADMISSIBLE_SETS)
 
-    def publish(
+    def publish(  # noqa: PLR0913 -- the harness sets individual fields of the dispatched frame
         self,
         index: int,
         dispatch_id: int,
@@ -1457,6 +1458,7 @@ class _TwoFrameLoopHarness:
         generation: int = 11,
         diagnostics: bool = False,
         chip_swimlane: int = 0,
+        l0_swimlane: int = 0,
         task_slot: Optional[int] = None,
         group_index: int = 0,
         group_size: int = 1,
@@ -1499,8 +1501,9 @@ class _TwoFrameLoopHarness:
         try:
             frame[worker_mod._OFF_TASK_CALLABLE_HASH : worker_mod._OFF_TASK_ARGS_BLOB] = self.digest
             struct.pack_into("=ii", frame, worker_mod._OFF_TASK_ARGS_BLOB, 0, 0)
-            cfg_values = [0] * (6 + 3 * worker_mod.RUNTIME_ENV_RING_COUNT)
+            cfg_values = [0] * (8 + 3 * worker_mod.RUNTIME_ENV_RING_COUNT)
             cfg_values[1] = chip_swimlane
+            cfg_values[2] = l0_swimlane
             cfg_values[3] = int(diagnostics)
             output_prefix = b"/tmp/simpler-test" if diagnostics or chip_swimlane else b""
             worker_mod._CFG_FMT.pack_into(frame, worker_mod._OFF_CONFIG, *cfg_values, output_prefix)
@@ -1653,6 +1656,39 @@ def test_two_frame_swimlane_log_flush_before_completion(monkeypatch, chip_swimla
         harness.wait_state(0, expected)
     finally:
         release.set()
+        harness.close()
+
+
+@pytest.mark.parametrize(
+    ("platform", "runtime", "l0", "expected"),
+    [
+        ("a5", "tensormap_and_ringbuffer", 1, True),
+        ("a5sim", "tensormap_and_ringbuffer", 1, False),
+        ("a5", "host_build_graph", 1, True),
+        ("a5sim", "host_build_graph", 1, False),
+        ("a5", "host_build_graph", 0, False),
+        ("a5", "tensormap_and_ringbuffer", 0, False),
+    ],
+)
+def test_chip_dispatch_marks_only_a5_l0_for_close(platform, runtime, l0, expected):
+    harness = _TwoFrameLoopHarness(chip_platform=platform, chip_runtime=runtime)
+    harness.cw._validate_execution_context = lambda: None
+    try:
+        assert not worker_mod._child_used_a5_l0(harness.shm)
+        harness.publish(0, 1, state=worker_mod._PREPARE_READY, l0_swimlane=l0)
+        harness.start()
+        harness.wait_state(0, worker_mod._FRAME_STAGED)
+        assert worker_mod._child_used_a5_l0(harness.shm) is expected
+        _mailbox_store_i32(harness.state_addr(0), worker_mod._ACTIVATE)
+        assert harness.cw.launched[0].wait(5.0)
+        harness.cw.completed[0].set()
+        harness.wait_state(0, worker_mod._TASK_DONE)
+        harness.publish(1, 2)
+        assert harness.cw.launched[1].wait(5.0)
+        harness.cw.completed[1].set()
+        harness.wait_state(1, worker_mod._TASK_DONE)
+        assert worker_mod._child_used_a5_l0(harness.shm) is expected
+    finally:
         harness.close()
 
 
@@ -9583,7 +9619,7 @@ def test_a_failed_diagnostic_sidecar_write_fails_the_task_not_the_loop(tmp_path)
     try:
         frame[worker_mod._OFF_TASK_CALLABLE_HASH : worker_mod._OFF_TASK_ARGS_BLOB] = digest
         struct.pack_into("=ii", frame, worker_mod._OFF_TASK_ARGS_BLOB, 0, 0)
-        cfg_values = [0] * (6 + 3 * worker_mod.RUNTIME_ENV_RING_COUNT)
+        cfg_values = [0] * (8 + 3 * worker_mod.RUNTIME_ENV_RING_COUNT)
         cfg_values[1] = 4  # enable_chip_swimlane
         worker_mod._CFG_FMT.pack_into(frame, worker_mod._OFF_CONFIG, *cfg_values, str(tmp_path).encode())
         worker_mod._PIPELINE_LEASE_FMT.pack_into(frame, worker_mod._OFF_PIPELINE_LEASE, 0, 0, 11)

@@ -559,6 +559,8 @@ struct ChipRunLaneState {
                 run->error == nullptr && prior_poison == nullptr && joined_failure == nullptr,
                 &run->native_context_destroyed
             );
+        } catch (const L0CaptureFailed &) {
+            if (run->error == nullptr) run->error = std::current_exception();
         } catch (...) {
             finalized = no_submission_released;
             const std::exception_ptr finalize_error = std::current_exception();
@@ -870,6 +872,7 @@ struct ChipRunLaneState {
         const CallConfig &pred = predecessor.config;
         const CallConfig &succ = successor.config;
         if (pred.enable_chip_swimlane != succ.enable_chip_swimlane) return false;
+        if (pred.enable_l0_swimlane != succ.enable_l0_swimlane) return false;
         if (pred.enable_dump_args != succ.enable_dump_args) return false;
         if (pred.enable_pmu != succ.enable_pmu) return false;
         if (pred.enable_dep_gen != succ.enable_dep_gen) return false;

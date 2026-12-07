@@ -1164,17 +1164,10 @@ int simpler_submit_run_on_stream(DeviceContextHandle ctx, RuntimeHandle runtime,
 int supports_joined_native_launch_ctx(DeviceContextHandle ctx);
 
 /**
- * Return nonzero when `successor` may be ordered behind `predecessor` while
- * both collect swimlane diagnostics.
- *
- * Separate from `supports_joined_native_launch_ctx` on purpose. That answer is
- * about the context's ability to order two runs at all and is shared by every
- * runtime that can; this one additionally requires the one runtime whose
- * diagnostics collector can hold two runs open, the same effective swimlane
- * level on both sides, no other diagnostic channel, a collector that is
- * retaining and ready and not fatal, and a free retained bucket. Folding the
- * two would make ordinary non-diagnostic early enqueue depend on swimlane
- * capacity.
+ * Return nonzero when two runs may use joined launch with device diagnostics.
+ * Both runs must have compatible effective settings and each enabled collector
+ * must have capacity for the successor. Pairs with all diagnostics disabled use
+ * the ordinary joined launch path.
  *
  * Read-only and allocation-free: it arms nothing, reserves nothing and takes no
  * device action. A nonzero answer is therefore not a reservation — admission

@@ -27,6 +27,8 @@ from simpler.task_interface import (
     ChipStorageTaskArgs,
     ChipWorker,
     DataType,
+    L0CaptureFailed,
+    RunPreparationRefused,
     TaskArgs,
     Tensor,
     TensorArgType,
@@ -300,11 +302,14 @@ def test_host_control_grant_checked_against_callable_before_import(chip, backing
     assert worker._argument_imports is None
 
 
-def test_clean_native_prepare_refusal_releases_imports_and_allows_retry(chip, backing, monkeypatch):
-    from simpler.task_interface import RunPreparationRefused  # noqa: PLC0415
-
+@pytest.mark.parametrize(
+    "failure",
+    [RunPreparationRefused("prepare_native_run failed with code -1000"), L0CaptureFailed("L0 capture failed")],
+    ids=["prepare_refused", "l0_capture_failed"],
+)
+def test_safe_native_failure_releases_imports_and_allows_retry(chip, backing, monkeypatch, failure):
     worker, handle = chip
-    failure = RunPreparationRefused("prepare_native_run failed with code -1000")
+    args = args_for(backing)
     imports = []
     original = ImportRegistry.materialize
 
@@ -313,16 +318,16 @@ def test_clean_native_prepare_refusal_releases_imports_and_allows_retry(chip, ba
         imports.append(result)
         return result
 
-    def refuse(*_):
+    def fail_run(*_):
         raise failure
 
     monkeypatch.setattr(ImportRegistry, "materialize", materialize)
     with monkeypatch.context() as patch:
-        patch.setattr(worker._impl, "run", refuse)
-        with pytest.raises(RunPreparationRefused) as error:
-            worker.run(handle, args_for(backing))
+        patch.setattr(worker._impl, "run", fail_run)
+        with pytest.raises(type(failure)) as error:
+            worker.run(handle, args)
         assert error.value is failure
     assert imports[0].shm._mmap is None
     assert worker._argument_imports is None
-    worker.run(handle, args_for(backing))
+    worker.run(handle, args)
     assert len(worker._impl.runs) == 1

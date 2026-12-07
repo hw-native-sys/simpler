@@ -106,6 +106,20 @@ TEST(JoinedDiagnosticPairTest, SwimlaneOffOnBothSidesConstrainsNothing) {
         << "a scope-stats-only pair was refused for a swimlane neither run asked for";
 }
 
+TEST(JoinedDiagnosticPairTest, L0RequiresMatchingSettingsForBothRuns) {
+    DfxRunConfig settings;
+    const auto off = JoinedDiagnosticRun::from(settings, 0);
+    settings.enable_l0_swimlane = true;
+    const auto on = JoinedDiagnosticRun::from(settings, 1);
+
+    EXPECT_EQ(classify_joined_diagnostic_pair(false, on, off), JoinedDiagnosticVerdict::kChannelDisagrees);
+    EXPECT_EQ(classify_joined_diagnostic_pair(false, off, on), JoinedDiagnosticVerdict::kChannelDisagrees);
+    EXPECT_EQ(
+        classify_joined_diagnostic_pair(false, JoinedDiagnosticRun::from(settings, 0), on),
+        JoinedDiagnosticVerdict::kConfigurationAgrees
+    );
+}
+
 TEST(JoinedDiagnosticPairTest, EachQueuePairOwnerMustAgreeOnBothSides) {
     // Each owner is compared rather than refused outright: its producers stamp
     // their own run's identity onto what they publish, so two open runs are

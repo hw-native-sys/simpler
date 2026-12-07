@@ -4396,7 +4396,7 @@ int DeviceRunnerBase::validate_caller_stream(rtStream_t caller) {
 bool DeviceRunnerBase::caller_diagnostics_supported(const PreparedExecution &prepared) const {
     const auto &dfx = prepared.dfx;
     if (!dfx.diagnostics_any()) return true;
-    if (dfx.dep_gen_enabled || dfx.output_prefix.empty()) return false;
+    if (dfx.l0_swimlane_enabled() || dfx.dep_gen_enabled || dfx.output_prefix.empty()) return false;
     if (dfx.chip_swimlane_enabled())
         return supports_caller_swimlane() && !dfx.dump_args_enabled() && !dfx.pmu_enabled && !dfx.scope_stats_enabled;
     if (dfx.dump_args_enabled()) return supports_caller_args_dump() && !dfx.pmu_enabled && !dfx.scope_stats_enabled;
@@ -4449,9 +4449,11 @@ int DeviceRunnerBase::finish_caller_submission(ActiveExecution &active) {
     return retire_rc;
 }
 
-int DeviceRunnerBase::queue_run_entry(PreparedExecution &prepared, LaunchProgressSink &sink) {
+int DeviceRunnerBase::queue_run_entry(
+    PreparedExecution &prepared, LaunchProgressSink &sink, std::function<int()> after_publish
+) {
     return submission_storage_[prepared.pipeline_slot]->caller_order->fork(prepared.identity, sink, [&] {
-        const int rc = publish_for_launch(prepared.kernel_args, prepared.streams.aicpu, sink);
+        int rc = publish_for_launch(prepared.kernel_args, prepared.streams.aicpu, sink);
         if (rc == 0 && prepared.kernel_args.args.run_result_data_base != 0) {
             std::lock_guard<std::mutex> lock(run_result_mu_);
             run_result_storage_.at(prepared.identity.run_epoch).initialized = true;
@@ -4459,6 +4461,7 @@ int DeviceRunnerBase::queue_run_entry(PreparedExecution &prepared, LaunchProgres
         if (rc == 0 && prepared.kernel_args.args.device_wall_data_base != 0) {
             device_timing_armed_[prepared.pipeline_slot] = true;
         }
+        if (rc == 0 && after_publish) rc = after_publish();
         return rc;
     });
 }
@@ -5029,6 +5032,7 @@ std::optional<int> DeviceRunnerBase::progress_execution_proofs(ActiveExecution &
 std::optional<int> DeviceRunnerBase::advance_execution_proofs(ActiveExecution &active, bool cooperative) {
     if (active.prepared == nullptr) return PTO_RUNTIME_ERR_INVALID_STATE;
     PreparedExecution &prepared = *active.prepared;
+    if (prepared.retirement_device_rc != 0) return prepared.retirement_device_rc;
     const int timeout_ms = timeout_config_.stream_sync_timeout_ms;
     if (!prepared.physical_complete) {
         const RunBoundaryWait observed = wait_and_retain_run_boundaries(
@@ -5631,7 +5635,7 @@ bool DeviceRunnerBase::classify_joined_diagnostic_run(
     const PreparedExecution &succ, const PreparedExecution &pred, const char **declined_by
 ) const {
     // Configuration first, as one verdict: execution mode, agreeing settings
-    // across all five device owners, and two distinct pipeline slots. Deciding
+    // across all enabled device owners, and two distinct pipeline slots. Deciding
     // it there keeps the resource reads below off a pair its settings have
     // already disqualified -- each capacity read takes its collector's lock,
     // and this runs once per launch attempt.
@@ -5683,6 +5687,10 @@ bool DeviceRunnerBase::every_enabled_owner_can_admit(
     // bank *left*, on the other hand, waits: this is a decline for this round
     // only, re-asked next round, and the banks come back as the runs ahead of
     // it report.
+    if (dfx.l0_swimlane_enabled() && !l0_can_admit_joined_run()) {
+        *declined_by = "L0 capture has no available retained buffer";
+        return false;
+    }
     if (dfx.chip_swimlane_enabled()) {
         if (!chip_swimlane_collector_.can_admit_retained_run()) {
             *declined_by = "chip swimlane has no retained admission free";
@@ -5954,7 +5962,7 @@ bool DeviceRunnerBase::withdraw_unlaunched_collectors_for_run(const DfxRunConfig
     // owner that never admitted this run answers yes, and one that quarantined
     // it or is fatal answers no. The caller needs the distinction because only
     // the first is a restoration of what every waiter already saw.
-    bool restored = true;
+    bool restored = !dfx.l0_swimlane_enabled() || withdraw_l0_run(run_epoch);
     if (dfx.pmu_enabled && pmu_collector_.retains_runs() && !pmu_collector_.recorded_window_open(run_epoch)) {
         // Nothing may escape a rollback path, for the reason given below. A
         // throw is not a proof of release, so it settles the way a refusal does.
@@ -6045,6 +6053,7 @@ int DeviceRunnerBase::flush_diagnostics(int timeout_ms, std::string *error) {
     std::string scope_stats_error;
     std::string dep_gen_error;
     std::string host_graph_error;
+    std::string l0_error;
     bool ok = true;
     // Gated on whether this collector has ever retained, not on whether it
     // retains now: the same reason PMU's arm below is ungated. A failure
@@ -6082,10 +6091,12 @@ int DeviceRunnerBase::flush_diagnostics(int timeout_ms, std::string *error) {
     if (!host_graph_exporter_.flush_retained_runs(remaining_ms(), &host_graph_error)) {
         ok = false;
     }
+    if (!flush_l0_runs(remaining_ms(), &l0_error)) ok = false;
     if (ok) return 0;
     if (error != nullptr) {
         *error = swimlane_error;
-        for (const std::string &part : {dump_error, pmu_error, scope_stats_error, dep_gen_error, host_graph_error}) {
+        for (const std::string &part :
+             {dump_error, pmu_error, scope_stats_error, dep_gen_error, host_graph_error, l0_error}) {
             if (part.empty()) continue;
             if (!error->empty()) *error += "; ";
             *error += part;

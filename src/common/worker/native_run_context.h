@@ -94,6 +94,7 @@ struct NativeRunContext {
     long long runner_trace_start_ns{0};
     uint64_t clock_log_offset{0};
     int completion_rc{-1};
+    int l0_capture_rc{0};
     bool result_observed{false};
     bool physical_complete{false};
     bool execution_retired{false};

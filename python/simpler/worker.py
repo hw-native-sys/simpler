@@ -401,14 +401,14 @@ _OFF_ERROR = 4
 _OFF_CALLABLE = 8
 _OFF_CONFIG = 16
 # Packed CallConfig wire layout — must match call_config.h byte for byte:
-# 6 int32 (aicpu_thread_num, enable_chip_swimlane, enable_dump_args,
-# enable_pmu, enable_dep_gen, enable_scope_stats) + uint64
+# 8 int32 (aicpu_thread_num, enable_chip_swimlane, enable_l0_swimlane,
+# enable_dump_args, enable_pmu, enable_dep_gen, enable_scope_stats, l0_ring_size_mib) + uint64
 # ring sizing overrides (3 per-ring arrays of RUNTIME_ENV_RING_COUNT:
 # ring_task_window, ring_heap, ring_dep_pool) + 1024-byte NUL-terminated
 # output_prefix. Log config travels separately via ChipWorker.init(log_level) —
 # not on per-task wire.
 _RUNTIME_ENV_UINT64_FIELD_COUNT = 3 * RUNTIME_ENV_RING_COUNT
-_CFG_FMT = struct.Struct("=iiiiii" + ("Q" * _RUNTIME_ENV_UINT64_FIELD_COUNT) + "1024s")
+_CFG_FMT = struct.Struct("=8i" + ("Q" * _RUNTIME_ENV_UINT64_FIELD_COUNT) + "1024s")
 # The generation-safe pipeline lease follows CONFIG. Args start after the
 # lease, rounded up to 8 bytes so the first
 # Tensor.data (uint64_t at OFF_ARGS+8) is 8-byte aligned, avoiding
@@ -430,7 +430,7 @@ _DISPOSITION_NONE = 0
 _VALIDATED_ONLY = 1
 _NATIVE_PREPARED = 2
 _TASK_ACCEPTED = 1
-_TASK_PROTOCOL_VERSION = 7
+_TASK_PROTOCOL_VERSION = 8
 
 # A request frame's own header: which run-state entry this payload belongs to,
 # that entry's generation, and this frame's generation — which the child echoes
@@ -477,6 +477,10 @@ _SHUTDOWN_REQUESTED = 1
 # In the reserved gap after the teardown report. Published once by the
 # parent after every chip has confirmed its missions stopped, for this mailbox lifetime.
 _OFF_CCU_PEERS_STOPPED = _OFF_SHUTDOWN - 4
+# The other reserved word in this gap is a sticky child-to-parent signal.
+# An A5 chip that submitted L0 must close its HAL channels serially.
+_OFF_A5_L0_USED = _OFF_SHUTDOWN - 8
+_A5_L0_RUNTIMES = {"tensormap_and_ringbuffer", "host_build_graph"}
 # The chip child's teardown observation. Like the shutdown word it is reserved
 # on every frame so a task-args blob can never reach it, and it is a record
 # rather than a state word because its fields only mean anything together.
@@ -787,6 +791,7 @@ _ROLLBACK_GRACEFUL_TIMEOUT_S = 10.0
 # gets its own, larger budget. Rollback stays at the tighter value above: its
 # wait guards an unlink-only graceful path that is stuck when it exceeds it.
 _CLOSE_CHILD_REAP_TIMEOUT_S = 60.0
+_CLOSE_A5_L0_REAP_TIMEOUT_S = 120.0
 
 
 def _adopt_canonical_collect_across_runs(config: dict) -> dict:
@@ -2500,6 +2505,7 @@ def _config_diagnostics_any(cfg: CallConfig) -> bool:
     """Mirror of `CallConfig::diagnostics_any()`, which nanobind does not bind."""
     return bool(
         cfg.enable_chip_swimlane
+        or cfg.enable_l0_swimlane
         or cfg.enable_dump_args
         or cfg.enable_pmu
         or cfg.enable_dep_gen
@@ -2678,6 +2684,11 @@ def _buffer_field_addr(buf, offset: int) -> int:
     (worker_manager.cpp::read_mailbox_state / write_mailbox_state).
     """
     return ctypes.addressof(ctypes.c_char.from_buffer(buf)) + offset
+
+
+def _child_used_a5_l0(shm: SharedMemory) -> bool:
+    buf = shm.buf
+    return buf is not None and bool(_mailbox_load_i32(_buffer_field_addr(buf, _OFF_A5_L0_USED)))
 
 
 def _request_child_shutdown(buf) -> None:
@@ -4282,6 +4293,8 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                 if import_registry.host_mappings is not None:
                     import_registry.host_mappings.release(staged.identity)
                 raise
+            if staged.config.enable_l0_swimlane and chip_platform == "a5" and chip_runtime in _A5_L0_RUNTIMES:
+                _mailbox_store_i32(mailbox_addr + _OFF_A5_L0_USED, 1)
             raw_disposition = staged.chip_run.preparation_disposition
             disposition = int(getattr(raw_disposition, "value", raw_disposition))
             if disposition not in (_VALIDATED_ONLY, _NATIVE_PREPARED):
@@ -4954,10 +4967,12 @@ def _read_config_from_mailbox(
     (
         aicpu_tn,
         swl,
+        l0_swl,
         dt,
         pmu,
         dep_gen,
         scope_stats,
+        l0_ring_size_mib,
         *ring_values,
         prefix_bytes,
     ) = _CFG_FMT.unpack_from(buf, _OFF_CONFIG)
@@ -4967,10 +4982,12 @@ def _read_config_from_mailbox(
     cfg = CallConfig()
     cfg.aicpu_thread_num = aicpu_tn
     cfg.enable_chip_swimlane = swl
+    cfg.enable_l0_swimlane = bool(l0_swl)
     cfg.enable_dump_args = int(dt)
     cfg.enable_pmu = pmu
     cfg.enable_dep_gen = bool(dep_gen)
     cfg.enable_scope_stats = bool(scope_stats)
+    cfg.l0_ring_size_mib = l0_ring_size_mib
     cfg.runtime_env.ring_task_window = ring_task_window
     cfg.runtime_env.ring_heap = ring_heap
     cfg.runtime_env.ring_dep_pool = ring_dep_pool
@@ -5100,6 +5117,11 @@ def _child_worker_loop(
     global_comm_inits: dict[str, GlobalCommInitCommand] = {}
 
     parent_cancel = MailboxCancellation(_mailbox_load_i32)
+    # A nested orchestration can change both target and config. Relay evidence
+    # from its own children before publishing its result, at every tree level.
+    l0_children = list(inner_worker._next_level_shms)
+    if inner_worker._config.get("platform") == "a5" and inner_worker._config.get("runtime") in _A5_L0_RUNTIMES:
+        l0_children.extend(inner_worker._chip_shms)
 
     def handle_task(task_buf, _entry_buf) -> tuple[int, str]:
         digest = _read_task_digest(task_buf)
@@ -5118,6 +5140,10 @@ def _child_worker_loop(
                 inner_worker.run(orch_fn, args, cfg)
         except Exception as e:  # noqa: BLE001
             return 1, _format_exc(f"child_worker level={inner_worker.level}", e)
+        finally:
+            if l0_children and any(_child_used_a5_l0(shm) for shm in l0_children):
+                _mailbox_store_i32(state_addr + _OFF_A5_L0_USED, 1)
+                l0_children.clear()
         return 0, ""
 
     def handle_control(sub_cmd: int) -> tuple[int, str]:  # noqa: PLR0912
@@ -15199,14 +15225,16 @@ class Worker:
         to here exist now*. Raises ``RuntimeError`` when a promised file is
         missing, when a child reports a failure, or when the wait ran out.
 
-        What counts as success is the collector's own rule, and the six that
-        retain runs answer differently:
+        Each retaining collector reports completion according to its output format:
 
         - the **chip swimlane** artifact carries its own verdict, so a
           published partial counts as success — the file says it is partial.
           A fatal collector fails this call even when no epoch carries a
           verdict yet: a writer that dies before sealing anything leaves no
           row and no file.
+        - **A5 L0 swimlane** waits for the raw files and manifest of each
+          retired capture. A rejected cursor range or a publication failure
+          fails the flush. A continuous capture uses best-effort ring data.
         - **PMU** writes a CSV, which has nowhere to record that. So a PMU run
           whose records or transport cut could not be proved complete fails
           this call even though its rows were published, and a PMU failure is
@@ -17699,8 +17727,9 @@ class Worker:
         deadline: float,
         report_pids: set[int] | None = None,
         reports: dict[int, TeardownReport] | None = None,
+        l0_deadline: float | None = None,
     ) -> None:
-        """Reap + free every child across ALL groups within one shared deadline.
+        """Reap all groups together, allowing only L0 users a longer normal close.
 
         SHUTDOWN must already have been broadcast to every group (see
         ``_broadcast_child_shutdown``): this polls every still-pending pid from
@@ -17749,10 +17778,15 @@ class Worker:
                 else:
                     still.append((g, i))
             pending = still
-            if pending and _monotonic() <= deadline:
+            if pending and _monotonic() > deadline:
+                if l0_deadline is None:
+                    break
+                # Leave expired siblings in their groups for the retry journal. Only
+                # the children with serial HAL teardown get the remainder of the grace.
+                pending = [(g, i) for g, i in pending if _child_used_a5_l0(groups[g][0][i])]
+                deadline, l0_deadline = l0_deadline, None
+            if pending:
                 _sleep(_STARTUP_POLL_INTERVAL_S)
-            else:
-                break
         survivors: list[int] = []
         for g, (shms, pids) in enumerate(groups):
             n = min(len(shms), len(pids))
@@ -17922,8 +17956,13 @@ class Worker:
             return None
         return RuntimeError("Worker.close(): " + "; ".join(errors))
 
-    def _reclaim_child_groups(self, deadline: float) -> None:
-        """One waitpid→mailbox-release sequence shared by abort and close."""
+    def _reclaim_child_groups(self, deadline: float | None) -> None:
+        """Use the rollback deadline if supplied, or start the normal shutdown grace."""
+        l0_deadline = None
+        if deadline is None:
+            shutdown_at = _monotonic()
+            deadline = shutdown_at + _CLOSE_CHILD_REAP_TIMEOUT_S
+            l0_deadline = shutdown_at + _CLOSE_A5_L0_REAP_TIMEOUT_S
         groups = [
             (self._sub_shms, self._sub_pids),
             (self._chip_shms, self._chip_pids),
@@ -17933,7 +17972,7 @@ class Worker:
         try:
             # Only chip children run a device teardown, so only their mailboxes
             # carry a record to collect.
-            self._reap_child_groups(groups, deadline, set(self._chip_pids), self._teardown_reports)
+            self._reap_child_groups(groups, deadline, set(self._chip_pids), self._teardown_reports, l0_deadline)
         except BaseException as exc:  # noqa: BLE001
             reap_error = exc
 
@@ -18201,8 +18240,7 @@ class Worker:
             # teardown entry — so the (blocking) pre-child cleanup above cannot
             # eat it. Reap transfers a surviving pid/shm pair into the journal;
             # a later close() can retry without freeing a live mailbox.
-            reap_deadline = _monotonic() + _CLOSE_CHILD_REAP_TIMEOUT_S
-            _step(lambda: self._reclaim_child_groups(reap_deadline))
+            _step(lambda: self._reclaim_child_groups(None))
             # A prior attempt may already have transferred a surviving child
             # and its mailbox into the journal. Retry those entries only after
             # this attempt has delivered SHUTDOWN and reaped the live groups;
