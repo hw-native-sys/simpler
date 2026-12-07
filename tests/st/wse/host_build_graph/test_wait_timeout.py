@@ -31,6 +31,7 @@ from simpler.worker import Worker
 from simpler_setup.kernel_compiler import KernelCompiler
 from simpler_setup.runtime_builder import RuntimeBuilder
 from tests.st.wse.host_build_graph.fixed_sram_layout import copy_from, layout_view, release_view
+from tests.st.wse.host_build_graph.scene_helpers import DEFAULT_CORES
 
 pytestmark = [pytest.mark.platforms(["wsesim"]), pytest.mark.runtime("host_build_graph"), pytest.mark.device_count(1)]
 
@@ -132,7 +133,7 @@ def test_wait_timeout_retains_buffer_until_real_completion(tmp_path, st_platform
     try:
         worker.init()
         handle = worker.register(chip)
-        buffer = layout_view(worker, 4, core=39)
+        buffer = layout_view(worker, 4, core=DEFAULT_CORES - 1)
         args = TaskArgs()
         args.add_tensor(buffer.tensor(shapes=(1,), dtype=DataType.FLOAT32), TensorArgType.OUTPUT_EXISTING)
         publications = worker.scheduler_mode_publish_count

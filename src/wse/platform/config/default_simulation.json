@@ -1,4 +1,4 @@
 {
-  "hardware": {"core_count": 40, "pe_per_core": 4, "sram_bytes_per_core": 104857600, "devices_per_gm_domain": 4, "global_memory_bytes": 68719476736, "kernel_sync_sram_bytes": 524288, "calendar_sync_sram_bytes": 524288},
+  "hardware": {"core_count": 36, "pe_per_core": 4, "sram_bytes_per_core": 104857600, "devices_per_gm_domain": 4, "global_memory_bytes": 68719476736, "kernel_sync_sram_bytes": 524288, "calendar_sync_sram_bytes": 524288},
   "runtime": {"sram_reserve_bytes_per_core": 262144}
 }
