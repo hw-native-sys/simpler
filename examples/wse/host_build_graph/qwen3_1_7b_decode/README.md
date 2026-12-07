@@ -290,99 +290,50 @@ cmake -S src/wse/platform/sim/memory_trace -B build/wse-memory-client \
 cmake --build build/wse-memory-client
 ```
 
-For an initial capture, save layer 0's state after its embedding and QKV tasks,
-then record its Attention tasks. Inspect the reads of GM K/V and writes to
-PE-local KV pages. Set `run` to a new directory for each recording.
-
-```bash
-capture_tasks=()
-capture_decode() {
-  local run=$1
-  shift
-  python -m simpler_setup.tools.wse.memory_capture --mode all --sync "${capture_tasks[@]}" \
-    --drrun "$DYNAMORIO_ROOT/bin64/drrun" \
-    --client build/wse-memory-client/libwse_memory_trace.so "$run" -- \
-    "$VIRTUAL_ENV/bin/python" -m "$module.run" --model "$model" --reference "$reference" \
-    --case primary --level 2 --out "$run" "$@" || return
-  python -m simpler_setup.tools.swimlane_converter "$run/chip_swimlane_records.json" \
-    --func-names "$run/name_map_qwen.json" -o "$run/merged_swimlane.json" || return
-  python -m simpler_setup.tools.wse.memory_report "$run"
-}
-python -m "$module.run" --model "$model" --reference "$reference" --case primary \
-  --layer 0 --stages 0:2 --save-state "$output/attention-input.safetensors" --out "$output/prepare-attention"
-capture_decode "$output/layer0-attention" --layer 0 --stages 2:3 --state "$output/attention-input.safetensors"
-```
-
-For a complete 28-layer decode, select tasks 1 and 9 to measure QKV weight
-TLOADs and Attention accesses for layer 0, KV head 0. Use `phase_names.json`
-to identify other task IDs. The swimlane includes all kernel execution intervals.
-Remote byte totals and observed synchronization words cover the selected tasks;
-Host transfers cover the whole run.
-
-```bash
-capture_tasks=(--task 1 --task 9)
-capture_decode "$output/full-qkv-attention-head0"
-```
-
-To measure inter-Core traffic for all 788 tasks, use a fresh output directory
-and omit the task selector. The following records the whole-model Remote
-accesses alongside the PE swimlane. The reference input exercises 12,281
-PE invocations. Sync polling is disabled in this example.
-
-```bash
-run="$output/full-remote"
-python -m simpler_setup.tools.wse.memory_capture --mode remote \
-  --drrun "$DYNAMORIO_ROOT/bin64/drrun" --client build/wse-memory-client/libwse_memory_trace.so \
-  "$run" -- "$VIRTUAL_ENV/bin/python" -m "$module.run" --model "$model" --reference "$reference" \
-  --case primary --level 2 --out "$run"
-python -m simpler_setup.tools.swimlane_converter "$run/chip_swimlane_records.json" \
-  --func-names "$run/name_map_qwen.json" --wse-memory remote -o "$run/merged_swimlane.json"
-python -m simpler_setup.tools.wse.memory_capture --decode summary "$run"
-```
-
-To measure **Local, Remote, GM and synchronization together** across all
-tasks, choose a fresh directory and use the streaming decoder. It validates
-the raw records and produces `memory_summary.json` with traffic by actor and
-path, the PE invocation count and the number of kernel synchronization accesses.
+Record one complete 28-layer decode in a fresh directory. The default capture
+includes Local, Remote and GM traffic. `--sync` adds kernel synchronization
+word accesses. `--decode none` keeps the raw stream for offline analysis.
+One primary decode with these settings wrote 24.8 GB for 788 tasks and 12,281
+PE invocations. Polling and host scheduling affect the recording size.
 
 ```bash
 run="$output/full-memory-sync"
-python -m simpler_setup.tools.wse.memory_capture --mode all --sync --decode summary \
+python -m simpler_setup.tools.wse.memory_capture --sync --decode none \
   --drrun "$DYNAMORIO_ROOT/bin64/drrun" --client build/wse-memory-client/libwse_memory_trace.so \
   "$run" -- "$VIRTUAL_ENV/bin/python" -m "$module.run" --model "$model" --reference "$reference" \
   --case primary --level 2 --out "$run"
 ```
 
-Every retired kernel poll produces a record. One full primary decode with
-synchronization enabled wrote 26.4 GB of raw data. Counts and recording size
-depend on polling and host scheduling. The streaming summary bounds decoder
-memory independently of the number of events.
-
-To inspect the exact QKV and Attention activity from that run, project tasks 1
-and 9 into a fresh directory. The projection keeps the original capture ID,
-the whole PE schedule and Host transfers. Its PE traffic and sync events cover
-only those tasks. Pass the original function-name map to the public exporter.
+Use `$run/phase_names.json` to choose a task. In this calendar, T1 projects QKV
+for layer 0, KV head 0. T10 runs Attention for layer 0, KV head 1. Export each
+task separately from the same recording.
 
 ```bash
-view="$output/full-memory-sync-t1-t9"
-python -m simpler_setup.tools.wse.memory_capture --task 1 --task 9 --output-dir "$view" "$run"
-python -m simpler_setup.tools.swimlane_converter "$view/chip_swimlane_records.json" \
-  --func-names "$run/name_map_qwen.json" -o "$view/merged_swimlane.json"
-python -m simpler_setup.tools.wse.memory_report "$view"
+(
+  set -e
+  for task in 1 10; do
+    python -m simpler_setup.tools.wse.memory_capture --task "$task" "$run"
+    view="${run}-task-${task}"
+    python -m simpler_setup.tools.swimlane_converter "$view/chip_swimlane_records.json" \
+      --func-names "$run/name_map_qwen.json"
+    python -m simpler_setup.tools.wse.memory_report "$view"
+  done
+)
 ```
 
-Durations and overlap describe the instrumented CPU simulation.
+Open `wse_memory_report.html` or load `merged_swimlane.json` in Perfetto from
+either `full-memory-sync-task-1/` or `full-memory-sync-task-10/`. Both views
+retain the full PE execution timeline, Host transfers and capture ID. Each
+view's `memory_accesses.json` contains measured PE traffic and kernel sync
+for its selected task. Durations describe the instrumented CPU simulation.
 
-Open `wse_memory_report.html` to replay Host copies and measured Local, Remote and GM
-accesses. Open `merged_swimlane.json` in Perfetto to inspect PE execution and its
-same-run memory and synchronization events. The converter uses the model's
-`name_map_qwen.json` for task, layer and head names. The capture directory contains:
-
-- `memory_annotations.json` declares exact byte ranges for BF16 weight shards, activation scratch, local and global KV, and runtime/synchronization data. Host-origin labels identify uploaded regions, including the initialized KV cache.
-- `memory_access_records.jsonl` contains the raw observations; `memory_accesses.json` contains the decoded memory accesses. These files can be processed again with the same public converter and report commands.
-- `layout.json` describes deployed addresses, weight slices and scratch fields. `wse_sram.json` records physical windows and runtime reserves.
-- `phase_names.json` maps task IDs to model stages. `calendar.json` records each PE's scheduled tasks and dependencies.
-- `actual.safetensors` contains model outputs. For a full decode the reference comparison produces `accuracy.json`.
+Each export also writes `$run/memory_summary.json` with whole-run traffic by
+actor and path, PE invocation counts and kernel sync access counts. The source
+directory keeps `memory_access_records.jsonl` for other offline views.
+`memory_annotations.json` names the weight, activation, KV and synchronization
+ranges. `layout.json` describes weight placement and scratch fields, and
+`wse_sram.json` records the simulator windows and runtime reserves.
+`calendar.json` records the tasks and dependencies for each PE.
 
 For a diagnostic starting mid-layer, run the preceding stages with `--save-state`
 and pass that snapshot to `--state` on the next run.

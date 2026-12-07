@@ -244,7 +244,7 @@ cmake -S src/wse/platform/sim/memory_trace -B build/wse-memory-client \
     -DDynamoRIO_DIR="$DYNAMORIO_ROOT/cmake"
 cmake --build build/wse-memory-client
 run_dir=build/ss-group-memory
-python -m simpler_setup.tools.wse.memory_capture --mode all \
+python -m simpler_setup.tools.wse.memory_capture \
     --drrun "$DYNAMORIO_ROOT/bin64/drrun" \
     --client build/wse-memory-client/libwse_memory_trace.so "$run_dir" -- \
     "$VIRTUAL_ENV/bin/python" -m tests.st.wse.host_build_graph.memory_access.test_memory_access "$run_dir"
@@ -272,20 +272,24 @@ gives `0`, and Tile-only capture gives `null` for measured PE bytes. L3 summarie
 retain these fields per Device. Correlating individual events with the swimlane
 requires decoding events.
 
-Choose a fresh output directory and use task IDs from the recorded calendar
-to export an offline replay. This command selects tasks 1 and 9.
+Record all calendar tasks in one launch. To inspect a task, use its ID from
+the recorded calendar and export a view offline. The example exports task 1.
 
 ```bash
-python -m simpler_setup.tools.wse.memory_capture --task 1 --task 9 --output-dir "$view" "$run_dir"
+python -m simpler_setup.tools.wse.memory_capture --task 1 "$run_dir"
+view="${run_dir}-task-1"
 ```
 
-The decoder verifies every raw record, writes whole-recording byte totals to
-`$run_dir/memory_summary.json`, and exports the selected PE events, kernel sync
-accesses and all captured Host transfers to `$view/memory_accesses.json`.
-The view links to the original execution records and preserves the full calendar
-and capture ID. `selected_tasks` records the acquisition filter when present.
-`projected_tasks` lists the offline selection. A DMA completion without task
-identity makes the task projection fail.
+The decoder verifies every raw record and writes whole-run totals to
+`$run_dir/memory_summary.json`. The new sibling directory contains
+`memory_accesses.json` with that task's PE traffic and kernel sync accesses,
+all recorded Host transfers, and `projected_tasks` identifying the selection.
+The PE timeline and capture ID are shared across views. Run the command with a
+different ID for a separate view, or repeat `--task` in one command for a joint
+view at `$run_dir-tasks`. Use `--output-dir` to choose a different fresh
+destination. DMA completions carry no task ID, so recordings containing them
+require a whole-run export. Use that export to check whole-run expected byte
+counts and synchronization protocols.
 
 For a single Device, generate its Perfetto trace and memory replay in the view
 root. The HTML replay requires an all-access capture.
@@ -300,7 +304,7 @@ For a local L3 Worker, the view root contains the shared GM report. Each
 converter on each file to generate `merged_swimlane.json` beside it. The
 converter finds the view's decoded memory file two levels up and overlays the
 events for that Device and dispatch. Host transfers have process-wide scope.
-The root GM report requires `--mode all` with measured operands.
+The root GM report requires the default all-access capture with measured operands.
 
 ```bash
 for records in "$view"/rank*/d*/chip_swimlane_records.json; do
@@ -330,22 +334,13 @@ no duration. A completed write appears in the placement view at the end of its
 interval. The peak describes overlapping simulator operations; bus utilization
 requires a timed interconnect model.
 
-For a large recording, export one PE's view with
-`python -m simpler_setup.tools.wse.memory_report "$run_dir" --task 1 --core 2 --pe 3 -o "$run_dir/task1-core2-pe3.html"`.
-The options select the displayed PE accesses and synchronization words after validation.
-Host transfers remain visible as deployment context. Placement shows writes from those
-displayed records. The capture-wide traffic totals, checks and original Perfetto trace
-remain available. A Core/PE filter includes requests that PE submitted to DMA.
-With a task filter, requests without a measured task identity stay out of the replay.
-
-Pass `--task ID` to the **capture launcher** to record PE memory operands and synchronization
-for specific calendar tasks. Repeat the option to select multiple IDs. Task IDs belong to the
-submission's calendar and can repeat across submissions. In `--mode all`, Host transfers still
-cover the whole device run. The launcher rejects requested IDs that never execute. The
-`selected_tasks` field in the resolved capture and Perfetto memory metadata identifies the scope
-of measured traffic; the PE execution tracks retain the full calendar. Comparisons against
-whole-run expected byte counts and synchronization protocols require an unfiltered capture.
-Task-filtered capture rejects DMA completions because they do not carry a task ID.
+To inspect one PE within the exported task, run
+`python -m simpler_setup.tools.wse.memory_report "$view" --core 6 --pe 3`.
+Open `$view/wse_memory_report-core6-pe3.html` to replay that PE's accesses and
+sync words alongside the recorded Host transfers. Placement reflects the writes
+in this display. The underlying event file and Perfetto trace still cover the
+exported task. For DMA, apply the Core/PE filter to the whole-run report to
+inspect requests submitted by that PE.
 
 For DMA, the collector observes a completed engine request. Its source read and destination write
 share a request ID and completion timestamp. Row ranges exclude stride gaps, and transferred bytes
@@ -375,7 +370,7 @@ writes a KV page through Device 0 and reads it through Device 1:
 ```bash
 run_dir=build/shared-gm-kv
 case_module=tests.st.wse.host_build_graph.shared_gm.test_shared_gm
-python -m simpler_setup.tools.wse.memory_capture --mode all \
+python -m simpler_setup.tools.wse.memory_capture \
     --drrun "$DYNAMORIO_ROOT/bin64/drrun" \
     --client build/wse-memory-client/libwse_memory_trace.so "$run_dir" -- \
     "$VIRTUAL_ENV/bin/python" -m "$case_module" "$run_dir" --devices 0 1
