@@ -42,23 +42,9 @@ namespace urma {
 enum class UrmaCqePolicy : uint8_t { NoCqe, OneCqe, Final };
 enum class UrmaBatchKind : uint8_t { None, Continuous, Gather };
 }  // namespace urma
-struct GatherDestination {
-    uint8_t *addr;
-    uint32_t segCount;
-    uint32_t peer;
-};
 struct GatherSegment {
     const uint8_t *addr;
     uint32_t length;
-};
-struct ScatterSegment {
-    uint8_t *addr;
-    uint32_t length;
-};
-struct ScatterSource {
-    const uint8_t *addr;
-    uint32_t segCount;
-    uint32_t peer;
 };
 struct AsyncSession {
     bool valid{};
@@ -162,18 +148,17 @@ AsyncEvent TPUT_ASYNC(Dst dst, Src src, const AsyncSession &session, uint32_t pe
 namespace urma {
 inline uint64_t UrmaPeerMrBaseAddr(uint8_t *, uint32_t) { return 0; }
 namespace detail {
-inline bool ValidateUrmaSubmissionTransition(const AsyncSession &session, UrmaBatchKind kind, UrmaCqePolicy cqe);
+inline bool
+ValidateUrmaSubmissionTransition(const AsyncSession &session, UrmaBatchKind kind, UrmaCqePolicy cqe, uint32_t peer);
 }  // namespace detail
 }  // namespace urma
 }  // namespace comm
 }  // namespace pto
 
 namespace simpler::urma {
-pto::comm::AsyncEvent post_urma_segment(
-    const pto::comm::ScatterSource *remote, const pto::comm::ScatterSegment *local, pto::comm::AsyncSession &session
-);
-pto::comm::AsyncEvent post_urma_segment(
-    const pto::comm::GatherDestination *remote, const pto::comm::GatherSegment *local, pto::comm::AsyncSession &session
+inline pto::comm::AsyncEvent post_urma_gather(
+    uint8_t *dst, const pto::comm::GatherSegment *segments, uint32_t segment_count, pto::comm::AsyncSession &session,
+    uint32_t peer
 );
 }  // namespace simpler::urma
 
@@ -199,6 +184,7 @@ struct Submission {
     uint32_t peer;
     uint32_t jetty_base;
     uint32_t jetty_count;
+    uint32_t active_slot;
     const uint8_t *workspace;
 };
 struct PostScript {
@@ -207,11 +193,13 @@ struct PostScript {
     uint32_t session_builds{};
     bool post_from_queue{};
     bool has_pending_stage{};
+    uint32_t last_validated_peer{UINT32_MAX};
     const AsyncSession *descriptor_session{};
     const uint8_t *descriptor_workspace{};
     const void *descriptor_dst{};
     const void *descriptor_src{};
-    UrmaOp descriptor_op{};
+    uint32_t descriptor_segment_count{};
+    uint32_t descriptor_peer{};
 };
 inline thread_local PostScript *active_script = nullptr;
 }  // namespace urma_test
@@ -225,9 +213,11 @@ using urma_test::session_build_result;
 
 namespace pto::comm {
 namespace urma::detail {
-inline bool ValidateUrmaSubmissionTransition(const AsyncSession &, UrmaBatchKind kind, UrmaCqePolicy cqe) {
+inline bool
+ValidateUrmaSubmissionTransition(const AsyncSession &, UrmaBatchKind kind, UrmaCqePolicy cqe, uint32_t peer) {
     EXPECT_EQ(kind, UrmaBatchKind::Continuous);
     EXPECT_EQ(cqe, UrmaCqePolicy::OneCqe);
+    active_script->last_validated_peer = peer;
     return !active_script->has_pending_stage;
 }
 }  // namespace urma::detail
@@ -270,9 +260,10 @@ bool BuildAsyncSession(uint8_t *workspace, uint32_t peer, AsyncSession &session)
 template <typename Dst, typename Src>
 AsyncEvent post_for_test(bool put, Dst dst, Src src, const AsyncSession &session, uint32_t peer) {
     auto &script = *active_script;
+    const uint32_t active_slot = session.rt.urma.nextWqeSeq % session.cfg.urma.qpCount;
     script.submissions.push_back(
         {put, dst.data().bytes, src.data().bytes, dst.shape.values, dst.stride.values, peer, session.qpIdxBase,
-         session.cfg.urma.qpCount, session.contextGm}
+         session.cfg.urma.qpCount, active_slot, session.contextGm}
     );
     EXPECT_EQ(src.shape.values, dst.shape.values);
     EXPECT_EQ(src.stride.values, dst.stride.values);
@@ -285,13 +276,13 @@ AsyncEvent post_for_test(bool put, Dst dst, Src src, const AsyncSession &session
         const uint64_t bytes = static_cast<uint64_t>(src.shape.values[4]) * sizeof(typename Src::RawDType);
         EXPECT_GT(bytes, 0u);
         EXPECT_LE(bytes, urma::kUrmaMaxWqeTransferBytes);
-        // One scripted post advances the first queue in the supplied group by one WQE.
+        // The post advances one queue and snapshots all queues in the group.
         for (uint32_t j = 0; j < event.urmaJettyCount; ++j) {
             uint32_t row = 0;
             EXPECT_TRUE(simpler::urma::queue_row_for(session.contextGm, peer, session.qpIdxBase + j, row));
             auto &queue = queues[row];
             auto *head = reinterpret_cast<uint32_t *>(queue.headAddr);
-            if (j == 0) {
+            if (j == active_slot) {
                 ++*head;
                 ++queue.submittedWqeCount;
                 *reinterpret_cast<uint32_t *>(queue.dbAddr) = *head;
@@ -300,7 +291,7 @@ AsyncEvent post_for_test(bool put, Dst dst, Src src, const AsyncSession &session
             event.urmaTargetCqePerJetty[j] = queue.submittedWqeCount;
         }
         ++session.rt.urma.nextWqeSeq;
-        event.handle = (static_cast<uint64_t>(peer) << 32) | event.urmaTargetBbPerJetty[0];
+        event.handle = (static_cast<uint64_t>(peer) << 32) | event.urmaTargetBbPerJetty[active_slot];
         return event;
     }
     const auto index = script.submissions.size() - 1;
@@ -322,28 +313,19 @@ AsyncEvent TPUT_ASYNC(Dst dst, Src src, const AsyncSession &session, uint32_t pe
 }  // namespace pto::comm
 
 namespace simpler::urma {
-inline TestEvent capture_descriptor_post(UrmaOp op, const void *dst, const void *src, AsyncSession &session) {
+inline TestEvent post_urma_gather(
+    uint8_t *dst, const pto::comm::GatherSegment *segments, uint32_t segment_count, AsyncSession &session, uint32_t peer
+) {
     auto &script = *active_script;
     script.descriptor_session = &session;
     script.descriptor_workspace = session.contextGm;
     script.descriptor_dst = dst;
-    script.descriptor_src = src;
-    script.descriptor_op = op;
+    script.descriptor_src = segments;
+    script.descriptor_segment_count = segment_count;
+    script.descriptor_peer = peer;
     const TestEvent &result = script.events.at(0);
     if (!result.postFailed) ++session.rt.urma.nextWqeSeq;
     return result;
-}
-
-inline TestEvent post_urma_segment(
-    const pto::comm::ScatterSource *remote, const pto::comm::ScatterSegment *local, AsyncSession &session
-) {
-    return capture_descriptor_post(UrmaOp::TGET, local, remote, session);
-}
-
-inline TestEvent post_urma_segment(
-    const pto::comm::GatherDestination *remote, const pto::comm::GatherSegment *local, AsyncSession &session
-) {
-    return capture_descriptor_post(UrmaOp::TPUT, remote, local, session);
 }
 }  // namespace simpler::urma
 #endif

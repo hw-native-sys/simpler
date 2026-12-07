@@ -177,27 +177,27 @@ example constructs them for each requested row on a non-self peer. Kernel return
 runtime's deferred-completion path holds the producer's output dependencies
 until the transfer completes.
 
-A5 TMR also accepts single-segment URMA Gather PUT and Scatter GET requests.
-The local segment length must be **1 byte through 256 MiB, inclusive**, for both
-directions. Split a larger transfer into separate requests before submission.
+A5 TMR also accepts single-segment URMA Gather PUT requests. The local segment
+length must be **1 byte through 256 MiB, inclusive**. Split a larger Gather PUT
+into separate requests before submission. Use a pair of contiguous tensors
+with `UrmaTget` to read a single remote segment.
 
 Use the URMA descriptor published by the domain to let the request create a
 session for the executing AIV. Tensor requests take the domain and peer in
-their constructor. A Gather or Scatter descriptor carries its own peer, so
-pass the domain when submitting the request. For example, with initialized
-descriptors in GM:
+their constructor. A Gather request takes the remote destination and peer,
+with the local segment descriptor in GM. Pass the domain at submission.
 
 ```cpp
 const auto &urma = comm_workspace<CommWorkspaceKind::URMA>(*ctx);
-if (!send_request_entry(async, UrmaTput(remote_destination, 1, local_source, 1), urma)) return;
+if (!send_request_entry(async, UrmaTput(remote_destination, local_source, 1, peer), urma)) return;
 ```
 
 Build a PTO ISA session on the executing AIV to reuse it across tensor,
-descriptor and native ISA operations. Pass `workspace, peer, session` to
+Gather and native ISA operations. Pass `workspace, peer, session` to
 `BuildAsyncSession` to set the default peer for native tensor calls, or
-`workspace, session` to use peer zero. Each explicit tensor peer,
-`GatherDestination.peer` or `ScatterSource.peer` selects the peer for that
-request.
+`workspace, session` to use peer zero. Simpler tensor and Gather requests
+select their peer explicitly.
+The example below uses disjoint ranges for the two requests.
 
 ```cpp
 auto *workspace = reinterpret_cast<__gm__ uint8_t *>(urma.addr);
@@ -207,14 +207,14 @@ if (!pto::comm::BuildAsyncSession<pto::comm::DmaEngine::URMA>(workspace, session
     pto2::detail::defer_flush(async);
     return;
 }
-if (!send_request_entry(async, UrmaTput(dst_tensor, src_tensor, urma, peer), session)) return;
-if (!send_request_entry(async, UrmaTget(local_destination, 1, remote_source, 1), session)) return;
+if (!send_request_entry(async, UrmaTput(remote_put_dst, local_put_src, urma, peer), session)) return;
+if (!send_request_entry(async, UrmaTget(local_get_dst, remote_get_src, urma, peer), session)) return;
 ```
 
 The host allocates the ISA workspace reported by the domain's
 `CommWorkspace`. The native builder sets `session.contextGm` to its base and
 selects the queue group from the physical AIV block and subblock. PTO uses
-the same AIV to select Gather/Scatter staging inside that workspace. Both
+the same AIV to select Gather PUT and contiguous GET staging inside that workspace. Both
 lanes of a MIX block can submit through their own queue groups and staging
 slices. The domain and raw workspace forms use this same layout.
 

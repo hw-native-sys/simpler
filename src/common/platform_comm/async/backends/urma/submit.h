@@ -117,16 +117,11 @@ preflight_urma_request(Runtime &runtime, const Session &session, uint64_t chunks
 
 #if defined(PTO_URMA_SUPPORTED)
 #if !defined(__CPU_SIM)
-template <typename Remote, typename Local>
-inline __aicore__ pto::comm::AsyncEvent
-post_urma_segment(__gm__ const Remote *remote, __gm__ const Local *local, pto::comm::AsyncSession &session) {
-    using namespace pto::comm;
-    if constexpr (std::is_same_v<Remote, GatherDestination>) {
-        return TPUT_ASYNC<DmaEngine::URMA>(remote, 1, local, 1, session);
-    } else {
-        static_assert(std::is_same_v<Remote, ScatterSource>);
-        return TGET_ASYNC<DmaEngine::URMA>(local, 1, remote, 1, session);
-    }
+inline __aicore__ pto::comm::AsyncEvent post_urma_gather(
+    __gm__ uint8_t *dst, __gm__ const pto::comm::GatherSegment *segments, uint32_t count,
+    pto::comm::AsyncSession &session, uint32_t peer
+) {
+    return pto::comm::TPUT_ASYNC<pto::comm::DmaEngine::URMA>(dst, segments, count, session, peer);
 }
 #endif
 
@@ -143,29 +138,33 @@ inline __aicore__ bool can_submit(const pto::comm::AsyncSession &session) {
            session.qpIdxBase == current.qpIdxBase && session.cfg.urma.qpCount == current.cfg.urma.qpCount;
 }
 
-template <typename Runtime, typename Remote, typename Local>
+template <typename Session>
+inline __aicore__ bool can_submit_one_cqe(const Session &session, uint32_t peer) {
+    return pto::comm::urma::detail::ValidateUrmaSubmissionTransition(
+        session, pto::comm::urma::UrmaBatchKind::Continuous, pto::comm::urma::UrmaCqePolicy::OneCqe, peer
+    );
+}
+
+template <typename Runtime>
 inline __aicore__ bool
-submit_segmented_request(Runtime &runtime, UrmaSegmentedRequest<Remote, Local> desc, pto::comm::AsyncSession &session) {
-    if (!can_submit(session) || desc.remote_count != 1 || desc.local_count != 1 || desc.remote == nullptr ||
-        desc.local == nullptr) {
+submit_gather_request(Runtime &runtime, UrmaGatherRequest desc, pto::comm::AsyncSession &session) {
+    if (!can_submit(session) || desc.dst == nullptr || desc.segments == nullptr || desc.segment_count != 1) {
         runtime.set_error(RequestError::INVALID);
         return false;
     }
-    const uint32_t peer = load_urma_counter(reinterpret_cast<uint64_t>(&desc.remote->peer));
-    const uint32_t segments = load_urma_counter(reinterpret_cast<uint64_t>(&desc.remote->segCount));
+    const uint32_t length = load_urma_counter(reinterpret_cast<uint64_t>(&desc.segments->length));
+    const uint32_t peer = desc.remote_rank;
     auto *info = reinterpret_cast<__gm__ UrmaInfo *>(session.contextGm);
-    const uint32_t width = info->jettiesPerCore;
-    if (segments != 1 || width == 0) {
+    const uint32_t width = session.cfg.urma.qpCount;
+    if (length == 0 || length > pto::comm::urma::kUrmaMaxWqeTransferBytes || width == 0) {
         runtime.set_error(RequestError::INVALID);
         return false;
     }
-    // A single segment produces one SQE on the session's next round-robin queue.
-    // Check ring space before posting so the ISA never needs to drain the CQ
-    // while the AICPU may still own earlier completions on this queue.
+    // The one-WQE reservation covers a single segment with no unpublished prefix.
     const uint32_t jetty = session.qpIdxBase + session.rt.urma.nextWqeSeq % width;
     uint32_t row = 0;
     if (jetty < session.qpIdxBase || !queue_row_for(session.contextGm, peer, jetty, row) ||
-        !urma_queue_has_room(info, row, 1)) {
+        !urma_queue_has_room(info, row, 1) || !can_submit_one_cqe(session, peer)) {
         runtime.set_error(RequestError::INVALID);
         return false;
     }
@@ -174,7 +173,7 @@ submit_segmented_request(Runtime &runtime, UrmaSegmentedRequest<Remote, Local> d
         return false;
     }
 
-    const auto event = post_urma_segment(desc.remote, desc.local, session);
+    const auto event = post_urma_gather(desc.dst, desc.segments, desc.segment_count, session, peer);
     bool registered = false;
     if (event.postFailed || event.urmaJettyCount != pto::comm::urma::kUrmaGatherInlineEvent ||
         event.urmaJettyBase != jetty) {
@@ -188,9 +187,40 @@ submit_segmented_request(Runtime &runtime, UrmaSegmentedRequest<Remote, Local> d
 }
 #endif
 
+template <typename Runtime, typename Event, typename Session>
+inline __aicore__ bool register_urma_async_event_slot(
+    Runtime &runtime, const Event &event, const Session &session, __gm__ uint8_t *workspace, uint32_t peer,
+    uint32_t slot
+) {
+    const uint32_t count = event.urmaJettyCount;
+    uint32_t row = 0;
+    if (!session.valid || workspace == nullptr || session.contextGm != workspace ||
+        event.engine != pto::comm::DmaEngine::URMA || event.engine != session.engine ||
+        count != session.cfg.urma.qpCount || count > pto::comm::urma::kUrmaMaxJettiesPerCore ||
+        event.urmaJettyBase != session.qpIdxBase || slot >= count ||
+        !queue_row_for(workspace, peer, event.urmaJettyBase + slot, row)) {
+        runtime.set_error(RequestError::INVALID);
+        return false;
+    }
+    if (!runtime.capacity_available(1) ||
+        !runtime.register_target(
+            {workspace, row, event.urmaTargetBbPerJetty[slot], event.urmaTargetCqePerJetty[slot]}
+        )) {
+        runtime.set_error(RequestError::REGISTRATION_FAILED);
+        return false;
+    }
+    if (event.postFailed) {
+        runtime.set_error(RequestError::INVALID);
+        return false;
+    }
+    return true;
+}
+
 template <typename Runtime, typename DstTensor, typename SrcTensor, typename Session>
-inline __aicore__ bool
-submit_urma_request_once(Runtime &runtime, UrmaRequestDescriptor<DstTensor, SrcTensor> desc, const Session &session) {
+inline __aicore__ bool submit_urma_request_once(
+    Runtime &runtime, UrmaRequestDescriptor<DstTensor, SrcTensor> desc, const Session &session, bool per_peer,
+    uint32_t slot
+) {
 #if defined(PTO_URMA_SUPPORTED)
     pto::comm::AsyncEvent event;
     if (desc.op == UrmaOp::TGET) {
@@ -198,14 +228,18 @@ submit_urma_request_once(Runtime &runtime, UrmaRequestDescriptor<DstTensor, SrcT
     } else {
         event = pto::comm::TPUT_ASYNC<pto::comm::DmaEngine::URMA>(desc.dst, desc.src, session, desc.remote_rank);
     }
-    if (event.urmaJettyCount == 0 && !event.postFailed) {
+    if (event.urmaJettyCount == 0) {
         runtime.set_error(RequestError::INVALID);
         return false;
     }
+    if (per_peer)
+        return register_urma_async_event_slot(runtime, event, session, desc.workspace, desc.remote_rank, slot);
     return register_urma_async_event(runtime, event, session, desc.workspace, desc.remote_rank);
 #else
     (void)desc;
     (void)session;
+    (void)per_peer;
+    (void)slot;
     runtime.set_error(RequestError::INVALID);
     return false;
 #endif
@@ -220,12 +254,9 @@ inline __aicore__ bool submit_tensor_chunks(
     const bool per_peer = reinterpret_cast<__gm__ UrmaInfo *>(desc.workspace)->layout == UrmaLayout::PER_PEER;
     const uint64_t chunks = chunk_count(elem_count * sizeof(RawDType));
     if (!preflight_urma_request(runtime, session, chunks, desc.remote_rank)) return false;
-    const uint64_t capacity = per_peer ? chunks : chunks * session.cfg.urma.qpCount;
-    // A native Final queued by another session on this AIV must never be
-    // published using a narrowed queue group.
-    if (per_peer && !pto::comm::urma::detail::ValidateUrmaSubmissionTransition(
-                        session, pto::comm::urma::UrmaBatchKind::Continuous, pto::comm::urma::UrmaCqePolicy::OneCqe
-                    )) {
+    const uint32_t jetties = session.cfg.urma.qpCount;
+    const uint64_t capacity = per_peer ? chunks : chunks * jetties;
+    if (!can_submit_one_cqe(session, desc.remote_rank)) {
         runtime.set_error(RequestError::INVALID);
         return false;
     }
@@ -233,10 +264,6 @@ inline __aicore__ bool submit_tensor_chunks(
         runtime.set_error(RequestError::REGISTRATION_FAILED);
         return false;
     }
-    const uint32_t group_base = session.qpIdxBase;
-    const uint32_t jetties = session.cfg.urma.qpCount;
-    if (per_peer) session.cfg.urma.qpCount = 1;
-    uint32_t sequence = session.rt.urma.nextWqeSeq;
     bool submitted = true;
     const uint64_t chunk_elems = pto::comm::urma::kUrmaMaxWqeTransferBytes / sizeof(RawDType);
     for (uint64_t offset = 0; offset < elem_count;) {
@@ -247,17 +274,14 @@ inline __aicore__ bool submit_tensor_chunks(
         UrmaRequestDescriptor<decltype(dst_slice), decltype(src_slice)> chunk_desc{
             desc.op, dst_slice, src_slice, desc.workspace, desc.remote_rank
         };
-        // A PER_PEER chunk registers only the queue receiving its single SQE.
-        if (per_peer) session.qpIdxBase = group_base + sequence % jetties;
-        if (!submit_urma_request_once(runtime, chunk_desc, session)) {
+        // The ISA indexes staging with the full group width and advances its own cursor.
+        const uint32_t slot = session.rt.urma.nextWqeSeq % jetties;
+        if (!submit_urma_request_once(runtime, chunk_desc, session, per_peer, slot)) {
             submitted = false;
             break;
         }
-        ++sequence;
         offset += current_elems;
     }
-    session.qpIdxBase = group_base;
-    session.cfg.urma.qpCount = jetties;
     return runtime.finish() && submitted;
 }
 #endif
@@ -373,13 +397,14 @@ struct TensorRequest {
     const __gm__ CommWorkspace *domain{nullptr};
 };
 
-template <typename Remote, typename Local>
-struct SegmentedRequest {
-    __gm__ const Remote *remote{nullptr};
-    uint32_t remote_count{0};
-    __gm__ const Local *local{nullptr};
-    uint32_t local_count{0};
+#if defined(PTO_URMA_SUPPORTED)
+struct GatherRequest {
+    __gm__ uint8_t *dst{nullptr};
+    __gm__ const pto::comm::GatherSegment *segments{nullptr};
+    uint32_t segment_count{0};
+    uint32_t remote_rank{0};
 };
+#endif
 
 template <typename Dst, typename Src>
 inline __aicore__ TensorRequest<Dst, Src>
@@ -521,14 +546,11 @@ inline __aicore__
     return finish_submit(writer, runtime, submitted);
 }
 
-template <typename Writer, typename Remote, typename Local>
-inline __aicore__ SubmitResult
-submit_request(Writer &writer, SegmentedRequest<Remote, Local> request, pto::comm::AsyncSession &session) {
+template <typename Writer>
+inline __aicore__ SubmitResult submit_request(Writer &writer, GatherRequest request, pto::comm::AsyncSession &session) {
     WriterRuntime<Writer> runtime{writer, writer_remaining(writer, 0)};
-    ::UrmaSegmentedRequest<Remote, Local> desc{
-        request.remote, request.remote_count, request.local, request.local_count
-    };
-    const bool submitted = ::simpler::urma::submit_segmented_request(runtime, desc, session);
+    const ::UrmaGatherRequest desc{request.dst, request.segments, request.segment_count, request.remote_rank};
+    const bool submitted = ::simpler::urma::submit_gather_request(runtime, desc, session);
     return finish_submit(writer, runtime, submitted);
 }
 #endif

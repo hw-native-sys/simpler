@@ -115,12 +115,10 @@ send_request_entry(AsyncCtx &ctx, UrmaRequestDescriptor<DstTensor, SrcTensor> de
     return !result.failed();
 }
 
-template <typename Remote, typename Local>
-inline __aicore__ bool
-send_request_entry(AsyncCtx &ctx, UrmaSegmentedRequest<Remote, Local> desc, pto::comm::AsyncSession &session) {
+inline __aicore__ bool send_request_entry(AsyncCtx &ctx, UrmaGatherRequest desc, pto::comm::AsyncSession &session) {
     simpler::comm::async::SlabCompletionWriter<AsyncCtx> writer{ctx};
-    simpler::comm::async::urma::SegmentedRequest<Remote, Local> request{
-        desc.remote, desc.remote_count, desc.local, desc.local_count
+    const simpler::comm::async::urma::GatherRequest request{
+        desc.dst, desc.segments, desc.segment_count, desc.remote_rank
     };
     const auto result = simpler::comm::async::submit_request(writer, request, session);
     return !result.failed();

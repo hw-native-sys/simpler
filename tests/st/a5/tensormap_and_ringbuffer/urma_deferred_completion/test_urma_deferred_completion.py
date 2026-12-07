@@ -24,12 +24,12 @@ CONSUMER_TILE_ELEMS = 64 * 128
 SMALL_ELEMS = 128 * 128
 CHUNKED_ELEMS = 256 * 1024 * 1024 // DTYPE_NBYTES + 8192
 URMA_DATA_OFFSET_NBYTES = 256
-GATHER_SCATTER_MODE = 2
+GATHER_PUT_MODE = 2
 NATIVE_WAIT_MODE = 4
 MULTI_PEER_MODE = 6
-DESCRIPTOR_MODES = (GATHER_SCATTER_MODE, NATIVE_WAIT_MODE, MULTI_PEER_MODE)
-# Two cache lines for descriptors and one for the rendezvous per lane.
-DESCRIPTOR_PREFIX_BYTES = 2 * 3 * 64
+DESCRIPTOR_MODES = (GATHER_PUT_MODE, NATIVE_WAIT_MODE, MULTI_PEER_MODE)
+# One cache line for the Gather segment and one for the rendezvous per lane.
+DESCRIPTOR_PREFIX_BYTES = 2 * 2 * 64
 
 
 def urma_deferred_completion_orch_fn(orch, callables, task_args, config):
@@ -169,8 +169,8 @@ class TestUrmaPut(_UrmaRegression):
 
 
 @scene_test(level=3, runtime="tensormap_and_ringbuffer")
-class TestUrmaGatherScatter(_UrmaRegression):
-    CASES = _case("gather_put_scatter_get", mode=GATHER_SCATTER_MODE, repeats=2, manual=False)
+class TestUrmaGatherPut(_UrmaRegression):
+    CASES = _case("gather_put_get", mode=GATHER_PUT_MODE, repeats=2, manual=False)
 
 
 @scene_test(level=3, runtime="tensormap_and_ringbuffer")
