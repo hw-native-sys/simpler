@@ -2705,7 +2705,6 @@ std::vector<uint8_t> WorkerManager::control_remote_l2_memory(
     }
     switch (control_name) {
     case remote_l3::ControlName::ALLOC_L2_DEVICE_BUFFER:
-    case remote_l3::ControlName::COMMITTED_DEVICE_MEMORY:
     case remote_l3::ControlName::FREE_REMOTE_BUFFER:
     case remote_l3::ControlName::COPY_TO_REMOTE:
     case remote_l3::ControlName::COPY_FROM_REMOTE:

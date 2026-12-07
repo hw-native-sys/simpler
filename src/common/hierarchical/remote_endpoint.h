@@ -239,6 +239,7 @@ public:
     void request_peer_cancel(RunId run_id) override;
     void shutdown_child() override;
     void control_prepare(const uint8_t *digest) override;
+    uint64_t control_committed_device_memory() override;
     DeviceMemoryInfo control_device_memory_info() override;
     DfxFlushReport control_dfx_flush(double timeout_s) override;
     void control_remote_prepare_register(

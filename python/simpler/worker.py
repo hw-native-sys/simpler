@@ -97,6 +97,7 @@ from _task_interface import (  # pyright: ignore[reportMissingImports]
     WorkerType,
     _CallArgumentSnapshot,
     _decode_buffer_descriptor_wire,
+    _DeviceBufferInUse,
     _emit_host_span,
     _encode_buffer_descriptor_wire,
     _mailbox_load_i32,
@@ -139,7 +140,6 @@ from .buffer import (
     ImportRegistry,
     LocalEndpointBufferIdentityAllocator,
     _DeviceBufferSource,
-    _shm_base_addr,
     _wrap_heap_allocation,
     buffer_reference,
     capabilities_for_adapter,
@@ -5498,6 +5498,8 @@ class _RunResources:
     # arg during this run. release_buffer() checks this set across every not-yet-settled run before
     # releasing, so a Buffer never goes away while a dispatched task still names it.
     touched_identities: set[CanonicalIdentity] = field(default_factory=set)
+    # Native MPI staging and writeback use these local mappings until fence or tree teardown.
+    mpi_host_views: dict[CanonicalIdentity, memoryview] = field(default_factory=dict)
     retained_host_run_id: int | None = None
     # True once the owning run's fence has claimed the domains above. A release
     # that arrives after this has no fence left to run behind and frees inline.
@@ -5520,6 +5522,11 @@ class _RunResources:
     # admission depth; a run that acquires any of these degrades itself to
     # depth one. Set, never cleared.
     requires_ordered_cleanup: bool = False
+
+    def release_mpi_host_views(self) -> None:
+        for view in self.mpi_host_views.values():
+            view.release()
+        self.mpi_host_views.clear()
 
 
 @dataclass
@@ -14130,6 +14137,7 @@ class Worker:
         # Which identities each CommDomain allocation minted, so its release revokes them together.
         self._domain_members: dict[_DomainAllocationKey, set[CanonicalIdentity]] = {}
         self._mpi_device_allocations: set[CanonicalIdentity] = set()
+        self._pending_device_frees: dict[CanonicalIdentity, Buffer] = {}
         # Guards every device-allocation table. Entry points take it (`_require_device_capability`,
         # `_device_worker_for`, `_child_prov_check_dispatch`, `_drop_domain_allocs`); the `_locked`
         # helpers and the record/drop-one helpers assume the caller holds it. It is not reentrant,
@@ -15008,8 +15016,32 @@ class Worker:
                 if identity in touched:
                     raise RuntimeError(f"free: {identity} is still referenced by an in-flight L2 run")
 
+    def _device_free_cleanup(self, identity: CanonicalIdentity) -> Buffer | None:
+        """Return private release authority for an allocation whose public handle was revoked."""
+        allocation = self._vmm_buffers.get(identity)
+        return allocation.cleanup if allocation is not None else self._pending_device_frees.get(identity)
+
+    def _revoke_for_device_free_locked(self, handle: Buffer, *, direct_mpi: bool, api: str) -> Buffer:
+        """Revoke public access and select the owner's cleanup descriptor under the provenance lock."""
+        identity = handle.identity
+        cleanup = self._device_free_cleanup(identity)
+        if cleanup is not None:
+            if handle.to_descriptor() != cleanup.to_descriptor():
+                raise ValueError("free: descriptor differs from retired allocation")
+            return cleanup
+        registered = self._require_freeable(handle, api=api)
+        self.check_exports_retired(registered)
+        allocation = self._vmm_buffers.get(identity)
+        if allocation is not None:
+            self._vmm_buffers[identity] = replace(allocation, cleanup=registered)
+        if direct_mpi:
+            # The child accepts replays of this (buffer_id, generation) until teardown.
+            self._pending_device_frees[identity] = registered
+        self._drop_device_alloc(identity)
+        return registered
+
     def _free_device_buffer(self, handle: Buffer | FixedMemoryAddress, worker_id: int | None = None) -> None:
-        """Release through the registered owner. VMM cleanup failures can retry with the same handle."""
+        """Release through the registered owner, retaining safely retryable cleanup."""
         if isinstance(handle, FixedMemoryAddress):
             raise NotImplementedError("fixed memory windows belong to the Worker and cannot be freed")
         if handle._source_registration is not None:
@@ -15021,8 +15053,8 @@ class Worker:
         with self._operation_lease(api):
             # Lock selection comes from the private registration snapshot. A caller may mutate the
             # public handle, but cannot redirect a free to another chip.
-            allocation = self._vmm_buffers.get(handle.identity)
-            cleanup = allocation.cleanup if allocation is not None else None
+            with self._child_prov_lock:
+                cleanup = self._device_free_cleanup(handle.identity)
             wid = cleanup.owner_worker_id if cleanup is not None else self._device_worker_for(handle.identity, api=api)
             if worker_id is not None and wid != worker_id:
                 raise ValueError(f"free: buffer belongs to worker_id {wid}, selected worker_id {worker_id}")
@@ -15038,21 +15070,10 @@ class Worker:
                 # ``_child_prov_lock``; the native call runs under this worker's lock only, so a free on
                 # one chip no longer blocks provenance or device ops on another.
                 with self._child_prov_lock:
-                    allocation = self._vmm_buffers.get(handle.identity)
-                    cleanup = allocation.cleanup if allocation is not None else None
-                    if cleanup is not None:
-                        if handle.to_descriptor() != cleanup.to_descriptor():
-                            raise ValueError("free: descriptor differs from retired allocation")
-                        registered = cleanup
-                    else:
-                        registered = self._require_freeable(handle, api=api)
-                        self.check_exports_retired(registered)
-                        if allocation is not None:
-                            self._vmm_buffers[handle.identity] = replace(allocation, cleanup=registered)
-                        self._drop_device_alloc(handle.identity)
                     direct_mpi = handle.identity in self._mpi_device_allocations
-                    if direct_mpi:
-                        self._mpi_device_allocations.remove(handle.identity)
+                    registered = self._revoke_for_device_free_locked(handle, direct_mpi=direct_mpi, api=api)
+                    if self.level == 2:
+                        self._pending_device_frees.pop(handle.identity, None)
                     ptr = int(registered.base)
                 if direct_mpi:
                     from .remote_l3_protocol import ControlName  # noqa: PLC0415
@@ -15063,11 +15084,21 @@ class Worker:
                     )
                 elif self.level == 2:
                     assert self._chip_worker is not None
-                    self._chip_worker.free(ptr)
+                    try:
+                        self._chip_worker.free(ptr)
+                    except (_DeviceBufferInUse, ExecutionContextRefused):
+                        # These pre-release refusals prove the address is still owned. After any
+                        # other error only allocator teardown may retire a possibly reused VA.
+                        with self._child_prov_lock:
+                            self._pending_device_frees[handle.identity] = registered
+                        raise
                 else:
                     assert self._worker is not None
                     self._worker.free(wid, ptr)
-                self._vmm_buffers.pop(handle.identity, None)
+                with self._child_prov_lock:
+                    self._pending_device_frees.pop(handle.identity, None)
+                    self._mpi_device_allocations.discard(handle.identity)
+                    self._vmm_buffers.pop(handle.identity, None)
 
     def committed_device_memory(self, worker_id: int = 0) -> int:
         """Total device HBM (bytes) committed by chip worker *worker_id*'s
@@ -15076,22 +15107,16 @@ class Worker:
         runtimes to subtract simpler's own HBM from their cache budget.
 
         Level 2 returns the in-process chip worker's committed bytes directly;
-        level 3 forwards a ``CTRL_COMMITTED_DEVICE_MEMORY`` query to the forked
-        chip child *worker_id* (sum across worker_ids for a multi-chip total).
+        level 3 forwards an ordered query to chip child *worker_id*
+        (sum across worker_ids for a multi-chip total).
         WSE charges a shared GM window to its lowest participating device ID.
         """
         with self._operation_lease("committed_device_memory"):
             if self.level == 2:
                 assert self._chip_worker is not None
                 return int(self._chip_worker.committed_device_memory)
-            if self._is_remote_chip(worker_id):
-                from .remote_l3_protocol import ControlName  # noqa: PLC0415
-
-                with self._child_prov_worker_lock(worker_id):
-                    result = self._mpi_device_control(worker_id, ControlName.COMMITTED_DEVICE_MEMORY, b"")
-                    return int(struct.unpack("<Q", result)[0])
             if not self._chip_shms and not (self.level == 3 and self._mpi_direct_worker_ids):
-                raise NotImplementedError("committed_device_memory requires at least one forked chip worker")
+                raise NotImplementedError("committed_device_memory requires at least one chip worker")
             self._check_chip_worker_id(worker_id)
             assert self._orch is not None
             return int(self._orch.committed_device_memory(worker_id))
@@ -15289,26 +15314,26 @@ class Worker:
         return bytes(self._worker.remote_l2_memory_control(worker_id, int(command), payload))
 
     def _copy_mpi_device_buffer(
-        self, handle: Buffer, host_address: int, offset: int, nbytes: int, *, to_device: bool
+        self, handle: Buffer, host: Buffer, host_offset: int, device_offset: int, nbytes: int, *, to_device: bool
     ) -> None:
         from .remote_l3_protocol import ControlName  # noqa: PLC0415
 
         assert handle._remote_ref is not None
         worker_id = int(handle.owner_worker_id)
-        # Keep each control frame below the transport's payload limit.
-        chunk_bytes = 1024 * 1024
-        for start in range(0, nbytes, chunk_bytes):
-            size = min(chunk_bytes, nbytes - start)
-            payload = struct.pack("<iQQQQ", worker_id, *handle._remote_ref, offset + start, size)
-            if to_device:
-                self._mpi_device_control(
-                    worker_id, ControlName.COPY_TO_REMOTE, payload + ctypes.string_at(host_address + start, size)
-                )
-            else:
-                result = self._mpi_device_control(worker_id, ControlName.COPY_FROM_REMOTE, payload)
-                if len(result) != size:
-                    raise RuntimeError("Direct MPI device copy reply size mismatch")
-                ctypes.memmove(host_address + start, result, size)
+        # Keep one live mapping across every chunk and its reply.
+        with host._pin_host_mapping() as view:
+            chunk_bytes = 1024 * 1024
+            for start in range(0, nbytes, chunk_bytes):
+                size = min(chunk_bytes, nbytes - start)
+                payload = struct.pack("<iQQQQ", worker_id, *handle._remote_ref, device_offset + start, size)
+                span = slice(host_offset + start, host_offset + start + size)
+                if to_device:
+                    self._mpi_device_control(worker_id, ControlName.COPY_TO_REMOTE, payload + view[span])
+                else:
+                    result = self._mpi_device_control(worker_id, ControlName.COPY_FROM_REMOTE, payload)
+                    if len(result) != size:
+                        raise RuntimeError("Direct MPI device copy reply size mismatch")
+                    view[span] = result
 
     def copy_to(
         self,
@@ -15361,9 +15386,8 @@ class Worker:
                         dst.identity, BufferCapability.COPY_TO, nbytes, offset=dst_offset, api="copy_to"
                     )
                 if registered.identity in self._mpi_device_allocations:
-                    self._copy_mpi_device_buffer(
-                        registered, _copy_span_base(src_addr, src_offset), dst_offset, nbytes, to_device=True
-                    )
+                    assert host is not None
+                    self._copy_mpi_device_buffer(registered, host, src_offset, dst_offset, nbytes, to_device=True)
                 elif self.level == 2:
                     # No fork: the chip worker runs in this process, so the host address is valid and
                     # both offsets are applied here.
@@ -15434,9 +15458,8 @@ class Worker:
                         src.identity, BufferCapability.COPY_FROM, nbytes, offset=src_offset, api="copy_from"
                     )
                 if registered.identity in self._mpi_device_allocations:
-                    self._copy_mpi_device_buffer(
-                        registered, _copy_span_base(dst_addr, dst_offset), src_offset, nbytes, to_device=False
-                    )
+                    assert host is not None
+                    self._copy_mpi_device_buffer(registered, host, dst_offset, src_offset, nbytes, to_device=False)
                 elif self.level == 2:
                     # No fork: the chip worker runs in this process, so the host address is valid and
                     # both offsets are applied here.
@@ -15563,6 +15586,9 @@ class Worker:
             return args
         # C++ stages at dispatch and copies outputs back before completing the
         # slot. Bind the local view here without changing its DAG identity.
+        resources = self._building_run_resources
+        if resources is None:
+            raise RuntimeError("Direct MPI Host tensor staging requires an active run")
         views = {}
         with self._registry_lock:
             for index in range(args.tensor_count()):
@@ -15578,8 +15604,12 @@ class Worker:
                         or storage.to_descriptor() != descriptor
                     ):
                         raise ValueError("Direct MPI Host tensor requires a live Buffer created by this Worker")
+                    view = resources.mpi_host_views.get(identity)
+                    if view is None:
+                        view = storage._pin_host_mapping()
+                        resources.mpi_host_views[identity] = view
                     alias = wrap_fork_inherited(
-                        _shm_base_addr(storage.shm),
+                        ctypes.addressof(ctypes.c_char.from_buffer(view)),
                         descriptor.nbytes,
                         bytes(identity.owner_instance_id),
                         int(identity.buffer_id),
@@ -16942,6 +16972,7 @@ class Worker:
                 if self._host_group_mappings is not None:
                     self._host_group_mappings.release(run_id)
                 resources.retained_host_run_id = None
+                resources.release_mpi_host_views()
 
             cursor = _RunFinalizationCursor(
                 steps=(
@@ -18017,6 +18048,9 @@ class Worker:
             if self.level == 3 and self._host_group_mappings is not None
             else set()
         )
+        defer_host_buffers = bool(retained_host_runs) or any(
+            h._resources.mpi_host_views for h in self._abandoned_run_handles
+        )
         self._cleanup_journal.add_once(
             "native",
             "Host DDR mappings",
@@ -18047,7 +18081,7 @@ class Worker:
             ("buffer", "chip import registry", self._close_chip_import_registry),
         ):
             self._cleanup_journal.add_once(kind, identity, cleanup)
-            if not retained_host_runs or (kind, identity) != ("buffer", "all owner Buffers"):
+            if not defer_host_buffers or (kind, identity) != ("buffer", "all owner Buffers"):
                 pre_transport_keys.add((kind, identity))
         journal_err = self._cleanup_journal.drive(pre_transport_keys)
         if journal_err is not None:
@@ -18141,7 +18175,7 @@ class Worker:
                 self._next_level_workers.clear()
                 self._next_level_worker_ids.clear()
 
-        if errors and (self._has_native_tree() or retained_host_runs):
+        if errors and (self._has_native_tree() or defer_host_buffers):
             raise errors[0]
 
         if retained_host_runs:
@@ -18151,6 +18185,9 @@ class Worker:
             for handle in self._abandoned_run_handles:
                 if handle._resources.retained_host_run_id in retained_host_runs:
                     handle._resources.retained_host_run_id = None
+        if defer_host_buffers:
+            for handle in self._abandoned_run_handles:
+                handle._resources.release_mpi_host_views()
             buffer_error = self._cleanup_journal.drive({("buffer", "all owner Buffers")})
             if buffer_error is not None:
                 raise buffer_error
@@ -18173,6 +18210,7 @@ class Worker:
             raise errors[0]
 
         self._vmm_buffers.clear()
+        self._pending_device_frees.clear()
 
     def _retire_abandoned_domain_uses(self) -> None:
         """Settle retained domains whose native tree has been torn down."""

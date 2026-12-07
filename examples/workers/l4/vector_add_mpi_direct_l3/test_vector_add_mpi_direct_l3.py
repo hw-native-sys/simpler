@@ -109,6 +109,16 @@ def _cross_l3_bound_tload(orch, args, cfg):
         buffers, rank, size = context.buffers, context.domain_rank, context.domain_size
         actual = orch.copy_from_domain(domain, rank, COUNT * 4, buffer="input")
         assert struct.unpack(f"<{COUNT}f", actual) == _input_values(rank)
+    # Both the L3-owned and borrowed domain expose two adjacent declared slices.
+    # Absolute copies may cross their boundary, but must stop at the last slice.
+    boundary = COUNT * 4
+    span = struct.pack("<ff", _input_values(rank)[-1], -1.0)
+    orch.copy_to_domain(domain, rank, span, offset=boundary - 4)
+    assert orch.copy_from_domain(domain, rank, 8, offset=boundary - 4) == span
+    with pytest.raises(ValueError, match="declared buffer slices"):
+        orch.copy_from_domain(domain, rank, 2, offset=2 * boundary - 1)
+    with pytest.raises(ValueError, match="declared buffer slices"):
+        orch.copy_to_domain(domain, rank, b"xx", offset=2 * boundary - 1)
     digest = b"".join(args.scalar(i).to_bytes(8, "little") for i in range(4, 8))
     chip_args = TaskArgs()
     for name, tag in (("input", TensorArgType.INPUT), ("result", TensorArgType.OUTPUT_EXISTING)):
@@ -116,6 +126,10 @@ def _cross_l3_bound_tload(orch, args, cfg):
     chip_args.add_scalar(size)
     chip_args.add_domain_context(domain, rank)
     orch.submit_next_level(get_inner_handle(digest.hex()), chip_args, cfg, worker=target)
+    with pytest.raises(RuntimeError, match="direct device control cannot follow a task submission"):
+        orch.copy_from_domain(domain, rank, 4, buffer="input")
+    with pytest.raises(RuntimeError, match="direct device control cannot follow a task submission"):
+        orch.copy_to_domain(domain, rank, span[:4], buffer="input")
 
 
 def _cross_l3_domain_controller(context):

@@ -2196,6 +2196,7 @@ NB_MODULE(_task_interface, m) {
     // silently — struct layouts differ and fields read as garbage.
     m.attr("__build_commit__") = SIMPLER_BUILD_COMMIT;
 
+    nb::exception<DeviceBufferInUse>(m, "_DeviceBufferInUse", PyExc_RuntimeError);
     nb::exception<ExecutionContextRefused>(m, "ExecutionContextRefused", PyExc_RuntimeError);
     nb::exception<RunPreparationRefused>(m, "RunPreparationRefused", PyExc_RuntimeError);
 

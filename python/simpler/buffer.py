@@ -365,18 +365,24 @@ class Buffer:
         The export retains the underlying mapping; close refuses while exports exist.
         CPU writes must finish before submitting readers of mapped device views.
         """
+        with self._pin_host_mapping() as view:
+            if self.access not in (AccessMode.READ, AccessMode.READWRITE):
+                raise ValueError("host_view requires a readable Host grant")
+            return view.toreadonly() if self.access == AccessMode.READ else view[:]
+
+    def _pin_host_mapping(self) -> memoryview:
+        """Pin local storage for a caller that has checked its transfer direction."""
         if self.shm is not None and hasattr(self.shm, "_check_pid"):
             self.shm._check_pid()
         with self._host_lock:
             if self.closed or self.address_space != AddressSpace.HOST or self.shm is None:
                 raise ValueError("host_view requires live local Host storage")
-            if self.access not in (AccessMode.READ, AccessMode.READWRITE):
-                raise ValueError("host_view requires a readable Host grant")
+            if not 0 <= self.nbytes <= self.shm.size:
+                raise ValueError("Host buffer extent exceeds local storage")
             memory = self.shm.buf
             if memory is None:
                 raise ValueError("host_view requires live local Host storage")
-            view = memory[: self.nbytes]
-            return view.toreadonly() if self.access == AccessMode.READ else view
+            return memory[: self.nbytes]
 
     @classmethod
     def wrap(

@@ -833,11 +833,13 @@ class Orchestrator:
     def _copy_domain(self, handle, rank, data, buffer, offset, *, writing):
         if self._worker is None:
             raise RuntimeError("domain copy requires an Orchestrator bound to a Worker")
+        # L4 callbacks can interleave global-domain staging and L3 submissions.
+        # L3 copies go straight to L2 and need the same ordering as other direct controls.
         with (
             self._worker._operation_lease("domain copy", allow_continuation=True),
             contextlib.nullcontext()
-            if _callback_frame_for(self._worker) is not None
-            else self._worker._control_reservation("domain copy"),
+            if self._worker.level >= 4 and _callback_frame_for(self._worker) is not None
+            else self._control_admission("domain copy"),
         ):
             return self._copy_domain_locked(handle, rank, data, buffer, offset, writing=writing)
 
@@ -851,6 +853,9 @@ class Orchestrator:
         handle._require_live()
         absolute = self._global_copy_range(handle, buffer=buffer, offset=offset, nbytes=size)
         handle.member(rank)
+        end = absolute + size
+        if self._worker.level == 3 and buffer is None and end > sum(spec.nbytes for spec in handle.buffers):
+            raise ValueError("L3 domain copy must lie within declared buffer slices")
         if handle.borrowed and self._worker._mpi_direct_worker_ids:
             return self._worker._copy_borrowed_domain(handle, rank, absolute, size, data if writing else None)
         if handle._global and not handle.borrowed:
@@ -858,35 +863,31 @@ class Orchestrator:
                 self._worker._copy_to_global_domain(handle, rank, data, absolute)
                 return None
             return self._worker._copy_from_global_domain(handle, rank, size, absolute)
-        with self._control_admission("domain copy"):
-            # Reuse the ordinary VMM Buffer copy/provenance path rather than add a local domain RPC.
-            context = handle.local_context(rank)
-            ranges = []
-            position = 0
-            end = absolute + size
-            for spec in handle.buffers:
-                begin, stop = max(absolute, position), min(end, position + spec.nbytes)
-                if begin < stop:
-                    ranges.append((context.buffers[spec.name], begin - position, begin - absolute, stop - begin))
-                position += spec.nbytes
-            if end > position:
-                raise ValueError("L3 domain copy must lie within declared buffer slices")
-            host = self._worker.create_buffer(size)
-            try:
+        # Local domains use the ordinary VMM Buffer copy and provenance checks.
+        context = handle.local_context(rank)
+        ranges = []
+        position = 0
+        for spec in handle.buffers:
+            begin, stop = max(absolute, position), min(end, position + spec.nbytes)
+            if begin < stop:
+                ranges.append((context.buffers[spec.name], begin - position, begin - absolute, stop - begin))
+            position += spec.nbytes
+        host = self._worker.create_buffer(size)
+        try:
+            if writing:
+                host.shm.buf[:size] = data
+            for device, device_offset, host_offset, count in ranges:
                 if writing:
-                    host.shm.buf[:size] = data
-                for device, device_offset, host_offset, count in ranges:
-                    if writing:
-                        self.copy_to(device, host, dst_offset=device_offset, src_offset=host_offset, nbytes=count)
-                    else:
-                        self.copy_from(host, device, dst_offset=host_offset, src_offset=device_offset, nbytes=count)
-                return None if writing else bytes(host.shm.buf[:size])
-            finally:
-                # Control copies have finished and this private staging buffer was never submitted.
-                host.close()
-                self._worker._release_import_recursive(host.identity)
-                with self._worker._registry_lock:
-                    self._worker._buffers.pop(int(host.identity.buffer_id), None)
+                    self.copy_to(device, host, dst_offset=device_offset, src_offset=host_offset, nbytes=count)
+                else:
+                    self.copy_from(host, device, dst_offset=host_offset, src_offset=device_offset, nbytes=count)
+            return None if writing else bytes(host.shm.buf[:size])
+        finally:
+            # Control copies have finished and this private staging buffer was never submitted.
+            host.close()
+            self._worker._release_import_recursive(host.identity)
+            with self._worker._registry_lock:
+                self._worker._buffers.pop(int(host.identity.buffer_id), None)
 
     def create_worker_chip_region(self, *, worker_id: int, payload_bytes: int, counter_bytes: int):
         """Create an L3-L2 communication region on one NEXT_LEVEL chip worker."""
@@ -970,9 +971,8 @@ class Orchestrator:
     def committed_device_memory(self, worker_id: int) -> int:
         """Total device HBM (bytes) committed by next-level worker *worker_id*'s ``MemoryAllocator``.
 
-        A query, but one that travels the same chip mailbox as every other
-        command, so it takes the same ordering: read behind a run that is still
-        allocating and the number is a snapshot of neither side.
+        The query goes to the chip outside the task queue. Order it with other
+        direct controls so it cannot sample allocations halfway through a run.
         """
         with self._control_admission("committed_device_memory"):
             return int(self._o.committed_device_memory(int(worker_id)))

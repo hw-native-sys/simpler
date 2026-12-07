@@ -825,6 +825,7 @@ def test_start_hierarchical_passes_each_chip_its_published_resource_grant(monkey
         num_sub_workers=0,
         platform="a2a3",
         runtime="host_build_graph",
+        device_ips=None,
         **({} if automatic else {"pipeline_depth": 2}),
     )
     directory = worker_mod._AUTOMATIC_IDENTITY_DIRECTORY_SETS
@@ -6817,24 +6818,34 @@ class TestDirectControlOrdering:
         with pytest.raises(RuntimeError, match="no further work is admitted"):
             self._alloc(worker)
 
-    def test_a_mailbox_query_takes_the_same_ordering_as_a_command(self):
-        """`committed_device_memory` is a read, but it travels the same mailbox.
+    @pytest.mark.parametrize("direct_mpi", [False, True], ids=["mailbox", "direct-mpi"])
+    def test_memory_query_takes_the_same_ordering_as_a_command(self, direct_mpi):
+        """Both accounting entry points take the chip's direct-control admission.
 
         Answered from behind a run that is still allocating, the number
         describes neither the state before nor the state after.
         """
         worker = Worker(level=3, num_sub_workers=0)
         orch, native = self._orch(worker)
+        if direct_mpi:
+            worker._chip_shms = []
+            worker._mpi_direct_worker_ids = [0]
         native.committed_device_memory.return_value = 4096
 
         with orch_mod._callback_run(11, worker):
             assert orch.committed_device_memory(0) == 4096
-        native.await_run_admission.assert_called_once_with(11)
+            assert worker.committed_device_memory(0) == 4096
+            orch_mod._admit_task_submission(worker)
+            with pytest.raises(RuntimeError, match="cannot follow a task submission"):
+                worker.committed_device_memory(0)
+        assert [call.args for call in native.await_run_admission.call_args_list] == [(11,), (11,)]
 
         handle = RunHandle(worker, 1, (), worker_mod._RunResources())
         worker._accepted_run_handles.add(handle)
         with pytest.raises(RuntimeError, match="still in flight"):
             orch.committed_device_memory(0)
+        with pytest.raises(RuntimeError, match="still in flight"):
+            worker.committed_device_memory(0)
 
     def test_device_memory_info_routes_logical_id_and_takes_mailbox_ordering(self):
         worker = Worker(level=3, num_sub_workers=0)

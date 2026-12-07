@@ -1716,6 +1716,15 @@ remote_l3::ControlReplyPayload RemoteL3Endpoint::run_control(
     }
 }
 
+uint64_t RemoteL3Endpoint::control_committed_device_memory() {
+    if (caps_.kind != WorkerEndpointKind::REMOTE_L2) return WorkerEndpoint::control_committed_device_memory();
+    const auto result = run_control(remote_l3::ControlName::COMMITTED_DEVICE_MEMORY, {}).result_bytes;
+    size_t offset = 0;
+    const auto committed_bytes = get_u64(result, offset);
+    if (offset != result.size()) throw std::runtime_error("committed_device_memory: unexpected reply size");
+    return committed_bytes;
+}
+
 DeviceMemoryInfo RemoteL3Endpoint::control_device_memory_info() {
     if (caps_.kind != WorkerEndpointKind::REMOTE_L2) return WorkerEndpoint::control_device_memory_info();
     auto result = run_control(remote_l3::ControlName::DEVICE_MEMORY_INFO, {}).result_bytes;

@@ -2966,7 +2966,7 @@ void ChipWorker::free(uint64_t ptr) {
     if (device_free_caller_buffer_ctx_fn_ != nullptr) {
         int rc = device_free_caller_buffer_ctx_fn_(device_ctx_, reinterpret_cast<void *>(ptr));
         if (rc == PTO_RUNTIME_ERR_INVALID_STATE) {
-            throw std::runtime_error(
+            throw DeviceBufferInUse(
                 "free: device address " + format_device_address(ptr) +
                 " is still in use by a submitted run and cannot be released yet"
             );

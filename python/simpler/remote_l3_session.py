@@ -1101,8 +1101,8 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                             if entry.borrowed_domain is not None:
                                 raise ValueError("FREE_REMOTE_BUFFER cannot free a borrowed communication domain slice")
                             entry.released = True
-                            buffers.pop(key, None)
                             entry.close(unlink=True)
+                            buffers.pop(key)
                         _control_reply(
                             conn, manifest, header.sequence, control.control_name, control.control_version, 0, ""
                         )
@@ -1571,6 +1571,15 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
             send_frame(conn, FrameHeader(FrameType.COMPLETION, session_id, worker_id, header.sequence), payload)
     finally:
         for key, entry in list(buffers.items()):
+            if (
+                entry.released
+                and entry.owner is inner_worker
+                and isinstance(entry.data, Buffer)
+                and entry.data.address_space == AddressSpace.DEVICE
+            ):
+                # A native release may have completed before its failure was reported. The
+                # closing L2 allocator sweeps its own remaining allocations without replaying a VA.
+                continue
             try:
                 entry.close(unlink=len(key) == 2)
             except BaseException as exc:

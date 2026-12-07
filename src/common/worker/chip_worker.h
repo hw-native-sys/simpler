@@ -82,6 +82,12 @@ public:
     using std::runtime_error::runtime_error;
 };
 
+// The native borrow guard refused a free before releasing the caller allocation.
+class DeviceBufferInUse : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
+
 class UnsupportedRuntimeOperation : public std::runtime_error {
 public:
     using std::runtime_error::runtime_error;
