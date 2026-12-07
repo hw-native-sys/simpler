@@ -19,6 +19,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <filesystem>
 #include <future>
 #include <system_error>
 #include <chrono>
@@ -1339,8 +1340,7 @@ uint64_t WseHostRunner::upload_chip_callable_buffer(const ChipCallable *callable
     });
     std::memcpy(scratch, callable, layout.total_size);
 
-    // Per-child dlopen + dlsym kernel_entry + register pto-sim hooks, then
-    // patch the child's resolved_addr_ to the function pointer.
+    // Resolve each child's native PE entry before publishing the callable.
     for (int32_t i = 0; i < callable->child_count(); ++i) {
         const uint32_t off = callable->child_offset(i);
         auto *child_in_scratch = reinterpret_cast<CoreCallable *>(scratch + layout.header_size + off);
@@ -1356,16 +1356,28 @@ uint64_t WseHostRunner::upload_chip_callable_buffer(const ChipCallable *callable
             return 0;
         }
 
+        auto unlink_image = RAIIScopeGuard([&]() {
+            std::remove(tmpfile.c_str());
+        });
         void *handle = dlopen(tmpfile.c_str(), RTLD_NOW | RTLD_LOCAL);
-        std::remove(tmpfile.c_str());
         if (!handle) {
             LOG_ERROR("dlopen failed for child kernel #%d: %s", i, dlerror());
             return 0;
         }
         dlopen_handles.push_back(handle);
 
+        // dlsym(handle, ...) also searches dependencies. Admit only symbols defined by this child image.
+        auto image_symbol = [&](const char *name) -> void * {
+            void *symbol = dlsym(handle, name);
+            Dl_info origin{};
+            std::error_code ec;
+            return symbol && dladdr(symbol, &origin) && origin.dli_fname &&
+                           std::filesystem::equivalent(tmpfile, origin.dli_fname, ec) ?
+                       symbol :
+                       nullptr;
+        };
         const char *expected_family = cpu_sim_target_family();
-        auto query_target = reinterpret_cast<const char *(*)()>(dlsym(handle, "simpler_cpu_sim_target"));
+        auto query_target = reinterpret_cast<const char *(*)()>(image_symbol("simpler_cpu_sim_target"));
         if (query_target == nullptr) {
             LOG_ERROR("Child kernel #%d has no CPU simulator target metadata; rebuild it for this platform", i);
             return 0;
@@ -1381,21 +1393,16 @@ uint64_t WseHostRunner::upload_chip_callable_buffer(const ChipCallable *callable
             return 0;
         }
 
-        void *func = dlsym(handle, "kernel_entry");
+        using Kernel = void (*)(int64_t *);
+        auto body = reinterpret_cast<Kernel>(image_symbol("kernel_entry"));
+        auto bind = reinterpret_cast<Kernel (*)(Kernel)>(image_symbol("wse_linx_bind_kernel"));
+        auto func = body && bind ? bind(body) : nullptr;
         if (!func) {
-            LOG_ERROR("dlsym failed for child kernel #%d 'kernel_entry': %s", i, dlerror());
+            LOG_ERROR("Child kernel #%d lacks its LINX PE entry or kernel body; rebuild it for wsesim", i);
             return 0;
         }
 
-        wse_memory_register_kernel(func);
-        auto register_hooks = reinterpret_cast<void (*)(void *, void *)>(dlsym(handle, "pto_sim_register_hooks"));
-        if (register_hooks != nullptr) {
-            register_hooks(
-                reinterpret_cast<void *>(pto_sim_get_subblock_id),
-                reinterpret_cast<void *>(pto_sim_get_pipe_shared_state)
-            );
-        }
-
+        wse_memory_register_kernel(reinterpret_cast<const void *>(func));
         child_in_scratch->set_resolved_addr(reinterpret_cast<uint64_t>(func));
     }
 

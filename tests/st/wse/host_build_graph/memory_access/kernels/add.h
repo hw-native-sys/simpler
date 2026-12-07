@@ -10,7 +10,6 @@
  */
 #pragma once
 #include <pto/pto-inst.hpp>
-#include <wse/pipe_sync.h>
 #include "tensor.h"
 
 namespace memory_access {
@@ -22,26 +21,17 @@ inline float *data(int64_t descriptor) {
 // Move two rows of four FP32 values through PTO, then transfer one scalar tail.
 template <int OutputStride = 4>
 inline void add(int64_t source, int64_t destination, float increment) {
-    using Shape = pto::Shape<1, 1, 1, 2, 4>;
-    using Input = pto::GlobalTensor<float, Shape, pto::Stride<8, 8, 8, 4, 1>>;
-    using Output = pto::GlobalTensor<
-        float, Shape, pto::Stride<2 * OutputStride, 2 * OutputStride, 2 * OutputStride, OutputStride, 1>>;
-    using Tile = pto::Tile<pto::TileType::Vec, float, 2, 8, pto::BLayout::RowMajor, 2, 4>;
+    using Input = pto::global_tensor<const float, pto::RowMajor<2, 4>>;
+    using Output = pto::global_tensor<float, pto::RowMajor<2, 4, OutputStride>>;
+    using Tile = pto::Tile<pto::Location::Vec, float, 2, 4>;
     float *src = data(source);
     float *dst = data(destination);
     Input input(src);
     Output output(dst);
     Tile values, result;
-    pto::TASSIGN(values, 0);
-    pto::TASSIGN(result, 64);
     pto::TLOAD(values, input);
-    set_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
-    wait_flag(PIPE_MTE2, PIPE_V, EVENT_ID0);
     pto::TADDS(result, values, increment);
-    set_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
-    wait_flag(PIPE_V, PIPE_MTE3, EVENT_ID0);
     pto::TSTORE(output, result);
-    pipe_sync();
     dst[OutputStride + 4] = src[8] + increment;
 }
 }  // namespace memory_access

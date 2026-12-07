@@ -8,7 +8,10 @@
 # -----------------------------------------------------------------------------------------------------------
 """Synchronous and ordinary SPMD submissions in a direct WSE task list."""
 
+import _ctypes
+import ctypes
 import json
+import subprocess
 from functools import lru_cache
 from pathlib import Path
 
@@ -29,20 +32,20 @@ INPUTS_READY, GROUP_START_READY = 18, 19
 
 
 @lru_cache
-def build(platform):
+def build(platform, member="sync_start_member.cpp"):
     return build_callable(
         platform,
         Path(__file__).parent / "kernels",
         "sync_start_orch.cpp",
         [D.OUT] * 3 + [D.IN] * 5,
-        [("sync_start_member.cpp", [D.OUT] + [D.IN] * 4), ("sync_start_join.cpp", [D.IN, D.IN, D.OUT])],
+        [(member, [D.OUT] + [D.IN] * 4), ("sync_start_join.cpp", [D.IN, D.IN, D.OUT])],
     )
 
 
-def task_args(worker, sync, blocks, second_core, probe, producer_count=0):
+def task_args(worker, sync, blocks, second_core, probe, producer_count=0, *, row_width=1):
     args = TaskArgs()
     buffers = []
-    for owner, count in zip((second_core, 2, 3), (1, 4, 1), strict=True):
+    for owner, count in zip((second_core, 2, 3), (row_width, 4 * row_width, 1), strict=True):
         view = layout_view(worker, 4 * count, core=owner)
         copy_to(worker, view, torch.full((count,), -1.0))
         args.add_tensor(view.tensor(shapes=(count,), dtype=DataType.FLOAT32), TensorArgType.OUTPUT_EXISTING)
@@ -138,6 +141,51 @@ def test_direct_spmd_start(tmp_path, st_platform, sync):
             release_view(worker, view)
     finally:
         gate.release_probe()
+        worker.close()
+
+
+@pytest.fixture
+def competing_kernel_entry(tmp_path):
+    library = tmp_path / "competing.so"
+    subprocess.run(
+        ["c++", "-shared", "-fPIC", "-x", "c++", "-", "-o", str(library)],
+        input='#include <cstdint>\nextern "C" void kernel_entry(int64_t *) {}\n',
+        text=True,
+        check=True,
+        timeout=60,
+    )
+    # An ELF's LINX entry must invoke its own kernel even with an earlier global definition.
+    image = ctypes.CDLL(str(library), mode=ctypes.RTLD_GLOBAL)
+    try:
+        yield
+    finally:
+        _ctypes.dlclose(image._handle)
+
+
+@pytest.mark.usefixtures("competing_kernel_entry")
+@pytest.mark.parametrize("sync", [False, True], ids=["independent", "sync_start"])
+def test_linx_group_uses_physical_pe(tmp_path, st_platform, sync):
+    worker = Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=0)
+    try:
+        worker.init()
+        handle = worker.register(build(st_platform, "linx_member.cpp"))
+        args, buffers = task_args(worker, sync, 2, 6, False, producer_count=1, row_width=32)
+        try:
+            config = CallConfig()
+            config.output_prefix = str(tmp_path)
+            worker.run(handle, args, config)
+            seed = torch.arange(1, 33, dtype=torch.float32)
+            # Row order follows the two physical PEs of Core 2, then the two of Core 6.
+            members = seed + torch.tensor([[202], [203], [602], [603]])
+            join = seed[0:1] + members[:, 0].sum()
+            for view, expected in zip(buffers, (seed, members.flatten(), join), strict=True):
+                result = torch.empty_like(expected)
+                copy_from(worker, result, view)
+                torch.testing.assert_close(result, expected, rtol=0, atol=0)
+        finally:
+            for view in buffers:
+                release_view(worker, view)
+    finally:
         worker.close()
 
 

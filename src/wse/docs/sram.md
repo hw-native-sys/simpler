@@ -392,13 +392,10 @@ address and to the Device, Core and PE that issued it.
 
 Use `--mode remote` for inter-Core SRAM and peer-domain GM reads and writes. Use `--mode all` to
 include local, global and Host traffic and see how storage was populated.
-The collector groups five public PTO calls: `TLOAD`, `TSTORE`, `TSTORE_FP`,
-`MGATHER` and `MSCATTER`. All CPU-supported overloads use the same boundary.
-`TSTORE_FP` keeps its public name even though it dispatches the `TSTORE`
-implementation. Other PTO APIs currently have no dedicated instruction
-group. Their executed window accesses, like accesses from ordinary C++,
-appear under **C++** unless a supported inner call owns them. An API that
-only returns an event can produce zero data traffic.
+The collector groups LINX `TLOAD`, `TSTORE`, `MGATHER` and `MSCATTER` transfers.
+Masked and atomic indexed operations retain their instruction names, such as
+`MGATHER_MASK` and `MSCATTER_ADD`. Other executed window accesses appear under **C++**.
+Offline tools can also read `TSTORE_FP` from older WSE captures.
 
 `--tile-detail semantic` (default) reports one Perfetto slice per selected
 call. Each window and direction has an independent measured byte count and
@@ -407,12 +404,11 @@ three times counts all three reads. An atomic scatter can have read and
 write groups in the same slice. The JSON's `pto_call` joins those groups.
 `operands` also keeps individual machine accesses with PC and timestamp.
 `tile_only` reports footprints without measured totals or ordinary PE accesses.
-For a simple ND transfer it can use the declared footprint; for indexed or
-other unrepresented layouts it derives the footprint from executed addresses.
-The encoded footprint source distinguishes these cases. Times and byte totals
+The LINX collector derives these ranges from executed memory operands, including active lanes
+of masked operations. Times and byte totals
 refer to the instrumented CPU ELF execution.
 
-For a workload that exercises all five operations, replace the example
+For a workload that exercises dense, indexed and atomic transfers, replace the example
 module in the capture command with
 `tests.st.wse.host_build_graph.memory_access.test_mixed_access`.
 Run its `--verify-capture` option against the output directory to check

@@ -14,7 +14,7 @@
 
 namespace {
 template <typename T>
-using Row = pto::GlobalTensor<T, pto::Shape<1, 1, 1, 1, 8>, pto::Stride<8, 8, 8, 8, 1>>;
+using Row = pto::global_tensor<T, pto::RowMajor<1, 8>>;
 
 template <typename T>
 T *data(int64_t argument) {
@@ -27,25 +27,19 @@ extern "C" void kernel_entry(int64_t *args) {
     using namespace pto;
     auto *remote = data<float>(args[1]);
     auto *local = data<float>(args[2]);
-    Row<uint32_t> index_source(data<uint32_t>(args[0]));
-    Row<float> source(remote), sums(remote + 8), prefetch_source(remote + 16);
+    Row<const int32_t> index_source(data<int32_t>(args[0]));
+    Row<const float> source(remote), prefetch_source(remote + 16);
     Row<float> prefetch_result(local), result(reinterpret_cast<float *>(args[3]));
 
-    Tile<TileType::Vec, uint32_t, 1, 8> indices;
-    Tile<TileType::Vec, float, 1, 8> values, scale, prefetched;
-    TASSIGN(indices, 0);
-    TASSIGN(values, 32);
-    TASSIGN(scale, 64);
-    TASSIGN(prefetched, 96);
-    for (int i = 0; i < 8; ++i)
-        scale.SetElement(0, i, 1.0f);
-
+    Tile<Location::Vec, int32_t, 1, 8> indices, byte_offsets;
+    Tile<Location::Vec, float, 1, 8> values, prefetched;
     TLOAD(indices, index_source);
-    MGATHER(values, source, indices);
-    TSTORE_FP(result, values, scale);
-    MSCATTER<Coalesce::Elem, ScatterAtomicOp::Add>(sums, values, indices);
+    TMULS(byte_offsets, indices, static_cast<int32_t>(sizeof(float)));
+    MGATHER(values, source, byte_offsets);
+    TSTORE(result, values);
+    MSCATTER_ADD(reinterpret_cast<uint64_t>(remote + 8), byte_offsets, values, 8);
 
-    TPREFETCH(prefetched, prefetch_source);
+    TLOAD(prefetched, prefetch_source);
     TSTORE(prefetch_result, prefetched);
     std::memcpy(local + 8, remote, 2 * sizeof(float));
     local[10] = *static_cast<volatile float *>(remote + 7);

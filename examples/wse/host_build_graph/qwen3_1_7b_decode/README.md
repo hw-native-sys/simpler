@@ -181,7 +181,9 @@ inputs are ready. A PE loads each input Tile once for its Q0/Q1 or K/V
 projections. The paired Gate/up path shares its input Tile in the same
 way. Each projection uses its own FP32 accumulator and keeps its K-block
 rounding order. TLOAD reads the input and strided weights from their deployed
-Local SRAM views. The peak Tile allocation is eight slots and 40 KiB per PE.
+Local SRAM views. The paired projection uses five private LINX Tiles per PE at peak.
+The M32 weight Tile occupies 8 KiB, the N8 input Tile occupies 2 KiB, and
+three 128-byte M32 accumulator Tiles hold the two outputs and the prior sum.
 QKV and vocabulary consumers reuse the raw BF16 rows
 on their own Core when the Down archive is local. The first core packs each PE's BF16 rows independently and
 sends one carry for both projections. Fragment lengths travel in the shared

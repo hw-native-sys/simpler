@@ -24,6 +24,7 @@
 #include <map>
 #include <new>
 #include <string>
+#include <string_view>
 
 namespace {
 struct Window {
@@ -60,7 +61,7 @@ struct Coverage {
 struct Transfer {
     const char *opcode{};
     uint64_t begin{};
-    bool emitted{}, declared{};
+    bool emitted{};
     std::vector<Coverage> coverage;
 
     Coverage &group(uintptr_t base, bool write) {
@@ -298,7 +299,7 @@ void emit_pto_begin(Lane &who) {
     emit(
         who,
         "{\"kind\":\"pto_begin\",\"owner\":%llu,\"issuer_core_id\":%llu,\"pe_id\":%llu,"
-        "\"monotonic_ns\":%llu,\"op\":\"%s\"",
+        "\"monotonic_ns\":%llu,\"op\":\"%s\"}\n",
         who.owner, who.core, who.pe, who.tile.begin, who.tile.opcode
     );
 }
@@ -308,49 +309,19 @@ void tile_begin(void *wrap, void **) {
     auto &tile = who->tile;
     if (tile.opcode) fail("nested PTO memory operations");
     const auto *opcode = reinterpret_cast<const char *>(arg(wrap, 0));
-    if (std::strcmp(opcode, "TLOAD") && std::strcmp(opcode, "TSTORE") && std::strcmp(opcode, "TSTORE_FP") &&
-        std::strcmp(opcode, "MGATHER") && std::strcmp(opcode, "MSCATTER"))
+    static constexpr std::string_view transfers[] = {"TLOAD",        "TSTORE",       "MGATHER",      "MGATHER_MASK",
+                                                     "MGATHER_ADD",  "MGATHER_AND",  "MGATHER_CAS",  "MGATHER_DEC",
+                                                     "MGATHER_EXCH", "MGATHER_INC",  "MGATHER_MAX",  "MGATHER_MIN",
+                                                     "MGATHER_OR",   "MGATHER_XOR",  "MSCATTER",     "MSCATTER_MASK",
+                                                     "MSCATTER_ADD", "MSCATTER_AND", "MSCATTER_DEC", "MSCATTER_INC",
+                                                     "MSCATTER_MAX", "MSCATTER_MIN", "MSCATTER_OR",  "MSCATTER_POPC",
+                                                     "MSCATTER_XOR"};
+    if (std::find(std::begin(transfers), std::end(transfers), opcode) == std::end(transfers))
         fail("unknown PTO memory operation");
     tile.opcode = opcode;
     tile.begin = now();
-    const auto address = arg(wrap, 1), rows = arg(wrap, 2), columns = arg(wrap, 3);
-    const auto element = static_cast<unsigned>(arg(wrap, 5));
-    const auto stride = rows == 1 ? columns : arg(wrap, 4);
-    if (element) {
-        constexpr auto limit = std::numeric_limits<uintptr_t>::max();
-        if (!address || !rows || !columns || stride < columns || stride > limit / element || columns > limit / element)
-            fail("invalid PTO transfer geometry");
-        const auto row_bytes = columns * element, row_stride = stride * element;
-        if (address > limit - row_bytes || (rows - 1) > (limit - address - row_bytes) / row_stride)
-            fail("PTO transfer address overflow");
-        const auto extent = (rows - 1) * row_stride + row_bytes;
-        for (const auto &w : who->windows) {
-            if (!selected(w, *who) || address < w.base || address - w.base >= w.bytes ||
-                extent > w.bytes - (address - w.base) || who->owner != w.owner)
-                continue;
-            emit_pto_begin(*who);
-            // Stores can read their destination (atomic modes) in addition to writing it.
-            tile.declared = session->detail == TileDetail::TILE_ONLY && !std::strcmp(opcode, "TLOAD");
-            emit(*who, ",\"addr\":%llu,\"bytes\":%llu", address, rows * row_bytes);
-            if (rows > 1 && row_stride != row_bytes) {
-                emit(*who, ",\"ranges\":[");
-                for (uintptr_t r = 0; r < rows; ++r)
-                    emit(*who, "%s{\"addr\":%llu,\"bytes\":%llu}", r ? "," : "", address + r * row_stride, row_bytes);
-                emit(*who, "]");
-            }
-            if (tile.declared) {
-                auto &g = tile.group(w.base, false);
-                if (row_stride == row_bytes) g.include(address, rows * row_bytes);
-                else
-                    for (uintptr_t r = 0; r < rows; ++r)
-                        g.include(address + r * row_stride, row_bytes);
-            }
-            break;
-        }
-    }
-    if (!tile.emitted && (!session->remote_only || session->sync)) emit_pto_begin(*who);
-    if (tile.emitted) emit(*who, "}\n");
-    if (session->detail == TileDetail::TILE_ONLY && !tile.declared) dynamic_tile() = who;
+    if (!session->remote_only || session->sync) emit_pto_begin(*who);
+    if (session->detail == TileDetail::TILE_ONLY) dynamic_tile() = who;
 }
 void tile_end(void *, void **) {
     auto *who = lane();
@@ -379,10 +350,7 @@ void tile_end(void *, void **) {
             g.write ? "write" : "read", g.ranges.begin()->first, unique
         );
         emit_ranges(*who, g.ranges);
-        emit(
-            *who, ",\"footprint_source\":\"%s\"",
-            tile.declared && session->detail == TileDetail::TILE_ONLY ? "declared" : "observed"
-        );
+        emit(*who, ",\"footprint_source\":\"observed\"");
         if (session->detail == TileDetail::TILE_ONLY) emit(*who, ",\"measured_bytes\":null,\"operand_count\":null}");
         else emit(*who, ",\"measured_bytes\":%llu,\"operand_count\":%llu}", g.measured, g.operands);
         first = false;
@@ -391,7 +359,6 @@ void tile_end(void *, void **) {
     tile.coverage.clear();
     tile.opcode = nullptr;
     tile.emitted = false;
-    tile.declared = false;
 }
 
 void dma_complete(void *wrap, void **) {
@@ -468,7 +435,7 @@ void record(
         fail("kernel accessed private synchronization SRAM", pc);
     }
     if (sync && !session->sync) return;
-    if (!sync && session->detail == TileDetail::TILE_ONLY && (!who.tile.opcode || who.tile.declared)) return;
+    if (!sync && session->detail == TileDetail::TILE_ONLY && !who.tile.opcode) return;
     if (!sync && !selected(w, who)) return;
     if (sync || (word && word->op != WordOp::LOAD && word->op != WordOp::STORE)) {
         if (!word || word->op == WordOp::NONE) fail("unsupported synchronization word instruction", pc);
@@ -487,10 +454,7 @@ void record(
     if (!supported) fail("unsupported machine operand intersects traced memory", pc);
     auto &tile = who.tile;
     if (tile.opcode) {
-        if (!tile.emitted) {
-            emit_pto_begin(who);
-            emit(who, "}\n");
-        }
+        if (!tile.emitted) emit_pto_begin(who);
         auto &g = tile.group(w.base, write);
         g.include(address, bytes);
         g.measured += bytes;

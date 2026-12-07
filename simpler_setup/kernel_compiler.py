@@ -60,7 +60,7 @@ _ARTIFACT_LOGIC_MODULES = (
 _CPU_SIM_TARGET_FLAGS = {
     "a2a3sim": ("-DPTO_CPU_SIM_TARGET_A2A3",),
     "a5sim": ("-DPTO_CPU_SIM_TARGET_A5",),
-    "wsesim": ("-DPTO_CPU_SIM_TARGET_A5", "-DSIMPLER_CPU_SIM_TARGET_WSE"),
+    "wsesim": ("-DPTO_CPU_SIM_TARGET_LINX",),
 }
 
 
@@ -265,6 +265,7 @@ class KernelCompiler:
             "pto/cpu/target_config.hpp",
             "-include",
             "cpu_sim_target.h",
+            *(["-include", "wse/linx_kernel_entry.h"] if self.platform == "wsesim" else []),
             *self._sanitizer_flags(self.gxx15),
         ]
 
@@ -521,17 +522,21 @@ class KernelCompiler:
                 "identity": _executable_cache_identity(self.ccec.linker_path),
                 "flags": ["-e", "kernel_entry"],
             }
-        probe = {}
+        wse_headers = {}
+        if self.platform == "wsesim":
+            include = self.platform_dir / "include"
+            wse_headers["wse_entry"] = [
+                hashlib.sha256((include / name).read_bytes()).hexdigest()
+                for name in ("wse/linx_kernel_entry.h", "wse/pe_identity.h", "common/hardware_spec.h")
+            ]
         if self._capture_wse_tiles():
             include = self._tile_probe_include()
-            probe = {
-                "wse_tile_probe": [
-                    hashlib.sha256((include / name).read_bytes()).hexdigest()
-                    for name in ("wse_tile_probe.h", "pto/common/pto_instr.hpp")
-                ]
-            }
+            wse_headers["wse_tile_probe"] = [
+                hashlib.sha256((include / name).read_bytes()).hexdigest()
+                for name in ("wse_tile_probe.h", "pto/cpu/linx/memory.hpp")
+            ]
         return {
-            **probe,
+            **wse_headers,
             "schema": _COMPILE_CACHE_SCHEMA,
             "logic": _artifact_logic_token(),
             "identity": _executable_cache_identity(incore.cxx_path),

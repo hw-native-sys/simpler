@@ -175,19 +175,37 @@ def test_wse_target_keeps_peer_semantics_on_reused_thread(tmp_path, core_type):
     isa_root = ensure_pto_isa_root()
     source = tmp_path / "target.cpp"
     source.write_text(_KERNEL)
+    linx = tmp_path / "linx.cpp"
+    linx.write_text(
+        """
+#include <pto/pto-inst.hpp>
+static_assert(pto::CPU_SIM_TARGET == pto::CpuSimTarget::Linx);
+extern "C" void kernel_entry(float *out) {
+    const float values[] = {0, 1, 2, 3, 4, 5, 6, 7, 8, 9};
+    pto::Tile<pto::Location::Vec, float, 1, 10> input, result;
+    pto::global_tensor<const float, pto::RowMajor<1, 10>> src(values);
+    pto::global_tensor<float, pto::RowMajor<1, 10>> dst(out);
+    pto::TLOAD(input, src);
+    pto::TADDS(result, input, 2.0f);
+    pto::TSTORE(dst, result);
+}
+"""
+    )
     artifacts = {}
     tokens = {}
     for platform in ("a2a3sim", "a5sim", "wsesim"):
         compiler = KernelCompiler(platform)
         role = "" if platform == "wsesim" else core_type
-        binary = compiler.compile_incore(str(source), core_type=role, pto_isa_root=isa_root)
+        binary = compiler.compile_incore(
+            str(linx if platform == "wsesim" else source), core_type=role, pto_isa_root=isa_root
+        )
         path = tmp_path / f"{platform}.so"
         path.write_bytes(binary)
         artifacts[platform] = str(path)
         tokens[platform] = compiler.incore_compile_cache_token(role)
     assert len({json.dumps(token, sort_keys=True) for token in tokens.values()}) == 3
 
-    expected = {"a2a3sim": [1.0] * 8 + [2.0, 0.0], "a5sim": [0.0] * 8 + [5.0, 17.0], "wsesim": [0.0] * 8 + [5.0, 17.0]}
+    expected = {"a2a3sim": [1.0] * 8 + [2.0, 0.0], "a5sim": [0.0] * 8 + [5.0, 17.0], "wsesim": list(range(2, 12))}
     env = dict(os.environ)
     env.pop("PTO_CPU_SIM_ARCH", None)
     for order in (("a2a3sim", "a5sim", "wsesim"), ("wsesim", "a5sim", "a2a3sim")):

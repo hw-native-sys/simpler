@@ -10,9 +10,6 @@
  */
 #include "orchestration_api.h"
 
-namespace {
-constexpr int WRITE_CONST = 0, COPY_FIRST = 1, CLOBBER = 2, WRITE_GATE = 3;
-}
 extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &) { return {.expected_arg_count = 4}; }
 extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &a) {
     const auto &x = a.tensor(0).ref();
@@ -27,11 +24,14 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &a) {
     CoreTaskArgs write_gate;
     write_gate.add_inout(gate);
     write_gate.add_scalar(case_id - 1);
-    TaskId dependencies[] = {rt_submit_wse_task(WRITE_GATE, write_gate, {.placement = {{2}}}).task_id()};
+    write_gate.add_scalar(false);
+    TaskId dependencies[] = {rt_submit_wse_task(0, write_gate, {.placement = {{2}}}).task_id()};
 
     CoreTaskArgs write_x;
     write_x.add_inout(x);
-    rt_submit_wse_task(WRITE_CONST, write_x, {.placement = {{0}}});
+    write_x.add_scalar(42);
+    write_x.add_scalar(false);
+    rt_submit_wse_task(0, write_x, {.placement = {{0}}});
 
     CoreTaskPredicate predicate;
     predicate.operand.tensor = &gate;
@@ -41,12 +41,15 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &a) {
     predicate.target = 0;
     CoreTaskArgs clobber;
     clobber.add_inout(x);
+    clobber.add_scalar(999);
+    clobber.add_scalar(false);
     clobber.set_dependencies(dependencies, 1);
     clobber.set_predicate(predicate);
-    rt_submit_wse_task(CLOBBER, clobber, {.placement = {{0}}});
+    rt_submit_wse_task(0, clobber, {.placement = {{0}}});
 
     CoreTaskArgs copy;
-    copy.add_input(x);
     copy.add_inout(y);
-    rt_submit_wse_task(COPY_FIRST, copy, {.placement = {{1}}});
+    copy.add_input(x);
+    copy.add_scalar(true);
+    rt_submit_wse_task(0, copy, {.placement = {{1}}});
 }
