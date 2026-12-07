@@ -14,27 +14,50 @@ import sys
 from pathlib import Path
 
 import pytest
+from simpler.task_interface import AddressSpace
+from simpler.worker import Worker
 
 from examples.a5.tensormap_and_ringbuffer.host_comm_domain.host_comm_callable import GATHER, RUNTIME
 from simpler_setup import SceneTestCase, scene_test
 
 # UB and HCCS both run the transfer checks. Only UB has been verified on hardware.
 _PCIE_SKIP = "Cross-rank URMA reads of Host memory hit an ACK timeout with a PCIe Host-Device link"
-pytestmark = pytest.mark.coverage_skip(platforms=["a5"], reason=_PCIE_SKIP)
 
 
+@pytest.mark.platforms(["a5"])
+@pytest.mark.runtime(RUNTIME)
+@pytest.mark.device_count(2)
+def test_host_urma_registration(st_platform, st_device_ids):
+    from .run import _allocate  # noqa: PLC0415
+
+    def register(orch, _args, _config):
+        domain = _allocate(orch, "host")
+        assert domain.memory_source == AddressSpace.HOST
+        for rank in (0, 1):
+            context = domain.local_context(rank)
+            assert (context.domain_rank, context.domain_size) == (rank, 2)
+            assert context.local_window_base
+            assert domain.device_context(rank, workspace_engines=("urma",))
+
+    devices = list(map(int, st_device_ids))
+    assert len(devices) == len(set(devices)) == 2
+    with Worker(level=3, platform=st_platform, runtime=RUNTIME, device_ids=devices, num_sub_workers=0) as worker:
+        worker.init()
+        worker.run(register)
+        domain = worker.live_domains["engram_host"]
+        domain.release()
+        assert domain.freed and not worker.live_domains
+
+
+@pytest.mark.coverage_skip(platforms=["a5"], reason=_PCIE_SKIP)
 @scene_test(level=3, runtime=RUNTIME)
 class TestHostCommDomain(SceneTestCase):
     CALLABLE = {"callables": [GATHER]}
-    CASES = [{"name": "host_comm_domain", "platforms": ["a5"], "config": {"device_count": 2}}]
+    CASES = [{"name": "host_comm_domain", "platforms": ["a5"], "manual": True, "config": {"device_count": 2}}]
 
     @pytest.mark.device_count(2)
-    @pytest.mark.parametrize(
-        "staged", [pytest.param(False, marks=pytest.mark.manual(["a5"])), True], ids=["serial", "staged"]
-    )
-    @pytest.mark.parametrize(
-        "aiv_blocks", [pytest.param(1, marks=pytest.mark.manual(["a5"])), 4], ids=["single_aiv", "multi_aiv"]
-    )
+    @pytest.mark.parametrize("staged", [False, True], ids=["serial", "staged"])
+    @pytest.mark.parametrize("aiv_blocks", [1, 4], ids=["single_aiv", "multi_aiv"])
     def test_run(self, st_platform, st_device_ids, staged, aiv_blocks, request):
         if not self._matching_cases(st_platform, request):
             pytest.skip("Host communication domain case was not selected")
@@ -49,7 +72,7 @@ class TestHostCommDomain(SceneTestCase):
         if probe.returncode == 77:
             pytest.skip(_PCIE_SKIP)
         probe.check_returncode()
-        from .run import run  # noqa: PLC0415 -- only the transfer path needs the worker
+        from .run import run  # noqa: PLC0415
 
         compiled = self._compile_l3_callables(st_platform)["gather"]
         run(devices, compiled=compiled, staged=staged, aiv_blocks=aiv_blocks)

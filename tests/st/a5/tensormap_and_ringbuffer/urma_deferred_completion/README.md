@@ -77,8 +77,9 @@ under `outputs/urma/`.
 
 ## Validation scope
 
-The A5 onboard PR job exercises Gather PUT and Scatter GET. Daily includes
-the manual transfer and lifecycle cases. Use the three-device command above
+The A5 onboard PR job runs the two-rank peer fetch (`TestUrmaGet`). Daily also
+covers the other transfers, including Gather PUT and Scatter GET, and the domain lifecycle cases.
+Use the three-device command above
 to run the same selection locally. RDMA remains OFF by default.
 
 These cases request `workspace_engines=("urma",)` and obtain a checked context
