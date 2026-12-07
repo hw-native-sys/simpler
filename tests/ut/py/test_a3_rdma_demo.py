@@ -9,6 +9,7 @@
 """The direct SDK demo obeys the real Worker host-argument contract without a device."""
 
 import importlib.util
+import subprocess
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -17,31 +18,28 @@ from typing import cast
 import pytest
 from simpler.worker import Worker
 
+_ROOT = Path(__file__).resolve().parents[3]
+_DEMO = _ROOT / "examples/a2a3/tensormap_and_ringbuffer/rdma_async_completion_demo/test_rdma_async_completion_demo.py"
 
-def test_disabled_demo_skip_matches_its_declared_coverage_exception(monkeypatch):
-    path = (
-        Path(__file__).resolve().parents[3]
-        / "examples/a2a3/tensormap_and_ringbuffer/rdma_async_completion_demo/test_rdma_async_completion_demo.py"
+
+@pytest.mark.parametrize(
+    "options,expected", [([], pytest.ExitCode.NO_TESTS_COLLECTED), (["--manual", "only"], pytest.ExitCode.OK)]
+)
+def test_demo_requires_manual_selection_on_a3(options, expected):
+    result = subprocess.run(
+        [sys.executable, "-m", "pytest", str(_DEMO), "--collect-only", "--platform", "a2a3", "-q", *options],
+        cwd=_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+        timeout=60,
     )
-    spec = importlib.util.spec_from_file_location("rdma_demo_skip_contract", path)
-    assert spec is not None and spec.loader is not None
-    demo = importlib.util.module_from_spec(spec)
-    monkeypatch.setitem(sys.modules, spec.name, demo)
-    spec.loader.exec_module(demo)
-    monkeypatch.delenv("SIMPLER_ENABLE_PTO_RDMA_WORKSPACE", raising=False)
-    declaration = next(marker for marker in demo.pytestmark if marker.name == "coverage_skip")
-    with pytest.raises(pytest.skip.Exception) as skipped:
-        demo.test_rdma_async_completion_demo("a2a3", [0, 1])
-    assert skipped.value.msg == declaration.kwargs["reason"]
+    assert result.returncode == expected, result.stdout + result.stderr
 
 
 def test_demo_captures_host_requests_without_using_task_args_for_python_objects(monkeypatch):
-    path = (
-        Path(__file__).resolve().parents[3]
-        / "examples/a2a3/tensormap_and_ringbuffer/rdma_async_completion_demo/test_rdma_async_completion_demo.py"
-    )
     name = "rdma_demo_argument_contract"
-    spec = importlib.util.spec_from_file_location(name, path)
+    spec = importlib.util.spec_from_file_location(name, _DEMO)
     assert spec is not None and spec.loader is not None
     demo = importlib.util.module_from_spec(spec)
     monkeypatch.setitem(sys.modules, name, demo)
@@ -101,12 +99,8 @@ def test_demo_captures_host_requests_without_using_task_args_for_python_objects(
 
 
 def test_demo_declares_storage_covering_every_staged_window_byte(monkeypatch):
-    path = (
-        Path(__file__).resolve().parents[3]
-        / "examples/a2a3/tensormap_and_ringbuffer/rdma_async_completion_demo/test_rdma_async_completion_demo.py"
-    )
     name = "rdma_demo_window_contract"
-    spec = importlib.util.spec_from_file_location(name, path)
+    spec = importlib.util.spec_from_file_location(name, _DEMO)
     assert spec is not None and spec.loader is not None
     demo = importlib.util.module_from_spec(spec)
     monkeypatch.setitem(sys.modules, name, demo)

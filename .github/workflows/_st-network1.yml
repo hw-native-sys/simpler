@@ -176,6 +176,17 @@ jobs:
           echo "network1 machine=${NETWORK1_MACHINE} ip=${NETWORK1_LOCAL_IP:-unset} devices=${NETWORK1_LOCAL_DEVICES}"
           echo "network1 peer=${NETWORK1_REMOTE_MACHINE} host=${NETWORK1_REMOTE_HOST}:${NETWORK1_REMOTE_SSH_PORT} devices=${NETWORK1_REMOTE_DEVICES}"
 
+      - name: Prepare A2/A3 RDMA build dependencies
+        if: inputs.platform == 'a2a3'
+        shell: bash
+        run: |
+          [ -z "$NETWORK1_HTTP_PROXY" ] || export http_proxy="$NETWORK1_HTTP_PROXY" HTTP_PROXY="$NETWORK1_HTTP_PROXY"
+          [ -z "$NETWORK1_HTTPS_PROXY" ] || export https_proxy="$NETWORK1_HTTPS_PROXY" HTTPS_PROXY="$NETWORK1_HTTPS_PROXY"
+          [ -z "$NETWORK1_NO_PROXY" ] || export no_proxy="$NETWORK1_NO_PROXY" NO_PROXY="$NETWORK1_NO_PROXY"
+          bash tools/ci/prepare_a2a3_rdma.sh
+          source build/ci-rdma/env.sh
+          printf 'PTO_HCCP_INCLUDE_DIR=%s\n' "$PTO_HCCP_INCLUDE_DIR" >> "$GITHUB_ENV"
+
       - name: Set up environment
         uses: ./.github/actions/setup-venv
         with:

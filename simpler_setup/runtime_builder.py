@@ -103,28 +103,6 @@ def _runtime_compiler_inputs(compiler) -> dict:
     return result
 
 
-def _normalize_overlay_env(name: str) -> Optional[str]:
-    """Return "ON"/"OFF" for a CMake-style bool env var, or None if unset/invalid."""
-    value = os.environ.get(name)
-    if value is None:
-        return None
-    normalized = value.strip().upper()
-    if normalized in {"1", "ON", "TRUE", "YES", "Y"}:
-        return "ON"
-    if normalized in {"0", "OFF", "FALSE", "NO", "N"}:
-        return "OFF"
-    return None
-
-
-def _a5_async_workspace_overlay_defines() -> dict[str, str]:
-    """Forward the optional RDMA provider selection, clearing stale cached ON values.
-
-    A5 SDMA and URMA providers are always compiled. Compilation creates no
-    resources; communication domains select their engines at allocation time.
-    """
-    return {"SIMPLER_ENABLE_PTO_RDMA_WORKSPACE": _normalize_overlay_env("SIMPLER_ENABLE_PTO_RDMA_WORKSPACE") or "OFF"}
-
-
 def _abbrev_stamp(stamp: str) -> str:
     """Abbreviate each commit in a (possibly composite) cache stamp for logging.
 
@@ -502,12 +480,6 @@ class RuntimeBuilder:
                 defines["SIMPLER_RUNTIME_NAME"] = name
                 if build_pto_isa_commit:
                     defines["SIMPLER_PTO_ISA_BUILD_COMMIT"] = build_pto_isa_commit
-                # Forward the full a5 backend selection — one explicit value per
-                # overlay — so a value left in the CMake cache by an earlier
-                # build cannot survive a reconfigure (see
-                # _a5_async_workspace_overlay_defines).
-                if self._arch in ("a2a3", "a5") and self._variant == "onboard":
-                    defines.update(_a5_async_workspace_overlay_defines())
             cmake_defines = defines or None
             # compile() adds a {target}/ subdirectory inside build_dir
             cache_dir = self._CACHE_DIR / arch / variant / name

@@ -25,6 +25,15 @@ def test_a3_domain_query_attests_owned_views_without_device(tmp_path):
     cann = Path(os.environ.get("ASCEND_HOME_PATH", "/usr/local/Ascend/cann"))
     if not (cann / "include/hccl/hccl_comm.h").exists():
         pytest.skip("native A3 metadata query fixture requires CANN headers, no device")
+    replacements = {
+        "pto/comm/async/rdma/rdma_workspace_manager.hpp": "a3_rdma_domain_provider.h",
+        "pto/comm/async/rdma/backends/in_die/in_die_device.hpp": "a3_rdma_domain_device.h",
+    }
+    for target, source in replacements.items():
+        header = tmp_path / target
+        header.parent.mkdir(parents=True, exist_ok=True)
+        header.write_text((ROOT / "tests/ut/py/support" / source).read_text())
+    (tmp_path / "pto/pto-inst.hpp").write_text("#pragma once\n")
     log = tmp_path / "common/unified_log.h"
     log.parent.mkdir()
     log.write_text(
@@ -40,12 +49,14 @@ def test_a3_domain_query_attests_owned_views_without_device(tmp_path):
             "-UNDEBUG",
             "-DPTO_COMM_WORKSPACE_SDMA_SUPPORTED=1",
             "-DPTO_COMM_WORKSPACE_URMA_SUPPORTED=0",
-            "-DPTO_COMM_WORKSPACE_RDMA_SUPPORTED=0",
+            "-DPTO_COMM_WORKSPACE_RDMA_SUPPORTED=1",
             "-ffunction-sections",
             "-fdata-sections",
             "-Wl,--gc-sections",
             f"-I{tmp_path}",
             f"-I{isa}/include",
+            f"-I{isa}/pkg_inc",
+            f"-I{isa}/kernels/include",
             f"-I{cann}/include",
             f"-I{cann}/pkg_inc/base",
             f"-I{ROOT}/src/a2a3/platform/include",

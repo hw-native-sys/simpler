@@ -71,6 +71,9 @@ jobs:
               ;;
           esac
 
+      - name: Prepare A2/A3 RDMA build dependencies
+        uses: ./.github/actions/setup-a2a3-rdma
+
       - name: Set up environment
         uses: ./.github/actions/setup-venv
         with:
@@ -91,6 +94,7 @@ jobs:
         run: |
           source /usr/local/Ascend/cann/set_env.sh
           .venv/bin/python -m simpler_setup.tools.scene_test_compile examples tests/st \
+            --ignore=examples/a2a3/tensormap_and_ringbuffer/rdma_async_completion_demo \
             --platform a2a3 --exclude-level 4 --require-pto-isa --compile-workers 32 -q \
             --manual "$MANUAL_MODE"
 
@@ -127,7 +131,7 @@ jobs:
           source /usr/local/Ascend/cann/set_env.sh
           MAX_TIME_S=${DEVICE_TIMEOUT_S:-$((SESSION_TIMEOUT_S + 600))}
           task-submit --timeout "${CLIENT_TIMEOUT_S:-$MAX_TIME_S}" --max-time "$MAX_TIME_S" --device auto --device-num "$DEVICE_NUM" \
-            --run ".venv/bin/python -m pytest examples tests/st -m 'not sdma and not sdma_fault' --platform a2a3 --exclude-level 4 --device \$TASK_DEVICE -v --require-pto-isa --pto-session-timeout $SESSION_TIMEOUT_S --manual '$MANUAL_MODE' --environment-receipts --verify-feature-coverage --coverage-partition main --junitxml outputs/default-ci/main.xml"
+            --run ".venv/bin/python -m pytest examples tests/st --ignore=examples/a2a3/tensormap_and_ringbuffer/rdma_async_completion_demo -m 'not sdma and not sdma_fault' --platform a2a3 --exclude-level 4 --device \$TASK_DEVICE -v --require-pto-isa --pto-session-timeout $SESSION_TIMEOUT_S --manual '$MANUAL_MODE' --environment-receipts --verify-feature-coverage --coverage-partition main --junitxml outputs/default-ci/main.xml"
 
       - name: Run SDMA tests (a2a3)
         if: inputs.manual_mode != 'only'

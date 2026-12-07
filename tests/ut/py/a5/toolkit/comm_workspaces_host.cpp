@@ -151,11 +151,9 @@ extern "C" aclError aclrtHostMemMapCapabilities(uint32_t, aclrtHacType engine, a
     *capability = unsupported_host_udma ? ACL_RT_HOST_MEM_MAP_NOT_SUPPORTED : ACL_RT_HOST_MEM_MAP_SUPPORTED;
     return ACL_SUCCESS;
 }
-#ifdef SIMPLER_ENABLE_PTO_RDMA_WORKSPACE
 // The fixture supplies its RoCE IP via PTO_ROCE_LOCAL_IP. Model an absent
 // virtual topology without loading the host management driver.
 extern "C" int GetRoceIpFromXml(int, char *, size_t) { return -1; }
-#endif
 
 extern "C" aclError aclrtGetDevice(int32_t *id) {
     *id = 0;
@@ -465,9 +463,7 @@ static void test_cleanup_failure(const std::string &scenario) {
             const auto &alloc = *h->domain_allocations.at(1);
             assert(alloc.cleanup_failed);
             if (engine == 1) assert(alloc.urma_workspace_addr == workspace);
-#ifdef SIMPLER_ENABLE_PTO_RDMA_WORKSPACE
             else assert(alloc.rdma_workspace_addr == workspace);
-#endif
         }
     }
     const auto retained_mappings = mappings.size();
@@ -512,9 +508,7 @@ static void test_init_rollback_failure(const std::string &scenario) {
     else {
         const auto &allocation = *h->domain_allocations.at(1);
         if (engine == 1) assert(allocation.urma_workspace_addr == workspace);
-#ifdef SIMPLER_ENABLE_PTO_RDMA_WORKSPACE
         else assert(allocation.rdma_workspace_addr == workspace);
-#endif
     }
     assert(comm_abort_domain_windows(h, 1, 1, 0) == COMM_RECLAMATION_UNCONFIRMED);
     assert(comm_destroy(h) == COMM_RECLAMATION_UNCONFIRMED);
@@ -538,7 +532,6 @@ static void test_init_partial_failure(const std::string &scenario) {
     size_t size = 0;
 
     if (scenario == "init_rdma_dbcos_fail") {
-#ifdef SIMPLER_ENABLE_PTO_RDMA_WORKSPACE
         // Init succeeds; the dbCos device-to-host read fails.
         fail_dbcos_read = true;
         fail_rollback_free = true;
@@ -554,9 +547,6 @@ static void test_init_partial_failure(const std::string &scenario) {
         assert(comm_abort_domain_windows(h, 1, 1, 0) == COMM_RECLAMATION_UNCONFIRMED);
         assert(live[2] == 0 && rollback_free_attempts == 1);
         assert(mappings.count(allocation.rdma_workspace_addr) == 1);
-#else
-        assert(false);
-#endif
     } else {
         assert(scenario == "init_urma_alloc_fail");
         // Device allocation succeeds; the host manager allocation fails.
@@ -1062,10 +1052,8 @@ static void test_barrier_completion(const std::string &scenario) {
 }
 
 int main(int argc, char **argv) {
-#ifdef SIMPLER_ENABLE_PTO_RDMA_WORKSPACE
     setenv("PTO_ROCE_ROOTINFO", "/dev/null", 1);
     assert(dlsym(RTLD_DEFAULT, "GetRoceIpFromXml") == reinterpret_cast<void *>(&GetRoceIpFromXml));
-#endif
 #ifdef SIMPLER_TEST_CCU_BACKEND
     assert(argc == 3);
     if (std::string(argv[2]).find("retry_") == 0) {
@@ -1297,7 +1285,7 @@ int main(int argc, char **argv) {
         fail_context_upload = false;
         release(second);
     }
-    if ((compiled_comm_workspaces() & 4) != 0) {
+    {
         uint64_t second = 0, second_ctx = 0;
         assert(allocate(4, first, first_ctx) == 0);
         assert(allocate(1, second, second_ctx) == 0);
@@ -1356,7 +1344,7 @@ int main(int argc, char **argv) {
         uint64_t held = 0, held_ctx = 0;
         assert(allocate(2, held, held_ctx) == 0);
     }
-    if ((compiled_comm_workspaces() & 4) != 0) {
+    {
         uint64_t held = 0, held_ctx = 0;
         assert(allocate(4, held, held_ctx) == 0);
     }

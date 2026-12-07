@@ -60,14 +60,12 @@
 #include "pto/comm/async/sdma/sdma_workspace_manager.hpp"
 #include "pto/comm/workspace.hpp"
 
-#ifdef SIMPLER_ENABLE_PTO_RDMA_WORKSPACE
 #include <dlfcn.h>
 #include "driver/ascend_hal_base.h"
 #include "common/acl_hal_device.h"
 #include "pto/comm/async/rdma/backends/in_die/in_die_device.hpp"
 #include "pto/comm/async/rdma/backends/in_die/in_die_types.hpp"
 #include "pto/comm/async/rdma/rdma_workspace_types.hpp"
-#endif
 
 // Thin wrappers around the HCCL public APIs we use. Kept as a translation
 // layer in case we need to swap (e.g., InitConfig variant) later.
@@ -117,7 +115,6 @@ struct DomainAllocation {
     std::string host_shm_name;
     bool host_shm_owned = false;
     CommContext *device_ctx = nullptr;  // aclrtMalloc'd CommContext mirror
-#ifdef SIMPLER_ENABLE_PTO_RDMA_WORKSPACE
     bool rdma_domain = false;
     pto::comm::Workspace rdma_workspace{};
     pto::comm::rdma::in_die::Device *rdma_bootstrap_device = nullptr;
@@ -131,7 +128,6 @@ struct DomainAllocation {
     uint32_t rdma_port = 0;
     int rdma_port_fd = -1;
     std::chrono::steady_clock::time_point rdma_deadline;
-#endif
 };
 
 static_assert(sizeof(CommGlobalDomainDescriptor) == 288, "global domain descriptor ABI changed");
@@ -425,7 +421,6 @@ static aclError import_ipc_window(
 }
 
 static aclError release_domain_windows(DomainAllocation *alloc) {
-#ifdef SIMPLER_ENABLE_PTO_RDMA_WORKSPACE
     // DestroyWorkspace has no failure result; checked RDMA teardown is tracked in #2823.
     if (alloc->rdma_domain) {
         if (alloc->release_failed) return ACL_ERROR_FAILURE;
@@ -446,7 +441,6 @@ static aclError release_domain_windows(DomainAllocation *alloc) {
             }
         }
     }
-#endif
     aclError first_error = release_vmm_windows(&alloc->peer_windows);
     record_first_error(release_vmm_window(&alloc->local_window), &first_error);
     return first_error;
@@ -481,13 +475,11 @@ VmmWindow &VmmWindow::operator=(VmmWindow &&other) noexcept {
 }
 
 DomainAllocation::~DomainAllocation() {
-#ifdef SIMPLER_ENABLE_PTO_RDMA_WORKSPACE
     // A failed reclamation remains owned by the communicator, including its external GM.
     if (rdma_domain) {
         device_ctx = nullptr;
         return;
     }
-#endif
     if (device_ctx != nullptr) {
         aclrtFree(device_ctx);
         device_ctx = nullptr;
@@ -1580,7 +1572,6 @@ extern "C" int comm_barrier(CommHandle h) {
     return 0;
 }
 
-#ifdef SIMPLER_ENABLE_PTO_RDMA_WORKSPACE
 static bool domain_host_all_gather(void *opaque, const void *source, size_t bytes, void *destination) try {
     auto &owner = *static_cast<DomainAllocation *>(opaque);
     if (!source || !destination || bytes == 0 || bytes > 4096 || owner.nranks <= 0 || owner.nranks > 64) return false;
@@ -1776,7 +1767,6 @@ static int domain_alloc_via_rdma(
         if (peer_ready != ready) return -1;
     return 0;
 }
-#endif
 
 extern "C" int comm_alloc_domain_windows(
     CommHandle h, uint64_t allocation_id, const uint32_t *rank_ids, size_t rank_count, uint32_t domain_rank,
@@ -1791,9 +1781,6 @@ extern "C" int comm_alloc_domain_windows(
          workspace_config->rdma_local_ip[0] != '\0'))
         return COMM_DOMAIN_WORKSPACE_UNSUPPORTED;
     if (workspace_mask != 0 && !rdma_requested) return COMM_DOMAIN_WORKSPACE_UNSUPPORTED;
-#ifndef SIMPLER_ENABLE_PTO_RDMA_WORKSPACE
-    if (rdma_requested) return COMM_DOMAIN_WORKSPACE_UNSUPPORTED;
-#endif
     if (!h || !rank_ids || !device_ctx_out || !local_window_base_out || !actual_window_size_out) return -1;
     if (host_cleanup_failed(h)) return COMM_RECLAMATION_UNCONFIRMED;
     if (rank_count == 0 || rank_count > COMM_MAX_RANK_NUM || domain_rank >= rank_count || window_size == 0) {
@@ -1841,7 +1828,6 @@ extern "C" int comm_alloc_domain_windows(
     DomainAllocation *owner = it->second.get();
     try {
         if (rdma_requested) {
-#ifdef SIMPLER_ENABLE_PTO_RDMA_WORKSPACE
             const CommWorkspaceConfig options =
                 workspace_config ? *workspace_config : CommWorkspaceConfig{1, 0, COMM_CCU_MODE_SCHED, 1, 0, {}};
             if (domain_alloc_via_rdma(h, allocation_id, domain_rank, rank_count, window_size, options, owner) != 0) {
@@ -1854,7 +1840,6 @@ extern "C" int comm_alloc_domain_windows(
             *local_window_base_out = reinterpret_cast<uint64_t>(owner->rdma_window);
             *actual_window_size_out = window_size;
             return 0;
-#endif
         }
         const FabricAttempt fabric_result =
             domain_alloc_via_fabric(h, allocation_id, rank_ids, rank_count, domain_rank, window_size, owner);
@@ -1873,15 +1858,11 @@ extern "C" int comm_alloc_domain_windows(
         *actual_window_size_out = owner->local_window.size;
         return 0;
     } catch (const std::exception &e) {
-#ifdef SIMPLER_ENABLE_PTO_RDMA_WORKSPACE
         if (owner->rdma_domain) file_marker_handshake::publish_failure(owner->rdma_abort_path);
-#endif
         LOG_ERROR("[comm] alloc_domain: pending allocation exception: %s", e.what());
         return COMM_INITIALIZATION_ABORT_REQUIRED;
     } catch (...) {
-#ifdef SIMPLER_ENABLE_PTO_RDMA_WORKSPACE
         if (owner->rdma_domain) file_marker_handshake::publish_failure(owner->rdma_abort_path);
-#endif
         LOG_ERROR("[comm] alloc_domain: pending allocation unknown exception");
         return COMM_INITIALIZATION_ABORT_REQUIRED;
     }
@@ -2089,7 +2070,6 @@ extern "C" int comm_alloc_host_domain_windows(
     return -1;
 }
 
-#ifdef SIMPLER_ENABLE_PTO_RDMA_WORKSPACE
 static bool rdma_queues_drained(const DomainAllocation &alloc) {
     using pto::comm::rdma::RdmaInfo;
     using pto::comm::rdma::in_die::Queue;
@@ -2153,7 +2133,6 @@ static bool rdma_queues_drained(const DomainAllocation &alloc) {
     }
     return true;
 }
-#endif
 
 static int release_domain_allocation(
     CommHandle h, uint64_t allocation_id, size_t rank_count, uint32_t domain_rank, bool collective
@@ -2186,7 +2165,6 @@ static int release_domain_allocation(
         if (rc == 0) h->domain_allocations.erase(it);
         return rc;
     }
-#ifdef SIMPLER_ENABLE_PTO_RDMA_WORKSPACE
     if (alloc->rdma_domain) {
         if (alloc->release_failed) return COMM_RECLAMATION_UNCONFIRMED;
         if (collective && host_cleanup_failed(h)) return COMM_RECLAMATION_UNCONFIRMED;
@@ -2226,7 +2204,6 @@ static int release_domain_allocation(
             (prior_admission_stopped && (collective || h->last_allocation_id != allocation_id));
         return 0;
     }
-#endif
     if (collective && host_cleanup_failed(h)) return COMM_RECLAMATION_UNCONFIRMED;
     int rc = 0;
     const bool prior_admission_stopped = h->domain_admission_stopped;
@@ -2491,11 +2468,9 @@ extern "C" int comm_global_domain_release(uint64_t domain_id) try {
 
 extern "C" int comm_destroy(CommHandle h) try {
     if (!h) return -1;
-#ifdef SIMPLER_ENABLE_PTO_RDMA_WORKSPACE
     for (const auto &item : h->domain_allocations) {
         if (item.second->rdma_domain) return COMM_RECLAMATION_UNCONFIRMED;
     }
-#endif
 
     // Keep registration owners and the runtime alive if retirement is unconfirmed.
     for (auto it = h->domain_allocations.begin(); it != h->domain_allocations.end();) {

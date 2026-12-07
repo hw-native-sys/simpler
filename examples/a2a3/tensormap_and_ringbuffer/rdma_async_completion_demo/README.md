@@ -8,8 +8,12 @@ has joined the AIV FIN and the real CQ completion on both devices.
 
 Requirements: Linux, CANN with A3 support, HCCP/verbs headers, `libra` and two A3
 devices with configured RoCE IPs. `a2a3sim` cannot validate the IN_DIE data path.
-Build the runtime and the kernels with the same `pto_isa.pin` and the existing
-`SIMPLER_ENABLE_PTO_RDMA_WORKSPACE=ON` setting. The Host domain code uses the
+Pytest excludes this two-device example by default. To run it on a configured
+pair, select this directory with `--platform a2a3 --device 0,1 --manual only`,
+or use the standalone command below to pass explicit RoCE addresses.
+Build the runtime and the kernels with the same `pto_isa.pin`. A3 onboard
+builds always compile the RDMA provider; domains explicitly request its resources.
+The Host domain code uses the
 normal C++ build and `PTO_NPU_ARCH_A2A3` workspace declarations. It does not
 require a translation-unit CCEC compilation special case.
 Use `PTO_HCCP_INCLUDE_DIR` for the SDK's HCCP network header directory when those
@@ -18,7 +22,6 @@ the verbs and HCCL development headers.
 
 ```bash
 source /path/to/ascend-toolkit/set_env.sh
-export SIMPLER_ENABLE_PTO_RDMA_WORKSPACE=ON
 python -m pip install --no-build-isolation --config-settings=build.targets=build_package_a2a3 .
 python examples/a2a3/tensormap_and_ringbuffer/rdma_async_completion_demo/test_rdma_async_completion_demo.py \
     --devices 0 1 --roce-ips 192.0.2.1 192.0.2.2

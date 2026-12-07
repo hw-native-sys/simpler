@@ -198,6 +198,6 @@ Host 交换以 rootinfo/run token/allocation id/轮次/rank 唯一命名。外�
 
 ## 6. 构建与验证合同
 
-复用 `SIMPLER_ENABLE_PTO_RDMA_WORKSPACE=ON`，不新增行为开关。A3 Host 使用普通 C++ 编译器和 `PTO_NPU_ARCH_A2A3` workspace 声明，不需要 domain 头文件或整文件 CCEC 编译特例。PTO 编译宏、Host 声明、AICPU observer 和 AIV session 必须来自同一 pin。
+A3 onboard 默认编译 IN_DIE RDMA provider；域通过 `workspace_engines` 显式请求后才初始化资源。A3 Host 使用普通 C++ 编译器和 `PTO_NPU_ARCH_A2A3` workspace 声明，不需要 domain 头文件或整文件 CCEC 编译特例。PTO 编译宏、Host 声明、AICPU observer 和 AIV session 必须来自同一 pin。
 
 验证分三层：CPU 测请求/队列/FIN/错误与缓存隔离；SDK 测真实 Host 源在替换外部 provider 后的双 rank、资源和故障协议；队列独占的 A3 实机测实际 PUT/GET、保护区及 retained 域复用。CANN/驱动组合、准确提交和硬件验收缺口记录在关联 Issue，编译成功不能替代设备验证。

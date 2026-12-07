@@ -120,6 +120,10 @@ extern "C" aclError aclrtGetDevice(int32_t *id) {
     *id = 0;
     return ACL_SUCCESS;
 }
+extern "C" aclError aclrtGetPhyDevIdByLogicDevId(int32_t, int32_t *physical) {
+    *physical = static_cast<int32_t>(getpid());
+    return ACL_SUCCESS;
+}
 extern "C" aclError aclrtHostMemMapCapabilities(uint32_t, aclrtHacType engine, aclrtHostMemMapCapability *capability) {
     ++host_capability_calls;
     assert(engine == ACL_RT_HAC_TYPE_SDMA);
@@ -140,9 +144,7 @@ extern "C" aclError aclrtMemcpy(void *out, size_t, const void *in, size_t bytes,
     if (fail_context_upload && bytes == sizeof(CommContext)) return 1;
     if (fail_device_read != nullptr && kind == ACL_MEMCPY_DEVICE_TO_HOST && in == fail_device_read)
         return ACL_ERROR_FAILURE;
-#ifdef SIMPLER_ENABLE_PTO_RDMA_WORKSPACE
     if (rdma_fixture::counter_addresses.count(reinterpret_cast<uint64_t>(in)) != 0) return ACL_ERROR_FAILURE;
-#endif
     std::memcpy(out, in, bytes);
     return ACL_SUCCESS;
 }

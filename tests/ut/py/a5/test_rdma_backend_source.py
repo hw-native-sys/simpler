@@ -16,7 +16,6 @@ RDMA_BACKEND_KERNEL = (
 )
 ASYNC_WAIT = REPO_ROOT / "src/a5/runtime/tensormap_and_ringbuffer/runtime/async_wait.h"
 MAILBOX_TYPES = REPO_ROOT / "src/a5/runtime/tensormap_and_ringbuffer/runtime/aicore_completion_mailbox_types.h"
-HOST_CMAKE = REPO_ROOT / "src/a5/platform/onboard/host/CMakeLists.txt"
 HOST_COMM = REPO_ROOT / "src/a5/platform/onboard/host/comm_hccl.cpp"
 KERNEL_COMPILER = REPO_ROOT / "simpler_setup/kernel_compiler.py"
 RDMA_SCHEDULER = REPO_ROOT / "src/a5/runtime/tensormap_and_ringbuffer/runtime/backend/rdma/rdma_completion_scheduler.h"
@@ -72,24 +71,6 @@ def test_rdma_completion_type_is_registered_in_async_wait() -> None:
     assert "pto2::rdma_backend::LogFailedCqe on_cqe_error" in wait_source
     assert "poll_completion(token, io, TmrPollEnv{})" in wait_source
     assert "retire_completion(token, TmrPollEnv{})" in wait_source
-
-
-def test_a5_host_cmake_keeps_optional_rdma_provider() -> None:
-    cmake = HOST_CMAKE.read_text(encoding="utf-8")
-
-    assert "option(SIMPLER_ENABLE_PTO_RDMA_WORKSPACE" in cmake
-    assert "PTO RDMA workspace overlay requires pto-isa RDMA headers" in cmake
-    assert "PTO_RDMA_SUPPORTED" in cmake
-    assert "PTO_RDMA_BACKEND_HNS_1825_SUPPORTED" in cmake
-
-
-def test_a5_comm_hccl_keeps_rdma_optional_and_urma_unconditional() -> None:
-    source = HOST_COMM.read_text(encoding="utf-8")
-
-    assert "SIMPLER_ENABLE_PTO_URMA_WORKSPACE" not in source
-    assert "#ifdef SIMPLER_ENABLE_PTO_RDMA_WORKSPACE" in source
-    assert '#include "pto/comm/async/rdma/rdma_workspace_manager.hpp"' in source
-    assert "pto::comm::Workspace rdma_workspace{}" in source
 
 
 def test_a5_comm_hccl_uses_mr1374_rdma_host_api_shape() -> None:

@@ -54,7 +54,7 @@ job renders only its own steps. The framework environment shares `_st-framework.
 callers supply matching `platform` and `runs_on` inputs. Shared step scaffolding
 that is safe to run after checkout lives in composite actions under `.github/actions/`
 (`apt-install`, `cache-ccache`, `cache-pip`, `run-onboard-dfx-smokes`,
-`setup-framework`, `setup-gcc-15`, `setup-python`, `setup-venv`,
+`setup-a2a3-rdma`, `setup-framework`, `setup-gcc-15`, `setup-python`, `setup-venv`,
 `upload-diagnostics`, and the three `network1-*` actions).
 Optional onboard, Network1, and framework diagnostic uploads use the local
 `upload-diagnostics` composite action. Its definition is fetched from the
@@ -100,6 +100,18 @@ PPA workload, decides whether the job can continue. An install from cached
 indexes that fails receives one bounded system-refresh retry. The acquire
 timeouts remain a per-connection safeguard, not a wall-clock guarantee.
 
+Before an A2/A3 onboard build, `setup-a2a3-rdma` runs
+[`prepare_a2a3_rdma.sh`](../tools/ci/prepare_a2a3_rdma.sh). This temporary CI
+preparation fetches the latest default branch of
+[HCOMM on GitHub](https://github.com/hicann/hcomm) into `build/ci-rdma/hcomm`,
+logs the fetched commit, and sets `PTO_HCCP_INCLUDE_DIR` to its HCCP header
+directory. Provision the libibverbs development headers (for example,
+`libibverbs-dev` on Ubuntu) on each A2/A3 runner, including both Network1 hosts.
+CMake finds `infiniband/verbs.h` in the system include paths or in a directory
+supplied through `CMAKE_INCLUDE_PATH`. Execution uses the installed CANN
+libraries. Remove this source-fetch preparation when the supported CANN
+packages provide the required public HCCP headers.
+
 ```text
 PullRequest
   ├── pre-commit             (self-hosted CPU)
@@ -132,10 +144,10 @@ Maintainer/admin PR comment /run a3-network1
 | `st-sim-a5` | self-hosted CPU | `pytest examples tests/st --platform a5sim` |
 | [`st-sim-wse`](../src/wse/docs/README.md#build-and-test) | self-hosted CPU | `pytest examples tests/st --platform wsesim` |
 | `ut-a2a3` | a2a3 self-hosted | SDK-only pytest and CTest run on the host. Device UT and CANN example smokes use the device queue. |
-| `st-onboard-a2a3` | a2a3 self-hosted | `pytest examples tests/st -m "not sdma and not sdma_fault" --platform a2a3 --exclude-level 4 --device ...`, then separate SDMA-demo and `sdma_fault` device tasks. Daily adds the onboard DFX smokes. |
+| `st-onboard-a2a3` | a2a3 self-hosted | `pytest examples tests/st -m "not sdma and not sdma_fault" --platform a2a3 --exclude-level 4 --device ...`, then separate SDMA-demo and `sdma_fault` device tasks; the RDMA demo is excluded. Daily adds the onboard DFX smokes. |
 | `st-framework-a2a3` | a2a3 self-hosted | `pytest examples tests/st --platform a2a3 --test-environment torch_npu --manual exclude --require-pto-isa --device ... --max-parallel 4 -p no:xdist` in one exclusive four-device task, then verify plan/JUnit |
 | `ut-a5` | a5 self-hosted | SDK-only pytest and CTest run on the host. Device UT and CANN example smokes use the device queue. |
-| `st-onboard-a5` | a5 self-hosted | Default SDMA+URMA / RDMA=OFF build and `pytest examples tests/st --platform a5 --exclude-level 4 --device ...`, including SDMA and the active URMA regressions. Daily adds the onboard DFX smokes. |
+| `st-onboard-a5` | a5 self-hosted | SDMA+URMA+RDMA build and `pytest examples tests/st --platform a5 --exclude-level 4 --device ...`, including SDMA and the active URMA regressions but excluding the RDMA demo. Daily adds the onboard DFX smokes. |
 | `st-framework-a5` | a5 self-hosted | `pytest examples tests/st --platform a5 --test-environment torch_npu --manual exclude --require-pto-isa --device ... --max-parallel 4 -p no:xdist` in one exclusive four-device task, then verify plan/JUnit |
 | `st-network1-onboard-a2a3` (Daily or `/run a3-network1`) | a pair of `a2a3pod` machines | `pytest examples tests/st --level 4 --platform a2a3 --device ... --max-parallel 1`, one L3 daemon on the peer |
 | `st-model-onboard-a5` | a5 self-hosted | Run the two-card EP2 DSpark K5 HBG smoke in Per-PR and the golden comparison in Daily. |
@@ -286,6 +298,14 @@ Its body splits by what is per-run and what is per-pytest session:
 | `network1-run-pytest` | once | submit the peer daemon and local pytest through `task-submit`, then collect logs |
 | `network1-teardown` | once, `if: always()` | remove the peer tree after both tasks end and logs are copied |
 
+A2/A3 Network1 builds prepare the RDMA headers on both machines before acquiring
+devices. The parent invokes the shared preparation script after applying any
+nonempty Network1 proxy settings; empty settings preserve the runner's existing
+proxy environment. Both hosts source their own `build/ci-rdma/env.sh` before
+`pip install`, and the parent also exports the include path through `GITHUB_ENV`.
+Each host fetches the latest HCOMM source independently and logs its commit. The
+peer does not inherit `GITHUB_ENV`, and checkout synchronization excludes `build/`.
+
 Staging and the peer-side build are the job's whole cost, and every network1 test
 runs against that same tree and venv, so they happen once. The pytest command
 owns selection through the scene-test level axis: adding an L4 network1 example
@@ -327,15 +347,19 @@ the `test_*.py` network1 wrapper, and the manual `run_parent.sh` — is covered 
 
 ### Daily full scene-test sweep
 
-[`daily.yml`](../.github/workflows/daily.yml) runs the full regular + manual
-scene-test corpus with `--manual include` once per day and supports manual
-re-runs through `workflow_dispatch`. It also runs packaging and no-hardware
+[`daily.yml`](../.github/workflows/daily.yml) runs the regular + manual
+scene-test corpus within each job's scope with `--manual include` once per day
+and supports manual re-runs through `workflow_dispatch`. It also runs packaging and no-hardware
 unit tests on macOS. A2/A3, A5 and WSE simulation runs on Ubuntu and macOS;
 onboard runs on the A2/A3 and A5 self-hosted pools. Daily runs both simulation
 and onboard DFX smokes. The A2/A3 `network1` corpus uses the same two-machine
 workflow as `/run a3-network1`. The main Per-PR scene-test steps keep the
 default `--manual exclude`, so moving an
 ordinary case to Daily does not require a second workflow exclusion list.
+
+A3 and A5 onboard builds compile their RDMA providers by default. Their RDMA
+demos are excluded from both kernel precompilation and execution in the default
+Per-PR and Daily scene-test sweeps.
 
 The A2/A3 Qwen and DeepSeek cases retain their `manual` markers. Per-PR runs
 them in `st-model-onboard-a2a3`, with Qwen golden verification enabled and
@@ -478,14 +502,13 @@ benefit — device bin-packing for L3, xdist fanout for L2, and a shared
 `ChipWorker` per `(runtime, device)`:
 
 ```bash
-# Recommended CI invocation — a2a3 deselects SDMA and network1 tests, as the job does,
-# and runs SDMA as a second pass afterwards
-pytest examples tests/st -m "not sdma and not sdma_fault" --platform a2a3 --exclude-level 4 --device 4-7 -x
+# Recommended CI invocation — a2a3 isolates SDMA and excludes network1 and the RDMA demo
+pytest examples tests/st --ignore=examples/a2a3/tensormap_and_ringbuffer/rdma_async_completion_demo -m "not sdma and not sdma_fault" --platform a2a3 --exclude-level 4 --device 4-7 -x
 pytest examples tests/st -m "sdma and not sdma_fault" --platform a2a3 --device 4-5 -x
 pytest examples tests/st -m sdma_fault --platform a2a3 --device 4 -x
 
-# A5 runners run the non-network1 corpus, including SDMA tests
-pytest examples tests/st --platform a5 --exclude-level 4 --device 0-7 -x
+# A5 runners include SDMA; the RDMA demo requires a qualified RoCE environment
+pytest examples tests/st --ignore=examples/a5/tensormap_and_ringbuffer/rdma_deferred_completion_demo --platform a5 --exclude-level 4 --device 0-7 -x
 ```
 
 `-x` (`--exitfirst`) is appropriate for CI, where aborting on first
@@ -567,7 +590,7 @@ not need `--max-parallel` manually.
 
   The arch flags subtract `NON_CODE` before deciding, so a non-code-only change already makes all three `false`. An arch-gated job therefore needs no separate non-code check. See [`.claude/rules/ci-change-detection.md`](../.claude/rules/ci-change-detection.md) for the invariants these gates must keep.
 
-- **SDMA tests run in isolated tasks inside `st-onboard-a2a3`.** Within the default test environment, three selections partition the corpus (`examples tests/st`): the ordinary sweep takes `-m "not sdma and not sdma_fault"` with `--exclude-level 4`, one queued task runs `-m "sdma and not sdma_fault"` for the demos, and a separate one-device task runs `-m sdma_fault` for the AICore fault-injection case. The three are disjoint and exhaustive over both markers, and all three name the same paths, so a case cannot land in two tasks or in none. Provisioning the SDMA workspace creates 48 device-only STARS streams that live in the device fault domain, and tearing them down once any AICore task has poisoned that card blocks minutes rather than milliseconds — whether the teardown is a device reset or an explicit stream destroy ([#1425](https://github.com/hw-native-sys/simpler/issues/1425)). The cost therefore falls on whichever process still holds those streams when the fault happens, which is why the fault-injection case gets a task containing nothing else. Separate `task-submit` tasks preserve that on every onboard runner, independent of pytest ordering. Network1 tests are selected by `--level 4` in `st-network1-onboard-a2a3` and explicitly excluded from ordinary onboard ST lanes.
+- **SDMA tests run in isolated tasks inside `st-onboard-a2a3`.** Within the default test environment, three selections partition the corpus (`examples tests/st`, with the RDMA demo excluded from the ordinary sweep): the ordinary sweep takes `-m "not sdma and not sdma_fault"` with `--exclude-level 4`, one queued task runs `-m "sdma and not sdma_fault"` for the demos, and a separate one-device task runs `-m sdma_fault` for the AICore fault-injection case. The three are disjoint and exhaustive over both markers, and all three name the same paths, so a case cannot land in two tasks or in none. Provisioning the SDMA workspace creates 48 device-only STARS streams that live in the device fault domain, and tearing them down once any AICore task has poisoned that card blocks minutes rather than milliseconds — whether the teardown is a device reset or an explicit stream destroy ([#1425](https://github.com/hw-native-sys/simpler/issues/1425)). The cost therefore falls on whichever process still holds those streams when the fault happens, which is why the fault-injection case gets a task containing nothing else. Separate `task-submit` tasks preserve that on every onboard runner, independent of pytest ordering. Network1 tests are selected by `--level 4` in `st-network1-onboard-a2a3` and explicitly excluded from ordinary onboard ST lanes.
 
 ### Feature coverage verification
 
@@ -679,7 +702,6 @@ The scoped skip audit preserves these existing exceptions:
 | A2/A3 HBG graph-execution AICore SO-reload probe runs only on sim | Exact reason on A2/A3; reported as skipped, never qualified. |
 | Quarantined A5 chunked URMA fetch | Exact existing quarantine reason on A2/A3 and A5: collection preserves explicit skip markers before platform filtering. It remains skipped and cannot satisfy required execution. |
 | Visible-device remapping receives the identity two-device grant `[0, 1]` | Exact reason allowed on A2/A3 and A5; other skips fail verification. |
-| A5 RDMA workspace build option disabled | Exact exception for that smoke only. |
 | A5 manual CSA frozen fixture absent | Exact exception; reported as skipped, never qualified. |
 | Daily PMU counting-window case without `--enable-pmu 1` | Exact A2/A3 skip; the separate DFX smoke enables PMU and verifies actual counting. |
 | Sim-only branches, unavailable `/proc/self/maps`, missing matching run-completion case | No new onboard exemption; unexpected skips fail. |

@@ -438,7 +438,7 @@ symmetric window is realized:
 | Window memory | POSIX shm + `ftruncate`, mmap'd per rank | a2a3: Fabric V2 handle exchange (`ACL_MEM_SHARE_HANDLE_TYPE_FABRIC`), falling back to VMM + shareable-handle IPC where Fabric is unsupported. a5: VMM shareable handles for peer-mapped windows. Explicit P2P enablement applies to the a2a3 IPC fallback and the a5 peer-mapped Device path. Successful a2a3 Fabric V2 imports skip this step. A5 URMA and RDMA use peer MRs |
 | Subset barrier | shm-header atomic, `allocation_id`-scoped | file barriers, `allocation_id`-scoped |
 | Window init | window zeroed before the subset barrier (`memset`) | window zeroed before the handle is announced (`aclrtMemset`) |
-| Async-DMA workspace | opt-in per Worker (`enable_sdma`, provisions inert 16 KiB scratch without STARS streams) | a2a3: Worker-owned SDMA and A3 TMR domain-owned IN_DIE RDMA; a5: domain-selected SDMA/URMA/RDMA; RDMA retains its optional build gate |
+| Async-DMA workspace | opt-in per Worker (`enable_sdma`, provisions inert 16 KiB scratch without STARS streams) | a2a3: Worker-owned SDMA and A3 TMR domain-owned IN_DIE RDMA; a5: domain-selected SDMA/URMA/RDMA. Both onboard builds always compile their RDMA provider; domains explicitly request its resources |
 
 The window is zero-initialized on both backends so scratch/signal protocols see
 a known starting state (matching the historical static-path contract).
@@ -479,9 +479,9 @@ order, using fewer than 64 ASCII bytes per address without embedded NULs.
 Invalid addresses are rejected before collective allocation. Nondefault RDMA options are rejected on A5 until that provider supports
 them. RDMA cannot be combined with peer-mapping engines in the same domain.
 
-With the existing `SIMPLER_ENABLE_PTO_RDMA_WORKSPACE=ON` build setting, the A3
-allocator reserves a device/port lock, confirms the candidate across the domain's
-members, allocates the local HBM window, and gathers member RoCE addresses,
+The A3 IN_DIE provider is compiled by default. When a domain explicitly requests
+RDMA, the allocator reserves a device/port lock, confirms the candidate across
+the domain's members, allocates the local HBM window, and gathers member RoCE addresses,
 physical device IDs and registered window bases. It builds a `WorkspaceRequest`,
 sizes the workspace with `PtoCommGetWorkspaceSize`, and invokes PTO
 `CreateWorkspace(DmaEngine::RDMA, ...)`. A subset Host exchange carries metadata;
@@ -573,8 +573,7 @@ its communication-context SDMA workspace only when a domain explicitly requests 
 this is separate from
 the Worker-level workspace mechanism controlled by `enable_sdma`.
 
-On a5, SDMA and URMA providers are always compiled. RDMA remains optional through
-`SIMPLER_ENABLE_PTO_RDMA_WORKSPACE=ON`, defaulting to OFF. Compilation alone creates
+On a5, SDMA, URMA and RDMA providers are always compiled. Compilation alone creates
 no streams or domain resources. `allocate_domain` and `get_or_allocate_domain`
 create synchronous mapped-window communication by default, without initializing
 any asynchronous provider. `workspace_engines=("sdma",)`, `("urma",)`, or `("rdma",)`
@@ -874,7 +873,7 @@ The workspace coverage is split by platform and execution layer:
 
 | Platform / layer | Supported behavior | Coverage |
 | ---------------- | ------------------ | -------- |
-| A5 host | SDMA and URMA plus optional RDMA in one build; URMA and RDMA each require a dedicated domain | RDMA on/off builds, domain isolation, invalid URMA descriptors, initialization failure rollback and finalization in `tests/ut/py/a5/toolkit/test_a5_comm_workspaces.py` |
+| A5 host | SDMA, URMA and RDMA in one build; URMA and RDMA each require a dedicated domain | Default-build providers, domain isolation, invalid URMA descriptors, initialization failure rollback and finalization in `tests/ut/py/a5/toolkit/test_a5_comm_workspaces.py` |
 | A5 TMR | URMA peer MR addressing | Two-rank transfer with a nonzero input offset in `urma_deferred_completion_demo` |
 | A5 completion scheduler | A task waits for every registered backend condition | Controlled SDMA-first / URMA-first completion and failure in `test_urma_completion_scheduler.cpp` |
 | A2/A3 | Worker-owned SDMA and optional peer mappings for L3 TMR Host domains | SDMA and prefetch examples, and `test_a3_host_source_domain.py` for Host MTE and peer SDMA |
@@ -889,7 +888,7 @@ When migrating a mixed SDMA/URMA kernel, order the transfers so that cross-card
 UBMEM access and URMA transfers never run concurrently within the same kernel,
 even when they use separate domain contexts and access different addresses.
 
-RDMA selection uses the HNS1825 backend. The RDMA integration only supports `orch.allocate_domain()`
+A5 RDMA selection uses the HNS1825 backend. This integration only supports `orch.allocate_domain()`
 dynamic domains; it does not support `comm_derive_context()`, sim platforms,
 a2a3, or `host_build_graph`. RDMA kernels derive remote WQE addresses from the
 RDMA workspace peer MR base plus a local-window offset, not from

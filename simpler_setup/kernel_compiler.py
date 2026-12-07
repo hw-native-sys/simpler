@@ -99,19 +99,6 @@ def _executable_cache_identity(executable: str) -> dict[str, object]:
         return {"name": os.path.basename(executable), "error": type(error).__name__}
 
 
-def _cmake_bool_env_enabled(name: str, default: bool = False) -> bool:
-    """Interpret a CMake-style boolean env var (ON/OFF/1/0/TRUE/FALSE/YES/NO)."""
-    value = os.environ.get(name)
-    if value is None:
-        return default
-    normalized = value.strip().upper()
-    if normalized in {"1", "ON", "TRUE", "YES", "Y"}:
-        return True
-    if normalized in {"0", "OFF", "FALSE", "NO", "N"}:
-        return False
-    return default
-
-
 @cache
 def _ascend_incore_include_dirs(ascend_home: str) -> tuple[str, ...]:
     """Find CANN header roots once per toolchain installation in this process."""
@@ -354,10 +341,8 @@ class KernelCompiler:
         return include_dirs
 
     def _incore_feature_defines(self) -> list[str]:
-        """Feature macros forwarded to incore compiles for the RDMA overlay."""
-        if self.platform in ("a2a3", "a5") and _cmake_bool_env_enabled(
-            "SIMPLER_ENABLE_PTO_RDMA_WORKSPACE", default=False
-        ):
+        """PTO-ISA RDMA capability and backend for each onboard architecture."""
+        if self.platform in ("a2a3", "a5"):
             backend = "IN_DIE" if self.platform == "a2a3" else "HNS_1825"
             return ["-DPTO_RDMA_SUPPORTED", f"-DPTO_RDMA_BACKEND_{backend}_SUPPORTED"]
         return []
