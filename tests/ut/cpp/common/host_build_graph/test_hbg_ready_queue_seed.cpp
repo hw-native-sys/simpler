@@ -177,11 +177,41 @@ TEST(HbgReadyQueueSizing, RejectsPopulationPastReservationLimit) {
     EXPECT_FALSE(populations.derive_capacities(&capacities));
 }
 
+TEST(HbgReadyQueueSizing, WholeModelPredicatesFitAndDrainDummyQueue) {
+    ReadyQueuePopulations populations{};
+    TaskAttrs predicate;
+    predicate.set_predicate();
+    populations.add_task(LaneMask::aic(), predicate, TaskKind::KERNEL, 17691);
+    populations.add_task(LaneMask::aiv0(), predicate, TaskKind::KERNEL, 24450);
+    populations.add_task(LaneMask{}, TaskAttrs{}, TaskKind::DUMMY, 2000);
+
+    ReadyQueueCapacities capacities{};
+    ASSERT_EQ(derive_ready_queue_capacities(populations, &capacities), 0);
+    EXPECT_EQ(capacities.ready[static_cast<int32_t>(ResourceShape::AIC)], 32768);
+    EXPECT_EQ(capacities.ready[static_cast<int32_t>(ResourceShape::AIV)], 32768);
+    ASSERT_EQ(capacities.dummy, 65536);
+
+    std::vector<std::byte> storage(capacities.dummy * sizeof(ChipReadyQueueSlot));
+    ChipReadyQueue queue{};
+    ready_queue_init_data_from_layout(&queue, capacities.dummy);
+    queue.slots = reinterpret_cast<ChipReadyQueueSlot *>(storage.data());
+    queue.seed_slots();
+    ChipTaskSlotState task{};
+    for (uint64_t i = 0; i < capacities.dummy; ++i)
+        ASSERT_TRUE(queue.push(&task));
+    EXPECT_FALSE(queue.push(&task));
+    for (uint64_t i = 0; i < capacities.dummy; ++i)
+        EXPECT_EQ(queue.pop(), &task);
+    EXPECT_EQ(queue.pop(), nullptr);
+    EXPECT_TRUE(queue.push(&task));
+    EXPECT_EQ(queue.pop(), &task);
+}
+
 TEST(HbgReadyQueueSizing, RejectsMergedPopulationPastReservationLimit) {
     ReadyQueuePopulations first{};
     ReadyQueuePopulations second{};
-    first.add_task(LaneMask::aic(), TaskAttrs{}, TaskKind::KERNEL, 20000);
-    second.add_task(LaneMask::aic(), TaskAttrs{}, TaskKind::KERNEL, 20000);
+    first.add_task(LaneMask::aic(), TaskAttrs{}, TaskKind::KERNEL, READY_QUEUE_CAPACITY_LIMIT / 2 + 1);
+    second.add_task(LaneMask::aic(), TaskAttrs{}, TaskKind::KERNEL, READY_QUEUE_CAPACITY_LIMIT / 2 + 1);
 
     first.add(second);
 

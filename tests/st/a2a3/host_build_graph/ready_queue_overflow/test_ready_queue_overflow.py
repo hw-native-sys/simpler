@@ -39,9 +39,9 @@ def test_bind_overflow_precedes_launch(st_platform, st_device_ids, capfd, drain_
         handle = worker.register(callable_obj)
         worker.init()
         drain_host_log(capfd)
-        # 257 replays at 128 ready tasks each cross the 32768 limit.
+        # 1025 replays at 128 ready tasks each cross the 131072 limit.
         args = TaskArgs()
-        args.add_scalar(257)
+        args.add_scalar(1025)
         with pytest.raises(RuntimeError, match=r"failed with code -104\b"):
             worker.run(handle, args)
         log = drain_host_log(capfd)
@@ -52,9 +52,10 @@ def test_bind_overflow_precedes_launch(st_platform, st_device_ids, capfd, drain_
         assert "chip.run.bind" in spans
         assert post_bind_spans.isdisjoint(spans)
 
-        # A valid run proves both post-bind markers are enabled for this worker.
+        # The same worker must then execute 32,896 dummy tasks, which require
+        # a 65,536-slot queue and exceeded the former 32,768-slot limit.
         args = TaskArgs()
-        args.add_scalar(1)
+        args.add_scalar(257)
         worker.run(handle, args)
         spans = {span.name for span in parse_spans(drain_host_log(capfd).splitlines())}
         assert post_bind_spans <= spans
