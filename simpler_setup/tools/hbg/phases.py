@@ -336,7 +336,21 @@ def scheduler_thread_role(records, assigned_thread_indices, thread_idx, nested_r
         has_resolution_work
         and not has_scheduler_work
         and (
-            "resolution_intake" in phases or has_standalone_resolve(records, nested_resolve_ids) or is_unassigned_thread
+            phases & {"resolution_intake", "async_poll", "dummy"}
+            or has_standalone_resolve(records, nested_resolve_ids)
+            or is_unassigned_thread
         )
     )
     return "resolution" if is_resolution_thread else "scheduler"
+
+
+def scheduler_role_label(records, assigned_thread_indices, thread_idx, nested_resolve_ids):
+    """Describe the AICPU role evidenced by the recorded phases and assignments."""
+    phases = {canonical_sched_phase(r.get("phase", "")) for r in records}
+    if phases & {"graph_localize", "graph_prepare", "graph_publish"}:
+        return "M: Graph preparation"
+    if scheduler_thread_role(records, assigned_thread_indices, thread_idx, nested_resolve_ids) == "resolution":
+        return "P: Dependency resolution"
+    if thread_idx in assigned_thread_indices or phases & {"dispatch", "complete", "early_dispatch", "drain"}:
+        return "S: Dispatch and completion"
+    return None

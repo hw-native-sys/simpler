@@ -514,7 +514,9 @@ compact pipeline view from the same capture. The exporter creates its output
 exclusively and leaves an existing file intact.
 
 Logical slot tracks describe the Host launch-to-L3-completion observation
-interval. Their positive display IDs are separate from real OS threads. Waiting,
+interval. Each process gets one logical track per slot observed in these intervals.
+Runs that reuse a slot share its track. For example, observing slots 0 and 7 creates
+two tracks. Their positive display IDs are separate from real OS threads. Waiting,
 call state and nested preparation intervals retain their original elapsed times;
 they do not measure CPU utilization or isolated device execution time. A call
 state requires a unique matching parent dispatch and recorded launch/completion
