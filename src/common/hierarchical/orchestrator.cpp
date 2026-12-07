@@ -1659,13 +1659,12 @@ void Orchestrator::validate_remote_sidecars(
                 throw std::invalid_argument("Orchestrator: remote tensor metadata must not carry a local backing");
             }
             if (!tensor_sidecar.present && has_local_backing) {
-                // MPI L2 builds the wire backing at dispatch time. Keep the local
+                // MPI builds the wire backing at dispatch time. Keep the local
                 // descriptor here so the dependency graph uses the original identity.
                 const auto &targets = eligible_worker_ids[g];
                 if (is_fork_host_buffer(ref.buffer) && manager_ != nullptr && !targets.empty() &&
                     std::all_of(targets.begin(), targets.end(), [this](int32_t id) {
-                        return manager_->get_worker_by_id(WorkerType::NEXT_LEVEL, id)->caps().kind ==
-                               WorkerEndpointKind::REMOTE_L2;
+                        return manager_->get_worker_by_id(WorkerType::NEXT_LEVEL, id)->caps().supports_host_staging;
                     })) {
                     stages_host = true;
                     continue;
@@ -1698,7 +1697,10 @@ void Orchestrator::validate_remote_sidecars(
                 }
             }
         }
-        if (stages_host) (void)remote_l3::plan_host_staging(args, sidecar);
+        if (stages_host) {
+            const auto *endpoint = manager_->get_worker_by_id(WorkerType::NEXT_LEVEL, eligible_worker_ids[g].front());
+            (void)remote_l3::plan_host_staging(args, sidecar, endpoint->caps().kind == WorkerEndpointKind::REMOTE_L3);
+        }
     }
 }
 

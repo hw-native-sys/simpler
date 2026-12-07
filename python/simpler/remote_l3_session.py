@@ -78,6 +78,7 @@ from .global_comm_domain import (
 from .remote_l3_limits import FRAME_HEADER_BYTES
 from .remote_l3_protocol import (
     FEATURE_TASK_CANCEL,
+    HELLO_FEATURE_L3_HOST_ARGS,
     HELLO_FEATURE_REMOTE_CHIP,
     HOST_INLINE_WRITEBACK,
     HOST_TCP_TRANSPORT_PROFILE,
@@ -100,6 +101,7 @@ from .remote_l3_protocol import (
     decode_digest_callable_command,
     decode_export_buffer_request,
     decode_frame,
+    decode_host_inline_l3_args,
     decode_import_buffer_request,
     decode_register_callable_command,
     decode_release_import_request,
@@ -115,7 +117,7 @@ from .remote_l3_protocol import (
     read_frame,
     send_frame,
 )
-from .task_interface import CallConfig, ChipCallable, TaskArgs, get_element_size
+from .task_interface import CallConfig, ChipCallable, TaskArgs, TensorArgType, get_element_size
 from .worker import Worker, _level_capture_prefix, _NoBufferConsumerError
 
 sys.modules.setdefault("simpler.remote_l3_session", sys.modules[__name__])
@@ -690,8 +692,12 @@ def _materialize_task_args(
                 raise ValueError("remote TASK descriptor nbytes is smaller than the tensor view extent")
             if tensor.byte_offset + desc.nbytes > tensor.buffer.nbytes:
                 raise ValueError("remote TASK descriptor view range exceeds the wire backing")
+            l3_args = None
             if desc.address_space == RemoteAddressSpace.HOST_INLINE:
-                writeback = desc.flags == HOST_INLINE_WRITEBACK
+                l3_args = decode_host_inline_l3_args(desc.flags, tensor.buffer.address_space)
+                if l3_args is not None and not forward_mapped_host:
+                    raise ValueError("staged Host argument metadata requires a nested Direct MPI L3")
+                writeback = bool(desc.flags & HOST_INLINE_WRITEBACK)
                 writeback_size += desc.nbytes * writeback
                 if writeback and (host_writebacks is None or writeback_size > MAX_INLINE_PAYLOAD_BYTES):
                     raise ValueError("invalid Host writeback for remote TASK")
@@ -706,9 +712,9 @@ def _materialize_task_args(
             if forward_mapped_host and backing.backend_kind == BackendKind.POSIX_SHM:
                 backing = _borrow_host_mapping_for_child(backing)
                 inline_backings.append(backing)
-            task_args.add_tensor(
-                backing.tensor(tensor.shapes, tensor.dtype, strides=tensor.strides, byte_offset=byte_offset)
-            )
+            view = backing.tensor(tensor.shapes, tensor.dtype, strides=tensor.strides, byte_offset=byte_offset)
+            tag, transfer = l3_args or (TensorArgType.INPUT, None)
+            task_args.add_tensor(view, tag, transfer=transfer)
         for scalar in scalars:
             task_args.add_scalar(int(scalar))
     except BaseException:
@@ -758,7 +764,7 @@ def _materialize_inline_payload(
         raise ValueError("HOST_INLINE payload range exceeds inline arena")
     backing = mint_inline_buffer(len(payload))
     ctypes.memmove(backing.base, payload, len(payload))
-    backing.access = AccessMode.READWRITE if desc.flags == HOST_INLINE_WRITEBACK else AccessMode.READ
+    backing.access = AccessMode.READWRITE if desc.flags & HOST_INLINE_WRITEBACK else AccessMode.READ
     return backing, 0
 
 
@@ -877,6 +883,8 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
         release_inline_buffer = inner_worker.release_buffer
     else:
         feature_flags = FEATURE_TASK_CANCEL if cancellation is not None else 0
+        if forward_mapped_host:
+            feature_flags |= HELLO_FEATURE_L3_HOST_ARGS
     hello = HelloPayload(
         session_id=session_id,
         worker_id=worker_id,
@@ -1504,7 +1512,7 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                     buffers,
                     worker_id,
                     mint_inline_buffer=mint_session_buffer,
-                    host_writebacks=host_writebacks if inner_worker.level == 2 else None,
+                    host_writebacks=host_writebacks if inner_worker.level == 2 or forward_mapped_host else None,
                     resolve_domain_context=lambda binding: inner_worker._resolve_domain_context_scalar(  # noqa: SLF001
                         binding, worker_id
                     ),

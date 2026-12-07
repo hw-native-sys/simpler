@@ -610,7 +610,10 @@ TEST(RemoteEndpoint, TaskDispatchUsesProgressSubmissionAndPolling) {
     ring.shutdown();
 }
 
-TEST(RemoteEndpoint, MpiL2StagesHostInputAndValidatesWritebackBeforeCompletion) {
+class MpiHostStaging : public testing::TestWithParam<WorkerEndpointKind> {};
+
+TEST_P(MpiHostStaging, StagesHostInputAndValidatesWritebackBeforeCompletion) {
+    const auto kind = GetParam();
     for (const bool valid_reply : {true, false}) {
         Ring ring;
         ring.init(1ULL << 20);
@@ -633,15 +636,18 @@ TEST(RemoteEndpoint, MpiL2StagesHostInputAndValidatesWritebackBeforeCompletion) 
         ref.byte_offset = 1;
         ref.dtype = DataType::UINT8;
         TaskArgs args;
-        args.add_tensor(ref, TensorArgType::INOUT);
+        const bool is_l3 = kind == WorkerEndpointKind::REMOTE_L3;
+        args.add_tensor(ref, TensorArgType::INOUT, is_l3 ? TensorTransfer::NONE : TensorTransfer::H2D);
         TaskSlot slot = make_slot(ring, args);
-        ring.slot_state(slot)->remote_sidecar.host_directions = {ArgDirection::INOUT};
+        if (kind == WorkerEndpointKind::REMOTE_L2) {
+            ring.slot_state(slot)->remote_sidecar.host_directions = {ArgDirection::INOUT};
+        }
 
         auto *transport = new FakeRemoteTransport();
         transport->progress_polls_before_ready = 1;
         transport->next_host_writeback = valid_reply ? std::vector<uint8_t>{9, 10} : std::vector<uint8_t>{9};
         RemoteL3Endpoint endpoint(
-            3, 99, "fake", std::unique_ptr<RemoteL3Transport>(transport), WorkerEndpointKind::REMOTE_L2
+            3, 99, "fake", std::unique_ptr<RemoteL3Transport>(transport), kind, kind == WorkerEndpointKind::REMOTE_L3
         );
         storage[1] = 4;
         storage[2] = 7;
@@ -653,7 +659,8 @@ TEST(RemoteEndpoint, MpiL2StagesHostInputAndValidatesWritebackBeforeCompletion) 
         auto task = remote_l3::decode_task_payload(frame.payload.data(), frame.payload.size());
         EXPECT_EQ(task.args.inline_payload, (std::vector<uint8_t>{4, 7}));
         EXPECT_EQ(task.args.tensors[0].buffer.backend_kind, static_cast<uint8_t>(BackendKind::REMOTE_SIDECAR));
-        EXPECT_EQ(task.args.remote_desc[0].desc.flags, remote_l3::HOST_INLINE_WRITEBACK);
+        const uint64_t expected_flags = is_l3 ? (1u | (1u << 1) | (2u << 4)) : 1u;
+        EXPECT_EQ(task.args.remote_desc[0].desc.flags, expected_flags);
         EXPECT_EQ(task.args.tensors[0].byte_offset, 0u);
 
         WorkerEndpointProgress progress;
@@ -670,6 +677,10 @@ TEST(RemoteEndpoint, MpiL2StagesHostInputAndValidatesWritebackBeforeCompletion) 
         ring.shutdown();
     }
 }
+
+INSTANTIATE_TEST_SUITE_P(
+    DirectMpi, MpiHostStaging, testing::Values(WorkerEndpointKind::REMOTE_L2, WorkerEndpointKind::REMOTE_L3)
+);
 
 TEST(RemoteEndpoint, CancelAddressesOnlyItsOutstandingTaskAndDoesNotCompleteIt) {
     Ring ring;

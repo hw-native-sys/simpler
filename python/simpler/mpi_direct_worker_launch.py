@@ -6,7 +6,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""Own the MPI job started by a standalone L3 Worker."""
+"""Own the Direct MPI job started by a root Worker."""
 
 from __future__ import annotations
 
@@ -154,12 +154,42 @@ class _WorkerMpiLaunch:
         device_ips: Sequence[str | None] | None = None,
         *,
         python_executable: str | None = None,
+        l4_deployment: dict[str, Any] | None = None,
     ) -> None:
         if python_executable is not None and (
             not isinstance(python_executable, str) or not os.path.isabs(python_executable)
         ):
             raise ValueError("mpi_python_executable must be an absolute path on every MPI host")
         self._python_executable = python_executable
+        deployment = (
+            self._build_l3_deployment(config, controller_host, device_ips)
+            if l4_deployment is None
+            else dict(l4_deployment)
+        )
+        if "startup_timeout_s" in config:
+            deployment["startup_timeout_s"] = config["startup_timeout_s"]
+        if "remote_session_timeout_s" in config:
+            deployment["session_timeout_s"] = config["remote_session_timeout_s"]
+        self.topology = MpiDirectTopology.from_dict(deployment)
+        self._deployment = deployment
+        self.session_id = secrets.randbits(64) or 1
+        self.hub = _make_hub(self.topology, 0, self.session_id)
+        self.cluster_id = _cluster_id(self.session_id)
+        self._proc: subprocess.Popen | None = None
+        self._control: socket.socket | None = None
+        self._reporter: _RankCleanupReporter | None = None
+        self._failure: _RankFailureDrain | None = None
+        self._progress: _L3SchedulerProgress | None = None
+        self._intercomm: Any = None
+        self._world: Any = None
+        self._owns_mpi = False
+        self._admission_started = False
+        self._closed = False
+
+    @staticmethod
+    def _build_l3_deployment(
+        config: dict[str, Any], controller_host: str | None, device_ips: Sequence[str | None] | None
+    ) -> dict[str, Any]:
         host, placement = _resolve_device_placement(config.get("device_ids", ()), device_ips, controller_host)
         platform = config.get("platform", "a2a3")
         runtime = config.get("runtime", "tensormap_and_ringbuffer")
@@ -176,32 +206,14 @@ class _WorkerMpiLaunch:
             comm_profile=profile,
             global_device_ranks=tuple(config.get("global_device_ranks", ())),
         )
-        if "startup_timeout_s" in config:
-            deployment["startup_timeout_s"] = config["startup_timeout_s"]
-        if "remote_session_timeout_s" in config:
-            deployment["session_timeout_s"] = config["remote_session_timeout_s"]
         if config.get("enable_sdma", False):
             for executor in deployment["executor_ranks"]:
                 executor["enable_sdma"] = True
         if config.get("collect_across_runs", False):
             for executor in deployment["executor_ranks"]:
                 executor["collect_across_runs"] = True
-        self.topology = MpiDirectTopology.from_dict(deployment)
-        self._deployment = deployment
-        self.session_id = secrets.randbits(64) or 1
-        self.hub = _make_hub(self.topology, 0, self.session_id)
         config.update(platform=platform, runtime=runtime, comm_profile=profile, device_ids=(), global_device_ranks=())
-        self.cluster_id = _cluster_id(self.session_id)
-        self._proc: subprocess.Popen | None = None
-        self._control: socket.socket | None = None
-        self._reporter: _RankCleanupReporter | None = None
-        self._failure: _RankFailureDrain | None = None
-        self._progress: _L3SchedulerProgress | None = None
-        self._intercomm: Any = None
-        self._world: Any = None
-        self._owns_mpi = False
-        self._admission_started = False
-        self._closed = False
+        return deployment
 
     def set_prewarm_config(self, config) -> None:
         if config is not None:
@@ -257,7 +269,7 @@ class _WorkerMpiLaunch:
             self.topology.controller_host,
             port,
             token,
-            MpiDirectCleanupReport(job_id, self.session_id, 0, None, "L3"),
+            MpiDirectCleanupReport(job_id, self.session_id, 0, None, f"L{self.topology.controller_level}"),
         )
 
         def join():
@@ -284,11 +296,15 @@ class _WorkerMpiLaunch:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 raise TimeoutError("MPI join finished after the Worker startup deadline")
+            self._failure = _RankFailureDrain(self._reporter)
+            if self.topology.controller_level == 4:
+                hub = self.hub
+                self._failure.start(transport_error=lambda: hub.terminal_error, watch_deadline=deadline)
+            else:
+                self._failure.start()
             control.settimeout(remaining)
             self._admission_started = True
             _gate_send(control, {"state": "joined"})
-            self._failure = _RankFailureDrain(self._reporter)
-            self._failure.start()
             self._progress = _L3SchedulerProgress(
                 mpi, self._world, self.hub, self.topology, failure=self._failure, external_controller=True
             )
@@ -306,11 +322,11 @@ class _WorkerMpiLaunch:
         progress = self._progress
         if progress is not None:
             if not self.hub.all_routes_shutdown or progress.draining_failure or self.hub.terminal_error:
-                raise RuntimeError("MPI Worker shutdown could not confirm every L2 route")
+                raise RuntimeError("MPI Worker shutdown could not confirm every child route")
             progress.stop(max(0.001, deadline - time.monotonic()))
             _timed_mpi_call("MPI disconnect", deadline, self._disconnect)
         if self._reporter is not None:
-            failures = ["L3 MPI startup did not complete"] if progress is None else []
+            failures = ["MPI Worker startup did not complete"] if progress is None else []
             self._reporter.finish(failures)
         if progress is not None and proc.wait(timeout=max(0.001, deadline - time.monotonic())) != 0:
             raise RuntimeError(f"MPI Worker supervisor exited with status {proc.returncode}")

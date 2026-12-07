@@ -281,7 +281,9 @@ std::optional<std::vector<uint8_t>> MpiDirectTransportHub::receive(
     return frame;
 }
 
-void MpiDirectTransportHub::expect_hello_ready(int32_t worker_id, double timeout_s, bool remote_chip) {
+void MpiDirectTransportHub::expect_hello_ready(
+    int32_t worker_id, double timeout_s, bool remote_chip, bool l3_host_args
+) {
     auto bytes = *receive(worker_id, remote_l3::FrameType::HELLO, 0, timeout_s);
     auto frame = remote_l3::decode_frame(bytes);
     auto hello = remote_l3::decode_hello(frame.payload.data(), frame.payload.size());
@@ -292,6 +294,9 @@ void MpiDirectTransportHub::expect_hello_ready(int32_t worker_id, double timeout
         hello.ready_state != remote_l3::ReadyState::READY || hello.comm_profile != route.comm_profile ||
         ((hello.feature_flags & remote_l3::HELLO_FEATURE_REMOTE_CHIP) != 0) != remote_chip) {
         raise_locked("HELLO READY does not match manifest route");
+    }
+    if (l3_host_args && (hello.feature_flags & remote_l3::HELLO_FEATURE_L3_HOST_ARGS) == 0) {
+        raise_locked("MPI Direct L3 does not support staged Host argument metadata");
     }
     route.accepts_cancel = (hello.feature_flags & remote_l3::FEATURE_TASK_CANCEL) != 0;
 }
@@ -349,8 +354,8 @@ MpiDirectTransport::MpiDirectTransport(
     }
 }
 
-void MpiDirectTransport::expect_hello_ready(bool remote_chip) {
-    hub_->expect_hello_ready(worker_id_, attach_timeout_s_, remote_chip);
+void MpiDirectTransport::expect_hello_ready(bool remote_chip, bool l3_host_args) {
+    hub_->expect_hello_ready(worker_id_, attach_timeout_s_, remote_chip, l3_host_args);
 }
 
 void MpiDirectTransport::submit_frame(const std::vector<uint8_t> &frame) {

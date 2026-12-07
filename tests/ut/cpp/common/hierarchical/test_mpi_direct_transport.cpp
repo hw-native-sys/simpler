@@ -88,6 +88,17 @@ TEST(MpiDirectTransportHub, RemoteChipHelloDoesNotEnableTaskCancel) {
     EXPECT_FALSE(hub->poll_outbound(0.0).has_value());
 }
 
+TEST(MpiDirectTransportHub, StagedL3HostArgsRequirePeerSupport) {
+    MpiDirectTransport old_peer(ready_hub(), WORKER_ID, 1.0, 1.0);
+    EXPECT_THROW(old_peer.expect_hello_ready(false, true), std::runtime_error);
+
+    auto hub = std::make_shared<MpiDirectTransportHub>(2 * MAX_FRAME_BYTES);
+    hub->register_route(WORKER_ID, MPI_RANK, SESSION_ID, "sim");
+    hub->deliver(MPI_RANK, MpiDirectTag::LIFECYCLE, make_hello(remote_l3::HELLO_FEATURE_L3_HOST_ARGS));
+    MpiDirectTransport peer(hub, WORKER_ID, 1.0, 1.0);
+    EXPECT_NO_THROW(peer.expect_hello_ready(false, true));
+}
+
 TEST(MpiDirectTransportHub, RejectsUndersizedBudgetAndDuplicateRoutes) {
     EXPECT_THROW(MpiDirectTransportHub(MAX_FRAME_BYTES - 1), std::invalid_argument);
     auto hub = ready_hub();

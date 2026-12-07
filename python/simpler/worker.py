@@ -83,7 +83,7 @@ import threading
 import time
 import uuid
 import weakref
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from multiprocessing import resource_tracker
 from multiprocessing.shared_memory import SharedMemory
@@ -294,7 +294,7 @@ from .global_comm_domain import (
 )
 from .host_ddr import HostMappingRegistry
 from .host_ddr_l3 import ChildHostMappings, ParentHostMappings
-from .mpi_direct_topology import MpiDirectExecutorSpec, MpiDirectTopology
+from .mpi_direct_topology import MpiDirectExecutorSpec, MpiDirectTopology, build_l4_mpi_topology
 from .mpi_direct_worker_launch import _WorkerMpiLaunch
 from .orchestrator import (
     Orchestrator,
@@ -1040,7 +1040,7 @@ _DFX_FLUSH_REPORT = struct.Struct("<QQQQ")
 
 
 class _NoBufferConsumerError(RuntimeError):
-    """A level >= 3 Worker has no forked child, so a Buffer it owns can reach no consumer.
+    """A level >= 3 Worker has no local or Direct MPI child that can consume its Buffer.
 
     Typed so a caller whose buffers have an in-process consumer instead — the remote L3 runner, whose
     orchestration fn dereferences the backing itself — can tell this refusal apart from every other
@@ -6377,7 +6377,8 @@ class Worker:
              to Direct MPI. Other configurations can use local mailbox children.
     level=4+: wraps the C++ Worker composite with Worker(level-1)×N as
               NEXT_LEVEL children + SubWorker×M. Children are added via
-              add_worker() before init().
+              add_worker() before init(). An L4 with deployment= declares the
+              entire Direct MPI tree at construction and starts it in init().
     """
 
     def __init__(  # noqa: PLR0915 -- one constructor installs this Worker's level, registries, and owner state
@@ -6385,6 +6386,7 @@ class Worker:
         level: int,
         *,
         device_ips: Sequence[str | None] | None = None,
+        deployment: Mapping[str, Any] | None = None,
         **config,
     ) -> None:
         controller_host = config.pop("controller_host", None)
@@ -6395,7 +6397,16 @@ class Worker:
             raise ValueError("l2_transport must be 'mailbox' when overriding the L3 default")
         mpi_python_executable = config.pop("mpi_python_executable", None)
         explicit_mpi = any(option is not None for option in (controller_host, device_ips, mpi_python_executable))
-        if level != 3 and (explicit_mpi or l2_transport is not None):
+        if deployment is not None and (
+            level != 4
+            or controller_host is not None
+            or device_ips is not None
+            or l2_transport is not None
+            or config.get("device_ids")
+        ):
+            raise ValueError("deployment declares the complete placement for a level 4 Worker")
+        self._l4_mpi_deployment = build_l4_mpi_topology(deployment) if deployment is not None else None
+        if level != 3 and self._l4_mpi_deployment is None and (explicit_mpi or l2_transport is not None):
             raise ValueError("L2 placement and transport options require an L3 Worker")
         if explicit_mpi and l2_transport == "mailbox":
             raise ValueError("L3 MPI placement options cannot be used with l2_transport='mailbox'")
@@ -6729,7 +6740,7 @@ class Worker:
         if self._use_default_l3_mpi:
             self._config.setdefault("platform", "a2a3")
             self._config.setdefault("runtime", "tensormap_and_ringbuffer")
-        if explicit_mpi:
+        if explicit_mpi or self._l4_mpi_deployment is not None:
             with self._hierarchical_start_cv:
                 self._configure_owned_mpi_locked(controller_host, device_ips, mpi_python_executable)
 
@@ -6746,7 +6757,10 @@ class Worker:
             )
         config = self._config.copy()
         config.setdefault("startup_timeout_s", self._startup_timeout_s)
-        launch = _WorkerMpiLaunch(config, controller_host, device_ips, python_executable=python_executable)
+        launch_options = {} if self._l4_mpi_deployment is None else {"l4_deployment": self._l4_mpi_deployment}
+        launch = _WorkerMpiLaunch(
+            config, controller_host, device_ips, python_executable=python_executable, **launch_options
+        )
         previous_config, self._config = self._config, config
         try:
             self._configure_mpi_direct_locked(
@@ -6823,6 +6837,8 @@ class Worker:
         with self._hierarchical_start_cv:
             if self._lifecycle is not _Lifecycle.NEW:
                 raise RuntimeError("Worker.add_remote_worker after init")
+            if self._l4_mpi_deployment is not None:
+                raise ValueError("deployment already declares all L4 children")
             if self.level < 4:
                 raise TypeError("Worker.add_remote_worker: remote L3 workers require a level >= 4 parent")
             if not isinstance(spec, RemoteWorkerSpec):
@@ -6840,6 +6856,17 @@ class Worker:
     def _is_remote_chip(self, worker_id: int) -> bool:
         return self.level == 3 and int(worker_id) in self._mpi_direct_worker_ids
 
+    def _mpi_l3_stages_host(self, worker_id: int) -> bool:
+        if self.level != 4 or worker_id not in self._mpi_direct_worker_ids:
+            return False
+        session = self._mpi_direct_session
+        if session is None:
+            return False
+        return any(
+            spec.worker_id == worker_id and session.topology.children_of(spec.rank)
+            for spec in self._mpi_direct_worker_specs
+        )
+
     def add_mpirun_worker_group(self, spec: MpiL3GroupSpec) -> tuple[int, ...]:
         """Register L3 workers that will be launched by one parent-owned ``mpirun``.
 
@@ -6850,6 +6877,8 @@ class Worker:
         with self._hierarchical_start_cv:
             if self._lifecycle is not _Lifecycle.NEW:
                 raise RuntimeError("Worker.add_mpirun_worker_group after init")
+            if self._l4_mpi_deployment is not None:
+                raise ValueError("deployment already declares all L4 children")
             if self.level < 4:
                 raise TypeError("Worker.add_mpirun_worker_group: MPI L3 groups require a level >= 4 parent")
             if not isinstance(spec, MpiL3GroupSpec):
@@ -6944,7 +6973,8 @@ class Worker:
         return tuple(self._mpi_direct_worker_ids)
 
     def _check_mpi_controller_children(self) -> None:
-        if self._config.get("num_sub_workers", 0) or self._config.get("device_ids") or self._next_level_workers:
+        local_subworkers = self._config.get("num_sub_workers", 0) and self._l4_mpi_deployment is None
+        if local_subworkers or self._config.get("device_ids") or self._next_level_workers:
             raise ValueError("direct MPI controller cannot have local child workers; configure them on executor ranks")
 
     @staticmethod
@@ -7609,6 +7639,7 @@ class Worker:
                     remaining,
                     session_timeout,
                     spec.level,
+                    stage_l3_host_buffers=self._mpi_l3_stages_host(spec.worker_id),
                 )
             self._remaining_until(deadline, "direct MPI L3 activation")
             self._observe_mpi_sessions()
@@ -9073,7 +9104,7 @@ class Worker:
             return self._post_start_register_l2(reg, target)
 
     def _chip_registry_guard(self, digest: bytes):
-        if self.level != 3 or not self._remote_like_worker_ids():
+        if self._l4_mpi_deployment is None and (self.level != 3 or not self._remote_like_worker_ids()):
             return contextlib.nullcontext()
         # Remote PREPARE and UNREGISTER share the pending entry for this digest.
         # Each in-flight operation holds its lock until the transaction ends.
@@ -9514,6 +9545,12 @@ class Worker:
         if not getattr(self, "_hierarchical_started", False):
             return
         assert self._worker is not None
+        if self._l4_mpi_deployment is not None:
+            # Each L3 owns one registration per digest. Its lifetime follows
+            # the first and last application handles.
+            if is_new:
+                self._post_init_register_mixed_chip(target, digest, register_local=False, registry="INNER_L3_WORKER")
+            return
         if self.level == 3 and self._remote_like_worker_ids():
             self._post_init_register_mixed_chip(target, digest)
             return
@@ -9534,7 +9571,12 @@ class Worker:
             raise RuntimeError(self._format_register_partial_failure(digest, errors, cleanup_errors))
 
     def _post_init_register_mixed_chip(
-        self, target: ChipCallable, digest: bytes, *, register_local: bool = True
+        self,
+        target: ChipCallable,
+        digest: bytes,
+        *,
+        register_local: bool = True,
+        registry: str = "REMOTE_CHIP_WORKER",
     ) -> None:
         """Publish a chip identity across mailbox and remote endpoints as one transaction."""
         assert self._worker is not None
@@ -9551,9 +9593,7 @@ class Worker:
                 # PREPARE can take effect before its reply reaches us. ABORT
                 # is idempotent and also covers that attempted target.
                 prepared.append(worker_id)
-                result = self._worker.remote_prepare_register(
-                    worker_id, "REMOTE_CHIP_WORKER", "CHIP_CALLABLE", payload, digest
-                )
+                result = self._worker.remote_prepare_register(worker_id, registry, "CHIP_CALLABLE", payload, digest)
                 if not result.ok:
                     raise RuntimeError(result.error_message)
             if register_local:
@@ -9570,7 +9610,7 @@ class Worker:
             publication_uncertain = False
             for worker_id in prepared:
                 publication_uncertain = True
-                result = self._worker.remote_commit_register(worker_id, "REMOTE_CHIP_WORKER", "CHIP_CALLABLE", digest)
+                result = self._worker.remote_commit_register(worker_id, registry, "CHIP_CALLABLE", digest)
                 if not result.ok:
                     raise RuntimeError(result.error_message)
                 committed.append(worker_id)
@@ -9581,9 +9621,9 @@ class Worker:
                 cleanup = self._remote_abort_prepared(
                     [worker_id for worker_id in prepared if worker_id not in committed],
                     reg,
-                    registry="REMOTE_CHIP_WORKER",
+                    registry=registry,
                 )
-                cleanup.extend(self._remote_unregister_committed(committed, reg, registry="REMOTE_CHIP_WORKER"))
+                cleanup.extend(self._remote_unregister_committed(committed, reg, registry=registry))
                 cleanup.extend(self._cleanup_control_successes(local_results, _CTRL_UNREGISTER, digest))
                 cleanup_confirmed = not cleanup
                 if cleanup:
@@ -9748,7 +9788,7 @@ class Worker:
 
         try:
             if isinstance(target, ChipCallable):
-                self._broadcast_unregister(digest)
+                self._broadcast_unregister(digest, last_handle=remove_target)
             else:
                 errors = self._broadcast_py_control(
                     self._python_worker_types(),
@@ -9867,7 +9907,7 @@ class Worker:
 
         try:
             if isinstance(target, ChipCallable):
-                self._broadcast_unregister(digest)
+                self._broadcast_unregister(digest, last_handle=remove_target)
             else:
                 errors = self._broadcast_py_control(
                     self._python_worker_types(),
@@ -9898,19 +9938,27 @@ class Worker:
         except Exception as exc:  # noqa: BLE001
             return [str(exc)]
 
-    def _broadcast_unregister(self, digest: bytes) -> None:
-        """Broadcast _CTRL_UNREGISTER via C++ to every NEXT_LEVEL child.
+    def _broadcast_unregister(self, digest: bytes, *, last_handle: bool) -> None:
+        """Release a chip registration through each child's registry protocol.
 
         Best-effort: any per-child errors are returned by C++ as a list of
         strings; we warn to stderr and let the caller still pop the registry.
         """
         assert self._worker is not None
-        errors = self._worker.broadcast_unregister_all(digest)
-        remote_chip_ids = self._remote_like_worker_ids() if self.level == 3 else ()
+        if self._l4_mpi_deployment is not None:
+            if not last_handle:
+                return
+            errors = []
+            remote_chip_ids = self._mpi_direct_worker_ids
+            registry = "INNER_L3_WORKER"
+        else:
+            errors = self._worker.broadcast_unregister_all(digest)
+            remote_chip_ids = self._remote_like_worker_ids() if self.level == 3 else ()
+            registry = "REMOTE_CHIP_WORKER"
         if remote_chip_ids:
             for worker_id in sorted(remote_chip_ids):
                 try:
-                    result = self._worker.remote_unregister(worker_id, "REMOTE_CHIP_WORKER", "CHIP_CALLABLE", digest)
+                    result = self._worker.remote_unregister(worker_id, registry, "CHIP_CALLABLE", digest)
                     if not result.ok:
                         errors.append(result.error_message)
                 except Exception as exc:  # noqa: BLE001
@@ -9934,9 +9982,9 @@ class Worker:
         if self._worker is None:
             return
         worker_types = [WorkerType.NEXT_LEVEL, WorkerType.SUB]
-        if self.level == 3 and self._mpi_direct_worker_ids:
-            # MPI L2s receive task-local Host bytes. Only local SubWorkers can cache the owner's mapping.
-            worker_types = [WorkerType.SUB]
+        if self._mpi_direct_worker_ids and (self.level == 3 or not self._next_level_shms):
+            # MPI children receive task-local Host bytes. Only local SubWorkers can cache the owner's mapping.
+            worker_types = [WorkerType.SUB] if self._sub_shms else []
         errors = self._broadcast_py_control(
             worker_types,
             _CTRL_IMPORT_RELEASE,
@@ -9974,6 +10022,8 @@ class Worker:
         child process (so the child's own children are forked in the right
         process tree). Returns this child's stable NEXT_LEVEL worker id.
         """
+        if self._l4_mpi_deployment is not None:
+            raise ValueError("deployment already declares all L4 children")
         if self.level < 4:
             raise RuntimeError("Worker.add_worker() requires level >= 4")
         if self._config.get("device_ids", []):
@@ -10151,7 +10201,7 @@ class Worker:
         if prewarm_config is not None:
             prewarm_config.validate()
         if self._owned_mpi_launch is not None and self._topology_parent is not None:
-            raise ValueError("a self-launched MPI Worker must be a standalone L3")
+            raise ValueError("an automatic MPI job must be started by its root Worker")
         # Claim the startup epoch atomically: NEW -> INITIALIZING under the
         # lifecycle lock so a concurrent init / register / close observes one
         # linear transition and never a half-built Worker. Every level claims the
@@ -15763,13 +15813,18 @@ class Worker:
         return handle
 
     def _create_buffer_locked(self, nbytes: int) -> Buffer:
-        # Local children map the backing by name. Direct MPI L2s receive the
-        # Host tensor bytes at dispatch and return writes in the completion.
+        # Local children map the backing by name. Direct MPI children that stage
+        # Host tensors receive bytes at dispatch and return writes in the completion.
         local_children = self._chip_shms or self._sub_shms or self._next_level_shms
-        if self.level >= 3 and not local_children and not (self.level == 3 and self._mpi_direct_worker_ids):
-            raise _NoBufferConsumerError(
-                "create_buffer requires at least one forked chip, sub, or next-level child (this Worker has none)"
+        if self.level >= 3 and not local_children:
+            mpi_consumers = self._mpi_direct_worker_ids and (
+                self.level == 3 or any(self._mpi_l3_stages_host(worker_id) for worker_id in self._mpi_direct_worker_ids)
             )
+            if not mpi_consumers:
+                raise _NoBufferConsumerError(
+                    "create_buffer requires at least one forked chip, sub, or next-level child "
+                    "or a Direct MPI child that supports Host buffers"
+                )
         if nbytes <= 0:
             raise ValueError("create_buffer: nbytes must be positive")
         identity = self._burn_buffer_identity()

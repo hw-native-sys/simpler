@@ -141,7 +141,9 @@ bindings, and optional inline bytes.
 
 TASK frames carry the raw digest from the submitted parent-facing
 `CallableHandle.hashid`. Parent-side dependency inference has already consumed
-`TaskArgs` tags; tags are Orchestrator input, not the remote L3 wire contract.
+`TaskArgs` tags. For a staged Host argument sent to a nested Direct MPI L3,
+`HOST_INLINE_L3_ARGS` also carries the tag so the receiver can restore it for
+inner orchestration.
 A TASK frame always resolves `callable_hash_digest` in the remote TASK
 dispatcher registry. The dispatcher is not a Worker: it resolves the digest to
 its private orchestration callable slot, materializes the remote arguments, and
@@ -267,8 +269,12 @@ Rules:
   inside `inline_payload_bytes_len`, and `inline_payload_len` must equal
   `nbytes`. Remote handle fields (`owner_worker_id`, `buffer_id`,
   `remote_addr`, `rkey_or_token`, `generation`) are reserved and must be zero.
-  `flags=1` (`HOST_INLINE_WRITEBACK`) requests a Host writeback on successful
-  completion. Direct MPI sets this flag for staged `OUT` and `INOUT` arguments.
+  Bit 0 (`HOST_INLINE_WRITEBACK`) requests a Host writeback on successful
+  completion. Direct MPI sets this bit for writable staged arguments.
+  For staged Host arguments on a nested Direct MPI L3 route, bit 1 indicates
+  that bits 2–3 carry `TensorTransfer` (`NONE` or `H2D`) and bits 4–6 carry
+  `TensorArgType`. The receiving L3 advertises this support in HELLO and
+  restores both values before invoking its orchestration.
 - For non-`HOST_INLINE` descriptors, `inline_payload_len` must be zero.
 - A tensor owned by endpoint 3 cannot be submitted to endpoint 5 unless the
   parent has first created an imported peer handle through `IMPORT_BUFFER`.
