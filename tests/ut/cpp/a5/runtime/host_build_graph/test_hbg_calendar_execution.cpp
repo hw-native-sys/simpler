@@ -1033,8 +1033,8 @@ TEST(PercounterCalendar, FusedFaninsWaitForAllIndependentDeferredProducersInEver
             const auto poll = [&](uint32_t task) {
                 lane.cluster_index = task / PLATFORM_CORES_PER_BLOCKDIM;
                 lane.cluster_lane = task % PLATFORM_CORES_PER_BLOCKDIM;
-                return percounter_calendar_poll_fused_fanin(
-                    lane, address, producers, task, counters[task].calendar_defer_bit, &cursors[task]
+                return percounter_calendar_poll_deferred_counter(
+                    lane, done, producers, task, counters[task].calendar_defer_bit, &cursors[task], nullptr
                 );
             };
             for (uint32_t task = 0; task < producers; ++task)
@@ -1047,7 +1047,9 @@ TEST(PercounterCalendar, FusedFaninsWaitForAllIndependentDeferredProducersInEver
                 EXPECT_EQ(control.async_settled, settled + 1);
                 const auto expected =
                     settled + 1 == producers ? CompletionPollState::READY : CompletionPollState::PENDING;
-                EXPECT_EQ(percounter_calendar_poll_fused_fanin(lane, address, producers, 0, 0, nullptr), expected);
+                EXPECT_EQ(
+                    percounter_calendar_poll_deferred_counter(lane, done, producers, 0, 0, nullptr, nullptr), expected
+                );
             }
             EXPECT_TRUE(percounter_calendar_wait_fanin(lane, waits.data(), 0, 0, 0));
             for (uint32_t task = 0; task < producers; ++task)
