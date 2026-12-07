@@ -87,7 +87,7 @@ inline __aicore__ void percounter_calendar_add(uint64_t address) {
     if (address != 0) percounter_soc_sram_increment(address);
 }
 
-inline __aicore__ bool percounter_calendar_seal(
+inline __attribute__((noinline, cold)) __aicore__ bool percounter_calendar_seal(
     const LaneConfig &cfg, const __gm__ CalendarExecutionExtra *extra, bool sink, __gm__ CalendarTiming *sample,
     uint64_t entry, bool *deferred
 ) {
@@ -121,7 +121,7 @@ inline __aicore__ bool percounter_calendar_seal(
         const CompletionToken token{
             source.addr, source.expected_value, source.engine, source.completion_type, source.backend_cookie
         };
-        if (source._pad != 0 || !percounter_completion_token_valid(token)) {
+        if (source._pad != 0 || !percounter_completion_token_valid(token, cfg.control, cfg.urma_sender_plus_one)) {
             percounter_fail(cfg, SchedulerGraphResult::ASYNC_COMPLETION_INVALID, task);
             return false;
         }
@@ -150,6 +150,7 @@ inline __aicore__ bool percounter_calendar_seal(
     group->completion_add_cmd = percounter_soc_sram_add_address(address);
     group->calendar_sample = reinterpret_cast<uint64_t>(sample);
     group->calendar_shell_add_cmd = sink ? extra->shell_add_cmd : 0;
+    group->urma_sender_plus_one = cfg.urma_sender_plus_one;
     for (uint32_t i = 0; i < count; ++i) {
         const auto &source = cfg.async_entries[i];
         auto &target = group->entries[i];
@@ -206,7 +207,8 @@ inline __aicore__ void percounter_calendar_record_defer_completion(uint64_t addr
     });
 }
 
-inline __aicore__ bool percounter_calendar_service_defer(const LaneConfig &cfg, uint32_t task, uint64_t *cursor) {
+inline __attribute__((noinline, cold)) __aicore__ bool
+percounter_calendar_service_defer(const LaneConfig &cfg, uint32_t task, uint64_t *cursor) {
     const uint64_t ref = *cursor != 0 ? *cursor : percounter_gm_read(cfg.counters[task].calendar_defer_head);
     if (ref == 0) return true;
     if (ref > cfg.async_completion_capacity) {
@@ -239,7 +241,7 @@ inline __aicore__ bool percounter_calendar_service_defer(const LaneConfig &cfg, 
         const CompletionToken token{
             entry.addr, entry.expected_value, entry.engine, entry.completion_type, entry.backend_cookie
         };
-        const CompletionPollResult result = percounter_poll_valid_completion(token);
+        const CompletionPollResult result = percounter_poll_valid_completion(token, cfg.control, group);
         if (result.state == CompletionPollState::FAILED) {
             percounter_fail(cfg, SchedulerGraphResult::ASYNC_COMPLETION_INVALID, task);
             return false;
@@ -284,7 +286,8 @@ inline __aicore__ CompletionPollState percounter_calendar_poll_completion(
     if (observed >= required) return CompletionPollState::READY;
     const bool needs_service = (word & (uint32_t{1} << bit_index)) != 0;
     if (remaining != nullptr) *remaining = needs_service ? 0 : required - observed;
-    if (needs_service && !percounter_calendar_service_defer(cfg, task, cursor)) return CompletionPollState::FAILED;
+    if (__builtin_expect(needs_service, false) && !percounter_calendar_service_defer(cfg, task, cursor))
+        return CompletionPollState::FAILED;
     return CompletionPollState::PENDING;
 }
 
@@ -355,7 +358,8 @@ inline __aicore__ CompletionPollState percounter_calendar_poll_fused_fanin(
     if (observed >= target) return CompletionPollState::READY;
     const bool has_defer = (word & bit) != 0;
     if (remaining != nullptr) *remaining = has_defer ? 0 : target - observed;
-    if (has_defer && !percounter_calendar_service_defer(cfg, task, cursor)) return CompletionPollState::FAILED;
+    if (__builtin_expect(has_defer, false) && !percounter_calendar_service_defer(cfg, task, cursor))
+        return CompletionPollState::FAILED;
     return CompletionPollState::PENDING;
 }
 
@@ -1221,7 +1225,7 @@ inline __aicore__ bool percounter_calendar_execute_range(
                     on_return
                 ))
                 return false;
-            if (async_touched) {
+            if (__builtin_expect(async_touched, false)) {
                 if (!percounter_calendar_seal(cfg, extra, sink, sample, entry, &deferred)) return false;
                 percounter_ssbuf_store_field(touched, uint32_t{0});
             }

@@ -49,10 +49,12 @@ inline __aicore__ uint32_t load_urma_counter(uint64_t addr) {
 inline __aicore__ bool urma_queue_has_room(__gm__ UrmaInfo *info, uint32_t row, uint64_t required) {
     auto *wq = reinterpret_cast<__gm__ UrmaWQCtx *>(info->sqPtr) + row;
     auto *cq = reinterpret_cast<__gm__ UrmaCqCtx *>(info->scqPtr) + row;
-    if (!wq->bufAddr || !wq->headAddr || !wq->tailAddr || !wq->dbAddr || !cq->bufAddr || !cq->tailAddr || !cq->dbAddr ||
-        wq->wqeShiftSize != 6 || cq->cqeShiftSize != 6 || wq->depth == 0 || cq->depth == 0 ||
-        (wq->depth & (wq->depth - 1)) != 0 || (cq->depth & (cq->depth - 1)) != 0 || wq->depth >= (1u << 31) ||
-        cq->depth >= (1u << 31) || required > wq->depth || required > cq->depth) {
+    if (!wq->bufAddr || !wq->headAddr || !wq->dbAddr || wq->wqeShiftSize != 6 ||
+        cq->dbMode != pto::comm::urma::UrmaDbMode::SW_DB ||
+        !comm::async::urma::valid_row(
+            cq->bufAddr, cq->tailAddr, cq->dbAddr, cq->cqeShiftSize, cq->depth, wq->tailAddr, wq->depth
+        ) ||
+        required > wq->depth || required > cq->depth) {
         return false;
     }
     const uint32_t head = load_urma_counter(wq->headAddr);
@@ -153,7 +155,7 @@ submit_segmented_request(Runtime &runtime, UrmaSegmentedRequest<Remote, Local> d
     const uint32_t segments = load_urma_counter(reinterpret_cast<uint64_t>(&desc.remote->segCount));
     auto *info = reinterpret_cast<__gm__ UrmaInfo *>(session.contextGm);
     const uint32_t width = info->jettiesPerCore;
-    if (segments != 1) {
+    if (segments != 1 || width == 0) {
         runtime.set_error(RequestError::INVALID);
         return false;
     }
@@ -173,14 +175,16 @@ submit_segmented_request(Runtime &runtime, UrmaSegmentedRequest<Remote, Local> d
     }
 
     const auto event = post_urma_segment(desc.remote, desc.local, session);
+    bool registered = false;
     if (event.postFailed || event.urmaJettyCount != pto::comm::urma::kUrmaGatherInlineEvent ||
         event.urmaJettyBase != jetty) {
         runtime.set_error(RequestError::INVALID);
-        return false;
+    } else {
+        // The per-jetty CQ field is the begin sequence; the event publishes the end CQ and BB targets.
+        registered =
+            runtime.register_target({session.contextGm, row, event.urmaTargetBbPerJetty[0], event.urmaTargetCqe});
     }
-    // In an inline descriptor event the per-jetty CQ field is the *begin*
-    // sequence. ISA waits on urmaTargetCqe and the end BB sequence.
-    return runtime.register_target({session.contextGm, row, event.urmaTargetBbPerJetty[0], event.urmaTargetCqe});
+    return runtime.finish() && registered;
 }
 #endif
 
@@ -389,6 +393,17 @@ tput(const Dst &dst, const Src &src, __gm__ uint8_t *workspace, uint32_t remote_
     return TensorRequest<Dst, Src>{Operation::TPUT, dst, src, workspace, remote_rank, nullptr};
 }
 
+template <typename Writer>
+inline __aicore__ bool check_writer_capacity(Writer &, uint64_t, long) {
+    return true;
+}
+
+template <typename Writer>
+inline __aicore__ auto check_writer_capacity(Writer &writer, uint64_t required, int)
+    -> decltype(writer.check_completion_capacity(required)) {
+    return writer.check_completion_capacity(required);
+}
+
 // Adapts a completion writer to the URMA runtime callbacks. Capacity is checked
 // against completion_remaining() before reserve, so a full slab is reported as
 // a registration failure rather than a later wait overflow.
@@ -398,6 +413,7 @@ struct WriterRuntime {
     uint32_t slab_remaining{UINT32_MAX};
     CompletionReservation reservation{};
     uint32_t registered{0};
+    int32_t pending_error{SIMPLER_ERROR_NONE};
     bool open{false};
 
     __aicore__ WriterRuntime(Writer &writer_in, uint32_t remaining_in) :
@@ -405,9 +421,9 @@ struct WriterRuntime {
         slab_remaining(remaining_in) {}
 
     __aicore__ bool capacity_available(uint64_t required) const {
-        if (writer.error_code() != SIMPLER_ERROR_NONE) return false;
+        if (writer.error_code() != SIMPLER_ERROR_NONE || pending_error != SIMPLER_ERROR_NONE) return false;
         if (open) return static_cast<uint64_t>(registered) + required <= reservation.capacity;
-        return required <= slab_remaining;
+        return required <= slab_remaining && check_writer_capacity(writer, required, 0);
     }
 
     __aicore__ bool reserve(uint64_t required) {
@@ -431,13 +447,19 @@ struct WriterRuntime {
     __aicore__ void set_error(::simpler::urma::RequestError error) {
         const int32_t code = error == ::simpler::urma::RequestError::INVALID ? SIMPLER_ERROR_ASYNC_COMPLETION_INVALID :
                                                                                SIMPLER_ERROR_ASYNC_REGISTRATION_FAILED;
-        fail(writer, code);
+        // The resident writer must finish the accepted prefix before latching a post error.
+        if (open) {
+            if (pending_error == SIMPLER_ERROR_NONE) pending_error = code;
+        } else {
+            fail(writer, code);
+        }
     }
 
     __aicore__ bool finish() {
         if (!open) return true;
         const bool accepted = ::simpler::comm::async::finish(writer, reservation, registered);
         open = false;
+        if (pending_error != SIMPLER_ERROR_NONE) fail(writer, pending_error);
         return accepted;
     }
 };

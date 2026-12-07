@@ -24,12 +24,15 @@ struct ProfileCompilation<> {
 
 #include "scheduler/async_completion.h"
 #include "scheduler/ssbuf.h"
+#include "../urma_queue_fixture.h"
 
 #include <gtest/gtest.h>
+#include <algorithm>
 #include <array>
 #include <vector>
 
 void exercise_unprofiled_memory_helpers();
+CompletionPollResult poll_unprofiled_urma(const CompletionToken &token, const UrmaRunBinding &domain);
 
 namespace {
 using namespace simpler::percounter;
@@ -82,6 +85,26 @@ TEST(PercounterScalarMemory, SimulatedSynchronizationTokensRetainEveryAccess) {
     percounter_ssbuf_store_release(&token, 11);
     EXPECT_EQ(percounter_ssbuf_load_acquire(&token), 11);
     EXPECT_EQ(observation.phases(), (std::vector{ProfilePhase::SsbufStore, ProfilePhase::SsbufLoad}));
+}
+
+TEST(PercounterScalarMemory, UrmaPollingKeepsTheCallersTracePolicy) {
+    simpler::test::UrmaQueueFixture queues;
+    UrmaRowOwner owners[simpler::test::kRows]{};
+    const UrmaRunBinding domain{queues.addr(),           queues.workspace_size(), reinterpret_cast<uint64_t>(owners), 1,
+                                queues.info.rowsPerPeer, queues.info.rankCount,   queues.info.jettiesPerCore};
+    Observation observation;
+    queues.set_cqe(0, 0, true);
+    CompletionToken token{1, 1, COMPLETION_ENGINE_URMA, COMPLETION_TYPE_URMA_EVENT_HANDLE, queues.addr()};
+    ASSERT_EQ(poll_unprofiled_urma(token, domain).state, CompletionPollState::READY);
+    EXPECT_TRUE(observation.phases().empty());
+
+    queues.set_cqe(0, 1, true);
+    token.addr = token.expected_value = 2;
+    ASSERT_EQ(poll_urma(token, domain, 1).state, CompletionPollState::READY);
+    EXPECT_EQ(owners[0].verified_targets, (uint64_t{2} << 32) | 2);
+    const auto phases = observation.phases();
+    EXPECT_GT(std::count(phases.begin(), phases.end(), ProfilePhase::BypassLoad), 0);
+    EXPECT_GT(std::count(phases.begin(), phases.end(), ProfilePhase::AtomicStoreIssue), 0);
 }
 
 TEST(PercounterScalarMemory, RejectsCompletionTypesTheLaneCannotStore) {

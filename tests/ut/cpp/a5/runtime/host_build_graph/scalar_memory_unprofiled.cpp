@@ -13,6 +13,10 @@
 #include "runtime_types.h"
 #include "scheduler/async_completion.h"
 
+CompletionPollResult poll_unprofiled_urma(const CompletionToken &token, const UrmaRunBinding &domain) {
+    return simpler::percounter::poll_urma(token, domain, 1);
+}
+
 void exercise_unprofiled_memory_helpers() {
     uint32_t counter = 7;
     uint64_t event = 1;

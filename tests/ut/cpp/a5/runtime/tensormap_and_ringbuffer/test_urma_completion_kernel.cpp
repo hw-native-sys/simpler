@@ -9,306 +9,11 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 
-#define __CPU_SIM 1
-#define PTO_URMA_SUPPORTED 1
-
-#include <gtest/gtest.h>
-
-#include <array>
-#include <cstddef>
-#include <cstdint>
-#include <memory>
-#include <vector>
-
-namespace pto::comm {
-enum class DmaEngine : uint8_t;
-enum class AsyncSubmitMode : uint8_t { IMMEDIATE, DEFER, DEFER_AND_SUBMIT };
-namespace urma {
-enum class UrmaCqePolicy : uint8_t { NoCqe, OneCqe, Final };
-enum class UrmaBatchKind : uint8_t { None, Continuous, Gather };
-}  // namespace urma
-struct GatherDestination {
-    uint8_t *addr;
-    uint32_t segCount;
-    uint32_t peer;
-};
-struct GatherSegment {
-    const uint8_t *addr;
-    uint32_t length;
-};
-struct ScatterSegment {
-    uint8_t *addr;
-    uint32_t length;
-};
-struct ScatterSource {
-    const uint8_t *addr;
-    uint32_t segCount;
-    uint32_t peer;
-};
-struct AsyncSession {
-    bool valid{};
-    DmaEngine engine{};
-    uint8_t *contextGm{};
-    uint32_t destRankId{};
-    AsyncSubmitMode submitMode{AsyncSubmitMode::IMMEDIATE};
-    uint32_t batchSize{UINT32_MAX};
-    uint32_t qpIdxBase{};
-    struct Rt {
-        struct {
-            uint32_t nextWqeSeq{};
-            uint32_t batchWqeCount{};
-        } urma;
-    };
-    mutable Rt rt;
-    struct {
-        struct {
-            uint32_t qpCount{};
-            urma::UrmaCqePolicy cqePolicy{};
-        } urma;
-    } cfg;
-};
-}  // namespace pto::comm
-
-using pto::comm::AsyncSession;
-
-namespace urma_test {
-uint32_t total_wait_calls = 0;
-
-struct TestEvent {
-    uint64_t handle{(uint64_t{1} << 32) | 4};
-    pto::comm::DmaEngine engine{static_cast<pto::comm::DmaEngine>(1)};
-    uint32_t urmaTargetCqe{};
-    std::array<uint32_t, 8> urmaTargetBbPerJetty{4, 9};
-    std::array<uint32_t, 8> urmaTargetCqePerJetty{3, 7};
-    uint16_t urmaJettyBase{2};
-    uint16_t urmaJettyCount{2};
-    bool postFailed{};
-    mutable uint32_t wait_calls{};
-
-    bool Wait(const AsyncSession &) const {
-        ++wait_calls;
-        ++total_wait_calls;
-        return false;
-    }
-};
-
-}  // namespace urma_test
-
-using urma_test::TestEvent;
-using urma_test::total_wait_calls;
-
-// Host-only doubles replace the ISA session and posting boundary. Adapter
-// validation, slicing, posting and completion registration remain real.
-namespace pto {
-inline constexpr int64_t DYNAMIC = -1;
-
-template <int64_t... Dims>
-struct Shape {
-    std::array<int64_t, 5> values;
-    Shape(int64_t a, int64_t b, int64_t c, int64_t d, int64_t e) :
-        values{a, b, c, d, e} {}
-};
-
-template <int64_t... Dims>
-using Stride = Shape<Dims...>;
-
-template <typename T>
-struct TestAddress {
-    uint64_t bytes;
-    TestAddress operator+(uint64_t elements) const { return {bytes + elements * sizeof(T)}; }
-};
-
-template <typename T, typename ShapeT, typename StrideT>
-struct GlobalTensor {
-    using RawDType = T;
-    TestAddress<T> address;
-    ShapeT shape;
-    StrideT stride;
-    GlobalTensor(TestAddress<T> ptr, ShapeT shp, StrideT steps) :
-        address(ptr),
-        shape(shp),
-        stride(steps) {}
-    TestAddress<T> data() const { return address; }
-    int64_t GetShape(int dim) const { return shape.values[dim]; }
-    int64_t GetStride(int dim) const { return stride.values[dim]; }
-};
-
-namespace comm {
-using AsyncEvent = TestEvent;
-
-template <DmaEngine Engine>
-bool BuildAsyncSession(uint8_t *workspace, AsyncSession &session);
-template <DmaEngine Engine>
-bool BuildAsyncSession(uint8_t *workspace, uint32_t peer, AsyncSession &session);
-template <DmaEngine Engine, typename Dst, typename Src>
-AsyncEvent TGET_ASYNC(Dst dst, Src src, const AsyncSession &session, uint32_t peer);
-template <DmaEngine Engine, typename Dst, typename Src>
-AsyncEvent TPUT_ASYNC(Dst dst, Src src, const AsyncSession &session, uint32_t peer);
-namespace urma {
-inline uint64_t UrmaPeerMrBaseAddr(uint8_t *, uint32_t) { return 0; }
-namespace detail {
-bool ValidateUrmaSubmissionTransition(const AsyncSession &session, UrmaBatchKind kind, UrmaCqePolicy cqe);
-}  // namespace detail
-}  // namespace urma
-}  // namespace comm
-}  // namespace pto
-
-namespace simpler::urma {
-pto::comm::AsyncEvent post_urma_segment(
-    const pto::comm::ScatterSource *remote, const pto::comm::ScatterSegment *local, pto::comm::AsyncSession &session
-);
-pto::comm::AsyncEvent post_urma_segment(
-    const pto::comm::GatherDestination *remote, const pto::comm::GatherSegment *local, pto::comm::AsyncSession &session
-);
-}  // namespace simpler::urma
-
-#include "urma/urma_request.h"
+#include "../urma_queue_fixture.h"
+#include "../urma_request_fixture.h"
 #include "backend/urma/urma_completion_kernel.h"
 #include "platform_comm/async/io.h"
 #include "scheduler/scheduler_context.h"
-#include <pto/comm/async/urma/urma_types.hpp>
-
-namespace {
-struct SessionBuildResult {
-    uint32_t jetty_base{2};
-    uint32_t jetty_count{2};
-    bool valid{true};
-};
-SessionBuildResult session_build_result;
-
-struct Submission {
-    bool put;
-    uint64_t dst;
-    uint64_t src;
-    std::array<int64_t, 5> shape;
-    std::array<int64_t, 5> stride;
-    uint32_t peer;
-    uint32_t jetty_base;
-    uint32_t jetty_count;
-    const uint8_t *workspace;
-};
-struct PostScript {
-    std::vector<TestEvent> events;
-    std::vector<Submission> submissions;
-    bool post_from_queue{};
-    bool has_pending_stage{};
-    const AsyncSession *descriptor_session{};
-    const uint8_t *descriptor_workspace{};
-    const void *descriptor_dst{};
-    const void *descriptor_src{};
-    UrmaOp descriptor_op{};
-};
-PostScript *active_script = nullptr;
-}  // namespace
-
-namespace pto::comm {
-namespace urma::detail {
-bool ValidateUrmaSubmissionTransition(const AsyncSession &, UrmaBatchKind kind, UrmaCqePolicy cqe) {
-    EXPECT_EQ(kind, UrmaBatchKind::Continuous);
-    EXPECT_EQ(cqe, UrmaCqePolicy::OneCqe);
-    return !active_script->has_pending_stage;
-}
-}  // namespace urma::detail
-
-template <DmaEngine Engine>
-bool BuildAsyncSession(uint8_t *workspace, AsyncSession &session) {
-    static_assert(Engine == DmaEngine::URMA);
-    session = {};
-    session.engine = Engine;
-    session.contextGm = workspace;
-    session.qpIdxBase = session_build_result.jetty_base;
-    session.cfg.urma.qpCount = session_build_result.jetty_count;
-    session.cfg.urma.cqePolicy = urma::UrmaCqePolicy::OneCqe;
-    session.valid = session_build_result.valid;
-    return session.valid;
-}
-
-template <DmaEngine Engine>
-bool BuildAsyncSession(uint8_t *workspace, uint32_t peer, AsyncSession &session) {
-    if (!BuildAsyncSession<Engine>(workspace, session)) return false;
-    session.destRankId = peer;
-    return true;
-}
-
-template <typename Dst, typename Src>
-AsyncEvent post_for_test(bool put, Dst dst, Src src, const AsyncSession &session, uint32_t peer) {
-    auto &script = *active_script;
-    script.submissions.push_back(
-        {put, dst.data().bytes, src.data().bytes, dst.shape.values, dst.stride.values, peer, session.qpIdxBase,
-         session.cfg.urma.qpCount, session.contextGm}
-    );
-    EXPECT_EQ(src.shape.values, dst.shape.values);
-    EXPECT_EQ(src.stride.values, dst.stride.values);
-    if (script.post_from_queue) {
-        auto *info = reinterpret_cast<urma::UrmaInfo *>(session.contextGm);
-        auto *queues = reinterpret_cast<urma::UrmaWQCtx *>(info->sqPtr);
-        TestEvent event{};
-        event.urmaJettyBase = session.qpIdxBase;
-        event.urmaJettyCount = session.cfg.urma.qpCount;
-        const uint64_t bytes = static_cast<uint64_t>(src.shape.values[4]) * sizeof(typename Src::RawDType);
-        EXPECT_GT(bytes, 0u);
-        EXPECT_LE(bytes, urma::kUrmaMaxWqeTransferBytes);
-        // Each scripted post advances the first queue in the supplied group by one WQE.
-        for (uint32_t j = 0; j < event.urmaJettyCount; ++j) {
-            uint32_t row = 0;
-            EXPECT_TRUE(simpler::urma::queue_row_for(session.contextGm, peer, session.qpIdxBase + j, row));
-            auto &queue = queues[row];
-            auto *head = reinterpret_cast<uint32_t *>(queue.headAddr);
-            if (j == 0) {
-                ++*head;
-                ++queue.submittedWqeCount;
-                *reinterpret_cast<uint32_t *>(queue.dbAddr) = *head;
-            }
-            event.urmaTargetBbPerJetty[j] = *head;
-            event.urmaTargetCqePerJetty[j] = queue.submittedWqeCount;
-        }
-        ++session.rt.urma.nextWqeSeq;
-        event.handle = (static_cast<uint64_t>(peer) << 32) | event.urmaTargetBbPerJetty[0];
-        return event;
-    }
-    const auto index = script.submissions.size() - 1;
-    EXPECT_LT(index, script.events.size());
-    const auto &outcome = script.events.at(index);
-    if (!outcome.postFailed) ++session.rt.urma.nextWqeSeq;
-    return outcome;
-}
-template <DmaEngine Engine, typename Dst, typename Src>
-AsyncEvent TGET_ASYNC(Dst dst, Src src, const AsyncSession &session, uint32_t peer) {
-    static_assert(Engine == DmaEngine::URMA);
-    return post_for_test(false, dst, src, session, peer);
-}
-template <DmaEngine Engine, typename Dst, typename Src>
-AsyncEvent TPUT_ASYNC(Dst dst, Src src, const AsyncSession &session, uint32_t peer) {
-    static_assert(Engine == DmaEngine::URMA);
-    return post_for_test(true, dst, src, session, peer);
-}
-}  // namespace pto::comm
-
-namespace simpler::urma {
-TestEvent capture_descriptor_post(UrmaOp op, const void *dst, const void *src, AsyncSession &session) {
-    auto &script = *active_script;
-    script.descriptor_session = &session;
-    script.descriptor_workspace = session.contextGm;
-    script.descriptor_dst = dst;
-    script.descriptor_src = src;
-    script.descriptor_op = op;
-    const TestEvent &result = script.events.at(0);
-    if (!result.postFailed) ++session.rt.urma.nextWqeSeq;
-    return result;
-}
-
-TestEvent post_urma_segment(
-    const pto::comm::ScatterSource *remote, const pto::comm::ScatterSegment *local, AsyncSession &session
-) {
-    return capture_descriptor_post(UrmaOp::TGET, local, remote, session);
-}
-
-TestEvent post_urma_segment(
-    const pto::comm::GatherDestination *remote, const pto::comm::GatherSegment *local, AsyncSession &session
-) {
-    return capture_descriptor_post(UrmaOp::TPUT, remote, local, session);
-}
-}  // namespace simpler::urma
 
 class SchedulerRetirementTestPeer {
 public:
@@ -332,17 +37,7 @@ namespace {
 using pto::comm::BuildAsyncSession;
 using pto::comm::DmaEngine;
 
-struct RegistrationFixture {
-    alignas(CHIP_ALIGN_SIZE) pto::comm::urma::UrmaInfo info{};
-    std::array<pto::comm::urma::UrmaWQCtx, 8> sq{};
-    std::array<pto::comm::urma::UrmaCqCtx, 8> cq{};
-    std::array<uint32_t, 8> sq_head{};
-    std::array<uint32_t, 8> sq_tail{};
-    std::array<uint32_t, 8> sq_doorbell{};
-    std::array<uint32_t, 8> cq_tail{};
-    std::array<uint32_t, 8> cq_doorbell{};
-    std::array<std::array<uint8_t, 16 * 64>, 8> sq_storage{};
-    alignas(64) std::array<std::array<uint8_t, 16 * 64>, 8> cq_storage{};
+struct RegistrationFixture : simpler::test::UrmaQueueFixtureStorage<16> {
     DeferredCompletionSlab slab{};
     AsyncCtx ctx{AsyncCtx::make(TaskId::make(0, 7), &slab)};
     AsyncSession session{};
@@ -350,33 +45,13 @@ struct RegistrationFixture {
 
     RegistrationFixture() {
         session_build_result = {};
-        info.rowsPerPeer = 4;
-        info.rankCount = 2;
-        info.layout = pto::comm::urma::UrmaLayout::PER_PEER;
-        info.jettyCount = 8;
-        info.jettiesPerCore = 2;
         info.gatherRuntimeBase = 0x100000;
         info.gatherRuntimeStride = 1024;
-        info.sqPtr = reinterpret_cast<uint64_t>(sq.data());
-        info.scqPtr = reinterpret_cast<uint64_t>(cq.data());
-        for (uint32_t row = 0; row < sq.size(); ++row) {
-            sq[row].bufAddr = reinterpret_cast<uint64_t>(sq_storage[row].data());
-            sq[row].wqeShiftSize = 6;
-            sq[row].depth = 16;
-            sq[row].headAddr = reinterpret_cast<uint64_t>(&sq_head[row]);
-            sq[row].tailAddr = reinterpret_cast<uint64_t>(&sq_tail[row]);
-            sq[row].dbAddr = reinterpret_cast<uint64_t>(&sq_doorbell[row]);
-            cq[row].bufAddr = reinterpret_cast<uint64_t>(cq_storage[row].data());
-            cq[row].cqeShiftSize = 6;
-            cq[row].depth = 16;
-            cq[row].tailAddr = reinterpret_cast<uint64_t>(&cq_tail[row]);
-            cq[row].dbAddr = reinterpret_cast<uint64_t>(&cq_doorbell[row]);
-        }
         EXPECT_TRUE(BuildAsyncSession<DmaEngine::URMA>(workspace(), 1, session));
     }
 
     uint8_t *workspace() { return reinterpret_cast<uint8_t *>(&info); }
-    CommWorkspace managed_workspace() { return {reinterpret_cast<uint64_t>(workspace()), sizeof(info)}; }
+    CommWorkspace managed_workspace() { return {reinterpret_cast<uint64_t>(workspace()), workspace_size()}; }
 
     template <typename Fn>
     decltype(auto) with_runtime(Fn &&fn) {
@@ -812,10 +487,7 @@ protected:
     }
 
     void set_cqe(uint32_t sequence, bool ready, uint32_t status = 0) {
-        const uint32_t lap = (sequence / 16) & 1u;
-        const uint32_t owner = ready ? lap ^ 1u : lap;
-        auto *dw0 = reinterpret_cast<uint32_t *>(cq_storage[first_row()].data() + (sequence % 16) * 64);
-        *dw0 = (owner << 2) | (status << 24);
+        UrmaQueueFixtureStorage::set_cqe(first_row(), sequence, ready, status);
     }
 
     CompletionPollResult poll(const volatile DeferredCompletionEntry &entry) {
@@ -1201,12 +873,6 @@ TEST_P(A5UrmaChunkedSubmission, BothQueueTargetsSurviveCounterWrap) {
         ));
     }
     ASSERT_EQ(error, SIMPLER_ERROR_NONE);
-    auto set_cqe = [&](uint32_t row, uint32_t sequence, bool ready) {
-        const uint32_t phase = (sequence / 16) & 1u;
-        const uint32_t owner = ready ? phase ^ 1u : phase;
-        auto *dw0 = reinterpret_cast<uint32_t *>(cq_storage[row].data() + (sequence % 16) * 64);
-        *dw0 = owner << 2;
-    };
     for (uint32_t row : {6u, 7u}) {
         set_cqe(row, UINT32_MAX - 1, false);
         set_cqe(row, UINT32_MAX, false);
@@ -1470,7 +1136,7 @@ TEST_P(A5UrmaDescriptorSubmission, PostsWithCallerSessionAndRegistersEndProgress
         return simpler::comm::async::urma::poll(token, io);
     };
     EXPECT_EQ(poll().state, CompletionPollState::PENDING);
-    *reinterpret_cast<uint32_t *>(cq_storage[7].data() + 10 * 64) = 1u << 2;
+    set_cqe(7, 10, true, 0, 0, 11);
     EXPECT_EQ(poll().state, CompletionPollState::READY);
     EXPECT_EQ(cq_tail[7], 11u);
     EXPECT_EQ(sq_tail[7], 12u);
@@ -1724,6 +1390,14 @@ TEST_P(A5UrmaDescriptorSubmission, FullCompletionSlabRejectsBeforePosting) {
 
 TEST_P(A5UrmaDescriptorSubmission, RejectsMultipleDescriptorsBeforePosting) {
     EXPECT_FALSE(submit(2, 1));
+    EXPECT_EQ(script.descriptor_session, nullptr);
+    EXPECT_EQ(slab.count, 0u);
+    EXPECT_EQ(slab.error_code, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
+}
+
+TEST_P(A5UrmaDescriptorSubmission, RejectsZeroWorkspaceQueueWidthBeforeSelectingAQueue) {
+    info.jettiesPerCore = 0;
+    EXPECT_FALSE(submit());
     EXPECT_EQ(script.descriptor_session, nullptr);
     EXPECT_EQ(slab.count, 0u);
     EXPECT_EQ(slab.error_code, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
