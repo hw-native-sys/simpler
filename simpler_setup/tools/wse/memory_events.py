@@ -43,7 +43,7 @@ def _span(row):
     return start, start + _integer(row, "bytes", minimum=1)
 
 
-def _swimlane_slices(swimlane):
+def _swimlane_slices(swimlane, kernel_scopes=()):
     metadata = swimlane["metadata"]
     if (metadata.get("platform"), metadata.get("runtime")) != ("wsesim", "host_build_graph"):
         raise ValueError("expected a wsesim host_build_graph swimlane")
@@ -52,6 +52,26 @@ def _swimlane_slices(swimlane):
     origin = _integer(metadata, "timeline_origin_ns")
     indexed = defaultdict(list)
     slices = []
+    if metadata["chip_swimlane_level"] == 0:
+        tids = {
+            e["args"]["name"]: e["tid"] for e in swimlane["traceEvents"] if e["name"] == "thread_name" and e["pid"] == 1
+        }
+        for scope in kernel_scopes:
+            task, block, core, pe = (scope[k] for k in ("task_id", "block_idx", "core_id", "pe_id"))
+            indexed[task, block, core, pe].append(len(slices))
+            slices.append(
+                {
+                    "label": f"T{task}",
+                    "task": task,
+                    "core": core,
+                    "pe": pe,
+                    "pid": 1,
+                    "tid": tids[f"Core {core} / PE {pe}"],
+                    "start": scope["begin_ns"] - origin,
+                    "end": scope["end_ns"] - origin,
+                }
+            )
+        return origin, indexed, slices
     for event_index, event in enumerate(swimlane["traceEvents"]):
         if event.get("ph") != "X" or event.get("cat") != "wse.kernel":
             continue
@@ -67,6 +87,8 @@ def _swimlane_slices(swimlane):
                 "start": round(event["ts"] * 1000),
                 "end": round((event["ts"] + event["dur"]) * 1000),
                 "event_index": event_index,
+                "pid": event["pid"],
+                "tid": event["tid"],
             }
         )
     return origin, indexed, slices
@@ -253,7 +275,7 @@ def _set_operand_detail(row, operation, detail, spans, end):
 def _dma_intervals(events, mode):
     begins, completions = {}, {}
     for index, event in enumerate(events):
-        if event.get("cat") != "wse.dma":
+        if event.get("cat") not in ("wse.dma", "wse.memory.dma"):
             continue
         args = event["args"]
         if mode == "remote" and "src_core" not in args:
@@ -267,6 +289,8 @@ def _dma_intervals(events, mode):
             if key in completions:
                 raise ValueError("duplicate DMA engine completion")
             completions[key] = index
+            if event["cat"] == "wse.memory.dma":
+                begins[key] = None
     if begins.keys() != completions.keys():
         raise ValueError("unmatched DMA engine interval")
     return {key: (begins[key], index) for key, index in completions.items()}
@@ -287,7 +311,7 @@ def _join_dma_completion(row, access, dma_ends, swimlane):
         access["src_core"] = _integer(args, "src_core")
         source = f"core-{access['src_core']}"
     if (
-        begin_ns > access["stamp"]
+        (begin_ns is not None and begin_ns > access["stamp"])
         or round(event["ts"] * 1000) != access["stamp"]
         or args["pe_id"] != pe
         or access["window"] != (source if side == "src" else f"core-{core}")
@@ -301,7 +325,9 @@ def _join_dma_completion(row, access, dma_ends, swimlane):
         )
     ):
         raise ValueError("DMA memory record differs from its measured engine completion")
-    access.update(core=core, pe=pe, dma_event_index=event_index, dma_begin_ns=begin_ns)
+    access.update(core=core, pe=pe, dma_event_index=event_index)
+    if begin_ns is not None:
+        access["dma_begin_ns"] = begin_ns
 
 
 def _verify_dma_coverage(accesses, completions, mode):
@@ -349,13 +375,14 @@ def _capture_settings(capture):
     if not (
         capture.get("clock") == "CLOCK_MONOTONIC"
         and _integer(capture, "version") == 2
-        and detail in ("semantic", "operands", "tile_only")
+        and (detail in ("semantic", "operands", "tile_only") if capture.get("memory_capture", True) else detail is None)
     ):
         raise ValueError("expected a version 2 CLOCK_MONOTONIC WSE capture with Tile coverage")
     if capture.get("complete") is not True:
         raise ValueError("incomplete capture: measured traffic totals are unavailable")
     mode = capture.get("mode", "all")
-    if mode not in ("remote", "all"):
+    allowed_modes = ("remote", "all") if capture.get("memory_capture", True) else (None,)
+    if mode not in allowed_modes:
         raise ValueError("unknown WSE memory capture mode")
     return detail, mode
 
@@ -373,20 +400,22 @@ def correlate_accesses(capture, swimlane, annotations=None):  # noqa: PLR0912
     issues = []
     home_domain = capture.get("gm_domain_id") if "global" not in windows else None
     groups, regions = _regions(annotations, windows, issues, home_domain)
-    origin, indexed, slices = _swimlane_slices(swimlane)
+    origin, indexed, slices = _swimlane_slices(swimlane, capture["kernel_scopes"])
     tasks = event_tasks(capture)
     scopes, required_scopes = _scope_coverage(capture, origin, indexed, slices, issues)
-    # A local L3 dispatch can execute only tasks outside the process-wide selection.
     outside_selection = bool(tasks and not required_scopes)
     complete = (bool(scopes) or outside_selection) and required_scopes == len(scopes) == len(capture["kernel_scopes"])
-    if not required_scopes and not capture["kernel_scopes"] and not outside_selection:
+    if not required_scopes and not capture["kernel_scopes"] and swimlane["metadata"]["chip_swimlane_level"] == 0:
+        # An idle Device can report a complete stream of Host copies and no PE invocation.
+        complete = not capture.get("sync_accesses") and all(r["actor"] == "host" for r in capture["accesses"])
+    if not complete and not required_scopes and not capture["kernel_scopes"] and not outside_selection:
         issues.append(
             _diagnostic("error", "No PE execution interval establishes coverage. Remote traffic totals are unknown.")
         )
-    counts = {"host": 0, "pe": 0}
-    dma_ends = _dma_intervals(swimlane["traceEvents"], mode)
-    if dma_ends or "dma" in (capture.get("record_counts") or {}):
-        counts["dma"] = 0
+    dma_ends = _dma_intervals(swimlane["traceEvents"], mode) if mode else {}
+    counts = dict.fromkeys(
+        ("pe", "host", "dma") if dma_ends or "dma" in (capture.get("record_counts") or {}) else ("pe", "host"), 0
+    )
     accesses = []
     totals = {"read": 0, "write": 0}
     traffic = defaultdict(lambda: defaultdict(lambda: {"read": 0, "write": 0}))
@@ -482,11 +511,11 @@ def correlate_accesses(capture, swimlane, annotations=None):  # noqa: PLR0912
     _verify_dma_coverage(accesses, dma_ends, mode)
     empty_calls, calls_complete = _empty_calls(capture, origin, indexed, scopes, issues)
     complete = complete and calls_complete
-    if capture["remote_bytes"] != (None if detail == "tile_only" else totals):
+    if capture["remote_bytes"] != (totals if mode and detail != "tile_only" else None):
         complete = False
         issues.append(_diagnostic("error", "Remote traffic does not match the capture summary."))
     footer = capture.get("record_counts")
-    if footer is None or any(counts[k] != _integer(footer, k) for k in counts):
+    if mode and (footer is None or any(counts[k] != _integer(footer, k) for k in counts)):
         complete = False
         issues.append(
             _diagnostic(
@@ -502,7 +531,7 @@ def correlate_accesses(capture, swimlane, annotations=None):  # noqa: PLR0912
         if not tasks and not capture.get("dispatch_only") and f"expected_remote_{op}_bytes" in annotations
     }
     for op, count in expected.items():
-        if complete and detail != "tile_only" and count != totals[op]:
+        if mode and complete and detail != "tile_only" and count != totals[op]:
             issues.append(
                 _diagnostic(
                     "warning", f"Remote {op} traffic measured {totals[op]} B. The source expectation is {count} B."
@@ -530,7 +559,7 @@ def correlate_accesses(capture, swimlane, annotations=None):  # noqa: PLR0912
         "tile_detail": detail,
         "scope_count": len(scopes),
         "measured_by_instruction": dict(traffic)
-        if complete and not outside_selection and detail != "tile_only"
+        if mode and complete and not outside_selection and detail != "tile_only"
         else None,
         "empty_pto_calls": empty_calls,
         "complete": complete,
@@ -544,7 +573,7 @@ def correlate_accesses(capture, swimlane, annotations=None):  # noqa: PLR0912
         "slices": slices,
         "issues": issues,
         "observed": totals,
-        "actual": totals if complete and not outside_selection and detail != "tile_only" else None,
+        "actual": totals if mode and complete and not outside_selection and detail != "tile_only" else None,
         "expected": expected,
     }
 
@@ -630,7 +659,7 @@ def _append_access_slices(events, selected, joined, host, shift):
         if names:
             args["objects"] = ", ".join(names)
         if row["actor"] == "pe":
-            kernel = events[joined["slices"][row["slice"]]["event_index"]]
+            kernel = joined["slices"][row["slice"]]
             pid, tid = kernel["pid"], kernel["tid"]
             if "device_id" in row:
                 args["device_id"] = row["device_id"]
@@ -665,7 +694,7 @@ def _append_access_slices(events, selected, joined, host, shift):
 
 def _append_empty_calls(events, joined, shift):
     for call in joined["empty_pto_calls"]:
-        kernel = events[joined["slices"][call["slice"]]["event_index"]]
+        kernel = joined["slices"][call["slice"]]
         args = {
             "instruction": call["instruction"],
             "pto_call": call["pto_call"],
@@ -702,7 +731,9 @@ def append_memory_events(trace, capture, selection, annotations=None):
 
     events = trace["traceEvents"]
     metadata = trace["metadata"]
-    selected = [row for row in joined["accesses"] if selection == "all" or row["path"] == "remote"]
+    selected = [
+        row for row in joined["accesses"] if selection == "all" or (selection == "remote" and row["path"] == "remote")
+    ]
     # An upload can predate the first kernel. Shift all tracks to keep its timestamp representable in Perfetto.
     earliest = min((row["stamp"] for row in selected), default=0)
     shift = max(0, -earliest)
@@ -720,7 +751,17 @@ def append_memory_events(trace, capture, selection, annotations=None):
     if selection == "all":
         _append_empty_calls(events, joined, shift)
     append_kernel_sync(trace, joined)
-    metadata["wse_memory"] = {"captured": captured, "displayed": selection, "remote_bytes": joined["actual"]}
+    metadata["wse_memory"] = {
+        "memory_capture": capture.get("memory_capture", True),
+        "captured": captured,
+        "displayed": selection,
+        "remote_bytes": joined["actual"],
+    }
+    metadata["wse_sync"] = {
+        "sync_capture": joined["sync_capture"],
+        "record_count": len(joined["sync_accesses"]) if joined["sync_capture"] else None,
+        "protocols": joined["sync_protocols"],
+    }
     metadata["wse_memory"].update(
         capture_id=joined["capture_id"], sync_capture=joined["sync_capture"], tile_detail=joined["tile_detail"]
     )
@@ -752,7 +793,7 @@ def _dispatch_capture(capture, trace, device_id):
         for w in stream["windows"]
     ]
     accesses = []
-    counts = stream["record_counts"].copy()
+    counts = None if stream["record_counts"] is None else stream["record_counts"].copy()
     remote = None if stream["remote_bytes"] is None else stream["remote_bytes"].copy()
     for index, row in enumerate(stream["accesses"]):
         # Host copies have no dispatch identity. Keep them in the process-wide report.
@@ -766,6 +807,8 @@ def _dispatch_capture(capture, trace, device_id):
             accesses.append(entry)
         else:
             # Subtract other submissions from the independently verified process totals.
+            if counts is None:
+                raise ValueError("disabled memory stream contains access records")
             counts[row["actor"]] -= 1
             if row["locality"] == "remote" and remote is not None:
                 remote[row["op"]] -= row.get("measured_bytes", row["bytes"])
@@ -800,14 +843,26 @@ def add_recorded_memory(trace, directory, selection, output):
     for path in (memory, annotations, receipt, root / SUMMARY, *root.glob("memory_access_records.jsonl*")):
         if path.exists() and (output.resolve() == path.resolve() or (output.exists() and output.samefile(path))):
             raise ValueError(f"swimlane output would overwrite {path.name}")
-    if selection == "none":
-        if receipt.is_file():
-            run = json.loads(receipt.read_text())
-            if run.get("capture_id") != trace["metadata"].get("memory_capture_id"):
-                raise ValueError("receipt and swimlane belong to different workload launches")
-            if type(run.get("sync_capture")) is bool:
-                trace["metadata"]["wse_memory"] = {**run, "displayed": "none"}
+    run = json.loads(receipt.read_bytes()) if receipt.is_file() else {}
+    if run and run.get("capture_id") != trace["metadata"].get("memory_capture_id"):
+        raise ValueError("receipt and swimlane belong to different workload launches")
+    if selection == "none" and (
+        not run.get("sync_capture") or (not memory.exists() and not (root / SUMMARY).is_file())
+    ):
+        if run:
+            trace["metadata"]["wse_memory"] = {**run, "displayed": "none"}
         return
+    if not memory.exists() and (root / SUMMARY).is_file() and root == directory:
+        from . import whole_run  # noqa: PLC0415
+
+        if whole_run.is_large_capture(root):
+            summary = whole_run.ensure_summary(root)
+            if selection == "all" and summary.get("mode") == "remote":
+                raise ValueError("all-access rendering requires an all-access capture")
+            whole_run.add_to_trace(
+                trace, summary, memory=selection or summary["mode"] or False, sync=summary["sync_capture"]
+            )
+            return
     if not memory.exists() and any(root.glob("memory_access_records.jsonl*")):
         raise ValueError("raw memory records exist: run wse_memory_capture on the directory to verify and resolve them")
     if not memory.exists() and selection is None:
@@ -819,4 +874,4 @@ def add_recorded_memory(trace, directory, selection, output):
         device_id = _integer(json.loads(layout.read_text()), "device_id")
         capture = _dispatch_capture(capture, trace, device_id)
     labels = json.loads(annotations.read_text(encoding="utf-8")) if annotations.is_file() else None
-    append_memory_events(trace, capture, selection or capture.get("mode", "all"), labels)
+    append_memory_events(trace, capture, selection or capture.get("mode") or "none", labels)

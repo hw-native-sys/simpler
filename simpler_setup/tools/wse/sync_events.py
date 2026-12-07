@@ -211,7 +211,9 @@ def kernel_sync_evidence(
         begin, end = r["monotonic_ns"] - origin, r["end_ns"] - origin
         if len([i for i in indexed[key] if i in scopes and scopes[i][0] <= begin <= end <= scopes[i][1]]) != 1:
             raise ValueError(f"synchronization access outside a unique measured PE invocation: {key}")
-    notifications = [event for event in dma_completions if "notify_offset" in event["args"]]
+    completions = list(dma_completions)
+    notifications = [event for event in completions if "notify_offset" in event["args"]]
+    has_unobserved_notifications = any(event.get("cat") == "wse.memory.dma" for event in completions)
     results = []
     declarations = annotations.get("sync_protocols", [])
     if not isinstance(declarations, list):
@@ -221,6 +223,8 @@ def kernel_sync_evidence(
             raise ValueError("expected an application synchronization protocol")
         if not complete:
             status, detail, edge = "warning", "The data or PE interval capture is incomplete.", None
+        elif has_unobserved_notifications:
+            status, detail, edge = "warning", "DMA notification targets were not recorded.", None
         elif "sync_accesses" in capture:
             status, detail, edge = _protocol_check(spec, capture, records, accesses, origin, window_key, notifications)
         else:
@@ -270,10 +274,11 @@ def _dma_notifications(events, records, origin):
 def append_kernel_sync(trace, joined):
     records, checks = joined["sync_accesses"], joined["sync_protocols"]
     level = trace["metadata"]["chip_swimlane_level"]
-    if not records or level < 2:
+    if not records:
         return
     events, origin = trace["traceEvents"], trace["metadata"]["timeline_origin_ns"]
-    tracks = {lv: _track_map(events, lv) for lv in range(2, min(level, 3) + 1)}
+    primary = 2 if level >= 2 else 1
+    tracks = {lv: _track_map(events, lv) for lv in range(primary, max(primary, min(level, 3)) + 1)}
     edges = defaultdict(list)
     flow_id = max((e["id"] for e in events if isinstance(e.get("id"), int)), default=0)
     for check in checks:
@@ -284,14 +289,26 @@ def append_kernel_sync(trace, joined):
             edges[src].append({**flow, "ph": "s"})
             edges[dst].append({**flow, "ph": "f", "bp": "e"})
     dma_notifications = _dma_notifications(events, records, origin)
-    last = {}
+    last, displayed = {}, {}
     for index, r in enumerate(records):
         core, pe = _identity(r)
-        signature = (r["task_id"], r["block_idx"], r["pc"], r["offset"], r["bytes"], r.get("observed"))
+        signature = (
+            r["task_id"],
+            r["block_idx"],
+            r["pc"],
+            r["op"],
+            r["order"],
+            r["offset"],
+            r["bytes"],
+            r.get("observed"),
+        )
         repeat = r["op"] == "read" and last.get((core, pe)) == signature
         last[core, pe] = signature
         for lv, tids in tracks.items():
-            if lv == 2 and repeat and index not in edges:
+            if lv == primary and repeat and index not in edges and index not in dma_notifications:
+                previous = displayed[core, pe]
+                previous["observations"] = previous.get("observations", 1) + 1
+                previous["last_observation_end_monotonic_ns"] = str(r["end_ns"])
                 continue
             args = {
                 k: str(v) if isinstance(v, int) and abs(v) >= 2**53 else v
@@ -309,7 +326,8 @@ def append_kernel_sync(trace, joined):
                     "args": args,
                 }
             )
-            if lv == 2:
+            if lv == primary:
+                displayed[core, pe] = args
                 if (source := dma_notifications.get(index)) is not None:
                     flow_id += 1
                     flow = {"id": flow_id, "cat": "flow", "name": "DMA notification observed"}

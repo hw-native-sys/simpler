@@ -3658,6 +3658,7 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
     base_comm_handle = 0
     ccu_terminal_requested = False
     diagnostic_capture_index = 0
+    external_capture = chip_platform == "wsesim" and bool(os.environ.get("SIMPLER_WSE_CAPTURE_DIR"))
     ccu_bindings = {}
     ccu_binding_acquisitions = {}
     ccu_callables = {}
@@ -3674,11 +3675,12 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
             task_buf,
             chip_rank=chip_rank,
             capture_index=capture_index,
+            external_capture=external_capture,
         )
         # Same gate as the rankN/dN redirect in _read_config_from_mailbox: a loop
         # with no Rank identity writes at the case root, and a sidecar naming a
         # Rank it does not have would be a lie.
-        if chip_rank is None or not (_config_diagnostics_any(cfg) and cfg.output_prefix):
+        if chip_rank is None or not (cfg.output_prefix and (_config_diagnostics_any(cfg) or external_capture)):
             return cfg, _DispatchProvenance()
         _write_dispatch_identity_sidecar(
             cfg.output_prefix,
@@ -4946,6 +4948,7 @@ def _read_config_from_mailbox(
     chip_rank: int | None = None,
     capture_index: int | None = None,
     level_worker: Worker | None = None,
+    external_capture: bool = False,
 ) -> CallConfig:
     """Reconstruct a CallConfig from the unified mailbox layout."""
     (
@@ -4977,7 +4980,12 @@ def _read_config_from_mailbox(
     # land in the namespace it owns rather than in its parent's.
     if level_worker is not None:
         cfg.output_prefix = _level_capture_prefix(cfg.output_prefix, level_worker)
-    if cfg.output_prefix and chip_rank is not None and capture_index is not None and _config_diagnostics_any(cfg):
+    if (
+        cfg.output_prefix
+        and chip_rank is not None
+        and capture_index is not None
+        and (_config_diagnostics_any(cfg) or external_capture)
+    ):
         # Every diagnostic below output_prefix uses a fixed filename, so N
         # ChipWorker children sharing one prefix overwrite each other's
         # artifacts. rankN/dN is the storage convention that separates them, and

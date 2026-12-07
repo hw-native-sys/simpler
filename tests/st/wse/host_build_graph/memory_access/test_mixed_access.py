@@ -25,7 +25,7 @@ KERNELS = Path(__file__).resolve().parent / "kernels"
 INDICES = [1, 6, 1, 3, 7, 0, 3, 1]
 
 
-def run_case(output, platform="wsesim", device_id=0):
+def run_case(output, platform="wsesim", device_id=0, *, chip_level=1):
     output.mkdir(parents=True, exist_ok=True)
     signature = [D.IN, D.INOUT, D.OUT, D.IN]
     callable_ = build_callable(platform, KERNELS, "mixed_orch.cpp", signature, [("mixed.cpp", signature)])
@@ -48,7 +48,7 @@ def run_case(output, platform="wsesim", device_id=0):
             args.add_tensor(window.tensor(shapes=(elements,), dtype=dtype), role)
         args.add_scalar(global_output.base)
         config = CallConfig()
-        config.enable_chip_swimlane = 1
+        config.enable_chip_swimlane = chip_level
         config.output_prefix = str(output)
         worker.run(worker.register(callable_), args, config)
         for window, expected in [
@@ -63,8 +63,10 @@ def run_case(output, platform="wsesim", device_id=0):
         worker.close()
 
 
-def test_mixed_access(tmp_path, st_platform, st_device_ids):
-    run_case(tmp_path, st_platform, st_device_ids[0])
+def test_mixed_access(tmp_path, st_platform, st_device_ids, request):
+    run_case(
+        tmp_path, st_platform, st_device_ids[0], chip_level=request.config.getoption("--enable-chip-swimlane") or 0
+    )
 
 
 def verify_capture(output):

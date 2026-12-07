@@ -22,7 +22,7 @@ from tests.st.wse.host_build_graph.scene_helpers import build_callable
 pytestmark = [pytest.mark.platforms(["wsesim"]), pytest.mark.runtime("host_build_graph"), pytest.mark.device_count(1)]
 
 
-def run_case(output, *, remote=False, early=False, repeat=False, platform="wsesim", device=0):
+def run_case(output, *, remote=False, early=False, repeat=False, platform="wsesim", device=0, chip_level=3):
     output.mkdir(parents=True, exist_ok=True)
     consumer = 6 if remote else 2
     kernel = build_callable(
@@ -45,7 +45,7 @@ def run_case(output, *, remote=False, early=False, repeat=False, platform="wsesi
         args.add_scalar(int(early))
         args.add_scalar(int(repeat))
         config = CallConfig()
-        config.enable_chip_swimlane = 3
+        config.enable_chip_swimlane = chip_level
         config.output_prefix = str(output)
         worker.run(worker.register(kernel), args, config)
         actual = array("I", [100])
@@ -73,8 +73,15 @@ def run_case(output, *, remote=False, early=False, repeat=False, platform="wsesi
 
 
 @pytest.mark.parametrize(("remote", "early"), [(False, False), (False, True), (True, False)])
-def test_exchange(tmp_path, st_platform, st_device_ids, remote, early):
-    run_case(tmp_path, remote=remote, early=early, platform=st_platform, device=st_device_ids[0])
+def test_exchange(tmp_path, st_platform, st_device_ids, remote, early, request):
+    run_case(
+        tmp_path,
+        remote=remote,
+        early=early,
+        platform=st_platform,
+        device=st_device_ids[0],
+        chip_level=request.config.getoption("--enable-chip-swimlane") or 0,
+    )
 
 
 if __name__ == "__main__":

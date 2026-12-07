@@ -267,7 +267,7 @@ module=examples.wse.host_build_graph.qwen3_1_7b_decode
   for case_name in primary alternate; do
     run="$output/$case_name"
     python -m "$module.run" --model "$model" --reference "$reference" \
-      --case "$case_name" --level 2 --out "$run"
+      --case "$case_name" --enable-chip-swimlane 2 --out "$run"
     python -m "$module.reference" compare --reference "$reference/$case_name.safetensors" \
       --actual "$run/actual.safetensors" --output "$run/accuracy.json"
   done
@@ -279,30 +279,27 @@ module=examples.wse.host_build_graph.qwen3_1_7b_decode
 
 ## Inspect memory and PE execution
 
-Use the [WSE memory capture tools](../../../../src/wse/docs/sram.md#trace-application-memory-in-wsesim)
-on a Linux AArch64 host with the DynamoRIO SDK and an activated project environment.
-The same launch captures the PE calendar, memory operands and executed synchronization
-word values. Build the native client once.
+The runner accepts the same three switches as wsesim scene tests. Each is optional.
 
-```bash
-cmake -S src/wse/platform/sim/memory_trace -B build/wse-memory-client \
-  -DDynamoRIO_DIR="$DYNAMORIO_ROOT/cmake"
-cmake --build build/wse-memory-client
-```
+| Switch | Records |
+| ------ | ------- |
+| `--enable-chip-swimlane 2` | PE execution, calendar dependencies and Group release. Level 1 records execution, and level 3 adds scheduler detail. |
+| `--enable-memory-trace` | Application Local, Remote and GM accesses, including scalar, Tile and DMA traffic. |
+| `--enable-sync-trace` | Kernel synchronization SRAM accesses and observed word values. |
 
-Record one complete 28-layer decode in a fresh directory. The default capture
-includes Local, Remote and GM traffic. `--sync` adds kernel synchronization
-word accesses. `--decode none` keeps the raw stream for offline analysis.
-One primary decode with these settings wrote 24.8 GB for 788 tasks and 12,281
-PE invocations. Polling and host scheduling affect the recording size.
+Memory and kernel synchronization capture use the DynamoRIO SDK on Linux AArch64.
+Set `DYNAMORIO_ROOT` to the SDK or put its `bin64/drrun` on `PATH`. The runner builds
+the collector and launches the workload once. Chip-only profiling runs directly.
 
 ```bash
 run="$output/full-memory-sync"
-python -m simpler_setup.tools.wse.memory_capture --sync --decode none \
-  --drrun "$DYNAMORIO_ROOT/bin64/drrun" --client build/wse-memory-client/libwse_memory_trace.so \
-  "$run" -- "$VIRTUAL_ENV/bin/python" -m "$module.run" --model "$model" --reference "$reference" \
-  --case primary --level 2 --out "$run"
+python -m "$module.run" --model "$model" --reference "$reference" --case primary --out "$run" \
+  --enable-chip-swimlane 2 --enable-memory-trace --enable-sync-trace
 ```
+
+Open `$run/merged_swimlane.json` in Perfetto and `$run/wse_memory_report.html` in a browser.
+A full 28-layer capture can be large. One primary decode recorded 24.8 GB of raw data
+for 788 tasks and 12,281 PE invocations. Polling and host scheduling affect its size.
 
 Use `$run/phase_names.json` to choose a task. In this calendar, T1 projects QKV
 for layer 0, KV head 0. T10 runs Attention for layer 0, KV head 1. Export each

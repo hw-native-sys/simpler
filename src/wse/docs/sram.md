@@ -233,23 +233,14 @@ the Worker's configured windows. An access to the issuing Core's SRAM is local,
 an access to another Core's SRAM is remote, and the Device's GM window has
 its own category. Host copies are recorded after a successful transfer.
 
-Build the client with the DynamoRIO SDK. Start a workload with the capture
-launcher so it compiles the PE kernels with WSE instruction probes. An existing kernel
-ELF needs to be rebuilt to expose those probes. The workload uses the ordinary
-PTO calls and sets `enable_chip_swimlane` to its desired level for the same
-submission. Use a fresh output directory.
+With the AArch64 DynamoRIO SDK installed, use the same run switches as other WSE cases.
+The runner builds the client, compiles PE kernels with their ordinary PTO calls instrumented,
+and exports both artifacts from a single execution. Select `--enable-memory-trace` alone for
+a memory trace or include a swimlane level for calendar execution. For example:
 
 ```bash
-cmake -S src/wse/platform/sim/memory_trace -B build/wse-memory-client \
-    -DDynamoRIO_DIR="$DYNAMORIO_ROOT/cmake"
-cmake --build build/wse-memory-client
-run_dir=build/ss-group-memory
-python -m simpler_setup.tools.wse.memory_capture \
-    --drrun "$DYNAMORIO_ROOT/bin64/drrun" \
-    --client build/wse-memory-client/libwse_memory_trace.so "$run_dir" -- \
-    "$VIRTUAL_ENV/bin/python" -m tests.st.wse.host_build_graph.memory_access.test_memory_access "$run_dir"
-python -m simpler_setup.tools.swimlane_converter "$run_dir/chip_swimlane_records.json"
-python -m simpler_setup.tools.wse.memory_report "$run_dir"
+python -m pytest tests/st/wse/host_build_graph/memory_access/test_memory_access.py \
+    --platform wsesim --device 0 --enable-memory-trace --enable-chip-swimlane 2
 ```
 
 | Output | How to use it |
@@ -365,9 +356,14 @@ python -m tests.st.wse.host_build_graph.memory_access.test_memory_access --verif
 ```
 
 For shared GM, capture both Devices in the same L3 run. This workload
-writes a KV page through Device 0 and reads it through Device 1:
+writes a KV page through Device 0 and reads it through Device 1. For this
+low-level launcher, set `DYNAMORIO_ROOT` to the unpacked AArch64 SDK and build
+the client from the repository root:
 
 ```bash
+cmake -S src/wse/platform/sim/memory_trace -B build/wse-memory-client \
+    -DDynamoRIO_DIR="$DYNAMORIO_ROOT/cmake"
+cmake --build build/wse-memory-client
 run_dir=build/shared-gm-kv
 case_module=tests.st.wse.host_build_graph.shared_gm.test_shared_gm
 python -m simpler_setup.tools.wse.memory_capture \
