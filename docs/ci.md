@@ -132,7 +132,7 @@ Maintainer/admin PR comment /run a3-network1
 | `st-sim-a5` | self-hosted CPU | `pytest examples tests/st --platform a5sim` |
 | [`st-sim-wse`](../src/wse/docs/README.md#build-and-test) | self-hosted CPU | `pytest examples tests/st --platform wsesim` |
 | `ut-a2a3` | a2a3 self-hosted | SDK-only pytest and CTest run on the host. Device UT and CANN example smokes use the device queue. |
-| `st-onboard-a2a3` | a2a3 self-hosted | `pytest examples tests/st -m "not sdma and not sdma_fault" --platform a2a3 --exclude-level 4 --device ...`, then separate SDMA-demo and `sdma_fault` device tasks, then adaptive-parallel DFX feature smokes |
+| `st-onboard-a2a3` | a2a3 self-hosted | `pytest examples tests/st -m "not sdma and not sdma_fault" --platform a2a3 --exclude-level 4 --device ...`, then separate SDMA-demo and `sdma_fault` device tasks. Daily adds the onboard DFX smokes. |
 | `st-framework-a2a3` | a2a3 self-hosted | `pytest examples tests/st --platform a2a3 --test-environment torch_npu --manual exclude --require-pto-isa --device ... --max-parallel 4 -p no:xdist` in one exclusive four-device task, then verify plan/JUnit |
 | `ut-a5` | a5 self-hosted | SDK-only pytest and CTest run on the host. Device UT and CANN example smokes use the device queue. |
 | `st-onboard-a5` | a5 self-hosted | Default SDMA+URMA / RDMA=OFF build and `pytest examples tests/st --platform a5 --exclude-level 4 --device ...`, including SDMA and the active URMA regressions. Daily adds the onboard DFX smokes. |
@@ -351,16 +351,12 @@ and verification.
 
 WSE runs its dependency-capture smoke; its legacy PMU, chip-swimlane,
 args-dump and scope-stats collectors are unsupported.
-The dedicated A2/A3 and A5 dep-gen, chip-swimlane, PMU, args-dump, and scope-stats steps
-instead use
-`include` for the normal Per-PR and Daily modes because they own the full
-corpus under their target paths; a `manual_mode` of `only` remains `only` in
-those steps. Marking a case under one of those paths manual therefore removes
-its duplicate main-step execution without removing its dedicated Per-PR
-coverage. Scope-stats needs its own step for a reason the others do not:
-`_validate_scope_stats_artifact` returns early unless `--enable-scope-stats` is
-supplied. Its Sim cases run in that dedicated step, which asserts the
-`scope_stats.jsonl` artifact.
+On affected PRs and in Daily, the A2/A3 and A5 simulation DFX steps include
+manual cases under their target paths. The dep-gen, chip-swimlane, PMU,
+TMR args-dump and scope-stats simulation steps honor an explicit
+`manual_mode` of `only`. The scope-stats step passes `--enable-scope-stats`
+so the test validates the `scope_stats.jsonl` artifact.
+Daily runs the dedicated A2/A3 and A5 onboard DFX smokes with `--manual include`.
 
 Use `"manual": True` on an individual `SceneTestCase.CASES` entry and
 `@pytest.mark.manual` on a standalone pytest test. The reusable scene-test
@@ -382,8 +378,9 @@ Storage readiness, local domain tensors, and SPSC
 fault checks also remain in the Sim Per-PR sweep. A2/A3 Sim's L3 child-memory
 and expert-dispatch examples and deferred-notify case run in Daily; A2/A3
 onboard and A5 Sim retain their Per-PR executions.
-A5 Sim and onboard PRs exercise predicated multi-block refusal with one gate
-value. Daily exercises both values.
+In `spmd_predicated`, A5 Sim exercises multi-block refusal with gate 0 on
+affected PRs. Daily checks both gate values on A5 Sim and hardware.
+The A5 onboard Per-PR sweep covers multi-block refusal in `mix_predicated_dispatch`.
 A5 onboard PRs retain the slot-1 shape for each timeout mode, both block
 counts for bounded failures, all three failed-lane positions for the
 nonreturning watchdog, and both lane capacities for two-wave ticket claims.
