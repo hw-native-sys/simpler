@@ -258,17 +258,85 @@ python -m simpler_setup.tools.wse.memory_report "$run_dir"
 | `merged_swimlane.json` | Open in Perfetto. Inspect PE instructions on the issuing kernel lane and DMA requests on the Core’s DMA lane. Swimlane and access records use the same capture ID and monotonic clock. |
 | `wse_memory_report.html` | Open locally. Filter replay by access path, adjust playback speed, and inspect the full window or zoom in on touched offsets. Earlier writes stay visible in the placement view. Compare measured remote traffic with declared expectations. |
 
+For a large run, pass `--decode summary` to the launcher, or run
+`python -m simpler_setup.tools.wse.memory_capture --decode summary "$run_dir"`
+on an existing recording. Both paths validate the same records and footer as
+the default `--decode events`. The summary discards individual events after
+validation and writes `memory_summary.json`. With `--tile-detail operands`, the
+summary tracks the disjoint address ranges of each active Tile. Repeated accesses
+to the same range add to the measured byte count without growing that range set.
+The summary reports measured read/write bytes
+by issuer class and access path, PE invocation count and kernel sync access count.
+A disabled sync collector gives `null`, an enabled collector with zero accesses
+gives `0`, and Tile-only capture gives `null` for measured PE bytes. L3 summaries
+retain these fields per Device. Correlating individual events with the swimlane
+requires decoding events.
+
+Choose a fresh output directory and use task IDs from the recorded calendar
+to export an offline replay. This command selects tasks 1 and 9.
+
+```bash
+python -m simpler_setup.tools.wse.memory_capture --task 1 --task 9 --output-dir "$view" "$run_dir"
+```
+
+The decoder verifies every raw record, writes whole-recording byte totals to
+`$run_dir/memory_summary.json`, and exports the selected PE events, kernel sync
+accesses and all captured Host transfers to `$view/memory_accesses.json`.
+The view links to the original execution records and preserves the full calendar
+and capture ID. `selected_tasks` records the acquisition filter when present.
+`projected_tasks` lists the offline selection. A DMA completion without task
+identity makes the task projection fail.
+
+For a single Device, generate its Perfetto trace and memory replay in the view
+root. The HTML replay requires an all-access capture.
+
+```bash
+python -m simpler_setup.tools.swimlane_converter "$view/chip_swimlane_records.json"
+python -m simpler_setup.tools.wse.memory_report "$view"
+```
+
+For a local L3 Worker, the view root contains the shared GM report. Each
+`rankN/dN` directory contains one dispatch's execution records. Run the
+converter on each file to generate `merged_swimlane.json` beside it. The
+converter finds the view's decoded memory file two levels up and overlays the
+events for that Device and dispatch. Host transfers have process-wide scope.
+The root GM report requires `--mode all` with measured operands.
+
+```bash
+for records in "$view"/rank*/d*/chip_swimlane_records.json; do
+    python -m simpler_setup.tools.swimlane_converter "$records"
+done
+python -m simpler_setup.tools.wse.memory_report "$view"
+```
+
+Use `--decode none` during launch to keep the raw streams and defer decoding.
+A successful workload with complete stream envelopes writes `wse_capture_run.json`
+with its capture ID and sync setting. Failed or interrupted launches keep a pending
+marker and the decoder rejects their records. Earlier captures without a receipt can
+still be decoded. Receipt checks establish run identity, while decoding validates
+each record and reconciles the counters. A successful launch can be decoded again
+if a later export fails.
+
 The single-device report opens with the Host and the captured memory windows in a fixed grid.
 Selecting a read or write draws an arrow in the direction the data moves. A local access
 highlights its Core. The adjacent event details show the issuing PE, byte ranges and matched
 kernel interval, with a link to the Perfetto trace from the same capture.
+The overlap counter uses measured PTO call and DMA engine intervals in the selected
+view. **Jump to peak** selects the first maximum and lists its participants.
+Each call or request counts once on the half-open interval from begin to end,
+including a transfer with several windows, two endpoints or disjoint rows.
+Scalar accesses and Host copies have a single recording timestamp and contribute
+no duration. A completed write appears in the placement view at the end of its
+interval. The peak describes overlapping simulator operations; bus utilization
+requires a timed interconnect model.
 
 For a large recording, export one PE's view with
 `python -m simpler_setup.tools.wse.memory_report "$run_dir" --task 1 --core 2 --pe 3 -o "$run_dir/task1-core2-pe3.html"`.
 The options select the displayed PE accesses and synchronization words after validation.
 Host transfers remain visible as deployment context. Placement shows writes from those
 displayed records. The capture-wide traffic totals, checks and original Perfetto trace
-remain available. Omit the selectors to replay all captured actors, including DMA.
+remain available. A Core/PE filter includes requests that PE submitted to DMA.
+With a task filter, requests without a measured task identity stay out of the replay.
 
 Pass `--task ID` to the **capture launcher** to record PE memory operands and synchronization
 for specific calendar tasks. Repeat the option to select multiple IDs. Task IDs belong to the
@@ -283,7 +351,7 @@ For DMA, the collector observes a completed engine request. Its source read and 
 share a request ID and completion timestamp. Row ranges exclude stride gaps, and transferred bytes
 include every row. A home-GM source contributes to its GM domain's read traffic. A source in
 another Core's SRAM contributes to remote reads. The destination write is local in both cases.
-The animation opens one step per DMA request and highlights the exact row ranges in both windows.
+The replay shows each DMA request from its measured engine start through completion and highlights the exact row ranges in both windows.
 For an example with two issuers and a strided request, run
 `tests.st.wse.host_build_graph.dma.test_dma_exchange` under the same launcher with `--sync`.
 The swimlane can link a DMA notification to a PE's measured acquire when the PE observed a
@@ -316,7 +384,7 @@ python -m "$case_module" "$run_dir" --devices 0 1 --verify-report
 ```
 
 Open `wse_memory_report.html` for each domain's capacity, declared objects
-and measured reads and writes per Device, Core and PE.
+and measured reads and writes by Host, PE or DMA engine. DMA traffic retains its requesting PE.
 `wse_gm_layout.json` contains the same figures. Declare the KV once with its
 `gm_domain_id`, offset and length. Capacity and occupied ranges are counted
 once per domain, while traffic includes each executed read or write.

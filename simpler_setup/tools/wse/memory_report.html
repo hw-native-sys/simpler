@@ -99,6 +99,7 @@
         align-items: center;
         gap: 5px;
       }
+      .data-name { max-width: 100%; overflow-wrap: anywhere; }
       .legend i,
       .data-name i {
         display: inline-block;
@@ -396,6 +397,7 @@
     <main>
       <header>
         <h1 id="title">WSE memory access report</h1>
+        <small class="mono" id="capture-identity"></small>
         <p id="capture-scope" hidden></p>
         <p id="replay-scope" hidden></p>
         <div class="metrics" id="metrics"></div>
@@ -427,6 +429,11 @@
           </select></label>
           <label>Jump to <select id="jump" aria-label="Jump to first access by instruction and path"></select></label>
         </div>
+        <div class="controls" aria-label="Measured operation overlap">
+          <details id="overlap-details"><summary id="overlap"></summary><ul id="active-operations"></ul></details>
+          <button id="peak" disabled>Jump to peak</button>
+        </div>
+        <small id="overlap-note"></small>
         <div class="replay-layout">
           <div id="window-grid" role="group" aria-label="Memory windows">
             {{WINDOW_GRID}}
@@ -561,6 +568,22 @@
         dmaCopies.get(a.dma_event_index)[a.op] = a;
       }
       const dmaCopy = (a) => a?.actor === "dma" ? dmaCopies.get(a.dma_event_index) : undefined;
+      // A step is an observed boundary. Keep a reference to the memory record so
+      // point observations and both ends of an interval share the same footprint.
+      const frames = [];
+      for (const [index, a] of accesses.entries()) {
+        const begin = a.dma_begin_ns ?? a.stamp;
+        const end = a.stamp + (a.duration_ns || 0);
+        const record = index + 1;
+        if (begin < end) {
+          frames.push({record, stamp: begin, phase: "begin", end});
+          frames.push({record, stamp: end, phase: "end"});
+        } else {
+          frames.push({record, stamp: a.stamp, phase: "point"});
+        }
+      }
+      frames.sort((x, y) => x.stamp - y.stamp);
+      const accessAt = (frame) => accesses[frames[frame - 1]?.record - 1];
       function operation(a) {
         if (a.actor === "dma") {
           const endpoint = a.op === "read" ? "source read" : "destination write";
@@ -591,10 +614,18 @@
       for (const [k, label] of Object.entries(kinds)) $("legend").append(dot(label, k));
       $("title").textContent = data.title;
       document.title = data.title;
+      $("capture-identity").textContent = "Capture " + data.capture_id + " · Kernel sync collection "
+        + (data.sync_capture ? "enabled" : "disabled");
       if (data.selected_tasks) {
         $("capture-scope").hidden = false;
         $("capture-scope").textContent = "Recorded PE task IDs: " + data.selected_tasks.join(", ")
           + ". Host transfers cover this run. PE traffic totals cover the recorded tasks.";
+      }
+      if (data.projected_tasks) {
+        $("capture-scope").hidden = false;
+        const recorded = data.selected_tasks?.join(", ") ?? "all tasks";
+        $("capture-scope").textContent = "Recorded PE scope: " + recorded + ". Exported PE task IDs: "
+          + data.projected_tasks.join(", ") + ". PE traffic and synchronization cover the export. Host transfers cover the run.";
       }
       if (data.replay_selection) {
         const labels = { task_id: "Task", core_id: "Core", pe_id: "PE" };
@@ -602,7 +633,8 @@
         $("replay-scope").hidden = false;
         $("replay-scope").textContent = "Replay: " + scope
           + ". Placement shows writes from this selection and all recorded Host transfers. "
-          + "The synchronization table uses the same PE selection. Traffic totals and checks cover the entire recording.";
+          + (data.replay_selection.task_id === undefined ? "" : "DMA completions carry no task ID and are excluded. ")
+          + "The synchronization table uses the same PE selection. Traffic totals and checks cover the decoded event file.";
       }
       for (const [k, label] of [
         ["read", "Remote reads"],
@@ -638,9 +670,10 @@
       }
       const sync = data.sync_accesses || [];
       const protocols = data.sync_protocols || [];
-      if (sync.length || protocols.length) {
+      if (data.sync_capture || protocols.length) {
         $("sync-section").hidden = false;
-        $("sync-count").textContent = sync.length + " measured kernel word accesses";
+        $("sync-count").textContent = data.sync_capture
+          ? sync.length + " measured kernel word accesses in this view" : "Kernel sync collection disabled.";
         for (const p of protocols) {
           $("sync-checks").append(node("p", p.status, p.name + " · " + p.status + " · " + p.message));
         }
@@ -725,7 +758,6 @@
         if (a.actor === "host" && a.op === "read") {
           downloads.set(a.window + ":" + a.start + ":" + a.end, a);
         }
-        a = dmaCopy(a)?.write ?? a;
         if (a.op !== "write") return;
         const footprint = a.operands
           ? a.operands.map((v) => [v.offset, v.offset + v.bytes])
@@ -789,7 +821,7 @@
       }
       const coreKeys = data.used;
       $("core-mode").hidden = coreKeys.length <= 8;
-      $("all-cores").onchange = () => renderCards(accesses[step - 1]);
+      $("all-cores").onchange = () => renderCards(accessAt(step));
       const windows = new Map([...$("window-grid").querySelectorAll("[data-key]")].map((n) => [n.dataset.key, n]));
       function drawTransfer(a, animate) {
         const dma = dmaCopy(a);
@@ -821,7 +853,7 @@
           moving.animate([{ transform: "translate(0,0)" }, { transform: `translate(${u-x}px,${v-y}px)` }],
             { duration: 550 / Number($("speed").value), easing: "ease-in-out", fill: "forwards" });
       }
-      new ResizeObserver(() => drawTransfer(accesses[step - 1], false)).observe($("window-grid"));
+      new ResizeObserver(() => drawTransfer(accessAt(step), false)).observe($("window-grid"));
       function renderCards(a) {
         const dma = dmaCopy(a);
         const target = dma?.write.window ?? a?.window,
@@ -933,7 +965,7 @@
         }
 
       }
-      function renderSlice(a) {
+      function renderSlice(a, time) {
         const box = $("slice");
         box.replaceChildren();
         if (!a || a.actor === "host") {
@@ -943,7 +975,7 @@
           return;
         }
         if (a.actor === "dma") {
-          box.textContent = `Core ${a.core} / DMA · PE ${a.pe} submitted request #${a.request_id}. All ${a.rows} rows completed at ${a.stamp} ns · merged_swimlane.json · traceEvents[${a.dma_event_index}]`;
+          box.textContent = `Core ${a.core} / DMA · PE ${a.pe} submitted request #${a.request_id}. Engine ${a.dma_begin_ns === undefined ? "completion" : "interval [" + a.dma_begin_ns + ", " + a.stamp + ")"} · ${a.rows} rows · completion at ${a.stamp} ns · merged_swimlane.json · traceEvents[${a.dma_event_index}]`;
           return;
         }
         if (a.slice === null) {
@@ -956,7 +988,7 @@
         const lane = node("div", "lane"),
           mark = node("i");
         lane.append(node("b"));
-        mark.style.left = Math.min(100, (100 * (a.stamp - s.start)) / Math.max(1, s.end - s.start)) + "%";
+        mark.style.left = Math.min(100, (100 * (time - s.start)) / Math.max(1, s.end - s.start)) + "%";
         lane.append(mark);
         box.append(lane);
         box.append(
@@ -968,7 +1000,7 @@
               ", " +
               s.end +
               "] ns · Access " +
-              a.stamp +
+              time +
               " ns · merged_swimlane.json · traceEvents[" +
               s.event_index +
               "]",
@@ -986,8 +1018,8 @@
         table.replaceChildren();
         const first = page * pageSize + 1;
         for (let i = first; i < Math.min(first + pageSize, steps.length); i++) {
-          const record = steps[i], a = accesses[record - 1];
-          const b = node("button", "", String(record));
+          const frameId = steps[i], frame = frames[frameId - 1], a = accessAt(frameId);
+          const b = node("button", "", String(i));
           b.onclick = () => {
             stop();
             go(i, false);
@@ -995,24 +1027,29 @@
           const r = textRow(table, [
             b,
             issuer(a),
-            a.actor === "dma" ? operation(a) : paths[a.path] + " · " + operation(a),
+            [paths[a.path], operation(a), frame.phase === "point" ? "" : frame.phase].filter(Boolean).join(" · "),
             windowName(a.window),
             footprint(a),
             names(a),
           ]);
-          if (record === step) r.className = "current";
+          if (frameId === step) r.className = "current";
         }
       }
       function go(value, follow = true) {
         position = Math.min(steps.length - 1, Math.max(0, Number(value)));
         step = steps[position];
-        if (step < applied) {
+        const frame = frames[step - 1], time = frame?.stamp ?? -Infinity;
+        if (applied && frames[applied - 1].stamp > time) {
           written.clear();
           downloads.clear();
           applied = 0;
         }
-        while (applied < step) applyAccess(accesses[applied++]);
-        const a = accesses[step - 1];
+        while (applied < frames.length && frames[applied].stamp <= time) {
+          const boundary = frames[applied++];
+          if (boundary.phase !== "begin") applyAccess(accesses[boundary.record - 1]);
+        }
+        const a = accessAt(step);
+        showOverlap(time);
         $("seek").value = position;
         $("counter").textContent = position + " / " + (steps.length - 1);
         $("prev").disabled = !position;
@@ -1032,6 +1069,8 @@
               ? actor + " → " + target + " · Write " + names(a)
               : target + " → " + actor + " · Read " + names(a);
           $("detail").textContent = [
+            frame.stamp + " ns",
+            frame.phase === "point" ? "" : frame.phase === "begin" ? "Begin" : "End",
             paths[a.path],
             footprint(a),
             a.slice === null ? "" : slices[a.slice].label + " · B" + a.block,
@@ -1053,8 +1092,8 @@
           .join("\n") || "";
         if (follow) page = Math.floor(Math.max(0, position - 1) / pageSize);
         renderCards(a);
-        drawTransfer(a, true);
-        renderSlice(a);
+        drawTransfer(a, frame?.phase !== "end");
+        renderSlice(a, time);
         renderRows();
       }
       const peAccesses = accesses.filter((a) => a.actor === "pe");
@@ -1065,7 +1104,7 @@
         `${backend}${shown}${coreKeys.length} participating windows out of ${Object.keys(data.windows).length}. ` +
         `Captured ${data.scope_count} / ${slices.length} PE intervals. Matched ${attributed} / ${peAccesses.length} PE accesses to the swimlane. ` +
         ({
-          semantic: "PTO steps show one window and direction per call. Measured traffic counts repeated accesses as well as C++ accesses outside PTO scopes.",
+          semantic: "PTO boundaries show the access window and direction. Measured traffic counts repeated accesses as well as C++ accesses outside PTO scopes.",
           operands: "Tile placement uses measured operands. Select a Tile to inspect its individual accesses.",
           tile_only: "PTO steps show declared or observed address ranges. Outside CPU accesses and total traffic were not collected.",
         }[data.tile_detail] || "Written bytes count unique addresses. Traffic counts every observed access.");
@@ -1103,6 +1142,73 @@
         stop();
         go(e.target.value);
       };
+      let intervals = [], ends = [], peak = 0, peakPosition = 0;
+      // Return the count of boundaries at or before the cursor. Ends are
+      // exclusive: an operation ending as another starts contributes no overlap.
+      function through(sorted, time, stamp) {
+        let lo = 0, hi = sorted.length;
+        while (lo < hi) {
+          const mid = lo + Math.floor((hi - lo) / 2);
+          if (stamp(sorted[mid]) <= time) lo = mid + 1;
+          else hi = mid;
+        }
+        return lo;
+      }
+      function indexOverlap() {
+        intervals = [];
+        let latestEnd = -Infinity;
+        const calls = new Set();
+        for (let i = 1; i < steps.length; i++) {
+          const frame = frames[steps[i] - 1], a = accessAt(steps[i]);
+          if (frame.phase !== "begin") continue;
+          // A single PTO invocation may report several window/direction groups.
+          if (a.pto_call !== undefined) {
+            if (calls.has(a.pto_call)) continue;
+            calls.add(a.pto_call);
+          }
+          latestEnd = Math.max(latestEnd, frame.end);
+          intervals.push({frame, position: i, latestEnd});
+        }
+        ends = intervals.map(item => item.frame.end).sort((a, b) => a - b);
+        let ended = 0;
+        peak = 0;
+        for (const [i, item] of intervals.entries()) {
+          while (ended < ends.length && ends[ended] <= item.frame.stamp) ended++;
+          const active = i + 1 - ended;
+          if (active > peak) {
+            peak = active;
+            peakPosition = item.position;
+          }
+        }
+        $("peak").disabled = !peak;
+        $("peak").textContent = peak ? "Jump to peak (" + peak + ")" : "Jump to peak";
+        $("overlap-note").textContent = "Counts overlapping wsesim PTO calls and DMA engine intervals for the selected path. "
+          + "Each call or request counts once, from its start up to its end. Placement applies its writes at completion. "
+          + "Scalar and Host records have a timestamp only.";
+      }
+      let overlapTime = -Infinity;
+      function showOverlap(time) {
+        overlapTime = time;
+        const list = $("active-operations");
+        list.replaceChildren();
+        if (!intervals.length) {
+          $("overlap").textContent = "No measured operation intervals in this selection.";
+          return;
+        }
+        const started = through(intervals, time, x => x.frame.stamp);
+        const active = started - through(ends, time, end => end);
+        $("overlap").textContent = "Active operations: " + active + (Number.isFinite(time) ? " at " + time + " ns" : " before capture");
+        if (!$("overlap-details").open || !active) return;
+        for (let i = started - 1; i >= 0 && intervals[i].latestEnd > time; i--) {
+          const {frame} = intervals[i];
+          if (frame.end <= time) continue;
+          const a = accesses[frame.record - 1];
+          list.append(node("li", "", issuer(a) + " · " + operation(a)
+            + " · [" + frame.stamp + ", " + frame.end + ") ns"));
+        }
+      }
+      $("overlap-details").ontoggle = () => showOverlap(overlapTime);
+      $("peak").onclick = () => { stop(); go(peakPosition); };
       function selectPath() {
         stop();
         const path = $("filter").value;
@@ -1111,19 +1217,23 @@
         jump.replaceChildren(new Option("Choose an access", ""), new Option("Initial placement", 0));
         const seen = new Set();
         const shownDma = new Set();
-        for (const [i, a] of accesses.entries()) {
+        for (const [i, frame] of frames.entries()) {
+          const a = accesses[frame.record - 1];
           if (!(path === "all" || path === a.path || (path === "sram" && ["local", "remote"].includes(a.path)))) continue;
           if (a.actor === "dma") {
-            if (shownDma.has(a.dma_event_index)) continue;
-            shownDma.add(a.dma_event_index);
+            const key = a.dma_event_index + ":" + frame.phase;
+            if (shownDma.has(key)) continue;
+            shownDma.add(key);
           }
-          const label = paths[a.path] + " · " + operation(a) + (a.footprint_bytes === undefined ? "" : " · " + a.op);
+          const label = [paths[a.path], operation(a), a.footprint_bytes === undefined ? "" : a.op,
+            frame.phase === "point" ? "" : frame.phase].filter(Boolean).join(" · ");
           if (!seen.has(label)) {
-            jump.add(new Option("#" + (i + 1) + " · " + label, steps.length));
+            jump.add(new Option("#" + steps.length + " · " + label, steps.length));
             seen.add(label);
           }
           steps.push(i + 1);
         }
+        indexOverlap();
         $("seek").max = steps.length - 1;
         $("play").disabled = steps.length === 1;
         const next = steps.findIndex((record) => record >= step);
