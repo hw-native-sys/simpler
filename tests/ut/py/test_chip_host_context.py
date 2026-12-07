@@ -180,6 +180,9 @@ def test_native_capture_records_split_and_attach_without_host_layout(tmp_path):
     trace["metadata"]["runtime"] = "host_build_graph"
     trace["metadata"]["host_orch"] = dict(context["native_invocations"], passes=context["passes"])
     host, chip = split_trace_views(trace)
+    (launch,) = [e for e in host["traceEvents"] if e.get("cat") == "host_slot"]
+    assert host["metadata"]["timeline_origin_ns"] + round(launch["ts"] * 1000) == 1150000
+    assert launch["args"]["slot_id"] == 0 and launch["args"]["generation"] == 1
     result = attach_host_orch(host, chip)
     intervals = [e for e in result["traceEvents"] if e.get("pid") == 1 and e.get("ph") == "X"]
     assert len(intervals) == 1

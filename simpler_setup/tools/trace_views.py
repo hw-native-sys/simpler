@@ -12,9 +12,12 @@ import argparse
 import copy
 import hashlib
 import json
+from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any
 
+from .hbg.resource_view import host_orch_events
+from .strace_timing import _PIPELINE_IDENTITY_FIELDS
 from .trace_clock import shift_timestamp_details
 
 HOST_META = frozenset({"host_async", "host_orch", "host_threads", "host_run_lifetimes", "host_graph_entry"})
@@ -87,10 +90,106 @@ def _document(source, events, kind, pair_id) -> dict[str, Any]:
     return dict(displayTimeUnit=source.get("displayTimeUnit", "ns"), traceEvents=events, metadata=metadata)
 
 
+def _merge_host_detail(events, detail):
+    by_interval = defaultdict(list)
+    identities = ("os_pid", "os_tid", "host_invocation", *_PIPELINE_IDENTITY_FIELDS)
+    for index, event in enumerate(detail):
+        if event.get("ph") == "X":
+            key = round(event["ts"] * 1000), round(event["dur"] * 1000)
+            by_interval[key].append(index)
+
+    single_matches = {}
+    source_counts = Counter()
+    for source_index, event in enumerate(events):
+        if event.get("ph") != "X":
+            continue
+        args = event.get("args", {})
+        phase = args.get("phase") or args.get("source_event_name") or event.get("name", "")
+        phase = phase.removeprefix("chip.run.host_phase.")
+        key = round(event["ts"] * 1000), round(event["dur"] * 1000)
+        candidates = []
+        for index in by_interval.get(key, ()):
+            recorded = detail[index]["args"]
+            same_phase = phase == recorded["phase"]
+            if phase == "orch_submit":
+                same_phase = (
+                    recorded["phase"] in {"submit_task", "alloc_tensors", "graph_submit"}
+                    and args.get("task_id") is not None
+                    and args["task_id"] == recorded.get("detail")
+                )
+            if same_phase and all(
+                args[k] == recorded[k] for k in identities if args.get(k) is not None and recorded.get(k) is not None
+            ):
+                candidates.append(index)
+        source_counts.update(candidates)
+        if len(candidates) == 1:
+            single_matches[source_index] = candidates[0]
+
+    used = set()
+    result = list(events)
+    for source_index, index in single_matches.items():
+        if source_counts[index] == 1:
+            event = result[source_index]
+            recorded = detail[index]
+            args = event.get("args", {})
+            event.update(
+                name=recorded["name"],
+                args=args | {k: v for k, v in recorded["args"].items() if v is not None or k not in args},
+            )
+            used.add(index)
+    # Detail uses synthetic tracks too; allocate distinct display IDs on collision.
+    occupied = {e["tid"] for e in events if "tid" in e}
+    remaining_tracks = {e["tid"] for i, e in enumerate(detail) if i not in used and e.get("ph") == "X"}
+    mapping = {}
+    for tid in sorted(remaining_tracks):
+        target = tid
+        while target in occupied:
+            target += 1
+        mapping[tid] = target
+        occupied.add(target)
+    for index, event in enumerate(detail):
+        if index not in used and event["tid"] in remaining_tracks:
+            event["tid"] = mapping[event["tid"]]
+            result.append(event)
+    return result
+
+
+def _add_slot_launches(events, points, origin):
+    # A launch timestamp identifies slot activity even when completion was not captured.
+    launches = []
+    for point in points:
+        if point["name"] != "dispatch":
+            continue
+        args = point["args"]
+        pid, slot = args.get("os_pid"), args.get("slot_id")
+        if type(pid) is int and pid > 0 and type(slot) is int and slot >= 0:
+            launches.append(((pid, slot), point))
+
+    if not launches:
+        return
+    first_tid = 1 + max((event.get("tid", 0) for event in events), default=0)
+    lanes = {key: first_tid + i for i, key in enumerate(sorted({key for key, _ in launches}))}
+    for (pid, slot), tid in lanes.items():
+        events.append(dict(ph="M", name="thread_name", pid=1, tid=tid, args=dict(name=f"Host PID {pid} / Slot {slot}")))
+    for key, point in launches:
+        events.append(
+            dict(
+                ph="i",
+                s="t",
+                pid=1,
+                tid=lanes[key],
+                name="AICPU launch",
+                cat="host_slot",
+                ts=(point["ts_ns"] - origin) / 1000,
+                args=dict(point["args"], track_kind="logical slot"),
+            )
+        )
+
+
 def split_trace_views(source):
     """Return standalone views with common pair identity and independent zero origins.
 
-    This input contract is one chip: Host pid1 and device pids2/3/4 (optional7).
+    This input contract is one chip: Host pid1 and device pids2/3/4 (optional 6/7).
     Cross-view flows are omitted; original timing and mapping remain recoverable.
     """
     metadata = source.get("metadata", {})
@@ -105,7 +204,16 @@ def split_trace_views(source):
     for chunk in json.JSONEncoder(sort_keys=True, separators=(",", ":")).iterencode(source):
         digest.update(chunk.encode())
     pair_id = digest.hexdigest()[:24]
-    host = _document(source, _view_events(source["traceEvents"], {1}), "HostTrace", pair_id)
+    host_events = _view_events(source["traceEvents"], {1})
+    host_orch = metadata.get("host_orch", {})
+    passes = host_orch.get("passes", [])
+    origin = metadata.get("timeline_origin_ns")
+    if type(origin) is int and origin >= 0:
+        if passes:
+            detail, _ = host_orch_events(passes, origin)
+            host_events = _merge_host_detail(host_events, detail)
+        _add_slot_launches(host_events, host_orch.get("point_timestamps", []), origin)
+    host = _document(source, host_events, "HostTrace", pair_id)
     device = _document(source, _view_events(source["traceEvents"], {2, 3, 4, 6, 7}), "ChipSwimlane", pair_id)
     return host, device
 

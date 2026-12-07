@@ -8,10 +8,37 @@
 # -----------------------------------------------------------------------------------------------------------
 """Graph details share scheduler tracks and preserve other device views."""
 
-from _capture_builder import sched_record
+import json
+
+from _capture_builder import Capture, sched_record
 from _task_ids import hbg_sub_task
 
 from simpler_setup.tools import swimlane_converter as sc
+
+
+def test_graph_init_keeps_recorded_duration_identity_and_scheduler(tmp_path):
+    capture = Capture(runtime="host_build_graph", level=4, clock_freq_hz=1_000_000)
+    capture.sched_phase(
+        phase="graph_localize", thread=4, task_id=24, start=10, end=14, tasks_processed=229, run_epoch=7
+    )
+    capture.sched_phase(phase="graph_prepare", thread=4, task_id=24, start=15, end=20, run_epoch=7)
+    path = tmp_path / "capture.json"
+    path.write_text(json.dumps(capture.build()))
+    data = sc.read_perf_data(path)
+    trace = sc.generate_chrome_trace_json(
+        [], None, scheduler_phases=data["scheduler_records"], runtime_name="host_build_graph"
+    )
+    (init,) = [e for e in trace["traceEvents"] if e.get("args", {}).get("stage") == "localize"]
+    assert (init["name"], init["tid"], init["ts"], init["dur"]) == ("G0 / t24 Graph Init", 30040, 0, 4)
+    args = init["args"]
+    assert (args["run_epoch"], args["outer_task_id"], args["scheduler_thread"], args["logical_task_count"]) == (
+        7,
+        24,
+        4,
+        229,
+    )
+    assert (args["initialization_start_us"], args["initialization_end_us"]) == (0, 4)
+    assert any(e.get("args", {}).get("name") == "Sched_4 / M: Graph preparation" for e in trace["traceEvents"])
 
 
 def test_converter_places_lifecycle_on_existing_scheduler_with_or_without_host():

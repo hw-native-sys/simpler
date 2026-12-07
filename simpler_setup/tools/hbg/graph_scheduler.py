@@ -46,7 +46,7 @@ def collect_instances(tasks, scheduler_phases):
                 continue
             group = instances[(record["run_epoch"], outer.local_id())]
             group["phases"][record["phase"]].append(dict(record, scheduler_thread=thread))
-            if record["phase"] in {"graph_prepare", "graph_publish"}:
+            if record["phase"] in {"graph_localize", "graph_prepare", "graph_publish"}:
                 group["prepare_actors"].add(thread)
             if record["phase"] in {"graph_complete", "graph_external_ready"}:
                 group["completion_actors"].add(thread)
@@ -85,7 +85,10 @@ def _group_args(group):
     ready = p["graph_external_ready"]
     execution = group.get("execution")
     prepared = group.get("preparation")
-    preparation_start = min([prepared[0]] + [r["start_time_us"] for r in localize]) if prepared else None
+    initialization_start = min((r["start_time_us"] for r in localize), default=None)
+    initialization_end = max((r["end_time_us"] for r in localize), default=None)
+    preparation_starts = [r["start_time_us"] for r in localize] + ([prepared[0]] if prepared else [])
+    preparation_start = min(preparation_starts, default=None)
     finish = p["graph_complete"]
     return dict(
         dependencies_ready_us=ready[0]["start_time_us"] if ready else None,
@@ -105,6 +108,8 @@ def _group_args(group):
         ),
         first_prepare_us=prepared[0] if prepared else None,
         first_preparation_us=preparation_start,
+        initialization_start_us=initialization_start,
+        initialization_end_us=initialization_end,
         run_epoch=group["epoch"],
         outer_task_id=group["outer"],
         graph_index=group["index"],
