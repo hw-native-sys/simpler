@@ -365,18 +365,24 @@ class Buffer:
         The export retains the underlying mapping; close refuses while exports exist.
         CPU writes must finish before submitting readers of mapped device views.
         """
+        with self._pin_host_mapping() as view:
+            if self.access not in (AccessMode.READ, AccessMode.READWRITE):
+                raise ValueError("host_view requires a readable Host grant")
+            return view.toreadonly() if self.access == AccessMode.READ else view[:]
+
+    def _pin_host_mapping(self) -> memoryview:
+        """Pin local storage for a caller that has checked its transfer direction."""
         if self.shm is not None and hasattr(self.shm, "_check_pid"):
             self.shm._check_pid()
         with self._host_lock:
             if self.closed or self.address_space != AddressSpace.HOST or self.shm is None:
                 raise ValueError("host_view requires live local Host storage")
-            if self.access not in (AccessMode.READ, AccessMode.READWRITE):
-                raise ValueError("host_view requires a readable Host grant")
+            if not 0 <= self.nbytes <= self.shm.size:
+                raise ValueError("Host buffer extent exceeds local storage")
             memory = self.shm.buf
             if memory is None:
                 raise ValueError("host_view requires live local Host storage")
-            view = memory[: self.nbytes]
-            return view.toreadonly() if self.access == AccessMode.READ else view
+            return memory[: self.nbytes]
 
     @classmethod
     def wrap(
@@ -1050,9 +1056,14 @@ def _host_file_attached(desc: BufferDescriptor, context: ImportContext) -> bool:
     fd = int.from_bytes(body[4:8], "little")
     if pid == os.getpid():
         return True
+    return _has_inherited_host_fd(context, bytes(desc.identity.owner_instance_id), pid, fd) or (
+        context.exec_parent == (bytes(desc.identity.owner_instance_id), pid) and os.getppid() == pid
+    )
+
+
+def _has_inherited_host_fd(context: ImportContext, owner: bytes, pid: int, fd: int) -> bool:
     return any(
-        owner == bytes(desc.identity.owner_instance_id) and producer == pid and fd in fds
-        for owner, producer, fds in context.shared_heap_files
+        owner == expected and producer == pid and fd in fds for expected, producer, fds in context.shared_heap_files
     )
 
 
@@ -1237,6 +1248,7 @@ class ImportContext:
     device_owner_instance_id: bytes | None = None
     fork_inherited: bool = True
     shared_heap_files: tuple[tuple[bytes, int, tuple[int, ...]], ...] = ()
+    exec_parent: tuple[bytes, int] | None = None
 
 
 class ImportRegistry:
@@ -1312,7 +1324,15 @@ class ImportRegistry:
             shm = self._shared_backings.get(mapping_key)
             created = shm is None
             if shm is None:
-                shm = SharedMemoryAttachment(fd)
+                owner, pid, fd = mapping_key
+                if pid == os.getpid() or _has_inherited_host_fd(self._context, owner, pid, fd):
+                    shm = SharedMemoryAttachment(fd)
+                else:
+                    backing_fd = os.open(f"/proc/{pid}/fd/{fd}", os.O_RDWR | os.O_CLOEXEC)
+                    try:
+                        shm = SharedMemoryAttachment(backing_fd)
+                    finally:
+                        os.close(backing_fd)
             if mapping_offset > shm.size or desc.nbytes > shm.size - mapping_offset:
                 if created:
                     shm.close()

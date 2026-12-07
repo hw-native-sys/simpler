@@ -13,7 +13,9 @@
 #include <mpi.h>
 
 #include <atomic>
+#include <condition_variable>
 #include <list>
+#include <optional>
 #include <unordered_set>
 
 #include "mpi_direct_transport.h"
@@ -29,6 +31,9 @@ public:
     void bootstrap(double timeout_s);
     void drain(double timeout_s);
     void fail(const std::string &reason);
+    void bind_parent(int rank);
+    void send_to_parent(int tag, std::vector<uint8_t> bytes, double timeout_s);
+    std::optional<std::pair<int, std::vector<uint8_t>>> receive_from_parent(double timeout_s, bool health);
     bool request_scheduler_abort();
     void disable_job_abort() noexcept { job_abort_enabled_ = false; }
     void scheduler_started() noexcept override { scheduler_owned_.store(true, std::memory_order_release); }
@@ -49,11 +54,13 @@ private:
     void check_main_owner() const;
     void rethrow_failure() const;
     void drive_until(double timeout_s, const char *operation, const std::function<bool()> &complete);
+    bool record_failure(const std::string &reason);
     void transport_failure(const char *message) noexcept;
     void abort_if_requested() noexcept;
     void receive_one();
     void handle_receive();
     void post_one();
+    void post_parent_frame();
     void start_send(int rank, MpiDirectTag tag, const Bytes &bytes, MPI_Request &request);
 
     std::shared_ptr<MpiDirectTransportHub> hub_;
@@ -71,4 +78,13 @@ private:
     Bytes incoming_;
     std::unordered_set<int> children_ready_;
     std::unordered_map<int, Bytes> shutdown_pending_;
+    int parent_rank_{-1};
+    // The rank command loop and heartbeat producer enqueue parent frames.
+    // Only the MPI owner sends them and advances child routes.
+    std::mutex parent_mu_;
+    std::condition_variable parent_cv_;
+    std::optional<std::pair<int, Bytes>> parent_inbound_;
+    std::optional<std::pair<int, Bytes>> parent_health_inbound_;
+    std::optional<std::pair<int, Bytes>> parent_outbound_;
+    bool parent_send_in_flight_{false};
 };

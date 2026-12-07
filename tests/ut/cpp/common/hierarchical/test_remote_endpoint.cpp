@@ -419,7 +419,7 @@ public:
         return true;
     }
 
-    std::vector<uint8_t> wait_for_reply(remote_l3::FrameType frame_type, uint64_t sequence) override {
+    std::vector<uint8_t> wait_for_reply(remote_l3::FrameType frame_type, uint64_t sequence, double = -1.0) override {
         auto submitted = remote_l3::decode_frame(last_frame);
         EXPECT_EQ(submitted.header.sequence, sequence);
         if (submitted.header.frame_type == remote_l3::FrameType::CONTROL) {

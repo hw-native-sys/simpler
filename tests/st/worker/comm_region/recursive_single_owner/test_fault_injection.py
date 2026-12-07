@@ -32,6 +32,7 @@ from ._helpers import (
 def _l3(platform: str, device_id: int) -> Worker:
     worker = Worker(
         level=3,
+        l2_transport="mailbox",
         device_ids=[int(device_id)],
         num_sub_workers=0,
         platform=platform,

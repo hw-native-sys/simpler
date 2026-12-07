@@ -29,7 +29,9 @@ class RemoteL3Transport {
 public:
     virtual ~RemoteL3Transport() = default;
     virtual void submit_frame(const std::vector<uint8_t> &frame) = 0;
-    virtual std::vector<uint8_t> wait_for_reply(remote_l3::FrameType frame_type, uint64_t sequence) = 0;
+    virtual std::vector<uint8_t>
+    wait_for_reply(remote_l3::FrameType frame_type, uint64_t sequence, double timeout_s = -1.0) = 0;
+    virtual double command_timeout_s() const { return 30.0; }
     virtual void submit_progress_frame(const std::vector<uint8_t> &frame) = 0;
     virtual bool supports_deferred_progress() const { return false; }
     virtual bool try_submit_progress_frame(const std::vector<uint8_t> &frame) {
@@ -58,7 +60,9 @@ public:
     void expect_hello_ready(uint64_t session_id, int32_t worker_id, const std::string &comm_profile);
     void request_task_cancel(const remote_l3::FrameHeader &header) override;
     void submit_frame(const std::vector<uint8_t> &frame) override;
-    std::vector<uint8_t> wait_for_reply(remote_l3::FrameType frame_type, uint64_t sequence) override;
+    std::vector<uint8_t>
+    wait_for_reply(remote_l3::FrameType frame_type, uint64_t sequence, double timeout_s = -1.0) override;
+    double command_timeout_s() const override { return runtime_timeout_s_; }
     void submit_progress_frame(const std::vector<uint8_t> &frame) override;
     bool poll_progress_reply(remote_l3::FrameType frame_type, uint64_t sequence, std::vector<uint8_t> &reply) override;
     void shutdown() override;
@@ -175,7 +179,8 @@ public:
     ~MpiGroupMailboxTransport() override;
 
     void submit_frame(const std::vector<uint8_t> &frame) override;
-    std::vector<uint8_t> wait_for_reply(remote_l3::FrameType frame_type, uint64_t sequence) override;
+    std::vector<uint8_t>
+    wait_for_reply(remote_l3::FrameType frame_type, uint64_t sequence, double timeout_s = -1.0) override;
     void submit_progress_frame(const std::vector<uint8_t> &frame) override;
     bool poll_progress_reply(remote_l3::FrameType frame_type, uint64_t sequence, std::vector<uint8_t> &reply) override;
     bool supports_group_batch() const override { return true; }
@@ -234,6 +239,9 @@ public:
     void request_peer_cancel(RunId run_id) override;
     void shutdown_child() override;
     void control_prepare(const uint8_t *digest) override;
+    uint64_t control_committed_device_memory() override;
+    DeviceMemoryInfo control_device_memory_info() override;
+    DfxFlushReport control_dfx_flush(double timeout_s) override;
     void control_remote_prepare_register(
         remote_l3::RemoteRegistryTarget target_registry, CallableKind callable_kind, const uint8_t *digest,
         const void *payload, size_t payload_size
@@ -299,7 +307,8 @@ private:
     void finish_progress_command(uint64_t sequence);
     bool try_post_pending_task();
     remote_l3::ControlReplyPayload run_control(
-        remote_l3::ControlName control_name, const std::vector<uint8_t> &command_bytes, bool group_target = false
+        remote_l3::ControlName control_name, const std::vector<uint8_t> &command_bytes, bool group_target = false,
+        double timeout_s = -1.0
     );
 };
 

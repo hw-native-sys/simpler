@@ -41,7 +41,14 @@ def _prewarmed_l3_entry(platform: str, runtime: str, device_id: int, result_queu
     result: dict[str, object] = {}
     worker = None
     try:
-        worker = Worker(level=3, device_ids=[device_id], num_sub_workers=0, platform=platform, runtime=runtime)
+        worker = Worker(
+            level=3,
+            l2_transport="mailbox",
+            device_ids=[device_id],
+            num_sub_workers=0,
+            platform=platform,
+            runtime=runtime,
+        )
         config = CallConfig()
         config.runtime_env.ring_task_window = 64
         worker.init(prewarm_config=config)

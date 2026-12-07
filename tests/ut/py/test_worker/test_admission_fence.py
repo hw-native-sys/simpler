@@ -79,6 +79,7 @@ def ready_worker(monkeypatch):
     install_fake_chip(monkeypatch)
     w = Worker(
         level=3,
+        l2_transport="mailbox",
         device_ids=[0],
         platform=SIM_PLATFORM,
         runtime=SIM_RUNTIME,

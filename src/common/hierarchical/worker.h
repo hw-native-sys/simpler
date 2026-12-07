@@ -215,6 +215,12 @@ public:
         return manager_.control_remote_domain(worker_id, control_name, command_bytes, group_target);
     }
 
+    std::vector<uint8_t> remote_l2_memory_control(
+        int worker_id, remote_l3::ControlName control_name, const std::vector<uint8_t> &command_bytes
+    ) {
+        return manager_.control_remote_l2_memory(worker_id, control_name, command_bytes);
+    }
+
     // Device memory on a next-level worker. The Worker is the sole owner of buffer lifecycle; the
     // Python Orchestrator's malloc/free/copy are thin wrappers that route back here. Each resolves
     // the target worker thread and forwards to its control-plane op (CTRL_MALLOC / FREE / COPY).

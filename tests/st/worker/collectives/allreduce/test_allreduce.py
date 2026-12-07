@@ -555,6 +555,7 @@ def _run_rejected_domain_case(case, platform, device_ids, request, monkeypatch):
     rank_logs, captured_logs, primary_error = {}, {}, None
     worker = Worker(
         level=3,
+        l2_transport="mailbox",
         platform=platform,
         runtime=case._st_runtime,
         device_ids=device_ids,

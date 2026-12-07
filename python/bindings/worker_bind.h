@@ -368,6 +368,29 @@ inline void bind_worker(nb::module_ &m) {
         .def("bootstrap", &MpiDirectProgress::bootstrap, nb::call_guard<nb::gil_scoped_release>())
         .def("drain", &MpiDirectProgress::drain, nb::call_guard<nb::gil_scoped_release>())
         .def("fail", &MpiDirectProgress::fail, nb::call_guard<nb::gil_scoped_release>())
+        .def("bind_parent", &MpiDirectProgress::bind_parent)
+        .def(
+            "send_to_parent",
+            [](MpiDirectProgress &progress, int tag, nb::bytes frame, double timeout_s) {
+                const auto *first = reinterpret_cast<const uint8_t *>(frame.c_str());
+                std::vector<uint8_t> bytes(first, first + frame.size());
+                nb::gil_scoped_release release;
+                progress.send_to_parent(tag, std::move(bytes), timeout_s);
+            }
+        )
+        .def(
+            "receive_from_parent",
+            [](MpiDirectProgress &progress, double timeout_s, bool health) -> nb::object {
+                std::optional<std::pair<int, std::vector<uint8_t>>> received;
+                {
+                    nb::gil_scoped_release release;
+                    received = progress.receive_from_parent(timeout_s, health);
+                }
+                if (!received) return nb::none();
+                const auto &[tag, frame] = *received;
+                return nb::make_tuple(tag, nb::bytes(reinterpret_cast<const char *>(frame.data()), frame.size()));
+            }
+        )
         .def("request_scheduler_abort", &MpiDirectProgress::request_scheduler_abort);
 #endif
 
@@ -1008,6 +1031,22 @@ inline void bind_worker(nb::module_ &m) {
             nb::arg("worker_id"), nb::arg("control_name"), nb::arg("command"), nb::arg("group_target") = false,
             "Send one Global CommDomain control to a remote L3 endpoint. With group_target, a "
             "group-capable transport delivers the control to every rank of the worker's group."
+        )
+        .def(
+            "remote_l2_memory_control",
+            [](Worker &self, int worker_id, uint32_t control_name, nb::bytes command) {
+                const auto *begin = reinterpret_cast<const uint8_t *>(command.c_str());
+                const std::vector<uint8_t> command_bytes(begin, begin + command.size());
+                std::vector<uint8_t> result;
+                {
+                    nb::gil_scoped_release release;
+                    result = self.remote_l2_memory_control(
+                        worker_id, static_cast<remote_l3::ControlName>(control_name), command_bytes
+                    );
+                }
+                return nb::bytes(reinterpret_cast<const char *>(result.data()), result.size());
+            },
+            nb::arg("worker_id"), nb::arg("control_name"), nb::arg("command")
         )
         .def(
             "broadcast_unregister_all",

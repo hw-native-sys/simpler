@@ -184,6 +184,7 @@ def run(
 
     worker = Worker(
         level=3,
+        l2_transport="mailbox",
         platform=platform,
         runtime="tensormap_and_ringbuffer",
         device_ids=device_ids,

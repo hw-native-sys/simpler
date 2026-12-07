@@ -94,14 +94,27 @@ class TestCommittedDeviceMemory:
         with pytest.raises(RuntimeError, match="READY"):
             memory.malloc(1)
 
-    def test_l3_memory_is_bound_to_its_child_rank(self):
+    @pytest.mark.parametrize("transport", ["mailbox", None], ids=["mailbox", "default-mpi"])
+    def test_l3_memory_is_bound_to_its_child_rank(self, transport):
+        from simpler.mpi_direct_worker_launch import _check_mpi_launch
         from simpler.worker import Worker
+
+        if transport is None:
+            try:
+                _check_mpi_launch()
+            except (RuntimeError, ImportError, OSError) as exc:
+                pytest.skip(f"Direct MPI launch unavailable: {exc}")
 
         platform = "a2a3sim"
         _sim_binaries(platform)
         with (
             Worker(
-                level=3, device_ids=[3, 1], num_sub_workers=0, platform=platform, runtime="tensormap_and_ringbuffer"
+                level=3,
+                l2_transport=transport,
+                device_ids=[3, 1],
+                num_sub_workers=0,
+                platform=platform,
+                runtime="tensormap_and_ringbuffer",
             ) as worker,
             _make_l2_worker(platform) as other,
         ):
@@ -122,6 +135,12 @@ class TestCommittedDeviceMemory:
             assert handle.nbytes == 13
             assert worker.committed_device_memory(0) >= baseline[0] + 13
             assert worker.committed_device_memory(1) == baseline[1]
+
+            def check_accounting(orch, _args, _config):
+                for rank in (0, 1):
+                    assert orch.committed_device_memory(rank) == worker.committed_device_memory(rank)
+
+            worker.run(check_accounting)
             with pytest.raises(ValueError):
                 second.free(handle)
             with pytest.raises(ValueError):
@@ -148,7 +167,48 @@ class TestCommittedDeviceMemory:
         worker = Worker(level=3, num_sub_workers=0)
         worker.init()
         try:
-            with pytest.raises(NotImplementedError, match="requires at least one forked chip worker"):
+            with pytest.raises(NotImplementedError, match="requires at least one chip worker"):
                 worker.committed_device_memory()
         finally:
             worker.close()
+
+
+@pytest.mark.parametrize("lose_reply", [False, True], ids=["before-delivery", "after-release"])
+def test_mpi_device_free_retries_the_same_allocation(monkeypatch, lose_reply):
+    from simpler.mpi_direct_worker_launch import _check_mpi_launch
+    from simpler.remote_l3_protocol import ControlName
+    from simpler.worker import Worker
+
+    try:
+        _check_mpi_launch()
+    except (RuntimeError, ImportError, OSError) as exc:
+        pytest.skip(f"Direct MPI launch unavailable: {exc}")
+    _sim_binaries("a2a3sim")
+    with Worker(level=3, device_ids=[0], num_sub_workers=0, platform="a2a3sim") as worker:
+        worker.init()
+        memory = worker.device_memory(worker_id=0)
+        baseline = worker.committed_device_memory(0)
+        buf = memory.malloc(128)
+        control = worker._mpi_device_control
+        releases = []
+
+        def interrupt_once(rank, command, payload):
+            if command == ControlName.FREE_REMOTE_BUFFER:
+                releases.append((rank, payload))
+                if len(releases) == 1:
+                    if lose_reply:
+                        control(rank, command, payload)
+                    raise RuntimeError("release interrupted")
+            return control(rank, command, payload)
+
+        monkeypatch.setattr(worker, "_mpi_device_control", interrupt_once)
+        with pytest.raises(RuntimeError, match="release interrupted"):
+            memory.free(buf)
+        with pytest.raises(ValueError, match="not a live device allocation"):
+            worker.copy_to(buf, bytearray(1))
+        assert worker.committed_device_memory(0) == baseline + (0 if lose_reply else 128)
+        memory.free(buf)
+        assert len(releases) == 2 and releases[0] == releases[1]
+        assert worker.committed_device_memory(0) == baseline
+        with pytest.raises(ValueError, match="not a live device allocation"):
+            memory.free(buf)

@@ -89,6 +89,10 @@ class ControlName(enum.IntEnum):
     COPY_TO_DOMAIN = 16
     COPY_FROM_DOMAIN = 17
     UNMAP_DOMAIN = 31
+    DEVICE_MEMORY_INFO = 32
+    FLUSH_DIAGNOSTICS = 33
+    ALLOC_L2_DEVICE_BUFFER = 34
+    COMMITTED_DEVICE_MEMORY = 35
 
 
 class RemoteRegistryTarget(enum.IntEnum):

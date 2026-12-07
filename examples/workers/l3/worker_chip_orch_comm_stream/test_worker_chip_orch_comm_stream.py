@@ -110,6 +110,7 @@ def run_closed_loop_stream(platform: str, device_id: int) -> None:
     chip_callable = _build_chip_callable(platform)
     worker = Worker(
         level=3,
+        l2_transport="mailbox",
         device_ids=[int(device_id)],
         num_sub_workers=0,
         platform=platform,

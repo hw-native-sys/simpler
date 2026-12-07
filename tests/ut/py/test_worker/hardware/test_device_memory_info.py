@@ -36,7 +36,7 @@ def _make_worker(*, level: int, platform: str, runtime: str, device_id: int):
     common = {"level": level, "platform": platform, "runtime": runtime}
     if level == 2:
         return Worker(device_id=device_id, **common)
-    return Worker(device_ids=[device_id], num_sub_workers=0, **common)
+    return Worker(l2_transport="mailbox", device_ids=[device_id], num_sub_workers=0, **common)
 
 
 def _acl_memory_info() -> tuple[int, int]:

@@ -15,6 +15,7 @@ import shutil
 import struct
 import subprocess
 import sys
+from multiprocessing.shared_memory import SharedMemory
 from pathlib import Path
 
 import _task_interface
@@ -23,6 +24,7 @@ from simpler.mpi_direct_supervisor import _detect_launcher_family
 from simpler.task_interface import CallConfig, DataType, TaskArgs, TensorArgType, _bind_host_log_session_directory
 from simpler.worker import Worker
 
+from simpler_setup import SceneTestLevel, scene_level
 from simpler_setup.torch_interop import make_tensor_arg
 
 from .main import N_COLS, N_ROWS, build_chip_callable
@@ -84,6 +86,7 @@ def _check_exec_heap_slices(st_platform, st_device_ids):
         runtime="tensormap_and_ringbuffer",
         device_ids=[int(device) for device in st_device_ids],
         num_sub_workers=1,
+        l2_transport="mailbox",
         heap_ring_size=512 * 1024,
     )
     chip_handle = worker.register(build_chip_callable(st_platform))
@@ -135,11 +138,7 @@ def _check_exec_heap_slices(st_platform, st_device_ids):
 _MPI_DISPATCH_SKIP = "standalone Direct MPI requires Linux, native MPICH and mpi4py"
 
 
-@pytest.mark.platforms(["a2a3sim", "a2a3"])
-@pytest.mark.coverage_skip(platforms=["a2a3"], reason=_MPI_DISPATCH_SKIP)
-@pytest.mark.runtime("tensormap_and_ringbuffer")
-@pytest.mark.device_count(1)
-def test_direct_mpi_chip_dispatch(st_platform, st_device_ids):
+def _require_direct_mpi():
     mpirun = shutil.which("mpirun")
     if (
         sys.platform != "linux"
@@ -149,6 +148,211 @@ def test_direct_mpi_chip_dispatch(st_platform, st_device_ids):
         or _detect_launcher_family(mpirun) != "mpich"
     ):
         pytest.skip(_MPI_DISPATCH_SKIP)
+
+
+@pytest.mark.platforms(["a2a3sim", "a2a3"])
+@pytest.mark.coverage_skip(platforms=["a2a3"], reason=_MPI_DISPATCH_SKIP)
+@pytest.mark.runtime("tensormap_and_ringbuffer")
+@pytest.mark.device_count(1)
+def test_direct_mpi_host_buffer_reuse(st_platform, st_device_ids, capsys):
+    _require_direct_mpi()
+    _check_direct_mpi_host_buffers(st_platform, st_device_ids, capsys)
+
+
+@scene_level(SceneTestLevel.NETWORK1)
+@pytest.mark.platforms(["a2a3"])
+@pytest.mark.runtime("tensormap_and_ringbuffer")
+@pytest.mark.device_count(1)
+@pytest.mark.network1_remote_device_count(1)
+def test_direct_mpi_remote_host_buffer_reuse(
+    st_platform, st_device_ids, st_network1_peer, st_network1_remote_device_ids, st_network1_logs, capsys
+):
+    _require_direct_mpi()
+    controller_host = os.environ.get("NETWORK1_LOCAL_IP")
+    mpi_python = os.environ.get("NETWORK1_MPI_PYTHON")
+    if not controller_host or not mpi_python:
+        pytest.skip("NETWORK1_LOCAL_IP and NETWORK1_MPI_PYTHON are required")
+    remote_host = st_network1_peer.endpoint.rsplit(":", 1)[0]
+    _check_direct_mpi_host_buffers(
+        st_platform,
+        [*st_device_ids, *st_network1_remote_device_ids],
+        capsys,
+        controller_host=controller_host,
+        device_ips=[None, remote_host],
+        mpi_python_executable=mpi_python,
+        startup_timeout_s=st_network1_peer.session_timeout_s,
+    )
+
+
+def _check_direct_mpi_host_buffers(platform, device_ids, capsys, **placement):
+    shape = (N_ROWS, N_COLS)
+    count = N_ROWS * N_COLS
+    payload = struct.Struct(f"{count}f")
+    sentinel = payload.pack(*([-77.0] * count))
+
+    with Worker(level=3, platform=platform, device_ids=list(device_ids), **placement) as worker:
+        chip = worker.register(build_chip_callable(platform))
+        worker.init()
+        launch = worker._owned_mpi_launch
+        assert launch is not None
+        local_host = placement.get("controller_host", "127.0.0.1")
+        hosts = [host or local_host for host in placement.get("device_ips", [None] * len(device_ids))]
+        routes = {spec.worker_id: (spec.host, spec.device_ids[0]) for spec in launch.topology.executors}
+        assert routes == dict(enumerate(zip(hosts, device_ids)))
+
+        lhs, rhs, out = buffers = [worker.create_buffer(payload.size) for _ in range(3)]
+        assert lhs.shm is not None and rhs.shm is not None and out.shm is not None
+        names = [lhs.shm.name, rhs.shm.name, out.shm.name]
+
+        def submit(orch, request, config):
+            task = TaskArgs()
+            task.add_tensor(lhs.tensor(shape, DataType.FLOAT32), TensorArgType.INPUT)
+            task.add_tensor(rhs.tensor(shape, DataType.FLOAT32), TensorArgType.INPUT)
+            task.add_tensor(out.tensor(shape, DataType.FLOAT32), TensorArgType.OUTPUT_EXISTING)
+            orch.submit_next_level(chip, task, config, worker=request.scalar(0))
+
+        for round_index in range(4):
+            for target, (host, device) in routes.items():
+                value = float(2 * round_index + target + 1)
+                ctypes.memmove(lhs.base, payload.pack(*([value] * count)), payload.size)
+                ctypes.memmove(rhs.base, payload.pack(*([3.0] * count)), payload.size)
+                ctypes.memmove(out.base, sentinel, payload.size)
+                request = TaskArgs()
+                request.add_scalar(target)
+                worker.run(submit, args=request)
+                assert ctypes.string_at(out.base, payload.size) == payload.pack(*([value + 3.0] * count)), (
+                    round_index,
+                    target,
+                )
+                print(f"round={round_index + 1} worker={target} host={host} device={device} golden={value + 3:g}")
+
+        # A handle from a retired Run must still be rejected after Host Buffer binding.
+        # Without the explicit edge, these tasks use no producer-owned tensor.
+        producers = []
+
+        def remember(orch, _args, config):
+            task = TaskArgs()
+            for index, buffer in enumerate(buffers):
+                access = TensorArgType.OUTPUT_EXISTING if index == 2 else TensorArgType.INPUT
+                task.add_tensor(buffer.tensor(shape, DataType.FLOAT32), access)
+            producers.append(orch.submit_next_level(chip, task, config, worker=0))
+
+        worker.run(remember)
+
+        for dep_method in ("add_dep", "add_dep_wait"):
+            for submit_group in (False, True):
+
+                def reject_stale_dep(orch, _args, config, dep_method=dep_method, submit_group=submit_group):
+                    task = TaskArgs()
+                    for index, buffer in enumerate(buffers):
+                        access = TensorArgType.OUTPUT_EXISTING if index == 2 else TensorArgType.INPUT
+                        task.add_tensor(buffer.tensor(shape, DataType.FLOAT32), access)
+                    getattr(task, dep_method)(producers[0])
+                    if submit_group:
+                        orch.submit_next_level_group(chip, [task], config, workers=[0])
+                    else:
+                        orch.submit_next_level(chip, task, config, worker=0)
+
+                with pytest.raises(ValueError, match="explicit dependency belongs to another run"):
+                    worker.run(reject_stale_dep)
+
+        for buffer, name in zip(buffers, names):
+            worker.release_buffer(buffer)
+            assert buffer.closed
+            with pytest.raises(FileNotFoundError):
+                SharedMemory(name=name).close()
+        print(f"Released and unlinked {len(buffers)} Host Buffers")
+
+    captured = capsys.readouterr()
+    assert "Worker.release_buffer(identity=" not in captured.err, captured.err
+    with capsys.disabled():
+        print(captured.out, end="")
+
+
+@pytest.mark.platforms(["a2a3sim"])
+@pytest.mark.runtime("tensormap_and_ringbuffer")
+@pytest.mark.device_count(2)
+def test_two_default_mpi_workers_run_independently(st_device_ids):
+    mpirun = shutil.which("mpirun")
+    if (
+        sys.platform != "linux"
+        or mpirun is None
+        or not hasattr(_task_interface, "_MpiDirectProgress")
+        or importlib.util.find_spec("mpi4py") is None
+        or _detect_launcher_family(mpirun) != "mpich"
+    ):
+        pytest.skip(_MPI_DISPATCH_SKIP)
+    script = (
+        "import sys\n"
+        "from examples.workers.l3.multi_chip_dispatch.test_multi_chip_dispatch import _check_two_mpi_workers\n"
+        "_check_two_mpi_workers(*(int(device) for device in sys.argv[1:]))"
+    )
+    subprocess.run([sys.executable, "-c", script, *map(str, st_device_ids)], check=True, timeout=150)
+
+
+def _check_two_mpi_workers(first_id, second_id):
+    workers = [
+        Worker(level=3, platform="a2a3sim", device_ids=[first_id], collect_across_runs=True),
+        Worker(level=3, platform="a2a3sim", device_ids=[second_id], num_sub_workers=1),
+    ]
+    shape = (N_ROWS, N_COLS)
+    payload = struct.Struct(f"<{N_ROWS * N_COLS}f")
+    expected_subworker_output = payload.pack(*([11.0] * (N_ROWS * N_COLS)))
+    chip = build_chip_callable("a2a3sim")
+
+    def verify_with_subworker(args):
+        assert bytes(args[0].buffer) == expected_subworker_output
+
+    def submit(worker, handle, values, verify=None):
+        def graph(orch, _args, config):
+            task = TaskArgs()
+            for index, buffer in enumerate(values):
+                access = TensorArgType.OUTPUT_EXISTING if index == 2 else TensorArgType.INPUT
+                task.add_tensor(buffer.tensor(shape, DataType.FLOAT32), access)
+            orch.submit_next_level(handle, task, config, worker=0)
+            if verify is not None:
+                check = TaskArgs()
+                check.add_tensor(values[-1].tensor(shape, DataType.FLOAT32), TensorArgType.INPUT)
+                orch.submit_sub(verify, check)
+
+        return worker.submit(graph)
+
+    try:
+        handles = [worker.register(chip) for worker in workers]
+        verify_handle = workers[1].register(verify_with_subworker)
+        workers[0].init()
+        workers[1].init(prewarm_config=CallConfig())
+        assert all(worker._mpi_direct_worker_ids == [0] and not worker._chip_pids for worker in workers)
+        launch = workers[0]._owned_mpi_launch
+        assert launch is not None and launch.topology.executors[0].collect_across_runs
+        buffers = []
+        for worker, rhs in zip(workers, (5.0, 9.0)):
+            values = [worker.create_buffer(payload.size) for _ in range(3)]
+            for buffer, value in zip(values, (2.0, rhs, 0.0)):
+                ctypes.memmove(buffer.base, payload.pack(*([value] * (N_ROWS * N_COLS))), payload.size)
+            buffers.append(values)
+        runs = [submit(worker, handle, values) for worker, handle, values in zip(workers, handles, buffers)]
+        for run in runs:
+            run.wait()
+        for values, expected in zip(buffers, (7.0, 11.0)):
+            assert payload.unpack(ctypes.string_at(values[-1].base, payload.size)) == (expected,) * (N_ROWS * N_COLS)
+        with pytest.raises(RuntimeError, match="no remaining budget"):
+            workers[0].flush_diagnostics(timeout=0)
+        workers[0].flush_diagnostics(timeout=5)
+        workers[0].close()
+        ctypes.memset(buffers[1][-1].base, 0, payload.size)
+        submit(workers[1], handles[1], buffers[1], verify_handle).wait()
+    finally:
+        for worker in reversed(workers):
+            worker.close()
+
+
+@pytest.mark.platforms(["a2a3sim", "a2a3"])
+@pytest.mark.coverage_skip(platforms=["a2a3"], reason=_MPI_DISPATCH_SKIP)
+@pytest.mark.runtime("tensormap_and_ringbuffer")
+@pytest.mark.device_count(1)
+def test_direct_mpi_chip_dispatch(st_platform, st_device_ids):
+    _require_direct_mpi()
     script = (
         "import sys\n"
         "from examples.workers.l3.multi_chip_dispatch.test_multi_chip_dispatch import _check_direct_mpi_chip_dispatch\n"
@@ -174,12 +378,18 @@ def _check_direct_mpi_chip_dispatch(platform, device_id):
         level=3,
         platform=platform,
         runtime="tensormap_and_ringbuffer",
-        controller_host="127.0.0.1",
         device_ids=[device_id],
+        num_sub_workers=2,
     )
     chip = build_chip_callable(platform)
     first = worker.register(chip)
     second = worker.register(chip)
+
+    def verify_shared(args):
+        values = torch.frombuffer(args[0].buffer, dtype=torch.float32)
+        assert bool(torch.all(values == 7.0))
+
+    verify = worker.register(verify_shared)
 
     def run(handle, left, right, expected, tag=TensorArgType.INPUT):
         out.fill_(-77)
@@ -196,10 +406,34 @@ def _check_direct_mpi_chip_dispatch(platform, device_id):
 
     try:
         worker.init()
+        assert worker._mpi_direct_worker_ids == [0]
+        if platform.endswith("sim"):
+            with pytest.raises(NotImplementedError, match="device_memory_info"):
+                worker.device_memory_info()
+        else:
+            info = worker.device_memory_info()
+            assert 0 <= info.free_bytes <= info.total_bytes and info.total_bytes > 0
+            assert tuple(info) == (info.free_bytes, info.total_bytes)
         run(first, lhs, rhs, 7)
         run(first, lhs, lhs, 4, tag=TensorArgType.NO_DEP)
         worker.unregister(first)
         run(second, lhs, rhs, 7)
+
+        def read_shared(orch, _args, _cfg):
+            check = TaskArgs()
+            check.add_tensor(make_tensor_arg(worker, out))
+            orch.submit_sub(verify, check)
+            orch.submit_sub_group(verify, [check, check])
+
+        worker.run(read_shared)
+
+        def reject_private(orch, _args, _cfg):
+            private = TaskArgs()
+            private.add_tensor(make_tensor_arg(worker, torch.zeros(shape)))
+            orch.submit_sub(verify, private)
+
+        with pytest.raises(ValueError, match="exec SubWorker requires"):
+            worker.run(reject_private)
 
         def reject(orch, _args, config):
             task = TaskArgs()

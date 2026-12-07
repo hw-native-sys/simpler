@@ -1441,3 +1441,75 @@ def test_borrowed_session_commit_and_revocation(monkeypatch, scenario):
                 error and ("borrowed" in message or "differs" in message)
                 for error, message, _ in results[1:repeated] + results[repeated + 1 :]
             )
+
+
+@pytest.mark.parametrize("failure", ["borrow", "before-free", "after-free"])
+def test_session_cleanup_after_device_free_failure(monkeypatch, failure):
+    from simpler_setup.runtime_builder import RuntimeBuilder  # noqa: PLC0415
+
+    try:
+        RuntimeBuilder(platform="a2a3sim").get_binaries("tensormap_and_ringbuffer")
+    except FileNotFoundError as exc:
+        pytest.skip(f"a2a3sim runtime binaries unavailable: {exc}")
+    with Worker(level=2, platform="a2a3sim", runtime="tensormap_and_ringbuffer", device_id=0) as worker:
+        worker.init()
+        baseline = worker.committed_device_memory()
+        chip = worker._chip_worker
+        assert chip is not None
+        native_free = type(chip).free
+        releases = []
+        token = 1 << 63
+
+        def fail_once(chip, ptr):
+            releases.append(ptr)
+            if len(releases) == 1:
+                if failure == "borrow":
+                    chip._vmm_borrow(ptr, 128, token, True)
+                    try:
+                        return native_free(chip, ptr)
+                    finally:
+                        chip._vmm_borrow(ptr, 128, token, False)
+                if failure == "after-free":
+                    native_free(chip, ptr)
+                raise RuntimeError("unknown native release outcome")
+            return native_free(chip, ptr)
+
+        free = (wire.ControlName.FREE_REMOTE_BUFFER, struct.pack("<iQQ", 0, 1, 1))
+        controls = [
+            (wire.ControlName.ALLOC_L2_DEVICE_BUFFER, struct.pack("<Q", 128)),
+            free,
+            (wire.ControlName.COPY_FROM_REMOTE, struct.pack("<iQQQQ", 0, 1, 1, 0, 1)),
+            free,
+            free,
+        ]
+        frames = [
+            wire.Frame(
+                wire.FrameHeader(wire.FrameType.CONTROL, 1, 0, seq), struct.pack("<III", name, 1, len(raw)) + raw
+            )
+            for seq, (name, raw) in enumerate(controls, 1)
+        ]
+        frames.append(wire.Frame(wire.FrameHeader(wire.FrameType.SHUTDOWN, 1, 0, 6), b""))
+        replies = []
+
+        def send(_conn, header, payload):
+            if header.frame_type is wire.FrameType.CONTROL_REPLY:
+                _, _, _, error, size = struct.unpack_from("<QIIiI", payload)
+                replies.append((error, payload[24 : 24 + size].decode(), worker.committed_device_memory()))
+
+        requests = iter(frames)
+        monkeypatch.setattr(type(chip), "free", fail_once)
+        monkeypatch.setattr(remote_l3_session, "read_frame", lambda _conn: next(requests))
+        monkeypatch.setattr(remote_l3_session, "send_frame", send)
+        remote_l3_session._run_command_loop(cast(Any, None), _manifest(remote_worker_level=2), worker)
+        assert replies[0][0] == 0 and replies[0][2] == baseline + 128
+        assert replies[2][0] and "released buffer" in replies[2][1]
+        if failure == "borrow":
+            assert replies[1][0] and "still in use" in replies[1][1]
+            assert releases == [releases[0], releases[0]]
+            assert replies[3:] == [(0, "", baseline), (0, "", baseline)]
+        else:
+            assert replies[1][0] and "unknown native release outcome" in replies[1][1]
+            assert all(error and "not a live device allocation" in msg for error, msg, _ in replies[3:])
+            assert len(releases) == 1
+            assert worker.committed_device_memory() == baseline + (128 if failure == "before-free" else 0)
+    assert not chip.initialized

@@ -3131,6 +3131,7 @@ def _create_standalone_worker(group, level, args, selected_by_cls):
         device_ids = list(range(args.device, args.device + max_devices))
     worker = Worker(
         level=3,
+        l2_transport="mailbox",
         device_ids=device_ids,
         num_sub_workers=max_subs,
         platform=args.platform,

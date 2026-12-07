@@ -2196,6 +2196,7 @@ NB_MODULE(_task_interface, m) {
     // silently — struct layouts differ and fields read as garbage.
     m.attr("__build_commit__") = SIMPLER_BUILD_COMMIT;
 
+    nb::exception<DeviceBufferInUse>(m, "_DeviceBufferInUse", PyExc_RuntimeError);
     nb::exception<ExecutionContextRefused>(m, "ExecutionContextRefused", PyExc_RuntimeError);
     nb::exception<RunPreparationRefused>(m, "RunPreparationRefused", PyExc_RuntimeError);
 
@@ -2948,6 +2949,23 @@ NB_MODULE(_task_interface, m) {
     nb::class_<TaskArgs>(m, "TaskArgs", nb::is_weak_referenceable())
         .def(nb::init<>())
         .def("_with_scalar_values", &TaskArgs::with_scalar_values, nb::arg("values"))
+        .def(
+            "_with_tensor_views",
+            [](const TaskArgs &self, const nb::dict &views) {
+                TaskArgs result = self;
+                for (auto [key, value] : views) {
+                    const size_t index = nb::cast<size_t>(key);
+                    if (index >= static_cast<size_t>(self.tensor_count()))
+                        throw std::out_of_range("TaskArgs tensor index");
+                    const auto view = nb::cast<Tensor>(value);
+                    validate_tensor(view);
+                    check_access_subset(view.buffer.access, self.tag(static_cast<int32_t>(index)));
+                    result.set_tensor(index, view);
+                }
+                return result;
+            },
+            nb::arg("views")
+        )
         .def(
             "with_ccu_bindings",
             [](const TaskArgs &self, nb::list entries) {

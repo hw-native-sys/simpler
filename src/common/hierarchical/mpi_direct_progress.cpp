@@ -51,9 +51,46 @@ void MpiDirectProgress::check_main_owner() const {
     }
 }
 
-void MpiDirectProgress::fail(const std::string &reason) {
-    hub_->fail(reason);
-    failed_.store(true, std::memory_order_release);
+void MpiDirectProgress::fail(const std::string &reason) { record_failure(reason); }
+
+bool MpiDirectProgress::record_failure(const std::string &reason) {
+    {
+        std::lock_guard lock(parent_mu_);
+        if (failed_.load(std::memory_order_relaxed)) return false;
+        hub_->fail(reason);
+        failed_.store(true, std::memory_order_release);
+    }
+    parent_cv_.notify_all();
+    return true;
+}
+
+void MpiDirectProgress::bind_parent(int rank) {
+    check_main_owner();
+    if (rank < 0 || parent_rank_ >= 0) throw std::invalid_argument("Invalid MPI parent route");
+    parent_rank_ = rank;
+}
+
+void MpiDirectProgress::send_to_parent(int tag, Bytes bytes, double timeout_s) {
+    if (parent_rank_ < 0) throw std::logic_error("MPI parent route was not configured");
+    std::unique_lock lock(parent_mu_);
+    const bool ready = parent_cv_.wait_for(lock, std::chrono::duration<double>(timeout_s), [this] {
+        return failed_.load(std::memory_order_acquire) || !parent_outbound_;
+    });
+    rethrow_failure();
+    if (!ready) throw std::runtime_error("MPI parent send queue timed out");
+    parent_outbound_.emplace(tag, std::move(bytes));
+}
+
+std::optional<std::pair<int, MpiDirectProgress::Bytes>>
+MpiDirectProgress::receive_from_parent(double timeout_s, bool health) {
+    if (parent_rank_ < 0) throw std::logic_error("MPI parent route was not configured");
+    std::unique_lock lock(parent_mu_);
+    auto &inbound = health ? parent_health_inbound_ : parent_inbound_;
+    parent_cv_.wait_for(lock, std::chrono::duration<double>(timeout_s), [this, &inbound] {
+        return failed_.load(std::memory_order_acquire) || inbound.has_value();
+    });
+    rethrow_failure();
+    return std::exchange(inbound, std::nullopt);
 }
 
 bool MpiDirectProgress::request_scheduler_abort() {
@@ -69,8 +106,7 @@ void MpiDirectProgress::abort_if_requested() noexcept {
 }
 
 void MpiDirectProgress::transport_failure(const char *message) noexcept {
-    if (failed_.load(std::memory_order_acquire)) return;
-    fail(message);
+    if (!record_failure(message)) return;
     std::fprintf(stderr, "MPI progress failure: %s\n", message);
     std::fflush(stderr);
     if (job_abort_enabled_) {
@@ -104,8 +140,9 @@ void MpiDirectProgress::bootstrap(double timeout_s) {
 
 void MpiDirectProgress::drain(double timeout_s) {
     drive_until(timeout_s, "MPI shutdown drain", [this] {
+        std::lock_guard lock(parent_mu_);
         return sends_.empty() && shutdown_pending_.empty() && receive_ == MPI_REQUEST_NULL &&
-               hub_->pending_frame_bytes() == 0;
+               hub_->pending_frame_bytes() == 0 && !parent_outbound_;
     });
 }
 
@@ -126,10 +163,26 @@ void MpiDirectProgress::post_one() {
     }
 }
 
+void MpiDirectProgress::post_parent_frame() {
+    if (parent_rank_ < 0 || parent_send_in_flight_) return;
+    std::optional<std::pair<int, Bytes>> frame;
+    {
+        std::lock_guard lock(parent_mu_);
+        frame = std::exchange(parent_outbound_, std::nullopt);
+    }
+    if (!frame) return;
+    parent_cv_.notify_all();
+    auto &send = sends_.emplace_back();
+    send.bytes = std::move(frame->second);
+    parent_send_in_flight_ = true;
+    start_send(parent_rank_, static_cast<MpiDirectTag>(frame->first), send.bytes, send.request);
+}
+
 void MpiDirectProgress::post() noexcept {
     abort_if_requested();
     if (failed_.load(std::memory_order_acquire)) return;
     try {
+        post_parent_frame();
         for (int posted = 0; posted < 8 && hub_->pending_frame_bytes(); ++posted) {
             const auto before = sends_.size();
             post_one();
@@ -143,6 +196,16 @@ void MpiDirectProgress::post() noexcept {
 void MpiDirectProgress::handle_receive() {
     const auto tag = static_cast<MpiDirectTag>(source_.MPI_TAG);
     const auto source = source_.MPI_SOURCE;
+    if (source == parent_rank_) {
+        {
+            std::lock_guard lock(parent_mu_);
+            auto &inbound = tag == MpiDirectTag::HEALTH ? parent_health_inbound_ : parent_inbound_;
+            if (inbound) throw std::runtime_error("MPI parent sent overlapping commands");
+            inbound.emplace(static_cast<int>(tag), std::move(incoming_));
+        }
+        parent_cv_.notify_all();
+        return;
+    }
     const auto shutdown = shutdown_pending_.find(source);
     if (tag == MpiDirectTag::LIFECYCLE && shutdown != shutdown_pending_.end() && shutdown->second == incoming_) {
         shutdown_pending_.erase(shutdown);
@@ -183,7 +246,11 @@ void MpiDirectProgress::poll() noexcept {
                 ++send;
                 continue;
             }
-            if (send->ticket) hub_->complete_outbound(send->ticket);
+            if (send->ticket) {
+                hub_->complete_outbound(send->ticket);
+            } else {
+                parent_send_in_flight_ = false;
+            }
             send = sends_.erase(send);
         }
         receive_one();

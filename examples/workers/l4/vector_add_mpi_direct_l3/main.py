@@ -21,7 +21,7 @@ from typing import Any
 
 from simpler.mpi_direct_cleanup import MpiDirectCleanupReport
 from simpler.mpi_direct_supervisor import run_supervisor
-from simpler.mpi_direct_topology import MpiDirectTopology
+from simpler.mpi_direct_topology import MpiDirectTopology, expand_l4_mpi_topology
 from simpler.remote_l3_session import get_inner_handle
 from simpler.task_interface import (
     ArgDirection,
@@ -116,7 +116,7 @@ def _task_args(handles, digest: bytes) -> TaskArgs:
 
 def controller(context) -> None:
     """Rank-0 controller invoked by ``simpler.mpi_direct_runtime``."""
-    executors = context.topology.executors
+    executors = context.topology.children_of(context.topology.controller_rank)
     if len(executors) != 2:
         raise ValueError("vector_add_mpi_direct_l3 requires exactly two L3 executor ranks")
     worker_ids = tuple(spec.worker_id for spec in executors)
@@ -148,15 +148,18 @@ def controller(context) -> None:
             expected[worker_id] = (_array(0.0), lhs + rhs)
 
         members = tuple(
-            (spec.worker_id, local_index) for spec in executors for local_index in range(len(spec.device_ids))
+            (spec.worker_id, local_index)
+            for spec in executors
+            for local_index in range(len(context.topology.device_members(spec)))
         )
 
         def parent_orch(orch, _args, cfg):
-            orch.allocate_global_domain(
-                name="vector-add-mpi-direct-l3",
-                members=members,
-                window_size=1024 * 1024,
-            )
+            if members:
+                orch.allocate_global_domain(
+                    name="vector-add-mpi-direct-l3",
+                    members=members,
+                    window_size=1024 * 1024,
+                )
             local_args = [_task_args(task_inputs[worker_id], digest) for worker_id in worker_ids]
             keepalive[:] = local_args
             for worker_id, task_args in zip(worker_ids, local_args):
@@ -181,7 +184,7 @@ def controller(context) -> None:
 
 
 def _check_cleanup_reports(topology: MpiDirectTopology, reports: dict[int, MpiDirectCleanupReport]) -> None:
-    expected = [(0, None, "L4"), *((spec.rank, spec.worker_id, "L3") for spec in topology.executors)]
+    expected = [(0, None, "L4"), *((spec.rank, spec.worker_id, f"L{spec.level}") for spec in topology.executors)]
     if set(reports) != {rank for rank, _worker_id, _role in expected}:
         raise AssertionError(f"incomplete cleanup report ranks: {sorted(reports)}")
     reference = reports[0]
@@ -221,6 +224,7 @@ def run(  # noqa: PLR0913 -- mirrors the two-host CLI surface used by the other 
     mpirun_path: str = "mpirun",
     launcher_family: str = "auto",
     health_timeout: float | None = None,
+    direct_l2: bool = True,
 ) -> int:
     local_ids = _parse_devices(local_devices, label="local")
     remote_ids = _parse_devices(remote_devices, label="remote")
@@ -258,9 +262,11 @@ def run(  # noqa: PLR0913 -- mirrors the two-host CLI surface used by the other 
             launcher_family=launcher_family,
             python_executable=python_executable,
             cleanup_reports=reports,
+            expand_l2=direct_l2,
         )
         if result == 0:
-            _check_cleanup_reports(MpiDirectTopology.from_dict(topology), reports)
+            launched = expand_l4_mpi_topology(topology)[0] if direct_l2 else topology
+            _check_cleanup_reports(MpiDirectTopology.from_dict(launched), reports)
             print("vector_add_mpi_direct_l3 cleanup reports passed")
         return result
 
@@ -282,6 +288,12 @@ def _parse_args() -> argparse.Namespace:
     )
     parser.add_argument("--mpirun-path", default="mpirun")
     parser.add_argument("--launcher-family", choices=("auto", "openmpi", "mpich"), default="auto")
+    parser.add_argument(
+        "--direct-l2",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Run each nested L2 in its own MPI rank (default)",
+    )
     return parser.parse_args()
 
 

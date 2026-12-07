@@ -1245,6 +1245,10 @@ public:
         bool group_target = false
     );
 
+    std::vector<uint8_t> control_remote_l2_memory(
+        int worker_id, remote_l3::ControlName control_name, const std::vector<uint8_t> &command_bytes
+    );
+
     // Broadcast CTRL_REGISTER for `digest` to every NEXT_LEVEL worker in
     // parallel. Stages `blob_size` bytes from `blob_ptr` into a per-call
     // POSIX shm under name "simpler-cb-<pid>-<counter>", spawns one

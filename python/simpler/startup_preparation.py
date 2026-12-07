@@ -58,7 +58,12 @@ def _validate_json(value: Any) -> None:
 
 @dataclass(frozen=True, init=False)
 class NodeStartupHook:
-    """An importable preparation function with a defensive snapshot of JSON parameters."""
+    """An importable preparation function with a defensive snapshot of JSON parameters.
+
+    For a nested Direct MPI L3, the hook state may provide `task_scope(args)`.
+    The returned context manager surrounds the remote Run and can hold a
+    request on a Fabric domain owned by that L3.
+    """
 
     import_path: str
     _parameters_json: str = field(repr=False)

@@ -24,6 +24,7 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <cmath>
 #include <cstring>
 #include <cstdint>
 #include <future>
@@ -675,11 +676,12 @@ void RemoteL3SocketTransport::submit_frame(const std::vector<uint8_t> &frame) {
     write_all(frame.data(), frame.size(), deadline_from_now(runtime_timeout_s_));
 }
 
-std::vector<uint8_t> RemoteL3SocketTransport::wait_for_reply(remote_l3::FrameType frame_type, uint64_t sequence) {
+std::vector<uint8_t>
+RemoteL3SocketTransport::wait_for_reply(remote_l3::FrameType frame_type, uint64_t sequence, double timeout_s) {
     if (progress_command_active_) {
         throw std::logic_error("RemoteL3SocketTransport: progress command is active");
     }
-    auto frame_bytes = read_frame(deadline_from_now(runtime_timeout_s_));
+    auto frame_bytes = read_frame(deadline_from_now(timeout_s < 0.0 ? runtime_timeout_s_ : timeout_s));
     auto frame = remote_l3::decode_frame(frame_bytes);
     if (frame.header.frame_type != frame_type || frame.header.sequence != sequence) {
         throw std::runtime_error("RemoteL3SocketTransport: reply frame type or sequence mismatch");
@@ -1227,7 +1229,8 @@ void MpiGroupMailboxTransport::submit_frame(const std::vector<uint8_t> &frame) {
     pending_ = true;
 }
 
-std::vector<uint8_t> MpiGroupMailboxTransport::wait_for_reply(remote_l3::FrameType frame_type, uint64_t sequence) {
+std::vector<uint8_t>
+MpiGroupMailboxTransport::wait_for_reply(remote_l3::FrameType frame_type, uint64_t sequence, double) {
     if (!pending_) throw std::runtime_error("MpiGroupMailboxTransport: no request is pending");
     auto frame = std::move(pending_frame_);
     pending_frame_.clear();
@@ -1655,7 +1658,7 @@ bool RemoteL3Endpoint::report_submission_error(const WorkerDispatch &dispatch, c
 }
 
 remote_l3::ControlReplyPayload RemoteL3Endpoint::run_control(
-    remote_l3::ControlName control_name, const std::vector<uint8_t> &command_bytes, bool group_target
+    remote_l3::ControlName control_name, const std::vector<uint8_t> &command_bytes, bool group_target, double timeout_s
 ) {
     std::unique_lock<std::mutex> command_lk(command_mu_);
     command_cv_.wait(command_lk, [this] {
@@ -1684,7 +1687,7 @@ remote_l3::ControlReplyPayload RemoteL3Endpoint::run_control(
             command_lk.unlock();
         }
         transport_->submit_frame(remote_l3::encode_frame(header, remote_l3::encode_control(control)));
-        auto reply_bytes = transport_->wait_for_reply(remote_l3::FrameType::CONTROL_REPLY, sequence);
+        auto reply_bytes = transport_->wait_for_reply(remote_l3::FrameType::CONTROL_REPLY, sequence, timeout_s);
         if (!command_lk.owns_lock()) command_lk.lock();
         auto reply = remote_l3::decode_frame(reply_bytes);
         if (reply.header.session_id != session_id_ || reply.header.worker_id != caps_.worker_id) {
@@ -1711,6 +1714,41 @@ remote_l3::ControlReplyPayload RemoteL3Endpoint::run_control(
         }
         throw;
     }
+}
+
+uint64_t RemoteL3Endpoint::control_committed_device_memory() {
+    if (caps_.kind != WorkerEndpointKind::REMOTE_L2) return WorkerEndpoint::control_committed_device_memory();
+    const auto result = run_control(remote_l3::ControlName::COMMITTED_DEVICE_MEMORY, {}).result_bytes;
+    size_t offset = 0;
+    const auto committed_bytes = get_u64(result, offset);
+    if (offset != result.size()) throw std::runtime_error("committed_device_memory: unexpected reply size");
+    return committed_bytes;
+}
+
+DeviceMemoryInfo RemoteL3Endpoint::control_device_memory_info() {
+    if (caps_.kind != WorkerEndpointKind::REMOTE_L2) return WorkerEndpoint::control_device_memory_info();
+    auto result = run_control(remote_l3::ControlName::DEVICE_MEMORY_INFO, {}).result_bytes;
+    size_t offset = 0;
+    const auto free_bytes = get_u64(result, offset);
+    const auto total_bytes = get_u64(result, offset);
+    if (offset != result.size()) throw std::runtime_error("device_memory_info: unexpected reply size");
+    return {free_bytes, total_bytes};
+}
+
+DfxFlushReport RemoteL3Endpoint::control_dfx_flush(double timeout_s) {
+    if (caps_.kind != WorkerEndpointKind::REMOTE_L2) return WorkerEndpoint::control_dfx_flush(timeout_s);
+    if (std::isnan(timeout_s)) throw std::runtime_error("control_dfx_flush: timeout is not a number");
+    const double transport_timeout = transport_->command_timeout_s();
+    const double reply_timeout = timeout_s < 0.0 ? transport_timeout : std::min(timeout_s, transport_timeout);
+    const double reply_ms = reply_timeout * 1000.0;
+    if (reply_ms < 1.0) throw std::runtime_error("control_dfx_flush: no remaining budget to flush in");
+    // Leave time for the child's error report to travel back before the parent times out.
+    constexpr double reply_margin_ms = 250.0;
+    const double budget_ms = std::clamp(reply_ms - reply_margin_ms, 1.0, double(std::numeric_limits<int>::max()));
+    std::vector<uint8_t> payload;
+    put_u64(payload, static_cast<uint64_t>(budget_ms));
+    run_control(remote_l3::ControlName::FLUSH_DIAGNOSTICS, payload, false, reply_timeout);
+    return {};
 }
 
 void RemoteL3Endpoint::control_remote_prepare_register(
