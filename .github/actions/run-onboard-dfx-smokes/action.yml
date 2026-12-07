@@ -125,8 +125,6 @@ runs:
           job_pids[$index]=""
         }
 
-        # Manual DFX cases run here whenever the Onboard scene job is selected.
-        # PR CI gates that job on architecture and scene-test changes; Daily runs it too.
         if [[ "$platform" == "a2a3" ]]; then
           start_job "dep_gen (tensormap_and_ringbuffer)" \
             tests/st/a2a3/tensormap_and_ringbuffer/dfx/dep_gen/test_dep_gen.py \

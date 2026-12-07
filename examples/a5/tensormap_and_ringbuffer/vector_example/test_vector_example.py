@@ -56,7 +56,7 @@ class TestVectorExample(SceneTestCase):
         },
     ]
 
-    CASES += [{**CASES[0], "name": "child_memory", "manual": ["a5sim"], "params": {"child_memory": True}}]
+    CASES += [{**CASES[0], "name": "child_memory", "manual": ["a5sim", "a5"], "params": {"child_memory": True}}]
 
     def generate_args(self, params):
         child_memory = params.get("child_memory", False)

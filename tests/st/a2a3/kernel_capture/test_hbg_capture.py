@@ -569,8 +569,8 @@ def hbg_args_dump_probe(tmp_path_factory, request):
     )[0]
 
 
-@pytest.mark.manual(["a2a3"])
-@pytest.mark.parametrize("replays", [pytest.param(0, marks=pytest.mark.manual(["a5"])), 3])
+@pytest.mark.manual(["a2a3", "a5"])
+@pytest.mark.parametrize("replays", [0, 3])
 @pytest.mark.platforms(["a2a3", "a5"])
 def test_hbg_args_dump_capture_exports_task_time_values(hbg_args_dump_probe, tmp_path, request, replays):
     device = str(request.config.getoption("--device")).split("-")[0].split(",")[0]

@@ -14,8 +14,9 @@ Design principles:
 6. **Non-code PRs automatically run pre-commit and docs, and nothing else** — `detect-changes` sets `non_code_only` when *no* changed file falls outside the `NON_CODE` set. Skipping the UT jobs is riskless there because nothing in that set can change what the code does, and each member already has its own gate: markdownlint inside `pre-commit` reads the markdown, `docs.yml` (unconditional on every PR) builds the site with `--strict`, and `pre-commit` itself is ungated so a `.pre-commit-config.yaml` change is fully exercised by it.
 
 The A5 UT runner starts when `ut_sdk_a5` or `ut_hardware_a5` is true.
-A change to an A5 CPU-only UT selects the common and A5 CPU suites. A5 framework and onboard scene tests,
-including DFX smokes, run when both `a5_changed` and `st_affected` are true.
+A change to an A5 CPU-only UT selects the common and A5 CPU suites. A5 framework and onboard scene tests
+run when both `a5_changed` and `st_affected` are true. Affected PRs run the
+DFX smokes on A5 simulation. Daily also runs the DFX smokes on A5 hardware.
 A5 simulation, CPU tests and profiling remain automatic under their existing
 change gates. Daily retains its A5 jobs. A2/A3 multi-machine Network1 validation
 runs in Daily and on demand with `/run a3-network1`.
@@ -134,7 +135,7 @@ Maintainer/admin PR comment /run a3-network1
 | `st-onboard-a2a3` | a2a3 self-hosted | `pytest examples tests/st -m "not sdma and not sdma_fault" --platform a2a3 --exclude-level 4 --device ...`, then separate SDMA-demo and `sdma_fault` device tasks, then adaptive-parallel DFX feature smokes |
 | `st-framework-a2a3` | a2a3 self-hosted | `pytest examples tests/st --platform a2a3 --test-environment torch_npu --manual exclude --require-pto-isa --device ... --max-parallel 4 -p no:xdist` in one exclusive four-device task, then verify plan/JUnit |
 | `ut-a5` | a5 self-hosted | SDK-only pytest and CTest run on the host. Device UT and CANN example smokes use the device queue. |
-| `st-onboard-a5` | a5 self-hosted | Default SDMA+URMA / RDMA=OFF build and `pytest examples tests/st --platform a5 --exclude-level 4 --device ...`, including SDMA and the active URMA regressions, then adaptive-parallel DFX feature smokes |
+| `st-onboard-a5` | a5 self-hosted | Default SDMA+URMA / RDMA=OFF build and `pytest examples tests/st --platform a5 --exclude-level 4 --device ...`, including SDMA and the active URMA regressions. Daily adds the onboard DFX smokes. |
 | `st-framework-a5` | a5 self-hosted | `pytest examples tests/st --platform a5 --test-environment torch_npu --manual exclude --require-pto-isa --device ... --max-parallel 4 -p no:xdist` in one exclusive four-device task, then verify plan/JUnit |
 | `st-network1-onboard-a2a3` (Daily or `/run a3-network1`) | a pair of `a2a3pod` machines | `pytest examples tests/st --level 4 --platform a2a3 --device ... --max-parallel 1`, one L3 daemon on the peer |
 | `st-model-onboard-a5` | a5 self-hosted | Run the two-card EP2 DSpark K5 HBG smoke in Per-PR and the golden comparison in Daily. |
@@ -330,10 +331,10 @@ the `test_*.py` network1 wrapper, and the manual `run_parent.sh` — is covered 
 scene-test corpus with `--manual include` once per day and supports manual
 re-runs through `workflow_dispatch`. It also runs packaging and no-hardware
 unit tests on macOS. A2/A3, A5 and WSE simulation runs on Ubuntu and macOS;
-onboard runs on the A2/A3 and A5 self-hosted pools. The
-same DFX smoke steps used by Per-PR run once in each Daily platform job, and
-the A2/A3 `network1` corpus uses the same two-machine workflow as `/run a3-network1`. The
-main Per-PR scene-test steps keep the default `--manual exclude`, so moving an
+onboard runs on the A2/A3 and A5 self-hosted pools. Daily runs both simulation
+and onboard DFX smokes. The A2/A3 `network1` corpus uses the same two-machine
+workflow as `/run a3-network1`. The main Per-PR scene-test steps keep the
+default `--manual exclude`, so moving an
 ordinary case to Daily does not require a second workflow exclusion list.
 
 The A2/A3 Qwen and DeepSeek cases retain their `manual` markers. Per-PR runs
@@ -419,9 +420,8 @@ Collective algorithms, non-Sum operations and rejection variants retain their
 existing Per-PR coverage. A5 and simulation selections retain their existing scope.
 All of these deferrals use platform-scoped `manual` declarations; the Daily
 `include` selection retains the complete corpus. Qwen and the dedicated DeepSeek
-job keep their existing selection and compilation. Dedicated onboard DFX
-smokes retain their existing Per-PR and Daily coverage, with dependency capture,
-chip swimlane, PMU and args-dump enabled. SDMA and SDMA fault-recovery steps
+job keep their existing selection and compilation. Daily enables dependency capture,
+chip swimlane, PMU and args dump in the dedicated onboard DFX smokes. SDMA and SDMA fault-recovery steps
 also retain their existing coverage.
 
 The A2/A3 and A5 Daily scene and framework jobs and the A5 Daily model job
@@ -933,17 +933,13 @@ simulation jobs have no separate warm-up step. PR simulation jobs can reuse
 the CPU runner's on-disk caches; Daily GitHub-hosted jobs start with a cold
 local kernel cache.
 
-The DFX smokes reuse the runner's device allocation after the main scene-test
-sweep. The `run-onboard-dfx-smokes` CI action distributes `dep_gen`, chip
-swimlane, PMU, and args dump round-robin across the allocated devices and keeps
-`-p no:xdist` inside each pytest process. Those are the four a5 smokes; a2a3
-adds a fifth smoke for host-build-graph `dep_gen`. A device runs at most one
-smoke at a time, so a one-device allocation runs serially while multiple
-devices run as many independent lanes as both the allocation and platform's
-smoke count permit. With four or fewer a2a3 devices, the fifth smoke waits to
-reuse its round-robin device. Each smoke retains its own log and exit status,
-so one failure does not suppress the remaining DFX results; the aggregate step
-fails after all logs have been reported.
+Daily onboard DFX requests a separate device allocation after the main scene-test
+sweep. The `run-onboard-dfx-smokes` action distributes the dependency graph,
+chip swimlane, PMU and args-dump checks across the allocated devices. Each
+device runs one pytest process at a time with `-p no:xdist`. The A5 HBG
+args-dump modes also run in sequence because they share output paths.
+The action reports each smoke's log and exit status before returning the
+combined result.
 
 A warm-up that cannot compile a class reports it and keeps going: the pass only
 fills a cache, so the locked pytest run that follows is what recompiles the
