@@ -14,7 +14,6 @@
 #include "drutil.h"
 #include "drwrap.h"
 #include <algorithm>
-#include <charconv>
 #include <cstdint>
 #include <ctime>
 #include <cstring>
@@ -25,7 +24,6 @@
 #include <map>
 #include <new>
 #include <string>
-#include <utility>
 
 namespace {
 struct Window {
@@ -89,7 +87,6 @@ struct Session {
     std::string raw_path, capture_id, detail_name;
     bool remote_only, sync;
     TileDetail detail;
-    std::vector<uint32_t> tasks;
     uint32_t home_domain{};
     uint64_t host_records{0}, pe_records{0}, tile_records{0}, sync_records{0}, dma_records{0};
 };
@@ -170,18 +167,11 @@ void open_capture(void *wrap, void **) {
     emit(
         "{\"kind\":\"capture\",\"version\":2,\"pid\":%d,\"device_id\":%d,\"gm_domain_id\":%d,"
         "\"backing_device\":%llu,\"backing_inode\":%llu,\"mode\":\"%s\",\"capture_id\":\"%s\",\"tile_detail\":\"%s\","
-        "\"sync_capture\":%s",
+        "\"sync_capture\":%s}\n",
         pid, static_cast<int>(arg(wrap, 0)), static_cast<int>(arg(wrap, 1)), arg(wrap, 2), arg(wrap, 3),
         session->remote_only ? "remote" : "all", session->capture_id.c_str(), session->detail_name.c_str(),
         session->sync ? "true" : "false"
     );
-    if (!session->tasks.empty()) {
-        emit(",\"selected_tasks\":[");
-        for (size_t i = 0; i < session->tasks.size(); ++i)
-            emit("%s%u", i ? "," : "", session->tasks[i]);
-        emit("]");
-    }
-    emit("}\n");
 }
 void register_window(const Window &w) {
     if (session->output == INVALID_FILE || session->pid != dr_get_process_id()) fail("window outside capture");
@@ -258,11 +248,6 @@ void scope_event(const Lane &who, const char *name) {
 }
 void enter(void *wrap, void **data) {
     if (lane()) fail("nested PE kernel invocation");
-    const auto task = static_cast<uint32_t>(arg(wrap, 3));
-    if (!session->tasks.empty() && !std::binary_search(session->tasks.begin(), session->tasks.end(), task)) {
-        *data = nullptr;
-        return;
-    }
     auto *module = dr_lookup_module(reinterpret_cast<app_pc>(arg(wrap, 5)));
     if (!module || !dr_get_proc_address(module->handle, "wse_pto_memory_probe"))
         fail("kernel ELF lacks WSE Tile capture support: compile it using the capture launcher");
@@ -279,9 +264,8 @@ void enter(void *wrap, void **data) {
     *data = state;
 }
 void leave(void *wrap, void *data) {
-    if (!data) return;
     auto *state = lane();
-    if (!wrap || state != data) fail("exceptional or unmatched PE return");
+    if (!wrap || !state || state != data) fail("exceptional or unmatched PE return");
     if (pending()) fail("unfinished synchronization instruction at kernel exit");
     if (state->tile.opcode) fail("kernel returned with an unfinished Tile transfer");
     flush_records(*state);
@@ -412,7 +396,6 @@ void tile_end(void *, void **) {
 
 void dma_complete(void *wrap, void **) {
     Lock lock;
-    if (!session->tasks.empty()) fail("task-filtered capture cannot attribute a DMA completion; capture all tasks");
     if (session->windows.empty() || lane()) fail("DMA completion outside an engine thread with live SRAM");
     ++session->dma_records;
     emit(
@@ -785,24 +768,10 @@ DR_EXPORT void dr_client_main(client_id_t, int argc, const char *argv[]) {
     else if (!std::strcmp(argv[4], "operands")) detail = TileDetail::OPERANDS;
     else if (!std::strcmp(argv[4], "tile_only")) detail = TileDetail::TILE_ONLY;
     else fail("unknown WSE Tile detail");
-    std::vector<uint32_t> tasks;
-    bool sync = false;
-    for (int i = 5; i < argc; ++i) {
-        if (!std::strcmp(argv[i], "sync")) {
-            sync = true;
-            continue;
-        }
-        if (std::strncmp(argv[i], "task=", 5)) fail("unknown memory capture option");
-        const auto *end = argv[i] + std::strlen(argv[i]);
-        uint32_t task{};
-        const auto parsed = std::from_chars(argv[i] + 5, end, task);
-        if (parsed.ec != std::errc{} || parsed.ptr != end) fail("invalid task ID");
-        tasks.push_back(task);
-    }
-    std::sort(tasks.begin(), tasks.end());
+    const bool sync = argc == 6;
+    if (argc > 6 || (sync && std::strcmp(argv[5], "sync"))) fail("expected only the optional sync capture flag");
     session = new Session{
-        dr_mutex_create(), INVALID_FILE, dr_get_process_id(), {}, argv[1], id, argv[4], remote_only, sync, detail,
-        std::move(tasks)
+        dr_mutex_create(), INVALID_FILE, dr_get_process_id(), {}, argv[1], id, argv[4], remote_only, sync, detail
     };
     if (!drmgr_init() || !drwrap_init() || !drutil_init() || !dr_raw_tls_calloc(&tls_register, &tls_offset, 3, 0))
         fail("DynamoRIO initialization failed");

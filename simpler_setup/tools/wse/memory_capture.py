@@ -631,10 +631,15 @@ def convert(directory, *, summary=False, projected=frozenset(), output_dir=None)
         raise ValueError("workload did not finish successfully; raw records are available for diagnosis only")
     receipt = directory / RUN
     expected_id = json.loads(receipt.read_text())["capture_id"] if receipt.exists() else None
-    if output_dir is None and projected:
-        raise ValueError("offline task projection requires --task together with --output-dir")
-    if output_dir is not None and (not projected or output_dir.exists() or output_dir.is_symlink() or summary):
-        raise ValueError("offline task projection requires a fresh --output-dir and --decode events")
+    if projected and output_dir is None:
+        source = directory.resolve()
+        suffix = f"task-{next(iter(projected))}" if len(projected) == 1 else "tasks"
+        output_dir = source.with_name(f"{source.name}-{suffix}")
+    if output_dir is not None:
+        if not projected or summary:
+            raise ValueError("offline task projection requires --task and --decode events")
+        if output_dir.exists() or output_dir.is_symlink():
+            raise ValueError(f"task projection output already exists: {output_dir}; choose a fresh --output-dir")
     paths = _raw_streams(directory)
     documents, totals = [], []
     for path in paths:
@@ -717,8 +722,23 @@ def _write_json(output, payload):
     return output
 
 
+def _parse_workload(parser):
+    args = parser.parse_args()
+    operands = args.operands
+    if operands[:1] == ["--"]:
+        operands = operands[1:]
+    if not operands:
+        parser.error("a capture directory is required")
+    args.directory = Path(operands[0])
+    # Accept options on either side of the directory; the first program argument ends option parsing.
+    command = parser.parse_args(operands[1:], namespace=args).operands
+    if command[:1] == ["--"]:
+        command = command[1:]
+    return args, command
+
+
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, usage="%(prog)s [options] directory [-- command ...]")
     parser.add_argument(
         "--mode",
         choices=("all", "remote"),
@@ -733,7 +753,7 @@ def main():
         "--task",
         action="append",
         type=int,
-        help="select PE memory and sync during acquisition or offline task projection (repeatable)",
+        help="export PE memory and sync for this task from an existing recording (repeatable)",
     )
     parser.add_argument(
         "--decode",
@@ -742,21 +762,26 @@ def main():
         help="export all events (default), stream validated byte totals, or keep only the launch recording",
     )
     parser.add_argument(
-        "--output-dir", type=Path, help="fresh directory for a task projection of an existing recording"
+        "--output-dir", type=Path, help="fresh projection directory (default: sibling <run>-task-ID or <run>-tasks)"
     )
     parser.add_argument("--sync", action="store_true", help="capture executed synchronization SRAM word values")
     parser.add_argument("--drrun", default="drrun", help="DynamoRIO launcher")
     parser.add_argument("--client", type=Path, help="compiled WSE memory capture client")
-    parser.add_argument("directory", type=Path, help="capture directory")
-    parser.add_argument("command", nargs=argparse.REMAINDER, help="optional workload command")
-    args = parser.parse_args()
-    command = args.command
-    if command[:1] == ["--"]:
-        command = command[1:]
+    parser.add_argument(
+        "operands",
+        nargs=argparse.REMAINDER,
+        metavar="directory [-- command ...]",
+        help="capture directory and optional workload command",
+    )
+    args, command = _parse_workload(parser)
+    if command and args.task:
+        parser.error("--task selects tasks offline; pass an existing recording without a workload command")
     if args.task and any(not 0 <= task < 2**32 for task in args.task):
         parser.error("--task requires an unsigned 32-bit task ID")
-    if args.output_dir and (command or not args.task or args.decode != "events"):
-        parser.error("--output-dir requires offline --task selection and --decode events")
+    if args.task and args.decode != "events":
+        parser.error("--task projects recorded events and requires --decode events")
+    if args.output_dir and not args.task:
+        parser.error("--output-dir requires offline --task selection")
     if command:
         if not args.client:
             parser.error("a workload command requires --client")
@@ -766,8 +791,6 @@ def main():
         options = [str(raw), args.mode or "all", capture_id, args.tile_detail or "semantic"]
         if args.sync:
             options.append("sync")
-        if args.task:
-            options.extend(f"task={task}" for task in sorted(set(args.task)))
         env = {**os.environ, "SIMPLER_WSE_MEMORY_CAPTURE_ID": capture_id}
         # Cap instrumented block size even when collecting ordinary memory operands without sync.
         dbi = ["-max_bb_instrs", "48", "-disable_traces"]
@@ -821,7 +844,7 @@ def main():
         convert(
             args.directory,
             summary=args.decode == "summary",
-            projected=frozenset(args.task or ()) if not command else frozenset(),
+            projected=frozenset(args.task or ()),
             output_dir=args.output_dir,
         )
     )
