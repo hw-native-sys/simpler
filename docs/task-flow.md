@@ -289,29 +289,25 @@ A local level-3 `Worker` with direct device endpoints on an onboard program back
 endpoints size their own concurrency. Every other shape — an explicit
 configuration, a level-2 Worker, a nested level-3 child, a remote- or
 MPI-hosted inner Worker, a kernel or borrowed context, and any simulated
-platform or a root without local devices — keeps its existing behaviour. The simulated
-exclusion is the parent's and not the endpoint's, because this decision sizes
-the mailbox entry table and seeds the FIFO bound before any child reports
-anything.
+platform or a root without local devices — keeps its existing behaviour.
 
-Two numbers, and keeping them apart is the point:
+The **identity directory** bounds how many runs the mailbox can name. Its
+64 KiB run-state table provides
+`64 KiB / MAILBOX_RUN_ENTRY_STRIDE − MAILBOX_REQUEST_FRAMES` identities.
+Each identity costs one table entry and no device memory.
 
-- the **identity directory** is how many runs may ever be *named*. It comes
-  from a 64 KiB budget on the mailbox's run-state entry table, so it is
-  `64 KiB / MAILBOX_RUN_ENTRY_STRIDE − MAILBOX_REQUEST_FRAMES` identities. An
-  identity costs one table entry and no device memory. It is finite and
-  internal: reaching it backpressures like any other bound.
-- the **admitted capacity** is how many runs may be in flight. It starts at
-  **one** and is `proven_prefix + 1`, where a slot is *proven* once a run on it
-  completed its resource commit — including a run whose private byte demand was
-  legitimately zero, because every argument was already on the device and every
-  region already covered. The exploratory `+1` is offered only while no growth
-  is in flight.
+At startup each chip reports its pipeline depth and the number of run-resource
+sets it granted. The parent uses the smallest grant supported by all its
+direct chips for the first batch of submissions and as its launch ceiling.
+For example, if two endpoints grant four and two sets, the parent can admit
+two runs before the first retires. Each run still has to acquire its device
+resources during preparation and pass the backend's launch checks.
 
-The parent installs admission one before accepting a submission. The static
-launch ceiling is the identity directory; the dynamic admission prefix and
-existing backend/pair compatibility checks determine which successors can
-actually enqueue beside their predecessors.
+As runs execute, each endpoint reports a capacity based on its **proven
+prefix**. A slot becomes proven when a run there completes its resource
+commit, including a commit that needs zero additional bytes. While no growth
+is in flight the endpoint offers one exploratory slot beyond that prefix,
+up to its grant.
 
 A slot's proof is withdrawn when the resources that commit established are
 reclaimed, become unprovable, or when the first launch on the slot cannot take
@@ -319,10 +315,10 @@ the per-set resources that live outside the workspace ledger. The count is a
 prefix rather than a population because the lease pool hands out the lowest
 free slot, so a proven slot above an unproven one must not be offered.
 
-Each endpoint publishes its figure with a run's terminal state; the parent
-folds the reports by `min` when the **whole** run retires, which is the one
-point at which every endpoint that executed any of its tasks has reported for
-it. An endpoint that does not size itself publishes zero, which the fold reads
+The parent takes the minimum of the endpoint capacity reports when the run
+retires from the FIFO. Once submission is closed and every physical task
+member has ended, this can precede delivery of the result. An endpoint that
+does not size itself publishes zero, which the fold reads
 as "no report" rather than as a capacity. A decrease confines the next
 acquisition and nothing else: a lease already granted stays valid, its run
 keeps its slot, and admission waits for the queue to drain. No record, result

@@ -623,7 +623,7 @@ inline void bind_worker(nb::module_ &m) {
         )
         .def(
             "configure_pipeline_depth", &Worker::configure_pipeline_depth, nb::arg("depth"),
-            nb::arg("pending_depth") = 0, nb::arg("launch_depth") = 1, nb::arg("initial_admission_depth") = 0,
+            nb::arg("pending_depth") = 0, nb::arg("launch_depth") = 1,
             "Set run admission depth from the minimum direct-chip runtime capability before init. "
             "`pending_depth` bounds non-terminal logical runs instead, and 0 derives it from `depth`. "
             "`launch_depth` bounds how many runs may have their device work launched at once; 1 keeps a "

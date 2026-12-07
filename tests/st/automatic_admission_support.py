@@ -10,7 +10,7 @@
 """Default-admission scenes shared by the four onboard program backends.
 
 The finite workload widens the observation window; only coherent mailbox identities,
-native admission waiters and recorded joined-launch boundaries establish ordering.
+native admission observations and recorded joined-launch boundaries establish ordering.
 """
 
 import contextlib
@@ -364,8 +364,8 @@ class AutomaticAdmissionScene(SceneTestCase):
 
                 thread = threading.Thread(target=submit_second, daemon=True)
                 thread.start()
-                until(lambda: worker._orch._o._begin_run_waiter_count_for_test() == 1, "native cold admission waiter")
-                assert not entered.is_set(), "Python graph entered before whole-run retirement"
+                assert entered.wait(_TIMEOUT), "cold successor could not enter while the first run was held"
+                assert not first.done
                 _SUB_RELEASE.set()
                 first.wait(_TIMEOUT)
                 thread.join(_TIMEOUT)
@@ -400,7 +400,7 @@ class AutomaticAdmissionScene(SceneTestCase):
         assert len(set(samples)) == 1, f"sequential calls grew capacity by call count: {samples}"
 
     def refill(self, worker):
-        handles, outputs, keepalive = [], [], []
+        handles, keepalive = [], []
         submitted = set()
         with entries(worker) as views, Observe(worker, views) as observer:
             try:
@@ -408,7 +408,6 @@ class AutomaticAdmissionScene(SceneTestCase):
                     buffers, tensors = self.group(worker, float(index))
                     keepalive.append((buffers, tensors))
                     handles.append(self.submit(worker, buffers))
-                    outputs.append((tensors[2], self.expected(index)))
                     run_id = handles[-1]._run_id
                     accepted = until(
                         lambda: next(
@@ -429,15 +428,19 @@ class AutomaticAdmissionScene(SceneTestCase):
                     # proves native materialization and input copy have completed.
                     tensors[0].fill_(-999)
                     tensors[1].fill_(-999)
-                # Strong observation covers the shared stream, including this
-                # already-queued suffix. Every accepted identity must reach END
-                # or a semantic terminal before this finite window is observed.
-                until(
-                    lambda: submitted <= observer.completed_identities or bool(submitted & observer.failed_identities),
-                    "this refill window physically completed before stream observation",
-                )
-                for handle in handles:
-                    handle.wait(_TIMEOUT)
+                    # Drain each half before reusing its slots. A cold grant can
+                    # accommodate this entire workload without a single reuse.
+                    if index + 1 in (_ROUNDS // 2, _ROUNDS):
+                        until(
+                            lambda: submitted <= observer.completed_identities
+                            or bool(submitted & observer.failed_identities),
+                            "this refill wave physically completed before stream observation",
+                        )
+                        for handle in handles:
+                            handle.wait(_TIMEOUT)
+                for index, (_, tensors) in enumerate(keepalive):
+                    expected = self.expected(index)
+                    torch.testing.assert_close(tensors[2].clone(), torch.full_like(tensors[2], expected))
             except Exception:
                 # Diagnostics cannot replace the original error or interrupt mandatory cleanup.
                 with contextlib.suppress(Exception):
@@ -452,19 +455,19 @@ class AutomaticAdmissionScene(SceneTestCase):
                     )
                 raise
             finally:
+                for _, tensors in keepalive:
+                    tensors.clear()
                 for handle in handles:
                     handle.wait(_TIMEOUT)
-        for output, expected in outputs:
-            torch.testing.assert_close(output, torch.full_like(output, expected))
         observer.assert_refilled()
 
     def device_chain(self, worker):
-        host_input, _ = self.host(worker, 2.0)
-        control, _ = self.host(worker, 0.5)
+        host_input = self.host(worker, 2.0)[0]
+        control = self.host(worker, 0.5)[0]
         readback, tensor = self.host(worker, 0.0)
         memory = worker.device_memory(worker_id=0)
         device = [memory.malloc(host_input.nbytes) for _ in range(_ROUNDS + 2)]
-        handles = []
+        handles, tensors = [], []
         try:
             worker.copy_to(device[0], host_input)
             operand = control
@@ -475,6 +478,10 @@ class AutomaticAdmissionScene(SceneTestCase):
                 try:
                     for source, target in zip(device[:_ROUNDS], device[1 : _ROUNDS + 1]):
                         handles.append(self.submit(worker, [source, operand, target]))
+                        if len(handles) == _ROUNDS // 2:
+                            # The second half consumes the first half's DEVICE result
+                            # and can reuse slots released by those completed runs.
+                            handles[-1].wait(_TIMEOUT)
                     last_run = handles[-1]._run_id
                     until(
                         lambda: any(
@@ -491,14 +498,16 @@ class AutomaticAdmissionScene(SceneTestCase):
                     for handle in handles:
                         handle.wait(_TIMEOUT)
             worker.copy_from(readback, device[_ROUNDS])
-            torch.testing.assert_close(tensor, torch.full_like(tensor, 2.0 + _ROUNDS * self.expected(0)))
+            torch.testing.assert_close(tensor.clone(), torch.full_like(tensor, 2.0 + _ROUNDS * self.expected(0)))
             # A TMR run that used only DEVICE args proved no private staging bytes.
             # Reuse its slots with HOST demand and validate the new input copies.
             buffers, tensors = self.group(worker, 17.0)
             self.submit(worker, buffers, spin=0).wait(_TIMEOUT)
-            torch.testing.assert_close(tensors[2], torch.full_like(tensors[2], self.expected(17.0)))
+            torch.testing.assert_close(tensors[2].clone(), torch.full_like(tensors[2], self.expected(17.0)))
             observer.assert_refilled()
         finally:
+            del tensor
+            tensors.clear()
             for handle in handles:
                 handle.wait(_TIMEOUT)
             for buffer in device:
@@ -655,10 +664,11 @@ class AutomaticTwoEndpointScene(AutomaticAdmissionScene):
         self.prefix = str(build_output_prefix("automatic_two_endpoint_fold"))
         groups = [self.group(st_worker, value) for value in (2.0, 7.0)]
         config = self._build_config({}, output_prefix=self.prefix)
-        first = None
+        _SUB_ENTERED.clear()
+        _SUB_RELEASE.clear()
         thread = None
-        result = {}
-        entered = threading.Event()
+        pending = []
+        errors = []
 
         def graph(orch, _args, _config):
             for endpoint, (buffers, _) in enumerate(groups):
@@ -674,55 +684,65 @@ class AutomaticTwoEndpointScene(AutomaticAdmissionScene):
                 args.add_scalar(0 if endpoint == 0 else _SPIN * 2)
                 orch.submit_next_level(type(self)._st_chip_handles["vector"], args, config, worker=endpoint)
 
-        def next_graph(_orch, _args, _config):
-            entered.set()
+        def hold_graph(orch, _args, _config):
+            orch.submit_sub(type(self)._st_sub_handles["hold_open"])
 
-        def submit_second():
+        def fill_capacity(count):
             try:
-                result["handle"] = st_worker.submit(next_graph)
+                for _ in range(count + 1):
+                    pending.append(st_worker.submit(hold_graph))
             except BaseException as error:  # noqa: BLE001 -- relayed after join
-                result["error"] = error
+                errors.append(error)
 
         try:
             with entries(st_worker, 0) as fast, entries(st_worker, 1) as slow:
                 first = st_worker.submit(graph)
                 run_id = first._run_id
-                thread = threading.Thread(target=submit_second, daemon=True)
-                thread.start()
 
                 def asymmetric_completion():
                     fast_before = snapshot(fast)
                     slow_rows = snapshot(slow)
                     if fast_before != snapshot(fast):
                         return False
-                    return (
-                        any(completed_capacity(r, run_id) for r in fast_before)
-                        and any(
-                            r[0][1] == run_id and r[1] == _TASK_LAUNCHED and r[2] == _TASK_ACCEPTED for r in slow_rows
-                        )
-                        and st_worker._orch._o._begin_run_waiter_count_for_test() == 1
+                    return any(completed_capacity(r, run_id) for r in fast_before) and any(
+                        r[0][1] == run_id and r[1] == _TASK_LAUNCHED and r[2] == _TASK_ACCEPTED for r in slow_rows
                     )
 
                 until(asymmetric_completion, "fast endpoint complete while slow endpoint holds the same logical run")
-                assert not first.done
-                assert not entered.is_set(), "fast endpoint widened admission before the whole-run fold"
                 first.wait(_TIMEOUT)
+                capacities = [max(r[4] for r in snapshot(v) if r[0][1] == run_id) for v in (fast, slow)]
+                folded = min(capacities)
+                assert folded > 1
+
+                # Hold whole runs in the FIFO so the next submission exposes the
+                # bound applied when both endpoints reported at retirement.
+                thread = threading.Thread(target=fill_capacity, args=(folded,), daemon=True)
+                thread.start()
+                assert _SUB_ENTERED.wait(_TIMEOUT)
+                until(
+                    lambda: st_worker._orch._o._begin_run_waiter_count_for_test() == 1,
+                    "native admission waiter at folded endpoint capacity",
+                )
+                assert len(pending) == folded, capacities
+                _SUB_RELEASE.set()
                 thread.join(_TIMEOUT)
                 assert not thread.is_alive()
-                if "error" in result:
-                    raise result["error"]
-                assert entered.is_set()
-                result["handle"].wait(_TIMEOUT)
-                capacities = [max(r[4] for r in snapshot(v) if r[0][1] == run_id) for v in (fast, slow)]
-                assert min(capacities) > 1
+                if errors:
+                    raise errors[0]
+                assert len(pending) == folded + 1
+                for handle in pending:
+                    handle.wait(_TIMEOUT)
                 for index, (_, tensors) in enumerate(groups):
                     torch.testing.assert_close(
                         tensors[2], torch.full_like(tensors[2], self.expected((2.0, 7.0)[index]))
                     )
         finally:
-            for _, tensors in groups:
-                tensors.clear()
-            st_worker.close()
-            if thread:
-                thread.join(_TIMEOUT)
-                assert not thread.is_alive()
+            _SUB_RELEASE.set()
+            try:
+                if thread:
+                    thread.join(_TIMEOUT)
+                    assert not thread.is_alive()
+            finally:
+                for _, tensors in groups:
+                    tensors.clear()
+                st_worker.close()

@@ -318,14 +318,38 @@ def test_refill_failure_keeps_original_error_and_owned_child_window(monkeypatch,
     with pytest.raises(RuntimeError) as caught:
         case.refill(SimpleNamespace())
     assert caught.value is original
-    assert len(handles) == support._ROUNDS
-    assert waits == [1, *range(1, support._ROUNDS + 1)]
+    first_wave = range(1, support._ROUNDS // 2 + 1)
+    assert len(handles) == len(first_wave)
+    assert waits == [1, *first_wave]
     if not diagnostic_failure:
         stderr = capsys.readouterr().err
         assert "owned launch/capacity before failure" in stderr
         assert f"--- child {pid} ---" in stderr
         assert "before this case" not in stderr
         assert "foreign child" not in stderr
+
+
+def _finish_refill_wave(indices, tensors, expected, publish, outcome):
+    last = indices[-1]
+    for index in indices[:-1]:
+        tensors[index][2].fill_(expected(index))
+        publish(index, worker_mod._TASK_ENDED)
+    if outcome in ("complete", "released"):
+        tensors[last][2].fill_(expected(last))
+        if outcome == "released":
+            publish(last, support._IDLE, entry_generation=4)
+        else:
+            publish(last, worker_mod._TASK_ENDED)
+    elif outcome == "stale":
+        publish(last, worker_mod._TASK_ENDED, lease_generation=1)
+    elif outcome == "stale_entry":
+        publish(last, worker_mod._TASK_ENDED, entry_generation=1)
+    elif outcome == "foreign":
+        publish(last, worker_mod._TASK_ENDED, run_id=999)
+    elif outcome == "odd_idle":
+        publish(last, support._IDLE)
+    elif outcome == "failed":
+        publish(last, worker_mod._TASK_FAILED, accepted=0)
 
 
 @pytest.mark.parametrize(
@@ -335,32 +359,42 @@ def test_refill_waits_for_its_actual_mailbox_window(monkeypatch, tmp_path, compl
     """Real sampler and mailbox words; no SDK error or fake completion query."""
     case = object.__new__(support.AutomaticAdmissionScene)
     case._st_runtime = "tensormap_and_ringbuffer"
-    count = support.mailbox_run_entry_count(support._ROUNDS)
+    wave_size = support._ROUNDS // 2
+    count = support.mailbox_run_entry_count(wave_size)
     storage = bytearray(support.MAILBOX_RUN_ENTRY_TABLE_OFFSET + count * support.MAILBOX_RUN_ENTRY_STRIDE)
     mapping = memoryview(storage)
     address = ctypes.addressof(ctypes.c_char.from_buffer(mapping))
     worker = SimpleNamespace(
         _chip_pids=[],
-        _chip_run_resource_set_counts=[support._ROUNDS],
+        _chip_run_resource_set_counts=[wave_size],
         _chip_shms=[SimpleNamespace(buf=mapping)],
     )
     monkeypatch.setattr(support.evidence, "_child_log_directory", lambda: str(tmp_path))
     handles, tensors, waits = [], [], []
-    first_poll = threading.Event()
+    polled = [threading.Event(), threading.Event()]
     stop = threading.Event()
     producer_errors = []
     phase = {"barrier_failed": False}
     original_until = support.until
     original_error = RuntimeError("controlled original failed call")
-    label = "this refill window physically completed before stream observation"
+    label = "this refill wave physically completed before stream observation"
 
     def entry(index):
         return address + support.MAILBOX_RUN_ENTRY_TABLE_OFFSET + index * support.MAILBOX_RUN_ENTRY_STRIDE
 
-    def publish(index, state, *, run_id=None, lease_generation=1, entry_generation=1, accepted=support._TASK_ACCEPTED):
-        offset = support.MAILBOX_RUN_ENTRY_TABLE_OFFSET + index * support.MAILBOX_RUN_ENTRY_STRIDE
+    def publish(
+        index, state, *, run_id=None, lease_generation=None, entry_generation=None, accepted=support._TASK_ACCEPTED
+    ):
+        wave, slot = divmod(index, wave_size)
+        offset = support.MAILBOX_RUN_ENTRY_TABLE_OFFSET + slot * support.MAILBOX_RUN_ENTRY_STRIDE
+        if lease_generation is None:
+            lease_generation = wave + 1
+        if entry_generation is None:
+            entry_generation = 2 * wave + 1
+        worker_mod._mailbox_store_i32(entry(slot) + worker_mod._OFF_ENTRY_ACCEPTED, 0)
+        worker_mod._mailbox_store_i32(entry(slot) + worker_mod._OFF_ENTRY_STATE, support._IDLE)
         run = index + 1 if run_id is None else run_id
-        values = (1, run, index, lease_generation, run, index, 0, 1)
+        values = (1, run, slot, lease_generation, run, index, 0, 1)
         for field, value in zip(
             (
                 "PROTOCOL",
@@ -375,10 +409,10 @@ def test_refill_waits_for_its_actual_mailbox_window(monkeypatch, tmp_path, compl
             values,
         ):
             struct.pack_into("=Q", storage, offset + getattr(worker_mod, "_OFF_ENTRY_" + field), value)
-        worker_mod._mailbox_store_u64(entry(index) + worker_mod._OFF_ENTRY_GENERATION, entry_generation)
-        worker_mod._mailbox_store_i32(entry(index) + worker_mod._OFF_ENTRY_ACCEPTED, accepted)
-        worker_mod._mailbox_store_i32(entry(index) + worker_mod._OFF_ENTRY_ADMISSIBLE_SETS, 2)
-        worker_mod._mailbox_store_i32(entry(index) + worker_mod._OFF_ENTRY_STATE, state)
+        worker_mod._mailbox_store_u64(entry(slot) + worker_mod._OFF_ENTRY_GENERATION, entry_generation)
+        worker_mod._mailbox_store_i32(entry(slot) + worker_mod._OFF_ENTRY_ACCEPTED, accepted)
+        worker_mod._mailbox_store_i32(entry(slot) + worker_mod._OFF_ENTRY_ADMISSIBLE_SETS, 2)
+        worker_mod._mailbox_store_i32(entry(slot) + worker_mod._OFF_ENTRY_STATE, state)
 
     class Handle:
         def __init__(self, index):
@@ -388,14 +422,15 @@ def test_refill_waits_for_its_actual_mailbox_window(monkeypatch, tmp_path, compl
             assert timeout == support._TIMEOUT
             waits.append((self._run_id, phase["barrier_failed"]))
             if not phase["barrier_failed"]:
+                last_completion = completion if len(handles) == support._ROUNDS else "complete"
                 expected = (
                     worker_mod._TASK_FAILED
-                    if completion == "failed"
+                    if last_completion == "failed"
                     else support._IDLE
-                    if completion == "released"
+                    if last_completion == "released"
                     else worker_mod._TASK_ENDED
                 )
-                assert worker_mod._mailbox_load_i32(entry(support._ROUNDS - 1)) == expected, (
+                assert worker_mod._mailbox_load_i32(entry(wave_size - 1)) == expected, (
                     "strong observation started while its queued suffix was still pending"
                 )
             if completion == "failed" and self._run_id == support._ROUNDS:
@@ -419,7 +454,8 @@ def test_refill_waits_for_its_actual_mailbox_window(monkeypatch, tmp_path, compl
         # The independent producer cannot complete the held suffix before a real
         # barrier predicate has found it pending after all submissions/mutations.
         assert not predicate()
-        first_poll.set()
+        wave = len(handles) // wave_size - 1
+        polled[wave].set()
         try:
             return original_until(predicate, description, timeout=0.5)
         except AssertionError:
@@ -428,31 +464,17 @@ def test_refill_waits_for_its_actual_mailbox_window(monkeypatch, tmp_path, compl
 
     def produce():
         try:
-            while not first_poll.wait(0.01):
-                if stop.is_set():
-                    return
-            assert len(handles) == support._ROUNDS
-            assert all(torch.all(row[0] == -999) and torch.all(row[1] == -999) for row in tensors)
-            for index in range(support._ROUNDS - 1):
-                tensors[index][2].fill_(case.expected(index))
-                publish(index, worker_mod._TASK_ENDED)
-            last = support._ROUNDS - 1
-            if completion in ("complete", "released"):
-                tensors[last][2].fill_(case.expected(last))
-                if completion == "released":
-                    publish(last, support._IDLE, entry_generation=2)
-                else:
-                    publish(last, worker_mod._TASK_ENDED)
-            elif completion == "stale":
-                publish(last, worker_mod._TASK_ENDED, lease_generation=0)
-            elif completion == "stale_entry":
-                publish(last, worker_mod._TASK_ENDED, entry_generation=3)
-            elif completion == "foreign":
-                publish(last + 1, worker_mod._TASK_ENDED, run_id=999)
-            elif completion == "odd_idle":
-                publish(last, support._IDLE)
-            elif completion == "failed":
-                publish(last, worker_mod._TASK_FAILED, accepted=0)
+            for wave, barrier in enumerate(polled):
+                while not barrier.wait(0.01):
+                    if stop.is_set():
+                        return
+                start = wave * wave_size
+                last = start + wave_size - 1
+                assert len(handles) == last + 1
+                assert all(torch.all(row[0] == -999) and torch.all(row[1] == -999) for row in tensors[start:])
+                # Faults target reused slots after the first wave retired.
+                outcome = completion if wave == 1 else "complete"
+                _finish_refill_wave(range(start, last + 1), tensors, case.expected, publish, outcome)
         except BaseException as error:  # noqa: BLE001 -- returned after checked shutdown
             producer_errors.append(error)
 
@@ -465,19 +487,20 @@ def test_refill_waits_for_its_actual_mailbox_window(monkeypatch, tmp_path, compl
     producer = threading.Thread(target=produce, daemon=True)
     producer.start()
     try:
+        first_waits = [(run, False) for run in range(1, wave_size + 1)]
         if completion in ("complete", "released"):
             case.refill(worker)
-            assert waits == [(run, False) for run in range(1, support._ROUNDS + 1)] * 2
+            assert waits == first_waits + [(run, False) for run in range(1, support._ROUNDS + 1)] * 2
         elif completion == "failed":
             with pytest.raises(RuntimeError) as caught:
                 case.refill(worker)
             assert caught.value is original_error
-            assert waits == [(run, False) for run in range(1, support._ROUNDS + 1)] * 2
+            assert waits == first_waits + [(run, False) for run in range(1, support._ROUNDS + 1)] * 2
         else:
             with pytest.raises(AssertionError, match="timed out observing " + label):
                 case.refill(worker)
-            assert waits == [(run, True) for run in range(1, support._ROUNDS + 1)]
-        assert first_poll.is_set()
+            assert waits == first_waits + [(run, True) for run in range(1, support._ROUNDS + 1)]
+        assert all(barrier.is_set() for barrier in polled)
     finally:
         stop.set()
         producer.join(2)

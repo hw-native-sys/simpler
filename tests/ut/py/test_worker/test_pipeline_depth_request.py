@@ -304,15 +304,7 @@ def test_those_same_routes_ask_for_the_default_when_nothing_was_requested(overri
     ids=["one_endpoint", "sub_workers", "two_endpoints"],
 )
 def test_an_unset_key_on_a_measuring_route_asks_for_the_identity_directory(overrides):
-    """Still never a failure, but no longer the old fixed default.
-
-    Each of these is a level-3 root of its own startup on an onboard platform, so its endpoints
-    measure what they can hold. What the request sizes is the identity *directory* — how many
-    runs may ever be named, which costs one ~384 B table entry each and no device memory — while
-    the capacity actually admitted starts at one and grows only as a resource commit proves a
-    set. A second endpoint and a sub-worker change neither answer: each endpoint owns its own
-    grant and its own mailbox.
-    """
+    """The directory request is per chip. The parent negotiates the shared grant at startup."""
     config = {"level": 3, "platform": "a2a3", "runtime": "host_build_graph", "device_ids": [0]}
     config.update(overrides)
     worker = Worker(**config)

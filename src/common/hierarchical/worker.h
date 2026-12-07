@@ -117,11 +117,9 @@ public:
     // otherwise be accidentally inherited across fork.
     void init();
 
-    void configure_pipeline_depth(
-        uint32_t depth, uint32_t pending_depth = 0, uint32_t launch_depth = 1, uint32_t initial_admission_depth = 0
-    ) {
+    void configure_pipeline_depth(uint32_t depth, uint32_t pending_depth = 0, uint32_t launch_depth = 1) {
         if (initialized_) throw std::logic_error("Worker: configure_pipeline_depth after init");
-        orchestrator_.configure_pipeline_depth(depth, pending_depth, launch_depth, initial_admission_depth);
+        orchestrator_.configure_pipeline_depth(depth, pending_depth, launch_depth);
     }
 
     // Stop new dispatches while keeping child control endpoints available for terminal recovery.

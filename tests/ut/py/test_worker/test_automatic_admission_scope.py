@@ -7,18 +7,9 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""Which Workers let their endpoints size their own run concurrency, and which keep today's shape.
-
-A Worker that configured none of the capacity knobs and owns its own admission asks its endpoints
-to measure what they can hold: the capacity admitted then starts at one and grows only as a
-resource commit proves a set. Every other shape is excluded, and each exclusion is a fact about
-who has already decided rather than a preference — an explicit depth, queue bound or byte budget
-is a caller's decision, and a Worker that is not the root of its own startup does not own the
-admission its endpoints would be reporting to.
-
-The identity directory is the separate number: how many runs can ever be *named*. It is finite,
-internal, and much larger than the capacity, because a named-but-unproven identity costs one table
-entry and no device memory.
+"""Only local root Workers with direct onboard chips and no explicit capacity
+controls request automatic admission. The directory sizes mailbox bookkeeping;
+the chips report their grants at startup and their measured capacity as runs retire.
 """
 
 import pytest

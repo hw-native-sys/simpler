@@ -147,14 +147,9 @@ RunId Orchestrator::begin_run() {
     return run_id;
 }
 
-void Orchestrator::configure_pipeline_depth(
-    uint32_t depth, uint32_t pending_depth, uint32_t launch_depth, uint32_t initial_admission_depth
-) {
+void Orchestrator::configure_pipeline_depth(uint32_t depth, uint32_t pending_depth, uint32_t launch_depth) {
     if (depth == 0) {
         throw std::invalid_argument("Orchestrator: pipeline depth is outside the supported range");
-    }
-    if (initial_admission_depth > depth) {
-        throw std::invalid_argument("Orchestrator: initial admission exceeds the directory");
     }
     if (launch_depth == 0 || launch_depth > depth) {
         throw std::invalid_argument("Orchestrator: launch depth must be between one and the pipeline depth");
@@ -163,13 +158,8 @@ void Orchestrator::configure_pipeline_depth(
     if (!runs_.empty() || building_run_id_ != INVALID_RUN_ID || active_run_id_ != INVALID_RUN_ID) {
         throw std::logic_error("Orchestrator: pipeline depth cannot change after admission starts");
     }
-    // The arena holds exactly the granted count: a set exists because a run can
-    // hold it, not because a layout reserved room for it.
     run_resources_.regrant(depth);
-    admission_depth_ = initial_admission_depth == 0 ? depth : initial_admission_depth;
-    // Below `depth` is legal: it leaves the successor role unfillable, because
-    // that role needs a second FIFO entry to exist, and admission serializes.
-    // That is a caller's choice, not an error.
+    admission_depth_ = depth;
     pending_run_limit_ = pending_depth == 0 ? admission_depth_ : pending_depth;
     pending_run_limit_configured_ = pending_depth != 0;
     launch_depth_ = launch_depth;
