@@ -3,7 +3,12 @@
 ## Report
 
 Use all sections below for every review. Explain the change and its trade-offs
-for every verdict, including approvals and requests for changes.
+for every verdict, including approvals and requests for changes. Keep the
+overview in **Summary** and develop the background and both implementation
+walkthroughs in the report itself. Use paragraphs and ordered steps as needed
+to let a reader understand the change from the report alone.
+Expand the explanation to cover every material path and decision the evidence
+supports. Group related paths by behavior or subsystem for larger changes.
 
 ### Summary
 
@@ -13,26 +18,60 @@ reviewed base and head and summarize coverage of **Quality**, **Spec**, and
 
 ### Background and goal
 
-- Name the baseline entry point and the input, use case, or maintenance
-  operation that reaches it.
-- Describe the baseline behavior and the concrete problem it causes.
-- State the intended outcome and the relevant acceptance criteria. Cite
-  requirement sources and identify material disagreements or gaps.
+Explain what the affected component does and where it sits in the larger
+workflow. Identify the callers, users, or maintainers affected, and describe
+the relevant inputs, environments, and existing contracts. Explain why the
+change was needed. Give the conditions that expose the defect, limit the use
+case, or make a maintenance operation difficult, and explain the consequences.
+For a refactor, describe the existing design pressure and the behavior callers
+rely on. Cite linked Issues, design docs, investigations, and baseline source
+as applicable. Attribute stated motivations and label inferences when intent
+is undocumented.
 
-Use a concrete case that connects the baseline behavior to the intended outcome.
+State the intended outcome, scope, and acceptance criteria. Identify material
+disagreements or gaps in the requirements. Introduce at least one concrete
+case with inputs and starting conditions that readers can follow through both
+implementations. Add cases for materially different paths or outcomes.
+
+### Before the change
+
+Walk through the implementation at the pinned baseline for each case. Start
+with the real entry point and name the callers and functions or components in
+execution order. At each consequential step, explain the input or state read,
+the condition evaluated, and the data or state passed to the next step. Follow
+the path to the result seen by the caller, user, or operator. Identify exactly
+where the limitation, failure, or cost described in the background arises.
+For a newly supported operation, show how the baseline handled the triggering
+input or which prerequisite prevented that path from existing.
+
+### After the change
+
+Replay the same cases at the pinned reviewed head. Use comparable inputs,
+starting conditions, and path labels so the sequence and outcome of each case
+can be compared directly. Trace each affected path from entry to result,
+showing where the change intervenes, what it executes and in which order, and
+how the result follows. Name concrete functions, data fields, and conditions
+when they determine the outcome. Include the surrounding calls or stages a
+reader needs to see how added, removed, moved, or reused work fits together.
+
+In both walkthroughs, cover the relevant normal path and materially different
+branches, including error handling, fallback, retries, and cleanup as
+applicable. For code crossing a thread or layer boundary, explain who owns the
+data, who writes and reads it, and what guarantees the required ordering and
+lifetime. Use a timeline or sequence diagram when the result depends on an
+interleaving that is hard to follow in prose. For CI, configuration, or
+documentation changes, trace the workflow, consumer, or documented procedure
+and its resulting effect. Cite the corresponding source locations at each
+pinned revision and identify steps whose behavior remains unverified.
 
 ### Actual changes and design rationale
 
-Give each material change its own item. Cite the code or document location,
-name the affected entry point or callers and the triggering condition, and
-trace the before-and-after execution order and observable effect. Explain how
-the mechanism handles the baseline case. Include relevant design choices,
-responsibilities, and invariants, and flag divergences from the stated goal.
-
-Use a separate item or bold label for implementation details that affect
-correctness or the verdict. Describe applicable interface inputs and outputs,
-state transitions, concurrency and lifetimes, error paths, and contracts across
-layers.
+Give each material design change its own item. Point to the relevant steps in
+the walkthroughs and explain why the mechanism changes the outcome, or why
+the outcome is expected to be preserved for a refactor. Explain the allocation
+of responsibilities, interfaces and invariants that affect correctness, and
+any material alternatives supported by the evidence. Relate the implemented
+scope and results to the acceptance criteria and call out remaining gaps.
 
 ### Benefits and costs
 
