@@ -11,10 +11,9 @@
 
 #pragma once
 
-#include "platform_comm/async/backends/ccu/submit.h"
 #include "platform_comm/async/backends/counter/submit.h"
 #include "platform_comm/async/writer.h"
 
-// ccu::submit_request and counter::submit_request are imported into this
-// namespace by their headers. SDMA, URMA, and RDMA join the same overload set
-// from their own headers because those headers depend on backend intrinsics.
+// counter::submit_request is imported into this namespace by its header.
+// Architecture-specific backends (SDMA, URMA, RDMA, CCU) join the same
+// overload set from their own headers.

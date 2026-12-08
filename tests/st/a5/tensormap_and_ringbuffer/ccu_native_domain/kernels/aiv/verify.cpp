@@ -11,7 +11,7 @@
 
 #include <pto/pto-inst.hpp>
 #include "platform_comm/comm_context.h"
-#include "platform_comm/ccu/ccu_native_abi.h"
+#include "comm/ccu/ccu_native_abi.h"
 #include "tensor.h"
 
 extern "C" __aicore__ __attribute__((always_inline)) void kernel_entry(__gm__ int64_t *args) {

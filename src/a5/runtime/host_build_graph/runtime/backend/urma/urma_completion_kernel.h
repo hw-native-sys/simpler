@@ -20,7 +20,7 @@
 #include "backend/urma/urma_completion.h"
 #include "platform_comm/async/hbg_writer.h"
 #include "scheduler/wire_types.h"
-#include "urma/urma_request.h"
+#include "comm/async/backends/urma/submit.h"
 
 #if defined(PTO_URMA_SUPPORTED)
 namespace simpler::urma {

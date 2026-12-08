@@ -15,10 +15,10 @@
 #include <pto/comm/pto_comm_inst.hpp>
 
 #include "async_context.h"
-#include "platform_comm/ccu/ccu_device_submission.h"
+#include "comm/ccu/ccu_device_submission.h"
 #include "platform_comm/comm_context.h"
 
-#include "platform_comm/async/backends/ccu/submit.h"
+#include "comm/async/backends/ccu/submit.h"
 #include "platform_comm/async/backends/counter/submit.h"
 #include "platform_comm/async/hbg_writer.h"
 

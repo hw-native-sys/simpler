@@ -18,7 +18,7 @@
 #include "platform_comm/urma_run_binding.h"
 #include "scheduler/gm.h"
 #include "scheduler/wire_types.h"
-#include "common/urma_cq.h"
+#include "comm/async/backends/urma/cq_poll.h"
 
 namespace simpler::percounter {
 

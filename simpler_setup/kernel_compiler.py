@@ -339,6 +339,8 @@ class KernelCompiler:
         Also carries ``src/common/platform/include`` so kernel-facing runtime
         headers (e.g. ``intrinsic.h``) can pull shared platform headers like
         ``common/dma_workspace.h`` regardless of what the call site passes.
+        a2a3 and a5, including their simulators, also receive
+        ``src/<arch>/platform/include``.
         """
         platform_dirs = [str(self.platform_dir / "include")] if self.platform == "wsesim" else []
         include_dirs = platform_dirs + [
@@ -346,10 +348,9 @@ class KernelCompiler:
             str(self.project_root / "src" / "common" / "platform" / "include"),
             str(self.project_root / "src" / "common"),
         ]
-        if self.platform in ("a5", "a5sim"):
-            include_dirs.extend(
-                [str(self.platform_dir / "include"), str(self.platform_dir.parent / "runtime" / "common")]
-            )
+        if self.platform in ("a2a3", "a2a3sim", "a5", "a5sim"):
+            arch = self.platform.removesuffix("sim")
+            include_dirs.append(str(self.project_root / "src" / arch / "platform" / "include"))
         return include_dirs
 
     def _incore_feature_defines(self) -> list[str]:
