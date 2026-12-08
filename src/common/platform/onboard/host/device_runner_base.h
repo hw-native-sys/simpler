@@ -122,6 +122,7 @@ struct PreparedSubmissionStorage {
     void *device_wall{nullptr};
 };
 
+enum class SchedulerStorageKind;
 struct HostApi;  // common/host_api.h — fwd-declared to keep task_interface headers out
 
 /**
@@ -610,11 +611,12 @@ public:
     );
     /**
      * Prepare slot-local initialization bytes and select a device destination.
-     * Serialized launches share a capacity-fitting destination. Profiling reads
-     * its device image after execution and therefore uses a run-owned target.
+     * Serialized launches share a capacity-fitting scratch destination.
+     * Profiling storage remains private to the run through readback.
      */
     int acquire_scheduler_state_storage(
-        uint32_t pipeline_slot, std::size_t bytes, std::size_t alignment, void **device_out, void **host_out
+        uint32_t pipeline_slot, std::size_t bytes, std::size_t alignment, void **device_out, void **host_out,
+        SchedulerStorageKind kind
     );
     virtual int
     acquire_scheduler_notifications(uint32_t, SchedulerNotificationPurpose, size_t, SchedulerDoneNotifications *) {
@@ -702,6 +704,8 @@ public:
     /** Mark this context's ownership state unproven. */
     void mark_teardown_unresolved() noexcept { teardown_proof_ = TeardownProof::Unresolved; }
 
+    using RetainedStagingBytes = size_t (*)(const ChipStorageTaskArgs *, const ArgDirection *, size_t);
+
     /**
      * Release obsolete workspace generations whose consumers have all
      * finished, and compact fully released ledger records. A nonzero staging
@@ -712,7 +716,10 @@ public:
      * are device calls. A no-op on an unmanaged context and when the ledger
      * has nothing reclaimable.
      */
-    int reclaim_workspace_obsolete(uint32_t staging_slot = 0, const ChipStorageTaskArgs *args = nullptr);
+    int reclaim_workspace_obsolete(
+        uint32_t staging_slot = 0, const ChipStorageTaskArgs *args = nullptr, int32_t callable_id = -1,
+        RetainedStagingBytes retained_staging_bytes = nullptr
+    );
 
     /**
      * Fill one workspace report. False when this context is not managed.
@@ -780,10 +787,7 @@ public:
      * @return 0 when the slot holds no plan for this epoch afterwards
      */
     // Called only after native reservation proves exclusive ownership of slot.
-    void adopt_run_plan_attempt(uint32_t pipeline_slot, std::uint64_t run_epoch, bool retain_fixed_plan) {
-        if (retain_fixed_plan) auto_admission_.ensure_plan_slots(granted_run_resource_sets_);
-        auto_admission_.adopt_plan_attempt(pipeline_slot, run_epoch);
-    }
+    void adopt_run_plan_attempt(uint32_t pipeline_slot, std::uint64_t run_epoch, bool retain_fixed_plan);
     int abort_run_plan(uint32_t pipeline_slot, std::uint64_t run_epoch);
 
     /**
@@ -906,12 +910,15 @@ public:
      *
      * Managed contexts answer from the ledger; unmanaged ones allocate exactly
      * as `RetainedTempBump` did on its own. Either way the slot ends up naming
-     * the returned block, and a failure leaves the previous block named and
-     * intact.
+     * the returned block on success. Under pressure, a managed slot can
+     * release its idle, undersized backing before retrying.
      *
      * @return 0 on success, non-zero when no block of `bytes` could be had
      */
     int acquire_retained_temp(uint32_t pipeline_slot, std::size_t bytes, void **addr_out, std::size_t *size_out);
+    int acquire_split_staging(
+        uint32_t slot, std::size_t input_bytes, std::size_t retained_bytes, void **input, void **retained
+    );
     /**
      * Map a device buffer into the host address space and return a
      * host-readable VA (or nullptr on failure); the paired unregister releases
@@ -3255,6 +3262,16 @@ protected:
     RunResourceSlots<std::shared_ptr<PreparedRunResources::TemporaryStorage>> temporary_storage_;
     std::vector<std::shared_ptr<PreparedRunResources::TemporaryStorage>> retired_temporary_storage_;
     int detach_retained_temporary(uint32_t slot);
+    struct StagingRequest {
+        WorkspaceManager::RegionKey region;
+        size_t bytes;
+        void **address;
+    };
+    int
+    acquire_managed_staging(uint32_t slot, StagingRequest request, void *exclude = nullptr, void **deferred = nullptr);
+    void *
+    reuse_staging(uint32_t slot, WorkspaceManager::RegionKey target, size_t &capacity, void *exclude, void **deferred);
+    int grow_staging(uint32_t slot, WorkspaceManager::RegionKey region, size_t bytes, void **address);
     // One pipeline slot's recorded Graph staging: host bytes the recorders
     // build their objects into and the bind packs into the run's AICPU launch
     // package. Grow-only and content-preserving, because a bind knows the run's
@@ -3266,10 +3283,14 @@ protected:
         std::vector<std::byte> bytes;
     };
     RunResourceSlots<RetainedGraphStaging> graph_staging_;
-    struct SchedulerBindStorage {
+    struct SchedulerBindRegion {
         AlignedImageStorage host;
         // Holds the chosen generation across bind until the prepared run takes it.
         std::shared_ptr<RetainedSchedulerStorage> device;
+    };
+    struct SchedulerBindStorage {
+        SchedulerBindRegion execution;
+        SchedulerBindRegion profiling;
     };
     RunResourceSlots<SchedulerBindStorage> scheduler_state_storage_;
     std::shared_ptr<RetainedSchedulerStorage> shared_scheduler_state_;

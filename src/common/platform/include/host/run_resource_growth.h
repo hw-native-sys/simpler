@@ -86,6 +86,8 @@ enum class GrowthAttempt : uint8_t {
     Served,
     /** Refused, and returning storage could change the answer. */
     Refused,
+    /** The refused attempt released its idle retained backing; a retry can use the returned bytes. */
+    SpaceReturned,
     /**
      * Refused by a ledger that will publish nothing further. Neither a retry
      * nor a wait can differ, so this is the caller's own failure to report.

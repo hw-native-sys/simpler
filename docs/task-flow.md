@@ -632,21 +632,29 @@ uncertain.
 
 #### Retained temporary buffer
 
-Both host runtimes copy ordinary non-child tensor arguments in through a
-retained temporary buffer owned per pipeline slot, instead of a per-run `device_malloc()` /
+Both host runtimes stage ordinary non-child tensor arguments in a retained
+temporary buffer owned per pipeline slot, instead of a per-run `device_malloc()` /
 `device_free()` pair. This is always on — an internal allocation
 optimization with no user-facing switch. It is not serialized in task mailboxes
 and does not change `TaskArgs`, `CallConfig`, child-memory tensors, or public
 device memory allocation and release semantics.
 
-On each bind the host runtime sizes the retained buffer from the run's
-non-child tensors, growing it (free old + malloc new) only when a run needs
-more than is currently retained, and bump-slices each tensor from it. The
-buffer lives on the `DeviceRunner` across runs (freed once at finalize); the
+On each bind the host runtime sizes the retained buffer from the run's H2D
+tensors that it stages there, growing it (free old + malloc new) only when a
+run needs more than is currently retained, and bump-slices each tensor from it.
+The buffer lives on the `DeviceRunner` across runs (freed once at finalize); the
 platform only stores its `{addr, size}` slot. If a grow allocation fails the
 run fails before the device arguments are copied in. The grow/slice logic is
 `RetainedTempBump` in `src/common/utils/retained_temp_bump.h`; see
 `tensormap_and_ringbuffer`'s `RUNTIME_LOGIC.md` §2.4 for the mechanics.
+
+On A2/A3 onboard HBG Program runs with a managed workspace and diagnostics
+disabled, each call stages its read-only `IN` H2D inputs in a separate
+workspace `ExecutionInput` block instead of the retained buffer. The block is
+charged to the workspace budget, retained until device execution is proved
+retired, reused across pipeline slots while idle, kept across a saved-graph
+prepare retry, and reclaimed under workspace pressure. See
+[the prepared-lifetime design](design/native-hbg-prepared-lifetime.md).
 
 ### SUB-type child loop (Python callable leaf)
 

@@ -28,7 +28,7 @@ the `chip.run.bind` span:
 
 | Segment | What it covers |
 | ------- | -------------- |
-| `args` | copying readable caller tensors in H2D, into slices of the pipeline slot's retained temporary buffer, and exposing their existing host buffers to orchestration; pure outputs skip both. The buffer grows to the high-water packed size and is reused, so a steady-state workload allocates no device memory here |
+| `args` | copying readable caller tensors in H2D into slices of the pipeline slot's retained temporary buffer, and exposing their existing host buffers to orchestration; pure outputs skip both. On A2/A3 HBG Program runs with a managed workspace and diagnostics disabled, each call stages read-only H2D inputs in a separate workspace block instead, and the retained buffer grows only to the writable H2D high-water. The buffers are reused, so a steady-state workload allocates no device memory here |
 | `arena_build`, `static_arena`, `gm_heap`, `shared_mem`, `runtime_init` | arena layout, GM heap and shared-memory bring-up |
 | `host_orch` | orchestration and recording: every task submitted and every sub-task recorded; excludes the later Graph image packing and Graph task binding in `bind_recorded_graphs` |
 | `graph_pack` | assembling this run's Graph image section in `bind_recorded_graphs` — staging growth, header writes, spill copies. A2A3 Graph hands its section to the AICPU launch package; A5 retains an independent Host source snapshot and publishes a resident scheduler image later. This segment has no H2D of its own. Excludes Graph task binding. Absent when there is no Graph |

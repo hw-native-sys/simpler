@@ -76,6 +76,7 @@
 #include "host/scope_stats_collector.h"
 #include "runtime.h"
 
+enum class SchedulerStorageKind;
 struct HostApi;  // common/host_api.h — fwd-declared to keep task_interface headers out
 
 // Width sim resolves the CallConfig "auto" sentinel to, deliberately below
@@ -469,7 +470,8 @@ public:
      * caller writes the whole range it uses before shipping it.
      */
     int acquire_scheduler_state_storage(
-        uint32_t pipeline_slot, size_t bytes, size_t alignment, void **device_out, void **host_out
+        uint32_t pipeline_slot, size_t bytes, size_t alignment, void **device_out, void **host_out,
+        SchedulerStorageKind kind
     );
     std::shared_ptr<void> get_orchestration_scratch(uint32_t slot) const {
         return slot < orchestration_scratch_.size() ? orchestration_scratch_[slot] : std::shared_ptr<void>{};
@@ -1030,7 +1032,11 @@ protected:
     // HostApi acquire_scheduler_state_storage and
     // utils/retained_scheduler_storage.h, which holds the grow, alignment and
     // failure rules.
-    RunResourceSlots<RetainedSchedulerStorage> scheduler_state_storage_;
+    struct SchedulerBindStorage {
+        RetainedSchedulerStorage execution;
+        RetainedSchedulerStorage profiling;
+    };
+    RunResourceSlots<SchedulerBindStorage> scheduler_state_storage_;
     // Host mirror of the runtime shared memory, one retained buffer per pipeline
     // slot — see HostApi acquire_sm_mirror. A host-side orchestrator writes its
     // whole shared-memory image here and the bind ships the live prefix, so the
@@ -1104,7 +1110,7 @@ protected:
         RunResourceSlots<void *>::Storage retained_temp_addrs;
         RunResourceSlots<size_t>::Storage retained_temp_sizes;
         RunResourceSlots<RetainedGraphStaging>::Storage graph_staging;
-        RunResourceSlots<RetainedSchedulerStorage>::Storage scheduler_state_storage;
+        RunResourceSlots<SchedulerBindStorage>::Storage scheduler_state_storage;
         RunResourceSlots<std::shared_ptr<void>>::Storage orchestration_scratch;
         RunResourceSlots<RetainedSmMirror>::Storage sm_mirrors;
         RunResourceSlots<RetainedSmMirror>::Storage run_image_stagings;

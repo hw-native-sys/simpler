@@ -77,6 +77,7 @@ struct RangeCalendarImage {
     };
 
     std::vector<std::byte> bytes;
+    size_t lookup_table_bytes{0};
     std::vector<WaitPatch> waits;
     std::vector<DispatchPatch> dispatches;
     std::vector<ExtraPatch> extras;

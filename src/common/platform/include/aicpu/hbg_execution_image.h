@@ -78,6 +78,19 @@ int32_t restore_hbg_execution_image(const void *packet, size_t packet_bytes, Inv
     return view.finish(invalidate, flush);
 }
 
+// Calendar readers maintain the immutable tail on their own cores. The AICPU
+// initializer reads the working prefix and the reference records after that tail.
+template <typename Invalidate, typename Flush>
+int32_t restore_calendar_execution_image(const void *packet, size_t packet_bytes, Invalidate invalidate, Flush flush) {
+    HbgExecutionImageView view;
+    const int32_t rc = view.prepare(packet, packet_bytes, invalidate);
+    if (rc != 0 || view.source == nullptr) return rc;
+    if (view.image.mutable_prefix_bytes != 0) invalidate(view.source, view.image.mutable_prefix_bytes);
+    if (view.image.reference_count != 0)
+        invalidate(view.source + view.image.bytes, view.image.reference_count * sizeof(HbgImageReference));
+    return view.finish(invalidate, flush);
+}
+
 // prepare runs once under native admission. Exactly the admitted survivors call
 // restore, once each, before reading any image data. Invocations cannot overlap.
 // Each invalidate callback must complete its own cache maintenance before return.

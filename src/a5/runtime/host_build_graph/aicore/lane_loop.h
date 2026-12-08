@@ -368,10 +368,11 @@ struct PercounterL2Binding {
 };
 
 inline __aicore__ PercounterL2Binding percounter_prepare_l2_binding(__gm__ PercounterControl *control, int worker) {
-    auto *header = scheduler_state_at<PercounterProfileBuffer>(control, control->profile_buffers_offset) + worker;
+    auto *profiling = reinterpret_cast<__gm__ uint8_t *>(control->profiling_address);
+    auto *header = scheduler_state_at<PercounterProfileBuffer>(profiling, control->profile_buffers_offset) + worker;
     return {
-        header, scheduler_state_at<PercounterL2TaskTiming>(control, header->task_records_offset),
-        scheduler_state_at<PercounterTaskEvent>(control, header->event_records_offset), header->task_capacity,
+        header, scheduler_state_at<PercounterL2TaskTiming>(profiling, header->task_records_offset),
+        scheduler_state_at<PercounterTaskEvent>(profiling, header->event_records_offset), header->task_capacity,
         header->event_capacity
     };
 }
@@ -533,6 +534,7 @@ inline __aicore__ AicoreWorkWindow run_percounter_lane(
     uint32_t task_dropped = 0;
     const uint64_t level = binding.profiling_level;
     if (level >= 2) {
+        auto *profiling = reinterpret_cast<__gm__ uint8_t *>(control->profiling_address);
         if constexpr (TaskProfileCompilation<>::enabled) {
             cfg.profile_buffer = l2_binding->header;
             cfg.task_records = l2_binding->tasks;
@@ -541,14 +543,14 @@ inline __aicore__ AicoreWorkWindow run_percounter_lane(
             cfg.task_event_capacity = l2_binding->event_capacity;
         } else {
             cfg.profile_buffer =
-                scheduler_state_at<PercounterProfileBuffer>(control, control->profile_buffers_offset) + block_idx;
+                scheduler_state_at<PercounterProfileBuffer>(profiling, control->profile_buffers_offset) + block_idx;
             cfg.task_records =
-                scheduler_state_at<PercounterTaskTiming>(control, cfg.profile_buffer->task_records_offset);
+                scheduler_state_at<PercounterTaskTiming>(profiling, cfg.profile_buffer->task_records_offset);
             cfg.task_capacity = cfg.profile_buffer->task_capacity;
             percounter_publish_profile_identity(cfg.profile_buffer, block_idx, core_type, coordinate);
             if constexpr (profile_compiled) {
                 cfg.task_events =
-                    scheduler_state_at<PercounterTaskEvent>(control, cfg.profile_buffer->event_records_offset);
+                    scheduler_state_at<PercounterTaskEvent>(profiling, cfg.profile_buffer->event_records_offset);
                 cfg.task_event_capacity = cfg.profile_buffer->event_capacity;
             }
         }
@@ -556,7 +558,7 @@ inline __aicore__ AicoreWorkWindow run_percounter_lane(
         cfg.task_dropped = &task_dropped;
         if constexpr (profile_compiled) {
             scalar.buffer = cfg.profile_buffer;
-            scalar.records = scheduler_state_at<uint64_t>(control, scalar.buffer->scalar_records_offset);
+            scalar.records = scheduler_state_at<uint64_t>(profiling, scalar.buffer->scalar_records_offset);
             scalar.window_start = percounter_scalar_clock();
             scalar.function_min_cycles = level >= 4 ? 0 : PLATFORM_PROF_SYS_CNT_FREQ / 1000000;
             cfg.scalar = &scalar;

@@ -27,6 +27,7 @@ struct NativeInvocationEntry {
     int32_t (*restore_execution_image)(const void *, size_t){nullptr};
     size_t execution_image_bytes{0};
     int32_t preflight_status{0};
+    bool restored_image{false};
 
     static int32_t initialize(void *opaque) {
         auto &entry = *static_cast<NativeInvocationEntry *>(opaque);
@@ -37,7 +38,9 @@ struct NativeInvocationEntry {
         if (entry.preflight_status != 0) return entry.preflight_status;
         if (entry.execution_image != nullptr) {
             if (entry.restore_execution_image == nullptr) return -1;
-            return entry.restore_execution_image(entry.execution_image, entry.execution_image_bytes);
+            const int32_t status = entry.restore_execution_image(entry.execution_image, entry.execution_image_bytes);
+            entry.restored_image = status == 0;
+            return status;
         }
         return rc;
     }

@@ -17,8 +17,10 @@
 #include "common/host_api.h"
 
 /**
- * Per-run bump allocator over the runner's retained temporary buffer, shared by
- * every host runtime that gives its device arguments a buffer.
+ * Bump allocator over a staging buffer that receives a run's device arguments,
+ * shared by every host runtime that gives its arguments one. The buffer is the
+ * runner's retained temporary buffer, or a run's execution-input block on
+ * A2/A3 HBG.
  *
  * This is the whole temporary-buffer mechanism: the platform only remembers a
  * {addr, size} slot across runs (HostApi get/set_retained_temp_buffer); the
@@ -62,18 +64,14 @@ public:
      *
      * @param required  packed size of this run's slices, each aligned up to
      *                  kAlignment by the caller
-     * @return false only if the grow failed, in which case the slot still names
-     *         the block it had; a run needing 0 bytes leaves the slot untouched
-     *         and succeeds
+     * @return false if growth fails. The platform may have relinquished an idle
+     *         block to make room. A zero-byte request leaves the slot untouched.
      */
     bool begin(const HostApi *api, size_t required) { return begin_status(api, required) == 0; }
 
     // Preserve a managed resource wait or exhaustion for the prepare caller.
     int begin_status(const HostApi *api, size_t required) {
-        offset_ = 0;
-        base_ = nullptr;
-        capacity_ = 0;
-
+        begin_buffer(nullptr, 0);
         void *raw = nullptr;
         size_t size = 0;
         api->get_retained_temp_buffer(&raw, &size);
@@ -89,10 +87,15 @@ public:
                 return rc;
             }
         }
-        if (raw == nullptr) {
-            return 0;  // nothing retained, and this run needs nothing
-        }
+        begin_buffer(raw, size);
+        return 0;
+    }
 
+    void begin_buffer(void *raw, size_t size) {
+        offset_ = 0;
+        base_ = nullptr;
+        capacity_ = 0;
+        if (raw == nullptr) return;
         // Align inside the allocation rather than trusting the backend to have
         // aligned it. The slot keeps `raw` — that is the pointer device_free
         // must get — and the aligned base is re-derived on every begin().
@@ -103,7 +106,6 @@ public:
             base_ = reinterpret_cast<void *>(base_addr);
             capacity_ = size - head;
         }
-        return 0;
     }
 
     /**

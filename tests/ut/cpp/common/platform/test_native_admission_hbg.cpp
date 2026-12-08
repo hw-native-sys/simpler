@@ -406,6 +406,7 @@ TEST_F(NativeAdmissionTest, CallbackExceptionUnwindsOuterOwnershipAndAllowsTheNe
 
 TEST_F(NativeAdmissionTest, ReservedPrepareExcludesAWarmConsumerBeforeTrimmingItsIdleBank) {
     Runner runner;
+    runner.use_inout_argument();
     Attempt warmup(runner, 2, 10);
     ASSERT_EQ(warmup.prepare(), 0);
     ASSERT_EQ(simpler_finalize_run(&runner, warmup.storage), 0);
@@ -413,7 +414,8 @@ TEST_F(NativeAdmissionTest, ReservedPrepareExcludesAWarmConsumerBeforeTrimmingIt
     void *const idle_image = runner.arena_region_backing(warmup.descriptor.arena_bank, 2);
     ASSERT_NE(idle_heap, nullptr);
     ASSERT_NE(idle_image, nullptr);
-    Attempt outer(runner, 1, 20);
+    // Keep the smaller slot-two block available to the competing warm prepare.
+    Attempt outer(runner, 1, 20, 2 * kUnit);
     Attempt warm_consumer(runner, 2, 30);
     bool entered = false;
     ASSERT_NE(runner.retained_temp_addr(2), 0u);
@@ -445,9 +447,8 @@ TEST_F(NativeAdmissionTest, ReservedPrepareExcludesAWarmConsumerBeforeTrimmingIt
     EXPECT_EQ(runner.retained_temp_addr(2), 0u);
     EXPECT_TRUE(runner.arena_referenced(outer.descriptor.arena_bank, 2));
     ASSERT_EQ(simpler_finalize_run(&runner, outer.storage), 0);
-    const auto allocations = control().allocations;
     ASSERT_EQ(warm_consumer.prepare(), 0);
-    EXPECT_GT(control().allocations, allocations);
+    EXPECT_NE(runner.retained_temp_addr(2), 0u);
     EXPECT_TRUE(runner.arena_referenced(warm_consumer.descriptor.arena_bank, 2));
     EXPECT_TRUE(runner.holds_epoch(30));
 }
@@ -927,22 +928,43 @@ TEST_F(NativeAdmissionTest, CapturedHbgImageUsesRtsSnapshotThroughRepeatedReplay
     cleanup.dismiss();
 }
 
-TEST_F(NativeAdmissionTest, SchedulerScratchIsSharedAcrossSlotsAndIsolatesProfilingReadback) {
+TEST_F(NativeAdmissionTest, SchedulerScratchIsSharedAndProfilingStorageIsPrivate) {
     Runner runner;
     DfxRunConfig profiled;
     profiled.chip_swimlane_level = ChipSwimlaneLevel::SCHED_PHASES;
     void *targets[4]{};
     void *sources[4]{};
+    void *reports[2]{};
     // Ordinary, profiled, profiled, ordinary. Keep all four preparations alive.
     for (uint32_t slot = 0; slot < 4; ++slot) {
         runner.begin_host_phase_run(slot, slot == 1 || slot == 2 ? profiled : DfxRunConfig{});
-        ASSERT_EQ(runner.acquire_scheduler_state_storage(slot, 256, 64, &targets[slot], &sources[slot]), 0);
+        ASSERT_EQ(
+            runner.acquire_scheduler_state_storage(
+                slot, 256, 64, &targets[slot], &sources[slot], SchedulerStorageKind::Execution
+            ),
+            0
+        );
         std::memset(sources[slot], static_cast<int>(slot + 1), 256);
+        if (slot == 1 || slot == 2) {
+            void *report_source = nullptr;
+            ASSERT_EQ(
+                runner.acquire_scheduler_state_storage(
+                    slot, 128, 64, &reports[slot - 1], &report_source, SchedulerStorageKind::Profiling
+                ),
+                0
+            );
+            std::memset(reports[slot - 1], static_cast<int>(slot), 128);
+        }
     }
     EXPECT_EQ(targets[0], targets[3]);
-    EXPECT_NE(targets[0], targets[1]);
-    EXPECT_NE(targets[0], targets[2]);
-    EXPECT_NE(targets[1], targets[2]);
+    EXPECT_EQ(targets[0], targets[1]);
+    EXPECT_EQ(targets[0], targets[2]);
+    EXPECT_NE(targets[0], reports[0]);
+    EXPECT_NE(targets[0], reports[1]);
+    EXPECT_NE(reports[0], reports[1]);
+    std::memset(targets[3], 0xff, 256);
+    EXPECT_EQ(static_cast<unsigned char *>(reports[0])[127], 1);
+    EXPECT_EQ(static_cast<unsigned char *>(reports[1])[127], 2);
     for (uint32_t slot = 0; slot < 4; ++slot)
         EXPECT_EQ(static_cast<unsigned char *>(sources[slot])[255], slot + 1);
 }

@@ -34,6 +34,8 @@ struct RegionBanks {
     uint32_t image;
 };
 
+enum class SchedulerStorageKind { Execution, Profiling };
+
 using HostCalendarCacheFactory = std::shared_ptr<void> (*)();
 
 // Borrowed source views, valid through stage_launch_metadata; the platform
@@ -100,10 +102,8 @@ struct HostApiOps {
     void (*set_retained_temp_buffer)(void *runner_ctx, uint32_t pipeline_slot, void *addr, size_t size);
     // Grow that slot to at least `bytes` and report the block naming it. The
     // platform owns the sequence because a managed context must not release the
-    // previous block while a consumer may still read it: there the request takes
-    // a block of its own inside the workspace budget and the previous one stays
-    // where it is until its last consumer retires. A failure leaves the slot
-    // naming whatever it named before, so the caller's old capacity survives.
+    // previous block while a consumer may still read it. Under allocation
+    // pressure the slot can relinquish an idle, undersized block before retrying.
     // `bytes` at or below the retained size is answered from the slot with no
     // allocation. Returns 0 on success.
     int (*acquire_retained_temp)(
@@ -147,11 +147,11 @@ struct HostApiOps {
     // the capacity on offer is whatever the previous bind left behind.
     void (*get_graph_staging)(void *runner_ctx, uint32_t pipeline_slot, void **addr, size_t *size);
     // The bind builds scheduler state at host_out for publication to device_out.
-    // Both bases satisfy alignment and cover bytes. Onboard retains slot-local
-    // host staging and selects shared device scratch for serialized execution,
-    // or a distinct readback target when this run collects scheduler profiling.
+    // Both bases satisfy alignment and cover bytes. Onboard shares execution
+    // scratch across ordered launches and retains profiling storage per run.
     int (*acquire_scheduler_state_storage)(
-        void *runner_ctx, uint32_t pipeline_slot, size_t bytes, size_t alignment, void **device_out, void **host_out
+        void *runner_ctx, uint32_t pipeline_slot, size_t bytes, size_t alignment, void **device_out, void **host_out,
+        SchedulerStorageKind kind
     );
     // Records which device-side scheduler a bind selected, so a caller can
     // observe the choice after the run. The runtime publishes the same value
@@ -324,7 +324,17 @@ struct HostApiOps {
  */
 struct HostApi {
 public:
+    using AcquireSplitStaging = int (*)(
+        void *runner_ctx, uint32_t slot, size_t input_bytes, size_t retained_bytes, void **input, void **retained
+    );
+
     bool launch_owns_execution_image() const { return ops_->launch_owns_execution_image; }
+    bool can_split_staging() const { return acquire_split_staging_ != nullptr; }
+
+    // This preparation owns the input until the execution proof or cancellation.
+    int acquire_split_staging(size_t input_bytes, size_t retained_bytes, void **input, void **retained) const {
+        return acquire_split_staging_(runner_ctx_, pipeline_slot_, input_bytes, retained_bytes, input, retained);
+    }
 
     int stage_launch_metadata(const HostMetadataRegion *regions, size_t count) const {
         if (ops_->stage_launch_metadata != nullptr)
@@ -355,14 +365,15 @@ public:
     // prewarm callers without a run retain the runner-query fallback.
     HostApi(
         void *runner_ctx, uint32_t pipeline_slot, RegionBanks banks, uint64_t run_epoch, const HostApiOps *ops,
-        std::optional<DiagnosticConfig> diagnostics = std::nullopt
+        std::optional<DiagnosticConfig> diagnostics = std::nullopt, AcquireSplitStaging split_staging = nullptr
     ) noexcept :
         runner_ctx_(runner_ctx),
         pipeline_slot_(pipeline_slot),
         banks_(banks),
         run_epoch_(run_epoch),
         ops_(ops),
-        diagnostics_(diagnostics) {}
+        diagnostics_(diagnostics),
+        acquire_split_staging_(split_staging) {}
 
     // Compatibility constructor for callers whose regions share one bank.
     HostApi(
@@ -437,14 +448,17 @@ public:
         }
         ops_->get_graph_staging(runner_ctx_, pipeline_slot_, addr, size);
     }
-    int acquire_scheduler_state_storage(size_t bytes, size_t alignment, void **device_out, void **host_out) const {
+    int acquire_scheduler_state_storage(
+        size_t bytes, size_t alignment, void **device_out, void **host_out,
+        SchedulerStorageKind kind = SchedulerStorageKind::Execution
+    ) const {
         if (ops_->acquire_scheduler_state_storage == nullptr) {
             if (device_out != nullptr) *device_out = nullptr;
             if (host_out != nullptr) *host_out = nullptr;
             return -1;
         }
         return ops_->acquire_scheduler_state_storage(
-            runner_ctx_, pipeline_slot_, bytes, alignment, device_out, host_out
+            runner_ctx_, pipeline_slot_, bytes, alignment, device_out, host_out, kind
         );
     }
     std::shared_ptr<void> get_orchestration_scratch() const {
@@ -648,4 +662,5 @@ private:
     uint64_t run_epoch_{0};
     const HostApiOps *ops_{nullptr};
     std::optional<DiagnosticConfig> diagnostics_;
+    AcquireSplitStaging acquire_split_staging_;
 };

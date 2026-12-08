@@ -17,6 +17,7 @@
 #include <memory>
 #include <mutex>
 #include <new>
+#include <optional>
 #include <vector>
 #include <unordered_map>
 
@@ -25,8 +26,8 @@
 
 /**
  * One budget and one ownership ledger for the workspace regions of a device
- * runtime context: the per-slot retained temporary staging buffer and the three
- * pooled arena regions (GM heap, GM shared memory, prebuilt runtime arena).
+ * runtime context: HOST argument staging and the pooled arena regions (GM heap,
+ * GM shared memory, prebuilt runtime arena).
  *
  * Off unless a caller configures a finite budget. While off, every consumer
  * allocates exactly as it did before and this class holds nothing.
@@ -50,8 +51,9 @@
  *
  *   - the **current backing** of a region is the address that region is
  *     published at right now. It belongs to the device context, not to any run,
- *     so it survives every run retiring and is never taken away to fund another
- *     region's growth. It is released when the context tears down.
+ *     so it survives run retirement. A region that publishes an address
+ *     outside the ledger must detach before its idle backing can fund another
+ *     region's growth.
  *   - a **run reference** is one executing run's claim on a block, identified by
  *     its run epoch. Only these decide whether a close must wait.
  *
@@ -86,6 +88,8 @@ public:
         ExecScratch = 0,
         /** The per-slot retained temporary buffer: host argument staging. */
         HostStaging = 1,
+        /** Read-only inputs whose final consumer is device execution. */
+        ExecutionInput = 2,
     };
 
     /**
@@ -95,8 +99,8 @@ public:
      * every bank would share one pool, so a growing GM heap could be handed a
      * block a still-attached shared-memory region is published at. `index`
      * names the one region — the arena region within its bank, or the pipeline
-     * slot of a staging buffer — and a block is only ever offered back to the
-     * region that published it.
+     * slot of a staging buffer — and identifies the current publication. Idle tensor staging
+     * may change roles once the publishing slot gives up its alias.
      */
     struct RegionKey {
         Domain domain{Domain::ExecScratch};
@@ -117,6 +121,8 @@ public:
 
     /** The key naming one pipeline slot's staging buffer. */
     static RegionKey staging_region(uint32_t pipeline_slot) { return RegionKey{Domain::HostStaging, pipeline_slot}; }
+    /** Execution inputs have no slot-published address; all slots draw from one cache. */
+    static RegionKey execution_input_region() { return RegionKey{Domain::ExecutionInput, 0}; }
 
     /** How a block's last-consumer state stands right now. */
     enum class BlockState : uint32_t {
@@ -328,7 +334,9 @@ public:
      * @param slot       pipeline slot this plan belongs to
      * @param run_epoch  process-unique identity of the run making the plan
      */
-    void *acquire(const RegionKey &region, uint64_t run_epoch, size_t bytes, AcquireRefusal *why = nullptr) {
+    void *acquire(
+        const RegionKey &region, uint64_t run_epoch, size_t bytes, AcquireRefusal *why = nullptr, bool exact = false
+    ) {
         std::scoped_lock lk(mu_);
         if (why != nullptr) *why = AcquireRefusal::None;
         if (!enabled_ || bytes == 0) return refuse(why, AcquireRefusal::NotServing);
@@ -341,8 +349,9 @@ public:
             // record is history: reusing it would hand back freed memory.
             if (b.released) continue;
             if (!(b.region == region)) continue;
+            if (region == execution_input_region() && !b.current) continue;
             if (b.quarantined || b.release_unconfirmed) continue;
-            if (b.bytes < bytes) continue;
+            if (b.bytes < bytes || (exact && b.bytes != bytes)) continue;
             if (b.ref_count != 0 || b.prepared_references()) continue;  // capacity is not permission
             if (!add_ref(b, run_epoch, max_block_refs())) return refuse(why, AcquireRefusal::NotServing);
             // Handed out as this region's backing, so it stops being an
@@ -450,6 +459,96 @@ public:
         if (b == nullptr) return false;
         drop_ref(*b, run_epoch);
         return true;
+    }
+
+    // The caller guards slot publications while the ledger checks all consumers and
+    // assigns the smallest suitable block. Equal capacities are interchangeable.
+    template <typename CanDonate>
+    void *reuse_staging(
+        RegionKey target, uint64_t epoch, size_t &bytes, RegionKey &source, CanDonate can_donate,
+        void *exclude = nullptr, void **deferred = nullptr
+    ) {
+        std::scoped_lock lk(mu_);
+        if (!enabled_ || degraded_ || admission_ == Admission::Closed || epoch == kContextEpoch) return nullptr;
+        Block *best = nullptr;
+        for (Block &block : blocks_) {
+            if (block.bytes < bytes || block.base == exclude || (best && block.bytes >= best->bytes) ||
+                block.region.domain == Domain::ExecScratch || !idle_backing_locked(block))
+                continue;
+            if (block.region.domain == Domain::HostStaging && !can_donate(block.region.index, block.base)) continue;
+            best = &block;
+            if (block.bytes == bytes) break;
+        }
+        if (!best) return nullptr;
+        source = best->region;
+        if (deferred && best->bytes > bytes) {
+            // Leave this block evictable while its peer obtains space. A slot alias
+            // would prevent quota reclamation even after every consumer finished.
+            *deferred = best->base;
+            best->region = execution_input_region();
+            best->prepared_reference.reset();
+            return nullptr;
+        }
+        if (!add_ref(*best, epoch, max_block_refs())) return nullptr;
+        if (!(source == target)) best->prepared_reference.reset();
+        best->region = target;
+        bytes = best->bytes;
+        return best->base;
+    }
+
+    // A saved graph carries its tensor addresses across prepare attempts.
+    void transfer_graph_staging_reference(uint64_t from_epoch, uint64_t to_epoch) {
+        std::scoped_lock lk(mu_);
+        for (Block &block : blocks_) {
+            if (block.region.domain == Domain::ExecScratch) continue;
+            auto end = block.refs.begin() + block.ref_count;
+            auto ref = std::find(block.refs.begin(), end, from_epoch);
+            if (ref != end) *ref = to_epoch;
+        }
+    }
+
+    // Called only for an unsubmitted attempt whose graph has been discarded.
+    void abort_graph_staging(uint64_t epoch) {
+        std::scoped_lock lk(mu_);
+        for (Block &block : blocks_)
+            if (block.region.domain != Domain::ExecScratch) drop_ref(block, epoch);
+    }
+
+    void detach_idle_execution_inputs() {
+        std::scoped_lock lk(mu_);
+        for (Block &block : blocks_)
+            if (block.region.domain == Domain::ExecutionInput && idle_backing_locked(block)) block.current = false;
+    }
+
+    // The slot relinquishes its idle backing before the device release.
+    // nullopt means that the block still has a consumer or belongs to another region.
+    std::optional<int> release_idle_staging(uint32_t slot, void *&base, size_t &capacity) {
+        std::scoped_lock lk(mu_);
+        Block *block = find_locked(base);
+        if (!block || !(block->region == staging_region(slot)) || !idle_backing_locked(*block)) return std::nullopt;
+        base = nullptr;
+        capacity = 0;
+        block->current = false;
+        const int rc = apply_release_locked(*block);
+        compact_locked();
+        return rc;
+    }
+
+    // A fixed grant can reclaim idle inputs and superseded output staging with no remaining readers.
+    int reclaim_unused_staging(size_t &freed_bytes) {
+        std::scoped_lock lk(mu_);
+        freed_bytes = 0;
+        if (degraded_) return -1;
+        for (Block &block : blocks_) {
+            const bool input = block.region.domain == Domain::ExecutionInput;
+            if (!input && block.region.domain != Domain::HostStaging) continue;
+            if (!reclaimable_locked(block) && !(input && idle_backing_locked(block))) continue;
+            block.current = false;
+            if (const int rc = apply_release_locked(block); rc != 0) return rc;
+            freed_bytes += block.bytes;
+        }
+        if (freed_bytes != 0) compact_locked();
+        return 0;
     }
 
     /** Whether `base` is a block this manager owns. */
@@ -578,10 +677,14 @@ public:
         return observation_runs_.emplace(epoch, record).second;
     }
 
-    /** Drop an unsubmitted prepare attempt's references without retiring its saved plan. */
-    void release_unsubmitted_attempt_refs(uint64_t run_epoch) {
+    /** Drop an unsubmitted attempt's references, keeping tensor addresses named by a saved graph. */
+    void release_unsubmitted_attempt_refs(uint64_t run_epoch, bool keep_graph_staging) {
         std::scoped_lock lk(mu_);
-        if (enabled_) drop_run_refs(run_epoch);
+        if (!enabled_) return;
+        for (Block &block : blocks_) {
+            if (keep_graph_staging && block.region.domain != Domain::ExecScratch) continue;
+            drop_ref(block, run_epoch);
+        }
     }
 
     /** End execution references while preserving the call's host IO reader. */
@@ -601,7 +704,10 @@ public:
             }
         }
         for (Block &block : blocks_) {
-            if (block.region.domain == Domain::ExecScratch) drop_ref(block, run_epoch);
+            if (block.region.domain == Domain::ExecScratch ||
+                (block.region.domain == Domain::ExecutionInput && retained->second.drain_proved)) {
+                drop_ref(block, run_epoch);
+            }
         }
         return true;
     }
@@ -1321,7 +1427,9 @@ private:
         if (!has_limit_ || reserved_bytes_ + bytes <= limit_bytes_) return true;
         for (Block &b : blocks_) {
             if (reserved_bytes_ + bytes <= limit_bytes_) break;
-            if (!reclaimable_locked(b)) continue;
+            const bool idle_input = b.region.domain == Domain::ExecutionInput && idle_backing_locked(b);
+            if (!reclaimable_locked(b) && !idle_input) continue;
+            if (idle_input) b.current = false;
             apply_release_locked(b);
         }
         return reserved_bytes_ + bytes <= limit_bytes_;
@@ -1333,10 +1441,11 @@ private:
         // a new block could only add another record nothing can resolve.
         // Checked before make_room so a reclaim cannot look like a way out.
         if (degraded_) return refuse(why, AcquireRefusal::Degraded);
-        if (!make_room_locked(bytes)) return refuse(why, AcquireRefusal::OverQuota);
+        const bool has_room = make_room_locked(bytes);
         // Reclaiming under pressure can itself fail a release and degrade this
         // manager, so the latch is re-read after it rather than only before.
         if (degraded_) return refuse(why, AcquireRefusal::Degraded);
+        if (!has_room) return refuse(why, AcquireRefusal::OverQuota);
         // The whole host record exists before the device allocation, and nothing
         // after it allocates. The row's own capacity and the reference table
         // inside it are both reserved here, where nothing has been allocated on

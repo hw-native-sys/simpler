@@ -413,6 +413,38 @@ struct ImageFixture {
         std::memcpy(source() + bytes, &ref, sizeof(ref));
     }
 };
+
+TEST(CalendarImage, RestoreMaintainsOnlyThePrefixAndReferencesReadByTheInitializer) {
+    ImageFixture image;
+    image.reset(0x3d);
+    using Range = std::pair<const void *, size_t>;
+    std::vector<Range> invalidated;
+    auto invalidate = [&](const void *addr, size_t bytes) {
+        invalidated.emplace_back(addr, bytes);
+    };
+    const auto flush = [](const void *, size_t) {};
+    ASSERT_EQ(restore_calendar_execution_image(image.header(), image.packet_bytes, invalidate, flush), 0);
+    const std::vector<Range> expected{
+        {image.header(), sizeof(HbgExecutionImage)},
+        {image.source(), 16},
+        {image.source() + image.bytes, sizeof(HbgImageReference)},
+        {&image.field, sizeof(image.field)}
+    };
+    EXPECT_EQ(invalidated, expected);
+    EXPECT_EQ(image.field, reinterpret_cast<uint64_t>(image.source() + 64));
+    EXPECT_EQ(std::memcmp(image.working.data(), image.source(), 16), 0);
+    EXPECT_EQ(image.working[16], 0xa5);
+
+    HbgExecutionImage prefix_only{reinterpret_cast<uint64_t>(image.working.data()), image.bytes, image.bytes, 0};
+    std::memcpy(image.header(), &prefix_only, sizeof(prefix_only));
+    invalidated.clear();
+    ASSERT_EQ(
+        restore_calendar_execution_image(image.header(), sizeof(prefix_only) + image.bytes, invalidate, flush), 0
+    );
+    EXPECT_EQ(invalidated, (std::vector<Range>{{image.header(), sizeof(prefix_only)}, {image.source(), image.bytes}}));
+    EXPECT_EQ(std::memcmp(image.working.data(), image.source(), image.bytes), 0);
+}
+
 TEST(ParallelImage, CoversWholeRangeExactlyOnceAndReusesInvocationState) {
     ImageFixture f;
     ParallelHbgExecutionImage image;

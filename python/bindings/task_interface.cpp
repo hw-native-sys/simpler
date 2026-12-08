@@ -4274,7 +4274,7 @@ NB_MODULE(_task_interface, m) {
             "context manages no workspace, \"unavailable\" when it does but its accounting could not be "
             "read, and \"available\" otherwise. The two failure statuses are distinct on purpose: a "
             "caller protecting teardown must refuse on \"unavailable\" rather than treat it as "
-            "unmanaged. limit_bytes covers the retained temporary buffer and the three pooled arena "
+            "unmanaged. limit_bytes covers HOST argument staging and the pooled arena "
             "regions only (coverage_is_partial is always 1), so it is not a device-wide ceiling."
         )
         .def_prop_ro("pipeline_depth", &ChipWorker::pipeline_depth)

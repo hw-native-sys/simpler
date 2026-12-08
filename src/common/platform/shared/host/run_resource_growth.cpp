@@ -132,12 +132,15 @@ GrowthAttempt RunResourceGrowth::attempt_with_one_retry(
 ) {
     if (attempt == nullptr) return GrowthAttempt::Degraded;
     GrowthAttempt outcome = attempt(ctx);
-    if (outcome != GrowthAttempt::Refused) return outcome;
-    // An endpoint that does not size itself keeps the single attempt it always
-    // had: the trim exists to serve a capacity this endpoint derives, and a
-    // caller who configured its own has not asked for storage to be moved
-    // underneath it.
-    if (!admission_.enabled()) return outcome;
+    if (outcome != GrowthAttempt::Refused && outcome != GrowthAttempt::SpaceReturned) return outcome;
+    if (!admission_.enabled()) {
+        // Fixed grants may relinquish unused split staging. Their arena and configured sets remain published.
+        size_t freed_bytes = 0;
+        if (ledger_.reclaim_unused_staging(freed_bytes) != 0) return GrowthAttempt::Degraded;
+        if (freed_bytes == 0 && outcome != GrowthAttempt::SpaceReturned) return outcome;
+        if (rollback_before_retry) rollback_claims();
+        return attempt(ctx);
+    }
     // Give back what this attempt claimed, take back the sets nothing can
     // reach, reclaim what this endpoint has provably finished with — which
     // includes both the blocks the rollback just made recoverable and the sets

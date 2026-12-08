@@ -422,15 +422,17 @@ bool build_range_calendar(
             return range.timing != 0;
         });
     }
-    const uint32_t worker_offset = image.allocate<uint32_t>(workers + 1);
-    const uint32_t ranges_offset = image.allocate<CalendarRange>(std::max(1U, total_ranges));
     const uint32_t sample_indexes = image.allocate<uint32_t>(sampled ? total_ranges : 0);
     const uint64_t slots = uint64_t{image.completion.slot_count} + image.phase_slot_count + image.fanin_slot_count;
     if (slots > UINT32_MAX) return false;
     const uint32_t notify_slots = image.allocate<uint64_t>(slots);
+    // Keep the two immutable lookup tables together at the end of the bound image.
+    const uint32_t ranges_offset = image.allocate<CalendarRange>(std::max(1U, total_ranges));
+    const uint32_t worker_offset = image.allocate<uint32_t>(workers + 1);
     if (worker_offset == 0 || ranges_offset == 0 || (sampled && sample_indexes == 0) ||
         (slots != 0 && notify_slots == 0))
         return false;
+    image.lookup_table_bytes = image.bytes.size() - ranges_offset;
     uint32_t index = 0;
     for (uint32_t worker = 0; worker < workers; ++worker) {
         image.store(worker_offset + worker * sizeof(uint32_t), index);

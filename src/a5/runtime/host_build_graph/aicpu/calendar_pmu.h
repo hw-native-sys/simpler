@@ -50,6 +50,22 @@ inline bool collect_calendar_pmu_records(Runtime *runtime, int32_t thread_idx, u
     const auto *indices =
         calendar_pmu_table<uint32_t>(image, bytes, calendar->worker_index_offset, uint64_t{workers} + 1);
     const auto *ranges = calendar_pmu_table<CalendarRange>(image, bytes, calendar->range_offset, calendar->range_count);
+    if (calendar->range_offset == 0) {
+        const uint64_t index = control->calendar_indices_address;
+        const uint64_t range = control->calendar_ranges_address;
+        const uint64_t tag = control->calendar_epoch_address;
+        if (calendar->worker_index_offset != 0 || index == 0 || range == 0 || tag == 0 ||
+            index % alignof(uint32_t) != 0 || range % alignof(CalendarRange) != 0 || tag % alignof(uint64_t) != 0)
+            return false;
+        auto *epoch = reinterpret_cast<const uint64_t *>(tag);
+        cache_invalidate_range(epoch, sizeof(*epoch));
+        if (*epoch != control->async_run_epoch) return false;
+        indices = reinterpret_cast<const uint32_t *>(index);
+        ranges = reinterpret_cast<const CalendarRange *>(range);
+        cache_invalidate_range(indices, (size_t{workers} + 1) * sizeof(uint32_t));
+        cache_invalidate_range(ranges, size_t{calendar->range_count} * sizeof(CalendarRange));
+        rmb();
+    }
     if (indices == nullptr || ranges == nullptr || indices[0] != 0 || indices[workers] != calendar->range_count)
         return false;
 
