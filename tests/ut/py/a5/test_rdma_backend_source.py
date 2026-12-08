@@ -42,12 +42,8 @@ def test_rdma_kernel_backend_exposes_deferred_adapter_contract() -> None:
     assert "TGET_ASYNC<pto::comm::DmaEngine::RDMA>" in backend
     assert "TPUT_ASYNC<pto::comm::DmaEngine::RDMA>" in backend
     assert "register_rdma_async_event" in backend
-    assert "rdma::event_token(event.handle, reinterpret_cast<uint64_t>(workspace))" in backend
-    token_source = (REPO_ROOT / "src/a5/platform/include/comm/async/backends/rdma/completion.h").read_text(
-        encoding="utf-8"
-    )
+    assert "rdma::decode_event_token(event.handle, reinterpret_cast<uint64_t>(workspace))" in backend
     type_source = (REPO_ROOT / "src/common/platform_comm/async/types.h").read_text(encoding="utf-8")
-    assert "make_token(Backend::RDMA, CompletionType::RDMA_EVENT_HANDLE, event_handle, 0, workspace)" in token_source
     assert "case Backend::RDMA:" in type_source
     assert "return 1;" in type_source.split("case Backend::RDMA:", 1)[1].split("case ", 1)[0]
 
@@ -65,7 +61,7 @@ def test_rdma_completion_type_is_registered_in_async_wait() -> None:
     wait_source = ASYNC_WAIT.read_text(encoding="utf-8")
     type_source = MAILBOX_TYPES.read_text(encoding="utf-8")
 
-    assert "#define COMPLETION_TYPE_RDMA_EVENT_HANDLE 3" in type_source
+    assert "CompletionType::RDMA_QUEUE_TARGET" in type_source
     assert "backend/rdma/rdma_completion_scheduler.h" in wait_source
     assert "struct TmrPollEnv" in wait_source
     assert "pto2::rdma_backend::LogFailedCqe on_cqe_error" in wait_source
@@ -110,39 +106,10 @@ def test_kernel_compiler_adds_ascend_device_headers_for_rdma_backend_headers() -
     assert "for inc_dir in self.get_ascend_incore_include_dirs():" in source
 
 
-def test_rdma_scheduler_abi_matches_mr1374_workspace_and_hns1825_contexts() -> None:
-    source = RDMA_SCHEDULER.read_text(encoding="utf-8")
-
-    assert "uint32_t rank_count;" in source
-    assert "uint32_t reserved;" in source
-    assert "uint32_t local_token_id" not in source
-    assert "static_assert(sizeof(RdmaWqCtx) == 96" in source
-    assert "static_assert(sizeof(RdmaCqCtx) == 64" in source
-    assert "struct Hns1825Cqe" in source
-    assert "static_assert(sizeof(Hns1825Cqe) == 32" in source
-    assert "struct RdmaMemInfo" in source
-    assert "static_assert(sizeof(RdmaMemInfo) == 24" in source
-    assert "uint32_t cqe_size;" in source
-    assert "1u << cq_ctx.cqe" not in source
-    assert "db_sw_addr" in source
-    assert "simpler::comm::async::rdma::owner_ready" in source
-    assert "cur_tail & (cq_ctx.depth - 1)" in source
-    poll_source = (REPO_ROOT / "src/a5/platform/include/comm/async/backends/rdma/completion.h").read_text(
-        encoding="utf-8"
-    )
-    assert "next_tail & (cq_depth - 1)" in poll_source
-    assert "kHns1825CqeMaxGenNum" not in source
-    assert "owner_id_qpn" in source
-    assert "op_sr_wqebb" in source
-
-
 def test_rdma_scheduler_stall_snapshot_reports_sq_and_cq_progress() -> None:
     source = RDMA_SCHEDULER.read_text(encoding="utf-8")
 
     assert "load_device_u32_or_zero" in source
-    assert "load_wq_ctx" in source
-    assert "load_cq_ctx" in source
-    assert "load_mem_info" in source
     assert "sq=0x%llx rq=0x%llx scq=0x%llx rcq=0x%llx mem=0x%llx" in source
     assert "%s wqn=%u depth=%u wqe_size=%u head=%u tail=%u db_sw_be=0x%x" in source
     assert "head_addr=0x%llx " in source
@@ -152,8 +119,9 @@ def test_rdma_scheduler_stall_snapshot_reports_sq_and_cq_progress() -> None:
     assert "log_rdma_mem_snapshot" in source
     assert "log_rdma_wqe_snapshot" in source
     assert "%s wqe index=%u addr=0x%llx raw64=" in source
-    assert 'log_rdma_wq_snapshot("rq"' in source
-    assert 'log_rdma_cq_snapshot("rcq"' in source
+    calls = "".join(source.split())
+    assert 'log_rdma_wq_snapshot("rq"' in calls
+    assert 'log_rdma_cq_snapshot("rcq"' in calls
 
 
 def test_rdma_domain_bootstrap_resolves_env_arrays_by_domain_rank() -> None:

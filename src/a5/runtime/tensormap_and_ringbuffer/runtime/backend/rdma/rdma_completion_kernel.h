@@ -13,9 +13,7 @@
 
 #include <stdint.h>
 
-#if defined(__CPU_SIM)
-#include <type_traits>
-#else
+#if !defined(__CPU_SIM)
 #include "async_kernel_api.h"
 
 #include <pto/comm/async_common/async_event_impl.hpp>
@@ -35,18 +33,6 @@
 #endif
 #ifndef __gm__
 #define __gm__
-#endif
-
-#if defined(__CPU_SIM)
-namespace pto {
-namespace comm {
-enum class DmaEngine : uint8_t {
-    SDMA = 0,
-    URMA = 1,
-    RDMA = 3,
-};
-}  // namespace comm
-}  // namespace pto
 #endif
 
 enum class RdmaOp : uint8_t {
@@ -193,7 +179,7 @@ inline __aicore__ RdmaEventRegistrationResult register_rdma_async_event_status(
     }
 
     const CompletionToken token =
-        simpler::comm::async::rdma::event_token(event.handle, reinterpret_cast<uint64_t>(workspace));
+        simpler::comm::async::rdma::decode_event_token(event.handle, reinterpret_cast<uint64_t>(workspace));
     if (!register_completion_condition(ctx, token)) {
         defer_error(ctx, SIMPLER_ERROR_ASYNC_REGISTRATION_FAILED);
         (void)event.Wait(session);

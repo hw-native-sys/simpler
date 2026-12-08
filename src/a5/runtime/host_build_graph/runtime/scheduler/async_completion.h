@@ -45,7 +45,10 @@
 #include "host_build_graph/completion_types.h"
 #include "host_build_graph/completion_token.h"
 #include "comm/ccu/ccu_native_abi.h"
-#include "comm/async/arch_backends.h"
+#include "comm/async/backends/ccu/completion.h"
+#include "platform_comm/async/backends/counter/completion.h"
+#include "platform_comm/async/backends/sdma/completion.h"
+#include "platform_comm/async/dispatch.h"
 #include "scheduler/gm.h"
 
 /** A CCU event sample, ordered against the clear that may follow it. */

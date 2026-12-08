@@ -111,7 +111,7 @@ TEST(PercounterScalarMemory, RejectsCompletionTypesTheLaneCannotStore) {
     CompletionToken urma{};
     urma.completion_type = static_cast<int32_t>(simpler::comm::async::CompletionType::URMA_EVENT_HANDLE);
     CompletionToken rdma{};
-    rdma.completion_type = static_cast<int32_t>(simpler::comm::async::CompletionType::RDMA_EVENT_HANDLE);
+    rdma.completion_type = static_cast<int32_t>(simpler::comm::async::CompletionType::RDMA_QUEUE_TARGET);
     const auto urma_result = percounter_poll_valid_completion(urma);
     const auto rdma_result = percounter_poll_valid_completion(rdma);
     EXPECT_EQ(urma_result.state, CompletionPollState::FAILED);

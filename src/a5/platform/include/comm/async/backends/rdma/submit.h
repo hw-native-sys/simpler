@@ -15,6 +15,8 @@
 #define __gm__
 #endif
 
+#include <pto/comm/async/rdma/rdma_device_common.hpp>
+
 #include "comm/async/backends/rdma/completion.h"
 #include "platform_comm/async/writer.h"
 
@@ -59,6 +61,14 @@ inline __aicore__ Request<Dst, Src, Scratch> tput(
     return Request<Dst, Src, Scratch>{Operation::TPUT, dst, src, scratch, workspace, peer_rank, local_rank, sync_id};
 }
 
+// A deferred ISA error carries its status in expected_value and has no workspace to poll.
+inline __aicore__ CompletionToken decode_event_token(uint64_t handle, uint64_t workspace) {
+    uint32_t queue_index = 0;
+    uint32_t target_head = 0;
+    isa::DecodeHandle(handle, queue_index, target_head);
+    return queue_target_token(queue_index, target_head, isa::IsErrorHandle(handle) ? 0 : workspace);
+}
+
 // Registers one already-posted RDMA event. A zero handle is a synchronous
 // completion and stores no token. The non-deferred Wait stays with the caller.
 template <typename Writer, typename Event>
@@ -83,7 +93,7 @@ submit_request(Writer &writer, const Event &event, uint64_t workspace, uint32_t 
         publish(writer);
         return {SubmitState::REJECTED, error, 1, 0};
     }
-    if (!commit(writer, reservation, event_token(event.handle, workspace))) {
+    if (!commit(writer, reservation, decode_event_token(event.handle, workspace))) {
         finish(writer, reservation, 0);
         fail(writer, SIMPLER_ERROR_ASYNC_REGISTRATION_FAILED);
         publish(writer);
