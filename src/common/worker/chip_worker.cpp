@@ -2179,11 +2179,11 @@ void ChipWorker::finalize_native_run_impl(
             "finalize_native_run left the run context in an unknown state " + format_native_run_identity(run)
         );
     case FinalizeFault::Failed:
-        if (is_l0_capture_error(outcome.rc) && outcome.context_destroyed) {
-            const char *message = outcome.rc == SIMPLER_RUNTIME_ERR_L0_INITIALIZATION ?
-                                      "L0 capture initialization failed " :
-                                      "L0 capture publication failed ";
-            throw L0CaptureFailed(message + format_native_run_identity(run));
+        if (is_core_swimlane_capture_error(outcome.rc) && outcome.context_destroyed) {
+            const char *message = outcome.rc == SIMPLER_RUNTIME_ERR_CORE_SWIMLANE_INITIALIZATION ?
+                                      "Core Swimlane capture initialization failed " :
+                                      "Core Swimlane capture publication failed ";
+            throw CoreSwimlaneCaptureFailed(message + format_native_run_identity(run));
         }
         throw std::runtime_error(
             "finalize_native_run failed with code " + std::to_string(outcome.rc) + " " + format_native_run_identity(run)

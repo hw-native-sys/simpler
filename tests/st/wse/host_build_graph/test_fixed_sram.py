@@ -52,12 +52,12 @@ def test_l0_diagnostic_is_rejected_before_execution(tmp_path, st_platform):
         worker.init()
         handle = worker.register(callable_)
         config = CallConfig()
-        config.enable_l0_swimlane = True
+        config.enable_core_swimlane = True
         config.output_prefix = str(tmp_path / "l0")
         with pytest.raises(_task_interface.RunPreparationRefused, match="code -1001"):
             worker.submit(handle, TaskArgs(), config).result()
         worker.submit(handle, TaskArgs(), CallConfig()).result()
-        assert not (tmp_path / "l0" / "l0_dfx_capture").exists()
+        assert not (tmp_path / "l0" / "core_swimlane").exists()
     finally:
         worker.close()
 

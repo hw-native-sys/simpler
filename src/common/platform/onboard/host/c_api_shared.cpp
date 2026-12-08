@@ -1941,8 +1941,8 @@ static int prepare_native_run(
         return PTO_RUNTIME_ERR_INTERNAL;
     }
     DeviceRunnerBase *runner = static_cast<DeviceRunnerBase *>(ctx);
-    if (config->enable_l0_swimlane) {
-        const int rc = runner->validate_l0_ring_size(config->l0_ring_size_mib);
+    if (config->enable_core_swimlane) {
+        const int rc = runner->validate_l0_ring_size(config->core_swimlane_ring_size_mib);
         if (rc != 0) return rc;
     }
     const int context_rc = runner->validate_current_context();
@@ -2827,8 +2827,8 @@ int simpler_wait_run(DeviceContextHandle ctx, RuntimeHandle runtime) {
     if (drain.device_rc == SIMPLER_NATIVE_RUN_WAIT_INCOMPLETE && !drain.physical_complete)
         return SIMPLER_NATIVE_RUN_WAIT_INCOMPLETE;
     if (!drain.physical_complete) quarantine_undrained_run(*state->runner, drain.device_rc);
-    // Defer L0 setup and publication errors until graph validation, output delivery and cleanup finish.
-    if (drain.physical_complete && drain.device_rc == 0 && is_l0_capture_error(drain.diagnostics_rc)) {
+    // Defer Core Swimlane errors until graph validation, output delivery and cleanup finish.
+    if (drain.physical_complete && drain.device_rc == 0 && is_core_swimlane_capture_error(drain.diagnostics_rc)) {
         state->l0_capture_rc = drain.diagnostics_rc;
     } else if (state->completion_rc == 0) {
         state->completion_rc = drain.combined();

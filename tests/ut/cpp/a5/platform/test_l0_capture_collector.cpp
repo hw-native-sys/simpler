@@ -16,10 +16,10 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
-#include <iterator>
 #include <string>
 #include <vector>
 
+#include "capture_file.h"
 #include "common/l0_profiling.h"
 #include "host/l0_capture_collector.h"
 #include "runtime_status/error_codes.h"
@@ -203,7 +203,7 @@ TEST_F(L0CollectorLifecycle, TerminalRejectsAWriteBeyondTheConfiguredPayloadLeng
     ASSERT_EQ(prepare_terminal(true, small.length() + 1, 1, small), 0);
     EXPECT_NE(collector.collect_slot(identity), 0);
     EXPECT_FALSE(collector.device_io_failed());
-    EXPECT_EQ(std::filesystem::file_size(path / "l0_dfx_capture/l0_raw/run_42/core_0.bin"), 0u);
+    EXPECT_EQ(read_core_swimlane_capture(path / "core_swimlane/raw/run_42/core_swimlane.bin").payload_size, 0u);
 }
 
 TEST_F(L0CollectorLifecycle, RemappedDeviceOwnsClockAndChannelsAcrossRuns) {
@@ -309,7 +309,7 @@ TEST_F(L0CollectorLifecycle, SlotReusesGMAndClearsOnlyPerEpochMetadata) {
 
 TEST_F(L0CollectorLifecycle, OutputFailureIsReportedAndLeavesStoppedSlotReusable) {
     ASSERT_EQ(prepare_terminal(true, 32), 0);
-    const auto occupied = path / "l0_dfx_capture";
+    const auto occupied = path / "core_swimlane";
     std::ofstream(occupied) << "occupied";
     EXPECT_NE(collector.collect_slot(identity), 0);
     EXPECT_FALSE(collector.device_io_failed());
@@ -323,26 +323,23 @@ TEST_F(L0CollectorLifecycle, EmptyCaptureReportsFailureAfterSuccessfulReadback) 
     ASSERT_EQ(prepare_terminal(true, 0), 0);
     EXPECT_NE(collector.collect_slot(identity), 0);
     EXPECT_FALSE(collector.device_io_failed());
-    std::ifstream file(path / "l0_dfx_capture/l0_raw/run_42/manifest.json");
-    const std::string manifest(std::istreambuf_iterator<char>{file}, {});
-    EXPECT_NE(manifest.find("\n  \"capture_complete\": false"), std::string::npos);
-    EXPECT_NE(manifest.find("\n  \"raw_transport_complete\": true"), std::string::npos);
+    const auto capture = read_core_swimlane_capture(path / "core_swimlane/raw/run_42/core_swimlane.bin");
+    EXPECT_NE(capture.metadata.find("\n  \"capture_complete\": false"), std::string::npos);
+    EXPECT_NE(capture.metadata.find("\n  \"raw_transport_complete\": true"), std::string::npos);
 }
 
 TEST_F(L0CollectorLifecycle, TerminalCopyPreservesIndependentOfflineArtifacts) {
-    const auto dir = path / "l0_dfx_capture/l0_raw/run_42";
+    const auto dir = path / "core_swimlane/raw/run_42";
     std::filesystem::create_directories(dir);
-    for (const char *suffix : {".events.json", ".csv", ".gm.bin"})
-        std::ofstream(dir / (std::string("core_0") + suffix)) << "stale";
+    std::ofstream(dir / "core_swimlane.json") << "offline trace";
     ASSERT_EQ(prepare_terminal(true, 32), 0);
     ASSERT_EQ(collector.collect_slot(identity), 0);
-    EXPECT_EQ(std::filesystem::file_size(dir / "core_0.bin"), 32u);
-    EXPECT_TRUE(std::filesystem::exists(dir / "core_0.events.json"));
-    EXPECT_TRUE(std::filesystem::exists(dir / "core_0.csv"));
-    EXPECT_TRUE(std::filesystem::exists(dir / "core_0.gm.bin"));
-    std::ifstream file(dir / "manifest.json");
-    const std::string manifest(std::istreambuf_iterator<char>{file}, {});
-    EXPECT_NE(manifest.find("\"capture_complete\": true"), std::string::npos);
+    const auto capture = read_core_swimlane_capture(dir / "core_swimlane.bin");
+    EXPECT_EQ(capture.payload_size, 32u);
+    EXPECT_TRUE(std::filesystem::exists(dir / "core_swimlane.json"));
+    EXPECT_FALSE(std::filesystem::exists(dir / "manifest.json"));
+    EXPECT_FALSE(std::filesystem::exists(dir / "core_0.bin"));
+    EXPECT_NE(capture.metadata.find("\"capture_complete\": true"), std::string::npos);
     EXPECT_EQ(frees, 0u);
 }
 
@@ -367,8 +364,8 @@ TEST_F(L0CollectorLifecycle, OrdinaryCopyStartsAtTheMeasuredHandshakeCursor) {
         0
     );
     ASSERT_EQ(collector.collect_slot(identity), 0);
-    std::ifstream file(path / "l0_dfx_capture/l0_raw/run_42/core_0.bin", std::ios::binary);
-    EXPECT_EQ(std::string(std::istreambuf_iterator<char>{file}, {}), payload);
+    const auto capture = read_core_swimlane_capture(path / "core_swimlane/raw/run_42/core_swimlane.bin", true);
+    EXPECT_EQ(capture.payload, payload);
 }
 
 TEST_F(L0CollectorLifecycle, MetadataAllocationDeviceFaultStopsAllocationAndQuarantinesTheRing) {
@@ -414,8 +411,8 @@ TEST_F(L0CollectorLifecycle, TerminalCopyPreservesOrderAcrossRingWrap) {
         0
     );
     ASSERT_EQ(collector.collect_slot(identity), 0);
-    std::ifstream file(path / "l0_dfx_capture/l0_raw/run_42/core_0.bin", std::ios::binary);
-    EXPECT_EQ(std::string(std::istreambuf_iterator<char>{file}, {}), expected);
+    const auto capture = read_core_swimlane_capture(path / "core_swimlane/raw/run_42/core_swimlane.bin", true);
+    EXPECT_EQ(capture.payload, expected);
     EXPECT_EQ(frees, 0u);
 }
 
@@ -439,16 +436,14 @@ TEST_F(L0CollectorLifecycle, RingCopyFailurePublishesPreviouslyCopiedCoresAndSto
     EXPECT_TRUE(collector.device_io_failed());
     EXPECT_EQ(frees, 0u);
 
-    const auto run = path / "l0_dfx_capture/l0_raw/run_42";
-    EXPECT_EQ(std::filesystem::file_size(run / "core_0.bin"), 32u);
-    EXPECT_EQ(std::filesystem::file_size(run / "core_1.bin"), 0u);
-    EXPECT_EQ(std::filesystem::file_size(run / "core_2.bin"), 0u);
-    std::ifstream file(run / "manifest.json");
-    const std::string manifest(std::istreambuf_iterator<char>{file}, {});
-    EXPECT_NE(manifest.find("\"physical_core_id\": 0, \"raw_bytes\": 32"), std::string::npos);
-    EXPECT_NE(manifest.find("\"capture_complete\": true}"), std::string::npos);
-    EXPECT_NE(manifest.find("\n  \"capture_complete\": false"), std::string::npos);
-    EXPECT_NE(manifest.find("\n  \"raw_transport_complete\": false"), std::string::npos);
+    const auto capture = read_core_swimlane_capture(path / "core_swimlane/raw/run_42/core_swimlane.bin");
+    EXPECT_EQ(capture.payload_size, 32u);
+    EXPECT_NE(capture.metadata.find("\"physical_core_id\": 0, \"raw_bytes\": 32"), std::string::npos);
+    EXPECT_NE(capture.metadata.find("\"physical_core_id\": 1, \"raw_bytes\": 0"), std::string::npos);
+    EXPECT_NE(capture.metadata.find("\"physical_core_id\": 2, \"raw_bytes\": 0"), std::string::npos);
+    EXPECT_NE(capture.metadata.find("\"capture_complete\": true}"), std::string::npos);
+    EXPECT_NE(capture.metadata.find("\n  \"capture_complete\": false"), std::string::npos);
+    EXPECT_NE(capture.metadata.find("\n  \"raw_transport_complete\": false"), std::string::npos);
 }
 
 TEST_F(L0CollectorLifecycle, CanceledWriterSkipsDeviceCopiesAndQuarantinesSlot) {
@@ -479,11 +474,9 @@ TEST_F(L0CollectorLifecycle, AbortedConfiguredRunNeedsStopProofBeforeFree) {
 TEST_F(L0CollectorLifecycle, TrustworthyExactlyFullRingIsCopied) {
     ASSERT_EQ(prepare_terminal(true, L0RingSize{}.length()), 0);
     ASSERT_EQ(collector.collect_slot(identity), 0);
-    const auto run = path / "l0_dfx_capture/l0_raw/run_42";
-    EXPECT_EQ(std::filesystem::file_size(run / "core_0.bin"), L0RingSize{}.length());
-    std::ifstream file(run / "manifest.json");
-    const std::string manifest(std::istreambuf_iterator<char>{file}, {});
-    EXPECT_NE(manifest.find("\n  \"capture_complete\": true"), std::string::npos);
+    const auto capture = read_core_swimlane_capture(path / "core_swimlane/raw/run_42/core_swimlane.bin");
+    EXPECT_EQ(capture.payload_size, L0RingSize{}.length());
+    EXPECT_NE(capture.metadata.find("\n  \"capture_complete\": true"), std::string::npos);
 }
 
 TEST_F(L0CollectorLifecycle, UnknownCoreWithDataLeavesOtherCoresUsable) {
@@ -501,14 +494,12 @@ TEST_F(L0CollectorLifecycle, UnknownCoreWithDataLeavesOtherCoresUsable) {
         0
     );
     ASSERT_NE(collector.collect_slot(identity), 0);
-    const auto run = path / "l0_dfx_capture/l0_raw/run_42";
-    EXPECT_EQ(std::filesystem::file_size(run / "core_0.bin"), 0u);
-    EXPECT_EQ(std::filesystem::file_size(run / "core_1.bin"), 32u);
-    EXPECT_EQ(std::filesystem::file_size(run / "core_2.bin"), 0u);
-    std::ifstream file(run / "manifest.json");
-    const std::string manifest(std::istreambuf_iterator<char>{file}, {});
-    EXPECT_NE(manifest.find("\n  \"capture_complete\": false"), std::string::npos);
-    EXPECT_NE(manifest.find(R"("physical_core_id": 2, "raw_bytes": 0, "core_type": 0)"), std::string::npos);
+    const auto capture = read_core_swimlane_capture(path / "core_swimlane/raw/run_42/core_swimlane.bin");
+    EXPECT_EQ(capture.payload_size, 32u);
+    EXPECT_NE(capture.metadata.find("\"physical_core_id\": 0, \"raw_bytes\": 0"), std::string::npos);
+    EXPECT_NE(capture.metadata.find("\"physical_core_id\": 1, \"raw_bytes\": 32"), std::string::npos);
+    EXPECT_NE(capture.metadata.find(R"("physical_core_id": 2, "raw_bytes": 0, "core_type": 0)"), std::string::npos);
+    EXPECT_NE(capture.metadata.find("\n  \"capture_complete\": false"), std::string::npos);
     EXPECT_FALSE(collector.device_io_failed());
 }
 
@@ -518,21 +509,17 @@ TEST_F(L0CollectorLifecycle, MissingProducerStopMarksTerminalCopyIncomplete) {
     EXPECT_TRUE(collector.device_io_failed());
     EXPECT_EQ(frees, 0u);
     EXPECT_NE(initialize(identity), 0);
-    const auto dir = path / "l0_dfx_capture/l0_raw/run_42";
-    EXPECT_EQ(std::filesystem::file_size(dir / "core_0.bin"), 0u);
-    std::ifstream file(dir / "manifest.json");
-    const std::string manifest(std::istreambuf_iterator<char>{file}, {});
-    EXPECT_NE(manifest.find("\"capture_complete\": false"), std::string::npos);
+    const auto capture = read_core_swimlane_capture(path / "core_swimlane/raw/run_42/core_swimlane.bin");
+    EXPECT_EQ(capture.payload_size, 0u);
+    EXPECT_NE(capture.metadata.find("\"capture_complete\": false"), std::string::npos);
 }
 
 TEST_F(L0CollectorLifecycle, OverwrittenTerminalRangeCannotClaimCompleteCapture) {
     ASSERT_EQ(prepare_terminal(true, L0RingSize{}.length() + 1), 0);
     ASSERT_NE(collector.collect_slot(identity), 0);
-    const auto dir = path / "l0_dfx_capture/l0_raw/run_42";
-    EXPECT_EQ(std::filesystem::file_size(dir / "core_0.bin"), 0u);
-    std::ifstream file(dir / "manifest.json");
-    const std::string manifest(std::istreambuf_iterator<char>{file}, {});
-    EXPECT_NE(manifest.find("\"capture_complete\": false"), std::string::npos);
+    const auto capture = read_core_swimlane_capture(path / "core_swimlane/raw/run_42/core_swimlane.bin");
+    EXPECT_EQ(capture.payload_size, 0u);
+    EXPECT_NE(capture.metadata.find("\"capture_complete\": false"), std::string::npos);
 }
 
 TEST_F(L0CollectorLifecycle, OneInvalidCoreKeepsOtherCoresRawData) {
@@ -564,14 +551,11 @@ TEST_F(L0CollectorLifecycle, OneInvalidCoreKeepsOtherCoresRawData) {
         0
     );
     ASSERT_NE(collector.collect_slot(identity), 0);
-    const auto run = path / "l0_dfx_capture/l0_raw/run_42";
-    EXPECT_EQ(std::filesystem::file_size(run / "core_0.bin"), 0u);
-    std::ifstream raw(run / "core_1.bin", std::ios::binary);
-    EXPECT_EQ(std::string(std::istreambuf_iterator<char>{raw}, {}), expected);
-    std::ifstream manifest_file(run / "manifest.json");
-    const std::string manifest(std::istreambuf_iterator<char>{manifest_file}, {});
-    EXPECT_NE(manifest.find("\n  \"capture_complete\": false"), std::string::npos);
-    EXPECT_NE(manifest.find("\n  \"raw_transport_complete\": false"), std::string::npos);
+    const auto capture = read_core_swimlane_capture(path / "core_swimlane/raw/run_42/core_swimlane.bin", true);
+    EXPECT_EQ(capture.payload, expected);
+    EXPECT_NE(capture.metadata.find("\"physical_core_id\": 0, \"raw_bytes\": 0"), std::string::npos);
+    EXPECT_NE(capture.metadata.find("\n  \"capture_complete\": false"), std::string::npos);
+    EXPECT_NE(capture.metadata.find("\n  \"raw_transport_complete\": false"), std::string::npos);
     EXPECT_FALSE(collector.device_io_failed());
     EXPECT_EQ(frees, 0u);
 }

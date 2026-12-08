@@ -85,8 +85,8 @@ int L0RetainedRuns::validate_ring_size(uint32_t requested_mib) const {
     const uint32_t resident_mib = ring_size_mib_.load();
     if (!L0RingSize{requested_mib}.valid() || (resident_mib != 0 && requested_mib != resident_mib)) {
         LOG_ERROR(
-            "L0 ring size request %u MiB is invalid for the current session (resident size %u MiB)", requested_mib,
-            resident_mib
+            "Core Swimlane ring size request %u MiB is invalid for the current session (resident size %u MiB)",
+            requested_mib, resident_mib
         );
         return PTO_RUNTIME_ERR_INVALID_ARGUMENT;
     }
@@ -145,7 +145,7 @@ int L0RetainedRuns::reserve_slots(L0RingSize size) {
         }
         if (!layout.place(reinterpret_cast<uintptr_t>(ring_pair_arena_), rings)) {
             LOG_ERROR(
-                "L0: cannot reserve %llu bytes of GM for paired live rings",
+                "Core Swimlane: cannot reserve %llu bytes of GM for paired live rings",
                 static_cast<unsigned long long>(layout.bytes())
             );
             return SIMPLER_RUNTIME_ERR_RESOURCE_UNAVAILABLE;
@@ -328,7 +328,7 @@ int L0RetainedRuns::run_close(const NativeRunIdentity &identity, bool device_exe
     const int rc = publish(*slot);
     if (slot->collector->device_io_failed()) poisoned_.store(true);
     release(*slot);
-    return rc != 0 && !poisoned() ? SIMPLER_RUNTIME_ERR_L0_PUBLICATION : rc;
+    return rc != 0 && !poisoned() ? SIMPLER_RUNTIME_ERR_CORE_SWIMLANE_PUBLICATION : rc;
 }
 
 L0RetainedRuns::Slot *L0RetainedRuns::next_job() {
@@ -383,12 +383,12 @@ bool L0RetainedRuns::flush(int timeout_ms, std::string *error) {
                });
     };
     if (!changed_.wait_for(lock, std::chrono::milliseconds(timeout_ms), done)) {
-        if (error) *error = "L0 flush timed out waiting for capture publication";
+        if (error) *error = "Core Swimlane flush timed out waiting for capture publication";
         return false;
     }
     if (poisoned() || publish_error_ != 0) {
         if (error) {
-            *error = poisoned() ? "L0 device access failed" : "L0 capture publication failed";
+            *error = poisoned() ? "Core Swimlane device access failed" : "Core Swimlane capture publication failed";
             if (failed_epoch_ != 0)
                 *error += " for run " + std::to_string(failed_epoch_) + " (" + std::to_string(publish_error_) + ")";
         }

@@ -1410,10 +1410,11 @@ def apply_arg_overrides(kargs: list[dict], set_arg, ap: argparse.ArgumentParser)
             )
 
 
-def main():
+def _replay_main(argv: list[str]) -> None:
     ap = argparse.ArgumentParser(
         description="Generate an AICore intra-core swimlane trace.json for one kernel.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog="Convert an A5 hardware capture offline: python -m simpler_setup.tools.core_swimlane convert --help",
     )
     # ----- what to trace -----
     ap.add_argument("--test", required=True, help="SceneTest test file (.py)")
@@ -1522,7 +1523,7 @@ def main():
         metavar="MINUTES",
         help="msprof op simulator application timeout in minutes (default: 120; valid range: 1-2880)",
     )
-    args = ap.parse_args()
+    args = ap.parse_args(argv)
 
     if not 1 <= args.msprof_timeout <= 2880:
         ap.error("--msprof-timeout MINUTES must be in [1, 2880]")
@@ -1642,6 +1643,16 @@ def main():
     print(f"[core_swimlane] DONE. trace.json (Insight) -> {trace}")
     if trace_perfetto:
         print(f"[core_swimlane]       perfetto-friendly  -> {trace_perfetto}")
+
+
+def main(argv: list[str] | None = None) -> None:
+    argv = sys.argv[1:] if argv is None else argv
+    if argv[:1] == ["convert"]:
+        from simpler_setup.tools._core_swimlane_convert import convert_main  # noqa: PLC0415
+
+        convert_main(argv[1:])
+    else:
+        _replay_main(argv)
 
 
 if __name__ == "__main__":

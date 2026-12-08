@@ -1251,7 +1251,7 @@ class TestRemoteL3SessionTaskArgsMaterialization:
 
         assert payload.config.aicpu_thread_num == 5
         assert payload.config.enable_scope_stats is True
-        assert payload.config.l0_ring_size_mib == 128
+        assert payload.config.core_swimlane_ring_size_mib == 128
         assert payload.config.output_prefix == prefix.decode()
 
     @pytest.mark.parametrize(

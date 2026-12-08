@@ -184,8 +184,8 @@ TEST(RemoteWire, TaskPayloadPreservesScopeStatsCallConfig) {
     payload.callable_digest.fill(0xAB);
     payload.config.aicpu_thread_num = 5;
     payload.config.enable_scope_stats = 1;
-    payload.config.enable_l0_swimlane = 1;
-    payload.config.l0_ring_size_mib = 128;
+    payload.config.enable_core_swimlane = 1;
+    payload.config.core_swimlane_ring_size_mib = 128;
     const char *prefix = "/tmp/remote-scope";
     std::memcpy(payload.config.output_prefix, prefix, std::strlen(prefix));
     payload.args.tensors.push_back(remote_arg_tensor());
@@ -195,8 +195,8 @@ TEST(RemoteWire, TaskPayloadPreservesScopeStatsCallConfig) {
 
     EXPECT_EQ(decoded.config.aicpu_thread_num, 5);
     EXPECT_EQ(decoded.config.enable_scope_stats, 1);
-    EXPECT_EQ(decoded.config.enable_l0_swimlane, 1);
-    EXPECT_EQ(decoded.config.l0_ring_size_mib, 128);
+    EXPECT_EQ(decoded.config.enable_core_swimlane, 1);
+    EXPECT_EQ(decoded.config.core_swimlane_ring_size_mib, 128);
     EXPECT_STREQ(decoded.config.output_prefix, prefix);
 }
 

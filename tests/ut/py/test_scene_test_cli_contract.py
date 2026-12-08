@@ -298,7 +298,7 @@ def test_multi_rounds_disable_every_diagnostic() -> None:
     options = effective_diagnostic_options(
         2,
         chip_swimlane=4,
-        l0_swimlane=True,
+        core_swimlane=True,
         dump_args=3,
         pmu=5,
         dep_gen=True,
@@ -314,7 +314,7 @@ def test_swimlane_overhead_requires_chip_swimlane() -> None:
         effective_diagnostic_options(
             1,
             chip_swimlane=0,
-            l0_swimlane=False,
+            core_swimlane=False,
             dump_args=0,
             pmu=0,
             dep_gen=False,
@@ -342,8 +342,8 @@ def test_dep_gen_extension_hook_uses_the_shared_multi_round_gate() -> None:
 def test_thin_pytest_wrapper_forwards_the_shared_cli_contract() -> None:
     options = {
         "--rounds": 7,
-        "--enable-l0-swimlane": True,
-        "--l0-ring-size-mib": 96,
+        "--enable-core-swimlane": True,
+        "--core-swimlane-ring-size-mib": 96,
         "--skip-golden": True,
         "--enable-chip-swimlane": 3,
         "--dump-args": 2,
@@ -358,8 +358,8 @@ def test_thin_pytest_wrapper_forwards_the_shared_cli_contract() -> None:
         "rounds": 7,
         "skip_golden": True,
         "enable_chip_swimlane": 3,
-        "enable_l0_swimlane": True,
-        "l0_ring_size_mib": 96,
+        "enable_core_swimlane": True,
+        "core_swimlane_ring_size_mib": 96,
         "dump_args": 2,
         "enable_pmu": 4,
         "enable_dep_gen": True,
@@ -396,7 +396,7 @@ def test_swimlane_overhead_allocates_a_diagnostic_output_prefix(monkeypatch) -> 
         rounds=1,
         skip_golden=False,
         enable_chip_swimlane=0,
-        enable_l0_swimlane=False,
+        enable_core_swimlane=False,
         enable_dump_args=0,
         enable_pmu=0,
         enable_dep_gen=False,
@@ -420,13 +420,13 @@ def test_a5_prepared_callable_passes_l0_to_each_run(tmp_path, monkeypatch, runti
         SimpleNamespace(_chip_worker=chip),
         object(),
         scene.CASES[0],
-        enable_l0_swimlane=True,
-        l0_ring_size_mib=96,
+        enable_core_swimlane=True,
+        core_swimlane_ring_size_mib=96,
         output_prefix=str(tmp_path),
     )
 
     configs = [call.kwargs["config"] for call in chip.run.call_args_list]
-    assert [(cfg.enable_l0_swimlane, cfg.l0_ring_size_mib, cfg.output_prefix) for cfg in configs] == [
+    assert [(cfg.enable_core_swimlane, cfg.core_swimlane_ring_size_mib, cfg.output_prefix) for cfg in configs] == [
         (True, 96, str(tmp_path))
     ] * 3
 
@@ -528,8 +528,8 @@ def test_standalone_dispatch_forwards_every_diagnostic_flag(monkeypatch) -> None
         rounds=1,
         skip_golden=False,
         enable_chip_swimlane=4,
-        enable_l0_swimlane=True,
-        l0_ring_size_mib=96,
+        enable_core_swimlane=True,
+        core_swimlane_ring_size_mib=96,
         dump_args=3,
         enable_pmu=5,
         enable_dep_gen=True,
@@ -552,8 +552,8 @@ def test_standalone_dispatch_forwards_every_diagnostic_flag(monkeypatch) -> None
     assert len(commands) == 1
     command = commands[0]
     assert command[command.index("--enable-chip-swimlane") + 1] == "4"
-    assert "--enable-l0-swimlane" in command
-    assert command[command.index("--l0-ring-size-mib") + 1] == "96"
+    assert "--enable-core-swimlane" in command
+    assert command[command.index("--core-swimlane-ring-size-mib") + 1] == "96"
     assert command[command.index("--dump-args") + 1] == "3"
     assert command[command.index("--enable-pmu") + 1] == "5"
     assert "--enable-dep-gen" in command

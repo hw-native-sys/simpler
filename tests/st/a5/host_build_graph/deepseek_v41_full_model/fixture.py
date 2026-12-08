@@ -165,8 +165,8 @@ class Fixture:
         trace_level=0,
         dump_args=0,
         pmu=0,
-        l0_swimlane=False,
-        l0_ring_size_mib=0,
+        core_swimlane=False,
+        core_swimlane_ring_size_mib=0,
     ):
         config = CallConfig()
         config.runtime_env.ring_heap = self.ring_heap
@@ -177,8 +177,8 @@ class Fixture:
             config.enable_chip_swimlane = trace_level
             config.enable_dump_args = dump_args
             config.enable_pmu = pmu
-            config.enable_l0_swimlane = l0_swimlane
-            config.l0_ring_size_mib = l0_ring_size_mib
+            config.enable_core_swimlane = core_swimlane
+            config.core_swimlane_ring_size_mib = core_swimlane_ring_size_mib
         return config
 
     def _tensor(self, domains, rank, descriptor):

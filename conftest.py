@@ -339,16 +339,17 @@ def pytest_addoption(parser):
         "1=AICore timing, 2=+dispatch/fanout, 3=+sched phases, 4=+orch phases",
     )
     parser.addoption(
-        "--l0-ring-size-mib",
+        "--core-swimlane-ring-size-mib",
         type=int,
         default=0,
-        help="A5 TMR L0 ring payload per physical sub-core in MiB. Zero inherits the worker size (initially 32).",
+        help="A5 Core Swimlane ring payload in MiB per physical sub-core. "
+        "Zero inherits the worker size (initially 32).",
     )
     parser.addoption(
-        "--enable-l0-swimlane",
+        "--enable-core-swimlane",
         action="store_true",
         default=False,
-        help="Enable the L0 hardware-sampler capture (writes <output_prefix>/l0_dfx_capture/). "
+        help="Capture Core Swimlane on A5 hardware (writes <output_prefix>/core_swimlane/raw/). "
         "Independent of --enable-chip-swimlane; not implied by any chip-swimlane level.",
     )
     parser.addoption(
@@ -1144,7 +1145,7 @@ _RESOURCE_CHILD_VALUE_OPTIONS = (
     ("--enable-chip-swimlane", None),
     ("--dump-args", "off"),
     ("--enable-pmu", 0),
-    ("--l0-ring-size-mib", 0),
+    ("--core-swimlane-ring-size-mib", 0),
 )
 _RESOURCE_CHILD_FLAG_OPTIONS = (
     "--enable-memory-trace",
@@ -1153,7 +1154,7 @@ _RESOURCE_CHILD_FLAG_OPTIONS = (
     "--enable-dep-gen",
     "--enable-scope-stats",
     "--enable-swimlane-overhead",
-    "--enable-l0-swimlane",
+    "--enable-core-swimlane",
 )
 
 

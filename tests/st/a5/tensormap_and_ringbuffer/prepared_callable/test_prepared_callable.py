@@ -133,8 +133,8 @@ class TestPreparedCallable(_PreparedCallableMixin, SceneTestCase):
         enable_scope_stats=False,
         output_prefix="",
         *,
-        enable_l0_swimlane=False,
-        l0_ring_size_mib=0,
+        enable_core_swimlane=False,
+        core_swimlane_ring_size_mib=0,
     ):
         params = case.get("params", {})
         config_dict = case.get("config", {})
@@ -142,8 +142,8 @@ class TestPreparedCallable(_PreparedCallableMixin, SceneTestCase):
 
         config = self._build_config(
             config_dict,
-            enable_l0_swimlane=enable_l0_swimlane,
-            l0_ring_size_mib=l0_ring_size_mib,
+            enable_core_swimlane=enable_core_swimlane,
+            core_swimlane_ring_size_mib=core_swimlane_ring_size_mib,
             output_prefix=output_prefix,
         )
         chip_worker = self._chip_worker(worker)

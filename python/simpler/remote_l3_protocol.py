@@ -28,7 +28,7 @@ from .remote_l3_limits import FRAME_HEADER_BYTES, MAX_FRAME_PAYLOAD_BYTES
 from .task_interface import MAX_TENSOR_DIMS, CallConfig, DataType, TensorArgType, TensorTransfer
 
 # Tasks carry explicit domain identities for target-side context scalar binding.
-# CallConfig carries the per-subcore L0 ring size in MiB.
+# CallConfig carries the per-subcore Core Swimlane ring size in MiB.
 PROTOCOL_VERSION = 6
 MAX_STRING_BYTES = 1024
 MAX_ERROR_BYTES = 4096
@@ -467,12 +467,12 @@ def decode_call_config(reader: _Reader) -> CallConfig:
     cfg = CallConfig()
     cfg.aicpu_thread_num = reader.i32()
     cfg.enable_chip_swimlane = reader.i32()
-    cfg.enable_l0_swimlane = bool(reader.i32())
+    cfg.enable_core_swimlane = bool(reader.i32())
     cfg.enable_dump_args = reader.i32()
     cfg.enable_pmu = reader.i32()
     cfg.enable_dep_gen = bool(reader.i32())
     cfg.enable_scope_stats = bool(reader.i32())
-    cfg.l0_ring_size_mib = reader.i32()
+    cfg.core_swimlane_ring_size_mib = reader.i32()
     prefix = reader.string(MAX_STRING_BYTES, "CallConfig.output_prefix")
     cfg.output_prefix = prefix
     return cfg

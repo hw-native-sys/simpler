@@ -401,8 +401,8 @@ _OFF_ERROR = 4
 _OFF_CALLABLE = 8
 _OFF_CONFIG = 16
 # Packed CallConfig wire layout — must match call_config.h byte for byte:
-# 8 int32 (aicpu_thread_num, enable_chip_swimlane, enable_l0_swimlane,
-# enable_dump_args, enable_pmu, enable_dep_gen, enable_scope_stats, l0_ring_size_mib) + uint64
+# 8 int32 (aicpu_thread_num, enable_chip_swimlane, enable_core_swimlane,
+# enable_dump_args, enable_pmu, enable_dep_gen, enable_scope_stats, core_swimlane_ring_size_mib) + uint64
 # ring sizing overrides (3 per-ring arrays of RUNTIME_ENV_RING_COUNT:
 # ring_task_window, ring_heap, ring_dep_pool) + 1024-byte NUL-terminated
 # output_prefix. Log config travels separately via ChipWorker.init(log_level) —
@@ -478,7 +478,7 @@ _SHUTDOWN_REQUESTED = 1
 # parent after every chip has confirmed its missions stopped, for this mailbox lifetime.
 _OFF_CCU_PEERS_STOPPED = _OFF_SHUTDOWN - 4
 # The other reserved word in this gap is a sticky child-to-parent signal.
-# An A5 chip that submitted L0 must close its HAL channels serially.
+# An A5 chip that used Core Swimlane must close its HAL channels serially.
 _OFF_A5_L0_USED = _OFF_SHUTDOWN - 8
 _A5_L0_RUNTIMES = {"tensormap_and_ringbuffer", "host_build_graph"}
 # The chip child's teardown observation. Like the shutdown word it is reserved
@@ -2505,7 +2505,7 @@ def _config_diagnostics_any(cfg: CallConfig) -> bool:
     """Mirror of `CallConfig::diagnostics_any()`, which nanobind does not bind."""
     return bool(
         cfg.enable_chip_swimlane
-        or cfg.enable_l0_swimlane
+        or cfg.enable_core_swimlane
         or cfg.enable_dump_args
         or cfg.enable_pmu
         or cfg.enable_dep_gen
@@ -4293,7 +4293,7 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
                 if import_registry.host_mappings is not None:
                     import_registry.host_mappings.release(staged.identity)
                 raise
-            if staged.config.enable_l0_swimlane and chip_platform == "a5" and chip_runtime in _A5_L0_RUNTIMES:
+            if staged.config.enable_core_swimlane and chip_platform == "a5" and chip_runtime in _A5_L0_RUNTIMES:
                 _mailbox_store_i32(mailbox_addr + _OFF_A5_L0_USED, 1)
             raw_disposition = staged.chip_run.preparation_disposition
             disposition = int(getattr(raw_disposition, "value", raw_disposition))
@@ -4967,12 +4967,12 @@ def _read_config_from_mailbox(
     (
         aicpu_tn,
         swl,
-        l0_swl,
+        core_swl,
         dt,
         pmu,
         dep_gen,
         scope_stats,
-        l0_ring_size_mib,
+        core_swimlane_ring_size_mib,
         *ring_values,
         prefix_bytes,
     ) = _CFG_FMT.unpack_from(buf, _OFF_CONFIG)
@@ -4982,12 +4982,12 @@ def _read_config_from_mailbox(
     cfg = CallConfig()
     cfg.aicpu_thread_num = aicpu_tn
     cfg.enable_chip_swimlane = swl
-    cfg.enable_l0_swimlane = bool(l0_swl)
+    cfg.enable_core_swimlane = bool(core_swl)
     cfg.enable_dump_args = int(dt)
     cfg.enable_pmu = pmu
     cfg.enable_dep_gen = bool(dep_gen)
     cfg.enable_scope_stats = bool(scope_stats)
-    cfg.l0_ring_size_mib = l0_ring_size_mib
+    cfg.core_swimlane_ring_size_mib = core_swimlane_ring_size_mib
     cfg.runtime_env.ring_task_window = ring_task_window
     cfg.runtime_env.ring_heap = ring_heap
     cfg.runtime_env.ring_dep_pool = ring_dep_pool
@@ -15232,8 +15232,8 @@ class Worker:
           A fatal collector fails this call even when no epoch carries a
           verdict yet: a writer that dies before sealing anything leaves no
           row and no file.
-        - **A5 L0 swimlane** waits for the raw files and manifest of each
-          retired capture. A rejected cursor range or a publication failure
+        - **A5 Core Swimlane** waits for the raw capture file from each retired
+          execution. A rejected cursor range or a publication failure
           fails the flush. A continuous capture uses best-effort ring data.
         - **PMU** writes a CSV, which has nowhere to record that. So a PMU run
           whose records or transport cut could not be proved complete fails
@@ -17729,7 +17729,7 @@ class Worker:
         reports: dict[int, TeardownReport] | None = None,
         l0_deadline: float | None = None,
     ) -> None:
-        """Reap all groups together, allowing only L0 users a longer normal close.
+        """Reap all groups together, giving A5 Core Swimlane collectors a longer close timeout.
 
         SHUTDOWN must already have been broadcast to every group (see
         ``_broadcast_child_shutdown``): this polls every still-pending pid from

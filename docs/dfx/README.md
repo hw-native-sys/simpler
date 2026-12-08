@@ -32,7 +32,7 @@ Analysis CLIs that consume these outputs are documented in
 | Document | What it covers |
 | -------- | -------------- |
 | [Chip Swimlane Profiling](chip-swimlane-profiling.md) | Per-task timing and scheduler phases across cores |
-| [Core Swimlane Profiling](core-swimlane-profiling.md) | Intra-core AICore pipeline trace for a single task |
+| [Core Swimlane Profiling](core-swimlane-profiling.md) | Intra-core AICore pipeline trace from single-task simulation or A5 hardware capture |
 | [PMU Profiling](pmu-profiling.md) | Per-task AICore hardware counters |
 
 ## Data and dependencies
@@ -43,22 +43,24 @@ Analysis CLIs that consume these outputs are documented in
 | [dep_gen](dep-gen.md) | Complete per-submit dependency graph, tensor-annotated |
 | [Scope Stats](scope-stats.md) | Per-scope resource-usage peaks (ring fill, dep pool) |
 
-## A5 L0 hardware capture
+## Core Swimlane on A5 hardware
 
-Onboard A5 `tensormap_and_ringbuffer` and `host_build_graph` support hardware L0 capture. Pass
-`--enable-l0-swimlane` to a scene test, or set `CallConfig.enable_l0_swimlane = True`
-and provide an output prefix. Each enabled run writes its own
-`l0_dfx_capture/l0_raw/run_<epoch>/manifest.json` and `core_*.bin` files.
+Onboard A5 `tensormap_and_ringbuffer` and `host_build_graph` support Core Swimlane hardware
+capture. Pass `--enable-core-swimlane` to a scene test, or set
+`CallConfig.enable_core_swimlane = True` and provide an output prefix. The runtime
+publishes one `core_swimlane/raw/run_<epoch>/core_swimlane.bin` per enabled run. The
+file contains the raw samples, per-core lengths and types, clock frequencies and
+completeness information.
 
-Set `--l0-ring-size-mib 96` alongside `--enable-l0-swimlane` to request a
+Set `--core-swimlane-ring-size-mib 96` alongside `--enable-core-swimlane` to request a
 96 MiB payload ring per physical sub-core. The Python equivalent is
-`config.l0_ring_size_mib = 96`. The first L0-enabled run chooses the size
+`config.core_swimlane_ring_size_mib = 96`. The first capture chooses the size
 for the worker. Zero (the default) selects 32 MiB on first use and inherits
 the chosen size on subsequent runs. Explicit sizes are whole MiB from 1 to
 4095, subject to available device memory. Requesting a different explicit size
 on a later enabled run returns an error. Use a new worker to change the size.
 
-The first L0 request allocates the device buffers and opens the HAL channels.
+The first Core Swimlane request allocates the device buffers and opens the HAL channels.
 An ordinary worker uses one set. A worker with `collect_across_runs=True` reserves
 two sets on the first request. Each set holds one run. Its rings consume
 `physical_subcores × (ring_size_mib × 1 MiB + 64 KiB)` of GM, plus a small
@@ -66,10 +68,10 @@ address table, snapshots and per-core status. The paired GM allocation also
 reserves a 4-byte stop acknowledgement beyond both rings. With 108 sub-cores and the default
 size the rings use about 3.38 GiB per set. Subsequent runs reuse these allocations
 and the open channels until worker teardown. The paired allocation can include alignment
-padding so a live base switch changes a single 32-bit register. Runs with L0 disabled
-do not acquire a slot.
+padding so a live base switch changes a single 32-bit register. Only runs that enable
+Core Swimlane acquire a slot.
 
-With retained collection and two execution slots, matching L0-enabled runs can
+With retained collection and two execution slots, runs with matching capture settings can
 queue together. The first configuration follows the A5 sampler startup sequence.
 HAL channels stay open between runs. After the predecessor's execution event,
 the next collected run switches GM on the previously verified sub-cores.
@@ -108,9 +110,9 @@ these cursors and includes any idle time between tasks on the same core.
 The host copies the selected range asynchronously. An output slot remains reserved
 through copy and publication, and both GM allocations remain live until session
 teardown. During fault recovery the runner stops and joins the host writer
-before attempting a device reset. L0 keeps its GM and channel references
+before attempting a device reset. The capture service keeps its GM and channel references
 until the runner confirms that reset, then discards them without device calls.
-A continuous manifest records run retirement separately from producer
+A continuous capture records run retirement separately from producer
 stop, and gives each participating core's start and end cursors. A counter wrap,
 overrun or ambiguous ring boundary can make a core's range incomplete. Before the first
 kernel, the collector places a reserved trace word just behind each participating
@@ -126,43 +128,42 @@ before reading retained files. For a level-2 worker with retained collection,
 read the files after `worker.close()` returns. An ordinary worker stops its
 sampler and collects synchronously per run. If the device reports out of memory for the default ring,
 the kernels still execute and their outputs are copied back. Observing the run then
-raises `simpler.task_interface.L0CaptureFailed` with an initialization error.
+raises `simpler.task_interface.CoreSwimlaneCaptureFailed` with an initialization error.
 If the caller requests an explicit ring size and its allocation runs out of
 memory, preparation returns the allocation error before kernel submission.
 A device allocation fault such as a driver error propagates before business
 kernel submission and quarantines the affected worker.
 A file publication failure raises the same exception with a publication error.
 A run exporting zero bytes across all cores also reports a capture failure,
-even if transport completed. Its manifest remains available for diagnosis.
+even if transport completed. The capture file still contains diagnostic metadata.
 A healthy worker can collect again on its next run.
 
-Set `OUTPUT_PREFIX` to the capture's output prefix. This command decodes run
-epoch 1 and writes a Chrome Trace Event JSON file.
+After the runtime has finished publishing the capture, use the Core Swimlane tool
+to decode it offline. Set `OUTPUT_PREFIX` to the capture's output prefix. This command
+decodes run epoch 1 and writes a Chrome Trace Event JSON file.
 
 ```bash
-python -m simpler_setup.tools.l0_swimlane_converter "$OUTPUT_PREFIX/l0_dfx_capture/l0_raw/run_1" \
+python -m simpler_setup.tools.core_swimlane convert "$OUTPUT_PREFIX/core_swimlane/raw/run_1/core_swimlane.bin" \
     --decoder-library build/lib/a5/onboard/tensormap_and_ringbuffer/libhost_runtime.so
 ```
 
-Open the generated `l0_swimlane_trace.json` in Perfetto or a compatible trace
-viewer as a standalone timeline. L0 timestamps use the absolute device system
+Open the generated `core_swimlane.json` in Perfetto or a compatible trace
+viewer as a standalone timeline. Hardware timestamps use the absolute device system
 counter. The chip swimlane uses a time origin relative to the capture or maps
 device timestamps onto the host timeline. To combine them, establish an explicit
 clock mapping and check the first and last known tasks in a paired capture.
 
-`core_*.events.json` archives can also be converted without the decoder
-library. Cached events use the system counter frequency and per-core AIC or AIV
-frequency from the capture manifest. Rerun with `--decoder-library` after changing
-a clock or replacing raw files. When raw files are present, the converter also
-checks their SHA-256 against the cached events. If only some core clocks are
-available, the trace keeps their timed intervals and lists the remaining core
-IDs in `metadata.untimed_cores`. If every exported core lacks a clock, conversion fails.
+The offline tool reads the clock and completeness metadata from the capture file
+and uses the supplied A5 Host runtime library to decode samples. If only some
+core clocks are available, the trace keeps their timed intervals and lists
+the remaining core IDs in `metadata.untimed_cores`. If every exported core lacks
+a clock, conversion fails.
 
 Capture copies data only after execution and is intended for small kernels.
-Long runs can overwrite the ring and lose samples. Inspect the manifest and
-trace completeness metadata. A core with an invalid range or unknown type is
+Long runs can overwrite the ring and lose samples. Inspect the trace completeness
+metadata. A core with an invalid range or unknown type is
 marked incomplete if its samples cannot be exported. If device readback fails
-after the collector has read the per-core status, the incomplete manifest
+after the collector has read the per-core status, the incomplete capture
 identifies the streams it already copied. An unconfirmed sampler stop requires
 a device reset before reuse. AICores keep producing samples while polling
 their idle loops, even when they have no task. Hardware sleep produces only
@@ -184,7 +185,7 @@ start and end cursors, including any margin around its kernels.
 | DeepSeek V4.1 Flash DSpark K5, HBG, two A5s. One speculative decode step through the target model, draft model and token acceptance. Each rank had 12 active requests with 8192 history tokens each. | 119,144,096 B (113.62 MiB) total. Rank 0 produced 57.10 MiB and rank 1 produced 56.52 MiB. | 1.13 MiB on rank 0, 1.12 MiB on rank 1 |
 
 Both workloads passed their numerical checks. Every participating core's raw
-file length matched its cursor delta, and all three device manifests reported
+payload length matched its cursor delta, and all three device captures reported
 complete capture and transport. The Paged Attention TMR job returned a nonzero
 exit code after computation because the test driver called the level-3 flush API
 on a level-2 worker. Worker close published the files. The HBG attempt at the
@@ -192,7 +193,7 @@ same Paged Attention shape failed before dispatch when allocating 16,385 SoC
 SRAM counters.
 
 For DeepSeek, all 192 participating cores had forward-moving write pointers.
-Each raw file length matched its pointer delta and lay between the lower and
+Each core's raw payload length matched its pointer delta and lay between the lower and
 upper byte-count deltas from the start and end snapshots. The largest upper
 bound on either rank was 1,184,992 bytes (1.77% of its 64 MiB ring). The
 observed counters did not decrease, and every end pointer was inside the
@@ -203,7 +204,7 @@ Paged Attention covered 2,097,152 history-token positions across 256 requests.
 DeepSeek covered 196,608 across both ranks in one speculative decode step;
 the 8192 history tokens per request were already present in KV storage.
 These counts describe the inputs. The captures came from different runtimes
-and the DeepSeek L0 files do not provide a dynamic kernel-dispatch count.
+and the DeepSeek Core Swimlane files do not provide a dynamic kernel-dispatch count.
 
 Both captures contained four-byte STATE words. In Paged Attention, 99.89% of
 adjacent record pairs on the same core switched between all units idle and only

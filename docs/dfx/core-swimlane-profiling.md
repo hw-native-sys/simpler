@@ -1,4 +1,11 @@
-# Core Swimlane Profiling — Intra-core Pipeline Trace for a Task
+# Core Swimlane Profiling
+
+Core Swimlane shows activity within AICore pipelines. The tool supports both
+single-task simulator replay and offline conversion of [A5 hardware captures](README.md#core-swimlane-on-a5-hardware).
+Simulator replay gives per-instruction timing for the selected task. Hardware
+capture records sampled pipeline activity from the workload running on the device.
+Use the `core_swimlane convert` subcommand on a published hardware capture directory.
+The rest of this guide describes the single-task simulator workflow.
 
 ## 1. Background & Motivation
 
@@ -454,8 +461,7 @@ What it does **not** show (use [chip swimlane](chip-swimlane-profiling.md)):
 
 ## 5. How It Works
 
-core swimlane is **tooling-only** — there is no dedicated device-side data
-path. It composes three existing pieces: args dump (for args), `msprof
+The simulator workflow composes three pieces: args dump (for args), `msprof
 op simulator` (for the pipeline trace), and a generated replay workspace
 (for the isolated build).
 

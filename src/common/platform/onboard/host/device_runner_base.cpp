@@ -4396,7 +4396,7 @@ int DeviceRunnerBase::validate_caller_stream(rtStream_t caller) {
 bool DeviceRunnerBase::caller_diagnostics_supported(const PreparedExecution &prepared) const {
     const auto &dfx = prepared.dfx;
     if (!dfx.diagnostics_any()) return true;
-    if (dfx.l0_swimlane_enabled() || dfx.dep_gen_enabled || dfx.output_prefix.empty()) return false;
+    if (dfx.core_swimlane_enabled() || dfx.dep_gen_enabled || dfx.output_prefix.empty()) return false;
     if (dfx.chip_swimlane_enabled())
         return supports_caller_swimlane() && !dfx.dump_args_enabled() && !dfx.pmu_enabled && !dfx.scope_stats_enabled;
     if (dfx.dump_args_enabled()) return supports_caller_args_dump() && !dfx.pmu_enabled && !dfx.scope_stats_enabled;
@@ -5687,8 +5687,8 @@ bool DeviceRunnerBase::every_enabled_owner_can_admit(
     // bank *left*, on the other hand, waits: this is a decline for this round
     // only, re-asked next round, and the banks come back as the runs ahead of
     // it report.
-    if (dfx.l0_swimlane_enabled() && !l0_can_admit_joined_run()) {
-        *declined_by = "L0 capture has no available retained buffer";
+    if (dfx.core_swimlane_enabled() && !l0_can_admit_joined_run()) {
+        *declined_by = "Core Swimlane capture has no available retained buffer";
         return false;
     }
     if (dfx.chip_swimlane_enabled()) {
@@ -5962,7 +5962,7 @@ bool DeviceRunnerBase::withdraw_unlaunched_collectors_for_run(const DfxRunConfig
     // owner that never admitted this run answers yes, and one that quarantined
     // it or is fatal answers no. The caller needs the distinction because only
     // the first is a restoration of what every waiter already saw.
-    bool restored = !dfx.l0_swimlane_enabled() || withdraw_l0_run(run_epoch);
+    bool restored = !dfx.core_swimlane_enabled() || withdraw_l0_run(run_epoch);
     if (dfx.pmu_enabled && pmu_collector_.retains_runs() && !pmu_collector_.recorded_window_open(run_epoch)) {
         // Nothing may escape a rollback path, for the reason given below. A
         // throw is not a proof of release, so it settles the way a refusal does.

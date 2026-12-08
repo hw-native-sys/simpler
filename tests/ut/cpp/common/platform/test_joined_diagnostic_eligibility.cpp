@@ -109,7 +109,7 @@ TEST(JoinedDiagnosticPairTest, SwimlaneOffOnBothSidesConstrainsNothing) {
 TEST(JoinedDiagnosticPairTest, L0RequiresMatchingSettingsForBothRuns) {
     DfxRunConfig settings;
     const auto off = JoinedDiagnosticRun::from(settings, 0);
-    settings.enable_l0_swimlane = true;
+    settings.enable_core_swimlane = true;
     const auto on = JoinedDiagnosticRun::from(settings, 1);
 
     EXPECT_EQ(classify_joined_diagnostic_pair(false, on, off), JoinedDiagnosticVerdict::kChannelDisagrees);

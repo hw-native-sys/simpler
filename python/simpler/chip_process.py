@@ -26,8 +26,8 @@ from time import monotonic
 _CONFIG_FIELDS = (
     "aicpu_thread_num",
     "enable_chip_swimlane",
-    "enable_l0_swimlane",
-    "l0_ring_size_mib",
+    "enable_core_swimlane",
+    "core_swimlane_ring_size_mib",
     "enable_dump_args",
     "enable_pmu",
     "enable_dep_gen",
