@@ -1246,7 +1246,7 @@ TEST_F(NativeAdmissionTest, DirectJoinedLaunchChecksDiagnosticsOnEitherRun) {
     };
     enum class Diagnostic { Off, L0, Pmu };
     const auto configure = [](CallConfig &config, Diagnostic channel) {
-        config.enable_l0_swimlane = channel == Diagnostic::L0;
+        config.enable_core_swimlane = channel == Diagnostic::L0;
         config.enable_pmu = channel == Diagnostic::Pmu;
     };
     for (const auto &[before, after] :
@@ -3052,7 +3052,7 @@ TEST_F(NativeAdmissionTest, L0SetupFailureIsDeliveredAfterBusinessOutputAndPrese
     for (const int graph_rc : {0, -100}) {
         Attempt active(runner, 0, epoch++);
         runner.published_error = graph_rc;
-        runner.drain_result = DrainOutcome::device_complete(SIMPLER_RUNTIME_ERR_L0_INITIALIZATION);
+        runner.drain_result = DrainOutcome::device_complete(SIMPLER_RUNTIME_ERR_CORE_SWIMLANE_INITIALIZATION);
         ASSERT_EQ(active.prepare(), 0);
         auto upload = std::find_if(control().uploads.rbegin(), control().uploads.rend(), [&](const auto &item) {
             return item.second == active.bytes.data();
@@ -3065,7 +3065,8 @@ TEST_F(NativeAdmissionTest, L0SetupFailureIsDeliveredAfterBusinessOutputAndPrese
         control().stream_sync_rc = graph_rc;
         ASSERT_EQ(simpler_wait_run(&runner, active.storage), graph_rc);
         EXPECT_EQ(
-            simpler_finalize_run(&runner, active.storage), graph_rc ? graph_rc : SIMPLER_RUNTIME_ERR_L0_INITIALIZATION
+            simpler_finalize_run(&runner, active.storage),
+            graph_rc ? graph_rc : SIMPLER_RUNTIME_ERR_CORE_SWIMLANE_INITIALIZATION
         );
         if (graph_rc == 0) EXPECT_EQ(active.bytes, std::vector<uint8_t>(active.bytes.size(), 0x42));
         EXPECT_TRUE(active.empty());
@@ -6131,7 +6132,7 @@ TEST_F(NativeAdmissionTest, MixedCaptureDiagnosticsRefuseBeforeAnySharedPoolMuta
         attempt.config.enable_pmu = (selection & 2) != 0 ? 2 : 0;
         attempt.config.enable_dump_args = (selection & 4) != 0 ? static_cast<int>(DumpArgsLevel::FULL) : 0;
         attempt.config.enable_chip_swimlane = (selection & 8) != 0 ? 4 : 0;
-        attempt.config.enable_l0_swimlane = (selection & 16) != 0;
+        attempt.config.enable_core_swimlane = (selection & 16) != 0;
         std::strcpy(attempt.config.output_prefix, "unused-mixed-diagnostic-refusal");
         const auto pmu_starts = control().pmu_start_calls;
         EXPECT_EQ(attempt.prepare(), PTO_RUNTIME_ERR_UNSUPPORTED);

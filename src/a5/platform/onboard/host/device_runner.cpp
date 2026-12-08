@@ -595,8 +595,8 @@ LaunchTransactionResult DeviceRunner::launch_execution_impl(PreparedExecution &p
         return LaunchTransactionResult{PTO_RUNTIME_ERR_INVALID_STATE, LaunchProgress::NotStarted, LaunchReceipt{}};
     }
 
-    if (prepared.dfx.l0_swimlane_enabled()) {
-        const int rc = validate_l0_ring_size(prepared.config.l0_ring_size_mib);
+    if (prepared.dfx.core_swimlane_enabled()) {
+        const int rc = validate_l0_ring_size(prepared.config.core_swimlane_ring_size_mib);
         if (rc != 0) return LaunchTransactionResult{rc, LaunchProgress::NotStarted, LaunchReceipt{}};
     }
 
@@ -679,7 +679,7 @@ LaunchTransactionResult DeviceRunner::launch_execution_impl(PreparedExecution &p
                                    SIMPLER_RUNTIME_ERR_DIAGNOSTIC_CAPACITY_FULL :
                                    dep_rc;
                     }
-                    if (prepared.dfx.l0_swimlane_enabled()) {
+                    if (prepared.dfx.core_swimlane_enabled()) {
                         if (int l0_rc = start_l0_capture(prepared); l0_rc != 0) {
                             undo_admission_attempt(prepared.dfx, prepared.identity.run_epoch);
                             return l0_rc;
@@ -1048,11 +1048,13 @@ int DeviceRunner::start_l0_capture(PreparedExecution &prepared) {
             );
         }
         if (rc == 0)
-            rc = l0_runs_.run_begin(prepared.identity, prepared.dfx.output_prefix, prepared.config.l0_ring_size_mib);
+            rc = l0_runs_.run_begin(
+                prepared.identity, prepared.dfx.output_prefix, prepared.config.core_swimlane_ring_size_mib
+            );
     } catch (const std::bad_alloc &) {
         rc = SIMPLER_RUNTIME_ERR_RESOURCE_UNAVAILABLE;
     } catch (const std::exception &error) {
-        LOG_WARN("L0 setup failed: %s", error.what());
+        LOG_WARN("Core Swimlane setup failed: %s", error.what());
         rc = PTO_RUNTIME_ERR_INTERNAL;
     }
     if (l0_runs_.poisoned()) {
@@ -1063,17 +1065,17 @@ int DeviceRunner::start_l0_capture(PreparedExecution &prepared) {
         return rc;
     }
     const bool requested_allocation_failed =
-        prepared.config.l0_ring_size_mib != 0 && rc == SIMPLER_RUNTIME_ERR_RESOURCE_UNAVAILABLE;
+        prepared.config.core_swimlane_ring_size_mib != 0 && rc == SIMPLER_RUNTIME_ERR_RESOURCE_UNAVAILABLE;
     if (rc == 0 || retained || rc == PTO_RUNTIME_ERR_INVALID_STATE || rc == PTO_RUNTIME_ERR_INVALID_ARGUMENT ||
         requested_allocation_failed || rc == SIMPLER_RUNTIME_ERR_DIAGNOSTIC_CAPACITY_FULL)
         return rc;
 
     // Deliver the collection error after the business kernels and their output copy.
     LOG_WARN(
-        "L0 setup failed for run %llu (%d); continuing without L0 capture",
+        "Core Swimlane setup failed for run %llu (%d); continuing without hardware capture",
         static_cast<unsigned long long>(prepared.identity.run_epoch), rc
     );
-    prepared.dfx.enable_l0_swimlane = false;
+    prepared.dfx.enable_core_swimlane = false;
     prepared.kernel_args.args.enable_profiling_flag &= ~SIMPLER_DFX_FLAG_L0_SWIMLANE;
     return 0;
 }
@@ -1094,7 +1096,7 @@ int DeviceRunner::launch_l0_payload(rtStream_t stream, const L0ConfigArgs &confi
 }
 
 int DeviceRunner::launch_l0_config(PreparedExecution &prepared, LaunchProgressSink &sink, bool &handoff_on_exec) {
-    if (!prepared.dfx.l0_swimlane_enabled()) return 0;
+    if (!prepared.dfx.core_swimlane_enabled()) return 0;
     return l0_runs_.configure_run(
         prepared.identity,
         [&](L0ConfigArgs &config) {
@@ -1126,16 +1128,18 @@ int DeviceRunner::stop_l0_session(void *ack) {
     if (rc == 0) rc = copy_from_device(&stopped, ack, sizeof(stopped));
     if (rc != 0 || stopped != 1) {
         // The allocator keeps the word with the ring backing for fatal cleanup.
-        LOG_ERROR("L0 session stop unconfirmed on device %d (rc=%d, acknowledgement=%u)", device_id_, rc, stopped);
+        LOG_ERROR(
+            "Core Swimlane session stop unconfirmed on device %d (rc=%d, acknowledgement=%u)", device_id_, rc, stopped
+        );
         return rc != 0 ? rc : PTO_RUNTIME_ERR_INVALID_STATE;
     }
     return 0;
 }
 
 int DeviceRunner::close_l0_run(PreparedExecution &prepared, bool device_execution_complete) noexcept {
-    if (!prepared.dfx.l0_swimlane_enabled()) {
+    if (!prepared.dfx.core_swimlane_enabled()) {
         // Setup can disable the sampler for this run while keeping the original request.
-        return prepared.config.enable_l0_swimlane ? SIMPLER_RUNTIME_ERR_L0_INITIALIZATION : 0;
+        return prepared.config.enable_core_swimlane ? SIMPLER_RUNTIME_ERR_CORE_SWIMLANE_INITIALIZATION : 0;
     }
     int rc;
     try {
@@ -1997,7 +2001,7 @@ int DeviceRunner::prepare_collector_storage(const Runtime &runtime, PreparedExec
     uint32_t enable_profiling_flag = SIMPLER_DFX_FLAG_NONE;
     if (dfx.dump_args_enabled()) SIMPLER_SET_DFX_FLAG(enable_profiling_flag, SIMPLER_DFX_FLAG_DUMP_ARGS);
     if (dfx.chip_swimlane_enabled()) SIMPLER_SET_DFX_FLAG(enable_profiling_flag, SIMPLER_DFX_FLAG_CHIP_SWIMLANE);
-    if (dfx.l0_swimlane_enabled()) SIMPLER_SET_DFX_FLAG(enable_profiling_flag, SIMPLER_DFX_FLAG_L0_SWIMLANE);
+    if (dfx.core_swimlane_enabled()) SIMPLER_SET_DFX_FLAG(enable_profiling_flag, SIMPLER_DFX_FLAG_L0_SWIMLANE);
     if (dfx.pmu_enabled) SIMPLER_SET_DFX_FLAG(enable_profiling_flag, SIMPLER_DFX_FLAG_PMU);
     // The device flag drives the AICPU writer only; a host-orch runtime has no
     // device-side dep_gen to switch on.

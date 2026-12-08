@@ -12,14 +12,18 @@
 #include "host/l0_capture_collector.h"
 
 #include <dlfcn.h>
+#include <unistd.h>
 
 #include <driver/ascend_hal_base.h>
 #include <runtime/rt.h>
 
 #include <algorithm>
 #include <array>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <fstream>
+#include <sstream>
 #include <utility>
 
 #include "call_config.h"
@@ -27,10 +31,13 @@
 #include "common/unified_log.h"
 #include "host/profiling_copy.h"
 #include "host/aligned_allocation.h"
+#include "host/raii_scope_guard.h"
 
-static_assert((static_cast<uint64_t>(CallConfig::kMaxL0RingSizeMiB) << 20) + L0_DFX_TAIL_HEADROOM_BYTES <= UINT32_MAX);
+static_assert(
+    (static_cast<uint64_t>(CallConfig::kMaxCoreSwimlaneRingSizeMiB) << 20) + L0_DFX_TAIL_HEADROOM_BYTES <= UINT32_MAX
+);
 
-bool L0RingSize::valid() const { return mib > 0 && mib <= CallConfig::kMaxL0RingSizeMiB; }
+bool L0RingSize::valid() const { return mib > 0 && mib <= CallConfig::kMaxCoreSwimlaneRingSizeMiB; }
 
 static constexpr std::array<unsigned int, 6> kL0MonitoredClusters = {0, 9, 17, 18, 27, 35};
 static constexpr unsigned int kL0ChannelFirst = 11;
@@ -61,13 +68,13 @@ int L0CaptureChannels::start_channels() {
     channels_started_.reserve(kL0MonitoredClusters.size() * kL0SubCoresPerCluster);
     hal_handle_ = dlopen("libascend_hal.so", RTLD_NOW | RTLD_LOCAL);
     if (hal_handle_ == nullptr) {
-        LOG_ERROR("L0: dlopen(libascend_hal.so) failed: %s", dlerror());
+        LOG_ERROR("Core Swimlane: dlopen(libascend_hal.so) failed: %s", dlerror());
         return -1;
     }
     prof_start_ = reinterpret_cast<decltype(prof_start_)>(dlsym(hal_handle_, "prof_drv_start"));
     prof_stop_ = reinterpret_cast<decltype(prof_stop_)>(dlsym(hal_handle_, "prof_stop"));
     if (prof_start_ == nullptr || prof_stop_ == nullptr) {
-        LOG_ERROR("L0: driver profiling symbols are unavailable");
+        LOG_ERROR("Core Swimlane: driver profiling symbols are unavailable");
         return -1;
     }
     // Match the CANN BIU parser: ordinary word deltas are AI core cycles,
@@ -97,7 +104,7 @@ int L0CaptureChannels::start_channels() {
             const unsigned int channel = kL0ChannelFirst + group * kL0SubCoresPerCluster + sub;
             const int rc = prof_start_(static_cast<unsigned int>(hal_device_id_), channel, &para);
             if (rc != 0) {
-                LOG_ERROR("L0: prof_drv_start channel=%u failed: %d", channel, rc);
+                LOG_ERROR("Core Swimlane: prof_drv_start channel=%u failed: %d", channel, rc);
                 return rc;
             }
             channels_started_.push_back(channel);
@@ -113,7 +120,7 @@ int L0CaptureChannels::close(bool abandon) noexcept {
         for (auto it = channels_started_.rbegin(); it != channels_started_.rend(); ++it) {
             const int rc = prof_stop_(static_cast<unsigned int>(hal_device_id_), *it);
             if (rc != 0) {
-                LOG_ERROR("L0: prof_stop channel=%u failed: %d", *it, rc);
+                LOG_ERROR("Core Swimlane: prof_stop channel=%u failed: %d", *it, rc);
                 result = rc;
                 // A failed stop may mean the device is poisoned; leave the
                 // remaining channels for the device reset.
@@ -186,13 +193,14 @@ int L0CaptureSession::reserve(
             if (!buffer) return allocation_failed(PTO_RUNTIME_ERR_INVALID_STATE);
         } else if (const int rc = alloc(size.capacity(), buffer); rc != 0) {
             LOG_ERROR(
-                "L0: allocation of %u bytes for GM ring %d/%d failed: %d", size.capacity(), i + 1, core_count, rc
+                "Core Swimlane: allocation of %u bytes for GM ring %d/%d failed: %d", size.capacity(), i + 1,
+                core_count, rc
             );
             return allocation_failed(rc);
         }
         buffers_.push_back(buffer);
         if (const int rc = rtMemset(buffer, size.capacity(), 0xDD, size.capacity()); rc != 0) {
-            LOG_ERROR("L0: rtMemset GM buffer %d/%d failed: %d", i, core_count, rc);
+            LOG_ERROR("Core Swimlane: rtMemset GM buffer %d/%d failed: %d", i, core_count, rc);
             device_io_failed_ = true;
             reset(/*abandon_device_resources=*/true);
             return rc;
@@ -231,7 +239,7 @@ int L0CaptureSession::reset_epoch(uint64_t run_epoch, uint64_t register_table) {
         );
     }
     if (io_rc != 0) {
-        LOG_ERROR("L0: device initialization I/O failed: %d", io_rc);
+        LOG_ERROR("Core Swimlane: device initialization I/O failed: %d", io_rc);
         device_io_failed_ = true;
         reset(/*abandon_device_resources=*/true);
         return io_rc;
@@ -294,7 +302,7 @@ bool L0CaptureSession::terminal_range(size_t core, L0RingRange *range) const {
     const bool unavailable = l0_slot_unavailable(start);
     const uint32_t expected = unavailable ? L0_DFX_STATUS_UNAVAILABLE : L0_DFX_STATUS_STAGED;
     if (end.reserved != expected) {
-        LOG_ERROR("L0 terminal core=%zu status=%u expected=%u", core, end.reserved, expected);
+        LOG_ERROR("Core Swimlane terminal core=%zu status=%u expected=%u", core, end.reserved, expected);
         return false;
     }
     if (unavailable) return true;
@@ -341,7 +349,7 @@ int L0CaptureCollector::reserve_slot(
     } catch (const std::bad_alloc &) {
         rc = SIMPLER_RUNTIME_ERR_RESOURCE_UNAVAILABLE;
     } catch (const std::exception &error) {
-        LOG_WARN("L0 allocation failed: %s", error.what());
+        LOG_WARN("Core Swimlane allocation failed: %s", error.what());
         rc = PTO_RUNTIME_ERR_INTERNAL;
     }
     const int release_rc = release_capture(false);
@@ -381,8 +389,8 @@ int L0CaptureCollector::start_slot(
 ) {
     std::lock_guard<std::mutex> lock(capture_mutex_);
     if (!capture_owner_ || *capture_owner_ != identity || !channels.active()) return PTO_RUNTIME_ERR_INVALID_STATE;
-    output_dir_ = std::filesystem::path(output_prefix) / "l0_dfx_capture" / "l0_raw" /
-                  ("run_" + std::to_string(identity.run_epoch));
+    output_dir_ =
+        std::filesystem::path(output_prefix) / "core_swimlane" / "raw" / ("run_" + std::to_string(identity.run_epoch));
     aic_frequency_hz_ = channels.aic_frequency_hz();
     aiv_frequency_hz_ = channels.aiv_frequency_hz();
     return 0;
@@ -395,7 +403,7 @@ int L0CaptureCollector::collect_slot(const NativeRunIdentity &identity, const st
     try {
         if (!abandon || !abandon->load()) rc = collect_retired_buffers(abandon);
     } catch (const std::exception &error) {
-        LOG_WARN("L0 collection failed: %s", error.what());
+        LOG_WARN("Core Swimlane collection failed: %s", error.what());
         rc = PTO_RUNTIME_ERR_INTERNAL;
     } catch (...) {
         rc = PTO_RUNTIME_ERR_INTERNAL;
@@ -424,13 +432,27 @@ int L0CaptureCollector::collect_retired_buffers(const std::atomic<bool> *abandon
             state->core_type = L0_DFX_CORE_TYPE_UNKNOWN;
     }
     if (abandon && abandon->load()) return PTO_RUNTIME_ERR_INVALID_STATE;
-    rc = open_output();
-    if (rc != 0) return rc;
+    std::error_code ec;
+    std::filesystem::create_directories(output_dir_, ec);
+    if (ec) return PTO_RUNTIME_ERR_INTERNAL;
+    auto staged_path = (output_dir_ / ".core_swimlane.bin.XXXXXX").string();
+    const int fd = ::mkstemp(staged_path.data());
+    if (fd < 0) return PTO_RUNTIME_ERR_INTERNAL;
+    const RAIIScopeGuard discard_staged([&] {
+        std::error_code ignored;
+        std::filesystem::remove(staged_path, ignored);
+    });
+    if (::close(fd) != 0) return PTO_RUNTIME_ERR_INTERNAL;
+    std::ofstream output(staged_path, std::ios::binary | std::ios::trunc);
+    if (!output) return PTO_RUNTIME_ERR_INTERNAL;
+    outputs_.resize(session_.buffers().size());
     rc = terminal_pending_ ? PTO_RUNTIME_ERR_INVALID_STATE : session_.read_terminal_snapshot(abandon);
-    if (rc == 0) rc = copy_terminal_ranges(abandon);
-    const bool output_ok = finish_output(rc == 0);
-    if (rc == 0 && !output_ok) return PTO_RUNTIME_ERR_INTERNAL;
-    return rc;
+    if (rc == 0) rc = copy_terminal_ranges(output, abandon);
+    const bool complete = write_capture_metadata(output, rc == 0);
+    output.close();
+    if (output) std::filesystem::rename(staged_path, output_dir_ / "core_swimlane.bin", ec);
+    if (rc != 0) return rc;
+    return output && !ec && complete ? 0 : PTO_RUNTIME_ERR_INTERNAL;
 }
 
 int L0CaptureCollector::withdraw_slot(const NativeRunIdentity &identity, bool session_stopped) {
@@ -499,26 +521,7 @@ int L0CaptureCollector::reset_shm() {
     return copy_to_device(shm_dev_, shm_host_.get(), shm_size_);
 }
 
-int L0CaptureCollector::open_output() {
-    std::error_code ec;
-    std::filesystem::create_directories(output_dir_, ec);
-    if (ec) return -1;
-    std::filesystem::remove(output_dir_ / "manifest.json", ec);
-    if (ec) return -1;
-    output_failed_ = false;
-    outputs_.resize(session_.buffers().size());
-    for (size_t core = 0; core < outputs_.size(); ++core) {
-        auto &out = outputs_[core];
-        out.raw.open(output_dir_ / ("core_" + std::to_string(core) + ".bin"), std::ios::binary | std::ios::trunc);
-        if (!out.raw) {
-            output_failed_ = true;
-            return -1;
-        }
-    }
-    return 0;
-}
-
-int L0CaptureCollector::copy_terminal_ranges(const std::atomic<bool> *abandon) {
+int L0CaptureCollector::copy_terminal_ranges(std::ostream &output, const std::atomic<bool> *abandon) {
     std::vector<uint8_t> bytes;
     for (uint32_t core = 0; core < outputs_.size(); ++core) {
         auto *state = l0_dfx_state(shm_host_.get(), core);
@@ -527,14 +530,14 @@ int L0CaptureCollector::copy_terminal_ranges(const std::atomic<bool> *abandon) {
             state->capture_error != L0_DFX_CAPTURE_OK) {
             output_failed_ = true;
             LOG_WARN(
-                "L0 data missing for physical core %u: stopped=%u capture_error=%u", core, state->producer_stopped,
-                state->capture_error
+                "Core Swimlane data missing for physical core %u: stopped=%u capture_error=%u", core,
+                state->producer_stopped, state->capture_error
             );
             continue;
         }
         if (range.bytes != 0 && state->core_type == L0_DFX_CORE_TYPE_UNKNOWN) {
             output_failed_ = true;
-            LOG_WARN("L0 data missing for physical core %u: unknown core type", core);
+            LOG_WARN("Core Swimlane data missing for physical core %u: unknown core type", core);
             continue;
         }
         bytes.resize(range.bytes);
@@ -567,28 +570,24 @@ int L0CaptureCollector::copy_terminal_ranges(const std::atomic<bool> *abandon) {
                 continue;
             }
         }
-        auto &out = outputs_[core];
-        if (range.bytes != 0)
-            out.raw.write(reinterpret_cast<const char *>(bytes.data()), static_cast<std::streamsize>(range.bytes));
-        if (out.raw) {
-            out.bytes = range.bytes;
-            out.complete = true;
-        } else output_failed_ = true;
+        if (range.bytes != 0) {
+            output.write(reinterpret_cast<const char *>(bytes.data()), static_cast<std::streamsize>(range.bytes));
+            if (!output) return PTO_RUNTIME_ERR_INTERNAL;
+        }
+        outputs_[core] = {range.bytes, true};
     }
     return 0;
 }
 
-bool L0CaptureCollector::finish_output(bool copy_ok) {
-    if (outputs_.size() != session_.buffers().size()) return false;
+bool L0CaptureCollector::write_capture_metadata(std::ostream &output, bool copy_ok) const {
+    if (!output) return false;
     bool complete = !output_failed_ && copy_ok;
     uint64_t raw_bytes = 0;
-    for (auto &out : outputs_) {
-        out.raw.close();
-        out.complete = out.complete && out.raw.good();
+    for (const auto &out : outputs_) {
         if (!out.complete) complete = false;
         raw_bytes += out.bytes;
     }
-    std::ofstream manifest(output_dir_ / "manifest.json", std::ios::trunc);
+    std::ostringstream manifest;
     manifest << "{\n  \"run_epoch\": " << session_.run_epoch() << ",\n  \"capture_mode\": \""
              << (continuous_ ? "continuous" : "stopped") << "\""
              << ",\n  \"range_semantics\": \"" << (continuous_ ? "best_effort" : "stopped") << "\""
@@ -615,7 +614,8 @@ bool L0CaptureCollector::finish_output(bool copy_ok) {
                          << ", \"end_samp_wrt\": " << end.samp_wrt;
                 if (!outputs_[core].complete) {
                     LOG_WARN(
-                        "L0 run=%llu core=%zu incomplete live window: preflight=%u terminal=%u initial_wptr=%u "
+                        "Core Swimlane run=%llu core=%zu incomplete live window: preflight=%u terminal=%u "
+                        "initial_wptr=%u "
                         "initial_samp_wrt=%u..%u end_wptr=%u end_samp_wrt=%u..%u",
                         static_cast<unsigned long long>(session_.run_epoch()), core, start.preflight_status,
                         end.reserved, start.initial_wptr, start.initial_samp_wrt, start.initial_samp_wrt_after,
@@ -629,7 +629,17 @@ bool L0CaptureCollector::finish_output(bool copy_ok) {
     const bool capture_complete = complete && raw_bytes != 0;
     manifest << "\n  ],\n  \"capture_complete\": " << (capture_complete ? "true" : "false")
              << ",\n  \"raw_transport_complete\": " << (complete ? "true" : "false") << "\n}\n";
-    manifest.close();
-    if (!manifest || !capture_complete) output_failed_ = true;
-    return !output_failed_;
+    // Core payloads follow the order of the metadata array. The trailer locates
+    // the JSON without scanning past the potentially large hardware samples.
+    const std::string metadata = manifest.str();
+    uint64_t size = metadata.size();
+    std::array<char, sizeof(size)> length{};
+    for (auto &byte : length) {
+        byte = static_cast<char>(size & 0xff);
+        size >>= 8;
+    }
+    output.write(metadata.data(), static_cast<std::streamsize>(metadata.size()));
+    output.write(length.data(), length.size());
+    output.write("CSWIM001", 8);
+    return capture_complete;
 }

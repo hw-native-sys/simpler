@@ -564,8 +564,8 @@ def run(  # noqa: PLR0913 -- one knob per standalone CLI option
     seed: int = 1234,
     seq_len: int = 3500,
     enable_chip_swimlane: int = 0,
-    enable_l0_swimlane: bool = False,
-    l0_ring_size_mib: int = 0,
+    enable_core_swimlane: bool = False,
+    core_swimlane_ring_size_mib: int = 0,
     dump_args: int = 0,
     enable_pmu: int = 0,
     enable_dep_gen: bool = False,
@@ -575,8 +575,8 @@ def run(  # noqa: PLR0913 -- one knob per standalone CLI option
     compile_workers: int | None = None,
 ) -> int:
     """Compile and run Qwen decode with one persistent set of device buffers."""
-    if enable_l0_swimlane or l0_ring_size_mib:
-        raise ValueError("--enable-l0-swimlane requires the onboard A5 tensormap_and_ringbuffer runtime")
+    if enable_core_swimlane or core_swimlane_ring_size_mib:
+        raise ValueError("--enable-core-swimlane requires the onboard A5 tensormap_and_ringbuffer runtime")
     device_ids = [int(device) for device in device_ids]
     if not compile_only and not device_ids:
         raise ValueError("qwen3_14b_decode needs one device")
@@ -694,8 +694,12 @@ def parse_args(argv=None) -> argparse.Namespace:
     parser.add_argument("--seed", type=int, default=1234)
     parser.add_argument("--seq-len", type=int, default=3500)
     parser.add_argument("--enable-chip-swimlane", nargs="?", const=4, type=int, default=0)
-    parser.add_argument("--l0-ring-size-mib", type=int, default=0, help="L0 capture requires onboard A5 TMR")
-    parser.add_argument("--enable-l0-swimlane", action="store_true", help="L0 capture requires onboard A5 TMR")
+    parser.add_argument(
+        "--core-swimlane-ring-size-mib", type=int, default=0, help="Core Swimlane capture requires onboard A5 TMR"
+    )
+    parser.add_argument(
+        "--enable-core-swimlane", action="store_true", help="Core Swimlane capture requires onboard A5 TMR"
+    )
     parser.add_argument(
         "--dump-args",
         nargs="?",
@@ -729,8 +733,8 @@ def main(argv=None, *, case_name: str | None = None, **overrides) -> int:
         seed=cli.seed,
         seq_len=cli.seq_len,
         enable_chip_swimlane=cli.enable_chip_swimlane,
-        enable_l0_swimlane=cli.enable_l0_swimlane,
-        l0_ring_size_mib=cli.l0_ring_size_mib,
+        enable_core_swimlane=cli.enable_core_swimlane,
+        core_swimlane_ring_size_mib=cli.core_swimlane_ring_size_mib,
         dump_args=dump_args_level(cli.dump_args),
         enable_pmu=cli.enable_pmu,
         enable_dep_gen=cli.enable_dep_gen,

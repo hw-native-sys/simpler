@@ -14,9 +14,9 @@
 #include <algorithm>
 #include <cstdlib>
 #include <cstring>
-#include <fstream>
 #include <future>
 
+#include "capture_file.h"
 #include "common/platform/support/profiling_copy_fault.h"
 #include "host/l0_retained_runs.h"
 #include "runtime_status/error_codes.h"
@@ -125,13 +125,14 @@ protected:
         });
     }
 
-    std::string raw(const NativeRunIdentity &identity) const {
-        std::ifstream input(
-            path / "l0_dfx_capture" / "l0_raw" / ("run_" + std::to_string(identity.run_epoch)) / "core_0.bin",
-            std::ios::binary
+    CoreSwimlaneCaptureFile capture(const NativeRunIdentity &identity, bool read_payload = false) const {
+        return read_core_swimlane_capture(
+            path / "core_swimlane" / "raw" / ("run_" + std::to_string(identity.run_epoch)) / "core_swimlane.bin",
+            read_payload
         );
-        return {std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>()};
     }
+
+    std::string raw(const NativeRunIdentity &identity) const { return capture(identity, true).payload; }
 
     void *expected_ack{nullptr};
     int allocation_error{SIMPLER_RUNTIME_ERR_RESOURCE_UNAVAILABLE};
@@ -231,7 +232,7 @@ TEST_F(L0RetainedOwner, DefaultRingAllocationFailureLeavesOrdinaryWorkerReadyToR
     EXPECT_FALSE(owner.poisoned());
     EXPECT_TRUE(allocations.empty());
     EXPECT_EQ(l0_test_hal_open_channels(), 0);
-    EXPECT_FALSE(std::filesystem::exists(path / "l0_dfx_capture"));
+    EXPECT_FALSE(std::filesystem::exists(path / "core_swimlane"));
 
     ASSERT_EQ(owner.run_begin(b, path.string()), 0);
     uint64_t ring;
@@ -313,19 +314,18 @@ TEST_F(L0RetainedOwner, SerialRetainedRunsAlternateAndWithdrawLeavesThePreviousB
     ASSERT_EQ(owner.run_close(c, true), 0);
     ASSERT_EQ(owner.finish(), 0);
     EXPECT_EQ(stops, 1);
-    std::ifstream file(path / "l0_dfx_capture/l0_raw/run_43/manifest.json");
-    std::string manifest{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
-    EXPECT_NE(manifest.find("\"capture_mode\": \"continuous\""), std::string::npos);
-    EXPECT_NE(manifest.find("\"producer_stopped\": 0"), std::string::npos);
-    EXPECT_NE(manifest.find("\"run_retired\": 1"), std::string::npos);
+    const auto metadata = capture(c).metadata;
+    EXPECT_NE(metadata.find("\"capture_mode\": \"continuous\""), std::string::npos);
+    EXPECT_NE(metadata.find("\"producer_stopped\": 0"), std::string::npos);
+    EXPECT_NE(metadata.find("\"run_retired\": 1"), std::string::npos);
     EXPECT_NE(
-        manifest.find(
+        metadata.find(
             "\"initial_wptr\": 0, \"initial_samp_wrt\": 100, \"initial_samp_wrt_after\": 104, \"end_wptr\": 16, "
             "\"end_samp_wrt_before\": 116, \"end_samp_wrt\": 120"
         ),
         std::string::npos
     );
-    EXPECT_NE(manifest.find("\"raw_transport_complete\": true"), std::string::npos);
+    EXPECT_NE(metadata.find("\"raw_transport_complete\": true"), std::string::npos);
 }
 
 TEST_F(L0RetainedOwner, LastRunOverwrittenDuringCopyCannotPublishCompleteData) {
@@ -352,15 +352,14 @@ TEST_F(L0RetainedOwner, LastRunOverwrittenDuringCopyCannotPublishCompleteData) {
     ASSERT_EQ(owner.run_close(a, true), 0);
     EXPECT_FALSE(owner.flush(5000, nullptr));
     EXPECT_FALSE(owner.poisoned());
-    EXPECT_TRUE(raw(a).empty());
-    std::ifstream file(path / "l0_dfx_capture/l0_raw/run_41/manifest.json");
-    const std::string manifest{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
-    EXPECT_NE(manifest.find("\"capture_error\": 3"), std::string::npos);
-    EXPECT_NE(manifest.find("\"raw_transport_complete\": false"), std::string::npos);
+    const auto saved = capture(a);
+    EXPECT_EQ(saved.payload_size, 0u);
+    EXPECT_NE(saved.metadata.find("\"capture_error\": 3"), std::string::npos);
+    EXPECT_NE(saved.metadata.find("\"raw_transport_complete\": false"), std::string::npos);
     EXPECT_NE(owner.finish(), 0);
 }
 
-TEST_F(L0RetainedOwner, RejectedLiveWindowKeepsObservedCursorsInManifest) {
+TEST_F(L0RetainedOwner, RejectedLiveWindowKeepsObservedCursorsInCaptureMetadata) {
     ASSERT_EQ(
         initialize(
             true,
@@ -376,13 +375,14 @@ TEST_F(L0RetainedOwner, RejectedLiveWindowKeepsObservedCursorsInManifest) {
     ASSERT_EQ(owner.run_close(a, true), 0);
     EXPECT_NE(owner.finish(), 0);
     EXPECT_FALSE(owner.poisoned());
-    std::ifstream file(path / "l0_dfx_capture/l0_raw/run_41/manifest.json");
-    std::string manifest{std::istreambuf_iterator<char>(file), std::istreambuf_iterator<char>()};
-    EXPECT_NE(manifest.find("\"terminal_status\": " + std::to_string(L0_DFX_STATUS_UNTRUSTWORTHY)), std::string::npos);
-    EXPECT_NE(manifest.find("\"initial_samp_wrt_after\": 104"), std::string::npos);
-    EXPECT_NE(manifest.find("\"end_samp_wrt_before\": 116"), std::string::npos);
-    EXPECT_NE(manifest.find("\"raw_transport_complete\": false"), std::string::npos);
-    EXPECT_TRUE(raw(a).empty());
+    const auto saved = capture(a);
+    EXPECT_NE(
+        saved.metadata.find("\"terminal_status\": " + std::to_string(L0_DFX_STATUS_UNTRUSTWORTHY)), std::string::npos
+    );
+    EXPECT_NE(saved.metadata.find("\"initial_samp_wrt_after\": 104"), std::string::npos);
+    EXPECT_NE(saved.metadata.find("\"end_samp_wrt_before\": 116"), std::string::npos);
+    EXPECT_NE(saved.metadata.find("\"raw_transport_complete\": false"), std::string::npos);
+    EXPECT_EQ(saved.payload_size, 0u);
 }
 
 TEST(L0RingPairs, EveryPairCanSwitchOneRegisterWordAtAWindowBoundary) {

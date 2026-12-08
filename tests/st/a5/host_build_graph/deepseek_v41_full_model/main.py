@@ -20,6 +20,7 @@ from tempfile import mkdtemp
 
 from simpler_setup.compile_pool import compile_worker_budget
 from simpler_setup.runtime_builder import RuntimeBuilder
+from simpler_setup.tools._core_swimlane_convert import read_capture_metadata
 from simpler_setup.tools.strace_timing import group_invocations, invocation_spans, parse_spans
 
 if __package__:
@@ -32,6 +33,7 @@ else:
 REPO = CASE_DIR.parents[4]
 DEVICE_WALL = "chip.run.runner_run.device_wall"
 AICORE_WALL = "chip.run.runner_run.aicore_wall"
+CORE_SWIMLANE_ARTIFACT = "core_swimlane/raw/run_*/core_swimlane.bin"
 
 
 def write_json(path, value):
@@ -108,42 +110,35 @@ def timing_report(path, devices, rounds):
     return report
 
 
-def _l0_capture_report(output, rank):
-    manifest = _capture_file(output / "timing", rank, "l0_raw/run_*/manifest.json")
-    capture = json.loads(manifest.read_text())
+def _core_swimlane_capture_report(output, rank):
+    path = _capture_file(output / "timing", rank, CORE_SWIMLANE_ARTIFACT)
+    capture = read_capture_metadata(path)
     if not capture["capture_complete"] or not capture["raw_transport_complete"]:
         failed = [core["physical_core_id"] for core in capture["cores"] if not core["capture_complete"]]
         raise ValueError(
-            f"Rank {rank}: incomplete L0 capture in {manifest}, "
+            f"Rank {rank}: incomplete Core Swimlane capture in {path}, "
             f"transport_complete={capture['raw_transport_complete']}, incomplete_cores={failed}"
         )
 
-    sizes = []
-    for core in capture["cores"]:
-        core_id = core["physical_core_id"]
-        raw = manifest.with_name(f"core_{core_id}.bin")
-        size = raw.stat().st_size
-        if size != core["raw_bytes"]:
-            raise ValueError(f"Rank {rank}, core {core_id}: expected {core['raw_bytes']} bytes, found {size} in {raw}")
-        sizes.append(size)
+    sizes = [core["raw_bytes"] for core in capture["cores"]]
     if not any(sizes):
-        raise ValueError(f"Rank {rank}: empty L0 capture in {manifest}")
+        raise ValueError(f"Rank {rank}: empty Core Swimlane capture in {path}")
     return {
-        "manifest": str(manifest.relative_to(output)),
+        "capture": str(path.relative_to(output)),
         "capture_complete": True,
         "raw_bytes": sum(sizes),
         "peak_core_bytes": max(sizes),
     }
 
 
-def trace_report(output, count, *, overhead, expect_l0=False):
+def trace_report(output, count, *, overhead, expect_core_swimlane=False):
     graph = output / "graph"
     timing = output / "timing"
     has_deps = any(graph.glob("rank*/**/deps.json"))
     has_records = any(timing.glob("rank*/**/chip_swimlane_records.json"))
-    has_l0 = expect_l0 or any(timing.glob("rank*/**/l0_raw/run_*/manifest.json"))
-    if not (has_deps or has_records or has_l0):
-        raise ValueError(f"No dependency graph, chip swimlane or L0 captures under {output}")
+    has_core_swimlane = expect_core_swimlane or any(timing.glob(f"rank*/**/{CORE_SWIMLANE_ARTIFACT}"))
+    if not (has_deps or has_records or has_core_swimlane):
+        raise ValueError(f"No dependency graph, Chip Swimlane or Core Swimlane captures under {output}")
     if overhead and not (has_deps and has_records):
         raise ValueError("Swimlane overhead needs both dependency and chip timing captures")
 
@@ -168,8 +163,8 @@ def trace_report(output, count, *, overhead, expect_l0=False):
         directory = output / f"rank{rank}"
         directory.mkdir(exist_ok=True)
         rank_report = {}
-        if has_l0:
-            rank_report["l0"] = _l0_capture_report(output, rank)
+        if has_core_swimlane:
+            rank_report["core_swimlane"] = _core_swimlane_capture_report(output, rank)
         if deps is not None:
             dependency_report = directory / "deps_viewer.txt"
             subprocess.run(
@@ -221,13 +216,13 @@ def trace_report(output, count, *, overhead, expect_l0=False):
     return result
 
 
-def run(worker, handle, host_slots, output, *, rounds, diagnostics, full_accuracy, l0_ring_size_mib=0):
+def run(worker, handle, host_slots, output, *, rounds, diagnostics, full_accuracy, core_swimlane_ring_size_mib=0):
     if rounds < 1:
         raise ValueError("--rounds must be positive")
     if diagnostics.scope_stats:
         raise ValueError("--enable-scope-stats is only available for tensormap_and_ringbuffer")
     capture_graph = diagnostics.dep_gen or diagnostics.swimlane_overhead
-    capture_device = diagnostics.chip_swimlane or diagnostics.dump_args or diagnostics.pmu or diagnostics.l0_swimlane
+    capture_device = diagnostics.chip_swimlane or diagnostics.dump_args or diagnostics.pmu or diagnostics.core_swimlane
     capture_dir = Path(mkdtemp(prefix="trace-", dir=output)) if capture_graph or capture_device else None
 
     fixture = Fixture(worker, CASE_DIR)
@@ -242,8 +237,8 @@ def run(worker, handle, host_slots, output, *, rounds, diagnostics, full_accurac
                 trace_level=diagnostics.chip_swimlane,
                 dump_args=diagnostics.dump_args,
                 pmu=diagnostics.pmu,
-                l0_swimlane=diagnostics.l0_swimlane,
-                l0_ring_size_mib=l0_ring_size_mib,
+                core_swimlane=diagnostics.core_swimlane,
+                core_swimlane_ring_size_mib=core_swimlane_ring_size_mib,
             )
         )
 
@@ -258,12 +253,12 @@ def run(worker, handle, host_slots, output, *, rounds, diagnostics, full_accurac
 
     report = {"passed": True, "rounds": rounds, "full_accuracy": full_accuracy}
     if capture_dir is not None:
-        if diagnostics.l0_swimlane:
+        if diagnostics.core_swimlane:
             if worker._config.get("collect_across_runs"):
                 worker.flush_diagnostics()
             for rank in range(RANKS):
-                _l0_capture_report(capture_dir, rank)
-        report["l0_swimlane"] = diagnostics.l0_swimlane
+                _core_swimlane_capture_report(capture_dir, rank)
+        report["core_swimlane"] = diagnostics.core_swimlane
         report["trace"] = str(capture_dir.relative_to(output))
         report["swimlane_overhead"] = diagnostics.swimlane_overhead
     return report
@@ -285,13 +280,13 @@ def main():
             write_json(output / "timing.json", report)
             return
         if "trace" not in capture:
-            parser.error("report requires multi-round timing, a dependency graph, a chip swimlane or an L0 capture")
+            parser.error("report requires multi-round timing, a dependency graph, Chip Swimlane or Core Swimlane")
         trace_dir = output / capture["trace"]
         report = trace_report(
             trace_dir,
             len(capture["devices"]),
             overhead=capture["swimlane_overhead"],
-            expect_l0=capture.get("l0_swimlane", False),
+            expect_core_swimlane=capture.get("core_swimlane", False),
         )
         write_json(trace_dir / "trace.json", report)
         return

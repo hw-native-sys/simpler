@@ -13,10 +13,10 @@
  * CallConfig — per-NEXT_LEVEL-task config. Carries the execution knob
  * (`aicpu_thread_num`), per-task runtime-environment overrides
  * (`runtime_env.ring_task_window` / `.ring_heap` / `.ring_dep_pool`, each a per-ring array) plus the six parallel
- * diagnostics sub-features under the profiling umbrella: `enable_chip_swimlane` (swimlane), `enable_l0_swimlane`
- * (L0 hardware sampler), `enable_dump_args`, `enable_pmu`, `enable_dep_gen`, and `enable_scope_stats`. All six require
- * `output_prefix` because they each write sibling artifacts into that directory
- * (`chip_swimlane_records.json` / `l0_dfx_capture/` / `args_dump/` / `pmu.csv` / `deps.json` /
+ * diagnostics sub-features under the profiling umbrella: `enable_chip_swimlane` (swimlane), `enable_core_swimlane`
+ * (onboard hardware capture), `enable_dump_args`, `enable_pmu`, `enable_dep_gen`, and `enable_scope_stats`. All six
+ * require `output_prefix` because they each write sibling artifacts into that directory
+ * (`chip_swimlane_records.json` / `core_swimlane/` / `args_dump/` / `pmu.csv` / `deps.json` /
  * `scope_stats/scope_stats.jsonl`).
  *
  * There is no block_dim knob: a run always takes the whole device. Onboard that
@@ -36,7 +36,7 @@
  * across compilers (sizeof(bool) is implementation-defined).
  *
  * `output_prefix` is a NUL-terminated directory path under which all
- * diagnostic artifacts (chip_swimlane_records.json / args_dump/ / pmu.csv /
+ * diagnostic artifacts (chip_swimlane_records.json / core_swimlane/raw/ / args_dump/ / pmu.csv /
  * deps.json / scope_stats/scope_stats.jsonl) are written. The caller is
  * responsible for filling it whenever any diagnostic flag is enabled — `validate()` enforces
  * this contract at every submit/run entry point so the runtime never has to
@@ -114,28 +114,31 @@ struct alignas(uint64_t) CallConfig {
     // Explicit normal-run values must be at least 2.
     int32_t aicpu_thread_num = 0;
     int32_t enable_chip_swimlane = 0;
-    int32_t enable_l0_swimlane = 0;  // 0 = disabled; 1 = enable L0 sampler (writes <output_prefix>/l0_dfx_capture/)
+    int32_t enable_core_swimlane =
+        0;  // 0 = disabled; 1 = capture on hardware (writes <output_prefix>/core_swimlane/raw/)
     int32_t enable_dump_args = 0;
     int32_t enable_pmu = 0;  // 0 = disabled; >0 = enabled, value selects event type
     int32_t enable_dep_gen = 0;
-    int32_t enable_scope_stats = 0;  // writes <output_prefix>/scope_stats/scope_stats.jsonl
-    int32_t l0_ring_size_mib = 0;    // Per physical subcore; zero leaves the size unspecified.
-    RuntimeEnv runtime_env;          // per-task ring sizing
+    int32_t enable_scope_stats = 0;           // writes <output_prefix>/scope_stats/scope_stats.jsonl
+    int32_t core_swimlane_ring_size_mib = 0;  // Per physical subcore; zero leaves the size unspecified.
+    RuntimeEnv runtime_env;                   // per-task ring sizing
     char output_prefix[1024] = {};
 
     bool diagnostics_any() const noexcept {
-        return enable_chip_swimlane != 0 || enable_l0_swimlane != 0 || enable_dump_args != 0 || enable_pmu != 0 ||
+        return enable_chip_swimlane != 0 || enable_core_swimlane != 0 || enable_dump_args != 0 || enable_pmu != 0 ||
                enable_dep_gen != 0 || enable_scope_stats != 0;
     }
 
     bool output_prefix_set() const noexcept { return output_prefix[0] != '\0'; }
 
     // The L0 sampler's byte-length register is uint32_t.
-    static constexpr int32_t kMaxL0RingSizeMiB = UINT32_MAX >> 20;
+    static constexpr int32_t kMaxCoreSwimlaneRingSizeMiB = UINT32_MAX >> 20;
 
-    static void validate_l0_ring_size_mib(int32_t value) {
-        if (value < 0 || value > kMaxL0RingSizeMiB) {
-            throw std::invalid_argument("CallConfig: l0_ring_size_mib must be in [0, 4095] MiB per physical subcore");
+    static void validate_core_swimlane_ring_size_mib(int32_t value) {
+        if (value < 0 || value > kMaxCoreSwimlaneRingSizeMiB) {
+            throw std::invalid_argument(
+                "CallConfig: core_swimlane_ring_size_mib must be in [0, 4095] MiB per physical subcore"
+            );
         }
     }
 
@@ -147,11 +150,11 @@ struct alignas(uint64_t) CallConfig {
         if (diagnostics_any() && !output_prefix_set()) {
             throw std::invalid_argument(
                 "CallConfig: output_prefix must be set whenever any of "
-                "enable_chip_swimlane / enable_l0_swimlane / enable_dump_args / enable_pmu / enable_dep_gen / "
+                "enable_chip_swimlane / enable_core_swimlane / enable_dump_args / enable_pmu / enable_dep_gen / "
                 "enable_scope_stats is enabled"
             );
         }
-        validate_l0_ring_size_mib(l0_ring_size_mib);
+        validate_core_swimlane_ring_size_mib(core_swimlane_ring_size_mib);
         runtime_env.validate();
     }
 };

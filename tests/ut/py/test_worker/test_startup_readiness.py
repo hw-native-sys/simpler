@@ -1467,7 +1467,7 @@ class TestLevel2Lifecycle:
         parent_buf = memoryview(bytearray(worker_mod.MAILBOX_FRAME_SIZE))
         digest = bytes(worker_mod.CALLABLE_HASH_DIGEST_BYTES)
         outer_config = CallConfig()
-        outer_config.enable_l0_swimlane = True
+        outer_config.enable_core_swimlane = True
         monkeypatch.setattr(worker_mod, "_reexport_args_from_mailbox", lambda *args: TaskArgs())
         monkeypatch.setattr(worker_mod, "_read_config_from_mailbox", lambda *args, **kwargs: outer_config)
 
@@ -1477,7 +1477,7 @@ class TestLevel2Lifecycle:
             assert handle_task(parent_buf, parent_buf) == (0, "")
             parent_addr = worker_mod._buffer_field_addr(parent_buf, worker_mod._OFF_A5_L0_USED)
             assert worker_mod._mailbox_load_i32(parent_addr) == 0
-            outer_config.enable_l0_swimlane = False
+            outer_config.enable_core_swimlane = False
 
             def run_then_fail(*args):
                 worker_mod._mailbox_store_i32(worker_mod._buffer_field_addr(leaf.buf, worker_mod._OFF_A5_L0_USED), 1)

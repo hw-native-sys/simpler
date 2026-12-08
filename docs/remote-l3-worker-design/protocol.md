@@ -76,20 +76,20 @@ A size of zero leaves the size unspecified. Positive sizes are expressed in MiB.
 ```text
 aicpu_thread_num: int32
 enable_chip_swimlane: int32
-enable_l0_swimlane: int32
+enable_core_swimlane: int32
 enable_dump_args: int32
 enable_pmu: int32
 enable_dep_gen: int32
 enable_scope_stats: int32
-l0_ring_size_mib: int32
+core_swimlane_ring_size_mib: int32
 output_prefix: string(max=1024)
 ```
 
 The local codec implementation in `src/common/hierarchical/remote_wire.*`
 encodes these fields explicitly and rejects drift through decode-time bounds
 checks. The local fork/shm mailbox copies the packed `CallConfig` directly.
-Mailbox task protocol v8 adds `enable_l0_swimlane` at byte offset 8 and
-`l0_ring_size_mib` at byte offset 28. This moves `runtime_env` from offset
+Mailbox task protocol v8 stores `enable_core_swimlane` at byte offset 8 and
+`core_swimlane_ring_size_mib` at byte offset 28. This moves `runtime_env` from offset
 24 to 32 and shifts `output_prefix` by eight bytes. The v7 and v8 mailbox
 layouts are incompatible.
 

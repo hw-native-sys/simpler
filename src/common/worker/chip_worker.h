@@ -89,7 +89,7 @@ public:
     using std::runtime_error::runtime_error;
 };
 
-class L0CaptureFailed : public std::runtime_error {
+class CoreSwimlaneCaptureFailed : public std::runtime_error {
 public:
     using std::runtime_error::runtime_error;
 };

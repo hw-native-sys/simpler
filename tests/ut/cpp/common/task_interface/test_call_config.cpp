@@ -49,13 +49,13 @@ TEST(CallConfig, RuntimeEnvDefaultsAreUnset) {
 
 TEST(CallConfig, L0RingSizeFitsThePerCoreByteLength) {
     CallConfig cfg;
-    EXPECT_EQ(cfg.l0_ring_size_mib, 0);
+    EXPECT_EQ(cfg.core_swimlane_ring_size_mib, 0);
     for (int32_t size : {0, 128, 4095}) {
-        cfg.l0_ring_size_mib = size;
+        cfg.core_swimlane_ring_size_mib = size;
         EXPECT_NO_THROW(cfg.validate());
     }
     for (int32_t size : {-1, 4096}) {
-        cfg.l0_ring_size_mib = size;
+        cfg.core_swimlane_ring_size_mib = size;
         EXPECT_THROW(cfg.validate(), std::invalid_argument);
     }
 }

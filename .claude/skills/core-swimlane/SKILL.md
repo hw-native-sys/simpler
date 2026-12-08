@@ -1,9 +1,15 @@
 ---
 name: core-swimlane
-description: Produce a Core swimlane (the L0/intra-core AICore pipeline) for one task — a single kernel or a mix — via the dump-driven `simpler_setup.tools.core_swimlane` tool. Use when the user asks to "run/produce a core swimlane", "trace a task's intra-core pipeline", profile why one AICore task is slow inside the core(s), or needs help choosing the tool's manual flags (`--func-id`, `--restore-arg`, `--set-arg`, `--spmd-block-num`, `--case`). The tool captures real per-task args from an args dump and auto-generates the `msprof op simulator` replay — no hand-authored workspace. For a hand-authored single-`kernel_entry` replay use [insight-trace](../insight-trace/SKILL.md); for cross-task / scheduler / dependency timing use the chip swimlane.
+description: Produce a Core Swimlane with `simpler_setup.tools.core_swimlane` from a dump-driven single-task simulator replay or a published A5 hardware capture. Use to trace a task's intra-core pipeline, see why an AICore task is slow, choose simulator flags such as `--func-id` and `--restore-arg`, or convert Core Swimlane hardware samples to Perfetto. For a hand-authored single-`kernel_entry` replay use [insight-trace](../insight-trace/SKILL.md); for cross-task / scheduler / dependency timing use the chip swimlane.
 ---
 
-# Core Swimlane — Intra-core Pipeline Trace for a Task
+# Core Swimlane
+
+For a published A5 hardware capture, use
+`python -m simpler_setup.tools.core_swimlane convert <core_swimlane.bin> --decoder-library <A5-libhost_runtime.so>`.
+The conversion runs on the Host and writes `core_swimlane.json` for Perfetto.
+See [A5 hardware capture](../../../docs/dfx/README.md#core-swimlane-on-a5-hardware)
+for collection and publication. The procedure below covers single-task simulator replay.
 
 `python -m simpler_setup.tools.core_swimlane` dumps a task's real `args[]`,
 reconstructs them, generates a combined `msprof op simulator` replay of the

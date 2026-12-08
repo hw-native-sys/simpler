@@ -709,7 +709,7 @@ TEST(ChipRunLaneJoinedLaunchTest, L0JoinsOnlyWhenBothRunsCaptureAndTheBackendAgr
         prime_worker(worker);
         ChipRunLane lane(worker);
         CallConfig l0;
-        l0.enable_l0_swimlane = 1;
+        l0.enable_core_swimlane = 1;
         l0.output_prefix[0] = 'x';
         ChipRun first = submit(lane, 109, 0, true, host_args(), predecessor_captures ? l0 : CallConfig{});
         ChipRun second = submit(lane, 110, 1, false, host_args(), l0);
@@ -1382,7 +1382,7 @@ TEST_P(L0CaptureFailureTest, ReleasesBuffersAndAllowsNextRun) {
     ChipRunLane lane(worker);
     ChipRun first = submit(lane, 101, 0, true, device_args());
     g_finalize_rc = GetParam();
-    EXPECT_THROW(first.wait_until(ChipRun::Deadline::max()), L0CaptureFailed);
+    EXPECT_THROW(first.wait_until(ChipRun::Deadline::max()), CoreSwimlaneCaptureFailed);
     EXPECT_FALSE(first.lane_poisoned());
     g_finalize_rc = 0;
     ChipRun second = submit(lane, 102, 0, true, device_args());
@@ -1394,7 +1394,7 @@ TEST_P(L0CaptureFailureTest, ReleasesBuffersAndAllowsNextRun) {
 
 INSTANTIATE_TEST_SUITE_P(
     OrdinaryWorker, L0CaptureFailureTest,
-    testing::Values(SIMPLER_RUNTIME_ERR_L0_INITIALIZATION, SIMPLER_RUNTIME_ERR_L0_PUBLICATION)
+    testing::Values(SIMPLER_RUNTIME_ERR_CORE_SWIMLANE_INITIALIZATION, SIMPLER_RUNTIME_ERR_CORE_SWIMLANE_PUBLICATION)
 );
 
 TEST(ChipRunLaneCallerBuffersTest, AnUnprovenLastConsumerKeepsTheReference) {

@@ -69,7 +69,7 @@ class TestDeepSeekV41K5(SceneTestCase):
         self._diagnostics = effective_diagnostic_options(
             rounds,
             chip_swimlane=options["enable_chip_swimlane"],
-            l0_swimlane=options["enable_l0_swimlane"],
+            core_swimlane=options["enable_core_swimlane"],
             dump_args=options["dump_args"],
             pmu=options["enable_pmu"],
             dep_gen=options["enable_dep_gen"],
@@ -111,7 +111,7 @@ class TestDeepSeekV41K5(SceneTestCase):
             self._output,
             rounds=kwargs["rounds"],
             diagnostics=self._diagnostics,
-            l0_ring_size_mib=kwargs.get("l0_ring_size_mib", 0),
+            core_swimlane_ring_size_mib=kwargs.get("core_swimlane_ring_size_mib", 0),
             full_accuracy=not kwargs["skip_golden"],
         )
         write_json(self._output / "run.json", {"devices": devices, "provenance": identity(CASE), **result})

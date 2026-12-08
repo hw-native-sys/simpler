@@ -1458,7 +1458,7 @@ class _TwoFrameLoopHarness:
         generation: int = 11,
         diagnostics: bool = False,
         chip_swimlane: int = 0,
-        l0_swimlane: int = 0,
+        core_swimlane: int = 0,
         task_slot: Optional[int] = None,
         group_index: int = 0,
         group_size: int = 1,
@@ -1503,7 +1503,7 @@ class _TwoFrameLoopHarness:
             struct.pack_into("=ii", frame, worker_mod._OFF_TASK_ARGS_BLOB, 0, 0)
             cfg_values = [0] * (8 + 3 * worker_mod.RUNTIME_ENV_RING_COUNT)
             cfg_values[1] = chip_swimlane
-            cfg_values[2] = l0_swimlane
+            cfg_values[2] = core_swimlane
             cfg_values[3] = int(diagnostics)
             output_prefix = b"/tmp/simpler-test" if diagnostics or chip_swimlane else b""
             worker_mod._CFG_FMT.pack_into(frame, worker_mod._OFF_CONFIG, *cfg_values, output_prefix)
@@ -1675,7 +1675,7 @@ def test_chip_dispatch_marks_only_a5_l0_for_close(platform, runtime, l0, expecte
     harness.cw._validate_execution_context = lambda: None
     try:
         assert not worker_mod._child_used_a5_l0(harness.shm)
-        harness.publish(0, 1, state=worker_mod._PREPARE_READY, l0_swimlane=l0)
+        harness.publish(0, 1, state=worker_mod._PREPARE_READY, core_swimlane=l0)
         harness.start()
         harness.wait_state(0, worker_mod._FRAME_STAGED)
         assert worker_mod._child_used_a5_l0(harness.shm) is expected

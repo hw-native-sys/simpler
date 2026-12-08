@@ -11,7 +11,7 @@
 
 /**
  * @file l0_collector_aicpu.cpp
- * @brief AICPU-side L0 hardware-sampler capture (a5)
+ * @brief AICPU-side Core Swimlane hardware capture on A5
  *
  * Configures sampler registers and snapshots the final cursors after every
  * AICore has acknowledged retirement. Retained sessions keep sampling between runs.
@@ -95,7 +95,7 @@ static int redirect_live_l0_capture(const L0ConfigArgs &next) {
         next.reg_addr_table != reinterpret_cast<uint64_t>(session.regs) || next.core_count != session.count ||
         next.buffer_len != session.len || next.buffer_capacity != session.capacity) {
         LOG_ERROR(
-            "L0 handoff rejected: epoch=%llu->%llu retired=%u verified=%u same_reg_table=%u cores=%u->%u "
+            "Core Swimlane handoff rejected: epoch=%llu->%llu retired=%u verified=%u same_reg_table=%u cores=%u->%u "
             "ring_len=%u->%u capacity=%u->%u",
             static_cast<unsigned long long>(session.epoch), static_cast<unsigned long long>(next.run_epoch),
             unsigned(retired), unsigned(session.verified),
@@ -119,7 +119,7 @@ static int redirect_live_l0_capture(const L0ConfigArgs &next) {
         if (new_base == 0 || std::max(old_base, new_base) - std::min(old_base, new_base) < session.capacity ||
             ((changed >> 32) != 0 && static_cast<uint32_t>(changed) != 0)) {
             LOG_ERROR(
-                "L0 handoff rejected: epoch=%llu core=%u old_base=%llx new_base=%llx capacity=%u",
+                "Core Swimlane handoff rejected: epoch=%llu core=%u old_base=%llx new_base=%llx capacity=%u",
                 static_cast<unsigned long long>(next.run_epoch), core, static_cast<unsigned long long>(old_base),
                 static_cast<unsigned long long>(new_base), session.capacity
             );

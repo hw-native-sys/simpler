@@ -79,10 +79,10 @@ from _task_interface import (  # pyright: ignore[reportMissingImports]
     ChipStorageTaskArgs,
     ChipTensor,
     CoreCallable,
+    CoreSwimlaneCaptureFailed,
     DataType,
     DeviceMemoryInfo,
     ExecutionContextRefused,
-    L0CaptureFailed,
     ProvenanceTable,
     RunPreparationRefused,
     RuntimeEnv,
@@ -240,7 +240,7 @@ __all__ = [
     "DataType",
     "DeviceMemoryInfo",
     "ExecutionContextRefused",
-    "L0CaptureFailed",
+    "CoreSwimlaneCaptureFailed",
     "RunPreparationRefused",
     "get_element_size",
     "get_dtype_name",
@@ -2044,7 +2044,7 @@ class ChipWorker:
         markers by the platform — see ``docs/dfx/host-trace.md``.
 
         Keep tensor backing storage alive through return. Success,
-        RunPreparationRefused and L0CaptureFailed release TaskArgs imports.
+        RunPreparationRefused and CoreSwimlaneCaptureFailed release TaskArgs imports.
         Other native errors retain the mappings and require successful
         finalize() before another public run.
         """
@@ -2085,7 +2085,7 @@ class ChipWorker:
                     raise
             try:
                 self._impl.run(int(state.slot_id), args, config)
-            except (RunPreparationRefused, L0CaptureFailed):
+            except (RunPreparationRefused, CoreSwimlaneCaptureFailed):
                 self._close_argument_imports()
                 raise
             self._close_argument_imports()

@@ -59,14 +59,14 @@ _TORCH_BACKEND_AUTOLOAD_VALUE_LIMIT = 64
 _RUNTIME_ENV_KEYS = frozenset({"ring_task_window", "ring_heap", "ring_dep_pool"})
 
 
-class _L0Options(TypedDict, total=False):
-    enable_l0_swimlane: bool
-    l0_ring_size_mib: int
+class _CoreSwimlaneOptions(TypedDict, total=False):
+    enable_core_swimlane: bool
+    core_swimlane_ring_size_mib: int
 
 
 class _DiagnosticOptions(NamedTuple):
     chip_swimlane: int
-    l0_swimlane: bool
+    core_swimlane: bool
     dump_args: int
     pmu: int
     dep_gen: bool
@@ -113,7 +113,7 @@ def effective_diagnostic_options(
     rounds: int,
     *,
     chip_swimlane: int,
-    l0_swimlane: bool = False,
+    core_swimlane: bool = False,
     dump_args: int,
     pmu: int,
     dep_gen: bool,
@@ -124,11 +124,11 @@ def effective_diagnostic_options(
     """Return the diagnostics that may run for the requested round count."""
     _validate_diagnostic_flags(chip_swimlane=chip_swimlane, swimlane_overhead=swimlane_overhead)
     if rounds <= 1:
-        return _DiagnosticOptions(chip_swimlane, l0_swimlane, dump_args, pmu, dep_gen, scope_stats, swimlane_overhead)
+        return _DiagnosticOptions(chip_swimlane, core_swimlane, dump_args, pmu, dep_gen, scope_stats, swimlane_overhead)
 
     disabled = (
         ("chip swimlane", chip_swimlane),
-        ("L0 swimlane", l0_swimlane),
+        ("Core Swimlane", core_swimlane),
         ("args dump", dump_args),
         ("PMU", pmu),
         ("dep_gen", dep_gen),
@@ -184,8 +184,8 @@ def standalone_pytest_options(request) -> dict:
         "enable_chip_swimlane": getoption("--enable-chip-swimlane", default=0) or 0,
         "dump_args": dump_args_level(getoption("--dump-args", default="off")),
         "enable_pmu": getoption("--enable-pmu", default=0),
-        "enable_l0_swimlane": getoption("--enable-l0-swimlane", default=False),
-        "l0_ring_size_mib": getoption("--l0-ring-size-mib", default=0),
+        "enable_core_swimlane": getoption("--enable-core-swimlane", default=False),
+        "core_swimlane_ring_size_mib": getoption("--core-swimlane-ring-size-mib", default=0),
         "enable_dep_gen": getoption("--enable-dep-gen", default=False),
         "enable_scope_stats": getoption("--enable-scope-stats", default=False),
         "enable_swimlane_overhead": getoption("--enable-swimlane-overhead", default=False),
@@ -1692,8 +1692,8 @@ def run_class_cases(  # noqa: PLR0913 -- shared layer-5 entry; kwargs mirror CLI
     rounds,
     skip_golden,
     enable_chip_swimlane,
-    enable_l0_swimlane=False,
-    l0_ring_size_mib=0,
+    enable_core_swimlane=False,
+    core_swimlane_ring_size_mib=0,
     enable_dump_args,
     enable_pmu,
     enable_dep_gen,
@@ -1708,9 +1708,9 @@ def run_class_cases(  # noqa: PLR0913 -- shared layer-5 entry; kwargs mirror CLI
     with the original exception preserved as their cause; the caller decides
     fail-fast vs collect semantics.
     """
-    l0_options: _L0Options = {"enable_l0_swimlane": True} if enable_l0_swimlane else {}
-    if enable_l0_swimlane and l0_ring_size_mib:
-        l0_options["l0_ring_size_mib"] = l0_ring_size_mib
+    core_swimlane_options: _CoreSwimlaneOptions = {"enable_core_swimlane": True} if enable_core_swimlane else {}
+    if enable_core_swimlane and core_swimlane_ring_size_mib:
+        core_swimlane_options["core_swimlane_ring_size_mib"] = core_swimlane_ring_size_mib
     cls_name = type(cls_inst).__name__
     callable_spec = getattr(type(cls_inst), "CALLABLE", None)
     framework_diagnostics = not getattr(cls_inst, "MANAGES_DIAGNOSTICS", False)
@@ -1718,7 +1718,7 @@ def run_class_cases(  # noqa: PLR0913 -- shared layer-5 entry; kwargs mirror CLI
         capture_dir
         or enable_chip_swimlane
         or enable_dump_args
-        or enable_l0_swimlane
+        or enable_core_swimlane
         or enable_pmu
         or enable_dep_gen
         or enable_scope_stats
@@ -1745,7 +1745,7 @@ def run_class_cases(  # noqa: PLR0913 -- shared layer-5 entry; kwargs mirror CLI
                 enable_dep_gen=enable_dep_gen,
                 enable_scope_stats=enable_scope_stats,
                 output_prefix=str(prefix) if diagnostics_on else "",
-                **l0_options,
+                **core_swimlane_options,
             )
         except Exception as exc:
             _name_failing_case(exc, cls_name, case["name"])
@@ -2187,14 +2187,14 @@ class SceneTestCase:
         self,
         config_dict,
         enable_chip_swimlane=0,
-        enable_l0_swimlane=False,
+        enable_core_swimlane=False,
         enable_dump_args=False,
         enable_pmu=0,
         enable_dep_gen=False,
         enable_scope_stats=False,
         *,
         output_prefix="",
-        l0_ring_size_mib=0,
+        core_swimlane_ring_size_mib=0,
     ):
         from simpler.task_interface import CallConfig  # noqa: PLC0415
 
@@ -2211,8 +2211,8 @@ class SceneTestCase:
         config.runtime_env.ring_heap = runtime_env.get("ring_heap", 0)
         config.runtime_env.ring_dep_pool = runtime_env.get("ring_dep_pool", 0)
         config.enable_chip_swimlane = enable_chip_swimlane
-        config.enable_l0_swimlane = enable_l0_swimlane
-        config.l0_ring_size_mib = l0_ring_size_mib
+        config.enable_core_swimlane = enable_core_swimlane
+        config.core_swimlane_ring_size_mib = core_swimlane_ring_size_mib
         config.enable_dump_args = enable_dump_args
         config.enable_pmu = enable_pmu  # 0=disabled, >0=enabled with event type
         config.enable_dep_gen = enable_dep_gen
@@ -2250,17 +2250,17 @@ class SceneTestCase:
         rounds=1,
         skip_golden=False,
         enable_chip_swimlane=0,
-        enable_l0_swimlane=False,
+        enable_core_swimlane=False,
         enable_dump_args=False,
         enable_pmu=0,
         enable_dep_gen=False,
         enable_scope_stats=False,
         output_prefix="",
-        l0_ring_size_mib=0,
+        core_swimlane_ring_size_mib=0,
     ):
-        l0_options: _L0Options = {"enable_l0_swimlane": True} if enable_l0_swimlane else {}
-        if enable_l0_swimlane and l0_ring_size_mib:
-            l0_options["l0_ring_size_mib"] = l0_ring_size_mib
+        core_swimlane_options: _CoreSwimlaneOptions = {"enable_core_swimlane": True} if enable_core_swimlane else {}
+        if enable_core_swimlane and core_swimlane_ring_size_mib:
+            core_swimlane_options["core_swimlane_ring_size_mib"] = core_swimlane_ring_size_mib
         if self._st_level == 2:
             self._run_and_validate_l2(
                 worker,
@@ -2274,7 +2274,7 @@ class SceneTestCase:
                 enable_dep_gen=enable_dep_gen,
                 enable_scope_stats=enable_scope_stats,
                 output_prefix=output_prefix,
-                **l0_options,
+                **core_swimlane_options,
             )
         elif self._st_level == 3:
             self._run_and_validate_l3(
@@ -2290,7 +2290,7 @@ class SceneTestCase:
                 enable_dep_gen=enable_dep_gen,
                 enable_scope_stats=enable_scope_stats,
                 output_prefix=output_prefix,
-                **l0_options,
+                **core_swimlane_options,
             )
 
     def _run_and_validate_l2(  # noqa: PLR0913 -- threads CLI diagnostic flags + case context
@@ -2301,13 +2301,13 @@ class SceneTestCase:
         rounds=1,
         skip_golden=False,
         enable_chip_swimlane=0,
-        enable_l0_swimlane=False,
+        enable_core_swimlane=False,
         enable_dump_args=False,
         enable_pmu=0,
         enable_dep_gen=False,
         enable_scope_stats=False,
         output_prefix="",
-        l0_ring_size_mib=0,
+        core_swimlane_ring_size_mib=0,
     ):
         params = case.get("params", {})
         config_dict = case.get("config", {})
@@ -2365,8 +2365,8 @@ class SceneTestCase:
                 config = self._build_config(
                     config_dict,
                     enable_chip_swimlane=enable_chip_swimlane,
-                    enable_l0_swimlane=enable_l0_swimlane,
-                    l0_ring_size_mib=l0_ring_size_mib,
+                    enable_core_swimlane=enable_core_swimlane,
+                    core_swimlane_ring_size_mib=core_swimlane_ring_size_mib,
                     enable_dump_args=enable_dump_args,
                     enable_pmu=enable_pmu,
                     enable_dep_gen=enable_dep_gen,
@@ -2392,13 +2392,13 @@ class SceneTestCase:
         rounds=1,
         skip_golden=False,
         enable_chip_swimlane=0,
-        enable_l0_swimlane=False,
+        enable_core_swimlane=False,
         enable_dump_args=False,
         enable_pmu=0,
         enable_dep_gen=False,
         enable_scope_stats=False,
         output_prefix="",
-        l0_ring_size_mib=0,
+        core_swimlane_ring_size_mib=0,
     ):
         params = case.get("params", {})
         config_dict = case.get("config", {})
@@ -2452,8 +2452,8 @@ class SceneTestCase:
                 config = self._build_config(
                     config_dict,
                     enable_chip_swimlane=enable_chip_swimlane,
-                    enable_l0_swimlane=enable_l0_swimlane,
-                    l0_ring_size_mib=l0_ring_size_mib,
+                    enable_core_swimlane=enable_core_swimlane,
+                    core_swimlane_ring_size_mib=core_swimlane_ring_size_mib,
                     enable_dump_args=enable_dump_args,
                     enable_pmu=enable_pmu,
                     enable_dep_gen=enable_dep_gen,
@@ -2535,14 +2535,14 @@ class SceneTestCase:
         enable_chip_swimlane = request.config.getoption("--enable-chip-swimlane", default=0) or 0
         enable_dump_args = dump_args_level(request.config.getoption("--dump-args", default="off"))
         enable_pmu = request.config.getoption("--enable-pmu", default=0)
-        enable_l0_swimlane = request.config.getoption("--enable-l0-swimlane", default=False)
+        enable_core_swimlane = request.config.getoption("--enable-core-swimlane", default=False)
         enable_dep_gen = request.config.getoption("--enable-dep-gen", default=False)
         enable_scope_stats = request.config.getoption("--enable-scope-stats", default=False)
         enable_swimlane_overhead = request.config.getoption("--enable-swimlane-overhead", default=False)
         diagnostics = effective_diagnostic_options(
             rounds,
             chip_swimlane=enable_chip_swimlane,
-            l0_swimlane=enable_l0_swimlane,
+            core_swimlane=enable_core_swimlane,
             dump_args=enable_dump_args,
             pmu=enable_pmu,
             dep_gen=enable_dep_gen,
@@ -2550,7 +2550,7 @@ class SceneTestCase:
             swimlane_overhead=enable_swimlane_overhead,
         )
         enable_chip_swimlane = diagnostics.chip_swimlane
-        enable_l0_swimlane = diagnostics.l0_swimlane
+        enable_core_swimlane = diagnostics.core_swimlane
         enable_dump_args = diagnostics.dump_args
         enable_pmu = diagnostics.pmu
         enable_dep_gen = diagnostics.dep_gen
@@ -2581,8 +2581,8 @@ class SceneTestCase:
             rounds=rounds,
             skip_golden=skip_golden,
             enable_chip_swimlane=enable_chip_swimlane,
-            enable_l0_swimlane=enable_l0_swimlane,
-            l0_ring_size_mib=request.config.getoption("--l0-ring-size-mib", default=0),
+            enable_core_swimlane=enable_core_swimlane,
+            core_swimlane_ring_size_mib=request.config.getoption("--core-swimlane-ring-size-mib", default=0),
             enable_dump_args=enable_dump_args,
             enable_pmu=enable_pmu,
             enable_dep_gen=enable_dep_gen,
@@ -2671,17 +2671,18 @@ class SceneTestCase:
             "1=AICore timing, 2=+dispatch/fanout, 3=+sched phases, 4=+orch phases",
         )
         parser.add_argument(
-            "--l0-ring-size-mib",
+            "--core-swimlane-ring-size-mib",
             type=int,
             default=0,
-            help="A5 TMR L0 ring payload per physical sub-core in MiB. Zero inherits the worker size (initially 32).",
+            help="A5 Core Swimlane ring payload in MiB per physical sub-core. "
+            "Zero inherits the worker size (initially 32).",
         )
         parser.add_argument(
-            "--enable-l0-swimlane",
+            "--enable-core-swimlane",
             action="store_true",
             default=False,
-            help="Enable the L0 hardware-sampler capture (writes "
-            "<output_prefix>/l0_dfx_capture/). Independent of "
+            help="Capture Core Swimlane on A5 hardware (writes "
+            "<output_prefix>/core_swimlane/raw/). Independent of "
             "--enable-chip-swimlane; not implied by any chip-swimlane level.",
         )
         parser.add_argument(
@@ -2797,7 +2798,7 @@ class SceneTestCase:
             diagnostics = effective_diagnostic_options(
                 1 if args.enable_memory_trace or args.enable_sync_trace else args.rounds,
                 chip_swimlane=args.enable_chip_swimlane,
-                l0_swimlane=args.enable_l0_swimlane,
+                core_swimlane=args.enable_core_swimlane,
                 dump_args=args.dump_args,
                 pmu=args.enable_pmu,
                 dep_gen=args.enable_dep_gen,
@@ -2807,7 +2808,7 @@ class SceneTestCase:
         except ValueError as e:
             parser.error(str(e))
         args.enable_chip_swimlane = diagnostics.chip_swimlane
-        args.enable_l0_swimlane = diagnostics.l0_swimlane
+        args.enable_core_swimlane = diagnostics.core_swimlane
         args.dump_args = diagnostics.dump_args
         args.enable_pmu = diagnostics.pmu
         args.enable_dep_gen = diagnostics.dep_gen
@@ -2934,8 +2935,8 @@ class SceneTestCase:
                                 rounds=args.rounds,
                                 skip_golden=args.skip_golden,
                                 enable_chip_swimlane=args.enable_chip_swimlane,
-                                enable_l0_swimlane=args.enable_l0_swimlane,
-                                l0_ring_size_mib=args.l0_ring_size_mib,
+                                enable_core_swimlane=args.enable_core_swimlane,
+                                core_swimlane_ring_size_mib=args.core_swimlane_ring_size_mib,
                                 enable_dump_args=args.dump_args,
                                 enable_pmu=args.enable_pmu,
                                 enable_dep_gen=args.enable_dep_gen,
@@ -2983,10 +2984,10 @@ def _standalone_child_args(args):
         common += ["--dump-args", str(args.dump_args)]
     if args.enable_pmu:
         common += ["--enable-pmu", str(args.enable_pmu)]
-    if args.enable_l0_swimlane:
-        common.append("--enable-l0-swimlane")
-    if args.l0_ring_size_mib:
-        common += ["--l0-ring-size-mib", str(args.l0_ring_size_mib)]
+    if args.enable_core_swimlane:
+        common.append("--enable-core-swimlane")
+    if args.core_swimlane_ring_size_mib:
+        common += ["--core-swimlane-ring-size-mib", str(args.core_swimlane_ring_size_mib)]
     if args.enable_dep_gen:
         common.append("--enable-dep-gen")
     if args.enable_scope_stats:

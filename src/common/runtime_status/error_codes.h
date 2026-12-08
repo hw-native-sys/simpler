@@ -79,10 +79,10 @@ enum {
     SIMPLER_NATIVE_RUN_WAIT_INCOMPLETE = PTO_RUNTIME_ERR_BASE - 8,
     /* Host register/unregister succeeded, but restoring the caller context failed. */
     SIMPLER_HOST_DDR_CONTEXT_RESTORE_FAILED = PTO_RUNTIME_ERR_BASE - 9,
-    /* A requested L0 file could not be published after device retirement. */
-    SIMPLER_RUNTIME_ERR_L0_PUBLICATION = PTO_RUNTIME_ERR_BASE - 10,
-    /* Ordinary execution continued after a recoverable L0 setup failure. */
-    SIMPLER_RUNTIME_ERR_L0_INITIALIZATION = PTO_RUNTIME_ERR_BASE - 11,
+    /* A requested Core Swimlane capture could not be published after device retirement. */
+    SIMPLER_RUNTIME_ERR_CORE_SWIMLANE_PUBLICATION = PTO_RUNTIME_ERR_BASE - 10,
+    /* Ordinary execution continued after a recoverable Core Swimlane setup failure. */
+    SIMPLER_RUNTIME_ERR_CORE_SWIMLANE_INITIALIZATION = PTO_RUNTIME_ERR_BASE - 11,
 };
 
 /**
@@ -102,8 +102,9 @@ enum {
     SIMPLER_RUNTIME_ERR_DIAGNOSTIC_CAPACITY_FULL = PTO_RUNTIME_ERR_BASE - 5,
 };
 
-static inline int is_l0_capture_error(int rc) {
-    return rc == SIMPLER_RUNTIME_ERR_L0_INITIALIZATION || rc == SIMPLER_RUNTIME_ERR_L0_PUBLICATION;
+static inline int is_core_swimlane_capture_error(int rc) {
+    return rc == SIMPLER_RUNTIME_ERR_CORE_SWIMLANE_INITIALIZATION ||
+           rc == SIMPLER_RUNTIME_ERR_CORE_SWIMLANE_PUBLICATION;
 }
 
 /** Return values from simpler_poll_run(). */

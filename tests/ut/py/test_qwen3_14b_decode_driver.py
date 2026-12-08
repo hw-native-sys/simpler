@@ -60,7 +60,7 @@ class _FakeCallConfig:
     def __init__(self):
         self.runtime_env = SimpleNamespace(ring_task_window=-1, ring_heap=-1, ring_dep_pool=-1)
         self.enable_chip_swimlane = 0
-        self.enable_l0_swimlane = False
+        self.enable_core_swimlane = False
         self.enable_dump_args = 0
         self.enable_pmu = 0
         self.enable_dep_gen = False
@@ -209,8 +209,8 @@ def test_standalone_driver_keeps_one_device_fixture_across_rounds(monkeypatch, p
 @pytest.mark.parametrize("runtime", ["host_build_graph", "tensormap_and_ringbuffer"])
 def test_a2a3_qwen_refuses_l0_before_building(runtime: str) -> None:
     driver = _load_driver(f"examples/a2a3/{runtime}/qwen3_14b_decode/main.py")
-    with pytest.raises(ValueError, match="--enable-l0-swimlane.*A5"):
-        driver.main(["-p", "a2a3", "--enable-l0-swimlane", "--l0-ring-size-mib", "64"])
+    with pytest.raises(ValueError, match="--enable-core-swimlane.*A5"):
+        driver.main(["-p", "a2a3", "--enable-core-swimlane", "--core-swimlane-ring-size-mib", "64"])
 
 
 @pytest.mark.parametrize(
@@ -271,8 +271,8 @@ def test_correctness_reuses_one_materialized_fixture(monkeypatch, relative_path:
             platform,
             enable_chip_swimlane=3,
             enable_swimlane_overhead=True,
-            enable_l0_swimlane=capture_l0,
-            **({"l0_ring_size_mib": 128} if capture_l0 else {}),
+            enable_core_swimlane=capture_l0,
+            **({"core_swimlane_ring_size_mib": 128} if capture_l0 else {}),
         )
         == 0
     )
@@ -283,9 +283,9 @@ def test_correctness_reuses_one_materialized_fixture(monkeypatch, relative_path:
     assert len(compared) == 1 and compared[0][0] is worker and compared[0][2] is fixture
     assert [name for _, name in worker.uploads] == [name for name in names if name != "out"]
     assert worker.runs[0][2].enable_chip_swimlane == 3
-    assert worker.runs[0][2].enable_l0_swimlane is capture_l0
+    assert worker.runs[0][2].enable_core_swimlane is capture_l0
     if capture_l0:
-        assert worker.runs[0][2].l0_ring_size_mib == 128
+        assert worker.runs[0][2].core_swimlane_ring_size_mib == 128
     assert worker.runs[0][2].output_prefix == "diagnostic-output"
     assert worker.events.index("autoload") > max(i for i, event in enumerate(worker.events) if event == "copy_to")
     assert worker.events.index("autoload") < worker.events.index("run")

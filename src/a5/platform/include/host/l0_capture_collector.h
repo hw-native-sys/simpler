@@ -15,7 +15,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
-#include <fstream>
+#include <iosfwd>
 #include <functional>
 #include <cstdlib>
 #include <memory>
@@ -135,11 +135,10 @@ public:
 
 private:
     int reset_shm();
-    int open_output();
     bool terminal_observed(const L0BufferState &state) const;
     int collect_retired_buffers(const std::atomic<bool> *abandon);
-    int copy_terminal_ranges(const std::atomic<bool> *abandon);
-    bool finish_output(bool copy_ok);
+    int copy_terminal_ranges(std::ostream &output, const std::atomic<bool> *abandon);
+    bool write_capture_metadata(std::ostream &output, bool copy_ok) const;
     // Caller holds capture_mutex_; release follows producer completion or abandonment.
     int release_capture(bool abandon_device_resources);
     void end_epoch();
@@ -150,7 +149,6 @@ private:
     uint64_t aic_frequency_hz_{0};
     uint64_t aiv_frequency_hz_{0};
     struct CoreOutput {
-        std::ofstream raw;
         uint64_t bytes{0};
         bool complete{false};
     };
