@@ -1,0 +1,25 @@
+# Deployment HTML: physical-Core overview
+
+## Reference and evidence
+
+Use kernel-lib's deployment visualization concepts: `cores`, `owners`, `application_regions`, and `tasks`; display logical-to-physical mapping, local buffers, task order and explicit communication. Inspect the assigned checkout's existing HTML/renderer first. Some revisions expose only the abstract `deploykit/tests/visualization.py` interface: disclose that and implement the presentation from real deployment evidence rather than claiming to reuse an unavailable renderer.
+
+Build the data from the **current native orchestration plus actual Host registration, allocations and bindings**. C++ alone may leave physical Core start, logical shard and stage as dynamic arguments. Resolve these from the actual invocation; retain concise source hashes and parsed fields. Cross-check every active `(instance, device_id, local_core, pe, stage)` against real calendars/records. Never infer tensor partitions from kernel names or raw ABI bytes. Mark unobserved fields unknown; distinguish a declared mapping from an executed one.
+
+## Required visual view
+
+- On this target show **four reticle panels, each with all 30 Core tiles**, including idle Cores. Read and validate the actual topology; never silently draw defaults of 40 Cores. The grid is an ordering by Core ID, not a measured physical floorplan.
+- Label `reticle / device_id`, child `worker_id`, local Core and logical rank/head/output owner separately. If showing a flattened physical ID, define it explicitly; do not confuse `device*30+core` with an interleaved logical rank.
+- Color by task role and show text labels/legend. A Core may execute several sequential stages: preserve all assignments instead of overwriting earlier stages. Show used/idle Core and used PE counts, not “120 active” merely because the topology has 120 Cores.
+- Clicking a Core shows its registered in-core entry/child, stage order, tensor shapes/dtypes and logical ranges, PE partitioning, private SRAM versus shared GM, and communication source/destination/ordering. The page must retain entry/child mapping even if shown in the accompanying provenance table. Show actual addresses/footprints only when collected; a known scratch size is not total SRAM usage. Idle means no task, not proven zero allocation.
+- Provide case/instance selection when applicable, stage highlighting, logical/physical search and a selected-Core detail panel. Keep nonmatching Cores visible but muted so holes remain understandable. Support native button/keyboard selection, visible focus and labels; avoid color-only information.
+- Show producer → publication → readiness → DMA/wait → consumption → completion/ack → reuse dependencies alongside the map. For group migration, show ordered system group IDs/members, local BlockGroup membership, and barriers within their original entry; preserve the collective and distinguish any transport change. Static placement is distinct from timing, bandwidth or utilization; use the linked replay and Perfetto entries for actual observations.
+- Keep independent simulator instances separate, even when they reuse device IDs. Different operators belong in separate operator directories and separate deployment entries. A selector inside one operator can select its cases or instances; it must not mix another operator into the report.
+
+Historical examples: the earlier WO final-owner-only baseline used `device=r%4, core=r//4`, with Core 0–15 computing and Core 0–19 reducing; that algorithm does **not** satisfy the subsequent group-preserving migration requirement. Its map must not be reused as the new implementation's evidence. The earlier window baseline mapped Q heads 0–63 to physical IDs 0–63 and KV ranks 0–39 to IDs 80–119. These are examples, **not universal migration formulas**. Derive each new operator's mapping from its own input and native implementation, including all original result replicas. Exclude deliberately misplaced negative cases from the successful baseline view, or label them as a separate failed deployment.
+
+## Packaging and acceptance
+
+Embed the normalized deployment data and controller in that operator’s `deployment.html`, or put required runtime data/JS/CSS in adjacent `assets/`. Keep the four-entry report contract; no new report version, source listing, generator script or development dependency in the export. Keep the generation tool in the source/work directory if retained. The Chinese README explains the grid, selection controls and meaning of idle/stage colors.
+
+Verify exactly 120 unique `(device,core)` entries per instance, 30 per reticle; valid PE bounds; expected stage and tensor-owner assignments; and used/idle counts against observed records. Exercise case/instance switching when present, stage/search highlighting, a used and an idle Core, selected details and keyboard navigation using the **actual packaged JavaScript**. Validate local links and independence from the source checkout. Distinguish DOM/controller tests from graphical browser or pixel checks. Record concise results in `run.html` and the Chinese README without exporting debug logs.

@@ -1,0 +1,87 @@
+{
+  "X": {
+    "offset": 0,
+    "bytes": 4096
+  },
+  "PreMix": {
+    "offset": 4096,
+    "bytes": 128
+  },
+  "Fn": {
+    "offset": 4224,
+    "bytes": 24576
+  },
+  "Gamma": {
+    "offset": 28800,
+    "bytes": 128
+  },
+  "Scales": {
+    "offset": 28928,
+    "bytes": 12
+  },
+  "Bias": {
+    "offset": 29056,
+    "bytes": 96
+  },
+  "Wqa": {
+    "offset": 29184,
+    "bytes": 81920
+  },
+  "Wscale": {
+    "offset": 111104,
+    "bytes": 2560
+  },
+  "Y": {
+    "offset": 113664,
+    "bytes": 1024
+  },
+  "Norm": {
+    "offset": 114688,
+    "bytes": 1024
+  },
+  "Q": {
+    "offset": 115712,
+    "bytes": 512
+  },
+  "Qscale": {
+    "offset": 116224,
+    "bytes": 16
+  },
+  "Qa": {
+    "offset": 116352,
+    "bytes": 20480
+  },
+  "Coefficients": {
+    "offset": 136832,
+    "bytes": 768
+  },
+  "Statistics": {
+    "offset": 137600,
+    "bytes": 1024
+  },
+  "Packed": {
+    "offset": 138624,
+    "bytes": 40960
+  },
+  "CubeA": {
+    "offset": 179584,
+    "bytes": 17408
+  },
+  "CubeAs": {
+    "offset": 196992,
+    "bytes": 544
+  },
+  "CubeOut": {
+    "offset": 197632,
+    "bytes": 6144
+  },
+  "Scratch": {
+    "offset": 203776,
+    "bytes": 512
+  },
+  "DmaStage": {
+    "offset": 204288,
+    "bytes": 40960
+  },
+  "ArenaBytes": 245760
+}

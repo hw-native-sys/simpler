@@ -1,0 +1,63 @@
+{
+  "Residual": {
+    "offset": 0,
+    "bytes": 4096
+  },
+  "Attention": {
+    "offset": 8192,
+    "bytes": 1024
+  },
+  "Previous": {
+    "offset": 9216,
+    "bytes": 768
+  },
+  "Fn": {
+    "offset": 9984,
+    "bytes": 32768
+  },
+  "Gamma": {
+    "offset": 42752,
+    "bytes": 128
+  },
+  "Scales": {
+    "offset": 42880,
+    "bytes": 12
+  },
+  "Bias": {
+    "offset": 43008,
+    "bytes": 96
+  },
+  "PostZ": {
+    "offset": 43136,
+    "bytes": 4096
+  },
+  "Norm": {
+    "offset": 47232,
+    "bytes": 1024
+  },
+  "Statistics": {
+    "offset": 48256,
+    "bytes": 1024
+  },
+  "Coefficients": {
+    "offset": 49280,
+    "bytes": 768
+  },
+  "CubeInput": {
+    "offset": 50048,
+    "bytes": 8192
+  },
+  "CubeOutput": {
+    "offset": 58240,
+    "bytes": 4096
+  },
+  "Scratch": {
+    "offset": 62336,
+    "bytes": 512
+  },
+  "DmaStage": {
+    "offset": 62848,
+    "bytes": 40960
+  },
+  "ArenaBytes": 103808
+}

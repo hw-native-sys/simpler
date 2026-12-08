@@ -1,0 +1,83 @@
+{
+  "InputQ": {
+    "offset": 0,
+    "bytes": 81920
+  },
+  "InputS": {
+    "offset": 81920,
+    "bytes": 2560
+  },
+  "InputCount": {
+    "offset": 84480,
+    "bytes": 8
+  },
+  "GateW": {
+    "offset": 84608,
+    "bytes": 327680
+  },
+  "GateS": {
+    "offset": 412288,
+    "bytes": 15360
+  },
+  "UpW": {
+    "offset": 427648,
+    "bytes": 327680
+  },
+  "UpS": {
+    "offset": 755328,
+    "bytes": 15360
+  },
+  "HQ": {
+    "offset": 770688,
+    "bytes": 1536
+  },
+  "HS": {
+    "offset": 772224,
+    "bytes": 48
+  },
+  "FullQ": {
+    "offset": 772352,
+    "bytes": 147456
+  },
+  "FullS": {
+    "offset": 919808,
+    "bytes": 4608
+  },
+  "DownW": {
+    "offset": 924416,
+    "bytes": 1179648
+  },
+  "DownS": {
+    "offset": 2104064,
+    "bytes": 36864
+  },
+  "Local": {
+    "offset": 2140928,
+    "bytes": 16384
+  },
+  "Output": {
+    "offset": 2157312,
+    "bytes": 655360
+  },
+  "Panel": {
+    "offset": 2812672,
+    "bytes": 16384
+  },
+  "GateProjection": {
+    "offset": 2829056,
+    "bytes": 4096
+  },
+  "UpProjection": {
+    "offset": 2833152,
+    "bytes": 4096
+  },
+  "Scratch": {
+    "offset": 2837248,
+    "bytes": 512
+  },
+  "Phases": {
+    "offset": 2837760,
+    "bytes": 32
+  },
+  "ArenaBytes": 2837888
+}

@@ -1,0 +1,74 @@
+# DSv4.1 native WSE system tests
+
+This directory contains the native LINX implementations migrated from
+`wse-kernel-lib` revision `d5ea5eec30e377f84c153164c7e4df2ad2767a6d`.
+The original kernels, deployments and independent NumPy references define the
+arithmetic, entry boundaries, ordered collectives and full-replica contracts.
+
+## Source layout
+
+- `operators/<name>/kernels/incore/`: computation and PE synchronization.
+- `operators/<name>/kernels/orchestration/`: Core placement and system groups.
+- `operators/<name>/program.py`: reusable native compilation and Host bindings.
+- `operators/<name>/test_<name>.py`: original-size cases and reuse checks.
+- `layers/l25_c1_reuse/`: a single-Worker composition of the same operators,
+  native device bridges and complete terminal/replica checks.
+- `reference/`: independent original NumPy arithmetic and deterministic inputs;
+  deployment framework dependencies have been removed.
+- `common/`: scoped external workspace paths and physical group mapping.
+
+The ten components are `hc_qa`, `qa_norm`, `window_qkv`, `window_cache`,
+`c1_reuse_fa`, `wo_input`, `wo_projection`, `hc_ffn`, `gate` and `ffn`.
+Static layout/placement contracts remain with their kernels. The layer shares
+these components and adds its fused front entries and device bridge.
+
+## Model and physical placement
+
+Tests explicitly build `tests/st/wse/configs/l25_c1_reuse_30core.json` in an
+external directory: four reticles, thirty Cores per reticle, four PEs per Core.
+The canonical thirty-six-Core model and its libraries remain unchanged.
+Choose one aligned contiguous quartet, such as `--device 0-3` or `--device 4-7`.
+These devices share one home GM domain. Python child indices remain 0 through 3;
+Host orchestration rebases logical reticles and ordered group members onto the
+actual physical devices. Mixed-domain quartets are rejected.
+
+C1 attention submits all four reticles together. Its eight system groups merge
+compatible PE members; no Host completion boundary serializes reticle pairs.
+The complete layer retains thirty-three native stages, all 110 original terminal
+fields and required internal replicas. Device bridges publish producer data to
+shared home GM, synchronize, DMA into consumer-local SRAM and acknowledge reuse.
+
+## Run tests
+
+Install the checkout into its local `.venv` as described in the repository guide.
+Rebuild bindings after a Git revision changes, then keep HEAD fixed while testing.
+Use external directories for every generated file:
+
+```bash
+mkdir -p /tmp/dsv41-work
+export TMPDIR=/tmp/dsv41-work
+export PYTHONDONTWRITEBYTECODE=1
+export OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1 PTO_CPU_NUM_THREADS=1
+export DSV41_FIXTURES=/tmp/dsv41-inputs
+.venv/bin/python -m pytest tests/st/wse/host_build_graph/dsv41/operators \
+  --platform wsesim --device 0-3 --max-parallel 1 \
+  -o cache_dir=/tmp/dsv41-pytest-cache
+```
+
+For the layer, also set `DSV41_RUN_ROOT` to an external directory containing the
+real verified `layers/l20_c1_full/run/` and `layers/l24_c1_reindex/run/` producers,
+including their execution/verification records and exact-byte references.
+Missing predecessors skip the layer test; invalid provenance fails it.
+
+```bash
+.venv/bin/python -m pytest tests/st/wse/host_build_graph/dsv41/layers \
+  --platform wsesim --device 0-3 --max-parallel 1 \
+  -o cache_dir=/tmp/dsv41-pytest-cache
+```
+
+The pytest work directory holds isolated runtime builds, kernel builds, generated
+inputs, expected/actual arrays, stage records and results. Test collection has no
+build or fixture-generation side effects. Nothing is written into this source
+tree. Reports and optional captures are generated externally by the validation
+workflow, not stored or rendered by these tests. Native wsesim measurements are
+functional simulation observations, not hardware cycle or bandwidth predictions.

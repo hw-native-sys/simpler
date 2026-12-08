@@ -1,0 +1,83 @@
+{
+  "X": {
+    "offset": 0,
+    "bytes": 1024
+  },
+  "Weight": {
+    "offset": 1024,
+    "bytes": 49152
+  },
+  "Bias": {
+    "offset": 50176,
+    "bytes": 1536
+  },
+  "Scores": {
+    "offset": 51712,
+    "bytes": 12288
+  },
+  "Selection": {
+    "offset": 64000,
+    "bytes": 48
+  },
+  "Scratch": {
+    "offset": 64128,
+    "bytes": 128
+  },
+  "Meta": {
+    "offset": 64256,
+    "bytes": 16
+  },
+  "Requests": {
+    "offset": 64384,
+    "bytes": 128
+  },
+  "ExternalQ": {
+    "offset": 64512,
+    "bytes": 81920
+  },
+  "ExternalS": {
+    "offset": 146432,
+    "bytes": 2560
+  },
+  "FullX": {
+    "offset": 148992,
+    "bytes": 81920
+  },
+  "Table": {
+    "offset": 230912,
+    "bytes": 384
+  },
+  "Count": {
+    "offset": 231296,
+    "bytes": 8
+  },
+  "Map": {
+    "offset": 231424,
+    "bytes": 128
+  },
+  "Pair": {
+    "offset": 231552,
+    "bytes": 128
+  },
+  "RoutedQ": {
+    "offset": 231680,
+    "bytes": 81920
+  },
+  "RoutedS": {
+    "offset": 313600,
+    "bytes": 2560
+  },
+  "InputQ": {
+    "offset": 316160,
+    "bytes": 81920
+  },
+  "InputS": {
+    "offset": 398080,
+    "bytes": 2560
+  },
+  "DmaStage": {
+    "offset": 400640,
+    "bytes": 40960
+  },
+  "ArenaBytes": 441600
+}
