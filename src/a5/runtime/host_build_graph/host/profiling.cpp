@@ -72,6 +72,22 @@ const char *task_event_name(PercounterTaskEventKind kind) {
         return "defer_signal_ready";
     case PercounterTaskEventKind::KernelEnd:
         return "kernel_end";
+    case PercounterTaskEventKind::HandoffLoadBinding:
+        return "handoff_load_binding";
+    case PercounterTaskEventKind::HandoffWaitBarrier:
+        return "handoff_wait_barrier";
+    case PercounterTaskEventKind::HandoffPrefetchBinding:
+        return "handoff_prefetch_binding";
+    case PercounterTaskEventKind::HandoffSignalBarrier:
+        return "handoff_signal_barrier";
+    case PercounterTaskEventKind::HandoffRelayBarrier:
+        return "handoff_relay_barrier";
+    case PercounterTaskEventKind::HandoffMixArrival:
+        return "handoff_mix_arrival";
+    case PercounterTaskEventKind::HandoffSpillRow:
+        return "handoff_spill_row";
+    case PercounterTaskEventKind::SkippedRowWait:
+        break;  // Folded into its skipped row on export.
     case PercounterTaskEventKind::RangeEnterBegin:
         return "range_enter_begin";
     case PercounterTaskEventKind::GraphReadyObserved:
@@ -80,6 +96,54 @@ const char *task_event_name(PercounterTaskEventKind kind) {
         return "range_entered";
     }
     throw std::runtime_error("invalid percounter task event kind");
+}
+
+void append_wait_observation(std::ostringstream &output, const PercounterWaitObservation &wait, uint64_t before) {
+    const auto source = static_cast<PercounterWaitSource>(wait.detail & WAIT_SOURCE_MASK);
+    const char *name;
+    switch (source) {
+    case PercounterWaitSource::NoDependency:
+        name = "no_dependency";
+        break;
+    case PercounterWaitSource::InitialReady:
+        name = "initial_ready";
+        break;
+    case PercounterWaitSource::PeriodicCounter:
+        name = "periodic_counter";
+        break;
+    case PercounterWaitSource::DirectCounter:
+        name = "direct_cnt_notify";
+        break;
+    case PercounterWaitSource::MixRelease:
+        name = "ssbuf_mix_release";
+        break;
+    case PercounterWaitSource::GmWatermark:
+        name = "gm_watermark";
+        break;
+    case PercounterWaitSource::WaitCalendarBarrier:
+        output << ",\"wait_function\":\"percounter_wait_calendar_barrier\"";
+        name = "hardware_barrier";
+        break;
+    case PercounterWaitSource::AdvanceCalendarBarrier:
+        output << ",\"wait_function\":\"percounter_advance_calendar_barrier\"";
+        name = "hardware_barrier";
+        break;
+    case PercounterWaitSource::HardwareBarrier:
+        name = "hardware_barrier";
+        break;
+    case PercounterWaitSource::DeferredCompletion:
+        name = "deferred_completion";
+        break;
+    default:
+        throw std::runtime_error("invalid L2 wait source");
+    }
+    output << ",\"wait_source\":\"" << name << '\"';
+    if (source == PercounterWaitSource::NoDependency) return;
+    if (wait.begin == 0 || wait.ready < wait.begin || before < wait.ready)
+        throw std::runtime_error("invalid L2 wait timestamps");
+    output << ",\"wait_start_cycles\":" << wait.begin << ",\"inputs_ready_cycles\":" << wait.ready;
+    const auto rounds = wait.detail >> WAIT_ROUNDS_SHIFT;
+    if (rounds != 0) output << ",\"wait_check_rounds\":" << rounds;
 }
 
 bool export_profile(const ProfileOwner &owner) {
@@ -100,7 +164,8 @@ bool export_profile(const ProfileOwner &owner) {
     std::unordered_map<uint64_t, std::pair<uint64_t, size_t>> deferred_entries;
     std::vector<std::pair<size_t, PercounterTaskEvent>> deferred_updates;
     kernels << "[";
-    tasks << "{\"producer\":\"aicore\",\"records\":[";
+    tasks << "{\"producer\":\"aicore\",\"finish_boundary\":\"" << (capture_scalar ? "output_fence" : "kernel_return")
+          << "\",\"records\":[";
     streams << "{\"streams\":[";
     bool first_task = true, first_stream = true;
     const auto epoch = owner.api->run_epoch();
@@ -116,7 +181,9 @@ bool export_profile(const ProfileOwner &owner) {
         return TaskId::make_sub_task(invocation->shell_task_id, id - invocation->body_base);
     };
     const auto emit_task_event = [&](size_t worker, const PercounterTaskEvent &event,
-                                     const PercounterTaskTiming *timing = nullptr, size_t source_worker = SIZE_MAX) {
+                                     const PercounterTaskTiming *timing = nullptr,
+                                     const PercounterL2TaskTiming *l2 = nullptr, size_t source_worker = SIZE_MAX,
+                                     const PercounterWaitObservation *skipped_wait = nullptr) {
         const auto &header = headers[worker];
         const uint64_t id = percounter_order_task_id(event.entry);
         const auto block = percounter_order_block_idx(event.entry);
@@ -132,8 +199,30 @@ bool export_profile(const ProfileOwner &owner) {
                     << ",\"cluster_index\":" << header.cluster_index << ",\"cluster_lane\":" << header.cluster_lane;
         if (timing != nullptr) {
             task_events << ",\"dispatch_cycles\":" << timing->dispatch << ",\"kernel_start_cycles\":" << timing->start
-                        << ",\"finish_cycles\":" << timing->finish;
+                        << ",\"finish_cycles\":" << timing->scheduler_finish(layout.profiling_level);
         }
+        if (l2 != nullptr) {
+            // A late hardware acquire completes in the executor after dispatch.
+            const auto source = static_cast<PercounterWaitSource>(l2->wait.detail & WAIT_SOURCE_MASK);
+            const bool barrier = source == PercounterWaitSource::HardwareBarrier ||
+                                 source == PercounterWaitSource::WaitCalendarBarrier ||
+                                 source == PercounterWaitSource::AdvanceCalendarBarrier;
+            if (l2->l2_row_begin == 0 || l2->l2_row_begin > timing->dispatch)
+                throw std::runtime_error("invalid L2 calendar row start");
+            task_events << ",\"range_index\":" << timing->l2_range_index
+                        << ",\"row_begin_cycles\":" << l2->l2_row_begin;
+            if ((l2->completion_event & 2U) != 0)
+                task_events << ",\"kernel_completion_cycles\":" << (l2->completion_event >> 2);
+            append_wait_observation(task_events, l2->wait, barrier ? timing->start : timing->dispatch);
+        }
+        if (skipped_wait != nullptr) append_wait_observation(task_events, *skipped_wait, event.cycles);
+        if (event.kind >= PercounterTaskEventKind::HandoffLoadBinding &&
+            event.kind <= PercounterTaskEventKind::HandoffMixArrival) {
+            if (event.detail < event.cycles) throw std::runtime_error("invalid calendar handoff function interval");
+            task_events << ",\"end_cycles\":" << event.detail;
+        }
+        if (event.kind == PercounterTaskEventKind::HandoffMixArrival)
+            task_events << ",\"peer_lane_mask\":" << event.wait_detail;
         if (event.kind == PercounterTaskEventKind::CompletionIssue) task_events << ",\"contribution\":" << event.detail;
         if (event.kind == PercounterTaskEventKind::DeferRegistered || source_worker != SIZE_MAX)
             task_events << ",\"deferred_group\":" << event.detail;
@@ -151,9 +240,10 @@ bool export_profile(const ProfileOwner &owner) {
             header.task_committed > layout.task_record_capacity || header.task_dropped != 0)
             throw std::runtime_error("invalid or truncated percounter task timing");
         uint32_t registration = 0;
-        for (const auto &task : read_records<PercounterTaskTiming>(owner, task_offset, header.task_committed)) {
+        const auto emit_task = [&](const PercounterTaskTiming &task, const PercounterL2TaskTiming *l2) {
             ++registration;
-            if (task.dispatch == 0 || task.start < task.dispatch || task.finish < task.start)
+            const uint64_t finish = task.scheduler_finish(layout.profiling_level);
+            if (task.dispatch == 0 || task.start < task.dispatch || finish < task.start)
                 throw std::runtime_error("invalid percounter task interval");
             if (!first_task) {
                 tasks << ',';
@@ -163,13 +253,26 @@ bool export_profile(const ProfileOwner &owner) {
             kernels << '[' << worker << ',' << TaskId::to_uint64(task.task_token) << ',' << registration << ','
                     << task.start << ',' << task.kernel_end << ",0," << epoch << ','
                     << percounter_order_block_idx(task.entry) << ',' << percounter_order_block_num(task.entry) << ']';
-            tasks << '[' << worker << ',' << registration << ',' << task.dispatch << ',' << task.finish << ',' << epoch
+            tasks << '[' << worker << ',' << registration << ',' << task.dispatch << ',' << finish << ',' << epoch
                   << ']';
-            if (task.kernel_end < task.start || task.kernel_end > task.finish)
+            if (task.kernel_end < task.start || task.kernel_end > finish)
                 throw std::runtime_error("invalid percounter kernel return timestamp");
             emit_task_event(
-                worker, {task.kernel_end, task.entry, task.start, PercounterTaskEventKind::KernelEnd}, &task
+                worker, {task.kernel_end, task.entry, task.start, PercounterTaskEventKind::KernelEnd}, &task, l2
             );
+            if (l2 != nullptr && l2->completion_event != 0) {
+                emit_task_event(
+                    worker, {l2->completion_event >> 2, task.entry, l2->completion_event & 1U,
+                             PercounterTaskEventKind::CompletionIssue, 0}
+                );
+            }
+        };
+        if (capture_scalar) {
+            for (const auto &task : read_records<PercounterTaskTiming>(owner, task_offset, header.task_committed))
+                emit_task(task, nullptr);
+        } else {
+            for (const auto &row : read_records<PercounterL2TaskTiming>(owner, task_offset, header.task_committed))
+                emit_task(row.timing, &row);
         }
         const auto event_offset =
             layout.event_records_offset + worker * layout.event_record_capacity * sizeof(PercounterTaskEvent);
@@ -177,9 +280,21 @@ bool export_profile(const ProfileOwner &owner) {
             header.event_committed > header.event_capacity)
             throw std::runtime_error("invalid percounter task event header");
         dropped_events += header.event_dropped;
+        PercounterWaitObservation skipped_wait{};
+        uint64_t skipped_entry = 0;
         const auto events = read_records<PercounterTaskEvent>(owner, event_offset, header.event_committed);
         for (auto position = events.cbegin(); position != events.cend(); ++position) {
             const auto &event = *position;
+            if (event.kind == PercounterTaskEventKind::SkippedRowWait) {
+                if (capture_scalar || skipped_wait.detail != 0) throw std::runtime_error("unexpected L2 skipped wait");
+                skipped_wait = {event.cycles, event.detail, event.wait_detail};
+                skipped_entry = event.entry;
+                continue;
+            }
+            if (skipped_wait.detail != 0 &&
+                (event.kind != PercounterTaskEventKind::CompletionIssue || event.entry != skipped_entry))
+                throw std::runtime_error("L2 skipped wait has no matching issue");
+
             if (event.kind == PercounterTaskEventKind::RangeEnterBegin ||
                 event.kind == PercounterTaskEventKind::GraphReadyObserved ||
                 event.kind == PercounterTaskEventKind::RangeEntered) {
@@ -206,7 +321,11 @@ bool export_profile(const ProfileOwner &owner) {
             if (event.kind == PercounterTaskEventKind::DeferRegistered &&
                 !deferred_entries.emplace(event.detail, std::pair{event.entry, worker}).second)
                 throw std::runtime_error("duplicate percounter deferred group");
-            emit_task_event(worker, event);
+            emit_task_event(
+                worker, event, nullptr, nullptr, SIZE_MAX,
+                !capture_scalar && event.kind == PercounterTaskEventKind::CompletionIssue ? &skipped_wait : nullptr
+            );
+            skipped_wait.detail = 0;
             if (event.kind == PercounterTaskEventKind::RowBegin && event.detail != 0) {
                 if (event.detail < event.cycles) throw std::runtime_error("invalid percounter ready timestamp");
                 // Rows without an explicit input event carry readiness in RowBegin.
@@ -219,6 +338,8 @@ bool export_profile(const ProfileOwner &owner) {
                 emit_task_event(worker, {event.detail, event.entry, 0, PercounterTaskEventKind::Ready});
             }
         }
+        if (skipped_wait.detail != 0 && header.event_dropped == 0)
+            throw std::runtime_error("incomplete L2 skipped wait");
         if (!capture_scalar) continue;
         if (header.scalar_records_offset != scalar_offset ||
             header.scalar_storage_words > PERCOUNTER_SCALAR_WORD_CAPACITY)
@@ -232,7 +353,7 @@ bool export_profile(const ProfileOwner &owner) {
             if (!percounter_decode_scalar_storage(
                     slots.data(), slots.size(), cursor, header.scalar_window_start, record
                 ) ||
-                (record.kind & 0xffffU) > static_cast<uint32_t>(ProfilePhase::SocSramOrIssue) ||
+                (record.kind & 0xffffU) > static_cast<uint32_t>(ProfilePhase::WaitWaveDefer) ||
                 record.start_time == 0 || record.end_time < record.start_time)
                 throw std::runtime_error("invalid percounter scalar interval");
             records.push_back(record);
@@ -306,7 +427,7 @@ bool export_profile(const ProfileOwner &owner) {
             continue;
         }
         event.entry = match->second.first;
-        emit_task_event(worker, event, nullptr, match->second.second);
+        emit_task_event(worker, event, nullptr, nullptr, match->second.second);
     }
     if (unmatched_updates != 0 && dropped_events == 0)
         throw std::runtime_error("percounter deferred completion has no producer task");

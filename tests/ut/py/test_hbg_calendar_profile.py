@@ -14,7 +14,9 @@ import pytest
 from _capture_builder import Capture
 
 from simpler_setup.tools._runtime_dispatch import CALENDAR_MODEL, HBG_RUNTIME
+from simpler_setup.tools.hbg.calendar import scheduler_view
 from simpler_setup.tools.hbg.calendar.scheduler_view import calendar_subtask_slot
+from simpler_setup.tools.l2_pftrace import _handoff_packet_order, encode_l2_trace
 from simpler_setup.tools.swimlane_converter import generate_chrome_trace_json, read_perf_data
 
 
@@ -25,7 +27,7 @@ def test_nested_kernel_in_step_exports_without_double_counting(tmp_path, level, 
     phases = [
         ("scalar_window", 10, 100, 0),
         ("scalar_percounter_step", 20, 80, 1),
-        ("scalar_percounter_run_task", 30, 70, 2),
+        ("scalar_percounter_calendar_execute_range", 30, 70, 2),
     ]
     if memory_event:
         phases.append((f"scalar_{memory_event}", 32, 35, 3))
@@ -40,7 +42,7 @@ def test_nested_kernel_in_step_exports_without_double_counting(tmp_path, level, 
     profile = data["scalar_profiles"][0]
     assert profile["complete"]
     assert profile["kernel_cycles"] == 20
-    assert profile["exclusive_cycles"]["scalar_percounter_run_task"] == (17 if memory_event else 20)
+    assert profile["exclusive_cycles"]["scalar_percounter_calendar_execute_range"] == (17 if memory_event else 20)
     assert profile["exclusive_cycles"]["scalar_percounter_step"] == 20
     assert sum(profile["exclusive_cycles"].values()) == 90
     trace = tmp_path / "trace.json"
@@ -62,7 +64,7 @@ def test_nested_kernel_in_step_exports_without_double_counting(tmp_path, level, 
         "per_call" if level == 4 else "disabled"
     )
     names = {e["name"] for e in output["traceEvents"] if e["ph"] == "X" and e["pid"] == 2}
-    assert {"step", "run_task"} <= names
+    assert {"step", "percounter_calendar_execute_range"} <= names
     if memory_event:
         assert memory_event in names
     assert not any(name.startswith("scheduler_") for name in names)
@@ -168,7 +170,7 @@ def test_calendar_scheduler_tracks_preserve_role_and_defer_actor(tmp_path, level
     assert len(workers) == 2
     assert all(e["args"]["block_idx"] == 0 and e["args"]["block_num"] == 1 for e in workers)
     assert workers[0]["dur"] == pytest.approx(15e6 / raw["metadata"]["clock_freq_hz"])
-    assert sum(e["ph"] == "X" and "Output fence" in e["name"] for e in scheduler) == 2
+    assert sum(e["ph"] == "X" and "Output fence" in e["name"] for e in scheduler) == (0 if level == 2 else 2)
     assert all("Kernel execution" not in e["name"] for e in scheduler)
     ready = [e for e in scheduler if e["ph"] == "i" and e["args"]["kind"] == "ready"]
     assert len({e["tid"] for e in ready}) == 2
@@ -202,3 +204,284 @@ def test_same_runtime_calendar_tag_controls_current_aicore_wire(tmp_path):
     source.write_text(json.dumps(raw))
     with pytest.raises(ValueError, match="7 columns"):
         read_perf_data(source)
+
+
+def test_handoff_boundaries_open_parent_first_and_close_child_first():
+    parent = dict(cat="calendar_handoff", ph="X", dur=2)
+    child = dict(cat="calendar_handoff_function", ph="X", dur=2)
+    packets = [(12, "e", parent), (10, "b", child), (12, "e", child), (10, "b", parent)]
+    assert sorted(packets, key=_handoff_packet_order) == [
+        (10, "b", parent),
+        (10, "b", child),
+        (12, "e", child),
+        (12, "e", parent),
+    ]
+
+
+def test_native_handoff_encloses_measured_call_with_identical_boundaries():
+    proto = pytest.importorskip("perfetto.protos.perfetto.trace.perfetto_trace_pb2")
+
+    lane = dict(pid=3, tid=1)
+    span = dict(lane, ph="X", ts=10, dur=2)
+    trace = proto.Trace.FromString(
+        encode_l2_trace(
+            [
+                dict(pid=3, ph="M", name="process_name", args={"name": "Scheduler View"}),
+                dict(lane, ph="M", name="thread_name", args={"name": "C00"}),
+                dict(span, name="wait", cat="calendar_handoff_function"),
+                dict(span, name="t1 → t3", cat="calendar_handoff"),
+            ]
+        )
+    )
+    packets = [p for p in trace.packet if p.HasField("track_event")]
+    assert [(p.timestamp, p.track_event.name) for p in packets] == [
+        (10000, "t1 → t3"),
+        (10000, "wait"),
+        (12000, ""),
+        (12000, ""),
+    ]
+
+
+def test_l2_handoffs_partition_worker_gap_and_use_only_same_epoch_evidence():
+    def kernel(task, worker, dispatch, start, end, finish, epoch=1):
+        return dict(
+            kind="kernel_end",
+            run_epoch=epoch,
+            task_id=task,
+            worker_id=worker,
+            block_index=0,
+            block_count=1,
+            cluster_index=0,
+            cluster_lane=worker,
+            dispatch_us=dispatch,
+            kernel_start_us=start,
+            time_us=end,
+            finish_us=finish,
+        )
+
+    records = [
+        kernel(7, 0, 1, 2, 5, 7),
+        kernel(9, 0, 16, 17, 20, 21),
+        kernel(8, 1, 1, 4, 10, 11),
+        kernel(8, 1, 1, 4, 15, 16, epoch=2),
+    ]
+    credit = dict(records[2], kind="completion_issue", time_us=12, contribution=1)
+    capture = dict(records=[*records, credit], dropped=0, unmatched_deferred_updates=0)
+    fence = dict(pid=3, tid=1, ph="X", ts=5, dur=2, args={"run_epoch": 1, "kind": "output_fence"})
+    # A second recorded interval nested in the first must never introduce another slice.
+    nested = dict(fence, ts=6, dur=0.5)
+    cuts = list(
+        scheduler_view.handoff_events(capture, {1: {8: [9]}}, {8: [-1, 1, -1]}, {8: 1}, [fence, nested], 3, str)
+    )
+    (handoff,) = cuts
+    assert (handoff["name"], handoff["ts"], handoff["dur"]) == ("7 [0] → 9 [0]", 5, 12)
+    details = handoff["args"]
+    assert details["outside_measured_slices_us"] == 10
+    assert (details["predecessor_last_kernel_return_us"], details["last_return_task"]) == (10, 8)
+    assert (details["predecessor_last_done_issue_us"], details["last_done_task"]) == (12, 8)
+    assert (details["from_task"], details["to_task"]) == (7, 9)
+    (crossing,) = scheduler_view.handoff_events(capture, {}, {}, {}, [dict(fence, ts=4)], 3, str)
+    assert crossing["ph"] == "i" and crossing["args"]["outside_measured_slices_us"] == 11
+    assert not list(scheduler_view.handoff_events({**capture, "dropped": 1}, {}, {}, {}, [], 3, str))
+
+
+def test_l2_function_span_crosses_remote_return_without_splitting_or_double_counting():
+    def event(kind, task, worker, time, **extra):
+        return dict(
+            kind=kind,
+            task_id=task,
+            worker_id=worker,
+            cluster_lane=worker,
+            cluster_index=0,
+            run_epoch=1,
+            block_index=0,
+            block_count=1,
+            cycles=time,
+            **extra,
+        )
+
+    samples = [
+        event(
+            "kernel_end",
+            1,
+            0,
+            10,
+            dispatch_cycles=2,
+            kernel_start_cycles=4,
+            finish_cycles=10,
+            row_begin_cycles=1,
+            range_index=9,
+            kernel_completion_cycles=12,
+        ),
+        event("kernel_end", 2, 1, 17, dispatch_cycles=3, kernel_start_cycles=13, finish_cycles=17),
+        event("completion_issue", 2, 1, 19, contribution=1),
+        event("handoff_load_binding", 3, 0, 14, end_cycles=19),
+        event("handoff_wait_barrier", 1, 0, 20, end_cycles=22),
+        event("handoff_spill_row", 1, 0, 22, end_cycles=22),
+        event("handoff_mix_arrival", 3, 0, 25, end_cycles=27, peer_lane_mask=6),
+        event(
+            "kernel_end",
+            3,
+            0,
+            34,
+            dispatch_cycles=28,
+            kernel_start_cycles=30,
+            finish_cycles=34,
+            row_begin_cycles=24,
+            range_index=9,
+        ),
+    ]
+    raw = dict(
+        records=samples,
+        range_records=[],
+        dropped=0,
+        unmatched_deferred_updates=0,
+        folded_task_ids=[],
+        inline_completed_task_ids=[],
+    )
+    for obsolete in ("handoff_prepare_call", "handoff_run_task_return", "handoff_next_binding"):
+        with pytest.raises(ValueError, match="calendar task event kind"):
+            scheduler_view.parse_capture({**raw, "records": [event(obsolete, 1, 0, 10, end_cycles=12)]})
+    legacy_kernel = {**samples[0], "run_task_completion_cycles": 12}
+    del legacy_kernel["kernel_completion_cycles"]
+    with pytest.raises(ValueError, match="unexpected calendar completion field"):
+        scheduler_view.parse_capture({**raw, "records": [legacy_kernel]})
+    cap = scheduler_view.decode_capture(scheduler_view.parse_capture(raw), float)
+    events = list(scheduler_view.trace_events(cap, 3, str))
+    local = list(scheduler_view.handoff_events(cap, {1: {2: [3]}}, {2: [-1, 1, -1]}, {2: 1}, events, 3, str))
+    funcs = [e for e in events if e["cat"] == "calendar_handoff_function"]
+    assert [(e["args"]["function"], e["ts"], e.get("dur"), e["ph"]) for e in funcs] == [
+        ("percounter_load_calendar_binding", 14, 5, "X"),
+        ("percounter_wait_calendar_barrier", 20, 2, "X"),
+        ("percounter_append_l2_row", 22, None, "i"),
+        ("percounter_calendar_enter::wait_local", 25, 2, "X"),
+    ]
+    assert funcs[2]["args"]["operation_class"] == "GM access"
+    assert "Wait for SSBUF arrival from AIV0 + AIV1" in funcs[-1]["name"]
+    setup, handoff = local
+    assert (setup["name"], setup["ts"], setup["dur"]) == ("Prepare 1 [0]", 1, 3)
+    assert setup["ts"] + setup["dur"] == cap["records"][0]["kernel_start_us"]
+    assert setup["args"]["first_row_setup_us"] == 3
+    assert "from_task" not in setup["args"]
+    assert (handoff["name"], handoff["ts"], handoff["dur"]) == ("1 [0] → 3 [0]", 10, 20)
+    assert handoff["args"]["function_inclusive_us"] == {
+        "percounter_load_calendar_binding": 5,
+        "percounter_wait_calendar_barrier": 2,
+        "percounter_calendar_enter::wait_local": 2,
+    }
+    assert handoff["args"]["operation_inclusive_us"] == {"GM access": 5, "Notification wait": 4}
+    assert handoff["args"]["outside_measured_slices_us"] == 11
+    assert handoff["args"]["unbracketed_code_regions_us"] == {
+        "return to completion checkpoint": 2,
+        "advance to next row": 5,
+        "row setup to dispatch": 2,
+        "dispatch to kernel start": 2,
+    }
+    assert "Preload next row binding" in funcs[0]["name"]
+    assert not any(e["cat"] == "calendar_row_metadata" for e in events)
+    # A binding prepared on entry includes a separate read of the row header.
+    on_entry = {**raw, "records": [*samples[:3], event("handoff_load_binding", 3, 0, 26, end_cycles=27), *samples[4:]]}
+    exported = scheduler_view.trace_events(
+        scheduler_view.decode_capture(scheduler_view.parse_capture(on_entry), float), 3, str
+    )
+    (metadata,) = [e for e in exported if e["cat"] == "calendar_row_metadata"]
+    assert (metadata["ts"], metadata["dur"], metadata["args"]["operation_class"]) == (24, 2, "GM access")
+
+    assert handoff["args"]["kernel_completion_us"] == 12 and handoff["args"]["dispatch_us"] == 28
+    assert handoff["args"]["predecessor_last_kernel_return_us"] == 17
+    assert handoff["args"]["predecessor_last_done_issue_us"] == 19
+    with pytest.raises(ValueError, match="handoff function interval"):
+        scheduler_view.parse_capture({**raw, "records": [{**samples[3], "end_cycles": 13}]})
+
+
+@pytest.mark.parametrize(
+    ("source", "details", "label"),
+    [
+        ("initial_ready", {"wait_check_rounds": 1}, "Inputs ready on initial check"),
+        ("ssbuf_mix_release", {}, "Follower observed local MIX release"),
+        ("hardware_barrier", {}, "Inputs confirmed by hardware barrier"),
+        ("deferred_completion", {}, "Deferred input completion observed"),
+    ],
+)
+def test_consumer_wait_observation_partitions_handoff(source, details, label):
+    coordinates = dict(
+        run_epoch=1, block_index=0, block_count=1, worker_id=1, cluster_index=0, cluster_lane=1, range_index=0
+    )
+    previous = dict(
+        coordinates,
+        kind="kernel_end",
+        task_id=2,
+        dispatch_cycles=9,
+        kernel_start_cycles=10,
+        cycles=15,
+        finish_cycles=16,
+        wait_source="no_dependency",
+    )
+    current = dict(
+        coordinates,
+        kind="kernel_end",
+        task_id=3,
+        dispatch_cycles=23 if source == "hardware_barrier" else 29,
+        kernel_start_cycles=30,
+        cycles=42,
+        finish_cycles=44,
+        wait_source=source,
+        wait_start_cycles=18,
+        inputs_ready_cycles=25,
+        **details,
+    )
+    raw = dict(
+        records=[previous, current],
+        range_records=[],
+        dropped=0,
+        unmatched_deferred_updates=0,
+        folded_task_ids=[],
+        inline_completed_task_ids=[],
+    )
+    capture = scheduler_view.decode_capture(scheduler_view.parse_capture(raw), float)
+    bars = list(scheduler_view.trace_events(capture, 3, str))
+    (wait,) = [e for e in bars if e.get("ph") == "X" and e["args"].get("kind") == scheduler_view.INPUT_WAIT]
+    assert wait["name"].endswith(label)
+    assert (wait["ts"], wait["dur"]) == (18, 7)
+    assert {k: wait["args"][k] for k in ("wait_check_rounds",) if k in wait["args"]} == details
+    (handoff,) = scheduler_view.handoff_events(capture, {}, {}, {}, bars, 3, str)
+    assert (handoff["ts"], handoff["dur"]) == (15, 15)
+    assert handoff["args"]["outside_measured_slices_us"] == 8
+    assert wait["args"]["inputs_ready_us"] == 25
+    for invalid in (
+        {"inputs_ready_cycles": 31},
+        {"wait_check_rounds": 0},
+        {"wait_source": "no_dependency"},
+    ):
+        with pytest.raises(ValueError):
+            scheduler_view.parse_capture({**raw, "records": [dict(current, **invalid)]})
+
+
+def test_control_wait_uses_its_own_observation_without_a_kernel_dispatch():
+    control = dict(
+        kind="completion_issue",
+        contribution=1,
+        run_epoch=4,
+        task_id=5,
+        block_index=0,
+        block_count=1,
+        worker_id=6,
+        cluster_index=2,
+        cluster_lane=0,
+        cycles=40,
+        wait_source="gm_watermark",
+        wait_start_cycles=11,
+        inputs_ready_cycles=21,
+    )
+    raw = dict(
+        records=[control],
+        range_records=[],
+        dropped=0,
+        unmatched_deferred_updates=0,
+        folded_task_ids=[],
+        inline_completed_task_ids=[],
+    )
+    capture = scheduler_view.decode_capture(scheduler_view.parse_capture(raw), float)
+    bars = [e for e in scheduler_view.trace_events(capture, 3, str) if e["ph"] == "X"]
+    assert len(bars) == 1
+    assert (bars[0]["ts"], bars[0]["dur"], bars[0]["args"]["wait_source"]) == (11, 10, "gm_watermark")

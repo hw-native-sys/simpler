@@ -312,7 +312,7 @@ bool build_range_calendar(
                 image.store(
                     offset, CalendarDispatch{
                                 0, 0, 0, role_wait_offset == 0 ? 0 : role_wait_offset - bindings,
-                                extra_offset - bindings, calendar_argument_prefetch_word(prefetch)
+                                extra_offset - bindings, calendar_argument_prefetch_word(prefetch), global
                             }
                 );
                 image.dispatches.push_back({offset, global, shell, role});

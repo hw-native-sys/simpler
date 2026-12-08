@@ -27,6 +27,9 @@ public:
             }
         }
     }
+    inline __aicore__ void set_entry(uint64_t entry) {
+        if constexpr (profile_compiled) entry_ = entry;
+    }
     inline __aicore__ void close() {
         if constexpr (profile_compiled) {
             if (trace_) {

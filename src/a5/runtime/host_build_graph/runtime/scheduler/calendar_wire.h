@@ -167,8 +167,11 @@ struct alignas(CALENDAR_PREFETCH_LINE_BYTES) CalendarDispatch {
     uint32_t waits_offset;
     uint32_t extra_offset;
     uint64_t prefetch_word{0};
+    uint32_t profile_task_id{0};  // Keep the L2 task identity on the binding cache line.
     CalendarWait inline_wait{};
 };
+
+static_assert(offsetof(CalendarDispatch, inline_wait) == 48);
 
 inline constexpr uint32_t CALENDAR_BARRIER_TAG_MASK = 3;
 inline constexpr uint32_t CALENDAR_BARRIER_EXIT_SHIFT = 2;

@@ -33,7 +33,9 @@ uint64_t get_aicore_report_epoch();
 namespace {
 using namespace simpler::percounter;
 
-constexpr auto execute_profiled_range = percounter_calendar_execute_range<true, true>;
+constexpr auto execute_profiled_range = [](const auto &...args) {
+    return percounter_calendar_execute_range<true, true>(args...);
+};
 
 alignas(64) std::array<uint8_t, 4096> registers{};
 alignas(64) std::array<uint8_t, PLATFORM_SSBUF_SIZE> startup_ssbuf{};
@@ -47,6 +49,31 @@ TaskInput task(uint32_t mask, int blocks = 1, bool sync = false) {
     result.block_num = blocks;
     result.sync_start = sync;
     return result;
+}
+
+TEST(CalendarProfileLayout, EachWorkerReservesOnlyTheSelectedTimingRecordAtTheCapacityLimit) {
+    constexpr uint64_t max_records = 65536;
+    for (uint32_t level = 0; level <= 4; ++level) {
+        for (uint64_t blocks : {uint64_t{3}, max_records, max_records + 1}) {
+            SCOPED_TRACE(testing::Message() << "level " << level << ", blocks " << blocks);
+            PercounterLayout layout{};
+            ASSERT_TRUE(plan_layout(blocks, blocks, &layout, SCHEDULER_CLUSTER_CAPACITY, 0, {}, 0, level));
+            if (level < 2) {
+                EXPECT_EQ(layout.task_records_offset, 0U);
+                EXPECT_EQ(layout.task_record_stride, 0U);
+                continue;
+            }
+            const uint64_t count = std::min(blocks, max_records);
+            const uint64_t bytes = count * (level == 2 ? 88U : 48U);
+            EXPECT_EQ(layout.task_record_capacity, count);
+            EXPECT_EQ(layout.task_records_offset % 64, 0U);
+            EXPECT_EQ(layout.task_record_stride, (bytes + 63) / 64 * 64);
+            EXPECT_EQ(
+                layout.event_records_offset - layout.task_records_offset,
+                SCHEDULER_WORKER_CAPACITY * layout.task_record_stride
+            );
+        }
+    }
 }
 
 TEST(GraphCalendarCache, BucketKeysDistinguishGraphAndSchedulingShape) {
@@ -348,6 +375,7 @@ TEST_F(CalendarDeferTest, GraphPhaseWaitProtectsReusedPackedOutput) {
     const uint32_t first_offset = dispatch_offset(first_sink);
     const auto first_dispatch = image.load<CalendarDispatch>(first_offset);
     ASSERT_NE(first_dispatch.extra_offset, 0U);
+    EXPECT_EQ(first_dispatch.profile_task_id, first_sink);
     const auto first_extra = image.load<CalendarExecutionExtra>(first_offset + first_dispatch.extra_offset);
     ASSERT_EQ(header.range_count, 2U);
     const auto next_range = image.load<CalendarRange>(header.range_offset + sizeof(CalendarRange));
@@ -363,6 +391,7 @@ TEST_F(CalendarDeferTest, GraphPhaseWaitProtectsReusedPackedOutput) {
     };
     const uint32_t second_offset = dispatch_offset(second_sink);
     auto second_dispatch = image.load<CalendarDispatch>(second_offset);
+    EXPECT_EQ(second_dispatch.profile_task_id, second_sink);
     second_dispatch.kernel_entry = reinterpret_cast<uint64_t>(overwrite);
     second_dispatch.args_address = reinterpret_cast<uint64_t>(&args);
     image.store(second_offset, second_dispatch);
@@ -645,6 +674,7 @@ TEST_F(CalendarDeferTest, ExitDuringOrdinaryKernelAllowsReadyRowsToPublishTiming
     profile.task_capacity = records.size();
     uint32_t count = 0;
     producer.profile_buffer = &profile;
+    producer.task_capacity = profile.task_capacity;
     producer.profile_task_count = &count;
     producer.task_records = records.data();
 
@@ -1034,7 +1064,7 @@ TEST(PercounterCalendar, FusedFaninsWaitForAllIndependentDeferredProducersInEver
             const auto poll = [&](uint32_t task) {
                 lane.cluster_index = task / PLATFORM_CORES_PER_BLOCKDIM;
                 lane.cluster_lane = task % PLATFORM_CORES_PER_BLOCKDIM;
-                return percounter_calendar_poll_fused_fanin(
+                return percounter_calendar_poll_deferred_count(
                     lane, address, producers, task, counters[task].calendar_defer_bit, &cursors[task]
                 );
             };
@@ -1048,7 +1078,7 @@ TEST(PercounterCalendar, FusedFaninsWaitForAllIndependentDeferredProducersInEver
                 EXPECT_EQ(control.async_settled, settled + 1);
                 const auto expected =
                     settled + 1 == producers ? CompletionPollState::READY : CompletionPollState::PENDING;
-                EXPECT_EQ(percounter_calendar_poll_fused_fanin(lane, address, producers, 0, 0, nullptr), expected);
+                EXPECT_EQ(percounter_calendar_poll_deferred_count(lane, address, producers, 0, 0, nullptr), expected);
             }
             EXPECT_TRUE(percounter_calendar_wait_fanin(lane, waits.data(), 0, 0, 0));
             for (uint32_t task = 0; task < producers; ++task)
@@ -1226,7 +1256,7 @@ TEST(PercounterScalarStorage, PreservesMixedIntervalsWithoutLogicalCount) {
     trace.records = slots.data();
     trace.depth = 2;
     trace.append_memory(ProfilePhase::SsbufLoad, 100, 117);
-    trace.write({200, uint64_t{UINT32_MAX} + 300, 42, static_cast<uint32_t>(ProfilePhase::BindContext), 7});
+    trace.write({200, uint64_t{UINT32_MAX} + 300, 42, static_cast<uint32_t>(ProfilePhase::LoadBinding), 7});
     trace.append_memory(ProfilePhase::DsbAll, 500, 500);
 
     uint32_t cursor = 0;
@@ -1262,7 +1292,7 @@ TEST(PercounterScalarStorage, RejectsWholeExtendedRecordAtCapacityBoundary) {
     PercounterScalarTrace trace{};
     trace.records = slots.data();
     trace.storage_words = capacity - 1;
-    trace.write({100, 200, 42, static_cast<uint32_t>(ProfilePhase::BindContext), 1});
+    trace.write({100, 200, 42, static_cast<uint32_t>(ProfilePhase::LoadBinding), 1});
     EXPECT_EQ(trace.storage_words, capacity - 1);
     EXPECT_EQ(trace.dropped, 1);
     EXPECT_EQ(static_cast<uint32_t>(slots[capacity - 1]), 0);

@@ -102,12 +102,12 @@ extern "C" void hbg_capture_orchestration(const ChipTaskArgs &args) {
 
 extern "C" void hbg_inout_orchestration(const ChipTaskArgs &args) {
     const int32_t increment = args.scalar<int32_t>(0);
-    // The retained-model test records B with five dependent increments.
-    const int32_t tasks = increment == -5 ? 5 : 1;
+    // The L2 replay puts multiple records on one worker even if every AIV participates.
+    const int32_t tasks = increment == -129 ? 129 : (increment == -5 ? 5 : 1);
     for (int32_t i = 0; i < tasks; ++i) {
         CoreTaskArgs task;
         task.add_inout(args.tensor(0).ref());
-        task.add_scalar(tasks == 1 ? increment : 1);
+        task.add_scalar(tasks == 1 ? increment : static_cast<int32_t>(i < 5));
         rt_submit_aiv_task(0, task);
     }
 }

@@ -398,6 +398,15 @@ def test_hbg_retained_models_publish_pmu_samples(tmp_path, request, replay):
 )
 @pytest.mark.platforms(["a2a3", "a5"])
 def test_hbg_retained_models_publish_swimlane_observations(tmp_path, request, replay):
+    _check_retained_swimlane(tmp_path, request, replay, level=4)
+
+
+@pytest.mark.platforms(["a5"])
+def test_hbg_l2_retained_window_reads_multiple_rows_per_worker(tmp_path, request):
+    _check_retained_swimlane(tmp_path, request, replay=1, level=2)
+
+
+def _check_retained_swimlane(tmp_path, request, replay, level):
     import sys  # noqa: PLC0415
     from collections import Counter  # noqa: PLC0415
 
@@ -407,7 +416,7 @@ def test_hbg_retained_models_publish_swimlane_observations(tmp_path, request, re
     logs.mkdir()
     output = tmp_path / "swimlane"
     result = _run_capture_probe(
-        [binaries[0], device, *binaries[1:], str(output), str(replay), "swimlane"],
+        [binaries[0], device, *binaries[1:], str(output), str(replay), "swimlane-l2" if level == 2 else "swimlane"],
         tmp_path,
         dict(os.environ, ASCEND_PROCESS_LOG_PATH=str(logs)),
         timeout=240,
@@ -429,12 +438,18 @@ def test_hbg_retained_models_publish_swimlane_observations(tmp_path, request, re
         before = path.read_bytes()
         raw = json.loads(before)
         collection = raw["metadata"]["collection"]
-        assert raw["chip_swimlane_level"] == 4
+        assert raw["chip_swimlane_level"] == level
         assert collection["recorded_window"] is True and collection["counts_unknown"] is True
         assert collection["processing_complete"] and collection["metadata_complete"], collection
         assert all(collection[key] is None for key in ("device_total", "device_dropped", "fatal", "reconciliation"))
-        # This fixed one-kernel graph has one task per replay; this is not an exported replay denominator.
-        assert len(raw["aicore_tasks"]) == replay * rounds * len(ordinary["aicore_tasks"])
+        tasks_per_replay = 129 if level == 2 and leaf == "b" else 1
+        rows = raw["aicore_tasks"]
+        assert len(rows) == replay * rounds * tasks_per_replay
+        if tasks_per_replay > 1:
+            task_ids = {row[1] for row in rows}
+            assert len(task_ids) == tasks_per_replay
+            assert all(0 < row[3] <= row[4] for row in rows)
+            assert any(len({r[1] for r in rows if r[0] == core}) >= 2 for core in {r[0] for r in rows})
         if replay:
             assert max(Counter(row[1] for row in raw["aicore_tasks"]).values()) >= rounds
         trace_path = path.with_name("observations.json")
@@ -458,6 +473,9 @@ def test_hbg_retained_models_publish_swimlane_observations(tmp_path, request, re
         observed = [event for event in events if event["args"]["population"] == "aicore_tasks"]
         assert len(observed) == len(raw["aicore_tasks"])
         assert [event["args"]["record_index"] for event in observed] == list(range(len(raw["aicore_tasks"])))
+        if level == 2 and "host_preparation_file" not in trace["metadata"]:
+            assert not raw.get("host_orchestrator_phases") and not raw.get("host_device_uploads")
+            continue
         host = json.loads((path.parent / trace["metadata"]["host_preparation_file"]).read_text())
         assert host["metadata"]["clock_domain"] == "host_monotonic_ns" and host["metadata"]["preparation_only"] is True
         # Frozen preparation exists once even for zero replay; no Host rows are multiplied by rounds.

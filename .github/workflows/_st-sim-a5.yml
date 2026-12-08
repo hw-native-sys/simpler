@@ -161,12 +161,14 @@ jobs:
             tests/st/a5/host_build_graph/dfx/chip_swimlane/test_chip_swimlane.py::test_profile_levels \
             --platform a5sim --device 0-15 -p no:xdist --pto-session-timeout ${{ inputs.session_timeout_seconds }} \
             --require-pto-isa --manual "${{ inputs.manual_mode == 'only' && 'only' || 'include' }}"
-          .venv/bin/python -m pytest \
-            tests/st/a5/host_build_graph/single_core_dag/test_single_core_dag.py \
-            --case TestHbgSingleCoreDag::mixed_multi_root_64 \
-            --platform a5sim --device 0-15 -p no:xdist --pto-session-timeout ${{ inputs.session_timeout_seconds }} \
-            --require-pto-isa --manual "${{ inputs.manual_mode == 'only' && 'only' || 'include' }}" \
-            --enable-chip-swimlane 3
+          for level in 2 3; do
+            .venv/bin/python -m pytest \
+              tests/st/a5/host_build_graph/single_core_dag/test_single_core_dag.py \
+              --case TestHbgSingleCoreDag::mixed_multi_root_64 \
+              --platform a5sim --device 0-15 -p no:xdist --pto-session-timeout ${{ inputs.session_timeout_seconds }} \
+              --require-pto-isa --manual "${{ inputs.manual_mode == 'only' && 'only' || 'include' }}" \
+              --enable-chip-swimlane "$level"
+          done
 
       - name: Run PMU smoke (a5sim)
         if: inputs.include_dfx_smokes
