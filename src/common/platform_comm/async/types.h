@@ -29,6 +29,7 @@ enum class Backend : uint32_t {
     URMA = 2,
     RDMA = 3,
     CCU = 4,
+    RDMA_IN_DIE = 5,
 };
 
 enum class CompletionType : int32_t {
@@ -37,6 +38,7 @@ enum class CompletionType : int32_t {
     URMA_EVENT_HANDLE = 2,
     RDMA_EVENT_HANDLE = 3,
     CCU = 4,
+    RDMA_IN_DIE_EVENT_HANDLE = 5,
 };
 
 enum class CompletionPollState : uint8_t {
@@ -50,6 +52,8 @@ enum class SubmitState : uint8_t {
     COMPLETED_SYNCHRONOUSLY = 1,
     REJECTED = 2,
     PARTIAL_FAILURE = 3,
+    // Nothing was posted and no error was recorded; the caller may retry.
+    BUSY = 4,
 };
 
 struct SubmitResult {
@@ -73,6 +77,8 @@ inline __aicore__ constexpr uint32_t engine_id(Backend backend) {
     case Backend::SDMA:
         return 0;
     case Backend::RDMA:
+        return 1;
+    case Backend::RDMA_IN_DIE:
         return 1;
     case Backend::URMA:
         return 2;

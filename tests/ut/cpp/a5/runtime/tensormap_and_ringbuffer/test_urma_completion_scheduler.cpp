@@ -17,7 +17,6 @@
 
 #include "../urma_queue_fixture.h"
 #include "async_wait.h"
-#include "backend/urma/urma_completion_scheduler.h"
 #include "scheduler/scheduler.h"
 #include "utils/device_arena.h"
 

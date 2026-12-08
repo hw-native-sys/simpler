@@ -17,8 +17,8 @@
 #include <memory>
 #include <vector>
 
-#include "rdma/in_die_completion.h"
-#include "rdma/in_die_submission.h"
+#include "comm/async/backends/rdma/detail/cursor.h"
+#include "comm/async/backends/rdma/detail/submission.h"
 #include "orchestrator.h"
 #include "scheduler/scheduler.h"
 
@@ -398,6 +398,88 @@ TEST(InDieCompletion, NullWorkspaceIsRejectedBeforeReadingMemory) {
     MemoryReader reader;
     InDieCompletionCursor cursor;
     EXPECT_EQ(poll_in_die_completion(1, 0, 0, cursor, reader).state, InDiePollState::Failed);
+}
+
+struct DispatchEnv {
+    InDieCompletionCursor cursor{};
+    MemoryReader &reader;
+    uint64_t epoch{7};
+    bool retired{false};
+
+    InDieCompletionCursor &in_die_cursor() { return cursor; }
+    uint64_t in_die_epoch() const { return epoch; }
+    MemoryReader &in_die_device() { return reader; }
+    void in_die_retire() {
+        cursor = {};
+        retired = true;
+    }
+};
+
+TEST_F(InDieFixture, DispatcherPollsPendingReadyAndFailed) {
+    using simpler::comm::async::Backend;
+    using simpler::comm::async::CompletionPollState;
+    using simpler::comm::async::CompletionType;
+    using simpler::comm::async::make_token;
+    simpler::comm::async::HostAtomicIo io;
+    DispatchEnv env{cursor, reader, 7, false};
+    auto token = make_token(
+        Backend::RDMA_IN_DIE, CompletionType::RDMA_IN_DIE_EVENT_HANDLE, (uint64_t{1} << 32) | 1, 0,
+        reinterpret_cast<uint64_t>(&workspace)
+    );
+    EXPECT_EQ(simpler::comm::async::poll_completion(token, io, env).state, CompletionPollState::PENDING);
+    cqe[0][0] = 0x80;
+    EXPECT_EQ(simpler::comm::async::poll_completion(token, io, env).state, CompletionPollState::READY);
+
+    DispatchEnv failed{cursor, reader, 7, false};
+    failed.cursor = {};
+    tail = 2;
+    head = 1;
+    const auto failed_poll = simpler::comm::async::poll_completion(token, io, failed);
+    EXPECT_EQ(failed_poll.state, CompletionPollState::FAILED);
+    EXPECT_EQ(failed_poll.error_code, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
+}
+
+TEST_F(InDieFixture, DispatcherRejectsEngineAndExpectedValue) {
+    using simpler::comm::async::Backend;
+    using simpler::comm::async::CompletionPollState;
+    using simpler::comm::async::CompletionType;
+    using simpler::comm::async::make_token;
+    simpler::comm::async::HostAtomicIo io;
+    DispatchEnv env{cursor, reader, 7, false};
+    auto token = make_token(
+        Backend::RDMA_IN_DIE, CompletionType::RDMA_IN_DIE_EVENT_HANDLE, (uint64_t{1} << 32) | 1, 0,
+        reinterpret_cast<uint64_t>(&workspace)
+    );
+    token.engine = 0;
+    const auto wrong_engine = simpler::comm::async::poll_completion(token, io, env);
+    EXPECT_EQ(wrong_engine.state, CompletionPollState::FAILED);
+    EXPECT_EQ(wrong_engine.error_code, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
+    EXPECT_EQ(env.cursor.depth, 0u);
+
+    token.engine = simpler::comm::async::engine_id(Backend::RDMA_IN_DIE);
+    token.expected_value = 1;
+    const auto wrong_expected = simpler::comm::async::poll_completion(token, io, env);
+    EXPECT_EQ(wrong_expected.state, CompletionPollState::FAILED);
+    EXPECT_EQ(wrong_expected.error_code, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
+    EXPECT_EQ(env.cursor.depth, 0u);
+}
+
+TEST_F(InDieFixture, DispatcherRetireClearsThePrivateCursor) {
+    DispatchEnv env{cursor, reader, 7, false};
+    env.cursor.prefix = 9;
+    env.cursor.depth = 64;
+    env.cursor.workspace = 3;
+    auto token = simpler::comm::async::make_token(
+        simpler::comm::async::Backend::RDMA_IN_DIE, simpler::comm::async::CompletionType::RDMA_IN_DIE_EVENT_HANDLE, 1,
+        0, 2
+    );
+    simpler::comm::async::HostAtomicIo io;
+    (void)io;
+    simpler::comm::async::retire_completion(token, env);
+    EXPECT_TRUE(env.retired);
+    EXPECT_EQ(env.cursor.prefix, 0u);
+    EXPECT_EQ(env.cursor.depth, 0u);
+    EXPECT_EQ(env.cursor.workspace, 0u);
 }
 
 TEST_F(InDieFixture, RejectedSubmissionsCannotPublishOrReclaim) {

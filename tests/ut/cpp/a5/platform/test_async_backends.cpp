@@ -1,0 +1,688 @@
+/*
+ * Copyright (c) PyPTO Contributors.
+ * This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+ * CANN Open Software License Agreement Version 2.0 (the "License").
+ * Please refer to the License for details. You may not use this file except in compliance with the License.
+ * THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+ * INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+ * See LICENSE in the root of the software repository for the full text of the License.
+ * -----------------------------------------------------------------------------------------------------------
+ */
+
+#include <cstdint>
+#include <functional>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include <gtest/gtest.h>
+
+namespace pto {
+
+enum class GlobalTensorDim : int { DIM_0 = 0, DIM_1 = 1, DIM_2 = 2, DIM_3 = 3, DIM_4 = 4 };
+
+}  // namespace pto
+
+#define __CPU_SIM 1
+#define SIMPLER_URMA_TEST_STUBS 1
+#include "comm/async/backends/urma/submit.h"
+#undef SIMPLER_URMA_TEST_STUBS
+#undef __CPU_SIM
+
+#include "comm/async/arch_backends.h"
+#include "comm/async/backends/ccu/submit.h"
+#include "comm/async/backends/rdma/submit.h"
+#include "comm/ccu/ccu_native_abi.h"
+
+// The include guards keep the PTO instruction headers from contributing device
+// intrinsics. The stand-in below is the session and post surface submit calls.
+#define PTO_COMM_ASYNC_COMMON_ASYNC_EVENT_IMPL_HPP
+#define PTO_COMM_COMM_TYPES_HPP
+#define PTO_COMM_INST_HPP
+
+namespace {
+
+struct SdmaScript {
+    bool build_ok{true};
+    uint32_t queue_num{1};
+    bool post_failed{false};
+    uint64_t handle{0};
+    uint32_t record_count{0};
+    int *record_addr{nullptr};
+    uint64_t record_expected{0};
+    std::vector<std::string> steps;
+
+    void reset() { *this = SdmaScript{}; }
+};
+
+SdmaScript g_sdma;
+
+}  // namespace
+
+namespace pto {
+namespace comm {
+
+enum class CompletionKind : uint32_t { SDMA_POST_DONE = 1 };
+
+constexpr uint32_t kCompletionRecordCountError = 0xffffffffu;
+
+struct AsyncCompletionRecord {
+    int *addr{nullptr};
+    uint64_t expected{0};
+    CompletionKind kind{CompletionKind::SDMA_POST_DONE};
+};
+
+struct AsyncSession {
+    DmaEngine engine{DmaEngine::SDMA};
+    uint8_t valid{0};
+    __gm__ uint8_t *contextGm{nullptr};
+    struct {
+        struct {
+            uint32_t queueNum{0};
+        } sdma;
+    } cfg{};
+};
+
+struct AsyncEvent {
+    bool postFailed{false};
+    uint64_t handle{0};
+    DmaEngine engine{DmaEngine::SDMA};
+    uint32_t record_count{0};
+    AsyncCompletionRecord record{};
+
+    uint32_t CompletionRecordCount(const AsyncSession &) const { return record_count; }
+    AsyncCompletionRecord CompletionRecordAt(const AsyncSession &, uint32_t) const { return record; }
+};
+
+template <typename ScratchTile>
+bool BuildAsyncSession(ScratchTile &, __gm__ uint8_t *workspace, AsyncSession &session, uint32_t) {
+    session.engine = DmaEngine::SDMA;
+    session.contextGm = workspace;
+    session.cfg.sdma.queueNum = g_sdma.queue_num;
+    session.valid = g_sdma.build_ok ? 1 : 0;
+    return g_sdma.build_ok;
+}
+
+inline AsyncEvent posted_event() {
+    AsyncEvent event;
+    event.postFailed = g_sdma.post_failed;
+    event.handle = g_sdma.handle;
+    event.engine = DmaEngine::SDMA;
+    event.record_count = g_sdma.record_count;
+    event.record.addr = g_sdma.record_addr;
+    event.record.expected = g_sdma.record_expected;
+    event.record.kind = CompletionKind::SDMA_POST_DONE;
+    g_sdma.steps.push_back("post");
+    return event;
+}
+
+template <typename Dst, typename Src>
+AsyncEvent TGET_ASYNC(Dst &, Src &, AsyncSession &) {
+    return posted_event();
+}
+
+template <typename Dst, typename Src>
+AsyncEvent TPUT_ASYNC(Dst &, Src &, AsyncSession &) {
+    return posted_event();
+}
+
+}  // namespace comm
+}  // namespace pto
+
+#include "platform_comm/async/backends/sdma/completion.h"
+#include "comm/async/backends/sdma/submit.h"
+
+namespace {
+
+using simpler::comm::async::CompletionPollState;
+using simpler::comm::async::CompletionReservation;
+using simpler::comm::async::CompletionToken;
+using simpler::comm::async::CompletionType;
+using simpler::comm::async::SubmitState;
+
+struct IdleCqeHook {
+    void operator()(const CompletionToken &, uint64_t, uint32_t, uint32_t) const {}
+};
+
+// The architecture list instantiates the RDMA backend, which reads on_cqe_error.
+struct PollEnv {
+    IdleCqeHook on_cqe_error;
+};
+
+struct FakeIo {
+    std::vector<std::pair<uint64_t, uint64_t>> words;
+    mutable int barriers{0};
+
+    uint64_t load_u64(uint64_t addr) const {
+        for (const auto &word : words) {
+            if (word.first == addr) return word.second;
+        }
+        return 0;
+    }
+    uint32_t load_u32(uint64_t addr) const { return static_cast<uint32_t>(load_u64(addr)); }
+    void store_u64(uint64_t addr, uint64_t value) { write(addr, value); }
+    void store_u32(uint64_t addr, uint32_t value) { write(addr, value); }
+    void device_barrier() const { ++barriers; }
+
+    void write(uint64_t addr, uint64_t value) {
+        for (auto &word : words) {
+            if (word.first == addr) {
+                word.second = value;
+                return;
+            }
+        }
+        words.push_back({addr, value});
+    }
+};
+
+struct FakeWriter {
+    uint32_t capacity{4};
+    uint32_t commit_limit{100};
+    int32_t error{SIMPLER_ERROR_NONE};
+    uint32_t commits{0};
+    int fail_count{0};
+    int publish_count{0};
+    bool finish_fails{false};
+    std::vector<CompletionToken> tokens;
+
+    int32_t error_code() const { return error; }
+    void fail(int32_t code) {
+        ++fail_count;
+        if (error == SIMPLER_ERROR_NONE) error = code;
+    }
+    bool reserve(uint32_t upper_bound, CompletionReservation &reservation) {
+        reservation = {};
+        if (upper_bound == 0 || upper_bound > capacity) {
+            fail(upper_bound == 0 ? SIMPLER_ERROR_ASYNC_COMPLETION_INVALID : SIMPLER_ERROR_ASYNC_WAIT_OVERFLOW);
+            return false;
+        }
+        reservation.capacity = upper_bound;
+        reservation.valid = true;
+        return true;
+    }
+    bool commit(CompletionReservation &reservation, const CompletionToken &token) {
+        if (!reservation.valid || commits >= commit_limit || commits >= reservation.capacity) return false;
+        tokens.push_back(token);
+        ++commits;
+        return true;
+    }
+    bool finish(CompletionReservation &reservation, uint32_t actual_count) {
+        const bool ok = reservation.valid && actual_count == commits && !finish_fails;
+        reservation.valid = false;
+        return ok;
+    }
+    void publish() { ++publish_count; }
+};
+
+struct QuietWriter : FakeWriter {
+    bool reserve(uint32_t, CompletionReservation &reservation) {
+        reservation = {};
+        return false;
+    }
+};
+
+struct RdmaFakeEvent {
+    uint64_t handle{0x11};
+    uint32_t engine{1};
+};
+
+struct CountingWriter : FakeWriter {
+    bool reserve(uint32_t upper_bound, CompletionReservation &reservation) {
+        g_sdma.steps.push_back("reserve");
+        return FakeWriter::reserve(upper_bound, reservation);
+    }
+};
+
+struct FakeRecord {
+    int kind{1};
+    int *addr{reinterpret_cast<int *>(0x1000)};
+    uint64_t expected{4};
+};
+
+struct FakeSession {};
+
+struct FakeEvent {
+    bool postFailed{false};
+    uint32_t engine{0};
+    uint64_t handle{8};
+    uint32_t count_override{0xffffffffu};
+    std::vector<FakeRecord> records{FakeRecord{}};
+
+    uint32_t CompletionRecordCount(const FakeSession &) const {
+        return count_override != 0xffffffffu ? count_override : static_cast<uint32_t>(records.size());
+    }
+    FakeRecord CompletionRecordAt(const FakeSession &, uint32_t index) const { return records[index]; }
+};
+
+constexpr uint32_t kCountError = 0xfffffffeu;
+constexpr int kPostDone = 1;
+
+simpler::comm::async::SubmitResult commit_fake(FakeWriter &writer, const FakeEvent &event) {
+    CompletionReservation reservation{};
+    if (!writer.reserve(writer.capacity, reservation)) {
+        return {SubmitState::REJECTED, writer.error_code(), 0, 0};
+    }
+    return simpler::comm::async::sdma::commit_event_records(
+        writer, reservation, event, FakeSession{}, 0u, kCountError, [](int kind) {
+            return kind == kPostDone;
+        }
+    );
+}
+
+struct Transfer {
+    int elements{4};
+    int GetShape(int) const { return elements; }
+};
+
+struct Scratch {};
+
+template <typename Writer>
+simpler::comm::async::SubmitResult submit_tput(Writer &writer, int elements) {
+    Transfer dst;
+    Transfer src;
+    src.elements = elements;
+    Scratch scratch;
+    uint8_t workspace = 0;
+    return simpler::comm::async::submit_request(
+        writer, simpler::comm::async::sdma::tput(dst, src, scratch, &workspace, 1u)
+    );
+}
+
+}  // namespace
+
+TEST(AsyncProtocol, CcuSubmitStoresTheHistoricalEngineId) {
+    FakeWriter writer;
+    const auto result = simpler::comm::async::ccu::submit_request(
+        writer, simpler::comm::async::ccu::mission(0x40, SIMPLER_CCU_EVENT_MASK)
+    );
+    EXPECT_EQ(result.state, SubmitState::ACCEPTED);
+    EXPECT_EQ(writer.fail_count, 0);
+    EXPECT_EQ(writer.publish_count, 1);
+    ASSERT_EQ(writer.tokens.size(), 1u);
+    EXPECT_EQ(writer.tokens[0].engine, 3u);
+    EXPECT_EQ(writer.tokens[0].completion_type, static_cast<int32_t>(CompletionType::CCU));
+    EXPECT_EQ(writer.tokens[0].backend_cookie, SIMPLER_CCU_EVENT_MASK);
+
+    writer = {};
+    const auto rejected =
+        simpler::comm::async::ccu::submit_request(writer, simpler::comm::async::ccu::mission(0x40, 2));
+    EXPECT_TRUE(rejected.failed());
+    EXPECT_EQ(writer.fail_count, 1);
+    EXPECT_EQ(writer.publish_count, 1);
+    EXPECT_TRUE(writer.tokens.empty());
+}
+
+TEST(AsyncProtocol, CcuSubmitReportsRegistrationFailures) {
+    FakeWriter writer;
+    writer.commit_limit = 0;
+    auto commit_failed = simpler::comm::async::ccu::submit_request(
+        writer, simpler::comm::async::ccu::mission(0x40, SIMPLER_CCU_EVENT_MASK)
+    );
+    EXPECT_EQ(commit_failed.state, SubmitState::REJECTED);
+    EXPECT_EQ(commit_failed.registered_count, 0u);
+    EXPECT_EQ(commit_failed.error_code, SIMPLER_ERROR_ASYNC_REGISTRATION_FAILED);
+    EXPECT_EQ(writer.fail_count, 1);
+    EXPECT_EQ(writer.publish_count, 1);
+
+    writer = {};
+    writer.capacity = 0;
+    auto ccu_overflow = simpler::comm::async::ccu::submit_request(
+        writer, simpler::comm::async::ccu::mission(0x40, SIMPLER_CCU_EVENT_MASK)
+    );
+    EXPECT_EQ(ccu_overflow.state, SubmitState::REJECTED);
+    EXPECT_EQ(ccu_overflow.error_code, SIMPLER_ERROR_ASYNC_WAIT_OVERFLOW);
+    EXPECT_EQ(writer.fail_count, 1);
+    EXPECT_EQ(writer.publish_count, 1);
+
+    writer = {};
+    writer.finish_fails = true;
+    auto ccu_finish = simpler::comm::async::ccu::submit_request(
+        writer, simpler::comm::async::ccu::mission(0x40, SIMPLER_CCU_EVENT_MASK)
+    );
+    EXPECT_EQ(ccu_finish.state, SubmitState::PARTIAL_FAILURE);
+    EXPECT_EQ(ccu_finish.registered_count, 1u);
+    EXPECT_EQ(writer.fail_count, 1);
+    EXPECT_EQ(writer.publish_count, 1);
+}
+
+TEST(AsyncProtocol, CcuPollConsumesTheEventOnce) {
+    FakeIo io;
+    io.write(0x40, 0);
+    const auto token = simpler::comm::async::ccu::event_token(0x40, SIMPLER_CCU_EVENT_MASK);
+    PollEnv env;
+    EXPECT_EQ(simpler::comm::async::poll_completion(token, io, env).state, CompletionPollState::PENDING);
+    io.write(0x40, SIMPLER_CCU_EVENT_MASK);
+    io.barriers = 0;
+    EXPECT_EQ(simpler::comm::async::poll_completion(token, io, env).state, CompletionPollState::READY);
+    EXPECT_EQ(io.barriers, 2);
+    EXPECT_EQ(io.load_u64(0x40), 0u);
+    EXPECT_EQ(simpler::comm::async::poll_completion(token, io, env).state, CompletionPollState::PENDING);
+
+    struct StuckIo : FakeIo {
+        void store_u64(uint64_t addr, uint64_t) { write(addr, 0x4); }
+    } stuck;
+    stuck.write(0x40, SIMPLER_CCU_EVENT_MASK);
+    EXPECT_EQ(simpler::comm::async::poll_completion(token, stuck, env).state, CompletionPollState::FAILED);
+}
+
+TEST(AsyncProtocol, UnifiedEntryDispatchesTheCcuMission) {
+    FakeWriter writer;
+    const auto mission =
+        simpler::comm::async::submit_request(writer, simpler::comm::async::ccu::mission(0x40, SIMPLER_CCU_EVENT_MASK));
+    EXPECT_EQ(mission.state, SubmitState::ACCEPTED);
+    EXPECT_EQ(writer.publish_count, 1);
+    ASSERT_EQ(writer.tokens.size(), 1u);
+    EXPECT_EQ(writer.tokens[0].engine, 3u);
+    EXPECT_EQ(writer.tokens[0].completion_type, static_cast<int32_t>(CompletionType::CCU));
+}
+
+TEST(AsyncProtocol, UrmaAndRdmaRejectAnUnusableToken) {
+    FakeIo io;
+    const auto urma = simpler::comm::async::urma::event_token(1, 2, 3, 0);
+    EXPECT_EQ(simpler::comm::async::urma::poll(urma, io).state, CompletionPollState::FAILED);
+    EXPECT_EQ(
+        simpler::comm::async::rdma::poll(simpler::comm::async::rdma::event_token(0, 0), io).state,
+        CompletionPollState::READY
+    );
+    const auto bad = simpler::comm::async::rdma::event_token((uint64_t{0xffffffffu} << 32) | 1u, 0x200);
+    EXPECT_EQ(simpler::comm::async::rdma::poll(bad, io).state, CompletionPollState::FAILED);
+    CompletionToken unknown;
+    unknown.completion_type = 99;
+    PollEnv env;
+    const auto unknown_result = simpler::comm::async::poll_completion(unknown, io, env);
+    EXPECT_EQ(unknown_result.state, CompletionPollState::FAILED);
+    EXPECT_EQ(unknown_result.error_code, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
+}
+
+TEST(AsyncProtocol, RdmaReportsTheFailingCqeBeforeTheTailMoves) {
+    using simpler::comm::async::rdma::kCqBuf;
+    using simpler::comm::async::rdma::kCqCqeSize;
+    using simpler::comm::async::rdma::kCqDbSw;
+    using simpler::comm::async::rdma::kCqDepth;
+    using simpler::comm::async::rdma::kCqTail;
+    using simpler::comm::async::rdma::kOpcodeError;
+    using simpler::comm::async::rdma::kOpcodeShift;
+
+    constexpr uint64_t kWorkspace = 0x1000;
+    constexpr uint64_t kSq = 0x2000;
+    constexpr uint64_t kScq = 0x3000;
+    constexpr uint64_t kCqBufAddr = 0x4000;
+    constexpr uint64_t kTailAddr = 0x5000;
+    constexpr uint64_t kDbSwAddr = 0x5100;
+    constexpr uint32_t kDepth = 4;
+    constexpr uint32_t kCqeSize = 32;
+
+    FakeIo io;
+    io.write(kWorkspace + simpler::comm::async::rdma::kInfoMagic, simpler::comm::async::rdma::kWorkspaceMagic);
+    io.write(kWorkspace + simpler::comm::async::rdma::kInfoVersion, simpler::comm::async::rdma::kWorkspaceVersion);
+    io.write(kWorkspace + simpler::comm::async::rdma::kInfoBackend, simpler::comm::async::rdma::kBackendHns1825);
+    io.write(kWorkspace + simpler::comm::async::rdma::kInfoQpNum, 1);
+    io.write(kWorkspace + simpler::comm::async::rdma::kInfoRankCount, 1);
+    io.write(kWorkspace + simpler::comm::async::rdma::kInfoSq, kSq);
+    io.write(kWorkspace + simpler::comm::async::rdma::kInfoScq, kScq);
+    io.write(kScq + kCqBuf, kCqBufAddr);
+    io.write(kScq + kCqCqeSize, kCqeSize);
+    io.write(kScq + kCqDepth, kDepth);
+    io.write(kScq + kCqTail, kTailAddr);
+    io.write(kScq + kCqDbSw, kDbSwAddr);
+    io.write(kTailAddr, 0);
+    // Slot 0 holds an owner-ready error CQE; the poll must report it before the
+    // tail passes it and the CQE becomes unreachable. At tail 0 the owner bit
+    // reads ready when it is clear.
+    io.write(kCqBufAddr, 0x37u);
+    io.write(kCqBufAddr + 4, kOpcodeError << kOpcodeShift);
+
+    struct Capture {
+        int calls{0};
+        uint64_t cqe{0};
+        uint32_t tail{0};
+        uint32_t tail_when_called{0};
+        const FakeIo *io{nullptr};
+
+        void operator()(const CompletionToken &, uint64_t failing_cqe, uint32_t failing_tail, uint32_t) {
+            ++calls;
+            cqe = failing_cqe;
+            tail = failing_tail;
+            tail_when_called = io->load_u32(kTailAddr);
+        }
+    };
+    Capture capture;
+    capture.io = &io;
+
+    struct CaptureEnv {
+        std::reference_wrapper<Capture> on_cqe_error;
+    };
+    CaptureEnv hook{std::ref(capture)};
+
+    const auto token = simpler::comm::async::rdma::event_token(1u, kWorkspace);
+    const auto result = simpler::comm::async::poll_completion(token, io, hook);
+    EXPECT_EQ(result.state, CompletionPollState::FAILED);
+    EXPECT_EQ(result.error_code, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
+    EXPECT_EQ(capture.calls, 1);
+    EXPECT_EQ(capture.cqe, kCqBufAddr);
+    EXPECT_EQ(capture.tail, 0u);
+    EXPECT_EQ(capture.tail_when_called, 0u);
+    EXPECT_EQ(io.load_u32(kTailAddr), 1u);
+}
+
+TEST(AsyncProtocol, RdmaLeavesTheHookIdleOnPendingAndReadyPolls) {
+    struct Counter {
+        int calls{0};
+        void operator()(const CompletionToken &, uint64_t, uint32_t, uint32_t) { ++calls; }
+    };
+    Counter counter;
+    FakeIo io;
+    const auto ready = simpler::comm::async::rdma::event_token(0, 0);
+    EXPECT_EQ(simpler::comm::async::rdma::poll(ready, io, std::ref(counter)).state, CompletionPollState::READY);
+    const auto invalid = simpler::comm::async::rdma::event_token((uint64_t{0xffffffffu} << 32) | 1u, 0x200);
+    EXPECT_EQ(simpler::comm::async::rdma::poll(invalid, io, std::ref(counter)).state, CompletionPollState::FAILED);
+    EXPECT_EQ(counter.calls, 0);
+}
+
+TEST(AsyncProtocol, RdmaSubmitRegistersTheEventHandle) {
+    using simpler::comm::async::rdma::submit_request;
+    FakeWriter writer;
+    RdmaFakeEvent event;
+    const auto accepted = submit_request(writer, event, 0x800, 1u);
+    EXPECT_EQ(accepted.state, SubmitState::ACCEPTED);
+    EXPECT_EQ(writer.fail_count, 0);
+    EXPECT_EQ(writer.publish_count, 1);
+    ASSERT_EQ(writer.tokens.size(), 1u);
+    EXPECT_EQ(writer.tokens[0].addr, event.handle);
+    EXPECT_EQ(writer.tokens[0].backend_cookie, 0x800u);
+    EXPECT_EQ(writer.tokens[0].engine, 1u);
+    EXPECT_EQ(writer.tokens[0].completion_type, static_cast<int32_t>(CompletionType::RDMA_EVENT_HANDLE));
+    EXPECT_EQ(writer.tokens[0].expected_value, 0u);
+
+    writer = {};
+    event.handle = 0;
+    const auto synchronous = simpler::comm::async::submit_request(writer, event, 0x800, 1u);
+    EXPECT_EQ(synchronous.state, SubmitState::COMPLETED_SYNCHRONOUSLY);
+    EXPECT_EQ(writer.fail_count, 0);
+    EXPECT_EQ(writer.publish_count, 1);
+    EXPECT_TRUE(writer.tokens.empty());
+
+    writer = {};
+    event.handle = 0x11;
+    event.engine = 0;
+    const auto wrong_engine = simpler::comm::async::submit_request(writer, event, 0x800, 1u);
+    EXPECT_EQ(wrong_engine.state, SubmitState::REJECTED);
+    EXPECT_EQ(wrong_engine.error_code, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
+    EXPECT_EQ(writer.fail_count, 1);
+    EXPECT_EQ(writer.publish_count, 1);
+    EXPECT_TRUE(writer.tokens.empty());
+
+    writer = {};
+    event.engine = 1;
+    const auto missing_workspace = simpler::comm::async::submit_request(writer, event, 0, 1u);
+    EXPECT_EQ(missing_workspace.state, SubmitState::REJECTED);
+    EXPECT_EQ(missing_workspace.error_code, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
+
+    QuietWriter quiet;
+    const auto no_room = simpler::comm::async::submit_request(quiet, event, 0x800, 1u);
+    EXPECT_EQ(no_room.state, SubmitState::REJECTED);
+    EXPECT_EQ(no_room.error_code, SIMPLER_ERROR_ASYNC_REGISTRATION_FAILED);
+    EXPECT_EQ(no_room.registered_count, 0u);
+    EXPECT_EQ(quiet.fail_count, 1);
+    EXPECT_EQ(quiet.publish_count, 1);
+
+    writer = {};
+    writer.commit_limit = 0;
+    const auto commit_failed = simpler::comm::async::submit_request(writer, event, 0x800, 1u);
+    EXPECT_EQ(commit_failed.state, SubmitState::REJECTED);
+    EXPECT_EQ(commit_failed.registered_count, 0u);
+    EXPECT_EQ(commit_failed.error_code, SIMPLER_ERROR_ASYNC_REGISTRATION_FAILED);
+    EXPECT_EQ(writer.publish_count, 1);
+
+    writer = {};
+    writer.finish_fails = true;
+    const auto finish_failed = simpler::comm::async::submit_request(writer, event, 0x800, 1u);
+    EXPECT_EQ(finish_failed.state, SubmitState::PARTIAL_FAILURE);
+    EXPECT_EQ(finish_failed.registered_count, 1u);
+    EXPECT_EQ(writer.fail_count, 1);
+    EXPECT_EQ(writer.publish_count, 1);
+    EXPECT_EQ(writer.tokens.size(), 1u);
+}
+
+TEST(AsyncProtocol, SdmaPollComparesThePostId) {
+    FakeIo io;
+    io.write(0x80, 4);
+    const auto pending = simpler::comm::async::sdma::poll(simpler::comm::async::sdma::post_done_token(0x80, 5), io);
+    const auto ready = simpler::comm::async::sdma::poll(simpler::comm::async::sdma::post_done_token(0x80, 4), io);
+    const auto later = simpler::comm::async::sdma::poll(simpler::comm::async::sdma::post_done_token(0x80, 3), io);
+    const auto invalid = simpler::comm::async::sdma::poll(simpler::comm::async::sdma::post_done_token(0, 4), io);
+    EXPECT_EQ(pending.state, CompletionPollState::PENDING);
+    EXPECT_EQ(ready.state, CompletionPollState::READY);
+    EXPECT_EQ(later.state, CompletionPollState::READY);
+    EXPECT_EQ(invalid.state, CompletionPollState::FAILED);
+    EXPECT_EQ(io.load_u64(0x80), 4u);
+}
+
+TEST(AsyncProtocol, SdmaRetireLeavesTheSharedRecord) {
+    FakeIo io;
+    io.write(0x80, 4);
+    const auto token = simpler::comm::async::sdma::post_done_token(0x80, 4);
+    simpler::comm::async::sdma::Backend::retire(token, io);
+    EXPECT_EQ(io.load_u64(0x80), 4u);
+}
+
+TEST(AsyncProtocol, SdmaRecordsFollowThePostResult) {
+    FakeWriter writer;
+    FakeEvent event;
+    event.records = {
+        FakeRecord{kPostDone, reinterpret_cast<int *>(0x1000), 3},
+        FakeRecord{kPostDone, reinterpret_cast<int *>(0x2000), 3}
+    };
+    auto accepted = commit_fake(writer, event);
+    EXPECT_EQ(accepted.state, SubmitState::ACCEPTED);
+    EXPECT_EQ(accepted.registered_count, 2u);
+    EXPECT_EQ(writer.tokens.size(), 2u);
+    EXPECT_EQ(writer.tokens[0].engine, 0u);
+    EXPECT_EQ(writer.fail_count, 0);
+    EXPECT_EQ(writer.publish_count, 1);
+
+    writer = {};
+    event = {};
+    event.postFailed = true;
+    event.records.clear();
+    auto failed_empty = commit_fake(writer, event);
+    EXPECT_EQ(failed_empty.state, SubmitState::REJECTED);
+    EXPECT_TRUE(writer.tokens.empty());
+    EXPECT_EQ(writer.fail_count, 1);
+    EXPECT_EQ(writer.publish_count, 1);
+
+    writer = {};
+    event.records = {
+        FakeRecord{kPostDone, reinterpret_cast<int *>(0x1000), 3},
+        FakeRecord{kPostDone, reinterpret_cast<int *>(0x2000), 3}
+    };
+    auto failed_kept = commit_fake(writer, event);
+    EXPECT_EQ(failed_kept.state, SubmitState::PARTIAL_FAILURE);
+    EXPECT_EQ(failed_kept.registered_count, 2u);
+    EXPECT_EQ(writer.tokens.size(), 2u);
+
+    writer = {};
+    event = {};
+    event.engine = 9;
+    auto wrong_engine = commit_fake(writer, event);
+    EXPECT_EQ(wrong_engine.state, SubmitState::REJECTED);
+    EXPECT_TRUE(writer.tokens.empty());
+
+    writer = {};
+    event = {};
+    event.handle = 0;
+    event.records.clear();
+    auto zero_handle = commit_fake(writer, event);
+    EXPECT_EQ(zero_handle.state, SubmitState::REJECTED);
+    EXPECT_EQ(zero_handle.error_code, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
+    EXPECT_EQ(writer.error_code(), SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
+    EXPECT_EQ(writer.fail_count, 1);
+    EXPECT_EQ(writer.publish_count, 1);
+
+    writer = {};
+    event = {};
+    event.count_override = kCountError;
+    auto bad_count = commit_fake(writer, event);
+    EXPECT_EQ(bad_count.state, SubmitState::REJECTED);
+    EXPECT_TRUE(writer.tokens.empty());
+
+    writer = {};
+    event = {};
+    event.count_override = 8;
+    writer.capacity = 2;
+    auto over_capacity = commit_fake(writer, event);
+    EXPECT_EQ(over_capacity.state, SubmitState::REJECTED);
+
+    writer = {};
+    event = {};
+    event.records = {
+        FakeRecord{kPostDone, reinterpret_cast<int *>(0x1000), 3}, FakeRecord{0, reinterpret_cast<int *>(0x2000), 3}
+    };
+    auto wrong_kind = commit_fake(writer, event);
+    EXPECT_EQ(wrong_kind.state, SubmitState::PARTIAL_FAILURE);
+    EXPECT_EQ(wrong_kind.registered_count, 1u);
+    EXPECT_EQ(writer.tokens.size(), 1u);
+    EXPECT_EQ(wrong_kind.error_code, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
+
+    writer = {};
+    event = {};
+    event.records = {
+        FakeRecord{kPostDone, reinterpret_cast<int *>(0x1000), 3},
+        FakeRecord{kPostDone, reinterpret_cast<int *>(0x2000), 3}
+    };
+    writer.commit_limit = 1;
+    auto second_commit = commit_fake(writer, event);
+    EXPECT_EQ(second_commit.state, SubmitState::PARTIAL_FAILURE);
+    EXPECT_EQ(second_commit.registered_count, 1u);
+    EXPECT_EQ(writer.tokens.size(), 1u);
+    EXPECT_EQ(second_commit.error_code, SIMPLER_ERROR_ASYNC_REGISTRATION_FAILED);
+    EXPECT_EQ(writer.fail_count, 1);
+    EXPECT_EQ(writer.publish_count, 1);
+}
+
+TEST(AsyncProtocol, SdmaTputCompletesSynchronously) {
+    g_sdma.reset();
+    CountingWriter writer;
+    const auto synchronous = submit_tput(writer, 4);
+    EXPECT_EQ(synchronous.state, SubmitState::COMPLETED_SYNCHRONOUSLY);
+    EXPECT_EQ(synchronous.submitted_count, 1u);
+    EXPECT_EQ(synchronous.registered_count, 0u);
+    EXPECT_EQ(writer.fail_count, 0);
+    EXPECT_EQ(writer.publish_count, 1);
+    EXPECT_TRUE(writer.tokens.empty());
+    EXPECT_EQ(g_sdma.steps, (std::vector<std::string>{"post"}));
+
+    g_sdma.reset();
+    g_sdma.handle = 8;
+    g_sdma.record_count = 1;
+    g_sdma.record_addr = reinterpret_cast<int *>(0x1000);
+    g_sdma.record_expected = 3;
+    CountingWriter recorded;
+    const auto unexpected = submit_tput(recorded, 4);
+    EXPECT_EQ(unexpected.state, SubmitState::ACCEPTED);
+    EXPECT_EQ(unexpected.registered_count, 1u);
+    ASSERT_EQ(recorded.tokens.size(), 1u);
+    EXPECT_EQ(recorded.tokens[0].completion_type, static_cast<int32_t>(CompletionType::SDMA_EVENT_RECORD));
+    EXPECT_EQ(recorded.tokens[0].backend_cookie, 3u);
+    EXPECT_EQ(g_sdma.steps, (std::vector<std::string>{"post", "reserve"}));
+}

@@ -17,19 +17,20 @@
 #include "aicore_completion_mailbox.h"
 #include "common/unified_log.h"
 #include "completion_token.h"
-#include "platform_comm/async/backends/rdma/completion.h"
+#include "comm/async/backends/rdma/completion.h"
 #include "platform_comm/async/io.h"
 #include "runtime_status.h"
 
 namespace pto2::rdma_backend {
 
-inline constexpr uint32_t kHandleRankIdShift = 32;
-inline constexpr uint32_t kCqeBytes = 64;
-inline constexpr uint32_t kCqUpdateCiMask = 0xffffffu;
-inline constexpr uint32_t kRdmaWorkspaceMagic = 0x52444d41u;
-inline constexpr uint32_t kRdmaWorkspaceVersion = 1u;
-inline constexpr uint32_t kRdmaBackendHns1825 = 1u;
-inline constexpr uint32_t kRdmaErrorRank = 0xffffffffu;
+using simpler::comm::async::rdma::is_power_of_two;
+using simpler::comm::async::rdma::kBackendHns1825;
+using simpler::comm::async::rdma::kCqeBytes;
+using simpler::comm::async::rdma::kErrorRank;
+using simpler::comm::async::rdma::kHandleRankShift;
+using simpler::comm::async::rdma::kWorkspaceMagic;
+using simpler::comm::async::rdma::kWorkspaceVersion;
+using simpler::comm::async::rdma::owner_ready;
 
 enum class RdmaDbMode : int32_t {
     INVALID_DB = -1,
@@ -115,28 +116,17 @@ static_assert(sizeof(Hns1825Cqe) == 32, "RDMA CQE ABI drift");
 static_assert(sizeof(RdmaMemInfo) == 24, "RDMA memory-info ABI drift");
 
 inline uint64_t encode_rdma_event_handle(uint32_t dest_rank, uint32_t target_head) {
-    return (static_cast<uint64_t>(dest_rank) << kHandleRankIdShift) | static_cast<uint64_t>(target_head);
+    return (static_cast<uint64_t>(dest_rank) << kHandleRankShift) | static_cast<uint64_t>(target_head);
 }
 
 inline bool is_rdma_error_handle(uint64_t handle) {
-    return static_cast<uint32_t>(handle >> kHandleRankIdShift) == kRdmaErrorRank;
+    return static_cast<uint32_t>(handle >> kHandleRankShift) == kErrorRank;
 }
 
 inline void decode_rdma_event_handle(uint64_t handle, uint32_t &dest_rank, uint32_t &target_head) {
-    dest_rank = static_cast<uint32_t>(handle >> kHandleRankIdShift);
+    dest_rank = static_cast<uint32_t>(handle >> kHandleRankShift);
     target_head = static_cast<uint32_t>(handle & 0xFFFFFFFFu);
 }
-
-inline bool has_reached(uint32_t current, uint32_t target) { return static_cast<int32_t>(current - target) >= 0; }
-
-inline bool is_power_of_two(uint32_t value) { return value != 0 && (value & (value - 1u)) == 0; }
-
-inline bool is_hns1825_cqe_owner_ready(bool owner, uint32_t cur_tail, uint32_t cq_ring) {
-    const bool expected_owner = (cur_tail & cq_ring) == 0;
-    return owner != expected_owner;
-}
-
-inline uint32_t htobe32(uint32_t value) { return __builtin_bswap32(value); }
 
 inline uint32_t load_device_u32(uint64_t addr) {
     auto *ptr = reinterpret_cast<volatile uint32_t *>(static_cast<uintptr_t>(addr));
@@ -272,8 +262,8 @@ inline void log_rdma_cqe_snapshot(
         "[ASYNC_WAIT RDMA entry=%d cond=%d] %s cqe addr=0x%llx owner=%u ready=%u type=0x%x "
         "owner_id_qpn=0x%x op_sr_wqebb=0x%x syndrome=0x%x",
         entry_idx, cond_idx, queue_name, static_cast<unsigned long long>(cqe_addr), static_cast<unsigned>(owner),
-        static_cast<unsigned>(is_hns1825_cqe_owner_ready(owner, cur_tail, cq_ctx.depth)), cqe_type, owner_id_qpn,
-        op_sr_wqebb, static_cast<unsigned>(__atomic_load_n(&cqe->syndrome, __ATOMIC_ACQUIRE))
+        static_cast<unsigned>(owner_ready(owner, cur_tail, cq_ctx.depth)), cqe_type, owner_id_qpn, op_sr_wqebb,
+        static_cast<unsigned>(__atomic_load_n(&cqe->syndrome, __ATOMIC_ACQUIRE))
     );
 }
 
@@ -293,32 +283,6 @@ inline void log_rdma_cq_snapshot(
         static_cast<unsigned long long>(cq_ctx.db_sw_addr), static_cast<unsigned>(ctx_valid)
     );
     log_rdma_cqe_snapshot(queue_name, cq_ctx, cur_tail, cqe_size, entry_idx, cond_idx);
-}
-
-inline void store_device_u32(uint64_t addr, uint32_t value) {
-    auto *ptr = reinterpret_cast<volatile uint32_t *>(static_cast<uintptr_t>(addr));
-    __atomic_store_n(ptr, value, __ATOMIC_RELEASE);
-#if defined(__aarch64__)
-    __asm__ __volatile__("dsb sy" ::: "memory");
-#else
-    __atomic_thread_fence(__ATOMIC_SEQ_CST);
-#endif
-}
-
-inline void update_tail_info(const RdmaCqCtx &cq_ctx, const RdmaWqCtx &wq_ctx, uint32_t cur_tail) {
-    if (cq_ctx.tail_addr != 0) {
-        store_device_u32(cq_ctx.tail_addr, cur_tail);
-    }
-    if (cq_ctx.db_sw_addr != 0) {
-        store_device_u32(cq_ctx.db_sw_addr, htobe32(cur_tail & kCqUpdateCiMask));
-    }
-    // The SQ tail mirror holds the CQ consumer index (pto-isa RingCqDoorbell
-    // writes both mirrors from the same curTail). Advancing it here keeps the
-    // AICore post path's head-minus-tail drain check from seeing a stale
-    // near-full queue after the AICPU poller has already consumed completions.
-    if (wq_ctx.tail_addr != 0) {
-        store_device_u32(wq_ctx.tail_addr, cur_tail);
-    }
 }
 
 inline void
@@ -354,8 +318,8 @@ log_rdma_event_handle_snapshot(uint64_t event_handle, uint64_t workspace_addr, i
         static_cast<unsigned long long>(rq_ptr), static_cast<unsigned long long>(scq_ptr),
         static_cast<unsigned long long>(rcq_ptr), static_cast<unsigned long long>(mem_ptr)
     );
-    if (magic != kRdmaWorkspaceMagic || version != kRdmaWorkspaceVersion || backend != kRdmaBackendHns1825 ||
-        qp_num == 0 || dest_rank >= rank_count || sq_ptr == 0 || scq_ptr == 0) {
+    if (magic != kWorkspaceMagic || version != kWorkspaceVersion || backend != kBackendHns1825 || qp_num == 0 ||
+        dest_rank >= rank_count || sq_ptr == 0 || scq_ptr == 0) {
         return;
     }
 
@@ -404,7 +368,5 @@ struct LogFailedCqe {
         );
     }
 };
-
-inline void retire_rdma_event_handle(uint64_t /*event_handle*/, uint64_t /*workspace_addr*/) {}
 
 }  // namespace pto2::rdma_backend

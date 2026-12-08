@@ -162,7 +162,7 @@ inline pto::comm::AsyncEvent post_urma_gather(
 );
 }  // namespace simpler::urma
 
-#include "urma/urma_request.h"
+#include "comm/async/backends/urma/detail/request.h"
 namespace urma_test {
 struct SessionBuildResult {
     uint32_t jetty_base{2};
@@ -256,6 +256,14 @@ bool BuildAsyncSession(uint8_t *workspace, uint32_t peer, AsyncSession &session)
     session.destRankId = peer;
     return true;
 }
+
+}  // namespace pto::comm
+
+namespace simpler::urma {
+bool queue_row_for(uint8_t *workspace, uint32_t peer, uint32_t jetty, uint32_t &row);
+}  // namespace simpler::urma
+
+namespace pto::comm {
 
 template <typename Dst, typename Src>
 AsyncEvent post_for_test(bool put, Dst dst, Src src, const AsyncSession &session, uint32_t peer) {

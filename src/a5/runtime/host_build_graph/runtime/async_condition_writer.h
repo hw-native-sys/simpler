@@ -13,7 +13,7 @@
 
 #include "async_completion_types.h"
 #include "host_build_graph/completion_token.h"
-#include "platform_comm/ccu/ccu_native_abi.h"
+#include "comm/ccu/ccu_native_abi.h"
 
 namespace pto2::resident {
 
