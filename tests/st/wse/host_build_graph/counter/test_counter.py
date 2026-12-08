@@ -19,12 +19,16 @@ from simpler.task_interface import CallConfig, DataType, TaskArgs, TensorArgType
 from simpler.worker import Worker
 
 from tests.st.wse.host_build_graph.fixed_sram_layout import copy_from, copy_to, layout_view, release_view
-from tests.st.wse.host_build_graph.scene_helpers import build_callable
+from tests.st.wse.host_build_graph.scene_helpers import (
+    DEFAULT_CORES,
+    DEFAULT_PES_PER_CORE,
+    DEFAULT_TOTAL_PES,
+    build_callable,
+)
 from tests.st.wse.host_build_graph.tile_operations.test_execution import load_gate
 
 pytestmark = [pytest.mark.platforms(["wsesim"]), pytest.mark.runtime("host_build_graph"), pytest.mark.device_count(1)]
 HERE = Path(__file__).parent
-PES_PER_CORE = 4
 PRODUCERS, CONSUMERS, ROUNDS = 2, 2, 3
 
 
@@ -66,8 +70,10 @@ def check(worker, buffers, tensors, base, cores, path, split, *, placements=None
     if placements is None:
         placements = [[0, 0], [0, 1], [1, 0], [1, 1]]
     producer_rows = [pe for _, pe in placements[:PRODUCERS]]
-    consumer_rows = [PES_PER_CORE + pe for _, pe in placements[PRODUCERS:]]
-    assert tensors[1].tolist() == [base + ROUNDS * 100 + pe if pe in producer_rows else 0 for pe in range(PES_PER_CORE)]
+    consumer_rows = [DEFAULT_PES_PER_CORE + pe for _, pe in placements[PRODUCERS:]]
+    assert tensors[1].tolist() == [
+        base + ROUNDS * 100 + pe if pe in producer_rows else 0 for pe in range(DEFAULT_PES_PER_CORE)
+    ]
     (path / "counter-results.json").write_text(
         json.dumps(
             {
@@ -98,7 +104,7 @@ def check(worker, buffers, tensors, base, cores, path, split, *, placements=None
             range((g - 1) * CONSUMERS + 1, g * CONSUMERS + 1)
         )
     assert all(rows[c][0][2] == 1 for c in consumer_rows)
-    for index in set(range(2 * PES_PER_CORE)) - set(producer_rows + consumer_rows):
+    for index in set(range(2 * DEFAULT_PES_PER_CORE)) - set(producer_rows + consumer_rows):
         assert rows[index] == [[99999] * 6 for _ in range(ROUNDS)]
     events = [json.loads(line) for line in (path / "wse_events.jsonl").read_text().splitlines()]
     for kind in (16, 17):
@@ -122,8 +128,8 @@ def config_for(path):
     return config
 
 
-@pytest.mark.parametrize("cores,split", [(40, False), (0, False), (40, True)])
-def test_counter_graph_rebind_and_reuse(tmp_path, st_platform, cores, split):
+@pytest.mark.parametrize("split", [False, True])
+def test_counter_graph_rebind_and_reuse(tmp_path, st_platform, split):
     worker = Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=0)
     try:
         worker.init()
@@ -137,7 +143,7 @@ def test_counter_graph_rebind_and_reuse(tmp_path, st_platform, cores, split):
                         copy_to(worker, buffer, tensor)
                 path = tmp_path / f"{repeat}-{reuse}"
                 worker.run(handle, args, config_for(path))
-                epochs.append(check(worker, buffers, tensors, base, cores or 40, path, split))
+                epochs.append(check(worker, buffers, tensors, base, DEFAULT_CORES, path, split))
             for buffer in buffers:
                 release_view(worker, buffer)
             # Clearing the case's placement cursors leaves the Worker's SRAM windows alive.
@@ -157,8 +163,8 @@ def test_counter_graph_rebind_and_reuse(tmp_path, st_platform, cores, split):
 def prepare_values(base):
     return [
         torch.tensor([991, 992, base, 0, 0, 993], dtype=torch.uint64),
-        torch.zeros(PES_PER_CORE, dtype=torch.uint64),
-        torch.full((2 * PES_PER_CORE, ROUNDS, 6), 99999, dtype=torch.uint64),
+        torch.zeros(DEFAULT_PES_PER_CORE, dtype=torch.uint64),
+        torch.full((2 * DEFAULT_PES_PER_CORE, ROUNDS, 6), 99999, dtype=torch.uint64),
     ]
 
 
@@ -176,14 +182,14 @@ def test_counter_wait_timeout_and_close(tmp_path, st_platform):
             run.wait(timeout=0.01)
         gate.release_probe()
         run.wait()
-        check(worker, buffers, tensors, 29, 40, path, True)
+        check(worker, buffers, tensors, 29, DEFAULT_CORES, path, True)
         args2, _, _ = prepare(worker, 41, False)
         worker.submit(handle, args2, config_for(tmp_path / "close"))
         worker.close()
         closed = [json.loads(line) for line in (tmp_path / "close/wse_events.jsonl").read_text().splitlines()][1:]
         assert len([e for e in closed if e["kind"] == 9]) == 1
-        assert len([e for e in closed if e["kind"] == 8]) == 40
-        assert len([e for e in closed if e["kind"] == 7]) == 160
+        assert len([e for e in closed if e["kind"] == 8]) == DEFAULT_CORES
+        assert len([e for e in closed if e["kind"] == 7]) == DEFAULT_TOTAL_PES
     finally:
         gate.release_probe()
         worker.close()
@@ -211,7 +217,7 @@ def test_counter_pending_runs_and_device_isolation(tmp_path, st_platform):
                 )
             for run, buffers, tensors, base, path in reversed(pending):
                 run.wait()
-                check(worker, buffers, tensors, base, 40, path, True)
+                check(worker, buffers, tensors, base, DEFAULT_CORES, path, True)
                 for buffer in buffers:
                     release_view(worker, buffer)
             worker.unregister(handle)
@@ -230,7 +236,7 @@ def test_counter_rejects_round_target_overflow(tmp_path, st_platform):
         for buffer, tensor in zip(buffers, tensors, strict=True):
             copy_from(worker, tensor, buffer)
         assert tensors[0].tolist() == [991, 992, base, 0, 0, 993]
-        assert tensors[1].tolist() == [0] * PES_PER_CORE
+        assert tensors[1].tolist() == [0] * DEFAULT_PES_PER_CORE
         assert [row[0][0] for row in tensors[2].tolist()] == [(1 << 64) - 4, (1 << 64) - 4, 99999, 99999] * 2
         for buffer in buffers:
             release_view(worker, buffer)

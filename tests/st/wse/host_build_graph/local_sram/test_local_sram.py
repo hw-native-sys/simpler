@@ -20,7 +20,12 @@ from simpler.worker import Worker
 from simpler_setup.scene_test import _bound_host_logs
 from tests.st.wse.host_build_graph.counter import test_counter as counter
 from tests.st.wse.host_build_graph.fixed_sram_layout import copy_from, copy_to, layout_view, release_view
-from tests.st.wse.host_build_graph.scene_helpers import build_callable
+from tests.st.wse.host_build_graph.scene_helpers import (
+    DEFAULT_CORES,
+    DEFAULT_PES_PER_CORE,
+    DEFAULT_TOTAL_PES,
+    build_callable,
+)
 from tests.st.wse.host_build_graph.test_fixed_sram import fixed_layout
 
 pytestmark = [pytest.mark.platforms(["wsesim"]), pytest.mark.runtime("host_build_graph"), pytest.mark.device_count(1)]
@@ -77,12 +82,12 @@ def test_fixed_sram_bounds_and_backing_lifetime(st_platform):
 
 
 def test_sram_counter_replay_and_residency(tmp_path, st_platform):
-    counter.test_counter_graph_rebind_and_reuse(tmp_path, st_platform, 40, True)
+    counter.test_counter_graph_rebind_and_reuse(tmp_path, st_platform, True)
     records = list(tmp_path.rglob("wse_sram.json"))
     assert len(records) == 4
     for path in records:
         record = json.loads(path.read_text())
-        assert record["configuration"][:2] == [40, 4]
+        assert record["configuration"][:2] == [DEFAULT_CORES, DEFAULT_PES_PER_CORE]
         names = {s["name"] for s in record["sections"]}
         assert names == {
             "local_task",
@@ -141,14 +146,15 @@ def memory_args(worker, blocks, owner, stride=1, *, native=True, skew=False):
     return args, buffers, tensors
 
 
-@pytest.mark.parametrize("blocks", [5, 40, 160, 163])
+@pytest.mark.parametrize("blocks", [5, DEFAULT_CORES, DEFAULT_TOTAL_PES, DEFAULT_TOTAL_PES + 3])
 def test_sram_remote_owner_and_cross_kernel(tmp_path, st_platform, blocks):
     worker = Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=0)
     worker.init()
     try:
         handle = worker.register(build_memory_probe(st_platform))
-        stride = 2 if blocks == 160 else 1
-        args, windows, tensors = memory_args(worker, blocks, 39, stride)
+        owner = DEFAULT_CORES - 1
+        stride = 2 if blocks == DEFAULT_TOTAL_PES else 1
+        args, windows, tensors = memory_args(worker, blocks, owner, stride)
         worker.run(handle, args, counter.config_for(tmp_path))
         for window, tensor in zip(windows, tensors, strict=True):
             copy_from(worker, tensor, window)
@@ -158,7 +164,7 @@ def test_sram_remote_owner_and_cross_kernel(tmp_path, st_platform, blocks):
                 expected[1 + block * stride] = 100 + index + block
             assert tensors[index].tolist() == expected
         rows = tensors[2].reshape(blocks, 2, 4).tolist()
-        assert rows == [[[39, 0, block % 40, 0]] * 2 for block in range(blocks)]
+        assert rows == [[[owner, 0, block % DEFAULT_CORES, 0]] * 2 for block in range(blocks)]
         for window in windows:
             release_view(worker, window)
         worker.unregister(handle)

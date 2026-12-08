@@ -42,7 +42,7 @@ LINX CPU instruction set. The cache key includes compiler flags and kernel heade
 
 The device model is defined by
 [`platform/config/default_simulation.json`](../platform/config/default_simulation.json).
-The default has 40 Cores, four PEs per Core, and 100 MiB SRAM per Core, including
+The default has 36 Cores (Core 0 through Core 35), four PEs per Core, and 100 MiB SRAM per Core, including
 a 256 KiB runtime reservation. Change this build input and rebuild to use another
 fixed device model. Configuration is not changed through Python during execution.
 

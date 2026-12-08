@@ -43,7 +43,6 @@ void protocol(const GraphTaskArgs &args, const Deployment &deployment) {
 }  // namespace
 extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &) { return {.expected_arg_count = 9}; }
 extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &a) {
-    if (rt_available_core_count() != 40) throw std::invalid_argument("counter deployment requires forty active cores");
     GraphTaskArgs graph;
     for (int i = 0; i < 3; ++i)
         graph.add_inout(a.tensor(i).ref());
