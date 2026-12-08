@@ -22,21 +22,13 @@ GM 同址读取也有争用，故同一次推进中的合法观察值应带身�
 CntNotify DONE 与后续其他 STARS Wait 均须保持本页的 epoch、MIX/sync_start、defer_wait 与退休语义，
 加 `nop` 限制空轮询入口带宽；当前 SPR 握手不构成通用 event 分配机制。
 
-## 从设备入口到 launch gate
+## 现行日历的启动与退出
 
-Host 在 orchestration 完成后发布紧凑任务镜像、Graph readonly 计划、完整 Call/Binding 和控制区。
-启动 descriptor 给出 resident mode、worker context base 和可信 extent；AICore 在握手前不访问尚未发布的 scheduler backing。
+1. Host 绑定日历镜像、Call、依赖计数和本轮生命周期 CntNotify。每个 AIC/AIV 在上报物理身份前采样生命周期字。有 MIX 时，AIV0 先完成本簇 SSBUF 信号初始化。
+2. AICPU 收齐并校验报告，准备就绪后由 leader 向生命周期 CntNotify 的 SET 地址写入下一偶数代 START。各核观察到新代后按各自日历执行，逐行满足依赖和会合条件。
+3. AICPU 在同一地址发布本代 EXIT。已接纳的核将本核 teardown 请求中的 nonce 回写 COND。分区收齐应答或到达截止时间后，逐核释放应答匹配的核。缺失窗口或应答时保留仍可能被使用的 backing。
 
-1. AIC/AIV 报告物理身份与 run epoch。无效 descriptor 进入失败启动清退。
-2. AICPU 接收完整的 AIC/两 AIV cluster，校验拓扑及实际执行需求，填入每个 worker 的 context。
-3. 有 READY CntNotify 时，每个 worker 在上报身份前先读取该寄存器。AICPU 接受本轮全部上报并配置 context 后，由一个线程翻转该值。worker 看到变化后按自己的索引读取 context。连续重放可复用同一寄存器，每轮只翻转一次。未取得寄存器时，AICPU 逐核在 GM 发布地址和 READY。每个 worker acquire 后校验 view、epoch、extent、catalog、prepared layout 和 cluster peers。
-4. Worker 核对冻结目录和实际拓扑；MIX 场景的 AIV0 初始化本簇 SSBUF，经发布屏障后在独立的 INIT CntNotify 中置本簇位。AIC 与 AIV1 观察本簇位并执行接收屏障，再使用 SSBUF。AICPU 在发布 context 之前清零 INIT 字；资源不足时使用已有的 GM INIT 协议。
-5. 各物理 lane 有界地准备首批工作，AIC 和 AIV1 分别报告自己的完成位。
-6. AIV0 完成本簇补给并确认两个伙伴的完成位后，在本次运行专用的 32 位 CntNotify 中置本簇的位。AICPU 在发布 context 前清零，待所有参与簇位置齐后放行。缺少寄存器或簇数超过 32 时沿用 GM 到达计数及 `bootstrap_complete`。首轮准备失败走错误路径。
-7. AICPU 打开唯一 DMB launch gate。该 gate 打开前，已取得 Call 或 READY slot 的核也不能调用 kernel。
-
-READY 是配置发布点。它取代重复的角色标记，不能用零索引表示某个核尚未初始化。
-run 复用重新观察当前 epoch 的 context/Call，不沿用前一轮的核内配置。
+[现行启动与失败清退](../../a5-hbg-aicore-walkthrough/01-initialization.md)
 
 ## Graph 展开与控制进展
 

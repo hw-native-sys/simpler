@@ -393,7 +393,7 @@ TEST_F(CalendarDeferTest, GraphPhaseWaitProtectsReusedPackedOutput) {
     ASSERT_NE(std::align(alignof(CalendarDispatch), bytes, calendar, capacity), nullptr);
     std::memcpy(calendar, image.bytes.data(), bytes);
     const auto execute_next = [&] {
-        return execute_profiled_range(producer, static_cast<const uint8_t *>(calendar), bytes, next_range, 0, 1, 0);
+        return execute_profiled_range(producer, static_cast<const uint8_t *>(calendar), bytes, next_range, 0, 1);
     };
 
     // Interrupt the simulated wait while the first Graph still owns the output.
@@ -435,40 +435,36 @@ TEST_F(CalendarDeferTest, TwoSuccessorsSettleEveryDeferredGroupOnce) {
     EXPECT_GE(second_sample.defer_completion, second_sample.defer_register);
 }
 
-TEST_F(CalendarDeferTest, PeerWaitSeparatesExitCancellationFromInvalidMetadata) {
+TEST_F(CalendarDeferTest, PacedWaitSeparatesExitCancellationFromInvalidMetadata) {
     struct Program {
         CalendarRangeHeader header;
         CalendarExecutionRow row;
         CalendarDispatch dispatch;
         CalendarWait waits[2];
-        CalendarPeerExtra peer;
+        CalendarExecutionExtra extra;
     } program{};
     DispatchPayload arguments{};
-    const PercounterKernelFunc unexpected_kernel = [](int64_t *) {
-        ADD_FAILURE() << "wait must prevent entry";
+    const PercounterKernelFunc kernel = [](int64_t *args) {
+        ++args[0];
     };
-    program.dispatch.kernel_entry = reinterpret_cast<uint64_t>(unexpected_kernel);
+    program.dispatch.kernel_entry = reinterpret_cast<uint64_t>(kernel);
     program.dispatch.args_address = reinterpret_cast<uint64_t>(&arguments);
     program.row.block_count = 1;
-    program.row.flags = CALENDAR_EXEC_PEER;
+    program.row.flags = CALENDAR_EXEC_PACED_WAIT;
     program.row.wait_count = 2;
-    program.dispatch.extra_offset = offsetof(Program, peer) - offsetof(Program, dispatch);
-    program.peer.input_count = 2;
+    program.dispatch.extra_offset = offsetof(Program, extra) - offsetof(Program, dispatch);
     program.dispatch.waits_offset = offsetof(Program, waits) - offsetof(Program, dispatch);
     program.waits[0] = wait;
     program.waits[1] = {reinterpret_cast<uint64_t>(&shell_done) | CALENDAR_WAIT_NOTIFY, 1};
     PercounterSsbufRegion cluster{};
     producer.bind_ssbuf(&cluster);
-    CalendarPeerEndpoint endpoint{};
-    endpoint.input_count = 2;
-    producer.peer_endpoints = &endpoint;
     CalendarRange range{};
     range.rows_offset = offsetof(Program, row);
     range.row_count = 1;
     range.binding_offset = offsetof(Program, dispatch);
     const auto run = [&] {
         return execute_profiled_range(
-            producer, reinterpret_cast<const uint8_t *>(&program), sizeof(program), range, 0, 0, 0
+            producer, reinterpret_cast<const uint8_t *>(&program), sizeof(program), range, 0, 0
         );
     };
 
@@ -476,10 +472,23 @@ TEST_F(CalendarDeferTest, PeerWaitSeparatesExitCancellationFromInvalidMetadata) 
     EXPECT_FALSE(run());
     EXPECT_EQ(control.lane_error, 0U);
 
-    endpoint.input_count = 1;
+    EXPECT_EQ(arguments.args[0], 0U);
+    done = 1;
     EXPECT_FALSE(run());
+    EXPECT_EQ(arguments.args[0], 0U);
+    EXPECT_EQ(control.lane_error, 0U);
+
+    lifecycle = 0;
+    shell_done = 1;
+    ASSERT_TRUE(run());
+    EXPECT_EQ(arguments.args[0], 1U);
+    EXPECT_EQ(control.lane_error, 0U);
+
+    program.row.wait_count = 3;
+    EXPECT_FALSE(run());
+    EXPECT_EQ(arguments.args[0], 1U);
     EXPECT_EQ(control.lane_error, static_cast<uint64_t>(SchedulerGraphResult::INVALID_ARGUMENTS));
-    EXPECT_EQ(control.lane_error_task, program.peer.execution.task_id + 1U);
+    EXPECT_EQ(control.lane_error_task, program.extra.task_id + 1U);
 }
 
 TEST_F(CalendarDeferTest, WaitAcceptsAnInputThatBecomesReadyBeforeTheNextExitPoll) {
@@ -541,14 +550,14 @@ TEST_F(CalendarDeferTest, RejectsInvalidCallableBeforeCheckingItsInputWait) {
     producer.bind_ssbuf(&cluster);
 
     EXPECT_FALSE(
-        execute_profiled_range(producer, reinterpret_cast<const uint8_t *>(&program), sizeof(program), range, 0, 0, 0)
+        execute_profiled_range(producer, reinterpret_cast<const uint8_t *>(&program), sizeof(program), range, 0, 0)
     );
     EXPECT_EQ(control.lane_error, static_cast<uint64_t>(SchedulerGraphResult::INVALID_CALLABLE));
     EXPECT_EQ(control.lane_error_task, 8U);
     EXPECT_EQ(done, 0U);
 }
 
-TEST_F(CalendarDeferTest, ReadyRowsCompleteWithoutSamplingExitOrPeerErrors) {
+TEST_F(CalendarDeferTest, ReadyRowsCompleteWithoutSamplingExit) {
     struct Program {
         CalendarRangeHeader header;
         CalendarExecutionRow rows[65];
@@ -574,7 +583,7 @@ TEST_F(CalendarDeferTest, ReadyRowsCompleteWithoutSamplingExitOrPeerErrors) {
     lifecycle = AICORE_LIFECYCLE_EXIT_BIT;
 
     EXPECT_TRUE(
-        execute_profiled_range(producer, reinterpret_cast<const uint8_t *>(&program), sizeof(program), range, 0, 0, 0)
+        execute_profiled_range(producer, reinterpret_cast<const uint8_t *>(&program), sizeof(program), range, 0, 0)
     );
     EXPECT_EQ(done, std::size(program.rows));
     EXPECT_EQ(control.lane_error, static_cast<uint64_t>(SchedulerGraphResult::TIMEOUT));
@@ -594,9 +603,9 @@ TEST_F(CalendarDeferTest, ReadyRowsCompleteWithoutSamplingExitOrPeerErrors) {
     };
     program.dispatch.kernel_entry = reinterpret_cast<uint64_t>(observe_window);
     range.flags = CALENDAR_RANGE_PLAIN_CALLS;
-    constexpr auto execute_plain_range = percounter_calendar_execute_range<false, false, false, true>;
+    constexpr auto execute_plain_range = percounter_calendar_execute_range<false, false, true>;
     ASSERT_TRUE(
-        execute_plain_range(producer, reinterpret_cast<const uint8_t *>(&program), sizeof(program), range, 0, 0, 0)
+        execute_plain_range(producer, reinterpret_cast<const uint8_t *>(&program), sizeof(program), range, 0, 0)
     );
     EXPECT_EQ(done, std::size(program.rows));
     EXPECT_FALSE(observed_intermediate_end);
@@ -640,7 +649,7 @@ TEST_F(CalendarDeferTest, ExitDuringOrdinaryKernelAllowsReadyRowsToPublishTiming
     producer.task_records = records.data();
 
     EXPECT_TRUE(
-        execute_profiled_range(producer, reinterpret_cast<const uint8_t *>(&program), sizeof(program), range, 0, 0, 0)
+        execute_profiled_range(producer, reinterpret_cast<const uint8_t *>(&program), sizeof(program), range, 0, 0)
     );
     EXPECT_EQ(lifecycle, AICORE_LIFECYCLE_EXIT_BIT);
     EXPECT_EQ(control.lane_error, 0U);
@@ -681,7 +690,7 @@ TEST_F(CalendarDeferTest, ExitDuringPmuCollectionAllowsTaskAndShellCredits) {
     PercounterSsbufRegion cluster{};
     producer.bind_ssbuf(&cluster);
     EXPECT_TRUE(
-        execute_profiled_range(producer, reinterpret_cast<const uint8_t *>(&program), sizeof(program), range, 0, 0, 0)
+        execute_profiled_range(producer, reinterpret_cast<const uint8_t *>(&program), sizeof(program), range, 0, 0)
     );
     EXPECT_EQ(program.pmu.publication, CalendarPmuPublication::Executed);
     EXPECT_EQ(*producer.lifecycle_notify, AICORE_LIFECYCLE_EXIT_BIT);
@@ -690,27 +699,24 @@ TEST_F(CalendarDeferTest, ExitDuringPmuCollectionAllowsTaskAndShellCredits) {
     EXPECT_EQ(shell_done, 1U);
 }
 
-TEST_F(CalendarDeferTest, SinglePeerWaitRequiresItsBoundCompletionEvenWithAMatchingOldToken) {
+TEST_F(CalendarDeferTest, PacedWaitRequiresItsBoundCompletion) {
     struct Program {
         CalendarRangeHeader header;
         CalendarExecutionRow row;
         CalendarDispatch dispatch;
         CalendarWait wait;
-        CalendarPeerExtra peer;
+        CalendarExecutionExtra extra;
     } program{};
-    program.row = {0, 0, 0, 1, 1, CALENDAR_EXEC_PEER};
+    program.row = {0, 0, 0, 1, 1, CALENDAR_EXEC_PACED_WAIT};
     DispatchPayload arguments{};
     const PercounterKernelFunc kernel = [](int64_t *args) {
         ++args[0];
     };
     program.dispatch = {
         reinterpret_cast<uint64_t>(kernel), reinterpret_cast<uint64_t>(&arguments), 0,
-        offsetof(Program, wait) - offsetof(Program, dispatch), offsetof(Program, peer) - offsetof(Program, dispatch)
+        offsetof(Program, wait) - offsetof(Program, dispatch), offsetof(Program, extra) - offsetof(Program, dispatch)
     };
-    program.peer.input_count = 1;
     program.wait = {reinterpret_cast<uint64_t>(&done) | CALENDAR_WAIT_DEFER, (uint64_t{25} << 24) | 3};
-    CalendarPeerEndpoint endpoint{0, 2, 1};
-    producer.peer_endpoints = &endpoint;
     PercounterSsbufRegion cluster{};
     producer.bind_ssbuf(&cluster);
     CalendarRange range{};
@@ -719,26 +725,22 @@ TEST_F(CalendarDeferTest, SinglePeerWaitRequiresItsBoundCompletionEvenWithAMatch
     range.binding_offset = offsetof(Program, dispatch);
     const auto run = [&] {
         return execute_profiled_range(
-            producer, reinterpret_cast<const uint8_t *>(&program), sizeof(program), range, 0, 0, 0
+            producer, reinterpret_cast<const uint8_t *>(&program), sizeof(program), range, 0, 0
         );
     };
 
-    // The previous launch's write lands after startup sampled zero and selected token two.
-    write_reg(RegId::DATA_MAIN_BASE, endpoint.token_base);
     done = defer_bit | 2;
     lifecycle = AICORE_LIFECYCLE_EXIT_BIT;
     EXPECT_FALSE(run());
     EXPECT_EQ(arguments.args[0], 0);
     EXPECT_EQ(control.lane_error, 0U);
 
-    // The current launch's third credit suffices even if its DMB write has yet to arrive.
-    write_reg(RegId::DATA_MAIN_BASE, 0);
     done = defer_bit | 3;
     EXPECT_TRUE(run());
     EXPECT_EQ(arguments.args[0], 1);
     EXPECT_EQ(control.lane_error, 0U);
 
-    program.row.wait_count = 0;
+    program.row.wait_count = 3;
     EXPECT_FALSE(run());
     EXPECT_EQ(arguments.args[0], 1);
     EXPECT_EQ(control.lane_error, static_cast<uint64_t>(SchedulerGraphResult::INVALID_ARGUMENTS));
@@ -765,63 +767,18 @@ TEST_F(CalendarDeferTest, WaveWaitRetainsSettlementForAnOutstandingCondition) {
     EXPECT_EQ(control.async_settled, 1U);
 }
 
-TEST_F(CalendarDeferTest, PeerReturnHintDoesNotReplaceDeferredCompletion) {
+TEST_F(CalendarDeferTest, PacedWaitSettlesDeferredCompletion) {
     seal(sample);
-    write_reg(RegId::DATA_MAIN_BASE, 2);
     lifecycle = AICORE_LIFECYCLE_EXIT_BIT;
-    EXPECT_FALSE((percounter_wait_paced_inputs<1, true>(producer, &wait, 2, 0)));
+    EXPECT_FALSE((percounter_wait_paced_inputs<1>(producer, &wait, 0)));
     EXPECT_EQ(done, defer_bit);
     EXPECT_EQ(control.lane_error, 0U);
 
     lifecycle = 0;
     signal = 1;
-    write_reg(RegId::DATA_MAIN_BASE, 0);
-    ASSERT_TRUE((percounter_wait_paced_inputs<1, true>(producer, &wait, 2, 0)));
+    ASSERT_TRUE((percounter_wait_paced_inputs<1>(producer, &wait, 0)));
     EXPECT_EQ(done, defer_bit | 1U);
     EXPECT_EQ(control.async_settled, 1U);
-}
-
-TEST_F(CalendarDeferTest, PrunedSingleTargetHintsKeepOrdinaryReturnsBehindDone) {
-    uint32_t dmb = 0;
-    CalendarPeerEndpoint endpoint{reinterpret_cast<uint64_t>(&dmb), 0, CALENDAR_PEER_SPMD_ENDPOINT};
-    producer.cluster_count = 1;
-    producer.peer_endpoints = &endpoint;
-    CalendarSpmdPeerExtra peer{};
-    peer.target_count = 1;
-    peer.token_begin = 1;
-    peer.completion = {wait.read_cmd, 8};
-    for (done = 1; done <= 8; ++done) {
-        ASSERT_TRUE(percounter_send_spmd_return_hint(producer, nullptr, 0, peer, done - 1, 1, 0, false));
-        EXPECT_EQ(dmb, done < 8 ? 0U : 23U);
-    }
-    done = 1;
-    ASSERT_TRUE(percounter_send_spmd_return_hint(producer, nullptr, 0, peer, 0, 1, 0, true));
-    EXPECT_EQ(dmb, 2U);
-    peer.completion = {};
-    ASSERT_TRUE(percounter_send_spmd_return_hint(producer, nullptr, 0, peer, 1, 1, 0, false));
-    EXPECT_EQ(dmb, 5U);
-}
-
-TEST_F(CalendarDeferTest, SpmdCompletionWaitKeepsLocalGateAndDmbFallback) {
-    CalendarPeerEndpoint endpoint{0, 2, CALENDAR_PEER_SPMD_ENDPOINT};
-    producer.peer_endpoints = &endpoint;
-    const auto local_ready = [] {
-        return true;
-    };
-    const auto local_stopped = [] {
-        return false;
-    };
-
-    done = defer_bit | 1;
-    write_reg(RegId::DATA_MAIN_BASE, 0);
-    EXPECT_FALSE(percounter_wait_spmd_input<true>(producer, &wait, 1, 0, 0, local_stopped));
-    EXPECT_TRUE(percounter_wait_spmd_input<true>(producer, &wait, 1, 0, 0, local_ready));
-
-    done = 0;
-    write_reg(RegId::DATA_MAIN_BASE, endpoint.token_base);
-    lifecycle = AICORE_LIFECYCLE_EXIT_BIT;
-    EXPECT_FALSE(percounter_wait_spmd_input<true>(producer, &wait, 1, 0, 0, local_ready));
-    EXPECT_EQ(control.lane_error, 0U);
 }
 
 TEST_F(CalendarDeferTest, SharesADeferredCompletionOnlyAfterTheOwnerHasObservedIt) {
@@ -864,9 +821,7 @@ TEST_F(CalendarDeferTest, SharesADeferredCompletionOnlyAfterTheOwnerHasObservedI
         range.row_count = 1;
         range.binding_offset = offsetof(Program, binding);
         range.sequence_base = phase_base;
-        return execute_profiled_range(
-            lane, reinterpret_cast<const uint8_t *>(&program), sizeof(program), range, 0, 0, lane.cluster_lane
-        );
+        return execute_profiled_range(lane, reinterpret_cast<const uint8_t *>(&program), sizeof(program), range, 0, 0);
     };
     // Only the owner may service the defer. It must be able to reach the
     // kernel even though the follower has not entered this phase.
@@ -993,9 +948,7 @@ TEST_F(CalendarDeferTest, ASharedFusedOwnerKeepsItsOwnDeferredHelperAndRangeOrdi
         range.binding_offset = offsetof(Program, binding);
         range.sequence_base = phase_base;
         range.phase_row_offset = phase_offset;
-        return execute_profiled_range(
-            lane, reinterpret_cast<const uint8_t *>(&program), sizeof(program), range, 0, 0, lane.cluster_lane
-        );
+        return execute_profiled_range(lane, reinterpret_cast<const uint8_t *>(&program), sizeof(program), range, 0, 0);
     };
     lifecycle = AICORE_LIFECYCLE_EXIT_BIT;
     EXPECT_FALSE(run(follower, 1, 2));

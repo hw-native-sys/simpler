@@ -12,6 +12,9 @@
 #include "device.h"
 
 extern "C" __aicore__ __attribute__((always_inline)) void kernel_entry(__gm__ int64_t *args) {
-    if (peer_hint_test::receiver_checked_pending(args, true))
-        peer_hint_test::publish(peer_hint_test::state(args) + peer_hint_test::kSignal, 1);
+    auto *state = handoff_test::state(args);
+    const int32_t produced = handoff_test::observe(state + handoff_test::kProduced);
+    const int32_t signal = handoff_test::observe(state + handoff_test::kSignal);
+    state[handoff_test::kConsumed] = produced + 1;
+    handoff_test::publish(state + handoff_test::kObservedSignal, signal);
 }

@@ -171,13 +171,12 @@ append_calendar_argument_key(CalendarKey &key, int32_t scalars, int32_t tensors,
 }
 
 inline CalendarKey make_calendar_key(
-    const Runtime &runtime, const std::vector<TaskInput> &tasks, const std::vector<SchedulerTaskMetadata> &metadata,
-    bool enable_peer_hints
+    const Runtime &runtime, const std::vector<TaskInput> &tasks, const std::vector<SchedulerTaskMetadata> &metadata
 ) {
     const auto &args = runtime.get_orch_args();
     CalendarKey key{
         static_cast<uint64_t>(runtime.get_worker_count()), static_cast<uint64_t>(args.scalar_count()),
-        static_cast<uint64_t>(args.tensor_count()), static_cast<uint64_t>(tasks.size()), enable_peer_hints
+        static_cast<uint64_t>(args.tensor_count()), static_cast<uint64_t>(tasks.size())
     };
     append_calendar_argument_key(
         key, args.scalar_count(), args.tensor_count(),
@@ -236,7 +235,6 @@ struct CalendarTraining {
     bool owns_training{false};
     bool allow_fused_fanins{false};
     bool allow_cross_group_handoffs{true};
-    bool enable_peer_hints{false};
 
     ~CalendarTraining() {
         if (!owns_training) return;
@@ -386,9 +384,7 @@ struct CalendarTraining {
         if (report_ideal) ideal_candidates.emplace_back(selected_variant, baseline);
         const auto consider = [&](const char *name, const std::shared_ptr<CalendarPlan> &candidate) {
             PreparedOrdinaryCalendar prepared;
-            if (score_protocol &&
-                !prepare_ordinary_calendar(phase, *candidate, cluster_count, prepared, enable_peer_hints))
-                return;
+            if (score_protocol && !prepare_ordinary_calendar(phase, *candidate, cluster_count, prepared)) return;
             uint64_t predicted = 0;
             if (!score(*candidate, &predicted, &prepared)) return;
             LOG_INFO("A5 calendar: TRIAL variant=%s cycles=%" PRIu64 " pid=%d", name, predicted, getpid());

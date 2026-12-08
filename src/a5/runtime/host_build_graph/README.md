@@ -55,30 +55,12 @@ inside the same Graph so both operations can execute before the shell completes.
 Place a task that publishes a deferred condition before any same-lane task that
 waits for that condition and express the constraint in the submitted ordering.
 
-### Peer DMB return hints
+### Task completion
 
-On A5 onboard, the planner can attach DMB return hints to existing waits in
-a single ordinary top-level phase. Selection uses the DAG, placement and
-available AIV senders. A hint does not change the counted dependencies, MIX
-rendezvous or `sync_start` resource rules. Graph and predicated execution use
-the ordinary calendar wait.
-
-After the kernel's output fence, the producer publishes either a SoC SRAM DONE
-credit or its actual defer registration. Selected AIV rows then write a token
-to the subscriber's DATA_MAIN_BASE via MTE3. For multiple receivers, AIV
-members that complete directly can broadcast once they observe the task's
-DONE threshold. A returning deferred member can prompt handling of its pending
-registration. AICPU binds receivers and prepares batch addresses before START.
-
-The receiver services its original unresolved DONE and defer waits on entry,
-on a DMB change, and after 300 SYS_CNT cycles without a check. A deferred
-producer can return and send its hint before the dependency is satisfied. A
-lost hint delays a check only until the next periodic probe.
-A cross-core single-input wait on an AIC producer uses the same immediate
-and periodic SRAM checks without accessing DMB. When hints are disabled, the
-same selected receiver rows keep that polling cadence.
-
-See the [peer DMB design](../../../../docs/zh-cn/design/percounter-peer-dmb.md).
+After its output fence, a producer publishes its completion credit or registers deferred
+work. Consumers use the counted dependency to enter the kernel. Deferred work contributes
+its credit after settlement. MIX rendezvous, ordered group barriers and cluster-local
+input sharing use their own synchronization paths.
 
 ## SoC SRAM capacity
 
@@ -124,10 +106,6 @@ The terminal retains a latched failure even if ready rows publish completion
 during retirement. A failed run abandons pending completions. The runtime
 retains their backing while it lacks proof that every worker has stopped.
 An aborted lane can leave its active profiling buffer unpublished.
-When a calendar binds peer notifications, the AICPU samples the subscribed
-workers' DATA_MAIN_BASE values before START. Those registers are reserved for
-peer notification tokens during execution. The AICPU retains the peer group
-through teardown until all discovered cores acknowledge their fresh COND nonces.
 
 ## Completion and defer
 
@@ -235,8 +213,7 @@ DONE probes, fused producer counts, completion and lane retirement. It uses
 the latest ready block and the measured duration from the latest kernel entry
 of each cooperative cohort. The worker caches the placement with the smallest
 estimated end time. For an ordinary single-phase submission it also keeps the
-emitted execution rows, wait plan, and peer notification topology. The cache
-key includes the task timing slots and peer notification mode. Each bind
+emitted execution rows and wait plan. The cache key includes the task timing slots. Each bind
 resolves addresses and counters for the current invocation.
 
 A repeated Graph in the same submission samples its last matching invocation.

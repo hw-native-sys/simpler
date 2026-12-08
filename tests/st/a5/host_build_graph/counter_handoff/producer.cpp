@@ -9,12 +9,17 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 
+#include <pto/pto-inst.hpp>
+
+#include "async_kernel_api.h"
+
 #include "device.h"
 
 extern "C" __aicore__ __attribute__((always_inline)) void kernel_entry(__gm__ int64_t *args) {
-    auto *state = peer_hint_test::state(args);
-    const int32_t produced = peer_hint_test::observe(state + peer_hint_test::kProduced);
-    const int32_t signal = peer_hint_test::observe(state + peer_hint_test::kSignal);
-    state[peer_hint_test::kConsumed] = produced + 1;
-    peer_hint_test::publish(state + peer_hint_test::kObservedSignal, signal);
+    auto *state = handoff_test::state(args);
+    if (args[1] != 0) {
+        auto ctx = get_async_ctx(args);
+        save_expected_notification_counter(ctx, state + handoff_test::kSignal, 1);
+    }
+    handoff_test::publish(state + handoff_test::kProduced, 41);
 }

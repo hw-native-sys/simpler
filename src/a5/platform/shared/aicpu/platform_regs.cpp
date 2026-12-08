@@ -126,12 +126,10 @@ int32_t platform_retire_aicore_group(const AicoreExitTarget *targets, size_t cou
         if (remaining == 0 || get_sys_cnt_aicpu() > deadline) break;
     }
 
-    // No window closes until every ACK above is in, so a core is never quiesced
-    // while a peer is still being waited on. COND is not re-read here: the
-    // passes above already established it.
+    // After all acknowledgements arrive or the deadline expires, close and
+    // release only the cores that echoed this round's nonce.
     int32_t rc = 0;
     for (size_t i = 0; i < count; ++i) {
-        if (remaining != 0 && targets[i].retain_until_all_ack) acknowledged[i] = false;
         if (acknowledged[i]) {
             if (targets[i].uses_dispatch_register) platform_close_aicore_window(targets[i].reg_addr);
         } else {

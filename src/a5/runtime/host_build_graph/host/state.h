@@ -205,7 +205,7 @@ inline int publish_calendar_state(
     Runtime *runtime, const HostApi *api, SharedMemoryHandle &host_sm_handle, int32_t total_tasks,
     const std::vector<SchedulerTaskMetadata> &task_metadata, const std::vector<int64_t> &inline_completed_task_ids,
     const std::map<int32_t, simpler::hbg::GraphCalendarHint> &calendar_hints,
-    const sm_layout::SegmentOffsets &device_segments, const void *uploaded_sm, bool enable_peer_hints
+    const sm_layout::SegmentOffsets &device_segments, const void *uploaded_sm
 ) {
     if (total_tasks < 0) return PTO_RUNTIME_ERR_INTERNAL;
     const size_t task_count = static_cast<size_t>(total_tasks);
@@ -347,7 +347,7 @@ inline int publish_calendar_state(
             CalendarKey key;
             if (phase.invocation < 0) {
                 if (!outer_signature_id) {
-                    auto signature = make_calendar_key(*runtime, inputs, task_metadata, enable_peer_hints);
+                    auto signature = make_calendar_key(*runtime, inputs, task_metadata);
                     const std::lock_guard<std::mutex> lock(cache->mutex);
                     auto &signatures = cache->outer_signatures;
                     outer_signature_id = signatures.try_emplace(std::move(signature), signatures.size()).first->second;
@@ -419,7 +419,7 @@ inline int publish_calendar_state(
             if (whole_calendar) {
                 using namespace range_calendar_detail;
                 auto prepared = std::make_shared<PreparedOrdinaryCalendar>();
-                if (!prepare_ordinary_calendar(phase, *initial, cluster_count, *prepared, enable_peer_hints)) break;
+                if (!prepare_ordinary_calendar(phase, *initial, cluster_count, *prepared)) break;
                 initial->prepared = std::move(prepared);
             }
             const auto sample = std::make_shared<CalendarTraining>();
@@ -428,7 +428,6 @@ inline int publish_calendar_state(
             sample->cluster_count = cluster_count;
             sample->allow_fused_fanins = whole_calendar;
             sample->allow_cross_group_handoffs = phase.allow_cross_group_handoffs;
-            sample->enable_peer_hints = enable_peer_hints;
             sample->key = std::move(key);
             sample->copy_tasks(phase.tasks);
             cache->training.insert_or_assign(sample->key, initial);
@@ -440,7 +439,7 @@ inline int publish_calendar_state(
         }
         if (!build_range_calendar(
                 range_inputs, graph_plan, static_cast<uint32_t>(task_count), cluster_count, &calendar,
-                api->pmu_enabled() ? task_metadata.data() : nullptr, enable_peer_hints
+                api->pmu_enabled() ? task_metadata.data() : nullptr
             )) {
             LOG_ERROR("A5 calendar: could not plan execution ranges or completion counters");
             return PTO_RUNTIME_ERR_INTERNAL;
@@ -612,10 +611,8 @@ inline int publish_calendar_state(
             );
         }
         LOG_TIMING(
-            "A5 calendar: peer_single=%u peer_dual=%u peer_spmd_edges=%u peer_spmd_wait_rows=%u completion_barriers=%u "
-            "has_deferred_tasks=%u",
-            calendar.peer_single_waits, calendar.peer_double_waits, calendar.peer_spmd_edges,
-            calendar.peer_spmd_wait_rows, calendar.barrier_count, calendar_header.has_deferred_tasks
+            "A5 calendar: completion_barriers=%u has_deferred_tasks=%u", calendar.barrier_count,
+            calendar_header.has_deferred_tasks
         );
         std::array<size_t, CALENDAR_FUSED_FANIN_MAX_PRODUCERS + 1> fusion_counts{};
         for (const auto &group : calendar.fused_fanins)

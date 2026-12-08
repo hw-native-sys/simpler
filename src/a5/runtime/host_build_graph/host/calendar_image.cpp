@@ -15,7 +15,6 @@
 #include <map>
 #include <utility>
 
-#include "calendar_peer.h"
 #include "calendar_plan.h"
 #include "calendar_template.h"
 
@@ -90,50 +89,20 @@ void materialize_fused_fanins(
     }
 }
 
-uint32_t emit_execution_extra(
-    RangeCalendarImage &image, const CalendarExecutionExtra &execution, const PeerTask *peer,
-    const std::vector<uint32_t> &fanout_offsets, bool align_plain
-) {
-    if (peer == nullptr) {
-        if (!align_plain) return image.append_table(std::array{execution});
-        struct alignas(CALENDAR_PREFETCH_LINE_BYTES) AlignedExtra {
-            CalendarExecutionExtra value;
-        };
-        static_assert(sizeof(AlignedExtra) == CALENDAR_PREFETCH_LINE_BYTES);
-        return image.append_table(std::array{AlignedExtra{execution}});
-    }
-    if (!peer->spmd_targets.empty()) {
-        const auto offset = image.allocate<CalendarSpmdPeerExtra>(1);
-        const uint32_t count = static_cast<uint32_t>(peer->spmd_targets.size());
-        if (offset == 0) return 0;
-        const uint32_t fanout_offset = count == 1 ? 0 : fanout_offsets[peer->fanout_index];
-        image.store(
-            offset,
-            CalendarSpmdPeerExtra{execution, {}, peer->spmd_targets.front(), count, peer->token_begin, fanout_offset}
-        );
-        if (peer->multiple_spmd_receivers) {
-            image.waits.push_back(
-                {static_cast<uint32_t>(offset + offsetof(CalendarSpmdPeerExtra, completion)),
-                 RangeCalendarImage::WaitKind::COMPLETION, execution.task_id, 0}
-            );
-        }
-        return offset;
-    }
-    if (peer->sends.size() > UINT16_MAX) return 0;
-    const uint32_t offset = image.allocate<CalendarPeerExtra>(1);
-    const uint32_t sends = image.append_table(peer->sends);
-    if (offset == 0 || (!peer->sends.empty() && sends == 0)) return 0;
-    image.store(
-        offset, CalendarPeerExtra{execution, sends, static_cast<uint16_t>(peer->sends.size()), peer->input_count}
-    );
-    return offset;
+uint32_t emit_execution_extra(RangeCalendarImage &image, const CalendarExecutionExtra &execution, bool align_plain) {
+    if (!align_plain) return image.append_table(std::array{execution});
+    struct alignas(CALENDAR_PREFETCH_LINE_BYTES) AlignedExtra {
+        CalendarExecutionExtra value;
+    };
+    static_assert(sizeof(AlignedExtra) == CALENDAR_PREFETCH_LINE_BYTES);
+    return image.append_table(std::array{AlignedExtra{execution}});
 }
 
 }  // namespace
 
 bool build_range_calendar(
     const std::vector<RangeCalendarInput> &inputs, const GraphPlanInput &graphs, uint32_t outer_count,
-    uint32_t clusters, RangeCalendarImage *out, const SchedulerTaskMetadata *pmu_outer_tasks, bool enable_peer_hints
+    uint32_t clusters, RangeCalendarImage *out, const SchedulerTaskMetadata *pmu_outer_tasks
 ) {
     if (clusters == 0 || clusters > PLATFORM_MAX_BLOCKDIM || out == nullptr) return false;
     RangeCalendarImage image;
@@ -191,13 +160,8 @@ bool build_range_calendar(
 
         std::vector<uint32_t> fused_consumers;
         std::vector<bool> fused_producers;
-        CalendarPeerPlan bind_peers;
-        const auto &peers = prepared == nullptr ? bind_peers : prepared->peers;
-        std::vector<uint32_t> peer_fanout_offsets;
         if (ordinary) {
             materialize_fused_fanins(phase, waits, image, fused_consumers, fused_producers);
-            if (prepared == nullptr) bind_peers = plan_peer_notifications(phase, tmpl, waits, enable_peer_hints);
-            if (!emit_peer_notifications(image, tmpl, peers, peer_fanout_offsets)) return false;
         }
         std::vector<bool> polled(phase.tasks.size(), false);
         for (size_t task = 0; task < phase.tasks.size(); ++task) {
@@ -254,7 +218,6 @@ bool build_range_calendar(
         const uint32_t bindings = image.allocate<CalendarDispatch>(tmpl.binding_count);
         if (bindings == 0) return false;
 
-        size_t next_peer = 0;
         for (uint32_t task = 0; task < phase.tasks.size(); ++task) {
             const uint32_t global = physical_task(task, phase, body_base);
             const auto &task_input = phase.tasks[task];
@@ -332,10 +295,7 @@ bool build_range_calendar(
                 global,        phase.task_ids[task], shell, timed ? slot : TASK_TIMING_SLOT_NONE, 0, 0, barrier_wait,
                 barrier_count, task_input.may_defer
             };
-            const PeerTask *peer = nullptr;
-            if (next_peer < peers.tasks.size() && peers.tasks[next_peer].first == task)
-                peer = &peers.tasks[next_peer++].second;
-            const uint32_t extra_offset = emit_execution_extra(image, extra, peer, peer_fanout_offsets, ordinary);
+            const uint32_t extra_offset = emit_execution_extra(image, extra, ordinary);
             if (extra_offset == 0) return false;
             image.extras.push_back({extra_offset, global, shell});
             CalendarDispatchPatch patch{};
@@ -487,8 +447,7 @@ bool build_range_calendar(
     image.store(
         0, CalendarRangeHeader{
                workers, worker_offset, ranges_offset, total_ranges, patch_offset, sample_indexes, notify_slots,
-               static_cast<uint32_t>(slots), image.peer_endpoints_offset, image.peer_fanouts_offset,
-               image.barrier_kinds_offset, image.barrier_count, has_deferred_tasks
+               static_cast<uint32_t>(slots), image.barrier_kinds_offset, image.barrier_count, has_deferred_tasks
            }
     );
     *out = std::move(image);
