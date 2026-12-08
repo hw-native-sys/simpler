@@ -526,6 +526,7 @@ inline __aicore__ AicoreWorkWindow run_percounter_lane(
     }
     ProfileScope setup_scope(cfg.scalar, ProfilePhase::LaneSetup);
     cfg.control = control;
+    cfg.graph_bindings_published = control->graph_invocation_count == 0;
     cfg.task_timing_slots = binding.task_timing_slots;
     cfg.counters = binding.counters;
     cfg.task_count = binding.task_count;

@@ -42,6 +42,8 @@ struct CalendarPhase {
     std::vector<int32_t> task_shells;
     std::vector<uint8_t> task_is_sink;
     std::vector<uint32_t> graph_sole_sinks;
+    std::vector<uint8_t> graph_needs_shell_completion;
+    std::vector<uint32_t> graph_body_sizes;
 };
 
 namespace calendar_phase_detail {
@@ -210,17 +212,30 @@ inline bool plan_calendar_phases(
     return true;
 }
 
-inline bool
-plan_unified_calendar_phase(const std::vector<TaskInput> &outer, const GraphPlanInput &graph, CalendarPhase *out) {
+inline constexpr size_t kMaxUnifiedBoundaryEdges = 65536;
+
+inline bool plan_unified_calendar_phase(
+    const std::vector<TaskInput> &outer, const GraphPlanInput &graph, CalendarPhase *out,
+    size_t max_boundary_edges = kMaxUnifiedBoundaryEdges
+) {
     using namespace calendar_phase_detail;
     if (out == nullptr || !valid_outer(outer, graph)) return false;
 
     CalendarPhase phase;
     phase.unified_graph = true;
     phase.graph_sole_sinks.resize(graph.invocation_count, UINT32_MAX);
+    phase.graph_needs_shell_completion.assign(graph.invocation_count, 0);
+    phase.graph_body_sizes.assign(graph.invocation_count, 0);
+    std::vector<uint8_t> outer_consumed(outer.size(), 0);
+    for (const auto &outer_task : outer) {
+        if (outer_task.inline_completed) continue;
+        for (int32_t edge = 0; edge < outer_task.fanin_count; ++edge)
+            outer_consumed[outer_task.fanin_ids[edge]] = 1;
+    }
     std::vector<int32_t> outer_local_ids(outer.size(), -1);
     std::vector<std::vector<int32_t>> graph_sinks(graph.invocation_count);
     std::unordered_map<uint64_t, int32_t> last_heap_graph_by_base;
+    size_t boundary_edges = 0;
     const auto normalize = [](std::vector<int32_t> &row) {
         std::sort(row.begin(), row.end());
         row.erase(std::unique(row.begin(), row.end()), row.end());
@@ -230,13 +245,18 @@ plan_unified_calendar_phase(const std::vector<TaskInput> &outer, const GraphPlan
         if (task.inline_completed) continue;
 
         std::vector<int32_t> incoming;
+        bool had_graph_pred = false;
         for (int32_t edge = 0; edge < task.fanin_count; ++edge) {
             const int32_t pred = task.fanin_ids[edge];
             const int32_t graph_pred = outer[pred].graph_invocation;
             if (graph_pred >= 0) {
+                had_graph_pred = true;
                 const auto &sinks = graph_sinks[graph_pred];
+                if (sinks.size() > max_boundary_edges || incoming.size() > max_boundary_edges - sinks.size())
+                    return false;
                 incoming.insert(incoming.end(), sinks.begin(), sinks.end());
             } else if (outer_local_ids[pred] >= 0) {
+                if (incoming.size() >= max_boundary_edges) return false;
                 incoming.push_back(outer_local_ids[pred]);
             }
         }
@@ -246,6 +266,10 @@ plan_unified_calendar_phase(const std::vector<TaskInput> &outer, const GraphPlan
         if (rank < 0) {
             if (base == INT32_MAX) return false;
             normalize(incoming);
+            if (had_graph_pred) {
+                if (incoming.size() > max_boundary_edges - boundary_edges) return false;
+                boundary_edges += incoming.size();
+            }
             outer_local_ids[id] = base;
             phase.task_ids.push_back(id);
             phase.tasks.push_back(task);
@@ -258,6 +282,7 @@ plan_unified_calendar_phase(const std::vector<TaskInput> &outer, const GraphPlan
 
         const auto &invocation = graph.invocations[rank];
         const auto &body = graph.templates[invocation.template_index];
+        phase.graph_body_sizes[rank] = static_cast<uint32_t>(body.tasks.size());
         std::vector<CalendarPhase> body_phases;
         if (body.tasks.size() > static_cast<size_t>(INT32_MAX - base) || !build_graph_phase(body, rank, body_phases))
             return false;
@@ -268,15 +293,26 @@ plan_unified_calendar_phase(const std::vector<TaskInput> &outer, const GraphPlan
             auto [previous, inserted] = last_heap_graph_by_base.try_emplace(invocation.packed_buffer_base, rank);
             if (!inserted) {
                 const auto &sinks = graph_sinks[previous->second];
+                if (sinks.size() > max_boundary_edges || incoming.size() > max_boundary_edges - sinks.size())
+                    return false;
                 incoming.insert(incoming.end(), sinks.begin(), sinks.end());
                 previous->second = rank;
             }
         }
         normalize(incoming);
+        if (!incoming.empty()) {
+            size_t entry_count = 0;
+            for (const auto &fanins : lowered.fanins)
+                entry_count += fanins.empty();
+            if (entry_count != 0 && incoming.size() > (max_boundary_edges - boundary_edges) / entry_count) return false;
+            boundary_edges += entry_count * incoming.size();
+        }
         std::vector<bool> consumed(lowered.tasks.size(), false);
         for (int32_t pred : body.fanin_indices)
             consumed[pred] = true;
 
+        const bool needs_shell = !outer_consumed[id];
+        phase.graph_needs_shell_completion[rank] = needs_shell;
         auto &sinks = graph_sinks[rank];
         for (size_t local = 0; local < lowered.tasks.size(); ++local) {
             auto &fanins = lowered.fanins[local];
@@ -290,7 +326,7 @@ plan_unified_calendar_phase(const std::vector<TaskInput> &outer, const GraphPlan
             const bool sink = !consumed[local];
             if (sink != body.tasks[local].sink) return false;
             if (sink) sinks.push_back(base + static_cast<int32_t>(local));
-            lowered.tasks[local].graph_sink = sink;
+            lowered.tasks[local].graph_sink = sink && needs_shell;
             phase.task_is_sink.push_back(sink);
         }
         if (sinks.size() == 1 && body.tasks[sinks.front() - base].subtask_total == body.sink_subtask_total)
@@ -302,6 +338,97 @@ plan_unified_calendar_phase(const std::vector<TaskInput> &outer, const GraphPlan
             phase.fanins.push_back(std::move(fanins));
         phase.task_invocations.insert(phase.task_invocations.end(), lowered.tasks.size(), rank);
         phase.task_shells.insert(phase.task_shells.end(), lowered.tasks.size(), static_cast<int32_t>(id));
+    }
+
+    // Fold interior dependency-only (active_mask == 0) body tasks so they do not
+    // materialize control rows or block plain-call calendar lowering.
+    {
+        const size_t count = phase.tasks.size();
+        const auto is_foldable = [&](size_t idx) {
+            const auto &t = phase.tasks[idx];
+            return !t.inline_completed && !t.graph_sink && t.active_mask == 0 && t.block_num == 1 &&
+                   t.subtask_count == 1 && !t.has_predicate && !t.sync_start && !t.is_mix;
+        };
+        bool any_foldable = false;
+        for (size_t idx = 0; idx < count; ++idx) {
+            if (is_foldable(idx)) {
+                any_foldable = true;
+                break;
+            }
+        }
+        if (any_foldable) {
+            constexpr size_t kMaxFoldedFanin = 256;
+            std::vector<std::vector<uint32_t>> consumers(count);
+            for (uint32_t idx = 0; idx < count; ++idx) {
+                for (int32_t pred : phase.fanins[idx])
+                    consumers[static_cast<size_t>(pred)].push_back(idx);
+            }
+            std::vector<uint8_t> removed(count, 0);
+            bool any_removed = false;
+            for (size_t u = 0; u < count; ++u) {
+                if (!is_foldable(u)) continue;
+                auto &u_consumers = consumers[u];
+                std::sort(u_consumers.begin(), u_consumers.end());
+                u_consumers.erase(std::unique(u_consumers.begin(), u_consumers.end()), u_consumers.end());
+                const auto &u_fanins = phase.fanins[u];
+                bool fits = true;
+                std::vector<std::vector<int32_t>> merged(u_consumers.size());
+                for (size_t ci = 0; ci < u_consumers.size(); ++ci) {
+                    const uint32_t v = u_consumers[ci];
+                    auto &row = merged[ci];
+                    row.reserve(phase.fanins[v].size() + u_fanins.size());
+                    for (int32_t pred : phase.fanins[v])
+                        if (pred != static_cast<int32_t>(u)) row.push_back(pred);
+                    row.insert(row.end(), u_fanins.begin(), u_fanins.end());
+                    normalize(row);
+                    if (row.size() > kMaxFoldedFanin) {
+                        fits = false;
+                        break;
+                    }
+                }
+                if (!fits) continue;
+                for (size_t ci = 0; ci < u_consumers.size(); ++ci) {
+                    const uint32_t v = u_consumers[ci];
+                    phase.fanins[v] = std::move(merged[ci]);
+                    for (int32_t pred : u_fanins)
+                        consumers[static_cast<size_t>(pred)].push_back(v);
+                }
+                phase.fanins[u].clear();
+                removed[u] = 1;
+                any_removed = true;
+            }
+            if (any_removed) {
+                std::vector<int32_t> remap(count, -1);
+                size_t kept = 0;
+                for (size_t i = 0; i < count; ++i) {
+                    if (removed[i]) continue;
+                    remap[i] = static_cast<int32_t>(kept);
+                    if (kept != i) {
+                        phase.task_ids[kept] = phase.task_ids[i];
+                        phase.tasks[kept] = phase.tasks[i];
+                        phase.fanins[kept] = std::move(phase.fanins[i]);
+                        phase.task_invocations[kept] = phase.task_invocations[i];
+                        phase.task_shells[kept] = phase.task_shells[i];
+                        phase.task_is_sink[kept] = phase.task_is_sink[i];
+                    }
+                    for (int32_t &pred : phase.fanins[kept])
+                        pred = remap[static_cast<size_t>(pred)];
+                    ++kept;
+                }
+                phase.task_ids.resize(kept);
+                phase.tasks.resize(kept);
+                phase.fanins.resize(kept);
+                phase.task_invocations.resize(kept);
+                phase.task_shells.resize(kept);
+                phase.task_is_sink.resize(kept);
+                for (uint32_t &sole : phase.graph_sole_sinks) {
+                    if (sole != UINT32_MAX) {
+                        const int32_t mapped = remap[sole];
+                        sole = mapped >= 0 ? static_cast<uint32_t>(mapped) : UINT32_MAX;
+                    }
+                }
+            }
+        }
     }
 
     bind_fanins(phase);

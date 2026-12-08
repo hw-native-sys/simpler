@@ -277,11 +277,15 @@ struct CalendarTraining {
     std::vector<uint32_t> task_ids;
     std::vector<int32_t> task_invocations;
     std::vector<uint32_t> graph_sole_sinks;
+    std::vector<uint8_t> graph_needs_shell_completion;
+    std::vector<uint32_t> graph_body_sizes;
 
     void copy_phase(const CalendarPhase &phase) {
         task_ids = phase.task_ids;
         task_invocations = phase.task_invocations;
         graph_sole_sinks = phase.graph_sole_sinks;
+        graph_needs_shell_completion = phase.graph_needs_shell_completion;
+        graph_body_sizes = phase.graph_body_sizes;
         tasks = phase.tasks;
         size_t edge_count = 0;
         for (const auto &task : tasks)
@@ -306,6 +310,8 @@ struct CalendarTraining {
         phase.task_ids = task_ids;
         phase.task_invocations = task_invocations;
         phase.graph_sole_sinks = graph_sole_sinks;
+        phase.graph_needs_shell_completion = graph_needs_shell_completion;
+        phase.graph_body_sizes = graph_body_sizes;
         phase.unified_graph = !task_invocations.empty();
         for (uint32_t id = 0; id < tasks.size(); ++id) {
             const auto &task = tasks[id];
@@ -343,10 +349,6 @@ struct CalendarTraining {
             }
         }
         std::vector<CalendarRowCost> costs(order.size(), CalendarRowCost{0, 0});
-        const bool unified_graph = key.front() == static_cast<uint64_t>(CalendarKeyKind::UNIFIED_GRAPH);
-        // A single cold run cannot distinguish a long collective from peer startup skew.
-        constexpr uint64_t collective_stall_cycles = PLATFORM_PROF_SYS_CNT_FREQ / 1000;
-        bool stalled_sample = false;
         size_t deferred_rows = 0;
         for (size_t i = 0; i < order.size(); ++i) {
             const uint64_t cohort_entry =
@@ -357,20 +359,7 @@ struct CalendarTraining {
                 return;
             }
             costs[order[i]] = *cost;
-            stalled_sample |= unified_graph && (cost->occupancy_cycles >= collective_stall_cycles ||
-                                                cost->defer_tail_cycles >= collective_stall_cycles);
             deferred_rows += records[i].defer_register != 0;
-        }
-        if (stalled_sample) {
-            const std::lock_guard<std::mutex> lock(cache->mutex);
-            if (cache->plans.try_emplace(key, baseline).second) {
-                LOG_INFO(
-                    "A5 calendar: STORE plan=%016" PRIx64 " rows=%zu changed=0 pid=%d deferred_rows=%zu "
-                    "variant=cold reason=sample_stall kind=unified_graph key=%016" PRIx64,
-                    calendar_plan_id(*baseline), order.size(), getpid(), deferred_rows, calendar_key_id(key)
-                );
-            }
-            return;
         }
         constexpr CalendarEventCosts event_costs{
             .row_prepare_cycles = 55,
@@ -449,9 +438,7 @@ struct CalendarTraining {
             if (!score(*candidate, &predicted, &prepared)) return;
             LOG_INFO("A5 calendar: TRIAL variant=%s cycles=%" PRIu64 " pid=%d", name, predicted, getpid());
             if (report_ideal) ideal_candidates.emplace_back(name, candidate);
-            // Require a 2% improvement over the cold unified placement.
-            if (predicted >= selected_cycles || (unified_graph && baseline_cycles - predicted < baseline_cycles / 50))
-                return;
+            if (predicted >= selected_cycles) return;
             selected_candidate = candidate;
             if (score_protocol) selected_preparation = std::make_shared<PreparedOrdinaryCalendar>(std::move(prepared));
             selected_cycles = predicted;

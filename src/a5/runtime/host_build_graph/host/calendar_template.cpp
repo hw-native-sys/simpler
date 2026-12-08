@@ -46,16 +46,6 @@ bool emit_template(
     const uint32_t joins_offset = image.append_table(joins);
     if (result.rows_offset == 0 || (!joins.empty() && joins_offset == 0)) return false;
 
-    std::vector<uint32_t> body_sizes(phase.graph_sole_sinks.size());
-    if (phase.unified_graph) {
-        result.graph_row_gates_offset = image.allocate<CalendarGraphRowGate>(rows.size());
-        if (result.graph_row_gates_offset == 0) return false;
-        for (size_t task = 0; task < phase.tasks.size(); ++task) {
-            const auto rank = phase.task_invocations[task];
-            if (rank >= 0) body_sizes[rank] = std::max(body_sizes[rank], phase.task_ids[task] + 1);
-        }
-    }
-
     result.binding_indexes.resize(phase.tasks.size());
     result.polls_task_fanins.resize(phase.tasks.size());
     for (size_t task = 0; task < phase.tasks.size(); ++task) {
@@ -64,6 +54,31 @@ bool emit_template(
         for (uint32_t role = 0; role < 3; ++role) {
             if ((mask & (1U << role)) || (mask == 0 && role == 1))
                 result.binding_indexes[task][role] = result.binding_count++;
+        }
+    }
+
+    if (phase.unified_graph && result.binding_count != 0) {
+        std::vector<uint32_t> body_sizes(phase.graph_sole_sinks.size(), 0);
+        for (size_t rank = 0; rank < body_sizes.size() && rank < phase.graph_body_sizes.size(); ++rank)
+            body_sizes[rank] = phase.graph_body_sizes[rank];
+        for (size_t task = 0; task < phase.tasks.size(); ++task) {
+            const auto rank = phase.task_invocations[task];
+            if (rank >= 0) body_sizes[rank] = std::max(body_sizes[rank], phase.task_ids[task] + 1);
+        }
+        result.graph_row_gates_offset = image.allocate<CalendarGraphRowGate>(result.binding_count);
+        if (result.graph_row_gates_offset == 0) return false;
+        for (size_t task = 0; task < phase.tasks.size(); ++task) {
+            const auto rank = phase.task_invocations[task];
+            CalendarGraphRowGate gate{UINT32_MAX, 0};
+            if (rank >= 0) {
+                gate = {static_cast<uint32_t>(rank), materialized_task_count(phase.task_ids[task], body_sizes[rank])};
+            }
+            for (uint32_t role = 0; role < 3; ++role) {
+                const uint32_t binding = result.binding_indexes[task][role];
+                if (binding != UINT32_MAX) {
+                    image.store(result.graph_row_gates_offset + binding * sizeof(CalendarGraphRowGate), gate);
+                }
+            }
         }
     }
     for (uint32_t worker = 0; worker < workers; ++worker) {
@@ -144,16 +159,7 @@ bool emit_template(
                 result.polls_task_fanins[task] || wait_count != 0 || (flags & CALENDAR_EXEC_INPUT_FOLLOWER) != 0;
             uint32_t dispatch = binding * sizeof(CalendarDispatch);
             if (phase.unified_graph) {
-                const auto rank = phase.task_invocations[task];
-                CalendarGraphRowGate gate{UINT32_MAX, 0};
-                if (rank >= 0) {
-                    dispatch |= CALENDAR_EXEC_GRAPH_BODY;
-                    if (input.graph_sink && phase.graph_sole_sinks[rank] == UINT32_MAX) flags |= CALENDAR_EXEC_SINK;
-                    gate = {
-                        static_cast<uint32_t>(rank), materialized_task_count(phase.task_ids[task], body_sizes[rank])
-                    };
-                }
-                image.store(result.graph_row_gates_offset + i * sizeof(CalendarGraphRowGate), gate);
+                if (phase.task_invocations[task] >= 0) dispatch |= CALENDAR_EXEC_GRAPH_BODY;
             } else if (graph != nullptr && graph->tasks[phase.task_ids[task]].sink) {
                 flags |= CALENDAR_EXEC_SINK;
             }

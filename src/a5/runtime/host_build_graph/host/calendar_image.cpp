@@ -80,7 +80,7 @@ bool materialize_fused_fanins(
             }))
             return false;
         if (phase.unified_graph && std::any_of(inputs.begin(), inputs.end(), [&](int32_t producer) {
-                return phase.task_is_sink[producer] != 0;
+                return phase.tasks[producer].graph_sink;
             }))
             continue;
         RangeCalendarImage::FusedFanin group{};
@@ -183,7 +183,8 @@ bool build_range_calendar(
         if (phase.unified_graph) {
             if (inputs.size() != 1 || phase.invocation != -1 || phase.task_invocations.size() != task_count ||
                 phase.task_shells.size() != task_count || phase.task_is_sink.size() != task_count ||
-                phase.graph_sole_sinks.size() != graphs.invocation_count)
+                phase.graph_sole_sinks.size() != graphs.invocation_count ||
+                phase.graph_needs_shell_completion.size() != graphs.invocation_count)
                 return false;
             for (size_t k = 0; k < graphs.invocation_count; ++k) {
                 const uint32_t sole_sink = phase.graph_sole_sinks[k];
@@ -205,10 +206,10 @@ bool build_range_calendar(
         }
         const auto *invocation = phase.invocation < 0 ? nullptr : &graphs.invocations[phase.invocation];
         const auto *graph = invocation == nullptr ? nullptr : &graphs.templates[invocation->template_index];
-        const bool plain_calls = !phase.unified_graph && graph == nullptr &&
-                                 std::all_of(phase.tasks.begin(), phase.tasks.end(), [](const TaskInput &task) {
-                                     return task.active_mask != 0 && !task.has_predicate && !task.may_defer;
-                                 });
+        const bool plain_calls =
+            graph == nullptr && std::all_of(phase.tasks.begin(), phase.tasks.end(), [](const TaskInput &task) {
+                return task.active_mask != 0 && !task.has_predicate && !task.may_defer;
+            });
         const uint32_t range_flags = plain_calls ? CALENDAR_RANGE_PLAIN_CALLS : 0;
         const int32_t shell = invocation == nullptr ? -1 : static_cast<int32_t>(invocation->shell_task_id);
         if (shell >= 0) image.graph_shells.push_back(static_cast<uint32_t>(shell));
@@ -234,7 +235,7 @@ bool build_range_calendar(
         const auto &tmpl = *layout;
         if (phase.unified_graph) {
             graph_row_gates_offset = tmpl.graph_row_gates_offset;
-            graph_row_gates_count = static_cast<uint32_t>(plan.rows.size());
+            graph_row_gates_count = tmpl.binding_count;
         }
         const auto &waits = single_phase ? tmpl.barrier_waits : plan.waits;
 
@@ -385,9 +386,7 @@ bool build_range_calendar(
                 image, extra, peer, peer_fanout_offsets, single_phase || (body != nullptr && task_input.has_predicate)
             );
             if (extra_offset == 0) return false;
-            const bool shell_completion =
-                !phase.unified_graph ||
-                (task_input.graph_sink && phase.graph_sole_sinks[task_invocation(task, phase)] == UINT32_MAX);
+            const bool shell_completion = !phase.unified_graph;
             image.extras.push_back({extra_offset, global, task_shell, shell_completion});
             CalendarDispatchPatch patch{};
             if (task_input.has_predicate) patch.predicate_extra_offset = extra_offset;
@@ -499,8 +498,7 @@ bool build_range_calendar(
                       bindings, wait_offset, num_waits, sequence_base, 0, settle ? exit_offset : 0,
                       settle ? static_cast<uint32_t>(exit_count) : 0,
                       shell < 0 ? UINT32_MAX : static_cast<uint32_t>(shell), begin - first,
-                      pmu == 0 ? 0 : static_cast<uint32_t>(pmu + begin * sizeof(CalendarPmuCell)), range_flags,
-                      phase.unified_graph ? begin : 0},
+                      pmu == 0 ? 0 : static_cast<uint32_t>(pmu + begin * sizeof(CalendarPmuCell)), range_flags, 0},
                      samples == 0 ? 0 : static_cast<uint32_t>(samples + begin * sizeof(CalendarTiming)),
                      tail ? static_cast<int32_t>(p) : -1}
                 );

@@ -50,7 +50,7 @@ public:
 
     bool append_phase(
         const CalendarPhase &phase, const std::vector<uint32_t> &body_base, uint32_t shell, uint64_t sink_credits,
-        const std::vector<bool> &fused_producers, uint32_t single_sink, const GraphPlanInput &graphs
+        const std::vector<bool> &fused_producers, uint32_t single_sink, const GraphPlanInput & /*graphs*/
     ) {
         if (phase.tasks.empty() || phase.task_ids.size() != phase.tasks.size() ||
             phase.fanins.size() != phase.tasks.size() ||
@@ -78,21 +78,7 @@ public:
             slots[task] = plan_.tasks[global].slot;
         }
         if (single_sink != UINT32_MAX && !alias_shell(phase, body_base, shell, single_sink)) return false;
-        if (phase.unified_graph) {
-            for (size_t k = 0; k < graphs.invocation_count; ++k) {
-                const auto &invocation = graphs.invocations[k];
-                const auto graph_shell = static_cast<uint32_t>(invocation.shell_task_id);
-                const uint32_t sink = phase.graph_sole_sinks[k];
-                if (sink != UINT32_MAX && (fused_producers.empty() || !fused_producers[sink])) {
-                    if (!alias_shell(phase, body_base, graph_shell, sink)) return false;
-                } else if (!append(
-                               graph_shell, UINT32_MAX, graphs.templates[invocation.template_index].sink_subtask_total,
-                               false, UINT32_MAX
-                           )) {
-                    return false;
-                }
-            }
-        }
+
         plan_.slot_count = static_cast<uint32_t>(chains_.size());
         return true;
     }

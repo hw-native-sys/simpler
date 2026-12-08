@@ -309,23 +309,53 @@ inline int publish_calendar_state(
         LOG_ERROR("A5 calendar: unsupported task graph or worker topology");
         return PTO_RUNTIME_ERR_INTERNAL;
     }
-    CalendarPhase unified;
-    if (graph_plan.invocation_count != 0 && plan_unified_calendar_phase(inputs, graph_plan, &unified)) {
-        phases.push_back(std::move(unified));
-    } else if (!plan_calendar_phases(inputs, graph_plan, &phases)) {
-        LOG_ERROR("A5 calendar: unsupported task graph");
-        return PTO_RUNTIME_ERR_INTERNAL;
-    }
     const bool simulated = std::strcmp(get_platform(), "a5sim") == 0;
-    for (auto &phase : phases)
-        phase.allow_cross_group_handoffs = !simulated;
-    {
-        auto cache = std::static_pointer_cast<CalendarCache>(
-            api->acquire_callable_calendar_cache(runtime->get_active_callable_id(), make_calendar_cache)
-        );
-        if (cache != nullptr && !graph.invocations.empty() &&
-            !validate_graph_config_structures(*cache, graph, calendar_hints))
+    const bool initial_enable_peer_hints = enable_peer_hints;
+    auto cache = std::static_pointer_cast<CalendarCache>(
+        api->acquire_callable_calendar_cache(runtime->get_active_callable_id(), make_calendar_cache)
+    );
+    if (cache != nullptr && !graph.invocations.empty() &&
+        !validate_graph_config_structures(*cache, graph, calendar_hints))
+        return PTO_RUNTIME_ERR_INTERNAL;
+
+    SchedulerDoneNotifications notifications{};
+    constexpr int kRetryMultiPhase = 1;
+    const auto try_plan_and_lease = [&](bool try_unified) -> int {
+        phases.clear();
+        range_inputs.clear();
+        training.clear();
+        calendar_events.clear();
+        calendar = {};
+        notifications = {};
+        enable_peer_hints = initial_enable_peer_hints;
+
+        if (try_unified) {
+            CalendarPhase unified;
+            if (!plan_unified_calendar_phase(inputs, graph_plan, &unified)) return kRetryMultiPhase;
+            for (auto &task : unified.tasks)
+                task.barrier_resources_available = true;
+            if (enable_peer_hints) {
+                bool has_full_wave = false;
+                bool eligible = true;
+                for (const auto &task : unified.tasks) {
+                    if (task.may_defer || task.has_predicate) {
+                        eligible = false;
+                        break;
+                    }
+                    if (task.block_num == static_cast<int32_t>(cluster_count) && task.active_mask == 7U &&
+                        task.sync_start)
+                        has_full_wave = true;
+                }
+                if (eligible && has_full_wave) enable_peer_hints = false;
+            }
+            phases.push_back(std::move(unified));
+        } else if (!plan_calendar_phases(inputs, graph_plan, &phases)) {
+            LOG_ERROR("A5 calendar: unsupported task graph");
             return PTO_RUNTIME_ERR_INTERNAL;
+        }
+        for (auto &phase : phases)
+            phase.allow_cross_group_handoffs = !simulated;
+
         range_inputs.resize(phases.size());
         training.resize(phases.size());
         calendar_events.resize(phases.size());
@@ -441,10 +471,46 @@ inline int publish_calendar_state(
                 range_inputs, graph_plan, static_cast<uint32_t>(task_count), cluster_count, &calendar,
                 api->pmu_enabled() ? task_metadata.data() : nullptr, enable_peer_hints
             )) {
+            if (try_unified) {
+                training.clear();
+                return kRetryMultiPhase;
+            }
             LOG_ERROR("A5 calendar: could not plan execution ranges or completion counters");
             return PTO_RUNTIME_ERR_INTERNAL;
         }
-    }
+
+        const auto header = calendar.load<CalendarRangeHeader>(0);
+        // The last SET slot is a run-wide lifecycle word. Keep it out of the
+        // calendar slot table: lanes sample the previous generation before discovery.
+        const size_t requested = static_cast<size_t>(header.notify_slots_count) + 1;
+        const int lease_rc = api->acquire_scheduler_notifications(
+            SchedulerNotificationPurpose::CALENDAR_COUNTER, requested, &notifications
+        );
+        if (lease_rc == SIMPLER_RUNTIME_ERR_RESOURCE_WAIT) return lease_rc;
+        if (lease_rc != 0 || notifications.addresses.size() != requested || notifications.owner == nullptr ||
+            a5_soc_sram_add_address(notifications.addresses.back()) == 0) {
+            if (try_unified) {
+                LOG_TIMING(
+                    "A5 calendar: unified phase notification lease failed (requested=%zu, received=%zu, status=%d); "
+                    "falling back to multi-phase",
+                    requested, notifications.addresses.size(), lease_rc
+                );
+                notifications = {};
+                training.clear();
+                return kRetryMultiPhase;
+            }
+            LOG_ERROR(
+                "A5 calendar: complete SoC SRAM lease required (requested=%zu, received=%zu, status=%d)", requested,
+                notifications.addresses.size(), lease_rc
+            );
+            return PTO_RUNTIME_ERR_INTERNAL;
+        }
+        return 0;
+    };
+
+    int plan_rc = graph_plan.invocation_count != 0 ? try_plan_and_lease(true) : kRetryMultiPhase;
+    if (plan_rc == kRetryMultiPhase) plan_rc = try_plan_and_lease(false);
+    if (plan_rc != 0) return plan_rc;
 
     CalendarArgsDumpPlan dump{};
     const auto dump_level = static_cast<DumpArgsLevel>(runtime->dev.dump_args_level);
@@ -487,22 +553,6 @@ inline int publish_calendar_state(
         return PTO_RUNTIME_ERR_INTERNAL;
     }
     const uint64_t device_base = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(device_state));
-
-    SchedulerDoneNotifications notifications{};
-    // The last SET slot is a run-wide lifecycle word. Keep it out of the
-    // calendar slot table: lanes sample the previous generation before discovery.
-    const size_t requested = static_cast<size_t>(calendar_header.notify_slots_count) + 1;
-    const int lease_rc =
-        api->acquire_scheduler_notifications(SchedulerNotificationPurpose::CALENDAR_COUNTER, requested, &notifications);
-    if (lease_rc == SIMPLER_RUNTIME_ERR_RESOURCE_WAIT) return lease_rc;
-    if (lease_rc != 0 || notifications.addresses.size() != requested || notifications.owner == nullptr ||
-        a5_soc_sram_add_address(notifications.addresses.back()) == 0) {
-        LOG_ERROR(
-            "A5 calendar: complete SoC SRAM lease required (requested=%zu, received=%zu, status=%d)", requested,
-            notifications.addresses.size(), lease_rc
-        );
-        return PTO_RUNTIME_ERR_INTERNAL;
-    }
     const uint64_t lifecycle_notify = notifications.addresses.back();
     notifications.addresses.pop_back();
 
@@ -511,7 +561,8 @@ inline int publish_calendar_state(
     external.graph_storage_count = task_count;
     external.callable_table = runtime->callable_entry_table_addr();
     external.callable_count = static_cast<uint64_t>(runtime->callable_table_len());
-    if (!build_tables(inputs, layout, host_base, external, graph_plan)) {
+    const bool unified_calendar = phases.size() == 1 && phases.front().unified_graph;
+    if (!build_tables(inputs, layout, host_base, external, graph_plan, unified_calendar)) {
         LOG_ERROR("A5 calendar: failed to build scheduler metadata");
         return PTO_RUNTIME_ERR_INTERNAL;
     }

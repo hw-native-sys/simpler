@@ -1234,7 +1234,7 @@ inline __aicore__ bool percounter_calendar_execute_range(
     const LaneConfig &cfg, const __gm__ uint8_t *image, uint64_t bytes, const __gm__ CalendarRange &range,
     uint32_t sample_offset, uint32_t range_index, uint32_t worker
 ) {
-    static_assert(!PlainCalls || (!CheckDefer && !RecordDiagnostics && !PeerNotifications));
+    static_assert(!PlainCalls || (!CheckDefer && !RecordDiagnostics));
     const uint32_t row_count = range.row_count;
     const uint32_t binding_offset = range.binding_offset;
     const uint32_t sequence_base = range.sequence_base;
@@ -1313,8 +1313,8 @@ inline __aicore__ bool percounter_calendar_execute_range(
     for (uint32_t i = 0; i < row_count; ++i) {
         const bool has_successor = i + 1 < row_count;
         const bool successor_published =
-            has_successor && (PlainCalls || cfg.graph_bindings_published ||
-                              ((rows + i + 1)->dispatch_and_barriers & CALENDAR_EXEC_GRAPH_BODY) == 0);
+            has_successor &&
+            (cfg.graph_bindings_published || ((rows + i + 1)->dispatch_and_barriers & CALENDAR_EXEC_GRAPH_BODY) == 0);
         const uint64_t row_begin = percounter_task_event_clock(cfg);
         const auto *row = rows + i;
         const uint16_t flags = call_prepared ? next_metadata.flags : row->flags;
@@ -1359,9 +1359,9 @@ inline __aicore__ bool percounter_calendar_execute_range(
             if constexpr (profile_compiled) {
                 if (cfg.scalar != nullptr) ++cfg.scalar->depth;
             }
-            const bool ready = percounter_calendar_wait_graph_row(
-                cfg, image, bytes, uint64_t{range.graph_row_gate_index} + i, range_index
-            );
+            const uint64_t gate_index = uint64_t{range.graph_row_gate_index} +
+                                        calendar_dispatch_offset(dispatch_and_barriers) / sizeof(CalendarDispatch);
+            const bool ready = percounter_calendar_wait_graph_row(cfg, image, bytes, gate_index, range_index);
             if constexpr (profile_compiled) {
                 if (cfg.scalar != nullptr) {
                     --cfg.scalar->depth;
@@ -1778,6 +1778,12 @@ __attribute__((noinline)) static __aicore__ bool percounter_calendar_execute_gen
                 return percounter_calendar_execute_range<CheckDefer, false, false>(
                     cfg, image, bytes, range, 0, range_index, worker
                 );
+            if constexpr (!CheckDefer) {
+                if ((range.flags & CALENDAR_RANGE_PLAIN_CALLS) != 0)
+                    return percounter_calendar_execute_range<false, false, true, true>(
+                        cfg, image, bytes, range, 0, range_index, worker
+                    );
+            }
             return percounter_calendar_execute_range<CheckDefer, false>(
                 cfg, image, bytes, range, 0, range_index, worker
             );
