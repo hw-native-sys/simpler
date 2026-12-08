@@ -2,6 +2,8 @@
 
 Read this when exporting or merging simulator swimlanes. Run these checks on the final operator trace and retain the concise results in the work directory/report. Numerical, playback and Perfetto acceptance are separate claims.
 
+Group IDs are local to a physical Device. Join evidence by Device, local Group ID, dispatch/run identity, binding generation and round; the same numeric ID on two Devices never denotes one barrier. Read current native `wse_barriers.*.jsonl` dispatch records, including their headers, footers and real kernel boundaries. Startup waits remain distinct from Block/Group waits inside a kernel. For unavoidable inter-Device communication phases, retain real Host completion boundaries and map each measured publication/consumption invocation to its logical source entry. Do not present a Device-local release as cross-Device readiness.
+
 ## Map every event and its metadata consistently
 
 - Remap `pid` on **all** events that carry it, including process/thread metadata, kernels, DMA, scheduler events, group waits and both flow endpoints. Remapping must not be conditional on a flow `id`: kernels and metadata commonly have no such field.
@@ -30,7 +32,6 @@ Active-owner totals and balanced placement do not prove concurrency. Compare sou
 
 Inspect actual active-compute intervals across reticles and identify which delays are required by producers. Guard-only entries are not compute participation. An OS launch skew alone does not establish a dependency violation; an explicit Host completion edge between ready subsets does. Report measured overlap/skew separately from source-graph fidelity and hardware performance. Do not shift timestamps, join independent captures or accept numerical PASS as proof of faithful parallel deployment.
 
-
 ## Separate kernel and execution JSON views
 
 For this workspace deliver `kernel.perfetto.json` and `execution.perfetto.json` in each operator directory. These are the two files for the one swimlane report category; keep deployment/replay/run HTML as the other three categories. They are Chrome trace JSON suitable for direct Perfetto import. Do not merge operators or add an unrequested native-format trace.
@@ -46,7 +47,6 @@ The stdlib helper `scripts/split_perfetto.py SOURCE DESTINATION --operator NAME`
 Acceptance must compare every retained event to the complete source, allowing only documented lane/name/provenance changes; require complete disjoint partitioning except excluded duplicate scheduler spans. Check original origin, timestamp, duration and all existing arguments, named physical ownership and every flow pair. Keep replay players’ compact native traces unchanged so their event indices remain valid. State whether checks were structural or actual UI import; do not claim UI testing when the user imports the JSON themselves.
 
 Verify local Block waits against raw records rather than assuming the native exporter rendered them. Calendar `block_join` events describe task completion and are not in-entry `BlockGroup.sync()` waits. If the exporter omits their intervals, pair actual `BLOCK_SYNC_ARRIVE`/`BLOCK_SYNC_RELEASE` by task, block, Core, PE and round; append measured complete spans on the same physical PE with original sequence numbers and bounds. Prove complete raw-pair coverage, all selected PEs arriving before release, and containment in the original kernel. Preserve existing event IDs/times/arguments, rebuild the split source partition, and refresh report hashes. Do not rewrite native replay traces merely to add these independent execution-view spans.
-
 
 ## Acceptance of authorized merged-PE groups
 

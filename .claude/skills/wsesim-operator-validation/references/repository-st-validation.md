@@ -112,16 +112,20 @@ against `device-dataflow.json` and native DMA/group records.
 
 Require all of the following from one complete run:
 
-- `execution-ledger.json`: 33 real stages in one session with measured times and
-  complete four-device dispatch records; no stages spliced from separate runs.
+- `execution-ledger.json`: every actual native phase covering all 33 logical source
+  stages in one session, with measured times and complete four-Device dispatch
+  records. The Device-local adaptation has 65 invocations, including explicit
+  publish/consume phases for six bridges; disclose this decomposition rather than
+  claiming 33 unchanged native entries. No stages may be spliced from separate runs.
 - `results.json`: every one of the 110 original terminal fields passes its
   original shape, dtype and floating/exact comparison. Partial cache/attention
   runs and ten independent initialized operators are not a complete chain.
 - `internal-replicas.json`: all 34 post-run read-only checks pass, including
   required full replicas, all 80 WO shards and actual cache/FA/Gate/FFN bridges.
 - The C1 attention stage has one four-device grouped invocation, 20 active
-  Cores/80 PEs per reticle, eight ordered 40-PE system groups and twenty complete
-  rounds per group. Inspect real entry intervals and group leases. Reject an
+  Cores/80 PEs per reticle and four ordered 20-PE head Groups per Device,
+  IDs0-3, each with twenty complete rounds. Selection-header gathering uses
+  two local 40-PE token Groups, IDs0/1, in its separate invocation. Inspect real entry intervals and group leases. Reject an
   artificial reticle0/1 batch followed by reticle2/3; distinguish OS skew from
   a program-imposed dependency and never shift timestamps to imply overlap.
 - All four actual devices expose the selected 30-Core/4-PE model. Confirm
