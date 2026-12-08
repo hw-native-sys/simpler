@@ -34,20 +34,6 @@ inline const HostGraphTemplate *task_graph(int32_t invocation, const GraphPlanIn
     return invocation < 0 ? nullptr : &graphs.templates[graphs.invocations[invocation].template_index];
 }
 
-inline bool first_mix_row_waits_for_cube(
-    const CalendarPhase &phase, const CalendarPlan &plan, uint32_t clusters, uint32_t worker, uint32_t first
-) {
-    if (worker < clusters) return false;
-    const auto &follower = plan.rows[first];
-    const auto join = follower.local_join;
-    if (join == CALENDAR_NO_JOIN || join >= plan.joins.size() || plan.joins[join].leader_lane != 0) return false;
-    const auto cube = (worker - clusters) / 2;
-    if (plan.indices[cube] == plan.indices[cube + 1]) return false;
-    const auto &leader = plan.rows[plan.indices[cube]];
-    const auto &task = phase.tasks[percounter_order_task_id(follower.entry)];
-    return leader.local_join == join && leader.entry == follower.entry && task.is_mix && !task.has_predicate;
-}
-
 // A Vector lane's first MIX block waits for its Cube leader's release.
 bool first_mix_row_waits_for_cube(
     const CalendarPhase &phase, const CalendarPlan &plan, uint32_t clusters, uint32_t worker, uint32_t first
