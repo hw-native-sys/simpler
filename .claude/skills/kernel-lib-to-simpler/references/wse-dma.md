@@ -23,14 +23,16 @@ An optional aligned `notify_address` lies in the issuing device's application sy
 
 ## Supported inter-reticle protocol
 
-For this group migration use the [native in-kernel groups](wse-groups.md) to retain the original synchronization points:
+Prefer an independent-axis partition that keeps each collective within one Device. The following protocol uses [native in-kernel groups](wse-groups.md) for same-Device synchronization only:
 
 1. Each producer writes its declared shared-GM slice, drains relevant PTO pipelines, and reaches the original lane/block readiness barrier inside the same kernel entry.
 2. After group readiness, consumers explicitly DMA the necessary slices into their own Core-local staging and `dma_wait` before local calculation. Use supported TLOAD only where the original/native contract calls for it; group synchronization does not transfer payloads.
 3. Preserve original rank order, BF16 conversion and result replicas. Consume communicated slices, then release completed event slots. Reach the original acknowledgement barrier after all relevant reads, before overwriting a producer region.
 4. Complete the grouped invocation before reusing its leased system IDs for another invocation; retain generation-specific readiness and acknowledgement when the program reuses buffers.
 
-`submit_next_level_group` is a Host grouped invocation/completion node, distinct from `wse::Group` and local `BlockGroup`. It carries the common identity for cross-reticle admission, not payload movement or automatic alias inference. Never put completion dependencies between members that must rendezvous in that same invocation, split a source barrier into separate kernels, or use device-local sync SRAM as a system barrier. Host task dependencies remain useful between original entries; they cannot replace an original in-entry barrier.
+For an actual inter-Device handoff, producers first publish to shared home GM and complete their producer dispatches. Explicit orchestration dependencies then release consumers, which DMA into their own Local SRAM and wait for DMA completion before reading. Wait for every consumer's completion before reusing producer storage. Maintain the original reduction order, conversions and required replicas across these phases. A barrier on Device0 cannot establish readiness on Device1, including when both use Group ID0.
+
+`submit_next_level_group` is a Host grouped invocation/completion node, distinct from `wse::Group` and local `BlockGroup`. It carries the common identity for submission admission, not payload movement, automatic alias inference or an inter-Device kernel barrier. Never put completion dependencies between members that must rendezvous in the same local Group, or use device-local sync SRAM as a system barrier. Preserve original in-entry barriers when their participants are co-located. If required inter-Device communication prevents that mapping, document the necessary entry/phase changes and establish semantic equivalence rather than claiming an unchanged in-entry barrier.
 
 The current DMA engine uses a simulator thread per Core for functional copying; this transport does not establish hardware bandwidth or cycle-accurate WSE performance.
 
