@@ -35,15 +35,14 @@ uses `simpler_setup.environment.PROJECT_ROOT` to locate them.
 
 WSE kernel callers explicitly pass `core_type=""`; a homogeneous PE has no
 AIC/AIV compiler-role macro. The common compiler forwards this value unchanged.
-The kernel ELF declares `wsesim` as its simulator family and uses A5 CPU
-instruction semantics. The cache key includes the compiler inputs and the
-headers included by each kernel.
+The kernel ELF declares `wsesim` as its simulator family and uses PTO-ISA's
+LINX CPU instruction set. The cache key includes compiler flags and kernel headers.
 
 ## Device configuration and memory
 
 The device model is defined by
 [`platform/config/default_simulation.json`](../platform/config/default_simulation.json).
-The default has 40 Cores, four PEs per Core, and 100 MiB SRAM per Core, including
+The default has 36 Cores (Core 0 through Core 35), four PEs per Core, and 100 MiB SRAM per Core, including
 a 256 KiB runtime reservation. Change this build input and rebuild to use another
 fixed device model. Configuration is not changed through Python during execution.
 
@@ -97,13 +96,13 @@ views. Tests cover predicates, cross-Core access, counter publication and Graph 
 
 ## Operations and diagnostics
 
-The temporary operation backend lives in `platform/sim/operations`, with public
-WSE headers in `platform/include/wse`. It provides per-PE FP32 Tile operations. Kernel synchronization uses ordinary loads, stores and atomics on application sync SRAM.
-
-The current PTO-ISA pin and A5 CPU instruction semantics remain in use for the
-compatible PTO kernels. The temporary WSE operations are not a complete native
-Linx backend. PTO-ISA #418 is an operation-level integration reference, not a
-replacement for WSE scheduling, SRAM ownership or Worker lifetime management.
+Compile SS kernels with `KernelCompiler("wsesim")` and include `<pto/pto-inst.hpp>` for LINX instructions.
+The loader checks the platform marker and the LINX entry before accepting a prebuilt ELF.
+Rebuild older WSE kernel images with the pinned PTO-ISA headers.
+The entry binds LINX's PE index to the physical PE running the calendar row.
+Private Tile arithmetic and memory instructions execute on that thread. Use WSE
+synchronization SRAM for communication between PEs. LINX Core4 collectives and
+SharedTile are outside this backend's supported scope.
 
 With `CallConfig.output_prefix`, WSE emits `calendar.json`, `wse_events.jsonl`
 and `wse_sram.json`. Read `pes[core][pe]` in `calendar.json` to see the ordered
@@ -122,6 +121,36 @@ statistics and argument dumping are unsupported.
 See [wsesim memory capture and visualization](sram.md#trace-application-memory-in-wsesim)
 for measured Tile, scalar and Host transfers. See [sync SRAM capture](sync-capture.md)
 for application synchronization, calendar words and the corresponding PE swimlane.
+
+### Collect DFX from a run
+
+The WSE test runner and the Qwen decode example accept three independent switches. All default to off.
+
+| Switch | Measurements | Output |
+| ------ | ------------ | ------ |
+| `--enable-chip-swimlane [0–4]` | PE kernel execution and the selected depth of calendar scheduling. Passing the switch alone selects 4. | `merged_swimlane.json` |
+| `--enable-memory-trace` | PTO and C++ accesses to local SRAM, remote SRAM and GM, Host copies, and DMA payloads. | The same Perfetto trace and `wse_memory_report.html` |
+| `--enable-sync-trace` | PE kernel loads, stores and atomics in the application synchronization SRAM. | The same Perfetto trace |
+
+For example, run the cross-core exchange with all three enabled.
+
+```sh
+python -m pytest tests/st/wse/host_build_graph/memory_access/test_memory_access.py \
+    --platform wsesim --device 0 --enable-chip-swimlane 2 --enable-memory-trace --enable-sync-trace
+```
+
+Memory and Sync use the AArch64 DynamoRIO SDK. Set `DYNAMORIO_ROOT` to the installed SDK or put its
+`bin64/drrun` on PATH. The runner builds the client and prints the artifact directory. A chip-only run
+uses the runtime recorder directly. Inspect tasks and physical PE tracks in Perfetto after the run.
+Calendar predecessor checks follow the chip level. The Sync switch controls synchronization inside kernels.
+Memory and Sync can also run on their own. The corresponding tracks then contain only their observations.
+
+Small recordings show individual operations. For large recordings the default view groups observations by
+PE invocation, access path, operation, direction and target window. Select a marker to see its count, bytes
+and address bounds. The bounds can include untouched gaps. Each marker is placed at the first observation.
+For large chip timelines, repeated scheduler phases retain their count, total measured duration and last timestamp.
+Repeated calendar loads of the same value and target are counted per word and PE invocation. All kernel
+boundaries and dependency arrows remain individually accessible. The raw stream retains exact accesses for offline task-level inspection. See [the memory capture guide](sram.md#trace-application-memory-in-wsesim).
 
 ### PE swimlane
 
@@ -182,16 +211,6 @@ WSE compiles the A5 PMU, profiling-copy and compiler-info sources into its own
 runtime. Its headers also reference shared argument and mailbox definitions.
 Include dependencies and the runtime source stamp invalidate caches when shared
 inputs change.
-
-WSE predicate scenes reuse four A5 kernel fixtures. The WSE orchestration supplies
-the execution Core for each task.
-A5-only changes deliberately do not select the independent WSE scene job,
-including changes to reused sources. For changes to A5 product sources,
-`packaging-matrix` and `ut` build WSE through their default installation, covering
-compilation and interface coupling. These build checks cannot detect behavior-only
-changes in reused sources or validate WSE use of A5 predicate fixtures.
-Such changes still need targeted WSE scene validation; test-only fixture changes do
-not select those product-build jobs.
 
 The WSE backend exports `requires_aicpu_executor()` with a zero result. A backend
 without this optional query retains the existing mandatory AICPU path.

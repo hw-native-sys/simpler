@@ -60,7 +60,7 @@ _ARTIFACT_LOGIC_MODULES = (
 _CPU_SIM_TARGET_FLAGS = {
     "a2a3sim": ("-DPTO_CPU_SIM_TARGET_A2A3",),
     "a5sim": ("-DPTO_CPU_SIM_TARGET_A5",),
-    "wsesim": ("-DPTO_CPU_SIM_TARGET_A5", "-DSIMPLER_CPU_SIM_TARGET_WSE"),
+    "wsesim": ("-DPTO_CPU_SIM_TARGET_LINX",),
 }
 
 
@@ -241,7 +241,11 @@ class KernelCompiler:
         return [f"-fsanitize={self._sanitizers}", "-fno-omit-frame-pointer", "-O1"]
 
     def _capture_wse_tiles(self) -> bool:
-        return self.platform == "wsesim" and bool(os.environ.get("SIMPLER_WSE_MEMORY_CAPTURE_ID"))
+        return (
+            self.platform == "wsesim"
+            and bool(os.environ.get("SIMPLER_WSE_MEMORY_CAPTURE_ID"))
+            and os.environ.get("SIMPLER_WSE_CAPTURE_MEMORY") != "0"
+        )
 
     def _tile_probe_include(self) -> Path:
         return self.platform_dir / "sim" / "memory_trace" / "include"
@@ -265,6 +269,7 @@ class KernelCompiler:
             "pto/cpu/target_config.hpp",
             "-include",
             "cpu_sim_target.h",
+            *(["-include", "wse/linx_kernel_entry.h"] if self.platform == "wsesim" else []),
             *self._sanitizer_flags(self.gxx15),
         ]
 
@@ -334,6 +339,8 @@ class KernelCompiler:
         Also carries ``src/common/platform/include`` so kernel-facing runtime
         headers (e.g. ``intrinsic.h``) can pull shared platform headers like
         ``common/dma_workspace.h`` regardless of what the call site passes.
+        a2a3 and a5, including their simulators, also receive
+        ``src/<arch>/platform/include``.
         """
         platform_dirs = [str(self.platform_dir / "include")] if self.platform == "wsesim" else []
         include_dirs = platform_dirs + [
@@ -341,10 +348,9 @@ class KernelCompiler:
             str(self.project_root / "src" / "common" / "platform" / "include"),
             str(self.project_root / "src" / "common"),
         ]
-        if self.platform in ("a5", "a5sim"):
-            include_dirs.extend(
-                [str(self.platform_dir / "include"), str(self.platform_dir.parent / "runtime" / "common")]
-            )
+        if self.platform in ("a2a3", "a2a3sim", "a5", "a5sim"):
+            arch = self.platform.removesuffix("sim")
+            include_dirs.append(str(self.project_root / "src" / arch / "platform" / "include"))
         return include_dirs
 
     def _incore_feature_defines(self) -> list[str]:
@@ -521,17 +527,21 @@ class KernelCompiler:
                 "identity": _executable_cache_identity(self.ccec.linker_path),
                 "flags": ["-e", "kernel_entry"],
             }
-        probe = {}
+        wse_headers = {}
+        if self.platform == "wsesim":
+            include = self.platform_dir / "include"
+            wse_headers["wse_entry"] = [
+                hashlib.sha256((include / name).read_bytes()).hexdigest()
+                for name in ("wse/linx_kernel_entry.h", "wse/pe_identity.h", "common/hardware_spec.h")
+            ]
         if self._capture_wse_tiles():
             include = self._tile_probe_include()
-            probe = {
-                "wse_tile_probe": [
-                    hashlib.sha256((include / name).read_bytes()).hexdigest()
-                    for name in ("wse_tile_probe.h", "pto/common/pto_instr.hpp")
-                ]
-            }
+            wse_headers["wse_tile_probe"] = [
+                hashlib.sha256((include / name).read_bytes()).hexdigest()
+                for name in ("wse_tile_probe.h", "pto/cpu/linx/memory.hpp")
+            ]
         return {
-            **probe,
+            **wse_headers,
             "schema": _COMPILE_CACHE_SCHEMA,
             "logic": _artifact_logic_token(),
             "identity": _executable_cache_identity(incore.cxx_path),

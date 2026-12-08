@@ -27,7 +27,7 @@
 #include "aicore_completion_mailbox_types.h"
 #include "intrinsic.h"
 #include "completion_token.h"
-#include "platform_comm/async/backends/rdma/submit.h"
+#include "comm/async/backends/rdma/submit.h"
 #include "runtime_status.h"
 
 #ifndef __aicore__

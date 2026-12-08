@@ -6,7 +6,7 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""Observe Block/Thread progress and operation sharing within a Kernel Block."""
+"""Check independent WSE PE execution with native LINX matrix tiles."""
 
 import ctypes
 import json
@@ -22,7 +22,7 @@ from simpler.worker import Worker
 
 from tests.st.wse.host_build_graph.direct_launch.test_direct_launch import audit_events
 from tests.st.wse.host_build_graph.fixed_sram_layout import copy_from, copy_to, layout_view, release_view
-from tests.st.wse.host_build_graph.scene_helpers import build_callable
+from tests.st.wse.host_build_graph.scene_helpers import DEFAULT_CORES, DEFAULT_TOTAL_PES, build_callable
 
 pytestmark = [pytest.mark.platforms(["wsesim"]), pytest.mark.runtime("host_build_graph"), pytest.mark.device_count(1)]
 HERE = Path(__file__).parent
@@ -80,7 +80,7 @@ def prepare(worker, tensors):
     args = TaskArgs()
     buffers = []
     for i, t in enumerate(tensors):
-        b = layout_view(worker, t.nbytes, core=i % 40)
+        b = layout_view(worker, t.nbytes, core=i % DEFAULT_CORES)
         buffers.append(b)
         copy_to(worker, b, t)
         args.add_tensor(
@@ -91,9 +91,19 @@ def prepare(worker, tensors):
 
 
 @pytest.mark.parametrize(
-    "cores,blocks", [(40, 1), (40, 5), (40, 39), (40, 40), (40, 159), (0, 160), (40, 161), (0, 323)]
+    "blocks",
+    [
+        1,
+        5,
+        DEFAULT_CORES - 1,
+        DEFAULT_CORES,
+        DEFAULT_TOTAL_PES - 1,
+        DEFAULT_TOTAL_PES,
+        DEFAULT_TOTAL_PES + 1,
+        2 * DEFAULT_TOTAL_PES + 3,
+    ],
 )
-def test_temporary_operations_keep_independent_blocks(tmp_path, st_platform, cores, blocks):
+def test_linx_matmul_keeps_independent_blocks(tmp_path, st_platform, blocks):
     worker = Worker(level=2, platform=st_platform, runtime="host_build_graph", device_id=0)
     try:
         worker.init()
@@ -113,7 +123,7 @@ def test_temporary_operations_keep_independent_blocks(tmp_path, st_platform, cor
         copy_from(worker, tensors[2], buffers[2])
         expected = torch.relu(tensors[0] @ tensors[0]).expand(blocks, 2, 2)
         torch.testing.assert_close(tensors[1], expected, rtol=0, atol=0)
-        audit_events(tmp_path / "wse_events.jsonl", cores or 40, blocks)
+        audit_events(tmp_path / "wse_events.jsonl", DEFAULT_CORES, blocks)
         for b in buffers:
             release_view(worker, b)
         worker.unregister(handle)
@@ -127,9 +137,14 @@ def test_waiting_thread_holds_its_block_but_not_other_cores(tmp_path, st_platfor
     try:
         worker.init()
         handle = worker.register(build_probe(st_platform))
-        tensors = [torch.tensor([[-2.0, 1.0], [3.0, -4.0]]), torch.full((320, 2, 2), -99.0), torch.full((320, 2), -1.0)]
+        blocks = 2 * DEFAULT_TOTAL_PES
+        tensors = [
+            torch.tensor([[-2.0, 1.0], [3.0, -4.0]]),
+            torch.full((blocks, 2, 2), -99.0),
+            torch.full((blocks, 2), -1.0),
+        ]
         args, buffers = prepare(worker, tensors)
-        args.add_scalar(320)
+        args.add_scalar(blocks)
         args.add_scalar(1)
         config = CallConfig()
         config.output_prefix = str(tmp_path)
@@ -140,7 +155,7 @@ def test_waiting_thread_holds_its_block_but_not_other_cores(tmp_path, st_platfor
         gate.release_probe()
         run.wait()
         copy_from(worker, tensors[1], buffers[1])
-        torch.testing.assert_close(tensors[1], torch.relu(tensors[0] @ tensors[0]).expand(320, 2, 2), rtol=0, atol=0)
+        torch.testing.assert_close(tensors[1], torch.relu(tensors[0] @ tensors[0]).expand(blocks, 2, 2), rtol=0, atol=0)
         events = [json.loads(line) for line in (tmp_path / "wse_events.jsonl").read_text().splitlines()][1:]
         first_pe_end = next(e["seq"] for e in events if e["kind"] == 17 and e["block"] == 0 and e["pe"] == 0)
         assert all(
@@ -148,7 +163,10 @@ def test_waiting_thread_holds_its_block_but_not_other_cores(tmp_path, st_platfor
             for pe in (1, 2, 3)
         )
         assert next(e["seq"] for e in events if e["kind"] == 16 and e["block"] == 1 and e["pe"] == 0) < first_pe_end
-        assert next(e["seq"] for e in events if e["kind"] == 16 and e["block"] == 40 and e["pe"] == 0) > first_pe_end
+        assert (
+            next(e["seq"] for e in events if e["kind"] == 16 and e["block"] == DEFAULT_CORES and e["pe"] == 0)
+            > first_pe_end
+        )
         for b in buffers:
             release_view(worker, b)
         worker.unregister(handle)

@@ -14,7 +14,13 @@ import sys
 
 from simpler.task_interface import ChipCallable, CoreCallable
 
+from simpler_setup.environment import PROJECT_ROOT
 from simpler_setup.kernel_compiler import KernelCompiler
+
+_HARDWARE = json.loads((PROJECT_ROOT / "src/wse/platform/config/default_simulation.json").read_text())["hardware"]
+DEFAULT_CORES = _HARDWARE["core_count"]
+DEFAULT_PES_PER_CORE = _HARDWARE["pe_per_core"]
+DEFAULT_TOTAL_PES = DEFAULT_CORES * DEFAULT_PES_PER_CORE
 
 
 def build_callable(platform, directory, orchestration, signature, kernels, extra_include_dirs=()):
@@ -39,3 +45,13 @@ def convert_swimlane(directory):
         timeout=60,
     )
     return json.loads((directory / "merged_swimlane.json").read_text())
+
+
+def requested_chip_level(request, default=0):
+    """Honor an explicit level, including zero. An access-only run collects no chip lanes."""
+    level = request.config.getoption("--enable-chip-swimlane")
+    if level is not None:
+        return level
+    if request.config.getoption("--enable-memory-trace") or request.config.getoption("--enable-sync-trace"):
+        return 0
+    return default

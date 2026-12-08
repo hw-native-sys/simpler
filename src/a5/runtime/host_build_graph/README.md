@@ -31,11 +31,18 @@ The kernel's output barrier precedes completion publication.
 
 ### Graph boundaries
 
-Graph entry tasks inherit the shell's incoming dependencies. A consumer of a
-Graph shell depends on all of the Graph's sink tasks. Invocations that reuse a
-packed output address also depend on all sinks of the previous invocation
-using that address, including deferred work. Independent tasks can proceed
-according to their DAG edges and lane availability.
+In the primary unified phase, Graph entry tasks inherit the shell's incoming
+dependencies. A consumer of a Graph shell depends on all of the Graph's sink
+tasks. Invocations that reuse a packed output address also depend on all sinks
+of the previous invocation using that address, including deferred work.
+Independent tasks can proceed according to their DAG edges and lane
+availability. When unified lowering falls back to multiple phases (for example,
+under CntNotify quota limits or boundary edge budgets), Graph invocations
+execute serially and each phase after a Graph waits for its shell to reach
+logical completion; at either Graph boundary a Vector lane can use the existing
+SSBUF release when its first row and the Cube leader's first row belong to the
+same unconditional MIX block and join, while every Graph lane checks its own
+materialization watermark before reading the corresponding bindings.
 
 When physical heap capacity permits, the Host assigns non-empty Graph
 invocations disjoint packed output ranges so independent Graphs need neither
@@ -57,30 +64,12 @@ inside the same Graph so both operations can execute before the shell completes.
 Place a task that publishes a deferred condition before any same-lane task that
 waits for that condition and express the constraint in the submitted ordering.
 
-### Peer DMB return hints
+### Task completion
 
-On A5 onboard, the planner can attach DMB return hints to existing waits in
-a single phase, including a phase with Graph body tasks. Selection uses the DAG, placement and
-available AIV senders. A hint does not change the counted dependencies, MIX
-rendezvous or `sync_start` resource rules. Predicated execution uses the
-ordinary calendar wait.
-
-After the kernel's output fence, the producer publishes either a SoC SRAM DONE
-credit or its actual defer registration. Selected AIV rows then write a token
-to the subscriber's DATA_MAIN_BASE via MTE3. For multiple receivers, AIV
-members that complete directly can broadcast once they observe the task's
-DONE threshold. A returning deferred member can prompt handling of its pending
-registration. AICPU binds receivers and prepares batch addresses before START.
-
-The receiver services its original unresolved DONE and defer waits on entry,
-on a DMB change, and after 300 SYS_CNT cycles without a check. A deferred
-producer can return and send its hint before the dependency is satisfied. A
-lost hint delays a check only until the next periodic probe.
-A cross-core single-input wait on an AIC producer uses the same immediate
-and periodic SRAM checks without accessing DMB. When hints are disabled, the
-same selected receiver rows keep that polling cadence.
-
-See the [peer DMB design](../../../../docs/zh-cn/design/percounter-peer-dmb.md).
+After its output fence, a producer publishes its completion credit or registers deferred
+work. Consumers use the counted dependency to enter the kernel. Deferred work contributes
+its credit after settlement. MIX rendezvous, ordered group barriers and cluster-local
+input sharing use their own synchronization paths.
 
 ## SoC SRAM capacity
 
@@ -126,10 +115,6 @@ The terminal retains a latched failure even if ready rows publish completion
 during retirement. A failed run abandons pending completions. The runtime
 retains their backing while it lacks proof that every worker has stopped.
 An aborted lane can leave its active profiling buffer unpublished.
-When a calendar binds peer notifications, the AICPU samples the subscribed
-workers' DATA_MAIN_BASE values before START. Those registers are reserved for
-peer notification tokens during execution. The AICPU retains the peer group
-through teardown until all discovered cores acknowledge their fresh COND nonces.
 
 ## Completion and defer
 
@@ -150,7 +135,10 @@ a task that may defer.
    registration records in GM and can claim any unowned record with a CAS.
 3. The owner alone polls the signals in that record. Once all of them are
    satisfied, it issues one DONE ADD for the producing block and role. If the
-   producer is a Graph sink, the owner also issues its shell credit.
+   producer is a Graph sink with an independent shell counter, the owner also
+   issues its shell credit. A unique sink whose credit target matches the
+   shell's shares its DONE counter with the shell. For both synchronous return
+   and deferred settlement, its DONE ADD also completes the shell.
 4. The remaining successors observe the DONE threshold and can proceed. A
    phase exit services registrations for tasks without a polling successor in
    that phase.
@@ -233,13 +221,9 @@ placements. The evaluator replays lane and wait events, including periodic
 DONE probes, fused producer counts, completion and lane retirement. It uses
 the latest ready block and the measured duration from the latest kernel entry
 of each cooperative cohort. The worker caches the placement with the smallest
-estimated end time, with two exceptions for unified Graph plans: a candidate
-must predict at least a 2% improvement over the cold baseline to replace it,
-and a cold sample containing a stalled row (>= 1 ms occupancy or defer tail)
-caches the cold baseline directly without evaluating candidates. For
-single-phase calendars it also keeps the
-emitted execution rows, wait plan, and peer notification topology. The cache
-key includes the task timing slots and peer notification mode. Each bind
+estimated end time. For a single-phase submission (ordinary or unified Graph)
+it also keeps the emitted execution rows and wait plan. The cache key includes
+the task timing slots. Each bind
 resolves addresses and counters for the current invocation.
 
 A unified plan samples ordinary tasks and all Graph body tasks together. Its

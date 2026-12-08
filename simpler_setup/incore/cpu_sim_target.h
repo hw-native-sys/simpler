@@ -13,17 +13,16 @@
 
 #include <pto/cpu/target_config.hpp>
 
-static_assert(
-    pto::CPU_SIM_TARGET == pto::CpuSimTarget::A2A3 || pto::CPU_SIM_TARGET == pto::CpuSimTarget::A5,
-    "simpler CPU kernels require a supported fixed target family"
-);
-
-// Every translation unit has the same fixed target; inline permits one export per linked image.
+// Each kernel image declares the PTO instruction family selected at compile time.
 extern "C" __attribute__((used, visibility("default"))) inline const char *simpler_cpu_sim_target() {
-#if defined(SIMPLER_CPU_SIM_TARGET_WSE)
-    static_assert(pto::CPU_SIM_TARGET == pto::CpuSimTarget::A5, "WSE compatibility kernels require A5 CPU semantics");
+#if defined(PTO_CPU_SIM_TARGET_LINX)
+    static_assert(pto::CPU_SIM_TARGET == pto::CpuSimTarget::Linx);
     return "wsesim";
 #else
+    static_assert(
+        pto::CPU_SIM_TARGET == pto::CpuSimTarget::A2A3 || pto::CPU_SIM_TARGET == pto::CpuSimTarget::A5,
+        "simpler CPU kernels require a supported fixed target family"
+    );
     return pto::CPU_SIM_TARGET == pto::CpuSimTarget::A5 ? "a5sim" : "a2a3sim";
 #endif
 }

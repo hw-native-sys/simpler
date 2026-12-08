@@ -24,7 +24,7 @@ pytestmark = [pytest.mark.platforms(["wsesim"]), pytest.mark.runtime("host_build
 HERE = Path(__file__).resolve().parent
 
 
-def run_case(output, platform="wsesim", device_id=0):
+def run_case(output, platform="wsesim", device_id=0, *, chip_level=1):
     output.mkdir(parents=True, exist_ok=True)
     annotations = HERE / "memory_annotations.json"
     callable_ = build_callable(
@@ -54,7 +54,7 @@ def run_case(output, platform="wsesim", device_id=0):
         worker.copy_to(windows["W"], weights)
         worker.copy_to(windows["Y2"] + 16, padding)
         config = CallConfig()
-        config.enable_chip_swimlane = 1
+        config.enable_chip_swimlane = chip_level
         config.output_prefix = str(output)
         worker.run(worker.register(callable_), args, config)
         for name, increment in (("X", 1), ("Y2", 3), ("Y6", 7)):
@@ -150,8 +150,10 @@ def verify_operations(output):
     print("Verified remote read/write and row-strided TSTORE with an untouched 8-byte gap.")
 
 
-def test_ss_group_memory_access(st_platform, st_device_ids, tmp_path):
-    run_case(tmp_path, st_platform, st_device_ids[0])
+def test_ss_group_memory_access(st_platform, st_device_ids, tmp_path, request):
+    run_case(
+        tmp_path, st_platform, st_device_ids[0], chip_level=request.config.getoption("--enable-chip-swimlane") or 0
+    )
 
 
 if __name__ == "__main__":

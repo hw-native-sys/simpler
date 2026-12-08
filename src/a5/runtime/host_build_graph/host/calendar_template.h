@@ -16,7 +16,7 @@
 #include <cstdint>
 #include <vector>
 
-#include "calendar_peer.h"
+#include "scheduler/calendar_wire.h"
 #include "calendar_waits.h"
 
 namespace simpler::percounter {
@@ -60,7 +60,6 @@ struct RangeCalendarTemplate {
 struct PreparedOrdinaryCalendar {
     RangeCalendarTemplate layout;
     std::vector<std::byte> prefix;
-    CalendarPeerPlan peers;
     uint32_t barrier_kinds_offset{0};
     uint32_t barrier_count{0};
     bool uses_cluster_input_share{false};
@@ -69,8 +68,7 @@ struct PreparedOrdinaryCalendar {
 };
 
 bool prepare_ordinary_calendar(
-    const CalendarPhase &phase, const CalendarPlan &plan, uint32_t clusters, PreparedOrdinaryCalendar &prepared,
-    bool enable_peer_hints = false
+    const CalendarPhase &phase, const CalendarPlan &plan, uint32_t clusters, PreparedOrdinaryCalendar &prepared
 );
 
 inline bool calendar_handoff_receives(CalendarBarrierKind kind, uint32_t lane) {

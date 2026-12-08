@@ -233,23 +233,14 @@ the Worker's configured windows. An access to the issuing Core's SRAM is local,
 an access to another Core's SRAM is remote, and the Device's GM window has
 its own category. Host copies are recorded after a successful transfer.
 
-Build the client with the DynamoRIO SDK. Start a workload with the capture
-launcher so it compiles the PE kernels with WSE instruction probes. An existing kernel
-ELF needs to be rebuilt to expose those probes. The workload uses the ordinary
-PTO calls and sets `enable_chip_swimlane` to its desired level for the same
-submission. Use a fresh output directory.
+With the AArch64 DynamoRIO SDK installed, use the same run switches as other WSE cases.
+The runner builds the client, compiles PE kernels with their ordinary PTO calls instrumented,
+and exports both artifacts from a single execution. Select `--enable-memory-trace` alone for
+a memory trace or include a swimlane level for calendar execution. For example:
 
 ```bash
-cmake -S src/wse/platform/sim/memory_trace -B build/wse-memory-client \
-    -DDynamoRIO_DIR="$DYNAMORIO_ROOT/cmake"
-cmake --build build/wse-memory-client
-run_dir=build/ss-group-memory
-python -m simpler_setup.tools.wse.memory_capture \
-    --drrun "$DYNAMORIO_ROOT/bin64/drrun" \
-    --client build/wse-memory-client/libwse_memory_trace.so "$run_dir" -- \
-    "$VIRTUAL_ENV/bin/python" -m tests.st.wse.host_build_graph.memory_access.test_memory_access "$run_dir"
-python -m simpler_setup.tools.swimlane_converter "$run_dir/chip_swimlane_records.json"
-python -m simpler_setup.tools.wse.memory_report "$run_dir"
+python -m pytest tests/st/wse/host_build_graph/memory_access/test_memory_access.py \
+    --platform wsesim --device 0 --enable-memory-trace --enable-chip-swimlane 2
 ```
 
 | Output | How to use it |
@@ -365,9 +356,14 @@ python -m tests.st.wse.host_build_graph.memory_access.test_memory_access --verif
 ```
 
 For shared GM, capture both Devices in the same L3 run. This workload
-writes a KV page through Device 0 and reads it through Device 1:
+writes a KV page through Device 0 and reads it through Device 1. For this
+low-level launcher, set `DYNAMORIO_ROOT` to the unpacked AArch64 SDK and build
+the client from the repository root:
 
 ```bash
+cmake -S src/wse/platform/sim/memory_trace -B build/wse-memory-client \
+    -DDynamoRIO_DIR="$DYNAMORIO_ROOT/cmake"
+cmake --build build/wse-memory-client
 run_dir=build/shared-gm-kv
 case_module=tests.st.wse.host_build_graph.shared_gm.test_shared_gm
 python -m simpler_setup.tools.wse.memory_capture \
@@ -392,13 +388,10 @@ address and to the Device, Core and PE that issued it.
 
 Use `--mode remote` for inter-Core SRAM and peer-domain GM reads and writes. Use `--mode all` to
 include local, global and Host traffic and see how storage was populated.
-The collector groups five public PTO calls: `TLOAD`, `TSTORE`, `TSTORE_FP`,
-`MGATHER` and `MSCATTER`. All CPU-supported overloads use the same boundary.
-`TSTORE_FP` keeps its public name even though it dispatches the `TSTORE`
-implementation. Other PTO APIs currently have no dedicated instruction
-group. Their executed window accesses, like accesses from ordinary C++,
-appear under **C++** unless a supported inner call owns them. An API that
-only returns an event can produce zero data traffic.
+The collector groups LINX `TLOAD`, `TSTORE`, `MGATHER` and `MSCATTER` transfers.
+Masked and atomic indexed operations retain their instruction names, such as
+`MGATHER_MASK` and `MSCATTER_ADD`. Other executed window accesses appear under **C++**.
+Offline tools can also read `TSTORE_FP` from older WSE captures.
 
 `--tile-detail semantic` (default) reports one Perfetto slice per selected
 call. Each window and direction has an independent measured byte count and
@@ -407,12 +400,11 @@ three times counts all three reads. An atomic scatter can have read and
 write groups in the same slice. The JSON's `pto_call` joins those groups.
 `operands` also keeps individual machine accesses with PC and timestamp.
 `tile_only` reports footprints without measured totals or ordinary PE accesses.
-For a simple ND transfer it can use the declared footprint; for indexed or
-other unrepresented layouts it derives the footprint from executed addresses.
-The encoded footprint source distinguishes these cases. Times and byte totals
+The LINX collector derives these ranges from executed memory operands, including active lanes
+of masked operations. Times and byte totals
 refer to the instrumented CPU ELF execution.
 
-For a workload that exercises all five operations, replace the example
+For a workload that exercises dense, indexed and atomic transfers, replace the example
 module in the capture command with
 `tests.st.wse.host_build_graph.memory_access.test_mixed_access`.
 Run its `--verify-capture` option against the output directory to check

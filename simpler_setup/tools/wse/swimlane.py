@@ -300,6 +300,13 @@ def generate_wse_trace(capture, max_level=None, *, task_names=None):  # noqa: PL
             if duration < 0:
                 raise ValueError(f"negative duration for WSE phase {seq}")
             event = {"ph": "X", "cat": "wse.scheduler.detail", "name": _PHASES[kind], "dur": duration / 1000}
+            if "observations" in row:
+                event = {"ph": "i", "s": "t", "cat": "wse.scheduler.detail", "name": _PHASES[kind]}
+                args.update(
+                    observations=row["observations"],
+                    total_duration_ns=row["total_duration_ns"],
+                    last_observation_end_monotonic_ns=row["last_end_ns"],
+                )
         elif kind == "KERNEL_BEGIN":
             end = ends[seq]
             args["end_seq"] = end["seq"]

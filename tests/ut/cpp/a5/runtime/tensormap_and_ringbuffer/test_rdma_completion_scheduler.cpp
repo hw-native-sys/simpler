@@ -18,11 +18,14 @@ namespace {
 
 using pto2::rdma_backend::encode_rdma_event_handle;
 using pto2::rdma_backend::Hns1825Cqe;
-using pto2::rdma_backend::is_hns1825_cqe_owner_ready;
 using pto2::rdma_backend::is_rdma_error_handle;
-using pto2::rdma_backend::kCqeBytes;
 using pto2::rdma_backend::RdmaCqCtx;
 using pto2::rdma_backend::RdmaWqCtx;
+using simpler::comm::async::rdma::kBackendHns1825;
+using simpler::comm::async::rdma::kCqeBytes;
+using simpler::comm::async::rdma::kWorkspaceMagic;
+using simpler::comm::async::rdma::kWorkspaceVersion;
+using simpler::comm::async::rdma::owner_ready;
 
 CompletionPollResult poll_rdma_event(uint64_t event_handle, uint64_t workspace_addr) {
     simpler::comm::async::HostAtomicIo io;
@@ -79,9 +82,9 @@ struct SchedulerWorkspaceFixture {
 
     SchedulerWorkspaceFixture() {
         std::memset(&ws, 0, sizeof(ws));
-        ws.info.magic = pto2::rdma_backend::kRdmaWorkspaceMagic;
-        ws.info.version = pto2::rdma_backend::kRdmaWorkspaceVersion;
-        ws.info.backend = pto2::rdma_backend::kRdmaBackendHns1825;
+        ws.info.magic = kWorkspaceMagic;
+        ws.info.version = kWorkspaceVersion;
+        ws.info.backend = kBackendHns1825;
         ws.info.qp_num = 1;
         ws.info.rank_count = 2;
         ws.info.sq_ptr = reinterpret_cast<uint64_t>(&ws.sq[0]);
@@ -130,10 +133,10 @@ TEST(A5RdmaCompletionScheduler, NullWorkspaceFails) {
 }
 
 TEST(A5RdmaCompletionScheduler, OwnerReadyMatchesHns1825Backend) {
-    EXPECT_TRUE(is_hns1825_cqe_owner_ready(false, 0, kTestCqDepth));
-    EXPECT_FALSE(is_hns1825_cqe_owner_ready(true, 0, kTestCqDepth));
-    EXPECT_TRUE(is_hns1825_cqe_owner_ready(true, kTestCqDepth, kTestCqDepth));
-    EXPECT_FALSE(is_hns1825_cqe_owner_ready(false, kTestCqDepth, kTestCqDepth));
+    EXPECT_TRUE(owner_ready(false, 0, kTestCqDepth));
+    EXPECT_FALSE(owner_ready(true, 0, kTestCqDepth));
+    EXPECT_TRUE(owner_ready(true, kTestCqDepth, kTestCqDepth));
+    EXPECT_FALSE(owner_ready(false, kTestCqDepth, kTestCqDepth));
 }
 
 TEST(A5RdmaCompletionScheduler, InvalidWorkspaceMagicFails) {

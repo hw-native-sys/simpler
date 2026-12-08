@@ -69,8 +69,6 @@ struct LaneConfig {
     mutable AicoreWorkWindow work_window{};
     __gm__ TaskTimingRecord *task_timing_slots{nullptr};
     mutable __gm__ ChipSwimlaneAicoreTaskRecord *pending_stream_record{nullptr};
-    mutable const __gm__ CalendarPeerEndpoint *peer_endpoints{nullptr};
-    mutable bool peer_dmb_source_in_use{false};
     uint32_t barrier_count{0};
     mutable bool graph_bindings_published{false};
     __gm__ volatile uint32_t *lifecycle_notify;
@@ -96,19 +94,6 @@ struct LaneConfig {
         lane_context = &region->contexts[cluster_lane].value;
     }
 };
-
-// The next callable owns the entire UB. A previous DMA must finish reading our
-// word before the callable can overwrite it, or before the lane retires.
-inline __aicore__ void percounter_release_dmb_source(const LaneConfig &cfg) {
-#if defined(__CCE_AICORE__) && defined(__DAV_VEC__)
-    if (cfg.peer_dmb_source_in_use) {
-        wait_flag(PIPE_MTE3, PIPE_S, EVENT_ID0);
-        cfg.peer_dmb_source_in_use = false;
-    }
-#else
-    (void)cfg;
-#endif
-}
 
 inline __aicore__ void percounter_publish_stream_records(ChipSwimlaneAicoreLocalState *profile) {
     auto *records = reinterpret_cast<__gm__ uint8_t *>(profile->cached_buf->records);
@@ -365,7 +350,6 @@ inline __aicore__ bool percounter_run_task(
         }
     }
 
-    percounter_release_dmb_source(cfg);
     acquire_inputs();
     if (pmu != nullptr) pmu_aicore_begin();
     const bool first_kernel = cfg.work_window.start_cycle == 0;
@@ -579,7 +563,6 @@ inline __aicore__ AicoreWorkWindow run_percounter_lane(
     if (SIMPLER_GET_DFX_FLAG(get_aicore_profiling_flag(), SIMPLER_DFX_FLAG_PMU))
         cfg.pmu_reg_base = get_aicore_pmu_reg_base();
     percounter_calendar_loop(cfg, binding.calendar_offset, binding.image_bytes);
-    percounter_release_dmb_source(cfg);
     percounter_commit_task_timing(cfg);
     if (cfg.profile != nullptr) percounter_flush_stream_records(&profile);
     if (cfg.task_timing_slots != nullptr) {

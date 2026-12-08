@@ -35,15 +35,9 @@ add_custom_command(TARGET test_a5_aicpu_topology_fallback POST_BUILD
         "$<TARGET_FILE_DIR:test_a5_aicpu_topology_fallback>/aicpu_cpu_topo_fallback.json"
 )
 
-# Only this test drives the retirement owner's clock and observes its MMIO reads.
-add_library(a5_test_retirement_owner OBJECT ${SIMPLER_SRC}/a5/platform/shared/aicpu/platform_regs.cpp)
-simpler_ut_common_includes(a5 aicpu retirement_owner_contract)
-target_include_directories(a5_test_retirement_owner PRIVATE ${retirement_owner_contract})
-target_compile_definitions(a5_test_retirement_owner PRIVATE
-    read_reg=retirement_test_read_reg get_sys_cnt_aicpu=retirement_test_sys_cnt)
 a5_platform_case(test_aicore_retirement.cpp
-    OBJS a5_test_retirement_owner
     SOURCES
+        ${SIMPLER_SRC}/a5/platform/shared/aicpu/platform_regs.cpp
         ${SIMPLER_SRC}/a5/platform/sim/aicpu/inner_platform_regs.cpp
         ${SIMPLER_SRC}/common/platform/sim/aicpu/device_time.cpp
         ${SIMPLER_SRC}/common/platform/sim/aicpu/cache_ops.cpp
@@ -91,5 +85,46 @@ endforeach()
 a5_platform_case(test_calendar_fault_recovery.cpp
     INCLUDES ${A5_ONBOARD_HOST_DIR} ${SIMPLER_SRC}/common/worker)
 set_tests_properties(test_a5_calendar_fault_recovery PROPERTIES TIMEOUT 20)
+
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    add_library(ccu_native_test_module SHARED support/ccu_native_test_module.cpp)
+    target_include_directories(ccu_native_test_module PRIVATE
+        ${SIMPLER_SRC}/a5/platform/include ${SIMPLER_SRC}/common)
+    add_library(ccu_native_test_module_other SHARED support/ccu_native_test_module.cpp)
+    target_include_directories(ccu_native_test_module_other PRIVATE
+        ${SIMPLER_SRC}/a5/platform/include ${SIMPLER_SRC}/common)
+    target_compile_definitions(ccu_native_test_module_other PRIVATE CCU_TEST_ENTRY_RESULT=33)
+
+    a5_platform_case(test_ccu_native_module.cpp
+        SOURCES ${SIMPLER_SRC}/a5/platform/shared/host/ccu/ccu_native_module.cpp
+        LINK ccu_native_test_module ${CMAKE_DL_LIBS}
+        DEPENDS ccu_native_test_module ccu_native_test_module_other)
+    target_compile_definitions(test_a5_ccu_native_module PRIVATE
+        CCU_TEST_OTHER_MODULE_PATH="$<TARGET_FILE:ccu_native_test_module_other>")
+    set_target_properties(test_a5_ccu_native_module PROPERTIES ENABLE_EXPORTS ON)
+else()
+    simpler_ut_exclude_case(test_ccu_native_module.cpp)
+endif()
+
+a5_platform_case(test_ccu_domain_registration.cpp
+    SOURCES ${SIMPLER_SRC}/a5/platform/shared/host/ccu/ccu_domain_registration.cpp)
+
+a5_platform_case(test_ccu_domain_owner.cpp
+    SOURCES
+        ${SIMPLER_SRC}/a5/platform/shared/host/ccu/ccu_domain_owner.cpp
+        ${SIMPLER_SRC}/a5/platform/shared/host/ccu/ccu_run_lifecycle.cpp)
+
+a5_platform_case(test_ccu_run_lifecycle.cpp
+    SOURCES ${SIMPLER_SRC}/a5/platform/shared/host/ccu/ccu_run_lifecycle.cpp)
+
+a5_platform_case(test_ccu_completion.cpp)
+
+a5_platform_case(test_ccu_device_submission.cpp)
+
+# URMA submit.h includes PTO URMA request types.
+simpler_ut_includes(a5 tensormap_and_ringbuffer host _async_backend_pto)
+get_property(_pto_root GLOBAL PROPERTY SIMPLER_UT_PTO_ISA_ROOT)
+a5_platform_case(test_async_backends.cpp
+    INCLUDES "${_pto_root}/include" "${_pto_root}/pkg_inc")
 
 simpler_ut_glob_cases(a5_platform_case)

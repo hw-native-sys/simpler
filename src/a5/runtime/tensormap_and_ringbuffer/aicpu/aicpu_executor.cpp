@@ -49,7 +49,7 @@
 #include "common/chip_swimlane_profiling.h"
 #include "common/run_terminal_accumulator.h"
 #include "common/unified_log.h"
-#include "platform_comm/ccu/ccu_ready.h"
+#include "comm/ccu/ccu_ready.h"
 #include "utils/thread_completion_gate.h"
 
 // Register-based communication

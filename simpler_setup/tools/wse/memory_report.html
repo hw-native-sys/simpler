@@ -1001,9 +1001,7 @@
               s.end +
               "] ns · Access " +
               time +
-              " ns · merged_swimlane.json · traceEvents[" +
-              s.event_index +
-              "]",
+              " ns · " + (s.event_index === undefined ? "Measured PE invocation" : "merged_swimlane.json · traceEvents[" + s.event_index + "]"),
           ),
         );
       }

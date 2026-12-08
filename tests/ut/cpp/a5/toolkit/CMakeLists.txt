@@ -17,8 +17,8 @@ foreach(_engine sdma urma)
 endforeach()
 simpler_ut_plain_case(test_a5_domain_release.cpp
     SOURCES ${HOST_LOG_TEST_SOURCES}
-            ${SIMPLER_SRC}/common/platform_comm/ccu/ccu_domain_owner.cpp
-            ${SIMPLER_SRC}/common/platform_comm/ccu/ccu_run_lifecycle.cpp
+            ${SIMPLER_SRC}/a5/platform/shared/host/ccu/ccu_domain_owner.cpp
+            ${SIMPLER_SRC}/a5/platform/shared/host/ccu/ccu_run_lifecycle.cpp
     INCLUDES_BEFORE ${_release_stubs}
     INCLUDES ${SIMPLER_SRC} ${SIMPLER_SRC}/common
              ${SIMPLER_SRC}/a5/platform/include

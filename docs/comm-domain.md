@@ -687,12 +687,14 @@ for real queue-counter checks, boundary cases and the timing comparison.
 PTO ISA constructs the session on the executing AIV using
 `pto::comm::BuildAsyncSession<pto::comm::DmaEngine::URMA>`. The builder
 selects the queue group from the physical block and subblock, including both
-AIVs in a MIX block. AIC requests are rejected before posting. Gather/Scatter uses the same physical AIV to select its
-staging slice. AIVs in one domain share the workspace base. A kernel can
+AIVs in a MIX block. AIC requests are rejected before posting. Gather PUT and
+contiguous GET use the same physical AIV to select their staging slice.
+AIVs in one domain share the workspace base. A kernel can
 supply the domain workspace with each request or reuse a native
 `pto::comm::AsyncSession` built on the same AIV and workspace.
 
-The A5 common request layer (`src/a5/runtime/urma/urma_request.h`) checks
+The A5 common request layer
+(`src/a5/platform/include/comm/async/backends/urma/detail/request.h`) checks
 workspace layout, peer and queue bounds, splits tensor transfers into chunks
 and converts ISA events into workspace/queue-row/BB/CQE completion targets.
 Its runtime adapter checks and reserves completion capacity before the first post,

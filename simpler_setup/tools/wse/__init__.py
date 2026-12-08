@@ -8,7 +8,14 @@
 # -----------------------------------------------------------------------------------------------------------
 """WSE capture, swimlane conversion and memory reports."""
 
-PTO_MEMORY_INSTRUCTIONS = frozenset({"TLOAD", "TSTORE", "TSTORE_FP", "MGATHER", "MSCATTER"})
+PTO_MEMORY_INSTRUCTIONS = frozenset(
+    {"TLOAD", "TSTORE", "TSTORE_FP", "MGATHER", "MGATHER_CAS", "MGATHER_EXCH", "MSCATTER", "MSCATTER_POPC"}
+    | {
+        f"{op}_{suffix}"
+        for op in ("MGATHER", "MSCATTER")
+        for suffix in ("MASK", "ADD", "AND", "DEC", "INC", "MAX", "MIN", "OR", "XOR")
+    }
+)
 
 
 def selected_tasks(record, field="selected_tasks"):

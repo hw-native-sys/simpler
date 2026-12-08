@@ -18,7 +18,7 @@
 
 #include "async_kernel_api.h"
 #include "aicore_completion_mailbox_types.h"
-#include "platform_comm/async/backends/sdma/submit.h"
+#include "comm/async/backends/sdma/submit.h"
 #include "runtime_status.h"
 
 #ifndef __aicore__

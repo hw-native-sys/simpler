@@ -63,7 +63,6 @@ set(A5_HBG_CALENDAR_SOURCES
     ${A5_HBG_DIR}/host/calendar_barriers.cpp
     ${A5_HBG_DIR}/host/calendar_bind.cpp
     ${A5_HBG_DIR}/host/calendar_image.cpp
-    ${A5_HBG_DIR}/host/calendar_peer.cpp
     ${A5_HBG_DIR}/host/calendar_protocol_score.cpp
     ${A5_HBG_DIR}/host/calendar_template.cpp)
 # The hbg source lists are globs of the directories src/common/host_build_graph

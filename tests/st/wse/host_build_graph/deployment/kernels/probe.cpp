@@ -8,7 +8,8 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
  */
-#include <wse/tile_ops.h>
+#include <pto/pto-inst.hpp>
+#include <stdexcept>
 #include "intrinsic.h"
 #include "sram_args.h"
 
@@ -23,11 +24,14 @@ extern "C" void kernel_entry(int64_t *args) {
     const uint64_t index = stage * blocks + block;
     if ((index + 1) * 1024 * sizeof(float) > output.bytes || (index + 1) * 8 * sizeof(uint64_t) > records.bytes)
         throw std::out_of_range("deployment probe extent");
-    wse::Tile<32, 32> tile, result;
-    wse::TLOAD(tile, {reinterpret_cast<float *>(input.address), input.bytes / 4, 32, 32, 32, 1});
-    wse::TRELU(result, tile);
+    if (input.bytes < 1024 * sizeof(float)) throw std::out_of_range("deployment input extent");
     auto *destination = reinterpret_cast<float *>(output.address) + index * 1024;
-    wse::TSTORE({destination, 1024, 32, 32, 32, 1}, result);
+    using Matrix = pto::global_tensor<float, pto::RowMajor<32, 32>>;
+    Matrix source(reinterpret_cast<float *>(input.address)), target(destination);
+    pto::Tile<pto::Location::Vec, float, 32, 32> tile, result;
+    pto::TLOAD(tile, source);
+    pto::TRELU(result, tile);
+    pto::TSTORE(target, result);
     auto *log = reinterpret_cast<uint64_t *>(records.address) + index * 8;
     log[0] = block;
     log[1] = get_core_id();

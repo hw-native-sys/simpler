@@ -28,9 +28,9 @@ Worker.run(rdma_host_orchestration, ...)
       rt_submit_aiv_task → AIV kernel_entry
         rdma_put/get_async_checked → submit_checked
           BuildAsyncSession<RDMA> → try_submit_in_die → StageWqe（PUT/GET opcode）
-          register_completion_condition → deferred completion slab
+          writer：reserve → commit → finish → publish；未提交为 SubmitState::BUSY
     AICPU AsyncWaitList
-      完整 event handle → poll_rdma_in_die_event → CQ 成功前缀
+      completion type 5 → poll_completion → CQ 成功前缀
       AIV FIN + 全部传输成功 → TaskId 完成 → 释放后继依赖
 所有业务阶段结束 → domain.release → provider 销毁 → 外部 GM 释放
 ```
@@ -89,7 +89,7 @@ SDMA 的 Worker 级 workspace provision 不接收 domain members 或业务 MR，
 
 ## 3. 请求 ABI 与 AIV 提交 {#aiv-request-interfaces}
 
-每次请求为六个有序 uint64，类型定义在 [rdma_request.h](../../../src/common/rdma/rdma_request.h)：
+每次请求为六个有序 uint64，类型定义在 [request.h](../../../src/a2a3/platform/include/comm/async/backends/rdma/detail/request.h)：
 
 ```cpp
 struct RdmaTransferArgsV1 {
@@ -123,21 +123,21 @@ struct RdmaTransferArgsV1 {
 
 `rdma_put_async_checked / rdma_get_async_checked` 共用 `submit_checked<Put>()`：
 
-1. 检查 TMR deferred AsyncCtx、已有错误、完成 slab 指针及容量；每个 wrapper 最多登记一个 event，必须在提交前留好槽位。
+1. 检查 TMR deferred AsyncCtx、已有错误和完成 slab 指针。每个 wrapper 最多登记一个 event；槽位由 writer 的 reserve 在真正提交前占用。
 2. 检查 context、rank/peer/QP、workspace 范围、magic/version/IN_DIE、Queue/MR 布局、已注册窗口地址及长度。远端基址使用 `in_die::PeerMrBaseAddr(workspace, peer)`，不依赖 simpler context 的远端窗口表。peer 不得为自身。
 3. 要求 `0<nbytes<=0x7fffffff`，偏移及长度为 64 B 倍数；以 `offset<=size && nbytes<=size-offset` 防止溢出。这是 simpler 的保守合同，不代表硬件最小对齐。
 4. 用独立 UB scratch 和 `BuildAsyncSession<DmaEngine::RDMA>()` 建立本次 session。scratch 使用 PTO 公共预算，`sync_id` 为 0～7；调用者融合时自行避免 event/UB 冲突。
 5. 使用 `try_submit_in_die()` 的只提交路径：复用当前 PTO pin 的 QP 锁、`StageWqe()` 和 `Store()` 原语，PUT/GET 分别使用 IN_DIE Write/Read opcode。在锁内检查 SQ/CQ 容量，写 WQE，发布 SQ head 并敲 SQ 提交门铃。此路径不调用会隐式消费 CQ 的高层 `TPUT_ASYNC/TGET_ASYNC`、`Reserve/Progress` 或事件 `Wait/Test`。
 6. 检查 postFailed、完整 handle、单个 completion record 的 kind/address/expected，与目标 queue、CQ slot 和 owner 交叉核对。
-7. 复用 simpler 已有 `register_completion_condition(ctx, token)`，将完成事件写入当前 TaskId 的 slab；后续沿 mailbox/wait-list 协议汇合 AIV FIN。它不是 PTO PR 新增接口。
+7. 经 writer 协议登记（reserve → commit → finish → publish），未提交返回 `SubmitState::BUSY`。
 
-QP 锁可能有界等待；容量不足则返回 false，表示本次未提交，不写 WQE/head/门铃，不登记完成事件，也不触碰 CQ 消费状态。融合调用者可检查 false 且 AsyncCtx 尚无错误后决定重试；独立 builtin 没有重试 continuation，必须将未提交报告为任务错误，不能仅凭 FIN 当作传输成功。其他验证及登记错误沿现有错误协议处理，不重试不明写入，也不以 `event.Wait()` 兜底。
+QP 锁可能有界等待；队列容量不足时协议结果是 `SubmitState::BUSY`，`submit_checked` 仍返回 false，表示本次未提交，不写 WQE/head/门铃，不登记完成事件，也不触碰 CQ 消费状态，也不写错误码。融合调用者可检查 false 且 AsyncCtx 尚无错误后决定重试；独立 builtin 没有重试 continuation，必须将未提交报告为任务错误，不能仅凭 FIN 当作传输成功。其他验证及登记错误沿现有错误协议处理，不重试不明写入，也不以 `event.Wait()` 兜底。
 
 ## 4. 完成观察与依赖释放 {#completion-observer}
 
-事件高 32 位是 `queueIndex=peer*qpNum+qp_index`，低 32 位是提交后的目标 SQ head。高字 0xffffffff 为错误，目标为零无效；32 位计数耗尽由 PTO 报错，不自行解释为无限回绕。
+事件高 32 位是 `queueIndex=peer*qpNum+qp_index`，低 32 位是提交后的目标 SQ head。高字 0xffffffff 为错误，目标为零无效；32 位计数耗尽由 PTO 报错，不自行解释为无限回绕。completion type 为 5（`RDMA_IN_DIE_EVENT_HANDLE`），engine id 仍是 ROCE（1）。
 
-条件保存完整 handle、workspace cookie 和任务身份。域的真实所有权由既有 run lease 保护；TaskId 派生值不是跨 run 的 domain generation。源文件为 [in_die_completion.h](../../../src/common/rdma/in_die_completion.h)、[rdma_completion_scheduler.h](../../../src/a2a3/runtime/tensormap_and_ringbuffer/runtime/backend/rdma/rdma_completion_scheduler.h) 与 [async_wait.h](../../../src/a2a3/runtime/tensormap_and_ringbuffer/runtime/async_wait.h)。
+条件保存完整 handle、workspace cookie 和任务身份。域的真实所有权由既有 run lease 保护；TaskId 派生值不是跨 run 的 domain generation。源文件为 [cursor.h](../../../src/a2a3/platform/include/comm/async/backends/rdma/detail/cursor.h)、[aicpu_device.h](../../../src/a2a3/platform/include/comm/async/backends/rdma/detail/aicpu_device.h)、[completion.h](../../../src/a2a3/platform/include/comm/async/backends/rdma/completion.h) 与 [async_wait.h](../../../src/a2a3/runtime/tensormap_and_ringbuffer/runtime/async_wait.h)。
 
 ### AICPU 独占 CQ 消费与回收
 

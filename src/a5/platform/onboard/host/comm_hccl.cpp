@@ -26,7 +26,7 @@
 #include "platform_comm/domain_allocation_views.h"
 #include "platform_comm/comm_context.h"
 #include "platform_comm/comm_domain_onboard.h"
-#include "platform_comm/ccu/ccu_domain_owner.h"
+#include "comm/ccu/ccu_domain_owner.h"
 #include "ccu_domain_backend_hcomm.h"
 #include "task_interface/ccu_module_package.h"
 

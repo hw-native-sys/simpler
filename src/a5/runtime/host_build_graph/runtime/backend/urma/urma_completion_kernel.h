@@ -20,7 +20,7 @@
 #include "backend/urma/urma_completion.h"
 #include "platform_comm/async/hbg_writer.h"
 #include "scheduler/wire_types.h"
-#include "urma/urma_request.h"
+#include "comm/async/backends/urma/submit.h"
 
 #if defined(PTO_URMA_SUPPORTED)
 namespace simpler::urma {
@@ -57,22 +57,18 @@ public:
         return !result.failed();
     }
 
-    template <typename Remote, typename Local>
-    inline __aicore__ bool submit(
-        UrmaSegmentedRequest<Remote, Local> desc, pto::comm::AsyncSession *bound, const __gm__ CommWorkspace *workspace
-    ) {
-        if (desc.remote_count != 1 || desc.remote == nullptr || (!bound && !workspace)) return invalid();
+    inline __aicore__ bool
+    submit(UrmaGatherRequest desc, pto::comm::AsyncSession *bound, const __gm__ CommWorkspace *workspace) {
+        if (desc.dst == nullptr || desc.segments == nullptr || desc.segment_count != 1 || (!bound && !workspace))
+            return invalid();
         auto *root = bound ? bound->contextGm : reinterpret_cast<__gm__ uint8_t *>(workspace->addr);
-        if (!can_access_submission_workspace(root)) return invalid();
-        const uint32_t peer = load_urma_counter(reinterpret_cast<uint64_t>(&desc.remote->peer));
+        const uint32_t peer = desc.remote_rank;
         if (!select_domain(root, peer, workspace)) return false;
         if (!valid_domain_workspace(domain_->workspace, domain_->workspace_bytes)) return invalid();
         pto::comm::AsyncSession session;
         if (!bound && !pto::comm::BuildAsyncSession<pto::comm::DmaEngine::URMA>(root, peer, session)) return invalid();
         HbgCompletionWriter<AsyncCtx, PercounterUrmaTokenCheck> writer{ctx_, PercounterUrmaTokenCheck{domain_}};
-        const comm::async::urma::SegmentedRequest<Remote, Local> request{
-            desc.remote, desc.remote_count, desc.local, desc.local_count
-        };
+        const comm::async::urma::GatherRequest request{desc.dst, desc.segments, desc.segment_count, peer};
         return !comm::async::submit_request(writer, request, bound ? *bound : session).failed();
     }
 

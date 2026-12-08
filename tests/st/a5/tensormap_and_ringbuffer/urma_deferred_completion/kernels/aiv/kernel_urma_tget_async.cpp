@@ -68,11 +68,10 @@ inline __aicore__ void submit_repeated(
 
 #if defined(PTO_URMA_SUPPORTED)
 struct alignas(64) DescriptorScratch {
-    alignas(64) uint8_t range[64];
-    alignas(64) uint8_t segment[64];
+    alignas(64) pto::comm::GatherSegment segment;
     alignas(64) uint32_t ready;
 };
-static_assert(sizeof(DescriptorScratch) == 3 * 64);
+static_assert(sizeof(DescriptorScratch) == 2 * 64);
 
 inline __aicore__ bool rendezvous(__gm__ DescriptorScratch *scratch, uint32_t lane, uint32_t phase) {
     scratch[lane].ready = phase;
@@ -92,45 +91,48 @@ inline __aicore__ bool submit_descriptor_transfer(
     bool native_wait
 ) {
     auto *workspace = reinterpret_cast<__gm__ uint8_t *>(urma.addr);
-    using Remote = std::conditional_t<Put, pto::comm::GatherDestination, pto::comm::ScatterSource>;
-    using Local = std::conditional_t<Put, pto::comm::GatherSegment, pto::comm::ScatterSegment>;
-    auto *range = reinterpret_cast<__gm__ Remote *>(scratch[lane].range);
-    auto *segment = reinterpret_cast<__gm__ Local *>(scratch[lane].segment);
     if (native_wait && (session.cfg.urma.qpCount != 1 || repeats != 2)) return false;
     const uint32_t before = ctx.completion_count == nullptr ? 0 : *ctx.completion_count;
     const uint32_t part = elems / repeats;
     for (uint32_t i = 0; i < repeats; ++i) {
         const uint32_t offset = i * part;
-        const uint32_t length = (i + 1 == repeats ? elems - offset : part) * sizeof(float);
-        range->addr = reinterpret_cast<__gm__ uint8_t *>(remote + offset);
-        range->segCount = 1;
-        range->peer = peer;
-        segment->addr = reinterpret_cast<__gm__ uint8_t *>(local + offset);
-        segment->length = length;
-        pto::comm::urma::DcciCachelines(scratch[lane].range, 64 + sizeof(Local));
-        dsb(DSB_DDR);
-        if (native_wait && i == 1) {
-            // Both siblings have registered A before either can enter native B.
-            if (!rendezvous(scratch, lane, Put ? 1 : 2)) return false;
-            pto::comm::AsyncEvent event;
-            if constexpr (Put) {
-                event = pto::comm::TPUT_ASYNC<pto::comm::DmaEngine::URMA>(range, 1, segment, 1, session);
-            } else {
-                event = pto::comm::TGET_ASYNC<pto::comm::DmaEngine::URMA>(segment, 1, range, 1, session);
-            }
-            // Consecutive CQ sequence numbers on the single jetty establish that Wait(B) covered A.
-            if (event.postFailed || !event.Wait(session) || event.urmaJettyBase != session.qpIdxBase ||
-                event.urmaTargetCqe != ctx.completion_entries[before].expected_value + 1U)
-                return false;
-            continue;
-        }
+        const uint32_t count = i + 1 == repeats ? elems - offset : part;
+        const bool wait_native = native_wait && i == 1;
+        // Both siblings have registered A before either can enter native B.
+        if (wait_native && !rendezvous(scratch, lane, Put ? 1 : 2)) return false;
+
+        pto::comm::AsyncEvent event;
         if constexpr (Put) {
-            const auto request = UrmaTput(range, 1, segment, 1);
-            if (!(native_wait ? send_request_entry(ctx, request, session) : send_request_entry(ctx, request, urma)))
-                return false;
+            auto *dst = reinterpret_cast<__gm__ uint8_t *>(remote + offset);
+            auto *segment = &scratch[lane].segment;
+            segment->addr = reinterpret_cast<__gm__ uint8_t *>(local + offset);
+            segment->length = count * sizeof(float);
+            pto::comm::urma::DcciCachelines(reinterpret_cast<__gm__ uint8_t *>(segment), sizeof(*segment));
+            dsb(DSB_DDR);
+            if (wait_native) {
+                event = pto::comm::TPUT_ASYNC<pto::comm::DmaEngine::URMA>(dst, segment, 1, session, peer);
+            } else {
+                const auto request = UrmaTput(dst, segment, 1, peer);
+                if (!(native_wait ? send_request_entry(ctx, request, session) : send_request_entry(ctx, request, urma)))
+                    return false;
+            }
         } else {
-            const auto request = UrmaTget(segment, 1, range, 1);
-            if (!(native_wait ? send_request_entry(ctx, request, session) : send_request_entry(ctx, request, urma)))
+            auto dst = global_data(local + offset, count);
+            auto src = global_data(remote + offset, count);
+            if (wait_native) {
+                event = pto::comm::TGET_ASYNC<pto::comm::DmaEngine::URMA>(dst, src, session, peer);
+            } else {
+                const auto request = UrmaTget(dst, src, urma, peer);
+                if (!(native_wait ? send_request_entry(ctx, request, session) : send_request_entry(ctx, request)))
+                    return false;
+            }
+        }
+        if (wait_native) {
+            const uint32_t jetty_count = Put ? pto::comm::urma::kUrmaGatherInlineEvent : 1u;
+            const uint32_t end_cqe = Put ? event.urmaTargetCqe : event.urmaTargetCqePerJetty[0];
+            // Consecutive CQ sequence numbers on the single jetty establish that Wait(B) covered A.
+            if (event.postFailed || event.urmaJettyCount != jetty_count || event.urmaJettyBase != session.qpIdxBase ||
+                !event.Wait(session) || end_cqe != ctx.completion_entries[before].expected_value + 1U)
                 return false;
         }
     }

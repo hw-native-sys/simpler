@@ -86,6 +86,22 @@ def write_report(directory, annotations=None, output=None, *, task=None, core=No
     if any(path.exists() and destination.exists() and destination.samefile(path) for path in [*sources, layout]):
         raise ValueError("report output would overwrite an input")
     capture, labels, trace = inputs
+    if not capture.is_file() and (directory / SUMMARY).is_file():
+        from . import whole_run  # noqa: PLC0415
+
+        if whole_run.is_large_capture(directory):
+            if selection:
+                raise ValueError(
+                    "select a task or PE in the whole-run report, or export exact events with wse.memory_capture --task"
+                )
+            summary = whole_run.ensure_summary(directory)
+            if summary.get("memory_capture", True) is False:
+                raise ValueError("memory collection was disabled for this run")
+            if "devices" in summary:
+                raise ValueError("open the per-Device memory reports in this recording")
+            return whole_run.write_report(
+                directory, summary, json.loads(trace.read_bytes()), output=destination, annotations=annotations
+            )
     annotations = json.loads(labels.read_text(encoding="utf-8")) if annotations or labels.exists() else None
     capture = json.loads(capture.read_text(encoding="utf-8"))
     if "devices" in capture:

@@ -166,8 +166,8 @@ bool bind_range_calendar(
         auto extra = image.load<CalendarExecutionExtra>(patch.offset);
         if (patch.shell >= 0) {
             const auto &task = image.completion.tasks[patch.global_task];
-            const auto &shell = image.completion.tasks[patch.shell];
-            const bool aliases_shell = task.slot == shell.slot && task.target == shell.target;
+            const auto &shell_counter = image.completion.tasks[patch.shell];
+            const bool aliases_shell = task.slot == shell_counter.slot && task.target == shell_counter.target;
             if (patch.shell_completion && !aliases_shell)
                 extra.shell_add_cmd = range_add_command(counters[patch.shell]);
         } else {

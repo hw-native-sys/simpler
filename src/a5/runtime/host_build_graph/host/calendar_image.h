@@ -86,12 +86,6 @@ struct RangeCalendarImage {
     std::vector<uint32_t> sample_offsets;
     std::vector<uint32_t> graph_shells;
     std::vector<FusedFanin> fused_fanins;
-    uint32_t peer_endpoints_offset{0};
-    uint32_t peer_fanouts_offset{0};
-    uint32_t peer_single_waits{0};
-    uint32_t peer_double_waits{0};
-    uint32_t peer_spmd_edges{0};
-    uint32_t peer_spmd_wait_rows{0};
     std::vector<bool> barrier_only_completion;
     uint32_t barrier_kinds_offset{0};
     uint32_t barrier_count{0};
@@ -142,8 +136,7 @@ private:
 
 bool build_range_calendar(
     const std::vector<RangeCalendarInput> &inputs, const GraphPlanInput &graphs, uint32_t outer_count,
-    uint32_t clusters, RangeCalendarImage *out, const SchedulerTaskMetadata *pmu_outer_tasks = nullptr,
-    bool enable_peer_hints = true
+    uint32_t clusters, RangeCalendarImage *out, const SchedulerTaskMetadata *pmu_outer_tasks = nullptr
 );
 
 bool bind_range_calendar(

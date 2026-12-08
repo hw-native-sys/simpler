@@ -26,7 +26,13 @@ def test_sim_role_macros_follow_the_explicit_argument(platform, role, macro):
     assert actual == ({macro} if macro else set())
     token = compiler.incore_compile_cache_token(role)
     assert token["core_type"] == role and token["flags"] == flags
-    assert set(token) == {"schema", "logic", "identity", "core_type", "flags", "linker", "pto_isa_commit"}
+    if platform == "wsesim":
+        assert "-DPTO_CPU_SIM_TARGET_LINX" in flags
+        assert "-DPTO_CPU_SIM_TARGET_A5" not in flags
+        assert "wse/linx_kernel_entry.h" in flags
+        assert token["wse_entry"]
+    else:
+        assert "wse_entry" not in token
 
 
 @pytest.mark.parametrize("shared_source", [False, True])
@@ -34,7 +40,7 @@ def test_sim_role_macros_follow_the_explicit_argument(platform, role, macro):
 def test_only_included_wse_headers_invalidate_real_kernel_cache(tmp_path, monkeypatch, shared_source):
     compiler = KernelCompiler("wsesim")
     include = tmp_path / "platform/include"
-    operations = tmp_path / ("a5/include" if shared_source else "platform/sim/operations")
+    operations = tmp_path / ("a5/include" if shared_source else "platform/include/wse/detail")
     (include / "wse").mkdir(parents=True)
     operations.mkdir(parents=True)
     public = include / "wse/probe.h"
