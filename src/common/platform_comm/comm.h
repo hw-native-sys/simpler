@@ -82,6 +82,11 @@ enum { COMM_INITIALIZATION_ABORT_REQUIRED = -7 };
 // Admission is stopped without implying an unconfirmed resource reclamation.
 enum { COMM_DOMAIN_ADMISSION_STOPPED = -8 };
 
+// Device resources were confirmed reclaimed, but removing stale handshake
+// marker files failed. New-domain admission remains stopped, while
+// comm_destroy() remains permitted.
+enum { COMM_RECLAMATION_MARKER_CLEANUP_FAILED = -9 };
+
 // Allocation reply ownership: zero means no result has been reported yet.
 enum { COMM_DOMAIN_OWNED = 1, COMM_DOMAIN_REJECTED = 2 };
 
@@ -412,8 +417,9 @@ int comm_prepare_ccu_run(
  * communicator-owned workspaces remain owned by their enclosing lifetime.
  * COMM_RECLAMATION_UNCONFIRMED retains the domain on h, including on allocation
  * rollback, and forbids further use or destruction of the enclosing session.
- * A marker unlink failure after confirmed reclamation returns a different
- * non-zero status: admission remains stopped, but comm_destroy is permitted.
+ * A marker unlink failure after confirmed reclamation returns
+ * COMM_RECLAMATION_MARKER_CLEANUP_FAILED: admission remains stopped, but
+ * comm_destroy is permitted.
  *
  * @param h               Base handle from comm_init().
  * @param allocation_id   Same id passed to the domain allocation entry point.
@@ -483,6 +489,15 @@ int comm_global_domain_unmap(uint64_t domain_id);
  * @return 0 on success, non-zero on failure.
  */
 int comm_barrier(CommHandle h);
+
+/**
+ * Mark communication cleanup unconfirmed and publish the peer abort marker.
+ *
+ * Host-only filesystem publication; performs no device or HCCL teardown.
+ *
+ * @param h  Handle from comm_init().
+ */
+void comm_notify_cleanup_failed(CommHandle h);
 
 /**
  * Destroy the communicator and release all resources.

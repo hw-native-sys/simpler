@@ -298,7 +298,7 @@ wait_for_rootinfo(const std::string &path, HcclRootInfo *root_info, uint64_t *ru
 }
 
 static std::string host_cleanup_failure_path(CommHandle h) {
-    if (h->nranks < 2 || h->rootinfo_path.empty()) return {};
+    if (!h || h->nranks < 2 || h->rootinfo_path.empty()) return {};
     return file_marker_handshake::failure_path(h->rootinfo_path, h->run_token);
 }
 
@@ -2993,17 +2993,21 @@ static int release_domain_windows(
     }
     int marker_rc = 0;
     if (collective) {
+        file_marker_handshake::WaitOptions options;
+        options.abort_path = host_cleanup_failure_path(h);
         const auto retired = file_marker_handshake::retire_allocation(
-            h->rootinfo_path, static_cast<int>(domain_rank), static_cast<int>(rank_count), h->run_token, allocation_id
+            h->rootinfo_path, static_cast<int>(domain_rank), static_cast<int>(rank_count), h->run_token, allocation_id,
+            options
         );
         if (!retired.ok()) {
             log_marker_error(retired);
             if (retired.stage != file_marker_handshake::Stage::CLEANUP) {
                 h->cleanup_failed = true;
+                publish_host_cleanup_failure(h);
                 return COMM_RECLAMATION_UNCONFIRMED;
             }
             h->domain_release_failed = true;
-            marker_rc = -1;
+            marker_rc = COMM_RECLAMATION_MARKER_CLEANUP_FAILED;
         }
     }
     h->domain_allocations.erase(it);
@@ -3053,6 +3057,13 @@ extern "C" int comm_global_domain_unmap(uint64_t) {
     return -1;
 }
 
+extern "C" void comm_notify_cleanup_failed(CommHandle h) {
+    if (!h) return;
+    h->cleanup_failed = true;
+    h->domain_admission_stopped = true;
+    publish_host_cleanup_failure(h);
+}
+
 extern "C" int comm_destroy(CommHandle h) try {
     if (!h) return -1;
 
@@ -3074,7 +3085,7 @@ extern "C" int comm_destroy(CommHandle h) try {
     }
     for (const auto &[id, registration] : h->ccu_registrations)
         if (registration->owner && !registration->owner->closed() && !registration->owner->drained())
-            return COMM_RECLAMATION_UNCONFIRMED;
+            return unconfirmed();
     const auto destroy_handshake =
         file_marker_handshake::destroy_barrier(h->rootinfo_path, h->rank, h->nranks, h->run_token, options);
     if (!destroy_handshake.ok()) return unconfirmed();
@@ -3086,7 +3097,7 @@ extern "C" int comm_destroy(CommHandle h) try {
         h->domain_allocations.erase(entry);
     }
     for (auto &[id, registration] : h->ccu_registrations)
-        if (registration->owner && !registration->owner->close()) return COMM_RECLAMATION_UNCONFIRMED;
+        if (registration->owner && !registration->owner->close()) return unconfirmed();
     h->ccu_registrations.clear();
     if (!h->ccu_stream_pool.close()) return unconfirmed();
     if (h->hccl_comm != nullptr) {
@@ -3130,7 +3141,7 @@ extern "C" int comm_destroy(CommHandle h) try {
                 "[comm rank %d] comm_destroy: final release failed during %s for rank %d", h->rank,
                 file_marker_handshake::stage_name(destroy_release.stage), destroy_release.rank
             );
-            rc = -1;
+            rc = destroy_release.is_final_release_cleanup_only_error() ? COMM_RECLAMATION_MARKER_CLEANUP_FAILED : -1;
         }
     }
 

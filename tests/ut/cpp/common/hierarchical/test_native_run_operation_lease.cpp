@@ -2093,3 +2093,394 @@ TEST(NativeRunOperationLeaseTest, CompletedExecutionErrorStaysComplete) {
         EXPECT_EQ(g_finalize_calls, 1);
     }
 }
+
+TEST(NativeRunOperationLeaseTest, UnconfirmedReclamationNotifiesCommBackendForPeers) {
+    static std::vector<void *> notified_handles;
+    notified_handles.clear();
+
+    ChipWorker worker;
+    prime(worker);
+    int comm_placeholder = 0;
+    int stream_placeholder = 0;
+    const uint64_t comm = reinterpret_cast<uint64_t>(&comm_placeholder);
+    ASSERT_NE(worker.create_comm_session(&comm_placeholder, &stream_placeholder, true), nullptr);
+    worker.base_comm_handle_ = comm;
+    worker.comm_notify_cleanup_failed_fn_ = [](void *handle) {
+        notified_handles.push_back(handle);
+    };
+    worker.comm_release_domain_windows_fn_ = stub_release_domain;
+    worker.comm_destroy_fn_ = stub_destroy_comm;
+
+    const auto run = prepare(worker, 0, 1);
+    worker.launch_native_run(run);
+    g_wait_throws = true;
+    worker.cleanup_native_runs_noexcept();
+    ASSERT_GT(worker.unproven_native_run_count(), 0u);
+
+    EXPECT_THROW(worker.comm_release_domain_windows(comm, 1, 2, 0), std::runtime_error);
+    ASSERT_FALSE(notified_handles.empty());
+    EXPECT_EQ(notified_handles.front(), &comm_placeholder);
+
+    notified_handles.clear();
+    EXPECT_THROW(worker.comm_destroy(comm), std::runtime_error);
+    ASSERT_FALSE(notified_handles.empty());
+    EXPECT_EQ(notified_handles.front(), &comm_placeholder);
+}
+
+TEST(NativeRunOperationLeaseTest, PrematureReleaseDuringLiveRunDoesNotPoisonRetryAfterFinalize) {
+    static std::vector<void *> notified_handles;
+    notified_handles.clear();
+
+    ChipWorker worker;
+    prime(worker);
+    int comm_placeholder = 0;
+    int stream_placeholder = 0;
+    const uint64_t comm = reinterpret_cast<uint64_t>(&comm_placeholder);
+    ASSERT_NE(worker.create_comm_session(&comm_placeholder, &stream_placeholder, true), nullptr);
+    worker.base_comm_handle_ = comm;
+    worker.comm_notify_cleanup_failed_fn_ = [](void *handle) {
+        notified_handles.push_back(handle);
+    };
+    worker.comm_release_domain_windows_fn_ = stub_release_domain;
+    worker.comm_destroy_fn_ = stub_destroy_comm;
+
+    const auto run = prepare(worker, 0, 1);
+    worker.launch_native_run(run);
+    EXPECT_THROW(worker.comm_release_domain_windows(comm, 1, 2, 0), std::runtime_error);
+    EXPECT_THROW(worker.comm_destroy(comm), std::runtime_error);
+    EXPECT_TRUE(notified_handles.empty());
+
+    g_poll_rc = SIMPLER_NATIVE_RUN_POLL_COMPLETE;
+    EXPECT_NO_THROW(worker.finalize_native_run(run));
+    EXPECT_NO_THROW(worker.comm_release_domain_windows(comm, 1, 2, 0));
+    EXPECT_NO_THROW(worker.comm_destroy(comm));
+    EXPECT_TRUE(notified_handles.empty());
+}
+
+TEST(NativeRunOperationLeaseTest, ConsumedCommDestroyFailureDoesNotNotifyFreedHandle) {
+    static std::vector<void *> notified_handles;
+    static void *consumed_target = nullptr;
+    static bool consumed_freed = false;
+    notified_handles.clear();
+    consumed_freed = false;
+
+    ChipWorker worker;
+    prime(worker);
+    int retained_handle = 0;
+    int consumed_handle = 0;
+    int stream_placeholder = 0;
+    consumed_target = &consumed_handle;
+    ASSERT_NE(worker.create_comm_session(&retained_handle, nullptr, true), nullptr);
+    worker.base_comm_handle_ = reinterpret_cast<uint64_t>(&retained_handle);
+    ASSERT_NE(worker.create_comm_session(&consumed_handle, &stream_placeholder, false), nullptr);
+
+    worker.comm_destroy_fn_ = [](void *handle) {
+        if (handle == consumed_target) {
+            consumed_freed = true;
+            return -1;
+        }
+        return 0;
+    };
+    worker.destroy_comm_stream_fn_ = [](void *, void *) {
+        return -1;
+    };
+    worker.comm_notify_cleanup_failed_fn_ = [](void *handle) {
+        if (handle == consumed_target && consumed_freed) {
+            ADD_FAILURE() << "notified an already consumed handle";
+        }
+        notified_handles.push_back(handle);
+    };
+
+    EXPECT_THROW(worker.comm_destroy(reinterpret_cast<uint64_t>(&consumed_handle)), std::runtime_error);
+    EXPECT_TRUE(consumed_freed);
+    EXPECT_EQ(notified_handles, (std::vector<void *>{&retained_handle}));
+}
+
+TEST(NativeRunOperationLeaseTest, ForeignProcessDestructorDoesNotNotifyParentCommFailure) {
+    static std::vector<void *> notified_handles;
+    notified_handles.clear();
+
+    int comm_placeholder = 0;
+    {
+        ChipWorker worker;
+        prime(worker);
+        ASSERT_NE(worker.create_comm_session(&comm_placeholder, nullptr, true), nullptr);
+        worker.base_comm_handle_ = reinterpret_cast<uint64_t>(&comm_placeholder);
+        worker.comm_notify_cleanup_failed_fn_ = [](void *handle) {
+            notified_handles.push_back(handle);
+        };
+        ChipWorker::ExecutionEnvironment foreign{};
+        foreign.process_id = static_cast<uint64_t>(getpid()) + 1;
+        worker.execution_environment_ = foreign;
+    }
+    EXPECT_TRUE(notified_handles.empty());
+}
+
+TEST(NativeRunOperationLeaseTest, UntrackedConsumedCommDestroyFailureDoesNotNotifyFreedHandle) {
+    static std::vector<void *> notified_handles;
+    static void *consumed_target = nullptr;
+    static bool consumed_freed = false;
+    notified_handles.clear();
+    consumed_freed = false;
+
+    int retained_handle = 0;
+    int consumed_handle = 0;
+    int unconsumed_handle = 0;
+    consumed_target = &consumed_handle;
+
+    {
+        ChipWorker worker;
+        prime(worker);
+        ASSERT_NE(worker.create_comm_session(&retained_handle, nullptr, true), nullptr);
+        worker.base_comm_handle_ = reinterpret_cast<uint64_t>(&retained_handle);
+        worker.device_begin_domain_session_release_ctx_fn_ = [](void *, uint64_t) {
+            return 0;
+        };
+        worker.device_finish_domain_session_release_ctx_fn_ = [](void *, uint64_t, int) {
+            return 0;
+        };
+        worker.comm_destroy_fn_ = [](void *handle) -> int {
+            if (handle == consumed_target) {
+                consumed_freed = true;
+                return -1;
+            }
+            return COMM_RECLAMATION_UNCONFIRMED;
+        };
+        worker.comm_notify_cleanup_failed_fn_ = [](void *handle) {
+            if (handle == consumed_target && consumed_freed) {
+                ADD_FAILURE() << "notified an already consumed untracked handle";
+            }
+            notified_handles.push_back(handle);
+        };
+
+        EXPECT_THROW(worker.comm_destroy(reinterpret_cast<uint64_t>(&consumed_handle)), std::runtime_error);
+        EXPECT_TRUE(consumed_freed);
+        EXPECT_EQ(notified_handles, (std::vector<void *>{&retained_handle}));
+
+        notified_handles.clear();
+        worker.notify_comm_cleanup_failed();
+        EXPECT_EQ(notified_handles, (std::vector<void *>{&retained_handle}));
+    }
+
+    notified_handles.clear();
+    {
+        ChipWorker worker;
+        prime(worker);
+        ASSERT_NE(worker.create_comm_session(&retained_handle, nullptr, true), nullptr);
+        worker.base_comm_handle_ = reinterpret_cast<uint64_t>(&retained_handle);
+        worker.device_begin_domain_session_release_ctx_fn_ = [](void *, uint64_t) {
+            return 0;
+        };
+        worker.device_finish_domain_session_release_ctx_fn_ = [](void *, uint64_t, int) {
+            return 0;
+        };
+        worker.comm_destroy_fn_ = [](void *) -> int {
+            return COMM_RECLAMATION_UNCONFIRMED;
+        };
+        worker.comm_notify_cleanup_failed_fn_ = [](void *handle) {
+            notified_handles.push_back(handle);
+        };
+
+        EXPECT_THROW(worker.comm_destroy(reinterpret_cast<uint64_t>(&unconsumed_handle)), std::runtime_error);
+        EXPECT_EQ(notified_handles, (std::vector<void *>{&retained_handle, &unconsumed_handle}));
+    }
+}
+
+TEST(NativeRunOperationLeaseTest, PoisonedLaneWithRecoverableCcuRunStillBlocksCommReclamationWithoutNotifying) {
+    static std::vector<void *> notified_handles;
+    notified_handles.clear();
+
+    ChipWorker worker;
+    prime(worker);
+    int comm_placeholder = 0;
+    const uint64_t comm = reinterpret_cast<uint64_t>(&comm_placeholder);
+    ASSERT_NE(worker.create_comm_session(&comm_placeholder, nullptr, true), nullptr);
+    worker.base_comm_handle_ = comm;
+    worker.comm_notify_cleanup_failed_fn_ = [](void *handle) {
+        notified_handles.push_back(handle);
+    };
+    worker.comm_release_domain_windows_fn_ = stub_release_domain;
+    worker.comm_destroy_fn_ = stub_destroy_comm;
+    worker.comm_control_ccu_run_fn_ = [](void *, uint64_t, uint32_t, uint64_t) {
+        return 0;
+    };
+    worker.finalize_device_fn_ = stub_finalize_device;
+
+    ASSERT_EQ(worker.control_ccu_run(comm, 2, 1, 3), 0);
+    worker.run_lane_ = std::make_unique<ChipRunLane>(worker);
+    ChipStorageTaskArgs args{};
+    ChipRun run = worker.run_lane_->submit(1, args, CallConfig{});
+    g_wait_rc = -5;
+    EXPECT_THROW(run.wait_until(ChipRun::Deadline::max()), std::runtime_error);
+    ASSERT_TRUE(worker.run_lane_->poisoned());
+    ASSERT_EQ(worker.unproven_native_run_count(), 0u);
+
+    EXPECT_THROW(worker.comm_release_domain_windows(comm, 1, 2, 0), std::runtime_error);
+    EXPECT_THROW(worker.comm_destroy(comm), std::runtime_error);
+    EXPECT_EQ(g_comm_free_calls, 0);
+    EXPECT_TRUE(notified_handles.empty());
+
+    worker.control_ccu_terminal(ChipWorker::kCcuConfirmProducersStopped);
+    worker.control_ccu_terminal(ChipWorker::kCcuStopMissions);
+    worker.reclaim_stopped_ccu_owners();
+
+    EXPECT_NO_THROW(worker.comm_release_domain_windows(comm, 1, 2, 0));
+    EXPECT_NO_THROW(worker.comm_destroy(comm));
+    EXPECT_EQ(g_comm_free_calls, 2);
+    EXPECT_TRUE(notified_handles.empty());
+}
+
+TEST(NativeRunOperationLeaseTest, EnrolledReleaseAllowsDestroyOnMarkerCleanupFailureWhileGenericErrorStaysUnconfirmed) {
+    static std::vector<void *> notified_handles;
+    static int finish_confirmed = -1;
+
+    // Case 1: COMM_RECLAMATION_MARKER_CLEANUP_FAILED settles confirmed=1,
+    // does not poison or notify peers, and permits subsequent comm_destroy.
+    {
+        notified_handles.clear();
+        finish_confirmed = -1;
+        ChipWorker worker;
+        prime(worker);
+        int comm_placeholder = 0;
+        const uint64_t comm = reinterpret_cast<uint64_t>(&comm_placeholder);
+        ASSERT_NE(worker.create_comm_session(&comm_placeholder, nullptr, true), nullptr);
+        worker.base_comm_handle_ = comm;
+        worker.device_domain_owner_registered_ctx_fn_ = [](void *, uint64_t, uint64_t) {
+            return 1;
+        };
+        worker.device_begin_domain_release_ctx_fn_ = [](void *, uint64_t, uint64_t) {
+            return 0;
+        };
+        worker.device_finish_domain_release_ctx_fn_ = [](void *, uint64_t, uint64_t, int confirmed) {
+            finish_confirmed = confirmed;
+            return 0;
+        };
+        int session_confirmed = -1;
+        static int *session_confirmed_ptr = nullptr;
+        session_confirmed_ptr = &session_confirmed;
+        worker.device_begin_domain_session_release_ctx_fn_ = [](void *, uint64_t) {
+            return 0;
+        };
+        worker.device_finish_domain_session_release_ctx_fn_ = [](void *, uint64_t, int confirmed) {
+            *session_confirmed_ptr = confirmed;
+            return 0;
+        };
+        worker.comm_notify_cleanup_failed_fn_ = [](void *handle) {
+            notified_handles.push_back(handle);
+        };
+        worker.comm_release_domain_windows_fn_ = stub_release_domain;
+        worker.comm_destroy_fn_ = stub_destroy_comm;
+
+        g_comm_rc = COMM_RECLAMATION_MARKER_CLEANUP_FAILED;
+        EXPECT_THROW(worker.comm_release_domain_windows(comm, 1, 2, 0), std::runtime_error);
+        EXPECT_EQ(finish_confirmed, 1);
+        EXPECT_FALSE(worker.comm_reclamation_unconfirmed_);
+        EXPECT_FALSE(worker.comm_cleanup_unconfirmed_);
+        EXPECT_TRUE(notified_handles.empty());
+
+        EXPECT_THROW(worker.comm_destroy(comm), std::runtime_error);
+        EXPECT_EQ(session_confirmed, 1);
+        EXPECT_EQ(g_comm_free_calls, 2);
+        EXPECT_FALSE(worker.comm_reclamation_unconfirmed_);
+        EXPECT_FALSE(worker.comm_cleanup_unconfirmed_);
+        EXPECT_TRUE(notified_handles.empty());
+    }
+
+    // Cases 2 and 3: generic -1 and COMM_RECLAMATION_UNCONFIRMED stay fail-closed
+    // on an enrolled allocation (confirmed=0, poisoned, peer notified).
+    for (int failure_rc : {-1, static_cast<int>(COMM_RECLAMATION_UNCONFIRMED)}) {
+        notified_handles.clear();
+        finish_confirmed = -1;
+        ChipWorker worker;
+        prime(worker);
+        int comm_placeholder = 0;
+        const uint64_t comm = reinterpret_cast<uint64_t>(&comm_placeholder);
+        ASSERT_NE(worker.create_comm_session(&comm_placeholder, nullptr, true), nullptr);
+        worker.base_comm_handle_ = comm;
+        worker.device_domain_owner_registered_ctx_fn_ = [](void *, uint64_t, uint64_t) {
+            return 1;
+        };
+        worker.device_begin_domain_release_ctx_fn_ = [](void *, uint64_t, uint64_t) {
+            return 0;
+        };
+        worker.device_finish_domain_release_ctx_fn_ = [](void *, uint64_t, uint64_t, int confirmed) {
+            finish_confirmed = confirmed;
+            return 0;
+        };
+        worker.comm_notify_cleanup_failed_fn_ = [](void *handle) {
+            notified_handles.push_back(handle);
+        };
+        worker.comm_release_domain_windows_fn_ = stub_release_domain;
+        worker.comm_destroy_fn_ = stub_destroy_comm;
+
+        g_comm_rc = failure_rc;
+        EXPECT_THROW(worker.comm_release_domain_windows(comm, 1, 2, 0), std::runtime_error);
+        EXPECT_EQ(finish_confirmed, 0);
+        EXPECT_TRUE(worker.comm_reclamation_unconfirmed_);
+        EXPECT_TRUE(worker.comm_cleanup_unconfirmed_);
+        EXPECT_EQ(
+            notified_handles,
+            (std::vector<void *>(failure_rc == COMM_RECLAMATION_UNCONFIRMED ? 2 : 1, &comm_placeholder))
+        );
+        EXPECT_THROW(worker.comm_destroy(comm), std::runtime_error);
+        EXPECT_EQ(g_comm_free_calls, 1);
+    }
+}
+
+TEST(NativeRunOperationLeaseTest, FinalizeSurfacesSessionMarkerCleanupErrorAfterDisposingAllSessions) {
+    static std::vector<void *> notified_handles;
+    static std::vector<void *> destroyed_order;
+    static std::vector<int> session_confirmed;
+    notified_handles.clear();
+    destroyed_order.clear();
+    session_confirmed.clear();
+
+    int comm0 = 0;
+    int comm1 = 0;
+    const uint64_t handle0 = reinterpret_cast<uint64_t>(&comm0);
+    const uint64_t handle1 = reinterpret_cast<uint64_t>(&comm1);
+    {
+        ChipWorker worker;
+        prime(worker);
+        ASSERT_NE(worker.create_comm_session(&comm0, nullptr, true), nullptr);
+        ASSERT_NE(worker.create_comm_session(&comm1, nullptr, false), nullptr);
+        worker.base_comm_handle_ = handle0;
+        worker.device_begin_domain_session_release_ctx_fn_ = [](void *, uint64_t) {
+            return 0;
+        };
+        worker.device_finish_domain_session_release_ctx_fn_ = [](void *, uint64_t, int confirmed) {
+            session_confirmed.push_back(confirmed);
+            return 0;
+        };
+        worker.comm_notify_cleanup_failed_fn_ = [](void *handle) {
+            notified_handles.push_back(handle);
+        };
+        worker.comm_destroy_fn_ = [](void *handle) -> int {
+            destroyed_order.push_back(handle);
+            // Reverse iteration destroys comm1 first; return -9 on it so comm0 must still run.
+            return destroyed_order.size() == 1 ? COMM_RECLAMATION_MARKER_CLEANUP_FAILED : 0;
+        };
+        worker.finalize_device_fn_ = stub_finalize_device;
+
+        try {
+            worker.finalize();
+            FAIL() << "expected finalize() to surface comm marker cleanup failure";
+        } catch (const std::runtime_error &err) {
+            const std::string msg = err.what();
+            EXPECT_NE(msg.find(std::to_string(COMM_RECLAMATION_MARKER_CLEANUP_FAILED)), std::string::npos) << msg;
+            EXPECT_EQ(msg.find("unconfirmed"), std::string::npos) << msg;
+        }
+        EXPECT_TRUE(worker.finalized_);
+        EXPECT_TRUE(worker.comm_sessions_.empty());
+        EXPECT_EQ(destroyed_order, (std::vector<void *>{&comm1, &comm0}));
+        EXPECT_EQ(session_confirmed, (std::vector<int>{1, 1}));
+        EXPECT_EQ(g_device_finalize_calls, 1);
+        EXPECT_EQ(g_destroy_context_calls, 1);
+        EXPECT_TRUE(notified_handles.empty());
+        EXPECT_FALSE(worker.comm_reclamation_unconfirmed_);
+        EXPECT_FALSE(worker.comm_cleanup_unconfirmed_);
+    }
+    // Destructor after finalized_ = true must not re-destroy or notify peers.
+    EXPECT_EQ(destroyed_order.size(), 2U);
+    EXPECT_TRUE(notified_handles.empty());
+}

@@ -279,10 +279,10 @@ ChipWorker::~ChipWorker() {
         finalize();
     } catch (const std::exception &error) {
         std::fprintf(stderr, "ChipWorker::~ChipWorker: teardown failed: %s\n", error.what());
-        abandon_after_failed_teardown(std::current_exception());
+        if (!finalized_) abandon_after_failed_teardown(std::current_exception());
     } catch (...) {
         std::fprintf(stderr, "ChipWorker::~ChipWorker: teardown failed with an unknown error\n");
-        abandon_after_failed_teardown(std::current_exception());
+        if (!finalized_) abandon_after_failed_teardown(std::current_exception());
     }
 }
 
@@ -529,6 +529,7 @@ void ChipWorker::init(
         comm_global_domain_release_fn_ = module->required<CommGlobalDomainReleaseFn>("comm_global_domain_release");
         comm_global_domain_unmap_fn_ = module->required<CommGlobalDomainReleaseFn>("comm_global_domain_unmap");
         comm_barrier_fn_ = module->required<CommBarrierFn>("comm_barrier");
+        comm_notify_cleanup_failed_fn_ = module->optional<CommNotifyCleanupFailedFn>("comm_notify_cleanup_failed");
         comm_destroy_fn_ = module->required<CommDestroyFn>("comm_destroy");
         kernel_supported_fn = module->required<KernelSupportedFn>("simpler_kernel_mode_supported");
         kernel_init_fn = module->required<KernelInitFn>("simpler_kernel_mode_init");
@@ -949,9 +950,10 @@ void ChipWorker::finalize() {
         );
     }
     require_comm_cleanup_confirmed();
+    int comm_cleanup_rc = 0;
     if (!comm_reclamation_unconfirmed_) {
         // Release windows while the host runtime and device context are alive.
-        clear_comm_sessions();
+        comm_cleanup_rc = clear_comm_sessions();
     }
 
     {
@@ -985,10 +987,12 @@ void ChipWorker::finalize() {
     // destroying the context that holds them — is unrecoverable. Both the
     // context and the handle stay, so an explicit retry can finish the job.
     if (device_finalize_rc != 0) {
-        throw std::runtime_error(
-            "ChipWorker::finalize: device teardown failed (" + std::to_string(device_finalize_rc) +
-            "); keeping the context and host runtime loaded"
-        );
+        std::string message = "ChipWorker::finalize: device teardown failed (" + std::to_string(device_finalize_rc) +
+                              "); keeping the context and host runtime loaded";
+        if (comm_cleanup_rc != 0) {
+            message += " (after comm marker cleanup error " + std::to_string(comm_cleanup_rc) + ")";
+        }
+        throw std::runtime_error(message);
     }
     if (unproven != 0) {
         std::lock_guard<std::mutex> lock(native_run_mu_);
@@ -1003,6 +1007,11 @@ void ChipWorker::finalize() {
     assert(device_ctx_ == nullptr);
     clear_runtime_binding(release_device_reservation);
     finalized_ = true;
+    if (comm_cleanup_rc != 0) {
+        throw std::runtime_error(
+            "ChipWorker::finalize: communication marker cleanup failed with code " + std::to_string(comm_cleanup_rc)
+        );
+    }
 }
 
 void ChipWorker::clear_runtime_binding(bool release_device_reservation) {
@@ -1107,6 +1116,7 @@ void ChipWorker::clear_runtime_binding(bool release_device_reservation) {
     comm_global_domain_release_fn_ = nullptr;
     comm_global_domain_unmap_fn_ = nullptr;
     comm_barrier_fn_ = nullptr;
+    comm_notify_cleanup_failed_fn_ = nullptr;
     comm_destroy_fn_ = nullptr;
     set_retain_runs_fn_ = nullptr;
     set_retained_epoch_limit_fn_ = nullptr;
@@ -1652,7 +1662,21 @@ bool ChipWorker::transfer_native_run(const ChipWorkerNativeRun &run, bool *conte
 }
 
 void ChipWorker::close_chip_run_lane(bool report_run_error) {
-    if (run_lane_ != nullptr) run_lane_->close(report_run_error);
+    if (run_lane_ != nullptr) {
+        try {
+            run_lane_->close(report_run_error);
+        } catch (...) {
+            if (!terminal_reclamation_fenced_ && run_lane_->poisoned() && !ccu_terminal_reclaimed_ &&
+                !has_recoverable_ccu_runs()) {
+                notify_comm_cleanup_failed();
+            }
+            throw;
+        }
+        if (!terminal_reclamation_fenced_ && run_lane_->poisoned() && !ccu_terminal_reclaimed_ &&
+            !has_recoverable_ccu_runs()) {
+            notify_comm_cleanup_failed();
+        }
+    }
 }
 
 void ChipWorker::validate_execution_process() const {
@@ -1670,6 +1694,7 @@ void ChipWorker::validate_execution_context() const {
 }
 
 void ChipWorker::abandon_after_failed_teardown(std::exception_ptr error) noexcept {
+    notify_comm_cleanup_failed();
     if (run_lane_ != nullptr) {
         run_lane_->detach_after_failed_teardown(std::move(error));
         // The retained lane keeps any run-side host snapshots alive as well.
@@ -2521,6 +2546,13 @@ size_t ChipWorker::unproven_native_run_count() const noexcept {
     return native_runs_.size();
 }
 
+bool ChipWorker::has_isolated_native_run() const noexcept {
+    std::lock_guard<std::mutex> lk(native_run_mu_);
+    return std::any_of(native_runs_.begin(), native_runs_.end(), [](const auto &item) {
+        return item.second->destruction_unknown;
+    });
+}
+
 size_t ChipWorker::count_unobserved_completed_locked() const noexcept {
     // Every entry whose completion is recorded and whose teardown is not in
     // doubt, including one a finalization already owns: that finalization has
@@ -2687,6 +2719,7 @@ ChipWorker::CommSession *ChipWorker::create_comm_session(void *handle, void *str
     session.handle = handle;
     session.stream = stream;
     session.is_base = is_base;
+    session.owner_pid = static_cast<uint64_t>(getpid());
     comm_sessions_.push_back(session);
     size_t index = comm_sessions_.size() - 1;
     comm_session_index_[key] = index;
@@ -2705,6 +2738,7 @@ int ChipWorker::destroy_comm_session(CommSession &session) {
         try {
             rc = comm_destroy_fn_(session.handle);
         } catch (...) {
+            session.handle_consumed = true;
             comm_reclamation_unconfirmed_ = true;
             retain_unconfirmed_comm_cleanup();
             if (guarded) (void)device_finish_domain_session_release_ctx_fn_(device_ctx_, session_id, 0);
@@ -2716,10 +2750,13 @@ int ChipWorker::destroy_comm_session(CommSession &session) {
             retain_unconfirmed_comm_cleanup();
             return rc;
         }
+        // Every return other than COMM_RECLAMATION_UNCONFIRMED consumes the handle.
+        session.handle_consumed = true;
     }
+    const bool reclaimed = rc == 0 || rc == COMM_RECLAMATION_MARKER_CLEANUP_FAILED;
     if (guarded) {
-        const int settled = device_finish_domain_session_release_ctx_fn_(device_ctx_, session_id, rc == 0);
-        if (rc != 0 || settled != 0) {
+        const int settled = device_finish_domain_session_release_ctx_fn_(device_ctx_, session_id, reclaimed);
+        if (!reclaimed || settled != 0) {
             comm_reclamation_unconfirmed_ = true;
             retain_unconfirmed_comm_cleanup();
             return COMM_RECLAMATION_UNCONFIRMED;
@@ -2763,14 +2800,18 @@ uint64_t ChipWorker::create_base_comm(int rank, int nranks, const std::string &r
     return base_comm_handle_;
 }
 
-void ChipWorker::clear_comm_sessions() {
+int ChipWorker::clear_comm_sessions() {
     require_comm_cleanup_confirmed();
+    int first_cleanup_error = 0;
     for (auto it = comm_sessions_.rbegin(); it != comm_sessions_.rend(); ++it) {
         if (it->handle == nullptr && it->stream == nullptr) {
             continue;
         }
-        destroy_comm_session(*it);
+        const int rc = destroy_comm_session(*it);
         require_comm_cleanup_confirmed();
+        if (rc != 0 && first_cleanup_error == 0) {
+            first_cleanup_error = rc;
+        }
     }
     comm_sessions_.clear();
     comm_session_index_.clear();
@@ -2778,16 +2819,44 @@ void ChipWorker::clear_comm_sessions() {
     std::lock_guard<std::mutex> guard(ccu_preparation_mu_);
     prepared_ccu_workspaces_.clear();
     ccu_preparation_keys_.clear();
+    return first_cleanup_error;
+}
+
+bool ChipWorker::has_recoverable_ccu_runs() const noexcept {
+    if (ccu_terminal_reclaimed_ || ccu_terminal_finished_ || ccu_cleanup_unconfirmed_) return false;
+    if (!unstopped_ccu_runs_.empty() || unconfirmed_ccu_run_count_.load() != 0) return true;
+    std::lock_guard<std::mutex> lock(ccu_preparation_mu_);
+    return !ccu_preparation_keys_.empty() || !ccu_run_set_dispatches_.empty();
+}
+
+void ChipWorker::notify_comm_session_cleanup_failed(const CommSession &session) const noexcept {
+    if (comm_notify_cleanup_failed_fn_ == nullptr) return;
+    const uint64_t current_pid = static_cast<uint64_t>(getpid());
+    if (execution_environment_ && execution_environment_->process_id != current_pid) return;
+    if (session.handle == nullptr || session.handle_consumed) return;
+    if (session.owner_pid != 0 && session.owner_pid != current_pid) return;
+    try {
+        comm_notify_cleanup_failed_fn_(session.handle);
+    } catch (...) {}
+}
+
+void ChipWorker::notify_comm_cleanup_failed() const noexcept {
+    if (comm_notify_cleanup_failed_fn_ == nullptr) return;
+    for (const auto &session : comm_sessions_) {
+        notify_comm_session_cleanup_failed(session);
+    }
 }
 
 void ChipWorker::retain_unconfirmed_ccu_cleanup() noexcept {
     ccu_cleanup_unconfirmed_ = true;
     fence_chip_run_lane_impl(false);
+    notify_comm_cleanup_failed();
 }
 
 void ChipWorker::retain_unconfirmed_comm_cleanup() noexcept {
     comm_cleanup_unconfirmed_ = true;
     stop_chip_run_lane_admission();
+    notify_comm_cleanup_failed();
     if (runtime_module_ != nullptr) runtime_module_->retain_until_process_exit();
 }
 
@@ -2800,6 +2869,9 @@ void ChipWorker::retain_unconfirmed_comm_stream(void *stream) {
 
 void ChipWorker::require_comm_cleanup_confirmed() const {
     if (!communication_cleanup_confirmed()) {
+        if (comm_cleanup_unconfirmed_ || ccu_cleanup_unconfirmed_) {
+            notify_comm_cleanup_failed();
+        }
         throw std::runtime_error(
             "communication cleanup is unconfirmed; keeping communication owners, streams, device context and host "
             "runtime"
@@ -2860,9 +2932,15 @@ void ChipWorker::observe_native_ccu_producers() {
 
 void ChipWorker::require_comm_reclamation_safe() const {
     require_comm_cleanup_confirmed();
-    if (terminal_reclamation_fenced_ || comm_reclamation_unconfirmed_ ||
-        (run_lane_ != nullptr && run_lane_->poisoned() && !ccu_terminal_reclaimed_) ||
-        unproven_native_run_count() != 0) {
+    const bool lane_poisoned = run_lane_ != nullptr && run_lane_->poisoned() && !ccu_terminal_reclaimed_;
+    const bool permanent_lane_poisoned = lane_poisoned && !has_recoverable_ccu_runs();
+    const bool permanent_unconfirmed =
+        comm_reclamation_unconfirmed_ ||
+        (!terminal_reclamation_fenced_ && (permanent_lane_poisoned || has_isolated_native_run()));
+    if (terminal_reclamation_fenced_ || lane_poisoned || permanent_unconfirmed || unproven_native_run_count() != 0) {
+        if (permanent_unconfirmed) {
+            notify_comm_cleanup_failed();
+        }
         throw std::runtime_error("communication resource reclamation is unconfirmed");
     }
 }
@@ -3497,10 +3575,11 @@ void ChipWorker::release_domain_windows(
         if (enrolled) (void)device_finish_domain_release_ctx_fn_(device_ctx_, comm_handle, allocation_id, 0);
         throw;
     }
+    const bool reclaimed = rc == 0 || rc == COMM_RECLAMATION_MARKER_CLEANUP_FAILED;
     if (rc == COMM_RECLAMATION_UNCONFIRMED) retain_unconfirmed_comm_cleanup();
     if (enrolled) {
-        const int settled = device_finish_domain_release_ctx_fn_(device_ctx_, comm_handle, allocation_id, rc == 0);
-        if (rc != 0 || settled != 0) {
+        const int settled = device_finish_domain_release_ctx_fn_(device_ctx_, comm_handle, allocation_id, reclaimed);
+        if (!reclaimed || settled != 0) {
             comm_reclamation_unconfirmed_ = true;
             retain_unconfirmed_comm_cleanup();
             throw std::runtime_error("comm allocation release is unconfirmed");
@@ -3602,9 +3681,16 @@ void ChipWorker::comm_destroy(uint64_t comm_handle) {
     if (session == nullptr) {
         CommSession untracked;
         untracked.handle = reinterpret_cast<void *>(comm_handle);
+        untracked.owner_pid = static_cast<uint64_t>(getpid());
         const int rc = destroy_comm_session(untracked);
         if (rc == COMM_RECLAMATION_UNCONFIRMED) {
-            create_comm_session(reinterpret_cast<void *>(comm_handle), untracked.stream, false);
+            if (CommSession *retained =
+                    create_comm_session(reinterpret_cast<void *>(comm_handle), untracked.stream, false)) {
+                retained->handle_consumed = untracked.handle_consumed;
+                if (!retained->handle_consumed) {
+                    notify_comm_session_cleanup_failed(*retained);
+                }
+            }
         }
         if (rc != 0) {
             throw std::runtime_error("comm_destroy failed with code " + std::to_string(rc));

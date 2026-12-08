@@ -17,7 +17,12 @@ from pathlib import Path
 import pytest
 
 from tests.ut.py.hardware.test_kernel_caller_stream import _callable
-from tests.ut.py.hardware.test_kernel_mode_c_api import _CallerContexts, _load
+from tests.ut.py.hardware.test_kernel_mode_c_api import (
+    _CallerContexts,
+    _load,
+    _require_assertions_enabled,
+    _reset_caller_device,
+)
 
 
 def _run(arch, runtime, device, borrowed):  # noqa: PLR0912 -- one subprocess owns caller resources through retirement
@@ -146,9 +151,11 @@ def _run(arch, runtime, device, borrowed):  # noqa: PLR0912 -- one subprocess ow
         for pointers, free in ((device_buffers, lib.aclrtFree), (host_buffers, lib.aclrtFreeHost)):
             for ptr in pointers:
                 assert free(ptr) == 0
+        worker_closed = False
         if borrowed:
             assert contexts is not None
             owner.close()
+            worker_closed = True
             for stream in streams:
                 assert lib.aclrtSynchronizeStreamWithTimeout(stream, 60000) == 0
             current = ctypes.c_void_p()
@@ -161,6 +168,8 @@ def _run(arch, runtime, device, borrowed):  # noqa: PLR0912 -- one subprocess ow
             owner.close()
         if contexts is not None:
             contexts.close()
+            if worker_closed:
+                _reset_caller_device(lib, device)
 
 
 @pytest.mark.parametrize("borrowed", [False, True])
@@ -197,4 +206,5 @@ def test_public_worker_orders_caller_work(arch, runtime, borrowed, task_queue, r
 
 
 if __name__ == "__main__":
+    _require_assertions_enabled()
     _run(sys.argv[1], sys.argv[2], int(sys.argv[3]), bool(int(sys.argv[4])))

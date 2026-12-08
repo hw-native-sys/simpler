@@ -16,6 +16,7 @@
 #include <fstream>
 #include <future>
 #include <string>
+#include <sys/stat.h>
 #include <thread>
 #include <unistd.h>
 
@@ -274,6 +275,8 @@ TEST(FileMarkerHandshakeTest, MatchingEntryErrorIsReportedAfterFollowerRelease) 
     };
     const auto result = file_marker_handshake::release_after_cleanup(rootinfo, 0, 2, 9, options);
     EXPECT_FALSE(result.ok());
+    EXPECT_FALSE(result.release_publish_failed);
+    EXPECT_TRUE(result.is_final_release_cleanup_only_error());
     EXPECT_FALSE(std::filesystem::exists(rootinfo));
     EXPECT_TRUE(std::filesystem::exists(file_marker_handshake::release_path(rootinfo, 9, 1)));
     EXPECT_TRUE(file_marker_handshake::release_after_cleanup(rootinfo, 1, 2, 9, options).ok());
@@ -391,4 +394,58 @@ TEST(FileMarkerHandshakeTest, NativeLeaseProtectsGenerationAndRefusesRemovedPath
     ASSERT_TRUE(std::filesystem::remove(lease));
     close(fd);
     EXPECT_FALSE(late.get());
+}
+
+TEST(FileMarkerHandshakeTest, FinalCleanupAndPublishFailurePreservesPublishAbort) {
+    HandshakeDirectory directory;
+    const std::string rootinfo = directory.rootinfo_path();
+    const std::string failure = file_marker_handshake::failure_path(rootinfo, 11);
+    const auto marker = file_marker_handshake::marker_path(rootinfo, 11, "release", 0);
+    std::filesystem::create_symlink(std::filesystem::path(marker).filename(), marker);
+    { std::ofstream(rootinfo) << "generation"; }
+    std::filesystem::create_directory(file_marker_handshake::release_path(rootinfo, 11, 1));
+    const file_marker_handshake::WaitOptions options{
+        std::chrono::milliseconds(20), std::chrono::milliseconds(1), failure
+    };
+    const auto result = file_marker_handshake::release_after_cleanup(rootinfo, 0, 3, 11, options);
+    EXPECT_FALSE(result.ok());
+    EXPECT_TRUE(result.rootinfo_retired);
+    EXPECT_TRUE(result.release_publish_failed);
+    EXPECT_FALSE(result.is_final_release_cleanup_only_error());
+    EXPECT_TRUE(std::filesystem::exists(failure));
+    EXPECT_EQ(
+        file_marker_handshake::release_after_cleanup(rootinfo, 1, 3, 11, options).error,
+        file_marker_handshake::Error::ABORTED
+    );
+    EXPECT_EQ(
+        file_marker_handshake::release_after_cleanup(rootinfo, 2, 3, 11, options).error,
+        file_marker_handshake::Error::ABORTED
+    );
+}
+
+TEST(FileMarkerHandshakeTest, FollowerReleaseRemoveFailureIsCleanupOnlyAfterReleaseObserved) {
+    file_marker_handshake::Result synthetic{};
+    synthetic.error = file_marker_handshake::Error::MARKER_REMOVE_FAILED;
+    synthetic.stage = file_marker_handshake::Stage::RELEASE_REMOVE;
+    synthetic.rank = 1;
+    EXPECT_TRUE(synthetic.is_final_release_cleanup_only_error());
+
+    HandshakeDirectory directory;
+    const std::string rootinfo = directory.rootinfo_path();
+    const std::string failure = file_marker_handshake::failure_path(rootinfo, 12);
+    { std::ofstream(rootinfo) << "generation"; }
+    const file_marker_handshake::WaitOptions options{
+        std::chrono::milliseconds(20), std::chrono::milliseconds(1), failure
+    };
+    ASSERT_TRUE(file_marker_handshake::release_after_cleanup(rootinfo, 0, 2, 12, options).ok());
+    if (geteuid() == 0) {
+        return;
+    }
+    const std::string dir = file_marker_handshake::handshake_dir(rootinfo);
+    ASSERT_EQ(chmod(dir.c_str(), 0555), 0);
+    const auto follower = file_marker_handshake::release_after_cleanup(rootinfo, 1, 2, 12, options);
+    EXPECT_EQ(chmod(dir.c_str(), 0755), 0);
+    EXPECT_EQ(follower.error, file_marker_handshake::Error::MARKER_REMOVE_FAILED);
+    EXPECT_EQ(follower.stage, file_marker_handshake::Stage::RELEASE_REMOVE);
+    EXPECT_TRUE(follower.is_final_release_cleanup_only_error());
 }

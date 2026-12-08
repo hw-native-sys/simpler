@@ -113,6 +113,8 @@ def rdma_domain_binary(tmp_path_factory):
         "alloc_fail_1",
         "alloc_fail_2",
         "alloc_fail_3",
+        "retire_marker_cleanup_failure",
+        "retire_peer_abort",
     ],
 )
 def test_rdma_resource_ownership(rdma_domain_binary, scenario):

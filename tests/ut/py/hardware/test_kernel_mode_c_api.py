@@ -586,6 +586,13 @@ def _check_stream_or_event_close_retry(lib, ctx, faults, scenario):
     assert faults.failed_destroy_retry_successes() == 1
 
 
+def _require_assertions_enabled() -> None:
+    if not __debug__:
+        raise SystemExit(
+            "Hardware probe subprocesses require Python assertions (__debug__=True); run without PYTHONOPTIMIZE or -O."
+        )
+
+
 def _reset_caller_device(lib, device):
     lib.rtDeviceReset.argtypes = [ctypes.c_int]
     lib.rtDeviceReset.restype = ctypes.c_int
@@ -719,10 +726,12 @@ def _run_borrowed_bringup(arch: str, runtime: str, device_id: int):
     config = CallConfig()
     lib.rtSetDevice.argtypes = [ctypes.c_int]
     lib.rtSetDevice.restype = ctypes.c_int
-    assert lib.rtSetDevice(device_id) == 0
+    rc = lib.rtSetDevice(device_id)
+    assert rc == 0, f"rtSetDevice({device_id}) failed with {rc}"
 
     ctx = lib.create_device_context()
     assert ctx
+    closed = False
     try:
         assert (
             lib.simpler_kernel_mode_init(
@@ -758,10 +767,15 @@ def _run_borrowed_bringup(arch: str, runtime: str, device_id: int):
             == PTO_RUNTIME_ERR_INVALID_STATE
         )
         assert lib.finalize_device(ctx) == 0
+        closed = True
     finally:
         # Destroying after a clean close is allowed; an unclosed kernel
         # context would be refused and leaked instead.
+        if not closed:
+            closed = lib.finalize_device(ctx) == 0
         lib.destroy_device_context(ctx)
+        if closed:
+            _reset_caller_device(lib, device_id)
 
 
 @pytest.mark.parametrize(("arch", "runtime"), _ONBOARD_CASES)
@@ -980,7 +994,9 @@ def test_program_auto_registration_is_thread_safe(arch, runtime):
 def _run_auto_prepare(arch, runtime, device):
     lib = _load(arch, "onboard", runtime)
     lib.rtSetDevice.argtypes = [ctypes.c_int]
-    assert lib.rtSetDevice(device) == 0
+    lib.rtSetDevice.restype = ctypes.c_int
+    rc = lib.rtSetDevice(device)
+    assert rc == 0, f"rtSetDevice({device}) failed with {rc}"
     contexts = _CallerContexts(lib, device)
     ctx = lib.create_device_context()
     assert ctx
@@ -1040,9 +1056,7 @@ def _run_auto_prepare(arch, runtime, device):
         contexts.close()
         # This subprocess created the primary context with rtSetDevice above.
         # Release it only after every borrowed-context assertion and cleanup.
-        lib.rtDeviceReset.argtypes = [ctypes.c_int]
-        lib.rtDeviceReset.restype = ctypes.c_int
-        assert lib.rtDeviceReset(device) == 0
+        _reset_caller_device(lib, device)
 
 
 @pytest.mark.parametrize(
@@ -1074,39 +1088,139 @@ def test_versioned_registration_allocates_ids_without_replacing_legacy_entries(a
     assert result.returncode == 0, result.stdout + result.stderr
 
 
-def _run_mode_isolation(arch, runtime, device, mode):
+def _run_mode_isolation(arch, runtime, device, mode, *, before_init=None, finalize_fn=None, reset_fn=None):
+    _require_assertions_enabled()
     lib = _load(arch, "onboard", runtime)
     aicpu, aicore, dispatcher = _binaries(arch, runtime)
     config = CallConfig()
-    if mode == "kernel":
-        lib.rtSetDevice.argtypes = [ctypes.c_int]
-        assert lib.rtSetDevice(device) == 0
-    ctx = lib.create_device_context()
-    assert ctx
-    common = (ctx, device, aicpu, len(aicpu), aicore, len(aicore), dispatcher, len(dispatcher), ctypes.byref(config))
-
-    def init_program():
-        return lib.simpler_init(*common, 0, None, 0)
-
-    def init_kernel():
-        return lib.simpler_kernel_mode_init(*common, 77)
-
-    init, incompatible = (init_kernel, init_program) if mode == "kernel" else (init_program, init_kernel)
+    device_acquired = False
+    needs_finalize = False
+    ctx = None
+    close_device = finalize_fn or lib.finalize_device
+    reset_device = reset_fn or _reset_caller_device
     try:
-        assert init() == 0
+        if mode == "kernel":
+            lib.rtSetDevice.argtypes = [ctypes.c_int]
+            lib.rtSetDevice.restype = ctypes.c_int
+            rc = lib.rtSetDevice(device)
+            assert rc == 0, f"rtSetDevice({device}) failed with {rc}"
+            device_acquired = True
+        ctx = lib.create_device_context()
+        assert ctx
+        if before_init is not None:
+            before_init(lib, ctx)
+        common = (
+            ctx,
+            device,
+            aicpu,
+            len(aicpu),
+            aicore,
+            len(aicore),
+            dispatcher,
+            len(dispatcher),
+            ctypes.byref(config),
+        )
+
+        def init_program():
+            return lib.simpler_init(*common, 0, None, 0)
+
+        def init_kernel():
+            return lib.simpler_kernel_mode_init(*common, 77)
+
+        init, incompatible = (init_kernel, init_program) if mode == "kernel" else (init_program, init_kernel)
+        needs_finalize = True
+        rc = init()
+        assert rc == 0, f"init({mode}, device={device}) failed with {rc}"
         committed = lib.committed_device_memory_ctx(ctx)
         assert incompatible() == PTO_RUNTIME_ERR_INVALID_STATE
         assert lib.committed_device_memory_ctx(ctx) == committed
-        assert lib.finalize_device(ctx) == 0
+        finalize_rc = close_device(ctx)
+        if finalize_rc == 0:
+            needs_finalize = False
+        assert finalize_rc == 0
         # Finalization releases resources, but does not erase the handle's mode identity.
         assert incompatible() == PTO_RUNTIME_ERR_INVALID_STATE
         assert lib.committed_device_memory_ctx(ctx) == 0
         if mode == "program":
-            assert init_program() == 0
-            assert lib.finalize_device(ctx) == 0
+            needs_finalize = True
+            reinit_rc = init_program()
+            assert reinit_rc == 0
+            finalize_rc = close_device(ctx)
+            if finalize_rc == 0:
+                needs_finalize = False
+            assert finalize_rc == 0
     finally:
-        assert lib.finalize_device(ctx) == 0
-        lib.destroy_device_context(ctx)
+        body_exc = sys.exc_info()[1]
+        cleanup_rc = 0
+        if ctx is not None:
+            if needs_finalize:
+                cleanup_rc = close_device(ctx)
+                if cleanup_rc == 0:
+                    needs_finalize = False
+                    lib.destroy_device_context(ctx)
+            else:
+                lib.destroy_device_context(ctx)
+        if mode == "kernel" and device_acquired and not needs_finalize:
+            reset_device(lib, device)
+        if cleanup_rc != 0:
+            if body_exc is not None:
+                print(f"cleanup finalize_device failed with {cleanup_rc}", file=sys.stderr)
+            else:
+                raise AssertionError(f"finalize_device failed with {cleanup_rc}")
+
+
+def _run_mode_isolation_init_rollback(arch, runtime, device, retry_outcome):
+    _require_assertions_enabled()
+    faults = ctypes.CDLL(None)
+    faults.bind_test_log.argtypes = [ctypes.c_void_p]
+    faults.bind_test_log.restype = ctypes.c_int
+    faults.arm_func_lookup_failure.argtypes = [ctypes.c_int]
+    faults.arm_unload_failures.argtypes = [ctypes.c_int]
+    faults.unload_call_count.restype = ctypes.c_int
+    faults.reset_call_count.restype = ctypes.c_int
+
+    events = []
+    orig_finalize = None
+
+    def before_init(lib, _ctx):
+        nonlocal orig_finalize
+        orig_finalize = lib.finalize_device
+        assert faults.bind_test_log(lib._handle) == 0
+        faults.arm_func_lookup_failure(1)
+        faults.arm_unload_failures(1 if retry_outcome == "retry_ok" else 2)
+
+    def tracked_finalize(ctx):
+        assert orig_finalize is not None
+        rc = orig_finalize(ctx)
+        events.append(("finalize", rc, faults.unload_call_count()))
+        return rc
+
+    def tracked_reset(lib, dev):
+        events.append(("reset", faults.unload_call_count()))
+        _reset_caller_device(lib, dev)
+
+    caught = None
+    try:
+        _run_mode_isolation(
+            arch,
+            runtime,
+            device,
+            "kernel",
+            before_init=before_init,
+            finalize_fn=tracked_finalize,
+            reset_fn=tracked_reset,
+        )
+    except AssertionError as exc:
+        caught = exc
+    assert caught is not None and "init(kernel," in str(caught), repr(caught)
+    if retry_outcome == "retry_ok":
+        assert events == [("finalize", 0, 2), ("reset", 2)], events
+        assert faults.unload_call_count() == 2
+        assert faults.reset_call_count() == 0, faults.reset_call_count()
+    else:
+        assert len(events) == 1 and events[0][0] == "finalize" and events[0][1] != 0 and events[0][2] == 2, events
+        assert faults.unload_call_count() == 2
+        assert faults.reset_call_count() == 0, faults.reset_call_count()
 
 
 @pytest.mark.parametrize("mode", ["program", "kernel"])
@@ -1129,6 +1243,71 @@ def test_mode_identity_survives_incompatible_init_and_close(arch, runtime, mode,
         check=False,
     )
     assert result.returncode == 0, result.stdout + result.stderr
+
+
+@pytest.mark.parametrize("retry_outcome", ["retry_ok", "retry_fail"])
+@pytest.mark.parametrize(("arch", "runtime"), _ONBOARD_CASES)
+def test_mode_isolation_partial_init_rollback_gates_reset(arch, runtime, retry_outcome, kernel_close_faults, request):
+    device = str(request.config.getoption("--device")).split("-")[0].split(",")[0]
+    env = dict(os.environ)
+    env["LD_PRELOAD"] = str(kernel_close_faults) + (":" + env["LD_PRELOAD"] if env.get("LD_PRELOAD") else "")
+    result = subprocess.run(
+        [sys.executable, "-m", _PROBE_MODULE, arch, runtime, device, "mode_init_rollback_" + retry_outcome],
+        cwd=_PROJECT_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=240,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+    if retry_outcome == "retry_fail":
+        assert "cleanup finalize_device failed with " in result.stderr
+
+
+@pytest.mark.parametrize(
+    "probe",
+    ["mode_isolation", "host_ddr", "stateful_calls"],
+)
+def test_hardware_probe_rejects_python_optimize(probe):
+    env = os.environ.copy()
+    env["PYTHONOPTIMIZE"] = "1"
+    if probe == "mode_isolation":
+        args = [sys.executable, "-m", _PROBE_MODULE, "a5", "tensormap_and_ringbuffer", "0", "mode_kernel"]
+    elif probe == "host_ddr":
+        args = [
+            sys.executable,
+            "-m",
+            "tests.ut.py.hardware.test_host_ddr_capability",
+            "a5",
+            "tensormap_and_ringbuffer",
+            "0",
+        ]
+    else:
+        stateful_path = _PROJECT_ROOT / "tests/st/common/kernel_eager_state/test_stateful_calls.py"
+        args = [
+            sys.executable,
+            "-c",
+            "import runpy, sys; sys.argv = sys.argv[1:]; runpy.run_path(sys.argv[0], run_name='__main__')",
+            str(stateful_path),
+            "a5",
+            "tensormap_and_ringbuffer",
+            "0",
+            "1",
+            "0",
+            "none",
+        ]
+    result = subprocess.run(
+        args,
+        cwd=_PROJECT_ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert result.returncode != 0
+    assert "__debug__=True" in result.stderr
 
 
 def _run_program_callable_release(arch, runtime, device):
@@ -1816,6 +1995,9 @@ def _run_borrowed_prepare(arch, runtime, device, release_failure=False):  # noqa
         # An injected nonzero release result supplies no retirement permission.
         # The raw context and caller context remain owned until process exit.
         assert [faults.acl_call_count(i) for i in range(8)] == [0] * 8
+        if not release_unproven:
+            faults.disarm_acl_guard()
+            _reset_caller_device(lib, device)
 
 
 @pytest.mark.parametrize(
@@ -1893,12 +2075,17 @@ def test_pre_execution_refusal_retries_through_public_worker(
 
 
 if __name__ == "__main__":
+    _require_assertions_enabled()
     if sys.argv[4] == "program_auto_register":
         _run_program_auto_register(sys.argv[1], sys.argv[2])
     elif sys.argv[4] == "program_auto_register_threads":
         _run_program_auto_register_threads(sys.argv[1], sys.argv[2])
     elif sys.argv[4] == "auto_register":
         _run_auto_prepare(sys.argv[1], sys.argv[2], int(sys.argv[3]))
+    elif sys.argv[4].startswith("mode_init_rollback_"):
+        _run_mode_isolation_init_rollback(
+            sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4][len("mode_init_rollback_") :]
+        )
     elif sys.argv[4].startswith("mode_"):
         _run_mode_isolation(sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4][len("mode_") :])
     elif sys.argv[4] in ("public_prepare_retry", "public_launch_retry"):

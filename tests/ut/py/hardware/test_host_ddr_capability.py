@@ -9,6 +9,9 @@
 """Mapping checks the loaded backend without changing ordinary Host allocation."""
 
 import ctypes
+import os
+import subprocess
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -119,17 +122,8 @@ def test_allocation_policy_option_is_removed(worker, option):
         worker.create_buffer(64, device_readable=option)
 
 
-@pytest.mark.parametrize("runtime", ["tensormap_and_ringbuffer", "host_build_graph"])
-@pytest.mark.parametrize(
-    "platform",
-    [
-        "a5sim",
-        pytest.param("a5", marks=[pytest.mark.requires_hardware, pytest.mark.platforms(["a5"])]),
-        pytest.param("a2a3", marks=[pytest.mark.requires_hardware, pytest.mark.platforms(["a2a3"])]),
-    ],
-)
-def test_creation_with_real_loaded_runtime(platform, runtime, request, monkeypatch):
-    device = int(str(request.config.getoption("--device")).split("-")[0].split(",")[0])
+def _run_creation_with_real_loaded_runtime(platform: str, runtime: str, device: int) -> None:
+    previous_urma = os.environ.get("SIMPLER_ENABLE_PTO_URMA_WORKSPACE")
     worker = Worker(level=2, platform=platform, runtime=runtime, device_id=device)
     try:
         worker.init()
@@ -145,7 +139,7 @@ def test_creation_with_real_loaded_runtime(platform, runtime, request, monkeypat
         ordinary.shm.buf[:4] = b"data"
         worker.release_buffer(ordinary)
         for value in ("OFF", "ON"):
-            monkeypatch.setenv("SIMPLER_ENABLE_PTO_URMA_WORKSPACE", value)
+            os.environ["SIMPLER_ENABLE_PTO_URMA_WORKSPACE"] = value
             if worker._chip_worker._host_ddr_mapping_supported:
                 readable = worker.create_buffer(64)
                 registry = worker._l2_import_registry().host_mappings
@@ -171,4 +165,41 @@ def test_creation_with_real_loaded_runtime(platform, runtime, request, monkeypat
                     worker.release_buffer(ordinary)
             assert not worker._buffers
     finally:
+        if previous_urma is None:
+            os.environ.pop("SIMPLER_ENABLE_PTO_URMA_WORKSPACE", None)
+        else:
+            os.environ["SIMPLER_ENABLE_PTO_URMA_WORKSPACE"] = previous_urma
         worker.close()
+
+
+@pytest.mark.parametrize("runtime", ["tensormap_and_ringbuffer", "host_build_graph"])
+@pytest.mark.parametrize(
+    "platform",
+    [
+        "a5sim",
+        pytest.param("a5", marks=[pytest.mark.requires_hardware, pytest.mark.platforms(["a5"])]),
+        pytest.param("a2a3", marks=[pytest.mark.requires_hardware, pytest.mark.platforms(["a2a3"])]),
+    ],
+)
+def test_creation_with_real_loaded_runtime(platform, runtime, request):
+    device = int(str(request.config.getoption("--device")).split("-")[0].split(",")[0])
+    if platform.endswith("sim"):
+        _run_creation_with_real_loaded_runtime(platform, runtime, device)
+        return
+    # Release process-scoped ACL/RTS state before the next hardware test uses this worker's device.
+    result = subprocess.run(
+        [sys.executable, "-m", "tests.ut.py.hardware.test_host_ddr_capability", platform, runtime, str(device)],
+        cwd=Path(__file__).resolve().parents[4],
+        capture_output=True,
+        text=True,
+        timeout=180,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+if __name__ == "__main__":
+    from tests.ut.py.hardware.test_kernel_mode_c_api import _require_assertions_enabled  # noqa: PLC0415
+
+    _require_assertions_enabled()
+    _run_creation_with_real_loaded_runtime(sys.argv[1], sys.argv[2], int(sys.argv[3]))

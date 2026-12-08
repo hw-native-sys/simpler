@@ -20,7 +20,12 @@ from pathlib import Path
 import pytest
 
 from tests.ut.py.hardware.test_kernel_caller_stream import _callable
-from tests.ut.py.hardware.test_kernel_mode_c_api import _CallerContexts, _load
+from tests.ut.py.hardware.test_kernel_mode_c_api import (
+    _CallerContexts,
+    _load,
+    _require_assertions_enabled,
+    _reset_caller_device,
+)
 
 
 def _check_swimlane(folder, level):
@@ -102,6 +107,7 @@ def _run(arch, runtime, device, borrowed, root, diagnostic):
     lib = _load(arch, "onboard", runtime)
     contexts = None
     worker = None
+    device_acquired = False
     lib.aclrtCreateStream.argtypes = [ctypes.POINTER(ctypes.c_void_p)]
     lib.aclrtDestroyStream.argtypes = [ctypes.c_void_p]
     lib.aclrtSynchronizeStreamWithTimeout.argtypes = [ctypes.c_void_p, ctypes.c_int]
@@ -110,7 +116,10 @@ def _run(arch, runtime, device, borrowed, root, diagnostic):
     try:
         if borrowed:
             lib.rtSetDevice.argtypes = [ctypes.c_int]
-            assert lib.rtSetDevice(device) == 0
+            lib.rtSetDevice.restype = ctypes.c_int
+            rc = lib.rtSetDevice(device)
+            assert rc == 0, f"rtSetDevice({device}) failed with {rc}"
+            device_acquired = True
             contexts = _CallerContexts(lib, device)
         worker = Worker(level=2, device_id=device, platform=arch, runtime=runtime)
         handle = worker.register(_callable(arch, runtime))
@@ -173,10 +182,14 @@ def _run(arch, runtime, device, borrowed, root, diagnostic):
             memory.free(backing)
         if stream.value:
             assert lib.aclrtDestroyStream(stream) == 0
+        worker_closed = False
         if worker is not None:
             worker.close()
+            worker_closed = True
         if contexts is not None:
             contexts.close()
+        if device_acquired and (worker is None or worker_closed):
+            _reset_caller_device(lib, device)
 
 
 @pytest.mark.parametrize(("diagnostic", "event_override"), [("swimlane", None), ("pmu", None), ("pmu", 4)])
@@ -287,4 +300,5 @@ def test_worker_collects_scope_stats_each_invocation(arch, runtime, borrowed, tm
 
 
 if __name__ == "__main__":
+    _require_assertions_enabled()
     _run(sys.argv[1], sys.argv[2], int(sys.argv[3]), bool(int(sys.argv[4])), Path(sys.argv[5]), sys.argv[6])

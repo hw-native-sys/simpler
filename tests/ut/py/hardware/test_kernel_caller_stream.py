@@ -26,6 +26,8 @@ from tests.ut.py.hardware.test_kernel_mode_c_api import (
     _CallerContexts,
     _load,
     _native_run_storage,
+    _require_assertions_enabled,
+    _reset_caller_device,
     kernel_close_faults,  # noqa: F401 - shared pytest fixture
 )
 
@@ -48,7 +50,7 @@ def _callable(arch, runtime):
     return case.compile_chip_callable(arch)
 
 
-def _close_case(lib, ctx, *, run, pending, streams, device_buffers, host_buffers, contexts, faults):
+def _close_case(lib, ctx, *, device, run, pending, streams, device_buffers, host_buffers, contexts, faults):
     if pending:
         lib.simpler_finalize_run(ctx, run)
     close_rc = lib.finalize_device(ctx)
@@ -69,6 +71,8 @@ def _close_case(lib, ctx, *, run, pending, streams, device_buffers, host_buffers
             if ptr.value:
                 assert free(ptr) == 0
     contexts.close()
+    if close_rc == 0:
+        _reset_caller_device(lib, device)
 
 
 def _run(arch, runtime, device, faults_path=None):
@@ -199,6 +203,7 @@ def _run(arch, runtime, device, faults_path=None):
         _close_case(
             lib,
             ctx,
+            device=device,
             run=run,
             pending=pending,
             streams=streams,
@@ -256,4 +261,5 @@ def test_entry_enqueue_failure_retains_ownership(arch, runtime, task_queue, requ
 
 
 if __name__ == "__main__":
+    _require_assertions_enabled()
     _run(sys.argv[1], sys.argv[2], int(sys.argv[3]), sys.argv[4] if len(sys.argv) > 4 else None)

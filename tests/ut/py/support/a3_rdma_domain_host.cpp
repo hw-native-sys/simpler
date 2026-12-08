@@ -41,9 +41,12 @@ struct TestDomain {
     size_t size = 0;
 
     TestDomain() {
-        char pattern[] = "/tmp/simpler-rdma-ut-XXXXXX";
-        assert(mkdtemp(pattern));
-        folder = pattern;
+        const char *tmp = std::getenv("TMPDIR");
+        const std::string tmpl = std::string(tmp && *tmp ? tmp : "/tmp") + "/simpler-rdma-ut-XXXXXX";
+        std::vector<char> pattern(tmpl.begin(), tmpl.end());
+        pattern.push_back('\0');
+        assert(mkdtemp(pattern.data()));
+        folder = pattern.data();
         handle->rootinfo_path = folder + "/root";
         handle->run_token = 7;
         handle->rank = 0;
@@ -225,6 +228,154 @@ void test_workspace_metadata(bool mismatch, const std::string &release_fault = {
     }
 }
 
+void test_retire_marker_cleanup_failure() {
+    TestDomain domain;
+    const std::string rootinfo = domain.handle->rootinfo_path;
+    const uint64_t token = domain.handle->run_token;
+    std::array<pid_t, 2> children{};
+    for (int rank = 0; rank < 2; ++rank) {
+        children[rank] = fork();
+        assert(children[rank] >= 0);
+        if (children[rank] != 0) continue;
+        domain.handle->rank = rank;
+        domain.handle->nranks = 2;
+        domain.handle->hccl_comm = reinterpret_cast<HcclComm>(uintptr_t(rank + 1));
+        const uint32_t ranks[]{0, 1};
+        CommWorkspaceConfig config{1, 0, COMM_CCU_MODE_SCHED, 2U, 0, {}};
+        std::snprintf(config.rdma_local_ip, sizeof(config.rdma_local_ip), "2001:db8::%d", rank + 1);
+        assert(
+            comm_alloc_domain_windows(
+                domain.handle.get(), 1, ranks, 2, rank, 4096, comm_workspace_bit(CommWorkspaceKind::RDMA),
+                &domain.context, &domain.window, &domain.size, &config
+            ) == 0
+        );
+        const auto armed = file_marker_handshake::marker_path(rootinfo, token, "alloc_1_cleanup_fault_armed", 0);
+        if (rank == 0) {
+            const auto blocked = file_marker_handshake::marker_path(rootinfo, token, "alloc_1_ipc_announce", 0);
+            assert(std::filesystem::create_directory(blocked));
+            std::ofstream(blocked + "/entry") << "occupied";
+            assert(file_marker_handshake::publish_marker(armed));
+        } else {
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+            while (!std::filesystem::exists(armed)) {
+                assert(std::chrono::steady_clock::now() < deadline);
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+        }
+
+        const int release_rc = comm_release_domain_windows(domain.handle.get(), 1, 2, rank);
+        assert(release_rc == (rank == 0 ? COMM_RECLAMATION_MARKER_CLEANUP_FAILED : 0));
+        assert(!domain.handle->cleanup_failed);
+        assert(domain.handle->domain_allocations.empty());
+        assert(mappings.empty() && rdma_fixture::providers == 0);
+        assert(!std::filesystem::exists(file_marker_handshake::failure_path(rootinfo, token)));
+        if (rank == 0) {
+            assert(domain.handle->domain_admission_stopped);
+            uint64_t next_ctx = 0, next_window = 0;
+            size_t next_size = 0;
+            assert(
+                comm_alloc_domain_windows(
+                    domain.handle.get(), 2, ranks, 2, 0, 4096, comm_workspace_bit(CommWorkspaceKind::RDMA), &next_ctx,
+                    &next_window, &next_size, &config
+                ) != 0
+            );
+        }
+
+        const auto frees_after_release = device_free_calls;
+        const auto destroys_before = hccl_destroy_calls;
+        const int destroy_rc = comm_destroy(domain.handle.release());
+        assert(destroy_rc == (rank == 0 ? COMM_RECLAMATION_MARKER_CLEANUP_FAILED : 0));
+        assert(hccl_destroy_calls == destroys_before + 1);
+        assert(device_free_calls == frees_after_release);
+        assert(mappings.empty() && rdma_fixture::providers == 0);
+        assert(!std::filesystem::exists(file_marker_handshake::failure_path(rootinfo, token)));
+        _exit(0);
+    }
+    bool passed = true;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    for (const auto pid : children) {
+        int status = 0;
+        while (waitpid(pid, &status, WNOHANG) == 0) {
+            if (std::chrono::steady_clock::now() >= deadline) {
+                kill(pid, SIGKILL);
+                waitpid(pid, &status, 0);
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        passed = passed && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+    }
+    assert(passed);
+}
+
+void test_retire_peer_abort() {
+    TestDomain domain;
+    const std::string rootinfo = domain.handle->rootinfo_path;
+    const uint64_t token = domain.handle->run_token;
+    std::array<pid_t, 2> children{};
+    for (int rank = 0; rank < 2; ++rank) {
+        children[rank] = fork();
+        assert(children[rank] >= 0);
+        if (children[rank] != 0) continue;
+        domain.handle->rank = rank;
+        domain.handle->nranks = 2;
+        domain.handle->hccl_comm = reinterpret_cast<HcclComm>(uintptr_t(rank + 1));
+        const uint32_t ranks[]{0, 1};
+        CommWorkspaceConfig config{1, 0, COMM_CCU_MODE_SCHED, 2U, 0, {}};
+        std::snprintf(config.rdma_local_ip, sizeof(config.rdma_local_ip), "2001:db8::%d", rank + 1);
+        assert(
+            comm_alloc_domain_windows(
+                domain.handle.get(), 1, ranks, 2, rank, 4096, comm_workspace_bit(CommWorkspaceKind::RDMA),
+                &domain.context, &domain.window, &domain.size, &config
+            ) == 0
+        );
+        if (rank == 0) {
+            const auto start = std::chrono::steady_clock::now();
+            const int rc = comm_release_domain_windows(domain.handle.get(), 1, 2, 0);
+            const auto elapsed = std::chrono::steady_clock::now() - start;
+            assert(rc == COMM_RECLAMATION_UNCONFIRMED);
+            assert(elapsed < std::chrono::seconds(2));
+            assert(domain.handle->cleanup_failed);
+            assert(std::filesystem::exists(file_marker_handshake::failure_path(rootinfo, token)));
+            assert(mappings.empty() && rdma_fixture::providers == 0);
+            const auto destroys_before = hccl_destroy_calls;
+            assert(comm_destroy(domain.handle.get()) == COMM_RECLAMATION_UNCONFIRMED);
+            assert(hccl_destroy_calls == destroys_before);
+        } else {
+            assert(
+                file_marker_handshake::publish_marker(
+                    barrier_marker_path(rootinfo, token, domain_barrier_tag(1, "release"), 1)
+                )
+            );
+            const auto consumed0 = barrier_marker_path(rootinfo, token, "alloc_1_release_consumed", 0);
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(3);
+            while (!std::filesystem::exists(consumed0)) {
+                assert(std::chrono::steady_clock::now() < deadline);
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            comm_notify_cleanup_failed(domain.handle.get());
+            assert(domain.handle->cleanup_failed);
+            assert(domain.handle->domain_admission_stopped);
+        }
+        _exit(0);
+    }
+    bool passed = true;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+    for (const auto pid : children) {
+        int status = 0;
+        while (waitpid(pid, &status, WNOHANG) == 0) {
+            if (std::chrono::steady_clock::now() >= deadline) {
+                kill(pid, SIGKILL);
+                waitpid(pid, &status, 0);
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(5));
+        }
+        passed = passed && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+    }
+    assert(passed);
+}
+
 }  // namespace
 
 int main(int argc, char **argv) {
@@ -251,6 +402,14 @@ int main(int argc, char **argv) {
     }
     if (scenario == "workspace_metadata" || scenario == "metadata_mismatch") {
         test_workspace_metadata(scenario == "metadata_mismatch");
+        return 0;
+    }
+    if (scenario == "retire_marker_cleanup_failure") {
+        test_retire_marker_cleanup_failure();
+        return 0;
+    }
+    if (scenario == "retire_peer_abort") {
+        test_retire_peer_abort();
         return 0;
     }
     if (scenario == "pending_qp" || scenario == "pending_sq" || scenario == "pending_cq" || scenario == "qp_error" ||

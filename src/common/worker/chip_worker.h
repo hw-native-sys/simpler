@@ -754,6 +754,7 @@ private:
     using CommGlobalDomainImportFn = int (*)(uint64_t, const CommGlobalDomainDescriptor *, size_t, uint64_t *);
     using CommGlobalDomainReleaseFn = int (*)(uint64_t);
     using CommBarrierFn = int (*)(void *);
+    using CommNotifyCleanupFailedFn = void (*)(void *);
     using CommDestroyFn = int (*)(void *);
     using KernelSupportedFn = decltype(&simpler_kernel_mode_supported);
     using KernelInitFn = decltype(&simpler_kernel_mode_init);
@@ -764,6 +765,8 @@ private:
         void *handle = nullptr;
         void *stream = nullptr;
         bool is_base = false;
+        bool handle_consumed = false;
+        uint64_t owner_pid = 0;
         uint64_t device_ctx = 0;
         uint64_t local_window_base = 0;
         size_t window_size = 0;
@@ -778,7 +781,10 @@ private:
         uint64_t comm_handle, uint64_t allocation_id, size_t rank_count, uint32_t domain_rank, bool abort_initialization
     );
     uint64_t create_base_comm(int rank, int nranks, const std::string &rootinfo_path);
-    void clear_comm_sessions();
+    int clear_comm_sessions();
+    bool has_recoverable_ccu_runs() const noexcept;
+    void notify_comm_session_cleanup_failed(const CommSession &session) const noexcept;
+    void notify_comm_cleanup_failed() const noexcept;
     void retain_unconfirmed_comm_cleanup() noexcept;
     void retain_unconfirmed_ccu_cleanup() noexcept;
     void retain_unconfirmed_comm_stream(void *stream);
@@ -938,6 +944,7 @@ private:
     CommGlobalDomainReleaseFn comm_global_domain_release_fn_ = nullptr;
     CommGlobalDomainReleaseFn comm_global_domain_unmap_fn_ = nullptr;
     CommBarrierFn comm_barrier_fn_ = nullptr;
+    CommNotifyCleanupFailedFn comm_notify_cleanup_failed_fn_ = nullptr;
     CommDestroyFn comm_destroy_fn_ = nullptr;
     KernelSupportedFn kernel_supported_fn_ = nullptr;
     KernelInitFn kernel_init_fn_ = nullptr;
@@ -953,7 +960,7 @@ private:
     std::set<std::tuple<uint64_t, uint64_t, uint64_t>> unstopped_ccu_runs_;
     std::set<std::tuple<uint64_t, uint64_t, uint64_t>> unconfirmed_ccu_runs_;
     std::atomic<size_t> unconfirmed_ccu_run_count_{0};
-    std::mutex ccu_preparation_mu_;
+    mutable std::mutex ccu_preparation_mu_;
     std::unordered_map<uint64_t, uint64_t> prepared_ccu_workspaces_;
     std::map<std::tuple<uint64_t, uint64_t, uint64_t>, uint64_t> ccu_preparation_keys_;
     std::unordered_map<int32_t, CcuCallableArtifacts> callable_artifacts_;
@@ -1082,6 +1089,7 @@ private:
     void abandon_after_failed_teardown(std::exception_ptr error) noexcept;
     /** How many runs remain tracked and not proved destroyed, including live runs. */
     size_t unproven_native_run_count() const noexcept;
+    bool has_isolated_native_run() const noexcept;
     /**
      * Detach the run storage of every run not proved destroyed.
      *
