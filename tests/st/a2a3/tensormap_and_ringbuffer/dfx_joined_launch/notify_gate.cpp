@@ -27,7 +27,8 @@
 #include <set>
 #include <thread>
 
-#include "runtime/kernel.h"  // NOLINT(build/include_subdir)
+#include "runtime/rts/rts_kernel.h"  // NOLINT(build/include_subdir)
+#include "runtime/kernel.h"          // NOLINT(build/include_subdir)
 
 namespace {
 struct Tag {
@@ -41,6 +42,7 @@ struct Gate {
     aclrtStream compute{};
     aclrtNotify notify{};
     aclrtEvent entered{};
+    aclrtEvent released{};
 };
 thread_local Tag current;
 std::mutex state_mutex, send_mutex;
@@ -50,6 +52,7 @@ std::map<uint64_t, Gate> gates;
 std::set<uint64_t> cancelled;
 aclrtContext control_context{};
 aclrtStream control{};
+bool gate_scheduler{};
 
 void check(int rc, const char *operation) {
     if (rc) {
@@ -117,6 +120,7 @@ void serve() {
             emit("released", gate.tag);
         } else if (std::strcmp(verb, "retire") == 0) {
             check(aclrtSynchronizeStreamWithTimeout(gate.compute, 30000), "retire compute stream");
+            if (gate.released) check(aclrtDestroyEvent(gate.released), "destroy release marker");
             check(aclrtDestroyEvent(gate.entered), "destroy marker");
             check(aclrtDestroyNotify(gate.notify), "destroy notify");
             {
@@ -142,6 +146,8 @@ void connect_control() {
     std::thread(serve).detach();
 }
 }  // namespace
+
+extern "C" void joined_notify_gate_scheduler() { gate_scheduler = true; }
 
 extern "C" void joined_notify_configure(const char *name) {
     if (std::strlen(name) >= sizeof(socket_name)) std::_Exit(85);
@@ -192,9 +198,29 @@ extern "C" rtError_t rtKernelLaunchWithHandleV2(
             check(aclrtCreateEventExWithFlag(&gate.entered, ACL_EVENT_SYNC), "create marker");
             check(aclrtRecordEvent(gate.entered, stream), "record marker");
             check(aclrtWaitAndResetNotify(gate.notify, stream, 0), "enqueue wait");
+            if (gate_scheduler) {
+                check(aclrtCreateEventExWithFlag(&gate.released, ACL_EVENT_SYNC), "create release marker");
+                check(aclrtRecordEvent(gate.released, stream), "record release marker");
+            }
             gates.emplace(current.token, gate);
             emit("armed", current);
         }
     }
     return real(handle, key, blocks, args, sm, stream, config);
+}
+
+// A held A5 AICore cannot answer its scheduler's startup handshake. Hold the
+// scheduler at the same gate so the device watchdog only measures real execution.
+extern "C" rtError_t rtsLaunchCpuKernel(
+    const rtFuncHandle handle, uint32_t blocks, rtStream_t stream, const rtKernelLaunchCfg_t *cfg,
+    rtCpuKernelArgs_t *args
+) {
+    static auto real = reinterpret_cast<decltype(&rtsLaunchCpuKernel)>(dlsym(RTLD_NEXT, "rtsLaunchCpuKernel"));
+    if (!real) std::_Exit(88);
+    if (gate_scheduler && current.issued) {
+        std::lock_guard<std::mutex> lock(state_mutex);
+        auto gate = gates.find(current.token);
+        if (gate != gates.end()) check(aclrtStreamWaitEvent(stream, gate->second.released), "gate AICPU scheduler");
+    }
+    return real(handle, blocks, stream, cfg, args);
 }

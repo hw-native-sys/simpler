@@ -213,8 +213,10 @@ jobs:
           A2A3_ONLY='^(src/a2a3/|examples/a2a3/|tests/(st|ut/cpp|ut/py)/a2a3/)'
           # Both onboard platforms run the native capture suite under tests/st/a2a3.
           SHARED_CAPTURE='^tests/st/a2a3/kernel_capture/'
-          A5_REMAINING=$(echo "$CODE" | awk -v sibling="$A2A3_ONLY|$WSE_ONLY" -v capture="$SHARED_CAPTURE" '
-            NF && ($0 !~ sibling || ($0 ~ capture && $0 !~ /\/capture_recovery_a2a3\.cpp$/))
+          # A5 capacity scenes share the notification adapter and owner with A2A3.
+          SHARED_GATES='^tests/st/a2a3/tensormap_and_ringbuffer/dfx_joined_launch/(notify[.]py|notify_gate[.]cpp|process[.]py)$'
+          A5_REMAINING=$(echo "$CODE" | awk -v sibling="$A2A3_ONLY|$WSE_ONLY" -v capture="$SHARED_CAPTURE" -v gates="$SHARED_GATES" '
+            NF && ($0 !~ sibling || $0 ~ gates || ($0 ~ capture && $0 !~ /\/capture_recovery_a2a3\.cpp$/))
           ')
           if [ -n "$A5_REMAINING" ]; then
             echo "a5_changed=true" >> "$GITHUB_OUTPUT"

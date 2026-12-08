@@ -66,6 +66,11 @@ def _detect(tmp_path, files=None, *, base_sha=None):
                 "native/hbg_step.cpp",
             )
         ],
+        *[
+            (f"tests/st/a2a3/tensormap_and_ringbuffer/dfx_joined_launch/{path}", (True, True, False), (True, False))
+            for path in ("notify.py", "notify_gate.cpp", "process.py")
+        ],
+        ("tests/st/a2a3/tensormap_and_ringbuffer/dfx_joined_launch/control.py", (True, False, False), (True, False)),
         ("tests/st/a2a3/kernel_capture/native/capture_recovery_a5.cpp", (False, True, False), (True, False)),
         ("tests/st/a2a3/kernel_capture/native/capture_recovery_a2a3.cpp", (True, False, False), (True, False)),
         ("simpler_setup/kernel_compiler.py", (True, True, True), (True, True)),
