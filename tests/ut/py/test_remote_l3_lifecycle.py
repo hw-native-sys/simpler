@@ -38,6 +38,8 @@ from simpler.buffer import (
 from simpler.task_interface import CallConfig, DataType, TaskArgs
 from simpler.worker import RunHandle, Worker, _RunResources, _SharedExclusiveLock
 
+from .test_worker._harness import requires_sim_binaries
+
 
 def _manifest(**extra):
     manifest = {
@@ -1513,3 +1515,131 @@ def test_session_cleanup_after_device_free_failure(monkeypatch, failure):
             assert len(releases) == 1
             assert worker.committed_device_memory() == baseline + (128 if failure == "before-free" else 0)
     assert not chip.initialized
+
+
+def _lease_frames(controls, *, task_failure=False):
+    messages = [(wire.FrameType.CONTROL, struct.pack("<III", name, 1, len(data)) + data) for name, data in controls]
+    if task_failure:
+        messages.insert(2, (wire.FrameType.TASK, b"failed-task"))
+    messages.append((wire.FrameType.SHUTDOWN, b""))
+    return iter(
+        wire.Frame(wire.FrameHeader(kind, 1, 0, sequence), data) for sequence, (kind, data) in enumerate(messages, 1)
+    )
+
+
+@requires_sim_binaries
+def test_direct_mpi_vmm_lease_preserves_l2_owner_until_retired(monkeypatch):
+    from simpler import buffer_export  # noqa: PLC0415
+
+    token = buffer_export._EXTERNAL_BORROW_TOKEN_BASE + 1
+    allocate = (wire.ControlName.ALLOC_SHARED_L2_DEVICE_BUFFER, struct.pack("<Q", 128))
+    free = (wire.ControlName.FREE_REMOTE_BUFFER, struct.pack("<iQQ", 0, 1, 1))
+
+    def lease(operation, generation=1, buffer_id=1):
+        return (wire.ControlName.LEASE_L2_DEVICE_BUFFER, struct.pack("<QQQB", buffer_id, generation, token, operation))
+
+    free_second = (wire.ControlName.FREE_REMOTE_BUFFER, struct.pack("<iQQ", 0, 2, 1))
+    controls = [
+        allocate,
+        lease(1, generation=2),
+        lease(1),
+        lease(1),
+        free,
+        lease(2),
+        lease(2),
+        free,
+        lease(1),
+        allocate,
+        lease(2, buffer_id=2),
+        free_second,
+    ]
+    requests = _lease_frames(controls)
+    replies = []
+
+    def send(_conn, header, payload):
+        if header.frame_type is wire.FrameType.CONTROL_REPLY:
+            _, _, _, error, size = struct.unpack_from("<QIIiI", payload)
+            result_size = struct.unpack_from("<I", payload, 24 + size)[0]
+            assert len(payload) == 28 + size + result_size
+            replies.append((error, payload[24 : 24 + size].decode(), payload[28 + size :]))
+
+    original = buffer_export._handle_command
+    native_operations = []
+
+    def substitute_vmm_allocation(chip, frame):
+        operation, base, _, _, _ = buffer_export._CONTROL_FRAME.unpack(frame)
+        native_operations.append(operation)
+        if operation == buffer_export._ControlOp.ALLOCATE:
+            return buffer_export._CONTROL_FRAME.pack(chip.malloc(base), 301, 4096, 0, 0)
+        return original(chip, frame)
+
+    monkeypatch.setattr(buffer_export, "_handle_command", substitute_vmm_allocation)
+    monkeypatch.setattr(remote_l3_session, "read_frame", lambda _conn: next(requests))
+    monkeypatch.setattr(remote_l3_session, "send_frame", send)
+    with Worker(level=2, platform="a2a3sim", runtime="tensormap_and_ringbuffer", device_id=0) as worker:
+        worker.init()
+        baseline = worker.committed_device_memory()
+        remote_l3_session._run_command_loop(cast(Any, None), _manifest(remote_worker_level=2), worker)
+        assert worker.committed_device_memory() == baseline
+
+    assert buffer_export._MPI_SHARED_ALLOCATION_REPLY.unpack(replies[0][2]) == (1, 1, 301, 4096, 0)
+    assert [index for index, (error, _, _) in enumerate(replies) if error] == [1, 4, 8, 10]
+    assert "live L2 device allocation" in replies[1][1]
+    assert "external buffer exports" in replies[4][1]
+    assert "unknown export token for this allocation" in replies[10][1]
+    assert native_operations == [0, 1, 2, 0]
+
+
+@pytest.mark.parametrize("retained", [False, True])
+@requires_sim_binaries
+def test_unknown_l2_retain_can_retire_after_task_admission_closes(monkeypatch, retained):
+    from simpler import buffer_export  # noqa: PLC0415
+
+    token = buffer_export._EXTERNAL_BORROW_TOKEN_BASE + 1
+    lease = wire.ControlName.LEASE_L2_DEVICE_BUFFER
+    controls = [
+        (wire.ControlName.ALLOC_SHARED_L2_DEVICE_BUFFER, struct.pack("<Q", 128)),
+        *[(lease, struct.pack("<QQQB", 1, 1, token, operation)) for operation in (1, 1, 3, 2)],
+        (wire.ControlName.FREE_REMOTE_BUFFER, struct.pack("<iQQ", 0, 1, 1)),
+    ]
+    frames = _lease_frames(controls, task_failure=True)
+    native, operations, replies, tasks = buffer_export._handle_command, [], [], []
+
+    def driver(chip, data):
+        operation, size, _, _, _ = buffer_export._CONTROL_FRAME.unpack(data)
+        operations.append(operation)
+        if operation == buffer_export._ControlOp.ALLOCATE:
+            return buffer_export._CONTROL_FRAME.pack(chip.malloc(size), 301, 4096, 0, 0)
+        if operation == buffer_export._ControlOp.RETAIN:
+            if retained:
+                native(chip, data)
+            raise KeyboardInterrupt()
+        return native(chip, data)
+
+    def send(_conn, header, payload):
+        if header.frame_type is wire.FrameType.CONTROL_REPLY:
+            replies.append(struct.unpack_from("<QIIiI", payload)[3])
+        elif header.frame_type is wire.FrameType.COMPLETION:
+            tasks.append(struct.unpack_from("<Qi", payload)[1])
+
+    monkeypatch.setattr(buffer_export, "_handle_command", driver)
+    monkeypatch.setattr(remote_l3_session, "read_frame", lambda _: next(frames))
+    monkeypatch.setattr(remote_l3_session, "send_frame", send)
+    monkeypatch.setattr(
+        remote_l3_session,
+        "decode_task_payload",
+        lambda _: wire.TaskPayloadWire(bytes(32), CallConfig(), wire.RemoteTaskArgsWire((), (), (), b"")),
+    )
+    with Worker(level=2, platform="a2a3sim", runtime="tensormap_and_ringbuffer", device_id=0) as worker:
+        worker.init()
+        monkeypatch.setattr(worker, "run", Mock(side_effect=RuntimeError("L2 execution failed")))
+        baseline = worker.committed_device_memory()
+        remote_l3_session._run_command_loop(
+            cast(Any, None),
+            _manifest(remote_worker_level=2),
+            worker,
+            manifest_inner_handles={(wire.CallableKind.CHIP_CALLABLE, bytes(32)): cast(Any, Mock())},
+        )
+        assert not worker._buffer_exports and worker.committed_device_memory() == baseline
+    assert replies == [0, 1, 5, 5, 0, 1] and tasks == [1]
+    assert operations == [0, 1, 2]

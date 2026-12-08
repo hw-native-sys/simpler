@@ -27,8 +27,9 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
-from _task_interface import DataType, TensorArgType
+from _task_interface import DataType, TensorArgType, _DeviceLeaseControlNotSent, _DeviceLeaseNotCreated
 from simpler.buffer import AccessMode, create_host_shared_buffer, mint_owner_instance_id, wrap_device_malloc
+from simpler.buffer_export import BufferExportError
 from simpler.orchestrator import Orchestrator
 from simpler.remote_l3_protocol import ControlName
 from simpler.task_interface import ArgDirection, CallConfig, TaskArgs
@@ -588,3 +589,52 @@ class TestReleaseBufferImportBroadcast:
             buf = w.create_buffer(64)
             w.release_buffer(buf)
         assert "reported errors" not in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("created", [False, True])
+def test_late_rejection_can_be_reconciled_after_a_newer_export(monkeypatch, created):
+    worker = _mpi_l3()
+    active, buffers, retains, queries = set(), iter(range(1, 9)), [], []
+
+    def control(_worker_id, command, payload):
+        if command == ControlName.ALLOC_SHARED_L2_DEVICE_BUFFER:
+            return struct.pack("<QQQQI", next(buffers), 1, 251, 4096, 7)
+        if command == ControlName.FREE_REMOTE_BUFFER:
+            return b""
+        _, _, token, operation = struct.unpack("<QQQB", payload)
+        if operation == 1:
+            retains.append(token)
+            if token == retains[0]:
+                if len(retains) == 1:
+                    if created:
+                        active.add(token)
+                    raise TimeoutError("creation reply lost")
+                if len(retains) == 2:
+                    raise _DeviceLeaseControlNotSent("late operation-not-admitted reply")
+                raise RuntimeError("old RETAIN cannot be repeated after a newer token")
+            active.add(token)
+        elif operation == 3:
+            queries.append(token)
+            if len(queries) == 1:
+                raise _DeviceLeaseControlNotSent("confirmation request not published")
+            if token not in active:
+                raise _DeviceLeaseNotCreated("confirmed absent")
+        else:
+            active.remove(token)
+        return b""
+
+    monkeypatch.setattr(worker, "_mpi_device_control", control)
+    memory = worker.device_memory(worker_id=0)
+    first, second = [memory.malloc(64, exportable=True) for _ in range(2)]
+    with pytest.raises(BufferExportError) as error:
+        worker.export_buffer(first)
+    with pytest.raises(_DeviceLeaseControlNotSent):
+        worker.release_export(error.value.exported)
+    with pytest.raises(RuntimeError, match="external"):
+        memory.free(first)
+    later = worker.export_buffer(second)
+    worker.release_export(later)
+    worker.release_export(error.value.exported)
+    memory.free(first)
+    memory.free(second)
+    assert not active and not worker._buffer_exports

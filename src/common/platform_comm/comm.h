@@ -429,6 +429,13 @@ int comm_prepare_ccu_run(
  */
 int comm_release_domain_windows(CommHandle h, uint64_t allocation_id, size_t rank_count, uint32_t domain_rank);
 
+#define COMM_FABRIC_HANDLE_BYTES 128U
+
+/** Copy the local Fabric handle of a live ordinary device domain. Returns 1
+ * for Fabric, 0 for another active backing, or a negative error. The caller
+ * serializes this query with allocation and release. */
+int comm_query_domain_fabric_handle(CommHandle h, uint64_t allocation_id, uint8_t *handle, size_t handle_bytes);
+
 /**
  * Participate in the collective domain-release readiness vote as not locally ready
  * without freeing any windows so peers defer together and retry safely.

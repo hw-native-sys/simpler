@@ -1952,3 +1952,33 @@ def test_real_mpi_cpu_world_and_launcher_cleanup(tmp_path, mode):
                     os.kill(int(line.split(None, 1)[0]), signal.SIGKILL)
                 except ProcessLookupError:
                     pass
+
+
+@pytest.mark.parametrize(
+    "changes, message",
+    [({"role": "subworker", "device_ids": [0]}, "cannot own devices"), ({"role": "unknown"}, "role")],
+)
+def test_direct_mpi_rejects_invalid_host_subworker_placements(changes, message):
+    deployment = _topology_dict()
+    deployment["executor_ranks"][0].update(changes)
+    with pytest.raises(ValueError, match=message):
+        expand_l4_mpi_topology(deployment)
+
+
+def test_controller_keeps_transport_available_when_exports_block_close():
+    context = runtime_mod.MpiDirectControllerContext.__new__(runtime_mod.MpiDirectControllerContext)
+    context._closed = False
+    context.topology = MpiDirectTopology.from_dict(_topology_dict())
+    context._cleanup_reporter = None
+    close = Mock(side_effect=[runtime_mod._ExternalExportsActive("exports must retire"), None])
+    context._workers = [Mock(close=close)]
+    context._hub = Mock(all_routes_shutdown=True)
+    context._progress = Mock()
+
+    with pytest.raises(RuntimeError, match="exports must retire"):
+        context.close()
+    context._hub.close.assert_not_called()
+    context._progress.stop.assert_not_called()
+    context.close()
+    context._hub.close.assert_called_once()
+    context._progress.stop.assert_called_once()

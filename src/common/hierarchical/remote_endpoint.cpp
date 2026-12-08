@@ -1466,7 +1466,7 @@ void RemoteL3Endpoint::finish_progress_command(uint64_t sequence) {
 }
 
 bool RemoteL3Endpoint::try_post_pending_task() {
-    if (control_active_) return false;
+    if (control_active_ || pending_lease_reply_) return false;
     if (pending_task_.sequence == 0) {
         pending_task_.sequence = command_lane_.begin_command();
         const remote_l3::FrameHeader header{
@@ -1481,6 +1481,11 @@ bool RemoteL3Endpoint::try_post_pending_task() {
     return true;
 }
 
+const char *RemoteL3Endpoint::task_publication_blocker() {
+    std::lock_guard<std::mutex> command_lk(command_mu_);
+    return pending_lease_reply_ ? kPendingLeaseTaskError : nullptr;
+}
+
 void RemoteL3Endpoint::submit_progress(Ring *ring, const WorkerDispatch &dispatch) {
     if (ring == nullptr) throw std::invalid_argument("RemoteL3Endpoint::submit_progress: null ring");
     TaskSlotState *slot = ring->slot_state(dispatch.task_slot);
@@ -1489,6 +1494,9 @@ void RemoteL3Endpoint::submit_progress(Ring *ring, const WorkerDispatch &dispatc
     auto payload = remote_l3::encode_task_payload(build_task_payload(*slot, dispatch.group_index, host_writebacks));
 
     std::lock_guard<std::mutex> command_lk(command_mu_);
+    if (pending_lease_reply_) {
+        throw TaskPublicationRefused(kPendingLeaseTaskError);
+    }
     if (transport_->supports_deferred_progress()) {
         if (pending_task_.occupied) throw std::runtime_error("RemoteL3Endpoint: task lane is occupied");
         pending_task_.occupied = true;
@@ -1634,7 +1642,7 @@ void RemoteL3Endpoint::request_progress_stop() noexcept {
         // shutdown_child() can still submit the lifecycle SHUTDOWN frame. An
         // in-flight task cannot be drained by normal shutdown and still needs
         // transport cancellation to terminalize its progress lane.
-        if (pending_task_.occupied || control_active_) transport_->shutdown();
+        if (pending_task_.occupied || control_active_ || pending_lease_reply_) transport_->shutdown();
     } catch (...) {}
 }
 
@@ -1675,27 +1683,58 @@ remote_l3::ControlReplyPayload RemoteL3Endpoint::run_control(
             progress_stop_reason_.empty() ? "RemoteL3Endpoint progress stopped" : progress_stop_reason_
         );
     }
+    const bool lease = !group_target && (control_name == remote_l3::ControlName::LEASE_L2_DEVICE_BUFFER ||
+                                         control_name == remote_l3::ControlName::RETIRE_L3_DEVICE_EXPORT);
+    const bool send_command = !pending_lease_reply_;
+    if (!send_command && (!lease || pending_lease_reply_->command_name != control_name ||
+                          pending_lease_reply_->command_bytes != command_bytes)) {
+        if (lease) throw DeviceLeaseControlNotSent("RemoteL3Endpoint: another device lease reply is outstanding");
+        throw std::runtime_error("RemoteL3Endpoint: reconcile the outstanding device lease reply first");
+    }
     uint64_t sequence = 0;
+    bool wait_again = false;
     try {
-        sequence = command_lane_.begin_command();
-        remote_l3::ControlPayload control;
-        control.control_name = control_name;
-        control.control_version = 1;
-        control.command_bytes = command_bytes;
-        remote_l3::FrameHeader header;
-        header.frame_type = remote_l3::FrameType::CONTROL;
-        header.session_id = session_id_;
-        header.worker_id = caps_.worker_id;
-        header.sequence = sequence;
-        if (group_target) header.flags |= remote_l3::FRAME_FLAG_GROUP_TARGET;
+        std::vector<uint8_t> request;
+        if (send_command) {
+            sequence = command_lane_.begin_command();
+            if (lease) pending_lease_reply_ = PendingLeaseReply{sequence, control_name, command_bytes};
+            remote_l3::ControlPayload control;
+            control.control_name = control_name;
+            control.control_version = 1;
+            control.command_bytes = command_bytes;
+            remote_l3::FrameHeader header;
+            header.frame_type = remote_l3::FrameType::CONTROL;
+            header.session_id = session_id_;
+            header.worker_id = caps_.worker_id;
+            header.sequence = sequence;
+            if (group_target) header.flags |= remote_l3::FRAME_FLAG_GROUP_TARGET;
+            request = remote_l3::encode_frame(header, remote_l3::encode_control(control));
+        } else {
+            sequence = pending_lease_reply_->sequence;
+        }
         if (transport_->supports_deferred_progress()) {
             control_active_ = true;
             command_lk.unlock();
         }
-        transport_->submit_frame(remote_l3::encode_frame(header, remote_l3::encode_control(control)));
-        auto reply_bytes = transport_->wait_for_reply(remote_l3::FrameType::CONTROL_REPLY, sequence, timeout_s);
+        if (send_command) {
+            if (lease) {
+                if (!transport_->try_submit_lease_frame(request)) {
+                    throw DeviceLeaseControlNotSent("RemoteL3Endpoint: no send capacity for device lease control");
+                }
+            } else {
+                transport_->submit_frame(request);
+            }
+        }
+        std::optional<std::vector<uint8_t>> reply_bytes =
+            lease ? transport_->wait_for_lease_reply(sequence, timeout_s) :
+                    transport_->wait_for_reply(remote_l3::FrameType::CONTROL_REPLY, sequence, timeout_s);
+        if (!reply_bytes) {
+            wait_again = true;
+            throw DeviceLeaseReplyPending("RemoteL3Endpoint: device lease reply is still pending");
+        }
         if (!command_lk.owns_lock()) command_lk.lock();
-        auto reply = remote_l3::decode_frame(reply_bytes);
+        pending_lease_reply_.reset();
+        auto reply = remote_l3::decode_frame(*reply_bytes);
         if (reply.header.session_id != session_id_ || reply.header.worker_id != caps_.worker_id) {
             throw std::runtime_error("RemoteL3Endpoint::control: reply session or worker mismatch");
         }
@@ -1705,7 +1744,23 @@ remote_l3::ControlReplyPayload RemoteL3Endpoint::run_control(
         sequence = 0;
         control_active_ = false;
         command_cv_.notify_all();
+        if (lease && decoded.error_code == remote_l3::DEVICE_LEASE_NOT_CREATED) {
+            throw DeviceLeaseNotCreated(decoded.error_message);
+        }
+        if (lease && decoded.error_code == remote_l3::DEVICE_LEASE_RETRY_SEND) {
+            throw DeviceLeaseControlNotSent(decoded.error_message);
+        }
+        if (lease && decoded.error_code == remote_l3::DEVICE_LEASE_RELEASE_READY) {
+            throw DeviceLeaseReleaseReady(decoded.error_message);
+        }
+        if (control_name == remote_l3::ControlName::RETIRE_L3_DEVICE_EXPORT) {
+            // This L3 reply is complete. A new L4 command lets L3 finish its outstanding L2 lease.
+            if (decoded.error_code == remote_l3::DEVICE_LEASE_RETRY) {
+                throw DeviceLeaseReplyPending(decoded.error_message);
+            }
+        }
         if (decoded.error_code != 0) {
+            if (lease) throw DeviceLeaseRejected(decoded.error_message);
             throw std::runtime_error(decoded.error_message);
         }
         return decoded;
@@ -1713,7 +1768,8 @@ remote_l3::ControlReplyPayload RemoteL3Endpoint::run_control(
         if (!command_lk.owns_lock()) command_lk.lock();
         control_active_ = false;
         command_cv_.notify_all();
-        if (sequence != 0 && command_lane_.in_flight()) {
+        if (!wait_again) pending_lease_reply_.reset();
+        if (!wait_again && sequence != 0 && command_lane_.in_flight()) {
             try {
                 command_lane_.finish_reply(sequence);
             } catch (...) {}

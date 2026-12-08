@@ -534,6 +534,7 @@ public:
     /// A2/A3 Host domains release registrations independently after the fence.
     void
     comm_release_domain_windows(uint64_t comm_handle, uint64_t allocation_id, size_t rank_count, uint32_t domain_rank);
+    std::vector<uint8_t> comm_query_domain_fabric_handle(uint64_t comm_handle, uint64_t allocation_id);
     /// Locally roll back a domain the coordinating owner has never published to device users.
     void
     comm_abort_domain_windows(uint64_t comm_handle, uint64_t allocation_id, size_t rank_count, uint32_t domain_rank);
@@ -753,6 +754,7 @@ private:
         size_t *, const CommWorkspaceConfig *
     );
     using CommReleaseDomainWindowsFn = int (*)(void *, uint64_t, size_t, uint32_t);
+    using CommQueryDomainFabricHandleFn = int (*)(void *, uint64_t, uint8_t *, size_t);
     using CommRegisterCcuCallableFn = int (*)(
         void *, uint32_t, uint64_t, const uint32_t *, size_t, uint32_t, const void *, size_t, const uint8_t *,
         const uint8_t *, uint64_t *
@@ -945,6 +947,7 @@ private:
     CommAllocDomainWindowsFn comm_alloc_domain_windows_fn_ = nullptr;
     CommAllocHostDomainWindowsFn comm_alloc_host_domain_windows_fn_ = nullptr;
     CommReleaseDomainWindowsFn comm_release_domain_windows_fn_ = nullptr;
+    CommQueryDomainFabricHandleFn comm_query_domain_fabric_handle_fn_ = nullptr;
     CommReleaseDomainWindowsFn comm_abort_domain_windows_fn_ = nullptr;
     CommReleaseDomainWindowsFn comm_defer_domain_release_vote_fn_ = nullptr;
     using CommRegisterDomainCcuFn = int (*)(

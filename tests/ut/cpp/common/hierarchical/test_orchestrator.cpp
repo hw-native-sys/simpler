@@ -1525,17 +1525,20 @@ TEST(SubmitFailure, ASlotWhoseSubmitThrewIsFullyReclaimedByCancellation) {
     args.add_tensor(t, TensorArgType::OUTPUT);
     CallableIdentity callable;
     callable.digest.fill(88);
-    EXPECT_THROW((void)orch.submit_next_level(callable, args, cfg, 0), std::bad_alloc);
+    auto completion = std::make_shared<TaskCompletion>();
+    EXPECT_THROW((void)orch.submit_next_level(callable, args, cfg, 0, {}, {}, completion), std::bad_alloc);
     ASSERT_TRUE(injected);
+    EXPECT_TRUE(completion->done());
+    EXPECT_THROW((void)completion->wait(0.0), std::bad_alloc);
 
     orch.set_test_hook({});
     orch.scope_end();
-    orch.fail_run_submission(run, std::make_exception_ptr(std::runtime_error("graph construction failed")));
+    orch.close_run_submission(run);
 
     EXPECT_EQ(allocator.slot_state(0)->state.load(std::memory_order_acquire), TaskState::CONSUMED)
         << "a slot charged a scope reference it never registered stalls the run fence";
     EXPECT_TRUE(orch.run_done(run));
-    EXPECT_THROW(orch.wait_run(run), std::runtime_error);
+    EXPECT_THROW(orch.wait_run(run), std::bad_alloc);
     orch.release_run(run);
     allocator.shutdown();
 }
@@ -1649,8 +1652,11 @@ TEST_F(OrchestratorFixture, SubmitRegistrationFailureReleasesTheUnownedHeapRingS
     output.strides[0] = 1;
     output.dtype = DataType::UINT8;
     args.add_tensor(output, TensorArgType::OUTPUT);
-    EXPECT_THROW((void)orch.submit_next_level(C(90), args, cfg, 0), std::bad_alloc);
+    auto completion = std::make_shared<TaskCompletion>();
+    EXPECT_THROW((void)orch.submit_next_level(C(90), args, cfg, 0, {}, {}, completion), std::bad_alloc);
     ASSERT_TRUE(injected);
+    EXPECT_TRUE(completion->done());
+    EXPECT_THROW((void)completion->wait(0.0), std::bad_alloc);
     ASSERT_NE(allocator.slot_state(0), nullptr);
     EXPECT_EQ(allocator.slot_state(0)->state.load(std::memory_order_acquire), TaskState::CONSUMED);
     EXPECT_EQ(allocator.active_count(), 0) << "a task slot absent from its run kept the HeapRing slab live";
@@ -1922,4 +1928,21 @@ TEST_F(OrchestratorFixture, AnAlreadyEndedSuccessorRetiresWhenItsSlowPredecessor
     }
     orch.release_run(run_id);
     orch.release_run(second);
+}
+
+TEST(DirectedSubReadyQueues, EnumeratesOnlyPendingTargetsAcrossRuns) {
+    DirectedSubReadyQueues queues;
+    EXPECT_TRUE(queues.pending_worker_ids().empty());
+    queues.push_single(1, 5, 10);
+    queues.push_single(1, 6, 11);
+    queues.push_single(2, 5, 12);
+    EXPECT_EQ(queues.pending_worker_ids(), (std::vector<int32_t>{1, 2}));
+    TaskSlot slot;
+    ASSERT_TRUE(queues.try_pop_single(1, 5, slot));
+    EXPECT_EQ(slot, 10);
+    queues.erase_run(5);
+    EXPECT_EQ(queues.pending_worker_ids(), (std::vector<int32_t>{1}));
+    ASSERT_TRUE(queues.try_pop_single(1, 6, slot));
+    EXPECT_EQ(slot, 11);
+    EXPECT_TRUE(queues.pending_worker_ids().empty());
 }

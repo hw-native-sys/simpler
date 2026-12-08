@@ -36,6 +36,7 @@
 #include <memory>
 #include <mutex>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <type_traits>
 #include <unordered_map>
@@ -545,11 +546,18 @@ struct WorkerEndpointCaps {
     std::string transport{"local-mailbox"};
 };
 
+// The endpoint refused this task before publication and remains usable.
+class TaskPublicationRefused : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
+
 class WorkerEndpoint {
 public:
     virtual ~WorkerEndpoint() = default;
 
     virtual const WorkerEndpointCaps &caps() const = 0;
+    virtual const char *task_publication_blocker() { return nullptr; }
 
     // Every endpoint is progress-driven by the Scheduler without a blocking
     // call per frame. submit_progress publishes one complete frame;
@@ -946,6 +954,7 @@ public:
     }
     void request_observation(RunId run_id) { endpoint_->request_observation(run_id); }
     void request_peer_cancel(RunId run_id) { endpoint_->request_peer_cancel(run_id); }
+    const char *task_publication_blocker() { return endpoint_->task_publication_blocker(); }
     const WorkerEndpointCaps &caps() const;
     int32_t worker_id() const;
 
@@ -1132,6 +1141,7 @@ private:
     void release_lane(size_t lane_index, uint64_t dispatch_id);
     void release_lane_unconditional(size_t lane_index);
     void finish_progress_dispatch(const WorkerEndpointProgress &progress);
+    void complete_unpublished_dispatch(const WorkerDispatch &dispatch, EndpointOutcome outcome, std::string reason);
     void fail_submission(const WorkerDispatch &dispatch, const std::string &reason);
     void fail_progress_driver(const std::string &reason) noexcept;
 };
@@ -1184,10 +1194,10 @@ public:
     void request_peer_cancel(RunId run_id);
 
     WorkerThread *get_worker_by_id(WorkerType type, int32_t worker_id) const;
-    std::vector<int32_t> next_level_worker_ids() const;
+    std::vector<int32_t> worker_ids(WorkerType type) const;
+    std::vector<int32_t> next_level_worker_ids() const { return worker_ids(WorkerType::NEXT_LEVEL); }
 
-    // SUB has no worker-selection API. Pick any idle SUB worker not already
-    // selected for the same group dispatch.
+    // Pick an idle SUB worker for an untargeted task or group member.
     WorkerThread *pick_idle_sub_excluding(const std::vector<WorkerThread *> &exclude) const;
 
     bool any_busy() const;

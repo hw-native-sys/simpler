@@ -291,6 +291,15 @@ inline void mailbox_store_u64(uint64_t addr, uint64_t v) {
 
 inline void bind_worker(nb::module_ &m) {
     nb::exception<ParentCancelCleanupFailed>(m, "_ParentCancelCleanupFailed", PyExc_RuntimeError);
+    nb::exception<DeviceLeaseControlNotSent>(m, "_DeviceLeaseControlNotSent", PyExc_RuntimeError);
+    nb::exception<DeviceLeaseNotCreated>(m, "_DeviceLeaseNotCreated", PyExc_RuntimeError);
+    nb::exception<DeviceLeaseReplyPending>(m, "_DeviceLeaseReplyPending", PyExc_RuntimeError);
+    nb::exception<DeviceLeaseRejected>(m, "_DeviceLeaseRejected", PyExc_RuntimeError);
+    nb::exception<DeviceLeaseReleaseReady>(m, "_DeviceLeaseReleaseReady", PyExc_RuntimeError);
+    m.attr("_REMOTE_DEVICE_LEASE_NOT_CREATED") = remote_l3::DEVICE_LEASE_NOT_CREATED;
+    m.attr("_REMOTE_DEVICE_LEASE_RETRY") = remote_l3::DEVICE_LEASE_RETRY;
+    m.attr("_REMOTE_DEVICE_LEASE_RETRY_SEND") = remote_l3::DEVICE_LEASE_RETRY_SEND;
+    m.attr("_REMOTE_DEVICE_LEASE_RELEASE_READY") = remote_l3::DEVICE_LEASE_RELEASE_READY;
     m.attr("_REMOTE_FRAME_HEADER_BYTES") = remote_l3::FRAME_HEADER_BYTES;
     m.attr("_REMOTE_MAX_FRAME_PAYLOAD_BYTES") = remote_l3::MAX_FRAME_PAYLOAD_BYTES;
     nb::enum_<MpiDirectTag>(m, "_MpiDirectTag")
@@ -414,6 +423,14 @@ inline void bind_worker(nb::module_ &m) {
         .value("FAILED", TaskState::FAILED)
         .value("CONSUMED", TaskState::CONSUMED);
 
+    nb::class_<TaskCompletion>(m, "TaskCompletion")
+        .def(nb::init<>())
+        .def_prop_ro("done", &TaskCompletion::done)
+        .def(
+            "wait", &TaskCompletion::wait, nb::arg("timeout") = nb::none(), nb::call_guard<nb::gil_scoped_release>(),
+            "Return true on success, false on timeout, or raise the task error."
+        );
+
     // --- Orchestrator (DAG builder, exposed via Worker.get_orchestrator()) ---
     // Bound as `_Orchestrator` because the Python user-facing `Orchestrator`
     // wrapper (simpler.orchestrator.Orchestrator) holds a borrowed reference
@@ -423,15 +440,16 @@ inline void bind_worker(nb::module_ &m) {
             "submit_next_level",
             [](Orchestrator &self, nb::bytes digest, const std::string &kind, const std::string &target_namespace,
                const TaskArgs &args, const CallConfig &config, int32_t worker_id,
-               const std::vector<int32_t> &eligible_worker_ids, nb::object remote_sidecar) -> TaskHandle {
+               const std::vector<int32_t> &eligible_worker_ids, nb::object remote_sidecar,
+               std::shared_ptr<TaskCompletion> completion) -> TaskHandle {
                 return self.submit_next_level(
                     make_callable_identity(digest, kind, target_namespace), args, config, worker_id,
-                    eligible_worker_ids, parse_remote_task_args_sidecar(remote_sidecar)
+                    eligible_worker_ids, parse_remote_task_args_sidecar(remote_sidecar), std::move(completion)
                 );
             },
             nb::arg("digest"), nb::arg("kind"), nb::arg("target_namespace"), nb::arg("args"), nb::arg("config"),
             nb::arg("worker"), nb::arg("eligible_worker_ids") = std::vector<int32_t>{},
-            nb::arg("remote_sidecar") = nb::none(),
+            nb::arg("remote_sidecar") = nb::none(), nb::arg("completion").none() = nb::none(),
             "Submit a NEXT_LEVEL task by registered callable digest. "
             "worker= selects the exact stable NEXT_LEVEL worker id."
         )
@@ -454,10 +472,13 @@ inline void bind_worker(nb::module_ &m) {
         .def(
             "submit_sub",
             [](Orchestrator &self, nb::bytes digest, const std::string &kind, const std::string &target_namespace,
-               const TaskArgs &args) {
-                self.submit_sub(make_callable_identity(digest, kind, target_namespace), args);
+               const TaskArgs &args, std::optional<int32_t> worker, std::shared_ptr<TaskCompletion> completion) {
+                self.submit_sub(
+                    make_callable_identity(digest, kind, target_namespace), args, worker, std::move(completion)
+                );
             },
             nb::arg("digest"), nb::arg("kind"), nb::arg("target_namespace"), nb::arg("args"),
+            nb::arg("worker") = nb::none(), nb::arg("completion").none() = nb::none(),
             "Submit a SUB task by registered callable digest. Tags drive dependency inference."
         )
         .def(

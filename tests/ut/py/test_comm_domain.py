@@ -234,6 +234,23 @@ def _retained(worker, members):
     return saved[0]
 
 
+def test_local_and_global_domains_share_one_reference_sequence():
+    with _domain_worker(3) as (worker, members):
+        node = worker._local_domain_node_id()
+
+        def allocate(orch, _args, _cfg):
+            global_domain = worker._allocate_global_domain(
+                **_request(tuple((node, member) for member in members), name="global")
+            )
+            local_domain = orch.allocate_domain(**_request(members, name="local"))
+            global_domain._config = local_domain._config  # Mark the directly built domain ready for lookup.
+            assert global_domain.ref != local_domain.ref
+            assert orch.get_domain(global_domain.ref) is global_domain
+            assert orch.get_domain(local_domain.ref) is local_domain
+
+        worker.run(allocate)
+
+
 def test_explicit_empty_workspace_selection_round_trips_to_chip(domain_worker):
     worker, members = domain_worker
     saved = []
@@ -1121,6 +1138,7 @@ def test_confirmed_global_free_retires_interrupted_publication(domain_worker, mo
 @pytest.mark.parametrize("conflict", [False, True])
 def test_concurrent_creation_is_serialized(domain_worker, conflict):
     worker, members = domain_worker
+    next_id = worker._next_alloc_id
     entered, resume, second_entered = threading.Event(), threading.Event(), threading.Event()
     saved = []
 
@@ -1136,7 +1154,7 @@ def test_concurrent_creation_is_serialized(domain_worker, conflict):
 
     with _race(lambda: worker.run(first), lambda: worker.run(second), entered, resume):
         assert not second_entered.wait(0.05)
-    assert worker._next_alloc_id == 1
+    assert worker._next_alloc_id == next_id + 1
     assert len(saved) == (1 if conflict else 2)
     assert all(domain is saved[0] for domain in saved)
 

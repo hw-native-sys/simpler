@@ -256,7 +256,7 @@ void MpiDirectTransportHub::check_health(double timeout_s) {
 }
 
 std::optional<std::vector<uint8_t>> MpiDirectTransportHub::receive(
-    int32_t worker_id, remote_l3::FrameType frame_type, uint64_t sequence, double timeout_s
+    int32_t worker_id, remote_l3::FrameType frame_type, uint64_t sequence, double timeout_s, bool expire_on_timeout
 ) {
     auto deadline = deadline_from_now(timeout_s);
     std::unique_lock<std::mutex> lk(mu_);
@@ -268,6 +268,7 @@ std::optional<std::vector<uint8_t>> MpiDirectTransportHub::receive(
     if (timeout_s > 0.0 && !cv_.wait_until(lk, deadline, [&] {
             return !queue.empty() || !route.terminal_error.empty() || !terminal_error_.empty() || closed_;
         })) {
+        if (!expire_on_timeout) return std::nullopt;
         raise_locked("timed out waiting for inbound frame");
     }
     throw_if_route_terminal_locked(route);
@@ -367,6 +368,14 @@ void MpiDirectTransport::submit_frame(const std::vector<uint8_t> &frame) {
     hub_->enqueue(worker_id_, outbound_tag(decoded.header.frame_type), frame, runtime_timeout_s_);
 }
 
+bool MpiDirectTransport::try_submit_lease_frame(const std::vector<uint8_t> &frame) {
+    if (closed_.load(std::memory_order_acquire)) throw std::runtime_error("MpiDirectTransport: closed");
+    if (progress_active_.load(std::memory_order_acquire)) {
+        throw std::logic_error("MpiDirectTransport: progress command is active");
+    }
+    return hub_->enqueue(worker_id_, MpiDirectTag::COMMAND_REQUEST, frame, 0.0);
+}
+
 std::vector<uint8_t>
 MpiDirectTransport::wait_for_reply(remote_l3::FrameType frame_type, uint64_t sequence, double timeout_s) {
     if (closed_.load(std::memory_order_acquire)) throw std::runtime_error("MpiDirectTransport: closed");
@@ -374,6 +383,20 @@ MpiDirectTransport::wait_for_reply(remote_l3::FrameType frame_type, uint64_t seq
         throw std::logic_error("MpiDirectTransport: progress command is active");
     }
     return *hub_->receive(worker_id_, frame_type, sequence, timeout_s < 0.0 ? runtime_timeout_s_ : timeout_s);
+}
+
+std::optional<std::vector<uint8_t>> MpiDirectTransport::wait_for_lease_reply(uint64_t sequence, double timeout_s) {
+    if (closed_.load(std::memory_order_acquire)) throw std::runtime_error("MpiDirectTransport: closed");
+    if (progress_active_.load(std::memory_order_acquire)) {
+        throw std::logic_error("MpiDirectTransport: progress command is active");
+    }
+    // A nested cleanup can wait for the original RETAIN and then RELEASE.
+    // Four waits still leave a third of the command budget to report to L4.
+    const double lease_timeout_s = runtime_timeout_s_ / 6.0;
+    return hub_->receive(
+        worker_id_, remote_l3::FrameType::CONTROL_REPLY, sequence,
+        timeout_s < 0.0 ? lease_timeout_s : std::min(timeout_s, lease_timeout_s), false
+    );
 }
 
 void MpiDirectTransport::request_task_cancel(const remote_l3::FrameHeader &header) {

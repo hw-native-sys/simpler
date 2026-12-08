@@ -34,11 +34,7 @@ def expand_l4_mpi_topology(data: dict[str, Any]) -> tuple[dict[str, Any], dict[i
     """Expand compact L4 placements and return the original-to-expanded rank map."""
     sources = data.get("executor_ranks", ())
     original = {0: 0, **{int(spec["rank"]): int(spec["rank"]) for spec in sources}}
-    if (
-        int(data.get("controller_level", 4)) != 4
-        or any(int(spec.get("level", 3)) != 3 for spec in sources)
-        or not any(spec.get("device_ids") for spec in sources)
-    ):
+    if int(data.get("controller_level", 4)) != 4 or any(int(spec.get("level", 3)) != 3 for spec in sources):
         return data, original
     # Reuse the compact topology's validation and its allocation of logical device ranks.
     # Physical device ids can repeat in one compact L3 when their IPs differ, so allocate
@@ -51,7 +47,7 @@ def expand_l4_mpi_topology(data: dict[str, Any]) -> tuple[dict[str, Any], dict[i
     compact = MpiDirectTopology.from_dict({**data, "executor_ranks": compact_specs}, require_grouped_hosts=False)
     by_host: dict[str, list[tuple[dict[str, Any], int]]] = {compact.controller_host: []}
     for spec, source in zip(compact.executors, sources):
-        if spec.num_sub_workers:
+        if spec.num_sub_workers and any(source.get("device_ids") for source in sources):
             raise ValueError("automatic Direct MPI L2 expansion requires L3 nodes without Python subworkers")
         parent = spec.to_dict()
         parent["device_ids"] = []
@@ -106,6 +102,7 @@ def build_l4_mpi_topology(deployment: Mapping[str, Any]) -> dict[str, Any]:
         "global_device_ranks",
         "enable_sdma",
         "collect_across_runs",
+        "role",
     }
     for worker_id, child in enumerate(children):
         if not isinstance(child, Mapping) or child.keys() - child_fields:
@@ -113,10 +110,15 @@ def build_l4_mpi_topology(deployment: Mapping[str, Any]) -> dict[str, Any]:
         host = str(ipaddress.IPv4Address(child.get("host", root)))
         if _is_loopback_host(host):
             host = root
-        devices = child.get("device_ids")
-        if not isinstance(devices, Sequence) or isinstance(devices, (str, bytes)) or not devices:
+        role = child.get("role", "worker")
+        devices = child.get("device_ids", ())
+        if (
+            not isinstance(devices, Sequence)
+            or isinstance(devices, (str, bytes))
+            or (not devices and role != "subworker")
+        ):
             raise ValueError(f"L3 worker_id {worker_id} requires non-empty device_ids")
-        platform = child.get("platform", "a2a3")
+        platform = child.get("platform", "a2a3sim" if role == "subworker" else "a2a3")
         runtime = child.get("runtime", "tensormap_and_ringbuffer")
         if platform not in ("a2a3", "a2a3sim") or runtime != "tensormap_and_ringbuffer":
             raise ValueError("automatic L4 launch requires an A2/A3 tensor-map L3")
@@ -216,6 +218,7 @@ class MpiDirectExecutorSpec:
     level: int = 3
     parent_rank: int = 0
     collect_across_runs: bool = False
+    role: str = "worker"
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> MpiDirectExecutorSpec:
@@ -236,6 +239,7 @@ class MpiDirectExecutorSpec:
             runtime=str(data.get("runtime", "tensormap_and_ringbuffer")),
             device_ids=tuple(int(item) for item in data.get("device_ids", ())),
             num_sub_workers=int(data.get("num_sub_workers", 0)),
+            role=data.get("role", "worker"),
             comm_profile=str(data.get("comm_profile", "sim")),
             global_device_ranks=tuple(int(item) for item in data.get("global_device_ranks", ())),
         )
@@ -255,6 +259,8 @@ class MpiDirectExecutorSpec:
             raise ValueError("executor host, platform, runtime, and comm_profile must be non-empty")
         if spec.num_sub_workers < 0:
             raise ValueError("executor num_sub_workers must be non-negative")
+        if spec.role not in ("worker", "subworker"):
+            raise ValueError("executor role must be worker or subworker")
         if len(set(spec.device_ids)) != len(spec.device_ids) or any(device < 0 for device in spec.device_ids):
             raise ValueError("executor device_ids must be unique and non-negative")
         if spec.global_device_ranks and len(spec.global_device_ranks) != len(spec.device_ids):
@@ -389,6 +395,7 @@ class MpiDirectTopology:
         if [spec.rank for spec in self.executors] != list(range(1, self.world_size)):
             raise ValueError("executor ranks must be dense and ordered from 1 to world_size-1")
         self._validate_worker_tree()
+        self._validate_subworkers()
         all_global_ranks = [rank for spec in self.executors for rank in spec.global_device_ranks]
         if len(set(all_global_ranks)) != len(all_global_ranks):
             raise ValueError("global_device_ranks must be unique across all executors")
@@ -420,6 +427,15 @@ class MpiDirectTopology:
             placements = [(spec.host, device) for spec in self.executors for device in spec.device_ids]
             if len(set(placements)) != len(placements):
                 raise ValueError("a device has multiple L2 owners")
+
+    def _validate_subworkers(self) -> None:
+        for spec in self.executors:
+            if spec.role != "subworker":
+                continue
+            if self.controller_level != 4 or spec.parent_rank != self.controller_rank or spec.level != 3:
+                raise ValueError("a Host subworker must be a direct child of a Direct MPI L4 controller")
+            if spec.device_ids or spec.num_sub_workers or self.children_of(spec.rank):
+                raise ValueError("a Host subworker cannot own devices or child workers")
 
     def runtime_manifest(self, session_id: int) -> dict[str, Any]:
         if int(session_id) == 0:

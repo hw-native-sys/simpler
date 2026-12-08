@@ -36,6 +36,17 @@ from functools import partial
 from multiprocessing import shared_memory
 from typing import Any, Callable
 
+from _task_interface import (
+    _REMOTE_DEVICE_LEASE_NOT_CREATED,
+    _REMOTE_DEVICE_LEASE_RELEASE_READY,
+    _REMOTE_DEVICE_LEASE_RETRY,
+    _REMOTE_DEVICE_LEASE_RETRY_SEND,
+    _DeviceLeaseControlNotSent,
+    _DeviceLeaseNotCreated,
+    _DeviceLeaseReleaseReady,
+    _DeviceLeaseReplyPending,
+)
+
 from ._parent_cancel import ParentTaskCancelled, SessionCancellation
 from .buffer import (
     AccessMode,
@@ -49,6 +60,7 @@ from .buffer import (
     remote_backing_identity,
     wrap_fork_inherited,
 )
+from .buffer_export import _MPI_DEVICE_LEASE, _MPI_SHARED_ALLOCATION_REPLY, _REMOTE_EXPORT_RETIRE, _ControlOp
 from .callable_identity import (
     CallableHandle,
     build_chip_callable_descriptor,
@@ -793,6 +805,10 @@ def _resolve_session_backing(
     return entry.wire_buffer(), int(desc.offset - entry.offset)
 
 
+def _call_host_subworker(function, _orch, args, _config):
+    function(args)
+
+
 def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
     conn: socket.socket,
     manifest: dict[str, Any],
@@ -906,12 +922,16 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                 return
             if header.frame_type == FrameType.CONTROL:
                 try:
-                    control = decode_control(frame.payload)
+                    try:
+                        control = decode_control(frame.payload)
+                    except BaseException as error:
+                        raise _DeviceLeaseControlNotSent("control was not decoded before invocation") from error
                     if task_admission_closed and control.control_name not in (
                         ControlName.UNMAP_DOMAIN,
                         ControlName.RELEASE_DOMAIN,
+                        ControlName.LEASE_L2_DEVICE_BUFFER,
                     ):
-                        raise RuntimeError("remote L2 accepts only global domain cleanup after a task failure")
+                        raise RuntimeError("remote L2 accepts only lease retirement and domain cleanup after failure")
                     if control.control_name == ControlName.PREPARE_REGISTER_CALLABLE:
                         digest, kind, registry, target = _prepare_register_callable(control.command_bytes, manifest)
                         if registry == RemoteRegistryTarget.REMOTE_TASK_DISPATCHER:
@@ -1025,24 +1045,80 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                         _control_reply(
                             conn, manifest, header.sequence, control.control_name, control.control_version, 0, ""
                         )
-                    elif control.control_name == ControlName.ALLOC_L2_DEVICE_BUFFER:
+                    elif control.control_name in (
+                        ControlName.ALLOC_L2_DEVICE_BUFFER,
+                        ControlName.ALLOC_SHARED_L2_DEVICE_BUFFER,
+                    ):
                         if inner_worker.level != 2:
                             raise ValueError("device allocation requires an L2 endpoint")
                         (nbytes,) = struct.unpack("<Q", control.command_bytes)
-                        buf = inner_worker._malloc_device_buffer(0, nbytes, exportable=False)
+                        exportable = control.control_name == ControlName.ALLOC_SHARED_L2_DEVICE_BUFFER
+                        buf = inner_worker._malloc_device_buffer(0, nbytes, exportable=exportable)
                         buffer_id = next_buffer_id
                         next_buffer_id += 1
                         generation = 1
                         buffers[_buffer_key(buffer_id, generation)] = _RemoteBufferEntry(
                             buf, nbytes, generation, RemoteAddressSpace.REMOTE_DEVICE, owner=inner_worker
                         )
+                        if exportable:
+                            allocation = inner_worker._vmm_buffers[buf.identity]
+                            result = _MPI_SHARED_ALLOCATION_REPLY.pack(
+                                buffer_id,
+                                generation,
+                                allocation.shareable_handle,
+                                allocation.mapping_bytes,
+                                allocation.device_id,
+                            )
+                        else:
+                            result = struct.pack("<QQ", buffer_id, generation)
                         _control_result_reply(
                             conn,
                             manifest,
                             header.sequence,
                             control.control_name,
                             control.control_version,
-                            struct.pack("<QQ", buffer_id, generation),
+                            result,
+                        )
+                    elif control.control_name == ControlName.LEASE_L2_DEVICE_BUFFER:
+                        try:
+                            if inner_worker.level != 2:
+                                raise ValueError("a device export lease requires an L2 endpoint")
+                            buffer_id, generation, token, operation = _MPI_DEVICE_LEASE.unpack(control.command_bytes)
+                            if operation not in (_ControlOp.RETAIN, _ControlOp.RELEASE, _ControlOp.CONFIRM_RETAIN):
+                                raise ValueError("unsupported device export lease operation")
+                            entry = buffers.get(_buffer_key(buffer_id, generation))
+                            if (
+                                entry is None
+                                or entry.released
+                                or entry.borrowed_domain is not None
+                                or not isinstance(entry.data, Buffer)
+                                or entry.data.address_space != AddressSpace.DEVICE
+                            ):
+                                raise ValueError("device export lease requires a live L2 device allocation")
+                            change_lease = inner_worker._change_direct_mpi_l2_export
+                            data = entry.data
+                            retaining = operation != _ControlOp.RELEASE
+                            confirming = operation == _ControlOp.CONFIRM_RETAIN
+                        except BaseException as error:
+                            raise _DeviceLeaseControlNotSent("L2 did not invoke the device lease operation") from error
+                        change_lease(data, token, retain=retaining, draining=task_admission_closed or confirming)
+                        _control_reply(
+                            conn, manifest, header.sequence, control.control_name, control.control_version, 0, ""
+                        )
+                    elif control.control_name == ControlName.RETIRE_L3_DEVICE_EXPORT:
+                        try:
+                            if inner_worker.level != 3:
+                                raise ValueError("forwarded device export retirement requires a Direct MPI L3 endpoint")
+                            token, operation = _REMOTE_EXPORT_RETIRE.unpack_from(control.command_bytes)
+                            if operation not in (0, 1):
+                                raise ValueError("forwarded retirement operation must be RETIRE (0) or ACK (1)")
+                            descriptor = control.command_bytes[_REMOTE_EXPORT_RETIRE.size :]
+                            retire = inner_worker._retire_forwarded_device_export
+                        except BaseException as error:
+                            raise _DeviceLeaseControlNotSent("L3 did not invoke forwarded export retirement") from error
+                        retire(token, descriptor, acknowledge=bool(operation))
+                        _control_reply(
+                            conn, manifest, header.sequence, control.control_name, control.control_version, 0, ""
                         )
                     elif control.control_name == ControlName.ALLOC_REMOTE_BUFFER:
                         if len(control.command_bytes) != 8:
@@ -1108,6 +1184,8 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                         if entry is not None:
                             if entry.borrowed_domain is not None:
                                 raise ValueError("FREE_REMOTE_BUFFER cannot free a borrowed communication domain slice")
+                            if entry.owner is not None and isinstance(entry.data, Buffer):
+                                entry.owner.check_exports_retired(entry.data)
                             entry.released = True
                             entry.close(unlink=True)
                             buffers.pop(key)
@@ -1477,13 +1555,28 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                     except BaseException:  # noqa: BLE001
                         control_name = ControlName.PREPARE_CALLABLE
                         control_version = 1
+                    error_code = 1
+                    if isinstance(exc, _DeviceLeaseNotCreated):
+                        error_code = _REMOTE_DEVICE_LEASE_NOT_CREATED
+                    elif control_name == ControlName.LEASE_L2_DEVICE_BUFFER and isinstance(
+                        exc, _DeviceLeaseReleaseReady
+                    ):
+                        error_code = _REMOTE_DEVICE_LEASE_RELEASE_READY
+                    elif control_name in (
+                        ControlName.LEASE_L2_DEVICE_BUFFER,
+                        ControlName.RETIRE_L3_DEVICE_EXPORT,
+                    ) and isinstance(exc, _DeviceLeaseControlNotSent):
+                        error_code = _REMOTE_DEVICE_LEASE_RETRY_SEND
+                    elif control_name == ControlName.RETIRE_L3_DEVICE_EXPORT:
+                        if isinstance(exc, _DeviceLeaseReplyPending):
+                            error_code = _REMOTE_DEVICE_LEASE_RETRY
                     _control_reply(
                         conn,
                         manifest,
                         header.sequence,
                         control_name,
                         control_version,
-                        1,
+                        error_code,
                         _format_remote_error(f"remote worker_id={worker_id} control sequence={header.sequence}", exc),
                     )
                 continue
@@ -1506,6 +1599,8 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                 )
                 if orch_fn is None:
                     raise KeyError(f"remote TASK dispatcher has no callable hashid {task.callable_digest.hex()}")
+                if manifest.get("role") == "subworker":
+                    orch_fn = partial(_call_host_subworker, orch_fn)
                 host_writebacks: list[Buffer] = []
                 task_args, inline_backings = _materialize_task_args(
                     task.args,
@@ -1542,9 +1637,9 @@ def _run_command_loop(  # noqa: PLR0912, PLR0913, PLR0915
                     )
                 except BaseException:
                     if terminate_endpoint:
-                        if inner_worker._global_node_domains:  # noqa: SLF001
+                        if inner_worker._global_node_domains or inner_worker._buffer_exports:  # noqa: SLF001
                             # Leave the command loop available for coordinated
-                            # unmap and release while refusing further tasks.
+                            # domain and lease retirement while refusing further tasks.
                             task_admission_closed = True
                             terminate_endpoint = False
                         else:

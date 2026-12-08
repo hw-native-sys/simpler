@@ -417,6 +417,13 @@ void Scheduler::on_task_complete(const WorkerCompletion &completion) {
         producers = s.fanin_producers;
         if (failed) s.failure_message.swap(failure_message);
         s.state.store(failed ? TaskState::FAILED : TaskState::COMPLETED, std::memory_order_release);
+        if (s.completion) {
+            if (failed) {
+                s.completion->fail(s.failure_message);
+            } else {
+                s.completion->succeed();
+            }
+        }
     }
     for (TaskSlot consumer : consumers) {
         if (failed) {
@@ -523,6 +530,7 @@ void Scheduler::dispatch_ready(bool scan_preparable) {
         );
     } while (group_arrived_between_phases);
     dispatch_sub_ready(run_snapshot);
+    dispatch_targeted_sub_ready(run_snapshot);
 
     // Publish the active run before staging successors: native endpoint FIFOs
     // order dispatch ids, and an inactive successor cannot lead its predecessor.
@@ -673,6 +681,27 @@ void Scheduler::dispatch_sub_ready(const std::optional<RunId> &run_snapshot) {
                 member_state = GroupMemberState::RUNNING;
             }
             dispatch_claimed(workers[static_cast<size_t>(i)], WorkerDispatch{slot, i}, /*prepared=*/false);
+        }
+    }
+}
+
+void Scheduler::dispatch_targeted_sub_ready(const std::optional<RunId> &run_snapshot) {
+    auto *queues = cfg_.targeted_sub_queues;
+    if (queues == nullptr) return;
+
+    for (int32_t worker_id : queues->pending_worker_ids()) {
+        WorkerThread *worker = cfg_.manager->get_worker_by_id(WorkerType::SUB, worker_id);
+        TaskSlot slot;
+        while (worker->idle() && queues->try_pop_single(worker_id, run_snapshot, slot)) {
+            TaskSlotState &s = *cfg_.ring->slot_state(slot);
+            if (s.state.load(std::memory_order_acquire) != TaskState::READY) continue;
+            if (run_snapshot && s.run_id != *run_snapshot) {
+                cfg_.enqueue_ready_cb(slot);
+                break;
+            }
+            if (cfg_.before_claim_cb) cfg_.before_claim_cb(slot);
+            if (!claim_for_dispatch(s)) continue;
+            dispatch_claimed(worker, WorkerDispatch{slot, 0}, /*prepared=*/false);
         }
     }
 }

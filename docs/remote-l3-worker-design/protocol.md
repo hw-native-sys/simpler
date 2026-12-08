@@ -32,8 +32,9 @@ Rules:
 
 - `magic` and `version` are validated before reading payload fields.
 - `session_id` protects against stale frames from prior sessions.
-- `worker_id` must match the logical NEXT_LEVEL worker selected by the
-  parent scheduler.
+- `worker_id` must match the logical endpoint selected by the parent scheduler.
+  Direct MPI uses the same endpoint protocol for dedicated ranks declared with
+  `role: "subworker"` in the topology. A task targets that rank's own command lane.
 - For parent-to-runner command requests, `sequence` is monotonic per endpoint
   on the ordered command lane. This includes `TASK`, state-changing `CONTROL`,
   and `SHUTDOWN`.
@@ -562,6 +563,37 @@ cannot be confirmed, that worker/hashid pair enters a cleanup-uncertain state
 and is unusable for the current session.
 
 ### Remote Buffer Export and Import Controls
+
+Direct MPI shares an L2 device allocation with another process on its host:
+
+- `ALLOC_SHARED_L2_DEVICE_BUFFER` takes a `uint64` size and returns four `uint64`
+  fields (buffer id, generation, VMM shareable handle, extent) plus a `uint32` device id.
+- `LEASE_L2_DEVICE_BUFFER` takes `uint64` buffer id, generation and token, then a
+  byte: RETAIN=1, RELEASE=2, CONFIRM_RETAIN=3. L2 validates allocation identity first.
+  A live-session timeout preserves the original sequenced reply and command lane;
+  retrying identical bytes retrieves it without resending. Free refuses live exports.
+  Consumers must drain accesses and close mappings before release.
+  Refusal before invocation means not admitted, not that an earlier retain was absent.
+  Reconcile the original request before confirmation, which never creates a borrow.
+  Absence returns `DEVICE_LEASE_NOT_CREATED`; a present lease must match the descriptor.
+  Encoding or publication can fail before admitting either request or confirmation.
+  Explicit RELEASE can remove a matching unconfirmed borrow while task admission is
+  closed, without adding a borrow. Once RELEASE starts, retries retain that phase.
+  Only `DEVICE_LEASE_RELEASE_READY` (5) permits switching an unconfirmed lease from
+  confirmation to release; a generic error does not. A decoded negative reply consumes
+  the lane as `DeviceLeaseRejected`; timeout or interruption leaves the result unknown.
+
+`RETIRE_L3_DEVICE_EXPORT` carries a `uint64` token, `uint8` operation (RETIRE=0,
+ACK=1), then the exact buffer descriptor. L3 relays retirement to L2 without a run;
+allocation teardown stays with L3. L4 retains worker/token/descriptor and phase
+through pending replies; `close()` keeps the route available for matching retry.
+A confirmed rejection consumes the command. Only one call per identity is in flight;
+matched cleanup needing bookkeeping returns retry, and job failure reports unknown.
+Successful RETIRE persists ACK with that identity before sending it. Normal L3 releases
+must complete this handshake too. ACK discards only matching history with no active
+lease. Lost ACK replies retry ACK alone. Repeated ACK can confirm history is absent,
+not that a stranger token was retired. API return ends replay eligibility and keeps
+acknowledged history bounded; unknown results retain their records.
 
 Remote buffer export/import uses owner-stable identity plus importer-local
 mapping ids. Public Python handles remain opaque; raw transport keys, HCOMM

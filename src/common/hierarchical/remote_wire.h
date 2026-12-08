@@ -96,7 +96,16 @@ enum class ControlName : uint32_t {
     FLUSH_DIAGNOSTICS = 33,
     ALLOC_L2_DEVICE_BUFFER = 34,
     COMMITTED_DEVICE_MEMORY = 35,
+    ALLOC_SHARED_L2_DEVICE_BUFFER = 36,
+    LEASE_L2_DEVICE_BUFFER = 37,
+    RETIRE_L3_DEVICE_EXPORT = 38,
 };
+
+// A RETAIN was refused before the L2 created an export for this token.
+constexpr int32_t DEVICE_LEASE_NOT_CREATED = 2;
+constexpr int32_t DEVICE_LEASE_RETRY = 3;
+constexpr int32_t DEVICE_LEASE_RETRY_SEND = 4;
+constexpr int32_t DEVICE_LEASE_RELEASE_READY = 5;
 
 enum class ReadyState : uint32_t {
     NOT_READY = 0,

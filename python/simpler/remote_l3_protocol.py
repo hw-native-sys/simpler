@@ -101,6 +101,9 @@ class ControlName(enum.IntEnum):
     FLUSH_DIAGNOSTICS = 33
     ALLOC_L2_DEVICE_BUFFER = 34
     COMMITTED_DEVICE_MEMORY = 35
+    ALLOC_SHARED_L2_DEVICE_BUFFER = 36
+    LEASE_L2_DEVICE_BUFFER = 37
+    RETIRE_L3_DEVICE_EXPORT = 38
 
 
 class RemoteRegistryTarget(enum.IntEnum):

@@ -534,9 +534,11 @@ def run_supervisor(
                         startup_port=gate_port,
                         first_rank=first_rank,
                     )
-                    proc = subprocess.Popen(
-                        command, start_new_session=True, env={**os.environ, MPI_DIRECT_STARTUP_TOKEN_ENV: gate_token}
-                    )
+                    # Hydra's -genvlist lookup in MPICH 5.0.2 skips the last inherited entry.
+                    launcher_env = {MPI_DIRECT_STARTUP_TOKEN_ENV: gate_token}
+                    launcher_env.update(os.environ)
+                    launcher_env[MPI_DIRECT_STARTUP_TOKEN_ENV] = gate_token
+                    proc = subprocess.Popen(command, start_new_session=True, env=launcher_env)
                     external = (
                         (control, {"job_id": job_id, "token": gate_token, "cleanup_port": receiver.port})
                         if control is not None

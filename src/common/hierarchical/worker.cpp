@@ -270,14 +270,17 @@ void Worker::init() {
     );
     ready_next_level_queues_.reset(manager_.next_level_worker_ids());
     orchestrator_.init(
-        &tensormap_, &allocator_, &scope_, &ready_sub_queue_, &ready_next_level_queues_, &manager_, [this] {
+        &tensormap_, &allocator_, &scope_, &ready_sub_queue_, &ready_next_level_queues_, &manager_,
+        [this] {
             scheduler_.notify_ready();
-        }
+        },
+        &targeted_sub_queues_
     );
 
     Scheduler::Config cfg;
     cfg.ring = &allocator_;
     cfg.ready_sub_queue = &ready_sub_queue_;
+    cfg.targeted_sub_queues = &targeted_sub_queues_;
     cfg.ready_next_level_queues = &ready_next_level_queues_;
     cfg.manager = &manager_;
     cfg.transport_progress = transport_progress_;

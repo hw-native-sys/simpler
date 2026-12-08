@@ -85,8 +85,8 @@ def test_task_completed_runs_after_drain_before_completion(monkeypatch, failure)
     ]
 
 
-@pytest.mark.parametrize("fatal", [False, True])
-def test_l2_task_rejection_or_terminal_failure(monkeypatch, fatal):
+@pytest.mark.parametrize("fatal, protected", [(False, False), (True, False), (True, True)])
+def test_l2_task_rejection_or_terminal_failure(monkeypatch, fatal, protected):
     digest = bytes.fromhex("ab" * 32)
     frames = iter(
         (
@@ -97,7 +97,7 @@ def test_l2_task_rejection_or_terminal_failure(monkeypatch, fatal):
     )
     received = []
     replies = []
-    worker = Mock(level=2, _global_node_domains={})
+    worker = Mock(level=2, _global_node_domains={}, _buffer_exports={1: object()} if protected else {})
     if fatal:
         worker.run.side_effect = RuntimeError("device execution failed")
 
@@ -126,7 +126,7 @@ def test_l2_task_rejection_or_terminal_failure(monkeypatch, fatal):
             conn, {"session_id": 1, "worker_id": 3}, worker, {(CallableKind.CHIP_CALLABLE, digest): Mock()}
         )
 
-    if fatal:
+    if fatal and not protected:
         with pytest.raises(RuntimeError, match="device execution failed"):
             run()
         worker._close_framework.assert_called_once()
@@ -136,7 +136,10 @@ def test_l2_task_rejection_or_terminal_failure(monkeypatch, fatal):
         run()
         worker._close_framework.assert_not_called()
         assert received == [FrameType.TASK, FrameType.TASK, FrameType.SHUTDOWN]
-        assert [struct.unpack_from("<Qi", reply.payload)[1] for reply in replies[1:]] == [1, 0]
+        assert [struct.unpack_from("<Qi", reply.payload)[1] for reply in replies[1:]] == [1, int(fatal)]
+        if protected:
+            assert b"device execution failed" in replies[1].payload
+            assert b"task admission is closed" in replies[2].payload
     worker.run.assert_called_once()
 
 
