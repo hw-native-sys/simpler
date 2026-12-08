@@ -34,7 +34,6 @@ bool evaluate_calendar_protocol(
         prepared = &fallback;
     }
     const auto &layout = prepared->layout;
-    const bool cube_late_acquire = prepared->peers.endpoints.empty();
 
     std::vector<CalendarRowProtocol> rows(plan.rows.size());
     // A late MIX acquire is available on the ordinary, non-deferred path.
@@ -68,7 +67,7 @@ bool evaluate_calendar_protocol(
             if (kind != CalendarBarrierKind::Mix) continue;
             const auto next = prepared->row(i + 1);
             protocol.late_exit_acquire =
-                cube ? cube_late_acquire && (packed & CALENDAR_CUBE_LATE_RELEASE) != 0 :
+                cube ? (packed & CALENDAR_CUBE_LATE_RELEASE) != 0 :
                        next.mix_delta == 0 && next.wait_count == 0 && (next.flags & CALENDAR_EXEC_SEPARATE_INPUT) == 0;
         }
     }

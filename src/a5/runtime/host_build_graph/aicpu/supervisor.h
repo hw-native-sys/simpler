@@ -34,7 +34,6 @@
 #include "host_build_graph/runtime_status.h"
 #include "host_build_graph/shared_memory.h"
 #include "graph_prepare.h"
-#include "peer_fanout.h"
 #include "runtime.h"
 #include "aicpu/chip_swimlane_collector_aicpu.h"
 #include "scheduler/wire_types.h"
@@ -72,42 +71,6 @@ inline void percounter_reset_calendar_notifications(const CalendarRangeHeader &c
     cache_invalidate_range(slots, static_cast<size_t>(calendar.notify_slots_count) * sizeof(*slots));
     for (uint32_t i = 0; i < calendar.notify_slots_count; ++i)
         *reinterpret_cast<volatile uint32_t *>(slots[i]) = 0;
-}
-
-// Before START, these logical entries are private to the binder. Discovery
-// already rejected duplicate physical windows. Only subscribed workers need
-// their actual low DMB word sampled for this launch.
-inline bool percounter_bind_peer_endpoints(
-    CalendarRangeHeader &calendar, uint64_t bytes, int32_t aic_count, AicoreLifecycle &lifecycle
-) {
-    const uint32_t offset = calendar.peer_endpoints_offset;
-    if (offset == 0) return calendar.peer_fanouts_offset == 0;
-    const uint32_t workers = calendar.worker_count;
-    if (workers != static_cast<uint32_t>(lifecycle.core_count()) || offset < sizeof(calendar) ||
-        offset % alignof(CalendarPeerEndpoint) != 0 || offset > bytes ||
-        workers > (bytes - offset) / sizeof(CalendarPeerEndpoint))
-        return false;
-    auto *endpoints = reinterpret_cast<CalendarPeerEndpoint *>(reinterpret_cast<uint8_t *>(&calendar) + offset);
-    const size_t table_bytes = workers * sizeof(*endpoints);
-    cache_invalidate_range(endpoints, table_bytes);
-    rmb();
-    for (uint32_t worker = 0; worker < workers; ++worker) {
-        auto &endpoint = endpoints[worker];
-        if (endpoint.input_count == 0) continue;
-        const auto expected_type = worker < static_cast<uint32_t>(aic_count) ? CoreType::AIC : CoreType::AIV;
-        const bool spmd = endpoint.input_count == CALENDAR_PEER_SPMD_ENDPOINT;
-        if ((!spmd && endpoint.input_count > 2) || !lifecycle.core_reported(worker) ||
-            lifecycle.core_type(worker) != expected_type)
-            return false;
-        auto *cell = get_reg_ptr(lifecycle.core_reg_base(worker), RegId::DATA_MAIN_BASE);
-        endpoint.address = reinterpret_cast<uint64_t>(cell);
-        const uint32_t initial = reg_load_acquire(cell);
-        endpoint.token_base = spmd ? initial : ((initial ^ 2U) & 2U);
-    }
-    cache_flush_range(endpoints, table_bytes);
-    if (!percounter_bind_peer_fanouts(calendar, bytes, endpoints)) return false;
-    lifecycle.retain_peer_dmb_group();
-    return true;
 }
 
 /**
@@ -192,10 +155,6 @@ percounter_post_handshake_init(Runtime *runtime, AicoreLifecycle &lifecycle, uin
                 return -1;
             }
         }
-    }
-    if (!percounter_bind_peer_endpoints(*calendar, control->image_bytes - offset, aic_count, lifecycle)) {
-        LOG_ERROR("A5 percounter: invalid peer DMB endpoint table");
-        return -1;
     }
     percounter_reset_calendar_notifications(*calendar);
     wmb();

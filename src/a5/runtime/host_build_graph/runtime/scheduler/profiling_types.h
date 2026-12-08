@@ -178,19 +178,6 @@ enum class PercounterTaskEventKind : uint32_t {
     RangeEnterBegin,
     GraphReadyObserved,
     RangeEntered,
-    PeerPublished,
-    PeerObserved,
-    PeerWriteBegin,
-    PeerWaitBegin,
-    PeerInitialProof,
-    PeerBatchBegin,
-    PeerScalarBatchIssued,
-    PeerMteBatchIssued,
-    PeerMtePublished,
-    PeerDmbMovAtEntry,
-    PeerDmbMovChanged,
-    PeerPeriodicReady,
-    PeerInitialCountProof,
 };
 
 struct PercounterTaskEvent {
@@ -198,7 +185,6 @@ struct PercounterTaskEvent {
     uint64_t entry;
     uint64_t detail;  // For RowBegin, the Ready timestamp or zero if the row never became ready.
     PercounterTaskEventKind kind;
-    uint32_t previous_poll_delta;  // MOV samples only; UINT32_MAX when no previous poll is available.
 };
 
 inline constexpr uint32_t PERCOUNTER_SCALAR_WORD_CAPACITY =
