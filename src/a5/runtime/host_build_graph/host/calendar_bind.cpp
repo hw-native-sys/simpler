@@ -164,8 +164,15 @@ bool bind_range_calendar(
     }
     for (const auto &patch : image.extras) {
         auto extra = image.load<CalendarExecutionExtra>(patch.offset);
-        if (patch.shell >= 0) extra.shell_add_cmd = range_add_command(counters[patch.shell]);
-        else extra.predicate_address = counters[patch.global_task].predicate_address;
+        if (patch.shell >= 0) {
+            const auto &task = image.completion.tasks[patch.global_task];
+            const auto &shell_counter = image.completion.tasks[patch.shell];
+            extra.shell_add_cmd = task.slot == shell_counter.slot && task.target == shell_counter.target ?
+                                      0 :
+                                      range_add_command(counters[patch.shell]);
+        } else {
+            extra.predicate_address = counters[patch.global_task].predicate_address;
+        }
         image.store(patch.offset, extra);
     }
     for (const auto &tail : image.tails) {
