@@ -47,7 +47,7 @@ from simpler.mpi_direct_supervisor import (
 from simpler.mpi_direct_topology import MpiDirectTopology, expand_l4_mpi_topology, load_runtime_manifest_data
 from simpler.mpi_direct_worker_launch import _timed_mpi_call
 from simpler.task_interface import DataType, RemoteAddressSpace, RemoteTensorRef, TaskArgs, _remote_sidecar_for
-from simpler.worker import Worker, _Lifecycle
+from simpler.worker import RemoteCallable, Worker, _Lifecycle
 
 
 def _topology_dict(*, second_host: str = "host-a") -> dict:
@@ -77,6 +77,39 @@ def _topology_dict(*, second_host: str = "host-a") -> dict:
             },
         ],
     }
+
+
+def test_l4_deployment_declares_callable_targets_before_init():
+    declaration = {
+        "controller_host": "192.0.2.10",
+        "children": [
+            {"host": "192.0.2.20", "device_ids": [4], "platform": "a2a3sim"},
+            {"host": "192.0.2.10", "device_ids": [4], "platform": "a2a3sim"},
+        ],
+    }
+    with Worker(level=4, deployment=declaration) as worker:
+        declaration["children"].clear()
+        worker.register(RemoteCallable("app:dispatch"), workers=[0, 1])
+        with pytest.raises(ValueError, match="workers must name"):
+            worker.register(RemoteCallable("app:dispatch"), workers=[2])
+        with pytest.raises(ValueError, match="already declares"):
+            worker.add_worker(Worker(level=3))
+
+
+@pytest.mark.parametrize(
+    ("children", "message"),
+    [
+        ([], "non-empty"),
+        ([{"host": "192.0.2.10", "device_ids": []}], "non-empty"),
+        (
+            [{"host": "192.0.2.10", "device_ids": [4]}, {"host": "192.0.2.10", "device_ids": [4]}],
+            "multiple L2 owners",
+        ),
+    ],
+)
+def test_l4_deployment_rejects_invalid_placements(children, message):
+    with pytest.raises(ValueError, match=message):
+        Worker(level=4, deployment={"controller_host": "192.0.2.10", "children": children})
 
 
 _RANK_ENV_NAMES = ("OMPI_COMM_WORLD_RANK", "PMI_RANK", "PMIX_RANK", "MV2_COMM_WORLD_RANK", "SLURM_PROCID")
@@ -1149,6 +1182,38 @@ def test_executor_preserves_fatal_loop_error_and_still_reports_close_result(monk
     assert "release failed" in reporter.finish.call_args.args[0][0]
 
 
+@pytest.mark.parametrize("external_controller", [False, True])
+def test_nested_l3_reports_heartbeat_reader_failure_to_external_supervisor(monkeypatch, external_controller):
+    topology = MpiDirectTopology.from_dict(_topology_dict())
+    error = RuntimeError("timed out waiting for HEALTH frame")
+    channel = Mock(_health_error=error)
+    worker, reporter = Mock(), Mock()
+    failure = Mock(requested=threading.Event())
+    progress = Mock(external_controller=external_controller)
+    monkeypatch.setattr(runtime_mod, "_ExecutorFrameSocket", lambda *_args, **_kwargs: channel)
+    monkeypatch.setattr(remote_l3_session, "_run_command_loop", Mock(side_effect=error))
+
+    with pytest.raises(RuntimeError, match="timed out waiting for HEALTH frame"):
+        runtime_mod._run_executor(
+            SimpleNamespace(Exception=OSError),
+            None,
+            topology,
+            1,
+            topology.executors[0],
+            worker,
+            reporter,
+            failure=failure,
+            parent_progress=progress,
+        )
+
+    if external_controller:
+        failure.request.assert_called_once_with(error)
+    else:
+        failure.request.assert_not_called()
+    worker.close.assert_called_once()
+    reporter.finish.assert_called_once_with([])
+
+
 def test_heartbeat_failure_requests_cancellation_before_propagating():
     topology = MpiDirectTopology.from_dict(_topology_dict())
     channel = runtime_mod._ExecutorFrameSocket(None, None, topology.executors[0], 1, 1.0)
@@ -1511,6 +1576,7 @@ def test_health_timeout_is_independent_of_native_command_timeout(
         progress.assert_called_once_with(mpi, world, context._hub, health_timeout, failure=None)
         assert native.add_remote_l3_mpi.call_count == len(topology.executors)
         assert all(call.args[-2:] == (command_timeout, 3) for call in native.add_remote_l3_mpi.call_args_list)
+        assert all(call.kwargs == {"stage_l3_host_buffers": False} for call in native.add_remote_l3_mpi.call_args_list)
     finally:
         worker._worker = None
         worker.close()

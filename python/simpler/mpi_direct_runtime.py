@@ -184,7 +184,9 @@ def _pre_mpi_gate(
                     join(mpi_port)
                     admission = _gate_recv(sock, deadline)
                     if admission.get("token") != token or admission.get("state") != "initialize_l2":
-                        raise RuntimeError(str(admission.get("error") or "MPI startup gate rejected L2 initialization"))
+                        raise RuntimeError(
+                            str(admission.get("error") or "MPI startup gate rejected Worker initialization")
+                        )
                 return
         except (OSError, TimeoutError, ConnectionError) as exc:
             if join_started:
@@ -334,6 +336,7 @@ class _L3SchedulerProgress:
         if external_controller:
             self._native.disable_job_abort()
         self._hub = hub
+        self.external_controller = external_controller
         self.failure = failure
         if failure is not None:
             native_progress = self._native
@@ -843,15 +846,19 @@ def _run_executor(  # noqa: PLR0912 -- command, device, and transport outcomes a
         _run_command_loop(cast(socket.socket, channel), manifest, worker, inner_handles, dispatch_registry, **kwargs)
     except BaseException as exc:  # noqa: BLE001
         fatal_error = exc
+        # A scheduler transport error can reach the nested L3's heartbeat
+        # reader first. External jobs still need to notify the supervisor.
+        health_error = channel._health_error
+        external_nested = parent_progress is not None and parent_progress.external_controller
         if (
             failure is not None
             and (spec.level == 2 or parent_progress is not None)
             and not failure.requested.is_set()
             and isinstance(exc, Exception)
             and not isinstance(exc, MPI.Exception)
-            and channel._health_error is None
+            and (health_error is None or external_nested)
         ):
-            failure.request(exc)
+            failure.request(health_error if health_error is not None else exc)
     failures = [cleanup_failure("command-loop buffer release", exc) for exc in cleanup_errors]
     if fatal_error is None:
         fatal_error = next((exc for exc in cleanup_errors if not isinstance(exc, Exception)), None)
@@ -1001,8 +1008,8 @@ def run_runtime(  # noqa: PLR0912, PLR0915 -- rank startup and cleanup share the
     if not (startup_host and startup_port and startup_token):
         raise ValueError(f"startup gate requires host, port, and {MPI_DIRECT_STARTUP_TOKEN_ENV} environment variable")
     external_controller = data.get("external_controller") is True
-    if external_controller and (topology.controller_level != 3 or data.get("bootstrap")):
-        raise ValueError("external MPI controllers require an independent L3 topology")
+    if external_controller and (not topology.uses_direct_l2 or data.get("bootstrap")):
+        raise ValueError("external MPI controllers require a Direct MPI L2 topology without rank bootstrap records")
     rank_offset = int(external_controller)
     rank = _launcher_rank() + rank_offset
     if rank < rank_offset or rank >= topology.world_size:
@@ -1099,12 +1106,16 @@ def run_runtime(  # noqa: PLR0912, PLR0915 -- rank startup and cleanup share the
 
         def start_progress():
             nonlocal MPI, world, progress
-            gate(cleanup=cleanup_prefork)
-            MPI = _import_mpi()
-            world = _init_mpi(MPI, rank, topology.world_size)
-            if failure is not None:
-                failure.start()
-            progress = _L3SchedulerProgress(MPI, world, hub, topology, failure=failure, owner_rank=rank)
+            if not gate_started:
+                gate(cleanup=cleanup_prefork)
+            if world is None:
+                MPI = _import_mpi()
+                world = _init_mpi(MPI, rank, topology.world_size)
+                if failure is not None:
+                    failure.start()
+            progress = _L3SchedulerProgress(
+                MPI, world, hub, topology, failure=failure, external_controller=external_controller, owner_rank=rank
+            )
             return progress
 
         candidate._global_cluster_id = _cluster_id(session_id, rank)  # noqa: SLF001
@@ -1189,7 +1200,8 @@ def run_runtime(  # noqa: PLR0912, PLR0915 -- rank startup and cleanup share the
             try:
                 if failure is not None and failure.requested.is_set():
                     raise RuntimeError(_RUNTIME_FAILURE)
-                worker.init(prewarm_config=_unpack_config(data.get("prewarm_config")), _startup_deadline=deadline)
+                prewarm = _unpack_config(data.get("prewarm_config")) if spec is not None and spec.level == 2 else None
+                worker.init(prewarm_config=prewarm, _startup_deadline=deadline)
             except BaseException as exc:
                 if failure is not None:
                     failure.request(exc)

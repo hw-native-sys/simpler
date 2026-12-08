@@ -430,6 +430,38 @@ TEST(RemoteWire, RejectsTransferThatTheProtocolWouldLose) {
     }
 }
 
+TEST(RemoteWire, StagedL3HostMetadataRequiresHostTensorInBothDirections) {
+    for (const auto transfer : {TensorTransfer::NONE, TensorTransfer::H2D}) {
+        remote_l3::RemoteTaskArgsWire args;
+        args.tensors = {remote_arg_tensor()};
+        args.transfers = {transfer};
+        args.inline_payload = {1, 2, 3, 4};
+        RemoteTensorDesc desc{};
+        desc.address_space = RemoteAddressSpace::HOST_INLINE;
+        desc.owner_worker_id = 0;
+        desc.nbytes = args.inline_payload.size();
+        desc.inline_payload_len = desc.nbytes;
+        desc.flags = remote_l3::host_inline_l3_args_flags(TensorArgType::INPUT, transfer);
+        args.remote_desc = {{true, desc}};
+        auto wire = remote_l3::encode_remote_task_args(args);
+        const auto decoded = remote_l3::decode_remote_task_args(wire.data(), wire.size());
+        ASSERT_EQ(decoded.remote_desc.size(), 1u);
+        EXPECT_EQ(decoded.remote_desc[0].desc.flags, desc.flags);
+        EXPECT_EQ(decoded.inline_payload, args.inline_payload);
+
+        args.transfers.clear();
+        args.tensors[0].buffer.address_space = static_cast<uint8_t>(AddressSpace::DEVICE);
+        EXPECT_THROW((void)remote_l3::encode_remote_task_args(args), std::runtime_error);
+        // Two counts, followed by the Tensor identity and then its address space.
+        constexpr size_t address_space_offset =
+            2 * sizeof(uint32_t) + OWNER_INSTANCE_ID_BYTES + sizeof(uint64_t) + sizeof(uint32_t);
+        ASSERT_LT(address_space_offset, wire.size());
+        ASSERT_EQ(wire[address_space_offset], static_cast<uint8_t>(AddressSpace::HOST));
+        wire[address_space_offset] = static_cast<uint8_t>(AddressSpace::DEVICE);
+        EXPECT_THROW((void)remote_l3::decode_remote_task_args(wire.data(), wire.size()), std::runtime_error);
+    }
+}
+
 TEST(RemoteWire, MapRequestCannotBeSilentlyDroppedByRemoteEncoding) {
     remote_l3::RemoteTaskArgsWire args;
     args.tensors.push_back(remote_arg_tensor());

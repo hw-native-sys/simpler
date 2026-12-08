@@ -85,7 +85,7 @@ private:
     bool enqueue(int32_t worker_id, MpiDirectTag tag, const std::vector<uint8_t> &frame, double timeout_s);
     std::optional<std::vector<uint8_t>>
     receive(int32_t worker_id, remote_l3::FrameType frame_type, uint64_t sequence, double timeout_s);
-    void expect_hello_ready(int32_t worker_id, double timeout_s, bool remote_chip = false);
+    void expect_hello_ready(int32_t worker_id, double timeout_s, bool remote_chip = false, bool l3_host_args = false);
     void throw_if_terminal_locked() const;
     void throw_if_route_terminal_locked(const Route &route) const;
     void fail_locked(const std::string &message);
@@ -112,7 +112,7 @@ public:
         double runtime_timeout_s, bool deferred_progress = false
     );
 
-    void expect_hello_ready(bool remote_chip = false);
+    void expect_hello_ready(bool remote_chip = false, bool l3_host_args = false);
     void submit_frame(const std::vector<uint8_t> &frame) override;
     std::vector<uint8_t>
     wait_for_reply(remote_l3::FrameType frame_type, uint64_t sequence, double timeout_s = -1.0) override;

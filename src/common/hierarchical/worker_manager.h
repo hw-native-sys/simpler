@@ -539,6 +539,7 @@ struct WorkerEndpointCaps {
     bool supports_control{true};
     uint32_t max_inflight_tasks{1};
     bool supports_frame_staging{false};
+    bool supports_host_staging{false};
     std::string transport{"local-mailbox"};
 };
 

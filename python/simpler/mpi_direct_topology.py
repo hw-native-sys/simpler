@@ -13,7 +13,7 @@ from __future__ import annotations
 import ipaddress
 import json
 import math
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
 from itertools import count, groupby, islice
 from pathlib import Path
@@ -48,7 +48,7 @@ def expand_l4_mpi_topology(data: dict[str, Any]) -> tuple[dict[str, Any], dict[i
         compact_spec = {**source, "device_ids": list(range(len(source.get("device_ids", ()))))}
         compact_spec.pop("device_ips", None)
         compact_specs.append(compact_spec)
-    compact = MpiDirectTopology.from_dict({**data, "executor_ranks": compact_specs})
+    compact = MpiDirectTopology.from_dict({**data, "executor_ranks": compact_specs}, require_grouped_hosts=False)
     by_host: dict[str, list[tuple[dict[str, Any], int]]] = {compact.controller_host: []}
     for spec, source in zip(compact.executors, sources):
         if spec.num_sub_workers:
@@ -85,6 +85,55 @@ def expand_l4_mpi_topology(data: dict[str, Any]) -> tuple[dict[str, Any], dict[i
             for rank, (record, parent) in enumerate(ordered, 1)
         ],
     }, rank_map
+
+
+def build_l4_mpi_topology(deployment: Mapping[str, Any]) -> dict[str, Any]:
+    """Convert a Worker deployment into a rank tree in child declaration order."""
+    if not isinstance(deployment, Mapping) or deployment.keys() - {"controller_host", "children"}:
+        raise ValueError("L4 deployment requires controller_host and children")
+    root = str(ipaddress.IPv4Address(deployment.get("controller_host", "127.0.0.1")))
+    children = deployment.get("children")
+    if not isinstance(children, Sequence) or isinstance(children, (str, bytes)) or not children:
+        raise ValueError("L4 deployment children must be a non-empty sequence")
+
+    executors = []
+    child_fields = {
+        "host",
+        "device_ids",
+        "device_ips",
+        "platform",
+        "runtime",
+        "global_device_ranks",
+        "enable_sdma",
+        "collect_across_runs",
+    }
+    for worker_id, child in enumerate(children):
+        if not isinstance(child, Mapping) or child.keys() - child_fields:
+            raise ValueError(f"invalid L3 deployment for worker_id {worker_id}")
+        host = str(ipaddress.IPv4Address(child.get("host", root)))
+        if _is_loopback_host(host):
+            host = root
+        devices = child.get("device_ids")
+        if not isinstance(devices, Sequence) or isinstance(devices, (str, bytes)) or not devices:
+            raise ValueError(f"L3 worker_id {worker_id} requires non-empty device_ids")
+        platform = child.get("platform", "a2a3")
+        runtime = child.get("runtime", "tensormap_and_ringbuffer")
+        if platform not in ("a2a3", "a2a3sim") or runtime != "tensormap_and_ringbuffer":
+            raise ValueError("automatic L4 launch requires an A2/A3 tensor-map L3")
+        executors.append(
+            {
+                **child,
+                "rank": worker_id + 1,
+                "worker_id": worker_id,
+                "host": host,
+                "platform": platform,
+                "runtime": runtime,
+                "device_ids": list(devices),
+                "comm_profile": "sim" if platform == "a2a3sim" else "a3-fabric-v1",
+            }
+        )
+    expanded, _ = expand_l4_mpi_topology({"controller_host": root, "executor_ranks": executors})
+    return expanded
 
 
 def build_l3_mpi_topology(
@@ -279,7 +328,7 @@ class MpiDirectTopology:
         return any(spec.level == 2 for spec in self.executors)
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> MpiDirectTopology:
+    def from_dict(cls, data: dict[str, Any], *, require_grouped_hosts: bool = True) -> MpiDirectTopology:
         if "controller_device_ids" in data:
             raise ValueError("declare every L2 device in executor_ranks for a Direct MPI L3 controller")
         parsed = tuple(MpiDirectExecutorSpec.from_dict(item) for item in data.get("executor_ranks", ()))
@@ -311,7 +360,7 @@ class MpiDirectTopology:
                 else _positive_finite(data["health_timeout_s"], "health_timeout_s")
             ),
         )
-        topology.validate()
+        topology.validate(require_grouped_hosts=require_grouped_hosts)
         return topology
 
     @classmethod
@@ -322,7 +371,7 @@ class MpiDirectTopology:
             raise ValueError("MPI direct topology root must be an object")
         return cls.from_dict(data)
 
-    def validate(self) -> None:
+    def validate(self, *, require_grouped_hosts: bool = True) -> None:
         if self.controller_rank != 0:
             raise ValueError("direct MPI requires controller_rank=0")
         if not self.controller_host:
@@ -335,7 +384,7 @@ class MpiDirectTopology:
                 "hosts; set controller_host to an address reachable from all MPI hosts"
             )
         host_groups = tuple(host for host, _ranks in groupby(self.hosts))
-        if len(set(host_groups)) != len(host_groups):
+        if require_grouped_hosts and len(set(host_groups)) != len(host_groups):
             raise ValueError("topology hosts must be contiguous in rank order")
         if [spec.rank for spec in self.executors] != list(range(1, self.world_size)):
             raise ValueError("executor ranks must be dense and ordered from 1 to world_size-1")

@@ -3096,6 +3096,58 @@ def test_remote_register_commit_exception_aborts_prepared_and_marks_uncertain():
     assert digest in worker._uncertain_hashids
 
 
+def test_declared_l4_releases_chip_registry_on_last_handle():
+    worker = Worker(
+        level=4,
+        deployment={"children": [{"device_ids": [0], "platform": "a2a3sim"}]},
+    )
+    native = MagicMock()
+    active = set()
+    prepared = set()
+
+    def prepare(worker_id, registry, kind, _payload, digest):
+        assert (registry, kind) == ("INNER_L3_WORKER", "CHIP_CALLABLE")
+        assert digest not in active
+        prepared.add(digest)
+        return _FakeRemoteControlResult(worker_id)
+
+    def commit(worker_id, registry, kind, digest):
+        assert (registry, kind) == ("INNER_L3_WORKER", "CHIP_CALLABLE")
+        prepared.remove(digest)
+        active.add(digest)
+        return _FakeRemoteControlResult(worker_id)
+
+    def unregister(worker_id, registry, kind, digest):
+        assert (registry, kind) == ("INNER_L3_WORKER", "CHIP_CALLABLE")
+        active.remove(digest)
+        return _FakeRemoteControlResult(worker_id)
+
+    native.remote_prepare_register.side_effect = prepare
+    native.remote_commit_register.side_effect = commit
+    native.remote_unregister.side_effect = unregister
+    native.broadcast_register_all.side_effect = AssertionError("MPI L3 does not accept mailbox registration")
+    native.broadcast_unregister_all.side_effect = AssertionError("MPI L3 does not accept mailbox unregistration")
+    initial = ChipCallable.build(signature=[], func_name="initial", binary=b"\x01", children=[])
+    dynamic = ChipCallable.build(signature=[], func_name="dynamic", binary=b"\x02", children=[])
+    first = worker.register(initial)
+    duplicate = worker.register(initial)
+    worker._worker = native
+    worker._publish_initial_mpi_direct_callables()
+    worker._lifecycle = worker_mod._Lifecycle.READY
+    worker.unregister(first)
+    assert active == {first.digest}
+    worker.unregister(duplicate)
+    assert not active
+
+    handle = worker.register(dynamic)
+    alias = worker.register(dynamic)
+    assert active == {handle.digest}
+    worker.unregister(handle)
+    assert active == {alias.digest}
+    worker.unregister(alias)
+    assert not active and not prepared
+
+
 def test_initial_mpi_direct_register_rollback_aborts_only_uncommitted_workers():
     class FailingCommitWorker:
         def __init__(self):

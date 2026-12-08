@@ -20,6 +20,8 @@ from __future__ import annotations
 
 import threading
 import time
+from contextlib import nullcontext
+from types import SimpleNamespace
 
 import pytest
 from simpler.buffer import (
@@ -29,6 +31,8 @@ from simpler.buffer import (
     LocalEndpointBufferIdentityAllocator,
     mint_owner_instance_id,
 )
+from simpler.mpi_direct_topology import MpiDirectTopology, build_l4_mpi_topology
+from simpler.task_interface import WorkerType
 from simpler.worker import Worker, _Lifecycle, _NoBufferConsumerError, _SharedExclusiveLock
 
 
@@ -81,6 +85,33 @@ def test_any_forked_child_admits_a_buffer(kwargs):
         assert buffer.nbytes == 64
         assert buffer.backend_kind == BackendKind.POSIX_SHM
         assert buffer.address_space == AddressSpace.HOST
+    finally:
+        _drain(w)
+
+
+@pytest.mark.parametrize("sub", [0, 1])
+def test_l4_mpi_tree_creates_and_releases_host_buffer(monkeypatch, capsys, sub):
+    w = _bare_worker(4, sub=sub)
+    topology = MpiDirectTopology.from_dict(build_l4_mpi_topology({"children": [{"device_ids": [0]}]}))
+    w._mpi_direct_worker_ids = [0]
+    monkeypatch.setattr(w, "_mpi_direct_session", SimpleNamespace(topology=topology, parent_rank=0), raising=False)
+    monkeypatch.setattr(w, "_operation_lease", lambda *_args, **_kwargs: nullcontext())
+    targets = []
+
+    def broadcast(worker_type, *_args, **_kwargs):
+        targets.append(worker_type)
+        return []
+
+    w._worker = SimpleNamespace(broadcast_control_all=broadcast)
+    w._py_control_timeout_s = 1
+    try:
+        buffer = w.create_buffer(64)
+        assert buffer.backend_kind == BackendKind.POSIX_SHM
+        w.release_buffer(buffer)
+        assert buffer.closed
+        assert not w._buffers
+        assert targets == ([WorkerType.SUB] if sub else [])
+        assert not capsys.readouterr().err
     finally:
         _drain(w)
 

@@ -25,11 +25,10 @@ from simpler_setup import KernelCompiler, SceneTestCase, scene_test
 ## `Worker`
 
 ```python
-Worker(level: int, **config)
+Worker(level: int, *, device_ips=None, deployment=None, **config)
 ```
 
-`level` is the only declared parameter; everything else is a keyword collected
-into `**config` and validated later. The recognized keys:
+The recognized placement and configuration keys are:
 
 | Key | Applies to | Meaning |
 | --- | ---------- | ------- |
@@ -37,7 +36,9 @@ into `**config` and validated later. The recognized keys:
 | `runtime` | all | `tensormap_and_ringbuffer` or `host_build_graph` |
 | `device_id` | L2 | the single chip this worker drives |
 | `device_ids` | L3+ | one chip child process per entry |
-| `num_sub_workers` | L3+ | host-side Python callables to fork |
+| `device_ips` | L3 | optional host address for each entry in `device_ids` |
+| `deployment` | L4 | complete Direct MPI tree with `controller_host` and an ordered `children` sequence |
+| `num_sub_workers` | L3+ | number of host-side Python SubWorkers |
 | `enable_sdma` | a2a3 | provisions the SDMA workspace; defaults to `False` |
 | `workspace_budget_bytes` | onboard L2 | Optional positive byte limit on internal retained temporary storage and three pooled arenas; both owned and borrowed contexts manage these regions by default |
 | `heap_ring_size` | all | heap ring sizing |
@@ -46,13 +47,36 @@ into `**config` and validated later. The recognized keys:
 `level` selects the topology: `2` is one chip, `>= 3` is hierarchical. Anything
 else raises. Remote-worker and remote-memory calls require `level >= 4`.
 
+### L4 Direct MPI deployment
+
+Each entry in `deployment["children"]` declares an L3. Set its `host` to an
+IPv4 address and supply a non-empty `device_ids` list. The child can also set
+`device_ips` to place individual L2s relative to that L3. The child index is
+the logical Worker ID used by registration and dispatch. Construct the L4,
+register its callables, and call `init()` from the application. The initializer
+joins the application process to the MPI job and makes its declared children
+ready. Subsequent requests reuse that topology until the Worker closes.
+
+L4 Host Buffers created with `create_buffer()` can be passed to a declared
+L3 through `TaskArgs`. Use contiguous tensor views and tag each argument
+`INPUT`, `OUTPUT` or `INOUT` to specify the copy direction. Direct MPI stages
+the bytes when the task dispatches and returns output bytes before completion.
+The combined inline payload is limited to 1 MiB per task. Explicit remote
+Buffers remain available for resident data.
+
+Automatic deployment uses Linux and matching MPICH, mpi4py, and native MPI
+support. Call the first MPI Worker's `init()` on the application main thread.
+The declared children use `a2a3` or `a2a3sim` with
+`tensormap_and_ringbuffer`. Use a reachable controller address for a
+multi-host job.
+
 ### Lifecycle
 
 | Method | Notes |
 | ------ | ----- |
 | `register(target, *, workers=None) -> CallableHandle` | Accepts a `ChipCallable` or, at L3+, a Python callable. Pre-init registrations enter the startup snapshot; post-init registration installs the callable on eligible live targets before returning |
 | `unregister(handle_or_slot)` | Releases a registration; the last L2 use must be [safely retired](#native-framework-queue-submission) |
-| `add_worker(worker) -> int` | Attaches a child worker; returns its id |
+| `add_worker(worker) -> int` | Attaches a child before `init()` in an individually assembled tree and returns its ID |
 | `add_remote_worker(spec: RemoteWorkerSpec) -> int` | L4; see the remote-L3 design doc |
 | `init(prewarm_config=None, *, borrowed_context_generation=None)` | Resolves binaries; owns or borrows the direct L2 device context, or starts children |
 | `close()` | Retires runtime resources and children; resets only an owned device. Put it in a `finally` |

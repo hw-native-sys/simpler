@@ -249,11 +249,15 @@ class _RankCleanupReporter:
     def _send(self, report: MpiDirectCleanupReport) -> bool:
         return self._request({"report": report.to_dict()})
 
-    def _connect(self, peer: socket.socket, message: dict[str, object]) -> bool:
+    def _connect(self, peer: socket.socket, message: dict[str, object], *, deadline: float | None = None) -> bool:
         if self._address is None:
             return False
-        deadline = time.monotonic() + REPORT_TIMEOUT_S
-        peer.settimeout(REPORT_TIMEOUT_S)
+        now = time.monotonic()
+        report_deadline = now + REPORT_TIMEOUT_S
+        deadline = report_deadline if deadline is None else min(deadline, report_deadline)
+        if deadline <= now:
+            raise TimeoutError("MPI cleanup channel connection deadline exceeded")
+        peer.settimeout(deadline - now)
         peer.connect((self._address, self._port))
         peer.settimeout(max(0.001, deadline - time.monotonic()))
         _gate_send(peer, {"token": self._token, **message})
@@ -290,9 +294,10 @@ class _RankFailureDrain:
         identity = reporter._identity  # noqa: SLF001 -- same authenticated cleanup channel
         self._identity = {"job_id": identity.job_id, "session_id": identity.session_id, "rank": identity.rank}
         self._peer: socket.socket | None = None
-        self._thread = threading.Thread(target=self._watch, name="simpler-mpi-failure", daemon=True)
+        self._thread: threading.Thread | None = None
         self.requested = threading.Event()
         self._on_failure: Callable[[], None] | None = None
+        self._transport_error: Callable[[], str] | None = None
 
     def notify_progress_on_failure(self, callback: Callable[[], None]) -> None:
         self._on_failure = callback
@@ -304,25 +309,48 @@ class _RankFailureDrain:
         if self._on_failure is not None:
             self._on_failure()
 
-    def start(self) -> None:
-        self._peer = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    def start(self, *, transport_error: Callable[[], str] | None = None, watch_deadline: float | None = None) -> None:
+        peer = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        if watch_deadline is not None:
+            try:
+                if not self._subscribe(peer, deadline=watch_deadline):
+                    raise ValueError("supervisor rejected the watch")
+            except (OSError, ValueError) as exc:
+                peer.close()
+                raise RuntimeError(f"MPI Worker could not subscribe to supervisor failures: {exc}") from exc
+        self._peer = peer
+        self._transport_error = transport_error
+        self._thread = threading.Thread(
+            target=self._watch, args=(watch_deadline is not None,), name="simpler-mpi-failure", daemon=True
+        )
         self._thread.start()
 
-    def _watch(self) -> None:
+    def _subscribe(self, peer: socket.socket, *, deadline: float | None = None) -> bool:
+        return self._reporter._connect(  # noqa: SLF001 -- same authenticated cleanup channel
+            peer, {"identity": self._identity, "watch": True}, deadline=deadline
+        )
+
+    def _watch(self, subscribed: bool) -> None:
         peer = self._peer
         assert peer is not None
         try:
-            if self._reporter._connect(peer, {"identity": self._identity, "watch": True}):  # noqa: SLF001
-                select.select([peer], [], [])
-                message = _gate_recv(peer, time.monotonic() + REPORT_TIMEOUT_S)
-                if isinstance(message.get("failure"), str):
-                    self._signal_failure()
+            if subscribed or self._subscribe(peer):
+                poll_interval = 0.1 if self._transport_error is not None else None
+                while not self.requested.is_set():
+                    if select.select([peer], [], [], poll_interval)[0]:
+                        message = _gate_recv(peer, time.monotonic() + REPORT_TIMEOUT_S)
+                        if isinstance(message.get("failure"), str):
+                            self._signal_failure()
+                        return
+                    # Keep supervisor I/O off the C++ scheduler thread.
+                    if self._transport_error is not None and (reason := self._transport_error()):
+                        self.request(RuntimeError(reason), operation="L4 root transport")
         except (OSError, ValueError):
             pass
 
-    def request(self, error: BaseException) -> None:
+    def request(self, error: BaseException, *, operation: str = "L2 command loop") -> None:
         if self._reporter._request(  # noqa: SLF001 -- same authenticated cleanup channel
-            {"identity": self._identity, "failure": cleanup_failure("L2 command loop", error)}
+            {"identity": self._identity, "failure": cleanup_failure(operation, error)}
         ):
             self._signal_failure()
 
@@ -332,7 +360,8 @@ class _RankFailureDrain:
         with contextlib.suppress(OSError):
             self._peer.shutdown(socket.SHUT_RDWR)
         self._peer.close()
-        self._thread.join(REPORT_TIMEOUT_S)
+        if self._thread is not None:
+            self._thread.join(REPORT_TIMEOUT_S)
 
 
 def _print_cleanup_reports(ledger: MpiDirectCleanupLedger) -> None:

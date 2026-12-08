@@ -33,6 +33,16 @@ static constexpr uint32_t MAX_TENSORS = 4096U;
 static constexpr uint32_t MAX_SCALARS = 4096U;
 static constexpr uint32_t MAX_INLINE_PAYLOAD_BYTES = 1024U * 1024U;
 inline constexpr uint64_t HOST_INLINE_WRITEBACK = 1;
+// Optional staged HOST argument metadata for Direct MPI L4 -> L3.
+inline constexpr uint64_t HOST_INLINE_L3_ARGS = 1ULL << 1;
+inline constexpr unsigned HOST_INLINE_TRANSFER_SHIFT = 2;
+inline constexpr unsigned HOST_INLINE_TAG_SHIFT = 4;
+
+inline constexpr uint64_t host_inline_l3_args_flags(TensorArgType tag, TensorTransfer transfer) {
+    return HOST_INLINE_L3_ARGS | (static_cast<uint64_t>(transfer) << HOST_INLINE_TRANSFER_SHIFT) |
+           (static_cast<uint64_t>(tag) << HOST_INLINE_TAG_SHIFT);
+}
+
 struct HostStagingRange {
     uintptr_t address{0};
     size_t size{0};
@@ -41,7 +51,8 @@ struct HostStagingRange {
 };
 
 // Validate the local views without reading them. The scheduler copies inputs once ready.
-std::vector<HostStagingRange> plan_host_staging(const TaskArgs &args, const RemoteTaskArgsSidecar &sidecar);
+std::vector<HostStagingRange>
+plan_host_staging(const TaskArgs &args, const RemoteTaskArgsSidecar &sidecar, bool use_task_tags = false);
 
 static constexpr uint32_t MAX_TRANSPORT_PROFILE_BYTES = 128U;
 static constexpr uint32_t MAX_TRANSPORT_DESCRIPTOR_BYTES = 4096U;
@@ -105,6 +116,7 @@ inline constexpr uint32_t FRAME_FLAG_GROUP_TARGET = 0x1;
 inline constexpr uint32_t FRAME_FLAGS_KNOWN = FRAME_FLAG_GROUP_TARGET;
 inline constexpr uint64_t HELLO_FEATURE_REMOTE_CHIP = 1ULL << 0;
 inline constexpr uint64_t FEATURE_TASK_CANCEL = 1ULL << 1;
+inline constexpr uint64_t HELLO_FEATURE_L3_HOST_ARGS = 1ULL << 2;
 
 struct FrameHeader {
     FrameType frame_type{FrameType::HELLO};
@@ -131,8 +143,7 @@ struct HelloPayload {
 
 struct RemoteTaskArgsWire {
     std::vector<Tensor> tensors;
-    // Host-side requests are checked before encoding. Empty means location defaults;
-    // this vector adds no bytes to the protocol, which cannot represent other requests.
+    // Sender-side requests checked against each tensor's wire representation.
     std::vector<TensorTransfer> transfers;
     std::vector<RemoteTensorSidecar> remote_desc;
     std::vector<uint64_t> scalars;
