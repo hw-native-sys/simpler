@@ -64,6 +64,7 @@ inline const char *joined_diagnostic_verdict_name(JoinedDiagnosticVerdict verdic
 /** One run's configuration, as the pair decision reads it. */
 struct JoinedDiagnosticRun {
     ChipSwimlaneLevel chip_swimlane_level{ChipSwimlaneLevel::DISABLED};
+    bool l0_swimlane_enabled{false};
     // The four queue-pair owners' settings, compared rather than refused. Each
     // publishes its own per-run accounting into a bank this run's identity
     // reserved, so two open runs are told apart by what their producers
@@ -77,10 +78,11 @@ struct JoinedDiagnosticRun {
     bool scope_stats_enabled{false};
     uint32_t pipeline_slot{0};
 
-    /** The five settings this run asked for, plus the slot it holds. */
+    /** The diagnostic settings this run asked for and the slot it holds. */
     static JoinedDiagnosticRun from(const DfxRunConfig &dfx, uint32_t pipeline_slot) {
         JoinedDiagnosticRun out;
         out.chip_swimlane_level = dfx.chip_swimlane_level;
+        out.l0_swimlane_enabled = dfx.l0_swimlane_enabled();
         out.dump_args_level = dfx.dump_args_level;
         out.pmu_enabled = dfx.pmu_enabled;
         out.pmu_event_type = dfx.pmu_event_type;
@@ -121,8 +123,9 @@ inline JoinedDiagnosticVerdict classify_joined_diagnostic_pair(
         succ.chip_swimlane_level != ChipSwimlaneLevel::SCHEDULE_TIMING) {
         return JoinedDiagnosticVerdict::kLevelNotAdmitted;
     }
-    if (succ.dump_args_level != pred.dump_args_level || succ.pmu_enabled != pred.pmu_enabled ||
-        succ.dep_gen_enabled != pred.dep_gen_enabled || succ.scope_stats_enabled != pred.scope_stats_enabled) {
+    if (succ.l0_swimlane_enabled != pred.l0_swimlane_enabled || succ.dump_args_level != pred.dump_args_level ||
+        succ.pmu_enabled != pred.pmu_enabled || succ.dep_gen_enabled != pred.dep_gen_enabled ||
+        succ.scope_stats_enabled != pred.scope_stats_enabled) {
         return JoinedDiagnosticVerdict::kChannelDisagrees;
     }
     // Only when PMU is on for both: the event mode selects the counter group

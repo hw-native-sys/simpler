@@ -25,6 +25,7 @@
 #include "aicpu/args_dump_aicpu.h"
 #include "common/memory_barrier.h"
 #include "common/chip_swimlane_profiling.h"
+#include "common/l0_profiling.h"
 #include "common/platform_config.h"
 #include "runtime_core.h"
 #include "shared_memory.h"
@@ -752,6 +753,22 @@ int32_t SchedulerContext::shutdown(int32_t thread_idx) {
     return retire_cores(core_trackers_[thread_idx].core_ids(), core_trackers_[thread_idx].core_num());
 }
 
+// Called by the last completion-gate participant. Each release word was cleared
+// at run setup and is set only after the matching exit nonce and window close.
+bool SchedulerContext::snapshot_retired_l0_cores(const Runtime &runtime) const {
+    if (cores_total_num_ <= 0 || teardown_gates_ == nullptr) return false;
+    for (int32_t i = 0; i < cores_total_num_; ++i) {
+        if (__atomic_load_n(&teardown_gates_[i].post_close_release, __ATOMIC_RELAXED) != AICORE_POST_CLOSE_RELEASE)
+            return false;
+    }
+    const Handshake *workers = runtime.get_workers();
+    for (int32_t i = 0; i < cores_total_num_; ++i) {
+        l0_live_capture_note_core_type(workers[i].physical_core_id, workers[i].core_type == CoreType::AIC);
+    }
+    simpler_aicpu_l0_snapshot();
+    return true;
+}
+
 void SchedulerContext::publish_retirement_group(int32_t owner_thread) {
     int32_t ids[PLATFORM_MAX_CORES];
     const int32_t count = retirement_group_ids(owner_thread, ids);
@@ -944,6 +961,12 @@ void SchedulerContext::handshake_partition(Runtime *runtime, int32_t tidx, int32
         }
     }
 
+    // Only reported workers can run tasks. Latch their L0 cursors before publishing payloads or opening windows.
+    if (is_l0_swimlane_enabled()) {
+        for (int32_t r = 0; r < n_ready; ++r)
+            l0_live_capture_task_start(ready[r].pcid);
+    }
+
     // Phase 2: publish every task pointer, then ONE barrier. The core reads task
     // only after its window opens (Phase 3); a single barrier orders all task
     // stores before any window STR. Writing task now (after the report) also
@@ -1050,6 +1073,12 @@ void SchedulerContext::handshake_owned_clusters(Runtime *runtime, int32_t tidx, 
             core_serviced[i] = true;
             remaining--;
         }
+    }
+
+    // Only reported workers can run tasks. Latch their L0 cursors before publishing payloads or opening windows.
+    if (is_l0_swimlane_enabled()) {
+        for (int32_t r = 0; r < n_ready; ++r)
+            l0_live_capture_task_start(ready[r].pcid);
     }
 
     // Phase 2: publish every task pointer, then ONE barrier. The core reads task

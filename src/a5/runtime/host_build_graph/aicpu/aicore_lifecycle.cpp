@@ -32,6 +32,7 @@
 #include "aicpu/device_time.h"
 #include "aicpu/platform_regs.h"
 #include "aicpu/pmu_collector_aicpu.h"
+#include "common/l0_profiling.h"
 #include "common/memory_barrier.h"
 #include "common/unified_log.h"
 #include "runtime.h"
@@ -260,6 +261,13 @@ int32_t AicoreLifecycle::initialize_pmu(Runtime *runtime) {
 // The calendar leader publishes this after validating all reports and making
 // the topology and reset dependency counters visible. Only this leader writes START.
 void AicoreLifecycle::publish_lifecycle_start() const {
+    if (is_l0_swimlane_enabled()) {
+        for (int32_t i = 0; i < core_count_; ++i) {
+            const auto &core = cores_[i];
+            l0_live_capture_note_core_type(core.physical_core_id, core.core_type == CoreType::AIC);
+            l0_live_capture_task_start(core.physical_core_id);
+        }
+    }
     publish_aicore_lifecycle_word(lifecycle_notify_, lifecycle_start_);
 }
 
@@ -372,6 +380,7 @@ bool AicoreLifecycle::settle_run_diagnostics(Runtime *runtime, bool graph_comple
         );
         return false;
     }
+    if (is_l0_swimlane_enabled()) simpler_aicpu_l0_snapshot();
     if (is_dump_args_enabled()) {
         for (int32_t thread = 0; thread < aicpu_thread_num_; ++thread) {
             dump_args_flush(thread);

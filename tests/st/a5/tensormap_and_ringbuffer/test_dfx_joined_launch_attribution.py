@@ -1125,5 +1125,51 @@ class TestDfxJoinedLaunchAttribution(SceneTestCase):
             assert not _find_artifacts(root, owner), f"a run with no diagnostics enabled published a {owner} artifact"
 
 
+@scene_test(level=3, runtime="tensormap_and_ringbuffer", collect_across_runs=True)
+class TestL0ExecHandoff(TestDfxJoinedLaunchAttribution):
+    """Exercise the real Host launch packet and AICPU entry on one retained Worker."""
+
+    CASES = [
+        {
+            "name": "two_l0_runs",
+            "platforms": ["a5"],
+            "manual": True,
+            "config": {"device_count": 1, "num_sub_workers": 0, "launch_depth": 2},
+        },
+    ]
+
+    def test_run(self, st_platform, st_worker, tmp_path):
+        epochs = []
+        for index, value in enumerate(_PAIR_INPUT_VALUES):
+            buffers = [st_worker.create_buffer(SIZE * DTYPE.itemsize) for _ in range(3)]
+            a, b, result = [torch.frombuffer(buf.shm.buf, dtype=DTYPE, count=SIZE) for buf in buffers]
+            a.fill_(value)
+            b.fill_(value + 1)
+            result.zero_()
+            prefix = tmp_path / f"run{index}"
+            config = self._build_config({}, enable_l0_swimlane=True, l0_ring_size_mib=16, output_prefix=str(prefix))
+            self._submit(st_worker, buffers, config, 0).wait()
+            torch.testing.assert_close(result, _golden(a, b), rtol=0, atol=0)
+            st_worker.flush_diagnostics()
+            (path,) = prefix.rglob("l0_dfx_capture/l0_raw/run_*/manifest.json")
+            manifest = json.loads(path.read_text())
+            assert manifest["capture_mode"] == "continuous" and manifest["capture_complete"]
+            epochs.append(manifest["run_epoch"])
+            measured = [core for core in manifest["cores"] if "initial_wptr" in core]
+            assert measured
+            saw_vector_work = False
+            for core in measured:
+                assert core["run_retired"] == 1 and core["producer_stopped"] == 0
+                raw = path.parent / f"core_{core['physical_core_id']}.bin"
+                assert raw.stat().st_size == core["raw_bytes"] > 0
+                if not saw_vector_work:
+                    # STATE record (tag F) with the vector unit busy.
+                    saw_vector_work = any(
+                        word >> 28 == 0xF and word & (1 << 17) for (word,) in struct.iter_unpack("<I", raw.read_bytes())
+                    )
+            assert saw_vector_work, f"run {manifest['run_epoch']} has no vector activity in its own GM"
+        assert epochs[0] < epochs[1]
+
+
 if __name__ == "__main__":
     SceneTestCase.run_module(__name__)

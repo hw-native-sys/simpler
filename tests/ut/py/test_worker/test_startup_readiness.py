@@ -1416,13 +1416,80 @@ class TestLevel2Lifecycle:
         monkeypatch.setattr(Worker, "_release_all_buffers", consume_pre_child_budget)
         captured: dict = {}
 
-        def capture_reap(groups, deadline, report_pids=None, reports=None):
+        def capture_reap(groups, deadline, report_pids=None, reports=None, l0_deadline=None):
             captured["remaining"] = deadline - clock.monotonic()
+            assert l0_deadline is not None
+            captured["l0_remaining"] = l0_deadline - clock.monotonic()
 
         monkeypatch.setattr(Worker, "_reap_child_groups", staticmethod(capture_reap))
         with _hard_timeout(_TEST_WALL_BUDGET_S):
             w._teardown_ready_tree()
         assert captured["remaining"] == pytest.approx(1.0)
+        assert captured["l0_remaining"] == pytest.approx(worker_mod._CLOSE_A5_L0_REAP_TIMEOUT_S)
+
+    def test_only_a5_l0_child_can_finish_after_ordinary_reap_deadline(self, monkeypatch):
+        clock = _install_manual_worker_clock(monkeypatch)
+        monkeypatch.setattr(worker_mod, "_STARTUP_POLL_INTERVAL_S", 1.0)
+        calls = {}
+
+        def exit_after_65_seconds(pid, _flags):
+            calls[pid] = clock.now
+            return (pid, 0) if clock.now >= 65 else (0, 0)
+
+        monkeypatch.setattr(worker_mod.os, "waitpid", exit_after_65_seconds)
+        shms = [SharedMemory(create=True, size=worker_mod.MAILBOX_FRAME_SIZE) for _ in range(2)]
+        ordinary, l0 = 8001, 8002
+        try:
+            worker_mod._mailbox_store_i32(worker_mod._buffer_field_addr(shms[1].buf, worker_mod._OFF_A5_L0_USED), 1)
+            groups = [(list(shms), [ordinary, l0])]
+            with pytest.raises(TimeoutError, match=str(ordinary)):
+                Worker._reap_child_groups(
+                    groups,
+                    worker_mod._CLOSE_CHILD_REAP_TIMEOUT_S,
+                    l0_deadline=worker_mod._CLOSE_A5_L0_REAP_TIMEOUT_S,
+                )
+            assert groups == [([shms[0]], [ordinary])]
+            assert calls[l0] == 65
+            assert calls[ordinary] <= worker_mod._CLOSE_CHILD_REAP_TIMEOUT_S + 1
+        finally:
+            for shm in shms:
+                shm.close()
+                try:
+                    shm.unlink()
+                except FileNotFoundError:
+                    pass
+
+    @pytest.mark.parametrize("nested_level", [3, 4])
+    def test_nested_child_relays_actual_leaf_l0_use_even_on_orchestration_error(self, monkeypatch, nested_level):
+        inner = Worker(level=nested_level, platform="a5", runtime="tensormap_and_ringbuffer")
+        leaf = SimpleNamespace(buf=bytearray(worker_mod.MAILBOX_FRAME_SIZE))
+        monkeypatch.setattr(inner, "_chip_shms" if nested_level == 3 else "_next_level_shms", [leaf])
+        parent_buf = memoryview(bytearray(worker_mod.MAILBOX_FRAME_SIZE))
+        digest = bytes(worker_mod.CALLABLE_HASH_DIGEST_BYTES)
+        outer_config = CallConfig()
+        outer_config.enable_l0_swimlane = True
+        monkeypatch.setattr(worker_mod, "_reexport_args_from_mailbox", lambda *args: TaskArgs())
+        monkeypatch.setattr(worker_mod, "_read_config_from_mailbox", lambda *args, **kwargs: outer_config)
+
+        def handle_two_tasks(_buf, _addr, *, handle_task, **_kwargs):
+            # Outer L0=true, leaf L0=false. Then reverse them and fail after the leaf dispatch.
+            monkeypatch.setattr(inner, "run", lambda *args: None)
+            assert handle_task(parent_buf, parent_buf) == (0, "")
+            parent_addr = worker_mod._buffer_field_addr(parent_buf, worker_mod._OFF_A5_L0_USED)
+            assert worker_mod._mailbox_load_i32(parent_addr) == 0
+            outer_config.enable_l0_swimlane = False
+
+            def run_then_fail(*args):
+                worker_mod._mailbox_store_i32(worker_mod._buffer_field_addr(leaf.buf, worker_mod._OFF_A5_L0_USED), 1)
+                raise ValueError("after L0")
+
+            monkeypatch.setattr(inner, "run", run_then_fail)
+            code, message = handle_task(parent_buf, parent_buf)
+            assert code and "after L0" in message
+            assert worker_mod._mailbox_load_i32(parent_addr) == 1
+
+        monkeypatch.setattr(worker_mod, "_run_mailbox_loop", handle_two_tasks)
+        worker_mod._child_worker_loop(parent_buf, {1: object()}, {digest: 1}, {}, inner)
 
     def test_reap_child_groups_stuck_child_no_starvation(self, monkeypatch):
         # A stuck child in one group must not starve the reap of healthy children

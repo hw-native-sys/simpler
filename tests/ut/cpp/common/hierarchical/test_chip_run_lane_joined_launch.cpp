@@ -703,6 +703,28 @@ TEST(ChipRunLaneJoinedLaunchTest, AnAgreeingChannelWithoutSwimlaneReachesTheBack
     worker.finalize();
 }
 
+TEST(ChipRunLaneJoinedLaunchTest, L0JoinsOnlyWhenBothRunsCaptureAndTheBackendAgrees) {
+    for (const bool predecessor_captures : {false, true}) {
+        ChipWorker worker;
+        prime_worker(worker);
+        ChipRunLane lane(worker);
+        CallConfig l0;
+        l0.enable_l0_swimlane = 1;
+        l0.output_prefix[0] = 'x';
+        ChipRun first = submit(lane, 109, 0, true, host_args(), predecessor_captures ? l0 : CallConfig{});
+        ChipRun second = submit(lane, 110, 1, false, host_args(), l0);
+        second.activate();
+
+        EXPECT_EQ(g_diagnostic_queries, predecessor_captures ? 1 : 0);
+        EXPECT_EQ(second.launched(), predecessor_captures);
+        g_complete[0] = true;
+        EXPECT_TRUE(first.done());
+        EXPECT_TRUE(second.launched());
+        lane.close();
+        worker.finalize();
+    }
+}
+
 /** Swimlane-only at one level, which is the one diagnostic shape that joins. */
 CallConfig swimlane_config(int32_t level) {
     CallConfig config;
@@ -1350,6 +1372,30 @@ TEST(ChipRunLaneCallerBuffersTest, AFailedBorrowLeavesNoQueuedRunBehind) {
     lane.close();
     worker.finalize();
 }
+
+class L0CaptureFailureTest : public testing::TestWithParam<int> {};
+
+TEST_P(L0CaptureFailureTest, ReleasesBuffersAndAllowsNextRun) {
+    ChipWorker worker;
+    prime_worker(worker);
+    prime_caller_buffers(worker);
+    ChipRunLane lane(worker);
+    ChipRun first = submit(lane, 101, 0, true, device_args());
+    g_finalize_rc = GetParam();
+    EXPECT_THROW(first.wait_until(ChipRun::Deadline::max()), L0CaptureFailed);
+    EXPECT_FALSE(first.lane_poisoned());
+    g_finalize_rc = 0;
+    ChipRun second = submit(lane, 102, 0, true, device_args());
+    EXPECT_TRUE(second.wait_until(ChipRun::Deadline::max()));
+    EXPECT_EQ(g_released, (std::vector<std::pair<uint64_t, int>>{{1, 0}, {1, 0}}));
+    lane.close();
+    worker.finalize();
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    OrdinaryWorker, L0CaptureFailureTest,
+    testing::Values(SIMPLER_RUNTIME_ERR_L0_INITIALIZATION, SIMPLER_RUNTIME_ERR_L0_PUBLICATION)
+);
 
 TEST(ChipRunLaneCallerBuffersTest, AnUnprovenLastConsumerKeepsTheReference) {
     ChipWorker worker;

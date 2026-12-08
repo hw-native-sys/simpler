@@ -17,6 +17,7 @@
 
 #include "common/unified_log.h"
 #include "common/kernel_args.h"
+#include "common/l0_profiling.h"
 #include "common/platform_config.h"
 #include "aicpu/platform_entry_args.h"
 #include "aicpu/runtime_launch_view.h"
@@ -94,6 +95,10 @@ static void bind_platform_task(KernelArgs *k_args) {
     set_chip_swimlane_recorded_window(
         SIMPLER_GET_DFX_FLAG(k_args->enable_profiling_flag, SIMPLER_DFX_FLAG_SWIMLANE_RECORDED_WINDOW)
     );
+    static_assert((SIMPLER_DFX_FLAG_L0_SWIMLANE & SIMPLER_DFX_FLAG_SWIMLANE_RECORDED_WINDOW) == 0);
+    set_l0_swimlane_enabled(
+        SIMPLER_GET_DFX_FLAG(k_args->enable_profiling_flag, SIMPLER_DFX_FLAG_L0_SWIMLANE), k_args->run_result_epoch
+    );
     set_platform_pmu_base(k_args->pmu_data_base);
     set_platform_pmu_run_terminal(k_args->pmu_run_terminal_bank);
     set_pmu_enabled(SIMPLER_GET_DFX_FLAG(k_args->enable_profiling_flag, SIMPLER_DFX_FLAG_PMU));
@@ -144,6 +149,19 @@ static int execute_platform_task(void *arg, Runtime *runtime, const PlatformEntr
     return rc;
 }
 
+// The entry gate calls this once, before any scheduler can dispatch a task.
+struct L0HandoffEntry {
+    NativeInvocationEntry &invocation;
+    const KernelArgs &args;
+
+    static int32_t initialize(void *context) {
+        const auto &entry = *static_cast<const L0HandoffEntry *>(context);
+        const int rc = NativeInvocationEntry::initialize(&entry.invocation);
+        if (rc != 0) return rc;
+        return handoff_l0_capture(entry.args.l0_handoff_slot, entry.args.run_result_epoch, entry.args.regs);
+    }
+};
+
 extern "C" __attribute__((visibility("default"))) int simpler_aicpu_exec(void *arg) {
     if (arg == nullptr) return -1;
     auto *args = static_cast<KernelArgs *>(arg);
@@ -169,9 +187,11 @@ extern "C" __attribute__((visibility("default"))) int simpler_aicpu_exec(void *a
         runtime_view.execution_image_bytes(),
         rejected_payload ? -1 : 0
     };
+    L0HandoffEntry handoff{invocation, *args};
     const auto entry = platform_aicpu_entry_gate_filter(
         runtime->get_aicpu_allowed_cpus(), runtime->get_aicpu_allowed_cpu_count(), invocation.callbacks,
-        invocation.initializer()
+        args->l0_handoff_slot ? AicpuEntryGateInitializer{L0HandoffEntry::initialize, &handoff} :
+                                invocation.initializer()
     );
     return invocation.complete(
         entry,
@@ -188,18 +208,20 @@ extern "C" __attribute__((visibility("default"))) int simpler_aicpu_exec(void *a
 }
 
 /**
- * AICPU per-device init entry point.
+ * AICPU device initialization and sampler configuration entry point.
  *
- * Launched at worker init (before any register_callable / exec), this latches
- * the per-device invariants into the resident AICPU SO globals. It is launched
- * again only when first-use provisioning adds an async-DMA workspace. Because
- * the inner SO stays dlopen'd across launches, the latest values survive every
- * subsequent per-task launch.
+ * Device initialization latches configuration into the resident AICPU SO at
+ * worker init and when async-DMA workspaces are provisioned. A request with
+ * a nonzero l0_capture.core_count configures only the sampler before a run.
  *
  * @param arg Pointer to an InitArgs payload
  * @return 0 on success, non-zero on error
  */
 extern "C" __attribute__((visibility("default"))) int simpler_aicpu_init(void *arg) {
+    if (arg != nullptr) {
+        auto *args = static_cast<InitArgs *>(arg);
+        if (args->l0_capture.core_count != 0) return configure_l0_capture(args->l0_capture);
+    }
     init_log_switch();
     if (arg == nullptr) {
         LOG_ERROR("%s", "Invalid init kernel arguments: null pointer");

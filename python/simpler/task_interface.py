@@ -82,6 +82,7 @@ from _task_interface import (  # pyright: ignore[reportMissingImports]
     DataType,
     DeviceMemoryInfo,
     ExecutionContextRefused,
+    L0CaptureFailed,
     ProvenanceTable,
     RunPreparationRefused,
     RuntimeEnv,
@@ -239,6 +240,7 @@ __all__ = [
     "DataType",
     "DeviceMemoryInfo",
     "ExecutionContextRefused",
+    "L0CaptureFailed",
     "RunPreparationRefused",
     "get_element_size",
     "get_dtype_name",
@@ -2041,10 +2043,10 @@ class ChipWorker:
         Returns ``None``. Per-stage run timing is emitted as ``[STRACE]`` log
         markers by the platform — see ``docs/dfx/host-trace.md``.
 
-        Keep tensor backing storage alive through return. TaskArgs imports are
-        released after native success; a native-call error retains them and
-        refuses further public runs until finalize() succeeds. This retains
-        mappings, not ownership of the caller's allocation.
+        Keep tensor backing storage alive through return. Success,
+        RunPreparationRefused and L0CaptureFailed release TaskArgs imports.
+        Other native errors retain the mappings and require successful
+        finalize() before another public run.
         """
         with self._run_lock:
             state = self._resolve_handle(handle)
@@ -2081,11 +2083,9 @@ class ChipWorker:
                 except BaseException:
                     self._close_argument_imports()
                     raise
-            # Only a proven pre-execution refusal releases imports on an error;
-            # other native exceptions keep them through successful teardown.
             try:
                 self._impl.run(int(state.slot_id), args, config)
-            except RunPreparationRefused:
+            except (RunPreparationRefused, L0CaptureFailed):
                 self._close_argument_imports()
                 raise
             self._close_argument_imports()

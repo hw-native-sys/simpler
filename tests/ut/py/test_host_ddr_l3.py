@@ -17,7 +17,14 @@ import pytest
 from simpler.buffer import ImportContext, ImportRegistry, create_host_shared_buffer, mint_owner_instance_id
 from simpler.comm_endpoints import DEVICE_AICPU
 from simpler.host_ddr_l3 import ChildHostMappings, ParentHostMappings, _Action, _decode, _encode
-from simpler.task_interface import AddressSpace, DataType, TaskArgs, TensorTransfer, _materialize_chip_task_args
+from simpler.task_interface import (
+    AddressSpace,
+    CallConfig,
+    DataType,
+    TaskArgs,
+    TensorTransfer,
+    _materialize_chip_task_args,
+)
 
 
 def args_for(tensor, transfer=TensorTransfer.MAP):
@@ -511,7 +518,7 @@ def test_actual_child_submit_maps_before_native_admission_and_preserves_proofs(g
         identity=key,
         pending_args=args,
         cid=1,
-        config=SimpleNamespace(output_prefix=""),
+        config=CallConfig(),
         provenance=SimpleNamespace(_asdict=lambda: {}),
         entry_addr=0,
         entry_buf=None,

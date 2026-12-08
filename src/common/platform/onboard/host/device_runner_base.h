@@ -1692,6 +1692,7 @@ public:
             join(other.join),
             physical_complete(other.physical_complete),
             retirement_diagnostics_rc(other.retirement_diagnostics_rc),
+            retirement_device_rc(other.retirement_device_rc),
             scheduler_runtime_mode(other.scheduler_runtime_mode),
             aicpu_fault_watch(std::exchange(other.aicpu_fault_watch, false)),
             aicpu_fault_sdk_rc(other.aicpu_fault_sdk_rc) {}
@@ -1765,6 +1766,9 @@ public:
         NativeRunJoin join{};
         bool physical_complete{false};
         int retirement_diagnostics_rc{0};
+        // Sticky device failure discovered during retirement, after the run
+        // boundary completed. Later poll/wait calls must preserve this result.
+        int retirement_device_rc{0};
         uint32_t scheduler_runtime_mode{0};
         bool aicpu_fault_watch{false};
         int aicpu_fault_sdk_rc{0};
@@ -2005,6 +2009,12 @@ public:
      * `InitArgs` carries no such field needs — the base fills the common ones.
      */
     virtual void fill_init_arch_fields(InitArgs & /*init_args*/) {}
+
+    // L0 has a device-wide sampler and per-run GM backing on A5 TMR.
+    virtual int validate_l0_ring_size(uint32_t /*requested_mib*/) const { return 0; }
+    virtual bool l0_can_admit_joined_run() const { return false; }
+    virtual bool withdraw_l0_run(uint64_t /*run_epoch*/) noexcept { return true; }
+    virtual bool flush_l0_runs(int /*timeout_ms*/, std::string * /*error*/) { return true; }
 
     /**
      * Cross-run retention for the DepGen collector, which lives on the arch
@@ -2576,7 +2586,7 @@ protected:
      * still submitted nothing and can roll back.
      */
     int arm_run_fence(const PreparedExecution &prepared);
-    int queue_run_entry(PreparedExecution &prepared, LaunchProgressSink &sink);
+    int queue_run_entry(PreparedExecution &prepared, LaunchProgressSink &sink, std::function<int()> after_publish = {});
     int queue_caller_exit(const PreparedExecution &prepared);
     RunStreams borrowed_run_streams() const;
 

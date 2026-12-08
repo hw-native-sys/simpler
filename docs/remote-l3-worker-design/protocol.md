@@ -18,7 +18,7 @@ versioned frame header:
 ```text
 FrameHeader:
   magic = "SLR3"
-  version = 5
+  version = 6
   frame_type =
     HELLO | TASK | CONTROL | CONTROL_REPLY | COMPLETION | HEALTH | SHUTDOWN | PEER_CANCEL
   session_id
@@ -69,24 +69,29 @@ Encoding rules:
 - Reserved fields must be written as zero and rejected when non-zero unless a
   later protocol version assigns them.
 
-`CallConfigWire v2` encodes the current `CallConfig` fields explicitly (v1
-carried a leading `block_dim: int32`, dropped when a run became
-whole-device):
+SLR3 v6 encodes the following `CallConfigWire` fields in order.
+Every TASK carries both the L0 switch and the per-physical-subcore ring size.
+A size of zero leaves the size unspecified. Positive sizes are expressed in MiB.
 
 ```text
 aicpu_thread_num: int32
 enable_chip_swimlane: int32
+enable_l0_swimlane: int32
 enable_dump_args: int32
 enable_pmu: int32
 enable_dep_gen: int32
 enable_scope_stats: int32
+l0_ring_size_mib: int32
 output_prefix: string(max=1024)
 ```
 
 The local codec implementation in `src/common/hierarchical/remote_wire.*`
 encodes these fields explicitly and rejects drift through decode-time bounds
-checks. The local fork/shm mailbox continues to memcpy the packed `CallConfig`
-POD because it is same-binary IPC, not the cross-host protocol.
+checks. The local fork/shm mailbox copies the packed `CallConfig` directly.
+Mailbox task protocol v8 adds `enable_l0_swimlane` at byte offset 8 and
+`l0_ring_size_mib` at byte offset 28. This moves `runtime_env` from offset
+24 to 32 and shifts `output_prefix` by eight bytes. The v7 and v8 mailbox
+layouts are incompatible.
 
 A remote TASK argument is a `TensorWire`, defined with the rest of the TASK
 payload below.
@@ -130,7 +135,7 @@ frames.
 
 ```text
 callable_hash_digest: uint8[32]
-config: CallConfigWire v1
+config: CallConfigWire
 args: RemoteTaskArgsWire
 ```
 
@@ -157,7 +162,7 @@ encoded frame through `RemoteL3Transport`. The simulation session runner
 resolves the digest in its dispatcher registry, materializes the sidecar
 descriptors, and calls `inner_worker.run()`.
 
-`RemoteTaskArgsWire` in SLR3 v5 contains:
+`RemoteTaskArgsWire` in SLR3 v6 contains:
 
 ```text
 tensor_count: uint32

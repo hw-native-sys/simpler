@@ -43,6 +43,177 @@ Analysis CLIs that consume these outputs are documented in
 | [dep_gen](dep-gen.md) | Complete per-submit dependency graph, tensor-annotated |
 | [Scope Stats](scope-stats.md) | Per-scope resource-usage peaks (ring fill, dep pool) |
 
+## A5 L0 hardware capture
+
+Onboard A5 `tensormap_and_ringbuffer` and `host_build_graph` support hardware L0 capture. Pass
+`--enable-l0-swimlane` to a scene test, or set `CallConfig.enable_l0_swimlane = True`
+and provide an output prefix. Each enabled run writes its own
+`l0_dfx_capture/l0_raw/run_<epoch>/manifest.json` and `core_*.bin` files.
+
+Set `--l0-ring-size-mib 96` alongside `--enable-l0-swimlane` to request a
+96 MiB payload ring per physical sub-core. The Python equivalent is
+`config.l0_ring_size_mib = 96`. The first L0-enabled run chooses the size
+for the worker. Zero (the default) selects 32 MiB on first use and inherits
+the chosen size on subsequent runs. Explicit sizes are whole MiB from 1 to
+4095, subject to available device memory. Requesting a different explicit size
+on a later enabled run returns an error. Use a new worker to change the size.
+
+The first L0 request allocates the device buffers and opens the HAL channels.
+An ordinary worker uses one set. A worker with `collect_across_runs=True` reserves
+two sets on the first request. Each set holds one run. Its rings consume
+`physical_subcores × (ring_size_mib × 1 MiB + 64 KiB)` of GM, plus a small
+address table, snapshots and per-core status. The paired GM allocation also
+reserves a 4-byte stop acknowledgement beyond both rings. With 108 sub-cores and the default
+size the rings use about 3.38 GiB per set. Subsequent runs reuse these allocations
+and the open channels until worker teardown. The paired allocation can include alignment
+padding so a live base switch changes a single 32-bit register. Runs with L0 disabled
+do not acquire a slot.
+
+With retained collection and two execution slots, matching L0-enabled runs can
+queue together. The first configuration follows the A5 sampler startup sequence.
+HAL channels stay open between runs. After the predecessor's execution event,
+the next collected run switches GM on the previously verified sub-cores.
+
+For each participating core, the capture must cover the interval from the start
+of its first task kernel through the end of its last task kernel in the run.
+Samples before the first kernel starts or after the last kernel finishes may be
+discarded. A small margin at either end of the saved interval is acceptable.
+
+In both ordinary and retained mode, the scheduler records each core's write
+pointer and byte count after its handshake and before its first business kernel
+can be dispatched. Task sampling starts from that cursor even if setup samples
+have already wrapped the ring. In retained mode the first configuration enables
+`GLOBAL_EN`. At retirement the collector records the end cursor and leaves the
+sampler running. The next collected run carries its GM slot in the business AICPU
+launch. One thread switches GM before the entry gate releases the schedulers. Each
+participating core then records a fresh start cursor after handshake. Samples
+written between the two windows can be discarded.
+Only session teardown clears `GLOBAL_EN` on the verified cores.
+
+**A5 TMR stop/restart experiment.** With the HAL channels open, clearing
+`GLOBAL_EN` left physical core 0's entire 16 MiB ring plus its 64 KiB tail
+unchanged at both the 100 ms and 1 s checks after the first host readback.
+The first run captured 20,901,920 bytes. After switching GM and setting
+`GLOBAL_EN` to 1, the second run computed the expected result, but all 96
+participating cores had identical start and end write pointers and the capture
+contained zero bytes. Check for new task data when validating a restart;
+the enable bit read back as 1 in this case.
+
+On HBG the calendar leader samples the reported physical cores before publishing
+START and takes the end snapshot after graph completion
+and retirement of all participating cores. A failed graph also takes its terminal
+snapshot once all participating cores have retired. The saved range lies between
+these cursors and includes any idle time between tasks on the same core.
+
+The host copies the selected range asynchronously. An output slot remains reserved
+through copy and publication, and both GM allocations remain live until session
+teardown. During fault recovery the runner stops and joins the host writer
+before attempting a device reset. L0 keeps its GM and channel references
+until the runner confirms that reset, then discards them without device calls.
+A continuous manifest records run retirement separately from producer
+stop, and gives each participating core's start and end cursors. A counter wrap,
+overrun or ambiguous ring boundary can make a core's range incomplete. Before the first
+kernel, the collector places a reserved trace word just behind each participating
+core's start cursor, outside the tail that an early wrap can skip.
+After copying the range, the host reads that word again. If it changed, or if
+the selected range itself includes the word, the host discards that core's
+bytes and marks its capture incomplete (`capture_error=3`). A window
+starting at a task cursor can contain only STATE records. Their cycle deltas give
+timing relative to that core's cursor. The standard converter needs a hardware
+START_STAMP for an absolute timeline.
+On a level-3 worker with local chip children, call `worker.flush_diagnostics()`
+before reading retained files. For a level-2 worker with retained collection,
+read the files after `worker.close()` returns. An ordinary worker stops its
+sampler and collects synchronously per run. If the device reports out of memory for the default ring,
+the kernels still execute and their outputs are copied back. Observing the run then
+raises `simpler.task_interface.L0CaptureFailed` with an initialization error.
+If the caller requests an explicit ring size and its allocation runs out of
+memory, preparation returns the allocation error before kernel submission.
+A device allocation fault such as a driver error propagates before business
+kernel submission and quarantines the affected worker.
+A file publication failure raises the same exception with a publication error.
+A run exporting zero bytes across all cores also reports a capture failure,
+even if transport completed. Its manifest remains available for diagnosis.
+A healthy worker can collect again on its next run.
+
+Set `OUTPUT_PREFIX` to the capture's output prefix. This command decodes run
+epoch 1 and writes a Chrome Trace Event JSON file.
+
+```bash
+python -m simpler_setup.tools.l0_swimlane_converter "$OUTPUT_PREFIX/l0_dfx_capture/l0_raw/run_1" \
+    --decoder-library build/lib/a5/onboard/tensormap_and_ringbuffer/libhost_runtime.so
+```
+
+Open the generated `l0_swimlane_trace.json` in Perfetto or a compatible trace
+viewer as a standalone timeline. L0 timestamps use the absolute device system
+counter. The chip swimlane uses a time origin relative to the capture or maps
+device timestamps onto the host timeline. To combine them, establish an explicit
+clock mapping and check the first and last known tasks in a paired capture.
+
+`core_*.events.json` archives can also be converted without the decoder
+library. Cached events use the system counter frequency and per-core AIC or AIV
+frequency from the capture manifest. Rerun with `--decoder-library` after changing
+a clock or replacing raw files. When raw files are present, the converter also
+checks their SHA-256 against the cached events. If only some core clocks are
+available, the trace keeps their timed intervals and lists the remaining core
+IDs in `metadata.untimed_cores`. If every exported core lacks a clock, conversion fails.
+
+Capture copies data only after execution and is intended for small kernels.
+Long runs can overwrite the ring and lose samples. Inspect the manifest and
+trace completeness metadata. A core with an invalid range or unknown type is
+marked incomplete if its samples cannot be exported. If device readback fails
+after the collector has read the per-core status, the incomplete manifest
+identifies the streams it already copied. An unconfirmed sampler stop requires
+a device reset before reuse. AICores keep producing samples while polling
+their idle loops, even when they have no task. Hardware sleep produces only
+a small amount of data.
+
+### Measured A5 capture sizes
+
+These single-run measurements from 2026-12-07 used continuous capture with the
+default glitch filter level 0. Each device reserved two GM slots, with a 64 MiB
+payload ring per physical sub-core in each slot. There were 108 physical slots
+and 96 participating sub-cores per device. The two slots together reserved
+13.5 GiB of ring payload per device, plus tail space, alignment and metadata.
+The table counts only the raw bytes exported between each participating core's
+start and end cursors, including any margin around its kernels.
+
+| Workload and scale | Raw data for one run | Largest raw file from one core |
+| ------------------ | -------------------: | -----------------------------: |
+| Paged Attention Case1, TMR, one A5. Batch 256, context 8192, 16 query heads, one KV head, head dimension 128, page size 128. The run dispatched 65,536 compute tasks. | 2,892,824,800 B (2.69 GiB) | 29.27 MiB |
+| DeepSeek V4.1 Flash DSpark K5, HBG, two A5s. One speculative decode step through the target model, draft model and token acceptance. Each rank had 12 active requests with 8192 history tokens each. | 119,144,096 B (113.62 MiB) total. Rank 0 produced 57.10 MiB and rank 1 produced 56.52 MiB. | 1.13 MiB on rank 0, 1.12 MiB on rank 1 |
+
+Both workloads passed their numerical checks. Every participating core's raw
+file length matched its cursor delta, and all three device manifests reported
+complete capture and transport. The Paged Attention TMR job returned a nonzero
+exit code after computation because the test driver called the level-3 flush API
+on a level-2 worker. Worker close published the files. The HBG attempt at the
+same Paged Attention shape failed before dispatch when allocating 16,385 SoC
+SRAM counters.
+
+For DeepSeek, all 192 participating cores had forward-moving write pointers.
+Each raw file length matched its pointer delta and lay between the lower and
+upper byte-count deltas from the start and end snapshots. The largest upper
+bound on either rank was 1,184,992 bytes (1.77% of its 64 MiB ring). The
+observed counters did not decrease, and every end pointer was inside the
+ring. These observations give no indication of a wrap inside the task window.
+Two endpoint snapshots alone cannot rule out a whole 32-bit counter rollover.
+
+Paged Attention covered 2,097,152 history-token positions across 256 requests.
+DeepSeek covered 196,608 across both ranks in one speculative decode step;
+the 8192 history tokens per request were already present in KV storage.
+These counts describe the inputs. The captures came from different runtimes
+and the DeepSeek L0 files do not provide a dynamic kernel-dispatch count.
+
+Both captures contained four-byte STATE words. In Paged Attention, 99.89% of
+adjacent record pairs on the same core switched between all units idle and only
+SCALAR busy. For DeepSeek, those pairs accounted for 27.21% and 27.42% on the
+two ranks. These are fractions of record pairs. Ring sizing depends on how
+many bytes the busiest core writes during the window.
+
+Workload definitions are in the [Paged Attention Case1 scene](../../examples/a5/tensormap_and_ringbuffer/paged_attention/test_paged_attention.py)
+and the [DeepSeek K5 fixture](../../tests/st/a5/host_build_graph/deepseek_v41_full_model/README.md).
+
 ## Related, outside this directory
 
 | Document | What it covers |

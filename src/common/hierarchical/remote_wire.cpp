@@ -421,10 +421,12 @@ std::vector<uint8_t> encode_call_config(const CallConfig &config) {
     std::vector<uint8_t> out;
     put_i32(out, config.aicpu_thread_num);
     put_i32(out, config.enable_chip_swimlane);
+    put_i32(out, config.enable_l0_swimlane);
     put_i32(out, config.enable_dump_args);
     put_i32(out, config.enable_pmu);
     put_i32(out, config.enable_dep_gen);
     put_i32(out, config.enable_scope_stats);
+    put_i32(out, config.l0_ring_size_mib);
     put_string(out, call_config_prefix(config), MAX_STRING_BYTES, "CallConfig.output_prefix");
     return out;
 }
@@ -433,10 +435,12 @@ CallConfig decode_call_config(const uint8_t *data, size_t size, size_t &offset) 
     CallConfig config{};
     config.aicpu_thread_num = get_i32(data, size, offset);
     config.enable_chip_swimlane = get_i32(data, size, offset);
+    config.enable_l0_swimlane = get_i32(data, size, offset);
     config.enable_dump_args = get_i32(data, size, offset);
     config.enable_pmu = get_i32(data, size, offset);
     config.enable_dep_gen = get_i32(data, size, offset);
     config.enable_scope_stats = get_i32(data, size, offset);
+    config.l0_ring_size_mib = get_i32(data, size, offset);
     std::string prefix = get_string(data, size, offset, MAX_STRING_BYTES, "CallConfig.output_prefix");
     ensure(prefix.size() < sizeof(config.output_prefix), "remote_wire: CallConfig.output_prefix is too long");
     std::memset(config.output_prefix, 0, sizeof(config.output_prefix));
@@ -612,9 +616,12 @@ std::vector<uint8_t> encode_remote_task_args(const RemoteTaskArgsWire &args) {
                 transfer = host_inline_transfer(desc.flags);
             }
         }
-        ensure(
-            args.transfers[i] == transfer, "remote_wire: tensor transfer cannot be represented by the remote protocol"
-        );
+        if (args.transfers[i] != transfer) {
+            throw std::runtime_error(
+                "remote_wire: tensor transfer cannot be represented by protocol version " +
+                std::to_string(PROTOCOL_VERSION)
+            );
+        }
     }
     std::vector<uint8_t> out;
     put_u32(out, static_cast<uint32_t>(args.tensors.size()));

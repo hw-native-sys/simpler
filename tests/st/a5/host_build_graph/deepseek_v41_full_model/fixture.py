@@ -157,7 +157,17 @@ class Fixture:
                 seeds[index] = seed
                 self.expected_bonus.append(_uniform_bonus_id(seed, positions[index], self.vocab))
 
-    def config(self, *, output_prefix=None, graph=False, trace_level=0, dump_args=0, pmu=0):
+    def config(
+        self,
+        *,
+        output_prefix=None,
+        graph=False,
+        trace_level=0,
+        dump_args=0,
+        pmu=0,
+        l0_swimlane=False,
+        l0_ring_size_mib=0,
+    ):
         config = CallConfig()
         config.runtime_env.ring_heap = self.ring_heap
         config.runtime_env.ring_dep_pool = self.ring_dep_pool
@@ -167,6 +177,8 @@ class Fixture:
             config.enable_chip_swimlane = trace_level
             config.enable_dump_args = dump_args
             config.enable_pmu = pmu
+            config.enable_l0_swimlane = l0_swimlane
+            config.l0_ring_size_mib = l0_ring_size_mib
         return config
 
     def _tensor(self, domains, rank, descriptor):
