@@ -296,7 +296,7 @@ struct CalendarGraphRowTest : CalendarDeferTest {
 
     bool execute() {
         return percounter_calendar_execute_range<true, true>(
-            producer, reinterpret_cast<const uint8_t *>(&program), sizeof(program), range, 0, 5, 0
+            producer, reinterpret_cast<const uint8_t *>(&program), sizeof(program), range, 0, 5
         );
     }
 

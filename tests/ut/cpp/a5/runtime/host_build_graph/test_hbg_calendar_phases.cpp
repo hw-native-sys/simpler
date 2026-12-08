@@ -2433,63 +2433,6 @@ TEST(CalendarPhases, UnifiedImageFusesInternalProducersAndAliasesTheSoleSink) {
         }
 }
 
-TEST(CalendarPhases, UnifiedImageEmitsPeerAndSpmdHintsForGraphRows) {
-    constexpr uint32_t clusters = 4;
-    for (bool spmd : {false, true}) {
-        const BodyTaskShape diamond[]{
-            {1, false, false, 1, 1}, {2, false, false, 1, 1}, {2, false, false, 1, 1}, {1, false, false, 1, 1}
-        };
-        const BodyTaskShape chain[]{
-            {2, false, false, clusters, clusters},
-            {1, false, false, clusters, clusters},
-            {2, true, false, clusters, clusters}
-        };
-        const int32_t diamond_offsets[]{0, 0, 1, 2, 4};
-        const int32_t diamond_edges[]{0, 0, 1, 2};
-        const int32_t chain_offsets[]{0, 0, 1, 2};
-        const int32_t chain_edges[]{0, 1};
-        HostGraphTemplate body;
-        ASSERT_EQ(
-            build_graph_template(
-                spmd ? chain : diamond, spmd ? 3 : 4, spmd ? chain_offsets : diamond_offsets,
-                spmd ? chain_edges : diamond_edges, spmd ? 2 : 4, clusters * 3, &body
-            )
-                .status,
-            TemplateStatus::OK
-        );
-        const std::vector<std::vector<int32_t>> fanins{{}, {0}};
-        auto outer = cube_tasks(fanins);
-        outer[0].graph_invocation = 0;
-        const GraphInvocationInput invocation{0, 0};
-        const GraphPlanInput graphs{&body, 1, &invocation, 1};
-        CalendarPhase phase;
-        ASSERT_TRUE(plan_unified_calendar_phase(outer, graphs, &phase));
-        auto plan = std::make_shared<CalendarPlan>();
-        ASSERT_TRUE(build_static_calendar(phase.tasks, clusters, {}, plan.get()));
-        RangeCalendarImage image;
-        ASSERT_TRUE(build_range_calendar({{&phase, plan, false}}, graphs, outer.size(), clusters, &image));
-        if (spmd) {
-            EXPECT_GE(image.peer_spmd_edges, 1U);
-            EXPECT_GE(image.peer_spmd_wait_rows, 1U);
-        } else {
-            EXPECT_EQ(image.peer_double_waits, 1U);
-        }
-        const auto header = image.load<CalendarRangeHeader>(0);
-        bool found = false;
-        for (uint32_t i = 0; i < header.range_count; ++i) {
-            const auto range = image.load<CalendarRange>(header.range_offset + i * sizeof(CalendarRange));
-            for (uint32_t j = 0; j < range.row_count; ++j) {
-                const auto row = image.load<CalendarExecutionRow>(range.rows_offset + j * sizeof(CalendarExecutionRow));
-                if ((row.dispatch_and_barriers & CALENDAR_EXEC_GRAPH_BODY) != 0) {
-                    EXPECT_EQ(row.flags & CALENDAR_EXEC_SINK, 0);
-                    found |= (row.flags & (spmd ? CALENDAR_EXEC_SPMD_WAIT : CALENDAR_EXEC_PEER)) != 0;
-                }
-            }
-        }
-        EXPECT_TRUE(found);
-    }
-}
-
 TEST(CalendarPhases, UnifiedOuterSinkMultiSinkGraphUsesDirectBodySinksAndPlainCalls) {
     constexpr uint32_t clusters = 2;
     HostGraphTemplate body;
@@ -2635,7 +2578,7 @@ TEST(CalendarPhases, UnifiedGraphSinkSharesInputsAcrossTheShellBoundary) {
     RangeCalendarImage image;
     std::array<SchedulerTaskMetadata, 2> pmu{};
     pmu[1].kernel_ids[1] = 23;
-    ASSERT_TRUE(build_range_calendar({{&phase, plan, false}}, graphs, outer.size(), 1, &image, pmu.data(), false));
+    ASSERT_TRUE(build_range_calendar({{&phase, plan, false}}, graphs, outer.size(), 1, &image, pmu.data()));
     ASSERT_TRUE(image.uses_cluster_input_share);
     const auto header = image.load<CalendarRangeHeader>(0);
     ASSERT_EQ(header.range_count, 3U);
