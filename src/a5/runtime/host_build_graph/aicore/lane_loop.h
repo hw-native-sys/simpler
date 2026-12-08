@@ -299,9 +299,18 @@ inline __aicore__ bool percounter_prepare_kernel_call(
 ) {
     ProfileScope scope(cfg.scalar, ProfilePhase::BindContext, entry);
     const __gm__ volatile CalendarDispatch &binding = dispatch;
-    const uint64_t function = binding.kernel_entry;
+    uint64_t function = binding.kernel_entry;
     auto *payload = reinterpret_cast<__gm__ DispatchPayload *>(binding.args_address);
-    if (function == 0 || payload == nullptr) {
+    if (__builtin_expect(function == 0 || payload == nullptr, false)) {
+        // Unified calendars interleave ordinary and Graph body dispatches.
+        // Hardware prefetch from an adjacent ordinary dispatch can cache a
+        // zeroed Graph line before AICPU flushes it; invalidate once and retry.
+        percounter_observe_cache_line(const_cast<__gm__ CalendarDispatch *>(&dispatch));
+        percounter_memory_barrier();
+        function = binding.kernel_entry;
+        payload = reinterpret_cast<__gm__ DispatchPayload *>(binding.args_address);
+    }
+    if (__builtin_expect(function == 0 || payload == nullptr, false)) {
         percounter_fail(
             cfg, SchedulerGraphResult::INVALID_CALLABLE, extra.task_id, row_flags & CALENDAR_EXEC_ROLE_MASK
         );
