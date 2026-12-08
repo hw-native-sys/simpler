@@ -173,6 +173,23 @@ TEST_F(ResumableDumpTest, PausedLaneDoesNotBlockAnotherProducer) {
     EXPECT_TRUE(dump_arg_abandon(&a));
 }
 
+TEST_F(ResumableDumpTest, SmallerRunRejectsWritesToRemovedLane) {
+    for (int lane = 0; lane < 2; ++lane) {
+        dump_args_flush(lane);
+        dump_args_close_run(lane);
+    }
+    set_platform_run_result(0, 124);
+    dump_args_init(1, DumpArgsLevel::FULL);
+
+    EXPECT_EQ(dump_arg_record(1, tensor()), -1);
+    EXPECT_EQ(meta[1]->count, 0u);
+    EXPECT_EQ(states[1]->arena_write_offset, 0u);
+
+    ASSERT_EQ(dump_arg_record(0, tensor()), 0);
+    EXPECT_EQ(meta[0]->run_epoch, 124u);
+    EXPECT_EQ(meta[0]->count, 1u);
+}
+
 TEST_F(ResumableDumpTest, ArenaPressureWaitsWithoutRefusalsOrOverwrite) {
     states[0]->arena_size = 32;
     ASSERT_EQ(dump_arg_record(0, tensor()), 0);

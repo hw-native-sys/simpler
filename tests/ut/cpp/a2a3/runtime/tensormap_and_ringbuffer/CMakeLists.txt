@@ -37,6 +37,21 @@ a2a3_tmr_case(test_entry_cache_deinit.cpp NO_OBJS
     COMPILE_OPTIONS -ffunction-sections -fdata-sections
     LINK_OPTIONS ${_retirement_gc_link_option}
     LINK a2a3_ut_support ${CMAKE_DL_LIBS})
+# Observe the diagnostic buffer at the platform retirement boundary.
+a2a3_tmr_case(test_timeout_shutdown_dump.cpp NO_OBJS
+    SOURCES ${A2A3_RUNTIME_DIR}/scheduler/scheduler_cold_path.cpp
+        ${A2A3_RUNTIME_DIR}/shared/runtime.cpp
+        ${SIMPLER_COMMON_PLATFORM_DIR}/shared/aicpu/args_dump_aicpu.cpp
+        ${SIMPLER_COMMON_PLATFORM_DIR}/shared/aicpu/device_run_result_base_aicpu.cpp
+        ${SIMPLER_COMMON_PLATFORM_DIR}/shared/aicpu/chip_swimlane_collector_aicpu.cpp
+        ${SIMPLER_COMMON_PLATFORM_DIR}/shared/aicpu/device_phase_aicpu.cpp
+        ${SIMPLER_COMMON_PLATFORM_DIR}/sim/aicpu/platform_aicpu_affinity.cpp
+    DEFINES SIMPLER_DFX=1
+    COMPILE_OPTIONS -ffunction-sections -fdata-sections
+    LINK_OPTIONS ${_retirement_gc_link_option}
+    LINK a2a3_ut_support
+    TIMEOUT 30)
+
 # The onboard kernel entry uses Linux scheduling APIs.
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     a2a3_tmr_case(test_entry_cache_projection.cpp NO_OBJS

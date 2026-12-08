@@ -54,13 +54,13 @@ LoopAction SchedulerContext::handle_orchestrator_exit(
         if (orch_err == SIMPLER_ERROR_TENSOR_WAIT_TIMEOUT) {
             log_owned_dispatch_records(thread_idx, StallDumpReport::Shutdown);
         }
-        emergency_shutdown(runtime);
+        emergency_shutdown(runtime, thread_idx);
         return LoopAction::BREAK_LOOP;
     }
     int32_t sched_err = header->sched_error_code.load(std::memory_order_acquire);
     if (sched_err != SIMPLER_ERROR_NONE) {
         LOG_ERROR("Thread %d: Scheduler fatal error detected (code=%d)", thread_idx, sched_err);
-        emergency_shutdown(runtime);
+        emergency_shutdown(runtime, thread_idx);
         return LoopAction::BREAK_LOOP;
     }
 
@@ -79,10 +79,7 @@ LoopAction SchedulerContext::handle_orchestrator_exit(
     return LoopAction::NONE;
 }
 
-LoopAction SchedulerContext::check_idle_fatal_error(int32_t thread_idx, SharedMemoryHeader *header, Runtime *runtime) {
-    if (completed_.load(std::memory_order_acquire)) {
-        return LoopAction::BREAK_LOOP;
-    }
+void SchedulerContext::poll_peer_cancellation(int32_t thread_idx, SharedMemoryHeader *header) {
     const uint64_t result_base = get_platform_run_result_base();
     const uint64_t epoch = get_platform_run_result_epoch();
     if (result_base != 0 && epoch != 0) {
@@ -95,19 +92,26 @@ LoopAction SchedulerContext::check_idle_fatal_error(int32_t thread_idx, SharedMe
             header->orch_error_code.compare_exchange_strong(expected, prior, std::memory_order_acq_rel);
         }
     }
+}
+
+LoopAction SchedulerContext::check_idle_fatal_error(int32_t thread_idx, SharedMemoryHeader *header, Runtime *runtime) {
+    if (completed_.load(std::memory_order_acquire)) {
+        return LoopAction::BREAK_LOOP;
+    }
+    poll_peer_cancellation(thread_idx, header);
     int32_t orch_err = header->orch_error_code.load(std::memory_order_acquire);
     if (orch_err != SIMPLER_ERROR_NONE) {
         LOG_ERROR("Thread %d: Fatal error detected (code=%d), sending EXIT_SIGNAL to all cores", thread_idx, orch_err);
         if (orch_err == SIMPLER_ERROR_TENSOR_WAIT_TIMEOUT) {
             log_owned_dispatch_records(thread_idx, StallDumpReport::Shutdown);
         }
-        emergency_shutdown(runtime);
+        emergency_shutdown(runtime, thread_idx);
         return LoopAction::BREAK_LOOP;
     }
     int32_t sched_err = header->sched_error_code.load(std::memory_order_acquire);
     if (sched_err != SIMPLER_ERROR_NONE) {
         LOG_ERROR("Thread %d: Scheduler fatal error detected (code=%d)", thread_idx, sched_err);
-        emergency_shutdown(runtime);
+        emergency_shutdown(runtime, thread_idx);
         return LoopAction::BREAK_LOOP;
     }
     return LoopAction::NONE;
@@ -490,6 +494,27 @@ int32_t SchedulerContext::handle_timeout_exit(
     uint64_t sched_start_ts
 #endif
 ) {
+    const auto final_status = [header]() -> int32_t {
+        if (header == nullptr) return -SIMPLER_ERROR_SCHEDULER_TIMEOUT;
+        return runtime_status_from_error_codes(
+            header->orch_error_code.load(std::memory_order_acquire),
+            header->sched_error_code.load(std::memory_order_acquire)
+        );
+    };
+    // The deadline can fall between the idle loop's cancellation polls.
+    if (header != nullptr) {
+        if (completed_.load(std::memory_order_acquire)) return final_status();
+        poll_peer_cancellation(thread_idx, header);
+        const int32_t orch_error = header->orch_error_code.load(std::memory_order_acquire);
+        if (orch_error != SIMPLER_ERROR_NONE ||
+            header->sched_error_code.load(std::memory_order_acquire) != SIMPLER_ERROR_NONE) {
+            if (orch_error == SIMPLER_ERROR_TENSOR_WAIT_TIMEOUT) {
+                log_owned_dispatch_records(thread_idx, StallDumpReport::Shutdown);
+            }
+            emergency_shutdown(runtime, thread_idx, idle_iterations, last_progress_count);
+            return final_status();
+        }
+    }
     StallClassification cls = classify_stall_reason();
     LOG_ERROR(
         "[STALL thread=%d idle_iterations=%d] TIMEOUT_EXIT after_idle_iterations=%d sub_class=%s "
@@ -501,7 +526,7 @@ int32_t SchedulerContext::handle_timeout_exit(
     );
     // Only the thread that wins the code-100 latch publishes the detail/locators,
     // keeping the host-visible sub-class consistent with the latched code.
-    if (latch_scheduler_error(header, thread_idx, SIMPLER_ERROR_SCHEDULER_TIMEOUT) && header != nullptr) {
+    if (latch_timeout_error(header, thread_idx) && header != nullptr) {
         header->sched_stall_completed.store(cls.completed, std::memory_order_relaxed);
         header->sched_stall_total.store(cls.total, std::memory_order_relaxed);
         header->sched_stall_cnt_running.store(cls.cnt_running, std::memory_order_relaxed);
@@ -515,31 +540,7 @@ int32_t SchedulerContext::handle_timeout_exit(
         // sees the locators above already settled.
         header->sched_stall_detail.store(cls.detail, std::memory_order_release);
     }
-    if (begin_emergency_shutdown()) {
-        log_owned_dispatch_records(thread_idx, StallDumpReport::Shutdown);
-        log_shutdown_stall_snapshot(thread_idx, idle_iterations, last_progress_count, "scheduler_timeout");
-#if SIMPLER_DFX
-        // Capture the in-flight kernels' partial output before signalling the
-        // cores to exit, so the dump reflects the live stuck state.
-        if (is_dump_args_enabled()) {
-            dump_running_task_outputs(
-                cores_total_num_,
-                [this](int32_t cid) {
-                    return core_exec_states_[cid].running_slot_state;
-                },
-                [this, thread_idx](const ChipTaskSlotState &slot_state) {
-                    dump_args_for_task<SUBTASK_SLOT_COUNT>(
-                        thread_idx, *slot_state.task, *slot_state.payload, slot_state.active_mask,
-                        ArgsDumpStage::AFTER_COMPLETION, [this](int32_t func_id) {
-                            return get_function_bin_addr(func_id);
-                        }
-                    );
-                }
-            );
-        }
-#endif
-        signal_emergency_shutdown(runtime);
-    }
+    emergency_shutdown(runtime, thread_idx, idle_iterations, last_progress_count);
 #if SIMPLER_DFX
     uint64_t sched_timeout_ts = get_sys_cnt_aicpu();
     aicpu_phase_set_window(
@@ -553,7 +554,7 @@ int32_t SchedulerContext::handle_timeout_exit(
     );
 #endif
 #endif
-    return -SIMPLER_ERROR_SCHEDULER_TIMEOUT;
+    return final_status();
 }
 
 #if SIMPLER_DFX
@@ -704,6 +705,14 @@ int32_t SchedulerContext::shutdown(int32_t thread_idx, Runtime *runtime) {
     const int32_t *cores = core_trackers_[thread_idx].core_ids();
     const int32_t core_num = core_trackers_[thread_idx].core_num();
     if (core_num == 0) return retirement_error();  // orchestrator threads own no core
+
+    // A peer can leave dispatch as soon as completion is published. Its own
+    // retirement must not signal a running core while the winner captures it.
+    for (;;) {
+        const auto path = shutdown_path_.load(std::memory_order_acquire);
+        if (path != ShutdownPath::PublishingTimeout && path != ShutdownPath::SchedulerTimeout) break;
+        SPIN_WAIT_HINT();
+    }
 
 #if SIMPLER_DFX
     // A fatal run ends in a host-side device reset, so counters read here would
@@ -1335,7 +1344,7 @@ void SchedulerContext::assign_own_clusters(Runtime *runtime, int32_t tidx) {
 // Abort the run on a handshake failure discovered without the all-thread barrier
 // (non-DFX path): latch completion so every scheduler thread exits its dispatch
 // loop, and broadcast exit to whatever cores did come up. Idempotent.
-void SchedulerContext::abort_and_shutdown(Runtime *runtime) { emergency_shutdown(runtime); }
+void SchedulerContext::abort_and_shutdown(Runtime *runtime) { emergency_shutdown(runtime, -1); }
 
 // Profiling-subsystem init (leader-only). pmu_aicpu_init needs every core's
 // physical_core_id, so the barrier-free init path calls this behind an
@@ -1420,11 +1429,76 @@ bool SchedulerContext::assign_cores_to_threads() {
 // claims per core, not because the per-thread path stands down: shutdown()
 // runs on every thread regardless of whether a fatal shutdown has begun.
 // =============================================================================
-bool SchedulerContext::begin_emergency_shutdown() {
+SchedulerContext::ShutdownPath SchedulerContext::reserve_shutdown_path(ShutdownPath path) {
+    ShutdownPath previous = ShutdownPath::Open;
+    while (!shutdown_path_.compare_exchange_strong(previous, path, std::memory_order_acq_rel)) {
+        if (previous != ShutdownPath::PublishingTimeout) break;
+        // Only the error-code CAS and its companion fields precede this release.
+        SPIN_WAIT_HINT();
+        previous = ShutdownPath::Open;
+    }
+    return previous;
+}
+
+bool SchedulerContext::latch_timeout_error(SharedMemoryHeader *header, int32_t thread_idx) {
+    const ShutdownPath previous = reserve_shutdown_path(ShutdownPath::PublishingTimeout);
+    if (previous == ShutdownPath::Retiring) return false;
+    const bool won = latch_scheduler_error(header, thread_idx, SIMPLER_ERROR_SCHEDULER_TIMEOUT);
+    if (previous == ShutdownPath::Open) {
+        const bool timeout = header == nullptr || header->sched_error_code.load(std::memory_order_acquire) ==
+                                                      SIMPLER_ERROR_SCHEDULER_TIMEOUT;
+        shutdown_path_.store(timeout ? ShutdownPath::SchedulerTimeout : ShutdownPath::Open, std::memory_order_release);
+    }
+    return won;
+}
+
+bool SchedulerContext::begin_emergency_shutdown(int32_t thread_idx) {
+    if (reserve_shutdown_path(ShutdownPath::Retiring) == ShutdownPath::SchedulerTimeout &&
+        (thread_idx < 0 || thread_idx >= active_sched_threads_)) {
+        return false;
+    }
     return publish_fatal_shutdown(fatal_shutdown_started_, completed_);
 }
 
-void SchedulerContext::signal_emergency_shutdown(Runtime *runtime) {
+#if SIMPLER_DFX
+void SchedulerContext::dump_timeout_outputs(int32_t thread_idx) {
+    dump_running_task_outputs(
+        cores_total_num_,
+        [this](int32_t cid) {
+            return core_exec_states_[cid].running_slot_state;
+        },
+        [this, thread_idx](const ChipTaskSlotState &slot_state) {
+            dump_args_for_task<SUBTASK_SLOT_COUNT>(
+                thread_idx, *slot_state.task, *slot_state.payload, slot_state.active_mask,
+                ArgsDumpStage::AFTER_COMPLETION, [this](int32_t func_id) {
+                    return get_function_bin_addr(func_id);
+                }
+            );
+        }
+    );
+}
+#endif
+
+void SchedulerContext::emergency_shutdown(
+    Runtime *runtime, int32_t thread_idx, int32_t idle_iterations, int32_t last_progress
+) {
+    if (!begin_emergency_shutdown(thread_idx)) return;
+    if (shutdown_path_.load(std::memory_order_acquire) == ShutdownPath::SchedulerTimeout) {
+        log_owned_dispatch_records(thread_idx, StallDumpReport::Shutdown);
+        log_shutdown_stall_snapshot(thread_idx, idle_iterations, last_progress, "scheduler_timeout");
+#if SIMPLER_DFX
+        if (is_dump_args_enabled()) dump_timeout_outputs(thread_idx);
+#endif
+        shutdown_path_.store(ShutdownPath::Retiring, std::memory_order_release);
+    } else {
+        const auto *header = sched_ != nullptr ? sched_->sm_header : nullptr;
+        const bool tensor_timeout = header != nullptr && header->orch_error_code.load(std::memory_order_acquire) ==
+                                                             SIMPLER_ERROR_TENSOR_WAIT_TIMEOUT;
+        log_shutdown_stall_snapshot(
+            -1, 0, completed_tasks_.load(std::memory_order_relaxed),
+            tensor_timeout ? "tensor_data_timeout" : "fatal_shutdown"
+        );
+    }
     // Sweeps every core rather than one thread's slice: a fatal run must not
     // depend on the owning threads reaching their own shutdown. Per-core
     // claiming keeps whatever they already retired untouched. A core still
@@ -1432,21 +1506,6 @@ void SchedulerContext::signal_emergency_shutdown(Runtime *runtime) {
     // Cores that never publish remain the host recovery path's responsibility.
     LOG_WARN("Emergency shutdown: requesting retirement of all AICores");
     (void)retire_all_cores(runtime);
-}
-
-void SchedulerContext::emergency_shutdown(Runtime *runtime) {
-    if (begin_emergency_shutdown()) {
-        int32_t orch_error = SIMPLER_ERROR_NONE;
-        if (sched_ != nullptr && sched_->sm_header != nullptr) {
-            orch_error = sched_->sm_header->orch_error_code.load(std::memory_order_acquire);
-        }
-        if (orch_error == SIMPLER_ERROR_TENSOR_WAIT_TIMEOUT) {
-            log_shutdown_stall_snapshot(-1, 0, completed_tasks_.load(std::memory_order_relaxed), "tensor_data_timeout");
-        } else {
-            log_shutdown_stall_snapshot(-1, 0, completed_tasks_.load(std::memory_order_relaxed), "fatal_shutdown");
-        }
-        signal_emergency_shutdown(runtime);
-    }
 }
 
 // =============================================================================
@@ -1563,7 +1622,7 @@ int32_t SchedulerContext::pre_handshake_init(
 int32_t SchedulerContext::post_handshake_init(Runtime *runtime) {
     if (handshake_failed_.load(std::memory_order_acquire)) {
         publish_all_retirement_cores(runtime);
-        emergency_shutdown(runtime);
+        emergency_shutdown(runtime, -1);
         return -1;
     }
 
@@ -1591,7 +1650,7 @@ int32_t SchedulerContext::post_handshake_init(Runtime *runtime) {
 
     if (!assign_cores_to_threads()) {
         publish_all_retirement_cores(runtime);
-        emergency_shutdown(runtime);
+        emergency_shutdown(runtime, -1);
         return -1;
     }
 
@@ -1715,6 +1774,7 @@ void SchedulerContext::deinit() {
     total_tasks_ = 0;
     orchestrator_done_.store(false, std::memory_order_release);
     completed_.store(false, std::memory_order_release);
+    shutdown_path_.store(ShutdownPath::Open, std::memory_order_release);
     fatal_shutdown_started_.store(false, std::memory_order_release);
     retirement_error_.store(0, std::memory_order_relaxed);
 
@@ -1783,10 +1843,10 @@ void SchedulerContext::on_orchestration_done(
     // Check for fatal error from orchestration; if so, shut down immediately.
     int32_t orch_err = 0;
     if (sched_->sm_header) {
-        orch_err = sched_->sm_header->orch_error_code.load(std::memory_order_relaxed);
+        orch_err = sched_->sm_header->orch_error_code.load(std::memory_order_acquire);
     }
     if (orch_err != SIMPLER_ERROR_NONE) {
-        emergency_shutdown(runtime);
+        emergency_shutdown(runtime, -1);
     }
 
 #if SIMPLER_DFX

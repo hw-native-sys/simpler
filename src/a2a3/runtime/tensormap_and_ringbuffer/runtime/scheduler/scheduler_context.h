@@ -199,6 +199,10 @@ private:
     std::atomic<bool> orchestrator_done_{false};
     std::atomic<bool> completed_{false};
     std::atomic<bool> fatal_shutdown_started_{false};
+    // A timeout publisher reserves the shutdown path before publishing code 100.
+    // Only a scheduler can finish that path, after capturing its running outputs.
+    enum class ShutdownPath : uint8_t { Open, PublishingTimeout, SchedulerTimeout, Retiring };
+    std::atomic<ShutdownPath> shutdown_path_{ShutdownPath::Open};
     // READY publishes completed initialization, or an opened window on startup
     // failure. REQUESTED retains an exit request before that publication. Only
     // the operation adding the second claim bit owns the core's window and return gate.
@@ -260,8 +264,12 @@ private:
 
     // Publish fatal state before completion, then elect one thread to broadcast
     // exit to every handshake'd core. Idempotent.
-    bool begin_emergency_shutdown();
-    void signal_emergency_shutdown(Runtime *runtime);
+    ShutdownPath reserve_shutdown_path(ShutdownPath path);
+    bool latch_timeout_error(SharedMemoryHeader *header, int32_t thread_idx);
+    bool begin_emergency_shutdown(int32_t thread_idx);
+#if SIMPLER_DFX
+    void dump_timeout_outputs(int32_t thread_idx);
+#endif
     // Request the named cores; an unpublished core is retired by its publisher.
     // The second-bit winner alone reads execution state and manages the window.
     int32_t retire_cores(Runtime *runtime, const int32_t *core_ids, int32_t core_num);
@@ -270,7 +278,10 @@ private:
     void publish_retirement_group(Runtime *runtime, int32_t owner_thread);
     int32_t retire_claimed_cores(Runtime *runtime, const int32_t *core_ids, int32_t core_num);
     int32_t retire_all_cores(Runtime *runtime);
-    void emergency_shutdown(Runtime *runtime);
+    void emergency_shutdown(
+        Runtime *runtime, int32_t thread_idx = -1, int32_t idle_iterations = 0, int32_t last_progress = 0
+    );
+    static void poll_peer_cancellation(int32_t thread_idx, SharedMemoryHeader *header);
 
     // =========================================================================
     // Dispatch (scheduler_dispatch.cpp)
