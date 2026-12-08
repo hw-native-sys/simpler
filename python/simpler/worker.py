@@ -100,6 +100,9 @@ from _task_interface import (  # pyright: ignore[reportMissingImports]
     _ChipRun,
     _decode_buffer_descriptor_wire,
     _DeviceBufferInUse,
+    _DeviceLeaseControlNotSent,
+    _DeviceLeaseRejected,
+    _DeviceLeaseReplyPending,
     _emit_host_span,
     _encode_buffer_descriptor_wire,
     _mailbox_load_i32,
@@ -156,7 +159,7 @@ from .buffer import (
     wrap_fork_inherited,
     wrap_vmm_window,
 )
-from .buffer_export import BufferExport
+from .buffer_export import BufferExport, DomainWindowExport
 from .callable_identity import (
     CALLABLE_HASH_DIGEST_BYTES,
     CallableHandle,
@@ -1040,8 +1043,10 @@ _DOMAIN_RELEASE_STATUS_RECLAIMED = 1
 _DOMAIN_RELEASE_STATUS_RECLAIMED_MARKER_CLEANUP_FAILED = 2
 _CTRL_ERR_MARKER_CLEANUP_FAILED = -9
 
-# Domain-allocation reply shm layout: 40-byte header + buffer_ptrs (u64).
+# Domain-allocation reply shm layout: 40-byte header + buffer_ptrs (u64), then
+# a presence byte and 128-byte Fabric handle. A zero presence byte means no handle.
 _DOMAIN_REPLY_HEADER = struct.Struct("<QQQQI4x")
+_DOMAIN_REPLY_FABRIC = struct.Struct("<B128s")
 # fields: committed (u64), device_ctx (u64), local_window_base (u64),
 #         actual_window_size (u64), buffer_count (u32), padding (4 bytes)
 assert _DOMAIN_REPLY_HEADER.size == 40
@@ -2218,7 +2223,7 @@ def _chip_descriptor_context(worker: Worker) -> tuple[str, str]:
     platform = str(worker._config.get("platform", ""))
     runtime = str(worker._config.get("runtime", ""))
     contexts: list[tuple[str, str]] = []
-    if platform or runtime:
+    if (platform or runtime) and getattr(worker, "_l4_mpi_deployment", None) is None:
         contexts.append((platform, runtime))
     for child in getattr(worker, "_next_level_workers", []):
         child_context = _chip_descriptor_context(child)
@@ -2228,7 +2233,7 @@ def _chip_descriptor_context(worker: Worker) -> tuple[str, str]:
         contexts.append((str(spec.platform), str(spec.runtime)))
     for rank in getattr(worker, "_mpi_rank_by_worker_id", {}).values():
         contexts.append((str(rank.spec.platform), str(rank.spec.runtime)))
-    for spec in getattr(worker, "_mpi_direct_worker_specs", []):
+    for spec in worker._mpi_chip_targets():
         contexts.append((str(spec.platform), str(spec.runtime)))
     if not contexts:
         return "", ""
@@ -2236,6 +2241,17 @@ def _chip_descriptor_context(worker: Worker) -> tuple[str, str]:
     if any(ctx != first for ctx in contexts[1:]):
         raise RuntimeError("Worker.register: heterogeneous chip child contexts require separate callable namespaces")
     return first
+
+
+@dataclass(frozen=True)
+class _ScopedSubworkerCallable:
+    """The serialized identity includes the selected workers so scopes can overlap."""
+
+    function: Callable
+    workers: tuple[int, ...]
+
+    def __call__(self, args: TaskArgs):
+        return self.function(args)
 
 
 def _build_callable_registration(
@@ -2293,10 +2309,16 @@ def _build_callable_registration(
             payload_digest=descriptor,
             payload=None,
         )
-    if workers is not None:
-        raise TypeError("Worker.register: workers= is only supported for RemoteCallable")
     if not callable(target):
         raise TypeError("Worker.register: non-ChipCallable target must be callable")
+    selected: tuple[int, ...] = ()
+    if workers is not None:
+        if not workers or any(type(index) is not int for index in workers) or len(set(workers)) != len(workers):
+            raise ValueError("workers must be a non-empty list of unique Subworker IDs")
+        selected = tuple(sorted(workers))
+        if not set(selected).issubset(worker._subworker_ids()):  # noqa: SLF001
+            raise ValueError("workers must name direct Subworker IDs")
+        target = _ScopedSubworkerCallable(target, selected)
     payload = _pack_py_callable_payload(target)
     descriptor = build_python_serialized_descriptor(payload)
     hashid = compute_callable_hashid(descriptor)
@@ -2309,6 +2331,7 @@ def _build_callable_registration(
         digest=hashid_to_digest(hashid),
         payload_digest=descriptor,
         payload=payload,
+        eligible_worker_ids=selected,
     )
 
 
@@ -3137,6 +3160,9 @@ def _handle_ctrl_alloc_domain(cw: _ChipWorker, buf: memoryview, *, base_comm_han
         )
         if buffer_ptrs:
             struct.pack_into(f"<{len(buffer_ptrs)}Q", reply_buf, _DOMAIN_REPLY_HEADER.size, *buffer_ptrs)
+        fabric_handle = cw.comm_query_domain_fabric_handle(int(handle), int(allocation_id))
+        if fabric_handle:
+            _DOMAIN_REPLY_FABRIC.pack_into(reply_buf, _DOMAIN_REPLY_HEADER.size + buffer_count * 8, 1, fabric_handle)
     finally:
         reply_buf.release()
         reply_shm.close()
@@ -6672,7 +6698,9 @@ class Worker:
         ):
             raise ValueError("deployment declares the complete placement for a level 4 Worker")
         self._l4_mpi_deployment = (
-            build_l4_mpi_topology(deployment, num_sub_workers=config.get("num_sub_workers", 0))
+            build_l4_mpi_topology(
+                deployment, num_sub_workers=config.get("num_sub_workers", 0), platform=config.get("platform")
+            )
             if deployment is not None
             else None
         )
@@ -6915,14 +6943,14 @@ class Worker:
         # ``release()`` removes them and queues a deferred backend free.
         self._live_domains: dict[str, CommDomainHandle] = {}
         self._live_global_domains: dict[str, GlobalCommDomainHandle] = {}
+        self._domain_window_exports: dict[int, tuple[DomainWindowExport, CommDomainHandle]] = {}
         self._global_node_domains: dict[int, _GlobalNodeDomainState] = {}
         self._chip_global_domain_store = _L2GlobalDomainStore()
         self._local_global_comm_inits: dict[str, GlobalCommInitCommand] = {}
         self._global_cluster_id = uuid.uuid4().hex
-        # Monotonic per-Worker counter; mixed into IPC barrier filenames so
-        # two concurrent allocations don't share a marker file.  Wraps after
-        # 2^64 allocations — far beyond any realistic Worker lifetime.
-        self._next_alloc_id: int = 0
+        # Local and global domains share one per-Worker identity space. The
+        # global wire format reserves zero, so all allocations start at one.
+        self._next_alloc_id: int = 1
         self._ccu_registration_collectives: dict[tuple[bytes, tuple[int, ...]], int] = {}
         # Cache the per-chip registrations for each communication context and callable.
         self._ccu_context_registrations: dict[tuple[Any, bytes], list[int]] = {}
@@ -7943,6 +7971,12 @@ class Worker:
                 self._retire_mpi_direct_session_locked()
             raise
 
+    def _mpi_chip_targets(self) -> tuple[MpiDirectExecutorSpec, ...]:
+        session = getattr(self, "_mpi_direct_session", None)
+        if session is None:
+            return ()
+        return tuple(spec for spec in self._mpi_direct_worker_specs if session.topology.device_members(spec))
+
     def _nested_mpi_subworker_parents(self) -> tuple[int, ...]:
         session = self._mpi_direct_session
         if session is None or self.level != 4:
@@ -8001,13 +8035,14 @@ class Worker:
             return
         assert self._worker is not None
         direct_worker_ids = {spec.worker_id for spec in self._mpi_direct_worker_specs}
+        chip_targets = self._mpi_chip_targets()
         with self._registry_lock:
             states = tuple(self._identity_registry.values())
         inner_entries = {}
         if any(state.target_namespace == "LOCAL_CHIP" for state in states):
             inner_entries = {
                 spec.worker_id: {entry["hashid"]: entry for entry in self._inner_registry_entries_for_spec(spec)}
-                for spec in self._mpi_direct_worker_specs
+                for spec in chip_targets
             }
         for state in states:
             if state.target_namespace == "REMOTE_TASK_DISPATCHER":
@@ -8019,16 +8054,18 @@ class Worker:
                 callable_kind = registration.kind
                 payloads = {worker_id: registration.payload or b"" for worker_id in targets}
             elif state.target_namespace == "LOCAL_PYTHON" and state.kind == "PYTHON_SERIALIZED":
+                if state.eligible_worker_ids:
+                    continue
                 assert state.python_payload is not None
                 for _ in range(state.ref_count):
                     self._register_nested_mpi_python(state.digest, state.python_payload)
                 continue
             elif state.target_namespace == "LOCAL_CHIP":
-                targets = tuple(spec.worker_id for spec in self._mpi_direct_worker_specs)
+                targets = tuple(spec.worker_id for spec in chip_targets)
                 target_registry = "INNER_L3_WORKER"
                 callable_kind = "CHIP_CALLABLE"
                 payloads = {}
-                for spec in self._mpi_direct_worker_specs:
+                for spec in chip_targets:
                     entry = inner_entries[spec.worker_id].get(state.digest.hex())
                     if entry is None:
                         raise RuntimeError(f"direct MPI inner chip hashid {state.hashid} was not serialised")
@@ -9035,7 +9072,8 @@ class Worker:
             if self._ordered_cleanup_error is not None and not retiring_export:
                 raise RuntimeError(
                     f"Worker.{api}: a prior run's ordered cleanup failed, so this worker's device state is "
-                    "unreclaimed and no further work is admitted; close() it"
+                    "unreclaimed and no further work is admitted. "
+                    "Retire any live buffer exports, then close() this worker"
                 ) from self._ordered_cleanup_error
             if self._delegated_session_fatal is not None and not retiring_export:
                 raise RuntimeError(
@@ -9383,6 +9421,8 @@ class Worker:
     def register(self, target, *, workers: list[int] | None = None, disable_pgo: bool = False) -> CallableHandle:
         """Register a callable for dispatch and return an opaque handle.
 
+        Pass a Python function to register on all local and MPI Subworkers.
+        Supply workers=[...] to restrict the function to direct Subworker IDs.
         Integer execution slots remain private to the local target process.
         Submit APIs consume the returned handle and dispatch by its stable
         SHA-256 callable identity.
@@ -9517,6 +9557,10 @@ class Worker:
             raise
         return handle
 
+    def _subworker_ids(self) -> range:
+        first = max(self._next_level_worker_id_count, len(self._config.get("device_ids", ())))
+        return range(first, first + self._config.get("num_sub_workers", 0))
+
     def _python_worker_types(self) -> list[WorkerType]:
         worker_types: list[WorkerType] = []
         if self._config.get("num_sub_workers", 0) > 0:
@@ -9540,6 +9584,7 @@ class Worker:
                 _CTRL_PY_REGISTER,
                 digest=handle.digest,
                 payload=reg.payload,
+                selected=reg.eligible_worker_ids,
             )
             errors = self._control_errors(results)
             if errors:
@@ -9548,7 +9593,7 @@ class Worker:
                     with self._registry_lock:
                         self._uncertain_hashids.add(handle.digest)
                 raise RuntimeError(self._format_register_partial_failure(handle.digest, errors, cleanup_errors))
-            if self._nested_mpi_subworker_parents():
+            if not reg.eligible_worker_ids and self._nested_mpi_subworker_parents():
                 assert reg.payload is not None
                 try:
                     self._register_nested_mpi_python(handle.digest, reg.payload)
@@ -9715,18 +9760,22 @@ class Worker:
         *,
         digest: bytes | None = None,
         payload: bytes | None = None,
+        selected: tuple[int, ...] = (),
     ) -> list[Any]:
         if not worker_types:
             return []
         assert self._worker is not None
         all_results: list[Any] = []
         for worker_type in worker_types:
+            if selected and worker_type != WorkerType.SUB:
+                continue
             results = self._worker.broadcast_control_all(
                 worker_type,
                 int(sub_cmd),
                 payload,
                 digest,
                 timeout_s=self._py_control_timeout_s,
+                **({"workers": list(selected)} if selected else {}),
             )
             all_results.extend(results)
         return all_results
@@ -9744,10 +9793,11 @@ class Worker:
         *,
         digest: bytes | None = None,
         payload: bytes | None = None,
+        selected: tuple[int, ...] = (),
         strict: bool,
     ) -> list[str]:
         errors = self._control_errors(
-            self._broadcast_py_control_results(worker_types, sub_cmd, digest=digest, payload=payload)
+            self._broadcast_py_control_results(worker_types, sub_cmd, digest=digest, payload=payload, selected=selected)
         )
         if errors and strict:
             raise RuntimeError(
@@ -9976,7 +10026,7 @@ class Worker:
         local_results: list[Any] = []
         publication_uncertain = False
         try:
-            for spec in self._mpi_direct_worker_specs:
+            for spec in self._mpi_chip_targets():
                 worker_id = spec.worker_id
                 entry = self._inner_registry_entries_for_spec(spec, digest=digest)[0]
                 payload = bytes.fromhex(entry["payload_hex"])
@@ -10187,9 +10237,10 @@ class Worker:
                     self._python_worker_types(),
                     _CTRL_PY_UNREGISTER,
                     digest=digest,
+                    selected=state.eligible_worker_ids,
                     strict=False,
                 )
-                if state.kind == "PYTHON_SERIALIZED":
+                if state.kind == "PYTHON_SERIALIZED" and not state.eligible_worker_ids:
                     for worker_id in self._nested_mpi_subworker_parents():
                         assert self._worker is not None
                         try:
@@ -10319,6 +10370,7 @@ class Worker:
                     self._python_worker_types(),
                     _CTRL_PY_UNREGISTER,
                     digest=digest,
+                    selected=state.eligible_worker_ids,
                     strict=False,
                 )
                 if errors:
@@ -10355,7 +10407,7 @@ class Worker:
             if not last_handle:
                 return
             errors = []
-            remote_chip_ids = self._mpi_direct_worker_ids
+            remote_chip_ids = [spec.worker_id for spec in self._mpi_chip_targets()]
             registry = "INNER_L3_WORKER"
         else:
             errors = self._worker.broadcast_unregister_all(digest)
@@ -10503,6 +10555,8 @@ class Worker:
         if self.level < 3:
             return None
         if namespace == "LOCAL_PYTHON":
+            if eligible_worker_ids:
+                return None if set(eligible_worker_ids).issubset(self._subworker_ids()) else "a direct Subworker"
             has_python_child = (
                 self._config.get("num_sub_workers", 0) > 0
                 or bool(self._next_level_workers)
@@ -10523,7 +10577,7 @@ class Worker:
                 session = worker._mpi_direct_session
                 if session is not None:
                     for spec in worker._mpi_direct_worker_specs:
-                        if spec.device_ids or session.topology.children_of(spec.rank):
+                        if session.topology.device_members(spec):
                             return True
                 return any(has_chip_target(child) for child in worker._next_level_workers)
 
@@ -11093,6 +11147,12 @@ class Worker:
             identity_snapshot = [
                 (digest, state.target, state.ref_count, state.kind, state.target_namespace)
                 for digest, state in self._identity_registry.items()
+                if state.target_namespace != "LOCAL_PYTHON" or not state.eligible_worker_ids
+            ]
+            scoped = [
+                state
+                for state in self._identity_registry.values()
+                if state.target_namespace == "LOCAL_PYTHON" and state.eligible_worker_ids
             ]
 
         # Seed this process's logger before the first fork: the spans its own
@@ -11132,10 +11192,15 @@ class Worker:
         # An application may already have MPI and Scheduler threads from
         # another Worker. Owned MPI Workers start their CPU children by exec.
         for i in range(0 if self._mpi_subworker_specs else n_sub):
+            sub_snapshot = identity_snapshot + [
+                (state.digest, state.target, state.ref_count, state.kind, state.target_namespace)
+                for state in scoped
+                if self._subworker_ids()[i] in state.eligible_worker_ids
+            ]
             if self._owned_mpi_launch is not None:
                 from .chip_process import launch_subworker  # noqa: PLC0415
 
-                launch_subworker(self, i, identity_snapshot, deadline)
+                launch_subworker(self, i, sub_snapshot, deadline)
                 continue
             pid = os.fork()
             if pid == 0:
@@ -11143,9 +11208,9 @@ class Worker:
                 assert buf is not None
                 _close_fork_child_fds(self._config.get("fork_child_close_fds", ()))
 
-                def _setup():
+                def _setup(snapshot=sub_snapshot):
                     return _make_local_identity_tables(
-                        identity_snapshot,
+                        snapshot,
                         callable_kind=("PYTHON_SERIALIZED", "PYTHON_IMPORT"),
                         target_namespace="LOCAL_PYTHON",
                     )
@@ -11407,7 +11472,12 @@ class Worker:
             sub_cmd = _CTRL_PY_REGISTER if state.kind == "PYTHON_SERIALIZED" else _CTRL_PY_IMPORT_REGISTER
             for _ in range(state.ref_count):
                 self._broadcast_py_control(
-                    [WorkerType.SUB], sub_cmd, digest=state.digest, payload=state.python_payload, strict=True
+                    [WorkerType.SUB],
+                    sub_cmd,
+                    digest=state.digest,
+                    payload=state.python_payload,
+                    selected=state.eligible_worker_ids,
+                    strict=True,
                 )
 
     def _await_children_ready(self, shms, pids, kind: str, deadline: float) -> None:
@@ -12734,10 +12804,74 @@ class Worker:
     @contextlib.contextmanager
     def _domain_release_scope(self, handle: CommDomainHandle):
         with self._operation_lease("release_domain", allow_continuation=True), self._domain_serialization():
+            with self._hierarchical_start_cv:
+                if self._domain_window_has_exports_locked(handle):
+                    raise BufferError("external domain window exports must retire before release")
             self._check_domain_request(handle, allow_idle=True)
             if not handle.released and not handle._initialization_failed:
                 self._use_domain(handle, _allow_idle_request=True)
             yield
+
+    def _domain_window_has_exports_locked(self, handle: CommDomainHandle) -> bool:
+        return any(owner is handle for _, owner in self._domain_window_exports.values())
+
+    def export_comm_domain_window(self, handle: CommDomainHandle, domain_rank: int) -> DomainWindowExport:
+        """Retain one local Fabric window for a trusted process on its device's host."""
+        pending: list[tuple[DomainWindowExport, CommDomainHandle]] = []
+        try:
+            return self._export_comm_domain_window_guarded(handle, domain_rank, pending)
+        except BaseException:
+            if pending:
+                with self._hierarchical_start_cv:
+                    lease = pending[0]
+                    if self._domain_window_exports.get(lease[0].token) is lease:
+                        del self._domain_window_exports[lease[0].token]
+            raise
+
+    def _export_comm_domain_window_guarded(
+        self, handle: CommDomainHandle, domain_rank: int, pending: list[tuple[DomainWindowExport, CommDomainHandle]]
+    ) -> DomainWindowExport:
+        with (
+            self._operation_lease("export_comm_domain_window"),
+            self._domain_serialization(),
+            handle._request_lock,
+            self._hierarchical_start_cv,
+        ):
+            if self._lifecycle is not _Lifecycle.READY:
+                raise RuntimeError("export_comm_domain_window requires a ready Worker")
+            table = self._live_global_domains if handle._global else self._live_domains
+            if table.get(handle.name) is not handle or not handle.retain_after_run:
+                raise ValueError("window export requires a live retained communication domain owned by this Worker")
+            handle._require_live()
+            self._check_domain_request(handle, allow_idle=True)
+            member = handle.member(operator.index(domain_rank))
+            if not handle._fabric_windows:
+                raise ValueError("window export requires an A3 Fabric communication domain")
+            fabric_handle, mapping_bytes, device_id = handle._fabric_windows[member.domain_rank]
+            self._export_sequence += 1
+            exported = DomainWindowExport(
+                handle.ref.owner_instance_id,
+                handle.domain_id,
+                handle.generation,
+                member.domain_rank,
+                self._export_sequence,
+                device_id,
+                fabric_handle,
+                mapping_bytes,
+                handle.requested_window_size,
+            )
+            lease = (exported, handle)
+            pending.append(lease)
+            self._domain_window_exports[exported.token] = lease
+            return exported
+
+    def release_comm_domain_window(self, exported: DomainWindowExport) -> None:
+        """Retire a window lease after external accesses, registration and mapping are closed."""
+        with self._hierarchical_start_cv:
+            lease = self._domain_window_exports.get(exported.token)
+            if lease is None or lease[0] != exported:
+                raise ValueError("no matching live domain window export")
+            del self._domain_window_exports[exported.token]
 
     def _get_domain(self, name: str | CommDomainRef) -> CommDomainHandle:
         with self._operation_lease("get_domain", allow_continuation=True), self._domain_serialization():
@@ -12827,7 +12961,8 @@ class Worker:
                 assert host_name is not None
                 host_names[chip] = host_name
             req_size += _CTRL_SHM_NAME_BYTES
-        reply_size = _DOMAIN_REPLY_HEADER.size + buffer_count * 8
+        fabric_offset = _DOMAIN_REPLY_HEADER.size + buffer_count * 8
+        reply_size = fabric_offset + _DOMAIN_REPLY_FABRIC.size
         # Precompute worker → dense rank for O(1) lookup in the staging /
         # context loops below (and again in _release_domain_handle).  Without
         # this, `workers.index(chip_idx)` makes the hot path quadratic.
@@ -12920,6 +13055,8 @@ class Worker:
                         allocation_id=allocation_id,
                     )
 
+                    fabric_windows = []
+                    device_ids = self._config["device_ids"]
                     for chip_idx in workers:
                         reply_buf = reply_shms[chip_idx].buf
                         assert reply_buf is not None
@@ -12936,6 +13073,9 @@ class Worker:
                         ptrs: list[int] = []
                         if buffer_count:
                             ptrs = list(struct.unpack_from(f"<{buffer_count}Q", reply_buf, _DOMAIN_REPLY_HEADER.size))
+                        has_fabric, fabric_handle = _DOMAIN_REPLY_FABRIC.unpack_from(reply_buf, fabric_offset)
+                        if has_fabric:
+                            fabric_windows.append((fabric_handle, int(actual_window_size), int(device_ids[chip_idx])))
                         host_mapping = None
                         if chip_idx in host_names:
                             host_mapping = HostBufferMapping(host_names[chip_idx], int(actual_window_size))
@@ -12964,6 +13104,8 @@ class Worker:
                             buffers=named_buffers,
                         )
                     handle.contexts = contexts
+                    if len(fabric_windows) == len(workers):
+                        handle._fabric_windows = tuple(fabric_windows)
                 except _DomainAdmissionStopped:
                     dispatch_started = False
                     raise
@@ -13347,6 +13489,9 @@ class Worker:
         """
         if self._worker is None:
             return
+        with self._hierarchical_start_cv:
+            if self._domain_window_has_exports_locked(handle):
+                raise BufferError("external domain window exports must retire before release")
         with self._domain_free_mu:
             if handle.allocation_id in self._domain_free_results:
                 failure = self._domain_free_results[handle.allocation_id]
@@ -14378,8 +14523,8 @@ class Worker:
         ).encode()
         topology_hash = hashlib.sha256(topology_bytes).hexdigest()
         with self._alloc_id_lock:
-            self._next_alloc_id += 1
             domain_id = self._next_alloc_id
+            self._next_alloc_id += 1
         generation = 1
         base_command = GlobalDomainCommand(
             phase=GlobalDomainPhase.PREPARE_EXPORT,
@@ -14501,6 +14646,15 @@ class Worker:
                 ref=CommDomainRef(base_command.owner_instance_id, domain_id, generation),
                 attachments=attachment_matrix,
             )
+            if profile == GLOBAL_DOMAIN_PROFILE_A3_FABRIC:
+                handle._fabric_windows = tuple(
+                    (
+                        descriptors[member.domain_rank].handle,
+                        descriptors[member.domain_rank].mapping_size,
+                        nodes[member.node_worker_id].device_ids[member.local_worker_id],
+                    )
+                    for member in domain_members_tuple
+                )
             with self._child_prov_lock:
                 for member in handle.members:
                     for buffer in member.buffers.values():
@@ -14567,6 +14721,9 @@ class Worker:
         return self._free_domain_after_fence(handle)
 
     def _release_global_domain_now(self, handle: GlobalCommDomainHandle) -> None:
+        with self._hierarchical_start_cv:
+            if self._domain_window_has_exports_locked(handle):
+                raise BufferError("external domain window exports must retire before release")
         with self._global_domain_free_mu:
             if handle.domain_id in self._global_domain_free_results:
                 failure = self._global_domain_free_results[handle.domain_id]
@@ -14654,10 +14811,13 @@ class Worker:
 
         def _release(handle: GlobalCommDomainHandle) -> None:
             nonlocal first_terminal_error
-            if handle.retain_after_run and not handle.released and not include_retained:
-                return
-            if not handle.released:
-                handle._released = True  # noqa: SLF001 -- runtime owns this transition
+            with self._hierarchical_start_cv:
+                if (handle.retain_after_run and not handle.released and not include_retained) or (
+                    self._domain_window_has_exports_locked(handle)
+                ):
+                    return
+                if not handle.released:
+                    handle._released = True  # noqa: SLF001 -- runtime owns this transition
             try:
                 self._free_global_domain_after_fence(handle)
             except CommTeardownDeferred:
@@ -14771,13 +14931,13 @@ class Worker:
                 self._close_sweep_terminal_error = exc
 
         def _release(handle: CommDomainHandle) -> None:
-            if handle.retain_after_run and not handle.released and not include_retained:
-                return
-            seal_host_mappings(handle._host_mappings)
-            # Mark released first (flips handle._released so further indexing
-            # raises), then synchronously free.  The handle is not in the
-            # deferred-release queue, so we use the direct path.
-            if not handle.released:
+            with self._hierarchical_start_cv:
+                if (handle.retain_after_run and not handle.released and not include_retained) or (
+                    self._domain_window_has_exports_locked(handle)
+                ):
+                    return
+                seal_host_mappings(handle._host_mappings)
+                # The direct release is fenced from new exports by this state transition.
                 handle._released = True  # noqa: SLF001 -- runtime owns the transition
             try:
                 self._free_domain_after_fence(handle)
@@ -14871,6 +15031,10 @@ class Worker:
         self._fixed_memory_chips: set[int] = set()
         self._vmm_buffers: dict[CanonicalIdentity, _buffer_export._AllocationInfo] = {}
         self._buffer_exports: dict[int, _buffer_export._ExportLease] = {}
+        # A Direct MPI L3 session can confirm retirement even after the source allocation was freed.
+        self._retired_forwarded_exports: dict[int, bytes] | None = None
+        self._forwarded_retirements: dict[tuple[int, int], tuple[BufferExport, bool]] = {}
+        self._forwarded_retirement_active: dict[tuple[int, int], object] = {}
         self._export_sequence = _buffer_export._EXTERNAL_BORROW_TOKEN_BASE
         self._device_buffer_source: _DeviceBufferSource | None = None
         self._source_context_failed = False
@@ -15724,6 +15888,9 @@ class Worker:
         """
         if isinstance(buffer, FixedMemoryAddress):
             raise ValueError("fixed memory windows cannot be exported")
+        return self._export_buffer(buffer)
+
+    def _export_buffer(self, buffer: Buffer, publish: Callable[[BufferExport], None] | None = None) -> BufferExport:
         api = "export_buffer"
         worker_id = self._device_worker_for(buffer.identity, api=api)
         with self._operation_lease(api), self._device_control_admission(api), self._child_prov_worker_lock(worker_id):
@@ -15749,6 +15916,9 @@ class Worker:
                 )
                 # A lost retain reply does not prove that the consumer lease was never established.
                 lease = _buffer_export._ExportLease(exported)
+                if publish is not None:
+                    # Publish the exact identity before an interrupted retain can leave a live lease.
+                    publish(exported)
                 self._buffer_exports[exported.token] = lease
             try:
                 if registered.identity in self._mpi_device_allocations:
@@ -15805,7 +15975,101 @@ class Worker:
                     lease.retain_confirmed = True
                 self._vmm_request(worker_id, _buffer_export._ControlOp.RELEASE, 0, token=exported.token, retiring=True)
             with self._hierarchical_start_cv:
+                if self._retired_forwarded_exports is not None:
+                    self._retired_forwarded_exports[exported.token] = exported.descriptor
                 del self._buffer_exports[exported.token]
+
+    def retire_remote_device_export(self, worker_id: int, exported: BufferExport) -> None:
+        """Retire a matching export on a Direct MPI L3 without submitting a run.
+
+        Call outside a run after completing external accesses, deregistering and
+        unmapping. The L3 still owns the allocation and may hold it for compute cleanup.
+        Retry the same worker and export after a pending reply. Always finish this
+        handshake after normal L3 release too, even if its allocation was freed.
+        Once this call returns, the acknowledged history is discarded: a later
+        retirement attempt cannot use the old token as proof of a live export.
+        A pending forwarded reply keeps this controller open until the matching retry
+        confirms retirement. A callback that abandons recovery still fails the MPI job.
+        """
+        from .remote_l3_protocol import ControlName  # noqa: PLC0415
+
+        worker_id = operator.index(worker_id)
+        if self.level != 4 or not any(spec.worker_id == worker_id for spec in self._mpi_direct_worker_specs):
+            raise ValueError("retire_remote_device_export requires a Direct MPI L3 child")
+        if _callback_frame_for(self) is not None:
+            raise RuntimeError("retire_remote_device_export must run outside the orchestration callback")
+        with (
+            self._operation_lease("retire_remote_device_export", retiring_export=True),
+            self._control_reservation("retire_remote_device_export", retiring_export=True),
+        ):
+            self._require_remote_worker_started(worker_id)
+            assert self._worker is not None
+            # A local encoding error must not leave a retirement awaiting a remote reply.
+            retire = _buffer_export._REMOTE_EXPORT_RETIRE.pack(exported.token, 0) + exported.descriptor
+            ack = _buffer_export._REMOTE_EXPORT_RETIRE.pack(exported.token, 1) + exported.descriptor
+            key, ticket, previous, acknowledging = (worker_id, exported.token), object(), None, False
+            try:
+                with self._hierarchical_start_cv:
+                    if self._lifecycle is not _Lifecycle.READY:
+                        raise RuntimeError("forwarded export retirement requires a READY worker")
+                    if key in self._forwarded_retirement_active:
+                        raise _DeviceLeaseControlNotSent("matching forwarded retirement is already in flight")
+                    previous = self._forwarded_retirements.get(key)
+                    if previous is not None and previous[0] != exported:
+                        raise ValueError("pending forwarded retirement requires the same token and descriptor")
+                    acknowledging = previous is not None and previous[1]
+                    self._forwarded_retirements[key] = (exported, acknowledging)
+                    self._forwarded_retirement_active[key] = ticket
+                if not acknowledging:
+                    self._worker.remote_domain_control(worker_id, int(ControlName.RETIRE_L3_DEVICE_EXPORT), retire)
+                    with self._hierarchical_start_cv:
+                        self._forwarded_retirements[key] = (exported, True)
+                    acknowledging = True
+                self._worker.remote_domain_control(worker_id, int(ControlName.RETIRE_L3_DEVICE_EXPORT), ack)
+            except _DeviceLeaseReplyPending:
+                raise
+            except _DeviceLeaseControlNotSent:
+                with self._hierarchical_start_cv:
+                    if previous is None and not acknowledging and self._forwarded_retirement_active.get(key) is ticket:
+                        self._forwarded_retirements.pop(key, None)
+                raise
+            except _DeviceLeaseRejected:
+                with self._hierarchical_start_cv:
+                    if not acknowledging:
+                        self._forwarded_retirements.pop(key, None)
+                raise
+            else:
+                with self._hierarchical_start_cv:
+                    self._forwarded_retirements.pop(key, None)
+            finally:
+                with self._hierarchical_start_cv:
+                    if self._forwarded_retirement_active.get(key) is ticket:
+                        self._forwarded_retirement_active.pop(key, None)
+
+    def _retire_forwarded_device_export(self, token: int, descriptor: bytes, *, acknowledge: bool = False) -> None:
+        with self._hierarchical_start_cv:
+            if self._retired_forwarded_exports is None:
+                raise ValueError("forwarded device export retirement requires a Direct MPI L3 endpoint")
+            history = self._retired_forwarded_exports
+            lease = self._buffer_exports.get(token)
+            if acknowledge:
+                if lease is not None or (token in history and history[token] != descriptor):
+                    raise ValueError("acknowledgement requires the exact retired export and no active lease")
+                history.pop(token, None)
+                return
+            retired = history.get(token) == descriptor
+            if retired and lease is None:
+                return
+            if lease is None or lease.exported.descriptor != descriptor:
+                raise ValueError("forwarded export retirement requires a matching live token and descriptor")
+        try:
+            if retired:
+                with self._hierarchical_start_cv:
+                    del self._buffer_exports[token]
+            else:
+                self.release_export(lease.exported)
+        except BaseException as error:
+            raise _DeviceLeaseReplyPending("matching forwarded export retirement requires retry") from error
 
     def check_exports_retired(self, buffer: Buffer | None = None) -> None:
         """Reject release while any export, or an export of the selected buffer, remains live."""
@@ -18169,11 +18433,26 @@ class Worker:
         drain_deadline: float | None = None
         drain_deadline_expired = False
         prior_framework_error: BaseException | None = None
+        forwarded_retirement_error: RuntimeError | None = None
         handles_to_drain: tuple[RunHandle, ...] = ()
         try:
             with self._hierarchical_start_cv:
                 if self._buffer_exports:
-                    raise RuntimeError("external buffer exports must retire before close")
+                    raise _buffer_export._ExternalExportsActive("external buffer exports must retire before close")
+                if self._forwarded_retirements or self._forwarded_retirement_active:
+                    session = self._mpi_direct_session
+                    if session is None or session.job_failed is None or not session.job_failed():
+                        raise _buffer_export._ExternalExportsActive(
+                            "forwarded export retirement replies must finish before close"
+                        )
+                    forwarded_retirement_error = RuntimeError(
+                        "forwarded export retirement outcome unknown after MPI job failure: "
+                        f"{sorted(self._forwarded_retirements)}"
+                    )
+                if self._domain_window_exports:
+                    raise _buffer_export._ExternalExportsActive(
+                        "external domain window exports must retire before close"
+                    )
                 if threading.get_ident() in self._lease_depth:
                     raise RuntimeError(
                         "Worker.close(): cannot be called from within a run() / submit() / create_buffer() / "
@@ -18247,6 +18526,7 @@ class Worker:
                 self._lifecycle = _Lifecycle.CLOSED
                 self._invalidate_endpoint_registry()
                 attempt = _CloseAttempt()
+                attempt.framework_run_error = forwarded_retirement_error
                 # Teardown may fail before the native journal action captures
                 # this fact, so replacement attempts inherit that reporting debt.
                 attempt.draining_chip_runs = prior is not None and prior.draining_chip_runs
@@ -19157,6 +19437,9 @@ class Worker:
             raise errors[0]
 
         self._vmm_buffers.clear()
+        self._retired_forwarded_exports = None
+        self._forwarded_retirements.clear()
+        self._forwarded_retirement_active.clear()
         self._pending_device_frees.clear()
         self._unpublished_mpi_allocations.clear()
         self._last_mpi_allocation_id.clear()

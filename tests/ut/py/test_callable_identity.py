@@ -3109,25 +3109,29 @@ def test_remote_register_commit_exception_aborts_prepared_and_marks_uncertain():
 def test_declared_l4_releases_chip_registry_on_last_handle():
     worker = Worker(
         level=4,
-        deployment={"children": [{"device_ids": [0], "platform": "a2a3sim"}]},
+        platform="a2a3sim",
+        deployment={"children": [{"device_ids": [0]}, {"num_sub_workers": 1}, {"role": "subworker"}]},
     )
     native = MagicMock()
     active = set()
     prepared = set()
 
     def prepare(worker_id, registry, kind, _payload, digest):
+        assert worker_id == 0
         assert (registry, kind) == ("INNER_L3_WORKER", "CHIP_CALLABLE")
         assert digest not in active
         prepared.add(digest)
         return _FakeRemoteControlResult(worker_id)
 
     def commit(worker_id, registry, kind, digest):
+        assert worker_id == 0
         assert (registry, kind) == ("INNER_L3_WORKER", "CHIP_CALLABLE")
         prepared.remove(digest)
         active.add(digest)
         return _FakeRemoteControlResult(worker_id)
 
     def unregister(worker_id, registry, kind, digest):
+        assert worker_id == 0
         assert (registry, kind) == ("INNER_L3_WORKER", "CHIP_CALLABLE")
         active.remove(digest)
         return _FakeRemoteControlResult(worker_id)

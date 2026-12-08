@@ -36,18 +36,20 @@ def _subworker_count(value: Any) -> int:
     return value
 
 
-def _cpu_rank(host: str, parent_rank: int, worker_id: int) -> dict[str, Any]:
+def _cpu_rank(host: str, parent_rank: int, worker_id: int, platform: str) -> dict[str, Any]:
     return {
         "worker_id": worker_id,
         "level": 0,
         "parent_rank": parent_rank,
         "host": host,
-        "platform": "cpu",
+        "platform": platform,
         "runtime": "python",
     }
 
 
-def expand_l4_mpi_topology(data: dict[str, Any]) -> tuple[dict[str, Any], dict[int, int]]:
+def expand_l4_mpi_topology(
+    data: dict[str, Any], *, host_workers: Sequence[dict[str, Any]] = ()
+) -> tuple[dict[str, Any], dict[int, int]]:
     """Expand compact L4 placements and return the original-to-expanded rank map."""
     sources = data.get("executor_ranks", ())
     original = {0: 0, **{int(spec["rank"]): int(spec["rank"]) for spec in sources}}
@@ -71,10 +73,20 @@ def expand_l4_mpi_topology(data: dict[str, Any]) -> tuple[dict[str, Any], dict[i
     compact = MpiDirectTopology.from_dict({**data, "executor_ranks": compact_specs}, require_grouped_hosts=False)
     by_host: dict[str, list[tuple[dict[str, Any], int]]] = {
         compact.controller_host: [
-            (_cpu_rank(compact.controller_host, 0, len(sources) + i), 0)
+            (
+                _cpu_rank(
+                    compact.controller_host,
+                    0,
+                    len(sources) + len(host_workers) + i,
+                    data.get("controller_platform", "cpu"),
+                ),
+                0,
+            )
             for i in range(_subworker_count(data.get("num_sub_workers", 0)))
         ]
     }
+    for worker in host_workers:
+        by_host.setdefault(worker["host"], []).append((worker, 0))
     for spec, source in zip(compact.executors, sources):
         parent = spec.to_dict()
         parent["device_ids"] = []
@@ -84,7 +96,8 @@ def expand_l4_mpi_topology(data: dict[str, Any]) -> tuple[dict[str, Any], dict[i
         devices = source.get("device_ids", ())
         ips = _normalize_device_ips(source.get("device_ips"), len(devices))
         by_host[spec.host].extend(
-            (_cpu_rank(spec.host, spec.rank, len(devices) + i), spec.rank) for i in range(spec.num_sub_workers)
+            (_cpu_rank(spec.host, spec.rank, len(devices) + i, spec.platform), spec.rank)
+            for i in range(spec.num_sub_workers)
         )
         for worker_id, (device, ip, device_rank) in enumerate(zip(devices, ips, spec.global_device_ranks)):
             if type(device) is not int or not 0 <= device < 2**31:
@@ -115,7 +128,9 @@ def expand_l4_mpi_topology(data: dict[str, Any]) -> tuple[dict[str, Any], dict[i
     }, rank_map
 
 
-def build_l4_mpi_topology(deployment: Mapping[str, Any], *, num_sub_workers: int = 0) -> dict[str, Any]:
+def build_l4_mpi_topology(
+    deployment: Mapping[str, Any], *, num_sub_workers: int = 0, platform: str | None = None
+) -> dict[str, Any]:
     """Convert a Worker deployment into a rank tree in child declaration order."""
     if not isinstance(deployment, Mapping) or deployment.keys() - {"controller_host", "children"}:
         raise ValueError("L4 deployment requires controller_host and children")
@@ -124,8 +139,11 @@ def build_l4_mpi_topology(deployment: Mapping[str, Any], *, num_sub_workers: int
     if not isinstance(children, Sequence) or isinstance(children, (str, bytes)) or not children:
         raise ValueError("L4 deployment children must be a non-empty sequence")
 
+    host_workers = []
     executors = []
+    default_platform = platform or "a2a3"
     child_fields = {
+        "role",
         "host",
         "device_ids",
         "device_ips",
@@ -142,28 +160,46 @@ def build_l4_mpi_topology(deployment: Mapping[str, Any], *, num_sub_workers: int
         host = str(ipaddress.IPv4Address(child.get("host", root)))
         if _is_loopback_host(host):
             host = root
+        role = child.get("role", "worker")
+        child_platform = child.get("platform", default_platform)
+        if child_platform not in ("a2a3", "a2a3sim") or (platform and child_platform != platform):
+            raise ValueError("automatic L4 launch requires an A2/A3 tensor-map L3 matching the parent platform")
+        if role == "subworker":
+            if child.keys() - {"role", "host", "platform"}:
+                raise ValueError("a Host subworker cannot own devices or children")
+            host_workers.append(_cpu_rank(host, 0, worker_id, child_platform))
+            continue
+        if role != "worker" or host_workers:
+            raise ValueError("expected worker role before all subworker children")
         devices = child.get("device_ids", ())
         child_subworkers = _subworker_count(child.get("num_sub_workers", 0))
         if not isinstance(devices, Sequence) or isinstance(devices, (str, bytes)) or not (devices or child_subworkers):
             raise ValueError(f"L3 worker_id {worker_id} requires non-empty device_ids or Python subworkers")
-        platform = child.get("platform", "a2a3")
         runtime = child.get("runtime", "tensormap_and_ringbuffer")
-        if platform not in ("a2a3", "a2a3sim") or runtime != "tensormap_and_ringbuffer":
+        if runtime != "tensormap_and_ringbuffer":
             raise ValueError("automatic L4 launch requires an A2/A3 tensor-map L3")
         executors.append(
             {
-                **child,
+                **{key: value for key, value in child.items() if key != "role"},
                 "rank": worker_id + 1,
                 "worker_id": worker_id,
                 "host": host,
-                "platform": platform,
+                "platform": child_platform,
                 "runtime": runtime,
                 "device_ids": list(devices),
-                "comm_profile": "sim" if platform == "a2a3sim" else "a3-fabric-v1",
+                "comm_profile": "sim" if child_platform == "a2a3sim" else "a3-fabric-v1",
             }
         )
+    if host_workers and not any(node["device_ids"] for node in executors):
+        raise ValueError("L4 Host subworkers require a compute child with devices")
     expanded, _ = expand_l4_mpi_topology(
-        {"controller_host": root, "executor_ranks": executors, "num_sub_workers": _subworker_count(num_sub_workers)}
+        {
+            "controller_host": root,
+            "controller_platform": default_platform,
+            "executor_ranks": executors,
+            "num_sub_workers": _subworker_count(num_sub_workers),
+        },
+        host_workers=host_workers,
     )
     return expanded
 
@@ -205,7 +241,7 @@ def build_l3_mpi_topology(
             }
         )
     by_host[controller_host].extend(
-        _cpu_rank(controller_host, 0, len(placement) + index) for index in range(num_sub_workers)
+        _cpu_rank(controller_host, 0, len(placement) + index, platform) for index in range(num_sub_workers)
     )
     grouped = (record for records in by_host.values() for record in records)
     return {
@@ -284,7 +320,10 @@ class MpiDirectExecutorSpec:
         if spec.level not in (0, 2, 3) or spec.parent_rank < 0:
             raise ValueError("executor must be a CPU SubWorker, L2 or L3 with a non-negative parent rank")
         if spec.level == 0 and (
-            spec.platform != "cpu" or spec.runtime != "python" or spec.device_ids or spec.num_sub_workers
+            spec.platform not in ("cpu", "a2a3", "a2a3sim")
+            or spec.runtime != "python"
+            or spec.device_ids
+            or spec.num_sub_workers
         ):
             raise ValueError("a CPU SubWorker cannot own devices or children")
         if spec.level == 2 and (len(spec.device_ids) != 1 or spec.num_sub_workers):
@@ -463,8 +502,8 @@ class MpiDirectTopology:
             parent = self.executor_for_rank(spec.parent_rank) if spec.parent_rank else None
             parent_level = parent.level if parent else self.controller_level
             if spec.level == 0:
-                if parent_level not in (3, 4) or self.deployment_host(spec.rank) != self.deployment_host(
-                    spec.parent_rank
+                if parent_level not in (3, 4) or (
+                    parent_level == 3 and self.deployment_host(spec.rank) != self.deployment_host(spec.parent_rank)
                 ):
                     raise ValueError(f"CPU SubWorker rank {spec.rank} must share its L3 or L4 parent's host")
             elif spec.level >= self.controller_level or parent_level != spec.level + 1:

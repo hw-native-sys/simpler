@@ -44,6 +44,7 @@ from typing import Any, cast
 from _task_interface import _Orchestrator as _COrchestrator  # pyright: ignore[reportMissingImports]
 
 from .buffer import AddressSpace, Buffer
+from .buffer_export import BufferExport
 from .callable_identity import CallableHandle
 from .task_interface import (
     ArgDirection,
@@ -58,6 +59,7 @@ from .task_interface import (
     GlobalCommDomainView,
     RemoteAddressSpace,
     TaskArgs,
+    TaskCompletion,
     TaskHandle,
     TensorTransfer,
     _empty_remote_sidecar_for,
@@ -93,6 +95,8 @@ def _require_handle(
         raise TypeError(f"{kind} expects a CallableHandle returned by Worker.register")
     if worker is not None:
         state = worker._resolve_handle(callable_or_handle, expected_namespace=expected_namespace)
+        if state.target_namespace == "LOCAL_PYTHON" and state.eligible_worker_ids and kind != "orch.submit_sub":
+            raise ValueError("a targeted Subworker registration requires submit_sub")
         return state.digest, state.kind, state.target_namespace, state.eligible_worker_ids
     if expected_namespace is not None and callable_or_handle.target_namespace != expected_namespace:
         raise TypeError(
@@ -337,7 +341,14 @@ class Orchestrator:
     # ------------------------------------------------------------------
 
     def submit_next_level(
-        self, callable_handle: Any, args: TaskArgs, config: CallConfig | None = None, *, worker: int, ccu_bindings=None
+        self,
+        callable_handle: Any,
+        args: TaskArgs,
+        config: CallConfig | None = None,
+        *,
+        worker: int,
+        ccu_bindings=None,
+        completion: TaskCompletion | None = None,
     ) -> TaskHandle:
         """Submit a NEXT_LEVEL task by registered callable handle.
 
@@ -348,10 +359,12 @@ class Orchestrator:
         Bindings are explicit; scalar arguments do not select a communication domain.
         Returns an opaque ``TaskHandle`` accepted by ``TaskArgs.add_dep`` or
         ``TaskArgs.add_dep_wait`` during the same orchestration run.
+        Pass a fresh ``TaskCompletion`` to observe this task before the run ends.
         """
-        _check_domain_initializer_context(self._worker, "Orchestrator.submit_next_level")
-        cfg = config if config is not None else CallConfig()
         cpp_worker_id = _require_next_level_worker_id(worker, argument="worker")
+        api = "Orchestrator.submit_next_level"
+        _check_domain_initializer_context(self._worker, api)
+        cfg = config if config is not None else CallConfig()
         remote_chip = self._worker is not None and self._worker._is_remote_chip(cpp_worker_id)
         expected_namespace = (
             None
@@ -361,7 +374,7 @@ class Orchestrator:
         )
         digest, kind, target_namespace, eligible_worker_ids = _require_handle(
             callable_handle,
-            kind="orch.submit_next_level",
+            kind=api,
             worker=self._worker,
             expected_namespace=expected_namespace,
         )
@@ -399,10 +412,10 @@ class Orchestrator:
         # submit can commit before an exception reaches Python.
         needs_prov = worker is not None and worker._names_device_allocation(c_args)
         prov_guard: Any = contextlib.nullcontext()
-        if needs_prov:
+        if worker is not None and needs_prov:
             prov_guard = worker._child_prov_lock
         with prov_guard:
-            if needs_prov:
+            if worker is not None and needs_prov:
                 worker._child_prov_check_dispatch_locked(c_args, cpp_worker_id, api="submit_next_level")
                 remote_sidecar = worker._prepare_buffer_references(c_args, remote_sidecar, cpp_worker_id)
             if remote_chip or (
@@ -422,7 +435,7 @@ class Orchestrator:
                 worker._record_touched_identities(c_args, provenance_locked=needs_prov)
             _admit_task_submission(self._worker)
             return self._o.submit_next_level(
-                digest, kind, target_namespace, c_args, cfg, cpp_worker_id, final_worker_ids, remote_sidecar
+                digest, kind, target_namespace, c_args, cfg, cpp_worker_id, final_worker_ids, remote_sidecar, completion
             )
 
     def submit_next_level_group(  # noqa: PLR0912 -- linear per-member sidecar + eligibility + kind4-provenance passes, one branch each
@@ -590,27 +603,44 @@ class Orchestrator:
                 digest, kind, target_namespace, c_args_list, cfg, worker_ids, worker_id_sets, remote_sidecars
             )
 
-    def submit_sub(self, callable_handle: Any, args: TaskArgs | None = None):
+    def submit_sub(
+        self,
+        callable_handle: Any,
+        args: TaskArgs | None = None,
+        *,
+        worker: int | None = None,
+        completion: TaskCompletion | None = None,
+    ):
         """Submit a SUB task by registered callable handle.
 
         ``args`` may be omitted for a tag-less task (no dependencies, no outputs).
+        ``worker`` selects a local subworker by ID or a Direct MPI subworker
+        declared with ``role="subworker"``. Omit it to use the full pool for an unrestricted handle.
+        Pass a fresh ``TaskCompletion`` to observe this task before the run ends.
         """
         _check_domain_initializer_context(self._worker, "Orchestrator.submit_sub")
         if args is None:
             args = TaskArgs()
-        digest, kind, target_namespace, _eligible_worker_ids = _require_handle(
+        digest, kind, target_namespace, eligible = _require_handle(
             callable_handle,
             kind="orch.submit_sub",
             worker=self._worker,
             expected_namespace="LOCAL_PYTHON",
         )
+        if worker is not None:
+            worker = _require_next_level_worker_id(worker, argument="worker")
+        if eligible:
+            if worker is None and len(eligible) == 1:
+                worker = eligible[0]
+            if worker not in eligible:
+                raise ValueError(f"submit_sub requires a worker in {eligible}")
         _reject_remote_sidecar_args(args, kind="orch.submit_sub")
         _reject_device_args(args, kind="orch.submit_sub")
         if self._worker is not None:
             args = self._worker._bind_mpi_subworker_buffers(args)
             self._worker._record_touched_identities(args)
         _admit_task_submission(self._worker)
-        self._o.submit_sub(digest, kind, target_namespace, args)
+        self._o.submit_sub(digest, kind, target_namespace, args, worker, completion)
 
     def submit_sub_group(self, callable_handle: Any, args_list: list):
         """Submit a group of SUB tasks (N TaskArgs → N workers, 1 DAG node)."""
@@ -1012,7 +1042,9 @@ class Orchestrator:
         with self._control_admission("device_memory_info"):
             return self._o.device_memory_info(int(worker_id))
 
-    def alloc_child_tensor(self, worker_id: int, shapes: tuple[int, ...], dtype: DataType) -> Buffer:
+    def alloc_child_tensor(
+        self, worker_id: int, shapes: tuple[int, ...], dtype: DataType, *, exportable: bool = False
+    ) -> Buffer:
         """Allocate a caller-owned device buffer for a tensor on a next-level chip."""
         if self._worker is None:
             raise RuntimeError("orch.alloc_child_tensor requires a Worker context")
@@ -1024,7 +1056,19 @@ class Orchestrator:
                 raise ValueError("tensor dimensions must be nonnegative")
             nbytes *= dim
         self._worker._check_chip_worker_id(rank)
-        return self._worker._malloc_device_buffer(rank, nbytes, exportable=False)
+        return self._worker._malloc_device_buffer(rank, nbytes, exportable=exportable)
+
+    def export_child_buffer(self, buffer: Buffer) -> BufferExport:
+        """Lease a shareable child allocation to a process on the child's host."""
+        if self._worker is None:
+            raise RuntimeError("orch.export_child_buffer requires a Worker context")
+        return self._worker.export_buffer(buffer)
+
+    def release_child_export(self, exported: BufferExport) -> None:
+        """Retire a child buffer lease after the consumer's cleanup succeeds."""
+        if self._worker is None:
+            raise RuntimeError("orch.release_child_export requires a Worker context")
+        self._worker.release_export(exported)
 
     def free(self, handle: Buffer) -> None:
         """Release a device buffer through the chip that allocated it."""

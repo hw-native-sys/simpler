@@ -28,12 +28,14 @@
 
 void Orchestrator::init(
     TensorMap *tensormap, Ring *allocator, Scope *scope, ReadyQueue *ready_sub_queue,
-    NextLevelReadyQueues *ready_next_level_queues, WorkerManager *manager, std::function<void()> ready_notify_cb
+    NextLevelReadyQueues *ready_next_level_queues, WorkerManager *manager, std::function<void()> ready_notify_cb,
+    DirectedSubReadyQueues *targeted_sub_queues
 ) {
     tensormap_ = tensormap;
     allocator_ = allocator;
     scope_ = scope;
     ready_sub_queue_ = ready_sub_queue;
+    targeted_sub_queues_ = targeted_sub_queues;
     ready_next_level_queues_ = ready_next_level_queues;
     manager_ = manager;
     ready_notify_cb_ = std::move(ready_notify_cb);
@@ -283,6 +285,7 @@ void Orchestrator::finish_run_if_ready(const std::shared_ptr<RunState> &run) {
 
 void Orchestrator::clear_run_ready_queues(RunId run_id) {
     if (ready_sub_queue_ != nullptr) ready_sub_queue_->erase_run(run_id);
+    if (targeted_sub_queues_ != nullptr) targeted_sub_queues_->erase_run(run_id);
     if (ready_next_level_queues_ != nullptr) ready_next_level_queues_->erase_run(run_id);
 }
 
@@ -360,6 +363,15 @@ void Orchestrator::activate_fifo_head() {
 
 void Orchestrator::close_run_submission(RunId run_id) {
     auto run = get_run(run_id);
+    std::exception_ptr submit_build_error;
+    {
+        std::lock_guard<std::mutex> lk(run->completion_mu);
+        if (!run->submission_closed) submit_build_error = run->submit_build_error;
+    }
+    if (submit_build_error) {
+        fail_run_submission(run_id, submit_build_error);
+        return;
+    }
     bool cancel_pending = false;
     {
         std::lock_guard<std::mutex> runs_lk(runs_mu_);
@@ -1202,7 +1214,8 @@ uint64_t Orchestrator::alloc(const std::vector<uint32_t> &shape, DataType dtype,
 
 SubmitResult Orchestrator::submit_next_level(
     const CallableIdentity &callable, const TaskArgs &args, const CallConfig &config, int32_t worker_id,
-    const std::vector<int32_t> &eligible_worker_ids, const RemoteTaskArgsSidecar &remote_sidecar
+    const std::vector<int32_t> &eligible_worker_ids, const RemoteTaskArgsSidecar &remote_sidecar,
+    std::shared_ptr<TaskCompletion> completion
 ) {
     std::vector<int32_t> target_worker_ids{worker_id};
     std::vector<std::vector<int32_t>> worker_id_sets;
@@ -1211,7 +1224,7 @@ SubmitResult Orchestrator::submit_next_level(
     if (!remote_sidecar.tensors.empty() || !remote_sidecar.empty()) sidecars = {remote_sidecar};
     return submit_impl(
         WorkerType::NEXT_LEVEL, callable, config, {args}, std::move(target_worker_ids), std::move(worker_id_sets),
-        std::move(sidecars)
+        std::move(sidecars), std::move(completion)
     );
 }
 
@@ -1225,8 +1238,15 @@ SubmitResult Orchestrator::submit_next_level_group(
     );
 }
 
-SubmitResult Orchestrator::submit_sub(const CallableIdentity &callable, const TaskArgs &args) {
-    return submit_impl(WorkerType::SUB, callable, CallConfig{}, {args});
+SubmitResult Orchestrator::submit_sub(
+    const CallableIdentity &callable, const TaskArgs &args, std::optional<int32_t> worker_id,
+    std::shared_ptr<TaskCompletion> completion
+) {
+    std::vector<int32_t> targets;
+    if (worker_id) targets.push_back(*worker_id);
+    return submit_impl(
+        WorkerType::SUB, callable, CallConfig{}, {args}, std::move(targets), {}, {}, std::move(completion)
+    );
 }
 
 SubmitResult Orchestrator::submit_sub_group(const CallableIdentity &callable, const std::vector<TaskArgs> &args_list) {
@@ -1240,7 +1260,7 @@ SubmitResult Orchestrator::submit_sub_group(const CallableIdentity &callable, co
 SubmitResult Orchestrator::submit_impl(
     WorkerType worker_type, const CallableIdentity &callable, const CallConfig &config, std::vector<TaskArgs> args_list,
     std::vector<int32_t> target_worker_ids, std::vector<std::vector<int32_t>> eligible_worker_ids,
-    std::vector<RemoteTaskArgsSidecar> remote_sidecars
+    std::vector<RemoteTaskArgsSidecar> remote_sidecars, std::shared_ptr<TaskCompletion> completion
 ) {
     auto run = current_building_run();
     if (args_list.empty()) throw std::invalid_argument("Orchestrator: args_list must not be empty");
@@ -1253,7 +1273,31 @@ SubmitResult Orchestrator::submit_impl(
     {
         std::lock_guard<std::mutex> lk(run->completion_mu);
         if (run->first_error) std::rethrow_exception(run->first_error);
+        if (run->submit_build_error) std::rethrow_exception(run->submit_build_error);
     }
+    if (completion) completion->attach();
+    try {
+        return build_task_slot(
+            run, worker_type, callable, config, std::move(args_list), std::move(target_worker_ids),
+            std::move(remote_sidecars), completion
+        );
+    } catch (...) {
+        auto error = std::current_exception();
+        {
+            std::lock_guard<std::mutex> lk(run->completion_mu);
+            run->submit_build_error = error;
+        }
+        if (completion) completion->fail(error);
+        throw;
+    }
+}
+
+SubmitResult Orchestrator::build_task_slot(
+    const std::shared_ptr<RunState> &run, WorkerType worker_type, const CallableIdentity &callable,
+    const CallConfig &config, std::vector<TaskArgs> args_list, std::vector<int32_t> target_worker_ids,
+    std::vector<RemoteTaskArgsSidecar> remote_sidecars, const std::shared_ptr<TaskCompletion> &completion
+) {
+    if (completion) request_run_observation(run);
 
     // --- Step 1: Atomically claim slot + auto-alloc any OUTPUT tensors that
     // arrived with a null data pointer. Both resources come from the same
@@ -1285,6 +1329,7 @@ SubmitResult Orchestrator::submit_impl(
     TaskSlotState &s = slot_state(slot);
     s.reset();
     s.run_id = run->id;
+    s.completion = completion;
     // BUILDING until the publication at the end of this function. Step 2
     // registers this slot's outputs in the tensormap and Step 5 appends it to
     // its producers' fanout lists, so it is observable well before its
@@ -1522,7 +1567,11 @@ void Orchestrator::enqueue_ready(TaskSlot slot) {
         }
         return;
     }
-    ready_sub_queue_->push(s.run_id, slot);
+    if (s.target_worker_ids.empty()) {
+        ready_sub_queue_->push(s.run_id, slot);
+    } else {
+        targeted_sub_queues_->push_single(s.target_worker_id(0), s.run_id, slot);
+    }
 }
 
 void Orchestrator::validate_worker_eligibility(
@@ -1530,8 +1579,15 @@ void Orchestrator::validate_worker_eligibility(
     const std::vector<std::vector<int32_t>> &eligible_worker_ids
 ) const {
     if (worker_type == WorkerType::SUB) {
-        if (!target_worker_ids.empty() || !eligible_worker_ids.empty()) {
-            throw std::invalid_argument("Orchestrator: SUB tasks do not accept worker-selection metadata");
+        if (!eligible_worker_ids.empty() || (!target_worker_ids.empty() && args_count != 1)) {
+            throw std::invalid_argument("Orchestrator: SUB worker selection requires a single target and task");
+        }
+        if (!target_worker_ids.empty()) {
+            const int32_t worker_id = target_worker_ids.front();
+            if (targeted_sub_queues_ == nullptr || manager_ == nullptr ||
+                manager_->get_worker_by_id(WorkerType::SUB, worker_id) == nullptr) {
+                throw std::invalid_argument("Orchestrator: unknown SUB worker id " + std::to_string(worker_id));
+            }
         }
         return;
     }
@@ -1575,11 +1631,17 @@ void Orchestrator::validate_worker_eligibility(
                     );
                 }
             }
-            if (manager_->get_worker_by_id(WorkerType::NEXT_LEVEL, target_worker_ids[i]) == nullptr) {
+            auto *target = manager_->get_worker_by_id(WorkerType::NEXT_LEVEL, target_worker_ids[i]);
+            if (target == nullptr) {
                 throw std::invalid_argument(
                     "Orchestrator: target worker " + std::to_string(target_worker_ids[i]) +
                     " is not a registered worker"
                 );
+            }
+            // A collective needs every member. Device lease controls run before
+            // the run submits tasks, so reject a blocked group before queuing it.
+            if (args_count > 1) {
+                if (const char *reason = target->task_publication_blocker()) throw TaskPublicationRefused(reason);
             }
         }
 

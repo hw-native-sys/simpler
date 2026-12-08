@@ -233,7 +233,7 @@ def test_subworker_rank_follows_its_parent_without_renumbering_devices():
     assert parsed.device_members(child) == ((5, "192.0.2.2", 0), (4, "192.0.2.1", 1))
     nested_cpu = parsed.children_of(child.rank)[2]
     assert (nested_cpu.role, nested_cpu.host) == ("SUB", child.host)
-    topology["executor_ranks"][root_cpu.rank - 1]["host"] = child.host
+    topology["executor_ranks"][nested_cpu.rank - 1]["host"] = root_cpu.host
     with pytest.raises(ValueError, match="must share its .*parent's host"):
         MpiDirectTopology.from_dict(topology, require_grouped_hosts=False)
 
@@ -2148,3 +2148,48 @@ def test_real_mpi_cpu_world_and_launcher_cleanup(tmp_path, mode):
                     os.kill(int(line.split(None, 1)[0]), signal.SIGKILL)
                 except ProcessLookupError:
                     pass
+
+
+@pytest.mark.parametrize(
+    "changes, message",
+    [({"role": "subworker", "device_ids": [0]}, "cannot own devices"), ({"role": "unknown"}, "role")],
+)
+def test_direct_mpi_rejects_invalid_host_subworker_placements(changes, message):
+    with pytest.raises(ValueError, match=message):
+        Worker(level=4, deployment={"children": [{"device_ids": [0]}, changes]})
+
+
+def test_cross_host_subworker_ids_follow_compute_and_ignore_mpi_rank_order():
+    with Worker(
+        level=4,
+        platform="a2a3sim",
+        num_sub_workers=1,
+        deployment={
+            "controller_host": "192.0.2.1",
+            "children": [{"host": "192.0.2.2", "device_ids": [0]}, {"role": "subworker", "host": "192.0.2.3"}],
+        },
+    ) as worker:
+        assert worker._mpi_direct_session is not None
+        compute, remote, local = worker._mpi_direct_session.topology.children_of(0)
+        assert [spec.worker_id for spec in (compute, remote, local)] == [0, 1, 2]
+        assert remote.rank > local.rank and remote.host == "192.0.2.3"
+        assert local.platform == remote.platform == compute.platform == "a2a3sim"
+
+
+def test_controller_keeps_transport_available_when_exports_block_close():
+    context = runtime_mod.MpiDirectControllerContext.__new__(runtime_mod.MpiDirectControllerContext)
+    context._closed = False
+    context.topology = MpiDirectTopology.from_dict(_topology_dict())
+    context._cleanup_reporter = None
+    close = Mock(side_effect=[runtime_mod._ExternalExportsActive("exports must retire"), None])
+    context._workers = [Mock(close=close)]
+    context._hub = Mock(all_routes_shutdown=True)
+    context._progress = Mock()
+
+    with pytest.raises(RuntimeError, match="exports must retire"):
+        context.close()
+    context._hub.close.assert_not_called()
+    context._progress.stop.assert_not_called()
+    context.close()
+    context._hub.close.assert_called_once()
+    context._progress.stop.assert_called_once()
