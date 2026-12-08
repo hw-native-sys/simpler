@@ -55,10 +55,12 @@ completeness information.
 Set `--core-swimlane-ring-size-mib 96` alongside `--enable-core-swimlane` to request a
 96 MiB payload ring per physical sub-core. The Python equivalent is
 `config.core_swimlane_ring_size_mib = 96`. The first capture chooses the size
-for the worker. Zero (the default) selects 32 MiB on first use and inherits
+for the worker. Zero (the default) selects 4 MiB on first use and inherits
 the chosen size on subsequent runs. Explicit sizes are whole MiB from 1 to
-4095, subject to available device memory. Requesting a different explicit size
-on a later enabled run returns an error. Use a new worker to change the size.
+4095, subject to available device memory. Set a larger size before the first
+capture if the samples on its busiest sub-core exceed the default capacity.
+Requesting a different explicit size on a later enabled run returns an error.
+Use a new worker to change the size.
 
 The first Core Swimlane request allocates the device buffers and opens the HAL channels.
 An ordinary worker uses one set. A worker with `collect_across_runs=True` reserves
@@ -66,10 +68,10 @@ two sets on the first request. Each set holds one run. Its rings consume
 `physical_subcores × (ring_size_mib × 1 MiB + 64 KiB)` of GM, plus a small
 address table, snapshots and per-core status. The paired GM allocation also
 reserves a 4-byte stop acknowledgement beyond both rings. With 108 sub-cores and the default
-size the rings use about 3.38 GiB per set. Subsequent runs reuse these allocations
-and the open channels until worker teardown. The paired allocation can include alignment
-padding so a live base switch changes a single 32-bit register. Only runs that enable
-Core Swimlane acquire a slot.
+size, the rings use 438.75 MiB per set or 877.5 MiB for two sets, before alignment.
+Subsequent runs reuse these allocations and the open channels until worker teardown.
+The paired allocation can include alignment padding so a live base switch changes a
+single 32-bit register. Only runs that enable Core Swimlane acquire a slot.
 
 With retained collection and two execution slots, runs with matching capture settings can
 queue together. The first configuration follows the A5 sampler startup sequence.
