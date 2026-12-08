@@ -119,18 +119,20 @@ class Session:
         assert offset <= 16 * M, "bridge payload exceeds its declared shared home GM view"
         table = np.asarray(encoded, dtype="<u8")
         self.upload(self.gm[0] + 100 * M, table.tobytes())
-        tasks = []
-        for d in range(4):
-            a = TaskArgs()
-            for base in self.bases[d]:
-                a.add_tensor(base.tensor(shapes=(BYTES,), dtype=DataType.UINT8), TensorArgType.INOUT)
-            a.add_tensor((self.gm[d] + 72 * M).tensor(shapes=(16 * M,), dtype=DataType.UINT8), TensorArgType.INOUT)
-            a.add_tensor(
-                (self.gm[d] + 100 * M).tensor(shapes=(table.nbytes,), dtype=DataType.UINT8), TensorArgType.INPUT
-            )
-            a.add_scalar(len(rows))
-            tasks.append(a)
-        self.execute(name, "bridge", tasks)
+        for part, phase_name in enumerate(("publish", "consume")):
+            tasks = []
+            for d in range(4):
+                a = TaskArgs()
+                for base in self.bases[d]:
+                    a.add_tensor(base.tensor(shapes=(BYTES,), dtype=DataType.UINT8), TensorArgType.INOUT)
+                a.add_tensor((self.gm[d] + 72 * M).tensor(shapes=(16 * M,), dtype=DataType.UINT8), TensorArgType.INOUT)
+                a.add_tensor(
+                    (self.gm[d] + 100 * M).tensor(shapes=(table.nbytes,), dtype=DataType.UINT8), TensorArgType.INPUT
+                )
+                a.add_scalar(len(rows))
+                a.add_scalar(part)
+                tasks.append(a)
+            self.execute(f"{name}.{phase_name}", "bridge", tasks)
         self.edges.append(
             {
                 "stage": name,
@@ -139,8 +141,8 @@ class Session:
                 "metadata_sha256": hashlib.sha256(table.tobytes()).hexdigest(),
                 "transfers": declared,
                 "transport": (
-                    "actual producer home-GM publication / all480PE readiness / "
-                    "consumer local-SRAM DMA / acknowledgement"
+                    "actual producer home-GM publication / four-Device completion / "
+                    "consumer local-SRAM DMA / Device-local120PE acknowledgement / completion"
                 ),
             }
         )

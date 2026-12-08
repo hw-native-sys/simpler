@@ -31,6 +31,10 @@ LAYOUT = json.loads((SOURCE_DIR / "kernels" / "layout.json").read_text())
 STAGES = ["prepare_local", "reduce_stats", "finish_sharded", "project_qa_columns", "reduce_qa", "finalize"]
 
 
+def phases(stage):
+    return [stage + 6 * part for part in range(3 if stage in (1, 4) else 1)]
+
+
 class ExactCompiler(KernelCompiler):
     def _sim_incore_compile_flags(self, core_type):
         return [*super()._sim_incore_compile_flags(core_type), "-ffp-contract=off"]
@@ -47,7 +51,7 @@ def build():
             extra_include_dirs=include,
             build_dir=str(artifact_path(__file__, "build")),
         )
-        children.append((i, CoreCallable.build(signature=[D.INOUT, D.INOUT, D.SCALAR], binary=binary)))
+        children.append((i, CoreCallable.build(signature=[D.INOUT, D.INOUT, D.SCALAR, D.SCALAR], binary=binary)))
     orchestration = c.compile_orchestration(
         "host_build_graph",
         str(SOURCE_DIR / "kernels" / "orchestration/hc_qa.cpp"),
@@ -172,28 +176,29 @@ def run(cases, out, build_only=False):
                 upload(bases[rank % 4][rank // 4], arena(inputs, rank))
             elapsed = {}
             for stage, name in enumerate(STAGES):
-                args = []
-                for a in bindings:
-                    b = TaskArgs()
-                    d = len(args)
-                    for p in bases[d]:
-                        b.add_tensor(
-                            p.tensor(shapes=(LAYOUT["ArenaBytes"],), dtype=DataType.UINT8), TensorArgType.INOUT
-                        )
-                    b.add_tensor(
-                        gm[d].tensor(shapes=(2 * 80 * 8 * 1280 * 4,), dtype=DataType.UINT8), TensorArgType.INOUT
-                    )
-                    b.add_scalar(stage)
-                    args.append(b)
-                cfg = CallConfig()
-                cfg.enable_chip_swimlane = 2
-                cfg.output_prefix = str(out / f"{generation}_{case}" / name)
-
-                def submit(orch, _args, _config):
-                    orch.submit_next_level_group(handle, args, cfg, workers=[0, 1, 2, 3])
-
                 begin = time.monotonic()
-                worker.submit(submit).wait(timeout=float(os.environ.get("HCQA_TIMEOUT", "600")))
+                for part, control in enumerate(phases(stage)):
+                    args = []
+                    for a in bindings:
+                        b = TaskArgs()
+                        d = len(args)
+                        for p in bases[d]:
+                            b.add_tensor(
+                                p.tensor(shapes=(LAYOUT["ArenaBytes"],), dtype=DataType.UINT8), TensorArgType.INOUT
+                            )
+                        b.add_tensor(
+                            gm[d].tensor(shapes=(2 * 80 * 8 * 1280 * 4,), dtype=DataType.UINT8), TensorArgType.INOUT
+                        )
+                        b.add_scalar(control)
+                        args.append(b)
+                    cfg = CallConfig()
+                    cfg.enable_chip_swimlane = 2
+                    cfg.output_prefix = str(out / f"{generation}_{case}" / name / f"phase{part}")
+
+                    def submit(orch, _args, _config):
+                        orch.submit_next_level_group(handle, args, cfg, workers=[0, 1, 2, 3])
+
+                    worker.submit(submit).wait(timeout=float(os.environ.get("HCQA_TIMEOUT", "600")))
                 elapsed[name] = time.monotonic() - begin
             actual = {name: [] for name in ["y", "norm", "qa", "coefficients", "q", "qscale", "cube_a", "cube_as"]}
             fields = {

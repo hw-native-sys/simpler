@@ -24,84 +24,94 @@ inline uint8_t *address(const Tensor &tensor) {
     return reinterpret_cast<uint8_t *>(tensor.buffer.addr) + tensor.start_offset;
 }
 inline const Tensor &argument(int64_t *args, unsigned index) { return *reinterpret_cast<const Tensor *>(args[index]); }
-inline void front_hcqa(int64_t *args) {
+inline void front_hcqa(int64_t *args, unsigned part) {
     const Tensor &local = argument(args, 0), &gm = argument(args, 1), &exchange = argument(args, 2);
     const unsigned rank = args[3], pe = get_pe_id();
     auto own = view(local, HC, hcqa::ArenaBytes);
     hcqa::Context compute(args, own, gm, rank);
-    if (rank < 80) {
-        hcqa::prepare_local(compute);
-        compute.block().sync();
-        hcqa::reduce_stats(compute);
-        compute.block().sync();
-        hcqa::finish_sharded(compute);
-    }
-    auto group = wse::init_group(args, 4 + pe);
-    const unsigned ordered_rank = rank < 80 ? 40 + rank : rank - 80;
-    if (group.rank() != ordered_rank || group.size() != 120)
-        throw std::runtime_error("layer hidden gather ordered membership mismatch");
-    auto *mail = address(exchange);
-    if (rank < 80)
-        std::memcpy(mail + rank * 1024 + pe * 256, compute.arena + hcqa::Norm + pe * 256, 256);
-    pipe_sync();
-    group.sync();
-    if (rank >= 80) {
-        auto *destination = address(local) + Projection + window_qkv::Norm;
-        for (unsigned source = 0; source < 80; ++source) {
-            auto request =
-                wse::dma_submit(args, {reinterpret_cast<uint64_t>(destination + source * 1024 + pe * 256),
-                                       reinterpret_cast<uint64_t>(mail + source * 1024 + pe * 256), 1, 256, 0, 0});
-            wse::dma_wait(args, request);
-            wse::dma_release(args, request);
+    if (part <= 2) {
+        if (rank < 80) {
+            if (part == 0) {
+                hcqa::prepare_local(compute);
+                compute.block().sync();
+            }
+            hcqa::reduce_stats(compute, part);
+            if (part == 2) {
+                compute.block().sync();
+                hcqa::finish_sharded(compute);
+            }
         }
+        if (part < 2) return;
     }
-    pipe_sync();
-    group.sync();
+    if (part == 2 || part == 3) {
+        auto group = wse::init_group(args, 4 + pe);
+        const unsigned ordered_rank = rank < 80 ? 10 + rank / 4 : (rank - 80) / 4;
+        if (group.rank() != ordered_rank || group.size() != 30)
+            throw std::runtime_error("layer Device-local hidden gather membership mismatch");
+        auto *mail = address(exchange);
+        if (part == 2 && rank < 80)
+            std::memcpy(mail + rank * 1024 + pe * 256, compute.arena + hcqa::Norm + pe * 256, 256);
+        if (part == 3 && rank >= 80) {
+            auto *destination = address(local) + Projection + window_qkv::Norm;
+            for (unsigned source = 0; source < 80; ++source) {
+                auto request = wse::dma_submit(
+                    args, {reinterpret_cast<uint64_t>(destination + source * 1024 + pe * 256),
+                           reinterpret_cast<uint64_t>(mail + source * 1024 + pe * 256), 1, 256, 0, 0});
+                wse::dma_wait(args, request);
+                wse::dma_release(args, request);
+            }
+        }
+        pipe_sync();
+        group.sync();
+        if (part == 2) return;
+    }
     if (rank < 80) {
-        compute.block().sync();
-        hcqa::project_qa_columns(compute);
-        compute.block().sync();
-        hcqa::reduce_qa(compute);
-        hcqa::finalize(compute);
+        if (part == 3) {
+            compute.block().sync();
+            hcqa::project_qa_columns(compute);
+            compute.block().sync();
+        }
+        hcqa::reduce_qa(compute, part - 3);
+        if (part == 5) hcqa::finalize(compute);
     }
 }
-inline void front_query(int64_t *args) {
+
+inline void front_query(int64_t *args, unsigned part) {
     const Tensor &local = argument(args, 0), &gm = argument(args, 1);
     const unsigned rank = args[2];
-    if (rank >= 80)
-        return;
-    std::array<Tensor, 11> fields = {view(local, HC + hcqa::Qa, 20480),
-                                     view(local, Packet + qa_norm::Gamma, 256),
-                                     view(local, HC + hcqa::X, 4096),
-                                     view(local, HC + hcqa::Norm, 1024),
-                                     view(local, HC + hcqa::Q, 512),
-                                     view(local, HC + hcqa::Qscale, 16),
-                                     view(local, HC + hcqa::Coefficients, 768),
-                                     view(local, Packet + qa_norm::Scratch, 528),
-                                     view(local, Projection + window_qkv::Packet, qa_norm::PacketBytes),
-                                     view(local, Projection + window_qkv::Prefix, 324),
-                                     view(local, Packet + qa_norm::Observe, 128)};
+    if (rank >= 80) return;
+    std::array<Tensor, 11> fields = {
+        view(local, HC + hcqa::Qa, 20480),
+        view(local, Packet + qa_norm::Gamma, 256),
+        view(local, HC + hcqa::X, 4096),
+        view(local, HC + hcqa::Norm, 1024),
+        view(local, HC + hcqa::Q, 512),
+        view(local, HC + hcqa::Qscale, 16),
+        view(local, HC + hcqa::Coefficients, 768),
+        view(local, Packet + qa_norm::Scratch, 528),
+        view(local, Projection + window_qkv::Packet, qa_norm::PacketBytes),
+        view(local, Projection + window_qkv::Prefix, 324),
+        view(local, Packet + qa_norm::Observe, 128)};
     qa_norm::Context::Bindings bindings{};
     for (unsigned i = 0; i < 11; ++i)
         bindings[i] = &fields[i];
     bindings[11] = &gm;
     qa_norm::Context packet(args, rank, bindings);
-    qa_norm::prepare_window_packet(packet);
-    if (rank < 64) {
+    qa_norm::prepare_window_packet(packet, part);
+    if (part == 1 && rank < 64) {
         auto projection = view(local, Projection, window_qkv::ArenaBytes);
         window_qkv::Context compute(args, projection, rank);
         window_qkv::project_query(compute);
     }
 }
-inline void front_key_value(int64_t *args) {
+inline void front_key_value(int64_t *args, unsigned part) {
     const Tensor &local = argument(args, 0), &gm = argument(args, 1);
     const unsigned rank = args[2];
-    if (rank < 80 || rank >= 120)
-        return;
+    if (rank < 80 || rank >= 120) return;
     auto projection = view(local, Projection, window_qkv::ArenaBytes);
     window_qkv::Context compute(args, projection, rank - 80, &gm);
-    window_qkv::project_kv(compute);
-    if (rank < 112) {
+    window_qkv::project_kv(compute, part);
+    if (part == 2 && rank < 112) {
         auto cache = view(local, Cache, window_cache::ArenaBytes);
         const uint32_t shape[] = {8, 512};
         auto partial =

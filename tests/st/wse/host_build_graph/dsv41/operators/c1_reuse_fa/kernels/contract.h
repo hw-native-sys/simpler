@@ -21,4 +21,10 @@ constexpr uint32_t local_core(uint32_t group, uint32_t lane) {
     return 6 * lane + (group % 4 < 2 ? group % 4 : group % 4 + 1);
 }
 constexpr uint32_t device(uint32_t group) { return group / 4; }
+constexpr uint32_t attention_group(uint32_t group) { return group % 4; }
+constexpr uint32_t selection_group(uint32_t group) { return (group % 4) / 2; }
+constexpr uint32_t attention_rank(uint32_t lane, uint32_t pe) { return 4 * lane + pe; }
+constexpr uint32_t selection_rank(uint32_t group, uint32_t lane, uint32_t pe) {
+    return 20 * (group % 2) + attention_rank(lane, pe);
+}
 }  // namespace c1

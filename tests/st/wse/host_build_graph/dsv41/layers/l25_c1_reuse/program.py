@@ -87,15 +87,17 @@ def run(work):
             "same_single_Worker": True,
             "host_intermediate_payload_download_or_recompute": False,
             "stages": len(session.ledger),
+            "logical_source_stages": 33,
+            "communication_boundary_decomposition": True,
             "elapsed_seconds": time.monotonic() - begin,
             "metrics": metrics,
             "pass": all(v["pass"] for v in metrics.values()),
             "predecessors": inputs.incoming["provenance"],
         }
-        (work / "results.json").write_text(json.dumps(result, indent=2))
-        assert result["stages"] == 33
+        assert result["stages"] == 65
         assert result["pass"], "Original layer golden mismatch"
-        verify_replicas(session)
+        result["replicas"] = verify_replicas(session)
+        (work / "results.json").write_text(json.dumps(result, indent=2))
         return result
     finally:
         session.close()

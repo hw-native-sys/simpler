@@ -63,6 +63,9 @@ def build():
         (artifact_path(__file__, "build") / f"{name}.so").write_bytes(binary)
         core_sig = [D.INOUT, D.INOUT, D.SCALAR] if kernel_id == 22 else [D.INOUT, D.INOUT, D.IN, D.SCALAR]
         chip_sig = [D.INOUT] * 31 + ([] if kernel_id == 22 else [D.IN] * 30)
+        if kernel_id == 120:
+            core_sig.append(D.SCALAR)
+            chip_sig.append(D.SCALAR)
         calls[name] = ChipCallable.build(
             signature=chip_sig,
             func_name=name,
@@ -156,37 +159,43 @@ def run(runid, cases, reject=None):  # noqa: PLR0912, PLR0915 - one complete mul
                     upload(address(owner) + L["InputQuery"], inputs["q"].reshape(8, 64, 512)[:, owner].copy().tobytes())
                 upload(address(owner), arena if generation == 0 else arena[: L["Window"]])
             for name, kernel_id, _ in STAGES:
-                tasks = []
-                for d in range(4):
-                    task = TaskArgs()
-                    for core in range(30):
-                        task.add_tensor(
-                            base[d][core].tensor(shapes=(L["ArenaBytes"],), dtype=DataType.UINT8), TensorArgType.INOUT
-                        )
-                    task.add_tensor(gm[d].tensor(shapes=(L["GmBytes"],), dtype=DataType.UINT8), TensorArgType.INOUT)
-                    if kernel_id != 22:
+                for part in range(2 if kernel_id == 120 else 1):
+                    tasks = []
+                    for d in range(4):
+                        task = TaskArgs()
                         for core in range(30):
-                            source = base[d][core]
-                            if reject == "owner" and kernel_id == 20 and (d == 0) and (core == 20):
-                                source = base[0][29]
-                            if kernel_id == 20:
-                                source = source + L["InputPartial"]
-                                shape = (8, 512)
-                                dtype = DataType.FLOAT32
-                            else:
-                                source = source + L["InputQuery"]
-                                shape = (8, 512)
-                                dtype = DataType.BFLOAT16
-                            task.add_tensor(source.tensor(shapes=shape, dtype=dtype), TensorArgType.INPUT)
-                    tasks.append(task)
-                config = CallConfig()
-                config.enable_chip_swimlane = 2
-                config.output_prefix = str(artifact_path(__file__, "runs") / runid / f"{generation}_{case}" / name)
+                            task.add_tensor(
+                                base[d][core].tensor(shapes=(L["ArenaBytes"],), dtype=DataType.UINT8),
+                                TensorArgType.INOUT,
+                            )
+                        task.add_tensor(gm[d].tensor(shapes=(L["GmBytes"],), dtype=DataType.UINT8), TensorArgType.INOUT)
+                        if kernel_id != 22:
+                            for core in range(30):
+                                source = base[d][core]
+                                if reject == "owner" and kernel_id == 20 and (d == 0) and (core == 20):
+                                    source = base[0][29]
+                                if kernel_id == 20:
+                                    source = source + L["InputPartial"]
+                                    shape = (8, 512)
+                                    dtype = DataType.FLOAT32
+                                else:
+                                    source = source + L["InputQuery"]
+                                    shape = (8, 512)
+                                    dtype = DataType.BFLOAT16
+                                task.add_tensor(source.tensor(shapes=shape, dtype=dtype), TensorArgType.INPUT)
+                        if kernel_id == 120:
+                            task.add_scalar(part)
+                        tasks.append(task)
+                    config = CallConfig()
+                    config.enable_chip_swimlane = 2
+                    config.output_prefix = str(
+                        artifact_path(__file__, "runs") / runid / f"{generation}_{case}" / name / f"phase{part}"
+                    )
 
-                def launch(orch, _args, _cfg):
-                    orch.submit_next_level_group(entries[name], tasks, config, workers=[0, 1, 2, 3])
+                    def launch(orch, _args, _cfg):
+                        orch.submit_next_level_group(entries[name], tasks, config, workers=[0, 1, 2, 3])
 
-                worker.submit(launch).wait(timeout=600)
+                    worker.submit(launch).wait(timeout=600)
             if reject:
                 raise AssertionError("expected native rejection did not happen")
             actual_window = np.stack(

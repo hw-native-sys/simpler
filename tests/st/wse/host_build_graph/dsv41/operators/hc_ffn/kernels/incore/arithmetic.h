@@ -38,8 +38,7 @@ struct Context {
             throw std::runtime_error("hc_ffn arena outside executing Core SRAM");
         if (gm.dtype != DataType::UINT8 || !gm.is_contiguous || gm.numel() < ExchangeBytes)
             throw std::invalid_argument("hc_ffn GM exchange extent");
-        if (rank >= 80)
-            throw std::invalid_argument("hc_ffn owner rank outside 80");
+        if (rank >= 80) throw std::invalid_argument("hc_ffn owner rank outside 80");
         arena = reinterpret_cast<uint8_t *>(local.buffer.addr) + local.start_offset;
         exchange = reinterpret_cast<uint8_t *>(gm.buffer.addr) + gm.start_offset;
     }
@@ -51,8 +50,9 @@ struct Context {
     auto lane() const { return wse::init_group(runtime, group_base + pe); }
 };
 inline Context context(int64_t *args) {
-    return Context(args, *reinterpret_cast<const Tensor *>(args[0]), *reinterpret_cast<const Tensor *>(args[1]),
-                   unsigned(args[2]));
+    return Context(
+        args, *reinterpret_cast<const Tensor *>(args[0]), *reinterpret_cast<const Tensor *>(args[1]),
+        unsigned(args[2]));
 }
 inline float sum32(Vector<float> &v, float *scratch) {
     Memory<float, 1, 32> m(scratch);
@@ -207,44 +207,51 @@ inline void copy32(float *dst, const float *src) {
     pto::TLOAD(v, a);
     pto::TSTORE(b, v);
 }
-inline void reduce_ffn_stats(Context &c) {
+inline void reduce_ffn_stats(Context &c, unsigned part) {
     auto lane = c.lane();
-    if (lane.size() != 80 || lane.rank() != c.rank)
+    if (lane.size() != 20 || lane.rank() != c.rank / 4)
         throw std::runtime_error("hc_ffn ordered native group mismatch");
     float *local = c.at<float>(Statistics) + 64 * c.pe,
           *pub = reinterpret_cast<float *>(c.exchange) + c.rank * 256 + 64 * c.pe,
           *owned = reinterpret_cast<float *>(c.exchange) + 80 * 256 + c.rank * 256 + 64 * c.pe;
-    copy32(pub, local);
-    copy32(pub + 32, local + 32);
-    pipe_sync();
-    lane.sync();
-    float *stage = c.at<float>(DmaStage) + c.pe * 80 * 32;
-    if (c.rank < 2) {
-        auto req = wse::dma_submit(
-            c.runtime, {reinterpret_cast<uint64_t>(stage),
-                        reinterpret_cast<uint64_t>(reinterpret_cast<float *>(c.exchange) + 64 * c.pe + 32 * c.rank), 80,
-                        128, 1024, 128});
-        wse::dma_wait(c.runtime, req);
-        wse::dma_release(c.runtime, req);
-        Vector<float> sum, value;
-        Memory<float, 1, 32> first(stage);
-        pto::TLOAD(sum, first);
-        for (unsigned r = 1; r < 80; ++r) {
-            Memory<float, 1, 32> next(stage + 32 * r);
-            pto::TLOAD(value, next);
-            pto::TADD(sum, sum, value);
-        }
-        Memory<float, 1, 32> to(local + 32 * c.rank), shared(owned + 32 * c.rank);
-        pto::TSTORE(to, sum);
-        pto::TSTORE(shared, sum);
+    if (part == 0) {
+        copy32(pub, local);
+        copy32(pub + 32, local + 32);
+        pipe_sync();
+        lane.sync();
+        return;
     }
-    pipe_sync();
-    lane.sync();
+    if (part == 1) {
+        float *stage = c.at<float>(DmaStage) + c.pe * 80 * 32;
+        if (c.rank < 2) {
+            auto req = wse::dma_submit(
+                c.runtime, {reinterpret_cast<uint64_t>(stage),
+                            reinterpret_cast<uint64_t>(reinterpret_cast<float *>(c.exchange) + 64 * c.pe + 32 * c.rank),
+                            80, 128, 1024, 128});
+            wse::dma_wait(c.runtime, req);
+            wse::dma_release(c.runtime, req);
+            Vector<float> sum, value;
+            Memory<float, 1, 32> first(stage);
+            pto::TLOAD(sum, first);
+            for (unsigned r = 1; r < 80; ++r) {
+                Memory<float, 1, 32> next(stage + 32 * r);
+                pto::TLOAD(value, next);
+                pto::TADD(sum, sum, value);
+            }
+            Memory<float, 1, 32> to(local + 32 * c.rank), shared(owned + 32 * c.rank);
+            pto::TSTORE(to, sum);
+            pto::TSTORE(shared, sum);
+        }
+        pipe_sync();
+        lane.sync();
+        return;
+    }
     for (unsigned chunk = 0; chunk < 2; ++chunk)
         if (chunk != c.rank) {
             auto *source = reinterpret_cast<float *>(c.exchange) + 80 * 256 + chunk * 256 + 64 * c.pe + 32 * chunk;
-            auto req = wse::dma_submit(c.runtime, {reinterpret_cast<uint64_t>(local + 32 * chunk),
-                                                   reinterpret_cast<uint64_t>(source), 1, 128, 0, 0});
+            auto req = wse::dma_submit(
+                c.runtime,
+                {reinterpret_cast<uint64_t>(local + 32 * chunk), reinterpret_cast<uint64_t>(source), 1, 128, 0, 0});
             wse::dma_wait(c.runtime, req);
             wse::dma_release(c.runtime, req);
         }
@@ -266,8 +273,7 @@ inline void finish_coefficients(Context &c, unsigned token) {
         float *r = out + 8 + 4 * row;
         float max = r[0], sum = 0;
         for (unsigned j = 1; j < 4; ++j)
-            if (r[j] > max)
-                max = r[j];
+            if (r[j] > max) max = r[j];
         for (unsigned j = 0; j < 4; ++j) {
             r[j] = exp_value(r[j] - max, scratch);
             sum += r[j];
@@ -293,8 +299,9 @@ inline void finish_coefficients(Context &c, unsigned token) {
 }
 inline void normalize_ffn_owner(Context &c) {
     for (unsigned token = 2 * c.pe; token < 2 * (c.pe + 1); ++token) {
-        float inv = 1.f / sqrt_value(c.at<float>(Statistics)[token * 32 + 25] / 5120.f + 1e-20f,
-                                     c.at<float>(Scratch) + 32 * c.pe);
+        float inv =
+            1.f /
+            sqrt_value(c.at<float>(Statistics)[token * 32 + 25] / 5120.f + 1e-20f, c.at<float>(Scratch) + 32 * c.pe);
         for (unsigned chunk = 0; chunk < 2; ++chunk) {
             Vector<BF> y, g, rounded;
             Vector<float> yf, gf, scaled, result;

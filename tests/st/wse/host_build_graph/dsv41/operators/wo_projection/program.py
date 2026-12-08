@@ -38,6 +38,11 @@ SHARED_BYTES = 64 * 8 * 5120 * 4 * 2 + 64 * 8 * 5120 * 2
 STAGES = ["project_wo_a", "project_wo_b", "reduce_wo", "gather_segments"]
 
 
+def phases(stage):
+    """Encode native publication/reduction/readout boundaries without changing logical stage IDs."""
+    return tuple(stage + 4 * phase for phase in range(4 if stage == 2 else 1))
+
+
 def sha(value):
     return hashlib.sha256(np.ascontiguousarray(value).tobytes()).hexdigest()
 
@@ -53,7 +58,7 @@ def compile_all():
             extra_include_dirs=inc,
             build_dir=str(artifact_path(__file__, "build")),
         )
-        children.append((i, CoreCallable.build(signature=[D.INOUT, D.INOUT, D.SCALAR], binary=binary)))
+        children.append((i, CoreCallable.build(signature=[D.INOUT, D.INOUT, D.SCALAR, D.SCALAR], binary=binary)))
     orch = compiler.compile_orchestration(
         "host_build_graph",
         str(SOURCE_DIR / "kernels" / "orchestration/native.cpp"),
@@ -161,28 +166,29 @@ def run(cases, out):
                 upload(worker, local[rank % 4][rank // 4], value)
             stage_times = {}
             for stage in range(4):
-                taskargs = []
-                count = 20 if stage == 3 else 16
-                for d in range(4):
-                    a = TaskArgs()
-                    for c in range(count):
-                        a.add_tensor(local[d][c].tensor(shapes=(BYTES,), dtype=DataType.UINT8), TensorArgType.INOUT)
-                    a.add_tensor(gm[d].tensor(shapes=(SHARED_BYTES,), dtype=DataType.UINT8), TensorArgType.INOUT)
-                    a.add_scalar(stage)
-                    taskargs.append(a)
-                config = CallConfig()
-                config.enable_chip_swimlane = 2
-                directory = out / f"{ci}_{case}" / STAGES[stage]
-                directory.mkdir(parents=True, exist_ok=True)
-                config.output_prefix = str(directory)
+                for phase, code in enumerate(phases(stage)):
+                    taskargs = []
+                    count = 20 if stage == 3 else 16
+                    for d in range(4):
+                        a = TaskArgs()
+                        for c in range(count):
+                            a.add_tensor(local[d][c].tensor(shapes=(BYTES,), dtype=DataType.UINT8), TensorArgType.INOUT)
+                        a.add_tensor(gm[d].tensor(shapes=(SHARED_BYTES,), dtype=DataType.UINT8), TensorArgType.INOUT)
+                        a.add_scalar(code)
+                        taskargs.append(a)
+                    config = CallConfig()
+                    config.enable_chip_swimlane = 2
+                    directory = out / f"{ci}_{case}" / STAGES[stage] / f"phase{phase}"
+                    directory.mkdir(parents=True, exist_ok=True)
+                    config.output_prefix = str(directory)
 
-                def launch(orch, _a, _c):
-                    orch.submit_next_level_group(handles[stage], taskargs, config, workers=[0, 1, 2, 3])
+                    def launch(orch, _a, _c):
+                        orch.submit_next_level_group(handles[stage], taskargs, config, workers=[0, 1, 2, 3])
 
-                tick = time.monotonic()
-                worker.submit(launch).wait(timeout=int(os.environ.get("WO_TASK_TIMEOUT", "300")))
-                stage_times[STAGES[stage]] = time.monotonic() - tick
-                print("STAGE", case, STAGES[stage], stage_times[STAGES[stage]], flush=True)
+                    tick = time.monotonic()
+                    worker.submit(launch).wait(timeout=int(os.environ.get("WO_TASK_TIMEOUT", "300")))
+                    stage_times[STAGES[stage]] = stage_times.get(STAGES[stage], 0) + time.monotonic() - tick
+                    print("STAGE", case, STAGES[stage], stage_times[STAGES[stage]], flush=True)
             outputs = []
             complete = []
             fp32 = []

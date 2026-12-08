@@ -15,21 +15,14 @@
 extern "C" OrchestrationConfig aicpu_orchestration_config(const ChipTaskArgs &) { return {.expected_arg_count = 35}; }
 extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
     const uint32_t device = dsv41::logical_device_id(), phase = args.scalar<uint32_t>(0);
-    if (phase == 0) {
-        std::vector<wse::GroupMember> members;
-        for (unsigned owner = 0; owner < 119; ++owner)
-            for (unsigned pe = 0; pe < 4; ++pe)
-                members.push_back({owner / 30, owner % 30, pe});
-        dsv41::define_group(0, members);
-    }
-    if (phase == 2)
-        for (uint32_t g = 0; g < 8; ++g) {
+    if (phase == 0 || phase == 2)
+        for (uint32_t g = 0; g < (phase == 0 ? 2u : 4u); ++g) {
             std::vector<wse::GroupMember> members;
-            for (uint32_t half = 0; half < 2; ++half)
+            for (uint32_t half = 0; half < (phase == 0 ? 2u : 1u); ++half)
                 for (uint32_t lane = 0; lane < 5; ++lane)
                     for (uint32_t pe = 0; pe < 4; ++pe) {
-                        const uint32_t logical = 2 * g + half;
-                        members.push_back({c1::device(logical), c1::local_core(logical, lane), pe});
+                        const uint32_t logical = 4 * device + (phase == 0 ? 2 * g + half : g);
+                        members.push_back({device, c1::local_core(logical, lane), pe});
                     }
             dsv41::define_group(g, members);
         }
@@ -42,21 +35,18 @@ extern "C" void aicpu_orchestration_entry(const ChipTaskArgs &args) {
         bool active = col == 0 || col == 1 || col == 3 || col == 4;
         unsigned local = col < 2 ? col : col - 1;
         unsigned group = 4 * device + (active ? local : 0), lane = active ? core / 6 : 5;
-        if (phase == 0 && 30 * device + core >= 119)
-            continue;
+        if (phase == 0 && 30 * device + core >= 119) continue;
         auto &block = blocks[count++];
         block.add_inout(args.tensor(2 + core).ref());
         block.add_input(args.tensor(0).ref());
         block.add_inout(args.tensor(1).ref());
         block.add_scalar(group, lane, args.scalar<uint32_t>(1), args.scalar<uint32_t>(2));
-        auto &spec = phase == 2 && !active ? idle : launch;
+        auto &spec = (phase == 0 || phase == 2) && !active ? idle : launch;
         spec.placement.emplace_back(core);
         spec.block_args.push_back(&block);
     }
-    if (phase == 0)
-        launch.group_ids = {0};
-    if (phase == 2)
-        launch.group_ids = {2 * device, 2 * device + 1};
+    if (phase == 0) launch.group_ids = {0, 1};
+    if (phase == 2) launch.group_ids = {0, 1, 2, 3};
     if (!launch.placement.empty()) {
         CoreTaskArgs invocation;
         invocation.launch_spec.set_block_num(launch.placement.size());

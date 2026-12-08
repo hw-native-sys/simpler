@@ -14,6 +14,7 @@ import numpy as np
 from simpler.task_interface import DataType, TaskArgs, TensorArgType
 
 from tests.st.wse.host_build_graph.dsv41.common.layout import read_layout
+from tests.st.wse.host_build_graph.dsv41.layers.l25_c1_reuse.build_front import FRONT_PHASES
 from tests.st.wse.host_build_graph.dsv41.operators.hc_qa import program as hc
 
 SOURCE_DIR = Path(__file__).resolve().parent
@@ -81,38 +82,50 @@ def initialize(s):
 
 def execute(s):
     for name in ["hc_qa", "window_kv", "window_q"]:
-        tasks = []
-        for d in range(4):
-            a = TaskArgs()
-            for base in s.bases[d]:
-                a.add_tensor(base.tensor(shapes=(16 * M,), dtype=DataType.UINT8), TensorArgType.INOUT)
-            if name == "hc_qa":
-                a.add_tensor(
-                    (s.gm[d] + 4 * M).tensor(shapes=(2 * 80 * 8 * 1280 * 4,), dtype=DataType.UINT8), TensorArgType.INOUT
-                )
-                a.add_tensor((s.gm[d] + 12 * M).tensor(shapes=(80 * 1024,), dtype=DataType.UINT8), TensorArgType.INOUT)
-            elif name == "window_kv":
-                a.add_tensor(
-                    (s.gm[d] + 14 * M).tensor(shapes=(40, 8, 512), dtype=DataType.FLOAT32), TensorArgType.INOUT
-                )
-            else:
-                a.add_tensor((s.gm[d] + 16 * M).tensor(shapes=(483648,), dtype=DataType.UINT8), TensorArgType.INOUT)
-            tasks.append(a)
-        s.execute(name, name, tasks)
+        phases = next(row[3] for row in FRONT_PHASES if row[0] == name)
+        for part, semantic_name in enumerate(phases):
+            tasks = []
+            for d in range(4):
+                a = TaskArgs()
+                for base in s.bases[d]:
+                    a.add_tensor(base.tensor(shapes=(16 * M,), dtype=DataType.UINT8), TensorArgType.INOUT)
+                if name == "hc_qa":
+                    a.add_tensor(
+                        (s.gm[d] + 4 * M).tensor(shapes=(2 * 80 * 8 * 1280 * 4,), dtype=DataType.UINT8),
+                        TensorArgType.INOUT,
+                    )
+                    a.add_tensor(
+                        (s.gm[d] + 12 * M).tensor(shapes=(80 * 1024,), dtype=DataType.UINT8), TensorArgType.INOUT
+                    )
+                elif name == "window_kv":
+                    a.add_tensor(
+                        (s.gm[d] + 14 * M).tensor(shapes=(40, 8, 512), dtype=DataType.FLOAT32), TensorArgType.INOUT
+                    )
+                else:
+                    a.add_tensor((s.gm[d] + 16 * M).tensor(shapes=(483648,), dtype=DataType.UINT8), TensorArgType.INOUT)
+                a.add_scalar(part)
+                tasks.append(a)
+            s.execute(f"{name}.{semantic_name}", name, tasks)
     for name in ["gather_segments", "publish_cache_slots"]:
-        tasks = []
-        for d in range(4):
-            a = TaskArgs()
-            for c in range(30):
-                a.add_tensor(
-                    s.local(d, c, 4 * M).tensor(shapes=(CL["ArenaBytes"],), dtype=DataType.UINT8), TensorArgType.INOUT
-                )
-            a.add_tensor((s.gm[d] + 18 * M).tensor(shapes=(CL["GmBytes"],), dtype=DataType.UINT8), TensorArgType.INOUT)
-            if name == "gather_segments":
+        for part in range(2 if name == "gather_segments" else 1):
+            tasks = []
+            for d in range(4):
+                a = TaskArgs()
                 for c in range(30):
                     a.add_tensor(
-                        s.local(d, c, M + QL["Query"]).tensor(shapes=(8, 512), dtype=DataType.BFLOAT16),
-                        TensorArgType.INPUT,
+                        s.local(d, c, 4 * M).tensor(shapes=(CL["ArenaBytes"],), dtype=DataType.UINT8),
+                        TensorArgType.INOUT,
                     )
-            tasks.append(a)
-        s.execute("window_cache_" + name, "cache/" + name, tasks)
+                a.add_tensor(
+                    (s.gm[d] + 18 * M).tensor(shapes=(CL["GmBytes"],), dtype=DataType.UINT8), TensorArgType.INOUT
+                )
+                if name == "gather_segments":
+                    for c in range(30):
+                        a.add_tensor(
+                            s.local(d, c, M + QL["Query"]).tensor(shapes=(8, 512), dtype=DataType.BFLOAT16),
+                            TensorArgType.INPUT,
+                        )
+                if name == "gather_segments":
+                    a.add_scalar(part)
+                tasks.append(a)
+            s.execute(f"window_cache_{name}.phase{part}", "cache/" + name, tasks)

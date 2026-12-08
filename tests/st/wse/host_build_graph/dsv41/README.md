@@ -32,11 +32,15 @@ These devices share one home GM domain. Python child indices remain 0 through 3;
 Host orchestration rebases logical reticles and ordered group members onto the
 actual physical devices. Mixed-domain quartets are rejected.
 
-C1 attention submits all four reticles together. Its eight system groups merge
-compatible PE members; no Host completion boundary serializes reticle pairs.
-The complete layer retains thirty-three native stages, all 110 original terminal
-fields and required internal replicas. Device bridges publish producer data to
-shared home GM, synchronize, DMA into consumer-local SRAM and acknowledge reuse.
+C1 attention submits all four Devices together, with four local twenty-PE
+head Groups per Device. Selection gathering uses two local forty-PE token Groups.
+Each Device independently owns Group IDs0-7; shared GM does not merge them.
+No Host completion boundary serializes ready Device pairs. Unavoidable cross-Device
+collectives use explicit publication/consumption phases. The thirty-three logical
+source stages map to sixty-five native invocations, preserving all 110 original
+terminal fields and required replicas. Each bridge publishes to shared home GM,
+completes the four-Device producer invocation, then explicitly DMA-pulls into
+consumer-local SRAM before its consumer invocation acknowledges reuse.
 
 ## Run tests
 

@@ -11,13 +11,14 @@
 #include "../../../../common/group_mapping.h"
 #include "orchestration_api.h"
 #include <vector>
-extern "C" OrchestrationConfig bridge_config(const ChipTaskArgs &) { return {.expected_arg_count = 33}; }
+extern "C" OrchestrationConfig bridge_config(const ChipTaskArgs &) { return {.expected_arg_count = 34}; }
 extern "C" void bridge_entry(const ChipTaskArgs &args) {
     std::vector<wse::GroupMember> members;
-    for (unsigned device = 0; device < 4; ++device)
-        for (unsigned core = 0; core < 30; ++core)
-            for (unsigned pe = 0; pe < 4; ++pe)
-                members.push_back({device, core, pe});
+    const unsigned device = dsv41::logical_device_id();
+    if (args.scalar<uint32_t>(1) > 1) throw std::invalid_argument("layer bridge publication/consumption phase");
+    for (unsigned core = 0; core < 30; ++core)
+        for (unsigned pe = 0; pe < 4; ++pe)
+            members.push_back({device, core, pe});
     dsv41::define_group(0, members);
     std::vector<CoreTaskArgs> blocks(30);
     WseLaunchSpec launch;
@@ -26,7 +27,7 @@ extern "C" void bridge_entry(const ChipTaskArgs &args) {
     for (unsigned core = 0; core < 30; ++core) {
         blocks[core].add_inout(args.tensor(core).ref(), args.tensor(30).ref());
         blocks[core].add_input(args.tensor(31).ref());
-        blocks[core].add_scalar(dsv41::logical_device_id(), args.scalar<uint32_t>(0));
+        blocks[core].add_scalar(device, args.scalar<uint32_t>(0), args.scalar<uint32_t>(1));
         launch.placement.emplace_back(core);
         launch.block_args.push_back(&blocks[core]);
     }

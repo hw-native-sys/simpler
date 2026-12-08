@@ -49,8 +49,7 @@ struct Context {
             throw std::runtime_error("gate arena outside executing Core SRAM or incomplete");
         if (gm.dtype != DataType::UINT8 || !gm.is_contiguous || gm.numel() < ExchangeBytes)
             throw std::invalid_argument("gate GM extent");
-        if (rank >= 120)
-            throw std::invalid_argument("gate logical rank");
+        if (rank >= 120) throw std::invalid_argument("gate logical rank");
         arena = reinterpret_cast<uint8_t *>(local.buffer.addr) + local.start_offset;
         exchange = reinterpret_cast<uint8_t *>(gm.buffer.addr) + gm.start_offset;
     }
@@ -58,15 +57,26 @@ struct Context {
     T *at(uint64_t off) const {
         return reinterpret_cast<T *>(arena + off);
     }
-    auto lane() const { return wse::init_group(runtime, pe); }
+    auto lane(unsigned owners) const {
+        auto group = wse::init_group(runtime, pe);
+        unsigned count = 0, local_rank = 0;
+        for (unsigned r = 0; r < owners; ++r) {
+            if (Placement[r].device != Placement[rank].device) continue;
+            if (r == rank) local_rank = count;
+            ++count;
+        }
+        if (group.rank() != local_rank || group.size() != count)
+            throw std::runtime_error("gate Device-local ordered group mismatch");
+        return group;
+    }
 };
 inline Context context(int64_t *args) {
-    return Context(args, *reinterpret_cast<const Tensor *>(args[0]), *reinterpret_cast<const Tensor *>(args[1]),
-                   unsigned(args[2]));
+    return Context(
+        args, *reinterpret_cast<const Tensor *>(args[0]), *reinterpret_cast<const Tensor *>(args[1]),
+        unsigned(args[2]));
 }
 inline void partial(Context &c) {
-    if (c.rank >= 80)
-        return;
+    if (c.rank >= 80) return;
     pto::CubeTileM32<BF, 8, 64> a;
     pto::CubeTileN8<BF, 64, 16> b;
     pto::CubeAccumulatorM32<float, 8, 16> acc;
@@ -87,47 +97,52 @@ inline void copy32(float *dst, const float *src) {
     pto::TLOAD(v, a);
     pto::TSTORE(b, v);
 }
-inline void sum(Context &c) {
-    if (c.rank >= 80)
-        return;
-    auto lane = c.lane();
-    if (lane.rank() != c.rank || lane.size() != 80)
-        throw std::runtime_error("gate sum ordered group mismatch");
+inline void sum(Context &c, unsigned part) {
+    if (c.rank >= 80) return;
+    auto lane = c.lane(80);
     const unsigned values = 768, chunks = 24;
     float *local = c.at<float>(Scores) + values * c.pe,
           *pub = reinterpret_cast<float *>(c.exchange) + c.rank * 3072 + values * c.pe,
           *owned = reinterpret_cast<float *>(c.exchange) + 80 * 3072 + c.rank * 3072 + values * c.pe;
-    for (unsigned ch = 0; ch < chunks; ++ch)
-        copy32(pub + 32 * ch, local + 32 * ch);
-    pipe_sync();
-    lane.sync();
-    if (c.rank < chunks) {
-        auto *stage = c.at<float>(DmaStage) + c.pe * 80 * 32;
-        auto req = wse::dma_submit(
-            c.runtime, {reinterpret_cast<uint64_t>(stage),
-                        reinterpret_cast<uint64_t>(reinterpret_cast<float *>(c.exchange) + values * c.pe + 32 * c.rank),
-                        80, 128, 3072 * 4, 128});
-        wse::dma_wait(c.runtime, req);
-        wse::dma_release(c.runtime, req);
-        Vector<float> total, value;
-        Memory<float, 1, 32> first(stage);
-        pto::TLOAD(total, first);
-        for (unsigned r = 1; r < 80; ++r) {
-            Memory<float, 1, 32> next(stage + 32 * r);
-            pto::TLOAD(value, next);
-            pto::TADD(total, total, value);
-        }
-        Memory<float, 1, 32> to(local + 32 * c.rank), shared(owned + 32 * c.rank);
-        pto::TSTORE(to, total);
-        pto::TSTORE(shared, total);
+    if (part == 0) {
+        for (unsigned ch = 0; ch < chunks; ++ch)
+            copy32(pub + 32 * ch, local + 32 * ch);
+        pipe_sync();
+        lane.sync();
+        return;
     }
-    pipe_sync();
-    lane.sync();
+    if (part == 1) {
+        if (c.rank < chunks) {
+            auto *stage = c.at<float>(DmaStage) + c.pe * 80 * 32;
+            auto req = wse::dma_submit(
+                c.runtime,
+                {reinterpret_cast<uint64_t>(stage),
+                 reinterpret_cast<uint64_t>(reinterpret_cast<float *>(c.exchange) + values * c.pe + 32 * c.rank), 80,
+                 128, 3072 * 4, 128});
+            wse::dma_wait(c.runtime, req);
+            wse::dma_release(c.runtime, req);
+            Vector<float> total, value;
+            Memory<float, 1, 32> first(stage);
+            pto::TLOAD(total, first);
+            for (unsigned r = 1; r < 80; ++r) {
+                Memory<float, 1, 32> next(stage + 32 * r);
+                pto::TLOAD(value, next);
+                pto::TADD(total, total, value);
+            }
+            Memory<float, 1, 32> to(local + 32 * c.rank), shared(owned + 32 * c.rank);
+            pto::TSTORE(to, total);
+            pto::TSTORE(shared, total);
+        }
+        pipe_sync();
+        lane.sync();
+        return;
+    }
     for (unsigned ch = 0; ch < chunks; ++ch)
         if (ch != c.rank) {
             auto *source = reinterpret_cast<float *>(c.exchange) + 80 * 3072 + ch * 3072 + values * c.pe + 32 * ch;
-            auto req = wse::dma_submit(c.runtime, {reinterpret_cast<uint64_t>(local + 32 * ch),
-                                                   reinterpret_cast<uint64_t>(source), 1, 128, 0, 0});
+            auto req = wse::dma_submit(
+                c.runtime,
+                {reinterpret_cast<uint64_t>(local + 32 * ch), reinterpret_cast<uint64_t>(source), 1, 128, 0, 0});
             wse::dma_wait(c.runtime, req);
             wse::dma_release(c.runtime, req);
         }
@@ -135,8 +150,7 @@ inline void sum(Context &c) {
     lane.sync();
 }
 inline void select(Context &c) {
-    if (c.rank >= 8)
-        return;
+    if (c.rank >= 8) return;
     float *logits = c.at<float>(Scores) + 384 * c.rank, *bias = c.at<float>(Bias);
     auto *out = c.at<SelectionValue>(Selection);
     for (unsigned chunk = 0; chunk < 3; ++chunk) {
@@ -186,30 +200,32 @@ inline void select(Context &c) {
     for (unsigned j = 0; j < 6; ++j)
         out->weights[j] = out->weights[j] / total * 1.5f;
 }
-inline void dma(Context &c, void *dst, const void *src, unsigned bytes, unsigned rows = 1, unsigned src_stride = 0,
-                unsigned dst_stride = 0) {
-    auto req = wse::dma_submit(c.runtime, {reinterpret_cast<uint64_t>(dst), reinterpret_cast<uint64_t>(src), rows,
-                                           bytes, src_stride, dst_stride});
+inline void
+dma(Context &c, void *dst, const void *src, unsigned bytes, unsigned rows = 1, unsigned src_stride = 0,
+    unsigned dst_stride = 0) {
+    auto req = wse::dma_submit(
+        c.runtime,
+        {reinterpret_cast<uint64_t>(dst), reinterpret_cast<uint64_t>(src), rows, bytes, src_stride, dst_stride});
     wse::dma_wait(c.runtime, req);
     wse::dma_release(c.runtime, req);
 }
 inline int slot_root(unsigned rank) {
     for (unsigned s = 0; s < 4; ++s)
-        if (rank == Roots[s])
-            return s;
+        if (rank == Roots[s]) return s;
     return -1;
 }
-inline void gather_roots(Context &c) {
-    auto lane = c.lane();
-    if (lane.rank() != c.rank || lane.size() != 91)
-        throw std::runtime_error("gate roots exchange ordered group mismatch");
-    if (c.rank < 80)
-        for (unsigned t = 0; t < 8; ++t)
-            std::memcpy(c.exchange + 384 + c.rank * 1024 + t * 128 + c.pe * 32, c.arena + X + t * 128 + c.pe * 32, 32);
-    if (c.rank < 8)
-        std::memcpy(c.exchange + c.rank * 48 + c.pe * 12, c.arena + Selection + c.pe * 12, 12);
-    pipe_sync();
-    lane.sync();
+inline void gather_roots(Context &c, unsigned part) {
+    auto lane = c.lane(91);
+    if (part == 0) {
+        if (c.rank < 80)
+            for (unsigned t = 0; t < 8; ++t)
+                std::memcpy(
+                    c.exchange + 384 + c.rank * 1024 + t * 128 + c.pe * 32, c.arena + X + t * 128 + c.pe * 32, 32);
+        if (c.rank < 8) std::memcpy(c.exchange + c.rank * 48 + c.pe * 12, c.arena + Selection + c.pe * 12, 12);
+        pipe_sync();
+        lane.sync();
+        return;
+    }
     if (slot_root(c.rank) >= 0) {
         for (unsigned t = 0; t < 8; ++t)
             dma(c, c.arena + Table + t * 48 + c.pe * 12, c.exchange + t * 48 + c.pe * 12, 12);
@@ -221,14 +237,12 @@ inline void gather_roots(Context &c) {
 }
 inline int choice(const SelectionValue &s, unsigned expert) {
     for (unsigned j = 0; j < 6; ++j)
-        if (s.ids[j] == int(expert))
-            return j;
+        if (s.ids[j] == int(expert)) return j;
     return -1;
 }
 inline void route(Context &c) {
     auto *meta = c.at<uint32_t>(Meta);
-    if (!meta[0] || meta[1])
-        return;
+    if (!meta[0] || meta[1]) return;
     unsigned slot = meta[0] - 1, requests = meta[2], count = 0;
     bool local[8] = {};
     auto *table = c.at<SelectionValue>(Table);
@@ -236,24 +250,18 @@ inline void route(Context &c) {
     auto *pairs = c.at<RoutePair>(Pair);
     for (unsigned j = 0; j < requests; ++j) {
         Origin tag = c.at<Origin>(Requests)[j];
-        if (tag.token >= 8 || tag.rank >= meta[3])
-            throw std::runtime_error("gate invalid route origin");
+        if (tag.token >= 8 || tag.rank >= meta[3]) throw std::runtime_error("gate invalid route origin");
         int index = tag.rank || slot == 3 ? -1 : choice(table[tag.token], slot);
-        if (!tag.rank)
-            local[tag.token] = true;
-        if (slot != 3 && !tag.rank && index < 0)
-            continue;
-        if (count >= Capacity)
-            throw std::runtime_error("gate route overflow");
+        if (!tag.rank) local[tag.token] = true;
+        if (slot != 3 && !tag.rank && index < 0) continue;
+        if (count >= Capacity) throw std::runtime_error("gate route overflow");
         origins[count] = tag;
         pairs[count++] = {index, index < 0 ? 0.f : table[tag.token].weights[index]};
     }
     for (unsigned t = 0; t < 8 && slot < 3; ++t) {
         int index = choice(table[t], slot);
-        if (local[t] || index < 0)
-            continue;
-        if (count >= Capacity)
-            throw std::runtime_error("gate route overflow");
+        if (local[t] || index < 0) continue;
+        if (count >= Capacity) throw std::runtime_error("gate route overflow");
         origins[count] = {0, t};
         pairs[count++] = {index, table[t].weights[index]};
     }
@@ -278,15 +286,13 @@ inline void quantize(BF *input, uint8_t *codes, uint8_t *scale) {
     pto::TMULS(scaled, value, reciprocal);
     pto::TMAXS(low, scaled, -448.f);
     pto::TMINS(clipped, low, 448.f);
-    if (*scale == 255)
-        pto::TEXPANDS(clipped, -448.f);
+    if (*scale == 255) pto::TEXPANDS(clipped, -448.f);
     pto::TCVT<pto::LINX_RNE>(result, clipped);
     pto::TSTORE(out, result);
 }
 inline void pack_routed(Context &c) {
     auto *meta = c.at<uint32_t>(Meta);
-    if (!meta[0] || meta[0] == 4 || meta[1])
-        return;
+    if (!meta[0] || meta[0] == 4 || meta[1]) return;
     unsigned count = *c.at<uint64_t>(Count);
     for (unsigned r = 0; r < count; ++r) {
         auto tag = c.at<Origin>(Map)[r];
@@ -302,29 +308,30 @@ inline void pack_routed(Context &c) {
     }
     pipe_sync();
 }
-inline void dispatch(Context &c) {
-    auto lane = c.lane();
-    if (lane.rank() != c.rank || lane.size() != 120)
-        throw std::runtime_error("gate dispatch ordered group mismatch");
+inline void dispatch(Context &c, unsigned part) {
+    auto lane = c.lane(120);
     constexpr unsigned stride = 167936, CountGM = 0, MapGM = 128, PairGM = 256, QGM = 384, SGM = 82304, XGM = 84864;
     int root = slot_root(c.rank);
-    if (root >= 0) {
-        uint8_t *slot = c.exchange + stride * root;
-        auto pub = [&](unsigned offset, unsigned field, unsigned size) {
-            unsigned part = size / 4;
-            std::memcpy(slot + offset + c.pe * part, c.arena + field + c.pe * part, part);
-        };
-        pub(CountGM, Count, 8);
-        pub(MapGM, Map, 128);
-        pub(PairGM, Pair, 128);
-        if (root < 3) {
-            pub(QGM, RoutedQ, 81920);
-            pub(SGM, RoutedS, 2560);
-        } else
-            pub(XGM, FullX, 81920);
+    if (part == 0) {
+        if (root >= 0) {
+            uint8_t *slot = c.exchange + stride * root;
+            auto pub = [&](unsigned offset, unsigned field, unsigned size) {
+                unsigned part = size / 4;
+                std::memcpy(slot + offset + c.pe * part, c.arena + field + c.pe * part, part);
+            };
+            pub(CountGM, Count, 8);
+            pub(MapGM, Map, 128);
+            pub(PairGM, Pair, 128);
+            if (root < 3) {
+                pub(QGM, RoutedQ, 81920);
+                pub(SGM, RoutedS, 2560);
+            } else
+                pub(XGM, FullX, 81920);
+        }
+        pipe_sync();
+        lane.sync();
+        return;
     }
-    pipe_sync();
-    lane.sync();
     auto *meta = c.at<uint32_t>(Meta);
     if (meta[0]) {
         unsigned s = meta[0] - 1;
@@ -348,14 +355,14 @@ inline void dispatch(Context &c) {
     lane.sync();
 }
 inline void pack_shared(Context &c) {
-    if (c.at<uint32_t>(Meta)[0] != 4)
-        return;
+    if (c.at<uint32_t>(Meta)[0] != 4) return;
     unsigned count = *c.at<uint64_t>(Count);
     for (unsigned r = 0; r < count; ++r) {
         unsigned token = c.at<Origin>(Map)[r].token;
         for (unsigned g = 40 * c.pe; g < 40 * (c.pe + 1); ++g)
-            quantize(c.at<BF>(FullX) + token * 5120 + 32 * g, c.arena + InputQ + r * 5120 + 32 * g,
-                     c.arena + InputS + r * 160 + g);
+            quantize(
+                c.at<BF>(FullX) + token * 5120 + 32 * g, c.arena + InputQ + r * 5120 + 32 * g,
+                c.arena + InputS + r * 160 + g);
     }
     pipe_sync();
 }

@@ -36,6 +36,10 @@ ROOTS = [0, 1, 3, 4, 30, 31, 33, 34, 60, 61, 63, 64, 90, 91, 93, 94]
 STAGES = ["gather_segments", "pack_wo_head", "collect_wo_heads"]
 
 
+def phases(stage):
+    return [stage + 3 * part for part in range(1 if stage == 1 else 2)]
+
+
 class ExactCompiler(KernelCompiler):
     def _sim_incore_compile_flags(self, core_type):
         return super()._sim_incore_compile_flags(core_type) + ["-ffp-contract=off"]
@@ -54,7 +58,7 @@ def compile_all():
             extra_include_dirs=includes,
             build_dir=str(artifact_path(__file__, "build")),
         )
-        children.append((i, CoreCallable.build(signature=[D.INOUT, D.INOUT, D.SCALAR], binary=binary)))
+        children.append((i, CoreCallable.build(signature=[D.INOUT, D.INOUT, D.SCALAR, D.SCALAR], binary=binary)))
     orch = compiler.compile_orchestration(
         "host_build_graph",
         str(SOURCE_DIR / "kernels" / "orchestration/native.cpp"),
@@ -186,28 +190,29 @@ def run(cases, out):
                 upload(worker, local[rank % 4][rank // 4], initialize(rank, inputs, rotation))
             times = {}
             for stage, name in enumerate(STAGES):
-                count = 24 if stage == 0 else 16
-                args = []
-                for d in range(4):
-                    a = TaskArgs()
-                    for c in range(count):
-                        a.add_tensor(local[d][c].tensor(shapes=(BYTES,), dtype=DataType.UINT8), TensorArgType.INOUT)
-                    a.add_tensor(gm[d].tensor(shapes=(GM_BYTES,), dtype=DataType.UINT8), TensorArgType.INOUT)
-                    a.add_scalar(stage)
-                    args.append(a)
-                cfg = CallConfig()
-                cfg.enable_chip_swimlane = 2
-                path = out / f"{ci}_{case}" / name
-                path.mkdir(parents=True, exist_ok=True)
-                cfg.output_prefix = str(path)
-
-                def launch(orch, _a, _c):
-                    orch.submit_next_level_group(handles[stage], args, cfg, workers=[0, 1, 2, 3])
-
                 begin = time.monotonic()
-                worker.submit(launch).wait(timeout=int(os.environ.get("WO_INPUT_TIMEOUT", "180")))
+                for part, control in enumerate(phases(stage)):
+                    count = 24 if stage == 0 else 16
+                    args = []
+                    for d in range(4):
+                        a = TaskArgs()
+                        for c in range(count):
+                            a.add_tensor(local[d][c].tensor(shapes=(BYTES,), dtype=DataType.UINT8), TensorArgType.INOUT)
+                        a.add_tensor(gm[d].tensor(shapes=(GM_BYTES,), dtype=DataType.UINT8), TensorArgType.INOUT)
+                        a.add_scalar(control)
+                        args.append(a)
+                    cfg = CallConfig()
+                    cfg.enable_chip_swimlane = 2
+                    path = out / f"{ci}_{case}" / name / f"phase{part}"
+                    path.mkdir(parents=True, exist_ok=True)
+                    cfg.output_prefix = str(path)
+
+                    def launch(orch, _a, _c):
+                        orch.submit_next_level_group(handles[stage], args, cfg, workers=[0, 1, 2, 3])
+
+                    worker.submit(launch).wait(timeout=int(os.environ.get("WO_INPUT_TIMEOUT", "180")))
+
                 times[name] = time.monotonic() - begin
-                print("STAGE", case, name, times[name], flush=True)
             actual_codes = []
             actual_scales = []
             heads = []

@@ -9,4 +9,4 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 #include "front.h"
-extern "C" void kernel_entry(int64_t *args) { layer25::front_hcqa(args); }
+extern "C" void kernel_entry(int64_t *args) { layer25::front_query(args, 0); }

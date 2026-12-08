@@ -31,6 +31,10 @@ STAGES = ["post_and_mix_ffn", "reduce_ffn_stats", "normalize_ffn_owner"]
 EXCHANGE = 2 * 80 * 8 * 32 * 4
 
 
+def phases(stage):
+    return [stage + 3 * part for part in range(3 if stage in (1,) else 1)]
+
+
 class ExactCompiler(KernelCompiler):
     def _sim_incore_compile_flags(self, core_type):
         return [*super()._sim_incore_compile_flags(core_type), "-ffp-contract=off"]
@@ -47,7 +51,7 @@ def build():
             extra_include_dirs=include,
             build_dir=str(artifact_path(__file__, "build")),
         )
-        children.append((i, CoreCallable.build(signature=[D.INOUT, D.INOUT, D.SCALAR], binary=binary)))
+        children.append((i, CoreCallable.build(signature=[D.INOUT, D.INOUT, D.SCALAR, D.SCALAR], binary=binary)))
     orch = compiler.compile_orchestration(
         "host_build_graph",
         str(SOURCE_DIR / "kernels" / "orchestration/native.cpp"),
@@ -162,23 +166,24 @@ def run(cases, out, build_only):
                 upload(bases[rank % 4][rank // 4], arena(data, rank))
             elapsed = {}
             for stage, name in enumerate(STAGES):
-                args = []
-                for d in range(4):
-                    a = TaskArgs()
-                    for b in bases[d]:
-                        a.add_tensor(b.tensor(shapes=(L["ArenaBytes"],), dtype=DataType.UINT8), TensorArgType.INOUT)
-                    a.add_tensor(gm[d].tensor(shapes=(EXCHANGE,), dtype=DataType.UINT8), TensorArgType.INOUT)
-                    a.add_scalar(stage)
-                    args.append(a)
-                cfg = CallConfig()
-                cfg.enable_chip_swimlane = 2
-                cfg.output_prefix = str(out / f"{generation}_{case}" / name)
-
-                def launch(orch, _a, _cfg):
-                    orch.submit_next_level_group(handle, args, cfg, workers=[0, 1, 2, 3])
-
                 begin = time.monotonic()
-                worker.submit(launch).wait(timeout=600)
+                for part, control in enumerate(phases(stage)):
+                    args = []
+                    for d in range(4):
+                        a = TaskArgs()
+                        for b in bases[d]:
+                            a.add_tensor(b.tensor(shapes=(L["ArenaBytes"],), dtype=DataType.UINT8), TensorArgType.INOUT)
+                        a.add_tensor(gm[d].tensor(shapes=(EXCHANGE,), dtype=DataType.UINT8), TensorArgType.INOUT)
+                        a.add_scalar(control)
+                        args.append(a)
+                    cfg = CallConfig()
+                    cfg.enable_chip_swimlane = 2
+                    cfg.output_prefix = str(out / f"{generation}_{case}" / name / f"phase{part}")
+
+                    def launch(orch, _a, _cfg):
+                        orch.submit_next_level_group(handle, args, cfg, workers=[0, 1, 2, 3])
+
+                    worker.submit(launch).wait(timeout=600)
                 elapsed[name] = time.monotonic() - begin
             actual = {k: [] for k in ["post_z", "xffn", "ffn_coeff"]}
             for rank in range(80):

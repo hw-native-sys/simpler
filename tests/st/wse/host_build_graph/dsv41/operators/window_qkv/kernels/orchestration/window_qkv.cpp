@@ -14,33 +14,33 @@
 namespace {
 void launch(const ChipTaskArgs &args, bool query) {
     const uint32_t count = query ? 16 : 10;
+    const uint32_t phase = query ? 0 : args.scalar<uint32_t>(0);
+    if (phase > 2) throw std::invalid_argument("invalid window KV communication phase");
     const auto device = dsv41::logical_device_id();
     if (!query)
         for (uint32_t pe = 0; pe < 4; ++pe) {
             std::vector<wse::GroupMember> members;
-            for (uint32_t rank = 0; rank < 40; ++rank)
-                members.push_back({rank % 4, rank / 4, pe});
+            for (uint32_t core = 0; core < count; ++core)
+                members.push_back({device, core, pe});
             dsv41::define_group(pe, members);
         }
     std::vector<CoreTaskArgs> blocks(count);
     WseLaunchSpec spec;
     spec.thread_num = 4;
-    if (!query)
-        spec.group_ids = {0, 1, 2, 3};
+    if (!query) spec.group_ids = {0, 1, 2, 3};
     for (uint32_t core = 0; core < count; ++core) {
         blocks[core].add_inout(args.tensor(core).ref());
-        if (!query)
-            blocks[core].add_inout(args.tensor(count).ref());
+        if (!query) blocks[core].add_inout(args.tensor(count).ref());
         blocks[core].add_scalar(4 * core + device);
         spec.placement.emplace_back(core);
         spec.block_args.push_back(&blocks[core]);
     }
     CoreTaskArgs invocation;
     invocation.launch_spec.set_block_num(count);
-    rt_submit_wse_task(query ? 17 : 18, invocation, spec);
+    rt_submit_wse_task(query ? 17 : 18 + phase, invocation, spec);
 }
 }  // namespace
 extern "C" OrchestrationConfig project_window_q_config(const ChipTaskArgs &) { return {.expected_arg_count = 16}; }
-extern "C" OrchestrationConfig project_window_kv_config(const ChipTaskArgs &) { return {.expected_arg_count = 11}; }
+extern "C" OrchestrationConfig project_window_kv_config(const ChipTaskArgs &) { return {.expected_arg_count = 12}; }
 extern "C" void project_window_q(const ChipTaskArgs &args) { launch(args, true); }
 extern "C" void project_window_kv(const ChipTaskArgs &args) { launch(args, false); }

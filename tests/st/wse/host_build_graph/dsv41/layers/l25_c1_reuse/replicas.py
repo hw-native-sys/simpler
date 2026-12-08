@@ -19,8 +19,8 @@ from .front_pipeline import CL, FA, QL
 
 
 def verify_replicas(s):
-    if len(s.ledger) != 33:
-        return
+    if len(s.ledger) != 65:
+        raise AssertionError("Replica acceptance requires the complete 65-invocation native graph")
     modules = tail._components()
     wo = modules["wo_projection"]
     hf = modules["hc_ffn"]
@@ -113,10 +113,15 @@ def verify_replicas(s):
     result = {
         "status": "PASS",
         "full_layer_run": str(s.work.relative_to(s.work)),
-        "checks_after_all33_entries_before_close": True,
+        "checks_after_complete_graph_before_close": True,
+        "native_invocations": len(s.ledger),
+        "logical_source_stages": 33,
         "host_numerical_payload_writes_after_initialization": False,
         "only_readonly_post_run_DFX": True,
         "checks": checks,
     }
     (s.work / "internal-replicas.json").write_text(json.dumps(result, indent=2))
+    if len(checks) != 34:
+        raise AssertionError("Layer replica/bridge check set differs from the complete contract")
     print("FULL_LAYER_INTERNAL_REPLICAS_PASS", len(checks), flush=True)
+    return result

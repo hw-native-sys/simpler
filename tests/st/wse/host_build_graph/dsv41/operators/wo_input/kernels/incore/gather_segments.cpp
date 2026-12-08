@@ -11,23 +11,26 @@
 #include "common.h"
 extern "C" void kernel_entry(int64_t *args) {
     auto *local = arena(args), *shared = data(args[1]);
-    const unsigned rank = args[2], pe = get_pe_id();
+    const unsigned rank = args[2], pe = get_pe_id(), part = args[3];
     auto lane = wse::init_group(args, pe);
-    if (lane.size() != 95 || lane.rank() != rank)
+    if (lane.size() != (rank % 4 == 3 ? 23 : 24) || lane.rank() != rank / 4)
         throw std::runtime_error("WO_input FA gather rank mismatch");
-    for (unsigned root = 0; root < 16; ++root)
-        if (wi::Roots[root] == rank) {
-            V<BF, 128> value;
-            for (unsigned head = 0; head < 32; ++head) {
-                auto *src = reinterpret_cast<BF *>(local + wi::Fa) + 512 * head + 128 * pe;
-                auto *dst = reinterpret_cast<BF *>(shared + wi::GmFa) + 16384 * root + 512 * head + 128 * pe;
-                G<BF, 1, 128> in(src), out(dst);
-                TLOAD(value, in);
-                TSTORE(out, value);
+    if (part == 0) {
+        for (unsigned root = 0; root < 16; ++root)
+            if (wi::Roots[root] == rank) {
+                V<BF, 128> value;
+                for (unsigned head = 0; head < 32; ++head) {
+                    auto *src = reinterpret_cast<BF *>(local + wi::Fa) + 512 * head + 128 * pe;
+                    auto *dst = reinterpret_cast<BF *>(shared + wi::GmFa) + 16384 * root + 512 * head + 128 * pe;
+                    G<BF, 1, 128> in(src), out(dst);
+                    TLOAD(value, in);
+                    TSTORE(out, value);
+                }
             }
-        }
-    pipe_sync();
-    lane.sync();
+        pipe_sync();
+        lane.sync();
+        return;
+    }
     if (rank < 64) {
         auto *src = shared + wi::GmFa + 32768 * (rank / 32) + 1024 * (rank % 32) + 256 * pe;
         auto *dst = local + wi::Heads + 256 * pe;

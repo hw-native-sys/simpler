@@ -11,26 +11,24 @@
 #include "common.h"
 extern "C" void kernel_entry(int64_t *args) {
     auto *local = arena(args), *shared = data(args[1]);
-    const unsigned head = args[2], pe = get_pe_id();
+    const unsigned head = args[2], pe = get_pe_id(), part = args[3];
     auto group = wse::init_group(args, head / 8);
     auto block = wse::init_block_group(args);
-    if (group.size() != 32 || group.rank() != 4 * (head % 8) + pe || block.size() != 4)
+    if (group.size() != 8 || group.rank() != 4 * ((head % 8) / 4) + pe || block.size() != 4)
         throw std::runtime_error("WO_input merged head-group rank mismatch");
-    const unsigned device_base = group.member(group.rank()).device_id / 4 * 4;
     const auto *prefix = reinterpret_cast<const uint32_t *>(local + wi::Prefix);
     for (unsigned r = 0; r < 9; ++r)
-        if (prefix[r] != 4224 * r)
-            throw std::runtime_error("WO_input packet prefix mismatch");
+        if (prefix[r] != 4224 * r) throw std::runtime_error("WO_input packet prefix mismatch");
     auto *packet = local + wi::Packet;
-    copy_quarter(shared + wi::GmPacket + 4224 * head + 1056 * pe, packet + prefix[head % 8] + 1056 * pe);
-    pipe_sync();
-    group.sync();
+    if (part == 0) {
+        copy_quarter(shared + wi::GmPacket + 4224 * head + 1056 * pe, packet + prefix[head % 8] + 1056 * pe);
+        pipe_sync();
+        group.sync();
+        return;
+    }
     for (unsigned peer = 0; peer < 8; ++peer)
         if (peer != head % 8) {
-            const auto member = group.member(4 * peer + pe);
             const auto logical = 8 * (head / 8) + peer;
-            if (member.device_id != device_base + logical % 4 || member.core_id != logical / 4 || member.pe_id != pe)
-                throw std::runtime_error("WO_input ordered merged peer mismatch");
             dma(args, packet + prefix[peer] + 1056 * pe, shared + wi::GmPacket + 4224 * logical + 1056 * pe, 1, 1056,
                 1056, 1056);
         }

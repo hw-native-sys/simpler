@@ -11,5 +11,5 @@
 #include "arithmetic.h"
 extern "C" void kernel_entry(int64_t *args) {
     auto context = hcqa::context(args);
-    hcqa::reduce_stats(context);
+    hcqa::reduce_stats(context, unsigned(args[3]));
 }

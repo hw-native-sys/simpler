@@ -8,5 +8,8 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
  */
-#include "front.h"
-extern "C" void kernel_entry(int64_t *args) { layer25::front_key_value(args); }
+#include "ffn.h"
+extern "C" void kernel_entry(int64_t *args) {
+    auto c = ffn::context(args);
+    ffn::execute(c, 6);
+}

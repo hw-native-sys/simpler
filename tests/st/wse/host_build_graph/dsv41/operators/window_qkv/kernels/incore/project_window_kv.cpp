@@ -10,7 +10,7 @@
  */
 #include "component.h"
 extern "C" void kernel_entry(int64_t *args) {
-    window_qkv::Context c(args, *reinterpret_cast<const Tensor *>(args[0]), unsigned(args[2]),
-                          reinterpret_cast<const Tensor *>(args[1]));
-    window_qkv::project_kv(c);
+    window_qkv::Context c(
+        args, *reinterpret_cast<const Tensor *>(args[0]), unsigned(args[2]), reinterpret_cast<const Tensor *>(args[1]));
+    window_qkv::project_kv(c, 0);
 }

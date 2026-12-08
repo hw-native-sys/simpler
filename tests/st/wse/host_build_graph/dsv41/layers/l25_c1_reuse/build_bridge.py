@@ -27,14 +27,14 @@ def build():
         extra_include_dirs=inc,
         build_dir=str(artifact_path(__file__, "build")),
     )
-    core = CoreCallable.build(signature=[D.INOUT, D.INOUT, D.IN, D.SCALAR, D.SCALAR], binary=binary)
+    core = CoreCallable.build(signature=[D.INOUT, D.INOUT, D.IN, D.SCALAR, D.SCALAR, D.SCALAR], binary=binary)
     orch = c.compile_orchestration(
         "host_build_graph",
         str(SOURCE_DIR / "kernels" / "orchestration/bridge.cpp"),
         build_dir=str(artifact_path(__file__, "build")),
     )
     return ChipCallable.build(
-        signature=[D.INOUT] * 31 + [D.IN, D.SCALAR],
+        signature=[D.INOUT] * 31 + [D.IN, D.SCALAR, D.SCALAR],
         func_name="bridge_entry",
         config_name="bridge_config",
         binary=orch,

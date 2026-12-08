@@ -26,6 +26,16 @@ L = json.loads((SOURCE_DIR / "kernels" / "layout.json").read_text())
 
 P = json.loads((SOURCE_DIR / "kernels" / "placement.json").read_text())
 
+PHASES = (
+    "ffn_counts",
+    "ffn_up",
+    "ffn_gather_publish",
+    "ffn_gather_consume",
+    "ffn_down",
+    "ffn_publish_partial",
+    "ffn_gather_output",
+)
+
 EXCHANGE = 4096 + 120 * 1536 + 120 * 48 + 4 * 120 * 4096
 
 
@@ -37,13 +47,16 @@ class ExactCompiler(KernelCompiler):
 def build():
     c = ExactCompiler("wsesim")
     inc = c.get_orchestration_include_dirs("host_build_graph")
-    b = c.compile_incore(
-        str(SOURCE_DIR / "kernels" / "incore/ffn_entry.cpp"),
-        core_type="",
-        extra_include_dirs=inc,
-        build_dir=str(artifact_path(__file__, "build")),
-    )
-    core = CoreCallable.build(signature=[D.INOUT, D.INOUT, D.SCALAR, D.SCALAR], binary=b)
+    children = []
+    for index, name in enumerate(PHASES):
+        binary = c.compile_incore(
+            str(SOURCE_DIR / f"kernels/incore/{name}.cpp"),
+            core_type="",
+            extra_include_dirs=inc,
+            build_dir=str(artifact_path(__file__, "build")),
+        )
+        core = CoreCallable.build(signature=[D.INOUT, D.INOUT, D.SCALAR, D.SCALAR, D.SCALAR], binary=binary)
+        children.append((index, core))
     orch = c.compile_orchestration(
         "host_build_graph",
         str(SOURCE_DIR / "kernels" / "orchestration/native.cpp"),
@@ -54,7 +67,7 @@ def build():
         func_name="ffn_orchestration",
         config_name="ffn_config",
         binary=orch,
-        children=[(0, core)],
+        children=children,
     )
 
 
@@ -138,24 +151,25 @@ def run(cases, out, build_only):
 
             for r in range(120):
                 upload(addr(r), initialize(data, r))
-            args = []
-            for d in range(4):
-                a = TaskArgs()
-                for b in bases[d]:
-                    a.add_tensor(b.tensor(shapes=(L["ArenaBytes"],), dtype=DataType.UINT8), TensorArgType.INOUT)
-                a.add_tensor(gm[d].tensor(shapes=(EXCHANGE,), dtype=DataType.UINT8), TensorArgType.INOUT)
-                a.add_scalar(cap)
-                a.add_scalar(int(remapped))
-                args.append(a)
-            cfg = CallConfig()
-            cfg.enable_chip_swimlane = 2
-            cfg.output_prefix = str(out / f"{generation}_{case}" / "ffn_entry")
-
-            def launch(orch, _args, _config):
-                orch.submit_next_level_group(handle, args, cfg, workers=[0, 1, 2, 3])
-
             started = time.monotonic()
-            worker.submit(launch).wait(timeout=1200)
+            for phase_index, phase_name in enumerate(PHASES):
+                args = []
+                for d in range(4):
+                    a = TaskArgs()
+                    for base in bases[d]:
+                        a.add_tensor(base.tensor(shapes=(L["ArenaBytes"],), dtype=DataType.UINT8), TensorArgType.INOUT)
+                    a.add_tensor(gm[d].tensor(shapes=(EXCHANGE,), dtype=DataType.UINT8), TensorArgType.INOUT)
+                    a.add_scalar(cap)
+                    a.add_scalar(2 * phase_index + int(remapped))
+                    args.append(a)
+                cfg = CallConfig()
+                cfg.enable_chip_swimlane = 2
+                cfg.output_prefix = str(out / f"{generation}_{case}" / phase_name)
+
+                def launch(orch, _args, _config):
+                    orch.submit_next_level_group(handle, args, cfg, workers=[0, 1, 2, 3])
+
+                worker.submit(launch).wait(timeout=1200)
             elapsed = time.monotonic() - started
             raw = [read(addr(r), L["ArenaBytes"]) for r in range(120)]
             actual = {}

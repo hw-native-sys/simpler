@@ -40,8 +40,7 @@ struct Context {
             throw std::invalid_argument("hc_qa requires its complete contiguous uint8 private arena");
         if (gm.dtype != DataType::UINT8 || !gm.is_contiguous || gm.numel() < 2 * 80 * 8 * 1280 * 4)
             throw std::invalid_argument("hc_qa shared exchange view is too small");
-        if (rank >= 120)
-            throw std::invalid_argument("hc_qa logical owner outside configured die");
+        if (rank >= 120) throw std::invalid_argument("hc_qa logical owner outside configured die");
         wse::SramView view;
         if (!wse::make_sram_view(args, local, view, get_core_id()))
             throw std::runtime_error("hc_qa arena outside executing Core SRAM");
@@ -56,8 +55,9 @@ struct Context {
     auto block() const { return wse::init_block_group(runtime); }
 };
 inline Context context(int64_t *args) {
-    return Context(args, *reinterpret_cast<const Tensor *>(args[0]), *reinterpret_cast<const Tensor *>(args[1]),
-                   unsigned(args[2]));
+    return Context(
+        args, *reinterpret_cast<const Tensor *>(args[0]), *reinterpret_cast<const Tensor *>(args[1]),
+        unsigned(args[2]));
 }
 inline float scalar_sum(Chunk<float> &values, float *scratch) {
     Memory<float, 1, 32> memory(scratch);
@@ -195,8 +195,9 @@ inline void quantize32(BF *source, F8 *codes, uint8_t *scale) {
 }
 inline void finish_sharded(Context &c) {
     for (unsigned token = 2 * c.pe; token < 2 * (c.pe + 1); ++token) {
-        const float inverse = 1.f / scalar_sqrt(c.at<float>(Statistics)[token * 32 + 25] * (1.f / 5120.f) + 1e-20f,
-                                                c.at<float>(Scratch) + 32 * c.pe);
+        const float inverse = 1.f / scalar_sqrt(
+                                        c.at<float>(Statistics)[token * 32 + 25] * (1.f / 5120.f) + 1e-20f,
+                                        c.at<float>(Scratch) + 32 * c.pe);
         for (unsigned group = 0; group < 2; ++group) {
             Chunk<BF> raw, gamma, rounded;
             Chunk<float> value, weight, unit, weighted;
@@ -248,54 +249,61 @@ inline void project_qa_columns(Context &c) {
     }
     pipe_sync();
 }
-inline void reduce(Context &c, uint64_t offset, unsigned columns) {
+inline void reduce(Context &c, uint64_t offset, unsigned columns, unsigned part) {
     auto lane = c.lane();
-    if (lane.rank() != c.rank || lane.size() != 80)
-        throw std::runtime_error("hc_qa lane logical rank mismatch");
+    if (lane.rank() != c.rank / 4 || lane.size() != 20) throw std::runtime_error("hc_qa lane logical rank mismatch");
     const unsigned values = 2 * columns, chunks = values / 32;
     auto *local = c.at<float>(offset) + c.pe * values;
     auto *published = reinterpret_cast<float *>(c.exchange) + c.rank * 8 * columns + c.pe * values;
     auto *owned = reinterpret_cast<float *>(c.exchange) + 80 * 8 * columns + c.rank * 8 * columns + c.pe * values;
-    for (unsigned chunk = 0; chunk < chunks; ++chunk)
-        copy32(published + 32 * chunk, local + 32 * chunk);
-    pipe_sync();
-    lane.sync();
-    auto *stage = c.at<float>(DmaStage) + c.pe * 80 * 32;
-    for (unsigned chunk = c.rank; chunk < chunks; chunk += 80) {
-        auto request = wse::dma_submit(
-            c.runtime, {reinterpret_cast<uint64_t>(stage),
-                        reinterpret_cast<uint64_t>(reinterpret_cast<float *>(c.exchange) + c.pe * values + 32 * chunk),
-                        80, 128, 8 * columns * 4, 128});
-        wse::dma_wait(c.runtime, request);
-        wse::dma_release(c.runtime, request);
-        Chunk<float> sum, value;
-        Memory<float, 1, 32> first(stage);
-        pto::TLOAD(sum, first);
-        for (unsigned peer = 1; peer < 80; ++peer) {
-            Memory<float, 1, 32> from(stage + 32 * peer);
-            pto::TLOAD(value, from);
-            pto::TADD(sum, sum, value);
-        }
-        Memory<float, 1, 32> result(local + 32 * chunk), exchange(owned + 32 * chunk);
-        pto::TSTORE(result, sum);
-        pto::TSTORE(exchange, sum);
+    if (part == 0) {
+        for (unsigned chunk = 0; chunk < chunks; ++chunk)
+            copy32(published + 32 * chunk, local + 32 * chunk);
+        pipe_sync();
+        lane.sync();
+        return;
     }
-    pipe_sync();
-    lane.sync();
+    if (part == 1) {
+        auto *stage = c.at<float>(DmaStage) + c.pe * 80 * 32;
+        for (unsigned chunk = c.rank; chunk < chunks; chunk += 80) {
+            auto request = wse::dma_submit(
+                c.runtime,
+                {reinterpret_cast<uint64_t>(stage),
+                 reinterpret_cast<uint64_t>(reinterpret_cast<float *>(c.exchange) + c.pe * values + 32 * chunk), 80,
+                 128, 8 * columns * 4, 128});
+            wse::dma_wait(c.runtime, request);
+            wse::dma_release(c.runtime, request);
+            Chunk<float> sum, value;
+            Memory<float, 1, 32> first(stage);
+            pto::TLOAD(sum, first);
+            for (unsigned peer = 1; peer < 80; ++peer) {
+                Memory<float, 1, 32> from(stage + 32 * peer);
+                pto::TLOAD(value, from);
+                pto::TADD(sum, sum, value);
+            }
+            Memory<float, 1, 32> result(local + 32 * chunk), exchange(owned + 32 * chunk);
+            pto::TSTORE(result, sum);
+            pto::TSTORE(exchange, sum);
+        }
+        pipe_sync();
+        lane.sync();
+        return;
+    }
     for (unsigned chunk = 0; chunk < chunks; ++chunk)
         if (chunk % 80 != c.rank) {
             auto *source = reinterpret_cast<float *>(c.exchange) + 80 * 8 * columns + (chunk % 80) * 8 * columns +
                            c.pe * values + 32 * chunk;
-            auto request = wse::dma_submit(c.runtime, {reinterpret_cast<uint64_t>(local + 32 * chunk),
-                                                       reinterpret_cast<uint64_t>(source), 1, 128, 0, 0});
+            auto request = wse::dma_submit(
+                c.runtime,
+                {reinterpret_cast<uint64_t>(local + 32 * chunk), reinterpret_cast<uint64_t>(source), 1, 128, 0, 0});
             wse::dma_wait(c.runtime, request);
             wse::dma_release(c.runtime, request);
         }
     pipe_sync();
     lane.sync();
 }
-inline void reduce_stats(Context &c) { reduce(c, Statistics, 32); }
-inline void reduce_qa(Context &c) { reduce(c, Packed, 1280); }
+inline void reduce_stats(Context &c, unsigned part) { reduce(c, Statistics, 32, part); }
+inline void reduce_qa(Context &c, unsigned part) { reduce(c, Packed, 1280, part); }
 inline void coefficients(Context &c, unsigned token) {
     const auto *v = c.at<float>(Statistics) + token * 32;
     auto *out = c.at<float>(Coefficients) + token * 24;

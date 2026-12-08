@@ -11,5 +11,5 @@
 #include "qa_norm.h"
 extern "C" void kernel_entry(int64_t *args) {
     qa_norm::Context c(args);
-    qa_norm::prepare_window_packet(c);
+    qa_norm::prepare_window_packet(c, unsigned(args[13]));
 }

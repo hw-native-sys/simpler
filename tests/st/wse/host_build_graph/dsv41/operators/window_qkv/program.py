@@ -29,6 +29,13 @@ SOURCE_DIR = Path(__file__).resolve().parent
 LAYOUT = read_layout(SOURCE_DIR / "kernels" / "incore/layout.h")
 
 
+KV_PHASES = ("project_window_kv", "sum_window_kv", "gather_window_kv")
+
+
+def phases(stage):
+    return range(len(KV_PHASES) if stage == "project_window_kv" else 1)
+
+
 class ExactKernelCompiler(KernelCompiler):
     def _sim_incore_compile_flags(self, core_type):
         return [*super()._sim_incore_compile_flags(core_type), "-ffp-contract=off"]
@@ -44,19 +51,22 @@ def build():
     )
     callables = {}
     for stage, index, count in [("project_window_q", 17, 16), ("project_window_kv", 18, 10)]:
-        binary = compiler.compile_incore(
-            str(SOURCE_DIR / "kernels" / "incore" / f"{stage}.cpp"),
-            core_type="",
-            extra_include_dirs=includes,
-            build_dir=str(artifact_path(__file__, "build")),
-        )
-        (artifact_path(__file__, "build") / f"{stage}.so").write_bytes(binary)
-        child = CoreCallable.build(
-            signature=[D.INOUT, D.SCALAR] if index == 17 else [D.INOUT, D.INOUT, D.SCALAR], binary=binary
-        )
-        signature = [D.INOUT] * (count + (index == 18))
+        children = []
+        for phase, source in enumerate(KV_PHASES if index == 18 else (stage,)):
+            binary = compiler.compile_incore(
+                str(SOURCE_DIR / "kernels" / "incore" / f"{source}.cpp"),
+                core_type="",
+                extra_include_dirs=includes,
+                build_dir=str(artifact_path(__file__, "build")),
+            )
+            (artifact_path(__file__, "build") / f"{source}.so").write_bytes(binary)
+            child = CoreCallable.build(
+                signature=[D.INOUT, D.SCALAR] if index == 17 else [D.INOUT, D.INOUT, D.SCALAR], binary=binary
+            )
+            children.append((index + phase, child))
+        signature = [D.INOUT] * (count + (index == 18)) + ([D.SCALAR] if index == 18 else [])
         callables[stage] = ChipCallable.build(
-            signature=signature, func_name=stage, config_name=stage + "_config", binary=orch, children=[(index, child)]
+            signature=signature, func_name=stage, config_name=stage + "_config", binary=orch, children=children
         )
     return callables
 
@@ -210,27 +220,33 @@ def run(case_names, capture=False, reject=False, run_id="normal"):  # noqa: PLR0
                     put("Skv", skv[:, rank * 4 : (rank + 1) * 4].tobytes())
                 upload(address, arena)
             for stage, count in [("project_window_q", 16), ("project_window_kv", 10)]:
-                args = []
-                for d in range(4):
-                    a = TaskArgs()
-                    for c in range(count):
-                        address = bases[d][c]
-                        if reject and d == 0 and (c == 0) and (stage == "project_window_q"):
-                            address = foreign
-                        a.add_tensor(
-                            address.tensor(shapes=(LAYOUT["ArenaBytes"],), dtype=DataType.UINT8), TensorArgType.INOUT
-                        )
-                    if stage == "project_window_kv":
-                        a.add_tensor(gm[d].tensor(shapes=(40, 8, 512), dtype=DataType.FLOAT32), TensorArgType.INOUT)
-                    args.append(a)
-                config = CallConfig()
-                config.enable_chip_swimlane = 2
-                config.output_prefix = str(artifact_path(__file__, "runs") / run_id / f"{generation}_{case}" / stage)
+                for phase in phases(stage):
+                    args = []
+                    for d in range(4):
+                        a = TaskArgs()
+                        for c in range(count):
+                            address = bases[d][c]
+                            if reject and d == 0 and (c == 0) and (stage == "project_window_q"):
+                                address = foreign
+                            a.add_tensor(
+                                address.tensor(shapes=(LAYOUT["ArenaBytes"],), dtype=DataType.UINT8),
+                                TensorArgType.INOUT,
+                            )
+                        if stage == "project_window_kv":
+                            a.add_tensor(gm[d].tensor(shapes=(40, 8, 512), dtype=DataType.FLOAT32), TensorArgType.INOUT)
+                        if stage == "project_window_kv":
+                            a.add_scalar(phase)
+                        args.append(a)
+                    config = CallConfig()
+                    config.enable_chip_swimlane = 2
+                    config.output_prefix = str(
+                        artifact_path(__file__, "runs") / run_id / f"{generation}_{case}" / stage / str(phase)
+                    )
 
-                def launch(orch, _args, _config):
-                    orch.submit_next_level_group(entries[stage], args, config, workers=[0, 1, 2, 3])
+                    def launch(orch, _args, _config):
+                        orch.submit_next_level_group(entries[stage], args, config, workers=[0, 1, 2, 3])
 
-                worker.submit(launch).wait(timeout=600)
+                    worker.submit(launch).wait(timeout=600)
             query = []
             codes = []
             scales = []

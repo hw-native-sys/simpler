@@ -17,8 +17,9 @@ struct Context {
     uint8_t *arena;
     float *shared;
     unsigned rank, pe, group_base;
-    Context(int64_t *args, const Tensor &local, unsigned logical_rank, const Tensor *gm = nullptr,
-            unsigned first_group = 0) :
+    Context(
+        int64_t *args, const Tensor &local, unsigned logical_rank, const Tensor *gm = nullptr,
+        unsigned first_group = 0) :
         runtime(args),
         shared(nullptr), rank(logical_rank), pe(get_pe_id()), group_base(first_group) {
         wse::SramView view;
@@ -67,59 +68,62 @@ inline void project_query(Context &c) {
             }
         }
 }
-inline void project_kv(Context &c) {
-    if (!c.shared)
-        throw std::invalid_argument("window KV requires its ordinary GM Tensor");
+inline void project_kv(Context &c, unsigned phase) {
+    if (!c.shared) throw std::invalid_argument("window KV requires its ordinary GM Tensor");
     auto *arena = c.arena;
     auto *shared = c.shared;
     const unsigned pe = c.pe, rank = c.rank;
     auto block = wse::init_block_group(c.runtime);
     auto lane = wse::init_group(c.runtime, c.group_base + pe);
-    if (lane.rank() != rank || lane.size() != 40)
-        throw std::runtime_error("window KV lane rank mismatch");
-    auto *norm = at<uint16_t>(arena, Norm);
-    auto *codes = at<F8>(arena, X);
-    auto *scales = at<uint8_t>(arena, Xs);
-    for (unsigned token = 2 * pe; token < 2 * (pe + 1); ++token)
-        for (unsigned group = 0; group < 4; ++group) {
-            const unsigned shard = 2 * rank + group / 2;
-            const unsigned start = (shard * 8 + token) * 64 + (group % 2) * 32;
-            scales[token * 4 + group] = quantize_group(codes + token * 128 + group * 32, norm + start);
-        }
-    pipe_sync();
-    block.sync();
-    project<128>(arena, X, Xs, Wkv, Skv, Partial);
-    block.sync();
+    if (lane.rank() != rank / 4 || lane.size() != 10) throw std::runtime_error("window KV lane rank mismatch");
     auto *partial = at<float>(arena, Partial) + pe * 1024;
     auto *publish = shared + rank * 4096 + pe * 1024;
-    for (unsigned chunk = 0; chunk < 32; ++chunk)
-        copy_chunk(publish + chunk * 32, partial + chunk * 32);
-    pipe_sync();
-    lane.sync();
-    if (rank < 32) {
-        auto *staging = at<float>(arena, Staging) + pe * 40 * 32;
-        auto request = wse::dma_submit(c.runtime, {reinterpret_cast<uint64_t>(staging),
-                                                   reinterpret_cast<uint64_t>(shared + pe * 1024 + rank * 32), 40, 128,
-                                                   16384, 128});
-        wse::dma_wait(c.runtime, request);
-        Chunk sum, input;
-        Global<float, 1, 32> first(staging);
-        pto::TLOAD(sum, first);
-        for (unsigned source = 1; source < 40; ++source) {
-            Global<float, 1, 32> from(staging + source * 32);
-            pto::TLOAD(input, from);
-            pto::TADD(sum, sum, input);
-        }
-        Global<float, 1, 32> owner(partial + rank * 32), published(publish + rank * 32);
-        pto::TSTORE(owner, sum);
-        pto::TSTORE(published, sum);
+    if (phase == 0) {
+        auto *norm = at<uint16_t>(arena, Norm);
+        auto *codes = at<F8>(arena, X);
+        auto *scales = at<uint8_t>(arena, Xs);
+        for (unsigned token = 2 * pe; token < 2 * (pe + 1); ++token)
+            for (unsigned group = 0; group < 4; ++group) {
+                const unsigned shard = 2 * rank + group / 2;
+                const unsigned start = (shard * 8 + token) * 64 + (group % 2) * 32;
+                scales[token * 4 + group] = quantize_group(codes + token * 128 + group * 32, norm + start);
+            }
         pipe_sync();
-        wse::dma_release(c.runtime, request);
+        block.sync();
+        project<128>(arena, X, Xs, Wkv, Skv, Partial);
+        block.sync();
+        for (unsigned chunk = 0; chunk < 32; ++chunk)
+            copy_chunk(publish + chunk * 32, partial + chunk * 32);
+        pipe_sync();
+        lane.sync();
+        return;
     }
-    lane.sync();
+    if (phase == 1) {
+        if (rank < 32) {
+            auto *staging = at<float>(arena, Staging) + pe * 40 * 32;
+            auto request = wse::dma_submit(
+                c.runtime, {reinterpret_cast<uint64_t>(staging),
+                            reinterpret_cast<uint64_t>(shared + pe * 1024 + rank * 32), 40, 128, 16384, 128});
+            wse::dma_wait(c.runtime, request);
+            Chunk sum, input;
+            Global<float, 1, 32> first(staging);
+            pto::TLOAD(sum, first);
+            for (unsigned source = 1; source < 40; ++source) {
+                Global<float, 1, 32> from(staging + source * 32);
+                pto::TLOAD(input, from);
+                pto::TADD(sum, sum, input);
+            }
+            Global<float, 1, 32> owner(partial + rank * 32), published(publish + rank * 32);
+            pto::TSTORE(owner, sum);
+            pto::TSTORE(published, sum);
+            pipe_sync();
+            wse::dma_release(c.runtime, request);
+        }
+        lane.sync();
+        return;
+    }
     for (unsigned chunk = 0; chunk < 32; ++chunk) {
-        if (chunk == rank)
-            continue;
+        if (chunk == rank) continue;
         auto request = wse::dma_submit(
             c.runtime, {reinterpret_cast<uint64_t>(partial + chunk * 32),
                         reinterpret_cast<uint64_t>(shared + chunk * 4096 + pe * 1024 + chunk * 32), 1, 128, 0, 0});

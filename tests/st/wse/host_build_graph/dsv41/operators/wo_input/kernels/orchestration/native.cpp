@@ -12,18 +12,21 @@
 #include "orchestration_api.h"
 #include <vector>
 extern "C" OrchestrationConfig wo_input_config(const ChipTaskArgs &args) {
-    const auto stage = args.scalar<uint32_t>(0), device = dsv41::logical_device_id();
+    const auto stage = args.scalar<uint32_t>(0) % 3, device = dsv41::logical_device_id();
     const uint32_t count = stage ? 16 : (device == 3 ? 23 : 24);
     return {.expected_arg_count = (stage ? 18u : 26u)};
 }
 extern "C" void wo_input_orchestration(const ChipTaskArgs &args) {
-    const auto stage = args.scalar<uint32_t>(0), device = dsv41::logical_device_id();
+    const unsigned part = args.scalar<uint32_t>(0) / 3;
+    if (part > 1 || (args.scalar<uint32_t>(0) % 3 == 1 && part))
+        throw std::invalid_argument("WO_input communication phase");
+    const auto stage = args.scalar<uint32_t>(0) % 3, device = dsv41::logical_device_id();
     const uint32_t count = stage ? 16 : (device == 3 ? 23 : 24);
     if (stage == 0)
         for (uint32_t pe = 0; pe < 4; ++pe) {
             std::vector<wse::GroupMember> members;
             for (uint32_t r = 0; r < 95; ++r)
-                members.push_back({r % 4, r / 4, pe});
+                if (r % 4 == device) members.push_back({device, r / 4, pe});
             dsv41::define_group(pe, members);
         }
     if (stage == 2)
@@ -31,19 +34,17 @@ extern "C" void wo_input_orchestration(const ChipTaskArgs &args) {
             std::vector<wse::GroupMember> members;
             for (uint32_t r = 8 * g; r < 8 * (g + 1); ++r)
                 for (uint32_t pe = 0; pe < 4; ++pe)
-                    members.push_back({r % 4, r / 4, pe});
+                    if (r % 4 == device) members.push_back({device, r / 4, pe});
             dsv41::define_group(g, members);
         }
     std::vector<CoreTaskArgs> blocks(count);
     WseLaunchSpec launch;
     launch.thread_num = 4;
-    if (stage == 0)
-        launch.group_ids = {0, 1, 2, 3};
-    if (stage == 2)
-        launch.group_ids = {0, 1, 2, 3, 4, 5, 6, 7};
+    if (stage == 0) launch.group_ids = {0, 1, 2, 3};
+    if (stage == 2) launch.group_ids = {0, 1, 2, 3, 4, 5, 6, 7};
     for (uint32_t c = 0; c < count; ++c) {
         blocks[c].add_inout(args.tensor(c).ref(), args.tensor(stage ? 16 : 24).ref());
-        blocks[c].add_scalar(4 * c + device);
+        blocks[c].add_scalar(4 * c + device, part);
         launch.block_args.push_back(&blocks[c]);
         launch.placement.emplace_back(c);
     }

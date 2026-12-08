@@ -13,23 +13,24 @@
 #include <vector>
 extern "C" OrchestrationConfig hcqa_config(const ChipTaskArgs &) { return {.expected_arg_count = 22}; }
 extern "C" void hcqa_entry(const ChipTaskArgs &args) {
-    const auto device = dsv41::logical_device_id(), stage = args.scalar<uint32_t>(0);
+    const auto device = dsv41::logical_device_id(), control = args.scalar<uint32_t>(0);
+    const unsigned stage = control % 6, part = control / 6;
+    if (part > 2 || (part && !(stage == 1 || stage == 4))) throw std::invalid_argument("hc_qa communication phase");
     const bool collective = stage == 1 || stage == 4;
     if (collective)
         for (unsigned pe = 0; pe < 4; ++pe) {
             std::vector<wse::GroupMember> members;
-            for (unsigned rank = 0; rank < 80; ++rank)
-                members.push_back({rank % 4, rank / 4, pe});
+            for (unsigned core = 0; core < 20; ++core)
+                members.push_back({device, core, pe});
             dsv41::define_group(pe, members);
         }
     std::vector<CoreTaskArgs> blocks(20);
     WseLaunchSpec launch;
     launch.thread_num = 4;
-    if (collective)
-        launch.group_ids = {0, 1, 2, 3};
+    if (collective) launch.group_ids = {0, 1, 2, 3};
     for (unsigned core = 0; core < 20; ++core) {
         blocks[core].add_inout(args.tensor(core).ref(), args.tensor(20).ref());
-        blocks[core].add_scalar(4 * core + device);
+        blocks[core].add_scalar(4 * core + device, part);
         launch.placement.emplace_back(core);
         launch.block_args.push_back(&blocks[core]);
     }

@@ -249,8 +249,15 @@ def _row(source, source_offset, destination, destination_offset, size, source_fi
     )
 
 
+def _execute_phases(session, component, prefix, offset, size, counts, gm, exchange, keys):
+    for stage, name in enumerate(component.STAGES):
+        for part, control in enumerate(component.phases(stage)):
+            args = _args(session, offset, size, counts[stage], gm, exchange, [control])
+            session.execute(f"{prefix}.{name}.phase{part}", keys[stage], args)
+
+
 def execute(session):
-    """Run the original nineteen tail entries and five real device bridge batches."""
+    """Run source tail stages through their native communication phases and device bridges."""
     state = _state(session)
     if state.executed:
         raise RuntimeError("Tail already executed; reinitialize before another generation")
@@ -280,9 +287,17 @@ def execute(session):
             )
         )
     session.transfer("tail.fa_to_wo_input", rows)
-    for stage, name in enumerate(wi.STAGES):
-        args = _args(session, OFF["WoInput"], wi.BYTES, 24 if stage == 0 else 16, GM_OFF["wo"], wi.GM_BYTES, [stage])
-        session.execute(f"wo_input.{name}", f"wo_input.{name}", args)
+    _execute_phases(
+        session,
+        wi,
+        "wo_input",
+        OFF["WoInput"],
+        wi.BYTES,
+        [24, 16, 16],
+        GM_OFF["wo"],
+        wi.GM_BYTES,
+        [f"wo_input.{name}" for name in wi.STAGES],
+    )
 
     rows = []
     for rank in range(64):
@@ -300,11 +315,17 @@ def execute(session):
                 )
             )
     session.transfer("tail.wo_input_to_projection", rows)
-    for stage, name in enumerate(wo.STAGES):
-        args = _args(
-            session, OFF["WoProjection"], wo.BYTES, 20 if stage == 3 else 16, GM_OFF["wo"], wo.SHARED_BYTES, [stage]
-        )
-        session.execute(f"wo_projection.{name}", f"wo_projection.{name}", args)
+    _execute_phases(
+        session,
+        wo,
+        "wo_projection",
+        OFF["WoProjection"],
+        wo.BYTES,
+        [16, 16, 16, 20],
+        GM_OFF["wo"],
+        wo.SHARED_BYTES,
+        [f"wo_projection.{name}" for name in wo.STAGES],
+    )
 
     hcl = json.loads((Path(hc_ffn.__file__).parents[1] / "hc_qa/kernels/layout.json").read_text())
     rows = []
@@ -327,12 +348,17 @@ def execute(session):
                 )
             )
     session.transfer("tail.front_and_wo_to_hc_ffn", rows)
-    for stage, name in enumerate(hc.STAGES):
-        session.execute(
-            f"hc_ffn.{name}",
-            "hc_ffn",
-            _args(session, OFF["HcFfn"], hc.L["ArenaBytes"], 20, GM_OFF["hc_ffn"], hc.EXCHANGE, [stage]),
-        )
+    _execute_phases(
+        session,
+        hc,
+        "hc_ffn",
+        OFF["HcFfn"],
+        hc.L["ArenaBytes"],
+        [20] * len(hc.STAGES),
+        GM_OFF["hc_ffn"],
+        hc.EXCHANGE,
+        ["hc_ffn"] * len(hc.STAGES),
+    )
 
     rows = [
         _row(
@@ -348,12 +374,17 @@ def execute(session):
         for rank in range(80)
     ]
     session.transfer("tail.hc_ffn_to_gate", rows)
-    for stage, name in enumerate(gate.STAGES):
-        session.execute(
-            f"gate.{name}",
-            "gate",
-            _args(session, OFF["Gate"], gate.L["ArenaBytes"], 30, GM_OFF["gate"], gate.EXCHANGE, [stage]),
-        )
+    _execute_phases(
+        session,
+        gate,
+        "gate",
+        OFF["Gate"],
+        gate.L["ArenaBytes"],
+        [30] * len(gate.STAGES),
+        GM_OFF["gate"],
+        gate.EXCHANGE,
+        ["gate"] * len(gate.STAGES),
+    )
 
     rows = []
     for slot, members in enumerate(gate.EXPERT_UP):
@@ -376,11 +407,14 @@ def execute(session):
                     )
                 )
     session.transfer("tail.gate_to_ffn", rows)
-    session.execute(
-        "ffn.ffn_entry",
-        "ffn",
-        _args(session, OFF["Ffn"], ffn.L["ArenaBytes"], 30, GM_OFF["ffn"], ffn.EXCHANGE, [state.capacity, 0]),
-    )
+    for part, name in enumerate(ffn.PHASES):
+        session.execute(
+            f"ffn.{name}",
+            "ffn",
+            _args(
+                session, OFF["Ffn"], ffn.L["ArenaBytes"], 30, GM_OFF["ffn"], ffn.EXCHANGE, [state.capacity, 2 * part]
+            ),
+        )
     state.executed = True
 
 

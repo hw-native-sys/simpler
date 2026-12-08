@@ -11,5 +11,5 @@
 #include "arithmetic.h"
 extern "C" void kernel_entry(int64_t *args) {
     auto c = hcffn::context(args);
-    hcffn::reduce_ffn_stats(c);
+    hcffn::reduce_ffn_stats(c, unsigned(args[3]));
 }

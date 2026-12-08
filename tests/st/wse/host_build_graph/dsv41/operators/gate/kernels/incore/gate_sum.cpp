@@ -11,5 +11,5 @@
 #include "gate.h"
 extern "C" void kernel_entry(int64_t *args) {
     auto c = gate::context(args);
-    gate::sum(c);
+    gate::sum(c, unsigned(args[3]));
 }

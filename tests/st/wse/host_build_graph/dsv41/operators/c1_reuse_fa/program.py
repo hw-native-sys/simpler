@@ -192,6 +192,8 @@ def execute(cases, output, fault=None):  # noqa: PLR0912, PLR0915 - one complete
             actual = []
             observed = []
             fetch_exact = True
+            selection_exact = True
+            lengths_exact = True
             placement_exact = True
             decoded_exact = True
             for d in range(4):
@@ -199,6 +201,15 @@ def execute(cases, output, fault=None):  # noqa: PLR0912, PLR0915 - one complete
                     raw = download(worker, arenas[d][local if local < 2 else local + 1] + 520192, 32768)
                     actual.append(np.frombuffer(raw, "<u2").reshape(32, 512))
                     for lane in range(5):
+                        core_address = arenas[d][6 * lane + (local if local < 2 else local + 1)]
+                        selected = inputs["ids"][(4 * d + local) // 2]
+                        header = np.full(513, -1, "<i4")
+                        header[0] = len(selected)
+                        header[1 : 1 + len(selected)] = selected
+                        selection_exact &= download(worker, core_address + OFF["selection"], 2052) == header.tobytes()
+                        count = min(128, max(0, len(selected) - 128 * (lane - 1))) if lane else 0
+                        lengths = np.frombuffer(download(worker, core_address + 216192, 8), "<u4")
+                        lengths_exact &= np.array_equal(lengths, [0 if lane else 128, count])
                         obs = np.frombuffer(
                             download(worker, arenas[d][6 * lane + (local if local < 2 else local + 1)] + 552960, 64),
                             "<u4",
@@ -266,7 +277,15 @@ def execute(cases, output, fault=None):  # noqa: PLR0912, PLR0915 - one complete
                 if np.any(expected)
                 else 0
             )
-            ok = bool(np.all(diff <= tol) and nrms <= 0.008 and fetch_exact and placement_exact and decoded_exact)
+            ok = bool(
+                np.all(diff <= tol)
+                and nrms <= 0.008
+                and fetch_exact
+                and selection_exact
+                and lengths_exact
+                and placement_exact
+                and decoded_exact
+            )
             result = {
                 "case": case,
                 "pass": ok,
@@ -277,6 +296,8 @@ def execute(cases, output, fault=None):  # noqa: PLR0912, PLR0915 - one complete
                 "shape": list(actual.shape),
                 "decoded_kv_exact": bool(decoded_exact),
                 "fetch_records_exact": fetch_exact,
+                "selection_replicas_exact": selection_exact,
+                "fetch_lengths_exact": bool(lengths_exact),
                 "placement_exact": placement_exact,
                 "observed": observed,
             }

@@ -49,8 +49,7 @@ struct Context {
     uint8_t *shared;
     using Bindings = std::array<const Tensor *, 12>;
     static uint8_t *address(const Tensor *t) {
-        if (!t)
-            return nullptr;
+        if (!t) return nullptr;
         return reinterpret_cast<uint8_t *>(t->buffer.addr + t->start_offset * get_element_size(t->dtype));
     }
     static Bindings bindings(int64_t *a) {
@@ -66,18 +65,15 @@ struct Context {
         qscale(address(t[5])), coefficients(address(t[6])), scratch(reinterpret_cast<float *>(address(t[7]))),
         wire(address(t[8])), prefix(reinterpret_cast<uint32_t *>(address(t[9]))),
         observe(reinterpret_cast<uint32_t *>(address(t[10]))), shared(address(t[11])) {
-        if (rank >= Owners || pe >= 4)
-            throw std::runtime_error("QA rank/PE out of range");
+        if (rank >= Owners || pe >= 4) throw std::runtime_error("QA rank/PE out of range");
         for (unsigned i = 0; i < 11; ++i) {
-            if (i == 6 && rank != 0)
-                continue;
+            if (i == 6 && rank != 0) continue;
             wse::SramView view;
             if (!t[i] || !wse::make_sram_view(runtime, *t[i], view, get_core_id()) || view.bytes < Extents[i])
                 throw std::runtime_error(
                     "QA private Tensor must belong to executing Core application SRAM with full extent");
         }
-        if (prefix[0] || prefix[80] != PacketBytes)
-            throw std::runtime_error("QA packet prefix invalid");
+        if (prefix[0] || prefix[80] != PacketBytes) throw std::runtime_error("QA packet prefix invalid");
     }
     void record(unsigned stage) {
         auto *o = observe + 8 * pe;
@@ -179,28 +175,30 @@ inline void prepare_qr_packet(Context &c) {
     for (unsigned r = 8 * c.pe; r < 8 * (c.pe + 1); ++r)
         copy_bytes(packet + 1552 + 128 * r, c.x + 128 * r, 128);
     normalize_quantize(c, packet + 5648, inverse);
-    if (c.rank == 0)
-        copy_bytes(packet + 6036 + 192 * c.pe, c.coefficients + 192 * c.pe, 192);
+    if (c.rank == 0) copy_bytes(packet + 6036 + 192 * c.pe, c.coefficients + 192 * c.pe, 192);
     pipe_sync();
 }
 
-inline void gather_qr_packet(Context &c) {
+inline void gather_qr_packet(Context &c, unsigned part) {
     c.record(2);
     auto lane = wse::init_group(c.args, c.pe);
-    if (lane.rank() != c.rank || lane.size() != 80)
+    if (lane.rank() != c.rank / 4 || lane.size() != 20)
         throw std::runtime_error("QA gather logical lane mapping mismatch");
     const unsigned width = c.prefix[c.rank + 1] - c.prefix[c.rank];
     const unsigned begin = c.prefix[c.rank] + width * c.pe / 4, end = c.prefix[c.rank] + width * (c.pe + 1) / 4;
-    copy_bytes(c.shared + begin, c.wire + begin, end - begin);
-    pipe_sync();
-    lane.sync();
+    if (part == 0) {
+        copy_bytes(c.shared + begin, c.wire + begin, end - begin);
+        pipe_sync();
+        lane.sync();
+        return;
+    }
     for (unsigned peer = 0; peer < 80; ++peer) {
-        if (peer == c.rank)
-            continue;
+        if (peer == c.rank) continue;
         const unsigned n = c.prefix[peer + 1] - c.prefix[peer];
         const unsigned first = c.prefix[peer] + n * c.pe / 4, last = c.prefix[peer] + n * (c.pe + 1) / 4;
-        auto event = wse::dma_submit(c.args, {reinterpret_cast<uint64_t>(c.wire + first),
-                                              reinterpret_cast<uint64_t>(c.shared + first), 1, last - first, 0, 0});
+        auto event = wse::dma_submit(
+            c.args, {reinterpret_cast<uint64_t>(c.wire + first), reinterpret_cast<uint64_t>(c.shared + first), 1,
+                     last - first, 0, 0});
         wse::dma_wait(c.args, event);
         wse::dma_release(c.args, event);
     }
@@ -208,11 +206,13 @@ inline void gather_qr_packet(Context &c) {
     lane.sync();
 }
 
-inline void prepare_window_packet(Context &c) {
+inline void prepare_window_packet(Context &c, unsigned part) {
     auto block = wse::init_block_group(c.args);
-    prepare_qr_packet(c);
-    block.sync();
-    gather_qr_packet(c);
-    block.sync();
+    if (part == 0) {
+        prepare_qr_packet(c);
+        block.sync();
+    }
+    gather_qr_packet(c, part);
+    if (part == 1) block.sync();
 }
 }  // namespace qa_norm

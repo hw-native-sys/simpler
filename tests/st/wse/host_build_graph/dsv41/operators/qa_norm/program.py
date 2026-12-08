@@ -42,6 +42,10 @@ OFF = [0, 20480, 20736, 24832, 25856, 26368, 26496, 27264, WIRE, PREFIX, OBSERVE
 EXT = [20480, 256, 4096, 1024, 512, 16, 768, 528, PACKET, 324, 128]
 
 
+def phases(stage):
+    return [stage + 3 * part for part in range(1 if stage == 0 else 2)]
+
+
 def sha(a):
     return hashlib.sha256(np.ascontiguousarray(a).tobytes()).hexdigest()
 
@@ -57,7 +61,7 @@ def compile_all():
             extra_include_dirs=inc,
             build_dir=str(artifact_path(__file__, "build")),
         )
-        children.append((i, CoreCallable.build(signature=[D.INOUT] * 12 + [D.SCALAR], binary=binary)))
+        children.append((i, CoreCallable.build(signature=[D.INOUT] * 12 + [D.SCALAR, D.SCALAR], binary=binary)))
     orch = compiler.compile_orchestration(
         "host_build_graph",
         str(SOURCE_DIR / "kernels" / "orchestration/qa_norm.cpp"),
@@ -163,38 +167,39 @@ def run(cases, out, fused=False, negative=False):
                 upload(w, local[rank % 4][rank // 4], arena(rank, data))
             timings = {}
             for stage in [2] if fused else [0, 1]:
-                taskargs = []
-                for d in range(4):
-                    a = TaskArgs()
-                    for c in range(20):
-                        a.add_tensor(
-                            local[d][29 if negative and c == 0 else c].tensor(shapes=(N,), dtype=DataType.UINT8),
-                            TensorArgType.INOUT,
-                        )
-                    a.add_tensor(gm[d].tensor(shapes=(PACKET,), dtype=DataType.UINT8), TensorArgType.INOUT)
-                    a.add_scalar(stage)
-                    taskargs.append(a)
-                directory = out / f"{ci}_{case}" / STAGES[stage]
-                directory.mkdir(parents=True, exist_ok=True)
-                config = CallConfig()
-                config.output_prefix = str(directory)
-                config.enable_chip_swimlane = 2
+                for part, control in enumerate(phases(stage)):
+                    taskargs = []
+                    for d in range(4):
+                        a = TaskArgs()
+                        for c in range(20):
+                            a.add_tensor(
+                                local[d][29 if negative and c == 0 else c].tensor(shapes=(N,), dtype=DataType.UINT8),
+                                TensorArgType.INOUT,
+                            )
+                        a.add_tensor(gm[d].tensor(shapes=(PACKET,), dtype=DataType.UINT8), TensorArgType.INOUT)
+                        a.add_scalar(control)
+                        taskargs.append(a)
+                    directory = out / f"{ci}_{case}" / STAGES[stage] / f"phase{part}"
+                    directory.mkdir(parents=True, exist_ok=True)
+                    config = CallConfig()
+                    config.output_prefix = str(directory)
+                    config.enable_chip_swimlane = 2
 
-                def launch(orch, _a, _c):
-                    orch.submit_next_level_group(handle, taskargs, config, workers=[0, 1, 2, 3])
+                    def launch(orch, _a, _c):
+                        orch.submit_next_level_group(handle, taskargs, config, workers=[0, 1, 2, 3])
 
-                tick = time.monotonic()
-                try:
-                    w.submit(launch).wait(timeout=1200)
-                except (ValueError, RuntimeError) as error:
-                    if not negative:
-                        raise
-                    result = {"negative_rejected": True, "error": str(error)}
-                    (out / "negative.json").write_text(json.dumps(result, indent=2))
-                    print(result, flush=True)
-                    return
-                timings[STAGES[stage]] = time.monotonic() - tick
-                print("STAGE", case, STAGES[stage], timings[STAGES[stage]], flush=True)
+                    tick = time.monotonic()
+                    try:
+                        w.submit(launch).wait(timeout=1200)
+                    except (ValueError, RuntimeError) as error:
+                        if not negative:
+                            raise
+                        result = {"negative_rejected": True, "error": str(error)}
+                        (out / "negative.json").write_text(json.dumps(result, indent=2))
+                        print(result, flush=True)
+                        return
+                    timings[STAGES[stage]] = timings.get(STAGES[stage], 0) + time.monotonic() - tick
+                    print("STAGE", case, STAGES[stage], timings[STAGES[stage]], flush=True)
             if negative:
                 raise AssertionError("foreign Core binding accepted")
             packets = [download(w, local[r % 4][r // 4] + WIRE, PACKET) for r in range(80)]

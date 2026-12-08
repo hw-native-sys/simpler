@@ -14,8 +14,7 @@ extern "C" void kernel_entry(int64_t *args) {
     auto *arena = own_arena(args), *shared = bytes(args[1]);
     const unsigned rank = args[2], pe = get_pe_id();
     auto lane = wse::init_group(args, pe);
-    if (lane.rank() != rank || lane.size() != 80)
-        throw std::runtime_error("WO gather logical lane rank mismatch");
+    if (lane.rank() != rank / 4 || lane.size() != 20) throw std::runtime_error("WO gather logical lane rank mismatch");
     lane.sync();
     auto *src = reinterpret_cast<BF *>(shared + wo::SharedComplete) + 40960 * (rank % 64) + 64 * rank + 16 * pe;
     auto *dst = reinterpret_cast<BF *>(arena + wo::Output) + 16 * pe;

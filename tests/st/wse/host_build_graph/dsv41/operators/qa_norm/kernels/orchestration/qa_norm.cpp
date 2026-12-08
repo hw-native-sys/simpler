@@ -17,14 +17,15 @@ constexpr uint64_t extents[] = {20480, 256, 4096, 1024, 512, 16, 768, 528, 48364
 }  // namespace
 extern "C" OrchestrationConfig qa_norm_config(const ChipTaskArgs &) { return {.expected_arg_count = 22}; }
 extern "C" void qa_norm_orchestration(const ChipTaskArgs &args) {
-    const uint32_t device = dsv41::logical_device_id(), stage = args.scalar<uint32_t>(0);
-    if (device >= 4 || stage > 2)
-        throw std::invalid_argument("QA device/stage invalid");
+    const uint32_t device = dsv41::logical_device_id(), control = args.scalar<uint32_t>(0);
+    const uint32_t stage = control % 3, part = control / 3;
+    if (part > 1 || (stage == 0 && part)) throw std::invalid_argument("QA packet phase invalid");
+    if (device >= 4 || stage > 2) throw std::invalid_argument("QA device/stage invalid");
     if (stage != 0)
         for (uint32_t pe = 0; pe < 4; ++pe) {
             std::vector<wse::GroupMember> members;
-            for (uint32_t rank = 0; rank < 80; ++rank)
-                members.push_back({rank % 4, rank / 4, pe});
+            for (uint32_t core = 0; core < 20; ++core)
+                members.push_back({device, core, pe});
             dsv41::define_group(pe, members);
         }
     std::vector<CoreTaskArgs> blocks(20);
@@ -32,15 +33,14 @@ extern "C" void qa_norm_orchestration(const ChipTaskArgs &args) {
     views.reserve(220);
     WseLaunchSpec launch;
     launch.thread_num = 4;
-    if (stage != 0)
-        launch.group_ids = {0, 1, 2, 3};
+    if (stage != 0) launch.group_ids = {0, 1, 2, 3};
     for (uint32_t core = 0; core < 20; ++core) {
         for (uint32_t field = 0; field < 11; ++field) {
             views.push_back(args.tensor(core).ref().slice(0, offsets[field], offsets[field] + extents[field]));
             blocks[core].add_inout(views.back());
         }
         blocks[core].add_inout(args.tensor(20).ref());
-        blocks[core].add_scalar(4 * core + device);
+        blocks[core].add_scalar(4 * core + device, part);
         launch.placement.emplace_back(core);
         launch.block_args.push_back(&blocks[core]);
     }

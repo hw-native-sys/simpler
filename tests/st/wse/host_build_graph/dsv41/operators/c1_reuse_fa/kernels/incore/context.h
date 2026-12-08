@@ -119,8 +119,7 @@ inline void add_panel(float *score, float *panel, bool first) {
     V old, part, total;
 
     G gs(score), gp(panel);
-    if (first)
-        TEXPANDS(old, 0.f);
+    if (first) TEXPANDS(old, 0.f);
     else
         TLOAD(old, gs);
     TLOAD(part, gp);
@@ -129,27 +128,25 @@ inline void add_panel(float *score, float *panel, bool first) {
     pipe_sync();
 }
 inline void gather(Context &c) {
-    auto group = wse::init_group(c.args, 0);
-    const unsigned owner = 30 * device(c.group) + get_core_id();
-    if (group.size() != 476 || group.rank() != 4 * owner + c.pe)
+    if (c.lane >= 5) return;
+    auto group = wse::init_group(c.args, selection_group(c.group));
+    if (group.size() != 40 || group.rank() != selection_rank(c.group, c.lane, c.pe))
         throw std::runtime_error("c1 selection gather rank mismatch");
     const unsigned first = 2052 * c.pe / 4, end = 2052 * (c.pe + 1) / 4;
     if (c.lane == 0 && c.group % 2 == 0)
-        std::memcpy(c.mail + MailHeaders + 2052 * (c.group / 2) + first, c.at<uint8_t>(SourceSelection) + first,
-                    end - first);
+        std::memcpy(
+            c.mail + MailHeaders + 2052 * (c.group / 2) + first, c.at<uint8_t>(SourceSelection) + first, end - first);
     pipe_sync();
     group.sync();
-    if (c.lane < 5)
-        c.dma(c.at<uint8_t>(Selection) + first, c.mail + MailHeaders + 2052 * (c.group / 2) + first, 1, end - first,
-              end - first, end - first);
+    c.dma(
+        c.at<uint8_t>(Selection) + first, c.mail + MailHeaders + 2052 * (c.group / 2) + first, 1, end - first,
+        end - first, end - first);
     group.sync();
 }
 inline void fetch(Context &c) {
-    if (c.lane >= 5)
-        return;
+    if (c.lane >= 5) return;
     const unsigned n = c.at<uint32_t>(Selection)[0];
-    if (n > 512)
-        throw std::runtime_error("c1 selection overflow");
+    if (n > 512) throw std::runtime_error("c1 selection overflow");
     const unsigned begin = c.lane ? 128 * (c.lane - 1) : 0;
     const unsigned count = c.lane && n > begin ? std::min(128u, n - begin) : 0;
     if (!c.pe) {
@@ -158,11 +155,9 @@ inline void fetch(Context &c) {
     }
     for (unsigned j = c.pe; j < count; j += 4) {
         const unsigned id = c.at<uint32_t>(Selection)[1 + begin + j];
-        if (id / 128 >= c.pages)
-            throw std::runtime_error("c1 page index out of range");
+        if (id / 128 >= c.pages) throw std::runtime_error("c1 page index out of range");
         uint64_t slot = 128ull * c.at<uint32_t>(Table)[id / 128] + id % 128;
-        if (slot >= c.capacity)
-            throw std::runtime_error("c1 mapped cache slot out of range");
+        if (slot >= c.capacity) throw std::runtime_error("c1 mapped cache slot out of range");
         c.dma(c.at<uint8_t>(Records) + 320 * j, c.pool + 320 * slot, 1, 320, 320, 320);
     }
     c.at<uint32_t>(Observe)[4 * c.pe] = get_core_id();
@@ -171,11 +166,10 @@ inline void fetch(Context &c) {
     c.at<uint32_t>(Observe)[4 * c.pe + 3] = count;
 }
 inline void execute(Context &c) {
-    if (c.lane >= 5)
-        return;
+    if (c.lane >= 5) return;
     auto block = wse::init_block_group(c.args);
-    auto group = wse::init_group(c.args, c.group / 2);
-    if (group.size() != 40 || group.rank() != 20 * (c.group % 2) + 4 * c.lane + c.pe)
+    auto group = wse::init_group(c.args, attention_group(c.group));
+    if (group.size() != 20 || group.rank() != attention_rank(c.lane, c.pe))
         throw std::runtime_error("c1 ordered group rank mismatch");
     float *s = c.at<float>(Scratch + c.pe * ScratchStride);
     auto *probability = reinterpret_cast<uint16_t *>(s);
@@ -192,10 +186,8 @@ inline void execute(Context &c) {
         const bool valid = key < count && position >= 0;
         const uint8_t *record =
             c.lane ? c.at<uint8_t>(Records) + 320 * key : c.at<uint8_t>(Window) + 544 * std::max(position, 0);
-        if (valid && !c.lane && position >= 256)
-            throw std::runtime_error("c1 visible slot out of range");
-        if (!valid)
-            zero_row(kv + key * 512);
+        if (valid && !c.lane && position >= 256) throw std::runtime_error("c1 visible slot out of range");
+        if (!valid) zero_row(kv + key * 512);
         else if (c.lane)
             decode_record<false>(record, kv + key * 512);
         else
@@ -229,8 +221,7 @@ inline void execute(Context &c) {
         peak[h] = -INFINITY;
         for (unsigned r = 0; r < 5; ++r)
             peak[h] = std::max(peak[h], c.at<float>(AllStats)[32 * r + 8 * c.pe + h]);
-        if (peak[h] == -INFINITY)
-            peak[h] = c.at<float>(Sink)[8 * c.pe + h];
+        if (peak[h] == -INFINITY) peak[h] = c.at<float>(Sink)[8 * c.pe + h];
         float sum = 0;
         for (unsigned key = 0; key < 128; ++key) {
             float &v = score[h * 128 + key];
@@ -255,16 +246,18 @@ inline void execute(Context &c) {
         matmul<128, 64, 128, 512, 1, 512>(c.at<float>(Partial) + 16 * c.pe * 512 + dim, probability, kv + dim);
     }
     block.sync();
-    std::memcpy(c.mail + MailPartial + c.owner() * 131072 + 16 * c.pe * 512 * 4, c.at<float>(Partial) + 16 * c.pe * 512,
-                16 * 512 * 4);
+    std::memcpy(
+        c.mail + MailPartial + c.owner() * 131072 + 16 * c.pe * 512 * 4, c.at<float>(Partial) + 16 * c.pe * 512,
+        16 * 512 * 4);
     // Every original gather publishes and acknowledges its source before reuse.
     for (unsigned first = 0; first < 32; first += 4) {
         pipe_sync();
         group.sync();
         if (c.lane == 0) {
             const unsigned row = (first / 8) * 16 + first % 8 + c.pe;
-            c.dma(c.at<float>(Gathered) + c.pe * 512, c.mail + MailPartial + 5 * c.group * 131072 + row * 512 * 4, 5,
-                  512 * 4, 131072, 4 * 512 * 4);
+            c.dma(
+                c.at<float>(Gathered) + c.pe * 512, c.mail + MailPartial + 5 * c.group * 131072 + row * 512 * 4, 5,
+                512 * 4, 131072, 4 * 512 * 4);
         }
         group.sync();
         if (c.lane == 0)

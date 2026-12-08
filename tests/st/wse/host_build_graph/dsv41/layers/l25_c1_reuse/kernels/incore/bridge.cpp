@@ -27,7 +27,7 @@ extern "C" void kernel_entry(int64_t *args) {
     const auto &local = *reinterpret_cast<const Tensor *>(args[0]);
     const auto &mail = *reinterpret_cast<const Tensor *>(args[1]);
     const auto &table = *reinterpret_cast<const Tensor *>(args[2]);
-    const unsigned device = args[3], count = args[4], core = get_core_id(), pe = get_pe_id();
+    const unsigned device = args[3], count = args[4], core = get_core_id(), pe = get_pe_id(), part = args[5];
     wse::SramView view;
     if (local.dtype != DataType::UINT8 || !local.is_contiguous || local.numel() < layer25::Bytes ||
         !wse::make_sram_view(args, local, view, core))
@@ -46,7 +46,7 @@ extern "C" void kernel_entry(int64_t *args) {
     const auto *transfers =
         reinterpret_cast<const Transfer *>(reinterpret_cast<const uint8_t *>(table.buffer.addr) + table.start_offset);
     auto group = wse::init_group(args, 0);
-    if (group.size() != 480 || group.rank() != 4 * (device * 30 + core) + pe)
+    if (group.size() != 120 || group.rank() != 4 * core + pe)
         throw std::runtime_error("layer bridge all-PE ordered membership mismatch");
     for (unsigned i = 0; i < count; ++i) {
         const auto &t = transfers[i];
@@ -54,23 +54,26 @@ extern "C" void kernel_entry(int64_t *args) {
             t.destination_core >= 30 || !fits(t.source_offset, t.bytes, local.numel()) ||
             !fits(t.destination_offset, t.bytes, local.numel()) || !fits(t.mail_offset, t.bytes, mail.numel()))
             throw std::runtime_error("layer bridge transfer exceeds declared ordinary Tensor views");
-        if (t.source_device != device || t.source_core != core)
-            continue;
-        const uint64_t first = t.bytes * pe / 4, end = t.bytes * (pe + 1) / 4;
-        std::memcpy(shared + t.mail_offset + first, arena + t.source_offset + first, end - first);
     }
-    pipe_sync();
-    group.sync();
+    if (part == 0) {
+        for (unsigned i = 0; i < count; ++i) {
+            const auto &t = transfers[i];
+            if (t.source_device != device || t.source_core != core) continue;
+            const uint64_t first = t.bytes * pe / 4, end = t.bytes * (pe + 1) / 4;
+            std::memcpy(shared + t.mail_offset + first, arena + t.source_offset + first, end - first);
+        }
+        pipe_sync();
+        group.sync();
+        return;
+    }
     for (unsigned i = 0; i < count; ++i) {
         const auto &t = transfers[i];
-        if (t.destination_device != device || t.destination_core != core)
-            continue;
+        if (t.destination_device != device || t.destination_core != core) continue;
         const uint64_t first = t.bytes * pe / 4, end = t.bytes * (pe + 1) / 4;
-        if (end == first)
-            continue;
-        auto request =
-            wse::dma_submit(args, {reinterpret_cast<uint64_t>(arena + t.destination_offset + first),
-                                   reinterpret_cast<uint64_t>(shared + t.mail_offset + first), 1, end - first, 0, 0});
+        if (end == first) continue;
+        auto request = wse::dma_submit(
+            args, {reinterpret_cast<uint64_t>(arena + t.destination_offset + first),
+                   reinterpret_cast<uint64_t>(shared + t.mail_offset + first), 1, end - first, 0, 0});
         wse::dma_wait(args, request);
         wse::dma_release(args, request);
     }
