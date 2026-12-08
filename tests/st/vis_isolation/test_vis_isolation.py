@@ -34,12 +34,17 @@ process performing ACL init starts, and mutating it in-process would leak into
 the pooled workers the rest of the session shares.
 """
 
+import contextlib
 import os
 import subprocess
 import sys
+import tempfile
+import time
 from pathlib import Path
 
 import pytest
+
+from tests.support.process_session import session_cancellation, stop_session
 
 pytestmark = [
     pytest.mark.coverage_skip(
@@ -62,6 +67,50 @@ _COMM_DOMAIN = _ST_ROOT / "worker" / "comm_domain" / "async_notify" / "test_asyn
 
 # The subprocess re-runs a full scene test (build cache hit + one chip bring-up).
 _TIMEOUT_S = 600
+_TIMEOUT_LOG_BYTES = 16 * 1024
+
+
+def _stop_and_reap(child):
+    deadline = time.monotonic() + 5.0
+    try:
+        stop_session(child.pid)
+    except BaseException:
+        child.poll()  # Reap an exited leader even if another member is still live.
+        raise
+    return child.wait(timeout=max(0.0, deadline - time.monotonic()))
+
+
+def _run_scene(command, env):
+    # Keep the leader waitable until the whole session has been stopped. Reaping
+    # it earlier would let the kernel recycle the session ID used by cleanup.
+    with tempfile.TemporaryFile(mode="w+") as output:
+        with session_cancellation() as events:
+            child = subprocess.Popen(command, env=env, stdout=output, stderr=subprocess.STDOUT, start_new_session=True)
+            try:
+                deadline = time.monotonic() + _TIMEOUT_S
+                while not os.waitid(os.P_PID, child.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT):
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise subprocess.TimeoutExpired(command, _TIMEOUT_S)
+                    if events.select(min(0.05, remaining)):
+                        break
+            except BaseException as primary:
+                try:
+                    _stop_and_reap(child)
+                except Exception as cleanup:
+                    raise primary from cleanup
+                finally:
+                    if isinstance(primary, subprocess.TimeoutExpired):
+                        with contextlib.suppress(OSError):
+                            fd = output.fileno()
+                            offset = max(0, os.fstat(fd).st_size - _TIMEOUT_LOG_BYTES)
+                            primary.output = os.pread(fd, _TIMEOUT_LOG_BYTES, offset)
+                            if primary.output:
+                                print(primary.output.decode(errors="replace"), file=sys.stderr)
+                raise
+            returncode = _stop_and_reap(child)
+        output.seek(0)
+        return subprocess.CompletedProcess(command, returncode, output.read())
 
 
 def _remapped_visible(st_device_ids):
@@ -94,14 +143,9 @@ def test_chip_init_under_visible_devices(st_platform, st_device_ids):
     expected = visible[logical]
 
     env = {**os.environ, "ASCEND_RT_VISIBLE_DEVICES": ",".join(str(d) for d in visible)}
-    proc = subprocess.run(
+    proc = _run_scene(
         [sys.executable, str(scene_test), "-p", st_platform, "-d", str(logical)],
         env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        timeout=_TIMEOUT_S,
-        check=False,
     )
     if proc.returncode != 0:
         print(proc.stdout, file=sys.stderr)
@@ -126,14 +170,20 @@ def test_comm_domain_under_visible_devices(st_platform, st_device_ids):
     logical = ",".join(str(i) for i in range(len(visible)))
 
     env = {**os.environ, "ASCEND_RT_VISIBLE_DEVICES": ",".join(str(d) for d in visible)}
-    proc = subprocess.run(
-        [sys.executable, str(_COMM_DOMAIN), "-p", st_platform, "-d", logical],
+    proc = _run_scene(
+        [
+            sys.executable,
+            str(_COMM_DOMAIN),
+            "-p",
+            st_platform,
+            "-d",
+            logical,
+            "--case",
+            "TestAsyncNotifyDemo::notification_counter",
+            "--manual",
+            "include",
+        ],
         env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        timeout=_TIMEOUT_S,
-        check=False,
     )
     if proc.returncode != 0:
         print(proc.stdout, file=sys.stderr)

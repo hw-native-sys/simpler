@@ -8,9 +8,13 @@
 # -----------------------------------------------------------------------------------------------------------
 """Blocking notifications for the joined-launch test's isolated hardware owner."""
 
+import hashlib
 import json
+import os
+import platform
 import select
 import time
+from pathlib import Path
 
 
 class NotificationInbox:
@@ -37,44 +41,73 @@ class NotificationInbox:
             self.pending.append(event)
 
 
+def _notify_cache(source, cann):
+    configuration = (cann.resolve(), platform.machine(), hashlib.sha256(source.read_bytes()).hexdigest())
+    key = hashlib.sha256(str(configuration).encode()).hexdigest()[:20]
+    return source.resolve().parents[5] / "build" / "dfx-notify" / key
+
+
 def build_notify_helper():
-    """Compile the test SDK adapter in CPU preparation; device runs reuse this cache."""
+    """Publish an immutable adapter in CPU preparation; resolve it directly for a device run."""
     import fcntl  # noqa: PLC0415
-    import hashlib  # noqa: PLC0415
-    import os  # noqa: PLC0415
-    import platform  # noqa: PLC0415
-    import shutil  # noqa: PLC0415
-    import subprocess  # noqa: PLC0415
-    from pathlib import Path  # noqa: PLC0415
 
     source = Path(__file__).with_name("notify_gate.cpp")
     cann = Path(os.environ.get("ASCEND_HOME_PATH", "/usr/local/Ascend/ascend-toolkit/latest"))
+    directory = _notify_cache(source, cann)
+    directory.mkdir(parents=True, exist_ok=True)
+    current = directory / "prepared.so"
+    with (directory / "compile.lock").open("a") as lock:
+        if os.environ.get("TASKQUEUE_INSIDE"):
+            fcntl.flock(lock, fcntl.LOCK_SH)
+            if current.is_file():
+                return current.resolve(strict=True)
+            raise FileNotFoundError(
+                f"Prepare the Notify adapter with scene_test_compile before the device run: {current}"
+            )
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        # A failed or interrupted preparation must invalidate the previous SDK selection.
+        current.unlink(missing_ok=True)
+        output = _compile_notify_helper(source, cann, directory)
+        current.symlink_to(output.name)
+        return output
+
+
+def _compile_notify_helper(source, cann, directory):
+    import re  # noqa: PLC0415
+    import shutil  # noqa: PLC0415
+    import subprocess  # noqa: PLC0415
+
     pkg = cann / f"{platform.machine()}-linux/pkg_inc"
-    includes = [cann / "include", pkg, pkg / "runtime", pkg / "driver", pkg / "profiling"]
+    includes = [cann / "include", pkg, pkg / "runtime", pkg / "runtime/runtime", pkg / "driver", pkg / "profiling"]
     compiler = shutil.which("c++")
     assert compiler is not None, "the Notify test adapter needs a host C++ compiler"
-    key = hashlib.sha256(source.read_bytes() + (cann / "include/acl/acl_rt.h").read_bytes())
-    key.update(str((cann.resolve(), compiler, platform.machine())).encode())
-    directory = source.resolve().parents[5] / "build" / "dfx-notify" / key.hexdigest()[:20]
-    directory.mkdir(parents=True, exist_ok=True)
-    output = directory / "notify_gate.so"
-    with (directory / "compile.lock").open("w") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        if not output.exists():
-            temporary = output.with_suffix(f".{os.getpid()}.so")
-            command = [compiler, "-std=c++17", "-O2", "-fPIC", "-shared", "-pthread", str(source)]
-            command += [f"-I{path}" for path in includes]
-            command += [
-                f"-L{cann / 'lib64'}",
-                f"-Wl,-rpath,{cann / 'lib64'}",
-                "-lascendcl",
-                "-ldl",
-                "-o",
-                str(temporary),
-            ]
+    flags = ["-std=c++17", "-O2", "-fPIC", "-pthread", *(f"-I{path}" for path in includes)]
+    # GCC and Clang emit one literal include path per line with -H. These are
+    # the resolved transitive inputs; punctuation in a path has no shell meaning.
+    trace = subprocess.run(
+        [compiler, *flags, "-E", "-H", str(source), "-o", os.devnull], capture_output=True, check=True, timeout=180
+    )
+    key = hashlib.sha256(os.fsencode(compiler))
+    for name in sorted(set(re.findall(rb"^\.+ (.+)$", trace.stderr, re.MULTILINE))):
+        key.update(name + b"\0" + hashlib.sha256(Path(os.fsdecode(name)).read_bytes()).digest())
+    output = directory / f"notify_gate-{key.hexdigest()[:20]}.so"
+    if not output.exists():
+        temporary = output.with_suffix(f".{os.getpid()}.so")
+        command = [compiler, *flags, "-shared", str(source)]
+        command += [
+            f"-L{cann / 'lib64'}",
+            f"-Wl,-rpath,{cann / 'lib64'}",
+            "-lascendcl",
+            "-ldl",
+            "-o",
+            str(temporary),
+        ]
+        try:
             result = subprocess.run(command, capture_output=True, text=True, timeout=180, check=False)
             assert result.returncode == 0, f"Notify adapter build failed:\n{result.stdout}\n{result.stderr}"
             temporary.replace(output)
+        finally:
+            temporary.unlink(missing_ok=True)
     return output
 
 
@@ -128,7 +161,7 @@ class NotifyGate:
 class NativeNotifications:
     """Test-scoped activation observer and blocking socket transport; no polling or timing oracle."""
 
-    def __init__(self, prefixes, library):
+    def __init__(self, prefixes, library, *, gate_scheduler=False):
         import ctypes  # noqa: PLC0415
         import os  # noqa: PLC0415
         import socket  # noqa: PLC0415
@@ -148,6 +181,10 @@ class NativeNotifications:
         self.activations = {}
         self.launches = {}
         self.library = ctypes.CDLL(str(library))
+        if gate_scheduler:
+            self.library.joined_notify_gate_scheduler.argtypes = []
+            self.library.joined_notify_gate_scheduler.restype = None
+            self.library.joined_notify_gate_scheduler()
         self.library.joined_notify_configure.argtypes = [ctypes.c_char_p]
         self.library.joined_notify_configure.restype = None
         self.library.joined_notify_configure(name.encode())
@@ -195,7 +232,7 @@ class NativeNotifications:
             self.launches[run_id] = self.wait("launch", timeout, run_id=run_id)
         return self.launches[run_id]
 
-    def observe(self):
+    def observe(self, *, capture_receipts=True):
         """Observe real activation/progress transitions; flush native receipts before notifying."""
         import contextlib  # noqa: PLC0415
         import ctypes  # noqa: PLC0415
@@ -208,6 +245,7 @@ class NativeNotifications:
         def installed():
             previous = sys.getprofile()
             launched = set()
+            tagged = set()
 
             def profile(frame, event, result):
                 if previous is not None:
@@ -218,14 +256,25 @@ class NativeNotifications:
                     "republish_native_preparation",
                 ):
                     return
+                if not capture_receipts and name != "activate_run":
+                    return
                 staged = frame.f_locals["staged"]
                 if name == "activate_run" and event == "call":
                     prefix = Path(staged.config.output_prefix).resolve()
                     matching = [gate for path, gate in self.gates.items() if prefix == path or path in prefix.parents]
                     assert len(matching) <= 1, "ambiguous gate prefix"
                     token = matching[0].token if matching else 0
+                    if not capture_receipts:
+                        if not token:
+                            return
+                        tagged.add(staged.identity)
                     self.library.joined_notify_begin(token, (ctypes.c_uint64 * 8)(*staged.identity))
                 elif name == "activate_run" and event == "return":
+                    if not capture_receipts:
+                        if staged.identity in tagged:
+                            self.library.joined_notify_end(0, 0, 0)
+                            tagged.remove(staged.identity)
+                        return
                     if result is True:
                         disposition = staged.chip_run.preparation_disposition
                         assert _flush_host_log(1000), "activation receipt log flush failed"

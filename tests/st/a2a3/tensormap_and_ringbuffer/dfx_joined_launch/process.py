@@ -14,7 +14,7 @@ import importlib
 import itertools
 import json
 import os
-import select
+import selectors
 import signal
 import subprocess
 import sys
@@ -25,6 +25,8 @@ from multiprocessing.shared_memory import SharedMemory
 from pathlib import Path
 
 import cloudpickle
+
+from tests.support.process_session import session_cancellation, stop_session
 
 _MODULE = "tests.st.a2a3.tensormap_and_ringbuffer.dfx_joined_launch.process"
 _scope_token = None
@@ -67,32 +69,8 @@ def _reserve_scope():
         return token, marker
 
 
-def _live_group(pgid):
-    members = []
-    for path in Path("/proc").glob("[0-9]*/stat"):
-        try:
-            fields = path.read_bytes().rsplit(b") ", 1)[1].split()
-        except (FileNotFoundError, ProcessLookupError, PermissionError):
-            continue
-        if int(fields[2]) == pgid and fields[0] not in (b"Z", b"X"):
-            members.append(int(path.parent.name))
-    return members
-
-
 def _reclaim_owner(child, token):
-    # The leader is deliberately unreaped until cleanup ends, so its PID/PGID
-    # cannot be reused by another user's process while these names are retired.
-    deadline = time.monotonic() + 5.0
-    while True:
-        with contextlib.suppress(ProcessLookupError):
-            os.killpg(child.pid, signal.SIGKILL)
-        live = _live_group(child.pid)
-        if not live:
-            break
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            raise TimeoutError(f"gate scenario owner exit is unconfirmed; retain resources for {live}")
-        time.sleep(min(0.01, remaining))  # Backoff only; actual process exit is the proof.
+    stop_session(child.pid)
     prefixes = (f"dg-{token[:16]}-", f"sp-{token[:8]}-", f"simpler-cb-{child.pid}-")
     for path in Path("/dev/shm").iterdir():
         if path.name.startswith(prefixes):
@@ -104,19 +82,24 @@ def _reclaim_owner(child, token):
                     memory.unlink()
                 finally:
                     memory.close()
-    child.wait(timeout=max(0.01, deadline - time.monotonic()))
+    child.wait(timeout=5.0)
 
 
 def run_isolated(function, args, directory, *, timeout=60.0, environment=None):
     """Run one scenario with a private process group and resource namespace.
 
     Device workers must be created with device_worker(), which keeps their
-    children in this owner's group. No caller-owned Worker or mapping crosses
+    children in this owner's session. No caller-owned Worker or mapping crosses
     the process boundary. An error never frees a backing while a device child
-    might still access it: the full group exits before named memory is unlinked.
+    might still access it: the full session exits before named memory is unlinked.
     """
     directory = Path(directory).resolve()
     directory.mkdir(parents=True, exist_ok=True)
+    with session_cancellation() as events:
+        _run_owner(function, args, directory, timeout, environment, events)
+
+
+def _run_owner(function, args, directory, timeout, environment, events):
     token, marker = _reserve_scope()
     payload = directory / f"gate-owner-{token}.pickle"
     result = directory / f"gate-owner-{token}.json"
@@ -134,7 +117,11 @@ def run_isolated(function, args, directory, *, timeout=60.0, environment=None):
         )
         os.close(write_fd)
         write_fd = None
-        if not select.select([read_fd], [], [], timeout)[0]:
+        events.register(read_fd, selectors.EVENT_READ)
+        ready = events.select(timeout)
+        if any(key.fd != read_fd for key, _ in ready):
+            raise InterruptedError("gate scenario cancelled by SIGTERM")
+        if not ready:
             raise TimeoutError(f"gate scenario exceeded its {timeout:g}s timeout")
         if os.read(read_fd, 1) != b"D":
             raise RuntimeError("gate scenario owner exited before reporting its result")
@@ -165,7 +152,7 @@ def run_isolated(function, args, directory, *, timeout=60.0, environment=None):
 
 
 @contextlib.contextmanager
-def device_worker(payload, device_id, root):
+def device_worker(payload, device_id, root, *, options=None):
     """A local L3 worker whose owner is the enclosing isolated scenario."""
     from _task_interface import _set_host_log_directory  # noqa: PLC0415
     from simpler import Worker  # noqa: PLC0415
@@ -175,23 +162,25 @@ def device_worker(payload, device_id, root):
     host = Path(root) / "host"
     host.mkdir(parents=True, exist_ok=True)
     _set_host_log_directory(str(host))
-    worker = Worker(
-        level=3,
-        device_ids=[device_id],
-        num_sub_workers=0,
-        platform="a2a3",
-        runtime="tensormap_and_ringbuffer",
-        launch_depth=2,
-        collect_across_runs=True,
-    )
+    config = options or {
+        "platform": "a2a3",
+        "runtime": "tensormap_and_ringbuffer",
+        "launch_depth": 2,
+        "collect_across_runs": True,
+    }
+    worker = Worker(level=3, device_ids=[device_id], num_sub_workers=0, **config)
     retain_until_owner_exit(worker)
-    # Pass an enclosing owner's deadline: the existing nested-startup protocol
-    # then keeps every chip child in this scenario's process group.
     worker._shm_token = _scope_token  # noqa: SLF001 -- private test-owned startup namespace
     worker._shm_tree_tokens = {_scope_token}  # noqa: SLF001
     handle = worker.register(ChipCallable.from_bytes(payload))
-    worker.init(_startup_deadline=time.monotonic() + 30.0)  # noqa: SLF001
-    assert all(os.getpgid(pid) == os.getpgrp() for pid in worker._chip_pids)  # noqa: SLF001
+    if options is None:
+        worker.init(_startup_deadline=time.monotonic() + 30.0)  # noqa: SLF001
+    else:
+        # Explicit capacities require a real startup root. Give its single local
+        # endpoint the namespace already reserved by this scenario's supervisor.
+        worker._assign_shm_namespace = lambda: worker._shm_tree_tokens  # noqa: SLF001
+        worker.init()
+    assert all(os.getsid(pid) == os.getsid(0) for pid in worker._chip_pids)  # noqa: SLF001
     try:
         yield worker, handle
     except BaseException:

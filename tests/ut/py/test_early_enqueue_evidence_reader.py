@@ -947,6 +947,169 @@ def hbg_suite(monkeypatch):
     return _load_suite("a5_hbg", "st/a5/host_build_graph/early_enqueue/test_early_enqueue.py", monkeypatch)
 
 
+@pytest.mark.parametrize(
+    ("refill", "error"),
+    [
+        ([(2, 1), (3, 2), (4, 0)], None),
+        ([(2, 1), (3, 2), (4, 2)], "share a pipeline slot"),
+        ([(2, 0), (3, 2), (4, 1)], "dispatch 2 moved from slot 1 to 0"),
+    ],
+    ids=["reuse-retired-slot", "shared-slot", "moved-live-dispatch"],
+)
+def test_hbg_refill_slot_ownership(hbg_suite, refill, error):
+    def snapshot(pairs):
+        return [
+            ((1, dispatch, slot, 1, dispatch), hbg_suite._TASK_LAUNCHED, hbg_suite._TASK_ACCEPTED)
+            for dispatch, slot in pairs
+        ]
+
+    worker = SimpleNamespace(_chip_shms=[SimpleNamespace(buf=memoryview(b"x"))])
+    observer = hbg_suite._CapacityObserver(worker, [], None)
+    with observer._mapping_hold:
+        observer._observe(snapshot([(1, 0), (2, 1), (3, 2)]), {0, 1, 2})
+        with pytest.raises(AssertionError, match=error) if error else contextlib.nullcontext():
+            observer._observe(snapshot(refill), {0, 1, 2})
+
+
+def test_hbg_capacity_counts_slots_held_at_one_instant(hbg_suite):
+    samples = [set(range(7)), set(range(1, 8)), set(), set(range(8)), set()]
+    worker = SimpleNamespace(_chip_shms=[SimpleNamespace(buf=memoryview(b"x"))])
+    observer = hbg_suite._CapacityObserver(worker, [], None)
+    with observer._mapping_hold:
+        for held, expected_peak in zip(samples, (7, 7, 7, 8, 8)):
+            observer._observe([], held)
+            assert observer.widest_held == expected_peak
+
+
+def test_hbg_occupancy_requires_the_live_entry_to_return_its_request_frame(hbg_suite, monkeypatch):
+    buf = bytearray(hbg_suite.MAILBOX_RUN_ENTRY_STRIDE)
+    addr = hbg_suite.ctypes.addressof(hbg_suite.ctypes.c_char.from_buffer(buf))
+    generation = hbg_suite.ctypes.c_uint64.from_buffer(buf, hbg_suite._OFF_ENTRY_GENERATION)
+    consumed = hbg_suite.ctypes.c_uint64.from_buffer(buf, hbg_suite._OFF_ENTRY_FRAME_CONSUMED_GENERATION)
+    entries = [(addr, buf)]
+    generation.value = 1
+    assert hbg_suite._capacity_snapshot(entries)[1] == set()
+    consumed.value = 19
+    assert hbg_suite._capacity_snapshot(entries)[1] == {0}
+    generation.value = 2
+    assert hbg_suite._capacity_snapshot(entries)[1] == set()
+
+    read_launches = hbg_suite._coherent_snapshot
+
+    def reuse_during_sample(entries):
+        generation.value += 1
+        return read_launches(entries)
+
+    monkeypatch.setattr(hbg_suite, "_coherent_snapshot", reuse_during_sample)
+    assert hbg_suite._capacity_snapshot(entries) == (None, set())
+
+
+def test_hbg_first_gate_waits_for_occupancy_even_if_launches_do_not_change(hbg_suite, monkeypatch):
+    launched = {1, 2, 3, 4}
+    snapshot = [
+        ((1, dispatch, slot, 1, dispatch), hbg_suite._TASK_LAUNCHED, hbg_suite._TASK_ACCEPTED)
+        for slot, dispatch in enumerate(sorted(launched))
+    ]
+    held = set(range(8))
+    worker = SimpleNamespace(_chip_shms=[SimpleNamespace(buf=memoryview(b"x"))])
+    observer = hbg_suite._CapacityObserver(worker, [], None)
+    waiting = hbg_suite.threading.Event()
+    wait = observer._changed.wait
+
+    def report_wait(timeout):
+        waiting.set()
+        return wait(timeout)
+
+    monkeypatch.setattr(observer._changed, "wait", report_wait)
+    with observer._mapping_hold, hbg_suite.ThreadPoolExecutor(max_workers=1) as pool:
+        observer._observe([], held)
+        held.difference_update(range(4, 8))
+        observer._observe(snapshot, held)
+        gate = pool.submit(observer.wait_window, 8, dispatches=launched)
+        assert waiting.wait(2), "the first gate did not wait for all eight slots"
+        held.update(range(4, 8))
+        observer._observe(snapshot, held)
+        gate.result(timeout=2)
+
+
+@pytest.mark.parametrize("failure_phase", ["before-gate", "in-window", "during-cleanup"])
+def test_hbg_gate_cleanup_preserves_primary_failure(hbg_suite, monkeypatch, failure_phase):
+    window_waiting = hbg_suite.threading.Event()
+    releases = []
+    submissions = []
+    released = hbg_suite.threading.Event()
+    real_submit = hbg_suite.ThreadPoolExecutor.submit
+
+    def track_submit(pool, call, *args):
+        future = real_submit(pool, call, *args)
+        submissions.append(future)
+        return future
+
+    class Gate:
+        def __init__(self, token):
+            self.token = token
+
+        def wait_entered(self, timeout):
+            if failure_phase == "before-gate":
+                assert isinstance(submissions[0].exception(timeout=timeout), ValueError)
+                raise TimeoutError("gate never armed")
+            self.entered = {"identity": [1, 1, 0, 1, 1]}
+
+        def release(self):
+            releases.append(self.token)
+            released.set()
+            assert isinstance(submissions[0].exception(timeout=2), ValueError)
+            raise TimeoutError(f"release unavailable for gate {self.token}")
+
+    def submit(_worker, _group, prefix):
+        if failure_phase == "in-window":
+            if prefix == "one":
+                return None
+            assert window_waiting.wait(timeout=2)
+        elif failure_phase == "during-cleanup":
+            assert released.wait(timeout=2)
+        raise ValueError("chip submission failed")
+
+    worker = SimpleNamespace(_chip_shms=[SimpleNamespace(buf=memoryview(b"x"))])
+    observer = hbg_suite._CapacityObserver(worker, [], None)
+    observer._observe([], {0})
+    real_wait = observer._changed.wait
+
+    def on_wait(timeout):
+        window_waiting.set()
+        assert real_wait(timeout), "submission failure did not wake the waiting controller"
+        return True
+
+    def invalid_window(*_args, **_kwargs):
+        raise AssertionError("invalid capacity window")
+
+    monkeypatch.setattr(observer._changed, "wait", on_wait)
+    if failure_phase == "during-cleanup":
+        monkeypatch.setattr(observer, "wait_window", invalid_window)
+    monkeypatch.setattr(hbg_suite.ThreadPoolExecutor, "submit", track_submit)
+    monkeypatch.setattr(hbg_suite, "_frame_views", lambda _: contextlib.nullcontext([]))
+    monkeypatch.setattr(hbg_suite, "_CaseRuns", lambda _: None)
+    monkeypatch.setattr(hbg_suite, "_RunTrace", lambda _: None)
+    monkeypatch.setattr(hbg_suite, "_CapacityObserver", lambda *_: contextlib.nullcontext(observer))
+    case = SimpleNamespace(
+        _tensor_from_host_buffer=lambda _, value: (None, value), _expected=lambda a, b: a + b, _submit_vector=submit
+    )
+    gates = SimpleNamespace(gates={i: Gate(i) for i in (1, 2)})
+    error, message = (
+        (ValueError, "chip submission failed")
+        if failure_phase != "during-cleanup"
+        else (AssertionError, "invalid capacity window")
+    )
+    with pytest.raises(error, match=message) as failure:
+        hbg_suite._exercise_capacity(case, object(), gates, ["one", "two", "three", "four"], 2, 3)
+    assert releases == [1, 2]
+    notes = getattr(failure.value, "__notes__", [])
+    for token in releases:
+        assert any(f"TimeoutError: release unavailable for gate {token}" in note for note in notes)
+    if failure_phase == "before-gate":
+        assert isinstance(failure.value.__context__, TimeoutError)
+
+
 def _planted_trace(suite, pids, identities, boundaries):
     """A suite's own ``_RunTrace`` with its parsed state planted and no files behind it.
 
@@ -1102,8 +1265,25 @@ def _three_run_wait_predicate(suite, trace, case_runs):
     )
 
 
+@pytest.fixture
+def hbg_clock(hbg_suite, monkeypatch):
+    """Advance only the scene reader's clock when its polling loop yields."""
+    now = 0.0
+
+    def advance(seconds):
+        nonlocal now
+        assert seconds > 0
+        now += seconds
+
+    clock = SimpleNamespace(monotonic=lambda: now, sleep=advance)
+    monkeypatch.setattr(hbg_suite, "time", clock)
+    return clock
+
+
 @pytest.mark.parametrize("last_start", [500, 400, 350], ids=["ordered", "within_tick", "overlapping"])
-def test_hbg_three_run_wait_drains_a_late_boundary_without_hiding_overlap(hbg_suite, monkeypatch, last_start):
+def test_hbg_three_run_wait_drains_a_late_boundary_without_hiding_overlap(
+    hbg_suite, hbg_clock, monkeypatch, last_start
+):
     pid, third = 4242, (3, 2)
     runs = _planted_case_runs(hbg_suite, [_PREDECESSOR, _SUCCESSOR, third])
     trace = _planted_trace(
@@ -1125,6 +1305,7 @@ def test_hbg_three_run_wait_drains_a_late_boundary_without_hiding_overlap(hbg_su
     monkeypatch.setattr(trace, "take", take)
     records = []
     assert hbg_suite._await_records(trace, records, 1.0, _three_run_wait_predicate(hbg_suite, trace, runs))
+    assert 0 < hbg_clock.monotonic() < 1.0
     assert len(reads) == 2, "the join rows arrived before the last boundary; the real wait must keep draining"
     ordered, overlapping, within_tick, unmeasured = hbg_suite._whole_operator_order(trace, records, runs)
     assert not unmeasured
@@ -1135,7 +1316,7 @@ def test_hbg_three_run_wait_drains_a_late_boundary_without_hiding_overlap(hbg_su
     assert (last_pair in ordered) == (last_start > 400)
 
 
-def test_hbg_three_run_wait_does_not_accept_a_permanently_missing_boundary(hbg_suite, monkeypatch):
+def test_hbg_three_run_wait_does_not_accept_a_permanently_missing_boundary(hbg_suite, hbg_clock, monkeypatch):
     pid, third = 4242, (3, 2)
     runs = _planted_case_runs(hbg_suite, [_PREDECESSOR, _SUCCESSOR, third])
     trace = _planted_trace(
@@ -1145,9 +1326,11 @@ def test_hbg_three_run_wait_does_not_accept_a_permanently_missing_boundary(hbg_s
         {(pid, 1): _planted_boundary(0, 100, 200), (pid, 2): _planted_boundary(0, 300, 400)},
     )
     joins = [_planted_join(pid, _PREDECESSOR, _SUCCESSOR), _planted_join(pid, _SUCCESSOR, third)]
-    monkeypatch.setattr(trace, "take", lambda: joins)
+    batches = iter([joins])
+    monkeypatch.setattr(trace, "take", lambda: next(batches, []))
     records = []
-    assert not hbg_suite._await_records(trace, records, 0, _three_run_wait_predicate(hbg_suite, trace, runs))
+    assert not hbg_suite._await_records(trace, records, 1.0, _three_run_wait_predicate(hbg_suite, trace, runs))
+    assert hbg_clock.monotonic() >= 1.0
     assert hbg_suite._whole_operator_order(trace, records, runs)[3] == {(_SUCCESSOR, third)}
 
 

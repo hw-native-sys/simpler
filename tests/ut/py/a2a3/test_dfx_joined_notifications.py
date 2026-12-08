@@ -9,11 +9,14 @@
 """Actual socket notifications and virtual deadline boundaries, without a device."""
 
 import json
+import shutil
 import socket
+import subprocess
 import sys
 
 import pytest
 
+from tests.st.a2a3.tensormap_and_ringbuffer.dfx_joined_launch import notify
 from tests.st.a2a3.tensormap_and_ringbuffer.dfx_joined_launch.notify import NotificationInbox
 
 pytestmark = pytest.mark.skipif(sys.platform != "linux", reason="Linux native-owner SOCK_SEQPACKET transport")
@@ -51,3 +54,55 @@ def test_closed_notification_channel_is_an_error():
         sender.close()
         with pytest.raises(RuntimeError, match="closed"):
             NotificationInbox(receiver).wait("entered", 1)
+
+
+def test_notify_adapter_cache_tracks_sdk_header_contents(tmp_path, monkeypatch):
+    compiler = shutil.which("c++")
+    if not compiler:
+        pytest.skip("requires a C++ compiler")
+    sdk = tmp_path / "test SDK's #1"
+    headers = sdk / "include/runtime/rts"
+    headers.mkdir(parents=True)
+    kernel = headers / "rts_kernel.h"
+    nested = headers / "types.h"
+    kernel.write_text('#include "types.h"\n')
+    nested.write_text("#define VALUE 1\n")
+    lib = sdk / "lib64"
+    lib.mkdir()
+    subprocess.run([compiler, "-shared", "-x", "c++", "/dev/null", "-o", str(lib / "libascendcl.so")], check=True)
+
+    scene = tmp_path / "repo/tests/st/a2a3/tensormap_and_ringbuffer/dfx_joined_launch"
+    scene.mkdir(parents=True)
+    (scene / "notify_gate.cpp").write_text('#include "runtime/rts/rts_kernel.h"\nint value() { return VALUE; }\n')
+    monkeypatch.setattr(notify, "__file__", str(scene / "notify.py"))
+    monkeypatch.setenv("ASCEND_HOME_PATH", str(sdk))
+    first = notify.build_notify_helper()
+    stamp = first.stat().st_mtime_ns
+    assert notify.build_notify_helper() == first
+    assert first.stat().st_mtime_ns == stamp
+
+    nested.write_text("#define VALUE 2\n")
+    second = notify.build_notify_helper()
+    assert second != first
+    kernel.write_text('#include "types.h"\n#undef VALUE\n#define VALUE 3\n')
+    third = notify.build_notify_helper()
+    assert third != second
+    nested.write_text('#error "broken SDK"\n')
+    with pytest.raises(subprocess.CalledProcessError):
+        notify.build_notify_helper()
+    with monkeypatch.context() as device:
+        device.setenv("TASKQUEUE_INSIDE", "1")
+        device.setattr(subprocess, "run", lambda *_a, **_kw: pytest.fail("device stage ran the compiler"))
+        with pytest.raises(FileNotFoundError, match="scene_test_compile"):
+            notify.build_notify_helper()
+
+    nested.write_text("#define VALUE 2\n")
+    assert notify.build_notify_helper() == third
+    with monkeypatch.context() as device:
+        device.setenv("TASKQUEUE_INSIDE", "1")
+        device.setenv("PATH", "")
+        device.setattr(subprocess, "run", lambda *_a, **_kw: pytest.fail("device stage ran the compiler"))
+        assert notify.build_notify_helper() == third
+        third.unlink()
+        with pytest.raises(FileNotFoundError, match="scene_test_compile"):
+            notify.build_notify_helper()
