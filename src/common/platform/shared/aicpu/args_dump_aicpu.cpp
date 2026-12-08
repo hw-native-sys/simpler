@@ -651,6 +651,13 @@ void dump_args_init(int num_dump_threads, DumpArgsLevel level) {
 
     LOG_INFO("Initializing args dump for %d threads", num_dump_threads);
 
+    // The AICPU image may outlive a run and its host buffers.
+    for (int t = num_dump_threads; t < PLATFORM_MAX_AICPU_THREADS; ++t) {
+        s_dump_states[t] = nullptr;
+        s_current_dump_buf[t] = nullptr;
+        s_unsettled_record[t] = false;
+    }
+
     // Pop initial metadata buffer from free_queue for each thread
     for (int t = 0; t < num_dump_threads; t++) {
         s_unsettled_record[t] = false;

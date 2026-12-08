@@ -70,6 +70,14 @@ public:
         context.fatal_shutdown_started_.store(true);
         return context.check_idle_fatal_error(0, &header, nullptr);
     }
+    static int32_t idle_deadline(SchedulerContext &context, SharedMemoryHeader &header, SchedulerState &scheduler) {
+        context.sched_ = &scheduler;
+        // Isolate error selection from device shutdown and its diagnostic dump.
+        context.fatal_shutdown_started_.store(true);
+        for (int r = 0; r < CHIP_MAX_RING_DEPTH; ++r)
+            scheduler.ring_sched_states[r].ring = &header.rings[r];
+        return context.handle_timeout_exit(0, &header, nullptr, 1, 0);
+    }
     static DeferredCompletionSlab &prepare(SchedulerContext &context, RuntimeContext &runtime, TaskId task) {
         context.rt_ = &runtime;
         context.sched_ = &runtime.scheduler;
@@ -129,6 +137,24 @@ TEST(EntryCacheDeinit, PeerCancellationIgnoresOldEpochAndPreservesPriorError) {
                 EXPECT_EQ(action, requested || prior_orch || prior_sched ? LoopAction::BREAK_LOOP : LoopAction::NONE);
             }
         }
+    }
+}
+
+TEST(EntryCacheDeinit, IdleDeadlineHonorsOnlyTheCurrentPeerCancellation) {
+    NativeInvocationResultStorage storage{};
+    cancel_storage = &storage;
+    auto unbind = RAIIScopeGuard([] {
+        cancel_storage = nullptr;
+    });
+    for (const uint64_t epoch : {40u, 41u}) {
+        auto executor = std::make_unique<AicpuExecutor>();
+        auto scheduler = std::make_unique<SchedulerState>();
+        SharedMemoryHeader header{};
+        storage.peer_cancel_epoch = epoch;
+        const int32_t expected = epoch == 41 ? SIMPLER_ERROR_PEER_RUN_FAILED : SIMPLER_ERROR_SCHEDULER_TIMEOUT;
+        EXPECT_EQ(SchedulerContextTestPeer::idle_deadline(executor->sched_ctx_, header, *scheduler), -expected);
+        EXPECT_EQ(header.sched_error_code.load(), expected);
+        EXPECT_EQ(header.orch_error_code.load(), epoch == 41 ? SIMPLER_ERROR_PEER_RUN_FAILED : SIMPLER_ERROR_NONE);
     }
 }
 

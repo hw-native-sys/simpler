@@ -137,9 +137,13 @@ def test_complex_validation(st_platform, st_device_ids, tmp_path, capfd, monkeyp
                 # different error after A. Neither may satisfy SDMA acceptance.
                 reason = "submission/injection witnesses" if code == 111 else "primary code"
                 with pytest.raises(AssertionError, match=reason):
-                    assert_sdma_failure(code, log)
-            else:
-                assert_sdma_failure(code, log)
+                    assert_sdma_failure(log, 3, 101)
+            expected_records, expected_primary = {
+                110: (4, 101),  # Failed event retains a second SDMA record.
+                111: (0, 102),  # No completion capacity for the first submit.
+                112: (3, 105),  # First submit succeeds, then the kernel reports INVALID_OUTPUT.
+            }.get(code, (3, code))
+            assert_sdma_failure(log, expected_records, expected_primary)
             print("SDMA retirement witness", log)
         else:
             assert "runtime_status=-106" in out + err, out + err
@@ -164,13 +168,11 @@ def read_retirement_log(directory):
         time.sleep(0.05)
 
 
-def assert_sdma_failure(code, log):
+def assert_sdma_failure(log, expected_records, expected_primary):
     actual = re.findall(r"kernel retirement: [^\n]*drained=(\d+)[^\n]*primary_code=(\d+)\b", log)
     assert len(actual) == 1, f"missing unique retirement result: {actual}\n{log}"
     drained, primary = map(int, actual[0])
-    # One real SDMA record (two for the failed event with valid records), plus
-    # two counters written only after first-submit success and target injection.
-    expected_records = 4 if code == 110 else 3
-    assert drained == expected_records, f"missing SDMA submission/injection witnesses: {actual}\n{log}"
-    expected_primary = 101 if code in (110, 111, 112) else code
+    assert drained == expected_records, (
+        f"SDMA submission/injection witnesses: {drained}, expected {expected_records}\n{log}"
+    )
     assert primary == expected_primary, f"unexpected primary code: {primary}, expected {expected_primary}\n{log}"
