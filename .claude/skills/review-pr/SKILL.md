@@ -25,10 +25,12 @@ description: Review a GitHub PR, a fixed commit range, or commits on the current
    satisfaction status and its evidence or verification limit. Give each
    unsatisfied item a concrete suggested change. State whether the review Goal
    was achieved and why. If work remains, name the open items and the blocker.
-5. **Deliver the complete [review report](references/review-report.md).** Explain
-   the background, actual changes, benefits, and costs for every verdict.
-   When publication is authorized, submit the same report as the GitHub Review
-   body and verify the stored text.
+5. **Deliver the complete [review report](references/review-report.md).** For
+   every verdict, write a self-contained background explanation and separate,
+   detailed walkthroughs of the baseline and reviewed head. Explain the design,
+   benefits, and costs after establishing how both versions work. When
+   publication is authorized, submit the same report as the GitHub Review body
+   and verify the stored text.
 
 **Code quality takes priority over completing the feature as proposed.**
 Verify functional correctness and judge how the design affects the next
@@ -119,10 +121,12 @@ classify churn and flag the burden of reviewing and merging a large change.
 
 ### Read the baseline and requirements
 
-Establish how the baseline works, the concrete pain it causes, and what success
-would change for the caller or maintainer. Use an example such as a failing
-input or interleaving, a newly supported use case, or a maintenance operation.
-Check relevant design docs and investigations.
+Establish why the change is needed, how the affected subsystem fits into the
+larger workflow, and what success would change for the caller or maintainer.
+Gather background from relevant design docs, investigations, linked Issues,
+and baseline callers. Identify concrete cases to carry through the review,
+such as a failing input or interleaving, a newly supported use case, or a
+maintenance operation.
 
 Read stated requirements in this order:
 
@@ -135,9 +139,12 @@ Record material disagreements between sources. For example, if the user expects
 end-to-end retry and the PR only supplies a helper, preserve both scopes and
 explain the unmet behavior. If no coherent spec is available, record that limit.
 
-Trace the changed behavior through callers at the baseline and reviewed head.
-Check functional and performance effects on the affected paths, including
-effects of changes labeled as refactors, configuration, or documentation.
+Trace each material path at both pinned revisions, starting from the same
+case and following its inputs and decisions through to the observable result.
+Read surrounding callers and dependencies that determine the behavior, including
+code outside the diff. Preserve the sequence and supporting locations for both
+walkthroughs in the working checkpoint. Check functional and performance
+effects, including those of refactors, configuration, or documentation changes.
 Compare the resulting behavior with the stated goal in both directions.
 Capture unmet requirements and extra behavior or obligations in the
 [review checklist](references/review-report.md#implementation-and-evidence).
@@ -178,11 +185,11 @@ ownership, identify who publishes and observes each state, the happens-before
 relations, and when reuse and release are allowed. Tie a race or resource finding
 to a specific interleaving or allocation and cleanup path.
 
-Describe the mechanism in the report. Cover relevant types, state transitions,
-concurrency and ownership, cross-boundary contracts, extension points, and
-realistic alternatives. Explain the costs and benefits with the same example
-used for the baseline. Include a practical review order when readers need one
-to follow changes across commits or subsystems.
+Use the [before and after walkthroughs](references/review-report.md#before-the-change)
+to explain the mechanism, including the interactions and contracts found in
+the source. Explain the costs and benefits with the same cases used for the
+baseline. Include a practical review order when readers need one to follow
+changes across commits or subsystems.
 
 Apply the checks that match the change:
 
@@ -231,22 +238,17 @@ skill and its required references. Use the findings and checkpoint as evidence.
   baseline comparison and each material conclusion use that evidence.
 - Verify the changed lines behind each finding, its concrete effect, and its
   severity. Apply the same check to findings from any independent reviewer.
-- Audit the draft's [background, actual changes, and trade-offs](references/review-report.md#background-and-goal):
-  - The background identifies the baseline entry point, input, behavior, and
-    concrete problem. A case connects them to an acceptance criterion.
-  - Each material change names its location, affected caller or entry point,
-    trigger, before-and-after sequence, and observable effect. Check that
-    details that affect correctness or the verdict have a separate item or
-    bold label, including applicable interfaces, state, lifetime, and errors.
-  - Benefits and costs use the same case and identify who gains or pays and
-    when. Check the pinned evidence, distinguish observed, author-reported,
-    and inferred effects, and name verification gaps that affect the verdict.
-
-  Fill in sections that only contain headings or generalities and restore
-  any omitted detail that could change the verdict before delivery. For
-  example, “adds publishing and readback” needs the creation request fields,
-  where the reviewed SHA is used, and when each check runs. Confirm the
-  draft includes every substantiated finding.
+- Audit the [narrative in the deliverable](references/review-report.md#background-and-goal)
+  from the perspective of a reader encountering the change for the first time.
+  Check that the reader can reconstruct why the work is needed and follow the
+  same material cases from trigger to outcome in the separate baseline and
+  reviewed-head sections. Verify the steps and citations against each revision,
+  including branches and handoffs that determine the outcome. Expand one-sentence
+  explanations or missing steps before delivery, even for an approval. Connect
+  the design rationale and all substantiated findings to the explained behavior.
+- Check that benefits and costs use the same cases and explain who gains or
+  pays and when. Distinguish observed results, author claims, and inferences.
+  State which verification gaps affect the verdict.
 - Check that every item has a visible
   [status](references/review-report.md#implementation-and-evidence), that each
   status follows from the evidence, and that each **Unsatisfied** row gives a
