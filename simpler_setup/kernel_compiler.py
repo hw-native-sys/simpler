@@ -241,7 +241,11 @@ class KernelCompiler:
         return [f"-fsanitize={self._sanitizers}", "-fno-omit-frame-pointer", "-O1"]
 
     def _capture_wse_tiles(self) -> bool:
-        return self.platform == "wsesim" and bool(os.environ.get("SIMPLER_WSE_MEMORY_CAPTURE_ID"))
+        return (
+            self.platform == "wsesim"
+            and bool(os.environ.get("SIMPLER_WSE_MEMORY_CAPTURE_ID"))
+            and os.environ.get("SIMPLER_WSE_CAPTURE_MEMORY") != "0"
+        )
 
     def _tile_probe_include(self) -> Path:
         return self.platform_dir / "sim" / "memory_trace" / "include"

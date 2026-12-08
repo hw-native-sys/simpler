@@ -24,6 +24,7 @@
 #include <dlfcn.h>
 #include <filesystem>
 #include <fstream>
+#include <string_view>
 #include <thread>
 
 namespace {
@@ -343,7 +344,10 @@ int DeviceRunner::prepare_execution(
     run->dma_trace.gm_domain_id = sram_.global_memory_backing().domain_id;
     run->dma_trace.swimlane = config.enable_chip_swimlane != 0;
     wse::DmaObserver observer;
-    if (run->dma_trace.swimlane || std::getenv("SIMPLER_WSE_MEMORY_CAPTURE_ID"))
+    const char *memory = std::getenv("SIMPLER_WSE_CAPTURE_MEMORY");
+    const bool capture_memory =
+        std::getenv("SIMPLER_WSE_MEMORY_CAPTURE_ID") && (!memory || std::string_view(memory) != "0");
+    if (run->dma_trace.swimlane || capture_memory)
         observer = [&trace = run->dma_trace](const wse::DmaTraceEntry &entry) {
             trace.observe(entry);
         };

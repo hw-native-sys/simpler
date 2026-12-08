@@ -17,12 +17,12 @@ from simpler.task_interface import ArgDirection as D
 from simpler.task_interface import CallConfig, DataType, TaskArgs, TensorArgType
 from simpler.worker import Worker
 
-from tests.st.wse.host_build_graph.scene_helpers import build_callable
+from tests.st.wse.host_build_graph.scene_helpers import build_callable, requested_chip_level
 
 pytestmark = [pytest.mark.platforms(["wsesim"]), pytest.mark.runtime("host_build_graph"), pytest.mark.device_count(1)]
 
 
-def run_case(output, platform="wsesim", device_id=0):
+def run_case(output, platform="wsesim", device_id=0, *, chip_level=2):
     output.mkdir(parents=True, exist_ok=True)
     signature = [D.INOUT, D.INOUT, D.OUT]
     callable_ = build_callable(
@@ -48,7 +48,7 @@ def run_case(output, platform="wsesim", device_id=0):
         worker.copy_to(source, array("f", [guard]) * 176)
         worker.copy_to(destination, initial)
         config = CallConfig()
-        config.enable_chip_swimlane = 2
+        config.enable_chip_swimlane = chip_level
         config.output_prefix = str(output)
         worker.run(worker.register(callable_), args, config)
 
@@ -79,6 +79,9 @@ def run_case(output, platform="wsesim", device_id=0):
     assert sync["calendar_offset"] + sync["calendar_bytes"] <= sync["dma_offset"]
     assert sync["dma_offset"] + len(by_core) * sync["dma_bytes_per_core"] <= sync["bytes"]
 
+    write_annotations(output)
+    if not chip_level:
+        return
     raw = json.loads((output / "chip_swimlane_records.json").read_text())
     submissions = sorted((r for r in raw["dma_records"] if r["phase"] == "submit"), key=lambda r: r["pe_id"])
     assert [(r["core_id"], r["pe_id"], r["rows"], r["row_bytes"]) for r in submissions] == [
@@ -88,8 +91,6 @@ def run_case(output, platform="wsesim", device_id=0):
     for request in submissions:
         events = [r for r in raw["dma_records"] if r["request_id"] == request["request_id"]]
         assert [r["phase"] for r in sorted(events, key=lambda r: r["monotonic_ns"])] == ["submit", "begin", "complete"]
-
-    write_annotations(output)
 
 
 def write_annotations(output):
@@ -118,8 +119,8 @@ def write_annotations(output):
     (output / "memory_annotations.json").write_text(json.dumps(annotations, indent=2) + "\n")
 
 
-def test_dma_exchange(tmp_path, st_platform, st_device_ids):
-    run_case(tmp_path, st_platform, st_device_ids[0])
+def test_dma_exchange(tmp_path, st_platform, st_device_ids, request):
+    run_case(tmp_path, st_platform, st_device_ids[0], chip_level=requested_chip_level(request, 2))
 
 
 if __name__ == "__main__":

@@ -86,7 +86,7 @@ struct Session {
     process_id_t pid;
     std::vector<Window> windows;
     std::string raw_path, capture_id, detail_name;
-    bool remote_only, sync;
+    bool memory, remote_only, sync;
     TileDetail detail;
     uint32_t home_domain{};
     uint64_t host_records{0}, pe_records{0}, tile_records{0}, sync_records{0}, dma_records{0};
@@ -167,12 +167,16 @@ void open_capture(void *wrap, void **) {
     session->home_domain = static_cast<uint32_t>(arg(wrap, 1));
     emit(
         "{\"kind\":\"capture\",\"version\":2,\"pid\":%d,\"device_id\":%d,\"gm_domain_id\":%d,"
-        "\"backing_device\":%llu,\"backing_inode\":%llu,\"mode\":\"%s\",\"capture_id\":\"%s\",\"tile_detail\":\"%s\","
-        "\"sync_capture\":%s}\n",
+        "\"backing_device\":%llu,\"backing_inode\":%llu,\"capture_id\":\"%s\",\"sync_capture\":%s,",
         pid, static_cast<int>(arg(wrap, 0)), static_cast<int>(arg(wrap, 1)), arg(wrap, 2), arg(wrap, 3),
-        session->remote_only ? "remote" : "all", session->capture_id.c_str(), session->detail_name.c_str(),
-        session->sync ? "true" : "false"
+        session->capture_id.c_str(), session->sync ? "true" : "false"
     );
+    if (session->memory)
+        emit(
+            "\"memory_capture\":true,\"mode\":\"%s\",\"tile_detail\":\"%s\"}\n",
+            session->remote_only ? "remote" : "all", session->detail_name.c_str()
+        );
+    else emit("\"memory_capture\":false,\"mode\":null,\"tile_detail\":null}\n");
 }
 void register_window(const Window &w) {
     if (session->output == INVALID_FILE || session->pid != dr_get_process_id()) fail("window outside capture");
@@ -249,16 +253,25 @@ void scope_event(const Lane &who, const char *name) {
 }
 void enter(void *wrap, void **data) {
     if (lane()) fail("nested PE kernel invocation");
-    auto *module = dr_lookup_module(reinterpret_cast<app_pc>(arg(wrap, 5)));
-    if (!module || !dr_get_proc_address(module->handle, "wse_pto_memory_probe"))
-        fail("kernel ELF lacks WSE Tile capture support: compile it using the capture launcher");
-    dr_free_module_data(module);
+    if (session->memory) {
+        auto *module = dr_lookup_module(reinterpret_cast<app_pc>(arg(wrap, 5)));
+        if (!module || !dr_get_proc_address(module->handle, "wse_pto_memory_probe"))
+            fail("kernel ELF lacks WSE Tile capture support: compile it using the capture launcher");
+        dr_free_module_data(module);
+    }
     auto *state = new (dr_thread_alloc(drwrap_get_drcontext(wrap), sizeof(Lane))) Lane{
         arg(wrap, 0), uint32_t(arg(wrap, 1)), uint32_t(arg(wrap, 2)), uint32_t(arg(wrap, 3)), uint32_t(arg(wrap, 4))
     };
     {
         Lock lock;
-        state->windows = session->windows;
+        if (session->memory) state->windows = session->windows;
+        else
+            std::copy_if(
+                session->windows.begin(), session->windows.end(), std::back_inserter(state->windows),
+                [](const Window &w) {
+                    return w.core == -2;
+                }
+            );
     }
     scope_event(*state, "pe_begin");
     lane() = state;
@@ -401,6 +414,8 @@ void module_load(void *, const module_data_t *module, bool) {
           Probe{"wse_memory_gm_window", gm_window, nullptr}, Probe{"wse_memory_close", close_window, nullptr},
           Probe{"wse_memory_copy", copy, nullptr}, Probe{"wse_memory_dma", dma_complete, nullptr},
           Probe{"wse_memory_register_kernel", register_kernel, nullptr}, Probe{"wse_invoke_pe_kernel", enter, leave}}) {
+        if (!session->memory && (probe.pre == copy || probe.pre == dma_complete || probe.pre == register_kernel))
+            continue;
         auto *pc = reinterpret_cast<app_pc>(dr_get_proc_address(module->handle, probe.symbol));
         const bool required = probe.pre == enter ? has_executor : has_host;
         if (!pc && required) fail(probe.symbol);
@@ -725,7 +740,8 @@ DR_EXPORT void dr_client_main(client_id_t, int argc, const char *argv[]) {
     if (argc < 5) fail("expected output filename, capture mode, capture ID and Tile detail");
     const char *mode = argv[2], *id = argv[3];
     const bool remote_only = std::strcmp(mode, "remote") == 0;
-    if (!remote_only && std::strcmp(mode, "all") != 0) fail("invalid memory capture mode");
+    const bool memory = std::strcmp(mode, "none") != 0;
+    if (memory && !remote_only && std::strcmp(mode, "all") != 0) fail("invalid memory capture mode");
     if (std::strlen(id) != 32 || std::strspn(id, "0123456789abcdef") != 32) fail("invalid memory capture ID");
     TileDetail detail;
     if (!std::strcmp(argv[4], "semantic")) detail = TileDetail::SEMANTIC;
@@ -734,9 +750,9 @@ DR_EXPORT void dr_client_main(client_id_t, int argc, const char *argv[]) {
     else fail("unknown WSE Tile detail");
     const bool sync = argc == 6;
     if (argc > 6 || (sync && std::strcmp(argv[5], "sync"))) fail("expected only the optional sync capture flag");
-    session = new Session{
-        dr_mutex_create(), INVALID_FILE, dr_get_process_id(), {}, argv[1], id, argv[4], remote_only, sync, detail
-    };
+    if (!memory && !sync) fail("capture requires memory or synchronization");
+    session = new Session{dr_mutex_create(), INVALID_FILE, dr_get_process_id(), {},   argv[1], id,
+                          argv[4],           memory,       remote_only,         sync, detail};
     if (!drmgr_init() || !drwrap_init() || !drutil_init() || !dr_raw_tls_calloc(&tls_register, &tls_offset, 3, 0))
         fail("DynamoRIO initialization failed");
     if (!drmgr_register_bb_instrumentation_event(nullptr, instrument, nullptr) ||

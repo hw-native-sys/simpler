@@ -45,3 +45,13 @@ def convert_swimlane(directory):
         timeout=60,
     )
     return json.loads((directory / "merged_swimlane.json").read_text())
+
+
+def requested_chip_level(request, default=0):
+    """Honor an explicit level, including zero. An access-only run collects no chip lanes."""
+    level = request.config.getoption("--enable-chip-swimlane")
+    if level is not None:
+        return level
+    if request.config.getoption("--enable-memory-trace") or request.config.getoption("--enable-sync-trace"):
+        return 0
+    return default

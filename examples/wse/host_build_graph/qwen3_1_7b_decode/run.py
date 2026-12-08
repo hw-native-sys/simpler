@@ -14,6 +14,7 @@ import hashlib
 import json
 import os
 import struct
+import sys
 from pathlib import Path
 
 import torch
@@ -24,6 +25,7 @@ from simpler.task_interface import CallConfig, ChipCallable, CoreCallable, TaskA
 from simpler.worker import Worker
 
 from simpler_setup.kernel_compiler import KernelCompiler
+from simpler_setup.scene_test import add_wse_trace_options
 
 from .deployment import (
     ARCHIVE_BYTES_PER_BLOCK,
@@ -437,7 +439,9 @@ def run(options):
         if previous_hidden is not None:
             restored_bytes = previous_hidden.nbytes
         write_json(out / "memory_annotations.json", memory_annotations(geometry, restored_bytes))
-        launch_calendar(worker, handle, windows, global_mem, plan, (token, position), options.level, out, down_words)
+        launch_calendar(
+            worker, handle, windows, global_mem, plan, (token, position), options.enable_chip_swimlane, out, down_words
+        )
         collect_ffn_tiles(worker, windows, meta, plan, out)
         trace = json.loads((out / "wse_sram.json").read_text())
         for item, static in zip(layout, trace["cores"][:CORES], strict=True):
@@ -590,11 +594,29 @@ def main():
     parser.add_argument("--state", type=Path, help="resume an explicitly saved single-layer scratch image")
     parser.add_argument("--save-state", type=Path, help="write a snapshot after the last requested stage")
     parser.add_argument("--device", default=0, type=int)
-    parser.add_argument("--level", default=1, type=int, choices=(0, 1, 2, 3, 4))
+    parser.add_argument("--enable-chip-swimlane", nargs="?", const=4, default=0, type=int, choices=range(5))
+    add_wse_trace_options(parser.add_argument)
     options = parser.parse_args()
     if (options.save_state or options.state) and options.layer is None:
         parser.error("snapshots require --layer")
+    memory, sync = options.enable_memory_trace, options.enable_sync_trace
+    if memory or sync:
+        from simpler_setup.tools.wse.runner import capture_directory, run_capture  # noqa: PLC0415
+
+        if capture_directory() is None:
+            run_capture(
+                options.out.resolve(),
+                [sys.executable, "-m", __spec__.name, *sys.argv[1:]],
+                memory=memory,
+                sync=sync,
+                chip_level=options.enable_chip_swimlane,
+            )
+            return
     run(options)
+    if options.enable_chip_swimlane and not (memory or sync):
+        from simpler_setup.tools.wse.capture_export import export_capture  # noqa: PLC0415
+
+        export_capture(options.out.resolve(), memory=False, sync=False, chip_level=options.enable_chip_swimlane)
 
 
 if __name__ == "__main__":

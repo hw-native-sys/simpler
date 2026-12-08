@@ -783,7 +783,12 @@ def _prepare_capture_clock_alignment(path, host_logs=None):
     mapping is sufficient and no log or sidecar is read.
     """
     path = Path(path)
-    raw = json.loads(path.read_text())
+    if path.name == "chip_swimlane_records.json" and (path.parent / "wse_sram.json").is_file():
+        from simpler_setup.tools.wse.calendar_recording import read_recording  # noqa: PLC0415
+
+        raw = read_recording(path)
+    else:
+        raw = json.loads(path.read_text())
     if _is_recorded_window(raw):
         if host_logs is not None:
             raise ValueError("recorded windows cannot use single-invocation Host placement")

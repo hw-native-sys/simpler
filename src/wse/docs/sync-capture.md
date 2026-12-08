@@ -13,18 +13,18 @@ rejects a captured kernel access crossing into the calendar region.
 
 ## Capture one execution
 
-Build the DynamoRIO client as described in [SRAM access capture](sram.md). The example uses Core 2 PE 2 to produce four bytes in Core 2 SRAM. Core 6 PE 3 reads them after observing a flag at offset zero in synchronization SRAM.
+The exchange runs a producer on Core 2 PE 2. In the cross-core case Core 6 PE 3 reads
+four bytes after observing a flag at offset zero in synchronization SRAM.
 
 ```sh
-out=build/wse-sync-remote
-python -m simpler_setup.tools.wse.memory_capture --sync \
-  --drrun "$DYNAMORIO_ROOT/bin64/drrun" --client build/wse-memory-client/libwse_memory_trace.so \
-  "$out" -- .venv/bin/python -m tests.st.wse.host_build_graph.sync_memory.test_exchange "$out" --remote
-python -m simpler_setup.tools.swimlane_converter "$out/chip_swimlane_records.json"
-python -m simpler_setup.tools.wse.memory_report "$out"
+python -m pytest tests/st/wse/host_build_graph/sync_memory/test_exchange.py \
+    --platform wsesim --device 0 --enable-chip-swimlane 2 --enable-sync-trace --enable-memory-trace
 ```
 
-Choose a fresh output directory for each run. Omit `--remote` to put both PEs on Core 2. For a premature data read use `--early`. For two releases of the same flag value before the consumer checks it use `--repeat-publish`. The workload writes its application declaration to `memory_annotations.json`.
+The runner prints each case’s output directory. Opening its `merged_swimlane.json` shows memory and
+synchronization from that same execution. With only `--enable-sync-trace`, PE track observations
+show synchronization-word accesses. Protected-data ordering needs data evidence as well.
+The workload declares its producer, consumer and protected region in `memory_annotations.json`.
 
 | Artifact | What to inspect |
 | -------- | --------------- |

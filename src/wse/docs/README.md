@@ -122,6 +122,36 @@ See [wsesim memory capture and visualization](sram.md#trace-application-memory-i
 for measured Tile, scalar and Host transfers. See [sync SRAM capture](sync-capture.md)
 for application synchronization, calendar words and the corresponding PE swimlane.
 
+### Collect DFX from a run
+
+The WSE test runner and the Qwen decode example accept three independent switches. All default to off.
+
+| Switch | Measurements | Output |
+| ------ | ------------ | ------ |
+| `--enable-chip-swimlane [0–4]` | PE kernel execution and the selected depth of calendar scheduling. Passing the switch alone selects 4. | `merged_swimlane.json` |
+| `--enable-memory-trace` | PTO and C++ accesses to local SRAM, remote SRAM and GM, Host copies, and DMA payloads. | The same Perfetto trace and `wse_memory_report.html` |
+| `--enable-sync-trace` | PE kernel loads, stores and atomics in the application synchronization SRAM. | The same Perfetto trace |
+
+For example, run the cross-core exchange with all three enabled.
+
+```sh
+python -m pytest tests/st/wse/host_build_graph/memory_access/test_memory_access.py \
+    --platform wsesim --device 0 --enable-chip-swimlane 2 --enable-memory-trace --enable-sync-trace
+```
+
+Memory and Sync use the AArch64 DynamoRIO SDK. Set `DYNAMORIO_ROOT` to the installed SDK or put its
+`bin64/drrun` on PATH. The runner builds the client and prints the artifact directory. A chip-only run
+uses the runtime recorder directly. Inspect tasks and physical PE tracks in Perfetto after the run.
+Calendar predecessor checks follow the chip level. The Sync switch controls synchronization inside kernels.
+Memory and Sync can also run on their own. The corresponding tracks then contain only their observations.
+
+Small recordings show individual operations. For large recordings the default view groups observations by
+PE invocation, access path, operation, direction and target window. Select a marker to see its count, bytes
+and address bounds. The bounds can include untouched gaps. Each marker is placed at the first observation.
+For large chip timelines, repeated scheduler phases retain their count, total measured duration and last timestamp.
+Repeated calendar loads of the same value and target are counted per word and PE invocation. All kernel
+boundaries and dependency arrows remain individually accessible. The raw stream retains exact accesses for offline task-level inspection. See [the memory capture guide](sram.md#trace-application-memory-in-wsesim).
+
 ### PE swimlane
 
 Set `CallConfig.enable_chip_swimlane` to the desired collection level and give

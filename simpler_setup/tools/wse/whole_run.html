@@ -1,0 +1,302 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>WSE memory and synchronization</title>
+  <style>
+    :root {color-scheme: light; --ink:#182432; --muted:#536475; --line:#cbd4dd; --accent:#14655e}
+    * {box-sizing:border-box}
+    body {font:15px/1.5 system-ui,sans-serif; color:var(--ink); margin:0; background:#f6f8fa}
+    main {max-width:1440px;margin:auto;padding:clamp(16px,3.6vw,54px)}
+    header,section {background:white;border:1px solid var(--line);border-radius:8px;padding:clamp(14px,2vw,28px);margin-bottom:15px}
+    h1,h2,p {margin:0 0 .55em}
+    h1 {font-size:clamp(24px,3vw,40px)} h2 {font-size:20px}
+    a {color:var(--accent)} small,.hint {color:var(--muted)}
+    .filters,.stats,.pager {display:flex;align-items:end;flex-wrap:wrap;gap:16px}
+    .stats {margin:14px 0 10px}.metric {min-width:120px}.metric strong {font:600 24px/1.1 ui-monospace,monospace;display:block}
+    .filters label {display:grid;gap:3px} select,button {font:inherit;border:1px solid #aab9c8;border-radius:4px;background:white;color:var(--ink);padding:.3em .6em;max-width:100%}
+    button {cursor:pointer} button:disabled {opacity:.45;cursor:default} .scroll {overflow:auto}
+    table {border-collapse:collapse;width:100%;font-variant-numeric:tabular-nums} th,td {padding:7px 8px;text-align:left;border-bottom:1px solid var(--line);white-space:nowrap}
+    th {color:var(--muted);font-size:13px}.pager {align-items:center;margin-top:12px}.mono {font-family:ui-monospace,monospace;overflow-wrap:anywhere}
+    .cores {display:grid;grid-template-columns:repeat(auto-fill,minmax(126px,1fr));gap:7px;margin:12px 0}
+    .cores button {padding:8px;text-align:left}.cores button[aria-pressed=true] {outline:2px solid var(--accent)}
+    .cores small {display:block}.bar {display:flex;height:6px;background:#e9eef1;margin-top:6px;border-radius:3px;overflow:hidden}
+    .bar i {height:100%}.local {background:#286d8d}.remote {background:#b65f25}.global {background:#527c41}
+    .key {display:inline-block;width:11px;height:11px;border-radius:2px;margin:0 3px 0 12px}
+    .object {white-space:normal;min-width:9em;max-width:22em}
+    pre {overflow-x:auto;padding:12px;background:#f0f4f6;border-radius:4px}
+    #status {overflow-wrap:anywhere}.tag {font-weight:600;color:var(--accent)}
+  </style>
+</head>
+<body><main>
+  <header><h1>WSE memory and synchronization</h1><p id="status"></p>
+    <p class="hint">Complete recorded workload, grouped by PE invocation, operation, direction and target window. Each observation contributes once to its group.</p>
+    <a href="{{TRACE}}" download>Download the same-run Perfetto trace</a>
+  </header>
+  <section><h2>Coverage</h2><div id="coverage" class="stats"></div><p class="hint" id="settings"></p></section>
+  <section><h2>Accesses</h2><div class="filters">
+    <label>Task<select id="task"></select></label><label>Core<select id="core"></select></label><label>PE<select id="pe"></select></label>
+    <label>Access path<select id="path"></select></label><label>Direction<select id="direction"></select></label>
+    <label>Business category<select id="kind"></select></label>
+    <button id="reset" type="button">Reset filters</button>
+  </div>
+  <p class="hint" id="declarations" hidden></p><p class="hint" id="filter-info"></p>
+  <div class="scroll"><table><thead><tr><th>Path</th><th>Direction</th><th>Observations</th><th>Measured bytes</th></tr></thead><tbody id="totals"></tbody></table></div></section>
+  <section><h2>Traffic by issuing Core</h2>
+    <p class="hint">Measured Local, Remote and GM bytes for the current filters, including DMA requests issued by a PE. Select a Core to inspect its observations.</p>
+    <p><i class="key local"></i>Local <i class="key remote"></i>Remote <i class="key global"></i>GM</p><div id="cores" class="cores"></div>
+  </section>
+  <section><h2>Observed address and time bounds</h2>
+    <p class="hint">Rows are ordered by first observation, relative to the Perfetto origin. Each byte range spans the lowest through highest observed offset in one window and may contain untouched gaps. A declared object is identified only when one declaration contains the entire offset range. Multiple or partial declarations leave object traffic unattributed. First and last timestamps can include idle time. A scalar or Host copy has one timestamp. Exact records remain in the raw capture.</p>
+    <div class="scroll"><table><thead><tr><th>First / last (µs)</th><th>Task</th><th>Issuer</th><th>Path · direction</th><th>Operation</th><th>Target</th><th>Declared object · kind</th><th>Offset bounds [start, end)</th><th>Observations</th><th>Measured bytes</th></tr></thead><tbody id="rows"></tbody></table></div>
+    <div class="pager"><button id="previous" type="button">Previous</button><span id="page"></span><button id="next" type="button">Next</button></div>
+  </section>
+  <section id="drilldown"><h2>Inspect exact records</h2>
+    <p id="instructions">From this capture directory, use the selected task ID to export the exact recorded access sequence from this execution. The export creates a new sibling directory and preserves the original recording.</p>
+    <pre><code id="commands"></code></pre>
+  </section>
+  <section id="expectations" hidden><h2>Declared Remote traffic</h2>
+    <table><thead><tr><th>Direction</th><th>Measured bytes</th><th>Expected bytes</th><th>Result</th></tr></thead><tbody id="comparison"></tbody></table>
+  </section>
+  <section id="protocols" hidden><h2>Declared synchronization protocols</h2><p>Unverified in this grouped report. Individual instruction values and timing establish release and acquire evidence.</p><ul id="protocol-list"></ul></section>
+  <section id="validation" hidden><h2>Annotation checks</h2><div id="messages"></div></section>
+</main>
+<script id="wse-activity" type="application/json">{{DATA}}</script>
+<script>
+"use strict";
+const data = JSON.parse(document.getElementById("wse-activity").textContent);
+const byId = id => document.getElementById(id);
+const integer = n => n === null ? "Unknown" : n.toLocaleString("en-US");
+const labels = {
+  local: "Local",
+  remote: "Remote",
+  global: "GM",
+  sync: "Synchronization SRAM",
+  host: "Host"
+};
+function cell(tag, text) {
+  const el = document.createElement(tag);
+  el.textContent = text;
+  return el;
+}
+function addRow(parent, values) {
+  const tr = document.createElement("tr");
+  for (const value of values) tr.append(cell("td", value));
+  parent.append(tr);
+}
+function addMetric(value, label) {
+  const el = cell("div", "");
+  el.className = "metric";
+  el.append(cell("strong", integer(value)), cell("small", label));
+  byId("coverage").append(el);
+}
+const taskIds = new Set(), coreIds = new Set(), peIds = new Set(), paths = new Set(),
+      directions = new Set();
+const flat = [];
+let mem = 0, sync = 0, scopes = 0;
+for (const r of data.rows) {
+  if (r.actor === "pe") {
+    scopes++;
+    taskIds.add(r.task);
+  }
+  if (r.core != null) coreIds.add(r.core);
+  if (r.pe != null) peIds.add(r.pe);
+  for (const g of r.groups) {
+    paths.add(g.path);
+    directions.add(g.direction);
+    if (g.path === "sync")
+      sync += g.count;
+    else
+      mem += g.count;
+    flat.push({r, g});
+  }
+}
+flat.sort((a, b) => a.g.first - b.g.first);
+byId("status").textContent = "Device " + data.device + " · Capture " + data.capture;
+byId("status").className = "mono";
+if (data.title) document.querySelector("h1").textContent = data.title + " · Memory and synchronization";
+if (data.expected_remote.length) {
+  byId("expectations").hidden = false;
+  for (const r of data.expected_remote)
+    addRow(byId("comparison"), [r.direction, integer(r.measured), integer(r.expected), r.status]);
+}
+if (data.protocols.length) {
+  byId("protocols").hidden = false;
+  for (const name of data.protocols) byId("protocol-list").append(cell("li", name));
+}
+if (data.issues.length) {
+  byId("validation").hidden = false;
+  for (const issue of data.issues)
+    byId("messages").append(cell("p", issue.severity + " · " + issue.message));
+}
+byId("drilldown").hidden = !data.raw_here;
+if (data.has_dma || !taskIds.size) {
+  byId("commands").hidden = true;
+  byId("instructions").textContent = data.has_dma ?
+      "Use the issuer and path filters above. DMA records identify the issuing PE and request, and carry no task ID. Inspect memory_access_records.jsonl in this capture directory for individual requests, source and destination addresses, row geometry, and completion times." :
+      "Inspect memory_access_records.jsonl in this capture directory for the original observations.";
+}
+addMetric(taskIds.size, "Observed tasks");
+addMetric(scopes, "PE invocations");
+addMetric(data.memory ? mem : null, "Memory observations");
+addMetric(data.sync ? sync : null, "Sync word accesses");
+byId("settings").textContent = "Chip swimlane level " + data.chip + " · Memory " +
+    (data.memory ? data.memory_mode + " / " + data.detail : "disabled") + " · Kernel sync " +
+    (data.sync ? "enabled" : "disabled") +
+    ". PTO observations count one recorded window and direction per call. Sync bytes count word widths separately from data traffic.";
+function options(id, vals, describe) {
+  const el = byId(id);
+  el.add(new Option("All", ""));
+  for (const val of vals) el.add(new Option(describe(val), String(val)));
+}
+const kindLabels = {
+  weight: "Weight",
+  activation: "Activation",
+  kv_cache: "KV cache",
+  runtime_sync: "Runtime and synchronization",
+  mixed: "Multiple / partial",
+  undeclared: "Undeclared"
+};
+const kind = g => g.object === null ? "undeclared" :
+    g.object < 0                    ? "mixed" :
+                                      data.objects[g.object].kind;
+const sorted = values => Array.from(values).sort((a, b) => a - b);
+options("task", sorted(taskIds), id => data.tasks[id] || ("T" + id));
+options("core", sorted(coreIds), id => "Core " + id);
+options("pe", sorted(peIds), id => "PE " + id);
+options("path", [...paths].sort(), p => labels[p] || p);
+options("direction", [...directions].sort(), op => op);
+const declaredKinds = new Map();
+for (const obj of data.objects)
+  declaredKinds.set(obj.kind, (declaredKinds.get(obj.kind) || 0) + 1);
+if (declaredKinds.size) {
+  byId("declarations").hidden = false;
+  byId("declarations").textContent = "Caller-declared regions: " +
+      Array.from(declaredKinds, ([k, n]) => kindLabels[k] + " " + integer(n)).join(" · ");
+}
+options("kind", Array.from(new Set([...declaredKinds.keys(), ...flat.map(a => kind(a.g))])).sort(),
+        k => kindLabels[k]);
+const size = 32;
+let filtered = [], page = 0;
+function renderPage() {
+  const table = byId("rows");
+  table.replaceChildren();
+  for (const {r, g} of filtered.slice(page * size, (page + 1) * size)) {
+    const issuer = r.actor === "host" ? "Host" :
+        r.actor === "dma"             ? "Core " + r.core + " / DMA · PE " + r.pe :
+                                        "Core " + r.core + " / PE " + r.pe;
+    const bounds = "0x" + g.low.toString(16) + " – 0x" + g.high.toString(16);
+    const object = g.object === null ? "Undeclared" :
+        g.object < 0                 ? "Multiple / partial coverage" :
+                       data.objects[g.object].name + " · " + kindLabels[data.objects[g.object].kind];
+    addRow(table, [
+      (g.first / 1000).toFixed(3) + " / " + (g.last / 1000).toFixed(3),
+      r.task == null ? "—" : (data.tasks[r.task] || "T" + r.task), issuer,
+      (labels[g.path] || g.path) + " · " + g.direction, g.operation, g.target, object, bounds,
+      integer(g.count), integer(g.bytes)
+    ]);
+    table.lastChild.cells[6].className = "object";
+  }
+  byId("page").textContent = filtered.length ? "Groups " + integer(page * size + 1) + "–" +
+          integer(Math.min((page + 1) * size, filtered.length)) + " of " + integer(filtered.length) :
+                                               "No matching groups";
+  byId("previous").disabled = page === 0;
+  byId("next").disabled = (page + 1) * size >= filtered.length;
+}
+function renderCores(records, selectedCore) {
+  const values = new Map();
+  for (const {r, g} of records) {
+    if (r.core == null || !["local", "remote", "global"].includes(g.path)) continue;
+    if (!values.has(r.core)) values.set(r.core, {local: 0, remote: 0, global: 0, unknown: false});
+    const core = values.get(r.core);
+    if (g.bytes === null)
+      core.unknown = true;
+    else
+      core[g.path] += g.bytes;
+  }
+  const grid = byId("cores");
+  grid.replaceChildren();
+  const maximum = Math.max(1, ...Array.from(values.values(), c => c.local + c.remote + c.global));
+  for (const [id, c] of [...values].sort(([a], [b]) => a - b)) {
+    const b = cell("button", "Core " + id);
+    b.type = "button";
+    b.setAttribute("aria-pressed", String(selectedCore === String(id)));
+    b.append(
+        cell("small", c.unknown ? "Bytes unknown" : integer(c.local + c.remote + c.global) + " B"));
+    const bar = cell("span", "");
+    bar.className = "bar";
+    for (const path of ["local", "remote", "global"]) {
+      const seg = cell("i", "");
+      seg.className = path;
+      seg.style.width = (c[path] * 100 / maximum) + "%";
+      bar.append(seg);
+    }
+    b.title = c.unknown ?
+        "Measured PE data bytes unavailable" :
+        ["local", "remote", "global"].map(p => labels[p] + " " + integer(c[p]) + " B").join(" · ");
+    b.onclick = () => {
+      byId("core").value = selectedCore === String(id) ? "" : String(id);
+      filter();
+    };
+    b.append(bar);
+    grid.append(b);
+  }
+  if (!values.size) grid.append(cell("small", "No measured data traffic matches this selection."));
+}
+function filter() {
+  const selected = Object.fromEntries(
+      ["task", "core", "pe", "path", "direction", "kind"].map(id => [id, byId(id).value]));
+  filtered = flat.filter(
+      ({r, g}) => ["task", "core", "pe"].every(
+                      k => selected[k] === "" || String(r[k]) === selected[k]) &&
+          ["path", "direction"].every(k => selected[k] === "" || String(g[k]) === selected[k]) &&
+          (!selected.kind || selected.kind === kind(g)));
+  const stats = new Map();
+  for (const {g} of filtered) {
+    const key = g.path + " / " + g.direction;
+    if (!stats.has(key)) stats.set(key, {path: g.path, dir: g.direction, count: 0, bytes: 0});
+    const t = stats.get(key);
+    t.count += g.count;
+    t.bytes = t.bytes === null || g.bytes === null ? null : t.bytes + g.bytes;
+  }
+  const totals = byId("totals");
+  totals.replaceChildren();
+  for (const [, t] of Array.from(stats).sort(([a], [b]) => a.localeCompare(b)))
+    addRow(totals, [labels[t.path] || t.path, t.dir, integer(t.count), integer(t.bytes)]);
+  byId("filter-info").textContent = selected.kind && declaredKinds.has(selected.kind) && !filtered.length ?
+      "No complete observed range in this selection maps uniquely to the selected category. Mixed or partial ranges may still touch it." :
+      selected.task || selected.core || selected.pe ?
+      "Issuer filters show only attributable observations. Host transfers have no task or PE." :
+      "Totals include every observation matching these filters.";
+  const task = selected.task || sorted(taskIds)[0];
+  const commands = [
+    "run=\"$PWD\"", "task=" + task,
+    "python -m simpler_setup.tools.wse.memory_capture --task \"$task\" \"$run\"",
+    "view=\"${run}-task-${task}\""
+  ];
+  if (data.chip)
+    commands.push("python -m simpler_setup.tools.swimlane_converter \"$view/chip_swimlane_records.json\"");
+  if (data.chip && data.memory_mode === "all")
+    commands.push("python -m simpler_setup.tools.wse.memory_report \"$view\"");
+  else
+    commands.push("# Read \"$view/memory_accesses.json\" for exact access and synchronization records.");
+  byId("commands").textContent = commands.join("\n");
+  renderCores(filtered, selected.core);
+  page = 0;
+  renderPage();
+}
+for (const el of document.querySelectorAll("select")) el.addEventListener("change", filter);
+byId("reset").onclick = () => {
+  for (const el of document.querySelectorAll("select")) el.value = "";
+  filter();
+};
+byId("previous").onclick = () => {
+  page--;
+  renderPage();
+};
+byId("next").onclick = () => {
+  page++;
+  renderPage();
+};
+filter();
+</script></body></html>

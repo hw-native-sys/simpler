@@ -321,6 +321,9 @@ def pytest_addoption(parser):
             "use the long form in both pytest and standalone."
         ),
     )
+    from simpler_setup.scene_test import add_wse_trace_options  # noqa: PLC0415
+
+    add_wse_trace_options(parser.addoption)
     parser.addoption("--rounds", type=int, default=1, help="Run each case N times (default: 1)")
     parser.addoption(
         "--skip-golden", action="store_true", default=False, help="Skip golden comparison (benchmark mode)"
@@ -329,7 +332,7 @@ def pytest_addoption(parser):
         "--enable-chip-swimlane",
         nargs="?",
         const=4,
-        default=0,
+        default=None,
         type=int,
         metavar="PERF_LEVEL",
         help="Enable chip swimlane. Bare flag=level 4 (full). "
@@ -623,7 +626,7 @@ def _validate_diagnostic_flags(config) -> None:
 
     try:
         validate(
-            chip_swimlane=config.getoption("--enable-chip-swimlane", default=0),
+            chip_swimlane=config.getoption("--enable-chip-swimlane", default=0) or 0,
             swimlane_overhead=config.getoption("--enable-swimlane-overhead", default=False),
         )
     except ValueError as e:
@@ -709,6 +712,13 @@ def pytest_configure(config):
     except ValueError as error:
         raise pytest.UsageError(str(error)) from error
 
+    wse_trace = config.getoption("--enable-memory-trace") or config.getoption("--enable-sync-trace")
+    if wse_trace and config.getoption("--platform") != "wsesim":
+        raise pytest.UsageError("--enable-memory-trace and --enable-sync-trace require --platform wsesim")
+    if wse_trace or (config.getoption("--platform") == "wsesim" and config.getoption("--enable-chip-swimlane")):
+        from simpler_setup.tools.wse.pytest_capture import register  # noqa: PLC0415
+
+        register(config, _wse_item_command)
     _validate_level_filters(config)
     _validate_diagnostic_flags(config)
     _configure_sanitizer(config)
@@ -1117,11 +1127,14 @@ def _strip_value_options(args, options):
 # case of the class the parent narrowed to one.
 _RESOURCE_CHILD_VALUE_OPTIONS = (
     ("--rounds", 1),
-    ("--enable-chip-swimlane", 0),
+    ("--sanitizer", "none"),
+    ("--enable-chip-swimlane", None),
     ("--dump-args", "off"),
     ("--enable-pmu", 0),
 )
 _RESOURCE_CHILD_FLAG_OPTIONS = (
+    "--enable-memory-trace",
+    "--enable-sync-trace",
     "--skip-golden",
     "--enable-dep-gen",
     "--enable-scope-stats",
@@ -1142,7 +1155,7 @@ def _resource_child_diagnostic_argv(cfg):
     return argv
 
 
-def _resource_child_command(spec, device_ids, platform, manual_mode, cfg):
+def _resource_child_command(spec, device_ids, platform, manual_mode, cfg, *, selectors=None):
     command = [
         sys.executable,
         "-m",
@@ -1163,11 +1176,23 @@ def _resource_child_command(spec, device_ids, platform, manual_mode, cfg):
         command.extend(["--platform", platform])
     command.extend(["--manual", manual_mode])
     command.extend(_test_environments.environment_argv(cfg))
-    for selector in cfg.getoption("--case", default=None) or []:
+    owns_receipt = selectors is None
+    if selectors is None:
+        selectors = cfg.getoption("--case", default=None) or []
+    for selector in selectors:
         command.extend(["--case", str(selector)])
     command.extend(_resource_child_diagnostic_argv(cfg))
-    command.extend(_test_environments.child_receipt_argv(cfg, [spec.nodeid]))
+    if owns_receipt:
+        command.extend(_test_environments.child_receipt_argv(cfg, [spec.nodeid]))
     return command
+
+
+def _wse_item_command(item, selectors):
+    cfg = item.config
+    ids = _parse_device_range(cfg.getoption("--device"))
+    runtime = cfg.getoption("--runtime")
+    spec = _ResourceJob("standalone", item.nodeid, item.name, runtime, len(ids))
+    return _resource_child_command(spec, ids, "wsesim", cfg.getoption("--manual"), cfg, selectors=selectors)
 
 
 def _base_pytest_argv(session, *, strip_options=()):
@@ -1438,6 +1463,9 @@ def _dispatch_test_phases(session, resource_specs):  # noqa: PLR0912, PLR0915
             header = f"{res.label} nodeid={nodeid} [{tag} {res.duration_s:.1f}s, devices={res.device_ids}]"
             if res.returncode == 0:
                 print(header, flush=True)
+                if platform == "wsesim":
+                    for path in re.findall(r"WSE DFX: ([^\n]+)", res.output):
+                        print(f"WSE DFX: {path}", flush=True)
                 return
             spooled = _spool_child_output(nodeid, res.output)
             _emit_group(header, _bounded_child_output(res.output, spooled))
