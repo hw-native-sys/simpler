@@ -48,6 +48,11 @@ struct CalendarWaitPlan {
     // Total credits for each eligible fused fan-in, or zero for ordinary waits.
     std::vector<uint32_t> fused_fanin_credits;
 
+    bool has_inline_wait(size_t task) const {
+        return task_fanins[task].size() == 1 && !summarized_fanins[task] &&
+               (fused_fanin_credits.empty() || fused_fanin_credits[task] == 0);
+    }
+
     bool has_dimensions(size_t row_count, size_t task_count) const {
         return row_waits.size() == row_count && row_assignments.size() == row_count &&
                row_input_owners.size() == row_count && task_fanins.size() == task_count &&

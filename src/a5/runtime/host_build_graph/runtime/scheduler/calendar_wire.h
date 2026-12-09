@@ -119,6 +119,11 @@ enum : uint16_t {
     CALENDAR_EXEC_FANIN = 1 << 7,
     CALENDAR_EXEC_INPUT_OWNER = 1 << 8,
     CALENDAR_EXEC_INPUT_FOLLOWER = 1 << 9,
+    CALENDAR_EXEC_INLINE_WAIT = 1 << 10,  // The sole wait is stored in this row's dispatch.
+    // Next row on this worker is an unconditional call with sync-start or barrier receive.
+    // Within a range it can be prefetched. Only a nonzero entry-barrier tag requests a signal.
+    CALENDAR_EXEC_PREFETCH_SUCCESSOR = 1 << 11,
+    CALENDAR_EXEC_ZERO_MIX_DELTA = 1 << 12,
     CALENDAR_EXEC_PACED_WAIT = 1 << 13,
     CALENDAR_EXEC_BARRIER_RECEIVE = 1 << 14,  // MIX entry on receiving lanes. Handoffs omit task timing.
     CALENDAR_EXEC_COMPLETION_BARRIER = 1 << 15,
