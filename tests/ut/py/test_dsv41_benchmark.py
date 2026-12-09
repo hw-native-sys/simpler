@@ -51,6 +51,15 @@ class DSparkBenchmarkTests(unittest.TestCase):
         self.assertIn("--balanced-routing", flags)
         self.assertEqual((bench.BATCH, bench.ROWS_PER_REQUEST, bench.TARGET_ROWS), (8, 4, 32))
 
+    def test_optional_b64_reproduction_arguments(self):
+        default = bench.make_case(8)
+        large = bench.make_case(8, batch=64)
+        expected = default["arguments"].copy()
+        expected[expected.index("--active-requests") + 1] = "64"
+        self.assertEqual(large["arguments"], expected)
+        self.assertEqual(large["device_count"], default["device_count"])
+        self.assertEqual(large["case_id"], default["case_id"].replace("-b8-", "-b64-"))
+
     def test_native_validation_failure_preserves_diagnostic_samples(self):
         result = SimpleNamespace(passed=True, error=None, bench=object())
         golden = SimpleNamespace(run=lambda **kwargs: result)

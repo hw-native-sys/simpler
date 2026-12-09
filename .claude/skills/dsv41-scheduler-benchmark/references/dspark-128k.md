@@ -1,4 +1,4 @@
-# DSpark B8 S4 decode at 128K
+# DSpark S4 decode at 128K
 
 Use `models/deepseek_v4_1_flash/decode_fwd_dspark.py` for the complete target
 and drafter workload. Select the requested Lib and Simpler revisions, record
@@ -7,13 +7,14 @@ shape and runtime arm.
 
 ## Match the workload
 
-The default full-network reproduction uses these parameters.
+The full-network reproduction uses B8 by default. Choose B64 for the larger
+batch on the same eight-card topology.
 
 | Parameter | Value |
 | --------- | ----- |
 | Hardware and parallelism | A5, EP8, DP8, LM-head TP1 |
-| Requests and speculative width | B8 per card, S4, nextn=3 |
-| History and target work | initial committed prefix 131072, 32 target rows per card |
+| Requests and speculative width | B8 or B64 per card, S4, nextn=3 |
+| History and target work | initial committed prefix 131072, 32 rows per card for B8 or 256 for B64 |
 | Logical experts | 48 target and 16 drafter, 6/2 per card |
 | Routing | balanced routing, audit actual expert distribution |
 | Weights | synthetic fixture, one target and one draft bank, packed routed MXFP4 |
@@ -22,9 +23,10 @@ The default full-network reproduction uses these parameters.
 The corresponding CLI arguments are explicit.
 
 ```bash
+BATCH=8 # Set to 64 for the optional eight-card B64 case.
 FLAGS=(
   -p a5 --ep 8 --dp 8 --lm-head-tp 1
-  --active-requests 8 --start-pos 131072
+  --active-requests "$BATCH" --start-pos 131072
   --experts-per-rank 6 --draft-experts-per-rank 2 --balanced-routing
   --weight-bank-size 1 --draft-weight-bank-size 1 --packed-routed-weights
   --engram-storage device --engram-parallel-size 4 --engram-table-rows 16000000
@@ -32,7 +34,7 @@ FLAGS=(
 ```
 
 Check the selected entry's `--help` and import-time shape parser. In an
-isolated Lib fixture, set `DECODE_BATCH=8` and verify `DECODE_SEQ=4` before
+isolated Lib fixture, set `DECODE_BATCH` to the selected batch and verify `DECODE_SEQ=4` before
 importing the model. Prefer a supported CLI shape override if the selected
 version provides one. Preserve that fixture diff in the report.
 
@@ -56,14 +58,14 @@ versions, and local changes. Verify HBG loads `host_build_graph` with the
 calendar scheduler.
 
 The [helper](../scripts/dspark_benchmark.py) uses the native entrypoint's
-long-context fixture and checks the B8/S4 capacity before preparation.
+long-context fixture and checks the selected S4 capacity before preparation.
 
 ```bash
 SCRIPT="$SIMPLER_ROOT/.claude/skills/dsv41-scheduler-benchmark/scripts/dspark_benchmark.py"
 PYTHON="$(command -v python)"
-OUT=/path/to/new/dspark-ep8-b8-s4-128k
-"$PYTHON" "$SCRIPT" inspect --lib "$LIB" --output "$OUT" --ep 8
-"$PYTHON" "$SCRIPT" prepare --lib "$LIB" --output "$OUT" --ep 8
+OUT="/path/to/new/dspark-ep8-b${BATCH}-s4-128k"
+"$PYTHON" "$SCRIPT" inspect --lib "$LIB" --output "$OUT" --ep 8 --batch "$BATCH"
+"$PYTHON" "$SCRIPT" prepare --lib "$LIB" --output "$OUT" --ep 8 --batch "$BATCH"
 ```
 
 Preparation compiles graph and native binaries, checks cache reuse, and
@@ -73,7 +75,10 @@ buffers before allocating devices when the selected version supports CPU
 staging. Long-context mmap loading can still incur a large
 `share_memory_()` copy inside runtime. Inspect that cost and use the Lib
 prepared-input API or an owned shared-memory keeper when needed. Keep the
-keeper alive until the device job is terminal.
+keeper alive until the device job is terminal. Check host memory and
+`/dev/shm` capacity before staging B64. Audit all eight ranks for 256 target
+rows and the 131072 initial prefix. The prepared bundle records the chosen
+batch, which the replay uses for its CLI arguments.
 
 After checking all of the user's running and pending reservations against
 the authorized card budget, submit one case invocation.

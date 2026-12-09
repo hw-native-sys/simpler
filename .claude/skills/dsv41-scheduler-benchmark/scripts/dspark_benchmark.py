@@ -9,7 +9,7 @@
 # -----------------------------------------------------------------------------------------------------------
 # ruff: noqa: PLC0415
 # Resolve Lib before importing its harness. Keep report-only commands independent of Torch.
-"""Benchmark the A5 DSpark B8 S4 128K Lib case and export its HBG calendar swimlanes."""
+"""Benchmark A5 DSpark S4 128K Lib cases and export their HBG calendar swimlanes."""
 
 import argparse
 import ast
@@ -46,9 +46,9 @@ def daily_runner(lib):
     return module
 
 
-def make_case(ep):
+def make_case(ep, batch=BATCH):
     return {
-        "case_id": f"dsv4.1-flash-decode-fwd-dspark-ep{ep}-tp1-b8-s4-128k",
+        "case_id": f"dsv4.1-flash-decode-fwd-dspark-ep{ep}-tp1-b{batch}-s4-128k",
         "entrypoint": str(ENTRY),
         "platform": "a5",
         "device_count": ep,
@@ -60,7 +60,7 @@ def make_case(ep):
             "--lm-head-tp",
             "1",
             "--active-requests",
-            str(BATCH),
+            str(batch),
             "--start-pos",
             str(START_POSITION),
             "--experts-per-rank",
@@ -83,30 +83,31 @@ def make_case(ep):
     }
 
 
-def apply_fixture(fn, specs, ep):
+def apply_fixture(specs, ep, batch):
     import torch
     from golden import TensorSpec
 
-    model = fn._func.__globals__
-    actual = (model["DECODE_BATCH"], model["ROWS"], model["EP_SIZE"], model["TARGET_ROWS"])
-    expected = (BATCH, ROWS_PER_REQUEST, ep, TARGET_ROWS)
+    config = importlib.import_module("config")
+    state = importlib.import_module("decode_metadata")
+    actual = (config.DECODE_BATCH, config.DECODE_SEQ, config.EP_SIZE)
+    target_rows = batch * ROWS_PER_REQUEST
+    expected = (batch, ROWS_PER_REQUEST, ep)
     if actual != expected:
         raise ValueError(
-            f"Expected B8 S4 capacity, EP{ep}, and 32 target rows, got {actual}. "
-            "Set DECODE_BATCH=8 in an isolated Lib config before importing the model."
+            f"Expected B{batch} S4 capacity and EP{ep}, got (batch, width, EP) {actual}. "
+            f"Set DECODE_BATCH={batch} in an isolated Lib config before importing the model."
         )
     named = {spec.name: spec for spec in specs if isinstance(spec, TensorSpec)}
-    state = model["state_ops"]
     metadata = named["state_meta"].init_value
     if not torch.all(metadata[..., state.STATE_COMMITTED] == START_POSITION):
         raise ValueError("The native fixture must start every request at 131072")
-    if not torch.all(named["attention_num_tokens"].create_tensor() == TARGET_ROWS):
-        raise ValueError("Expected 32 target verification rows per card")
+    if not torch.all(named["attention_num_tokens"].create_tensor() == target_rows):
+        raise ValueError(f"Expected {target_rows} target verification rows per card")
     metadata[..., state.STATE_DRAFT_COUNT] = ROWS_PER_REQUEST - 1
     return {
-        "batch_per_card": BATCH,
+        "batch_per_card": batch,
         "start_position": START_POSITION,
-        "target_rows_per_card": TARGET_ROWS,
+        "target_rows_per_card": target_rows,
         "lm_head_tp": 1,
         "logical_experts_per_card": {"target": 6, "drafter": 2},
         "expert_mapping": "no-redundancy approximation",
@@ -168,7 +169,7 @@ def prepare(args, daily, case):
         nonlocal prepared
         if prepared is not None:
             raise ValueError("DSpark must call golden.run once")
-        fixture = apply_fixture(kwargs["fn"], kwargs["specs"], args.ep)
+        fixture = apply_fixture(kwargs["specs"], args.ep, args.batch)
         prepared = {
             "case": case,
             "fixture": fixture,
@@ -536,10 +537,15 @@ def main():
     parser.add_argument("--lib", type=Path)
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--ep", type=int, choices=(2, 8))
+    parser.add_argument(
+        "--batch", type=int, choices=(8, 64), help="Requests per card for inspect or prepare (default: 8)"
+    )
     parser.add_argument("--runtime", choices=tuple(ARTIFACT_RUNTIME), default="host_build_graph")
     parser.add_argument("--trace-level", type=int, choices=(1, 2, 3, 4), default=1)
     parser.add_argument("--trace-root", type=Path, help="Existing capture tree to scan with export-trace")
     args = parser.parse_args()
+    if args.batch is not None and args.stage not in ("inspect", "prepare"):
+        parser.error("--batch applies to inspect and prepare. Replay uses the batch in the prepared bundle.")
     args.output = args.output.resolve()
     if args.stage == "export-trace":
         if args.trace_root is not None:
@@ -555,7 +561,8 @@ def main():
     if args.stage in ("prepare", "inspect"):
         if args.ep is None:
             parser.error("--ep is required for preparation")
-        prepare(args, daily, make_case(args.ep))
+        args.batch = BATCH if args.batch is None else args.batch
+        prepare(args, daily, make_case(args.ep, args.batch))
         return
     meta = daily.read_json(args.output / "prepared.json")
     if args.lib_commit != meta["lib_commit"]:

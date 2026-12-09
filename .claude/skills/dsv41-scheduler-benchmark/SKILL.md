@@ -1,6 +1,6 @@
 ---
 name: dsv41-scheduler-benchmark
-description: Benchmark DeepSeek V4.1 Flash decode on Ascend A5 and export HBG calendar swimlanes to Perfetto. Use for pypto-lib main, daily CI or dev cases, DSpark B8 S4 128K EP8 TP1, runtime A/B and stacked-PR comparisons.
+description: Benchmark DeepSeek V4.1 Flash decode on Ascend A5 and export HBG calendar swimlanes to Perfetto. Use for pypto-lib main, daily CI or dev cases, DSpark B8 or B64 S4 128K EP8 TP1, runtime A/B and stacked-PR comparisons.
 ---
 
 # DeepSeek V4.1 scheduler benchmarks on A5
@@ -8,7 +8,7 @@ description: Benchmark DeepSeek V4.1 Flash decode on Ascend A5 and export HBG ca
 ## Choose the workload
 
 - For A5 Lib decode operator performance, default to the [B8 daily cases](references/pypto-lib.md) from the selected Lib checkout: B8 S4 at 128K for attention and the matching 32-token-per-card MegaMoE EP2 case. Use another shape when requested.
-- Use [DSpark B8 S4 full decode at 128K](references/dspark-128k.md) for EP8/DP8/LM-head TP1 target-plus-drafter benchmarks and separate capture and Perfetto export commands.
+- Use [DSpark S4 full decode at 128K](references/dspark-128k.md) for EP8/DP8/LM-head TP1 target-plus-drafter benchmarks. B8 is the default. Select B64 when requested.
 - Include the separate DSpark fixture when full-network results are requested. Report its active requests and target rows per card alongside its topology, timed region, and rank aggregation.
 - For [operator HBG calendar swimlanes](references/calendar-swimlane.md), capture the matching dependency graph and check that the timing records cover the executable tasks.
 
