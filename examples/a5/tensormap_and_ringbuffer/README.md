@@ -28,8 +28,8 @@ For the `Worker` API underneath the framework, see
 
 ## Asynchronous completion and cross-card transfer
 
-Each registers an async event and lets the consumer wait on deferred completion
-rather than on task end. All need two dies.
+These two-die examples register asynchronous transfers with TMR so dependent
+tasks and host-side checks can observe the completed data.
 
 These mechanism-focused examples use the scene-test lifecycle. For a complete
 direct `Worker` communication-domain walkthrough from construction through
@@ -39,6 +39,7 @@ direct `Worker` communication-domain walkthrough from construction through
 | ------- | --------- |
 | [`sdma_async_completion_demo/`](sdma_async_completion_demo/) | `send_request_entry(async_ctx, SdmaTget(...))` submits an asynchronous SDMA GET from a peer's window slot and registers completion internally. Enabled by default on a5 onboard; A5 PUT uses a synchronous fallback (see the demo's GET/PUT comparison). |
 | [`urma_deferred_completion_demo/`](urma_deferred_completion_demo/) | The same protocol over **URMA** — `kernel_consumer.cpp` is byte-identical to the SDMA demo's, so the transport is the only variable. The two overlays are **mutually exclusive in one build**, so comparing them means rebuilding. |
+| [`rdma_deferred_completion_demo/`](rdma_deferred_completion_demo/) | One AIV per rank posts a 256-byte RDMA PUT and GET. After both ranks finish, the host checks each destination against the corresponding peer source. |
 
 The cross-architecture notification-counter and deferred-notify watchdogs live
 under [`tests/st/worker/comm_domain/`](../../../tests/st/worker/comm_domain/).

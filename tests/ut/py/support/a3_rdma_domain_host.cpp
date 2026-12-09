@@ -93,7 +93,9 @@ void test_exchange() {
     assert(!domain_host_all_gather(&left, &sent[0], 4, received[0]));
 }
 
-void test_failed_allocation_notifies_peer(int failing_call) {
+void test_failed_allocation_notifies_peer(
+    int failing_call, rdma_fixture::WorkspaceMutation mutate_workspace = nullptr
+) {
     TestDomain domain;
     std::array<pid_t, 2> children{};
     for (int rank = 0; rank < 2; ++rank) {
@@ -105,6 +107,7 @@ void test_failed_allocation_notifies_peer(int failing_call) {
         if (rank == 0) {
             fail_device_alloc_call = failing_call;
             fail_device_memset = failing_call == 0;
+            rdma_fixture::mutate_workspace = mutate_workspace;
         }
         const uint32_t ranks[]{0, 1};
         CommWorkspaceConfig config{1, 0, COMM_CCU_MODE_SCHED, 1, 0, {}};
@@ -168,6 +171,13 @@ void test_workspace_metadata(bool mismatch, const std::string &release_fault = {
             const auto &context = *reinterpret_cast<const CommContext *>(domain.context);
             assert(context.windowsIn[rank] == domain.window && context.windowsOut[rank] == domain.window);
             assert(context.windowsIn[1 - rank] == 0 && context.windowsOut[1 - rank] == 0);
+            size_t view_count = 0;
+            assert(comm_query_domain_allocation(domain.handle.get(), 1, nullptr, 0, &view_count) == 0);
+            assert(view_count == 2);
+            CommAllocationSpan views[2]{};
+            assert(comm_query_domain_allocation(domain.handle.get(), 1, views, 2, &view_count) == 0);
+            assert(views[0].addr == domain.context && views[0].bytes == sizeof(CommContext));
+            assert(views[1].addr == domain.window && views[1].bytes == domain.size);
             const auto &workspace = comm_workspace<CommWorkspaceKind::RDMA>(context);
             auto &header = *reinterpret_cast<pto::comm::rdma::RdmaInfo *>(workspace.addr);
             const auto *memory = reinterpret_cast<const pto::comm::rdma::RdmaMemInfo *>(header.memPtr);
@@ -243,6 +253,30 @@ int main(int argc, char **argv) {
     }
     if (scenario.rfind("alloc_fail_", 0) == 0) {
         test_failed_allocation_notifies_peer(std::stoi(scenario.substr(11)));
+        return 0;
+    }
+    if (scenario == "invalid_registration") {
+        test_failed_allocation_notifies_peer(-1, [](auto &, auto *memory) {
+            memory[0].addr += 64;
+        });
+        test_failed_allocation_notifies_peer(-1, [](auto &, auto *memory) {
+            memory[1].addr += 64;
+        });
+        test_failed_allocation_notifies_peer(-1, [](auto &, auto *memory) {
+            memory[0].size -= 64;
+        });
+        test_failed_allocation_notifies_peer(-1, [](auto &, auto *memory) {
+            memory[1].size += 64;
+        });
+        test_failed_allocation_notifies_peer(-1, [](auto &info, auto *) {
+            info.memPtr += 64;
+        });
+        test_failed_allocation_notifies_peer(-1, [](auto &info, auto *) {
+            --info.rankCount;
+        });
+        test_failed_allocation_notifies_peer(-1, [](auto &, auto *memory) {
+            fail_device_read = memory;
+        });
         return 0;
     }
     if (scenario == "exchange") {

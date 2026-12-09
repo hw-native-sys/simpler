@@ -41,6 +41,13 @@ struct ScriptHolder {
     __gm__ uint8_t *record_addr{nullptr};
     uint64_t record_expected{0};
     uint32_t record_kind{4};
+    uint64_t local_addr{0};
+    uint64_t remote_addr{0};
+    uint64_t bytes{0};
+    uint32_t opcode{0};
+    uint32_t local_rank{0};
+    uint32_t qp{0};
+    uint32_t sync_id{0};
 
     void reset() { *this = ScriptHolder{}; }
 };
@@ -48,6 +55,13 @@ struct ScriptHolder {
 ScriptHolder g_script;
 
 }  // namespace
+
+namespace pto {
+template <typename Tensor>
+void TASSIGN(Tensor &view, typename Tensor::DType *addr) {
+    view.ptr = addr;
+}
+}  // namespace pto
 
 namespace pto::comm {
 
@@ -96,6 +110,9 @@ bool BuildAsyncSession(
     session.my_rank = my_pe;
     session.qp = qp_index;
     session.sync_id = sync_id;
+    g_script.local_rank = my_pe;
+    g_script.qp = qp_index;
+    g_script.sync_id = sync_id;
     g_script.device.push_back("session");
     return true;
 }
@@ -116,13 +133,17 @@ struct RdmaExecContext {
     uint32_t syncId{0};
 };
 
-inline uint64_t ReadSystemCycle() { return 0; }
+}  // namespace rdma
+}  // namespace pto::comm
 
-inline uint64_t EncodeHandle(const RdmaExecContext &ctx, uint32_t queue_head) {
-    auto *info = reinterpret_cast<__gm__ const RdmaInfo *>(ctx.contextGm);
-    const uint32_t queue = ctx.destRankId * info->qpNum + ctx.qpIdx;
-    return (uint64_t{queue} << 32) | queue_head;
-}
+#define PTO_COMM_ASYNC_RDMA_TYPES_HPP
+#ifndef AICORE
+#define AICORE
+#endif
+#include <pto/comm/async/rdma/rdma_device_common.hpp>
+
+namespace pto::comm {
+namespace rdma {
 
 inline RdmaExecContext MakeExecContext(const AsyncSession &session, uint32_t peer) {
     RdmaExecContext ctx;
@@ -161,8 +182,12 @@ inline bool Lock(Queue *, uint32_t, RdmaTmpBuffer, uint32_t, bool, uint64_t) {
 
 inline void Unlock(Queue *, uint32_t, uint32_t, RdmaTmpBuffer, uint32_t) { g_script.device.push_back("unlock"); }
 
-inline void StageWqe(const RdmaExecContext &, Queue *, uint32_t, const Transfer &, uint32_t, uint32_t) {
+inline void StageWqe(const RdmaExecContext &, Queue *, uint32_t, const Transfer &transfer, uint32_t, uint32_t) {
     g_script.device.push_back("stage");
+    g_script.local_addr = transfer.local;
+    g_script.remote_addr = transfer.remote;
+    g_script.bytes = transfer.bytes;
+    g_script.opcode = transfer.opcode;
 }
 
 template <typename T>
@@ -172,11 +197,6 @@ inline void Store(uint64_t, T, RdmaTmpBuffer, uint32_t) {
 
 inline Queue *GetQueue(const RdmaInfo *info, uint32_t peer, uint32_t qp) {
     return reinterpret_cast<Queue *>(info->sqPtr) + uint64_t(peer) * info->qpNum + qp;
-}
-
-inline uint64_t PeerMrBaseAddr(__gm__ uint8_t *workspace, uint32_t peer) {
-    auto *info = reinterpret_cast<RdmaInfo *>(workspace);
-    return peer < info->rankCount ? reinterpret_cast<RdmaMemInfo *>(info->memPtr)[peer].addr : 0;
 }
 
 }  // namespace in_die
@@ -249,10 +269,24 @@ struct ProtocolWriter {
 
 struct Scratch {};
 
+struct WordTensor {
+    using DType = uint32_t;
+    using RawDType = uint32_t;
+    static constexpr int layout = 0;
+    uint32_t *ptr;
+    int64_t elements;
+    int64_t inner_stride{1};
+
+    uint32_t *data() { return ptr; }
+    int64_t GetShape(int dim) { return dim == 4 ? elements : 1; }
+    int64_t GetStride(int dim) { return dim == 4 ? inner_stride : elements; }
+};
+
+template <uint32_t QpCount = 1>
 struct World {
     struct Storage {
         pto::comm::rdma::RdmaInfo info{};
-        pto::comm::rdma::in_die::Queue queues[2]{};
+        pto::comm::rdma::in_die::Queue queues[2 * QpCount]{};
         pto::comm::rdma::RdmaMemInfo memory[3]{};
     } storage{};
     alignas(128) uint32_t head{1};
@@ -269,15 +303,13 @@ struct World {
 
     World() {
         static_assert(offsetof(Storage, queues) == sizeof(pto::comm::rdma::RdmaInfo));
-        static_assert(
-            offsetof(Storage, memory) == sizeof(pto::comm::rdma::RdmaInfo) + 2 * sizeof(pto::comm::rdma::in_die::Queue)
-        );
+        static_assert(offsetof(Storage, memory) == sizeof(storage.info) + sizeof(storage.queues));
         auto &info = storage.info;
         info.magic = pto::comm::rdma::kRdmaWorkspaceMagic;
         info.version = pto::comm::rdma::kRdmaWorkspaceVersion;
         info.backend = pto::comm::RdmaBackend::IN_DIE;
         info.rankCount = 2;
-        info.qpNum = 1;
+        info.qpNum = QpCount;
         info.sqPtr = reinterpret_cast<uint64_t>(&storage.queues);
         info.scqPtr = info.sqPtr;
         info.memPtr = reinterpret_cast<uint64_t>(&storage.memory);
@@ -324,16 +356,100 @@ int doorbell_stores() {
     return count;
 }
 
-void expect_success_record(World &world) {
+template <uint32_t QpCount>
+void expect_success_record(World<QpCount> &world, uint32_t queue_index = 1) {
     const uint32_t index = 1;
-    const auto &cq = world.storage.queues[1].cq;
+    const auto &cq = world.storage.queues[queue_index].cq;
     g_script.record_addr = reinterpret_cast<uint8_t *>(cq.buffer + uint64_t(index & (cq.depth - 1)) * cq.stride);
     g_script.record_expected = (index & cq.depth) == 0 ? 1U : 0U;
     g_script.record_kind = static_cast<uint32_t>(pto::comm::CompletionKind::RDMA_IN_DIE_CQE);
     g_script.record_count = 1;
 }
 
+void expect_builtin_rejection(World<> &world) {
+    g_script.reset();
+    expect_success_record(world);
+    ProtocolWriter writer;
+    const auto result = world.submit(writer);
+    EXPECT_EQ(result.state, SubmitState::REJECTED);
+    EXPECT_EQ(result.error_code, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
+    EXPECT_EQ(result.submitted_count, 0u);
+    EXPECT_TRUE(g_script.device.empty());
+}
+
 }  // namespace
+
+TEST(InDieSubmit, TensorRequestsUseExplicitWorkspaceAndLocalRankOnQueueZero) {
+    namespace isa = pto::comm::rdma::in_die;
+    World world;
+    Scratch scratch;
+    auto *workspace = reinterpret_cast<uint8_t *>(&world.storage);
+    for (uint32_t local_rank : {0u, 1u}) {
+        const uint32_t peer = 1 - local_rank;
+        const uint64_t local_base = world.storage.memory[local_rank].addr;
+        const uint64_t peer_base = world.storage.memory[peer].addr;
+        WordTensor source{reinterpret_cast<uint32_t *>(local_base + 64), 16};
+        WordTensor target{reinterpret_cast<uint32_t *>(local_base + 192), 32};
+        const auto peer_src = RdmaPeerTensor(source, workspace, peer, local_rank);
+        const auto peer_dst = RdmaPeerTensor(target, workspace, peer, local_rank);
+        for (bool put : {true, false}) {
+            g_script.reset();
+            expect_success_record(world, peer);
+            ProtocolWriter writer;
+            auto request = put ? RdmaTput(peer_dst, source, scratch, workspace, peer, local_rank) :
+                                 RdmaTget(target, peer_src, scratch, workspace, peer, local_rank, 3);
+            ASSERT_EQ(simpler::comm::async::submit_request(writer, request).state, SubmitState::ACCEPTED);
+            EXPECT_EQ(g_script.local_addr, local_base + (put ? 64 : 192));
+            EXPECT_EQ(g_script.remote_addr, peer_base + (put ? 192 : 64));
+            EXPECT_EQ(g_script.opcode, put ? isa::kWrite : isa::kRead);
+            EXPECT_EQ(g_script.bytes, 64u);
+            EXPECT_EQ(g_script.local_rank, local_rank);
+            EXPECT_EQ(g_script.qp, 0u);
+            EXPECT_EQ(g_script.sync_id, put ? 0u : 3u);
+        }
+    }
+}
+
+TEST(InDieSubmit, InvalidTensorViewsAreRejectedBeforePosting) {
+    World world;
+    Scratch scratch;
+    auto *workspace = reinterpret_cast<uint8_t *>(&world.storage);
+    WordTensor local{reinterpret_cast<uint32_t *>(world.local_window), 32};
+    WordTensor peer{reinterpret_cast<uint32_t *>(world.remote_window), 32};
+    auto reject_put = [&](WordTensor dst, WordTensor src) {
+        g_script.reset();
+        ProtocolWriter writer;
+        const auto request = RdmaTput(dst, src, scratch, workspace, 1, 0);
+        const auto result = simpler::comm::async::submit_request(writer, request);
+        EXPECT_EQ(result.state, SubmitState::REJECTED);
+        EXPECT_EQ(writer.error, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
+        EXPECT_TRUE(g_script.device.empty());
+        EXPECT_EQ(writer.commits, 0u);
+    };
+    reject_put({peer.ptr, 16}, local);
+    reject_put(peer, {local.ptr, 16, 2});
+    reject_put(peer, {local.ptr + 1, 16});
+    reject_put(local, peer);
+    reject_put({reinterpret_cast<uint32_t *>(world.remote_window + 4032), 32}, local);
+    reject_put(peer, {local.ptr, 0});
+    reject_put({peer.ptr, INT64_MAX}, {local.ptr, INT64_MAX});
+    auto invalid_peer = RdmaPeerTensor(local, workspace, 2, 0);
+    EXPECT_EQ(invalid_peer.data(), nullptr);
+    reject_put(invalid_peer, local);
+
+    for (const auto &invalid : {
+             RdmaTput(peer, local, scratch, nullptr, 1, 0),
+             RdmaTput(peer, local, scratch, workspace, 0, 0),
+             RdmaTput(peer, local, scratch, workspace, 1, 2),
+             RdmaTput(peer, local, scratch, workspace, 2, 0),
+             RdmaTput(peer, local, scratch, workspace, 1, 0, 8),
+         }) {
+        g_script.reset();
+        ProtocolWriter writer;
+        EXPECT_EQ(simpler::comm::async::submit_request(writer, invalid).state, SubmitState::REJECTED);
+        EXPECT_TRUE(g_script.device.empty());
+    }
+}
 
 TEST(InDieSubmit, ValidationFailurePublishesInvalidAndDoesNotReserve) {
     g_script.reset();
@@ -349,6 +465,63 @@ TEST(InDieSubmit, ValidationFailurePublishesInvalidAndDoesNotReserve) {
     EXPECT_TRUE(writer.tokens.empty());
     EXPECT_EQ(writer.steps, (std::vector<std::string>{"fail", "publish"}));
     EXPECT_TRUE(g_script.device.empty());
+}
+
+TEST(InDieSubmit, StandaloneRejectsTruncatedWorkspaceBeforePosting) {
+    World world;
+    const auto table_end = offsetof(decltype(world.storage), memory) + sizeof(world.storage.memory);
+    for (auto bytes : {sizeof(world.storage.info), table_end - 1}) {
+        SCOPED_TRACE(bytes);
+        comm_workspace<CommWorkspaceKind::RDMA>(world.context).size = bytes;
+        expect_builtin_rejection(world);
+    }
+}
+
+TEST(InDieSubmit, StandaloneRejectsMisplacedWorkspaceTablesBeforePosting) {
+    World world;
+    auto displaced = world.storage;
+    auto &info = world.storage.info;
+    info.sqPtr = reinterpret_cast<uint64_t>(displaced.queues);
+    expect_builtin_rejection(world);
+    info = displaced.info;
+    info.scqPtr = reinterpret_cast<uint64_t>(displaced.queues);
+    expect_builtin_rejection(world);
+    info = displaced.info;
+    info.memPtr = reinterpret_cast<uint64_t>(displaced.memory);
+    expect_builtin_rejection(world);
+}
+
+TEST(InDieSubmit, StandaloneRejectsMismatchedDomainRankCountBeforePosting) {
+    World world;
+    world.context.rankNum = 3;
+    expect_builtin_rejection(world);
+}
+
+TEST(InDieSubmit, StandaloneRejectsWrappingDomainWindowsBeforePosting) {
+    for (uint32_t rank : {0u, 1u}) {
+        SCOPED_TRACE(rank);
+        World world;
+        world.storage.memory[rank].addr = UINT64_MAX - 127;
+        world.context.windowsIn[rank] = world.storage.memory[rank].addr;
+        expect_builtin_rejection(world);
+    }
+}
+
+TEST(InDieSubmit, StandalonePostsWindowOffsetsOnExplicitNonzeroQueue) {
+    g_script.reset();
+    World<2> world;
+    world.args.qp_index = 1;
+    world.args.local_offset = 64;
+    world.args.remote_offset = 128;
+    world.storage.queues[2].error = 3;
+    expect_success_record(world, 3);
+    ProtocolWriter writer;
+    ASSERT_EQ(world.submit(writer).state, SubmitState::ACCEPTED);
+    EXPECT_EQ(g_script.local_addr, reinterpret_cast<uint64_t>(world.local_window) + 64);
+    EXPECT_EQ(g_script.remote_addr, reinterpret_cast<uint64_t>(world.remote_window) + 128);
+    EXPECT_EQ(g_script.qp, 1u);
+    ASSERT_EQ(writer.tokens.size(), 1u);
+    EXPECT_EQ(writer.tokens[0].addr, (uint64_t{3} << 32) | 2);
 }
 
 TEST(InDieSubmit, ZeroCommContextRejectsWithoutRingingTheDoorbell) {

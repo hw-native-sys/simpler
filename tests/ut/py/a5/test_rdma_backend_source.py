@@ -24,20 +24,12 @@ RDMA_DEFERRED_DEMO = (
     REPO_ROOT
     / "examples/a5/tensormap_and_ringbuffer/rdma_deferred_completion_demo/test_rdma_deferred_completion_demo.py"
 )
-RDMA_DEFERRED_ORCH = (
-    REPO_ROOT
-    / "examples/a5/tensormap_and_ringbuffer/rdma_deferred_completion_demo/kernels/orchestration"
-    / "rdma_deferred_completion_orch.cpp"
-)
+RDMA_DEFERRED_AIV = RDMA_DEFERRED_DEMO.parent / "kernels" / "aiv"
 
 
 def test_rdma_kernel_backend_exposes_deferred_adapter_contract() -> None:
     backend = RDMA_BACKEND_KERNEL.read_text(encoding="utf-8")
 
-    assert "enum class RdmaOp" in backend
-    assert "struct RdmaRequestDescriptor" in backend
-    assert "RdmaTget" in backend
-    assert "RdmaTput" in backend
     assert "DmaEngine::RDMA" in backend
     assert "TGET_ASYNC<pto::comm::DmaEngine::RDMA>" in backend
     assert "TPUT_ASYNC<pto::comm::DmaEngine::RDMA>" in backend
@@ -135,30 +127,11 @@ def test_rdma_domain_bootstrap_resolves_env_arrays_by_domain_rank() -> None:
 
 def test_rdma_kernel_uses_peer_independent_session_and_explicit_peer_ops() -> None:
     backend = RDMA_BACKEND_KERNEL.read_text(encoding="utf-8")
-    common = (
-        REPO_ROOT
-        / "examples/a5/tensormap_and_ringbuffer/rdma_deferred_completion_demo/kernels/aiv"
-        / "rdma_deferred_completion_common.h"
-    ).read_text(encoding="utf-8")
-    consumer = (
-        REPO_ROOT
-        / "examples/a5/tensormap_and_ringbuffer/rdma_deferred_completion_demo/kernels/aiv"
-        / "kernel_rdma_deferred_completion_consumer.cpp"
-    ).read_text(encoding="utf-8")
 
-    assert "pto::comm::rdma::kRdmaScratchBytes" in common
-    assert "using RdmaScratchTile = pto::Tile<pto::TileType::Vec, uint8_t, 1, kRdmaScratchBytes>" in common
-    assert (
-        "using RdmaScratchTile = pto::Tile<pto::TileType::Vec, uint8_t, 1, pto::comm::sdma::UB_ALIGN_SIZE>"
-        not in common
-    )
     assert "desc.scratch, desc.workspace, desc.local_rank, session, desc.sync_id" in backend
     assert "desc.scratch, desc.workspace, desc.peer_rank, desc.local_rank, session" not in backend
     assert "TGET_ASYNC<pto::comm::DmaEngine::RDMA>(desc.dst, desc.src, session, desc.peer_rank)" in backend
     assert "TPUT_ASYNC<pto::comm::DmaEngine::RDMA>(desc.dst, desc.src, session, desc.peer_rank)" in backend
-    assert "comm_workspace<CommWorkspaceKind::RDMA>(*comm_ctx).addr), comm_ctx->rankId," in " ".join(consumer.split())
-    assert "readback_session, 2" in consumer
-    assert "TGET_ASYNC<pto::comm::DmaEngine::RDMA>(local_scratch, remote_tput, readback_session, peer)" in consumer
 
 
 def test_a5_scheduler_orders_deferred_completion_slab_reads_after_cond() -> None:
@@ -171,13 +144,11 @@ def test_a5_scheduler_orders_deferred_completion_slab_reads_after_cond() -> None
     assert "deferred_slab->count = 0" in source
 
 
-def test_rdma_deferred_demo_serializes_hns1825_sq_posts() -> None:
-    py_source = RDMA_DEFERRED_DEMO.read_text(encoding="utf-8")
-    orch_source = RDMA_DEFERRED_ORCH.read_text(encoding="utf-8")
+def test_rdma_deferred_demo_submits_get_and_put_through_the_public_kernel_api() -> None:
+    transfer = (RDMA_DEFERRED_AIV / "rdma_transfer.cpp").read_text(encoding="utf-8")
 
-    assert py_source.count("[ArgDirection.IN, ArgDirection.OUT, ArgDirection.OUT") == 1
-    assert py_source.count("[ArgDirection.IN, ArgDirection.IN, ArgDirection.OUT") == 1
-    assert "serialize producer posts through marker dependencies" in orch_source
-    assert "tget1_args.add_input(tget0_marker)" in orch_source
-    assert "tput0_args.add_input(tget1_marker)" in orch_source
-    assert "tput1_args.add_input(tput0_marker)" in orch_source
+    assert "pto::comm::rdma::kRdmaScratchBytes" in transfer
+    assert "RdmaTget(" in transfer and "RdmaTput(" in transfer
+    assert "send_request_entry(" in transfer
+    assert "submit_rdma_request" not in transfer
+    assert "TGET_ASYNC" not in transfer and "TPUT_ASYNC" not in transfer

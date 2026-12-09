@@ -26,6 +26,7 @@
 #include "intrinsic.h"
 #include "completion_token.h"
 #include "comm/async/backends/rdma/submit.h"
+#include "platform_comm/async/backends/rdma/request.h"
 #include "runtime_status.h"
 
 #ifndef __aicore__
@@ -34,41 +35,6 @@
 #ifndef __gm__
 #define __gm__
 #endif
-
-enum class RdmaOp : uint8_t {
-    TGET = 0,
-    TPUT = 1,
-};
-
-template <typename DstTensor, typename SrcTensor, typename ScratchTileT>
-struct RdmaRequestDescriptor {
-    RdmaOp op;
-    DstTensor dst;
-    SrcTensor src;
-    ScratchTileT scratch;
-    __gm__ uint8_t *workspace;
-    uint32_t peer_rank;
-    uint32_t local_rank;
-    uint32_t sync_id;
-};
-
-template <typename DstTensor, typename SrcTensor, typename ScratchTileT>
-inline __aicore__ RdmaRequestDescriptor<DstTensor, SrcTensor, ScratchTileT> RdmaTget(
-    const DstTensor &dst, const SrcTensor &src, const ScratchTileT &scratch, __gm__ uint8_t *workspace,
-    uint32_t peer_rank, uint32_t local_rank, uint32_t sync_id = 0
-) {
-    return RdmaRequestDescriptor<DstTensor, SrcTensor, ScratchTileT>{RdmaOp::TGET, dst,       src,        scratch,
-                                                                     workspace,    peer_rank, local_rank, sync_id};
-}
-
-template <typename DstTensor, typename SrcTensor, typename ScratchTileT>
-inline __aicore__ RdmaRequestDescriptor<DstTensor, SrcTensor, ScratchTileT> RdmaTput(
-    const DstTensor &dst, const SrcTensor &src, const ScratchTileT &scratch, __gm__ uint8_t *workspace,
-    uint32_t peer_rank, uint32_t local_rank, uint32_t sync_id = 0
-) {
-    return RdmaRequestDescriptor<DstTensor, SrcTensor, ScratchTileT>{RdmaOp::TPUT, dst,       src,        scratch,
-                                                                     workspace,    peer_rank, local_rank, sync_id};
-}
 
 namespace pto2::detail {
 
@@ -260,15 +226,7 @@ send_request_entry(AsyncCtx &ctx, RdmaRequestDescriptor<DstTensor, SrcTensor, Sc
 #if defined(PTO_RDMA_SUPPORTED) && !defined(__CPU_SIM)
     if (ctx.task_token.is_valid() && ctx.completion_count != nullptr && ctx.completion_entries != nullptr) {
         pto2::detail::RdmaDeferredWriter writer{ctx};
-        const auto request =
-            desc.op == RdmaOp::TPUT ?
-                simpler::comm::async::rdma::tput(
-                    desc.dst, desc.src, desc.scratch, desc.workspace, desc.peer_rank, desc.local_rank, desc.sync_id
-                ) :
-                simpler::comm::async::rdma::tget(
-                    desc.dst, desc.src, desc.scratch, desc.workspace, desc.peer_rank, desc.local_rank, desc.sync_id
-                );
-        const auto result = simpler::comm::async::submit_request(writer, request);
+        const auto result = simpler::comm::async::submit_request(writer, desc);
         return !result.failed();
     }
 #endif

@@ -27,6 +27,8 @@
 #include "comm/async/backends/rdma/completion.h"
 #include "comm/async/backends/rdma/detail/submission.h"
 #include "comm/async/backends/rdma/detail/request.h"
+#include "platform_comm/async/backends/rdma/peer_tensor.h"
+#include "platform_comm/async/backends/rdma/request.h"
 #include "platform_comm/async/writer.h"
 #include "platform_comm/comm_context.h"
 
@@ -77,6 +79,16 @@ struct Request {
     bool put;
 };
 
+template <typename Tensor>
+inline __aicore__ int64_t flat_elements(Tensor &tensor) {
+    const int64_t count = tensor.GetShape(4);
+    if (count <= 0 || tensor.GetStride(4) != 1) return 0;
+    for (int dim = 0; dim < 4; ++dim) {
+        if (tensor.GetShape(dim) != 1 || tensor.GetStride(dim) != count) return 0;
+    }
+    return count;
+}
+
 template <typename Writer>
 inline __aicore__ SubmitResult reject_invalid(Writer &writer) {
     fail(writer, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID);
@@ -102,55 +114,48 @@ reject_after_reserve(Writer &writer, CompletionReservation &reservation, uint32_
     return {SubmitState::REJECTED, error, submitted_count, 0};
 }
 
+// The provider verifies the rank and MR tables against the domain before publishing the workspace.
+inline __aicore__ __gm__ pto::comm::rdma::RdmaInfo *
+in_die_workspace(__gm__ uint8_t *workspace, uint32_t peer_rank, uint32_t local_rank) {
+    auto *info = ranked_workspace(workspace, peer_rank, local_rank);
+    if (info == nullptr || info->backend != pto::comm::RdmaBackend::IN_DIE || info->sqPtr == 0) return nullptr;
+    return info;
+}
+
+struct InDieTarget {
+    __gm__ pto::comm::rdma::RdmaInfo *info;
+    uint32_t peer_rank;
+    uint32_t local_rank;
+    uint32_t qp_index;
+};
+
+inline __aicore__ bool
+contains_transfer(const __gm__ pto::comm::rdma::RdmaMemInfo &mr, uint64_t address, uint64_t bytes) {
+    const uint64_t offset = address - mr.addr;
+    return mr.addr != 0 && address >= mr.addr && offset % 64 == 0 && offset <= mr.size && bytes <= mr.size - offset &&
+           address <= UINT64_MAX - bytes;
+}
+
 template <typename Writer, typename Scratch>
-inline __aicore__ SubmitResult submit_request(Writer &writer, const Request<Scratch> &request) {
-    const RdmaTransferArgsV1 &args = request.args;
-    if (args.comm_context == 0 || args.comm_context % alignof(CommContext) != 0 || request.sync_id > 7 ||
-        writer.error_code() != SIMPLER_ERROR_NONE) {
+inline __aicore__ SubmitResult post_transfer(
+    Writer &writer, InDieTarget target, const pto::comm::rdma::in_die::Transfer &transfer, Scratch &scratch,
+    uint32_t sync_id
+) {
+    auto *info = target.info;
+    auto *workspace = reinterpret_cast<__gm__ uint8_t *>(info);
+    const auto *memory = reinterpret_cast<__gm__ const pto::comm::rdma::RdmaMemInfo *>(info->memPtr);
+    if (sync_id > 7 || writer.error_code() != SIMPLER_ERROR_NONE || transfer.bytes == 0 || transfer.bytes > INT32_MAX ||
+        transfer.bytes % 64 != 0 || !contains_transfer(memory[target.local_rank], transfer.local, transfer.bytes) ||
+        !contains_transfer(memory[target.peer_rank], transfer.remote, transfer.bytes))
         return reject_invalid(writer);
-    }
-    auto *context = reinterpret_cast<__gm__ CommContext *>(args.comm_context);
-    const auto &workspace = comm_workspace<CommWorkspaceKind::RDMA>(*context);
-    if (context->rankNum == 0 || context->rankNum > COMM_MAX_RANK_NUM || workspace.addr == 0 ||
-        workspace.addr % alignof(pto::comm::rdma::RdmaInfo) != 0 ||
-        workspace.size < sizeof(pto::comm::rdma::RdmaInfo) || workspace.addr > UINT64_MAX - workspace.size) {
-        return reject_invalid(writer);
-    }
-    auto *info = reinterpret_cast<__gm__ pto::comm::rdma::RdmaInfo *>(workspace.addr);
-    if (info->magic != pto::comm::rdma::kRdmaWorkspaceMagic ||
-        info->version != pto::comm::rdma::kRdmaWorkspaceVersion || info->backend != pto::comm::RdmaBackend::IN_DIE ||
-        info->rankCount != context->rankNum || info->qpNum == 0 || info->qpNum > 8 ||
-        !rdma_request_in_bounds(args, context->rankId, context->rankNum, info->qpNum, context->winSize)) {
-        return reject_invalid(writer);
-    }
-    const uint64_t queue_bytes = uint64_t(info->rankCount) * info->qpNum * sizeof(pto::comm::rdma::in_die::Queue);
-    if (workspace.size <
-            sizeof(*info) + queue_bytes + uint64_t(info->rankCount + 1) * sizeof(pto::comm::rdma::RdmaMemInfo) ||
-        info->sqPtr != workspace.addr + sizeof(*info) || info->scqPtr != info->sqPtr ||
-        info->memPtr != info->sqPtr + queue_bytes) {
-        return reject_invalid(writer);
-    }
-    const uint64_t local = context->windowsIn[context->rankId];
-    auto *workspace_gm = reinterpret_cast<__gm__ uint8_t *>(workspace.addr);
-    const uint64_t remote =
-        pto::comm::rdma::in_die::PeerMrBaseAddr(workspace_gm, static_cast<uint32_t>(args.peer_rank));
-    auto *memory = reinterpret_cast<__gm__ pto::comm::rdma::RdmaMemInfo *>(info->memPtr);
-    if (memory[context->rankId].addr != local || memory[args.peer_rank].addr != remote ||
-        memory[context->rankId].size < context->winSize || memory[args.peer_rank].size < context->winSize) {
-        return reject_invalid(writer);
-    }
-    if (local == 0 || remote == 0 || local > UINT64_MAX - context->winSize || remote > UINT64_MAX - context->winSize) {
-        return reject_invalid(writer);
-    }
     pto::comm::AsyncSession session;
     if (!pto::comm::BuildAsyncSession<pto::comm::DmaEngine::RDMA>(
-            request.scratch, workspace_gm, context->rankId, session, request.sync_id,
-            static_cast<uint32_t>(args.qp_index)
+            scratch, workspace, target.local_rank, session, sync_id, target.qp_index
         )) {
         return reject_invalid(writer);
     }
-    const auto execution = pto::comm::rdma::MakeExecContext(session, static_cast<uint32_t>(args.peer_rank));
-    auto *queue = pto::comm::rdma::in_die::GetQueue(info, static_cast<uint32_t>(args.peer_rank), args.qp_index);
+    const auto execution = pto::comm::rdma::MakeExecContext(session, target.peer_rank);
+    auto *queue = pto::comm::rdma::in_die::GetQueue(info, target.peer_rank, target.qp_index);
     if (queue->sq.head == 0 || queue->sq.tail == 0 || queue->cq.tail == 0 || queue->sq.doorbell == 0 ||
         queue->cq.doorbell == 0 || queue->cq.buffer == 0 || queue->cq.stride != 32 || queue->sq.stride != 64 ||
         ((queue->sq.head | queue->sq.tail | queue->cq.tail) & 3U) != 0 ||
@@ -167,12 +172,7 @@ inline __aicore__ SubmitResult submit_request(Writer &writer, const Request<Scra
     }
 
     simpler::rdma::InDieProducer producer{
-        execution,
-        queue,
-        {local + args.local_offset, remote + args.remote_offset, args.nbytes,
-         request.put ? pto::comm::rdma::in_die::kWrite : pto::comm::rdma::in_die::kRead},
-        memory[context->rankId].lkey,
-        memory[args.peer_rank].rkey
+        execution, queue, transfer, memory[target.local_rank].lkey, memory[target.peer_rank].rkey
     };
     const auto posted = simpler::rdma::try_submit_in_die(*queue, producer);
     if (posted.state == simpler::rdma::InDieSubmitState::NotSubmitted) {
@@ -189,7 +189,7 @@ inline __aicore__ SubmitResult submit_request(Writer &writer, const Request<Scra
     );
     if (event.postFailed || event.handle == 0 || static_cast<uint32_t>(event.handle >> 32) == UINT32_MAX ||
         event.CompletionRecordCount(session) != 1 ||
-        static_cast<uint32_t>(event.handle >> 32) != args.peer_rank * info->qpNum + args.qp_index ||
+        static_cast<uint32_t>(event.handle >> 32) != target.peer_rank * info->qpNum + target.qp_index ||
         static_cast<uint32_t>(event.handle) == 0) {
         return reject_after_reserve(writer, reservation, 1);
     }
@@ -203,7 +203,7 @@ inline __aicore__ SubmitResult submit_request(Writer &writer, const Request<Scra
         record.expected != ((index & cq.depth) == 0 ? 1U : 0U)) {
         return reject_after_reserve(writer, reservation, 1);
     }
-    if (!commit(writer, reservation, event_token(event.handle, workspace.addr))) {
+    if (!commit(writer, reservation, event_token(event.handle, reinterpret_cast<uint64_t>(workspace)))) {
         return reject_after_reserve(writer, reservation, 1);
     }
     if (!finish(writer, reservation, 1)) {
@@ -213,6 +213,71 @@ inline __aicore__ SubmitResult submit_request(Writer &writer, const Request<Scra
     }
     publish(writer);
     return {SubmitState::ACCEPTED, SIMPLER_ERROR_NONE, 1, 1};
+}
+
+template <typename Writer, typename Dst, typename Src, typename Scratch>
+inline __aicore__ SubmitResult submit_request(Writer &writer, RdmaRequestDescriptor<Dst, Src, Scratch> request) {
+    using Element = typename Src::RawDType;
+    static_assert(
+        std::is_same_v<Element, typename Dst::RawDType> && Src::layout == Dst::layout,
+        "RDMA tensors must have matching element types and layouts"
+    );
+    auto *info = in_die_workspace(request.workspace, request.peer_rank, request.local_rank);
+    const int64_t count = flat_elements(request.src);
+    if (info == nullptr || count <= 0 || count > static_cast<int64_t>(INT32_MAX / sizeof(Element)) ||
+        count > flat_elements(request.dst))
+        return reject_invalid(writer);
+
+    const bool put = request.op == RdmaOp::TPUT;
+    const uint64_t src = reinterpret_cast<uint64_t>(request.src.data());
+    const uint64_t dst = reinterpret_cast<uint64_t>(request.dst.data());
+    const pto::comm::rdma::in_die::Transfer transfer{
+        put ? src : dst, put ? dst : src, static_cast<uint64_t>(count) * sizeof(Element),
+        put ? pto::comm::rdma::in_die::kWrite : pto::comm::rdma::in_die::kRead
+    };
+    return post_transfer(
+        writer, {info, request.peer_rank, request.local_rank, 0}, transfer, request.scratch, request.sync_id
+    );
+}
+
+// The standalone builtin supplies domain-relative offsets and an explicit QP in its six scalar arguments.
+template <typename Writer, typename Scratch>
+inline __aicore__ SubmitResult submit_request(Writer &writer, const Request<Scratch> &request) {
+    const auto &args = request.args;
+    if (request.sync_id > 7 || writer.error_code() != SIMPLER_ERROR_NONE || args.comm_context == 0 ||
+        args.comm_context % alignof(CommContext) != 0)
+        return reject_invalid(writer);
+    auto *context = reinterpret_cast<__gm__ CommContext *>(args.comm_context);
+    const auto &workspace = comm_workspace<CommWorkspaceKind::RDMA>(*context);
+    if (workspace.size < sizeof(pto::comm::rdma::RdmaInfo) || workspace.addr > UINT64_MAX - workspace.size ||
+        context->rankNum > COMM_MAX_RANK_NUM || args.peer_rank >= context->rankNum)
+        return reject_invalid(writer);
+    const auto peer_rank = static_cast<uint32_t>(args.peer_rank);
+    auto *info = in_die_workspace(reinterpret_cast<__gm__ uint8_t *>(workspace.addr), peer_rank, context->rankId);
+    if (info == nullptr || info->rankCount != context->rankNum || info->qpNum > 8 ||
+        !rdma_request_in_bounds(args, context->rankId, context->rankNum, info->qpNum, context->winSize)) {
+        return reject_invalid(writer);
+    }
+    const uint64_t queue_bytes = uint64_t(info->rankCount) * info->qpNum * sizeof(pto::comm::rdma::in_die::Queue);
+    // The notification operand follows the per-rank memory registrations.
+    const uint64_t memory_bytes = uint64_t(info->rankCount + 1) * sizeof(pto::comm::rdma::RdmaMemInfo);
+    if (sizeof(*info) + queue_bytes + memory_bytes > workspace.size || info->sqPtr != workspace.addr + sizeof(*info) ||
+        info->scqPtr != info->sqPtr || info->memPtr != info->sqPtr + queue_bytes)
+        return reject_invalid(writer);
+    const auto *memory = reinterpret_cast<__gm__ const pto::comm::rdma::RdmaMemInfo *>(info->memPtr);
+    const auto &local = memory[context->rankId];
+    const auto &remote = memory[peer_rank];
+    if (local.addr != context->windowsIn[context->rankId] || !contains_transfer(local, local.addr, context->winSize) ||
+        !contains_transfer(remote, remote.addr, context->winSize))
+        return reject_invalid(writer);
+    const pto::comm::rdma::in_die::Transfer transfer{
+        local.addr + args.local_offset, remote.addr + args.remote_offset, args.nbytes,
+        request.put ? pto::comm::rdma::in_die::kWrite : pto::comm::rdma::in_die::kRead
+    };
+    return post_transfer(
+        writer, {info, peer_rank, context->rankId, static_cast<uint32_t>(args.qp_index)}, transfer, request.scratch,
+        request.sync_id
+    );
 }
 
 }  // namespace rdma

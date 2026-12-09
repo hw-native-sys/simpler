@@ -477,6 +477,29 @@ TEST(AsyncProtocol, RdmaReportsTheFailingCqeBeforeTheTailMoves) {
     EXPECT_EQ(io.load_u32(kTailAddr), 1u);
 }
 
+TEST(AsyncProtocol, RdmaTensorRequestsKeepTheEndpointsWorkspaceAndRanks) {
+    const Transfer local{16};
+    const Transfer peer{32};
+    Scratch scratch;
+    uint8_t workspace{};
+    const auto put = RdmaTput(peer, local, scratch, &workspace, 5, 2, 7);
+    const auto get = RdmaTget(local, peer, scratch, &workspace, 5, 2);
+
+    EXPECT_EQ(put.op, RdmaOp::TPUT);
+    EXPECT_EQ(put.dst.elements, 32);
+    EXPECT_EQ(put.src.elements, 16);
+    EXPECT_EQ(put.sync_id, 7u);
+    EXPECT_EQ(get.op, RdmaOp::TGET);
+    EXPECT_EQ(get.dst.elements, 16);
+    EXPECT_EQ(get.src.elements, 32);
+    EXPECT_EQ(get.sync_id, 0u);
+    for (const auto &request : {put, get}) {
+        EXPECT_EQ(request.workspace, &workspace);
+        EXPECT_EQ(request.peer_rank, 5u);
+        EXPECT_EQ(request.local_rank, 2u);
+    }
+}
+
 TEST(AsyncProtocol, RdmaSubmitRegistersTheDecodedQueueTarget) {
     using simpler::comm::async::rdma::submit_request;
     FakeWriter writer;

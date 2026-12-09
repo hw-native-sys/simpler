@@ -9,9 +9,8 @@
 ## 1. 调用流程与数据路径
 
 ```text
-应用构建普通 PUT/GET ChipCallable
-  KernelCompiler → CoreCallable.build → ChipCallable.build
-  Worker.register → Worker.init
+TMR L3 场景声明每个 rank 执行的 ChipCallable
+  框架编译 AICPU 编排与 AIV 内核 → Worker.register → Worker.init
 Worker.run(rdma_host_orchestration, ...)
   HostOrchestrator.get_or_allocate_domain / allocate_domain
     Worker._allocate_domain → 原生 comm_alloc_domain_windows
@@ -23,10 +22,10 @@ Worker.run(rdma_host_orchestration, ...)
         检查 RdmaInfo → 上传 simpler CommContext（本地窗口 + workspace）
         成员 ready 交换成功后发布域
   domain.device_context → 既有 run lease
-  orch.submit_next_level(put/get handle, 六个 scalar, ...)
+  orch.submit_next_level(芯片任务，四个命名窗口张量、域 context、peer)
     AicpuExecutor → aicpu_orchestration_entry
       rt_submit_aiv_task → AIV kernel_entry
-        rdma_put/get_async_checked → submit_checked
+        RdmaTput / RdmaTget → send_request_entry
           BuildAsyncSession<RDMA> → try_submit_in_die → StageWqe（PUT/GET opcode）
           writer：reserve → commit → finish → publish；未提交为 SubmitState::BUSY
     AICPU AsyncWaitList
@@ -35,7 +34,7 @@ Worker.run(rdma_host_orchestration, ...)
 所有业务阶段结束 → domain.release → provider 销毁 → 外部 GM 释放
 ```
 
-Host 编排函数 `rdma_host_orchestration()` 是应用/示例函数，不是运行时公共入口。独立 callable 的 AICPU 函数是 `aicpu_orchestration_entry(const ChipTaskArgs&)`；二者在不同处理器、不同阶段执行。注册 callable 不创建通信域；域由 Host 编排按需创建，并可保留到后续 run。
+示例的 Host 编排 `rdma_host_orchestration()` 创建或复用双卡域，给每个 rank 下发一个芯片任务。芯片上的 `aicpu_orchestration_entry(const ChipTaskArgs&)` 建立 PUT、GET 和结果读取之间的依赖。实际传输请求由 AIV 内核构造并提交。
 
 业务数据走 `本 rank NPU HBM ↔ A3 板载 RoCE ↔ 对端 NPU HBM`。Host 文件交换仅传连接记录，不代理 payload。远端 VA 是 RDMA MR 寻址信息，不是本地映射，不能对它直接执行普通 load/store。
 
@@ -46,7 +45,7 @@ Host 编排函数 `rdma_host_orchestration()` 是应用/示例函数，不是运
 | 接口 | 功能与约束 |
 | ---- | ---------- |
 | `KernelCompiler.compile_orchestration/compile_incore` | 编译普通 AICPU/AIV 产物；缓存包含源码、PTO revision、架构、工具链和特性配置 |
-| `CoreCallable.build / ChipCallable.build` | 装配内核；PUT、GET 为两个普通入口，不将每次请求固化进二进制 |
+| `CoreCallable.build / ChipCallable.build` | 框架用它们将场景声明的 AIV 内核和 AICPU 编排装配成可注册的芯片任务 |
 | `Worker.register / init / run / close` | 注册、启动、提交与收尾，沿用现有执行与错误协议 |
 | `HostOrchestrator.allocate_domain` | 每次创建独立的域及资源，公开签名不变 |
 | `HostOrchestrator.get_or_allocate_domain` | 按名字和完整不可变配置复用域；配置不匹配报错，不静默重建 |
@@ -54,7 +53,16 @@ Host 编排函数 `rdma_host_orchestration()` 是应用/示例函数，不是运
 | `orch.submit_next_level` | 以普通任务参数及依赖提交已注册的 callable |
 | `domain.release` | 在本地任务及远端业务阶段均静默后集体释放 |
 
-共享模板位于 [builtins/rdma](../../../src/a2a3/runtime/tensormap_and_ringbuffer/builtins/rdma)。不新增 RDMA 专用公共 builder 或 Host C API；示例的 `_build_rdma_callable()` 仅封装已有编译/装配流程。业务已有 AICPU 编排时，可在其中直接提交 RDMA AIV，无须额外经过独立 callable 的薄层入口。
+[用户 AIV 内核](../../../examples/a2a3/tensormap_and_ringbuffer/rdma_async_completion_demo/kernels/aiv/rdma_transfer.cpp) 从本域 `CommContext` 取一次 RDMA workspace 和本地 rank。A3、A5 都用 `RdmaPeerTensor(slot, workspace, peer_rank, local_rank)` 取得对端注册窗口中对应槽位的张量，并通过[公共接口](../../../src/common/platform_comm/async/backends/rdma/request.h)构造请求。
+
+```cpp
+send_request_entry(async, RdmaTput(peer_dst, local_src, scratch, workspace, peer_rank, local_rank));
+send_request_entry(async, RdmaTget(local_dst, peer_src, scratch, workspace, peer_rank, local_rank));
+```
+
+第六个参数是本地 rank，可选的第七个参数是同步事件 ID，默认为 0。普通张量请求使用 QP 0。A3 的 IN_DIE 后端检查本次请求的 rank、张量布局和两端注册范围。两个张量须为元素类型和布局相同的一维紧凑 PTO 张量，传输字节数由源张量决定，目的张量容量可以更大。[独立 PUT/GET builtin](../../../src/a2a3/runtime/tensormap_and_ringbuffer/builtins/rdma) 通过下文的六标量 ABI 选择 QP。
+
+基础用例使用两张卡和一个 QP。每个 rank 各发一次 256 B 的 PUT 和 GET。两张卡都完成后，Host 读取本地 `put_dst` 和 `get_dst`，分别与对端的 `put_src` 和 `get_src` 比较。
 
 ### 扩展已有 RdmaConfig
 
@@ -89,7 +97,7 @@ SDMA 的 Worker 级 workspace provision 不接收 domain members 或业务 MR，
 
 ## 3. 请求 ABI 与 AIV 提交 {#aiv-request-interfaces}
 
-每次请求为六个有序 uint64，类型定义在 [request.h](../../../src/a2a3/platform/include/comm/async/backends/rdma/detail/request.h)：
+独立 builtin 用六个有序的 uint64 表示传输参数。用户 AIV 的张量请求由 IN_DIE 后端在提交时换算为相同的窗口偏移和字节数。结构定义见 [request.h](../../../src/a2a3/platform/include/comm/async/backends/rdma/detail/request.h)。
 
 ```cpp
 struct RdmaTransferArgsV1 {
@@ -104,7 +112,7 @@ struct RdmaTransferArgsV1 {
 
 结构大小 48 B、对齐 8 B、字段偏移依次为 0/8/16/24/32/40，以 static_assert 固定。它没有 Host 指针、QP 句柄、lkey 或 rkey。PUT/GET 由入口区分，不增加 opcode。
 
-`TaskArgs` 和 `CoreTaskArgs` 通过已有 scalar 接口携带这些逻辑值；不能假定其内部就是 48 B 连续 POD。AICPU 薄层转发六个 scalar，运行时按既有 kernel 参数协议交给 `kernel_entry()`。
+独立 builtin 的 `TaskArgs` 和 `CoreTaskArgs` 通过已有 scalar 接口携带这些逻辑值。AICPU 薄层转发六个 scalar，运行时按既有 kernel 参数协议交给 `kernel_entry()`。
 
 | 参数 | PUT | GET |
 | ---- | --- | --- |
@@ -121,10 +129,10 @@ struct RdmaTransferArgsV1 {
 
 ### 提交与登记 {#aiv-submission}
 
-`rdma_put_async_checked / rdma_get_async_checked` 共用 `submit_checked<Put>()`：
+用户 AIV 的 `send_request_entry(ctx, request)` 和 builtin 的 `submit_checked<Put>()` 共用以下提交流程。
 
 1. 检查 TMR deferred AsyncCtx、已有错误和完成 slab 指针。每个 wrapper 最多登记一个 event；槽位由 writer 的 reserve 在真正提交前占用。
-2. 检查 context、rank/peer/QP、workspace 范围、magic/version/IN_DIE、Queue/MR 布局、已注册窗口地址及长度。远端基址使用 `in_die::PeerMrBaseAddr(workspace, peer)`，不依赖 simpler context 的远端窗口表。peer 不得为自身。
+2. 检查 context、rank/peer/QP、workspace 范围、magic/version/IN_DIE、Queue/MR 布局、已注册窗口地址及长度。远端基址来自 workspace 中 peer 对应的 MR。张量请求按 PUT/GET 的方向分别以本地和对端基址计算偏移，两个端点都必须落在相应的注册窗口内。peer 不得为自身。
 3. 要求 `0<nbytes<=0x7fffffff`，偏移及长度为 64 B 倍数；以 `offset<=size && nbytes<=size-offset` 防止溢出。这是 simpler 的保守合同，不代表硬件最小对齐。
 4. 用独立 UB scratch 和 `BuildAsyncSession<DmaEngine::RDMA>()` 建立本次 session。scratch 使用 PTO 公共预算，`sync_id` 为 0～7；调用者融合时自行避免 event/UB 冲突。
 5. 使用 `try_submit_in_die()` 的只提交路径：复用当前 PTO pin 的 QP 锁、`StageWqe()` 和 `Store()` 原语，PUT/GET 分别使用 IN_DIE Write/Read opcode。在锁内检查 SQ/CQ 容量，写 WQE，发布 SQ head 并敲 SQ 提交门铃。此路径不调用会隐式消费 CQ 的高层 `TPUT_ASYNC/TGET_ASYNC`、`Reserve/Progress` 或事件 `Wait/Test`。
@@ -164,7 +172,7 @@ AIV 只更新 SQ producer 状态，不消费 CQ；AICPU 独占 CQ 门铃及 CQ/S
 
 ### 初始化事务
 
-`simpler` 分配并清零本地 HBM 窗口，解析显式 RoCE IP；未指定 IP 时复用 PTO 的 `in_die::AcquireDevice()` 打开或借用 HCCP 服务并发现设备地址，引导租约由 domain owner 持有，与 workspace manager 共享同一设备。按 domain rank 收集 IP、物理设备 ID、窗口地址、大小、QP 数及协调端口；拒绝地址族、窗口大小、QP 或端口不一致。将结果组成 `RdmaTransportConfig` 和 `WorkspaceRequest`，用 `PtoCommGetWorkspaceSize()` 确定 workspace 大小后分配 GM，再调用 `CreateWorkspace(DmaEngine::RDMA, ..., Retain)`。不创建 PTO domain 或额外的 PTO device context，不转抄窗口表。simpler 只上传自己的 GM CommContext，填写本地窗口及 `workspaces[RDMA]` 的 `addr/bytes`。未发布前失败返回 `COMM_INITIALIZATION_ABORT_REQUIRED`，由 parent join 所有 initializer 后统一 abort。
+`simpler` 分配并清零本地 HBM 窗口，解析显式 RoCE IP；未指定 IP 时复用 PTO 的 `in_die::AcquireDevice()` 打开或借用 HCCP 服务并发现设备地址，引导租约由 domain owner 持有，与 workspace manager 共享同一设备。按 domain rank 收集 IP、物理设备 ID、窗口地址、大小、QP 数及协调端口；拒绝地址族、窗口大小、QP 或端口不一致。将结果组成 `RdmaTransportConfig` 和 `WorkspaceRequest`，用 `PtoCommGetWorkspaceSize()` 确定 workspace 大小后分配 GM，再调用 `CreateWorkspace(DmaEngine::RDMA, ..., Retain)`。不创建 PTO domain 或额外的 PTO device context，不转抄窗口表。Host 在发布前核对 workspace 的 rank 数、QP 表和各 rank 的注册窗口地址与长度，再将本地窗口及 RDMA workspace 的地址和大小写入 GM CommContext。未发布前失败返回 `COMM_INITIALIZATION_ABORT_REQUIRED`，由 parent join 所有 initializer 后统一 abort。
 
 Host 交换以 rootinfo/run token/allocation id/轮次/rank 唯一命名。外层是带版本、rank 数、长度的文本头，payload 为定长十六进制；按 rank 校验并无损解码。记录只用于同 Host、同构建 ABI 的成员交换，不宣称其内部 padding 为跨架构 wire ABI。
 

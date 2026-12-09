@@ -7,302 +7,123 @@
 # INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
 # See LICENSE in the root of the software repository for the full text of the License.
 # -----------------------------------------------------------------------------------------------------------
-"""Real A5 RDMA deferred completion smoke test."""
+"""Two-rank A5 RDMA PUT and GET."""
 
-from __future__ import annotations
-
-import argparse
-import os
-
-import pytest
 import torch
-from simpler.task_interface import (
-    ArgDirection,
-    CallConfig,
-    ChipCallable,
-    CommBufferSpec,
-    CoreCallable,
-    DataType,
-    TaskArgs,
-    TensorArgType,
-)
-from simpler.worker import Worker
+from simpler.task_interface import ArgDirection as D
+from simpler.task_interface import CommBufferSpec, DataType, TaskArgs, TensorArgType
 
-from simpler_setup.elf_parser import extract_text_section
-from simpler_setup.kernel_compiler import KernelCompiler
-from simpler_setup.pto_isa import ensure_pto_isa_root
-from simpler_setup.torch_interop import make_tensor_arg
+from simpler_setup import SceneTestCase, TaskArgsBuilder, TensorArg, scene_test
+from simpler_setup.scene_test import _rehosted_buffer_for
 
-pytestmark = [
-    pytest.mark.coverage_runtime("tensormap_and_ringbuffer"),
-]
-
-HERE = os.path.dirname(os.path.abspath(__file__))
-DTYPE_NBYTES = 4
-STATUS_WORDS = 8
-RDMA_DATA_OFFSET_NBYTES = 64 * 4
-CASES = (64, 16384)
+COUNT = 64
+SLOTS = ("put_src", "put_dst", "get_src", "get_dst")
+DOMAIN = "rdma_put_get"
+SIGNATURE = [D.IN, D.IN, D.IN, D.OUT, D.IN, D.IN]
 
 
-def parse_device_range(spec: str) -> list[int]:
-    if "," in spec:
-        return [int(x) for x in spec.split(",") if x]
-    if "-" in spec:
-        lo, hi = (int(x) for x in spec.split("-"))
-        return list(range(lo, hi + 1))
-    return [int(spec)]
-
-
-def build_chip_callable(platform: str) -> ChipCallable:
-    kc = KernelCompiler(platform=platform)
-    runtime = "tensormap_and_ringbuffer"
-    pto_isa_root = ensure_pto_isa_root()
-    include_dirs = kc.get_orchestration_include_dirs(runtime)
-    extra_includes = list(include_dirs) + [str(kc.project_root / "src" / "common")]
-
-    children = []
-    for func_id, rel, signature in [
-        (
-            0,
-            "kernels/aiv/kernel_rdma_deferred_completion_tget.cpp",
-            [ArgDirection.IN, ArgDirection.OUT, ArgDirection.OUT, ArgDirection.IN, ArgDirection.IN, ArgDirection.IN],
-        ),
-        (
-            1,
-            "kernels/aiv/kernel_rdma_deferred_completion_tput.cpp",
-            [ArgDirection.IN, ArgDirection.IN, ArgDirection.OUT, ArgDirection.IN, ArgDirection.IN, ArgDirection.IN],
-        ),
-        (
-            2,
-            "kernels/aiv/kernel_rdma_deferred_completion_consumer.cpp",
-            [
-                ArgDirection.IN,
-                ArgDirection.IN,
-                ArgDirection.IN,
-                ArgDirection.IN,
-                ArgDirection.IN,
-                ArgDirection.IN,
-                ArgDirection.IN,
-                ArgDirection.OUT,
-                ArgDirection.IN,
-                ArgDirection.IN,
-            ],
-        ),
-    ]:
-        kernel = kc.compile_incore(
-            source_path=os.path.join(HERE, rel),
-            core_type="aiv",
-            pto_isa_root=pto_isa_root,
-            extra_include_dirs=extra_includes,
-        )
-        if not platform.endswith("sim"):
-            kernel = extract_text_section(kernel)
-        children.append((func_id, CoreCallable.build(signature=signature, binary=kernel)))
-
-    orch = kc.compile_orchestration(
-        runtime_name=runtime,
-        source_path=os.path.join(HERE, "kernels/orchestration/rdma_deferred_completion_orch.cpp"),
-        extra_include_dirs=[str(kc.project_root / "src" / "common")],
+def rdma_host_orchestration(orch, callables, task_args, config):
+    buffers = [CommBufferSpec(name=name, dtype="float32", count=COUNT, nbytes=COUNT * 4) for name in SLOTS]
+    domain = orch.get_or_allocate_domain(
+        name=DOMAIN,
+        members=[0, 1],
+        workspace_engines=("rdma",),
+        window_size=sum(buffer.nbytes for buffer in buffers),
+        buffers=buffers,
+        retain_after_run=True,
     )
-    return ChipCallable.build(
-        signature=[
-            ArgDirection.IN,
-            ArgDirection.INOUT,
-            ArgDirection.INOUT,
-            ArgDirection.OUT,
-            ArgDirection.IN,
-            ArgDirection.IN,
+    # Both ranks' sources and zeroed destinations must be staged before either NIC can write.
+    for rank in range(2):
+        for slot in SLOTS:
+            value = getattr(task_args, f"{slot}_{rank}")
+            orch.copy_to(domain[rank].buffers[slot], _rehosted_buffer_for(task_args, value))
+
+    for rank in range(2):
+        args = TaskArgs()
+        for slot in SLOTS:
+            view = domain[rank].buffers[slot].tensor((COUNT,), DataType.FLOAT32)
+            # The local put_dst and get_src views identify the matching slots in the peer MR.
+            access = TensorArgType.OUTPUT_EXISTING if slot == "get_dst" else TensorArgType.INPUT
+            args.add_tensor(view, access)
+        args.add_scalar(domain.device_context(rank, workspace_engines=("rdma",)))
+        args.add_scalar(1 - rank)
+        orch.submit_next_level(callables.rdma, args, config, worker=rank)
+
+
+@scene_test(level=3, runtime="tensormap_and_ringbuffer")
+class TestRdmaDeferredCompletionDemo(SceneTestCase):
+    CALLABLE = {
+        "orchestration": rdma_host_orchestration,
+        "callables": [
+            {
+                "name": "rdma",
+                "orchestration": {
+                    "source": "kernels/orchestration/rdma_deferred_completion_orch.cpp",
+                    "function_name": "aicpu_orchestration_entry",
+                    "signature": SIGNATURE,
+                },
+                "incores": [
+                    {
+                        "func_id": 0,
+                        "source": "kernels/aiv/rdma_transfer.cpp",
+                        "core_type": "aiv",
+                        "signature": SIGNATURE,
+                    }
+                ],
+            }
         ],
-        func_name="rdma_deferred_completion_orchestration",
-        config_name="rdma_deferred_completion_orchestration_config",
-        binary=orch,
-        children=children,
-    )
-
-
-def _send_pattern(rank: int, count: int) -> torch.Tensor:
-    return torch.tensor([float(rank * 100000 + i) for i in range(count)], dtype=torch.float32).share_memory_()
-
-
-def _zero_float(count: int) -> torch.Tensor:
-    return torch.zeros(count, dtype=torch.float32).share_memory_()
-
-
-def _zero_i32(count: int) -> torch.Tensor:
-    return torch.zeros(count, dtype=torch.int32).share_memory_()
-
-
-def _status_i32(count: int) -> torch.Tensor:
-    return torch.full((count,), -1, dtype=torch.int32).share_memory_()
-
-
-def _make_case_buffers(elem_count: int, nranks: int):
-    tget_elems = nranks * elem_count
-    tput_elems = (nranks + 1) * elem_count
-    return {
-        "send_host": [_send_pattern(rank, elem_count) for rank in range(nranks)],
-        "tget_zero": [_zero_float(tget_elems) for _ in range(nranks)],
-        "tput_zero": [_zero_float(tput_elems) for _ in range(nranks)],
-        "status": [_status_i32(STATUS_WORDS) for _ in range(nranks)],
     }
+    CASES = [
+        {
+            "name": "put_get_256b",
+            "platforms": ["a5"],
+            "manual": ["a5"],
+            "config": {"device_count": 2, "num_sub_workers": 0},
+        }
+    ]
+    RTOL = ATOL = 0
 
-
-def _run_case_on_worker(worker: Worker, chip_handle, elem_count: int, nranks: int, case_buffers) -> bool:
-    if nranks != 2:
-        raise ValueError(f"rdma_deferred_completion_demo needs exactly 2 devices, got {nranks}")
-
-    send_nbytes = elem_count * DTYPE_NBYTES
-    tget_elems = nranks * elem_count
-    tget_nbytes = tget_elems * DTYPE_NBYTES
-    tput_elems = (nranks + 1) * elem_count
-    tput_nbytes = tput_elems * DTYPE_NBYTES
-    window_size = max(RDMA_DATA_OFFSET_NBYTES + send_nbytes + tget_nbytes + tput_nbytes, 4 * 1024 * 1024)
-
-    send_host = case_buffers["send_host"]
-    tget_zero = case_buffers["tget_zero"]
-    tput_zero = case_buffers["tput_zero"]
-    status = case_buffers["status"]
-
-    # In L3 distributed mode, host buffers for copy_to must be Worker Buffer handles
-    # backed by POSIX shared memory (worker.create_buffer).
-    send_buf = [worker.create_buffer(send_nbytes) for _ in range(nranks)]
-    tget_buf = [worker.create_buffer(tget_nbytes) for _ in range(nranks)]
-    tput_buf = [worker.create_buffer(tput_nbytes) for _ in range(nranks)]
-    for r in range(nranks):
-        s_shm, tg_shm, tp_shm = send_buf[r].shm, tget_buf[r].shm, tput_buf[r].shm
-        assert s_shm is not None and s_shm.buf is not None
-        assert tg_shm is not None and tg_shm.buf is not None
-        assert tp_shm is not None and tp_shm.buf is not None
-        torch.frombuffer(s_shm.buf, dtype=torch.float32, count=elem_count).copy_(send_host[r])
-        torch.frombuffer(tg_shm.buf, dtype=torch.float32, count=tget_elems).copy_(tget_zero[r])
-        torch.frombuffer(tp_shm.buf, dtype=torch.float32, count=tput_elems).copy_(tput_zero[r])
-
-    def orch_fn(orch, _args, cfg):
-        with orch.allocate_domain(
-            workspace_engines=("rdma",),
-            name=f"rdma_deferred_completion_{elem_count}",
-            workers=list(range(nranks)),
-            window_size=window_size,
-            buffers=[
-                CommBufferSpec(
-                    name="rdma_reserved",
-                    dtype="int32",
-                    count=RDMA_DATA_OFFSET_NBYTES // 4,
-                    nbytes=RDMA_DATA_OFFSET_NBYTES,
-                ),
-                CommBufferSpec(name="send", dtype="float32", count=elem_count, nbytes=send_nbytes),
-                CommBufferSpec(name="tget_recv", dtype="float32", count=tget_elems, nbytes=tget_nbytes),
-                CommBufferSpec(name="tput_recv", dtype="float32", count=tput_elems, nbytes=tput_nbytes),
-            ],
-        ) as handle:
-            for rank in range(nranks):
-                domain = handle[rank]
-                orch.copy_to(domain.buffers["send"], send_buf[rank])
-                orch.copy_to(domain.buffers["tget_recv"], tget_buf[rank])
-                orch.copy_to(domain.buffers["tput_recv"], tput_buf[rank])
-
-            for rank in range(nranks):
-                domain = handle[rank]
-                args = TaskArgs()
-                args.add_tensor(
-                    domain.buffers["send"].tensor((elem_count,), DataType.FLOAT32),
-                    TensorArgType.INPUT,
+    def generate_args(self, params):
+        tensors = []
+        for rank in range(2):
+            source = torch.arange(1, COUNT + 1, dtype=torch.float32) + rank * COUNT
+            tensors.extend(
+                (
+                    TensorArg(f"put_src_{rank}", source),
+                    TensorArg(f"put_dst_{rank}", torch.zeros_like(source)),
+                    TensorArg(f"get_src_{rank}", -source),
+                    TensorArg(f"get_dst_{rank}", torch.zeros_like(source)),
                 )
-                args.add_tensor(
-                    domain.buffers["tget_recv"].tensor((tget_elems,), DataType.FLOAT32),
-                    TensorArgType.INOUT,
-                )
-                args.add_tensor(
-                    domain.buffers["tput_recv"].tensor((tput_elems,), DataType.FLOAT32),
-                    TensorArgType.INOUT,
-                )
-                args.add_tensor(make_tensor_arg(worker, status[rank]), TensorArgType.OUTPUT_EXISTING)
-                args.add_scalar(domain.device_ctx)
-                args.add_scalar(elem_count)
-                orch.submit_next_level(chip_handle, args, cfg, worker=rank)
+            )
+        return TaskArgsBuilder(*tensors)
 
-    try:
-        worker.run(orch_fn, args=None, config=CallConfig())
-    except RuntimeError:
-        _print_status(elem_count, status)
-        raise
-    finally:
-        for r in range(nranks):
-            worker.release_buffer(send_buf[r])
-            worker.release_buffer(tget_buf[r])
-            worker.release_buffer(tput_buf[r])
+    def compute_golden(self, args, params):
+        for rank in range(2):
+            for op in ("put", "get"):
+                getattr(args, f"{op}_dst_{rank}").copy_(getattr(args, f"{op}_src_{1 - rank}"))
 
-    return _print_status(elem_count, status)
+    def _run_and_validate_l3(self, worker, *args, **kwargs):
+        self._rdma_worker = worker
+        try:
+            super()._run_and_validate_l3(worker, *args, **kwargs)
+        finally:
+            domain = worker.live_domains.get(DOMAIN)
+            if domain is not None:
+                domain.release()
+            del self._rdma_worker
 
-
-def run_case(platform: str, device_ids: list[int], elem_count: int, *, build: bool = False) -> bool:
-    if platform != "a5":
-        raise ValueError("rdma_deferred_completion_demo requires platform 'a5'; a5sim cannot validate real RDMA")
-    if len(device_ids) != 2:
-        raise ValueError(f"rdma_deferred_completion_demo needs exactly 2 devices, got {device_ids}")
-
-    case_buffers = _make_case_buffers(elem_count, len(device_ids))
-    chip_callable = build_chip_callable(platform)
-    worker = Worker(
-        level=3,
-        platform=platform,
-        runtime="tensormap_and_ringbuffer",
-        device_ids=device_ids,
-        num_sub_workers=0,
-        build=build,
-    )
-    chip_handle = worker.register(chip_callable)
-    try:
-        worker.init()
-        return _run_case_on_worker(worker, chip_handle, elem_count, len(device_ids), case_buffers)
-    finally:
-        worker.close()
-
-
-def _print_status(elem_count: int, status: list[torch.Tensor]) -> bool:
-    ok = True
-    for rank, rank_status in enumerate(status):
-        words = [int(x) for x in rank_status.tolist()]
-        print(f"[rdma_deferred_completion_demo] count={elem_count} rank={rank} status={words}")
-        ok = ok and words[0] == 0 and words[1] == elem_count
-    return ok
-
-
-def run(platform: str = "a5", device_ids: list[int] | None = None, *, build: bool = False, repeat: int = 1) -> int:
-    if device_ids is None:
-        device_ids = [0, 1]
-    if platform != "a5":
-        raise ValueError("rdma_deferred_completion_demo requires platform 'a5'; a5sim cannot validate real RDMA")
-    if len(device_ids) != 2:
-        raise ValueError(f"rdma_deferred_completion_demo needs exactly 2 devices, got {device_ids}")
-    if repeat < 1:
-        raise ValueError(f"rdma_deferred_completion_demo repeat must be >= 1, got {repeat}")
-    ok = True
-    for iteration in range(repeat):
-        if repeat > 1:
-            print(f"[rdma_deferred_completion_demo] iteration={iteration + 1}/{repeat}")
-        for elem_count in CASES:
-            ok = run_case(platform, device_ids, elem_count, build=build) and ok
-    return 0 if ok else 1
-
-
-@pytest.mark.manual(["a5"])
-@pytest.mark.requires_hardware
-@pytest.mark.platforms(["a5"])
-@pytest.mark.device_count(2)
-def test_rdma_deferred_completion_demo(st_platform, st_device_ids) -> None:
-    assert run(st_platform, [int(st_device_ids[0]), int(st_device_ids[1])]) == 0
-
-
-def main() -> int:
-    parser = argparse.ArgumentParser()
-    parser.add_argument("-p", "--platform", default="a5")
-    parser.add_argument("-d", "--device", default="0-1")
-    parser.add_argument("--build", action="store_true")
-    parser.add_argument("--repeat", type=int, default=1)
-    args = parser.parse_args()
-    return run(args.platform, parse_device_range(args.device), build=args.build, repeat=args.repeat)
+    def compare_outputs(self, actual, golden, output_names, params):
+        # Worker.run() has fenced the deferred transfers on both ranks.
+        worker = self._rdma_worker
+        domain = worker.live_domains[DOMAIN]
+        destinations = []
+        for rank in range(2):
+            for slot in ("put_dst", "get_dst"):
+                name = f"{slot}_{rank}"
+                worker.copy_from(_rehosted_buffer_for(actual, getattr(actual, name)), domain[rank].buffers[slot])
+                destinations.append(name)
+        super().compare_outputs(actual, golden, destinations, params)
 
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    SceneTestCase.run_module(__name__)

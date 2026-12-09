@@ -510,14 +510,27 @@ external GM and the port. The current `DestroyWorkspace` API
 returns void; checked provider cleanup and failure recovery are tracked separately
 in [#2823](https://github.com/hw-native-sys/simpler/issues/2823).
 
-The [direct SDK example](../examples/a2a3/tensormap_and_ringbuffer/rdma_async_completion_demo/)
-uses ordinary callable compilation and six dynamic scalar arguments. Host,
-AICPU and AIV builds have been checked with CANN 9.3.0-beta.1 and the fixed PTO
-revision in `pto_isa.pin`. Same-Host two-rank NIC smoke tests passed four PUT/GET
-example runs and 12 payload/QP combinations, including a rerun after the upstream
-rebase. CQ wrap under load, concurrent producers, controlled FIN/CQ ordering and
-fault recovery remain hardware acceptance tasks. More ranks, HBG, L4 and
-Host-backed A3 RDMA are outside this backend's scope.
+The [two-rank TMR L3 example](../examples/a2a3/tensormap_and_ringbuffer/rdma_async_completion_demo/)
+stages distinct data in each rank's domain window. The host validates the
+registered windows before publishing the RDMA workspace in `CommContext`.
+The A3 and A5 AIV kernels read that workspace once and submit both transfers
+through the [shared request interface](../src/common/platform_comm/async/backends/rdma/request.h).
+
+```cpp
+send_request_entry(async, RdmaTput(peer_dst, local_src, scratch, workspace, peer_rank, local_rank));
+send_request_entry(async, RdmaTget(local_dst, peer_src, scratch, workspace, peer_rank, local_rank));
+```
+
+`RdmaPeerTensor(slot, workspace, peer_rank, local_rank)` maps a local tensor
+view to the corresponding slot in the peer's registered window. A3 accepts
+packed 1-D tensors of the same element type and layout. The source determines
+the byte count. IN_DIE validates the ranks, destination capacity, registered
+address ranges and 64-byte alignment before posting.
+Each rank posts one 256-byte PUT and one 256-byte GET on QP 0. After both
+ranks complete, the host checks each rank's `put_dst` against the peer's
+`put_src` and its `get_dst` against the peer's `get_src`.
+CQ wrap under load, concurrent producers, controlled FIN/CQ ordering and fault
+recovery remain hardware acceptance tasks.
 
 Initialization rollback and normal teardown check the external `aclrtFree`
 result. When reclamation is unconfirmed, the owner and allocation identity stay
@@ -904,15 +917,17 @@ for a peer's window. A peer MR address (`rkey` + VA) is not a substitute — onl
 the NIC can dereference it. Consequently, a kernel that computes
 `windowsIn[peer] + offset` and issues a synchronous `TPUT`/`TGET` against that
 address cannot run on an RDMA domain unchanged; it must use the asynchronous
-RDMA path (`TGET_ASYNC`/`TPUT_ASYNC<DmaEngine::RDMA>`), which carries the peer
-MR base and rkey instead of a local VA. Switching a workload from SDMA/URMA to
-RDMA is therefore a kernel contract change, not a configuration flip.
+RDMA path. The [A5 TMR L3 example](../examples/a5/tensormap_and_ringbuffer/rdma_deferred_completion_demo/)
+maps the peer view with `RdmaPeerTensor`, builds a shared
+`RdmaTget` or `RdmaTput` descriptor, and calls `send_request_entry` inside the
+AIV kernel. The backend uses the peer MR base and rkey to post the transfer.
 
 **Single-producer submission (caller precondition).** Simpler callers serialize
-submissions to a given peer/QP. The `rdma_deferred_completion_demo` uses
-inter-kernel marker dependencies to order its submissions to each peer. The
-pinned ISA reserves WQE slots through `QueueState::reserveHead` and can poll
-the CQ when a reservation needs more SQ or CQ capacity.
+submissions to a given peer/QP. In `rdma_deferred_completion_demo`, one AIV
+per rank posts a 256-byte PUT followed by a 256-byte GET on QP 0. The host
+checks both destinations after `Worker.run()` completes for both ranks.
+The pinned ISA reserves WQE slots through `QueueState::reserveHead` and can
+poll the CQ when a reservation needs more SQ or CQ capacity.
 
 **Completion consumption.** When registering a nonzero event, the AICore uses
 the pinned ISA to decode the queue row (`peer * qpNum + qp`) and target head.
