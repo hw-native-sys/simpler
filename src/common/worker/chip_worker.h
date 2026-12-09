@@ -99,6 +99,14 @@ public:
     using std::runtime_error::runtime_error;
 };
 
+// Physical communication windows were reclaimed, but removing old host-side
+// handshake marker files failed. New domain admission stays closed, while
+// callers and base teardown may treat window reclamation as confirmed.
+class CommMarkerCleanupError : public std::runtime_error {
+public:
+    using std::runtime_error::runtime_error;
+};
+
 class ChipWorker : public std::enable_shared_from_this<ChipWorker> {
 public:
     // Host-only identity of one native environment binding, including retained

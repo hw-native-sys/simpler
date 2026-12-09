@@ -729,10 +729,11 @@ def _run_borrowed_bringup(arch: str, runtime: str, device_id: int):
     rc = lib.rtSetDevice(device_id)
     assert rc == 0, f"rtSetDevice({device_id}) failed with {rc}"
 
-    ctx = lib.create_device_context()
-    assert ctx
+    ctx = None
     closed = False
     try:
+        ctx = lib.create_device_context()
+        assert ctx
         assert (
             lib.simpler_kernel_mode_init(
                 ctx,
@@ -771,11 +772,14 @@ def _run_borrowed_bringup(arch: str, runtime: str, device_id: int):
     finally:
         # Destroying after a clean close is allowed; an unclosed kernel
         # context would be refused and leaked instead.
-        if not closed:
-            closed = lib.finalize_device(ctx) == 0
-        lib.destroy_device_context(ctx)
-        if closed:
+        if not ctx:
             _reset_caller_device(lib, device_id)
+        else:
+            if not closed:
+                closed = lib.finalize_device(ctx) == 0
+            lib.destroy_device_context(ctx)
+            if closed:
+                _reset_caller_device(lib, device_id)
 
 
 @pytest.mark.parametrize(("arch", "runtime"), _ONBOARD_CASES)
@@ -2156,3 +2160,45 @@ def test_adopted_buffer_failed_release_keeps_borrow_guard():
         lib.device_release_caller_buffers_ctx(ctx, token, 0)
         assert lib.finalize_device(ctx) == 0
         lib.destroy_device_context(ctx)
+
+
+def test_borrowed_bringup_resets_device_when_context_creation_returns_null(monkeypatch):
+    events = []
+
+    class FakeLib:
+        def __init__(self, *, ctx_value, kernel_init_rc=0, finalize_rc=0):
+            self._ctx_value = ctx_value
+            self._kernel_init_rc = kernel_init_rc
+            self._finalize_rc = finalize_rc
+            self.rtSetDevice = lambda dev: (events.append(("set_device", dev)), 0)[1]
+            self.create_device_context = lambda: (events.append(("create_ctx", self._ctx_value)), self._ctx_value)[1]
+            self.simpler_kernel_mode_init = lambda *_a: (
+                events.append(("kernel_init", self._kernel_init_rc)),
+                self._kernel_init_rc,
+            )[1]
+            self.finalize_device = lambda c: (events.append(("finalize", c)), self._finalize_rc)[1]
+            self.destroy_device_context = lambda c: events.append(("destroy", c))
+            self.rtDeviceReset = lambda dev: (events.append(("reset", dev)), 0)[1]
+
+    monkeypatch.setattr(sys.modules[__name__], "_binaries", lambda _a, _r: (b"a", b"b", b"c"))
+
+    for null_ctx in (None, 0):
+        events.clear()
+        fake = FakeLib(ctx_value=null_ctx)
+        monkeypatch.setattr(sys.modules[__name__], "_load", lambda _a, _m, _r, f=fake: f)
+        with pytest.raises(AssertionError):
+            _run_borrowed_bringup("a5", "tensormap_and_ringbuffer", 3)
+        assert events == [("set_device", 3), ("create_ctx", null_ctx), ("reset", 3)]
+
+    events.clear()
+    fake_unclosed = FakeLib(ctx_value=0xBEEF, kernel_init_rc=-1, finalize_rc=-1)
+    monkeypatch.setattr(sys.modules[__name__], "_load", lambda _a, _m, _r, f=fake_unclosed: f)
+    with pytest.raises(AssertionError):
+        _run_borrowed_bringup("a5", "tensormap_and_ringbuffer", 3)
+    assert events == [
+        ("set_device", 3),
+        ("create_ctx", 0xBEEF),
+        ("kernel_init", -1),
+        ("finalize", 0xBEEF),
+        ("destroy", 0xBEEF),
+    ]

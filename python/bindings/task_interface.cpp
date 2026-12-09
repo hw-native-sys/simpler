@@ -2200,6 +2200,7 @@ NB_MODULE(_task_interface, m) {
     nb::exception<ExecutionContextRefused>(m, "ExecutionContextRefused", PyExc_RuntimeError);
     nb::exception<CoreSwimlaneCaptureFailed>(m, "CoreSwimlaneCaptureFailed", PyExc_RuntimeError);
     nb::exception<RunPreparationRefused>(m, "RunPreparationRefused", PyExc_RuntimeError);
+    nb::exception<CommMarkerCleanupError>(m, "CommMarkerCleanupError", PyExc_RuntimeError);
 
     // --- DataType enum ---
     nb::enum_<DataType>(m, "DataType")

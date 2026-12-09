@@ -2372,7 +2372,7 @@ TEST(NativeRunOperationLeaseTest, EnrolledReleaseAllowsDestroyOnMarkerCleanupFai
         worker.comm_destroy_fn_ = stub_destroy_comm;
 
         g_comm_rc = COMM_RECLAMATION_MARKER_CLEANUP_FAILED;
-        EXPECT_THROW(worker.comm_release_domain_windows(comm, 1, 2, 0), std::runtime_error);
+        EXPECT_THROW(worker.comm_release_domain_windows(comm, 1, 2, 0), CommMarkerCleanupError);
         EXPECT_EQ(finish_confirmed, 1);
         EXPECT_FALSE(worker.comm_reclamation_unconfirmed_);
         EXPECT_FALSE(worker.comm_cleanup_unconfirmed_);

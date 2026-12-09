@@ -3585,6 +3585,9 @@ void ChipWorker::release_domain_windows(
             throw std::runtime_error("comm allocation release is unconfirmed");
         }
     }
+    if (rc == COMM_RECLAMATION_MARKER_CLEANUP_FAILED) {
+        throw CommMarkerCleanupError(std::string(operation) + " marker cleanup failed with code " + std::to_string(rc));
+    }
     if (rc != 0) {
         throw std::runtime_error(std::string(operation) + " failed with code " + std::to_string(rc));
     }

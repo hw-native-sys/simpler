@@ -225,12 +225,14 @@ TEST(A5DomainReleaseHelper, TwoRankMarkerUnlinkFailureThroughChipWorkerAllowsDes
     fail_call = -1;
     const auto before_destroyed = destroyed_comms.load();
 
-    auto run_release = [&](int rank) -> std::string {
+    auto run_release = [&](int rank) -> std::pair<bool, std::string> {
         try {
             workers[rank].comm_release_domain_windows(comm_keys[rank], allocation_id, 2, rank);
-            return {};
+            return {false, {}};
+        } catch (const CommMarkerCleanupError &e) {
+            return {true, e.what()};
         } catch (const std::exception &e) {
-            return e.what();
+            return {false, e.what()};
         }
     };
     auto r0 = std::async(std::launch::async, [&] {
@@ -239,10 +241,12 @@ TEST(A5DomainReleaseHelper, TwoRankMarkerUnlinkFailureThroughChipWorkerAllowsDes
     auto r1 = std::async(std::launch::async, [&] {
         return run_release(1);
     });
-    const std::string err0 = r0.get();
-    const std::string err1 = r1.get();
+    const auto [is_marker_err0, err0] = r0.get();
+    const auto [is_marker_err1, err1] = r1.get();
 
     EXPECT_TRUE(err1.empty()) << err1;
+    EXPECT_FALSE(is_marker_err1);
+    EXPECT_TRUE(is_marker_err0) << err0;
     EXPECT_NE(err0.find(std::to_string(COMM_RECLAMATION_MARKER_CLEANUP_FAILED)), std::string::npos) << err0;
     EXPECT_EQ(err0.find("unconfirmed"), std::string::npos) << err0;
 
@@ -701,5 +705,159 @@ TEST(A5DomainReleaseHelper, PeerCleanupFailureAbortsReleaseAndDestroyBarriersWit
     EXPECT_FALSE(calls.empty());
     EXPECT_TRUE(healthy_retire_peer.cleanup_failed);
 
+    std::filesystem::remove_all(directory);
+}
+
+TEST(A5DomainReleaseHelper, WorkerPreBackendRejectionNotifiesProductionA5AndAbortsHealthyPeerRelease) {
+    const auto directory =
+        std::filesystem::temp_directory_path() / ("simpler_a5_worker_reject_" + std::to_string(getpid()));
+    std::filesystem::remove_all(directory);
+    ASSERT_TRUE(std::filesystem::create_directory(directory));
+    const std::string rootinfo = (directory / "root.bin").string();
+    const auto wait_for_file = [](const std::string &path) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (!std::filesystem::exists(path)) {
+            if (std::chrono::steady_clock::now() >= deadline) return false;
+        }
+        return true;
+    };
+
+    constexpr uint64_t token = 0x9c;
+    constexpr uint64_t allocation_id = 7;
+
+    struct EnrolledState {
+        std::mutex mu;
+        int dummy_ctx{0};
+        bool release_begun{false};
+        int release_confirmed{-1};
+    };
+    static EnrolledState *enrolled_states[2]{nullptr, nullptr};
+    EnrolledState states[2];
+    enrolled_states[0] = &states[0];
+    enrolled_states[1] = &states[1];
+
+    int dummy_local_bufs[2]{0, 0};
+    int dummy_peer_bufs[2]{0, 0};
+    CommHandle_ *handles[2]{nullptr, nullptr};
+    uint64_t comm_keys[2]{0, 0};
+    ChipWorker workers[2];
+
+    for (int rank = 0; rank < 2; ++rank) {
+        auto *handle = new CommHandle_{};
+        handle->rank = rank;
+        handle->nranks = 2;
+        handle->rootinfo_path = rootinfo;
+        handle->run_token = token;
+        handle->hccl_comm = reinterpret_cast<HcclComm>(static_cast<uintptr_t>(0x300 + rank));
+        auto allocation = std::make_unique<DomainAllocation>();
+        allocation->rank = rank;
+        allocation->nranks = 2;
+        allocation->initialized = true;
+        allocation->local_mapped = true;
+        allocation->local_buf = &dummy_local_bufs[rank];
+        allocation->own_handle = reinterpret_cast<aclrtDrvMemHandle>(&dummy_local_bufs[rank]);
+        allocation->peer_windows.push_back(
+            {&dummy_peer_bufs[rank], reinterpret_cast<aclrtDrvMemHandle>(&dummy_peer_bufs[rank]), true}
+        );
+        handle->domain_allocations.emplace(allocation_id, std::move(allocation));
+        handles[rank] = handle;
+        comm_keys[rank] = reinterpret_cast<uint64_t>(handle);
+
+        ChipWorker &w = workers[rank];
+        w.initialized_ = true;
+        w.device_ctx_ = &states[rank].dummy_ctx;
+        w.destroy_device_context_fn_ = [](void *) {};
+        w.finalize_device_fn_ = [](void *) {
+            return 0;
+        };
+        ASSERT_NE(w.create_comm_session(handle, nullptr, true), nullptr);
+        w.base_comm_handle_ = comm_keys[rank];
+        w.comm_release_domain_windows_fn_ = [](void *h, uint64_t id, size_t n, uint32_t r) {
+            return comm_release_domain_windows(static_cast<CommHandle>(h), id, n, r);
+        };
+        w.comm_destroy_fn_ = [](void *h) {
+            return comm_destroy(static_cast<CommHandle>(h));
+        };
+        w.comm_notify_cleanup_failed_fn_ = [](void *h) {
+            comm_notify_cleanup_failed(static_cast<CommHandle>(h));
+        };
+        w.device_domain_owner_registered_ctx_fn_ = [](void *, uint64_t, uint64_t id) -> int {
+            return id == allocation_id ? 1 : 0;
+        };
+        w.device_begin_domain_release_ctx_fn_ = [](void *ctx, uint64_t, uint64_t) -> int {
+            EnrolledState *state = (ctx == &enrolled_states[0]->dummy_ctx) ? enrolled_states[0] : enrolled_states[1];
+            std::lock_guard<std::mutex> lock(state->mu);
+            state->release_begun = true;
+            return 0;
+        };
+        w.device_finish_domain_release_ctx_fn_ = [](void *ctx, uint64_t, uint64_t, int confirmed) -> int {
+            EnrolledState *state = (ctx == &enrolled_states[0]->dummy_ctx) ? enrolled_states[0] : enrolled_states[1];
+            std::lock_guard<std::mutex> lock(state->mu);
+            state->release_confirmed = confirmed;
+            return 0;
+        };
+    }
+
+    auto bad_run = std::make_unique<ChipWorker::NativeRunEntry>();
+    bad_run->run_epoch = 1;
+    bad_run->phase = ChipWorker::NativeRunPhase::LAUNCHED;
+    bad_run->destruction_unknown = true;
+    workers[1].native_runs_.emplace(1, std::move(bad_run));
+    ASSERT_TRUE(workers[1].has_isolated_native_run());
+    ASSERT_GT(workers[1].unproven_native_run_count(), 0U);
+
+    {
+        std::lock_guard<std::mutex> lock(stub_mu);
+        calls.clear();
+    }
+    fail_call = -1;
+
+    auto healthy_future = std::async(std::launch::async, [&]() -> std::string {
+        try {
+            workers[0].comm_release_domain_windows(comm_keys[0], allocation_id, 2, 0);
+            return {};
+        } catch (const std::exception &e) {
+            return e.what();
+        }
+    });
+
+    const bool healthy_entered =
+        wait_for_file(barrier_marker_path(rootinfo, token, domain_barrier_tag(allocation_id, "release"), 0));
+    if (!healthy_entered) comm_notify_cleanup_failed(handles[1]);
+    ASSERT_TRUE(healthy_entered);
+
+    const auto start = std::chrono::steady_clock::now();
+    std::string failed_err;
+    try {
+        workers[1].comm_release_domain_windows(comm_keys[1], allocation_id, 2, 1);
+    } catch (const std::exception &e) {
+        failed_err = e.what();
+    }
+    EXPECT_NE(failed_err.find("communication resource reclamation is unconfirmed"), std::string::npos) << failed_err;
+    EXPECT_FALSE(
+        std::filesystem::exists(barrier_marker_path(rootinfo, token, domain_barrier_tag(allocation_id, "release"), 1))
+    );
+    EXPECT_TRUE(std::filesystem::exists(file_marker_handshake::failure_path(rootinfo, token)));
+
+    const std::string healthy_err = healthy_future.get();
+    const auto elapsed_ms =
+        std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - start).count();
+    EXPECT_LT(elapsed_ms, 1000);
+    EXPECT_NE(healthy_err.find("comm allocation release is unconfirmed"), std::string::npos) << healthy_err;
+    EXPECT_TRUE(states[0].release_begun);
+    EXPECT_EQ(states[0].release_confirmed, 0);
+    EXPECT_FALSE(states[1].release_begun);
+    EXPECT_TRUE(calls.empty());
+    EXPECT_EQ(handles[0]->domain_allocations.count(allocation_id), 1U);
+    EXPECT_EQ(handles[1]->domain_allocations.count(allocation_id), 1U);
+    EXPECT_TRUE(handles[0]->cleanup_failed);
+    EXPECT_TRUE(handles[1]->cleanup_failed);
+
+    for (int rank = 0; rank < 2; ++rank) {
+        workers[rank].native_runs_.clear();
+        workers[rank].comm_sessions_.clear();
+        workers[rank].finalized_ = true;
+        delete handles[rank];
+    }
     std::filesystem::remove_all(directory);
 }
