@@ -66,7 +66,7 @@ REPLAY=/path/to/simpler/.claude/skills/dsv41-scheduler-benchmark/scripts/lib_b8_
 PYTHON="$(command -v python)"
 CASE=dsv4.1-flash-decode-swa-b8-s4-128k
 BUNDLE="/path/on/experiment-host/results/$CASE"
-DEVS=0  # Choose one card for SWA or two comma-separated cards for MoE.
+DEVICE_NUM=1  # SWA uses one card. Use the selected manifest entry's device_count for other cases.
 args=(--lib "$LIB" --case "$CASE" --bundle "$BUNDLE")
 "$PYTHON" "$REPLAY" prepare "${args[@]}"
 ```
@@ -83,8 +83,8 @@ for key in PYPTO_SRC PTO_ISA_COMMIT PTOAS_ROOT; do
 done
 printf -v lib_dir '%q' "$LIB"
 printf -v replay_cmd '%q ' env "${replay_env[@]}" "$PYTHON" "$REPLAY" replay "${args[@]}"
-task-submit --device "$DEVS" --timeout 3600 --max-time 1800 \
-    --run "cd $lib_dir && source activate.sh && $replay_cmd"
+task-submit --device auto --device-num "$DEVICE_NUM" --timeout 3600 --max-time 1800 \
+    --run "cd $lib_dir && source activate.sh && printf 'TASK_DEVICE=%s\\n' \"\$TASK_DEVICE\" && $replay_cmd"
 ```
 
 The replay calls `golden.run` with the recorded `runtime_dir`, frozen

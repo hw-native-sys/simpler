@@ -109,6 +109,23 @@ native Markov path publishes proposals into it. Record the initial prefix and ac
 for every rank. Use the selected Lib manifest sampling for daily parity
 and record shorter sampling explicitly.
 
+## Paired scheduler comparisons
+
+Freeze the same inputs and business kernels for both runtime versions and
+prepare both on CPU. For a scheduler A/B, keep the same physical cards and
+rank mapping across all passes. Warm up within each pass and collect five
+timed dispatches per pass in A, B, B, A order. The
+[onboard reservation rule](../../../rules/running-onboard.md) requires
+a separate submission for each pass on the shared queue. Record each
+pass's `TASK_DEVICE` and keep its warmup samples out of the comparison.
+
+Before each measured dispatch, synchronize all participating ranks on the
+device. Start the measured interval after the synchronized release, and
+retain evidence that every rank passed the gate for that dispatch. The
+[device-start gate](../scripts/device_start_gate.py) covers EP2. For EP8,
+use a verified eight-rank gate and retain matching evidence for all eight
+ranks. Label timings without this evidence as diagnostic.
+
 ## Timing, trace and Ideal
 
 For unprofiled benchmark samples, report each rank's median after summing
