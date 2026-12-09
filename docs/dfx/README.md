@@ -121,10 +121,10 @@ kernel, the collector places a reserved trace word just behind each participatin
 core's start cursor, outside the tail that an early wrap can skip.
 After copying the range, the host reads that word again. If it changed, or if
 the selected range itself includes the word, the host discards that core's
-bytes and marks its capture incomplete (`capture_error=3`). A window
-starting at a task cursor can contain only STATE records. Their cycle deltas give
-timing relative to that core's cursor. The standard converter needs a hardware
-START_STAMP for an absolute timeline.
+bytes and marks its capture incomplete (`capture_error=3`). A window starting at
+a task cursor can begin with STATE records before a hardware START_STAMP. The
+offline converter places the first observed STATE at zero for that physical
+sub-core and adds the cycle deltas of subsequent STATE records in that sequence.
 On a level-3 worker with local chip children, call `worker.flush_diagnostics()`
 before reading retained files. For a level-2 worker with retained collection,
 read the files after `worker.close()` returns. An ordinary worker stops its
@@ -141,25 +141,33 @@ even if transport completed. The capture file still contains diagnostic metadata
 A healthy worker can collect again on its next run.
 
 After the runtime has finished publishing the capture, use the Core Swimlane tool
-to decode it offline. Set `OUTPUT_PREFIX` to the capture's output prefix. This command
-decodes run epoch 1 and writes a Chrome Trace Event JSON file.
+and the A5 decoder built with that tool to decode it offline. Set `OUTPUT_PREFIX`
+to the capture's output prefix. This command decodes run epoch 1.
 
 ```bash
 python -m simpler_setup.tools.core_swimlane convert "$OUTPUT_PREFIX/core_swimlane/raw/run_1/core_swimlane.bin" \
     --decoder-library build/lib/a5/onboard/tensormap_and_ringbuffer/libhost_runtime.so
 ```
 
-Open the generated `core_swimlane.json` in Perfetto or a compatible trace
-viewer as a standalone timeline. Hardware timestamps use the absolute device system
-counter. The chip swimlane uses a time origin relative to the capture or maps
-device timestamps onto the host timeline. To combine them, establish an explicit
-clock mapping and check the first and last known tasks in a paired capture.
+Open each generated JSON file individually in Perfetto or a compatible trace
+viewer. The converter reports the paths it wrote.
 
-The offline tool reads the clock and completeness metadata from the capture file
-and uses the supplied A5 Host runtime library to decode samples. If only some
-core clocks are available, the trace keeps their timed intervals and lists
-the remaining core IDs in `metadata.untimed_cores`. If every exported core lacks
-a clock, conversion fails.
+- `core_swimlane.json` contains intervals anchored by hardware START_STAMP
+  records and uses the device system counter. The Chip Swimlane uses a time
+  origin relative to the capture or maps device timestamps onto the Host
+  timeline. Combining these traces requires an explicit clock mapping checked
+  against known tasks in a paired capture.
+- `core_swimlane.relative-*/core_<physical-id>.json` contains one trace per
+  physical sub-core with an initial STATE sequence. Its zero is local to that
+  file. Use these traces to inspect durations and pipeline overlap within one
+  sub-core. Each file labels its clock domain as `core_relative`.
+
+`--output` sets the anchored trace path and the basename for the relative trace
+directory. A capture with only relative timing writes the per-core files.
+
+If some sampled cores lack a clock frequency, the converter exports the cores
+it can time and reports the remaining core IDs. If every sampled core lacks a
+frequency, conversion fails.
 
 Capture copies data only after execution and is intended for small kernels.
 Long runs can overwrite the ring and lose samples. Inspect the trace completeness

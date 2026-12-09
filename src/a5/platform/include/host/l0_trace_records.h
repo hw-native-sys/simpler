@@ -15,16 +15,17 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <optional>
 #include <vector>
 
 enum class L0TraceKind : uint8_t { StartStamp, State, MarkStamp, Unknown, EndFlag };
 
 struct L0TraceEvent {
     L0TraceKind kind;
-    uint64_t anchor_syscnt;
+    std::optional<uint64_t> anchor_syscnt;
     uint64_t elapsed_cycles;
     uint32_t raw_word;
-    uint16_t block_id;
+    std::optional<uint16_t> block_id;
     uint16_t payload;
     uint8_t ctrl_type;
 };
@@ -32,6 +33,7 @@ struct L0TraceEvent {
 struct L0TraceStats {
     uint64_t start_stamps{0};
     uint64_t states{0};
+    uint64_t relative_states{0};
     uint64_t mark_stamps{0};
     uint64_t unknown{0};
     uint64_t fillers{0};
@@ -43,14 +45,14 @@ struct L0TraceStats {
     uint64_t incomplete_start_groups{0};
 
     bool structurally_complete() const {
-        return start_stamps > 0 && malformed_start_groups == 0 && words_without_start == 0 && trailing_bytes == 0 &&
-               incomplete_start_groups == 0 && unexpected_fillers == 0 && unknown == 0;
+        return (start_stamps > 0 || relative_states > 0) && malformed_start_groups == 0 && words_without_start == 0 &&
+               trailing_bytes == 0 && incomplete_start_groups == 0 && unexpected_fillers == 0 && unknown == 0;
     }
 };
 
 // Decodes a single physical sub-core's GM byte stream. The caller supplies
 // ranges in write order, including a wrapped range split at the ring boundary.
-// It does not infer task ownership or silently discard STATE records.
+// An initial STATE prefix uses cycles relative to the first observed sample.
 class L0TraceDecoder {
 public:
     template <typename Emit>
@@ -80,17 +82,20 @@ private:
     template <typename Emit>
     void accept_word(uint32_t word, Emit &emit) {
         const uint8_t ctrl = static_cast<uint8_t>(word >> 28);
+        if (ctrl != 15) relative_prefix_ = false;
         if (word == 0xEFFFFFFFu || word == 0xDDDDDDDDu) {
             if (start_words_used_ != 0) {
                 ++stats_.malformed_start_groups;
                 start_words_used_ = 0;
-                have_start_ = false;
+                anchor_syscnt_.reset();
+                block_id_.reset();
             }
             if (word == 0xEFFFFFFFu) {
                 ++stats_.end_flags;
                 after_end_ = true;
-                have_start_ = false;
                 emit(L0TraceEvent{L0TraceKind::EndFlag, anchor_syscnt_, elapsed_cycles_, word, block_id_, 0, 14});
+                anchor_syscnt_.reset();
+                block_id_.reset();
             } else {
                 ++stats_.fillers;
                 if (!after_end_) ++stats_.unexpected_fillers;
@@ -101,14 +106,14 @@ private:
             if (ctrl == 14) {
                 start_words_[start_words_used_++] = word;
                 if (start_words_used_ == start_words_.size()) {
-                    anchor_syscnt_ = 0;
+                    uint64_t anchor_syscnt = 0;
                     for (int i = 3; i >= 0; --i)
-                        anchor_syscnt_ = (anchor_syscnt_ << 16) | (start_words_[i] & 0xffffu);
+                        anchor_syscnt = (anchor_syscnt << 16) | (start_words_[i] & 0xffffu);
+                    anchor_syscnt_ = anchor_syscnt;
                     block_id_ = static_cast<uint16_t>(
                         ((start_words_[1] >> 16) & 0xffu) << 8 | ((start_words_[0] >> 16) & 0xffu)
                     );
                     elapsed_cycles_ = 0;
-                    have_start_ = true;
                     start_words_used_ = 0;
                     ++stats_.start_stamps;
                     emit(L0TraceEvent{L0TraceKind::StartStamp, anchor_syscnt_, 0, word, block_id_, 0, 14});
@@ -117,7 +122,8 @@ private:
             }
             ++stats_.malformed_start_groups;
             start_words_used_ = 0;
-            have_start_ = false;
+            anchor_syscnt_.reset();
+            block_id_.reset();
         }
         after_end_ = false;
         if (ctrl == 14) {
@@ -125,11 +131,12 @@ private:
             start_words_used_ = 1;
             return;
         }
-        if (!have_start_) {
+        if (!anchor_syscnt_ && !relative_prefix_) {
             ++stats_.words_without_start;
             return;
         }
-        elapsed_cycles_ += word & 0xffffu;
+        if (!relative_prefix_ || stats_.relative_states > 0) elapsed_cycles_ += word & 0xffffu;
+        if (relative_prefix_) ++stats_.relative_states;
         const auto kind = ctrl <= 6 ? L0TraceKind::MarkStamp : ctrl == 15 ? L0TraceKind::State : L0TraceKind::Unknown;
         if (kind == L0TraceKind::MarkStamp) ++stats_.mark_stamps;
         else if (kind == L0TraceKind::State) ++stats_.states;
@@ -146,19 +153,19 @@ private:
     size_t word_bytes_used_{0};
     std::array<uint32_t, 4> start_words_{};
     size_t start_words_used_{0};
-    uint64_t anchor_syscnt_{0};
+    std::optional<uint64_t> anchor_syscnt_;
     uint64_t elapsed_cycles_{0};
-    uint16_t block_id_{0};
-    bool have_start_{false};
+    std::optional<uint16_t> block_id_;
+    bool relative_prefix_{true};
     bool after_end_{false};
     L0TraceStats stats_{};
 };
 
 struct L0BusyInterval {
-    uint64_t anchor_syscnt;
+    std::optional<uint64_t> anchor_syscnt;
     uint64_t start_cycles;
     uint64_t end_cycles;
-    uint16_t block_id;
+    std::optional<uint16_t> block_id;
     uint8_t lane;
     uint8_t clip_flags;  // bit 0: start clipped; bit 1: end clipped
 };
@@ -187,6 +194,11 @@ public:
             if (active_) last_cycles_ = event.elapsed_cycles;
             close_segment(emit);
             return;
+        }
+        if (!active_ && event.kind == L0TraceKind::State && !event.anchor_syscnt) {
+            anchor_syscnt_.reset();
+            block_id_.reset();
+            active_ = true;
         }
         if (!active_) return;
         last_cycles_ = event.elapsed_cycles;
@@ -249,9 +261,9 @@ private:
     std::array<LaneState, 7> lanes_{};
     std::array<uint64_t, 7> starts_{};
     std::array<bool, 7> start_clipped_{};
-    uint64_t anchor_syscnt_{0};
+    std::optional<uint64_t> anchor_syscnt_;
     uint64_t last_cycles_{0};
-    uint16_t block_id_{0};
+    std::optional<uint16_t> block_id_;
     bool active_{false};
     L0BusyIntervalStats stats_{};
 };

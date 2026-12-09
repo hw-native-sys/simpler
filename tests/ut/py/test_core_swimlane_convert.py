@@ -105,6 +105,7 @@ def test_core_swimlane_convert_reads_raw_capture(capture, decoder_library):
     assert trace["metadata"]["format"] == "simpler_a5_core_swimlane_v1"
     assert trace["metadata"]["run_epoch"] == 42
     assert trace["metadata"]["capture_complete"] is True
+    assert trace["metadata"]["clock_domain"] == "device_syscnt"
     [interval] = trace["traceEvents"]
     assert interval["name"] == "SCALAR"
     assert interval["args"]["physical_core_id"] == 107
@@ -112,6 +113,70 @@ def test_core_swimlane_convert_reads_raw_capture(capture, decoder_library):
     assert interval["dur"] == pytest.approx(5 / 1500)
     assert sorted(capture.parent.iterdir()) == [capture, output]
     assert capture.read_bytes() == published
+
+
+def test_core_swimlane_convert_gives_each_unanchored_core_its_own_trace(
+    capture, capture_metadata, decoder_library, capsys
+):
+    # The first delta precedes the first observed STATE. The last STATE
+    # closes the visible part of VECTOR and opens an end-clipped SCALAR.
+    states = struct.pack("<4I", 0xF0020064, 0xF002006E, 0xF0010028, 0xF001001E)
+    first = dict(capture_metadata["cores"][0], raw_bytes=len(states))
+    capture_metadata["cores"] = [first, dict(first, physical_core_id=2, core_type=2)]
+    write_capture(capture, states * 2, capture_metadata)
+
+    core_swimlane.main(["convert", str(capture), "--decoder-library", str(decoder_library)])
+
+    assert not capture.with_suffix(".json").exists()
+    [relative_dir] = capture.parent.glob("core_swimlane.relative-*")
+    assert "relative" in capsys.readouterr().out
+    assert {path.name for path in relative_dir.iterdir()} == {"core_107.json", "core_2.json"}
+    for core_id, cycles_per_us in ((107, 1500), (2, 1200)):
+        trace = json.loads((relative_dir / f"core_{core_id}.json").read_text())
+        assert trace["metadata"]["clock_domain"] == "core_relative"
+        assert trace["metadata"]["physical_core_id"] == core_id
+        assert trace["metadata"]["decode_complete"] is True
+        assert trace["metadata"]["capture_complete"] is True
+        intervals = [event for event in trace["traceEvents"] if event["ph"] == "X"]
+        assert [event["name"] for event in intervals] == ["VECTOR", "SCALAR"]
+        assert [event["ts"] for event in intervals] == pytest.approx([0, 150 / cycles_per_us])
+        assert [event["dur"] for event in intervals] == pytest.approx([150 / cycles_per_us, 30 / cycles_per_us])
+        assert [event["args"]["clip_flags"] for event in intervals] == [1, 2]
+        assert all(event["args"]["physical_core_id"] == core_id for event in intervals)
+        assert all("block_id" not in event["args"] for event in intervals)
+
+
+@pytest.mark.parametrize("anchored_busy", [True, False])
+def test_core_swimlane_convert_keeps_a_zero_counter_anchor_separate_from_an_initial_state_prefix(
+    capture, raw_data, capture_metadata, decoder_library, anchored_busy
+):
+    relative = struct.pack("<3I", 0xF0000005, 0xF0020005, 0xF0000005)
+    anchored = struct.pack("<I", 0xE0000000) + raw_data[4:]
+    if not anchored_busy:
+        anchored = anchored[:16] + struct.pack("<2I", 0xF0000005, 0xEFFFFFFF)
+    capture_metadata["cores"][0]["raw_bytes"] = len(relative) + len(anchored)
+    write_capture(capture, relative + anchored, capture_metadata)
+    output = capture.parent / "custom" / "trace.json"
+
+    core_swimlane.main(["convert", str(capture), "--decoder-library", str(decoder_library), "-o", str(output)])
+
+    trace = json.loads(output.read_text())
+    assert trace["metadata"]["clock_domain"] == "device_syscnt"
+    assert trace["metadata"]["decode_complete"] is True
+    if anchored_busy:
+        [interval] = trace["traceEvents"]
+        assert interval["name"] == "SCALAR"
+        assert interval["ts"] == pytest.approx(10 / 1500)
+        assert interval["args"]["block_id"] == 0
+    else:
+        assert trace["traceEvents"] == []
+    [relative_dir] = output.parent.glob("trace.relative-*")
+    relative_trace = json.loads((relative_dir / "core_107.json").read_text())
+    assert relative_trace["metadata"]["clock_domain"] == "core_relative"
+    [relative_interval] = [event for event in relative_trace["traceEvents"] if event["ph"] == "X"]
+    assert relative_interval["name"] == "VECTOR"
+    assert relative_interval["ts"] == pytest.approx(5 / 1500)
+    assert relative_interval["dur"] == pytest.approx(5 / 1500)
 
 
 def test_core_swimlane_convert_uses_metadata_order_and_marks_incomplete_cores(
@@ -137,6 +202,22 @@ def test_core_swimlane_convert_uses_metadata_order_and_marks_incomplete_cores(
     assert "capture incomplete" in capsys.readouterr().err
     assert [interval["args"]["physical_core_id"] for interval in trace["traceEvents"]] == [107, 2]
     assert trace["traceEvents"][1]["ts"] == pytest.approx(2 + 10 / 1200)
+
+
+def test_core_swimlane_convert_rolls_back_relative_outputs_if_anchored_publication_fails(
+    capture, raw_data, capture_metadata, decoder_library
+):
+    mixed = struct.pack("<2I", 0xF0020005, 0xF0000005) + raw_data
+    capture_metadata["cores"][0]["raw_bytes"] = len(mixed)
+    write_capture(capture, mixed, capture_metadata)
+    output = capture.with_suffix(".json")
+    output.mkdir()
+
+    with pytest.raises(SystemExit) as error:
+        core_swimlane.main(["convert", str(capture), "--decoder-library", str(decoder_library)])
+
+    assert error.value.code == 1
+    assert sorted(capture.parent.iterdir()) == [capture, output]
 
 
 def test_core_swimlane_convert_rejects_capture_as_output(capture, decoder_library, capsys):
