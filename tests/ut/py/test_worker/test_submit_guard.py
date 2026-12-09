@@ -33,7 +33,7 @@ def _rw_handle(nbytes=256):
 
 
 def _run(orch_fn):
-    w = Worker(level=3, num_sub_workers=1)
+    w = Worker(level=3, num_sub_workers=1, l2_transport="mailbox")
     sub = w.register(lambda args: None)
     w.init()
     try:

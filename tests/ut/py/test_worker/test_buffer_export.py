@@ -8,18 +8,35 @@
 # -----------------------------------------------------------------------------------------------------------
 """Public export recovery uses the same lease API as normal retirement."""
 
+import struct
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
-from simpler.buffer_export import BufferExportError
+from simpler import remote_l3_session
+from simpler.buffer_export import _MPI_LEASE_REQUEST, BufferExport, BufferExportError
+from simpler.comm_provider import RegionControlError
+from simpler.comm_provider_control import parse_request
+from simpler.remote_l3_protocol import (
+    CallableKind,
+    ControlName,
+    Frame,
+    FrameHeader,
+    FrameType,
+    RemoteAddressSpace,
+    decode_frame,
+)
+from simpler.remote_l3_session import _RemoteBufferEntry
+from simpler.task_interface import CallConfig, TaskArgs
+from simpler.worker import Worker
 
-from ._harness import _FakeChipImpl, fake_chip_l3
+from ._harness import _FakeChipImpl, fake_chip_l3, install_fake_chip
 
 
-@pytest.mark.parametrize("failure", ["retain-before", "retain-after", "release-before", "release-after"])
-def test_export_lease_lifetime_and_recovery(monkeypatch, failure):
-    operations = []
-
+@pytest.fixture
+def shareable_storage(monkeypatch):
     def allocate(chip, size):
         base = chip.malloc(size)
         return SimpleNamespace(device_addr=base, mapping_bytes=4096, shareable_handle=base + 1)
@@ -27,6 +44,11 @@ def test_export_lease_lifetime_and_recovery(monkeypatch, failure):
     monkeypatch.setattr(_FakeChipImpl, "device_id", 0, raising=False)
     monkeypatch.setattr(_FakeChipImpl, "_malloc_shareable", allocate, raising=False)
     monkeypatch.setattr(_FakeChipImpl, "_vmm_borrow", lambda *args: None, raising=False)
+
+
+@pytest.mark.parametrize("failure", ["retain-before", "retain-after", "release-before", "release-after"])
+def test_export_lease_lifetime_and_recovery(monkeypatch, shareable_storage, failure):
+    operations = []
     with fake_chip_l3(monkeypatch) as owner:
         original = owner._vmm_request
 
@@ -71,3 +93,223 @@ def test_export_lease_lifetime_and_recovery(monkeypatch, failure):
         owner.release_export(exported)
         assert operations == ([1, 2] if failure.startswith("retain") else [2])
         memory.free(root)
+
+
+def test_mpi_retirement_releases_an_unconfirmed_lease_without_replaying_retain(monkeypatch, shareable_storage):
+    with fake_chip_l3(monkeypatch) as owner:
+        memory = owner.device_memory(worker_id=0)
+        buffer = memory.malloc(512, exportable=True)
+        entry = _RemoteBufferEntry(buffer, 512, 1, RemoteAddressSpace.REMOTE_DEVICE, owner=owner)
+        token = (1 << 63) + 1
+        exported = BufferExport(b"returned export descriptor", token + 1, 0, 1, 4096)
+        retired = []
+
+        def unconfirmed(_buffer):
+            raise BufferExportError(exported)
+
+        def retire(lease):
+            retired.append(lease)
+
+        monkeypatch.setattr(owner, "export_buffer", unconfirmed)
+        monkeypatch.setattr(owner, "release_export", retire)
+        with pytest.raises(BufferExportError):
+            entry.change_export_lease(token, retain=True)
+        assert entry.export_leases == {token: exported}
+        entry.change_export_lease(token, retain=False)
+        entry.change_export_lease(token, retain=False)
+        assert retired == [exported]
+        assert not entry.export_leases
+        with pytest.raises(ValueError, match="new export token"):
+            entry.change_export_lease(token, retain=True)
+        memory.free(buffer)
+
+
+@pytest.mark.parametrize("retain", [True, False], ids=["export", "release"])
+def test_mpi_export_control_fence_precedes_chip_lock(monkeypatch, shareable_storage, retain):
+    reached_fence = Event()
+    with fake_chip_l3(monkeypatch) as owner:
+        memory = owner.device_memory(worker_id=0)
+        buffer = memory.malloc(512, exportable=True)
+        registered = owner._child_alloc.get(buffer.identity)
+        assert registered is not None
+        registered._remote_ref = (1, 1)
+        owner._mpi_device_allocations.add(buffer.identity)
+        actions = []
+
+        def send_lease(worker_id, control, payload):
+            assert worker_id == 0 and control == ControlName.LEASE_L2_DEVICE_BUFFER
+            actions.append(_MPI_LEASE_REQUEST.unpack(payload)[-1])
+            return b""
+
+        monkeypatch.setattr(owner, "_mpi_device_control", send_lease)
+        exported = None if retain else owner.export_buffer(buffer)
+        admission = owner._device_control_admission
+
+        def observe_fence(api, **kwargs):
+            reached_fence.set()
+            return admission(api, **kwargs)
+
+        try:
+            with monkeypatch.context() as patch, ThreadPoolExecutor(max_workers=1) as executor:
+                patch.setattr(owner, "_device_control_admission", observe_fence)
+                # The graph builder owns admission and must still be able to take the chip lock.
+                with owner._submit_mu.exclusive():
+                    future = (
+                        executor.submit(owner.export_buffer, buffer)
+                        if exported is None
+                        else executor.submit(owner.release_export, exported)
+                    )
+                    assert reached_fence.wait(timeout=5)
+                    chip_lock = owner._child_prov_worker_lock(0)
+                    acquired = chip_lock.acquire(blocking=False)
+                    if acquired:
+                        chip_lock.release()
+                result = future.result(timeout=5)
+            if retain:
+                exported = result
+        finally:
+            if retain and exported is not None:
+                owner.release_export(exported)
+            owner._mpi_device_allocations.remove(buffer.identity)
+            memory.free(buffer)
+        assert acquired, "a lease operation held the chip lock while waiting on graph admission"
+        assert actions == [1, 0]
+
+
+@pytest.mark.parametrize("failure", ["ordered-cleanup", "delegated-region"])
+def test_mpi_export_retires_after_host_cleanup_failure(monkeypatch, shareable_storage, failure):
+    with fake_chip_l3(monkeypatch, device_ids=(0, 1)) as owner:
+        memory = owner.device_memory(worker_id=0)
+        buffer = memory.malloc(512, exportable=True)
+        registered = owner._child_alloc.get(buffer.identity)
+        assert registered is not None
+        registered._remote_ref = (1, 1)
+        owner._mpi_device_allocations.add(buffer.identity)
+        external_mapping = True
+        lose_release_reply = False
+        remote_tokens = set()
+
+        def send_lease(worker_id, control, payload):
+            assert worker_id == 0 and control == ControlName.LEASE_L2_DEVICE_BUFFER
+            buffer_id, generation, token, retain = _MPI_LEASE_REQUEST.unpack(payload)
+            assert (buffer_id, generation) == (1, 1)
+            if retain:
+                remote_tokens.add(token)
+            else:
+                assert not external_mapping
+                remote_tokens.discard(token)
+                if lose_release_reply:
+                    raise TimeoutError("injected lost release reply")
+            return b""
+
+        monkeypatch.setattr(owner, "_mpi_device_control", send_lease)
+        exported = owner.export_buffer(buffer)
+        retired = False
+        try:
+            if failure == "delegated-region":
+
+                def malformed_reply(staged):
+                    assert parse_request(staged).provider_path == b"L3/L2[1]"
+                    staged[:] = bytes(len(staged))
+
+                monkeypatch.setattr(owner, "_exchange_delegated_region", malformed_reply)
+                with pytest.raises(RegionControlError, match="unsupported delegated-region version"):
+                    owner.run(
+                        lambda orch, _args, _cfg: orch.create_worker_chip_region(
+                            worker_id=1, payload_bytes=512, counter_bytes=64
+                        )
+                    )
+            else:
+                owner._record_unreclaimable("injected unconfirmed domain cleanup")
+            with pytest.raises(RuntimeError, match="no further work is admitted"):
+                owner.export_buffer(buffer)
+            with pytest.raises(RuntimeError, match="external buffer exports"):
+                owner.close()
+
+            external_mapping = False
+            lose_release_reply = True
+            with pytest.raises(TimeoutError, match="lost release reply"):
+                owner.release_export(exported)
+            with pytest.raises(RuntimeError, match="external buffer exports"):
+                owner.close()
+            lose_release_reply = False
+            owner.release_export(exported)
+            retired = True
+            owner.check_exports_retired()
+            assert not remote_tokens
+            with pytest.raises(RuntimeError, match="no further work is admitted"):
+                memory.malloc(512)
+            owner.close()
+        finally:
+            if not retired:
+                # Recover the fake device when the tested cleanup path is broken.
+                external_mapping = False
+                lose_release_reply = False
+                owner._ordered_cleanup_error = None
+                owner._delegated_session_fatal = None
+                owner.release_export(exported)
+
+
+def test_mpi_l2_can_release_export_after_task_failure(monkeypatch, shareable_storage):
+    digest = bytes.fromhex("ab" * 32)
+    export_token = (1 << 63) + 1
+    replies = []
+
+    def control(sequence, name, payload):
+        return Frame(
+            FrameHeader(FrameType.CONTROL, 1, 0, sequence), struct.pack("<III", name, 1, len(payload)) + payload
+        )
+
+    def lease(sequence, token, *, retain):
+        return control(sequence, ControlName.LEASE_L2_DEVICE_BUFFER, _MPI_LEASE_REQUEST.pack(1, 1, token, int(retain)))
+
+    # The consumer releases only after it has unmapped. Replay must be safe if the release reply was lost.
+    frames = iter(
+        (
+            control(1, ControlName.ALLOC_SHARED_L2_DEVICE_BUFFER, struct.pack("<Q", 512)),
+            lease(2, export_token, retain=True),
+            Frame(FrameHeader(FrameType.TASK, 1, 0, 3), digest),
+            lease(4, export_token + 1, retain=True),
+            Frame(FrameHeader(FrameType.TASK, 1, 0, 5), digest),
+            lease(6, export_token, retain=False),
+            lease(7, export_token, retain=False),
+            Frame(FrameHeader(FrameType.SHUTDOWN, 1, 0, 8), b""),
+        )
+    )
+    install_fake_chip(monkeypatch)
+    owner = Worker(level=2, device_id=0, platform="a2a3sim", runtime="tensormap_and_ringbuffer")
+    try:
+        owner.init()
+
+        def fail_task(*_args):
+            raise RuntimeError("L2 task failed with a live external mapping")
+
+        monkeypatch.setattr(owner, "run", fail_task)
+        monkeypatch.setattr(remote_l3_session, "read_frame", lambda _conn: next(frames))
+        monkeypatch.setattr(
+            remote_l3_session,
+            "decode_task_payload",
+            lambda _payload: SimpleNamespace(callable_digest=digest, args=None, config=CallConfig()),
+        )
+        monkeypatch.setattr(remote_l3_session, "_materialize_task_args", lambda *_args, **_kwargs: (TaskArgs(), []))
+        connection = Mock(sendall=lambda packet: replies.append(decode_frame(packet)))
+        remote_l3_session._run_command_loop(
+            connection,
+            {"session_id": 1, "worker_id": 0, "mpi_worker_path": "L3/L2[0]"},
+            owner,
+            {(CallableKind.CHIP_CALLABLE, digest): Mock()},
+        )
+        owner.check_exports_retired()
+    finally:
+        try:
+            # Retire any lease deliberately stranded by a broken command loop before finalizing the fake chip.
+            for lease_entry in tuple(owner._buffer_exports.values()):
+                owner.release_export(lease_entry.exported)
+        finally:
+            owner.close()
+
+    assert [reply.header.sequence for reply in replies] == list(range(8))
+    assert b"L2 task failed" in replies[3].payload
+    assert b"task admission is closed" in replies[5].payload
+    control_statuses = [struct.unpack_from("<i", replies[seq].payload, 16)[0] for seq in (1, 2, 4, 6, 7)]
+    assert control_statuses == [0, 0, 1, 0, 0]

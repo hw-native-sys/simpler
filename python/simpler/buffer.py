@@ -1056,8 +1056,10 @@ def _host_file_attached(desc: BufferDescriptor, context: ImportContext) -> bool:
     fd = int.from_bytes(body[4:8], "little")
     if pid == os.getpid():
         return True
-    return _has_inherited_host_fd(context, bytes(desc.identity.owner_instance_id), pid, fd) or (
-        context.exec_parent == (bytes(desc.identity.owner_instance_id), pid) and os.getppid() == pid
+    return (
+        _has_inherited_host_fd(context, bytes(desc.identity.owner_instance_id), pid, fd)
+        or (context.exec_parent == (bytes(desc.identity.owner_instance_id), pid) and os.getppid() == pid)
+        or context.same_host_mpi
     )
 
 
@@ -1076,11 +1078,13 @@ def _shared_mapping_key(desc: BufferDescriptor) -> tuple[bytes, int, int]:
     )
 
 
-def _resolve_host_shm_map(desc: BufferDescriptor) -> tuple[int, SharedMemory | None]:
+def _resolve_host_shm_map(
+    desc: BufferDescriptor, *, attach_only: bool = False
+) -> tuple[int, SharedMemory | SharedMemoryAttachment]:
     """Map the named POSIX shm object into this process."""
     name = desc.body.decode("utf-8")
     try:
-        shm = SharedMemory(name=name)
+        shm = SharedMemoryAttachment.from_name(name) if attach_only else SharedMemory(name=name)
     except FileNotFoundError as exc:
         # The owner unlinks on release, so a missing name is the expected shape of "this identity
         # was released", not a corrupt descriptor. Naming both the identity and that reading
@@ -1098,7 +1102,7 @@ def _resolve_host_shm_map(desc: BufferDescriptor) -> tuple[int, SharedMemory | N
         raise ValueError(
             f"ImportRegistry: shm object {name!r} is {shm.size} bytes, short of the {desc.nbytes} its descriptor claims"
         )
-    return _shm_base_addr(shm), shm
+    return (shm.address if isinstance(shm, SharedMemoryAttachment) else _shm_base_addr(shm)), shm
 
 
 # One resolver per mechanism, so a mechanism shared by several backends is carried out once.
@@ -1249,6 +1253,7 @@ class ImportContext:
     fork_inherited: bool = True
     shared_heap_files: tuple[tuple[bytes, int, tuple[int, ...]], ...] = ()
     exec_parent: tuple[bytes, int] | None = None
+    same_host_mpi: bool = False
 
 
 class ImportRegistry:
@@ -1343,6 +1348,8 @@ class ImportRegistry:
             base = shm.address + mapping_offset
             self._shared_backings[mapping_key] = shm
             self._mapping_uses[mapping_key] = self._mapping_uses.get(mapping_key, 0) + 1
+        elif self._context.same_host_mpi and desc.backend_kind == BackendKind.POSIX_SHM:
+            base, shm = _resolve_host_shm_map(desc, attach_only=True)
         else:
             base, shm = resolver(desc)
         imported = ImportedBuffer(

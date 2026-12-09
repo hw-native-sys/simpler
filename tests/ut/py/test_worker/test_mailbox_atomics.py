@@ -199,7 +199,7 @@ class TestWorkerSmoke:
                 v = struct.unpack_from("i", b, 0)[0]
                 struct.pack_into("i", b, 0, v + 1)
 
-            hw = Worker(level=3, num_sub_workers=1)
+            hw = Worker(level=3, num_sub_workers=1, l2_transport="mailbox")
             handle = hw.register(sub)
             hw.init()
             try:

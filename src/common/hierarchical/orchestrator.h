@@ -225,6 +225,9 @@ public:
     void fail_run_submission(RunId run_id, std::exception_ptr error = nullptr);
     void request_parent_cancel(RunId run_id);
     void abandon_parent_cancel(RunId run_id);
+    // The scheduler progress callback owns the loop lock. Keep the slot's
+    // dependencies and run lease until the worker stops.
+    void abandon_unconfirmed_endpoint(TaskSlot slot, const std::string &message);
     void wait_run_accepted(RunId run_id);
     bool run_accepted(RunId run_id) const;
     void wait_run(RunId run_id);
@@ -489,6 +492,7 @@ private:
     void retire_execution_if_ready(const std::shared_ptr<RunState> &run);
     void request_run_observation(const std::shared_ptr<RunState> &run);
     void cancel_unstarted_run(const std::shared_ptr<RunState> &run, const std::string &message);
+    void abandon_run_under_scheduler_lock(RunId run_id, std::exception_ptr error);
     void register_run_slot(const std::shared_ptr<RunState> &run, TaskSlot slot, size_t members = 1);
     void clear_run_ready_queues(RunId run_id);
     void compact_if_quiescent();

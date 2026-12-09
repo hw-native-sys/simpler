@@ -41,22 +41,17 @@ def _install_lifecycle_spies(monkeypatch) -> list[tuple]:
     original_close = comm_region._worker_host_mapped_region_close
     original_release = Worker._dispatch_delegated_release
 
-    def spy_import(device_id, shareable_handle, mapping_bytes, owner_token):
-        handle = original_import(device_id, shareable_handle, mapping_bytes, owner_token)
-        events.append(("import", int(handle), int(shareable_handle), int(mapping_bytes)))
+    def spy_import(device_id, shareable_handle, mapping_bytes, owner_token, counter_access):
+        handle = original_import(device_id, shareable_handle, mapping_bytes, owner_token, counter_access)
+        events.append(("import", int(handle), int(shareable_handle), int(mapping_bytes), counter_access))
         return handle
 
     def spy_close(handle):
         events.append(("close", int(handle)))
         return original_close(handle)
 
-    def spy_release(self, *, session_instance_id, transaction_id, provider_path):
-        result = original_release(
-            self,
-            session_instance_id=session_instance_id,
-            transaction_id=transaction_id,
-            provider_path=provider_path,
-        )
+    def spy_release(self, **kwargs):
+        result = original_release(self, **kwargs)
         events.append(("release", int(result.provider_resource_id)))
         return result
 
@@ -66,21 +61,24 @@ def _install_lifecycle_spies(monkeypatch) -> list[tuple]:
     return events
 
 
-def _assert_independent_handles(imports: list[tuple[int, int, int]]) -> None:
+def _assert_independent_handles(imports: list[tuple], platform: str) -> None:
     assert len(imports) == 2
-    first_handle, first_shareable, first_bytes = imports[0]
-    second_handle, second_shareable, second_bytes = imports[1]
+    first_handle, first_shareable, first_bytes, payload_mapped = imports[0]
+    second_handle, second_shareable, second_bytes, counter_mapped = imports[1]
     assert first_handle != second_handle
     assert first_shareable != second_shareable
+    access = worker_module._RegionCounterAccess
+    assert payload_mapped == access.NONE
+    assert counter_mapped == (access.HOST_MAPPED if platform == "a2a3" else access.DEVICE_COPY)
     # Import order is PAYLOAD then COUNTER. mapping_bytes covers each logical
     # span plus VMM granularity and need not equal the requested sizes.
     assert first_bytes >= _PAYLOAD_BYTES
     assert second_bytes >= _COUNTER_BYTES
 
 
-def _assert_run_teardown(events: list[tuple], resource_id: int) -> None:
+def _assert_run_teardown(events: list[tuple], resource_id: int, platform: str) -> None:
     assert [item[0] for item in events] == ["import", "import", "close", "close", "release"]
-    _assert_independent_handles([item[1:] for item in events[:2]])
+    _assert_independent_handles([item[1:] for item in events[:2]], platform)
     assert {events[2][1], events[3][1]} == {events[0][1], events[1][1]}
     assert events[4][1] == resource_id
 
@@ -121,6 +119,7 @@ def test_onboard_provider_region_host_two_lifecycles(st_platform, st_device_ids,
             region.payload_write(0, host, nbytes=_PAYLOAD_BYTES)
             region.counter(0).notify(1, NotifyOp.Set)
             assert region.counter(0).test(1, WaitCmp.EQ).matched
+            assert region.counter(0).wait(1, WaitCmp.EQ, timeout=1.0) == 1
             for i in range(_PAYLOAD_BYTES):
                 buf[i] = 0
             region.payload_read(0, host, nbytes=_PAYLOAD_BYTES)
@@ -132,14 +131,14 @@ def test_onboard_provider_region_host_two_lifecycles(st_platform, st_device_ids,
 
         worker.run(orch)
         first = events[:]
-        _assert_run_teardown(first, resource_ids[0])
+        _assert_run_teardown(first, resource_ids[0], st_platform)
         assert worker._region_instance_registry._instances == {}
         assert worker._region_instance_registry._instances == {}
 
         events.clear()
         worker.run(orch)
         second = events[:]
-        _assert_run_teardown(second, resource_ids[1])
+        _assert_run_teardown(second, resource_ids[1], st_platform)
         assert {first[0][2], first[1][2]}.isdisjoint({second[0][2], second[1][2]})
         assert resource_ids[0] != resource_ids[1]
         assert worker._region_instance_registry._instances == {}

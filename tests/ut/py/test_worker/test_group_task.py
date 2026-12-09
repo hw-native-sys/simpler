@@ -79,7 +79,7 @@ class TestGroupBasic:
         lock_path = f"/tmp/simpler-group-{counter_name}.lock"
         open(lock_path, "a").close()
 
-        hw = Worker(level=3, num_sub_workers=2)
+        hw = Worker(level=3, num_sub_workers=2, l2_transport="mailbox")
 
         def inc(args):
             import fcntl  # noqa: PLC0415
@@ -116,7 +116,7 @@ class TestGroupBasic:
         counter = _alloc_counter()
         counter_name = counter.name
 
-        hw = Worker(level=3, num_sub_workers=1)
+        hw = Worker(level=3, num_sub_workers=1, l2_transport="mailbox")
 
         def inc(args):
             shm = SharedMemory(name=counter_name)
@@ -167,7 +167,7 @@ class TestGroupDependency:
             db = dep_marker.buf
             assert gb is not None and db is not None
 
-            hw = Worker(level=3, num_sub_workers=3)
+            hw = Worker(level=3, num_sub_workers=3, l2_transport="mailbox")
             group_handle = hw.register(lambda args: struct.pack_into("i", gb, 0, 1))
             dep_handle = hw.register(lambda args: struct.pack_into("i", db, 0, 1))
             hw.init()

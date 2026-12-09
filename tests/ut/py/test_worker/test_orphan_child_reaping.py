@@ -49,7 +49,7 @@ _PARENT_SRC = textwrap.dedent(
     import os, sys
     from simpler.worker import Worker
 
-    worker = Worker(level=3, num_sub_workers=%d)
+    worker = Worker(level=3, num_sub_workers=%d, l2_transport="mailbox")
     worker.register(lambda args: None)
     worker.init()
     with open(sys.argv[1], "w") as f:

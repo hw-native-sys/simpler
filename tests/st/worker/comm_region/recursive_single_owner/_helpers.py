@@ -162,18 +162,20 @@ def _install_release_probe(worker: Worker) -> list[dict[str, object]]:
     releases: list[dict[str, object]] = []
     original = worker._dispatch_delegated_release
 
-    def _probe(*, session_instance_id, transaction_id, provider_path):
+    def _probe(*, session_instance_id, transaction_id, provider_path, acknowledged_transaction_id=None):
         releases.append(
             {
                 "session_instance_id": bytes(session_instance_id),
                 "transaction_id": int(transaction_id),
                 "provider_path": bytes(provider_path),
+                "acknowledged_transaction_id": acknowledged_transaction_id,
             }
         )
         return original(
             session_instance_id=session_instance_id,
             transaction_id=transaction_id,
             provider_path=provider_path,
+            acknowledged_transaction_id=acknowledged_transaction_id,
         )
 
     worker._dispatch_delegated_release = _probe
@@ -231,6 +233,7 @@ def run_two_lifecycles(
     provider_path: str,
     submit_chip: Callable[[Any, Any, CallConfig], None],
     recorder: _LifecycleRecorder,
+    provider_forked: bool = True,
 ) -> None:
     path = provider_path.encode("ascii")
     seen: list[int] = []
@@ -249,7 +252,8 @@ def run_two_lifecycles(
     worker.run(orch, args=None, config=_stream_config())
     assert seen == [1, 2]
     _assert_clean_session(worker, next_transaction_id=3, releases=releases)
-    _assert_lifecycle_events(recorder)
+    assert [item["acknowledged_transaction_id"] for item in releases] == [None, None if provider_forked else 1]
+    _assert_lifecycle_events(recorder, provider_forked=provider_forked)
 
 
 def make_l3_submit(chip_handle) -> Callable[[Any, Any, CallConfig], None]:
@@ -453,13 +457,14 @@ def install_lifecycle_recorder(worker: Worker) -> _LifecycleRecorder:
         recorder.append(int(kind), int(resource_id), int(part))
         return _LeaseProxy(lease, recorder, int(resource_id), part)
 
-    def _dispatch(*, session_instance_id, transaction_id, provider_path):
+    def _dispatch(*, session_instance_id, transaction_id, provider_path, acknowledged_transaction_id=None):
         resource_id = _lookup_release_resource_id(worker, session_instance_id, transaction_id)
         recorder.append(int(_LifecycleEventKind.RELEASE_DISPATCH), resource_id, int(RegionPartKind.INVALID))
         result = original_release(
             session_instance_id=session_instance_id,
             transaction_id=transaction_id,
             provider_path=provider_path,
+            acknowledged_transaction_id=acknowledged_transaction_id,
         )
         recorder.append(int(_LifecycleEventKind.RELEASE_RESULT), resource_id, int(RegionPartKind.INVALID))
         return result
@@ -490,17 +495,8 @@ def install_lifecycle_recorder(worker: Worker) -> _LifecycleRecorder:
     return recorder
 
 
-def _assert_lifecycle_events(recorder: _LifecycleRecorder) -> None:
-    events = recorder.events()
-    assert len(events) == _RECORDER_EVENT_LIMIT
-    first = events[:8]
-    second = events[8:]
-    expected_kinds = [int(kind) for kind in _LIFECYCLE_KIND_ORDER]
-    assert [kind for kind, _resource, _part in first] == expected_kinds
-    assert [kind for kind, _resource, _part in second] == expected_kinds
-    assert first[0][1] != second[0][1]
-    assert first[0][1] != 0 and second[0][1] != 0
-    expected_parts = (
+def _assert_lifecycle_events(recorder: _LifecycleRecorder, *, provider_forked: bool = True) -> None:
+    part_order = (
         int(RegionPartKind.PAYLOAD),
         int(RegionPartKind.COUNTER),
         int(RegionPartKind.PAYLOAD),
@@ -510,7 +506,19 @@ def _assert_lifecycle_events(recorder: _LifecycleRecorder) -> None:
         int(RegionPartKind.COUNTER),
         int(RegionPartKind.INVALID),
     )
-    assert [part for _kind, _resource, part in first] == list(expected_parts)
-    assert [part for _kind, _resource, part in second] == list(expected_parts)
-    assert [resource for _kind, resource, _part in first] == [first[0][1]] * 8
-    assert [resource for _kind, resource, _part in second] == [second[0][1]] * 8
+    # Independent ranks confirm the provider release through its reply.
+    provider_events = {_LifecycleEventKind.RELEASE_ONCE_PAYLOAD, _LifecycleEventKind.RELEASE_ONCE_COUNTER}
+    expected = [
+        (int(kind), part)
+        for kind, part in zip(_LIFECYCLE_KIND_ORDER, part_order)
+        if provider_forked or kind not in provider_events
+    ]
+    count = len(expected)
+    events = recorder.events()
+    assert len(events) == 2 * count
+    first, second = events[:count], events[count:]
+    assert first[0][1] != second[0][1]
+    for cycle in (first, second):
+        assert [(kind, part) for kind, _resource, part in cycle] == expected
+        resource_id = cycle[0][1]
+        assert resource_id and all(resource == resource_id for _kind, resource, _part in cycle)

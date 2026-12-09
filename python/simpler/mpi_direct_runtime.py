@@ -13,11 +13,13 @@ from __future__ import annotations
 import argparse
 import base64
 import contextlib
+import ctypes
 import importlib
 import json
 import os
 import runpy
 import socket
+import struct
 import sys
 import threading
 import time
@@ -26,6 +28,7 @@ from pathlib import Path
 from typing import Any, Callable, TypedDict, cast
 
 from ._parent_cancel import SessionCancellation
+from .comm_provider import ProviderRegionDrainUnconfirmed
 from .mpi_direct_bootstrap import receive_startup
 from .mpi_direct_cleanup import MpiDirectCleanupReport, _RankCleanupReporter, _RankFailureDrain, cleanup_failure
 from .mpi_direct_protocol import (
@@ -35,7 +38,12 @@ from .mpi_direct_protocol import (
     _gate_recv,
     _gate_send,
 )
-from .mpi_direct_topology import MpiDirectExecutorSpec, MpiDirectTopology, load_runtime_manifest_data
+from .mpi_direct_topology import (
+    MpiDirectExecutorSpec,
+    MpiDirectTopology,
+    load_runtime_manifest_data,
+    supports_a3_direct_mpi,
+)
 from .remote_l3_limits import FRAME_HEADER_BYTES, MAX_FRAME_BYTES
 
 COMMAND_REQUEST_TAG = int(MpiDirectTag.COMMAND_REQUEST)
@@ -791,6 +799,124 @@ def _run_controller(
         context.close()
 
 
+def _run_subworker_executor(  # noqa: PLR0912, PLR0915 -- tasks, control, and shutdown share one rank loop
+    MPI, world, topology, session_id, spec, reporter, failure
+) -> int:
+    from .buffer import HOST_CPU, ImportContext, ImportRegistry  # noqa: PLC0415
+    from .remote_l3_protocol import (  # noqa: PLC0415
+        PROTOCOL_VERSION,
+        ControlName,
+        FrameHeader,
+        FrameType,
+        HelloPayload,
+        ReadyState,
+        decode_control,
+        encode_completion,
+        encode_hello,
+        read_frame,
+        send_frame,
+    )
+    from .remote_l3_session import _control_reply  # noqa: PLC0415
+    from .worker import (  # noqa: PLC0415
+        _CTRL_IMPORT_RELEASE,
+        CALLABLE_HASH_DIGEST_BYTES,
+        _apply_py_callable_control,
+        _format_exc,
+    )
+
+    conn = cast(
+        "socket.socket",
+        _ExecutorFrameSocket(MPI, world, spec, session_id, topology.heartbeat_interval_s, reporter, failure=failure),
+    )
+    registry: dict[int, Any] = {}
+    identities: dict[bytes, int] = {}
+    references: dict[bytes, int] = {}
+    manifest = {"session_id": session_id, "worker_id": spec.worker_id}
+    context = ImportContext(deployment=HOST_CPU, fork_inherited=False, same_host_mpi=True)
+    failures = []
+    imports = None
+    try:
+        hello = HelloPayload(session_id, spec.worker_id, PROTOCOL_VERSION, spec.comm_profile, 0, ReadyState.READY)
+        send_frame(conn, FrameHeader(FrameType.HELLO, session_id, spec.worker_id, 0), encode_hello(hello))
+        while True:
+            frame = read_frame(conn)
+            header = frame.header
+            if header.frame_type == FrameType.SHUTDOWN:
+                break
+            if header.frame_type == FrameType.CONTROL:
+                control = decode_control(frame.payload)
+                error = ""
+                try:
+                    if control.control_name != ControlName.MPI_SUB_CONTROL or control.control_version != 1:
+                        raise ValueError("CPU SubWorker requires a version 1 MPI_SUB_CONTROL command")
+                    data = control.command_bytes
+                    command, digest = struct.unpack_from(f"<Q{CALLABLE_HASH_DIGEST_BYTES}s", data)
+                    if command != _CTRL_IMPORT_RELEASE:
+                        _apply_py_callable_control(
+                            registry,
+                            identities,
+                            references,
+                            command,
+                            digest,
+                            data[8 + CALLABLE_HASH_DIGEST_BYTES :],
+                            context="MPI SubWorker",
+                        )
+                except Exception as exc:  # noqa: BLE001
+                    error = _format_exc("MPI SubWorker control", exc)
+                _control_reply(
+                    conn,
+                    manifest,
+                    header.sequence,
+                    control.control_name,
+                    control.control_version,
+                    int(bool(error)),
+                    error,
+                )
+                continue
+            error = ""
+            try:
+                if header.frame_type != FrameType.TASK:
+                    raise ValueError("CPU SubWorker expected a task")
+                digest, payload = frame.payload[:CALLABLE_HASH_DIGEST_BYTES], frame.payload[CALLABLE_HASH_DIGEST_BYTES:]
+                function = registry[identities[digest]]
+                blob = ctypes.create_string_buffer(payload)
+                imports = ImportRegistry(context)
+                function(imports.mapped_args_from_blob(ctypes.addressof(blob), len(payload)))
+            except Exception as exc:  # noqa: BLE001
+                error = _format_exc("MPI SubWorker", exc)
+            if imports is not None:
+                try:
+                    imports.close()
+                except Exception as exc:
+                    cleanup = cleanup_failure("MPI SubWorker import close", exc)
+                    primary = RuntimeError(f"{error}; {cleanup}" if error else cleanup)
+                    if failure is not None:
+                        failure.request(primary, operation="MPI SubWorker task")
+                    # Keep the registry for the final sweep. A normal reply would release the parent's inputs.
+                    raise primary from exc
+                imports = None
+            send_frame(
+                conn,
+                FrameHeader(FrameType.COMPLETION, session_id, spec.worker_id, header.sequence),
+                encode_completion(header.sequence, int(bool(error)), error),
+            )
+    finally:
+        if imports is not None:
+            try:
+                imports.close()
+            except Exception as exc:  # noqa: BLE001 -- report any retained imports to the supervisor
+                failures.append(cleanup_failure("MPI SubWorker import close", exc))
+        try:
+            conn.close()
+        except Exception as exc:  # noqa: BLE001
+            failures.append(cleanup_failure("MPI SubWorker channel close", exc))
+            raise
+        finally:
+            if reporter is not None:
+                reporter.finish(failures)
+    return 0
+
+
 def _run_executor(  # noqa: PLR0912 -- command, device, and transport outcomes are independent
     MPI,
     world,
@@ -813,7 +939,7 @@ def _run_executor(  # noqa: PLR0912 -- command, device, and transport outcomes a
     channel = _ExecutorFrameSocket(
         MPI, world, spec, session_id, topology.heartbeat_interval_s, reporter, cancellation, **options
     )
-    siblings = topology.children_of(spec.parent_rank)
+    siblings = tuple(child for child in topology.children_of(spec.parent_rank) if child.level != 0)
     manifest = {
         **spec.to_dict(),
         "remote_worker_level": spec.level,
@@ -826,6 +952,9 @@ def _run_executor(  # noqa: PLR0912 -- command, device, and transport outcomes a
         "node_count": len(siblings),
         "global_device_ranks": tuple(rank for _, _, rank in topology.device_members(spec)),
         "nested_mpi_chip": spec.level == 2 and spec.parent_rank != topology.controller_rank,
+        "mpi_worker_path": topology.worker_path(spec.rank),
+        "mpi_nested_python_subworkers": spec.level == 3
+        and any(child.level == 0 for child in topology.children_of(spec.rank)),
     }
     dispatch_registry, inner_handles, hook_state = startup_state or ({}, {}, None)
     cleanup_errors: list[BaseException] = []
@@ -841,7 +970,7 @@ def _run_executor(  # noqa: PLR0912 -- command, device, and transport outcomes a
                 kwargs["task_scope"] = cast("Callable[[Any], contextlib.AbstractContextManager[Any]]", task_scope)
         if hook_state is not None:
             kwargs["task_completed"] = getattr(hook_state, "task_completed", None)
-        if spec.level == 2 and spec.platform in ("a2a3", "a2a3sim") and spec.runtime == "tensormap_and_ringbuffer":
+        if spec.level == 2 and supports_a3_direct_mpi(spec.platform, spec.runtime):
             kwargs["run_task"] = channel.run_l2_task
         _run_command_loop(cast(socket.socket, channel), manifest, worker, inner_handles, dispatch_registry, **kwargs)
     except BaseException as exc:  # noqa: BLE001
@@ -862,12 +991,19 @@ def _run_executor(  # noqa: PLR0912 -- command, device, and transport outcomes a
     failures = [cleanup_failure("command-loop buffer release", exc) for exc in cleanup_errors]
     if fatal_error is None:
         fatal_error = next((exc for exc in cleanup_errors if not isinstance(exc, Exception)), None)
-    try:
-        _close_executor_resources(worker, hook_state)
-    except BaseException as exc:  # noqa: BLE001
-        failures.append(cleanup_failure(f"L{spec.level} Worker.close", exc))
-        if isinstance(exc, _UnconfirmedExecutorDrain) or (fatal_error is None and not isinstance(exc, Exception)):
-            fatal_error = exc
+    if isinstance(fatal_error, _UnconfirmedExecutorDrain):
+        failures.append(cleanup_failure(f"L{spec.level} Worker.close", fatal_error))
+    elif any(isinstance(exc, ProviderRegionDrainUnconfirmed) for exc in cleanup_errors):
+        # Resetting the device here could reclaim provider memory whose Host mappings
+        # are still live. Let the supervisor handle the failed rank after its report.
+        fatal_error = fatal_error or _UnconfirmedExecutorDrain("provider Region device cleanup is unconfirmed")
+    else:
+        try:
+            _close_executor_resources(worker, hook_state)
+        except BaseException as exc:  # noqa: BLE001
+            failures.append(cleanup_failure(f"L{spec.level} Worker.close", exc))
+            if isinstance(exc, _UnconfirmedExecutorDrain) or (fatal_error is None and not isinstance(exc, Exception)):
+                fatal_error = exc
     try:
         channel.close()
     except BaseException as exc:  # noqa: BLE001
@@ -1008,8 +1144,8 @@ def run_runtime(  # noqa: PLR0912, PLR0915 -- rank startup and cleanup share the
     if not (startup_host and startup_port and startup_token):
         raise ValueError(f"startup gate requires host, port, and {MPI_DIRECT_STARTUP_TOKEN_ENV} environment variable")
     external_controller = data.get("external_controller") is True
-    if external_controller and (not topology.uses_direct_l2 or data.get("bootstrap")):
-        raise ValueError("external MPI controllers require a Direct MPI L2 topology without rank bootstrap records")
+    if external_controller and (not topology.uses_native_progress or data.get("bootstrap")):
+        raise ValueError("external MPI controllers require a native Direct MPI topology without rank bootstrap records")
     rank_offset = int(external_controller)
     rank = _launcher_rank() + rank_offset
     if rank < rank_offset or rank >= topology.world_size:
@@ -1023,6 +1159,7 @@ def run_runtime(  # noqa: PLR0912, PLR0915 -- rank startup and cleanup share the
     spec = topology.executor_for_rank(rank) if rank else None
     l3_controller = spec is None and topology.controller_level == 3
     nested_l3 = spec is not None and spec.level == 3 and bool(topology.children_of(rank))
+    cpu_subworker = spec is not None and spec.level == 0
     MPI = world = progress = intercomm = None
     gate_started = cleanup_started = False
     report_settings = data.get("cleanup_report")
@@ -1036,7 +1173,7 @@ def run_runtime(  # noqa: PLR0912, PLR0915 -- rank startup and cleanup share the
                 session_id,
                 rank,
                 None if spec is None else spec.worker_id,
-                f"L{topology.controller_level if spec is None else spec.level}",
+                f"L{topology.controller_level}" if spec is None else spec.role,
             ),
         )
         if report_settings is not None
@@ -1046,13 +1183,13 @@ def run_runtime(  # noqa: PLR0912, PLR0915 -- rank startup and cleanup share the
     if reporter is not None and report_settings is not None and report_settings.get("coordinate_failure"):
         failure = _RankFailureDrain(reporter)
 
-    startup_reporter = reporter if topology.uses_direct_l2 else None
+    startup_reporter = reporter if topology.uses_native_progress else None
 
     def cleanup_startup() -> bool:
         if worker is None:
             return True
         _close_executor_resources(worker, hook_state[0])
-        return not topology.uses_direct_l2 or not worker._has_live_resources()  # noqa: SLF001
+        return not topology.uses_native_progress or not worker._has_live_resources()  # noqa: SLF001
 
     def report_startup_cleanup(action: Callable[[], bool]) -> bool:
         nonlocal cleanup_started
@@ -1132,7 +1269,7 @@ def run_runtime(  # noqa: PLR0912, PLR0915 -- rank startup and cleanup share the
         if data.get("bootstrap"):
             startup_record, deadline = _receive_rank_startup(startup_host, startup_port, startup_token, rank, deadline)
         _assert_native_wire_constants()
-        if l3_controller or nested_l3 or (rank == 0 and topology.uses_direct_l2):
+        if l3_controller or nested_l3 or (rank == 0 and topology.uses_native_progress):
             _native_progress_type()
         if rank == 0:
             from .startup_preparation import _install_node_artifacts  # noqa: PLC0415
@@ -1152,7 +1289,7 @@ def run_runtime(  # noqa: PLR0912, PLR0915 -- rank startup and cleanup share the
                     worker,
                 )
                 worker.init(_startup_deadline=deadline)
-        else:
+        elif not cpu_subworker:
             assert spec is not None
             worker = _create_rank_worker(topology, spec)
             if nested_l3:
@@ -1191,12 +1328,12 @@ def run_runtime(  # noqa: PLR0912, PLR0915 -- rank startup and cleanup share the
             world = _init_mpi(MPI, rank, topology.world_size)
             if failure is not None:
                 failure.start()
-        if external_controller:
+        if external_controller and failure is not None:
+            failure.start()
+        if external_controller and not cpu_subworker:
             from .chip_process import _unpack_config  # noqa: PLC0415
 
             assert worker is not None
-            if failure is not None:
-                failure.start()
             try:
                 if failure is not None and failure.requested.is_set():
                     raise RuntimeError(_RUNTIME_FAILURE)
@@ -1208,7 +1345,7 @@ def run_runtime(  # noqa: PLR0912, PLR0915 -- rank startup and cleanup share the
                 report_startup_cleanup(cleanup_startup)
                 raise
         if rank == 0:
-            if progress is None and topology.uses_direct_l2:
+            if progress is None and topology.uses_native_progress:
                 hub = _make_hub(topology, rank, session_id)
                 progress = _L3SchedulerProgress(MPI, world, hub, topology, failure=failure)
             _run_controller(
@@ -1224,7 +1361,10 @@ def run_runtime(  # noqa: PLR0912, PLR0915 -- rank startup and cleanup share the
                 failure=failure,
             )
         else:
-            assert worker is not None and spec is not None
+            assert spec is not None
+            if cpu_subworker:
+                return _run_subworker_executor(MPI, world, topology, session_id, spec, reporter, failure)
+            assert worker is not None
             return _run_executor(
                 MPI,
                 world,

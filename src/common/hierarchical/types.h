@@ -367,6 +367,8 @@ struct WorkerCompletion {
      * transfers ownership of the entry and its final capacity report.
      */
     uint32_t admissible_run_resource_sets{0};
+    // A published task with no completion proof can still access its arguments.
+    bool remote_access_unconfirmed{false};
 };
 
 // =============================================================================

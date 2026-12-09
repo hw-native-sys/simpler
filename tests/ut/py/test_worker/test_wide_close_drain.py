@@ -33,7 +33,7 @@ class SentinelError(RuntimeError):
 
 def _wide_worker(failing_index=None):
     """A Worker granted `_WIDE_RUNS` run-resource sets, with one callable per behaviour."""
-    worker = Worker(level=3, num_sub_workers=1, pipeline_depth=_WIDE_RUNS)
+    worker = Worker(level=3, num_sub_workers=1, l2_transport="mailbox", pipeline_depth=_WIDE_RUNS)
     ok_handle = worker.register(lambda args: None)
     fail_handle = worker.register(_raise_sentinel) if failing_index is not None else None
     worker.init()

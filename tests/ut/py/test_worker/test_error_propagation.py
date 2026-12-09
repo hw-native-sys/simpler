@@ -68,7 +68,7 @@ class TestSubWorkerException:
         def boom(args):
             raise SentinelError("boom-from-sub")
 
-        hw = Worker(level=3, num_sub_workers=1)
+        hw = Worker(level=3, num_sub_workers=1, l2_transport="mailbox")
         handle = hw.register(boom)
         hw.init()
         try:
@@ -87,7 +87,7 @@ class TestSubWorkerException:
             hw.close()
 
     def test_sub_callable_missing_id_surfaces(self):
-        hw = Worker(level=3, num_sub_workers=1)
+        hw = Worker(level=3, num_sub_workers=1, l2_transport="mailbox")
         hw.init()
         try:
 
@@ -108,7 +108,7 @@ class TestSubWorkerException:
 
 class TestScopeMidFailure:
     def test_orchestration_exception_is_synchronous(self):
-        hw = Worker(level=3, num_sub_workers=1)
+        hw = Worker(level=3, num_sub_workers=1, l2_transport="mailbox")
         hw.init()
         try:
 
@@ -141,7 +141,7 @@ class TestScopeMidFailure:
             def boom(args):
                 raise SentinelError("first run failure")
 
-            hw = Worker(level=3, num_sub_workers=1)
+            hw = Worker(level=3, num_sub_workers=1, l2_transport="mailbox")
             fail_handle = hw.register(boom)
             ok_handle = hw.register(lambda args: _increment_counter(counter_buf))
             hw.init()
@@ -180,7 +180,7 @@ class TestScopeMidFailure:
         def boom(args):
             raise SentinelError("fail-fast")
 
-        hw = Worker(level=3, num_sub_workers=1)
+        hw = Worker(level=3, num_sub_workers=1, l2_transport="mailbox")
         handle = hw.register(boom)
         hw.init()
         try:

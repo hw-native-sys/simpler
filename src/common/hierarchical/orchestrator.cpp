@@ -464,6 +464,16 @@ void Orchestrator::request_parent_cancel(RunId run_id) {
 void Orchestrator::abandon_parent_cancel(RunId run_id) {
     std::unique_lock<std::mutex> scheduler;
     if (sched_loop_mu_ != nullptr) scheduler = std::unique_lock<std::mutex>(*sched_loop_mu_);
+    abandon_run_under_scheduler_lock(run_id, nullptr);
+}
+
+void Orchestrator::abandon_unconfirmed_endpoint(TaskSlot slot, const std::string &message) {
+    const TaskSlotState *task = allocator_->slot_state(slot);
+    if (task == nullptr) return;
+    abandon_run_under_scheduler_lock(task->run_id, std::make_exception_ptr(std::runtime_error(message)));
+}
+
+void Orchestrator::abandon_run_under_scheduler_lock(RunId run_id, std::exception_ptr error) {
     std::lock_guard<std::mutex> lk(runs_mu_);
     const auto failed = runs_.find(run_id);
     if (failed == runs_.end() || cancel_cleanup_failed_) return;
@@ -472,6 +482,7 @@ void Orchestrator::abandon_parent_cancel(RunId run_id) {
         std::lock_guard<std::mutex> run_lk(failed->second->completion_mu);
         if (is_terminal(failed->second->phase.load(std::memory_order_acquire))) return;
         failed->second->cancel_cleanup_failed = true;
+        if (!failed->second->first_error) failed->second->first_error = std::move(error);
         first_error = failed->second->first_error;
     }
     // A nonterminal predecessor can no longer return its leases. Wake every
@@ -1699,7 +1710,10 @@ void Orchestrator::validate_remote_sidecars(
         }
         if (stages_host) {
             const auto *endpoint = manager_->get_worker_by_id(WorkerType::NEXT_LEVEL, eligible_worker_ids[g].front());
-            (void)remote_l3::plan_host_staging(args, sidecar, endpoint->caps().kind == WorkerEndpointKind::REMOTE_L3);
+            const auto &caps = endpoint->caps();
+            (void)remote_l3::plan_host_staging(
+                args, sidecar, caps.kind == WorkerEndpointKind::REMOTE_L3, caps.supports_host_none
+            );
         }
     }
 }

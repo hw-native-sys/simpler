@@ -38,7 +38,7 @@ def _device_handle():
 
 def test_submit_sub_rejects_device_tensor():
     ran = []
-    w = Worker(level=3, num_sub_workers=1)
+    w = Worker(level=3, num_sub_workers=1, l2_transport="mailbox")
     sub = w.register(lambda args: None)
     w.init()
     try:
@@ -63,7 +63,7 @@ def test_submit_sub_accepts_host_tensor():
     def touch(args):
         args[0].buffer[:4] = b"\x2a\x00\x00\x00"
 
-    w = Worker(level=3, num_sub_workers=1)
+    w = Worker(level=3, num_sub_workers=1, l2_transport="mailbox")
     sub = w.register(touch)
     w.init()
     try:

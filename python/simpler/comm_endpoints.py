@@ -316,8 +316,8 @@ class EndpointRegistry:
                 self.registry_epoch,
             ):
                 raise ValueError("MPI endpoint record does not belong to this registry identity")
-            self._parse(view.owner_path)
-            rank_path = _format_worker_path(3, parent_path=view.owner_path, index=view.worker_id)
+            owner_level = self._parse(view.owner_path).segments[-1].level
+            rank_path = _format_worker_path(owner_level - 1, parent_path=view.owner_path, index=view.worker_id)
             if record.path != rank_path and not record.path.startswith(rank_path + "/"):
                 raise ValueError("MPI session view does not match its endpoint path")
             session_key = (view.owner_path, view.session_id)
@@ -605,8 +605,6 @@ class AdapterKind(str, Enum):
 class AdapterProfile(str, Enum):
     """How a consumer reaches a Buffer — the mechanism, not the wire backend tag."""
 
-    # `HOST_SVM_MAP` currently has no implemented producer. It remains a named mechanism so the
-    # service can reject it explicitly instead of conflating it with an unknown profile.
     HOST_SVM_MAP = "HOST_SVM_MAP"
     HOST_VMM_COPY = "HOST_VMM_COPY"
     DEVICE_VMM_PEER_IMPORT = "DEVICE_VMM_PEER_IMPORT"
@@ -711,6 +709,7 @@ class BufferAccessQuery:
     runtime: str | None = None
     fork_inherited: bool = True
     host_file_attached: bool = False
+    region_part: RegionPartKind | None = None
 
 
 @dataclass(frozen=True)
@@ -818,10 +817,9 @@ class DefaultRegionAccessService:
                 query,
                 candidate,
             )
-        # Mechanisms that dereference a peer's memory. Whether one works is a platform fact that
-        # would have to be probed, and no probe exists — nor does a materializer that could carry
-        # either of them out, so admitting one would produce a plan nothing can honour.
-        if candidate.profile in (AdapterProfile.HOST_SVM_MAP, AdapterProfile.DEVICE_VMM_PEER_IMPORT):
+        if candidate.profile is AdapterProfile.DEVICE_VMM_PEER_IMPORT or (
+            candidate.profile is AdapterProfile.HOST_SVM_MAP and query.region_part is not RegionPartKind.COUNTER
+        ):
             return _region_access_unsupported(
                 RegionAccessReasonCode.NO_IMPLEMENTED_DIRECT_MAP_PROBE,
                 "direct map probe is not implemented for this region access profile",
@@ -849,11 +847,8 @@ class DefaultRegionAccessService:
                 query,
                 candidate,
             )
-        # Every profile admitted here is carried out by something: `HOST_VMM_COPY` and
-        # `OWNER_DEVICE_COPY` by the owner's control-plane copy, the three map profiles by a
-        # resolver in `buffer._RESOLVERS`. A mechanism with no implementation belongs above, not
-        # here — admitting one lets a plan through that no materializer can honour.
         if candidate.profile in (
+            AdapterProfile.HOST_SVM_MAP,
             AdapterProfile.HOST_VMM_COPY,
             AdapterProfile.HOST_SHM_MAP,
             AdapterProfile.FORK_INHERITED_VA,
@@ -1014,6 +1009,7 @@ class BackendResolver:
             # Provider attachments are skipped above. Every consumer considered here therefore
             # needs either a peer/map/copy edge rather than the Buffer-local mechanism.
             same_endpoint=False,
+            region_part=part,
         )
         for candidate in buffer_adapter_candidates(query):
             decision = self._region_access.evaluate_buffer_access(query, candidate)
@@ -1074,13 +1070,15 @@ def buffer_adapter_candidates(query: BufferAccessQuery) -> tuple[_AdapterCandida
             "REMOTE_SIDECAR is resolved by its remote session, never by a local materializer"
         )
     if query.consumer_deployment is HOST_CPU:
-        return _host_consumer_candidates(query.backend_kind, query.same_node)
+        return _host_consumer_candidates(query.backend_kind, query.same_node, query.region_part)
     if query.consumer_deployment in (DEVICE_AICORE, DEVICE_AICPU):
         return _device_consumer_candidates(query.backend_kind, query.same_node, query.same_endpoint)
     return _explicit_transfer_candidates(f"unsupported consumer deployment {query.consumer_deployment!r}")
 
 
-def _host_consumer_candidates(backend_kind: BackendKind, same_node: bool) -> tuple[_AdapterCandidate, ...]:
+def _host_consumer_candidates(
+    backend_kind: BackendKind, same_node: bool, region_part: RegionPartKind | None
+) -> tuple[_AdapterCandidate, ...]:
     """What a host consumer can reach a backing by: a local mechanism, or the owner copying for it.
 
     Off-node the answer does not depend on the backend at all — no mapping survives the hop, so
@@ -1095,7 +1093,8 @@ def _host_consumer_candidates(backend_kind: BackendKind, same_node: bool) -> tup
     if backend_kind is BackendKind.DEVICE_MALLOC:
         return (_AdapterCandidate(AdapterKind.OWNER_DELEGATED_COPY, AdapterProfile.OWNER_DEVICE_COPY),)
     if backend_kind in (BackendKind.VMM_WINDOW, BackendKind.VMM_SHAREABLE):
-        # A VMM VA cannot be host-registered, so HOST_SVM_MAP is deliberately absent.
+        if backend_kind is BackendKind.VMM_SHAREABLE and region_part is RegionPartKind.COUNTER:
+            return (_AdapterCandidate(AdapterKind.DIRECT_MAP, AdapterProfile.HOST_SVM_MAP),)
         return (_AdapterCandidate(AdapterKind.OWNER_DELEGATED_COPY, AdapterProfile.HOST_VMM_COPY),)
     return _explicit_transfer_candidates(f"unsupported backend {backend_kind!r}")
 
@@ -1162,11 +1161,9 @@ def _remote_copy_candidates() -> tuple[_AdapterCandidate, ...]:
 def _backend_kind_for_provider(provider: EndpointRecord) -> BackendKind:
     """The backing family the provider owns, shared by both parts of the region.
 
-    Payload and counter carry their own `RegionPartPlan.backend_kind` so they can diverge, but one
-    provider names one backing here: a device provider's control buffer wants a non-VMM,
-    host-mappable backing that no platform path allocates yet. Until it does, a device-provided
-    counter is VMM-backed and therefore not host direct-mappable — the constraint
-    `buffer_adapter_candidates` encodes.
+    Device providers use `VMM_SHAREABLE` for both parts. For a same-node Host
+    consumer, `buffer_adapter_candidates` selects `HOST_SVM_MAP` for the counter
+    and `HOST_VMM_COPY` for owner-delegated payload transfers.
     """
     if provider.deployment in (DEVICE_AICORE, DEVICE_AICPU):
         return BackendKind.VMM_SHAREABLE

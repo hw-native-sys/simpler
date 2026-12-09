@@ -33,6 +33,7 @@
 #include <unistd.h>
 
 #include <chrono>
+#include <atomic>
 #include <cerrno>
 #include <cstddef>
 #include <array>
@@ -295,6 +296,13 @@ public:
         acl_check(aclrtMemSetAccess(va, static_cast<size_t>(bytes), &access, 1), "aclrtMemSetAccess");
     }
 
+    void vmm_set_host_access_with_check(void *va, uint64_t bytes) const {
+        LocalAclMemAccessDesc access{};
+        access.flags = kAclRtMemAccessReadwrite;
+        access.location.type = kAclMemLocationTypeHost;
+        acl_check(aclrtMemSetAccess(va, static_cast<size_t>(bytes), &access, 1), "aclrtMemSetAccess Host");
+    }
+
     uint64_t vmm_export_shareable_with_check(void *handle) const {
         uint64_t shareable = 0;
         acl_check(
@@ -331,25 +339,6 @@ public:
         memcpy_h2d_with_check(dst, static_cast<size_t>(nbytes), zeros.data(), static_cast<size_t>(nbytes));
     }
 
-    void vmm_release_collecting(void *va, void *handle, std::string &cleanup_error) const {
-        if (va != nullptr) {
-            int rc = aclrtUnmapMem(va);
-            if (rc != kAclSuccess) {
-                append_cleanup_error(cleanup_error, "aclrtUnmapMem failed with code " + std::to_string(rc));
-            }
-            rc = aclrtReleaseMemAddress(va);
-            if (rc != kAclSuccess) {
-                append_cleanup_error(cleanup_error, "aclrtReleaseMemAddress failed with code " + std::to_string(rc));
-            }
-        }
-        if (handle != nullptr) {
-            int rc = aclrtFreePhysical(handle);
-            if (rc != kAclSuccess) {
-                append_cleanup_error(cleanup_error, "aclrtFreePhysical failed with code " + std::to_string(rc));
-            }
-        }
-    }
-
 private:
     static constexpr int kAclSuccess = 0;
     static constexpr int kAclRepeatInitialize = 100002;
@@ -358,6 +347,7 @@ private:
     static constexpr int kAclMemHandleTypeNone = 0;
     static constexpr int kAclMemAllocationTypePinned = 0;
     static constexpr int kAclHbmMemNormal = 5;
+    static constexpr int kAclMemLocationTypeHost = 0;
     static constexpr int kAclMemLocationTypeDevice = 1;
     static constexpr int kAclRtMemAllocGranularityMinimum = 0;
     static constexpr int kAclRtMemAccessReadwrite = 0x3;
@@ -481,6 +471,7 @@ RegionCleanupErrors &region_cleanup_errors() {
 }
 
 enum class RegionMappingProfile { SimPosixShm, OnboardVmm };
+enum class RegionCounterAccess { None, HostMapped, DeviceCopy };
 
 class RegionMapping {
 public:
@@ -510,6 +501,7 @@ public:
     uint64_t mapping_bytes{0};
     void *borrowed_context{nullptr};
     bool vmm_mapped{false};
+    RegionCounterAccess counter_access{RegionCounterAccess::None};
 
     void close() {
         std::string cleanup_error;
@@ -527,13 +519,13 @@ public:
             api.vmm_unmap_with_check(reinterpret_cast<void *>(device_addr));
             vmm_mapped = false;
         }
-        if (device_addr != 0) {
-            api.vmm_release_address_with_check(reinterpret_cast<void *>(device_addr));
-            device_addr = 0;
-        }
         if (vmm_handle != nullptr) {
             api.vmm_free_physical_with_check(vmm_handle);
             vmm_handle = nullptr;
+        }
+        if (device_addr != 0) {
+            api.vmm_release_address_with_check(reinterpret_cast<void *>(device_addr));
+            device_addr = 0;
         }
     }
 
@@ -579,12 +571,26 @@ public:
     }
 
     int32_t load_counter(uint64_t offset) const {
-        int32_t value = 0;
-        copy_from(&value, offset, sizeof(value));
+        if (counter_access == RegionCounterAccess::DeviceCopy) {
+            int32_t value = 0;
+            copy_from(&value, offset, sizeof(value));
+            return value;
+        }
+        int32_t value = __atomic_load_n(counter_address(offset), __ATOMIC_ACQUIRE);
+        counter_fence();
         return value;
     }
 
-    void store_counter(uint64_t offset, int32_t value) const { copy_to(offset, &value, sizeof(value)); }
+    void store_counter(uint64_t offset, int32_t value) const {
+        if (counter_access == RegionCounterAccess::DeviceCopy) {
+            copy_to(offset, &value, sizeof(value));
+            return;
+        }
+        volatile int32_t *address = counter_address(offset);
+        counter_fence();
+        __atomic_store_n(address, value, __ATOMIC_RELEASE);
+        counter_fence();
+    }
 
     void notify_counter(uint64_t offset, int32_t value, WorkerChipOrchNotifyOp op) const {
         if (offset % sizeof(int32_t) != 0) {
@@ -594,7 +600,7 @@ public:
             throw std::invalid_argument("region counter notify op is invalid");
         }
         if (op == WorkerChipOrchNotifyOp::Add) {
-            value = load_counter(offset) + value;
+            value = static_cast<int32_t>(static_cast<uint32_t>(load_counter(offset)) + static_cast<uint32_t>(value));
         }
         store_counter(offset, value);
     }
@@ -630,12 +636,31 @@ public:
                     kWaitStatusTimeout, kWaitErrorSignalTimeout, observed, false, std::string{"SIGNAL_WAIT timed out"}
                 );
             }
-            std::this_thread::sleep_for(std::chrono::nanoseconds(kWaitPollIntervalNs));
         }
     }
 
 private:
+    volatile int32_t *counter_address(uint64_t offset) const {
+        validate_mapping_range_or_throw(offset, sizeof(int32_t));
+        if (device_addr == 0 ||
+            (profile == RegionMappingProfile::OnboardVmm && counter_access != RegionCounterAccess::HostMapped)) {
+            throw std::runtime_error("region COUNTER has no Host mapping");
+        }
+        return reinterpret_cast<volatile int32_t *>(static_cast<uintptr_t>(device_addr + offset));
+    }
+
+    static void counter_fence() {
+#if defined(__aarch64__)
+        __asm__ volatile("dsb sy" ::: "memory");
+#else
+        std::atomic_thread_fence(std::memory_order_seq_cst);
+#endif
+    }
+
     void close_collecting(std::string &cleanup_error) {
+        if (profile == RegionMappingProfile::OnboardVmm && device_addr == 0 && vmm_handle == nullptr) {
+            return;
+        }
         if (borrowed_context != nullptr) {
             try {
                 auto &api = acl_api();
@@ -656,38 +681,26 @@ private:
             }
             return;
         }
-        uint64_t mapped_addr = std::exchange(device_addr, 0);
-        uint64_t mapped_bytes = std::exchange(mapping_bytes, 0);
-        void *physical_handle = std::exchange(vmm_handle, nullptr);
-        int mapped_device_id = std::exchange(device_id, -1);
-        int mapped_fd = std::exchange(fd, -1);
-
         if (profile == RegionMappingProfile::OnboardVmm) {
-            if (mapped_addr == 0 && physical_handle == nullptr) {
-                return;
-            }
             try {
-                if (mapped_device_id < 0) {
-                    throw std::runtime_error("onboard mapped-region handle has no device id");
-                }
-                AclRuntimeApi &api = acl_api();
-                api.bind_device_with_check(mapped_device_id);
-                api.vmm_release_collecting(
-                    reinterpret_cast<void *>(static_cast<uintptr_t>(mapped_addr)), physical_handle, cleanup_error
-                );
-            } catch (const std::exception &exc) {
-                append_cleanup_error(cleanup_error, exc.what());
-            } catch (...) {
-                append_cleanup_error(cleanup_error, "onboard mapped-region cleanup failed");
+                close_buffer_mapping();
+            } catch (const std::exception &error) {
+                append_cleanup_error(cleanup_error, error.what());
             }
             return;
         }
-
-        if (mapped_addr != 0 &&
-            munmap(reinterpret_cast<void *>(static_cast<uintptr_t>(mapped_addr)), mapped_bytes) != 0) {
-            int err = errno;
-            append_cleanup_error(cleanup_error, std::string("sim mapped-region munmap failed: ") + std::strerror(err));
+        if (device_addr != 0) {
+            if (munmap(reinterpret_cast<void *>(static_cast<uintptr_t>(device_addr)), mapping_bytes) == 0) {
+                device_addr = 0;
+                mapping_bytes = 0;
+            } else {
+                int err = errno;
+                append_cleanup_error(
+                    cleanup_error, std::string("sim mapped-region munmap failed: ") + std::strerror(err)
+                );
+            }
         }
+        int mapped_fd = std::exchange(fd, -1);
         if (mapped_fd >= 0 && ::close(mapped_fd) != 0) {
             int err = errno;
             append_cleanup_error(cleanup_error, std::string("sim mapped-region close failed: ") + std::strerror(err));
@@ -698,7 +711,6 @@ private:
     static constexpr int kWaitStatusTimeout = -1;
     static constexpr int kWaitErrorNone = 0;
     static constexpr int kWaitErrorSignalTimeout = 7;
-    static constexpr int64_t kWaitPollIntervalNs = 50000;
 };
 
 class RegionEntry {
@@ -726,6 +738,7 @@ public:
     }
 
     RegionMapping &mapping() { return *mapping_; }
+    const std::string &owner_token() const { return mapping_->owner_token; }
 
     size_t active_leases() const {
         std::lock_guard<std::mutex> lk(mu_);
@@ -738,55 +751,62 @@ public:
     }
 
     void close() {
-        std::unique_ptr<RegionMapping> mapping;
-        std::exception_ptr close_error;
+        std::shared_ptr<CloseAttempt> attempt;
         {
             std::unique_lock<std::mutex> lk(mu_);
-            if (state_ != State::OPEN) {
-                idle_.wait(lk, [this]() {
-                    return state_ == State::CLOSED;
+            if (state_ == State::CLOSED) {
+                return;
+            }
+            if (state_ == State::CLOSING) {
+                attempt = close_attempt_;
+                idle_.wait(lk, [&]() {
+                    return attempt->done;
                 });
-                close_error = close_error_;
-                lk.unlock();
-                if (close_error != nullptr) {
-                    std::rethrow_exception(close_error);
+                if (attempt->error != nullptr) {
+                    std::rethrow_exception(attempt->error);
                 }
                 return;
             }
+            attempt = std::make_shared<CloseAttempt>();
+            close_attempt_ = attempt;
             state_ = State::CLOSING;
             idle_.wait(lk, [this]() {
                 return active_leases_ == 0;
             });
-            mapping = std::move(mapping_);
         }
 
+        std::exception_ptr error;
         try {
-            if (mapping != nullptr) {
-                mapping->close();
-            }
+            mapping_->close();
         } catch (...) {
-            close_error = std::current_exception();
+            error = std::current_exception();
         }
         {
             std::lock_guard<std::mutex> lk(mu_);
-            close_error_ = close_error;
-            state_ = State::CLOSED;
+            attempt->error = error;
+            attempt->done = true;
+            state_ = error == nullptr ? State::CLOSED : State::CLEANUP_PENDING;
         }
         idle_.notify_all();
-        if (close_error != nullptr) {
-            std::rethrow_exception(close_error);
+        if (error != nullptr) {
+            std::rethrow_exception(error);
         }
     }
 
 private:
-    enum class State { OPEN, CLOSING, CLOSED };
+    enum class State { OPEN, CLOSING, CLEANUP_PENDING, CLOSED };
+
+    struct CloseAttempt {
+        std::exception_ptr error;
+        bool done{false};
+    };
 
     std::unique_ptr<RegionMapping> mapping_;
     mutable std::mutex mu_;
     std::condition_variable idle_;
+    std::shared_ptr<CloseAttempt> close_attempt_;
     size_t active_leases_{0};
     State state_{State::OPEN};
-    std::exception_ptr close_error_;
 };
 
 class RegionLease {
@@ -869,22 +889,27 @@ public:
             entry = it->second;
         }
 
-        std::exception_ptr close_error;
-        try {
-            entry->close();
-        } catch (...) {
-            close_error = std::current_exception();
-        }
+        entry->close();
 
+        std::lock_guard<std::mutex> lk(mu_);
+        auto it = regions_.find(handle);
+        if (it != regions_.end() && it->second == entry) {
+            regions_.erase(it);
+        }
+    }
+
+    void close_owner(const std::string &owner_token) {
+        std::vector<uint64_t> handles;
         {
             std::lock_guard<std::mutex> lk(mu_);
-            auto it = regions_.find(handle);
-            if (it != regions_.end() && it->second == entry) {
-                regions_.erase(it);
+            for (const auto &[handle, entry] : regions_) {
+                if (entry->owner_token() == owner_token) {
+                    handles.push_back(handle);
+                }
             }
         }
-        if (close_error != nullptr) {
-            std::rethrow_exception(close_error);
+        for (uint64_t handle : handles) {
+            close(handle);
         }
     }
 
@@ -939,6 +964,40 @@ private:
     std::string owner_token_;
 };
 
+template <typename Init>
+RegionHandle import_region_mapping(std::unique_ptr<RegionMapping> mapping, Init initialize) {
+    std::string owner_token = mapping->owner_token;
+    bool borrowed_context = mapping->borrowed_context != nullptr;
+    auto *pending = mapping.get();
+    uint64_t handle = region_registry().emplace(std::move(mapping));
+    RegionHandle owner(handle, std::move(owner_token));
+    try {
+        initialize(*pending);
+    } catch (const std::exception &error) {
+        try {
+            if (borrowed_context) {
+                pending->close_buffer_mapping();
+            } else {
+                region_registry().close(handle);
+            }
+        } catch (const std::exception &cleanup) {
+            nb::gil_scoped_acquire gil;
+            nb::object failure =
+                nb::module_::import_("builtins")
+                    .attr("RuntimeError")(std::string(error.what()) + "; import cleanup: " + cleanup.what());
+            failure.attr(borrowed_context ? "_buffer_mapping_handle" : "_region_mapping_handle") =
+                nb::cast(std::move(owner));
+            PyErr_SetObject(PyExc_RuntimeError, failure.ptr());
+            throw nb::python_error();
+        }
+        if (borrowed_context) {
+            region_registry().close(handle);
+        }
+        throw;
+    }
+    return owner;
+}
+
 RegionHandle import_sim_region(
     const std::string &token, uint64_t mapping_bytes, const std::string &owner_token, const char *size_error,
     const char *owner_error, const char *open_error, const char *mmap_error
@@ -949,29 +1008,29 @@ RegionHandle import_sim_region(
     if (owner_token.empty()) {
         throw std::invalid_argument(owner_error);
     }
-    std::string handle_owner_token = owner_token;
     std::string name = region_shm_name_for_open(token);
     auto mapping = std::make_unique<RegionMapping>();
     mapping->owner_token = owner_token;
-    mapping->fd = shm_open(name.c_str(), O_RDWR, 0);
-    if (mapping->fd < 0) {
-        throw std::runtime_error(open_error);
-    }
-    void *base = mmap(nullptr, static_cast<size_t>(mapping_bytes), PROT_READ | PROT_WRITE, MAP_SHARED, mapping->fd, 0);
-    if (base == MAP_FAILED) {
-        int err = errno;
-        throw std::runtime_error(std::string(mmap_error) + std::strerror(err));
-    }
-    mapping->profile = RegionMappingProfile::SimPosixShm;
-    mapping->device_addr = reinterpret_cast<uint64_t>(base);
     mapping->mapping_bytes = mapping_bytes;
-    uint64_t handle = region_registry().emplace(std::move(mapping));
-    return RegionHandle(handle, std::move(handle_owner_token));
+    return import_region_mapping(std::move(mapping), [&](RegionMapping &region) {
+        region.fd = shm_open(name.c_str(), O_RDWR, 0);
+        if (region.fd < 0) {
+            throw std::runtime_error(open_error);
+        }
+        void *base =
+            mmap(nullptr, static_cast<size_t>(mapping_bytes), PROT_READ | PROT_WRITE, MAP_SHARED, region.fd, 0);
+        if (base == MAP_FAILED) {
+            int err = errno;
+            throw std::runtime_error(std::string(mmap_error) + std::strerror(err));
+        }
+        region.device_addr = reinterpret_cast<uint64_t>(base);
+    });
 }
 
 RegionHandle import_onboard_region(
     int device_id, uint64_t shareable_handle, uint64_t mapping_bytes, const std::string &owner_token,
-    const char *device_error, const char *size_error, const char *owner_error, void *borrowed_context = nullptr
+    const char *device_error, const char *size_error, const char *owner_error, void *borrowed_context = nullptr,
+    RegionCounterAccess counter_access = RegionCounterAccess::None
 ) {
     if (device_id < 0) {
         throw std::invalid_argument(device_error);
@@ -982,14 +1041,14 @@ RegionHandle import_onboard_region(
     if (owner_token.empty()) {
         throw std::invalid_argument(owner_error);
     }
-    std::string handle_owner_token = owner_token;
     auto mapping = std::make_unique<RegionMapping>();
     mapping->owner_token = owner_token;
     mapping->profile = RegionMappingProfile::OnboardVmm;
+    mapping->counter_access = counter_access;
     mapping->borrowed_context = borrowed_context;
     mapping->device_id = device_id;
     mapping->mapping_bytes = mapping_bytes;
-    auto map_region = [&](RegionMapping &region) {
+    return import_region_mapping(std::move(mapping), [&](RegionMapping &region) {
         region.bind_acl_device();
         auto &api = acl_api();
         region.shareable_handle = shareable_handle;
@@ -999,33 +1058,10 @@ RegionHandle import_onboard_region(
         api.vmm_map_with_check(mapped_addr, mapping_bytes, region.vmm_handle);
         // MapMem grants access to the importing device.
         region.vmm_mapped = true;
-    };
-    if (borrowed_context != nullptr) {
-        // Register before acquiring native resources so failed imports have a retry owner.
-        auto *pending = mapping.get();
-        uint64_t handle = region_registry().emplace(std::move(mapping));
-        RegionHandle owner(handle, std::move(handle_owner_token));
-        try {
-            map_region(*pending);
-        } catch (const std::exception &error) {
-            try {
-                pending->close_buffer_mapping();
-            } catch (const std::exception &cleanup) {
-                nb::object failure =
-                    nb::module_::import_("builtins")
-                        .attr("RuntimeError")(std::string(error.what()) + "; import cleanup: " + cleanup.what());
-                failure.attr("_buffer_mapping_handle") = nb::cast(std::move(owner));
-                PyErr_SetObject(PyExc_RuntimeError, failure.ptr());
-                throw nb::python_error();
-            }
-            region_registry().close(handle);
-            throw;
+        if (region.counter_access == RegionCounterAccess::HostMapped) {
+            api.vmm_set_host_access_with_check(mapped_addr, mapping_bytes);
         }
-        return owner;
-    }
-    map_region(*mapping);
-    uint64_t handle = region_registry().emplace(std::move(mapping));
-    return RegionHandle(handle, std::move(handle_owner_token));
+    });
 }
 
 uint64_t align_vmm_bytes(uint64_t bytes, uint64_t granularity) {
@@ -1116,6 +1152,8 @@ struct RegionVmmAllocation {
     bool va_release_complete{false};
     bool physical_free_attempted{false};
     bool physical_free_complete{false};
+    bool va_release_issued{false};
+    bool physical_free_issued{false};
     bool release_once_done{false};
     std::string first_cleanup_failure;
     std::vector<std::string> local_cleanup_details;
@@ -1551,7 +1589,7 @@ bool region_vmm_run_cleanup_stage(
     return true;
 }
 
-void region_vmm_release(uint64_t handle) {
+void region_vmm_release(uint64_t handle, bool retry_safe_only = false) {
     std::lock_guard<std::mutex> lk(region_vmm_mu());
     auto it = g_region_vmm_allocations().find(handle);
     if (it == g_region_vmm_allocations().end()) {
@@ -1588,10 +1626,13 @@ void region_vmm_release(uint64_t handle) {
         throw std::runtime_error(record.first_cleanup_failure);
     }
 
-    if (record.va_reserved) {
+    if (record.va_reserved && retry_safe_only && record.va_release_issued) {
+        region_vmm_note_cleanup_failure(record, "VA release outcome remains unconfirmed");
+    } else if (record.va_reserved) {
         region_vmm_run_cleanup_stage(
             record, RegionVmmStage::VaRelease, record.va_release_attempted, record.va_release_complete,
             [&]() {
+                record.va_release_issued = true;
                 return region_vmm_release_address(record.va);
             },
             [&]() {
@@ -1600,10 +1641,13 @@ void region_vmm_release(uint64_t handle) {
             }
         );
     }
-    if (record.physical_allocated) {
+    if (record.physical_allocated && retry_safe_only && record.physical_free_issued) {
+        region_vmm_note_cleanup_failure(record, "physical free outcome remains unconfirmed");
+    } else if (record.physical_allocated) {
         region_vmm_run_cleanup_stage(
             record, RegionVmmStage::PhysicalFree, record.physical_free_attempted, record.physical_free_complete,
             [&]() {
+                record.physical_free_issued = true;
                 return region_vmm_free_physical(record.physical_handle);
             },
             [&]() {
@@ -4694,6 +4738,10 @@ NB_MODULE(_task_interface, m) {
         .def_ro("local_cleanup_details", &RegionVmmInspect::local_cleanup_details);
 
     nb::class_<RegionHandle>(m, "_RegionHandle").def("__int__", &RegionHandle::value);
+    nb::enum_<RegionCounterAccess>(m, "_RegionCounterAccess")
+        .value("NONE", RegionCounterAccess::None)
+        .value("HOST_MAPPED", RegionCounterAccess::HostMapped)
+        .value("DEVICE_COPY", RegionCounterAccess::DeviceCopy);
 
     m.def("_buffer_import_vmm", [](int device, uint64_t shareable, uint64_t size, const std::string &token) {
         void *context = acl_api().current_context_with_check(device);
@@ -4742,17 +4790,18 @@ NB_MODULE(_task_interface, m) {
     );
     m.def(
         "_region_import_onboard",
-        [](int device_id, uint64_t shareable_handle, uint64_t mapping_bytes,
-           const std::string &owner_token) -> RegionHandle {
+        [](int device_id, uint64_t shareable_handle, uint64_t mapping_bytes, const std::string &owner_token,
+           RegionCounterAccess counter_access) -> RegionHandle {
             return import_onboard_region(
                 device_id, shareable_handle, mapping_bytes, owner_token,
                 "onboard mapped-region import requires a non-negative device id",
                 "onboard mapped-region import requires a positive mapping size",
-                "mapped-region import requires a non-empty owner token"
+                "mapped-region import requires a non-empty owner token", nullptr, counter_access
             );
         },
         nb::arg("device_id"), nb::arg("shareable_handle"), nb::arg("mapping_bytes"), nb::arg("owner_token"),
-        nb::call_guard<nb::gil_scoped_release>(), "Import an onboard VMM mapped region."
+        nb::arg("counter_access") = RegionCounterAccess::None, nb::call_guard<nb::gil_scoped_release>(),
+        "Import an onboard VMM mapped region."
     );
     m.def(
         "_region_close",
@@ -4820,7 +4869,7 @@ NB_MODULE(_task_interface, m) {
         []() {
             region_registry().fail_next_insert_for_test();
         },
-        "Inject one mapped-region registry insertion failure after native acquisition."
+        "Inject one mapped-region registry insertion failure before opening or mapping the backing."
     );
     m.def(
         "_host_vmm_copy_to",
@@ -4904,18 +4953,27 @@ NB_MODULE(_task_interface, m) {
         "Import a sim L3-L2 POSIX shm region for L3 Host mapped-region access."
     );
     m.def(
+        "_worker_host_mapped_region_bind_device",
+        [](int device_id) {
+            acl_api().bind_device_with_check(device_id);
+        },
+        nb::arg("device_id"), nb::call_guard<nb::gil_scoped_release>(),
+        "Bind the Host device context before provider allocation."
+    );
+    m.def(
         "_worker_host_mapped_region_import_onboard",
-        [](int device_id, uint64_t shareable_handle, uint64_t mapping_bytes,
-           const std::string &owner_token) -> RegionHandle {
+        [](int device_id, uint64_t shareable_handle, uint64_t mapping_bytes, const std::string &owner_token,
+           RegionCounterAccess counter_access) -> RegionHandle {
             return import_onboard_region(
                 device_id, shareable_handle, mapping_bytes, owner_token,
                 "L3-L2 onboard mapped-region import requires a non-negative device id",
                 "L3-L2 onboard mapped-region import requires a positive mapping size",
-                "L3-L2 mapped-region import requires a non-empty Worker owner token"
+                "L3-L2 mapped-region import requires a non-empty Worker owner token", nullptr, counter_access
             );
         },
         nb::arg("device_id"), nb::arg("shareable_handle"), nb::arg("mapping_bytes"), nb::arg("owner_token"),
-        nb::call_guard<nb::gil_scoped_release>(), "Import an onboard VMM L3-L2 region for L3 Host mapped-region access."
+        nb::arg("counter_access") = RegionCounterAccess::None, nb::call_guard<nb::gil_scoped_release>(),
+        "Import an onboard VMM L3-L2 region for L3 Host mapped-region access."
     );
     m.def(
         "_worker_host_mapped_region_close",
@@ -4923,6 +4981,15 @@ NB_MODULE(_task_interface, m) {
             close_region(handle);
         },
         nb::arg("handle"), nb::call_guard<nb::gil_scoped_release>(), "Close an L3 Host mapped-region handle."
+    );
+    m.def(
+        "_worker_host_mapped_region_close_owner",
+        [](const std::string &owner_token) {
+            region_registry().close_owner(owner_token);
+            region_cleanup_errors().take(owner_token);
+        },
+        nb::arg("owner_token"), nb::call_guard<nb::gil_scoped_release>(),
+        "Close mappings whose import did not return a handle to the Region owner."
     );
     m.def(
         "_worker_host_mapped_region_mapped_base",
@@ -4993,7 +5060,7 @@ NB_MODULE(_task_interface, m) {
         []() {
             region_registry().fail_next_insert_for_test();
         },
-        "Inject one mapped-region registry insertion failure after native acquisition."
+        "Inject one mapped-region registry insertion failure before opening or mapping the backing."
     );
     m.def(
         "_worker_host_mapped_payload_write",
@@ -5073,10 +5140,10 @@ NB_MODULE(_task_interface, m) {
     );
     m.def(
         "_region_vmm_release",
-        [](uint64_t handle) {
-            region_vmm_release(handle);
+        [](uint64_t handle, bool retry_safe_only) {
+            region_vmm_release(handle, retry_safe_only);
         },
-        nb::arg("handle"), nb::call_guard<nb::gil_scoped_release>(),
+        nb::arg("handle"), nb::arg("retry_safe_only") = false, nb::call_guard<nb::gil_scoped_release>(),
         "Make one dependency-aware cleanup pass and delete the record only after complete success."
     );
     m.def(

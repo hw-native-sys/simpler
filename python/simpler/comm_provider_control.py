@@ -14,6 +14,7 @@ ledger, and sweep authority stay in ProviderRegionStore.
 
 from __future__ import annotations
 
+import hashlib
 import re
 import struct
 from dataclasses import dataclass
@@ -68,7 +69,8 @@ DELEGATED_REGION_CTRL_MAGIC_VERSION = (
 REQUEST_HEADER_BYTES = 40
 ALLOCATE_PROJECTION_BYTES = 64
 ALLOCATE_REQUEST_HARD_CEILING = 616
-RELEASE_REQUEST_HARD_CEILING = 296
+RELEASE_ACK_BYTES = 8
+RELEASE_REQUEST_HARD_CEILING = 304
 REPLY_HEADER_BYTES = 40
 REPLY_TAG_OFFSET = 12
 ALLOCATE_REPLY_BYTES = 288
@@ -88,6 +90,7 @@ FAILURE_MASK_PAYLOAD = 1
 FAILURE_MASK_COUNTER = 2
 
 _REQUEST_HEADER = struct.Struct("<QII8sQII")
+_RELEASE_ACK = struct.Struct("<Q")
 _ALLOCATE_PROJECTION = struct.Struct("<IIIIQIIIIQIIII")
 _REPLY_HEADER = struct.Struct("<QIIII8sQ")
 _REPLY_TAG = struct.Struct("<I")
@@ -97,6 +100,17 @@ _RELEASE_OUTCOME = struct.Struct("<QIIIIII")
 _PATH_ROOT_RE = re.compile(r"^L([0-9]+)$")
 _UINT64_MAX = (1 << 64) - 1
 _BACKEND_KINDS = {int(kind): kind for kind in BackendKind}
+
+
+def supports_mpi_delegated_region(platform: str, runtime: str) -> bool:
+    return platform in ("a2a3", "a2a3sim") and runtime == "tensormap_and_ringbuffer"
+
+
+def mpi_region_owner_id(session_id: int, rank: int) -> bytes:
+    """Identify the region allocator for an L2 rank in one Direct MPI job."""
+    identity = hashlib.blake2b(struct.pack("<QI", session_id, rank), digest_size=8, person=b"region-owner").digest()
+    return identity if any(identity) else b"\x01" * 8
+
 
 assert DELEGATED_REGION_CTRL_MAGIC_VERSION == 0x4452435400020000
 assert _REQUEST_HEADER.size == REQUEST_HEADER_BYTES
@@ -113,7 +127,8 @@ assert ALLOCATE_COUNTER_VIEW_OFFSET + LOCAL_VIEW_BYTES == ALLOCATE_REPLY_BYTES
 assert REPLY_HEADER_BYTES + ALLOCATE_OUTCOME_BYTES == ALLOCATE_REPLY_BYTES
 assert REPLY_HEADER_BYTES + RELEASE_OUTCOME_BYTES == RELEASE_REPLY_BYTES
 assert REQUEST_HEADER_BYTES + ALLOCATE_PROJECTION_BYTES + 2 * PATH_CEILING_BYTES == ALLOCATE_REQUEST_HARD_CEILING
-assert REQUEST_HEADER_BYTES + PATH_CEILING_BYTES == RELEASE_REQUEST_HARD_CEILING
+assert _RELEASE_ACK.size == RELEASE_ACK_BYTES
+assert REQUEST_HEADER_BYTES + PATH_CEILING_BYTES + RELEASE_ACK_BYTES == RELEASE_REQUEST_HARD_CEILING
 assert struct.calcsize("<QI") == REPLY_TAG_OFFSET
 
 _REQUEST_ERROR_KINDS = frozenset(
@@ -183,8 +198,8 @@ class DelegatedAllocateRequest:
     counter_backend_kind: BackendKind = BackendKind.VMM_SHAREABLE
     payload_consumer_adapter_kind: AdapterKind = AdapterKind.OWNER_DELEGATED_COPY
     payload_consumer_adapter_profile: AdapterProfile = AdapterProfile.HOST_VMM_COPY
-    counter_consumer_adapter_kind: AdapterKind = AdapterKind.OWNER_DELEGATED_COPY
-    counter_consumer_adapter_profile: AdapterProfile = AdapterProfile.HOST_VMM_COPY
+    counter_consumer_adapter_kind: AdapterKind = AdapterKind.DIRECT_MAP
+    counter_consumer_adapter_profile: AdapterProfile = AdapterProfile.HOST_SVM_MAP
 
     @property
     def spec(self) -> RegionAllocationSpec:
@@ -209,6 +224,7 @@ class DelegatedReleaseRequest:
     session_instance_id: bytes
     transaction_id: int
     provider_path: bytes
+    acknowledged_transaction_id: int | None = None
 
 
 @dataclass(frozen=True)
@@ -348,6 +364,8 @@ def parse_request(payload: bytes | bytearray | memoryview) -> DelegatedRegionReq
                 "release initiator_path_bytes must be zero",
             )
         expected = REQUEST_HEADER_BYTES + provider_size
+        if request_size == expected + RELEASE_ACK_BYTES:
+            expected += RELEASE_ACK_BYTES
     if request_size != expected:
         raise RegionControlError(
             RegionControlErrorKind.BAD_MESSAGE_SIZE,
@@ -681,7 +699,9 @@ def _encode_release_request(request: DelegatedReleaseRequest) -> bytes:
     session = _require_session(request.session_instance_id)
     transaction_id = _require_transaction_id(int(request.transaction_id))
     provider_path = _require_canonical_path(bytes(request.provider_path), field="provider path")
-    request_bytes = REQUEST_HEADER_BYTES + len(provider_path)
+    ack = request.acknowledged_transaction_id
+    extension = b"" if ack is None else _RELEASE_ACK.pack(_require_release_ack(ack, transaction_id))
+    request_bytes = REQUEST_HEADER_BYTES + len(extension) + len(provider_path)
     header = _REQUEST_HEADER.pack(
         DELEGATED_REGION_CTRL_MAGIC_VERSION,
         request_bytes,
@@ -691,7 +711,7 @@ def _encode_release_request(request: DelegatedReleaseRequest) -> bytes:
         len(provider_path),
         0,
     )
-    return header + provider_path
+    return header + extension + provider_path
 
 
 def _decode_allocate_request(envelope: DelegatedRegionRequestEnvelope) -> DelegatedAllocateRequest:
@@ -757,11 +777,23 @@ def _decode_allocate_request(envelope: DelegatedRegionRequestEnvelope) -> Delega
     return request
 
 
+def _require_release_ack(acknowledged: int, transaction_id: int) -> int:
+    ack = _require_transaction_id(acknowledged)
+    if ack == transaction_id:
+        raise RegionControlError(RegionControlErrorKind.INVALID_FIELD_VALUE, "release cannot acknowledge itself")
+    return ack
+
+
 def _decode_release_request(envelope: DelegatedRegionRequestEnvelope) -> DelegatedReleaseRequest:
+    ack = None
+    if envelope.request_bytes - envelope.provider_path_bytes == REQUEST_HEADER_BYTES + RELEASE_ACK_BYTES:
+        (acknowledged,) = _RELEASE_ACK.unpack_from(envelope.frame, REQUEST_HEADER_BYTES)
+        ack = _require_release_ack(acknowledged, envelope.transaction_id)
     return DelegatedReleaseRequest(
         session_instance_id=envelope.session_instance_id,
         transaction_id=envelope.transaction_id,
         provider_path=envelope.provider_path,
+        acknowledged_transaction_id=ack,
     )
 
 
@@ -785,20 +817,20 @@ def _require_first_shape_fields(request: DelegatedAllocateRequest) -> None:
             RegionControlErrorKind.INVALID_FIELD_VALUE,
             "PAYLOAD consumer_adapter_kind must be OWNER_DELEGATED_COPY",
         )
-    if request.counter_consumer_adapter_kind is not AdapterKind.OWNER_DELEGATED_COPY:
+    if request.counter_consumer_adapter_kind is not AdapterKind.DIRECT_MAP:
         raise RegionControlError(
             RegionControlErrorKind.INVALID_FIELD_VALUE,
-            "COUNTER consumer_adapter_kind must be OWNER_DELEGATED_COPY",
+            "COUNTER consumer_adapter_kind must be DIRECT_MAP",
         )
     if request.payload_consumer_adapter_profile is not AdapterProfile.HOST_VMM_COPY:
         raise RegionControlError(
             RegionControlErrorKind.INVALID_FIELD_VALUE,
             "PAYLOAD consumer_adapter_profile must be HOST_VMM_COPY",
         )
-    if request.counter_consumer_adapter_profile is not AdapterProfile.HOST_VMM_COPY:
+    if request.counter_consumer_adapter_profile is not AdapterProfile.HOST_SVM_MAP:
         raise RegionControlError(
             RegionControlErrorKind.INVALID_FIELD_VALUE,
-            "COUNTER consumer_adapter_profile must be HOST_VMM_COPY",
+            "COUNTER consumer_adapter_profile must be HOST_SVM_MAP",
         )
 
 
@@ -1353,6 +1385,7 @@ class ProviderTransactionState(str, Enum):
     CREATING = "CREATING"
     ACTIVE = "ACTIVE"
     RELEASING = "RELEASING"
+    CLEANUP_PENDING = "CLEANUP_PENDING"
     TERMINAL_FAILURE = "TERMINAL_FAILURE"
 
 
@@ -1378,9 +1411,11 @@ class _ProviderRegionStoreOps(Protocol):
 
 
 class ProviderTransactionTable:
-    def __init__(self) -> None:
+    def __init__(self, *, retry_release: bool = False) -> None:
         self._records: dict[tuple[bytes, int], _ProviderTransactionRecord] = {}
         self._waterline: dict[bytes, int] = {}
+        self._retry_release = retry_release
+        self._released: dict[tuple[bytes, int], tuple[bytes, int]] = {}
 
     def execute(
         self, request: DelegatedAllocateRequest | DelegatedReleaseRequest, store: _ProviderRegionStoreOps
@@ -1464,6 +1499,15 @@ class ProviderTransactionTable:
                     "ACTIVE record is missing the committed allocate reply cache",
                 )
             return record.allocated_reply
+        if record.state is ProviderTransactionState.CLEANUP_PENDING:
+            return encode_reply(
+                DelegatedAllocateReply(
+                    tag=DelegatedAllocateReplyTag.ERROR,
+                    session_instance_id=request.session_instance_id,
+                    transaction_id=request.transaction_id,
+                    error_kind=RegionControlErrorKind.STORE_LIFECYCLE,
+                )
+            )
         if record.state is ProviderTransactionState.TERMINAL_FAILURE:
             return self._terminal_reply_for_operation(record, DelegatedRegionOperation.DELEGATED_ALLOCATE)
         raise RegionControlError(
@@ -1609,15 +1653,10 @@ class ProviderTransactionTable:
     def _execute_release(self, request: DelegatedReleaseRequest, store: _ProviderRegionStoreOps) -> bytes:
         key = self._key(request.session_instance_id, request.transaction_id)
         record = self._records.get(key)
-        if record is None:
-            return encode_reply(
-                DelegatedReleaseReply(
-                    tag=DelegatedReleaseReplyTag.UNKNOWN_TRANSACTION,
-                    session_instance_id=request.session_instance_id,
-                    transaction_id=request.transaction_id,
-                )
-            )
-        if record.provider_path != request.provider_path:
+        ack = request.acknowledged_transaction_id
+        if (ack is not None and not self._retry_release) or (
+            record is not None and record.provider_path != request.provider_path
+        ):
             return encode_reply(
                 DelegatedReleaseReply(
                     tag=DelegatedReleaseReplyTag.ERROR,
@@ -1626,14 +1665,41 @@ class ProviderTransactionTable:
                     error_kind=RegionControlErrorKind.INVALID_FIELD_VALUE,
                 )
             )
+        if ack is not None:
+            ack_key = self._key(request.session_instance_id, _require_release_ack(ack, request.transaction_id))
+            receipt = self._released.get(ack_key)
+            if receipt is not None and receipt[0] == request.provider_path:
+                del self._released[ack_key]
+        if record is None:
+            released = self._released.get(key)
+            if released is not None and request.provider_path == released[0]:
+                return encode_reply(
+                    DelegatedReleaseReply(
+                        tag=DelegatedReleaseReplyTag.ALREADY_GONE,
+                        session_instance_id=request.session_instance_id,
+                        transaction_id=request.transaction_id,
+                        result=ProviderReleaseResult(released[1], ProviderReleaseStatus.ALREADY_GONE),
+                    )
+                )
+            return encode_reply(
+                DelegatedReleaseReply(
+                    tag=DelegatedReleaseReplyTag.UNKNOWN_TRANSACTION,
+                    session_instance_id=request.session_instance_id,
+                    transaction_id=request.transaction_id,
+                )
+            )
         if record.state is ProviderTransactionState.TERMINAL_FAILURE:
             return self._terminal_reply_for_operation(record, DelegatedRegionOperation.DELEGATED_RELEASE)
-        if record.state is not ProviderTransactionState.ACTIVE:
+        if record.state not in (ProviderTransactionState.ACTIVE, ProviderTransactionState.CLEANUP_PENDING):
             raise RegionControlError(
                 RegionControlErrorKind.INTERNAL_INVARIANT,
                 f"{record.state.value} is not observable across serial provider-agent calls",
             )
-        record.state = ProviderTransactionState.RELEASING
+        # Calls to the provider agent are serial. On MPI, publish retryable debt
+        # before the call so an interrupt between native release and reply can be retried.
+        record.state = (
+            ProviderTransactionState.CLEANUP_PENDING if self._retry_release else ProviderTransactionState.RELEASING
+        )
         try:
             result = store.release(record.provider_resource_id)
         except RegionControlError as exc:
@@ -1660,6 +1726,10 @@ class ProviderTransactionTable:
                     result=result,
                 )
             )
+            if self._retry_release:
+                # A retry may follow other releases. Retain the proof until the
+                # initiator acknowledges this exact transaction or the rank exits.
+                self._released[key] = (record.provider_path, record.provider_resource_id)
             del self._records[key]
             return committed
         tag = {
@@ -1674,6 +1744,8 @@ class ProviderTransactionTable:
                 result=result,
             )
         )
+        if self._retry_release and tag is DelegatedReleaseReplyTag.CLEANUP_INCOMPLETE:
+            return committed
         return self._enter_terminal_failure(record, DelegatedRegionOperation.DELEGATED_RELEASE, committed)
 
 

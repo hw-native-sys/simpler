@@ -11,12 +11,20 @@
 
 from __future__ import annotations
 
+import os
+from pathlib import Path
+
 import pytest
-from simpler.worker import Worker
+from simpler.remote_l3_session import get_inner_handle
+from simpler.task_interface import TaskArgs
+from simpler.worker import RemoteCallable, Worker
+
+from tests.st.worker.comm_region._mpi_prerequisites import require_direct_mpi
 
 from ._helpers import (
     _RUNTIME,
     SUCCESS_PLATFORMS,
+    _chip_task_args,
     build_chip_callable,
     close_owned_workers,
     install_lifecycle_recorder,
@@ -26,12 +34,30 @@ from ._helpers import (
 )
 
 
+def _mpi_forward(orch, args, cfg):
+    scalar_count = args.scalar_count() - 4
+    digest = b"".join(int(args.scalar(index)).to_bytes(8, "little") for index in range(scalar_count, scalar_count + 4))
+    task_args = TaskArgs()
+    for index in range(scalar_count):
+        task_args.add_scalar(int(args.scalar(index)))
+    orch.submit_next_level(get_inner_handle(digest.hex()), task_args, cfg, worker=0)
+
+
 @pytest.mark.manual(["a5"])
 @pytest.mark.platforms(SUCCESS_PLATFORMS)
 @pytest.mark.device_count(1)
 @pytest.mark.runtime(_RUNTIME)
 @pytest.mark.manual(["a2a3"])
-def test_l4_two_hop_two_lifecycles(st_platform, st_device_ids):
+@pytest.mark.parametrize("transport", ["mailbox", "mpi"])
+def test_l4_two_hop_two_lifecycles(st_platform, st_device_ids, transport, monkeypatch):
+    if transport == "mpi":
+        if st_platform not in ("a2a3", "a2a3sim"):
+            pytest.skip("this Direct MPI region case requires A2/A3 TMR")
+        require_direct_mpi()
+        package_root = str(Path(__file__).resolve().parents[1])
+        monkeypatch.setenv("PYTHONPATH", os.pathsep.join([package_root, os.environ.get("PYTHONPATH", "")]))
+        _run_l4_mpi_two_hop(st_platform, int(st_device_ids[0]))
+        return
     chip_callable = build_chip_callable(st_platform)
     l3 = Worker(
         level=3,
@@ -65,4 +91,33 @@ def test_l4_two_hop_two_lifecycles(st_platform, st_device_ids):
             close_owned_workers(primary, worker, l3)
         finally:
             if recorder is not None and recorder.restore is not None:
+                recorder.restore()
+
+
+def _run_l4_mpi_two_hop(platform, device):
+    with Worker(
+        level=4,
+        deployment={"children": [{"device_ids": [device], "platform": platform, "runtime": _RUNTIME}]},
+    ) as worker:
+        chip = worker.register(build_chip_callable(platform))
+        forward = worker.register(RemoteCallable(f"{__name__}:_mpi_forward"), workers=[0])
+        recorder = install_lifecycle_recorder(worker)
+        try:
+            worker.init()
+
+            def submit(orch, region, cfg):
+                args = _chip_task_args(region)
+                for offset in range(0, len(chip.digest), 8):
+                    args.add_scalar(int.from_bytes(chip.digest[offset : offset + 8], "little"))
+                orch.submit_next_level(forward, args, cfg, worker=0)
+
+            run_two_lifecycles(
+                worker,
+                provider_path="L4/L3[0]/L2[0]",
+                submit_chip=submit,
+                recorder=recorder,
+                provider_forked=False,
+            )
+        finally:
+            if recorder.restore is not None:
                 recorder.restore()

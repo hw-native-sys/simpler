@@ -201,6 +201,10 @@ local card, and the target IPv4 address for a remote card. Worker IDs follow
 the input order even when the launcher groups MPI ranks by host. Set
 `controller_host` when the routes to remote hosts use different local addresses.
 
+A standalone CPU-only L3 created with `Worker(level=3, num_sub_workers=N)`
+also defaults to Direct MPI. Each Python subworker runs as an MPI rank on
+the controller host.
+
 Direct MPI supports regular Host tensors from `Worker.create_buffer()`, local
 Python subworkers, prewarming, and chip diagnostics. Use
 `Worker.flush_diagnostics()` to wait for reports from L2 and

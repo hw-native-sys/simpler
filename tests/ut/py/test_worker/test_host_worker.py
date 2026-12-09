@@ -2944,12 +2944,12 @@ class TestLifecycle:
         hw.close()
 
     def test_init_close_with_sub_workers(self):
-        hw = Worker(level=3, num_sub_workers=2)
+        hw = Worker(level=3, num_sub_workers=2, l2_transport="mailbox")
         hw.init()
         hw.close()
 
     def test_context_manager(self):
-        with Worker(level=3, num_sub_workers=1) as hw:
+        with Worker(level=3, num_sub_workers=1, l2_transport="mailbox") as hw:
             hw.register(lambda args: None)
         # close() called by __exit__, no exception
 
@@ -2960,7 +2960,7 @@ class TestLifecycle:
 
     def test_close_releases_registered_callables(self):
         # close() must drop every Worker-held reference to registered callables.
-        hw = Worker(level=3, num_sub_workers=1)
+        hw = Worker(level=3, num_sub_workers=1, l2_transport="mailbox")
         hw.init()
         handle = hw.register(lambda args: None)
         assert _slot_for(hw, handle) in hw._callable_registry
@@ -2974,7 +2974,7 @@ class TestLifecycle:
         # init() is eager, so there is no init-before-start window. A Python
         # callable registered before init() is frozen into the startup snapshot
         # and COW-inherited by the sub child during init — no run() needed.
-        hw = Worker(level=3, num_sub_workers=1)
+        hw = Worker(level=3, num_sub_workers=1, l2_transport="mailbox")
         handle = hw.register(lambda args: None)
         hw.init()
         try:
@@ -2986,7 +2986,7 @@ class TestLifecycle:
         # A registration issued before init() takes the pre-start snapshot path
         # and must not attempt a control broadcast — there is no started
         # hierarchy to broadcast to yet.
-        hw = Worker(level=3, num_sub_workers=1)
+        hw = Worker(level=3, num_sub_workers=1, l2_transport="mailbox")
 
         def _trap(*_a, **_k):
             raise AssertionError("pre-init Python register must not broadcast")
@@ -3010,7 +3010,7 @@ class TestLifecycle:
             hw.close()
 
     def test_prepare_waits_for_first_startup_then_uses_post_start_path(self):
-        hw = Worker(level=3, num_sub_workers=1)
+        hw = Worker(level=3, num_sub_workers=1, l2_transport="mailbox")
         hw.init()
         try:
             with hw._hierarchical_start_cv:
@@ -3061,7 +3061,7 @@ class TestLifecycle:
             hw.close()
 
     def test_unregister_waits_for_first_startup_then_uses_post_start_path(self):
-        hw = Worker(level=3, num_sub_workers=1)
+        hw = Worker(level=3, num_sub_workers=1, l2_transport="mailbox")
         handle = hw.register(lambda args: None)
         hw.init()
         try:
@@ -3121,7 +3121,7 @@ class TestLifecycle:
         # A register that races an in-progress startup epoch (INITIALIZING) must
         # block on the lifecycle condition rather than mutate the registry, then
         # resolve via the post-start broadcast path once the epoch commits READY.
-        hw = Worker(level=3, num_sub_workers=1)
+        hw = Worker(level=3, num_sub_workers=1, l2_transport="mailbox")
         hw.init()
         try:
             with hw._hierarchical_start_cv:
@@ -3195,7 +3195,7 @@ class TestLifecycle:
         # This worker is chipless, so the post-init ChipCallable fails the
         # eligibility re-check before reaching the cid budget — eligibility
         # fires first by design (more actionable than "out of slots").
-        hw = Worker(level=3, num_sub_workers=1)
+        hw = Worker(level=3, num_sub_workers=1, l2_transport="mailbox")
         try:
             for i in range(MAX_REGISTERED_CALLABLE_IDS):
                 hw.register(_unique_py_callable(i))
@@ -3348,7 +3348,7 @@ class TestLifecycle:
                 return []
 
         fake = FakeControlWorker()
-        hw = Worker(level=3, num_sub_workers=1)
+        hw = Worker(level=3, num_sub_workers=1, l2_transport="mailbox")
         hw._worker = fake
         digest = bytes([3]) * 32
 
@@ -3383,7 +3383,7 @@ class TestLifecycle:
     def test_python_unregister_child_failure_warns_pops_and_allows_reuse(self, capsys):
         from simpler.worker import _CTRL_PY_REGISTER, _CTRL_PY_UNREGISTER  # noqa: PLC0415
 
-        hw = Worker(level=3, num_sub_workers=1)
+        hw = Worker(level=3, num_sub_workers=1, l2_transport="mailbox")
         handle = hw.register(lambda args: None)
         hw._lifecycle = worker_mod._Lifecycle.READY
         calls = []
@@ -3416,7 +3416,7 @@ class TestLifecycle:
     def test_pending_unregister_cid_is_not_reused_until_broadcast_returns(self):
         from simpler.worker import _CTRL_PY_REGISTER, _CTRL_PY_UNREGISTER  # noqa: PLC0415
 
-        hw = Worker(level=3, num_sub_workers=1)
+        hw = Worker(level=3, num_sub_workers=1, l2_transport="mailbox")
         handle = hw.register(lambda args: None)
         hw._lifecycle = worker_mod._Lifecycle.READY
 
@@ -3464,7 +3464,7 @@ class TestLifecycle:
         def target(args):
             return None
 
-        hw = Worker(level=3, num_sub_workers=1)
+        hw = Worker(level=3, num_sub_workers=1, l2_transport="mailbox")
         handle = hw.register(target)
         hw._lifecycle = worker_mod._Lifecycle.READY
 
@@ -3511,7 +3511,7 @@ class TestLifecycle:
         def target(args):
             return None
 
-        hw = Worker(level=3, num_sub_workers=1)
+        hw = Worker(level=3, num_sub_workers=1, l2_transport="mailbox")
         first = hw.register(target)
         second = hw.register(target)
         hw._lifecycle = worker_mod._Lifecycle.READY
@@ -3570,7 +3570,7 @@ class TestLifecycle:
     def test_register_python_sub_callable_after_start_succeeds(self):
         counter_shm, counter_buf = _make_shared_counter()
         try:
-            hw = Worker(level=3, num_sub_workers=1)
+            hw = Worker(level=3, num_sub_workers=1, l2_transport="mailbox")
             bootstrap_handle = hw.register(lambda args: None)
             hw.init()
 
@@ -3605,7 +3605,7 @@ class TestLifecycle:
 
         control_shm = SharedMemory(create=True, size=8)
         counter_shm, counter_buf = _make_shared_counter()
-        hw = Worker(level=3, num_sub_workers=1)
+        hw = Worker(level=3, num_sub_workers=1, l2_transport="mailbox")
         run_errors: list[BaseException] = []
         register_errors: list[BaseException] = []
         dynamic_handles: list[CallableHandle] = []
@@ -3696,7 +3696,7 @@ class TestLifecycle:
     def test_post_start_unregister_pre_start_python_callable_removes_child_entry(self):
         counter_shm, counter_buf = _make_shared_counter()
         try:
-            hw = Worker(level=3, num_sub_workers=1)
+            hw = Worker(level=3, num_sub_workers=1, l2_transport="mailbox")
             handle = hw.register(lambda args: _increment_counter(counter_buf))
             hw.init()
 
@@ -3731,7 +3731,7 @@ class TestLifecycle:
     def test_post_start_unregister_post_start_python_callable_removes_child_entry(self):
         counter_shm, counter_buf = _make_shared_counter()
         try:
-            hw = Worker(level=3, num_sub_workers=1)
+            hw = Worker(level=3, num_sub_workers=1, l2_transport="mailbox")
             bootstrap_handle = hw.register(lambda args: None)
             hw.init()
             hw.run(lambda orch, args, cfg: orch.submit_sub(bootstrap_handle))
@@ -3766,7 +3766,7 @@ class TestLifecycle:
             counter_shm.unlink()
 
     def test_post_start_dynamic_python_callable_execute_failure_propagates(self):
-        hw = Worker(level=3, num_sub_workers=1)
+        hw = Worker(level=3, num_sub_workers=1, l2_transport="mailbox")
         bootstrap_handle = hw.register(lambda args: None)
         hw.init()
         try:
@@ -3784,7 +3784,7 @@ class TestLifecycle:
     def test_broadcast_control_all_accepts_memoryview_payload(self):
         counter_shm, counter_buf = _make_shared_counter()
         try:
-            hw = Worker(level=3, num_sub_workers=1)
+            hw = Worker(level=3, num_sub_workers=1, l2_transport="mailbox")
             bootstrap_handle = hw.register(lambda args: None)
             hw.init()
 
@@ -3822,7 +3822,7 @@ class TestLifecycle:
             counter_shm.unlink()
 
     def test_broadcast_control_all_reports_malformed_payload(self):
-        hw = Worker(level=3, num_sub_workers=1)
+        hw = Worker(level=3, num_sub_workers=1, l2_transport="mailbox")
         bootstrap_handle = hw.register(lambda args: None)
         hw.init()
         try:
@@ -3837,7 +3837,7 @@ class TestLifecycle:
             hw.close()
 
     def test_broadcast_control_all_empty_payload_raises_before_fanout(self):
-        hw = Worker(level=3, num_sub_workers=1)
+        hw = Worker(level=3, num_sub_workers=1, l2_transport="mailbox")
         bootstrap_handle = hw.register(lambda args: None)
         hw.init()
         try:
@@ -3915,7 +3915,7 @@ class TestLifecycle:
                 next_shm.unlink()
 
     def test_broadcast_control_all_result_shape_for_register_and_unregister(self):
-        hw = Worker(level=3, num_sub_workers=1)
+        hw = Worker(level=3, num_sub_workers=1, l2_transport="mailbox")
         bootstrap_handle = hw.register(lambda args: None)
         hw.init()
         try:
@@ -3947,7 +3947,7 @@ class TestLifecycle:
 
     def test_nonserializable_dynamic_python_callable_does_not_consume_cid(self):
         lock = threading.Lock()
-        hw = Worker(level=3, num_sub_workers=1)
+        hw = Worker(level=3, num_sub_workers=1, l2_transport="mailbox")
         bootstrap_handle = hw.register(lambda args: None)
         hw.init()
         try:
@@ -4056,7 +4056,7 @@ class TestLifecycle:
         # len(registry). The bug it guards against: fill slots 0/1/2,
         # unregister slot 1, next register would silently overwrite the
         # existing cid=2 under a `len(registry)` policy.
-        hw = Worker(level=3, num_sub_workers=1)
+        hw = Worker(level=3, num_sub_workers=1, l2_transport="mailbox")
         hw.init()
         try:
             cb0 = _unique_py_callable(0)
@@ -4107,7 +4107,7 @@ class TestSingleSubTask:
         counter_shm, counter_buf = _make_shared_counter()
 
         try:
-            hw = Worker(level=3, num_sub_workers=1)
+            hw = Worker(level=3, num_sub_workers=1, l2_transport="mailbox")
             handle = hw.register(lambda args: _increment_counter(counter_buf))
             hw.init()
 
@@ -4126,7 +4126,7 @@ class TestSingleSubTask:
         counter_shm, counter_buf = _make_shared_counter()
 
         try:
-            hw = Worker(level=3, num_sub_workers=1)
+            hw = Worker(level=3, num_sub_workers=1, l2_transport="mailbox")
             handle = hw.register(lambda args: _increment_counter(counter_buf))
             hw.init()
 
@@ -4435,7 +4435,7 @@ class TestRunHandle:
         _set_flag(state_buf, 0, 0)
         _set_flag(state_buf, 4, 0)
         try:
-            hw = Worker(level=3, num_sub_workers=1)
+            hw = Worker(level=3, num_sub_workers=1, l2_transport="mailbox")
 
             def delayed(_args):
                 while _get_flag(state_buf, 0) == 0:
@@ -4480,7 +4480,7 @@ class TestRunHandle:
         third_callback = threading.Event()
         third_result: dict[str, RunHandle] = {}
         submitter: Optional[threading.Thread] = None
-        hw = Worker(level=3, num_sub_workers=2)
+        hw = Worker(level=3, num_sub_workers=2, l2_transport="mailbox")
         try:
 
             def first_task(_args):
@@ -4566,7 +4566,7 @@ class TestRunHandle:
     def test_failed_run_does_not_poison_next_submit(self):
         counter_shm, counter_buf = _make_shared_counter()
         try:
-            hw = Worker(level=3, num_sub_workers=1)
+            hw = Worker(level=3, num_sub_workers=1, l2_transport="mailbox")
 
             def fail(_args):
                 raise RuntimeError("first run failed")
@@ -4592,7 +4592,7 @@ class TestRunHandle:
         assert state_buf is not None
         _set_flag(state_buf, 0, 0)
         try:
-            hw = Worker(level=3, num_sub_workers=1)
+            hw = Worker(level=3, num_sub_workers=1, l2_transport="mailbox")
 
             def delayed(_args):
                 while _get_flag(state_buf, 0) == 0:
@@ -4776,7 +4776,7 @@ class TestRunHandle:
         token = Keepalive()
         token_ref = weakref.ref(token)
         try:
-            hw = Worker(level=3, num_sub_workers=1)
+            hw = Worker(level=3, num_sub_workers=1, l2_transport="mailbox")
 
             def delayed(_args):
                 while _get_flag(state_buf, 0) == 0:
@@ -8837,7 +8837,7 @@ class TestSubmitReturnValue:
     def test_submit_returns_none(self):
         counter_shm, counter_buf = _make_shared_counter()
         try:
-            hw = Worker(level=3, num_sub_workers=1)
+            hw = Worker(level=3, num_sub_workers=1, l2_transport="mailbox")
             handle = hw.register(lambda args: _increment_counter(counter_buf))
             hw.init()
 
@@ -8867,7 +8867,7 @@ class TestScope:
         counter_shm, counter_buf = _make_shared_counter()
 
         try:
-            hw = Worker(level=3, num_sub_workers=1)
+            hw = Worker(level=3, num_sub_workers=1, l2_transport="mailbox")
             handle = hw.register(lambda args: _increment_counter(counter_buf))
             hw.init()
 
@@ -8888,7 +8888,7 @@ class TestScope:
         try:
             # Use one sub worker so the increments serialize — _increment_counter
             # is a non-atomic RMW and races across parallel SubWorker processes.
-            hw = Worker(level=3, num_sub_workers=1)
+            hw = Worker(level=3, num_sub_workers=1, l2_transport="mailbox")
             handle = hw.register(lambda args: _increment_counter(counter_buf))
             hw.init()
 
@@ -8913,7 +8913,7 @@ class TestScope:
         assert hasattr(Orchestrator, "scope_begin")
         assert hasattr(Orchestrator, "scope_end")
 
-        hw = Worker(level=3, num_sub_workers=1)
+        hw = Worker(level=3, num_sub_workers=1, l2_transport="mailbox")
         hw.register(lambda args: None)
         hw.init()
 
@@ -8936,7 +8936,7 @@ class TestScope:
         """Three levels of nested scopes drain cleanly (no leaked refs)."""
         counter_shm, counter_buf = _make_shared_counter()
         try:
-            hw = Worker(level=3, num_sub_workers=1)
+            hw = Worker(level=3, num_sub_workers=1, l2_transport="mailbox")
             handle = hw.register(lambda args: _increment_counter(counter_buf))
             hw.init()
 
@@ -8966,7 +8966,7 @@ class TestScope:
 
 class TestOrchAlloc:
     def test_only_zero_byte_alloc_returns_empty_buffer(self):
-        worker = Worker(level=3, num_sub_workers=1)
+        worker = Worker(level=3, num_sub_workers=1, l2_transport="mailbox")
         try:
             worker.init()
 
@@ -8986,7 +8986,7 @@ class TestOrchAlloc:
         """alloc returns a Tensor whose data ptr is non-zero and writeable."""
         captured = []
 
-        hw = Worker(level=3, num_sub_workers=1)
+        hw = Worker(level=3, num_sub_workers=1, l2_transport="mailbox")
         handle = hw.register(lambda args: None)  # sub callable doesn't actually read
         hw.init()
 
@@ -9015,7 +9015,7 @@ class TestOrchAlloc:
         marker_shm, marker_buf = _make_shared_counter()
 
         try:
-            hw = Worker(level=3, num_sub_workers=2)
+            hw = Worker(level=3, num_sub_workers=2, l2_transport="mailbox")
             producer_handle = hw.register(lambda args: _increment_counter(marker_buf))
             consumer_handle = hw.register(lambda args: _increment_counter(marker_buf))
             hw.init()
@@ -9070,7 +9070,7 @@ class TestOrchAlloc:
         marker_shm, marker_buf = _make_shared_counter()
 
         try:
-            hw = Worker(level=3, num_sub_workers=1)
+            hw = Worker(level=3, num_sub_workers=1, l2_transport="mailbox")
             handle = hw.register(lambda args: _increment_counter(marker_buf))
             hw.init()
 
@@ -9102,7 +9102,7 @@ class TestSubCallableArgs:
 
         result_shm, result_buf = _make_shared_counter()
         try:
-            hw = Worker(level=3, num_sub_workers=1)
+            hw = Worker(level=3, num_sub_workers=1, l2_transport="mailbox")
 
             def check_args(args):
                 # Verify args decoded correctly: 1 tensor, shape (4,), and no scalars.
@@ -9135,7 +9135,7 @@ class TestSubCallableArgs:
         """Sub callable receives TaskArgs with a scalar value."""
         result_shm, result_buf = _make_shared_counter()
         try:
-            hw = Worker(level=3, num_sub_workers=1)
+            hw = Worker(level=3, num_sub_workers=1, l2_transport="mailbox")
 
             def check_scalar(args):
                 if args.scalar_count() == 1 and args.scalar(0) == 42:
@@ -9161,7 +9161,7 @@ class TestSubCallableArgs:
         """Sub callable receives empty TaskArgs when no args submitted."""
         result_shm, result_buf = _make_shared_counter()
         try:
-            hw = Worker(level=3, num_sub_workers=1)
+            hw = Worker(level=3, num_sub_workers=1, l2_transport="mailbox")
 
             def check_empty(args):
                 if args.tensor_count() == 0 and args.scalar_count() == 0:

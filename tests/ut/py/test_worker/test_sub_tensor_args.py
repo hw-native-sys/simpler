@@ -43,7 +43,7 @@ _F32 = 0  # DataType.FLOAT32 value
 
 
 def test_alloc_shared_tensor_returns_managed_fork_handle():
-    hw = Worker(level=3, num_sub_workers=1)
+    hw = Worker(level=3, num_sub_workers=1, l2_transport="mailbox")
     hw.init()
     captured = {}
     try:
@@ -159,7 +159,7 @@ def test_make_tensor_arg_share_memory_output_across_fork():
         a = torch.frombuffer(args[0].buffer, dtype=torch.float32, count=4)
         a.add_(1.0)
 
-    hw = Worker(level=3, num_sub_workers=1)
+    hw = Worker(level=3, num_sub_workers=1, l2_transport="mailbox")
     handle = hw.register(sub_fn)
     hw.init()  # forks the sub child, inheriting t's MAP_SHARED mapping at the same VA
     try:
@@ -190,7 +190,7 @@ def test_alloc_shared_tensor_managed_intermediate_deps_and_share():
         src = torch.frombuffer(args[0].buffer, dtype=torch.float32, count=4)
         torch.frombuffer(args[1].buffer, dtype=torch.float32, count=4).copy_(src)
 
-    hw = Worker(level=3, num_sub_workers=2)
+    hw = Worker(level=3, num_sub_workers=2, l2_transport="mailbox")
     ph = hw.register(producer)
     ch = hw.register(consumer)
     hw.init()
@@ -224,7 +224,7 @@ def test_sub_worker_mapped_arg_readwrite():
         a = torch.frombuffer(args[0].buffer, dtype=torch.float32, count=4)
         a.add_(1.0)  # write through the mapped shared buffer
 
-    hw = Worker(level=3, num_sub_workers=1)
+    hw = Worker(level=3, num_sub_workers=1, l2_transport="mailbox")
     handle = hw.register(sub_fn)
     hw.init()
     t = None

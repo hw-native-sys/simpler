@@ -147,7 +147,7 @@ class TestCloseDuringInitializing:
             return orig(self)
 
         monkeypatch.setattr(Worker, "_start_hierarchical", paused_start)
-        w = Worker(level=3, num_sub_workers=1, startup_timeout_s=_DEADLINE_AFTER_WATCHDOG_S)
+        w = Worker(level=3, num_sub_workers=1, l2_transport="mailbox", startup_timeout_s=_DEADLINE_AFTER_WATCHDOG_S)
         w.register(lambda args: None)
         real_monotonic = worker_mod._monotonic
 
@@ -195,7 +195,7 @@ class TestCloseDuringInitializing:
         monkeypatch.setattr(worker_mod, "_CLOSE_CANCEL_UNWIND_TIMEOUT_S", 0.5)
         clock = TickingClock()
         monkeypatch.setattr(worker_mod, "_monotonic", clock.monotonic)
-        w = Worker(level=3, num_sub_workers=1, startup_timeout_s=_DEADLINE_AFTER_WATCHDOG_S)
+        w = Worker(level=3, num_sub_workers=1, l2_transport="mailbox", startup_timeout_s=_DEADLINE_AFTER_WATCHDOG_S)
         w.register(lambda args: None)
 
         def owner_body():
@@ -228,7 +228,7 @@ class TestCloseDuringInitializing:
             return orig(self)
 
         monkeypatch.setattr(Worker, "_start_hierarchical", paused_start)
-        w = Worker(level=3, num_sub_workers=1, startup_timeout_s=_DEADLINE_AFTER_WATCHDOG_S)
+        w = Worker(level=3, num_sub_workers=1, l2_transport="mailbox", startup_timeout_s=_DEADLINE_AFTER_WATCHDOG_S)
         w.register(lambda args: None)
         try:
             with _hard_timeout(_TEST_WALL_BUDGET_S):
@@ -298,7 +298,7 @@ class TestJournalInAbortHierarchical:
     def test_journal_persists_after_close_failure(self):
         """A journal entry added before close() persists through a failed
         close() and is retried by a second close()."""
-        w = Worker(level=3, num_sub_workers=1)
+        w = Worker(level=3, num_sub_workers=1, l2_transport="mailbox")
         w.register(lambda args: None)
         attempts = []
 
@@ -375,7 +375,7 @@ class TestJournalRetryOnClose:
 
     def test_child_journal_driven_after_shutdown_phase(self, monkeypatch):
         """A retained child cannot fence the SHUTDOWN that lets it converge."""
-        w = Worker(level=3, num_sub_workers=1)
+        w = Worker(level=3, num_sub_workers=1, l2_transport="mailbox")
         w.register(lambda args: None)
         events = []
         w._cleanup_journal.add("child", "test", lambda: events.append("journal"))
@@ -386,7 +386,7 @@ class TestJournalRetryOnClose:
         assert w._cleanup_journal.empty
 
     def test_comm_marker_cleanup_retries_after_child_exit(self, monkeypatch, tmp_path):
-        w = Worker(level=3, num_sub_workers=1)
+        w = Worker(level=3, num_sub_workers=1, l2_transport="mailbox")
         w.register(lambda args: None)
         monkeypatch.setattr(worker_mod, "_COMM_ROOTINFO_DIR", str(tmp_path))
         w._assign_shm_namespace()

@@ -34,7 +34,7 @@ static constexpr uint32_t MAX_TENSORS = 4096U;
 static constexpr uint32_t MAX_SCALARS = 4096U;
 static constexpr uint32_t MAX_INLINE_PAYLOAD_BYTES = 1024U * 1024U;
 inline constexpr uint64_t HOST_INLINE_WRITEBACK = 1;
-// Optional staged HOST argument metadata for Direct MPI L4 -> L3.
+// Optional staged HOST argument metadata for Direct MPI callbacks and HBG chip tasks.
 inline constexpr uint64_t HOST_INLINE_L3_ARGS = 1ULL << 1;
 inline constexpr unsigned HOST_INLINE_TRANSFER_SHIFT = 2;
 inline constexpr unsigned HOST_INLINE_TAG_SHIFT = 4;
@@ -52,8 +52,9 @@ struct HostStagingRange {
 };
 
 // Validate the local views without reading them. The scheduler copies inputs once ready.
-std::vector<HostStagingRange>
-plan_host_staging(const TaskArgs &args, const RemoteTaskArgsSidecar &sidecar, bool use_task_tags = false);
+std::vector<HostStagingRange> plan_host_staging(
+    const TaskArgs &args, const RemoteTaskArgsSidecar &sidecar, bool use_task_tags = false, bool allow_host_none = false
+);
 
 static constexpr uint32_t MAX_TRANSPORT_PROFILE_BYTES = 128U;
 static constexpr uint32_t MAX_TRANSPORT_DESCRIPTOR_BYTES = 4096U;
@@ -91,11 +92,15 @@ enum class ControlName : uint32_t {
     RELEASE_DOMAIN = 15,
     COPY_TO_DOMAIN = 16,
     COPY_FROM_DOMAIN = 17,
+    DELEGATED_REGION = 29,
     UNMAP_DOMAIN = 31,
     DEVICE_MEMORY_INFO = 32,
     FLUSH_DIAGNOSTICS = 33,
     ALLOC_L2_DEVICE_BUFFER = 34,
     COMMITTED_DEVICE_MEMORY = 35,
+    ALLOC_SHARED_L2_DEVICE_BUFFER = 36,
+    LEASE_L2_DEVICE_BUFFER = 37,
+    MPI_SUB_CONTROL = 38,
 };
 
 enum class ReadyState : uint32_t {
@@ -226,6 +231,9 @@ RemoteTaskArgsWire decode_remote_task_args(const uint8_t *data, size_t size);
 
 std::vector<uint8_t> encode_task_payload(const TaskPayloadWire &payload);
 TaskPayloadWire decode_task_payload(const uint8_t *data, size_t size);
+
+std::vector<uint8_t>
+encode_mpi_sub_task_payload(const std::array<uint8_t, CALLABLE_HASH_DIGEST_SIZE> &digest, const TaskArgs &args);
 
 std::vector<uint8_t> encode_completion(const CompletionPayload &payload);
 CompletionPayload

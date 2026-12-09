@@ -64,7 +64,7 @@ class TestTwoWorkersParallel:
             for i in range(2):
                 buf = counters[i].buf
                 assert buf is not None
-                hw = Worker(level=3, num_sub_workers=1)
+                hw = Worker(level=3, num_sub_workers=1, l2_transport="mailbox")
                 handle = hw.register(lambda args, b=buf, _i=i: _inc(b))
                 hw.init()
                 workers.append((hw, handle))
@@ -107,7 +107,7 @@ class TestManyTasksNoLeak:
 
         try:
             # Single SubWorker: tasks run sequentially, no counter race
-            hw = Worker(level=3, num_sub_workers=1)
+            hw = Worker(level=3, num_sub_workers=1, l2_transport="mailbox")
             buf = counter.buf
             assert buf is not None
             handle = hw.register(lambda args: _inc(buf))
@@ -132,7 +132,7 @@ class TestManyTasksNoLeak:
         counters = [_alloc_counter() for _ in range(n_tasks)]
 
         try:
-            hw = Worker(level=3, num_sub_workers=2)
+            hw = Worker(level=3, num_sub_workers=2, l2_transport="mailbox")
             handles = []
             for i in range(n_tasks):
                 buf = counters[i].buf

@@ -487,7 +487,7 @@ class TestSubStartupFailure:
 
         monkeypatch.setattr(worker_mod, "_make_local_identity_tables", _boom)
 
-        w3 = Worker(level=3, num_sub_workers=1, startup_timeout_s=_DEADLINE_AFTER_WATCHDOG_S)
+        w3 = Worker(level=3, num_sub_workers=1, l2_transport="mailbox", startup_timeout_s=_DEADLINE_AFTER_WATCHDOG_S)
         w3.register(lambda args: None)
         try:
             with _hard_timeout(_TEST_WALL_BUDGET_S):
@@ -599,7 +599,7 @@ class TestEagerInitContract:
     """
 
     def test_l3_sub_children_ready_after_init_no_run(self):
-        hw = Worker(level=3, num_sub_workers=2)
+        hw = Worker(level=3, num_sub_workers=2, l2_transport="mailbox")
         hw.register(lambda args: None)
         hw.init()
         try:
@@ -612,7 +612,7 @@ class TestEagerInitContract:
             hw.close()
 
     def test_init_then_close_without_run(self):
-        hw = Worker(level=3, num_sub_workers=1)
+        hw = Worker(level=3, num_sub_workers=1, l2_transport="mailbox")
         hw.register(lambda args: None)
         hw.init()
         hw.close()
@@ -622,7 +622,7 @@ class TestEagerInitContract:
     @_hard_timeout(_TEST_WALL_BUDGET_S)
     def test_repeated_start_preserves_ready_children_and_dispatch(self):
         counter_shm, counter_buf = _make_shared_counter()
-        hw = Worker(level=3, num_sub_workers=1)
+        hw = Worker(level=3, num_sub_workers=1, l2_transport="mailbox")
         sub = hw.register(lambda args: _increment_counter(counter_buf))
         try:
             hw.init()
@@ -661,7 +661,7 @@ class TestEagerInitContract:
 
     def test_run_does_not_start_hierarchy(self, monkeypatch):
         counter_shm, counter_buf = _make_shared_counter()
-        hw = Worker(level=3, num_sub_workers=1)
+        hw = Worker(level=3, num_sub_workers=1, l2_transport="mailbox")
         sub = hw.register(lambda args: _increment_counter(counter_buf))
         hw.init()
 
@@ -791,7 +791,7 @@ class TestApiLinearizationDuringInit:
         register_waiting = _observe_init_waiters(monkeypatch)
         monkeypatch.setattr(Worker, "_start_hierarchical", self._pause_start(entered, release))
 
-        w = Worker(level=3, num_sub_workers=1, startup_timeout_s=_DEADLINE_AFTER_WATCHDOG_S)
+        w = Worker(level=3, num_sub_workers=1, l2_transport="mailbox", startup_timeout_s=_DEADLINE_AFTER_WATCHDOG_S)
         w.register(lambda args: None)
         init_err: list = []
         proceed = threading.Event()
@@ -837,7 +837,7 @@ class TestApiLinearizationDuringInit:
 
         monkeypatch.setattr(Worker, "_start_hierarchical", boom)
 
-        w = Worker(level=3, num_sub_workers=1, startup_timeout_s=_DEADLINE_AFTER_WATCHDOG_S)
+        w = Worker(level=3, num_sub_workers=1, l2_transport="mailbox", startup_timeout_s=_DEADLINE_AFTER_WATCHDOG_S)
         w.register(lambda args: None)
         init_err: list = []
         it = threading.Thread(target=lambda: init_err.append(_run_catch(w.init)))
@@ -902,7 +902,7 @@ class TestApiLinearizationDuringInit:
         cancel_latched = threading.Event()
         monkeypatch.setattr(Worker, "_start_hierarchical", self._pause_start(entered, release))
 
-        w = Worker(level=3, num_sub_workers=1, startup_timeout_s=_DEADLINE_AFTER_WATCHDOG_S)
+        w = Worker(level=3, num_sub_workers=1, l2_transport="mailbox", startup_timeout_s=_DEADLINE_AFTER_WATCHDOG_S)
         w.register(lambda args: None)
         real_monotonic = worker_mod._monotonic
 
@@ -1987,7 +1987,7 @@ class TestEligibleTargetPrecheck:
             w.close()
 
     def test_sub_backed_l3_with_callable_inits(self):
-        w = Worker(level=3, num_sub_workers=1)
+        w = Worker(level=3, num_sub_workers=1, l2_transport="mailbox")
         w.register(lambda args: None)
         with _hard_timeout(_TEST_WALL_BUDGET_S):
             w.init()
@@ -2010,7 +2010,7 @@ class TestEligibleTargetPrecheck:
 
     def test_sub_backed_l3_python_callable_inits(self):
         # A LOCAL_PYTHON callable with a SUB resolver is eligible.
-        w = Worker(level=3, num_sub_workers=1)
+        w = Worker(level=3, num_sub_workers=1, l2_transport="mailbox")
         w.register(lambda args: None)
         with _hard_timeout(_TEST_WALL_BUDGET_S):
             w.init()
@@ -2046,7 +2046,7 @@ class TestEligibleTargetPrecheck:
         # a chip child cannot resolve a ChipCallable handed to it post-init
         # either, so register() must reject it instead of returning an inert
         # handle.
-        w = Worker(level=3, num_sub_workers=1)
+        w = Worker(level=3, num_sub_workers=1, l2_transport="mailbox")
         try:
             with _hard_timeout(_TEST_WALL_BUDGET_S):
                 w.init()
@@ -2099,7 +2099,7 @@ class TestTerminalStateContract:
     """CLOSED is terminal: no later API reopens the epoch."""
 
     def test_init_after_close_is_rejected(self):
-        w = Worker(level=3, num_sub_workers=1)
+        w = Worker(level=3, num_sub_workers=1, l2_transport="mailbox")
         with _hard_timeout(_TEST_WALL_BUDGET_S):
             w.init()
             w.close()
@@ -2110,7 +2110,7 @@ class TestTerminalStateContract:
                 w.init()
 
     def test_register_after_close_is_rejected(self):
-        w = Worker(level=3, num_sub_workers=1)
+        w = Worker(level=3, num_sub_workers=1, l2_transport="mailbox")
         with _hard_timeout(_TEST_WALL_BUDGET_S):
             w.init()
             w.close()
@@ -2118,7 +2118,7 @@ class TestTerminalStateContract:
                 w.register(lambda args: None)
 
     def test_double_close_is_idempotent(self):
-        w = Worker(level=3, num_sub_workers=1)
+        w = Worker(level=3, num_sub_workers=1, l2_transport="mailbox")
         with _hard_timeout(_TEST_WALL_BUDGET_S):
             w.init()
             w.close()
@@ -2128,7 +2128,7 @@ class TestTerminalStateContract:
         # close() publishes CLOSED atomically at claim (before teardown finishes);
         # a concurrent init() observing CLOSED must be rejected, never reviving
         # the epoch mid-teardown.
-        w = Worker(level=3, num_sub_workers=1)
+        w = Worker(level=3, num_sub_workers=1, l2_transport="mailbox")
         with _hard_timeout(_TEST_WALL_BUDGET_S):
             w.init()
             w.close()  # -> CLOSED
@@ -2201,7 +2201,7 @@ class TestFailureSurfacing:
         waiters_parked = _observe_init_waiters(monkeypatch, expected=3)
         monkeypatch.setattr(Worker, "_start_hierarchical", self._fail_start(entered, release, original))
 
-        w = Worker(level=3, num_sub_workers=1, startup_timeout_s=_DEADLINE_AFTER_WATCHDOG_S)
+        w = Worker(level=3, num_sub_workers=1, l2_transport="mailbox", startup_timeout_s=_DEADLINE_AFTER_WATCHDOG_S)
         init_err: list = []
         it = threading.Thread(target=lambda: init_err.append(_run_catch(w.init)))
         it.start()
@@ -2239,7 +2239,7 @@ class TestFailureSurfacing:
             raise KeyboardInterrupt()
 
         monkeypatch.setattr(Worker, "_start_hierarchical", boom)
-        w = Worker(level=3, num_sub_workers=1)
+        w = Worker(level=3, num_sub_workers=1, l2_transport="mailbox")
         import simpler.worker as worker_mod  # noqa: PLC0415
 
         with _hard_timeout(_TEST_WALL_BUDGET_S):
@@ -2261,7 +2261,7 @@ class TestFailureSurfacing:
         monkeypatch.setattr(Worker, "_cleanup_partial_init", lambda self: events.append("cleanup"))
         monkeypatch.setattr(worker_mod, "_start_host_log_writer", lambda: events.append("writer"))
 
-        w = Worker(level=3, num_sub_workers=1)
+        w = Worker(level=3, num_sub_workers=1, l2_transport="mailbox")
         with pytest.raises(RuntimeError) as raised:
             w.init()
 

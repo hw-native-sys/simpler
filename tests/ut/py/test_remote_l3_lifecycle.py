@@ -55,6 +55,52 @@ def _manifest(**extra):
     return manifest
 
 
+@pytest.mark.parametrize("duplicate_committed", [False, True])
+def test_nested_python_register_rollback_preserves_previous_registration(monkeypatch, duplicate_committed):
+    digest = bytes(range(32))
+    registry = wire.RemoteRegistryTarget.INNER_L3_WORKER
+    kind = wire.CallableKind.PYTHON_SERIALIZED
+    reference = wire.encode_digest_callable_command(registry, kind, digest)
+    register = wire.encode_register_callable_command(registry, kind, digest, 1, b"callable")
+    operations = [
+        (wire.ControlName.PREPARE_REGISTER_CALLABLE, register),
+        (wire.ControlName.COMMIT_REGISTER_CALLABLE, reference),
+        (wire.ControlName.PREPARE_REGISTER_CALLABLE, register),
+    ]
+    if duplicate_committed:
+        operations.append((wire.ControlName.COMMIT_REGISTER_CALLABLE, reference))
+    operations.append((wire.ControlName.UNREGISTER_CALLABLE, reference))
+    requests = iter(
+        [
+            SimpleNamespace(header=wire.FrameHeader(wire.FrameType.CONTROL, 1, 0, seq), payload=(name, payload))
+            for seq, (name, payload) in enumerate(operations, 1)
+        ]
+        + [SimpleNamespace(header=wire.FrameHeader(wire.FrameType.SHUTDOWN, 1, 0, 0))]
+    )
+    first, duplicate = object(), object()
+    worker = Mock(level=3)
+    worker._register_child_mpi_python.side_effect = [first, duplicate]
+    replies = Mock()
+    monkeypatch.setattr(remote_l3_session, "_publish_inner_handle", Mock())
+    monkeypatch.setattr(remote_l3_session, "_unpublish_inner_handle", Mock())
+    monkeypatch.setattr(remote_l3_session, "send_frame", Mock())
+    monkeypatch.setattr(remote_l3_session, "read_frame", lambda _conn: next(requests))
+    monkeypatch.setattr(remote_l3_session, "_control_reply", replies)
+    monkeypatch.setattr(
+        remote_l3_session,
+        "decode_control",
+        lambda command: SimpleNamespace(control_name=command[0], command_bytes=command[1], control_version=1),
+    )
+    remote_l3_session._run_command_loop(Mock(), _manifest(mpi_nested_python_subworkers=True), worker)
+
+    assert replies.call_count == len(operations)
+    assert all(reply.args[-2] == 0 for reply in replies.call_args_list)
+    if duplicate_committed:
+        worker.unregister.assert_called_once_with(duplicate)
+    else:
+        worker.unregister.assert_not_called()
+
+
 @pytest.mark.parametrize("command_fails", [False, True])
 @pytest.mark.parametrize("release_fails", [False, True])
 def test_command_loop_preserves_runtime_error_and_collects_buffer_release_errors(
@@ -103,6 +149,59 @@ def test_command_loop_preserves_runtime_error_and_collects_buffer_release_errors
         remote_l3_session._run_command_loop(Mock(), _manifest(), worker, cleanup_errors=cleanup_errors)
     assert released == buffers
     assert cleanup_errors == ([release_error] if release_fails else [])
+
+
+@pytest.mark.parametrize("shutdown", [False, True])
+def test_mpi_provider_loop_sweeps_only_after_ordered_shutdown(monkeypatch, shutdown):
+    store = Mock(holds_resources=True, sweep=Mock(return_value=()))
+    worker = Mock(level=2)
+    manifest = _manifest(
+        remote_worker_level=2,
+        rank=1,
+        device_ids=[4],
+        mpi_worker_path="L3/L2[0]",
+        runtime="tensormap_and_ringbuffer",
+    )
+    command = SimpleNamespace(
+        header=wire.FrameHeader(wire.FrameType.CONTROL, 1, 0, 1),
+        payload=b"",
+    )
+    end = (
+        SimpleNamespace(header=wire.FrameHeader(wire.FrameType.SHUTDOWN, 1, 0, 0))
+        if shutdown
+        else RuntimeError("MPI job is closing")
+    )
+    monkeypatch.setattr(remote_l3_session, "read_frame", Mock(side_effect=[command, end]))
+    monkeypatch.setattr(remote_l3_session, "send_frame", Mock())
+    monkeypatch.setattr(remote_l3_session, "_control_result_reply", Mock())
+    monkeypatch.setattr(remote_l3_session, "ProviderRegionStore", Mock(return_value=store))
+    monkeypatch.setattr(remote_l3_session, "handle_terminal_delegated_region", Mock())
+    monkeypatch.setattr(
+        remote_l3_session,
+        "parse_request",
+        Mock(return_value=SimpleNamespace(provider_path=b"L3/L2[0]")),
+    )
+    monkeypatch.setattr(
+        remote_l3_session,
+        "decode_control",
+        Mock(
+            return_value=SimpleNamespace(
+                control_name=wire.ControlName.DELEGATED_REGION,
+                command_bytes=b"",
+                control_version=1,
+            )
+        ),
+    )
+    cleanup_errors = []
+    if shutdown:
+        remote_l3_session._run_command_loop(Mock(), manifest, worker, cleanup_errors=cleanup_errors)
+        store.sweep.assert_called_once()
+        assert not cleanup_errors
+    else:
+        with pytest.raises(RuntimeError, match="MPI job is closing"):
+            remote_l3_session._run_command_loop(Mock(), manifest, worker, cleanup_errors=cleanup_errors)
+        store.sweep.assert_not_called()
+        assert isinstance(cleanup_errors[0], remote_l3_session.ProviderRegionDrainUnconfirmed)
 
 
 def test_read_runner_ready_times_out_without_payload():
@@ -666,7 +765,7 @@ def test_cancel_before_task_skips_callback_and_next_sequence_runs(monkeypatch):
         entries.append(args.scalar(0))
 
     monkeypatch.setattr(remote_l3_session, "send_frame", send)
-    with Worker(level=3, num_sub_workers=1) as worker:
+    with Worker(level=3, num_sub_workers=1, l2_transport="mailbox") as worker:
         worker.init()
         remote_l3_session._run_command_loop(
             Mock(), _manifest(), worker, manifest_dispatch_registry={digest: record_entry}, cancellation=session
@@ -718,7 +817,7 @@ def test_inline_backings_close_independently_after_the_run_releases_its_args(mon
 
     monkeypatch.setattr(remote_l3_session, "send_frame", send)
     close_result = pytest.raises(RuntimeError, match="inline close failed") if abandon else contextlib.nullcontext()
-    with close_result, Worker(level=3, num_sub_workers=1) as worker:
+    with close_result, Worker(level=3, num_sub_workers=1, l2_transport="mailbox") as worker:
         worker.init()
         if abandon:
             monkeypatch.setattr(worker._orch, "_fail_run_submission", Mock(side_effect=MemoryError()))
@@ -1273,6 +1372,33 @@ def test_session_scoped_buffer_entry_closes_its_own_backing():
 
     entry.close(unlink=True)
     assert buffer.shm is None
+
+
+def test_remote_materializer_preserves_resident_host_backing_for_subworker():
+    resident = create_host_shared_buffer(128, mint_owner_instance_id(), buffer_id=9)
+    # The remote TASK names a session-owned backing through an allocation id.
+    entry = remote_l3_session._RemoteBufferEntry(resident, 128, 1, wire.RemoteAddressSpace.REMOTE_DEVICE)
+    tensor = remote_sidecar_tensor((32,), DataType.UINT8.value, 128, 0, 9, 1, resident.address_space, byte_offset=16)
+    desc = wire.RemoteTensorDesc(wire.RemoteAddressSpace.REMOTE_DEVICE, 0, 9, 16, 32, 0, 0, 1, 0, 0, 0)
+    borrowed = []
+    try:
+        args, owned = remote_l3_session._materialize_task_args(
+            wire.RemoteTaskArgsWire((tensor,), (wire.RemoteTensorSidecar(True, desc),), (), b""),
+            {(9, 1): entry},
+            0,
+            mint_inline_buffer=lambda _: pytest.fail("resident materialization allocated storage"),
+            forward_mapped_host=True,
+            borrowed_host_mappings=borrowed,
+        )
+        assert len(borrowed) == 1
+        alias, backing = borrowed[0]
+        assert owned == [alias] and backing is resident
+        assert args.tensor(0).buffer == alias.to_descriptor()
+        assert args.tensor(0).byte_offset == 16
+        assert remote_l3_session._close_inline_backings(owned) is None
+        assert not resident.closed
+    finally:
+        entry.close(unlink=True)
 
 
 @pytest.mark.parametrize("mutation", [None, "identity", "backend", "extent", "generation", "offset"])

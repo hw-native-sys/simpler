@@ -24,7 +24,7 @@ def test_retained_worker_outlives_python_mailbox_mapping(destroy):
         import os
         from simpler.worker import Worker
 
-        worker = Worker(level=3, num_sub_workers=1, heap_ring_size=65536)
+        worker = Worker(level=3, num_sub_workers=1, l2_transport="mailbox", heap_ring_size=65536)
         worker.init()
         def refuse_cleanup():
             raise RuntimeError("injected unconfirmed Host recovery")

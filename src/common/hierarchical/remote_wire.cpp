@@ -151,11 +151,15 @@ bool valid_control_name(uint32_t v) {
     case ControlName::RELEASE_DOMAIN:
     case ControlName::UNMAP_DOMAIN:
     case ControlName::DEVICE_MEMORY_INFO:
+    case ControlName::MPI_SUB_CONTROL:
     case ControlName::FLUSH_DIAGNOSTICS:
     case ControlName::ALLOC_L2_DEVICE_BUFFER:
+    case ControlName::ALLOC_SHARED_L2_DEVICE_BUFFER:
+    case ControlName::LEASE_L2_DEVICE_BUFFER:
     case ControlName::COMMITTED_DEVICE_MEMORY:
     case ControlName::COPY_TO_DOMAIN:
     case ControlName::COPY_FROM_DOMAIN:
+    case ControlName::DELEGATED_REGION:
         return true;
     }
     return false;
@@ -274,8 +278,9 @@ void validate_desc_against_inline_payload(
 
 }  // namespace
 
-std::vector<HostStagingRange>
-plan_host_staging(const TaskArgs &args, const RemoteTaskArgsSidecar &sidecar, bool use_task_tags) {
+std::vector<HostStagingRange> plan_host_staging(
+    const TaskArgs &args, const RemoteTaskArgsSidecar &sidecar, bool use_task_tags, bool allow_host_none
+) {
     std::vector<HostStagingRange> ranges;
     size_t inline_size = sidecar.inline_payload.size();
     for (int32_t i = 0; i < args.tensor_count(); ++i) {
@@ -283,7 +288,7 @@ plan_host_staging(const TaskArgs &args, const RemoteTaskArgsSidecar &sidecar, bo
         const Tensor &ref = args.tensor(i);
         if (!is_fork_host_buffer(ref.buffer) || (!sidecar.tensors.empty() && sidecar.tensors[index].present)) continue;
         const auto transfer = args.transfer(i);
-        if (transfer != TensorTransfer::H2D && !(use_task_tags && transfer == TensorTransfer::NONE)) {
+        if (transfer != TensorTransfer::H2D && !(allow_host_none && transfer == TensorTransfer::NONE)) {
             throw std::invalid_argument("Direct MPI Host tensors require H2D transfer");
         }
         const uint64_t size = tensor_extent_bytes(ref);
@@ -710,6 +715,14 @@ RemoteTaskArgsWire decode_remote_task_args(const uint8_t *data, size_t size) {
             validate_desc_against_inline_payload(sidecar.desc, args.tensors[i], args.inline_payload.size());
     }
     return args;
+}
+
+std::vector<uint8_t>
+encode_mpi_sub_task_payload(const std::array<uint8_t, CALLABLE_HASH_DIGEST_SIZE> &digest, const TaskArgs &args) {
+    std::vector<uint8_t> out(digest.begin(), digest.end());
+    out.resize(digest.size() + task_args_blob_size(args));
+    write_blob(out.data() + digest.size(), args);
+    return out;
 }
 
 std::vector<uint8_t> encode_task_payload(const TaskPayloadWire &payload) {

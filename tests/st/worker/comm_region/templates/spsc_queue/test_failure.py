@@ -16,6 +16,8 @@ import struct
 import pytest
 from simpler.task_interface import TaskArgs
 
+from tests.st.worker.comm_region._mpi_prerequisites import require_direct_mpi
+
 from ._helpers import (
     _SMALL_ECHO,
     _TIMEOUT_S,
@@ -67,8 +69,15 @@ def test_timeout_is_nonterminal(st_platform, st_device_ids):
 @pytest.mark.platforms(FAULT_PLATFORMS)
 @pytest.mark.device_count(1)
 @pytest.mark.runtime("tensormap_and_ringbuffer")
-def test_peer_rejects_zero_transaction(st_platform, st_device_ids):
-    worker, chip_handle = make_l3_worker(st_platform, int(st_device_ids[0]))
+@pytest.mark.parametrize("transport", ["mailbox", "mpi"])
+def test_peer_rejects_zero_transaction(st_platform, st_device_ids, transport):
+    if transport == "mpi":
+        if st_platform != "a2a3sim":
+            pytest.skip("this Direct MPI fault case requires A2/A3 simulation")
+        require_direct_mpi()
+    worker, chip_handle = make_l3_worker(
+        st_platform, int(st_device_ids[0]), l2_transport=None if transport == "mpi" else transport
+    )
     primary = None
     try:
 
@@ -85,6 +94,7 @@ def test_peer_rejects_zero_transaction(st_platform, st_device_ids):
             worker.run(orch, args=None, config=stream_config())
         text = _exception_text(excinfo.value)
         assert "transaction=" not in text
+        assert worker._region_instance_registry._instances == {}
     except BaseException as exc:
         primary = exc
         raise

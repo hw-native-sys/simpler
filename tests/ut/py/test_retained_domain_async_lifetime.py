@@ -327,7 +327,7 @@ def test_unknown_native_fence_retains_domain_until_confirmed_retry(retained_stat
 
 @pytest.mark.parametrize("runtime", ["host_build_graph", "tensormap_and_ringbuffer"])
 def test_close_waits_for_accepted_callback_before_domain_reclamation(monkeypatch, runtime):
-    worker = Worker(level=3, num_sub_workers=1, runtime=runtime)
+    worker = Worker(level=3, num_sub_workers=1, l2_transport="mailbox", runtime=runtime)
     domain = CommDomainHandle(
         name="shared",
         workers=(),

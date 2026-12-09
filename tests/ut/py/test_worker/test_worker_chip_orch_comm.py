@@ -13,7 +13,10 @@ import ctypes
 import gc
 import importlib
 import os
+import shutil
 import struct
+import subprocess
+import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -373,8 +376,9 @@ def _make_started_sim_worker() -> tuple[Worker, SharedMemory, _FakeDirectCWorker
     return worker, shm, fake_c_worker
 
 
-def _make_started_onboard_worker(platform: str = "a2a3") -> tuple[Worker, SharedMemory, _FakeDirectCWorker]:
+def _make_started_onboard_worker(monkeypatch, *, platform="a2a3") -> tuple[Worker, SharedMemory, _FakeDirectCWorker]:
     worker = Worker(level=3, device_ids=[2], platform=platform, runtime="tensormap_and_ringbuffer")
+    monkeypatch.setattr(comm_region, "_worker_host_mapped_region_bind_device", lambda _device_id: None)
     shm = SharedMemory(create=True, size=worker_module.mailbox_size(worker_module._DEFAULT_PIPELINE_DEPTH_REQUEST))
     assert shm.buf is not None
     _mailbox_store_i32(_buffer_field_addr(shm.buf, _OFF_STATE), _IDLE)
@@ -437,8 +441,11 @@ def test_sim_direct_region_uses_lifecycle_control_and_worker_host_metadata(monke
         assert int(region._instance._payload_attachment.native_lease) == 99
         assert int(region._instance._counter_attachment.native_lease) == 99
         assert int(region._instance._payload_attachment.native_lease) != region.descriptor.payload_base
-        assert calls[0] == ("import", "sim-direct-1-p", 64, worker._owner_id)
-        assert calls[1] == ("import", "sim-direct-1-c", 128, worker._owner_id)
+        assert calls[0][:3] == ("import", "sim-direct-1-p", 64)
+        assert calls[1][:3] == ("import", "sim-direct-1-c", 128)
+        assert calls[0][3].startswith(worker._owner_id)
+        assert calls[1][3].startswith(worker._owner_id)
+        assert calls[0][3] != calls[1][3]
         assert calls[2][0:3] == ("write", 99, 0)
         assert calls[3][0:3] == ("read", 99, 8)
         assert calls[4] == ("test", 99, 64, 7, int(WaitCmp.EQ))
@@ -450,15 +457,16 @@ def test_sim_direct_region_uses_lifecycle_control_and_worker_host_metadata(monke
         shm.unlink()
 
 
-def test_onboard_direct_region_imports_vmm_shareable_handle_and_uses_worker_host_metadata(monkeypatch):
-    worker, shm, fake_c_worker = _make_started_onboard_worker()
+@pytest.mark.parametrize("platform", ["a2a3", "a5"])
+def test_onboard_direct_region_imports_vmm_shareable_handle_and_uses_worker_host_metadata(monkeypatch, platform):
+    worker, shm, fake_c_worker = _make_started_onboard_worker(monkeypatch, platform=platform)
     calls: list[tuple] = []
     try:
         monkeypatch.setattr(
             worker_module,
             "_worker_host_mapped_region_import_onboard",
-            lambda device_id, shareable_handle, mapping_bytes, owner_token: calls.append(
-                ("import_onboard", device_id, shareable_handle, mapping_bytes, owner_token)
+            lambda device_id, shareable_handle, mapping_bytes, owner_token, counter_access: calls.append(
+                ("import_onboard", device_id, shareable_handle, mapping_bytes, owner_token, counter_access)
             )
             or 123,
         )
@@ -477,8 +485,13 @@ def test_onboard_direct_region_imports_vmm_shareable_handle_and_uses_worker_host
         assert 123 not in region.descriptor_scalars()
         assert region._instance._payload_attachment is not None
         assert int(region._instance._payload_attachment.native_lease) == 123
-        assert calls[0] == ("import_onboard", 2, 0xABCDEF, 64, worker._owner_id)
-        assert calls[1] == ("import_onboard", 2, 0xABCDEF + 1, 128, worker._owner_id)
+        assert calls[0][:4] == ("import_onboard", 2, 0xABCDEF, 64)
+        assert calls[1][:4] == ("import_onboard", 2, 0xABCDEF + 1, 128)
+        assert calls[0][4] == region._instance._payload_attachment.import_owner
+        assert calls[1][4] == region._instance._counter_attachment.import_owner
+        access = worker_module._RegionCounterAccess
+        assert calls[0][5] == access.NONE
+        assert calls[1][5] == (access.HOST_MAPPED if platform == "a2a3" else access.DEVICE_COPY)
         assert calls[2] == ("notify", 123, 64, 9, int(NotifyOp.Set))
     finally:
         worker._close_worker_chip_orch_comm()
@@ -585,7 +598,7 @@ def test_direct_create_validation_failure_rolls_back_l2_host_region(reply_update
 
 
 def test_onboard_direct_mapping_bytes_cover_each_independent_part(monkeypatch):
-    worker, shm, fake_c_worker = _make_started_onboard_worker()
+    worker, shm, fake_c_worker = _make_started_onboard_worker(monkeypatch)
     fake_c_worker.mapping_bytes = 191
     calls: list[tuple] = []
     try:
@@ -597,10 +610,9 @@ def test_onboard_direct_mapping_bytes_cover_each_independent_part(monkeypatch):
 
         region = worker._create_worker_chip_region(0, 64, 128)
 
-        assert calls == [
-            (2, 0xABCDEF, 191, worker._owner_id),
-            (2, 0xABCDEF + 1, 191, worker._owner_id),
-        ]
+        assert [call[:3] for call in calls] == [(2, 0xABCDEF, 191), (2, 0xABCDEF + 1, 191)]
+        access = worker_module._RegionCounterAccess
+        assert [call[4] for call in calls] == [access.NONE, access.HOST_MAPPED]
         assert region._instance._payload_attachment is not None
         assert int(region._instance._payload_attachment.native_lease) == 123
         assert int(region._instance._counter_attachment.native_lease) == 123
@@ -611,7 +623,7 @@ def test_onboard_direct_mapping_bytes_cover_each_independent_part(monkeypatch):
 
 
 def test_onboard_direct_mapping_allows_granularity_aligned_mapping(monkeypatch):
-    worker, shm, fake_c_worker = _make_started_onboard_worker()
+    worker, shm, fake_c_worker = _make_started_onboard_worker(monkeypatch)
     fake_c_worker.mapping_bytes = 65536
     calls: list[tuple] = []
     try:
@@ -623,10 +635,9 @@ def test_onboard_direct_mapping_allows_granularity_aligned_mapping(monkeypatch):
 
         region = worker._create_worker_chip_region(0, 64, 128)
 
-        assert calls == [
-            (2, 0xABCDEF, 65536, worker._owner_id),
-            (2, 0xABCDEF + 1, 65536, worker._owner_id),
-        ]
+        assert [call[:3] for call in calls] == [(2, 0xABCDEF, 65536), (2, 0xABCDEF + 1, 65536)]
+        access = worker_module._RegionCounterAccess
+        assert [call[4] for call in calls] == [access.NONE, access.HOST_MAPPED]
         assert region._instance._payload_attachment is not None
         assert int(region._instance._payload_attachment.native_lease) == 123
         assert int(region._instance._counter_attachment.native_lease) == 123
@@ -687,12 +698,14 @@ def test_direct_region_create_mapping_rollback_failure_poisons_worker(monkeypatc
             worker._create_worker_chip_region(0, 64, 128)
 
         assert isinstance(excinfo.value.__cause__, RuntimeError)
-        assert fake_c_worker.release_calls == [(0, 1)]
-        assert worker._region_instance_registry._instances == {}
+        assert not fake_c_worker.release_calls
+        assert worker._region_instance_registry._instances
         with pytest.raises(RuntimeError, match="no further work is admitted"):
             worker._require_no_ordered_cleanup_failure("submit")
     finally:
+        monkeypatch.setattr(comm_region, "_worker_host_mapped_region_close", lambda _handle: None)
         worker._close_worker_chip_orch_comm()
+        assert fake_c_worker.release_calls == [(0, 1)]
         shm.close()
         shm.unlink()
 
@@ -1001,7 +1014,9 @@ def test_late_cleanup_error_after_successful_close_replays_stably(monkeypatch):
     assert errors == {}
 
 
-def test_close_replay_does_not_double_release_worker_chip_region_after_mapping_close_failure(monkeypatch):
+@pytest.mark.parametrize("entry", ["close", "rollback"])
+@pytest.mark.parametrize("persistent", [False, True], ids=["transient", "persistent"])
+def test_region_recovery_waits_for_both_host_unmaps(monkeypatch, entry, persistent):
     worker, shm, fake_c_worker = _make_started_sim_worker()
     worker._init_owner_thread = threading.current_thread()
     handles = iter((77, 78))
@@ -1010,32 +1025,55 @@ def test_close_replay_does_not_double_release_worker_chip_region_after_mapping_c
         "_worker_host_mapped_region_import_sim",
         lambda _token, _size, _owner_token: next(handles),
     )
+    native_close = MagicMock()
+    monkeypatch.setattr(fake_c_worker, "close", native_close)
     close_calls: list[int] = []
-    fail_next_mapping_close = True
+    fail_counter_close = True
 
     def close_mapping(handle: int) -> None:
-        nonlocal fail_next_mapping_close
+        nonlocal fail_counter_close
         close_calls.append(int(handle))
-        if fail_next_mapping_close:
-            fail_next_mapping_close = False
-            raise RuntimeError("mapping close failed")
+        if handle == 78 and fail_counter_close:
+            fail_counter_close = persistent
+            raise RuntimeError("counter mapping close failed")
 
     monkeypatch.setattr(comm_region, "_worker_host_mapped_region_close", close_mapping)
 
-    try:
-        region = worker._create_worker_chip_region(0, 64, 128)
-        with pytest.raises(RuntimeError, match="mapping close failed"):
-            worker.close()
+    def validate(_descriptor, _lease, *, part, expected_backend_kind):
+        if part is RegionPartKind.COUNTER:
+            raise comm_region.MaterializationError("injected counter validation failure")
 
-        assert close_calls == [77, 78]
-        assert fake_c_worker.release_calls == [(0, 1)]
-        assert worker._region_instance_registry._instances == {}
-        assert region.expired
+    try:
+        if entry == "rollback":
+            monkeypatch.setattr(comm_region, "_validate_imported_lease", validate)
+            with pytest.raises(comm_region.MaterializationError, match="injected counter validation failure"):
+                worker._create_worker_chip_region(0, 64, 128)
+        else:
+            worker._create_worker_chip_region(0, 64, 128)
+            with pytest.raises(RuntimeError, match="counter mapping close failed"):
+                worker.close()
+
+        assert not fake_c_worker.release_calls
+        native_close.assert_not_called()
+        assert worker._region_instance_registry._instances
+        assert close_calls.count(77) == close_calls.count(78) == 1
+
+        if persistent:
+            with pytest.raises(RuntimeError, match="counter mapping close failed"):
+                worker.close()
+            assert not fake_c_worker.release_calls
+            native_close.assert_not_called()
+            assert worker._region_instance_registry._instances
+            assert close_calls.count(77) == 1 and close_calls.count(78) == 2
+            fail_counter_close = False
 
         worker.close()
-
-        assert close_calls == [77, 78]
+        worker.close()
+        assert close_calls.count(77) == 1
+        assert close_calls.count(78) == (3 if persistent else 2)
         assert fake_c_worker.release_calls == [(0, 1)]
+        native_close.assert_called_once()
+        assert not worker._region_instance_registry._instances
     finally:
         with contextlib.suppress(FileNotFoundError):
             shm.close()
@@ -1405,7 +1443,7 @@ def test_region_neutral_counter_wait_timeout_reports_last_observed_value():
         shm.unlink()
 
 
-def test_region_neutral_import_registry_failure_releases_pre_registry_mapping():
+def test_region_neutral_import_registry_failure_precedes_mapping_acquisition():
     if not os.path.exists("/proc/self/maps"):
         pytest.skip("requires Linux procfs resource accounting")
 
@@ -1578,7 +1616,7 @@ def test_worker_host_mapped_import_owner_closes_unadopted_mapping():
         shm.unlink()
 
 
-def test_sim_import_registry_failure_releases_pre_registry_mapping():
+def test_sim_import_registry_failure_precedes_mapping_acquisition():
     if not os.path.exists("/proc/self/maps"):
         pytest.skip("requires Linux procfs resource accounting")
 
@@ -2013,3 +2051,277 @@ def test_sim_public_api_two_shm_objects_and_two_consecutive_lifecycles(platform,
         for name in leftover_names:
             with pytest.raises(FileNotFoundError):
                 SharedMemory(name=name)
+
+
+@pytest.fixture
+def counter_driver(tmp_path):
+    source = tmp_path / "acl.c"
+    source.write_text(
+        r"""
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <stddef.h>
+struct location {
+    uint32_t id;
+    int type;
+};
+struct access {
+    int flags;
+    struct location location;
+    uint8_t reserved[12];
+};
+static int copies, grants, invalid_access, unmaps, releases, frees, failure, host_access;
+static void *address;
+int aclInit(const char *config) { return 0; }
+int aclrtSetDevice(int id) { return id == 4 ? 0 : 91; }
+int aclrtGetDevice(int *id) {
+    *id = 4;
+    return 0;
+}
+int aclrtGetCurrentContext(void **context) {
+    *context = (void *)1;
+    return 0;
+}
+int aclrtSetCurrentContext(void *context) { return 0; }
+int aclrtMemImportFromShareableHandle(uint64_t key, int device, void **out) {
+    *out = (void *)0x55;
+    return 0;
+}
+int aclrtReserveMemAddress(void **out, size_t size, size_t align, void *hint, uint64_t flags) {
+    if (posix_memalign(out, 64, size)) return 92;
+    memset(*out, 0, size);
+    address = *out;
+    return 0;
+}
+int aclrtMapMem(void *base, size_t size, size_t offset, void *physical, uint64_t flags) { return 0; }
+int aclrtMemSetAccess(void *base, size_t size, struct access *access, size_t count) {
+    if (base != address || size != 4096 || count != 1 || access->location.id || access->location.type) abort();
+    if (access->flags == 3) {
+        ++grants;
+        if (failure == 1) return 93;
+        if (failure == 6) {
+            failure = 3;
+            return 93;
+        }
+        host_access = 1;
+        return 0;
+    }
+    ++invalid_access;
+    return 94;
+}
+int fail_once(int stage) {
+    if (failure == stage) {
+        failure = 0;
+        return 94 + stage;
+    }
+    return 0;
+}
+int aclrtUnmapMem(void *base) {
+    ++unmaps;
+    int error = fail_once(3);
+    if (error) return error;
+    host_access = 0;
+    return 0;
+}
+int aclrtReleaseMemAddress(void *base) {
+    if (host_access) abort();
+    ++releases;
+    if (failure == 4) return 98;
+    free(base);
+    return 0;
+}
+int aclrtFreePhysical(void *physical) {
+    ++frees;
+    return fail_once(5);
+}
+int aclrtMemcpy(void *dst, size_t capacity, const void *src, size_t size, int kind) {
+    if (size > capacity || (size && (!dst || !src))) return 99;
+    unsigned char *destination = dst;
+    const unsigned char *source = src;
+    for (size_t i = 0; i < size; ++i) {
+        destination[i] = source[i];
+    }
+    ++copies;
+    return 0;
+}
+void fail_stage(int stage) { failure = stage; }
+int count(int stage) {
+    int counts[] = {copies, grants, invalid_access, unmaps, releases, frees};
+    return counts[stage];
+}
+uintptr_t device_base(void) { return (uintptr_t)address; }
+"""
+        + "\n".join(
+            f"int {name}(void) {{ abort(); }}"
+            for name in (
+                "aclrtMemGetAllocationGranularity",
+                "aclrtMallocPhysical",
+                "aclrtMemExportToShareableHandle",
+            )
+        )
+    )
+    library = tmp_path / "libcounter_acl.so"
+    compiler = shutil.which("cc")
+    if compiler is None:
+        raise RuntimeError("C compiler 'cc' was not found")
+    subprocess.run(
+        [str(Path(compiler).resolve()), "-shared", "-fPIC", str(source), "-o", str(library)],
+        check=True,
+        timeout=30,
+    )
+    return library
+
+
+def test_counter_driver_rejects_copy_beyond_capacity(counter_driver):
+    driver = ctypes.CDLL(str(counter_driver))
+    driver.aclrtMemcpy.argtypes = [
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.c_void_p,
+        ctypes.c_size_t,
+        ctypes.c_int,
+    ]
+    destination = ctypes.create_string_buffer(b"keep")
+    source = ctypes.create_string_buffer(b"copy")
+    assert driver.aclrtMemcpy(destination, 4, source, 5, 0) != 0
+    assert destination.raw == b"keep\0"
+
+
+@pytest.mark.parametrize("stage", [0, 1, 3, 4, 5, 6])
+def test_counter_host_mapping_lifecycle(counter_driver, stage):
+    program = r"""
+import ctypes
+import sys
+driver = ctypes.CDLL(sys.argv[1], mode=ctypes.RTLD_GLOBAL)
+driver.device_base.restype = ctypes.c_uint64
+import _task_interface as native
+from simpler.comm_region import CounterPart, HostVmmCopyAccess, NotifyOp, RegionPartSpan, WaitCmp
+stage = int(sys.argv[2])
+driver.fail_stage(stage)
+try:
+    handle = native._region_import_onboard(4, 23, 4096, "counter-test", native._RegionCounterAccess.HOST_MAPPED)
+except RuntimeError as error:
+    assert stage in (1, 6) and "aclrtMemSetAccess" in str(error), str(error)
+    if stage == 6:
+        assert [driver.count(i) for i in range(6)] == [0, 1, 0, 1, 0, 0]
+        handle = error._region_mapping_handle
+        native._region_close(int(handle))
+    assert [driver.count(i) for i in range(6)] == [0, 1, 0, 1 + (stage == 6), 1, 1]
+else:
+    assert stage not in (1, 6)
+    counter = CounterPart(RegionPartSpan(0, 128), HostVmmCopyAccess(handle)).counter(64)
+    device_value = ctypes.c_int32.from_address(driver.device_base() + 64)
+    counter.notify(7)
+    assert device_value.value == 7
+    counter.notify(-2, NotifyOp.Add)
+    assert device_value.value == 5
+    counter.notify(2147483647)
+    counter.notify(1, NotifyOp.Add)
+    assert device_value.value == -2147483648
+    device_value.value = 11
+    assert counter.test(11, WaitCmp.EQ).matched
+    assert counter.wait(10, WaitCmp.GE, timeout=1.0) == 11
+    try:
+        counter.wait(12, WaitCmp.GE, timeout=0.001)
+    except TimeoutError:
+        pass
+    else:
+        raise AssertionError("counter timeout was lost")
+    assert [driver.count(i) for i in range(3)] == [0, 1, 0]
+    try:
+        native._region_counter_test(int(handle), 4096, 0, int(WaitCmp.EQ))
+    except IndexError:
+        pass
+    else:
+        raise AssertionError("out-of-range counter access was accepted")
+    try:
+        native._region_close(int(handle))
+    except RuntimeError as error:
+        errors = {3: "aclrtUnmapMem", 4: "aclrtReleaseMemAddress", 5: "aclrtFreePhysical"}
+        assert stage in errors and errors[stage] in str(error), str(error)
+        attempts = {3: [1, 0, 0], 4: [1, 1, 1], 5: [1, 0, 1]}
+        assert [driver.count(i) for i in range(3, 6)] == attempts[stage]
+        try:
+            native._region_counter_test(int(handle), 0, 0, int(WaitCmp.EQ))
+        except RuntimeError as closed:
+            assert "closed or unknown" in str(closed), str(closed)
+        else:
+            raise AssertionError("cleanup-pending mapping still admits access")
+        driver.fail_stage(0)
+        native._region_close(int(handle))
+    else:
+        assert stage == 0
+    native._region_close(int(handle))
+    assert [driver.count(i) for i in range(6)] == [
+        0, 1, 0, 1 + (stage == 3), 1 + (stage == 4), 1 + (stage == 5)
+    ]
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", program, str(counter_driver), str(stage)],
+        env=os.environ.copy(),
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_onboard_counter_device_copy_without_host_grant(counter_driver):
+    program = r"""
+import ctypes
+import sys
+
+driver = ctypes.CDLL(sys.argv[1], mode=ctypes.RTLD_GLOBAL)
+import _task_interface as native
+from simpler.comm_region import CounterPart, HostVmmCopyAccess, NotifyOp, RegionPartSpan, WaitCmp
+
+driver.fail_stage(1)
+for i in range(2):
+    handle = native._region_import_onboard(4, 23, 4096, "counter-copy", native._RegionCounterAccess.DEVICE_COPY)
+    counter = CounterPart(RegionPartSpan(0, 128), HostVmmCopyAccess(handle)).counter(64)
+    counter.notify(7)
+    counter.notify(-2, NotifyOp.Add)
+    assert counter.test(5, WaitCmp.EQ).matched
+    assert counter.wait(5, WaitCmp.GE, timeout=0.1) == 5
+    native._region_close(int(handle))
+assert [driver.count(i) for i in range(6)] == [10, 0, 0, 2, 2, 2]
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", program, str(counter_driver)], capture_output=True, text=True, timeout=30, check=False
+    )
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_payload_retains_copy_access_without_host_grant(counter_driver):
+    program = r"""
+import ctypes
+import sys
+driver = ctypes.CDLL(sys.argv[1], mode=ctypes.RTLD_GLOBAL)
+import _task_interface as native
+from simpler.comm_region import HostVmmCopyAccess, PayloadPart, RegionPartSpan, WaitCmp
+handle = native._region_import_onboard(4, 23, 4096, "payload-test", native._RegionCounterAccess.NONE)
+payload = PayloadPart(RegionPartSpan(0, 128), HostVmmCopyAccess(handle))
+payload.write(8, b"payload")
+result = bytearray(7)
+payload.read(8, result)
+assert result == b"payload"
+assert [driver.count(i) for i in range(3)] == [2, 0, 0]
+try:
+    native._region_counter_test(int(handle), 0, 0, int(WaitCmp.EQ))
+except RuntimeError as error:
+    assert "no Host mapping" in str(error)
+else:
+    raise AssertionError("COUNTER access accepted a copy-only mapping")
+native._region_close(int(handle))
+assert [driver.count(i) for i in range(6)] == [2, 0, 0, 1, 1, 1]
+"""
+    result = subprocess.run(
+        [sys.executable, "-c", program, str(counter_driver)],
+        capture_output=True,
+        text=True,
+        timeout=30,
+        check=False,
+    )
+    assert result.returncode == 0, result.stdout + result.stderr

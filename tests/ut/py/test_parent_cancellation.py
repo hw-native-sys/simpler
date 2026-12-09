@@ -214,7 +214,7 @@ def test_unsettled_parent_cancel_retains_running_work_and_refuses_a_successor(tm
         started.touch()
         _wait_until(release.exists)
 
-    with Worker(level=3, num_sub_workers=1) as worker:
+    with Worker(level=3, num_sub_workers=1, l2_transport="mailbox") as worker:
         sub = worker.register(hold_resource)
         worker.init()
         assert worker._orch is not None
