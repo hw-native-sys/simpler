@@ -12769,14 +12769,11 @@ class Worker:
                 raise RuntimeError(f"domain {handle.name!r}: window reclamation is unconfirmed")
 
         with self._hierarchical_start_cv:
-            if self._domain_free_reclaimed(results, allocation_id):
-                handle._freed = True
-            else:
-                self._cleanup_journal.add_once("domain-retirement", f"{local}:{allocation_id}", retire)
-                if self._ordered_cleanup_error is None:
-                    self._ordered_cleanup_error = RuntimeError(
-                        f"domain {handle.name!r}: release is unconfirmed; close Worker"
-                    )
+            self._cleanup_journal.add_once("domain-retirement", f"{local}:{allocation_id}", retire)
+            if self._ordered_cleanup_error is None and not self._domain_free_reclaimed(results, allocation_id):
+                self._ordered_cleanup_error = RuntimeError(
+                    f"domain {handle.name!r}: release is unconfirmed; close Worker"
+                )
             table = self._live_domains if local else self._live_global_domains
             if table.get(handle.name) is handle:
                 table.pop(handle.name)
@@ -12996,8 +12993,9 @@ class Worker:
                 errors[chip_idx] = e
 
         def _release_confirmed(chip_idx: int) -> bool:
-            req_buf = request_shms[chip_idx].buf
-            assert req_buf is not None
+            req_buf = getattr(request_shms[chip_idx], "buf", None)
+            if req_buf is None or len(req_buf) < _DOMAIN_REQ_HEADER.size:
+                return False
             status = struct.unpack_from("<I", req_buf, _DOMAIN_RELEASE_STATUS_OFFSET)[0]
             if chip_idx in completed:
                 return status == _DOMAIN_RELEASE_STATUS_RECLAIMED
