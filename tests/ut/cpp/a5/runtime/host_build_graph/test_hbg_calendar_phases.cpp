@@ -32,6 +32,7 @@
 #include "host/calendar_phase_placement.h"
 #include "host/calendar_protocol_score.h"
 #include "host/graph_template.h"
+#include "scheduler/argument_replicas.h"
 
 namespace simpler::percounter {
 namespace {
@@ -940,8 +941,15 @@ TEST(CalendarPhases, DiamondPreservesBothCounterWaits) {
     const auto bound_waits = [](const RangeCalendarImage &bound, uint32_t task) {
         const auto header = bound.load<CalendarRangeHeader>(0);
         const auto range = bound.load<CalendarRange>(header.range_offset);
-        const auto dispatch = bound.load<CalendarDispatch>(bound.dispatches[task].offset);
-        return range.binding_offset + dispatch.waits_offset;
+        const auto offset = bound.dispatches[task].offset;
+        const auto dispatch = bound.load<CalendarDispatch>(offset);
+        for (uint32_t i = 1; i < CALENDAR_DISPATCH_REPLICAS; ++i) {
+            const uint32_t delta = i * range.dispatch_replica_stride;
+            const auto copy = bound.load<CalendarDispatch>(offset + delta);
+            EXPECT_EQ(copy.waits_offset, dispatch.waits_offset);
+            EXPECT_EQ(copy.extra_offset, dispatch.extra_offset);
+        }
+        return dispatch.waits_offset;
     };
     for (uint32_t id = 1; id <= 2; ++id) {
         const uint32_t offset = (id - 1) * sizeof(CalendarWait);
@@ -1091,6 +1099,26 @@ TEST(CalendarPhases, ConsumersKeepTheSharedPredecessorThreshold) {
     std::vector<uint64_t> slots(header.notify_slots_count);
     for (size_t i = 0; i < slots.size(); ++i)
         slots[i] = 0x1000 + i * 32;
+    constexpr uint32_t tensor_count = 3;
+    constexpr uint32_t scalar_count = 6;
+    constexpr size_t stride = calendar_argument_copy_bytes(tensor_count);
+    alignas(128) uint8_t replicas[(CALENDAR_DISPATCH_REPLICAS - 1) * stride];
+    std::memset(replicas, 0xa5, sizeof(replicas));
+    simpler::hbg::Tensor descriptors[tensor_count]{};
+    uint64_t args[tensor_count + scalar_count]{};
+    for (uint32_t j = 0; j < tensor_count; ++j) {
+        descriptors[j].buffer.addr = 0x10000 + j * 128;
+        descriptors[j].start_offset = j;
+        args[j] = reinterpret_cast<uint64_t>(&descriptors[j]);
+    }
+    args[tensor_count] = 0x1122334455667788ULL;
+    tables.counters[2].argument_replica_base = reinterpret_cast<uint64_t>(replicas);
+    for (uint32_t n = 0; n < CALENDAR_DISPATCH_REPLICAS - 1; ++n) {
+        auto *dst = replicas + n * stride;
+        calendar_copy_arguments(dst, reinterpret_cast<uint64_t>(dst), descriptors, args, tensor_count, scalar_count);
+    }
+    tables.counters[2].arguments_address = 0x8000;
+    tables.counters[2].function_addresses[1] = 0x9000;
     tables.counters[2].prefetch = calendar_argument_prefetch(3, 6, 8192);
     ASSERT_TRUE(bind_range_calendar(image, layout, &tables, slots));
     const auto range = image.load<CalendarRange>(header.range_offset);
@@ -1114,6 +1142,41 @@ TEST(CalendarPhases, ConsumersKeepTheSharedPredecessorThreshold) {
         const auto dispatch_offset = image.dispatches[consumer].offset;
         EXPECT_EQ(dispatch_offset % CALENDAR_PREFETCH_LINE_BYTES, 0U);
         const auto dispatch = image.load<CalendarDispatch>(dispatch_offset);
+        ASSERT_GT(range.dispatch_replica_stride, 0U);
+        EXPECT_EQ(range.dispatch_replica_stride % alignof(CalendarDispatchLine), 0U);
+        EXPECT_EQ(image.dispatches.front().offset % alignof(CalendarDispatchLine), 0U);
+        for (uint32_t i = 1; i < CALENDAR_DISPATCH_REPLICAS; ++i) {
+            const uint32_t delta = i * range.dispatch_replica_stride;
+            const auto copy = image.load<CalendarDispatch>(dispatch_offset + delta);
+            if (consumer == 2) {
+                const auto *words = reinterpret_cast<const uint64_t *>(copy.args_address);
+                const uint64_t first = reinterpret_cast<uint64_t>(replicas + (i - 1) * stride);
+                EXPECT_EQ(copy.args_address, first + sizeof(descriptors));
+                EXPECT_EQ(calendar_decode_argument_prefetch(copy.prefetch_word).tensor_distance, sizeof(descriptors));
+                for (uint32_t j = 0; j < tensor_count; ++j) {
+                    ASSERT_EQ(words[j], first + j * sizeof(descriptors[j]));
+                    EXPECT_EQ(
+                        std::memcmp(reinterpret_cast<const void *>(words[j]), &descriptors[j], sizeof(descriptors[j])),
+                        0
+                    );
+                }
+                EXPECT_EQ(words[tensor_count], args[tensor_count]);
+                const auto *tail = reinterpret_cast<const uint8_t *>(words + tensor_count + scalar_count);
+                const auto *end = reinterpret_cast<const uint8_t *>(words) + sizeof(DispatchPayload);
+                EXPECT_TRUE(std::all_of(tail, end, [](uint8_t byte) {
+                    return byte == 0;
+                }));
+            } else {
+                EXPECT_EQ(copy.args_address, dispatch.args_address);
+                EXPECT_EQ(copy.prefetch_word, dispatch.prefetch_word);
+            }
+            EXPECT_EQ(copy.kernel_entry, dispatch.kernel_entry);
+            EXPECT_EQ(copy.done_add_cmd, dispatch.done_add_cmd);
+            EXPECT_EQ(copy.inline_wait.read_cmd, dispatch.inline_wait.read_cmd);
+            EXPECT_EQ(copy.inline_wait.target, dispatch.inline_wait.target);
+            EXPECT_EQ(copy.waits_offset, dispatch.waits_offset + delta);
+            EXPECT_EQ(copy.extra_offset, dispatch.extra_offset);
+        }
         EXPECT_EQ(
             range.binding_offset + dispatch.waits_offset, dispatch_offset + offsetof(CalendarDispatch, inline_wait)
         );
@@ -2524,8 +2587,24 @@ TEST(CalendarPhases, SameBoundariesOnActiveAndEmptyLanes) {
     auto *lanes = reinterpret_cast<CalendarLane *>(base + wire.lanes_offset);
     for (uint32_t worker = 0; worker < header.worker_count; ++worker) {
         SCOPED_TRACE(worker);
-        ASSERT_TRUE(assemble_calendar_lane(base, wire, worker));
+        constexpr uint32_t replica = CALENDAR_DISPATCH_REPLICAS - 1;
+        ASSERT_TRUE(assemble_calendar_lane(base, wire, worker, replica));
         const auto &lane = lanes[worker];
+        EXPECT_EQ(lane.dispatch_replica_stride, 0U);
+        std::vector<uint32_t> expected_dispatches;
+        const auto *indices = reinterpret_cast<const uint32_t *>(base + wire.worker_index_offset);
+        const auto *sources = reinterpret_cast<const CalendarRange *>(base + wire.range_offset);
+        for (uint32_t r = indices[worker]; r < indices[worker + 1]; ++r) {
+            const auto &range = sources[r];
+            ASSERT_GT(range.dispatch_replica_stride, 0U);
+            const auto *rows = reinterpret_cast<const CalendarExecutionRow *>(base + range.rows_offset);
+            for (uint32_t j = 0; j < range.row_count; ++j)
+                expected_dispatches.push_back(
+                    range.binding_offset + replica * range.dispatch_replica_stride +
+                    calendar_dispatch_offset(rows[j].dispatch_and_barriers)
+                );
+        }
+        std::vector<uint32_t> actual_dispatches;
         const auto *rows = reinterpret_cast<const CalendarExecutionRow *>(base + lane.rows_offset);
         std::vector<uint32_t> ordinals;
         size_t defer_waits = 0;
@@ -2534,17 +2613,21 @@ TEST(CalendarPhases, SameBoundariesOnActiveAndEmptyLanes) {
                 (rows[i].flags & CALENDAR_EXEC_NEXT_SYNC_ALL) != 0,
                 i + 1 < lane.row_count && calendar_row_is_sync_all(rows[i + 1].flags)
             );
-            if (!calendar_row_is_sync_all(rows[i].flags)) continue;
+            if (!calendar_row_is_sync_all(rows[i].flags)) {
+                actual_dispatches.push_back(calendar_dispatch_offset(rows[i].dispatch_and_barriers));
+                continue;
+            }
             ordinals.push_back(rows[i].mix_delta);
             defer_waits += rows[i].wait_count;
         }
+        EXPECT_EQ(actual_dispatches, expected_dispatches);
         EXPECT_EQ(ordinals, (std::vector<uint32_t>{1, 2, 3, 4}));
         EXPECT_EQ(defer_waits, worker == 0 ? 1U : 0U);
         EXPECT_EQ(lane.row_count, worker == 0 ? 8U : 4U);
         if (worker != 0) EXPECT_EQ(lane.business_end, 0U);
     }
     --lanes[0].row_count;
-    EXPECT_FALSE(assemble_calendar_lane(base, wire, 0));
+    EXPECT_FALSE(assemble_calendar_lane(base, wire, 0, 0));
 }
 
 TEST(CalendarPhases, AssembledLaneHintsFollowBusinessRowsAcrossControls) {
@@ -2581,7 +2664,7 @@ TEST(CalendarPhases, AssembledLaneHintsFollowBusinessRowsAcrossControls) {
     const auto &wire = *reinterpret_cast<const CalendarRangeHeader *>(base);
     const auto *lanes = reinterpret_cast<const CalendarLane *>(base + wire.lanes_offset);
     for (uint32_t worker = 0; worker < 2; ++worker) {
-        ASSERT_TRUE(assemble_calendar_lane(base, wire, worker));
+        ASSERT_TRUE(assemble_calendar_lane(base, wire, worker, 0));
         const auto &lane = lanes[worker];
         const auto *rows = reinterpret_cast<const CalendarExecutionRow *>(base + lane.rows_offset);
         std::vector<CalendarExecutionRow> business;

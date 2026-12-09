@@ -66,6 +66,7 @@ public:
     // Whether `worker` reported to this run: only an accepted report fills its
     // register address, so a silent worker must not be told READY.
     bool core_reported(int32_t worker) const { return cores_[worker].reg_addr != 0; }
+    uint32_t physical_core_id(int32_t worker) const { return physical_core_ids_[worker]; }
     void deinit();
 
 private:

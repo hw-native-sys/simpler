@@ -12,6 +12,8 @@
 
 #pragma once
 
+#include "scheduler/argument_replicas.h"
+
 #include <cinttypes>
 #include <cstddef>
 #include <cstdint>
@@ -543,12 +545,42 @@ inline int publish_calendar_state(
         if (dump.layout.total_size > SIZE_MAX - dump_offset) return PTO_RUNTIME_ERR_INTERNAL;
         allocation_size = dump_offset + dump.layout.total_size;
     }
+    // Host uploads ordinary argument copies. AICPU fills Graph copies before START.
+    if (allocation_size > SIZE_MAX - (alignment - 1)) return PTO_RUNTIME_ERR_INTERNAL;
+    const uint64_t copies_begin = (allocation_size + alignment - 1) & ~(alignment - 1);
+    allocation_size = copies_begin;
+    if (task_count != 0 && uploaded_sm == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
+    std::vector<uint64_t> copy_offsets(layout.task_count);
+    const auto reserve_copies = [&](size_t id, uint32_t tensors) {
+        const size_t bytes = (CALENDAR_DISPATCH_REPLICAS - 1) * calendar_argument_copy_bytes(tensors);
+        if (tensors > MAX_TENSOR_ARGS || allocation_size > SIZE_MAX - bytes) return false;
+        copy_offsets[id] = allocation_size;
+        allocation_size += bytes;
+        return true;
+    };
+    for (size_t id = 0; id < task_count; ++id) {
+        const auto &input = inputs[id];
+        if (input.graph_invocation >= 0 || input.inline_completed || input.active_mask == 0) continue;
+        const auto &payload = task_image::payload(uploaded_sm, device_segments, id);
+        if ((payload.tensor_count || payload.scalar_count) && !reserve_copies(id, payload.tensor_count))
+            return PTO_RUNTIME_ERR_INTERNAL;
+    }
+    const uint64_t ordinary_copies_end = allocation_size;
+    size_t body_id = task_count;
+    for (const auto &invocation : graph.invocations) {
+        for (const auto &task : graph.templates[invocation.template_index].tasks) {
+            if (task.active_mask && task.prefetch.argument_bytes &&
+                !reserve_copies(body_id, task.prefetch.tensor_bytes / sizeof(simpler::hbg::Tensor)))
+                return PTO_RUNTIME_ERR_INTERNAL;
+            ++body_id;
+        }
+    }
     void *device_state = nullptr;
     void *host_base = nullptr;
     if (api->acquire_scheduler_state_storage(allocation_size, alignof(PercounterControl), &device_state, &host_base) !=
             0 ||
         device_state == nullptr || host_base == nullptr) {
-        LOG_ERROR("A5 HBG calendar: failed to obtain %" PRIu64 " scheduler state bytes", layout.total_size);
+        LOG_ERROR("A5 HBG calendar: failed to obtain %" PRIu64 " scheduler state bytes", allocation_size);
         return PTO_RUNTIME_ERR_INTERNAL;
     }
     std::shared_ptr<void> sample_owner;
@@ -609,7 +641,13 @@ inline int publish_calendar_state(
         return PTO_RUNTIME_ERR_INTERNAL;
     }
 
-    if (task_count != 0 && uploaded_sm == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
+    for (size_t id = task_count; id < copy_offsets.size(); ++id) {
+        if (copy_offsets[id] == 0) continue;
+        const uint32_t offset = calendar_header.patch_offset + id * sizeof(CalendarDispatchPatch);
+        auto patch = calendar.load<CalendarDispatchPatch>(offset);
+        patch.argument_replica_base = device_base + copy_offsets[id];
+        calendar.store(offset, patch);
+    }
     const auto address_space = simulated ? SchedulerCallableAddressSpace::HOST : SchedulerCallableAddressSpace::DEVICE;
     const uint64_t host_image = reinterpret_cast<uint64_t>(uploaded_sm);
     const uint64_t device_image = reinterpret_cast<uint64_t>(runtime->get_gm_sm_ptr());
@@ -655,6 +693,23 @@ inline int publish_calendar_state(
             );
             return PTO_RUNTIME_ERR_INTERNAL;
         }
+        if (copy_offsets[id] != 0) {
+            const auto first = copy_offsets[id];
+            counters[id].argument_replica_base = device_base + first;
+            for (uint32_t i = 0; i < CALENDAR_DISPATCH_REPLICAS - 1; ++i) {
+                const auto offset = first + i * calendar_argument_copy_bytes(tensors);
+                calendar_copy_arguments(
+                    static_cast<uint8_t *>(host_base) + offset, device_base + offset, payload.tensor_data(),
+                    arguments[id].args, tensors, scalars
+                );
+            }
+        }
+    }
+    if (ordinary_copies_end != copies_begin) {
+        runtime->add_pending_metadata(
+            static_cast<uint8_t *>(device_state) + copies_begin, static_cast<uint8_t *>(host_base) + copies_begin,
+            ordinary_copies_end - copies_begin, HostPhaseKind::Count, {}
+        );
     }
 
     {

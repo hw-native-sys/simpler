@@ -49,6 +49,7 @@ struct RangeCalendarImage {
         uint32_t global_task;
         bool graph_body;
         uint32_t role;
+        uint32_t replica_stride;
     };
 
     struct ExtraPatch {

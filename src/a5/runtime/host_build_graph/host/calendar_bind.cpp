@@ -10,6 +10,7 @@
  */
 
 #include "calendar_image.h"
+#include "scheduler/argument_replicas.h"
 
 #include <algorithm>
 
@@ -121,7 +122,22 @@ bool bind_range_calendar(
             record.args_address = counter.arguments_address;
             record.prefetch_word = calendar_argument_prefetch_word(counter.prefetch);
         }
-        image.store(patch.offset, record);
+        for (uint32_t replica = 0; replica < CALENDAR_DISPATCH_REPLICAS; ++replica) {
+            const uint32_t displacement = replica * patch.replica_stride;
+            auto copy = record;
+            if (!patch.graph_body && replica != 0 && counter.argument_replica_base != 0) {
+                auto prefetch = counter.prefetch;
+                prefetch.tensor_distance = prefetch.tensor_bytes;
+                copy.prefetch_word = calendar_argument_prefetch_word(prefetch);
+                copy.args_address =
+                    counter.argument_replica_base + prefetch.tensor_bytes +
+                    (replica - 1) * calendar_argument_copy_bytes(prefetch.tensor_bytes / sizeof(simpler::hbg::Tensor));
+            }
+            // External waits and extras use image offsets. Only an inline wait moves with its dispatch.
+            if (record.waits_offset == patch.offset + offsetof(CalendarDispatch, inline_wait))
+                copy.waits_offset += displacement;
+            image.store(patch.offset + displacement, copy);
+        }
     }
     for (const auto &patch : image.extras) {
         if (patch.graph_body) continue;
