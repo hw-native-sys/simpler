@@ -91,20 +91,21 @@ bool plan_paced_waits(const CalendarPhase &phase, const RangeCalendarTemplate &l
 
 bool emit_template(
     RangeCalendarImage &image, const CalendarPhase &phase, const CalendarPlan &plan, const HostGraphTemplate *graph,
-    uint32_t clusters, bool allow_barriers, RangeCalendarTemplate &result
+    uint32_t clusters, bool allow_barriers, RangeCalendarTemplate &result, uint32_t boundary_consumer,
+    bool publish_graph_sink, bool emit_barrier_table
 ) {
     const uint32_t workers = clusters * PLATFORM_CORES_PER_BLOCKDIM;
     if (!calendar_detail::valid_calendar_indices(plan, workers) ||
         !plan.waits.has_dimensions(plan.rows.size(), phase.tasks.size()))
         return false;
-    std::vector<CalendarBarrierKind> schedule;
+    auto &schedule = result.barrier_schedule;
     if (allow_barriers) {
         result.worker_count = workers;
         result.indexes = plan.indices;
         result.rows = plan.rows;
         result.joins = plan.joins;
         if (!plan_calendar_barriers(phase, plan.waits.task_fanins, result, schedule)) return false;
-        if (!schedule.empty()) {
+        if (emit_barrier_table && !schedule.empty()) {
             image.barrier_count = static_cast<uint32_t>(schedule.size());
             image.barrier_kinds_offset = image.append_table(schedule);
             if (image.barrier_kinds_offset == 0) return false;
@@ -118,6 +119,7 @@ bool emit_template(
     result.rows_offset = image.allocate<CalendarExecutionRow>(rows.size());
     const uint32_t joins_offset = image.append_table(joins);
     if (result.rows_offset == 0 || (!joins.empty() && joins_offset == 0)) return false;
+    result.row_span_bytes = static_cast<uint32_t>(image.bytes.size()) - result.rows_offset;
 
     result.binding_indexes.resize(phase.tasks.size());
     result.polls_task_fanins.resize(phase.tasks.size());
@@ -174,6 +176,7 @@ bool emit_template(
                 mix_delta = joins_offset + row.local_join * sizeof(CalendarLocalJoin) - offset;
                 if ((joins[row.local_join].leader_lane & CALENDAR_JOIN_LANE_MASK) != lane) wait_count = 0;
             }
+            if (task == boundary_consumer && cube) ++wait_count;
             uint16_t flags = static_cast<uint16_t>(role);
             if (input.sync_start) flags |= CALENDAR_EXEC_SYNC_START;
             if (!result.exit_barriers.empty() && result.exit_barriers[task]) flags |= CALENDAR_EXEC_COMPLETION_BARRIER;
@@ -213,7 +216,7 @@ bool emit_template(
             // A cluster follower can fall back to its producer's original DONE wait.
             result.polls_task_fanins[task] =
                 result.polls_task_fanins[task] || wait_count != 0 || (flags & CALENDAR_EXEC_INPUT_FOLLOWER) != 0;
-            if (graph != nullptr && graph->tasks[task].sink) flags |= CALENDAR_EXEC_SINK;
+            if (publish_graph_sink && graph != nullptr && graph->tasks[task].sink) flags |= CALENDAR_EXEC_SINK;
             uint32_t dispatch = binding * sizeof(CalendarDispatch);
             if ((flags & CALENDAR_EXEC_BARRIER_RECEIVE) != 0 && !encode_barrier(true, dispatch)) return false;
             if ((flags & CALENDAR_EXEC_COMPLETION_BARRIER) != 0 && !encode_barrier(false, dispatch)) return false;

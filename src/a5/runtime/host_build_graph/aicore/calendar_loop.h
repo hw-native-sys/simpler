@@ -354,7 +354,7 @@ inline __aicore__ CompletionPollState percounter_calendar_poll_completion(
 
 inline __aicore__ bool percounter_calendar_wait_list(
     const LaneConfig &cfg, const __gm__ CalendarWait *waits, uint32_t count, uint64_t entry = 0,
-    uint64_t range_key = UINT64_MAX, uint32_t retry_cycles = 0, bool row_wait = false
+    uint32_t retry_cycles = 0, bool row_wait = false
 ) {
     ProfileScope profile_scope(cfg.scalar, ProfilePhase::Fanin, entry);
     const uint64_t wait_begin = row_wait && count != 0 ? percounter_l2_clock() : 0;
@@ -366,17 +366,6 @@ inline __aicore__ bool percounter_calendar_wait_list(
         if (tag == CALENDAR_WAIT_NOTIFY) {
             if (!percounter_calendar_wait_threshold(cfg, address, static_cast<uint32_t>(target), retry_cycles))
                 return false;
-        } else if (tag == CALENDAR_WAIT_GM_TARGET) {
-            auto *watermark = reinterpret_cast<__gm__ volatile uint64_t *>(address);
-            if (!percounter_calendar_wait(cfg, [&]() __aicore__ {
-                    return percounter_gm_read(*watermark) >= target;
-                }))
-                return false;
-            if (range_key != UINT64_MAX)
-                percounter_record_task_event(
-                    cfg, PercounterTaskEventKind::GraphReadyObserved, range_key, percounter_task_event_clock(cfg),
-                    target
-                );
         } else if (tag == CALENDAR_WAIT_DEFER) {
             const uint32_t task = static_cast<uint32_t>(target >> 32);
             const uint32_t bit_index = static_cast<uint8_t>(target >> 24);
@@ -492,8 +481,7 @@ inline __aicore__ bool percounter_calendar_wait_fanin(
 }
 
 inline __aicore__ bool percounter_calendar_wait_range(
-    const LaneConfig &cfg, const __gm__ uint8_t *image, uint64_t bytes, uint32_t offset, uint32_t count,
-    uint64_t range_key = UINT64_MAX
+    const LaneConfig &cfg, const __gm__ uint8_t *image, uint64_t bytes, uint32_t offset, uint32_t count
 ) {
     if (count == 0) return true;
     const auto *waits = percounter_calendar_table<CalendarWait>(image, bytes, offset, count);
@@ -501,7 +489,7 @@ inline __aicore__ bool percounter_calendar_wait_range(
         percounter_fail(cfg, SchedulerGraphResult::INVALID_ARGUMENTS);
         return false;
     }
-    if (!percounter_calendar_wait_list(cfg, waits, count, 0, range_key)) return false;
+    if (!percounter_calendar_wait_list(cfg, waits, count)) return false;
     percounter_memory_barrier();
     return true;
 }
@@ -720,7 +708,7 @@ inline __aicore__ bool percounter_calendar_enter(
             const bool ready = wait_count == 1 ? percounter_wait_paced_inputs<1>(cfg, waits, entry) :
                                                  percounter_wait_paced_inputs<2>(cfg, waits, entry);
             if (!ready) return false;
-        } else if (!percounter_calendar_wait_list(cfg, waits, wait_count, entry, UINT64_MAX, retry_cycles, true)) {
+        } else if (!percounter_calendar_wait_list(cfg, waits, wait_count, entry, retry_cycles, true)) {
             return false;
         }
         record_inputs_ready();
@@ -931,6 +919,7 @@ inline __aicore__ bool percounter_calendar_execute_range(
     uint32_t sample_offset, uint32_t range_index
 ) {
     static_assert(!PlainCalls || (!CheckDefer && !RecordDiagnostics));
+    [[maybe_unused]] constexpr bool allow_cube_late_release = !CheckDefer && !RecordDiagnostics;
     ProfileScope range_scope(cfg.scalar, ProfilePhase::ExecuteRange);
     const uint32_t row_count = range.row_count;
     const uint32_t binding_offset = range.binding_offset;
@@ -964,9 +953,8 @@ inline __aicore__ bool percounter_calendar_execute_range(
     }
     uint64_t range_key = UINT64_MAX;
     if constexpr (task_profile_compiled) {
-        if (cfg.task_events != nullptr &&
-            (profile_compiled || range.entry_wait_count != 0 || range.graph_shell_id != UINT32_MAX)) {
-            range_key = (uint64_t{range.graph_shell_id} << 32) | range_index;
+        if (cfg.task_events != nullptr && (profile_compiled || range.entry_wait_count != 0)) {
+            range_key = (uint64_t{UINT32_MAX} << 32) | range_index;
             percounter_record_task_event(
                 cfg, PercounterTaskEventKind::RangeEnterBegin, range_key, percounter_task_event_clock(cfg)
             );
@@ -974,9 +962,7 @@ inline __aicore__ bool percounter_calendar_execute_range(
     }
     {
         ProfileScope scope(cfg.scalar, ProfilePhase::RangeEnter);
-        if (!percounter_calendar_wait_range(
-                cfg, image, bytes, range.entry_wait_offset, range.entry_wait_count, range_key
-            ))
+        if (!percounter_calendar_wait_range(cfg, image, bytes, range.entry_wait_offset, range.entry_wait_count))
             return false;
     }
     if (range_key != UINT64_MAX)
@@ -1122,7 +1108,8 @@ inline __aicore__ bool percounter_calendar_execute_range(
 #if defined(__CCE_AICORE__)
         // The cube handoff flag already proves the next row can use the MIX release.
         const bool prefetch_across_barrier =
-            cube ? PlainCalls && (dispatch_and_barriers & CALENDAR_CUBE_LATE_RELEASE) != 0 : has_barrier || task_timing;
+            cube ? allow_cube_late_release && (dispatch_and_barriers & CALENDAR_CUBE_LATE_RELEASE) != 0 :
+                   has_barrier || task_timing;
         if (prefetch_across_barrier && !special_dispatch && has_successor) {
             const auto *next = row + 1;
             constexpr uint16_t sync_row = CALENDAR_EXEC_SYNC_START | CALENDAR_EXEC_BARRIER_RECEIVE;
@@ -1153,13 +1140,8 @@ inline __aicore__ bool percounter_calendar_execute_range(
             }
         }
 #endif
-#if !defined(__DAV_CUBE__)
         bool acquire_at_launch = pending_mix_release;
         pending_mix_release = false;
-#else
-        const bool acquire_at_launch = PlainCalls && pending_mix_release;
-        pending_mix_release = false;
-#endif
         const auto wait_mix_inputs = [&]() __aicore__ {
             const uint64_t begin = percounter_l2_clock();
             percounter_wait_calendar_barrier(CalendarBarrierKind::Mix);
@@ -1467,6 +1449,17 @@ inline __aicore__ bool percounter_calendar_execute_range(
                 if constexpr (TaskProfileCompilation<>::enabled) record_signal(kind, 0);
                 else percounter_signal_calendar_barrier(kind);
             }
+#if defined(__CCE_AICORE__)
+            if (kind == CalendarBarrierKind::Mix && !has_successor &&
+                (range.flags & CALENDAR_RANGE_PREFETCH_NEXT) != 0) {
+                // All three addresses are available before reading the successor range.
+                auto *base = const_cast<__gm__ uint8_t *>(image);
+                auto *following = const_cast<__gm__ CalendarRange *>(&range) + 1;
+                dc_preload(reinterpret_cast<__gm__ uint64_t *>(following), 0);
+                dc_preload(reinterpret_cast<__gm__ uint64_t *>(base + range.binding_hint), 0);
+                dc_preload(reinterpret_cast<__gm__ uint64_t *>(base + range.row_hint), 0);
+            }
+#endif
             // Keep the handoff to any other core type on the critical path.
             const bool can_prepare = kind == CalendarBarrierKind::Cube || kind == CalendarBarrierKind::Vector ||
                                      kind == CalendarBarrierKind::Mix;
@@ -1497,9 +1490,12 @@ inline __aicore__ bool percounter_calendar_execute_range(
                                   bound.mix_delta == 0 && bound.wait_count == 0 &&
                                   (bound.flags & CALENDAR_EXEC_SEPARATE_INPUT) == 0;
 #else
-            if constexpr (PlainCalls) {
+            if constexpr (allow_cube_late_release) {
+                // The packed successor proof applies to this pair of rows.
+                // Acquire before launch, or before another entry barrier.
                 pending_mix_release = kind == CalendarBarrierKind::Mix && call_prepared &&
-                                      (dispatch_and_barriers & CALENDAR_CUBE_LATE_RELEASE) != 0;
+                                      (dispatch_and_barriers & CALENDAR_CUBE_LATE_RELEASE) != 0 &&
+                                      (PlainCalls || (bound.flags & CALENDAR_EXEC_BARRIER_RECEIVE) == 0);
             }
 #endif
             if (!pending_mix_release) {

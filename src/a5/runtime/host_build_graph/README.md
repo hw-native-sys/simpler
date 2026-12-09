@@ -14,12 +14,9 @@ outer DAG by dependency and uses a separate range for each Graph body.
 | SoC SRAM | Run-wide START and EXIT, logical DONE counts, defer indicators, and range tail arrivals. |
 | SPR | Each core acknowledges quiescence through its own COND nonce. |
 
-Several invocations can share the placement of a Graph body. Each invocation
-has its own argument bindings and completion targets. A lane waits for the
-required prefix of bindings before reading a body range. At a range end, it
-checks the exit dependencies assigned by the Host before publishing its tail
-arrival. A Graph shell receives completion credits from its body's sinks and
-publishes completion only when all those credits have arrived.
+Repeated Graph invocations can share a Definition and the immutable Calendar
+rows and join table emitted for the same placement. Each invocation has its
+own argument bindings, completion targets, and phase sequence numbers.
 
 Within a range, a lane checks the dependencies attached to its row and calls the
 bound kernel with the block index and block count in its invocation context.
@@ -31,18 +28,20 @@ The kernel's output barrier precedes completion publication.
 
 ### Graph boundaries
 
-Graph invocations in an A5 HBG run execute serially. The phase after a Graph
-waits for its shell to reach logical completion. At either Graph boundary, a
-Vector lane can use the existing SSBUF release when its first row and the Cube
-leader's first row belong to the same unconditional MIX block and join. The
-Cube leader still waits for the previous phase. Every Graph lane checks its own
-materialization watermark before reading the corresponding bindings.
+Before publishing START, AICPU materializes every Graph argument and expands
+the Calendar rows. It expands a shared row template once and waits for all
+argument binding and row expansion jobs to finish.
 
-The Host assigns these serial invocations the same packed output address range.
+Graph invocations in an A5 HBG run execute in separate phases. A whole-device
+MIX barrier orders each transition after the preceding phase has finished
+writing outputs and settled its deferred completions. Lanes can prefetch the
+next phase's immutable descriptors and prepare its first ordinary call before
+acquiring the barrier. They launch only after the barrier allows entry.
+
+The Host assigns serial invocations the same packed output address range.
 The range's capacity is the maximum `Graph::required_heap` in the run. Each
-shell carries that range and its own execution storage address. AICPU can prepare
-later bindings while kernels in an earlier Graph are using the packed outputs.
-Tensors passed through a Graph boundary retain their caller's storage.
+shell carries that range and its own execution storage address. Tensors
+passed through a Graph boundary retain their caller's storage.
 
 For kernels inside a Graph, every deferred wait (`defer_wait`) must settle
 within that invocation. A deferred wait must never depend on a later Graph
@@ -186,8 +185,9 @@ Within a cluster, eligible consumer blocks can share an input-ready observation
 through SSBUF. The lane assigned to service a deferred producer continues to
 poll it directly.
 
-A single ordinary phase without Graph invocations can fuse the DONE counts of
-independent producers that have one common remaining consumer. Each producer
+An ordinary phase can fuse the DONE counts of independent producers that have
+one common remaining consumer. Expanded Graph phases can use this optimization
+for synchronous producers within the same phase. Each producer
 keeps its own defer bit and a lane that can service its registrations. The
 consumer waits for the combined count. Wide groups use a bounded,
 cluster-dependent interval between unsuccessful reads to reduce contention
@@ -204,7 +204,7 @@ and execution shapes. Sampled rows record kernel start, output barrier
 completion, defer registration and defer settlement. These samples distinguish
 physical lane occupancy from logical completion.
 
-The Host scores the sampled placement and up to nine candidate calendars. The
+The Host scores the sampled placement and the available candidate calendars. The
 candidates cover submission order, wait-aware priority, backfill, and vector
 placement variants. Backfill can fill an idle interval with ready work of the
 same resource class while preserving the selected task's estimated start and

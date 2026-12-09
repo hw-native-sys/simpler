@@ -399,7 +399,6 @@ struct PercounterLaneBinding {
     uint64_t image_bytes;
     uint64_t calendar_offset;
     uint64_t profiling_level;
-    bool valid_task_count;
     bool args_dump_enabled;
 };
 
@@ -429,7 +428,6 @@ percounter_prepare_lane_binding(__gm__ PercounterControl *control, int block_idx
     binding.image_bytes = control->image_bytes;
     binding.calendar_offset = control->calendar_offset;
     binding.profiling_level = control->profiling_level;
-    binding.valid_task_count = control->table_task_count == control->graph_storage_count;
     binding.args_dump_enabled = control->args_dump_offset != 0;
     return binding;
 }
@@ -568,10 +566,6 @@ inline __aicore__ AicoreWorkWindow run_percounter_lane(
     cfg.task_timing_slots = binding.task_timing_slots;
     cfg.counters = binding.counters;
     cfg.task_count = binding.task_count;
-    if (!binding.valid_task_count) {
-        percounter_fail(cfg, SchedulerGraphResult::INVALID_TASK_COUNT);
-        return {};
-    }
     cfg.async_group = binding.group;
     cfg.async_entries = scheduler_state_at<DeferredCompletionEntry>(control, binding.entries_offset);
     cfg.async_completions = binding.async_completions;

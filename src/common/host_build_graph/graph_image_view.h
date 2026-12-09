@@ -100,6 +100,19 @@ struct GraphImageValue {
     }
 };
 
+// Host-validated metadata for A5's expanded Calendar. The Graph image is
+// still read through each AICPU thread's own view when binding arguments.
+struct GraphExecutionDefinition {
+    GraphImageValue image;
+    GraphExecutionStorageLayout kernel_layout;
+};
+static_assert(std::is_trivially_copyable_v<GraphExecutionDefinition>);
+
+inline bool graph_parallel_tensor_span_valid(const GraphSubTask &task, int32_t total, int32_t consumed) {
+    return task.tensor_count >= 0 && task.tensor_count <= total - consumed &&
+           (task.tensor_count == 0 || task.tensor_offset == consumed);
+}
+
 /**
  * Decode and validate one framed Graph.
  *

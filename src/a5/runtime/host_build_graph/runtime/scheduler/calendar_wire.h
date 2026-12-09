@@ -89,9 +89,30 @@ struct CalendarRangeHeader {
     uint32_t barrier_kinds_offset{0};  // Barrier operations in DAG order, including cross-group handoffs.
     uint32_t barrier_count{0};
     uint32_t has_deferred_tasks{0};
+    uint32_t expansion_offset{0};
+    uint32_t expansion_count{0};
+    uint32_t phase_barrier_offset{0};
+    uint32_t terminal_slot{UINT32_MAX};
+    uint32_t graph_jobs_offset{0};
+    uint32_t graph_job_count{0};
+    uint32_t phase_barrier_count{0};
 };
 
-struct alignas(32) CalendarRange {
+inline constexpr uint32_t CALENDAR_PREFETCH_LINE_BYTES = 64;
+
+struct CalendarRowExpansion {
+    uint32_t source;
+    uint32_t destination;
+    uint32_t bytes;
+};
+
+struct CalendarGraphPrepareJob {
+    uint32_t invocation;
+    uint32_t first;
+    uint32_t count;
+};
+
+struct alignas(CALENDAR_PREFETCH_LINE_BYTES) CalendarRange {
     uint32_t rows_offset;
     uint32_t row_count;
     uint32_t binding_offset;
@@ -105,9 +126,19 @@ struct alignas(32) CalendarRange {
     uint32_t phase_row_offset;  // Rows on this worker before this range, within this phase.
     uint32_t pmu_offset;        // Optional, per invocation, one cell per packed row.
     uint32_t flags;
+    // Absolute dispatch offset for a prefetch flag, or the sliced release token.
+    uint32_t binding_hint{0};
+    // Successor row offset for PREFETCH_NEXT, or block index and count for PACKED_HEAD.
+    uint32_t row_hint{0};
 };
 
 inline constexpr uint32_t CALENDAR_RANGE_PLAIN_CALLS = 1U << 0;
+inline constexpr uint32_t CALENDAR_RANGE_SIGNAL_PHASE_END = 1U << 1;
+inline constexpr uint32_t CALENDAR_RANGE_PREFETCH_HEAD = 1U << 2;
+inline constexpr uint32_t CALENDAR_RANGE_PACKED_HEAD = 1U << 3;
+inline constexpr uint32_t CALENDAR_RANGE_PREFETCH_NEXT = 1U << 4;
+inline constexpr uint32_t CALENDAR_RANGE_HEAD_FLAGS_SHIFT = 16;
+inline constexpr uint32_t CALENDAR_PHASE_RELEASE_AFTER_BIND = 1U << 31;
 
 enum : uint16_t {
     CALENDAR_EXEC_ROLE_MASK = 3,
@@ -134,8 +165,6 @@ struct alignas(16) CalendarExecutionRow {
     uint16_t wait_count;
     uint16_t flags;
 };
-
-inline constexpr uint32_t CALENDAR_PREFETCH_LINE_BYTES = 64;
 
 struct CalendarArgumentPrefetch {
     uint32_t tensor_distance;  // Backward byte offset from the argument vector to the first descriptor.
@@ -226,11 +255,12 @@ inline constexpr uint32_t CALENDAR_FOLLOWER_FANIN_INTERVAL = 2 * CALENDAR_FOLLOW
 struct CalendarDispatchPatch {
     uint32_t dispatch_offsets[3];
     uint32_t predicate_extra_offset;
+    uint32_t progress_dispatch_offset;
 };
 
-static_assert(sizeof(CalendarRangeHeader) == 44);
+static_assert(sizeof(CalendarRangeHeader) == 72);
 static_assert(std::is_trivially_copyable_v<CalendarRangeHeader> && std::is_standard_layout_v<CalendarRangeHeader>);
-static_assert(sizeof(CalendarRange) == 64);
+static_assert(sizeof(CalendarRange) == CALENDAR_PREFETCH_LINE_BYTES);
 static_assert(sizeof(CalendarExecutionRow) == 16);
 static_assert(std::is_trivially_copyable_v<CalendarExecutionRow> && std::is_standard_layout_v<CalendarExecutionRow>);
 static_assert(sizeof(CalendarDispatch) == CALENDAR_PREFETCH_LINE_BYTES);

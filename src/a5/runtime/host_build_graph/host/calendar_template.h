@@ -29,6 +29,7 @@ struct RangeCalendarImage;
 namespace range_calendar_detail {
 
 struct RangeCalendarTemplate {
+    uint32_t row_span_bytes{0};
     uint32_t worker_count{0};
     std::vector<uint32_t> indexes;
     std::vector<CalendarRow> rows;
@@ -39,6 +40,7 @@ struct RangeCalendarTemplate {
     std::vector<int32_t> barrier_predecessors;
     std::vector<CalendarBarrierKind> handoffs;
     std::vector<CalendarBarrierKind> entry_kinds;
+    std::vector<CalendarBarrierKind> barrier_schedule;
     std::vector<std::vector<int32_t>> barrier_inputs;
     std::vector<bool> aligned_entry;
     CalendarWaitPlan barrier_waits;
@@ -76,7 +78,8 @@ bool plan_calendar_barriers(
 
 bool emit_template(
     RangeCalendarImage &image, const CalendarPhase &phase, const CalendarPlan &plan, const HostGraphTemplate *graph,
-    uint32_t clusters, bool allow_barriers, RangeCalendarTemplate &result
+    uint32_t clusters, bool allow_barriers, RangeCalendarTemplate &result, uint32_t boundary_consumer = UINT32_MAX,
+    bool publish_graph_sink = true, bool emit_barrier_table = true
 );
 
 }  // namespace range_calendar_detail

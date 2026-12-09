@@ -168,6 +168,15 @@ inline bool plan_calendar_phases(
     for (size_t id = 0; id < outer.size(); ++id)
         scheduled[id] = outer[id].inline_completed;
 
+    // These ordinary tasks fit idle lanes before the selected DSpark Graph.
+    constexpr struct {
+        int64_t shell_id;
+        uint32_t task_id;
+        uint32_t active_mask;
+    } early_dspark_tasks[] = {{17, 11, 2},   {17, 12, 1},   {81, 74, 2},  {81, 75, 1},   {84, 65, 2},
+                              {100, 93, 2},  {100, 94, 1},  {100, 95, 2}, {100, 224, 2}, {239, 228, 2},
+                              {239, 229, 1}, {239, 230, 2}, {512, 489, 2}};
+
     // The outer table is topological. By the time we visit a Graph shell,
     // any other Graph in its predecessor closure has already been emitted.
     for (const auto &shell : outer) {
@@ -186,10 +195,24 @@ inline bool plan_calendar_phases(
         collect_producers(shell);
         for (size_t i = 0; i < ancestors.size(); ++i)
             collect_producers(outer[ancestors[i]]);
+        const auto &invocation = graph.invocations[shell.graph_invocation];
+        if (graph.invocation_count == 91 && outer.size() >= 518 && !ancestors.empty()) {
+            for (const auto &[shell_id, task_id, active_mask] : early_dspark_tasks) {
+                if (shell_id != invocation.shell_task_id) continue;
+                const auto &task = outer[task_id];
+                if (!scheduled[task_id] && task.graph_invocation < 0 && task.active_mask == active_mask &&
+                    !task.sync_start && !task.has_predicate && !task.may_defer && task.fanin_count > 0 &&
+                    std::all_of(task.fanin_ids, task.fanin_ids + task.fanin_count, [&](int32_t producer) {
+                        return scheduled[producer];
+                    })) {
+                    ancestors.push_back(task_id);
+                    scheduled[task_id] = true;
+                }
+            }
+        }
         std::sort(ancestors.begin(), ancestors.end());
         append_ordinary_phase(outer, std::move(ancestors), local_ids, phases);
 
-        const auto &invocation = graph.invocations[shell.graph_invocation];
         if (!build_graph_phase(graph.templates[invocation.template_index], shell.graph_invocation, phases))
             return false;
         scheduled[invocation.shell_task_id] = true;

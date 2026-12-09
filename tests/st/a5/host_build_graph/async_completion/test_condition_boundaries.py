@@ -60,7 +60,10 @@ def test_capacity_overflow_is_not_success(st_platform, st_device_ids, tmp_path, 
             raw = json.loads(captures[0].read_text())
             assert raw["metadata"]["scheduler_model"] == "calendar"
             events = raw["calendar_task_events"]
-            assert any(row["kind"] == "graph_ready_observed" for row in events["range_records"])
+            prepared_shells = {
+                row["graph_shell_id"] for row in raw["aicpu_lifecycle_records"] if "materialize_end_cycles" in row
+            }
+            assert len(prepared_shells) == instances
             assert not events["dropped"] and not events["unmatched_deferred_updates"]
             assert not torch.count_nonzero(runner.records[runner.slots : runner.slots + instances, 0])
             assert not torch.count_nonzero(runner.records[-instances:, 0]), "overflow released a Graph successor"

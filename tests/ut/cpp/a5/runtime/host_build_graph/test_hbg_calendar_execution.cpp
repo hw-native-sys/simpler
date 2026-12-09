@@ -340,7 +340,10 @@ TEST_F(CalendarDeferTest, GraphPhaseWaitProtectsReusedPackedOutput) {
     auto plan = std::make_shared<CalendarPlan>();
     ASSERT_TRUE(build_static_calendar(phases[0].tasks, 1, {}, plan.get()));
     RangeCalendarImage image;
-    ASSERT_TRUE(build_range_calendar({{&phases[0], plan, false}, {&phases[1], plan, true}}, graph, 2, 1, &image));
+    ASSERT_TRUE(build_range_calendar(
+        {{&phases[0], plan, false}, {&phases[1], plan, true}}, graph, 2, 1, &image, nullptr, nullptr,
+        CalendarGraphMode::ExpandedNotify
+    ));
     const auto header = image.load<CalendarRangeHeader>(0);
 
     struct Tables {
@@ -377,11 +380,12 @@ TEST_F(CalendarDeferTest, GraphPhaseWaitProtectsReusedPackedOutput) {
     ASSERT_NE(first_dispatch.extra_offset, 0U);
     EXPECT_EQ(first_dispatch.profile_task_id, first_sink);
     const auto first_extra = image.load<CalendarExecutionExtra>(first_offset + first_dispatch.extra_offset);
-    ASSERT_EQ(header.range_count, 2U);
+    ASSERT_EQ(header.range_count, 6U);
+    const auto first_range = image.load<CalendarRange>(header.range_offset);
     const auto next_range = image.load<CalendarRange>(header.range_offset + sizeof(CalendarRange));
-    ASSERT_EQ(next_range.graph_shell_id, 1U);
-    ASSERT_EQ(next_range.entry_wait_count, 2U);
-    const auto handoff = image.load<CalendarWait>(next_range.entry_wait_offset);
+    ASSERT_EQ(first_range.exit_wait_count, 1U);
+    ASSERT_EQ(next_range.entry_wait_count, 1U);
+    const auto handoff = image.load<CalendarWait>(first_range.exit_wait_offset);
 
     int64_t packed_output = 17;
     DispatchPayload args{};
@@ -435,8 +439,98 @@ TEST_F(CalendarDeferTest, GraphPhaseWaitProtectsReusedPackedOutput) {
     signal = 1;
     ASSERT_TRUE(percounter_calendar_service_defer(producer, first_sink, &cursor));
     ASSERT_EQ(tables.control.async_settled, 1U);
+    ASSERT_TRUE(percounter_calendar_wait_range(
+        producer, static_cast<const uint8_t *>(calendar), bytes, first_range.exit_wait_offset,
+        first_range.exit_wait_count
+    ));
+    for (uint32_t lane = 0; lane < PLATFORM_CORES_PER_BLOCKDIM; ++lane) {
+        const auto range = image.load<CalendarRange>(header.range_offset + lane * 2 * sizeof(CalendarRange));
+        percounter_calendar_add(range.tail_add_cmd);
+    }
     ASSERT_TRUE(execute_next()) << tables.control.lane_error;
     EXPECT_EQ(packed_output, 23);
+}
+
+TEST(CalendarPhaseBarrier, EmptyLanesTraverseEveryBoundaryBeforeTerminalPublication) {
+    constexpr uint32_t workers = PLATFORM_CORES_PER_BLOCKDIM;
+    constexpr uint32_t phases = 3;
+    struct Image {
+        PercounterControl control{};
+        CalendarRangeHeader calendar{};
+        std::array<uint32_t, workers + 1> indices{};
+        std::array<CalendarRange, workers * phases> ranges{};
+        std::array<CalendarExecutionRow, workers> rows{};
+        std::array<CalendarDispatch, phases - 1> bindings{};
+        std::array<CalendarExecutionExtra, phases - 1> extras{};
+    } image;
+    constexpr size_t calendar_offset = offsetof(Image, calendar);
+    auto &calendar = image.calendar;
+    calendar.worker_count = workers;
+    calendar.worker_index_offset = offsetof(Image, indices) - calendar_offset;
+    calendar.range_offset = offsetof(Image, ranges) - calendar_offset;
+    calendar.range_count = image.ranges.size();
+    calendar.barrier_count = phases - 1;
+    calendar.terminal_slot = 0;
+
+    alignas(32) uint32_t terminal = 0;
+    alignas(32) uint32_t lifecycle = 0;
+    PercounterSsbufRegion cluster{};
+    std::array<PercounterCounter, phases - 1> counters{};
+    for (uint32_t phase = 0; phase < phases - 1; ++phase) {
+        image.extras[phase].task_id = phase;
+        image.bindings[phase].extra_offset = offsetof(Image, extras) + phase * sizeof(CalendarExecutionExtra) -
+                                             (offsetof(Image, bindings) + phase * sizeof(CalendarDispatch));
+    }
+    for (uint32_t lane = 0; lane < workers; ++lane) {
+        image.indices[lane] = lane * phases;
+        image.rows[lane] = {
+            1U << CALENDAR_BARRIER_EXIT_SHIFT,
+            0,
+            0,
+            1,
+            0,
+            static_cast<uint16_t>(lane | CALENDAR_EXEC_CONTROL | CALENDAR_EXEC_COMPLETION_BARRIER)
+        };
+        for (uint32_t phase = 0; phase < phases - 1; ++phase) {
+            auto &range = image.ranges[lane * phases + phase];
+            range.rows_offset = offsetof(Image, rows) - calendar_offset + lane * sizeof(CalendarExecutionRow);
+            range.row_count = 1;
+            range.binding_offset = offsetof(Image, bindings) - calendar_offset + phase * sizeof(CalendarDispatch);
+        }
+        image.ranges[(lane + 1) * phases - 1].tail_add_cmd =
+            a5_soc_sram_add_address(reinterpret_cast<uint64_t>(&terminal));
+    }
+    image.indices[workers] = image.ranges.size();
+    const auto execute = [&](uint32_t lane) {
+        LaneConfig cfg{};
+        cfg.cluster_count = 1;
+        cfg.aiv_per_cluster = workers - 1;
+        cfg.cluster_lane = lane;
+        cfg.control = &image.control;
+        cfg.counters = counters.data();
+        cfg.task_count = counters.size();
+        cfg.barrier_count = phases - 1;
+        cfg.lifecycle_notify = &lifecycle;
+        cfg.bind_ssbuf(&cluster);
+        percounter_calendar_loop(cfg, calendar_offset, sizeof(image));
+    };
+
+    lifecycle = AICORE_LIFECYCLE_EXIT_BIT;
+    execute(0);
+    EXPECT_EQ(counters[0].calendar_barrier_sim_arrived, 1U);
+    EXPECT_EQ(counters[1].calendar_barrier_sim_arrived, 0U);
+    EXPECT_EQ(terminal, 0U);
+
+    lifecycle = 0;
+    counters[0].calendar_barrier_sim_arrived = 0;
+    std::array<std::thread, workers> lanes;
+    for (uint32_t lane = 0; lane < workers; ++lane)
+        lanes[lane] = std::thread(execute, lane);
+    for (auto &lane : lanes)
+        lane.join();
+    for (const auto &counter : counters)
+        EXPECT_EQ(counter.calendar_barrier_sim_arrived, workers);
+    EXPECT_EQ(terminal, workers);
 }
 
 TEST_F(CalendarDeferTest, TwoSuccessorsSettleEveryDeferredGroupOnce) {

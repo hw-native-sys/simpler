@@ -20,18 +20,13 @@
 namespace {
 
 GraphExecution *acquire_execution_storage(
-    uintptr_t storage_addr, size_t storage_bytes, int32_t task_count, int32_t tensor_arg_count,
-    int32_t scalar_arg_count, int32_t edge_count, GraphArgumentStorage argument_storage
+    uintptr_t storage_addr, int32_t task_count, int32_t edge_count, const GraphExecutionStorageLayout &layout,
+    GraphArgumentStorage argument_storage
 ) {
-    GraphExecutionStorageLayout layout{};
     // ChipTaskStorage, not GraphExecution: the sub-task array's alignment is the widest
     // the storage carries, and tasks_offset only rounds up relative to this base, so
     // an under-aligned base would leave every alignas(64) sub-task entry misaligned.
-    if (storage_addr == 0 || storage_addr % alignof(ChipTaskStorage) != 0 ||
-        !graph_execution_storage_layout(
-            task_count, tensor_arg_count, scalar_arg_count, edge_count, &layout, argument_storage
-        ) ||
-        layout.total_bytes > storage_bytes) {
+    if (storage_addr == 0 || storage_addr % alignof(ChipTaskStorage) != 0) {
         return nullptr;
     }
     auto *execution = new (reinterpret_cast<void *>(storage_addr)) GraphExecution{};
@@ -75,7 +70,9 @@ bool graph_tensor_heap_extent_valid(const simpler::hbg::TensorData &tensor, uint
 bool copy_graph_fanin(GraphExecution &execution, const GraphImageView &image, const GraphImageValue &object) {
     const Graph &graph = object.graph;
     if (graph.task_count != execution.task_count || graph.edge_count != execution.edge_count) return false;
-    int32_t *rows = execution.fanin_offsets;
+    // Only the private layout reaches this function. Shared definitions are
+    // initialized with topology_prepared already set.
+    auto *rows = const_cast<int32_t *>(execution.fanin_offsets);
     if (!graph_image_copy_array(image, object, graph.off_fanin_offsets, graph.task_count + 1, rows)) return false;
     if (rows[0] != 0 || rows[graph.task_count] != graph.edge_count) return false;
 
@@ -97,7 +94,7 @@ bool copy_graph_fanin(GraphExecution &execution, const GraphImageView &image, co
                 sizeof(producer)
             );
             if (producer >= task) return false;
-            execution.fanin_indices[edge] = producer;
+            const_cast<uint16_t *>(execution.fanin_indices)[edge] = producer;
         }
     }
     return true;
@@ -188,22 +185,16 @@ bool graph_predicate_resolve(
     return true;
 }
 
-}  // namespace
-
-GraphExecution *graph_execution_initialize_shell(
-    ChipTaskSlotState &outer_slot, const GraphImageView &image, GraphArgumentStorage argument_storage
+GraphExecution *initialize_shell(
+    ChipTaskSlotState &outer_slot, const GraphImageValue &object, const GraphExecutionStorageLayout &layout,
+    GraphArgumentStorage argument_storage, const int32_t *shared_rows = nullptr,
+    const uint16_t *shared_indices = nullptr
 ) {
     if (outer_slot.task_kind != TaskKind::GRAPH) return nullptr;
     const auto &task = outer_slot.to_descriptor();
     if (task.packed_buffer_base == nullptr || task.packed_buffer_end == nullptr) return nullptr;
 
-    // The descriptor names the Graph by its offset inside this run's
-    // section; the bytes are reached through the caller's own view of that
-    // section and never through an address any other thread could hold.
-    GraphImageValue object{};
-    if (!graph_image_decode_framed(image, task.graph_image_offset, &object)) {
-        return nullptr;
-    }
+    if (object.image_offset != task.graph_image_offset) return nullptr;
     const Graph &recorded_graph = object.graph;
     TaskPayload &payload = outer_slot.to_payload();
     if (recorded_graph.total_bytes == 0 || recorded_graph.task_count <= 0 ||
@@ -218,36 +209,20 @@ GraphExecution *graph_execution_initialize_shell(
     const uintptr_t outer_base = reinterpret_cast<uintptr_t>(task.packed_buffer_base);
     const uintptr_t outer_end = reinterpret_cast<uintptr_t>(task.packed_buffer_end);
     if (outer_end < outer_base || recorded_graph.required_heap > outer_end - outer_base) return nullptr;
-    GraphExecutionStorageLayout recorded_layout{}, execution_layout{};
-    if (!graph_execution_storage_layout(
-            recorded_graph.task_count, recorded_graph.tensor_arg_count, recorded_graph.scalar_arg_count,
-            recorded_graph.edge_count, &recorded_layout
-        ) ||
-        recorded_layout.total_bytes > recorded_graph.execution_storage_bytes ||
-        !graph_execution_storage_layout(
-            recorded_graph.task_count, recorded_graph.tensor_arg_count, recorded_graph.scalar_arg_count,
-            recorded_graph.edge_count, &execution_layout, argument_storage
-        ))
-        return nullptr;
     uintptr_t execution_address;
-    size_t execution_bytes;
     if (argument_storage == GraphArgumentStorage::KERNEL_ARGUMENTS) {
         execution_address = task.graph_execution_address;
         const uint64_t capacity = task.graph_execution_bytes;
-        if (execution_address == 0 || capacity > UINTPTR_MAX - execution_address ||
-            execution_layout.total_bytes > capacity ||
+        if (execution_address == 0 || capacity > UINTPTR_MAX - execution_address || layout.total_bytes > capacity ||
             (outer_base != outer_end && execution_address < outer_end && outer_base < execution_address + capacity)) {
             return nullptr;
         }
-        execution_bytes = execution_layout.total_bytes;
     } else {
         execution_address = outer_base + recorded_graph.required_heap;
-        execution_bytes = recorded_graph.execution_storage_bytes;
-        if (execution_bytes > outer_end - execution_address) return nullptr;
+        if (recorded_graph.execution_storage_bytes > outer_end - execution_address) return nullptr;
     }
     GraphExecution *execution = acquire_execution_storage(
-        execution_address, execution_bytes, recorded_graph.task_count, recorded_graph.tensor_arg_count,
-        recorded_graph.scalar_arg_count, recorded_graph.edge_count, argument_storage
+        execution_address, recorded_graph.task_count, recorded_graph.edge_count, layout, argument_storage
     );
     if (execution == nullptr) return nullptr;
 
@@ -260,8 +235,49 @@ GraphExecution *graph_execution_initialize_shell(
     execution->boundary_tensor_count = payload.tensor_count;
     execution->boundary_scalars = payload.scalar_data();
     execution->boundary_scalar_count = payload.scalar_count;
+    if (shared_rows != nullptr) {
+        execution->fanin_offsets = shared_rows;
+        execution->fanin_indices = shared_indices;
+        execution->topology_prepared = true;
+    }
     outer_slot.graph_context.store(execution, std::memory_order_release);
     return execution;
+}
+
+}  // namespace
+
+GraphExecution *graph_execution_initialize_shell(
+    ChipTaskSlotState &outer_slot, const GraphImageView &image, GraphArgumentStorage argument_storage
+) {
+    if (outer_slot.task_kind != TaskKind::GRAPH) return nullptr;
+    GraphImageValue object{};
+    if (!graph_image_decode_framed(image, outer_slot.to_descriptor().graph_image_offset, &object)) return nullptr;
+    const auto &graph = object.graph;
+    GraphExecutionStorageLayout layout{};
+    if (!graph_execution_storage_layout(
+            graph.task_count, graph.tensor_arg_count, graph.scalar_arg_count, graph.edge_count, &layout
+        ) ||
+        layout.total_bytes > graph.execution_storage_bytes ||
+        (argument_storage != GraphArgumentStorage::SCALARS &&
+         !graph_execution_storage_layout(
+             graph.task_count, graph.tensor_arg_count, graph.scalar_arg_count, graph.edge_count, &layout,
+             argument_storage
+         )))
+        return nullptr;
+    return initialize_shell(outer_slot, object, layout, argument_storage);
+}
+
+GraphExecution *graph_execution_localize_definition(
+    ChipTaskSlotState &outer_slot, const GraphExecutionDefinition &definition, const int32_t *fanin_offsets,
+    const uint16_t *fanin_indices
+) {
+    if (definition.kernel_layout.total_bytes == 0 || fanin_offsets == nullptr ||
+        (definition.image.graph.edge_count != 0 && fanin_indices == nullptr))
+        return nullptr;
+    return initialize_shell(
+        outer_slot, definition.image, definition.kernel_layout, GraphArgumentStorage::KERNEL_ARGUMENTS, fanin_offsets,
+        fanin_indices
+    );
 }
 
 bool graph_execution_prepare_topology(GraphExecution &execution, const GraphImageView &image) {
@@ -289,50 +305,13 @@ GraphExecution *graph_execution_localize(
     return execution;
 }
 
-GraphMaterializeResult graph_execution_materialize_slice(
-    ChipTaskSlotState &outer_slot, GraphExecution &execution, const GraphImageView &image, int32_t max_tasks,
-    int32_t *tasks_materialized
+namespace {
+
+bool materialize_graph_tasks(
+    ChipTaskSlotState &outer_slot, GraphExecution &execution, const GraphImageView &image,
+    const GraphImageValue &object, int32_t first, int32_t last, int32_t &constructed, int32_t &tensor_args
 ) {
-    if (tasks_materialized != nullptr) *tasks_materialized = 0;
-    if (outer_slot.task_kind != TaskKind::GRAPH || outer_slot.to_descriptor().packed_buffer_base == nullptr ||
-        max_tasks <= 0 || execution.graph_image_offset == 0 || execution.task_storage == nullptr ||
-        !execution.topology_prepared) {
-        return GraphMaterializeResult::INVALID;
-    }
-    // Decoded again here, from this thread's own view: a slice may run on a
-    // thread that did not localize this Graph, and the framing is what makes the
-    // offset shared state carries usable against a section this thread holds.
-    GraphImageValue object{};
-    if (!graph_image_decode_framed(image, execution.graph_image_offset, &object)) {
-        return GraphMaterializeResult::INVALID;
-    }
-
-    const GraphExecutionPhase phase = graph_execution_phase(execution);
-    if (phase >= GraphExecutionPhase::MATERIALIZED) return GraphMaterializeResult::MATERIALIZED;
-
-    uint8_t expected_busy = 0;
-    if (!execution.materialize_busy.compare_exchange_strong(
-            expected_busy, 1, std::memory_order_acq_rel, std::memory_order_acquire
-        )) {
-        return GraphMaterializeResult::BUSY;
-    }
-
-    if (graph_execution_phase(execution) != GraphExecutionPhase::SUBMITTED) {
-        execution.materialize_busy.store(0, std::memory_order_release);
-        return GraphMaterializeResult::MATERIALIZED;
-    }
-
-    // Every section below is read one element at a time out of `image`, each read
-    // bounded against its array, this Graph and the whole section, so no
-    // array pointer into the package exists to outlive this call.
     const Graph &recorded_graph = object.graph;
-    if (recorded_graph.task_count != execution.task_count) {
-        execution.materialize_busy.store(0, std::memory_order_release);
-        return GraphMaterializeResult::INVALID;
-    }
-
-    const int32_t first = execution.materialized_tasks;
-    const int32_t last = std::min(execution.task_count, first + max_tasks);
     const uintptr_t outer_base = execution.heap_base;
     // Root staging requires either an eligible outer publish edge or an explicit
     // per-invocation hint. The ordinary external-ready route remains the launch gate.
@@ -342,9 +321,9 @@ GraphMaterializeResult graph_execution_materialize_slice(
     const bool tracks_body_placement = (outer_slot.ed_flags & ED_FLAG_GRAPH_PRESTAGE_PRODUCER) != 0;
     for (int32_t i = first; i < last; ++i) {
         ChipTaskStorage *storage = &execution.task_at(i);
-        if (i >= execution.constructed_tasks) {
+        if (i >= constructed) {
             storage = new (storage) ChipTaskStorage;
-            execution.constructed_tasks++;
+            constructed++;
         }
         TaskDescriptor &task = storage->task;
         TaskPayload &payload = storage->payload;
@@ -359,8 +338,7 @@ GraphMaterializeResult graph_execution_materialize_slice(
             !graph_image_load_element<uint64_t>(
                 image, object, recorded_graph.off_sub_task_offsets, recorded_graph.task_count, i, &task_offset
             )) {
-            execution.materialize_busy.store(0, std::memory_order_release);
-            return GraphMaterializeResult::INVALID;
+            return false;
         }
         const int32_t begin = execution.fanin_offsets[i];
         const int32_t end = execution.fanin_offsets[i + 1];
@@ -370,14 +348,12 @@ GraphMaterializeResult graph_execution_materialize_slice(
             !source.active_mask.is_valid() || source.logical_block_num <= 0 || source.total_required_subtasks < 0 ||
             ((source.ed_flags & ED_FLAG_CANDIDATE) != 0 &&
              (source.active_mask.is_empty() || source.predicate_slot != 0 || begin == end))) {
-            execution.materialize_busy.store(0, std::memory_order_release);
-            return GraphMaterializeResult::INVALID;
+            return false;
         }
         const uint64_t output_bytes = static_cast<uint64_t>(source.total_output_size);
         for (int k = 0; k < SUBTASK_SLOT_COUNT; ++k) {
             if (source.active_mask.has(static_cast<SubtaskSlot>(k)) != (source.kernel_id[k] != INVALID_KERNEL_ID)) {
-                execution.materialize_busy.store(0, std::memory_order_release);
-                return GraphMaterializeResult::INVALID;
+                return false;
             }
             task.kernel_id[k] = source.kernel_id[k];
         }
@@ -434,8 +410,7 @@ GraphMaterializeResult graph_execution_materialize_slice(
             source.scalar_count > recorded_graph.scalar_arg_count ||
             source.tensor_offset > recorded_graph.tensor_arg_count - source.tensor_count ||
             source.scalar_offset > recorded_graph.scalar_arg_count - source.scalar_count) {
-            execution.materialize_busy.store(0, std::memory_order_release);
-            return GraphMaterializeResult::INVALID;
+            return false;
         }
         // Scalar-only layouts use the Graph's scalar span. Kernel-vector
         // layouts write Scalars directly after this task's Tensor pointers.
@@ -454,10 +429,9 @@ GraphMaterializeResult graph_execution_materialize_slice(
                 ) ||
                 !graph_tensor_heap_extent_valid(record, recorded_graph.required_heap) ||
                 !graph_rebind_tensor(execution, record, &task_tensors[j])) {
-                execution.materialize_busy.store(0, std::memory_order_release);
-                return GraphMaterializeResult::INVALID;
+                return false;
             }
-            execution.consumed_tensor_args++;
+            tensor_args++;
             if (kernel_arguments != nullptr) kernel_arguments[j] = reinterpret_cast<uint64_t>(&task_tensors[j]);
         }
         uint64_t *task_scalars = payload.scalar_data();
@@ -468,21 +442,18 @@ GraphMaterializeResult graph_execution_materialize_slice(
                     image, object, recorded_graph.off_scalar_inheritance, recorded_graph.scalar_arg_count, scalar_index,
                     &ref
                 )) {
-                execution.materialize_busy.store(0, std::memory_order_release);
-                return GraphMaterializeResult::INVALID;
+                return false;
             }
             if (!ref.inherited()) {
                 if (!graph_image_load_element<uint64_t>(
                         image, object, recorded_graph.off_scalars, recorded_graph.scalar_arg_count, scalar_index,
                         &task_scalars[j]
                     )) {
-                    execution.materialize_busy.store(0, std::memory_order_release);
-                    return GraphMaterializeResult::INVALID;
+                    return false;
                 }
             } else {
                 if (ref.boundary_index() >= execution.boundary_scalar_count || execution.boundary_scalars == nullptr) {
-                    execution.materialize_busy.store(0, std::memory_order_release);
-                    return GraphMaterializeResult::INVALID;
+                    return false;
                 }
                 task_scalars[j] = execution.boundary_scalars[ref.boundary_index()];
             }
@@ -493,8 +464,7 @@ GraphMaterializeResult graph_execution_materialize_slice(
         // through a predicate the scheduler never reads, or leave a resolved
         // predicate that no dispatch consults.
         if (slot.task_attrs.has_predicate() != (source.predicate_slot != 0)) {
-            execution.materialize_busy.store(0, std::memory_order_release);
-            return GraphMaterializeResult::INVALID;
+            return false;
         }
         // Resolved after the reset, which clears the predicate every task starts from.
         if (source.predicate_slot != 0) {
@@ -516,10 +486,65 @@ GraphMaterializeResult graph_execution_materialize_slice(
                 (operand_owner.space() == TaskId::Space::SUB_TASK && operand_owner.local_id() == i) ||
                 !graph_rebind_tensor(execution, predicate.operand, &operand) ||
                 !graph_predicate_resolve(operand, predicate, &payload.predicate)) {
-                execution.materialize_busy.store(0, std::memory_order_release);
-                return GraphMaterializeResult::INVALID;
+                return false;
             }
         }
+    }
+    return true;
+}
+
+}  // namespace
+
+GraphMaterializeResult graph_execution_materialize_slice(
+    ChipTaskSlotState &outer_slot, GraphExecution &execution, const GraphImageView &image, int32_t max_tasks,
+    int32_t *tasks_materialized
+) {
+    if (tasks_materialized != nullptr) *tasks_materialized = 0;
+    if (outer_slot.task_kind != TaskKind::GRAPH || outer_slot.to_descriptor().packed_buffer_base == nullptr ||
+        max_tasks <= 0 || execution.graph_image_offset == 0 || execution.task_storage == nullptr ||
+        !execution.topology_prepared) {
+        return GraphMaterializeResult::INVALID;
+    }
+    // Decoded again here, from this thread's own view: a slice may run on a
+    // thread that did not localize this Graph, and the framing is what makes the
+    // offset shared state carries usable against a section this thread holds.
+    GraphImageValue object{};
+    if (!graph_image_decode_framed(image, execution.graph_image_offset, &object)) {
+        return GraphMaterializeResult::INVALID;
+    }
+
+    const GraphExecutionPhase phase = graph_execution_phase(execution);
+    if (phase >= GraphExecutionPhase::MATERIALIZED) return GraphMaterializeResult::MATERIALIZED;
+
+    uint8_t expected_busy = 0;
+    if (!execution.materialize_busy.compare_exchange_strong(
+            expected_busy, 1, std::memory_order_acq_rel, std::memory_order_acquire
+        )) {
+        return GraphMaterializeResult::BUSY;
+    }
+
+    if (graph_execution_phase(execution) != GraphExecutionPhase::SUBMITTED) {
+        execution.materialize_busy.store(0, std::memory_order_release);
+        return GraphMaterializeResult::MATERIALIZED;
+    }
+
+    // Every section below is read one element at a time out of `image`, each read
+    // bounded against its array, this Graph and the whole section, so no
+    // array pointer into the package exists to outlive this call.
+    const Graph &recorded_graph = object.graph;
+    if (recorded_graph.task_count != execution.task_count) {
+        execution.materialize_busy.store(0, std::memory_order_release);
+        return GraphMaterializeResult::INVALID;
+    }
+
+    const int32_t first = execution.materialized_tasks;
+    const int32_t last = std::min(execution.task_count, first + max_tasks);
+    if (!materialize_graph_tasks(
+            outer_slot, execution, image, object, first, last, execution.constructed_tasks,
+            execution.consumed_tensor_args
+        )) {
+        execution.materialize_busy.store(0, std::memory_order_release);
+        return GraphMaterializeResult::INVALID;
     }
     execution.materialized_tasks = last;
     if (tasks_materialized != nullptr) *tasks_materialized = last - first;
@@ -541,4 +566,50 @@ GraphMaterializeResult graph_execution_materialize_slice(
     graph_execution_set_phase(execution, GraphExecutionPhase::MATERIALIZED);
     execution.materialize_busy.store(0, std::memory_order_release);
     return GraphMaterializeResult::MATERIALIZED;
+}
+
+bool graph_execution_validate_parallel_arguments(const GraphExecution &execution, const GraphImageView &image) {
+    static_assert(GRAPH_KERNEL_ARGUMENT_WORDS * sizeof(uint64_t) % alignof(simpler::hbg::Tensor) == 0);
+    GraphImageValue object{};
+    if (execution.argument_storage != GraphArgumentStorage::KERNEL_ARGUMENTS || !execution.topology_prepared ||
+        !graph_image_decode_framed(image, execution.graph_image_offset, &object) ||
+        object.graph.task_count != execution.task_count)
+        return false;
+    const auto &recorded = object.graph;
+    int32_t consumed = 0;
+    for (int32_t i = 0; i < execution.task_count; ++i) {
+        GraphSubTask task{};
+        if (!graph_image_load_element(image, object, recorded.off_sub_tasks, recorded.task_count, i, &task) ||
+            !graph_parallel_tensor_span_valid(task, recorded.tensor_arg_count, consumed))
+            return false;
+        consumed += task.tensor_count;
+    }
+    return consumed == recorded.tensor_arg_count;
+}
+
+bool graph_execution_materialize_range(
+    ChipTaskSlotState &outer_slot, GraphExecution &execution, const GraphImageView &image, int32_t first, int32_t count,
+    const GraphImageValue *definition
+) {
+    if (first < 0 || first >= execution.task_count || count <= 0 || count > execution.task_count - first ||
+        execution.argument_storage != GraphArgumentStorage::KERNEL_ARGUMENTS || !execution.topology_prepared)
+        return false;
+    GraphImageValue decoded{};
+    if (definition == nullptr) {
+        if (!graph_image_decode_framed(image, execution.graph_image_offset, &decoded)) return false;
+        definition = &decoded;
+    }
+    const GraphImageValue &object = *definition;
+    if (object.image_offset != execution.graph_image_offset || object.graph.task_count != execution.task_count)
+        return false;
+    int32_t constructed = first;
+    int32_t tensor_args = 0;
+    if (!materialize_graph_tasks(outer_slot, execution, image, object, first, first + count, constructed, tensor_args))
+        return false;
+    if (__atomic_add_fetch(&execution.materialized_tasks, count, __ATOMIC_ACQ_REL) == execution.task_count) {
+        execution.constructed_tasks = execution.task_count;
+        execution.consumed_tensor_args = object.graph.tensor_arg_count;
+        graph_execution_set_phase(execution, GraphExecutionPhase::MATERIALIZED);
+    }
+    return true;
 }

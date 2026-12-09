@@ -171,7 +171,8 @@ bool export_profile(const ProfileOwner &owner) {
     const auto epoch = owner.api->run_epoch();
     const auto task_token = [&](uint64_t id) {
         if (id >= layout.task_count) throw std::runtime_error("invalid percounter task id");
-        if (id < layout.table_task_count) return TaskId::make_global(static_cast<int32_t>(id));
+        if (id < layout.table_task_count || id >= layout.task_count - layout.barrier_control_tasks)
+            return TaskId::make_global(static_cast<int32_t>(id));
         auto invocation =
             std::upper_bound(invocations.begin(), invocations.end(), id, [](uint64_t task, const auto &record) {
                 return task < record.body_base;
@@ -250,9 +251,10 @@ bool export_profile(const ProfileOwner &owner) {
                 kernels << ',';
             }
             first_task = false;
-            kernels << '[' << worker << ',' << TaskId::to_uint64(task.task_token) << ',' << registration << ','
-                    << task.start << ',' << task.kernel_end << ",0," << epoch << ','
-                    << percounter_order_block_idx(task.entry) << ',' << percounter_order_block_num(task.entry) << ']';
+            const auto token = task_token(percounter_order_task_id(task.entry));
+            kernels << '[' << worker << ',' << TaskId::to_uint64(token) << ',' << registration << ',' << task.start
+                    << ',' << task.kernel_end << ",0," << epoch << ',' << percounter_order_block_idx(task.entry) << ','
+                    << percounter_order_block_num(task.entry) << ']';
             tasks << '[' << worker << ',' << registration << ',' << task.dispatch << ',' << finish << ',' << epoch
                   << ']';
             if (task.kernel_end < task.start || task.kernel_end > finish)
@@ -474,6 +476,7 @@ bool export_profile(const ProfileOwner &owner) {
         lifecycle << ",\"graph_shell_id\":" << graph.shell_task_id
                   << ",\"materialize_start_cycles\":" << graph.materialize_start_cycles
                   << ",\"materialize_end_cycles\":" << graph.materialize_end_cycles << '}';
+        if (graph.ready_timing_offset == 0) continue;
         const uint64_t count = (graph.calendar_ready + PERCOUNTER_GRAPH_SLICE_TASKS - 1) / PERCOUNTER_GRAPH_SLICE_TASKS;
         for (const auto &watermark :
              read_records<PercounterGraphReadyTiming>(owner, graph.ready_timing_offset, count)) {

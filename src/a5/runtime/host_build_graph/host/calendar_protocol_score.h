@@ -20,7 +20,8 @@ struct CalendarPhase;
 bool evaluate_calendar_protocol(
     const CalendarPhase &phase, uint32_t clusters, const CalendarPlan &plan, const std::vector<CalendarRowCost> &costs,
     const CalendarEventCosts &events, uint64_t *prediction, bool allow_fused_fanins,
-    const range_calendar_detail::PreparedOrdinaryCalendar *prepared = nullptr
+    const range_calendar_detail::PreparedOrdinaryCalendar *prepared = nullptr, bool cluster_mix_timing = false,
+    const std::vector<bool> *cohort_timing_tasks = nullptr
 );
 
 }  // namespace simpler::percounter

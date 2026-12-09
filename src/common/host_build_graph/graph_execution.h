@@ -110,14 +110,15 @@ struct GraphExecution {
     // arguments carried it, and that thread may return while a peer is still
     // reading, so every reader resolves this offset against its own view.
     uint32_t graph_image_offset{0};
-    // The fanin CSR, copied by value into this execution's own storage tail.
+    // The fanin CSR lives in the execution's own storage tail or in a
+    // run-owned, read-only definition shared by A5 Calendar invocations.
     // The dependency rows are read on every fanin scan, producer lookup, wait
     // registration and completion, so they are the one part of the image the
     // execution keeps: a borrowed pointer here would name a package this
     // execution outlives, and decoding per edge would put a bounded copy in
     // those loops.
-    int32_t *fanin_offsets{nullptr};
-    uint16_t *fanin_indices{nullptr};
+    const int32_t *fanin_offsets{nullptr};
+    const uint16_t *fanin_indices{nullptr};
     int32_t edge_count{0};
     // Base of the graph heap this execution was given. A body tensor's recorded offset is
     // relative to the recording's own output region, which is an affine image of this heap,
@@ -257,6 +258,8 @@ inline bool graph_execution_storage_bytes(
 // host snapshot), and no view is ever stored where another thread could read it
 // after its owner returned. `graph_image_view.h` holds the view and its decoders.
 struct GraphImageView;
+struct GraphImageValue;
+struct GraphExecutionDefinition;
 
 // On A2/A3, M initializes and publishes the shell, then copies the recorded fanin
 // into the execution before publishing the first prepared task prefix.
@@ -269,9 +272,19 @@ GraphExecution *graph_execution_localize(
     ChipTaskSlotState &outer_slot, const GraphImageView &image,
     GraphArgumentStorage argument_storage = GraphArgumentStorage::SCALARS
 );
+GraphExecution *graph_execution_localize_definition(
+    ChipTaskSlotState &outer_slot, const GraphExecutionDefinition &definition, const int32_t *fanin_offsets,
+    const uint16_t *fanin_indices
+);
 GraphMaterializeResult graph_execution_materialize_slice(
     ChipTaskSlotState &outer_slot, GraphExecution &execution, const GraphImageView &image, int32_t max_tasks,
     int32_t *tasks_materialized = nullptr
+);
+
+bool graph_execution_validate_parallel_arguments(const GraphExecution &execution, const GraphImageView &image);
+bool graph_execution_materialize_range(
+    ChipTaskSlotState &outer_slot, GraphExecution &execution, const GraphImageView &image, int32_t first, int32_t count,
+    const GraphImageValue *definition = nullptr
 );
 
 // M release-publishes the shell after initializing its execution header. A caller

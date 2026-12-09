@@ -18,6 +18,7 @@ from simpler.task_interface import ArgDirection as D
 
 from simpler_setup import Scalar, SceneTestCase, TaskArgsBuilder, TensorArg, scene_test
 from simpler_setup.tools._runtime_dispatch import CALENDAR_MODEL
+from simpler_setup.tools.hbg.task_id import Space, TaskId
 from simpler_setup.tools.swimlane_converter import read_perf_data
 
 FLOATS_PER_CACHE_LINE = 16
@@ -114,13 +115,16 @@ class TestGraphExecutionMixSpmdHostBuildGraphA5(SceneTestCase):
         assert len(captures) == 1, captures
         data = read_perf_data(captures[0])
         assert data["scheduler_model"] == CALENDAR_MODEL
-        ranges = data["calendar_task_events"]["range_records"]
-        observed_shells = {event["graph_shell_id"] for event in ranges if event["kind"] == "graph_ready_observed"}
-        assert len(observed_shells) == 3
+        prepared_shells = {
+            row["graph_shell_id"] for row in data["aicpu_lifecycle_records"] if "materialize_end_time_us" in row
+        }
+        assert len(prepared_shells) == 3
         cohorts = defaultdict(list)
         for row in data["tasks"]:
-            cohorts[row["task_id"]].append(row)
+            cohorts[TaskId(row["task_id"])].append(row)
         assert len(cohorts) == 3, "each Graph instance must execute its own MIX sync cohort"
+        assert all(task.space() is Space.SUB_TASK for task in cohorts)
+        assert {task.parent_id() for task in cohorts} == prepared_shells
         for cohort in cohorts.values():
             blocks = {row["block_num"] for row in cohort}
             assert len(blocks) == 1

@@ -108,6 +108,10 @@ percounter_post_handshake_init(Runtime *runtime, AicoreLifecycle &lifecycle, uin
     }
 
     cache_invalidate_range(control, sizeof(*control));
+    if (control->table_task_count != control->graph_storage_count) {
+        LOG_ERROR("A5 HBG calendar: submission task count differs from Graph expansion storage");
+        return runtime_status_from_error_code(static_cast<uint64_t>(SchedulerGraphResult::INVALID_TASK_COUNT));
+    }
     if (!percounter_sync_widths_fit(control->max_sync_blocks, aic_count, PLATFORM_AIV_CORES_PER_BLOCKDIM)) {
         LOG_ERROR("A5 HBG calendar: sync_start width exceeds the reported topology");
         return -1;
@@ -124,6 +128,7 @@ percounter_post_handshake_init(Runtime *runtime, AicoreLifecycle &lifecycle, uin
         return -1;
     auto *calendar = scheduler_state_at<CalendarRangeHeader>(control, offset);
     cache_invalidate_range(calendar, sizeof(*calendar));
+    if (calendar->terminal_slot != UINT32_MAX && calendar->terminal_slot >= calendar->notify_slots_count) return -1;
     if (calendar->barrier_count != 0) {
         if (calendar->worker_count != static_cast<uint32_t>(aic_count) * PLATFORM_CORES_PER_BLOCKDIM) {
             LOG_ERROR("A5 HBG calendar: completion barrier group differs from the launch topology");
@@ -241,16 +246,18 @@ inline int32_t percounter_supervise(
     if (aicpu_thread_count <= 1) percounter_prepare_graphs(runtime, control, thread_idx);
     auto *timing = percounter_aicpu_timing(control, thread_idx);
     if (timing != nullptr) timing->observe_start_cycles = get_sys_cnt_aicpu();
-    const uint64_t sink_count = control->sink_count;
+    const auto *calendar = scheduler_state_at<CalendarRangeHeader>(control, control->calendar_offset);
+    cache_invalidate_range(calendar, sizeof(*calendar));
+    const bool phase_completion = calendar->terminal_slot != UINT32_MAX;
+    const uint64_t sink_count = phase_completion ? 1 : control->sink_count;
     const uint64_t *sinks = scheduler_state_at<uint64_t>(control, control->sinks_offset);
     // Host-built and immutable for the run, but this line can still hold what
     // the previous run left at the same address.
     cache_invalidate_range(sinks, static_cast<size_t>(sink_count) * sizeof(uint64_t));
     const auto *counters = scheduler_state_at<PercounterCounter>(control, control->counters_offset);
     cache_invalidate_range(counters, static_cast<size_t>(control->table_task_count) * sizeof(*counters));
-    const auto *calendar = scheduler_state_at<CalendarRangeHeader>(control, control->calendar_offset);
-    cache_invalidate_range(calendar, sizeof(*calendar));
     cache_invalidate_range(percounter_calendar_slots(*calendar), calendar->notify_slots_count * sizeof(uint64_t));
+    const uint64_t phase_notify = phase_completion ? percounter_calendar_slots(*calendar)[calendar->terminal_slot] : 0;
     // Published sink counters stay satisfied for the rest of the run.
     uint64_t resolved = 0;
     uint64_t last_progress = ~uint64_t{0};
@@ -268,8 +275,12 @@ inline int32_t percounter_supervise(
     uint64_t registered = 0;
     uint64_t settled = 0;
     while (true) {
-        while (resolved < sink_count && percounter_task_published(counters[sinks[resolved]]))
-            ++resolved;
+        if (phase_completion) {
+            resolved = (percounter_read_slot(phase_notify) & CALENDAR_COUNT_MASK) >= calendar->worker_count;
+        } else {
+            while (resolved < sink_count && percounter_task_published(counters[sinks[resolved]]))
+                ++resolved;
+        }
         const bool sinks_done = resolved >= sink_count;
         // The final sink publication follows every registration allocation.
         if (sinks_done || error_poll_count == 63) {

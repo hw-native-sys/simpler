@@ -261,7 +261,51 @@ int32_t AicpuExecutor::init(Runtime *runtime) {
         );
     }
 
-    // The leader publishes START in SoC SRAM after topology, dependency counters and diagnostics are ready.
+    if (!init_failed_.load(std::memory_order_acquire)) {
+        using namespace simpler::percounter;
+        auto *control = percounter_control(runtime);
+        auto *calendar = scheduler_state_at<CalendarRangeHeader>(control, control->calendar_offset);
+        if (calendar->expansion_count != 0) {
+            auto *prepare = percounter_region<PercounterGraphPrepare>(control, control->graph_prepare_offset);
+            percounter_run_graph_prepare_jobs(runtime, control, calendar, tidx, false);
+            if (!wait_with_scheduler_timeout([&] {
+                    return __atomic_load_n(&prepare->localized, __ATOMIC_ACQUIRE) == control->graph_invocation_count ||
+                           percounter_graph_prepare_error(control, false) != 0;
+                })) {
+                percounter_graph_prepare_stop(control, static_cast<uint64_t>(SchedulerGraphResult::TIMEOUT));
+            }
+            if (percounter_graph_prepare_error(control, false) == 0)
+                percounter_run_graph_prepare_jobs(runtime, control, calendar, tidx, true);
+            // The immutable row spans and the argument dispatch bindings occupy
+            // disjoint storage. A thread that has finished binding can copy rows.
+            if (percounter_graph_prepare_error(control, false) == 0)
+                percounter_expand_calendar_rows(control, *calendar);
+            __atomic_fetch_add(&prepare->expansion_arrived, uint64_t{1}, __ATOMIC_ACQ_REL);
+            if (is_leader) {
+                if (!wait_with_scheduler_timeout([&] {
+                        return __atomic_load_n(&prepare->expansion_arrived, __ATOMIC_ACQUIRE) ==
+                               static_cast<uint64_t>(nthreads);
+                    })) {
+                    record_lifecycle_timeout(runtime, "Calendar expansion before START");
+                    percounter_graph_prepare_stop(control, static_cast<uint64_t>(SchedulerGraphResult::TIMEOUT));
+                }
+                if (__atomic_load_n(&prepare->bound_jobs, __ATOMIC_ACQUIRE) != calendar->graph_job_count ||
+                    __atomic_load_n(&prepare->prepared_cycles, __ATOMIC_ACQUIRE) == 0 ||
+                    __atomic_load_n(&prepare->expanded, __ATOMIC_ACQUIRE) != calendar->expansion_count)
+                    percounter_graph_prepare_stop(
+                        control, static_cast<uint64_t>(SchedulerGraphResult::INVALID_ARGUMENTS)
+                    );
+                if (const uint64_t error = percounter_graph_prepare_error(control); error != 0) {
+                    if (runtime->get_gm_sm_ptr() != nullptr)
+                        (void)latch_aicore_scheduler_runtime_error(
+                            task_image_error_code(runtime->get_gm_sm_ptr()), error
+                        );
+                    init_failed_.store(true, std::memory_order_release);
+                }
+            }
+        }
+    }
+
     if (!init_failed_.load(std::memory_order_acquire)) {
         publish_partition(runtime, tidx, nthreads);
     }

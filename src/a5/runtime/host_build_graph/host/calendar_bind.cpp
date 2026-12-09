@@ -69,6 +69,7 @@ bool bind_range_calendar(
             const auto record = by_shell.find(shell);
             if (record == by_shell.end()) return false;
             records[i] = record->second;
+            if (header.expansion_count != 0) records[i].ready_timing_offset = 0;
             ready_address.emplace(
                 shell, base + layout.graph_invocations_offset + i * sizeof(PercounterGraphInvocation) +
                            offsetof(PercounterGraphInvocation, calendar_ready)
@@ -164,16 +165,23 @@ bool bind_range_calendar(
     }
     for (const auto &patch : image.extras) {
         auto extra = image.load<CalendarExecutionExtra>(patch.offset);
-        if (patch.shell >= 0) {
+        if (patch.shell >= 0 && header.terminal_slot == UINT32_MAX) {
             const auto &task = image.completion.tasks[patch.global_task];
             const auto &shell_counter = image.completion.tasks[patch.shell];
             extra.shell_add_cmd = task.slot == shell_counter.slot && task.target == shell_counter.target ?
                                       0 :
                                       range_add_command(counters[patch.shell]);
-        } else {
+        } else if (patch.shell < 0) {
             extra.predicate_address = counters[patch.global_task].predicate_address;
         }
         image.store(patch.offset, extra);
+    }
+    for (const auto &progress : image.progress_dispatches) {
+        if (progress.phase >= phase_add.size() || phase_add[progress.phase] == 0) return false;
+        auto dispatch = image.load<CalendarDispatch>(progress.offset);
+        if (dispatch.done_add_cmd != 0) return false;
+        dispatch.done_add_cmd = phase_add[progress.phase];
+        image.store(progress.offset, dispatch);
     }
     for (const auto &tail : image.tails) {
         if (tail.phase >= phase_add.size()) return false;
