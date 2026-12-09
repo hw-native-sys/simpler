@@ -2,6 +2,10 @@
 
 For checked-in DSv41 operator and complete-layer tests, use the concrete [repository ST procedure](repository-st-validation.md). Its scoped external workspace replaces the old work-local generator redirects below; do not monkeypatch repository reference modules or import historical validation scripts. Keep the source tree immutable during tests.
 
+## Ordinary simulation is the default
+
+Collect existing native DFX/sync evidence for deployment, DMA, barriers and separate kernel/execution swimlanes. Do not automatically launch the memory collector or rebuild a longer-watchdog runtime. Full/remote per-access recording and its replay acceptance apply only after the user explicitly requests them. Ordinary validation may pass with memory replay recorded as not requested; preserve the same numerical, ownership, synchronization and complete-layer criteria.
+
 ## Environment and build
 
 Resolve the assigned native program and selected Simpler checkout, not an older migration or stale binary. Read `AGENTS.md`, `CLAUDE.md`, actual simulation configuration and `pto_isa.pin`. Record revisions, local changes, tool versions and input provenance. Use a project-local `--system-site-packages` venv with available local dependencies; never mutate global/user packages or assume network access.
@@ -38,7 +42,7 @@ Read the target's `src/wse/docs/groups-and-peer-dma.md`, `sram.md`, `wse/group.h
 
 Cross-reticle payloads use declared shared home GM and supported DMA to the issuing Core's own SRAM; same-device remote-Core SRAM sources are also supported. Peer-reticle SRAM DMA is unavailable. Check every strided row, domain/owner, extent, byte count, slot and submit/begin/complete sequence. Each PE has two event slots. `dma_wait` precedes consumption; `dma_release` frees a slot, not the data lifetime. All relevant reads must finish before producer overwrite or staging reuse. Device-local sync SRAM is not a system barrier.
 
-Set `CallConfig.output_prefix` and use the existing sync-trace capture control. Native `wse_barriers.*.jsonl` files independently record each dispatch, including startup, Block and explicit Group arrivals/releases and actual kernel intervals. Sync-only capture does not require instruction tracing or chip level2. Render actual rounds with:
+For ordinary native barrier evidence, set `CallConfig.output_prefix` and enable the existing runtime diagnostic controls before Worker initialization: `SIMPLER_WSE_CAPTURE_SYNC=1`, `SIMPLER_WSE_CAPTURE_MEMORY=0`, and a fresh UUID hex value for `SIMPLER_WSE_MEMORY_CAPTURE_ID`. This ID correlates native diagnostic records; without a collector it is not a full-memory capture receipt. These settings write runtime barrier/kernel sidecars without launching DynamoRIO. On this baseline, `output_prefix` and chip swimlanes alone do not enable barrier sidecars. Reserve the CLI `--enable-sync-trace` collector path for explicitly requested instrumentation. Native `wse_barriers.*.jsonl` files independently record each dispatch, including startup, Block and explicit Group arrivals/releases and actual kernel intervals. Sync-only capture does not require instruction tracing or chip level2. Render actual rounds with:
 
 ```bash
 python -m simpler_setup.tools.wse.group_trace RUN_DIRECTORY groups.perfetto.json
@@ -46,7 +50,7 @@ python -m simpler_setup.tools.wse.group_trace RUN_DIRECTORY groups.perfetto.json
 
 Check complete ordered members, all arrivals before release, and each in-kernel barrier inside the matching dispatch/PE kernel interval; startup waits must remain separately identified. Check Device, Group binding/generation, round and the last arriving PE. Missing releases, missing footers and foreign-run kernels must be incomplete/mismatched, never silently joined. The native converter supplies measured waits/flows and checks completeness. Never render aborts as successful releases. Verify DMA occurs after readiness and completes before acknowledgement. The current 15-second missing/divergent-member bound is not a hardware-performance expectation: inspect originating errors and actual skew under instrumentation; do not weaken membership or relocate barriers to hide timeouts.
 
-Collect a representative full-dimension real memory capture separately from other numerical/reuse runs if necessary; distinguish run/capture IDs. Follow [report requirements](deliverables.md) for Host/DMA page selection, SDK compatibility and replay. If instruction capture omits DMA-thread accesses, retain actual DMA completion observations separately rather than fabricating loads. Functional Host elapsed time does not establish hardware cycles or bandwidth.
+Only when per-access replay is explicitly requested, collect a representative full-dimension real memory capture separately from other numerical/reuse runs if necessary; distinguish run/capture IDs. Follow [report requirements](deliverables.md) for Host/DMA page selection, SDK compatibility and replay. If instruction capture omits DMA-thread accesses, retain actual DMA completion observations separately rather than fabricating loads. Functional Host elapsed time does not establish hardware cycles or bandwidth.
 
 ## A complete layer and instrumentation watchdogs
 
@@ -54,7 +58,7 @@ A full-layer check uses one actual Worker/session and genuinely connects upstrea
 
 Exercise a reusable bridge with different generations without clearing destination/GM, odd byte lengths and empty PE slices. A source/destination/mail unsigned-wrap repro must be rejected before any pointer access; avoid reproducing a wrap bug by actually accessing an invalid pointer. For a foreign-Core negative, swap descriptors if a duplicate alias would be rejected by Host preflight first. Preserve the originating device guard error.
 
-Heavy full-access instrumentation can exceed the simulator's 15s group or Block watchdog while computation is still progressing. Preserve the failed run and distinguish instrumentation skew from missing/divergent members. Do not relocate barriers, filter required accesses or report ordinary numerical runs as captured acceptance. First express unnecessary scalar staging as faithful native PTO transport where appropriate, then repeat the affected numerical/reuse/protocol checks.
+The following instrumentation/watchdog guidance applies only to explicitly requested full-memory collection; ordinary validation skips it. Heavy full-access instrumentation can exceed the simulator's 15s group or Block watchdog while computation is still progressing. Preserve the failed run and distinguish instrumentation skew from missing/divergent members. Do not relocate barriers, filter required accesses or report ordinary numerical runs as captured acceptance. First express unnecessary scalar staging as faithful native PTO transport where appropriate, then repeat the affected numerical/reuse/protocol checks.
 
 If the authorized work scope permits a capture-only longer watchdog, use a separate source/build copy with a concrete minimal diff and bounded timeout; keep shared runtimes unchanged. Check ordinary execution on the original runtime, positive/error controls on the private variant, and the actual loaded Host/PE binary paths and hashes. Disclose which variant produced the final capture and retain earlier failures. Changing a waiting budget provides no hardware performance evidence and does not relax group membership, numerical tolerances or report completeness.
 

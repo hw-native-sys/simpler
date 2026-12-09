@@ -1,5 +1,11 @@
 # Report-only delivery requirements
 
+## Select observations before running
+
+Ordinary native simulation is the default for validation and swimlanes. Use actual runtime scheduling, kernel, DMA and Block/Group synchronization records; no DynamoRIO or full/remote application-access collection is required. Ordinary traces must retain their real run identity and unmodified clock. Full memory collection is opt-in only when the user explicitly requests per-access replay; do not start it merely to populate an HTML entry or package.
+
+In ordinary mode keep `memory_replay.html` as a concise **not collected** status entry, optionally linking observed DMA transfers/byte counts and execution traces. Distinguish runtime DMA observations from PE load/store replay. No synthetic access stream, empty fake player or claim of full replay acceptance is permitted. Record memory capture/replay as **not requested**, separately from ordinary numerical/protocol and swimlane PASS. This status page is an intentional scope choice, not a failed required replay.
+
 ## Separate work from delivery
 
 The input is an existing native operator and its source contract plus an independent golden. For kernel-lib migrations, retain the original operator/deployment as the reference authority. This skill validates the submitted implementation; it does not perform source migration. Compile, generate fixtures, probe APIs, collect raw captures and retain diagnostics in the assigned work directory outside `workspace/output/`. Sources remain in their worktree.
@@ -8,15 +14,15 @@ Record one batch start time and create `workspace/output/YYYYMMDD_HHMMSS_ffffff/
 
 ```text
 workspace/output/<run-start-timestamp>/
-├── README.md                         # 本轮索引，链接两个算子
+├── README.md                         # Batch index linking both operators
 ├── wo_projection/
-│   ├── README.md                     # 此算子的环境与使用说明
+│   ├── README.md                     # Environment and usage for this operator
 │   ├── deployment.html
 │   ├── memory_replay.html
 │   ├── kernel.perfetto.json
 │   ├── execution.perfetto.json
 │   ├── run.html
-│   └── assets/                       # 仅 WO 的依赖
+│   └── assets/                       # WO dependencies only
 └── window_qkv/
     ├── README.md
     ├── deployment.html
@@ -24,7 +30,7 @@ workspace/output/<run-start-timestamp>/
     ├── kernel.perfetto.json
     ├── execution.perfetto.json
     ├── run.html
-    └── assets/                       # 仅 window_qkv 的依赖
+    └── assets/                       # window_qkv dependencies only
 ```
 
 Do not give each operator a different timestamp for the same batch, combine multiple operators in the same four entries, merge their root traces, or share replay assets across operator directories. Within one operator, cases/generations can have their own replay selections. All runtime/report links resolve **inside that operator directory**; opening it does not require sibling operators or the development checkout. Record distinct real capture/run identities; moving old reports is not a requested simulation rerun.
@@ -41,7 +47,9 @@ Derive `deployment.html` from actual orchestration, callable registration, alloc
 
 The deployment entry must include the [interactive physical-Core overview](deployment-visualization.md): four reticles with 30 visible Cores each for this target, explicit idle Cores, task/stage colors and per-Core tensor/PE details. Read that reference when building the report. A prose description or placement table alone does not meet this requirement. Validate its derived placement against actual observations and test its controls after packaging.
 
-## Simpler native memory replay
+## Opt-in Simpler native memory replay
+
+This section applies only after an explicit request for application-access replay. Skip its collector, instrumented rerun and player checks for ordinary validation.
 
 Use the selected Simpler checkout's actual collector and native renderer. Read its `src/wse/docs/sram.md` and current CLI help. Current capture is `simpler_setup.tools.wse.memory_capture --mode all`; render with `simpler_setup.tools.wse.memory_report`. Rebuild kernels under the capture launcher so instruction probes exist. Never substitute static placement, reduced operator sizes, declared-only footprints or fabricated accesses for executed observations.
 
@@ -89,11 +97,11 @@ Before publishing or replacing an export:
 
 1. Check that the timestamp root has only its index README and operator-named directories; check the seven-entry allowlist (README, three HTML reports, kernel/execution JSON, assets) separately for each operator. Reject forbidden files, mixed-operator content and unreferenced assets.
 2. Open/parse every HTML, resolve href/src/iframe/selector/CSS/JS references within the package, and reject missing or external working dependencies.
-3. Parse each native payload; check complete coverage, diagnostics, access/Host counts and source/input/capture identity. Exercise real native JavaScript controls after repacking; distinguish DOM tests from graphical browser checks.
+3. If memory replay was requested, parse every native payload, check complete coverage/diagnostics/source identity and exercise actual player controls. Otherwise verify the memory entry explicitly states not collected and makes no per-access replay claim. Distinguish DOM checks from graphical browser checks.
 4. Validate trace parsing, counts, stable globally unique lanes, metadata, flows and absolute timing. Require every event/flow endpoint's pid/tid to match its named physical process/thread and group waits to match the enclosing kernel’s physical lane and interval across the two views. Check every rewritten replay-to-trace index against its target event. Confirm payload values were preserved.
 5. Write the concise acceptance result into `run.html` and Chinese README. Then delete obsolete exported sources/builds/fixtures/probes/debug logs and staging directories; repeat the package-only checks after the original tree is gone.
 
-A missing playable dependency, failed/unsupported capture or broken report remains incomplete. Fix the export without weakening the numerical or deployment contract.
+For explicitly requested replay, a missing playable dependency or failed/unsupported capture remains incomplete. A broken report in either mode remains incomplete. Fix the export without weakening the numerical or deployment contract.
 
 ## Downloadable archive
 
@@ -109,4 +117,4 @@ Add Chinese guide, ZIP download and SHA-256 links to `workspace/output/README.md
 
 The final `l25_c1_reuse` swimlane must come from one actual complete native layer execution, with a single layer run/capture identity and measured monotonic origin across all stages. Connect actual upstream device outputs to downstream native inputs, including cache/window updates, FA, WO, routing and FFN; Host orchestration may coordinate tasks but cannot substitute intermediate numerical computation. Component runs remain component evidence and cannot be stitched into a claimed layer execution.
 
-Deliver both full-layer `kernel.perfetto.json` and `execution.perfetto.json` in the layer child of the separately assigned chain timestamp batch. Kernel shows actual entry intervals; execution shows real scheduling, DMA and synchronization with cross-stage correlations. Keep the same physical reticle/Core/PE lane identities across component stages. Keep co-located fused entries intact. For an unavoidable inter-Device collective, disclose its native publication/consumption decomposition and map every measured phase to the logical source entry; never invent internal substep durations. Trace namespaces must distinguish native invocation/lease generations when IDs are reused. Audit stage coverage against the actual orchestration, register semantic entry names and preserve true gaps/overlaps without shifting independently captured runs to hide missing links. A whole-layer golden/protocol check and actual trace/replay completeness are required before claiming chain acceptance.
+Deliver both full-layer `kernel.perfetto.json` and `execution.perfetto.json` in the layer child of the separately assigned chain timestamp batch. Kernel shows actual entry intervals; execution shows real scheduling, DMA and synchronization with cross-stage correlations. Keep the same physical reticle/Core/PE lane identities across component stages. Keep co-located fused entries intact. For an unavoidable inter-Device collective, disclose its native publication/consumption decomposition and map every measured phase to the logical source entry; never invent internal substep durations. Trace namespaces must distinguish native invocation/lease generations when IDs are reused. Audit stage coverage against the actual orchestration, register semantic entry names and preserve true gaps/overlaps without shifting independently captured runs to hide missing links. A whole-layer golden/protocol check and complete ordinary native traces are required for chain acceptance. Replay completeness is additionally required only when per-access memory replay was explicitly requested.

@@ -154,9 +154,15 @@ probe, raw records, logs, captures or reports may appear in the source tree.
 Check `git status` and that shared runtime/default configuration files remain
 unchanged. Keep work records and reproducible commands externally.
 
-For a repository regression, report numerical/protocol scope accurately.
-When simulation reports are requested, continue with the capture, deployment,
-replay, split kernel/execution Perfetto and archive procedures in the parent
-skill. Use this current run's observations; ordinary swimlane records alone
-are not a complete application-memory capture. Keep standalone and composed
-layer report batches separate, and export no source/build/fixture/raw logs.
+For repository regression, report numerical/protocol scope accurately. For
+simulation reports, use the current ordinary run's native DFX/sync records for
+deployment, separate kernel/execution swimlanes, results and archive delivery.
+Ordinary swimlane records are not a full application-memory recording.
+
+Enable DynamoRIO and native per-access replay only on an explicit request.
+Validation, whole-layer swimlanes and the four report entries do not enable it.
+In ordinary mode the memory HTML entry states not collected; numerical/protocol
+and split-swimlane acceptance remain independent. Keep standalone and composed
+layer batches separate, and export no source/build/fixture/raw logs.
+
+For native barrier-sidecar validation without DynamoRIO, export the existing runtime diagnostic settings `SIMPLER_WSE_CAPTURE_SYNC=1` and `SIMPLER_WSE_CAPTURE_MEMORY=0`, plus a fresh UUID hex `SIMPLER_WSE_MEMORY_CAPTURE_ID`, before the ordinary pytest invocation. Record this as a native diagnostic ID, not application-memory capture. Verify the actual `wse_barriers.*.jsonl` headers/footers and the native `group_trace` diagnostics; `output_prefix` alone is insufficient on the current groupsync baseline.

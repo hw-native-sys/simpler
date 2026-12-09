@@ -4,6 +4,10 @@ Read this when exporting or merging simulator swimlanes. Run these checks on the
 
 Group IDs are local to a physical Device. Join evidence by Device, local Group ID, dispatch/run identity, binding generation and round; the same numeric ID on two Devices never denotes one barrier. Read current native `wse_barriers.*.jsonl` dispatch records, including their headers, footers and real kernel boundaries. Startup waits remain distinct from Block/Group waits inside a kernel. For unavoidable inter-Device communication phases, retain real Host completion boundaries and map each measured publication/consumption invocation to its logical source entry. Do not present a Device-local release as cross-Device readiness.
 
+## Ordinary traces need no full-memory capture
+
+Build the kernel/execution views from complete native scheduling, DMA and sync records of the ordinary run. DynamoRIO and application-access replay are optional and require an explicit request. Report native trace completeness independently from per-access capture/replay; for ordinary runs the latter is not requested. Use the real native run/dispatch identity when there is no memory capture ID, and never relabel ordinary events as instrumented evidence.
+
 ## Map every event and its metadata consistently
 
 - Remap `pid` on **all** events that carry it, including process/thread metadata, kernels, DMA, scheduler events, group waits and both flow endpoints. Remapping must not be conditional on a flow `id`: kernels and metadata commonly have no such field.
