@@ -104,11 +104,13 @@ def apply_fixture(specs, ep, batch):
         raise ValueError("The native fixture must start every request at 131072")
     if not torch.all(named["attention_num_tokens"].create_tensor() == target_rows):
         raise ValueError(f"Expected {target_rows} target verification rows per card")
-    metadata[..., state.STATE_DRAFT_COUNT] = ROWS_PER_REQUEST - 1
+    if torch.any(metadata[..., state.STATE_DRAFT_COUNT] != 0):
+        raise ValueError("The native DSpark fixture must begin with an empty draft pool")
     return {
         "batch_per_card": batch,
         "start_position": START_POSITION,
         "target_rows_per_card": target_rows,
+        "initial_draft_count": 0,
         "lm_head_tp": 1,
         "logical_experts_per_card": {"target": 6, "drafter": 2},
         "expert_mapping": "no-redundancy approximation",
@@ -120,6 +122,15 @@ def apply_fixture(specs, ep, batch):
 def run_entry(lib, daily, case, devices, name, extra=()):
     sys.argv = [*daily.model_argv({"platform": "a5"}, case, devices), *extra]
     return runpy.run_path(str(lib / ENTRY), run_name=name)
+
+
+def validate_replay_topology(entry, meta):
+    fixture = meta["fixture"]
+    batch = fixture["batch_per_card"]
+    expected = (batch, fixture["target_rows_per_card"] // batch, meta["case"]["device_count"])
+    actual = (entry["DECODE_BATCH"], entry["ROWS"], entry["EP_SIZE"])
+    if actual != expected:
+        raise ValueError(f"DSpark (batch, width, EP) mismatch: prepared {expected}, Lib imports {actual}")
 
 
 def compile_cached(build, runner):
@@ -317,7 +328,10 @@ def replay(args, daily, meta):
     restore = restore_inouts_between_trace_passes if trace_level else restore_inouts_between_dispatches
     record = {"passed": False, "devices": selected, "verification": "native entry validation pending"}
     try:
+        if meta.get("fixture", {}).get("initial_draft_count") != 0:
+            raise ValueError("DSpark replay needs an empty-draft fixture; rerun prepare on CPU")
         entry = run_entry(args.lib, daily, case, selected, "dspark_replay_entry")
+        validate_replay_topology(entry, meta)
         if entry["ENGRAM_STORAGE"] != "device":
             raise ValueError("DSpark replay requires the prepared device Engram fixture")
         reference = args.output / "draft-head-reference.pt"
@@ -370,6 +384,8 @@ def replay(args, daily, meta):
         active_requests = ((submitted_rows + entry["ROWS"] - 1) // entry["ROWS"]).tolist()
         entry["_validate_compact_metadata"](result.tensors, active_requests)
         for rank, count in enumerate(active_requests):
+            if not torch.all(result.tensors["active_widths"][rank, :count] == entry["ROWS"]):
+                raise ValueError(f"Rank {rank} did not verify {entry['ROWS']} rows per active request")
             draft_hidden = result.tensors["draft_head_hidden"][rank, :count]
             torch.testing.assert_close(draft_hidden, expected_draft.expand_as(draft_hidden), rtol=0, atol=2**-8)
         entry["_validate_published_metadata"](result.tensors, active_requests)
@@ -532,6 +548,8 @@ def summarize(args, daily, meta):
     effective_ranks = rank_medians(bench["samples"], case, sampling)
     aicore = bench.get("aicore_wall_samples", [])
     aicore_ranks = rank_medians(aicore, case, sampling, paired_to=bench["samples"])
+    if metric == "AICore wall" and aicore_ranks is None:
+        raise ValueError("DSpark AICore wall samples lack complete rank and dispatch pairing")
     aicore_rank = min(aicore_ranks, key=lambda rank: aicore_ranks[rank]) if aicore_ranks else None
     wall = payload.get("device_wall_samples", [])
     wall_ranks = rank_medians(wall, case, sampling, paired_to=bench["samples"])

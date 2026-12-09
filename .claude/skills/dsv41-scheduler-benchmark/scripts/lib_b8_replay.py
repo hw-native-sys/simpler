@@ -89,14 +89,19 @@ def prepare(perf, manifest, case, bundle):
         raise ValueError("model produced no prepared case")
 
 
+def read_prepared_case(perf, case, bundle):
+    prepared = perf.read_json(bundle / "prepared.json")
+    if prepared["case"] != case:
+        raise ValueError("the prepared case differs from the selected manifest entry")
+    return prepared
+
+
 def replay(perf, manifest, case, bundle):
     import cloudpickle
     import golden
     from pypto.ir import DistributedConfig
 
-    prepared = perf.read_json(bundle / "prepared.json")
-    if prepared["case"] != case:
-        raise ValueError("the prepared case differs from the selected manifest entry")
+    prepared = read_prepared_case(perf, case, bundle)
     devices = [int(device) for device in os.environ["TASK_DEVICE"].split(",")]
     if len(devices) != case["device_count"] or len(set(devices)) != len(devices):
         raise ValueError("the allocation must contain the manifest's number of distinct devices")
@@ -162,6 +167,7 @@ def main():
     case = cases[args.case]
 
     if args.command == "report":
+        read_prepared_case(perf, case, bundle)
         payload = perf.read_json(bundle / "raw-result.json")
         metric, median = perf.median_timing(payload, case, manifest["sampling"], "a5")
         print(f"{args.case}: {metric}, lowest fixed-rank median {median:.2f} us")

@@ -91,7 +91,8 @@ for key in PYTHONPATH PTOAS_ROOT PTO_ISA_ROOT PYPTO_SRC PTO_ISA_COMMIT; do
   if [[ -v $key ]]; then env_args+=(--env "$key"); fi
 done
 printf -v replay '%q ' "$PYTHON" "$SCRIPT" run --lib "$LIB" --output "$OUT"
-task-submit --device auto --device-num 8 --max-time 180   "${env_args[@]}" --run "$replay"
+task-submit --device auto --device-num 8 --max-time 180 "${env_args[@]}" \
+  --run 'test -n "$TASK_DEVICE" && '"$replay"
 "$PYTHON" "$SCRIPT" summarize --lib "$LIB" --output "$OUT"
 ```
 
@@ -103,7 +104,8 @@ Keep failed samples labeled diagnostic. This synthetic fixture has the
 entry's own checks and supplies no independent trained-model golden.
 
 Replay restores frozen InOut state before every benchmark dispatch and
-both profiling passes. Record the initial prefix and actual target rows
+both profiling passes. The fixture starts with an empty draft pool so the
+native Markov path publishes proposals into it. Record the initial prefix and actual target rows
 for every rank. Use the selected Lib manifest sampling for daily parity
 and record shorter sampling explicitly.
 
@@ -120,7 +122,8 @@ CPU after the cards are released.
 
 ```bash
 printf -v trace '%q ' "$PYTHON" "$SCRIPT" trace --lib "$LIB" --output "$OUT" --trace-level 1
-task-submit --device auto --device-num 8 --max-time 180   "${env_args[@]}" --run "$trace"
+task-submit --device auto --device-num 8 --max-time 180 "${env_args[@]}" \
+  --run 'test -n "$TASK_DEVICE" && '"$trace"
 "$PYTHON" "$SCRIPT" export-trace --output "$OUT" --trace-level 1
 ```
 

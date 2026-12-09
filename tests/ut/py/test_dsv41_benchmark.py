@@ -16,7 +16,7 @@ import unittest
 from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 ROOT = Path(__file__).resolve().parents[3]
 SCRIPT = ROOT / ".claude/skills/dsv41-scheduler-benchmark/scripts/dspark_benchmark.py"
@@ -104,7 +104,9 @@ class DSparkBenchmarkTests(unittest.TestCase):
                 "engram_projection_codegen": nullcontext,
                 "l3_decode_fwd_dspark": object(),
                 "TARGET_ROWS": 32,
+                "DECODE_BATCH": 8,
                 "ROWS": 4,
+                "EP_SIZE": 8,
                 "D": 5120,
                 "_validate_compact_metadata": validate_compact,
             }
@@ -113,7 +115,12 @@ class DSparkBenchmarkTests(unittest.TestCase):
             output = Path(directory)
             (output / "inputs.pkl").touch()
             args = SimpleNamespace(output=output, lib=output, stage="run")
-            meta = {"case": bench.make_case(8), "sampling": {"warmup": 3, "rounds": 4}, "runtime_dir": str(output)}
+            meta = {
+                "case": bench.make_case(8),
+                "fixture": {"initial_draft_count": 0, "batch_per_card": 8, "target_rows_per_card": 32},
+                "sampling": {"warmup": 3, "rounds": 4},
+                "runtime_dir": str(output),
+            }
             modules = {
                 "golden": golden,
                 "cloudpickle": SimpleNamespace(load=lambda stream: ([], {})),
@@ -147,6 +154,13 @@ class DSparkBenchmarkTests(unittest.TestCase):
                     self.assertFalse(payload["passed"])
                     self.assertNotIn("benchmark", payload)
                     run_arguments.clear()
+                    with self.assertRaisesRegex(ValueError, "needs an empty-draft fixture"):
+                        bench.replay(args, daily, {**meta, "fixture": {"initial_draft_count": 3}})
+                    self.assertFalse(run_arguments)
+                    fixture = {**meta["fixture"], "batch_per_card": 64, "target_rows_per_card": 256}
+                    with self.assertRaisesRegex(ValueError, r"prepared \(64, 4, 8\), Lib imports \(8, 4, 8\)"):
+                        bench.replay(args, daily, {**meta, "fixture": fixture})
+                    self.assertFalse(run_arguments)
                     reference.shape = (1,)
                     with self.assertRaisesRegex(ValueError, "rerun DSpark prepare on CPU"):
                         bench.replay(args, daily, meta)
@@ -166,6 +180,43 @@ class DSparkBenchmarkTests(unittest.TestCase):
             [rows[0], {"0": [3.0, 5.0], "1": [3.0]}],
         ):
             self.assertIsNone(bench.rank_medians(invalid, case, sampling, paired_to=rows))
+
+    def test_summary_rejects_unpaired_primary_aicore_samples(self):
+        payload = {
+            "passed": True,
+            "inout_resets": 2,
+            "benchmark": {"samples": [{"0": [0.0, 0.0]}], "aicore_wall_samples": [{"0": [1.0]}]},
+        }
+        meta = {"case": {"device_count": 1}, "sampling": {"rounds": 1, "warmup": 1}}
+        daily = SimpleNamespace(
+            read_json=lambda path: payload, median_timing=lambda *a: ("AICore wall", 1.0), write_json=Mock()
+        )
+        with self.assertRaisesRegex(ValueError, "lack complete rank and dispatch pairing"):
+            bench.summarize(SimpleNamespace(output=ROOT), daily, meta)
+        daily.write_json.assert_not_called()
+
+    def test_daily_report_rejects_a_bundle_from_another_case(self):
+        replay_spec = importlib.util.spec_from_file_location("lib_b8_replay", SCRIPT.with_name("lib_b8_replay.py"))
+        assert replay_spec is not None and replay_spec.loader is not None
+        replay = importlib.util.module_from_spec(replay_spec)
+        replay_spec.loader.exec_module(replay)
+        swa = {"case_id": "dsv4.1-flash-decode-swa-b8-s4-128k"}
+        c1a = {"case_id": "dsv4.1-flash-decode-c1a-full-b8-s4-128k"}
+        perf = SimpleNamespace(
+            load_manifest=lambda platform: {"cases": [swa, c1a]},
+            read_json=Mock(return_value={"case": swa}),
+            median_timing=Mock(),
+        )
+        argv = ["lib_b8_replay.py", "report", "--lib", str(ROOT), "--case", c1a["case_id"], "--bundle", str(ROOT)]
+        with (
+            patch.dict("sys.modules", {"ci_perf": perf}),
+            patch("sys.path", []),
+            patch("sys.argv", argv),
+            self.assertRaisesRegex(ValueError, "prepared case differs"),
+        ):
+            replay.main()
+        perf.read_json.assert_called_once_with(ROOT / "prepared.json")
+        perf.median_timing.assert_not_called()
 
 
 if __name__ == "__main__":
