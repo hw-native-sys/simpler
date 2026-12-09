@@ -1,15 +1,15 @@
 ---
 name: dsv41-scheduler-benchmark
-description: Benchmark DeepSeek V4.1 Flash decode on Ascend A5 and export HBG calendar swimlanes to Perfetto. Use for pypto-lib main, daily CI or dev cases, DSpark 8K EP2/EP8, runtime A/B and stacked-PR comparisons.
+description: Benchmark DeepSeek V4.1 Flash decode on Ascend A5 and export HBG calendar swimlanes to Perfetto. Use for pypto-lib main, daily CI or dev cases, DSpark B8 S4 128K EP8 TP1, runtime A/B and stacked-PR comparisons.
 ---
 
 # DeepSeek V4.1 scheduler benchmarks on A5
 
 ## Choose the workload
 
-- Use [pypto-lib decode](references/pypto-lib.md) for Lib main, a dev branch, daily CI cases, or a no-graph A/B with live model kernels. Read the case manifest in the chosen Lib checkout.
-- Use [DSpark full decode at 8K](references/dspark-8k.md) for EP2/TP2 or EP8/TP8 target-plus-drafter benchmarks and separate capture and Perfetto export commands.
-- Use both when checking whether a runtime change generalizes. Report each suite with its own case inputs, timed region, and rank aggregation.
+- For A5 Lib decode operator performance, default to the [B8 daily cases](references/pypto-lib.md) from the selected Lib checkout: B8 S4 at 128K for attention and the matching 32-token-per-card MegaMoE EP2 case. Use another shape when requested.
+- Use [DSpark B8 S4 full decode at 128K](references/dspark-128k.md) for EP8/DP8/LM-head TP1 target-plus-drafter benchmarks and separate capture and Perfetto export commands.
+- Include the separate DSpark fixture when full-network results are requested. Report its active requests and target rows per card alongside its topology, timed region, and rank aggregation.
 - For [operator HBG calendar swimlanes](references/calendar-swimlane.md), capture the matching dependency graph and check that the timing records cover the executable tasks.
 
 ## Run a matched comparison
@@ -19,12 +19,31 @@ description: Benchmark DeepSeek V4.1 Flash decode on Ascend A5 and export HBG ca
 3. Start with profiling disabled for performance samples. Validate golden or replay checks on every arm. Run baseline and candidate on the same physical devices under matching settings, alternating arm order where practical. For calendar scheduler traces, use L2 for scheduling transitions and L3 or L4 for finer diagnosis in a separate capture. Export after releasing devices. For a PR staircase, build each step from the same pinned base and report each absolute time and its change from the preceding step.
 4. Save the report with the run configuration and references to raw results. Keep traces, captures, bundles, and binaries on the experiment host. Label missing or failed cases explicitly.
 
-When a request covers both Lib operators and DSpark, present one row per case in a combined report. Include the topology, effective median, device-wall median when collected, and run status. Link the underlying samples for each group.
+When a request covers both Lib operators and DSpark, present one row per case in a combined report. Include the topology, timing metric, rank aggregation, median, device-wall median when collected, and run status. Link the underlying samples. Compute A/B deltas only across matching timing metrics and aggregation.
 
-Keep `effective_us` and `device_wall_us` as distinct metrics. For the calendar lower limit and 1 µs gap, replay all legal calendars generated in each Host scheduling iteration against the same row samples for that iteration. Allow core placement and per-core order to vary. Take the minimum independently for zero gap and 1 µs gap and report the winning candidates and iterations. The 1 µs replay charges a group with a predecessor once, after its inputs and cores are available.
+For the full-network reproduction, use L1 task timing and a complete dependency
+DAG to compute the finite-resource Ideal for the same selected rank and
+dispatch. Include Graph children and their internal and boundary edges, and
+model 32 AIC plus 64 AIV. Report the replay method, lower bounds, validation
+status and actual span. The [full decode reference](references/dspark-128k.md)
+also defines unprofiled fixed-rank and per-round-fastest reductions.
 
-Collect `IDEAL_TRIAL` and `IDEAL_BEST` from a separate cold-PGO diagnostic run with the Simpler Host logger at DEBUG. The records identify the process, calendar key, iteration, candidate and score in device-counter cycles. Associate each process with its device and rank. Include communication and asynchronous completion dependencies where observable. A whole-graph estimate needs the cross-rank edges and joint replay of the rank calendars. Label locally replayed values with their rank and leave whole-graph estimates unavailable when the required edges are missing.
+Keep `effective_us`, Device wall and AICore wall labeled separately.
+The optional calendar-candidate estimate uses `IDEAL_TRIAL` and
+`IDEAL_BEST` from a cold-PGO diagnostic run with the Simpler Host logger at
+DEBUG. Replay every legal candidate from the same training iteration and
+sample costs, taking the zero-gap and 1-us-gap minima independently.
+The 1-us model charges a launch group with a predecessor after its inputs
+and cores are available. Record each winning candidate, iteration, process,
+rank and device-counter frequency. Verify the reported candidate counts.
 
-PyPTO's timed benchmark sets the Host logger to TIMING when it creates the workers. Configure the diagnostic harness to retain DEBUG for that replay and check that each `IDEAL_BEST` has the reported number of `IDEAL_TRIAL` records.
+PyPTO's timed benchmark normally sets the Host logger to TIMING. Retain
+DEBUG in the separate diagnostic replay to collect these records.
+A percentage between an L0 median and a separate estimate is a cross-sample
+comparison. Label local-rank estimates with their rank. A joint estimate
+also requires cross-rank communication and asynchronous completion edges.
 
-Report the rank selected for performance separately from the source of the Perfetto trace. To provide the fastest observed trace, select the shortest physical Worker View across the available captures at the requested profiling level. Report its rank, dispatch, duration and absolute path on the experiment host.
+Report the rank selected for performance separately from the source of
+the Perfetto trace. Select the shortest physical Worker View across valid
+captures of the requested shape and profiling level, and report its rank,
+dispatch, span and absolute path on the experiment host.

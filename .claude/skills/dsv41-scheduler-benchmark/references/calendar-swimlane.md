@@ -45,7 +45,7 @@ For a distributed workload, select the shortest Worker View across valid
 recordings of the same fixture and level. Use the first block start and last
 block end from each capture and its own device clock. The L0 performance
 reducer identifies the best fixed-rank median independently. Keep both rank
-identities in the report. The [DSpark exporter](dspark-8k.md#capture-and-export-perfetto)
+identities in the report. The [DSpark exporter](dspark-128k.md#timing-trace-and-ideal)
 can scan existing distributed L2 recordings with `--trace-root`.
 
 Before quoting CPM, verify every executable task joins to the dependency graph

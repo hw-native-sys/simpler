@@ -50,9 +50,9 @@ OUTPUTS = (
     "draft_ids",
     "committed",
 )
-ACTIVE_REQUESTS = (1, 6, 11, 12)
+ACTIVE_REQUESTS = (1, 3, 7, 8)
 TARGET_ROWS_PER_REQUEST = dspark.TARGET_ROWS // dspark.BATCH
-MARKOV_ROWS_PER_REQUEST = 5
+MARKOV_ROWS_PER_REQUEST = dspark.ROWS_PER_REQUEST - 1
 WALL_METRICS = ("p50_aicore_wall_us", "p95_aicore_wall_us")
 REGRESSION_LIMITS: dict[str, float] = dict(zip(WALL_METRICS, (5.0, 10.0)))
 
@@ -142,7 +142,7 @@ def kernel_hashes(runtime_dir):
 def prepare(args, daily):
     frozen = read_json(args.fixture / "prepared.json")
     if frozen["case"] != dspark.make_case(2) or set(frozen["artifact_runtimes"].values()) != {"host_build_graph"}:
-        raise ValueError("expected the frozen DSpark 8K EP2 HBG calendar fixture")
+        raise ValueError("expected the frozen DSpark B8 S4 128K EP2 HBG calendar fixture")
     if args.lib_commit != frozen["lib_commit"]:
         raise ValueError("use the Lib revision that produced the frozen fixture")
     original_build = Path(frozen["runtime_dir"])
@@ -279,7 +279,7 @@ def run(args, daily, meta):
         if rounds:
             record_outputs(tensors)
         elif not torch.equal(tensors["slot_ids"], slots.expand(len(devices), -1)):
-            raise ValueError("expected the B12 fixture with all slots active")
+            raise ValueError("expected the B8 fixture with all slots active")
         for name, value in frozen.items():
             tensors[name].view(torch.uint8).copy_(value)
         for name in OUTPUTS:
@@ -542,7 +542,7 @@ def compare(args):
         reference = torch.load(args.reference_outputs, map_location="cpu", weights_only=True)
         for name in OUTPUTS:
             if not torch.equal(exact_outputs[dspark.BATCH][name], reference[name]):
-                raise ValueError(f"Full-B12 DSpark output differs from the unwrapped reference for {name}")
+                raise ValueError(f"Full-B8 DSpark output differs from the unwrapped reference for {name}")
 
     def deltas(exact_stats, bucket_stats):
         return {name: 100 * (bucket_stats[name] / exact_stats[name] - 1) for name in WALL_METRICS}
