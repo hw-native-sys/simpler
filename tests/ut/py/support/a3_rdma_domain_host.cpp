@@ -31,11 +31,6 @@ extern "C" drvError_t halMemcpy(void *out, size_t capacity, void *in, size_t byt
     return DRV_ERROR_NONE;
 }
 
-extern "C" aclError aclrtGetPhyDevIdByLogicDevId(int32_t, int32_t *physical) {
-    *physical = static_cast<int32_t>(getpid());
-    return ACL_SUCCESS;
-}
-
 namespace {
 
 struct TestDomain {

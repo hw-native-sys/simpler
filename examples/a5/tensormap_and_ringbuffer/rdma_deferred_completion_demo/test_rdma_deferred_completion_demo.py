@@ -35,9 +35,6 @@ from simpler_setup.torch_interop import make_tensor_arg
 
 pytestmark = [
     pytest.mark.coverage_runtime("tensormap_and_ringbuffer"),
-    pytest.mark.coverage_skip(
-        reason="rdma_deferred_completion_demo requires SIMPLER_ENABLE_PTO_RDMA_WORKSPACE=ON", platforms=["a5"]
-    ),
 ]
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -45,10 +42,6 @@ DTYPE_NBYTES = 4
 STATUS_WORDS = 8
 RDMA_DATA_OFFSET_NBYTES = 64 * 4
 CASES = (64, 16384)
-
-
-def rdma_workspace_enabled() -> bool:
-    return os.environ.get("SIMPLER_ENABLE_PTO_RDMA_WORKSPACE", "").strip().upper() in {"1", "ON", "TRUE", "YES", "Y"}
 
 
 def parse_device_range(spec: str) -> list[int]:
@@ -298,8 +291,6 @@ def run(platform: str = "a5", device_ids: list[int] | None = None, *, build: boo
 @pytest.mark.platforms(["a5"])
 @pytest.mark.device_count(2)
 def test_rdma_deferred_completion_demo(st_platform, st_device_ids) -> None:
-    if not rdma_workspace_enabled():
-        pytest.skip("rdma_deferred_completion_demo requires SIMPLER_ENABLE_PTO_RDMA_WORKSPACE=ON")
     assert run(st_platform, [int(st_device_ids[0]), int(st_device_ids[1])]) == 0
 
 

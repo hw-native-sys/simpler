@@ -72,12 +72,10 @@
 #include "pto/comm/async/sdma/sdma_workspace_manager.hpp"
 #include "pto/comm/async/urma/urma_workspace_manager.hpp"
 #include "pto/comm/async/urma/urma_types.hpp"
-#ifdef SIMPLER_ENABLE_PTO_RDMA_WORKSPACE
 #ifndef __gm__
 #define __gm__
 #endif
 #include "pto/comm/async/rdma/rdma_workspace_manager.hpp"
-#endif
 #include "pto/comm/workspace.hpp"
 
 // Thin wrappers around the HCCL public APIs we use. Kept as a translation
@@ -154,10 +152,8 @@ struct DomainAllocation {
     HcclComm urma_comm = nullptr;
     pto::comm::Workspace urma_workspace{};
     void *urma_workspace_addr = nullptr;
-#ifdef SIMPLER_ENABLE_PTO_RDMA_WORKSPACE
     pto::comm::Workspace rdma_workspace{};
     void *rdma_workspace_addr = nullptr;
-#endif
     CommContext *device_ctx = nullptr;  // aclrtMalloc'd CommContext mirror
     void *ccu_windows = nullptr;
     SimplerCcuWorkspace ccu_workspace{};
@@ -932,9 +928,7 @@ static uint32_t compiled_comm_workspaces() {
     uint32_t mask = comm_workspace_bit(CommWorkspaceKind::SDMA);
     mask |= comm_workspace_bit(CommWorkspaceKind::CCU);
     mask |= comm_workspace_bit(CommWorkspaceKind::URMA);
-#ifdef SIMPLER_ENABLE_PTO_RDMA_WORKSPACE
     mask |= comm_workspace_bit(CommWorkspaceKind::RDMA);
-#endif
     return mask;
 }
 
@@ -1095,13 +1089,11 @@ static bool close_domain_resources(DomainAllocation &alloc) {
         if (aclrtFree(alloc.urma_workspace_addr) != ACL_SUCCESS) return false;
         alloc.urma_workspace_addr = nullptr;
     }
-#ifdef SIMPLER_ENABLE_PTO_RDMA_WORKSPACE
     pto::comm::DestroyWorkspace(&alloc.rdma_workspace);
     if (alloc.rdma_workspace_addr != nullptr) {
         if (aclrtFree(alloc.rdma_workspace_addr) != ACL_SUCCESS) return false;
         alloc.rdma_workspace_addr = nullptr;
     }
-#endif
     if (alloc.device_ctx != nullptr) {
         if (aclrtFree(alloc.device_ctx) != ACL_SUCCESS) return false;
         alloc.device_ctx = nullptr;
@@ -1148,7 +1140,6 @@ static bool close_domain_resources(DomainAllocation &alloc) {
     return true;
 }
 
-#ifdef SIMPLER_ENABLE_PTO_RDMA_WORKSPACE
 struct RdmaBootstrapInfo {
     uint32_t phy_id = 0;
     std::string local_ip;
@@ -1616,7 +1607,6 @@ static bool init_rdma_workspace(
 
     return true;
 }
-#endif
 
 // Performs the per-allocation Path-D dance for one subset rank.  rank_ids
 // must list participating BASE-COMM rank ids in domain rank order; this
@@ -1656,15 +1646,12 @@ static int domain_alloc_via_ipc(
     out->nranks = subset_n;
     out->mapping_size = win_size;
     uint64_t shareableHandle = 0;
-#ifdef SIMPLER_ENABLE_PTO_RDMA_WORKSPACE
     if (rdma_requested) {
         if (!aclrt_malloc_low_segment(&localBuf, win_size)) {
             LOG_ERROR("[comm rank %d] alloc_domain: low-segment aclrtMalloc failed", h->rank);
             return -1;
         }
-    } else
-#endif
-    {
+    } else {
         aclrtPhysicalMemProp prop{};
         prop.handleType = ACL_MEM_HANDLE_TYPE_NONE;
         prop.allocationType = ACL_MEM_ALLOCATION_TYPE_PINNED;
@@ -1727,7 +1714,6 @@ static int domain_alloc_via_ipc(
     const int32_t ccu_status =
         ccu_requested && !simpler::ccu::query_window_token(ccu_window.address, ccu_window.size, ccu_window.token) ? -1 :
                                                                                                                     0;
-#ifdef SIMPLER_ENABLE_PTO_RDMA_WORKSPACE
     RdmaBootstrapInfo rdma_bootstrap{};
     if (rdma_requested &&
         !resolve_rdma_bootstrap(h, domain_rank, static_cast<uint32_t>(rank_count), myDevice, rdma_bootstrap)) {
@@ -1742,9 +1728,7 @@ static int domain_alloc_via_ipc(
             LOG_ERROR("[comm rank %d] alloc_domain: write_announce failed", h->rank);
             return -1;
         }
-    } else
-#endif
-    {
+    } else {
         if (!domain_write_announce(
                 rootinfo, allocation_id, domain_rank, run_token, myPid, myDevice, shareableHandle, 0, 0, 0, nullptr,
                 ccu_requested ? &ccu_window : nullptr, ccu_status
@@ -1766,14 +1750,12 @@ static int domain_alloc_via_ipc(
             peers[p].device_id = myDevice;
             peers[p].shareable_handle = shareableHandle;
             if (ccu_requested) peers[p].ccu_window = ccu_window;
-#ifdef SIMPLER_ENABLE_PTO_RDMA_WORKSPACE
             if (rdma_requested) {
                 peers[p].symmetric_addr = reinterpret_cast<uint64_t>(localBuf);
                 peers[p].phy_id = rdma_bootstrap.phy_id;
                 peers[p].roce_base_port = rdma_bootstrap.base_port;
                 std::snprintf(peers[p].roce_ip, sizeof(peers[p].roce_ip), "%s", rdma_bootstrap.local_ip.c_str());
             }
-#endif
             continue;
         }
         if (!domain_read_announce(rootinfo, allocation_id, static_cast<uint32_t>(p), run_token, &peers[p])) {
@@ -1905,7 +1887,6 @@ static int domain_alloc_via_ipc(
             out->urma_workspace.bytes
         );
     }
-#ifdef SIMPLER_ENABLE_PTO_RDMA_WORKSPACE
     if (rdma_requested) {
         if (!init_rdma_workspace(
                 h, domain_rank, static_cast<uint32_t>(rank_count), rdma_bootstrap, peers, localBuf, aligned_size, *out
@@ -1917,7 +1898,6 @@ static int domain_alloc_via_ipc(
             out->rdma_workspace.bytes
         );
     }
-#endif
     ctx.windowsIn[my_dr] = reinterpret_cast<uint64_t>(localBuf);
     // URMA and RDMA locate remote buffers through their registered memory descriptors.
     if (map_peer_windows) {

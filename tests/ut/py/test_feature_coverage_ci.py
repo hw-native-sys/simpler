@@ -439,6 +439,35 @@ def test_default_workflow_commands_preserve_partition_and_receipt_path(
     assert args[args.index("--junitxml") + 1] == f"outputs/default-ci/{filename}.xml"
     assert "--environment-receipts" in args and "--verify-feature-coverage" in args
     assert args[args.index("--coverage-partition") + 1] == coverage_partition
+    assert "SIMPLER_ENABLE_PTO_RDMA_WORKSPACE" not in workflow["jobs"]["run"]["env"]
+    assert "SIMPLER_ENABLE_PTO_RDMA_WORKSPACE" not in task_args
+    if filename == "main":
+        rdma_demo = "rdma_deferred_completion_demo" if platform == "a5" else "rdma_async_completion_demo"
+        rdma_ignore = f"--ignore=examples/{platform}/tensormap_and_ringbuffer/{rdma_demo}"
+        assert rdma_ignore in args
+        compile_step = next(
+            s for s in workflow["jobs"]["run"]["steps"] if s["name"] == f"Compile scene-test kernels ({platform})"
+        )
+        compiled = subprocess.run(
+            [
+                "bash",
+                "-e",
+                "-o",
+                "pipefail",
+                "-c",
+                compile_step["run"].replace("source /usr/local/Ascend/cann/set_env.sh", ":"),
+            ],
+            cwd=tmp_path,
+            capture_output=True,
+            text=True,
+            check=False,
+            env={**os.environ, "MANUAL_MODE": manual, "COMMAND_LOG": str(log)},
+        )
+        assert compiled.returncode == 0, compiled.stdout + compiled.stderr
+        compile_args = json.loads(log.read_text())
+        assert compile_args[:4] == ["-m", "simpler_setup.tools.scene_test_compile", "examples", "tests/st"]
+        assert rdma_ignore in compile_args
+        assert compile_args[compile_args.index("--manual") + 1] == manual
     if partition:
         assert args[args.index("-m", 2) + 1] == partition
     if filename == "main":

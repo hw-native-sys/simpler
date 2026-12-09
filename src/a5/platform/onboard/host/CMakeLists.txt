@@ -36,9 +36,8 @@ else()
 endif()
 set(ASCEND_ARCH_HOME "${ASCEND_HOME_PATH}/${CMAKE_SYSTEM_PROCESSOR}-linux")
 
-option(SIMPLER_ENABLE_PTO_RDMA_WORKSPACE "Enable a5 PTO RDMA workspace overlay" OFF)
 # Async providers are available only to domains that explicitly request them.
-# SDMA is compiled in every a5 build; compilation creates no SDMA streams.
+# SDMA, URMA and RDMA are compiled in every a5 build without creating resources.
 
 # Pin-resolved checkout path is passed by RuntimeBuilder as -DPTO_ISA_ROOT=
 # (#1403). Do not read $ENV{PTO_ISA_ROOT} — ambient exports are not the pin.
@@ -52,14 +51,12 @@ if(EXISTS "${PTO_ISA_ROOT}/pkg_inc")
     list(APPEND CMAKE_CUSTOM_INCLUDE_DIRS "${PTO_ISA_ROOT}/pkg_inc")
 endif()
 
-# The RDMA overlay needs the pto-isa RDMA/HNS1825 headers (rdma_workspace_manager).
-if(SIMPLER_ENABLE_PTO_RDMA_WORKSPACE)
-    if(NOT EXISTS "${PTO_ISA_ROOT}/include/pto/comm/async/rdma/rdma_workspace_manager.hpp" AND
-       NOT EXISTS "${PTO_ISA_ROOT}/pkg_inc/pto/comm/async/rdma/rdma_workspace_manager.hpp")
-        message(FATAL_ERROR
-            "PTO RDMA workspace overlay requires pto-isa RDMA headers "
-            "(${PTO_ISA_ROOT}/include/pto/comm/async/rdma/rdma_workspace_manager.hpp or pkg_inc equivalent not found)")
-    endif()
+# RDMA requires the pinned pto-isa RDMA/HNS1825 host headers.
+if(NOT EXISTS "${PTO_ISA_ROOT}/include/pto/comm/async/rdma/rdma_workspace_manager.hpp" AND
+   NOT EXISTS "${PTO_ISA_ROOT}/pkg_inc/pto/comm/async/rdma/rdma_workspace_manager.hpp")
+    message(FATAL_ERROR
+        "PTO RDMA workspace requires pto-isa RDMA headers "
+        "(${PTO_ISA_ROOT}/include/pto/comm/async/rdma/rdma_workspace_manager.hpp or pkg_inc equivalent not found)")
 endif()
 
 # Build complete source list: core host sources + sources from CUSTOM_SOURCE_DIRS
@@ -171,14 +168,11 @@ target_compile_definitions(host_runtime PRIVATE
     SIMPLER_RUNTIME_NAME="${SIMPLER_RUNTIME_NAME}"
 )
 
-target_compile_definitions(host_runtime PRIVATE PTO_URMA_SUPPORTED)
-if(SIMPLER_ENABLE_PTO_RDMA_WORKSPACE)
-    target_compile_definitions(host_runtime PRIVATE
-        SIMPLER_ENABLE_PTO_RDMA_WORKSPACE=1
-        PTO_RDMA_SUPPORTED
-        PTO_RDMA_BACKEND_HNS_1825_SUPPORTED
-    )
-endif()
+target_compile_definitions(host_runtime PRIVATE
+    PTO_URMA_SUPPORTED
+    PTO_RDMA_SUPPORTED
+    PTO_RDMA_BACKEND_HNS_1825_SUPPORTED
+)
 
 # Bake the resolved pto-isa commit into the compile command because the
 # selected async-workspace backend embeds pto-isa headers into this .so. A

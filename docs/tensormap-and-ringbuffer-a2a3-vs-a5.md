@@ -174,22 +174,24 @@ See executors ([A2/A3][a3-executor], [A5][a5-executor]) and collectors
 
 ## Completion Backends and Capability Gates
 
+The capability table describes the current onboard build contract.
+
 Both platforms register COUNTER and SDMA completion operations. A5 additionally
-contains URMA/RDMA issue and completion backends; A2/A3 has no corresponding
-backend files or registrations. This is a software capability boundary, not
-evidence that A2/A3 hardware cannot support those transports.
+contains URMA and HNS1825 RDMA issue and completion backends; A3 RDMA uses the
+IN_DIE backend. Domains explicitly request their transport resources.
 
 | Capability | Default and requirements |
 | ---------- | ------------------------ |
 | COUNTER/SDMA | Registered on both platforms; requests still require valid counters or SDMA workspace/resources |
+| A3 RDMA workspace | Host and kernel paths are always compiled with `PTO_RDMA_SUPPORTED` and `PTO_RDMA_BACKEND_IN_DIE_SUPPORTED`; A3 DEVICE domains explicitly request RDMA resources |
 | A5 URMA workspace | Host provider is always compiled with `PTO_URMA_SUPPORTED`; domains explicitly request URMA resources. Kernel request issue is also guarded by `PTO_URMA_SUPPORTED` |
-| A5 RDMA workspace | Host CMake option `SIMPLER_ENABLE_PTO_RDMA_WORKSPACE=OFF`; enabled host and kernel paths use `PTO_RDMA_SUPPORTED` and `PTO_RDMA_BACKEND_HNS_1825_SUPPORTED` |
+| A5 RDMA workspace | Host and kernel paths are always compiled with `PTO_RDMA_SUPPORTED` and `PTO_RDMA_BACKEND_HNS_1825_SUPPORTED`; domains explicitly request RDMA resources |
 
-The [runtime builder][builder] propagates workspace options; the
-[kernel compiler][compiler] separately propagates the RDMA definitions.
+The Host CMake configuration and [kernel compiler](../simpler_setup/kernel_compiler.py) provide the
+platform's RDMA definitions for onboard builds.
 A usable request also needs compatible workspace and toolchain support.
 Backend registration or an example alone does not enable a workspace.
-See [A5 host options][a5-options] and the [A5 backend sources][a5-backends].
+See [A5 host options](../src/a5/platform/onboard/host/CMakeLists.txt) and the [A5 backend sources][a5-backends].
 
 The transport-independent representation is shared: `CompletionToken` carries
 `backend_cookie`, a deferred completion entry is 32 bytes, and the 64-byte
@@ -427,10 +429,7 @@ alone does not establish which platform's diagnostic policy is preferable.
 [a5-orch]: https://github.com/hw-native-sys/simpler/blob/f365ae97ea3d61b4d5c71d496df8a11a397c870c/src/a5/runtime/tensormap_and_ringbuffer/runtime/orchestrator.cpp
 [a3-regs]: https://github.com/hw-native-sys/simpler/blob/f365ae97ea3d61b4d5c71d496df8a11a397c870c/src/a2a3/platform/shared/aicpu/platform_regs.cpp
 [a5-regs]: https://github.com/hw-native-sys/simpler/blob/f365ae97ea3d61b4d5c71d496df8a11a397c870c/src/a5/platform/shared/aicpu/platform_regs.cpp
-[a5-options]: https://github.com/hw-native-sys/simpler/blob/f365ae97ea3d61b4d5c71d496df8a11a397c870c/src/a5/platform/onboard/host/CMakeLists.txt
 [a5-backends]: https://github.com/hw-native-sys/simpler/tree/f365ae97ea3d61b4d5c71d496df8a11a397c870c/src/a5/runtime/tensormap_and_ringbuffer/runtime/backend/
-[builder]: https://github.com/hw-native-sys/simpler/blob/f365ae97ea3d61b4d5c71d496df8a11a397c870c/simpler_setup/runtime_builder.py
-[compiler]: https://github.com/hw-native-sys/simpler/blob/f365ae97ea3d61b4d5c71d496df8a11a397c870c/simpler_setup/kernel_compiler.py
 [runner]: https://github.com/hw-native-sys/simpler/blob/f365ae97ea3d61b4d5c71d496df8a11a397c870c/src/common/platform/onboard/host/device_runner_base.cpp
 [a3-affinity]: https://github.com/hw-native-sys/simpler/blob/f365ae97ea3d61b4d5c71d496df8a11a397c870c/src/a2a3/platform/onboard/host/aicpu_affinity_select.cpp
 [a5-topology]: https://github.com/hw-native-sys/simpler/blob/f365ae97ea3d61b4d5c71d496df8a11a397c870c/src/a5/platform/onboard/host/aicpu_topology_probe.h

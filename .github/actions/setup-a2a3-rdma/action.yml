@@ -1,0 +1,12 @@
+name: Prepare A2/A3 RDMA build dependencies
+description: Fetch the HCCP headers for the A2/A3 onboard build.
+
+runs:
+  using: composite
+  steps:
+    - name: Prepare HCCP headers
+      shell: bash
+      run: |
+        bash tools/ci/prepare_a2a3_rdma.sh
+        source build/ci-rdma/env.sh
+        printf 'PTO_HCCP_INCLUDE_DIR=%s\n' "$PTO_HCCP_INCLUDE_DIR" >> "$GITHUB_ENV"

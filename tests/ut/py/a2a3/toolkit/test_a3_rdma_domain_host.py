@@ -64,7 +64,6 @@ def rdma_domain_binary(tmp_path_factory):
             "c++",
             "-std=c++17",
             "-UNDEBUG",
-            "-DSIMPLER_ENABLE_PTO_RDMA_WORKSPACE",
             "-DPTO_NPU_ARCH_A2A3",
             "-DPTO_COMM_WORKSPACE_RDMA_SUPPORTED=1",
             "-ffunction-sections",

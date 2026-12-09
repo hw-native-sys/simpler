@@ -119,6 +119,10 @@ runs:
           export HTTP_PROXY='$NETWORK1_REMOTE_HTTP_PROXY' HTTPS_PROXY='$NETWORK1_REMOTE_HTTPS_PROXY' NO_PROXY='$NETWORK1_REMOTE_NO_PROXY'
           source '$NETWORK1_REMOTE_CANN_ENV'
           set -u
+          if [ '$NETWORK1_PLATFORM' = a2a3 ]; then
+            bash tools/ci/prepare_a2a3_rdma.sh
+            source build/ci-rdma/env.sh
+          fi
           python3 -m venv --system-site-packages .venv
           source .venv/bin/activate
           pip install --upgrade pip

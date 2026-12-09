@@ -56,6 +56,9 @@ def urma_lifecycle_binary(tmp_path_factory):
     sdma = build / "pto/comm/async/sdma/sdma_workspace_manager.hpp"
     sdma.parent.mkdir(parents=True)
     sdma.write_text((ROOT / "tests/ut/py/support/unused_sdma_workspace_manager.h").read_text())
+    rdma = build / "pto/comm/async/rdma/rdma_workspace_manager.hpp"
+    rdma.parent.mkdir(parents=True)
+    rdma.write_text((ROOT / "tests/ut/py/support/unused_rdma_workspace_manager.h").read_text())
     log = build / "common/unified_log.h"
     log.parent.mkdir()
     log.write_text(
@@ -80,6 +83,7 @@ def urma_lifecycle_binary(tmp_path_factory):
         + [
             "-std=c++17",
             "-UNDEBUG",
+            "-DPTO_COMM_WORKSPACE_RDMA_SUPPORTED=1",
             "-ffunction-sections",
             "-fdata-sections",
             "-Wl,--gc-sections",

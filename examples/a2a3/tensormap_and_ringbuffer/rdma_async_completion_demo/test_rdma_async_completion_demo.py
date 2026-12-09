@@ -12,7 +12,6 @@
 from __future__ import annotations
 
 import argparse
-import os
 from dataclasses import dataclass, field
 from functools import partial
 
@@ -25,11 +24,8 @@ from simpler_setup.elf_parser import extract_text_section
 from simpler_setup.kernel_compiler import KernelCompiler
 from simpler_setup.pto_isa import ensure_pto_isa_root
 
-RDMA_WORKSPACE_REQUIRED = "requires SIMPLER_ENABLE_PTO_RDMA_WORKSPACE=ON"
-
 pytestmark = [
     pytest.mark.coverage_runtime("tensormap_and_ringbuffer"),
-    pytest.mark.coverage_skip(reason=RDMA_WORKSPACE_REQUIRED, platforms=["a2a3"]),
 ]
 
 WINDOW_BYTES = 1024
@@ -153,12 +149,11 @@ def run(device_ids: list[int], *, build: bool = False, roce_ips: tuple[str, ...]
         worker.close()
 
 
+@pytest.mark.manual(["a2a3"])
 @pytest.mark.requires_hardware
 @pytest.mark.platforms(["a2a3"])
 @pytest.mark.device_count(2)
 def test_rdma_async_completion_demo(st_platform, st_device_ids) -> None:
-    if os.environ.get("SIMPLER_ENABLE_PTO_RDMA_WORKSPACE", "").strip().upper() not in {"1", "ON", "TRUE", "YES", "Y"}:
-        pytest.skip(RDMA_WORKSPACE_REQUIRED)
     if st_platform != "a2a3":
         pytest.skip("IN_DIE requires A3 hardware")
     run([int(device) for device in st_device_ids[:2]])

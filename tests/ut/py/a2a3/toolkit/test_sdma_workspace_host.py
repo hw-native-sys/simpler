@@ -32,15 +32,27 @@ def sdma_workspace_binary(tmp_path_factory):
     sdma.parent.mkdir(parents=True)
     # The C++ fixture defines the fault-injecting manager before including the provider.
     sdma.write_text("#pragma once\n")
+    replacements = {
+        "pto/comm/async/rdma/rdma_workspace_manager.hpp": "a3_rdma_domain_provider.h",
+        "pto/comm/async/rdma/backends/in_die/in_die_device.hpp": "a3_rdma_domain_device.h",
+    }
+    for target, source in replacements.items():
+        header = build / target
+        header.parent.mkdir(parents=True, exist_ok=True)
+        header.write_text((ROOT / "tests/ut/py/support" / source).read_text())
+    (build / "pto/pto-inst.hpp").write_text("#pragma once\n")
     log = build / "common/unified_log.h"
     log.parent.mkdir()
     log.write_text(
         "#pragma once\n"
         + "".join(f"#define LOG_{level}(...) ((void)0)\n" for level in ("ERROR", "WARN", "INFO", "DEBUG"))
     )
+    isa = Path(ensure_pto_isa_root())
     includes = [
         build,
-        Path(ensure_pto_isa_root()) / "include",
+        isa / "include",
+        isa / "pkg_inc",
+        isa / "kernels/include",
         cann / "include",
         cann / "pkg_inc/base",
         ROOT / "src/common",
@@ -57,6 +69,7 @@ def sdma_workspace_binary(tmp_path_factory):
             "-std=c++17",
             "-UNDEBUG",
             "-DPTO_NPU_ARCH_A2A3",
+            "-DPTO_COMM_WORKSPACE_RDMA_SUPPORTED=1",
             "-ffunction-sections",
             "-fdata-sections",
             "-Wl,--gc-sections",

@@ -28,18 +28,28 @@ def a2a3_lifecycle_binary(tmp_path_factory):
     cann = Path(os.environ.get("ASCEND_HOME_PATH", "/usr/local/Ascend/ascend-toolkit/latest"))
     if not (cann / "include/acl/acl.h").exists():
         pytest.skip("A2/A3 host fixture requires CANN headers (no device)")
-    sdma = build / "pto/comm/async/sdma/sdma_workspace_manager.hpp"
-    sdma.parent.mkdir(parents=True)
-    sdma.write_text((ROOT / "tests/ut/py/support/unused_sdma_workspace_manager.h").read_text())
+    replacements = {
+        "pto/comm/async/sdma/sdma_workspace_manager.hpp": "unused_sdma_workspace_manager.h",
+        "pto/comm/async/rdma/rdma_workspace_manager.hpp": "a3_rdma_domain_provider.h",
+        "pto/comm/async/rdma/backends/in_die/in_die_device.hpp": "a3_rdma_domain_device.h",
+    }
+    for target, source in replacements.items():
+        header = build / target
+        header.parent.mkdir(parents=True, exist_ok=True)
+        header.write_text((ROOT / "tests/ut/py/support" / source).read_text())
+    (build / "pto/pto-inst.hpp").write_text("#pragma once\n")
     log = build / "common/unified_log.h"
     log.parent.mkdir()
     log.write_text(
         "#pragma once\n"
         + "".join(f"#define LOG_{level}(...) ((void)0)\n" for level in ("ERROR", "WARN", "INFO", "DEBUG"))
     )
+    isa = Path(ensure_pto_isa_root())
     includes = [
         build,
-        Path(ensure_pto_isa_root()) / "include",
+        isa / "include",
+        isa / "pkg_inc",
+        isa / "kernels/include",
         cann / "include",
         cann / "pkg_inc/base",
         ROOT / "src/common",
@@ -56,6 +66,7 @@ def a2a3_lifecycle_binary(tmp_path_factory):
             "-std=c++17",
             "-UNDEBUG",
             "-DPTO_NPU_ARCH_A2A3",
+            "-DPTO_COMM_WORKSPACE_RDMA_SUPPORTED=1",
             "-ffunction-sections",
             "-fdata-sections",
             "-Wl,--gc-sections",
