@@ -14,9 +14,9 @@ from tools.onboard_diagnostics import capture_case
 
 
 @pytest.fixture(autouse=True)
-def onboard_failure_evidence(st_platform):
+def onboard_failure_evidence(st_platform, scene_diagnostics_dir):
     if st_platform != "a2a3":
         yield
         return
-    with capture_case():
+    with capture_case(scene_diagnostics_dir):
         yield

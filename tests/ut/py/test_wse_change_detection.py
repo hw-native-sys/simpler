@@ -36,7 +36,8 @@ def _detect(tmp_path, files=None, *, base_sha=None):
     else:
         # Exercise the full detector against the test's local Git history.
         assert base_sha
-        env.update(BASE_SHA=base_sha, HEAD_SHA="HEAD", BASE_REF="main", BASE_REPOSITORY="")
+        head_sha = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=tmp_path, text=True).strip()
+        env.update(BASE_SHA=base_sha, HEAD_SHA=head_sha, BASE_REF="main", BASE_REPOSITORY="")
     result = subprocess.run(
         ["bash", "-e", "-c", script], cwd=tmp_path, env=env, check=True, capture_output=True, text=True, timeout=10
     )

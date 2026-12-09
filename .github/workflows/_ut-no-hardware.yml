@@ -44,7 +44,7 @@ jobs:
         uses: actions/checkout@v5
         with:
           repository: ${{ inputs.repository || github.repository }}
-          ref: ${{ inputs.ref || github.ref }}
+          ref: ${{ inputs.ref || github.sha }}
           fetch-depth: ${{ inputs.setup_variant == 'self-cpu' && '100' || '1' }}
           persist-credentials: false
 
@@ -145,8 +145,8 @@ jobs:
           # Finish runtime builds before tests read their published binaries in parallel.
           builder=tests/ut/py/toolkit/test_runtime_builder_integration.py
           cpu=(-m "not requires_hardware and not requires_toolkit" --ut-arches "$UT_ARCHES")
-          .venv/bin/python -m pytest "$builder" "${cpu[@]}" -q
-          .venv/bin/python -m pytest tests/ut --ignore="$builder" "${cpu[@]}" -q -rs "${PARALLEL[@]}"
+          TMPDIR="$RUNNER_TEMP" .venv/bin/python -m pytest "$builder" "${cpu[@]}" -q
+          TMPDIR="$RUNNER_TEMP" .venv/bin/python -m pytest tests/ut --ignore="$builder" "${cpu[@]}" -q -rs "${PARALLEL[@]}"
 
       - name: Build and run C++ unit tests (sim)
         run: |
@@ -237,4 +237,14 @@ jobs:
           # it runs here rather than in the pyut sweep above (which precedes this
           # build and skips it). Asserting the parser against hand-written JSON
           # would not catch the exporter and the reader drifting apart.
-          .venv/bin/python -m pytest tests/ut/py/test_swimlane_export_run_identity.py --ut-arches "$UT_ARCHES" -v
+          TMPDIR="$RUNNER_TEMP" .venv/bin/python -m pytest tests/ut/py/test_swimlane_export_run_identity.py --ut-arches "$UT_ARCHES" -v
+
+      - name: Upload failed scene output
+        if: failure() || cancelled()
+        continue-on-error: true
+        uses: ./.github/actions/upload-diagnostics
+        with:
+          name: ut-cpu-scene-output-${{ runner.os }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/scene-diagnostics
+          if-no-files-found: ignore
+          retention-days: 7

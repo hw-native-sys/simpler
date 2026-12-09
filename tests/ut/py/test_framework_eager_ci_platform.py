@@ -407,7 +407,7 @@ def test_each_caller_routes_both_platforms_to_the_same_reusable_workflow(caller)
             assert "outputs.st_affected == 'true'" in job["if"]
             assert job["needs"] == ["detect-changes", "pre-commit"]
             if platform_name == "a5":
-                assert job["with"]["ref"] == "${{ github.sha }}"
+                assert job["with"]["ref"] == "${{ needs.detect-changes.outputs.checkout_sha }}"
     workflow = _yaml(_WORKFLOW)
     assert workflow["jobs"]["run"]["timeout-minutes"] == (
         "${{ inputs.job_timeout_minutes || (inputs.platform == 'a5' && 60 || 45) }}"

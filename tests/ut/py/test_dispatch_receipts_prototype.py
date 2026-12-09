@@ -155,6 +155,39 @@ def test_real_resource_skip_fails_parent(execution):
     assert "VERIFICATION_FAILED" in result.stderr
 
 
+def test_failed_resource_output_is_kept_beside_the_report(execution):
+    source = """
+import pytest
+
+@pytest.mark.device_count(1)
+@pytest.mark.parametrize("index", range(4))
+def test_resource(index):
+    assert index != 2, "scene failed"
+"""
+    result, plan, _ = execution(source, require_capture=False)
+    assert result.returncode == 1
+    summary = plan.parent / "model-summary.xml"
+    subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "simpler_setup.test_environments",
+            "merge-junit",
+            str(plan.with_suffix(".results.json")),
+            str(summary),
+        ],
+        cwd=ROOT,
+        check=True,
+    )
+    report = ET.parse(summary).getroot()
+    assert report.get("tests") == "4" and report.get("failures") == "1"
+    cases = list(report.iter("testcase"))
+    assert sorted(case.attrib["name"] for case in cases) == [f"test_resource[{n}]" for n in range(4)]
+    assert [case.attrib["name"] for case in cases if case.find("failure") is not None] == ["test_resource[2]"]
+    (log,) = (plan.parent / "scene-diagnostics").glob("*/*.log")
+    assert "scene failed" in log.read_text()
+
+
 def test_baseline_default_does_not_make_a_plan(execution):
     # The opt-in is necessary: existing default runs do not emit strict receipts.
     result, plan, _ = execution(receipts=False)
