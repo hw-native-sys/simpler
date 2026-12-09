@@ -44,7 +44,10 @@ struct PercounterMixSignal {
 
 struct alignas(64) PercounterSsbufRegion {
     PercounterMixSignal mix;
-    uint8_t reserved[PERCOUNTER_CONTEXT_SSBUF_OFFSET - PERCOUNTER_SSBUF_REGION_OFFSET - sizeof(PercounterMixSignal)];
+    volatile uint32_t phase_release;
+    uint8_t reserved
+        [PERCOUNTER_CONTEXT_SSBUF_OFFSET - PERCOUNTER_SSBUF_REGION_OFFSET - sizeof(PercounterMixSignal) -
+         sizeof(uint32_t)];
     PercounterInvocationContextSlot contexts[PLATFORM_CORES_PER_BLOCKDIM];
 };
 static_assert(sizeof(PercounterSsbufRegion) <= PERCOUNTER_SSBUF_REGION_SIZE);
@@ -99,6 +102,7 @@ inline bool percounter_sync_widths_fit(const uint64_t *widths, uint64_t clusters
 
 struct alignas(64) PercounterGraphTemplate {
     uint64_t task_count;
+    uint64_t definition_offset;
 };
 
 // Each invocation owns its publication cache line.
@@ -108,7 +112,10 @@ struct alignas(64) PercounterGraphInvocation {
     uint64_t shell_task_id;
     // Percounter id of body task 0; body task i is `body_base + i`.
     uint64_t body_base;
-    uint64_t calendar_ready;
+    union {
+        uint64_t calendar_ready;
+        uint64_t bound_task_count;
+    };
     uint64_t materialize_start_cycles;
     uint64_t ready_timing_offset;
     uint64_t materialize_end_cycles;
@@ -128,13 +135,19 @@ static_assert(
  */
 struct alignas(64) PercounterGraphPrepare {
     uint64_t next;  // invocations claimed
-    uint8_t reserved0[56];
+    uint64_t next_expansion;
+    uint64_t next_binding;
+    uint64_t localized;
+    uint64_t bound_jobs;
+    uint8_t reserved0[24];
     alignas(64) uint64_t prepared;  // invocations whose every body task is published
     uint64_t first_publish_cycles;  // when the first body tasks were published; 0 = not yet
     uint64_t prepared_cycles;       // when the last invocation was finished
     uint64_t error;                 // first failure, a SchedulerGraphResult
     uint64_t error_invocation;
-    uint8_t reserved1[24];
+    uint64_t expansion_arrived;
+    uint64_t expanded;
+    uint8_t reserved1[8];
 };
 static_assert(sizeof(PercounterGraphPrepare) == 128, "the prepare record is two cache lines");
 static_assert(

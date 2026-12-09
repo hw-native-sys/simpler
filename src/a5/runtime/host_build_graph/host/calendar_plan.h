@@ -62,6 +62,11 @@ inline CalendarBarrierKind calendar_barrier_kind(const TaskInput &task, uint32_t
     return CalendarBarrierKind::None;
 }
 
+inline bool calendar_full_mix_cohort(const TaskInput &task, uint32_t clusters) {
+    return task.is_mix && task.sync_start && !task.has_predicate && !task.may_defer && task.active_mask == 7 &&
+           task.block_num == static_cast<int32_t>(clusters);
+}
+
 namespace calendar_detail {
 
 constexpr uint32_t lane_count = 3;
@@ -407,6 +412,9 @@ struct CalendarPlacementOptions {
     uint32_t independent_vector_batches{1};
     uint64_t side_branch_window{0};
     bool stable_mix_blocks{false};
+    bool cluster_mix_timing{false};
+    bool align_entry_mix{false};
+    bool prioritize_vector_fanin{false};
 };
 
 struct CalendarPriorityCosts {
@@ -495,6 +503,52 @@ inline bool build_static_calendar(
                 }
             }
             priority[id] += duration;
+        }
+    }
+
+    bool prioritize_entry_mix = options.align_entry_mix;
+    if (options.prioritize_vector_fanin) {
+        const auto is_vector = [](const TaskInput &task) {
+            return (task.active_mask == 2 || task.active_mask == 4) && !task.sync_start && !task.has_predicate &&
+                   !task.may_defer && !task.inline_completed;
+        };
+        // Prepare wide Vector fan-ins before competing Vector work after the
+        // initial MIX wave. Only dependency-only roots precede these producers.
+        for (const auto &consumer : tasks) {
+            if (!is_vector(consumer) || consumer.fanin_count < 2) continue;
+            std::vector<uint32_t> producers;
+            for (int32_t edge = 0; edge < consumer.fanin_count; ++edge) {
+                const uint32_t id = consumer.fanin_ids[edge];
+                const auto &producer = tasks[id];
+                if (!is_vector(producer) || producer.fanin_count == 0 ||
+                    static_cast<uint32_t>(producer.block_num) != cluster_count)
+                    continue;
+                if (std::all_of(producer.fanin_ids, producer.fanin_ids + producer.fanin_count, [&](int32_t parent) {
+                        const auto &root = tasks[parent];
+                        return root.active_mask == 0 && root.fanin_count == 0 && !root.has_predicate && !root.may_defer;
+                    }))
+                    producers.push_back(id);
+            }
+            if (producers.size() < 2) continue;
+            prioritize_entry_mix = true;
+            for (const uint32_t id : producers) {
+                priority[id] = UINT64_MAX - 1;
+                const auto &producer = tasks[id];
+                for (int32_t edge = 0; edge < producer.fanin_count; ++edge)
+                    priority[producer.fanin_ids[edge]] = UINT64_MAX - 1;
+            }
+        }
+    }
+    if (prioritize_entry_mix) {
+        // Reserve the initial wave for a ready full-device cohort. Placing a
+        // partial Cube root first can stall the cohort's internal rendezvous
+        // even when most clusters have already launched the kernel.
+        for (size_t id = 0; id < tasks.size(); ++id) {
+            if (!tasks[id].inline_completed && prerequisites[id] == 0 &&
+                calendar_full_mix_cohort(tasks[id], cluster_count)) {
+                priority[id] = UINT64_MAX;
+                break;
+            }
         }
     }
 
@@ -658,14 +712,19 @@ inline bool build_static_calendar(
             const auto &task = tasks[id];
             // A full MIX cohort owns one block per cluster. Charge the
             // logical block that will actually run when updating availability.
-            const bool fixed = options.stable_mix_blocks && task.is_mix && task.sync_start && !task.has_predicate &&
-                               !task.may_defer && task.active_mask == 7 &&
-                               task.block_num == static_cast<int32_t>(cluster_count);
+            const bool fixed = options.stable_mix_blocks && calendar_full_mix_cohort(task, cluster_count);
             for (uint32_t i = 0; i < width; ++i, ++choice) {
                 const uint32_t index = next_block[id]++;
                 const uint32_t block = fixed ? choice->cluster : (reorder ? block_order[id][index].second : index);
+                uint64_t block_start = tick;
+                if (fixed && options.cluster_mix_timing) {
+                    block_start = data_ready[id];
+                    for (uint32_t lane = 0; lane < lane_count; ++lane)
+                        block_start =
+                            std::max(block_start, state.free_at[worker_index(cluster_count, choice->cluster, lane)]);
+                }
                 const uint64_t complete =
-                    append_block(&state, cluster_count, tasks[id], shape.tasks[id], id, block, *choice, tick, costs);
+                    append_block(&state, cluster_count, task, shape.tasks[id], id, block, *choice, block_start, costs);
                 task_complete[id] = std::max(task_complete[id], complete);
                 changed[i] = {choice->cluster, choice->mask};
             }

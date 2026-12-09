@@ -234,6 +234,9 @@ struct CalendarTraining {
     std::vector<int32_t> fanin;
     bool owns_training{false};
     bool allow_fused_fanins{false};
+    bool score_task_barriers{false};
+    bool align_entry_mix{false};
+    bool prioritize_vector_fanin{false};
     bool allow_cross_group_handoffs{true};
 
     ~CalendarTraining() {
@@ -283,6 +286,14 @@ struct CalendarTraining {
             return;
         }
         std::vector<uint64_t> cohort_entries;
+        struct CohortSample {
+            uint64_t first_entry{UINT64_MAX};
+            uint64_t first_end{UINT64_MAX};
+            uint64_t last_end{0};
+        };
+        const bool profile_mix_skew =
+            score_task_barriers && key.front() != static_cast<uint64_t>(CalendarKeyKind::OUTER);
+        std::vector<CohortSample> observed_mix(profile_mix_skew ? tasks.size() : 0);
         if (std::any_of(tasks.begin(), tasks.end(), [](const auto &task) {
                 return task.sync_start;
             })) {
@@ -299,13 +310,36 @@ struct CalendarTraining {
             for (size_t i = 0; i < records.size(); ++i) {
                 const auto task = percounter_order_task_id(baseline->rows[i].entry);
                 if (tasks[task].sync_start) cohort_entries[task] = std::max(cohort_entries[task], records[i].start);
+                if (profile_mix_skew && calendar_full_mix_cohort(tasks[task], cluster_count)) {
+                    auto &sample = observed_mix[task];
+                    sample.first_entry = std::min(sample.first_entry, records[i].start);
+                    sample.first_end = std::min(sample.first_end, records[i].end);
+                    sample.last_end = std::max(sample.last_end, records[i].end);
+                }
             }
+        }
+        std::vector<bool> cohort_timing_tasks(tasks.size());
+        bool use_cohort_timing = false;
+        constexpr uint64_t minimum_entry_spread = 2 * (PLATFORM_PROF_SYS_CNT_FREQ / 1'000'000);
+        for (size_t id = 0; id < observed_mix.size() && !cohort_entries.empty(); ++id) {
+            const auto &sample = observed_mix[id];
+            const uint64_t last_entry = cohort_entries[id];
+            if (sample.first_entry >= last_entry || sample.first_end < last_entry) continue;
+            const uint64_t spread = last_entry - sample.first_entry;
+            // When the sample starts far apart and finishes together, the
+            // early rows include time spent inside the kernel awaiting peers.
+            if (spread < minimum_entry_spread || sample.last_end - sample.first_end > spread / 2) continue;
+            cohort_timing_tasks[id] = true;
+            use_cohort_timing = true;
+            LOG_INFO("A5 calendar: cohort timing task=%zu spread=%" PRIu64 " pid=%d", id, spread, getpid());
         }
         std::vector<CalendarRowCost> costs(order.size(), CalendarRowCost{0, 0});
         size_t deferred_rows = 0;
         for (size_t i = 0; i < order.size(); ++i) {
-            const uint64_t cohort_entry =
-                cohort_entries.empty() ? 0 : cohort_entries[percounter_order_task_id(baseline->rows[i].entry)];
+            const auto id = percounter_order_task_id(baseline->rows[i].entry);
+            const bool cluster_mix =
+                score_task_barriers && calendar_full_mix_cohort(tasks[id], cluster_count) && !cohort_timing_tasks[id];
+            const uint64_t cohort_entry = cohort_entries.empty() || cluster_mix ? 0 : cohort_entries[id];
             const auto cost = calendar_sample_cost(records[i], cohort_entry);
             if (!cost || order[i] >= costs.size() || costs[order[i]].occupancy_cycles != 0) {
                 LOG_WARN("A5 calendar: incomplete or invalid sample at row=%zu", i);
@@ -327,13 +361,14 @@ struct CalendarTraining {
         };
         uint64_t baseline_cycles = 0;
         const auto training_start = std::chrono::steady_clock::now();
-        const bool score_protocol = allow_fused_fanins;
+        const bool score_protocol = allow_fused_fanins || score_task_barriers;
         const auto phase = score_protocol ? event_phase() : CalendarPhase{};
         using namespace range_calendar_detail;
         const auto score = [&](const CalendarPlan &plan, uint64_t *cycles, const PreparedOrdinaryCalendar *prepared) {
             if (score_protocol)
                 return evaluate_calendar_protocol(
-                    phase, cluster_count, plan, costs, event_costs, cycles, true, prepared
+                    phase, cluster_count, plan, costs, event_costs, cycles, allow_fused_fanins, prepared,
+                    score_task_barriers, use_cohort_timing ? &cohort_timing_tasks : nullptr
                 );
             return evaluate_calendar_events(tasks, cluster_count, plan, costs, event_costs, cycles);
         };
@@ -347,13 +382,15 @@ struct CalendarTraining {
             CalendarPlacementOptions placement;
         };
         constexpr uint64_t side_branch_window = PLATFORM_PROF_SYS_CNT_FREQ / 5000;
-        constexpr auto ranked = [](uint64_t window = 0, bool backfill = false, uint32_t vector_batches = 1) {
+        constexpr auto ranked = [](uint64_t window = 0, bool backfill = false, uint32_t vector_batches = 1,
+                                   bool cluster_mix_timing = false) {
             return CalendarPlacementOptions{
                 .block_order = CalendarBlockOrder::LONGEST_OUTPUT_FIRST,
                 .priority_window_cycles = window,
                 .ranking = CalendarPriority::WORK_AND_WAIT,
                 .fill_wait_gaps = backfill,
                 .independent_vector_batches = vector_batches,
+                .cluster_mix_timing = cluster_mix_timing,
             };
         };
         constexpr Variant variants[] = {
@@ -366,6 +403,9 @@ struct CalendarTraining {
             {"vector_16", ranked(20000, true, 16)},
             {"vector_4_early", ranked(0, false, 4)},
             {"vector_8_early", ranked(0, false, 8)},
+            {"local_mix", ranked(0, false, 4, true)},
+            {"local_mix_backfill", ranked(20000, true, 4, true)},
+            {"local_mix_vector_16", ranked(20000, true, 16, true)},
         };
         std::vector<CalendarRowCost> planning_costs;
         constexpr CalendarPriorityCosts placement_costs{
@@ -391,18 +431,35 @@ struct CalendarTraining {
             if (report_ideal) ideal_candidates.emplace_back(name, candidate);
             if (predicted >= selected_cycles) return;
             selected_candidate = candidate;
-            if (score_protocol) selected_preparation = std::make_shared<PreparedOrdinaryCalendar>(std::move(prepared));
+            if (allow_fused_fanins)
+                selected_preparation = std::make_shared<PreparedOrdinaryCalendar>(std::move(prepared));
             selected_cycles = predicted;
             selected_variant = name;
         };
         for (const auto &variant : variants) {
+            if (variant.placement.cluster_mix_timing && !score_task_barriers) continue;
             auto candidate = std::make_shared<CalendarPlan>();
             auto options = variant.placement;
             options.side_branch_window = score_protocol ? side_branch_window : 0;
             options.stable_mix_blocks = score_protocol;
+            options.align_entry_mix = align_entry_mix;
+            options.prioritize_vector_fanin = prioritize_vector_fanin;
             const auto &weights = options.ranking == CalendarPriority::WORK_AND_WAIT ? planning_costs : costs;
             if (!build_static_calendar(tasks, cluster_count, weights, candidate.get(), options)) continue;
             consider(variant.name, candidate);
+        }
+        if (use_cohort_timing && align_entry_mix) {
+            // With a measured common start gate, let the replay compare
+            // keeping independent Cube work before MIX against moving it after.
+            for (bool backfill : {false, true}) {
+                auto options = ranked(backfill ? 20'000 : 0, backfill, 4, true);
+                options.side_branch_window = side_branch_window;
+                options.stable_mix_blocks = true;
+                options.prioritize_vector_fanin = prioritize_vector_fanin;
+                auto candidate = std::make_shared<CalendarPlan>();
+                if (!build_static_calendar(tasks, cluster_count, planning_costs, candidate.get(), options)) continue;
+                consider(backfill ? "cohort_overlap_backfill" : "cohort_overlap", candidate);
+            }
         }
         if (selected_preparation) selected_candidate->prepared = std::move(selected_preparation);
         auto selected = selected_candidate ? std::move(selected_candidate) : baseline;

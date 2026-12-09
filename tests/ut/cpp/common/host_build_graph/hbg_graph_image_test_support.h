@@ -340,10 +340,8 @@ public:
         return (TENSOR_SLOTS - boundary_count) * sizeof(simpler::hbg::Tensor);
     }
 
-    GraphExecution *initialize_execution(
-        const TestGraphImageObject &graph_object, uint64_t boundary_address, uint64_t boundary_scalar,
-        bool shell_only = false
-    ) {
+    ChipTaskSlotState *
+    prepare_shell(const TestGraphImageObject &graph_object, uint64_t boundary_address, uint64_t boundary_scalar) {
         const Graph *recorded_graph = graph_object.graph();
         if (static_cast<size_t>(recorded_graph->boundary_tensor_count) > TENSOR_SLOTS ||
             recorded_graph->boundary_scalar_count > SCALAR_SPAN) {
@@ -364,8 +362,17 @@ public:
         storage_entry_.slot.graph_context = nullptr;
         storage_entry_.slot.to_descriptor().graph_image_offset = TestGraphImageObject::image_offset();
         image_ = graph_object.view();
-        return shell_only ? graph_execution_initialize_shell(storage_entry_.slot, image_, argument_storage_) :
-                            graph_execution_localize(storage_entry_.slot, image_, argument_storage_);
+        return &storage_entry_.slot;
+    }
+
+    GraphExecution *initialize_execution(
+        const TestGraphImageObject &graph_object, uint64_t boundary_address, uint64_t boundary_scalar,
+        bool shell_only = false
+    ) {
+        auto *slot = prepare_shell(graph_object, boundary_address, boundary_scalar);
+        if (slot == nullptr) return nullptr;
+        return shell_only ? graph_execution_initialize_shell(*slot, image_, argument_storage_) :
+                            graph_execution_localize(*slot, image_, argument_storage_);
     }
 
     // The view the last initialize_execution built, so a case materializes

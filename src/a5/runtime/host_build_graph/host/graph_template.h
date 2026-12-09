@@ -148,7 +148,13 @@ inline TemplateResult read_graph_template(
 ) {
     const Graph &recorded_graph = object.graph;
     GraphExecutionStorageLayout layout{};
-    if (!graph_execution_storage_layout(
+    size_t recorded_bytes = 0;
+    if (!graph_execution_storage_bytes(
+            recorded_graph.task_count, recorded_graph.tensor_arg_count, recorded_graph.scalar_arg_count,
+            recorded_graph.edge_count, &recorded_bytes
+        ) ||
+        recorded_bytes > recorded_graph.execution_storage_bytes ||
+        !graph_execution_storage_layout(
             recorded_graph.task_count, recorded_graph.tensor_arg_count, recorded_graph.scalar_arg_count,
             recorded_graph.edge_count, &layout, GraphArgumentStorage::KERNEL_ARGUMENTS
         ))
@@ -163,6 +169,7 @@ inline TemplateResult read_graph_template(
             return TemplateResult{TemplateStatus::MALFORMED, "the body tensor array is out of range", -1};
     }
     std::vector<BodyTaskShape> shapes(n);
+    int32_t consumed_tensors = 0;
     for (int32_t i = 0; i < recorded_graph.task_count; ++i) {
         GraphSubTask source{};
         if (!graph_image_load_element<GraphSubTask>(
@@ -178,8 +185,10 @@ inline TemplateResult read_graph_template(
         if (source.tensor_count < 0 || source.tensor_count > MAX_TENSOR_ARGS || source.scalar_count < 0 ||
             source.scalar_count > MAX_SCALAR_ARGS || source.tensor_offset < 0 ||
             source.tensor_offset > recorded_graph.tensor_arg_count ||
-            source.tensor_count > recorded_graph.tensor_arg_count - source.tensor_offset)
+            source.tensor_count > recorded_graph.tensor_arg_count - source.tensor_offset ||
+            !graph_parallel_tensor_span_valid(source, recorded_graph.tensor_arg_count, consumed_tensors))
             return TemplateResult{TemplateStatus::MALFORMED, "a body task has invalid argument spans", i};
+        consumed_tensors += source.tensor_count;
         const size_t arguments_offset =
             layout.arguments_offset + static_cast<size_t>(i) * GRAPH_KERNEL_ARGUMENT_WORDS * sizeof(uint64_t);
         const size_t tensor_offset =
@@ -201,6 +210,8 @@ inline TemplateResult read_graph_template(
                 return TemplateResult{TemplateStatus::MALFORMED, "a body predicate does not decode", i};
         }
     }
+    if (consumed_tensors != recorded_graph.tensor_arg_count)
+        return TemplateResult{TemplateStatus::MALFORMED, "body tasks do not cover the tensor array", -1};
     std::vector<int32_t> rows(n + 1, 0);
     std::vector<uint16_t> wire_indices(static_cast<size_t>(recorded_graph.edge_count), 0);
     if (!graph_image_copy_array<int32_t>(
@@ -212,10 +223,12 @@ inline TemplateResult read_graph_template(
          )))
         return TemplateResult{TemplateStatus::MALFORMED, "the fanin rows do not decode", -1};
     const std::vector<int32_t> indices(wire_indices.begin(), wire_indices.end());
-    return build_graph_template(
+    const auto result = build_graph_template(
         shapes.data(), recorded_graph.task_count, rows.data(), indices.data(), recorded_graph.edge_count, worker_count,
         out
     );
+    if (result.status == TemplateStatus::OK) out->definition = GraphExecutionDefinition{object, layout};
+    return result;
 }
 
 }  // namespace simpler::percounter

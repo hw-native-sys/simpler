@@ -48,6 +48,8 @@ struct CalendarEventLayout {
     const std::vector<CalendarLocalJoin> &joins;
     const range_calendar_detail::CalendarWaitPlan &waits;
     const std::vector<CalendarRowProtocol> &protocol;
+    bool cluster_mix_timing{false};
+    const std::vector<bool> *cohort_timing_tasks{nullptr};
 };
 
 namespace calendar_detail {
@@ -414,7 +416,13 @@ inline bool replay_calendar_events(
                 graph.link(events.wait_gate, inputs_ready);
             }
             size_t start_permission = inputs_ready;
-            if (task.sync_start) {
+            // The software MIX join is cluster-local. A separate emitted
+            // hardware entry barrier remains a gate on every participating lane.
+            const bool cluster_mix =
+                execution != nullptr && execution->cluster_mix_timing &&
+                calendar_full_mix_cohort(task, cluster_count) &&
+                (execution->cohort_timing_tasks == nullptr || !(*execution->cohort_timing_tasks)[id]);
+            if (task.sync_start && !cluster_mix) {
                 graph.link(inputs_ready, events.cohort_start);
                 start_permission = events.cohort_start;
             }

@@ -126,6 +126,7 @@ inline TemplateResult gather_graph_inputs(
             out->section = view.section;
             out->section_bytes = std::max(out->section_bytes, graph_image_offset + recorded_graph.graph.total_bytes);
             out->layout.templates_bytes += sizeof(PercounterGraphTemplate);
+            out->layout.definitions_bytes += tmpl.definition_bytes();
             out->templates.push_back(std::move(tmpl));
             found = template_by_image_offset.emplace(graph_image_offset, out->templates.size() - 1).first;
         }
@@ -318,8 +319,11 @@ inline int publish_calendar_state(
         return PTO_RUNTIME_ERR_INTERNAL;
     }
     const bool simulated = std::strcmp(get_platform(), "a5sim") == 0;
-    for (auto &phase : phases)
+    for (auto &phase : phases) {
         phase.allow_cross_group_handoffs = !simulated;
+        for (auto &task : phase.tasks)
+            task.barrier_resources_available = true;
+    }
     {
         auto cache = std::static_pointer_cast<CalendarCache>(
             api->acquire_callable_calendar_cache(runtime->get_active_callable_id(), make_calendar_cache)
@@ -412,8 +416,19 @@ inline int publish_calendar_state(
             }
             auto initial = std::make_shared<CalendarPlan>();
             const bool whole_calendar = range_inputs.size() == 1 && graph_plan.invocation_count == 0;
+            const bool align_entry_mix =
+                phase.invocation >= 0 &&
+                std::any_of(phase.tasks.begin(), phase.tasks.end(), [cluster_count](const TaskInput &task) {
+                    return task.active_mask == 1 && task.fanin_count == 0 && !task.inline_completed &&
+                           !task.has_predicate && !task.may_defer &&
+                           static_cast<uint32_t>(task.block_num) < cluster_count &&
+                           static_cast<uint32_t>(task.block_num) * 4 >= cluster_count;
+                });
             if (!build_static_calendar(
-                    phase.tasks, cluster_count, {}, initial.get(), {.stable_mix_blocks = whole_calendar}
+                    phase.tasks, cluster_count, {}, initial.get(),
+                    {.stable_mix_blocks = whole_calendar || graph_plan.invocation_count != 0,
+                     .align_entry_mix = align_entry_mix,
+                     .prioritize_vector_fanin = phase.invocation >= 0}
                 ))
                 break;
             if (whole_calendar) {
@@ -427,6 +442,9 @@ inline int publish_calendar_state(
             sample->baseline = initial;
             sample->cluster_count = cluster_count;
             sample->allow_fused_fanins = whole_calendar;
+            sample->score_task_barriers = graph_plan.invocation_count != 0;
+            sample->align_entry_mix = align_entry_mix;
+            sample->prioritize_vector_fanin = phase.invocation >= 0;
             sample->allow_cross_group_handoffs = phase.allow_cross_group_handoffs;
             sample->key = std::move(key);
             sample->copy_tasks(phase.tasks);
@@ -439,7 +457,7 @@ inline int publish_calendar_state(
         }
         if (!build_range_calendar(
                 range_inputs, graph_plan, static_cast<uint32_t>(task_count), cluster_count, &calendar,
-                api->pmu_enabled() ? task_metadata.data() : nullptr
+                api->pmu_enabled() ? task_metadata.data() : nullptr, &inputs, CalendarGraphMode::ExpandedRows
             )) {
             LOG_ERROR("A5 calendar: could not plan execution ranges or completion counters");
             return PTO_RUNTIME_ERR_INTERNAL;
@@ -459,7 +477,8 @@ inline int publish_calendar_state(
     if (!plan_layout(
             task_count, block_total, &layout, cluster_count, mix_task_count, graph.layout, defer_rows,
             runtime->dev.chip_swimlane_level, calendar.uses_cluster_input_share,
-            calendar.has_task_timing ? static_cast<uint32_t>(worker_count) : 0
+            calendar.has_task_timing ? static_cast<uint32_t>(worker_count) : 0,
+            calendar.load<CalendarRangeHeader>(0).expansion_count == 0, calendar.barrier_control_tasks
         )) {
         LOG_ERROR("A5 HBG calendar: state layout overflow");
         return PTO_RUNTIME_ERR_INTERNAL;
@@ -595,9 +614,9 @@ inline int publish_calendar_state(
         }
         if (notifications.owner != nullptr) runtime->retain_pending_resource(std::move(notifications.owner));
         auto *host_calendar = region_at<std::byte>(host_base, calendar_offset);
-        std::memcpy(host_calendar, calendar.bytes.data(), calendar.bytes.size());
+        std::memcpy(host_calendar, calendar.bytes.data(), calendar.upload_bytes);
         runtime->add_pending_metadata(
-            static_cast<std::byte *>(device_state) + calendar_offset, host_calendar, calendar.bytes.size(),
+            static_cast<std::byte *>(device_state) + calendar_offset, host_calendar, calendar.upload_bytes,
             HostPhaseKind::Count, {}
         );
         for (size_t p = 0; log_cache_events && p < range_inputs.size(); ++p) {
@@ -611,9 +630,19 @@ inline int publish_calendar_state(
             );
         }
         LOG_TIMING(
-            "A5 calendar: completion_barriers=%u has_deferred_tasks=%u", calendar.barrier_count,
-            calendar_header.has_deferred_tasks
+            "A5 calendar: completion_barriers=%u phase_barriers=%u has_deferred_tasks=%u boundary_control_tasks=%u "
+            "ranges=%u next_range_prefetches=%u",
+            calendar.barrier_count, calendar_header.phase_barrier_count, calendar_header.has_deferred_tasks,
+            calendar.barrier_control_tasks, calendar_header.range_count, calendar.next_range_prefetches
         );
+        if (calendar_header.expansion_count != 0)
+            LOG_TIMING(
+                "A5 expanded calendar: graphs=%zu phases=%zu argument_jobs=%u row_chunks=%u "
+                "calendar_h2d_bytes=%zu calendar_state_gm_bytes=%" PRIu64 " definitions=%zu definition_bytes=%" PRIu64,
+                graph.invocations.size(), phases.size(), calendar_header.graph_job_count,
+                calendar_header.expansion_count, calendar.upload_bytes, allocation_size, graph.templates.size(),
+                layout.graph_definitions_bytes
+            );
         std::array<size_t, CALENDAR_FUSED_FANIN_MAX_PRODUCERS + 1> fusion_counts{};
         for (const auto &group : calendar.fused_fanins)
             ++fusion_counts[group.producer_count];

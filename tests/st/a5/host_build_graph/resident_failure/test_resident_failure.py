@@ -146,7 +146,13 @@ def _check_calendar_capture(raw, native_graph):
     assert metadata["scheduler_model"] == "calendar"
     events = parse_capture(raw["calendar_task_events"])
     assert events["dropped"] == events["unmatched_deferred_updates"] == 0
-    assert any(row["kind"] == "graph_ready_observed" for row in events["range_records"]) == native_graph
+    lifecycle = raw["aicpu_lifecycle_records"]
+    materializations = [row for row in lifecycle if "materialize_end_cycles" in row]
+    assert len(materializations) == int(native_graph)
+    if native_graph:
+        (graph,) = materializations
+        (start,) = (row["ready_publish_start_cycles"] for row in lifecycle if row.get("ready_publish_start_cycles"))
+        assert 0 < graph["materialize_start_cycles"] <= graph["materialize_end_cycles"] <= start
     epochs = {row["run_epoch"] for row in events["records"]}
     assert len(epochs) == 1
     return epochs.pop()

@@ -28,6 +28,8 @@ namespace simpler::percounter {
 
 struct CalendarPlan;
 
+enum class CalendarGraphMode { Sliced, ExpandedNotify, ExpandedMix, ExpandedRows };
+
 struct RangeCalendarInput {
     const CalendarPhase *phase;
     std::shared_ptr<const CalendarPlan> plan;
@@ -77,17 +79,25 @@ struct RangeCalendarImage {
     };
 
     std::vector<std::byte> bytes;
+    size_t upload_bytes{0};
     std::vector<WaitPatch> waits;
     std::vector<DispatchPatch> dispatches;
     std::vector<ExtraPatch> extras;
     std::vector<PhaseEnd> phase_ends;
     std::vector<RangeTail> tails;
+    struct ProgressDispatch {
+        uint32_t offset;
+        uint32_t phase;
+    };
+    std::vector<ProgressDispatch> progress_dispatches;
     std::vector<uint32_t> sample_offsets;
     std::vector<uint32_t> graph_shells;
     std::vector<FusedFanin> fused_fanins;
     std::vector<bool> barrier_only_completion;
     uint32_t barrier_kinds_offset{0};
     uint32_t barrier_count{0};
+    uint32_t barrier_control_tasks{0};
+    uint32_t next_range_prefetches{0};
     CalendarCompletionPlan completion;
     std::array<uint64_t, 3> sync_widths{};
     uint32_t phase_slot_count{0};
@@ -135,7 +145,8 @@ private:
 
 bool build_range_calendar(
     const std::vector<RangeCalendarInput> &inputs, const GraphPlanInput &graphs, uint32_t outer_count,
-    uint32_t clusters, RangeCalendarImage *out, const SchedulerTaskMetadata *pmu_outer_tasks = nullptr
+    uint32_t clusters, RangeCalendarImage *out, const SchedulerTaskMetadata *pmu_outer_tasks = nullptr,
+    const std::vector<TaskInput> *outer = nullptr, CalendarGraphMode graph_mode = CalendarGraphMode::Sliced
 );
 
 bool bind_range_calendar(

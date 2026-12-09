@@ -19,12 +19,15 @@ namespace simpler::percounter {
 bool evaluate_calendar_protocol(
     const CalendarPhase &phase, uint32_t clusters, const CalendarPlan &plan, const std::vector<CalendarRowCost> &costs,
     const CalendarEventCosts &events, uint64_t *prediction, bool allow_fused_fanins,
-    const range_calendar_detail::PreparedOrdinaryCalendar *prepared
+    const range_calendar_detail::PreparedOrdinaryCalendar *prepared, bool cluster_mix_timing,
+    const std::vector<bool> *cohort_timing_tasks
 ) {
     using namespace range_calendar_detail;
     // Verify the source placement before constructing its executable rows.
     calendar_detail::Shape shape;
-    if (prediction == nullptr || !calendar_detail::describe(phase.tasks, clusters, costs, &shape) ||
+    if (prediction == nullptr ||
+        (cohort_timing_tasks != nullptr && cohort_timing_tasks->size() != phase.tasks.size()) ||
+        !calendar_detail::describe(phase.tasks, clusters, costs, &shape) ||
         !calendar_detail::validate_calendar_layout(phase.tasks, clusters, shape, plan))
         return false;
     PreparedOrdinaryCalendar fallback;
@@ -71,7 +74,8 @@ bool evaluate_calendar_protocol(
                        next.mix_delta == 0 && next.wait_count == 0 && (next.flags & CALENDAR_EXEC_SEPARATE_INPUT) == 0;
         }
     }
-    const CalendarEventLayout executable{layout.rows, layout.joins, layout.barrier_waits, rows};
+    const CalendarEventLayout executable{layout.rows, layout.joins,       layout.barrier_waits,
+                                         rows,        cluster_mix_timing, cohort_timing_tasks};
     return calendar_detail::replay_calendar_events(
         phase.tasks, clusters, plan, costs, shape, events, *prediction, allow_fused_fanins, &executable
     );

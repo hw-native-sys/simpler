@@ -545,6 +545,28 @@ TEST(GraphExecutionArguments, MaterializationWritesTheOnlyScalarStorage) {
     }
 }
 
+TEST(GraphExecutionArguments, ParallelRangesCanBindInReverseOrder) {
+    const auto recorded_image = make_test_graph_image(0x1234, 0x1000);
+    const TestGraphImageObject object(recorded_image);
+    for (uint64_t scalar : {17U, 93U}) {
+        OuterHeap heap(recorded_image, 0xa5, GraphArgumentStorage::KERNEL_ARGUMENTS);
+        auto *execution = heap.initialize_execution(object, 0x2000, scalar);
+        ASSERT_NE(execution, nullptr);
+        ASSERT_TRUE(graph_execution_validate_parallel_arguments(*execution, heap.image()));
+        auto &outer = *execution->outer_slot;
+        EXPECT_FALSE(graph_execution_materialize_range(outer, *execution, heap.image(), 2, 1));
+        ASSERT_TRUE(graph_execution_materialize_range(outer, *execution, heap.image(), 1, 1));
+        EXPECT_EQ(graph_execution_phase(*execution), GraphExecutionPhase::SUBMITTED);
+        ASSERT_TRUE(graph_execution_materialize_range(outer, *execution, heap.image(), 0, 1));
+        EXPECT_EQ(graph_execution_phase(*execution), GraphExecutionPhase::MATERIALIZED);
+        EXPECT_EQ(execution->constructed_tasks, 2);
+        const auto &first = execution->task_at(0).payload;
+        const auto &second = execution->task_at(1).payload;
+        EXPECT_EQ(execution->kernel_arguments(0)[first.tensor_count], scalar);
+        EXPECT_EQ(execution->kernel_arguments(1)[second.tensor_count], 18U);
+    }
+}
+
 TEST(GraphExecutionArguments, AliasedPackedOutputsKeepPrivateExecutionArguments) {
     const auto recorded_image = make_test_graph_image(0x1234, 0);
     const TestGraphImageObject object(recorded_image);
