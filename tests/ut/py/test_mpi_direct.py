@@ -79,15 +79,20 @@ def _topology_dict(*, second_host: str = "host-a") -> dict:
     }
 
 
-def test_l4_deployment_declares_callable_targets_before_init():
+@pytest.mark.parametrize("runtime", ["tensormap_and_ringbuffer", "host_build_graph"])
+def test_l4_deployment_declares_callable_targets_before_init(runtime):
     declaration = {
         "controller_host": "192.0.2.10",
         "children": [
-            {"host": "192.0.2.20", "device_ids": [4], "platform": "a2a3sim"},
+            {"host": "192.0.2.20", "device_ids": [4], "platform": "a2a3sim", "runtime": runtime},
             {"host": "192.0.2.10", "device_ids": [4], "platform": "a2a3sim"},
         ],
     }
     with Worker(level=4, deployment=declaration) as worker:
+        launch = worker._owned_mpi_launch
+        assert launch is not None
+        child = launch.topology.children_of(0)[0]
+        assert child.runtime == launch.topology.children_of(child.rank)[0].runtime == runtime
         declaration["children"].clear()
         worker.register(RemoteCallable("app:dispatch"), workers=[0, 1])
         with pytest.raises(ValueError, match="workers must name"):
@@ -168,6 +173,29 @@ def test_standalone_l3_keeps_all_l2_placements_in_mpi():
         assert [(spec.rank, spec.worker_id, spec.level) for spec in topology.executors] == [(1, 0, 2), (2, 1, 2)]
         assert tuple(spec.host for spec in topology.executors) == hosts
         assert load_runtime_manifest_data(topology.runtime_manifest(27)) == (topology, 27)
+
+
+def test_subworker_rank_follows_its_parent_without_renumbering_devices():
+    from simpler.mpi_direct_topology import build_l4_mpi_topology  # noqa: PLC0415
+
+    topology = build_l4_mpi_topology(
+        {
+            "controller_host": "192.0.2.1",
+            "children": [
+                {"host": "192.0.2.2", "device_ids": [5, 4], "device_ips": [None, "192.0.2.1"], "num_sub_workers": 1}
+            ],
+        },
+        num_sub_workers=1,
+    )
+    parsed = MpiDirectTopology.from_dict(topology)
+    child, root_cpu = parsed.children_of(0)
+    assert (root_cpu.role, root_cpu.host) == ("SUB", "192.0.2.1")
+    assert parsed.device_members(child) == ((5, "192.0.2.2", 0), (4, "192.0.2.1", 1))
+    nested_cpu = parsed.children_of(child.rank)[2]
+    assert (nested_cpu.role, nested_cpu.host) == ("SUB", child.host)
+    topology["executor_ranks"][root_cpu.rank - 1]["host"] = child.host
+    with pytest.raises(ValueError, match="must share its .*parent's host"):
+        MpiDirectTopology.from_dict(topology, require_grouped_hosts=False)
 
 
 def test_l4_topology_resolves_nested_l2_by_parent_instead_of_host():
@@ -1182,6 +1210,24 @@ def test_executor_preserves_fatal_loop_error_and_still_reports_close_result(monk
     assert "release failed" in reporter.finish.call_args.args[0][0]
 
 
+def test_executor_reports_unconfirmed_provider_cleanup_without_finalizing_device(monkeypatch):
+    topology = MpiDirectTopology.from_dict(_topology_dict())
+    worker, reporter, channel = Mock(), Mock(), Mock()
+    error = RuntimeError("MPI job is closing")
+    monkeypatch.setattr(runtime_mod, "_ExecutorFrameSocket", lambda *_args: channel)
+
+    def loop(*_args, cleanup_errors, **_kwargs):
+        cleanup_errors.append(remote_l3_session.ProviderRegionDrainUnconfirmed("Host unmap not acknowledged"))
+        raise error
+
+    monkeypatch.setattr(remote_l3_session, "_run_command_loop", loop)
+    with pytest.raises(RuntimeError, match="MPI job is closing"):
+        runtime_mod._run_executor(None, None, topology, 1, topology.executors[0], worker, reporter)
+    worker.close.assert_not_called()
+    assert "Host unmap not acknowledged" in reporter.finish.call_args.args[0][0]
+    channel.close.assert_called_once()
+
+
 @pytest.mark.parametrize("external_controller", [False, True])
 def test_nested_l3_reports_heartbeat_reader_failure_to_external_supervisor(monkeypatch, external_controller):
     topology = MpiDirectTopology.from_dict(_topology_dict())
@@ -1576,7 +1622,10 @@ def test_health_timeout_is_independent_of_native_command_timeout(
         progress.assert_called_once_with(mpi, world, context._hub, health_timeout, failure=None)
         assert native.add_remote_l3_mpi.call_count == len(topology.executors)
         assert all(call.args[-2:] == (command_timeout, 3) for call in native.add_remote_l3_mpi.call_args_list)
-        assert all(call.kwargs == {"stage_l3_host_buffers": False} for call in native.add_remote_l3_mpi.call_args_list)
+        assert all(
+            call.kwargs == {"stage_l3_host_buffers": False, "stage_l2_host_none": False}
+            for call in native.add_remote_l3_mpi.call_args_list
+        )
     finally:
         worker._worker = None
         worker.close()

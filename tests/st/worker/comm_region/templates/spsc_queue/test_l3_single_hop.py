@@ -40,80 +40,85 @@ from ._helpers import (
 @pytest.mark.device_count(1)
 @pytest.mark.runtime("tensormap_and_ringbuffer")
 @pytest.mark.manual(["a2a3"])
-def test_l3_single_hop(st_platform, st_device_ids):
-    worker, chip_handle = make_l3_worker(st_platform, int(st_device_ids[0]))
+@pytest.mark.parametrize("transport", ["mailbox", "mpi"])
+def test_l3_single_hop(st_platform, st_device_ids, transport):
+    if transport == "mpi" and st_platform not in ("a2a3", "a2a3sim"):
+        pytest.skip("this Direct MPI queue case requires A2/A3 TMR")
+    worker, chip_handle = make_l3_worker(
+        st_platform, int(st_device_ids[0]), l2_transport=None if transport == "mpi" else transport
+    )
     primary = None
     try:
-
-        def orch(orch_handle, _args, cfg):
-            queue = create_queue(orch_handle)
-            layout = queue.layout
-
-            for _ in range(_QUEUE_DEPTH):
-                assert queue.input.try_enqueue(_SMALL_ECHO, len(_SMALL_ECHO)) is True
-            assert queue.input.try_enqueue(_SMALL_ECHO, len(_SMALL_ECHO)) is False
-            assert queue.output.try_peek() is None
-
-            submit_queue(orch_handle, chip_handle, queue, cfg)
-            for _ in range(_QUEUE_DEPTH):
-                opcode, payload, _offset = drain_message(queue)
-                assert opcode is WorkerChipQueueOpcode.DATA
-                assert payload == _SMALL_ECHO
-            assert queue.output.try_peek() is None
-
-            wrap_messages = [wrap_payload(seed) for seed in range(3)]
-            wrap_offsets = []
-            for payload in wrap_messages:
-                enqueue_bytes(queue, payload)
-                opcode, got, offset = drain_message(queue)
-                assert opcode is WorkerChipQueueOpcode.DATA
-                assert got == payload
-                wrap_offsets.append(offset)
-            assert wrap_offsets[1] > wrap_offsets[0]
-            assert wrap_offsets[2] == layout.output_arena_offset
-
-            queue.input.enqueue(None, nbytes=0, timeout=_TIMEOUT_S)
-            opcode, payload, offset = drain_message(queue)
-            assert opcode is WorkerChipQueueOpcode.DATA
-            assert payload == b""
-            assert offset == 0
-
-            err1 = error_payload(b"e1")
-            echo = echo_payload(b"ok")
-            err2 = error_payload(b"e2")
-            enqueue_bytes(queue, err1)
-            opcode, payload, _offset = drain_message(queue)
-            assert opcode is WorkerChipQueueOpcode.ERROR
-            assert payload == err1
-            enqueue_bytes(queue, echo)
-            opcode, payload, _offset = drain_message(queue)
-            assert opcode is WorkerChipQueueOpcode.DATA
-            assert payload == echo
-            enqueue_bytes(queue, err2)
-            opcode, payload, _offset = drain_message(queue)
-            assert opcode is WorkerChipQueueOpcode.ERROR
-            assert payload == err2
-
-            compute = compute_payload(3.0)
-            enqueue_bytes(queue, compute)
-            opcode, payload, _offset = drain_message(queue)
-            assert opcode is WorkerChipQueueOpcode.DATA
-            assert payload == expected_compute_payload(3.0)
-
-            queue.request_stop(timeout=_TIMEOUT_S)
-            assert queue.input.try_enqueue(_SMALL_ECHO, len(_SMALL_ECHO)) is False
-            opcode, payload, _offset = drain_message(queue)
-            assert opcode is WorkerChipQueueOpcode.DATA
-            assert payload == _POST_STOP_MARKER
-            assert queue.output.try_peek() is None
-
-            queue.free()
-            with pytest.raises(RuntimeError):
-                queue.input.try_enqueue(_SMALL_ECHO, len(_SMALL_ECHO))
-
-        worker.run(orch, args=None, config=stream_config())
+        worker.run(lambda orch, _, cfg: check_spsc_queue(orch, chip_handle, cfg), config=stream_config())
     except BaseException as exc:
         primary = exc
         raise
     finally:
         close_owned_workers(primary, worker)
+
+
+def check_spsc_queue(orch_handle, chip_handle, cfg):
+    queue = create_queue(orch_handle)
+    layout = queue.layout
+
+    for _ in range(_QUEUE_DEPTH):
+        assert queue.input.try_enqueue(_SMALL_ECHO, len(_SMALL_ECHO)) is True
+    assert queue.input.try_enqueue(_SMALL_ECHO, len(_SMALL_ECHO)) is False
+    assert queue.output.try_peek() is None
+
+    submit_queue(orch_handle, chip_handle, queue, cfg)
+    for _ in range(_QUEUE_DEPTH):
+        opcode, payload, _offset = drain_message(queue)
+        assert opcode is WorkerChipQueueOpcode.DATA
+        assert payload == _SMALL_ECHO
+    assert queue.output.try_peek() is None
+
+    wrap_messages = [wrap_payload(seed) for seed in range(3)]
+    wrap_offsets = []
+    for payload in wrap_messages:
+        enqueue_bytes(queue, payload)
+        opcode, got, offset = drain_message(queue)
+        assert opcode is WorkerChipQueueOpcode.DATA
+        assert got == payload
+        wrap_offsets.append(offset)
+    assert wrap_offsets[1] > wrap_offsets[0]
+    assert wrap_offsets[2] == layout.output_arena_offset
+
+    queue.input.enqueue(None, nbytes=0, timeout=_TIMEOUT_S)
+    opcode, payload, offset = drain_message(queue)
+    assert opcode is WorkerChipQueueOpcode.DATA
+    assert payload == b""
+    assert offset == 0
+
+    err1 = error_payload(b"e1")
+    echo = echo_payload(b"ok")
+    err2 = error_payload(b"e2")
+    enqueue_bytes(queue, err1)
+    opcode, payload, _offset = drain_message(queue)
+    assert opcode is WorkerChipQueueOpcode.ERROR
+    assert payload == err1
+    enqueue_bytes(queue, echo)
+    opcode, payload, _offset = drain_message(queue)
+    assert opcode is WorkerChipQueueOpcode.DATA
+    assert payload == echo
+    enqueue_bytes(queue, err2)
+    opcode, payload, _offset = drain_message(queue)
+    assert opcode is WorkerChipQueueOpcode.ERROR
+    assert payload == err2
+
+    compute = compute_payload(3.0)
+    enqueue_bytes(queue, compute)
+    opcode, payload, _offset = drain_message(queue)
+    assert opcode is WorkerChipQueueOpcode.DATA
+    assert payload == expected_compute_payload(3.0)
+
+    queue.request_stop(timeout=_TIMEOUT_S)
+    assert queue.input.try_enqueue(_SMALL_ECHO, len(_SMALL_ECHO)) is False
+    opcode, payload, _offset = drain_message(queue)
+    assert opcode is WorkerChipQueueOpcode.DATA
+    assert payload == _POST_STOP_MARKER
+    assert queue.output.try_peek() is None
+
+    queue.free()
+    with pytest.raises(RuntimeError):
+        queue.input.try_enqueue(_SMALL_ECHO, len(_SMALL_ECHO))

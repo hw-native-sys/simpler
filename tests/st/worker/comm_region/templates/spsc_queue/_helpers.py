@@ -109,10 +109,10 @@ def close_owned_workers(primary: BaseException | None, *workers: Any) -> None:
         raise first_cleanup
 
 
-def make_l3_worker(platform: str, device_id: int) -> tuple[Worker, Any]:
+def make_l3_worker(platform: str, device_id: int, *, l2_transport: str | None = "mailbox") -> tuple[Worker, Any]:
     worker = Worker(
         level=3,
-        l2_transport="mailbox",
+        l2_transport=l2_transport,
         device_ids=[int(device_id)],
         num_sub_workers=0,
         platform=platform,

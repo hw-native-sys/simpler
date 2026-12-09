@@ -1734,6 +1734,26 @@ def test_onboard_store_creates_two_independent_vmm_handles_and_zeros_only_counte
     assert _region_vmm_inspect(counter_handle).present is False
 
 
+def test_mpi_store_retries_only_unfinished_vmm_stages(fake_vmm):
+    from _task_interface import (  # pyright: ignore[reportMissingImports]
+        _region_vmm_test_fail_stage,
+        _region_vmm_test_issued_ops,
+        _region_vmm_test_reset_hooks,
+    )
+
+    store = ProviderRegionStore(_onboard_context(5), _identity_allocator(), retry_release=True)
+    resource_id = store.allocate_and_export(_allocation_spec()).provider_resource_id
+    _region_vmm_test_reset_hooks()
+    _region_vmm_test_fail_stage("physical_free", "before")
+    assert store.release(resource_id).status is ProviderReleaseStatus.CLEANUP_INCOMPLETE
+    assert store.holds_resources
+    assert _region_vmm_test_issued_ops().count("unmap") == 2
+    _region_vmm_test_reset_hooks()
+    assert store.release(resource_id).status is ProviderReleaseStatus.RELEASED
+    assert _region_vmm_test_issued_ops() == ["bind_device", "physical_free"]
+    assert not store.holds_resources
+
+
 def test_closed_dispatcher_routes_onboard_vmm_window_to_vmm_allocation():
     payload = comm_provider_module._closed_part_dispatcher(
         _onboard_context(),

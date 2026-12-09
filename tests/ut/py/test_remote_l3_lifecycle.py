@@ -105,6 +105,59 @@ def test_command_loop_preserves_runtime_error_and_collects_buffer_release_errors
     assert cleanup_errors == ([release_error] if release_fails else [])
 
 
+@pytest.mark.parametrize("shutdown", [False, True])
+def test_mpi_provider_loop_sweeps_only_after_ordered_shutdown(monkeypatch, shutdown):
+    store = Mock(holds_resources=True, sweep=Mock(return_value=()))
+    worker = Mock(level=2)
+    manifest = _manifest(
+        remote_worker_level=2,
+        rank=1,
+        device_ids=[4],
+        mpi_worker_path="L3/L2[0]",
+        runtime="tensormap_and_ringbuffer",
+    )
+    command = SimpleNamespace(
+        header=wire.FrameHeader(wire.FrameType.CONTROL, 1, 0, 1),
+        payload=b"",
+    )
+    end = (
+        SimpleNamespace(header=wire.FrameHeader(wire.FrameType.SHUTDOWN, 1, 0, 0))
+        if shutdown
+        else RuntimeError("MPI job is closing")
+    )
+    monkeypatch.setattr(remote_l3_session, "read_frame", Mock(side_effect=[command, end]))
+    monkeypatch.setattr(remote_l3_session, "send_frame", Mock())
+    monkeypatch.setattr(remote_l3_session, "_control_result_reply", Mock())
+    monkeypatch.setattr(remote_l3_session, "ProviderRegionStore", Mock(return_value=store))
+    monkeypatch.setattr(remote_l3_session, "handle_terminal_delegated_region", Mock())
+    monkeypatch.setattr(
+        remote_l3_session,
+        "parse_request",
+        Mock(return_value=SimpleNamespace(provider_path=b"L3/L2[0]")),
+    )
+    monkeypatch.setattr(
+        remote_l3_session,
+        "decode_control",
+        Mock(
+            return_value=SimpleNamespace(
+                control_name=wire.ControlName.DELEGATED_REGION,
+                command_bytes=b"",
+                control_version=1,
+            )
+        ),
+    )
+    cleanup_errors = []
+    if shutdown:
+        remote_l3_session._run_command_loop(Mock(), manifest, worker, cleanup_errors=cleanup_errors)
+        store.sweep.assert_called_once()
+        assert not cleanup_errors
+    else:
+        with pytest.raises(RuntimeError, match="MPI job is closing"):
+            remote_l3_session._run_command_loop(Mock(), manifest, worker, cleanup_errors=cleanup_errors)
+        store.sweep.assert_not_called()
+        assert isinstance(cleanup_errors[0], remote_l3_session.ProviderRegionDrainUnconfirmed)
+
+
 def test_read_runner_ready_times_out_without_payload():
     ready_r, ready_w = os.pipe()
     try:

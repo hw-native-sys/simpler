@@ -286,7 +286,7 @@ def _startup_gate(  # noqa: PLR0912 -- one owner validates bootstrap, readiness 
                 raise RuntimeError(f"MPI job exited before startup gate completed (status {proc.returncode})")
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                if not topology.uses_direct_l2:
+                if not topology.uses_native_progress:
                     raise TimeoutError("MPI startup gate timed out waiting for all ranks")
                 missing = sorted(set(range(first_rank, topology.world_size)).difference(peers))
                 failure = TimeoutError(
@@ -471,7 +471,7 @@ def run_supervisor(
     for compact entries follow their original L3 ranks through the expansion.
     """
     topology, rank_map = _load_launch_topology(topology_path, expand_l2)
-    if external_controller is not None and (not topology.uses_direct_l2 or startup_by_rank is not None):
+    if external_controller is not None and (not topology.uses_native_progress or startup_by_rank is not None):
         raise ValueError("external MPI controllers require a Direct MPI L2 topology without rank bootstrap records")
     control, external_session_id = external_controller or (None, 0)
     first_rank = int(control is not None)
@@ -498,7 +498,7 @@ def run_supervisor(
     job_id = secrets.token_hex(16)
     ledger = MpiDirectCleanupLedger(topology, job_id, session_id)
     try:
-        coordinate_failure = topology.uses_direct_l2
+        coordinate_failure = topology.uses_native_progress
         with (
             _job_termination_handlers(),
             _CleanupReceiver(topology.controller_host, gate_token, ledger, coordinate_failure) as receiver,

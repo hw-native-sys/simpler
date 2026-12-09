@@ -107,7 +107,7 @@ public:
     void add_remote_l3_mpi(
         int32_t worker_id, uint64_t session_id, const std::string &transport_name,
         const std::shared_ptr<class MpiDirectTransportHub> &hub, double attach_timeout_s, double runtime_timeout_s,
-        int32_t remote_worker_level = 3, bool stage_l3_host_buffers = false
+        int32_t remote_worker_level = 3, bool stage_l3_host_buffers = false, bool stage_l2_host_none = false
     );
 
     void set_transport_progress(std::shared_ptr<SchedulerTransportProgress> progress);

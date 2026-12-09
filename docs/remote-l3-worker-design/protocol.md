@@ -149,7 +149,16 @@ TASK frames carry the raw digest from the submitted parent-facing
 `TaskArgs` tags. For a staged Host argument sent to a nested Direct MPI L3,
 `HOST_INLINE_L3_ARGS` also carries the tag so the receiver can restore it for
 inner orchestration.
-A TASK frame always resolves `callable_hash_digest` in the remote TASK
+A same-host Direct MPI CPU SubWorker uses the TASK frame header and carries the
+callable digest followed by the versioned local Tensor argument blob. CPU
+arguments use shared Host backing descriptors. The CPU rank attaches those
+backings for the invocation and closes its mappings before returning completion.
+The parent Scheduler retains the original tensor identities and dependencies.
+The ordered MPI_SUB_CONTROL command carries the Python callable registration or
+unregistration before dispatch. CPU ranks are deployed with their direct
+parent and do not carry devices or participate in Fabric domains.
+
+A remote L3 TASK frame resolves `callable_hash_digest` in the remote TASK
 dispatcher registry. The dispatcher is not a Worker: it resolves the digest to
 its private orchestration callable slot, materializes the remote arguments, and
 then invokes the embedded `inner_worker = Worker(level=3)`. The endpoint uses
@@ -280,6 +289,9 @@ Rules:
   that bits 2–3 carry `TensorTransfer` (`NONE` or `H2D`) and bits 4–6 carry
   `TensorArgType`. The receiving L3 advertises this support in HELLO and
   restores both values before invoking its orchestration.
+  A Direct MPI A2/A3 `host_build_graph` L2 also accepts this metadata with
+  `NONE` so its Host graph can read a staged control tensor. The CHIP
+  signature supplies the copy direction and the corresponding wire tag.
 - For non-`HOST_INLINE` descriptors, `inline_payload_len` must be zero.
 - A tensor owned by endpoint 3 cannot be submitted to endpoint 5 unless the
   parent has first created an imported peer handle through `IMPORT_BUFFER`.

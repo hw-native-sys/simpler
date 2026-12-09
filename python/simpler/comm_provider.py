@@ -823,16 +823,26 @@ class VmmAllocation:
         self._release_once_count += 1
         if self._release_once_count > 1:
             return self._first_cleanup_failure
+        return self._release_vmm()
+
+    def retry_release(self) -> ProviderCleanupFailure | None:
+        self._first_cleanup_failure = None
+        return self._release_vmm(retry_safe_only=True)
+
+    def _release_vmm(self, *, retry_safe_only: bool = False) -> ProviderCleanupFailure | None:
         if self._handle is None:
             return None
         try:
-            _region_vmm_release(self._handle)
+            if retry_safe_only:
+                _region_vmm_release(self._handle, retry_safe_only=True)
+            else:
+                _region_vmm_release(self._handle)
         except BaseException as exc:
             self._record_cleanup_failure("release", exc)
             return self._first_cleanup_failure
         self._handle = None
         self._mapping_available = False
-        return self._first_cleanup_failure
+        return None
 
     def _record_cleanup_failure(self, step: str, exc: BaseException) -> None:
         cause = RegionCleanupCause.INTERRUPTED if _interrupt_like(exc) else RegionCleanupCause.BACKEND_ERROR
@@ -960,6 +970,10 @@ class ProviderRegionResource:
         self.local_views: dict[RegionPartKind, RegionPartLocalView] = {}
 
 
+class ProviderRegionDrainUnconfirmed(RuntimeError):
+    """Provider memory is still owned and device teardown must not claim cleanup."""
+
+
 class ProviderRegionStore:
     """Provider-agent physical ownership authority for one store incarnation."""
 
@@ -968,6 +982,7 @@ class ProviderRegionStore:
         context: RegionAllocationContext,
         identity_allocator: EndpointBufferIdentityAllocator,
         *,
+        retry_release: bool = False,
         _shell_factory: ShellFactory | None = None,
     ) -> None:
         if not isinstance(context, RegionAllocationContext):
@@ -982,6 +997,7 @@ class ProviderRegionStore:
         self._next_provider_resource_id = 1
         self._resources: dict[int, ProviderRegionResource] = {}
         self._shell_factory = _closed_part_dispatcher if _shell_factory is None else _shell_factory
+        self._retry_release = retry_release
 
     @property
     def context(self) -> RegionAllocationContext:
@@ -1089,7 +1105,8 @@ class ProviderRegionStore:
         return view
 
     def release(self, provider_resource_id: int) -> ProviderReleaseResult:
-        self._require_open()
+        if not (self._retry_release and self._state is ProviderRegionStoreState.CLOSE_FAILED):
+            self._require_open()
         resource_id = self._require_resource_id(provider_resource_id)
         classified = self._classify_absent_id(resource_id)
         if classified is not None:
@@ -1399,9 +1416,15 @@ class ProviderRegionStore:
             part = resource.parts.get(kind)
             if part is None or part.state is ProviderPartResourceState.RELEASED:
                 continue
+            retrying = part.state is ProviderPartResourceState.CLEANUP_PENDING
+            if retrying and not (self._retry_release and isinstance(part.allocation, VmmAllocation)):
+                continue
             part.state = ProviderPartResourceState.CLEANUP_PENDING
             try:
-                returned = part.allocation.release_once()
+                if retrying and isinstance(part.allocation, VmmAllocation):
+                    returned = part.allocation.retry_release()
+                else:
+                    returned = part.allocation.release_once()
             except BaseException as exc:
                 part.cleanup_failure = _cleanup_failure_from_exception(kind, exc)
                 continue

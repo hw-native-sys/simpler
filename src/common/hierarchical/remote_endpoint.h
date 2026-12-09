@@ -228,7 +228,7 @@ public:
     RemoteL3Endpoint(
         int32_t worker_id, uint64_t session_id, std::string transport_name,
         std::unique_ptr<RemoteL3Transport> transport, WorkerEndpointKind endpoint_kind = WorkerEndpointKind::REMOTE_L3,
-        bool stage_l3_host_buffers = false
+        bool stage_l3_host_buffers = false, bool stage_l2_host_none = false
     );
 
     const WorkerEndpointCaps &caps() const override { return caps_; }
@@ -240,6 +240,9 @@ public:
     void request_peer_cancel(RunId run_id) override;
     void shutdown_child() override;
     void control_prepare(const uint8_t *digest) override;
+    void control_generic(
+        uint64_t sub_cmd, const char *shm_name, size_t payload_size, double timeout_s, const uint8_t *digest
+    ) override;
     uint64_t control_committed_device_memory() override;
     DeviceMemoryInfo control_device_memory_info() override;
     DfxFlushReport control_dfx_flush(double timeout_s) override;

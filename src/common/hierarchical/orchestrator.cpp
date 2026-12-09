@@ -1699,7 +1699,10 @@ void Orchestrator::validate_remote_sidecars(
         }
         if (stages_host) {
             const auto *endpoint = manager_->get_worker_by_id(WorkerType::NEXT_LEVEL, eligible_worker_ids[g].front());
-            (void)remote_l3::plan_host_staging(args, sidecar, endpoint->caps().kind == WorkerEndpointKind::REMOTE_L3);
+            const auto &caps = endpoint->caps();
+            (void)remote_l3::plan_host_staging(
+                args, sidecar, caps.kind == WorkerEndpointKind::REMOTE_L3, caps.supports_host_none
+            );
         }
     }
 }

@@ -35,7 +35,7 @@ from .mpi_direct_runtime import (
     _make_hub,
     _native_progress_type,
 )
-from .mpi_direct_topology import MpiDirectTopology, _normalize_device_ips, build_l3_mpi_topology
+from .mpi_direct_topology import MpiDirectTopology, _normalize_device_ips, build_l3_mpi_topology, supports_a3_direct_mpi
 
 _T = TypeVar("_T")
 _mpi: Any = None
@@ -193,8 +193,10 @@ class _WorkerMpiLaunch:
         host, placement = _resolve_device_placement(config.get("device_ids", ()), device_ips, controller_host)
         platform = config.get("platform", "a2a3")
         runtime = config.get("runtime", "tensormap_and_ringbuffer")
-        if platform not in ("a2a3", "a2a3sim"):
-            raise ValueError("automatic MPI launch requires platform a2a3 or a2a3sim")
+        if not supports_a3_direct_mpi(platform, runtime):
+            raise ValueError(
+                "automatic MPI launch requires a2a3 or a2a3sim with a tensor-map or host-built graph runtime"
+            )
         profile = "sim" if platform == "a2a3sim" else "a3-fabric-v1"
         if config.get("comm_profile", profile) != profile:
             raise ValueError("Worker.comm_profile does not match the MPI deployment platform")
@@ -205,10 +207,12 @@ class _WorkerMpiLaunch:
             runtime=runtime,
             comm_profile=profile,
             global_device_ranks=tuple(config.get("global_device_ranks", ())),
+            num_sub_workers=config.get("num_sub_workers", 0),
         )
         if config.get("enable_sdma", False):
             for executor in deployment["executor_ranks"]:
-                executor["enable_sdma"] = True
+                if executor["level"] == 2:
+                    executor["enable_sdma"] = True
         if config.get("collect_across_runs", False):
             for executor in deployment["executor_ranks"]:
                 executor["collect_across_runs"] = True

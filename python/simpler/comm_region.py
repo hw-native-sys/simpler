@@ -13,9 +13,10 @@ from __future__ import annotations
 import ctypes
 import itertools
 import threading
+from _thread import LockType
 from collections.abc import Iterator
-from contextlib import contextmanager
-from dataclasses import dataclass
+from contextlib import contextmanager, nullcontext
+from dataclasses import dataclass, field
 from enum import Enum, IntEnum
 from typing import Any
 
@@ -27,7 +28,9 @@ from _task_interface import (  # pyright: ignore[reportMissingImports]
     _region_counter_notify,
     _region_counter_test,
     _region_counter_wait,
+    _worker_host_mapped_region_bind_device,
     _worker_host_mapped_region_close,
+    _worker_host_mapped_region_close_owner,
     _worker_host_mapped_region_mapped_base,
 )
 
@@ -51,6 +54,9 @@ from .comm_endpoints import (
     SingleOwnerPlan,
     UnsupportedRegionPlan,
     parse_endpoint_path,
+)
+from .comm_endpoints import (
+    RegionPartKind as PlannedRegionPartKind,
 )
 from .comm_provider import (
     ProviderReleaseStatus,
@@ -85,6 +91,7 @@ class _RegionPartAttachment:
         self.part = RegionPartKind(part)
         self.descriptor = descriptor
         self.native_lease = native_lease
+        self.import_owner: str | None = None
         self._closed = False
 
     @property
@@ -94,15 +101,11 @@ class _RegionPartAttachment:
     def close(self) -> None:
         if self._closed:
             return
+        if self.native_lease is None and self.import_owner is not None:
+            _worker_host_mapped_region_close_owner(self.import_owner)
+        else:
+            _close_native_lease(self.native_lease)
         self._closed = True
-        lease = self.native_lease
-        if lease is None:
-            return
-        closer = getattr(lease, "close", None)
-        if closer is not None:
-            closer()
-            return
-        _worker_host_mapped_region_close(int(lease))
 
 
 _GENERATION_COUNTER = itertools.count(1)
@@ -363,6 +366,7 @@ class DelegatedSingleOwnerRegionShape:
     provider_path: bytes
     first_hop_child_id: int
     provider_device_id: int
+    provider_platform: str
 
     @property
     def worker_id(self) -> int:
@@ -387,6 +391,18 @@ def _require_session_instance_id(value: object) -> bytes:
     return raw
 
 
+@dataclass
+class _RegionReleaseReceipt:
+    transaction_id: int
+    committed: bool = False
+
+
+@dataclass
+class _MpiRegionReleaseLane:
+    lock: LockType = field(default_factory=threading.Lock)
+    receipt: _RegionReleaseReceipt | None = None
+
+
 class RegionInstanceRegistry:
     """Strong reachability for consumer instances. Not an ID-addressed data path."""
 
@@ -397,6 +413,12 @@ class RegionInstanceRegistry:
         self._next_delegated_transaction_id: int = 1
         self._delegated_admission_closed: bool = False
         self._delegated_allocate_dispatch_lock = threading.Lock()
+        self._mpi_release_lanes: dict[tuple[bytes, bytes], _MpiRegionReleaseLane] = {}
+
+    def _mpi_release_lane(self, session: bytes, path: bytes) -> _MpiRegionReleaseLane:
+        key = (session, path)
+        lane = self._mpi_release_lanes.get(key)
+        return lane if lane is not None else self._mpi_release_lanes.setdefault(key, _MpiRegionReleaseLane())
 
     def close_delegated_admission(self) -> None:
         self._delegated_admission_closed = True
@@ -467,15 +489,16 @@ class RegionInstanceRegistry:
     def sweep(self) -> None:
         errors: list[BaseException] = []
         for instance in tuple(self._instances.values()):
-            if not instance._close_attempted and instance._state not in (
-                RegionInstanceState.CLOSED,
-                RegionInstanceState.CLOSE_FAILED,
+            if instance._has_retryable_cleanup() or (
+                not instance._close_attempted
+                and instance._state not in (RegionInstanceState.CLOSED, RegionInstanceState.CLOSE_FAILED)
             ):
                 try:
-                    instance._close_owned(poison_on_error=True)
+                    instance._close_owned(poison_on_error=True, retry_cleanup=True)
                 except BaseException as exc:  # noqa: BLE001
                     errors.append(exc)
-            self._retire(id(instance))
+            if not instance._has_retryable_cleanup():
+                self._retire(id(instance))
         if errors:
             raise errors[0]
 
@@ -539,6 +562,7 @@ class RegionInstance:
         self.provider = shape.provider
         self.consumer = shape.consumer
         self.worker_id = int(shape.worker_id)
+        self._mpi_provider = self.worker_id in getattr(ctx.worker, "_mpi_direct_worker_ids", ())
         self.generation = next(_GENERATION_COUNTER)
         self.diagnostic_label = (
             f"{self.consumer.path} {self.consumer.deployment.value} -> "
@@ -558,13 +582,12 @@ class RegionInstance:
         self._delegated_transaction_id: int = 0
         self._delegated_provider_path: bytes | None = None
         self._delegated_allocation_committed: bool = False
-        self._delegated_release_edge: bool = False
+        self._release_receipt: _RegionReleaseReceipt | None = None
         self._delegated_provider_device_id: int | None = None
         self._state: RegionInstanceState | None = None
         self._cleanup_error: BaseException | None = None
         self._close_attempted = False
         self._ever_live = False
-        self._provider_release_committed = False
         self._data_plane_error: BaseException | None = None
 
     @property
@@ -669,6 +692,15 @@ class RegionInstance:
         self._delegated_session_instance_id = session
         self._delegated_transaction_id = transaction_id
         self._delegated_provider_path = path
+        self._release_receipt = _RegionReleaseReceipt(transaction_id)
+
+    @property
+    def _delegated_release_edge(self) -> bool:
+        return self._delegated_allocation_committed and not self._provider_release_committed
+
+    @property
+    def _provider_release_committed(self) -> bool:
+        return self._release_receipt is not None and self._release_receipt.committed
 
     def _commit_delegated_allocation(self, provider_resource_id: int) -> None:
         resource_id = int(provider_resource_id)
@@ -680,20 +712,11 @@ class RegionInstance:
             raise MaterializationError("delegated provider path must be bound before ALLOCATED commit")
         self._provider_resource_id = resource_id
         self._delegated_allocation_committed = True
-        self._delegated_release_edge = True
 
-    def _abort_materialization(
-        self,
-        cause: BaseException,
-        *,
-        prior_cleanup_errors: tuple[BaseException, ...] = (),
-    ) -> None:
+    def _abort_materialization(self, cause: BaseException) -> None:
         close_error: BaseException | None = None
         try:
-            self._close_owned(
-                poison_on_error=False,
-                prior_cleanup_errors=prior_cleanup_errors,
-            )
+            self._close_owned(poison_on_error=False)
         except BaseException as exc:  # noqa: BLE001
             close_error = exc
         provider_create_debt = isinstance(cause, RegionAllocationError) and bool(cause.cleanup_debt_remaining)
@@ -705,6 +728,9 @@ class RegionInstance:
         if close_error is not None and close_error.__cause__ is None:
             close_error.__cause__ = cause
         if close_error is not None:
+            from .worker import attach_exception_note  # noqa: PLC0415
+
+            attach_exception_note(cause, f"region rollback cleanup failed: {close_error}")
             self._cleanup_error = close_error
         self._state = RegionInstanceState.CLOSE_FAILED
         poison = self._worker._record_unreclaimable(
@@ -715,17 +741,24 @@ class RegionInstance:
         if self._cleanup_error is None:
             self._cleanup_error = poison
 
+    def _has_pending_mappings(self) -> bool:
+        return self._payload_attachment is not None or self._counter_attachment is not None
+
+    def _has_retryable_cleanup(self) -> bool:
+        return self._has_pending_mappings() or (self._mpi_provider and self._delegated_release_edge)
+
     def _close_mapping_leases(self) -> list[BaseException]:
         errors: list[BaseException] = []
-        for attachment in (self._payload_attachment, self._counter_attachment):
+        for name in ("_payload_attachment", "_counter_attachment"):
+            attachment = getattr(self, name)
             if attachment is None:
                 continue
             try:
                 attachment.close()
             except BaseException as exc:  # noqa: BLE001
                 errors.append(exc)
-        self._payload_attachment = None
-        self._counter_attachment = None
+            else:
+                setattr(self, name, None)
         return errors
 
     def _release_provider_resource(self) -> BaseException | None:
@@ -743,21 +776,41 @@ class RegionInstance:
         dispatcher = getattr(self._worker, "_dispatch_delegated_release", None)
         if not callable(dispatcher):
             return RuntimeError("delegated release requires Worker dispatch")
-        try:
-            result = dispatcher(
-                session_instance_id=self._delegated_session_instance_id,
-                transaction_id=self._delegated_transaction_id,
-                provider_path=self._delegated_provider_path,
+        lane = (
+            self._worker._region_instance_registry._mpi_release_lane(
+                self._delegated_session_instance_id, self._delegated_provider_path
             )
-        except BaseException as exc:  # noqa: BLE001
-            return exc
-        return self._interpret_provider_release(result)
+            if self._mpi_provider
+            else None
+        )
+        with lane.lock if lane is not None else nullcontext():
+            if not self._delegated_release_edge:
+                return None
+            prior = lane.receipt if lane is not None else None
+            options = {"acknowledged_transaction_id": prior.transaction_id} if prior and prior.committed else {}
+            try:
+                result = dispatcher(
+                    session_instance_id=self._delegated_session_instance_id,
+                    transaction_id=self._delegated_transaction_id,
+                    provider_path=self._delegated_provider_path,
+                    **options,
+                )
+            except BaseException as exc:  # noqa: BLE001
+                return exc
+            return self._interpret_provider_release(result, lane)
 
-    def _interpret_provider_release(self, result: object) -> BaseException | None:
+    def _interpret_provider_release(self, result: object, lane: _MpiRegionReleaseLane | None) -> BaseException | None:
         status = getattr(result, "status", None)
         if status in (ProviderReleaseStatus.RELEASED, ProviderReleaseStatus.ALREADY_GONE):
-            self._provider_release_committed = True
-            self._delegated_release_edge = False
+            receipt = self._release_receipt
+            assert receipt is not None
+            if lane is not None:
+                if getattr(result, "provider_resource_id", None) != self._provider_resource_id:
+                    return RuntimeError("delegated release reply resource id does not match the allocation")
+                lane.receipt = receipt
+            # One state change both completes Host cleanup and makes the receipt
+            # eligible for acknowledgement by the next release.
+            receipt.committed = True
             return None
         if status is ProviderReleaseStatus.CLEANUP_INCOMPLETE:
             return RuntimeError(
@@ -773,27 +826,24 @@ class RegionInstance:
         self,
         *,
         poison_on_error: bool,
-        prior_cleanup_errors: tuple[BaseException, ...] = (),
+        retry_cleanup: bool = False,
     ) -> None:
         if self._state is RegionInstanceState.CLOSED:
             return
-        if self._state is RegionInstanceState.CLOSE_FAILED and self._cleanup_error is not None:
-            raise self._cleanup_error
-        if self._close_attempted:
+        if self._close_attempted and not (retry_cleanup and self._has_retryable_cleanup()):
             if self._cleanup_error is not None:
                 raise self._cleanup_error
             return
         self._close_attempted = True
-        if self._state is RegionInstanceState.LIVE:
-            self._state = RegionInstanceState.CLOSING
-        errors = list(prior_cleanup_errors)
-        errors.extend(self._close_mapping_leases())
-        release_error = self._release_provider_resource()
-        if release_error is not None:
-            errors.append(release_error)
+        self._state = RegionInstanceState.CLOSING
+        errors = self._close_mapping_leases()
         if not errors:
-            self._state = RegionInstanceState.CLOSED
-            return
+            release_error = self._release_provider_resource()
+            if release_error is None:
+                self._cleanup_error = None
+                self._state = RegionInstanceState.CLOSED
+                return
+            errors.append(release_error)
         self._cleanup_error = errors[0]
         self._state = RegionInstanceState.CLOSE_FAILED
         if poison_on_error:
@@ -879,7 +929,9 @@ def validate_single_owner_region_shape(ctx: MaterializationContext) -> Delegated
         )
     _validate_part(plan.payload, provider, consumer)
     _validate_part(plan.counter, provider, consumer)
-    first_hop_child_id, provider_device_id = _resolve_delegated_provider_route(ctx.worker, provider.path)
+    first_hop_child_id, provider_device_id, provider_platform = _resolve_delegated_provider_route(
+        ctx.worker, provider.path
+    )
     return DelegatedSingleOwnerRegionShape(
         provider=provider,
         consumer=consumer,
@@ -887,10 +939,11 @@ def validate_single_owner_region_shape(ctx: MaterializationContext) -> Delegated
         provider_path=provider.path.encode("ascii"),
         first_hop_child_id=first_hop_child_id,
         provider_device_id=provider_device_id,
+        provider_platform=provider_platform,
     )
 
 
-def _resolve_delegated_provider_route(worker: Any, provider_path: str) -> tuple[int, int]:
+def _resolve_delegated_provider_route(worker: Any, provider_path: str) -> tuple[int, int, str]:
     root_level = int(getattr(worker, "level", -1))
     try:
         parsed = parse_endpoint_path(provider_path, root_level=root_level)
@@ -911,6 +964,27 @@ def _resolve_delegated_provider_route(worker: Any, provider_path: str) -> tuple[
             "first hop must include a child index",
         )
     first_hop_child_id = int(hop.index)
+    session = getattr(worker, "_mpi_direct_session", None)
+    if session is not None and first_hop_child_id in getattr(worker, "_mpi_direct_worker_ids", ()):
+        parent_rank = session.parent_rank
+        for segment in parsed.segments[1:]:
+            spec = next(
+                (
+                    child
+                    for child in session.topology.children_of(parent_rank)
+                    if child.worker_id == segment.index and child.level == segment.level
+                ),
+                None,
+            )
+            if spec is None:
+                break
+            parent_rank = spec.rank
+        else:
+            if spec is not None and spec.level == 2:
+                return first_hop_child_id, int(spec.device_ids[0]), spec.platform
+        raise MaterializationRefusal(
+            RefusalReason.UNSUPPORTED_MEMBER_SHAPE, "the declared MPI provider must be an L2 rank"
+        )
     if first_hop_child_id in tuple(int(worker_id) for worker_id in getattr(worker, "_remote_worker_ids", ())):
         raise MaterializationRefusal(
             RefusalReason.UNSUPPORTED_MEMBER_SHAPE,
@@ -925,7 +999,7 @@ def _resolve_delegated_provider_route(worker: Any, provider_path: str) -> tuple[
                 RefusalReason.UNSUPPORTED_MEMBER_SHAPE,
                 f"provider worker_id {first_hop_child_id} is outside the current L3 device list",
             )
-        return first_hop_child_id, int(device_ids[first_hop_child_id])
+        return first_hop_child_id, int(device_ids[first_hop_child_id]), str(worker._config.get("platform", ""))
     children = {
         int(worker_id): child
         for worker_id, child in zip(
@@ -948,8 +1022,10 @@ def _resolve_delegated_provider_route(worker: Any, provider_path: str) -> tuple[
                 "child provider path segments must include an index",
             )
         remainder.append(f"L{int(segment.level)}[{int(segment.index)}]")
-    _ignored_child_hop, provider_device_id = _resolve_delegated_provider_route(child, "/".join(remainder))
-    return first_hop_child_id, provider_device_id
+    _ignored_child_hop, provider_device_id, provider_platform = _resolve_delegated_provider_route(
+        child, "/".join(remainder)
+    )
+    return first_hop_child_id, provider_device_id, provider_platform
 
 
 def _deployment_kind(record: EndpointRecord) -> EndpointDeploymentKind:
@@ -1041,6 +1117,9 @@ def materialize_region_instance(ctx: MaterializationContext) -> RegionInstance: 
             request = _delegated_allocate_request(shape, ctx.plan, ctx.layout, session_instance_id, transaction_id)
             staged = encode_request(request, staged_capacity=max(ALLOCATE_REQUEST_HARD_CEILING, ALLOCATE_REPLY_BYTES))
             _validate_registry_matches_worker(ctx)
+            if shape.provider_platform == "a2a3":
+                # A3 needs the importing process bound before the provider maps the counter GM.
+                _worker_host_mapped_region_bind_device(shape.provider_device_id)
             raw_reply = dispatcher(memoryview(staged))
             if isinstance(raw_reply, (bytes, bytearray, memoryview)):
                 reply_payload = raw_reply
@@ -1048,7 +1127,12 @@ def materialize_region_instance(ctx: MaterializationContext) -> RegionInstance: 
                 reply_payload = staged
             outcome = parse_reply(reply_payload).decode_outcome()
         if isinstance(outcome, DelegatedAllocateReply) and outcome.tag is DelegatedAllocateReplyTag.ALLOCATED:
-            expected_backend = ctx.worker._provider_import_backend_kind()
+            import_options = {}
+            if not instance._mpi_provider:
+                expected_backend = ctx.worker._provider_import_backend_kind()
+            else:
+                expected_backend = ctx.worker._provider_import_backend_kind(shape.provider_platform)
+                import_options["expected_backend_kind"] = expected_backend
             try:
                 if outcome.result is None or outcome.payload_view is None or outcome.counter_view is None:
                     raise MaterializationError("delegated ALLOCATED reply is missing result or local views")
@@ -1067,77 +1151,51 @@ def materialize_region_instance(ctx: MaterializationContext) -> RegionInstance: 
                 ctx.worker._latch_delegated_session_fatal(exc)
                 raise
             instance._commit_delegated_allocation(int(outcome.result.provider_resource_id))
-            payload_desc = outcome.result.export_descriptor.payload
-            counter_desc = outcome.result.export_descriptor.counter
-            payload_lease = None
-            counter_lease = None
-            try:
-                _validate_registry_matches_worker(ctx)
-                payload_lease = ctx.worker._import_region_part_lease(
-                    instance.worker_id,
-                    instance._provider_resource_id,
-                    payload_desc,
-                    part=RegionPartKind.PAYLOAD,
-                    expected_device_id=int(shape.provider_device_id),
+            _validate_registry_matches_worker(ctx)
+            for name, part, descriptor in (
+                ("_payload_attachment", RegionPartKind.PAYLOAD, outcome.result.export_descriptor.payload),
+                ("_counter_attachment", RegionPartKind.COUNTER, outcome.result.export_descriptor.counter),
+            ):
+                attachment = _RegionPartAttachment(part, descriptor, None)
+                setattr(instance, name, attachment)
+                # The native registry can still locate the mapping if Python is interrupted
+                # between the import committing and assignment of the returned handle.
+                attachment.import_owner = (
+                    f"{ctx.worker._owner_id}/region/{session_instance_id.hex()}/{transaction_id}/{int(part)}"
                 )
+                try:
+                    attachment.native_lease = ctx.worker._import_region_part_lease(
+                        instance.worker_id,
+                        instance._provider_resource_id,
+                        descriptor,
+                        part=part,
+                        expected_device_id=int(shape.provider_device_id),
+                        import_owner=attachment.import_owner,
+                        **import_options,
+                    )
+                except BaseException as exc:
+                    pending = getattr(exc, "_region_mapping_handle", None)
+                    if pending is not None:
+                        attachment.native_lease = pending
+                    raise
                 _validate_imported_lease(
-                    payload_desc,
-                    payload_lease,
-                    part=RegionPartKind.PAYLOAD,
-                    expected_backend_kind=expected_backend,
+                    descriptor, attachment.native_lease, part=part, expected_backend_kind=expected_backend
                 )
-                instance._payload_attachment = _RegionPartAttachment(
-                    RegionPartKind.PAYLOAD, payload_desc, payload_lease
-                )
-                payload_lease = None
-                counter_lease = ctx.worker._import_region_part_lease(
-                    instance.worker_id,
-                    instance._provider_resource_id,
-                    counter_desc,
-                    part=RegionPartKind.COUNTER,
-                    expected_device_id=int(shape.provider_device_id),
-                )
-                _validate_imported_lease(
-                    counter_desc,
-                    counter_lease,
-                    part=RegionPartKind.COUNTER,
-                    expected_backend_kind=expected_backend,
-                )
-                instance._counter_attachment = _RegionPartAttachment(
-                    RegionPartKind.COUNTER, counter_desc, counter_lease
-                )
-                counter_lease = None
-                _validate_registry_matches_worker(ctx)
-            except BaseException as primary:
-                cleanup_errors: list[BaseException] = []
-                if counter_lease is not None:
-                    error = _attempt_close_native_lease(counter_lease)
-                    counter_lease = None
-                    if error is not None:
-                        cleanup_errors.append(error)
-                if instance._payload_attachment is not None:
-                    cleanup_errors.extend(instance._close_mapping_leases())
-                elif payload_lease is not None:
-                    error = _attempt_close_native_lease(payload_lease)
-                    payload_lease = None
-                    if error is not None:
-                        cleanup_errors.append(error)
-                instance._abort_materialization(
-                    primary,
-                    prior_cleanup_errors=tuple(cleanup_errors),
-                )
-                raise
+            _validate_registry_matches_worker(ctx)
+            payload_attachment = instance._payload_attachment
+            counter_attachment = instance._counter_attachment
+            assert payload_attachment is not None and counter_attachment is not None
             instance._payload_part = PayloadPart(
                 RegionPartSpan(offset=0, nbytes=int(spec.payload.logical_bytes)),
                 _select_host_vmm_copy_access(
-                    ctx.plan.payload, instance.provider, instance.consumer, instance._payload_attachment
+                    ctx.plan.payload, instance.provider, instance.consumer, payload_attachment
                 ),
             )
+            counter_mapping = counter_attachment.native_lease
             instance._counter_part = CounterPart(
                 RegionPartSpan(offset=0, nbytes=int(spec.counter.logical_bytes)),
-                _select_host_vmm_copy_access(
-                    ctx.plan.counter, instance.provider, instance.consumer, instance._counter_attachment
-                ),
+                None,
+                handle=getattr(counter_mapping, "handle", counter_mapping),
             )
             instance._payload_local_view = outcome.payload_view
             instance._counter_local_view = outcome.counter_view
@@ -1174,14 +1232,6 @@ def _close_native_lease(lease: Any) -> None:
         closer()
         return
     _worker_host_mapped_region_close(int(lease))
-
-
-def _attempt_close_native_lease(lease: Any) -> BaseException | None:
-    try:
-        _close_native_lease(lease)
-    except BaseException as exc:  # noqa: BLE001
-        return exc
-    return None
 
 
 def _require_imported_lease_base(lease: Any) -> int:
@@ -1370,7 +1420,7 @@ def _validate_part(part: RegionPartPlan, provider: EndpointRecord, consumer: End
             "Part attachments must match exactly the provider and host consumer",
         )
     _validate_provider_attachment(attachments[provider.identity])
-    _validate_consumer_attachment(attachments[consumer.identity])
+    _validate_consumer_attachment(attachments[consumer.identity], part.part)
 
 
 def _validate_provider_attachment(attachment: MemberAttachmentPlan) -> None:
@@ -1385,13 +1435,18 @@ def _validate_provider_attachment(attachment: MemberAttachmentPlan) -> None:
         )
 
 
-def _validate_consumer_attachment(attachment: MemberAttachmentPlan) -> None:
+def _validate_consumer_attachment(attachment: MemberAttachmentPlan, part: PlannedRegionPartKind) -> None:
+    expected_kind, expected_profile = (
+        (AdapterKind.DIRECT_MAP, AdapterProfile.HOST_SVM_MAP)
+        if part is PlannedRegionPartKind.COUNTER
+        else (AdapterKind.OWNER_DELEGATED_COPY, AdapterProfile.HOST_VMM_COPY)
+    )
     if (
         attachment.role is not AttachmentRole.CONSUMER
-        or attachment.adapter_kind is not AdapterKind.OWNER_DELEGATED_COPY
-        or attachment.adapter_profile is not AdapterProfile.HOST_VMM_COPY
+        or attachment.adapter_kind is not expected_kind
+        or attachment.adapter_profile is not expected_profile
     ):
         raise MaterializationRefusal(
             RefusalReason.UNSUPPORTED_ATTACHMENT,
-            "Host consumer attachment must use OWNER_DELEGATED_COPY/HOST_VMM_COPY",
+            f"Host {part.value} attachment must use {expected_kind.value}/{expected_profile.value}",
         )

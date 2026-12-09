@@ -1100,7 +1100,7 @@ def region_worker(monkeypatch):
         worker._worker = _FakeNativeWorker(calls, owner_nonce, fail_release=fail_release)
         monkeypatch.setattr(worker, "_consume_worker_host_mapped_cleanup_error", lambda _api: None)
 
-        def fake_import(_worker_id, _resource_id, export, *, part=None, expected_device_id=None):
+        def fake_import(_worker_id, _resource_id, export, *, part=None, expected_device_id=None, import_owner=None):
             del part, expected_device_id
             name = "payload" if not leases else "counter"
             lease = _FakeLease(
@@ -1286,7 +1286,7 @@ def test_coordinator_generic_cleanup_failure_keeps_first_error(region_worker):
         )
     assert str(excinfo.value) == "injected generic bind failure"
     assert worker._ordered_cleanup_error is not None
-    assert any(item[0] == "release" for item in calls)
+    assert not any(item[0] == "release" for item in calls)
 
 
 def test_coordinator_spsc_role_mismatch_consumes_plan_and_rolls_back(region_worker):

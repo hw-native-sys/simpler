@@ -16,6 +16,7 @@
 #include <netdb.h>
 #include <poll.h>
 #include <signal.h>
+#include <sys/mman.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -1346,7 +1347,7 @@ void MpiGroupMailboxTransport::shutdown() {
 
 RemoteL3Endpoint::RemoteL3Endpoint(
     int32_t worker_id, uint64_t session_id, std::string transport_name, std::unique_ptr<RemoteL3Transport> transport,
-    WorkerEndpointKind endpoint_kind, bool stage_l3_host_buffers
+    WorkerEndpointKind endpoint_kind, bool stage_l3_host_buffers, bool stage_l2_host_none
 ) :
     session_id_(session_id),
     transport_(std::move(transport)) {
@@ -1359,6 +1360,7 @@ RemoteL3Endpoint::RemoteL3Endpoint(
     caps_.supports_task_dispatch = true;
     caps_.supports_control = true;
     caps_.supports_host_staging = endpoint_kind == WorkerEndpointKind::REMOTE_L2 || stage_l3_host_buffers;
+    caps_.supports_host_none = stage_l3_host_buffers || stage_l2_host_none;
     caps_.transport = std::move(transport_name);
 }
 
@@ -1391,10 +1393,11 @@ remote_l3::TaskPayloadWire RemoteL3Endpoint::build_task_payload(
     payload.args.tensors.reserve(static_cast<size_t>(a.tensor_count()));
     payload.args.remote_desc.reserve(static_cast<size_t>(a.tensor_count()));
 
-    const auto host_staging =
-        caps_.supports_host_staging ?
-            remote_l3::plan_host_staging(a, sidecar, caps_.kind == WorkerEndpointKind::REMOTE_L3) :
-            std::vector<remote_l3::HostStagingRange>{};
+    const auto host_staging = caps_.supports_host_staging ?
+                                  remote_l3::plan_host_staging(
+                                      a, sidecar, caps_.kind == WorkerEndpointKind::REMOTE_L3, caps_.supports_host_none
+                                  ) :
+                                  std::vector<remote_l3::HostStagingRange>{};
     for (int32_t i = 0; i < a.tensor_count(); ++i) {
         const Tensor &ref = a.tensor(i);
         RemoteTensorSidecar tensor_sidecar{};
@@ -1422,6 +1425,12 @@ remote_l3::TaskPayloadWire RemoteL3Endpoint::build_task_payload(
             }
             if (caps_.kind == WorkerEndpointKind::REMOTE_L3) {
                 desc.flags |= remote_l3::host_inline_l3_args_flags(a.tag(i), a.transfer(i));
+            } else if (a.transfer(i) == TensorTransfer::NONE) {
+                // CHIP signature directions, rather than the parent DAG tags, govern writeback.
+                const auto tag = !staging.writes ? TensorArgType::INPUT :
+                                 staging.reads   ? TensorArgType::INOUT :
+                                                   TensorArgType::OUTPUT_EXISTING;
+                desc.flags |= remote_l3::host_inline_l3_args_flags(tag, TensorTransfer::NONE);
             }
 
             Tensor wire_tensor = ref;
@@ -1486,7 +1495,12 @@ void RemoteL3Endpoint::submit_progress(Ring *ring, const WorkerDispatch &dispatc
     TaskSlotState *slot = ring->slot_state(dispatch.task_slot);
     if (slot == nullptr) throw std::out_of_range("RemoteL3Endpoint::submit_progress: invalid task slot");
     std::vector<HostWriteback> host_writebacks;
-    auto payload = remote_l3::encode_task_payload(build_task_payload(*slot, dispatch.group_index, host_writebacks));
+    std::vector<uint8_t> payload;
+    if (caps_.kind == WorkerEndpointKind::MPI_SUB) {
+        payload = remote_l3::encode_mpi_sub_task_payload(slot->callable.digest, slot->args(dispatch.group_index));
+    } else {
+        payload = remote_l3::encode_task_payload(build_task_payload(*slot, dispatch.group_index, host_writebacks));
+    }
 
     std::lock_guard<std::mutex> command_lk(command_mu_);
     if (transport_->supports_deferred_progress()) {
@@ -1602,6 +1616,7 @@ bool RemoteL3Endpoint::poll_progress(WorkerEndpointProgress &progress) {
 }
 
 void RemoteL3Endpoint::request_peer_cancel(RunId run_id) {
+    if (caps_.kind == WorkerEndpointKind::MPI_SUB) return;
     std::lock_guard<std::mutex> lock(command_mu_);
     if (!pending_task_.occupied || pending_task_.run_id != run_id || pending_task_.peer_cancel_sent ||
         progress_stop_requested_) {
@@ -1771,6 +1786,39 @@ void RemoteL3Endpoint::control_remote_prepare_register(
         remote_l3::ControlName::PREPARE_REGISTER_CALLABLE,
         remote_l3::encode_register_callable_command(target_registry, callable_kind, digest_array(digest), 1, bytes)
     );
+}
+
+void RemoteL3Endpoint::control_generic(
+    uint64_t sub_cmd, const char *shm_name, size_t payload_size, double timeout_s, const uint8_t *digest
+) {
+    if (caps_.kind != WorkerEndpointKind::MPI_SUB) {
+        return WorkerEndpoint::control_generic(sub_cmd, shm_name, payload_size, timeout_s, digest);
+    }
+    std::vector<uint8_t> command;
+    put_u64(command, sub_cmd);
+    const auto identity = digest_array(digest);
+    command.insert(command.end(), identity.begin(), identity.end());
+    if (payload_size != 0) {
+        if (shm_name == nullptr || payload_size > remote_l3::MAX_FRAME_PAYLOAD_BYTES - command.size() - 256) {
+            throw std::invalid_argument("MPI SubWorker: invalid control payload size");
+        }
+        const size_t prefix = command.size();
+        command.resize(prefix + payload_size);
+        const int fd = shm_open(shm_name, O_RDONLY, 0);
+        if (fd < 0) throw std::runtime_error("MPI SubWorker: cannot open registration payload");
+        size_t done = 0;
+        while (done < payload_size) {
+            const ssize_t count = read(fd, command.data() + prefix + done, payload_size - done);
+            if (count < 0 && errno == EINTR) continue;
+            if (count <= 0) {
+                close(fd);
+                throw std::runtime_error("MPI SubWorker: incomplete registration payload");
+            }
+            done += static_cast<size_t>(count);
+        }
+        close(fd);
+    }
+    run_control(remote_l3::ControlName::MPI_SUB_CONTROL, command, false, timeout_s);
 }
 
 void RemoteL3Endpoint::control_prepare(const uint8_t *digest) {

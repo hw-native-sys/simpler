@@ -169,11 +169,16 @@ def _release_request(
     session_instance_id: bytes = _SESSION,
     transaction_id: int = 1,
     provider_path: bytes = _PROVIDER_PATH,
+    acknowledged_transaction_id: int | None = None,
 ) -> DelegatedReleaseRequest:
+    options = (
+        {} if acknowledged_transaction_id is None else {"acknowledged_transaction_id": acknowledged_transaction_id}
+    )
     return DelegatedReleaseRequest(
         session_instance_id=session_instance_id,
         transaction_id=transaction_id,
         provider_path=provider_path,
+        **options,
     )
 
 
@@ -291,7 +296,7 @@ def test_fixed_sizes_and_tag_offset_are_asserted():
     assert ALLOCATE_REPLY_BYTES == 288
     assert RELEASE_REPLY_BYTES == 72
     assert ALLOCATE_REQUEST_HARD_CEILING == 616
-    assert RELEASE_REQUEST_HARD_CEILING == 296
+    assert RELEASE_REQUEST_HARD_CEILING == 304
     assert PATH_CEILING_BYTES == 256
     assert ALLOCATE_PAYLOAD_DESCRIPTOR_OFFSET == 64
     assert ALLOCATE_COUNTER_DESCRIPTOR_OFFSET == 152
@@ -348,6 +353,18 @@ def test_release_request_round_trip_has_empty_body():
     assert decoded.session_instance_id == session
     assert decoded.transaction_id == transaction_id
     assert decoded.provider_path == _PROVIDER_PATH
+
+
+def test_release_ack_wire_accepts_a_higher_transaction_but_rejects_self_or_zero():
+    request = _release_request(transaction_id=1, acknowledged_transaction_id=9)
+    staged = encode_request(request, staged_capacity=RELEASE_REPLY_BYTES)
+    assert parse_request(staged).decode_terminal() == request
+    for invalid in (0, 1):
+        replacement = bytearray(staged)
+        struct.pack_into("<Q", replacement, REQUEST_HEADER_BYTES, invalid)
+        with pytest.raises(RegionControlError) as raised:
+            parse_request(replacement).decode_terminal()
+        assert raised.value.kind is RegionControlErrorKind.INVALID_FIELD_VALUE
 
 
 def test_opaque_session_round_trips_byte_for_byte():
@@ -901,6 +918,110 @@ def test_table_known_release_evicts_and_second_release_is_unknown():
     assert second.tag is DelegatedReleaseReplyTag.UNKNOWN_TRANSACTION
     assert counted.release_calls == 1
     assert factory.world.duplicate_releases == []
+
+
+def test_mpi_table_replays_confirmed_release_without_releasing_again():
+    store, _factory = _open_store()
+    counted = _CountingStore(store)
+    table = ProviderTransactionTable(retry_release=True)
+    table.execute(_allocate_request(transaction_id=1), counted)
+    request = _release_request(transaction_id=1)
+    first = _decode_release(table.execute(request, counted))
+    replay = _decode_release(table.execute(request, counted))
+    other_path = _release_request(transaction_id=1, provider_path=b"L3/L2[1]")
+    missing = _decode_release(table.execute(other_path, counted))
+    assert first.tag is DelegatedReleaseReplyTag.RELEASED
+    assert replay.tag is DelegatedReleaseReplyTag.ALREADY_GONE
+    assert first.result is not None and replay.result is not None
+    assert replay.result.provider_resource_id == first.result.provider_resource_id
+    assert missing.tag is DelegatedReleaseReplyTag.UNKNOWN_TRANSACTION
+    assert counted.release_calls == 1
+
+
+def test_mpi_release_receipts_are_bounded_across_10000_regions():
+    store, factory = _open_store()
+    table = ProviderTransactionTable(retry_release=True)
+    # The reply for transaction 1 is lost. Later replies remain acknowledgeable.
+    for tx in range(1, 10001):
+        table.execute(_allocate_request(transaction_id=tx), store)
+        request = _release_request(transaction_id=tx, acknowledged_transaction_id=tx - 1 if tx > 2 else None)
+        staged = encode_request(request, staged_capacity=RELEASE_REPLY_BYTES)
+        envelope = parse_request(_hop_staging_copy(parse_request(staged)))
+        result = _decode_release(table.execute(envelope.decode_terminal(), store))
+        assert result.tag is DelegatedReleaseReplyTag.RELEASED
+        assert len(table._released) <= 2
+
+    assert not store.holds_resources and not table._records
+    assert _decode_release(table.execute(_release_request(), store)).tag is DelegatedReleaseReplyTag.ALREADY_GONE
+    assert not factory.world.duplicate_releases
+
+
+def test_mpi_release_ack_is_scoped_and_never_discards_cleanup_debt(monkeypatch):
+    store, _factory = _open_store()
+    table = ProviderTransactionTable(retry_release=True)
+    for tx in range(1, 6):
+        table.execute(_allocate_request(transaction_id=tx), store)
+
+    original = store.release
+    incomplete = ProviderReleaseResult(
+        provider_resource_id=5,
+        status=ProviderReleaseStatus.CLEANUP_INCOMPLETE,
+        failures=(
+            ProviderCleanupFailure(
+                part=RegionPartKind.PAYLOAD,
+                backend_operation=RegionOperationKind.RELEASE,
+                typed_cause=RegionCleanupCause.BACKEND_ERROR,
+            ),
+        ),
+    )
+    monkeypatch.setattr(store, "release", lambda resource_id: incomplete if resource_id == 5 else original(resource_id))
+    assert _decode_release(table.execute(_release_request(transaction_id=5), store)).tag is (
+        DelegatedReleaseReplyTag.CLEANUP_INCOMPLETE
+    )
+
+    request = _release_request(transaction_id=4)
+    assert _decode_release(table.execute(request, store)).tag is DelegatedReleaseReplyTag.RELEASED
+    wrong_path = _release_request(transaction_id=2, provider_path=b"L3/L2[1]", acknowledged_transaction_id=4)
+    assert _decode_release(table.execute(wrong_path, store)).tag is DelegatedReleaseReplyTag.ERROR
+    wrong_session = _release_request(session_instance_id=b"other-id", transaction_id=2, acknowledged_transaction_id=4)
+    assert _decode_release(table.execute(wrong_session, store)).tag is DelegatedReleaseReplyTag.UNKNOWN_TRANSACTION
+    assert _decode_release(table.execute(request, store)).tag is DelegatedReleaseReplyTag.ALREADY_GONE
+
+    # An older region can acknowledge a newer one. An active region is never forgotten.
+    first = _release_request(transaction_id=1, acknowledged_transaction_id=4)
+    assert _decode_release(table.execute(first, store)).tag is DelegatedReleaseReplyTag.RELEASED
+    assert _decode_release(table.execute(first, store)).tag is DelegatedReleaseReplyTag.ALREADY_GONE
+    assert _decode_release(table.execute(request, store)).tag is DelegatedReleaseReplyTag.UNKNOWN_TRANSACTION
+    second = _release_request(transaction_id=2, acknowledged_transaction_id=3)
+    assert _decode_release(table.execute(second, store)).tag is DelegatedReleaseReplyTag.RELEASED
+    third = _release_request(transaction_id=3, acknowledged_transaction_id=5)
+    assert _decode_release(table.execute(third, store)).tag is DelegatedReleaseReplyTag.RELEASED
+    monkeypatch.setattr(store, "release", original)
+    assert (
+        _decode_release(table.execute(_release_request(transaction_id=5), store)).tag
+        is DelegatedReleaseReplyTag.RELEASED
+    )
+    assert not store.holds_resources
+
+
+def test_mpi_table_resumes_when_release_interrupts_before_reply(monkeypatch):
+    store, factory = _open_store()
+    table = ProviderTransactionTable(retry_release=True)
+    table.execute(_allocate_request(transaction_id=1), store)
+    original = store.release
+
+    def interrupted(resource_id):
+        original(resource_id)
+        raise KeyboardInterrupt
+
+    request = _release_request(transaction_id=1)
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "release", interrupted)
+        with pytest.raises(KeyboardInterrupt):
+            table.execute(request, store)
+    assert _decode_release(table.execute(request, store)).tag is DelegatedReleaseReplyTag.ALREADY_GONE
+    assert not store.holds_resources
+    assert not factory.world.duplicate_releases
 
 
 def test_table_different_identity_same_projection_allocates_twice():
