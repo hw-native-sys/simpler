@@ -14,6 +14,7 @@ import os
 import tempfile
 import unittest
 from contextlib import nullcontext
+from io import StringIO
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -217,6 +218,62 @@ class DSparkBenchmarkTests(unittest.TestCase):
             replay.main()
         perf.read_json.assert_called_once_with(ROOT / "prepared.json")
         perf.median_timing.assert_not_called()
+
+    def test_calendar_bucket_preserves_tp1_selection_geometry(self):
+        adapter_spec = importlib.util.spec_from_file_location(
+            "dspark_calendar_hash", SCRIPT.with_name("dspark_calendar_hash.py")
+        )
+        assert adapter_spec is not None and adapter_spec.loader is not None
+        adapter = importlib.util.module_from_spec(adapter_spec)
+        with patch.dict("sys.modules", {"dspark_benchmark": bench}):
+            adapter_spec.loader.exec_module(adapter)
+        source = """extern "C" {
+    int64_t markov_batch = std::max<int64_t>(submitted_requests, 1);
+    int64_t markov_rows = (markov_batch * 3);
+    if ((selected_rows_inline50 <= 32)) {
+        int64_t rows_inline51 = logits.shapes[0];
+        int64_t row_blocks_inline52 = (rows_inline51 + 31) / 32;
+        int64_t storage_rows_inline53 = (row_blocks_inline52 * 32);
+        if ((0 < workers_inline56)) {
+            // Spmd lm_head_select_rows_spmd: lm_head_select_rows
+            CoreTaskArgs params_t21;
+            params_t21.add_output(selected_hidden_inline54);
+            params_t21.add_input(proposal_row_indices);
+            params_t21.add_input(markov_normalized);
+            params_t21.add_scalar(storage_rows_inline53);
+            params_t21.add_scalar(rows_inline51);
+            params_t21.add_scalar(hidden_rows_inline55);
+            params_t21.launch_spec.set_block_num(workers_inline56);
+            TaskOutputTensors task_21_outs = rt_submit_aiv_task(321, params_t21);
+            hidden = selected_hidden_inline54;
+        }
+    }
+}
+"""
+        exact = adapter.wrap_orchestration(source, "exact")
+        self.assertIn(
+            "rt_submit_graph(&submit_markov_row_select, markov_select, MarkovSelectConfig{workers_inline56});", exact
+        )
+        self.assertIn("rt_submit_aiv_task(321, params);", exact)
+        self.assertIn("params.launch_spec.set_block_num(config.workers);", exact)
+        self.assertIn("markov_select.add_scalar(storage_rows_inline53, rows_inline51, hidden_rows_inline55);", exact)
+        self.assertIn("hidden = selected_hidden_inline54;", exact)
+        bucket = adapter.wrap_orchestration(source, "bucket")
+        self.assertIn(".calendar_hash = (static_cast<uint64_t>(storage_rows_inline53) << 32)", bucket)
+        self.assertIn("static_cast<uint64_t>(workers_inline56)", bucket)
+        with self.assertRaisesRegex(ValueError, "launch or dependency contract"):
+            adapter.wrap_orchestration(
+                source.replace("hidden = selected_hidden_inline54;", "use(task_21_outs);"), "exact"
+            )
+        events = StringIO(
+            "A5 calendar: MISS rows=64 pid=7 kind=graph_args key=unrelated\n"
+            "A5 calendar: MISS rows=32 pid=7 kind=graph_args key=markov\n"
+            "[STRACE] name=chip.run.runner_run.aicpu_launch pid=7 inv=1 ts=123\n"
+            "A5 calendar: STORE rows=32 pid=7 kind=graph_args key=markov training_us=5\n"
+        )
+        trace = adapter.read_arm_trace(events, "graph_args")
+        self.assertEqual(trace.lookup_keys[7], ["markov"])
+        self.assertEqual(trace.lookups_per_launch[1], {7: 1})
 
 
 if __name__ == "__main__":

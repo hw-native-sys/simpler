@@ -176,12 +176,52 @@ from the capture's revision. Retain raw records, complete deps and name maps
 on the experiment host. Report the selected trace's rank, dispatch, span
 and absolute path alongside the table.
 
-## Reproducing the historical Calendar key experiment
+## Calendar key experiments
 
 The [pinned Calendar hash recipe](https://github.com/hw-native-sys/simpler/blob/d805d5a6721b32ab4cec6be075fd8fa567415fd1/.claude/skills/dsv41-scheduler-benchmark/references/dspark-8k.md)
 uses its original EP2 fixture and source-specific adapter from the same
-revision. The adapter depends on that fixture's TP2 Markov prologue. The
-native TP1 benchmark above uses the current Lib orchestration as generated.
+revision. It records that fixture's TP2 Markov prologue.
+
+The native benchmark above uses Lib orchestration as generated. For a separate
+EP2/B8/TP1 experiment, [the adapter](../scripts/dspark_calendar_hash.py) detects
+the generated 32-row Markov selection branch. Both arms use the same frozen
+inputs and business kernels. Exact mode leaves the Calendar key to the runtime.
+Bucket mode supplies a key for the row storage and launch geometry, while the
+live row counts are still passed per dispatch. The experiment rotates 1, 3, 7
+and 8 active requests. Each arm must pass a CPU-only prepare and cache check.
+Run both arms on the same pair of devices and compare their output tensors and
+timing records before using the results. Use an A5 HBG runtime that emits
+per-Graph `graph_args` and `graph_bucket` cache events. A runtime that
+fuses all Graphs into a single `unified_graph` Calendar cannot expose this
+experiment's per-Graph key comparison.
+
+Prepare a B8 bundle with `--ep 2 --batch 8`. Then prepare both arms on CPU
+with the same Lib revision and run each arm as a separate device task.
+`PAIR` is the same comma-separated pair of card IDs for both submissions.
+The example uses short smoke sampling.
+
+```bash
+ADAPTER="${SCRIPT%/*}/dspark_calendar_hash.py"
+for arm in exact bucket; do
+  "$PYTHON" "$ADAPTER" prepare --lib "$LIB" --fixture "$EP2_BUNDLE" \
+    --scratch "$SCRATCH" --output "$TRIAL/$arm" --mode "$arm" --warmup 8 --rounds 8
+done
+
+for arm in exact bucket; do
+  printf -v replay '%q ' "$PYTHON" "$ADAPTER" run --lib "$LIB" --output "$TRIAL/$arm"
+  task-submit --device "$PAIR" --max-time 180 "${env_args[@]}" \
+    --run 'test -n "$TASK_DEVICE" && '"$replay"
+done
+```
+
+Check the user-wide queue quota before each submission. After both jobs finish,
+run `compare --exact "$TRIAL/exact/first-1" --bucket "$TRIAL/bucket/first-1"
+--output "$TRIAL/comparison.json"` with the same adapter.
+The comparison checks that each dispatch has one 32-row Markov cache
+lookup per rank. Confirm that `trained_before_sampling` is true before
+interpreting performance deltas. For a formal scheduler A/B comparison,
+use the device-start gate for both arms and pass `--require-start-gate`
+to the comparison command.
 
 ## Optional prefill requests
 
