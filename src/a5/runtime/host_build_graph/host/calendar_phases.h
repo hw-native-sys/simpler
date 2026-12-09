@@ -89,12 +89,27 @@ inline bool build_graph_phase(const HostGraphTemplate &body, int32_t invocation,
     phase.task_ids.reserve(count);
     phase.tasks.reserve(count);
     phase.fanins.reserve(count);
+    std::vector<int32_t> local_id(count, -1);
+    std::vector<std::vector<int32_t>> folded_fanins(count);
     for (size_t id = 0; id < count; ++id) {
         const int32_t begin = body.fanin_offsets[id];
         const int32_t end = body.fanin_offsets[id + 1];
         if (begin > end || end > body.fanin_offsets.back()) return false;
+        std::vector<int32_t> deps;
+        deps.reserve(static_cast<size_t>(end - begin));
         for (int32_t e = begin; e < end; ++e) {
-            if (body.fanin_indices[e] < 0 || static_cast<size_t>(body.fanin_indices[e]) >= id) return false;
+            const int32_t pred = body.fanin_indices[e];
+            if (pred < 0 || static_cast<size_t>(pred) >= id) return false;
+            if (local_id[pred] >= 0) {
+                deps.push_back(local_id[pred]);
+            } else {
+                const auto &spliced = folded_fanins[pred];
+                deps.insert(deps.end(), spliced.begin(), spliced.end());
+            }
+        }
+        if (deps.size() > 1) {
+            std::sort(deps.begin(), deps.end());
+            deps.erase(std::unique(deps.begin(), deps.end()), deps.end());
         }
 
         const auto &src = body.tasks[id];
@@ -110,6 +125,11 @@ inline bool build_graph_phase(const HostGraphTemplate &body, int32_t invocation,
             (mask == 0 && blocks != 1) || (sync && (mask == 0 || blocks < 2)))
             return false;
 
+        if (mask == 0 && !src.sink && !src.has_predicate && !src.may_defer) {
+            folded_fanins[id] = std::move(deps);
+            continue;
+        }
+
         TaskInput task{};
         task.core_type_index = core_type;
         task.is_mix = placement == TaskPlacement::MIX;
@@ -118,12 +138,15 @@ inline bool build_graph_phase(const HostGraphTemplate &body, int32_t invocation,
         task.sync_start = sync;
         task.has_predicate = src.has_predicate;
         task.may_defer = src.may_defer;
+        task.barrier_resources_available = true;
         task.active_mask = mask;
         task.timing_slot = src.timing_slot;
+        local_id[id] = static_cast<int32_t>(phase.tasks.size());
         phase.task_ids.push_back(static_cast<uint32_t>(id));
         phase.tasks.push_back(task);
-        phase.fanins.emplace_back(body.fanin_indices.begin() + begin, body.fanin_indices.begin() + end);
+        phase.fanins.push_back(std::move(deps));
     }
+    if (phase.tasks.empty()) return false;
     bind_fanins(phase);
     return true;
 }

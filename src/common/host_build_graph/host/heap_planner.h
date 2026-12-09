@@ -38,6 +38,8 @@ struct HeapPlanOptions {
     // Exceeding either bound falls back cleanly to the original bump layout.
     uint64_t max_host_bytes{kDefaultHeapPlannerMaxHostBytes};
     uint64_t max_conflict_checks{kDefaultHeapPlannerMaxConflictChecks};
+    // Physical heap budget. Zero leaves distinct Graph output ranges disjoint.
+    uint64_t heap_capacity{0};
 };
 
 struct HeapPlanStats {

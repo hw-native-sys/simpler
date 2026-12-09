@@ -516,7 +516,7 @@ using GraphCalendarHints = std::map<int32_t, simpler::hbg::GraphCalendarHint>;
 
 bool bind_recorded_graphs(
     Runtime *runtime, const HostApi *api, GraphHostState &graph_state, int32_t total_tasks, TaskAllocator &allocator,
-    GraphCalendarHints &calendar_hints
+    GraphCalendarHints &calendar_hints, uint64_t heap_capacity
 ) {
     std::vector<bool> bound_invocations;
     if (graph_host_upload_count(graph_state) != 0) bound_invocations.resize(static_cast<size_t>(total_tasks), false);
@@ -624,9 +624,11 @@ bool bind_recorded_graphs(
         }
     }
 
-    std::vector<TaskDescriptor *> graph_tasks;
+    std::vector<std::pair<TaskDescriptor *, uint64_t>> graph_tasks;
     graph_tasks.reserve(count);
     uint64_t max_required_heap = 0;
+    uint64_t disjoint_bytes = 0;
+    size_t nonempty_outputs = 0;
     for (size_t index = 0; index < count; ++index) {
         std::optional<GraphHostUpload> upload = graph_host_upload(graph_state, index);
         if (!upload.has_value() || upload->outer_slot == nullptr || upload->outer_slot->task_kind != TaskKind::GRAPH) {
@@ -668,15 +670,49 @@ bool bind_recorded_graphs(
         }
         bound_invocations[static_cast<size_t>(shell_id.local_id())] = true;
         if (upload->calendar_hint) calendar_hints.emplace(shell_id.local_id(), *upload->calendar_hint);
-        max_required_heap = std::max(max_required_heap, recorded_graph->required_heap);
-        graph_tasks.push_back(&task);
+        const uint64_t required_heap = recorded_graph->required_heap;
+        max_required_heap = std::max(max_required_heap, required_heap);
+        graph_tasks.emplace_back(&task, required_heap);
+        if (required_heap != 0) {
+            ++nonempty_outputs;
+            constexpr uint64_t reserve_limit = INT32_MAX;
+            if (disjoint_bytes <= reserve_limit) {
+                const uint64_t aligned = CHIP_ALIGN_UP(required_heap, PACKED_OUTPUT_ALIGN);
+                disjoint_bytes = aligned > reserve_limit - disjoint_bytes ? reserve_limit + 1 : disjoint_bytes + aligned;
+            }
+        }
     }
     if (graph_tasks.empty()) return true;
 
-    // A Calendar phase begins after the preceding Graph has completed all its
-    // accesses to its packed outputs. Each shell carries its own address range.
     const uint64_t top = allocator.heap_used_bytes();
     const uint64_t padding = max_required_heap == 0 ? 0 : CHIP_ALIGN_UP(top, PACKED_OUTPUT_ALIGN) - top;
+    const bool fits_capacity =
+        heap_capacity == 0 ||
+        (top <= heap_capacity && padding <= heap_capacity - top && disjoint_bytes <= heap_capacity - top - padding);
+    const bool use_disjoint =
+        nonempty_outputs > 1 && disjoint_bytes <= static_cast<uint64_t>(INT32_MAX) - padding && fits_capacity;
+    if (use_disjoint) {
+        void *base = nullptr;
+        void *end = nullptr;
+        if (!allocator.reserve_deferred_heap(static_cast<int32_t>(padding + disjoint_bytes), &base, &end)) {
+            LOG_ERROR("host-orch: could not reserve %" PRIu64 " bytes for disjoint Graph packed outputs", disjoint_bytes);
+            return false;
+        }
+        char *cursor = static_cast<char *>(base) + padding;
+        for (const auto &[task, required_heap] : graph_tasks) {
+            if (required_heap == 0) {
+                task->packed_buffer_base = cursor;
+                task->packed_buffer_end = cursor;
+                continue;
+            }
+            const uint64_t aligned = CHIP_ALIGN_UP(required_heap, PACKED_OUTPUT_ALIGN);
+            task->packed_buffer_base = cursor;
+            task->packed_buffer_end = cursor + required_heap;
+            cursor += aligned;
+        }
+        return true;
+    }
+
     void *base = nullptr;
     void *end = nullptr;
     if (max_required_heap > static_cast<uint64_t>(INT32_MAX) - padding ||
@@ -684,7 +720,7 @@ bool bind_recorded_graphs(
         LOG_ERROR("host-orch: could not reserve %" PRIu64 " bytes for Graph packed outputs", max_required_heap);
         return false;
     }
-    for (TaskDescriptor *task : graph_tasks) {
+    for (const auto &[task, required_heap] : graph_tasks) {
         task->packed_buffer_base = static_cast<char *>(base) + padding;
         task->packed_buffer_end = end;
     }
@@ -926,7 +962,7 @@ int32_t commit_host_plan(Runtime *runtime, const HostApi *api, HostPreparePlan &
 
 int32_t run_host_orchestration(
     Runtime *runtime, const HostApi *api, HostTensorAccessor &tensor_access, uint64_t sm_size, uint64_t task_capacity,
-    void *host_orch_func_ptr, const ChipTaskArgs &orch_l2, HostPreparePlan &plan
+    uint64_t heap_capacity, void *host_orch_func_ptr, const ChipTaskArgs &orch_l2, HostPreparePlan &plan
 ) {
     // The dep_gen graph belongs to the orchestration that is about to run.
     dep_gen_host_graph_begin_capture();
@@ -1131,15 +1167,19 @@ int32_t run_host_orchestration(
         return PTO_RUNTIME_ERR_INTERNAL;
     }
 
+    const uint64_t virtual_heap_capacity = orchestrator.task_allocator.heap_capacity();
     if (!bind_recorded_graphs(
-            runtime, api, *graph_state, total_tasks, orchestrator.task_allocator, plan.calendar_hints
+            runtime, api, *graph_state, total_tasks, orchestrator.task_allocator, plan.calendar_hints,
+            virtual_heap_capacity
         )) {
         return PTO_RUNTIME_ERR_INTERNAL;
     }
 
-    if (!simpler::hbg::plan_and_rewrite_host_heap(
-            orchestrator, total_tasks, {/*respect_early_dispatch=*/false}, &heap_stats
-        )) {
+    const uint64_t planned_heap_budget = heap_capacity - (heap_capacity % DeviceArena::kDefaultBaseAlign);
+    simpler::hbg::HeapPlanOptions heap_options{};
+    heap_options.respect_early_dispatch = false;
+    heap_options.heap_capacity = planned_heap_budget;
+    if (!simpler::hbg::plan_and_rewrite_host_heap(orchestrator, total_tasks, heap_options, &heap_stats)) {
         LOG_ERROR("host-orch: failed to plan the tensor heap");
         return PTO_RUNTIME_ERR_INTERNAL;
     }
@@ -1618,7 +1658,7 @@ extern "C" int bind_callable_to_runtime_impl(
         ChipTaskArgs orch_l2;
         orch_l2.create_from_entry_storage(runtime->get_orch_args());
         int32_t total_tasks = run_host_orchestration(
-            runtime, api, tensor_access, sm_size, task_capacity, host_orch_func_ptr, orch_l2, *plan
+            runtime, api, tensor_access, sm_size, task_capacity, heap_capacity, host_orch_func_ptr, orch_l2, *plan
         );
         const BindPhaseMark view_close_phase = bind_phase_begin();
         tensor_access.close();

@@ -56,6 +56,11 @@ bool bind_range_calendar(
         counter.calendar_defer_bit = mapped.defer_bit;
     }
     auto *control = region_at<PercounterControl>(host, layout.control_offset);
+    const auto *sinks = region_at<uint64_t>(host, layout.sinks_offset);
+    for (uint64_t i = 0; i < control->sink_count; ++i) {
+        const uint64_t sink_id = sinks[i];
+        if (sink_id >= layout.task_count || counters[sink_id].completion_notify_address == 0) return false;
+    }
     std::copy(image.sync_widths.begin(), image.sync_widths.end(), control->max_sync_blocks);
     std::map<uint32_t, uint64_t> ready_address;
     if (layout.graph_invocation_count != 0) {
@@ -167,7 +172,8 @@ bool bind_range_calendar(
         if (patch.shell >= 0) {
             const auto &task = image.completion.tasks[patch.global_task];
             const auto &shell_counter = image.completion.tasks[patch.shell];
-            extra.shell_add_cmd = task.slot == shell_counter.slot && task.target == shell_counter.target ?
+            extra.shell_add_cmd = (shell_counter.slot == UINT32_MAX ||
+                                   (task.slot == shell_counter.slot && task.target == shell_counter.target)) ?
                                       0 :
                                       range_add_command(counters[patch.shell]);
         } else {

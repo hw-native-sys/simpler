@@ -136,7 +136,9 @@ private:
 
 bool build_range_calendar(
     const std::vector<RangeCalendarInput> &inputs, const GraphPlanInput &graphs, uint32_t outer_count,
-    uint32_t clusters, RangeCalendarImage *out, const SchedulerTaskMetadata *pmu_outer_tasks = nullptr
+    uint32_t clusters, RangeCalendarImage *out, const SchedulerTaskMetadata *pmu_outer_tasks = nullptr,
+    const std::vector<bool> *outer_sinks = nullptr, const std::vector<TaskInput> *outer_tasks = nullptr,
+    const std::vector<std::pair<uint64_t, uint64_t>> *graph_packed_ranges = nullptr
 );
 
 bool bind_range_calendar(

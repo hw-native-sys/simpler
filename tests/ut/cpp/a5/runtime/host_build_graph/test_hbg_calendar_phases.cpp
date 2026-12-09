@@ -1836,21 +1836,19 @@ TEST(CalendarPhases, KeepsGraphBodyShapesAndOwnsDependenciesAfterMove) {
     // Force relocation of the phase records after the source template dies.
     phases.reserve(phases.capacity() + 1);
 
+    // Unpredicated, non-sink, non-deferred mask==0 control tasks are folded and their fanins spliced.
     const auto &phase = phases.front();
-    EXPECT_EQ(phase.task_ids, (std::vector<uint32_t>{0, 1, 2}));
-    ASSERT_EQ(phase.tasks.size(), 3U);
+    EXPECT_EQ(phase.task_ids, (std::vector<uint32_t>{0, 2}));
+    ASSERT_EQ(phase.tasks.size(), 2U);
     EXPECT_TRUE(phase.tasks[0].is_mix);
     EXPECT_TRUE(phase.tasks[0].sync_start);
     EXPECT_EQ(phase.tasks[0].active_mask, 7U);
     EXPECT_EQ(phase.tasks[0].block_num, 2);
     EXPECT_EQ(phase.tasks[0].subtask_count, 3);
-    EXPECT_EQ(phase.tasks[1].active_mask, 0U);
-    EXPECT_EQ(phase.tasks[1].core_type_index, 1U);
-    EXPECT_EQ(phase.tasks[2].active_mask, 2U);
+    EXPECT_TRUE(phase.tasks[0].barrier_resources_available);
+    EXPECT_EQ(phase.tasks[1].active_mask, 2U);
     ASSERT_EQ(phase.tasks[1].fanin_count, 1);
     EXPECT_EQ(phase.tasks[1].fanin_ids[0], 0);
-    ASSERT_EQ(phase.tasks[2].fanin_count, 1);
-    EXPECT_EQ(phase.tasks[2].fanin_ids[0], 1);
 }
 
 TEST(CalendarPhases, ReportsInvalidWorkerTopology) {
@@ -2011,27 +2009,35 @@ TEST(CalendarPhases, MixFollowersKeepTheirGraphWatermarkAndUseTheCubePhaseGate) 
         const auto range = [&](uint32_t index) {
             return image.load<CalendarRange>(header.range_offset + index * sizeof(CalendarRange));
         };
+        const auto has_wait = [&](uint32_t offset, Kind kind, uint32_t index, uint64_t target) {
+            return std::any_of(image.waits.begin(), image.waits.end(), [&](const auto &wait) {
+                return wait.offset == offset && wait.kind == kind && wait.index == index && wait.target == target;
+            });
+        };
         for (uint32_t worker = 0; worker < 3; ++worker) {
             SCOPED_TRACE(worker);
             const auto begin = image.load<uint32_t>(header.worker_index_offset + worker * sizeof(uint32_t));
             const auto end = image.load<uint32_t>(header.worker_index_offset + (worker + 1) * sizeof(uint32_t));
-            ASSERT_EQ(end - begin, worker == 0 ? 3U : 2U);
-            const auto graph_range = range(begin + (worker == 0 ? 1 : 0));
+            // Phase 0 exits via a hardware Mix barrier on all workers (so idle Vector lanes carry an empty
+            // exit-barrier range) and worker 0 checks Graph 1's MATERIALIZED watermark before signaling Mix.
+            ASSERT_EQ(end - begin, 3U);
+            const auto p0_range = range(begin);
+            const auto graph_range = range(begin + 1);
             const auto exit_range = range(end - 1);
+            EXPECT_NE(p0_range.flags & CALENDAR_RANGE_EXIT_MIX_BARRIER, 0U);
+            EXPECT_EQ(p0_range.exit_wait_count, worker == 0 ? 1U : 0U);
+            if (worker == 0) EXPECT_TRUE(has_wait(p0_range.exit_wait_offset, Kind::MATERIALIZED, 1, 1));
             EXPECT_EQ(graph_range.graph_shell_id, 1U);
-            EXPECT_EQ(graph_range.entry_wait_count, worker == 0 ? 2U : 1U);
-            EXPECT_EQ(exit_range.entry_wait_count, (worker == 0 || predicate) ? 1U : 0U);
-            const auto has_wait = [&](uint32_t offset, Kind kind, uint32_t index, uint64_t target) {
-                return std::any_of(image.waits.begin(), image.waits.end(), [&](const auto &wait) {
-                    return wait.offset == offset && wait.kind == kind && wait.index == index && wait.target == target;
-                });
-            };
-            if (worker == 0) EXPECT_TRUE(has_wait(graph_range.entry_wait_offset, Kind::PHASE_END, 0, 0));
-            EXPECT_TRUE(has_wait(
-                graph_range.entry_wait_offset + (worker == 0 ? sizeof(CalendarWait) : 0), Kind::MATERIALIZED, 1, 1
-            ));
-            if (exit_range.entry_wait_count != 0)
+            EXPECT_EQ(graph_range.entry_wait_count, 0U);
+            if (!predicate) {
+                EXPECT_NE(graph_range.flags & CALENDAR_RANGE_EXIT_MIX_BARRIER, 0U);
+                EXPECT_EQ(exit_range.entry_wait_count, 0U);
+            } else {
+                // Deferred Graph falls back to PHASE_END gating for the following phase.
+                EXPECT_EQ(graph_range.flags & CALENDAR_RANGE_EXIT_MIX_BARRIER, 0U);
+                EXPECT_EQ(exit_range.entry_wait_count, 1U);
                 EXPECT_TRUE(has_wait(exit_range.entry_wait_offset, Kind::PHASE_END, 1, 0));
+            }
         }
         const auto &shell = image.completion.tasks[1];
         const auto &sink = image.completion.tasks[outer.size()];
@@ -2064,9 +2070,20 @@ TEST(CalendarPhases, VectorKeepsItsGraphGateWhenCubeStartsWithAnotherTask) {
         ASSERT_TRUE(build_static_calendar(phase.tasks, 1, {}, plan.get()));
         inputs.push_back({&phase, std::move(plan), false});
     }
+    // With cross-group handoffs enabled, phase 0 exits via an all-core hardware Mix barrier instead of
+    // 3 SoC-SRAM PHASE_END waits; disabling cross-group handoffs preserves the 3 direct PHASE_END waits.
     RangeCalendarImage image;
     ASSERT_TRUE(build_range_calendar(inputs, graphs, outer.size(), 1, &image));
-    const auto direct = std::count_if(image.waits.begin(), image.waits.end(), [](const auto &wait) {
+    const auto hw_direct = std::count_if(image.waits.begin(), image.waits.end(), [](const auto &wait) {
+        return wait.kind == RangeCalendarImage::WaitKind::PHASE_END && wait.index == 0;
+    });
+    EXPECT_EQ(hw_direct, 0);
+    EXPECT_EQ(image.barrier_count, 1U);
+
+    phases[0].allow_cross_group_handoffs = false;
+    RangeCalendarImage fallback;
+    ASSERT_TRUE(build_range_calendar(inputs, graphs, outer.size(), 1, &fallback));
+    const auto direct = std::count_if(fallback.waits.begin(), fallback.waits.end(), [](const auto &wait) {
         return wait.kind == RangeCalendarImage::WaitKind::PHASE_END && wait.index == 0;
     });
     EXPECT_EQ(direct, 3);
@@ -2139,11 +2156,9 @@ TEST(CalendarPhases, SharesGraphRowsAndRelocatesBindingsPerInvocation) {
     ASSERT_TRUE(build_range_calendar(inputs, graphs, outer.size(), 1, &image));
     const auto header = image.load<CalendarRangeHeader>(0);
     ASSERT_EQ(header.worker_count, 3U);
-    EXPECT_EQ(image.phase_slot_count, 1U);
-    EXPECT_GE(header.notify_slots_count, image.phase_slot_count);
-    EXPECT_EQ(image.phase_ends[0].contributors, 1U);
-    EXPECT_EQ(image.phase_ends[1].task, 2U);
-    EXPECT_EQ(image.phase_ends[2].task, 3U);
+    EXPECT_EQ(image.phase_slot_count, 0U);
+    // 2 Graph invocations x 15 intra-Graph barriers + 3 inter-phase Mix barriers.
+    EXPECT_EQ(image.barrier_count, 33U);
     EXPECT_EQ(image.sample_offsets[1], 0U);
     EXPECT_NE(image.sample_offsets[2], 0U);
 
@@ -2157,7 +2172,8 @@ TEST(CalendarPhases, SharesGraphRowsAndRelocatesBindingsPerInvocation) {
     constexpr uint32_t line = CALENDAR_PREFETCH_LINE_BYTES;
     EXPECT_NE(patch(first_graph + 15).dispatch_offsets[0] / line, patch(first_graph + 16).dispatch_offsets[0] / line);
     const uint32_t cube_ranges = image.load<uint32_t>(header.worker_index_offset + sizeof(uint32_t));
-    ASSERT_EQ(cube_ranges, 6U);
+    // Each of the 4 phases emits one full range per active worker (materialization is folded into Mix exit).
+    ASSERT_EQ(cube_ranges, 4U);
     const auto range = [&](uint32_t i) {
         return image.load<CalendarRange>(header.range_offset + i * sizeof(CalendarRange));
     };
@@ -2176,17 +2192,18 @@ TEST(CalendarPhases, SharesGraphRowsAndRelocatesBindingsPerInvocation) {
         EXPECT_EQ(prefetch(base + 2).argument_bytes, 0U);
         EXPECT_EQ(prefetch(base + 2).tensor_bytes, 0U);
     }
-    EXPECT_EQ(range(1).rows_offset, range(3).rows_offset);
-    EXPECT_EQ(range(2).rows_offset, range(4).rows_offset);
-    EXPECT_NE(range(1).binding_offset, range(3).binding_offset);
-    EXPECT_LT(range(1).sequence_base, range(3).sequence_base);
-    EXPECT_EQ(range(1).entry_wait_count, 2U);
-    EXPECT_EQ(range(2).entry_wait_count, 1U);
+    EXPECT_EQ(range(1).rows_offset, range(2).rows_offset);
+    EXPECT_NE(range(1).binding_offset, range(2).binding_offset);
+    EXPECT_LT(range(1).sequence_base, range(2).sequence_base);
+    // Worker 0 checks both Graph 0 (1-phase ahead) and Graph 1 (2-phase ahead) before phase 0's Mix barrier,
+    // making Graph 1's dispatches visible before phase 1 finishes (CALENDAR_RANGE_HOST_IMMUTABLE).
+    EXPECT_EQ(range(0).exit_wait_count, 2U);
+    EXPECT_EQ(range(1).entry_wait_count, 0U);
+    EXPECT_EQ(range(2).entry_wait_count, 0U);
+    EXPECT_EQ(range(1).flags & CALENDAR_RANGE_HOST_IMMUTABLE, 0U);
+    EXPECT_NE(range(2).flags & CALENDAR_RANGE_HOST_IMMUTABLE, 0U);
     EXPECT_EQ(range(1).phase_row_offset, 0U);
-    EXPECT_EQ(range(2).phase_row_offset, range(1).row_count);
-    EXPECT_EQ(range(2).exit_wait_count, 1U);
-    EXPECT_EQ(range(4).exit_wait_count, 1U);
-    EXPECT_NE(range(2).exit_wait_offset, range(4).exit_wait_offset);
+    EXPECT_EQ(range(2).phase_row_offset, 0U);
 
     for (uint32_t i = 0; i < header.range_count; ++i)
         EXPECT_EQ(range(i).pmu_offset, 0U);
@@ -2199,16 +2216,100 @@ TEST(CalendarPhases, SharesGraphRowsAndRelocatesBindingsPerInvocation) {
         return image.load<CalendarRange>(pmu_header.range_offset + i * sizeof(CalendarRange));
     };
     const auto first_pmu = pmu_range(1).pmu_offset;
-    const auto second_pmu = pmu_range(3).pmu_offset;
+    const auto second_pmu = pmu_range(2).pmu_offset;
     ASSERT_GT(first_pmu, 0U);
     ASSERT_GT(second_pmu, first_pmu);
     EXPECT_EQ(first_pmu % alignof(CalendarPmuCell), 0U);
-    EXPECT_EQ(pmu_range(1).rows_offset, pmu_range(3).rows_offset);
+    EXPECT_EQ(pmu_range(1).rows_offset, pmu_range(2).rows_offset);
     EXPECT_EQ(image.load<CalendarPmuCell>(first_pmu).kernel_id, 11);
     EXPECT_EQ(image.load<CalendarPmuCell>(second_pmu).kernel_id, 11);
     EXPECT_EQ(image.load<CalendarPmuCell>(second_pmu).publication, CalendarPmuPublication::Empty);
     EXPECT_EQ(image.load<CalendarPmuCell>(pmu_range(0).pmu_offset).kernel_id, 13);
-    EXPECT_EQ(image.load<CalendarPmuCell>(pmu_range(cube_ranges).pmu_offset).kernel_id, 12);
+    // Worker 1's range 0 is the empty phase-0 Mix exit barrier; range 1 is Graph 0's Vector task (kernel_id=12).
+    EXPECT_EQ(pmu_range(cube_ranges).row_count, 0U);
+    EXPECT_EQ(image.load<CalendarPmuCell>(pmu_range(cube_ranges + 1).pmu_offset).kernel_id, 12);
+}
+
+TEST(CalendarPhases, ElidesInterPhaseMixBarrierForIndependentPhasesAndGuardsPackedOverlap) {
+    HostGraphTemplate body;
+    const BodyTaskShape shape{1, false, false, 1, 1};
+    const int32_t offsets[]{0, 0};
+    ASSERT_EQ(build_graph_template(&shape, 1, offsets, nullptr, 0, 3, &body).status, TemplateStatus::OK);
+
+    // outer: 0 (ord) -> 1 (Graph 0), 0 -> 2 (Graph 1 independent of Graph 0), {1, 2} -> 3 (ord sink)
+    const std::vector<std::vector<int32_t>> outer_fanins{{}, {0}, {0}, {1, 2}};
+    auto outer = cube_tasks(outer_fanins);
+    outer[1].graph_invocation = 0;
+    outer[2].graph_invocation = 1;
+    const GraphInvocationInput invocations[]{{1, 0}, {2, 0}};
+    const GraphPlanInput graphs{&body, 1, invocations, 2};
+    std::vector<CalendarPhase> phases;
+    ASSERT_TRUE(plan_calendar_phases(outer, graphs, &phases));
+    ASSERT_EQ(phases.size(), 4U);
+
+    std::vector<RangeCalendarInput> inputs;
+    for (auto &phase : phases) {
+        auto plan = std::make_shared<CalendarPlan>();
+        ASSERT_TRUE(build_static_calendar(phase.tasks, 1, {}, plan.get()));
+        inputs.push_back({&phase, std::move(plan), false});
+    }
+    const std::vector<bool> outer_sinks{false, false, false, true};
+
+    // Disjoint packed outputs allow eliding the Mix barrier between independent Graph 0 (p=1) and Graph 1 (p=2).
+    const std::vector<std::pair<uint64_t, uint64_t>> disjoint_packed{{0x1000, 0x2000}, {0x2000, 0x3000}};
+    RangeCalendarImage elided;
+    ASSERT_TRUE(
+        build_range_calendar(inputs, graphs, outer.size(), 1, &elided, nullptr, &outer_sinks, &outer, &disjoint_packed)
+    );
+    EXPECT_EQ(elided.barrier_count, 2U);  // p=0 -> p=1 and p=2 -> p=3 only; p=1 -> p=2 elided.
+    const auto elided_hdr = elided.load<CalendarRangeHeader>(0);
+    const auto elided_range = [&](uint32_t i) {
+        return elided.load<CalendarRange>(elided_hdr.range_offset + i * sizeof(CalendarRange));
+    };
+    EXPECT_NE(elided_range(0).flags & CALENDAR_RANGE_EXIT_MIX_BARRIER, 0U);
+    EXPECT_EQ(elided_range(1).flags & CALENDAR_RANGE_EXIT_MIX_BARRIER, 0U);
+    EXPECT_NE(elided_range(2).flags & CALENDAR_RANGE_EXIT_MIX_BARRIER, 0U);
+    EXPECT_NE(elided_range(2).flags & CALENDAR_RANGE_HOST_IMMUTABLE, 0U);
+
+    // Overlapping packed outputs force the separating Mix barrier back to prevent scratch aliasing.
+    const std::vector<std::pair<uint64_t, uint64_t>> shared_packed{{0x1000, 0x2000}, {0x1000, 0x2000}};
+    RangeCalendarImage guarded;
+    ASSERT_TRUE(
+        build_range_calendar(inputs, graphs, outer.size(), 1, &guarded, nullptr, &outer_sinks, &outer, &shared_packed)
+    );
+    EXPECT_EQ(guarded.barrier_count, 3U);
+}
+
+TEST(CalendarPhases, PreservesOuterSinkCountersWhenInterPhaseUsesMixBarrier) {
+    HostGraphTemplate body;
+    const BodyTaskShape shapes[]{{1, false, false, 1, 1}, {2, false, false, 1, 1}};
+    const int32_t offsets[]{0, 0, 0};
+    ASSERT_EQ(build_graph_template(shapes, 2, offsets, nullptr, 0, 3, &body).status, TemplateStatus::OK);
+
+    // outer: 0 (ord) -> 1 (Graph 0, outer sink with 0 outer fanouts), 0 -> 2 (ord, also outer sink)
+    const std::vector<std::vector<int32_t>> outer_fanins{{}, {0}, {0}};
+    auto outer = cube_tasks(outer_fanins);
+    outer[1].graph_invocation = 0;
+    const GraphInvocationInput invocation{1, 0};
+    const GraphPlanInput graphs{&body, 1, &invocation, 1};
+    std::vector<CalendarPhase> phases;
+    ASSERT_TRUE(plan_calendar_phases(outer, graphs, &phases));
+    ASSERT_EQ(phases.size(), 3U);
+
+    std::vector<RangeCalendarInput> inputs;
+    for (auto &phase : phases) {
+        auto plan = std::make_shared<CalendarPlan>();
+        ASSERT_TRUE(build_static_calendar(phase.tasks, 1, {}, plan.get()));
+        inputs.push_back({&phase, std::move(plan), false});
+    }
+    const std::vector<bool> outer_sinks{false, true, true};
+    RangeCalendarImage image;
+    ASSERT_TRUE(build_range_calendar(inputs, graphs, outer.size(), 1, &image, nullptr, &outer_sinks, &outer));
+    // Non-sink ordinary task 0 drops its counter via Mix exit, while both outer sinks (Graph shell 1 & task 2)
+    // keep valid completion counters for AICPU supervision.
+    EXPECT_EQ(image.completion.tasks[0].slot, UINT32_MAX);
+    EXPECT_NE(image.completion.tasks[1].slot, UINT32_MAX);
+    EXPECT_NE(image.completion.tasks[2].slot, UINT32_MAX);
 }
 
 }  // namespace

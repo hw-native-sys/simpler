@@ -41,6 +41,7 @@ struct RangeCalendarTemplate {
     std::vector<CalendarBarrierKind> entry_kinds;
     std::vector<std::vector<int32_t>> barrier_inputs;
     std::vector<bool> aligned_entry;
+    std::vector<CalendarBarrierKind> barrier_schedule;
     CalendarWaitPlan barrier_waits;
     uint32_t binding_count{0};
     uint32_t rows_offset{0};

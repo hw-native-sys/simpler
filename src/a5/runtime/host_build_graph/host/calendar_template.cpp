@@ -104,11 +104,7 @@ bool emit_template(
         result.rows = plan.rows;
         result.joins = plan.joins;
         if (!plan_calendar_barriers(phase, plan.waits.task_fanins, result, schedule)) return false;
-        if (!schedule.empty()) {
-            image.barrier_count = static_cast<uint32_t>(schedule.size());
-            image.barrier_kinds_offset = image.append_table(schedule);
-            if (image.barrier_kinds_offset == 0) return false;
-        }
+        result.barrier_schedule = schedule;
     }
     const auto &rows = allow_barriers ? result.rows : plan.rows;
     const auto &joins = allow_barriers ? result.joins : plan.joins;
@@ -213,7 +209,7 @@ bool emit_template(
             // A cluster follower can fall back to its producer's original DONE wait.
             result.polls_task_fanins[task] =
                 result.polls_task_fanins[task] || wait_count != 0 || (flags & CALENDAR_EXEC_INPUT_FOLLOWER) != 0;
-            if (graph != nullptr && graph->tasks[task].sink) flags |= CALENDAR_EXEC_SINK;
+            if (graph != nullptr && graph->tasks[phase.task_ids[task]].sink) flags |= CALENDAR_EXEC_SINK;
             uint32_t dispatch = binding * sizeof(CalendarDispatch);
             if ((flags & CALENDAR_EXEC_BARRIER_RECEIVE) != 0 && !encode_barrier(true, dispatch)) return false;
             if ((flags & CALENDAR_EXEC_COMPLETION_BARRIER) != 0 && !encode_barrier(false, dispatch)) return false;
@@ -252,6 +248,11 @@ bool prepare_ordinary_calendar(
     RangeCalendarImage image;
     image.bytes.resize(sizeof(CalendarRangeHeader));
     if (!emit_template(image, phase, plan, nullptr, clusters, true, prepared.layout)) return false;
+    if (!prepared.layout.barrier_schedule.empty()) {
+        image.barrier_count = static_cast<uint32_t>(prepared.layout.barrier_schedule.size());
+        image.barrier_kinds_offset = image.append_table(prepared.layout.barrier_schedule);
+        if (image.barrier_kinds_offset == 0) return false;
+    }
     prepared.prefix = std::move(image.bytes);
     prepared.barrier_kinds_offset = image.barrier_kinds_offset;
     prepared.barrier_count = image.barrier_count;

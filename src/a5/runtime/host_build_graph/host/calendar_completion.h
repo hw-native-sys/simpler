@@ -41,14 +41,17 @@ public:
 
     bool append_phase(
         const CalendarPhase &phase, uint32_t body_base, uint32_t shell, uint64_t sink_credits,
-        const std::vector<bool> &fused_producers, uint32_t single_sink = UINT32_MAX
+        const std::vector<bool> &fused_producers, uint32_t single_sink = UINT32_MAX,
+        bool synchronized_from_prev = true
     ) {
         if (phase.tasks.empty() || phase.task_ids.size() != phase.tasks.size() ||
             phase.fanins.size() != phase.tasks.size() ||
             (!fused_producers.empty() && fused_producers.size() != phase.tasks.size()))
             return false;
-        available_.resize(chains_.size());
-        std::iota(available_.begin(), available_.end(), uint32_t{0});
+        if (synchronized_from_prev) {
+            available_.resize(chains_.size());
+            std::iota(available_.begin(), available_.end(), uint32_t{0});
+        }
         if (shell != UINT32_MAX && single_sink == UINT32_MAX &&
             !append(shell, UINT32_MAX, sink_credits, false, UINT32_MAX))
             return false;

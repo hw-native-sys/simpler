@@ -108,6 +108,8 @@ struct alignas(32) CalendarRange {
 };
 
 inline constexpr uint32_t CALENDAR_RANGE_PLAIN_CALLS = 1U << 0;
+inline constexpr uint32_t CALENDAR_RANGE_EXIT_MIX_BARRIER = 1U << 1;
+inline constexpr uint32_t CALENDAR_RANGE_HOST_IMMUTABLE = 1U << 2;
 
 enum : uint16_t {
     CALENDAR_EXEC_ROLE_MASK = 3,

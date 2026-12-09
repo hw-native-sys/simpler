@@ -926,9 +926,10 @@ inline __aicore__ bool percounter_load_calendar_binding(
 }
 
 template <bool CheckDefer, bool RecordDiagnostics, bool PlainCalls = false>
-inline __aicore__ bool percounter_calendar_execute_range(
+inline __aicore__ bool percounter_calendar_execute_range_pipelined(
     const LaneConfig &cfg, const __gm__ uint8_t *image, uint64_t bytes, const __gm__ CalendarRange &range,
-    uint32_t sample_offset, uint32_t range_index
+    uint32_t sample_offset, uint32_t range_index, bool &pending_exit_mix_barrier, bool is_last_range,
+    const __gm__ CalendarRange *next_range, bool &next_instr_prefetched, bool &next_args_prefetched
 ) {
     static_assert(!PlainCalls || (!CheckDefer && !RecordDiagnostics));
     ProfileScope range_scope(cfg.scalar, ProfilePhase::ExecuteRange);
@@ -972,7 +973,12 @@ inline __aicore__ bool percounter_calendar_execute_range(
             );
         }
     }
-    {
+    if (range.entry_wait_count != 0) {
+        if (pending_exit_mix_barrier) {
+            percounter_wait_calendar_barrier(CalendarBarrierKind::Mix);
+            percounter_memory_barrier();
+            pending_exit_mix_barrier = false;
+        }
         ProfileScope scope(cfg.scalar, ProfilePhase::RangeEnter);
         if (!percounter_calendar_wait_range(
                 cfg, image, bytes, range.entry_wait_offset, range.entry_wait_count, range_key
@@ -984,10 +990,45 @@ inline __aicore__ bool percounter_calendar_execute_range(
             cfg, PercounterTaskEventKind::RangeEntered, range_key, percounter_task_event_clock(cfg)
         );
 
+    const bool exit_mix_barrier = (range.flags & CALENDAR_RANGE_EXIT_MIX_BARRIER) != 0;
+    const bool host_immutable = (range.flags & CALENDAR_RANGE_HOST_IMMUTABLE) != 0;
+    if (row_count == 0) {
+        if (pending_exit_mix_barrier) {
+            percounter_wait_calendar_barrier(CalendarBarrierKind::Mix);
+            percounter_memory_barrier();
+            pending_exit_mix_barrier = false;
+        }
+        ProfileScope scope(cfg.scalar, ProfilePhase::RangeExit);
+        if (!percounter_calendar_wait_range(cfg, image, bytes, range.exit_wait_offset, range.exit_wait_count))
+            return false;
+        percounter_calendar_add(range.tail_add_cmd);
+        if (exit_mix_barrier) {
+            percounter_signal_calendar_barrier(CalendarBarrierKind::Mix);
+            pending_exit_mix_barrier = true;
+        }
+        return true;
+    }
+    const bool exit_mix_on_last_row = exit_mix_barrier && range.exit_wait_count == 0 && range.tail_add_cmd == 0;
     const bool profile_tasks = TaskProfileCompilation<>::enabled ||
                                (RecordDiagnostics && (cfg.profile != nullptr || cfg.profile_buffer != nullptr));
     const bool args_dump = RecordDiagnostics && cfg.args_dump_enabled;
     const bool task_timing = RecordDiagnostics && cfg.task_timing_slots != nullptr;
+    bool deferred_entry_mix_wait = false;
+    bool range_entry_ordered = false;
+    if (pending_exit_mix_barrier) {
+        pending_exit_mix_barrier = false;
+        const uint16_t first_flags = rows[0].flags;
+        const bool can_defer_to_launch =
+            host_immutable && !args_dump && rows[0].mix_delta == 0 && rows[0].wait_count == 0 &&
+            (first_flags & (CALENDAR_EXEC_SEPARATE_INPUT | CALENDAR_EXEC_CONTROL | CALENDAR_EXEC_PREDICATE)) == 0;
+        if (can_defer_to_launch) {
+            deferred_entry_mix_wait = true;
+        } else {
+            percounter_wait_calendar_barrier(CalendarBarrierKind::Mix);
+            percounter_memory_barrier();
+            range_entry_ordered = true;
+        }
+    }
     CalendarRowBinding bound{};
     bool call_prepared = false;
     auto signaled_entry = CalendarBarrierKind::None;
@@ -1001,8 +1042,10 @@ inline __aicore__ bool percounter_calendar_execute_range(
 #else
     const bool cube = cfg.cluster_lane == 0;
 #endif
-    bool successor_prefetched = false;
-    bool successor_arguments_prefetched = false;
+    bool successor_prefetched = next_instr_prefetched;
+    bool successor_arguments_prefetched = next_args_prefetched;
+    next_instr_prefetched = false;
+    next_args_prefetched = false;
     for (uint32_t i = 0; i < row_count; ++i) {
         const bool has_successor = i + 1 < row_count;
         const uint64_t row_begin = percounter_task_event_clock(cfg);
@@ -1079,7 +1122,8 @@ inline __aicore__ bool percounter_calendar_execute_range(
         );
         __gm__ CalendarTiming *sample = samples != nullptr ? samples + i : nullptr;
         __gm__ CalendarPmuCell *measurement = pmu != nullptr && !control_row ? pmu + i : nullptr;
-        bool inputs_ordered = false;
+        bool inputs_ordered = range_entry_ordered;
+        range_entry_ordered = false;
 #if defined(__CCE_AICORE__) && __NPU_ARCH__ == 3510
         // A completion barrier already advances binding of the next row.
         // Otherwise overlap its instruction fetch with this row's wait and call.
@@ -1152,14 +1196,54 @@ inline __aicore__ bool percounter_calendar_execute_range(
                 }
             }
         }
+        if (!has_successor && !special_dispatch && next_range != nullptr && next_range->row_count != 0 &&
+            (next_range->flags & CALENDAR_RANGE_HOST_IMMUTABLE) != 0 && next_range->entry_wait_count == 0 &&
+            (exit_mix_on_last_row || (!exit_mix_barrier && range.exit_wait_count == 0))) {
+            const auto *next_rows =
+                reinterpret_cast<const __gm__ CalendarExecutionRow *>(image + next_range->rows_offset);
+            const uint16_t next_flags = next_rows[0].flags;
+            if (PlainCalls || (next_flags & (CALENDAR_EXEC_CONTROL | CALENDAR_EXEC_PREDICATE)) == 0) {
+                const uint64_t prefetch_begin = percounter_l2_clock();
+                const uint32_t next_offset = calendar_dispatch_offset(next_rows[0].dispatch_and_barriers);
+                auto *line = reinterpret_cast<__gm__ uint64_t *>(
+                    const_cast<__gm__ uint8_t *>(image) + next_range->binding_offset + next_offset
+                );
+                dc_preload(line, 0);
+                if constexpr (PlainCalls) {
+                    const auto *next_dispatch = reinterpret_cast<const __gm__ volatile CalendarDispatch *>(line);
+#if __NPU_ARCH__ == 3510
+                    if (const uint64_t function = next_dispatch->kernel_entry; function != 0) {
+                        percounter_preload_calendar_entry(function);
+                        next_instr_prefetched = true;
+                    }
+#endif
+                    next_args_prefetched = percounter_prefetch_calendar_arguments(*next_dispatch);
+                }
+                if constexpr (TaskProfileCompilation<>::enabled) {
+                    handoff->prefetch_end = percounter_l2_clock();
+                    handoff->prefetch_begin = prefetch_begin;
+                }
+            }
+        }
 #endif
 #if !defined(__DAV_CUBE__)
         bool acquire_at_launch = pending_mix_release;
         pending_mix_release = false;
 #else
-        const bool acquire_at_launch = PlainCalls && pending_mix_release;
+        bool acquire_at_launch = PlainCalls && pending_mix_release;
         pending_mix_release = false;
 #endif
+        if (deferred_entry_mix_wait) {
+            deferred_entry_mix_wait = false;
+            if (!special_dispatch && (flags & CALENDAR_EXEC_SEPARATE_INPUT) == 0 && join == nullptr &&
+                wait_count == 0) {
+                acquire_at_launch = true;
+            } else {
+                percounter_wait_calendar_barrier(CalendarBarrierKind::Mix);
+                percounter_memory_barrier();
+                inputs_ordered = true;
+            }
+        }
         const auto wait_mix_inputs = [&]() __aicore__ {
             const uint64_t begin = percounter_l2_clock();
             percounter_wait_calendar_barrier(CalendarBarrierKind::Mix);
@@ -1336,8 +1420,8 @@ inline __aicore__ bool percounter_calendar_execute_range(
                 }
             }
             bool async_touched = false;
-            // The plain calendar uses the final output fence as the end of its work window.
-            const bool record_window_end = !PlainCalls || !has_successor;
+            // The plain calendar uses the worker's final output fence as the end of its work window.
+            const bool record_window_end = !PlainCalls || (is_last_range && !has_successor);
             const auto &call = bound.call;
             const uint64_t receive_time = task_profile_compiled || profile_tasks ? get_sys_cnt_aicore() : 0;
             // A MIX leader can order its inputs before publishing release.
@@ -1388,15 +1472,21 @@ inline __aicore__ bool percounter_calendar_execute_range(
             if (record_window_end) cfg.work_window.end_cycle = end_time;
             if constexpr (CheckDefer)
                 async_touched = may_defer && percounter_ssbuf_load_field(&cfg.lane_context->async_touched) != 0;
+            if (!async_touched && !capture && measurement == nullptr) {
+                if (has_barrier) {
 #if !defined(__DAV_CUBE__)
-            if (!async_touched && has_barrier && !capture && measurement == nullptr) {
-                if (completion_barrier() == CalendarBarrierKind::Mix) {
+                    if (completion_barrier() == CalendarBarrierKind::Mix) {
+                        if constexpr (TaskProfileCompilation<>::enabled) record_signal(CalendarBarrierKind::Mix, 0);
+                        else percounter_signal_calendar_barrier(CalendarBarrierKind::Mix);
+                        completion_signaled = true;
+                    }
+#endif
+                } else if (exit_mix_on_last_row && !has_successor && done_add_cmd == 0 && !sink) {
                     if constexpr (TaskProfileCompilation<>::enabled) record_signal(CalendarBarrierKind::Mix, 0);
                     else percounter_signal_calendar_barrier(CalendarBarrierKind::Mix);
-                    completion_signaled = true;
+                    pending_exit_mix_barrier = true;
                 }
             }
-#endif
             if (!async_touched && !capture && measurement == nullptr && !sink) {
                 publish_completion(true);
                 credited = true;
@@ -1559,6 +1649,29 @@ inline __aicore__ bool percounter_calendar_execute_range(
                 percounter_record_task_event(cfg, PercounterTaskEventKind::RangeExitWait, key, begin, end);
             }
         }
+        if (exit_mix_barrier && !pending_exit_mix_barrier) {
+            percounter_signal_calendar_barrier(CalendarBarrierKind::Mix);
+            pending_exit_mix_barrier = true;
+        }
+    }
+    return true;
+}
+
+template <bool CheckDefer, bool RecordDiagnostics, bool PlainCalls = false>
+inline __aicore__ bool percounter_calendar_execute_range(
+    const LaneConfig &cfg, const __gm__ uint8_t *image, uint64_t bytes, const __gm__ CalendarRange &range,
+    uint32_t sample_offset, uint32_t range_index
+) {
+    bool pending = false;
+    bool next_instr = false;
+    bool next_args = false;
+    if (!percounter_calendar_execute_range_pipelined<CheckDefer, RecordDiagnostics, PlainCalls>(
+            cfg, image, bytes, range, sample_offset, range_index, pending, true, nullptr, next_instr, next_args
+        ))
+        return false;
+    if (pending) {
+        percounter_wait_calendar_barrier(CalendarBarrierKind::Mix);
+        percounter_memory_barrier();
     }
     return true;
 }
@@ -1568,10 +1681,14 @@ inline __aicore__ bool percounter_calendar_execute_range(
 template <bool CheckDefer>
 static __attribute__((noinline)) __aicore__ bool percounter_calendar_execute_diagnostic_range(
     const LaneConfig &cfg, const __gm__ uint8_t *image, uint64_t bytes, const __gm__ CalendarRange &range,
-    const __gm__ uint32_t *sample_indices, uint32_t range_index
+    const __gm__ uint32_t *sample_indices, uint32_t range_index, bool &pending_exit_mix_barrier, bool is_last_range,
+    const __gm__ CalendarRange *next_range, bool &next_instr_prefetched, bool &next_args_prefetched
 ) {
     const uint32_t samples = sample_indices == nullptr ? 0 : sample_indices[range_index];
-    return percounter_calendar_execute_range<CheckDefer, true>(cfg, image, bytes, range, samples, range_index);
+    return percounter_calendar_execute_range_pipelined<CheckDefer, true>(
+        cfg, image, bytes, range, samples, range_index, pending_exit_mix_barrier, is_last_range, next_range,
+        next_instr_prefetched, next_args_prefetched
+    );
 }
 
 inline __aicore__ void percounter_calendar_loop(const LaneConfig &cfg, uint64_t offset, uint64_t image_bytes) {
@@ -1628,26 +1745,51 @@ inline __aicore__ void percounter_calendar_loop(const LaneConfig &cfg, uint64_t 
                                  cfg.args_dump_enabled;
     const auto execute = [&](auto check_defer) __aicore__ {
         constexpr bool check_async = decltype(check_defer)::value;
+        uint32_t last_work_range = end;
+        for (uint32_t j = end; j > begin; --j) {
+            if (ranges[j - 1].row_count != 0) {
+                last_work_range = j - 1;
+                break;
+            }
+        }
+        bool pending_exit_mix_barrier = false;
+        bool next_instr_prefetched = false;
+        bool next_args_prefetched = false;
         for (uint32_t i = begin; i < end; ++i) {
             const auto &range = ranges[i];
+            const bool is_last_range = (i == last_work_range);
+            const __gm__ CalendarRange *next_range = (i + 1 < end) ? &ranges[i + 1] : nullptr;
             if constexpr (!profile_compiled) {
                 if (!has_diagnostics && range.pmu_offset == 0) {
                     if constexpr (!check_async) {
                         if ((range.flags & CALENDAR_RANGE_PLAIN_CALLS) != 0) {
-                            if (!percounter_calendar_execute_range<false, false, true>(cfg, image, bytes, range, 0, i))
+                            if (!percounter_calendar_execute_range_pipelined<false, false, true>(
+                                    cfg, image, bytes, range, 0, i, pending_exit_mix_barrier, is_last_range, next_range,
+                                    next_instr_prefetched, next_args_prefetched
+                                ))
                                 return false;
                             continue;
                         }
                     }
                     if constexpr (!task_profile_compiled) {
-                        if (!percounter_calendar_execute_range<check_async, false>(cfg, image, bytes, range, 0, i))
+                        if (!percounter_calendar_execute_range_pipelined<check_async, false>(
+                                cfg, image, bytes, range, 0, i, pending_exit_mix_barrier, is_last_range, next_range,
+                                next_instr_prefetched, next_args_prefetched
+                            ))
                             return false;
                         continue;
                     }
                 }
             }
-            if (!percounter_calendar_execute_diagnostic_range<check_async>(cfg, image, bytes, range, sample_indices, i))
+            if (!percounter_calendar_execute_diagnostic_range<check_async>(
+                    cfg, image, bytes, range, sample_indices, i, pending_exit_mix_barrier, is_last_range, next_range,
+                    next_instr_prefetched, next_args_prefetched
+                ))
                 return false;
+        }
+        if (pending_exit_mix_barrier) {
+            percounter_wait_calendar_barrier(CalendarBarrierKind::Mix);
+            percounter_memory_barrier();
         }
         return true;
     };

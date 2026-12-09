@@ -310,7 +310,7 @@ inline int publish_calendar_state(
             input.sync_start = slot.task_attrs.requires_sync_start();
             input.has_predicate = slot.task_attrs.has_predicate();
             input.may_defer = slot.may_defer;
-            input.barrier_resources_available = graph.invocations.empty();
+            input.barrier_resources_available = true;
             const uint8_t active_mask = task_metadata[t].active_mask.raw();
             const TaskPlacement placement = task_placement_from_active_mask(active_mask, &input.core_type_index);
             if (placement == TaskPlacement::UNSUPPORTED) {
@@ -461,12 +461,11 @@ inline int publish_calendar_state(
                 }
             }
             auto initial = std::make_shared<CalendarPlan>();
-            const bool whole_calendar = range_inputs.size() == 1 && graph_plan.invocation_count == 0;
             if (!build_static_calendar(
-                    phase.tasks, cluster_count, {}, initial.get(), {.stable_mix_blocks = whole_calendar}
+                    phase.tasks, cluster_count, {}, initial.get(), {.stable_mix_blocks = true}
                 ))
                 break;
-            if (whole_calendar) {
+            if (phase.allow_cross_group_handoffs) {
                 using namespace range_calendar_detail;
                 auto prepared = std::make_shared<PreparedOrdinaryCalendar>();
                 if (!prepare_ordinary_calendar(phase, *initial, cluster_count, *prepared)) break;
@@ -476,7 +475,7 @@ inline int publish_calendar_state(
             sample->cache = cache;
             sample->baseline = initial;
             sample->cluster_count = cluster_count;
-            sample->allow_fused_fanins = whole_calendar;
+            sample->allow_fused_fanins = true;
             sample->allow_cross_group_handoffs = phase.allow_cross_group_handoffs;
             sample->key = std::move(key);
             sample->copy_tasks(phase.tasks);
@@ -487,9 +486,31 @@ inline int publish_calendar_state(
             training[n] = sample;
             event.status = "MISS";
         }
+        std::vector<bool> outer_consumed(task_count, false);
+        for (size_t id = 0; id < task_count; ++id) {
+            const auto &task = inputs[id];
+            if (task.inline_completed) continue;
+            for (int32_t edge = 0; edge < task.fanin_count; ++edge) {
+                const int32_t pred = task.fanin_ids[edge];
+                if (pred >= 0 && static_cast<size_t>(pred) < id) outer_consumed[pred] = true;
+            }
+        }
+        std::vector<bool> outer_sinks(task_count, false);
+        for (size_t id = 0; id < task_count; ++id)
+            if (!inputs[id].inline_completed && !outer_consumed[id]) outer_sinks[id] = true;
+        std::vector<std::pair<uint64_t, uint64_t>> graph_packed_ranges(graph.invocations.size(), {0, 0});
+        for (size_t k = 0; k < graph.invocations.size(); ++k) {
+            const int64_t shell_id = graph.invocations[k].shell_task_id;
+            if (shell_id >= 0 && static_cast<size_t>(shell_id) < task_count) {
+                const auto &desc = host_sm_handle.header->tasks.storage_at(static_cast<int32_t>(shell_id)).task;
+                const uint64_t base = reinterpret_cast<uint64_t>(desc.packed_buffer_base);
+                const uint64_t end = reinterpret_cast<uint64_t>(desc.packed_buffer_end);
+                if (end > base) graph_packed_ranges[k] = {base, end};
+            }
+        }
         if (!build_range_calendar(
                 range_inputs, graph_plan, static_cast<uint32_t>(task_count), cluster_count, &calendar,
-                api->pmu_enabled() ? task_metadata.data() : nullptr
+                api->pmu_enabled() ? task_metadata.data() : nullptr, &outer_sinks, &inputs, &graph_packed_ranges
             )) {
             LOG_ERROR("A5 calendar: could not plan execution ranges or completion counters");
             return PTO_RUNTIME_ERR_INTERNAL;
