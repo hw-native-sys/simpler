@@ -69,6 +69,7 @@ public:
         callables_[1] = std::move(callable);
         chip_callable_buffers_[1] = ChipCallableBuffer{};
     }
+    void use_inout_argument() { callables_.at(1).signature = {ArgDirection::INOUT}; }
     size_t scheduler_capacity(uint32_t slot) const { return run_resource_cost(slot).scheduler_bytes; }
     int prepare_result(uint32_t slot = 0, uint64_t epoch = 1) {
         KernelArgsHelper args;

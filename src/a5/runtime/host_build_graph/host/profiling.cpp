@@ -33,7 +33,7 @@ std::unordered_map<Runtime *, ProfileOwner> owners;
 
 template <typename T>
 std::vector<T> read_records(const ProfileOwner &owner, uint64_t offset, uint64_t count) {
-    if (offset > owner.layout.total_size || count > (owner.layout.total_size - offset) / sizeof(T))
+    if (offset > owner.layout.profiling_bytes || count > (owner.layout.profiling_bytes - offset) / sizeof(T))
         throw std::runtime_error("percounter profiling range exceeds storage");
     std::vector<T> records(count);
     if (count != 0 && owner.api->copy_from_device(
@@ -152,7 +152,7 @@ bool export_profile(const ProfileOwner &owner) {
         read_records<PercounterProfileBuffer>(owner, layout.profile_buffers_offset, SCHEDULER_WORKER_CAPACITY);
     const bool capture_scalar = layout.profiling_level >= 3;
     auto invocations =
-        read_records<PercounterGraphInvocation>(owner, layout.graph_invocations_offset, layout.graph_invocation_count);
+        read_records<PercounterGraphProfile>(owner, layout.graph_profiles_offset, layout.graph_invocation_count);
     std::sort(invocations.begin(), invocations.end(), [](const auto &a, const auto &b) {
         return a.body_base < b.body_base;
     });
@@ -474,9 +474,8 @@ bool export_profile(const ProfileOwner &owner) {
         lifecycle << ",\"graph_shell_id\":" << graph.shell_task_id
                   << ",\"materialize_start_cycles\":" << graph.materialize_start_cycles
                   << ",\"materialize_end_cycles\":" << graph.materialize_end_cycles << '}';
-        const uint64_t count = (graph.calendar_ready + PERCOUNTER_GRAPH_SLICE_TASKS - 1) / PERCOUNTER_GRAPH_SLICE_TASKS;
         for (const auto &watermark :
-             read_records<PercounterGraphReadyTiming>(owner, graph.ready_timing_offset, count)) {
+             read_records<PercounterGraphReadyTiming>(owner, graph.ready_timing_offset, graph.ready_timing_count)) {
             if (watermark.cycles == 0) throw std::runtime_error("missing percounter Graph ready timestamp");
             begin_lifecycle(graph.materializer_thread_id);
             lifecycle << ",\"graph_shell_id\":" << graph.shell_task_id
@@ -497,7 +496,7 @@ void retain_profile_state(
     Runtime *runtime, const HostApi *api, void *device, const PercounterLayout &layout,
     const std::vector<int64_t> &folded_task_indices, const std::vector<int64_t> &inline_completed_task_indices
 ) {
-    if (layout.profiling_level < 2) return;
+    if (layout.profiling_bytes == 0) return;
     std::scoped_lock lock(owners_mutex);
     owners.insert_or_assign(
         runtime, ProfileOwner{api, device, layout, folded_task_indices, inline_completed_task_indices}

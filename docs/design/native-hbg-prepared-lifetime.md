@@ -17,24 +17,52 @@ A completed execution is not authorization to destroy a model's backing.
 | Caller context, stream and external tensors | Caller-owned; valid through all recorded and in-flight uses. |
 | Callable code and registration | Simpler retains the actual callable lease; referenced code cannot be unregistered. Unrelated callables remain independent. |
 | Runtime descriptor and initial HBG execution image | Onboard Program and Kernel identify both sections by offset and length in the RTS launch packet. RTS owns the snapshot for execution and retains it with a captured model for replay. |
-| HBG writable execution arena | Simpler shares the current allocation across ordered runs. Each prepared run retains the allocation named by its launch packet. On A2/A3 the entry restores the runtime and shared headers, binds immutable task records in RTS storage, and initializes writable task slots. A5 restores the complete RTS-delivered image before scheduling. |
+| HBG writable execution arena | Simpler shares the current allocation across ordered runs. Each prepared run retains the allocation named by its launch packet. On A2/A3 the entry restores the runtime and shared headers, binds immutable task records in RTS storage, and initializes writable task slots. A5 restores the mutable task prefix before scheduling. Its Calendar worker indices and ranges remain in the RTS packet. AICore and the PMU collector read these tables until lane retirement and collection finish. The callback that published their addresses holds its packet through both operations. |
 | Pinned sources for explicit copies | Simpler submission storage retains pinned sources for the lifetime of recorded copies and any in-flight DMA. |
 | Shared state and scheduler resources | Simpler retains the shared AICPU/AICore backing, each workspace lease, and scheduler notification and counter owners until the last use. Both device roles receive the same shared addresses. |
 | HBG GM heap | Preparation retains a fixed heap lease through its last use, including external model uses. |
 | Internal streams, fences and caller-order events | Actual stream generation and event storage survive their recording/execution/wait references. |
-| Program input staging | Owned by the Program run through observation and cleanup. |
+| Program tensor staging | Writable HOST staging stays with the run through observation and cleanup. For ordinary Program preparation of HOST arguments on A2/A3 onboard HBG, with workspace management enabled and diagnostics disabled, read-only input staging has a separate workspace reference that ends at proved execution retirement. |
 
 Host orchestration scratch and draft mirrors can be reused after extraction has
 ended their readers. RTS launch snapshots and the Simpler-owned sources of
 recorded DMA carry their respective replay lifetimes. Borrowed device addresses
 in either carrier refer to separately retained backing.
 
+The callable signature identifies read-only inputs (`IN`). Prepare copies their
+bytes into execution input storage. Only an explicit `IN` skips HOST readback. Writable tensors and tensors
+without a declared direction keep their device storage until readback. The next
+call can overwrite the input once device execution has been proved complete and
+the block has no remaining references.
+
+The read-only input cache is owned by the workspace ledger. A parked prepare
+returns input staging if it has yet to save a graph. A saved graph keeps its
+input backing through the retry, which takes over the input reference under its
+own epoch. Abandoning the saved graph returns the reference. A proved
+execution retirement lets another prepare reuse the input while the original
+output is still pending. All slots can borrow the smallest fitting idle input
+block. Growing an input keeps smaller blocks available for other calls until
+allocation pressure requires space. A mixed call normally reserves its output
+first so idle inputs can be reclaimed for that allocation. If the slot
+already holds an oversized idle output block, the call tries to allocate its
+input first. Under pressure it can return that output block and retry, then
+allocate just the output capacity it needs. When an output must grow, the slot
+can likewise return its idle, undersized output block after allocation fails.
+Automatic admission retries with those bytes before trimming another slot.
+Under a fixed grant a failed device
+allocation can also retry once after returning idle input blocks or superseded
+output blocks whose last reader has finished.
+Live executions, pending outputs and saved graphs keep their backing until
+their respective owners release it. Capture and diagnostics keep their existing
+resource contracts.
+
 Host snapshots and pinned DMA sources retain their per-run contents. The writable
-HBG arena and ordinary A5 scheduler storage can serve multiple retained runs at
+HBG arena and A5 scheduler scratch can serve multiple retained runs at
 the same address because each execution initializes them in stream order. When
 a graph outgrows the current allocation, previous runs keep their recorded
-addresses through their last use. A5 scheduler storage read back for profiling
-remains private to its run.
+addresses through their last use. A5 ChipSwimlane samples and Graph attribution
+metadata live in a separate allocation that stays private through diagnostic
+readback and any recorded uses.
 
 HBG heap leases protect allocation lifetime, not historical scratch contents.
 Same-context ordered preparations share one fixed-capacity allocation even while

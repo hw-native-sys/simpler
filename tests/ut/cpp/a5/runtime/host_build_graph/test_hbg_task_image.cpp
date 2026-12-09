@@ -76,7 +76,8 @@ TEST_F(TaskImageTest, PublishesArgumentsAndPredicatesWithoutAicpuSchedulingState
     std::memset(packed.get(), 0xa5, layout.end);
     std::memset(relocated.get(), 0x5a, layout.end);
     EXPECT_EQ(
-        task_image::pack(source, kTasks, usage, {0x10000, 256}, static_cast<char *>(packed.get()), 0), layout.end
+        task_image::pack(source, kTasks, usage, layout, {0x10000, 256}, static_cast<char *>(packed.get()), 0),
+        layout.end
     );
     EXPECT_EQ(task_image_error_code(packed.get())->load(), SIMPLER_ERROR_NONE);
     std::memcpy(relocated.get(), packed.get(), layout.end);
@@ -93,6 +94,19 @@ TEST_F(TaskImageTest, PublishesArgumentsAndPredicatesWithoutAicpuSchedulingState
     }
 }
 
+TEST_F(TaskImageTest, LayoutRejectsAReferenceOutsideTheUsedArgumentPool) {
+    const auto from = sm_layout::segment_offsets(kTasks);
+    auto *source = static_cast<char *>(mirror.get());
+    auto *fanins = reinterpret_cast<int32_t *>(source + from.fanin_pool);
+    auto &entry = *new (&handle.header->tasks.task_storage[0]) ChipTaskStorage{};
+    entry.payload.fanin_count = 1;
+    entry.payload.bind_regions(nullptr, nullptr, fanins + 1);
+    const sm_layout::BindUsage used{1, 1, 0, 0};
+    EXPECT_THROW(task_image::layout(source, kTasks, used), AssertionError);
+    entry.payload.bind_regions(nullptr, nullptr, fanins);
+    EXPECT_NO_THROW(task_image::layout(source, kTasks, used));
+}
+
 TEST_F(TaskImageTest, EmptyReusedImageResetsOnlyItsCurrentErrorContract) {
     const sm_layout::BindUsage usage{0, 0, 0, 0};
     const auto layout = task_image::layout(static_cast<const char *>(mirror.get()), kTasks, usage);
@@ -101,7 +115,8 @@ TEST_F(TaskImageTest, EmptyReusedImageResetsOnlyItsCurrentErrorContract) {
     std::memset(packed.get(), 0xa5, layout.end);
     EXPECT_EQ(
         task_image::pack(
-            static_cast<const char *>(mirror.get()), kTasks, usage, {0x10000, 0}, static_cast<char *>(packed.get()), 0
+            static_cast<const char *>(mirror.get()), kTasks, usage, layout, {0x10000, 0},
+            static_cast<char *>(packed.get()), 0
         ),
         layout.end
     );
@@ -155,7 +170,9 @@ TEST_F(CalendarTaskImage, ScalarsAndKernelArgumentsUseTheSameStorage) {
     auto packed = image(layout.end);
     constexpr uint64_t device_base = 0x10000000;
     ASSERT_EQ(
-        task_image::pack(source(), capacity, usage, {0x40000, 128}, static_cast<char *>(packed.get()), device_base),
+        task_image::pack(
+            source(), capacity, usage, layout, {0x40000, 128}, static_cast<char *>(packed.get()), device_base
+        ),
         layout.end
     );
     auto *args = reinterpret_cast<DispatchPayload *>(static_cast<char *>(packed.get()) + layout.scalar_pool);
@@ -215,7 +232,7 @@ TEST_F(CalendarTaskImage, WideGraphBoundaryDoesNotConsumeAKernelVector) {
     auto packed = image(layout.end);
     ASSERT_EQ(
         task_image::pack(
-            source(), capacity, usage, {HEAP_VIRTUAL_BASE, 0}, static_cast<char *>(packed.get()), 0x10000000
+            source(), capacity, usage, layout, {HEAP_VIRTUAL_BASE, 0}, static_cast<char *>(packed.get()), 0x10000000
         ),
         layout.end
     );
@@ -242,7 +259,9 @@ TEST_F(CalendarTaskImage, GraphOutputAddressesAndPrivateExecutionAddressesRebase
     const auto layout = task_image::layout(source(), capacity, usage);
     auto packed = image(layout.end);
     ASSERT_EQ(
-        task_image::pack(source(), capacity, usage, {heap_base, 8192}, static_cast<char *>(packed.get()), 0x10000000),
+        task_image::pack(
+            source(), capacity, usage, layout, {heap_base, 8192}, static_cast<char *>(packed.get()), 0x10000000
+        ),
         layout.end
     );
     for (uint64_t i = 0; i < 2; ++i) {

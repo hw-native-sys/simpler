@@ -17,8 +17,7 @@
  * host/region_plan.h; this header is compiled by the AICore
  * target too, so it includes nothing host-only.
  *
- * Every offset here is from the region base, never a pointer, so the whole
- * region survives one memcpy to the device.
+ * Offsets are relative to the execution or profiling region that owns them.
  */
 
 #pragma once
@@ -109,14 +108,24 @@ struct alignas(64) PercounterGraphInvocation {
     // Percounter id of body task 0; body task i is `body_base + i`.
     uint64_t body_base;
     uint64_t calendar_ready;
-    uint64_t materialize_start_cycles;
-    uint64_t ready_timing_offset;
-    uint64_t materialize_end_cycles;
-    uint64_t materializer_thread_id;
 };
 static_assert(sizeof(PercounterGraphInvocation) == 64, "a graph invocation owns exactly one cache line");
 static_assert(
     std::is_trivially_copyable_v<PercounterGraphInvocation> && std::is_standard_layout_v<PercounterGraphInvocation>
+);
+
+struct alignas(64) PercounterGraphProfile {
+    uint64_t shell_task_id;
+    uint64_t body_base;
+    uint64_t materialize_start_cycles;
+    uint64_t ready_timing_offset;
+    uint64_t materialize_end_cycles;
+    uint64_t materializer_thread_id;
+    uint64_t ready_timing_count;
+};
+static_assert(sizeof(PercounterGraphProfile) == 64, "each materializer owns a separate profile cache line");
+static_assert(
+    std::is_trivially_copyable_v<PercounterGraphProfile> && std::is_standard_layout_v<PercounterGraphProfile>
 );
 
 /**
@@ -223,7 +232,10 @@ struct alignas(128) PercounterControl {
     uint64_t async_completion_capacity;
     uint64_t scheduler_timeout_cycles;
     uint64_t profiling_level;
+    uint64_t profiling_address;
+    uint64_t profiling_bytes;
     uint64_t profile_buffers_offset;
+    uint64_t graph_profiles_offset;
     uint64_t lane_error_claim;
     uint64_t lane_error_task;
     uint64_t lane_error_detail;
@@ -235,6 +247,9 @@ struct alignas(128) PercounterControl {
     uint64_t async_settled;
     uint64_t aicpu_profile_offset;
     uint64_t task_timing_offset;  // Optional task-timing tail with one private row per lane.
+    uint64_t calendar_indices_address;
+    uint64_t calendar_ranges_address;
+    uint64_t calendar_epoch_address;
     // The host upload clears these before either processor starts, including on replay.
     alignas(64) uint32_t rejected_exit[PLATFORM_MAX_CORES];
 };

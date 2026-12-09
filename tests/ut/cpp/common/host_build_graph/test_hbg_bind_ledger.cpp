@@ -265,6 +265,7 @@ struct FakeHostApi {
     // Wider than any grant this fixture drives; the production storage is sized
     // to the grant and this is only the stand-in it writes through.
     std::array<SchedulerStateSlot, 4> scheduler_slots{};
+    std::array<SchedulerStateSlot, 4> scheduler_profiles{};
     int scheduler_acquires{0};
     size_t graph_image_offset{0};
     int device_malloc_count{0};
@@ -309,6 +310,9 @@ struct FakeHostApi {
         // The runner's finalize returns these; a bind never does, which is what
         // the retention means.
         for (SchedulerStateSlot &slot : scheduler_slots) {
+            slot = SchedulerStateSlot{};
+        }
+        for (SchedulerStateSlot &slot : scheduler_profiles) {
             slot = SchedulerStateSlot{};
         }
         scheduler_acquires = 0;
@@ -655,12 +659,14 @@ int fake_publish_graph_section(
     return 0;
 }
 int fake_acquire_scheduler_state_storage(
-    void *runner_ctx, uint32_t slot, size_t bytes, size_t alignment, void **device_out, void **host_out
+    void *runner_ctx, uint32_t slot, size_t bytes, size_t alignment, void **device_out, void **host_out,
+    SchedulerStorageKind kind
 ) {
     *device_out = nullptr;
     *host_out = nullptr;
     if (slot >= g_fake->scheduler_slots.size() || bytes == 0 || alignment == 0) return -1;
-    auto &entry = g_fake->scheduler_slots[slot];
+    auto &entry =
+        kind == SchedulerStorageKind::Profiling ? g_fake->scheduler_profiles[slot] : g_fake->scheduler_slots[slot];
     ++g_fake->scheduler_acquires;
     if (entry.device == nullptr || entry.capacity < bytes) {
         void *grown = fake_device_malloc(runner_ctx, bytes + alignment - 1);
@@ -868,6 +874,9 @@ protected:
     void expect_only_slot_scheduler_storage_live() const {
         std::unordered_set<void *> retained;
         for (const FakeHostApi::SchedulerStateSlot &slot : fake_.scheduler_slots) {
+            if (slot.device != nullptr) retained.insert(slot.device);
+        }
+        for (const FakeHostApi::SchedulerStateSlot &slot : fake_.scheduler_profiles) {
             if (slot.device != nullptr) retained.insert(slot.device);
         }
         EXPECT_EQ(fake_.live, retained);
@@ -2060,7 +2069,7 @@ protected:
         const auto check_diagnostics = [](const Runtime &rt, int level) {
             const auto *control = calendar_control(rt);
             ASSERT_NE(control, nullptr);
-            EXPECT_EQ(control->profile_buffers_offset != 0, level >= 2);
+            EXPECT_EQ(control->profiling_address != 0, level >= 2);
         };
         check_diagnostics(*first.runtime, before_level);
 #endif
@@ -2148,12 +2157,21 @@ TEST_F(HbgCalendarStorageTest, PhaseStorageUsesThisInvocationRatherThanTheRunner
     ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
     ASSERT_FALSE(runtime.pending_publication().prerequisites.empty());
     const size_t plain_bytes = runtime.pending_publication().prerequisites.back().bytes;
+    EXPECT_EQ(fake_.scheduler_profiles[0].device, nullptr);
     ASSERT_EQ(release_run_bindings_impl(&runtime, &api_), 0);
 
     runtime.dev.chip_swimlane_level = static_cast<uint32_t>(ChipSwimlaneLevel::SCHED_PHASES);
     ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
     ASSERT_FALSE(runtime.pending_publication().prerequisites.empty());
-    EXPECT_GT(runtime.pending_publication().prerequisites.back().bytes, plain_bytes);
+    EXPECT_EQ(runtime.pending_publication().prerequisites.back().bytes, plain_bytes);
+    ASSERT_NE(fake_.scheduler_profiles[0].device_published, nullptr);
+#if __has_include("scheduler/wire_types.h")
+    const auto *control = calendar_control(runtime);
+    ASSERT_NE(control, nullptr);
+    EXPECT_EQ(control->profiling_address, reinterpret_cast<uint64_t>(fake_.scheduler_profiles[0].device_published));
+    EXPECT_EQ(control->profiling_bytes, fake_.scheduler_profiles[0].capacity);
+#endif
+    ASSERT_EQ(publish_run_image_impl(&runtime, &api_), 0);
     EXPECT_EQ(api_.chip_swimlane_level(), 0U) << "the runner still describes the predecessor";
 }
 
@@ -2948,9 +2966,46 @@ TEST_F(HbgBindLedgerTest, LaunchStagingOwnsPrerequisitesAndImageWithoutPrepareDe
         const std::vector<uint8_t> image(image_source, image_source + pending.bytes);
         const size_t target_bytes = std::min(pending.bytes, pending.mutable_prefix_bytes);
         if (a5) {
-            ASSERT_EQ(target_bytes, pending.bytes);
-            EXPECT_TRUE(pending.image_references.empty());
+            ASSERT_LT(target_bytes, pending.bytes);
             EXPECT_EQ(fake_.requested_arena_bytes, target_bytes);
+#if __has_include("scheduler/wire_types.h")
+            // Packet construction only. The zero-offset consumption path runs
+            // end to end in the hardware Program packet probe
+            // (tests/st/a2a3/kernel_capture/test_hbg_program_packet.py).
+            using namespace simpler::percounter;
+            ASSERT_EQ(pending.image_references.size(), 3u);
+            const auto *control = calendar_control(runtime);
+            ASSERT_NE(control, nullptr);
+            const auto base = runtime.dev.scheduler_bootstrap.worker_context_base;
+            const auto &ranges = pending.image_references[0];
+            const auto &indices = pending.image_references[1];
+            const auto &epoch = pending.image_references[2];
+            EXPECT_EQ(ranges.device_field_address, base + offsetof(PercounterControl, calendar_ranges_address));
+            EXPECT_EQ(indices.device_field_address, base + offsetof(PercounterControl, calendar_indices_address));
+            EXPECT_EQ(epoch.device_field_address, base + offsetof(PercounterControl, calendar_epoch_address));
+            ASSERT_LE(target_bytes, ranges.image_offset);
+            EXPECT_EQ(ranges.image_offset % alignof(CalendarRange), 0u);
+            ASSERT_LT(ranges.image_offset, indices.image_offset);
+            ASSERT_LT(indices.image_offset, epoch.image_offset);
+            ASSERT_EQ(epoch.image_offset + sizeof(uint64_t), pending.bytes);
+            uint64_t image_epoch = 0;
+            std::memcpy(&image_epoch, image.data() + epoch.image_offset, sizeof(image_epoch));
+            EXPECT_EQ(image_epoch, control->async_run_epoch);
+            const auto &calendar_region = pending.prerequisites.front();
+            CalendarRangeHeader header{};
+            ASSERT_GE(calendar_region.bytes, sizeof(header));
+            std::memcpy(&header, calendar_region.source, sizeof(header));
+            EXPECT_EQ(header.range_offset, 0u);
+            EXPECT_EQ(header.worker_index_offset, 0u);
+            EXPECT_EQ(
+                indices.image_offset - ranges.image_offset, sizeof(CalendarRange) * std::max(1u, header.range_count)
+            );
+            uint32_t last_index = 0;
+            const size_t end = indices.image_offset + sizeof(uint32_t) * (uint64_t{header.worker_count} + 1);
+            ASSERT_LE(end, epoch.image_offset);
+            std::memcpy(&last_index, image.data() + end - sizeof(last_index), sizeof(last_index));
+            EXPECT_EQ(last_index, header.range_count);
+#endif
         } else {
             ASSERT_LT(target_bytes, pending.bytes);
             ASSERT_EQ(pending.image_references.size(), 1u);

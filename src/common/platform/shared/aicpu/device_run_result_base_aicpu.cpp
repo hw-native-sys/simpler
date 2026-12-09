@@ -61,6 +61,8 @@ extern "C" bool aicpu_accept_runtime_terminal(RunTerminalSelection selection, co
     return g_native_completion.accept_runtime_terminal(selection, payload, bytes);
 }
 
+extern "C" void aicpu_wait_for_native_invocation_callbacks() { g_native_completion.wait_for_callbacks(); }
+
 extern "C" int32_t aicpu_finish_native_invocation(int32_t callback_index, int32_t status) {
     return g_native_completion.finish(
         callback_index, status,

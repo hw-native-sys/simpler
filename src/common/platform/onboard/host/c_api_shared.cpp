@@ -184,6 +184,8 @@ void runtime_collect_completion_feedback_impl(const Runtime *runtime, const Host
  */
 int release_run_bindings_impl(Runtime *runtime, const HostApi *api);
 extern "C" int set_run_ccu_workspace_impl(Runtime *, uint64_t) __attribute__((weak));
+extern "C" size_t runtime_retained_host_staging_bytes_impl(const ChipStorageTaskArgs *, const ArgDirection *, size_t)
+    __attribute__((weak));
 __attribute__((weak)) int concurrent_native_prepare_supported_impl(void) { return PTO_NATIVE_PREPARE_UNAVAILABLE; }
 /**
  * Whether this runtime publishes a device-teardown report.
@@ -365,13 +367,25 @@ acquire_retained_temp(void *runner_ctx, uint32_t pipeline_slot, size_t bytes, vo
     }
 }
 
+static int acquire_split_staging(
+    void *runner_ctx, uint32_t slot, size_t input_bytes, size_t retained_bytes, void **input, void **retained
+) {
+    try {
+        return static_cast<DeviceRunnerBase *>(runner_ctx)
+            ->acquire_split_staging(slot, input_bytes, retained_bytes, input, retained);
+    } catch (...) {
+        return PTO_RUNTIME_ERR_INTERNAL;
+    }
+}
+
 static int acquire_scheduler_state_storage(
-    void *runner_ctx, uint32_t pipeline_slot, size_t bytes, size_t alignment, void **device_out, void **host_out
+    void *runner_ctx, uint32_t pipeline_slot, size_t bytes, size_t alignment, void **device_out, void **host_out,
+    SchedulerStorageKind kind
 ) {
     if (runner_ctx == nullptr) return -1;
     try {
         return static_cast<DeviceRunnerBase *>(runner_ctx)
-            ->acquire_scheduler_state_storage(pipeline_slot, bytes, alignment, device_out, host_out);
+            ->acquire_scheduler_state_storage(pipeline_slot, bytes, alignment, device_out, host_out, kind);
     } catch (...) {
         return -1;
     }
@@ -1758,9 +1772,9 @@ static int cleanup_failed_prepare(
  * Deliberately not `cleanup_failed_prepare`: that path reports
  * `NoDeviceSubmission`, `CopybackReturned` and `BindingsReleased`, which
  * together retire the epoch and drop every reference it holds — correct for a
- * run that is over, and wrong for one that is going to continue, whose saved
- * plan and input staging are exactly what the retry needs. So no run fact is
- * reported here and the bindings this bind recorded are kept.
+ * run that is over, and wrong for one that is going to continue. A saved graph
+ * and its input backing must survive the wait. If the attempt reached no saved
+ * graph, its replacement will bind the inputs again.
  *
  * What is given up is what another plan could otherwise not have: the execution
  * claim and the native-run reservation. The growth permission stays with the
@@ -2009,8 +2023,14 @@ static int prepare_native_run(
                 resolved.pipeline_slot, descriptor->arena_bank, resolved.arena_bank
             );
         }
-        state =
-            new (runtime) OnboardNativeRunContext(runner, *config, trace_hid, resolved, &g_host_api_ops, region_banks);
+        const auto retained_staging_bytes = !runner->execution_mode_latch().is_kernel() && !independent_preparation &&
+                                                    runner->workspace_enabled() && !config->diagnostics_any() ?
+                                                runtime_retained_host_staging_bytes_impl :
+                                                nullptr;
+        state = new (runtime) OnboardNativeRunContext(
+            runner, *config, trace_hid, resolved, &g_host_api_ops, region_banks,
+            retained_staging_bytes != nullptr ? acquire_split_staging : nullptr
+        );
         state->caller_prepared = independent_preparation;
         state->framework_transfer_eligible = args != nullptr && runner->execution_mode_latch().is_kernel() &&
                                              !independent_preparation && !DfxRunConfig::from(*config).diagnostics_any();
@@ -2088,7 +2108,8 @@ static int prepare_native_run(
         // with no indication of it at all unless a later growth happened to
         // refuse. The cleanup path releases whatever this prepare had taken.
         const int reclaim_rc = runner->reclaim_workspace_obsolete(
-            state->descriptor.pipeline_slot, static_cast<const ChipStorageTaskArgs *>(args)
+            state->descriptor.pipeline_slot, static_cast<const ChipStorageTaskArgs *>(args), callable_id,
+            retained_staging_bytes
         );
         if (reclaim_rc != 0) return cleanup_failed_prepare(state, reclaim_rc, thread_attached);
         const int storage_rc = runner->prepare_run_storage(state->descriptor.pipeline_slot);

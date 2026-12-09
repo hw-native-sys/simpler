@@ -25,37 +25,55 @@ static_assert(offsetof(SharedMemoryHeader, sched_error_code) == TASK_IMAGE_ERROR
 
 namespace task_image {
 using Storage = ChipTaskStorage;
+template <class T>
+inline bool pool_contains(const T *pool, uint64_t used, const T *data, int32_t count) {
+    if (count == 0) return true;
+    const uintptr_t base = reinterpret_cast<uintptr_t>(pool);
+    const uintptr_t address = reinterpret_cast<uintptr_t>(data);
+    if (count < 0 || address < base || (address - base) % sizeof(T) != 0) return false;
+    const uint64_t index = (address - base) / sizeof(T);
+    return index <= used && static_cast<uint64_t>(count) <= used - index;
+}
+
 inline sm_layout::SegmentOffsets layout(const char *source, uint64_t capacity, const sm_layout::BindUsage &used) {
-    always_assert(used.submitted_tasks <= capacity);
+    const auto limits = sm_layout::mirror_extents(capacity);
+    always_assert(
+        used.submitted_tasks <= capacity && used.tensor_elems <= limits.tensor_elems &&
+        used.scalar_elems <= limits.scalar_elems && used.fanin_elems <= limits.fanin_elems
+    );
     auto result = sm_layout::segment_offsets(sm_layout::image_extents(used));
     const auto from = sm_layout::segment_offsets(capacity);
     const auto *storage = reinterpret_cast<const ChipTaskStorage *>(source + from.storage);
+    const auto *source_tensors = reinterpret_cast<const simpler::hbg::Tensor *>(source + from.tensor_pool);
+    const auto *source_scalars = reinterpret_cast<const uint64_t *>(source + from.scalar_pool);
+    const auto *source_fanins = reinterpret_cast<const int32_t *>(source + from.fanin_pool);
     uint64_t boundary_scalars = 0;
     for (uint64_t i = 0; i < used.submitted_tasks; ++i) {
-        if (storage[i].slot.task_kind != TaskKind::GRAPH) continue;
-        const int32_t count = storage[i].payload.scalar_count;
-        always_assert(count >= 0 && static_cast<uint64_t>(count) <= GRAPH_MAX_SCALAR_ARGS);
-        boundary_scalars += static_cast<uint64_t>(count);
+        const auto &payload = storage[i].payload;
+        always_assert(pool_contains(source_fanins, used.fanin_elems, payload.fanin_data(), payload.fanin_count));
+        always_assert(pool_contains(source_tensors, used.tensor_elems, payload.tensor_data(), payload.tensor_count));
+        always_assert(pool_contains(source_scalars, used.scalar_elems, payload.scalar_data(), payload.scalar_count));
+        if (storage[i].slot.task_kind == TaskKind::GRAPH) {
+            always_assert(static_cast<uint64_t>(payload.scalar_count) <= GRAPH_MAX_SCALAR_ARGS);
+            boundary_scalars += static_cast<uint64_t>(payload.scalar_count);
+        } else {
+            always_assert(payload.tensor_count <= MAX_TENSOR_ARGS && payload.scalar_count <= MAX_SCALAR_ARGS);
+        }
     }
     result.end =
         result.scalar_pool +
         CHIP_ALIGN_UP(
             used.submitted_tasks * sizeof(DispatchPayload) + boundary_scalars * sizeof(uint64_t), CHIP_ALIGN_SIZE
         );
-    always_assert(used.submitted_tasks <= capacity && result.end <= static_cast<uint64_t>(INT32_MAX));
+    always_assert(result.end <= static_cast<uint64_t>(INT32_MAX));
     return result;
 }
+// The layout describes the validated host mirror and remains valid through prepare retries.
 inline uint64_t pack(
-    const char *source, uint64_t capacity, const sm_layout::BindUsage &used, const sm_layout::HeapRebase &heap,
-    char *out, uint64_t device_base
+    const char *source, uint64_t capacity, const sm_layout::BindUsage &used, const sm_layout::SegmentOffsets &to,
+    const sm_layout::HeapRebase &heap, char *out, uint64_t device_base
 ) {
-    const auto limits = sm_layout::mirror_extents(capacity);
-    always_assert(
-        used.submitted_tasks <= capacity && used.tensor_elems <= limits.tensor_elems &&
-        used.scalar_elems <= limits.scalar_elems && used.fanin_elems <= limits.fanin_elems
-    );
     const auto from = sm_layout::segment_offsets(capacity);
-    const auto to = layout(source, capacity, used);
     const auto copy = [&](uint64_t destination, uint64_t origin, uint64_t bytes) {
         std::memcpy(out + destination, source + origin, static_cast<size_t>(bytes));
     };
@@ -70,7 +88,6 @@ inline uint64_t pack(
     std::memset(out + to.scalar_pool, 0, static_cast<size_t>(to.end - to.scalar_pool));
     const auto *input = reinterpret_cast<const ChipTaskStorage *>(source + from.storage);
     const auto *source_tensors = reinterpret_cast<const simpler::hbg::Tensor *>(source + from.tensor_pool);
-    const auto *source_scalars = reinterpret_cast<const uint64_t *>(source + from.scalar_pool);
     const auto *source_fanins = reinterpret_cast<const int32_t *>(source + from.fanin_pool);
     auto *storage = reinterpret_cast<ChipTaskStorage *>(out + to.storage);
     auto *tensors = reinterpret_cast<simpler::hbg::Tensor *>(out + to.tensor_pool);
@@ -81,26 +98,9 @@ inline uint64_t pack(
         const auto &src = input[i].payload;
         auto &dst = storage[i].payload;
         const bool graph = input[i].slot.task_kind == TaskKind::GRAPH;
-        always_assert(src.tensor_count >= 0 && src.scalar_count >= 0 && src.fanin_count >= 0);
-        always_assert(graph || (src.tensor_count <= MAX_TENSOR_ARGS && src.scalar_count <= MAX_SCALAR_ARGS));
         const auto *input_tensors = src.tensor_data();
         const auto *input_scalars = src.scalar_data();
         const auto *input_fanins = src.fanin_data();
-        always_assert(
-            src.tensor_count == 0 ||
-            (input_tensors != nullptr && input_tensors >= source_tensors &&
-             static_cast<uint64_t>(input_tensors - source_tensors) + src.tensor_count <= used.tensor_elems)
-        );
-        always_assert(
-            src.scalar_count == 0 ||
-            (input_scalars != nullptr && input_scalars >= source_scalars &&
-             static_cast<uint64_t>(input_scalars - source_scalars) + src.scalar_count <= used.scalar_elems)
-        );
-        always_assert(
-            src.fanin_count == 0 ||
-            (input_fanins != nullptr && input_fanins >= source_fanins &&
-             static_cast<uint64_t>(input_fanins - source_fanins) + src.fanin_count <= used.fanin_elems)
-        );
         auto *task_tensors = src.tensor_count == 0 ? nullptr : tensors + (input_tensors - source_tensors);
         auto *task_scalars = graph ? boundary : arguments[i].args + src.tensor_count;
         dst.bind_regions(

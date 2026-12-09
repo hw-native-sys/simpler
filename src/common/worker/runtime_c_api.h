@@ -706,8 +706,8 @@ int simpler_set_dfx_session_ctx(DeviceContextHandle ctx, int32_t enabled);
  * it. A module without this symbol cannot honor a requested limit, and the
  * caller must fail instead of running without that limit.
  *
- * The budget covers the per-slot retained temporary buffer and the three pooled
- * arena regions. It is not a device-wide ceiling; see SimplerWorkspaceReport.
+ * The budget covers HOST argument staging and the pooled arena regions. It is
+ * not a device-wide ceiling; see SimplerWorkspaceReport.
  *
  * @return 0 on success, PTO_RUNTIME_ERR_INVALID_ARGUMENT for a zero budget or a
  *         second call, PTO_RUNTIME_ERR_UNSUPPORTED on a backend that manages no

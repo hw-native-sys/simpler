@@ -33,8 +33,14 @@ struct RunResourceCost {
     std::uint64_t shared_memory_bytes{0};
     /** This set's retained scheduler state (a5); zero where the runtime has none. */
     std::uint64_t scheduler_bytes{0};
-    /** The run-result region this run's epoch committed, when it has one. */
+    /**
+     * Device storage retained for readback: the run-result region this run's
+     * epoch committed, plus the run's scheduler profiling allocation (a5).
+     */
     std::uint64_t reported_bytes{0};
+
+    /** The commit held a slot staging block. Its argument-dependent size is outside the arena estimate. */
+    bool held_retained_staging{false};
 
     /** Bytes the workspace ledger budgets and charges. */
     std::uint64_t budgeted_bytes() const { return heap_bytes + image_bytes + shared_memory_bytes; }

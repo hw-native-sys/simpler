@@ -102,17 +102,27 @@ An orchestration fatal stops this sequence before the upload. The orchestrator
 runs on the host, so its code is latched in `OrchestratorState::fatal_code` and
 never reaches shared memory; the bind maps it onto the status the caller sees.
 
-Step 1 gives each caller tensor a slice of the runner's retained temporary buffer
-rather than a per-run `device_malloc` / `device_free` pair: bind packs the run's
-HOST/H2D tensors to a 1024-aligned required size, grows the buffer only when a
-run needs more than is currently retained, and bump-slices each tensor from it,
-so a steady-state workload performs no temporary device allocation at all. The
+Step 1 stages each caller tensor in a device buffer rather than a per-run
+`device_malloc` / `device_free` pair: bind packs the staged HOST/H2D tensors to
+a 1024-aligned required size and bump-slices each tensor from the chosen
+buffer, so a steady-state workload performs no temporary device allocation. The
 slices are recorded as `BufferNoop` leases — validate copies the written ones
-back and releases none, and the buffer itself is freed once at Worker finalize.
-The buffer is per pipeline slot; a run holds its slot from bind through validate
-and a concurrent reservation is admitted only on a distinct slot, so no other
-run can re-slice a buffer whose slices are still live. The mechanism
-(`RetainedTempBump`, `src/common/utils/retained_temp_bump.h`) is shared with
+back and releases none.
+
+The retained temporary buffer is per pipeline slot and lives across runs (freed
+once at Worker finalize). Bind grows it only when a run's staged tensors need
+more than is currently retained. A run holds its slot from bind through
+validate and a concurrent reservation is admitted only on a distinct slot, so
+no other run can re-slice a buffer whose slices are still live.
+
+On A2/A3 onboard HBG Program runs with a managed workspace and diagnostics
+disabled, read-only `IN` H2D tensors take slices of a separate workspace
+`ExecutionInput` block, and the retained buffer carries only the remaining H2D
+tensors. The input block belongs to the workspace ledger, is retained until the
+run's device execution is proved retired, and can then be reused by a prepare
+on any pipeline slot. A saved graph keeps the block across a prepare retry; an
+abandoned attempt returns the reference. The mechanism (`RetainedTempBump`,
+`src/common/utils/retained_temp_bump.h`) is shared with
 `tensormap_and_ringbuffer`; that runtime's `RUNTIME_LOGIC.md` §2.4 carries the
 grow/slice details.
 

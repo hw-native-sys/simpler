@@ -166,10 +166,11 @@ percounter_post_handshake_init(Runtime *runtime, AicoreLifecycle &lifecycle, uin
 inline PercounterAicpuTiming *percounter_aicpu_timing(PercounterControl *control, int32_t thread_idx) {
     if (control == nullptr || thread_idx < 0 || thread_idx >= PLATFORM_MAX_AICPU_THREADS) return nullptr;
     const uint64_t offset = control->aicpu_profile_offset;
-    if (offset == 0 || offset > control->image_bytes || offset % alignof(PercounterAicpuTiming) != 0 ||
-        control->image_bytes - offset < PLATFORM_MAX_AICPU_THREADS * sizeof(PercounterAicpuTiming))
+    const uint64_t bytes = control->profiling_bytes;
+    if (control->profiling_address == 0 || offset > bytes || offset % alignof(PercounterAicpuTiming) != 0 ||
+        bytes - offset < PLATFORM_MAX_AICPU_THREADS * sizeof(PercounterAicpuTiming))
         return nullptr;
-    return percounter_region<PercounterAicpuTiming>(control, control->aicpu_profile_offset) + thread_idx;
+    return reinterpret_cast<PercounterAicpuTiming *>(control->profiling_address + offset) + thread_idx;
 }
 
 inline void percounter_assist(Runtime *runtime, int32_t thread_idx) {

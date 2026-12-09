@@ -1580,6 +1580,20 @@ inline __aicore__ void percounter_calendar_loop(const LaneConfig &cfg, uint64_t 
     const auto *indices =
         percounter_calendar_table<uint32_t>(image, bytes, calendar->worker_index_offset, uint64_t{workers} + 1);
     const auto *ranges = percounter_calendar_table<CalendarRange>(image, bytes, calendar->range_offset, range_count);
+    if (calendar->range_offset == 0) {
+        const uint64_t index_address = cfg.control->calendar_indices_address;
+        const uint64_t range_address = cfg.control->calendar_ranges_address;
+        const uint64_t tag_address = cfg.control->calendar_epoch_address;
+        if (calendar->worker_index_offset != 0 || index_address == 0 || range_address == 0 || tag_address == 0 ||
+            index_address % alignof(uint32_t) != 0 || range_address % alignof(CalendarRange) != 0 ||
+            tag_address % alignof(uint64_t) != 0 ||
+            *reinterpret_cast<const __gm__ volatile uint64_t *>(tag_address) != cfg.control->async_run_epoch) {
+            percounter_fail(cfg, SchedulerGraphResult::INVALID_ARGUMENTS);
+            return;
+        }
+        indices = reinterpret_cast<const __gm__ uint32_t *>(index_address);
+        ranges = reinterpret_cast<const __gm__ CalendarRange *>(range_address);
+    }
     const uint32_t sample_offset = calendar->sample_index_offset;
     const auto *sample_indices =
         sample_offset == 0 ? nullptr : percounter_calendar_table<uint32_t>(image, bytes, sample_offset, range_count);
@@ -1592,8 +1606,9 @@ inline __aicore__ void percounter_calendar_loop(const LaneConfig &cfg, uint64_t 
     const uint32_t lane = static_cast<uint32_t>(cfg.cluster_lane);
     const uint32_t cluster = static_cast<uint32_t>(cfg.cluster_index);
     const uint32_t worker = lane == 0 ? cluster : cfg.cluster_count + cluster * cfg.aiv_per_cluster + lane - 1;
-    const uint32_t begin = indices[worker];
-    const uint32_t end = indices[worker + 1];
+    const __gm__ volatile uint32_t *index_words = indices;
+    const uint32_t begin = index_words[worker];
+    const uint32_t end = index_words[worker + 1];
     if (begin > end || end > range_count) {
         percounter_fail(cfg, SchedulerGraphResult::INVALID_ARGUMENTS);
         return;

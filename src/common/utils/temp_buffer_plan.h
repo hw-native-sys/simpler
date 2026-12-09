@@ -22,7 +22,11 @@ inline size_t packed_tensor_staging_bytes(const ChipTensor &tensor) {
 }
 
 /**
- * How many bytes of retained temporary buffer one run's device arguments need.
+ * How many bytes of device staging one run's HOST/H2D arguments need.
+ *
+ * Without the A2/A3 HBG input split this is also the retained temporary
+ * buffer's required size; with the split, plan_host_staging() divides it
+ * between the execution-input block and the retained buffer.
  *
  * This is one half of a pair that must not drift: a bind sizes the buffer with
  * this function and then slices it in its own argument loop, so the two have to
@@ -51,4 +55,27 @@ inline size_t packed_temp_bytes(const ChipStorageTaskArgs *orch_args) {
         required += packed_tensor_staging_bytes(orch_args->tensor(i));
     }
     return required;
+}
+
+inline bool is_read_only_staging_arg(const ArgDirection *signature, size_t count, size_t index) {
+    return signature != nullptr && index < count && signature[index] == ArgDirection::IN;
+}
+
+struct HostStagingPlan {
+    size_t execution_input_bytes{0};
+    size_t retained_bytes{0};
+};
+
+inline HostStagingPlan
+plan_host_staging(const ChipStorageTaskArgs *args, const ArgDirection *signature, size_t signature_count) {
+    HostStagingPlan plan;
+    for (int i = 0; i < args->tensor_count(); ++i) {
+        const size_t bytes = packed_tensor_staging_bytes(args->tensor(i));
+        if (is_read_only_staging_arg(signature, signature_count, i)) {
+            plan.execution_input_bytes += bytes;
+        } else {
+            plan.retained_bytes += bytes;
+        }
+    }
+    return plan;
 }

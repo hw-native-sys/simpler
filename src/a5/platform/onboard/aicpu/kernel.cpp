@@ -8,6 +8,7 @@
  * See LICENSE in the root of the software repository for the full text of the License.
  * -----------------------------------------------------------------------------------------------------------
  */
+#include <cstring>
 #include "aicpu/native_invocation_entry.h"
 #include "aicpu/abort_aicore_startup.h"
 #include "aicpu_loader/finalize_args.h"
@@ -182,7 +183,7 @@ extern "C" __attribute__((visibility("default"))) int simpler_aicpu_exec(void *a
         aicpu_finish_native_invocation,
         runtime_view.execution_image(),
         [](const void *image, size_t bytes) {
-            return restore_hbg_execution_image(image, bytes, cache_invalidate_range, cache_flush_range);
+            return restore_calendar_execution_image(image, bytes, cache_invalidate_range, cache_flush_range);
         },
         runtime_view.execution_image_bytes(),
         rejected_payload ? -1 : 0
@@ -193,7 +194,7 @@ extern "C" __attribute__((visibility("default"))) int simpler_aicpu_exec(void *a
         args->l0_handoff_slot ? AicpuEntryGateInitializer{L0HandoffEntry::initialize, &handoff} :
                                 invocation.initializer()
     );
-    return invocation.complete(
+    const int status = invocation.complete(
         entry,
         [arg, runtime, &runtime_view] {
             return execute_platform_task(arg, runtime, runtime_view.entry_args());
@@ -205,6 +206,16 @@ extern "C" __attribute__((visibility("default"))) int simpler_aicpu_exec(void *a
             return platform_aicpu_affinity_bind_thread(nullptr);
         }
     );
+    if (invocation.restored_image) {
+        // The reference fields name Calendar tables inside this borrowed RTS
+        // packet. Lane loops and PMU collection read them through their own
+        // callbacks, so this entry returns only after every callback has
+        // finished and the packet has no remaining reader.
+        HbgExecutionImage header{};
+        std::memcpy(&header, invocation.execution_image, sizeof(header));
+        if (header.reference_count != 0) aicpu_wait_for_native_invocation_callbacks();
+    }
+    return status;
 }
 
 /**

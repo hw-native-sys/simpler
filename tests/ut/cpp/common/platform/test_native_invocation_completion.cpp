@@ -57,6 +57,25 @@ TEST(NativeInvocationCompletion, DroppedCallbackCanFinishLastAndReturnEarlierErr
     EXPECT_EQ(publish.result.source, DeviceRunCodeSource::ThreadRc);
 }
 
+TEST(NativeInvocationCompletion, ImageOwnerWaitsForFinalReaderOnError) {
+    NativeInvocationCompletion completion;
+    ASSERT_TRUE(completion.begin(2));
+    Publication publish;
+    std::atomic<bool> owner_finished{false};
+    std::atomic<bool> reader_released{false};
+    std::thread owner([&] {
+        EXPECT_EQ(completion.finish(0, -71, publish), 0);
+        owner_finished.store(true, std::memory_order_release);
+        completion.wait_for_callbacks();
+        EXPECT_TRUE(reader_released.load(std::memory_order_relaxed));
+    });
+    while (!owner_finished.load(std::memory_order_acquire))
+        std::this_thread::yield();
+    reader_released.store(true, std::memory_order_relaxed);
+    EXPECT_EQ(completion.finish(1, 0, publish), -71);
+    owner.join();
+}
+
 TEST(NativeInvocationCompletion, LastContributorObservesAllPriorWrites) {
     NativeInvocationCompletion completion;
     ASSERT_TRUE(completion.begin(6));

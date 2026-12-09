@@ -47,6 +47,14 @@ public:
         return true;
     }
 
+    // The RTS launch packet is owned by RTS. The callback that restored the
+    // image and published borrowed pointers into it waits here until every
+    // reader callback has retired its lanes and collected its final records,
+    // so the entry that borrowed the packet outlives its readers.
+    void wait_for_callbacks() const {
+        while (finished_.load(std::memory_order_acquire) != expected_) {}
+    }
+
     // Copy while the runtime snapshot is alive; cleanup must not leave borrowed
     // payload pointers for the last callback to dereference.
     bool accept_runtime_terminal(RunTerminalSelection terminal, const void *payload, size_t bytes) {

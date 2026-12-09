@@ -29,6 +29,7 @@
 #include "common/host_phase_kind.h"
 #include "common/unified_log.h"
 #include "host_log.h"
+#include "host_build_graph/host/retained_prepare_plan.h"
 #include "host_build_graph/runtime.h"
 #include "host_build_graph/shared_memory.h"
 #include "intrinsic.h"
@@ -200,13 +201,62 @@ inline int checked_urma_bindings_layout(
     return 0;
 }
 
+struct HostPreparePlan : RetainedHostPrepareState {
+    sm_layout::SegmentOffsets device_segments{};
+    std::map<int32_t, simpler::hbg::GraphCalendarHint> calendar_hints;
+};
+
+// The scheduler reads the packed task records while it binds counters. The two
+// Calendar lookup tables carry their final notification addresses only after bind.
+struct CalendarTaskImage {
+    void *data{nullptr};
+    uint64_t bytes{0};
+    uint64_t ranges_offset{0};
+    uint64_t indices_offset{0};
+    uint64_t epoch_offset{0};
+
+    int pack(
+        const HostApi &api, const HostPreparePlan &plan, const sm_layout::HeapRebase &heap, void *device_sm,
+        const RangeCalendarImage &calendar, const CalendarRangeHeader &header
+    ) {
+        bytes = plan.image_bytes;
+        size_t reference_count = 0;
+        if (api.launch_owns_execution_image()) {
+            if (bytes > UINT32_MAX || header.range_offset < sizeof(header) ||
+                header.worker_index_offset <= header.range_offset ||
+                header.worker_index_offset >= calendar.bytes.size() ||
+                calendar.lookup_table_bytes != calendar.bytes.size() - header.range_offset)
+                return PTO_RUNTIME_ERR_INTERNAL;
+            ranges_offset = (bytes + HBG_IMAGE_ALIGNMENT - 1) & ~(HBG_IMAGE_ALIGNMENT - 1);
+            indices_offset = ranges_offset + header.worker_index_offset - header.range_offset;
+            epoch_offset = (ranges_offset + calendar.lookup_table_bytes + 7) & ~uint64_t{7};
+            bytes = epoch_offset + sizeof(uint64_t);
+            if (bytes > UINT32_MAX) return PTO_RUNTIME_ERR_INTERNAL;
+            reference_count = 3;
+        }
+        constexpr size_t alignment = std::max<uint64_t>(CHIP_ALIGN_SIZE, SCHEDULER_STATE_ALIGNMENT);
+        static_assert(DeviceArena::kDefaultBaseAlign % alignment == 0);
+        if (api.acquire_run_image_staging(bytes, alignment, &data, reference_count) != 0 || data == nullptr) {
+            LOG_ERROR("A5 HBG: staging for a %" PRIu64 "-byte task image is unavailable", bytes);
+            return PTO_RUNTIME_ERR_INTERNAL;
+        }
+        const uint64_t packed = task_image::pack(
+            static_cast<const char *>(plan.host_sm), plan.task_capacity, plan.bind_usage, plan.device_segments, heap,
+            static_cast<char *>(data), reinterpret_cast<uint64_t>(device_sm)
+        );
+        always_assert(packed == plan.image_bytes);
+        return 0;
+    }
+};
+
 // The caller has validated task shape, kernel IDs and predicate metadata.
 inline int publish_calendar_state(
-    Runtime *runtime, const HostApi *api, SharedMemoryHandle &host_sm_handle, int32_t total_tasks,
+    Runtime *runtime, const HostApi *api, SharedMemoryHandle &host_sm_handle, const HostPreparePlan &plan,
     const std::vector<SchedulerTaskMetadata> &task_metadata, const std::vector<int64_t> &inline_completed_task_ids,
-    const std::map<int32_t, simpler::hbg::GraphCalendarHint> &calendar_hints,
-    const sm_layout::SegmentOffsets &device_segments, const void *uploaded_sm
+    const sm_layout::HeapRebase &heap
 ) {
+    const auto &calendar_hints = plan.calendar_hints;
+    const int32_t total_tasks = plan.total_tasks;
     if (total_tasks < 0) return PTO_RUNTIME_ERR_INTERNAL;
     const size_t task_count = static_cast<size_t>(total_tasks);
     std::vector<bool> inline_completed(task_count, false);
@@ -446,6 +496,22 @@ inline int publish_calendar_state(
         }
     }
 
+    // The launch packet places the Graph section before the task image.
+    if (graph.section_bytes != 0) {
+        uint32_t source = 0;
+        uint64_t base = 0;
+        if (api->publish_graph_section(graph.section, graph.section_bytes, &source, &base) != 0) {
+            LOG_ERROR("A5 HBG calendar: failed to publish %u Graph Definition bytes", graph.section_bytes);
+            return PTO_RUNTIME_ERR_INTERNAL;
+        }
+        runtime->publish_graph_section(static_cast<GraphSectionSource>(source), base, graph.section_bytes);
+    }
+    const auto calendar_header = calendar.load<CalendarRangeHeader>(0);
+    CalendarTaskImage image;
+    if (const int rc = image.pack(*api, plan, heap, runtime->get_gm_sm_ptr(), calendar, calendar_header); rc != 0)
+        return rc;
+    const void *uploaded_sm = image.data;
+    const auto &device_segments = plan.device_segments;
     CalendarArgsDumpPlan dump{};
     const auto dump_level = static_cast<DumpArgsLevel>(runtime->dev.dump_args_level);
     if (!plan_calendar_args_dump(
@@ -467,7 +533,8 @@ inline int publish_calendar_state(
     constexpr uint64_t alignment = 128;
     if (layout.total_size > SIZE_MAX - alignment - calendar.bytes.size()) return PTO_RUNTIME_ERR_INTERNAL;
     const uint64_t calendar_offset = (layout.total_size + alignment - 1) & ~(alignment - 1);
-    const uint64_t calendar_end = calendar_offset + calendar.bytes.size();
+    const size_t calendar_upload = image.ranges_offset != 0 ? calendar_header.range_offset : calendar.bytes.size();
+    const uint64_t calendar_end = calendar_offset + calendar_upload;
     uint64_t allocation_size = calendar_end;
     uint64_t dump_offset = 0;
     if (dump.layout.total_size != 0) {
@@ -476,7 +543,6 @@ inline int publish_calendar_state(
         if (dump.layout.total_size > SIZE_MAX - dump_offset) return PTO_RUNTIME_ERR_INTERNAL;
         allocation_size = dump_offset + dump.layout.total_size;
     }
-    const auto calendar_header = calendar.load<CalendarRangeHeader>(0);
     void *device_state = nullptr;
     void *host_base = nullptr;
     if (api->acquire_scheduler_state_storage(
@@ -487,6 +553,16 @@ inline int publish_calendar_state(
         return PTO_RUNTIME_ERR_INTERNAL;
     }
     const uint64_t device_base = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(device_state));
+    void *device_profiling = nullptr;
+    void *host_profiling = nullptr;
+    if (layout.profiling_bytes != 0 && (api->acquire_scheduler_state_storage(
+                                            layout.profiling_bytes, SCHEDULER_STATE_ALIGNMENT, &device_profiling,
+                                            &host_profiling, SchedulerStorageKind::Profiling
+                                        ) != 0 ||
+                                        device_profiling == nullptr || host_profiling == nullptr)) {
+        LOG_ERROR("A5 HBG calendar: failed to obtain %" PRIu64 " profiling bytes", layout.profiling_bytes);
+        return PTO_RUNTIME_ERR_INTERNAL;
+    }
 
     SchedulerDoneNotifications notifications{};
     // The last SET slot is a run-wide lifecycle word. Keep it out of the
@@ -511,7 +587,7 @@ inline int publish_calendar_state(
     external.graph_storage_count = task_count;
     external.callable_table = runtime->callable_entry_table_addr();
     external.callable_count = static_cast<uint64_t>(runtime->callable_table_len());
-    if (!build_tables(inputs, layout, host_base, external, graph_plan)) {
+    if (!build_tables(inputs, layout, host_base, external, graph_plan, host_profiling)) {
         LOG_ERROR("A5 calendar: failed to build scheduler metadata");
         return PTO_RUNTIME_ERR_INTERNAL;
     }
@@ -564,19 +640,16 @@ inline int publish_calendar_state(
         }
     }
 
-    if (graph.section_bytes != 0) {
-        uint32_t source = 0;
-        uint64_t base = 0;
-        if (api->publish_graph_section(graph.section, graph.section_bytes, &source, &base) != 0) {
-            LOG_ERROR("A5 HBG calendar: failed to publish %u recorded Graph bytes", graph.section_bytes);
-            return PTO_RUNTIME_ERR_INTERNAL;
-        }
-        runtime->publish_graph_section(static_cast<GraphSectionSource>(source), base, graph.section_bytes);
-    }
     {
         auto *control = region_at<PercounterControl>(host_base, layout.control_offset);
         control->calendar_offset = calendar_offset - layout.control_offset;
         control->image_bytes = allocation_size - layout.control_offset;
+        control->profiling_address = reinterpret_cast<uint64_t>(device_profiling);
+        if (host_profiling != nullptr) {
+            runtime->add_pending_metadata(
+                device_profiling, host_profiling, layout.profiling_upload_bytes, HostPhaseKind::Count, {}
+            );
+        }
         if (dump_offset != 0) {
             control->args_dump_offset = dump_offset - layout.control_offset;
             auto *host_dump = region_at<std::byte>(host_base, dump_offset);
@@ -595,9 +668,32 @@ inline int publish_calendar_state(
         }
         if (notifications.owner != nullptr) runtime->retain_pending_resource(std::move(notifications.owner));
         auto *host_calendar = region_at<std::byte>(host_base, calendar_offset);
-        std::memcpy(host_calendar, calendar.bytes.data(), calendar.bytes.size());
+        std::memcpy(host_calendar, calendar.bytes.data(), calendar_upload);
+        if (image.ranges_offset != 0) {
+            // Zero offsets select the launch-owned tables. The initializer publishes their device addresses.
+            auto *header = reinterpret_cast<CalendarRangeHeader *>(host_calendar);
+            header->range_offset = 0;
+            header->worker_index_offset = 0;
+            auto *packet = static_cast<std::byte *>(image.data);
+            std::memset(packet + plan.image_bytes, 0, image.ranges_offset - plan.image_bytes);
+            std::memcpy(
+                packet + image.ranges_offset, calendar.bytes.data() + calendar_upload, calendar.lookup_table_bytes
+            );
+            const uint64_t end = image.ranges_offset + calendar.lookup_table_bytes;
+            std::memset(packet + end, 0, image.epoch_offset - end);
+            std::memcpy(packet + image.epoch_offset, &control->async_run_epoch, sizeof(control->async_run_epoch));
+            const uint64_t addr = device_base + layout.control_offset;
+            runtime->set_execution_image_binding(
+                plan.image_bytes,
+                {
+                    {addr + offsetof(PercounterControl, calendar_ranges_address), image.ranges_offset},
+                    {addr + offsetof(PercounterControl, calendar_indices_address), image.indices_offset},
+                    {addr + offsetof(PercounterControl, calendar_epoch_address), image.epoch_offset},
+                }
+            );
+        }
         runtime->add_pending_metadata(
-            static_cast<std::byte *>(device_state) + calendar_offset, host_calendar, calendar.bytes.size(),
+            static_cast<std::byte *>(device_state) + calendar_offset, host_calendar, calendar_upload,
             HostPhaseKind::Count, {}
         );
         for (size_t p = 0; log_cache_events && p < range_inputs.size(); ++p) {
@@ -640,7 +736,7 @@ inline int publish_calendar_state(
             );
         }
     }
-    retain_profile_state(runtime, api, device_state, layout, folded, inline_completed_task_ids);
+    retain_profile_state(runtime, api, device_profiling, layout, folded, inline_completed_task_ids);
     runtime->publish_scheduler_bootstrap(
         SCHEDULER_RUNTIME_MODE_CALENDAR, device_base + layout.control_offset, lifecycle_notify,
         device_base + layout.control_offset + offsetof(PercounterControl, rejected_exit)
@@ -659,6 +755,10 @@ inline int publish_calendar_state(
     if (api != nullptr) api->record_scheduler_runtime_mode(SCHEDULER_RUNTIME_MODE_CALENDAR);
     runtime->add_pending_metadata(
         device_state, host_base, static_cast<size_t>(layout.upload_size), HostPhaseKind::Count, {}
+    );
+    runtime->set_pending_publication(
+        runtime->get_gm_sm_ptr(), image.data, image.bytes, plan.bind_usage.fanin_elems, plan.bind_usage.tensor_elems,
+        plan.bind_usage.scalar_elems
     );
     return 0;
 }

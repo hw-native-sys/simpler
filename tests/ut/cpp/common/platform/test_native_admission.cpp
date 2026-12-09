@@ -26,6 +26,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <tuple>
 #include <vector>
 #include "aicpu/scope_stats_collector_aicpu.h"
 #include "aicpu/chip_swimlane_collector_aicpu.h"
@@ -39,6 +40,7 @@
 #include "host/raii_scope_guard.h"
 #include "host/run_stream_pair.h"
 #include "host/kernel_pipeline_contract.h"
+#include "utils/retained_temp_bump.h"
 #include "worker/pipeline_contract.h"
 #include "acl/acl.h"
 #define private public
@@ -262,7 +264,8 @@ public:
         submission_storage_[0]->fence = std::make_unique<RunCompletionFence>(std::move(ops));
     }
     void use_input_argument() { callables_.at(1).signature = {ArgDirection::IN}; }
-    void use_inout_argument() { callables_.at(1).signature = {ArgDirection::INOUT}; }
+    void use_output_argument() { callables_.at(1).signature = {ArgDirection::OUT}; }
+    void use_separate_input_output_arguments() { callables_.at(1).signature = {ArgDirection::IN, ArgDirection::OUT}; }
     std::array<void *, 2> boundary_events(const NativeRunIdentity &identity) const {
         return {
             submission_storage_[identity.pipeline_slot]->fence->boundary_event(
@@ -490,31 +493,49 @@ void bind_program_lane(ChipWorker &worker, FencedCompletionRunner &runner) {
     program_lane_wait_results.clear();
     program_lane_finalize_results.clear();
 }
+
+// A tensor lease names an aligned slice; rtFree receives the raw allocation base.
+void *input_allocation_base(const void *slice, size_t bytes) {
+    const auto &blocks = control().allocated_device_blocks;
+    const uintptr_t address = reinterpret_cast<uintptr_t>(slice);
+    const auto block = std::find_if(blocks.rbegin(), blocks.rend(), [&](const auto &entry) {
+        const uintptr_t raw = reinterpret_cast<uintptr_t>(entry.first);
+        return RetainedTempBump::align_up(raw) == address && bytes <= entry.second &&
+               address - raw <= entry.second - bytes;
+    });
+    return block == blocks.rend() ? nullptr : block->first;
+}
+
+class FixedBudgetProgramRunner : public FencedCompletionRunner {
+public:
+    FixedBudgetProgramRunner() :
+        FencedCompletionRunner(false, AdmissionMode::FixedGrant) {
+        static int binary;
+        aicore_bin_handle_ = &binary;
+        EXPECT_EQ(execution_mode_latch().latch(SIMPLER_MODE_PROGRAM), 0);
+    }
+    int install_workspace_with_budget(size_t bytes) {
+        const int rc = simpler_set_workspace_budget_ctx(this, bytes);
+        return rc == 0 ? install_staged_workspace() : rc;
+    }
+};
 }  // namespace
 
 TEST_F(NativeAdmissionTest, ManualWorkspaceRefusalKeepsRetainedSourceAndSameRequestRecovers) {
-    class ManualRunner : public FencedCompletionRunner {
-    public:
-        ManualRunner() :
-            FencedCompletionRunner(false, AdmissionMode::FixedGrant) {
-            static int binary;
-            aicore_bin_handle_ = &binary;
-            EXPECT_EQ(execution_mode_latch().latch(SIMPLER_MODE_PROGRAM), 0);
-        }
-    } runner;
+    FixedBudgetProgramRunner runner;
     constexpr uint64_t budget = 64 * 1024 * 1024;
-    ASSERT_EQ(simpler_set_workspace_budget_ctx(&runner, budget), 0);
-    ASSERT_EQ(runner.install_staged_workspace(), 0);
+    ASSERT_EQ(runner.install_workspace_with_budget(budget), 0);
     EXPECT_FALSE(runner.automatic_admission_enabled());
-    // Retained input staging dominates the small graph metadata, so quota
+    runner.use_inout_argument();
+    // Retained INOUT staging dominates the small graph metadata, so quota
     // pressure does not depend on whether the graph heap is shared.
     Attempt first(runner, 0, 1, budget / 8);
     ASSERT_EQ(first.prepare(), 0);
-    ASSERT_EQ(simpler_launch_run(&runner, first.storage), 0);
-    ASSERT_EQ(simpler_wait_run_completion(&runner, first.storage), 0);
     void *backing = nullptr;
     size_t extent = 0;
     runner.get_retained_temp_buffer(0, &backing, &extent);
+    ASSERT_EQ(simpler_launch_run(&runner, first.storage), 0);
+    ASSERT_EQ(simpler_wait_run_completion(&runner, first.storage), 0);
     const auto *source = static_cast<const uint8_t *>(backing);
     ASSERT_NE(source, nullptr);
     ASSERT_GT(extent, 0u);
@@ -546,6 +567,454 @@ TEST_F(NativeAdmissionTest, ManualWorkspaceRefusalKeepsRetainedSourceAndSameRequ
     ASSERT_EQ(simpler_finalize_run(&runner, candidate.storage), 0);
     ASSERT_EQ(finalize_device(&runner), 0);
     EXPECT_EQ(runner.charged(), 0u);
+}
+
+namespace {
+class InputCachePressureTest : public NativeAdmissionTest {
+protected:
+    void SetUp() override {
+        NativeAdmissionTest::SetUp();
+        if (std::string_view(SIMPLER_PLATFORM_NAME) != "a2a3sim" ||
+            std::string_view(SIMPLER_RUNTIME_NAME) != "host_build_graph") {
+            GTEST_SKIP() << "only A2/A3 HBG splits read-only input staging";
+        }
+    }
+    static constexpr size_t mib = 1024 * 1024;
+
+    static const auto &tensor_leases(const Attempt &run) {
+        return static_cast<NativeRunContext<DeviceRunnerBase> *>(run.storage)->runtime->tensor_leases();
+    }
+    static void launch_output(Attempt &run, const std::vector<uint8_t> &output, uint8_t value) {
+        const auto &leases = tensor_leases(run);
+        ASSERT_EQ(leases.size(), static_cast<size_t>(run.args.tensor_count()));
+        ASSERT_FALSE(leases.empty());
+        ASSERT_TRUE(leases.back().needs_copy_back);
+        ASSERT_EQ(leases.back().size, output.size());
+        ASSERT_EQ(simpler_launch_run(&run.runner, run.storage), 0);
+        std::memset(leases.back().dev_ptr, value, output.size());
+    }
+    static void check_output(Attempt &run, const std::vector<uint8_t> &output, uint8_t value) {
+        ASSERT_EQ(simpler_finalize_run(&run.runner, run.storage), 0);
+        EXPECT_TRUE(std::all_of(output.begin(), output.end(), [value](uint8_t byte) {
+            return byte == value;
+        }));
+    }
+    static void complete_run(Attempt &run) {
+        ASSERT_EQ(simpler_launch_run(&run.runner, run.storage), 0);
+        ASSERT_EQ(simpler_wait_run(&run.runner, run.storage), 0);
+        ASSERT_EQ(simpler_finalize_run(&run.runner, run.storage), 0);
+    }
+    static void complete_output(Attempt &run, const std::vector<uint8_t> &output, uint8_t value = 0x35) {
+        ASSERT_NO_FATAL_FAILURE(launch_output(run, output, value));
+        ASSERT_EQ(simpler_wait_run(&run.runner, run.storage), 0);
+        ASSERT_NO_FATAL_FAILURE(check_output(run, output, value));
+    }
+    void run_input(FixedBudgetProgramRunner &runner, uint32_t slot, uint64_t epoch, size_t bytes) {
+        Attempt run(runner, slot, epoch, bytes);
+        ASSERT_EQ(run.prepare(), 0);
+        ASSERT_NO_FATAL_FAILURE(complete_run(run));
+    }
+    void run_output(FixedBudgetProgramRunner &runner, uint32_t slot, uint64_t epoch, size_t bytes) {
+        runner.use_output_argument();
+        Attempt run(runner, slot, epoch, bytes);
+        ASSERT_EQ(run.prepare(), 0);
+        ASSERT_NO_FATAL_FAILURE(complete_output(run, run.bytes));
+    }
+    void run_mixed(FixedBudgetProgramRunner &runner, uint64_t epoch, size_t input_bytes, uint32_t output_bytes) {
+        runner.use_separate_input_output_arguments();
+        std::vector<uint8_t> output(output_bytes);
+        Attempt next(runner, 0, epoch, input_bytes);
+        ChipTensor tensor;
+        tensor.init_external(output.data(), output.size(), &output_bytes, 1, DataType::UINT8, AddressSpace::HOST);
+        next.args.add_tensor(tensor);
+        ASSERT_EQ(next.prepare(), 0);
+        const auto &leases = tensor_leases(next);
+        ASSERT_EQ(leases.size(), 2u);
+        EXPECT_EQ(std::memcmp(leases.front().dev_ptr, next.bytes.data(), next.bytes.size()), 0);
+        ASSERT_NO_FATAL_FAILURE(complete_output(next, output));
+    }
+};
+}  // namespace
+
+TEST_F(InputCachePressureTest, MixedCallsWithChangingShapesFitTheSameWorkspaceBudget) {
+    FixedBudgetProgramRunner runner;
+    ASSERT_EQ(runner.install_workspace_with_budget(20 * mib), 0);
+    ASSERT_NO_FATAL_FAILURE(run_input(runner, 0, 1, 16 * mib));
+
+    ASSERT_NO_FATAL_FAILURE(run_mixed(runner, 2, mib / 4, 15 * mib));
+    ASSERT_NO_FATAL_FAILURE(run_mixed(runner, 3, 15 * mib, mib / 4));
+}
+
+TEST_F(InputCachePressureTest, OversizedBlockCanYieldSpaceForItsPeer) {
+    for (bool device_limit : {false, true}) {
+        for (bool large_output : {false, true}) {
+            FixedBudgetProgramRunner runner;
+            ASSERT_EQ(runner.install_workspace_with_budget((device_limit ? 80 : 20) * mib), 0);
+            if (device_limit) control().ceiling = control().bytes + 20 * mib;
+            ASSERT_NO_FATAL_FAILURE(run_input(runner, 0, 1, 16 * mib));
+            ASSERT_NO_FATAL_FAILURE(run_mixed(runner, 2, (large_output ? 8 : 9) * mib, (large_output ? 9 : 8) * mib));
+        }
+    }
+}
+
+TEST_F(InputCachePressureTest, SerialWarmupKeepsInputSizesForOverlappingSlots) {
+    FixedBudgetProgramRunner runner;
+    ASSERT_EQ(runner.install_workspace_with_budget(14 * mib), 0);
+    ASSERT_NO_FATAL_FAILURE(run_input(runner, 0, 1, 4 * mib));
+    ASSERT_NO_FATAL_FAILURE(run_input(runner, 1, 2, 8 * mib));
+
+    Attempt small(runner, 0, 3, 4 * mib);
+    ASSERT_EQ(small.prepare(), 0);
+    ASSERT_EQ(simpler_launch_run(&runner, small.storage), 0);
+    Attempt large(runner, 1, 4, 8 * mib);
+    ASSERT_EQ(large.prepare(), 0);
+    ASSERT_EQ(simpler_wait_run(&runner, small.storage), 0);
+    ASSERT_EQ(simpler_finalize_run(&runner, small.storage), 0);
+    ASSERT_NO_FATAL_FAILURE(complete_run(large));
+}
+
+TEST_F(InputCachePressureTest, FixedGrantReclaimsSupersededOutputForTheNextInput) {
+    FixedBudgetProgramRunner runner;
+    ASSERT_EQ(runner.install_workspace_with_budget(80 * mib), 0);
+    control().ceiling = control().bytes + 20 * mib;
+    ASSERT_NO_FATAL_FAILURE(run_mixed(runner, 1, 12 * mib, 5 * mib));
+    ASSERT_NO_FATAL_FAILURE(run_mixed(runner, 2, 5 * mib, 11 * mib));
+}
+
+TEST_F(InputCachePressureTest, FixedGrantReclaimsIdleInputWhenDeviceAllocationFails) {
+    FixedBudgetProgramRunner runner;
+    ASSERT_EQ(runner.install_workspace_with_budget(80 * mib), 0);
+    ASSERT_FALSE(runner.automatic_admission_enabled());
+    control().ceiling = control().bytes + 20 * mib;
+    ASSERT_NO_FATAL_FAILURE(run_input(runner, 0, 1, 16 * mib));
+
+    ASSERT_LT(control().ceiling - control().bytes, 15 * mib);
+    ASSERT_NO_FATAL_FAILURE(run_output(runner, 0, 2, 15 * mib));
+}
+
+TEST_F(InputCachePressureTest, MixedOutputGrowthReclaimsItsPreviousBackingAtThePhysicalLimit) {
+    FixedBudgetProgramRunner runner;
+    ASSERT_EQ(runner.install_workspace_with_budget(80 * mib), 0);
+    control().ceiling = control().bytes + 20 * mib;
+    ASSERT_NO_FATAL_FAILURE(run_mixed(runner, 1, 8 * mib, 10 * mib));
+    ASSERT_NO_FATAL_FAILURE(run_mixed(runner, 2, 2 * mib, 14 * mib));
+}
+
+TEST_F(InputCachePressureTest, OutputOnlyGrowthReclaimsItsPreviousBackingAtTheWorkspaceLimit) {
+    FixedBudgetProgramRunner runner;
+    ASSERT_EQ(runner.install_workspace_with_budget(20 * mib), 0);
+    ASSERT_NO_FATAL_FAILURE(run_mixed(runner, 1, 8 * mib, 10 * mib));
+    ASSERT_NO_FATAL_FAILURE(run_output(runner, 0, 2, 14 * mib));
+}
+
+TEST_F(InputCachePressureTest, AutomaticOutputGrowthKeepsAnotherSlotsCacheWhenLocalReclaimSuffices) {
+    FixedBudgetProgramRunner runner;
+    ASSERT_EQ(runner.install_workspace_with_budget(80 * mib), 0);
+    runner.enable_automatic_admission();
+    control().ceiling = control().bytes + 28 * mib;
+    ASSERT_NO_FATAL_FAILURE(run_output(runner, 1, 1, mib));
+    void *warm = nullptr;
+    size_t capacity = 0;
+    runner.get_retained_temp_buffer(1, &warm, &capacity);
+    ASSERT_NE(warm, nullptr);
+    ASSERT_NO_FATAL_FAILURE(run_mixed(runner, 2, 8 * mib, 10 * mib));
+    ASSERT_NO_FATAL_FAILURE(run_mixed(runner, 3, 2 * mib, 14 * mib));
+    void *after = nullptr;
+    size_t after_capacity = 0;
+    runner.get_retained_temp_buffer(1, &after, &after_capacity);
+    EXPECT_EQ(after, warm);
+    EXPECT_EQ(after_capacity, capacity);
+}
+
+TEST_F(InputCachePressureTest, FailedOutputReplacementWithdrawsTheSlotsAdmissionProof) {
+    FixedBudgetProgramRunner runner;
+    ASSERT_EQ(runner.install_workspace_with_budget(80 * mib), 0);
+    runner.enable_automatic_admission();
+    control().ceiling = control().bytes + 20 * mib;
+    ASSERT_NO_FATAL_FAILURE(run_mixed(runner, 1, 8 * mib, 10 * mib));
+    ASSERT_EQ(runner.admissible_run_resource_sets(), 2u);
+
+    runner.use_output_argument();
+    Attempt too_large(runner, 0, 2, 22 * mib);
+    ASSERT_EQ(too_large.prepare(), SIMPLER_RUNTIME_ERR_RESOURCE_UNAVAILABLE);
+    ASSERT_TRUE(too_large.consume_release());
+    ASSERT_EQ(simpler_abort_run_plan_ctx(&runner, 0, 2), 0);
+    void *backing = nullptr;
+    size_t capacity = 0;
+    runner.get_retained_temp_buffer(0, &backing, &capacity);
+    EXPECT_EQ(backing, nullptr);
+    EXPECT_EQ(capacity, 0u);
+    EXPECT_EQ(runner.admissible_run_resource_sets(), 1u);
+    EXPECT_EQ(runner.admission_proven_cost(0).total_bytes(), 0u);
+
+    ASSERT_NO_FATAL_FAILURE(run_output(runner, 0, 3, 14 * mib));
+    EXPECT_EQ(runner.admissible_run_resource_sets(), 2u);
+}
+
+namespace {
+enum class PressureBoundary { FitsAlongside, NeedsOldOutput, TooLarge };
+enum class LimitSource { Workspace, Device };
+enum class OutputOwner { Released, PendingReadback, CollectedAfterCompletion };
+
+using OutputPressureParams = std::tuple<LimitSource, AdmissionMode, OutputOwner, PressureBoundary>;
+
+class OutputPressureBoundaryTest : public InputCachePressureTest,
+                                   public ::testing::WithParamInterface<OutputPressureParams> {};
+}  // namespace
+
+TEST_P(OutputPressureBoundaryTest, OutputGrowthRespectsCapacityAndPendingReadback) {
+    const auto [limit_source, mode, owner, boundary] = GetParam();
+    constexpr size_t limit = 12 * mib;
+    FixedBudgetProgramRunner runner;
+    ASSERT_EQ(runner.install_workspace_with_budget(limit_source == LimitSource::Workspace ? limit : 4 * limit), 0);
+    if (limit_source == LimitSource::Device) control().ceiling = control().bytes + limit;
+    if (mode == AdmissionMode::Automatic) runner.enable_automatic_admission();
+    runner.use_output_argument();
+
+    Attempt old(runner, 0, 1, limit / 3);
+    ASSERT_EQ(old.prepare(), 0);
+    void *base = nullptr;
+    size_t old_capacity = 0;
+    runner.get_retained_temp_buffer(0, &base, &old_capacity);
+    ASSERT_NE(base, nullptr);
+    ASSERT_NO_FATAL_FAILURE(launch_output(old, old.bytes, 0x42));
+    const bool pending = owner == OutputOwner::PendingReadback;
+    control().selected_free = base;
+    if (owner != OutputOwner::Released) {
+        ASSERT_EQ(simpler_wait_run_completion(&runner, old.storage), 0);
+    } else {
+        ASSERT_EQ(simpler_wait_run(&runner, old.storage), 0);
+        ASSERT_NO_FATAL_FAILURE(check_output(old, old.bytes, 0x42));
+        void *warm = nullptr;
+        size_t warm_capacity = 0;
+        runner.get_retained_temp_buffer(0, &warm, &warm_capacity);
+        ASSERT_EQ(warm, base);
+        ASSERT_EQ(warm_capacity, old_capacity);
+    }
+
+    // Size the request from the actual charge. Leave headroom for alignment and per-run metadata.
+    ASSERT_LE(runner.charged(), limit_source == LimitSource::Workspace ? limit : 4 * limit);
+    ASSERT_LE(control().bytes, control().ceiling);
+    const size_t free =
+        limit_source == LimitSource::Workspace ? limit - runner.charged() : control().ceiling - control().bytes;
+    ASSERT_GT(free, old_capacity + mib);
+    size_t requested = free - mib;
+    if (boundary == PressureBoundary::NeedsOldOutput) requested = free + old_capacity / 2;
+    if (boundary == PressureBoundary::TooLarge) requested = free + old_capacity + mib;
+    const bool fits_after_readback = requested <= free + old_capacity;
+    const int refusal = mode == AdmissionMode::FixedGrant && limit_source == LimitSource::Device ?
+                            PTO_RUNTIME_ERR_INTERNAL :
+                            SIMPLER_RUNTIME_ERR_RESOURCE_UNAVAILABLE;
+    SCOPED_TRACE(testing::Message() << "free=" << free << " old=" << old_capacity << " request=" << requested);
+
+    if (owner == OutputOwner::CollectedAfterCompletion) ASSERT_NO_FATAL_FAILURE(check_output(old, old.bytes, 0x42));
+    Attempt next(runner, 0, 2, requested);
+    const int launches = runner.launch_calls;
+    int rc = next.prepare();
+    const bool blocked_by_readback = pending && requested > free;
+    if (blocked_by_readback) {
+        ASSERT_EQ(rc, mode == AdmissionMode::Automatic ? SIMPLER_RUNTIME_ERR_RESOURCE_WAIT : refusal);
+        EXPECT_EQ(runner.launch_calls, launches);
+        EXPECT_EQ(control().selected_free_attempts, 0u);
+        if (rc == SIMPLER_RUNTIME_ERR_RESOURCE_WAIT) {
+            ASSERT_TRUE(next.empty());
+            EXPECT_EQ(runner.plan(0).epoch, next.descriptor.run_epoch);
+        } else {
+            ASSERT_TRUE(next.consume_release());
+        }
+        ASSERT_NO_FATAL_FAILURE(check_output(old, old.bytes, 0x42));
+        rc = next.prepare();
+    }
+    if (fits_after_readback) {
+        ASSERT_EQ(rc, 0);
+        ASSERT_NO_FATAL_FAILURE(launch_output(next, next.bytes, 0x35));
+        ASSERT_NO_FATAL_FAILURE(check_output(next, next.bytes, 0x35));
+        if (pending && !blocked_by_readback) ASSERT_NO_FATAL_FAILURE(check_output(old, old.bytes, 0x42));
+    } else {
+        ASSERT_EQ(rc, refusal);
+        EXPECT_EQ(runner.launch_calls, launches);
+        ASSERT_TRUE(next.consume_release());
+        EXPECT_EQ(control().selected_free_attempts, 1u);
+        if (mode == AdmissionMode::Automatic) {
+            EXPECT_EQ(runner.admissible_run_resource_sets(), 1u);
+            EXPECT_EQ(runner.admission_proven_cost(0).total_bytes(), 0u);
+        }
+        ASSERT_NO_FATAL_FAILURE(run_output(runner, 0, 3, old.bytes.size()));
+    }
+    if (mode == AdmissionMode::Automatic) EXPECT_EQ(runner.admissible_run_resource_sets(), 2u);
+}
+
+INSTANTIATE_TEST_SUITE_P(
+    Staging, OutputPressureBoundaryTest,
+    ::testing::Combine(
+        ::testing::Values(LimitSource::Workspace, LimitSource::Device),
+        ::testing::Values(AdmissionMode::FixedGrant, AdmissionMode::Automatic),
+        ::testing::Values(OutputOwner::Released, OutputOwner::PendingReadback, OutputOwner::CollectedAfterCompletion),
+        ::testing::Values(PressureBoundary::FitsAlongside, PressureBoundary::NeedsOldOutput, PressureBoundary::TooLarge)
+    )
+);
+
+TEST_F(InputCachePressureTest, LateReadbackAndFailedOutputGrowthKeepSuccessorProofWithoutStaging) {
+    FixedBudgetProgramRunner runner;
+    constexpr size_t limit = 12 * mib;
+    ASSERT_EQ(runner.install_workspace_with_budget(limit), 0);
+    runner.enable_automatic_admission();
+    runner.use_output_argument();
+    Attempt old(runner, 0, 1, limit / 3);
+    ASSERT_EQ(old.prepare(), 0);
+    ASSERT_EQ(simpler_launch_run(&runner, old.storage), 0);
+    ASSERT_EQ(simpler_wait_run_completion(&runner, old.storage), 0);
+
+    // The successor commits its own resources while the old host output is outstanding.
+    runner.use_input_argument();
+    Attempt successor(runner, 0, 2);
+    successor.args.tensor(0).address_space = AddressSpace::DEVICE;
+    successor.args.tensor(0).transfer = TensorTransfer::NONE;
+    ASSERT_EQ(successor.prepare(), 0);
+    ASSERT_NO_FATAL_FAILURE(complete_run(successor));
+    const auto cost = runner.admission_proven_cost(0).total_bytes();
+    ASSERT_GT(cost, 0u);
+    ASSERT_EQ(simpler_finalize_run(&runner, old.storage), 0);
+
+    runner.use_output_argument();
+    Attempt too_large(runner, 0, 3, limit + mib);
+    ASSERT_EQ(too_large.prepare(), SIMPLER_RUNTIME_ERR_RESOURCE_UNAVAILABLE);
+    ASSERT_TRUE(too_large.consume_release());
+    EXPECT_EQ(runner.admissible_run_resource_sets(), 2u);
+    EXPECT_EQ(runner.admission_proven_cost(0).total_bytes(), cost);
+}
+
+TEST_F(InputCachePressureTest, ReleasedBlockCanServeEitherRoleAcrossSlots) {
+    constexpr size_t first_size = 8 * mib;
+    for (const bool first_output : {false, true}) {
+        for (const bool next_output : {false, true}) {
+            for (const uint32_t slot : {0u, 1u}) {
+                SCOPED_TRACE(testing::Message() << first_output << " -> " << next_output << " slot " << slot);
+                FixedBudgetProgramRunner runner;
+                ASSERT_EQ(runner.install_workspace_with_budget(12 * mib), 0);
+                if (first_output) runner.use_output_argument();
+                Attempt old(runner, 0, 1, first_size);
+                ASSERT_EQ(old.prepare(), 0);
+                const auto &leases = tensor_leases(old);
+                ASSERT_EQ(leases.size(), 1u);
+                void *base = input_allocation_base(leases.front().dev_ptr, first_size);
+                ASSERT_NE(base, nullptr);
+                ASSERT_NO_FATAL_FAILURE(complete_run(old));
+                control().selected_free = base;
+                control().selected_free_attempts = 0;
+                if (next_output) runner.use_output_argument();
+                else runner.use_input_argument();
+                Attempt next(runner, slot, 2, first_size - mib);
+                ASSERT_EQ(next.prepare(), 0);
+                const auto &current = tensor_leases(next);
+                ASSERT_EQ(current.size(), 1u);
+                EXPECT_EQ(input_allocation_base(current.front().dev_ptr, next.bytes.size()), base);
+                EXPECT_EQ(control().selected_free_attempts, 0u);
+                if (next_output) {
+                    ASSERT_NO_FATAL_FAILURE(complete_output(next, next.bytes, 0x42));
+                } else {
+                    EXPECT_EQ(std::memcmp(next.bytes.data(), current.front().dev_ptr, next.bytes.size()), 0);
+                    ASSERT_NO_FATAL_FAILURE(complete_run(next));
+                }
+                control().selected_free = nullptr;
+            }
+        }
+    }
+}
+
+TEST_F(InputCachePressureTest, PendingOutputCannotBackTheNextInput) {
+    FixedBudgetProgramRunner runner;
+    constexpr size_t bytes = 8 * mib;
+    ASSERT_EQ(runner.install_workspace_with_budget(24 * mib), 0);
+    runner.use_output_argument();
+    Attempt old(runner, 0, 1, bytes);
+    ASSERT_EQ(old.prepare(), 0);
+    ASSERT_EQ(tensor_leases(old).size(), 1u);
+    auto *old_ptr = tensor_leases(old).front().dev_ptr;
+    ASSERT_NO_FATAL_FAILURE(launch_output(old, old.bytes, 0x42));
+    ASSERT_EQ(simpler_wait_run_completion(&runner, old.storage), 0);
+    runner.use_input_argument();
+    Attempt next(runner, 0, 2, bytes);
+    ASSERT_EQ(next.prepare(), 0);
+    ASSERT_EQ(tensor_leases(next).size(), 1u);
+    auto *next_ptr = tensor_leases(next).front().dev_ptr;
+    EXPECT_NE(old_ptr, next_ptr);
+    EXPECT_EQ(std::memcmp(next.bytes.data(), next_ptr, bytes), 0);
+    ASSERT_NO_FATAL_FAILURE(complete_run(next));
+    ASSERT_NO_FATAL_FAILURE(check_output(old, old.bytes, 0x42));
+}
+
+TEST_F(InputCachePressureTest, OversizedHostInputAfterDetachedOutputChecksPriorProof) {
+    FixedBudgetProgramRunner runner;
+    constexpr size_t limit = 12 * mib;
+    ASSERT_EQ(runner.install_workspace_with_budget(limit), 0);
+    runner.enable_automatic_admission();
+    runner.use_output_argument();
+    Attempt old(runner, 0, 1, limit / 3);
+    ASSERT_EQ(old.prepare(), 0);
+    void *base = nullptr;
+    size_t bytes = 0;
+    runner.get_retained_temp_buffer(0, &base, &bytes);
+    ASSERT_NE(base, nullptr);
+    control().selected_free = base;
+    ASSERT_EQ(simpler_launch_run(&runner, old.storage), 0);
+    ASSERT_EQ(simpler_wait_run_completion(&runner, old.storage), 0);
+    ASSERT_EQ(simpler_finalize_run(&runner, old.storage), 0);
+    ASSERT_EQ(runner.admissible_run_resource_sets(), 2u);
+
+    runner.use_input_argument();
+    Attempt oversized(runner, 0, 2, limit + mib);
+    ASSERT_EQ(oversized.prepare(), SIMPLER_RUNTIME_ERR_RESOURCE_UNAVAILABLE);
+    ASSERT_TRUE(oversized.consume_release());
+    ASSERT_EQ(control().selected_free_attempts, 1u);
+    runner.get_retained_temp_buffer(0, &base, &bytes);
+    ASSERT_EQ(base, nullptr);
+    EXPECT_EQ(runner.admissible_run_resource_sets(), 1u);
+    EXPECT_EQ(runner.admission_proven_cost(0).total_bytes(), 0u);
+    ASSERT_NO_FATAL_FAILURE(run_input(runner, 0, 3, mib));
+    EXPECT_EQ(runner.admissible_run_resource_sets(), 2u);
+}
+
+TEST_F(NativeAdmissionTest, FailedIdleInputEvictionReturnsInternalBeforeSubmission) {
+    if (std::string_view(SIMPLER_PLATFORM_NAME) != "a2a3sim" ||
+        std::string_view(SIMPLER_RUNTIME_NAME) != "host_build_graph") {
+        GTEST_SKIP() << "only A2/A3 HBG splits read-only input staging";
+    }
+    FixedBudgetProgramRunner runner;
+    constexpr size_t budget = 64 * 1024 * 1024;
+    constexpr size_t input_bytes = budget / 8;
+    ASSERT_EQ(runner.install_workspace_with_budget(budget), 0);
+    runner.use_separate_input_output_arguments();
+    Attempt first(runner, 0, 1, input_bytes);
+    uint8_t output{};
+    const uint32_t shape[] = {1};
+    ChipTensor tensor;
+    tensor.init_external(&output, sizeof(output), shape, 1, DataType::UINT8, AddressSpace::HOST);
+    first.args.add_tensor(tensor);
+    ASSERT_EQ(first.prepare(), 0);
+    const auto &leases = static_cast<NativeRunContext<DeviceRunnerBase> *>(first.storage)->runtime->tensor_leases();
+    ASSERT_EQ(leases.size(), 2u);
+    void *input_backing = input_allocation_base(leases.front().dev_ptr, input_bytes);
+    ASSERT_NE(input_backing, nullptr);
+    ASSERT_EQ(simpler_launch_run(&runner, first.storage), 0);
+    ASSERT_EQ(simpler_wait_run(&runner, first.storage), 0);
+    ASSERT_EQ(simpler_finalize_run(&runner, first.storage), 0);
+
+    // The next request fits only if the idle input block can be freed.
+    runner.use_input_argument();
+    ASSERT_LE(runner.charged(), budget);
+    Attempt next(runner, 1, 2, budget - runner.charged() + input_bytes / 2);
+    control().selected_free = input_backing;
+    control().selected_free_rc = -7;
+    const int rc = next.prepare();
+    control().selected_free_rc = 0;
+    EXPECT_EQ(rc, PTO_RUNTIME_ERR_INTERNAL);
+    EXPECT_EQ(control().selected_free_attempts, 1u);
+    SimplerWorkspaceReport report{};
+    ASSERT_EQ(simpler_get_workspace_report_ctx(&runner, &report, sizeof(report)), 0);
+    EXPECT_EQ(report.release_unconfirmed_blocks, 1u);
+    EXPECT_TRUE(report.proof_unavailable);
+    EXPECT_TRUE(next.consume_release());
 }
 
 TEST_F(NativeAdmissionTest, ManualWorkspaceRefusalRollsBackAttemptClaimsBeforeReturning) {
@@ -1339,6 +1808,55 @@ TEST_F(NativeAdmissionTest, SuccessfulObservationDoesNotRequireAPrivateTerminalP
     EXPECT_TRUE(active.empty());
 }
 
+TEST_F(NativeAdmissionTest, RepeatedReadOnlyHostInputReusesDeviceStaging) {
+    FencedCompletionRunner runner;
+    void *first_destination = nullptr;
+    for (uint64_t epoch : {1u, 2u}) {
+        SCOPED_TRACE(epoch);
+        Attempt input(runner, 0, epoch, 2048);
+        std::fill(input.bytes.begin(), input.bytes.end(), static_cast<uint8_t>(epoch));
+        const auto expected = input.bytes;
+        control().uploads.clear();
+        const auto streams_before = control().stream_create_calls;
+
+        ASSERT_EQ(input.prepare(), 0);
+        const auto &uploads = control().uploads;
+        const auto upload = std::find_if(uploads.begin(), uploads.end(), [&](const auto &copy) {
+            return copy.second == input.bytes.data();
+        });
+        ASSERT_NE(upload, uploads.end());
+        if (epoch == 1) {
+            first_destination = upload->first;
+            void *backing = nullptr;
+            size_t capacity = 0;
+            runner.get_retained_temp_buffer(0, &backing, &capacity);
+            if (std::string_view(SIMPLER_PLATFORM_NAME) == "a2a3sim" &&
+                std::string_view(SIMPLER_RUNTIME_NAME) == "host_build_graph") {
+                EXPECT_EQ(backing, nullptr);
+                control().selected_free = input_allocation_base(first_destination, input.bytes.size());
+                ASSERT_NE(control().selected_free, nullptr);
+            } else {
+                ASSERT_NE(backing, nullptr);
+                const auto base = reinterpret_cast<uintptr_t>(backing);
+                const auto destination = reinterpret_cast<uintptr_t>(first_destination);
+                ASSERT_GE(destination, base);
+                ASSERT_LE(input.bytes.size(), capacity);
+                ASSERT_LE(destination - base, capacity - input.bytes.size());
+                control().selected_free = backing;
+            }
+        } else {
+            EXPECT_EQ(control().selected_free_attempts, 0u);
+            EXPECT_EQ(upload->first, first_destination);
+            EXPECT_EQ(control().stream_create_calls, streams_before);
+        }
+        std::fill(input.bytes.begin(), input.bytes.end(), 0);
+        EXPECT_EQ(std::memcmp(upload->first, expected.data(), expected.size()), 0);
+        ASSERT_EQ(simpler_launch_run(&runner, input.storage), 0);
+        ASSERT_EQ(simpler_wait_run(&runner, input.storage), 0);
+        ASSERT_EQ(simpler_finalize_run(&runner, input.storage), 0);
+    }
+}
+
 TEST_F(NativeAdmissionTest, ProgramOutputStaysPrivateUntilObservationAndCopyback) {
     FencedCompletionRunner runner;
     runner.use_inout_argument();
@@ -1650,6 +2168,80 @@ TEST_F(NativeAdmissionTest, ReusedExecutionSlotsPreserveSixUnobservedProgramOutp
         EXPECT_EQ(control().d2h_calls, calls.size() - index);
         EXPECT_EQ(control().observed_streams.size(), 2 * (calls.size() - index));
     }
+}
+
+TEST_F(NativeAdmissionTest, HbgReusesCompletedInputsWithUnobservedOutputs) {
+    if (std::string_view(SIMPLER_PLATFORM_NAME) != "a2a3sim" ||
+        std::string_view(SIMPLER_RUNTIME_NAME) != "host_build_graph") {
+        GTEST_SKIP() << "the A2/A3 onboard HBG host path is exercised over CPU transport";
+    }
+    FencedCompletionRunner runner;
+    runner.use_separate_input_output_arguments();
+    constexpr size_t input_bytes = 4 * 1024 * 1024;
+    constexpr uint32_t output_bytes = 4096;
+    struct Call {
+        Call(FencedCompletionRunner &runner, uint64_t epoch) :
+            attempt(runner, 0, epoch, input_bytes),
+            output(output_bytes, 0) {
+            ChipTensor tensor;
+            const uint32_t shape[] = {output_bytes};
+            tensor.init_external(output.data(), output.size(), shape, 1, DataType::UINT8, AddressSpace::HOST);
+            attempt.args.add_tensor(tensor);
+        }
+        Attempt attempt;
+        std::vector<uint8_t> output;
+    };
+    {
+        Call failed(runner, 1);
+        control().copy_rc = -761;
+        control().copy_error_bytes = input_bytes;
+        const int rc = failed.attempt.prepare();
+        control().copy_rc = 0;
+        control().copy_error_bytes = 0;
+        ASSERT_NE(rc, 0);
+        EXPECT_EQ(callbacks, 0);
+        EXPECT_TRUE(failed.attempt.consume_release());
+        EXPECT_FALSE(runner.holds_epoch(1));
+    }
+    std::vector<std::unique_ptr<Call>> calls;
+    std::vector<void *> outputs;
+    void *input = nullptr;
+    size_t first_charge = 0;
+    for (size_t index = 0; index != 4; ++index) {
+        auto call = std::make_unique<Call>(runner, index + 2);
+        const auto input_value = static_cast<uint8_t>(index + 1);
+        auto &input_bytes_for_run = call->attempt.bytes;
+        std::fill(input_bytes_for_run.begin(), input_bytes_for_run.end(), input_value);
+        auto *storage = call->attempt.storage;
+        calls.push_back(std::move(call));
+        ASSERT_EQ(calls.back()->attempt.prepare(), 0);
+        auto *state = static_cast<NativeRunContext<DeviceRunnerBase> *>(storage);
+        const auto &leases = state->runtime->tensor_leases();
+        ASSERT_GE(leases.size(), 2u);
+        ASSERT_FALSE(leases[0].needs_copy_back);
+        ASSERT_TRUE(leases[1].needs_copy_back);
+        if (index == 0) {
+            input = leases[0].dev_ptr;
+            first_charge = runner.charged();
+        }
+        ASSERT_EQ(leases[0].dev_ptr, input);
+        ASSERT_NE(input, nullptr);
+        EXPECT_EQ(std::memcmp(input, input_bytes_for_run.data(), input_bytes_for_run.size()), 0);
+        void *output = leases[1].dev_ptr;
+        EXPECT_EQ(std::find(outputs.begin(), outputs.end(), output), outputs.end());
+        outputs.push_back(output);
+        EXPECT_LE(runner.charged(), first_charge + index * (output_bytes + 1023));
+        ASSERT_EQ(simpler_launch_run(&runner, storage), 0);
+        std::memset(output, static_cast<int>(0x41 + index), output_bytes);
+        ASSERT_EQ(simpler_wait_run_completion(&runner, storage), 0);
+        EXPECT_EQ(control().d2h_calls, 0u);
+    }
+    for (size_t remaining = calls.size(); remaining > 0; --remaining) {
+        auto &call = *calls[remaining - 1];
+        ASSERT_EQ(simpler_finalize_run(&runner, call.attempt.storage), 0);
+        EXPECT_EQ(call.output, std::vector<uint8_t>(output_bytes, 0x40 + remaining));
+    }
+    EXPECT_EQ(control().d2h_calls, calls.size());
 }
 
 TEST_F(NativeAdmissionTest, UnmanagedWorkspaceKeepsPendingHostOutputsAcrossSlotReuse) {
@@ -3412,13 +4004,15 @@ TEST_F(NativeAdmissionTest, CalendarRetriesAndCancelsTheSavedGraphUnderOnePoolQu
         ASSERT_EQ(next.prepare(), SIMPLER_RUNTIME_ERR_RESOURCE_WAIT);
         ASSERT_TRUE(next.empty());
         ASSERT_NE(runner.get_prepare_plan(1), nullptr);
-        EXPECT_FALSE(runner.holds_epoch(20));
+        // The parked graph still names its HOST tensor backing.
+        EXPECT_TRUE(runner.holds_epoch(20));
         EXPECT_EQ(callbacks, baseline + 2);
         EXPECT_EQ(runner.launch_calls, 1);
         next.descriptor.run_epoch = 21;
         ASSERT_EQ(next.prepare(), SIMPLER_RUNTIME_ERR_RESOURCE_WAIT);
         EXPECT_EQ(callbacks, baseline + 2);
-        EXPECT_FALSE(runner.holds_epoch(21));
+        EXPECT_FALSE(runner.holds_epoch(20));
+        EXPECT_TRUE(runner.holds_epoch(21));
         ASSERT_EQ(simpler_abort_run_plan_ctx(&runner, 1, 20), 0);
         ASSERT_NE(runner.get_prepare_plan(1), nullptr);
         if (cancel) {
@@ -3501,6 +4095,49 @@ TEST_F(NativeAdmissionTest, NativePrepareParksAndDestroysTheAttemptBeforeAnEarly
     EXPECT_EQ(runner.plan(1).epoch, 0u);
     EXPECT_FALSE(runner.plan(1).holds_token);
     runner.retire(0, 10);
+}
+
+TEST_F(NativeAdmissionTest, ParkedHbgPrepareKeepsInputOnlyForASavedGraph) {
+    if (std::string_view(SIMPLER_PLATFORM_NAME) != "a2a3sim" ||
+        std::string_view(SIMPLER_RUNTIME_NAME) != "host_build_graph") {
+        GTEST_SKIP() << "the A2/A3 onboard HBG host path is exercised over CPU transport";
+    }
+    for (bool save_graph : {false, true}) {
+        SCOPED_TRACE(save_graph);
+        FencedCompletionRunner runner;
+        runner.use_separate_input_output_arguments();
+        ASSERT_EQ(staging(runner, 0, 10, 20 * kUnit), 0);
+        launched(runner, 0, 10);
+        constexpr uint32_t input_bytes = 8 * kUnit;
+        uint8_t output[4 * kUnit]{};
+        Attempt candidate(runner, 1, 20, input_bytes);
+        ChipTensor tensor;
+        const uint32_t shape[] = {sizeof(output)};
+        tensor.init_external(output, sizeof(output), shape, 1, DataType::UINT8, AddressSpace::HOST);
+        candidate.args.add_tensor(tensor);
+        const int prior_callbacks = callbacks;
+        // Leave room for input staging. Let the output fit only when the bind
+        // should reach the callback and save the graph before parking.
+        control().ceiling = control().bytes + RetainedTempBump::allocation_bytes(input_bytes) +
+                            (save_graph ? RetainedTempBump::allocation_bytes(sizeof(output)) : 0);
+        ASSERT_EQ(candidate.prepare(), SIMPLER_RUNTIME_ERR_RESOURCE_WAIT);
+        EXPECT_EQ(callbacks, prior_callbacks + (save_graph ? 1 : 0));
+        EXPECT_EQ(runner.plan(1).plan_stamped, save_graph);
+        EXPECT_EQ(runner.holds_epoch(20), save_graph);
+        EXPECT_TRUE(runner.holds_epoch(10));
+        EXPECT_TRUE(candidate.empty());
+        runner.retire(0, 10);
+        control().ceiling = std::numeric_limits<size_t>::max();
+        candidate.descriptor.run_epoch = 21;
+        ASSERT_EQ(candidate.prepare(), 0);
+        EXPECT_EQ(callbacks, prior_callbacks + 1);
+        EXPECT_FALSE(runner.holds_epoch(20));
+        EXPECT_TRUE(runner.holds_epoch(21));
+        ASSERT_EQ(simpler_launch_run(&runner, candidate.storage), 0);
+        ASSERT_EQ(simpler_wait_run_completion(&runner, candidate.storage), 0);
+        ASSERT_EQ(simpler_finalize_run(&runner, candidate.storage), 0);
+        EXPECT_FALSE(runner.holds_epoch(21));
+    }
 }
 
 TEST_F(NativeAdmissionTest, NativePrepareResumesAfterItsLaunchedConsumerRetires) {

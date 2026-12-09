@@ -101,6 +101,15 @@ void report_host_side_done(WorkspaceManager &m, uint32_t slot, uint64_t epoch) {
 
 constexpr uint64_t kBudget = 1u << 20;
 
+static void *reuse_execution_input(WorkspaceManager &manager, uint64_t epoch, size_t bytes) {
+    WorkspaceManager::RegionKey source;
+    return manager.reuse_staging(
+        WorkspaceManager::execution_input_region(), epoch, bytes, source, [](uint32_t, void *) {
+            return false;
+        }
+    );
+}
+
 TEST(WorkspaceManager, DisabledUntilAFiniteBudgetIsLatched) {
     FakeBackend backend;
     WorkspaceManager m;
@@ -147,6 +156,193 @@ TEST(WorkspaceManager, ReuseNeedsBothCapacityAndNoRemainingConsumer) {
     void *reused = m.acquire(WorkspaceManager::staging_region(0), 3, 2048);
     EXPECT_TRUE(reused == first || reused == while_held);
     EXPECT_EQ(backend.acquire_calls, 2);  // nothing new was allocated
+}
+
+TEST(WorkspaceManager, ExecutionInputCanBeReusedBeforeOutputsAreObserved) {
+    FakeBackend backend;
+    WorkspaceManager manager;
+    ASSERT_TRUE(manager.configure(backend.ops()));
+    ASSERT_TRUE(manager.set_limit(12 * 1024));
+    const auto input_region = WorkspaceManager::execution_input_region();
+    void *input = manager.acquire(input_region, 1, 4096);
+    ASSERT_NE(input, nullptr);
+    void *output = manager.acquire(WorkspaceManager::staging_region(0), 1, 1024);
+    ASSERT_NE(output, nullptr);
+
+    manager.note_run_fact(0, 1, WorkspaceManager::RunFact::Launched);
+    ASSERT_TRUE(manager.preserve_run_record(0, 1));
+    ASSERT_TRUE(manager.retire_execution(0, 1));
+    EXPECT_EQ(reuse_execution_input(manager, 2, 4096), nullptr);
+    manager.note_run_fact(0, 1, WorkspaceManager::RunFact::DrainProvedComplete);
+    ASSERT_TRUE(manager.retire_execution(0, 1));
+    EXPECT_EQ(reuse_execution_input(manager, 2, 4096), input);
+    EXPECT_EQ(manager.block_state(output), WorkspaceManager::BlockState::Referenced);
+
+    // Only an idle input can fund a larger request, and cancelling the
+    // unsubmitted prepare does not change the earlier output's ownership.
+    const auto other = WorkspaceManager::arena_region(1, WorkspaceManager::ArenaRegion::GmHeap);
+    EXPECT_EQ(manager.acquire(other, 3, 10 * 1024), nullptr);
+    manager.abort_graph_staging(2);
+    EXPECT_NE(manager.acquire(other, 3, 10 * 1024), nullptr);
+    EXPECT_FALSE(manager.owns(input));
+    EXPECT_EQ(manager.block_state(output), WorkspaceManager::BlockState::Referenced);
+}
+
+TEST(WorkspaceManager, OverlappingSlotsKeepBothExecutionInputsAcrossRetirement) {
+    FakeBackend backend;
+    WorkspaceManager manager;
+    ASSERT_TRUE(manager.configure(backend.ops()));
+    const auto inputs = WorkspaceManager::execution_input_region();
+    void *first = manager.acquire(inputs, 1, 4096);
+    ASSERT_NE(first, nullptr);
+    report_launched_and_drained(manager, 0, 1);
+    ASSERT_TRUE(manager.retire_execution(0, 1));
+
+    ASSERT_EQ(reuse_execution_input(manager, 2, 4096), first);
+    ASSERT_EQ(reuse_execution_input(manager, 3, 8192), nullptr);
+    void *second = manager.acquire(inputs, 3, 8192);
+    ASSERT_NE(second, nullptr);
+    ASSERT_NE(second, first);
+    for (uint64_t epoch = 2; epoch < 18; epoch += 2) {
+        report_launched_and_drained(manager, 1, epoch);
+        ASSERT_TRUE(manager.retire_execution(1, epoch));
+        ASSERT_EQ(manager.reclaim_obsolete(), 0);
+        EXPECT_EQ(reuse_execution_input(manager, epoch + 2, 4096), first);
+        report_launched_and_drained(manager, 0, epoch + 1);
+        ASSERT_TRUE(manager.retire_execution(0, epoch + 1));
+        ASSERT_EQ(manager.reclaim_obsolete(), 0);
+        EXPECT_EQ(reuse_execution_input(manager, epoch + 3, 8192), second);
+    }
+    EXPECT_EQ(backend.acquire_calls, 2);
+    EXPECT_TRUE(backend.released.empty());
+}
+
+TEST(WorkspaceManager, SmallerRequestPreservesTheLargerIdleExecutionInput) {
+    FakeBackend backend;
+    WorkspaceManager manager;
+    ASSERT_TRUE(manager.configure(backend.ops()));
+    const auto inputs = WorkspaceManager::execution_input_region();
+    void *large = manager.acquire(inputs, 1, 8192);
+    void *small = manager.acquire(inputs, 2, 4096);
+    ASSERT_NE(large, nullptr);
+    ASSERT_NE(small, nullptr);
+    manager.abort_graph_staging(1);
+    manager.abort_graph_staging(2);
+    EXPECT_EQ(reuse_execution_input(manager, 3, 3072), small);
+    EXPECT_EQ(reuse_execution_input(manager, 4, 8192), large);
+    EXPECT_EQ(backend.acquire_calls, 2);
+}
+
+TEST(WorkspaceManager, IdleInputSizesStayReusableUntilTheBudgetNeedsTheirSpace) {
+    FakeBackend backend;
+    WorkspaceManager manager;
+    ASSERT_TRUE(manager.configure(backend.ops()));
+    ASSERT_TRUE(manager.set_limit(12 * 1024));
+    const auto inputs = WorkspaceManager::execution_input_region();
+    void *small = manager.acquire(inputs, 1, 4096);
+    ASSERT_NE(small, nullptr);
+    manager.abort_graph_staging(1);
+    void *large = manager.acquire(inputs, 2, 8192);
+    ASSERT_NE(large, nullptr);
+    manager.abort_graph_staging(2);
+    ASSERT_EQ(manager.reclaim_obsolete(), 0);
+    EXPECT_TRUE(backend.released.empty());
+    EXPECT_EQ(reuse_execution_input(manager, 3, 4096), small);
+    EXPECT_EQ(reuse_execution_input(manager, 4, 8192), large);
+
+    manager.abort_graph_staging(3);
+    manager.abort_graph_staging(4);
+    ASSERT_NE(manager.acquire(inputs, 5, 12 * 1024), nullptr);
+    EXPECT_EQ(backend.released.size(), 2u);
+    EXPECT_EQ(manager.reserved_bytes(), 12u * 1024);
+}
+
+TEST(WorkspaceManager, PressureReclaimsSupersededOutputOnlyAfterItsLastReader) {
+    FakeBackend backend;
+    WorkspaceManager manager;
+    ASSERT_TRUE(manager.configure(backend.ops()));
+    const auto region = WorkspaceManager::staging_region(0);
+    void *old_output = manager.acquire(region, 1, 4096);
+    ASSERT_NE(old_output, nullptr);
+    void *current_output = manager.acquire(region, 2, 8192);
+    ASSERT_NE(current_output, nullptr);
+    manager.note_published(region, current_output);
+    ASSERT_TRUE(manager.release_ref(current_output, 2));
+
+    size_t freed = 0;
+    ASSERT_EQ(manager.reclaim_unused_staging(freed), 0);
+    EXPECT_EQ(freed, 0u);
+    auto readback = manager.retain_backing(old_output);
+    ASSERT_TRUE(readback);
+    ASSERT_TRUE(manager.release_ref(old_output, 1));
+    ASSERT_EQ(manager.reclaim_unused_staging(freed), 0);
+    EXPECT_EQ(freed, 0u);
+    readback.reset();
+    ASSERT_EQ(manager.reclaim_unused_staging(freed), 0);
+    EXPECT_EQ(freed, 4096u);
+    EXPECT_EQ(backend.released, std::vector<void *>({old_output}));
+    EXPECT_TRUE(manager.owns(current_output));
+}
+
+TEST(WorkspaceManager, PhysicalPressureOnlyReclaimsExecutionInputsWithNoConsumers) {
+    FakeBackend backend;
+    WorkspaceManager manager;
+    ASSERT_TRUE(manager.configure(backend.ops()));
+    const auto inputs = WorkspaceManager::execution_input_region();
+    void *saved = manager.acquire(inputs, 1, 4096);
+    void *held = manager.acquire(inputs, 2, 4096);
+    void *idle = manager.acquire(inputs, 3, 4096);
+    void *staging = manager.acquire(WorkspaceManager::staging_region(0), 3, 4096);
+    ASSERT_NE(saved, nullptr);
+    ASSERT_NE(held, nullptr);
+    ASSERT_NE(idle, nullptr);
+    ASSERT_NE(staging, nullptr);
+    manager.transfer_graph_staging_reference(1, 4);
+    auto lease = manager.retain_backing(held);
+    ASSERT_TRUE(lease);
+    manager.abort_graph_staging(2);
+    manager.abort_graph_staging(3);
+    ASSERT_TRUE(manager.release_ref(staging, 3));
+    size_t freed = 0;
+    EXPECT_EQ(manager.reclaim_unused_staging(freed), 0);
+    EXPECT_EQ(freed, 4096u);
+    EXPECT_EQ(backend.released, std::vector<void *>({idle}));
+    EXPECT_EQ(manager.reclaim_unused_staging(freed), 0);
+    EXPECT_EQ(freed, 0u);
+    EXPECT_TRUE(manager.holds_references(4));
+    lease.reset();
+    backend.fail_release_of = held;
+    EXPECT_EQ(manager.reclaim_unused_staging(freed), -7);
+    EXPECT_EQ(manager.block_state(held), WorkspaceManager::BlockState::ReleaseUnconfirmed);
+    EXPECT_EQ(backend.released, std::vector<void *>({idle, held}));
+}
+
+TEST(WorkspaceManager, PressureReleasesOnlyIdleRetainedStagingAndClearsTheAliasEvenOnError) {
+    for (bool fail_release : {false, true}) {
+        FakeBackend backend;
+        WorkspaceManager manager;
+        ASSERT_TRUE(manager.configure(backend.ops()));
+        size_t capacity = 4096;
+        void *alias = manager.acquire(WorkspaceManager::staging_region(0), 1, capacity);
+        ASSERT_NE(alias, nullptr);
+        void *base = alias;
+        EXPECT_FALSE(manager.release_idle_staging(0, alias, capacity).has_value());
+        auto saved = manager.retain_backing(base);
+        ASSERT_TRUE(saved);
+        ASSERT_TRUE(manager.release_ref(base, 1));
+        EXPECT_FALSE(manager.release_idle_staging(0, alias, capacity).has_value());
+        saved.reset();
+        EXPECT_FALSE(manager.release_idle_staging(1, alias, capacity).has_value());
+        ASSERT_EQ(alias, base);
+        ASSERT_EQ(capacity, 4096u);
+        if (fail_release) backend.fail_release_of = base;
+        EXPECT_EQ(manager.release_idle_staging(0, alias, capacity), fail_release ? -7 : 0);
+        EXPECT_EQ(alias, nullptr);
+        EXPECT_EQ(capacity, 0u);
+        EXPECT_EQ(backend.released, std::vector<void *>({base}));
+        EXPECT_EQ(manager.reserved_bytes(), fail_release ? 4096u : 0u);
+        if (fail_release) EXPECT_EQ(manager.block_state(base), WorkspaceManager::BlockState::ReleaseUnconfirmed);
+    }
 }
 
 TEST(WorkspaceManager, ADrainThatDidNotProveCompletionDoesNotRetire) {

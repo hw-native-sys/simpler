@@ -156,7 +156,7 @@ SimDeviceRunnerBase::RunResourceStaging SimDeviceRunnerBase::build_run_resources
     staged.retained_temp_addrs = RunResourceSlots<void *>::build(granted);
     staged.retained_temp_sizes = RunResourceSlots<size_t>::build(granted);
     staged.graph_staging = RunResourceSlots<RetainedGraphStaging>::build(granted);
-    staged.scheduler_state_storage = RunResourceSlots<RetainedSchedulerStorage>::build(granted);
+    staged.scheduler_state_storage = RunResourceSlots<SchedulerBindStorage>::build(granted);
     staged.orchestration_scratch = RunResourceSlots<std::shared_ptr<void>>::build(granted);
     staged.sm_mirrors = RunResourceSlots<RetainedSmMirror>::build(granted);
     staged.run_image_stagings = RunResourceSlots<RetainedSmMirror>::build(granted);
@@ -763,7 +763,8 @@ void SimDeviceRunnerBase::get_graph_staging(uint32_t pipeline_slot, void **addr,
 }
 
 int SimDeviceRunnerBase::acquire_scheduler_state_storage(
-    uint32_t pipeline_slot, size_t bytes, size_t alignment, void **device_out, void **host_out
+    uint32_t pipeline_slot, size_t bytes, size_t alignment, void **device_out, void **host_out,
+    SchedulerStorageKind kind
 ) {
     if (device_out != nullptr) *device_out = nullptr;
     if (host_out != nullptr) *host_out = nullptr;
@@ -772,7 +773,9 @@ int SimDeviceRunnerBase::acquire_scheduler_state_storage(
         LOG_ERROR("scheduler-state storage: refusing slot %u on a runner that cannot accept a run", pipeline_slot);
         return -1;
     }
-    const RetainedSchedulerStorage::Status status = scheduler_state_storage_[pipeline_slot].acquire(
+    auto &slot = scheduler_state_storage_[pipeline_slot];
+    auto &storage = kind == SchedulerStorageKind::Profiling ? slot.profiling : slot.execution;
+    const RetainedSchedulerStorage::Status status = storage.acquire(
         bytes, alignment,
         [this](size_t raw_bytes) {
             return mem_alloc_.alloc(raw_bytes);
@@ -792,11 +795,13 @@ int SimDeviceRunnerBase::acquire_scheduler_state_storage(
 
 int SimDeviceRunnerBase::release_scheduler_state_storage() {
     int first_error = 0;
-    for (RetainedSchedulerStorage &entry : scheduler_state_storage_) {
-        const int rc = entry.release([this](void *ptr) {
-            return mem_alloc_.free(ptr);
-        });
-        if (rc != 0 && first_error == 0) first_error = rc;
+    for (auto &entry : scheduler_state_storage_) {
+        for (auto *storage : {&entry.execution, &entry.profiling}) {
+            const int rc = storage->release([this](void *ptr) {
+                return mem_alloc_.free(ptr);
+            });
+            if (rc != 0 && first_error == 0) first_error = rc;
+        }
     }
     return first_error;
 }

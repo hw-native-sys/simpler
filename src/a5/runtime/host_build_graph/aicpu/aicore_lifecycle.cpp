@@ -64,9 +64,10 @@ bool publish_calendar_swimlane(Runtime *runtime, int32_t worker_count) {
     if (control == nullptr || worker_count <= 0 || worker_count > PLATFORM_MAX_CORES) return false;
     cache_invalidate_range(control, sizeof(*control));
     rmb();
-    const auto *image = reinterpret_cast<const uint8_t *>(control);
-    const auto fits = [bytes = control->image_bytes](uint64_t offset, uint64_t size) {
-        return offset >= sizeof(PercounterControl) && offset <= bytes && size <= bytes - offset;
+    const auto *image = reinterpret_cast<const uint8_t *>(control->profiling_address);
+    if (image == nullptr) return false;
+    const auto fits = [bytes = control->profiling_bytes](uint64_t offset, uint64_t size) {
+        return offset <= bytes && size <= bytes - offset;
     };
     const uint64_t offset = control->profile_buffers_offset;
     const uint64_t profiles_bytes = static_cast<uint64_t>(worker_count) * sizeof(PercounterProfileBuffer);

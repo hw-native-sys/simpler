@@ -19,19 +19,17 @@
  *     which bind then invokes per run
  *
  * bind_callable_to_runtime_impl:
- *   - Gives host-memory tensor arguments slices of the pipeline slot's retained
- *     temporary buffer, copies every readable input H2D, and records one lease
- *     each with its transfer directions. The copy is here rather than in
- *     copy_in_run_inputs_impl because the orchestration entry below reads these
- *     tensors while it builds the graph
+ *   - Stages HOST tensors and records each tensor's device address and transfer
+ *     directions. On a call with execution input storage, read-only inputs
+ *     use that storage and tensors requiring readback use the retained buffer.
+ *     Readable inputs are copied H2D before host orchestration builds the graph.
  *   - Runs the resolved orchestration entry to build the graph
  *   - Sets up runtime state for host orchestration
  *
  * copy_back_run_outputs_impl / release_run_bindings_impl:
- *   - Copies OUTPUT/INOUT tensors back from device to host (read-only inputs
- *     are skipped)
- *   - Releases the run's leases. The slices are no-ops: the retained buffer
- *     outlives the run and is freed once at Worker finalization.
+ *   - Copies tensors marked for readback to their host addresses, then releases
+ *     the run's leases. The workspace can reuse a separate read-only input
+ *     block after device execution completes and its last reference ends.
  */
 
 #include <dlfcn.h>
@@ -1298,6 +1296,11 @@ extern "C" int register_callable_impl(const ChipCallable *callable, const HostAp
  */
 extern "C" bool runtime_uses_callable_entry_table_impl() { return false; }
 
+extern "C" size_t
+runtime_retained_host_staging_bytes_impl(const ChipStorageTaskArgs *args, const ArgDirection *signature, size_t count) {
+    return plan_host_staging(args, signature, count).retained_bytes;
+}
+
 /**
  * Per-run binding: build device-side argument storage (tensor copy-out, GM
  * heap, shared memory) and publish it to the runtime. Assumes the
@@ -1399,21 +1402,23 @@ extern "C" int bind_callable_to_runtime_impl(
     // by the caller's Runtime, and this is where it starts empty.
     runtime->tensor_leases().clear();
 
-    // The retained temporary buffer is always used on the hbg path — it is an
-    // internal allocation optimization, not user-facing config. The buffer
-    // lives on the runner across runs, one per pipeline slot; here we grow it
-    // to this run's packed size and bump-slice from it. A run holds its
-    // pipeline slot from bind through validate and a concurrent reservation is
-    // admitted only on a distinct slot, so no other run can re-slice this
-    // buffer while these slices are live.
-    //
-    // Inside the args span: growing the buffer is the only device allocation
-    // this phase can make, so a steady-state workload reporting no allocation
-    // cost here is a measurement rather than a definition.
     const BindPhaseMark args_phase = bind_phase_begin();
     RetainedTempBump bump;
-    const size_t required_temp_bytes = packed_temp_bytes(orch_args);
-    if (const int rc = bump.begin_status(api, required_temp_bytes); rc != 0) {
+    RetainedTempBump execution_inputs;
+    const size_t direction_count = sig_count > 0 ? static_cast<size_t>(sig_count) : 0;
+    const HostStagingPlan staging = api->can_split_staging() ?
+                                        plan_host_staging(orch_args, signature, direction_count) :
+                                        HostStagingPlan{0, packed_temp_bytes(orch_args)};
+    if (staging.execution_input_bytes != 0) {
+        const size_t input_bytes = RetainedTempBump::allocation_bytes(staging.execution_input_bytes);
+        const size_t retained_bytes = RetainedTempBump::allocation_bytes(staging.retained_bytes);
+        void *input = nullptr;
+        void *retained = nullptr;
+        if (const int rc = api->acquire_split_staging(input_bytes, retained_bytes, &input, &retained); rc != 0)
+            return rc;
+        execution_inputs.begin_buffer(input, input_bytes);
+        bump.begin_buffer(retained, retained_bytes);
+    } else if (const int rc = bump.begin_status(api, staging.retained_bytes); rc != 0) {
         return rc;
     }
     uint64_t h2d_bytes = 0;
@@ -1462,11 +1467,13 @@ extern "C" int bind_callable_to_runtime_impl(
             continue;
         }
 
-        void *dev_ptr = bump.acquire(size);
+        const bool read_only = is_read_only_staging_arg(signature, direction_count, i);
+        auto &buffer = read_only && staging.execution_input_bytes != 0 ? execution_inputs : bump;
+        void *dev_ptr = buffer.acquire(size);
         if (dev_ptr == nullptr) {
             LOG_ERROR(
-                "Retained temp buffer slice miss for tensor %d: bytes=%zu offset=%zu capacity=%zu", i, size,
-                bump.next_offset(), bump.capacity()
+                "Temporary buffer slice miss for tensor %d: bytes=%zu offset=%zu capacity=%zu", i, size,
+                buffer.next_offset(), buffer.capacity()
             );
             return PTO_RUNTIME_ERR_INTERNAL;
         }
@@ -1495,7 +1502,7 @@ extern "C" int bind_callable_to_runtime_impl(
         // but do not consume a separate signature slot — scalars follow the
         // tensor entries). Anything not provably IN keeps the safe default of
         // copying back.
-        bool needs_copy_back = !(signature != nullptr && i < sig_count && signature[i] == ArgDirection::IN);
+        bool needs_copy_back = !read_only;
         runtime->tensor_leases().push_back(
             {host_ptr, dev_ptr, size, needs_copy_in, needs_copy_back, TensorReleaseKind::BufferNoop}
         );
@@ -1527,7 +1534,7 @@ extern "C" int bind_callable_to_runtime_impl(
     uint64_t sm_size = SharedMemoryHandle::calculate_size(task_capacity);
 
     auto plan = std::make_shared<HostPreparePlan>();
-    plan->staging_bytes = RetainedTempBump::allocation_bytes(required_temp_bytes);
+    plan->staging_bytes = RetainedTempBump::allocation_bytes(staging.retained_bytes);
     size_t staging_capacity = 0;
     api->get_retained_temp_buffer(&plan->staging_backing, &staging_capacity);
     DeviceArena &host_arena = plan->host_arena;

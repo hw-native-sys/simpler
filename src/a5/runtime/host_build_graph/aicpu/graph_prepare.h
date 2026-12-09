@@ -91,12 +91,15 @@ inline bool percounter_prepare_invocation(
     int32_t thread_idx
 ) {
     auto *invocation = percounter_region<PercounterGraphInvocation>(control, control->graph_invocations_offset) + rank;
-    const uint64_t timing_offset = invocation->ready_timing_offset;
-    auto *ready_timing =
-        timing_offset == 0 ? nullptr : percounter_region<PercounterGraphReadyTiming>(control, timing_offset);
-    if (ready_timing != nullptr) {
-        invocation->materializer_thread_id = thread_idx;
-        invocation->materialize_start_cycles = get_sys_cnt_aicpu();
+    auto *profiling = reinterpret_cast<uint8_t *>(control->profiling_address);
+    PercounterGraphProfile *profile = nullptr;
+    PercounterGraphReadyTiming *ready_timing = nullptr;
+    if (profiling != nullptr) {
+        profile = reinterpret_cast<PercounterGraphProfile *>(profiling + control->graph_profiles_offset) + rank;
+        cache_invalidate_range(profile, sizeof(*profile));
+        ready_timing = reinterpret_cast<PercounterGraphReadyTiming *>(profiling + profile->ready_timing_offset);
+        profile->materializer_thread_id = thread_idx;
+        profile->materialize_start_cycles = get_sys_cnt_aicpu();
     }
     const auto *tmpl = percounter_region<const PercounterGraphTemplate>(control, invocation->template_offset);
     const uint64_t body_base = invocation->body_base;
@@ -203,10 +206,11 @@ inline bool percounter_prepare_invocation(
         }
         if (result == GraphMaterializeResult::MATERIALIZED) break;
     }
-    if (ready_timing != nullptr) {
-        invocation->materialize_end_cycles = get_sys_cnt_aicpu();
+    if (profile != nullptr) {
+        profile->materialize_end_cycles = get_sys_cnt_aicpu();
+        profile->ready_timing_count = ready_count;
         if (ready_count != 0) cache_flush_range(ready_timing, ready_count * sizeof(*ready_timing));
-        cache_flush_range(invocation, sizeof(*invocation));
+        cache_flush_range(profile, sizeof(*profile));
     }
     return true;
 }

@@ -40,7 +40,7 @@ The recognized placement and configuration keys are:
 | `deployment` | L4 | complete Direct MPI tree with `controller_host` and an ordered `children` sequence |
 | `num_sub_workers` | L3+ | number of host-side Python SubWorkers |
 | `enable_sdma` | a2a3 | provisions the SDMA workspace; defaults to `False` |
-| `workspace_budget_bytes` | onboard L2 | Optional positive byte limit on internal retained temporary storage and three pooled arenas; both owned and borrowed contexts manage these regions by default |
+| `workspace_budget_bytes` | onboard L2 | Optional positive byte limit on internal HOST argument staging (retained temporary storage, and read-only input staging on A2/A3 HBG) and three pooled arenas; both owned and borrowed contexts manage these regions by default |
 | `heap_ring_size` | all | heap ring sizing |
 | `remote_heap_ring_size`, `remote_session_timeout_s` | L4 | remote-session sizing and timeout |
 
@@ -90,8 +90,9 @@ It is not a reset detector or an allocation-ownership certificate. Simulator and
 SDMA options are rejected for borrowed initialization.
 
 Both onboard ownership policies install the same internal workspace accounting.
-`workspace_budget_bytes` optionally limits the retained temporary buffer and
-three pooled arenas, including retained generations. It excludes caller tensors,
+`workspace_budget_bytes` optionally limits HOST argument staging (the retained
+temporary buffer, and read-only input staging on A2/A3 HBG) and three pooled
+arenas, including retained generations. It excludes caller tensors,
 registered code, diagnostics, RTS argument blocks and provider memory; it is not
 a device-wide memory ceiling. An absent budget imposes no byte limit. A budget
 refusal whose native preparation rolls back completely releases this invocation's
