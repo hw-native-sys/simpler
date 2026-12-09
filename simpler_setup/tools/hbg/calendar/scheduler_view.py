@@ -12,7 +12,36 @@ from collections import defaultdict
 
 INPUT_WAIT = "input_wait"
 
+_HANDOFF_FUNCTIONS = {
+    "handoff_mix_arrival": "percounter_calendar_enter::wait_local",
+    "handoff_prefetch_binding": "percounter_calendar_execute_range",
+    "handoff_signal_barrier": "percounter_signal_calendar_barrier",
+    "handoff_relay_barrier": "percounter_signal_calendar_barrier",
+    "handoff_spill_row": "percounter_append_l2_row",
+    "handoff_load_binding": "percounter_load_calendar_binding",
+    "handoff_wait_barrier": "percounter_wait_calendar_barrier",
+}
+
+_HANDOFF_CLASSES = {
+    "handoff_mix_arrival": "Notification wait",
+    "handoff_load_binding": "GM access",
+    "handoff_prefetch_binding": "GM access",
+    "handoff_spill_row": "GM access",
+    "handoff_wait_barrier": "Notification wait",
+    "handoff_signal_barrier": "Notification publish",
+    "handoff_relay_barrier": "Notification wait + publish",
+}
+
+_HANDOFF_REGIONS = {
+    "handoff_prefetch_binding": "Read and prefetch successor binding",
+    "handoff_spill_row": "Spill L2 record to GM",
+    "handoff_signal_barrier": "Signal barrier",
+    "handoff_relay_barrier": "Wait for MIX arrivals and relay",
+    "handoff_wait_barrier": "Wait for outgoing completion barrier",
+}
+
 _LABELS = {
+    **_HANDOFF_FUNCTIONS,
     "row_begin": "Calendar row begins",
     "inputs_ready": "Inputs satisfied",
     "mix_release_observed": "Observe local MIX release",
@@ -24,6 +53,16 @@ _LABELS = {
     "defer_poll_begin": "First defer poll",
     "defer_signal_ready": "Defer signal observed",
     "deferred_completion_issue": "Deferred DONE issued",
+}
+
+_WAIT_LABELS = {
+    "initial_ready": "Inputs ready on initial check",
+    "periodic_counter": "Inputs confirmed by periodic counter check",
+    "direct_cnt_notify": "Inputs confirmed by direct CntNotify check",
+    "ssbuf_mix_release": "Follower observed local MIX release",
+    "gm_watermark": "Inputs confirmed by GM watermark",
+    "hardware_barrier": "Inputs confirmed by hardware barrier",
+    "deferred_completion": "Deferred input completion observed",
 }
 
 _RANGE_LABELS = {
@@ -93,6 +132,73 @@ def parse_capture(section):
     return section
 
 
+def _validate_wait_observation(row):
+    if row.keys().isdisjoint(
+        (
+            "wait_source",
+            "wait_start_cycles",
+            "inputs_ready_cycles",
+            "wait_check_rounds",
+            "wait_function",
+        )
+    ):
+        return
+    source = row.get("wait_source")
+    if row["kind"] not in ("kernel_end", "completion_issue"):
+        raise ValueError("invalid calendar wait observation event")
+    if "wait_function" in row and (
+        source != "hardware_barrier"
+        or row["wait_function"] not in ("percounter_wait_calendar_barrier", "percounter_advance_calendar_barrier")
+    ):
+        raise ValueError("invalid calendar wait function")
+    if source == "no_dependency":
+        if any(key in row for key in ("wait_start_cycles", "inputs_ready_cycles", "wait_check_rounds")):
+            raise ValueError("unexpected wait observation for a row without dependencies")
+        return
+    if type(source) is not str or source not in _WAIT_LABELS:
+        raise ValueError("unknown calendar wait observation source")
+    start, ready = row.get("wait_start_cycles"), row.get("inputs_ready_cycles")
+    boundary = "kernel_start_cycles" if source == "hardware_barrier" else "dispatch_cycles"
+    limit = row.get(boundary) if row["kind"] == "kernel_end" else row["cycles"]
+    if type(start) is not int or type(ready) is not int or type(limit) is not int or not 0 < start <= ready <= limit:
+        raise ValueError("invalid calendar wait observation timestamps")
+    if "wait_check_rounds" in row and (type(row["wait_check_rounds"]) is not int or row["wait_check_rounds"] < 1):
+        raise ValueError("invalid calendar wait probe round count")
+
+
+def _validate_local_timing(row):
+    if row["kind"] == "kernel_end":
+        dispatch, start, finish = (
+            row.get(name) for name in ("dispatch_cycles", "kernel_start_cycles", "finish_cycles")
+        )
+        if (
+            type(dispatch) is not int
+            or type(start) is not int
+            or type(finish) is not int
+            or not 0 < dispatch <= start <= row["cycles"] <= finish
+        ):
+            raise ValueError("invalid calendar execution checkpoints")
+        if "run_task_completion_cycles" in row:
+            raise ValueError("unexpected calendar completion field: run_task_completion_cycles")
+        if "kernel_completion_cycles" in row:
+            completion = row["kernel_completion_cycles"]
+            if type(completion) is not int or completion < row["cycles"]:
+                raise ValueError("invalid calendar kernel completion checkpoint")
+        if "row_begin_cycles" in row and (
+            type(row["row_begin_cycles"]) is not int or not 0 < row["row_begin_cycles"] <= dispatch
+        ):
+            raise ValueError("invalid local calendar row start")
+        if "range_index" in row and (type(row["range_index"]) is not int or row["range_index"] < 0):
+            raise ValueError("invalid calendar range index")
+    if row["kind"] == "handoff_mix_arrival":
+        mask = row.get("peer_lane_mask")
+        if type(mask) is not int or not 0 < mask < 8 or mask & (1 << row["cluster_lane"]):
+            raise ValueError("invalid MIX arrival peer-lane mask")
+    if row["kind"] in _HANDOFF_FUNCTIONS:
+        if type(row.get("end_cycles")) is not int or row["end_cycles"] < row["cycles"]:
+            raise ValueError("invalid calendar handoff function interval")
+
+
 def _validate_task_event(row):
     if not isinstance(row, dict) or not isinstance(row.get("kind"), str) or row["kind"] not in _LABELS:
         raise ValueError("invalid calendar task event kind")
@@ -110,17 +216,8 @@ def _validate_task_event(row):
             raise ValueError(f"invalid calendar task event {field}")
     if not 0 <= row["block_index"] < row["block_count"] or row["cluster_lane"] >= 3 or row["cycles"] == 0:
         raise ValueError("invalid calendar task event coordinates or timestamp")
-    if row["kind"] == "kernel_end":
-        dispatch, start, finish = (
-            row.get(name) for name in ("dispatch_cycles", "kernel_start_cycles", "finish_cycles")
-        )
-        if (
-            type(dispatch) is not int
-            or type(start) is not int
-            or type(finish) is not int
-            or not 0 < dispatch <= start <= row["cycles"] <= finish
-        ):
-            raise ValueError("invalid calendar execution checkpoints")
+    _validate_local_timing(row)
+    _validate_wait_observation(row)
     if row["kind"] in _DEFER_EVENTS:
         group = row.get("deferred_group")
         if type(group) is not int or group <= 0:
@@ -149,7 +246,22 @@ def decode_capture(section, to_us):
                     if "dispatch_cycles" in row
                     else {}
                 ),
+                **(
+                    {
+                        "wait_start_us": to_us(row["wait_start_cycles"]),
+                        "inputs_ready_us": to_us(row["inputs_ready_cycles"]),
+                    }
+                    if "wait_start_cycles" in row
+                    else {}
+                ),
                 **({"kernel_start_us": to_us(row["kernel_start_cycles"])} if row["kind"] == "kernel_end" else {}),
+                **({"end_us": to_us(row["end_cycles"])} if row["kind"] in _HANDOFF_FUNCTIONS else {}),
+                **({"row_begin_us": to_us(row["row_begin_cycles"])} if "row_begin_cycles" in row else {}),
+                **(
+                    {"kernel_completion_us": to_us(row["kernel_completion_cycles"])}
+                    if "kernel_completion_cycles" in row
+                    else {}
+                ),
             }
             for row in section["records"]
             if row["kind"] != "completion_issue" or row["contribution"] != 0
@@ -264,13 +376,14 @@ def capture_status(capture, pid):
         }
 
 
-def _row_spans(rows):
+def _row_spans(rows, include_output_fence):
     """Measured intervals within one physical lane's calendar row."""
     timestamps = {row["kind"]: row["time_us"] for row in rows}
     kernel = next((row for row in rows if row["kind"] == "kernel_end"), None)
     if kernel is not None:
         timestamps["kernel_start"] = kernel["kernel_start_us"]
-        timestamps["fence_end"] = kernel["finish_us"]
+        if include_output_fence:
+            timestamps["fence_end"] = kernel["finish_us"]
     stages = (
         (INPUT_WAIT, "row_begin", "inputs_ready", "Read row and wait for inputs"),
         ("finalize_ready", "inputs_ready", "ready", "Finalize row readiness"),
@@ -281,7 +394,7 @@ def _row_spans(rows):
     for kind, begin, end, label in stages:
         if begin in timestamps and end in timestamps and timestamps[begin] < timestamps[end]:
             yield kind, label, timestamps[begin], timestamps[end]
-    finish = timestamps.get("fence_end", timestamps.get("ready"))
+    finish = timestamps.get("fence_end", timestamps.get("kernel_end", timestamps.get("ready")))
     retired = timestamps.get("local_retired")
     if finish is not None and retired is not None and finish < retired:
         label = "Retire row"
@@ -292,7 +405,43 @@ def _row_spans(rows):
         yield "retire_row", label, finish, retired
 
 
-def trace_events(capture, pid, task_name):
+def _observed_wait_events(row, lane, task_name):
+    start, ready = row["wait_start_us"], row["inputs_ready_us"]
+    args = {key: row[key] for key in ("run_epoch", "task_id", "block_index", "block_count", "worker_id", "wait_source")}
+    args.update({key: row[key] for key in ("wait_check_rounds", "wait_function") if key in row})
+    args["role"] = _ROLES[row["cluster_lane"]]
+    group = {"gm_watermark": "GM polling", "deferred_completion": "Deferred completion wait"}.get(
+        row["wait_source"], "Notification wait"
+    )
+    args["operation_class"] = group
+    args["inputs_ready_us"] = ready
+    base = {**lane, "cat": "calendar_task_timing"}
+    task = f"{task_name(row['task_id'])} [{row['block_index']}]"
+    wait_label = _WAIT_LABELS[row["wait_source"]]
+    if "wait_function" in row:
+        wait_label = (
+            "Signal and wait for input barrier"
+            if row["wait_function"] == "percounter_advance_calendar_barrier"
+            else "Wait for input barrier"
+        )
+        wait_label = f"{wait_label} · {row['wait_function']}"
+    yield {
+        **base,
+        "ts": start,
+        **({"ph": "X", "dur": ready - start} if start < ready else {"ph": "i", "s": "t"}),
+        "name": f"{task} · {group} · {wait_label}",
+        "args": {**args, "kind": INPUT_WAIT},
+    }
+
+
+def _handoff_region(row):
+    if row["kind"] == "handoff_mix_arrival":
+        peers = (name for lane, name in enumerate(("AIC", "AIV0", "AIV1")) if row["peer_lane_mask"] & (1 << lane))
+        return "Wait for SSBUF arrival from " + " + ".join(peers)
+    return _HANDOFF_REGIONS.get(row["kind"])
+
+
+def trace_events(capture, pid, task_name, *, include_output_fence=False):
     """Draw calendar transitions on the cores executing them."""
     yield _meta(pid, "process_name", {"name": "Scheduler View"})
     yield _meta(pid, "process_sort_index", {"sort_index": 3})
@@ -308,9 +457,75 @@ def trace_events(capture, pid, task_name):
     yield from _range_events(ranges, lanes)
     rows_by_execution = defaultdict(list)
     deferred_by_group = defaultdict(dict)
+
+    def execution_key(row):
+        return row["run_epoch"], row["worker_id"], row["task_id"], row["block_index"]
+
+    row_entries = {
+        execution_key(r): r for r in capture["records"] if r["kind"] == "kernel_end" and "row_begin_cycles" in r
+    }
+    first_binding = {}
+    for record in capture["records"]:
+        if record["kind"] == "handoff_load_binding":
+            key = execution_key(record)
+            first_binding[key] = min(first_binding.get(key, record["cycles"]), record["cycles"])
     for row in capture["records"]:
         worker = row["worker_id"]
         kind = row["kind"]
+        if kind in _HANDOFF_FUNCTIONS:
+            function = _HANDOFF_FUNCTIONS[kind]
+            duration = row["end_us"] - row["time_us"]
+            region = _handoff_region(row)
+            if kind == "handoff_load_binding":
+                key = execution_key(row)
+                kernel = row_entries.get(key)
+                preloaded = kernel is not None and row["end_cycles"] <= kernel["row_begin_cycles"]
+                region = "Preload next row binding" if preloaded else "Load row binding"
+                # Without a preloaded binding, the worker reads flags/mix_delta and
+                # initializes the row before the first binding call. Both edges are recorded.
+                if (
+                    kernel is not None
+                    and not capture["dropped"]
+                    and row["cycles"] == first_binding[key]
+                    and kernel["row_begin_cycles"] < row["cycles"] <= kernel["kernel_start_cycles"]
+                ):
+                    yield {
+                        **lanes[worker],
+                        "cat": "calendar_row_metadata",
+                        "ph": "X",
+                        "ts": kernel["row_begin_us"],
+                        "dur": row["time_us"] - kernel["row_begin_us"],
+                        "name": (
+                            f"{task_name(row['task_id'])} [{row['block_index']}]"
+                            " · GM access · Read row flags and set up binding"
+                        ),
+                        "args": {
+                            "run_epoch": row["run_epoch"],
+                            "worker_id": worker,
+                            "task_id": row["task_id"],
+                            "block_index": row["block_index"],
+                            "function": "percounter_calendar_execute_range",
+                            "operation_class": "GM access",
+                            "start_cycles": kernel["row_begin_cycles"],
+                            "end_cycles": row["cycles"],
+                            "includes_local_setup": True,
+                        },
+                    }
+            group = _HANDOFF_CLASSES.get(kind)
+            label = f"{region} · {function}" if region else function
+            if group:
+                label = f"{group} · {label}"
+            yield {
+                **lanes[worker],
+                "cat": "calendar_handoff_function",
+                **({"ph": "X", "dur": duration} if duration else {"ph": "i", "s": "t"}),
+                "ts": row["time_us"],
+                "name": f"{task_name(row['task_id'])} [{row['block_index']}] · {label}",
+                "args": {**row, "function": function, **({"operation_class": group} if group else {})},
+            }
+            continue
+        if "wait_start_us" in row:
+            yield from _observed_wait_events(row, lanes[worker], task_name)
         if kind in _DEFER_EVENTS:
             deferred_by_group[row["run_epoch"], row["deferred_group"]][kind] = row
         if kind not in _DEFER_EVENTS or kind == "defer_registered":
@@ -329,7 +544,7 @@ def trace_events(capture, pid, task_name):
         row = rows[0]
         args = {key: row[key] for key in ("run_epoch", "task_id", "block_index", "block_count", "worker_id")}
         args["role"] = _ROLES[row["cluster_lane"]]
-        for kind, label, start, end in _row_spans(rows):
+        for kind, label, start, end in _row_spans(rows, include_output_fence):
             yield {
                 **lanes[row["worker_id"]],
                 "cat": "calendar_task_timing",
@@ -339,6 +554,12 @@ def trace_events(capture, pid, task_name):
                 "name": f"{task_name(row['task_id'])} [{row['block_index']}] · {label}",
                 "args": {**args, "kind": kind},
             }
+    yield from _deferred_flows(deferred_by_group, lanes)
+    if capture.get("dropped") or capture.get("unmatched_deferred_updates"):
+        yield from capture_status(capture, pid)
+
+
+def _deferred_flows(deferred_by_group, lanes):
     for (epoch, group), stages in deferred_by_group.items():
         registered = stages.get("defer_registered")
         first_poll = stages.get("defer_poll_begin")
@@ -356,8 +577,180 @@ def trace_events(capture, pid, task_name):
                 **({"bp": "e"} if phase == "f" else {}),
                 "args": {"run_epoch": epoch, "deferred_group": group},
             }
-    if capture.get("dropped") or capture.get("unmatched_deferred_updates"):
-        yield from capture_status(capture, pid)
+
+
+def _handoff_checkpoints(capture, edges_by_epoch, kernel_ids, block_counts):
+    by_worker = defaultdict(list)
+    by_block = defaultdict(list)
+    kernel_ends = {}
+    for row in capture["records"]:
+        epoch, task = row["run_epoch"], row["task_id"]
+        by_block[epoch, task, row["block_index"]].append(row)
+        if row["kind"] == "kernel_end":
+            by_worker[epoch, row["worker_id"]].append(row)
+            kernel_ends[epoch, task] = max(kernel_ends.get((epoch, task), float("-inf")), row["time_us"])
+
+    # Only a fully accounted set of credits includes a deferred producer's actual release.
+    producers = {source for edges in edges_by_epoch.values() for source in edges}
+    issued = _task_completion_issues(capture, by_block, producers, kernel_ids, block_counts)
+    latest_return = {}
+    latest_issue = {}
+    for epoch, edges in edges_by_epoch.items():
+        for pred, consumers in edges.items():
+            for times, latest in ((kernel_ends, latest_return), (issued, latest_issue)):
+                timestamp = times.get((epoch, pred))
+                if timestamp is None:
+                    continue
+                for consumer in consumers:
+                    key = epoch, consumer
+                    if key not in latest or timestamp > latest[key][0]:
+                        latest[key] = timestamp, pred
+
+    return by_worker, latest_return, latest_issue
+
+
+def _measured_spans_by_lane(measured, pid):
+    spans = defaultdict(list)
+    for event in measured:
+        if event["pid"] == pid and event["ph"] == "X":
+            args = event["args"]
+            function = args.get("function") or args.get("wait_function")
+            spans[args["run_epoch"], event["tid"]].append(
+                (
+                    round(event["ts"] * 1000),
+                    round((event["ts"] + event["dur"]) * 1000),
+                    function or "",
+                    args.get("operation_class", ""),
+                )
+            )
+    return spans
+
+
+def _handoff_breakdown(spans, index, start, end):
+    # Spans are in start order. Count the union so nesting never inflates the
+    # observed wall time, including when two measurements cover the same call.
+    remaining = []
+    last_end = start
+    totals = defaultdict(int)
+    ends = {}
+    crosses_boundary = False
+    for i in range(index, len(spans)):
+        begin, finish, function, group = spans[i]
+        if begin >= end:
+            break
+        if finish <= start or begin == finish:
+            continue
+        crosses_boundary |= begin < start or finish > end
+        left, right = max(start, begin), min(end, finish)
+        if last_end < left:
+            remaining.append((last_end, left))
+        last_end = max(last_end, right)
+        for kind, name in (("function", function), ("operation", group)):
+            if name:
+                key = kind, name
+                prior = ends.get(key, start)
+                totals[key] += max(0, right - max(prior, left))
+                ends[key] = max(prior, right)
+    if last_end < end:
+        remaining.append((last_end, end))
+    detail = {
+        "function_inclusive_us": {n: ns / 1000 for (kind, n), ns in totals.items() if kind == "function"},
+        "operation_inclusive_us": {n: ns / 1000 for (kind, n), ns in totals.items() if kind == "operation"},
+        "outside_measured_slices_us": sum(b - a for a, b in remaining) / 1000,
+    }
+    return detail, remaining, crosses_boundary
+
+
+def _unbracketed_regions(previous, current, start, end, remaining):
+    """Partition the caller remainder at local clock observations, without assigning it to an unmeasured callee."""
+    marks = []
+    if previous is not None and "kernel_completion_us" in previous:
+        marks.append(("return to completion checkpoint", round(previous["kernel_completion_us"] * 1000)))
+    if previous is not None and "row_begin_us" in current:
+        marks.append(("advance to next row", round(current["row_begin_us"] * 1000)))
+    marks.extend((("row setup to dispatch", round(current["dispatch_us"] * 1000)), ("dispatch to kernel start", end)))
+    result = {}
+    for label, stop in marks:
+        if not start <= stop <= end:
+            raise ValueError("out-of-order local calendar handoff checkpoints")
+        duration = sum(max(0, min(b, stop) - max(a, start)) for a, b in remaining)
+        if duration:
+            result[label] = duration / 1000
+        start = stop
+    return result
+
+
+def handoff_events(capture, edges_by_epoch, kernel_ids, block_counts, measured, pid, task_name):
+    """Summarize each return-to-launch interval above its measured worker calls."""
+    if capture["dropped"] or capture["unmatched_deferred_updates"]:
+        return
+
+    by_worker, latest_return, latest_issue = _handoff_checkpoints(capture, edges_by_epoch, kernel_ids, block_counts)
+    covered = _measured_spans_by_lane(measured, pid)
+
+    for (epoch, worker), rows in by_worker.items():
+        rows.sort(key=lambda row: row["kernel_start_us"])
+        first = rows[0]
+        _, order = worker_lane(first["cluster_index"], first["cluster_lane"])
+        tid = order + 1
+        occupied = sorted(covered[epoch, tid])
+        index = 0
+        for position, current in enumerate(rows):
+            previous = rows[position - 1] if position else None
+            begin = previous["time_us"] if previous is not None else current.get("row_begin_us")
+            if begin is None:
+                continue
+            start, end = round(begin * 1000), round(current["kernel_start_us"] * 1000)
+            if start >= end:
+                continue
+            while index < len(occupied) and occupied[index][1] <= start:
+                index += 1
+            breakdown, remaining, crosses = _handoff_breakdown(occupied, index, start, end)
+            key = epoch, current["task_id"]
+            identity = {
+                "run_epoch": epoch,
+                "worker_id": worker,
+                "to_task": current["task_id"],
+                "to_block": current["block_index"],
+                "dispatch_us": current["dispatch_us"],
+                "kernel_start_us": current["kernel_start_us"],
+                **({"row_begin_us": current["row_begin_us"]} if "row_begin_us" in current else {}),
+                **{key: current[key] for key in ("wait_source", "inputs_ready_us") if key in current},
+            }
+            target = f"{task_name(current['task_id'])} [{current['block_index']}]"
+            duration = (end - start) / 1000
+            identity.update(breakdown)
+            if previous is None:
+                name = f"Prepare {target}"
+                identity["first_row_setup_us"] = duration
+            else:
+                name = f"{task_name(previous['task_id'])} [{previous['block_index']}] → {target}"
+                identity.update(from_task=previous["task_id"], from_block=previous["block_index"], handoff_us=duration)
+                if "kernel_completion_us" in previous:
+                    identity["kernel_completion_us"] = previous["kernel_completion_us"]
+            identity["unbracketed_code_regions_us"] = _unbracketed_regions(previous, current, start, end, remaining)
+            if "range_index" in current:
+                identity["unbracketed_enclosing_function"] = (
+                    "percounter_calendar_execute_range"
+                    if previous is None or previous.get("range_index") == current["range_index"]
+                    else "percounter_calendar_loop"
+                )
+            # Remote checkpoints describe the DAG, not the function running on this worker.
+            if key in latest_return:
+                identity["predecessor_last_kernel_return_us"], identity["last_return_task"] = latest_return[key]
+            if key in latest_issue:
+                identity["predecessor_last_done_issue_us"], identity["last_done_task"] = latest_issue[key]
+            # An independently measured slice can straddle a kernel boundary. Keep
+            # it intact and attach the summary to an instant in that case.
+            yield {
+                "pid": pid,
+                "tid": tid,
+                "cat": "calendar_handoff",
+                "ts": start / 1000,
+                **({"ph": "i", "s": "t"} if crosses else {"ph": "X", "dur": duration}),
+                "name": name,
+                "args": identity,
+            }
 
 
 def _defer_marker_id(row):

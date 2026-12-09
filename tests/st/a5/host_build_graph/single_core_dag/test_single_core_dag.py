@@ -138,21 +138,7 @@ class TestHbgSingleCoreDag(SceneTestCase):
                     aicore_row = aicore_by_key[(int(core_id), int(reg_task_id))]
                     assert 0 < dispatch_cycles <= aicore_row[3] <= aicore_row[4] <= finish_cycles
                 assert raw["aicpu_lifecycle_records"], "AICPU lifecycle records are missing"
-                events = raw["calendar_task_events"]
-                assert events["dropped"] == events["unmatched_deferred_updates"] == 0
-                milestones = ("row_begin", "inputs_ready", "ready", "kernel_end", "completion_issue", "local_retired")
-                by_execution = defaultdict(dict)
-                for event in events["records"]:
-                    assert event["block_index"] == 0 and event["block_count"] == 1
-                    key = (event["worker_id"], event["task_id"], event["run_epoch"])
-                    assert event["kind"] not in by_execution[key]
-                    by_execution[key][event["kind"]] = event["cycles"]
-                assert by_execution.keys() == {(row[0], row[1], row[6]) for row in aicore_rows}
-                for worker, task, _, start, end, _, epoch, _, _ in aicore_rows:
-                    timing = by_execution[(worker, task, epoch)]
-                    assert timing.keys() == set(milestones)
-                    assert 0 < timing["row_begin"] <= timing["inputs_ready"] <= timing["ready"] <= start
-                    assert start <= end == timing["kernel_end"] <= timing["completion_issue"] <= timing["local_retired"]
+                _assert_calendar_events(raw["calendar_task_events"], aicore_rows, level)
             if level < 3:
                 continue
             streams = raw["scheduler_records"]["streams"]
@@ -166,6 +152,36 @@ class TestHbgSingleCoreDag(SceneTestCase):
             assert all(stream["capture"]["dropped"] == 0 for stream in streams)
             emitted_kinds = {record["kind"] for record in records}
             assert {"scalar_window", "scalar_trace_finish"} <= emitted_kinds
+
+
+def _assert_calendar_events(events, aicore_rows, level):
+    assert events["dropped"] == events["unmatched_deferred_updates"] == 0
+    milestones = {"kernel_end", "completion_issue"}
+    if level >= 3:
+        milestones.update(("row_begin", "inputs_ready", "ready", "local_retired"))
+    expected = {(row[0], row[1], row[6]) for row in aicore_rows}
+    handoffs = set()
+    by_execution = defaultdict(dict)
+    for event in events["records"]:
+        assert event["block_index"] == 0 and event["block_count"] == 1
+        key = (event["worker_id"], event["task_id"], event["run_epoch"])
+        if event["kind"].startswith("handoff_"):
+            assert level == 2 and key in expected
+            assert 0 < event["cycles"] <= event["end_cycles"]
+            handoffs.add(event["kind"])
+            continue
+        assert event["kind"] not in by_execution[key]
+        by_execution[key][event["kind"]] = event["cycles"]
+    if level == 2:
+        assert "handoff_load_binding" in handoffs
+    assert by_execution.keys() == expected
+    for worker, task, _, start, end, _, epoch, _, _ in aicore_rows:
+        timing = by_execution[(worker, task, epoch)]
+        assert timing.keys() == milestones
+        assert 0 < start <= end == timing["kernel_end"] <= timing["completion_issue"]
+        if level >= 3:
+            assert 0 < timing["row_begin"] <= timing["inputs_ready"] <= timing["ready"] <= start
+            assert timing["completion_issue"] <= timing["local_retired"]
 
 
 if __name__ == "__main__":

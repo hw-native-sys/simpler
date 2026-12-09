@@ -1248,6 +1248,7 @@ def _decode_perf_data(data, *, timeline_origin_ns=None, placement=None, source=N
             _track(record["cycles"])
             _track(record.get("claim_start_cycles", 0))
             _track(record.get("kernel_start_cycles", 0))
+            _track(record.get("wait_start_cycles", 0))
         for record in calendar_events_raw["range_records"]:
             _track(record["cycles"])
     for thread_records in sched_phases_raw:
@@ -2716,7 +2717,11 @@ def generate_chrome_trace_json(  # noqa: PLR0912, PLR0913, PLR0915
 
     calendar_l2_events = calendar_task_events if chip_swimlane_level == 2 else None
     if calendar_task_events is not None:
-        events.extend(calendar_scheduler_view.trace_events(calendar_task_events, pid=3, task_name=task_display))
+        events.extend(
+            calendar_scheduler_view.trace_events(
+                calendar_task_events, pid=3, task_name=task_display, include_output_fence=chip_swimlane_level in (3, 4)
+            )
+        )
 
     if show_scheduler_view:
         events.append(
@@ -2847,6 +2852,11 @@ def generate_chrome_trace_json(  # noqa: PLR0912, PLR0913, PLR0915
             )
 
     if calendar_l2_events is not None:
+        events.extend(
+            calendar_scheduler_view.handoff_events(
+                calendar_l2_events, worker_edges_by_run, deps_kernel_map, deps_block_map, events, 3, task_display
+            )
+        )
         # Show the graph inputs beside the measured wait as well as on the kernel.
         for event in events:
             if event.get("cat") != "calendar_task_timing" or event.get("ph") != "X":

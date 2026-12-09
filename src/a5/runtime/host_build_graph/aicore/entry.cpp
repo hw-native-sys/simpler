@@ -30,20 +30,19 @@ __aicore__ void percounter_execute_empty(__gm__ Runtime *runtime, int block_idx)
 __aicore__ __attribute__((weak)) void aicore_execute(__gm__ Runtime *runtime, int block_idx, CoreType core_type) {
     __gm__ SchedulerBootstrapInputs *bootstrap = &runtime->dev.scheduler_bootstrap;
     percounter_observe_cache_line(bootstrap);
-    if (runtime->dev.chip_swimlane_level >= 3) {
+    const auto level = runtime->dev.chip_swimlane_level;
+    const uint32_t limits = bootstrap->calendar_worker_limits;
+    if (limits != 0 && static_cast<uint32_t>(block_idx) >=
+                           (core_type == CoreType::AIC ? static_cast<uint16_t>(limits) : limits >> 16)) {
+        if (core_type == CoreType::AIC) percounter_execute_empty<CoreType::AIC>(runtime, block_idx);
+        else percounter_execute_empty<CoreType::AIV>(runtime, block_idx);
+    } else if (level >= 3) {
         if (core_type == CoreType::AIC) percounter_execute_profiled<CoreType::AIC>(runtime, block_idx);
         else percounter_execute_profiled<CoreType::AIV>(runtime, block_idx);
-    } else if (runtime->dev.chip_swimlane_level == 2) {
+    } else if (level == 2) {
         if (core_type == CoreType::AIC) percounter_execute_task_profiled<CoreType::AIC>(runtime, block_idx);
         else percounter_execute_task_profiled<CoreType::AIV>(runtime, block_idx);
     } else {
-        const uint32_t limits = bootstrap->calendar_worker_limits;
-        if (limits != 0 && static_cast<uint32_t>(block_idx) >=
-                               (core_type == CoreType::AIC ? static_cast<uint16_t>(limits) : limits >> 16)) {
-            if (core_type == CoreType::AIC) percounter_execute_empty<CoreType::AIC>(runtime, block_idx);
-            else percounter_execute_empty<CoreType::AIV>(runtime, block_idx);
-            return;
-        }
         if (core_type == CoreType::AIC) percounter_execute_unprofiled<CoreType::AIC>(runtime, block_idx);
         else percounter_execute_unprofiled<CoreType::AIV>(runtime, block_idx);
     }

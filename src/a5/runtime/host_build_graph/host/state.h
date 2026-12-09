@@ -647,8 +647,9 @@ inline int publish_calendar_state(
     );
     const bool has_idle_tail = calendar.range_worker_end[0] < cluster_count ||
                                calendar.range_worker_end[1] < static_cast<uint32_t>(worker_count);
-    if (has_idle_tail && layout.profiling_level == 0 && dump_offset == 0 && !api->pmu_enabled() &&
-        !calendar.has_task_timing && std::none_of(range_inputs.begin(), range_inputs.end(), [](const auto &input) {
+    if (has_idle_tail && (layout.profiling_level == 0 || layout.profiling_level == 2) && dump_offset == 0 &&
+        !api->pmu_enabled() && !calendar.has_task_timing &&
+        std::none_of(range_inputs.begin(), range_inputs.end(), [](const auto &input) {
             return input.sample;
         })) {
         // An all-empty calendar encodes zero and uses the full worker path.

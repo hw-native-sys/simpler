@@ -76,6 +76,13 @@ def _window(**kwargs):
     return window
 
 
+def test_capture_extent_includes_the_last_handoff_end():
+    document = _capture(
+        calendar_task_events={"records": [{"kind": "handoff_spill_row", "cycles": 2500, "end_cycles": 2800}]}
+    )
+    assert containment.capture_windows(document).extent[1] == 2800
+
+
 def test_host_windows_need_both_ends_of_the_bracket():
     """An invocation that launched nothing brackets nothing."""
     lines = _host_log()

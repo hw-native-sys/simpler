@@ -30,5 +30,15 @@ def trace_events(profiles, **kwargs):
         for profile in visible_profiles
         for row in profile["rows"]
     }
+    for function in (
+        "percounter_signal_calendar_barrier",
+        "percounter_wait_calendar_barrier",
+        "percounter_advance_calendar_barrier",
+        "percounter_calendar_wait_wave_defer",
+        "percounter_calendar_execute_range",
+        "percounter_load_calendar_binding",
+    ):
+        names[f"scalar_{function}"] = function
+    names["scalar_percounter_publish_completion"] = "percounter_calendar_execute_range / publish_completion"
     names["scalar_run_percounter_lane"] = "run_calendar_lane: setup"
     return scalar.trace_events(visible_profiles, function_names=names, worker_lane=worker_lane, **kwargs)
