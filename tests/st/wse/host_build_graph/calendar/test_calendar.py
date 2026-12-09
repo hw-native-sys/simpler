@@ -244,7 +244,8 @@ def test_pe_calendar_matches_kernel_identity_and_waits(tmp_path, st_platform, st
         for pe, queue in enumerate(queues):
             assert [row["tick"] for row in queue] == sorted(row["tick"] for row in queue)
             for row in queue:
-                assert set(row) == {"core_id", "pe_id", "task", "block", "tick", "waits", "sync_waits"}
+                assert set(row) == {"core_id", "pe_id", "task", "block", "tick", "waits", "sync_waits", "sync_start"}
+                assert row["sync_start"] is False
                 assert [w["task_id"] for w in row["sync_waits"]] == row["waits"]
                 assert (row["core_id"], row["pe_id"]) == (core, pe)
                 assert row["tick"] == ticks[core, row["task"], row["block"]]

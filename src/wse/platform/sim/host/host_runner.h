@@ -13,6 +13,7 @@
 
 #pragma once
 #include "dso.h"
+#include "group_service.h"
 #include "host/aligned_image_storage.h"
 
 #include <dlfcn.h>
@@ -130,6 +131,7 @@ public:
             pipeline_slot(other.pipeline_slot),
             num_aicore(other.num_aicore),
             launch_aicpu_num(other.launch_aicpu_num),
+            peer_cancel_request(other.peer_cancel_request),
             artifact_identity(other.artifact_identity) {}
         PreparedExecution &operator=(PreparedExecution &&) = delete;
 
@@ -142,6 +144,7 @@ public:
         uint32_t pipeline_slot{UINT32_MAX};
         int num_aicore{0};
         int launch_aicpu_num{0};
+        const int32_t *peer_cancel_request{};
         // Artifact identity includes run_id and Worker provenance; NativeRunIdentity does not.
         // An all-zero owner_instance_id denotes unspecified provenance.
         NativeRunArtifactIdentity artifact_identity{};
@@ -168,9 +171,11 @@ public:
 
         bool poisoned() const { return progress == LaunchProgress::Partial; }
     };
+    virtual std::unique_ptr<wse::GroupRun> begin_submission(const NativeRunDescriptor &) = 0;
     /** Submit a Runtime and retain all state needed to query and drain it. */
     virtual int prepare_execution(
         Runtime &runtime, const CallConfig &config, uint32_t pipeline_slot, const NativeRunIdentity &identity,
+        const NativeRunDescriptor &native, std::unique_ptr<wse::GroupRun> admission,
         std::unique_ptr<PreparedExecution> *prepared
     ) = 0;
     /**
@@ -182,6 +187,7 @@ public:
     virtual void abandon_prepared_execution(PreparedExecution &prepared) noexcept = 0;
     /** Return one of the SIMPLER_NATIVE_RUN_POLL_* values without waiting. */
     virtual int poll_execution(const ActiveExecution &active) = 0;
+    virtual int request_peer_cancel(uint32_t pipeline_slot, uint64_t run_epoch) = 0;
     /**
      * Wait for completion, publish DFX, and release per-run resources.
      *

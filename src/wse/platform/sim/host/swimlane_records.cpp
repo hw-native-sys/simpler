@@ -137,7 +137,8 @@ bool write_swimlane_records(
 ) {
     const auto target = output_dir / "chip_swimlane_records.json";
     static std::atomic<uint64_t> next_file{0};
-    const auto temp = target.string() + ".tmp." + std::to_string(getpid()) + "." + std::to_string(next_file++);
+    const auto instance = std::to_string(getpid()) + "." + std::to_string(next_file++);
+    const auto temp = target.string() + ".tmp." + instance;
     auto cleanup = RAIIScopeGuard([&] {
         std::error_code error;
         std::filesystem::remove(temp, error);
@@ -150,11 +151,11 @@ bool write_swimlane_records(
         << "\",\"scheduler_model\":\"calendar\",\"wse_swimlane_version\":2,"
            "\"device_clock_domain\":\"host_monotonic_ns\",\"run_epoch\":"
         << epoch << ",\"core_count\":" << cores << ",\"pes_per_core\":" << WSE_PE_PER_CORE;
-    if (const char *id = std::getenv("SIMPLER_WSE_MEMORY_CAPTURE_ID")) {
-        const std::string_view capture_id{id};
-        if (capture_id.size() == 32 && capture_id.find_first_not_of("0123456789abcdefABCDEF") == capture_id.npos)
-            out << ",\"memory_capture_id\":\"" << capture_id << '\"';
-    }
+    const char *id = std::getenv("SIMPLER_WSE_MEMORY_CAPTURE_ID");
+    const std::string_view capture_id = id ? id : "";
+    const bool native_capture =
+        capture_id.size() == 32 && capture_id.find_first_not_of("0123456789abcdefABCDEF") == capture_id.npos;
+    if (native_capture) out << ",\"memory_capture_id\":\"" << capture_id << '\"';
     out << "},\n\"tasks\":[";
     write_tasks(out, descriptor);
     out << "],\n\"pe_records\":[";
@@ -210,6 +211,13 @@ bool write_swimlane_records(
     out.close();
     if (out.fail()) return false;
     std::error_code error;
+    // Local L2 submissions can share an output prefix. Keep their captured calendars
+    // independently while publishing the most recent one at the usual filename.
+    if (native_capture && !std::filesystem::exists(output_dir / "dispatch_identity.json", error)) {
+        const auto snapshot = "chip_swimlane_records." + std::string(capture_id) + "." + instance + ".json";
+        std::filesystem::create_hard_link(temp, output_dir / snapshot, error);
+        if (error) return false;
+    }
     std::filesystem::rename(temp, target, error);
     return !error;
 }

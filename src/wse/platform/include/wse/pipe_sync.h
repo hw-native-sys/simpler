@@ -10,10 +10,9 @@
  */
 #pragma once
 
-// A homogeneous PE may store matrix and vector results from the same entry.
-static inline void pipe_sync() {
-    set_flag(PIPE_FIX, PIPE_S, EVENT_ID7);
-    wait_flag(PIPE_FIX, PIPE_S, EVENT_ID7);
-    set_flag(PIPE_MTE3, PIPE_S, EVENT_ID7);
-    wait_flag(PIPE_MTE3, PIPE_S, EVENT_ID7);
-}
+#include <atomic>
+
+// Native LINX transfers complete inline on the invoking PE. Order their stores
+// before scalar consumption and publication through the WSE synchronization ports.
+// Cross-PE rendezvous is supplied by Group or BlockGroup at the call site.
+static inline void pipe_sync() { std::atomic_thread_fence(std::memory_order_seq_cst); }

@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <utility>
 #include <vector>
+#include "wse/group_types.h"
 #include "host_build_graph/host/orch_ops.h"
 
 struct WseBlockPlacement {
@@ -30,10 +31,13 @@ struct WseLaunchSpec {
     // Exactly one entry per Block, indexed by block_id.
     std::vector<WseBlockPlacement> placement;
     std::vector<const CoreTaskArgs *> block_args;
+    std::vector<uint32_t> group_ids;
 };
 
 struct WseOrchOps : OrchOps {
+    uint32_t device_id;
     void *launch_state;
+    void (*define_group)(OrchContext *, uint32_t, const std::vector<wse::GroupMember> &);
     TaskOutputTensors (*submit_wse)(OrchContext *, int32_t, const CoreTaskArgs &, const WseLaunchSpec &);
     simpler::hbg::Tensor (*global_tensor)(OrchContext *, uint32_t, uint64_t, const uint32_t *, uint32_t, DataType);
 };

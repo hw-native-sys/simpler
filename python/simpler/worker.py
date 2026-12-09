@@ -3688,31 +3688,26 @@ def _run_chip_main_loop(  # noqa: PLR0913, PLR0915 -- chip-child entry receives 
             capture_index=capture_index,
             external_capture=external_capture,
         )
-        # Same gate as the rankN/dN redirect in _read_config_from_mailbox: a loop
-        # with no Rank identity writes at the case root, and a sidecar naming a
-        # Rank it does not have would be a lie.
-        if chip_rank is None or not (cfg.output_prefix and (_config_diagnostics_any(cfg) or external_capture)):
-            return cfg, _DispatchProvenance()
-        _write_dispatch_identity_sidecar(
-            cfg.output_prefix,
-            frame_identity=frame_identity,
-            chip_rank=chip_rank,
-            capture_index=capture_index,
-            callable_digest=callable_digest,
-            owner_instance_id=owner_instance_id,
-        )
-        diagnostic_capture_index += 1
-        # Built here, from the same tuple the sidecar was written from, so the
-        # artifact and its sidecar cannot disagree about which submission they
-        # describe.
+        # Submission identity belongs to control flow even when no diagnostic
+        # artifacts are requested. Sidecars retain their rank-local output gate.
         provenance = _DispatchProvenance(
             owner_instance_id=owner_instance_id,
-            chip_rank=chip_rank,
+            chip_rank=chip_rank if chip_rank is not None else 0,
             capture_index=capture_index,
             task_slot=frame_identity[5],
             group_index=frame_identity[6],
             group_size=frame_identity[7],
         )
+        if chip_rank is not None and cfg.output_prefix and (_config_diagnostics_any(cfg) or external_capture):
+            _write_dispatch_identity_sidecar(
+                cfg.output_prefix,
+                frame_identity=frame_identity,
+                chip_rank=chip_rank,
+                capture_index=capture_index,
+                callable_digest=callable_digest,
+                owner_instance_id=owner_instance_id,
+            )
+            diagnostic_capture_index += 1
         return cfg, provenance
 
     def finish_task_logging(cfg: CallConfig | None, code: int, msg: str) -> tuple[int, str]:
@@ -6732,6 +6727,7 @@ class Worker:
         # Both identities share this mint point. The HOST nonce and the allocator bound to it
         # are fixed here; the first init() does not replace them.
         self._owner_instance_id: bytes = mint_owner_instance_id()
+        self._device_group_directory: tempfile.TemporaryDirectory | None = None
         self._buffer_identity_allocator = LocalEndpointBufferIdentityAllocator(self._owner_instance_id)
         self._buffers: dict[int, Buffer] = {}
         self._shared_heap_files: tuple[tuple[bytes, int, tuple[int, ...]], ...] = ()
@@ -10293,9 +10289,6 @@ class Worker:
                     self._start_hierarchical()
                 else:
                     self._start_hierarchical(group_directory.name)
-                    # All chip children have mapped their group resources by INIT_READY.
-                    group_directory.cleanup()
-                    group_directory = None
             else:
                 raise ValueError(f"Worker: level {self.level} not supported")
             # Atomic READY commit inside the exception boundary: publish the
@@ -10318,6 +10311,8 @@ class Worker:
                     raise RuntimeError("hierarchical startup: startup deadline exceeded before READY")
                 if self._cancel_token:
                     raise InitCancelled("init cancelled by close() before READY commit")
+                self._device_group_directory = group_directory
+                group_directory = None
                 self._lifecycle = _Lifecycle.READY
                 self._hierarchical_start_cv.notify_all()
         except BaseException as exc:
@@ -17695,6 +17690,7 @@ class Worker:
                 self._fork_tensor_handles,
                 self._reexport_by_source,
                 self._chip_import_registry is not None,
+                getattr(self, "_device_group_directory", None) is not None,
                 self._worker_host_mapped_cleanup_error is not None,
             )
         ):
@@ -18317,6 +18313,10 @@ class Worker:
 
     def _teardown_ready_tree(self) -> None:
         self._teardown_worker_tree(startup_abort=False)
+        directory = getattr(self, "_device_group_directory", None)
+        if directory is not None:
+            directory.cleanup()
+            self._device_group_directory = None
         if self._abandoned_run_handles:
             key = ("domain-keepalive", "abandoned run domains")
             self._cleanup_journal.add_once(*key, self._retire_abandoned_domain_uses)

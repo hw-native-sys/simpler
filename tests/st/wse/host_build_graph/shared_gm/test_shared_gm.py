@@ -384,9 +384,12 @@ def test_startup_failure_releases_domains(tmp_path, monkeypatch, st_platform, fa
 
     with make_worker(st_platform, devices) as fresh:
         fresh.init()
-        assert not list(tmp_path.iterdir())
+        (directory,) = tmp_path.iterdir()
+        assert directory.name.startswith("simpler-device-group-")
+        assert {path.name for path in directory.iterdir()} == {"gm"}
         for rank in (0, 1):
             assert fresh.device_memory(worker_id=rank).get_base_addr(memory="global").nbytes > 0
+    assert not list(tmp_path.iterdir())
 
 
 if __name__ == "__main__":

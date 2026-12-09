@@ -6,7 +6,8 @@ Every PE obtains the kernel region from its Core's GlobalContext. For example,
 `get_kernel_sync_region(args).at(0, sizeof(uint32_t), alignof(uint32_t))` resolves
 the first word. A producer can issue an ordinary release store there and a
 consumer an acquire load. The Host calendar assigns words for predecessors,
-Block completion and Group arrivals in the other region. DMA completion slots
+Block completion in the other region. Reusable runtime-start, Block and explicit
+Group barriers retain per-member epochs separately from address-based sync words. DMA completion slots
 occupy its tail. DMA can also publish a release notification to an application
 word, which a consumer PE can observe directly. Instrumentation
 rejects a captured kernel access crossing into the calendar region.
@@ -23,7 +24,11 @@ python -m pytest tests/st/wse/host_build_graph/sync_memory/test_exchange.py \
 
 The runner prints each case’s output directory. Opening its `merged_swimlane.json` shows memory and
 synchronization from that same execution. With only `--enable-sync-trace`, PE track observations
-show synchronization-word accesses. Protected-data ordering needs data evidence as well.
+show synchronization-word accesses as well as runtime-start, Block and explicit
+Device Group barrier evidence, even with chip swimlane recording off. Dispatch-owned
+`wse_barriers.*.jsonl` files preserve exact run/task/Device/Core/PE bindings. The
+merged trace marks the last arrival, separates startup from in-kernel waits and
+reports incomplete or mismatched evidence. Protected-data ordering needs data evidence as well.
 The workload declares its producer, consumer and protected region in `memory_annotations.json`.
 
 | Artifact | What to inspect |

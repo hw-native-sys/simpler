@@ -13,6 +13,7 @@
 #include <chrono>
 #include <thread>
 #include "swimlane_records.h"
+#include "wse/group.h"
 #include "pe_executor.cpp"  // NOLINT(bugprone-suspicious-include): inspect the live gate under its owning mutex.
 
 namespace {
@@ -21,12 +22,12 @@ namespace {
 WseRun *execution;
 constexpr uint32_t core_count = 7;
 constexpr uint32_t busy_core = 2, peer_core = 6, busy_pe = 3;
-bool fail, sync_start, predecessor, witnessed;
+bool fail, cancel, sync_start, predecessor, witnessed;
 void busy(int64_t *) {
     const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(10);
     while (std::chrono::steady_clock::now() < deadline) {
         {
-            std::lock_guard lock(execution->mutex);
+            std::unique_lock lock(execution->mutex);
             const auto reached = [](uint32_t core, uint32_t pe) {
                 if (predecessor) {
                     // These three PEs cannot leave the dependency check until this kernel returns.
@@ -40,6 +41,13 @@ void busy(int64_t *) {
             };
             if (reached(busy_core, 2) && reached(peer_core, 2) && reached(peer_core, 3)) {
                 witnessed = true;
+                if (cancel) {
+                    execution->changed.notify_all();
+                    execution->changed.wait(lock, [] {
+                        return execution->failed;
+                    });
+                    return;
+                }
                 if (fail) throw std::runtime_error("busy SS failed after the three peer arrivals");
                 return;
             }
@@ -48,7 +56,12 @@ void busy(int64_t *) {
     }
     throw std::runtime_error("other three PEs never reached the Group");
 }
-void member(int64_t *) {}
+void member(int64_t *args) {
+    if (!sync_start) return;
+    auto block = wse::init_block_group(args);
+    block.sync();
+    block.sync();
+}
 
 struct Wire {
     WseGraphDescriptor descriptor{};
@@ -64,7 +77,8 @@ struct Wire {
 
 int main(int argc, char **argv) {
     if (argc != 3) return 1;
-    fail = std::string_view(argv[1]) == "fail";
+    cancel = std::string_view(argv[1]) == "cancel";
+    fail = std::string_view(argv[1]) == "fail" || cancel;
     predecessor = std::string_view(argv[1]) == "predecessor";
     sync_start = std::string_view(argv[1]) == "sync_start" || fail;
     alignas(128) std::byte tasks[2 * SCHEDULER_GRAPH_TASK_STORAGE_STRIDE]{}, sram[core_count][16384]{};
@@ -112,8 +126,18 @@ int main(int argc, char **argv) {
     wse::HostCalendarSyncLayout layout{sync_region, words};
     auto binding = layout.binding();
     char error[256]{};
+    struct BlockCounts {
+        std::atomic<unsigned> arrivals{0}, releases{0};
+    } counts;
+    wse::BarrierTracePort trace{&counts, [](void *context, const wse::BarrierRecord *event, const char *) noexcept {
+                                    if (event->kind != wse::BarrierKind::BLOCK || event->task != 1) return;
+                                    auto &c = *static_cast<BlockCounts *>(context);
+                                    if (event->phase == wse::BarrierEventPhase::ARRIVE) ++c.arrivals;
+                                    if (event->phase == wse::BarrierEventPhase::RELEASE) ++c.releases;
+                                }};
     execution = wse_create_run_with_gm_windows(
-        &d, core_count, 1, regions, core_count, nullptr, 0, &binding, 3, error, sizeof(error)
+        &d, core_count, 1, regions, core_count, nullptr, 0, &binding, 3, error, sizeof(error), nullptr, nullptr, 0,
+        nullptr, &trace
     );
     if (!execution) {
         std::fprintf(stderr, "%s\n", error);
@@ -138,6 +162,14 @@ int main(int argc, char **argv) {
         std::this_thread::yield();
     }
     start(last_pe);
+    if (cancel) {
+        std::unique_lock lock(execution->mutex);
+        execution->changed.wait_for(lock, std::chrono::seconds(10), [] {
+            return witnessed || execution->failed;
+        });
+        lock.unlock();
+        wse_cancel_run(execution);
+    }
     for (auto &pe : pes)
         pe.join();
     unsigned ready = 0, release = 0, begin = 0;
@@ -178,7 +210,8 @@ int main(int argc, char **argv) {
                        ready == (fail       ? 3u :
                                  sync_start ? 4u :
                                               0u) &&
-                       release == (sync_start && !fail ? 1u : 0u) && begin == (fail ? 0u : 2u);
+                       release == (sync_start && !fail ? 1u : 0u) && begin == (fail ? 0u : 2u) &&
+                       counts.arrivals == (sync_start && !fail ? 8u : 0u) && counts.releases == counts.arrivals;
     const bool captured =
         fail || wse::write_swimlane_records(argv[2], d, 1, 3, execution, wse_run_events, wse_sync_records);
     wse_destroy_run(execution);

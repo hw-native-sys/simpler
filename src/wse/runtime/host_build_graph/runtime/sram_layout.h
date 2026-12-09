@@ -21,7 +21,7 @@ struct SyncCondition {
 };
 struct TaskRecord {
     uint64_t ref, entry;
-    SyncCondition completion, arrivals;
+    SyncCondition completion;
     SyncCondition *predecessors;
     TaskRecord *next_control;
     uint32_t blocks, has_predicate, predecessor_count;
@@ -30,6 +30,7 @@ struct TaskRecord {
 struct Work {
     TaskRecord *task;
     uint32_t block, thread_num;
+    uint32_t group_mask, pe_rank[PE_PER_CORE];
     SyncCondition block_join;
     bool started, execute;
     uint32_t tensor_count, scalar_count;

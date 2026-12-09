@@ -167,8 +167,8 @@ typedef struct PipelineContract {
 /**
  * Where one dispatch came from in the submitting Worker's tree.
  *
- * Carried beside a run's resource identity so that a diagnostic artifact can be
- * attributed to the submission that produced it. **An all-zero
+ * Identifies the Worker and parent task for collective admission and diagnostic
+ * attribution, independently of which diagnostics are enabled. **An all-zero
  * `owner_instance_id` means the whole structure is unstated**, which is what a
  * caller reaching the native lane without a Worker mailbox leaves behind: the
  * remaining fields are then not read, and no consumer may treat their zeros as
@@ -259,7 +259,7 @@ typedef struct NativeRunDescriptor {
      * Worker at launch depth one gets on every run.
      */
     uint32_t joinable_boundary;
-    /** Where this dispatch came from, for diagnostic attribution only. */
+    /** Worker/parent identity for collective admission and artifact attribution. */
     NativeRunProvenance provenance;
     /** This execution's immutable CCU controls for AICPU READY admission. Zero without CCU. */
     uint64_t ccu_workspace_addr;

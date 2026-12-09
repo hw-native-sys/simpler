@@ -266,6 +266,18 @@ simpler_ut_add_target(NAME test_wse_hbg_graph_image_flags
         ${CMAKE_SOURCE_DIR}
     SCOPE common LABEL no_hardware)
 
+# Process-shared WSE rendezvous lifetime and failure handling.
+simpler_ut_add_target(NAME test_wse_group_service
+    ARCH wse RUNTIME host_build_graph TIER host
+    SOURCES test_wse_group_service.cpp
+        ${SIMPLER_SRC}/wse/platform/sim/host/group_service.cpp
+    INCLUDES ${SIMPLER_SRC}/wse/platform/sim/host ${SIMPLER_SRC}/common/worker
+    SCOPE wse LABEL no_hardware TIMEOUT 40)
+if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    target_link_options(test_wse_group_service PRIVATE
+        -Wl,--wrap=pthread_cond_timedwait -Wl,--wrap=pthread_mutex_lock)
+endif()
+
 # Everything else here is a case of this runtime with nothing beyond the
 # directory's own contract, built for both arches. Declaring one above takes it
 # out of this sweep, so the exceptions are the declarations themselves.

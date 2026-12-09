@@ -25,8 +25,10 @@ Worker and each new L3 Worker initializes its own storage.
 During local L3 startup the parent creates a private directory and passes its
 path and the physical Device list to each child. After fork, the WSE runtime
 uses its compiled spec to map the participating GM domains at distinct offsets
-in the group's sparse backing file. The parent removes
-the directory after all children have attached. Their mappings remain valid
+in the group's sparse backing file. The parent retains the directory through
+Worker execution for lazily created collective control and failure records,
+then removes it after child teardown. Startup rollback also removes it after
+reaping the children. Their GM mappings remain valid
 until their native contexts are destroyed, including across device
 finalization and reinitialization on the same context. A child that cannot
 attach fails Worker initialization and reports its Device and the reason.
@@ -186,9 +188,12 @@ for each distinct task it executes, and that task's `dependencies`. Each Block's
 Tensor and scalar descriptors reside with the Core that executes it. Task
 records contain references to their predecessors' completion signals.
 
-Calendar completion, Block joins and Group arrivals use words in the chip-shared
+Calendar completion and Block joins use words in the chip-shared
 runtime sync range. Participating PEs independently read or update their
-assigned words. Kernel authors can publish a value in the application sync
+assigned words. Runtime `sync_start`, in-kernel Block barriers and explicit
+Device Groups share a reusable per-member epoch protocol; callers do not allocate
+a sync word per barrier round. The start cohort includes all selected PEs across
+the task's placed Blocks and does not consume a public Group ID. Kernel authors can publish a value in the application sync
 range with a release store, observe it with an acquire load, or use an atomic
 read-modify-write for multiple producers. Use a payload's local or global
 address separately from its synchronization address.
@@ -213,7 +218,7 @@ requires observing individual transfers and stores.
 
 As an example, place one SS on Core 6, its synchronized Group on Cores 2 and
 6, and a final SS on Core 3. Each of the three participating Cores holds its
-own task records. The Group arrival word belongs to chip-shared sync SRAM.
+own task records. The startup barrier tracks the selected PEs on Cores 2 and 6.
 Adding SS tasks on Core 6 grows Core 6's task state. Core 0 remains at its fixed
 control-record size. The same rules apply when the caller assigns work to Core 0.
 

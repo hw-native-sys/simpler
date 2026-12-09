@@ -31,20 +31,16 @@ the outer task list. Set `task.launch_spec.set_require_sync_start(true)`
 and provide at least two Blocks with distinct Core IDs. The Host places all
 members at the same planned tick. Each participating PE reaches the Group
 row on its own calendar, waits for its task's predecessors, then joins the
-Group barrier. Each PE increments its Group’s 32-bit word in chip-wide sync SRAM. Each
-participant reads that word until its value reaches the number of selected PEs. For ordinary SPMD,
-the default `require_sync_start=false` lets each PE start as soon as its
-own row is ready. Native Graph recording rejects synchronized SPMD in this
-version.
+startup barrier. The last selected PE to arrive releases the cohort. For
+ordinary SPMD, the default `require_sync_start=false` lets each PE start as
+soon as its own row is ready. Native Graph recording rejects synchronized SPMD.
 
-At swimlane level 2 each participating PE records when its predecessors are
-satisfied. The PE that satisfies the Group start condition records that
-transition once. The capture also lists the issuing PE, slot offset, actual value and target in
-`calendar_sync`. Level 3 includes checks that observed a value below target.
-If Core 2 and Core 6 use only PEs 2 and 3, all four
-participate directly. Each PE records when it can proceed. The swimlane
-links the four participants through the actual release location. With
-independent start it shows dependencies directly on the issuing PE.
+If Core 2 and Core 6 select only PEs 2 and 3, those four PEs participate. With
+`--enable-sync-trace`, the startup round identifies their arrivals, the last
+arrival and their releases. In-kernel Block and explicit Group rounds appear
+on the same physical PE tracks. The chip swimlane separately shows kernel
+execution at L1 and scheduler readiness at L2. Task predecessor dependencies
+that use sync SRAM retain their address and value in `calendar_sync`.
 See the [PE swimlane](README.md#pe-swimlane) for collection levels.
 
 A placement such as `{6}` runs on PE 0 of Core 6 by default.

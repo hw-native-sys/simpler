@@ -27,6 +27,27 @@ PENDING = ".wse_capture_pending"
 RUN = "wse_capture_run.json"
 
 
+def capture_files(directory, pattern):
+    """Find files owned by one recording without following another capture or task projection."""
+    for path in directory.rglob(pattern):
+        prefix = path.parent
+        while prefix != directory:
+            if (prefix / RUN).is_file() or (prefix / RESOLVED).is_file():
+                break
+            prefix = prefix.parent
+        else:
+            yield path
+
+
+def dispatch_files(directory, name):
+    return capture_files(directory, f"rank*/d*/{name}")
+
+
+def local_chip_records(directory, capture_id):
+    prefix = f"chip_swimlane_records.{capture_id}."
+    return sorted(p for p in directory.glob("chip_swimlane_records.*.json") if p.name.startswith(prefix))
+
+
 def _uint(row, key):
     value = row[key]
     if type(value) is not int or value < 0:
@@ -761,7 +782,7 @@ def _write_view(directory, output_dir, capture):
     with tempfile.TemporaryDirectory(dir=output_dir.parent) as tmp:
         staging = Path(tmp)
         _write_json(staging / RESOLVED, capture)
-        layouts = [p.parent.relative_to(directory) for p in directory.glob("rank*/d*/dispatch_identity.json")]
+        layouts = [p.parent.relative_to(directory) for p in dispatch_files(directory, "dispatch_identity.json")]
         for folder in [Path("."), *layouts]:
             dest = staging / folder
             dest.mkdir(parents=True, exist_ok=True)
@@ -775,6 +796,11 @@ def _write_view(directory, output_dir, capture):
                 source = directory / folder / name
                 if source.is_file():
                     (dest / name).symlink_to(os.path.relpath(source.resolve(), (output_dir / folder).resolve()))
+            for source in (
+                *sorted((directory / folder).glob("wse_barriers.*.jsonl")),
+                *local_chip_records(directory / folder, capture["capture_id"]),
+            ):
+                (dest / source.name).symlink_to(os.path.relpath(source.resolve(), (output_dir / folder).resolve()))
         if output_dir.exists() or output_dir.is_symlink():
             raise ValueError("task projection output directory already exists")
         staging.rename(output_dir)
@@ -828,6 +854,7 @@ def launch_capture(directory, command, *, drrun, client, memory, sync, mode="all
         "SIMPLER_WSE_MEMORY_CAPTURE_ID": capture_id,
         "SIMPLER_WSE_CAPTURE_DIR": str(directory.resolve()),
         "SIMPLER_WSE_CAPTURE_MEMORY": "1" if memory else "0",
+        "SIMPLER_WSE_CAPTURE_SYNC": "1" if sync else "0",
     }
     # A failing workload can close its Worker and write a valid footer. Keep its
     # raw evidence, but do not promote that prefix to a completed run.
@@ -856,7 +883,7 @@ def launch_capture(directory, command, *, drrun, client, memory, sync, mode="all
     if (
         any(os.path.lexists(directory / name) for name in outputs)
         or any(directory.glob(RAW + ".*"))
-        or any(directory.glob("rank*/d*/dispatch_identity.json"))
+        or any(dispatch_files(directory, "dispatch_identity.json"))
     ):
         pending.unlink()
         raise ValueError("choose a fresh output directory for a new capture")

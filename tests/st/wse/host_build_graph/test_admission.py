@@ -187,11 +187,11 @@ def test_started_peer_waits_for_busy_core_completion_or_failure(tmp_path, st_pla
         ["src/wse/runtime/host_build_graph/pe", "src/common/platform/sim/sim_context", "src/wse/platform/sim/host"],
         with_swimlane=True,
     )
-    for mode in ("independent", "sync_start", "fail"):
+    for mode in ("independent", "sync_start", "fail", "cancel"):
         output = tmp_path / mode
         output.mkdir()
         subprocess.run([str(probe), mode, str(output)], check=True, timeout=20)
-        if mode == "fail":
+        if mode in ("fail", "cancel"):
             assert not (output / "chip_swimlane_records.json").exists()
             continue
         trace = convert_swimlane(output)["traceEvents"]
