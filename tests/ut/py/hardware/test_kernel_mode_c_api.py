@@ -53,7 +53,15 @@ _ONBOARD_CASES = [
 
 @pytest.fixture(scope="module")
 def kernel_close_faults(tmp_path_factory):
-    output = tmp_path_factory.mktemp("kernel-close-faults") / "faults.so"
+    if (prepared := os.environ.get("SIMPLER_UT_FIXTURE_DIR")) is not None:
+        library = Path(prepared) / "kernel_close_faults.so"
+        if not library.is_file():
+            raise FileNotFoundError(library)
+        return library
+    return _build_kernel_close_faults(tmp_path_factory.mktemp("kernel-close-faults") / "faults.so")
+
+
+def _build_kernel_close_faults(output):
     subprocess.run(
         [
             "c++",
@@ -170,7 +178,15 @@ assert lib.capture_query_failure_hits() == 1
 
 @pytest.fixture(scope="module")
 def prepare_release_faults(tmp_path_factory):
-    output = tmp_path_factory.mktemp("prepare-release-faults") / "faults.so"
+    if (prepared := os.environ.get("SIMPLER_UT_FIXTURE_DIR")) is not None:
+        library = Path(prepared) / "prepare_release_faults.so"
+        if not library.is_file():
+            raise FileNotFoundError(library)
+        return library
+    return _build_prepare_release_faults(tmp_path_factory.mktemp("prepare-release-faults") / "faults.so")
+
+
+def _build_prepare_release_faults(output):
     subprocess.run(
         [
             "c++",
@@ -600,19 +616,26 @@ def _reset_caller_device(lib, device):
     assert rc == 0, f"caller rtDeviceReset({device}) failed with {rc}"
 
 
-def _prepared_callable_image(arch, runtime, *, signature=(), function="kernel_prepare_orchestration") -> bytes:
-    """A real orchestration callable image — both registration paths validate
-    and hash the whole image, and the AICPU prewarm loads its SO."""
+def _compile_prepare_orchestration(arch, runtime):
     import tempfile  # noqa: PLC0415
-
-    from simpler.task_interface import ChipCallable  # noqa: PLC0415
 
     from simpler_setup.kernel_compiler import KernelCompiler  # noqa: PLC0415
 
     with tempfile.TemporaryDirectory(prefix="kernel-prepare-") as build_dir:
-        binary = KernelCompiler(arch).compile_orchestration(
+        return KernelCompiler(arch).compile_orchestration(
             runtime, str(Path(__file__).resolve().parents[1] / "kernel_prepare_orchestration.cpp"), build_dir=build_dir
         )
+
+
+def _prepared_callable_image(arch, runtime, *, signature=(), function="kernel_prepare_orchestration") -> bytes:
+    """A real orchestration callable image — both registration paths validate
+    and hash the whole image, and the AICPU prewarm loads its SO."""
+    from simpler.task_interface import ChipCallable  # noqa: PLC0415
+
+    if (prepared := os.environ.get("SIMPLER_UT_FIXTURE_DIR")) is not None:
+        binary = (Path(prepared) / arch / runtime / "prepare.so").read_bytes()
+    else:
+        binary = _compile_prepare_orchestration(arch, runtime)
     chip = ChipCallable.build(signature=list(signature), func_name=function, binary=binary, children=[])
     return ctypes.string_at(int(chip.buffer_ptr()), int(chip.buffer_size()))
 

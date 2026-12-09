@@ -759,7 +759,16 @@ def _resident_failure_context(logs, stdout, stderr, records):
 @pytest.mark.runtime("host_build_graph")
 @pytest.mark.parametrize("shape", _RESIDENT_SHAPES, ids=["aiv", "aic", "mix-aic", "mix-aiv"])
 def test_resident_timeout_reaches_the_first_caller_observer(st_device_ids, tmp_path, shape):
-    fixture = _compile_resident_fixture(tmp_path)
+    if (prepared := os.environ.get("SIMPLER_UT_FIXTURE_DIR")) is not None:
+        binaries = Path(prepared) / "resident"
+        fixture = json.loads((binaries / "resident-fixture.json").read_text())
+        assert (
+            hashlib.sha256((binaries / "callable.bin").read_bytes()).hexdigest()
+            == fixture["artifact_sha256"]["callable.bin"]
+        )
+    else:
+        binaries = tmp_path
+        fixture = _compile_resident_fixture(tmp_path)
     for failure in (False, True):
         output = tmp_path / ("bounded-timeout" if failure else "success")
         output.mkdir()
@@ -773,7 +782,7 @@ def test_resident_timeout_reaches_the_first_caller_observer(st_device_ids, tmp_p
                 "resident-timeout",
                 str(st_device_ids[0]),
                 str(int(failure)),
-                str(tmp_path),
+                str(binaries),
                 str(shape[0]),
                 str(shape[1]),
             ],
@@ -1099,6 +1108,18 @@ def test_completed_public_handle_observes_later_caller_error(runtime, request, t
 
 
 def _callable(arch, runtime, error_origin, failure, output):
+    if (prepared := os.environ.get("SIMPLER_UT_FIXTURE_DIR")) is not None:
+        from simpler.task_interface import ChipCallable  # noqa: PLC0415
+
+        directory = Path(prepared) / arch / runtime / f"{error_origin}-{int(failure)}"
+        raw = (directory / "callable.bin").read_bytes()
+        hashes = json.loads((directory / "hashes.json").read_text())
+        assert hashes["callable_image_sha256"] == hashlib.sha256(raw).hexdigest()
+        return ChipCallable.from_bytes(raw), hashes
+    return _build_stream_callable(arch, runtime, error_origin, failure, output)
+
+
+def _build_stream_callable(arch, runtime, error_origin, failure, output):
     from simpler.task_interface import ArgDirection, ChipCallable, CoreCallable  # noqa: PLC0415
 
     from simpler_setup.elf_parser import extract_text_section  # noqa: PLC0415

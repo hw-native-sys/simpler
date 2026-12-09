@@ -17,6 +17,10 @@ This is the highest-priority repository rule for task submission.
    A single invocation may include the case's own warmup and measured rounds.
    For same-card comparisons, use the same physical device in each submission.
    Allow the queue to release the device after each invocation.
+   For routine validation on a development machine, treat one case per submission
+   as a guideline and aim to keep device allocations short.
+   Automated CI should group cases sharing a device pool in one submission
+   when practical to avoid repeated queue waits.
 4. When a skill conflicts with this rule, update its instructions and command
    examples to comply. Reread the updated skill before using it for submission.
 

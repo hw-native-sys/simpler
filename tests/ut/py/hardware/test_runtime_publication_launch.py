@@ -9,95 +9,33 @@
 """Exercise onboard execution state against the built host runtime, with RTS stubs.
 
 The hardware marker selects CI jobs that build the onboard libraries and have
-CANN headers. The probe stubs device operations; SDK library loading may query the driver, so
-execution stays inside the hardware job's device allocation.
+CANN headers. A5 CI runs these probes on the host with the SDK driver stub.
+A2/A3 CI runs them inside the device allocation.
 """
 
 from __future__ import annotations
 
-import json
-import os
-import shlex
 import subprocess
 import sys
 from pathlib import Path
 
 import pytest
 
+from tests.ut.py.hardware.runtime_publication_probes import EXECUTION_CASES, RUNTIMES, probe_for_test
+
 _ROOT = Path(__file__).resolve().parents[4]
 _CASES = [
     pytest.param(arch, runtime, id=f"{arch}-{runtime}", marks=pytest.mark.platforms([arch]))
     for arch in ("a2a3", "a5")
-    for runtime in ("tensormap_and_ringbuffer", "host_build_graph")
+    for runtime in RUNTIMES
 ]
 
 
-@pytest.mark.parametrize(
-    "probe",
-    [
-        "runtime_publication_launch",
-        "run_execution_streams",
-        "run_caller_launch",
-        "run_observer",
-        "bootstrap_error",
-        "runtime_timeout_configuration",
-    ],
-)
+@pytest.mark.parametrize("probe", EXECUTION_CASES)
 @pytest.mark.requires_hardware
 @pytest.mark.parametrize(("arch", "runtime"), _CASES)
 def test_onboard_execution_contract(arch: str, runtime: str, probe: str, tmp_path: Path):
-    cache = _ROOT / "build/cache" / arch / "onboard" / runtime / "host"
-    library = _ROOT / "build/lib" / arch / "onboard" / runtime / "libhost_runtime.so"
-    database = cache / "compile_commands.json"
-    assert library.is_file(), f"Build the {arch} onboard runtimes before this test: {library}"
-    assert database.is_file(), f"RuntimeBuilder's host compile database is required: {database}"
-    entries = json.loads(database.read_text())
-    entry = next(
-        item for item in entries if Path(item["file"]) == _ROOT / f"src/{arch}/platform/onboard/host/device_runner.cpp"
-    )
-    args = entry.get("arguments") or shlex.split(entry["command"])
-    # The same compiler, generated profiling headers and definitions must see
-    # the same C++ object layouts as the library under test.
-    command = []
-    arguments = iter(args)
-    for arg in arguments:
-        if arg == "-o":
-            next(arguments)
-        elif arg != "-c" and arg != entry["file"]:
-            command.append(arg)
-    cann = Path(os.environ["ASCEND_HOME_PATH"])
-    binary = tmp_path / probe
-    if probe in ("run_caller_launch", "run_observer") and arch == "a5":
-        # Compile the real backend so this executable's strong scheduler-export
-        # observer replaces its private weak leaf. The drain decision stays real.
-        command.append(entry["file"])
-    if probe in ("run_caller_launch", "run_observer"):
-        command += [
-            str(_ROOT / "src/common/log/host_log.cpp"),
-            str(_ROOT / "src/common/log/unified_log_host.cpp"),
-        ]
-    command += [
-        "-UNDEBUG",
-        str(_ROOT / f"tests/ut/py/support/{'run_caller_launch' if probe == 'run_observer' else probe}_probe.cpp"),
-        # The probe reaches its test fixture by path from the unit-test root, the
-        # same way the C++ targets do, so a fixture that moves stays reachable
-        # from both without this line changing.
-        f"-I{_ROOT / 'tests/ut/cpp'}",
-        str(library),
-        f"-Wl,-rpath,{library.parent}",
-        f"-L{cann / 'lib64'}",
-        f"-L{cann / 'runtime/lib64'}",
-        f"-Wl,-rpath,{cann / 'lib64'}",
-        f"-Wl,-rpath,{cann / 'runtime/lib64'}",
-        "-lruntime",
-        "-lascendcl",
-        "-pthread",
-        "-ldl",
-        "-o",
-        str(binary),
-    ]
-    build = subprocess.run(command, cwd=entry["directory"], capture_output=True, text=True, timeout=120, check=False)
-    assert build.returncode == 0, build.stdout + build.stderr
+    binary = probe_for_test(arch, runtime, probe, tmp_path)
     if probe == "run_observer":
         modes = (0, 1, 2, 3) if (arch, runtime) == ("a5", "host_build_graph") else (0,)
         for mode in modes:
@@ -195,34 +133,7 @@ def _check_close_failure_cases(binary: Path):
 @pytest.mark.parametrize(("arch", "runtime"), _CASES)
 def test_onboard_pmu_metadata_invalidation(arch: str, runtime: str, tmp_path: Path):
     """CPU-only check through the SDK-loaded runtime's collector admission."""
-    cache = _ROOT / "build/cache" / arch / "onboard" / runtime / "host"
-    library = _ROOT / "build/lib" / arch / "onboard" / runtime / "libhost_runtime.so"
-    assert library.is_file(), f"Build the {arch} onboard host runtime before this test: {library}"
-    entries = json.loads((cache / "compile_commands.json").read_text())
-    entry = next(
-        item for item in entries if Path(item["file"]) == _ROOT / f"src/{arch}/platform/onboard/host/device_runner.cpp"
-    )
-    arguments = entry.get("arguments") or shlex.split(entry["command"])
-    probe = tmp_path / "pmu_metadata.so"
-    command = []
-    arguments = iter(arguments)
-    for argument in arguments:
-        if argument == "-o":
-            next(arguments)
-        elif argument != "-c" and argument != entry["file"]:
-            command.append(argument)
-    command += [
-        "-shared",
-        str(_ROOT / "tests/ut/py/support/pmu_metadata_probe.cpp"),
-        str(library),
-        "-Wl,-z,defs",
-        f"-Wl,-rpath,{library.parent}",
-        "-ldl",
-        "-o",
-        str(probe),
-    ]
-    build = subprocess.run(command, capture_output=True, text=True, timeout=120, check=False)
-    assert build.returncode == 0, build.stdout + build.stderr
+    probe = probe_for_test(arch, runtime, "pmu_metadata", tmp_path)
     code = r"""
 import ctypes
 import os

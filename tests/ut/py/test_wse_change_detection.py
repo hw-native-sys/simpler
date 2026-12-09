@@ -53,7 +53,7 @@ def _detect(tmp_path, files=None, *, base_sha=None):
         ("src/wse/platform/sim/host/device_runner.cpp", (False, False, True), (True, True)),
         ("tests/st/wse/host_build_graph/test_equivalence.py", (False, False, True), (True, False)),
         ("src/a5/platform/sim/host/device_runner.cpp", (False, True, False), (True, True)),
-        ("tests/st/a5/host_build_graph/vector_example/test_vector_example.py", (False, True, False), (True, False)),
+        ("tests/st/a5/host_build_graph/vector_example/test_vector_example.py", (False, True, False), (True, True)),
         ("tests/support/a5/host_build_graph/spmd/kernels/record_slot_0.cpp", (False, True, False), (True, True)),
         ("src/a2a3/platform/sim/host/device_runner.cpp", (True, False, False), (True, True)),
         *[
@@ -145,6 +145,10 @@ def _selected_jobs(flags):
         (_WSE_TOOL, "wse", "", ""),
         (f"{_WSE_TOOL}\n{_SHARED_CONVERTER}", "a2a3,a5,wse", "a2a3,a5", "a2a3,a5"),
         ("tests/st/a5/host_build_graph/test_scene.py", "", "", ""),
+        ("examples/a5/tensormap_and_ringbuffer/host_ddr_gather/run_write.py", "a5", "a5", ""),
+        ("tests/st/common/kernel_eager_state/test_stateful_calls.py", "a5", "a5", ""),
+        ("tests/st/a5/host_build_graph/vector_example/README.md", "", "", ""),
+        ("tests/st/automatic_reported_fatal.cpp\n" + _WSE_PY_UT, "a5,wse", "a5", ""),
         ("tests/st/a5/test_scene.py\n" + _WSE_PY_UT, "wse", "", ""),
         ("tests/st/wse/test_scene.py\ntests/ut/py/a2a3/test_runtime.py", "a2a3", "", ""),
         ("tests/ut/py/wse/kernel_fixture.cpp\ntests/ut/cpp/a5/runtime/test_calendar.cpp", "a5,wse", "", ""),
@@ -222,8 +226,15 @@ def test_selected_suites_run_after_sibling_failure_when_setup_succeeded(arch):
         "sdk_cpp": sdk | {f"hashFiles('tests/ut/cpp/{arch}/toolkit/**/test_*.cpp') != ''"},
         "hardware_cpp": hardware | {f"hashFiles('tests/ut/cpp/{arch}/hardware/**/test_*.cpp') != ''"},
         "hardware": hardware,
-        "smoke": hardware | {"inputs.include_cann_examples"},
     }
+    if arch == "a5":
+        conditions["smoke_build"] = ready | {"inputs.include_cann_examples"}
+        conditions["smoke"] = {"!cancelled()", "steps.smoke_build.outcome == 'success'"}
+        conditions["prepare"] = hardware
+        conditions["host_probes"] = hardware
+        conditions["hardware"] = {"!cancelled()", "steps.prepare.outcome == 'success'"}
+    else:
+        conditions["smoke"] = hardware | {"inputs.include_cann_examples"}
     for step_id, required in conditions.items():
         step = steps[step_id]
         expression = step["if"].removeprefix("${{").removesuffix("}}")
@@ -238,8 +249,42 @@ def test_selected_suites_run_after_sibling_failure_when_setup_succeeded(arch):
     device_tests = (_ROOT / "tools/run_hardware_ut.sh").read_text()
     assert "requires_hardware" in device_tests
     assert '--platform "$arch"' in device_tests
-    assert "task-submit" in steps["smoke"]["run"]
-    assert "tools/build_cann_examples.sh" in steps["smoke"]["run"]
+    if arch == "a5":
+        assert "runtime_publication_probes" not in steps["prepare"]["run"]
+        assert "--host-probes" not in steps["prepare"]["run"]
+        assert "--host-probes" in steps["host_probes"]["run"]
+        assert "task-submit" not in steps["host_probes"]["run"]
+        assert "task-submit" not in steps["prepare"]["run"]
+        assert "--device-num 4" in steps["hardware"]["run"]
+        assert "--build-for-smoke" in steps["smoke_build"]["run"]
+        assert "task-submit" not in steps["smoke_build"]["run"]
+        assert "--device-num 4" in steps["smoke"]["run"]
+        assert "--run-only" in steps["smoke"]["run"]
+    else:
+        assert "task-submit" in steps["smoke"]["run"]
+        assert "tools/build_cann_examples.sh" in steps["smoke"]["run"]
+
+
+def test_a5_prepared_hardware_task_uses_four_allocated_cards_without_rebuilding(tmp_path):
+    calls = tmp_path / "calls"
+    python = tmp_path / "python"
+    python.write_text('#!/bin/sh\n[ -z "${PTO_UT_BUILD:-}" ] || exit 1\necho "$*" >> "$CALLS"\n')
+    python.chmod(0o755)
+    env = {
+        **os.environ,
+        "PATH": str(tmp_path) + os.pathsep + os.environ["PATH"],
+        "TASK_DEVICE": "4,5,6,7",
+        "SIMPLER_UT_FIXTURE_DIR": str(tmp_path),
+        "PTO_UT_BUILD": "1",
+        "CALLS": str(calls),
+    }
+    subprocess.run(["bash", "tools/run_hardware_ut.sh", "a5", "false"], cwd=_ROOT, env=env, check=True)
+    scheduled, singles = calls.read_text().splitlines()
+    directories = {str(path.relative_to(_ROOT)) for path in (_ROOT / "tests/ut/py").rglob("hardware") if path.is_dir()}
+    for call in (scheduled, singles):
+        assert {arg for arg in call.split() if arg.startswith("tests/ut/")} == directories
+    assert "--device 4,5,6,7" in scheduled and "requires_hardware and device_count" in scheduled
+    assert "--device 4,5,6,7 -n 4" in singles and "requires_hardware and not device_count" in singles
 
 
 def test_rename_from_hardware_to_cpu_preserves_both_architectures(tmp_path):

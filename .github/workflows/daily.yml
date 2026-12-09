@@ -25,6 +25,14 @@ jobs:
       runs_on: '["macos-latest"]'
       setup_variant: github
 
+  ut-a5:
+    uses: ./.github/workflows/_ut-npu-a5.yml
+    with:
+      runs_on: '["self-hosted","a5"]'
+      run_sdk: false
+      run_hardware: false
+      include_cann_examples: true
+
   st-sim-a2a3:
     strategy:
       fail-fast: false

@@ -248,7 +248,13 @@ jobs:
           fi
 
           UT_REMAINING=$(echo "$FILES" | grep -vE "$ST_ONLY" | grep -vE "$NON_CODE" || true)
-          if [ -n "$UT_REMAINING" ]; then
+          # Scene sources also consumed by tests.ut.py.hardware.a5_ut_fixtures.
+          A5_FIXTURES='^examples/a5/tensormap_and_ringbuffer/(host_ddr_gather|host_ddr_map|vector_example)/'
+          A5_FIXTURES+='|^tests/st/(common/kernel_eager_state|a5/host_build_graph/vector_example)/'
+          A5_FIXTURES+='|^tests/st/a5/tensormap_and_ringbuffer/(predicated_dispatch/kernels/aic/kernel_write_gate|mx_fp_gemm/kernels/aic/kernel_fp_gemm)\.cpp$'
+          A5_FIXTURES+='|^tests/st/(automatic_reported_fatal|runtime_fatal_codes/kernels/aiv/kernel_async_completion_invalid)\.cpp$'
+          a5_fixture_changes=$(printf '%s\n' "$CODE" | grep -E "$A5_FIXTURES" || true)
+          if [ -n "$UT_REMAINING" ] || [ -n "$a5_fixture_changes" ]; then
             echo "ut_affected=true" >> "$GITHUB_OUTPUT"
           else
             echo "ut_affected=false" >> "$GITHUB_OUTPUT"
@@ -265,6 +271,9 @@ jobs:
               wse)  other_arch_paths="$A2A3_ONLY|$A5_ONLY" ;;
             esac
             arch_ut=$(printf '%s\n' "$UT_REMAINING" | grep -vE "$other_arch_paths" || true)
+            if [ "$arch" = a5 ] && [ -n "$a5_fixture_changes" ]; then
+              arch_ut=$(printf '%s\n' "$arch_ut" "$a5_fixture_changes")
+            fi
             if [ -n "$arch_ut" ]; then
               ut_arches+=("$arch")
             fi
@@ -275,6 +284,7 @@ jobs:
             # used by either suite, even within one architecture's UT tree.
             printf '%s\n' "$arch_ut" | awk -v arch="$arch" '
               !NF { next }
+              /^(tests\/st|examples)\// { hardware = 1; next }
               /^tests\/ut\/(py|cpp)\/(.*\/)?toolkit\// { sdk = 1; next }
               /^tests\/ut\/(py|cpp)\/(.*\/)?hardware\// { hardware = 1; next }
               /^tests\/ut\/(py|cpp)\/(.*\/)?nohardware\// { next }

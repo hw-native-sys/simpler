@@ -10,7 +10,7 @@ Design principles:
 2. **Runner matches hardware tier** — no-hardware PR jobs run on `[self-hosted, cpu]`, with Ubuntu/macOS coverage in Daily; platform-specific tests run on self-hosted runners with the matching label (`a2a3`, `a5`).
 3. **Select architecture and execution requirements independently** — CPU and SDK UT use `--ut-arches`. Device UT use `requires_hardware` with the matching `--platform`. CTest targets carry both architecture and execution labels.
 4. **sim = no hardware** — `a2a3sim`/`a5sim`/`wsesim` PR jobs run on the self-hosted CPU pool alongside unit tests.
-5. **Skip irrelevant platforms, and irrelevant suites** — `detect-changes` gates `st-sim-*` and `st-onboard-*` by platform, so a PR confined to one of A2/A3, A5 or WSE skips the other platforms' scene-test runs. The packaged offline tools under `simpler_setup/tools/wse/` belong to WSE. The shared swimlane converter still selects all platforms. The CPU `ut` job covers shared contracts on every platform. WSE-only changes skip both hardware UT jobs. Changes confined to `tests/st/` or `examples/` skip UT. Changes confined to `tests/ut/` or `tools/` skip scene tests. Changes to shared infrastructure such as the root `conftest.py`, `pyproject.toml`, `simpler_setup/` or `tests/lint/` select both suites.
+5. **Skip irrelevant platforms, and irrelevant suites** — `detect-changes` gates `st-sim-*` and `st-onboard-*` by platform, so a PR confined to one of A2/A3, A5 or WSE skips the other platforms' scene-test runs. The packaged offline tools under `simpler_setup/tools/wse/` belong to WSE. The shared swimlane converter still selects all platforms. The CPU `ut` job covers shared contracts on every platform. WSE-only changes skip both hardware UT jobs. Changes confined to `tests/st/` or `examples/` skip UT unless A5 hardware UT builds fixtures from those paths. Changes confined to `tests/ut/` or `tools/` skip scene tests. Changes to shared infrastructure such as the root `conftest.py`, `pyproject.toml`, `simpler_setup/` or `tests/lint/` select both suites.
 6. **Non-code PRs automatically run pre-commit and docs, and nothing else** — `detect-changes` sets `non_code_only` when *no* changed file falls outside the `NON_CODE` set. Skipping the UT jobs is riskless there because nothing in that set can change what the code does, and each member already has its own gate: markdownlint inside `pre-commit` reads the markdown, `docs.yml` (unconditional on every PR) builds the site with `--strict`, and `pre-commit` itself is ungated so a `.pre-commit-config.yaml` change is fully exercised by it.
 
 The A5 UT runner starts when `ut_sdk_a5` or `ut_hardware_a5` is true.
@@ -20,6 +20,13 @@ DFX smokes on A5 simulation. Daily also runs the DFX smokes on A5 hardware.
 A5 simulation, CPU tests and profiling remain automatic under their existing
 change gates. Daily retains its A5 jobs. A2/A3 multi-machine Network1 validation
 runs in Daily and on demand with `/run a3-network1`.
+
+A5 hardware UT builds its test kernels, fixtures and native probes on the host.
+The host runs the execution-contract and PMU metadata probes with the CANN SDK driver stub.
+Probe failures fail the job. Hardware UT still runs when its fixtures built successfully.
+One four-card allocation runs the remaining resource-scheduled cases and then the single-card
+cases with four pytest workers. Daily calls the same `ut-a5` job with only `include_cann_examples` enabled.
+It builds the examples on the host and runs their smoke scripts on four cards.
 
 A5 UT allows 60 minutes overall, including setup and device-queue waits. Each
 task client waits up to 60 minutes for queueing and execution together; actual
@@ -146,7 +153,7 @@ Maintainer/admin PR comment /run a3-network1
 | `ut-a2a3` | a2a3 self-hosted | SDK-only pytest and CTest run on the host. Device UT and CANN example smokes use the device queue. |
 | `st-onboard-a2a3` | a2a3 self-hosted | `pytest examples tests/st -m "not sdma and not sdma_fault" --platform a2a3 --exclude-level 4 --device ...`, then separate SDMA-demo and `sdma_fault` device tasks; the RDMA demo is excluded. Daily adds the onboard DFX smokes. |
 | `st-framework-a2a3` | a2a3 self-hosted | `pytest examples tests/st --platform a2a3 --test-environment torch_npu --manual exclude --require-pto-isa --device ... --max-parallel 4 -p no:xdist` in one exclusive four-device task, then verify plan/JUnit |
-| `ut-a5` | a5 self-hosted | SDK-only pytest and CTest run on the host. Device UT and CANN example smokes use the device queue. |
+| `ut-a5` | a5 self-hosted | SDK-only pytest and CTest run on the host. Device UT runs on four allocated cards. |
 | `st-onboard-a5` | a5 self-hosted | SDMA+URMA+RDMA build and `pytest examples tests/st --platform a5 --exclude-level 4 --device ...`, including SDMA and the active URMA regressions but excluding the RDMA demo. Daily adds the onboard DFX smokes. |
 | `st-framework-a5` | a5 self-hosted | `pytest examples tests/st --platform a5 --test-environment torch_npu --manual exclude --require-pto-isa --device ... --max-parallel 4 -p no:xdist` in one exclusive four-device task, then verify plan/JUnit |
 | `st-network1-onboard-a2a3` (Daily or `/run a3-network1`) | a pair of `a2a3pod` machines | `pytest examples tests/st --level 4 --platform a2a3 --device ... --max-parallel 1`, one L3 daemon on the peer |
@@ -240,9 +247,9 @@ jobs of the same platform therefore read alike — `Compile scene-test kernels
 
 The scene-test jobs report their suite in a named step such as
 `Run pytest scene tests (<platform>)`. The A2/A3 and A5 UT jobs report SDK
-pytest, SDK CTest, device UT and CANN example smoke in separate steps. Once
-setup succeeds, a failed SDK test leaves the selected device UT and smoke
-enabled. Each failed step still contributes to the job result.
+pytest, SDK CTest and device UT in separate steps. A2/A3 also runs CANN example
+smokes in its UT job. After setup succeeds, a failed SDK test leaves the selected
+device suites enabled. Each failed step contributes to the job result.
 
 Two orderings are load-bearing rather than cosmetic: `Validate manual mode`
 runs before anything is installed, so a typo costs seconds instead of a
@@ -929,9 +936,8 @@ runner pools, branched at run time on the host arch (`uname -m`):
   `--device ${DEVICE_RANGE}`.
 
 a5 runners always use `task-submit` and run the full non-network1 scene-test corpus,
-including SDMA tests, on both x86_64 and ARM64. Steps that only build (cmake,
-`RuntimeBuilder`, the
-`cann-examples` smokes) take no lock on either arch. The same device-lock rule
+including SDMA tests, on both x86_64 and ARM64. The A5 Daily CANN job
+reserves devices only after its host and device binaries are built. The same device-lock rule
 applies to local onboard work — see
 [.claude/rules/running-onboard.md](../.claude/rules/running-onboard.md).
 

@@ -20,7 +20,7 @@ from simpler.worker import Worker
 from simpler_setup.scene_test import compile_chip_callable_spec
 
 
-def run(device=0, runtime="tensormap_and_ringbuffer"):
+def build_callable(runtime):
     root = Path(__file__).resolve().parent / "kernels"
     spec = {
         "orchestration": {
@@ -35,7 +35,11 @@ def run(device=0, runtime="tensormap_and_ringbuffer"):
     }
     for kernel in spec["incores"]:
         kernel["extra_include_dirs"] = ["$ASCEND_HOME_PATH/asc"]
-    compiled = compile_chip_callable_spec(spec, "a5", runtime, ("host_ddr_write", "a5", runtime))
+    return compile_chip_callable_spec(spec, "a5", runtime, ("host_ddr_write", "a5", runtime))
+
+
+def run(device=0, runtime="tensormap_and_ringbuffer"):
+    compiled = build_callable(runtime)
     worker = Worker(level=2, platform="a5", runtime=runtime, device_id=device)
     try:
         worker.init()
