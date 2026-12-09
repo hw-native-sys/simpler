@@ -57,7 +57,7 @@ private:
 
 // The programmed length excludes the DMA headroom for the last record.
 struct L0RingSize {
-    static constexpr uint32_t kDefaultMiB = 32;
+    static constexpr uint32_t kDefaultMiB = 4;
     uint32_t mib{kDefaultMiB};
     bool valid() const;
     constexpr uint32_t length() const { return mib << 20; }
