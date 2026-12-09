@@ -16,6 +16,7 @@ from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Any
 
+from ._runtime_dispatch import HBG_RUNTIMES
 from .hbg.resource_view import host_orch_events
 from .strace_timing import _PIPELINE_IDENTITY_FIELDS
 from .trace_clock import shift_timestamp_details
@@ -195,7 +196,7 @@ def split_trace_views(source):
     metadata = source.get("metadata", {})
     if metadata.get("recorded_window") or metadata.get("layout") in {"host_trace", "device_chip_swimlane"}:
         raise ValueError("unsupported layout for single-chip Host/device splitting")
-    if metadata.get("runtime") != "host_build_graph" or metadata.get("scheduler_model") == "calendar":
+    if metadata.get("runtime") not in HBG_RUNTIMES or metadata.get("scheduler_model") == "calendar":
         raise ValueError("trace view split requires a single-chip A3 HBG AICPU trace")
     unknown = {e.get("pid") for e in source["traceEvents"]} - {1, 2, 3, 4, 6, 7}
     if unknown:

@@ -25,10 +25,10 @@ from simpler_setup.tools.strace_timing import group_invocations, invocation_span
 
 if __package__:
     from .fixture import RANKS, Fixture
-    from .native import CASE_DIR, KERNEL_CONFIG, PROGRAM, RUNTIME, compile_program
+    from .native import AICPU_RUNTIME, CASE_DIR, KERNEL_CONFIG, PROGRAM, RUNTIME, compile_program
 else:
     from fixture import RANKS, Fixture
-    from native import CASE_DIR, KERNEL_CONFIG, PROGRAM, RUNTIME, compile_program
+    from native import AICPU_RUNTIME, CASE_DIR, KERNEL_CONFIG, PROGRAM, RUNTIME, compile_program
 
 REPO = CASE_DIR.parents[4]
 DEVICE_WALL = "chip.run.runner_run.device_wall"
@@ -42,17 +42,18 @@ def write_json(path, value):
     staged.replace(path)
 
 
-def identity(case):
+def identity(case, runtime=RUNTIME):
     from _task_interface import __build_commit__  # noqa: PLC0415
 
     head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=REPO, text=True).strip()
     if __build_commit__ != head:
         raise ValueError("Build Simpler from this checkout before running the model case")
-    return {"case": case, "simpler": head, "runtime": RUNTIME}
+    return {"case": case, "simpler": head, "runtime": runtime}
 
 
-def ready_path():
-    return Path(os.environ.get("DSV41_READY_DIR", REPO / "build/dsv41-hbg")) / "st-ready.json"
+def ready_path(runtime=RUNTIME):
+    directory = "dsv41-hbg" if runtime == RUNTIME else "dsv41-hbg-aicpu"
+    return Path(os.environ.get("DSV41_READY_DIR", REPO / "build" / directory)) / "st-ready.json"
 
 
 @contextmanager
@@ -91,9 +92,10 @@ def timing_report(path, devices, rounds):
         attributes = dict(field.split("=", 1) for field in device.attrs.split())
         device_id = int(attributes["dev_id"])
         aicore = spans.get(AICORE_WALL)
-        if device_id not in samples or aicore is None:
+        if device_id not in samples:
             raise ValueError(f"Invalid timing spans for worker {invocation.pid}, invocation {invocation.inv}")
-        samples[device_id].append((invocation.inv, (root.dur / 1e3, device.dur / 1e3, aicore.dur / 1e3)))
+        aicore_us = aicore.dur / 1e3 if aicore is not None else None
+        samples[device_id].append((invocation.inv, (root.dur / 1e3, device.dur / 1e3, aicore_us)))
     for device_id, values in samples.items():
         if len(values) != rounds or len({index for index, _ in values}) != rounds:
             raise ValueError(f"Expected {rounds} complete timed dispatches on device {device_id}")
@@ -101,6 +103,12 @@ def timing_report(path, devices, rounds):
     report = {}
     for index, metric in enumerate(("host_wall_us", "device_wall_us", "aicore_wall_us")):
         per_rank = [[values[index] for _, values in sorted(samples[device_id])] for device_id in devices]
+        if metric == "aicore_wall_us":
+            present = sum(sample is not None for rank in per_rank for sample in rank)
+            if present == 0:
+                continue
+            if present != len(devices) * rounds:
+                raise ValueError("AICore timing spans are present for only some dispatches")
         slowest = [max(values) for values in zip(*per_rank, strict=True)]
         report[metric] = {
             "per_rank": per_rank,
@@ -269,6 +277,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=("prepare", "verify", "report"))
     parser.add_argument("--report-dir", type=Path)
+    parser.add_argument("--runtime", default=RUNTIME, choices=(RUNTIME, AICPU_RUNTIME))
     parsed = parser.parse_args()
     if parsed.mode == "report":
         if parsed.report_dir is None:
@@ -291,13 +300,13 @@ def main():
         write_json(trace_dir / "trace.json", report)
         return
 
-    provenance = identity(case)
-    ready = ready_path()
+    provenance = identity(case, parsed.runtime)
+    ready = ready_path(parsed.runtime)
     ready.unlink(missing_ok=True)
-    RuntimeBuilder(platform="a5").get_binaries(RUNTIME)
+    RuntimeBuilder(platform="a5").get_binaries(parsed.runtime)
     verify = parsed.mode == "verify"
     with compile_worker_budget(32):
-        compile_program(cache_only=verify)
+        compile_program(cache_only=verify, runtime=parsed.runtime)
         print(f"{PROGRAM}: {'verified' if verify else 'prepared'} A5 HBG callable", flush=True)
     if verify:
         ready.parent.mkdir(parents=True, exist_ok=True)

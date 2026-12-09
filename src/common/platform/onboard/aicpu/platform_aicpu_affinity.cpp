@@ -39,9 +39,8 @@ simpler::AffinityTlsKey &affinity_tls_key() {
     return value;
 }
 simpler::AffinityBindingCohort binding_cohort;
-}  // namespace
-extern "C" __attribute__((visibility("default"))) int platform_aicpu_affinity_bind_thread(int32_t *cell) {
-    const int error = affinity_tls_key().bind(cell);
+int bind_affinity_thread(int32_t *cell, int32_t cpu) {
+    const int error = affinity_tls_key().bind(cell, cpu);
     if (error == ENOSPC)
         LOG_ERROR(
             "AICPU affinity record pool exhausted: all %d records are checked out", simpler::kAffinityRecordPoolSize
@@ -49,6 +48,11 @@ extern "C" __attribute__((visibility("default"))) int platform_aicpu_affinity_bi
     else if (error != 0)
         LOG_ERROR("AICPU affinity TLS binding failed: pthread error=%d cell=%p", error, static_cast<void *>(cell));
     return error;
+}
+}  // namespace
+
+extern "C" __attribute__((visibility("default"))) int platform_aicpu_affinity_bind_thread(int32_t *cell) {
+    return bind_affinity_thread(cell, -1);
 }
 
 // =============================================================================
@@ -197,7 +201,7 @@ static bool filter_gate_impl(
 
     while (s_filter_classify_ready.load(std::memory_order_acquire) == 0) {}
 
-    binding_cohort.record(platform_aicpu_affinity_bind_thread(&s_filter_thread_exec_idx[idx]));
+    binding_cohort.record(bind_affinity_thread(&s_filter_thread_exec_idx[idx], cpu));
     bool survive = affinity_tls_key().value() >= 0 && (native == nullptr || s_filter_entry_status == 0);
 
     // Every participant copies the error before the last participant resets it.
@@ -231,6 +235,12 @@ static bool filter_gate_impl(
 }
 
 int32_t platform_aicpu_affinity_thread_idx() { return affinity_tls_key().value(); }
+
+int32_t platform_aicpu_affinity_thread_cpu() { return affinity_tls_key().observed_cpu(); }
+
+int32_t platform_aicpu_affinity_thread_die() { return affinity_tls_key().physical_die(); }
+
+bool platform_aicpu_affinity_set_thread_die(int32_t die) { return affinity_tls_key().publish_physical_die(die); }
 
 void platform_aicpu_affinity_set_thread_idx(int32_t idx) {
     if (!affinity_tls_key().publish(idx)) {

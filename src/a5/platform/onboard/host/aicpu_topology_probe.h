@@ -50,6 +50,7 @@ enum class AicpuSelectionPolicy {
     kScenario,
     kGeneric,
     kSequentialFallback,
+    kPinned,
 };
 
 struct AicpuDeviceOccupancy {
@@ -71,6 +72,9 @@ struct AicpuTopology {
     std::vector<AicpuLogicalCpu> os_schedulable_cpus;
     AicpuDeviceOccupancy device_occupancy;
     bool generic_selection_only{false};
+    // Non-empty when a fallback entry pins the placement for this SoC/OCCUPY
+    // signature. Order is [scheduler..., orchestrator], so back() is O.
+    std::vector<int32_t> pinned_allowed_cpus;
 };
 
 // Complete host decision for one AICPU launch. The affinity convention is
@@ -93,7 +97,8 @@ bool derive_topology_from_occupy(const char *soc_name, uint64_t occupy, std::vec
 // probe itself is unusable; an unrecognised but internally valid shape is
 // returned successfully with scenario_type == kUnknown.
 bool probe_aicpu_topology(
-    uint32_t device_id, const AicpuDeviceOccupancy &device_occupancy, AicpuTopology &out_topology
+    uint32_t device_id, const AicpuDeviceOccupancy &device_occupancy, AicpuTopology &out_topology,
+    bool hbg_aicpu_profile = false
 );
 
 // Enumerate OCCUPY set bits without inferring any topology relationships.
@@ -104,10 +109,13 @@ bool enumerate_cpus_from_occupy(uint64_t occupy, std::vector<AicpuLogicalCpu> &o
 // constraint declared by that entry (host architecture and/or OCCUPY) match.
 // Output is not OCCUPY-filtered. `out_generic_selection_only` reports entries
 // that must keep using compute_allowed_cpus() instead of scenario selection.
+// `out_pinned_allowed_cpus` receives the entry's pinned [scheduler...,
+// orchestrator] placement; entries without `allowed_cpus` leave it empty.
 // Returns false when the signature is absent, mismatched, or unusable.
 bool load_cpu_topo_from_json(
     const char *soc_name, uint64_t occupy, std::vector<AicpuLogicalCpu> &out_all_cpus,
-    bool *out_generic_selection_only = nullptr
+    bool *out_generic_selection_only = nullptr, std::vector<int32_t> *out_pinned_allowed_cpus = nullptr,
+    bool hbg_aicpu_profile = false
 );
 
 // Compute the `ALLOWED_CPUS` selection for the surviving threads.
@@ -179,6 +187,9 @@ bool build_aicpu_launch_plan(
 const char *aicpu_scenario_name(AicpuScenarioType scenario);
 const char *aicpu_topology_source_name(AicpuTopologySource source);
 
+// Unknown/partially-good topologies carry no inferred physical-die map.
+uint32_t pack_aicpu_cpu_die_map(const AicpuTopology &topology);
+
 // Serialize the complete topology and launch decision for diagnostic tooling.
 // The result is a standalone JSON object terminated by a newline.
 std::string format_aicpu_topology_json(
@@ -205,7 +216,7 @@ struct CpuTopologyData {
 
 bool build_aicpu_topology(
     const AicpuDeviceOccupancy &device_occupancy, const char *soc_name, bool driver_topology_available,
-    const CpuTopologyData &driver_topology, AicpuTopology &out_topology
+    const CpuTopologyData &driver_topology, AicpuTopology &out_topology, bool hbg_aicpu_profile = false
 );
 
 }  // namespace detail

@@ -26,6 +26,7 @@
 #include <unordered_map>
 
 #include "common/platform_config.h"
+#include "common/aicpu_die_map.h"
 #include "common/unified_log.h"
 
 namespace simpler::a5 {
@@ -34,13 +35,34 @@ using detail::CpuTopologyData;
 using detail::CpuTopologyEntry;
 using detail::kCpuOccupancyBits;
 
+uint32_t pack_aicpu_cpu_die_map(const AicpuTopology &topology) {
+    // Partially-good layouts do not establish correspondence with the AICore
+    // physical-die numbering. Occupancy-only data has no physical CPU identity.
+    if (topology.scenario_type != AicpuScenarioType::kFg || topology.generic_selection_only ||
+        topology.source == AicpuTopologySource::kOccupyFallback) {
+        return kUnknownAicpuDieMap;
+    }
+    uint32_t packed = kUnknownAicpuDieMap;
+    uint32_t seen = 0;
+    for (const AicpuLogicalCpu &cpu : topology.os_schedulable_cpus) {
+        if (cpu.cpu_id < 0 || cpu.cpu_id >= kAicpuDieMapCpuCount || cpu.phy_cpu_id < 0 || cpu.phy_cpu_id >= 8 ||
+            cpu.die_id != cpu.phy_cpu_id / 4 || (seen & (1u << cpu.cpu_id)) != 0) {
+            return kUnknownAicpuDieMap;
+        }
+        seen |= 1u << cpu.cpu_id;
+        packed = aicpu_die_map_set(packed, cpu.cpu_id, cpu.die_id);
+    }
+    return packed;
+}
+
 namespace {
 
 constexpr char kVerifiedFallbackSoc[] = "Ascend950PR_9579";
 constexpr uint64_t kVerifiedFallbackOccupy = 0x3e;
 
 bool fill_cpu_topo_from_json(
-    const char *soc_name, uint64_t occupy, CpuTopologyData &out, bool &out_generic_selection_only
+    const char *soc_name, uint64_t occupy, CpuTopologyData &out, bool &out_generic_selection_only,
+    std::vector<int32_t> &out_pinned_allowed_cpus, bool hbg_aicpu_profile
 );
 
 }  // namespace
@@ -98,7 +120,7 @@ void cpu_topo_to_logical(const CpuTopologyData &topo, std::vector<AicpuLogicalCp
 
 bool detail::build_aicpu_topology(
     const AicpuDeviceOccupancy &device_occupancy, const char *soc_name, bool driver_topology_available,
-    const CpuTopologyData &topo, AicpuTopology &out_topology
+    const CpuTopologyData &topo, AicpuTopology &out_topology, bool hbg_aicpu_profile
 ) {
     out_topology = {};
     out_topology.device_occupancy = device_occupancy;
@@ -111,7 +133,8 @@ bool detail::build_aicpu_topology(
     bool occupy_only_fallback = false;
     if (!driver_topology_available) {
         if (load_cpu_topo_from_json(
-                soc_name, device_occupancy.occupy, all_cpus, &out_topology.generic_selection_only
+                soc_name, device_occupancy.occupy, all_cpus, &out_topology.generic_selection_only,
+                &out_topology.pinned_allowed_cpus, hbg_aicpu_profile
             )) {
             source = "json_fallback";
             out_topology.source = AicpuTopologySource::kJsonFallback;
@@ -151,6 +174,23 @@ bool detail::build_aicpu_topology(
     if (!valid_cpus || !valid_schedulable || out_topology.os_schedulable_cpus.empty()) {
         out_topology = {};
         return false;
+    }
+    std::vector<int32_t> preferred;
+    if (hbg_aicpu_profile && out_topology.soc_name == "Ascend950PR_957b" && device_occupancy.occupy == 0xf8) {
+        preferred = {4, 5, 6, 7};
+    } else if (hbg_aicpu_profile && out_topology.soc_name == "Ascend950DT_9592" && device_occupancy.occupy == 0xfe) {
+        preferred = {2, 3, 6, 7};
+    }
+    if (!preferred.empty()) {
+        const bool all_available = std::all_of(preferred.begin(), preferred.end(), [&](int32_t id) {
+            return std::any_of(
+                out_topology.os_schedulable_cpus.begin(), out_topology.os_schedulable_cpus.end(),
+                [id](const auto &cpu) {
+                    return cpu.cpu_id == id;
+                }
+            );
+        });
+        if (all_available) out_topology.pinned_allowed_cpus = preferred;
     }
     if (!occupy_only_fallback) {
         out_topology.surviving_cluster_ids = clusters_of(all_cpus);
@@ -597,6 +637,20 @@ bool compute_scenario_allowed_cpus(
     return true;
 }
 
+namespace {
+// Pinned placements are [scheduler..., orchestrator]. A smaller active count
+// keeps the leading scheduler slots and the orchestrator.
+bool compute_pinned_allowed_cpus(
+    const std::vector<int32_t> &pinned, int32_t active_count, std::vector<int32_t> &out_allowed_cpus
+) {
+    out_allowed_cpus.clear();
+    if (active_count < 2 || pinned.size() < static_cast<size_t>(active_count)) return false;
+    out_allowed_cpus.insert(out_allowed_cpus.end(), pinned.begin(), pinned.begin() + (active_count - 1));
+    out_allowed_cpus.push_back(pinned.back());
+    return true;
+}
+}  // namespace
+
 bool build_aicpu_launch_plan(
     const AicpuTopology &topology, int32_t requested_active_count, AicpuLaunchPlan &out_plan, std::string &out_error
 ) {
@@ -630,7 +684,9 @@ bool build_aicpu_launch_plan(
         return false;
     }
 
-    const int32_t desired = automatic ? PLATFORM_DEFAULT_AICPU_THREAD_NUM : requested_active_count;
+    int32_t desired = automatic ? PLATFORM_DEFAULT_AICPU_THREAD_NUM : requested_active_count;
+    if (automatic && !topology.pinned_allowed_cpus.empty())
+        desired = std::min(desired, static_cast<int32_t>(topology.pinned_allowed_cpus.size()));
     const int32_t effective = automatic ? std::min<int32_t>(desired, out_plan.stable_reachable_count) : desired;
     if (!automatic && stable_reachable < static_cast<size_t>(effective)) {
         out_error = "stable reachable AICPU count " + std::to_string(stable_reachable) +
@@ -649,7 +705,9 @@ bool build_aicpu_launch_plan(
     out_plan.warn_cpu_topology_unavailable = topology.source != AicpuTopologySource::kDriver;
 
     bool selected = false;
-    if (topology.generic_selection_only) {
+    if (!topology.pinned_allowed_cpus.empty()) {
+        selected = compute_pinned_allowed_cpus(topology.pinned_allowed_cpus, effective, out_plan.allowed_cpus);
+    } else if (topology.generic_selection_only) {
         selected = compute_allowed_cpus(topology.os_schedulable_cpus, effective - 1, 1, out_plan.allowed_cpus);
     } else if (topology.scenario_type == AicpuScenarioType::kUnknown) {
         selected = compute_unknown_allowed_cpus(topology, effective, out_plan.allowed_cpus);
@@ -694,7 +752,8 @@ const char *aicpu_topology_source_name(AicpuTopologySource source) {
 
 namespace {
 
-constexpr char kCpuTopoFallbackRelativePath[] = "src/a5/platform/onboard/host/aicpu_cpu_topo_fallback.json";
+constexpr char kCpuTopoFallbackDirectory[] = "src/a5/platform/onboard/host";
+constexpr char kHbgAicpuFallbackFileName[] = "hbg_aicpu_cpu_topo_fallback.json";
 constexpr char kCpuTopoFallbackFileName[] = "aicpu_cpu_topo_fallback.json";
 
 std::string json_escape(const std::string &value) {
@@ -746,6 +805,8 @@ const char *aicpu_selection_policy_name(AicpuSelectionPolicy policy) {
         return "generic";
     case AicpuSelectionPolicy::kSequentialFallback:
         return "sequential_fallback";
+    case AicpuSelectionPolicy::kPinned:
+        return "pinned";
     }
     return "unknown";
 }
@@ -790,6 +851,36 @@ bool parse_json_string(const char *&p, std::string &out) {
     if (*p != '"') return false;
     ++p;
     return true;
+}
+
+// Parse one JSON array of non-negative integers; a trailing comma is invalid.
+bool parse_json_uint_array(const char *&p, std::vector<int32_t> &out) {
+    skip_json_ws(p);
+    if (*p != '[') return false;
+    ++p;
+    out.clear();
+    while (true) {
+        skip_json_ws(p);
+        if (*p == ']') {
+            ++p;
+            return true;
+        }
+        unsigned int value = 0;
+        if (!parse_json_uint(p, value) || value > 255U) return false;
+        out.push_back(static_cast<int32_t>(value));
+        skip_json_ws(p);
+        if (*p == ',') {
+            ++p;
+            skip_json_ws(p);
+            if (*p == ']') return false;
+            continue;
+        }
+        if (*p == ']') {
+            ++p;
+            return true;
+        }
+        return false;
+    }
 }
 
 bool find_json_object_end(const char *start, const char *&end) {
@@ -923,10 +1014,12 @@ bool find_json_key_before(const char *start, const char *end, const char *key, c
 }
 
 bool parse_cpu_topo_json_for_soc(
-    const char *text, const char *soc_name, uint64_t occupy, CpuTopologyData &out, bool &out_generic_selection_only
+    const char *text, const char *soc_name, uint64_t occupy, CpuTopologyData &out, bool &out_generic_selection_only,
+    std::vector<int32_t> &out_pinned_allowed_cpus, bool allow_pinned
 ) {
     if (text == nullptr || soc_name == nullptr || soc_name[0] == '\0') return false;
     out_generic_selection_only = false;
+    out_pinned_allowed_cpus.clear();
     const char *p = text;
     if (!find_json_key(p, "socs")) return false;
     if (*p != '{') return false;
@@ -969,10 +1062,17 @@ bool parse_cpu_topo_json_for_soc(
             unsigned int required_occupy = 0;
             if (!parse_json_uint(value, required_occupy) || occupy != required_occupy) return false;
         }
+        bool pinned_selection = false;
         if (find_json_key_before(p, obj_end, "selection_policy", value)) {
             std::string selection_policy;
-            if (!parse_json_string(value, selection_policy) || selection_policy != "generic") return false;
-            out_generic_selection_only = true;
+            if (!parse_json_string(value, selection_policy)) return false;
+            if (selection_policy == "generic") {
+                out_generic_selection_only = true;
+            } else if (allow_pinned && selection_policy == "pinned") {
+                pinned_selection = true;
+            } else {
+                return false;
+            }
         }
 
         // Parse matching soc object: look for "cpus" array inside.
@@ -986,8 +1086,7 @@ bool parse_cpu_topo_json_for_soc(
             skip_json_ws(obj);
             if (*obj == ']') {
                 ++obj;
-                out.total_nums = n;
-                return n > 0 && n <= kCpuOccupancyBits;
+                break;
             }
             if (n >= kCpuOccupancyBits) return false;
             if (!parse_one_cpu_object(obj, out.cpus[n])) return false;
@@ -999,15 +1098,31 @@ bool parse_cpu_topo_json_for_soc(
             }
             if (*obj == ']') {
                 ++obj;
-                out.total_nums = n;
-                return n > 0;
+                break;
             }
             return false;
         }
+        if (n == 0) return false;
+        out.total_nums = n;
+
+        const char *allowed = p;
+        const bool has_allowed = find_json_key_before(p, obj_end, "allowed_cpus", allowed);
+        if (!pinned_selection) return true;
+
+        std::vector<int32_t> pinned;
+        if (!has_allowed || !parse_json_uint_array(allowed, pinned) || pinned.size() < 2) return false;
+        std::set<int32_t> seen;
+        for (int32_t cpu_id : pinned) {
+            if (cpu_id < 0 || cpu_id >= static_cast<int32_t>(kCpuOccupancyBits)) return false;
+            if (((occupy >> cpu_id) & 1ULL) == 0) return false;
+            if (!seen.insert(cpu_id).second) return false;
+        }
+        out_pinned_allowed_cpus = std::move(pinned);
+        return true;
     }
 }
 
-bool read_cpu_topo_json_text(std::string &out_text) {
+bool read_cpu_topo_json_text(const char *file_name, std::string &out_text) {
     Dl_info info{};
     if (dladdr(reinterpret_cast<const void *>(&read_cpu_topo_json_text), &info) == 0 || info.dli_fname == nullptr) {
         return false;
@@ -1015,14 +1130,14 @@ bool read_cpu_topo_json_text(std::string &out_text) {
 
     std::filesystem::path root = std::filesystem::absolute(info.dli_fname).parent_path();
     {
-        std::ifstream input(root / kCpuTopoFallbackFileName);
+        std::ifstream input(root / file_name);
         if (input) {
             out_text.assign(std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>());
             return input.good() || input.eof();
         }
     }
     while (!root.empty()) {
-        const std::filesystem::path path = root / kCpuTopoFallbackRelativePath;
+        const std::filesystem::path path = root / kCpuTopoFallbackDirectory / file_name;
         std::ifstream input(path);
         if (input) {
             out_text.assign(std::istreambuf_iterator<char>(input), std::istreambuf_iterator<char>());
@@ -1036,11 +1151,20 @@ bool read_cpu_topo_json_text(std::string &out_text) {
 }
 
 bool fill_cpu_topo_from_json(
-    const char *soc_name, uint64_t occupy, CpuTopologyData &out, bool &out_generic_selection_only
+    const char *soc_name, uint64_t occupy, CpuTopologyData &out, bool &out_generic_selection_only,
+    std::vector<int32_t> &out_pinned_allowed_cpus, bool hbg_aicpu_profile
 ) {
     std::string text;
-    if (!read_cpu_topo_json_text(text)) return false;
-    return parse_cpu_topo_json_for_soc(text.c_str(), soc_name, occupy, out, out_generic_selection_only);
+    if (hbg_aicpu_profile && read_cpu_topo_json_text(kHbgAicpuFallbackFileName, text) &&
+        parse_cpu_topo_json_for_soc(
+            text.c_str(), soc_name, occupy, out, out_generic_selection_only, out_pinned_allowed_cpus, true
+        )) {
+        return true;
+    }
+    if (!read_cpu_topo_json_text(kCpuTopoFallbackFileName, text)) return false;
+    return parse_cpu_topo_json_for_soc(
+        text.c_str(), soc_name, occupy, out, out_generic_selection_only, out_pinned_allowed_cpus, false
+    );
 }
 
 void cpu_topo_to_logical(const CpuTopologyData &topo, std::vector<AicpuLogicalCpu> &out) {
@@ -1061,12 +1185,18 @@ void cpu_topo_to_logical(const CpuTopologyData &topo, std::vector<AicpuLogicalCp
 }  // namespace
 
 bool load_cpu_topo_from_json(
-    const char *soc_name, uint64_t occupy, std::vector<AicpuLogicalCpu> &out_all_cpus, bool *out_generic_selection_only
+    const char *soc_name, uint64_t occupy, std::vector<AicpuLogicalCpu> &out_all_cpus, bool *out_generic_selection_only,
+    std::vector<int32_t> *out_pinned_allowed_cpus, bool hbg_aicpu_profile
 ) {
     out_all_cpus.clear();
+    if (out_pinned_allowed_cpus != nullptr) out_pinned_allowed_cpus->clear();
     CpuTopologyData topo{};
     bool generic_selection_only = false;
-    if (!fill_cpu_topo_from_json(soc_name, occupy, topo, generic_selection_only)) return false;
+    std::vector<int32_t> pinned_allowed_cpus;
+    if (!fill_cpu_topo_from_json(
+            soc_name, occupy, topo, generic_selection_only, pinned_allowed_cpus, hbg_aicpu_profile
+        ))
+        return false;
     if (out_generic_selection_only != nullptr) *out_generic_selection_only = generic_selection_only;
     for (uint32_t i = 0; i < topo.total_nums; ++i) {
         if (topo.cpus[i].cpu_id >= kCpuOccupancyBits) {
@@ -1078,7 +1208,9 @@ bool load_cpu_topo_from_json(
     std::sort(out_all_cpus.begin(), out_all_cpus.end(), [](const AicpuLogicalCpu &a, const AicpuLogicalCpu &b) {
         return a.cpu_id < b.cpu_id;
     });
-    return !out_all_cpus.empty();
+    if (out_all_cpus.empty()) return false;
+    if (out_pinned_allowed_cpus != nullptr) *out_pinned_allowed_cpus = pinned_allowed_cpus;
+    return true;
 }
 
 std::string format_aicpu_topology_json(
@@ -1090,7 +1222,9 @@ std::string format_aicpu_topology_json(
         << "  \"soc_name\": \"" << json_escape(topology.soc_name) << "\",\n"
         << "  \"topology_source\": \"" << aicpu_topology_source_name(topology.source) << "\",\n"
         << "  \"scenario_type\": \"" << aicpu_scenario_name(topology.scenario_type) << "\",\n"
-        << "  \"selection_policy\": \"" << aicpu_selection_policy_name(policy) << "\",\n"
+        << "  \"selection_policy\": \""
+        << aicpu_selection_policy_name(topology.pinned_allowed_cpus.empty() ? policy : AicpuSelectionPolicy::kPinned)
+        << "\",\n"
         << "  \"scheduler_smt_enabled\": " << (topology.scheduler_smt_enabled ? "true" : "false") << ",\n"
         << "  \"logical_cpu_count\": " << topology.logical_cpu_count << ",\n"
         << "  \"surviving_clusters\": [";

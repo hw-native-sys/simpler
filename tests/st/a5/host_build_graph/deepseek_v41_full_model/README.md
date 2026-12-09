@@ -56,7 +56,13 @@ process and writes `st-ready.json` under `build/dsv41-hbg` or
 `DSV41_READY_DIR`. The replay checks the receipt and reads the callable
 with cache-only mode.
 
-## Pytest and Calendar analysis
+To prepare the same workload for optimized AICPU, build
+`host_build_graph_aicpu` for A5 and append `--runtime host_build_graph_aicpu`
+to both preparation commands. The AICPU test uses its own default readiness
+receipt. If setting `DSV41_READY_DIR` explicitly, use a separate directory for
+each runtime.
+
+## Pytest and timing analysis
 
 Use TaskQueue to reserve cards from one A5 UB group and run the A5
 architecture precheck inside the allocation. The L3 `SceneTestCase` selects
@@ -70,7 +76,8 @@ python -m pytest "$case_dir" --platform a5 --runtime host_build_graph \
     --manual only --device "${TASK_DEVICE:?}" --max-parallel 1 -p no:xdist -sv
 ```
 
-For an A/B timing run, add `--rounds N`. The replay stages the resident
+For the optimized AICPU arm, pass `--runtime host_build_graph_aicpu` to
+pytest. For an A/B timing run, add `--rounds N`. The replay stages the resident
 tensors once and restores the mutable host inputs before each dispatch.
 The common ST diagnostic policy disables capture for multi-round timing.
 Use the same physical cards, snapshot and toolchain for both builds. Run the

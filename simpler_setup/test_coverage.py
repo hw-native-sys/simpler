@@ -54,6 +54,8 @@ def features(item, platform, environment):
             raise ValueError(f"{item.nodeid}: execution_mode is Kernel-only")
         mode = None
     supported_runtimes = (*RUNTIMES, "common")
+    if platform == "a5":
+        supported_runtimes += ("host_build_graph_aicpu",)
     runtimes = {
         _declaration(item, "runtime", supported_runtimes),
         _declaration(item, "coverage_runtime", supported_runtimes),
@@ -148,6 +150,9 @@ def policy(config, cases):
             pass
         else:
             gaps.add(capture)
+    if platform == "a5" and runtime == "host_build_graph_aicpu":
+        # Optional runtimes qualify the products their selected suite declares.
+        required.update(group(value) for value in config._feature_candidates.values() if value["runtime"] == runtime)
     baseline = set(required)
     candidates = config._feature_candidates
     eligible = {group(value) for value in candidates.values() if value["allowed_skip"] is None}

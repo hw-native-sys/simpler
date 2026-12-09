@@ -11,6 +11,7 @@
 import json
 import logging
 import os
+from copy import deepcopy
 from pathlib import Path
 
 import pytest
@@ -21,7 +22,7 @@ from simpler_setup.log_config import TIMING
 from simpler_setup.scene_test import build_output_prefix, effective_diagnostic_options, standalone_pytest_options
 
 from .main import capture_stderr, identity, ready_path, run, write_json
-from .native import CASE_DIR, KERNEL_CONFIG, PROGRAM, RUNTIME, compile_program
+from .native import AICPU_RUNTIME, CASE_DIR, KERNEL_CONFIG, PROGRAM, RUNTIME, compile_program
 
 CASE = json.loads((CASE_DIR / "case.json").read_text())
 MODEL = json.loads(KERNEL_CONFIG.read_text())
@@ -30,6 +31,7 @@ MODEL = json.loads(KERNEL_CONFIG.read_text())
 @scene_test(level=3, runtime=RUNTIME, automatic_admission=True)
 class TestDeepSeekV41K5(SceneTestCase):
     MANAGES_DIAGNOSTICS = True
+    RUNTIME = RUNTIME
     CALLABLE = {
         "callables": [
             {
@@ -52,10 +54,10 @@ class TestDeepSeekV41K5(SceneTestCase):
 
     @classmethod
     def _compile_l3_chip_callable(cls, platform, entry):
-        ready = ready_path()
-        if not ready.is_file() or json.loads(ready.read_text()) != identity(CASE):
+        ready = ready_path(cls.RUNTIME)
+        if not ready.is_file() or json.loads(ready.read_text()) != identity(CASE, cls.RUNTIME):
             raise ValueError("Run K5 prepare and verify for this checkout before acquiring cards")
-        chip, _ = compile_program(cache_only=True)
+        chip, _ = compile_program(cache_only=True, runtime=cls.RUNTIME)
         return chip
 
     def build_callable(self, platform):
@@ -114,4 +116,12 @@ class TestDeepSeekV41K5(SceneTestCase):
             core_swimlane_ring_size_mib=kwargs.get("core_swimlane_ring_size_mib", 0),
             full_accuracy=not kwargs["skip_golden"],
         )
-        write_json(self._output / "run.json", {"devices": devices, "provenance": identity(CASE), **result})
+        write_json(
+            self._output / "run.json", {"devices": devices, "provenance": identity(CASE, self.RUNTIME), **result}
+        )
+
+
+@scene_test(level=3, runtime=AICPU_RUNTIME, automatic_admission=True)
+class TestDeepSeekV41K5Aicpu(TestDeepSeekV41K5):
+    RUNTIME = AICPU_RUNTIME
+    CALLABLE = deepcopy(TestDeepSeekV41K5.CALLABLE)

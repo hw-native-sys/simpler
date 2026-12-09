@@ -23,6 +23,7 @@ from simpler_setup import SceneTestCase, TaskArgsBuilder, TensorArg, scene_test
 class TestVectorExampleHostBuildGraphA5(SceneTestCase):
     """Vector example: f = (a + b + 1) * (a + b + 2) via host-side DAG."""
 
+    SCHEDULER_MODE = 5  # Calendar
     RTOL = 1e-5
     ATOL = 1e-5
 
@@ -62,6 +63,12 @@ class TestVectorExampleHostBuildGraphA5(SceneTestCase):
             "params": {},
         },
     ]
+
+    def test_run(self, st_platform, st_worker, request):
+        before = st_worker.scheduler_mode_publish_count
+        super().test_run(st_platform, st_worker, request)
+        assert st_worker.scheduler_mode_publish_count > before
+        assert st_worker.scheduler_runtime_mode == self.SCHEDULER_MODE
 
     def generate_args(self, params):
         SIZE = 128 * 128

@@ -36,6 +36,7 @@
 #include <future>
 #include <iostream>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "aicpu_topology_probe.h"
@@ -327,7 +328,10 @@ int DeviceRunner::query_aicpu_topology(simpler::a5::AicpuTopology &out, rtStream
     if (rc != 0) return rc;
 
     simpler::a5::AicpuTopology topology;
-    if (!simpler::a5::probe_aicpu_topology(static_cast<uint32_t>(device_id_), occupancy, topology))
+    if (!simpler::a5::probe_aicpu_topology(
+            static_cast<uint32_t>(device_id_), occupancy, topology,
+            std::string_view(SIMPLER_RUNTIME_NAME) == "host_build_graph_aicpu"
+        ))
         return PTO_RUNTIME_ERR_INTERNAL;
 
     aicpu_topology_ = std::move(topology);
@@ -503,6 +507,9 @@ int DeviceRunner::prepare_execution(
         if (query_aicpu_topology(topology, control_stream) != 0) {
             LOG_ERROR("AICPU topology probe failed; affinity gate will not launch");
             return PTO_RUNTIME_ERR_INTERNAL;
+        }
+        if constexpr (std::string_view(SIMPLER_RUNTIME_NAME) == "host_build_graph_aicpu") {
+            execution->kernel_args.args.aicpu_cpu_die_map = simpler::a5::pack_aicpu_cpu_die_map(topology);
         }
         simpler::a5::AicpuLaunchPlan launch_plan;
         std::string plan_error;

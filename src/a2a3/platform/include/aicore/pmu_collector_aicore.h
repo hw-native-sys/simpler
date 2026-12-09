@@ -70,4 +70,7 @@ __aicore__ __attribute__((always_inline)) static inline void pmu_aicore_end() {
     pipe_barrier(PIPE_ALL);
 }
 
+// The scheduler reads the frozen counters on the AICPU after FIN.
+__aicore__ __attribute__((always_inline)) static inline void pmu_aicore_finish_task(uint32_t) { pmu_aicore_end(); }
+
 #endif  // PLATFORM_AICORE_PMU_COLLECTOR_AICORE_H_

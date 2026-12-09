@@ -310,6 +310,10 @@ class KernelCompiler:
         conventional = [runtime_dir, runtime_common_dir, common_dir, src_common_dir]
         conventional += self.get_platform_include_dirs()
         config_include_dirs, _ = self._get_orchestration_config(runtime_name)
+        if arch == "a5" and runtime_name == "host_build_graph_aicpu":
+            # This runtime uses the full arena's tensor.h and async_kernel_api.h.
+            # Generic task-interface headers have the same names and a different ABI.
+            return list(dict.fromkeys([*config_include_dirs, *conventional]))
         return conventional + [d for d in config_include_dirs if d not in conventional]
 
     def get_incore_include_dirs(self) -> list[str]:
@@ -453,7 +457,9 @@ class KernelCompiler:
         )
 
     def _orchestration_toolchain(self, runtime_name: str) -> Union[GxxToolchain, Aarch64GxxToolchain]:
-        if runtime_name == "host_build_graph":
+        if runtime_name == "host_build_graph" or (
+            runtime_name == "host_build_graph_aicpu" and self.platform in ("a5", "a5sim")
+        ):
             return self.host_gxx
         if runtime_name == "tensormap_and_ringbuffer":
             if self.platform.endswith("sim"):

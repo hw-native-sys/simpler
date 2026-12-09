@@ -36,6 +36,9 @@ add_custom_command(TARGET test_a5_aicpu_topology_fallback POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
         "${A5_ONBOARD_HOST_DIR}/aicpu_cpu_topo_fallback.json"
         "$<TARGET_FILE_DIR:test_a5_aicpu_topology_fallback>/aicpu_cpu_topo_fallback.json"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${A5_ONBOARD_HOST_DIR}/hbg_aicpu_cpu_topo_fallback.json"
+        "$<TARGET_FILE_DIR:test_a5_aicpu_topology_fallback>/hbg_aicpu_cpu_topo_fallback.json"
 )
 
 a5_platform_case(test_aicore_retirement.cpp

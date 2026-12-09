@@ -23,6 +23,8 @@ from dataclasses import dataclass
 from typing import Callable
 
 HBG_RUNTIME = "host_build_graph"
+HBG_AICPU_RUNTIME = "host_build_graph_aicpu"
+HBG_RUNTIMES = (HBG_RUNTIME, HBG_AICPU_RUNTIME)
 TMR_RUNTIME = "tensormap_and_ringbuffer"
 CALENDAR_MODEL = "calendar"
 
@@ -60,17 +62,17 @@ def resolve_runtime(runtime_name, *, source="metadata.runtime"):
     Raises:
         ValueError: the name is absent, blank, or not a runtime this module handles.
     """
-    if runtime_name in (HBG_RUNTIME, TMR_RUNTIME):
+    if runtime_name in (*HBG_RUNTIMES, TMR_RUNTIME):
         return runtime_name
     if runtime_name is None or (isinstance(runtime_name, str) and not runtime_name.strip()):
         raise ValueError(
             f"{source} is missing; this capture predates the runtime name and its TaskId "
             f"layout cannot be determined. Re-capture with a current build, which writes "
-            f"{HBG_RUNTIME!r} or {TMR_RUNTIME!r}."
+            f"{HBG_RUNTIME!r}, {HBG_AICPU_RUNTIME!r} or {TMR_RUNTIME!r}."
         )
     raise ValueError(
         f"{source} is {runtime_name!r}, which this module does not decode; expected "
-        f"{HBG_RUNTIME!r} or {TMR_RUNTIME!r}. A task id has no self-describing layout, so "
+        f"{HBG_RUNTIME!r}, {HBG_AICPU_RUNTIME!r} or {TMR_RUNTIME!r}. A task id has no self-describing layout, so "
         f"an unrecognised runtime cannot be decoded by guessing."
     )
 
@@ -84,7 +86,7 @@ def get(runtime_name, scheduler_model=None):
         from .hbg import calendar  # noqa: PLC0415
 
         return calendar
-    if runtime == HBG_RUNTIME:
+    if runtime in HBG_RUNTIMES:
         from . import hbg  # noqa: PLC0415
 
         return hbg
