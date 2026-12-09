@@ -1165,7 +1165,7 @@ inline __aicore__ bool percounter_calendar_execute_range(
             percounter_wait_calendar_barrier(CalendarBarrierKind::Mix);
             percounter_confirm_l2_wait(cfg, begin, PercounterWaitSource::WaitCalendarBarrier);
         };
-        if ((flags & CALENDAR_EXEC_BARRIER_RECEIVE) != 0 && cfg.barrier_count != 0 && !task_timing) {
+        const auto receive_calendar_barrier = [&]() __aicore__ -> bool {
             const uint64_t begin = percounter_l2_clock();
             const bool signaled = signaled_entry != CalendarBarrierKind::None;
             if (signaled) {
@@ -1181,6 +1181,24 @@ inline __aicore__ bool percounter_calendar_execute_range(
                 cfg, begin,
                 signaled ? PercounterWaitSource::WaitCalendarBarrier : PercounterWaitSource::AdvanceCalendarBarrier
             );
+            return true;
+        };
+        const bool barrier_receive =
+            (flags & CALENDAR_EXEC_BARRIER_RECEIVE) != 0 && cfg.barrier_count != 0 && !task_timing;
+        bool has_barrier_defer_waits = false;
+        if constexpr (CheckDefer) {
+            has_barrier_defer_waits = cfg.barrier_count != 0 &&
+                                      (join == nullptr || (leader_flags & CALENDAR_JOIN_LANE_MASK) ==
+                                                              static_cast<uint32_t>(cfg.cluster_lane)) &&
+                                      extra->barrier_defer_wait_count != 0;
+        }
+        // When chip swimlane profiling is active, defer an unpredicated entry barrier to launch so
+        // per-lane record acquisition completes before all lanes synchronize.
+        const bool defer_barrier_receive = RecordDiagnostics && cfg.profile != nullptr && barrier_receive &&
+                                           !acquire_at_launch && !special_dispatch && join == nullptr &&
+                                           wait_count == 0 && (flags & non_join_flags) == 0 && !has_barrier_defer_waits;
+        if (barrier_receive && !defer_barrier_receive) {
+            if (!receive_calendar_barrier()) return false;
         }
         bool pending_wave_defer = false;
         if constexpr (CheckDefer) {
@@ -1246,7 +1264,9 @@ inline __aicore__ bool percounter_calendar_execute_range(
             percounter_ssbuf_store_release(&cfg.ssbuf->mix.release[cfg.cluster_lane], sequence);
             inputs_ordered = true;
         }
-        if (row_event != nullptr && !acquire_at_launch) row_event->detail = get_sys_cnt_aicore();
+        if (row_event != nullptr && !acquire_at_launch && !defer_barrier_receive) {
+            row_event->detail = get_sys_cnt_aicore();
+        }
         const bool capture = !control_row && args_dump;
         bool skip_kernel = control_row;
         if (__builtin_expect(has_predicate || capture, false)) {
@@ -1341,7 +1361,7 @@ inline __aicore__ bool percounter_calendar_execute_range(
             const auto &call = bound.call;
             const uint64_t receive_time = task_profile_compiled || profile_tasks ? get_sys_cnt_aicore() : 0;
             // A MIX leader can order its inputs before publishing release.
-            if (!inputs_ordered && !acquire_at_launch) percounter_memory_barrier();
+            if (!inputs_ordered && !acquire_at_launch && !defer_barrier_receive) percounter_memory_barrier();
             __gm__ ChipSwimlaneAicoreTaskRecord *record = nullptr;
             if (RecordDiagnostics && cfg.profile != nullptr) {
                 record = chip_swimlane_aicore_wait_task_record(cfg.profile_head, cfg.profile);
@@ -1355,6 +1375,12 @@ inline __aicore__ bool percounter_calendar_execute_range(
                 wait_mix_inputs();
                 if (row_event != nullptr) row_event->detail = get_sys_cnt_aicore();
                 percounter_memory_barrier();
+            } else if constexpr (RecordDiagnostics) {
+                if (defer_barrier_receive) {
+                    if (!receive_calendar_barrier()) return false;
+                    if (row_event != nullptr) row_event->detail = get_sys_cnt_aicore();
+                    percounter_memory_barrier();
+                }
             }
             if (measurement != nullptr) pmu_aicore_begin();
             const bool first_kernel = cfg.work_window.start_cycle == 0;

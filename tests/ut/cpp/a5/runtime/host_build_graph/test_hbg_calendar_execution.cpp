@@ -1358,3 +1358,86 @@ TEST(PercounterScalarStorage, RejectsPartialExtendedRowsAndOverflowingAbsoluteTi
     cursor = 0;
     EXPECT_FALSE(percounter_decode_scalar_storage(&duration, 1, cursor, UINT64_MAX, record));
 }
+
+TEST(CalendarExecution, RootSyncStartMixEntryBarrierAlignsAllLanes) {
+    constexpr uint32_t clusters = 2;
+    constexpr uint32_t workers = clusters * PLATFORM_CORES_PER_BLOCKDIM;
+    auto root = task(7, clusters, true);
+    root.barrier_resources_available = true;
+    std::vector<TaskInput> tasks{root};
+    std::vector<CalendarPhase> phases;
+    ASSERT_TRUE(plan_calendar_phases(tasks, {}, &phases));
+    auto plan = std::make_shared<CalendarPlan>();
+    ASSERT_TRUE(build_static_calendar(phases[0].tasks, clusters, {}, plan.get()));
+    RangeCalendarImage image;
+    ASSERT_TRUE(build_range_calendar({{&phases[0], plan, false}}, {}, tasks.size(), clusters, &image));
+    const auto header = image.load<CalendarRangeHeader>(0);
+    ASSERT_EQ(header.barrier_count, 1U);
+
+    for (const bool with_profile : {false, true}) {
+        SCOPED_TRACE(with_profile ? "with_profile" : "without_profile");
+        struct Tables {
+            PercounterControl control{};
+            std::array<PercounterCounter, 1> counters{};
+        } tables;
+        PercounterLayout layout{};
+        layout.control_offset = offsetof(Tables, control);
+        layout.counters_offset = offsetof(Tables, counters);
+        layout.task_count = 1;
+        alignas(32) uint32_t done{0};
+        alignas(32) uint32_t lifecycle{0};
+        DispatchPayload arguments{};
+        const PercounterKernelFunc kernel = [](int64_t *args) {
+            __atomic_fetch_add(args, INT64_C(1), __ATOMIC_RELAXED);
+        };
+        for (uint32_t role = 0; role < PLATFORM_CORES_PER_BLOCKDIM; ++role)
+            tables.counters[0].function_addresses[role] = reinterpret_cast<uint64_t>(kernel);
+        tables.counters[0].arguments_address = reinterpret_cast<uint64_t>(&arguments);
+        const std::vector<uint64_t> notifications{reinterpret_cast<uint64_t>(&done)};
+        ASSERT_TRUE(bind_range_calendar(image, reinterpret_cast<uint64_t>(&tables), layout, &tables, notifications));
+
+        const size_t bytes = image.bytes.size();
+        std::vector<uint8_t> storage(bytes + alignof(CalendarDispatch) - 1);
+        void *calendar = storage.data();
+        size_t capacity = storage.size();
+        ASSERT_NE(std::align(alignof(CalendarDispatch), bytes, calendar, capacity), nullptr);
+        std::memcpy(calendar, image.bytes.data(), bytes);
+
+        std::array<PercounterSsbufRegion, clusters> ssbufs{};
+        std::vector<ChipSwimlaneAicoreTaskBuffer> profile_buffers(workers);
+        std::array<ChipSwimlaneAicoreLocalState, workers> profile_states{};
+        std::array<bool, workers> ok{};
+        std::vector<std::thread> threads;
+        threads.reserve(workers);
+        for (uint32_t worker = 0; worker < workers; ++worker) {
+            profile_states[worker].cached_buf = &profile_buffers[worker];
+            threads.emplace_back([&, worker] {
+                LaneConfig cfg{};
+                cfg.control = &tables.control;
+                cfg.counters = tables.counters.data();
+                cfg.task_count = 1;
+                cfg.lifecycle_notify = &lifecycle;
+                cfg.cluster_count = clusters;
+                cfg.aiv_per_cluster = PLATFORM_AIV_CORES_PER_BLOCKDIM;
+                cfg.cluster_index = worker < clusters ? worker : (worker - clusters) / 2U;
+                cfg.cluster_lane = worker < clusters ? 0U : 1U + (worker - clusters) % 2U;
+                cfg.barrier_count = header.barrier_count;
+                if (with_profile) cfg.profile = &profile_states[worker];
+                cfg.bind_ssbuf(&ssbufs[cfg.cluster_index]);
+                const auto range = image.load<CalendarRange>(header.range_offset + worker * sizeof(CalendarRange));
+                ok[worker] =
+                    execute_profiled_range(cfg, static_cast<const uint8_t *>(calendar), bytes, range, 0, worker);
+            });
+        }
+        for (auto &t : threads)
+            t.join();
+        for (uint32_t worker = 0; worker < workers; ++worker) {
+            EXPECT_TRUE(ok[worker]) << worker;
+            if (with_profile) EXPECT_EQ(profile_states[worker].slot_within_buf, 1U) << worker;
+        }
+        EXPECT_EQ(tables.control.lane_error, 0U);
+        EXPECT_EQ(tables.counters[0].calendar_barrier_sim_entered, workers);
+        EXPECT_EQ(done, workers);
+        EXPECT_EQ(arguments.args[0], static_cast<int64_t>(workers));
+    }
+}

@@ -25,8 +25,11 @@ Within a range, a lane checks the dependencies attached to its row and calls the
 bound kernel with the block index and block count in its invocation context.
 A MIX block uses a local SSBUF rendezvous across its participating roles.
 For `sync_start`, the Host places the entire cohort on distinct compatible lanes.
-Each block can enter after its own lane and dependencies are ready. The kernel
-handles any synchronization between blocks of the cohort.
+When a full-core `sync_start` wave is the first row on every participating lane
+and is eligible for hardware barriers, the calendar emits an entry barrier before
+kernel launch so participating lanes align. Otherwise each block can enter after
+its own lane and dependencies are ready, and the kernel handles any
+synchronization between blocks of the cohort.
 The kernel's output barrier precedes completion publication.
 
 ### Graph boundaries

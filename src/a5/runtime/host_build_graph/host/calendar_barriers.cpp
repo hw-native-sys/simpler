@@ -256,7 +256,14 @@ std::vector<size_t> add_calendar_cuts(
                 return can_run_before_tail(row, static_cast<int32_t>(task));
             }))
             candidates.push_back(2 * task + 1);
-        if (!allow_entries || table.has_entry(task) || ordinary_fanins[task].empty() ||
+        // Align full-core phase-root sync_start waves across admission skew without holding
+        // back early lanes behind an unrelated task scheduled ahead of the wave on another lane.
+        const bool align_root_sync = phase.fanins[task].empty() && !phase.tasks[task].has_predicate &&
+                                     phase.tasks[task].sync_start && !task_rows[task].empty() &&
+                                     std::all_of(task_rows[task].begin(), task_rows[task].end(), [&](uint32_t row) {
+                                         return row == table.indexes[row_workers[row]];
+                                     });
+        if (!allow_entries || table.has_entry(task) || (!align_root_sync && ordinary_fanins[task].empty()) ||
             (!table.handoffs.empty() && table.handoffs[task] != CalendarBarrierKind::None))
             continue;
         if (!std::all_of(ordinary_fanins[task].begin(), ordinary_fanins[task].end(), before)) continue;
