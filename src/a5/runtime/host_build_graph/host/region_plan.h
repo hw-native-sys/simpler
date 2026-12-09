@@ -189,9 +189,10 @@ inline bool plan_layout(
         !PERCOUNTER_RESERVE(defer_rows, PercounterAsyncCompletion, async_completions_offset))
         return false;
 #undef PERCOUNTER_RESERVE
+    const uint64_t task_record_bytes = percounter_task_record_bytes(profiling_level);
     if (profiling_level >= 2 &&
         (!scheduler_layout_checked_align(
-             uint64_t{next.task_record_capacity} * sizeof(PercounterTaskTiming), 64, &next.task_record_stride
+             uint64_t{next.task_record_capacity} * task_record_bytes, 64, &next.task_record_stride
          ) ||
          !reserve(SCHEDULER_WORKER_CAPACITY, next.task_record_stride, 64, next.task_records_offset) ||
          !reserve(

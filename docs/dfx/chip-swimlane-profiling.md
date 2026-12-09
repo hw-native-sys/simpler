@@ -154,14 +154,19 @@ Perfetto counter tracks.
 | ----- | ------ | ----- |
 | L0 | AICore wall from the first kernel start to the last kernel's output fence | Coarse run wall in strace when enabled |
 | L1 | Actual kernel entry to return for every task, block and participating role | Assists streaming the AICore records |
-| L2 | Calendar range entry, Graph watermark observed, row begin, inputs satisfied, READY, kernel return, output fence, DONE issue, and row retirement. Defer records link registration with the polling core, signal observation and DONE issue | Core READY publication, Graph materialization and each published watermark, sink and deferred completion observation, and assistant shutdown wait |
-| L3 | Adds scalar intervals for row decoding, range entry and exit, dependency checks, local MIX rendezvous, argument binding, output fences and completion work. Reports omitted intervals shorter than 1 µs | L2 records |
+| L2 | Per-member wait entry and first successful confirmation, dispatch, kernel entry and return, and DONE issue. The wait summary identifies the confirming path. Range, Graph and deferred completion observations retain their run and task identities | Core READY publication, Graph materialization and each published watermark, sink and deferred completion observation, and assistant shutdown wait |
+| L3 | Adds the per-member output fence, row begin, inputs satisfied, local MIX release, READY and row retirement, plus scalar intervals for decoding, dependency checks, argument binding, fences and completion work. Reports omitted intervals shorter than 1 µs | L2 records |
 | L4 | Adds instrumented GM, SSBUF and SoC SRAM operations and retains sub-µs scalar intervals. SoC SRAM reads show the address and observed word. Atomic ADD and OR show the command address and operand at issue | L2 records and existing Host preparation capture |
+
+The L2 scheduler record ends at kernel return. L3 and L4 also record the end of the output fence.
+When selecting L2 instrumentation, omit a dedicated timing slice for an operation whose P99 across
+the full suite is below 100 ns. Keep milestones that bound another scheduling interval, such as the
+consumer's first confirmation that its dependencies are satisfied.
 
 **Worker View** uses the physical lanes `Cluster NN · C`, `V0` and `V1`.
 A slice identifies its run, Graph invocation and inner task where applicable,
 block and role. **Scheduler View** uses the same core names and records the
-calendar transitions before and after the kernel interval. MIX followers mark
+calendar transitions before and after the kernel interval. At L3 and L4, MIX followers mark
 when they observe the local release. The participating lane responsible for
 dependencies records when its inputs are satisfied and when it can enter.
 **AICPU Lifecycle** uses the executing AICPU thread for each operation. Match
@@ -169,26 +174,72 @@ Graph materialization to an AICore wait by the shell task and the watermark.
 Publication is timestamped after the AICPU cache flush, and observation is
 timestamped after the first successful AICore test of the required value.
 
-DONE issue timestamps mark when the producer issues its counter write.
-A successor's inputs-satisfied marker records when its dependencies have
-passed the runtime check. At L4 the individual read intervals expose timing
-and observed values. A deferred row retires locally after registration while
-its logical completion remains pending. The trace names the producer on
-the polling core's first poll, signal observation, and deferred DONE
-issue. At L2, DAG arrows from `deps.json` reach every visible consumer
-execution. The **Read row and wait for inputs** slice shows the recorded
-dependency sources from the same logical graph. Rows that enter without a
-local rendezvous or an input wait still record row entry. Checking an
-already-settled deferred condition after a completion barrier does not create
-an input wait slice.
+The A5 HBG calendar reserves task timing records per worker. L2 uses 88 bytes per record to capture the
+row start, input wait and completion checkpoint. L3 and L4 use a 48-byte record for kernel and output-fence
+timestamps and store their other events separately. Each worker's partition starts on a 64-byte boundary.
+At 108 workers and the limit of 65,536 records per worker, the task timing table occupies 594 MiB at L2
+and 324 MiB at L3 or L4. L0 and L1 do not reserve this table.
+
+L2 measures a consumer's wait from its first dependency check to the first
+successful confirmation of all required inputs. The wait slice identifies
+the successful path: immediate proof, a periodic counter check, a direct counter check, a local MIX release, a hardware
+barrier, a deferred completion or a watermark observation. A hardware barrier
+acquired at kernel entry can confirm inputs after dispatch. A MIX follower
+that observes SSBUF release records its own observation. When the MIX leader polls
+peer arrivals, its Scheduler View shows the start and end of the SSBUF wait and
+names the peer lanes. Its subsequent input check has a separate interval. A row
+with no dependency check has no measured wait interval. A deferred condition
+that has already settled at the completion barrier adds no input wait slice.
+
+Paced waits report the number of completion-check rounds. One round can inspect
+multiple inputs. The consumer records its first successful observation, while
+the producer records the issue of its DONE credit. The difference can include
+previous work, checks of other inputs and the polling interval. L4 also shows
+individual instrumented reads and their observed values.
+
+Deferred completion links registration, the polling core's first check,
+its signal observation and its DONE issue to the original producer.
+DAG arrows from `deps.json` reach visible consumers. In L2, a handoff bar belongs
+to the worker on which its timestamps were captured. Within
+`percounter_calendar_execute_range`, `percounter_load_calendar_binding`
+reads the row, dispatch and callable from GM. A binding prepared during the
+preceding row's completion barrier is reused on entry. Predicate selection can
+postpone the callable read. The range invokes the kernel directly, publishes
+completion and advances the row. Dispatch and local completion timestamps
+remain available in the interval details alongside the first successful input
+confirmation.
+
+L2 separates functions that access GM from waits for cross-core notifications.
+The GM binding and prefetch intervals include cached accesses and local
+instructions inside their measured bounds. For a row bound on entry, the
+row-entry and first binding timestamps also delimit the range executor's GM
+row read and setup. A binding prepared by a predecessor already has its own
+measured interval. A MIX relay on the Cube both waits for arrivals and sends
+a notification, and is labeled separately from a simple barrier publication.
+
+Short lane-local record staging stays in the calling range. A spill to the GM
+timing buffer is measured as its own call. A handoff's unbracketed time may
+also include fences or unmeasured callees of its enclosing range or loop.
+
+On each worker the Scheduler View shows preparation from the first observed row
+entry to its kernel start, followed by handoffs from each kernel return to the
+next kernel start. The measured calls and input waits appear inside it.
+Click the handoff to see inclusive times per recorded function and operation class, and the
+wall time outside the union of measured slices. A wait with only a recorded
+source has its own slice and carries no individual function attribution.
+When a measured slice crosses a handoff boundary, the summary appears as an
+instant with the same timing details. The last predecessor return and DONE
+issue are shown as DAG references. L3/L4 records additional Scalar functions.
 
 Chip Swimlane covers actual execution, including Graph instances that do not
 contribute any online PGO samples. Online PGO uses its separate start, end,
 defer register and defer completion timing slots. The AICore Scheduler track
 at L3/L4 explains scalar scheduling work. The Worker View carries kernel
 execution. Check capture status for bounded-buffer drops before attributing
-missing events to the scheduler. Measure L2 inflation with mean AICore wall
-at L2 and L0 for the same workload and device.
+missing events to the scheduler. Measure inflation as the L2 mean AICore wall
+divided by the L0 mean for the same workload and device, minus one. Compare
+same-worker handoffs and full-wave launch spans against L1 to check that
+local distortion is visible even when the two wall times are close.
 
 Raw A5 HBG captures declare `metadata.scheduler_model = "calendar"` and
 `metadata.runtime = "host_build_graph"`. L1 rows include block index and block

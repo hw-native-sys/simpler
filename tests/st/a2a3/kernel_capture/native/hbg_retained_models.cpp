@@ -44,12 +44,14 @@ std::vector<uint8_t> read(const char *path) {
 int main(int argc, char **argv) {
     require(
         argc == 6 || (argc == 7 && std::strcmp(argv[6], "heap") == 0) || argc == 8 ||
-            (argc == 9 && (std::strcmp(argv[8], "swimlane") == 0 || std::strcmp(argv[8], "argsdump") == 0)),
-        "usage: device callable cpu core dispatcher [diagnostic-output replay [swimlane|argsdump]]"
+            (argc == 9 && (std::strcmp(argv[8], "swimlane") == 0 || std::strcmp(argv[8], "swimlane-l2") == 0 ||
+                           std::strcmp(argv[8], "argsdump") == 0)),
+        "usage: device callable cpu core dispatcher [diagnostic-output replay [swimlane|swimlane-l2|argsdump]]"
     );
     const bool pmu = argc == 8;
     const bool shared_heap = argc == 7;
-    const bool swimlane = argc == 9 && std::strcmp(argv[8], "swimlane") == 0;
+    const bool swimlane_l2 = argc == 9 && std::strcmp(argv[8], "swimlane-l2") == 0;
+    const bool swimlane = swimlane_l2 || (argc == 9 && std::strcmp(argv[8], "swimlane") == 0);
     const bool args_dump = argc == 9 && std::strcmp(argv[8], "argsdump") == 0;
     const bool execute_models = argc <= 7 || std::atoi(argv[7]) != 0;
     require(!args_dump || std::atoi(argv[7]) == 0 || std::atoi(argv[7]) == 3, "argsdump-replays");
@@ -119,7 +121,7 @@ int main(int argc, char **argv) {
     auto prepare = [&](int callable_id, size_t tensor, int32_t increment, bool capture, int expected_rc = 0) {
         if (pmu || swimlane || args_dump) {
             if (pmu) config.enable_pmu = capture ? (callable_id == 0 ? 2 : 4) : 7;
-            if (swimlane) config.enable_chip_swimlane = 4;
+            if (swimlane) config.enable_chip_swimlane = swimlane_l2 ? 2 : 4;
             if (args_dump) config.enable_dump_args = capture ? 3 : 1;
             const char *leaf = capture ? (callable_id == 0 ? "a" : "b") : "eager";
             std::snprintf(config.output_prefix, sizeof(config.output_prefix), "%s/%s", argv[6], leaf);
@@ -170,7 +172,7 @@ int main(int argc, char **argv) {
     require(simpler_unregister_callable(ctx, 0) == PTO_RUNTIME_ERR_INVALID_STATE, "a-retains-callable");
     require(finalize_device(ctx) == PTO_RUNTIME_ERR_INVALID_STATE, "a-retains-context");
     // The plain INOUT scenario grows the execution image before replaying A.
-    prepare(1, 1, argc == 6 ? -5 : 5, true);
+    prepare(1, 1, swimlane_l2 ? -129 : (argc == 6 ? -5 : 5), true);
     verify("b-prepared");
     const auto model_b = record(runs[1]);
     require(model_a != model_b && runs[0] != runs[1], "independent-models-and-runs");

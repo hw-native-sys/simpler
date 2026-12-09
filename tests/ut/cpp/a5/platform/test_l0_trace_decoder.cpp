@@ -112,6 +112,38 @@ TEST(L0TraceDecoder, ClipsOpenEndToLastObservedTimestampWithoutEndFlag) {
     EXPECT_EQ(stats.clipped_end, 1u);
 }
 
+TEST(L0TraceDecoder, StateOnlyRangeStartsAtFirstObservedSample) {
+    std::vector<uint8_t> bytes;
+    for (uint32_t word : {0xF0020040u, 0xF0030005u, 0xF0020007u, 0xF002000Bu})
+        append_word(bytes, word);
+
+    L0TraceDecoder decoder;
+    L0BusyIntervalBuilder builder;
+    std::vector<L0BusyInterval> intervals;
+    const auto emit = [&](const L0BusyInterval &interval) {
+        intervals.push_back(interval);
+    };
+    decoder.feed(bytes.data(), bytes.size(), [&](const L0TraceEvent &event) {
+        builder.accept(event, emit);
+    });
+    const auto &stats = decoder.finish();
+    EXPECT_TRUE(stats.structurally_complete());
+    EXPECT_EQ(stats.relative_states, 4u);
+    builder.finish(emit);
+
+    ASSERT_EQ(intervals.size(), 2u);
+    EXPECT_FALSE(intervals[0].anchor_syscnt.has_value());
+    EXPECT_FALSE(intervals[0].block_id.has_value());
+    EXPECT_EQ(intervals[0].lane, 0u);
+    EXPECT_EQ(intervals[0].start_cycles, 5u);
+    EXPECT_EQ(intervals[0].end_cycles, 12u);
+    EXPECT_EQ(intervals[0].clip_flags, 0u);
+    EXPECT_EQ(intervals[1].lane, 1u);
+    EXPECT_EQ(intervals[1].start_cycles, 0u);
+    EXPECT_EQ(intervals[1].end_cycles, 23u);
+    EXPECT_EQ(intervals[1].clip_flags, 3u);
+}
+
 TEST(L0TraceDecoder, EndMarkerRequiresANewStartAndFlagsUnexpectedFiller) {
     std::vector<uint8_t> bytes;
     for (uint32_t word :
@@ -178,7 +210,7 @@ protected:
     std::filesystem::path root;
 };
 
-TEST_F(L0TraceExportTest, StructuredEventExportFromRawFile) {
+TEST_F(L0TraceExportTest, StructuredIntervalExportFromRawFile) {
     std::vector<uint32_t> core_types(PLATFORM_MAX_CORES, 0);
     core_types[84] = static_cast<uint32_t>(CoreType::AIV) + 1u;
     ASSERT_TRUE(export_l0_event_records(root, 42, 1500000000ull, 1200000000ull, core_types));
@@ -186,8 +218,32 @@ TEST_F(L0TraceExportTest, StructuredEventExportFromRawFile) {
     std::ifstream json_file(json_path);
     ASSERT_TRUE(json_file);
     const std::string json(std::istreambuf_iterator<char>{json_file}, {});
-    EXPECT_NE(json.find("\"event_count\":6"), std::string::npos);
+    const auto anchor = std::to_string(0x0001000200030004ull);
+    EXPECT_NE(json.find("\"busy_intervals\":[[" + anchor + ",8,15,0,13330,0]]"), std::string::npos);
     EXPECT_NE(json.find("\"core_frequency_hz\":1200000000"), std::string::npos);
+}
+
+TEST_F(L0TraceExportTest, RelativePrefixAndZeroAnchorStaySeparateAcrossMalformedGroup) {
+    std::vector<uint8_t> bytes;
+    for (uint32_t word :
+         {0xF0020040u, 0xF0020005u, 0xE000004Du, 0xF002007Fu, 0xE0000000u, 0xE0000000u, 0xE0000000u, 0xE0000000u,
+          0xF0000002u, 0xF0020003u, 0xF0000004u, 0xEFFFFFFFu})
+        append_word(bytes, word);
+    std::ofstream raw(root / "core_84.bin", std::ios::binary);
+    raw.write(reinterpret_cast<const char *>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+    raw.close();
+    ASSERT_TRUE(raw);
+
+    std::vector<uint32_t> core_types(PLATFORM_MAX_CORES, 0);
+    core_types[84] = static_cast<uint32_t>(CoreType::AIV) + 1u;
+    ASSERT_TRUE(export_l0_event_records(root, 42, 1500000000ull, 1200000000ull, core_types));
+    std::ifstream json_file(root / "core_84.events.json");
+    ASSERT_TRUE(json_file);
+    const std::string json(std::istreambuf_iterator<char>{json_file}, {});
+    EXPECT_NE(json.find("\"busy_intervals\":[[null,0,5,1,null,3],[0,5,9,1,0,0]]"), std::string::npos);
+    EXPECT_NE(json.find("\"relative_states\":2"), std::string::npos);
+    EXPECT_NE(json.find("\"malformed_start_groups\":1"), std::string::npos);
+    EXPECT_NE(json.find("\"structurally_complete\":false"), std::string::npos);
 }
 
 TEST_F(L0TraceExportTest, ExportsTheDiscoveredRawPath) {
@@ -199,7 +255,7 @@ TEST_F(L0TraceExportTest, ExportsTheDiscoveredRawPath) {
     ASSERT_TRUE(json_file);
     const std::string json(std::istreambuf_iterator<char>{json_file}, {});
     EXPECT_NE(json.find("\"raw_file\":\"core_084.bin\""), std::string::npos);
-    EXPECT_NE(json.find("\"event_count\":6"), std::string::npos);
+    EXPECT_NE(json.find("\"interval_count\":1"), std::string::npos);
 }
 
 TEST_F(L0TraceExportTest, LeavesAnotherInvocationsTemporaryFileUntouched) {

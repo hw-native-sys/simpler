@@ -46,19 +46,31 @@ TEST(IncoreDispatch, InitializesEachCallableForItsPhysicalCore) {
         using namespace simpler::percounter;
         LaneConfig cfg{};
         cfg.cluster_lane = lane;
-        CalendarKernelCall call{observe_and_dirty, reinterpret_cast<int64_t *>(payload.args), nullptr};
+        PercounterSsbufRegion cluster{};
+        cfg.bind_ssbuf(&cluster);
+        struct Program {
+            CalendarRangeHeader header;
+            CalendarExecutionRow row;
+            CalendarDispatch dispatch;
+            CalendarExecutionExtra extra;
+        } program{};
+        program.row.block_count = 1;
+        program.dispatch.kernel_entry = reinterpret_cast<uint64_t>(observe_and_dirty);
+        program.dispatch.args_address = reinterpret_cast<uint64_t>(&payload);
+        program.dispatch.extra_offset = offsetof(Program, extra) - offsetof(Program, dispatch);
+        CalendarRange range{};
+        range.rows_offset = offsetof(Program, row);
+        range.binding_offset = offsetof(Program, dispatch);
+        range.row_count = 1;
+        range.flags = CALENDAR_RANGE_PLAIN_CALLS;
+        constexpr auto execute = percounter_calendar_execute_range<false, false, true>;
 #else
         payload.function_bin_addr = reinterpret_cast<uint64_t>(observe_and_dirty);
 #endif
         for (int dispatch = 0; dispatch < 2; ++dispatch) {
             payload.args[0] = -1;
 #ifdef TEST_CALENDAR_DISPATCH
-            ASSERT_TRUE(
-                percounter_run_task<false>(
-                    cfg, call, nullptr, 0, nullptr, nullptr, /*timing_enabled=*/false, /*inputs_ordered=*/true,
-                    /*record_window_end=*/false, [] {}, [] {}
-                )
-            );
+            ASSERT_TRUE(execute(cfg, reinterpret_cast<const uint8_t *>(&program), sizeof(program), range, 0, 0));
 #else
             execute_task(&payload, lane == 0 ? CoreType::AIC : CoreType::AIV);
 #endif

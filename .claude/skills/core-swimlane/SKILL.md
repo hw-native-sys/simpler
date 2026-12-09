@@ -7,7 +7,10 @@ description: Produce a Core Swimlane with `simpler_setup.tools.core_swimlane` fr
 
 For a published A5 hardware capture, use
 `python -m simpler_setup.tools.core_swimlane convert <core_swimlane.bin> --decoder-library <A5-libhost_runtime.so>`.
-The conversion runs on the Host and writes `core_swimlane.json` for Perfetto.
+The conversion runs on the Host with the decoder built with the tool. Open the
+reported Perfetto outputs individually. `core_swimlane.json` uses the device
+system counter. `core_swimlane.relative-*/core_<physical-id>.json` uses the
+first observed STATE on that physical sub-core as its zero.
 See [A5 hardware capture](../../../docs/dfx/README.md#core-swimlane-on-a5-hardware)
 for collection and publication. The procedure below covers single-task simulator replay.
 
