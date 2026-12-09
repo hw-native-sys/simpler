@@ -95,6 +95,7 @@ def rdma_domain_binary(tmp_path_factory):
         "port",
         "exchange",
         "workspace_metadata",
+        "invalid_registration",
         "pending_qp",
         "pending_sq",
         "pending_cq",

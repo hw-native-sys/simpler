@@ -119,6 +119,7 @@ struct DomainAllocation {
     pto::comm::Workspace rdma_workspace{};
     pto::comm::rdma::in_die::Device *rdma_bootstrap_device = nullptr;
     void *rdma_window = nullptr;
+    size_t rdma_window_size = 0;
     void *rdma_workspace_addr = nullptr;
     std::string rdma_rootinfo;
     std::string rdma_abort_path;
@@ -1618,6 +1619,27 @@ static bool domain_host_all_gather(void *opaque, const void *source, size_t byte
     return false;
 }
 
+static bool read_rdma_workspace_info(const DomainAllocation &alloc, pto::comm::rdma::RdmaInfo &info) {
+    using pto::comm::rdma::RdmaInfo;
+    using pto::comm::rdma::RdmaMemInfo;
+    const auto &workspace = alloc.rdma_workspace;
+    const auto base = reinterpret_cast<uint64_t>(workspace.addr);
+    if (base == 0 || base % alignof(RdmaInfo) != 0 || workspace.bytes < sizeof(RdmaInfo) ||
+        base > UINT64_MAX - workspace.bytes)
+        return false;
+    if (aclrtMemcpy(&info, sizeof(info), workspace.addr, sizeof(info), ACL_MEMCPY_DEVICE_TO_HOST) != ACL_SUCCESS ||
+        info.magic != pto::comm::rdma::kRdmaWorkspaceMagic || info.version != pto::comm::rdma::kRdmaWorkspaceVersion ||
+        info.backend != pto::comm::RdmaBackend::IN_DIE || info.rankCount != static_cast<uint32_t>(alloc.nranks) ||
+        info.rankCount == 0 || info.rankCount > COMM_MAX_RANK_NUM || alloc.rank < 0 || alloc.rank >= alloc.nranks ||
+        info.qpNum == 0 || info.qpNum > 8)
+        return false;
+    const uint64_t queue_bytes = uint64_t(info.rankCount) * info.qpNum * sizeof(pto::comm::rdma::in_die::Queue);
+    // The per-rank window registrations are followed by the notify-operand registration.
+    const uint64_t memory_bytes = uint64_t(info.rankCount + 1) * sizeof(RdmaMemInfo);
+    return sizeof(info) + queue_bytes + memory_bytes <= workspace.bytes && info.sqPtr == base + sizeof(info) &&
+           info.scqPtr == info.sqPtr && info.memPtr == info.sqPtr + queue_bytes;
+}
+
 static int domain_alloc_via_rdma(
     CommHandle h, uint64_t allocation_id, uint32_t domain_rank, size_t rank_count, size_t window_size,
     const CommWorkspaceConfig &options, DomainAllocation *owner
@@ -1697,6 +1719,7 @@ static int domain_alloc_via_rdma(
     if (aclrtMalloc(&owner->rdma_window, window_size, ACL_MEM_MALLOC_HUGE_FIRST) != ACL_SUCCESS ||
         aclrtMemset(owner->rdma_window, window_size, 0, window_size) != ACL_SUCCESS)
         return -1;
+    owner->rdma_window_size = window_size;
     local.window = reinterpret_cast<uint64_t>(owner->rdma_window);
     std::vector<Endpoint> peers(rank_count);
     if (!domain_host_all_gather(owner, &local, sizeof(local), peers.data())) return -1;
@@ -1741,12 +1764,22 @@ static int domain_alloc_via_rdma(
     const auto &workspace = owner->rdma_workspace;
     if (workspace.addr != owner->rdma_workspace_addr || workspace.bytes != workspace_size) return -1;
     pto::comm::rdma::RdmaInfo header{};
-    if (aclrtMemcpy(&header, sizeof(header), workspace.addr, sizeof(header), ACL_MEMCPY_DEVICE_TO_HOST) !=
-            ACL_SUCCESS ||
-        header.magic != pto::comm::rdma::kRdmaWorkspaceMagic ||
-        header.version != pto::comm::rdma::kRdmaWorkspaceVersion || header.backend != pto::comm::RdmaBackend::IN_DIE ||
-        header.rankCount != rank_count || header.qpNum != options.rdma_qp_num)
+    if (!read_rdma_workspace_info(*owner, header) || header.qpNum != options.rdma_qp_num) return -1;
+    std::array<pto::comm::rdma::RdmaMemInfo, COMM_MAX_RANK_NUM> registrations;
+    const size_t registration_bytes = rank_count * sizeof(registrations[0]);
+    if (aclrtMemcpy(
+            registrations.data(), sizeof(registrations), reinterpret_cast<const void *>(header.memPtr),
+            registration_bytes, ACL_MEMCPY_DEVICE_TO_HOST
+        ) != ACL_SUCCESS)
         return -1;
+    for (size_t rank = 0; rank < rank_count; ++rank) {
+        if (registrations[rank].addr != peers[rank].window || registrations[rank].size != window_size) {
+            LOG_ERROR(
+                "RDMA registration differs from the domain window: local rank=%u window rank=%zu", domain_rank, rank
+            );
+            return -1;
+        }
+    }
     CommContext context{};
     context.rankId = domain_rank;
     context.rankNum = static_cast<uint32_t>(rank_count);
@@ -1887,7 +1920,10 @@ extern "C" int comm_query_domain_allocation(
     std::vector<CommAllocationSpan> views;
     views.reserve(owner.peer_windows.size() + owner.host_windows.size() + 2);
     views.push_back({reinterpret_cast<uint64_t>(owner.device_ctx), sizeof(CommContext)});
-    if (owner.host_window_size != 0) {
+    if (owner.rdma_domain) {
+        // Peer MRs are NIC addresses. Only the local window has a device-accessible span on this rank.
+        views.push_back({reinterpret_cast<uint64_t>(owner.rdma_window), owner.rdma_window_size});
+    } else if (owner.host_window_size != 0) {
         if (!owner.host_windows.at(owner.rank).registered) return -1;
         for (const auto &window : owner.host_windows) {
             // MTE maps only the local window; SDMA also registers each peer.
@@ -2073,22 +2109,8 @@ extern "C" int comm_alloc_host_domain_windows(
 static bool rdma_queues_drained(const DomainAllocation &alloc) {
     using pto::comm::rdma::RdmaInfo;
     using pto::comm::rdma::in_die::Queue;
-    const auto &workspace = alloc.rdma_workspace;
-    const auto base = reinterpret_cast<uint64_t>(workspace.addr);
-    if (base == 0 || base % alignof(RdmaInfo) != 0 || workspace.bytes < sizeof(RdmaInfo) ||
-        base > UINT64_MAX - workspace.bytes)
-        return false;
     RdmaInfo info{};
-    if (aclrtMemcpy(&info, sizeof(info), workspace.addr, sizeof(info), ACL_MEMCPY_DEVICE_TO_HOST) != ACL_SUCCESS ||
-        info.magic != pto::comm::rdma::kRdmaWorkspaceMagic || info.version != pto::comm::rdma::kRdmaWorkspaceVersion ||
-        info.backend != pto::comm::RdmaBackend::IN_DIE || info.rankCount != static_cast<uint32_t>(alloc.nranks) ||
-        info.rankCount == 0 || info.rankCount > COMM_MAX_RANK_NUM || alloc.rank < 0 || alloc.rank >= alloc.nranks ||
-        info.qpNum == 0 || info.qpNum > 8)
-        return false;
-    const uint64_t queue_bytes = uint64_t(info.rankCount) * info.qpNum * sizeof(Queue);
-    if (queue_bytes > workspace.bytes - sizeof(RdmaInfo) || info.sqPtr != base + sizeof(RdmaInfo) ||
-        info.scqPtr != info.sqPtr || info.memPtr != info.sqPtr + queue_bytes)
-        return false;
+    if (!read_rdma_workspace_info(alloc, info)) return false;
     if (info.rankCount == 1) return true;
     static const auto copy_counter = []() -> decltype(&halMemcpy) {
         auto fn = reinterpret_cast<decltype(&halMemcpy)>(dlsym(RTLD_DEFAULT, "halMemcpy"));

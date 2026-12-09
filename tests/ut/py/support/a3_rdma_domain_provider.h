@@ -19,6 +19,8 @@
 
 namespace rdma_fixture {
 inline bool fail_initialization = false;
+using WorkspaceMutation = void (*)(pto::comm::rdma::RdmaInfo &, pto::comm::rdma::RdmaMemInfo *);
+inline WorkspaceMutation mutate_workspace = nullptr;
 inline int providers = 0;
 inline pto::comm::rdma::WorkspaceConfig last_config;
 inline bool device_only_counters = false;
@@ -97,6 +99,7 @@ public:
         auto *memory = reinterpret_cast<RdmaMemInfo *>(header.memPtr);
         for (uint32_t peer = 0; peer < config.rankCount; ++peer)
             memory[peer] = {config.symmetricSize, config.peerSymAddrs[peer], 1, 2};
+        if (rdma_fixture::mutate_workspace != nullptr) rdma_fixture::mutate_workspace(header, memory);
         return WorkspaceInitResult::READY;
     }
 

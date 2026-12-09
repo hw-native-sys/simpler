@@ -18,6 +18,7 @@
 #include <pto/comm/async/rdma/rdma_device_common.hpp>
 
 #include "comm/async/backends/rdma/completion.h"
+#include "platform_comm/async/backends/rdma/request.h"
 #include "platform_comm/async/writer.h"
 
 #if defined(PTO_RDMA_SUPPORTED)
@@ -27,39 +28,6 @@
 
 namespace simpler::comm::async {
 namespace rdma {
-
-enum class Operation : uint8_t {
-    TGET = 0,
-    TPUT = 1,
-};
-
-template <typename Dst, typename Src, typename Scratch>
-struct Request {
-    Operation operation{Operation::TGET};
-    Dst dst;
-    Src src;
-    Scratch scratch;
-    __gm__ uint8_t *workspace{nullptr};
-    uint32_t peer_rank{0};
-    uint32_t local_rank{0};
-    uint32_t sync_id{0};
-};
-
-template <typename Dst, typename Src, typename Scratch>
-inline __aicore__ Request<Dst, Src, Scratch> tget(
-    const Dst &dst, const Src &src, const Scratch &scratch, __gm__ uint8_t *workspace, uint32_t peer_rank,
-    uint32_t local_rank, uint32_t sync_id = 0
-) {
-    return Request<Dst, Src, Scratch>{Operation::TGET, dst, src, scratch, workspace, peer_rank, local_rank, sync_id};
-}
-
-template <typename Dst, typename Src, typename Scratch>
-inline __aicore__ Request<Dst, Src, Scratch> tput(
-    const Dst &dst, const Src &src, const Scratch &scratch, __gm__ uint8_t *workspace, uint32_t peer_rank,
-    uint32_t local_rank, uint32_t sync_id = 0
-) {
-    return Request<Dst, Src, Scratch>{Operation::TPUT, dst, src, scratch, workspace, peer_rank, local_rank, sync_id};
-}
 
 // A deferred ISA error carries its status in expected_value and has no workspace to poll.
 inline __aicore__ CompletionToken decode_event_token(uint64_t handle, uint64_t workspace) {
@@ -110,7 +78,7 @@ submit_request(Writer &writer, const Event &event, uint64_t workspace, uint32_t 
 
 #if defined(PTO_RDMA_SUPPORTED)
 template <typename Writer, typename Dst, typename Src, typename Scratch>
-inline __aicore__ SubmitResult submit_request(Writer &writer, Request<Dst, Src, Scratch> request) {
+inline __aicore__ SubmitResult submit_request(Writer &writer, RdmaRequestDescriptor<Dst, Src, Scratch> request) {
     pto::comm::AsyncSession session;
     if (!pto::comm::BuildAsyncSession<pto::comm::DmaEngine::RDMA>(
             request.scratch, request.workspace, request.local_rank, session, request.sync_id
@@ -120,10 +88,10 @@ inline __aicore__ SubmitResult submit_request(Writer &writer, Request<Dst, Src, 
         return {SubmitState::REJECTED, SIMPLER_ERROR_ASYNC_COMPLETION_INVALID, 0, 0};
     }
     pto::comm::AsyncEvent event;
-    if (request.operation == Operation::TGET) {
-        event = pto::comm::TGET_ASYNC<pto::comm::DmaEngine::RDMA>(request.dst, request.src, session, request.peer_rank);
-    } else {
+    if (request.op == RdmaOp::TPUT) {
         event = pto::comm::TPUT_ASYNC<pto::comm::DmaEngine::RDMA>(request.dst, request.src, session, request.peer_rank);
+    } else {
+        event = pto::comm::TGET_ASYNC<pto::comm::DmaEngine::RDMA>(request.dst, request.src, session, request.peer_rank);
     }
     const SubmitResult result = submit_request(
         writer, event, reinterpret_cast<uint64_t>(request.workspace), static_cast<uint32_t>(pto::comm::DmaEngine::RDMA)
