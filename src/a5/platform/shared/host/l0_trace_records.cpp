@@ -17,7 +17,6 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
-#include <iterator>
 #include <limits>
 #include <map>
 #include <optional>
@@ -53,73 +52,54 @@ static bool write_l0_events_json(
     std::ofstream out(temp.path, std::ios::trunc);
     if (!raw || !out) return false;
 
-    out << "{\"format\":\"simpler_a5_l0_events_v1\",\"run_epoch\":" << run_epoch
+    out << "{\"format\":\"simpler_a5_l0_events_v2\",\"run_epoch\":" << run_epoch
         << ",\"physical_core_id\":" << physical_core_id << ",\"raw_file\":\"" << raw_path.filename().string()
         << "\",\"raw_bytes\":" << raw_bytes << ",\"system_counter_frequency_hz\":" << PLATFORM_PROF_SYS_CNT_FREQ
         << ",\"core_frequency_hz\":" << core_frequency_hz << ",\"core_frequency_source\":\""
         << (core_frequency_hz != 0 ? "hal_rated" : "unavailable") << '"'
-        << ",\"time_domains\":{\"anchor_syscnt\":\"system_counter_ticks\",\"elapsed_cycles\":\"core_cycles_since_"
-           "anchor\"}"
-        << ",\"event_kinds\":{\"0\":\"start_stamp\",\"1\":\"state\",\"2\":\"mark_stamp\",\"3\":\"unknown\",\"4\":\"end_"
-           "flag\"}"
-        << ",\"state_lanes\":[\"SCALAR\",\"VECTOR\",\"CUBE\",\"MTE1\",\"MTE2\",\"MTE3\",\"FIXP\"]"
-        << ",\"payload_semantics\":{\"state\":\"busy_mask_low_7_bits\",\"mark_stamp\":\"mark_id\"}"
-        << ",\"event_columns\":[\"anchor_syscnt\",\"elapsed_cycles\",\"kind\",\"block_id\",\"payload\",\"ctrl_type\","
-           "\"raw_word\"]"
         << ",\"busy_interval_columns\":[\"anchor_syscnt\",\"start_cycles\",\"end_cycles\",\"lane\",\"block_id\",\"clip_"
            "flags\"]"
            ",\"busy_intervals\":[";
     std::array<uint8_t, 64u << 10> bytes{};
-    const auto decode_pass = [&](L0TraceDecoder &decoder, auto &&emit) {
-        while (raw) {
-            raw.read(reinterpret_cast<char *>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
-            const auto count = raw.gcount();
-            if (count <= 0) break;
-            decoder.feed(bytes.data(), static_cast<size_t>(count), emit);
-            if (!out) break;
-        }
-        return raw.eof() && out.good();
-    };
     L0BusyIntervalBuilder intervals;
-    L0TraceDecoder interval_decoder;
+    L0TraceDecoder decoder;
     uint64_t interval_count = 0;
+    const auto write_nullable_integer = [&](const auto &value) {
+        if (value) out << *value;
+        else out << "null";
+    };
     const auto emit_interval = [&](const L0BusyInterval &interval) {
         if (interval_count++ != 0) out << ',';
-        out << '[' << interval.anchor_syscnt << ',' << interval.start_cycles << ',' << interval.end_cycles << ','
-            << static_cast<unsigned int>(interval.lane) << ',' << interval.block_id << ','
-            << static_cast<unsigned int>(interval.clip_flags) << ']';
+        out << '[';
+        write_nullable_integer(interval.anchor_syscnt);
+        out << ',' << interval.start_cycles << ',' << interval.end_cycles << ','
+            << static_cast<unsigned int>(interval.lane) << ',';
+        write_nullable_integer(interval.block_id);
+        out << ',' << static_cast<unsigned int>(interval.clip_flags) << ']';
     };
-    const bool first_pass_ok = decode_pass(interval_decoder, [&](const L0TraceEvent &event) {
-        intervals.accept(event, emit_interval);
-    });
-    interval_decoder.finish();
+    while (raw && out) {
+        raw.read(reinterpret_cast<char *>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+        const auto count = raw.gcount();
+        if (count <= 0) break;
+        decoder.feed(bytes.data(), static_cast<size_t>(count), [&](const L0TraceEvent &event) {
+            intervals.accept(event, emit_interval);
+        });
+    }
+    if (!raw.eof() || !out) return false;
     const auto &interval_stats = intervals.finish(emit_interval);
-    if (!first_pass_ok) return false;
+    const auto &stats = decoder.finish();
     out << "],\"interval_count\":" << interval_count
         << ",\"interval_stats\":{\"clipped_start\":" << interval_stats.clipped_start
-        << ",\"clipped_end\":" << interval_stats.clipped_end << "},\"events\":[";
-    raw.clear();
-    raw.seekg(0);
-    if (!raw || !out) return false;
-    L0TraceDecoder decoder;
-    uint64_t event_count = 0;
-    const bool second_pass_ok = decode_pass(decoder, [&](const L0TraceEvent &event) {
-        if (event_count++ != 0) out << ',';
-        out << '[' << event.anchor_syscnt << ',' << event.elapsed_cycles << ',' << static_cast<unsigned int>(event.kind)
-            << ',' << event.block_id << ',' << event.payload << ',' << static_cast<unsigned int>(event.ctrl_type) << ','
-            << event.raw_word << ']';
-    });
-    const auto &stats = decoder.finish();
-    out << "],\"event_count\":" << event_count << ",\"stats\":{\"start_stamps\":" << stats.start_stamps
-        << ",\"states\":" << stats.states << ",\"mark_stamps\":" << stats.mark_stamps
-        << ",\"unknown\":" << stats.unknown << ",\"fillers\":" << stats.fillers
-        << ",\"unexpected_fillers\":" << stats.unexpected_fillers << ",\"end_flags\":" << stats.end_flags
-        << ",\"malformed_start_groups\":" << stats.malformed_start_groups
+        << ",\"clipped_end\":" << interval_stats.clipped_end << "},\"stats\":{\"start_stamps\":" << stats.start_stamps
+        << ",\"states\":" << stats.states << ",\"relative_states\":" << stats.relative_states
+        << ",\"mark_stamps\":" << stats.mark_stamps << ",\"unknown\":" << stats.unknown
+        << ",\"fillers\":" << stats.fillers << ",\"unexpected_fillers\":" << stats.unexpected_fillers
+        << ",\"end_flags\":" << stats.end_flags << ",\"malformed_start_groups\":" << stats.malformed_start_groups
         << ",\"words_without_start\":" << stats.words_without_start << ",\"trailing_bytes\":" << stats.trailing_bytes
         << ",\"incomplete_start_groups\":" << stats.incomplete_start_groups
         << ",\"structurally_complete\":" << (stats.structurally_complete() ? "true" : "false") << "}}\n";
     out.close();
-    if (!second_pass_ok || !out) return false;
+    if (!out) return false;
     std::filesystem::rename(temp.path, json_path, ec);
     return !ec;
 }
