@@ -98,8 +98,8 @@ def check_probe(worker, path, buffers, tensors, mode, native, token, owner):
             ]
     memory = json.loads((path / "wse_sram.json").read_text())
     queues = [section for section in memory["sections"] if section["kind"] == 9]
-    # Each native Work row includes its chip-sync Block join condition.
-    assert sum(section["bytes"] for section in queues) == 2 * blocks * 64
+    # Each 88-byte Work row carries Block join and system-group binding fields.
+    assert sum(section["bytes"] for section in queues) == 2 * blocks * 88
     for section in memory["sections"]:
         core = memory["cores"][section["owner"]]
         assert core["runtime_base"] <= section["address"]

@@ -27,13 +27,16 @@ struct WseKernelLaunch {
     std::vector<WseBlockArguments> blocks;
 };
 struct WseLaunchRecords {
+    std::unordered_map<uint32_t, std::vector<wse::GroupMember>> groups;
     std::unordered_map<uint32_t, WseKernelLaunch> ordinary;
     std::unordered_map<uint64_t, std::unordered_map<uint32_t, WseKernelLaunch>> graphs;
 };
 struct WseLaunchState {
-    explicit WseLaunchState(const std::vector<wse::GlobalMemoryWindow> &windows) :
-        global_windows(windows) {}
+    explicit WseLaunchState(const std::vector<wse::GlobalMemoryWindow> &windows, uint32_t device) :
+        global_windows(windows),
+        device_id(device) {}
     const std::vector<wse::GlobalMemoryWindow> &global_windows;
+    uint32_t device_id;
     std::mutex launches_mutex;
     WseLaunchRecords launches;
 };

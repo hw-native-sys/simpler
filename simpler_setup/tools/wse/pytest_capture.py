@@ -14,6 +14,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from .memory_capture import dispatch_files
 from .runner import capture_directory, case_directory, round_commands, run_capture
 
 
@@ -52,7 +53,9 @@ class _ChipCapture:
         from .capture_export import export_capture  # noqa: PLC0415
 
         level = pyfuncitem.config.getoption("--enable-chip-swimlane")
-        if (output / "chip_swimlane_records.json").is_file() or any(output.glob("rank*/d*/chip_swimlane_records.json")):
+        if (output / "chip_swimlane_records.json").is_file() or any(
+            dispatch_files(output, "chip_swimlane_records.json")
+        ):
             export_capture(output, memory=False, sync=False, chip_level=level)
             reporter = pyfuncitem.config.pluginmanager.getplugin("terminalreporter")
             if reporter:

@@ -41,6 +41,7 @@ public:
     MemoryWindow window(int32_t core) const;
     SramRegion sync_region() const;
     uint32_t core_count() const;
+    std::optional<DeviceGroup> device_group() const { return group_; }
     std::vector<uint64_t> configuration() const;
     std::vector<uint64_t> info(uint32_t core) const;
     void check_application(uint64_t address, uint64_t bytes) const;

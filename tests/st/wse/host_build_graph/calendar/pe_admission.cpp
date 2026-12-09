@@ -120,13 +120,23 @@ int main() {
     wire.placements[1].thread_num = 1;
     wire.node.sync_start = 1;
     admit("synchronous_pair");
-    // This pair needs two words (completion and arrivals). One word must fail at bind.
+    // The reusable start barrier needs no sync word; this pair needs only completion storage.
     sync_region.reserve = sizeof(uint32_t);
     sync_region.runtime_base = sync_region.base + sync_region.capacity - sync_region.reserve;
     std::vector<WseSyncWord> words;
     wse::HostCalendarSyncLayout layout{sync_region, words};
     auto binding = layout.binding();
     char sync_error[256]{};
+    auto *pair = wse_create_run_with_gm_windows(
+        &descriptor, 2, 1, regions, 2, nullptr, 0, &binding, 0, sync_error, sizeof(sync_error)
+    );
+    if (!pair || words.size() != 1) return 1;
+    wse_destroy_run(pair);
+    sync_region.reserve = 0;
+    sync_region.runtime_base = sync_region.base + sync_region.capacity;
+    layout.memory = sync_region;
+    words.clear();
+    binding = layout.binding();
     auto *overflow = wse_create_run_with_gm_windows(
         &descriptor, 2, 1, regions, 2, nullptr, 0, &binding, 0, sync_error, sizeof(sync_error)
     );

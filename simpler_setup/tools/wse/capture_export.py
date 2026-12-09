@@ -9,10 +9,12 @@
 """Export the requested WSE evidence from one workload launch."""
 
 import json
+from itertools import chain
 from pathlib import Path
 
 from . import memory_capture, memory_report, whole_run
 from .calendar_recording import read_recording
+from .group_trace import append_barrier_events
 from .memory_events import append_memory_events
 from .swimlane import _physical_tracks, generate_wse_trace, load_task_names
 
@@ -91,14 +93,25 @@ def _native_trace(capture):
     }
 
 
-def build_trace(directory, capture, chip_level):
+def build_trace(directory, capture, chip_level, *, barriers=True, folders=None):
     """Build a trace for one Device. A nonzero level requires same-launch scheduler records."""
     if chip_level:
         maps = list(directory.glob("name_map*.json"))
         names = load_task_names(maps[0]) if len(maps) == 1 else {}
-        trace = generate_wse_trace(
-            read_recording(directory / "chip_swimlane_records.json"), chip_level, task_names=names
-        )
+        records = memory_capture.local_chip_records(directory, capture["capture_id"]) if capture is not None else []
+        paths = records or [directory / "chip_swimlane_records.json"]
+        traces = (generate_wse_trace(read_recording(p), chip_level, task_names=names) for p in paths)
+        trace = next(traces)
+        if len(paths) > 1:
+            trace = _join_local_chip_traces(trace, traces)
+        elif capture is not None and not records:
+            scopes = capture.get("kernel_scope_count", len(capture.get("kernel_scopes", ())))
+            kernels = sum(e.get("cat") == "wse.kernel" and e["ph"] == "X" for e in trace["traceEvents"])
+            if kernels < scopes:
+                raise ValueError(
+                    f"Only {kernels} chip kernel intervals remain for {scopes} captured invocations. "
+                    "Rerun the workload to retain the missing dispatch recordings."
+                )
     elif "activity" in capture:
         trace = whole_run.observation_trace(capture)
     else:
@@ -114,7 +127,51 @@ def build_trace(directory, capture, chip_level):
         append_memory_events(
             trace, capture, capture.get("mode") if memory else "none", _read(labels) if labels.is_file() else None
         )
+    if barriers and sync:
+        append_barrier_events(trace, directory, capture, folders=folders)
     return trace
+
+
+def _join_local_chip_traces(first, remaining):
+    """Place successive L2 dispatches on their physical tracks using the common Host clock."""
+    meta = first["metadata"].copy()
+    meta.pop("run_epoch")
+    origins, epochs, metadata_events, events = [], set(), set(), []
+    last_flow = 0
+    for trace in chain([first], remaining):
+        current = trace["metadata"]
+        if any(
+            current.get(k) != meta.get(k)
+            for k in ("memory_capture_id", "device_clock_domain", "core_count", "pes_per_core", "chip_swimlane_level")
+        ):
+            raise ValueError("L2 dispatches have different capture IDs, clocks or topology")
+        epoch = current["run_epoch"]
+        if epoch in epochs:
+            raise ValueError(f"duplicate L2 chip dispatch epoch {epoch}")
+        epochs.add(epoch)
+        start = current["timeline_origin_ns"]
+        if start:
+            origins.append(start)
+        flow_offset = last_flow
+        for event in trace["traceEvents"]:
+            if event["ph"] == "M":
+                key = event["pid"], event.get("tid"), event["name"]
+                if key in metadata_events:
+                    continue
+                metadata_events.add(key)
+            else:
+                event["ts"] = start + round(event["ts"] * 1000)
+                event.setdefault("args", {})["run_epoch"] = epoch
+                if "id" in event:
+                    event["id"] += flow_offset
+                    last_flow = max(last_flow, event["id"])
+            events.append(event)
+    origin = min(origins, default=0)
+    for event in events:
+        if "ts" in event:
+            event["ts"] = (event["ts"] - origin) / 1000
+    meta.update(timeline_origin_ns=origin, run_epochs=sorted(epochs))
+    return {"metadata": meta, "traceEvents": events, "displayTimeUnit": "ns"}
 
 
 def export_capture(directory, *, memory, sync, chip_level):
@@ -137,7 +194,7 @@ def export_capture(directory, *, memory, sync, chip_level):
     if (
         capture is None
         and not (directory / "chip_swimlane_records.json").is_file()
-        and any(directory.glob("rank*/d*/chip_swimlane_records.json"))
+        and any(memory_capture.dispatch_files(directory, "chip_swimlane_records.json"))
     ):
         from .device_export import export_chip_devices  # noqa: PLC0415
 

@@ -1,0 +1,129 @@
+# Copyright (c) PyPTO Contributors.
+# This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+# CANN Open Software License Agreement Version 2.0 (the "License").
+# Please refer to the License for details. You may not use this file except in compliance with the License.
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+# INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+# See LICENSE in the root of the software repository for the full text of the License.
+# -----------------------------------------------------------------------------------------------------------
+"""Barrier success requires same-dispatch kernels, all members and real releases."""
+
+import json
+
+import pytest
+
+from simpler_setup.tools.wse.group_trace import generate_group_trace
+
+
+def recording(run=1):
+    identity = dict(
+        owner_instance_id="0700000000000000",
+        host_pid=1000,
+        run_id=run,
+        run_epoch=10 + run,
+        endpoint_dispatch_id=run,
+        pipeline_generation=run,
+        pipeline_slot=0,
+        chip_rank=0,
+        local_capture_index=run - 1,
+        task_slot=0,
+        group_index=0,
+        group_size=1,
+        device_id=3,
+    )
+    header = dict(record="header", version=1, clock="CLOCK_MONOTONIC", capture_id="capture", **identity)
+    rows = []
+
+    def event(kind, phase, rank, stamp):
+        rows.append(
+            dict(
+                record="event",
+                kind=kind,
+                phase=phase,
+                monotonic_ns=stamp + run * 100,
+                task_id=0,
+                block_idx=rank,
+                core_id=(2, 6)[rank],
+                pe_id=(1, 3)[rank],
+                group_id=0,
+                group_generation=1,
+                epoch=1,
+                rank=rank,
+                member_count=2,
+                **identity,
+            )
+        )
+
+    for kind, phase, stamps in (
+        ("startup", "arrive", (10, 18)),
+        ("startup", "release", (20, 21)),
+        ("kernel", "begin", (30, 32)),
+        ("group", "arrive", (40, 45)),
+        ("group", "release", (50, 51)),
+        ("kernel", "end", (80, 82)),
+    ):
+        for rank, stamp in enumerate(stamps):
+            event(kind, phase, rank, stamp)
+    return header, rows
+
+
+def write(directory, header, rows, *, footer=True):
+    for seq, row in enumerate(rows):
+        row["seq"] = seq
+    records = [header, *rows]
+    if footer:
+        records.append(dict(record="footer", events=len(rows)))
+    path = directory / f"wse_barriers.run{header['run_id']}.jsonl"
+    path.write_text("\n".join(json.dumps(r) for r in records) + "\n")
+
+
+def test_last_arrival_startup_and_kernel_share_physical_tracks(tmp_path):
+    write(tmp_path, *recording())
+    trace = generate_group_trace(tmp_path)
+    assert trace["metadata"]["status"] == "complete"
+    assert trace["metadata"]["startup_rounds"] == trace["metadata"]["barrier_rounds"] == 1
+    events = trace["traceEvents"]
+    tracks = {(e["pid"], e["tid"]) for e in events if e.get("cat") == "wse.kernel"}
+    waits = [e for e in events if e.get("cat") == "wse.sync.barrier"]
+    assert {(e["pid"], e["tid"]) for e in waits} == tracks
+    last = [e for e in waits if e["args"]["last_arrival"]]
+    assert len(last) == 2 and all((e["args"]["core_id"], e["args"]["pe_id"]) == (6, 3) for e in last)
+    assert {e["args"]["phase"] for e in waits} == {"startup", "kernel"}
+    assert all("Device" in e["args"]["name"] for e in events if e["name"] == "process_name")
+
+
+@pytest.mark.parametrize("fault", ["missing-release", "wrong-run-kernel", "missing-footer"])
+def test_faults_are_preserved_and_not_rendered_as_success(tmp_path, fault):
+    header, rows = recording()
+    if fault == "missing-release":
+        rows = [r for r in rows if not (r["kind"] == "group" and r["phase"] == "release" and r["rank"] == 1)]
+    elif fault == "wrong-run-kernel":
+        for row in rows:
+            if row["kind"] == "kernel":
+                row["run_id"] = 99
+    write(tmp_path, header, rows, footer=fault != "missing-footer")
+    trace = generate_group_trace(tmp_path)
+    assert trace["metadata"]["status"] == ("mismatched" if fault == "wrong-run-kernel" else "incomplete")
+    assert trace["metadata"]["diagnostics"]
+    if fault != "missing-footer":
+        assert not any(e.get("name") == "Group barrier release" for e in trace["traceEvents"])
+
+
+def test_shared_prefix_retains_separate_dispatches(tmp_path):
+    write(tmp_path, *recording(1))
+    write(tmp_path, *recording(2))
+    trace = generate_group_trace(tmp_path)
+    assert trace["metadata"]["status"] == "complete"
+    assert trace["metadata"]["dispatches"] == 2
+    assert trace["metadata"]["kernel_intervals"] == 4
+    assert trace["metadata"]["barrier_rounds"] == 2
+    assert {e["args"]["run_id"] for e in trace["traceEvents"] if e.get("cat") == "wse.kernel"} == {1, 2}
+
+
+def test_wrong_dispatch_sidecar_cannot_supply_kernels(tmp_path):
+    header, rows = recording()
+    write(tmp_path, header, rows)
+    (tmp_path / "dispatch_identity.json").write_text(json.dumps({"run_id": 99}))
+    trace = generate_group_trace(tmp_path)
+    assert trace["metadata"]["status"] == "mismatched"
+    assert trace["metadata"]["kernel_intervals"] == 0

@@ -25,4 +25,11 @@ rt_global_tensor(uint32_t domain_id, uint64_t byte_offset, const uint32_t *shape
     if (ctx->ops->is_fatal(ctx)) return {};
     return static_cast<const WseOrchOps *>(ctx->ops)->global_tensor(ctx, domain_id, byte_offset, shape, ndims, dtype);
 }
+static inline uint32_t rt_wse_device_id() {
+    return static_cast<const WseOrchOps *>(current_orch_context()->ops)->device_id;
+}
+static inline void rt_define_wse_group(uint32_t id, const std::vector<wse::GroupMember> &members) {
+    auto *ctx = current_orch_context();
+    if (!ctx->ops->is_fatal(ctx)) static_cast<const WseOrchOps *>(ctx->ops)->define_group(ctx, id, members);
+}
 static inline int32_t rt_available_core_count() { return rt_available_cluster_count(); }

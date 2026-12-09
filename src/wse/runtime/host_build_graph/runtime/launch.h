@@ -9,6 +9,7 @@
  * -----------------------------------------------------------------------------------------------------------
  */
 #pragma once
+#include "wse/barrier_trace.h"
 
 #include <cstdint>
 #include <cstddef>
@@ -24,6 +25,7 @@ struct WseBlockPlan {
     uint32_t core_id, thread_num;
     uint32_t thread_pes[WSE_PE_PER_CORE];
     uint32_t tensor_count, scalar_count;
+    uint32_t group_mask;
     uint64_t tensors_offset, scalars_offset;
 };
 
@@ -49,6 +51,12 @@ struct CalendarRow {
 };
 }  // namespace wse
 
+struct WseGroupPlan {
+    uint32_t id, member_count;
+    uint64_t members_offset;
+};
+static_assert(std::is_trivially_copyable_v<WseGroupPlan> && std::is_standard_layout_v<WseGroupPlan>);
+
 struct WseGraphDescriptor {
     SchedulerGraphView graph;
     uint64_t nodes_address;
@@ -60,6 +68,8 @@ struct WseGraphDescriptor {
     // Each (Core, PE) queue holds uint32_t indices into the Core Block rows.
     uint64_t pe_calendar_indices_offset, pe_calendar_rows_offset;
     uint32_t pe_calendar_row_count;
+    uint32_t group_count;
+    uint64_t groups_offset;
 };
 
 enum class WseEventKind : uint32_t {
@@ -150,12 +160,14 @@ WseRun *wse_create_run_with_gm_windows(
     const WseGraphDescriptor *, uint32_t cores, uint64_t epoch, const wse::SramRegion *, uint32_t region_count,
     const wse::SramAllocation *, uint32_t allocation_count, const WseCalendarBinding *sync, uint32_t swimlane_level,
     char *error, size_t error_size, const wse::DmaPort *dma_ports = nullptr,
-    const wse::GlobalMemoryWindow *global_windows = nullptr, size_t global_window_count = 0
+    const wse::GlobalMemoryWindow *global_windows = nullptr, size_t global_window_count = 0,
+    const wse::GroupPort *groups = nullptr, const wse::BarrierTracePort *trace = nullptr
 );
 uint64_t wse_runtime_used(const WseRun *, uint32_t core);
 const WseMemorySection *wse_memory_sections(const WseRun *, uint64_t *count);
 uint64_t wse_control_address(const WseRun *, uint32_t core);
 void wse_destroy_run(WseRun *);
+void wse_cancel_run(WseRun *);
 int wse_execute_pe(WseRun *, uint32_t worker);
 // UINT32_MAX selects logical completions emitted during host preparation.
 const WseEvent *wse_run_events(const WseRun *, uint32_t worker, uint64_t *count);

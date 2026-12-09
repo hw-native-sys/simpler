@@ -12,7 +12,9 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
+#include <thread>
 #include <cstring>
 #include <memory>
 
@@ -105,6 +107,26 @@ struct NativeRunContext {
     bool runner_resources_owned{false};
     bool runner_reserved{false};
     bool runner_claimed{false};
+
+    bool peer_cancel_sent{false};
+    int poll_peer_cancel() {
+        if (!active_execution || !active_execution->prepared || peer_cancel_sent) return 0;
+        const int32_t *request = active_execution->prepared->peer_cancel_request;
+        if (!request || !__atomic_load_n(request, __ATOMIC_ACQUIRE)) return 0;
+        const int rc = runner->request_peer_cancel(descriptor.pipeline_slot, descriptor.run_epoch);
+        if (rc == 0) peer_cancel_sent = true;
+        return rc;
+    }
+    DrainOutcome drain_with_peer_cancel() {
+        if (active_execution->prepared && active_execution->prepared->peer_cancel_request) {
+            while (runner->poll_execution(*active_execution) == SIMPLER_NATIVE_RUN_POLL_NOT_READY) {
+                const int rc = poll_peer_cancel();
+                if (rc != 0) return DrainOutcome::device_error(rc);
+                std::this_thread::sleep_for(std::chrono::microseconds(50));
+            }
+        }
+        return runner->drain_execution(*active_execution);
+    }
 
     NativeRunIdentity identity() const {
         return NativeRunIdentity{

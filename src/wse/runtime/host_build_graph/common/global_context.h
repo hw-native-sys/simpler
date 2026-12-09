@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <stdexcept>
 #include "wse/dma_types.h"
+#include "wse/group_types.h"
 
 namespace wse {
 struct KernelSyncRegion {
@@ -32,4 +33,5 @@ struct GlobalContext {
     uint64_t sram_access_offset;
     wse::KernelSyncRegion kernel_sync;
     wse::DmaPort dma;
+    wse::GroupPort groups;
 };

@@ -1,5 +1,8 @@
 # WSE simulation
 
+For orchestration-defined groups and reusable in-kernel `group.sync()`, see
+[in-kernel groups](groups-and-peer-dma.md). Peer-Device SRAM DMA remains deferred.
+
 `wsesim` is a peer platform of `a2a3sim` and `a5sim`. It implements
 `host_build_graph` on the Host and a homogeneous Core/PE executor on the CPU.
 There is no AICPU component or WSE-specific Python binding. Applications use the
@@ -45,6 +48,13 @@ The device model is defined by
 The default has 36 Cores (Core 0 through Core 35), four PEs per Core, and 100 MiB SRAM per Core, including
 a 256 KiB runtime reservation. Change this build input and rebuild to use another
 fixed device model. Configuration is not changed through Python during execution.
+
+An alternate immutable build input can be selected with the CMake file parameter
+`SIMPLER_WSE_CONFIG_FILE`. Keep its build cache and runtime libraries separate
+from the default build. The L25 30-Core acceptance model and an explicit test
+build/run entry are documented in
+[WSE test configurations](../../../tests/st/wse/configs/README.md).
+The shared default remains 36 Cores.
 
 Worker initialization maps local SRAM, the GM domain shared by four Device IDs,
 and the two synchronization regions on each Device. At L2 the Host selects the initialized Device with
@@ -130,7 +140,7 @@ The WSE test runner and the Qwen decode example accept three independent switche
 | ------ | ------------ | ------ |
 | `--enable-chip-swimlane [0–4]` | PE kernel execution and the selected depth of calendar scheduling. Passing the switch alone selects 4. | `merged_swimlane.json` |
 | `--enable-memory-trace` | PTO and C++ accesses to local SRAM, remote SRAM and GM, Host copies, and DMA payloads. | The same Perfetto trace and `wse_memory_report.html` |
-| `--enable-sync-trace` | PE kernel loads, stores and atomics in the application synchronization SRAM. | The same Perfetto trace |
+| `--enable-sync-trace` | PE kernel loads, stores and atomics in application sync SRAM, plus startup, Block and Device-local Group barrier rounds. | The same Perfetto trace |
 
 For example, run the cross-core exchange with all three enabled.
 
@@ -142,7 +152,7 @@ python -m pytest tests/st/wse/host_build_graph/memory_access/test_memory_access.
 Memory and Sync use the AArch64 DynamoRIO SDK. Set `DYNAMORIO_ROOT` to the installed SDK or put its
 `bin64/drrun` on PATH. The runner builds the client and prints the artifact directory. A chip-only run
 uses the runtime recorder directly. Inspect tasks and physical PE tracks in Perfetto after the run.
-Calendar predecessor checks follow the chip level. The Sync switch controls synchronization inside kernels.
+Calendar predecessor checks follow the chip level. The Sync switch records startup barriers and synchronization inside kernels.
 Memory and Sync can also run on their own. The corresponding tracks then contain only their observations.
 
 Small recordings show individual operations. For large recordings the default view groups observations by

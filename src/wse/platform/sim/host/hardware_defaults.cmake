@@ -51,7 +51,10 @@ endfunction()
 
 function(simpler_configure_wse_hardware target)
     get_filename_component(platform_root "${CMAKE_CURRENT_SOURCE_DIR}/../.." ABSOLUTE)
-    set(config_file "${platform_root}/config/default_simulation.json")
+    set(SIMPLER_WSE_CONFIG_FILE "${platform_root}/config/default_simulation.json"
+        CACHE FILEPATH "Immutable WSE hardware configuration for this build")
+    get_filename_component(config_file "${SIMPLER_WSE_CONFIG_FILE}" ABSOLUTE
+        BASE_DIR "${CMAKE_SOURCE_DIR}")
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${config_file}")
     file(READ "${config_file}" config_json)
     foreach(section IN ITEMS hardware runtime)

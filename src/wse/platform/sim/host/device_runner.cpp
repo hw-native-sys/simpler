@@ -10,6 +10,7 @@
  */
 #include "device_runner.h"
 #include "dma_trace.h"
+#include "barrier_trace.h"
 #include <cstdlib>
 #include "calendar_sync_records.h"
 #include "host_build_graph/host/calendar_sync_layout.h"
@@ -51,10 +52,9 @@ bool write_calendar(
     const auto *pe_indices = reinterpret_cast<const uint32_t *>(base + descriptor.pe_calendar_indices_offset);
     const auto *pe_rows = reinterpret_cast<const uint32_t *>(base + descriptor.pe_calendar_rows_offset);
     const auto *nodes = reinterpret_cast<const WseNodePlan *>(descriptor.nodes_address);
-    std::vector<const WseSyncWord *> completions(descriptor.graph.task_count), arrivals(descriptor.graph.task_count);
+    std::vector<const WseSyncWord *> completions(descriptor.graph.task_count);
     for (uint64_t i = 0; i < word_count; ++i) {
         if (words[i].role == WseSyncRole::COMPLETION) completions[words[i].task] = &words[i];
-        if (words[i].role == WseSyncRole::GROUP_ARRIVAL) arrivals[words[i].task] = &words[i];
     }
     std::ofstream out(directory / "calendar.json");
     out << "{\"epoch\":" << epoch << ",\"cores\":[";
@@ -94,11 +94,7 @@ bool write_calendar(
                     if (j) out << ',';
                     wse::write_sync_word(out, *completions[waits[j]]);
                 }
-                if (arrivals[row.task]) {
-                    if (node.wait_count) out << ',';
-                    wse::write_sync_word(out, *arrivals[row.task]);
-                }
-                out << "]}";
+                out << "],\"sync_start\":" << (node.sync_start ? "true" : "false") << "}";
             }
             out << "]";
         }
@@ -148,15 +144,27 @@ struct DeviceRunner::ActiveRun {
     SimThreadStartGate startup;
     WseRun *state{nullptr};
     uint64_t epoch{0};
+    uint32_t pipeline_slot{0};
     uint64_t expected{0};
     std::chrono::steady_clock::time_point started;
     std::vector<std::thread> threads;
+    std::unique_ptr<wse::BarrierTrace> trace;
+    std::unique_ptr<wse::GroupRun> groups;
     void join() noexcept {
         for (auto &thread : threads)
             if (thread.joinable()) thread.join();
     }
 };
 
+void DeviceRunner::bind_group_memory(int32_t id) {
+    if (active_run_) throw std::logic_error("cannot rebind WSE group memory during a live run");
+    group_service_.reset();
+    sram_.bind_group_memory(id);
+    const auto group = sram_.device_group();
+    group_service_ = std::make_unique<wse::GroupService>(
+        group ? group->directory : "", group ? group->devices : std::vector<int32_t>{id}, sram_.core_count(), id
+    );
+}
 DeviceRunner::DeviceRunner() = default;
 DeviceRunner::DeviceRunner(wse::SramStorage::DeviceGroup group) :
     sram_(std::move(group)) {}
@@ -278,6 +286,7 @@ int DeviceRunner::ensure_binaries_loaded() {
     }
     create_run_ = reinterpret_cast<decltype(create_run_)>(dlsym(aicore_so_handle_, "wse_create_run_with_gm_windows"));
     destroy_run_ = reinterpret_cast<decltype(destroy_run_)>(dlsym(aicore_so_handle_, "wse_destroy_run"));
+    cancel_run_ = reinterpret_cast<decltype(cancel_run_)>(dlsym(aicore_so_handle_, "wse_cancel_run"));
     execute_pe_ = reinterpret_cast<decltype(execute_pe_)>(dlsym(aicore_so_handle_, "wse_execute_pe"));
     run_events_ = reinterpret_cast<decltype(run_events_)>(dlsym(aicore_so_handle_, "wse_run_events"));
     completed_tasks_ = reinterpret_cast<decltype(completed_tasks_)>(dlsym(aicore_so_handle_, "wse_completed_tasks"));
@@ -285,8 +294,8 @@ int DeviceRunner::ensure_binaries_loaded() {
     memory_sections_ = reinterpret_cast<decltype(memory_sections_)>(dlsym(aicore_so_handle_, "wse_memory_sections"));
     sync_records_ = reinterpret_cast<decltype(sync_records_)>(dlsym(aicore_so_handle_, "wse_sync_records"));
     control_address_ = reinterpret_cast<decltype(control_address_)>(dlsym(aicore_so_handle_, "wse_control_address"));
-    if (!create_run_ || !destroy_run_ || !execute_pe_ || !run_events_ || !completed_tasks_ || !runtime_used_ ||
-        !memory_sections_ || !control_address_ || !sync_records_) {
+    if (!create_run_ || !destroy_run_ || !cancel_run_ || !execute_pe_ || !run_events_ || !completed_tasks_ ||
+        !runtime_used_ || !memory_sections_ || !control_address_ || !sync_records_) {
         LOG_ERROR("WSE PE runtime is missing a required entry point");
         unload_executor();
         return PTO_RUNTIME_ERR_INTERNAL;
@@ -296,7 +305,7 @@ int DeviceRunner::ensure_binaries_loaded() {
 
 int DeviceRunner::prepare_execution(
     Runtime &runtime, const CallConfig &config, uint32_t slot, const NativeRunIdentity &identity,
-    std::unique_ptr<PreparedExecution> *out
+    const NativeRunDescriptor &native, std::unique_ptr<wse::GroupRun> admission, std::unique_ptr<PreparedExecution> *out
 ) {
     if (!out || *out || active_run_) return PTO_RUNTIME_ERR_INTERNAL;
     if (int rc = ensure_device_initialized(); rc != 0) return rc;
@@ -321,11 +330,29 @@ int DeviceRunner::prepare_execution(
     for (const auto &engine : dma_engines_)
         ports.push_back(engine->port());
     const auto binding = layout.binding();
+    wse::BarrierTracePort trace_port{};
+    const char *sync_capture = std::getenv("SIMPLER_WSE_CAPTURE_SYNC");
+    if (sync_capture && std::string_view(sync_capture) == "1" && std::getenv("SIMPLER_WSE_MEMORY_CAPTURE_ID")) {
+        run->trace = std::make_unique<wse::BarrierTrace>(config.output_prefix, native, device_id_);
+        trace_port = run->trace->port();
+    }
+    try {
+        run->groups =
+            group_service_->prepare(*descriptor, native, config.output_prefix, &trace_port, std::move(admission));
+    } catch (const std::exception &error) {
+        LOG_ERROR("WSE group admission rejected: %s", error.what());
+        if (config.output_prefix[0]) {
+            std::filesystem::create_directories(config.output_prefix);
+            std::ofstream(std::filesystem::path(config.output_prefix) / "wse_group_error.txt") << error.what() << "\n";
+        }
+        return PTO_RUNTIME_ERR_INTERNAL;
+    }
+    const auto group_port = run->groups ? run->groups->port() : wse::GroupPort{};
     char error[512]{};
     run->state = create_run_(
         descriptor, prepared->num_aicore / WSE_PE_PER_CORE, identity.run_epoch, regions.data(), regions.size(),
         allocations.data(), allocations.size(), &binding, config.enable_chip_swimlane, error, sizeof(error),
-        ports.data(), global_windows.data(), global_windows.size()
+        ports.data(), global_windows.data(), global_windows.size(), &group_port, &trace_port
     );
     if (!run->state) {
         if (config.output_prefix[0]) {
@@ -365,12 +392,15 @@ int DeviceRunner::prepare_execution(
             );
     }
     std::vector<uint64_t> used;
+    used.reserve(regions.size());
     for (uint32_t core = 0; core < regions.size(); ++core)
         used.push_back(runtime_used_(run->state, core));
     sram_.set_runtime_used(used);
     run->epoch = identity.run_epoch;
+    run->pipeline_slot = slot;
     run->expected = descriptor->expected_tasks;
     completion_.reset(prepared->num_aicore);
+    if (run->groups) run->groups->prepared();
     active_run_ = std::move(run);
     rollback.dismiss();
     *out = std::move(prepared);
@@ -396,6 +426,7 @@ WseLaunchTransactionResult DeviceRunner::launch_execution_impl(PreparedExecution
     });
     auto result = wse::launch_transaction(prepared.identity, std::move(permit), [&](LaunchProgressSink &) -> int {
         try {
+            if (run->groups) run->groups->await_ready(prepared.peer_cancel_request);
             for (int worker = 0; worker < prepared.num_aicore; ++worker) {
                 run->threads.push_back(create_thread(
                     [this, run, worker] {
@@ -405,7 +436,12 @@ WseLaunchTransactionResult DeviceRunner::launch_execution_impl(PreparedExecution
                     "wse-" + std::to_string(worker / WSE_PE_PER_CORE) + "-" + std::to_string(worker % WSE_PE_PER_CORE)
                 ));
             }
+        } catch (const std::exception &error) {
+            if (run->groups) run->groups->abort(error.what());
+            LOG_ERROR("WSE collective launch failed: %s", error.what());
+            return PTO_RUNTIME_ERR_INTERNAL;
         } catch (...) {
+            if (run->groups) run->groups->abort("WSE collective launch failed");
             return PTO_RUNTIME_ERR_INTERNAL;
         }
         return 0;
@@ -419,6 +455,13 @@ WseLaunchTransactionResult DeviceRunner::launch_execution_impl(PreparedExecution
 }
 
 int DeviceRunner::poll_execution(const ActiveExecution &) { return completion_.poll(); }
+
+int DeviceRunner::request_peer_cancel(uint32_t pipeline_slot, uint64_t run_epoch) {
+    if (!active_run_ || !run_epoch || active_run_->epoch != run_epoch || active_run_->pipeline_slot != pipeline_slot)
+        return PTO_RUNTIME_ERR_INVALID_STATE;
+    if (completion_.poll() == SIMPLER_NATIVE_RUN_POLL_NOT_READY) cancel_run_(active_run_->state);
+    return 0;
+}
 
 DrainOutcome DeviceRunner::drain_execution(ActiveExecution &active) {
     if (!active_run_ || !active.prepared) return DrainOutcome::device_error(PTO_RUNTIME_ERR_INTERNAL);
@@ -538,6 +581,7 @@ void DeviceRunner::cleanup_run() noexcept {
     sram_.reset_runtime_used();
 }
 void DeviceRunner::abandon_prepared_execution(PreparedExecution &) noexcept {
+    if (active_run_ && active_run_->groups) active_run_->groups->abort("WSE prepared collective was abandoned");
     completion_.abandon();
     cleanup_run();
 }
@@ -546,6 +590,7 @@ void DeviceRunner::unload_executor() {
     aicore_so_handle_ = nullptr;
     create_run_ = nullptr;
     destroy_run_ = nullptr;
+    cancel_run_ = nullptr;
     execute_pe_ = nullptr;
     run_events_ = nullptr;
     completed_tasks_ = nullptr;
@@ -557,7 +602,9 @@ void DeviceRunner::unload_executor() {
     aicore_so_path_.clear();
 }
 int DeviceRunner::finalize() {
+    if (active_run_ && active_run_->groups) active_run_->groups->abort("WSE device context is closing");
     cleanup_run();
+    group_service_.reset();
     if (device_id_ == -1 && aicore_so_handle_ == nullptr) return 0;
     release_callable_state();
 

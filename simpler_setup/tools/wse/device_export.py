@@ -14,6 +14,7 @@ from html import escape
 
 from . import gm_report, memory_capture, whole_run
 from .capture_export import build_trace
+from .group_trace import append_barrier_events
 from .memory_events import _dispatch_capture, append_memory_events
 
 
@@ -39,7 +40,7 @@ def _local_pids(directory, capture):
 
 def _dispatches(directory, pids=None):
     dispatches = defaultdict(list)
-    for sidecar in sorted(directory.glob("rank*/d*/dispatch_identity.json")):
+    for sidecar in sorted(memory_capture.dispatch_files(directory, "dispatch_identity.json")):
         folder = sidecar.parent
         identity = json.loads(sidecar.read_bytes())
         device = memory_capture._uint(json.loads((folder / "wse_sram.json").read_bytes()), "device_id")
@@ -65,9 +66,11 @@ def _merged(parts, capture_id, settings):
         ),
         default=0,
     )
-    events, ids, seen = [], {}, set()
+    events, ids, seen, barriers = [], {}, set(), []
     for device, identity, trace in parts:
         meta = trace["metadata"]
+        if "barrier_evidence" in meta:
+            barriers.append({"device_id": device, **identity, **meta["barrier_evidence"]})
         if meta.get("device_clock_domain") != "host_monotonic_ns" or meta.get("memory_capture_id") != capture_id:
             raise ValueError("Device timeline has a different launch or clock")
         source = trace["traceEvents"]
@@ -116,6 +119,7 @@ def _merged(parts, capture_id, settings):
             "timeline_origin_ns": origin,
             "memory_capture_id": capture_id,
             "dfx": settings,
+            "barrier_evidence": barriers,
         },
     }
 
@@ -166,6 +170,8 @@ def _chip_parts(stream, dispatches, capture, chip_level, labels):
     for folder, identity in dispatches:
         trace = build_trace(folder, None, chip_level)
         trace["metadata"].update(device_id=device, dispatch_identity=identity)
+        if stream["sync_capture"]:
+            append_barrier_events(trace, folder, stream, folders=[folder])
         if compact:
             enriched = _compact_dispatch(stream, invocations, trace)
         else:
@@ -228,8 +234,14 @@ def export_devices(directory, capture, *, memory, sync, chip_level):
             raise ValueError("Device observations have a different launch or clock")
         scopes = stream["kernel_scope_count"] if compact else len(stream["kernel_scopes"])
         host_copies = any(r["actor"] == "host" for r in stream.get("accesses", ()))
-        observed = compact or host_copies or (not chip_level and scopes)
-        native = build_trace(directory, stream, 0) if observed else None
+        observed = compact or host_copies or (not chip_level and (scopes or sync))
+        native = (
+            build_trace(
+                directory, stream, 0, barriers=not chip_level, folders=[folder for folder, _ in dispatches[device]]
+            )
+            if observed
+            else None
+        )
         if native is not None:
             parts.append((device, {}, native if not chip_level or compact else _host_tracks(native)))
         if chip_level:

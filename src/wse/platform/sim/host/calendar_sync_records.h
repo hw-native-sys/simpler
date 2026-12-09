@@ -19,8 +19,6 @@ inline const char *sync_role_name(WseSyncRole role) {
         return "completion";
     case WseSyncRole::BLOCK_JOIN:
         return "block_join";
-    case WseSyncRole::GROUP_ARRIVAL:
-        return "group_arrival";
     case WseSyncRole::PREDECESSOR:
         return "predecessor";
     }

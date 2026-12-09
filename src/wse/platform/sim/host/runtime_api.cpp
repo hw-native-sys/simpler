@@ -969,14 +969,6 @@ int simpler_prepare_run(
         return PTO_RUNTIME_ERR_INTERNAL;
     }
     WseHostRunner *runner = static_cast<WseHostRunner *>(ctx);
-    if (!runner->has_callable(callable_id)) {
-        LOG_ERROR("simpler_prepare_run: callable_id=%d not registered", callable_id);
-        return PTO_RUNTIME_ERR_INTERNAL;
-    }
-    if (!runner->can_accept_run()) {
-        LOG_ERROR("simpler_prepare_run: runner is poisoned by an uncertain partial launch");
-        return PTO_RUNTIME_ERR_INTERNAL;
-    }
     uint64_t magic = 0;
     std::memcpy(&magic, runtime, sizeof(magic));
     if (magic == SimNativeRunContext::kMagic) {
@@ -998,6 +990,15 @@ int simpler_prepare_run(
     const uint64_t trace_inv = STRACE_ALLOC_INV();
     const long long trace_start_ns = STRACE_NOW_NS();
     try {
+        auto admission = runner->begin_submission(*descriptor);
+        if (!runner->has_callable(callable_id)) {
+            LOG_ERROR("simpler_prepare_run: callable_id=%d not registered", callable_id);
+            return PTO_RUNTIME_ERR_INTERNAL;
+        }
+        if (!runner->can_accept_run()) {
+            LOG_ERROR("simpler_prepare_run: runner is poisoned by an uncertain partial launch");
+            return PTO_RUNTIME_ERR_INTERNAL;
+        }
         capture_scope.emplace(config->enable_dep_gen != 0);
         const PipelineContract *contract = get_pipeline_contract();
         const RegionBanks banks = contract != nullptr ?
@@ -1072,8 +1073,8 @@ int simpler_prepare_run(
         {
             STRACE("chip.run.prepare_execution");
             rc = runner->prepare_execution(
-                *state->runtime, state->config, state->descriptor.pipeline_slot, state->identity(),
-                &state->prepared_execution
+                *state->runtime, state->config, state->descriptor.pipeline_slot, state->identity(), state->descriptor,
+                std::move(admission), &state->prepared_execution
             );
         }
         if (rc != 0) return cleanup_failed_prepare(state, rc);
@@ -1088,6 +1089,17 @@ int simpler_prepare_run(
         publish_released_preparation(runtime, descriptor->run_epoch);
         return PTO_RUNTIME_ERR_INTERNAL;
     }
+}
+
+int simpler_bind_peer_cancel(DeviceContextHandle ctx, RuntimeHandle runtime, const int32_t *request) {
+    auto *state = native_run_context(ctx, runtime, "simpler_bind_peer_cancel");
+    if (!state || !request || state->phase.load(std::memory_order_acquire) != NativeRunPhase::Prepared ||
+        !state->prepared_execution)
+        return PTO_RUNTIME_ERR_INVALID_STATE;
+    auto &bound = state->prepared_execution->peer_cancel_request;
+    if (bound && bound != request) return PTO_RUNTIME_ERR_INVALID_STATE;
+    bound = request;
+    return 0;
 }
 
 int simpler_launch_run(DeviceContextHandle ctx, RuntimeHandle runtime) {
@@ -1177,6 +1189,8 @@ int simpler_progress_run_observation(DeviceContextHandle ctx, RuntimeHandle runt
             return 0;
         }
         if (state->active_execution == nullptr) return PTO_RUNTIME_ERR_INVALID_STATE;
+        const int cancel_rc = state->poll_peer_cancel();
+        if (cancel_rc != 0) return cancel_rc;
         if (!state->physical_complete) {
             const int rc = state->runner->poll_execution(*state->active_execution);
             if (rc == SIMPLER_NATIVE_RUN_POLL_NOT_READY) return 0;
@@ -1202,7 +1216,7 @@ int simpler_wait_run_completion(DeviceContextHandle ctx, RuntimeHandle runtime) 
         if (attach_rc != 0) return attach_rc;
         if (state->active_execution == nullptr) return PTO_RUNTIME_ERR_INTERNAL;
         if (!state->physical_complete) {
-            const DrainOutcome drain = state->runner->drain_execution(*state->active_execution);
+            const DrainOutcome drain = state->drain_with_peer_cancel();
             if (state->completion_rc == 0) state->completion_rc = drain.combined();
             if (!drain.physical_complete) return drain.device_rc != 0 ? drain.device_rc : PTO_RUNTIME_ERR_INTERNAL;
             // The backend consumes its active run during drain. Preserve that proof
@@ -1280,7 +1294,7 @@ int simpler_wait_run(DeviceContextHandle ctx, RuntimeHandle runtime) {
     DrainOutcome drain{};
     try {
         if (state->active_execution != nullptr) {
-            drain = state->runner->drain_execution(*state->active_execution);
+            drain = state->drain_with_peer_cancel();
         }
     } catch (...) {
         drain = DrainOutcome{};
@@ -1337,7 +1351,7 @@ static int finalize_native_run(DeviceContextHandle ctx, RuntimeHandle runtime, b
         if (attach_rc == 0) {
             drain.device_rc = PTO_RUNTIME_ERR_INTERNAL;
             try {
-                drain = state->runner->drain_execution(*state->active_execution);
+                drain = state->drain_with_peer_cancel();
             } catch (...) {
                 drain = DrainOutcome{};
                 LOG_ERROR("simpler_finalize_run: drain_execution threw (%s)", state->trace_attrs);

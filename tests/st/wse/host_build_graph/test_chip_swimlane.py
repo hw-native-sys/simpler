@@ -176,20 +176,10 @@ def test_group_swimlane(tmp_path, worker, st_platform, sync):
     calendar = json.loads((tmp_path / "calendar.json").read_text())
     sync_words = json.loads((tmp_path / "wse_sram.json").read_text())["sync_memory"]["words"]
     assert calendar["sync_words"] == sync_words
-    barrier = [w for w in sync_words if w["role"] == "group_arrival"]
-    if sync:
-        (word,) = barrier
-        assert word["target"] == 4
-        ops = [r for r in capture["calendar_sync"] if r["offset"] == word["offset"]]
-        additions = [r for r in ops if r["operation"] == "add"]
-        assert sorted((r["previous"], r["value"]) for r in additions) == [(0, 1), (1, 2), (2, 3), (3, 4)]
-        assert {(r["core_id"], r["pe_id"]) for r in additions} == {(c, p) for c, _, p in participants}
-        assert {(r["core_id"], r["pe_id"]) for r in ops if r["operation"] == "load" and r["value"] == 4} == {
-            (c, p) for c, _, p in participants
-        }
-    else:
-        assert not barrier
-        assert all(r["role"] != "group_arrival" for r in capture["calendar_sync"])
+    assert all(w["role"] in {"completion", "block_join"} for w in sync_words)
+    assert all(r["role"] in {"completion", "block_join", "predecessor"} for r in capture["calendar_sync"])
+    start_rows = [row for core in calendar["pes"] for lane in core for row in lane if row["task"] == 1]
+    assert len(start_rows) == 4 and all(row["sync_start"] == sync for row in start_rows)
     inputs = [e for e in members if e["kind"] == "INPUTS_READY"]
     releases = [e for e in members if e["kind"] == "GROUP_START_READY"]
     ready = [e for e in members if e["kind"] == "READY"]

@@ -10,9 +10,12 @@
  */
 #include "launch.h"
 #include "calendar_sync.h"
+#include "wse/host/barrier.h"
 #include <chrono>
 #include "sram_layout.h"
 #include <algorithm>
+#include <map>
+#include <functional>
 #include <array>
 #include <cstring>
 #include <new>
@@ -157,6 +160,34 @@ struct WseRun {
     std::condition_variable changed;
     std::atomic<uint64_t> sequence{0};
     std::vector<std::vector<WseEvent>> events;
+    std::map<std::pair<uint64_t, uint32_t>, std::unique_ptr<wse::ReusableBarrier>> block_barriers;
+    std::map<uint64_t, std::unique_ptr<wse::ReusableBarrier>> start_barriers;
+    std::map<std::pair<uint64_t, uint32_t>, uint32_t> start_ranks;
+    wse::GroupPort groups{};
+    wse::BarrierTracePort trace{};
+    void barrier_event(
+        wse::BarrierKind kind, wse::BarrierEventPhase phase, uint32_t worker, uint64_t task, uint32_t block,
+        uint64_t epoch, uint32_t rank, uint32_t count
+    ) const noexcept {
+        if (!trace.context) return;
+        timespec now{};
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        const wse::BarrierRecord event{
+            uint64_t(now.tv_sec) * 1000000000ull + now.tv_nsec,
+            task,
+            epoch,
+            0,
+            block,
+            worker / WSE_PE_PER_CORE,
+            worker % WSE_PE_PER_CORE,
+            0,
+            rank,
+            count,
+            kind,
+            phase
+        };
+        trace.record(trace.context, &event, nullptr);
+    }
     const wse::MemoryWindow calendar_sync;
     const uint64_t calendar_offset;
     std::vector<std::vector<WseSyncRecord>> sync_records;
@@ -171,14 +202,20 @@ struct WseRun {
         if (failed) throw RunAborted{};
     }
 
-    void abort(uint32_t worker, const char *reason) {
+    void abort(const char *reason, uint32_t worker = UINT32_MAX) {
         {
             std::lock_guard lock(mutex);
             if (failed) return;
             failed = true;
         }
         changed.notify_all();
-        std::fprintf(stderr, "WSE PE %u failed: %s\n", worker, reason);
+        for (auto &[_, barrier] : block_barriers)
+            barrier->abort();
+        for (auto &[_, barrier] : start_barriers)
+            barrier->abort();
+        if (groups.context) groups.abort(groups.context, reason);
+        if (worker == UINT32_MAX) std::fprintf(stderr, "WSE run cancelled: %s\n", reason);
+        else std::fprintf(stderr, "WSE PE %u failed: %s\n", worker, reason);
     }
 
     wse::CoreControl &local(uint32_t core) const { return *core_controls[core]; }
@@ -268,30 +305,26 @@ struct WseRun {
                 if (failed) throw RunAborted{};
                 record_phase(worker, WseEventKind::CHECK_PREDECESSORS, work, check_begin);
             }
-            const auto arrivals = task.arrivals;
-            if (inputs_ready && arrivals.address && !calendar.arrived) {
-                calendar.arrived = true;
-                record(worker, WseEventKind::INPUTS_READY, task.ref, work.block, 0, event_time_ns(2));
-                if (publish(worker, task.ref, work.block, arrivals, WseSyncRole::GROUP_ARRIVAL)) {
-                    record(
-                        worker, WseEventKind::GROUP_START_READY, task.ref, work.block, arrivals.increments,
-                        event_time_ns(2)
-                    );
-                    changed.notify_all();
+            if (inputs_ready) {
+                const auto start = start_barriers.find(task.ref);
+                if (start != start_barriers.end()) {
+                    const auto rank = start_ranks.at({task.ref, worker});
+                    const uint64_t wait_begin = event_time_ns(3);
+                    lock.unlock();
+                    const bool last = start->second->sync(rank);
+                    lock.lock();
+                    if (failed) throw RunAborted{};
+                    if (!last) record_phase(worker, WseEventKind::WAIT_GROUP_START, work, wait_begin);
                 }
-            }
-            if (inputs_ready &&
-                (!arrivals.address || observe(worker, task.ref, work.block, arrivals, WseSyncRole::GROUP_ARRIVAL))) {
                 if (swimlane_level >= 2) record(worker, WseEventKind::READY, task.ref, work.block, 0, event_time_ns(2));
                 start_block(worker, work);
                 return &work;
             }
-            const auto wait_kind = inputs_ready ? WseEventKind::WAIT_GROUP_START : WseEventKind::WAIT_PREDECESSORS;
             const uint64_t wait_begin = event_time_ns(3);
             // A PE may publish between the unlocked acquire load and parking this lane.
             // Periodic rechecks also let an ordinary store to a sync word release a waiter.
             changed.wait_for(lock, std::chrono::milliseconds(1));
-            record_phase(worker, wait_kind, work, wait_begin);
+            record_phase(worker, WseEventKind::WAIT_PREDECESSORS, work, wait_begin);
         }
         throw RunAborted{};
     }
@@ -315,7 +348,7 @@ struct WseRun {
         const WseGraphDescriptor *d, uint32_t cores, const wse::SramRegion *storage, uint32_t region_count,
         const wse::SramAllocation *allocations, uint32_t allocation_count, const WseCalendarBinding &binding,
         uint32_t level, const wse::DmaPort *dma_ports, const wse::GlobalMemoryWindow *global_windows,
-        size_t global_window_count
+        size_t global_window_count, const wse::GroupPort *group_port, const wse::BarrierTracePort *trace_port
     ) :
         expected_tasks(d->expected_tasks),
         swimlane_level(level),
@@ -324,6 +357,8 @@ struct WseRun {
         calendar_sync{binding.memory.runtime_base, binding.memory.reserve},
         calendar_offset(binding.memory.capacity - binding.memory.reserve),
         sync_records(level >= 2 ? cores * WSE_PE_PER_CORE : 0) {
+        if (group_port) groups = *group_port;
+        if (trace_port) trace = *trace_port;
         auto bind_word = [&](uint32_t task, uint32_t block, uint32_t increments, WseSyncRole role) {
             const auto word = binding.assign(binding.context, task, block, increments, role);
             if (word.offset < calendar_offset || word.offset - calendar_offset >= calendar_sync.bytes ||
@@ -391,7 +426,8 @@ struct WseRun {
                 application_base,
                 reinterpret_cast<uint64_t>(&c->access) - application_base,
                 {binding.memory.base, calendar_offset},
-                dma_ports ? dma_ports[core] : wse::DmaPort{}
+                dma_ports ? dma_ports[core] : wse::DmaPort{},
+                groups
             };
             if (dma_ports)
                 image.objects<wse::DmaDescriptor>(core, wse::DmaSlotsPerCore, WseSectionKind::DMA_DESCRIPTORS);
@@ -489,12 +525,31 @@ struct WseRun {
                 !source.entry ? 1u : (source.blocks == 1 ? placements[0].thread_num : source.blocks);
             if (has_successor[ref] || done_target > 1)
                 done[ref] = bind_word(ref, UINT32_MAX, done_target, WseSyncRole::COMPLETION);
-            wse::SyncCondition arrivals{};
             if (source.sync_start) {
-                uint32_t participants = 0;
+                std::vector<std::pair<uint32_t, uint32_t>> members;
                 for (uint32_t b = 0; b < source.blocks; ++b)
-                    participants += placements[b].thread_num;
-                arrivals = bind_word(ref, UINT32_MAX, participants, WseSyncRole::GROUP_ARRIVAL);
+                    for (uint32_t p = 0; p < placements[b].thread_num; ++p) {
+                        const uint32_t worker = placements[b].core_id * WSE_PE_PER_CORE + placements[b].thread_pes[p];
+                        start_ranks.emplace(std::make_pair(ref, worker), members.size());
+                        members.emplace_back(worker, b);
+                    }
+                auto barrier = std::make_unique<wse::ReusableBarrier>(members.size(), wse::BarrierUse::TASK_START);
+                barrier->observer = [this, ref, members](uint32_t rank, uint64_t epoch, wse::BarrierPhase phase) {
+                    std::lock_guard lock(mutex);
+                    const auto [worker, block] = members.at(rank);
+                    barrier_event(
+                        wse::BarrierKind::START, static_cast<wse::BarrierEventPhase>(phase), worker, ref, block, epoch,
+                        rank, members.size()
+                    );
+                    if (phase == wse::BarrierPhase::ARRIVE) {
+                        record(worker, WseEventKind::INPUTS_READY, ref, block, 0, event_time_ns(2));
+                        local(worker / WSE_PE_PER_CORE).calendars[worker % WSE_PE_PER_CORE].arrived = true;
+                    } else if (phase == wse::BarrierPhase::READY) {
+                        record(worker, WseEventKind::GROUP_START_READY, ref, block, members.size(), event_time_ns(2));
+                    }
+                    changed.notify_all();
+                };
+                start_barriers.emplace(ref, std::move(barrier));
             }
             const SchedulerDispatchPredicate *predicate = nullptr;
             if (source.entry && scheduler_bind_graph_arguments(graph, ref) != SchedulerGraphBindingError::NONE)
@@ -521,7 +576,6 @@ struct WseRun {
                 task->entry = source.entry;
                 task->blocks = source.blocks;
                 task->completion = done[ref];
-                task->arrivals = arrivals;
                 task->predecessor_count = source.wait_count;
                 task->predecessors =
                     image.objects<wse::SyncCondition>(core, source.wait_count, WseSectionKind::DEPENDENCIES);
@@ -573,6 +627,25 @@ struct WseRun {
                 work.task = local_tasks[core];
                 work.block = b;
                 work.thread_num = placement.thread_num;
+                if (placement.group_mask && (!groups.context || !groups.depart))
+                    throw std::invalid_argument("WSE Group kernel requires a bound Group service");
+                work.group_mask = placement.group_mask;
+                for (uint32_t p = 0; p < placement.thread_num; ++p)
+                    work.pe_rank[placement.thread_pes[p]] = p;
+                auto barrier = std::make_unique<wse::ReusableBarrier>(placement.thread_num);
+                if (trace.context) {
+                    const auto selected =
+                        std::vector<uint32_t>(placement.thread_pes, placement.thread_pes + placement.thread_num);
+                    barrier->observer = [this, ref, b, core,
+                                         selected](uint32_t rank, uint64_t epoch, wse::BarrierPhase phase) {
+                        barrier_event(
+                            wse::BarrierKind::BLOCK, static_cast<wse::BarrierEventPhase>(phase),
+                            core * WSE_PE_PER_CORE + selected.at(rank), ref, b, epoch, rank, selected.size()
+                        );
+                    };
+                }
+                block_barriers.emplace(std::make_pair(uint64_t(ref), b), std::move(barrier));
+
                 if (source.blocks > 1 && work.thread_num > 1)
                     work.block_join = bind_word(ref, b, work.thread_num, WseSyncRole::BLOCK_JOIN);
                 work.tensor_count = placement.tensor_count;
@@ -662,7 +735,8 @@ extern "C" WseRun *wse_create_run_with_gm_windows(
     const WseGraphDescriptor *d, uint32_t cores, uint64_t epoch, const wse::SramRegion *regions, uint32_t region_count,
     const wse::SramAllocation *allocations, uint32_t allocation_count, const WseCalendarBinding *binding,
     uint32_t swimlane_level, char *error, size_t error_size, const wse::DmaPort *dma_ports,
-    const wse::GlobalMemoryWindow *global_windows, size_t global_window_count
+    const wse::GlobalMemoryWindow *global_windows, size_t global_window_count, const wse::GroupPort *groups,
+    const wse::BarrierTracePort *trace
 ) {
     try {
         if (!d || !cores || cores > region_count || region_count > wse::MAX_CORE_COUNT || !epoch || !regions)
@@ -678,7 +752,7 @@ extern "C" WseRun *wse_create_run_with_gm_windows(
             throw std::invalid_argument("invalid WSE chip sync SRAM descriptor");
         return new WseRun(
             d, cores, regions, region_count, allocations, allocation_count, *binding, swimlane_level, dma_ports,
-            global_windows, global_window_count
+            global_windows, global_window_count, groups, trace
         );
     } catch (const std::exception &e) {
         if (error && error_size) std::snprintf(error, error_size, "%s", e.what());
@@ -702,6 +776,9 @@ extern "C" uint64_t wse_control_address(const WseRun *run, uint32_t core) {
     return core < run->core_controls.size() ? reinterpret_cast<uint64_t>(&run->local(core)) : 0;
 }
 extern "C" void wse_destroy_run(WseRun *run) { delete run; }
+extern "C" void wse_cancel_run(WseRun *run) {
+    if (run) run->abort("peer cancelled the grouped submission");
+}
 extern "C" uint64_t wse_completed_tasks(const WseRun *run) { return run->completed_tasks(); }
 extern "C" const WseEvent *wse_run_events(const WseRun *run, uint32_t worker, uint64_t *count) {
     if (!run || !count || (worker != UINT32_MAX && worker >= run->events.size())) return nullptr;
@@ -769,13 +846,30 @@ static void execute_pe(WseRun *run) {
             context.block_idx = work.block;
             context.block_num = plan.blocks;
             context.thread_num = work.thread_num;
+            context.group_mask = work.group_mask;
+            auto &barrier = *run->block_barriers.at({plan.ref, work.block});
+            const uint32_t ordinal = work.pe_rank[pe];
+            context.block_group = {&barrier, ordinal, work.thread_num, [](void *p, uint32_t rank) {
+                                       static_cast<wse::ReusableBarrier *>(p)->sync(rank);
+                                   }};
+
             args[SPMD_LOCAL_CONTEXT_INDEX] = reinterpret_cast<int64_t>(&context);
             args[SPMD_GLOBAL_CONTEXT_INDEX] = reinterpret_cast<int64_t>(&local.global);
             run->record_phase(worker, WseEventKind::PREPARE_ARGUMENTS, work, prepare_begin);
             auto &begin = run->record(worker, WseEventKind::THREAD_BEGIN, plan.ref, work.block, pe);
             begin.monotonic_ns = run->event_time_ns(1);
+            run->barrier_event(
+                wse::BarrierKind::KERNEL, wse::BarrierEventPhase::BEGIN, worker, plan.ref, work.block, 0, ordinal,
+                work.thread_num
+            );
             wse_invoke_pe_kernel(run->application_base, core, pe, plan.ref, work.block, plan.entry, args);
+            run->barrier_event(
+                wse::BarrierKind::KERNEL, wse::BarrierEventPhase::END, worker, plan.ref, work.block, 0, ordinal,
+                work.thread_num
+            );
             run->record(worker, WseEventKind::THREAD_END, plan.ref, work.block, pe, run->event_time_ns(1));
+            if (work.thread_num > 1) barrier.depart(ordinal);
+            if (work.group_mask) run->groups.depart(run->groups.context, work.group_mask, core, pe);
         }
         lock.lock();
         const uint64_t retire_begin = run->event_time_ns(3);
@@ -827,9 +921,9 @@ extern "C" int wse_execute_pe(WseRun *run, uint32_t worker) {
     } catch (const RunAborted &) {
         // The failing PE already published the error and woke the run.
     } catch (const std::exception &error) {
-        run->abort(worker, error.what());
+        run->abort(error.what(), worker);
     } catch (...) {
-        run->abort(worker, "unknown exception");
+        run->abort("unknown exception", worker);
     }
     return -1;
 }

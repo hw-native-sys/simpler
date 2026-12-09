@@ -1,0 +1,240 @@
+# Copyright (c) PyPTO Contributors.
+# This program is free software, you can redistribute it and/or modify it under the terms and conditions of
+# CANN Open Software License Agreement Version 2.0 (the "License").
+# Please refer to the License for details. You may not use this file except in compliance with the License.
+# THIS SOFTWARE IS PROVIDED ON AN "AS IS" BASIS, WITHOUT WARRANTIES OF ANY KIND, EITHER EXPRESS OR IMPLIED,
+# INCLUDING BUT NOT LIMITED TO NON-INFRINGEMENT, MERCHANTABILITY, OR FITNESS FOR A PARTICULAR PURPOSE.
+# See LICENSE in the root of the software repository for the full text of the License.
+# -----------------------------------------------------------------------------------------------------------
+"""Validate dispatch-owned barrier records and their actual kernel boundaries."""
+
+import json
+from bisect import bisect_right
+from collections import defaultdict
+
+from .memory_capture import capture_files
+
+IDENTITY = (
+    "owner_instance_id",
+    "host_pid",
+    "run_id",
+    "run_epoch",
+    "endpoint_dispatch_id",
+    "pipeline_generation",
+    "pipeline_slot",
+    "chip_rank",
+    "local_capture_index",
+    "task_slot",
+    "group_index",
+    "group_size",
+    "device_id",
+)
+
+
+def dispatch(row):
+    return tuple(row[k] for k in IDENTITY)
+
+
+def endpoint(row):
+    return row["device_id"], row["core_id"], row["pe_id"]
+
+
+def kernel_key(row):
+    return dispatch(row), row["task_id"], row["block_idx"], endpoint(row)
+
+
+def _read_source(path, issue):
+    source = []
+    for line in path.read_text().splitlines():
+        try:
+            record = json.loads(line)
+            if isinstance(record, dict):
+                source.append(record)
+            else:
+                issue("incomplete", path, "invalid barrier record")
+        except json.JSONDecodeError:
+            issue("incomplete", path, "truncated or invalid record")
+    return source
+
+
+def _dispatch_rows(source, header, path, issue):
+    events = [row for row in source[1:] if row.get("record") == "event"]
+    if source[-1].get("record") != "footer" or source[-1].get("events") != len(events):
+        issue("incomplete", path, "missing footer or event count mismatch")
+    if [row.get("seq") for row in events] != list(range(len(events))):
+        issue("incomplete", path, "missing or duplicate stream sequence")
+    key = dispatch(header)
+    for row in events:
+        if not set(IDENTITY) <= row.keys() or dispatch(row) != key:
+            issue("mismatched", path, "event belongs to another dispatch or run")
+        elif row.get("phase") == "abort":
+            issue("incomplete", path, row.get("error", "invocation aborted"))
+        elif row.get("kind") not in {"startup", "kernel", "group", "block"} or not (
+            {
+                "task_id",
+                "block_idx",
+                "core_id",
+                "pe_id",
+                "monotonic_ns",
+                "rank",
+                "member_count",
+                "group_id",
+                "group_generation",
+                "epoch",
+                "phase",
+            }
+            <= row.keys()
+        ):
+            issue("incomplete", path, "invalid barrier event")
+        else:
+            yield row
+
+
+def read_records(directory, *, device=None, capture_id=None, run_epoch=None, folders=None):
+    rows, issues, headers = [], [], {}
+
+    def issue(status, path, message):
+        issues.append({"status": status, "file": str(path), "message": message})
+
+    if folders is None:
+        paths = sorted(capture_files(directory, "wse_barriers.*.jsonl"))
+    else:
+        paths = [p for folder in folders for p in sorted(folder.glob("wse_barriers.*.jsonl"))]
+    seen_folders = set()
+    for path in paths:
+        source = _read_source(path, issue)
+        if not source or source[0].get("record") != "header":
+            issue("incomplete", path, "missing dispatch header")
+            continue
+        header = source[0]
+        if not set(IDENTITY) <= header.keys():
+            issue("mismatched", path, "dispatch header has no complete identity")
+            continue
+        if device is not None and header["device_id"] != device:
+            continue
+        if header.get("version") != 1 or header.get("clock") != "CLOCK_MONOTONIC":
+            issue("mismatched", path, "unsupported barrier recording or clock")
+            continue
+        if capture_id is not None and header.get("capture_id") != capture_id:
+            issue("mismatched", path, "barrier belongs to another capture")
+            continue
+        if run_epoch is not None and header["run_epoch"] != run_epoch:
+            continue
+        key = dispatch(header)
+        if key in headers:
+            issue("mismatched", path, "duplicate dispatch recording")
+            continue
+        sidecar = path.parent / "dispatch_identity.json"
+        if sidecar.is_file():
+            expected = json.loads(sidecar.read_bytes())
+            if any(header[k] != expected[k] for k in IDENTITY if k in expected):
+                issue("mismatched", path, "barrier identity differs from dispatch sidecar")
+                continue
+        headers[key] = header
+        seen_folders.add(path.parent)
+        rows.extend(_dispatch_rows(source, header, path, issue))
+    for folder in folders or ():
+        if folder not in seen_folders:
+            issue("incomplete", folder, "missing barrier recording for this dispatch")
+    return rows, headers, issues
+
+
+def _member_errors(arrival, release, kernel, last):
+    errors = []
+    if release and (endpoint(release) != endpoint(arrival) or release["block_idx"] != arrival["block_idx"]):
+        errors.append("barrier endpoint or Block changed")
+    if release and last and release["monotonic_ns"] < last["monotonic_ns"]:
+        errors.append("release precedes last arrival")
+    if kernel is None:
+        errors.append(f"barrier has no matching dispatch/kernel: {kernel_key(arrival)}")
+    elif release:
+        begin, end = (r["monotonic_ns"] for r in kernel)
+        matched = (
+            arrival["monotonic_ns"] <= release["monotonic_ns"] <= begin
+            if arrival["kind"] == "startup"
+            else begin <= arrival["monotonic_ns"] <= release["monotonic_ns"] <= end
+        )
+        if not matched:
+            errors.append("barrier is outside its bound kernel phase")
+    return errors
+
+
+def _match_kernels(kernels, observed, chip, issues):
+    observed_by_pe = defaultdict(list)
+    for key, begin, end in observed:
+        observed_by_pe[key].append((begin, end))
+    for intervals in observed_by_pe.values():
+        intervals.sort()
+    seen = set()
+    for key, (begin, end) in list(kernels.items()):
+        pe = tuple(begin[k] for k in ("task_id", "block_idx", "core_id", "pe_id"))
+        intervals = observed_by_pe.get(pe, [])
+        first, last = begin["monotonic_ns"], end["monotonic_ns"]
+        # The chip interval encloses the barrier recorder; both enclose the instrumented invocation.
+        stamp = first if chip else last
+        index = bisect_right(intervals, (stamp, float("inf"))) - 1
+        if index >= 0:
+            low, high = intervals[index]
+            fits = low <= first <= last <= high if chip else first <= low <= high <= last
+            if fits and (pe, index) not in seen:
+                seen.add((pe, index))
+                continue
+        issues.append({"status": "mismatched", "message": f"barrier kernel does not match observed execution: {key}"})
+        del kernels[key]
+    missing = len(observed) - len(seen)
+    if missing:
+        issues.append({"status": "incomplete", "message": f"missing barrier evidence for {missing} observed kernels"})
+
+
+def associate(rows, issues, *, observed=None, chip=False):
+    bounds, rounds = defaultdict(dict), defaultdict(list)
+    for row in rows:
+        if row["kind"] == "kernel":
+            pair = bounds[kernel_key(row)]
+            if row["phase"] in pair:
+                issues.append({"status": "mismatched", "message": "duplicate kernel boundary"})
+            pair[row["phase"]] = row
+        elif row["phase"] in {"arrive", "release", "ready"}:
+            binding = row["block_idx"] if row["kind"] == "block" else row["group_id"]
+            rounds[dispatch(row), row["kind"], row["task_id"], binding, row["group_generation"], row["epoch"]].append(
+                row
+            )
+    kernels = {}
+    for key, pair in bounds.items():
+        if set(pair) != {"begin", "end"} or pair["end"]["monotonic_ns"] < pair["begin"]["monotonic_ns"]:
+            issues.append({"status": "incomplete", "message": f"unfinished kernel: {key}"})
+        else:
+            kernels[key] = pair["begin"], pair["end"]
+    if observed is not None:
+        _match_kernels(kernels, observed, chip, issues)
+    result, memberships = [], {}
+    for key, events in rounds.items():
+        arrivals = [r for r in events if r["phase"] == "arrive"]
+        releases = [r for r in events if r["phase"] == "release"]
+        count = events[0]["member_count"]
+        by_rank = {r["rank"]: r for r in arrivals}
+        ends = {r["rank"]: r for r in releases}
+        valid = (
+            count > 0
+            and len(by_rank) == len(arrivals) == count
+            and len(ends) == len(releases) == count
+            and set(by_rank) == set(ends) == set(range(count))
+            and all(r["member_count"] == count for r in events)
+        )
+        if not valid:
+            issues.append({"status": "incomplete", "message": f"missing or duplicate barrier member: {key}"})
+        membership = tuple(endpoint(by_rank[r]) for r in sorted(by_rank))
+        binding = key[:-1]
+        if binding in memberships and memberships[binding] != membership:
+            valid = False
+            issues.append({"status": "mismatched", "message": f"ordered membership changed: {binding}"})
+        memberships[binding] = membership
+        last = max(arrivals, key=lambda r: r["monotonic_ns"], default=None)
+        for rank, arrival in by_rank.items():
+            release = ends.get(rank)
+            kernel = kernels.get(kernel_key(arrival))
+            errors = _member_errors(arrival, release, kernel, last)
+            valid &= not errors
+            issues.extend({"status": "mismatched", "message": error} for error in errors)
+        result.append({"key": key, "arrivals": by_rank, "releases": ends, "last": last, "complete": valid})
+    return kernels, result
