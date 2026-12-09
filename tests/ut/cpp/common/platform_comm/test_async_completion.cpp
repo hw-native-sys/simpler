@@ -141,7 +141,7 @@ TEST(AsyncProtocol, TokenKeepsAStable32ByteLayout) {
     EXPECT_FALSE((SubmitResult{SubmitState::BUSY}).failed());
     EXPECT_EQ(make_token(Backend::COUNTER, CompletionType::COUNTER, 0x10, 1, 0).engine, 0u);
     EXPECT_EQ(make_token(Backend::URMA, CompletionType::URMA_EVENT_HANDLE, 1, 2, 3).engine, 2u);
-    EXPECT_EQ(make_token(Backend::RDMA, CompletionType::RDMA_EVENT_HANDLE, 1, 0, 2).engine, 1u);
+    EXPECT_EQ(make_token(Backend::RDMA, CompletionType::RDMA_QUEUE_TARGET, 0, 1, 2).engine, 1u);
     EXPECT_EQ(make_token(Backend::CCU, CompletionType::CCU, 0x40, 0, 1).engine, 3u);
 }
 

@@ -19,6 +19,8 @@ namespace simpler::comm::async {
 // AArch64 barrier. AICore supplies its own GM read, DCCI, and pipe barrier.
 // The methods are not virtual and are not function pointers.
 //
+//   uint8_t load_u8(uint64_t addr);
+//   bool compare_exchange_u64(uint64_t addr, uint64_t expected, uint64_t desired);
 //   uint32_t load_u32(uint64_t addr);
 //   uint64_t load_u64(uint64_t addr);
 //   void store_u32(uint64_t addr, uint32_t value);
@@ -29,6 +31,16 @@ namespace simpler::comm::async {
 //   void device_barrier();
 
 struct HostAtomicIo {
+    uint8_t load_u8(uint64_t addr) const {
+        auto *pointer = reinterpret_cast<volatile uint8_t *>(static_cast<uintptr_t>(addr));
+        return __atomic_load_n(pointer, __ATOMIC_ACQUIRE);
+    }
+
+    bool compare_exchange_u64(uint64_t addr, uint64_t expected, uint64_t desired) const {
+        auto *pointer = reinterpret_cast<volatile uint64_t *>(static_cast<uintptr_t>(addr));
+        return __atomic_compare_exchange_n(pointer, &expected, desired, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+    }
+
     uint32_t load_u32(uint64_t addr) const {
         auto *pointer = reinterpret_cast<volatile uint32_t *>(static_cast<uintptr_t>(addr));
         return __atomic_load_n(pointer, __ATOMIC_ACQUIRE);

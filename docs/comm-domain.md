@@ -875,6 +875,7 @@ The workspace coverage is split by platform and execution layer:
 | ---------------- | ------------------ | -------- |
 | A5 host | SDMA, URMA and RDMA in one build; URMA and RDMA each require a dedicated domain | Default-build providers, domain isolation, invalid URMA descriptors, initialization failure rollback and finalization in `tests/ut/py/a5/toolkit/test_a5_comm_workspaces.py` |
 | A5 TMR | URMA peer MR addressing | Two-rank transfer with a nonzero input offset in `urma_deferred_completion_demo` |
+| A5 TMR | HNS_1825 RDMA completion on the selected QP | Pinned v3 workspace, shared CQ lock, wraparound and error CQEs in `test_rdma_completion_scheduler.cpp` |
 | A5 completion scheduler | A task waits for every registered backend condition | Controlled SDMA-first / URMA-first completion and failure in `test_urma_completion_scheduler.cpp` |
 | A2/A3 | Worker-owned SDMA and optional peer mappings for L3 TMR Host domains | SDMA and prefetch examples, and `test_a3_host_source_domain.py` for Host MTE and peer SDMA |
 | Simulation | Communication windows and zero backend descriptors | Existing domain/window tests; explicit nonempty engine selections are rejected |
@@ -907,24 +908,30 @@ RDMA path (`TGET_ASYNC`/`TPUT_ASYNC<DmaEngine::RDMA>`), which carries the peer
 MR base and rkey instead of a local VA. Switching a workload from SDMA/URMA to
 RDMA is therefore a kernel contract change, not a configuration flip.
 
-**Single-producer submission (caller precondition).** Multiple AICores (AIVs)
-submitting through the same workspace and the same peer/QP read and write the
-same SQ head and WQE slot with no multi-producer reservation — the posting path
-reads the SQ head, fills the WQE at that slot, and advances the head. Concurrent
-submissions to one peer/QP can therefore overwrite or lose a request. Callers
-must serialize submissions to a given peer/QP; the `rdma_deferred_completion_demo`
-relies on its inter-kernel marker dependencies to order the submissions it makes
-to each peer. This is a documented constraint, not a supported multi-producer
-contract.
+**Single-producer submission (caller precondition).** Simpler callers serialize
+submissions to a given peer/QP. The `rdma_deferred_completion_demo` uses
+inter-kernel marker dependencies to order its submissions to each peer. The
+pinned ISA reserves WQE slots through `QueueState::reserveHead` and can poll
+the CQ when a reservation needs more SQ or CQ capacity.
 
-**Completion consumption.** Deferred completions are consumed by the AICPU
-scheduler poller, which advances the shared CQ consumer index and mirrors it
-into the CQ tail and the SQ tail record (matching the pinned PTO
-`RingCqDoorbell`). The AICore post path reads that same SQ tail to decide when
-to drain the CQ before the SQ fills (`head - tail >= depth - threshold`).
-Because both the poller and the AICore-side drain advance the same monotonic
-index, a submission that triggers an AICore-side drain consumes only the CQEs
-still outstanding at that point; the AICPU poller never re-consumes them.
+**Completion consumption.** When registering a nonzero event, the AICore uses
+the pinned ISA to decode the queue row (`peer * qpNum + qp`) and target head.
+`RDMA_QUEUE_TARGET` (mailbox type 3) carries the row in `addr`, the target in
+`expected_value`, and the v3 workspace in `backend_cookie`. A zero handle
+completes synchronously. An ISA error handle produces a failed target with a
+zero workspace and the ISA status in `expected_value`. Precompiled A5 HNS
+kernels that emit raw-handle entries must be rebuilt.
+
+The AICPU poller and the native AICore `Wait`, `Test` and capacity paths share
+that QP's `QueueState::cqLock`. If the lock is busy the scheduler returns
+pending. Once it acquires the lock, it reads `completedHead` and `error`, then
+scans posted CQEs only as far as the target and the provider's batch limit.
+
+For consumed CQEs the poller writes the CQ and SQ tail records and rings the
+big-endian CQ software doorbell. An error CQE advances this physical consumer
+index by one. `completedHead` covers the successful prefix, so earlier events
+can still complete. The queue retains its first error and subsequent polls for
+targets beyond that prefix fail.
 
 ---
 

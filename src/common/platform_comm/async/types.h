@@ -36,7 +36,7 @@ enum class CompletionType : int32_t {
     COUNTER = 0,
     SDMA_EVENT_RECORD = 1,
     URMA_EVENT_HANDLE = 2,
-    RDMA_EVENT_HANDLE = 3,
+    RDMA_QUEUE_TARGET = 3,
     CCU = 4,
     RDMA_IN_DIE_EVENT_HANDLE = 5,
 };
