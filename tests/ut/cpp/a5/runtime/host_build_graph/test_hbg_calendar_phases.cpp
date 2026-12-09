@@ -2312,5 +2312,36 @@ TEST(CalendarPhases, PreservesOuterSinkCountersWhenInterPhaseUsesMixBarrier) {
     EXPECT_NE(image.completion.tasks[2].slot, UINT32_MAX);
 }
 
+TEST(CalendarPhases, HoistsOneHopReadyVectorTasksIntoCubeAncestorPhaseOnly) {
+    HostGraphTemplate body;
+    const BodyTaskShape shape{1, false, false, 1, 1};
+    const int32_t offsets[]{0, 0};
+    ASSERT_EQ(build_graph_template(&shape, 1, offsets, nullptr, 0, 3, &body).status, TemplateStatus::OK);
+
+    // 0: pure-Cube ancestor of Graph shell 3
+    // 1: pure-Vector independent task depending on 0 (1-hop ready -> hoisted into phase 0)
+    // 2: pure-Vector task depending on 1 (2-hop -> stays out of phase 0, runs in tail)
+    // 3: Graph shell consuming 0
+    // 4: pure-Cube independent task depending on 0 (same core type -> stays out of phase 0)
+    const std::vector<std::vector<int32_t>> outer_fanins{{}, {0}, {1}, {0}, {0}};
+    auto outer = cube_tasks(outer_fanins);
+    outer[1].core_type_index = 1;
+    outer[1].active_mask = 2;
+    outer[2].core_type_index = 1;
+    outer[2].active_mask = 2;
+    outer[3].graph_invocation = 0;
+    const GraphInvocationInput invocation{3, 0};
+    const GraphPlanInput graphs{&body, 1, &invocation, 1};
+
+    std::vector<CalendarPhase> phases;
+    ASSERT_TRUE(plan_calendar_phases(outer, graphs, &phases));
+    ASSERT_EQ(phases.size(), 3U);
+    EXPECT_EQ(phases[0].invocation, -1);
+    EXPECT_EQ(phases[0].task_ids, (std::vector<uint32_t>{0U, 1U}));
+    EXPECT_EQ(phases[1].invocation, 0);
+    EXPECT_EQ(phases[2].invocation, -1);
+    EXPECT_EQ(phases[2].task_ids, (std::vector<uint32_t>{2U, 4U}));
+}
+
 }  // namespace
 }  // namespace simpler::percounter

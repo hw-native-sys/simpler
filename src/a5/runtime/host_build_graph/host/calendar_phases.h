@@ -209,6 +209,37 @@ inline bool plan_calendar_phases(
         collect_producers(shell);
         for (size_t i = 0; i < ancestors.size(); ++i)
             collect_producers(outer[ancestors[i]]);
+        // When a Graph's ancestor phase contains pure-Cube work, Vector lanes
+        // are idle while Cube runs. Hoist 1-hop ready independent pure-Vector
+        // ordinary tasks (whose fanins are already scheduled in earlier phases
+        // or original ancestors) so they overlap with the Cube work without
+        // transitively pulling later chains out of their natural phases.
+        const bool has_pure_cube = std::any_of(ancestors.begin(), ancestors.end(), [&](uint32_t id) {
+            const auto &task = outer[id];
+            return !task.is_mix && task.active_mask == 1U && !task.has_predicate && !task.may_defer;
+        });
+        if (has_pure_cube) {
+            std::vector<uint32_t> hoisted;
+            for (uint32_t id = 0; id < outer.size(); ++id) {
+                if (scheduled[id]) continue;
+                const auto &task = outer[id];
+                if (task.graph_invocation >= 0 || task.is_mix || task.active_mask == 0 ||
+                    (task.active_mask & 1U) != 0 || task.has_predicate || task.may_defer)
+                    continue;
+                bool ready = true;
+                for (int32_t e = 0; e < task.fanin_count; ++e) {
+                    if (!scheduled[task.fanin_ids[e]]) {
+                        ready = false;
+                        break;
+                    }
+                }
+                if (ready) hoisted.push_back(id);
+            }
+            for (uint32_t id : hoisted) {
+                scheduled[id] = true;
+                ancestors.push_back(id);
+            }
+        }
         std::sort(ancestors.begin(), ancestors.end());
         append_ordinary_phase(outer, std::move(ancestors), local_ids, phases);
 
