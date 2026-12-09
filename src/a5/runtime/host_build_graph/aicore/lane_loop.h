@@ -70,6 +70,7 @@ struct LaneConfig {
     __gm__ TaskTimingRecord *task_timing_slots{nullptr};
     mutable __gm__ ChipSwimlaneAicoreTaskRecord *pending_stream_record{nullptr};
     uint32_t barrier_count{0};
+    mutable bool graph_bindings_published{false};
     __gm__ volatile uint32_t *lifecycle_notify;
     __gm__ PercounterControl *control;
     bool args_dump_enabled{false};
@@ -298,9 +299,18 @@ inline __aicore__ bool percounter_prepare_kernel_call(
 ) {
     ProfileScope scope(cfg.scalar, ProfilePhase::BindContext, entry);
     const __gm__ volatile CalendarDispatch &binding = dispatch;
-    const uint64_t function = binding.kernel_entry;
+    uint64_t function = binding.kernel_entry;
     auto *payload = reinterpret_cast<__gm__ DispatchPayload *>(binding.args_address);
-    if (function == 0 || payload == nullptr) {
+    if (__builtin_expect(function == 0 || payload == nullptr, false)) {
+        // Unified calendars interleave ordinary and Graph body dispatches.
+        // Hardware prefetch from an adjacent ordinary dispatch can cache a
+        // zeroed Graph line before AICPU flushes it; invalidate once and retry.
+        percounter_observe_cache_line(const_cast<__gm__ CalendarDispatch *>(&dispatch));
+        percounter_memory_barrier();
+        function = binding.kernel_entry;
+        payload = reinterpret_cast<__gm__ DispatchPayload *>(binding.args_address);
+    }
+    if (__builtin_expect(function == 0 || payload == nullptr, false)) {
         percounter_fail(
             cfg, SchedulerGraphResult::INVALID_CALLABLE, extra.task_id, row_flags & CALENDAR_EXEC_ROLE_MASK
         );
@@ -509,6 +519,7 @@ inline __aicore__ AicoreWorkWindow run_percounter_lane(
     }
     ProfileScope setup_scope(cfg.scalar, ProfilePhase::LaneSetup);
     cfg.control = control;
+    cfg.graph_bindings_published = control->graph_invocation_count == 0;
     cfg.task_timing_slots = binding.task_timing_slots;
     cfg.counters = binding.counters;
     cfg.task_count = binding.task_count;

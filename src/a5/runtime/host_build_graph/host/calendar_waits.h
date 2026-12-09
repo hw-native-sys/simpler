@@ -236,8 +236,8 @@ inline void plan_fused_fanin_credits(
         for (int32_t producer : producers) {
             const auto &shape = tasks[producer];
             const uint64_t contribution = uint64_t{static_cast<uint32_t>(shape.block_num)} * shape.subtask_count;
-            if (observers[producer] != 1 || !consumed[producer] || shape.active_mask == 0 || contribution == 0 ||
-                contribution > CALENDAR_COUNT_MASK - credits) {
+            if (observers[producer] != 1 || !consumed[producer] || shape.graph_sink || shape.active_mask == 0 ||
+                contribution == 0 || contribution > CALENDAR_COUNT_MASK - credits) {
                 credits = 0;
                 break;
             }

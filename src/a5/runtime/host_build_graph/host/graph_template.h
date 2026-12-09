@@ -212,10 +212,12 @@ inline TemplateResult read_graph_template(
          )))
         return TemplateResult{TemplateStatus::MALFORMED, "the fanin rows do not decode", -1};
     const std::vector<int32_t> indices(wire_indices.begin(), wire_indices.end());
-    return build_graph_template(
+    const TemplateResult built = build_graph_template(
         shapes.data(), recorded_graph.task_count, rows.data(), indices.data(), recorded_graph.edge_count, worker_count,
         out
     );
+    if (built.status == TemplateStatus::OK) out->required_heap = recorded_graph.required_heap;
+    return built;
 }
 
 }  // namespace simpler::percounter

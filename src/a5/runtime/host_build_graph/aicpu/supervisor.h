@@ -247,7 +247,7 @@ inline int32_t percounter_supervise(
     // the previous run left at the same address.
     cache_invalidate_range(sinks, static_cast<size_t>(sink_count) * sizeof(uint64_t));
     const auto *counters = scheduler_state_at<PercounterCounter>(control, control->counters_offset);
-    cache_invalidate_range(counters, static_cast<size_t>(control->table_task_count) * sizeof(*counters));
+    cache_invalidate_range(counters, static_cast<size_t>(control->task_count) * sizeof(*counters));
     const auto *calendar = scheduler_state_at<CalendarRangeHeader>(control, control->calendar_offset);
     cache_invalidate_range(calendar, sizeof(*calendar));
     cache_invalidate_range(percounter_calendar_slots(*calendar), calendar->notify_slots_count * sizeof(uint64_t));

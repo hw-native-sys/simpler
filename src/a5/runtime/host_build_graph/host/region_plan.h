@@ -99,11 +99,14 @@ struct HostGraphTemplate {
     uint64_t executable_blocks{0};
     uint64_t mix_task_count{0};
     uint64_t defer_rows{0};
+    uint64_t required_heap{0};
 };
 
 struct GraphInvocationInput {
     int64_t shell_task_id;
     uint32_t template_index;
+    uint64_t packed_buffer_base{0};
+    uint64_t required_heap{0};
 };
 
 struct GraphPlanInput {
@@ -157,7 +160,7 @@ inline bool plan_layout(
     };
 #define PERCOUNTER_RESERVE(count, type, field) reserve((count), sizeof(type), alignof(type), next.field)
     if (!PERCOUNTER_RESERVE(1, PercounterControl, control_offset) ||
-        !PERCOUNTER_RESERVE(table_task_count, uint64_t, sinks_offset) ||
+        !PERCOUNTER_RESERVE(task_count, uint64_t, sinks_offset) ||
         !PERCOUNTER_RESERVE(task_count, PercounterCounter, counters_offset) ||
         !PERCOUNTER_RESERVE(cluster_count, pto2::resident::AsyncSdmaSubmissionGuard, sdma_guards_offset) ||
         (graph.invocation_count != 0 &&
@@ -273,6 +276,7 @@ struct TaskInput {
     int32_t timing_slot{TASK_TIMING_SLOT_NONE};
     bool barrier_resources_available{false};
     bool may_defer{false};
+    bool graph_sink{false};
 };
 
 // Fold only top-level joins with no payload, predicate or sync-start.
@@ -324,7 +328,7 @@ inline T *region_at(void *base, uint64_t offset) {
 
 inline bool build_tables(
     const std::vector<TaskInput> &tasks, const PercounterLayout &layout, void *base, const ExternalAddresses &external,
-    const GraphPlanInput &graph
+    const GraphPlanInput &graph, bool unified_graph = false
 ) {
     if (base == nullptr || tasks.size() != layout.table_task_count ||
         graph.invocation_count != layout.graph_invocation_count ||
@@ -338,21 +342,6 @@ inline bool build_tables(
         std::fill_n(timing, layout.task_timing_workers * NUM_TASK_TIMING_SLOTS, TaskTimingRecord{kPhaseUnset, 0});
     }
     auto *control = region_at<PercounterControl>(base, layout.control_offset);
-    auto *sinks = region_at<uint64_t>(base, layout.sinks_offset);
-    std::vector<bool> consumed(tasks.size(), false);
-    for (size_t id = 0; id < tasks.size(); ++id) {
-        const auto &task = tasks[id];
-        if (task.inline_completed) continue;
-        if (task.fanin_count < 0 || (task.fanin_count != 0 && task.fanin_ids == nullptr)) return false;
-        for (int32_t edge = 0; edge < task.fanin_count; ++edge) {
-            const int32_t producer = task.fanin_ids[edge];
-            if (producer < 0 || static_cast<size_t>(producer) >= id) return false;
-            consumed[producer] = true;
-        }
-    }
-    for (size_t id = 0; id < tasks.size(); ++id)
-        if (!tasks[id].inline_completed && !consumed[id]) sinks[control->sink_count++] = id;
-
     auto *templates = region_at<PercounterGraphTemplate>(base, layout.graph_templates_offset);
     for (size_t i = 0; i < graph.template_count; ++i)
         templates[i].task_count = graph.templates[i].tasks.size();
@@ -380,6 +369,31 @@ inline bool build_tables(
         body_id += body.tasks.size();
     }
     if (body_id != layout.task_count) return false;
+
+    auto *sinks = region_at<uint64_t>(base, layout.sinks_offset);
+    std::vector<bool> consumed(tasks.size(), false);
+    for (size_t id = 0; id < tasks.size(); ++id) {
+        const auto &task = tasks[id];
+        if (task.inline_completed) continue;
+        if (task.fanin_count < 0 || (task.fanin_count != 0 && task.fanin_ids == nullptr)) return false;
+        for (int32_t edge = 0; edge < task.fanin_count; ++edge) {
+            const int32_t producer = task.fanin_ids[edge];
+            if (producer < 0 || static_cast<size_t>(producer) >= id) return false;
+            consumed[producer] = true;
+        }
+    }
+    for (size_t id = 0; id < tasks.size(); ++id) {
+        if (tasks[id].inline_completed || consumed[id]) continue;
+        if (unified_graph && tasks[id].graph_invocation >= 0) {
+            const size_t rank = static_cast<size_t>(tasks[id].graph_invocation);
+            const auto &body = graph.templates[graph.invocations[rank].template_index];
+            const uint64_t body_base = invocations[rank].body_base;
+            for (size_t local = 0; local < body.tasks.size(); ++local)
+                if (body.tasks[local].sink) sinks[control->sink_count++] = body_base + local;
+        } else {
+            sinks[control->sink_count++] = id;
+        }
+    }
     if (layout.profile_buffers_offset != 0) {
         auto *buffers = region_at<PercounterProfileBuffer>(base, layout.profile_buffers_offset);
         for (uint32_t worker = 0; worker < SCHEDULER_WORKER_CAPACITY; ++worker) {

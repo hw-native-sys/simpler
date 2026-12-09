@@ -34,7 +34,7 @@ pytestmark = [
     pytest.mark.device_count(1),
 ]
 
-_EVENT = re.compile(r"A5 calendar: (MISS|REUSE|HIT|STORE) [^\n]*kind=(graph_bucket|graph_args) key=([0-9a-f]{16})\b")
+_EVENT = re.compile(r"A5 calendar: (MISS|REUSE|HIT|STORE) [^\n]*kind=unified_graph key=([0-9a-f]{16})\b")
 _CORE_STRIDE = 16
 _OUT_ELEMENTS = 32 * _CORE_STRIDE
 _PRIMARY_GRAPH = 1
@@ -116,12 +116,10 @@ def _run(worker, handle, buffers, invocation, *, blocks=2, prefix=None, shape_bl
         torch.testing.assert_close(result, _expected_output(blocks, item), atol=0, rtol=0)
 
 
-def _expect_events(log, kind, *actions):
+def _expect_events(log, *actions):
     observed = _EVENT.findall(log)
-    assert [(action, observed_kind) for action, observed_kind, _ in observed] == [
-        (action, kind) for action in actions
-    ], log
-    return tuple(key for _, _, key in observed)
+    assert tuple(action for action, _ in observed) == actions, log
+    return tuple(key for _, key in observed)
 
 
 @contextmanager
@@ -157,36 +155,37 @@ def test_graph_calendar_reuses_plan_across_runs(calendar_worker, st_platform, ca
     assert handle.digest != alternate.digest
 
     _run(worker, handle, (out_a, prefix_out), _Invocation(mark=1))
-    first, stored = _expect_events(drain_host_log(capfd), "graph_bucket", "MISS", "STORE")
+    first, stored = _expect_events(drain_host_log(capfd), "MISS", "STORE")
     assert first == stored
 
     _run(worker, handle, (out_b, prefix_out), _Invocation(mark=2))
-    assert _expect_events(drain_host_log(capfd), "graph_bucket", "HIT") == (stored,)
+    assert _expect_events(drain_host_log(capfd), "HIT") == (stored,)
 
     _run(worker, handle, (out_b, prefix_out), _Invocation(mark=3, bucket=77))
-    other_bucket, stored_bucket = _expect_events(drain_host_log(capfd), "graph_bucket", "MISS", "STORE")
+    other_bucket, stored_bucket = _expect_events(drain_host_log(capfd), "MISS", "STORE")
     assert other_bucket == stored_bucket != stored
 
     _run(worker, handle, (out_b, prefix_out), _Invocation(mark=3), blocks=4)
-    other_shape, stored_shape = _expect_events(drain_host_log(capfd), "graph_bucket", "MISS", "STORE")
+    other_shape, stored_shape = _expect_events(drain_host_log(capfd), "MISS", "STORE")
     assert other_shape == stored_shape != stored
 
     _run(worker, handle, (out_a, prefix_out), _Invocation(mark=4), prefix=_Invocation(mark=5, graph=_OTHER_GRAPH))
-    other_graph, hit, stored_graph = _expect_events(drain_host_log(capfd), "graph_bucket", "MISS", "HIT", "STORE")
+    other_graph, stored_graph = _expect_events(drain_host_log(capfd), "MISS", "STORE")
     assert other_graph == stored_graph != stored
-    assert hit == stored
+    _run(worker, handle, (out_a, prefix_out), _Invocation(mark=5), prefix=_Invocation(mark=6, graph=_OTHER_GRAPH))
+    assert _expect_events(drain_host_log(capfd), "HIT") == (stored_graph,)
 
     _run(worker, handle, (out_b, prefix_out), _Invocation(mark=6), blocks=4)
-    assert _expect_events(drain_host_log(capfd), "graph_bucket", "HIT") == (stored_shape,)
+    assert _expect_events(drain_host_log(capfd), "HIT") == (stored_shape,)
 
     _run(worker, alternate, (out_a, prefix_out), _Invocation(mark=4))
-    miss, store = _expect_events(drain_host_log(capfd), "graph_bucket", "MISS", "STORE")
+    miss, store = _expect_events(drain_host_log(capfd), "MISS", "STORE")
     assert miss == store
 
     worker.unregister(handle)
     handle = worker.register(target)
     _run(worker, handle, (out_a, prefix_out), _Invocation(mark=4))
-    assert _expect_events(drain_host_log(capfd), "graph_bucket", "MISS", "STORE") == (stored, stored)
+    assert _expect_events(drain_host_log(capfd), "MISS", "STORE") == (stored, stored)
 
 
 def test_graph_calendar_keeps_exact_argument_lookup(calendar_worker, st_platform, capfd, drain_host_log):
@@ -194,25 +193,25 @@ def test_graph_calendar_keeps_exact_argument_lookup(calendar_worker, st_platform
     handle = worker.register(_build_callable(st_platform))
 
     _run(worker, handle, (out_a, prefix_out), _Invocation(mark=1, bucket=None))
-    first, stored = _expect_events(drain_host_log(capfd), "graph_args", "MISS", "STORE")
+    first, stored = _expect_events(drain_host_log(capfd), "MISS", "STORE")
     assert first == stored
 
     _run(worker, handle, (out_b, prefix_out), _Invocation(mark=2, bucket=None))
-    second, stored_second = _expect_events(drain_host_log(capfd), "graph_args", "MISS", "STORE")
+    second, stored_second = _expect_events(drain_host_log(capfd), "MISS", "STORE")
     assert second == stored_second != stored
 
     _run(worker, handle, (out_b, prefix_out), _Invocation(mark=1))
-    _expect_events(drain_host_log(capfd), "graph_bucket", "MISS", "STORE")
+    _expect_events(drain_host_log(capfd), "MISS", "STORE")
 
     _run(worker, handle, (out_b, prefix_out), _Invocation(mark=1, bucket=None))
-    assert _expect_events(drain_host_log(capfd), "graph_args", "HIT") == (stored,)
+    assert _expect_events(drain_host_log(capfd), "HIT") == (stored,)
 
 
 def test_graph_calendar_rejects_structure_change_for_equal_config(calendar_worker, st_platform, capfd, drain_host_log):
     worker, (out_a, out_b, prefix_out) = calendar_worker
     handle = worker.register(_build_callable(st_platform))
     _run(worker, handle, (out_a, prefix_out), _Invocation(mark=1), blocks=4, shape_blocks=True)
-    _, four = _expect_events(drain_host_log(capfd), "graph_bucket", "MISS", "STORE")
+    _, four = _expect_events(drain_host_log(capfd), "MISS", "STORE")
 
     for bucket in (0, 77, None):
         prefix = _Invocation(mark=1, graph=_OTHER_GRAPH) if bucket == 77 else None
@@ -231,12 +230,12 @@ def test_graph_calendar_rejects_structure_change_for_equal_config(calendar_worke
         assert not _EVENT.search(log), log
 
     _run(worker, handle, (out_b, prefix_out), _Invocation(mark=1), blocks=8)
-    miss, eight = _expect_events(drain_host_log(capfd), "graph_bucket", "MISS", "STORE")
+    miss, eight = _expect_events(drain_host_log(capfd), "MISS", "STORE")
     assert miss == eight != four
     _run(worker, handle, (out_b, prefix_out), _Invocation(mark=2), blocks=8)
-    assert _expect_events(drain_host_log(capfd), "graph_bucket", "HIT") == (eight,)
+    assert _expect_events(drain_host_log(capfd), "HIT") == (eight,)
     _run(worker, handle, (out_a, prefix_out), _Invocation(mark=2), blocks=4, shape_blocks=True)
-    assert _expect_events(drain_host_log(capfd), "graph_bucket", "HIT") == (four,)
+    assert _expect_events(drain_host_log(capfd), "HIT") == (four,)
 
 
 def test_graph_calendar_reuses_bucket_across_heap_offsets(calendar_worker, st_platform, capfd, drain_host_log):
@@ -245,31 +244,33 @@ def test_graph_calendar_reuses_bucket_across_heap_offsets(calendar_worker, st_pl
     args = (worker, handle, (out_a, out_b), _Invocation(mark=1))
 
     _run(*args, tensor_elements=256)
-    miss, original = _expect_events(drain_host_log(capfd), "graph_bucket", "MISS", "STORE")
+    miss, original = _expect_events(drain_host_log(capfd), "MISS", "STORE")
     assert miss == original
 
     # Swapping which scratch buffer is largest changes the offsets.
     _run(*args, tensor_elements=512)
-    assert _expect_events(drain_host_log(capfd), "graph_bucket", "HIT") == (original,)
+    assert _expect_events(drain_host_log(capfd), "HIT") == (original,)
 
     _run(*args, tensor_elements=448)
-    assert _expect_events(drain_host_log(capfd), "graph_bucket", "HIT") == (original,)
+    assert _expect_events(drain_host_log(capfd), "HIT") == (original,)
     _run(*args, tensor_elements=320)
-    assert _expect_events(drain_host_log(capfd), "graph_bucket", "HIT") == (original,)
+    assert _expect_events(drain_host_log(capfd), "HIT") == (original,)
 
 
-def test_graph_calendar_samples_one_invocation_per_bucket(calendar_worker, st_platform, capfd, drain_host_log):
+def test_graph_calendar_samples_all_invocations_in_one_plan(calendar_worker, st_platform, capfd, drain_host_log):
     worker, (out_a, out_b, prefix_out) = calendar_worker
     handle = worker.register(_build_callable(st_platform))
 
     _run(worker, handle, (out_a, prefix_out), _Invocation(mark=1), prefix=_Invocation(mark=2))
-    reused, miss, stored = _expect_events(drain_host_log(capfd), "graph_bucket", "REUSE", "MISS", "STORE")
-    assert reused == miss == stored
+    miss, stored = _expect_events(drain_host_log(capfd), "MISS", "STORE")
+    assert miss == stored
 
     _run(worker, handle, (out_b, prefix_out), _Invocation(mark=3, bucket=42), prefix=_Invocation(mark=4))
-    hit, miss, stored_other = _expect_events(drain_host_log(capfd), "graph_bucket", "HIT", "MISS", "STORE")
-    assert hit == stored
+    miss, stored_other = _expect_events(drain_host_log(capfd), "MISS", "STORE")
     assert miss == stored_other != stored
+
+    _run(worker, handle, (out_b, prefix_out), _Invocation(mark=3), prefix=_Invocation(mark=4))
+    assert _expect_events(drain_host_log(capfd), "HIT") == (stored,)
 
 
 def _exercise_retry_after_publish_failure(library, device_id):
@@ -315,8 +316,8 @@ def test_graph_calendar_retries_after_failed_bind(st_device_ids, tmp_path):
     failed, marker, retried = result.stderr.partition(_RETRY_MARKER)
     assert marker, result.stderr
     assert "publishing this run's image failed" in failed, failed
-    (miss,) = _expect_events(failed, "graph_bucket", "MISS")
-    assert _expect_events(retried, "graph_bucket", "MISS", "STORE", "HIT") == (miss, miss, miss)
+    (miss,) = _expect_events(failed, "MISS")
+    assert _expect_events(retried, "MISS", "STORE", "HIT") == (miss, miss, miss)
 
 
 if __name__ == "__main__":

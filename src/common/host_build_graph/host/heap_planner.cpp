@@ -338,6 +338,107 @@ uint32_t count_reused_buffers(const std::vector<HeapBuffer> &buffers, const std:
     return reused;
 }
 
+// When heap planning falls back to the raw bump layout under a configured
+// heap_capacity, disjoint Graph packed-output ranges can still push the raw
+// span past heap_capacity even though sharing one output span fits. Coalesce
+// distinct Graph output ranges into one aligned span placed after all other
+// heap allocations whenever no tensor/predicate references inside them and the
+// coalesced peak is strictly smaller than raw_heap_bytes.
+uint64_t coalesce_raw_graph_outputs_if_needed(
+    OrchestratorState &orch, int32_t total_tasks, uint64_t raw_heap_bytes, uint64_t heap_capacity
+) {
+    if (heap_capacity == 0 || raw_heap_bytes <= heap_capacity) return raw_heap_bytes;
+
+    std::map<uint64_t, uint64_t> graph_output_ranges;
+    uint64_t max_graph_size = 0;
+    uint64_t max_other_end = HEAP_VIRTUAL_BASE;
+    const uint64_t raw_heap_end = HEAP_VIRTUAL_BASE + raw_heap_bytes;
+
+    for (int32_t i = 0; i < total_tasks; ++i) {
+        const auto &storage = orch.sm_header->tasks.storage_at(i);
+        const auto &desc = storage.task;
+        const auto &slot = storage.slot;
+        const uint64_t base = reinterpret_cast<uint64_t>(desc.packed_buffer_base);
+        const uint64_t end = reinterpret_cast<uint64_t>(desc.packed_buffer_end);
+        if (slot.task_kind == TaskKind::GRAPH) {
+            if (desc.graph_execution_bytes != 0) {
+                if (desc.graph_execution_address < HEAP_VIRTUAL_BASE || desc.graph_execution_address > raw_heap_end ||
+                    desc.graph_execution_bytes > raw_heap_end - desc.graph_execution_address) {
+                    return raw_heap_bytes;
+                }
+                const uint64_t exec_end = desc.graph_execution_address + desc.graph_execution_bytes;
+                max_other_end = std::max(max_other_end, exec_end);
+            }
+            if (end > base) {
+                if (base < HEAP_VIRTUAL_BASE || end > raw_heap_end) return raw_heap_bytes;
+                auto [it, inserted] = graph_output_ranges.emplace(base, end);
+                if (!inserted && it->second != end) return raw_heap_bytes;
+                max_graph_size = std::max(max_graph_size, end - base);
+            }
+        } else if (end > base && base >= HEAP_VIRTUAL_BASE) {
+            if (end > raw_heap_end) return raw_heap_bytes;
+            max_other_end = std::max(max_other_end, end);
+        }
+    }
+
+    if (graph_output_ranges.size() <= 1 || max_graph_size == 0) return raw_heap_bytes;
+
+    const auto overlaps_graph_output = [&](uint64_t addr, uint64_t size) {
+        if (addr < HEAP_VIRTUAL_BASE || addr > raw_heap_end || size > raw_heap_end - addr) return true;
+        const uint64_t ref_end = addr + size;
+        auto it = graph_output_ranges.upper_bound(addr);
+        if (it != graph_output_ranges.begin()) {
+            const auto prev = std::prev(it);
+            if (prev->second > addr) return true;
+        }
+        return it != graph_output_ranges.end() && it->first < ref_end;
+    };
+
+    for (int32_t i = 0; i < total_tasks; ++i) {
+        const auto &storage = orch.sm_header->tasks.storage_at(i);
+        const auto &desc = storage.task;
+        const auto &payload = storage.payload;
+        if (storage.slot.task_kind == TaskKind::GRAPH && desc.graph_execution_bytes != 0) {
+            if (overlaps_graph_output(desc.graph_execution_address, desc.graph_execution_bytes)) {
+                return raw_heap_bytes;
+            }
+        }
+        for (int32_t j = 0; j < payload.tensor_count; ++j) {
+            const auto &t = payload.tensor_data()[j];
+            if (t.buffer.addr < HEAP_VIRTUAL_BASE || t.buffer.size == 0) continue;
+            if (overlaps_graph_output(t.buffer.addr, t.buffer.size)) return raw_heap_bytes;
+            max_other_end = std::max(max_other_end, t.buffer.addr + t.buffer.size);
+        }
+        if (payload.predicate.op != PredicateOp::NONE && payload.predicate.addr >= HEAP_VIRTUAL_BASE) {
+            const uint64_t width = static_cast<uint64_t>(payload.predicate.elem_size);
+            if (overlaps_graph_output(payload.predicate.addr, width)) return raw_heap_bytes;
+            max_other_end = std::max(max_other_end, payload.predicate.addr + width);
+        }
+    }
+
+    const uint64_t other_bytes = max_other_end - HEAP_VIRTUAL_BASE;
+    const uint64_t shared_offset = CHIP_ALIGN_UP(other_bytes, PACKED_OUTPUT_ALIGN);
+    if (shared_offset > MAX_HEAP_CAPACITY || max_graph_size > MAX_HEAP_CAPACITY - shared_offset) {
+        return raw_heap_bytes;
+    }
+    const uint64_t coalesced_peak = shared_offset + max_graph_size;
+    if (coalesced_peak >= raw_heap_bytes) return raw_heap_bytes;
+
+    void *const shared_base = reinterpret_cast<void *>(HEAP_VIRTUAL_BASE + shared_offset);
+    void *const shared_end = static_cast<char *>(shared_base) + max_graph_size;
+    for (int32_t i = 0; i < total_tasks; ++i) {
+        auto &storage = orch.sm_header->tasks.storage_at(i);
+        if (storage.slot.task_kind != TaskKind::GRAPH) continue;
+        const uint64_t base = reinterpret_cast<uint64_t>(storage.task.packed_buffer_base);
+        const uint64_t end = reinterpret_cast<uint64_t>(storage.task.packed_buffer_end);
+        if (end > base) {
+            storage.task.packed_buffer_base = shared_base;
+            storage.task.packed_buffer_end = shared_end;
+        }
+    }
+    return coalesced_peak;
+}
+
 }  // namespace
 
 bool append_heap_buffers(
@@ -452,21 +553,28 @@ bool plan_and_rewrite_host_heap(
         return true;
     }
 
-    const uint64_t graph_bytes = CompAncGraph::required_bytes(total_tasks);
-    uint64_t host_bytes = graph_bytes;
-    if (options.max_host_bytes > 0 && graph_bytes > options.max_host_bytes) {
+    const auto finish_raw_fallback = [&](uint32_t buffer_count, uint64_t estimated_host_bytes) {
+        const uint64_t fallback_heap_bytes =
+            coalesce_raw_graph_outputs_if_needed(orch, total_tasks, raw_heap_bytes, options.heap_capacity);
         if (stats != nullptr) {
-            stats->planned_heap_bytes = raw_heap_bytes;
-            stats->estimated_host_bytes = graph_bytes;
+            stats->planned_heap_bytes = fallback_heap_bytes;
+            stats->buffer_count = buffer_count;
+            stats->estimated_host_bytes = estimated_host_bytes;
             stats->fell_back_to_raw = true;
             finish_timing(stats);
         }
         return true;
+    };
+
+    const uint64_t graph_bytes = CompAncGraph::required_bytes(total_tasks);
+    uint64_t host_bytes = graph_bytes;
+    if (options.max_host_bytes > 0 && graph_bytes > options.max_host_bytes) {
+        return finish_raw_fallback(0, graph_bytes);
     }
 
     // Collect per-task fanins, early-dispatch flags, and owned heap buffers.
     std::vector<HeapBuffer> buffers;
-    // A5 binds each Graph's execution state separately and shares one packed-output region among shells.
+    // A5 binds Graph execution state separately from packed outputs.
     std::map<uint64_t, uint64_t> graph_output_ranges;
     std::vector<std::vector<int32_t>> fanins(static_cast<size_t>(total_tasks));
     std::vector<uint8_t> ed_flags(static_cast<size_t>(total_tasks), 0);
@@ -545,14 +653,7 @@ bool plan_and_rewrite_host_heap(
 
     host_bytes += static_cast<uint64_t>(buffers.size()) * (sizeof(HeapBuffer) + sizeof(BufferLifetime));
     if (options.max_host_bytes > 0 && host_bytes > options.max_host_bytes) {
-        if (stats != nullptr) {
-            stats->planned_heap_bytes = raw_heap_bytes;
-            stats->buffer_count = static_cast<uint32_t>(buffers.size());
-            stats->estimated_host_bytes = host_bytes;
-            stats->fell_back_to_raw = true;
-            finish_timing(stats);
-        }
-        return true;
+        return finish_raw_fallback(static_cast<uint32_t>(buffers.size()), host_bytes);
     }
 
     // Sort buffers by virtual address because deferred-heap Graph tasks may allocate
@@ -599,31 +700,50 @@ bool plan_and_rewrite_host_heap(
     std::vector<BufferLifetime> lifetimes;
     std::vector<size_t> order;
     if (!prepare_buffers_and_order(buffers, graph, lifetimes, order, host_bytes, options.max_host_bytes)) {
-        if (stats != nullptr) {
-            stats->planned_heap_bytes = raw_heap_bytes;
-            stats->buffer_count = static_cast<uint32_t>(buffers.size());
-            stats->estimated_host_bytes = host_bytes;
-            stats->fell_back_to_raw = true;
-            finish_timing(stats);
-        }
-        return true;
+        return finish_raw_fallback(static_cast<uint32_t>(buffers.size()), host_bytes);
     }
 
     uint64_t planned_peak = 0;
     if (!pack_pure_dag(buffers, lifetimes, order, PACKED_OUTPUT_ALIGN, options.max_conflict_checks, planned_peak)) {
-        if (stats != nullptr) {
-            stats->planned_heap_bytes = raw_heap_bytes;
-            stats->buffer_count = static_cast<uint32_t>(buffers.size());
-            stats->estimated_host_bytes = host_bytes;
-            stats->fell_back_to_raw = true;
-            finish_timing(stats);
+        return finish_raw_fallback(static_cast<uint32_t>(buffers.size()), host_bytes);
+    }
+
+    const HeapBuffer *shared_graph_output = nullptr;
+    if (options.heap_capacity != 0 && planned_peak > options.heap_capacity && graph_output_ranges.size() > 1) {
+        size_t shared_index = buffers.size();
+        for (size_t idx : order) {
+            const auto &buffer = buffers[idx];
+            if (graph_output_ranges.find(buffer.vaddr) != graph_output_ranges.end() &&
+                (shared_index == buffers.size() || buffer.vsize > buffers[shared_index].vsize)) {
+                shared_index = idx;
+            }
         }
-        return true;
+        always_assert(shared_index < buffers.size());
+        // Keep the virtual ranges for address lookup but place only the largest
+        // pinned output buffer. Every original range maps into that physical span.
+        order.erase(
+            std::remove_if(
+                order.begin(), order.end(),
+                [&](size_t idx) {
+                    return idx != shared_index &&
+                           graph_output_ranges.find(buffers[idx].vaddr) != graph_output_ranges.end();
+                }
+            ),
+            order.end()
+        );
+        if (!pack_pure_dag(buffers, lifetimes, order, PACKED_OUTPUT_ALIGN, options.max_conflict_checks, planned_peak)) {
+            return finish_raw_fallback(static_cast<uint32_t>(buffers.size()), host_bytes);
+        }
+        shared_graph_output = &buffers[shared_index];
+        for (const auto &range : graph_output_ranges) {
+            find_heap_buffer(buffers, range.first)->new_offset = shared_graph_output->new_offset;
+        }
     }
 
     // Monotonicity guard: never exceed the raw bump allocation.
     bool fell_back_to_raw = false;
     if (planned_peak > raw_heap_bytes) {
+        shared_graph_output = nullptr;
         fell_back_to_raw = true;
         planned_peak = restore_original_offsets(buffers, HEAP_VIRTUAL_BASE);
     }
@@ -669,7 +789,8 @@ bool plan_and_rewrite_host_heap(
                 const auto *output = find_heap_buffer(buffers, base);
                 always_assert(output != nullptr);
                 desc.packed_buffer_base = reinterpret_cast<void *>(HEAP_VIRTUAL_BASE + output->new_offset);
-                desc.packed_buffer_end = static_cast<char *>(desc.packed_buffer_base) + (end - base);
+                const uint64_t bytes = shared_graph_output != nullptr ? shared_graph_output->vsize : end - base;
+                desc.packed_buffer_end = static_cast<char *>(desc.packed_buffer_base) + bytes;
                 continue;
             }
         }
@@ -684,6 +805,10 @@ bool plan_and_rewrite_host_heap(
         }
         desc.packed_buffer_base = reinterpret_cast<void *>(HEAP_VIRTUAL_BASE);
         desc.packed_buffer_end = reinterpret_cast<void *>(HEAP_VIRTUAL_BASE);
+    }
+
+    if (fell_back_to_raw) {
+        planned_peak = coalesce_raw_graph_outputs_if_needed(orch, total_tasks, planned_peak, options.heap_capacity);
     }
 
     if (stats != nullptr) {

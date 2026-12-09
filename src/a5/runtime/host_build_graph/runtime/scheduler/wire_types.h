@@ -122,9 +122,8 @@ static_assert(
 /**
  * The AICPU threads' shared state while they materialize the invocations.
  *
- * Only AICPU threads touch it, and their caches are coherent with each other, so
- * its fields take plain atomics. The invocation records are in priority order,
- * so drawing `next` hands out the most urgent body first.
+ * AICPU threads share the first two cache lines through coherent atomics.
+ * AICore lanes observe the final publication on a dedicated cache line.
  */
 struct alignas(64) PercounterGraphPrepare {
     uint64_t next;  // invocations claimed
@@ -135,8 +134,9 @@ struct alignas(64) PercounterGraphPrepare {
     uint64_t error;                 // first failure, a SchedulerGraphResult
     uint64_t error_invocation;
     uint8_t reserved1[24];
+    alignas(64) uint64_t bindings_published;
 };
-static_assert(sizeof(PercounterGraphPrepare) == 128, "the prepare record is two cache lines");
+static_assert(sizeof(PercounterGraphPrepare) == 192, "the prepare record is three cache lines");
 static_assert(
     std::is_trivially_copyable_v<PercounterGraphPrepare> && std::is_standard_layout_v<PercounterGraphPrepare>
 );

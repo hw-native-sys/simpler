@@ -53,17 +53,9 @@ inline void log_unsupported(int32_t total_tasks, const char *reason, int64_t tas
     );
 }
 
-struct CalendarGraphImage {
-    const std::byte *image;
-    uint32_t bytes;
-    CalendarKey exact{};
-    CalendarKey signature{};
-};
-
 /** The bind's Graph templates and invocations, gathered from the task table. */
 struct GraphInputs {
     std::vector<HostGraphTemplate> templates;
-    std::vector<CalendarGraphImage> graphs;
     std::vector<GraphInvocationInput> invocations;
     GraphLayoutInput layout{};
     uint64_t body_blocks{0};
@@ -122,7 +114,6 @@ inline TemplateResult gather_graph_inputs(
                         return TemplateResult{TemplateStatus::MALFORMED, "a body kernel is unregistered", i};
                 }
             }
-            out->graphs.push_back({view.section + graph_image_offset, recorded_graph.graph.total_bytes});
             out->section = view.section;
             out->section_bytes = std::max(out->section_bytes, graph_image_offset + recorded_graph.graph.total_bytes);
             out->layout.templates_bytes += sizeof(PercounterGraphTemplate);
@@ -132,7 +123,8 @@ inline TemplateResult gather_graph_inputs(
         const HostGraphTemplate &tmpl = out->templates[found->second];
         TaskInput &input = (*inputs)[static_cast<size_t>(task_id)];
         input.graph_invocation = static_cast<int32_t>(out->invocations.size());
-        out->invocations.push_back(GraphInvocationInput{task_id, found->second});
+        const uint64_t output_base = reinterpret_cast<uint64_t>(slot.to_descriptor().packed_buffer_base);
+        out->invocations.push_back(GraphInvocationInput{task_id, found->second, output_base, tmpl.required_heap});
         out->layout.body_task_count += tmpl.tasks.size();
         out->body_blocks += tmpl.executable_blocks;
     }
@@ -149,8 +141,6 @@ inline bool validate_graph_config_structures(
     const std::lock_guard<std::mutex> lock(cache.mutex);
     for (const auto &invocation : graph.invocations) {
         const auto index = invocation.template_index;
-        if (checked[index]) continue;
-        checked[index] = true;
         const auto hint = calendar_hints.find(static_cast<int32_t>(invocation.shell_task_id));
         if (hint == calendar_hints.end() || hint->second.config_id == 0) {
             LOG_ERROR(
@@ -158,6 +148,8 @@ inline bool validate_graph_config_structures(
             );
             return false;
         }
+        if (checked[index]) continue;
+        checked[index] = true;
         const auto &identity = hint->second;
         const auto &body = graph.templates[index];
         const auto saved = cache.graph_structures.find(identity.config_id);
@@ -313,24 +305,59 @@ inline int publish_calendar_state(
     const bool log_cache_events = HostLogger::get_instance().is_enabled(simpler::log::LogLevel::INFO);
     RangeCalendarImage calendar;
     if (worker_count < static_cast<int32_t>(PLATFORM_CORES_PER_BLOCKDIM) ||
-        worker_count % PLATFORM_CORES_PER_BLOCKDIM != 0 || !plan_calendar_phases(inputs, graph_plan, &phases)) {
+        worker_count % PLATFORM_CORES_PER_BLOCKDIM != 0) {
         LOG_ERROR("A5 calendar: unsupported task graph or worker topology");
         return PTO_RUNTIME_ERR_INTERNAL;
     }
     const bool simulated = std::strcmp(get_platform(), "a5sim") == 0;
-    for (auto &phase : phases)
-        phase.allow_cross_group_handoffs = !simulated;
-    {
-        auto cache = std::static_pointer_cast<CalendarCache>(
-            api->acquire_callable_calendar_cache(runtime->get_active_callable_id(), make_calendar_cache)
-        );
-        if (cache != nullptr && !graph.invocations.empty() &&
-            !validate_graph_config_structures(*cache, graph, calendar_hints))
+    auto cache = std::static_pointer_cast<CalendarCache>(
+        api->acquire_callable_calendar_cache(runtime->get_active_callable_id(), make_calendar_cache)
+    );
+    if (cache != nullptr && !graph.invocations.empty() &&
+        !validate_graph_config_structures(*cache, graph, calendar_hints))
+        return PTO_RUNTIME_ERR_INTERNAL;
+
+    SchedulerDoneNotifications notifications{};
+    constexpr int kRetryMultiPhase = 1;
+    const auto try_plan_and_lease = [&](bool try_unified) -> int {
+        phases.clear();
+        range_inputs.clear();
+        training.clear();
+        calendar_events.clear();
+        calendar = {};
+        notifications = {};
+
+        if (try_unified) {
+            CalendarPhase unified;
+            if (!plan_unified_calendar_phase(inputs, graph_plan, &unified)) return kRetryMultiPhase;
+            for (auto &task : unified.tasks)
+                task.barrier_resources_available = true;
+            phases.push_back(std::move(unified));
+        } else if (!plan_calendar_phases(inputs, graph_plan, &phases)) {
+            LOG_ERROR("A5 calendar: unsupported task graph");
             return PTO_RUNTIME_ERR_INTERNAL;
+        }
+        for (auto &phase : phases)
+            phase.allow_cross_group_handoffs = !simulated;
+
         range_inputs.resize(phases.size());
         training.resize(phases.size());
         calendar_events.resize(phases.size());
         std::optional<uint64_t> outer_signature_id;
+        std::vector<CalendarKey> graph_signatures(graph.templates.size());
+        const auto graph_key = [&](size_t rank) {
+            const auto &invocation = graph.invocations[rank];
+            const auto &hint = calendar_hints.at(static_cast<int32_t>(invocation.shell_task_id));
+            auto &signature = graph_signatures[invocation.template_index];
+            if (signature.empty())
+                signature = make_graph_calendar_signature(graph.templates[invocation.template_index], cluster_count);
+            if (hint.calendar_hash.has_value())
+                return make_bucket_graph_calendar_key(hint.graph_id, *hint.calendar_hash, signature);
+
+            const auto &payload =
+                host_sm_handle.header->tasks.get_slot_state_by_task_id(invocation.shell_task_id).to_payload();
+            return make_argument_graph_calendar_key(hint.config_id, signature, payload);
+        };
         // The last equivalent Graph invocation supplies the timing sample.
         // Earlier invocations in the bind share its immutable seed plan.
         for (size_t p = phases.size(); p != 0; --p) {
@@ -347,52 +374,37 @@ inline int publish_calendar_state(
             CalendarKey key;
             if (phase.invocation < 0) {
                 if (!outer_signature_id) {
-                    auto signature = make_calendar_key(*runtime, inputs, task_metadata);
+                    // In a Graph-only phase, invocation keys already describe every kernel's arguments.
+                    // Reapplying exact orchestration arguments would defeat explicit Graph buckets.
+                    bool include_orch_args = !phase.unified_graph;
+                    if (phase.unified_graph) {
+                        for (size_t id = 0; id < phase.tasks.size() && !include_orch_args; ++id)
+                            include_orch_args = phase.task_invocations[id] < 0 && phase.tasks[id].active_mask != 0;
+                    }
+                    auto signature = make_calendar_key(*runtime, inputs, task_metadata, include_orch_args);
                     const std::lock_guard<std::mutex> lock(cache->mutex);
                     auto &signatures = cache->outer_signatures;
                     outer_signature_id = signatures.try_emplace(std::move(signature), signatures.size()).first->second;
                 }
-                key = {static_cast<uint64_t>(CalendarKeyKind::OUTER), *outer_signature_id, phase.task_ids.size()};
-                key.insert(key.end(), phase.task_ids.begin(), phase.task_ids.end());
+                const auto kind = phase.unified_graph ? CalendarKeyKind::UNIFIED_GRAPH : CalendarKeyKind::OUTER;
+                key = {static_cast<uint64_t>(kind), *outer_signature_id, phase.task_ids.size()};
+                if (phase.unified_graph) {
+                    key.push_back(graph_plan.invocation_count);
+                    for (size_t rank = 0; rank < graph_plan.invocation_count; ++rank) {
+                        const auto invocation_key = graph_key(rank);
+                        key.push_back(invocation_key.size());
+                        key.insert(key.end(), invocation_key.begin(), invocation_key.end());
+                    }
+                } else {
+                    key.insert(key.end(), phase.task_ids.begin(), phase.task_ids.end());
+                }
+                // Unified fanins include the effective heap reuse order, independent of allocation addresses.
                 for (size_t id = 0; id < phase.tasks.size(); ++id) {
                     key.push_back(phase.fanins[id].size());
                     key.insert(key.end(), phase.fanins[id].begin(), phase.fanins[id].end());
                 }
             } else {
-                const auto &invocation = graph.invocations[phase.invocation];
-                auto &recorded_graph = graph.graphs[invocation.template_index];
-                const auto hint = calendar_hints.find(static_cast<int32_t>(invocation.shell_task_id));
-                if (hint != calendar_hints.end() && hint->second.calendar_hash.has_value()) {
-                    const auto calendar_hash = *hint->second.calendar_hash;
-                    if (recorded_graph.signature.empty())
-                        recorded_graph.signature =
-                            make_graph_calendar_signature(graph.templates[invocation.template_index], cluster_count);
-                    key =
-                        make_bucket_graph_calendar_key(hint->second.graph_id, calendar_hash, recorded_graph.signature);
-                } else {
-                    if (recorded_graph.exact.empty()) {
-                        recorded_graph.exact.resize((recorded_graph.bytes + sizeof(uint64_t) - 1) / sizeof(uint64_t));
-                        std::memcpy(recorded_graph.exact.data(), recorded_graph.image, recorded_graph.bytes);
-                        recorded_graph.exact.front() = 0;  // The Graph image starts with its bind-local graph_key.
-                    }
-                    const auto &payload =
-                        host_sm_handle.header->tasks.get_slot_state_by_task_id(invocation.shell_task_id).to_payload();
-                    key = {
-                        static_cast<uint64_t>(CalendarKeyKind::GRAPH_ARGS), static_cast<uint64_t>(worker_count),
-                        recorded_graph.exact.size(), static_cast<uint64_t>(payload.scalar_count),
-                        static_cast<uint64_t>(payload.tensor_count)
-                    };
-                    key.insert(key.end(), recorded_graph.exact.begin(), recorded_graph.exact.end());
-                    append_calendar_argument_key(
-                        key, payload.scalar_count, payload.tensor_count,
-                        [&](int32_t i) {
-                            return payload.scalar_data()[i];
-                        },
-                        [&](int32_t i) -> const auto & {
-                            return payload.tensor_data()[i];
-                        }
-                    );
-                }
+                key = graph_key(phase.invocation);
             }
             auto &event = calendar_events[n];
             event.kind = static_cast<CalendarKeyKind>(key.front());
@@ -411,7 +423,7 @@ inline int publish_calendar_state(
                 }
             }
             auto initial = std::make_shared<CalendarPlan>();
-            const bool whole_calendar = range_inputs.size() == 1 && graph_plan.invocation_count == 0;
+            const bool whole_calendar = range_inputs.size() == 1;
             if (!build_static_calendar(
                     phase.tasks, cluster_count, {}, initial.get(), {.stable_mix_blocks = whole_calendar}
                 ))
@@ -429,7 +441,7 @@ inline int publish_calendar_state(
             sample->allow_fused_fanins = whole_calendar;
             sample->allow_cross_group_handoffs = phase.allow_cross_group_handoffs;
             sample->key = std::move(key);
-            sample->copy_tasks(phase.tasks);
+            sample->copy_phase(phase);
             cache->training.insert_or_assign(sample->key, initial);
             sample->owns_training = true;
             entry.plan = std::move(initial);
@@ -441,10 +453,46 @@ inline int publish_calendar_state(
                 range_inputs, graph_plan, static_cast<uint32_t>(task_count), cluster_count, &calendar,
                 api->pmu_enabled() ? task_metadata.data() : nullptr
             )) {
+            if (try_unified) {
+                training.clear();
+                return kRetryMultiPhase;
+            }
             LOG_ERROR("A5 calendar: could not plan execution ranges or completion counters");
             return PTO_RUNTIME_ERR_INTERNAL;
         }
-    }
+
+        const auto header = calendar.load<CalendarRangeHeader>(0);
+        // The last SET slot is a run-wide lifecycle word. Keep it out of the
+        // calendar slot table: lanes sample the previous generation before discovery.
+        const size_t requested = static_cast<size_t>(header.notify_slots_count) + 1;
+        const int lease_rc = api->acquire_scheduler_notifications(
+            SchedulerNotificationPurpose::CALENDAR_COUNTER, requested, &notifications
+        );
+        if (lease_rc == SIMPLER_RUNTIME_ERR_RESOURCE_WAIT) return lease_rc;
+        if (lease_rc != 0 || notifications.addresses.size() != requested || notifications.owner == nullptr ||
+            a5_soc_sram_add_address(notifications.addresses.back()) == 0) {
+            if (try_unified) {
+                LOG_TIMING(
+                    "A5 calendar: unified phase notification lease failed (requested=%zu, received=%zu, status=%d); "
+                    "falling back to multi-phase",
+                    requested, notifications.addresses.size(), lease_rc
+                );
+                notifications = {};
+                training.clear();
+                return kRetryMultiPhase;
+            }
+            LOG_ERROR(
+                "A5 calendar: complete SoC SRAM lease required (requested=%zu, received=%zu, status=%d)", requested,
+                notifications.addresses.size(), lease_rc
+            );
+            return PTO_RUNTIME_ERR_INTERNAL;
+        }
+        return 0;
+    };
+
+    int plan_rc = graph_plan.invocation_count != 0 ? try_plan_and_lease(true) : kRetryMultiPhase;
+    if (plan_rc == kRetryMultiPhase) plan_rc = try_plan_and_lease(false);
+    if (plan_rc != 0) return plan_rc;
 
     CalendarArgsDumpPlan dump{};
     const auto dump_level = static_cast<DumpArgsLevel>(runtime->dev.dump_args_level);
@@ -487,22 +535,6 @@ inline int publish_calendar_state(
         return PTO_RUNTIME_ERR_INTERNAL;
     }
     const uint64_t device_base = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(device_state));
-
-    SchedulerDoneNotifications notifications{};
-    // The last SET slot is a run-wide lifecycle word. Keep it out of the
-    // calendar slot table: lanes sample the previous generation before discovery.
-    const size_t requested = static_cast<size_t>(calendar_header.notify_slots_count) + 1;
-    const int lease_rc =
-        api->acquire_scheduler_notifications(SchedulerNotificationPurpose::CALENDAR_COUNTER, requested, &notifications);
-    if (lease_rc == SIMPLER_RUNTIME_ERR_RESOURCE_WAIT) return lease_rc;
-    if (lease_rc != 0 || notifications.addresses.size() != requested || notifications.owner == nullptr ||
-        a5_soc_sram_add_address(notifications.addresses.back()) == 0) {
-        LOG_ERROR(
-            "A5 calendar: complete SoC SRAM lease required (requested=%zu, received=%zu, status=%d)", requested,
-            notifications.addresses.size(), lease_rc
-        );
-        return PTO_RUNTIME_ERR_INTERNAL;
-    }
     const uint64_t lifecycle_notify = notifications.addresses.back();
     notifications.addresses.pop_back();
 
@@ -511,7 +543,8 @@ inline int publish_calendar_state(
     external.graph_storage_count = task_count;
     external.callable_table = runtime->callable_entry_table_addr();
     external.callable_count = static_cast<uint64_t>(runtime->callable_table_len());
-    if (!build_tables(inputs, layout, host_base, external, graph_plan)) {
+    const bool unified_calendar = phases.size() == 1 && phases.front().unified_graph;
+    if (!build_tables(inputs, layout, host_base, external, graph_plan, unified_calendar)) {
         LOG_ERROR("A5 calendar: failed to build scheduler metadata");
         return PTO_RUNTIME_ERR_INTERNAL;
     }

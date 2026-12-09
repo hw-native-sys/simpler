@@ -31,6 +31,7 @@
 #include "common/unified_log.h"
 #include "host_build_graph/host/graph_cache.h"
 #include "host_build_graph/runtime.h"
+#include "host_build_graph/runtime_types.h"
 #include "host_log.h"
 #include "scheduler/calendar_wire.h"
 
@@ -38,7 +39,7 @@ namespace simpler::percounter {
 
 using CalendarKey = std::vector<uint64_t>;
 
-enum class CalendarKeyKind : uint64_t { OUTER, GRAPH_ARGS, GRAPH_BUCKET };
+enum class CalendarKeyKind : uint64_t { OUTER, GRAPH_ARGS, GRAPH_BUCKET, UNIFIED_GRAPH };
 
 inline const char *calendar_key_kind_name(CalendarKeyKind kind) {
     switch (kind) {
@@ -48,6 +49,8 @@ inline const char *calendar_key_kind_name(CalendarKeyKind kind) {
         return "graph_args";
     case CalendarKeyKind::GRAPH_BUCKET:
         return "graph_bucket";
+    case CalendarKeyKind::UNIFIED_GRAPH:
+        return "unified_graph";
     }
     return "unknown";
 }
@@ -59,8 +62,9 @@ inline CalendarKey make_graph_calendar_signature(const HostGraphTemplate &body, 
         const int32_t begin = body.fanin_offsets[i];
         const int32_t end = body.fanin_offsets[i + 1];
         key.insert(
-            key.end(), {task.active_mask, task.block_num, task.subtask_total, task.sync_start, task.has_predicate,
-                        task.sink, task.may_defer, static_cast<uint64_t>(end - begin)}
+            key.end(),
+            {task.active_mask, task.block_num, task.subtask_total, task.sync_start, task.has_predicate, task.sink,
+             task.may_defer, static_cast<uint64_t>(task.timing_slot), static_cast<uint64_t>(end - begin)}
         );
         for (size_t lane = 0; lane < task.kernel_ids.size(); ++lane)
             if (task.active_mask & (1U << lane)) key.push_back(static_cast<uint64_t>(task.kernel_ids[lane]));
@@ -170,23 +174,48 @@ append_calendar_argument_key(CalendarKey &key, int32_t scalars, int32_t tensors,
     }
 }
 
+inline CalendarKey
+make_argument_graph_calendar_key(uint64_t config_id, const CalendarKey &signature, const TaskPayload &args) {
+    // The Callable's Config identifies fixed body values. The signature and
+    // boundary arguments encode replay properties without Graph image padding or offsets.
+    CalendarKey key{
+        static_cast<uint64_t>(CalendarKeyKind::GRAPH_ARGS), config_id, signature.size(),
+        static_cast<uint64_t>(args.scalar_count), static_cast<uint64_t>(args.tensor_count)
+    };
+    key.insert(key.end(), signature.begin(), signature.end());
+    append_calendar_argument_key(
+        key, args.scalar_count, args.tensor_count,
+        [&](int32_t i) {
+            return args.scalar_data()[i];
+        },
+        [&](int32_t i) -> const auto & {
+            return args.tensor_data()[i];
+        }
+    );
+    return key;
+}
+
 inline CalendarKey make_calendar_key(
-    const Runtime &runtime, const std::vector<TaskInput> &tasks, const std::vector<SchedulerTaskMetadata> &metadata
+    const Runtime &runtime, const std::vector<TaskInput> &tasks, const std::vector<SchedulerTaskMetadata> &metadata,
+    bool include_orch_args = true
 ) {
     const auto &args = runtime.get_orch_args();
     CalendarKey key{
-        static_cast<uint64_t>(runtime.get_worker_count()), static_cast<uint64_t>(args.scalar_count()),
-        static_cast<uint64_t>(args.tensor_count()), static_cast<uint64_t>(tasks.size())
+        static_cast<uint64_t>(runtime.get_worker_count()), static_cast<uint64_t>(tasks.size()), include_orch_args
     };
-    append_calendar_argument_key(
-        key, args.scalar_count(), args.tensor_count(),
-        [&](int32_t i) {
-            return args.scalar(i);
-        },
-        [&](int32_t i) -> const auto & {
-            return args.tensor(i);
-        }
-    );
+    if (include_orch_args) {
+        key.push_back(args.scalar_count());
+        key.push_back(args.tensor_count());
+        append_calendar_argument_key(
+            key, args.scalar_count(), args.tensor_count(),
+            [&](int32_t i) {
+                return args.scalar(i);
+            },
+            [&](int32_t i) -> const auto & {
+                return args.tensor(i);
+            }
+        );
+    }
     for (size_t id = 0; id < tasks.size(); ++id) {
         const auto &task = tasks[id];
         key.insert(
@@ -216,12 +245,13 @@ inline std::optional<CalendarRowCost> calendar_sample_cost(const CalendarTiming 
         (sample.defer_register == 0) != (sample.defer_completion == 0))
         return std::nullopt;
     const uint64_t release = std::max(sample.end, sample.defer_register);
-    if (sample.defer_register != 0 && (sample.defer_register < sample.start || sample.defer_completion < release))
-        return std::nullopt;
+    if (sample.defer_register != 0 && sample.defer_register < sample.start) return std::nullopt;
     const uint64_t start = std::max(sample.start, cohort_entry);
+    const uint64_t wait_start = std::max(release, start);
+    // The resolver can run on a different core with a slightly earlier clock.
     return CalendarRowCost{
         release > start ? release - start : 1,
-        sample.defer_completion - std::min(sample.defer_completion, std::max(release, start))
+        sample.defer_completion > wait_start ? sample.defer_completion - wait_start : 0
     };
 }
 
@@ -242,8 +272,19 @@ struct CalendarTraining {
         cache->training.erase(key);
     }
 
-    void copy_tasks(const std::vector<TaskInput> &source) {
-        tasks = source;
+    std::vector<uint32_t> task_ids;
+    std::vector<int32_t> task_invocations;
+    std::vector<uint32_t> graph_sole_sinks;
+    std::vector<uint8_t> graph_needs_shell_completion;
+    std::vector<uint32_t> graph_body_sizes;
+
+    void copy_phase(const CalendarPhase &phase) {
+        task_ids = phase.task_ids;
+        task_invocations = phase.task_invocations;
+        graph_sole_sinks = phase.graph_sole_sinks;
+        graph_needs_shell_completion = phase.graph_needs_shell_completion;
+        graph_body_sizes = phase.graph_body_sizes;
+        tasks = phase.tasks;
         size_t edge_count = 0;
         for (const auto &task : tasks)
             edge_count += static_cast<size_t>(task.fanin_count);
@@ -264,10 +305,14 @@ struct CalendarTraining {
         phase.allow_cross_group_handoffs = allow_cross_group_handoffs;
         phase.tasks = tasks;
         phase.fanins.resize(tasks.size());
-        phase.task_ids.reserve(tasks.size());
+        phase.task_ids = task_ids;
+        phase.task_invocations = task_invocations;
+        phase.graph_sole_sinks = graph_sole_sinks;
+        phase.graph_needs_shell_completion = graph_needs_shell_completion;
+        phase.graph_body_sizes = graph_body_sizes;
+        phase.unified_graph = !task_invocations.empty();
         for (uint32_t id = 0; id < tasks.size(); ++id) {
             const auto &task = tasks[id];
-            phase.task_ids.push_back(id);
             if (task.fanin_count == 0) continue;
             phase.fanins[id].assign(task.fanin_ids, task.fanin_ids + task.fanin_count);
         }

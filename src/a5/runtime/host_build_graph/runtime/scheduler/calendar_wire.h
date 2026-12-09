@@ -89,6 +89,8 @@ struct CalendarRangeHeader {
     uint32_t barrier_kinds_offset{0};  // Barrier operations in DAG order, including cross-group handoffs.
     uint32_t barrier_count{0};
     uint32_t has_deferred_tasks{0};
+    uint32_t graph_row_gates_offset{0};
+    uint32_t graph_row_gates_count{0};
 };
 
 struct alignas(32) CalendarRange {
@@ -105,6 +107,7 @@ struct alignas(32) CalendarRange {
     uint32_t phase_row_offset;  // Rows on this worker before this range, within this phase.
     uint32_t pmu_offset;        // Optional, per invocation, one cell per packed row.
     uint32_t flags;
+    uint32_t graph_row_gate_index{0};
 };
 
 inline constexpr uint32_t CALENDAR_RANGE_PLAIN_CALLS = 1U << 0;
@@ -125,6 +128,13 @@ enum : uint16_t {
 
 inline constexpr uint16_t CALENDAR_EXEC_SEPARATE_INPUT =
     CALENDAR_EXEC_BARRIER_RECEIVE | CALENDAR_EXEC_INPUT_OWNER | CALENDAR_EXEC_INPUT_FOLLOWER | CALENDAR_EXEC_FANIN;
+
+struct CalendarGraphRowGate {
+    uint32_t invocation_rank;
+    uint32_t need;
+};
+static_assert(sizeof(CalendarGraphRowGate) == 8);
+static_assert(std::is_trivially_copyable_v<CalendarGraphRowGate> && std::is_standard_layout_v<CalendarGraphRowGate>);
 
 struct alignas(16) CalendarExecutionRow {
     uint32_t dispatch_and_barriers;  // The aligned binding offset also carries the barrier kinds and release flag.
@@ -175,7 +185,9 @@ inline constexpr uint32_t CALENDAR_BARRIER_EXIT_SHIFT = 2;
 // A MIX producer has a same-range successor whose only pending input is this release.
 inline constexpr uint32_t CALENDAR_CUBE_LATE_RELEASE = 1U << 4;
 inline constexpr uint32_t CALENDAR_DISPATCH_OFFSET_MASK = ~(static_cast<uint32_t>(alignof(CalendarDispatch)) - 1);
-static_assert((CALENDAR_DISPATCH_OFFSET_MASK & CALENDAR_CUBE_LATE_RELEASE) == 0);
+// Unified Graph rows require publication before any access to their dispatch.
+inline constexpr uint32_t CALENDAR_EXEC_GRAPH_BODY = 1U << 5;
+static_assert((CALENDAR_DISPATCH_OFFSET_MASK & (CALENDAR_CUBE_LATE_RELEASE | CALENDAR_EXEC_GRAPH_BODY)) == 0);
 
 #if defined(__CCE_AICORE__)
 __aicore__
@@ -225,7 +237,7 @@ struct CalendarDispatchPatch {
     uint32_t predicate_extra_offset;
 };
 
-static_assert(sizeof(CalendarRangeHeader) == 44);
+static_assert(sizeof(CalendarRangeHeader) == 52);
 static_assert(std::is_trivially_copyable_v<CalendarRangeHeader> && std::is_standard_layout_v<CalendarRangeHeader>);
 static_assert(sizeof(CalendarRange) == 64);
 static_assert(sizeof(CalendarExecutionRow) == 16);

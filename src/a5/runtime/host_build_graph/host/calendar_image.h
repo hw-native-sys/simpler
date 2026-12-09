@@ -55,6 +55,7 @@ struct RangeCalendarImage {
         uint32_t offset;
         uint32_t global_task;
         int32_t shell;
+        bool shell_completion;
     };
 
     struct PhaseEnd {
@@ -97,9 +98,9 @@ struct RangeCalendarImage {
     std::array<uint32_t, 2> range_worker_end{};
 
     template <class T>
-    uint32_t allocate(size_t count) {
+    uint32_t allocate(size_t count, size_t alignment = alignof(T)) {
         if (count == 0) return 0;
-        const uint64_t offset = (bytes.size() + alignof(T) - 1) & ~uint64_t{alignof(T) - 1};
+        const uint64_t offset = (bytes.size() + alignment - 1) & ~uint64_t{alignment - 1};
         if (offset == 0 || offset > UINT32_MAX || count > (UINT32_MAX - offset) / sizeof(T)) return 0;
         bytes.resize(offset + count * sizeof(T));
         return static_cast<uint32_t>(offset);

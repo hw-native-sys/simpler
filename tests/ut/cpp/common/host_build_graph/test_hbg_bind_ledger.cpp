@@ -58,6 +58,10 @@
 #include "task_args.h"
 #include "host/host_phase_records.h"
 #include "host/platform_compile_info.h"
+#if __has_include("scheduler/calendar_wire.h")
+#include "scheduler/calendar_wire.h"
+#define SIMPLER_HAS_A5_CALENDAR_WIRE 1
+#endif
 #include "worker/runtime_c_api.h"
 #include "worker/native_run_context.h"
 #if __has_include("scheduler/wire_types.h")
@@ -229,6 +233,8 @@ struct FakeHostApi {
     int staging_status{0};
     int arena_status{0};
     int calendar_counter_status{0};
+    size_t calendar_counter_quota{0};
+    std::vector<size_t> calendar_counter_requests;
     bool retain_plan{false};
     std::shared_ptr<void> prepare_plan;
 
@@ -764,8 +770,11 @@ const HostApiOps &fake_ops() {
         r.acquire_run_image_staging = fake_acquire_run_image_staging;
         r.acquire_scheduler_notifications = [](void *, uint32_t, SchedulerNotificationPurpose purpose, size_t count,
                                                SchedulerDoneNotifications *out) {
-            if (purpose == SchedulerNotificationPurpose::CALENDAR_COUNTER && g_fake->calendar_counter_status != 0)
-                return g_fake->calendar_counter_status;
+            if (purpose == SchedulerNotificationPurpose::CALENDAR_COUNTER) {
+                g_fake->calendar_counter_requests.push_back(count);
+                if (g_fake->calendar_counter_status != 0) return g_fake->calendar_counter_status;
+                if (g_fake->calendar_counter_quota != 0 && count > g_fake->calendar_counter_quota) return -1;
+            }
             return scheduler_test::acquire_notifications(purpose, count, out);
         };
         r.host_phase_pool_arm = [](void *, uint32_t, int) -> void * {
@@ -2727,6 +2736,129 @@ TEST_F(HbgBindLedgerTest, ManagedStagingStatusReachesThePrepareCallerUnchanged) 
         EXPECT_EQ(fake_.copy_count, 0);
     }
 }
+
+void two_independent_graphs_orch_entry(const ChipTaskArgs &) {
+    ++g_fake->orchestration_count;
+    auto &orch = *g_orch_runtime->orchestrator;
+    uint32_t data0[16]{};
+    uint32_t data1[16]{};
+    uint32_t shape[] = {16};
+    MixedKernels kernels{};
+    kernels.aiv0_kernel_id = 0;
+    for (int g = 0; g < 2; ++g) {
+        GraphTaskArgs boundary;
+        auto input = simpler::hbg::make_tensor_external(g == 0 ? data0 : data1, shape, 1);
+        boundary.add_input(input);
+        auto scope = orch.graph_begin(static_cast<uint64_t>(0x620 + g), boundary);
+        ASSERT_TRUE(scope.recording);
+        ASSERT_TRUE(orch.graph_prepare(scope.recording_handle, boundary));
+        for (int i = 0; i < 8; ++i) {
+            CoreTaskArgs task;
+            task.add_input(scope.params->tensor(0).ref());
+            ASSERT_TRUE(orch.submit_task(kernels, task).task_id().is_valid());
+        }
+        ASSERT_TRUE(orch.graph_end());
+        orch.graph_commit();
+    }
+}
+
+void full_wave_graph_orch_entry(const ChipTaskArgs &) {
+    ++g_fake->orchestration_count;
+    auto &orch = *g_orch_runtime->orchestrator;
+    uint32_t data[16]{};
+    uint32_t shape[] = {16};
+    GraphTaskArgs boundary;
+    auto input = simpler::hbg::make_tensor_external(data, shape, 1);
+    boundary.add_input(input);
+    auto scope = orch.graph_begin(0x630, boundary);
+    ASSERT_TRUE(scope.recording);
+    ASSERT_TRUE(orch.graph_prepare(scope.recording_handle, boundary));
+    MixedKernels mix{};
+    mix.aic_kernel_id = 0;
+    mix.aiv0_kernel_id = 0;
+    mix.aiv1_kernel_id = 0;
+    CoreTaskArgs first;
+    first.launch_spec.set_block_num(2);
+    first.launch_spec.set_require_sync_start(true);
+    first.add_input(scope.params->tensor(0).ref());
+    TensorCreateInfo mid(shape, 1, DataType::UINT32);
+    first.add_output(mid);
+    auto first_out = orch.submit_task(mix, first);
+    ASSERT_TRUE(first_out.task_id().is_valid());
+    CoreTaskArgs second;
+    second.launch_spec.set_block_num(2);
+    second.launch_spec.set_require_sync_start(true);
+    second.add_input(first_out.get_ref(0));
+    ASSERT_TRUE(orch.submit_task(mix, second).task_id().is_valid());
+    ASSERT_TRUE(orch.graph_end());
+    orch.graph_commit();
+}
+
+TEST_F(HbgBindLedgerTest, UnifiedCalendarFallsBackToMultiPhaseOnNotificationQuota) {
+    if (std::strcmp(get_platform(), "a5sim") != 0) GTEST_SKIP() << "A5 calendar";
+    auto callable = make_callable<CORE_MAX_TENSOR_ARGS>(nullptr, 0, nullptr, 0);
+    reinterpret_cast<CoreCallable *>(callable.data())->set_resolved_addr(0x1000);
+    const uint64_t object_table[] = {reinterpret_cast<uint64_t>(callable.data())};
+    const uint64_t entry_table[] = {0x1000};
+    eps_ = {two_independent_graphs_orch_entry, capture_orch_bind};
+    ChipStorageTaskArgs args;
+
+    // Two independent Graphs with 8 independent synchronous body tasks each:
+    // unified requests 19 slots (16 body + 2 shell + 1 lifecycle), whereas
+    // multi-phase reuses counter slots across phases and needs 10 slots.
+    fake_.calendar_counter_quota = 12;
+    Runtime runtime;
+    init_runtime(runtime);
+    runtime.set_callable_tables(
+        object_table, reinterpret_cast<uint64_t>(object_table), reinterpret_cast<uint64_t>(entry_table), 1
+    );
+    auto cleanup = cleanup_runtime(runtime);
+    ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
+    ASSERT_EQ(fake_.calendar_counter_requests.size(), 2u);
+    EXPECT_GT(fake_.calendar_counter_requests[0], fake_.calendar_counter_quota);
+    EXPECT_LE(fake_.calendar_counter_requests[1], fake_.calendar_counter_quota);
+    EXPECT_EQ(publish_run_image_impl(&runtime, &api_), 0);
+
+    // Transient RESOURCE_WAIT must return immediately without falling back.
+    fake_.retain_plan = true;
+    fake_.calendar_counter_requests.clear();
+    fake_.calendar_counter_quota = 0;
+    fake_.calendar_counter_status = SIMPLER_RUNTIME_ERR_RESOURCE_WAIT;
+    Runtime waiting;
+    init_runtime(waiting);
+    waiting.set_callable_tables(
+        object_table, reinterpret_cast<uint64_t>(object_table), reinterpret_cast<uint64_t>(entry_table), 1
+    );
+    EXPECT_EQ(bind(waiting, args, nullptr, 0), SIMPLER_RUNTIME_ERR_RESOURCE_WAIT);
+    EXPECT_EQ(fake_.calendar_counter_requests.size(), 1u);
+}
+
+#ifdef SIMPLER_HAS_A5_CALENDAR_WIRE
+TEST_F(HbgBindLedgerTest, UnifiedCalendarEnablesCompletionBarriersForEligibleGraph) {
+    if (std::strcmp(get_platform(), "a5sim") != 0) GTEST_SKIP() << "A5 calendar";
+    auto callable = make_callable<CORE_MAX_TENSOR_ARGS>(nullptr, 0, nullptr, 0);
+    reinterpret_cast<CoreCallable *>(callable.data())->set_resolved_addr(0x1000);
+    const uint64_t object_table[] = {reinterpret_cast<uint64_t>(callable.data())};
+    const uint64_t entry_table[] = {0x1000};
+    Runtime runtime;
+    init_runtime(runtime, 2);
+    runtime.set_callable_tables(
+        object_table, reinterpret_cast<uint64_t>(object_table), reinterpret_cast<uint64_t>(entry_table), 1
+    );
+    auto cleanup = cleanup_runtime(runtime);
+    eps_ = {full_wave_graph_orch_entry, capture_orch_bind};
+    ChipStorageTaskArgs args;
+    ASSERT_EQ(bind(runtime, args, nullptr, 0), 0);
+    const auto &prereqs = runtime.pending_publication().prerequisites;
+    ASSERT_GE(prereqs.size(), 2u);
+    const auto &calendar_region = prereqs.front();
+    ASSERT_GE(calendar_region.bytes, sizeof(simpler::percounter::CalendarRangeHeader));
+    simpler::percounter::CalendarRangeHeader header{};
+    std::memcpy(&header, calendar_region.source, sizeof(header));
+    EXPECT_GT(header.barrier_count, 0u);
+    EXPECT_EQ(publish_run_image_impl(&runtime, &api_), 0);
+}
+#endif
 
 TEST_F(HbgBindLedgerTest, CalendarCounterWaitResumesBuiltPlanAndPublishesOnce) {
     if (std::strcmp(get_platform(), "a5sim") != 0) GTEST_SKIP() << "A5 calendar";

@@ -1,6 +1,6 @@
 # A5 HBG Calendar 的 Graph heap 复用设计
 
-A5 Calendar 在同一次 run 中串行执行 Graph。Host 为每个 Graph 填写自己的 `packed_buffer_base/end`，当前给这些字段写入相同的地址，长度取本次 run 内最大的 `Graph::required_heap`。每个实例仍独占 `GraphExecution`、子任务记录和参数存储，AICPU 可以提前准备后续实例。 [A5 Graph 边界合同](../../../src/a5/runtime/host_build_graph/README.md#graph-boundaries)
+A5 Calendar 在同一个 phase 中调度顶层任务和 Graph 子任务，并串行执行复用同一私有 heap 地址的 Graph。Host 为每个 Graph 填写自己的 `packed_buffer_base/end`：当物理 heap 容量允许时为各非空 Graph 分配互不重叠的独立区间以避免人工串行与额外 cache 失效；当容量紧张时自动合并回共享的 `max(Graph::required_heap)` 区间。每个实例仍独占 `GraphExecution`、子任务记录和参数存储，AICPU 可以提前准备后续实例。 [A5 Graph 边界合同](../../../src/a5/runtime/host_build_graph/README.md#graph-boundaries)
 
 ## 地址与生命周期
 
@@ -13,10 +13,10 @@ Graph recording 将子任务的私有张量打包为相对偏移。`required_hea
 ## Host 布局和绑定
 
 1. 缓存命中和延迟录制补齐都先用现有 `TaskAllocator` 分配各实例的执行存储。容量由 A5 的 `task_image::graph_storage_bytes` 计算。 [Graph 提交与补齐](../../../src/common/host_build_graph/host/graph_submit.cpp)
-2. 所有 Graph 就绪后，`bind_recorded_graphs` 遍历 Graph，校验每个实例的执行存储，并取 `max(required_heap)`。最大值非零时，正常 GM heap 的下一个地址按 `PACKED_OUTPUT_ALIGN`（1024 B）对齐，预留该大小并填入每个 Graph 的 `packed_buffer_base/end`。最大值为零时，各实例得到空区间。没有 Graph 时跳过这一步。 [Host 绑定](../../../src/a5/runtime/host_build_graph/host/runtime_maker.cpp)
+2. 所有 Graph 就绪后，`bind_recorded_graphs` 遍历 Graph，校验每个实例的执行存储，并统计 `max(required_heap)` 与按 `PACKED_OUTPUT_ALIGN`（1024 B）对齐后的独立总需求。当独立总需求在物理 heap 容量内时，为各非空 Graph 预留互不重叠的独立区间；随后 `plan_and_rewrite_host_heap` 若发现规划峰值超出 `heap_capacity`，会自动把各 Graph 输出合并回同一个共享的 `max(required_heap)` 物理区间并重写各 `packed_buffer_base/end`。最大值为零时，各实例得到空区间。没有 Graph 时跳过这一步。 [Host 绑定](../../../src/a5/runtime/host_build_graph/host/runtime_maker.cpp)
 3. 镜像打包对每个 Graph 的业务数据地址和执行存储地址分别重定位。AICPU 从同一个 descriptor 读取两段地址，校验区间并用实例执行存储准备参数。子任务的私有张量和 packed buffer 都基于 `GraphExecution::heap_base`。A2/A3 按本运行时的连续块布局定位。 [A5 镜像打包](../../../src/a5/runtime/host_build_graph/host/image/image_pack.h) · [设备绑定](../../../src/common/host_build_graph/device/graph_execution.cpp)
 
-Graph phase 的 shell 在全部 sink 逻辑完成后发布完成。下一 Graph 的入口等待覆盖这条 phase 边界，即使两个 shell 没有显式 DAG 边。登记的异步访问随对应逻辑完成结算，后续实例可以覆盖相同地址。AICPU 提前准备参数时写入各自的执行存储，kernel 通过 phase 等待后才访问私有张量。未来允许 Graph 并行时，Host 可以为执行区间重叠的实例填写不同地址。 [Graph phase 排序](../../../src/a5/runtime/host_build_graph/host/calendar_phases.h) · [phase 等待构造](../../../src/a5/runtime/host_build_graph/host/calendar_image.cpp)
+Host 在统一 DAG 中将共享同一非空 heap 地址的前一实例的所有 sink 连到后一实例的所有入口任务，即使两个 shell 没有显式 DAG 边。登记的异步访问随对应任务的逻辑完成结算，后续实例随后可以覆盖相同地址。AICPU 提前准备参数时写入各自的执行存储，并发布已物化的绑定前缀。AICore 在读取 Graph 行的 dispatch 前等待对应前缀，或直接观察到全局绑定已发布。 [Graph 依赖构造](../../../src/a5/runtime/host_build_graph/host/calendar_phases.h) · [Calendar 镜像构造](../../../src/a5/runtime/host_build_graph/host/calendar_image.cpp)
 
 ## 容量和验证
 
