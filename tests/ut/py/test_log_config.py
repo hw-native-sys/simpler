@@ -44,17 +44,15 @@ def test_choices_are_single_axis():
         assert f"v{v}" not in LOG_LEVEL_CHOICES
 
 
-def test_null_mutes_severity():
+def test_null_mutes_severity(detached_unified_handler):
     configure_logging("null")
-    sim = logging.getLogger("simpler")
-    assert sim.getEffectiveLevel() >= 60
+    assert detached_unified_handler.getEffectiveLevel() >= 60
 
 
-def test_timing_hides_info_but_keeps_timing():
+def test_timing_hides_info_but_keeps_timing(detached_unified_handler):
     configure_logging("timing")
-    sim = logging.getLogger("simpler")
-    assert not sim.isEnabledFor(logging.INFO)
-    assert sim.isEnabledFor(TIMING)
+    assert not detached_unified_handler.isEnabledFor(logging.INFO)
+    assert detached_unified_handler.isEnabledFor(TIMING)
 
 
 @pytest.mark.parametrize(
@@ -87,10 +85,8 @@ def detached_unified_handler():
     Any earlier test that initialized a Worker has already installed the real
     handler, and the installer is idempotent — so without clearing it first, every
     assertion below would silently exercise that handler instead of this test's
-    recorder. And `configure_logging("null")` earlier in this file leaves the
-    level at `NUL` without restoring it, which silently drops every record these
-    tests emit; the suite's execution order is not the order these tests are
-    written in, so "a later test sets it back" is not something to rely on.
+    recorder. Restoring the level after each test keeps logging assertions in
+    other tests independent of the order in which pytest runs them.
     """
     logger = get_logger()
     handlers_before = list(logger.handlers)

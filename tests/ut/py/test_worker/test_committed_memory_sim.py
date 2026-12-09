@@ -94,16 +94,14 @@ class TestCommittedDeviceMemory:
         with pytest.raises(RuntimeError, match="READY"):
             memory.malloc(1)
 
-    @pytest.mark.parametrize("transport", ["mailbox", None], ids=["mailbox", "default-mpi"])
-    def test_l3_memory_is_bound_to_its_child_rank(self, transport):
-        from simpler.mpi_direct_worker_launch import _check_mpi_launch
+    @pytest.mark.parametrize(
+        "transport", ["mailbox", pytest.param(None, marks=pytest.mark.direct_mpi)], ids=["mailbox", "default-mpi"]
+    )
+    def test_l3_memory_is_bound_to_its_child_rank(self, transport, require_mpi):
         from simpler.worker import Worker
 
         if transport is None:
-            try:
-                _check_mpi_launch()
-            except (RuntimeError, ImportError, OSError) as exc:
-                pytest.skip(f"Direct MPI launch unavailable: {exc}")
+            require_mpi(native=True, default_mpich=True)
 
         platform = "a2a3sim"
         _sim_binaries(platform)
@@ -174,15 +172,12 @@ class TestCommittedDeviceMemory:
 
 
 @pytest.mark.parametrize("lose_reply", [False, True], ids=["before-delivery", "after-release"])
-def test_mpi_device_free_retries_the_same_allocation(monkeypatch, lose_reply):
-    from simpler.mpi_direct_worker_launch import _check_mpi_launch
+@pytest.mark.direct_mpi
+def test_mpi_device_free_retries_the_same_allocation(monkeypatch, lose_reply, require_mpi):
     from simpler.remote_l3_protocol import ControlName
     from simpler.worker import Worker
 
-    try:
-        _check_mpi_launch()
-    except (RuntimeError, ImportError, OSError) as exc:
-        pytest.skip(f"Direct MPI launch unavailable: {exc}")
+    require_mpi(native=True, default_mpich=True)
     _sim_binaries("a2a3sim")
     with Worker(level=3, device_ids=[0], num_sub_workers=0, platform="a2a3sim") as worker:
         worker.init()

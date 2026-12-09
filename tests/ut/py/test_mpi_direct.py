@@ -12,7 +12,6 @@ from __future__ import annotations
 import ctypes
 import json
 import os
-import shutil
 import signal
 import socket
 import struct
@@ -77,6 +76,27 @@ def _topology_dict(*, second_host: str = "host-a") -> dict:
             },
         ],
     }
+
+
+@pytest.mark.parametrize("launcher", ["mpirun", "mpiexec"])
+def test_mpi_prerequisites_match_launcher_selection(launcher, monkeypatch, require_mpi):
+    require_mpi.cache_clear()
+    try:
+        monkeypatch.setattr("shutil.which", lambda name: f"/mpi/{name}" if name == launcher else None)
+        mpi = SimpleNamespace(get_vendor=lambda: ("MPICH", (4, 3, 2)))
+        monkeypatch.setattr(runtime_mod, "_import_mpi", lambda: mpi)
+        monkeypatch.setattr(supervisor_mod, "_detect_launcher_family", lambda _: "mpich")
+
+        assert require_mpi() == f"/mpi/{launcher}"
+        if launcher == "mpiexec":
+            with pytest.raises(pytest.skip.Exception, match="requires mpirun on PATH"):
+                require_mpi(default_mpich=True)
+        else:
+            with monkeypatch.context() as linux:
+                linux.setattr(sys, "platform", "linux")
+                assert require_mpi(default_mpich=True) == "/mpi/mpirun"
+    finally:
+        require_mpi.cache_clear()
 
 
 def test_l4_deployment_declares_callable_targets_before_init():
@@ -1853,12 +1873,9 @@ def _inject_rank_cleanup_fault(tmp_path, mode, supervisor_ready, env):
         "executor-command-error",
     ],
 )
-def test_real_mpi_cpu_world_and_launcher_cleanup(tmp_path, mode):
-    launcher = shutil.which("mpirun") or shutil.which("mpiexec")
-    if launcher is None:
-        pytest.skip("mpirun or mpiexec is not on PATH")
-    assert launcher is not None
-    pytest.importorskip("mpi4py")
+@pytest.mark.direct_mpi
+def test_real_mpi_cpu_world_and_launcher_cleanup(tmp_path, mode, require_mpi):
+    launcher = require_mpi()
     topology = _topology_dict()
     topology["controller_host"] = "127.0.0.1"
     for spec in topology["executor_ranks"]:

@@ -122,15 +122,21 @@ jobs:
         uses: ./.github/actions/setup-venv
         with:
           build-packages: "scikit-build-core nanobind<3 cmake>=3.20"
+          direct-mpi: ${{ runner.os == 'Linux' && 'true' || 'false' }}
           packages: "--no-build-isolation --config-settings=build.targets=build_package_a2a3sim .[test]"
           install-torch: ${{ inputs.setup_variant == 'github' && 'true' || 'false' }}
           system-site-packages: ${{ inputs.setup_variant == 'self-cpu' && 'true' || 'false' }}
 
       - name: Run pytest scene tests (a2a3sim)
         run: |
-          .venv/bin/python -m pytest examples tests/st --platform a2a3sim --device 0-15 -v \
-            --pto-session-timeout ${{ inputs.session_timeout_seconds }} --require-pto-isa \
-            --manual "$MANUAL_MODE"
+          scene=(examples tests/st --platform a2a3sim --device 0-15 -v
+            --pto-session-timeout ${{ inputs.session_timeout_seconds }} --require-pto-isa --manual "$MANUAL_MODE")
+          selection=()
+          if [ "$RUNNER_OS" = Linux ] && [ "$MANUAL_MODE" != only ]; then
+            .venv/bin/python -m pytest "${scene[@]}" -m direct_mpi --require-direct-mpi --max-parallel 2
+            selection=(-m "not direct_mpi")
+          fi
+          .venv/bin/python -m pytest "${scene[@]}" "${selection[@]}"
 
       - name: Run dep_gen smoke (a2a3sim)
         if: inputs.include_dfx_smokes

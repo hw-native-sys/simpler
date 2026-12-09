@@ -23,6 +23,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -30,6 +31,7 @@ import tempfile
 import time
 import typing
 from contextlib import ExitStack, contextmanager
+from functools import cache
 from pathlib import Path
 
 # Make simpler's TIMING and NUL levels acceptable to pytest's `--log-level` validator.
@@ -262,6 +264,7 @@ def pytest_addoption(parser):
         default="all",
         help="Coverage partition selected by this invocation; CI passes it explicitly",
     )
+    parser.addoption("--require-direct-mpi", action="store_true", help="Fail if a selected Direct MPI case skips")
     parser.addoption("--platform", action="store", default=None, help="Target platform (e.g., a2a3sim, a2a3)")
     parser.addoption("--device", action="store", default="0", help="Device ID or range (e.g., 0, 4-7)")
     parser.addoption(
@@ -673,6 +676,7 @@ def pytest_configure(config):
     """Register custom markers and apply global config."""
     config.addinivalue_line("markers", "platforms(list): supported execution platforms")
     config.addinivalue_line("markers", "ut_arches(*arches): architectures a Python unit test covers")
+    config.addinivalue_line("markers", "direct_mpi: test launches a real Direct MPI job")
     config.addinivalue_line("markers", "requires_hardware: test needs a real Ascend device")
     config.addinivalue_line("markers", "requires_toolkit: host unit test needs the Ascend SDK without a device")
     config.addinivalue_line("markers", "device_count(n): number of NPU devices needed")
@@ -1191,6 +1195,8 @@ def _resource_child_command(spec, device_ids, platform, manual_mode, cfg, *, sel
     if platform:
         command.extend(["--platform", platform])
     command.extend(["--manual", manual_mode])
+    if cfg.getoption("--require-direct-mpi", default=False):
+        command.append("--require-direct-mpi")
     command.extend(_test_environments.environment_argv(cfg))
     owns_receipt = selectors is None
     if selectors is None:
@@ -1851,14 +1857,18 @@ _ST_CALL_EXCINFO = "_st_call_excinfo"
 
 # hookwrapper (not the 8.0+ `wrapper=True`) so this works across the whole
 # declared pytest range (test extra pins only `pytest>=6.0`). We stash
-# call.excinfo for the side effect and don't touch the result.
+# call.excinfo before the L2 fixture finalizes.
 @pytest.hookimpl(hookwrapper=True)
 def pytest_runtest_makereport(item, call):
     if call.when == "call":
         for index, (key, _) in enumerate(item.user_properties):
             if key == "simpler_executed":
                 item.user_properties[index] = (key, "true")
-    yield
+    outcome = yield
+    report = outcome.get_result()
+    if report.skipped and item.config.getoption("--require-direct-mpi") and item.get_closest_marker("direct_mpi"):
+        report.outcome = "failed"
+        report.longrepr = f"Required Direct MPI test skipped: {report.nodeid}: {report.longrepr}"
     # A fixture that depends on st_worker may dispatch during setup. Preserve
     # that error before st_worker's teardown finalizer decides whether its
     # Worker can return to the session pool; its retirement decision consumes
@@ -2051,6 +2061,47 @@ def st_platform(request):
     if not p:
         pytest.skip("--platform required for ST tests")
     return p
+
+
+@pytest.fixture(scope="session")
+def require_mpi():
+    """Return a matching launcher, with optional native and Worker.init requirements."""
+
+    @cache
+    def require(*, native: bool = False, default_mpich: bool = False) -> str:
+        from simpler.mpi_direct_runtime import _import_mpi, _native_progress_type  # noqa: PLC0415
+        from simpler.mpi_direct_supervisor import _detect_launcher_family, _mpi_vendor_family  # noqa: PLC0415
+
+        launcher = shutil.which("mpirun")
+        if not default_mpich and launcher is None:
+            launcher = shutil.which("mpiexec")
+        if launcher is None:
+            required = "mpirun" if default_mpich else "mpirun or mpiexec"
+            pytest.skip(f"Direct MPI requires {required} on PATH")
+        assert launcher is not None
+        try:
+            mpi = _import_mpi()
+            vendor = mpi.get_vendor()[0]
+            if _detect_launcher_family(launcher) != _mpi_vendor_family(vendor):
+                raise RuntimeError(f"MPI launcher does not match mpi4py vendor {vendor}")
+            if default_mpich and (sys.platform != "linux" or vendor != "MPICH"):
+                raise RuntimeError("The default Direct MPI launch path requires Linux with MPICH")
+            if native and _native_progress_type().library_version().strip() != mpi.Get_library_version().strip():
+                raise RuntimeError("Simpler and mpi4py must use the same MPI library")
+        except (OSError, RuntimeError) as exc:
+            pytest.skip(f"Direct MPI prerequisites unavailable: {exc}")
+        return launcher
+
+    return require
+
+
+@pytest.fixture
+def network1_mpi():
+    local_ip = os.environ.get("NETWORK1_LOCAL_IP")
+    rank_python = os.environ.get("NETWORK1_MPI_PYTHON")
+    if not local_ip or not rank_python:
+        pytest.skip("NETWORK1_LOCAL_IP and NETWORK1_MPI_PYTHON are required for Direct MPI Network1 tests")
+    return local_ip, rank_python
 
 
 @pytest.fixture(scope="session")

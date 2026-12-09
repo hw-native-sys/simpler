@@ -906,6 +906,22 @@ missing. The provisioned interpreter must therefore already satisfy the `test`
 extra (notably `torch>=2.3`). GitHub-hosted Daily legs still install torch from
 the CPU index, because those images carry none.
 
+### Direct MPI coverage
+
+The Linux `ut`, `st-sim-a2a3`, and `st-onboard-a2a3` jobs install the pinned
+mpi4py and MPICH wheels before building Simpler. The same MPICH installation
+supplies the compiler wrapper, the launcher, and the runtime library. Setup
+checks the native extension and mpi4py in a three-rank job before running tests.
+
+Tests that start a Direct MPI job use the `direct_mpi` marker. CI passes
+`--require-direct-mpi` so every selected case must execute successfully. A
+missing dependency can still skip a case in a developer run without that flag.
+The standard A2/A3 scene selectors continue to determine which cases run on
+simulation and which run on devices. The mixed A2/A3 device pool runs the
+Direct MPI dispatch and Host Buffer cases. Nested Fabric Deferred Notify
+runs in simulation and on Network1, where the devices and provisioned MPI
+stack support the cross-host setup.
+
 ## Hardware Classification
 
 Three hardware tiers, applied to all test categories. See [hardware classification](testing/environments.md#hardware-classification) for per-category selection mechanisms, and [Test Sources](#test-sources) for folder layouts.
