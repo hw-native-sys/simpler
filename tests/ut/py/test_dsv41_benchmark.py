@@ -60,8 +60,11 @@ class DSparkBenchmarkTests(unittest.TestCase):
         self.assertEqual(large["device_count"], default["device_count"])
         self.assertEqual(large["case_id"], default["case_id"].replace("-b8-", "-b64-"))
 
-    def test_native_validation_failure_preserves_diagnostic_samples(self):
+    def test_replay_failures_preserve_diagnostics(self):
         run_arguments = {}
+        head_dtype = object()
+        reference = SimpleNamespace(shape=(5120,), dtype=head_dtype)
+        stats = object()
 
         class RowCount:
             def clamp(self, **kwargs):
@@ -82,7 +85,7 @@ class DSparkBenchmarkTests(unittest.TestCase):
         def run_frozen(**kwargs):
             run_arguments.update(kwargs)
             tensors = {"attention_num_tokens": RowCount()}
-            return SimpleNamespace(passed=True, error=None, bench=object(), tensors=tensors)
+            return SimpleNamespace(passed=True, error=None, bench=stats, tensors=tensors)
 
         golden = SimpleNamespace(run=run_frozen)
         daily = SimpleNamespace(
@@ -102,6 +105,7 @@ class DSparkBenchmarkTests(unittest.TestCase):
                 "l3_decode_fwd_dspark": object(),
                 "TARGET_ROWS": 32,
                 "ROWS": 4,
+                "D": 5120,
                 "_validate_compact_metadata": validate_compact,
             }
 
@@ -115,7 +119,9 @@ class DSparkBenchmarkTests(unittest.TestCase):
                 "cloudpickle": SimpleNamespace(load=lambda stream: ([], {})),
                 "pypto": SimpleNamespace(),
                 "pypto.ir": SimpleNamespace(DistributedConfig=lambda **kwargs: kwargs),
-                "torch": SimpleNamespace(),
+                "torch": SimpleNamespace(
+                    load=lambda *args, **kwargs: reference, is_tensor=lambda value: True, bfloat16=head_dtype
+                ),
             }
             previous = Path.cwd()
             try:
@@ -126,17 +132,27 @@ class DSparkBenchmarkTests(unittest.TestCase):
                     patch.object(
                         bench, "restore_inouts_between_dispatches", return_value=nullcontext(SimpleNamespace(count=7))
                     ),
-                    self.assertRaisesRegex(AssertionError, "Compact slot token"),
                 ):
-                    bench.replay(args, daily, meta)
+                    with self.assertRaisesRegex(AssertionError, "Compact slot token"):
+                        bench.replay(args, daily, meta)
+                    payload = json.loads((output / "raw-result.json").read_text())
+                    self.assertFalse(payload["passed"])
+                    self.assertEqual(payload["benchmark"]["device_wall_samples"], [{"0": [9000.0]}])
+                    self.assertEqual(run_arguments["golden_data"], str(output / "frozen/data"))
+                    self.assertEqual(run_arguments["window_memory_source"], "device")
+                    stats = None
+                    with self.assertRaisesRegex(RuntimeError, "collected no timing samples"):
+                        bench.replay(args, daily, meta)
+                    payload = json.loads((output / "raw-result.json").read_text())
+                    self.assertFalse(payload["passed"])
+                    self.assertNotIn("benchmark", payload)
+                    run_arguments.clear()
+                    reference.shape = (1,)
+                    with self.assertRaisesRegex(ValueError, "rerun DSpark prepare on CPU"):
+                        bench.replay(args, daily, meta)
+                    self.assertFalse(run_arguments)
             finally:
                 os.chdir(previous)
-            payload = json.loads((output / "raw-result.json").read_text())
-            self.assertFalse(payload["passed"])
-            self.assertIn("Compact slot token", payload["error"])
-            self.assertEqual(payload["benchmark"]["device_wall_samples"], [{"0": [9000.0]}])
-            self.assertEqual(run_arguments["golden_data"], str(output / "frozen/data"))
-            self.assertEqual(run_arguments["window_memory_source"], "device")
 
     def test_optional_rank_metrics_require_complete_paired_samples(self):
         case = {"device_count": 2}

@@ -18,6 +18,7 @@ import importlib.util
 import json
 import math
 import os
+import pickle
 import runpy
 import statistics
 import subprocess
@@ -312,21 +313,29 @@ def replay(args, daily, meta):
         SIMPLER_DEVICE_STRACE_ENABLE="1",
     )
     os.chdir(args.output)
-    entry = run_entry(args.lib, daily, case, selected, "dspark_replay_entry")
-    with (args.output / "inputs.pkl").open("rb") as f:
-        specs, cfg = cloudpickle.load(f)
-
-    cfg = dict(
-        cfg,
-        distributed_config=DistributedConfig(device_ids=selected, num_sub_workers=0),
-        enable_chip_swimlane=trace_level,
-    )
     data = args.output / "frozen/data"
     restore = restore_inouts_between_trace_passes if trace_level else restore_inouts_between_dispatches
     record = {"passed": False, "devices": selected, "verification": "native entry validation pending"}
     try:
+        entry = run_entry(args.lib, daily, case, selected, "dspark_replay_entry")
         if entry["ENGRAM_STORAGE"] != "device":
             raise ValueError("DSpark replay requires the prepared device Engram fixture")
+        reference = args.output / "draft-head-reference.pt"
+        try:
+            expected_draft = torch.load(reference, weights_only=True, map_location="cpu")
+        except (OSError, RuntimeError, ValueError, EOFError, pickle.UnpicklingError) as error:
+            raise ValueError(f"Cannot load {reference}; rerun DSpark prepare on CPU") from error
+        if not torch.is_tensor(expected_draft) or tuple(expected_draft.shape) != (entry["D"],):
+            raise ValueError(f"Invalid draft-head reference in {reference}; rerun DSpark prepare on CPU")
+        if expected_draft.dtype != torch.bfloat16:
+            raise ValueError(f"Invalid draft-head reference dtype in {reference}; rerun DSpark prepare on CPU")
+        with (args.output / "inputs.pkl").open("rb") as f:
+            specs, cfg = cloudpickle.load(f)
+        cfg = dict(
+            cfg,
+            distributed_config=DistributedConfig(device_ids=selected, num_sub_workers=0),
+            enable_chip_swimlane=trace_level,
+        )
         with (
             entry["engram_projection_codegen"](),
             daily.cached_native_only(),
@@ -352,13 +361,14 @@ def replay(args, daily, meta):
             record["device_wall_samples"] = record["benchmark"]["device_wall_samples"]
         if not result.passed:
             raise RuntimeError(result.error or "DSpark execution failed")
+        if not trace_level and result.bench is None:
+            raise RuntimeError("DSpark benchmark collected no timing samples; check device STRACE and replay")
         expected = 2 if trace_level else sampling["rounds"] + sampling["warmup"]
         if resets.count != expected:
             raise ValueError(f"Expected {expected} frozen-state restores, got {resets.count}")
         submitted_rows = result.tensors["attention_num_tokens"].clamp(min=0, max=entry["TARGET_ROWS"])
         active_requests = ((submitted_rows + entry["ROWS"] - 1) // entry["ROWS"]).tolist()
         entry["_validate_compact_metadata"](result.tensors, active_requests)
-        expected_draft = torch.load(args.output / "draft-head-reference.pt", weights_only=True)
         for rank, count in enumerate(active_requests):
             draft_hidden = result.tensors["draft_head_hidden"][rank, :count]
             torch.testing.assert_close(draft_hidden, expected_draft.expand_as(draft_hidden), rtol=0, atol=2**-8)

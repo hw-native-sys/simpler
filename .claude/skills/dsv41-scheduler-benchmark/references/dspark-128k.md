@@ -156,15 +156,12 @@ from the capture's revision. Retain raw records, complete deps and name maps
 on the experiment host. Report the selected trace's rank, dispatch, span
 and absolute path alongside the table.
 
-## Focused Calendar key experiments
+## Reproducing the historical Calendar key experiment
 
-The source-specific [Calendar hash adapter](../scripts/dspark_calendar_hash.py)
-can compare exact and bucket modes on an EP2 B8/S4/128K fixture. EP2 uses
-device Engram with a group size of 2 and the fixture's prepared lookup state.
-It rotates 1, 3, 7 and 8 active requests. Its checked
-orchestration transformation must match the prepared source before use.
-Keep its mode comparisons, start-gate validation and output hashes with
-that experiment's report.
+The [pinned Calendar hash recipe](https://github.com/hw-native-sys/simpler/blob/d805d5a6721b32ab4cec6be075fd8fa567415fd1/.claude/skills/dsv41-scheduler-benchmark/references/dspark-8k.md)
+uses its original EP2 fixture and source-specific adapter from the same
+revision. The adapter depends on that fixture's TP2 Markov prologue. The
+native TP1 benchmark above uses the current Lib orchestration as generated.
 
 ## Optional prefill requests
 
