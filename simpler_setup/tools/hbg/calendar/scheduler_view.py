@@ -69,6 +69,7 @@ _RANGE_LABELS = {
     "range_enter_begin": "Wait for range",
     "graph_ready_observed": "Graph watermark observed",
     "range_entered": "Range entered",
+    "range_exit_wait": "percounter_calendar_wait_range · exit",
 }
 
 _DEFER_EVENTS = {
@@ -129,6 +130,23 @@ def parse_capture(section):
             type(row.get("graph_shell_id")) is not int or type(row.get("watermark")) is not int
         ):
             raise ValueError("invalid calendar Graph watermark event")
+        if row["kind"] == "range_exit_wait":
+            targets = row.get("wait_targets")
+            if (
+                type(row.get("end_cycles")) is not int
+                or row["end_cycles"] <= row["cycles"]
+                or not isinstance(targets, list)
+                or not targets
+                or any(
+                    not isinstance(t, dict)
+                    or type(t.get("task_id")) is not int
+                    or t["task_id"] < 0
+                    or type(t.get("target")) is not int
+                    or t["target"] <= 0
+                    for t in targets
+                )
+            ):
+                raise ValueError("invalid calendar exit wait")
     return section
 
 
@@ -236,7 +254,14 @@ def _validate_task_event(row):
 def decode_capture(section, to_us):
     return {
         **section,
-        "range_records": [{**row, "time_us": to_us(row["cycles"])} for row in section["range_records"]],
+        "range_records": [
+            {
+                **row,
+                "time_us": to_us(row["cycles"]),
+                **({"end_us": to_us(row["end_cycles"])} if row["kind"] == "range_exit_wait" else {}),
+            }
+            for row in section["range_records"]
+        ],
         "records": [
             {
                 **row,
@@ -497,7 +522,7 @@ def trace_events(capture, pid, task_name, *, include_output_fence=False):
                         "dur": row["time_us"] - kernel["row_begin_us"],
                         "name": (
                             f"{task_name(row['task_id'])} [{row['block_index']}]"
-                            " · GM access · Read row flags and set up binding"
+                            " · GM access · Read row flags and set up binding · percounter_calendar_execute_range"
                         ),
                         "args": {
                             "run_epoch": row["run_epoch"],
@@ -661,13 +686,24 @@ def _handoff_breakdown(spans, index, start, end):
     return detail, remaining, crosses_boundary
 
 
-def _unbracketed_regions(previous, current, start, end, remaining):
+def _unbracketed_regions(previous, current, start, end, remaining, range_marks):
     """Partition the caller remainder at local clock observations, without assigning it to an unmeasured callee."""
     marks = []
     if previous is not None and "kernel_completion_us" in previous:
         marks.append(("return to completion checkpoint", round(previous["kernel_completion_us"] * 1000)))
     if previous is not None and "row_begin_us" in current:
-        marks.append(("advance to next row", round(current["row_begin_us"] * 1000)))
+        label = "advance to next row"
+        if previous.get("range_index") != current.get("range_index"):
+            lane = current["run_epoch"], current["worker_id"]
+            exit_begin = range_marks.get((*lane, previous.get("range_index"), "range_exit_wait"))
+            enter_begin = range_marks.get((*lane, current.get("range_index"), "range_enter_begin"))
+            label = "previous range tail to next row"
+            if exit_begin is not None and start <= exit_begin <= end:
+                marks.append(("percounter_calendar_execute_range · previous range tail", exit_begin))
+            if enter_begin is not None and start <= enter_begin <= end:
+                marks.append(("previous range tail to next range entry", enter_begin))
+                label = "percounter_calendar_execute_range · next row setup"
+        marks.append((label, round(current["row_begin_us"] * 1000)))
     marks.extend((("row setup to dispatch", round(current["dispatch_us"] * 1000)), ("dispatch to kernel start", end)))
     result = {}
     for label, stop in marks:
@@ -687,6 +723,11 @@ def handoff_events(capture, edges_by_epoch, kernel_ids, block_counts, measured, 
 
     by_worker, latest_return, latest_issue = _handoff_checkpoints(capture, edges_by_epoch, kernel_ids, block_counts)
     covered = _measured_spans_by_lane(measured, pid)
+    range_marks = {
+        (row["run_epoch"], row["worker_id"], row["range_index"], row["kind"]): round(row["time_us"] * 1000)
+        for row in capture.get("range_records", ())
+        if row["kind"] in ("range_enter_begin", "range_exit_wait")
+    }
 
     for (epoch, worker), rows in by_worker.items():
         rows.sort(key=lambda row: row["kernel_start_us"])
@@ -728,7 +769,9 @@ def handoff_events(capture, edges_by_epoch, kernel_ids, block_counts, measured, 
                 identity.update(from_task=previous["task_id"], from_block=previous["block_index"], handoff_us=duration)
                 if "kernel_completion_us" in previous:
                     identity["kernel_completion_us"] = previous["kernel_completion_us"]
-            identity["unbracketed_code_regions_us"] = _unbracketed_regions(previous, current, start, end, remaining)
+            identity["unbracketed_code_regions_us"] = _unbracketed_regions(
+                previous, current, start, end, remaining, range_marks
+            )
             if "range_index" in current:
                 identity["unbracketed_enclosing_function"] = (
                     "percounter_calendar_execute_range"
@@ -761,6 +804,17 @@ def _range_events(rows, lanes):
     ranges = defaultdict(dict)
     for row in rows:
         worker, index, kind = row["worker_id"], row["range_index"], row["kind"]
+        if kind == "range_exit_wait":
+            yield {
+                **lanes[worker],
+                "cat": "calendar_range",
+                "ph": "X",
+                "ts": row["time_us"],
+                "dur": row["end_us"] - row["time_us"],
+                "name": _RANGE_LABELS[kind],
+                "args": {**row, "function": "percounter_calendar_wait_range", "operation_class": "Notification wait"},
+            }
+            continue
         ranges[row["run_epoch"], worker, index][kind] = row
         graph = row.get("graph_shell_id")
         label = f"Graph {graph} · " if graph is not None else ""
@@ -782,6 +836,10 @@ def _range_events(rows, lanes):
                 "ph": "X",
                 "ts": begin["time_us"],
                 "dur": end["time_us"] - begin["time_us"],
-                "name": "Range entry",
-                "args": begin,
+                "name": "percounter_calendar_execute_range · entry wait",
+                "args": {
+                    **begin,
+                    "function": "percounter_calendar_execute_range",
+                    "callee": "percounter_calendar_wait_range",
+                },
             }

@@ -334,7 +334,7 @@ public:
     // [0, MAX_REGISTERED_CALLABLE_IDS); the AICPU dispatches the orch SO via
     // orch_so_table_[callable_id]. The SO itself is delivered to the AICPU at
     // register time (RegisterCallableArgs), not through Runtime.
-    void set_active_callable_id(int32_t callable_id);
+    void set_active_callable_id(int32_t callable_id, uint64_t content_hash = 0);
     int32_t get_active_callable_id() const;
 
     /**

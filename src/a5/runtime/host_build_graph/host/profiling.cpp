@@ -10,10 +10,13 @@
  */
 
 #include "profiling.h"
+#include "calendar_image.h"
 #include "common/host_api.h"
+#include "host_build_graph/runtime.h"
 
 #include <algorithm>
 #include <cstring>
+#include <dlfcn.h>
 #include <mutex>
 #include <sstream>
 #include <stdexcept>
@@ -27,6 +30,8 @@ struct ProfileOwner {
     PercounterLayout layout;
     std::vector<int64_t> folded_task_indices;
     std::vector<int64_t> inline_completed_task_indices;
+    std::string graph_instances;
+    std::map<uint32_t, std::vector<std::pair<uint32_t, uint32_t>>> range_exit_targets;
 };
 std::mutex owners_mutex;
 std::unordered_map<Runtime *, ProfileOwner> owners;
@@ -94,6 +99,8 @@ const char *task_event_name(PercounterTaskEventKind kind) {
         return "graph_ready_observed";
     case PercounterTaskEventKind::RangeEntered:
         return "range_entered";
+    case PercounterTaskEventKind::RangeExitWait:
+        return "range_exit_wait";
     }
     throw std::runtime_error("invalid percounter task event kind");
 }
@@ -146,7 +153,7 @@ void append_wait_observation(std::ostringstream &output, const PercounterWaitObs
     if (rounds != 0) output << ",\"wait_check_rounds\":" << rounds;
 }
 
-bool export_profile(const ProfileOwner &owner) {
+bool export_timing(const ProfileOwner &owner) {
     const auto &layout = owner.layout;
     const auto headers =
         read_records<PercounterProfileBuffer>(owner, layout.profile_buffers_offset, SCHEDULER_WORKER_CAPACITY);
@@ -297,7 +304,8 @@ bool export_profile(const ProfileOwner &owner) {
 
             if (event.kind == PercounterTaskEventKind::RangeEnterBegin ||
                 event.kind == PercounterTaskEventKind::GraphReadyObserved ||
-                event.kind == PercounterTaskEventKind::RangeEntered) {
+                event.kind == PercounterTaskEventKind::RangeEntered ||
+                event.kind == PercounterTaskEventKind::RangeExitWait) {
                 if (!first_range) range_events << ',';
                 first_range = false;
                 range_events << "{\"kind\":\"" << task_event_name(event.kind) << "\",\"cycles\":" << event.cycles
@@ -309,6 +317,18 @@ bool export_profile(const ProfileOwner &owner) {
                 if (shell != UINT32_MAX) range_events << ",\"graph_shell_id\":" << shell;
                 if (event.kind == PercounterTaskEventKind::GraphReadyObserved)
                     range_events << ",\"watermark\":" << event.detail;
+                if (event.kind == PercounterTaskEventKind::RangeExitWait) {
+                    if (event.detail <= event.cycles) throw std::runtime_error("invalid calendar exit wait interval");
+                    range_events << ",\"end_cycles\":" << event.detail << ",\"wait_targets\":[";
+                    bool first = true;
+                    for (const auto &[id, target] : owner.range_exit_targets.at(static_cast<uint32_t>(event.entry))) {
+                        if (!first) range_events << ',';
+                        first = false;
+                        range_events << "{\"task_id\":" << TaskId::to_uint64(task_token(id)) << ",\"target\":" << target
+                                     << '}';
+                    }
+                    range_events << ']';
+                }
                 range_events << '}';
                 continue;
             }
@@ -494,13 +514,52 @@ bool export_profile(const ProfileOwner &owner) {
 
 void retain_profile_state(
     Runtime *runtime, const HostApi *api, void *device, const PercounterLayout &layout,
-    const std::vector<int64_t> &folded_task_indices, const std::vector<int64_t> &inline_completed_task_indices
+    const std::vector<int64_t> &folded_task_indices, const std::vector<int64_t> &inline_completed_task_indices,
+    const std::vector<GraphInvocationInput> &invocations,
+    const std::map<int32_t, simpler::hbg::GraphCalendarHint> &hints, const RangeCalendarImage &calendar
 ) {
-    if (layout.profiling_bytes == 0) return;
+    if (layout.profiling_level == 0 || (layout.profiling_level == 1 && invocations.empty())) return;
+    std::ostringstream graphs;
+    if (layout.profiling_level <= 2 && !invocations.empty()) {
+        graphs << '[';
+        for (size_t i = 0; i < invocations.size(); ++i) {
+            const auto &inv = invocations[i];
+            if (i != 0) graphs << ',';
+            graphs << "{\"shell\":" << inv.shell_task_id << ",\"run_epoch\":" << api->run_epoch()
+                   << ",\"definition\":\"callable/" << runtime->callable_content_hash() << '/';
+            const auto hint = hints.find(static_cast<int32_t>(inv.shell_task_id));
+            if (hint == hints.end()) {
+                graphs << "template/" << inv.template_index;
+            } else {
+                const auto id = hint->second.graph_id;
+                Dl_info info{};
+                // Generated Graph functions are private to the loaded orchestration image.
+                if (hint->second.id_source == simpler::hbg::GraphIdSource::Function &&
+                    dladdr(reinterpret_cast<const void *>(id), &info) && info.dli_fbase)
+                    graphs << "body/" << (id - reinterpret_cast<uintptr_t>(info.dli_fbase));
+                else graphs << "id/" << id;
+            }
+            graphs << "\"}";
+        }
+        graphs << ']';
+    }
+    ProfileOwner owner{api, device, layout, folded_task_indices, inline_completed_task_indices, graphs.str(), {}};
+    if (layout.profiling_level == 2) {
+        std::unordered_map<uint32_t, uint32_t> completion_tasks;
+        for (const auto &patch : calendar.waits)
+            if (patch.kind == RangeCalendarImage::WaitKind::COMPLETION)
+                completion_tasks.emplace(patch.offset, patch.index);
+        const auto header = calendar.load<CalendarRangeHeader>(0);
+        for (uint32_t i = 0; i < header.range_count; ++i) {
+            const auto range = calendar.load<CalendarRange>(header.range_offset + i * sizeof(CalendarRange));
+            for (uint32_t j = 0; j < range.exit_wait_count; ++j) {
+                const auto task = completion_tasks.at(range.exit_wait_offset + j * sizeof(CalendarWait));
+                owner.range_exit_targets[i].emplace_back(task, calendar.completion.tasks.at(task).target);
+            }
+        }
+    }
     std::scoped_lock lock(owners_mutex);
-    owners.insert_or_assign(
-        runtime, ProfileOwner{api, device, layout, folded_task_indices, inline_completed_task_indices}
-    );
+    owners.insert_or_assign(runtime, std::move(owner));
 }
 
 bool publish_calendar_profiling(Runtime *runtime) {
@@ -511,7 +570,14 @@ bool publish_calendar_profiling(Runtime *runtime) {
         if (it == owners.end()) return true;
         owner = it->second;
     }
-    return export_profile(owner);
+    if (owner.layout.profiling_level >= 2 && !export_timing(owner)) return false;
+    // The retained collector marks missing metadata when its budget is full.
+    // Reserve that budget for timing records before offering optional labels.
+    if (!owner.graph_instances.empty())
+        owner.api->publish_chip_swimlane_extension(
+            ChipSwimlaneExtensionSection::GraphInstances, owner.graph_instances.data(), owner.graph_instances.size()
+        );
+    return true;
 }
 
 void release_calendar_profiling(Runtime *runtime) {

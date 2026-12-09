@@ -1548,9 +1548,17 @@ inline __aicore__ bool percounter_calendar_execute_range(
 
     {
         ProfileScope scope(cfg.scalar, ProfilePhase::RangeExit);
-        if (!percounter_calendar_wait_range(cfg, image, bytes, range.exit_wait_offset, range.exit_wait_count))
-            return false;
+        const uint32_t count = range.exit_wait_count;
+        const uint64_t begin = count != 0 ? percounter_l2_clock() : 0;
+        if (!percounter_calendar_wait_range(cfg, image, bytes, range.exit_wait_offset, count)) return false;
+        const uint64_t end = begin != 0 ? percounter_l2_clock() : 0;
         percounter_calendar_add(range.tail_add_cmd);
+        if constexpr (TaskProfileCompilation<>::enabled) {
+            if (end - begin >= PLATFORM_PROF_SYS_CNT_FREQ / 1000000) {
+                const uint64_t key = (uint64_t{range.graph_shell_id} << 32) | range_index;
+                percounter_record_task_event(cfg, PercounterTaskEventKind::RangeExitWait, key, begin, end);
+            }
+        }
     }
     return true;
 }

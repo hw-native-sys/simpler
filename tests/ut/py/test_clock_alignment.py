@@ -186,6 +186,25 @@ def test_recorded_cli_keeps_host_preparation_separate_and_source_unchanged(tmp_p
     assert path.read_bytes() == before
 
 
+@pytest.mark.parametrize("scheduler", [False, True])
+def test_recorded_window_native_cli_preserves_existing_output_and_creates_no_companion(
+    tmp_path, monkeypatch, capsys, scheduler
+):
+    path, _ = _artifacts(tmp_path)
+    raw = _recorded_capture()
+    if not scheduler:
+        raw.pop("scheduler_tasks")
+        raw.pop("scheduler_records")
+    path.write_text(json.dumps(raw))
+    output = tmp_path / "window.pftrace"
+    output.write_bytes(b"existing trace")
+    monkeypatch.setattr(sys, "argv", ["swimlane_converter", str(path), "-o", str(output)])
+    assert sc.main() == 1
+    assert "recorded windows require .json or .json.gz" in capsys.readouterr().err
+    assert output.read_bytes() == b"existing trace"
+    assert not list(tmp_path.glob("*.host-preparation.*"))
+
+
 @pytest.mark.parametrize("options", [{"placement": object()}, {"timeline_origin_ns": 1}])
 def test_recorded_window_refuses_single_invocation_placement(options):
     with pytest.raises(ValueError, match="recorded.*(placement|Host)"):

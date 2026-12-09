@@ -12,6 +12,7 @@ import argparse
 import json
 import re
 from collections import defaultdict
+from graphlib import CycleError, TopologicalSorter
 from pathlib import Path
 
 
@@ -70,9 +71,11 @@ def _collect_tracks(events):
     return processes, labels, ranks, streams, counters, bars, by_id
 
 
-def _flow_bindings(events, bars, by_id):
+def _flow_bindings(events, streams, bars, by_id):
     starts, ends = defaultdict(list), defaultdict(list)
     flow_ids = {}
+    first_tick = {}
+    tied_ticks = set()
     for event in events:
         if event["ph"] not in ("s", "f"):
             continue
@@ -80,11 +83,68 @@ def _flow_bindings(events, bars, by_id):
         anchor = by_id.get((key, event.get("bind_id")))
         if anchor is None and "bind_id" not in event:
             anchor = next((bar for bar in bars[key] if bar["ts"] <= event["ts"] <= bar["ts"] + bar["dur"]), None)
+            if anchor is None:
+                # A dispatch checkpoint can sit between measured scheduler slices.
+                # Native flows need a TrackEvent at each end; keep its observed time.
+                anchor = event
+                streams[key].append((round(event["ts"] * 1000), "i", anchor))
         if anchor is None:
             raise ValueError(f"Missing L2 flow endpoint for {event['id']}")
         bindings = starts if event["ph"] == "s" else ends
-        bindings[id(anchor)].append(flow_ids.setdefault(event["id"], len(flow_ids) + 1))
-    return starts, ends
+        flow = flow_ids.setdefault(event["id"], len(flow_ids) + 1)
+        bindings[id(anchor)].append(flow)
+        tick = round(anchor["ts"] * 1000)
+        if first_tick.get(flow) == tick:
+            tied_ticks.add(tick)
+        first_tick[flow] = tick
+    return starts, ends, tied_ticks
+
+
+def _order_tied_flows(rows, starts, ends):
+    # Perfetto imports equal timestamps in packet order. Preserve slice nesting
+    # on each track while putting the start of each flow before its termination.
+    sources = {flow: i for i, (_, phase, e) in enumerate(rows) if phase != "e" for flow in starts.get(id(e), ())}
+    edges = [
+        (sources[flow], i)
+        for i, (_, phase, e) in enumerate(rows)
+        if phase != "e"
+        for flow in ends.get(id(e), ())
+        if flow in sources and sources[flow] != i
+    ]
+    if all(start < end for start, end in edges):
+        return rows
+    order = TopologicalSorter()
+    previous = {}
+    for i, (track, _, _) in enumerate(rows):
+        order.add(i)
+        if track in previous:
+            order.add(i, previous[track])
+        previous[track] = i
+    for start, end in edges:
+        order.add(end, start)
+    try:
+        return [rows[i] for i in order.static_order()]
+    except CycleError:
+        # Conflicting arrows cannot all be represented. Keep track nesting intact.
+        return rows
+
+
+def _ordered_track_events(streams, starts, ends, tied_ticks):
+    rows_by_tick = defaultdict(list)
+    for key, stream in streams.items():
+        order = (
+            _handoff_packet_order
+            if any(e["cat"] == "calendar_handoff" and e["ph"] == "X" for _, _, e in stream)
+            else lambda row: row[0]
+        )
+        for ts, phase, event in sorted(stream, key=order):
+            rows_by_tick[ts].append((key, phase, event))
+    for ts in sorted(rows_by_tick):
+        rows = rows_by_tick[ts]
+        if ts in tied_ticks:
+            rows = _order_tied_flows(rows, starts, ends)
+        for key, phase, event in rows:
+            yield ts, key, phase, event
 
 
 def _annotation(fields, name, value):
@@ -117,12 +177,22 @@ def _handoff_packet_order(row):
     return ts, 0 if ends_here else 3
 
 
-def encode_l2_trace(events):
+def _add_capture_metadata(trace, metadata):
+    if metadata:
+        if metadata.get("recorded_window"):
+            raise ValueError("recorded windows require JSON output to retain the separate Host preparation trace")
+        trace.packet.add().chrome_events.metadata.add(
+            name="simpler.swimlane", json_value=json.dumps(metadata, allow_nan=False, separators=(",", ":"))
+        )
+
+
+def encode_l2_trace(events, *, metadata=None):
     from perfetto.protos.perfetto.trace.perfetto_trace_pb2 import Trace, TrackDescriptor, TrackEvent  # noqa: PLC0415
 
     trace = Trace()
+    _add_capture_metadata(trace, metadata)
     processes, labels, ranks, streams, counters, bars, by_id = _collect_tracks(events)
-    starts, ends = _flow_bindings(events, bars, by_id)
+    starts, ends, tied_ticks = _flow_bindings(events, streams, bars, by_id)
     parents = {}
     for uuid, (pid, name) in enumerate(sorted(processes.items()), 1):
         desc = trace.packet.add(trusted_packet_sequence_id=1).track_descriptor
@@ -130,33 +200,29 @@ def encode_l2_trace(events):
         desc.child_ordering = TrackDescriptor.EXPLICIT
         parents[pid] = uuid
 
-    for uuid, (key, stream) in enumerate(streams.items(), len(parents) + 1):
+    track_ids = {key: uuid for uuid, key in enumerate(streams, len(parents) + 1)}
+    for key, uuid in track_ids.items():
         desc = trace.packet.add(trusted_packet_sequence_id=1).track_descriptor
         desc.uuid, desc.parent_uuid, desc.name = uuid, parents[key[0]], labels[key]
         if key in ranks:
             desc.sibling_order_rank = ranks[key]
-        order = (
-            _handoff_packet_order
-            if any(e["cat"] == "calendar_handoff" and e["ph"] == "X" for _, _, e in stream)
-            else lambda row: row[0]
-        )
-        for ts, phase, event in sorted(stream, key=order):
-            packet = trace.packet.add(timestamp=ts, trusted_packet_sequence_id=1)
-            record = packet.track_event
-            record.track_uuid = uuid
-            if phase == "e":
-                record.type = TrackEvent.TYPE_SLICE_END
-                continue
-            record.type = TrackEvent.TYPE_SLICE_BEGIN if phase == "b" else TrackEvent.TYPE_INSTANT
-            record.name = labels[key] if phase == "n" else event["name"]
-            record.categories.append(event["cat"])
-            args = event.get("args", {})
-            if "correlation_id" in args:
-                record.correlation_id_str = args["correlation_id"]
-            for name, value in args.items():
-                _annotation(record.debug_annotations, name, value)
-            record.flow_ids.extend(starts.get(id(event), ()))
-            record.terminating_flow_ids.extend(ends.get(id(event), ()))
+    for ts, key, phase, event in _ordered_track_events(streams, starts, ends, tied_ticks):
+        packet = trace.packet.add(timestamp=ts, trusted_packet_sequence_id=1)
+        record = packet.track_event
+        record.track_uuid = track_ids[key]
+        if phase == "e":
+            record.type = TrackEvent.TYPE_SLICE_END
+            continue
+        record.type = TrackEvent.TYPE_SLICE_BEGIN if phase == "b" else TrackEvent.TYPE_INSTANT
+        record.name = labels[key] if phase == "n" else event["name"]
+        record.categories.append(event["cat"])
+        args = event.get("args", {})
+        if "correlation_id" in args:
+            record.correlation_id_str = args["correlation_id"]
+        for name, value in args.items():
+            _annotation(record.debug_annotations, name, value)
+        record.flow_ids.extend(starts.get(id(event), ()))
+        record.terminating_flow_ids.extend(ends.get(id(event), ()))
     for uuid, ((pid, tid, _, category, name, series), samples) in enumerate(
         counters.items(), len(parents) + len(streams) + 1
     ):
@@ -185,7 +251,8 @@ def main():
     parser.add_argument("input", type=Path)
     parser.add_argument("output", type=Path)
     args = parser.parse_args()
-    args.output.write_bytes(encode_l2_trace(json.loads(args.input.read_bytes())["traceEvents"]))
+    document = json.loads(args.input.read_bytes())
+    args.output.write_bytes(encode_l2_trace(document["traceEvents"], metadata=document.get("metadata")))
 
 
 if __name__ == "__main__":

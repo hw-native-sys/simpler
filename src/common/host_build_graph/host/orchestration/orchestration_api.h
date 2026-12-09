@@ -574,7 +574,7 @@ static inline GraphSubmitResult rt_submit_graph_impl(
 template <typename ConfigT>
 static inline uint64_t rt_graph_retain_config(
     uint64_t graph_id, const ConfigT &config, const simpler::hbg::GraphSubmitOptions &options,
-    std::optional<simpler::hbg::GraphCalendarHint> &hint
+    simpler::hbg::GraphIdSource source, std::optional<simpler::hbg::GraphCalendarHint> &hint
 ) {
     OrchContext *ctx = current_orch_context();
     const auto retain_id = ctx->ops->retain_graph_config_id;
@@ -582,15 +582,15 @@ static inline uint64_t rt_graph_retain_config(
     const uint64_t graph_key =
         simpler::hbg::retain_config(graph_id, config, retain_id && retain_id(ctx) ? &config_id : nullptr);
     if (config_id != 0 || options.calendar_hash.has_value()) {
-        hint = simpler::hbg::GraphCalendarHint{graph_id, options.calendar_hash, config_id};
+        hint = simpler::hbg::GraphCalendarHint{graph_id, options.calendar_hash, config_id, source};
     }
     return graph_key;
 }
 
-template <typename ConfigT>
-static inline GraphSubmitResult rt_submit_graph(
-    uint64_t graph_id, GraphFunction function, const GraphTaskArgs &args, const ConfigT &config,
-    const simpler::hbg::GraphSubmitOptions &options = {}
+template <typename Function, typename ConfigT>
+static inline GraphSubmitResult rt_submit_configured_graph(
+    uint64_t graph_id, simpler::hbg::GraphIdSource source, Function function, const GraphTaskArgs &args,
+    const ConfigT &config, const simpler::hbg::GraphSubmitOptions &options
 ) {
     simpler::hbg::assert_config<ConfigT>();
     if (function == nullptr) {
@@ -605,14 +605,27 @@ static inline GraphSubmitResult rt_submit_graph(
         return rejected;
     }
     std::optional<simpler::hbg::GraphCalendarHint> hint;
-    const uint64_t graph_key = rt_graph_retain_config(graph_id, config, options, hint);
-    return rt_submit_graph_impl(
-        graph_key, args,
-        [function](const GraphTaskArgs &record_args) {
-            function(record_args);
-        },
-        hint
-    );
+    const uint64_t graph_key = rt_graph_retain_config(graph_id, config, options, source, hint);
+    if constexpr (std::is_invocable_v<Function, const GraphTaskArgs &, const ConfigT &>) {
+        // The recording job can outlive the caller's frame, so it owns its Config.
+        return rt_submit_graph_impl(
+            graph_key, args,
+            [function, config](const GraphTaskArgs &record_args) {
+                function(record_args, config);
+            },
+            hint
+        );
+    } else {
+        return rt_submit_graph_impl(graph_key, args, function, hint);
+    }
+}
+
+template <typename ConfigT>
+static inline GraphSubmitResult rt_submit_graph(
+    uint64_t graph_id, GraphFunction function, const GraphTaskArgs &args, const ConfigT &config,
+    const simpler::hbg::GraphSubmitOptions &options = {}
+) {
+    return rt_submit_configured_graph(graph_id, simpler::hbg::GraphIdSource::Explicit, function, args, config, options);
 }
 
 // Submitting without a Config and submitting a DefaultConfig are the same submission. They
@@ -628,7 +641,10 @@ static inline GraphSubmitResult rt_submit_graph(
 static inline GraphSubmitResult rt_submit_graph(
     GraphFunction function, const GraphTaskArgs &args, const simpler::hbg::GraphSubmitOptions &options = {}
 ) {
-    return rt_submit_graph(rt_graph_function_id(function), function, args, options);
+    return rt_submit_configured_graph(
+        rt_graph_function_id(function), simpler::hbg::GraphIdSource::Function, function, args,
+        simpler::hbg::DefaultConfig{}, options
+    );
 }
 
 template <typename ConfigT>
@@ -636,7 +652,9 @@ static inline GraphSubmitResult rt_submit_graph(
     GraphFunction function, const GraphTaskArgs &args, const ConfigT &config,
     const simpler::hbg::GraphSubmitOptions &options = {}
 ) {
-    return rt_submit_graph(rt_graph_function_id(function), function, args, config, options);
+    return rt_submit_configured_graph(
+        rt_graph_function_id(function), simpler::hbg::GraphIdSource::Function, function, args, config, options
+    );
 }
 
 // A Graph whose body reads construction parameters. The body takes the Config by its own
@@ -650,29 +668,7 @@ static inline GraphSubmitResult rt_submit_graph(
     uint64_t graph_id, GraphFunctionWithConfig<ConfigT> function, const GraphTaskArgs &args, const ConfigT &config,
     const simpler::hbg::GraphSubmitOptions &options = {}
 ) {
-    simpler::hbg::assert_config<ConfigT>();
-    if (function == nullptr) {
-        // Reported rather than asserted: debug_assert is a no-op in release, where a null
-        // body would otherwise drop the Graph silently and let the orchestration carry on.
-        rt_report_fatal(
-            SIMPLER_ERROR_INVALID_ARGS, "%s",
-            "[GraphExecution] a Graph was submitted with a null body, which names nothing to record"
-        );
-        GraphSubmitResult rejected;
-        rejected.has_error = true;
-        return rejected;
-    }
-    std::optional<simpler::hbg::GraphCalendarHint> hint;
-    const uint64_t graph_key = rt_graph_retain_config(graph_id, config, options, hint);
-    // The lambda captures its own copy: the recording job runs on a recorder thread that
-    // outlives this call, so it may hold nothing of the caller's frame -- `config` included.
-    return rt_submit_graph_impl(
-        graph_key, args,
-        [function, config](const GraphTaskArgs &record_args) {
-            function(record_args, config);
-        },
-        hint
-    );
+    return rt_submit_configured_graph(graph_id, simpler::hbg::GraphIdSource::Explicit, function, args, config, options);
 }
 
 template <typename ConfigT>
@@ -680,7 +676,9 @@ static inline GraphSubmitResult rt_submit_graph(
     GraphFunctionWithConfig<ConfigT> function, const GraphTaskArgs &args, const ConfigT &config,
     const simpler::hbg::GraphSubmitOptions &options = {}
 ) {
-    return rt_submit_graph(rt_graph_function_id(function), function, args, config, options);
+    return rt_submit_configured_graph(
+        rt_graph_function_id(function), simpler::hbg::GraphIdSource::Function, function, args, config, options
+    );
 }
 
 // Release what this .so holds for the bind that just ended. The host calls it once per bind,

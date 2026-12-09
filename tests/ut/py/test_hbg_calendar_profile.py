@@ -9,6 +9,7 @@
 """HBG calendar nested execution intervals retain exact accounting and runtime identity."""
 
 import json
+from typing import Any
 
 import pytest
 from _capture_builder import Capture
@@ -16,6 +17,8 @@ from _capture_builder import Capture
 from simpler_setup.tools._runtime_dispatch import CALENDAR_MODEL, HBG_RUNTIME
 from simpler_setup.tools.hbg.calendar import scheduler_view
 from simpler_setup.tools.hbg.calendar.scheduler_view import calendar_subtask_slot
+from simpler_setup.tools.hbg.graph_colors import apply_graph_colors
+from simpler_setup.tools.hbg.task_id import TaskId
 from simpler_setup.tools.l2_pftrace import _handoff_packet_order, encode_l2_trace
 from simpler_setup.tools.swimlane_converter import generate_chrome_trace_json, read_perf_data
 
@@ -485,3 +488,141 @@ def test_control_wait_uses_its_own_observation_without_a_kernel_dispatch():
     bars = [e for e in scheduler_view.trace_events(capture, 3, str) if e["ph"] == "X"]
     assert len(bars) == 1
     assert (bars[0]["ts"], bars[0]["dur"], bars[0]["args"]["wait_source"]) == (11, 10, "gm_watermark")
+
+
+def test_graph_colors_follow_definition_and_preserve_execution_identity():
+    instances = [
+        {"run_epoch": 0, "shell": 0, "definition": "id/10"},
+        {"run_epoch": 0, "shell": 1, "definition": "id/20"},
+        {"run_epoch": 0, "shell": 2, "definition": "id/10"},
+    ]
+
+    def ref(shell, local=0):
+        return TaskId.make_sub_task(shell, local).raw
+
+    def kernel(token, worker) -> dict[str, Any]:
+        return dict(pid=4, tid=worker, cat="event", ph="X", name="kernel", args={"run_epoch": 0, "taskId": token})
+
+    cohort = [kernel(ref(0), lane) for lane in range(3)]
+    replay, other, second, global_task = (kernel(t, 0) for t in (ref(2), ref(1), ref(0, 1), 5))
+    handoff: dict[str, Any] = dict(
+        pid=3,
+        tid=0,
+        cat="calendar_handoff",
+        ph="X",
+        name="handoff",
+        args=dict(run_epoch=0, from_task=ref(0), from_block=0, to_task=ref(1), to_block=1),
+    )
+    wait = dict(pid=3, tid=0, cat="calendar_handoff_function", ph="X", name="wait", args={})
+    apply_graph_colors([*cohort, replay, other, second, global_task, handoff, wait], instances)
+    assert len({s["args"]["correlation_id"] for s in cohort}) == 1
+    a, b = cohort[0]["args"], replay["args"]
+    assert (a["graph_hue"], a["graph_lightness"]) == (b["graph_hue"], b["graph_lightness"])
+    assert a["correlation_id"] != b["correlation_id"]
+    assert (a["graph_instance"], b["graph_instance"]) == ("G0#0", "G0#1")
+    assert a["graph_hue"] != other["args"]["graph_hue"]
+    assert a["graph_lightness"] != second["args"]["graph_lightness"]
+    assert handoff["name"] == "G0#0/t0 [0] → G1#0/t0 [1]"
+    assert handoff["args"]["graph_definition"] == other["args"]["graph_definition"]
+    assert handoff["args"]["graph_lightness"] > other["args"]["graph_lightness"]
+    assert global_task["args"] == {"run_epoch": 0, "taskId": 5}
+    assert wait["args"] == {}
+
+
+def test_instance_colors_group_members_and_handoffs_across_128_graph_invocations():
+    instances = [{"run_epoch": 0, "shell": i, "definition": "body/128"} for i in range(128)]
+    first = TaskId.make_sub_task(0, 0).raw
+    kernels: list[dict[str, Any]] = [
+        dict(
+            pid=4,
+            tid=32,
+            cat="event",
+            ph="X",
+            name="vector",
+            args={"run_epoch": 0, "taskId": TaskId.make_sub_task(i, 0).raw},
+        )
+        for i in range(128)
+    ]
+    other_member: dict[str, Any] = dict(
+        pid=4, tid=0, cat="event", ph="X", name="cube", args={"run_epoch": 0, "taskId": TaskId.make_sub_task(1, 2).raw}
+    )
+    handoff: dict[str, Any] = dict(
+        pid=3,
+        cat="calendar_handoff",
+        ph="X",
+        name="handoff",
+        args=dict(run_epoch=0, from_task=first, from_block=0, to_task=other_member["args"]["taskId"], to_block=0),
+    )
+    wait = dict(pid=3, cat="calendar_handoff_function", ph="X", name="wait", args={})
+    apply_graph_colors([*kernels, other_member, handoff, wait], instances, color_by="instance")
+    assert len({k["args"]["graph_hue"] for k in kernels}) == len(instances)
+    for field in ("correlation_id", "graph_hue", "graph_lightness"):
+        assert kernels[1]["args"][field] == other_member["args"][field] == handoff["args"][field]
+    assert handoff["name"] == "G0#0/t0 [0] → G0#1/t2 [0]"
+    assert wait["args"] == {}
+
+
+def test_invocations_with_reused_shells_in_different_epochs():
+    token = TaskId.make_sub_task(4, 0).raw
+    rows = [{"run_epoch": epoch, "shell": 4, "definition": "callable/42/body/12"} for epoch in (7, 8)]
+    workers: list[dict[str, Any]] = [
+        dict(pid=4, cat="event", ph="X", name="kernel", args=dict(taskId=token, run_epoch=epoch)) for epoch in (7, 8, 9)
+    ]
+    apply_graph_colors(workers, rows, color_by="instance")
+    first, second, unknown = (event["args"] for event in workers)
+    assert first["graph_definition"] == second["graph_definition"]
+    assert first["correlation_id"] != second["correlation_id"]
+    assert "graph_instance" not in unknown
+
+
+def test_l2_range_exit_wait_reports_one_call_with_its_completion_targets():
+    lane = dict(run_epoch=2, worker_id=0, cluster_index=0, cluster_lane=0)
+    targets = [{"task_id": 6, "target": 32}, {"task_id": 15, "target": 96}]
+    exit_wait = dict(lane, kind="range_exit_wait", range_index=1, cycles=12, end_cycles=18, wait_targets=targets)
+    capture = dict(
+        records=[],
+        range_records=[exit_wait],
+        dropped=0,
+        unmatched_deferred_updates=0,
+        folded_task_ids=[],
+        inline_completed_task_ids=[],
+    )
+    decoded = scheduler_view.decode_capture(scheduler_view.parse_capture(capture), float)
+    spans = [e for e in scheduler_view.trace_events(decoded, 3, str) if e["cat"] != "__metadata"]
+    (wait,) = spans
+    assert (wait["ph"], wait["ts"], wait["dur"], wait["name"]) == ("X", 12, 6, "percounter_calendar_wait_range · exit")
+    assert wait["args"]["function"] == "percounter_calendar_wait_range"
+    assert wait["args"]["wait_targets"] == targets
+    # A measured exit call belongs to the previous range, inside the same worker handoff.
+    previous = dict(
+        lane,
+        kind="kernel_end",
+        task_id=15,
+        block_index=0,
+        block_count=1,
+        range_index=1,
+        dispatch_us=2,
+        kernel_start_us=3,
+        time_us=10,
+    )
+    current = dict(previous, task_id=16, range_index=2, row_begin_us=22, dispatch_us=22, kernel_start_us=22, time_us=25)
+    entry = dict(lane, kind="range_enter_begin", range_index=2, time_us=20)
+    handoffs = scheduler_view.handoff_events(
+        {**decoded, "records": [previous, current], "range_records": [*decoded["range_records"], entry]},
+        {},
+        {},
+        {},
+        [wait],
+        3,
+        str,
+    )
+    (handoff,) = handoffs
+    assert handoff["args"]["function_inclusive_us"] == {"percounter_calendar_wait_range": 6}
+    assert handoff["args"]["unbracketed_code_regions_us"] == {
+        "percounter_calendar_execute_range · previous range tail": 2,
+        "previous range tail to next range entry": entry["time_us"] - (wait["ts"] + wait["dur"]),
+        "percounter_calendar_execute_range · next row setup": 2,
+    }
+    assert handoff["args"]["outside_measured_slices_us"] == 6
+    with pytest.raises(ValueError, match="exit wait"):
+        scheduler_view.parse_capture({**capture, "range_records": [{**exit_wait, "end_cycles": 11}]})

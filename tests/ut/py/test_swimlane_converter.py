@@ -453,6 +453,62 @@ def _write_dispatch_identity(capture_dir, *, run_id, task_slot, group_index, gro
     (capture_dir / "dispatch_identity.json").write_text(json.dumps(payload))
 
 
+def test_graph_color_cli_modes():
+    parser = sc._build_parser()
+    assert parser.parse_args(["capture.json"]).graph_color_by == "graph"
+    for mode in ("graph", "instance"):
+        assert parser.parse_args(["capture.json", "--graph-color-by", mode]).graph_color_by == mode
+
+
+@pytest.mark.parametrize("same_callable", [True, False])
+def test_two_rank_graph_colors_scope_definition_and_invocation(tmp_path, same_callable):
+    root = tmp_path / "dfx_outputs"
+    for rank in (0, 1):
+        path = _write_hbg_l3_rank(root, rank, host_shift_ns=rank * 10_000, task_id=_hbg_sub_task(0, 0))
+        records = path / "chip_swimlane_records.json"
+        metadata = json.loads(records.read_text())["metadata"]
+        start = 1100 + rank * 100_000
+        raw = (
+            Capture(runtime=HBG_RUNTIME, level=1, scheduler_model=CALENDAR_MODEL)
+            .metadata(**metadata)
+            .aicore_task(task_id=_hbg_sub_task(0, 0), start=start, end=start + 100)
+            .build()
+        )
+        content = 10 if same_callable else 10 + rank
+        raw["graph_instances"] = [{"run_epoch": 0, "shell": 0, "definition": f"callable/{content}/id/7"}]
+        records.write_text(json.dumps(raw))
+    output = tmp_path / "graphs.json"
+    args = sc._build_parser().parse_args(
+        [
+            str(root),
+            "--dispatch",
+            "d0",
+            "--rank-pid",
+            "0=1000",
+            "--rank-pid",
+            "1=1001",
+            "--graph-color-by",
+            "instance",
+            "-o",
+            str(output),
+        ]
+    )
+    sc._generate_l3_trace(args, root)
+    members = sorted(
+        (
+            event["args"]
+            for event in json.loads(output.read_text())["traceEvents"]
+            if "graph_shell" in event.get("args", {})
+        ),
+        key=lambda a: a["rank"],
+    )
+    left, right = members
+    assert (left["rank"], right["rank"]) == (0, 1)
+    assert (left["graph_instance"] == right["graph_instance"]) == same_callable
+    assert left["correlation_id"] != right["correlation_id"]
+    assert left["graph_hue"] != right["graph_hue"]
+
+
 def test_recorded_window_refuses_multi_rank_host_placement_without_source_changes(tmp_path):
     root = tmp_path / "dfx_outputs"
     paths = [_write_l3_rank(root, rank, host_shift_ns=rank * 10_000, task_id=rank + 7) for rank in (0, 1)]
@@ -468,6 +524,72 @@ def test_recorded_window_refuses_multi_rank_host_placement_without_source_change
         sc._generate_l3_trace(args, root)
     assert not output.exists()
     assert {path: path.read_bytes() for path in root.rglob("*") if path.is_file()} == before
+
+
+def test_native_exports_retain_clock_and_completeness_metadata(tmp_path, monkeypatch):
+    from perfetto.protos.perfetto.trace.perfetto_trace_pb2 import Trace  # noqa: PLC0415
+
+    from simpler_setup.tools import l2_pftrace  # noqa: PLC0415
+
+    def read_metadata(path):
+        trace = Trace.FromString(path.read_bytes())
+        (field,) = [
+            field
+            for packet in trace.packet
+            for field in packet.chrome_events.metadata
+            if field.name == "simpler.swimlane"
+        ]
+        return json.loads(field.json_value)
+
+    def convert(source, output, *options):
+        monkeypatch.setattr(sys, "argv", ["converter", str(source), *options, "-o", str(output)])
+        assert sc.main() == 0
+
+    root = tmp_path / "dfx_outputs"
+    for rank in (0, 1):
+        _write_l3_rank(root, rank, host_shift_ns=rank * 10_000, task_id=rank + 7)
+    merged = tmp_path / "merged.pftrace"
+    convert(root, merged, "--dispatch", "d0")
+    packets = Trace.FromString(merged.read_bytes()).packet
+    dispatch_at_825 = {
+        flow: i
+        for i, packet in enumerate(packets)
+        if packet.timestamp == 825
+        and packet.track_event.name == "dispatch"
+        and packet.track_event.type == packet.track_event.TYPE_INSTANT
+        for flow in packet.track_event.flow_ids
+    }
+    (arrow,) = [
+        (dispatch_at_825[flow], i)
+        for i, packet in enumerate(packets)
+        if packet.timestamp == 825 and packet.track_event.name == "task(t7)"
+        for flow in packet.track_event.terminating_flow_ids
+        if flow in dispatch_at_825
+    ]
+    assert arrow[0] < arrow[1]
+    metadata = read_metadata(merged)
+    assert metadata["cross_rank_uncertainty_ns"] == 12_000
+    assert [r["placement"]["slack_ns"] for r in metadata["ranks"]] == [6_000, 6_000]
+
+    source = root / "rank0" / "d0" / "chip_swimlane_records.json"
+    raw = json.loads(source.read_text())
+    raw["metadata"].pop("clock_alignment", None)
+    raw["metadata"]["host_capture"].update(status="dropped", dropped_records=1, error="record_allocation_failed")
+    standalone = tmp_path / "partial.json"
+    standalone.write_text(json.dumps(raw))
+    native, chrome = tmp_path / "partial.pftrace", tmp_path / "converted.json"
+    convert(standalone, native)
+    convert(standalone, chrome)
+    expected = json.loads(chrome.read_text())["metadata"]
+    assert expected["trace_status"] == "partial"
+    assert expected["cross_domain_latency_available"] is False
+    assert expected["cross_domain_gap_unknown"] is True
+    assert read_metadata(native) == expected
+
+    repacked = tmp_path / "repacked.pftrace"
+    monkeypatch.setattr(sys, "argv", ["l2_pftrace", str(chrome), str(repacked)])
+    l2_pftrace.main()
+    assert read_metadata(repacked) == expected
 
 
 def test_l3_directory_merge_uses_common_host_origin_and_rank_namespaces(tmp_path):

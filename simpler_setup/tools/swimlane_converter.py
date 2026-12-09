@@ -1251,6 +1251,7 @@ def _decode_perf_data(data, *, timeline_origin_ns=None, placement=None, source=N
             _track(record.get("wait_start_cycles", 0))
         for record in calendar_events_raw["range_records"]:
             _track(record["cycles"])
+            _track(record.get("end_cycles", 0))
     for thread_records in sched_phases_raw:
         for pr in thread_records:
             _track(int(pr.get("start_cycles", 0)))
@@ -1545,6 +1546,8 @@ def _decode_perf_data(data, *, timeline_origin_ns=None, placement=None, source=N
         out["orchestrator_source"] = "aicpu"
     if aicpu_lifecycle_records:
         out["aicpu_lifecycle_records"] = aicpu_lifecycle_records
+    if level in (1, 2) and calendar_capture and data.get("graph_instances"):
+        out["graph_instances"] = data["graph_instances"]
     if calendar_events_raw is not None:
         out["calendar_task_events"] = calendar_scheduler_view.decode_capture(calendar_events_raw, _to_us)
     if host_device_uploads:
@@ -2505,6 +2508,11 @@ def generate_chrome_trace_json(  # noqa: PLR0912, PLR0913, PLR0915
     calendar_task_events=None,
     sources_by_consumer=None,
     host_context=None,
+    graph_instances=None,
+    graph_definitions=(),
+    graph_rank=0,
+    graph_palette=None,
+    graph_color_by="graph",
 ):
     """Generate Chrome Trace Event Format JSON from task data.
 
@@ -4127,6 +4135,13 @@ def generate_chrome_trace_json(  # noqa: PLR0912, PLR0913, PLR0915
             )
         _group_l2_spmd_kernels(events, color_tasks, task_display)
 
+    if graph_instances and chip_swimlane_level in (1, 2) and runtime_name == HBG_RUNTIME:
+        from .hbg.graph_colors import apply_graph_colors  # noqa: PLC0415
+
+        apply_graph_colors(
+            events, graph_instances, graph_definitions, color_by=graph_color_by, rank=graph_rank, palette=graph_palette
+        )
+
     worker_marker_tracks = {
         e["tid"]
         for e in events
@@ -4174,10 +4189,10 @@ def generate_chrome_trace_json(  # noqa: PLR0912, PLR0913, PLR0915
     if scheduler_model is not None:
         metadata["scheduler_model"] = scheduler_model
     if output_path is not None:
-        _atomic_json(Path(output_path), trace)
+        _atomic_json(Path(output_path), trace, allow_native=True)
 
     if verbose and output_path is not None:
-        print(f"JSON written to: {output_path}")
+        print(f"Trace written to: {output_path}")
     return trace
 
 
@@ -4229,6 +4244,12 @@ Examples:
         ),
     )
     parser.add_argument("-v", "--verbose", action="store_true", help="Verbose output")
+    parser.add_argument(
+        "--graph-color-by",
+        choices=("graph", "instance"),
+        default="graph",
+        help="Group L1/L2 colours by Graph definition (graph, default) or by invocation (instance).",
+    )
     parser.add_argument(
         "--dispatch",
         help="Local capture directory to merge for directory input, for example d0. A directory holding both a "
@@ -4443,6 +4464,14 @@ def _dispatch_key(nonce, chip_rank, run_id, endpoint_dispatch_id):
     if run_id <= 0 or endpoint_dispatch_id <= 0 or not 0 <= chip_rank < _ABSENT_CHIP_RANK:
         return None
     return (nonce, chip_rank, run_id, endpoint_dispatch_id)
+
+
+def _capture_graph_rank(raw, records_path):
+    dispatch = raw.get("metadata", {}).get("collection", {}).get("dispatch", {})
+    if dispatch.get("chip_rank") is not None:
+        return dispatch["chip_rank"]
+    rank_dir = _RANK_DIR_PATTERN.fullmatch(records_path.parent.parent.name)
+    return int(rank_dir.group(1)) if rank_dir else 0
 
 
 def _artifact_dispatch_key(records_path):
@@ -5246,12 +5275,21 @@ def _dump_trace_json(output, data):
     output.write("}\n")
 
 
-def _atomic_json(path, data):
+def _atomic_json(path, data, *, allow_native=False):
     """Write the merged trace completely before replacing its previous file."""
+    if path.suffix == ".pftrace" and not allow_native:
+        raise ValueError("this capture requires .json or .json.gz output to preserve its metadata")
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
     try:
-        if path.suffix == ".gz":
+        if path.suffix == ".pftrace":
+            from .l2_pftrace import encode_l2_trace  # noqa: PLC0415
+
+            with temporary.open("xb") as raw:
+                raw.write(encode_l2_trace(data["traceEvents"], metadata=data.get("metadata")))
+                raw.flush()
+                os.fsync(raw.fileno())
+        elif path.suffix == ".gz":
             with temporary.open("xb") as raw:
                 with gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0) as compressed:
                     with io.TextIOWrapper(compressed, encoding="utf-8") as output:
@@ -5879,6 +5917,11 @@ def _generate_l3_trace(args, root):  # noqa: PLR0912
     global_origin_ns = min([window_lo] + [span.ts for span in dispatcher_spans])
     all_events = _dispatcher_block_events(dispatcher_spans, global_origin_ns)
     rank_metadata = []
+    from .hbg.graph_colors import instance_palette  # noqa: PLC0415
+
+    rank_graphs = {rank: raw.get("graph_instances", ()) for rank, raw in raw_inputs.items()}
+    graph_definitions = {row["definition"] for rows in rank_graphs.values() for row in rows}
+    palette = instance_palette(rank_graphs) if args.graph_color_by == "instance" else None
     # Every Rank of one L3 run is the same runtime, so the merged trace names it for
     # downstream tools. A set rather than a scalar so a mixed input is refused below
     # instead of silently taking whichever Rank came last.
@@ -5917,6 +5960,11 @@ def _generate_l3_trace(args, root):  # noqa: PLR0912
             host_device_uploads=data.get("host_device_uploads"),
             aicpu_lifecycle_records=data.get("aicpu_lifecycle_records"),
             calendar_task_events=data.get("calendar_task_events"),
+            graph_instances=data.get("graph_instances"),
+            graph_definitions=graph_definitions,
+            graph_rank=rank,
+            graph_palette=palette,
+            graph_color_by=args.graph_color_by,
             deps_edges=artifacts["deps_edges"],
             sources_by_consumer=artifacts["sources_by_consumer"],
             deps_kernel_map=artifacts["deps_kernel_map"],
@@ -6004,7 +6052,7 @@ def _generate_l3_trace(args, root):  # noqa: PLR0912
             # fewer than two Ranks were placed, never that the comparison is exact.
             "cross_rank_uncertainty_ns": containment.cross_uncertainty_ns(placements.values()),
         }
-        _atomic_json(output_path, {"traceEvents": all_events, "metadata": metadata})
+        _atomic_json(output_path, {"traceEvents": all_events, "metadata": metadata}, allow_native=True)
     except BaseException:
         if original_sidecars is not None:
             _publish_identity_updates(companion_dirs, original_sidecars, original_sidecars)
@@ -6019,6 +6067,8 @@ def _require_separate_output(input_path, output_path):
 
 def _convert_recorded_window(data, input_path, output_path):
     """Publish separate traces while leaving the original observations untouched."""
+    if output_path.suffix == ".pftrace":
+        raise ValueError("recorded windows require .json or .json.gz output to preserve clock and companion metadata")
     timeline = dict(data["timeline_metadata"])
     if data.get("scheduler_model") is not None:
         timeline["scheduler_model"] = data["scheduler_model"]
@@ -6154,6 +6204,9 @@ def main():
             host_context=_optional_host_context(input_path, data["runtime"]),
             aicpu_lifecycle_records=data.get("aicpu_lifecycle_records"),
             calendar_task_events=data.get("calendar_task_events"),
+            graph_instances=data.get("graph_instances"),
+            graph_rank=_capture_graph_rank(raw, input_path),
+            graph_color_by=args.graph_color_by,
             deps_edges=deps_edges,
             sources_by_consumer=sources_by_consumer,
             deps_kernel_map=deps_kernel_map,

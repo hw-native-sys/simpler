@@ -92,7 +92,8 @@ size_t Runtime::get_prebuilt_runtime_offset() const { return dev.prebuilt_runtim
 // The callable this runtime is stamped with. The orchestration .so and its entry
 // symbols stay in the platform's `CallableArtifacts`, because host_build_graph
 // resolves and runs them on the host.
-void Runtime::set_active_callable_id(int32_t callable_id) {
+void Runtime::set_active_callable_id(int32_t callable_id, uint64_t content_hash) {
+    host_.callable_content_hash_ = content_hash;
     if (host_.active_callable_id_ != callable_id) host_.callable_input_cache_proofs_ = nullptr;
     host_.active_callable_id_ = callable_id;
 }
