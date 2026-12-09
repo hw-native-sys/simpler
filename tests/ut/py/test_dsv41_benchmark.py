@@ -61,17 +61,49 @@ class DSparkBenchmarkTests(unittest.TestCase):
         self.assertEqual(large["case_id"], default["case_id"].replace("-b8-", "-b64-"))
 
     def test_native_validation_failure_preserves_diagnostic_samples(self):
-        result = SimpleNamespace(passed=True, error=None, bench=object())
-        golden = SimpleNamespace(run=lambda **kwargs: result)
+        run_arguments = {}
+
+        class RowCount:
+            def clamp(self, **kwargs):
+                return self
+
+            def __add__(self, other):
+                return self
+
+            def __sub__(self, other):
+                return self
+
+            def __floordiv__(self, other):
+                return self
+
+            def tolist(self):
+                return [8] * 8
+
+        def run_frozen(**kwargs):
+            run_arguments.update(kwargs)
+            tensors = {"attention_num_tokens": RowCount()}
+            return SimpleNamespace(passed=True, error=None, bench=object(), tensors=tensors)
+
+        golden = SimpleNamespace(run=run_frozen)
         daily = SimpleNamespace(
             benchmark_payload=lambda stats: {"device_wall_samples": [{"0": [9000.0]}]},
             write_json=lambda path, payload: path.write_text(json.dumps(payload)),
             cached_native_only=lambda: nullcontext(),
         )
 
-        def native_entry(*args, **kwargs):
-            golden.run(fn=None)
+        def validate_compact(*args):
             raise AssertionError("Compact slot token payload differs from proposal output")
+
+        def native_entry(lib, daily, case, devices, name):
+            self.assertEqual(name, "dspark_replay_entry")
+            return {
+                "ENGRAM_STORAGE": "device",
+                "engram_projection_codegen": nullcontext,
+                "l3_decode_fwd_dspark": object(),
+                "TARGET_ROWS": 32,
+                "ROWS": 4,
+                "_validate_compact_metadata": validate_compact,
+            }
 
         with tempfile.TemporaryDirectory() as directory:
             output = Path(directory)
@@ -83,6 +115,7 @@ class DSparkBenchmarkTests(unittest.TestCase):
                 "cloudpickle": SimpleNamespace(load=lambda stream: ([], {})),
                 "pypto": SimpleNamespace(),
                 "pypto.ir": SimpleNamespace(DistributedConfig=lambda **kwargs: kwargs),
+                "torch": SimpleNamespace(),
             }
             previous = Path.cwd()
             try:
@@ -102,6 +135,21 @@ class DSparkBenchmarkTests(unittest.TestCase):
             self.assertFalse(payload["passed"])
             self.assertIn("Compact slot token", payload["error"])
             self.assertEqual(payload["benchmark"]["device_wall_samples"], [{"0": [9000.0]}])
+            self.assertEqual(run_arguments["golden_data"], str(output / "frozen/data"))
+            self.assertEqual(run_arguments["window_memory_source"], "device")
+
+    def test_optional_rank_metrics_require_complete_paired_samples(self):
+        case = {"device_count": 2}
+        sampling = {"rounds": 2}
+        rows = [{"0": [1.0, 3.0], "1": [3.0, 5.0]}, {"0": [3.0, 5.0], "1": [1.0, 3.0]}]
+        self.assertEqual(bench.rank_medians(rows, case, sampling, paired_to=rows), {"0": 6.0, "1": 6.0})
+        for invalid in (
+            rows[:1],
+            [rows[0], {"0": [3.0, 5.0]}],
+            [rows[0], {"0": [3.0, 5.0], "1": [None, 3.0]}],
+            [rows[0], {"0": [3.0, 5.0], "1": [3.0]}],
+        ):
+            self.assertIsNone(bench.rank_medians(invalid, case, sampling, paired_to=rows))
 
 
 if __name__ == "__main__":

@@ -139,7 +139,7 @@ EP8 从 3.387–3.494 ms 降到 1.449–1.510 ms。EP2 同一批 `combine_reduce
 
 候选评分使用同一次冷 PGO 的 816 行样本。固定 `submission` 布局时，修前和修后的评分为 193,775 和 192,658 周期，两套评分都选中 `submission`。固定修后的评分器时，保留预留改变了 `backfill` 的排核指纹，两种 `backfill` 的评分均为 199,543 周期。#3239 所列 C1A 对照仍是后续验收项。
 
-复跑入口见 [DSpark 八卡用例说明](../../../.claude/skills/dsv41-scheduler-benchmark/references/dspark-8k.md)。
+复跑入口见[历史 DSpark B12/8K 八卡用例说明](https://github.com/hw-native-sys/simpler/blob/d805d5a6721b32ab4cec6be075fd8fa567415fd1/.claude/skills/dsv41-scheduler-benchmark/references/dspark-8k.md)。
 本次本机证据归档在仓库根 `outputs/` 下。双卡 L2 对照目录为 `dsv41_dspark_l2_20261124_220218`，
 八卡记录目录为 `dsv41_dspark_ep8_20261124_224542`。`optimized-l0-confirm/verification.json`
 保存 100 轮数据，`l2-chains.json` 保存逐 rank 的 L2 回溯摘要。

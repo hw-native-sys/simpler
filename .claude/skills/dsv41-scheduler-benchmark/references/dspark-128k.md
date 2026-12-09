@@ -69,7 +69,8 @@ OUT="/path/to/new/dspark-ep8-b${BATCH}-s4-128k"
 ```
 
 Preparation compiles graph and native binaries, checks cache reuse, and
-freezes input tensors. Run `prime` on CPU if a prepared artifact needs its
+freezes input tensors and the synthetic draft-head reference. Prepare a new
+bundle if the reference file is missing. Run `prime` on CPU if a prepared artifact needs its
 native cache refreshed. Create inputs, packed weights and shared-memory
 buffers before allocating devices when the selected version supports CPU
 staging. Long-context mmap loading can still incur a large
@@ -78,7 +79,8 @@ prepared-input API or an owned shared-memory keeper when needed. Keep the
 keeper alive until the device job is terminal. Check host memory and
 `/dev/shm` capacity before staging B64. Audit all eight ranks for 256 target
 rows and the 131072 initial prefix. The prepared bundle records the chosen
-batch, which the replay uses for its CLI arguments.
+batch. Replay imports the native callable and loads this bundle directly,
+without constructing a second fixture through the model CLI.
 
 After checking all of the user's running and pending reservations against
 the authorized card budget, submit one case invocation.
@@ -157,8 +159,9 @@ and absolute path alongside the table.
 ## Focused Calendar key experiments
 
 The source-specific [Calendar hash adapter](../scripts/dspark_calendar_hash.py)
-can compare exact and bucket modes on an EP2 B8/S4/128K fixture. EP2 uses an
-Engram group of 2. It rotates 1, 3, 7 and 8 active requests. Its checked
+can compare exact and bucket modes on an EP2 B8/S4/128K fixture. EP2 uses
+device Engram with a group size of 2 and the fixture's prepared lookup state.
+It rotates 1, 3, 7 and 8 active requests. Its checked
 orchestration transformation must match the prepared source before use.
 Keep its mode comparisons, start-gate validation and output hashes with
 that experiment's report.

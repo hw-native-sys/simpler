@@ -204,12 +204,13 @@ def prepare(args, daily, case):
     os.chdir(output)
     golden.run = capture
     try:
-        run_entry(args.lib, daily, case, list(range(args.ep)), "__main__", ("--compile-only",))
+        entry = run_entry(args.lib, daily, case, list(range(args.ep)), "__main__", ("--compile-only",))
     finally:
         golden.run = original
     if prepared is None:
         raise ValueError("entry did not provide a DSpark fixture")
     if args.stage == "prepare":
+        torch.save(entry["_draft_hc_head_reference"](), output / "draft-head-reference.pt")
         daily.write_json(output / "prepared.json", prepared)
 
 
@@ -295,6 +296,8 @@ def restore_inouts_between_trace_passes(entry, specs, data):
 def replay(args, daily, meta):
     import cloudpickle
     import golden
+    import torch
+    from pypto.ir import DistributedConfig
 
     case = meta["case"]
     selected = [int(value) for value in os.environ["TASK_DEVICE"].split(",")]
@@ -309,9 +312,9 @@ def replay(args, daily, meta):
         SIMPLER_DEVICE_STRACE_ENABLE="1",
     )
     os.chdir(args.output)
+    entry = run_entry(args.lib, daily, case, selected, "dspark_replay_entry")
     with (args.output / "inputs.pkl").open("rb") as f:
         specs, cfg = cloudpickle.load(f)
-    from pypto.ir import DistributedConfig
 
     cfg = dict(
         cfg,
@@ -320,22 +323,27 @@ def replay(args, daily, meta):
     )
     data = args.output / "frozen/data"
     restore = restore_inouts_between_trace_passes if trace_level else restore_inouts_between_dispatches
-    result = None
     record = {"passed": False, "devices": selected, "verification": "native entry validation pending"}
-    original = golden.run
-
-    def capture(**kwargs):
-        nonlocal result
-        with daily.cached_native_only(), restore(args.lib / ENTRY, specs, data) as resets:
-            result = original(
-                **{
-                    **kwargs,
-                    "specs": specs,
-                    "config": cfg,
-                    "golden_data": str(data),
-                    "runtime_dir": meta["runtime_dir"],
-                    "return_tensors": True,
-                }
+    try:
+        if entry["ENGRAM_STORAGE"] != "device":
+            raise ValueError("DSpark replay requires the prepared device Engram fixture")
+        with (
+            entry["engram_projection_codegen"](),
+            daily.cached_native_only(),
+            restore(args.lib / ENTRY, specs, data) as resets,
+        ):
+            result = golden.run(
+                a5_default_runtime="host_build_graph",
+                fn=entry["l3_decode_fwd_dspark"],
+                specs=specs,
+                config=cfg,
+                golden_fn=None,
+                golden_data=str(data),
+                runtime_dir=meta["runtime_dir"],
+                window_memory_source="device",
+                persistent=True,
+                reset_persistent_windows=False,
+                return_tensors=True,
             )
         record["inout_resets"] = resets.count
         record["error"] = str(result.error)
@@ -347,11 +355,14 @@ def replay(args, daily, meta):
         expected = 2 if trace_level else sampling["rounds"] + sampling["warmup"]
         if resets.count != expected:
             raise ValueError(f"Expected {expected} frozen-state restores, got {resets.count}")
-        return result
-
-    try:
-        with patch.object(golden, "run", capture):
-            run_entry(args.lib, daily, case, selected, "__main__", ("--runtime-dir", meta["runtime_dir"]))
+        submitted_rows = result.tensors["attention_num_tokens"].clamp(min=0, max=entry["TARGET_ROWS"])
+        active_requests = ((submitted_rows + entry["ROWS"] - 1) // entry["ROWS"]).tolist()
+        entry["_validate_compact_metadata"](result.tensors, active_requests)
+        expected_draft = torch.load(args.output / "draft-head-reference.pt", weights_only=True)
+        for rank, count in enumerate(active_requests):
+            draft_hidden = result.tensors["draft_head_hidden"][rank, :count]
+            torch.testing.assert_close(draft_hidden, expected_draft.expand_as(draft_hidden), rtol=0, atol=2**-8)
+        entry["_validate_published_metadata"](result.tensors, active_requests)
         record.update(passed=True, verification="native DSpark output checks passed")
     except Exception as error:
         record.update(error=str(error), verification="native DSpark validation failed")
@@ -478,13 +489,24 @@ def export_trace(args):
     print(json.dumps(report, indent=2))
 
 
-def rank_medians(rows):
-    if not rows or not all(
-        dispatches and all(math.isfinite(value) and value > 0 for value in dispatches)
-        for row in rows
-        for dispatches in row.values()
-    ):
+def rank_medians(rows, case, sampling, *, paired_to=None):
+    if len(rows) != sampling["rounds"] or not rows or len(rows[0]) != case["device_count"]:
         return None
+    ranks = set(rows[0])
+    if paired_to is not None and len(paired_to) != len(rows):
+        return None
+    for index, row in enumerate(rows):
+        if set(row) != ranks:
+            return None
+        if paired_to is not None:
+            reference = paired_to[index]
+            if set(reference) != ranks or any(len(row[rank]) != len(reference[rank]) for rank in ranks):
+                return None
+        if any(
+            not dispatches or any(value is None or not math.isfinite(value) or value <= 0 for value in dispatches)
+            for dispatches in row.values()
+        ):
+            return None
     return {rank: statistics.median(sum(row[rank]) for row in rows) for rank in rows[0]}
 
 
@@ -497,18 +519,17 @@ def summarize(args, daily, meta):
         raise ValueError(f"DSpark validation failed: {payload.get('error')}")
     metric, effective = daily.median_timing(payload, case, sampling, "a5")
     bench = payload["benchmark"]
-    effective_ranks = rank_medians(bench["samples"])
-    aicore_ranks = rank_medians(bench.get("aicore_wall_samples", []))
+    effective_ranks = rank_medians(bench["samples"], case, sampling)
+    aicore = bench.get("aicore_wall_samples", [])
+    aicore_ranks = rank_medians(aicore, case, sampling, paired_to=bench["samples"])
     aicore_rank = min(aicore_ranks, key=lambda rank: aicore_ranks[rank]) if aicore_ranks else None
     wall = payload.get("device_wall_samples", [])
-    wall_ranks = rank_medians(wall)
+    wall_ranks = rank_medians(wall, case, sampling, paired_to=bench["samples"])
     wall_fastest = wall_critical = None
     if wall_ranks is not None:
         wall_payload = {**payload, "benchmark": {**bench, "samples": wall}}
         wall_fastest = daily.effective_us(wall_payload, case, sampling)
         wall_critical = statistics.median(max(map(sum, row.values())) for row in wall)
-    if effective_ranks is None and wall_ranks is None:
-        raise ValueError("both effective and device-wall timing are unavailable")
 
     report = {
         **meta,

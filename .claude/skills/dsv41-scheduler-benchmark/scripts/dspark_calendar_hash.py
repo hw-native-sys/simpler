@@ -21,7 +21,7 @@ import subprocess
 import sys
 import time
 from collections import Counter, defaultdict
-from contextlib import ExitStack, contextmanager
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -233,7 +233,6 @@ def run(args, daily, meta):
     from golden import runner
     from pypto.ir import DistributedConfig
     from pypto.runtime import bench
-    from utils import ENGRAM_SHARD_ROWS, EngramPayloadSource
 
     devices = [int(value) for value in os.environ["TASK_DEVICE"].split(",")]
     if len(devices) != 2 or len(set(devices)) != 2:
@@ -252,6 +251,8 @@ def run(args, daily, meta):
     )
     os.chdir(args.output)
     entry = dspark.run_entry(args.lib, daily, meta["case"], devices, "dspark_calendar_entry")
+    if entry["ENGRAM_STORAGE"] != "device":
+        raise ValueError("Calendar hash replay requires the prepared device Engram fixture")
     with (args.output / "inputs.pkl").open("rb") as stream:
         specs, config = cloudpickle.load(stream)
     config = dict(config, distributed_config=DistributedConfig(device_ids=devices, num_sub_workers=0))
@@ -308,24 +309,22 @@ def run(args, daily, meta):
     with (
         gate_runtime_scope(gate_runtime) as runtime_identity,
         daily.cached_native_only(),
-        ExitStack() as sources,
+        entry["engram_projection_codegen"](),
         patch.object(runner, "_ordered_args", restore),
         patch.object(runner, "_run_l3_resident", snapshot),
         patch.object(bench, "_parse_stats_from_strace", capture),
         patch.object(bench, "_STRACE_LOG_LEVEL", "info"),
     ):
-        windows = [
-            sources.enter_context(EngramPayloadSource([(None, 0, 2 * ENGRAM_SHARD_ROWS * 256)])) for _ in devices
-        ]
         started_at_ns = time.time_ns()
         result = golden.run(
+            a5_default_runtime="host_build_graph",
             fn=entry["l3_decode_fwd_dspark"],
             specs=specs,
             config=config,
             golden_fn=None,
             golden_data=str(data),
             runtime_dir=meta["runtime_dir"],
-            window_sources={"engram_payload": windows},
+            window_memory_source="device",
             persistent=True,
             reset_persistent_windows=False,
         )
