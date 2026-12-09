@@ -97,7 +97,6 @@ jobs:
     uses: ./.github/workflows/_ut-npu-a5.yml
     with:
       runs_on: '["self-hosted","a5"]'
-      include_cann_examples: true
       run_hardware: ${{ needs.detect-changes.outputs.ut_hardware_a5 == 'true' }}
       run_sdk: ${{ needs.detect-changes.outputs.ut_sdk_a5 == 'true' }}
 

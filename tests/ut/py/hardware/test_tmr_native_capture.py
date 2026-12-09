@@ -51,7 +51,13 @@ def _fatal_callable(arch):
         },
         "incores": [],
     }
-    key = l3_compile_cache_key(__name__, "TmrNativeCaptureFatal", function, arch, "tensormap_and_ringbuffer")
+    key = l3_compile_cache_key(
+        "tests.ut.py.hardware.test_tmr_native_capture",
+        "TmrNativeCaptureFatal",
+        function,
+        arch,
+        "tensormap_and_ringbuffer",
+    )
     return compile_chip_callable_spec(spec, arch, "tensormap_and_ringbuffer", key)
 
 
