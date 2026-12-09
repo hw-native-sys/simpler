@@ -112,6 +112,7 @@ inline constexpr uint32_t CALENDAR_RANGE_PLAIN_CALLS = 1U << 0;
 enum : uint16_t {
     CALENDAR_EXEC_ROLE_MASK = 3,
     CALENDAR_EXEC_SYNC_START = 1 << 2,
+    CALENDAR_EXEC_BARRIER_ONLY_COMPLETION = 1 << 3,  // Host proved this producer publishes no DONE credit.
     CALENDAR_EXEC_CONTROL = 1 << 4,
     CALENDAR_EXEC_SINK = 1 << 5,
     CALENDAR_EXEC_PREDICATE = 1 << 6,
