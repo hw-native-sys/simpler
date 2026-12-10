@@ -79,6 +79,8 @@ Leave native in-core/orchestration and necessary registration/binding sources in
 
 Review source and target side by side before handoff: each computational helper and original deployment step must have a recognizable counterpart. Identify the imported common collective implementation and list necessary ABI, PTO, placement or entry-boundary differences with their concrete causes. Numerical success alone does not accept an unnecessary structural rewrite.
 
+Audit public consumers beyond exported names: Tensor/scalar ABI, field offsets, placement, test resource markers and actual invocation-count checks must agree with the new source schedule. Derive changed counts from its explicit phases; do not retain obsolete constants or add dummy dispatches to match them. Preserve original exact encoding and required full-replica checks in necessary test support instead of reducing acceptance to final output tolerance. Distinguish exact discrete encodings, bitwise consistency between replicas and the original floating-reference tolerance; do not strengthen or weaken those contracts. Preparing these checks is source work; executing numerical tests remains the validation workflow's responsibility. Existing run results remain historical evidence, not acceptance of the new source.
+
 ## Per-operator source-change report
 
 Write a Chinese Markdown report to the caller's `output/mitigation-report/<operator>.md`; in this workspace that is `workspace/output/mitigation-report/<operator>.md`. Use the exact `mitigation-report` directory name. Keep a separate report for each operator and update that file for the current migration. This is a source-migration deliverable, distinct from the validation skill's four simulation reports and timestamp packages.
