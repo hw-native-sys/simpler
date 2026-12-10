@@ -80,6 +80,17 @@ uint64_t short_deadline() { return get_sys_cnt_aicpu() + PLATFORM_PROF_SYS_CNT_F
 
 }  // namespace
 
+TEST(AicoreRetirement, SimCoreIdsKeepBothVectorsWithTheirCube) {
+    for (uint32_t clusters : {2U, 18U, 32U, 36U}) {
+        for (uint32_t c = 0; c < clusters; ++c) {
+            EXPECT_EQ(platform_cluster_from_core_id(c, clusters), c);
+            EXPECT_EQ(platform_cluster_from_core_id(clusters + 2 * c, clusters), c);
+            EXPECT_EQ(platform_cluster_from_core_id(clusters + 2 * c + 1, clusters), c);
+        }
+        EXPECT_EQ(platform_cluster_from_core_id(3 * clusters, clusters), UINT32_MAX);
+    }
+}
+
 TEST(AicoreRetirement, ReturnGatesReleaseOnlyAcknowledgedCoresAfterClose) {
     std::array<CoreRegs, 2> cores;
     std::array<AicoreTeardownControl, 2> gates{};

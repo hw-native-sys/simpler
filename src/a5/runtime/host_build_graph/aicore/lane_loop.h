@@ -52,6 +52,7 @@ typedef void (*PercounterKernelFunc)(__gm__ int64_t *);
 inline constexpr uint64_t PERCOUNTER_EXIT_POLL_CYCLES = 16 * (PLATFORM_PROF_SYS_CNT_FREQ / 1000000);  // 16 us
 
 struct LaneConfig {
+    uint32_t dispatch_replica{0};
     mutable bool defer_enabled{true};
     __gm__ ChipSwimlaneActiveHead *profile_head{nullptr};
     ChipSwimlaneAicoreLocalState *profile{nullptr};
@@ -535,6 +536,7 @@ inline __aicore__ AicoreWorkWindow run_percounter_lane(
     if constexpr (Empty) return {};
 
     LaneConfig cfg{};
+    cfg.dispatch_replica = control->dispatch_replica_by_worker[block_idx];
     percounter_bind_lane_barriers(cfg, control, binding);
     cfg.lifecycle_notify = lifecycle_notify;
     PercounterScalarTrace scalar{};

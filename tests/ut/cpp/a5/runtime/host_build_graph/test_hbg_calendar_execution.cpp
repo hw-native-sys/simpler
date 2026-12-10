@@ -524,22 +524,24 @@ TEST_F(CalendarDeferTest, PlainRowWaitsForTheCounterSelectedByItsInlineHint) {
     struct Program {
         CalendarRangeHeader header;
         CalendarExecutionRow row;
-        CalendarDispatch dispatch;
+        CalendarDispatchLine replicas[CALENDAR_DISPATCH_REPLICAS];
         CalendarWait external;
     } program{};
     DispatchPayload args{};
     const PercounterKernelFunc increment = [](int64_t *args) {
         ++args[0];
     };
-    program.dispatch.kernel_entry = reinterpret_cast<uint64_t>(increment);
-    program.dispatch.args_address = reinterpret_cast<uint64_t>(&args);
-    program.dispatch.waits_offset = offsetof(Program, external);
-    program.dispatch.inline_wait = {reinterpret_cast<uint64_t>(&done) | CALENDAR_WAIT_NOTIFY, 1};
+    producer.dispatch_replica = CALENDAR_DISPATCH_REPLICAS - 1;
+    auto &dispatch = program.replicas[producer.dispatch_replica].records[0];
+    dispatch.kernel_entry = reinterpret_cast<uint64_t>(increment);
+    dispatch.args_address = reinterpret_cast<uint64_t>(&args);
+    dispatch.waits_offset = offsetof(Program, external);
+    dispatch.inline_wait = {reinterpret_cast<uint64_t>(&done) | CALENDAR_WAIT_NOTIFY, 1};
     alignas(8) uint32_t external_done = 0;
     program.external = {reinterpret_cast<uint64_t>(&external_done) | CALENDAR_WAIT_NOTIFY, 1};
     program.row.block_count = program.row.wait_count = 1;
-    program.row.dispatch_and_barriers = offsetof(Program, dispatch);
-    const CalendarLane lane{offsetof(Program, row), 1, 1, 0, 0, 0, 0};
+    program.row.dispatch_and_barriers = offsetof(Program, replicas);
+    const CalendarLane lane{offsetof(Program, row), 1, 1, 0, 0, 0, 0, sizeof(CalendarDispatchLine)};
     PercounterSsbufRegion cluster{};
     producer.bind_ssbuf(&cluster);
     lifecycle = AICORE_LIFECYCLE_EXIT_BIT;

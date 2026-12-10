@@ -913,6 +913,12 @@ inline __aicore__ bool percounter_calendar_execute_lane(
     static_assert(!PlainCalls || (!CheckDefer && !RecordDiagnostics));
     constexpr bool plain_l0 = PlainCalls && !task_profile_compiled;
     const uint32_t row_count = lane.row_count;
+    const uint64_t displacement = uint64_t{cfg.dispatch_replica} * lane.dispatch_replica_stride;
+    if (cfg.dispatch_replica >= CALENDAR_DISPATCH_REPLICAS || displacement >= bytes) {
+        percounter_fail(cfg, SchedulerGraphResult::INVALID_ARGUMENTS);
+        return false;
+    }
+    const auto *dispatch_base = image + displacement;
     const auto *rows = percounter_calendar_table<CalendarExecutionRow>(image, bytes, lane.rows_offset, row_count);
     const __gm__ CalendarRowDiagnostics *diagnostics = nullptr;
     if constexpr (RecordDiagnostics) {
@@ -963,8 +969,9 @@ inline __aicore__ bool percounter_calendar_execute_lane(
 
         const uint64_t bind_begin = percounter_l2_begin(cfg);
         const uint32_t next_tagged_dispatch = next->dispatch_and_barriers;
-        next_binding =
-            reinterpret_cast<const __gm__ CalendarDispatch *>(image + calendar_dispatch_offset(next_tagged_dispatch));
+        next_binding = reinterpret_cast<const __gm__ CalendarDispatch *>(
+            dispatch_base + calendar_dispatch_offset(next_tagged_dispatch)
+        );
         if constexpr (!plain_l0)
             next_aux = reinterpret_cast<const __gm__ CalendarExecutionExtra *>(image + next_binding->extra_offset);
         next_metadata = {next_tagged_dispatch, load_mix_delta(next, next_flags),
@@ -1051,7 +1058,7 @@ inline __aicore__ bool percounter_calendar_execute_lane(
             call_prepared ? next_metadata.dispatch_and_barriers : row->dispatch_and_barriers;
         const auto *dispatch = call_prepared ? next_binding :
                                                reinterpret_cast<const __gm__ CalendarDispatch *>(
-                                                   image + calendar_dispatch_offset(dispatch_and_barriers)
+                                                   dispatch_base + calendar_dispatch_offset(dispatch_and_barriers)
                                                );
         const __gm__ CalendarExecutionExtra *extra = nullptr;
         if constexpr (!plain_l0)
@@ -1140,7 +1147,7 @@ inline __aicore__ bool percounter_calendar_execute_lane(
             (flags & CALENDAR_EXEC_PREFETCH_SUCCESSOR) != 0) {
             const auto *next = prefetch_next;
             const auto *next_dispatch = reinterpret_cast<const __gm__ volatile CalendarDispatch *>(
-                image + calendar_dispatch_offset(next->dispatch_and_barriers)
+                dispatch_base + calendar_dispatch_offset(next->dispatch_and_barriers)
             );
 #if defined(__DAV_VEC__)
             auto *line = reinterpret_cast<__gm__ uint64_t *>(const_cast<__gm__ CalendarDispatch *>(next_dispatch));
@@ -1173,7 +1180,7 @@ inline __aicore__ bool percounter_calendar_execute_lane(
             const uint32_t next_dispatch_tag = next->dispatch_and_barriers;
             if (PlainCalls || ((cube || (next_flags & sync_row) != 0) && (next_flags & non_call) == 0)) {
                 const uint32_t offset = calendar_dispatch_offset(next_dispatch_tag);
-                auto *line = reinterpret_cast<__gm__ uint64_t *>(const_cast<__gm__ uint8_t *>(image) + offset);
+                auto *line = reinterpret_cast<__gm__ uint64_t *>(const_cast<__gm__ uint8_t *>(dispatch_base) + offset);
                 dc_preload(line, 0);
                 if constexpr (PlainCalls) {
                     const auto *next_dispatch = reinterpret_cast<const __gm__ volatile CalendarDispatch *>(line);

@@ -23,6 +23,7 @@
 #include "device/graph_image_source.h"
 #include "host_build_graph/graph_execution.h"
 #include "runtime.h"
+#include "scheduler/argument_replicas.h"
 #include "scheduler/calendar_wire.h"
 #include "scheduler/wire_types.h"
 #include "scheduler/scheduler_graph.h"
@@ -40,7 +41,8 @@ inline bool calendar_span(uint64_t offset, uint64_t count, uint64_t bytes) {
 }
 
 inline bool validate_calendar_assembly(PercounterControl *control, const CalendarRangeHeader &header) {
-    if (header.source_bytes < sizeof(header) || header.execution_bytes < header.source_bytes ||
+    if (header.worker_count > PLATFORM_MAX_CORES || header.source_bytes < sizeof(header) ||
+        header.execution_bytes < header.source_bytes ||
         !calendar_span<uint8_t>(control->calendar_offset, header.execution_bytes, control->image_bytes) ||
         !calendar_span<CalendarLane>(header.lanes_offset, header.worker_count, header.source_bytes))
         return false;
@@ -123,7 +125,9 @@ inline bool calendar_prepare_failed(const PercounterGraphPrepare &progress) {
     return __atomic_load_n(&progress.error_invocation, __ATOMIC_ACQUIRE) != 0;
 }
 
-inline bool assemble_calendar_lane(uint8_t *base, const CalendarRangeHeader &header, uint32_t worker) {
+inline bool
+assemble_calendar_lane(uint8_t *base, const CalendarRangeHeader &header, uint32_t worker, uint32_t replica) {
+    if (replica >= CALENDAR_DISPATCH_REPLICAS) return false;
     const auto *indices = reinterpret_cast<const uint32_t *>(base + header.worker_index_offset);
     const auto *sources = reinterpret_cast<const CalendarRange *>(base + header.range_offset);
     const auto *sample_offsets = header.sample_index_offset == 0 ?
@@ -164,18 +168,24 @@ inline bool assemble_calendar_lane(uint8_t *base, const CalendarRangeHeader &hea
 
     for (uint32_t index = indices[worker]; index < indices[worker + 1]; ++index) {
         const auto &range = sources[index];
+        const uint64_t binding = range.binding_offset + uint64_t{replica} * range.dispatch_replica_stride;
         if ((index != indices[worker] && range.boundary_before <= boundary) ||
             !append_boundaries(range.boundary_before, range.sequence_base) || range.row_count == 0 ||
             range.row_count > lane.row_count - cursor || range.exit_wait_count > UINT16_MAX ||
             !calendar_span<CalendarWait>(range.exit_wait_offset, range.exit_wait_count, header.source_bytes) ||
             !calendar_span<CalendarExecutionRow>(range.rows_offset, range.row_count, header.source_bytes) ||
-            !calendar_span<CalendarDispatch>(range.binding_offset, 1, header.source_bytes))
+            range.dispatch_replica_stride == 0 || range.dispatch_replica_stride % sizeof(CalendarDispatchLine) != 0 ||
+            !calendar_span<CalendarDispatchLine>(
+                binding, range.dispatch_replica_stride / sizeof(CalendarDispatchLine), header.source_bytes
+            ))
             return false;
         const auto *source = reinterpret_cast<const CalendarExecutionRow *>(base + range.rows_offset);
         const uint32_t sample = sample_offsets == nullptr ? 0 : sample_offsets[index];
         for (uint32_t i = 0; i < range.row_count; ++i) {
             const auto source_offset = static_cast<uint32_t>(range.rows_offset + i * sizeof(CalendarExecutionRow));
-            rows[cursor] = calendar_resolve_row(source[i], source_offset, range.binding_offset);
+            if (calendar_dispatch_offset(source[i].dispatch_and_barriers) >= range.dispatch_replica_stride)
+                return false;
+            rows[cursor] = calendar_resolve_row(source[i], source_offset, static_cast<uint32_t>(binding));
             if (i == 0 && previous_business != UINT32_MAX && calendar_row_prefetchable(rows[cursor].flags))
                 rows[previous_business].flags |= CALENDAR_EXEC_PREFETCH_SUCCESSOR;
             previous_business = cursor;
@@ -198,7 +208,7 @@ inline uint64_t assemble_calendar_lanes(
     uint64_t bytes = 0;
     for (uint32_t worker = thread; worker < header.worker_count; worker += threads) {
         if (failed.load(std::memory_order_acquire) || calendar_prepare_failed(progress)) break;
-        if (!assemble_calendar_lane(base, header, worker)) {
+        if (!assemble_calendar_lane(base, header, worker, control->dispatch_replica_by_worker[worker])) {
             calendar_prepare_fail(progress, UINT64_MAX, SchedulerGraphResult::INVALID_ARGUMENTS);
             break;
         }
@@ -271,6 +281,26 @@ inline SchedulerGraphResult bind_calendar_graph_task(
         cache_flush_range(payload.tensor_data(), payload.tensor_count * sizeof(*payload.tensor_data()));
     if (payload.tensor_count + payload.scalar_count != 0)
         cache_flush_range(args, (payload.tensor_count + payload.scalar_count) * sizeof(*args));
+    const size_t tensor_bytes = size_t{patch.replica_tensor_count} * sizeof(simpler::hbg::Tensor);
+    const size_t copy_bytes = calendar_argument_copy_bytes(patch.replica_tensor_count);
+    if (patch.argument_replica_base != 0) {
+        const auto origin = reinterpret_cast<uint64_t>(control);
+        if (patch.replica_tensor_count != static_cast<uint32_t>(payload.tensor_count) ||
+            patch.argument_replica_base < origin ||
+            !calendar_span<uint8_t>(
+                patch.argument_replica_base - origin, (CALENDAR_DISPATCH_REPLICAS - 1) * copy_bytes,
+                control->image_bytes
+            ))
+            return SchedulerGraphResult::INVALID_ARGUMENTS;
+        for (uint32_t n = 0; n < CALENDAR_DISPATCH_REPLICAS - 1; ++n) {
+            const uint64_t address = patch.argument_replica_base + n * copy_bytes;
+            auto *copy = reinterpret_cast<uint8_t *>(address);
+            calendar_copy_arguments(
+                copy, address, payload.tensor_data(), args, payload.tensor_count, payload.scalar_count
+            );
+            cache_flush_range(copy, copy_bytes);
+        }
+    }
     if (patch.predicate_extra_offset != 0) {
         if (!calendar_span<CalendarExecutionExtra>(patch.predicate_extra_offset, 1, header.source_bytes))
             return SchedulerGraphResult::INVALID_ARGUMENTS;
@@ -286,12 +316,22 @@ inline SchedulerGraphResult bind_calendar_graph_task(
         const auto kernel = child.task.kernel_id[role];
         if (kernel < 0 || static_cast<uint64_t>(kernel) >= control->callable_addresses_count || entries[kernel] == 0)
             return SchedulerGraphResult::INVALID_CALLABLE;
-        if (!calendar_span<CalendarDispatch>(offset, 1, header.source_bytes))
-            return SchedulerGraphResult::INVALID_ARGUMENTS;
-        auto *dispatch = reinterpret_cast<CalendarDispatch *>(base + offset);
-        dispatch->kernel_entry = entries[kernel];
-        dispatch->args_address = reinterpret_cast<uint64_t>(args);
-        cache_flush_range(dispatch, sizeof(*dispatch));
+        for (uint32_t replica = 0; replica < CALENDAR_DISPATCH_REPLICAS; ++replica) {
+            const uint64_t at = offset + uint64_t{replica} * patch.dispatch_replica_stride;
+            if (!calendar_span<CalendarDispatch>(at, 1, header.source_bytes))
+                return SchedulerGraphResult::INVALID_ARGUMENTS;
+            auto *dispatch = reinterpret_cast<CalendarDispatch *>(base + at);
+            cache_invalidate_range(dispatch, sizeof(*dispatch));
+            dispatch->kernel_entry = entries[kernel];
+            dispatch->args_address = reinterpret_cast<uint64_t>(args);
+            if (replica && patch.argument_replica_base != 0) {
+                dispatch->args_address = patch.argument_replica_base + (replica - 1) * copy_bytes + tensor_bytes;
+                auto prefetch = calendar_decode_argument_prefetch(dispatch->prefetch_word);
+                prefetch.tensor_distance = static_cast<uint32_t>(tensor_bytes);
+                dispatch->prefetch_word = calendar_argument_prefetch_word(prefetch);
+            }
+            cache_flush_range(dispatch, sizeof(*dispatch));
+        }
     }
     return SchedulerGraphResult::OK;
 }

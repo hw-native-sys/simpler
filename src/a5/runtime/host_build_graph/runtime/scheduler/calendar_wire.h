@@ -107,6 +107,7 @@ struct CalendarRange {
     uint32_t exit_wait_count;
     uint32_t boundary_before;
     uint32_t pmu_offset;  // Optional, per invocation, one cell per packed row.
+    uint32_t dispatch_replica_stride{0};
 };
 
 struct CalendarLane {
@@ -117,6 +118,7 @@ struct CalendarLane {
     uint32_t exit_wait_offset;
     uint32_t exit_wait_count;
     uint32_t flags;
+    uint32_t dispatch_replica_stride{0};  // Ordinary lanes select at entry. Graph rows are bound during assembly.
 };
 
 struct CalendarRowDiagnostics {
@@ -228,6 +230,12 @@ struct alignas(CALENDAR_PREFETCH_LINE_BYTES) CalendarDispatch {
 
 static_assert(offsetof(CalendarDispatch, inline_wait) == 48);
 
+inline constexpr uint32_t CALENDAR_DISPATCH_REPLICAS = 4;
+struct alignas(128) CalendarDispatchLine {
+    CalendarDispatch records[2];
+};
+static_assert(sizeof(CalendarDispatchLine) == 128);
+
 inline constexpr uint32_t CALENDAR_BARRIER_TAG_MASK = 3;
 inline constexpr uint32_t CALENDAR_BARRIER_EXIT_SHIFT = 2;
 // A MIX producer has an adjacent business row whose only pending input is this release.
@@ -278,12 +286,15 @@ inline constexpr uint32_t CALENDAR_FOLLOWER_FANIN_INTERVAL = 2 * CALENDAR_FOLLOW
 struct CalendarDispatchPatch {
     uint32_t dispatch_offsets[3];
     uint32_t predicate_extra_offset;
+    uint64_t argument_replica_base;
+    uint32_t replica_tensor_count;
+    uint32_t dispatch_replica_stride;
 };
 
 static_assert(sizeof(CalendarRangeHeader) == 72);
 static_assert(std::is_trivially_copyable_v<CalendarRangeHeader> && std::is_standard_layout_v<CalendarRangeHeader>);
-static_assert(sizeof(CalendarRange) == 32);
-static_assert(sizeof(CalendarLane) == 28);
+static_assert(sizeof(CalendarRange) == 36);
+static_assert(sizeof(CalendarLane) == 32);
 static_assert(std::is_trivially_copyable_v<CalendarLane> && std::is_standard_layout_v<CalendarLane>);
 static_assert(sizeof(CalendarRowDiagnostics) == 8);
 static_assert(sizeof(CalendarExecutionRow) == 16);

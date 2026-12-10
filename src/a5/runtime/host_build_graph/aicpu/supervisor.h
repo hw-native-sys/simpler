@@ -86,12 +86,24 @@ percounter_post_handshake_init(Runtime *runtime, AicoreLifecycle &lifecycle, uin
     PercounterControl *control = percounter_control(runtime);
     if (control == nullptr || runtime->dev.host_total_tasks < 0) return -1;
 
+    static_assert(CALENDAR_DISPATCH_REPLICAS == 2 * PLATFORM_NUM_DIES);
+    const uint32_t clusters = lifecycle.core_count() / PLATFORM_CORES_PER_BLOCKDIM;
+    uint8_t worker_clusters[PLATFORM_MAX_CORES]{};
+    uint32_t active[PLATFORM_NUM_DIES]{};
     int32_t aic_count = 0;
     int32_t aiv_count = 0;
     for (int32_t i = 0; i < lifecycle.core_count(); ++i) {
         // A silent core's slot is zero-initialized, so its type reads as AIC.
         // Counting it would make an incomplete cluster look like a whole one.
         if (!lifecycle.core_reported(i)) continue;
+        const uint32_t physical = lifecycle.physical_core_id(i);
+        const uint32_t cluster = platform_cluster_from_core_id(physical, clusters);
+        if (cluster >= PLATFORM_NUM_DIES * PLATFORM_AICORE_PER_DIE) {
+            LOG_ERROR("A5 HBG calendar: worker %d reported invalid physical core %u", i, physical);
+            return -1;
+        }
+        worker_clusters[i] = static_cast<uint8_t>(cluster);
+        active[cluster / PLATFORM_AICORE_PER_DIE] |= 1U << (cluster % PLATFORM_AICORE_PER_DIE);
         if (lifecycle.core_type(i) == CoreType::AIC) {
             ++aic_count;
         } else if (lifecycle.core_type(i) == CoreType::AIV) {
@@ -112,6 +124,23 @@ percounter_post_handshake_init(Runtime *runtime, AicoreLifecycle &lifecycle, uin
         LOG_ERROR("A5 HBG calendar: sync_start width exceeds the reported topology");
         return -1;
     }
+    // Bisect the actual cluster mask on each die. Fused-off clusters do not consume a reader position.
+    uint32_t upper[PLATFORM_NUM_DIES]{};
+    for (uint32_t die = 0; die < PLATFORM_NUM_DIES; ++die) {
+        upper[die] = active[die];
+        for (int n = (__builtin_popcount(active[die]) + 1) / 2; n > 0; --n)
+            upper[die] &= upper[die] - 1;
+    }
+    for (int32_t i = 0; i < lifecycle.core_count(); ++i) {
+        if (!lifecycle.core_reported(i)) continue;
+        const uint32_t cluster = worker_clusters[i];
+        const uint32_t die = cluster / PLATFORM_AICORE_PER_DIE;
+        control->dispatch_replica_by_worker[i] = 2 * die + ((upper[die] >> (cluster % PLATFORM_AICORE_PER_DIE)) & 1U);
+    }
+    LOG_DEBUG(
+        "calendar dispatch reader masks (die 0, die 1): %x/%x, %x/%x", active[0] ^ upper[0], upper[0],
+        active[1] ^ upper[1], upper[1]
+    );
     control->cluster_count = static_cast<uint64_t>(aic_count);
     control->aiv_per_cluster = static_cast<uint64_t>(PLATFORM_AIV_CORES_PER_BLOCKDIM);
     // Publish the configured timeout for AICPU supervision and bounded lane startup waits.

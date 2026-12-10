@@ -59,6 +59,9 @@ void set_platform_regs(uint64_t regs);
  */
 uint64_t get_platform_regs();
 
+// Cluster ordinal across dies for the backend's reported core ID, or UINT32_MAX for an invalid ID.
+uint32_t platform_cluster_from_core_id(uint32_t core_id, uint32_t launch_clusters);
+
 #ifdef __cplusplus
 }
 #endif

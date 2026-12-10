@@ -163,8 +163,10 @@ bool build_range_calendar(
             );
 
         // A Graph materialization patch owns the entire cache line of each dispatch.
-        const uint32_t bindings = image.allocate<CalendarDispatch>(tmpl.binding_count);
+        const size_t lines = (size_t{tmpl.binding_count} + 1) / 2;
+        const uint32_t bindings = image.allocate<CalendarDispatchLine>(lines * CALENDAR_DISPATCH_REPLICAS);
         if (bindings == 0) return false;
+        const auto replica_stride = static_cast<uint32_t>(lines * sizeof(CalendarDispatchLine));
 
         for (uint32_t task = 0; task < phase.tasks.size(); ++task) {
             const uint32_t global = physical_task(task, phase, body_base);
@@ -247,6 +249,8 @@ bool build_range_calendar(
             if (extra_offset == 0) return false;
             image.extras.push_back({extra_offset, global, graph != nullptr});
             CalendarDispatchPatch patch{};
+            patch.replica_tensor_count = prefetch.tensor_bytes / sizeof(simpler::hbg::Tensor);
+            patch.dispatch_replica_stride = replica_stride;
             if (task_input.has_predicate) patch.predicate_extra_offset = extra_offset;
             for (uint32_t role = 0; role < 3; ++role) {
                 const uint32_t index = role_bindings[role];
@@ -263,7 +267,7 @@ bool build_range_calendar(
                         0, 0, 0, role_wait_offset, extra_offset, calendar_argument_prefetch_word(prefetch), global
                     }
                 );
-                image.dispatches.push_back({offset, global, graph != nullptr, role});
+                image.dispatches.push_back({offset, global, graph != nullptr, role, replica_stride});
                 if (graph != nullptr && task_input.active_mask != 0) patch.dispatch_offsets[role] = offset;
             }
             if (graph != nullptr) image.store(patch_offset + global * sizeof(CalendarDispatchPatch), patch);
@@ -311,7 +315,7 @@ bool build_range_calendar(
             ranges[worker].push_back(
                 {{begin, last - first, bindings, sequence_base, settles ? exit_offset : 0,
                   settles ? static_cast<uint32_t>(exit_tasks.size()) : 0, has_graph ? boundary_base + p : 0,
-                  pmu == 0 ? 0 : static_cast<uint32_t>(pmu + first * sizeof(CalendarPmuCell))},
+                  pmu == 0 ? 0 : static_cast<uint32_t>(pmu + first * sizeof(CalendarPmuCell)), replica_stride},
                  samples == 0 ? 0 : static_cast<uint32_t>(samples + first * sizeof(CalendarTiming))}
             );
         }
@@ -397,6 +401,7 @@ bool build_range_calendar(
         } else if (!ranges[worker].empty()) {
             const auto &record = ranges[worker].front();
             lane.rows_offset = record.range.rows_offset;
+            lane.dispatch_replica_stride = record.range.dispatch_replica_stride;
             if (diagnostics) {
                 lane.diagnostics_offset = image.allocate<CalendarRowDiagnostics>(rows);
                 if (lane.diagnostics_offset == 0) return false;

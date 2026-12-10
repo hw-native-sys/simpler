@@ -27,6 +27,15 @@
 #include "aicpu/platform_regs.h"
 #include "common/platform_config.h"
 
+uint32_t platform_cluster_from_core_id(uint32_t core_id, uint32_t) {
+    constexpr uint32_t lanes_per_die = PLATFORM_AICORE_PER_DIE * PLATFORM_CORES_PER_BLOCKDIM;
+    if (core_id >= PLATFORM_NUM_DIES * lanes_per_die) return UINT32_MAX;
+    const uint32_t local = core_id % lanes_per_die;
+    const uint32_t cluster =
+        local < PLATFORM_AICORE_PER_DIE ? local : (local - PLATFORM_AICORE_PER_DIE) / PLATFORM_AIV_CORES_PER_BLOCKDIM;
+    return (core_id / lanes_per_die) * PLATFORM_AICORE_PER_DIE + cluster;
+}
+
 volatile uint32_t *get_reg_ptr(uint64_t reg_base_addr, RegId reg) {
     return reinterpret_cast<volatile uint32_t *>(reg_base_addr + reg_offset(reg));
 }

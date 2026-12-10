@@ -63,6 +63,7 @@ struct alignas(128) PercounterCounter {
     uint32_t calendar_defer_bit;
     uint64_t function_addresses[PLATFORM_CORES_PER_BLOCKDIM];
     uint64_t arguments_address;
+    uint64_t argument_replica_base;
     uint64_t predicate_address;
     CalendarArgumentPrefetch prefetch;
     uint64_t calendar_barrier_defer_pending;
@@ -230,6 +231,7 @@ struct alignas(128) PercounterControl {
     // The host upload clears these before either processor starts, including on replay.
     alignas(64) uint32_t rejected_exit[PLATFORM_MAX_CORES];
     alignas(128) UrmaDrainReport urma_drain;
+    alignas(128) uint8_t dispatch_replica_by_worker[PLATFORM_MAX_CORES];
 };
 static_assert(
     offsetof(PercounterControl, async_registered) % 128 == 0,
